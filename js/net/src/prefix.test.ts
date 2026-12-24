@@ -202,12 +202,20 @@ describe("Prefixes", () => {
 		expect(set("b", "c").rooted("a").toJSON()).toEqual(["a/b", "a/c"]);
 	});
 
+	// Counted as listed, before reducing, so both languages refuse the same lists.
+	test("parse bounds the prefixes listed", () => {
+		const texts = (count: number) => Array.from({ length: count }, (_, i) => `a${i >> 1}`);
+		expect(Prefixes.parse(texts(1024)).size).toBe(512);
+		expect(() => Prefixes.parse(texts(1025))).toThrow("more than 1024 prefixes");
+	});
+
 	test("near-linear on a large grant", () => {
 		// A member per path and a query per member: quadratic work would take seconds here.
 		const n = 50_000;
-		const texts = Array.from({ length: n }, (_, i) => `room/${i}/cam`);
-		const grant = Prefixes.parse(texts);
-		const wider = Prefixes.parse(Array.from({ length: n }, (_, i) => `room/${i}`));
+		const build = (text: (i: number) => string) =>
+			new Prefixes(Array.from({ length: n }, (_, i) => Prefix.parse(text(i))));
+		const grant = build((i) => `room/${i}/cam`);
+		const wider = build((i) => `room/${i}`);
 		expect(grant.size).toBe(n);
 		expect(wider.covers(grant)).toBe(true);
 		expect(grant.covers(wider)).toBe(false);
@@ -228,6 +236,15 @@ describe("parts", () => {
 		];
 		for (const [path, want] of cases) expect(parts(path)).toEqual(want);
 		expect(parts("a/b\\/c/d", 2)).toEqual(["a", "b\\/c"]);
+	});
+
+	// `kixel-net`, `moq-auth`, and `@moq/auth` replay this fixture too.
+	test("splits the Rust parity fixture", async () => {
+		const cases: [string, string[]][] = await Bun.file(
+			new URL("../../../rs/moq-auth/tests/path-parts.json", import.meta.url),
+		).json();
+		expect(cases).not.toBeEmpty();
+		for (const [path, want] of cases) expect(parts(path), path).toEqual(want);
 	});
 
 	test("rejoining the parts gives back the path", () => {

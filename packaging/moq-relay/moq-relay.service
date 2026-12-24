@@ -22,7 +22,7 @@ LimitNOFILE=1048576
 LimitMEMLOCK=infinity
 
 # Sandboxing. DynamicUser allocates a transient UID, StateDirectory creates
-# /var/lib/moq-relay owned by that UID so cert/key/jwk files placed there are
+# /var/lib/moq-relay owned by that UID so cert/key files placed there are
 # readable. Caps allow binding to privileged ports (443) and tuning UDP
 # buffers without running as root.
 DynamicUser=yes

@@ -2,6 +2,13 @@
 
 How to update your code for each breaking change, newest first.
 
+## 0.22.7 -> 0.22.8
+
+### Default builds fall back to software H.264 decoding ([#12637](https://github.com/moq-dev/moq/pull/12637))
+
+A default build now decodes H.264 through the pure-Rust `kodecs-h264` when no hardware decoder opens, instead of failing.
+Software H.264 encoding remains opt-in: enable `features = ["openh264"]` (faster, vendored C++) or `features = ["kodecs-h264-encode"]` (pure Rust, slower).
+
 ## 0.1 -> 0.22
 
 ### `encode::Producer` is `encode::Publisher`, and `encode::Producer` encodes raw frames ([#4915](https://github.com/moq-dev/moq/pull/4915), [#5715](https://github.com/moq-dev/moq/pull/5715), [#8964](https://github.com/moq-dev/moq/pull/8964))

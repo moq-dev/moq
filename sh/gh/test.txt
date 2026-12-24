@@ -2,6 +2,7 @@ python3 sh/version.test.py
 python3 sh/release-audit.test.py
 python3 sh/local.test.py
 python3 test/smoke/runner.test.py
+python3 test/interop/staging.test.py
 python3 sh/coverage.test.py
 python3 sh/size/report.test.py
 python3 sh/size/release.test.py
@@ -39,7 +40,9 @@ bun test ./sh/gh/winget.test.ts
 sh/api-diff/breaks.test.sh
 python3 sh/api-diff/ffi_baseline.test.py
 python3 sh/api-diff/scope.test.py
+python3 sh/api-diff/floors.test.py
 python3 sh/api-diff/reexports.test.py
+python3 sh/api-diff/run.test.py
 python3 sh/api-diff/rustdoc-additions.test.py
 python3 sh/gh/ffi.test.py
 bun test ./sh/gh/ffi.test.ts ./sh/gh/publish.test.ts
@@ -51,6 +54,8 @@ python3 sh/rs/sort.test.py
 sh/rs/tsan.test.sh
 python3 sh/rs/lock-seeds.test.py
 python3 sh/rs/standalone-locks.test.py
+python3 sh/rs/audit.test.py
+python3 sh/rs/cargo-nix.test.py
 python3 sh/flake-inputs.test.py
 python3 sh/rs/config.test.py
 python3 sh/rs/hakari.test.py
@@ -65,6 +70,5 @@ python3 sh/js/audit.test.py
 python3 sh/gh/nightly.test.py
 python3 sh/gh/bench-report.test.py
 sh/go/publish-wrapper.test.sh
-python3 sh/notices.test.py
 infra/go/upload.test.sh
 python3 sh/py/package.test.py

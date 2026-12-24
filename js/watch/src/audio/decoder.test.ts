@@ -9,7 +9,7 @@ import { Effect, Signal } from "@moq/signals";
 import { hooks } from "../../../net/src/internal.ts";
 import type { Broadcast } from "../broadcast.ts";
 import { defined } from "../defined.test-util.ts";
-import { DELAY_MAX, type Delay, STRETCH, Sync } from "../sync.ts";
+import { DELAY_MAX, type Delay, STRETCH, Sync, Track } from "../sync.ts";
 import { Decoder as VideoDecoder } from "../video/decoder.ts";
 import { Source as VideoSource } from "../video/source.ts";
 import { waitFor } from "../wait-for.test-util.ts";
@@ -38,10 +38,12 @@ const { Decoder } = await import("./decoder.ts");
 let contexts: FakeContext[] = [];
 // The output latency each context built reports, in seconds.
 let outputLatency = 0;
+// Whether the browser lets a context start. A `resume()` before then stays pending, as Chrome's does.
+let autoplay = true;
 let moduleLoaded: Promise<void> = Promise.resolve();
 
 class FakeContext extends EventTarget {
-	state: AudioContextState = "running";
+	state: AudioContextState = autoplay ? "running" : "suspended";
 	currentTime = 0;
 	readonly baseLatency = 0;
 	readonly outputLatency = outputLatency;
@@ -67,6 +69,7 @@ class FakeContext extends EventTarget {
 	};
 	resume = async () => {
 		this.calls.resume++;
+		if (!autoplay) return new Promise<void>(() => {});
 		this.#transition("running");
 	};
 	close = async () => {
@@ -220,6 +223,7 @@ beforeEach(() => {
 	audioChunks = [];
 	contexts = [];
 	outputLatency = 0;
+	autoplay = true;
 	worklets = [];
 	moduleLoaded = Promise.resolve();
 	for (const name of globals) originals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
@@ -396,7 +400,7 @@ async function play(initial: Delay, buffered = false, cmaf = false, maxAge = Con
 	// The catalog broadcast's identity, identified by its `closed` handle.
 	const active = new Signal({ closed: {} });
 	const broadcast = new Signal<Broadcast | undefined>({
-		in: { enabled, name: new Signal(Moq.Path.from("watched")) },
+		in: { enabled, name: new Signal(Moq.Path.from("watched")), sync: new Signal(undefined) },
 		out: { catalog, active },
 		relativeBroadcast,
 		origin: new Signal(undefined),
@@ -447,6 +451,7 @@ async function play(initial: Delay, buffered = false, cmaf = false, maxAge = Con
 		decoding,
 		context: decoder.out.context,
 		stalled: () => decoder.out.stalled.peek(),
+		blocked: () => decoder.blocked.peek(),
 		ended: () => decoder.out.ended.peek(),
 		stats: () => decoder.out.stats.peek(),
 		timestamp: () => decoder.out.timestamp.peek(),
@@ -1147,6 +1152,58 @@ describe("Decoder across a rendition's absence", () => {
 		}
 	});
 
+	it("reports blocked audio only while it wants to play, until a gesture unlocks it", async () => {
+		autoplay = false;
+		const playback = await play(Duration.millis(100));
+		try {
+			await waitFor(playback.blocked, Boolean);
+			// The ring is still stalled: only what the UI makes of it changes.
+			expect(playback.stalled()).toBe(true);
+
+			// A mute or pause, instant playout, and an absent rendition each want no sound.
+			playback.decoding.set(false);
+			await waitFor(playback.blocked, (blocked) => !blocked);
+			playback.decoding.set(true);
+			await waitFor(playback.blocked, Boolean);
+			playback.delay.set("instant");
+			await waitFor(playback.blocked, (blocked) => !blocked);
+			playback.delay.set(Duration.millis(100));
+			await waitFor(playback.blocked, Boolean);
+			playback.remove();
+			await waitFor(playback.blocked, (blocked) => !blocked);
+			playback.restore();
+			await waitFor(playback.blocked, Boolean);
+
+			// A gesture the browser still refuses changes nothing.
+			document.dispatchEvent(new Event("pointerdown"));
+			await yieldNow();
+			expect(playback.blocked()).toBe(true);
+
+			autoplay = true;
+			document.dispatchEvent(new Event("pointerup"));
+			await waitFor(playback.blocked, (blocked) => !blocked);
+			expect(contexts[0].state).toBe("running");
+			// Running dry from here is a real stall.
+			expect(playback.stalled()).toBe(true);
+		} finally {
+			playback.close();
+		}
+	});
+
+	it("does not report failed audio as blocked", async () => {
+		autoplay = false;
+		const playback = await play(Duration.millis(100));
+		try {
+			await waitFor(playback.blocked, Boolean);
+			codecErrors[0](new DOMException("bad audio", "EncodingError"));
+			await waitFor(playback.error, Boolean);
+			await waitFor(playback.blocked, (blocked) => !blocked);
+			expect(contexts[0].state).toBe("suspended");
+		} finally {
+			playback.close();
+		}
+	});
+
 	it("fills buffered startup while suspended and stops decoding until resume", async () => {
 		const playback = await play(Duration.millis(100), true);
 		try {
@@ -1451,9 +1508,13 @@ describe("Decoder across a rendition's absence", () => {
 		});
 	}
 
-	for (const silent of ["mute", "finish"]) {
-		it(`retires the playing rendition when the selected one signals ${silent} without PCM`, async () => {
-			const playback = await play(Duration.millis(100));
+	for (const [silent, buffered] of [
+		["mute", false],
+		["mute", true],
+		["finish", false],
+	] as const) {
+		it(`retires the playing rendition when the selected one signals ${silent} without PCM${buffered ? " (buffered)" : ""}`, async () => {
+			const playback = await play(Duration.millis(100), buffered);
 			const close = spyOn(AudioDecoder.prototype, "close");
 			try {
 				await playback.play();
@@ -1463,9 +1524,22 @@ describe("Decoder across a rendition's absence", () => {
 				await waitFor(playback.codecs, (n) => n === 2);
 				expect(close).not.toHaveBeenCalled();
 				if (silent === "finish") playback.finish();
-				else playback.push({ kind: "end", group: 0n, end: Duration.ZERO });
+				else {
+					// The end alone could mark where a rendition idled before resuming, so the
+					// playing decoder runs until the clock passes what a resumed one could still play.
+					const wait = spyOn(Track.prototype, "wait");
+					for (let i = 0n; i < 3n; i++) {
+						playback.push({ kind: "end", group: i, end: Duration.ZERO });
+						await playback.caughtUp();
+					}
+					// However many ends a publisher sends, one wait covers them.
+					expect(wait).toHaveBeenCalledTimes(1);
+					expect(close).not.toHaveBeenCalled();
+					// The delay and the stretch, however deep the lookahead.
+					await clock.advance(Duration.millis(100).add(STRETCH));
+				}
 				await waitFor(playback.truncates, (n) => n === 1);
-				// The playing decoder stops at once, but what it already decoded is still due.
+				// The playing decoder stops, but what it already decoded is still due.
 				expect(close).toHaveBeenCalled();
 				expect(ring.length).toBe(held);
 				if (silent === "finish") await waitFor(playback.ended, Boolean);
@@ -1614,10 +1688,11 @@ describe("Decoder across a rendition's absence", () => {
 		});
 	}
 
-	// A publisher that idled the rendition while nobody watched left its newest group ended, so a
-	// switch back reads that stale end before the frames of the group that resumed it.
-	it("keeps the outgoing tail when a switch back opens with a stale end", async () => {
+	// A publisher resuming a rendition nobody watched first marks where it idled, so a switch back reads
+	// that stale end before the resumed audio. The outgoing decoder keeps feeding the ring until then.
+	it("keeps decoding the outgoing audio when a switch back opens with a stale end", async () => {
 		const playback = await play(Duration.millis(100));
+		const close = spyOn(AudioDecoder.prototype, "close");
 		try {
 			await playback.play(8);
 			const [ring] = playback.rings();
@@ -1626,12 +1701,26 @@ describe("Decoder across a rendition's absence", () => {
 			playback.restore({ numberOfChannels: 1 });
 			await waitFor(playback.codecs, (value) => value === 2);
 			playback.push({ kind: "end", group: 0n, end: Duration.ZERO });
-			await waitFor(playback.truncates, (value) => value === 1);
+			await playback.caughtUp();
+			await clock.advance(Duration.millis(100));
+			expect(close).not.toHaveBeenCalled();
+			expect(playback.truncates()).toBe(0);
+
+			// The resumed encoder's first group lands behind the outgoing tail.
 			frameTimestamp = 20_000;
-			await playback.play(2);
+			for (let i = 0; i < 2; i++) {
+				playback.push({ ...frame(), group: 1n });
+				await playback.caughtUp();
+			}
+			expect(close).toHaveBeenCalledTimes(1);
+			expect(playback.truncates()).toBe(1);
 			expect(playback.rings()).toEqual([ring]);
 			expect(ring.length).toBe(held);
-			expect(playback.stalled()).toBe(false);
+			// Its end belonged to the utterance before, so the running ring was never flushed for it.
+			await clock.advance(Duration.secs(2));
+			expect(playback.truncates()).toBe(1);
+			expect(playback.resets()).toBe(0);
+			expect(ring.ring?.silent).toBe(false);
 		} finally {
 			playback.close();
 		}
@@ -2063,7 +2152,7 @@ async function livePlayback(burst: number, priority?: Signal<number>) {
 	let producer = new Moq.Broadcast.Producer();
 	const media = new Signal<Moq.Broadcast.Consumer>(producer.consume());
 	const broadcast = new Signal<Broadcast | undefined>({
-		in: { enabled: new Signal(true), name: new Signal(Moq.Path.from("watched")) },
+		in: { enabled: new Signal(true), name: new Signal(Moq.Path.from("watched")), sync: new Signal(undefined) },
 		out: { catalog, active: new Signal({ closed: {} }) },
 		relativeBroadcast: (effect: Effect) => effect.get(media),
 		origin: new Signal(undefined),
@@ -2620,7 +2709,7 @@ it("a rejected audio support probe does not leave buffered video waiting on a pe
 	const logged = spyOn(console, "warn").mockImplementation(() => {});
 	const source = new Source({
 		broadcast: {
-			in: { enabled: new Signal(true), name: new Signal(Moq.Path.from("watched")) },
+			in: { enabled: new Signal(true), name: new Signal(Moq.Path.from("watched")), sync: new Signal(undefined) },
 			out: {
 				catalog: new Signal({
 					audio: {

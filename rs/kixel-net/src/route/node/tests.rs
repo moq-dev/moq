@@ -903,13 +903,15 @@ fn own_batch_overlong_claim_only_affects_itself() {
 }
 
 /// Ending a claim under `me` whose `withdraw` holds a stale copy queued under `me_marked`
-/// in the same `restate_batch` withdraws the copy rather than republishing it as live.
+/// in the same `restate_batch` withdraws the copy rather than republishing it as live. Both
+/// came from a peer, since what a client gave stands until it ends it.
 #[test]
 fn restate_batch_does_not_republish_copy_held_by_withdraw() {
 	let (node, _clock) = node();
 	let peer = routing_peer(&node, 1, 2);
 	let me = node.me();
 	let me_marked = NodeName { marked: true, ..me };
+	let [unmarked, marked] = [false, true].map(|marked| Filing { marked, remote: true });
 
 	let identity: Identity = "x".parse().unwrap();
 	let root: Broadcast = (Path::new("live").unwrap(), identity.clone());
@@ -927,16 +929,16 @@ fn restate_batch_does_not_republish_copy_held_by_withdraw() {
 	};
 
 	node.own_batch([
-		(Filing::default(), root.clone(), claim(0, 1)),
-		(MARKED, copy.clone(), claim(1, 1)),
+		(unmarked, root.clone(), claim(0, 1)),
+		(marked, copy.clone(), claim(1, 1)),
 	]);
 	let _ = claim_batches(&peer);
 
 	// Ending `root` on `me` holds `copy` on `me_marked` via `withdraw`; the queued cost
 	// update for `copy` in the same batch must not resurrect it as `Live`.
 	node.own_batch([
-		(Filing::default(), root.clone(), Change::Ended),
-		(MARKED, copy.clone(), claim(1, 5)),
+		(unmarked, root.clone(), Change::Ended),
+		(marked, copy.clone(), claim(1, 5)),
 	]);
 
 	let msgs: Vec<_> = std::iter::from_fn(|| peer.try_wire())
@@ -1050,9 +1052,9 @@ impl Rng {
 struct Mirror {
 	stream: Stream,
 	router: Router<Key, Identity, Attr>,
-	/// How many closed sessions, draining nodes, and route ends it read.
+	/// How many closed sessions, draining routes, and route ends it read.
 	dead: usize,
-	drain: usize,
+	draining: usize,
 	ended: usize,
 }
 
@@ -1071,7 +1073,7 @@ impl Mirror {
 			stream,
 			router,
 			dead: 0,
-			drain: 0,
+			draining: 0,
 			ended: 0,
 		};
 		mirror.ask();
@@ -1113,7 +1115,8 @@ impl Mirror {
 			};
 			match &msg {
 				Msg::Dead { .. } => self.dead += 1,
-				Msg::Drain { .. } => self.drain += 1,
+				Msg::Drain { .. } => panic!("a GOAWAY is its session's alone, and names no node"),
+				Msg::Route { offer: Some(offer), .. } if offer.draining => self.draining += 1,
 				Msg::Route { offer: None, .. } => self.ended += 1,
 				_ => {}
 			}
@@ -1267,8 +1270,8 @@ fn unread_routing_departed_relays_leave_no_notices() {
 }
 
 /// A routing neighbour that stops reading while a neighbour behind this node reconnects
-/// and churns its claims is left a bounded delta: no closed session or draining node it
-/// never held a route through, and once it reads, it takes every message and ends with
+/// and churns its claims is left a bounded delta: no closed session it never held a route
+/// through, and once it reads, it takes every message and ends with
 /// the far node's claims.
 #[test]
 fn unread_routing_neighbour_reconnect_churn_stays_bounded() {
@@ -1341,10 +1344,10 @@ fn unread_routing_neighbour_reconnect_churn_stays_bounded() {
 	}
 	mirror.read_all();
 	assert!(
-		mirror.dead > 0 && mirror.drain > 0 && mirror.ended > 0,
-		"{} closed sessions, {} draining nodes, {} route ends",
+		mirror.dead > 0 && mirror.draining > 0 && mirror.ended > 0,
+		"{} closed sessions, {} draining routes, {} route ends",
 		mirror.dead,
-		mirror.drain,
+		mirror.draining,
 		mirror.ended
 	);
 	converged(&mirror);
@@ -1409,6 +1412,101 @@ const ASKS: &[&[&str]] = &[
 	&["b"],
 	&[],
 ];
+
+/// What a peer asks for is resolved as it reads, a bounded part at a time, however much there is:
+/// a peer that reads nothing leaves the rest unresolved.
+#[test]
+fn an_unread_ask_queues_nothing_but_its_marker() {
+	let (node, _) = node();
+	let claims = (0..300).map(|i| (Filing::default(), cast(&format!("a/{i}")), live(0)));
+	node.own_batch(claims);
+	let reader = viewer(&node, 1);
+	assert_eq!(reader.pending(), 1, "the marker");
+	assert_eq!(reader.try_wire(), Some(Msg::Edited));
+	assert!(reader.try_wire().is_some());
+	assert!(reader.pending() < 2 * RAW, "{} queued", reader.pending());
+	assert_eq!(told(&reader).len(), 299);
+	assert_eq!(reader.pending(), 0);
+}
+
+/// Changes that never stop, the peer's own among them, cannot hold back what it asked for.
+#[test]
+fn an_ask_is_answered_under_constant_change() {
+	let polled = |stream: &Stream| match stream.poll_wire(&kio::Waiter::noop()) {
+		Poll::Ready(msg) => Some(msg),
+		Poll::Pending => None,
+	};
+	let ways: [fn(&Stream) -> Option<Msg>; 2] = [polled, Stream::try_wire];
+	for next in ways {
+		let (node, _) = node();
+		node.own_batch((0..40).map(|i| (Filing::default(), cast(&format!("a/{i}")), live(0))));
+		let reader = publisher(&node, 1);
+		let ask = Edit {
+			remove: Vec::new(),
+			add: vec![Path::empty()],
+		};
+		reader.recv(Msg::Ask(ask)).unwrap();
+		node.lock().queues[&reader.key].lock().step = Some(4);
+		let mut held = BTreeSet::new();
+		for read in 1.. {
+			// More changes than it reads.
+			for i in 0..2 {
+				node.own(Filing::default(), cast(&format!("a/{i}")), live(read));
+			}
+			announce(&reader, &cast("own"), live(read));
+			match next(&reader).expect("always more to read") {
+				Msg::Announce { changes } => held.extend(changes.into_iter().map(|((path, _), _)| path)),
+				Msg::Synced(_) => break,
+				_ => {}
+			}
+			assert!(read < 200, "{} held, and no SYNCED", held.len());
+		}
+		assert_eq!(held.len(), 40);
+	}
+}
+
+/// A request that finds a claim its session handed over but has yet to flush waits for the flush
+/// to have it served, rather than be told nothing holds the claim.
+#[test]
+fn a_request_for_an_unflushed_claim_waits() {
+	let (node, _) = node();
+	let room = cast("room");
+	let giver = publisher(&node, 1);
+	let changes = vec![(room.clone(), live(0))];
+	giver.recv(Msg::Announce { changes }).unwrap();
+	let (woken, waiter) = flag();
+	assert!(node.poll_forward(2, None, &room, &waiter).is_pending());
+	giver.flush();
+	assert!(woken.woken());
+	assert_eq!(confirm(&giver), 1);
+	assert!(matches!(
+		node.poll_forward(2, None, &room, &waiter),
+		Poll::Ready(Some(_))
+	));
+}
+
+/// A claim above several of a peer's prefixes counts once for each, as soon as the node holds it,
+/// though the peer reads nothing.
+#[test]
+fn claims_above_a_prefix_count_unread() {
+	let (node, _) = node();
+	let reader = node.connect(1, port(Role::Scoped(Vec::new()))).unwrap();
+	let ask = Edit {
+		remove: Vec::new(),
+		add: (0..8).map(|i| Path::new(&format!("a/{i}")).unwrap()).collect(),
+	};
+	reader.recv(Msg::Ask(ask)).unwrap();
+	reader.flush();
+	while reader.try_wire().is_some() {}
+	let (woken, waiter) = flag();
+	assert!(reader.poll_broader(0, &waiter).is_pending());
+	node.own(Filing::default(), cast("a"), live(0));
+	assert!(woken.woken());
+	assert_eq!(reader.poll_broader(0, &waiter), Poll::Ready(8));
+	assert!(reader.poll_broader(8, &waiter).is_pending());
+	node.own(Filing::default(), cast("a"), Change::Ended);
+	assert_eq!(reader.poll_broader(8, &waiter), Poll::Ready(0));
+}
 
 /// A peer reading a stream as it arrives: what it holds, and what each marker it awaits drops.
 struct Holder {
@@ -1498,6 +1596,8 @@ fn a_reshaped_reader_holds_what_a_fresh_one_is_told() {
 		if rng.below(2) == 0 {
 			node.lock().queues[&reader.stream.key].lock().eager = true;
 		}
+		// What it asks for arrives a few claims at a time, with changes and edits in between.
+		node.lock().queues[&reader.stream.key].lock().step = Some(1 + rng.below(4) as usize);
 		for step in 0..120 {
 			match rng.below(10) {
 				0..=2 => {
@@ -1537,9 +1637,9 @@ fn a_reshaped_reader_holds_what_a_fresh_one_is_told() {
 	}
 }
 
-/// A reshape's changes stay between its marker and its SYNCED: behind what was queued before,
-/// a peer's edit included, and ahead of what a later edit queues, whether the peer keeps up or
-/// its queue coalesces.
+/// A reshape's changes stay between its marker and its SYNCED: behind everything an edit before
+/// it asked for and ahead of a later one, whether the peer keeps up or its queue coalesces. What
+/// changes meanwhile is told at once, inside the edit in effect.
 #[test]
 fn a_reshape_keeps_its_place_in_the_queue() {
 	let sent = |eager: bool| {
@@ -1570,14 +1670,30 @@ fn a_reshape_keeps_its_place_in_the_queue() {
 			})
 			.collect::<Vec<String>>()
 	};
-	let reshaped = ["Edited", "a/y false", "Synced a/x", "a/x/z true", "Edited"];
+	let reshaped = ["Edited", "a/y false", "Synced a/x", "Edited"];
 	let kept_up = [
-		"a/x true", "a/y true", "Edited", "a/x true", "a/y true", "Synced a", "Synced b", "b/y true",
+		"a/x true",
+		"a/y true",
+		"Edited",
+		"b/y true",
+		"a/x/z true",
+		"a/x true",
+		"a/y true",
+		"Synced a",
+		"Synced b",
 	];
 	assert_eq!(sent(false), [&kept_up[..], &reshaped].concat());
 	// Coalesced, the peer's edits retire what they drop before it was sent: what the root read
-	// queued, and `b/y`, which the last edit drops.
-	let coalesced = ["Edited", "a/x true", "a/y true", "Synced a", "Synced b"];
+	// queued.
+	let coalesced = [
+		"Edited",
+		"a/x/z true",
+		"b/y true",
+		"a/x true",
+		"a/y true",
+		"Synced a",
+		"Synced b",
+	];
 	assert_eq!(sent(true), [&coalesced[..], &reshaped].concat());
 }
 

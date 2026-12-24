@@ -146,6 +146,25 @@ test("stripPrefix accepts Path identities", () => {
 	expect(result).toBe("baz" as Path.Valid);
 });
 
+// Every ordered pair of the shared fixture that `Path.from` accepts.
+test("stripPrefix matches the Rust parity fixture", async () => {
+	const cases: [string, string[]][] = await Bun.file(
+		new URL("../../../rs/moq-auth/tests/path-parts.json", import.meta.url),
+	).json();
+	const valid = cases.flatMap(([raw, parts]) => {
+		const path = Path.tryDecode(raw);
+		return path === undefined ? [] : [{ path, parts }];
+	});
+	expect(valid).not.toBeEmpty();
+	for (const { path, parts } of valid) {
+		for (const { path: prefix, parts: prefixParts } of valid) {
+			const matches = prefixParts.every((part, i) => part === parts[i]);
+			const want = matches ? Path.from(parts.slice(prefixParts.length).join("/")) : null;
+			expect(Path.stripPrefix(prefix, path), JSON.stringify({ path, prefix })).toBe(want);
+		}
+	}
+});
+
 test("join paths with slashes", () => {
 	const base = Path.from("foo");
 	const joined = Path.join(base, Path.from("bar"));

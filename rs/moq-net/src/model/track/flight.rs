@@ -16,13 +16,10 @@ pub(in super::super) fn successor(
 		// A hold on the copy read, or on any copy of the group that failed, promises a copy
 		// that takes the group over, which continues this reader too. One on a copy still
 		// arriving waits on that copy, which the reader takes instead.
-		if state
-			.data
-			.copies
-			.holds
-			.get(&key)
-			.is_some_and(|held| held.iter().any(|copy| copy.is_read_by(reader) || copy.is_aborted()))
-		{
+		if state.data.copies.holds.get(&key).is_some_and(|held| {
+			held.iter()
+				.any(|(copy, _)| copy.is_read_by(reader) || copy.is_aborted())
+		}) {
 			return Poll::Pending;
 		}
 		// Every copy, since one that fails or cannot serve the frame may sit before one that can.
@@ -255,7 +252,17 @@ impl Deferred {
 
 /// Record `err` and close the track, the shared tail of every abort, returning the open
 /// groups to abort once the guard is gone.
-pub(super) fn commit_abort(mut state: kio::Mut<'_, TrackState>, err: Error, retry: Option<Duration>) -> OpenGroups {
+pub(super) fn commit_abort(state: kio::Mut<'_, TrackState>, err: Error, retry: Option<Duration>) -> OpenGroups {
+	commit(state, err, retry, false)
+}
+
+/// [`commit_abort`], but no read ends cleanly, even one within a declared end that settled or
+/// below where the track stopped: a group there may have been on its way again.
+pub(super) fn commit_cut(state: kio::Mut<'_, TrackState>, err: Error) -> OpenGroups {
+	commit(state, err, None, true)
+}
+
+fn commit(mut state: kio::Mut<'_, TrackState>, err: Error, retry: Option<Duration>, cut: bool) -> OpenGroups {
 	// Decided before the open groups go: the groups below the end are the evidence. A gap
 	// past the grace was lost before the abort rather than cut off by it.
 	let now = state.cache.pool().now_wall();
@@ -265,12 +272,18 @@ pub(super) fn commit_abort(mut state: kio::Mut<'_, TrackState>, err: Error, retr
 	// the clean end, when the end settled). Clearing here would abort finished groups a
 	// slower reader has not pulled yet. The pool's idle expiry bounds how long they stay.
 	let released = state.outcome.is_released();
-	let edge = state.settled_edge();
+	let edge = match cut {
+		true => 0,
+		false => state.settled_edge(),
+	};
 	let (resume, open) = state.tear_down(err.clone());
-	let end = match std::mem::take(&mut state.outcome) {
+	let mut end = match std::mem::take(&mut state.outcome) {
 		Outcome::Ending(end) | Outcome::Sealed(end) => Some(end),
 		_ => None,
 	};
+	if cut && let Some(end) = &mut end {
+		*end.settled.get_mut() = false;
+	}
 	state.outcome = Outcome::Aborted {
 		refusal: Refusal::Failed { err, retry },
 		end,
@@ -424,7 +437,8 @@ pub(super) enum Admit {
 	Claim,
 	/// A received copy from this frame: refused once the holder settled, else held on it.
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
-	Received(u64),
+	/// `fill` is the budget of the fill it answers, `None` for the live feed's.
+	Received { start: u64, fill: Option<Duration> },
 }
 
 /// Where a received copy of a group goes.
@@ -462,8 +476,12 @@ impl Drop for Hold {
 			return;
 		};
 		if let btree_map::Entry::Occupied(mut holds) = state.data.copies.holds.entry(self.key) {
-			if let Some(at) = holds.get().iter().position(|held| held.is_copy(&self.arriving)) {
-				holds.get_mut().swap_remove(at);
+			let held = holds.get_mut();
+			if let Some(at) = held.iter().position(|(held, _)| held.is_copy(&self.arriving)) {
+				held[at].1 -= 1;
+				if held[at].1 == 0 {
+					held.swap_remove(at);
+				}
 			}
 			if holds.get().is_empty() {
 				holds.remove();

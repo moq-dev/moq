@@ -62,6 +62,213 @@ fn bounds_convert_to_whole_groups() {
 	);
 }
 
+/// Every published moq-lite version, and the next.
+const VERSIONS: [Version; 7] = [
+	Version::Lite01,
+	Version::Lite02,
+	Version::Lite03,
+	Version::Lite04,
+	Version::Lite05,
+	Version::Lite06,
+	Version::Lite07,
+];
+
+/// A range from frame `frame` of the reserved group key, placed as a live join when `joined`.
+fn reserved_range(frame: u64, joined: bool, end: Option<lite::Anchor>) -> lite::Range {
+	let at = track::Position { group: RESERVED, frame };
+	lite::Range {
+		start: Some(match joined {
+			true => lite::Anchor::Joined { at, max: None },
+			false => lite::Anchor::Absolute(at),
+		}),
+		end,
+		..lite::Range::OPEN
+	}
+}
+
+/// No group has the reserved key, so a range placed there is empty and the model never holds the
+/// key, while a range with no end still follows the live edge.
+#[test]
+fn a_range_at_the_reserved_key_is_empty() {
+	let ends = [
+		None,
+		Some(lite::Anchor::Absolute(track::Position {
+			group: RESERVED,
+			frame: 5,
+		})),
+		Some(lite::Anchor::Time(RESERVED)),
+	];
+	for end in ends {
+		let range = lite::Range {
+			start: Some(lite::Anchor::Time(RESERVED)),
+			..reserved_range(0, false, end)
+		};
+		let bounds = Bounds::new(&[range], None);
+		assert_eq!(bounds.ranges, [crate::track::Range::EMPTY], "{end:?}");
+		assert_eq!(bounds.open.contains(&0), end.is_none(), "{end:?}");
+	}
+	for version in VERSIONS {
+		for max in [None, Some(Duration::from_secs(1))] {
+			let legacy = Bounds::legacy(version, max);
+			for (frame, joined) in [(0, false), (3, false), (0, true), (3, true)] {
+				for end in ends {
+					let bounds = Bounds::new(&[reserved_range(frame, joined, end)], legacy);
+					let case = format!("{version} {max:?} {frame} {joined} {end:?}");
+					assert_eq!(bounds.ranges, [crate::track::Range::EMPTY], "{case}");
+					assert!(bounds.groups().placed.is_empty(), "{case}");
+					assert_eq!(bounds.frames, Frames::default(), "{case}");
+					assert_eq!(bounds.open.contains(&0), end.is_none(), "{case}");
+				}
+			}
+		}
+	}
+
+	// Stopping partway through the reserved group is stopping before it.
+	let until = |frame| {
+		let end = Some(lite::Anchor::Absolute(track::Position { group: RESERVED, frame }));
+		Bounds::new(
+			&[lite::Range {
+				end,
+				..lite::Range::OPEN
+			}],
+			None,
+		)
+	};
+	assert_eq!(until(5).ranges, until(0).ranges);
+	assert_eq!(until(5).frames, Frames::default());
+	assert_eq!(until(5).groups().end(), Some(RESERVED));
+}
+
+/// A run serving `track` as a SUBSCRIBE for `ranges` on `version` does.
+fn run_ranges(
+	version: Version,
+	session: SinkSession,
+	track: &track::Producer,
+	ranges: &[lite::Range],
+) -> (TrackRun, Writer<crate::transport::boxed::SendStream, Version>, Log) {
+	let bounds = Bounds::new(ranges, Bounds::legacy(version, None));
+	let (run, writer, log) = lite_run(version, session, track.subscribe(bounds.groups()));
+	(
+		TrackRun::new(run.ctx, run.track, bounds, 0, (run.steer_tx, run.steerings)),
+		writer,
+		log,
+	)
+}
+
+/// A subscription at the reserved key delivers no group and stays open until the track ends, and
+/// neither the track's demand nor its other viewer sees it.
+#[kio::test]
+async fn a_viewer_at_the_reserved_key_waits_for_the_end() {
+	for version in VERSIONS {
+		let mut track = track_producer("test");
+		let mut viewer = track.subscribe(track::Subscription::from(track::Start::Oldest));
+		let demand = track.subscription();
+		let session = Log::default();
+		let (mut run, mut writer, log) = run_ranges(
+			version,
+			SinkSession::new(session.clone()),
+			&track,
+			&[reserved_range(0, false, None)],
+		);
+		run.set_peer_fin();
+		assert_eq!(
+			track.subscription().map(|sub| (sub.ranges, sub.placed)),
+			demand.map(|sub| (sub.ranges, sub.placed)),
+			"{version}"
+		);
+
+		write_group(&mut track, 1, 1);
+		settle_run(&mut run, &mut writer).await;
+		write_group(&mut track, 2, 2);
+		settle_run(&mut run, &mut writer).await;
+		if version.has_ranges() {
+			assert!(
+				matches!(
+					responses(&mut writer, &log).await.as_slice(),
+					[lite::SubscribeResponse::Start(lite::SubscribeStart {
+						id: 0,
+						start: None,
+						largest: lite::Edge::Largest(_),
+					})]
+				),
+				"{version}"
+			);
+		}
+		assert!(
+			kio::wait(|waiter| run.poll(&mut writer, waiter))
+				.now_or_never()
+				.is_none(),
+			"{version}: open while the track is"
+		);
+
+		let _finished = track.finish().unwrap();
+		kio::wait(|waiter| run.poll(&mut writer, waiter)).await.unwrap();
+		assert_eq!(group_headers(&session, version), [] as [u64; 0], "{version}");
+		for key in [2, 1] {
+			assert_eq!(viewer.recv_group().await.unwrap().unwrap().start, key, "{version}");
+		}
+		assert!(viewer.recv_group().await.unwrap().is_none(), "{version}");
+	}
+}
+
+/// A range at the reserved key has no end, so its answer names the live edge: a copy that does
+/// not know it yet waits, whether the SUBSCRIBE carried the range or an update added it, and
+/// other ranges are answered and served all the same.
+#[kio::test]
+async fn lite07_a_range_at_the_reserved_key_is_answered_with_the_edge() {
+	let reserved = reserved_range(0, false, None);
+	let bounded = lite::Range::span(Some(1), 0, Some(2), None);
+	for (carried, added) in [
+		(vec![reserved], vec![]),
+		(vec![reserved, bounded], vec![]),
+		(vec![bounded], vec![reserved]),
+	] {
+		let case = format!("{} carried", carried.len());
+		let mut track = track_producer("test");
+		track.received();
+		track.await_edge();
+		track.set_live(None, None, Some(1)).unwrap();
+		write_group(&mut track, 1, 1);
+		write_group(&mut track, 2, 2);
+		let session = Log::default();
+		let (mut run, mut writer, log) =
+			run_ranges(Version::Lite07, SinkSession::new(session.clone()), &track, &carried);
+		settle_run(&mut run, &mut writer).await;
+		let live: Vec<_> = (0..).zip(carried.iter().copied()).collect();
+		run.update(lite07_add(&run, &live, live.len() as u64, &added));
+		settle_run(&mut run, &mut writer).await;
+
+		let id = u64::from(!added.is_empty());
+		let answer = |sent: &[lite::SubscribeResponse]| {
+			(sent.iter()).find_map(|msg| match msg {
+				lite::SubscribeResponse::Start(start) if start.id == id => Some(start.clone()),
+				_ => None,
+			})
+		};
+		let sent = responses(&mut writer, &log).await;
+		assert_eq!(answer(&sent), None, "{case}: the edge is unknown");
+		assert!(track.subscription().unwrap().feed, "{case}: the edge is asked for");
+
+		track.answer_edge();
+		settle_run(&mut run, &mut writer).await;
+		let sent = responses(&mut writer, &log).await;
+		let start = answer(&sent).expect(&case);
+		assert_eq!(start.start, None, "{case}");
+		assert!(matches!(start.largest, lite::Edge::Largest(_)), "{case}: {start:?}");
+		if carried.len() + added.len() > 1 {
+			assert_eq!(group_headers(&session, Version::Lite07), [1, 2], "{case}");
+			assert!(starts(&sent).contains(&(1 - id, Some(1))), "{case}: {sent:?}");
+		}
+
+		let mut retire = lite07_add(&run, &[], 2, &[]);
+		if let lite::Applied::Edit { retired, .. } = &mut retire.ranges {
+			*retired = vec![id];
+		}
+		run.update(retire);
+		assert!(!track.subscription().unwrap().feed, "{case}: retired");
+	}
+}
+
 /// A placed live join starts at its position, frames included, with no lag to place it by,
 /// and stays a live join under its max age.
 #[test]
@@ -1802,7 +2009,7 @@ fn asked(run: &mut TrackRun, ranges: &[crate::track::Range]) {
 	run.answer = Answer::new(run.ctx.version);
 	if let Some(answer) = run.answer.ranges() {
 		for (id, range) in (0..).zip(ranges) {
-			answer.ask(id, Unstarted::new(range, false));
+			answer.ask(id, Unstarted::new(range, false, range.end.is_none()));
 		}
 	}
 	run.unpinned = Unpinned::default();
@@ -8457,5 +8664,46 @@ async fn lite07_frame_resume_interop() {
 	assert_eq!(read.len(), payload.len() * 2);
 	for frame in read.chunks_exact(payload.len()) {
 		assert!(frame == payload);
+	}
+}
+
+/// A subscription whose track never accounts for the starts between its groups ends with a
+/// retryable error past the reader's limit, on served groups and, while a group waits for stream
+/// credit and no group is read, on the drops it forwards alone.
+#[kio::test]
+async fn unnamed_gaps_past_the_limit_end_the_subscription() {
+	let limit = crate::ledger::MAX_RUNS as u64;
+	for credit in [true, false] {
+		let gate = kio::Producer::new(credit);
+		let track = track_producer("test");
+		track.received();
+		track.proven();
+		let subscriber = track.subscribe(track::Subscription::default().with_max(None));
+		let (mut run, mut writer, _) = lite07_run(SinkSession::gated_open_uni(gate.consume()), subscriber);
+		let mut ended = None;
+		for n in 0..2 * limit {
+			let key = 2 * n;
+			match credit || n == 0 {
+				true => {
+					let frame = Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice());
+					track.create_group(frame).unwrap().finish_at(key + 1).unwrap();
+				}
+				false => track.drop_groups(key..key + 1),
+			}
+			ended = loop {
+				match run.poll_step(&mut writer, &kio::Waiter::noop()) {
+					Poll::Ready(Ok(ControlFlow::Continue(()))) => kio::clock::sim::yield_now().await,
+					Poll::Ready(Ok(ControlFlow::Break(()))) => panic!("credit={credit}: ended cleanly"),
+					Poll::Ready(Err(err)) => break Some((n, err)),
+					Poll::Pending => break None,
+				}
+			};
+			if ended.is_some() {
+				break;
+			}
+		}
+		let (n, err) = ended.unwrap_or_else(|| panic!("credit={credit}: the subscription never ended"));
+		assert!(err.transient(), "credit={credit}: {err}");
+		assert!(n >= limit, "credit={credit}: ended after {n} groups");
 	}
 }

@@ -24,6 +24,8 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 pub const TAG_AUDIO: u8 = 8;
 /// FLV tag type for video data (matches moq-mux's `TAG_VIDEO`).
 pub const TAG_VIDEO: u8 = 9;
+/// FLV tag type for script data (matches moq-mux's `TAG_SCRIPT`).
+pub const TAG_SCRIPT: u8 = 18;
 
 /// The 9-byte FLV file header plus its 4-byte `PreviousTagSize0`, emitted once
 /// at the start of the synthesized stream before any tag.

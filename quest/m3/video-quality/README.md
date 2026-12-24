@@ -7,8 +7,8 @@ on every encoder backend we have hardware for. It scores each output frame
 with VMAF against the source and turns the nightly red when a row's quality
 drops or a GoP boundary visibly pops. Its rows include on-demand starts and
 fetch-encoded groups. (`moq-cade`'s encoding fix is tracked separately as a
-follow-up in [video-quality-moq-cade](/quest/m4/video-quality-moq-cade.md) so
-this epic does not wait on `m4/cade/libretro.md`.)
+follow-up in [video-quality-moq-cade](/quest/0.24/video-quality-moq-cade.md) so
+this epic does not wait on `0.24/cade/libretro.md`.)
 
 Today nothing measures encoded quality: the only check is a manual PSNR/SSIM
 recipe in `rs/moq-video/examples/encode-presets.rs`. moq-cade's (formerly moq-boy) encoding looks
@@ -32,7 +32,7 @@ Decided in planning (2026-10-28):
 - Gating: each row (host, backend, clip, rung) gets a VMAF floor and a pop
   ceiling measured from nightlies, the way `audio-quality` keeps `budgets.json`
   (with lower-bound floor support from ViSQOL). Scores also feed the [benchmark
-  table](/quest/m4/bench-sources.md) for trends (✅ "Floors + trend" over
+  table](/quest/0.24/bench-sources.md) for trends (✅ "Floors + trend" over
   "Trend only" and "Golden diff", which is brittle across drivers).
 - Moved to lab 2026-11-12 (maintainer, /quest-audit): a test harness with no
   public API and no consumer waiting on it.
@@ -69,4 +69,4 @@ Decided in planning (2026-10-28):
 - The moq-boy clip is generated, not stored. The emulator is deterministic,
   so the harness renders it from a public homebrew ROM on `rom.moq.dev` plus
   scripted input (✅ "Generate it" over "Store captures").
-- Moved to `m3` on 2026-12-04 (maintainer, `/quest-plan` on proving MoQ works), with the `moq-cade` child split out to [video-quality-moq-cade](/quest/m4/video-quality-moq-cade.md) so the core encoder quality harness does not wait on `m4/cade/libretro.md`.
+- Moved to `m3` on 2026-12-04 (maintainer, `/quest-plan` on proving MoQ works), with the `moq-cade` child split out to [video-quality-moq-cade](/quest/0.24/video-quality-moq-cade.md) so the core encoder quality harness does not wait on `0.24/cade/libretro.md`.

@@ -104,15 +104,8 @@ pub(super) struct Logical {
 /// [`Subscriber::poll_peek_group`]. It holds the group and the step that moves past it,
 /// so taking it never asks the cursor again: a route or bound that moved meanwhile cannot
 /// lose it.
-#[cfg_attr(
-	not(target_arch = "wasm32"),
-	expect(
-		clippy::large_enum_variant,
-		reason = "a plain read, the hot path, passes its group on the stack instead of allocating"
-	)
-)]
 pub(in super::super) enum Reserved {
-	Plain(Peeked),
+	Plain(Reservation),
 	Resume(Box<super::super::resume::Candidate>),
 }
 
@@ -391,6 +384,10 @@ impl Subscriber {
 	/// they cover there. One missing the frames asked for reads [`Error::Lagged`] rather
 	/// than starting short.
 	///
+	/// A reader that never writes groups off for age remembers each gap between the groups it read
+	/// that the publisher never accounted for ([`Producer::append_group`] skips them). Past 4,096
+	/// of them it ends with a retryable error, and a new subscription reads on.
+	///
 	/// Returns `Ok(Some(group))` when a group is available, `Ok(None)` when the track is
 	/// finished or the ranges are read, or the error when the track has been aborted.
 	#[cfg_attr(feature = "async", kio::wrapper)]
@@ -428,6 +425,9 @@ impl Subscriber {
 		admit: impl FnOnce(&mut Self, &Reserved) -> bool,
 		waiter: &kio::Waiter,
 	) -> Poll<Result<Option<group::Consumer>>> {
+		if let Some(err) = self.exceeded() {
+			return Poll::Ready(Err(err));
+		}
 		let res = self.poll_group_unsettled(scan, admit, waiter);
 		// What the read settled is billed now, and pays what it can of its readers' debt. The
 		// group it hands out stays above the fold until its reader accounts for it.
@@ -439,7 +439,11 @@ impl Subscriber {
 			_ => None,
 		};
 		self.settle_record(handed);
-		res
+		// Nothing would wake a parked read for what this settle found.
+		match self.exceeded() {
+			Some(err) if res.is_pending() => Poll::Ready(Err(err)),
+			_ => res,
+		}
 	}
 
 	pub(super) fn poll_group_unsettled(
@@ -656,7 +660,10 @@ impl Subscriber {
 	}
 
 	/// Whether an ordered read here still waits for a group in `groups`: one a fill it asked
-	/// has yet to answer, one whose head a bounded window asked for, or one this received
+	/// has yet to answer, one whose head a bounded window asked for, one it holds and parked
+	/// before handing out, any while the time it reads from is not placed or, on a received copy,
+	/// while nothing landed there or above for a fill to be asked below, unless it asks below
+	/// the feed's start without, or one this received
 	/// copy's live feed owes within its arrival grace (see `TrackState::owed`). Parks `waiter`
 	/// until that grace folds. A front's logical track asks the route copies it keeps.
 	pub(in super::super) fn owes(&self, groups: ops::Range<u64>, waiter: &kio::Waiter) -> bool {
@@ -675,6 +682,56 @@ impl Subscriber {
 			return true;
 		}
 		let state = cursor.state.read();
+		if cursor.awaits_time(&state, groups.end, waiter) {
+			return true;
+		}
+		// A fill asks only for holes below a group that landed here, so until one does it has yet
+		// to ask for these. The first to land, a drop, or the track's end wakes the read. One whose
+		// read ends asks below the start with no landing: only what it has yet to judge there is
+		// unasked. Below a start that is not resolved it asks only for ranges naming a group there,
+		// as `Misses::judge` does.
+		let upstream = &state.data.upstream;
+		let named = cursor.filter.window.named();
+		let asks = match upstream.start {
+			FeedStart::Resolved(_) => !upstream.fills_from_start,
+			start => start.key().is_none_or(|start| {
+				start <= groups.start || !upstream.fills_from_start && named.is_some_and(|named| named < start)
+			}),
+		};
+		if upstream.anchors.received()
+			&& asks && state.data.max_key.is_none_or(|newest| newest < groups.start)
+			&& !state.outcome.is_released()
+		{
+			let end = groups.end.min(state.final_key().unwrap_or(u64::MAX));
+			let window = &cursor.filter.window;
+			let asked = (state.fills_below(named).filter(|_| window.end().is_some()))
+				.map_or(groups.start, |start| start.clamp(groups.start, end.max(groups.start)));
+			let mut unasked = Vec::new();
+			let mut from = groups.start;
+			while let Some(run) = window.clip_missable(from..asked) {
+				from = run.end;
+				match &cursor.misses {
+					Some(misses) => unasked.extend(misses.unjudged(&run)),
+					None => unasked.push(run),
+				}
+			}
+			unasked.push(asked..end);
+			let runs = (unasked.into_iter())
+				.filter(|run| !run.is_empty())
+				.map(|run| run.start..=run.end - 1);
+			if first_open(runs, |key| state.hole_end(key, true)).is_some() {
+				return true;
+			}
+		}
+		// The read parked before the groups it holds from `reached` on, on a key the caller may
+		// know was skipped. Its answer wakes the read, which then hands them out or gives them up.
+		if let Some(reached) = cursor.reached.filter(|reached| *reached < groups.end)
+			&& (groups.contains(&reached)
+				|| (state.walk(groups.start, cursor.end_key, &cursor.filter.window).next())
+					.is_some_and(|slot| slot.group.start < groups.end))
+		{
+			return true;
+		}
 		let Some(owed) = cursor.unanswered(&state, groups) else {
 			return false;
 		};
@@ -851,6 +908,20 @@ impl Subscriber {
 		}
 	}
 
+	/// Take back everything this front's copy settled in `run`, which the front discarded: each
+	/// group it handed out is owed again while cached, each verdict is reported again, and
+	/// what it gave up is judged again. What it still asks a fill for stays asked. The caller
+	/// rescans the drops once for every run; see [`Self::rescan_drops`].
+	pub(in super::super) fn take_back(&mut self, run: ops::Range<u64>) {
+		match &mut self.inner {
+			Inner::Plain(cursor) => cursor.take_back(run),
+			Inner::Resume(resume, logical) => {
+				logical.record.take_back(run.clone());
+				resume.take_back(run);
+			}
+		}
+	}
+
 	/// Record `key` as handed out. An ordered read never goes back, and any reader
 	/// stops expecting what is past its budget, so only the gaps within it cost memory.
 	pub(super) fn hand_out(&mut self, key: u64, ordered: bool) {
@@ -942,11 +1013,34 @@ impl Subscriber {
 						.record
 						.settle_with(|| state.read().cache.clone(), &mut (), reader, skips),
 				}
+				if cursor.record.crowded() {
+					let mut gaps = cursor.record.gaps();
+					cursor.look_up_gaps(&mut gaps);
+					cursor.record.judge_gaps(gaps, cursor.drops.is_some());
+				}
 			}
 			Inner::Resume(resume, logical) => {
 				let state = &logical.state;
-				resume.settle_record(handed, held, &mut logical.record, || state.read().cache.clone());
+				let reports = logical.dropping;
+				resume.settle_record(handed, held, reports, &mut logical.record, || {
+					state.read().cache.clone()
+				});
 			}
+		}
+	}
+
+	/// Why this reader ended, once its record passed [`MAX_GAPS`](super::super::record::MAX_GAPS):
+	/// the publisher left that many starts between the groups it served unnamed. Every group read
+	/// fails with it from then on.
+	pub(crate) fn exceeded(&self) -> Option<Error> {
+		self.record().exceeded()
+	}
+
+	/// Set each of `gaps`, between two keys a reader settled, to what is said here of it.
+	pub(in super::super) fn look_up_gaps(&self, gaps: &mut [(ops::Range<u64>, Gap)]) {
+		match &self.inner {
+			Inner::Plain(cursor) => cursor.look_up_gaps(gaps),
+			Inner::Resume(resume, _) => resume.look_up_gaps(gaps),
 		}
 	}
 
@@ -1078,6 +1172,12 @@ impl Subscriber {
 						.any(|(key, slot)| eligible(*key) && slot.is_walked())
 			})
 		};
+		// A group a fill brought never arrives, so only a key-order walk reaches it.
+		let ahead = || {
+			cursor.key_order
+				&& (state.walk(floor.max(cursor.next_key), unread.end, &cursor.filter.window))
+					.any(|slot| eligible(slot.group.start))
+		};
 		state.readable()
 			&& (state.arrivals_from(cursor.index).any(|entry| {
 				eligible(entry.key)
@@ -1086,7 +1186,7 @@ impl Subscriber {
 						.lookup
 						.get(&entry.key)
 						.is_some_and(|slot| slot.stamp == entry.stamp && slot.is_walked())
-			}) || owed())
+			}) || owed() || ahead())
 	}
 
 	/// The keys that landed on this copy since the last call, below `below`.
@@ -1599,6 +1699,28 @@ impl Subscriber {
 				taken.extend(resume.take_drops_below(below, &logical.record.delivered));
 				taken
 			}
+		}
+	}
+
+	/// [`Consumer::first_arrived`], a front's reader counting every copy it has read.
+	pub(in super::super) fn first_arrived(&self) -> Option<u64> {
+		match &self.inner {
+			Inner::Plain(cursor) => cursor.state.read().data.production.arrivals.lowest(),
+			Inner::Resume(resume, _) => resume.first_arrived(),
+		}
+	}
+
+	/// The keys below `below` a fill here refused, which a front's ordered read is about to pass:
+	/// the live feed may still deliver one, so [`Self::take_queued_drops`] names none of them.
+	pub(in super::super) fn refused_below(&self, below: u64) -> Vec<ops::Range<u64>> {
+		match &self.inner {
+			Inner::Plain(cursor) => match &cursor.misses {
+				Some(misses) => (misses.refused().overlapping(&(0..below)))
+					.map(|run| run.start..run.end.min(below))
+					.collect(),
+				None => Vec::new(),
+			},
+			Inner::Resume(resume, _) => resume.refused_below(below),
 		}
 	}
 
@@ -3073,6 +3195,38 @@ impl Request {
 	/// Whether accepting with `info` would change the info a renewed track's readers hold.
 	pub(in super::super) fn conflicts(&self, info: &Info) -> bool {
 		self.renewed && self.state.read().info.as_ref().is_some_and(|held| held != info)
+	}
+
+	/// Whether this asks again for a track accepted before; see [`Self::renew`].
+	pub(in super::super) fn is_renewal(&self) -> bool {
+		self.renewed
+	}
+
+	/// Whether everyone who asked for a track nobody accepted has left.
+	pub(in super::super) fn is_abandoned(&self) -> bool {
+		!self.renewed && !self.state.wanted()
+	}
+
+	/// Turn a metadata request nobody accepted into one for the payload copy, whose headers
+	/// its readers take, so a created track can serve it.
+	pub(in super::super) fn into_payload(self) -> Self {
+		debug_assert!(!self.renewed, "a renewed metadata copy holds headers alone");
+		if let Ok(mut state) = self.state.write() {
+			state.meta = false;
+		}
+		self
+	}
+
+	/// Close this request, which nobody accepted, handing every handle waiting on it over to
+	/// `track`: each joins its demand and reads it once it next polls.
+	pub(in super::super) fn hand_over(&self, track: &Producer) {
+		debug_assert!(!self.renewed, "a renewed track's readers hold its groups");
+		if let Ok(mut state) = self.state.write() {
+			state.release_ingress();
+			state.data.successor = Some(track.state.passive().consume_passive());
+			state.close_cache();
+			state.close();
+		}
 	}
 
 	/// Reject the request, waking all waiting subscribers with `err`.

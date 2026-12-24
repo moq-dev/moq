@@ -1,5 +1,7 @@
 //! Errors for the RTSP ingest.
 
+use std::borrow::Cow;
+
 /// Errors produced while pulling an RTSP session into a broadcast.
 #[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
@@ -46,28 +48,56 @@ impl Error {
 
 impl From<retina::Error> for Error {
 	fn from(err: retina::Error) -> Self {
+		let text = redact(&err.to_string());
 		match err.status_code() {
-			Some(401 | 403) => Self::Unauthorized(err.to_string()),
-			_ => Self::Rtsp(err.to_string()),
+			Some(401 | 403) => Self::Unauthorized(text),
+			_ => Self::Rtsp(text),
 		}
 	}
+}
+
+/// Drop what may hold a camera's token from retina's error text: every URL query, whether of the
+/// URL dialed or of one the camera sent back, and the dumps of raw messages, hex or SDP.
+fn redact(text: &str) -> String {
+	let text = &drop_sdp(text);
+	let mut redacted = String::with_capacity(text.len());
+	for line in text.split_inclusive('\n').filter(|line| !is_hex_dump(line)) {
+		let mut rest = line;
+		while let Some((before, query)) = rest.split_once('?') {
+			redacted.push_str(before);
+			// A serialized URL percent-encodes whitespace and quotes, so either ends it.
+			let end = query
+				.find(|c: char| c.is_whitespace() || c == '"')
+				.unwrap_or(query.len());
+			rest = &query[end..];
+		}
+		redacted.push_str(rest);
+	}
+	redacted
+}
+
+/// Drop the SDP body that retina quotes in full after failing to parse it, as in
+/// `Unable to parse SDP: Invalid version at line 1: x\n\n"v=x..."\n\nconn: ...`.
+fn drop_sdp(text: &str) -> Cow<'_, str> {
+	const FAILED: &str = "Unable to parse SDP: ";
+	let Some((before, rest)) = text.split_once(FAILED) else {
+		return Cow::Borrowed(text);
+	};
+	// The parser's own words end at a colon: what follows may be the camera's.
+	let reason = rest.split([':', '\n']).next().unwrap_or_default();
+	// The body may hold this marker too, so only the last one is retina's.
+	let context = rest.rfind("\n\nconn: ").map_or("", |at| &rest[at..]);
+	Cow::Owned(format!("{before}{FAILED}{reason}{context}"))
+}
+
+/// Whether `line` is a row of a hex dump, as in `0010:   72 74 73 70 ...   rtsp...`.
+fn is_hex_dump(line: &str) -> bool {
+	line.split_once(':')
+		.is_some_and(|(offset, _)| offset.len() >= 4 && offset.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Result alias for the RTSP ingest.
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]
-mod tests {
-	use std::time::Duration;
-
-	use super::Error;
-
-	#[test]
-	fn session_failure_finality() {
-		assert!(Error::InvalidUrl("expected the rtsp scheme".into()).is_final());
-		assert!(Error::Unauthorized("401".into()).is_final());
-		assert!(Error::NoSupportedStream("audio/pcmu".into()).is_final());
-		assert!(!Error::Rtsp("connection reset".into()).is_final());
-		assert!(!Error::Stalled(Duration::from_secs(10)).is_final());
-	}
-}
+mod test;

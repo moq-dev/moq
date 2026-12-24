@@ -23,7 +23,8 @@ pub struct Config {
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Client {
-	/// Maximum simultaneously announced broadcasts or namespaces.
+	/// Maximum simultaneously announced broadcasts or namespaces, one sent above several prefixes
+	/// the session asked for counted once for each.
 	#[usage(
 		long = "limits-client-announces",
 		env = "MOQ_LIMITS_CLIENT_ANNOUNCES",
@@ -40,6 +41,16 @@ pub struct Client {
 		setting = "limits.client.tracks"
 	)]
 	pub tracks: usize,
+	/// Maximum ranges the client's moq-lite-07 subscriptions may list at once, beyond the
+	/// first of each. A subscription past it fails alone; the session stays. Peers have no
+	/// such limit, as they subscribe with the ranges of every viewer behind them.
+	#[usage(
+		long = "limits-client-ranges",
+		env = "MOQ_LIMITS_CLIENT_RANGES",
+		default = "1000",
+		setting = "limits.client.ranges"
+	)]
+	pub ranges: usize,
 	/// Bytes of path a client's moq-lite-07 announcements may name in all, e.g. "256KiB".
 	///
 	/// An announcement may copy most of its path from another, so a few bytes on the wire
@@ -73,6 +84,7 @@ impl Default for Client {
 		Self {
 			announces: 1000,
 			tracks: 1000,
+			ranges: 1000,
 			announce_bytes: Size::from(256 << 10),
 			live_edges: Size::from(256 << 20),
 		}
@@ -85,6 +97,7 @@ impl Client {
 		let mut limits = resolve(self.announce_bytes, self.live_edges, "limits.client")?;
 		limits.announces = self.announces;
 		limits.tracks = self.tracks;
+		limits.ranges = Some(self.ranges);
 		Ok(limits)
 	}
 }
@@ -94,7 +107,8 @@ impl Client {
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Peer {
-	/// Maximum simultaneously announced broadcasts or namespaces.
+	/// Maximum simultaneously announced broadcasts or namespaces, one sent above several prefixes
+	/// the session asked for counted once for each.
 	#[usage(
 		long = "limits-peer-announces",
 		env = "MOQ_LIMITS_PEER_ANNOUNCES",
@@ -164,7 +178,7 @@ impl Peer {
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Quic {
-	/// Maximum concurrent QUIC streams the peer may open, per direction.
+	/// Maximum concurrent QUIC streams each side may open, per direction.
 	#[usage(
 		long = "limits-peer-quic-max-streams",
 		env = "MOQ_LIMITS_PEER_QUIC_MAX_STREAMS",
@@ -180,7 +194,7 @@ pub struct Quic {
 		setting = "limits.peer.quic.receive_window"
 	)]
 	pub receive_window: std::num::NonZeroU64,
-	/// Cap on unacknowledged outgoing QUIC data, in bytes.
+	/// Cap on outgoing QUIC data held until acknowledged, in bytes.
 	#[usage(
 		long = "limits-peer-quic-send-window",
 		env = "MOQ_LIMITS_PEER_QUIC_SEND_WINDOW",
@@ -189,7 +203,8 @@ pub struct Quic {
 	)]
 	pub send_window: std::num::NonZeroU64,
 	/// How long a peer link may go unheard before a PING probes it, in place of `[quic]`'s; the
-	/// link counts as stale, and its routes drain, once unheard for twice it. Unset (the
+	/// link counts as stale, and its routes drain, once unheard, or on QUIC not acknowledging, for
+	/// twice it. Unset (the
 	/// default) keeps `[quic]`'s cadence.
 	#[usage(
 		long = "limits-peer-quic-ping-interval",

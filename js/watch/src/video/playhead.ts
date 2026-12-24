@@ -3,7 +3,8 @@ import type * as Catalog from "@moq/hang/catalog";
 
 // How far the incoming rendition may still trail the picture it replaces when we promote it,
 // absorbing scheduling noise so the switch doesn't hinge on landing inside a single frame
-// interval. This is also the largest step backwards a switch can make visible.
+// interval. The decoder holds the old picture until the promoted rendition has one as new, so this
+// also bounds how long a switch can freeze the picture at normal delivery, never a visible step back.
 const SLACK = Duration.millis(100);
 
 /**

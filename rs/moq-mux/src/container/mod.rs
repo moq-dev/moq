@@ -12,17 +12,21 @@
 
 use bytes::Bytes;
 
+mod auto;
 pub(crate) mod captions;
 mod consumer;
 mod declared;
 pub use declared::ReorderError;
 pub(crate) mod decode;
 #[cfg(test)]
+mod decode_test;
+#[cfg(test)]
 mod end_test;
 mod group;
 mod input;
 mod join;
 mod lang;
+mod name;
 mod producer;
 mod source;
 #[cfg(test)]
@@ -42,6 +46,7 @@ pub mod loc;
 pub mod mkv;
 pub mod mp4;
 pub mod raw;
+pub(crate) mod rotation;
 pub mod ts;
 
 pub use consumer::{Consumer, DELAY_MAX, Delay, Playout};

@@ -4,7 +4,7 @@
 
 `moq-rtmp` `Play::accept` resolves the broadcast catalog once instead of opening a second catalog subscription for `FlvExport`, and `moq-hls` `Import::step` fetches variant playlists and segments concurrently instead of sequentially in a `for` loop.
 
-Non-goals: changing RTMP egress `--delay` defaults, HLS `ANCHOR_SEGMENTS`, LL-HLS export (`/quest/0.22.x/ll-hls/README.md`), or public gateway APIs.
+Non-goals: changing RTMP egress `--delay` defaults, HLS `ANCHOR_SEGMENTS`, LL-HLS export, or public gateway APIs.
 
 ## Plan
 
@@ -15,7 +15,3 @@ Two small startup fixes:
 2. **`rs/moq-hls/src/import.rs:1039-1105` (`Import::step`)**: Currently iterates through video variants and audio sequentially in a `for` loop, fetching playlists and segments one by one while holding the catalog reservation. Fetch variants concurrently (bounded concurrency, preserving deterministic ordering of catalog updates) so multi-rendition HLS ingest startup scales with the slowest variant rather than the sum of all variants.
 
 Public API: none. Wire: none.
-
-## Related
-
-- [Low-Latency HLS export](/quest/0.22.x/ll-hls/README.md) - covers LL-HLS egress latency

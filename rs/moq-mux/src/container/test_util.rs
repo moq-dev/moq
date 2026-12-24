@@ -97,6 +97,10 @@ impl Live {
 		})
 	}
 
+	pub(crate) fn consumer(&self) -> moq_net::broadcast::Consumer {
+		self.consumer.clone()
+	}
+
 	pub(crate) async fn source(&self) -> crate::Source {
 		crate::source::announced(&self.consumer).await
 	}
@@ -268,7 +272,12 @@ const DELTA: &[u8] = &[0x41, 0x9a, 0x00, 0x01];
 /// One Annex-B H.264 frame with no duration: SPS + PPS + IDR for a keyframe,
 /// otherwise a single delta slice.
 pub(crate) fn video_frame(timestamp_us: u64, keyframe: bool) -> crate::container::Frame {
-	let nals: &[&[u8]] = if keyframe { &[SPS, PPS, IDR] } else { &[DELTA] };
+	sps_frame(SPS, timestamp_us, keyframe)
+}
+
+/// [`video_frame`] under another SPS, such as one that declares a reorder depth.
+pub(crate) fn sps_frame(sps: &'static [u8], timestamp_us: u64, keyframe: bool) -> crate::container::Frame {
+	let nals: &[&[u8]] = if keyframe { &[sps, PPS, IDR] } else { &[DELTA] };
 	let mut payload = BytesMut::new();
 	for nal in nals {
 		payload.extend_from_slice(&[0, 0, 0, 1]);

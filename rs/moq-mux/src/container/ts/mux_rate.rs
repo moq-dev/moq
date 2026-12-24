@@ -6,8 +6,9 @@
 //! the input's packet count at it. A window publishes a rate only if the samples
 //! agree and bursts or dips outside the sample pace do not recur. Frame-paced VBR
 //! can have identical sample averages despite bursts and dips between PCRs.
-//! A clock break restarts measurement but keeps the rate until the next window
-//! confirms, replaces, or clears it.
+//! A window that holds no constant rate records the multiplex as variable-rate.
+//! A clock break restarts measurement but keeps the verdict until the next window
+//! confirms or replaces it.
 
 /// The PCR clock, in Hz.
 const PCR_HZ: u64 = 27_000_000;
@@ -17,10 +18,6 @@ pub(super) const PACKET_BITS: u64 = 188 * 8;
 pub(super) const PCR_WRAP: u64 = (1 << 33) * 300;
 /// How much PCR time one window spans before it is judged.
 const WINDOW: u64 = 2 * PCR_HZ;
-/// How long a consumer that needs the rate waits for one to be recorded: the window that measures
-/// it. A source that has not recorded one by then has none, or the consumer takes it up when it
-/// does.
-pub(super) const WAIT: std::time::Duration = std::time::Duration::from_nanos(WINDOW * 1_000_000_000 / PCR_HZ);
 /// Intervals are pooled into samples this long before they are compared. One
 /// packet of rounding, or a clock a hardware muxer stamps at half-millisecond
 /// granularity, is a few percent of one 25 ms interval but well inside the
@@ -66,8 +63,12 @@ impl Interval {
 		// pace of its own sample, then check that pace against the window.
 		let sample = self.rate();
 		self.floor.saturating_sub(sample) * 1000 <= sample * AGREEMENT
-			&& self.ceil.is_none_or(|ceil| sample <= ceil)
 			&& sample.abs_diff(rate) * 1000 <= rate * AGREEMENT
+	}
+
+	/// Whether an interval carried fewer packets than the sample's pace.
+	fn dips(&self) -> bool {
+		self.ceil.is_some_and(|ceil| self.rate() > ceil)
 	}
 }
 
@@ -76,7 +77,19 @@ fn rate(packets: u64, ticks: u64) -> u64 {
 	(u128::from(packets) * u128::from(PACKET_BITS) * u128::from(PCR_HZ) / u128::from(ticks)) as u64
 }
 
-/// Tracks the multiplex rate and the value currently recorded for it.
+/// What the windows judged so far say of the multiplex's rate.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Verdict {
+	/// No window has completed.
+	#[default]
+	Unmeasured,
+	/// The last window to settle it held no constant rate.
+	Variable,
+	/// Constant, at this many bits per second.
+	Constant(u64),
+}
+
+/// Tracks the multiplex rate and the verdict currently recorded for it.
 #[derive(Clone, Default)]
 pub(super) struct Meter {
 	/// The last PCR seen, in 27 MHz ticks.
@@ -87,23 +100,38 @@ pub(super) struct Meter {
 	sample: Interval,
 	/// The completed samples of the window being collected.
 	window: Vec<Interval>,
-	/// The rate recorded in the catalog, if any.
-	published: Option<u64>,
+	verdict: Verdict,
 }
 
 impl Meter {
 	/// A meter whose catalog already records `published`, measured on this multiplex before,
-	/// which the next windows confirm, replace, or clear.
+	/// which the next windows confirm or replace.
 	pub fn measured(published: Option<u64>) -> Self {
 		Self {
-			published,
+			verdict: match published {
+				None => Verdict::Unmeasured,
+				Some(0) => Verdict::Variable,
+				Some(rate) => Verdict::Constant(rate),
+			},
 			..Default::default()
 		}
 	}
 
-	/// The rate recorded in the catalog.
+	/// The catalog's `muxRate`: absent until a window completes, zero for a variable rate.
 	pub fn published(&self) -> Option<u64> {
-		self.published
+		match self.verdict {
+			Verdict::Unmeasured => None,
+			Verdict::Variable => Some(0),
+			Verdict::Constant(rate) => Some(rate),
+		}
+	}
+
+	/// The rate the packets are paced at, `None` unless measured as constant.
+	pub fn constant(&self) -> Option<u64> {
+		match self.verdict {
+			Verdict::Constant(rate) => Some(rate),
+			Verdict::Unmeasured | Verdict::Variable => None,
+		}
 	}
 
 	/// Whether a PCR has started measurement on this import's clock.
@@ -153,7 +181,7 @@ impl Meter {
 	}
 
 	/// The clock PID declared a system time-base discontinuity, or the clock PID
-	/// itself changed. No interval spans it, so the window starts over, but the published rate
+	/// itself changed. No interval spans it, so the window starts over, but the verdict
 	/// stands until a window after it judges it: the multiplex's packets keep their pace across a
 	/// break of the clock stamping them.
 	pub fn discontinuity(&mut self) {
@@ -172,37 +200,30 @@ impl Meter {
 		// A hardware clock can wander enough for an isolated burst to need
 		// the drift allowance. Recurring bursts rule out a constant pace.
 		let bursts = window.iter().filter(|s| s.floor > s.rate()).count();
-		let stable = bursts <= 1 && window.iter().all(|s| s.agrees(rate));
-		match self.published {
-			None if stable => {
-				self.published = Some(rate);
-				true
-			}
-			None => false,
+		// So can an isolated dip, which is what a lost datagram leaves.
+		let dips = window.iter().filter(|s| s.dips()).count();
+		let stable = bursts <= 1 && dips <= 1 && window.iter().all(|s| s.agrees(rate));
+		let verdict = match self.verdict {
 			// Loss only lowers a measurement. Recover after one good window, while
 			// tolerating one packet of rounding and retaining downward hysteresis.
-			Some(published) if stable => {
+			Verdict::Constant(published) if stable => {
 				let drifted = if rate > published {
 					rate - published > packet
 				} else {
 					(published - rate) * 1000 > published * DRIFT
 				};
-				if drifted {
-					self.published = Some(rate);
-				}
-				drifted
+				Verdict::Constant(if drifted { rate } else { published })
 			}
+			_ if stable => Verdict::Constant(rate),
 			// An unstable window still holding samples at the published rate is a
 			// glitch in a source that is otherwise the same; one holding none is a
 			// source that stopped being constant-rate.
-			Some(published) => {
-				let gone = bursts > 1 || !window.iter().any(|s| s.agrees(published));
-				if gone {
-					self.published = None;
-				}
-				gone
+			Verdict::Constant(published) if bursts <= 1 && window.iter().any(|s| !s.dips() && s.agrees(published)) => {
+				self.verdict
 			}
-		}
+			_ => Verdict::Variable,
+		};
+		std::mem::replace(&mut self.verdict, verdict) != verdict
 	}
 }
 

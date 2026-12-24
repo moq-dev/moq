@@ -48,7 +48,6 @@ pub mod catalog;
 mod clock;
 pub mod codec;
 pub mod container;
-pub mod echo;
 mod error;
 pub mod estimate;
 pub mod follow;
@@ -75,7 +74,7 @@ pub use linger::Linger;
 pub use pace::Pacer;
 pub use source::{Binding, Source};
 
-/// The track opener a [`Binding`] hands out, awaited through [`kio::Pending`].
+/// What a [`Binding`] hands out: its status, and the track opener awaited through [`kio::Pending`].
 pub mod binding {
-	pub use crate::source::Open;
+	pub use crate::source::{Open, Status};
 }

@@ -770,7 +770,8 @@ pub struct Presence {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub transmitted_bytes: Option<u64>,
 	/// The most broadcasts (moq-transport: namespaces) any one session has held announced
-	/// to us at once.
+	/// to us at once, with those we announce above the prefixes it asks for, as
+	/// [`Limits::announces`](crate::session::Limits::announces) counts them.
 	pub announces_peak: u64,
 	/// The most subscriptions any one session has held on our broadcasts at once.
 	pub subscriptions_peak: u64,
@@ -1895,6 +1896,7 @@ impl Handle {
 		let traffic = Arc::new(SessionTraffic {
 			current: Mutex::new(Current {
 				failure: None,
+				disconnected: false,
 				tier: self.tier.clone(),
 				label,
 				presence,
@@ -2216,6 +2218,8 @@ struct SessionInner {
 /// The tier and label a [`Session`] records under right now.
 struct Current {
 	failure: Option<Failure>,
+	/// The session's end is counted, so nothing counts it or moves it again.
+	disconnected: bool,
 	tier: Tier,
 	label: Path,
 	/// The presence gauge for `(tier, label)`, or `None` for a disabled registry.
@@ -2472,12 +2476,21 @@ impl Session {
 			.failure = Failure::of(err);
 	}
 
+	/// Count the session's end now rather than once its last clone drops, which a broadcast
+	/// it published can delay past its close. For a context that never reconnects.
+	#[cfg(feature = "_relay")]
+	pub fn disconnect(&self) {
+		if let Some(inner) = &self.inner {
+			inner.disconnect();
+		}
+	}
+
 	/// Record later traffic and session presence under `(tier, label)`; a request stays counted where admitted.
 	pub fn retag(&self, tier: Tier, label: impl Into<Path>) {
 		let Some(inner) = &self.inner else { return };
 		let label = label.into();
 		let mut current = inner.traffic.current.lock().unwrap_or_else(PoisonError::into_inner);
-		if current.tier == tier && current.label == label {
+		if current.disconnected || (current.tier == tier && current.label == label) {
 			return;
 		}
 		let presence = inner.registry.session_counters(&tier, &inner.root, &label);
@@ -2734,11 +2747,21 @@ impl SessionInner {
 
 impl Drop for SessionInner {
 	fn drop(&mut self) {
+		self.disconnect();
+	}
+}
+
+impl SessionInner {
+	/// Count the session's end, once.
+	fn disconnect(&self) {
 		// Meters may outlive the session; the ended session is neither idle nor active.
 		if let Some(payload) = &self.traffic.payload {
 			payload.connected.store(false, Ordering::Relaxed);
 		}
-		let current = self.traffic.current.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut current = self.traffic.current.lock().unwrap_or_else(PoisonError::into_inner);
+		if std::mem::replace(&mut current.disconnected, true) {
+			return;
+		}
 		if self.connected
 			&& let Some(presence) = &current.presence
 		{
@@ -3059,9 +3082,8 @@ impl Meter {
 #[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 pub(crate) struct Delivery {
 	meter: Meter,
-	/// Each frame not yet wholly delivered, oldest first: where its payload starts and ends,
-	/// and whether it is the first of its group on this stream.
-	frames: std::collections::VecDeque<PendingFrame>,
+	/// The frames not yet wholly delivered, oldest first.
+	runs: std::collections::VecDeque<Run>,
 	/// The last write boundary, which can split a frame or its header.
 	written: u64,
 	/// Frames beyond the final transmitted prefix, pruned by a reset.
@@ -3083,7 +3105,7 @@ impl Delivery {
 	pub(crate) fn new(meter: Meter) -> Self {
 		Self {
 			meter,
-			frames: Default::default(),
+			runs: Default::default(),
 			opens: true,
 			discarded: Content::default(),
 			written: 0,
@@ -3098,18 +3120,56 @@ impl Delivery {
 	}
 
 	/// A frame whose payload is the stream's `start..start + size`, after every earlier one.
-	pub(crate) fn frame(&mut self, start: u64, size: u64, timestamp: Option<Timestamp>) {
-		self.frames.push_back(PendingFrame {
-			start,
-			end: start + size,
-			opens: std::mem::take(&mut self.opens),
+	///
+	/// `queued` is whether the frame before it has yet to go out, so one packet may carry both and
+	/// one acknowledgment cover them. Only then do they share a [`Run`].
+	pub(crate) fn frame(&mut self, start: u64, size: u64, timestamp: Option<Timestamp>, queued: bool) {
+		let end = start + size;
+		let opens = std::mem::take(&mut self.opens);
+		if queued
+			&& let Some(run) = self.runs.back_mut()
+			// An object that carries no frame has no timestamp, and never counts as dropped.
+			&& run.timestamp.is_some() == timestamp.is_some()
+			&& let Ok(end) = u8::try_from(end - run.first.start)
+		{
+			// The end fits, so the start before it does too.
+			let start = (start - run.first.start) as u8;
+			run.rest.push(Tiny { start, end, opens });
+			if timestamp > run.timestamp {
+				run.timestamp = timestamp;
+			}
+			return;
+		}
+		self.runs.push_back(Run {
+			first: PendingFrame { start, end, opens },
+			rest: Vec::new(),
 			timestamp,
 		});
 	}
 
+	/// Whether a frame ending at stream offset `end` could join the newest [`Run`].
+	pub(crate) fn fits(&self, end: u64) -> bool {
+		self.runs.back().is_some_and(|run| end - run.first.start <= Run::SPAN)
+	}
+
+	/// Whether the newest frame that ended by stream offset `through` shares its [`Run`] with one
+	/// that ended by `after`, so an acknowledgment of `through` answers for both.
+	pub(crate) fn shared(&self, after: u64, through: u64) -> bool {
+		self.runs
+			.iter()
+			.rev()
+			.find(|run| run.first.end <= through)
+			.is_some_and(|run| run.first.end <= after)
+	}
+
+	/// The frames not yet wholly delivered, oldest first, with any delivered ones in the first run.
+	fn frames(&self) -> impl DoubleEndedIterator<Item = PendingFrame> {
+		self.runs.iter().flat_map(Run::frames)
+	}
+
 	/// Whether a frame's payload the stream took before offset `written` waits on delivery.
 	pub(crate) fn waiting(&self, written: u64) -> bool {
-		!self.frames.is_empty() && self.through < written
+		!self.runs.is_empty() && self.through < written
 	}
 
 	/// The stream offset billed through.
@@ -3119,8 +3179,7 @@ impl Delivery {
 
 	/// Whether a frame waiting on delivery ends after stream offset `after`, at or before `through`.
 	pub(crate) fn ends_between(&self, after: u64, through: u64) -> bool {
-		self.frames
-			.iter()
+		self.frames()
 			.rev()
 			.find(|frame| frame.end <= through)
 			.is_some_and(|frame| frame.end > after)
@@ -3135,22 +3194,26 @@ impl Delivery {
 		self.transmit(through);
 		let (mut bytes, mut frames) = (0, 0);
 		let mut newest: Option<Timestamp> = None;
-		while let Some(frame) = self.frames.front() {
-			bytes += frame.payload(self.through, through);
-			if frame.end > through {
+		while let Some(run) = self.runs.front() {
+			for frame in run.frames() {
+				bytes += frame.payload(self.through, through);
+				// An earlier delivery into this run counted the frames before it.
+				if frame.end > self.through && frame.end <= through {
+					frames += 1;
+					if frame.opens {
+						self.meter.group();
+					}
+				}
+			}
+			if run.end() > through {
 				break;
 			}
-			frames += 1;
-			if let Some(time) = frame.timestamp
-				&& newest.is_none_or(|prev| time > prev)
-			{
-				newest = Some(time);
+			if run.timestamp > newest {
+				newest = run.timestamp;
 			}
-			if frame.opens {
-				self.meter.group();
-			}
-			self.frames.pop_front();
+			self.runs.pop_front();
 		}
+		release(&mut self.runs);
 		if let (Some((frontier, group)), Some(time)) = (&self.meter.frontier, newest) {
 			frontier.ack(*group, time);
 		}
@@ -3159,28 +3222,29 @@ impl Delivery {
 		self.meter.delivered(bytes);
 	}
 
-	/// Keep only frame boundaries covering transmitted data. A partially sent frame
-	/// keeps its original end so its last transmitted byte cannot complete it.
+	/// Keep only the runs covering transmitted data. A partially sent frame keeps its original
+	/// end so its last transmitted byte cannot complete it.
 	pub(crate) fn after_reset(&mut self, sent: u64, acked: u64) {
 		self.transmit(sent);
 		self.deliver(acked.min(sent));
-		while self
-			.frames
-			.back()
-			.is_some_and(|frame| frame.start >= sent && frame.end > sent)
+		while let Some(run) = self
+			.runs
+			.pop_back_if(|run| run.first.start >= sent && run.first.end > sent)
 		{
-			let frame = self.frames.pop_back().unwrap();
-			frame.discard(self.through, self.written, &mut self.discarded);
+			run.discard(self.through, self.written, &mut self.discarded);
 		}
-		if self.frames.capacity() > self.frames.len() * 2 {
-			self.frames.shrink_to_fit();
-		}
+		release(&mut self.runs);
+	}
+
+	/// The records held for frames not yet delivered, and the room for them.
+	#[cfg(test)]
+	pub(crate) fn records(&self) -> (usize, usize) {
+		(self.runs.len(), self.runs.capacity())
 	}
 
 	/// Whether stream offset `written` falls strictly within a waiting frame's payload.
 	pub(crate) fn within(&self, written: u64) -> bool {
-		self.frames
-			.iter()
+		self.frames()
 			.rev()
 			.find(|frame| frame.start < written)
 			.is_some_and(|frame| frame.end > written)
@@ -3189,7 +3253,7 @@ impl Delivery {
 	/// Whether a frame's payload the stream took before offset `written` has yet to count as
 	/// transmitted.
 	pub(crate) fn untransmitted(&self, written: u64) -> bool {
-		self.sent < written && self.frames.back().is_some_and(|frame| frame.end > self.sent)
+		self.sent < written && self.runs.back().is_some_and(|run| run.end() > self.sent)
 	}
 
 	/// Count the session's payload before stream offset `through` as transmitted, which never
@@ -3198,11 +3262,12 @@ impl Delivery {
 		if through <= self.sent {
 			return;
 		}
-		// Frames wholly transmitted stay queued for their acknowledgment; skip them.
-		let first = self.frames.partition_point(|frame| frame.end <= self.sent);
+		// Runs wholly transmitted stay queued for their acknowledgment; skip them.
+		let first = self.runs.partition_point(|run| run.end() <= self.sent);
 		let bytes: u64 = self
-			.frames
+			.runs
 			.range(first..)
+			.flat_map(Run::frames)
 			.take_while(|frame| frame.start < through)
 			.map(|frame| frame.payload(self.sent, through))
 			.sum();
@@ -3211,26 +3276,83 @@ impl Delivery {
 	}
 }
 
+/// Return the room a drained burst left behind, or each stream would keep its largest. Shrinking
+/// to twice what remains keeps the copying linear in what was queued.
+pub(crate) fn release<T>(queue: &mut std::collections::VecDeque<T>) {
+	// As much as a queue first allocates, so a stream with little in flight never reallocates.
+	const SPARE: usize = 4;
+	if queue.capacity() > SPARE.max(queue.len() * 4) {
+		queue.shrink_to(SPARE.max(queue.len() * 2));
+	}
+}
+
+/// Consecutive frames few enough stream bytes apart that one packet may carry them all, so many
+/// tiny frames cost memory for the bytes in flight rather than for each frame.
+struct Run {
+	first: PendingFrame,
+	/// The frames after the first, each ending within [`Self::SPAN`] of the first's start.
+	rest: Vec<Tiny>,
+	/// The newest timestamp among the frames.
+	timestamp: Option<Timestamp>,
+}
+
+/// A frame's payload as offsets from the start of its [`Run`].
+struct Tiny {
+	start: u8,
+	end: u8,
+	opens: bool,
+}
+
+impl Run {
+	/// The most stream bytes several frames share a run over, and so the most a delivered frame
+	/// can wait on the packet after its own. That is about a tenth of the 1200 bytes every QUIC
+	/// path carries (RFC 9000 section 14), and leaves all but tiny frames a run of their own.
+	const SPAN: u64 = 128;
+
+	fn end(&self) -> u64 {
+		self.rest
+			.last()
+			.map_or(self.first.end, |frame| self.first.start + u64::from(frame.end))
+	}
+
+	fn frames(&self) -> impl DoubleEndedIterator<Item = PendingFrame> {
+		let start = self.first.start;
+		std::iter::once(self.first).chain(self.rest.iter().map(move |frame| PendingFrame {
+			start: start + u64::from(frame.start),
+			end: start + u64::from(frame.end),
+			opens: frame.opens,
+		}))
+	}
+
+	/// Count what `written` bytes of the stream took of the frames not delivered by `acked`.
+	fn discard(&self, acked: u64, written: u64, dropped: &mut Content) {
+		// A status-only object carries no frame.
+		if self.timestamp.is_none() {
+			return;
+		}
+		for frame in self.frames() {
+			// A partially delivered frame still counts once. Only its missing
+			// suffix contributes bytes.
+			if frame.end > acked && (frame.start < written || frame.end <= written) {
+				dropped.bytes += frame.payload(acked, written);
+				dropped.frames += 1;
+			}
+		}
+	}
+}
+
+#[derive(Clone, Copy)]
 struct PendingFrame {
 	start: u64,
 	end: u64,
+	/// Whether it is the first of its group on the stream.
 	opens: bool,
-	timestamp: Option<Timestamp>,
 }
 
 impl PendingFrame {
 	/// Payload overlapping a stream interval, excluding the frame header.
 	fn payload(&self, from: u64, through: u64) -> u64 {
 		self.end.min(through).saturating_sub(self.start.max(from))
-	}
-
-	fn discard(&self, acked: u64, written: u64, dropped: &mut Content) {
-		// A partially delivered frame still counts once. Only its missing
-		// suffix contributes bytes. A status-only object carries no frame.
-		if self.timestamp.is_some() && (self.start < written || self.end <= written) {
-			dropped.bytes += self.payload(acked, written);
-			dropped.frames += 1;
-		}
 	}
 }
 
@@ -3241,8 +3363,8 @@ impl Drop for Delivery {
 		if self.meter.frontier.is_some()
 			&& let Some(counters) = self.meter.counters()
 		{
-			for frame in &self.frames {
-				frame.discard(self.through, self.written, &mut self.discarded);
+			for run in &self.runs {
+				run.discard(self.through, self.written, &mut self.discarded);
 			}
 			if self.discarded.frames > 0 {
 				self.discarded.groups = 1;

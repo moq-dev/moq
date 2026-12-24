@@ -62,12 +62,33 @@ while let Some(request) = server.accept().await {
 }
 ```
 
+### One port with QUIC
+
+With the `demux` feature, `Server::feed` serves SRT on a QUIC listener's port instead of binding its own:
+pass it the `moq_tokio::quic::demux::Demux::srt` feed of the demux the QUIC
+server runs (`moq_relay::Relay::srt` for an embedded relay). The demux sends
+each SRT caller's handshake to the feed, and the listener pins the caller's
+address to SRT once the handshake completes, so the rest of its session reaches
+SRT whatever its first byte, while QUIC from any other address stays QUIC.
+
+```rust
+let mut server = moq_srt::Server::feed(relay.srt().expect("tokio serves QUIC"), moq_srt::Config::default())?;
+```
+
 ### Rate caps
 
 Set `Import::rate` to a `moq_net::bandwidth::Limit` to cap the MPEG-TS a
 publisher sends. SRT has no receiver backpressure, so a publisher past the cap
-plus its burst is closed with `Error::RateLimited`. The limit is live: changing
-it applies to every session that shares it.
+plus its burst is closed with `Error::RateLimited`.
+
+Set `Export::rate` to cap the media a player pulls or a dial-out restream sends,
+retransmissions included. A group that starts past the cap plus its burst is
+skipped whole, and one that started is paced to its end. MPEG-TS, SRT, and UDP
+overhead is not counted, except that a passthrough multiplex counts whole TS
+packets. Traffic stats still count a skipped group; `Export::wire` counts what
+was sent.
+
+Either limit is live: changing it applies to every session that shares it.
 
 ### Encryption
 

@@ -292,6 +292,21 @@ impl std::fmt::Debug for DmaBuf {
 	}
 }
 
+#[cfg(any(test, feature = "vaapi", feature = "pipewire"))]
+#[cfg(target_os = "linux")]
+impl DmaBufLayout {
+	/// Whether [`DmaBuf::adopt`] takes this layout.
+	pub(crate) fn validate(&self) -> Result<(), Error> {
+		self.size.validate("DMA-BUF")?;
+		if self.planes.is_empty() || self.planes.len() > 4 || self.planes.iter().any(|plane| plane.stride == 0) {
+			return Err(Error::Unsupported(
+				"DMA-BUF requires one to four planes with non-zero strides".into(),
+			));
+		}
+		Ok(())
+	}
+}
+
 #[cfg(target_os = "linux")]
 impl DmaBuf {
 	/// Retain an external DMA-BUF and its producer's release guard.
@@ -305,6 +320,7 @@ impl DmaBuf {
 
 	#[cfg(any(test, feature = "vaapi", feature = "v4l2", feature = "pipewire"))]
 	pub(crate) fn adopt(layout: DmaBufLayout, inner: Arc<dyn DmaBufFrame>) -> Result<Self, Error> {
+		layout.validate()?;
 		let DmaBufLayout {
 			format,
 			modifier,
@@ -312,12 +328,6 @@ impl DmaBuf {
 			planes,
 			color,
 		} = layout;
-		size.validate("DMA-BUF")?;
-		if planes.is_empty() || planes.len() > 4 || planes.iter().any(|plane| plane.stride == 0) {
-			return Err(Error::Unsupported(
-				"DMA-BUF requires one to four planes with non-zero strides".into(),
-			));
-		}
 		Ok(Self {
 			format,
 			modifier,
@@ -1068,10 +1078,8 @@ impl I420 {
 
 	/// Pack strided Y/U/V planes (4:2:0, full-size luma, half-size chroma) into a
 	/// tightly-packed I420 buffer. `y_stride` / `uv_stride` are the source row
-	/// strides, which a decoder may pad wider than the visible width. Used by the
-	/// software H.264 decode backend, whose `DecodedYUV` exposes strided planes.
-	/// Width and height must be even (4:2:0 chroma).
-	#[cfg(any(test, feature = "openh264"))]
+	/// strides, which a decoder may pad wider than the visible width; the last row
+	/// may end at its last sample. Width and height must be even (4:2:0 chroma).
 	pub(crate) fn from_planes(
 		y: &[u8],
 		u: &[u8],
@@ -1090,10 +1098,12 @@ impl I420 {
 			)));
 		}
 		let y_need = y_stride
-			.checked_mul(h)
+			.checked_mul(h - 1)
+			.and_then(|len| len.checked_add(w))
 			.ok_or_else(|| Error::codec(anyhow::anyhow!("I420 {size}: luma plane length overflows")))?;
 		let uv_need = uv_stride
-			.checked_mul(ch)
+			.checked_mul(ch - 1)
+			.and_then(|len| len.checked_add(cw))
 			.ok_or_else(|| Error::codec(anyhow::anyhow!("I420 {size}: chroma plane length overflows")))?;
 		if y.len() < y_need || u.len() < uv_need || v.len() < uv_need {
 			return Err(Error::codec(anyhow::anyhow!(
@@ -1181,7 +1191,8 @@ impl I420 {
 	/// PipeWire capture paths, and by the VAAPI decoder.
 	#[cfg(any(
 		target_os = "windows",
-		all(target_os = "linux", any(feature = "pipewire", feature = "vaapi"))
+		all(target_os = "linux", any(feature = "pipewire", feature = "vaapi")),
+		all(target_os = "linux", feature = "nvidia", test)
 	))]
 	pub(crate) fn from_nv12(nv12: &[u8], size: Size) -> Result<Self, Error> {
 		size.validate("NV12 frame")?;
@@ -1308,7 +1319,8 @@ pub(crate) fn interleave_uv(u: &[u8], v: &[u8], uv: &mut [u8]) {
 /// [`interleave_uv`].
 #[cfg(any(
 	target_os = "windows",
-	all(target_os = "linux", any(feature = "pipewire", feature = "vaapi"))
+	all(target_os = "linux", any(feature = "pipewire", feature = "vaapi")),
+	all(target_os = "linux", feature = "nvidia", test)
 ))]
 pub(crate) fn deinterleave_uv(uv: &[u8], u: &mut [u8], v: &mut [u8]) {
 	for (pair, (u, v)) in uv.as_chunks::<2>().0.iter().zip(u.iter_mut().zip(v)) {
@@ -3710,6 +3722,16 @@ mod tests {
 		assert_eq!(frame.y(), &(1..=16).collect::<Vec<_>>());
 		assert_eq!(frame.u(), &[21, 22, 23, 24]);
 		assert_eq!(frame.v(), &[31, 32, 33, 34]);
+
+		// The last row may stop at its last sample, but no sooner.
+		let size = Size::new(4, 4);
+		let trimmed = I420::from_planes(&y[..25], &u[..6], &v[..6], 7, 4, size).unwrap();
+		assert_eq!(trimmed.data(), frame.data());
+		assert!(I420::from_planes(&y[..24], &u, &v, 7, 4, size).is_err());
+		assert!(I420::from_planes(&y, &u, &v[..5], 7, 4, size).is_err());
+
+		let packed = I420::from_planes(frame.y(), frame.u(), frame.v(), 4, 2, size).unwrap();
+		assert_eq!(packed.data(), frame.data());
 	}
 
 	/// The conversion picks its matrix by resolution, matching what a player

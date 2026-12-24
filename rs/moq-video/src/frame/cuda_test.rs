@@ -159,7 +159,7 @@ async fn vulkan_cuda_convert_resize_encode() {
 	// At the same size the fill is a copy, which must be exact.
 	let mut same = Target::new(&ctx, size).expect("CUDA target");
 	same.fill(&converted).expect("GPU copy");
-	let copied = same.frame().download_i420().unwrap();
+	let copied = download(&same);
 	assert!(
 		copied.y() == actual.y() && copied.u() == actual.u() && copied.v() == actual.v(),
 		"a same-size fill changed the samples"
@@ -168,10 +168,7 @@ async fn vulkan_cuda_convert_resize_encode() {
 
 	let mut target = Target::new(&ctx, sd).expect("CUDA target");
 	target.fill(&converted).expect("GPU resize");
-	let scaled = target.frame().clone();
-	assert_eq!(scaled.size(), sd);
-	assert_eq!(scaled.color(), Some(color));
-	let actual = scaled.download_i420().unwrap();
+	let actual = download(&target);
 	let expected_sd = expected.resize(sd).unwrap();
 	eprintln!(
 		"resize mae y={} u={} v={}",
@@ -209,7 +206,7 @@ async fn vulkan_cuda_convert_resize_encode() {
 	drop(third.convert(&frame).expect("convert into a reused buffer"));
 	eprintln!("pool bound held at capacity 3");
 
-	drop((converted, second, scaled, target, frame));
+	drop((converted, second, target, frame));
 	let slot = completion.wait().await.expect("completion worker stopped");
 	drop(slot);
 
@@ -665,6 +662,19 @@ fn cuda_resize_matches_cpu() {
 	// SAFETY: the frame's buffer is exactly host.len() bytes.
 	unsafe { result::memcpy_htod_sync(frame.device_ptr(), &host) }.unwrap();
 
+	// A consumer can request packed NV12 without copying the source padding.
+	assert_eq!(frame.device_ordinal(), ctx.ordinal());
+	let packed = Frames::new(&ctx).alloc(Size::new(w, h), w).unwrap();
+	let stream = ctx.new_stream().unwrap();
+	let dst = Destination {
+		ptr: packed.device_ptr(),
+		len: packed.buf.len,
+		pitch: w,
+	};
+	// SAFETY: packed is a distinct allocation of that length on this stream's device.
+	unsafe { frame.copy_to_device(dst, stream.cu_stream().cast()) }.unwrap();
+	assert_eq!(packed.download_i420().unwrap().data, src_i420.data);
+
 	let scaled = frame.resize(Size::new(160, 120)).unwrap();
 	let gpu = scaled.download_i420().unwrap();
 	let cpu = src_i420.resize(Size::new(160, 120)).unwrap();
@@ -673,6 +683,12 @@ fn cuda_resize_matches_cpu() {
 	assert!(mae(gpu.y(), cpu.y()) < 4, "GPU and CPU luma disagree");
 	assert!(mae(gpu.u(), cpu.u()) < 4, "GPU and CPU u disagree");
 	assert!(mae(gpu.v(), cpu.v()) < 4, "GPU and CPU v disagree");
+}
+
+/// The picture in `target`, read back to the CPU.
+fn download(target: &Target) -> I420 {
+	let buffer = target.buffer();
+	I420::from_nv12(&buffer.download().unwrap(), Size::new(buffer.width(), buffer.height())).unwrap()
 }
 
 fn gray_frame(pool: &Frames) -> Frame {
@@ -716,4 +732,33 @@ fn resize_reuses_kernels_between_frames() {
 	assert!(Arc::ptr_eq(&first.upgrade().unwrap(), &kernels(&ctx).unwrap()));
 	drop(pool);
 	assert!(first.upgrade().is_none());
+}
+
+/// The refusals need no GPU, so they run on every host.
+#[test]
+fn copy_destination_must_hold_the_frame() {
+	let size = Size::new(320, 240);
+	let exact = Destination {
+		ptr: 0x1000,
+		len: 512 * 240 * 3 / 2,
+		pitch: 512,
+	};
+	exact.check(size).unwrap();
+
+	// One byte short of the last row.
+	let short = Destination {
+		len: exact.len - 1,
+		..exact
+	};
+	assert!(short.check(size).unwrap_err().to_string().contains("needs 184320"));
+
+	// The same buffer after the stream grew to a taller picture.
+	assert!(exact.check(Size::new(320, 360)).is_err());
+
+	// Rows would overlap, however long the buffer is.
+	let narrow = Destination { pitch: 319, ..exact };
+	assert!(narrow.check(size).unwrap_err().to_string().contains("pitch 319"));
+
+	let null = Destination { ptr: 0, ..exact };
+	assert!(null.check(size).unwrap_err().to_string().contains("null"));
 }

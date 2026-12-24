@@ -6,7 +6,7 @@ use std::{
 	collections::{HashMap, VecDeque},
 	ops::Bound,
 	sync::{
-		Arc,
+		Arc, OnceLock,
 		atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 	},
 	task::{Poll, ready},
@@ -418,7 +418,7 @@ fn fetch_largest(track: &track::Consumer, joined: bool) -> Option<Location> {
 	let known = track.is_live() || ends_at_latest(track);
 	let has_reported = track.reported_object().is_some();
 	match !joined && (known || has_reported) {
-		true => live_edge(track).largest,
+		true => held_edge(track).largest,
 		false => None,
 	}
 }
@@ -505,7 +505,7 @@ fn poll_settle(
 	if joined || !track.is_live() {
 		return Poll::Pending;
 	}
-	let live = live_edge(track);
+	let live = held_edge(track);
 	let reported = largest_filter.then(|| track.reported_frame()).flatten();
 	if live
 		.latest
@@ -1643,15 +1643,22 @@ impl SubscribeServe {
 		loop {
 			*self = match std::mem::replace(self, SubscribeServe::Done) {
 				SubscribeServe::Open { mut request, mut state } => match request.poll(waiter, &mut state) {
-					Poll::Ready(Ok(SubscribeEnd::PublishDone(finished))) => request.publish_done(finished),
+					Poll::Ready(Ok(SubscribeEnd::PublishDone(finished))) => {
+						tracing::debug!(id = %request.msg.request_id, streams = finished.streams, "subscribe finished");
+						request.publish_done(finished)
+					}
 					Poll::Ready(Ok(SubscribeEnd::Refuse)) => {
+						tracing::debug!(id = %request.msg.request_id, "subscribe refused");
 						SubscribeServe::Refuse(super::request_stream::Reject::buffered(request.stream, Ok(())))
 					}
-					Poll::Ready(Ok(SubscribeEnd::Release)) => SubscribeServe::Release {
-						publisher: request.publisher,
-						credit: request.credit,
-						_stream: request.stream,
-					},
+					Poll::Ready(Ok(SubscribeEnd::Release)) => {
+						tracing::debug!(id = %request.msg.request_id, "subscribe withdrawn");
+						SubscribeServe::Release {
+							publisher: request.publisher,
+							credit: request.credit,
+							_stream: request.stream,
+						}
+					}
 					Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
 					Poll::Pending => {
 						*self = SubscribeServe::Open { request, state };
@@ -2258,7 +2265,7 @@ impl Serving {
 							.filter(|_| request.msg.forward && Filter::is_draft20(version))
 							.map(|fill| Fill {
 								run: RunFill::new(
-									fill_range(fill, request.msg.filter, edge.largest),
+									fill_range(fill, request.msg.filter, edge),
 									cache,
 									serve.ranking.request_id,
 								),
@@ -2607,11 +2614,12 @@ impl SubscribeTrack {
 		let fill = msg
 			.fill
 			.filter(|_| msg.forward && Filter::is_draft20(publisher.version))
-			.map(|fill| fill_range(fill, msg.filter, edge.largest));
+			.map(|fill| fill_range(fill, msg.filter, edge));
 		if let Some(next) = range.fill_tail(fill, edge) {
 			range.start = Some(next);
 		}
-		range.request(&mut subscription, msg.filter, edge);
+		let knows_edge = subscribed.knows_edge(&kio::Waiter::noop());
+		range.request(&mut subscription, msg.filter, edge, knows_edge);
 		let _ = subscribed.update(subscription);
 		// Serve the track while reading updates; only abrupt closure cancels on draft-22. A
 		// fill or joining FETCH ranks in the same subscription as the group it carries.
@@ -3272,7 +3280,7 @@ impl Publisher {
 			session,
 			self_origin: crate::Hop::from(origin.node()),
 			// Serving the peer is not a local reader asking to discover anything.
-			origin: origin.serving().ingress(peer_node),
+			origin: origin.serving(),
 			control,
 			peer_node,
 			peer_setup,
@@ -3427,11 +3435,12 @@ impl Publisher {
 				}
 				tracing::debug!(message = ?msg, "received subscribe");
 				let gate = this.origin.request_gate(&this.auth, &msg.track_namespace, None);
+				let id = msg.request_id;
 				let mut task = this.serve_subscribe_stream(stream, msg.into_owned(), gate);
 				let mut serve = serve;
 				Box::new(move |waiter: &kio::Waiter| {
 					if let Err(err) = ready!(task.poll(waiter)) {
-						tracing::debug!(%err, "subscribe stream error");
+						tracing::debug!(%id, %err, "subscribe stream error");
 					}
 					drop(serve.take());
 					Poll::Ready(())
@@ -4226,7 +4235,8 @@ impl Publisher {
 				accepted: false,
 				queued: false,
 				pending: Some(NamespacePending::Writing { _auth: None }),
-				waiter: None,
+				waker: ns.woken.waker(suffix),
+				park: kio::Park::default(),
 			},
 		);
 		Ok(Refused::No)
@@ -4375,38 +4385,40 @@ impl Publisher {
 			let Some(request) = requests.get_mut(&suffix) else {
 				continue;
 			};
-			// Kept on the request, so its registrations outlive this pass.
-			let request_waiter = request
-				.waiter
-				.get_or_insert_with(|| kio::Waiter::new(woken.waker(suffix.clone())));
-			let written = request.stream.writer.poll_flush(request_waiter);
-			if matches!(&written, Poll::Ready(Ok(())))
-				&& matches!(request.pending, Some(NamespacePending::Writing { .. }))
-			{
-				let deadline = now.saturating_add(ADVERTISE_TIMEOUT);
-				request.pending = Some(NamespacePending::Answer(deadline));
-				inflight.push_back((deadline, suffix.clone()));
-			}
-			let answer = match written {
-				Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-				Poll::Ready(Ok(())) if request.answer.is_some() => Poll::Ready(Ok(request.answer.take())),
-				_ => loop {
-					let answer = request.messages.poll_next(&mut request.stream.reader, request_waiter);
-					match answer {
-						Poll::Ready(Ok(Some(_))) if request.answer.is_some() => {
-							break Poll::Ready(Err(request.messages.failed(Error::UnexpectedMessage)));
+			// Parked on the request, so its registrations outlive this pass while it waits.
+			let cx = std::task::Context::from_waker(&request.waker);
+			let answer = request.park.poll(&cx, |waiter| {
+				let written = request.stream.writer.poll_flush(waiter);
+				if matches!(&written, Poll::Ready(Ok(())))
+					&& matches!(request.pending, Some(NamespacePending::Writing { .. }))
+				{
+					let deadline = now.saturating_add(ADVERTISE_TIMEOUT);
+					request.pending = Some(NamespacePending::Answer(deadline));
+					inflight.push_back((deadline, suffix.clone()));
+				}
+				match written {
+					Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+					Poll::Ready(Ok(())) if request.answer.is_some() => Poll::Ready(Ok(request.answer.take())),
+					_ => loop {
+						let answer = request.messages.poll_next(&mut request.stream.reader, waiter);
+						match answer {
+							Poll::Ready(Ok(Some(_))) if request.answer.is_some() => {
+								break Poll::Ready(Err(request.messages.failed(Error::UnexpectedMessage)));
+							}
+							Poll::Ready(Ok(Some(framed)))
+								if written.is_pending() && framed.0 == ietf::RequestOk::ID =>
+							{
+								// An early OK must not admit another update or replacement behind
+								// this blocked write. Keep one, while still reading peer terminals.
+								request.answer = Some(framed);
+							}
+							answer => break answer,
 						}
-						Poll::Ready(Ok(Some(framed))) if written.is_pending() && framed.0 == ietf::RequestOk::ID => {
-							// An early OK must not admit another update or replacement behind
-							// this blocked write. Keep one, while still reading peer terminals.
-							request.answer = Some(framed);
-						}
-						answer => break answer,
-					}
-				},
-			};
+					},
+				}
+			});
 			if let Poll::Ready(answer) = answer {
-				// The rest stay woken for the next pass.
+				// The rest stay woken for the next pass, and so does this one, whose park let go.
 				woken.suffixes.lock().unwrap().append(&mut suffixes);
 				let answer = answer.and_then(|answer| {
 					if answer.is_some() && request.pending.is_none() {
@@ -4740,7 +4752,7 @@ impl Publisher {
 /// group can carry the END_OF_TRACK inline.
 #[derive(Default)]
 struct Terminal {
-	end: std::sync::OnceLock<track::Position>,
+	end: OnceLock<track::Position>,
 	/// A group stream carrying the marker was acknowledged, so no standalone one is needed.
 	sent: AtomicBool,
 }
@@ -4764,8 +4776,22 @@ struct FillTail {
 struct LiveGroup {
 	key: u64,
 	slice: GroupSlice,
-	/// Set once a narrowing gave the stream up before its FIN.
-	retired: Arc<AtomicBool>,
+	fate: Arc<OnceLock<Fate>>,
+}
+
+/// How a group's stream ended, unset while it still owes objects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fate {
+	/// A narrowing gave it up before its FIN.
+	Retired,
+	/// It sent every object it covers, then its FIN.
+	Finished,
+}
+
+/// The stream carrying on from the last fill, in the group just below the floor it raised.
+struct Filled {
+	start: Location,
+	fate: Arc<OnceLock<Fate>>,
 }
 
 /// Resolve a request's broadcast while the peer still wants the answer, `None` once the
@@ -6369,7 +6395,7 @@ impl TrackStatusOpen {
 						}
 						if let Some(properties) = properties.take() {
 							let ok = ietf::TrackStatusOk {
-								largest: live_edge(track).largest,
+								largest: held_edge(track).largest,
 								properties,
 							};
 							if let Err(err) = stream.writer.buffer_message(ietf::TrackStatusOk::ID, &ok) {
@@ -7197,8 +7223,9 @@ struct TrackServe {
 	version: Version,
 	range: ServeRange,
 	requested: ServeRange,
-	/// The live cursor's lowest group, which a fill-only update never lowers.
+	/// The live cursor's lowest group, which only a widening filter lowers.
 	floor: u64,
+	filled: Option<Filled>,
 	/// Active group streams also observe narrowing, even while waiting for another frame.
 	bounds: kio::Producer<ServeRange>,
 	filter: Filter,
@@ -7264,14 +7291,17 @@ struct DatagramForward {
 impl TrackServe {
 	fn new(
 		session: Transport,
-		track: track::Subscriber,
+		mut track: track::Subscriber,
 		request_id: RequestId,
 		version: Version,
 		range: ServeRange,
 	) -> Self {
 		let floor = match range.start {
 			Some(start) => start.group,
-			None => track.latest_key().unwrap_or(0),
+			None => track
+				.latest_key()
+				.max(track.peek_largest().map(|largest| largest.group))
+				.unwrap_or(0),
 		};
 		let end = range.end.map_or(Bound::Unbounded, |end| Bound::Included(end.group));
 		let track = track.with_range((Bound::Included(floor), end));
@@ -7303,6 +7333,7 @@ impl TrackServe {
 			range,
 			requested: range,
 			floor,
+			filled: None,
 			bounds: kio::Producer::new(range),
 			filter: Filter::Unfiltered,
 			opening: None,
@@ -7352,6 +7383,7 @@ impl TrackServe {
 	fn update_range(&mut self, update: &super::request_stream::Update) -> Result<Option<SubscriptionFill>, Error> {
 		let cache = self.track.consume();
 		let edge = live_edge(&cache);
+		let previous = self.requested;
 		if let Some(filter) = update.filter {
 			self.filter = filter;
 			// Unfiltered on an update widens back to zero. A fresh live join here
@@ -7371,21 +7403,35 @@ impl TrackServe {
 		let mut subscription = self.track.subscription();
 		// Only a new filter moves the request: the edge an old one resolved against has moved.
 		if update.filter.is_some() {
-			range.request(&mut subscription, self.filter, edge);
+			let knows_edge = self.track.knows_edge(&kio::Waiter::noop());
+			range.request(&mut subscription, self.filter, edge, knows_edge);
 		}
 		self.track.update(subscription)?;
-		let fill = update.fill.map(|fill| fill_range(fill, self.filter, edge.largest));
+		let fill = update.fill.map(|fill| fill_range(fill, self.filter, edge));
+		// Below its floor the live cursor already passed every group or never owned it, so
+		// only a filter reaching outside the previous range lowers it: a fill-only or
+		// narrowing update would hand those groups out a second time.
+		let keep_floor = update.filter.is_none() || previous.contains(range);
+		if !keep_floor {
+			self.filled = None;
+		}
+		let options = group::Fetch {
+			priority: self.track.subscription().policy().priority,
+			..Default::default()
+		};
+		let tail = |start: Location| {
+			Box::new(FillTail {
+				start,
+				fetch: cache.fetch_group(start.group, options).into_inner(),
+			})
+		};
 		if let Some(next) = range.fill_tail(fill, edge) {
-			let options = group::Fetch {
-				priority: self.track.subscription().policy().priority,
-				..Default::default()
-			};
 			// A stream still serving this group from the fill's edge keeps what it covers, so
 			// the tail resumes where that stream stops and nothing goes out twice.
 			let live = self.live.as_ref().filter(|live| {
 				live.key == next.group
 					&& live.slice.skip <= next.object
-					&& !live.retired.load(Ordering::Relaxed)
+					&& live.fate.get() != Some(&Fate::Retired)
 					&& !range.excludes(live.key, live.slice)
 			});
 			let start = match live {
@@ -7395,29 +7441,52 @@ impl TrackServe {
 				}),
 				None => Some(next),
 			};
-			self.tail = start
-				.filter(|start| {
-					range.end.is_none_or(|end| {
-						end.group > start.group
-							|| (end.group == start.group && end.object.is_none_or(|object| object >= start.object))
-					})
-				})
-				.map(|start| {
-					Box::new(FillTail {
-						start,
-						fetch: cache.fetch_group(start.group, options).into_inner(),
-					})
-				});
+			let start = start.filter(|start| range.reaches(*start));
+			self.filled = match (start, live) {
+				(Some(start), _) => Some(Filled {
+					start,
+					fate: Default::default(),
+				}),
+				(None, Some(live)) => Some(Filled {
+					start: Location {
+						group: live.key,
+						object: live.slice.skip,
+					},
+					fate: live.fate.clone(),
+				}),
+				(None, None) => None,
+			};
+			self.tail = start.map(tail);
 			// The tail has its own cursor: fetched groups are not live arrival entries.
 			range.start = Some(Location {
 				group: next.group.saturating_add(1),
 				object: 0,
 			});
+		} else if update.filter.is_some()
+			&& let Some(filled) = &mut self.filled
+			&& filled.fate.get() != Some(&Fate::Finished)
+			&& range.excludes(
+				filled.start.group,
+				GroupSlice {
+					skip: filled.start.object,
+					until: self.range.slice(filled.start.group).until,
+				},
+			) {
+			// The narrowing retires that stream, so another serves what is still selected of
+			// its group. It starts over rather than where the old one got to: the reset drops
+			// whatever was in flight.
+			let start = range.start.map_or(filled.start, |start| start.max(filled.start));
+			self.tail = None;
+			if start.group == filled.start.group && range.reaches(start) {
+				*filled = Filled {
+					start,
+					fate: Default::default(),
+				};
+				self.tail = Some(tail(start));
+			}
 		}
 		let mut start = range.start.map_or(0, |start| start.group);
-		// Below its floor the live cursor already passed every group or never owned it, so
-		// lowering it for a fill-only update would hand those groups out a second time.
-		if update.filter.is_none() {
+		if keep_floor {
 			start = start.max(self.floor);
 		}
 		self.floor = start;
@@ -7582,12 +7651,12 @@ impl TrackServe {
 			group: key,
 			object: slice.skip,
 		});
-		let retired = Arc::new(AtomicBool::new(false));
+		let fate = Arc::new(OnceLock::new());
 		if self.live.as_ref().is_none_or(|live| key >= live.key) {
 			self.live = Some(LiveGroup {
 				key,
 				slice,
-				retired: retired.clone(),
+				fate: fate.clone(),
 			});
 		}
 		let gap = self.track.skipped_below(key);
@@ -7595,7 +7664,7 @@ impl TrackServe {
 			.gapped(gap)
 			.counted(self.opened.clone())
 			.terminal(self.terminal.clone())
-			.bounded(self.bounds.consume(), retired)
+			.bounded(self.bounds.consume(), fate)
 	}
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
@@ -7644,13 +7713,17 @@ impl TrackServe {
 								.filter(|end| end.group == tail.start.group)
 								.and_then(|end| end.object)
 								.map(|end| end.saturating_add(1));
-							self.opening = Some(self.serve_group(
+							let opening = self.serve_group(
 								group,
 								GroupSlice {
 									skip: tail.start.object,
 									until,
 								},
-							));
+							);
+							if let Some(filled) = &mut self.filled {
+								filled.fate = opening.fate.clone();
+							}
+							self.opening = Some(opening);
 						}
 					}
 					Poll::Pending => {}
@@ -8569,8 +8642,7 @@ struct GroupServe {
 	ids: TimedIds,
 	slice: GroupSlice,
 	bounds: Option<kio::Consumer<ServeRange>>,
-	/// Set when a narrowing gives this stream up.
-	retired: Arc<AtomicBool>,
+	fate: Arc<OnceLock<Fate>>,
 	ended: bool,
 	terminal: Option<Arc<Terminal>>,
 	marked: bool,
@@ -8646,7 +8718,7 @@ impl GroupServe {
 			relayed: false,
 			slice,
 			bounds: None,
-			retired: Default::default(),
+			fate: Default::default(),
 			ended: false,
 			terminal: None,
 			marked: false,
@@ -8655,9 +8727,9 @@ impl GroupServe {
 		}
 	}
 
-	fn bounded(mut self, bounds: kio::Consumer<ServeRange>, retired: Arc<AtomicBool>) -> Self {
+	fn bounded(mut self, bounds: kio::Consumer<ServeRange>, fate: Arc<OnceLock<Fate>>) -> Self {
 		self.bounds = Some(bounds);
-		self.retired = retired;
+		self.fate = fate;
 		self
 	}
 
@@ -8687,7 +8759,7 @@ impl GroupServe {
 			)
 		});
 		if excluded {
-			self.retired.store(true, Ordering::Relaxed);
+			let _ = self.fate.set(Fate::Retired);
 		}
 		excluded
 	}
@@ -9192,7 +9264,10 @@ impl GroupServe {
 						Ok(()) => {
 							let mut writer = writer;
 							match writer.finish() {
-								Ok(()) => self.state = GroupState::Closed { writer },
+								Ok(()) => {
+									let _ = self.fate.set(Fate::Finished);
+									self.state = GroupState::Closed { writer };
+								}
 								Err(err) => return Poll::Ready(Err(err)),
 							}
 						}
@@ -9335,7 +9410,9 @@ struct NamespaceRequest {
 	/// The one message still writing or awaiting an answer.
 	pending: Option<NamespacePending>,
 	/// Marks this request woken when its stream can write or has an answer.
-	waiter: Option<kio::Waiter>,
+	waker: std::task::Waker,
+	/// Keeps `waker` registered on the stream between passes.
+	park: kio::Park,
 }
 
 /// A message's answer deadline begins only once its bytes reach the transport.
@@ -9366,19 +9443,69 @@ struct LiveEdge {
 	/// The newest group key, `None` before any group exists.
 	latest: Option<u64>,
 	/// The precise Largest Object: the newest object held, skipping a newest group whose
-	/// frames cannot be read. `None` when no object is held, in which case nothing is
-	/// advertised and no fill is servable.
+	/// frames cannot be read. `None`, advertising nothing, when no object is held or a newer
+	/// group is only `reported`.
 	largest: Option<Location>,
 	/// Where a Next Object subscription begins: one past the Largest Object, or past a
 	/// newest group that cannot be read. When the edge is imprecise this falls back to the
 	/// next group boundary: never below the true Next Object, at worst under-delivering the
 	/// current group's tail.
 	next: Option<Location>,
+	/// The group a moq-lite upstream reported past everything held, when it is `latest`.
+	reported: Option<u64>,
 }
 
-/// Snapshot the live edge of a track in egress Object IDs: moq-timestamp IDs on a timed
-/// track, frame ordinals on an untimed one, or a relayed copy's own.
+impl LiveEdge {
+	/// The current group, and the last location a fill can reach: the Largest Object, or the
+	/// end of the group before a `reported` one, which the subscription takes whole. `None`
+	/// when no fill is servable.
+	fn fill_cap(self) -> Option<(u64, EndLocation)> {
+		match (self.largest, self.reported) {
+			(Some(largest), _) => Some((
+				largest.group,
+				EndLocation {
+					group: largest.group,
+					object: Some(largest.object),
+				},
+			)),
+			(None, Some(group)) => Some((
+				group,
+				EndLocation {
+					group: group.checked_sub(1)?,
+					object: None,
+				},
+			)),
+			(None, None) => None,
+		}
+	}
+}
+
+/// The live edge a subscription joins at: [`held_edge`], or the group a moq-lite upstream
+/// reported past it, whose objects are still in flight to this copy.
+///
+/// That report counts frames, which name no egress Object ID, so nothing is advertised as
+/// Largest Object rather than an older group's, and a Next Object join takes the reported
+/// group whole instead of skipping its head.
 fn live_edge(track: &track::Consumer) -> LiveEdge {
+	let held = held_edge(track);
+	match track.reported_frame() {
+		Some(reported) if held.latest.is_none_or(|latest| reported.group > latest) => LiveEdge {
+			latest: Some(reported.group),
+			largest: None,
+			next: Some(Location {
+				group: reported.group,
+				object: 0,
+			}),
+			reported: Some(reported.group),
+		},
+		_ => held,
+	}
+}
+
+/// Snapshot the newest edge of a track known in egress Object IDs: moq-timestamp IDs on a
+/// timed track, frame ordinals on an untimed one, or a relayed copy's own. A FETCH weighs a
+/// newer moq-lite report against it separately.
+fn held_edge(track: &track::Consumer) -> LiveEdge {
 	let reported = track
 		.reported_object()
 		.map(|(group, object)| Location { group, object });
@@ -9395,6 +9522,7 @@ fn live_edge(track: &track::Consumer) -> LiveEdge {
 				group: largest.group,
 				object: largest.object.saturating_add(1),
 			}),
+			reported: None,
 		},
 		None => cached,
 	}
@@ -9557,6 +9685,7 @@ fn cached_edge(track: &track::Consumer) -> LiveEdge {
 				latest: Some(latest),
 				largest,
 				next: Some(next),
+				reported: None,
 			}
 		}
 		// The newest group cannot be read, such as one aborted when this copy went idle, so
@@ -9569,6 +9698,7 @@ fn cached_edge(track: &track::Consumer) -> LiveEdge {
 				group: latest.saturating_add(1),
 				object: 0,
 			}),
+			reported: None,
 		},
 	}
 }
@@ -9612,7 +9742,7 @@ impl ServeRange {
 	/// Where a fill covering this range's prefix leaves the live tail.
 	fn fill_tail(self, fill: Option<FillServe>, edge: LiveEdge) -> Option<Location> {
 		let next = edge.next?;
-		let largest = edge.largest?;
+		let (_, cap) = edge.fill_cap()?;
 		let requested = self.start.unwrap_or(Location {
 			group: edge.latest.unwrap_or(0),
 			object: 0,
@@ -9631,9 +9761,35 @@ impl ServeRange {
 			_ => return None,
 		};
 		((requested.group, requested.object) >= (start.group, start.object)
-			&& end.group == largest.group
-			&& end.object.is_none_or(|object| object >= largest.object))
+			&& end.group == cap.group
+			&& match cap.object {
+				Some(largest) => end.object.is_none_or(|object| object >= largest),
+				None => end.object.is_none(),
+			})
 		.then_some(next)
+	}
+
+	/// Whether this range ends at `location` or later.
+	fn reaches(&self, location: Location) -> bool {
+		self.end.is_none_or(|end| {
+			end.group > location.group
+				|| (end.group == location.group && end.object.is_none_or(|object| object >= location.object))
+		})
+	}
+
+	/// Whether `other` selects nothing outside this range. A start not yet resolved to a
+	/// Location compares as outside.
+	fn contains(&self, other: ServeRange) -> bool {
+		let start = match (self.start, other.start) {
+			(Some(ours), Some(theirs)) => theirs >= ours,
+			_ => false,
+		};
+		// An end without an object is the whole group.
+		let last = |end: EndLocation| (end.group, end.object.is_none(), end.object);
+		start
+			&& self
+				.end
+				.is_none_or(|ours| other.end.is_some_and(|theirs| last(theirs) <= last(ours)))
 	}
 
 	/// Whether this range drops objects a stream serving `slice` of group `key` would send.
@@ -9665,13 +9821,16 @@ impl ServeRange {
 	/// absolute one starting at the latest group or past it stays a [`live_join`], which the
 	/// serve's floor trims to the range: a time start there would also have the route replay
 	/// what it retains. On a track with no group yet it asks from the oldest group, since
-	/// nothing is retained, and a live join would start at whichever group lands first.
-	fn request(&self, subscription: &mut Subscription, filter: Filter, edge: LiveEdge) {
+	/// nothing is retained, and a live join would start at whichever group lands first. Only one
+	/// that `knows_edge` is such a track: until its upstream says where the live edge is, a cold
+	/// copy looks the same, and stays a live join for the upstream to place.
+	fn request(&self, subscription: &mut Subscription, filter: Filter, edge: LiveEdge, knows_edge: bool) {
 		let live = !matches!(filter, Filter::Absolute { .. })
 			&& self.end.is_none()
-			&& edge
-				.latest
-				.is_some_and(|latest| self.start.is_none_or(|start| start.group >= latest));
+			&& match edge.latest {
+				Some(latest) => self.start.is_none_or(|start| start.group >= latest),
+				None => !knows_edge,
+			};
 		match live {
 			true => live_join(subscription),
 			// From time zero rather than with no start: replacing a live join's range with an
@@ -9779,8 +9938,8 @@ enum FillServe {
 }
 
 /// Resolve a fill request using the Fetch rules: relative to Largest Object and never
-/// extending beyond it. An omitted Location Filter inherits the subscription's.
-fn fill_range(fill: ietf::Fill, subscription: Filter, largest: Option<Location>) -> FillServe {
+/// extending beyond it, or beyond the group before one only reported. An omitted Location Filter inherits the subscription's.
+fn fill_range(fill: ietf::Fill, subscription: Filter, edge: LiveEdge) -> FillServe {
 	// A Range Filter narrows which objects pass, which we do not implement; serving the
 	// unfiltered range instead would deliver objects the peer excluded, so refuse it.
 	if fill.range_filters {
@@ -9790,7 +9949,7 @@ fn fill_range(fill: ietf::Fill, subscription: Filter, largest: Option<Location>)
 
 	// Nothing published (or no precise edge to cap at) means no fill is servable; an
 	// empty range opens no stream.
-	let Some(largest) = largest else {
+	let Some((current, cap)) = edge.fill_cap() else {
 		return FillServe::Empty;
 	};
 
@@ -9801,25 +9960,25 @@ fn fill_range(fill: ietf::Fill, subscription: Filter, largest: Option<Location>)
 		Filter::NextObject => return FillServe::Empty,
 		// Counting further back would be group arithmetic on keys that are starts.
 		Filter::Relative(groups @ (0 | 1)) => Location {
-			group: largest.group.saturating_add(1).saturating_sub(groups),
+			group: current.saturating_add(1).saturating_sub(groups),
 			object: 0,
 		},
 		Filter::Relative(_) => return FillServe::Unsupported,
 		Filter::Absolute { start, .. } => start,
 	};
 
-	// Cap the requested end at Largest Object.
+	// Cap the requested end there. An end with no object is the whole group.
 	let end = match filter {
 		Filter::Absolute { end: Some(end), .. }
-			if end.group < largest.group
-				|| (end.group == largest.group && end.object.is_some_and(|object| object < largest.object)) =>
+			if end.group < cap.group
+				|| (end.group == cap.group
+					&& end
+						.object
+						.is_some_and(|object| cap.object.is_none_or(|largest| object < largest))) =>
 		{
 			end
 		}
-		_ => EndLocation {
-			group: largest.group,
-			object: Some(largest.object),
-		},
+		_ => cap,
 	};
 
 	if start.group > end.group || (start.group == end.group && end.object.is_some_and(|object| object < start.object)) {

@@ -28,15 +28,17 @@ kio_tests=(
     task::tests::a_wake_during_thread_teardown_reaches_the_owner
     task::tests::concurrent_wakes_are_never_lost
     tests::consumer_creation_with_existing_demand_does_not_relock
+    waiter::test::threads_share_a_waiter_past_its_records
     weak::test::upgrade_never_wins_a_closing_channel
 )
 
-# moq-net has both scoped and unscoped thread spawns. The publisher test uses the
-# group log, which reaches crossbeam-epoch and needs the same flags as kio's log.
+# moq-net has both scoped and unscoped thread spawns.
 net_tests=(
+    ietf::publisher::range_tests::subscribe_ok_reports_a_staged_replay
     model::frame::tests::a_delivery_attaching_mid_write_publishes_one_payload
     model::frame::tests::growing_buffer_reads_across_threads
     model::frame::tests::simultaneous_deliveries_publish_one_segmented_payload
+    model::group::log::test::racing_readers_see_whole_entries
     stats::tests::snapshot_and_report_transfer_counters_once
     test_tracing::tests::counts_only_this_threads_warns
 )
@@ -65,4 +67,3 @@ MIRIFLAGS="$miri_seeds" run moq-net async "${net_tests[@]}"
 # Tree Borrows and no leak check for the global collector, as in sh/rs/miri.sh.
 epoch_flags="$miri_seeds -Zmiri-tree-borrows -Zmiri-ignore-leaks"
 MIRIFLAGS="$epoch_flags" run kio '' log::trace::concurrent_readers_see_every_entry
-MIRIFLAGS="$epoch_flags" run moq-net async ietf::publisher::range_tests::subscribe_ok_reports_a_staged_replay

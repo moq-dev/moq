@@ -128,6 +128,8 @@ pub(crate) struct MediaCodec {
 	submitted: Submitted,
 	/// Pictures acquired from the reader, waiting for `receive`.
 	ready: VecDeque<Frame>,
+	/// Every picture lost since open, which no flush resets.
+	lost: u64,
 }
 
 /// Where the codec's input stands between flushes.
@@ -136,7 +138,8 @@ enum Input {
 	/// Nothing has gone in since the codec started or was last flushed, so
 	/// there is no tail to drain.
 	Idle,
-	/// Access units have gone in, so a flush signals end of stream and drains.
+	/// Access units have gone in, or a call failed, so a flush signals end of
+	/// stream and drains.
 	Fed,
 	/// A flush could not take the codec back out of end of stream, so it
 	/// refuses input for good.
@@ -246,8 +249,9 @@ impl MediaCodec {
 			pending_images: 0,
 			input: Input::Idle,
 			stalled: false,
-			submitted: Submitted::default(),
+			submitted: Submitted::new(codec),
 			ready: VecDeque::new(),
+			lost: 0,
 		}))
 	}
 
@@ -256,7 +260,7 @@ impl MediaCodec {
 	/// Waits for a buffer rather than dropping the access unit when the codec has
 	/// none free: a decoder that skips one produces a broken picture until the
 	/// next keyframe, which is a far worse trade than the wait.
-	fn submit(&mut self, access_unit: &[u8], timestamp: Timestamp) -> Result<(), Error> {
+	fn submit(&mut self, access_unit: &[u8], timestamp: Timestamp, keyframe: bool) -> Result<(), Error> {
 		let time = self.submitted.key(timestamp)?;
 
 		for _ in 0..SUBMIT_ROUNDS {
@@ -294,7 +298,7 @@ impl MediaCodec {
 					self.codec
 						.queue_input_buffer(buffer, 0, access_unit.len(), time, 0)
 						.map_err(|e| codec_err("queue an input buffer", e))?;
-					self.submitted.remember(time, timestamp);
+					self.submitted.remember(time, timestamp, access_unit, keyframe);
 					self.input = Input::Fed;
 					true
 				}
@@ -445,6 +449,9 @@ impl MediaCodec {
 				dropped = self.pending_images,
 				"rendered decoder outputs never arrived at the ImageReader"
 			);
+			// Counted here, where field coding does not hide them, so not as undecoded too.
+			self.lost += self.pending_images as u64;
+			self.submitted.settle_unnamed(self.pending_images);
 			self.pending_images = 0;
 		}
 
@@ -480,14 +487,20 @@ impl MediaCodec {
 }
 
 impl Backend for MediaCodec {
-	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, _keyframe: bool) -> Result<(), Error> {
+	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, keyframe: bool) -> Result<(), Error> {
 		self.input.check()?;
 		// Collect what the codec finished while the caller was elsewhere, which is
 		// also what frees the input buffer the submission below needs.
-		self.drain(OUTPUT_TIMEOUT)?;
-		self.submit(&access_unit, timestamp)?;
-		self.drain(OUTPUT_TIMEOUT)?;
-		Ok(())
+		let decoded = self
+			.drain(OUTPUT_TIMEOUT)
+			.and_then(|_| self.submit(&access_unit, timestamp, keyframe))
+			.and_then(|()| self.drain(OUTPUT_TIMEOUT));
+		if decoded.is_err() {
+			// The codec itself may be gone, as when the system reclaims it. A flush
+			// finds that out only if it drains, which an idle codec skips.
+			self.input = Input::Fed;
+		}
+		decoded.map(|_| ())
 	}
 
 	fn receive(&mut self) -> Result<Option<super::Picture>, Error> {
@@ -518,6 +531,14 @@ impl Backend for MediaCodec {
 		// stream would take for its own, so the decoder is not reused.
 		self.input = if tail.is_ok() { Input::Idle } else { Input::Failed };
 		tail
+	}
+
+	fn lost(&self) -> u64 {
+		self.lost
+	}
+
+	fn undecoded(&mut self) -> u64 {
+		self.submitted.undecoded()
 	}
 
 	fn name(&self) -> &str {

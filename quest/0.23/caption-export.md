@@ -67,7 +67,7 @@ Decided 2026-12-02 (maintainer, `/quest-plan`):
     analog or absent `0x86`, where analog `0x86` is only a presence signal
     leaving field ownership unknown) open `cea608` tracks lazily on first data,
     and `m3` has no `cea708` extractor yet
-    ([caption-708](/quest/m4/caption-708.md) lives in `m4`):
+    ([caption-708](/quest/0.24/caption-708.md) lives in `0.24`):
     - On passthrough H.264/H.265 video whose in-band 608 field ownership is
       unknown (including feeds with an analog `0x86` presence signal), keep
       fields with unknown ownership out of upfront transcript allocation

@@ -11,6 +11,8 @@
 //! - [`auth`]: prefix-scoped [`auth::Grant`] and [`auth::Token`] credentials.
 //! - [`goaway`]: graceful session drain signaling ([`goaway::Goaway`]).
 //! - [`route`]: sans-IO path-vector [`route::Router`] and per-origin [`route::Node`].
+//! - [`link`]: the [`ALPN`] protocol, multiplexing byte streams, datagrams, and MoQ over one connection.
+//! - [`stream`]: 1:1 byte-stream tunnels over a [`link`], dialed by path.
 //!
 //! ## Features
 //!
@@ -23,15 +25,26 @@
 
 pub mod auth;
 pub mod clock;
+#[cfg(any(test, feature = "_fuzz"))]
+pub mod fuzz;
 pub mod goaway;
 pub mod identity;
+pub mod link;
 pub mod node;
 pub mod path;
 pub mod rate;
 pub mod route;
+pub mod stream;
 pub mod transport;
+mod wire;
 
 pub use identity::{Identity, InvalidIdentity};
 pub use node::NodeId;
 pub use path::{InvalidPrefix, Path, Prefix, Prefixes};
 pub use rate::Rate;
+
+/// The protocol a [`link`] runs, as ALPN or a WebTransport subprotocol names it.
+///
+/// Over a WebSocket, qmux carries it as `qmux-01.kixel-00-wip`. It is a work in progress:
+/// both ends must run the same build.
+pub const ALPN: &str = "kixel-00-wip";

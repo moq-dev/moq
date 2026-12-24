@@ -27,15 +27,11 @@ Implementation:
 4. **Verify privileges and durations:** Check each switched workflow's first run on `main` after landing. Any job requiring a kernel module, `/dev` device, or container privilege unavailable on `public-async` stays on its hosted runner with the reason documented. Report before/after durations and any jobs kept hosted.
 5. Run `quest gate just ci origin/main` (covering `just gh check`, `actionlint`, `zizmor`, and workflow tests).
 
-## Waiting
-
-- kixel-ai/dotfiles: the `public-async` runners come online on `azure-ci` (`quest/m0/azure-compute/public-async-slots.md`, [kixel-ai/dotfiles#994](https://github.com/kixel-ai/dotfiles/pull/994)). Check with `gh api orgs/moq-dev/actions/runner-groups --jq '.runner_groups[] | select(.name == "public-async") | .runners_url'` and confirm its runners report `status == "online"`.
-
 ## Closes
 
 - [#11420](https://github.com/moq-dev/moq/issues/11420)
 
 ## Related
 
-- [20-minute release checks](/quest/0.22.0/ci/release-checks-fast.md) - signal-only nightly batching (#10164)
-- [6-hour signal-only batches](/quest/0.22.0/ci/nightly-batch.md) - cadence and batching for scheduled workflows
+- [20-minute release checks](/quest/0.24/release-checks-fast.md) - signal-only nightly batching (#10164)
+- [Daily signal-only batches](/quest/0.24/nightly-batch.md) - cadence and batching for scheduled workflows

@@ -53,7 +53,7 @@ capture = [
 mediacodec = ["dep:ndk"]
 # The NVIDIA codecs on Linux: the NVENC encoder and the NVDEC decoder. One
 # feature because they are one dependency stack (cudarc + kodecs-nvenc, plus a
-# libloading probe for the driver libs) and one code path: NVDEC hands NVENC a
+# libloading probe for NVDEC's) and one code path: NVDEC hands NVENC a
 # CUDA frame to encode in place, so splitting them saves no build and costs the
 # zero-copy transcode path. Everything is dlopen'd at runtime, so a build with
 # this on still links GPU-less and starts driverless, falling back to the next
@@ -63,8 +63,14 @@ nvidia = ["dep:ash", "dep:cudarc", "dep:kodecs-nvenc", "dep:libloading"]
 # compute shader with naga. The driver is loaded at runtime.
 vulkan-video = ["dep:ash", "dep:bytemuck", "dep:naga"]
 # Vendored, statically linked software H.264 encode/decode. Off by default:
-# release builds and CI's test jobs enable it; hardware-only builds leave it off.
+# release builds and CI's test jobs enable it; other builds have no software
+# H.264 encoder unless `kodecs-h264-encode` is enabled (H.264 decoding still
+# falls back to the pure-Rust `kodecs-h264`).
 openh264 = ["dep:openh264", "dep:openh264-sys2"]
+# Pure-Rust software H.264 encoder through `kodecs-h264`. Off by default
+# because it is slower than `openh264` and warns when it falls behind real time;
+# `kodecs-h264` decoding stays enabled by default.
+kodecs-h264-encode = ["kodecs-h264/encode"]
 # Software VP8 and VP9 decode through libvpx, on every platform. Off by default
 # because libvpx comes from the build host: libvpx-native-sys finds it through
 # pkg-config (or `VPX_LIB_DIR` + `VPX_VERSION`) and ships pregenerated bindings,
@@ -136,16 +142,18 @@ hang = { workspace = true }
 jpeg-encoder = "0.7.1"
 kio = { workspace = true, features = ["runtime"] }
 # Reading the color space an H.264 SPS signals, to label decoded pictures
-# whose backend does not, and the SPS openh264's output order relabels.
-kodecs-h264 = { workspace = true, features = ["decode", "encode"] }
+# whose backend does not, and the SPS openh264's output order relabels;
+# also provides the default pure-Rust software H.264 decoder. Encoding is
+# opt-in behind the `kodecs-h264-encode` feature.
+kodecs-h264 = { workspace = true, features = ["decode"] }
 kodecs-h265 = { workspace = true }
 # libvpx bindings for the `vpx` feature. The library itself comes from the build
 # host; see the feature above.
 libvpx-native-sys = { version = "5.0.17", optional = true }
 moq-mux = { workspace = true, features = ["async"] }
 moq-net = { workspace = true }
-# Vendored, statically linked software H.264 fallback (no system dependency).
-# Hardware encoders are preferred, but an `openh264` build falls back when
+# Vendored, statically linked software H.264 fallback (no system dependency),
+# faster than `kodecs-h264-encode`. Hardware encoders are preferred, but a build falls back when
 # none is usable (a GPU-less box, or a resolution a hardware encoder rejects).
 openh264 = { version = "0.9.8", optional = true }
 # For the raw `ENCODER_OPTION_BITRATE` set_option: openh264 takes a bitrate only
@@ -232,8 +240,8 @@ ash = { workspace = true, optional = true }
 # portal futures resolve under any runtime, tokio included.
 ashpd = { version = "0.13", optional = true, default-features = false, features = ["async-io", "screencast", "camera"] }
 # The NVIDIA codecs, behind the default-on `nvidia` feature. Everything is
-# dlopen'd at runtime: cudarc loads CUDA, and kodecs-nvenc (moq-dev/kodecs's fork of
-# nvidia-video-codec-sdk) loads libnvidia-encode. So the binary
+# dlopen'd at runtime: cudarc loads CUDA, and kodecs-nvenc (moq-dev/kodecs) loads
+# libnvidia-encode and libnvcuvid. So the binary
 # links on a GPU-less builder and still starts on machines without the NVIDIA
 # driver, falling back to the next encoder (see backend::open). `cuda-12020` pins
 # the CUDA API version so the build needs no CUDA toolkit.
@@ -261,9 +269,8 @@ kodecs-vaapi = { workspace = true, optional = true }
 # codec node's poll / mmap flags. Non-linear modifiers stay GPU-only and return
 # an honest error instead of treating tiled memory as rows.
 libc = { workspace = true }
-# Probe for the NVIDIA driver libraries before calling cudarc / the NVENC SDK,
-# which panic if their library is absent. Lets a GPU-less host fall back to the
-# next encoder instead of crashing.
+# Probe for libcuda before NVDEC calls cudarc, which panics if it is absent.
+# Lets a GPU-less host fall back to the next decoder instead of crashing.
 libloading = { workspace = true, optional = true }
 # Architecture-correct DMA_BUF_IOCTL_SYNC request values for CPU access.
 linux-raw-sys = { workspace = true }
@@ -343,6 +350,8 @@ klaw = { workspace = true }
 # `clock_gettime`, so the GPU workload test can report CPU time next to wall
 # latency. std has no CPU clock and the dependency is optional at build time.
 libc = { workspace = true }
+# `fuzz::ProbeTarget`, to disable a rung from its own grant as a probing session would.
+moq-net = { path = "../moq-net", features = ["_fuzz"] }
 # Driving `encode::Sink` from a plain test thread, the way an FFI caller does.
 pollster = { workspace = true }
 swole = { workspace = true }

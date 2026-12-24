@@ -63,7 +63,10 @@ route when the link is down, when the route is j's route to itself and j
 announces no claim, when the route is marked and j marked the link, when the
 path would grow past 32 hops, when the cost would pass the metric, or when the
 path names a session i's floors hold
-closed. A route that names a node known draining ranks as draining. A node's
+closed. A route that names a node known draining ranks as draining. The router
+knows none: a GOAWAY drains its own session alone, as `drains` on that link, and
+travels on in the routes. `Here::draining` stays, always empty, until
+`kixel-net` may drop a public field. A node's
 marked identity hangs off the node by one free, marked link at session 0, so its
 route there is the node's marked route, `[marked identity, node]`, whose marked
 hop counts toward the 32.
@@ -189,7 +192,7 @@ dead-hop withdrawal ends (`algebra.rs`, `the_floor_refuses_every_dead_hop`).
   mark can differ.
 - **The router's state machine.** The binding runs the functions that rank,
   extend, and refuse one route or claim, not the state around them: which offers
-  a node keeps, the floors and drains it learns, the revisions that order a
+  a node keeps, the floors it learns, the revisions that order a
   node's claims, the readers' debounce, and what `route` and `adopt` refuse as
   malformed, which closes the session. That a node feeds those functions the
   latest offer from each neighbour is argued on paper (below).
@@ -256,9 +259,9 @@ closes first, while an older one lives, is never named, and its routes go by
 replacement, as any route change does. A relay numbers its sessions upward, and
 a restarted relay is a new relay with floors of its own, so no live session sits
 at or below a floor (`FloorsClosed`). A node also forgets
-floors, which only drops an accelerator. A relay that sends GOAWAY sends it on
-every session, and a node is named draining only by a neighbour that heard it
-(`DrainNamed`).
+floors, which only drops an accelerator. The router names no node draining, so
+`DrainNamed` holds of nothing. It would not hold of an older relay's DRAIN, sent
+even when one session of several was replaced, so the router ignores it.
 
 **Advertising once per burst.** The library's schedules let a node act at any
 subset of times on any earlier state of its neighbours. Reading a burst and then

@@ -13,23 +13,90 @@ use std::task::{Poll, ready};
 /// follows its catalog's end itself.
 pub struct Identities(Feed);
 
+/// Follows a referenced path, naming it once if discovery settles with nothing serving it. A relay
+/// only leaves out what a session may not read, so a denied reference otherwise waits in silence.
+pub(crate) struct Reference {
+	following: Box<moq_net::origin::Following>,
+	/// The path to name, until it is named or served.
+	unserved: Option<moq_net::Path>,
+}
+
+impl Reference {
+	pub(crate) fn new(origin: &moq_net::origin::Consumer, path: &moq_net::Path) -> Result<Self, moq_net::Error> {
+		Ok(Self {
+			unserved: Some(path.clone()),
+			..Self::unnamed(origin, path)?
+		})
+	}
+
+	/// Follow a path that is no reference, such as the catalog's own, without naming it.
+	pub(crate) fn unnamed(origin: &moq_net::origin::Consumer, path: &moq_net::Path) -> Result<Self, moq_net::Error> {
+		Ok(Self {
+			following: Box::new(origin.follow(path, None)?),
+			unserved: None,
+		})
+	}
+
+	/// See [`Following::poll_available`](moq_net::origin::Following::poll_available).
+	pub(crate) fn poll_available(
+		&mut self,
+		waiter: &kio::Waiter,
+	) -> Poll<Result<Option<moq_net::broadcast::Consumer>, moq_net::Error>> {
+		let next = self.following.poll_available(waiter);
+		if next.is_ready() {
+			self.unserved = None;
+		} else if self.unserved.is_some()
+			&& self.following.poll_synced(waiter).is_ready()
+			&& let Some(path) = self.unserved.take()
+		{
+			tracing::warn!(%path, "referenced broadcast is not announced, or this session may not read it");
+		}
+		next
+	}
+
+	/// Ready while discovery has settled with nothing serving the path. Poll
+	/// [`Self::poll_available`] first.
+	pub(crate) fn poll_unannounced(&self, waiter: &kio::Waiter) -> Poll<()> {
+		self.following.poll_synced(waiter)
+	}
+}
+
 enum Feed {
 	/// Every identity announced at a path.
-	Following {
-		following: Box<moq_net::origin::Following>,
-		/// An identity was handed out and its end not reported yet.
-		live: bool,
-	},
+	Following { following: Reference, phase: Phase },
 	/// One identity, handed out once.
 	Fixed(Option<moq_net::broadcast::Consumer>),
 }
 
+/// What an [`Identities`] last reported of its path.
+enum Phase {
+	/// Nothing yet.
+	Discovering,
+	/// An identity serves it.
+	Live,
+	/// Nothing serves it: it is unannounced, went offline, or refused.
+	Idle,
+}
+
+/// A change to what serves a followed path.
+#[derive(Clone)]
+#[non_exhaustive]
+pub enum Event {
+	/// An identity came online or took over.
+	Online(moq_net::broadcast::Consumer),
+	/// The path went offline.
+	Offline,
+	/// Discovery settled with nothing serving the path, as when the session may not read it.
+	/// Reported at most once, before any other event. An announcement can still follow.
+	Unannounced,
+}
+
 impl Identities {
 	/// Follow every identity announced at a path.
-	pub(crate) fn following(following: moq_net::origin::Following) -> Self {
+	pub(crate) fn following(following: Reference) -> Self {
 		Self(Feed::Following {
-			following: Box::new(following),
-			live: false,
+			following,
+			phase: Phase::Discovering,
 		})
 	}
 
@@ -37,33 +104,62 @@ impl Identities {
 		Self(Feed::Fixed(Some(broadcast)))
 	}
 
-	/// The next change.
+	/// The next change to the identity serving the path, skipping [`Event::Unannounced`].
 	///
 	/// Returns each identity as it comes online or takes over, and `None` once the path goes
-	/// offline; see
-	/// [`Following::available`](moq_net::origin::Following::available). Fails once the origin
-	/// closes, and with any resolution failure, such as a handler refusing the path; the call
-	/// after a refusal waits for the serving route to change.
+	/// offline. Fails as [`poll_event`](Self::poll_event) does.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<moq_net::broadcast::Consumer>>> {
-		let (following, live) = match &mut self.0 {
-			Feed::Following { following, live } => (following, live),
+		loop {
+			return Poll::Ready(Ok(match ready!(self.poll_event(waiter))? {
+				Event::Online(broadcast) => Some(broadcast),
+				Event::Offline => None,
+				Event::Unannounced => continue,
+			}));
+		}
+	}
+
+	/// The next change, including that nothing is announced; see
+	/// [`Following::available`](moq_net::origin::Following::available).
+	///
+	/// Fails once the origin closes, and with any resolution failure, such as a handler refusing
+	/// the path; the call after a refusal waits for the serving route to change.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_event(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Event>> {
+		let (following, phase) = match &mut self.0 {
+			Feed::Following { following, phase } => (following, phase),
 			Feed::Fixed(broadcast) => {
 				return match broadcast.take() {
-					Some(broadcast) => Poll::Ready(Ok(Some(broadcast))),
+					Some(broadcast) => Poll::Ready(Ok(Event::Online(broadcast))),
 					None => Poll::Pending,
 				};
 			}
 		};
 		loop {
-			if let Some(broadcast) = ready!(following.poll_available(waiter))? {
-				*live = true;
-				return Poll::Ready(Ok(Some(broadcast)));
-			}
-			// Report the end of what was handed out once.
-			if std::mem::take(live) {
-				return Poll::Ready(Ok(None));
-			}
+			let event = match following.poll_available(waiter) {
+				Poll::Ready(Ok(Some(broadcast))) => {
+					*phase = Phase::Live;
+					Event::Online(broadcast)
+				}
+				// Report the end of what was handed out once.
+				Poll::Ready(Ok(None)) => match std::mem::replace(phase, Phase::Idle) {
+					Phase::Live => Event::Offline,
+					Phase::Discovering | Phase::Idle => continue,
+				},
+				Poll::Ready(Err(err)) => {
+					if matches!(phase, Phase::Discovering) {
+						*phase = Phase::Idle;
+					}
+					return Poll::Ready(Err(err.into()));
+				}
+				Poll::Pending if matches!(phase, Phase::Discovering) => {
+					ready!(following.poll_unannounced(waiter));
+					*phase = Phase::Idle;
+					Event::Unannounced
+				}
+				Poll::Pending => return Poll::Pending,
+			};
+			return Poll::Ready(Ok(event));
 		}
 	}
 }
@@ -125,6 +221,29 @@ mod tests {
 		let _second = origin.route("a/source", Default::default()).unwrap();
 		let restarted = followed(&mut follow).await.expect("a start");
 		assert!(!restarted.is_clone(&started));
+	}
+
+	/// Events name an unannounced path once, never after it was served, and wake for a late start.
+	#[tokio::test(start_paused = true)]
+	async fn events_report_an_unannounced_path_once() {
+		let origin = produce_origin();
+		let _catalog = origin.route("a/pub", Default::default()).unwrap();
+		settle().await;
+		let source = resolved(&origin, "a/pub").await;
+		let mut follow = source.follow(Some(&Relative::new("./source").unwrap())).unwrap();
+		assert!(matches!(follow.event().await, Ok(Event::Unannounced)));
+
+		for _ in 0..2 {
+			quiet(&mut follow).await;
+			let route = async {
+				kio::clock::sleep(std::time::Duration::from_secs(1)).await;
+				origin.route("a/source", Default::default()).unwrap()
+			};
+			let (online, route) = tokio::join!(follow.event(), route);
+			assert!(matches!(online, Ok(Event::Online(_))));
+			drop(route);
+			assert!(matches!(follow.event().await, Ok(Event::Offline)));
+		}
 	}
 
 	/// A replacement restarts the follow, and its end hands the old identity out again.

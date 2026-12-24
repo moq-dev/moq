@@ -1,9 +1,10 @@
 //! Pure-Rust H.264 software decoder backend.
 
 use std::collections::VecDeque;
+use std::fmt::Display;
 
 use bytes::Bytes;
-use kodecs_h264::Decoder;
+use kodecs_h264::{Decoder, Error as Refusal, decode};
 use moq_net::Timestamp;
 
 use super::submitted::Submitted;
@@ -17,6 +18,39 @@ pub(crate) struct KodecsH264 {
 	decoder: Decoder,
 	ready: VecDeque<Frame>,
 	submitted: Submitted,
+	/// Access units lost since the last picture came out, so a run of them logs
+	/// once. Kept across a flush, so the picture after it still logs the recovery.
+	missing: u64,
+	/// Every picture lost since open, which no recovery or flush resets.
+	lost: u64,
+	/// The key of the last picture the decoder started, the only one it may still hold
+	/// unfinished. Whether that one is counted lost already is `submitted`'s to say.
+	held: Option<u64>,
+	/// The first access unit since open or a flush, the keyframe decoding started at.
+	start: Option<Timestamp>,
+	/// The last keyframe was lost. The decoder may still hold the references before
+	/// it, which the deltas behind it must not predict from.
+	keyframe_lost: bool,
+}
+
+/// Whether `error` costs a picture rather than the stream: damage or a missing
+/// reference, which the next keyframe restores. The rest describe a stream this
+/// decoder does not support.
+// TODO(https://github.com/moq-dev/kodecs/issues/451): replace this variant match with
+// a typed picture-loss vs stream-fatal outcome from kodecs-h264.
+fn is_picture_lost(error: Refusal) -> bool {
+	matches!(
+		error,
+		Refusal::Eof
+			| Refusal::NoStopBit
+			| Refusal::Golomb
+			| Refusal::Range
+			| Refusal::Budget
+			| Refusal::Missing
+			| Refusal::Reference
+			| Refusal::Incomplete
+			| Refusal::Order
+	)
 }
 
 impl KodecsH264 {
@@ -35,66 +69,153 @@ impl KodecsH264 {
 	}
 	pub(crate) fn open(stream: &Stream, _config: &Config) -> Result<Box<dyn Backend>, Error> {
 		Self::configuration(stream)?;
-		Ok(Box::new(Self {
-			decoder: Decoder::new(),
-			ready: VecDeque::new(),
-			submitted: Submitted::default(),
-		}))
+		Ok(Box::new(Self::new(stream.reorder)))
 	}
+
+	/// `reorder` is the catalog's depth, for a stream whose SPS declares none.
+	fn new(reorder: Option<u8>) -> Self {
+		let mut config = decode::Config::default();
+		config.reorder = reorder;
+		Self {
+			decoder: Decoder::with_config(config),
+			ready: VecDeque::new(),
+			submitted: Submitted::new(Codec::H264),
+			missing: 0,
+			lost: 0,
+			held: None,
+			start: None,
+			keyframe_lost: false,
+		}
+	}
+
+	/// Records a lost picture. Playback carries on and recovers at the next keyframe.
+	fn picture_lost(&mut self, reason: impl Display) {
+		self.missing += 1;
+		self.lost += 1;
+		if self.missing == 1 {
+			tracing::warn!(decoder = NAME, %reason, "picture lost, waiting for the next keyframe");
+		} else {
+			tracing::trace!(decoder = NAME, %reason, "picture lost");
+		}
+	}
+
+	/// Records the picture the decoder held unfinished as lost, unless its own access unit's damage
+	/// already was.
+	fn lose_held(&mut self, reason: impl Display) {
+		if self.held.is_some_and(|held| self.submitted.settle(held)) {
+			self.picture_lost(reason);
+		}
+	}
+
+	/// Queues every picture the decoder has ready, returning whether `current` is
+	/// among them.
 	fn collect(&mut self, current: Option<u64>) -> Result<bool, Error> {
 		let mut collected_current = false;
 		while let Some(picture) = self.decoder.next_picture() {
 			let tag = picture.tag();
 			collected_current |= Some(tag) == current;
 			let timestamp = self.submitted.restore(tag)?;
-			let planes = [picture.plane(0), picture.plane(1), picture.plane(2)];
-			let size = Size::new(planes[0].width as u32, planes[0].height as u32);
-			let packed = |plane: kodecs_h264::PlaneRef<'_>| {
-				let mut packed = Vec::with_capacity(plane.width * plane.height);
-				for row in 0..plane.height {
-					let start = row * plane.stride;
-					packed.extend_from_slice(&plane.data[start..start + plane.width]);
-				}
-				packed
-			};
-			let mut data = packed(planes[0]);
-			data.extend(packed(planes[1]));
-			data.extend(packed(planes[2]));
-			let image = I420::new(size, data)?;
+			let [y, u, v] = [picture.plane(0), picture.plane(1), picture.plane(2)];
+			let size = Size::new(y.width as u32, y.height as u32);
+			// Both chroma planes are allocated alike, so they share a stride.
+			let image = I420::from_planes(y.data, u.data, v.data, y.stride, u.stride, size)?;
 			self.ready.push_back(Frame::new(timestamp, Surface::I420(image)));
+			if self.missing > 0 {
+				tracing::info!(decoder = NAME, lost = self.missing, "picture recovered");
+				self.missing = 0;
+			}
 		}
 		Ok(collected_current)
 	}
 }
 
 impl Backend for KodecsH264 {
-	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, _keyframe: bool) -> Result<(), Error> {
+	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, keyframe: bool) -> Result<(), Error> {
 		let tag = self.submitted.key(timestamp)?;
+		let start = *self.start.get_or_insert(timestamp);
+		if self.keyframe_lost && !keyframe {
+			self.picture_lost("its keyframe was lost");
+			return Ok(());
+		}
+
 		let mut input = access_unit.as_ref();
-		let mut accepted_slice = false;
-		let refusal = loop {
+		let mut parsed = false;
+		let mut slices = false;
+		let mut opened = false;
+		let mut refusal = None;
+		let mut unsupported = None;
+		loop {
 			let nal = match kodecs_h264::split_annex_b(&mut input, usize::MAX) {
 				Ok(Some(nal)) => nal,
-				Ok(None) => break None,
-				Err(error) => break Some(error),
+				Ok(None) => break,
+				Err(error) => {
+					refusal.get_or_insert(error);
+					break;
+				}
 			};
+			parsed = true;
 			let slice = nal.first().is_some_and(|header| matches!(header & 0x1f, 1 | 5));
 			// The last macroblock can complete a picture before finish_with checks
 			// trailing bits. Even on error its tag may come back only at flush.
-			if slice && !accepted_slice {
-				self.submitted.remember(tag, timestamp);
+			if slice && !slices {
+				self.submitted.remember(tag, timestamp, &access_unit, keyframe);
 			}
-			if let Err(error) = self.decoder.unit(tag).finish_with(nal) {
-				break Some(error);
+			slices |= slice;
+			// A slice starts with its first macroblock's address, where 0 codes as a
+			// single 1 bit.
+			let opens = slice && nal.get(1).is_some_and(|byte| byte & 0x80 != 0);
+			let Err(error) = self.decoder.unit(tag).finish_with(nal) else {
+				if opens {
+					opened = true;
+					self.held = Some(tag);
+				}
+				continue;
+			};
+			if !is_picture_lost(error) {
+				unsupported = Some(error);
+				break;
 			}
-			accepted_slice |= slice;
-		};
+			if slice {
+				// One that opens a picture is Incomplete when the picture before it never
+				// got its last slices, but still decodes.
+				if opens && error == Refusal::Incomplete {
+					opened = true;
+					self.lose_held(error);
+					self.held = Some(tag);
+				} else {
+					refusal.get_or_insert(error);
+				}
+			} else if !slices {
+				// Slices must not decode against the parameter sets this one replaced.
+				refusal = Some(error);
+				break;
+			}
+			// Damage after the slices costs no picture.
+		}
+
 		let emitted = self.collect(Some(tag))?;
-		if !accepted_slice && !emitted {
-			return Err(Error::codec(match refusal {
-				Some(error) => anyhow::anyhow!("kodecs-h264 decode: {error}"),
-				None => anyhow::anyhow!("kodecs-h264 accepted no picture slices"),
-			}));
+		// A delta of whole NAL units without a slice, such as SEI alone, never held a picture.
+		let lost = !emitted && (refusal.is_some() || (!slices && (keyframe || !parsed)));
+		if keyframe {
+			self.keyframe_lost = lost || unsupported.is_some();
+		}
+		if lost || unsupported.is_some() || !opened {
+			// Reported below, or the rest of a picture an earlier access unit opened.
+			self.submitted.settle(tag);
+		}
+		if let Some(error) = unsupported {
+			return Err(Error::codec(anyhow::anyhow!("kodecs-h264 decode: {error}")));
+		}
+		if lost {
+			match refusal {
+				// It leads the keyframe decoding started at, referencing a GOP the decoder never
+				// held whole, so starting here never has it.
+				Some(Refusal::Reference) if !keyframe && timestamp < start => {
+					tracing::trace!(decoder = NAME, "skipping a leading picture");
+				}
+				Some(error) => self.picture_lost(error),
+				None => self.picture_lost("no picture slices"),
+			}
 		}
 		Ok(())
 	}
@@ -105,12 +226,32 @@ impl Backend for KodecsH264 {
 	fn flush(&mut self) -> Result<(), Error> {
 		// Even an incomplete final picture releases the complete pictures before it.
 		let flushed = self.decoder.flush();
-		self.collect(None)?;
+		let collected = self.collect(None);
+		if let Err(error) = flushed {
+			self.lose_held(error);
+		}
+		self.held = None;
+		self.start = None;
 		self.submitted.clear();
-		flushed.map_err(|e| Error::codec(anyhow::anyhow!("kodecs-h264 flush: {e}")))
+		// Pictures the decoder dropped while reporting only the damage in a later one.
+		for _ in 0..self.submitted.undecoded() {
+			self.picture_lost("it never finished");
+		}
+		collected?;
+		match flushed {
+			Err(error) if !is_picture_lost(error) => Err(Error::codec(anyhow::anyhow!("kodecs-h264 flush: {error}"))),
+			_ => Ok(()),
+		}
+	}
+
+	fn lost(&self) -> u64 {
+		self.lost
 	}
 
 	fn name(&self) -> &str {
 		NAME
 	}
 }
+
+#[cfg(test)]
+mod test;

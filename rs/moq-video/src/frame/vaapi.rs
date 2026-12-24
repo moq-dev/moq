@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use kodecs_vaapi::decode::ExportedFrame;
 use kodecs_vaapi::dmabuf::{DmaBuf as VaapiDmaBuf, Plane};
+use kodecs_vaapi::encode::Limits;
 use kodecs_vaapi::vpp::Processor;
 use kodecs_vaapi::{Codec, Matrix};
 
@@ -39,8 +40,24 @@ pub(crate) fn test_node() -> PathBuf {
 /// The render node the VA-API encoders, decoders, and resize share.
 struct Shared {
 	node: PathBuf,
-	/// Whether it also encodes and decodes H.265, which not every node that does H.264 can.
-	h265: bool,
+	/// The sizes it encodes H.264 at.
+	h264: Limits,
+	/// The sizes it encodes H.265 at, when it decodes H.265 too, which not every node that does H.264 can.
+	h265: Option<Limits>,
+	/// The sizes it encodes AV1 at, if it does, which `kodecs-vaapi` does not decode.
+	av1: Option<Limits>,
+}
+
+impl Shared {
+	/// The sizes the node encodes `codec` at, or `None` when `codec` is not shared.
+	fn limits(&self, codec: Codec) -> Option<Limits> {
+		match codec {
+			Codec::H264 => Some(self.h264),
+			Codec::H265 => self.h265,
+			Codec::Av1 => self.av1,
+			_ => None,
+		}
+	}
 }
 
 /// Returns the node shared by the VA-API codecs and resize, or `None` for each to find its own.
@@ -57,20 +74,27 @@ fn shared() -> Option<&'static Shared> {
 	static SHARED: OnceLock<Option<Shared>> = OnceLock::new();
 	SHARED
 		.get_or_init(|| {
-			let shared = choose(kodecs_vaapi::DrmDeviceIterator::default().filter_map(|node| {
+			let nodes = kodecs_vaapi::DrmDeviceIterator::default().filter_map(|node| {
 				let display = kodecs_vaapi::Display::open_drm_display(&node).ok()?;
 				let codes = |codec| {
-					kodecs_vaapi::encode::probe(&display, codec).is_ok()
-						&& kodecs_vaapi::decode::probe(&display, codec).is_ok()
+					let limits = kodecs_vaapi::encode::probe(&display, codec).ok()?;
+					kodecs_vaapi::decode::probe(&display, codec).ok()?;
+					Some(limits)
 				};
-				let shareable = codes(Codec::H264) && kodecs_vaapi::vpp::probe(&display).is_ok();
-				shareable.then(|| Shared {
+				let h264 = codes(Codec::H264)?;
+				kodecs_vaapi::vpp::probe(&display).ok()?;
+				Some(Shared {
+					h264,
 					h265: codes(Codec::H265),
+					av1: kodecs_vaapi::encode::probe(&display, Codec::Av1).ok(),
 					node,
 				})
-			}));
+			});
+			let shared = choose(nodes, |shared| shared.h265.is_some());
 			match &shared {
-				Some(shared) => tracing::debug!(device = %shared.node.display(), shared.h265, "VA-API render node"),
+				Some(shared) => {
+					tracing::debug!(device = %shared.node.display(), h265 = shared.h265.is_some(), av1 = shared.av1.is_some(), "VA-API render node")
+				}
 				None => tracing::debug!("no VA-API render node encodes, decodes, and scales; each opens its own"),
 			}
 			shared
@@ -78,28 +102,56 @@ fn shared() -> Option<&'static Shared> {
 		.as_ref()
 }
 
-/// Returns the first of `candidates` that does H.265 too, or else the first.
-fn choose(mut candidates: impl Iterator<Item = Shared>) -> Option<Shared> {
+/// Returns the first of `candidates` that does `h265` too, or else the first.
+fn choose<T>(mut candidates: impl Iterator<Item = T>, h265: impl Fn(&T) -> bool) -> Option<T> {
 	let first = candidates.next()?;
-	if first.h265 {
+	if h265(&first) {
 		return Some(first);
 	}
-	Some(candidates.find(|candidate| candidate.h265).unwrap_or(first))
+	Some(candidates.find(|candidate| h265(candidate)).unwrap_or(first))
 }
 
 /// Returns the render node a VA-API `codec` encoder or decoder opens, or `None` for it to find its own.
 ///
 /// The `named` node outright, used even when it fails to open, so a typo is an
 /// error rather than a silent fallback. Otherwise the shared node, unless it
-/// does not do H.265: an H.265 codec then opens the first node that offers it,
+/// does not do H.265 or AV1: that codec then opens the first node that offers it,
 /// rather than failing on one that cannot.
 pub(crate) fn device(codec: Codec, named: Option<&Path>) -> Option<PathBuf> {
 	if let Some(node) = named {
 		return Some(node.to_path_buf());
 	}
 	shared()
-		.filter(|shared| codec == Codec::H264 || shared.h265)
+		.filter(|shared| shared.limits(codec).is_some())
 		.map(|shared| shared.node.clone())
+}
+
+/// Yields the render nodes that encode `codec` and the sizes each driver takes: `named` alone when
+/// given, or else the node [`device`] shares ahead of the others.
+///
+/// A node that cannot be opened or asked is left out, for the open to report. The shared node's
+/// limits are already known, so only going past it opens another.
+pub(crate) fn encoders(codec: Codec, named: Option<&Path>) -> impl Iterator<Item = (PathBuf, Limits)> {
+	let shared = match named {
+		Some(_) => None,
+		None => shared().and_then(|shared| Some((shared.node.clone(), shared.limits(codec)?))),
+	};
+	let first = shared.as_ref().map(|(node, _)| node.clone());
+	let others = match named {
+		Some(_) => None,
+		None => Some(kodecs_vaapi::DrmDeviceIterator::default()),
+	};
+	let probed = named
+		.map(Path::to_path_buf)
+		.into_iter()
+		.chain(others.into_iter().flatten())
+		.filter(move |node| Some(node) != first.as_ref())
+		.filter_map(move |node| {
+			let display = kodecs_vaapi::Display::open_drm_display(&node).ok()?;
+			let limits = kodecs_vaapi::encode::probe(&display, codec).ok()?;
+			Some((node, limits))
+		});
+	shared.into_iter().chain(probed)
 }
 
 /// Describes `buffer` for a VA-API import, returning the producer lease to hold until the import is done with.
@@ -259,6 +311,19 @@ pub(crate) fn resize(buffer: &DmaBuf, size: Size, named: Option<&Path>) -> Resul
 /// because every one of them draws as a plausible-looking picture made of the
 /// wrong bytes.
 pub(crate) fn adopt(frame: ExportedFrame, color: Option<Color>) -> anyhow::Result<DmaBuf> {
+	let layout = layout(&frame, color)?;
+	DmaBuf::adopt(
+		layout,
+		Arc::new(Exported {
+			frame: Mutex::new(frame),
+			color,
+		}),
+	)
+	.map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// The layout [`adopt`] gives `frame`, or why it refuses it, leaving the caller the frame.
+pub(crate) fn layout(frame: &ExportedFrame, color: Option<Color>) -> anyhow::Result<DmaBufLayout> {
 	let (width, height) = (frame.width, frame.height);
 	// One object, because a consumer imports every plane from the one descriptor
 	// `Exported::export` hands out, and one layer, because the planes are read
@@ -293,20 +358,15 @@ pub(crate) fn adopt(frame: ExportedFrame, color: Option<Color>) -> anyhow::Resul
 		.collect();
 	let modifier = object.drm_format_modifier;
 
-	DmaBuf::adopt(
-		DmaBufLayout {
-			format: DrmFormat::NV12,
-			modifier,
-			size: Size::new(width, height),
-			planes,
-			color,
-		},
-		Arc::new(Exported {
-			frame: Mutex::new(frame),
-			color,
-		}),
-	)
-	.map_err(|e| anyhow::anyhow!("{e}"))
+	let layout = DmaBufLayout {
+		format: DrmFormat::NV12,
+		modifier,
+		size: Size::new(width, height),
+		planes,
+		color,
+	};
+	layout.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
+	Ok(layout)
 }
 
 /// A picture on a VA-API surface the consumer holds as a DMA-BUF.
@@ -371,24 +431,22 @@ mod tests {
 		kodecs_vaapi::vpp::probe(&display).expect("the shared node scales");
 		let h265 = kodecs_vaapi::encode::probe(&display, Codec::H265).is_ok()
 			&& kodecs_vaapi::decode::probe(&display, Codec::H265).is_ok();
-		assert_eq!(shared.h265, h265, "whether the shared node does H.265");
+		assert_eq!(shared.h265.is_some(), h265, "whether the shared node does H.265");
+		let av1 = kodecs_vaapi::encode::probe(&display, Codec::Av1).is_ok();
+		assert_eq!(shared.av1.is_some(), av1, "whether the shared node encodes AV1");
 	}
 
 	/// On two GPUs where only the second does H.265, the second is shared, so
 	/// neither codec is pinned to a node that cannot do it.
 	#[test]
 	fn a_node_that_does_h265_too_is_shared_first() {
-		let node = |name: &str, h265| Shared {
-			node: PathBuf::from(name),
-			h265,
-		};
-		let chosen = |nodes: Vec<Shared>| choose(nodes.into_iter()).map(|shared| (shared.node, shared.h265));
+		let chosen = |nodes: Vec<(&'static str, bool)>| choose(nodes.into_iter(), |&(_, h265)| h265);
 
-		let later = chosen(vec![node("first", false), node("second", true)]);
-		assert_eq!(later, Some((PathBuf::from("second"), true)));
+		let later = chosen(vec![("first", false), ("second", true)]);
+		assert_eq!(later, Some(("second", true)));
 		// Without one, H.264 still shares the first, and H.265 finds its own.
-		let none = chosen(vec![node("first", false), node("second", false)]);
-		assert_eq!(none, Some((PathBuf::from("first"), false)));
+		let none = chosen(vec![("first", false), ("second", false)]);
+		assert_eq!(none, Some(("first", false)));
 		assert_eq!(chosen(Vec::new()), None);
 	}
 }

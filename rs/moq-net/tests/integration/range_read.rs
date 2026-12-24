@@ -2,7 +2,8 @@
 
 //! A one-range read is how a past group is fetched: it gets each group of its range, then
 //! ends, on every wire, from the publisher directly or through a relay. A range reaching
-//! past the live edge ends once the groups up to its end arrive.
+//! past the live edge ends once the groups up to its end arrive. Lite01/02 carry no range, so
+//! there a read ends all the same, with only the groups from the newest at its join.
 
 use crate::WithMax as _;
 use crate::support;
@@ -117,11 +118,23 @@ fn one_range(groups: std::ops::Range<u64>) -> Subscription {
 		.ordered(Order::Ascending)
 }
 
+/// Which of `groups` a read of [`fixture`]'s track gets on `version`.
+fn served(version: Version, groups: &[u64]) -> Vec<u64> {
+	(groups.iter().copied())
+		.filter(|group| support::carries_ranges(version) || *group >= 2)
+		.collect()
+}
+
 async fn history(version: Version, relay: bool, finished: bool) {
 	let (remote, track, _held) = fixture(version, relay).await;
 	let _finished = finished.then(|| track.clone().finish().unwrap());
 	let mut sub = remote.track("video").unwrap().subscribe(one_range(1..2)).await.unwrap();
-	assert_eq!(read(&mut sub).await, [1], "{version} relay={relay} finished={finished}");
+	let want = served(version, &[1]);
+	assert_eq!(
+		read(&mut sub).await,
+		want,
+		"{version} relay={relay} finished={finished}"
+	);
 }
 
 /// A range wholly below the live edge reads its group and ends, live or finished.
@@ -151,7 +164,7 @@ async fn straddling(version: Version, relay: bool) {
 	// Arrival order: an older wire sends a backlog in no particular order.
 	let mut read = reading.await.unwrap();
 	read.sort_unstable();
-	assert_eq!(read, [1, 2, 3, 4], "{version} relay={relay}");
+	assert_eq!(read, served(version, &[1, 2, 3, 4]), "{version} relay={relay}");
 }
 
 /// A range from below the live edge to past it reads the history and the live groups up
@@ -178,7 +191,7 @@ async fn back_to_back(version: Version, relay: bool, groups: &[u64], hold: bool)
 		let mut sub = track.subscribe(one_range(group..group + 1)).await.unwrap();
 		assert_eq!(
 			read(&mut sub).await,
-			[group],
+			served(version, &[group]),
 			"{version} relay={relay} groups={groups:?} hold={hold}"
 		);
 		if hold {

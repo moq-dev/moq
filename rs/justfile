@@ -60,7 +60,7 @@ fix *args:
 # Refresh tracked standalone Cargo.lock files, or verify them with --check.
 [positional-arguments]
 standalone-locks *args:
-    sh/xtask jobs standalone-locks "$@"
+    python3 sh/rs/standalone-locks.py "$@"
 
 # Regenerate rs/Cargo.nix, the per-crate Nix build, after a manifest or lock change.
 [positional-arguments]
@@ -84,6 +84,10 @@ check-test-changed $LIST:
 # Outside CI_STRICT it lints only those that name a platform (sh/rs/select.sh).
 cross-lint-changed $LIST:
     sh/rs/select.sh cross "$LIST"
+
+# `send-depth` for the crates a changed-file list (or `--all`) reaches.
+send-depth-changed $LIST:
+    sh/rs/select.sh send-depth "$LIST"
 
 # Like `fix`, but only the crates in a changed-file list plus their dependents.
 fix-changed $LIST:
@@ -169,7 +173,7 @@ capture *args:
 capture-test *args:
     just rs test -p moq-video -p moq-audio --features moq-video/capture,moq-audio/capture,moq-audio/playback,moq-audio/filter "$@"
 
-# Isolate the poll-only model with both storage backends, including dev edges.
+# Isolate the poll-only model with both storage backends, including dev edges. Nightly's `features` runs it.
 no-async:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -183,10 +187,12 @@ no-async:
 
 # moq-net's `fuzz` module alone, as the fuzz harness needs it: every other build
 # unifies `test-support` back in, which hides a call into a test-only door.
+# Nightly's `features` runs it.
 net-fuzz:
     CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/local.sh cargo check --locked -p moq-net --features _fuzz --lib
 
-# Lint media tests without the device features the gate's test build enables.
+# Lint media tests without the device features the gate's test build enables,
+# which can hide unused items. Nightly's `features` runs it.
 media-defaults:
     CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/local.sh cargo check --locked -p moq-audio -p moq-video --tests
 
@@ -255,14 +261,18 @@ android *args:
 android-test *args:
     sh/rs/android-test.sh "$@"
 
-# Check deny.toml's bans, such as one rind per binary, which only a fat-LTO release link
-# would otherwise catch. `lint` runs it; advisories change without a diff, so they stay in `audit`.
-bans:
-    cargo deny --locked --log-level error check bans
+# `lint` runs this. The bans include one rind per binary, which only a fat-LTO release link
+# would otherwise catch. Advisories change without a diff, so they stay in `audit`.
 
-# Audit dependencies against deny.toml. Nightly: advisories land without a diff.
+# Check deny.toml's bans and licenses, for workspace and third-party crates.
+bans:
+    cargo deny --locked --log-level error check bans licenses
+
+# Weekly, since advisories land without a diff.
+
+# Audit dependencies against deny.toml, plus every standalone Cargo.lock's advisories.
 audit:
-    bash sh/local.sh cargo deny check --show-stats
+    bash sh/local.sh bash sh/rs/audit.sh
 
 # Outside nextest because the staticlib link alone outlasts its hang budget.
 
@@ -278,7 +288,7 @@ c-tests *args:
 # Each shard is one of CI's parallel Features jobs, sized to finish well inside
 # its hour.
 #
-# isolated: per-crate feature subsets that a workspace build would unify away.
+# isolated: per-crate feature subsets that a workspace build would unify away, and the browser crates on WASI.
 # media: the media boundaries and their dependency absence contracts.
 # crates: no-default-features crate builds and moq-cli's capture tests.
 # lint: workspace all-features clippy and docs.
@@ -308,9 +318,13 @@ features *shards:
                 run just rs coroutines
                 run just rs quic-features --all
                 run just rs crypto-features --all
+                run just rs no-async
+                run just rs net-fuzz
+                run just rs wasm
                 ;;
             media)
                 run just rs media-features --all
+                run just rs media-defaults
                 ;;
             crates)
                 run bash sh/local.sh cargo check --locked --workspace --all-targets --no-default-features
@@ -520,10 +534,11 @@ tsan suite="all":
 # Prove transport, congestion control, moq-auth path splitting, kixel-net's route and claim steps against the
 # route algebra, and moq-net's Kani harnesses: the varint codecs, the
 # `Decoder` primitives, the lite size prefix and timestamp deltas, and the `varint` fuzz
-# body, each for every input up to its stated bound. Needs `cargo install --locked
-# kani-verifier` and `cargo kani setup` (Nightly pins the version); a proof that stops
-# finishing in minutes is narrowed, never given a longer timeout. Pass a crate to prove only
-# it (Nightly runs one matrix job per crate); a new crate registers here and in suite-kani.yml.
+# body, each for every input up to its stated bound. Run it in `nix develop .#kani` (Linux
+# only), which pins Kani for Nightly too (nix/kani.nix); a proof that stops finishing in
+# minutes is narrowed, never given a longer timeout. Pass a crate to prove only it (Nightly
+# runs one matrix job per crate); a new crate registers here and in suite-kani.yml. It calls
+# `cargo-kani` because `cargo kani` prefers a rustup install in ~/.cargo/bin over the shell's.
 [positional-arguments]
 kani crate="":
     #!/usr/bin/env bash
@@ -532,13 +547,13 @@ kani crate="":
     target="${CARGO_TARGET_DIR:-target}/kani"
     prove() {
         case "$1" in
-            kongest) cargo kani -p kongest --target-dir "$target" ;;
-            kuic) cargo kani -p kuic --target-dir "$target" ;;
-            kuic-sock) cargo kani -p kuic-sock --target-dir "$target" ;;
-            moq-uring) cargo kani -p moq-uring --lib --no-default-features --target-dir "$target" ;;
+            kongest) cargo-kani -p kongest --target-dir "$target" ;;
+            kuic) cargo-kani -p kuic --target-dir "$target" ;;
+            kuic-sock) cargo-kani -p kuic-sock --target-dir "$target" ;;
+            moq-uring) cargo-kani -p moq-uring --lib --no-default-features --target-dir "$target" ;;
             moq-auth) kani rs/moq-auth/verify/path.rs ;;
-            moq-net) cargo kani -p moq-net --features _fuzz --target-dir "$target" ;;
-            kixel-net) cargo kani -p kixel-net --target-dir "$target" ;;
+            moq-net) cargo-kani -p moq-net --features _fuzz --target-dir "$target" ;;
+            kixel-net) cargo-kani -p kixel-net --target-dir "$target" ;;
             *) echo "unknown Kani crate '$1'; expected one of: ${crates[*]}" >&2; exit 2 ;;
         esac
     }
@@ -598,14 +613,18 @@ rung-disable:
 watch-shaped:
     just rs test -p moq-watch --lib --run-ignored only --no-capture -E 'test(/^player::test::shaped::/)'
 
-# Prove publisher echo adaptation through a real relay and receiver-leg bufferbloat.
-echo-shaped:
-    just rs test -p moq-cli --bin moq --run-ignored only --no-capture -E 'test(/^integration::echo_shaped::/)'
-
 # Prove the session driver and downstream futures are Send at the default recursion limit on the
-# flake's pinned nightly. `just ci` (CI_STRICT) runs it when sh/rs/select.sh selects it; Nightly runs it too.
-send-depth:
-    bash sh/rs/send-depth.sh
+# flake's pinned nightly, or only the named crates'. `just ci` (CI_STRICT) runs those a diff
+# reaches (`send-depth-changed`); Nightly runs them all.
+[positional-arguments]
+send-depth *crates:
+    bash sh/rs/send-depth.sh "$@"
+
+# Lint the browser crates for wasm32-wasip1, or only the named ones, proving they pull in no
+# browser bindings or native I/O. Nightly's `features` runs it.
+[positional-arguments]
+wasm *crates:
+    bash sh/local.sh bash sh/rs/cross-lint.sh --wasm "$@"
 
 # Prove kuic's receive loop drops no decoded `Frame` outside unwinding, from an unoptimized
 # build's MIR. `just ci` (CI_STRICT) runs it when kuic is selected.
@@ -721,11 +740,6 @@ package-windows *args:
 package-nfpm *args:
     sh/rs/package-nfpm.sh "$@"
 
-# Generate the THIRD-PARTY-NOTICES a native artifact ships with cargo-about (see sh/notices.sh).
-[positional-arguments]
-notices *args:
-    sh/notices.sh "$@"
-
 # Build and package the moq-ffi native libraries, or only its bindings.
 [positional-arguments]
 package-ffi *args:
@@ -752,10 +766,10 @@ package-gst *args:
 gst-smoke *args:
     rs/moq-gst/smoke.sh "$@"
 
-# Count the deterministic benches' instructions under stock Valgrind with swole
+# Count the deterministic benches' instructions under SwoleSim, swole's simulator
 # (x86-64 Linux), as CI's nightly count does: `just rs instructions run --out metrics.json`,
-# `just rs instructions compare <base>` for each bench's change since a commit, or `just rs
-# instructions fingerprint`. `--benchmarks <file>` counts, and builds the targets of, only the
+# `just rs instructions compare <base>` for each bench's change since a commit, `just rs
+# instructions inspect <benchmark> [<base>]` for where its cost is, or `just rs instructions fingerprint`. `--benchmarks <file>` counts, and builds the targets of, only the
 # benchmarks it names; bench/README.md has the rest.
 [positional-arguments]
 instructions *args:

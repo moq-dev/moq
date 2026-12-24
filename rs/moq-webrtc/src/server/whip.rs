@@ -197,6 +197,9 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	// Create the broadcast hidden up front, so an out-of-scope offer is refused before
 	// any mux work. It announces only once negotiation succeeds (below).
 	// The session's sink holds the route, so it stays announced until the session ends.
+	// A budget of its own, so this publisher's newest groups never crowd out another's.
+	let limited = (ingest.live_edges).map(|limit| publisher.clone().with_live_edges(Some(limit)));
+	let publisher = limited.as_ref().unwrap_or(publisher);
 	let route = publisher.route(&broadcast, moq_net::origin::RouteOptions::hidden())?;
 	let sink = Box::new(IngestSink::routed(route.clone(), ingest.catalog())?);
 

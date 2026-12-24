@@ -104,7 +104,7 @@ pub struct Https {
 	)]
 	pub listen: Option<net::SocketAddr>,
 
-	/// Load the given certificate chain files from disk.
+	/// Load certificate chains from disk. The relay defaults both files to listen.tls unless a resolver is set.
 	///
 	/// In config files, accepts either a single string or a TOML array.
 	#[usage(
@@ -262,7 +262,7 @@ impl Builder {
 	///
 	/// The timeout closes a connection that sits that long with no complete request in
 	/// flight, including one stalled in its TLS handshake or headers or idle in keep-alive,
-	/// bounds an HTTP request's auth admission (answering 502 past it), and bounds a
+	/// or that stops sending a request body or taking a response, bounds an HTTP request's auth admission (answering 502 past it), and bounds a
 	/// WebSocket's MoQ SETUP after the upgrade. `none`, or a timeout past the clock's
 	/// range, waits forever; zero is refused. Defaults to
 	/// [`moq_tokio::listen::Config::default`].
@@ -307,7 +307,10 @@ impl Builder {
 	}
 
 	/// Finish the web server, its state fixed from here on.
-	pub fn build(self) -> Web {
+	pub fn build(mut self) -> Web {
+		if let Some(link) = self.state.cluster.links(self.state.quic.receive_window) {
+			self.state.quic.initial_bidi_window = link.initial_window;
+		}
 		Web {
 			state: Arc::new(self.state),
 			config: self.config,
@@ -383,12 +386,14 @@ impl Web {
 			"web::Https::acme_tls_alpn01 needs web::Https::resolver to serve the validation certificate"
 		);
 		if self.https_tls.is_none() && self.config.https.listen.is_some() {
-			self.https_tls = Some(build_https_tls(&self.config.https)?);
+			self.https_tls =
+				Some(build_https_tls(&self.config.https).context("check --web-https-cert and --web-https-key")?);
 		}
 		if let Some(listen) = self.config.http.listen
 			&& self.http_listener.is_none()
 		{
-			let listener = moq_tokio::bind::tcp(listen).context("failed to bind HTTP listener")?;
+			let listener =
+				moq_tokio::bind::tcp(listen).with_context(|| format!("failed to bind HTTP listener at {listen}"))?;
 			let addr = listener.local_addr().context("failed to resolve HTTP bind address")?;
 			self.addrs.http = Some(addr);
 			tracing::info!(%addr, kind = "http", "listening");
@@ -397,7 +402,8 @@ impl Web {
 		if let Some(listen) = self.config.https.listen
 			&& self.https_listener.is_none()
 		{
-			let listener = moq_tokio::bind::tcp(listen).context("failed to bind HTTPS listener")?;
+			let listener =
+				moq_tokio::bind::tcp(listen).with_context(|| format!("failed to bind HTTPS listener at {listen}"))?;
 			let addr = listener.local_addr().context("failed to resolve HTTPS bind address")?;
 			self.addrs.https = Some(addr);
 			tracing::info!(%addr, kind = "https", "listening");
@@ -448,6 +454,12 @@ impl Web {
 		configured.then(|| self.health.clone())
 	}
 
+	/// A live handle to the certificates the HTTPS listener serves from
+	/// [`Https::cert`], or `None` before [`bind`](Self::bind) or without `https.listen`.
+	pub fn https_certificates(&self) -> Option<moq_tokio::tls::Certificates> {
+		self.https_tls.as_ref().map(|tls| tls.serve.certificates())
+	}
+
 	/// Build the default web router with `state` applied, returning a
 	/// state-erased [`Router`] an embedder can extend (`merge`/`nest` extra
 	/// routes) before handing it to [`crate::Relay::with_web`] or
@@ -484,6 +496,7 @@ impl Web {
 			}));
 		let app = Router::new()
 			.route("/health", get(serve_health))
+			.route("/ready", get(serve_ready))
 			.route("/certificate.sha256", get(serve_fingerprint))
 			.merge(granted);
 
@@ -514,6 +527,9 @@ impl Web {
 	/// extra routes it merged in. An embedder driving a [`crate::Relay`]
 	/// passes that router to [`crate::Relay::with_web`] instead of calling this.
 	/// Every route can extract the accepted peer as `ConnectInfo<SocketAddr>`.
+	///
+	/// [`with_listen`](Builder::with_listen)'s timeout keeps bounding a connection that an
+	/// extra route upgrades to another protocol; only the relay's WebSocket route lifts it.
 	pub async fn serve(self, app: Router) -> anyhow::Result<()> {
 		let Web {
 			state,
@@ -539,7 +555,7 @@ impl Web {
 		let streams = u32::try_from(state.auth.verifications()).unwrap_or(u32::MAX);
 
 		let http = if let Some(listener) = http_listener {
-			let mut server = crate::listener::server(
+			let server = crate::listener::server(
 				listener,
 				crate::listener::Config {
 					health: health.clone(),
@@ -548,8 +564,7 @@ impl Web {
 				},
 				WebAcceptor::plain(ws, rtmp.clone(), state.clone()),
 			)?;
-			server.http_builder().http2().max_concurrent_streams(streams);
-			Some(Box::pin(server.serve(app.clone())))
+			Some(Box::pin(server.max_concurrent_streams(streams).serve(app.clone())))
 		} else {
 			None
 		};
@@ -559,7 +574,7 @@ impl Web {
 				qmux: tls_stream,
 				..https_tls.expect("HTTPS config was built before binding")
 			};
-			let mut server = crate::listener::server(
+			let server = crate::listener::server(
 				listener,
 				crate::listener::Config {
 					health: health.clone(),
@@ -568,8 +583,7 @@ impl Web {
 				},
 				WebAcceptor::tls(tls, ws, rtmp, state.clone()),
 			)?;
-			server.http_builder().http2().max_concurrent_streams(streams);
-			Some(Box::pin(server.serve(app)))
+			Some(Box::pin(server.max_concurrent_streams(streams).serve(app)))
 		} else {
 			None
 		};
@@ -689,7 +703,9 @@ fn build_https_config(https: &Https) -> anyhow::Result<(moq_tokio::tls::Serve, A
 	tls.root = https.root.clone();
 	tls.resolver = https.resolver.clone();
 
-	let serve = tls.load().context("failed to load https TLS")?;
+	let serve = tls
+		.load()
+		.context("failed to load HTTPS TLS (--web-https-cert, --web-https-key, --web-https-root)")?;
 	let config = serve
 		.config(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
 		.context("failed to build https TLS config")?;
@@ -768,7 +784,7 @@ impl WebAcceptor {
 		}
 	}
 
-	/// Run a `tls://` connection as a MoQ session on its own task, past the idle
+	/// Run a `tls://` connection as a session on its own task, past the idle
 	/// deadline that bounds this acceptor.
 	fn serve_qmux(&self, stream: Box<tokio_rustls::server::TlsStream<crate::listener::Accepted>>) {
 		let Some(acceptor) = self.tls.as_ref().and_then(|tls| tls.qmux.clone()) else {
@@ -787,17 +803,21 @@ impl WebAcceptor {
 			return;
 		};
 		tokio::spawn(crate::task::boxed(async move {
-			let Some(request) = state.shutdown.until_deadline(acceptor.accept(*stream, active)).await else {
+			let Some(peer) = state
+				.shutdown
+				.until_deadline(acceptor.accept_peer(*stream, active))
+				.await
+			else {
 				return;
 			};
-			let request = match request {
-				Ok(request) => request,
+			let peer = match peer {
+				Ok(peer) => peer,
 				Err(err) => {
 					tracing::debug!(%err, "failed to accept tls:// on the HTTPS listener");
 					return;
 				}
 			};
-			crate::connection::Connection::new(request, state.cluster.clone(), state.auth.clone())
+			crate::connection::Connection::peer(peer, state.cluster.clone(), state.auth.clone())
 				.with_id(state.cluster.next_connection_id())
 				.with_shutdown(state.shutdown.clone())
 				.with_sessions(state.sessions.clone())
@@ -947,11 +967,33 @@ async fn serve_landing() -> Response {
 	landing_response()
 }
 
-/// Liveness probe. Always returns `200 ok`. Unauthenticated so load-balancer
+/// Liveness probe. Always returns `200 ok`, even while draining, so a supervisor
+/// never restarts a relay that is still serving its sessions. Unauthenticated so
 /// probes don't need a JWT. Host overload monitoring belongs in a separate
 /// process, not the relay.
 async fn serve_health() -> Response {
 	(StatusCode::OK, "ok\n").into_response()
+}
+
+/// Readiness probe for load balancers, unauthenticated like `/health`.
+async fn serve_ready(State(state): State<Arc<WebState>>) -> Response {
+	ready_response(state.shutdown.is_draining())
+}
+
+/// The `/ready` answer on both the public and internal listeners.
+///
+/// A draining relay closes the connection too: after a handoff, a prober reusing it
+/// would keep reading this process's drain instead of reaching the relay that replaced it.
+pub(crate) fn ready_response(draining: bool) -> Response {
+	match draining {
+		false => (StatusCode::OK, "ok\n").into_response(),
+		true => (
+			StatusCode::SERVICE_UNAVAILABLE,
+			[(http::header::CONNECTION, "close")],
+			"draining\n",
+		)
+			.into_response(),
+	}
 }
 
 async fn serve_fingerprint(State(state): State<Arc<WebState>>) -> Response {
@@ -2721,7 +2763,9 @@ mod tests {
 		let auth = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		config.auth.url = Some(format!("http://{}/", auth.local_addr().unwrap()).parse().unwrap());
 		let auth_server = moq_auth::serve::Server::new(policy).unwrap();
-		tokio::spawn(crate::task::boxed(async move { auth_server.serve(auth).await }));
+		tokio::spawn(crate::task::boxed(async move {
+			axum::serve(auth, auth_server.router()).await
+		}));
 		let relay = crate::Relay::load(config).await.unwrap().with_signals(false);
 		let https = relay.web_addrs().https.unwrap();
 		let ready = relay.ready();
@@ -3028,6 +3072,7 @@ mod tests {
 	async fn slow_request_headers_are_timed_out() {
 		use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+		kio::clock::host_time();
 		let timeout = std::time::Duration::from_millis(200);
 		let mut config = Config::default();
 		config.http.listen = Some("127.0.0.1:0".parse().unwrap());

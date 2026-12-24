@@ -1,6 +1,6 @@
 import { TransportCode, TransportError } from "./error.ts";
 import * as Stream from "./stream.ts";
-import { VarInt } from "./varint.ts";
+import { Cursor, VarInt } from "./varint.ts";
 
 /** The supported QMux wire formats. */
 export type WireFormat = "qmux-00" | "qmux-01" | "qmux-02";
@@ -301,28 +301,30 @@ const RECOGNIZED_PARAM_IDS = new Set<bigint>([
 	RESET_STREAM_AT_PARAM_ID,
 ]);
 
+/** Encode varints, then an optional body, into one exactly sized buffer the caller owns. */
+function build(fields: VarInt[], body?: Uint8Array): Uint8Array {
+	let size = body?.byteLength ?? 0;
+	for (const field of fields) size += field.size();
+	const buffer = new Uint8Array(size);
+	let offset = 0;
+	for (const field of fields) offset = field.write(buffer, offset);
+	if (body) buffer.set(body, offset);
+	return buffer;
+}
+
 function encodeQMux(frame: Any): Uint8Array {
 	switch (frame.type) {
-		case "stream": {
-			// Always set OFF (0x04) and LEN (0x02). Continuity validation remains
-			// deferred on the receive path.
-			const frameType = VarInt.from(0x0e | (frame.fin ? 0x01 : 0x00));
-			const offsetVi = VarInt.from(frame.offset ?? 0n);
-			const lengthVi = VarInt.from(frame.data.length);
-
-			const maxSize = 8 + 8 + 8 + 8 + frame.data.length;
-			let buffer = new Uint8Array(new ArrayBuffer(maxSize), 0, 0);
-
-			buffer = frameType.encode(buffer);
-			buffer = frame.id.value.encode(buffer);
-			buffer = offsetVi.encode(buffer);
-			buffer = lengthVi.encode(buffer);
-
-			buffer = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength + frame.data.length);
-			buffer.set(frame.data, buffer.byteLength - frame.data.length);
-
-			return buffer;
-		}
+		case "stream":
+			// Always set OFF (0x04) and LEN (0x02), so another frame can follow in the record.
+			return build(
+				[
+					VarInt.from(frame.fin ? 0x0f : 0x0e),
+					frame.id.value,
+					VarInt.from(frame.offset ?? 0n),
+					VarInt.from(frame.data.byteLength),
+				],
+				frame.data,
+			);
 
 		case "reset_stream": {
 			// A reliable size makes it a RESET_STREAM_AT; the session sends one only to a
@@ -331,199 +333,97 @@ function encodeQMux(frame: Any): Uint8Array {
 			if (reliableSize !== undefined && reliableSize > frame.finalSize) {
 				throw new Error("RESET_STREAM_AT reliable_size exceeds final_size");
 			}
-			const frameType = VarInt.from(reliableSize === undefined ? 0x04n : RESET_STREAM_AT);
-			const finalSize = VarInt.from(frame.finalSize);
-
-			let buffer = new Uint8Array(new ArrayBuffer(8 + 8 + 8 + 8 + 8), 0, 0);
-
-			buffer = frameType.encode(buffer);
-			buffer = frame.id.value.encode(buffer);
-			buffer = frame.code.encode(buffer);
-			buffer = finalSize.encode(buffer);
-			if (reliableSize !== undefined) buffer = VarInt.from(reliableSize).encode(buffer);
-			return buffer;
+			const fields = [
+				VarInt.from(reliableSize === undefined ? 0x04n : RESET_STREAM_AT),
+				frame.id.value,
+				frame.code,
+				VarInt.from(frame.finalSize),
+			];
+			if (reliableSize !== undefined) fields.push(VarInt.from(reliableSize));
+			return build(fields);
 		}
 
-		case "stop_sending": {
-			const frameType = VarInt.from(0x05);
-
-			let buffer = new Uint8Array(new ArrayBuffer(8 + 8 + 8), 0, 0);
-
-			buffer = frameType.encode(buffer);
-			buffer = frame.id.value.encode(buffer);
-			buffer = frame.code.encode(buffer);
-			return buffer;
-		}
+		case "stop_sending":
+			return build([VarInt.from(0x05), frame.id.value, frame.code]);
 
 		case "connection_close": {
 			// CONNECTION_CLOSE (0x1c) carries the Frame Type field (RFC 9000 §19.19).
 			// We don't track which frame tripped the error, so it's always 0 (PADDING).
-			const frameType = VarInt.from(0x1c);
-			const causingFrameType = VarInt.from(0);
 			const body = new TextEncoder().encode(frame.reason);
-			const reasonLength = VarInt.from(body.length);
-
-			let buffer = new Uint8Array(new ArrayBuffer(8 + 8 + 8 + 8 + body.length), 0, 0);
-
-			buffer = frameType.encode(buffer);
-			buffer = frame.code.encode(buffer);
-			buffer = causingFrameType.encode(buffer);
-			buffer = reasonLength.encode(buffer);
-
-			buffer = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength + body.length);
-			buffer.set(body, buffer.byteLength - body.length);
-
-			return buffer;
+			return build([VarInt.from(0x1c), frame.code, VarInt.from(0), VarInt.from(body.byteLength)], body);
 		}
 
 		case "application_close": {
 			// APPLICATION_CLOSE (0x1d): no Frame Type field (RFC 9000 §19.19).
-			const frameType = VarInt.from(0x1d);
 			const body = new TextEncoder().encode(frame.reason);
-			const reasonLength = VarInt.from(body.length);
-
-			let buffer = new Uint8Array(new ArrayBuffer(8 + 8 + 8 + body.length), 0, 0);
-
-			buffer = frameType.encode(buffer);
-			buffer = frame.code.encode(buffer);
-			buffer = reasonLength.encode(buffer);
-
-			buffer = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength + body.length);
-			buffer.set(body, buffer.byteLength - body.length);
-
-			return buffer;
+			return build([VarInt.from(0x1d), frame.code, VarInt.from(body.byteLength)], body);
 		}
 
-		case "max_data": {
-			let buffer = new Uint8Array(new ArrayBuffer(16), 0, 0);
-			buffer = VarInt.from(0x10).encode(buffer);
-			buffer = VarInt.from(frame.max).encode(buffer);
-			return buffer;
-		}
+		case "max_data":
+			return build([VarInt.from(0x10), VarInt.from(frame.max)]);
 
-		case "max_stream_data": {
-			let buffer = new Uint8Array(new ArrayBuffer(24), 0, 0);
-			buffer = VarInt.from(0x11).encode(buffer);
-			buffer = frame.id.value.encode(buffer);
-			buffer = VarInt.from(frame.max).encode(buffer);
-			return buffer;
-		}
+		case "max_stream_data":
+			return build([VarInt.from(0x11), frame.id.value, VarInt.from(frame.max)]);
 
-		case "max_streams_bidi": {
-			let buffer = new Uint8Array(new ArrayBuffer(16), 0, 0);
-			buffer = VarInt.from(0x12).encode(buffer);
-			buffer = VarInt.from(frame.max).encode(buffer);
-			return buffer;
-		}
+		case "max_streams_bidi":
+			return build([VarInt.from(0x12), VarInt.from(frame.max)]);
 
-		case "max_streams_uni": {
-			let buffer = new Uint8Array(new ArrayBuffer(16), 0, 0);
-			buffer = VarInt.from(0x13).encode(buffer);
-			buffer = VarInt.from(frame.max).encode(buffer);
-			return buffer;
-		}
+		case "max_streams_uni":
+			return build([VarInt.from(0x13), VarInt.from(frame.max)]);
 
-		case "data_blocked": {
-			let buffer = new Uint8Array(new ArrayBuffer(16), 0, 0);
-			buffer = VarInt.from(0x14).encode(buffer);
-			buffer = VarInt.from(frame.limit).encode(buffer);
-			return buffer;
-		}
+		case "data_blocked":
+			return build([VarInt.from(0x14), VarInt.from(frame.limit)]);
 
-		case "stream_data_blocked": {
-			let buffer = new Uint8Array(new ArrayBuffer(24), 0, 0);
-			buffer = VarInt.from(0x15).encode(buffer);
-			buffer = frame.id.value.encode(buffer);
-			buffer = VarInt.from(frame.limit).encode(buffer);
-			return buffer;
-		}
+		case "stream_data_blocked":
+			return build([VarInt.from(0x15), frame.id.value, VarInt.from(frame.limit)]);
 
-		case "streams_blocked_bidi": {
-			let buffer = new Uint8Array(new ArrayBuffer(16), 0, 0);
-			buffer = VarInt.from(0x16).encode(buffer);
-			buffer = VarInt.from(frame.limit).encode(buffer);
-			return buffer;
-		}
+		case "streams_blocked_bidi":
+			return build([VarInt.from(0x16), VarInt.from(frame.limit)]);
 
-		case "streams_blocked_uni": {
-			let buffer = new Uint8Array(new ArrayBuffer(16), 0, 0);
-			buffer = VarInt.from(0x17).encode(buffer);
-			buffer = VarInt.from(frame.limit).encode(buffer);
-			return buffer;
-		}
+		case "streams_blocked_uni":
+			return build([VarInt.from(0x17), VarInt.from(frame.limit)]);
 
 		case "transport_parameters": {
-			const payload = encodeTransportParams(frame.params);
-			let buffer = new Uint8Array(new ArrayBuffer(8 + 8 + payload.byteLength), 0, 0);
-			buffer = VarInt.from(0x3f5153300d0a0d0an).encode(buffer);
-			buffer = VarInt.from(payload.byteLength).encode(buffer);
-			buffer = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength + payload.byteLength);
-			buffer.set(payload, buffer.byteLength - payload.byteLength);
-			return buffer;
+			const body = encodeTransportParams(frame.params);
+			return build([VarInt.from(0x3f5153300d0a0d0an), VarInt.from(body.byteLength)], body);
 		}
 
-		case "ping_request": {
-			let buffer = new Uint8Array(new ArrayBuffer(16), 0, 0);
-			buffer = VarInt.from(QX_PING_REQUEST).encode(buffer);
-			buffer = VarInt.from(frame.sequence).encode(buffer);
-			return buffer;
-		}
+		case "ping_request":
+			return build([VarInt.from(QX_PING_REQUEST), VarInt.from(frame.sequence)]);
 
-		case "ping_response": {
-			let buffer = new Uint8Array(new ArrayBuffer(16), 0, 0);
-			buffer = VarInt.from(QX_PING_RESPONSE).encode(buffer);
-			buffer = VarInt.from(frame.sequence).encode(buffer);
-			return buffer;
-		}
+		case "ping_response":
+			return build([VarInt.from(QX_PING_RESPONSE), VarInt.from(frame.sequence)]);
 
-		case "datagram": {
-			// Length-prefixed form (0x31). Datagrams are only sent on QMux01, where
-			// the record (WS message) boundary would already delimit a lone 0x30
-			// datagram - but we emit 0x31 so it stays self-delimiting even if a
-			// record ever carries a frame after it. The length costs 1-2 bytes.
-			const lengthVi = VarInt.from(frame.data.length);
-			let buffer = new Uint8Array(new ArrayBuffer(8 + 8 + frame.data.length), 0, 0);
-			buffer = VarInt.from(0x31).encode(buffer);
-			buffer = lengthVi.encode(buffer);
-			buffer = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength + frame.data.length);
-			buffer.set(frame.data, buffer.byteLength - frame.data.length);
-			return buffer;
-		}
+		case "datagram":
+			// Length-prefixed form (0x31), so another frame can follow in the record.
+			return build([VarInt.from(0x31), VarInt.from(frame.data.byteLength)], frame.data);
 	}
 }
 
-function encodeTransportParams(params: TransportParams): Uint8Array<ArrayBuffer> {
+function encodeTransportParams(params: TransportParams): Uint8Array {
 	// Each param: id(varint) + length(varint) + value(varint)
-	// Max 9 varint params * 24 bytes each + the 2-byte reset_stream_at flag.
-	let buffer = new Uint8Array(new ArrayBuffer(256), 0, 0);
+	const fields: VarInt[] = [];
+	const param = (id: number | bigint, value: bigint) => {
+		if (value === 0n) return;
+		const encoded = VarInt.from(value);
+		fields.push(VarInt.from(id), VarInt.from(encoded.size()), encoded);
+	};
 
-	function writeParam(buf: Uint8Array<ArrayBuffer>, id: number | bigint, value: bigint): Uint8Array<ArrayBuffer> {
-		if (value === 0n) return buf;
-		const valVi = VarInt.from(value);
-		buf = VarInt.from(id).encode(buf);
-		buf = VarInt.from(valVi.size()).encode(buf);
-		buf = valVi.encode(buf);
-		return buf;
-	}
-
-	buffer = writeParam(buffer, 0x01, params.maxIdleTimeout);
-	buffer = writeParam(buffer, 0x04, params.initialMaxData);
-	buffer = writeParam(buffer, 0x05, params.initialMaxStreamDataBidiLocal);
-	buffer = writeParam(buffer, 0x06, params.initialMaxStreamDataBidiRemote);
-	buffer = writeParam(buffer, 0x07, params.initialMaxStreamDataUni);
-	buffer = writeParam(buffer, 0x08, params.initialMaxStreamsBidi);
-	buffer = writeParam(buffer, 0x09, params.initialMaxStreamsUni);
-	buffer = writeParam(buffer, 0x20, params.maxDatagramFrameSize);
-	buffer = writeParam(buffer, MAX_RECORD_SIZE_ID, params.maxRecordSize);
+	param(0x01, params.maxIdleTimeout);
+	param(0x04, params.initialMaxData);
+	param(0x05, params.initialMaxStreamDataBidiLocal);
+	param(0x06, params.initialMaxStreamDataBidiRemote);
+	param(0x07, params.initialMaxStreamDataUni);
+	param(0x08, params.initialMaxStreamsBidi);
+	param(0x09, params.initialMaxStreamsUni);
+	param(0x20, params.maxDatagramFrameSize);
+	param(MAX_RECORD_SIZE_ID, params.maxRecordSize);
 
 	// reset_stream_at: an empty-valued flag. Presence advertises that we accept
 	// RESET_STREAM_AT frames; absence means we don't.
-	if (params.resetStreamAt) {
-		buffer = VarInt.from(RESET_STREAM_AT_PARAM_ID).encode(buffer);
-		buffer = VarInt.from(0).encode(buffer);
-	}
+	if (params.resetStreamAt) fields.push(VarInt.from(RESET_STREAM_AT_PARAM_ID), VarInt.from(0));
 
-	return buffer;
+	return build(fields);
 }
 
 /** Any failure inside the parameters, a bad varint included, is a TRANSPORT_PARAMETER_ERROR,
@@ -542,21 +442,11 @@ function decodeTransportParams(buffer: Uint8Array): TransportParams {
 function parseTransportParams(buffer: Uint8Array): TransportParams {
 	const params = { ...DEFAULT_TRANSPORT_PARAMS };
 	const seen = new Set<bigint>();
-	let v: VarInt;
+	const cursor = new Cursor(buffer);
 
-	while (buffer.byteLength > 0) {
-		[v, buffer] = VarInt.decode(buffer);
-		const id = v.value;
-
-		[v, buffer] = VarInt.decode(buffer);
-		const len = Number(v.value);
-
-		if (buffer.byteLength < len) {
-			throw new TransportError(TransportCode.TRANSPORT_PARAMETER_ERROR, "transport parameter truncated");
-		}
-
-		let paramData: Uint8Array;
-		[paramData, buffer] = take(buffer, len);
+	while (cursor.remaining > 0) {
+		const id = cursor.varint();
+		const paramData = cursor.take(Number(cursor.varint()));
 
 		// A repeated recognized parameter is a protocol error (mirrors Rust's
 		// DuplicateParam). Unknown IDs fall through and may repeat.
@@ -606,14 +496,14 @@ function parseTransportParams(buffer: Uint8Array): TransportParams {
 			continue;
 		}
 
-		const [paramValueVarInt, remaining] = VarInt.decode(paramData);
-		if (remaining.byteLength !== 0) {
+		const param = new Cursor(paramData);
+		const paramValue = param.varint();
+		if (param.remaining !== 0) {
 			throw new TransportError(
 				TransportCode.TRANSPORT_PARAMETER_ERROR,
 				`transport parameter 0x${id.toString(16)} has trailing bytes`,
 			);
 		}
-		const paramValue = paramValueVarInt.value;
 
 		switch (id) {
 			case 0x01n:
@@ -670,32 +560,17 @@ export function decode(buffer: Uint8Array, _version: WireFormat): Any | null {
 	return decodeQMux(buffer);
 }
 
-/** Split `len` bytes off the front of `buffer`, rejecting truncated input.
+/** A payload the session retains past the record it arrived in.
  *
- * `Uint8Array.subarray` clamps to the buffer end and silently returns short data,
- * which is the wrong behavior for parsing length-prefixed wire formats. Use
- * `take` at every site that reads a varint-declared payload length.
- *
- * Both halves are views of `buffer`, so splitting a record frame by frame copies
- * nothing. A payload that outlives the record is copied by {@link own}.
- */
-function take(buffer: Uint8Array, len: number): [Uint8Array, Uint8Array] {
-	if (buffer.byteLength < len) {
-		throw new TransportError(
-			TransportCode.FRAME_ENCODING_ERROR,
-			`frame truncated: need ${len} bytes, have ${buffer.byteLength}`,
-		);
-	}
-	return [buffer.subarray(0, len), buffer.subarray(len)];
-}
-
-/** A copy of a payload the session retains past the record it arrived in.
- *
- * A view would keep the whole record alive behind it, so a tiny frame could pin
- * a record many times its size against credit that counts only the frame.
+ * A view keeps its whole backing buffer alive, so a tiny frame could pin a record
+ * many times its size against credit that counts only the frame. Copy unless the
+ * payload is most of the buffer, which also leaves at most one view per buffer: a
+ * reader may transfer its payload without detaching another's.
  */
 function own(payload: Uint8Array): Uint8Array {
-	return payload.slice();
+	if (payload.byteLength * 2 > payload.buffer.byteLength) return payload;
+	// Not `slice`, which Node's Buffer overrides to return a view.
+	return new Uint8Array(payload);
 }
 
 /** Decode all frames from a QMux Record payload (draft-01).
@@ -703,236 +578,122 @@ function own(payload: Uint8Array): Uint8Array {
  */
 export function decodeRecord(buffer: Uint8Array): Any[] {
 	const frames: Any[] = [];
-	while (buffer.byteLength > 0) {
-		const result = decodeQMuxOne(buffer);
-		if (result === null) break;
-		const [frame, remaining] = result;
+	const cursor = new Cursor(buffer);
+	while (cursor.remaining > 0) {
+		const frame = decodeQMuxOne(cursor);
 		if (frame !== null) {
 			frames.push(frame);
 			// The peer closed: whatever follows, malformed or not, must not hide why.
 			if (frame.type === "application_close" || frame.type === "connection_close") break;
 		}
-		buffer = remaining;
 	}
 	return frames;
 }
 
 /** Decode a draft-00 message, which carries exactly one frame; a PADDING byte counts as one. */
 function decodeQMux(buffer: Uint8Array): Any | null {
-	const result = decodeQMuxOne(buffer);
-	if (result === null) return null;
-	const [frame, remaining] = result;
-	if (remaining.byteLength > 0) {
+	const cursor = new Cursor(buffer);
+	const frame = decodeQMuxOne(cursor);
+	if (cursor.remaining > 0) {
 		throw new TransportError(TransportCode.FRAME_ENCODING_ERROR, "draft-00 message carries more than one frame");
 	}
 	return frame;
 }
 
-/** Decode a single QMux frame, returning the frame and remaining buffer.
- * Returns null if the buffer is empty.
- */
-function decodeQMuxOne(buffer: Uint8Array): [Any | null, Uint8Array] | null {
-	if (buffer.byteLength === 0) return null;
-
-	let v: VarInt;
-	[v, buffer] = VarInt.decode(buffer);
-	const frameType = v.value;
+/** Decode the next QMux frame, or null for PADDING. */
+function decodeQMuxOne(cursor: Cursor): Any | null {
+	const frameType = cursor.varint();
+	const streamId = () => new Stream.Id(new VarInt(cursor.varint()));
 
 	// PADDING
-	if (frameType === 0x00n) {
-		return [null, buffer];
-	}
+	if (frameType === 0x00n) return null;
 
 	// STREAM frames: 0x08-0x0f
 	if (frameType >= 0x08n && frameType <= 0x0fn) {
-		const hasOff = (frameType & 0x04n) !== 0n;
-		const hasLen = (frameType & 0x02n) !== 0n;
-		const hasFin = (frameType & 0x01n) !== 0n;
-
-		[v, buffer] = VarInt.decode(buffer);
-		const id = new Stream.Id(v);
-
-		let offset: bigint | undefined;
-		if (hasOff) {
-			[v, buffer] = VarInt.decode(buffer);
-			offset = v.value;
-		}
-
-		let data: Uint8Array;
-		if (hasLen) {
-			[v, buffer] = VarInt.decode(buffer);
-			[data, buffer] = take(buffer, Number(v.value));
-		} else {
-			[data, buffer] = take(buffer, buffer.byteLength);
-		}
-
-		return [{ type: "stream", id, offset, data: own(data), fin: hasFin }, buffer];
+		const flags = Number(frameType);
+		const id = streamId();
+		const offset = flags & 0x04 ? cursor.varint() : undefined;
+		const len = flags & 0x02 ? Number(cursor.varint()) : cursor.remaining;
+		return { type: "stream", id, offset, data: own(cursor.take(len)), fin: (flags & 0x01) !== 0 };
 	}
 
 	// RESET_STREAM
 	if (frameType === 0x04n) {
-		[v, buffer] = VarInt.decode(buffer);
-		const id = new Stream.Id(v);
-		[v, buffer] = VarInt.decode(buffer);
-		const code = v;
-		[v, buffer] = VarInt.decode(buffer);
-		const finalSize = v.value;
-		return [{ type: "reset_stream", id, code, finalSize }, buffer];
+		return { type: "reset_stream", id: streamId(), code: new VarInt(cursor.varint()), finalSize: cursor.varint() };
 	}
 
 	// RESET_STREAM_AT (draft-02): a reset that still delivers its first
 	// reliable_size bytes. reliable_size > final_size is a FRAME_ENCODING_ERROR.
 	if (frameType === RESET_STREAM_AT) {
-		[v, buffer] = VarInt.decode(buffer);
-		const id = new Stream.Id(v);
-		[v, buffer] = VarInt.decode(buffer);
-		const code = v;
-		[v, buffer] = VarInt.decode(buffer);
-		const finalSize = v.value;
-		[v, buffer] = VarInt.decode(buffer);
-		const reliableSize = v.value;
+		const id = streamId();
+		const code = new VarInt(cursor.varint());
+		const finalSize = cursor.varint();
+		const reliableSize = cursor.varint();
 		if (reliableSize > finalSize) {
 			throw new TransportError(
 				TransportCode.FRAME_ENCODING_ERROR,
 				"RESET_STREAM_AT reliable_size exceeds final_size",
 			);
 		}
-		return [{ type: "reset_stream", id, code, finalSize, reliableSize }, buffer];
+		return { type: "reset_stream", id, code, finalSize, reliableSize };
 	}
 
 	// STOP_SENDING
 	if (frameType === 0x05n) {
-		[v, buffer] = VarInt.decode(buffer);
-		const id = new Stream.Id(v);
-		[v, buffer] = VarInt.decode(buffer);
-		const code = v;
-		return [{ type: "stop_sending", id, code }, buffer];
+		return { type: "stop_sending", id: streamId(), code: new VarInt(cursor.varint()) };
 	}
 
 	// CONNECTION_CLOSE / APPLICATION_CLOSE
 	if (frameType === 0x1cn || frameType === 0x1dn) {
-		[v, buffer] = VarInt.decode(buffer);
-		const code = v;
+		const code = new VarInt(cursor.varint());
 		// Frame Type field present only for 0x1c; 0x1d omits it (RFC 9000 §19.19).
-		if (frameType === 0x1cn) {
-			[v, buffer] = VarInt.decode(buffer); // frame_type
-		}
-		[v, buffer] = VarInt.decode(buffer);
-		const reasonLen = Number(v.value);
-		let reasonBytes: Uint8Array;
-		[reasonBytes, buffer] = take(buffer, reasonLen);
-		const reason = new TextDecoder().decode(reasonBytes);
-		const close: Any =
-			frameType === 0x1dn
-				? { type: "application_close", code, reason }
-				: { type: "connection_close", code, reason };
-		return [close, buffer];
+		if (frameType === 0x1cn) cursor.varint();
+		const reason = new TextDecoder().decode(cursor.take(Number(cursor.varint())));
+		return { type: frameType === 0x1dn ? "application_close" : "connection_close", code, reason };
 	}
 
 	// MAX_DATA
-	if (frameType === 0x10n) {
-		[v, buffer] = VarInt.decode(buffer);
-		return [{ type: "max_data", max: v.value }, buffer];
-	}
+	if (frameType === 0x10n) return { type: "max_data", max: cursor.varint() };
 
 	// MAX_STREAM_DATA
-	if (frameType === 0x11n) {
-		[v, buffer] = VarInt.decode(buffer);
-		const id = new Stream.Id(v);
-		[v, buffer] = VarInt.decode(buffer);
-		return [{ type: "max_stream_data", id, max: v.value }, buffer];
-	}
+	if (frameType === 0x11n) return { type: "max_stream_data", id: streamId(), max: cursor.varint() };
 
-	// MAX_STREAMS (bidi)
-	if (frameType === 0x12n) {
-		[v, buffer] = VarInt.decode(buffer);
-		return [
-			{ type: "max_streams_bidi", max: streamCount(v.value, TransportCode.FRAME_ENCODING_ERROR, "MAX_STREAMS") },
-			buffer,
-		];
-	}
-
-	// MAX_STREAMS (uni)
-	if (frameType === 0x13n) {
-		[v, buffer] = VarInt.decode(buffer);
-		return [
-			{ type: "max_streams_uni", max: streamCount(v.value, TransportCode.FRAME_ENCODING_ERROR, "MAX_STREAMS") },
-			buffer,
-		];
+	// MAX_STREAMS
+	if (frameType === 0x12n || frameType === 0x13n) {
+		const max = streamCount(cursor.varint(), TransportCode.FRAME_ENCODING_ERROR, "MAX_STREAMS");
+		return { type: frameType === 0x12n ? "max_streams_bidi" : "max_streams_uni", max };
 	}
 
 	// DATA_BLOCKED
-	if (frameType === 0x14n) {
-		[v, buffer] = VarInt.decode(buffer);
-		return [{ type: "data_blocked", limit: v.value }, buffer];
-	}
+	if (frameType === 0x14n) return { type: "data_blocked", limit: cursor.varint() };
 
 	// STREAM_DATA_BLOCKED
-	if (frameType === 0x15n) {
-		[v, buffer] = VarInt.decode(buffer);
-		const id = new Stream.Id(v);
-		[v, buffer] = VarInt.decode(buffer);
-		return [{ type: "stream_data_blocked", id, limit: v.value }, buffer];
-	}
+	if (frameType === 0x15n) return { type: "stream_data_blocked", id: streamId(), limit: cursor.varint() };
 
-	// STREAMS_BLOCKED (bidi)
-	if (frameType === 0x16n) {
-		[v, buffer] = VarInt.decode(buffer);
-		return [
-			{
-				type: "streams_blocked_bidi",
-				limit: streamCount(v.value, TransportCode.FRAME_ENCODING_ERROR, "STREAMS_BLOCKED"),
-			},
-			buffer,
-		];
-	}
-
-	// STREAMS_BLOCKED (uni)
-	if (frameType === 0x17n) {
-		[v, buffer] = VarInt.decode(buffer);
-		return [
-			{
-				type: "streams_blocked_uni",
-				limit: streamCount(v.value, TransportCode.FRAME_ENCODING_ERROR, "STREAMS_BLOCKED"),
-			},
-			buffer,
-		];
+	// STREAMS_BLOCKED
+	if (frameType === 0x16n || frameType === 0x17n) {
+		const limit = streamCount(cursor.varint(), TransportCode.FRAME_ENCODING_ERROR, "STREAMS_BLOCKED");
+		return { type: frameType === 0x16n ? "streams_blocked_bidi" : "streams_blocked_uni", limit };
 	}
 
 	// QX_TRANSPORT_PARAMETERS
 	if (frameType === 0x3f5153300d0a0d0an) {
-		[v, buffer] = VarInt.decode(buffer);
-		const len = Number(v.value);
-		let payload: Uint8Array;
-		[payload, buffer] = take(buffer, len);
-		const params = decodeTransportParams(payload);
-		return [{ type: "transport_parameters", params }, buffer];
+		const params = decodeTransportParams(cursor.take(Number(cursor.varint())));
+		return { type: "transport_parameters", params };
 	}
 
-	// QX_PING request
-	if (frameType === QX_PING_REQUEST) {
-		[v, buffer] = VarInt.decode(buffer);
-		return [{ type: "ping_request", sequence: v.value }, buffer];
-	}
-
-	// QX_PING response
-	if (frameType === QX_PING_RESPONSE) {
-		[v, buffer] = VarInt.decode(buffer);
-		return [{ type: "ping_response", sequence: v.value }, buffer];
-	}
+	// QX_PING
+	if (frameType === QX_PING_REQUEST) return { type: "ping_request", sequence: cursor.varint() };
+	if (frameType === QX_PING_RESPONSE) return { type: "ping_response", sequence: cursor.varint() };
 
 	// DATAGRAM without length - payload runs to the end of the record
 	if (frameType === 0x30n) {
-		const [data, rest] = take(buffer, buffer.byteLength);
-		return [{ type: "datagram", data: own(data), lengthPrefixed: false }, rest];
+		return { type: "datagram", data: own(cursor.take(cursor.remaining)), lengthPrefixed: false };
 	}
 
 	// DATAGRAM with length
 	if (frameType === 0x31n) {
-		[v, buffer] = VarInt.decode(buffer);
-		let data: Uint8Array;
-		[data, buffer] = take(buffer, Number(v.value));
-		return [{ type: "datagram", data: own(data), lengthPrefixed: true }, buffer];
+		return { type: "datagram", data: own(cursor.take(Number(cursor.varint()))), lengthPrefixed: true };
 	}
 
 	throw new TransportError(

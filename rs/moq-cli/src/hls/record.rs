@@ -33,8 +33,8 @@ pub struct Recording {
 	_lock: DirectoryLock,
 	dir: PathBuf,
 	slots: BTreeMap<Key, Slot>,
-	/// The master playlist as last written.
-	master: Option<String>,
+	/// What the master playlist as last written lists.
+	master: Vec<Listed>,
 }
 
 /// One rendition's playlist, recorded from each catalog identity of it in turn.
@@ -61,7 +61,16 @@ struct Slot {
 	last: Option<Last>,
 }
 
+/// What the master playlist lists of a slot that can change.
+#[derive(PartialEq)]
+struct Listed {
+	variant: Variant,
+	/// Codecs are only ever added.
+	codecs: usize,
+}
+
 /// A rendition's master playlist attributes.
+#[derive(Clone, PartialEq)]
 struct Variant {
 	bandwidth: u64,
 	width: Option<u32>,
@@ -236,7 +245,7 @@ impl Recording {
 			_lock: DirectoryLock::acquire(&dir).with_context(|| format!("failed to reserve {}", dir.display()))?,
 			dir,
 			slots: BTreeMap::new(),
-			master: None,
+			master: Vec::new(),
 		})
 	}
 
@@ -384,21 +393,30 @@ impl Recording {
 		for slot in self.slots.values_mut() {
 			slot.playlist.flush(&slot.dir).await?;
 		}
-		let master = self.render_master();
-		if self.master.as_ref() != Some(&master) {
-			write(&self.dir.join("master.m3u8"), master.as_bytes()).await?;
-			self.master = Some(master);
+		// Slots are only ever added, so an equal listing is of the same ones.
+		let listed = self.written().map(|(_, slot)| Listed {
+			variant: slot.variant(),
+			codecs: slot.codecs.len(),
+		});
+		let listed: Vec<_> = listed.collect();
+		if self.master != listed {
+			write(&self.dir.join("master.m3u8"), self.render_master().as_bytes()).await?;
+			self.master = listed;
 		}
 		Ok(())
+	}
+
+	/// The renditions with a media playlist written, which the master playlist lists.
+	fn written(&self) -> impl Iterator<Item = (&Key, &Slot)> {
+		self.slots.iter().filter(|(_, slot)| slot.playlist.written.is_some())
 	}
 
 	/// The master playlist over every rendition with a media playlist written.
 	fn render_master(&self) -> String {
 		let mut video = Vec::new();
 		let mut audio = Vec::new();
-		for ((kind, name), slot) in self.slots.iter().filter(|(_, slot)| slot.playlist.written.is_some()) {
-			let refreshed = slot.rendition.as_deref().map(Variant::of);
-			let variant = refreshed.as_ref().unwrap_or(&slot.variant);
+		for ((kind, name), slot) in self.written() {
+			let variant = slot.variant();
 			let codec = slot.codecs.iter().map(String::as_str).collect::<Vec<_>>().join(",");
 			match kind {
 				Kind::Video => video.push(master::VideoVariant {
@@ -437,6 +455,14 @@ impl Recording {
 }
 
 impl Slot {
+	/// Its attributes now, or as the last identity left them.
+	fn variant(&self) -> Variant {
+		match &self.rendition {
+			Some(rendition) => Variant::of(rendition),
+			None => self.variant.clone(),
+		}
+	}
+
 	/// Start recording the next queued identity of `key`, continuing after the last segment
 	/// recorded.
 	fn begin(&mut self, key: Key) -> Option<Read> {

@@ -17,8 +17,12 @@ use crate::{Duration, MAX_STREAM_COUNT, VarInt};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Limits {
-	/// Max concurrent streams the peer may open, applied to each direction: this many
+	/// Max concurrent streams each side may open, applied to each direction: this many
 	/// bidirectional and this many unidirectional
+	///
+	/// The peer hears it as its limit, and an open here waits on it as well as on the peer's. A
+	/// stream counts until all its state is gone, which waits for the peer to acknowledge how
+	/// it ended.
 	pub max_streams: Option<NonZeroU64>,
 	/// Connection-wide receive window, in bytes: 4 MiB by default on a QUIC connection, and
 	/// 1 MiB on kuic's mux
@@ -33,7 +37,23 @@ pub struct Limits {
 	/// monopolize receive buffers. Changed on a live connection, it applies as each stream's
 	/// credit is next extended.
 	pub stream_receive_window: Option<NonZeroU64>,
-	/// Cap on unacknowledged outgoing data, in bytes
+	/// The part of its receive window a bidirectional stream starts with, in bytes, `None` for
+	/// all of it
+	///
+	/// The rest is granted once its reader took an eighth of that or waits for more than that, up
+	/// to the window it sets ([`recv::Stream::set_window`](crate::recv::Stream::set_window)). So
+	/// streams nobody reads past a header, or whose readers keep a small window, hold little of
+	/// `receive_window` between them. The peer learns it in the handshake, so a live connection
+	/// keeps the one it was built with.
+	pub initial_bidi_window: Option<NonZeroU64>,
+	/// Cap on outgoing data held until the peer acknowledges it, in bytes
+	///
+	/// Data counts until the buffer it was written from is released, and so does tracking which
+	/// parts of it the peer acknowledged or the network lost. A [`Bytes`](bytes::Bytes) the caller
+	/// sliced from a larger buffer counts by its own length, not that buffer's.
+	///
+	/// A full window blocks new writes. Tracking many separate ranges of data already written can
+	/// exceed it for a while, until the peer acknowledges more.
 	pub send_window: Option<NonZeroU64>,
 	/// Cap on what the peer sends, held by pacing its connection credit
 	///
@@ -52,10 +72,15 @@ pub struct Limits {
 	/// effective idle timeout (see [`transport::ping_interval`](crate::transport::ping_interval))
 	///
 	/// Set it for a NAT binding that lives shorter than the idle timeout, or to learn sooner that
-	/// a peer went quiet: the peer counts as stale once unheard for twice it. Each QUIC or QMux connection
+	/// a peer went quiet or, on QUIC, stopped hearing us: either makes it stale after twice this
+	/// interval, counted for the latter from a send it never acknowledged, of which even an idle or
+	/// receive-only connection makes one per interval. Each QUIC or QMux connection
 	/// probes up to an eighth of it early, so idle connections don't probe in lockstep. One no shorter than
 	/// the effective idle timeout could never keep the connection up, so the derived interval
 	/// runs instead. A peer can't drive this one, so unlike the derived interval it has no floor.
+	///
+	/// A peer advertising a shorter idle timeout than ours is probed sooner but turns stale no sooner.
+	/// Where we set none, one advertising a long timeout is probed no later than at the default's.
 	pub ping_interval: Option<Duration>,
 }
 
@@ -82,6 +107,9 @@ impl Limits {
 		if varint(self.stream_receive_window) {
 			return Err(LimitsError::StreamReceiveWindow);
 		}
+		if varint(self.initial_bidi_window) {
+			return Err(LimitsError::InitialBidiWindow);
+		}
 		if self.ping_interval.is_some_and(|interval| interval.is_zero()) {
 			return Err(LimitsError::PingInterval);
 		}
@@ -105,6 +133,9 @@ pub enum LimitsError {
 	/// The PING interval is zero
 	#[error("ping_interval must be non-zero")]
 	PingInterval,
+	/// The initial window of bidirectional streams does not fit a QUIC varint
+	#[error("initial_bidi_window must fit a QUIC varint")]
+	InitialBidiWindow,
 }
 
 #[cfg(test)]

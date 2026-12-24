@@ -61,21 +61,21 @@ export interface WebSocketStreamLike {
 	setHighWaterMark?(bytes: number): void;
 }
 
-/** Chromium's native API yields binary messages as `ArrayBuffer`. The public
- *  `WebSocketStreamLike` shape exposes normalized `Uint8Array` chunks so callers
- *  see the same data type whether the native implementation or ponyfill wins. */
-type NativeWebSocketStreamData = WebSocketStreamData | ArrayBuffer;
+/** A {@link WebSocketStreamOpenEvent} whose binary messages may also arrive as
+ *  `ArrayBuffer`, as Chromium's native API yields them. */
+interface TransportOpenEvent extends Omit<WebSocketStreamOpenEvent, "readable"> {
+	readable: ReadableStream<WebSocketStreamData | ArrayBuffer>;
+}
 
-interface NativeWebSocketStreamOpenEvent {
-	readable: ReadableStream<NativeWebSocketStreamData>;
-	writable: WritableStream<WebSocketStreamData>;
-	extensions: string;
-	protocol: string;
+/** What a session runs over: any {@link WebSocketStreamLike}, or the native API, whose
+ *  chunks the session's read loop normalizes rather than a stream piped in between. */
+export interface Transport extends Omit<WebSocketStreamLike, "opened"> {
+	readonly opened: Promise<TransportOpenEvent>;
 }
 
 interface NativeWebSocketStreamLike {
 	readonly url: string;
-	readonly opened: Promise<NativeWebSocketStreamOpenEvent>;
+	readonly opened: Promise<TransportOpenEvent>;
 	// Optional fields, as the spec's dictionary declares them. Deno's declarations name
 	// the code `code`, though its runtime reads and reports `closeCode`.
 	readonly closed: Promise<WebSocketStreamCloseInfo>;
@@ -388,23 +388,14 @@ export class WebSocketStream implements WebSocketStreamLike {
  *  falling back to the {@link WebSocketStream} ponyfill otherwise. Passing
  *  `options.webSocket` forces the ponyfill (the native API can't use an injected
  *  socket). */
-export function openWebSocketStream(url: string | URL, options: WebSocketStreamOptions = {}): WebSocketStreamLike {
+export function openWebSocketStream(url: string | URL, options: WebSocketStreamOptions = {}): Transport {
 	const href = typeof url === "string" ? url : url.toString();
 	const Native = (globalThis as { WebSocketStream?: NativeWebSocketStreamConstructor }).WebSocketStream;
 	if (Native && !options.webSocket) {
 		const native = new Native(href, { protocols: options.protocols, signal: options.signal });
 		return {
 			url: native.url,
-			opened: native.opened.then((event) => ({
-				...event,
-				readable: event.readable.pipeThrough(
-					new TransformStream<NativeWebSocketStreamData, WebSocketStreamData>({
-						transform(chunk, controller) {
-							controller.enqueue(chunk instanceof ArrayBuffer ? new Uint8Array(chunk) : chunk);
-						},
-					}),
-				),
-			})),
+			opened: native.opened,
 			closed: native.closed.then((info) => ({
 				closeCode: info.closeCode ?? 1006,
 				reason: info.reason ?? "",

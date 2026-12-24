@@ -364,6 +364,37 @@ fn outcomes_survive_clones_tier_changes_and_pruning() {
 	assert!(disabled.snapshot().sessions().is_empty());
 }
 
+/// A disconnected session is counted as ended, with its failure, while clones of its context
+/// live on, and neither their drop nor a late tier change counts it again.
+#[cfg(feature = "_relay")]
+#[test]
+fn a_disconnect_ends_the_session_once() {
+	let stats = test_stats();
+	let session = stats
+		.tier(Tier::default())
+		.session(SessionInfo::new(crate::Path::from_static("root")));
+	let held = session.clone();
+	session.end(&crate::Error::IdleTimeout);
+	session.disconnect();
+	session.disconnect();
+	drop(session);
+
+	let ended = |stats: &Registry| {
+		let sessions = stats.snapshot().sessions();
+		assert_eq!(sessions.len(), 1);
+		let presence = sessions[0].1;
+		let failed = presence.sessions_failed.idle_timeout;
+		(presence.sessions_started, presence.sessions_ended, failed)
+	};
+	assert_eq!(ended(&stats), (1, 1, 1));
+	held.retag(
+		Tier::new(crate::Path::from_static("next")),
+		crate::Path::from_static("root"),
+	);
+	drop(held);
+	assert_eq!(ended(&stats), (1, 1, 1));
+}
+
 #[test]
 fn outcome_wire_fields_default_and_roundtrip_without_changing_live_count() {
 	let old: Presence = serde_json::from_str(r#"{"sessions_started":4,"sessions_ended":2}"#).unwrap();
@@ -1546,7 +1577,7 @@ fn keeping_tracks_apart_leaves_every_total_unchanged() {
 		audio.meter().datagram(7);
 		let mut delegated = video.meter().with_group();
 		let mut delivery = Delivery::new(delegated.delegate());
-		delivery.frame(0, 5, None);
+		delivery.frame(0, 5, None, false);
 		delivery.deliver(5);
 		drop((subscriptions, reading, meter, delegated, delivery));
 		let kept = ctx.tracks().len();

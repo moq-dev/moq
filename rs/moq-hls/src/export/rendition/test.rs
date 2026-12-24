@@ -102,3 +102,33 @@ async fn fetch_group_retry_given_up() {
 		Poll::Ready(Ok(Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))))
 	));
 }
+
+/// However many replaced identities a rendition lists, dropping it never recurses through them.
+#[tokio::test(start_paused = true)]
+async fn a_long_lineage_drops_in_constant_stack() {
+	const IDENTITIES: usize = 2_000;
+	let (origin, _driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
+	let broadcast = moq_net::broadcast::Info::new().produce();
+	let source = moq_mux::Source::new(origin.consume(), broadcast.consume());
+	let renditions = renditions::Producer::spawned(Duration::from_secs(60));
+	let config = super::super::tests::video_config();
+	let build = || {
+		let interval = Duration::from_secs(2);
+		Rendition::video("video0".into(), &config, &source, interval, None, renditions.fanout()).unwrap()
+	};
+	let mut current = Arc::new(build());
+	for _ in 0..IDENTITIES {
+		// Each still waits on a segment, so its replacement keeps it.
+		current.claim().pending = true;
+		let handoff = current.retire(None);
+		current = Arc::new(build().after(Some(&handoff)));
+	}
+
+	assert_eq!(current.lineage().len(), IDENTITIES);
+	std::thread::Builder::new()
+		.stack_size(256 << 10)
+		.spawn(move || drop(current))
+		.unwrap()
+		.join()
+		.unwrap();
+}

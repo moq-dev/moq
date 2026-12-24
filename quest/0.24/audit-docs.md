@@ -2,7 +2,7 @@
 
 ## Goal
 
-All repository docs outside `quest/` (guides, READMEs, runbooks, the docs site, comments, snippets, and export doc comments; agent instructions belong to [audit-instructions](/quest/0.22.x/audit-instructions.md)) match the code. Check untouched pages claim by claim, especially tables and lists of packages, features, platforms, or options (point to source instead of repeating them); verify CLI examples with `--help`, option names, and snippet builds; verify local links and external URLs (GET with a browser user agent, registries via API); run missing-docs lints where builds don't; and check feature and doc parity across languages and bindings. Read deployed systems and external services only. Fix errors in this PR and record the audited commit as the next run's baseline. Run per [Recurring audits](/quest/README.md).
+All repository docs outside `quest/` (guides, READMEs, runbooks, the docs site, comments, snippets, and export doc comments; agent instructions belong to [audit-instructions](/quest/0.24/audit-instructions.md)) match the code. Check untouched pages claim by claim, especially tables and lists of packages, features, platforms, or options (point to source instead of repeating them); verify CLI examples with `--help`, option names, and snippet builds; verify local links and external URLs (GET with a browser user agent, registries via API); run missing-docs lints where builds don't; and check feature and doc parity across languages and bindings. Read deployed systems and external services only. Fix errors in this PR and record the audited commit as the next run's baseline. Run per [Recurring audits](/quest/README.md).
 
 ## Plan
 
@@ -15,7 +15,7 @@ Baseline: 2026-12-14 at [`e5c8690e6a`](https://github.com/moq-dev/moq/commit/e5c
 - JS: the API reference build (`doc/.vitepress/api/index.ts`) fails on TypeDoc warnings and on any undocumented public declaration in `js/*/src/`, so audit what the comments claim rather than whether they exist.
 - GET external URLs in `doc/` and READMEs with a browser User-Agent. Check crates via `crates.io/api/v1/crates/<name>` and npm via `registry.npmjs.org/<pkg>`. A reserved name like `@moq/video` at 0.0.0 does not establish publication of the workspace package. Verify GitHub source paths against the checkout and check fragments against rendered headings.
 - Parse shell examples from `doc/`, `README.md` and `rs/moq-cli/README.md` with `--help` appended, including the CLI's capture, play and transcode features. Compare `doc/bin/gstreamer.md` with `gst-inspect-1.0 moqsink`, `gst-inspect-1.0 moqsrc` and the pad definitions in `rs/moq-gst`.
-- Cross-Package Sync: check new features against Rust, JS, `moq-ffi`, the wrappers and libmoq. Compile guide and README examples, including the non-exhaustive Rust gateway requests and the Deno WebSocket upgrade.
+- Cross-Package Sync: check new features against Rust, JS, `moq-ffi` and the wrappers. libmoq gets [bug fixes only](/quest/0.24/c-retire.md), so check its docs against its own API. Compile guide and README examples, including the non-exhaustive Rust gateway requests and the Deno WebSocket upgrade.
 
 ## Role
 

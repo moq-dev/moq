@@ -2,42 +2,125 @@
 
 use std::{
 	collections::{HashMap, HashSet},
-	net::SocketAddr,
-	sync::{Arc, Mutex},
+	io::IoSliceMut,
+	net::{IpAddr, Ipv4Addr, SocketAddr},
+	sync::{
+		Arc, Mutex,
+		atomic::{AtomicBool, Ordering},
+	},
 	time::Duration,
 };
 
-use moq_tokio::{Client, Connecting, Connection};
-use tokio::{net::UdpSocket, sync::mpsc};
+use kuic_sock::udp::{RecvMeta, Transmit};
+use moq_tokio::{
+	Client, Connecting, Connection,
+	quic::driver::{endpoint::AsyncUdpSocket, sim},
+};
+use tokio::sync::mpsc;
 
 pub(crate) const DIAL: Duration = Duration::from_secs(1);
 
-/// Resume only around real I/O; failed dials expire on the paused clock.
-pub(crate) async fn socket_step<T>(future: impl IntoFuture<Output = T>) -> T {
-	kio::clock::host_time();
-	tokio::time::resume();
-	let result = kio::clock::timeout(Duration::from_secs(10), future)
-		.await
-		.expect("socket operation stalled");
-	tokio::time::pause();
-	result
+/// The peer and its [`Proxy`], together because a GOAWAY redirect may not leave the host.
+const PEER: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+
+/// Run `test` on a simulated network, failing once it stalls for a simulated minute.
+pub(crate) fn run<F: Future<Output = ()>>(test: impl FnOnce(Net) -> F) {
+	kio::clock::sim::run(async {
+		kio::clock::timeout(Duration::from_secs(60), test(Net(sim::Network::new(0))))
+			.await
+			.expect("the test stalled");
+	});
 }
 
-pub(crate) async fn peer() -> (SocketAddr, mpsc::UnboundedReceiver<(SocketAddr, moq_net::Session)>) {
-	let mut config = moq_tokio::listen::Config::default();
-	config.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.tls.generate = vec!["localhost".into()];
-	let mut listener = config.init(Default::default()).unwrap().listen().await.unwrap();
-	let addr = listener.local_addr().unwrap();
-	let (send, recv) = mpsc::unbounded_channel();
-	tokio::spawn(async move {
-		while let Ok(request) = listener.accept().await {
-			let remote = request.link().remote.unwrap();
-			let session = request.ok().await.unwrap();
-			send.send((remote, session)).unwrap();
+/// The network a test's endpoints and [`Proxy`] share.
+pub(crate) struct Net(sim::Network);
+
+impl Net {
+	pub(crate) fn host(&self, ip: IpAddr) -> sim::Host {
+		self.0.host(ip)
+	}
+
+	/// A server for clients to dial, and each session it accepts with the address it came from.
+	pub(crate) async fn peer(&self) -> (SocketAddr, mpsc::UnboundedReceiver<(SocketAddr, moq_net::Session)>) {
+		let listener = listen(Some(self.host(PEER)), None).await;
+		let addr = listener.local_addr().unwrap();
+		let (send, recv) = mpsc::unbounded_channel();
+		drop(kio::clock::sim::spawn(accept(listener, send)));
+		(addr, recv)
+	}
+
+	/// A client on [`CLIENT`] bound to `port`, or an ephemeral one for 0.
+	pub(crate) fn client(&self, port: u16) -> Client {
+		client(SocketAddr::new(CLIENT, port), Some(self.host(CLIENT)))
+	}
+
+	pub(crate) fn proxy(&self, upstream: SocketAddr) -> Proxy {
+		let front = Arc::new(self.0.bind(SocketAddr::new(PEER, 0)));
+		let addr = front.local_addr().unwrap();
+		let (send, sources) = mpsc::unbounded_channel();
+		let blocked = Arc::new(Mutex::new(HashSet::new()));
+		let rebind = Arc::new(AtomicBool::new(false));
+		let (network, drop_sources, change_port) = (self.0.clone(), blocked.clone(), rebind.clone());
+		drop(kio::clock::sim::spawn(async move {
+			let mut heard = HashSet::new();
+			let mut flows = HashMap::<SocketAddr, Arc<sim::Socket>>::new();
+			loop {
+				let (source, datagram) = receive(&front).await;
+				if heard.insert(source) {
+					// The test may have finished with the sources.
+					let _ = send.send(source);
+				}
+				if drop_sources.lock().unwrap().contains(&source) {
+					continue;
+				}
+				if change_port.swap(false, Ordering::Relaxed) {
+					flows.remove(&source);
+				}
+				let back = flows.entry(source).or_insert_with(|| {
+					let back = Arc::new(network.bind(SocketAddr::new(PEER, 0)));
+					let (front, reply) = (front.clone(), back.clone());
+					drop(kio::clock::sim::spawn(async move {
+						loop {
+							let (_, datagram) = receive(&reply).await;
+							send_to(&front, source, &datagram);
+						}
+					}));
+					back
+				});
+				send_to(back, upstream, &datagram);
+			}
+		}));
+		Proxy {
+			addr,
+			sources,
+			blocked,
+			rebind,
 		}
-	});
-	(addr, recv)
+	}
+}
+
+/// The next datagram and its sender.
+async fn receive(socket: &sim::Socket) -> (SocketAddr, Vec<u8>) {
+	let mut contents = vec![0; 65536];
+	let mut meta = [RecvMeta::default()];
+	std::future::poll_fn(|cx| socket.poll_recv(cx, &mut [IoSliceMut::new(&mut contents)], &mut meta))
+		.await
+		.unwrap();
+	contents.truncate(meta[0].len);
+	(meta[0].addr, contents)
+}
+
+fn send_to(socket: &sim::Socket, destination: SocketAddr, contents: &[u8]) {
+	socket
+		.try_send(&Transmit {
+			destination,
+			contents,
+			ecn: None,
+			segment_size: None,
+			src_ip: None,
+		})
+		.unwrap();
 }
 
 /// Each source gets an independent upstream socket, and a blocked source is
@@ -45,72 +128,56 @@ pub(crate) async fn peer() -> (SocketAddr, mpsc::UnboundedReceiver<(SocketAddr, 
 pub(crate) struct Proxy {
 	pub(crate) addr: SocketAddr,
 	pub(crate) sources: mpsc::UnboundedReceiver<SocketAddr>,
-	pub(crate) blocked: Arc<Mutex<HashSet<SocketAddr>>>,
-	rebind: Arc<std::sync::atomic::AtomicBool>,
+	blocked: Arc<Mutex<HashSet<SocketAddr>>>,
+	rebind: Arc<AtomicBool>,
 }
 
-pub(crate) async fn proxy(upstream: SocketAddr) -> Proxy {
-	let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-	let addr = front.local_addr().unwrap();
-	let (send, recv) = mpsc::unbounded_channel();
-	let blocked = Arc::new(Mutex::new(HashSet::new()));
-	let drop_sources = blocked.clone();
-	let rebind = Arc::new(std::sync::atomic::AtomicBool::new(false));
-	let change_port = rebind.clone();
-	tokio::spawn(async move {
-		let mut heard = HashSet::new();
-		let mut flows = HashMap::<SocketAddr, Arc<UdpSocket>>::new();
-		let mut buf = vec![0; 65536];
-		loop {
-			let (len, source) = front.recv_from(&mut buf).await.unwrap();
-			if heard.insert(source) {
-				send.send(source).unwrap();
-			}
-			if drop_sources.lock().unwrap().contains(&source) {
-				continue;
-			}
-			if change_port.swap(false, std::sync::atomic::Ordering::Relaxed) {
-				flows.remove(&source);
-			}
-			let back = match flows.get(&source) {
-				Some(back) => back.clone(),
-				None => {
-					let back = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-					back.connect(upstream).await.unwrap();
-					let (front, reply) = (front.clone(), back.clone());
-					tokio::spawn(async move {
-						let mut buf = vec![0; 65536];
-						loop {
-							let len = reply.recv(&mut buf).await.unwrap();
-							front.send_to(&buf[..len], source).await.unwrap();
-						}
-					});
-					flows.insert(source, back.clone());
-					back
-				}
-			};
-			back.send(&buf[..len]).await.unwrap();
-		}
-	});
-	Proxy {
-		addr,
-		sources: recv,
-		blocked,
-		rebind,
+/// Listen on `host`, or on a real loopback socket without one.
+pub(crate) async fn listen(
+	host: Option<sim::Host>,
+	provider: Option<moq_tokio::crypto::Provider>,
+) -> moq_tokio::Listener {
+	let ip = host.as_ref().map_or(Ipv4Addr::LOCALHOST.into(), sim::Host::ip);
+	let mut config = moq_tokio::server::Config::default();
+	config.listen.bind = Some(moq_tokio::listen::Bind::Addr(SocketAddr::new(ip, 0)));
+	config.listen.tls.generate = vec!["localhost".into()];
+	config.listen.tls.provider = provider;
+	config.sim = host;
+	config.init().unwrap().listen().await.unwrap()
+}
+
+/// Accept every session, reporting it with the address it came from.
+pub(crate) async fn accept(
+	mut listener: moq_tokio::Listener,
+	sessions: mpsc::UnboundedSender<(SocketAddr, moq_net::Session)>,
+) {
+	while let Ok(request) = listener.accept().await {
+		let remote = request.link().remote.unwrap();
+		let session = request.ok().await.unwrap();
+		sessions.send((remote, session)).unwrap();
 	}
 }
 
-fn client(bind: SocketAddr) -> Client {
+/// Dials that fail after [`DIAL`] and redial at once.
+pub(crate) fn template() -> moq_tokio::connect::Config {
 	let mut config = moq_tokio::connect::Config::default();
-	config.bind = Some(bind);
-	// Both the initial and replacement endpoints must use this exact handle.
-	config.tls.provider = Some(Arc::new(rind_rustls::default_provider()));
 	config.tls.insecure = Some(true);
 	config.timeout = Some(DIAL.into());
 	config.backoff.initial = Some(Duration::ZERO.into());
 	config.backoff.timeout = Some(moq_tokio::cli::Bound::NONE);
 	config.websocket.enabled = Some(false);
-	config.init(Default::default()).unwrap()
+	config
+}
+
+/// A client bound to `bind`, on `host` or on a real socket without one.
+fn client(bind: SocketAddr, host: Option<sim::Host>) -> Client {
+	let mut config = moq_tokio::client::Config::default();
+	config.connect = template();
+	config.connect.bind = Some(bind);
+	// Both the initial and replacement endpoints must use this exact handle.
+	config.connect.tls.provider = Some(Arc::new(rind_rustls::default_provider()));
+	config.sim = host.map(moq_tokio::client::Sim::Host);
+	config.init().unwrap()
 }
 
 pub(crate) fn connect(client: &Client, addr: SocketAddr) -> Connecting {
@@ -123,12 +190,12 @@ pub(crate) fn connect(client: &Client, addr: SocketAddr) -> Connecting {
 /// of how the loop redials holds a session past the default healthy bar and drops its flow
 /// with this.
 pub(crate) async fn drop_flow(proxy: &Proxy, source: SocketAddr, session: moq_net::Session, connection: &Connection) {
-	tokio::time::advance(Duration::from_secs(1)).await;
+	kio::clock::sleep(Duration::from_secs(1)).await;
 	proxy.blocked.lock().unwrap().insert(source);
 	let monitor = connection.monitor();
 	let revision = monitor.state().lifecycle_revision;
 	drop(session);
-	socket_step(monitor.lifecycle_changed(revision)).await.unwrap();
+	monitor.lifecycle_changed(revision).await.unwrap();
 }
 
 /// Wait until `connection` serves on a session again.
@@ -140,11 +207,10 @@ pub(crate) async fn reconnected(connection: &Connection) {
 	}
 }
 
-/// Advance one failed dial and wait until the reconnect loop observes it.
+/// Wait until the reconnect loop observes its next failed dial.
 pub(crate) async fn fail(connection: &Connection) {
 	let monitor = connection.monitor();
 	let before = monitor.state().lifecycle_revision;
-	tokio::time::advance(DIAL).await;
 	let state = monitor.lifecycle_changed(before).await.unwrap();
 	assert!(matches!(
 		state.phase,
@@ -155,141 +221,156 @@ pub(crate) async fn fail(connection: &Connection) {
 
 async fn observed(connection: &Connection) -> moq_tokio::connection::Observation {
 	let monitor = connection.monitor();
-	socket_step(async {
-		let mut state = monitor.state();
-		while state.observed_address.is_none() {
-			state = monitor.state_changed(state.revision).await.unwrap();
-		}
-		state
-	})
-	.await
+	let mut state = monitor.state();
+	while state.observed_address.is_none() {
+		state = monitor.state_changed(state.revision).await.unwrap();
+	}
+	state
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_rebinding_wakes_the_monitor_without_a_redial() {
-	let (peer, mut sessions) = peer().await;
-	let proxy = proxy(peer).await;
-	let client = client("127.0.0.1:0".parse().unwrap());
-	let connection = socket_step(connect(&client, proxy.addr)).await.unwrap();
-	let monitor = connection.monitor();
-	let (before, _session) = socket_step(sessions.recv()).await.unwrap();
-	let initial = observed(&connection).await;
-	assert_eq!(initial.observed_address, Some(before));
-	let mut lifecycle = std::pin::pin!(monitor.lifecycle_changed(initial.lifecycle_revision));
-	assert!(futures::poll!(&mut lifecycle).is_pending());
-	proxy.rebind.store(true, std::sync::atomic::Ordering::Relaxed);
-	let broadcast = connection.consume_broadcast("cam").unwrap();
-	// Our peer publishes nothing. The request alone exercises the new mapping.
-	assert!(
-		socket_step(broadcast.track("live").unwrap().subscribe(None))
-			.await
-			.is_err()
-	);
-	let changed = socket_step(monitor.state_changed(initial.revision)).await.unwrap();
-	assert_eq!(changed.connects, initial.connects);
-	assert_eq!(changed.lifecycle_revision, initial.lifecycle_revision);
-	assert_ne!(changed.observed_address.unwrap(), before);
-	assert_eq!(changed.observed_address, connection.observed_address());
-	assert!(futures::poll!(&mut lifecycle).is_pending());
+#[test]
+fn a_rebinding_wakes_the_monitor_without_a_redial() {
+	run(|net| async move {
+		let (peer, mut sessions) = net.peer().await;
+		let proxy = net.proxy(peer);
+		let client = net.client(0);
+		let connection = connect(&client, proxy.addr).await.unwrap();
+		let monitor = connection.monitor();
+		let (before, _session) = sessions.recv().await.unwrap();
+		let initial = observed(&connection).await;
+		assert_eq!(initial.observed_address, Some(before));
+		let mut lifecycle = std::pin::pin!(monitor.lifecycle_changed(initial.lifecycle_revision));
+		assert!(futures::poll!(&mut lifecycle).is_pending());
+		proxy.rebind.store(true, Ordering::Relaxed);
+		let broadcast = connection.consume_broadcast("cam").unwrap();
+		// Our peer publishes nothing. The request alone exercises the new mapping.
+		assert!(broadcast.track("live").unwrap().subscribe(None).await.is_err());
+		let changed = monitor.state_changed(initial.revision).await.unwrap();
+		assert_eq!(changed.connects, initial.connects);
+		assert_eq!(changed.lifecycle_revision, initial.lifecycle_revision);
+		assert_ne!(changed.observed_address.unwrap(), before);
+		assert_eq!(changed.observed_address, connection.observed_address());
+		assert!(futures::poll!(&mut lifecycle).is_pending());
+	});
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_redirect_switches_the_monitors_observed_address() {
-	let (peer, mut sessions) = peer().await;
-	let proxy = proxy(peer).await;
-	let client = client("127.0.0.1:0".parse().unwrap());
-	let connection = socket_step(connect(&client, proxy.addr)).await.unwrap();
-	let monitor = connection.monitor();
-	let (proxied, first) = socket_step(sessions.recv()).await.unwrap();
-	assert_eq!(observed(&connection).await.observed_address, Some(proxied));
-	first
-		.goaway(moq_net::goaway::Goaway::redirect(format!("moqt://{peer}/")))
-		.unwrap();
-	let (direct, _second) = socket_step(sessions.recv()).await.unwrap();
-	socket_step(async {
+#[test]
+fn a_redirect_switches_the_monitors_observed_address() {
+	run(|net| async move {
+		let (peer, mut sessions) = net.peer().await;
+		let proxy = net.proxy(peer);
+		let client = net.client(0);
+		let connection = connect(&client, proxy.addr).await.unwrap();
+		let monitor = connection.monitor();
+		let (proxied, first) = sessions.recv().await.unwrap();
+		assert_eq!(observed(&connection).await.observed_address, Some(proxied));
+		first
+			.goaway(moq_net::goaway::Goaway::redirect(format!("moqt://{peer}/")))
+			.unwrap();
+		let (direct, _second) = sessions.recv().await.unwrap();
 		let mut state = monitor.state();
 		while state.connects == 1 || state.observed_address.is_none() {
 			state = monitor.state_changed(state.revision).await.unwrap();
 		}
-	})
-	.await;
-	assert_ne!(proxied, direct);
-	assert_eq!(monitor.observed_address(), Some(direct));
+		assert_ne!(proxied, direct);
+		assert_eq!(monitor.observed_address(), Some(direct));
+	});
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_dropped_flow_recovers_without_moving_a_healthy_connection() {
-	let (peer, mut sessions) = peer().await;
-	let client = client("127.0.0.1:0".parse().unwrap());
-	let healthy = socket_step(connect(&client, peer)).await.unwrap();
-	let (healthy_addr, healthy_session) = socket_step(sessions.recv()).await.unwrap();
-	let mut proxy = proxy(peer).await;
-	let reconnect = socket_step(connect(&client, proxy.addr)).await.unwrap();
-	let first = socket_step(proxy.sources.recv()).await.unwrap();
-	assert_eq!(first, healthy_addr);
-	let (before, session) = socket_step(sessions.recv()).await.unwrap();
-	let monitor = reconnect.monitor();
-	assert_eq!(observed(&reconnect).await.observed_address, Some(before));
-	assert_eq!(observed(&healthy).await.observed_address, Some(healthy_addr));
-	drop_flow(&proxy, first, session, &reconnect).await;
-	assert_eq!(monitor.observed_address(), None);
+#[test]
+fn a_dropped_flow_recovers_without_moving_a_healthy_connection() {
+	run(|net| async move {
+		let (peer, mut sessions) = net.peer().await;
+		let client = net.client(0);
+		let healthy = connect(&client, peer).await.unwrap();
+		let (healthy_addr, healthy_session) = sessions.recv().await.unwrap();
+		let mut proxy = net.proxy(peer);
+		let reconnect = connect(&client, proxy.addr).await.unwrap();
+		let first = proxy.sources.recv().await.unwrap();
+		assert_eq!(first, healthy_addr);
+		let (before, session) = sessions.recv().await.unwrap();
+		let monitor = reconnect.monitor();
+		assert_eq!(observed(&reconnect).await.observed_address, Some(before));
+		assert_eq!(observed(&healthy).await.observed_address, Some(healthy_addr));
+		drop_flow(&proxy, first, session, &reconnect).await;
+		assert_eq!(monitor.observed_address(), None);
 
-	fail(&reconnect).await;
-	let second = socket_step(proxy.sources.recv()).await.unwrap();
-	assert_ne!(first.port(), second.port());
-	socket_step(reconnected(&reconnect)).await;
-	let (after, recovered_session) = socket_step(sessions.recv()).await.unwrap();
-	assert_ne!(before, after);
-	assert_eq!(observed(&reconnect).await.observed_address, Some(after));
-	assert_eq!(reconnect.observed_address(), Some(after));
-	assert_eq!(healthy.connects(), 1);
-	assert_eq!(reconnect.connects(), 2);
-	assert!(matches!(
-		healthy.monitor().state().phase,
-		moq_tokio::connection::Phase::Connected { .. }
-	));
+		fail(&reconnect).await;
+		let second = proxy.sources.recv().await.unwrap();
+		assert_ne!(first.port(), second.port());
+		reconnected(&reconnect).await;
+		let (after, recovered_session) = sessions.recv().await.unwrap();
+		assert_ne!(before, after);
+		assert_eq!(observed(&reconnect).await.observed_address, Some(after));
+		assert_eq!(reconnect.observed_address(), Some(after));
+		assert_eq!(healthy.connects(), 1);
+		assert_eq!(reconnect.connects(), 2);
+		assert!(matches!(
+			healthy.monitor().state().phase,
+			moq_tokio::connection::Phase::Connected { .. }
+		));
 
-	// The original client still owns and closes endpoints created by its reconnect loops.
-	socket_step(client.close()).await;
-	socket_step(healthy_session.closed()).await;
-	socket_step(recovered_session.closed()).await;
-	socket_step(healthy.closed())
-		.await
-		.expect_err("a closed endpoint redialed");
-	socket_step(reconnect.closed())
-		.await
-		.expect_err("a fresh endpoint redialed after shutdown");
-	drop((healthy, reconnect));
+		// The original client still owns and closes endpoints created by its reconnect loops.
+		client.close().await;
+		healthy_session.closed().await;
+		recovered_session.closed().await;
+		healthy.closed().await.expect_err("a closed endpoint redialed");
+		reconnect
+			.closed()
+			.await
+			.expect_err("a fresh endpoint redialed after shutdown");
+		drop((healthy, reconnect));
+	});
 }
 
 /// Only a failed dial moves the port: a session that ends while its flow still works redials
 /// from the same one.
-#[tokio::test(start_paused = true)]
-async fn a_dropped_session_keeps_its_port() {
-	let (peer, mut sessions) = peer().await;
-	let client = client("127.0.0.1:0".parse().unwrap());
-	let mut proxy = proxy(peer).await;
-	let reconnect = socket_step(connect(&client, proxy.addr)).await.unwrap();
-	socket_step(proxy.sources.recv()).await.unwrap();
-	let (_, mut session) = socket_step(sessions.recv()).await.unwrap();
+#[test]
+fn a_dropped_session_keeps_its_port() {
+	run(|net| async move {
+		let (peer, mut sessions) = net.peer().await;
+		let client = net.client(0);
+		let mut proxy = net.proxy(peer);
+		let reconnect = connect(&client, proxy.addr).await.unwrap();
+		proxy.sources.recv().await.unwrap();
+		let (_, mut session) = sessions.recv().await.unwrap();
 
-	for _ in 0..2 {
-		// Past the healthy bar, so the end is retried rather than ending the loop.
-		tokio::time::advance(Duration::from_secs(1)).await;
-		let monitor = reconnect.monitor();
-		let revision = monitor.state().revision;
+		for _ in 0..2 {
+			// Past the healthy bar, so the end is retried rather than ending the loop.
+			kio::clock::sleep(Duration::from_secs(1)).await;
+			let monitor = reconnect.monitor();
+			let revision = monitor.state().revision;
+			drop(session);
+			monitor.state_changed(revision).await.unwrap();
+			reconnected(&reconnect).await;
+			(_, session) = sessions.recv().await.unwrap();
+		}
+		assert!(
+			proxy.sources.try_recv().is_err(),
+			"a redial that never failed moved the port"
+		);
+		assert_eq!(reconnect.connects(), 3);
 		drop(session);
-		socket_step(monitor.state_changed(revision)).await.unwrap();
-		socket_step(reconnected(&reconnect)).await;
-		(_, session) = socket_step(sessions.recv()).await.unwrap();
+		client.close().await;
+	});
+}
+
+/// Wait on real sockets while the clock crawls, so QUIC can pace its packets.
+///
+/// Each tick takes a turn of the runtime that drives every socket, so a stalled host stalls the
+/// clock with it instead of timing out a dial.
+#[cfg(unix)]
+async fn socket_step<T>(clock: &kio::clock::Installed, future: impl IntoFuture<Output = T>) -> T {
+	let mut future = std::pin::pin!(future.into_future());
+	loop {
+		#[expect(clippy::disallowed_methods, reason = "the wait on real sockets needs host time")]
+		let tick = tokio::time::sleep(Duration::from_millis(1));
+		tokio::select! {
+			biased;
+			result = &mut future => return result,
+			() = tick => clock.advance(Duration::from_micros(100)).unwrap(),
+		};
 	}
-	assert!(
-		proxy.sources.try_recv().is_err(),
-		"a redial that never failed moved the port"
-	);
-	assert_eq!(reconnect.connects(), 3);
-	drop(session);
-	socket_step(client.close()).await;
 }
 
 /// Exhaust descriptors in a child so the limit never affects another test or runner.
@@ -321,14 +402,54 @@ fn a_failed_socket_allocation_keeps_the_old_port_available_for_redial() {
 		.build()
 		.unwrap()
 		.block_on(async {
-			tokio::time::pause();
-			let (peer, mut sessions) = peer().await;
-			let client = client("127.0.0.1:0".parse().unwrap());
-			let mut proxy = proxy(peer).await;
-			let reconnect = socket_step(connect(&client, proxy.addr)).await.unwrap();
-			let first = socket_step(proxy.sources.recv()).await.unwrap();
-			let (_, session) = socket_step(sessions.recv()).await.unwrap();
-			drop_flow(&proxy, first, session, &reconnect).await;
+			let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+			let listener = listen(None, None).await;
+			let peer = listener.local_addr().unwrap();
+			let (send, mut sessions) = mpsc::unbounded_channel();
+			tokio::spawn(accept(listener, send));
+
+			// Forward one client, reporting each source port it moves to.
+			let front = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+			let back = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+			back.connect(peer).await.unwrap();
+			let proxy = front.local_addr().unwrap();
+			let blocked = Arc::new(AtomicBool::new(false));
+			let dropping = blocked.clone();
+			let (send, mut sources) = mpsc::unbounded_channel();
+			tokio::spawn(async move {
+				let mut client = None;
+				let (mut request, mut reply) = (vec![0; 65536], vec![0; 65536]);
+				loop {
+					tokio::select! {
+						received = front.recv_from(&mut request) => {
+							let (len, source) = received.unwrap();
+							if client.replace(source) != Some(source) {
+								send.send(source).unwrap();
+							}
+							if !dropping.load(Ordering::Relaxed) {
+								back.send(&request[..len]).await.unwrap();
+							}
+						}
+						received = back.recv(&mut reply) => {
+							let len = received.unwrap();
+							front.send_to(&reply[..len], client.unwrap()).await.unwrap();
+						}
+					}
+				}
+			});
+
+			let client = client("127.0.0.1:0".parse().unwrap(), None);
+			let reconnect = socket_step(&clock, connect(&client, proxy)).await.unwrap();
+			socket_step(&clock, sources.recv()).await.unwrap();
+			let (_, session) = socket_step(&clock, sessions.recv()).await.unwrap();
+
+			// Past the healthy bar, so the end is retried rather than ending the loop.
+			clock.advance(Duration::from_secs(1)).unwrap();
+			blocked.store(true, Ordering::Relaxed);
+			let monitor = reconnect.monitor();
+			let revision = monitor.state().lifecycle_revision;
+			drop(session);
+			socket_step(&clock, monitor.lifecycle_changed(revision)).await.unwrap();
 
 			let mut limit = libc::rlimit {
 				rlim_cur: 0,
@@ -339,37 +460,39 @@ fn a_failed_socket_allocation_keeps_the_old_port_available_for_redial() {
 			let exhausted = libc::rlimit { rlim_cur: 0, ..limit };
 			// SAFETY: only the soft limit changes, so restoring it needs no privileges.
 			assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &exhausted) }, 0);
-			fail(&reconnect).await;
-			fail(&reconnect).await;
-			// SAFETY: restore the limits read above before the peer allocates its flow socket.
+			for _ in 0..2 {
+				clock.advance(DIAL).unwrap();
+				fail(&reconnect).await;
+			}
+			// SAFETY: restore the limits read above before anything else needs a descriptor.
 			assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
 
-			proxy.blocked.lock().unwrap().remove(&first);
-			socket_step(reconnected(&reconnect)).await;
-			let (_, _session) = socket_step(sessions.recv()).await.unwrap();
-			assert!(proxy.sources.try_recv().is_err(), "the old socket was replaced");
+			blocked.store(false, Ordering::Relaxed);
+			socket_step(&clock, reconnected(&reconnect)).await;
+			let (_, _session) = socket_step(&clock, sessions.recv()).await.unwrap();
+			assert!(sources.try_recv().is_err(), "the old socket was replaced");
 			assert_eq!(reconnect.connects(), 2);
-			socket_step(client.close()).await;
+			socket_step(&clock, client.close()).await;
 		});
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_fixed_bind_port_survives_consecutive_failed_dials() {
-	let (peer, mut sessions) = peer().await;
-	let reserved = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-	let bind = reserved.local_addr().unwrap();
-	drop(reserved);
-	let client = client(bind);
-	let mut proxy = proxy(peer).await;
-	let reconnect = socket_step(connect(&client, proxy.addr)).await.unwrap();
-	assert_eq!(socket_step(proxy.sources.recv()).await.unwrap(), bind);
-	let (_, session) = socket_step(sessions.recv()).await.unwrap();
-	drop_flow(&proxy, bind, session, &reconnect).await;
-	for _ in 0..4 {
-		fail(&reconnect).await;
-	}
-	assert!(proxy.sources.try_recv().is_err(), "a fixed bind port changed");
-	assert_eq!(reconnect.connects(), 1);
-	drop(reconnect);
-	socket_step(client.close()).await;
+#[test]
+fn a_fixed_bind_port_survives_consecutive_failed_dials() {
+	run(|net| async move {
+		let (peer, mut sessions) = net.peer().await;
+		let bind = SocketAddr::new(CLIENT, 4433);
+		let client = net.client(bind.port());
+		let mut proxy = net.proxy(peer);
+		let reconnect = connect(&client, proxy.addr).await.unwrap();
+		assert_eq!(proxy.sources.recv().await.unwrap(), bind);
+		let (_, session) = sessions.recv().await.unwrap();
+		drop_flow(&proxy, bind, session, &reconnect).await;
+		for _ in 0..4 {
+			fail(&reconnect).await;
+		}
+		assert!(proxy.sources.try_recv().is_err(), "a fixed bind port changed");
+		assert_eq!(reconnect.connects(), 1);
+		drop(reconnect);
+		client.close().await;
+	});
 }

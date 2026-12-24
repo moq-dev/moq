@@ -61,7 +61,8 @@ merge_base=$(git merge-base "$base" HEAD) || {
     echo "error: cannot resolve merge-base against $base (is full history fetched?)" >&2
     exit 1
 }
-echo "changed: base $base" >&2
+# tee, as in sh/dispatch.sh, waits for a slow reader of a non-blocking stderr.
+tee <<<"changed: base $base" >&2
 if [[ -n "$merge_base_only" ]]; then
     echo "$merge_base"
     exit

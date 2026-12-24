@@ -93,8 +93,9 @@ func (p *SnapshotProducer) Demand() (*moq.TrackDemand, error) {
 
 // Close releases the producer on the calling goroutine without finishing its track: a
 // track nobody wants ends cleanly, and a reader that joined since is served by the next
-// request for it while a request handler is live. The producer is unusable afterwards.
-func (p *SnapshotProducer) Close() { p.inner.Destroy() }
+// request for it while a request handler is live. Later calls fail with moq.ErrClosed;
+// closing again does nothing.
+func (p *SnapshotProducer) Close() { p.inner.Close() }
 
 // Finish closes the snapshot track.
 func (p *SnapshotProducer) Finish() error {
@@ -140,9 +141,9 @@ func (p *StreamProducer) Demand() (*moq.TrackDemand, error) {
 // track nobody wants ends cleanly, and a reader that joined since is served by the next
 // request for it while a request handler is live. A log has a single incarnation, since
 // another producer could not continue it, so don't close and recreate one a reader may still
-// want under the same name; keep it while idle, or use a fresh name or broadcast. The
-// producer is unusable afterwards.
-func (p *StreamProducer) Close() { p.inner.Destroy() }
+// want under the same name; keep it while idle, or use a fresh name or broadcast.
+// Later calls fail with moq.ErrClosed; closing again does nothing.
+func (p *StreamProducer) Close() { p.inner.Close() }
 
 // Finish closes the stream track.
 func (p *StreamProducer) Finish() error {
@@ -310,8 +311,8 @@ func (p *WindowProducer) Demand() (*moq.TrackDemand, error) {
 // request for it while a request handler is live. A window has a single incarnation, since
 // another producer would number its records afresh, so don't close and recreate one a reader
 // may still want under the same name; keep it while idle, or use a fresh name or broadcast.
-// The producer is unusable afterwards.
-func (p *WindowProducer) Close() { p.inner.Destroy() }
+// Later calls fail with moq.ErrClosed; closing again does nothing.
+func (p *WindowProducer) Close() { p.inner.Close() }
 
 // Finish closes the window track.
 func (p *WindowProducer) Finish() error {

@@ -93,7 +93,7 @@ kinds!(
 	{
 		/// DEAD: a session between two relays closed, ending every route through it.
 		Dead => dead,
-		/// DRAIN: a relay sent GOAWAY, so every route through it ranks as draining.
+		/// DRAIN: a relay sent GOAWAY. Only older relays send it, and it changes no route.
 		Drain => drain,
 	}
 );

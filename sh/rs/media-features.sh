@@ -55,6 +55,7 @@ for crate in openh264 openh264-sys2 wgpu cpal; do
     forbid_crate "$minimal" "$crate" "moq-video minimal"
 done
 run cargo nextest run --locked -p moq-video --no-default-features
+run cargo nextest run --locked -p moq-video --no-default-features --features kodecs-h264-encode -E 'test(/kodecs_h264/)'
 
 # The Vulkan Video shader compiler stays out of default builds.
 defaults=$(tree -p moq-video)

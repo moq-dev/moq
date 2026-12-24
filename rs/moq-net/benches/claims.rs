@@ -39,6 +39,10 @@
 //! another token already covers added or dropped, so the union stays put; `token_moving` adds
 //! and drops one no token covers, so the union moves each time.
 //!
+//! `listing` connects viewers that each list every broadcast of one origin, swept over both. It
+//! returns them, so swole's `retained_bytes` per item is the steady-state heap one viewer holds
+//! for one broadcast, which should not grow along either axis.
+//!
 //! Run with `cargo bench -p moq-net --features _fuzz --bench claims`.
 
 use std::fmt;
@@ -222,6 +226,62 @@ fn revoke(bench: &mut GrantBench) {
 #[bench(args = CLAIMS, setup = GrantBench::new, items = |_: usize| 2)]
 fn narrow(bench: &mut GrantBench) {
 	bench.narrow();
+}
+
+/// Peers of one origin.
+const SESSIONS: [usize; 3] = [1, 10, 100];
+
+fn limited_by_sessions(sessions: usize) -> Box<dyn FnMut()> {
+	Box::new(GrantBench::limited(sessions, 100))
+}
+
+/// One change to a route limited to exact paths, moving two claims of each peer.
+#[bench(args = SESSIONS, setup = limited_by_sessions, items = |sessions: usize| 2 * sessions)]
+fn limited_sessions(bench: &mut Box<dyn FnMut()>) {
+	bench();
+}
+
+fn limited_by_claims(claims: usize) -> Box<dyn FnMut()> {
+	Box::new(GrantBench::limited(1, claims))
+}
+
+/// The same change for one peer, over the unrelated claims it was told.
+#[bench(args = CLAIMS, setup = limited_by_claims, items = |_: usize| 2)]
+fn limited_claims(bench: &mut Box<dyn FnMut()>) {
+	bench();
+}
+
+/// Viewers of one origin, and the broadcasts each lists, named `<viewers>v_<broadcasts>b`.
+#[derive(Clone, Copy)]
+struct Listing {
+	viewers: usize,
+	broadcasts: usize,
+}
+
+impl fmt::Display for Listing {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		write!(f, "{}v_{}b", self.viewers, self.broadcasts)
+	}
+}
+
+/// Each axis swept alone, over the middle of the other: the full product costs its largest case many
+/// times over, and says no more of either slope.
+fn listings() -> Vec<Listing> {
+	[(1, 100), (10, 100), (100, 100), (10, 10), (10, 1_000)]
+		.into_iter()
+		.map(|(viewers, broadcasts)| Listing { viewers, broadcasts })
+		.collect()
+}
+
+fn unlisted(case: Listing) -> Box<dyn FnOnce() -> Vec<GrantBench>> {
+	Box::new(GrantBench::listing(case.viewers, case.broadcasts))
+}
+
+/// Every viewer connects and is sent every broadcast. Returns the viewers, so tearing them down
+/// stays unmeasured and `retained_bytes` is what they hold.
+#[bench(args = listings(), setup = unlisted, items = |case: Listing| case.viewers * case.broadcasts)]
+fn listing(connect: Box<dyn FnOnce() -> Vec<GrantBench>>) -> Vec<GrantBench> {
+	connect()
 }
 
 fn main() {

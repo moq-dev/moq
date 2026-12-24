@@ -318,7 +318,7 @@ impl Session {
 		options: poll::SendOptions<'_, SendGroup>,
 	) -> Poll<Result<StreamId, Error>> {
 		let mut state = self.inner.lock();
-		// The peer's MAX_STREAMS credit is what gates us: this parks while it is spent.
+		// The peer's MAX_STREAMS credit and our own `max_streams` gate us: this parks while either is spent.
 		let id = ready!(state.conn.streams().poll_open(waiter, dir, to_quic(options))).map_err(|_| state.lost())?;
 		Poll::Ready(Ok(id))
 	}
@@ -626,6 +626,13 @@ impl poll::SendStream for SendStream {
 		}
 	}
 
+	/// Reports what the transport took, by byte, and then the records assembled before a reset as
+	/// they go out, since a reset no longer takes those back.
+	fn observe_acks(&self, offset: &send::Offset, report: Box<dyn FnMut(u64, u64) + Send + Sync>) {
+		let mut state = self.inner.lock();
+		state.conn.send_stream(self.id).observe_acks(*offset, report);
+	}
+
 	/// What has yet to go into a record. An assembled record reaches the link unless the
 	/// connection fails, so a reset no longer takes it back, even while its flush is pending.
 	fn unsent(&self, offset: &send::Offset) -> u64 {
@@ -642,7 +649,7 @@ impl poll::SendStream for SendStream {
 			return Poll::Ready(Err(Error::StreamClosed));
 		}
 		let mut state = self.inner.lock();
-		// Takes only what the connection accepts, which for a `Bytes` source is no copy at all.
+		// Takes only what the connection accepts, which for a `Bytes` source copies only small chunks.
 		let mut stream = state.conn.send_stream(self.id);
 		Poll::Ready(match ready!(stream.poll_write(waiter, buf)) {
 			Ok(n) => Ok(n),

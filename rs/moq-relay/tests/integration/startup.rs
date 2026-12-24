@@ -1,0 +1,242 @@
+//! What the `moq-relay` binary prints as it starts, or refuses to.
+
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
+
+fn relay() -> Command {
+	let mut command =
+		Command::new(std::env::var_os("CARGO_BIN_EXE_moq-relay").expect("cargo sets CARGO_BIN_EXE_moq-relay"));
+	for (name, _) in std::env::vars_os() {
+		if name.to_string_lossy().starts_with("MOQ_") {
+			command.env_remove(name);
+		}
+	}
+	command.env("RUST_LOG", "info");
+	command
+}
+
+/// A usage failure is rendered once, without a second `Error:` in front, and exits 2.
+#[test]
+fn usage_failure_has_one_prefix() {
+	for output in [
+		relay().arg("--bogus").output().unwrap(),
+		relay().env("MOQ_BOGUS", "1").output().unwrap(),
+	] {
+		let stderr = String::from_utf8(output.stderr).unwrap();
+		assert!(stderr.starts_with("error: "), "{stderr}");
+		assert_eq!(output.status.code(), Some(2), "{stderr}");
+	}
+}
+
+/// The internal listener logs its address, and warns only when it is not on loopback.
+#[test]
+fn internal_listener_warns_off_loopback() {
+	for (listen, warns) in [("127.0.0.1:0", false), ("0.0.0.0:0", true)] {
+		let mut child = relay()
+			.args(["--listen", "127.0.0.1:0", "--listen-tls-generate", "localhost"])
+			.args(["--auth-public", "", "--internal-listen", listen])
+			.stdout(Stdio::null())
+			.stderr(Stdio::piped())
+			.spawn()
+			.unwrap();
+		// The QUIC line is logged after every listener is bound.
+		let mut log = Vec::new();
+		for line in BufReader::new(child.stderr.take().unwrap()).lines() {
+			let line = line.unwrap();
+			let last = line.contains("\"quic\"");
+			log.push(line);
+			if last {
+				break;
+			}
+		}
+		child.kill().unwrap();
+		child.wait().unwrap();
+
+		let log = log.join("\n");
+		assert!(log.contains("internal") && log.contains("listening"), "{log}");
+		assert_eq!(log.contains("not on loopback"), warns, "{log}");
+	}
+}
+
+#[test]
+fn grouped_help() {
+	let help = |flag| {
+		let output = relay().arg(flag).output().unwrap();
+		assert!(output.status.success());
+		String::from_utf8(output.stdout).unwrap()
+	};
+	let full = help("--help");
+	let mut lines = full.lines();
+	for title in ["Connect:", "Listen:", "Auth:", "Cluster:", "Tuning:"] {
+		assert!(lines.any(|line| line == title), "{title}");
+	}
+	for name in [
+		"lb-id",
+		"lb-nonce",
+		"lb-forward-bind",
+		"lb-forward-key",
+		"lb-forward-peers",
+		"preferred-v4",
+		"preferred-v6",
+	] {
+		assert!(full.contains(&format!("--listen-{name} ")), "{name}");
+	}
+	let short = help("-h");
+	assert_eq!(short.lines().count(), 28, "{short}");
+	let flags: Vec<_> = short
+		.lines()
+		.filter_map(|line| line.trim_start().strip_prefix("--")?.split_whitespace().next())
+		.collect();
+	assert_eq!(
+		flags,
+		[
+			"listen",
+			"listen-tls-cert",
+			"listen-tls-key",
+			"listen-tls-generate",
+			"auth-url",
+			"auth-public",
+			"cluster-connect"
+		]
+	);
+}
+
+#[test]
+fn config_errors_name_the_file() {
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("bad.toml");
+	for exists in [false, true] {
+		if exists {
+			std::fs::write(&path, "[broken").unwrap();
+		}
+		let output = relay().arg(&path).output().unwrap();
+		assert!(!output.status.success());
+		let error = String::from_utf8(output.stderr).unwrap();
+		assert!(error.contains(path.to_str().unwrap()), "{error}");
+	}
+}
+
+async fn load(args: &[&str]) -> anyhow::Result<moq_relay::Relay> {
+	kio::clock::host_time();
+	moq_tokio::crypto::install_default();
+	let moq_relay::Parsed::Run(config) =
+		moq_relay::Config::parse_and_merge(["moq-relay"].into_iter().chain(args.iter().copied()))?
+	else {
+		panic!("expected relay configuration")
+	};
+	moq_relay::Relay::load(*config).await
+}
+
+#[tokio::test]
+async fn occupied_addresses() {
+	let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+	let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+	let dir = tempfile::tempdir().unwrap();
+	let (cert, key) = crate::certificate(dir.path());
+	for flag in [
+		"--web-http-listen",
+		"--web-https-listen",
+		"--internal-listen",
+		"--listen-tcp-bind",
+		"--listen",
+	] {
+		let addr = if flag == "--listen" {
+			udp.local_addr()
+		} else {
+			tcp.local_addr()
+		}
+		.unwrap()
+		.to_string();
+		let mut args = vec![
+			flag,
+			&addr,
+			"--listen-tls-cert",
+			cert.to_str().unwrap(),
+			"--listen-tls-key",
+			key.to_str().unwrap(),
+		];
+		if flag != "--listen" {
+			args.extend(["--listen", "127.0.0.1:0"]);
+		}
+		let err = load(&args).await.err().expect("busy port");
+		assert!(format!("{err:#}").contains(&addr), "{flag}: {err:#}");
+	}
+}
+
+#[tokio::test]
+async fn missing_identity_names_flags() {
+	let err = load(&["--listen", "127.0.0.1:0"]).await.err().unwrap();
+	for name in ["--listen-tls-cert", "--listen-tls-key", "--listen-tls-generate"] {
+		assert!(format!("{err:#}").contains(name), "{err:#}");
+	}
+}
+
+#[tokio::test]
+async fn inherit_pairs_only() {
+	let dir = tempfile::tempdir().unwrap();
+	let (cert, key) = crate::certificate(dir.path());
+	let mut args = vec![
+		"--listen",
+		"127.0.0.1:0",
+		"--listen-tls-cert",
+		cert.to_str().unwrap(),
+		"--listen-tls-key",
+		key.to_str().unwrap(),
+		"--listen-tls-root",
+		cert.to_str().unwrap(),
+		"--cluster-listen",
+		"127.0.0.1:0",
+		"--web-https-listen",
+		"127.0.0.1:0",
+	];
+	let err = load(&args)
+		.await
+		.err()
+		.expect("public clients must not be admitted as peers");
+	assert!(format!("{err:#}").contains("--cluster-listen-root"), "{err:#}");
+	args.extend(["--cluster-listen-root", cert.to_str().unwrap()]);
+	let relay = load(&args).await.unwrap();
+	assert!(relay.cluster_addr().is_some() && relay.web_addrs().https.is_some());
+	let config = relay.config();
+	assert_eq!(config.web.https.cert, config.listen.tls.cert);
+	assert_eq!(config.web.https.key, config.listen.tls.key);
+	assert_eq!(config.cluster.listen.cert, config.listen.tls.cert);
+	assert_eq!(config.cluster.listen.key, config.listen.tls.key);
+}
+
+#[tokio::test]
+async fn no_partial_overrides() {
+	let dir = tempfile::tempdir().unwrap();
+	let (cert, key) = crate::certificate(dir.path());
+	for (listen, prefix) in [
+		("--web-https-listen", "--web-https"),
+		("--cluster-listen", "--cluster-listen"),
+	] {
+		for part in ["cert", "key"] {
+			let flag = format!("{prefix}-{part}");
+			let mut args = vec![
+				"--listen",
+				"127.0.0.1:0",
+				"--listen-tls-cert",
+				cert.to_str().unwrap(),
+				"--listen-tls-key",
+				key.to_str().unwrap(),
+				listen,
+				"127.0.0.1:0",
+				&flag,
+				if part == "cert" {
+					cert.to_str().unwrap()
+				} else {
+					key.to_str().unwrap()
+				},
+			];
+			if listen == "--cluster-listen" {
+				args.extend(["--cluster-listen-root", cert.to_str().unwrap()]);
+			}
+			let err = load(&args).await.err().expect("partial override");
+			for suffix in ["cert", "key"] {
+				assert!(format!("{err:#}").contains(&format!("{prefix}-{suffix}")), "{err:#}");
+			}
+		}
+	}
+}

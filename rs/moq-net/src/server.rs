@@ -173,6 +173,11 @@ impl Server {
 		self
 	}
 
+	/// The window [`with_receive_window`](Self::with_receive_window) opens, if set.
+	pub fn receive_window(&self) -> Option<NonZeroU64> {
+		self.receive_window
+	}
+
 	/// Price every session this server accepts, as [`Client::with_cost`](crate::Client::with_cost)
 	/// prices a dialed link: added to the route cost of every announcement the client sends,
 	/// and declared in our SETUP so the client adds it to every announcement we send.
@@ -293,6 +298,7 @@ impl Server {
 				peer_implementation: start.peer_implementation,
 				datagrams_unrouted: start.datagrams_unrouted,
 				direct: start.direct,
+				synced: start.synced,
 			},
 		))
 	}
@@ -833,7 +839,7 @@ impl PausedIetf {
 
 		// The client's SETUP was read at the pause; hand the stream back
 		// for GOAWAY. A server never advertises a path, hence `None`.
-		let (protocol, goaway) = ietf::start(ietf::Config {
+		let (protocol, goaway, synced) = ietf::start(ietf::Config {
 			runtime: runtime.clone(),
 			stats: server.stats.clone(),
 			limits: server.limits,
@@ -877,6 +883,7 @@ impl PausedIetf {
 				peer_implementation,
 				datagrams_unrouted: None,
 				direct,
+				synced,
 			},
 		))
 	}

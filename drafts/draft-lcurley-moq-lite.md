@@ -70,6 +70,7 @@ The empty path has zero segments and prefixes every path.
 `\` (`0x5C`) escapes only `\` or `/`; any other `\` is a `PROTOCOL_VIOLATION`.
 Segment splitting, matching, and counting treat an escaped `\/` as part of one segment, and a prefix never ends inside an escape.
 Paths have at most 32 segments and 4,096 bytes.
+A published path MUST NOT contain a control character (`U+0000` to `U+001F` or `U+007F` to `U+009F`); a receiver refuses only the claim whose path holds one and MUST NOT close the session for it.
 
 A continuous stream is identified by a non-empty UTF-8 **Identity** (at most 256 bytes) and `Minted` flag carried on its claims ({{announce-start}}): `(path, Identity, Minted)` names one Broadcast whose Group starts never collide.
 Replicas of the same content share an Identity; a restart whose timestamps could move backwards MUST use a new Identity, while a restart whose Group starts stay strictly increasing MAY keep its Identity by raising its **Epoch** counter (never compared across Identities).
@@ -215,7 +216,7 @@ Subscriber sends `SUBSCRIBE` followed by zero or more `SUBSCRIBE_UPDATE` message
 Publisher replies with one `SUBSCRIBE_START` per Range once resolved, `SUBSCRIBE_DROP`, `SUBSCRIBE_SKIP`, or `SUBSCRIBE_OLD` for undelivered starts ({{subscribe-drop}}), and `SUBSCRIBE_END` once the Track's final boundary is known.
 
 - **Per-Range resolution**: Each Range is answered independently. A publisher MAY withhold `SUBSCRIBE_START` (and withholds `SUBSCRIBE_DROP`/`SKIP`/`OLD` until the first `SUBSCRIBE_START`) until a matching Group resolves it, but MUST answer once no Group can resolve a bounded Range or the Track finishes. An empty Track ending at Group `0` answers `SUBSCRIBE_END(Group=0)` alone; one ending past dropped or skipped starts still sends `SUBSCRIBE_START` and names them.
-- **Errors and metadata**: Refusals (missing track, ended broadcast, unserved claim) MUST promptly reset the stream with a typed code. Immutable track properties come from a concurrent [Track Stream](#track-stream) (subscribers MAY buffer frames until `TRACK_INFO` arrives).
+- **Errors and metadata**: Refusals (missing track, ended broadcast, unserved claim) MUST promptly reset the stream with a typed code ({{resolution}}). Immutable track properties come from a concurrent [Track Stream](#track-stream) (subscribers MAY buffer frames until `TRACK_INFO` arrives).
 - **Stream lifetime and updates**: Publishers never FIN while the subscriber's send half is open, so subscribers can widen Ranges via `SUBSCRIBE_UPDATE` even into an ended Track. Already-delivered or dropped Groups are never reopened by `SUBSCRIBE_UPDATE` and require a new `SUBSCRIBE`.
 - **Subscriber FIN**: A clean FIN stops further updates without stopping delivery. The publisher finishes every remaining Range (through `SUBSCRIBE_END` and its tail for unbounded Ranges) and then FINs. A subscriber wanting only its initial bounded Ranges MAY FIN immediately after `SUBSCRIBE` for a one-round-trip request (a Range past the live edge still waits); to cancel early, reset the stream instead.
 - **Tail settlement**: After `SUBSCRIBE_END`, a subscriber with an open send half SHOULD FIN once every in-range Group Stream has finished or reset and every in-range start is accounted for (delivered, inside a `GROUP_END` span, or named by `SUBSCRIBE_DROP`/`SKIP`/`OLD`). Graceful session close MUST wait for subscriber FIN or reset on all Subscribe Streams.
@@ -250,8 +251,8 @@ Each endpoint SHOULD open an empty-token Auth Stream at session start to learn t
 
 - Acceptor replies with `AUTH_OK` (replacing any prior grant on that stream; scope widens *before* sending `AUTH_OK`) or `AUTH_ERROR` followed by FIN (refusing or revoking the grant). Unsupported in-band auth or unrepresentable grants send `AUTH_ERROR(NOT_SUPPORTED)` + FIN (a pre-reply reset is also treated as unsupported).
 - Opener withdraws a token by closing/resetting its side.
-- Active scope is the union of all open Auth Stream grants; shrinking scope SHOULD withdraw uncovered announcements and reset uncovered subscriptions with `UNAUTHORIZED`.
-- Presenters MUST NOT send requests outside their known union while any non-empty token is unanswered (empty tokens do not block), and wait likewise before closing with `UNAUTHORIZED` over an uncovered announcement. Renewals wait for the new token's `AUTH_OK` before closing the old stream.
+- Active scope is the union of all open Auth Stream grants; shrinking scope SHOULD withdraw uncovered announcements and reset uncovered subscriptions with `UNAUTHORIZED`. A publisher MUST withhold a broadcast its grant does not cover, SHOULD log an error naming it, and MUST NOT close the session over it. It announces the broadcast once a later grant covers it.
+- Presenters MUST NOT send requests outside their known union while any non-empty token is unanswered (empty tokens do not block), and wait likewise before reporting an uncovered broadcast. Renewals wait for the new token's `AUTH_OK` before closing the old stream.
 
 ### Goaway {#goaway}
 Either endpoint opens stream `0x5` and sends one `GOAWAY` (optional `New Session URI` from servers only) to initiate graceful shutdown, then FINs when ready to close.
@@ -350,7 +351,7 @@ A second live `ANNOUNCE_START` for an already-live `(path, Identity, Minted)` on
 - **Grant clamping**: a claim is filed at its prefix if the holding grant covers it, otherwise clamped to each grant prefix beneath it with `Above` equal to the segment distance, and presented no broader than filed.
 - **Updates & unavailability**: path/cost changes send `ANNOUNCE_UPDATE`. If a held claim temporarily loses all routes, the publisher sets `Unavailable` (failing requests with `UNROUTABLE`) and withdraws with `ANNOUNCE_END(Lost=1)` after 800 ms. Receivers ignore initial `Unavailable` claims until cleared by `ANNOUNCE_UPDATE`. When replacing one Identity with another at a path, a publisher SHOULD send the new `ANNOUNCE_START` before the old `ANNOUNCE_END`.
 - **Link accounting**: receivers add session link `Cost` and take `min(claim.priority, session_priority)`. Routing nodes re-announce learned claims under their own Node ID (using their marked Node ID if the session or claim is marked).
-- **Domain loop prevention (`Chain`)**: a routing node appends its `Relay` when importing a claim from a non-routing source and when exporting to a non-routing peer (unless already trailing). A routing node MUST ignore any claim whose `Chain` repeats a `Relay`, contains its own `Relay`, or would reach 32 entries with its own `Relay` appended, and never exports a chain that would reach 32.
+- **Domain loop prevention (`Chain`)**: a routing node appends its `Relay` when importing a claim from a non-routing source and when exporting to a non-routing peer (unless already trailing, or its own claim that already names it). The first entry names the claim's announcer: importing from a client rather than a cluster peer or upstream, a routing node puts its `Relay` first instead of last, so what a client sends as `Chain` only prevents loops. A routing node MUST ignore any claim whose `Chain` repeats a `Relay`, contains its own `Relay`, or would reach 32 entries with its own `Relay` added, and never exports a chain that would reach 32.
 
 ## Relay Routing {#routing}
 Routing nodes form a path-vector mesh where routes lead to routing nodes (each owning and announcing claims from its attached publishers).
@@ -376,7 +377,8 @@ A receiver keeps each neighbour's copy of a destination node's claims and adopts
 
 ## Closed Sessions and Drains {#closed-sessions}
 - **`DEAD`**: when a routing session closes and no lower-numbered session to the same relay remains open, the node sends one `DEAD(Hop, Far Node ID)` to each neighbour that received a route through that hop (propagated once per neighbour). `DEAD` invalidates matching routes on that stream (retaining their Route IDs until updated or `ROUTE_END`). Nodes remember the highest closed `Session Number` per relay pair and ignore routes at or below it as unusable (may garbage-collect once unreferenced).
-- **`DRAIN`**: on receiving `GOAWAY`, a node sends one `DRAIN(Node ID)` to each neighbour that received a route through that node (propagated once per neighbour), marking matching routes draining while keeping them usable.
+- **Drains**: `GOAWAY` drains only its own session. Its receiver ranks every route and claim learned on that session as draining while keeping them usable, and forwards them with the `Draining` flag (`0x2`) while nothing better remains; other sessions to the same node are unaffected.
+- **`DRAIN`** (legacy): a node MUST NOT send `DRAIN`, and MUST ignore a valid one.
 - Receiving `DEAD` or `DRAIN` naming a hop/node on no live route from that peer (or wrong `Far Node ID`) MUST close with `PROTOCOL_VIOLATION`.
 - A node closes a session with `CONTROL_MESSAGE_TIMEOUT` (`0x11`) if its Announce Stream makes no write progress for 10 seconds with pending messages, and MAY close one whose backlog exceeds a local bound.
 
@@ -388,7 +390,12 @@ Requests naming no `Node` resolve against claims covering the requested path:
 3. **Epoch gating**: within the winning tier, a claim is ineligible if another claim of the tier carries the same `(Identity, Minted)` pair at a higher `Epoch` (even if unavailable -> `UNROUTABLE`).
 4. **Ranking (SHOULD)**: not `Unavailable` > not draining > highest `Priority` > lowest total `Cost` (claim cost + route cost) > local broadcasts ahead of remote claims > direct exact-path claims (skipping Rendezvous Hash, ties broken by most recently received) > lowest 64-bit FNV-1a Rendezvous Hash (`offset = 0xCBF29CE484222325`, `prime = 0x100000001B3`) of `requested_path_utf8 || Identity` > lowest claimant `Relay` > most recently received.
 
-Relays MUST NOT announce a path merely because they resolved it; producers SHOULD announce concrete paths once active, each under an Identity of its own: a claim's Identity names only what the claim itself answers, and stays unchanged as those concrete announcements start and end. A request pinned to the claim's `(Identity, Minted)` pair at a path its producer now serves under a concrete announcement of a different pair is refused with `UNROUTABLE`, and its requester resolves the path anew.
+A publisher that cannot serve a requested path resets `TRACK`, `TRACKS`, `SUBSCRIBE`, and `DATAGRAMS` alike:
+
+- `NOT_FOUND` when the requested claim is its own and covers the path, but neither it nor a more specific claim serves the path, such as one beneath a Broadcast announced at its exact path. The refusal is final, and relays forward it as is.
+- `UNROUTABLE` when it holds no claim covering the path under the requested `Node` and `Identity`, or a more specific claim of another `(Identity, Minted)` pair now serves the path. The requester resolves the path anew.
+
+Relays MUST NOT announce a path merely because they resolved it; producers SHOULD announce concrete paths once active, each under an Identity of its own: a claim's Identity names only what the claim itself answers, and stays unchanged as those concrete announcements start and end.
 
 
 # Delivery
@@ -611,6 +618,7 @@ DRAIN Message {
   Node ID (..),
 }
 ~~~
+Legacy: accepted and ignored ({{closed-sessions}}).
 
 ### ANNOUNCE_START {#announce-start}
 ~~~
@@ -799,6 +807,8 @@ Anchor {
   [Max Age opt(i)],
 }
 ~~~
+
+A publisher MAY limit how many Ranges a session's subscriptions list, resetting a Subscribe Stream whose `SUBSCRIBE` or `SUBSCRIBE_UPDATE` exceeds it with `NOT_SUPPORTED`.
 
 Each Range implicitly takes the next 0-based `Range ID` on the stream; the subscription is the union of its Ranges (delivering each Group once, at the priority and order of the Ranges wanting it ({{prioritization}}); relays whose merged Ranges exceed message size SHOULD coalesce across the narrowest gaps).
 A Time `End` includes the Group containing it; a Position `End` is exclusive, stopping before `(Timestamp, Frame)`.
@@ -995,7 +1005,7 @@ GOAWAY Message {
 }
 ~~~
 More than one `GOAWAY` or URI `> 8,192` bytes -> `PROTOCOL_VIOLATION`.
-Recipients MUST validate redirect URIs against local policy (scheme, authority, port) before reconnecting (closing without reconnecting on failure), SHOULD keep using the redirect URI until it fails before reverting to the original, and rank routes through the draining node last.
+Recipients MUST validate redirect URIs against local policy (scheme, authority, port) before reconnecting (closing without reconnecting on failure), SHOULD keep using the redirect URI until it fails before reverting to the original, and rank routes learned on the draining session last ({{closed-sessions}}).
 
 ### AUTH, AUTH_OK, AUTH_ERROR {#auth-message}
 ~~~
@@ -1127,16 +1137,20 @@ This document has no IANA actions.
 {:numbered="false"}
 
 - Added the Auth Stream (`0x7`) with `AUTH`, `AUTH_OK` (prefix grants with `Expires <= 2^53-1`, no `*` wildcards), and `AUTH_ERROR` (transient retry codes vs terminal decisions).
+- A broadcast outside the publish grant is withheld and logged instead of closing the session.
 
 ### Paths and Routing {#changelog-07-routing}
 {:numbered="false"}
 
 - Bounded paths to 32 segments / 4,096 bytes, disallowed empty segments, and restricted `\` escapes to `\` and `/`.
+- Excluded control characters from published paths, refused per claim.
 - Added `.`-prefixed hidden path filtering and `ANNOUNCE_REQUEST.Hidden`.
 - Replaced bidirectional Announce Stream (`0x1`) with one unidirectional Announce Stream (`0x3`) per peer carrying prefix-set edits (`ANNOUNCE_REQUEST` with `More`, `ANNOUNCE_OK`), `SYNCED(Prefix ID)`, claims (`ANNOUNCE_START`/`UPDATE`/`END` with `Identity`, `Minted`, `Epoch`, `Above`, `Cost`, `Flags`, `Priority`, `Chain`, `Path Base`/`Path Keep`, `Lost`), and path-vector routing (`Node ID` parameter, `ROUTE`, `ROUTE_END`, `DEAD`, `DRAIN`, `ANNOUNCE_FLOOR`).
+- Scoped `GOAWAY` to its session: draining propagates through the `Draining` flag of `ROUTE`, and `DRAIN` is no longer sent, only validated and ignored.
 - Added `Identity` (optional/empty on requests; non-empty UTF-8 up to 256 bytes on claims), `Minted`, and `Node` to `TRACK`, `TRACKS`, `SUBSCRIBE`, and `DATAGRAMS`; replaced Warm/Cold costs with single additive `Cost >= 1` and FNV-1a Rendezvous Hash tie-breaking.
 - Concrete announcements answering a claim carry an `Identity` of their own by default; a request pinned to the claim's `Identity` at a path now served under another `Identity` is refused with `UNROUTABLE`.
 - A relay forwards a request naming `Node` only while holding a covering claim of `Node` (or holds it until that claim's copy arrives); without one it is refused with `UNROUTABLE` rather than sent along the selected route.
+- A publisher refuses a path beneath its own claim that nothing serves with `NOT_FOUND` rather than `UNROUTABLE`.
 
 ### Tracks, Subscriptions, and Delivery {#changelog-07-delivery}
 {:numbered="false"}
@@ -1147,6 +1161,7 @@ This document has no IANA actions.
 - Replaced Group sequence numbers with timestamp `Group Start` (`< 2^61` on timed Tracks; `2^64 - 1` reserved on all Tracks) and added `GROUP_END` (`Payload Length = 0` + `End Delta`) with non-overlapping `[start, End)` spans; every Group holds at least frame 0.
 - Replaced `SUBSCRIBE` bounds and the Fetch Stream (`0x3`) with composable multi-Range Anchors (`None`, `Time`, `Position`, `Live`, `Joined`), per-Range `Subscriber Priority`/`Group Order` (retuned via `SUBSCRIBE_UPDATE`), per-Range `SUBSCRIBE_START` (with `Largest`), and `SUBSCRIBE.Meta` for payload-free metadata subscriptions; Subscribe Streams stay open until subscriber FIN (an immediate FIN after `SUBSCRIBE` serves bounded Ranges in one round trip).
 - Allowed a resolved Range Start to precede the first Group when the publisher has held drops to report.
+- Allowed a publisher to refuse a `SUBSCRIBE` or `SUBSCRIBE_UPDATE` for its Range count with `NOT_SUPPORTED`.
 - Replaced `SUBSCRIBE_DROP.Error Code` with `SUBSCRIBE_DROP` (subscription-scoped, uncached), `SUBSCRIBE_SKIP` (permanent, cached, plus `SKIP = 0x3A` stream reset), and `SUBSCRIBE_OLD` (carrying finite `Max Age` in ms), and specified `RESET_STREAM_AT` / WebTransport and `STOP_SENDING(EVICTED)` accounting rules.
 - Replaced group datagrams with separate datagram Tracks (`0x9`: `DATAGRAMS`/`UPDATE`/`INFO`) and typed Track Datagrams (`Type = 0x0`) keyed solely by `Timestamp`.
 - Reworked `FRAME` framing: `Payload Length` (`len + 1`, `0` = `GROUP_END`), unsigned non-decreasing `Timestamp Delta` (omitted on frame 0 and scale-less Tracks; transport timestamp is presentation or decode order per payload format, removing relay timestamp raising), and optional `Inflated Size`.
@@ -1194,7 +1209,7 @@ Key structural differences from {{moqt}} (draft-23):
 - **Non-blocking setup**: each peer sends `SETUP` on a unidirectional stream without blocking initial requests.
 - **Group addressing & framing**: Groups are addressed by start timestamp (with non-overlapping `[start, End)` spans via `GROUP_END`) rather than sequential Group IDs; no subgroups, Object ID gaps, or object properties.
 - **No FETCH, multi-range SUBSCRIBE**: single-group and frame-slice reads are bounded `SUBSCRIBE` Ranges (optionally FINned right after `SUBSCRIBE` for a one-round-trip request); `SUBSCRIBE` supports multiple composable Ranges (`Time`, `Position`, `Live`, `Joined`) with per-Range resolution.
-- **Built-in routing & auth**: path-vector relay routing (`ROUTE`/`DEAD`/`DRAIN`/`ANNOUNCE_FLOOR`), UTF-8 `/`-delimited paths, and in-band prefix-grant `AUTH` streams are native rather than separate extensions.
+- **Built-in routing & auth**: path-vector relay routing (`ROUTE`/`DEAD`/`ANNOUNCE_FLOOR`), UTF-8 `/`-delimited paths, and in-band prefix-grant `AUTH` streams are native rather than separate extensions.
 
 
 # Acknowledgments

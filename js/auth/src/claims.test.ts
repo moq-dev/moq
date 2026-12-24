@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { Claims, ClaimsSchema, type Permissions, ScopeSchema } from "./claims.ts";
+import { Claims, ClaimsFieldsSchema, ClaimsSchema, type Permissions, ScopeSchema } from "./claims.ts";
 import { GrantSchema } from "./contract.ts";
 import { encodeClaims, encodeGrants } from "./wire.ts";
 
@@ -62,6 +62,26 @@ test("every grant refuses any other wildcard", () => {
 		expect(GrantSchema.safeParse({ publish: [text] }).success, text).toBe(false);
 	}
 	expect(() => ClaimsSchema.parse({ publish: ["room/*/**"] })).toThrow(/wildcards are refused/);
+});
+
+test("every prefix list is bounded, legacy ones included", () => {
+	const reads = (count: number) => {
+		const list = Array.from({ length: count }, (_, i) => `a${i}`);
+		return [
+			ClaimsSchema.safeParse({ publish: list }),
+			ClaimsSchema.safeParse({ subscribe: { path: list, rate: 8000 } }),
+			ClaimsSchema.safeParse({ put: list }),
+			ClaimsFieldsSchema.safeParse({ publish: list }),
+			ScopeSchema.safeParse({ subscribe: list }),
+			ScopeSchema.safeParse({ get: list }),
+			GrantSchema.safeParse({ publish: list }),
+			GrantSchema.safeParse({ publish: { path: [""], exclude_hidden: list } }),
+			GrantSchema.safeParse({ dial: list }),
+			GrantSchema.safeParse({ accept: list }),
+		].map((result) => result.success);
+	};
+	expect(reads(1024)).toEqual(Array(10).fill(true));
+	expect(reads(1025)).toEqual(Array(10).fill(false));
 });
 
 test("claims refuse mixed encodings and wildcard legacy prefixes", () => {

@@ -19,7 +19,7 @@ export MBX_DISABLE=1
 rm -rf "$out"
 # `--no-report` skips cargo-llvm-cov's own cleanup, so stale profiles would merge in.
 cargo llvm-cov clean --workspace
-bash sh/rs/nextest.sh cargo llvm-cov nextest --locked "${packages[@]}" --tests --no-report --test-threads "${NEXTEST_TEST_THREADS:-4}"
+bash sh/rs/nextest.sh cargo llvm-cov nextest --locked "${packages[@]}" --tests --no-report
 mkdir -p "$out"
 cargo llvm-cov report "${report[@]}" | tee "$out/summary.txt"
 cargo llvm-cov report "${report[@]}" --json --summary-only --output-path "$out/summary.json"

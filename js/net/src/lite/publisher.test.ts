@@ -31,6 +31,7 @@ import { Front } from "../resume.ts";
 import { Reader, Readers, Stream, Writer, writeBudget } from "../stream.ts";
 import { topPolicy, withMax } from "../subscription.test-util.ts";
 import { Timescale, Timestamp } from "../time.ts";
+import { RESERVED } from "../util/key.ts";
 import { wireOf } from "../wire.ts";
 import { type AnnounceBroadcast, AnnounceRequest, decodeAnnounceBroadcast, ownClaim } from "./announce.ts";
 import { Group as GroupMessage } from "./group.ts";
@@ -43,6 +44,7 @@ import {
 	Subscribe,
 	type SubscribeEnd,
 	type SubscribeResponse,
+	type SubscribeStart,
 	SubscribeUpdate,
 	type WireRange,
 } from "./subscribe.ts";
@@ -1170,6 +1172,53 @@ for (const fills of [false, true]) {
 		}
 	});
 }
+
+// A range at the reserved key delivers no group and is answered with the live edge, and other ranges
+// are served all the same, whether the SUBSCRIBE carried it or an update added it. Mirrors the Rust
+// `lite07_a_range_at_the_reserved_key_is_answered_with_the_edge`.
+test.each([true, false])("lite-07 answers a range at the reserved key with the edge (carried=%p)", async (carried) => {
+	const version = Version.DRAFT_07;
+	const reserved: WireRange = { start: { absolute: RESERVED } };
+	const all: WireRange = { start: { absolute: 1n } };
+	const sub = await servedSubscription({ version, prefill: [1n, 2n], ranges: carried ? [reserved, all] : [all] });
+	try {
+		const served = collectServed(sub);
+		if (!carried) await replayUpdate({ priority: 0, ranges: [reserved] }).encode(sub.client.writer, version);
+		const starts = new Map<bigint, SubscribeStart>();
+		while (starts.size < 2) {
+			const response = await decodeSubscribeResponse(sub.client.reader, version);
+			if ("start" in response) starts.set(response.start.id, response.start);
+		}
+		const id = carried ? 0n : 1n;
+		expect(starts.get(id)?.start).toBeUndefined();
+		expect(starts.get(id)?.largest).toMatchObject({ position: { group: 2n } });
+		expect(starts.get(1n - id)?.start).toBe(1n);
+		await settle();
+		expect(served.sort()).toEqual([1n, 2n]);
+	} finally {
+		await sub.close();
+	}
+});
+
+// A range at the reserved key has no end, so a subscription to it alone stays open until the track
+// ends. Mirrors the Rust `a_viewer_at_the_reserved_key_waits_for_the_end`.
+test("lite-07 keeps a finished SUBSCRIBE at the reserved key open until the track ends", async () => {
+	const version = Version.DRAFT_07;
+	const sub = await servedSubscription({ version, prefill: [1n], ranges: [{ start: { absolute: RESERVED } }] });
+	try {
+		const served = collectServed(sub);
+		sub.client.writer.close();
+		expect(await nextStart(sub)).toEqual([0n, undefined]);
+		const { read, done } = readResponse(sub, version);
+		await settle();
+		expect(read.msg).toBeUndefined();
+		sub.track.finish();
+		expect(await done).toMatchObject({ end: { group: 2n } });
+		expect(served).toEqual([]);
+	} finally {
+		await sub.close();
+	}
+});
 
 // Begin delivery at 3000, then read each added range's START past the intervening dispositions.
 async function historySubscription(routed = false) {

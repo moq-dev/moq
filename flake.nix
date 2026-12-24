@@ -41,14 +41,14 @@
       url = "github:kixel-ai/quest";
       inputs.flake-utils.follows = "flake-utils";
     };
-    # swole, which counts each bench's instructions under the Valgrind its own nixpkgs
-    # pins (`just rs instructions`). A bump that moves that Valgrind, or the library swole
-    # preloads into each counted process, starts new Kixel Quest series, since either can
-    # count differently. Bump it with the `swole` rev in Cargo.toml, to the same commit.
+    # swole, which counts each bench's instructions under SwoleSim, its own simulator
+    # (`just rs instructions`). A bump that moves SwoleSim's version, its guest CPU, or
+    # its cycle model starts new Kixel Quest series, since each can count differently.
+    # Bump it with the `swole` rev in Cargo.toml, to the same commit.
     swole = {
       url = "github:kixel-ai/swole";
-      # No `quest` follows: swole's nixpkgs follows its quest, so a bump of moq's quest
-      # would move Valgrind and restart every series.
+      # No `quest` follows: swole's nixpkgs follows its quest, so swole builds from the
+      # inputs its own CI tested.
       inputs.flake-utils.follows = "flake-utils";
     };
   };
@@ -288,10 +288,6 @@
           # same artifact ships in both .deb and .rpm. No docker needed.
           cargo-zigbuild
           zig
-
-          # Generates the THIRD-PARTY-NOTICES native artifacts ship (sh/notices.sh).
-          # Keep .github/actions/cargo-about's version in step.
-          cargo-about
         ];
 
         # Tools needed to regenerate and sign the apt/rpm repositories.
@@ -401,8 +397,6 @@
           uniffi-bindgen-go
           # `just go audit`, nightly.
           pkgs.govulncheck
-          # sh/go/stage.sh stages the library's THIRD-PARTY-NOTICES, as a release does.
-          pkgs.cargo-about
         ];
 
         # uniffi-bindgen-cpp renders rs/moq-ffi for the CMake builds of cpp/moq and,
@@ -543,6 +537,9 @@
                   # code built in two checkouts differs by its path and counts
                   # different instructions (bench/README.md, Instruction counts).
                   NIX_NO_SELF_RPATH = "1";
+                  # uv otherwise prefers its own user-level interpreters, which can
+                  # fail to start under this shell's Python environment.
+                  UV_PYTHON_PREFERENCE = "only-system";
                 }
                 // env
                 // pkgs.lib.optionalAttrs full {
@@ -737,9 +734,6 @@
           # C++ dependency build out of the default shell and flake checks.
           moxygen = pkgs.callPackage ./nix/moxygen.nix { };
 
-          # Only audio-quality --listen needs the full-band scorer.
-          visqol = pkgs.callPackage ./nix/visqol.nix { };
-
           runner-userns-profile = import ./nix/runner/unshare.nix { inherit pkgs; };
 
           # The runner VM's NixOS tests boot QEMU guests and build a repart image,
@@ -766,6 +760,18 @@
               packages = [
                 verus
                 verus.toolchain
+                pkgs.just
+              ];
+            }
+          );
+
+          # `just rs kani` proves the registered harnesses with Kani, in Nightly and
+          # locally. Its own toolchain pin (nix/kani.nix), so neither the dev shell
+          # nor `nix flake check` fetches it; Linux only, as for Verus.
+          kani = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
+            pkgs.mkShell {
+              packages = [
+                (pkgs.callPackage ./nix/kani.nix { inherit (pkgs) rust-bin; })
                 pkgs.just
               ];
             }
@@ -806,14 +812,15 @@
         };
 
         # quest.toml's [land.generated]: `quest land` regenerates a dropped PR's
-        # stale rs/Cargo.nix with this, run from the merged tree's root. It
-        # needs no dev shell, only what sh/rs/cargo-nix.sh and cargo metadata
-        # read, crate2nix included, so it runs no nested `nix build`.
-        apps.cargo-nix-land = {
+        # stale rs/Cargo.nix and standalone Cargo.lock files with this, run from
+        # the merged tree's root. It needs no dev shell, only what the scripts
+        # and cargo metadata read, crate2nix included, so it runs no nested
+        # `nix build`.
+        apps.land-generated = {
           type = "app";
           program = pkgs.lib.getExe (
             pkgs.writeShellApplication {
-              name = "cargo-nix-land";
+              name = "land-generated";
               runtimeInputs = with pkgs; [
                 bash
                 rust-stable
@@ -824,9 +831,13 @@
                 diffutils
                 gnugrep
                 gnused
+                python3
               ];
               runtimeEnv.CRATE2NIX = pkgs.lib.getExe pkgs.crate2nix;
-              text = "exec bash sh/rs/cargo-nix.sh --land";
+              text = ''
+                bash sh/rs/cargo-nix.sh --land
+                python3 sh/rs/standalone-locks.py --land
+              '';
             }
           );
         };

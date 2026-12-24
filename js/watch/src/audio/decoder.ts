@@ -158,6 +158,8 @@ type Attempt = {
 	effect: Effect;
 	terminal: Terminal;
 	active: Signal<boolean>;
+	// Whether a declared end is waiting to hand over. See #yield.
+	yielding?: boolean;
 	identity: string;
 	order: Moq.Track.Order;
 	// The DVR origin it reads from, so a seek replaces it.
@@ -268,8 +270,14 @@ export class Decoder {
 	// Which subscription the ring's buffered samples came from. See #runDecoder.
 	#handover = new Handover();
 
-	// The broadcast identity the ring's timeline belongs to. See #runDecoder.
-	#stream?: Moq.Broadcast.Consumer["closed"];
+	// The broadcast the ring's timeline belongs to, and the `closed` of the handle that read it. See
+	// #runDecoder.
+	#stream?: {
+		path: Moq.Path.Valid;
+		identity: Moq.Identity.Valid | Moq.Broadcast.Consumer["closed"];
+		closed: Moq.Broadcast.Consumer["closed"];
+		origin?: number;
+	};
 
 	#signals = new Effect();
 	#phase = new Signal<Phase>({ kind: "stopped" });
@@ -282,6 +290,13 @@ export class Decoder {
 	 */
 	readonly exhausted: Getter<Exhausted | undefined> = this.#exhausted;
 	readonly #running: Computed<boolean>;
+
+	readonly #blocked = new Signal(false);
+	/**
+	 * Whether audio wants to play but the browser holds its AudioContext, as blocked autoplay does until
+	 * a user gesture. The ring reports a stall meanwhile, though nothing is buffering. @internal
+	 */
+	readonly blocked: Getter<boolean> = this.#blocked;
 
 	// What each rendition delivered, for the feedback a viewer reports.
 	#tally = new Tally();
@@ -297,7 +312,7 @@ export class Decoder {
 
 		this.source = props.source;
 		this.sync = props.sync;
-		// The "auto" playout target this track needs, per doc/concept/audio-jitter.md.
+		// The "auto" playout target this track needs, per doc/concept/audio-jitter/SPEC.md.
 		const playout = this.#signals.computed((effect) => {
 			const measured = effect.get(this.#out.jitter);
 			if (measured === undefined) return undefined;
@@ -442,7 +457,7 @@ export class Decoder {
 	// The ordered reader delivering the audio decides each hole, giving up on a missing group once the
 	// ring could no longer play it: past what the ring holds of the delay and the stretch bound it still
 	// plays late audio within, which follow the delay, the stretch, and the output latency. Each join adds
-	// its own warmup. See doc/concept/audio-jitter.md.
+	// its own warmup. See doc/concept/audio-jitter/SPEC.md.
 	#runSubscribeMaxDelay(effect: Effect): void {
 		const budget = this.#budget(effect);
 		const delay = budget.delay;
@@ -614,7 +629,11 @@ export class Decoder {
 
 		// The context is built at page load (see #runWorklet), before any user gesture, so it
 		// must be started from a real interaction.
-		Browser.Gesture.unlock(effect, context);
+		const running = Browser.Gesture.unlock(effect, context);
+		effect.run((inner) => {
+			// Audio that failed has nothing for a gesture to start.
+			inner.set(this.#blocked, !inner.get(running) && !inner.get(this.#out.error), false);
+		});
 
 		// NOTE: You should disconnect/reconnect the worklet to save power when disabled.
 	}
@@ -689,7 +708,7 @@ export class Decoder {
 			}
 		}
 
-		if (broadcast && resolving(effect, this.sync, broadcast, this.source.origin)) {
+		if (broadcast && resolving(effect, this.sync, broadcast, this.source.from, this.source.origin)) {
 			// The ring holds the timeline a seek left.
 			this.reset();
 			this.#retire();
@@ -719,28 +738,30 @@ export class Decoder {
 			current.key.id === track &&
 			current.identity === key &&
 			current.order === order &&
-			this.#stream === active.closed
+			this.#stream?.closed === active.closed
 		)
 			return;
 		// A seek leaves everything the ring holds behind.
 		const moved = !!current?.refill !== dvr || current?.origin !== origin;
 		if (current && moved) this.reset();
-		if (this.#stream !== active.closed || current?.order !== order || moved) this.#stopActive();
+		if (this.#stream?.closed !== active.closed || current?.order !== order || moved) this.#stopActive();
 
 		// Another broadcast (a new name, or a republish) brings its own timeline, which a ring and a
 		// clock anchored on the previous one would discard as already played.
-		// Every handle to one identity shares `closed`, so it identifies the identity where the
-		// handle itself does not.
-		if (this.#stream !== undefined && this.#stream !== active.closed) {
-			this.sync.reset();
+		// A handle released while stopped comes back as another one of the same identity.
+		const stream = { path: active.path, identity: active.identity ?? active.closed, closed: active.closed, origin };
+		const previous = this.#stream;
+		this.#stream = stream;
+		if (previous && (previous.path !== stream.path || previous.identity !== stream.identity)) {
+			// A seek onto another broadcast already reset the clock, which video may have anchored since.
+			if (previous.origin === stream.origin) this.sync.reset();
 			this.reset();
-		} else if (this.#stream !== undefined && phase.kind === "stopped") {
+		} else if (previous && phase.kind === "stopped") {
 			// The picture returns at the live edge. Re-join audio to that clock immediately,
 			// rather than stretching the retained ring's lag back over several seconds. A
 			// running rendition swap keeps its seamless handover.
 			this.reset();
 		}
-		this.#stream = active.closed;
 
 		const run = new Effect();
 		const failure = new Signal<Error | undefined>(undefined);
@@ -1389,6 +1410,27 @@ export class Decoder {
 		this.#truncateDecodeBuffered(cut);
 	}
 
+	// Hand over to a replacement that declared an end before any PCM. It may be muted, with nothing to
+	// play, or its publisher may have just marked where it idled, ahead of the audio this subscription
+	// resumed. Only what follows tells them apart, so the outgoing audio keeps decoding until the clock
+	// passes where a resumed group could still play, unless PCM takes over first. That span leaves out
+	// the lookahead, which moves when audio arrives, not when it plays.
+	async #yield(attempt: Attempt): Promise<void> {
+		if (attempt.yielding) return;
+		attempt.yielding = true;
+		const now = this.sync.now();
+		if (now) {
+			const delay = this.sync.out.delay.peek();
+			const held = this.#ring.peek()?.held(delay) ?? delay;
+			await this.#track.wait(now.add(holeWait(held, this.sync.in.stretch.peek())), attempt.effect.abort);
+		}
+		attempt.yielding = false;
+		// A later utterance retires the end, so its PCM takes over instead.
+		const end = attempt.terminal.end;
+		if (attempt.effect.abort.aborted || attempt.active.peek() || end === undefined) return;
+		this.#takeover(attempt, Duration.micros(Math.max(0, end - attempt.terminal.delay)));
+	}
+
 	#addDecodeBuffered(start: Duration, end: Duration): void {
 		if (start.gt(end)) return;
 
@@ -1444,9 +1486,7 @@ export class Decoder {
 		// lookahead unflushed, so the ring takes the end that early.
 		const reset = attempt.terminal.update(read, attempt.read);
 		if (!attempt.active.peek()) {
-			// A push-to-talk rendition can start with a mute and no packets at all.
-			if (read.kind === "end")
-				this.#takeover(attempt, read.end.saturatingSub(Duration.micros(attempt.terminal.delay)));
+			if (read.kind === "end") attempt.effect.spawn(() => this.#yield(attempt));
 			return reset;
 		}
 		// A new utterance starts before its own end is declared, which can open its group.

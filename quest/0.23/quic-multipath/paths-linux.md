@@ -55,8 +55,8 @@ Recommended:
   VIP, and that an io_uring relay refuses `lb.id` and preferred addresses,
   so it accepts paths only on a unicast address of one family.
 - Not in moq-ffi or JS until the
-  [Android](/quest/m4/quic-multipath-android.md) and
-  [iOS](/quest/m4/quic-multipath-ios.md) quests need it.
+  [Android](/quest/0.24/quic-multipath-android.md) and
+  [iOS](/quest/0.24/quic-multipath-ios.md) quests need it.
 
 Tests in network namespaces, links shaped with bufferbloat: a relay and a
 publisher joined by two links; the second path validates; cutting the
@@ -68,7 +68,7 @@ keep a path that lands on the wrong one; an IPv6-only second link gets its
 path through the preferred address. Report the gap.
 
 This is the first quest whose binaries can negotiate multipath, so it owns
-the relay half of [the kuic-perf procedure](/quest/0.22.0/kuic-perf/README.md) (step 4),
+the relay half of the [kuic performance procedure](/bench/README.md#kuic) (step 4),
 in two runs that answer different questions. The regression check is a
 workload of one-path connections alone on both sides,
 `just bench-relay <merge-base> quic`, within noise: a mixed run would hide

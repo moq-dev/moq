@@ -2320,7 +2320,14 @@ async fn a_dead_driver_reports_drained_once() {
 
 	// The next connection takes the freed handle, and survives the dead one's drop.
 	let (conn, accepted) = tokio::try_join!(client.dial(server.local_addr(), "localhost").unwrap(), async {
-		server.accept().await.unwrap().accept().unwrap().await
+		// The first dial still retransmits its Initial, which arrives as another attempt.
+		loop {
+			let incoming = server.accept().await.unwrap();
+			if incoming.remote_address() == client.local_addr() {
+				break incoming.accept().unwrap().await;
+			}
+			incoming.refuse();
+		}
 	})
 	.unwrap();
 	drop(dead);
@@ -2330,6 +2337,18 @@ async fn a_dead_driver_reports_drained_once() {
 	let mut buf = [0u8; 5];
 	recv.read_exact(&mut buf).await.unwrap();
 	assert_eq!(&buf, b"hello");
+}
+
+/// The endpoint hears nothing of a connection once told that it drained, not even kuic's own word
+/// that it did.
+#[tokio::test]
+async fn a_drained_connection_tells_its_endpoint_nothing_more() {
+	let _guard = subscribe();
+
+	let endpoint = endpoint();
+	let (client, _server) = connect_self(&endpoint).await;
+	let heard = client.heard_from_drained();
+	assert!(heard.is_empty(), "{heard:?}");
 }
 
 /// Closing right after a rebind releases the old port too, which the endpoint keeps receiving on
@@ -3118,7 +3137,7 @@ fn a_stalled_close_reports_its_connections() {
 		let network = super::sim::Network::new(1);
 		let client_addr = SocketAddr::from(([10, 0, 0, 1], 4433));
 		let server_addr = SocketAddr::from(([10, 0, 0, 2], 443));
-		// A round trip of 6 s makes the closing period, three PTOs, last about a minute.
+		// A round trip of 6 s stretches the closing period, three PTOs, to its limit.
 		for (from, to) in [(client_addr, server_addr), (server_addr, client_addr)] {
 			network.path(from, to, |path| path.latency = Duration::from_secs(3));
 		}
@@ -3154,6 +3173,56 @@ fn a_stalled_close_reports_its_connections() {
 	assert!(logs_contain("still waiting for connections"));
 	assert!(logs_contain("close_event_seen=true"));
 	assert!(logs_contain("drained_reported=false"));
+}
+
+/// What arrived before a close stays readable for as long as a handle is left, even past the
+/// driver, and goes with the last one rather than with the closing period.
+#[cfg(feature = "test-support")]
+#[test]
+fn a_closed_connection_keeps_unread_data_only_for_its_handles() {
+	kio::clock::sim::run(async {
+		for outlives_driver in [false, true] {
+			let Controlled { conn, peer, .. } = Controlled::connect().await;
+			let mut streams = Vec::new();
+			for _ in 0..2 {
+				let mut stream = conn.open_uni(Default::default()).await.unwrap();
+				stream.write_all(&b"unread"[..]).await.unwrap();
+				streams.push(stream);
+			}
+			for _ in 0..2 {
+				conn.send_datagram(Bytes::from_static(b"unread"), Default::default())
+					.unwrap();
+			}
+			let accepted = peer.accept_uni().await.unwrap();
+			let id = accepted.id();
+			sleep(Duration::from_secs(1)).await;
+
+			conn.close(0u32.into(), "done");
+			peer.closed().await;
+			if outlives_driver {
+				sleep(Duration::from_secs(60)).await;
+			}
+			assert_eq!(peer.recv_datagram().await.unwrap(), "unread");
+
+			let inner = peer.inner();
+			drop(peer);
+			drop(accepted);
+			let mut state = inner.state.lock();
+			assert_eq!(state.inner.is_drained(), outlives_driver);
+			let waiter = kio::Waiter::noop();
+			assert!(state.inner.recv_stream(id).stop(0u32.into()).is_err());
+			if !outlives_driver {
+				assert!(matches!(
+					state.inner.datagrams().poll_recv(&waiter),
+					Poll::Ready(Err(_))
+				));
+				assert!(matches!(
+					state.inner.streams().poll_accept(&waiter, kuic::stream::Dir::Uni),
+					Poll::Ready(Err(_))
+				));
+			}
+		}
+	});
 }
 
 /// A datagram the socket held from before a local close is not the CONNECTION_CLOSE, so

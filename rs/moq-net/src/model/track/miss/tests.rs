@@ -339,7 +339,8 @@ async fn a_recreated_accounted_group_clears_its_earlier_fill_refusal() {
 		&mut given_up,
 		&waiter,
 	);
-	assert!(misses.refused.contains(&2));
+	assert!(misses.given_up.contains(&2), "the drop is the verdict now");
+	assert!(!misses.refused.contains(&2), "and replaces the refusal");
 	let revision = state.data.production.arrivals.changes().revision();
 	drop(state);
 	track
@@ -371,6 +372,43 @@ async fn a_recreated_accounted_group_clears_its_earlier_fill_refusal() {
 		"the live cached incarnation is no longer refused"
 	);
 	assert!(given_up.is_empty(), "a live recreation is never given up");
+}
+
+/// A group the reader finds cached before it hears its own fill answered it is still
+/// acknowledged, so the fill goes on to its next group.
+#[test]
+#[cfg(feature = "async")]
+fn an_answer_found_cached_first_still_paces_its_fill() {
+	let broadcast = crate::broadcast::Info::default().produce();
+	let track = broadcast.create_track("early", crate::track::Info::default()).unwrap();
+	let requests = track.requests();
+	let state = track.state.consume();
+	let fills = state.read().data.fills.clone();
+	let noop = kio::Waiter::noop();
+	let mut misses = Misses::default();
+	let mut given_up = Vec::new();
+	misses.ask(
+		&state,
+		&fills,
+		&RangeSet::from_iter(std::iter::once(4..6)),
+		&Asking {
+			priority: 0,
+			order: Order::Ascending,
+			max_age: Duration::MAX,
+		},
+		&mut given_up,
+	);
+	misses.resolve(&state, &mut given_up, &noop);
+	let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&noop) else {
+		panic!("the queued fill");
+	};
+	fill.accept(5, None).unwrap().unwrap().finish().unwrap();
+	assert!(fill.poll_paced(&noop).is_pending(), "no reader saw it yet");
+	misses.refill(5);
+	misses.resolve(&state, &mut given_up, &noop);
+	misses.pick_up();
+	assert!(fill.poll_paced(&noop).is_ready(), "the reader saw it");
+	misses.assert_agreement();
 }
 
 #[kio::test]
@@ -610,6 +648,40 @@ fn lost_groups_are_kept_a_grace() {
 	assert_eq!(lost.len(), 0);
 	assert!(lost.keys.is_empty() && lost.dropped.is_empty());
 }
+
+/// Whatever changes the runs the feed dropped for itself moves their revision, which is all a
+/// reader awaiting groups looks at, and what leaves them alone does not.
+#[test]
+fn only_a_change_to_the_dropped_runs_moves_their_revision() {
+	let start = crate::clock::Instant::ZERO;
+	let grace = Duration::from_millis(500);
+	let later = start.saturating_add(grace / 2);
+	let mut lost = Lost::default();
+	let mut check = |name: &str, change: &dyn Fn(&mut Lost), changes: bool| {
+		let (runs, revision) = (lost.dropped.clone(), lost.revision);
+		change(&mut lost);
+		assert_eq!(lost.dropped != runs, changes, "{name}");
+		assert_eq!(lost.revision != revision, changes, "{name}");
+	};
+	check("a drop", &|lost| lost.dropped(1..6, start), true);
+	check("the same drop", &|lost| lost.dropped(1..6, later), false);
+	check("an eviction", &|lost| lost.evicted(9, later, 1), false);
+	check("another group cached", &|lost| lost.cached(9), false);
+	check("a dropped group cached", &|lost| lost.cached(2), true);
+	check("the track's end", &|lost| lost.forget_dropped_from(5), true);
+	check("a second drop", &|lost| lost.dropped(7..8, later), true);
+	check("nothing past the grace", &|lost| lost.expire(later, grace), false);
+	check(
+		"the first past it",
+		&|lost| lost.expire(start.saturating_add(grace), grace),
+		true,
+	);
+	check("the oldest, an eviction", &|lost| assert!(lost.forget_oldest()), false);
+	check("the oldest, a drop", &|lost| assert!(lost.forget_oldest()), true);
+	check("a third drop", &|lost| lost.dropped(3..4, later), true);
+	check("a new subscription", &|lost| lost.forget_dropped(), true);
+}
+
 #[kio::test]
 async fn unchanged_probes_and_late_arrivals_keep_other_gap_deadlines() {
 	let broadcast = crate::broadcast::Info::default().produce();
@@ -1632,4 +1704,138 @@ fn deferred_splits_and_replacements_retire_the_old_age_entries() {
 	);
 	assert!(deferred.due(late).is_empty());
 	assert!(deferred.runs.is_empty());
+}
+
+/// One thing that settles a group a fetch awaits from the feed, or leaves it awaited again.
+#[cfg(feature = "async")]
+#[derive(Clone, Copy, Debug)]
+enum Awaits {
+	/// The publisher skipped the group.
+	Skip(u64),
+	/// The publisher gave the group up.
+	Drop(u64),
+	/// The subscription feeding the copy dropped the group for itself alone.
+	Own(u64),
+	/// The subscription's ranges leave the group out.
+	Unfeed(u64),
+	/// The subscription's ranges cover every group.
+	Refeed,
+	/// The group arrives.
+	Land(u64),
+	/// A new subscription may deliver what the last one dropped.
+	Supersede,
+	/// Every grace passes.
+	Pass,
+}
+
+/// A fetch parked on what the feed still owes is woken by whatever settles a group, or leaves
+/// one awaited again, and then awaits exactly what the track says it should and asks for all
+/// that a fetch judging afresh does: every history of three changes, polled only when woken. It
+/// may ask for more, since what it asked while the feed left a group out stays asked.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_parked_fetch_keeps_up_with_what_it_awaits() {
+	use super::super::{Fed, Inner, Range, Start, Subscriber};
+	use Awaits::*;
+
+	/// The groups the fetch reads and the feed covers.
+	const END: u64 = 4;
+	let ops = [
+		Skip(1),
+		Skip(2),
+		Drop(1),
+		Drop(2),
+		Own(1),
+		Own(2),
+		Unfeed(1),
+		Unfeed(2),
+		Refeed,
+		Land(1),
+		Land(2),
+		Supersede,
+		Pass,
+	];
+	let depth = if cfg!(miri) { 1 } else { 3 };
+
+	fn misses(subscriber: &Subscriber) -> &Misses {
+		let Inner::Plain(cursor) = &subscriber.inner else {
+			panic!("a plain reader");
+		};
+		cursor.misses.as_ref().expect("the fetch judged its misses")
+	}
+
+	for history in 0..ops.len().pow(depth) {
+		// Each history polls more than one turn of the simulated clock allows several.
+		kio::clock::sim::yield_now().await;
+		let history: Vec<Awaits> = (0..depth)
+			.map(|at| ops[history / ops.len().pow(at) % ops.len()])
+			.collect();
+		let info = Arc::new(crate::broadcast::Info::default());
+		let mut track = super::super::Producer::new(info.clone(), "awaits", super::super::Info::timed());
+		track.received();
+		let _requests = track.requests();
+		let land = |track: &mut super::super::Producer, key| {
+			let Ok(mut group) = track.create_empty(crate::group::Info { start: key }) else {
+				return;
+			};
+			let frame = Frame::new(group.key_time(), bytes::Bytes::from_static(b"x"));
+			group.write_frame(frame).unwrap();
+			group.finish().unwrap();
+		};
+		land(&mut track, 0);
+		track.report_largest(Position::group(END), false);
+		track.set_fed(Fed::Groups(std::iter::once(0..END).collect()));
+		let subscribe = |track: &super::super::Producer| {
+			track.subscribe(Subscription {
+				history: true,
+				placed: [(0, 0)].into(),
+				..Subscription::default().with_ranges([Range {
+					start: Start::Time(0),
+					end: Some(END - 1),
+					..Default::default()
+				}])
+			})
+		};
+		// Read whatever is cached, then park.
+		let park = |fetch: &mut Subscriber| {
+			loop {
+				let flag = Arc::new(Flag::default());
+				match fetch.poll_group(false, &kio::Waiter::new(flag.clone().into())) {
+					Poll::Ready(group) => assert!(group.unwrap().is_some(), "group 3 is still owed"),
+					Poll::Pending => return flag,
+				}
+			}
+		};
+		let awaited = |track: &super::super::Producer| {
+			let state = track.state.read();
+			let (_, at) = state.bounded_misses(Some(Bound { end: END, fetch: true }));
+			state.awaited(&at.span)
+		};
+
+		let mut fetch = subscribe(&track);
+		let mut flag = park(&mut fetch);
+		assert_eq!(*misses(&fetch).awaited, std::iter::once(1..END).collect());
+		for op in &history {
+			match *op {
+				Skip(key) => track.skip_groups(key..key + 1),
+				Drop(key) => track.drop_groups(key..key + 1),
+				Own(key) => track.drop_received(key..key + 1, Vec::new()),
+				Unfeed(key) => track.set_fed(Fed::Groups(RangeSet::from_iter([0..key, key + 1..END]))),
+				Refeed => track.set_fed(Fed::Groups(std::iter::once(0..END).collect())),
+				Land(key) => land(&mut track, key),
+				Supersede => drop(track.supersede_stale()),
+				Pass => info.pool.step(crate::ledger::GRACE * 2),
+			}
+			if flag.0.load(Ordering::Relaxed) {
+				flag = park(&mut fetch);
+			}
+			assert_eq!(*misses(&fetch).awaited, awaited(&track), "{history:?} at {op:?}");
+		}
+		let mut fresh = subscribe(&track);
+		park(&mut fresh);
+		for run in misses(&fresh).wanted.iter() {
+			let unasked = misses(&fetch).wanted.gaps(run).next();
+			assert_eq!(unasked, None, "{history:?}");
+		}
+	}
 }

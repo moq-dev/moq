@@ -210,8 +210,8 @@ case "$1" in
             -p kuic -p kuic-sock -p moq-tokio -p moq-transcode -p moq-hls -p moq-video \
             --features moq-json/bench,kuic/_fuzz,moq-video/openh264 \
             --bench protect --bench codec --bench table --bench allocations --bench window \
-            --bench producer --bench archive_consumer --bench play_buffer --bench jitter --bench sync --bench decode_clock --bench ts_programs --bench ts_video \
-            --bench admission --bench bus --bench batches --bench parameter_sets --bench sent_packets --bench demux --bench receive_bursts --bench ladder --bench fanout --bench simulation --bench tokio_connect --bench include \
+            --bench producer --bench archive_consumer --bench play_buffer --bench jitter --bench sync --bench decode_clock --bench ts_programs --bench ts_video --bench media_paths \
+            --bench admission --bench bus --bench batches --bench parameter_sets --bench sent_packets --bench demux --bench receive_bursts --bench ladder --bench fanout --bench simulation --bench tokio_connect --bench include --bench catalog_limits \
             --bench crypto --bench frames --bench mux --bench dos \
             --bench openh264 --bench convert
         swole audio-capture -p moq-audio --features capture --bench capture
@@ -239,12 +239,14 @@ case "$1" in
         done
         ;;
     js)
-        for benchmark in broadcasts requests fills fill-probe forward reader frames drift ledger bandwidth replay varint lite-varint track resume priority subscribe-drop drop-drain window-drop publisher-update refresh observed compression datagrams routed-claims consume-claims origin-claims exact-claims initial-listing watches timed-joins; do
+        for benchmark in broadcasts requests fills fill-probe forward reader frames drift ledger bandwidth replay varint lite-varint track resume priority subscribe-drop drop-drain window-drop recover-drops publisher-update refresh observed compression datagrams routed-claims consume-claims origin-claims exact-claims initial-listing watches timed-joins; do
             javascript "$benchmark" just js bench "$benchmark"
         done
         javascript video-fanout just js video-fanout-bench
         javascript qmux-record just js qmux-record-bench
         javascript qmux-datagrams just js qmux-datagrams-bench
+        javascript qmux-send just js qmux-send-bench
+        javascript qmux-upload just js qmux-upload-bench
         javascript cmaf just js cmaf-bench
         javascript e2ee just js e2ee-bench
         javascript json-stream just js json-stream-bench

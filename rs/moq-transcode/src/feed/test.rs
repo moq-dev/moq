@@ -55,7 +55,7 @@ async fn the_reported_join_can_be_ahead_of_local_frames() {
 	assert!(futures::poll!(&mut decoding).is_pending());
 	extend(&mut writer, rest);
 	writer.finish().unwrap();
-	assert!(decoding.await.unwrap());
+	assert!(matches!(decoding.await, Decoded::Whole));
 	for index in 0..5 {
 		let Item::Frame { ready, .. } = receiver.try_recv().unwrap() else {
 			panic!("expected picture")
@@ -171,7 +171,7 @@ async fn the_source_skips_reach_the_listeners() {
 }
 
 /// A source packet that fails to decode costs its own group: every listener hears it lost,
-/// and the next group decodes whole on a fresh decoder rather than the feed dying with it.
+/// and the next group decodes whole on the reset decoder rather than the feed dying with it.
 #[tokio::test]
 async fn a_corrupt_packet_costs_only_its_group() {
 	let source = moq_net::broadcast::Info::default().produce();
@@ -268,4 +268,210 @@ async fn a_revived_feed_restarts_a_failed_session() {
 	crate::rung::until_wanted(&track.demand(), true).await.unwrap();
 	media_group(&track, Open::Append, frames(0, 3)).finish().unwrap();
 	while pull.next().await.unwrap().timestamp.as_micros().unwrap() != 2 * FRAME as u128 {}
+}
+
+/// A source whose packets script its decoder, which hands back which opened decoder took each.
+#[derive(Clone)]
+struct Scripted {
+	config: hang::catalog::VideoConfig,
+	log: Arc<Mutex<Vec<Call>>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Call {
+	Open,
+	Reset,
+}
+
+struct ScriptedDecoder {
+	id: usize,
+	log: Arc<Mutex<Vec<Call>>>,
+	/// Every later packet fails, though a reset says it worked.
+	wedged: bool,
+	/// A reset fails too.
+	dead: bool,
+	/// Packets dropped without failing.
+	dropped: u64,
+}
+
+const GOOD: &[u8] = b"good";
+const CORRUPT: &[u8] = b"corrupt";
+/// Decodes to nothing, without failing.
+const DROPPED: &[u8] = b"dropped";
+const WEDGE: &[u8] = b"wedge";
+const KILL: &[u8] = b"kill";
+/// No hang frame at all, which fails before any decoder sees it.
+const UNPARSED: &[u8] = b"unparsed";
+
+fn broken() -> Error {
+	moq_net::TimeOverflow.into()
+}
+
+impl Source for Scripted {
+	type Options = ();
+	type Decoder = ScriptedDecoder;
+	type Frame = usize;
+	const CONTINUOUS: bool = false;
+
+	fn wire(&self) -> Result<moq_mux::catalog::hang::Wire, Error> {
+		self.config.wire()
+	}
+
+	async fn open(&self, _: &()) -> Result<ScriptedDecoder, Error> {
+		let mut log = self.log.lock().unwrap();
+		log.push(Call::Open);
+		Ok(ScriptedDecoder {
+			id: log.iter().filter(|call| **call == Call::Open).count(),
+			log: self.log.clone(),
+			wedged: false,
+			dead: false,
+			dropped: 0,
+		})
+	}
+
+	async fn decode(
+		decoder: &mut ScriptedDecoder,
+		frame: moq_mux::container::Frame,
+		_: bool,
+		sender: &broadcast::Sender<Item<usize>>,
+	) -> Result<(), Error> {
+		decoder.wedged |= frame.payload == WEDGE;
+		decoder.dead |= frame.payload == KILL;
+		if !decoder.wedged && frame.payload == DROPPED {
+			decoder.dropped += 1;
+			return Ok(());
+		}
+		if decoder.wedged || frame.payload != GOOD {
+			return Err(broken());
+		}
+		let _ = sender.send(Item::Frame {
+			frame: decoder.id,
+			ready: None,
+		});
+		Ok(())
+	}
+
+	async fn boundary(
+		_: &mut ScriptedDecoder,
+		_: Option<moq_net::Timestamp>,
+		_: &broadcast::Sender<Item<usize>>,
+	) -> Result<(), Error> {
+		Ok(())
+	}
+
+	async fn lost(decoder: &mut ScriptedDecoder) -> Result<(), Error> {
+		decoder.log.lock().unwrap().push(Call::Reset);
+		if decoder.dead { Err(broken()) } else { Ok(()) }
+	}
+
+	fn dropped(decoder: &ScriptedDecoder) -> u64 {
+		decoder.dropped
+	}
+}
+
+/// Feed each group of packets, returning per group which decoder took each packet that decoded
+/// and whether the group ended whole, and every open and reset the feed asked for.
+async fn scripted(groups: &[&[&[u8]]]) -> (Vec<(Vec<usize>, bool)>, Vec<Call>) {
+	let source = moq_net::broadcast::Info::default().produce();
+	let track = source
+		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
+		.unwrap();
+	let log = Arc::new(Mutex::new(Vec::new()));
+	let config = Scripted {
+		config: hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8),
+		log: log.clone(),
+	};
+	let mut listener = Feed::new(source.consume(), "video".into(), config, ()).listen();
+
+	let mut seen = Vec::new();
+	let mut index = 0;
+	for packets in groups {
+		let mut group: Option<moq_net::group::Producer> = None;
+		for payload in *packets {
+			let timestamp = moq_net::Timestamp::from_micros(index * FRAME).unwrap();
+			index += 1;
+			let mut buf = bytes::BytesMut::new();
+			if *payload == UNPARSED {
+				buf.extend_from_slice(&[0xff]);
+			} else {
+				let payload = bytes::Bytes::copy_from_slice(payload);
+				hang::container::Frame { timestamp, payload }.encode(&mut buf).unwrap();
+			}
+			let frame = Frame::new(timestamp, buf.freeze());
+			match &mut group {
+				Some(group) => group.write_frame(frame).unwrap(),
+				None => group = Some(track.append_group(frame).unwrap()),
+			}
+		}
+		group.unwrap().finish().unwrap();
+
+		let mut decoders = Vec::new();
+		let whole = loop {
+			match listener.recv().await.expect("the feed died") {
+				Item::Frame { frame, .. } => decoders.push(frame),
+				Item::End(_) => break true,
+				Item::Lost => break false,
+				Item::Group(_) | Item::Skip(_) => {}
+				Item::Finished => panic!("the source ended"),
+			}
+		};
+		seen.push((decoders, whole));
+	}
+	let log = log.lock().unwrap().clone();
+	(seen, log)
+}
+
+/// A group that fails to parse or decode, or loses a packet silently, is lost, and the next decodes on the same decoder,
+/// reset only when it took some of the lost one.
+#[tokio::test]
+async fn a_corrupt_group_keeps_its_decoder() {
+	let clean = (vec![1, 1], true);
+	assert_eq!(
+		scripted(&[&[UNPARSED], &[GOOD, GOOD]]).await,
+		(vec![(vec![], false), clean.clone()], vec![Call::Open]),
+		"no packet reached the decoder"
+	);
+	assert_eq!(
+		scripted(&[&[GOOD, UNPARSED, GOOD], &[GOOD, GOOD]]).await,
+		(vec![(vec![1], false), clean.clone()], vec![Call::Open, Call::Reset]),
+		"the group failed to parse part way"
+	);
+	assert_eq!(
+		scripted(&[&[GOOD, CORRUPT, GOOD], &[GOOD, GOOD], &[CORRUPT], &[GOOD, GOOD]]).await,
+		(
+			vec![(vec![1], false), clean.clone(), (vec![], false), clean.clone()],
+			vec![Call::Open, Call::Reset, Call::Reset]
+		),
+		"the decoder refused a packet"
+	);
+	assert_eq!(
+		scripted(&[&[GOOD, DROPPED, GOOD], &[GOOD, GOOD], &[DROPPED], &[GOOD, GOOD]]).await,
+		(
+			vec![(vec![1, 1], false), clean.clone(), (vec![], false), clean],
+			vec![Call::Open, Call::Reset, Call::Reset]
+		),
+		"the decoder dropped a packet without failing"
+	);
+}
+
+/// A decoder whose reset fails is replaced, and so is one whose reset did not help: it fails the
+/// next group it takes too.
+#[tokio::test]
+async fn a_decoder_that_cannot_be_reset_is_replaced() {
+	assert_eq!(
+		scripted(&[&[KILL], &[GOOD]]).await,
+		(
+			vec![(vec![], false), (vec![2], true)],
+			vec![Call::Open, Call::Reset, Call::Open]
+		),
+		"the reset failed"
+	);
+	assert_eq!(
+		scripted(&[&[WEDGE], &[UNPARSED], &[GOOD], &[GOOD]]).await,
+		(
+			vec![(vec![], false), (vec![], false), (vec![], false), (vec![2], true)],
+			vec![Call::Open, Call::Reset, Call::Open]
+		),
+		"the reset did not help"
+	);
 }

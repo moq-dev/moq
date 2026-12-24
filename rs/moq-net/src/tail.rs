@@ -13,7 +13,14 @@
 //! on its own stream's FIN or reset, never because its track ended. A lost datagram is not
 //! owed: it leaves a hole that waits out the grace like a stream reset before its header.
 
-use std::{collections::BTreeMap, ops::Range, task::Poll, time::Duration};
+use std::{
+	collections::{BTreeMap, BTreeSet},
+	ops::Range,
+	task::Poll,
+	time::Duration,
+};
+
+mod budget;
 
 pub(crate) use crate::ledger::{GRACE, grace};
 use crate::{
@@ -23,6 +30,7 @@ use crate::{
 	ledger::{Ledger, RUN_OVERHEAD},
 	track,
 };
+pub(crate) use budget::{Budget, Share};
 
 /// The data streams a subscription has received, and the groups they account for.
 pub(crate) struct Tail {
@@ -31,6 +39,10 @@ pub(crate) struct Tail {
 	// and skips name any range, so under pool pressure the oldest gaps fold early rather
 	// than grow with a grace that never passes.
 	bill: Option<cache::Reader>,
+	// Lite-07: the gaps again, against what the session's proven tails hold together.
+	runs: Option<budget::Runs>,
+	// The only group a one-group subscription asked for, all this accounts for.
+	only: Option<u64>,
 	streams: u64,
 	// The lowest group a stream's header named, which proves the group exists.
 	first: Option<u64>,
@@ -40,6 +52,8 @@ pub(crate) struct Tail {
 	evicted: BTreeMap<u64, Instant>,
 	// Lite-07 writers owned by this subscription, bounded by the receive stream credit.
 	writers: BTreeMap<(u64, u64), group::Handle>,
+	// Groups whose stream arrived and has not ended, bounded by the receive stream credit too.
+	carrying: BTreeSet<u64>,
 	// The publisher's FIN ended the track, its only end before lite-05, so a session that
 	// dies before the tail settles declares that end before aborting.
 	ended: bool,
@@ -57,11 +71,14 @@ impl Tail {
 		Self {
 			ledger: Ledger::new(grace),
 			bill: None,
+			runs: None,
+			only: None,
 			streams: 0,
 			first: None,
 			active: 0,
 			evicted: BTreeMap::new(),
 			writers: BTreeMap::new(),
+			carrying: BTreeSet::new(),
 			ended: false,
 		}
 	}
@@ -73,6 +90,24 @@ impl Tail {
 		Self {
 			ledger: Ledger::proven(),
 			..Self::new(Duration::MAX)
+		}
+	}
+
+	/// A [proven](Self::proven) tail that counts its runs on `share`, which cuts the subscription
+	/// once its session holds too many.
+	pub fn shared(share: &Share) -> Self {
+		Self {
+			runs: Some(share.count()),
+			..Self::proven()
+		}
+	}
+
+	/// The [proven](Self::proven) tail of a subscription for group `key` alone, which records
+	/// nothing of any other, so whatever its publisher names costs one run.
+	pub fn proven_group(key: u64) -> Self {
+		Self {
+			only: Some(key),
+			..Self::proven()
 		}
 	}
 
@@ -137,7 +172,8 @@ impl Tail {
 	/// for what it does not cover below the first of them, so [`Self::lost`] gives the
 	/// subscription up rather than wait for good, unless the wire accounts for that start yet.
 	pub fn forget_span(&mut self, key: u64, now: Instant) {
-		if self.ledger.is_proven() && !self.covers(key.saturating_add(1)..key.saturating_add(2)) {
+		if self.only.is_none() && self.ledger.is_proven() && !self.covers(key.saturating_add(1)..key.saturating_add(2))
+		{
 			self.evicted.entry(key).or_insert(now);
 			while self.evicted.len() > crate::ledger::MAX_RUNS {
 				if let Some((key, _)) = self.evicted.pop_first() {
@@ -151,6 +187,7 @@ impl Tail {
 					}
 				}
 			}
+			self.count();
 		}
 	}
 
@@ -218,12 +255,20 @@ impl Tail {
 		}
 	}
 
+	/// Count the runs past the first against the session's budget.
+	fn count(&mut self) {
+		if let Some(runs) = &mut self.runs {
+			runs.set(self.ledger.len().saturating_sub(1));
+		}
+	}
+
 	/// Bill the ledger's gaps, then pay what the pool is owed from them: fold the oldest gaps
 	/// early, giving up on them as the grace passing would, until the debt is paid or none is
 	/// left. The run they split is the subscription's own, so an in-order feed bills nothing.
 	/// A proven tail folds none, so its gaps stay billed, bounded by [`crate::ledger::MAX_RUNS`]:
 	/// pool debt never costs it proof.
 	fn rebill(&mut self) {
+		self.count();
 		let Some(bill) = &mut self.bill else {
 			return;
 		};
@@ -236,8 +281,16 @@ impl Tail {
 
 	/// Record groups as accounted for without a stream: dropped, or sent as a datagram.
 	pub fn account(&mut self, groups: Range<u64>, now: Instant) {
+		let groups = match self.only {
+			Some(key) => groups.start.max(key)..groups.end.min(key.saturating_add(1)),
+			None => groups,
+		};
 		if groups.is_empty() {
 			return;
+		}
+		// Accounted for already, as by a repeated verdict: no eviction mark can clear.
+		if self.covers(groups.clone()) {
+			return self.expire(now);
 		}
 		self.ledger.account(groups, now);
 		self.evicted
@@ -277,6 +330,16 @@ impl Tail {
 		self.ledger.accounted(groups)
 	}
 
+	/// Whether a stream for group `key` arrived and has not ended, read or waiting unread.
+	pub fn carries(&self, key: u64) -> bool {
+		self.carrying.contains(&key)
+	}
+
+	/// Count a stream refused before it was read, as every stream the publisher opens is.
+	pub fn refuse(&mut self) {
+		self.streams += 1;
+	}
+
 	/// Whether a data stream whose header arrived is still being read.
 	pub fn is_reading(&self) -> bool {
 		self.active > 0
@@ -299,6 +362,8 @@ pub(crate) struct Reading {
 	stream: u64,
 	active: bool,
 	writer: Option<u64>,
+	/// The group this stream is the one to [carry](Tail::carries).
+	carries: Option<u64>,
 }
 
 impl Reading {
@@ -310,10 +375,12 @@ impl Reading {
 				stream: 0,
 				active: false,
 				writer: None,
+				carries: None,
 			};
 		};
 		state.streams += 1;
 		state.active += 1;
+		let carries = group.filter(|group| state.carrying.insert(*group));
 		if let Some(group) = group {
 			state.first = Some(state.first.map_or(group, |first| first.min(group)));
 			state.account(group..group.saturating_add(1), now);
@@ -323,6 +390,7 @@ impl Reading {
 			stream: state.streams,
 			active: true,
 			writer: None,
+			carries,
 		}
 	}
 
@@ -378,6 +446,9 @@ impl Drop for Reading {
 			&& let Ok(mut state) = tail.write()
 		{
 			state.active -= u64::from(self.active);
+			if let Some(key) = self.carries {
+				state.carrying.remove(&key);
+			}
 			if let Some(key) = self.writer {
 				state.writers.remove(&(key, self.stream));
 			}

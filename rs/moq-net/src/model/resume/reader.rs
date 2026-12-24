@@ -58,6 +58,12 @@ pub(super) struct Reader {
 	pub(super) copies: Vec<Copy>,
 	/// The newest group handed out: a switch's boundary is never below it.
 	pub(super) newest: Option<u64>,
+	/// The lowest group the reader knows the track to have, one handed out or that arrived on a
+	/// copy, kept past that copy being let go; see [`Reader::learn_first`].
+	pub(super) first: Option<u64>,
+	/// The rest of the span of the last group handed out in key order, past its start, kept past
+	/// the copy that held it whole being let go; see [`Reader::outside_spans`].
+	pub(super) spanned: std::ops::Range<u64>,
 	/// The skipped run from the start of each key run the local floor or cap keeps out of a gap
 	/// under the serving copy's resume point, recorded as the copies declare it, so it outlives
 	/// the copy and the cache that held it. Only that run, at most two a gap however many routes
@@ -81,6 +87,9 @@ pub(super) struct Reader {
 	pub(super) capped: kio::WaiterList,
 	/// Whether groups were ever asked for; until then the reader keeps no replaced copy.
 	pub(super) groups_read: bool,
+	/// The group the last ordered read parked before handing out, since a fill owed one below
+	/// it. A front reading this one as a copy counts it as owed; see [`Subscriber::owes`].
+	pub(super) withheld: Option<u64>,
 	/// The index of the serving copy's live groups its replaced copies are judged by; see
 	/// [`Serving`].
 	pub(super) live: Arc<track::Live>,
@@ -563,6 +572,7 @@ impl Reader {
 			// outlives it.
 			None => {
 				self.learn_end(Some(&kio::Waiter::noop()));
+				self.learn_first();
 				for copy in self.copies.drain(..) {
 					copy.keep_skips(&self.route.skips);
 				}
@@ -713,6 +723,7 @@ impl Reader {
 			return false;
 		}
 		self.out.retain(|(_, out)| out.strong_count() > 0);
+		self.learn_first();
 		// Cloned, since the copies are taken out to judge each; see [`Self::serving`].
 		let newest = self.copies.last().map(|copy| copy.track.clone());
 		let asking = self.asking(delivered, waiter);
@@ -773,6 +784,11 @@ impl Reader {
 				}
 				Some(Retains::No) => {
 					gave_up |= copy.drains.iter().any(|key| !delivered.contains(*key));
+					let floor = delivered.floor();
+					let end = copy.track.span_end(floor);
+					if floor < end {
+						self.spanned = floor..end;
+					}
 					// Including what it learned since it was replaced, under its cap or not.
 					copy.keep_skips(&self.route.skips);
 				}
@@ -1179,6 +1195,61 @@ impl Reader {
 			})
 	}
 
+	/// The keys of `groups` within the window that `delivered` lacks, where a group may still
+	/// start: neither recorded skipped by the reader or a copy, nor inside the span of a group a
+	/// copy holds whole.
+	fn open_in(&mut self, groups: std::ops::Range<u64>, delivered: &Delivered, waiter: &kio::Waiter) -> RangeSet<u64> {
+		let mut open: RangeSet<u64> = (self.window().runs(groups.start))
+			.take_while(|run| *run.start() < groups.end)
+			.flat_map(|run| delivered.gaps(*run.start()..run.end().saturating_add(1).min(groups.end)))
+			.collect();
+		for run in self.skipped_in(groups, waiter).iter() {
+			open.remove(run.clone());
+		}
+		self.outside_spans(open)
+	}
+
+	/// The keys of `open` outside the span of every group held whole, where one may still start.
+	fn outside_spans(&self, mut open: RangeSet<u64>) -> RangeSet<u64> {
+		if !self.spanned.is_empty() {
+			open.remove(self.spanned.clone());
+		}
+		for copy in &self.copies {
+			open = (open.iter())
+				.flat_map(|run| copy.track.outside_spans(run.clone()))
+				.collect();
+		}
+		open
+	}
+
+	/// Whether the serving route died with a group from `floor` below `first` that the reader is
+	/// still owed within its budget: the route replacing it is asked for that group, so an
+	/// ordered read waits for the switch rather than pass it. Judged on the dead copy and on the
+	/// one offering `first`, since the dead one may hold nothing newer. Parks `waiter` until the
+	/// budget gives the group up; the caller parks on the route.
+	fn died_owing_below(&mut self, floor: u64, first: &Candidate, delivered: &Delivered, waiter: &kio::Waiter) -> bool {
+		let died = (self.copies.last()).is_some_and(|copy| !copy.replaced && copy_failed(&copy.track));
+		if !died || self.route.end().is_some() {
+			return false;
+		}
+		let (start, cap) = self.groups;
+		let below = floor.max(start)..first.key().min(cap.unwrap_or(u64::MAX));
+		let open = self.open_in(below, delivered, waiter);
+		let budget = self.budget();
+		let serving = self.serving();
+		let offering = Serving {
+			track: (self.copies.iter())
+				.find(|copy| Arc::ptr_eq(&copy.lease, &first.lease))
+				.map(|copy| &copy.track),
+			..serving
+		};
+		// By its newest key, since an older one may be past the budget alone.
+		(open.iter().flat_map(|gap| budget.runs(gap.clone()))).any(|(run, budget)| {
+			let key = run.end - 1;
+			!serving.stale(key, budget, waiter) && !offering.stale(key, budget, waiter)
+		})
+	}
+
 	/// Whether a fill in `waiting`, each one whose read waits on its route this pass,
 	/// still owes a group from `floor` below
 	/// the candidate `first` that the reader lacks, the local bounds admit, and the reader or a
@@ -1207,13 +1278,7 @@ impl Reader {
 				.key()
 				.min(copy.end().unwrap_or(u64::MAX))
 				.min(cap.unwrap_or(u64::MAX));
-			let mut open: RangeSet<u64> = (self.window().runs(from))
-				.take_while(|run| *run.start() < below)
-				.flat_map(|run| delivered.gaps(*run.start()..run.end().saturating_add(1).min(below)))
-				.collect();
-			for run in self.skipped_in(from..below, waiter).iter() {
-				open.remove(run.clone());
-			}
+			let open = self.open_in(from..below, delivered, waiter);
 			let owes = |gap: &std::ops::Range<u64>| match &self.copies[index].sub {
 				Sub::Pending(_) => true,
 				Sub::Ready(sub) => sub.owes(gap.clone(), waiter),
@@ -1256,6 +1321,7 @@ impl Reader {
 	pub(super) fn hand_out(&mut self, index: usize, group: group::Consumer) -> group::Consumer {
 		let key = group.start;
 		self.newest = self.newest.max(Some(key));
+		self.first = Some(self.first.map_or(key, |first| first.min(key)));
 		// Another copy holding the group, now or once it lands there, is where a failure
 		// continues it, so it stays while the group is read; see [`Copy::retains`]. Recorded
 		// even with one copy, since a later route's copy may come to hold it.
@@ -1268,6 +1334,7 @@ impl Reader {
 		self.out.push((key, Arc::downgrade(&out)));
 		let copy = &self.copies[index];
 		let handoff = group.handoff();
+		let filled = group.filled();
 		group.with_recover(Recover {
 			key,
 			reader: Some(self.this.clone()),
@@ -1279,9 +1346,9 @@ impl Reader {
 			out: Some(out),
 			logical: None,
 			fetch: None,
-			news: None,
+			news: self.route.state.read().served_at,
 			recovering: false,
-			judged: false,
+			filled,
 			priority: self.mirrored.policy().priority,
 			attempts: None,
 			live: Arc::default(),
@@ -1350,7 +1417,7 @@ impl Reader {
 		// supply another one. Keep its recovery lease without polling its empty range.
 		// A backfill must first place its time start, even below the local floor.
 		let spent = copy.end().is_some_and(|end| {
-			delivered.covers(self.groups.0..end) && !copy.places_folded(&self.window, delivered, end)
+			delivered.covers(self.groups.0..end) && !copy.places_raised(&self.window, delivered, end)
 		});
 		// A copy that ran out cleanly still takes a group in flight below its end while the
 		// read stays open, as a cursor still reading it would.
@@ -1381,6 +1448,7 @@ impl Reader {
 		let ordered = scan.ordered();
 		self.sync(waiter);
 		self.groups_read = true;
+		self.withheld = None;
 		let delivered = &mut record.delivered;
 		if !ordered && !record.skipped.is_empty() {
 			let bound = self.copies.last().and_then(|copy| copy.track.max_age_bound());
@@ -1588,14 +1656,25 @@ impl Reader {
 				if !resumed && self.resumed.is_some() && self.window().floor().is_some() {
 					return None;
 				}
+				if self.died_owing_below(floor, &first, delivered, waiter) {
+					self.withheld = Some(first.key());
+					return Some(Poll::Pending);
+				}
 				match self.fill_owes_below(&waiting, &first, floor, delivered, waiter) {
 					Below::Clear => {}
 					// The fill's answer, its track giving the group up, or the budget wakes the read.
-					Below::Owed => return Some(Poll::Pending),
+					Below::Owed => {
+						self.withheld = Some(first.key());
+						return Some(Poll::Pending);
+					}
 					Below::Landed => return None,
 				}
 			}
 			return Some(Poll::Ready(Ok(Some(first))));
+		}
+		// A copy placing a range this pass takes back what it offered before: read that first.
+		if self.reopen_folded(delivered) {
+			return None;
 		}
 		// Nothing to hand out, so a group a copy was left to drain and no longer drains is asked
 		// of the serving route now, as a cursor asks a fill only once it holds nothing to read:
@@ -1920,9 +1999,9 @@ impl Reader {
 		feeding
 	}
 
-	/// Take every queued run below `below` that `delivered` lacks and no other copy may still
-	/// deliver, before an ordered read hands out the group at `below`: passing it counts every
-	/// key under it as handed out, so a run queued there would never be reported.
+	/// Take every run below `below` that `delivered` lacks and was given up, before an ordered read
+	/// hands out the group at `below`: passing it counts every key under it as handed out, so no
+	/// copy delivers one afterwards and a run left there would never be reported.
 	pub(super) fn take_drops_below(
 		&mut self,
 		below: u64,
@@ -1933,11 +2012,16 @@ impl Reader {
 		let serving = self.generation;
 		let mut bound = None;
 		let mut given_up = Vec::new();
+		let mut refused = Vec::new();
 		if let Some(copy) = self.copies.last_mut().filter(|copy| Some(copy.generation) == serving)
 			&& let Sub::Ready(sub) = &mut copy.sub
 		{
 			bound = sub.max_age_bound();
 			let route_failed = sub.route_failed();
+			// What its own fills refused, its feed may still deliver, but the read passes it now.
+			if !route_failed {
+				refused.extend(sub.refused_below(below));
+			}
 			for (run, hole) in sub.take_queued_drops(below) {
 				// As in `collect_drops`.
 				if hole == track::Hole::Drop && route_failed {
@@ -1948,10 +2032,15 @@ impl Reader {
 				given_up.push((run, hole, received));
 			}
 		}
+		// A refusal says nothing of a key another route declared skipped.
+		for run in refused {
+			for open in self.skipped_in(run.clone(), &kio::Waiter::noop()).gaps(&run) {
+				given_up.push((open, track::Hole::Drop, false));
+			}
+		}
 		for (run, hole, received) in given_up {
 			self.insert_drop(run, hole, received);
 		}
-		let feeding = self.feeding();
 		// As the serving copy judges it: the copy asks upstream no wider than its own bound.
 		let budget = self.budget().clamped(bound);
 		let (start, end) = self.groups;
@@ -1978,17 +2067,73 @@ impl Reader {
 				None => vec![run],
 			};
 			for run in runs {
-				for gap in delivered.gaps(run) {
-					for open in feeding.gaps(&gap) {
-						taken.push((open, hole.clone()));
-					}
-				}
+				taken.extend(delivered.gaps(run).map(|gap| (gap, hole.clone())));
 			}
 		}
 		for (run, _) in &taken {
 			self.remove_drop(run.clone());
 		}
+		let mut lost = self.lost_below(below, delivered);
+		for (run, _) in &taken {
+			lost.remove(run.clone());
+		}
+		for run in lost.iter() {
+			let key = run.end - 1;
+			let hole = match self.serving().stale(key, budget.at(key), &kio::Waiter::noop()) {
+				true => track::Hole::superseded(),
+				false => track::Hole::Drop,
+			};
+			taken.push((run.clone(), hole));
+		}
 		taken
+	}
+
+	/// The keys below `below` a route change left owed that the reader lacks: those under where
+	/// the serving copy resumed, which only a backfill or a replaced copy delivers, and every one
+	/// while no route replaced a dead copy. However the read stopped waiting for one, by its
+	/// budget, a refusal, or a failure, passing it is a gap. A reader following one live route has
+	/// none: its copy judges what it passes.
+	fn lost_below(&mut self, below: u64, delivered: &Delivered) -> RangeSet<u64> {
+		let Some(copy) = self.copies.last() else {
+			return RangeSet::new();
+		};
+		let end = match copy_failed(&copy.track) {
+			true => below,
+			false => copy.floor.unwrap_or(0).min(below),
+		};
+		let start = delivered.floor().max(self.groups.0);
+		if start >= end {
+			return RangeSet::new();
+		}
+		// The track may just start above the keys below: none is lost under the first group the
+		// reader knows of, one handed out, one that arrived, even if cut since, or where a live
+		// join was placed.
+		let first = self.learn_first().into_iter().chain(self.joined()).min().unwrap_or(end);
+		if first >= end {
+			return RangeSet::new();
+		}
+		self.open_in(start.max(first)..end, delivered, &kio::Waiter::noop())
+	}
+
+	/// Fold what the copies received into [`Self::first`], and return it.
+	pub(super) fn learn_first(&mut self) -> Option<u64> {
+		let arrived = self.copies.iter().filter_map(|copy| match &copy.sub {
+			Sub::Ready(sub) => sub.first_arrived(),
+			Sub::Pending(_) => copy.track.first_arrived(),
+		});
+		self.first = arrived.chain(self.first).min();
+		self.first
+	}
+
+	/// The lowest group a live join of the reader was placed at.
+	fn joined(&mut self) -> Option<u64> {
+		self.window();
+		(self.mirrored.ranges().iter())
+			.filter(|(_, range)| matches!(range.start, track::Start::Live { .. }))
+			.filter_map(|(key, _)| self.window.resolved_key(*key))
+			.filter(|resolved| resolved.floored)
+			.map(|resolved| resolved.start)
+			.min()
 	}
 
 	/// The next queued run that `record` has not delivered and no other copy may still
@@ -2510,8 +2655,27 @@ impl Reader {
 	/// Take back what a fold of the logical record `delivered` counted as handed out before any
 	/// range held it, which the ranges placed so far now owe, even while another still waits on
 	/// its anchor.
-	pub(super) fn reopen_folded(&mut self, delivered: &mut Delivered) {
-		delivered.reopen(self.window().held());
+	///
+	/// Each copy takes back what it settled there too. While the anchor was awaited the fold
+	/// covered these keys, so a group a copy offered or a verdict it reported was discarded
+	/// here, and a copy that kept them as settled would never offer or report them again: the
+	/// reader would wait on them until the track ends. Returns whether any key was taken back.
+	pub(super) fn reopen_folded(&mut self, delivered: &mut Delivered) -> bool {
+		let reopened = delivered.reopen(self.window().held());
+		if reopened.is_empty() {
+			return false;
+		}
+		for run in reopened {
+			self.remove_drop(run.clone());
+			for copy in &mut self.copies {
+				if let Sub::Ready(sub) = &mut copy.sub {
+					sub.take_back(run.clone());
+				}
+				copy.reopen();
+			}
+		}
+		self.rescan_drops();
+		true
 	}
 
 	/// Ask the serving route for the groups below its copy's resume point that the reader
@@ -2604,8 +2768,9 @@ impl Reader {
 				.position(|(copy, taking)| copy.may_drain(key, taking.as_ref(), start, budget, &serving, waiter))
 		};
 		let mut left = vec![Vec::new(); self.copies.len()];
-		let lowest = (delivered.gaps(from..resumed).into_iter()).find_map(|gap| {
-			gap.into_iter().find(|key| match drains(*key) {
+		let open = self.outside_spans(delivered.gaps(from..resumed).collect());
+		let lowest = open.iter().find_map(|gap| {
+			gap.clone().find(|key| match drains(*key) {
 				Some(index) => {
 					left[index].push(*key);
 					false

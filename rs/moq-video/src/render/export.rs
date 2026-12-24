@@ -111,7 +111,8 @@ impl Exporter {
 	///
 	/// # Errors
 	///
-	/// Fails when no encoder `config` allows takes this export. One named in
+	/// Fails when no encoder `config` allows takes this export, with
+	/// [`Error::BelowMinimum`] when a driver's minimum size is why. One named in
 	/// [`Backend::Named`](crate::encode::Backend::Named) that reads GPU surfaces fails
 	/// when it cannot read `device`'s, naming what is missing: on Linux open the
 	/// device with [`request_device`](super::request_device), which enables the
@@ -154,6 +155,8 @@ impl Exporter {
 
 		let auto = matches!(config.backend, crate::encode::Backend::Auto);
 		let mut refused = Vec::new();
+		// The first, so a picture raised to it opens the encoder preferred here.
+		let mut below = None;
 		for candidate in candidates {
 			let name = candidate.name;
 			let mut attempt = config.clone();
@@ -190,10 +193,15 @@ impl Exporter {
 				Err(e) => {
 					tracing::debug!(encoder = name, error = %e, "encoder unavailable, trying next");
 					refused.push(format!("{name}: {e}"));
+					below = below.or_else(|| crate::encode::backend::below(&attempt));
 				}
 			}
 		}
-		Err(Error::NoEncoder(refused.join("; ")))
+		let refused = refused.join("; ");
+		Err(match below {
+			Some(minimum) => minimum.error(config, refused),
+			None => Error::NoEncoder(refused),
+		})
 	}
 
 	/// Export over `route` to the encoder `config` names, proving it encodes a
@@ -652,6 +660,33 @@ pub(crate) mod tests {
 		assert!(
 			err.contains("open the device there with moq_video::render::request_device"),
 			"{err}"
+		);
+	}
+
+	/// A picture below an encoder's minimum fails with that minimum, as opening the
+	/// encoder does, whatever else refused before it.
+	#[tokio::test]
+	#[ignore = "needs a GPU; run by just rs render-sw"]
+	async fn a_picture_below_the_minimum_names_it() {
+		use crate::encode::backend::probe;
+
+		let (device, queue) = gpu().await.expect("a GPU adapter");
+		let config = crate::encode::Config::new(64, 64, crate::FrameRate::new(30, 1).unwrap());
+		let candidates = ["missing", probe::MINIMUM].map(|name| Candidate {
+			name,
+			hardware: true,
+			gpu: false,
+		});
+		let Err(err) = Exporter::settle(&device, &queue, &config, candidates).await else {
+			panic!("exported to an encoder that takes no picture this small");
+		};
+		assert!(
+			matches!(
+				&err,
+				Error::BelowMinimum { size, min_width: Some(probe::MIN_WIDTH), min_height: None, tried, .. }
+					if *size == Size::new(64, 64) && tried.contains("missing: ")
+			),
+			"{err:?}"
 		);
 	}
 

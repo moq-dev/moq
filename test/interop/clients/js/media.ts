@@ -82,6 +82,7 @@ import {
 	SAMPLE_RATE,
 	type Sample,
 } from "./src/contract";
+import { type GapReport, gaps, type Silence } from "./src/gaps";
 import * as Pattern from "./src/pattern";
 import { resumeSkew } from "./src/resume";
 
@@ -731,7 +732,15 @@ function assertMedia(samples: Sample[], label: string): void {
 /**
  * Change the audio a player is receiving and grade one window across the change: the player has to
  * follow onto `arrived` and stay there, with the window's tone and sync held to the same agreement
- * as any other. A tap on the same graph counts every silent quantum across the handoff.
+ * as any other. A tap on the same graph counts every silent quantum in the window. A silence in the
+ * handoff and one in the playback after it fail under their own names, both past one frame.
+ *
+ * A silence the ring ran dry for means no audio reached it for longer than it holds: the delay less the
+ * output latency. That is usually the player's main thread, which receives and decodes, stopped on a
+ * host short of CPU, and it can come seconds after a gapless change, the likelier as the "auto" delay
+ * falls from its cold-start prior. A stalled source or late delivery does it too, so check it against
+ * both pages' long animation frames, the source audio holds and the host load a failure prints. Any
+ * other silence was played: a hole in the audio or a wait for the clock.
  */
 async function followAudio(
 	player: Page,
@@ -753,7 +762,7 @@ async function followAudio(
 		};
 		// Wait for the audio thread to start measuring before triggering the change.
 		const ready = Promise.withResolvers<void>();
-		const report = Promise.withResolvers<{ rendered: number; millis: number } | undefined>();
+		const report = Promise.withResolvers<GapReport | undefined>();
 		node.onprocessorerror = () => {
 			ready.resolve();
 			report.resolve(undefined);
@@ -774,7 +783,7 @@ async function followAudio(
 		};
 	}, AUDIBLE_RMS);
 	let window: Awaited<ReturnType<typeof observe>>;
-	let report: { rendered: number; millis: number } | undefined;
+	let report: GapReport | undefined;
 	try {
 		await change();
 		window = await observe(player, playerErrors, label);
@@ -786,18 +795,34 @@ async function followAudio(
 	const samples = window.samples;
 	const first = samples.findIndex((sample) => arrived(sample, before));
 	const now = samples[samples.length - 1];
-	const gap = report?.millis ?? Number.NaN;
+	// The new track is heard once the player has played its delay past selecting it.
+	const { handoff, steady } = gaps(
+		report?.silences ?? [],
+		samples[first] ? samples[first].at + samples[first].delay : 0,
+	);
+	const changed = samples[0]?.at ?? 0;
+	const describe = ({ at, duration, missing }: Silence) =>
+		`${duration.toFixed(1)}ms of silence ${(at - changed).toFixed(0)}ms into the window, ${missing.toFixed(1)}ms of it a dry ring`;
 	await window.grade(() => {
 		followed(samples, first, before, arrived, label);
 		check(!!report?.rendered, "audio gap", () => `${label}: audio output replaced, suspended or tap failed`);
 		// Both test publishers use 20 ms Opus and AAC-LC's fixed 1024 samples per packet.
 		const limit = now.audioCodec?.startsWith("mp4a") && now.audioSampleRate ? 1024000 / now.audioSampleRate : 20;
-		check(gap <= limit, "audio gap", () => `${label}: ${gap}ms of silence exceeds one frame (${limit}ms)`);
+		for (const [assertion, gap] of [
+			["audio gap", handoff],
+			["steady audio gap", steady],
+		] as const) {
+			check(
+				!gap || gap.duration <= limit,
+				assertion,
+				() => `${label}: ${gap && describe(gap)}, exceeds one frame (${limit}ms)`,
+			);
+		}
 	});
 	console.error(
 		`  ${label}: ${before.audioRendition}:${before.audioTrack} ${before.audioCodec} ${before.audioSampleRate}Hz x${before.audioChannels} ` +
 			`-> ${now.audioRendition}:${now.audioTrack} ${now.audioCodec} ${now.audioSampleRate}Hz x${now.audioChannels}, ` +
-			`longest audio gap ${gap.toFixed(2)}ms`,
+			`longest audio gap ${(handoff?.duration ?? 0).toFixed(2)}ms in the handoff, ${(steady?.duration ?? 0).toFixed(2)}ms after it`,
 	);
 }
 

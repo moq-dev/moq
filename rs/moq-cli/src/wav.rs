@@ -1,4 +1,4 @@
-//! RIFF WAVE (`.wav`): the 48 kHz PCM `import capture --audio-file` paces into the encoder and
+//! RIFF WAVE (`.wav`): the 48 kHz PCM `import raw --audio-file` paces into the encoder and
 //! `play --output-audio` writes what it plays to.
 
 use anyhow::Context;

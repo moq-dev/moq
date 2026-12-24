@@ -3573,6 +3573,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tracing",
  "workspace-hack",
 ]
 
@@ -3588,28 +3589,37 @@ dependencies = [
 
 [[package]]
 name = "kodecs-h264"
-version = "0.5.2"
+version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fc19611b132c0c25814b9cdaf9a97360323609132a05c2f8e0eadca5b1ef22c"
+checksum = "de4f39d576a997821a11f045b836c40a6d8bbbec7a8159382a20218570eb9fbc"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "kodecs-h264"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "050e2b2df0f677d4d7ad58a85f12591d7fc97341c4f7aa4bc2796092e9c0a310"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "kodecs-h265"
-version = "0.4.0"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72100f1356657dddce5b8e99850ccfc7811e73647f2c25593776e830bf2e5919"
+checksum = "218f084fce673e760795b60c0be7d492b9d6095f987b474f10f9fbef0197a691"
 dependencies = [
- "kodecs-h264",
+ "kodecs-h264 0.6.0",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "kodecs-nvenc"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6174751d712a09b4258479ea98b5d94ca72e3c34891eb6ce3832f2241e00880"
+checksum = "b069b3a1f8acfe24376f6040dca5fad82a95a96da65fb05f93ca9a8a909c3309"
 dependencies = [
  "cudarc",
  "libloading 0.9.1",
@@ -3627,9 +3637,9 @@ dependencies = [
 
 [[package]]
 name = "kodecs-rtmp"
-version = "0.4.1"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a534a9814ccb7f92df585a766c719c704f7114b7fe2ab04b535d8cf75601f157"
+checksum = "22f9184a6aec0a345541ef41ccbc09ad30948f54682a928a06834a01689cb9d7"
 dependencies = [
  "byteorder",
  "bytes",
@@ -3640,9 +3650,9 @@ dependencies = [
 
 [[package]]
 name = "kodecs-srt"
-version = "0.6.0"
+version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a764ed59995bc9d6804538b0c71ab07d78246e7d3506f8930932063ab354c945"
+checksum = "41bb43f098719cbb30e59c07b868d4b1617835314f6af5e1862c590a12261676"
 dependencies = [
  "aes",
  "aes-kw",
@@ -3666,9 +3676,9 @@ dependencies = [
 
 [[package]]
 name = "kodecs-v4l"
-version = "0.3.2"
+version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c21e4fd03a0e417ddfad7a36bb0da1db851dddea51b7bb3147b226d495012084"
+checksum = "df4c95e731cbcb0cb8f70bd03c8371a1a0ca3a48223a93f2631f198acac0403c"
 dependencies = [
  "bitflags 2.13.2",
  "libc",
@@ -3676,13 +3686,13 @@ dependencies = [
 
 [[package]]
 name = "kodecs-vaapi"
-version = "0.6.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac9659105a5a7c55f0a05d442a88dc48e9b04ddfcdd35c0d31c7e0c07b43eabe"
+checksum = "1e48fcfa0e667f7ef72d25c1b7e3083169e10b8698a8225ad1875c9651f13003"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
- "kodecs-h264",
+ "kodecs-h264 0.5.3",
  "kodecs-h265",
  "libloading 0.9.1",
  "thiserror 2.0.21",
@@ -3774,6 +3784,7 @@ dependencies = [
  "arc-swap",
  "cfg_aliases",
  "core_affinity",
+ "foldhash",
  "futures",
  "kio",
  "libc",
@@ -4214,6 +4225,7 @@ dependencies = [
  "objc2-core-media",
  "objc2-foundation 0.3.2",
  "objc2-screen-capture-kit",
+ "oxideav-aac",
  "oxideav-ac3",
  "oxideav-core",
  "pipewire",
@@ -4324,7 +4336,6 @@ version = "0.22.4"
 dependencies = [
  "anyhow",
  "axum",
- "axum-server",
  "base64 0.23.1",
  "bytes",
  "ctor",
@@ -4369,8 +4380,10 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml 1.2.3+spec-1.1.0",
+ "tower",
  "tower-http 0.7.1",
  "tracing",
+ "tracing-subscriber",
  "url",
  "usage-rs",
  "vt100",
@@ -4471,6 +4484,7 @@ dependencies = [
  "gstreamer-check",
  "hang",
  "kio",
+ "log",
  "moq-audio",
  "moq-mux",
  "moq-net",
@@ -4509,6 +4523,7 @@ dependencies = [
  "mp4-atom",
  "object_store",
  "percent-encoding",
+ "proptest",
  "rand 0.10.5",
  "reqwest",
  "rind",
@@ -4593,7 +4608,7 @@ dependencies = [
  "isolang",
  "kio",
  "klaw",
- "kodecs-h264",
+ "kodecs-h264 0.6.0",
  "kodecs-h265",
  "libc",
  "memchr",
@@ -4628,7 +4643,6 @@ version = "0.22.3"
 dependencies = [
  "arrayvec",
  "bytes",
- "crossbeam-epoch",
  "flate2",
  "futures",
  "hashbrown 0.17.2",
@@ -4696,6 +4710,7 @@ dependencies = [
  "moq-uring",
  "pem",
  "prometheus-client",
+ "proptest",
  "qmux 0.8.3",
  "rand 0.10.5",
  "rcgen",
@@ -4787,6 +4802,8 @@ dependencies = [
  "humantime",
  "humantime-serde",
  "kio",
+ "kuic-sock",
+ "libc",
  "rand 0.10.5",
  "rind-str0m",
  "serde",
@@ -4811,6 +4828,7 @@ dependencies = [
  "moq-mux",
  "moq-net",
  "moq-srt",
+ "moq-tokio",
  "rand 0.10.5",
  "swole",
  "thiserror 2.0.21",
@@ -4818,6 +4836,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tracing-test",
+ "url",
  "workspace-hack",
 ]
 
@@ -4857,11 +4876,13 @@ dependencies = [
  "humantime",
  "humantime-serde",
  "kio",
+ "kixel-net",
  "klaw",
  "kongest",
  "kuic",
  "kuic-sock",
  "libc",
+ "log",
  "mdns-sd",
  "moq-crypto",
  "moq-net",
@@ -4897,7 +4918,7 @@ dependencies = [
  "tracing-test",
  "url",
  "usage-rs",
- "web-transport-proto 0.7.0",
+ "web-transport-proto 0.7.1",
  "workspace-hack",
 ]
 
@@ -4922,6 +4943,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "tracing-test",
  "url",
  "usage-rs",
  "workspace-hack",
@@ -4964,7 +4986,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
- "web-transport-proto 0.7.0",
+ "web-transport-proto 0.7.1",
  "workspace-hack",
 ]
 
@@ -4987,7 +5009,7 @@ dependencies = [
  "jpeg-encoder",
  "kio",
  "klaw",
- "kodecs-h264",
+ "kodecs-h264 0.6.0",
  "kodecs-h265",
  "kodecs-nvenc",
  "kodecs-v4l",
@@ -6152,6 +6174,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9940e65afd456f5d960fb31337ddc19f3ab0d29683527145bde9b68d6a1cf17f"
 dependencies = [
  "ttf-parser",
+]
+
+[[package]]
+name = "oxideav-aac"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1aada053038f3d2c850df5a032f5faaa698f681e7163346d47368d116c0175d"
+dependencies = [
+ "oxideav-core",
 ]
 
 [[package]]
@@ -8316,7 +8347,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "swole"
 version = "0.2.0"
-source = "git+https://github.com/kixel-ai/swole?rev=dc67ef933194382d70d72ed3d4ba84b798dde203#dc67ef933194382d70d72ed3d4ba84b798dde203"
+source = "git+https://github.com/kixel-ai/swole?rev=0cc50d407c662049f350a50a5abe9fd65b2dbdea#0cc50d407c662049f350a50a5abe9fd65b2dbdea"
 dependencies = [
  "inventory",
  "swole-macros",
@@ -8325,7 +8356,7 @@ dependencies = [
 [[package]]
 name = "swole-macros"
 version = "0.2.0"
-source = "git+https://github.com/kixel-ai/swole?rev=dc67ef933194382d70d72ed3d4ba84b798dde203#dc67ef933194382d70d72ed3d4ba84b798dde203"
+source = "git+https://github.com/kixel-ai/swole?rev=0cc50d407c662049f350a50a5abe9fd65b2dbdea#0cc50d407c662049f350a50a5abe9fd65b2dbdea"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -8708,19 +8739,18 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokio"
-version = "1.54.2"
+version = "1.55.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
+checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
 dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot 0.12.5",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2 0.6.7",
  "tokio-macros",
- "windows-sys 0.61.2",
+ "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -9811,9 +9841,9 @@ dependencies = [
 
 [[package]]
 name = "web-transport-proto"
-version = "0.7.0"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d3f14c18ab78af2cec790710b7f2d161a002722bc8282dfac7755da97a717c5"
+checksum = "28f8b1596bbca983932bf7c89d8bf5b56e6479c85faf7242d5cdcab3494c91f0"
 dependencies = [
  "bytes",
  "http",
@@ -10589,17 +10619,16 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "indexmap 2.15.0",
+ "kodecs-h264 0.6.0",
  "libc",
  "linux-raw-sys 0.12.1",
  "log",
  "md-5 0.11.0",
  "memchr",
- "miniz_oxide 0.8.9",
  "mio",
  "nix",
  "nom 7.1.3",
  "nom 8.0.0",
- "num-bigint",
  "num-complex",
  "num-integer",
  "num-rational",
@@ -10657,7 +10686,6 @@ dependencies = [
  "toml_datetime 1.1.3+spec-1.1.0",
  "toml_parser",
  "tower",
- "tower-http 0.6.11",
  "tracing",
  "tracing-core",
  "tracing-subscriber",

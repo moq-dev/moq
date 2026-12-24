@@ -1,6 +1,7 @@
 use super::*;
 use crate::{Algorithm, Bytes, Claims, Client, Error, Peer, Transport, lease::Reason};
 use moq_net::Prefixes;
+use tracing::Instrument;
 
 fn prefixes(texts: &[&str]) -> Prefixes {
 	texts.iter().map(|text| text.parse().unwrap()).collect()
@@ -29,7 +30,10 @@ async fn refusal_fields_are_escaped_and_credentials_are_redacted() {
 	tracing::trace!(request = ?facts, "admission diagnostics");
 	let response = handle(State(Server::new(Policy::default()).unwrap()), Json(facts)).await;
 	assert_eq!(response.status(), StatusCode::FORBIDDEN);
-	assert!(logs_contain("refused"));
+	logs_assert(|lines| match lines.iter().find(|line| line.contains("refused")) {
+		Some(line) if line.contains(" INFO ") && line.contains("NoKeys") => Ok(()),
+		line => Err(format!("expected the refusal at INFO: {line:?}")),
+	});
 	assert!(!logs_contain(secret));
 	let decimal = format!("{:?}", secret.as_bytes());
 	assert!(!logs_contain(&decimal[1..decimal.len() - 1]));
@@ -205,6 +209,42 @@ async fn a_token_is_its_own_grant() {
 	assert_eq!(grant.root, None);
 }
 
+/// The relay reads the challenge as an outage, and this server's log names the wrong secret.
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn a_wrong_secret_warns_without_logging_it() {
+	let server = Server::new(Policy::default())
+		.unwrap()
+		.with_secret("the-right-secret")
+		.unwrap();
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let addr = listener.local_addr().unwrap();
+	tokio::spawn(async move { axum::serve(listener, server.router()).await }.in_current_span());
+
+	for (userinfo, presented) in [("", false), ("relay:the-wrong-secret@", true)] {
+		let client = Client::new(format!("http://{userinfo}{addr}/").parse().unwrap(), None).unwrap();
+		let err = client
+			.connect(with_token(request("/demo"), "the-token"))
+			.await
+			.unwrap_err();
+		assert!(matches!(err, crate::Error::Unavailable(_)), "{err}");
+		logs_assert(|lines| {
+			let mut warnings = lines
+				.iter()
+				.filter(|line| line.contains(" WARN ") && line.contains("listen secret mismatch"));
+			match warnings.next_back() {
+				Some(line) if line.contains(&format!("presented={presented}")) => Ok(()),
+				line => Err(format!("expected a warning with presented={presented}: {line:?}")),
+			}
+		});
+	}
+	use base64::Engine;
+	let encoded = base64::engine::general_purpose::STANDARD.encode("relay:the-wrong-secret");
+	for credential in ["the-right-secret", "the-wrong-secret", "the-token", &encoded] {
+		assert!(!logs_contain(credential), "logged {credential}");
+	}
+}
+
 #[tokio::test]
 async fn the_secret_guards_the_route() {
 	let server = Server::new(Policy {
@@ -217,7 +257,7 @@ async fn the_secret_guards_the_route() {
 	assert!(matches!(server.clone().with_secret(""), Err(crate::Error::EmptySecret)));
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let addr = listener.local_addr().unwrap();
-	tokio::spawn(async move { server.serve(listener).await });
+	tokio::spawn(async move { axum::serve(listener, server.router()).await });
 
 	let http = reqwest::Client::builder()
 		.use_preconfigured_tls(crate::crypto::tls().unwrap())
@@ -230,14 +270,19 @@ async fn the_secret_guards_the_route() {
 		("relay:hunter2%3Ax@", true),
 		(":hunter2%3Ax@", true),
 	] {
-		let status = http
+		let response = http
 			.post(format!("http://{userinfo}{addr}/"))
 			.json(&request("/demo"))
 			.send()
 			.await
-			.unwrap()
-			.status();
-		assert_eq!(status == StatusCode::UNAUTHORIZED, !admitted, "{userinfo}");
+			.unwrap();
+		assert_eq!(response.status() == StatusCode::UNAUTHORIZED, !admitted, "{userinfo}");
+		let challenge = response.headers().get(reqwest::header::WWW_AUTHENTICATE);
+		assert_eq!(
+			challenge.map(|value| value.as_bytes()),
+			(!admitted).then_some(&b"Basic"[..]),
+			"{userinfo}"
+		);
 	}
 
 	// The relay's client sends the secret from its URL's userinfo.
@@ -1467,7 +1512,7 @@ async fn serves_on_a_unix_socket() {
 		..Default::default()
 	})
 	.unwrap();
-	tokio::spawn(async move { server.serve_unix(listener).await });
+	tokio::spawn(async move { axum::serve(listener, server.router()).await });
 
 	let url = url::Url::from_file_path(&path).unwrap();
 	let url = format!("unix://{}", url.path()).parse().unwrap();

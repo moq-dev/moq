@@ -946,7 +946,9 @@ const UNAVAILABLE: [(&str, &str); 5] = [
 /// And a request follows a claim only through a neighbour whose copy of the claimant's
 /// claims holds it, where the prototype follows the route alone. While links flap, a
 /// neighbour's route can arrive before its copy of the claims, and a request through it
-/// would come back: fewer loops.
+/// would come back: fewer loops. Nor does a request ever go back to the relay it came from,
+/// where the prototype's circles while a GOAWAY spreads route by route (`transit_goaway` on
+/// `sparse`): fewer loops there leave fewer relays stale, for fewer rounds.
 #[test]
 fn the_router_gives_the_prototypes_answers() {
 	let mut out = Vec::new();
@@ -968,6 +970,8 @@ fn the_router_gives_the_prototypes_answers() {
 				"starts" => unavailable && b.sent.starts < a.sent.starts,
 				"offline" => unavailable && b.sent.offline < a.sent.offline,
 				"loops" if b.loops < a.loops => true,
+				"stale" if b.loops < a.loops => b.stale < a.stale,
+				"fed_rounds" if b.loops < a.loops => b.right < a.right,
 				"loops" => unavailable && shape.name == "three_meshes_ring" && b.loops == a.loops + 1,
 				_ => false,
 			};
@@ -1088,7 +1092,7 @@ fn a_scoped_neighbour_draining_drains_its_claims() {
 
 /// A routing neighbour gone stale drains every route through it, at the relays past it
 /// too, so a request two hops away moves to the path around it; heard again, it takes
-/// the route back, as nothing named it draining to the mesh.
+/// the route back.
 #[test]
 fn a_stale_neighbour_drains_its_routes_until_heard() {
 	// A publisher on 0; 3 reaches it through 1, or dearer through 2, and 4 through 3.

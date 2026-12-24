@@ -247,3 +247,27 @@ fn a_lost_retirement_queued_again_is_queued_once() {
 		assert_eq!(server.queued_retirements(), 5, "{paths:?}: each once");
 	}
 }
+
+/// A connection ID retires once: the endpoint hears of the retirement, not of its repeats
+#[test]
+fn a_repeated_retirement_queues_no_endpoint_event() {
+	let _guard = subscribe();
+	for paths in ROUTES {
+		let (mut pair, client_ch, server_ch) = connected(paths);
+		let now = pair.time;
+		let client = pair.client.addr;
+		let frames = retire(1).repeat(10);
+		// In one packet, then in another
+		for expected in [1, 0] {
+			let packet = pair
+				.client_conn_mut(client_ch)
+				.forge_packet(now, SpaceId::Data, &frames);
+			pair.server.receive_from(now, None, &packet, client);
+			pair.server.receive_only(now, client);
+			let server = pair.server_conn_mut(server_ch);
+			let events = std::iter::from_fn(|| server.poll_endpoint_events()).count();
+			assert_eq!(events, expected, "{paths:?}");
+			assert!(!server.is_closed(), "{paths:?}: {:?}", server.error());
+		}
+	}
+}

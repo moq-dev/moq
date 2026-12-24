@@ -41,7 +41,7 @@ fn below_except_jumps_each_skipped_subtree() {
 #[test]
 fn reshaped_reads_past_what_both_sides_read() {
 	let map = map(&["", "a", "a/live", "a/live/x", "a/live/x/y", "a/other", "a/other/z", "b"]);
-	let reshaped = |region: &str, other: &[&str]| keys(reshaped(&map, &p(region), &set(other)));
+	let reshaped = |region: &str, other: &[&str]| keys(reshaped(&map, &p(region), &set(other), None));
 	// Narrowing `a` to `a/live`: what `a` showed beside `a/live`, and `a/live` itself.
 	assert_eq!(reshaped("a", &["a/live"]), ["a", "a/live", "a/other", "a/other/z"]);
 	// Only `a/live` itself reads otherwise once asked for directly rather than within `a`.

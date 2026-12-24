@@ -13,10 +13,23 @@
 use crate::{Access, Link};
 use moq_net::{InvalidPrefix, Path, Prefix, Prefixes};
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_with::{DurationSeconds, serde_as};
+use serde_with::{DurationSeconds, MapPreventDuplicates, serde_as};
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::time::Duration;
+
+/// The most prefixes one list of a token, key scope, or grant may name, counted as listed.
+/// Rooting a list copies the root into each member, so this bounds that copying. The same
+/// limit `moq_net::Prefixes` reads and `@moq/auth`'s `wire.ts` holds.
+pub(crate) const MAX_PREFIXES: usize = 1024;
+
+/// Refuse a list of more than [`MAX_PREFIXES`].
+pub(crate) fn bounded(count: usize) -> Result<(), String> {
+	match count > MAX_PREFIXES {
+		true => Err(format!("more than {MAX_PREFIXES} prefixes")),
+		false => Ok(()),
+	}
+}
 
 /// The wire form of [`Claims`](crate::Claims).
 #[serde_with::skip_serializing_none]
@@ -304,11 +317,9 @@ impl Grants {
 			Prefix::try_from(normalized.as_str()).map_err(|err| format!("legacy prefix {prefix:?}: {err}"))
 		};
 		let prefixes = |prefixes: Option<Vec<String>>| -> Result<Access, String> {
-			let path: Prefixes = prefixes
-				.unwrap_or_default()
-				.iter()
-				.map(legacy)
-				.collect::<Result<_, _>>()?;
+			let prefixes = prefixes.unwrap_or_default();
+			bounded(prefixes.len())?;
+			let path: Prefixes = prefixes.iter().map(legacy).collect::<Result<_, _>>()?;
 			Ok(Access::new(path))
 		};
 		Ok((prefixes(self.put)?, prefixes(self.get)?))
@@ -326,6 +337,10 @@ pub(crate) struct Grant {
 	publish: alias::Publish,
 	#[serde(skip_serializing_if = "alias::Role::is_unset")]
 	subscribe: alias::Role,
+	#[serde(skip_serializing_if = "Prefixes::is_empty")]
+	dial: Prefixes,
+	#[serde(skip_serializing_if = "Prefixes::is_empty")]
+	accept: Prefixes,
 	#[serde(deserialize_with = "present")]
 	root: Option<String>,
 	#[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -338,6 +353,8 @@ pub(crate) struct Grant {
 	tier: Option<String>,
 	#[serde(deserialize_with = "present")]
 	label: Option<String>,
+	#[serde(skip_serializing_if = "Metadata::is_empty")]
+	metadata: Metadata,
 	#[serde(deserialize_with = "present")]
 	link: Option<Link>,
 	// TEMPORARY(0.22): the boolean every relay before 0.22 reads in place of `link`.
@@ -351,12 +368,15 @@ impl From<crate::Grant> for Grant {
 		Self {
 			publish: alias::Publish(grant.publish),
 			subscribe: alias::Role(grant.subscribe),
+			dial: grant.dial,
+			accept: grant.accept,
 			root: grant.root,
 			mounts: grant.mounts,
 			expires: grant.expires,
 			revalidate: grant.revalidate,
 			tier: grant.tier,
 			label: grant.label,
+			metadata: Metadata::Entries(grant.metadata),
 			link: grant.link,
 			// TEMPORARY(0.22): every link is a peer to a relay that predates `link`.
 			peer: grant.link.map(|_| true),
@@ -375,17 +395,45 @@ impl TryFrom<Grant> for crate::Grant {
 			(Some(link), Some(true)) => Some(link),
 			(Some(link), Some(false)) => return Err(format!("`link` is {link} but `peer` is false")),
 		};
+		let Metadata::Entries(metadata) = wire.metadata;
 		Ok(Self {
 			publish: wire.publish.0,
 			subscribe: wire.subscribe.0,
+			dial: wire.dial,
+			accept: wire.accept,
 			root: wire.root,
 			mounts: wire.mounts,
 			expires: wire.expires,
 			revalidate: wire.revalidate,
 			tier: wire.tier,
 			label: wire.label,
+			metadata,
 			link,
 		})
+	}
+}
+
+/// A grant's metadata, refusing a repeated key rather than keeping either value.
+///
+/// Untagged only for its error: serde's own quote the value they refuse, and this one never
+/// says more than `expecting`.
+#[serde_as]
+#[derive(Serialize, Deserialize)]
+#[serde(untagged, expecting = "metadata must be an object of text values, each key once")]
+enum Metadata {
+	Entries(#[serde_as(as = "MapPreventDuplicates<_, _>")] BTreeMap<String, String>),
+}
+
+impl Metadata {
+	fn is_empty(&self) -> bool {
+		let Self::Entries(entries) = self;
+		entries.is_empty()
+	}
+}
+
+impl Default for Metadata {
+	fn default() -> Self {
+		Self::Entries(Default::default())
 	}
 }
 
@@ -398,7 +446,7 @@ impl TryFrom<Grant> for crate::Grant {
 /// refused, and nothing else takes the alias: configs, flags, origin scopes, and AUTH_OK
 /// stay strict. `@moq/auth`'s `wire.ts` mirrors this.
 ///
-/// Deleted in two steps (`quest/m4/grant-alias-delete.md`): the first
+/// Deleted in two steps (`quest/0.23/grant-alias-delete.md`): the first
 /// version migration after 0.22 writes bare prefixes, and the one after it deletes the
 /// read, once tokens and key scopes minted with `/**` have expired or been re-minted.
 pub(crate) mod alias {
@@ -425,6 +473,8 @@ pub(crate) mod alias {
 
 	impl Serialize for Written<'_> {
 		fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+			// Nothing reads a longer list, so signing or exporting one fails instead.
+			bounded(self.0.len()).map_err(serde::ser::Error::custom)?;
 			serializer.collect_seq(self.0.iter().map(written))
 		}
 	}
@@ -456,6 +506,7 @@ pub(crate) mod alias {
 	impl<'de> Deserialize<'de> for List {
 		fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
 			let texts = Vec::<String>::deserialize(deserializer)?;
+			bounded(texts.len()).map_err(serde::de::Error::custom)?;
 			let prefixes = texts.iter().map(|text| read(text)).collect::<Result<_, _>>();
 			prefixes.map(List).map_err(serde::de::Error::custom)
 		}
@@ -608,6 +659,44 @@ pub(crate) mod alias {
 			for text in ["/foo/**", "foo//**", "foo/", "/foo"] {
 				assert!(read(text).is_err(), "{text}");
 			}
+		}
+
+		/// Every list a token, key scope, or grant names is bounded, legacy ones included, and
+		/// one too long to read is never written.
+		#[kio::test]
+		async fn bounds_the_prefixes_a_list_names() {
+			let list = |count: usize| -> Vec<String> { (0..count).map(|i| format!("a{i}")).collect() };
+			let reads = |count: usize| {
+				let list = list(count);
+				[
+					serde_json::from_value::<crate::Claims>(serde_json::json!({"publish": list})).is_ok(),
+					serde_json::from_value::<crate::Claims>(
+						serde_json::json!({"subscribe": {"path": list, "rate": 8000}}),
+					)
+					.is_ok(),
+					serde_json::from_value::<crate::Claims>(serde_json::json!({"put": list})).is_ok(),
+					serde_json::from_value::<crate::Scope>(serde_json::json!({"subscribe": list})).is_ok(),
+					serde_json::from_value::<crate::Scope>(serde_json::json!({"get": list})).is_ok(),
+					serde_json::from_value::<crate::Grant>(serde_json::json!({"publish": list})).is_ok(),
+					serde_json::from_value::<crate::Grant>(
+						serde_json::json!({"publish": {"path": [""], "exclude_hidden": list}}),
+					)
+					.is_ok(),
+					serde_json::from_value::<crate::Grant>(serde_json::json!({"dial": list})).is_ok(),
+					serde_json::from_value::<crate::Grant>(serde_json::json!({"accept": list})).is_ok(),
+				]
+			};
+			assert_eq!(reads(MAX_PREFIXES), [true; 9]);
+			assert_eq!(reads(MAX_PREFIXES + 1), [false; 9]);
+
+			let key = crate::Key::generate(crate::Algorithm::HS256, None).unwrap();
+			let sign = |count: usize| {
+				let prefixes = list(count).into_iter().map(|text| text.parse().unwrap());
+				key.sign(&crate::Claims::default().with_publish(prefixes))
+			};
+			key.verify(&sign(MAX_PREFIXES).unwrap()).unwrap();
+			let err = sign(MAX_PREFIXES + 1).unwrap_err().to_string();
+			assert!(err.contains("more than 1024 prefixes"), "{err}");
 		}
 
 		#[test]

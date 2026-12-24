@@ -51,6 +51,14 @@ impl Identity {
 	pub fn is_minted(&self) -> bool {
 		self.minted
 	}
+
+	/// An identity decoded off a wire, preserving whether a session minted it.
+	pub(crate) fn decoded(text: &str, minted: bool) -> Result<Self, InvalidIdentity> {
+		Ok(Self {
+			minted,
+			..text.parse()?
+		})
+	}
 }
 
 /// Constructors for wire protocols, which carry whether a session minted an identity.
@@ -70,10 +78,7 @@ pub mod wire {
 
 	/// An identity decoded off a wire, preserving whether a session minted it.
 	pub fn decoded(text: &str, minted: bool) -> Result<Identity, InvalidIdentity> {
-		Ok(Identity {
-			minted,
-			..text.parse()?
-		})
+		Identity::decoded(text, minted)
 	}
 }
 

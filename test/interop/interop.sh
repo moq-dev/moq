@@ -306,7 +306,7 @@ prints_grant() {
     esac
 }
 
-# The publishers whose refusal the harness can read: each logs moq-net's error.
+# The publishers whose withholding the harness can read: each logs moq-net's error.
 # The browser driver reports no session error.
 enforces_grant() {
     [[ "$COMPAT" -eq 0 && "$VERSION" == auto ]] || return 1
@@ -518,7 +518,7 @@ plan_pass() {
         for pub in "${PUB_LIST[@]}"; do
             enforces_grant "$pub" || continue
             for sub in "${SUB_LIST[@]}"; do record "not run" case=unauthorized publisher="$pub" subscriber="$sub"; done
-            record "not run" case="unauthorized publisher" publisher="$pub"
+            record "not run" case="withheld publisher" publisher="$pub"
         done
         if [[ "$AUDIO" -eq 1 && "$VERSION" == auto ]]; then
             for sub in "${SUB_LIST[@]}"; do record "not run" case="wrong tone" publisher=rust subscriber="$sub"; done
@@ -726,6 +726,9 @@ prepare_python() {
     }
     echo "building python client (workspace moq wheels)..."
     local venv="$HARNESS_RUN/py-venv" wheels="$HARNESS_RUN/py-wheels"
+    # Without a named interpreter, uv may pick a user-level one that cannot start here.
+    local python=()
+    if have python3; then python=(--python "$(command -v python3)"); fi
     # maturin stages the bindings at a fixed path under the cargo target dir, so one
     # build at a time per target. Debug like the other clients; its build backend
     # defaults to release.
@@ -734,7 +737,7 @@ prepare_python() {
             env MATURIN_PEP517_ARGS="--profile dev --locked" \
             uv build --wheel --package moq-ffi --out-dir "$wheels" &&
         uv build --wheel --package moq-rs --out-dir "$wheels" &&
-        uv venv "$venv" &&
+        uv venv ${python[@]+"${python[@]}"} "$venv" &&
         uv pip install --python "$venv/bin/python" --no-deps "$wheels"/*.whl) >"$HARNESS_RUN/py-build.log" 2>&1; then
         PY="$venv/bin/python"
     else
@@ -799,7 +802,7 @@ prepare_go() {
         return
     }
     echo "building go client (workspace moq-go via uniffi-bindgen-go)..."
-    local staged ffi_pkg wrapper_pkg src="$HARNESS_RUN/go-client"
+    local staged ffi_pkg wrapper_pkg
     if ! staged=$(bash "$WORKSPACE/sh/go/stage.sh" --output "$HARNESS_RUN/go-stage" 2>"$HARNESS_RUN/go-stage.log"); then
         mark_broken go "sh/go/stage.sh failed"
         sed 's/^/        /' "$HARNESS_RUN/go-stage.log" >&2 || true
@@ -807,20 +810,8 @@ prepare_go() {
     fi
     ffi_pkg=$(printf '%s\n' "$staged" | sed -n 1p)
     wrapper_pkg=$(printf '%s\n' "$staged" | sed -n 2p)
-    mkdir -p "$src"
-    cp "$CLIENTS/go/go.mod" "$CLIENTS/go/main.go" "$src/"
     GO_INTEROP="$HARNESS_RUN/go-interop"
-    if ! (
-        cd "$src"
-        export CGO_ENABLED=1 GOFLAGS=-mod=mod
-        local replaces=(-replace="moq.dev/moq=$wrapper_pkg" -replace="moq.dev/moq-ffi=$ffi_pkg") lib
-        for lib in "$ffi_pkg"/lib/*/; do
-            replaces+=(-replace="moq.dev/moq-ffi/lib/$(basename "$lib")=${lib%/}")
-        done
-        go mod edit "${replaces[@]}"
-        # Scratch copy is outside the git tree; stamping VCS info fails in a worktree.
-        go build -buildvcs=false -o "$GO_INTEROP" .
-    ) >"$HARNESS_RUN/go-build.log" 2>&1; then
+    if ! bash "$CLIENTS/go/build.sh" "$ffi_pkg" "$wrapper_pkg" "$HARNESS_RUN/go-client" "$GO_INTEROP" >"$HARNESS_RUN/go-build.log" 2>&1; then
         mark_broken go "go build failed"
         sed 's/^/        /' "$HARNESS_RUN/go-build.log" >&2 || true
     fi
@@ -1236,6 +1227,7 @@ run_publisher() {
     client_flags "$lang"
     case "$lang" in
         rust)
+            # The CLI's own exit status, not that of the ffmpeg `stop_publisher` ends.
             # `stop_publisher` allows 10 s to close, so a finished import closes at once
             # (CLI_LINGER). The wire-compat FETCH lanes keep the video-only Annex-B input.
             local connect
@@ -1246,11 +1238,11 @@ run_publisher() {
                 # max-age the oldest group a joining reader is served goes stale as soon as the
                 # next group lands, cutting it mid-read and failing the gap check.
                 ffmpeg_fmp4 "$(tone_source "$tone")" "$(publisher_codecs rust)" | RUST_LOG="$CLI_LOG" "$MOQ" "${connect[@]}" --connect-version "$(cell_version rust)" \
-                    --broadcast "$broadcast" import --max-age 5s ${CLI_LINGER[@]+"${CLI_LINGER[@]}"} fmp4
+                    --broadcast "$broadcast" import --max-age 5s ${CLI_LINGER[@]+"${CLI_LINGER[@]}"} fmp4 || return "${PIPESTATUS[1]}"
             else
                 # INTEROP_PUB_ANNEXB names the Annex-B source for a released CLI, which calls it `avc3`.
                 ffmpeg_h264 | RUST_LOG="$CLI_LOG" "$MOQ" "${connect[@]}" --connect-version "$(cell_version rust)" \
-                    --broadcast "$broadcast" import --max-age 1s ${CLI_LINGER[@]+"${CLI_LINGER[@]}"} "${INTEROP_PUB_ANNEXB:-h264}"
+                    --broadcast "$broadcast" import --max-age 1s ${CLI_LINGER[@]+"${CLI_LINGER[@]}"} "${INTEROP_PUB_ANNEXB:-h264}" || return "${PIPESTATUS[1]}"
             fi
             ;;
         python | go | kt | swift | cpp)
@@ -1290,7 +1282,9 @@ start_publisher() {
 # Stop a publisher the way a real one ends, so it closes its session and the idle-out check
 # below counts only real stalls. A stdin-fed client finishes once ffmpeg exits and its input
 # ends; the browser driver and the native JS client close on SIGTERM. Whatever is still
-# running after the wait is killed and fails an in-tree run.
+# running after the wait is killed and fails an in-tree run. Sets global PUB_STATUS to its exit
+# status, empty when it was killed.
+PUB_STATUS=""
 stop_publisher() {
     local pid="$1" lang="$2" deadline=$((SECONDS + 10))
     case "$lang" in
@@ -1311,8 +1305,12 @@ stop_publisher() {
             # A released publisher may not close cleanly; see IN_TREE.
             echo "  WARN  publisher '$lang' was still running 10 s after it was stopped; killing it"
         fi
+        PUB_STATUS=""
+        harness_reap "$pid"
+        return 0
     fi
-    harness_reap "$pid"
+    PUB_STATUS=0
+    harness_wait "$pid" || PUB_STATUS=$?
 }
 
 # The relay log line the next connection starts on.
@@ -2387,11 +2385,24 @@ fail_media() {
     record fail case="$1" publisher="$(media_publisher "${@:2}")" subscriber=js detail="browser client unavailable"
 }
 
-# Check that a publisher refused for <broadcast> failed loud: Unauthorized, naming the path.
+# Check that <pub>, which exited with <status>, withheld <broadcast> without losing its session and
+# named the path. The Rust CLI also has to fail with an error naming it.
 check_denied() {
-    local log="$1" broadcast="$2" plain
+    local pub="$1" log="$2" broadcast="$3" status="$4" plain
     plain=$(sed 's/\x1b\[[0-9;]*m//g' "$log" 2>/dev/null || true)
-    grep -qi 'unauthorized' <<<"$plain" && grep -q "outside our grant.*$broadcast" <<<"$plain"
+    if ! grep -q "outside our grant.*$broadcast" <<<"$plain"; then
+        echo "did not log that it withheld the broadcast"
+        return 1
+    fi
+    if grep -qi 'unauthorized' <<<"$plain"; then
+        echo "lost its session over the withheld broadcast"
+        return 1
+    fi
+    [[ "$pub" == rust ]] || return 0
+    if [[ -z "$status" || "$status" -eq 0 ]] || ! grep -q "^Error: publishing outside our grant.*$broadcast" <<<"$plain"; then
+        echo "did not exit non-zero naming the broadcast (exit status: ${status:-killed})"
+        return 1
+    fi
 }
 
 # Every publisher's media round in this pass, then the refused publishers and the browser close code.
@@ -2439,8 +2450,9 @@ run_matrix() {
         run_round rust-swapped "$broadcast" "$PUB_PID" wrong-tone "$from"
     fi
 
-    # A publisher whose token excludes its broadcast must abort its session with
-    # Unauthorized naming the path, and no subscriber may see the broadcast.
+    # A publisher whose token excludes its broadcast must withhold only that path,
+    # keep its session up, and log the path; the Rust CLI then exits non-zero. No subscriber
+    # may see the broadcast.
     for pub in "${PUB_LIST[@]}"; do
         if ! enforces_grant "$pub" || is_broken "$pub"; then continue; fi
         broadcast="interop-denied-${pub}-$$-${RANDOM}.hang"
@@ -2450,18 +2462,18 @@ run_matrix() {
         start_publisher "$pub-denied" "$pub" "$broadcast" "$(token_url --publish "$allowed")"
         run_round "$pub-denied" "$broadcast" "$PUB_PID" nothing "$from"
         log="$LOGS/pub-$pub-denied.log"
-        if ! check_denied "$log" "$broadcast"; then
-            echo "  FAIL  $pub publisher did not fail with Unauthorized naming $broadcast:"
+        if ! why=$(check_denied "$pub" "$log" "$broadcast" "$PUB_STATUS"); then
+            echo "  FAIL  $pub publisher of $broadcast $why:"
             sed 's/^/        /' "$log" 2>/dev/null || true
-            record fail case="unauthorized publisher" publisher="$pub" log="$log" detail="did not fail with Unauthorized naming the broadcast"
+            record fail case="withheld publisher" publisher="$pub" log="$log" detail="$why"
             overall=1
         elif ! why=$(check_grant "$pub" "$log" "$(grant_line "$allowed" "")"); then
             echo "  FAIL  $pub $why"
-            record fail case="unauthorized publisher" publisher="$pub" log="$log" detail="$why"
+            record fail case="withheld publisher" publisher="$pub" log="$log" detail="$why"
             overall=1
         else
-            echo "  PASS  $pub publisher refused: Unauthorized"
-            record pass case="unauthorized publisher" publisher="$pub" log="$log"
+            echo "  PASS  $pub publisher withheld $broadcast"
+            record pass case="withheld publisher" publisher="$pub" log="$log"
         fi
     done
 

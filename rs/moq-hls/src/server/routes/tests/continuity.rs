@@ -36,7 +36,7 @@ fn header_of(response: &axum::http::Response<axum::body::Body>, name: header::He
 }
 
 /// Encode a single VP8 Legacy frame at `ms` milliseconds.
-fn legacy_vp8(ms: u64, keyframe: bool) -> moq_net::frame::Frame {
+pub(super) fn legacy_vp8(ms: u64, keyframe: bool) -> moq_net::frame::Frame {
 	let frame = vp8_frame(ms * 1_000, keyframe);
 	let mut buf = bytes::BytesMut::new();
 	hang::container::Frame {
@@ -78,7 +78,7 @@ fn legacy_opus(ms: u64) -> moq_net::frame::Frame {
 }
 
 /// Write a VP8 group starting at `frames[0]` ms with optional declared `GROUP_END` (in ms).
-fn write_group(track: &mut moq_net::track::Producer, frames: &[u64], end: Option<u64>) {
+pub(super) fn write_group(track: &mut moq_net::track::Producer, frames: &[u64], end: Option<u64>) {
 	let mut group = track.append_group(legacy_vp8(frames[0], true)).unwrap();
 	for &ms in &frames[1..] {
 		group.write_frame(legacy_vp8(ms, false)).unwrap();
@@ -90,17 +90,17 @@ fn write_group(track: &mut moq_net::track::Producer, frames: &[u64], end: Option
 }
 
 /// One edge serving `/live/@{AT}/...` with direct control over the media track's groups and drops.
-struct Edge {
+pub(super) struct Edge {
 	_origin: moq_net::origin::Producer,
 	_broadcast: moq_net::origin::Route,
 	catalog: moq_mux::catalog::Producer,
-	track: moq_net::track::Producer,
-	server: Server,
-	app: axum::Router,
+	pub(super) track: moq_net::track::Producer,
+	pub(super) server: Server,
+	pub(super) app: axum::Router,
 }
 
 impl Edge {
-	fn new() -> Self {
+	pub(super) fn new() -> Self {
 		let origin = moq_tokio::origin::spawn();
 		let broadcast = origin.route("live", run()).expect("publish");
 		let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast.broadcast().clone(), hls_config()).unwrap();
@@ -125,7 +125,7 @@ impl Edge {
 		}
 	}
 
-	async fn rendition(&self) -> Arc<Rendition> {
+	pub(super) async fn rendition(&self) -> Arc<Rendition> {
 		self.server
 			.broadcaster("live")
 			.await
@@ -141,12 +141,12 @@ impl Edge {
 		String::from_utf8(body.to_vec()).unwrap()
 	}
 
-	async fn wait_playlist(&self, needle: &str) -> String {
+	pub(super) async fn wait_playlist(&self, needle: &str) -> String {
 		wait_listed(&self.app, &format!("/live/@{AT}/video/video0/media.m3u8"), needle).await;
 		self.playlist().await
 	}
 
-	fn segment_uri(tag: &str, segment: u64) -> String {
+	pub(super) fn segment_uri(tag: &str, segment: u64) -> String {
 		format!("/live/@{AT}/video/video0/seg/{tag}.{segment}.m4s")
 	}
 }
@@ -803,9 +803,9 @@ async fn sibling_tags_unify_hls_and_dash_and_named_policy_enforces_at_bind_time(
 }
 
 /// On a mixed broadcast with a 2 s video GOP and 100 ms audio groups, audio packs into 2 s
-/// segments while each 100 ms audio group maps to its own LL-HLS part.
+/// segments while its LL-HLS parts use the shared decode-step boundaries.
 #[tokio::test(start_paused = true)]
-async fn mixed_broadcast_cuts_short_audio_groups_into_individual_parts() {
+async fn mixed_broadcast_aligns_audio_parts_to_decode_step() {
 	let origin = moq_tokio::origin::spawn();
 	let broadcast = origin.route("live", run()).expect("publish");
 	let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast.broadcast().clone(), hls_config()).unwrap();
@@ -857,8 +857,8 @@ async fn mixed_broadcast_cuts_short_audio_groups_into_individual_parts() {
 	while let Some(part) = parts.next().await.unwrap() {
 		cut.push(part);
 	}
-	assert_eq!(cut.len(), 20, "each 100 ms audio group maps to one LL-HLS part");
-	assert!(cut.iter().all(|part| part.duration == Duration::from_millis(100)));
+	assert_eq!(cut.len(), 4, "audio parts close at the decode step");
+	assert!(cut.iter().all(|part| part.duration == Duration::from_millis(500)));
 	assert!(cut.iter().all(|part| part.independent));
 
 	let whole = rendition.segment(&id).await.unwrap().expect("segment 0 bytes");

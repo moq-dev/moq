@@ -17,6 +17,8 @@ use std::time::Duration;
 use kio::clock::Instant;
 use tokio::sync::watch;
 
+use crate::connection::Session;
+
 /// Fires a shutdown broadcast. Held by `Relay::run` for the OS
 /// signal path; an embedder clones one to stop the relay from its own task.
 #[derive(Clone)]
@@ -287,6 +289,12 @@ impl Observer {
 		self.rx.borrow().map(|window| window.deadline)
 	}
 
+	/// Whether this drain has started, or on a relay with a
+	/// [separate peer drain](crate::Config::cluster_shutdown), the external one.
+	pub(crate) fn is_draining(&self) -> bool {
+		self.deadline().is_some() || self.clients().deadline().is_some()
+	}
+
 	/// Count a session until the returned guard drops, so the drain waits for it to
 	/// leave and report its end. Hand the guard to [`supervise`](crate::supervise).
 	///
@@ -361,6 +369,13 @@ impl Observer {
 				_ = clients.changed() => {}
 			}
 		}
+	}
+
+	/// Resolve the first time this drain has started with no accepted session left, on
+	/// the external drain either. Never resolves for [`disabled`](Self::disabled) handles.
+	pub(crate) async fn accepted_left(mut self) {
+		self.started().await;
+		self.wait_accepted(false).await;
 	}
 
 	/// The sessions counted so far.
@@ -463,10 +478,10 @@ impl Observer {
 	/// session accepted after the deadline) the GOAWAY's zero timeout closes the
 	/// session at once with `GoawayTimeout`, likely before the GOAWAY is written.
 	pub async fn drain_session(&self, session: &moq_net::Session) {
-		self.drain(session, Counted::Now, Role::Client).await;
+		self.drain(&session.clone().into(), Counted::Now, Role::Client).await;
 	}
 
-	async fn drain(&self, session: &moq_net::Session, counted: Counted, role: Role) {
+	async fn drain(&self, session: &Session, counted: Counted, role: Role) {
 		let now = Instant::now();
 		let shutdown = self.deadline();
 		let mut deadline = shutdown.unwrap_or(now.saturating_add(self.clients().drain_timeout));
@@ -545,7 +560,7 @@ impl Observer {
 	/// [`drain_link`](Self::drain_link) does one the relay dialed: a GOAWAY, then a
 	/// close once every accepted session has left and the session carries nothing,
 	/// or an abort at the deadline.
-	async fn drain_dialed(&self, session: &moq_net::Session, deadline: Instant) {
+	async fn drain_dialed(&self, session: &Session, deadline: Instant) {
 		let now = Instant::now();
 
 		// A client never names a redirect and this runs once per session, so neither error
@@ -554,7 +569,12 @@ impl Observer {
 		if let Err(err) = session.goaway(goaway) {
 			tracing::warn!(%err, "failed to drain dialed link");
 		}
+		self.close_idle(session, deadline).await;
+	}
 
+	/// Close a link's `session` once every accepted session has left and it carries
+	/// nothing, or abort it at `deadline`.
+	async fn close_idle(&self, session: &Session, deadline: Instant) {
 		// An accepted session counted while the link is still read holds it again, so the
 		// close starts only with none open. One counted once the close has started is left
 		// to its own GOAWAY.
@@ -580,9 +600,9 @@ impl Observer {
 				// same deadline.
 				tokio::select! {
 					biased;
-					res = session.clone().close() => {
+					res = session.close() => {
 						if let Err(err) = res {
-							tracing::debug!(%err, "drained dialed link closed with an error");
+							tracing::debug!(err = err.reason(), "drained dialed link closed with an error");
 						}
 						return;
 					}
@@ -632,7 +652,7 @@ impl Serving {
 		self.role = Role::AcceptedLink;
 	}
 
-	pub(crate) async fn drain(&self, session: &moq_net::Session) {
+	pub(crate) async fn drain(&self, session: &Session) {
 		let counted = match self.count {
 			Count::Uncounted => Counted::Never,
 			Count::Open | Count::Ending(_) => Counted::Now,
@@ -645,7 +665,7 @@ impl Serving {
 	/// deadline once one started, else [`drain_timeout`](Observer::drain_timeout) from
 	/// now. Counted as draining only while a shutdown is under way, so a reconnect
 	/// timing out on its own is never a shutdown's forced close.
-	pub(crate) async fn reconnect(&self, session: &moq_net::Session) {
+	pub(crate) async fn reconnect(&self, session: &Session) {
 		let counted = match self.count {
 			Count::Uncounted => Counted::Never,
 			Count::Open | Count::Ending(_) => Counted::OnceStarted,
@@ -659,24 +679,25 @@ impl Serving {
 		self.shutdown.drain_link(link, counted).await;
 	}
 
+	/// When this drain ends, and its count as draining until the guard drops.
+	fn start_drain(&self) -> (Instant, Option<Draining>) {
+		let deadline = self
+			.shutdown
+			.deadline()
+			.unwrap_or_else(|| Instant::now().saturating_add(self.shutdown.drain_timeout));
+		let counted = matches!(self.count, Count::Open | Count::Ending(_));
+		(deadline, counted.then(|| self.shutdown.draining(deadline, self.role)))
+	}
+
 	/// Count the link once, even while a replacement is still handshaking
 	/// and the predecessor carries all the readers.
-	pub(crate) async fn drain_dialed(
-		&self,
-		live: Option<&moq_net::Session>,
-		predecessor: Option<(&moq_net::Session, Instant)>,
-	) {
+	pub(crate) async fn drain_dialed(&self, live: Option<&Session>, predecessor: Option<(&Session, Instant)>) {
 		use futures::future::OptionFuture;
 
 		if live.is_none() && predecessor.is_none() {
 			return;
 		}
-		let deadline = self
-			.shutdown
-			.deadline()
-			.unwrap_or_else(|| Instant::now().saturating_add(self.shutdown.drain_timeout));
-		let _draining =
-			matches!(self.count, Count::Open | Count::Ending(_)).then(|| self.shutdown.draining(deadline, self.role));
+		let (deadline, _draining) = self.start_drain();
 		tokio::join!(
 			OptionFuture::from(live.map(|session| self.shutdown.drain_dialed(session, deadline))),
 			OptionFuture::from(predecessor.map(|(old, until)| async move {
@@ -694,11 +715,21 @@ impl Serving {
 					}
 					_ = async {
 						kio::wait(|waiter| old.poll_idle(waiter)).await;
-						old.clone().close().await
+						old.close().await
 					} => {}
 				}
 			})),
 		);
+	}
+
+	/// Drain the link to the relay serving beside this one across a handoff, as
+	/// [`drain_dialed`](Self::drain_dialed) does a neighbour's, but with no GOAWAY: that
+	/// would rank the other relay's routes as draining here too, level with those of the
+	/// peers leaving, when this relay's readers are to move onto them.
+	#[cfg(target_os = "linux")]
+	pub(crate) async fn drain_beside(&self, session: &moq_net::Session) {
+		let (deadline, _draining) = self.start_drain();
+		self.shutdown.close_idle(&session.clone().into(), deadline).await;
 	}
 
 	/// The session closed: count it as ending until this drops. Only the first call counts.
@@ -1182,7 +1213,7 @@ mod tests {
 
 		let link = shutdown.serve_link();
 		trigger.start();
-		let draining = tokio::spawn(async move { link.drain_dialed(Some(&session), None).await });
+		let draining = tokio::spawn(async move { link.drain_dialed(Some(&session.into()), None).await });
 		kio::clock::sleep(Duration::from_secs(1)).await;
 		assert!(!draining.is_finished(), "closed the link under a reader");
 

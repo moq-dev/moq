@@ -5,6 +5,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use anyhow::Context;
 use moq_rtmp::{Client, Connect, Export, Import, Pull, Push, Request, Server};
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -68,7 +69,9 @@ impl ExportArgs {
 pub async fn listen_import(target: ImportTarget, addr: SocketAddr) -> anyhow::Result<()> {
 	let ImportTarget { origin, name, ingest } = target;
 	let name = moq_net::Path::new(&name)?;
-	let mut server = Server::bind(addr).await?;
+	let mut server = Server::bind(addr)
+		.await
+		.with_context(|| format!("failed to bind RTMP listener at {addr}"))?;
 	tracing::info!(%addr, %name, "RTMP listening (import)");
 	notify_ready();
 
@@ -118,7 +121,9 @@ pub async fn listen_export(
 	delay: Duration,
 ) -> anyhow::Result<()> {
 	let name = moq_net::Path::new(&name)?;
-	let mut server = Server::bind(addr).await?;
+	let mut server = Server::bind(addr)
+		.await
+		.with_context(|| format!("failed to bind RTMP listener at {addr}"))?;
 	tracing::info!(%addr, %name, "RTMP listening (export)");
 	notify_ready();
 

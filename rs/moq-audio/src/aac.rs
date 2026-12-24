@@ -1,7 +1,6 @@
 //! AAC constraints, the sibling of the `opus` and `pcm` modules.
 //!
-//! The decode side. There is no Rust AAC encoder, so `encode` produces AAC only
-//! through a platform backend and otherwise reads AAC that a gateway produced.
+//! The decode side: the AudioSpecificConfig and framing every AAC backend shares.
 
 use crate::Error;
 use crate::decode::Rejected;
@@ -187,7 +186,7 @@ pub(crate) fn core(description: &[u8]) -> Option<[u8; 2]> {
 	}
 }
 
-/// Whether `config` is AAC that only a platform decoder plays: HE-AAC v1 or v2
+/// Whether `config` is AAC that Media Foundation takes ahead of the software tier: HE-AAC v1 or v2
 /// signaled in the config (explicitly or backward-compatibly, which both parse
 /// as profile 5 or 29), or AAC-LC with three or more channels.
 ///
@@ -358,7 +357,7 @@ mod tests {
 	}
 
 	#[test]
-	fn only_he_aac_and_multichannel_need_a_platform_decoder() {
+	fn only_he_aac_and_multichannel_prefer_a_platform_decoder() {
 		let needs = |profile, rate, channels, asc: Option<&'static [u8]>| {
 			let mut catalog = catalog(profile, rate, channels);
 			catalog.description = asc.map(bytes::Bytes::from_static);

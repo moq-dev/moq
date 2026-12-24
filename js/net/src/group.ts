@@ -129,6 +129,10 @@ class GroupState {
 	// The source copy's access record in its track's cache, while cached. A mirror shares its
 	// source's, so its reads count as accesses.
 	charge?: Charge;
+	// The budget in milliseconds of the fill that delivered the source copy, infinite for one that
+	// asked under none, or false for the live feed's: undefined for a group no track has taken.
+	// Mirrors the Rust `Alive::filled`.
+	filled?: number | false;
 	compressed?: boolean;
 	flate?: Compression;
 	// The owning track's info, which every frame's timestamp must `rescaleIn` to: a timed track's
@@ -152,6 +156,8 @@ class GroupState {
 	progress = new Set<(total: number) => void>();
 	// The copy this mirror reads shed the frame it reads next, which a flight may still bring.
 	shed = false;
+	// Whether its reader last read stored slices, so nothing is inflated on its behalf.
+	raw = false;
 	// Tells the group this copy was mirrored from whether its reader will still read it, so a
 	// copy buffered for a reader that passed it stops keeping the group wanted.
 	reads?: (reads: boolean) => void;
@@ -528,6 +534,7 @@ export class Producer {
 				}
 				mirror.from = mirror.total.peek();
 				mirror.charge = state.charge;
+				mirror.filled = state.filled;
 				if (state.compressed) {
 					mirror.flate = state.flate;
 					mirror.open = state.open;
@@ -624,6 +631,9 @@ export class Producer {
 		hooks.chargeGroup = (group, charge) => {
 			group.#state.charge = charge;
 		};
+		hooks.markFilled = (group, filled) => {
+			group.#state.filled = filled;
+		};
 		hooks.limitGroup = (group, frames) => {
 			// A closed group takes no more frames, but one already past the cap still
 			// contradicts the end.
@@ -664,6 +674,7 @@ export class Producer {
 		dst.open = this.#state.open;
 		dst.compressed = this.#state.compressed;
 		dst.charge = this.#state.charge;
+		dst.filled = this.#state.filled;
 		// A track restamps its own mirror with when the group joined it.
 		dst.created = this.#state.created;
 		if (this.#state.index === this.#state.offset && !headShed(this.#state.frames.peek().first)) {
@@ -726,6 +737,7 @@ export class Producer {
 		dst.open = state.open;
 		dst.compressed = state.compressed;
 		dst.charge = state.charge;
+		dst.filled = state.filled;
 		dst.track = state.track;
 		dst.created = state.created;
 		dst.offset = state.index;
@@ -1029,20 +1041,23 @@ export class Producer {
 		const state = this.#state;
 		const frames = state.frames.peek();
 		if (state.cacheBytes === bytes) return;
-		state.flate?.shed(state.index);
+		// Whether a plain reader past what went still inflates its way through it.
+		let wanted = false;
 		const lost = headShed(frames.first);
 		for (const mirror of this.#mirrors?.keys() ?? []) {
 			// A mirror that has not taken the front frame can no longer read it from its start.
 			if (mirror.closed.peek() !== undefined) continue;
 			const front = Math.max(mirror.index, mirror.from);
-			if (front > state.index || (front === state.index && !lost)) continue;
-			mirror.frames.set(new Queue());
-			mirror.cacheBytes = 0;
-			mirror.flate = undefined;
+			if (front > state.index || (front === state.index && !lost)) {
+				wanted ||= !mirror.raw;
+				continue;
+			}
+			mirror.discard();
 			mirror.shed = true;
 			mirror.closed.set(evicted());
 			this.#unmirror(mirror);
 		}
+		state.flate?.shed(state.index, wanted);
 	}
 
 	/**
@@ -1631,6 +1646,7 @@ export class Consumer {
 		if (!next) return false;
 		const left = this.#state;
 		this.#created ??= left.created;
+		next.raw = left.raw;
 		this.#state = next;
 		this.#copy = group;
 		this.#aboard = flight;
@@ -1859,6 +1875,7 @@ export class Consumer {
 			group.#expiry = expiry;
 		};
 		hooks.groupExpiry = (group) => group.#expiry;
+		hooks.groupFilled = (group) => group.#state.filled;
 		hooks.groupFailed = (group) => group.#failed();
 		hooks.recoverGroup = (group, recover) => {
 			group.#recover = recover;
@@ -2082,6 +2099,7 @@ export class Consumer {
 		// The copy left behind stops teeing into the state this consumer read.
 		if (this.#state.closed.peek() === undefined) this.#state.closed.set(null);
 		this.#created ??= this.#state.created;
+		next.raw = this.#state.raw;
 		this.#state = next;
 		this.#copy = reader.#copy;
 		this.#aboard = reader.#aboard;
@@ -2133,6 +2151,7 @@ export class Consumer {
 	): ReadGroupFrame | undefined {
 		if (take === "header" && this.#headers?.length) return this.#headers.shift();
 		if (this.#aboard) this.#handOver();
+		this.#state.raw = compressed;
 		const frames = this.#bufferedFrames();
 		const front = frames.first;
 		if (!front) {

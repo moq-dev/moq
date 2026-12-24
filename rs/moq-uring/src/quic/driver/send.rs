@@ -63,7 +63,7 @@ impl Stream {
 	///
 	/// Waits until some of `buf` can be written, then writes as much as it can without waiting
 	/// again, advancing `buf` past it. Due to congestion and flow control, this may be less than
-	/// `buf.remaining()`. A [`Bytes`](bytes::Bytes) source is taken without copying.
+	/// `buf.remaining()`. A [`Bytes`](bytes::Bytes) source is taken without copying, small chunks aside.
 	///
 	/// Cancel-safe: if this does not resolve, no bytes were written.
 	pub async fn write(&mut self, buf: &mut impl Buf) -> Result<usize, Error> {

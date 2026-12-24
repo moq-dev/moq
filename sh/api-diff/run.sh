@@ -3,10 +3,11 @@
 # crates through cargo-semver-checks against crates.io, `@moq/*` packages
 # through their committed API reports against ones rendered from the source of
 # `release` (or API_DIFF_BASE), and the FFI interfaces (`moq.h` and moq-ffi's UniFFI
-# surface) as headers against the released archives. Writes
-# target/api-diff/report.md and prints it.
+# surface) as headers against the released archives. `floors` holds each package's
+# minimum Python, Rust, or JS engine to that same base (sh/api-diff/floors.py), where
+# a raised one is a break. Writes target/api-diff/report.md and prints it.
 #
-# usage: sh/api-diff/run.sh [--since-minor | [--deny] [--changed=BASE]] [rust|js|ffi]...
+# usage: sh/api-diff/run.sh [--since-minor | [--deny] [--changed=BASE]] [rust|js|ffi|floors]...
 #
 # --since-minor includes additions since the last breaking cut, including new surfaces.
 # --changed=BASE diffs only the surfaces the branch's diff since BASE can change
@@ -27,7 +28,7 @@ set -euo pipefail
 # shellcheck source-path=SCRIPTDIR source=../jq.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../jq.sh"
 
-usage="usage: sh/api-diff/run.sh [--since-minor | [--deny] [--changed=BASE]] [rust|js|ffi]..."
+usage="usage: sh/api-diff/run.sh [--since-minor | [--deny] [--changed=BASE]] [rust|js|ffi|floors]..."
 minor=
 cut=
 deny=
@@ -38,14 +39,14 @@ for arg in "$@"; do
         --since-minor) cut=1 ;;
         --deny) deny=1 ;;
         --changed=?*) changed=${arg#--changed=} ;;
-        rust | js | ffi) backends+=("$arg") ;;
+        rust | js | ffi | floors) backends+=("$arg") ;;
         *)
             echo "$usage" >&2
             exit 2
             ;;
     esac
 done
-((${#backends[@]})) || backends=(rust js ffi)
+((${#backends[@]})) || backends=(rust js ffi floors)
 
 cd "$(git rev-parse --show-toplevel)"
 root=$PWD
@@ -81,6 +82,14 @@ fi
 # Whether a scoped run covers this backend's surface `name`.
 wanted() {
     [[ -z "$changed" || -v "scoped[$1 $2]" ]]
+}
+
+# The backends that read the baseline's source need its commit.
+require_base() {
+    git rev-parse --verify --quiet "$base^{commit}" >/dev/null || {
+        echo "api-diff: $base does not exist; fetch it or set API_DIFF_BASE" >&2
+        exit 1
+    }
 }
 
 summary=$out/summary.md
@@ -136,10 +145,13 @@ compare() {
 # dependencies: cargo-semver-checks would otherwise build each crate, baseline
 # and current, in a workspace of its own and compile the dependencies again.
 #
+# Both sides resolve third-party packages to the versions in Cargo.lock wherever the release
+# allows them, so a dependency's own release never reads as a change to a crate built on it.
+#
 # A feature whose name starts with `_` is private, as cargo-semver-checks' own
 # feature heuristic has it, so a crate whose current or released version defines
-# one is documented again alone on both sides without it: in the shared builds, a
-# dependent that enables it would unify it in. A released feature `X` that the current
+# one is documented alone on both sides without it (sh/api-diff/isolated.py): in the shared
+# builds, a dependent that enables it would unify it in. A released feature `X` that the current
 # crate has made private as `_X`, and no longer defines publicly, is left off the baseline
 # too, so the hooks it gated don't read as removed.
 rust() {
@@ -151,11 +163,13 @@ rust() {
     : >"$out/rust/baseline/src/lib.rs"
     # Its own workspace, so the repository's does not claim it.
     printf '[package]\nname = "api-diff-baseline"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n[workspace]\n\n[dependencies]\n' >"$manifest"
+    # Cargo keeps a lockfile's versions where they satisfy the manifest and drops the rest.
+    cp Cargo.lock "$out/rust/baseline/Cargo.lock"
 
     # Each metadata query is captured before it is read, since a process
     # substitution's failure would not stop the run and would leave crates unchecked.
     local packages snapshot old new
-    local -A at_cut=()
+    local -A at_cut=() locked=()
     if [[ -n "$cut" ]]; then
         snapshot=$(git show "$cut:Cargo.lock" | python3 -c '
 import sys, tomllib
@@ -172,10 +186,15 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
     target=$(jq --binary -r .target_directory <<<"$workspace")
     flags="-Z unstable-options --output-format json"
     rustdoc_version=$(rustdoc -Vv)
-    script_hash=$(git hash-object sh/api-diff/run.sh)
+    script_hash=$(git hash-object sh/api-diff/run.sh sh/api-diff/isolated.py)
     cache=${XDG_CACHE_HOME:-$HOME/.cache}/moq-api-diff/rust
     mkdir -p "$cache" "$target/api-diff-baseline/cached"
     find "$cache" -maxdepth 1 -type f -mtime +30 -delete
+
+    snapshot=$(python3 sh/api-diff/locked.py)
+    while read -r name key; do
+        locked[$name]=$key
+    done <<<"$snapshot"
 
     packages=$(jq --binary -r --arg cut "$cut" '.packages[] | select(.publish != []) |
             "\(.name) \([.targets[] | select(.kind | index("lib") or index("rlib") or ($cut != "" and index("proc-macro"))) | .name][0] // "-") \([.features | keys[] | select(startswith("_"))] | tojson) \([.features | keys[] | select(startswith("_") | not)] | tojson) \(.id)"' <<<"$workspace")
@@ -245,7 +264,7 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
         i=${#crates[@]}
         if [[ -n "$version" ]]; then
             key=$(printf '%s\n' "$rustdoc_version" "$flags" "$script_hash" "$cut" "$name" "$version" \
-                "$features" "${isolated_released[$i]:-}" | git hash-object --stdin)
+                "$features" "${isolated_released[$i]:-}" "${locked[$name]}" | git hash-object --stdin)
             keys[i]=$cache/$key.json
             copy=$target/api-diff-baseline/cached/$name.json
             if cp "${keys[i]}" "$copy" 2>/dev/null; then
@@ -262,8 +281,7 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
         ids+=("$id")
     done <<<"$packages"
 
-    # The baseline resolves its own lockfile, as a consumer of those releases
-    # would. A release without a library, or with another name for it, shows here.
+    # A release without a library, or with another name for it, shows here.
     if ((hits)); then
         echo "api-diff: reusing $hits cached Rust baseline(s)" >&2
     fi
@@ -306,21 +324,25 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
     if ((${#baseline[@]})); then
         CARGO_TARGET_DIR=$target/api-diff-baseline cargo doc --manifest-path "$manifest" --no-deps "${baseline[@]}"
     fi
+    local jobs=()
     for i in "${!isolated[@]}"; do
         # Unset above when the release has no library.
         [[ -n ${crates[$i]:-} ]] || continue
-        cargo doc --locked --no-deps --features "${isolated[$i]}" -p "${ids[$i]}"
+        jobs+=("${libs[$i]//-/_}"$'\t'"$target/doc"$'\t'--locked$'\t'--no-deps$'\t'"--features=${isolated[$i]}"$'\t'-p$'\t'"${ids[$i]}")
         [[ -n "${versions[$i]}" && ! -v "baseline_json[i]" ]] || continue
         dir=$out/rust/baseline-${crates[$i]}
         mkdir -p "$dir/src"
         : >"$dir/src/lib.rs"
         printf '[package]\nname = "api-diff-baseline"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n[workspace]\n\n[dependencies]\n%s = { version = "=%s", features = %s }\n' \
             "${crates[$i]}" "${versions[$i]}" "${isolated_released[$i]}" >"$dir/Cargo.toml"
-        # Reuse the cut's resolved versions without unifying private features from dependents.
-        [[ -z "$cut" ]] || cp "$out/rust/baseline/Cargo.lock" "$dir/Cargo.lock"
-        CARGO_TARGET_DIR=$target/api-diff-baseline cargo doc --manifest-path "$dir/Cargo.toml" --no-deps \
-            -p "${crates[$i]}@${versions[$i]}"
+        # The same resolved versions, without unifying private features from dependents.
+        cp "$out/rust/baseline/Cargo.lock" "$dir/Cargo.lock"
+        lib=${released["${crates[$i]} ${versions[$i]}"]}
+        jobs+=("${lib//-/_}"$'\t'"$target/api-diff-baseline/doc"$'\t'--manifest-path$'\t'"$dir/Cargo.toml"$'\t'--no-deps$'\t'-p$'\t'"${crates[$i]}@${versions[$i]}")
     done
+    if ((${#jobs[@]})); then
+        printf '%s\n' "${jobs[@]}" | python3 sh/api-diff/isolated.py "$target/api-diff-lanes"
+    fi
     unset RUSTC_BOOTSTRAP RUSTDOCFLAGS
 
     for i in "${!crates[@]}"; do
@@ -434,10 +456,7 @@ semver_body() {
 # a change to the renderer never reads as a change to the API. `just check`
 # checks the committed reports against the code on every PR.
 js() {
-    git rev-parse --verify --quiet "$base^{commit}" >/dev/null || {
-        echo "api-diff: $base does not exist; fetch it or set API_DIFF_BASE" >&2
-        exit 1
-    }
+    require_base
     local manifest dir name file entry surface key cache staged
     # The baseline depends only on the base's source and this checkout's renderer and its
     # install, so a persistent runner keeps one per pair and renders again only when either
@@ -522,6 +541,21 @@ ffi() {
     done <"$out/ffi/surfaces.tsv"
 }
 
+# Each published package's minimum runtime or toolchain; one row when none moved.
+floors() {
+    require_base
+    # Captured first, since a process substitution's failure would not stop the run.
+    local moved surface baseline result
+    moved=$(python3 sh/api-diff/floors.py "$base")
+    if [[ -z "$moved" ]]; then
+        row "runtime floors" "$base" unchanged
+        return
+    fi
+    while IFS=$'\t' read -r surface baseline result; do
+        row "$surface" "$baseline" "$result"
+    done <<<"$moved"
+}
+
 for backend in "${backends[@]}"; do
     echo "api-diff: $backend" >&2
     "$backend"
@@ -559,6 +593,6 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
 fi
 
 if [[ -n "$deny" ]] && grep -q '| break |$' "$summary"; then
-    echo "api-diff: a published API changed; backports must keep it" >&2
+    echo "api-diff: a published API or runtime floor changed incompatibly; backports must keep it" >&2
     exit 1
 fi

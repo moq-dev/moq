@@ -233,6 +233,12 @@ impl AnnounceEncoder {
 		self.heads.remove(suffix.parts(), id);
 	}
 
+	/// How many claims the peer holds.
+	#[cfg(feature = "_fuzz")]
+	pub fn held(&self) -> usize {
+		self.live.suffixes.len()
+	}
+
 	/// The wire form of `suffix`, sized from its parts so only the winner is built.
 	fn path_ref(&self, suffix: &Path, next: u64) -> PathRef {
 		let form: Form = self.version.into();

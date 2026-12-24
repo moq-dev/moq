@@ -26,6 +26,11 @@ fn quic() -> moq_tokio::quic::Config {
 	quic
 }
 
+/// The tier a relay's links to other relays count under.
+const CLUSTER: &str = "cluster";
+/// The tier a dialing cluster peer's sessions count under, apart from the handoff link's.
+const PEER: &str = "peer";
+
 /// The QUIC backend a relay serves on.
 #[derive(Clone, Copy, Debug)]
 enum Backend {
@@ -50,6 +55,9 @@ fn config(dir: &Path, cert: &Path, key: &Path, backend: Backend) -> Config {
 	config.auth.public = vec![moq_auth::Prefix::all()];
 	config.stats.mode = Some(moq_relay::stats::Mode::Full);
 	config.stats.node = Some("test".into());
+	config.stats.interval = Some(Duration::from_millis(50).into());
+	// Apart from the clients the tests count.
+	config.cluster.tier = Some(CLUSTER.into());
 	config.handoff.socket = Some(dir.join("handoff.sock"));
 	config.quic = quic();
 	config.drain_timeout = Some(NEVER.into());
@@ -61,13 +69,18 @@ fn config(dir: &Path, cert: &Path, key: &Path, backend: Backend) -> Config {
 	config
 }
 
-/// The sessions of the relay behind `registry`.
+/// The client sessions of the relay behind `registry`.
 fn presence(registry: &Registry) -> Presence {
+	presence_in(registry, &Tier::default())
+}
+
+/// The sessions of the relay behind `registry` that count under `tier`.
+fn presence_in(registry: &Registry, tier: &Tier) -> Presence {
 	registry
 		.snapshot()
 		.sessions()
 		.into_iter()
-		.find(|(tier, _)| *tier == Tier::default())
+		.find(|(row, _)| row == tier)
 		.map_or(Presence::default(), |(_, presence)| presence)
 }
 
@@ -111,13 +124,14 @@ async fn connect(url: &str) -> moq_tokio::Connection {
 /// Under [`moq_tokio::Restart::Handoff`] a GOAWAY that drains a session before it is
 /// healthy changes nothing, and this healthy bar outlasts the test.
 async fn stays(url: &str) -> moq_tokio::Connection {
+	established(staying(), url).await
+}
+
+/// The client behind [`stays`].
+fn staying() -> moq_tokio::Client {
 	let mut config = dial();
 	config.backoff.healthy = Some(Duration::from_secs(3600).into());
-	established(
-		config.init(quic()).unwrap().with_restart(moq_tokio::Restart::Handoff),
-		url,
-	)
-	.await
+	config.init(quic()).unwrap().with_restart(moq_tokio::Restart::Handoff)
 }
 
 /// Wait for the GOAWAY a draining relay sends `connection`.
@@ -298,6 +312,211 @@ async fn the_old_relay_outlives_a_new_one_that_dies() {
 	trigger.start();
 	drop((fresh, stream));
 	next_running.await.unwrap().unwrap();
+}
+
+/// Admit every session to everything, a dial of the root as a cluster peer's.
+fn admit(relay: &mut Relay) {
+	let mut admissions = relay.admissions().expect("embedded auth");
+	tokio::spawn(async move {
+		let mut leases = Vec::new();
+		while let Some(admission) = admissions.next().await {
+			let mut grant = moq_auth::Grant::new(moq_auth::Prefix::all(), moq_auth::Prefix::all());
+			grant.root = Some(String::new());
+			if admission.request.path == "/" {
+				grant.link = Some(moq_auth::Link::Peer);
+				grant.tier = Some(PEER.into());
+			}
+			let (lease, consumer) = moq_auth::lease::Producer::new(grant);
+			admission.grant(consumer);
+			leases.push(lease);
+		}
+	});
+}
+
+/// One publisher's broadcast, and a reader of its track elsewhere.
+struct Feed {
+	name: &'static str,
+	/// Keeps the broadcast announced.
+	_route: moq_net::origin::Route,
+	track: moq_net::track::Producer,
+	reader: moq_net::track::Subscriber,
+}
+
+impl Feed {
+	/// Publish `name` on `from`, and read it on `to` once its route gets there.
+	async fn start(name: &'static str, from: &moq_net::origin::Producer, to: &moq_net::origin::Producer) -> Self {
+		let route = from.route(name, moq_net::origin::RouteOptions::default()).unwrap();
+		let track = route.broadcast().create_track("video", crate::timed()).unwrap();
+		let remote = to.consume().follow(name, None).unwrap().available().await;
+		let reader = remote.unwrap().unwrap().track("video").unwrap().subscribe(None).await;
+		let mut feed = Self {
+			name,
+			_route: route,
+			track,
+			reader: reader.unwrap(),
+		};
+		feed.reads().await;
+		feed
+	}
+
+	/// Publish a group and wait for the reader to read it whole.
+	async fn reads(&mut self) {
+		let sequence = self.track.largest().map_or(0, |largest| largest.group + 1);
+		let timestamp = moq_net::Timestamp::from_millis(sequence).unwrap();
+		let group = self
+			.track
+			.append_group(moq_net::frame::Frame::new(timestamp, b"frame".as_ref()))
+			.unwrap();
+		group.finish().unwrap();
+		loop {
+			let group = self.reader.recv_group().await;
+			let group = group.unwrap_or_else(|err| panic!("reading {} failed: {err}", self.name));
+			let mut group = group.unwrap_or_else(|| panic!("{} ended", self.name));
+			if group.start < sequence {
+				continue;
+			}
+			let frame = group.read_frame().await.unwrap().expect("a group without its frame");
+			assert_eq!(frame.timestamp, timestamp);
+			assert_eq!(frame.payload.as_ref(), b"frame");
+			assert!(group.read_frame().await.unwrap().is_none(), "a second frame");
+			return;
+		}
+	}
+}
+
+/// Read the node's stats on `origin` for as long as any relay publishes them, as a
+/// collector does, reporting each broadcast it reads a frame of.
+fn collect(
+	origin: &moq_net::origin::Producer,
+) -> (tokio::sync::mpsc::UnboundedReceiver<()>, tokio::task::JoinHandle<()>) {
+	let (report, reports) = tokio::sync::mpsc::unbounded_channel();
+	let mut node = origin.consume().follow(".stats/node/test", None).unwrap();
+	let reading = tokio::spawn(async move {
+		// `None` is a gap between two of them.
+		while let Ok(broadcast) = node.available().await {
+			let Some(broadcast) = broadcast else { continue };
+			let mut totals = moq_stats::consume::Consumer::new(broadcast).totals().unwrap();
+			if let Ok(Some(_)) = totals.next().await {
+				let _ = report.send(());
+			}
+			while let Ok(Some(_)) = totals.next().await {}
+		}
+	});
+	(reports, reading)
+}
+
+#[tokio::test]
+async fn sessions_that_stay_on_the_old_relay_keep_the_cluster() {
+	keeps_the_cluster(Backend::Tokio).await;
+}
+
+#[cfg(uring)]
+#[tokio::test]
+async fn sessions_that_stay_on_an_io_uring_relay_keep_the_cluster() {
+	if crate::runtime_uring::supported() {
+		keeps_the_cluster(Backend::Uring).await;
+	}
+}
+
+/// A publisher and a subscriber that ignore the old relay's GOAWAY stay on it, while the
+/// cluster peer that dialed it moves to the new one. Each still reaches the peer, and the
+/// peer them: the broadcasts read before the handoff and those announced after it. Only
+/// they hold the old relay's drain, which ends once they leave, whatever a collector of
+/// the node's stats still reads.
+async fn keeps_the_cluster(backend: Backend) {
+	kio::clock::host_time(); // real relays on real sockets
+	moq_tokio::crypto::install_default();
+	let dir = tempfile::tempdir().unwrap();
+	let (cert, key) = certificate(dir.path());
+	let config = || {
+		let mut config = config(dir.path(), &cert, &key, backend);
+		config.auth.public.clear();
+		config
+	};
+
+	let mut old = Relay::load(config()).await.unwrap().with_signals(false);
+	admit(&mut old);
+	let addr = old.quic_addr().unwrap();
+	let old_id = old.cluster().id();
+	let old_stats = old.cluster().stats.clone();
+	let old_drain = old.shutdown().clone();
+	let ready = old.ready();
+	let old_running = tokio::spawn(old.run());
+	ready.wait().await.unwrap();
+
+	// Another node of the cluster, which dials this one.
+	let mut config_peer = Config::default();
+	config_peer.listen.bind = Some("127.0.0.1:0".parse().unwrap());
+	config_peer.listen.tls.generate = vec!["localhost".into()];
+	config_peer.quic = quic();
+	config_peer.connect.tls.insecure = Some(true);
+	config_peer.connect.websocket.enabled = Some(false);
+	// A session counts as healthy at once, so the GOAWAY moves it however fast the test is.
+	config_peer.connect.backoff.healthy = Some(Duration::from_millis(1).into());
+	config_peer.connect.goaway.handover = Some(Duration::from_millis(200).into());
+	config_peer.cluster.connect = vec![moq_relay::cluster::Peer::new(format!("https://{addr}/"))];
+	let mut peer = Relay::load(config_peer).await.unwrap().with_signals(false);
+	admit(&mut peer);
+	let peer_origin = peer.cluster().origin.clone();
+	let peer_trigger = peer.shutdown_trigger().clone();
+	let peer_running = tokio::spawn(peer.run());
+
+	let url = format!("https://{addr}/client");
+	let published = moq_tokio::origin::spawn();
+	let publisher = established(staying().with_publisher(published.consume()), &url).await;
+	let subscribed = moq_tokio::origin::spawn();
+	let subscriber = established(staying().with_subscriber(subscribed.clone()), &url).await;
+	let mut outward = Feed::start("outward", &published, &peer_origin).await;
+	let mut inward = Feed::start("inward", &peer_origin, &subscribed).await;
+	let (mut collected, collector) = collect(&peer_origin);
+	collected
+		.recv()
+		.await
+		.expect("the collector reads the old relay's stats");
+
+	let mut new = Relay::load(config()).await.unwrap().with_signals(false);
+	admit(&mut new);
+	assert_eq!(new.quic_addr(), Some(addr));
+	// A relay never uses a route that names its own ID, so one shared across the handoff
+	// would have each relay refuse the other's.
+	assert_ne!(new.cluster().id(), old_id, "both relays route under one ID");
+	let new_trigger = new.shutdown_trigger().clone();
+	let ready = new.ready();
+	let new_running = tokio::spawn(new.run());
+	ready.wait().await.unwrap();
+	drained(&publisher).await;
+	drained(&subscriber).await;
+
+	// The peer leaves within `goaway.handover`, so nothing reaches it from the old relay
+	// but through the new one.
+	while presence_in(&old_stats, &Tier::new(moq_net::Path::from_static(PEER))).sessions_ended == 0 {
+		kio::clock::sleep(Duration::from_millis(5)).await;
+	}
+	assert_eq!(active(&old_stats), 2, "a client left the old relay");
+
+	outward.reads().await;
+	inward.reads().await;
+	let later = Feed::start("later/outward", &published, &peer_origin).await;
+	let after = Feed::start("later/inward", &peer_origin, &subscribed).await;
+	assert_eq!(active(&old_stats), 2, "a client left the old relay");
+	assert!(!old_running.is_finished(), "the old relay exited under its clients");
+
+	// The feeds first, so nothing they leave behind is what ends the drain.
+	drop((outward, inward, later, after));
+	drop((publisher, subscriber));
+	old_running.await.unwrap().unwrap();
+	assert_eq!(old_drain.drained().await.forced, 0, "the drain cut a session off");
+	collected
+		.recv()
+		.await
+		.expect("the collector reads the new relay's stats");
+
+	// Nothing reads through the peer's link to the new relay any more, so it closes at once.
+	collector.abort();
+	peer_trigger.start();
+	peer_running.await.unwrap().unwrap();
+	new_trigger.start();
+	new_running.await.unwrap().unwrap();
 }
 
 /// A stand-in that takes its relay with it when dropped, such as on a failed

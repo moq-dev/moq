@@ -335,6 +335,8 @@ pub(crate) struct Camera {
 	stride: u32,
 	framerate: Option<FrameRate>,
 	name: String,
+	/// Damaged frames already logged, out of the stream's running count.
+	damaged: u64,
 }
 
 impl Camera {
@@ -375,12 +377,22 @@ impl Camera {
 			stride,
 			framerate,
 			name,
+			damaged: 0,
 		})
 	}
 
 	/// Pull the next frame. Blocks one frame interval, or at most [`READ_TIMEOUT`];
 	/// the pump thread calls this in a loop and checks its stop flag between calls.
+	///
+	/// The stream skips frames the driver flagged as damaged, so none reach the encoder.
 	fn read(&mut self) -> Result<pump::Read, Error> {
+		// Covers the previous call, whose frame borrowed the stream.
+		let damaged = self.stream.damaged_frames();
+		if damaged > self.damaged {
+			tracing::debug!(device = %self.name, skipped = damaged - self.damaged, total = damaged, "skipped damaged V4L2 frames");
+			self.damaged = damaged;
+		}
+
 		let (buf, meta) = match self.stream.next_frame() {
 			Ok(next) => next,
 			// No frame yet. The stream stays open, so a slow camera can still start.

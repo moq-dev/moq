@@ -69,12 +69,13 @@ function shaperOf(): Shaper | null {
 	const counters = (direction: "up" | "down"): ShaperCounters | null => {
 		const match = log.match(
 			new RegExp(
-				`${direction}: (\\d+) packets, (\\d+) lost, (\\d+) overflowed, (\\d+) throttled, (\\d+) delayed, (\\d+) reordered`,
+				`${direction}: (\\d+) packets, (\\d+) lost, (\\d+) overflowed, (\\d+) throttled, (\\d+) delayed, (\\d+) reordered(?:, (\\d+) dropped at the socket)?`,
 			),
 		);
 		if (!match) return null;
-		const [packets, lost, overflowed, throttled, delayed, reordered] = match.slice(1).map(Number) as number[];
-		return { packets, lost, overflowed, throttled, delayed, reordered } as ShaperCounters;
+		const [packets, lost, overflowed, throttled, delayed, reordered] = match.slice(1, 7).map(Number) as number[];
+		const socketDropped = match[7] === undefined ? null : Number(match[7]);
+		return { packets, lost, overflowed, throttled, delayed, reordered, socketDropped } as ShaperCounters;
 	};
 	const seed = log.match(/seed (\d+)/)?.[1];
 	return {

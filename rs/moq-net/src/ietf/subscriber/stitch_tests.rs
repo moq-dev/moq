@@ -2058,34 +2058,74 @@ async fn an_unclaimed_head_is_cancelled_when_the_session_closes() {
 	);
 }
 
-/// A publisher that serves a head and then opens a whole group for the same key
-/// has contradicted its own fill. The model holds one producer per group, so the
-/// duplicate stream and unfinished head are refused without caching a cut group.
+/// A REQUEST_UPDATE after the one that asked for the fill serves its range again, so a whole
+/// group can land on a head still waiting for its tail. It continues the head past the
+/// objects it holds, and the tail, whose empty stream proves nothing, changes nothing.
 #[kio::test]
-async fn a_whole_group_for_a_headed_key_is_refused() {
-	let h = Harness::new(
-		Fill::Serving(Some(Timescale::MICRO)),
-		vec![
-			fill_stream(KEY, &[b"head-0", b"head-1"]),
-			tail_stream(KEY, 0, &[b"again-0"]),
-		],
+async fn a_whole_group_continues_the_head_it_repeats() {
+	let whole: [&[u8]; 3] = [b"object-0", b"object-1", b"object-2"];
+	for (objects, tail_first) in [(2, false), (2, true), (3, false), (3, true)] {
+		let case = format!("{objects} objects, tail polled first: {tail_first}");
+		let h = Harness::new(
+			Fill::Serving(Some(Timescale::MICRO)),
+			vec![
+				fill_stream(KEY, &whole[..2]),
+				tail_stream(KEY, 0, &whole[..objects]),
+				tail_stream(KEY, 2, &whole[2..objects]),
+			],
+		)
+		.with_largest(KEY);
+		let mut consumer = h.track.subscribe(None);
+		let mut fill = h.stream().await;
+		let mut again = h.stream().await;
+		let mut tail = h.stream().await;
+
+		h.subscriber.clone().recv_fill(&mut fill).await.expect("fill");
+		let (mut first, mut second) = (h.subscriber.clone(), h.subscriber.clone());
+		let (again, tail) = match tail_first {
+			true => {
+				let (tail, again) = futures::join!(first.recv_group(&mut tail), second.recv_group(&mut again));
+				(again, tail)
+			}
+			false => futures::join!(first.recv_group(&mut again), second.recv_group(&mut tail)),
+		};
+		assert!(
+			again.is_ok() != tail.is_ok(),
+			"{case}: one ends the group: {again:?} {tail:?}"
+		);
+
+		let (key, frames) = read_group(&mut consumer).await;
+		assert_eq!(key, KEY, "{case}");
+		let payloads: Vec<_> = frames.into_iter().map(|(_, payload)| payload).collect();
+		assert_eq!(payloads, whole[..objects], "{case}");
+	}
+}
+
+/// A stream with no objects that never claimed the group's first one says nothing about what
+/// the group holds, so without a head it opens no group: the group is still owed, and the
+/// stream that carries it whole delivers it.
+#[kio::test]
+async fn an_empty_tail_without_a_head_opens_no_group() {
+	let settled = Harness::new(
+		Fill::Done,
+		vec![tail_stream(KEY, 2, &[]), tail_stream(KEY, 0, &[b"object-0"])],
 	);
-	let mut consumer = h.track.subscribe(None);
+	let mut consumer = settled.track.subscribe(None);
+	settled.dispatch_refused().await;
+	assert_eq!(settled.track.latest_key(), None, "the empty tail opened a group");
+	let mut whole = settled.stream().await;
+	settled.subscriber.clone().recv_group(&mut whole).await.expect("whole");
+	assert_eq!(read_group(&mut consumer).await.1.len(), 1);
 
-	let mut fill = h.stream().await;
-	let mut again = h.stream().await;
-
-	h.subscriber.clone().recv_fill(&mut fill).await.expect("fill");
-	let mut head = consumer.recv_group().await.unwrap().unwrap();
-	assert!(matches!(
-		h.subscriber.clone().recv_group(&mut again).await,
-		Err(Error::Stream(crate::StreamError::NotSupported))
-	));
-
-	assert!(matches!(
-		head.read_frame().await,
-		Err(Error::Stream(crate::StreamError::Cancel))
-	));
+	// The tail waits on a fill that a later update replaces.
+	let replaced = Harness::new(Fill::Serving(Some(Timescale::MICRO)), vec![tail_stream(KEY, 2, &[])]);
+	let mut tail = replaced.stream().await;
+	let mut subscriber = replaced.subscriber.clone();
+	let (tail, ()) = futures::join!(subscriber.recv_group(&mut tail), async {
+		replaced.fill.write().ok().expect("open").cancel();
+	});
+	assert!(tail.is_err(), "{tail:?}");
+	assert_eq!(replaced.track.latest_key(), None, "the empty tail opened a group");
 }
 
 /// A fill head parked waiting for its tail is still a live group producer. Dropping the
@@ -2139,7 +2179,7 @@ async fn session_death_keeps_a_waiting_fill_heads_resume_position() {
 	));
 }
 
-/// The same contradiction as above, with the streams the other way round: the whole
+/// A repeated group with the streams the other way round: the whole
 /// group lands before the fill has written its head. The model holds one producer per
 /// live key, so the fill loses the race to create it and gives up, rather than a
 /// second producer appearing and the objects being delivered twice.

@@ -392,7 +392,7 @@ test("captures once a gesture resumes a context built before one", async () => {
 		expect(webaudio.worklets.length).toBe(0);
 		expect(capture.out.format.peek()).toBeUndefined();
 		// Blocked, so `<moq-publish>` doesn't hold its announce for audio that may never come.
-		expect(capture.blocked.peek()).toBe(true);
+		expect(capture.blocked.peek()).toBe("gesture");
 
 		// The page waits a while for the click.
 		clock.jump(Duration.millis(5_000));
@@ -400,7 +400,7 @@ test("captures once a gesture resumes a context built before one", async () => {
 		await settle();
 
 		expect(webaudio.contexts[0].state).toBe("running");
-		expect(capture.blocked.peek()).toBe(false);
+		expect(capture.blocked.peek()).toBeUndefined();
 		expect(webaudio.worklets.length).toBe(1);
 
 		const effect = new Effect();
@@ -499,7 +499,7 @@ test("drops the format while the context is interrupted", async () => {
 	await settle();
 	expect(capture.out.format.peek()).toBeUndefined();
 	// The page was activated, so the context is expected back without another gesture.
-	expect(capture.blocked.peek()).toBe(false);
+	expect(capture.blocked.peek()).toBeUndefined();
 	expect(capture.out.frames.peek()).toBeUndefined();
 	// The retired worklet is cut from the source, or it keeps posting alongside its replacement.
 	expect(webaudio.roots[0].outputs.size).toBe(0);
@@ -527,8 +527,23 @@ test("blocks when the worklet fails to load", async () => {
 	await settle();
 
 	expect(webaudio.contexts[0].state).toBe("running");
-	expect(capture.blocked.peek()).toBe(true);
+	expect(capture.blocked.peek()).toBe("failed");
 	expect(capture.out.format.peek()).toBeUndefined();
+
+	capture.close();
+	await settle();
+	error.mockRestore();
+});
+
+test("a worklet that fails before the first gesture reports the failure, which no gesture fixes", async () => {
+	using webaudio = installGatedWebAudio(() => Promise.reject(new Error("addModule failed")));
+	const error = spyOn(console, "error").mockImplementation(() => {});
+
+	const capture = new Capture({ enabled: true, source: new Signal(fakeSource()) as never });
+	await settle();
+
+	expect(webaudio.contexts[0].state).toBe("suspended");
+	expect(capture.blocked.peek()).toBe("failed");
 
 	capture.close();
 	await settle();
@@ -554,13 +569,13 @@ test("blocks when the worklet node can't be built, until its inputs change", asy
 	const capture = new Capture({ enabled: true, source: new Signal(fakeSource()) as never, channelCount: 64 });
 	while (!capture.blocked.peek()) await capture.blocked.changed();
 	expect(webaudio.contexts[0].state).toBe("running");
-	expect(capture.blocked.peek()).toBe(true);
+	expect(capture.blocked.peek()).toBe("failed");
 
 	// A new channel count rebuilds the graph, so the failure no longer stands.
 	Object.defineProperty(globalThis, "AudioWorkletNode", { configurable: true, writable: true, value: Working });
 	capture.channelCount.set(1);
 	await settle();
-	expect(capture.blocked.peek()).toBe(false);
+	expect(capture.blocked.peek()).toBeUndefined();
 	expect(webaudio.worklets.length).toBe(1);
 
 	capture.close();

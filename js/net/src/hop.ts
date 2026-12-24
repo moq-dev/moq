@@ -151,7 +151,7 @@ export interface RouteInfo {
 	/**
 	 * Whether the route ranks below every other available one, whatever its cost, yet above one
 	 * held unavailable, and still serves when nothing else does: the session it arrived on is
-	 * going away (the peer sent a GOAWAY), or its peer went unheard past twice its probe interval
+	 * going away (the peer sent a GOAWAY), or its peer went unheard past its stale deadline
 	 * (stale) until it is heard again, or a lite-07 path to its origin crosses such a session. A
 	 * ranking state, never a saturated cost; follow it with the origin's `routes(scope)`.
 	 */

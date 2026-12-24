@@ -111,7 +111,7 @@ pub struct Served {
 	pub cost: Metric,
 	/// The lowest link priority on the way.
 	pub priority: i8,
-	/// The way crosses a node that sent GOAWAY.
+	/// The way crosses a session whose far end sent GOAWAY, is being left, or is stale.
 	pub draining: bool,
 	/// Whether a route reaches it; while none does it stays shown, and serves nothing.
 	pub available: bool,
@@ -198,6 +198,25 @@ pub enum Via {
 		/// Forwarding node to route toward.
 		node: NodeName,
 	},
+}
+
+/// Where a request naming a path goes; see [`Node::poll_route`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Toward {
+	/// The claim it follows.
+	pub identity: Identity,
+	pub leg: Leg,
+}
+
+/// How a request leaves this node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Leg {
+	/// It is for this very node.
+	Here,
+	/// To the end of the session `tag` names, whose own claim it is.
+	End { tag: u64 },
+	/// Through the session `tag` names, on to `node`.
+	Onward { tag: u64, node: NodeName },
 }
 
 /// Whether a session serves a claim it was handed.
@@ -535,11 +554,35 @@ impl Node {
 		broadcast: &Broadcast,
 		waiter: &kio::Waiter,
 	) -> Poll<Option<Via>> {
+		self.poll_moved(waiter, |state| state.forward(tag, named, broadcast))
+	}
+
+	/// Where a request for `path` goes that the session `tag` names sent, or this node
+	/// itself: along the claim of the longest prefix covering it, and of those the one that
+	/// ranks best. `node` and `identity` narrow which claims those are.
+	///
+	/// `None` when nothing reaches one, even if a shorter prefix is claimed, or the way leads
+	/// back to the sender. Waits only while this node knows such a claim to be available and
+	/// no way to it yet, as when a route arrives before the claims behind it.
+	pub(crate) fn poll_route(
+		&self,
+		tag: Option<u64>,
+		path: &Path,
+		node: Option<NodeName>,
+		identity: Option<&Identity>,
+		waiter: &kio::Waiter,
+	) -> Poll<Option<Toward>> {
+		self.poll_moved(waiter, |state| state.toward(tag, path, node, identity))
+	}
+
+	/// Ask `read` again whenever what reaches a claim changed, until it answers.
+	fn poll_moved<T>(&self, waiter: &kio::Waiter, read: impl Fn(&State) -> Option<T>) -> Poll<T> {
 		loop {
 			let seen = *self.moved.read();
-			let state = self.lock();
-			if let Some(via) = state.forward(tag, named, broadcast) {
-				return Poll::Ready(via);
+			let mut state = self.lock();
+			state.catch_up();
+			if let Some(answer) = read(&state) {
+				return Poll::Ready(answer);
 			}
 			drop(state);
 			ready!(self.moved.poll(waiter, |moved| match **moved != seen {
@@ -557,14 +600,17 @@ impl Node {
 	/// After a refusal it waits for a change to its covering routes, so it may need a
 	/// fresh request once the tier clears.
 	pub fn blocks(&self, broadcast: &Broadcast) -> bool {
-		self.lock().router.blocks(broadcast)
+		let mut state = self.lock();
+		state.catch_up();
+		state.router.blocks(broadcast)
 	}
 
 	/// Whether the known tier has no available way for the session `tag` to request
 	/// `broadcast` without naming a node. Unlike [`Self::blocks`], this excludes ways
 	/// back through that session or outside its view.
 	pub fn blocks_for(&self, tag: u64, broadcast: &Broadcast) -> bool {
-		let state = self.lock();
+		let mut state = self.lock();
+		state.catch_up();
 		let Some(keys) = state.tags.get(&tag) else {
 			return state.router.blocks(broadcast);
 		};
@@ -653,29 +699,88 @@ impl Stream {
 
 	/// The next message to send the peer: what changed since it was last sent one, as it
 	/// stands now, so a peer that reads slowly is sent less rather than falling further
-	/// behind. Takes only the session's own lock, never the node's.
+	/// behind. Takes only the session's own lock, unless the peer has yet to be told more of
+	/// what it asked for, which it takes the node's to queue a bounded part of: once everything
+	/// queued was sent, or as much as that part, so changes never hold it back.
 	pub fn poll_wire(&self, waiter: &kio::Waiter) -> Poll<Msg> {
-		let ready = |outbox: &kio::Ref<'_, Outbox>| match outbox.is_empty() {
+		let ready = |outbox: &kio::Ref<'_, Outbox>| match outbox.is_empty() && !outbox.filling() {
 			true => Poll::Pending,
 			false => Poll::Ready(()),
 		};
 		loop {
 			let mut outbox = ready!(self.queue.poll(waiter, ready));
 			// Empty once it yields nothing: what was queued said nothing to the peer.
-			if let Some(msg) = outbox.pop() {
+			if !outbox.starved()
+				&& let Some(msg) = outbox.pop()
+			{
 				return Poll::Ready(msg);
 			}
+			let filling = outbox.filling();
+			drop(outbox);
+			if filling {
+				self.fill();
+			}
+		}
+	}
+
+	/// How many claims broader than a prefix the peer asks for are told it, one counted once for
+	/// each such prefix, once that is no longer `seen`. The node holds each until the peer drops
+	/// it, however slowly it reads.
+	#[cfg(feature = "_wire")]
+	pub fn poll_presented(&self, seen: usize, waiter: &kio::Waiter) -> Poll<usize> {
+		self.poll_broader(seen, waiter)
+	}
+
+	/// [`Self::poll_presented`], for a link.
+	pub(crate) fn poll_broader(&self, seen: usize, waiter: &kio::Waiter) -> Poll<usize> {
+		let changed = |outbox: &kio::Ref<'_, Outbox>| match outbox.presented == seen {
+			true => Poll::Pending,
+			false => Poll::Ready(()),
+		};
+		let outbox = ready!(self.queue.poll(waiter, changed));
+		Poll::Ready(outbox.presented)
+	}
+
+	/// Queue more of what the peer asked for and has yet to be told: about as much as the
+	/// outbox keeps as queued, so no one holds the node's lock for the rest.
+	fn fill(&self) {
+		let mut state = self.node.lock();
+		let state = &mut *state;
+		state.catch_up();
+		let mut outbox = self.queue.lock();
+		let queued = state.router.fill(self.key, outbox.chunk());
+		for queued in queued {
+			outbox.push(queued, state.flushes);
+		}
+		outbox.fill(state.router.filling(self.key));
+		drop(outbox);
+		state.charge();
+	}
+
+	/// Leave what an edit asks for to [`Self::fill`], as the peer reads it. Already left there,
+	/// it stays as due as it is, whatever the peer sends meanwhile.
+	fn filling(&self, state: &State) {
+		if state.router.filling(self.key) && !self.queue.read().filling() {
+			self.queue.lock().fill(true);
 		}
 	}
 
 	/// The next message to send the peer already queued, without waiting.
 	#[cfg(any(test, feature = "_fuzz", feature = "test-support"))]
 	pub fn try_wire(&self) -> Option<Msg> {
-		// Checked under the read lock, which wakes no waiter when nothing is queued.
-		let empty = self.queue.read().is_empty();
-		match empty {
-			true => None,
-			false => self.queue.lock().pop(),
+		loop {
+			// Checked under the read lock, which wakes no waiter when nothing is queued.
+			let (ready, filling) = {
+				let outbox = self.queue.read();
+				(!outbox.is_empty() && !outbox.starved(), outbox.filling())
+			};
+			if ready && let Some(msg) = self.queue.lock().pop() {
+				return Some(msg);
+			}
+			if !filling {
+				return None;
+			}
+			self.fill();
 		}
 	}
 
@@ -744,7 +849,8 @@ impl Stream {
 		let mut state = self.node.lock();
 		let now = self.now(&state);
 		state.router.clock(now);
-		let result = state.router.recv(self.key, msg);
+		let result = state.router.take(self.key, msg);
+		self.filling(&state);
 		state.note(Some(self.key));
 		result
 	}
@@ -753,13 +859,15 @@ impl Stream {
 	/// may be shown changes: nothing goes to the peer to ask for it, and what the old and new
 	/// prefixes both show stays told ([`relay::Router::reshape`]). The queue then holds an
 	/// `Edited` where it takes effect, behind everything queued before, what changed, and
-	/// `Synced` for each added prefix, ahead of anything a later edit queues. What it changes
+	/// `Synced` for each added prefix, ahead of anything a later edit queues; as with a
+	/// peer's own edit, a large part of it waits until the peer reads it. What it changes
 	/// reaches the other sessions at the next [`Self::flush`].
 	pub fn reshape(&self, edit: relay::Edit) -> Result<(), Error> {
 		let mut state = self.node.lock();
 		let now = self.now(&state);
 		state.router.clock(now);
-		let result = state.router.reshape(self.key, edit);
+		let result = state.router.take_reshape(self.key, edit);
+		self.filling(&state);
 		state.note(Some(self.key));
 		result
 	}
@@ -777,11 +885,29 @@ impl Stream {
 
 	/// Edit what this node asks the peer for, which never forwards for it.
 	pub fn ask(&self, edit: relay::Edit) -> Result<(), Error> {
-		let mut state = self.node.lock();
+		self.edit_asks(&mut self.node.lock(), edit)
+	}
+
+	fn edit_asks(&self, state: &mut State, edit: relay::Edit) -> Result<(), Error> {
 		state.router.ask(self.key, edit)?;
 		state.note(Some(self.key));
 		state.flush(&self.node);
 		Ok(())
+	}
+
+	/// As [`Self::ask`], unless `check` refuses what this node would then ask for, all under
+	/// one lock.
+	pub(crate) fn ask_if<E: From<Error>>(
+		&self,
+		edit: relay::Edit,
+		check: impl FnOnce(&BTreeSet<Path>) -> Result<(), E>,
+	) -> Result<(), E> {
+		let mut state = self.node.lock();
+		let mut asking = state.router.asking(self.key);
+		edit.remove.iter().for_each(|path| _ = asking.remove(path));
+		asking.extend(edit.add.iter().cloned());
+		check(&asking)?;
+		Ok(self.edit_asks(&mut state, edit)?)
 	}
 
 	/// What this node asks the peer for, once the peer answers every edit.
@@ -794,7 +920,7 @@ impl Stream {
 		self.node.lock().router.answered(self.key)
 	}
 
-	/// The peer sent GOAWAY: what it gave ranks below everything else.
+	/// The peer sent GOAWAY: what it gave over this session ranks below everything else.
 	pub fn goaway(&self) {
 		let mut state = self.node.lock();
 		let now = self.now(&state);
@@ -804,7 +930,18 @@ impl Stream {
 		state.flush(&self.node);
 	}
 
-	/// The peer turned stale, or was heard again: while stale, what it gave ranks below
+	/// This side is leaving the session: every route over it, either way, ranks below
+	/// everything else.
+	pub fn leave(&self) {
+		let mut state = self.node.lock();
+		let now = self.now(&state);
+		state.router.clock(now);
+		state.router.leave(self.key);
+		state.note(Some(self.key));
+		state.flush(&self.node);
+	}
+
+	/// The peer turned stale, or live again: while stale, what it gave ranks below
 	/// everything else.
 	pub fn stale(&self, stale: bool) {
 		let mut state = self.node.lock();
@@ -942,10 +1079,18 @@ impl State {
 		}
 	}
 
+	/// Show what messages taken in since the last flush changed, noted for the next one: until it
+	/// brings what the origin serves in line, a request for it waits.
+	fn catch_up(&mut self) {
+		if self.router.catch_up() {
+			self.note(None);
+		}
+	}
+
 	/// Take what the router changed, crediting each route it changed first here to the
 	/// session `cause`, whose input changed it.
 	fn note(&mut self, cause: Option<Key>) {
-		let changes = self.router.changes();
+		let mut changes = self.router.changes();
 		if changes.looped > 0
 			&& let Some(stats) = cause.and_then(|cause| self.stats.get(&cause))
 		{
@@ -954,7 +1099,7 @@ impl State {
 		for origin in changes.routes {
 			self.rerouted.entry(origin).or_insert(cause);
 		}
-		self.redrawn.extend(changes.broadcasts);
+		self.redrawn.append(&mut changes.broadcasts);
 	}
 
 	/// Queue what the router has to say, and bring what the origin serves in line with
@@ -966,6 +1111,7 @@ impl State {
 				queue.lock().push(queued, self.flushes);
 			}
 		}
+		self.charge();
 		let ended: BTreeSet<Broadcast> = (self.router.events().into_iter())
 			.filter(|event| event.kind == Kind::End)
 			.map(|event| (event.claim, event.id))
@@ -994,6 +1140,15 @@ impl State {
 		}
 		if moved {
 			*node.moved.lock() += 1;
+		}
+	}
+
+	/// Tell each session what it now makes the node hold ([`Stream::poll_broader`]).
+	fn charge(&mut self) {
+		for (key, presented) in self.router.presented() {
+			if let Some(queue) = self.queues.get(&key) {
+				queue.lock().presented = presented;
+			}
 		}
 	}
 
@@ -1169,43 +1324,17 @@ impl State {
 
 	/// Where a request goes ([`Node::poll_forward`]), or `None` to wait.
 	fn forward(&self, tag: u64, named: Option<NodeName>, broadcast: &Broadcast) -> Option<Option<Via>> {
-		// A routing session has a single key. Independent watches have
-		// no named routes and must never forward back over any sibling.
-		let keys = self.tags.get(&tag);
-		let from = keys.and_then(BTreeSet::first).copied();
-		let Some(origin) = named.or_else(|| self.router.pick_for(broadcast, from)) else {
+		let Some(way) = self.way(self.tags.get(&tag), named, broadcast)? else {
 			return Some(None);
 		};
-		let Some(next) = self.router.step(origin, broadcast, from) else {
-			// Shown available with no way yet: hold the request rather than answer it
-			// unroutable, which nothing this node shows would ever make its sender retry.
-			return match self.router.awaits(origin, broadcast, from) {
-				true => None,
-				false => Some(None),
-			};
-		};
-		let (Next::Via(session) | Next::Local(session)) = next;
-		let (path, identity) = broadcast;
-		// A claim of the broadcast's Identity, filed at a path covering it.
-		let claim = |above: Path| (above, identity.clone());
-		// A session not filed here yet is told nothing, so any claim may serve it.
-		let admits = |claim: &Broadcast| from.is_none_or(|from| self.router.admits(from, origin, claim));
-		if OWN.contains(&session) {
-			let admitted = (ancestors(path).rev()).any(|above| admits(&claim(above)));
-			return Some(admitted.then_some(Via::Here));
+		if OWN.contains(&way.session) {
+			return Some(Some(Via::Here));
 		}
-		if keys.is_some_and(|keys| keys.contains(&session)) {
-			return Some(None);
-		}
+		let Way {
+			origin, session, claim, ..
+		} = way;
 		// The lane of the filing the router followed, not a deeper one of the same claimant
 		// that may be unavailable.
-		let Some(filing) = self.router.filed(origin, broadcast, from) else {
-			return Some(None);
-		};
-		let claim = claim(filing);
-		if !admits(&claim) {
-			return Some(None);
-		}
 		match self.lanes.get(&claim).and_then(|slots| slots.get(&(origin, session))) {
 			Some(slot) => match slot.confirm {
 				Confirm::Serving if slot.served.available => Some(Some(Via::Route { node: origin })),
@@ -1220,6 +1349,106 @@ impl State {
 			None => Some(None),
 		}
 	}
+
+	/// Where a request for a path goes ([`Node::poll_route`]), or `None` to wait.
+	fn toward(
+		&self,
+		tag: Option<u64>,
+		path: &Path,
+		named: Option<NodeName>,
+		identity: Option<&Identity>,
+	) -> Option<Option<Toward>> {
+		let keys = tag.and_then(|tag| self.tags.get(&tag));
+		let asker = keys.and_then(BTreeSet::first).copied();
+		let ways: Vec<(Identity, Option<NodeName>)> = match identity {
+			Some(identity) => vec![(identity.clone(), named)],
+			None => (self.router.covering(path, named, asker).into_iter())
+				.map(|(identity, origin)| (identity, Some(origin)))
+				.collect(),
+		};
+		let mut waits = false;
+		let mut best = None;
+		for (identity, origin) in ways {
+			let broadcast = (path.clone(), identity);
+			let Some(way) = self.way(keys, origin, &broadcast) else {
+				waits = true;
+				continue;
+			};
+			let Some((way, order)) = way.and_then(|way| {
+				let order = self.router.order_of(way.origin, &way.claim)?;
+				Some((way, order))
+			}) else {
+				continue;
+			};
+			// Equals go to the lower Identity, so one path keeps its end.
+			if best.as_ref().is_none_or(|(best, _)| order < *best) {
+				best = Some((order, way));
+			}
+		}
+		let Some((_, way)) = best else {
+			return (!waits).then_some(None);
+		};
+		let leg = match (OWN.contains(&way.session), self.router.tag(way.session)) {
+			(true, _) => Leg::Here,
+			(false, Some(tag)) if way.onward => Leg::Onward { tag, node: way.origin },
+			(false, Some(tag)) => Leg::End { tag },
+			// Every session but the origin's own has one.
+			(false, None) => return Some(None),
+		};
+		let (_, identity) = way.claim;
+		Some(Some(Toward { identity, leg }))
+	}
+
+	/// The way a request for `broadcast` from one of `keys` takes, or `None` to wait.
+	fn way(&self, keys: Option<&BTreeSet<Key>>, named: Option<NodeName>, broadcast: &Broadcast) -> Option<Option<Way>> {
+		// A routing session has a single key. Independent watches have
+		// no named routes and must never forward back over any sibling.
+		let from = keys.and_then(BTreeSet::first).copied();
+		let Some(origin) = named.or_else(|| self.router.pick_for(broadcast, from)) else {
+			return Some(None);
+		};
+		let Some(next) = self.router.step(origin, broadcast, from) else {
+			// Shown available with no way yet: hold the request rather than answer it
+			// unroutable, which nothing this node shows would ever make its sender retry.
+			return match self.router.awaits(origin, broadcast, from) {
+				true => None,
+				false => Some(None),
+			};
+		};
+		let (Next::Via(session) | Next::Local(session)) = next;
+		if keys.is_some_and(|keys| keys.contains(&session)) {
+			return Some(None);
+		}
+		let Some(filing) = self.router.filed(origin, broadcast, from) else {
+			return Some(None);
+		};
+		let (path, identity) = broadcast;
+		// A claim of the broadcast's Identity, filed at a path covering it.
+		let claim = |above: Path| (above, identity.clone());
+		// A session not filed here yet is told nothing, so any claim may serve it.
+		let admits = |claim: &Broadcast| from.is_none_or(|from| self.router.admits(from, origin, claim));
+		let admitted = match OWN.contains(&session) {
+			true => (ancestors(path).rev()).any(|above| admits(&claim(above))),
+			false => admits(&claim(filing.clone())),
+		};
+		Some(admitted.then(|| Way {
+			origin,
+			session,
+			onward: matches!(next, Next::Via(_)),
+			claim: claim(filing),
+		}))
+	}
+}
+
+/// The way a request leaves by.
+struct Way {
+	/// The node whose claim it follows.
+	origin: NodeName,
+	session: Key,
+	/// The session leads on to `origin`, rather than to whom this node took the claim from.
+	onward: bool,
+	/// The claim, where it is filed.
+	claim: Broadcast,
 }
 
 impl Slot {

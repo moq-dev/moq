@@ -204,9 +204,13 @@ pub struct SubscribeArgs {
 	/// The format to write.
 	pub format: SubscribeFormat,
 
-	/// How far playback may drift from the live edge before skipping groups. TS also runs
-	/// this far behind the source (`--delay`).
+	/// How far playback may drift from the live edge before skipping groups, for a format without a
+	/// release delay.
 	pub max_delay: Duration,
+
+	/// How far behind the source TS, FLV and MKV run (`--delay`), or `None` to size it from the
+	/// source.
+	pub delay: Option<Duration>,
 
 	/// How long to wait for the broadcast, or with `stitch` a replacement, to come back after
 	/// it ends (TS only).
@@ -496,12 +500,12 @@ impl Unsent {
 /// ([`Unsent::send`]): tokio's own readiness would refuse a send until its reactor first saw the
 /// socket writable. It is not connected, so a receiver not listening yet, which answers with
 /// ICMP, costs no later send.
-fn rtp_socket(addr: std::net::SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+fn rtp_socket(addr: std::net::SocketAddr) -> anyhow::Result<std::net::UdpSocket> {
 	let local: std::net::SocketAddr = match addr {
 		std::net::SocketAddr::V4(_) => (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
 		std::net::SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
 	};
-	let socket = std::net::UdpSocket::bind(local)?;
+	let socket = std::net::UdpSocket::bind(local).with_context(|| format!("failed to bind RTP socket at {local}"))?;
 	socket.set_nonblocking(true)?;
 	Ok(socket)
 }
@@ -734,17 +738,16 @@ impl Subscribe {
 	async fn run_mkv(self) -> anyhow::Result<()> {
 		let mut stdout = tokio::io::stdout();
 
-		// Mkv writes EBML + an unknown-size Segment header, then per-fragment
-		// Cluster elements. Avc3/Hev1 sources are transcoded to avc1/hvc1
+		// Mkv writes EBML + an unknown-size Segment header, then each frame's block
+		// inside unknown-size Clusters. Avc3/Hev1 sources are transcoded to avc1/hvc1
 		// shape internally (synthesizing avcC/hvcC from inline parameter sets).
 		let stream = self.stream().await?;
 		let mut mkv = moq_mux::container::mkv::Export::new(self.source, stream)
-			.with_delay(
-				Delay::default()
-					.with_min(self.args.max_delay)
-					.with_max(self.args.max_delay),
-			)
 			.with_fragment_duration(self.args.fragment_duration);
+		mkv = match self.args.delay {
+			Some(delay) => mkv.with_delay(Delay::default().with_min(delay).with_max(delay)),
+			None => mkv.with_auto_delay(),
+		};
 
 		while let Some(chunk) = mkv.next().await? {
 			stdout.write_all(&chunk).await?;
@@ -801,8 +804,11 @@ impl Subscribe {
 		// selects the `mpegts` catalog extension so undecoded elementary streams
 		// (SCTE-35, teletext, KLV, ...) are re-emitted verbatim on their PIDs.
 		let catalog = self.source.catalog::<moq_mux::container::ts::Ext>(self.catalog).await?;
-		let mut ts = moq_mux::container::ts::Export::new(self.source, catalog, self.args.max_delay)
+		let mut ts = moq_mux::container::ts::Export::new(self.source, catalog, self.args.delay.unwrap_or_default())
 			.with_tracks(self.args.tracks);
+		if self.args.delay.is_none() {
+			ts = ts.with_auto_delay();
+		}
 		if let Some(mux_rate) = self.args.mux_rate {
 			ts = ts.with_mux_rate(mux_rate).context("invalid --mux-rate")?;
 		}
@@ -865,7 +871,9 @@ impl Subscribe {
 			Some(args) => Some(RtpSender::open(args).await?),
 			None => None,
 		};
-		let release = moq_mux::container::ts::Release::new(self.source, self.catalog, self.args.max_delay).await?;
+		// The multiplex runs on its own PCR, with no catalog rendition to size a delay from.
+		let delay = self.args.delay.unwrap_or(Duration::from_secs(1));
+		let release = moq_mux::container::ts::Release::new(self.source, self.catalog, delay).await?;
 		// The path's announcements carry it across the broadcast's returns and, with `--stitch`,
 		// onto a replacement, as they do the demultiplexed export.
 		let mut release = moq_mux::container::ts::Follower::new(release)?
@@ -938,11 +946,11 @@ impl Subscribe {
 		// internally (synthesizing avcC from inline parameter sets). Only H.264 video
 		// and AAC audio are supported; `fragment_duration` does not apply to FLV.
 		let stream = self.stream().await?;
-		let mut flv = moq_mux::container::flv::Export::new(self.source, stream).with_delay(
-			Delay::default()
-				.with_min(self.args.max_delay)
-				.with_max(self.args.max_delay),
-		);
+		let mut flv = moq_mux::container::flv::Export::new(self.source, stream);
+		flv = match self.args.delay {
+			Some(delay) => flv.with_delay(Delay::default().with_min(delay).with_max(delay)),
+			None => flv.with_auto_delay(),
+		};
 
 		while let Some(chunk) = flv.next().await? {
 			stdout.write_all(&chunk).await?;

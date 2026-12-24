@@ -113,7 +113,7 @@ impl Explore for Buffer {
 fn selective_ack_loss_and_reset() {
 	let mut send = SendBuffer::new();
 	for part in DATA.chunks(3) {
-		send.write(Bytes::from_static(part));
+		send.share(Bytes::from_static(part));
 	}
 	let end = DATA.len() as u64;
 	assert_eq!(send.poll_transmit(16).0, 0..end);

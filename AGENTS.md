@@ -9,6 +9,7 @@ Start with [doc/setup/repository.md](doc/setup/repository.md) to locate features
 - Reusing an identity (broadcast, track, group, or frame) must keep already-published content, immutable track metadata, and any declared final end identical (unfinished streams may append under new group or frame keys); differing content on a reused identity is a protocol violation, so use a new identity for new content. A publisher breaking this hurts only its own broadcast: spend no cycles detecting or healing it, only guarantee it never panics, costs unbounded work, or affects other broadcasts.
 - A cache exists to serve hits and avoid upstream round-trips: trust the publisher's declared `max_age` to serve held content directly, and prefer filling and reusing the cache over repeatedly asking upstream. Caching must still never break stream correctness: never invent content, skips, or track ends, never serve a partial group as whole, and resolve timeline anchors (`Time`, `Oldest`, `Live`) locally only when held state proves the boundary (inside a finished group's `GROUP_END` span, across `SUBSCRIBE_SKIP`, or from an upstream `SUBSCRIBE_START`); otherwise ask upstream and wait.
 - Never match on errors.
+- Bound everything a peer can make us hold or loop over: by credit it spent, or by a documented limit well above real use.
 - Learn of state changes (broadcast live, peer status) through MoQ: a track, announcement, or session auth verdict. Ask before polling an endpoint or adding a timer loop; add what MoQ lacks.
 - `moq-lite` and `moq-net` take priority over `moq-transport` and other IETF drafts (a low-effort compatibility layer). Ignore IETF requirements (even MUSTs) that add cost without clear behavioral benefit, and never add public API for IETF-only features.
 - Impair networks with bufferbloat (queuing until packets drop), not random loss. Anything that fans out gets a benchmark swept over both axes.
@@ -29,8 +30,8 @@ The API is the most important thing to get right: a bad shape costs a breaking c
 
 - PRs target `main` (breaking API changes allowed). `release` is what ships; touch it only to cut a release or backport a fix/benchmark (`RELEASE.md`).
 - Wire changes stay backwards compatible with *published* drafts/versions; unpublished `-wip` versions change freely. The newest and previous relay releases must interoperate side-by-side during rollouts (clearly mark temporary migration shims for deletion next bump).
-- Ask before planning or building work a large live-media platform wouldn't use (mesh networking, robotics, AI agents, P2P, TCP tunnels): that belongs in `kixel-ai/kixel.ai`.
-- Build output may live outside the checkout and get wiped; never put scratch in `target/`. `just check` and `just fix` cover only what the branch changed.
+- Ask before planning or building work a large live-media platform wouldn't use (robotics, AI agents, P2P, or app-level services): that belongs in `kixel-ai/kixel.ai`. `kixel-net` (the shared transport/routing/tunnel foundation) is explicitly in scope here.
+- `just check` and `just fix` cover only what the branch changed.
 
 # Cross-Package Sync
 

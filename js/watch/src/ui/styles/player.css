@@ -3,6 +3,11 @@
 	position: relative;
 }
 
+/* Restore the browser default the rule above overrides. "until-found" hides without `display`. */
+:host([hidden]:not([hidden="until-found" i])) {
+	display: none;
+}
+
 .player {
 	position: relative;
 	display: flex;
@@ -17,7 +22,6 @@
 
 /* The slotted <moq-watch> (canvas/video) defines the player's height. */
 .player ::slotted(moq-watch) {
-	display: block;
 	width: 100%;
 	line-height: 0;
 }

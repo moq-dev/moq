@@ -284,7 +284,7 @@ export class Renderer {
 		]);
 		if (!values) return;
 		const [_enabled, container, track, config, broadcast] = values;
-		if (resolving(effect, this.sync, broadcast, this.source.origin)) return;
+		if (resolving(effect, this.sync, broadcast, this.source.from, this.source.origin)) return;
 
 		// Honor a per-rendition `broadcast` override: subscribe on the resolved source broadcast.
 		const active = broadcast.relativeBroadcast(effect, config.broadcast);

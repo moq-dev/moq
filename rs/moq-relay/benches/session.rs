@@ -204,6 +204,17 @@ impl Backend for Relay {
 
 session::benches!(Relay);
 
+/// Viewers joining a track an audience already watches.
+#[bench(
+	args = session::audiences(),
+	setup = session::watching::<Relay>,
+	after = session::leave_watched::<Relay>,
+	items = session::Audience::joins
+)]
+fn relay_join_audience(fixture: &mut session::Running<session::Watched<Relay>>) {
+	session::join_watched(fixture);
+}
+
 fn main() {
 	swole::main();
 }

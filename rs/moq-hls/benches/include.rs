@@ -17,7 +17,8 @@ fn publish_catalog(
 	let track = broadcast
 		.create_track(hang::Catalog::DEFAULT_NAME, hang::Catalog::default_track_info())
 		.unwrap();
-	let mut producer = moq_json::snapshot::Producer::new(track, Default::default());
+	let mut producer =
+		moq_json::snapshot::Producer::new(track, moq_json::snapshot::Config::default().with_deltas(false));
 	producer.update(catalog, moq_net::Timestamp::ZERO).unwrap();
 	producer
 }

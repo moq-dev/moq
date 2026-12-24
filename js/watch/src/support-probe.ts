@@ -1,9 +1,10 @@
 import { Duration, type Instant, now, sleepUntil } from "@moq/clock";
 import { type Effect, type Getter, Signal } from "@moq/signals";
+import type { Broadcast } from "./broadcast.ts";
 import type { Origin } from "./sync.ts";
 
-/** The catalog snapshot a probe result came from: the origin it was read at, and its sequence. */
-export type Tag = { origin?: Origin; snapshot?: number };
+/** The catalog snapshot a probe result came from: its broadcast, the origin it was read at, and its sequence. */
+export type Tag = { broadcast?: Broadcast; origin?: Origin; snapshot?: number };
 
 /** How a decoder answers whether it can play a rendition, and which config fields change that answer. */
 export interface Probe<Config> {

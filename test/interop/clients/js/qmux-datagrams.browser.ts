@@ -1,5 +1,6 @@
 /** A QMux session over Chromium's native `WebSocketStream` sends every datagram on an idle socket. */
 import { expect, test } from "bun:test";
+import { hostTime } from "@moq/clock/test";
 import { createServer } from "vite";
 import { Session, selectSubprotocol } from "../../../../js/qmux/src/index.ts";
 import { BunSocketStream } from "../../../qmux/bun-socket.ts";
@@ -9,6 +10,7 @@ const PROTOCOL = "qmux-datagrams";
 const COUNT = 100;
 
 test("native WebSocketStream sends every datagram written back to back", async () => {
+	hostTime(); // a real socket server
 	let accepted = Promise.withResolvers<Session>();
 	const socket = Bun.serve<{ stream: BunSocketStream }>({
 		port: 0,

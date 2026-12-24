@@ -22,6 +22,7 @@
 //! service's entry, with a fresh CRC. A revision commits only once every section has
 //! arrived, so the last good snapshot stays in force until then or until the source
 //! stops repeating it for its table's maximum interval on the program clock ([`Clock`]).
+//! A retraction that leaves other sub-tables in place can also wait out the [`DEBOUNCE`].
 //! An SDT that does not list the service carries no SDT actual, so a revision that drops
 //! it retires the earlier one. Network-wide tables (NIT, BAT, SDT other, EIT other,
 //! TDT/TOT) pass through verbatim, as does everything when no program is selected.
@@ -111,7 +112,30 @@ fn weight(sections: &BTreeMap<u8, Bytes>) -> usize {
 /// media clock: bursts arrive in real time, and an audio-only stream never
 /// advances the media clock at all (which would wedge every revision behind the
 /// debounce forever). The first snapshot is never delayed.
+///
+/// Updates and retractions each keep their own ([`Debounce`]), so tables expiring one
+/// after another share a snapshot, and the first to expire never waits on an update
+/// just cut. A retraction that empties the snapshot is never delayed.
 const DEBOUNCE: Duration = Duration::from_secs(1);
+
+/// One kind of change awaiting a snapshot, held to one cut per [`DEBOUNCE`].
+#[derive(Default)]
+struct Debounce {
+	/// A change of this kind happened since the last cut.
+	pending: bool,
+	/// Host-clock instant of the last cut that holds this kind back; `None` until the first.
+	last: Option<Instant>,
+}
+
+impl Debounce {
+	/// Whether a pending change may be cut at `now`.
+	fn due(&self, now: Instant) -> bool {
+		self.pending
+			&& self
+				.last
+				.is_none_or(|last| now.saturating_duration_since(last) >= DEBOUNCE)
+	}
+}
 
 /// A sub-table's identity within its `(PID, table_id)` entry: what a revised
 /// generation replaces.
@@ -228,6 +252,9 @@ struct Generation {
 	expires: Duration,
 	version: Option<u8>,
 	sections: BTreeMap<u8, Bytes>,
+	/// A snapshot has a frame for it: false only for an SDT actual that does not list the
+	/// selected service.
+	carried: bool,
 }
 
 /// A generation still being assembled, section by section.
@@ -280,6 +307,8 @@ struct Entry {
 	/// The selected service an SDT actual snapshot is reduced to.
 	service: Option<u16>,
 	active: BTreeMap<Identity, Generation>,
+	/// How many of `active` are [`carried`](Generation::carried).
+	carried: usize,
 	/// The generation each sub-table is assembling: one at a time, since only the newest
 	/// version can become current. Tree nodes follow live generations instead of retaining a
 	/// hash table's peak bucket allocation.
@@ -292,15 +321,15 @@ struct Entry {
 	/// Refused for outgrowing [`BUDGET`]: it holds nothing and takes no more sections. Its
 	/// last snapshot is the empty one that retracts it.
 	refused: bool,
-	/// A commit changed `active` since the last cut.
-	dirty: bool,
+	/// Commits that changed `active`, held back by every cut.
+	updates: Debounce,
+	/// Generations retired from `active`, held back only by the cuts that retracted some.
+	retractions: Debounce,
 	/// The newest snapshot group carries at least one sub-table.
 	populated: bool,
 	/// The entry appears in the catalog's `mpegts.si` map: exactly while it is
 	/// `populated`, so a subscriber never finds an empty track.
 	advertised: bool,
-	/// Host-clock instant of the last cut ([`DEBOUNCE`]); `None` until the first.
-	last_cut: Option<Instant>,
 }
 
 impl Entry {
@@ -310,20 +339,21 @@ impl Entry {
 			interval,
 			service,
 			active: BTreeMap::new(),
+			carried: 0,
 			pending: BTreeMap::new(),
 			expiry: BTreeSet::new(),
 			retained: 0,
 			refused: false,
-			dirty: false,
+			updates: Debounce::default(),
+			retractions: Debounce::default(),
 			populated: false,
 			advertised: false,
-			last_cut: None,
 		}
 	}
 
 	/// Fold one completed, current section into the store, committing its
-	/// generation when it completes. Returns nothing; a commit marks the entry
-	/// dirty and [`Capture::flush`] cuts the group.
+	/// generation when it completes. Returns nothing; a commit leaves an update
+	/// pending and [`Capture::flush`] cuts the group.
 	fn section(&mut self, section: Bytes, now: Duration) {
 		self.expire(now);
 		let id = identity(&section);
@@ -349,11 +379,13 @@ impl Entry {
 				expires,
 				version: None,
 				sections,
+				carried: true,
 			};
-			if let Some(old) = self.active.insert(id, generation) {
-				self.retained -= weight(&old.sections);
+			match self.active.insert(id, generation) {
+				Some(old) => self.retained -= weight(&old.sections),
+				None => self.carried += 1,
 			}
-			self.dirty = true;
+			self.updates.pending = true;
 			return;
 		};
 
@@ -456,29 +488,50 @@ impl Entry {
 			expires,
 			version,
 			last,
-			mut sections,
+			sections,
 		} = pending;
 		if let Some(current) = self.active.get(&id) {
 			self.expiry.remove(&(current.expires, id, Slot::Active));
-			if matches!(complete, Complete::Wrapped) && current.version == Some(version) {
-				for (number, section) in current.sections.range(..=last) {
-					sections.entry(*number).or_insert_with(|| section.clone());
-				}
-			}
+			self.retained -= weight(&current.sections);
 		}
 		self.expiry.insert((expires, id, Slot::Active));
-		let changed = self.active.get(&id).is_none_or(|current| current.sections != sections);
-		self.retained += weight(&sections);
-		let generation = Generation {
-			expires,
-			version: Some(version),
-			sections,
+		let changed = match self.active.get_mut(&id) {
+			// Merged in place, so a straggler copies and compares only its own bytes. The walks
+			// over the sections held read their numbers and lengths. A wrap only commits with no
+			// service selected, so the generation stays carried whatever its sections.
+			Some(current) if matches!(complete, Complete::Wrapped) && current.version == Some(version) => {
+				let held = current.sections.len();
+				current.sections.retain(|number, _| *number <= last);
+				let mut changed = current.sections.len() != held;
+				for (number, section) in sections {
+					changed |= current.sections.get(&number) != Some(&section);
+					current.sections.insert(number, section);
+				}
+				current.expires = expires;
+				self.retained += weight(&current.sections);
+				changed
+			}
+			current => {
+				let changed = current.is_none_or(|current| current.sections != sections);
+				self.retained += weight(&sections);
+				let carried = self
+					.service
+					.is_none_or(|service| sdt_service(sections.values(), service).is_some());
+				let generation = Generation {
+					expires,
+					version: Some(version),
+					sections,
+					carried,
+				};
+				self.carried += usize::from(carried);
+				if self.active.insert(id, generation).is_some_and(|old| old.carried) {
+					self.carried -= 1;
+				}
+				changed
+			}
 		};
-		if let Some(old) = self.active.insert(id, generation) {
-			self.retained -= weight(&old.sections);
-		}
 		if changed {
-			self.dirty = true;
+			self.updates.pending = true;
 		}
 	}
 
@@ -498,11 +551,12 @@ impl Entry {
 				Slot::Active => {
 					if let Some(active) = self.active.remove(&id) {
 						self.retained -= weight(&active.sections);
+						// Retiring what no snapshot carries changes none.
+						if active.carried {
+							self.carried -= 1;
+							self.retractions.pending = true;
+						}
 					}
-					self.dirty = true;
-					// Retraction is due on the program clock even during fast replay;
-					// the host-clock debounce may only delay ordinary updates.
-					self.last_cut = None;
 				}
 			}
 		}
@@ -512,12 +566,20 @@ impl Entry {
 	/// snapshot at the next flush, without waiting out the debounce.
 	fn refuse(&mut self) {
 		self.active.clear();
+		self.carried = 0;
 		self.pending.clear();
 		self.expiry.clear();
 		self.retained = 0;
 		self.refused = true;
-		self.dirty = true;
-		self.last_cut = None;
+		self.retractions.pending = true;
+	}
+
+	/// Whether a snapshot is due at `now`: a change is past its debounce, or a retraction left
+	/// nothing for the published snapshot to carry.
+	fn due(&self, now: Instant) -> bool {
+		self.updates.due(now)
+			|| self.retractions.due(now)
+			|| (self.retractions.pending && self.populated && self.carried == 0)
 	}
 
 	/// Cut a snapshot group: the complete active set, one frame per sub-table, an
@@ -540,7 +602,9 @@ impl Entry {
 				None => Some(generation.sections.values().flatten().copied().collect()),
 			})
 			.collect();
-		self.dirty = false;
+		debug_assert_eq!(frames.len(), self.carried, "one frame per carried generation");
+		let retracted = std::mem::take(&mut self.retractions.pending);
+		self.updates.pending = false;
 		self.populated = !frames.is_empty();
 		let track = match &mut self.track {
 			Some(track) => track,
@@ -566,7 +630,10 @@ impl Entry {
 			group.write_frame(Frame::new(pts, payload))?;
 		}
 		group.finish()?;
-		self.last_cut = Some(now);
+		self.updates.last = Some(now);
+		if retracted {
+			self.retractions.last = Some(now);
+		}
 		Ok(())
 	}
 }
@@ -585,7 +652,7 @@ impl Entry {
 /// that withholds its clock to hold SI is held to [`BUDGET`] instead.
 ///
 /// The rate pools every valid interval since the last clock break or PCR PID change, rather
-/// than reading the catalog's `mux_rate`, which a variable-rate source leaves unset. A break
+/// than reading the catalog's `mux_rate`, which a variable-rate source has none of. A break
 /// can join another multiplex (a splice, a restarted encoder), so the new clock measures its
 /// own rate once the interval across the break is charged at the old one.
 #[derive(Default)]
@@ -822,7 +889,7 @@ impl<E: crate::catalog::hang::CatalogExt> Capture<E> {
 		Some(pid)
 	}
 
-	/// Cut snapshot groups for the dirty entries, then advertise each entry whose
+	/// Cut snapshot groups for the entries due one, then advertise each entry whose
 	/// snapshot now carries something and retract each whose snapshot went empty
 	/// (one catalog lock for the whole batch).
 	///
@@ -837,16 +904,9 @@ impl<E: crate::catalog::hang::CatalogExt> Capture<E> {
 			let before = entry.retained;
 			entry.expire(self.now);
 			self.retained = self.retained - before + entry.retained;
-			if !entry.dirty {
-				continue;
+			if entry.due(now) || (force && (entry.updates.pending || entry.retractions.pending)) {
+				entry.cut(&self.broadcast, max_age, *key, pts, now)?;
 			}
-			if !force
-				&& let Some(last) = entry.last_cut
-				&& now.saturating_duration_since(last) < DEBOUNCE
-			{
-				continue;
-			}
-			entry.cut(&self.broadcast, max_age, *key, pts, now)?;
 		}
 
 		if self.entries.values().any(|e| e.advertised != e.populated) {
@@ -1174,6 +1234,34 @@ mod tests {
 				.values()
 				.all(|e| e.pending.is_empty() && e.expiry.is_empty())
 		);
+	}
+
+	/// A straggler merges into its generation at its own cost, whatever the generation holds.
+	#[kio::test]
+	async fn a_wrap_merges_at_the_cost_of_what_arrived() {
+		let merge = |last: u8| {
+			let (mut capture, _) = capture();
+			let input = Input::new(&mut capture);
+			// The first four bytes are the EIT's scope.
+			let section =
+				|number, fill| -> Bytes { psi::section(0x50, 1, 0, number, last, &[0, 0, 0, 0, fill]).into() };
+			for number in 0..=last {
+				input.section(&mut capture, 0x12, section(number, 0));
+			}
+			let straggler = section(1, 1);
+			let (_, usage) = crate::allocation::measure(|| {
+				for _ in 0..2 {
+					input.section(&mut capture, 0x12, straggler.clone());
+				}
+			});
+			let entry = &capture.entries[&(0x12, 0x50)];
+			let active = &entry.active.values().next().unwrap().sections;
+			let expected: BTreeMap<_, _> = (0..=last).map(|n| (n, section(n, u8::from(n == 1)))).collect();
+			assert_eq!(*active, expected);
+			assert_eq!(entry.retained, weight(active));
+			usage.allocated
+		};
+		assert_eq!(merge(255), merge(1));
 	}
 
 	/// A sub-table assembles one generation at a time: a section of another version starts it

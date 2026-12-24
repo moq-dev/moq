@@ -10,16 +10,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - A `--listen` publisher's encoders follow the lowest send estimate among the sessions it publishes to, so they back off for a congested subscriber instead of encoding at a fixed rate.
-- `moq import capture --video-file <Y4M> --audio-file <WAV>` paces raw files into the encoders in real time, with `--rendition`, `--bitrate`, and bandwidth adaptation as for devices, finishing at the end of the files (`--linger` allowed) or starting over with `--loop`. `moq play --output-video <Y4M> --output-audio <WAV>` plays into files instead of a window and speaker, and `--metrics` then writes a line per presented picture and a manifest of the transport, codecs, and decoders that played. Both need no device and are in every default build.
+- `moq import raw --video-file <Y4M> --audio-file <WAV>` paces raw files into the encoders in real time, with `--rendition`, `--bitrate`, `--demand`, and bandwidth adaptation as for devices, finishing at the end of the files (`--linger` allowed) or starting over with `--loop` (video encoding requires an available hardware encoder or a build with `openh264` or `kodecs-h264-encode`). `moq play --output-video <Y4M> --output-audio <WAV>` plays into files instead of a window and speaker, and `--metrics` then writes a line per presented picture and a manifest of the transport, codecs, and decoders that played. Both need no device and are in every default build.
 - `moq transcode --rung` accepts released `size:bitrate` rungs and explicit comma-separated `key=value` pairs for codec and frame-rate extensions, such as `--rung size=1080,bitrate=8000000,codec=h264` or `--rung size=720,bitrate=2500000,fps=30`.
 - `moq auth sessions` and `moq auth revalidate` take `--identity`, the peer an embedder's transport verified.
 - Bare `--display` (Wayland) and bare `--window` keep the system portal's restore token in `$XDG_STATE_HOME/moq/portal/`, so a source picked in an earlier run reopens without the picker on a compositor that keeps grants.
+- `--app-audio` works on macOS, by the bundle identifier `moq devices` lists.
 - `--system-audio` and `--app-audio` work on Linux with the `pipewire` feature, and `moq devices` lists the applications `--app-audio` can capture there.
 - `moq import mp4` publishes a regular MP4 from stdin, with its `moov` before or after its media, as `import fmp4` does a fragmented one.
 
+### Changed
+
+- The HLS recorder rewrites its master playlist only when a rendition it lists changes, not after every segment.
+
 ### Fixed
 
+- `moq export archive` percent-encodes uppercase letters and a trailing dot or space in recording folder names, so every broadcast path has a folder of its own on any store, and logs each recording's replay URL. A path with either starts a new folder after upgrading; older recordings replay from their old one.
 - `moq auth sessions` and `moq auth revalidate` keep a filter already in `--internal-url` alongside their flags, instead of dropping it.
+- `moq play` to files exits with an error, keeping what it decoded, when a track fails before its end, instead of reporting success.
+- `moq play` no longer drops the rest of a video group after a stall when no later keyframe has arrived: it catches up through the group, so the end of a clip is shown.
 
 ## [0.22.4](https://github.com/moq-dev/moq/compare/moq-cli-v0.22.3...moq-cli-v0.22.4) - 2026-12-13
 

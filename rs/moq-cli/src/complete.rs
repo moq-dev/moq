@@ -348,7 +348,7 @@ fn microphones(_ctx: CompleteCtx<'_>) -> CompletionFuture<'static> {
 	})
 }
 
-/// Complete `--app-audio` from the applications that have opened an audio output.
+/// Complete `--app-audio` from the applications whose audio can be captured.
 #[cfg(feature = "capture")]
 fn audio_apps(_ctx: CompleteCtx<'_>) -> CompletionFuture<'static> {
 	Box::pin(async move {

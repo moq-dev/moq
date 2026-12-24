@@ -61,6 +61,7 @@ class Scan:
     def __init__(self):
         self.pcr = []  # (packet_index, ticks, arrival_or_None, pid)
         self.packets = 0
+        self.first_null = None  # packet index of the first null packet
         self.bad_sync = 0
         self.transport_error = 0
         self.cc_errors = []
@@ -124,6 +125,9 @@ class Scan:
             # The flag rode a packet with no PCR in it, so the new base arrives with the
             # next PCR on this PID rather than with this packet.
             self._new_base.add(pid)
+
+        if pid == 0x1FFF and self.first_null is None:
+            self.first_null = index
 
         prev = self._cc.get(pid)
         self._cc[pid] = cc
@@ -507,10 +511,16 @@ def check_position(scan, args):
     A consumer holding only the byte stream cannot recover the clock from such a
     layout, and one that re-stamps PCR from byte position regenerates exactly the
     clustering the value domain was fixed to remove.
+
+    An unpadded start --unpadded-s allows has no bytes to spread its PCRs among, so only
+    intervals from the first null packet on are graded.
     """
     if len(scan.pcr) < 3:
         return ("pcr-position", SHAPE, True, "not measured (too few PCRs)", {})
-    gap = [b[0] - a[0] for a, b in zip(scan.pcr, scan.pcr[1:])]
+    padded = scan.first_null if args.unpadded_s is not None else None
+    gap = [b[0] - a[0] for a, b in zip(scan.pcr, scan.pcr[1:]) if padded is None or a[0] >= padded]
+    if not gap:
+        return ("pcr-position", SHAPE, False, "not measured (no PCR interval after padding began)", {})
     adjacent = sum(1 for g in gap if g <= args.adjacent_packets)
     median = statistics.median(gap)
     detail = {
@@ -553,6 +563,11 @@ def check_schedule(scan, args):
     as a start that is not yet padded, biases every interval's error by the same amount;
     pass the rate whenever it is known.
 
+    An `export ts` that joins before the import has measured the source's rate starts
+    unpadded and takes the rate up once the catalog carries it. --unpadded-s allows that
+    start: intervals before the first null packet are not graded, and fail the check if
+    they span longer or padding never begins.
+
     Report-only unless --schedule-pct-min is given: a VBR stream has no schedule to keep,
     and `export ts` is VBR unless a mux rate is declared, so only the caller knows whether
     this property was promised.
@@ -560,6 +575,18 @@ def check_schedule(scan, args):
     hard = args.schedule_pct_min is not None
     severity = HARD if hard else SHAPE
     required = args.schedule_pct_min if hard else 99.0
+    unpadded = 0.0
+    if args.unpadded_s is not None:
+        if scan.first_null is None:
+            return ("pcr-schedule", severity, False, "never padded: no null packet in the stream", {})
+        unpadded = sum(
+            (b[1] - a[1]) / TICKS_PER_MS / 1000.0
+            for kb, (a, b) in enumerate(zip(scan.pcr, scan.pcr[1:]), start=1)
+            if a[0] < scan.first_null and kb not in scan.new_base
+        )
+        if unpadded > args.unpadded_s:
+            headline = f"unpadded for its first {unpadded:.2f} s, past the {args.unpadded_s:g} s allowed"
+            return ("pcr-schedule", severity, False, headline, {"unpadded_s": round(unpadded, 3)})
     graded = []
     skipped = 0
     for kb, (a, b) in enumerate(zip(scan.pcr, scan.pcr[1:]), start=1):
@@ -567,7 +594,7 @@ def check_schedule(scan, args):
         # An interval spanning a signalled new time base measures nothing, as in the value
         # check. A non-positive one is a duplicate packet (legal) or a backwards clock (the
         # value check's defect to report); neither has a rate to compare against.
-        if kb in scan.new_base or seconds <= 0:
+        if kb in scan.new_base or seconds <= 0 or (unpadded and a[0] < scan.first_null):
             skipped += 1
             continue
         graded.append(((b[0] - a[0]) * PKT, seconds))
@@ -593,6 +620,7 @@ def check_schedule(scan, args):
         "other_pcr_pids": scan.other_pcr_pids,
         "count": len(graded),
         "skipped": skipped,
+        "unpadded_s": round(unpadded, 3),
         "rate_bps": round(rate),
         "rate_source": "declared" if args.mux_rate else "estimated",
         "aggregate_bps": round(aggregate),
@@ -609,6 +637,7 @@ def check_schedule(scan, args):
         "within_tolerance_pct": round(100.0 * within / len(graded), 2),
         "required_pct": required,
     }
+    unpadded_note = f", after {unpadded:.2f} s unpadded" if unpadded else ""
     aggregate_note = f", aggregate {aggregate:,.0f} b/s" if args.mux_rate else ""
     return (
         "pcr-schedule",
@@ -620,7 +649,7 @@ def check_schedule(scan, args):
         f"({source}{aggregate_note}); median gap {detail['median_bytes']:,.0f} B against "
         f"{detail['nominal_bytes_at_median_interval']:,} B, error p1 {detail['rel_err_p1_pct']:+g}% "
         f"median {detail['rel_err_median_pct']:+g}% p99 {detail['rel_err_p99_pct']:+g}%, "
-        f"worst {detail['rel_err_max_abs_pct']:g}%",
+        f"worst {detail['rel_err_max_abs_pct']:g}%{unpadded_note}",
         detail,
     )
 
@@ -730,10 +759,17 @@ def main():
         help="share of PCR intervals that must be within the schedule tolerance; giving it makes "
         "pcr-schedule a hard check (default: report-only, flagging below 99)",
     )
+    ap.add_argument(
+        "--unpadded-s",
+        type=float,
+        metavar="SECONDS",
+        help="grade pcr-schedule and pcr-position from the first null packet on, which must come within this "
+        "much of the start (default: grade from the first PCR)",
+    )
     ap.add_argument("--strict", action="store_true", help="fail on shape checks too")
     ap.add_argument("--report-json", help="write the full report here")
     args = ap.parse_args()
-    for flag in ("mux_rate", "schedule_tolerance_pct", "schedule_pct_min"):
+    for flag in ("mux_rate", "schedule_tolerance_pct", "schedule_pct_min", "unpadded_s"):
         value = getattr(args, flag)
         if value is not None and not math.isfinite(value):
             ap.error(f"--{flag.replace('_', '-')} must be finite")
@@ -782,6 +818,7 @@ def main():
             json.dump(
                 {
                     "packets": scan.packets,
+                    "first_null": scan.first_null,
                     "pcr_count": len(scan.pcr),
                     "live": args.live,
                     "clock": "time.monotonic" if args.live else None,

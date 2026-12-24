@@ -2,6 +2,7 @@ use anyhow::Context;
 use moq_mux::container::{flv, fmp4, mp4, ts};
 
 mod file;
+mod sniff;
 
 /// Container format read from stdin on the import (source) side.
 #[derive(Clone, Copy)]
@@ -28,6 +29,8 @@ pub enum VideoCodec {
 	H264,
 	/// H.265 / HEVC (hardware-only).
 	H265,
+	/// AV1 (VA-API on Linux only).
+	Av1,
 }
 
 impl From<VideoCodec> for moq_video::encode::Codec {
@@ -35,11 +38,13 @@ impl From<VideoCodec> for moq_video::encode::Codec {
 		match codec {
 			VideoCodec::H264 => moq_video::encode::Codec::H264,
 			VideoCodec::H265 => moq_video::encode::Codec::H265,
+			VideoCodec::Av1 => moq_video::encode::Codec::Av1,
 		}
 	}
 }
 
 /// When a captured medium produces a track.
+#[cfg(feature = "capture")]
 #[derive(usage_rs::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
 	/// Capture and encode for the whole publish.
@@ -51,82 +56,10 @@ pub enum Mode {
 	Off,
 }
 
-/// Capture options. Video (camera/screen/Y4M file -> H.264/H.265) maps to
-/// `moq-video`; audio (microphone/system/WAV file -> Opus) to `moq-audio`. Both are
-/// captured by default; use `--video off` / `--audio off` to publish only one.
-///
-/// The video source is one of `--camera` / `--display` / `--window` / `--app` / `--video-file`,
-/// and the audio source one of `--microphone` / `--system-audio` / `--app-audio` / `--audio-file`,
-/// defaulting to the default camera and microphone. Run `moq devices` to list the ids each one
-/// takes. Device sources need a build with the `capture` feature; files need none.
+/// Shared encoder options for native video and audio publishing (`import capture` and `import raw`).
 #[derive(usage_rs::Args, Clone)]
 #[usage(unknown_flags = "error", args_override_self = false)]
-// Without device sources a file is each medium's only one, which needs no group.
-#[cfg_attr(feature = "capture", usage(group("video-source")))]
-#[cfg_attr(feature = "capture", usage(group("audio-source")))]
-pub struct CaptureArgs {
-	/// Capture a camera, by the id `moq devices` reports (an AVFoundation
-	/// `uniqueID`, `/dev/videoN` path, `pipewire:` node, or Media Foundation
-	/// symbolic link).
-	/// Bare `--camera`, or no source flag at all, opens the default camera.
-	#[cfg(feature = "capture")]
-	#[usage(long, group = "video-source")]
-	pub camera: Option<Option<String>>,
-
-	/// Capture a whole display, by the id `moq devices` reports. Bare
-	/// `--display` captures the main display, or on Wayland opens the system
-	/// portal picker (requires the `pipewire` feature), which a source picked
-	/// earlier skips until its grant in `$XDG_STATE_HOME/moq/portal/` is
-	/// deleted. Wayland accepts only the XWayland `x11:` ids it lists.
-	#[cfg(feature = "capture")]
-	#[usage(long, group = "video-source", alias = "screen")]
-	pub display: Option<Option<String>>,
-
-	/// Capture a single window, by the id `moq devices` reports on macOS,
-	/// Windows, or X11. Bare `--window` opens the Linux system portal picker
-	/// (requires the `pipewire` feature); no window id is needed. A window
-	/// picked earlier skips it until its grant in `$XDG_STATE_HOME/moq/portal/`
-	/// is deleted.
-	#[cfg(feature = "capture")]
-	#[usage(long, group = "video-source")]
-	pub window: Option<Option<String>>,
-
-	/// Capture every window of an application, by the bundle id `moq devices`
-	/// reports. Windows opened later are included. macOS only.
-	#[cfg(feature = "capture")]
-	#[usage(long, group = "video-source")]
-	pub app: Option<String>,
-
-	/// Read video from a YUV4MPEG2 file (progressive 8-bit 4:2:0), paced at its header's
-	/// framerate as a camera would deliver it. Needs no device support.
-	#[usage(long, value_name = "Y4M", value_hint = usage_rs::ValueHint::FilePath, extensions("y4m"))]
-	#[cfg_attr(feature = "capture", usage(group = "video-source"))]
-	pub video_file: Option<std::path::PathBuf>,
-
-	/// Hide the mouse cursor. Display/window/app capture only.
-	#[cfg(feature = "capture")]
-	#[usage(long)]
-	pub no_cursor: bool,
-
-	/// Do not publish the on-demand JPEG thumbnail rendition.
-	#[usage(long)]
-	pub no_thumbnail: bool,
-
-	/// Requested capture width. The source snaps to its nearest supported mode.
-	#[cfg(feature = "capture")]
-	#[usage(long)]
-	pub width: Option<u32>,
-
-	/// Requested capture height.
-	#[cfg(feature = "capture")]
-	#[usage(long)]
-	pub height: Option<u32>,
-
-	/// Capture/encode framerate. Omit to use the source's reported rate.
-	#[cfg(feature = "capture")]
-	#[usage(long)]
-	pub fps: Option<u32>,
-
+pub struct EncodeArgs {
 	/// Maximum video bitrate in bits per second. Omit to derive one from the resolution.
 	///
 	/// When publishing to a relay, the encoder backs off below this while the uplink is
@@ -134,9 +67,10 @@ pub struct CaptureArgs {
 	#[usage(long)]
 	pub bitrate: Option<u64>,
 
-	/// Also publish a smaller rendition as `video/NAME`, scaled from each captured frame to
+	/// Also publish a smaller rendition as `video/NAME`, scaled from each frame to
 	/// SCALE of its pixels (0.25 is half the width and height). Repeatable. Each one encodes only
-	/// while watched, and under congestion the smallest keeps playing while larger ones pause.
+	/// while watched, or from startup for `import raw` without `--demand`. Under congestion the
+	/// smallest keeps playing while larger ones pause.
 	#[usage(long = "rendition", value_name = "NAME=SCALE")]
 	pub renditions: Vec<moq_video::encode::Rendition>,
 
@@ -148,14 +82,104 @@ pub struct CaptureArgs {
 	#[usage(long, conflicts = "--software")]
 	pub hardware: bool,
 
-	/// Force the software encoder (openh264).
+	/// Force the software encoder (openh264 or kodecs-h264 when built in).
 	#[usage(long)]
 	pub software: bool,
+
+	/// Target audio bitrate in bits per second (Opus). Omit for the codec default.
+	#[usage(long)]
+	pub audio_bitrate: Option<u32>,
+
+	/// The render node the encoder opens, such as `/dev/dri/renderD129`: VA-API
+	/// opens it, and NVENC the NVIDIA GPU behind it. Defaults to the first that
+	/// encodes, decodes, and scales. Linux only.
+	#[usage(long, env = "MOQ_VAAPI_DEVICE", value_hint = usage_rs::ValueHint::FilePath, conflicts = "--v4l2-encoder")]
+	pub vaapi_device: Option<std::path::PathBuf>,
+
+	/// The V4L2 M2M encoder node, such as `/dev/video11`. Defaults to the first
+	/// that encodes H.264. Linux only.
+	#[usage(long, env = "MOQ_V4L2_ENCODER", value_hint = usage_rs::ValueHint::FilePath)]
+	pub v4l2_encoder: Option<std::path::PathBuf>,
+}
+
+impl EncodeArgs {
+	/// The encoder implementation `--software` / `--hardware` ask for.
+	pub(crate) fn backend(&self) -> moq_video::encode::Backend {
+		if self.software {
+			moq_video::encode::Backend::Software
+		} else if self.hardware {
+			moq_video::encode::Backend::Hardware
+		} else {
+			moq_video::encode::Backend::Auto
+		}
+	}
+}
+
+/// Capture options. Video (camera/screen -> H.264/H.265/AV1) maps to `moq-video`;
+/// audio (microphone/system/app -> Opus) to `moq-audio`. Both are captured by
+/// default; use `--video off` / `--audio off` to publish only one.
+///
+/// The video source is one of `--camera` / `--display` / `--window` / `--app`,
+/// and the audio source one of `--microphone` / `--system-audio` / `--app-audio`,
+/// defaulting to the default camera and microphone. Run `moq devices` to list the ids each one
+/// takes.
+#[cfg(feature = "capture")]
+#[derive(usage_rs::Args, Clone)]
+#[usage(unknown_flags = "error", args_override_self = false)]
+#[usage(group("video-source"))]
+#[usage(group("audio-source"))]
+pub struct CaptureArgs {
+	/// Capture a camera, by the id `moq devices` reports (an AVFoundation
+	/// `uniqueID`, `/dev/videoN` path, `pipewire:` node, or Media Foundation
+	/// symbolic link).
+	/// Bare `--camera`, or no source flag at all, opens the default camera.
+	#[usage(long, group = "video-source")]
+	pub camera: Option<Option<String>>,
+
+	/// Capture a whole display, by the id `moq devices` reports. Bare
+	/// `--display` captures the main display, or on Wayland opens the system
+	/// portal picker (requires the `pipewire` feature), which a source picked
+	/// earlier skips until its grant in `$XDG_STATE_HOME/moq/portal/` is
+	/// deleted. Wayland accepts only the XWayland `x11:` ids it lists.
+	#[usage(long, group = "video-source", alias = "screen")]
+	pub display: Option<Option<String>>,
+
+	/// Capture a single window, by the id `moq devices` reports on macOS,
+	/// Windows, or X11. Bare `--window` opens the Linux system portal picker
+	/// (requires the `pipewire` feature); no window id is needed. A window
+	/// picked earlier skips it until its grant in `$XDG_STATE_HOME/moq/portal/`
+	/// is deleted.
+	#[usage(long, group = "video-source")]
+	pub window: Option<Option<String>>,
+
+	/// Capture every window of an application, by the bundle id `moq devices`
+	/// reports. Windows opened later are included. macOS only.
+	#[usage(long, group = "video-source")]
+	pub app: Option<String>,
+
+	/// Hide the mouse cursor. Display/window/app capture only.
+	#[usage(long)]
+	pub no_cursor: bool,
+
+	/// Do not publish the on-demand JPEG thumbnail rendition.
+	#[usage(long)]
+	pub no_thumbnail: bool,
+
+	/// Requested capture width. The source snaps to its nearest supported mode.
+	#[usage(long)]
+	pub width: Option<u32>,
+
+	/// Requested capture height.
+	#[usage(long)]
+	pub height: Option<u32>,
+
+	/// Capture/encode framerate. Omit to use the source's reported rate.
+	#[usage(long)]
+	pub fps: Option<u32>,
 
 	/// Capture a microphone, by the id `moq devices` reports. Bare
 	/// `--microphone`, or no audio source flag, opens the default input. It is
 	/// encoded as voice, which sends nothing while its talker is silent.
-	#[cfg(feature = "capture")]
 	#[usage(long, group = "audio-source")]
 	pub microphone: Option<Option<String>>,
 
@@ -163,36 +187,20 @@ pub struct CaptureArgs {
 	/// machine is playing. macOS and Windows leave out this process, and macOS
 	/// needs the Screen Recording permission. Linux records the default output's
 	/// monitor and needs the `pipewire` feature. It is encoded as music.
-	#[cfg(feature = "capture")]
 	#[usage(long, group = "audio-source")]
 	pub system_audio: bool,
 
 	/// Capture one application's audio instead of a microphone, by the id
-	/// `moq devices` reports (an executable's path, or a packaged app's or
-	/// Flatpak's id), including the processes it started. Windows needs exactly
-	/// one copy running; Linux mixes every running copy and ends when the last
-	/// exits (all Wine programs share one id there). When it exits, capture
-	/// reopens like any device, so an app restarted within the retry window is
-	/// picked back up. Windows, and Linux with the `pipewire` feature. It is
-	/// encoded as music.
-	#[cfg(feature = "capture")]
+	/// `moq devices` reports (a macOS bundle identifier, an executable's path, or
+	/// a packaged app's or Flatpak's id), including the processes it started
+	/// (except, on macOS, one that is an application of its own, such as a game
+	/// from a launcher). Windows needs exactly one copy running; macOS and Linux mix every running
+	/// copy and end when the last exits (all Wine programs share one id on Linux).
+	/// When it exits, capture reopens like any device, so an app restarted within
+	/// the retry window is picked back up. macOS needs the Screen Recording
+	/// permission, and Linux the `pipewire` feature. It is encoded as music.
 	#[usage(long, group = "audio-source")]
 	pub app_audio: Option<String>,
-
-	/// Read audio from a 48 kHz mono or stereo WAV file (16-bit PCM or 32-bit float), paced in
-	/// real time and encoded as music. Needs no device support.
-	#[usage(long, value_name = "WAV", value_hint = usage_rs::ValueHint::FilePath, extensions("wav"))]
-	#[cfg_attr(feature = "capture", usage(group = "audio-source"))]
-	pub audio_file: Option<std::path::PathBuf>,
-
-	/// Start `--video-file` and `--audio-file` over at their end rather than finishing the
-	/// broadcast, publishing until stopped.
-	#[usage(long = "loop")]
-	pub looping: bool,
-
-	/// Target audio bitrate in bits per second (Opus). Omit for the codec default.
-	#[usage(long)]
-	pub audio_bitrate: Option<u32>,
 
 	/// Video mode: on keeps the recent past; demand captures only while subscribed;
 	/// off publishes no video. Video probes its source once at startup even in demand mode.
@@ -213,16 +221,49 @@ pub struct CaptureArgs {
 	#[usage(long = "no-audio", hide = true)]
 	no_audio: bool,
 
-	/// The render node the encoder opens, such as `/dev/dri/renderD129`: VA-API
-	/// opens it, and NVENC the NVIDIA GPU behind it. Defaults to the first that
-	/// encodes, decodes, and scales. Linux only.
-	#[usage(long, env = "MOQ_VAAPI_DEVICE", value_hint = usage_rs::ValueHint::FilePath, conflicts = "--v4l2-encoder")]
-	pub vaapi_device: Option<std::path::PathBuf>,
+	/// Shared encoder options.
+	#[usage(flatten)]
+	pub encode: EncodeArgs,
+}
 
-	/// The V4L2 M2M encoder node, such as `/dev/video11`. Defaults to the first
-	/// that encodes H.264. Linux only.
-	#[usage(long, env = "MOQ_V4L2_ENCODER", value_hint = usage_rs::ValueHint::FilePath)]
-	pub v4l2_encoder: Option<std::path::PathBuf>,
+/// Raw file import options: pace YUV4MPEG2 (`.y4m`) video and/or 48 kHz WAV (`.wav`)
+/// audio files into the native encoders in real time, with no capture device.
+#[derive(usage_rs::Args, Clone)]
+#[usage(unknown_flags = "error", args_override_self = false)]
+pub struct RawArgs {
+	/// Read video from a YUV4MPEG2 file (progressive 8-bit 4:2:0), paced at its header's
+	/// framerate as a camera would deliver it.
+	#[usage(long, value_name = "Y4M", value_hint = usage_rs::ValueHint::FilePath, extensions("y4m"))]
+	pub video_file: Option<std::path::PathBuf>,
+
+	/// Read audio from a 48 kHz mono or stereo WAV file (16-bit PCM or 32-bit float), paced in
+	/// real time and encoded as music.
+	#[usage(long, value_name = "WAV", value_hint = usage_rs::ValueHint::FilePath, extensions("wav"))]
+	pub audio_file: Option<std::path::PathBuf>,
+
+	/// Start `--video-file` and `--audio-file` over at their end rather than finishing the
+	/// broadcast, publishing until stopped.
+	#[usage(long = "loop")]
+	pub looping: bool,
+
+	/// Wait for a subscriber before pacing the files, rather than encoding from startup.
+	#[usage(long)]
+	pub demand: bool,
+
+	/// Shared encoder options.
+	#[usage(flatten)]
+	pub encode: EncodeArgs,
+}
+
+impl RawArgs {
+	/// Refuse an invocation that names neither a video nor an audio file.
+	pub(crate) fn validate(&self) -> anyhow::Result<()> {
+		anyhow::ensure!(
+			self.video_file.is_some() || self.audio_file.is_some(),
+			"nothing to import: pass --video-file, --audio-file, or both"
+		);
+		Ok(())
+	}
 }
 
 enum PublishDecoder {
@@ -672,6 +713,7 @@ impl Publish {
 	///
 	/// Audio and video share one allocator, so the video encoder targets what's
 	/// left after audio's reservation rather than the whole uplink.
+	#[cfg(feature = "capture")]
 	pub fn capture(
 		route: moq_net::origin::Route,
 		args: &CaptureArgs,
@@ -681,23 +723,30 @@ impl Publish {
 		let mut broadcast = route.broadcast().clone();
 		let config = moq_mux::catalog::Config::default().with_max_age(max_age);
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, config)?;
-		if args.files() {
-			let files = Box::new(file::Files::open(args, bandwidth)?);
-			return Ok(Self::capturing(
-				route,
-				broadcast.clone(),
-				Source::Files {
-					broadcast,
-					gate: catalog.reserve(),
-					catalog,
-					files,
-				},
-			));
-		}
-		#[cfg(feature = "capture")]
-		return Self::devices(route, broadcast, catalog, args, bandwidth);
-		#[cfg(not(feature = "capture"))]
-		anyhow::bail!("this `moq` was built without device capture; pass --video-file and --audio-file")
+		Self::devices(route, broadcast, catalog, args, bandwidth)
+	}
+
+	/// Build a publisher pacing raw Y4M and/or WAV files into the native encoders.
+	pub fn raw(
+		route: moq_net::origin::Route,
+		args: &RawArgs,
+		bandwidth: moq_net::bandwidth::Allocator,
+		max_age: Option<std::time::Duration>,
+	) -> anyhow::Result<Self> {
+		let mut broadcast = route.broadcast().clone();
+		let config = moq_mux::catalog::Config::default().with_max_age(max_age);
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, config)?;
+		let files = Box::new(file::Files::open(args, bandwidth)?);
+		Ok(Self::capturing(
+			route,
+			broadcast.clone(),
+			Source::Files {
+				broadcast,
+				gate: catalog.reserve(),
+				catalog,
+				files,
+			},
+		))
 	}
 
 	/// A capture publishing `source` onto `broadcast`.
@@ -791,6 +840,7 @@ impl Publish {
 	/// Solicit viewer feedback under `echo` in the catalog.
 	///
 	/// Call it before the importer declares its tracks, so the section rides the first catalog.
+	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	pub fn with_echo(mut self, echo: hang::catalog::Echo) -> anyhow::Result<Self> {
 		match &mut self.source {
 			Source::Stream { decoder, catalog } => match (decoder, catalog) {
@@ -1177,12 +1227,14 @@ struct Publication {
 struct Sections {
 	/// The connection `--report` measures, when the import reports.
 	report: Option<Option<moq_tokio::connection::Monitor>>,
+	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	echo: Option<hang::catalog::Echo>,
 }
 
 impl Sections {
 	/// Set these sections on the identity `republish` just opened, before it declares a track so
 	/// they ride its first catalog, returning its report.
+	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	fn apply(&self, republish: &ts::Republish) -> anyhow::Result<Option<crate::report::Stats>> {
 		if let Some(echo) = &self.echo {
 			republish
@@ -1219,6 +1271,8 @@ struct Identity {
 /// The input read so far, and the import's counters logged as they move.
 struct Reader<R> {
 	started: bool,
+	/// Fails the import when its opening bytes are another format.
+	sniffer: sniff::Sniffer,
 	input: R,
 	buffer: bytes::BytesMut,
 	// Counters reported so far, so only the change is logged. A live feed is
@@ -1253,6 +1307,7 @@ async fn decode(
 		linger,
 		sections,
 	} = publication;
+	let sniffer = sniff::Sniffer::new(&decoder);
 	let mut identity = Identity {
 		decoder,
 		catalog,
@@ -1263,6 +1318,7 @@ async fn decode(
 	};
 	let mut reader = Reader {
 		started: false,
+		sniffer,
 		input,
 		// An empty BytesMut grows to only 64 bytes and clearing it keeps that capacity.
 		// Stdin dispatches every read to a blocking thread, so those tiny reads can
@@ -1295,7 +1351,8 @@ async fn decode(
 			break Err(err);
 		}
 	};
-	identity.end(result, &mut reader.log, linger, stop).await
+	let ended = identity.end(result, &mut reader.log, linger, stop).await;
+	ended.map_err(|err| reader.sniffer.explain(err))
 }
 
 impl Identity {
@@ -1319,6 +1376,7 @@ impl Identity {
 					return Ok(None); // EOF
 				}
 				reader.started = true;
+				reader.sniffer.push(&reader.buffer)?;
 				if let Some(republished) = feed(decoder, pending, &reader.buffer)? {
 					return Ok(Some(republished));
 				}
@@ -1480,6 +1538,7 @@ fn feed(
 	Ok(None)
 }
 
+#[cfg(feature = "capture")]
 impl CaptureArgs {
 	pub(crate) fn deprecated(&self) -> moq_tokio::cli::Deprecated {
 		let mut found = moq_tokio::cli::Deprecated::default();
@@ -1492,78 +1551,33 @@ impl CaptureArgs {
 		found
 	}
 
-	/// Refuse disabled sources, mixed file and device sources, and an invocation with nothing
-	/// to capture before publishing.
+	/// Refuse disabled sources and an invocation with nothing to capture before publishing.
 	pub(crate) fn validate(&self) -> anyhow::Result<()> {
 		anyhow::ensure!(
 			self.video != Mode::Off || self.audio != Mode::Off,
 			"--video off and --audio off leave nothing to capture"
 		);
 		anyhow::ensure!(
-			self.video != Mode::Off || !self.video_device_named() && self.video_file.is_none(),
-			"--video off conflicts with --camera, --display, --window, --app, and --video-file"
+			self.video != Mode::Off || !self.video_device_named(),
+			"--video off conflicts with --camera, --display, --window, and --app"
 		);
 		anyhow::ensure!(
-			self.audio != Mode::Off || !self.audio_device_named() && self.audio_file.is_none(),
-			"--audio off conflicts with --microphone, --system-audio, --app-audio, and --audio-file"
-		);
-		// The files pace on their own clock and end, which a live device does neither of.
-		let video_file = self.video != Mode::Off && self.video_file.is_some();
-		let audio_file = self.audio != Mode::Off && self.audio_file.is_some();
-		let video_device = self.video != Mode::Off && self.video_file.is_none();
-		let audio_device = self.audio != Mode::Off && self.audio_file.is_none();
-		anyhow::ensure!(
-			!(video_file && audio_device || audio_file && video_device),
-			"a file source can't be mixed with a device source: pass --video-file and --audio-file together, or --video off / --audio off"
-		);
-		if !self.files() {
-			anyhow::ensure!(!self.looping, "--loop needs --video-file or --audio-file");
-			anyhow::ensure!(
-				cfg!(feature = "capture"),
-				"this `moq` was built without device capture (the `capture` feature): pass --video-file and --audio-file, or --video off / --audio off"
-			);
-		}
-		#[cfg(feature = "capture")]
-		anyhow::ensure!(
-			!video_file || self.width.is_none() && self.height.is_none() && self.fps.is_none() && !self.no_cursor,
-			"--width, --height, --fps, and --no-cursor configure a device, not --video-file"
+			self.audio != Mode::Off || !self.audio_device_named(),
+			"--audio off conflicts with --microphone, --system-audio, and --app-audio"
 		);
 		Ok(())
 	}
 
-	/// Whether every captured medium comes from a file.
-	pub(crate) fn files(&self) -> bool {
-		(self.video == Mode::Off || self.video_file.is_some()) && (self.audio == Mode::Off || self.audio_file.is_some())
-	}
-
 	/// Whether a flag names a video device.
 	fn video_device_named(&self) -> bool {
-		#[cfg(feature = "capture")]
-		return self.camera.is_some() || self.display.is_some() || self.window.is_some() || self.app.is_some();
-		#[cfg(not(feature = "capture"))]
-		false
+		self.camera.is_some() || self.display.is_some() || self.window.is_some() || self.app.is_some()
 	}
 
 	/// Whether a flag names an audio device.
 	fn audio_device_named(&self) -> bool {
-		#[cfg(feature = "capture")]
-		return self.microphone.is_some() || self.system_audio || self.app_audio.is_some();
-		#[cfg(not(feature = "capture"))]
-		false
+		self.microphone.is_some() || self.system_audio || self.app_audio.is_some()
 	}
 
-	/// The encoder implementation `--software` / `--hardware` ask for.
-	pub(crate) fn backend(&self) -> moq_video::encode::Backend {
-		if self.software {
-			moq_video::encode::Backend::Software
-		} else if self.hardware {
-			moq_video::encode::Backend::Hardware
-		} else {
-			moq_video::encode::Backend::Auto
-		}
-	}
-
-	#[cfg(feature = "capture")]
 	/// The video source named by the flags, defaulting to the default camera.
 	/// The `video-source` arg group makes these mutually exclusive, so the order
 	/// here only decides the default.
@@ -1626,17 +1640,16 @@ impl CaptureArgs {
 		Ok(config)
 	}
 
-	#[cfg(feature = "capture")]
 	fn video_capture(&self, bandwidth: moq_net::bandwidth::Allocator) -> anyhow::Result<moq_video::encode::Capture> {
 		let mut options = moq_video::encode::Capture::default();
 		options.capture = self.video_config()?;
-		options.bitrate = self.bitrate.map(moq_net::bandwidth::Rate::from_bps);
-		options.codec = self.codec.into();
-		options.backend = self.backend();
+		options.bitrate = self.encode.bitrate.map(moq_net::bandwidth::Rate::from_bps);
+		options.codec = self.encode.codec.into();
+		options.backend = self.encode.backend();
 		options.bandwidth = bandwidth;
 		options.on_demand = self.video == Mode::Demand;
-		options.device = crate::device(&self.vaapi_device, &self.v4l2_encoder);
-		options.renditions = self.renditions.clone();
+		options.device = crate::device(&self.encode.vaapi_device, &self.encode.v4l2_encoder);
+		options.renditions = self.encode.renditions.clone();
 		options.thumbnail = !self.no_thumbnail;
 		Ok(options)
 	}
@@ -1677,6 +1690,7 @@ impl CaptureArgs {
 			_ => Kind::Music,
 		});
 		options.config.bitrate = self
+			.encode
 			.audio_bitrate
 			.map(|bps| moq_net::bandwidth::Rate::from_bps(bps.into()));
 		options.bandwidth = bandwidth;
@@ -1781,6 +1795,48 @@ pub(crate) mod tests {
 		args
 	}
 
+	pub(super) fn raw_args(flags: &[&str]) -> RawArgs {
+		let mut argv = vec!["moq", "--connect", "http://localhost", "import", "raw"];
+		argv.extend_from_slice(flags);
+		let cli = crate::args::Invocation::try_parse_from(argv).unwrap();
+		let crate::args::Command::Import(import) = cli.stages.into_iter().next().unwrap() else {
+			panic!("expected import");
+		};
+		let crate::args::ImportSource::Raw(args) = import.source else {
+			panic!("expected raw");
+		};
+		args
+	}
+
+	#[test]
+	fn raw_requires_a_file_and_rejects_linger_with_loop() {
+		assert!(raw_args(&[]).validate().is_err());
+		raw_args(&["--video-file", "in.y4m"]).validate().unwrap();
+		raw_args(&["--audio-file", "in.wav"]).validate().unwrap();
+		raw_args(&["--video-file", "in.y4m", "--audio-file", "in.wav"])
+			.validate()
+			.unwrap();
+		assert!(
+			crate::args::Invocation::try_parse_from([
+				"moq",
+				"import",
+				"--linger",
+				"5s",
+				"raw",
+				"--video-file",
+				"in.y4m",
+				"--loop",
+			])
+			.unwrap()
+			.validate()
+			.is_err()
+		);
+		crate::args::Invocation::try_parse_from(["moq", "import", "--linger", "5s", "raw", "--video-file", "in.y4m"])
+			.unwrap()
+			.validate()
+			.unwrap();
+	}
+
 	#[cfg(feature = "capture")]
 	#[test]
 	fn capture_window_picker_accepts_following_flags() {
@@ -1828,7 +1884,7 @@ pub(crate) mod tests {
 		let renditions = args.video_capture(Allocator::unlimited()).unwrap().renditions;
 		let parsed: Vec<_> = renditions.iter().map(|r| (r.name(), r.scale())).collect();
 		assert_eq!(parsed, [("sd", 0.25), ("ld", 0.1)]);
-		assert!(capture_args(&[]).renditions.is_empty());
+		assert!(capture_args(&[]).encode.renditions.is_empty());
 
 		for bad in ["sd", "sd=1", "a/b=0.5"] {
 			let argv = [
@@ -2599,6 +2655,7 @@ pub(crate) mod tests {
 	/// A solicitation waits for the input's tracks rather than publishing a catalog, which
 	/// would announce a stdin import before it can serve anything.
 	#[tokio::test(start_paused = true)]
+	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	async fn echo_rides_the_first_catalog() {
 		let (publish, consumer) = ts_stdin();
 		let echo = hang::catalog::Echo::new(moq_net::path::Relative::new("viewers").unwrap());
@@ -3276,6 +3333,105 @@ pub(crate) mod tests {
 		assert!(consumer.is_closed(), "the broadcast ends with the linger");
 	}
 
+	/// `export ts` succeeds once an import it reads ends at EOF or on the first signal, and fails
+	/// once the import is dropped mid-stream, either way after waiting out its follow.
+	#[tokio::test(start_paused = true)]
+	async fn an_export_fails_only_when_its_import_is_dropped() {
+		use crate::subscribe::{Subscribe, SubscribeArgs, SubscribeFormat};
+		use tokio::io::AsyncWriteExt;
+
+		#[derive(Clone, Copy, Debug, PartialEq)]
+		enum End {
+			Eof,
+			Signal,
+			Drop,
+		}
+		const FOLLOW: Duration = Duration::from_secs(10);
+		/// 5 s of H.265 and Opus at a constant 400 kb/s.
+		const CLIP: &[u8] = include_bytes!("../../moq-mux/src/container/ts/test_data/bbb5s_cbr.ts");
+
+		for end in [End::Eof, End::Signal, End::Drop] {
+			let origin = moq_tokio::origin::spawn();
+			let format = PublishFormat::Ts { program: None };
+			let publish = Publish::stdin(
+				&origin,
+				"demo",
+				moq_net::Identity::random(),
+				&format,
+				Default::default(),
+			)
+			.unwrap();
+			let Source::Stream { decoder, catalog } = publish.source else {
+				panic!("expected stdin");
+			};
+			let stop = moq_mux::Stop::default();
+			let publication = Publication {
+				stop: stop.clone(),
+				linger: Duration::from_secs(1),
+				..Default::default()
+			};
+			let (mut stdin, input) = tokio::io::duplex(CLIP.len());
+
+			let import = async {
+				let mut import = Box::pin(decode(decoder, catalog, input, publication));
+				// About real time.
+				let feed = async {
+					for chunk in CLIP.chunks(188 * 40) {
+						stdin.write_all(chunk).await.unwrap();
+						kio::clock::sleep(Duration::from_millis(150)).await;
+					}
+				};
+				tokio::select! {
+					ended = &mut import => panic!("{end:?}: the import ended with stdin open: {ended:?}"),
+					() = feed => {}
+				}
+				let ended = kio::clock::now();
+				match end {
+					End::Eof => {
+						drop(stdin);
+						import.await.unwrap();
+					}
+					End::Signal => {
+						stop.stop();
+						import.await.unwrap();
+					}
+					End::Drop => drop(import),
+				}
+				ended
+			};
+			let export = async {
+				let consumer = origin.consume();
+				let mut following = consumer.follow("demo", None).unwrap();
+				let resolved = following.available().await.unwrap().unwrap();
+				let args = SubscribeArgs {
+					format: SubscribeFormat::Ts,
+					max_delay: Duration::ZERO,
+					delay: None,
+					follow: FOLLOW,
+					stitch: false,
+					fragment_duration: None,
+					mux_rate: None,
+					tracks: Vec::new(),
+					passthrough: false,
+					rtp: None,
+					output: None,
+					catalog: None,
+					select: Default::default(),
+				};
+				let source = moq_mux::Source::new(consumer, resolved);
+				let mut output = Vec::new();
+				let result = Subscribe::new(source, moq_mux::catalog::CatalogFormat::Hang, args)
+					.write_ts(&mut output)
+					.await;
+				(result, output, kio::clock::now())
+			};
+			let (ended, (result, output, exited)) = tokio::join!(import, export);
+			assert!(!output.is_empty(), "{end:?}: the export wrote media: {result:?}");
+			assert_eq!(result.is_err(), end == End::Drop, "{end:?}: {result:?}");
+			assert!(exited - ended >= FOLLOW, "{end:?}: exited after {:?}", exited - ended);
+		}
+	}
+
 	/// An fMP4 import whose last TTML cue has no duration, so nothing ever ends it, fails: the
 	/// other tracks finish, but `moq import` exits non-zero naming the failed one.
 	#[tokio::test(start_paused = true)]
@@ -3365,7 +3521,7 @@ pub(crate) mod tests {
 	/// resolves the broadcast the moment it is announced finds them (#4352).
 	#[tokio::test(start_paused = true)]
 	async fn an_import_announces_once_its_input_declares_its_tracks() {
-		// Longer than the two seconds a live TS catalog waits on to measure its mux rate.
+		// Longer than the two seconds a TS import measures its mux rate over.
 		const TS: &[u8] = include_bytes!("../../moq-mux/src/container/ts/test_data/scte35/bbb5s.ts");
 		const MP4: &[u8] = include_bytes!("../../moq-mux/src/container/mp4/test_data/bframes.mp4");
 		for (format, input) in [
@@ -3463,9 +3619,10 @@ pub(crate) mod tests {
 
 	/// A source whose clock steps back republishes the path under a new identity, announced once
 	/// its catalog goes out, with the sections the first identity's catalog carried. The new
-	/// catalog reuses the first identity's mux rate, so an export of it needn't wait on a fresh
+	/// catalog reuses the first identity's mux rate, so an export of it pads without a fresh
 	/// measurement window.
 	#[tokio::test(start_paused = true)]
+	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	async fn a_clock_step_republishes_under_a_new_identity() {
 		// 5 s of H.264 and AAC at a constant 400 kb/s, its clock on PID 0x100.
 		const CLIP: &[u8] = include_bytes!("../../moq-mux/src/container/ts/test_data/bbb5s_cbr.ts");

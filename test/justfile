@@ -20,6 +20,7 @@ harness_browser_tests := '''
     ./audio-unsupported.browser.ts
     ./capture-idle.browser.ts
     ./capture-channel-count.browser.ts
+    ./decoder-recovery.browser.ts
     ./encoded-preview.browser.ts
     ./harness.browser.ts
     ./net-cleanups.browser.ts
@@ -120,6 +121,12 @@ smoke *args:
 # Paint a short-side transcode rung from a coded portrait through moq-watch.
 portrait:
     ./portrait/run.sh
+
+# Transcode live broadcasts between real gateways and grade what comes out. With no rows, the
+# three that need no GPU. See transcode/README.md.
+[positional-arguments]
+transcode *rows:
+    ./transcode/run.sh "$@"
 
 # Publish the generated CEA-608 fixture and check moq-watch draws its extracted CC1 track on time.
 cc608:
@@ -245,10 +252,11 @@ ts-passthrough-capture *args:
     ./ts/run.sh --passthrough --source ../rs/moq-mux/src/container/ts/test_data/scte35/kyrion_dirtystart.ts "$@"
 
 # Demultiplex the hardware encoder captures into tracks and mux them anew: the T-STD model and
-# TSDuck grade each round-trip.
+# TSDuck grade each round-trip. Each exports at the capture's own rate plus the 60,160 b/s an
+# export adds, as captures this short mostly go out before the import has measured it.
 ts-captures:
-    ./ts/run.sh --source ../rs/moq-mux/src/container/ts/test_data/scte35/kyrion_dirtystart.ts
-    ./ts/run.sh --source ../rs/moq-mux/src/container/ts/test_data/kyrion_mpeg2av_ac3.ts
+    ./ts/run.sh --source ../rs/moq-mux/src/container/ts/test_data/scte35/kyrion_dirtystart.ts --export-rate 2633605
+    ./ts/run.sh --source ../rs/moq-mux/src/container/ts/test_data/kyrion_mpeg2av_ac3.ts --export-rate 2560160
 
 # Table-placement grader: acquisition, interleave, phase, drift and missing-table controls.
 ts-pair-controls:
@@ -323,10 +331,10 @@ mixed-cache *args:
 stream-credit *args:
     ./stream-credit/run.sh {{ args }}
 
-# Play the live HLS conformance ladder in Chrome over a rate-limited link.
+# Play live HLS in Chrome: the conformance ladder over a rate-limited link, then low latency.
 hls-player:
     uv run --no-project python ../sh/js/install.py frozen
-    just rs test -p moq-hls --test integration --run-ignored only -E 'test(=player::playback)'
+    just rs test -p moq-hls --test integration --run-ignored only --test-threads 1 -E 'test(/^player::/)'
 
 # The @moq/video renderer in headless Chromium: WebGPU, a lost device, and the Canvas2D fallback.
 video:
@@ -383,6 +391,10 @@ route-bench:
 # Race a lite-07 relay's session tasks in seeded orders from a fresh replayable seed.
 route-race:
     bash ../sh/local.sh bash route-race.sh
+
+# Run fault schedules against a simulated cluster from a fresh replayable seed.
+fault-schedules:
+    bash ../sh/local.sh bash fault-schedules.sh
 
 # The TypeScript qmux peer as client and server against the in-tree Rust qmux
 # interop examples, per draft. The manifest path names the in-tree crate, which

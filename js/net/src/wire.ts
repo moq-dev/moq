@@ -158,8 +158,9 @@ export interface OriginConsumer {
 	/** The announced local broadcast at `path`, when it is the route peers are offered there.
 	 * A request naming an `identity` only matches a route serving it. */
 	local(path: Path.Valid, identity?: Identity.Valid): broadcast.Consumer | undefined;
-	/** Resolve `path` for serving; throws `Unroutable` when the route serves another `identity`. */
-	demand(path: Path.Valid, identity?: Identity.Valid, signal?: AbortSignal): Promise<broadcast.Consumer | undefined>;
+	/** Resolve `path` for serving. Throws `NotFound` when the claim a peer asked is a broadcast above
+	 * `path` with nothing serving `path`, or `Unroutable` when no route covers it for `identity`. */
+	demand(path: Path.Valid, identity?: Identity.Valid, signal?: AbortSignal): Promise<broadcast.Consumer>;
 	/** Whether the handle's scope admits everything beneath the root-relative `prefix`. */
 	covers(prefix: Path.Valid): boolean;
 	/**
@@ -247,6 +248,17 @@ export interface Established {
 	 * synchronously before those routes end, or at once if it already left.
 	 */
 	onPeerLeaving(fn: (finished: boolean) => void): Dispose;
+	/**
+	 * What closing the session would cut short: the subscriptions and fetches it carries, in either
+	 * direction, and this side's announcements, for good once it made any.
+	 */
+	readonly work: import("./util/count.ts").Count;
+	/**
+	 * The announce requests whose initial set the session has yet to deliver, for as long as they
+	 * last on a version that never says it did, and on lite-07 the tokens presented at setup until
+	 * the peer answers them all, since an answer may show more.
+	 */
+	readonly announcing: import("./util/count.ts").Count;
 	// private: plumbing
 	/**
 	 * This session's side of its auth handle.

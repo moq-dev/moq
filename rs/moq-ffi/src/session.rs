@@ -116,7 +116,8 @@ pub struct MoqClientTls {
 /// one; `gso` and `mtu_discovery` leave the choice to the backend.
 #[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
 pub struct MoqQuicConfig {
-	/// Cap on the concurrent QUIC streams the peer may open toward this endpoint; 0 is refused.
+	/// Cap on the concurrent QUIC streams the peer may open toward this endpoint, and on those
+	/// this endpoint opens; 0 is refused.
 	///
 	/// MoQ opens a stream per group, and for a subscriber those arrive from the peer, so an
 	/// endpoint subscribing to many tracks wants this raised.
@@ -757,10 +758,8 @@ impl MoqTokens {
 	/// session that supports in-band AUTH presents them at once, withdrawing each replaced
 	/// token once its replacements are answered, even when one is refused.
 	pub fn set(&self, tokens: Vec<String>) -> Result<(), MoqError> {
-		{
-			self.inner.set(parse_tokens(tokens)?);
-			Ok(())
-		}
+		self.inner.set(parse_tokens(tokens)?);
+		Ok(())
 	}
 
 	/// Follow one token without presenting it. An unconfigured token stays pending unless
@@ -903,8 +902,7 @@ impl From<moq_tokio::connection::Observation> for MoqConnectionState {
 					failure: failure(err),
 				},
 				Phase::Closed { failure: err, .. } => MoqConnectionPhase::Closed { failure: failure(err) },
-				// A phase this binding doesn't know yet reads as nothing serving.
-				_ => MoqConnectionPhase::Disconnected { failure: None },
+				_ => MoqConnectionPhase::Unknown,
 			},
 		}
 	}
@@ -1006,7 +1004,7 @@ enum Ending {
 pub struct MoqSession {
 	inner: Inner,
 	ending: std::sync::Mutex<Ending>,
-	/// Serializes `closed()` calls onto the FFI runtime; holds its own `Inner` clone
+	/// Serializes `closed()` calls; holds its own `Inner` clone
 	/// so a parked `closed()` doesn't block the rest of the surface.
 	closed: Task<Inner>,
 	publisher: Arc<MoqOriginProducer>,
@@ -1061,7 +1059,10 @@ impl MoqSession {
 		}
 	}
 
-	async fn watch<T>(&self, future: impl std::future::Future<Output = Result<T, MoqError>>) -> Result<T, MoqError> {
+	async fn watch<T: Send>(
+		&self,
+		future: impl std::future::Future<Output = Result<T, MoqError>> + Send,
+	) -> Result<T, MoqError> {
 		self.publisher
 			.inner()
 			.driver
@@ -1103,7 +1104,6 @@ impl MoqSession {
 	/// resolve this; watch [`state_changed`](Self::state_changed) for those. A server-accepted
 	/// session reports a requested drain's result, otherwise the session's close reason.
 	pub async fn closed(&self) -> Result<(), MoqError> {
-		// We have a task to run all of the closed calls juuuuust so they use the same tokio runtime.
 		let terminal = self
 			.watch(self.closed.run(|inner| async move {
 				match &*inner {

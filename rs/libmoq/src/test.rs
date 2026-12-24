@@ -7859,6 +7859,99 @@ fn video_raw_publish_consume() {
 	assert_eq!(moq_origin_close(origin), 0);
 }
 
+/// A simulcast rung written while nobody watches it stays in the catalog and publishes nothing;
+/// its first viewer starts at the first frame written after it joined.
+#[test]
+fn an_unwatched_video_rung_publishes_nothing() {
+	let (bandwidth, _estimate) = test_allocator();
+	let origin = id(moq_origin_create());
+	let path = b"video-rung-demand-test";
+	let broadcast = publish_broadcast(origin, path);
+
+	let input = moq_video_encoder_input {
+		format: moq_video_pixel_format::MOQ_VIDEO_PIXEL_FORMAT_RGBA as u32,
+		width: 320,
+		height: 240,
+		framerate: moq_video_frame_rate {
+			numerator: 30,
+			denominator: 1,
+		},
+	};
+	let encode = |name: &[u8], bitrate, lower| {
+		let output = moq_video_encoder_output {
+			codec: moq_video_codec::MOQ_VIDEO_CODEC_H264 as u32,
+			bitrate,
+			join_us: 0,
+			backend: moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE as u32,
+			encoder: std::ptr::null(),
+			encoder_len: 0,
+		};
+		let options = moq_video_encode_options { bandwidth, lower };
+		id(unsafe { moq_encode_video(broadcast, name.as_ptr().cast(), name.len(), &input, &output, &options) })
+	};
+	let low = encode(b"low", 500_000, 0);
+	let high = encode(b"high", 1_000_000, low);
+	let rgba = gray_rgba(320, 240);
+	let write = |index: u64| {
+		let frame = moq_video_encoder_frame {
+			timestamp: micros(index * 33_333),
+			data: rgba.as_ptr(),
+			data_size: rgba.len(),
+		};
+		assert_eq!(unsafe { moq_encode_video_frame(high, &frame) }, 0);
+	};
+	for index in 0..5 {
+		write(index);
+	}
+
+	let consume = request_broadcast(origin, path);
+	let catalog_cb = Callback::new();
+	let catalog_task = id(unsafe { moq_consume_catalog(consume, 0, Some(channel_callback), catalog_cb.ptr) });
+	let catalog_id = id(catalog_cb.recv());
+	let decoder = moq_video_decoder_output {
+		delay: moq_delay {
+			max_us: 10_000_000,
+			..moq_delay::default()
+		},
+		format: moq_video_pixel_format::MOQ_VIDEO_PIXEL_FORMAT_I420 as u32,
+		..Default::default()
+	};
+	// Renditions are listed by name, so the first is "high".
+	let frame_cb = Callback::new();
+	let consumer = id(unsafe { moq_decode_video(catalog_id, 0, &decoder, Some(channel_callback), frame_cb.ptr) });
+	wait_video_viewer(high);
+	for index in 5..25 {
+		write(index);
+	}
+
+	let first = id(frame_cb.recv());
+	assert_eq!(
+		video_frame(first).timestamp,
+		micros(5 * 33_333),
+		"an unwatched frame was published"
+	);
+	assert_eq!(moq_decode_video_read_free(first), 0);
+	assert_eq!(moq_decode_video_cancel(consumer), 0);
+	loop {
+		let code = frame_cb.recv();
+		if code <= 0 {
+			assert_eq!(code, 0);
+			break;
+		}
+		assert_eq!(moq_decode_video_read_free(id(code)), 0);
+	}
+
+	assert_eq!(moq_consume_catalog_free(catalog_id), 0);
+	assert_eq!(moq_consume_catalog_cancel(catalog_task), 0);
+	assert_eq!(catalog_cb.recv_catalog_terminal(), 0);
+	assert_eq!(moq_consume_close(consume), 0);
+	assert_eq!(moq_encode_video_finish(high), 0);
+	assert_eq!(moq_encode_video_finish(low), 0);
+	assert_eq!(moq_allocator_close(bandwidth), 0);
+	assert_eq!(moq_publish_close(broadcast), 0);
+	assert_eq!(moq_origin_close(origin), 0);
+}
+
 /// A request the decoder cannot honor fails before anything is subscribed, so
 /// no session is needed: an unknown pixel format or start, a half-set or odd size,
 /// and a size whose packed bytes don't fit are all refused, as is a null output.

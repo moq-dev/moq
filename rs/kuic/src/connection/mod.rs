@@ -6,6 +6,7 @@ use std::{
 	convert::TryFrom,
 	fmt, io, mem,
 	net::{IpAddr, SocketAddr},
+	ops::RangeBounds,
 	sync::Arc,
 	task::Poll,
 };
@@ -15,7 +16,7 @@ use frame::StreamMetaVec;
 
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use thiserror::Error;
-use tracing::{debug, error, trace, trace_span, warn};
+use tracing::{debug, error, trace, trace_span};
 
 use crate::{
 	Dir, Duration, Frame, Instant, Limits, LimitsError, MAX_CID_SIZE, MAX_STREAM_COUNT, MAX_TRANSMIT_SIZE,
@@ -44,18 +45,21 @@ mod ack_frequency;
 use ack_frequency::AckFrequencyState;
 
 mod assembler;
+use assembler::Assembler;
 
 mod bandwidth_probe;
 use bandwidth_probe::BandwidthProbe;
 
 mod cid_state;
-use cid_state::{CidState, Cids};
+use cid_state::{CidState, Cids, Retirement};
 
 pub(crate) mod datagram;
 use datagram::DatagramState;
 pub use datagram::Datagrams;
 
 mod keep_alive;
+
+mod lost_packets;
 
 mod mtud;
 mod multipath;
@@ -91,11 +95,13 @@ mod sent_packets;
 pub use sent_packets::Bench as BenchSentPackets;
 mod slots;
 mod spaces;
+mod state;
 #[cfg(any(test, feature = "_fuzz"))]
 pub(crate) use spaces::Retransmits;
 use spaces::{
 	NumberSpace, PacketNumberFilter, PacketSpace, PacketSpaces, SendableFrames, SentPacket, Spaces, ThinRetransmits,
 };
+use state::{Phase, State};
 
 mod stats;
 use stats::Counters;
@@ -245,10 +251,7 @@ pub(crate) struct Conn<R: Route> {
 	ping_interval: Option<Duration>,
 	/// How much earlier than [`Self::probe_interval`] this connection probes
 	keep_alive_jitter: keep_alive::Jitter,
-	/// The peer went unheard for [`keep_alive::stale_after`] the probe interval
-	stale: bool,
-	/// When the peer was last heard: the latest authenticated packet
-	heard: Instant,
+	liveness: keep_alive::Liveness,
 	timers: TimerTable,
 	/// Number of packets received which could not be authenticated
 	authentication_failures: u64,
@@ -318,7 +321,7 @@ impl<R: Route> Conn<R> {
 			crypto: Some(crypto.initial_keys(init_cid, side)),
 			..PacketSpace::new()
 		};
-		let state = State::Handshake(state::Handshake {
+		let state = State::new(state::Handshake {
 			rem_cid_set: side.is_server(),
 			expected_token: Bytes::new(),
 			client_hello: None,
@@ -387,9 +390,8 @@ impl<R: Route> Conn<R> {
 				Some(dur) => Some(Duration::from_millis(dur.0)),
 			},
 			ping_interval: config.limits.ping_interval,
-			keep_alive_jitter: keep_alive::Jitter::new(&init_cid),
-			stale: false,
-			heard: now,
+			keep_alive_jitter: keep_alive::Jitter::new(&init_cid, side),
+			liveness: keep_alive::Liveness::new(now),
 			timers: TimerTable::default(),
 			authentication_failures: 0,
 			early_1rtt: Vec::new(),
@@ -424,6 +426,7 @@ impl<R: Route> Conn<R> {
 			stats: Counters::default(),
 			version,
 		};
+		this.streams.set_initial_bidi_window(this.config.initial_bidi_window());
 		R::set_local_ip(&mut this, R::ZERO, local_ip);
 		// The caps take the live path, so the initial window counts as credit already granted.
 		let rates = Limits {
@@ -489,7 +492,13 @@ impl<R: Route> Conn<R> {
 
 	#[must_use]
 	pub fn poll_endpoint_events(&mut self) -> Option<EndpointEvent> {
-		self.endpoint_events.pop_front().map(EndpointEvent)
+		let event = self.endpoint_events.pop_front()?;
+		debug_assert!(
+			!matches!(event, EndpointEventInner::Drained) || self.endpoint_events.is_empty(),
+			"the endpoint heard {:?} after the connection drained",
+			self.endpoint_events,
+		);
+		Some(EndpointEvent(event))
 	}
 
 	#[must_use]
@@ -552,6 +561,14 @@ impl<R: Route> Conn<R> {
 	#[cfg(feature = "_quiesce")]
 	pub fn abandon_quiesce(&mut self, code: VarInt, keep: &[StreamId]) {
 		self.quiesce_abandon(code, keep)
+	}
+
+	#[cfg(feature = "_quiesce")]
+	pub fn discard_unread(&mut self) {
+		if self.state.is_closed() {
+			self.datagrams = DatagramState::default();
+			self.streams.discard_unread(&mut self.spaces.data.pending);
+		}
 	}
 
 	/// The body of `abandon_quiesce`; see [`Self::quiesce_poll`].
@@ -824,12 +841,12 @@ impl<R: Route> Conn<R> {
 		}
 
 		// Check whether we need to send a close message
-		let close = match self.state {
-			State::Drained => {
+		let close = match *self.state.phase() {
+			Phase::Drained => {
 				self.paths[path].app_limited = true;
 				return None;
 			}
-			State::Draining { send_close } | State::Closed(state::Closed { send_close, .. }) => {
+			Phase::Draining { send_close } | Phase::Closed { send_close, .. } => {
 				// `send_close` is only reset once the associated packet had been
 				// encoded successfully. The close goes on the data path alone.
 				if !send_close || !DATA {
@@ -920,6 +937,12 @@ impl<R: Route> Conn<R> {
 			if space_id == SpaceId::Data {
 				can_send.acks |= route_due.acks;
 				can_send.other |= route_due.other;
+				// An endpoint only acknowledging needs evidence that its replies get through (RFC 9000
+				// §13.2.4), and a PING riding an ACK saves the datagram the keep-alive timer would send
+				if DATA && can_send.acks && !can_send.other && !close && self.wants_proof(now) {
+					self.paths[path].spaces[space_id].ping_pending = true;
+					can_send.other = true;
+				}
 			}
 			// The packet still being built isn't in flight yet; assume it gets padded to fill
 			// the segment
@@ -1408,8 +1431,8 @@ impl<R: Route> Conn<R> {
 					}
 				} else if buf.len() + frame::ConnectionClose::SIZE_BOUND <= builder.max_size {
 					let max_frame_size = builder.max_size - buf.len();
-					match &self.state {
-						State::Closed(state::Closed { reason, .. }) => {
+					match self.state.phase() {
+						Phase::Closed { reason, .. } => {
 							if space_id == SpaceId::Data || reason.is_transport_layer() {
 								reason.encode(buf, max_frame_size)
 							} else {
@@ -1421,7 +1444,7 @@ impl<R: Route> Conn<R> {
 								.encode(buf, max_frame_size)
 							}
 						}
-						State::Draining { .. } => frame::ConnectionClose {
+						Phase::Draining { .. } => frame::ConnectionClose {
 							error_code: TransportErrorCode::NO_ERROR,
 							frame_type: None,
 							reason: String::new(),
@@ -2005,15 +2028,19 @@ impl<R: Route> Conn<R> {
 			trace!(timer = ?timer, "timeout");
 			match timer {
 				Timer::Idle => unreachable!("handled ahead of the paths"),
-				Timer::Close => {
-					self.state = State::Drained;
-					self.report_draining();
-					self.endpoint_events.push_back(EndpointEventInner::Drained);
-				}
+				Timer::Close => self.drain(),
 				Timer::Stale => {
-					if !mem::replace(&mut self.stale, true) {
-						debug!("peer is stale");
-						self.streams.waits.wake_stale();
+					if let Some(interval) = self.stale_interval() {
+						match self.liveness.stale_deadline(interval) {
+							// Only ACK progress moves the timer, so it may fire early
+							Some(at) if at > now => self.timers.set(Timer::Stale, at),
+							Some(_) => {
+								self.liveness.on_timeout(now, interval);
+								debug!("peer is stale");
+								self.streams.waits.wake_stale();
+							}
+							None => {}
+						}
 					}
 				}
 				Timer::KeyDiscard => {
@@ -2134,13 +2161,10 @@ impl<R: Route> Conn<R> {
 			// A peer that never answered the handshake will not answer the close either, so
 			// only the close timer would end the connection's activity. The closing period
 			// still answers a late reply; it just no longer holds up a shutdown.
-			let unanswered = matches!(&self.state, State::Handshake(state) if !state.rem_cid_set);
+			let unanswered = matches!(self.state.phase(), Phase::Handshake(state) if !state.rem_cid_set);
 			self.close_common();
 			self.set_close_timer(now);
-			self.state = State::Closed(state::Closed {
-				reason,
-				send_close: true,
-			});
+			self.state.close(reason, true);
 			if unanswered {
 				self.report_draining();
 			}
@@ -2324,9 +2348,9 @@ impl<R: Route> Conn<R> {
 		self.datagrams().drop_oversized();
 	}
 
-	/// Modify the number of remotely initiated streams that may be concurrently open
+	/// Modify the number of streams each side may have concurrently open
 	///
-	/// No streams may be opened by the peer unless fewer than `count` are already open. Large
+	/// Neither side opens another stream unless fewer than `count` of its own are open. Large
 	/// `count`s increase both minimum and worst-case memory consumption.
 	pub(crate) fn set_max_concurrent_streams(&mut self, dir: Dir, count: VarInt) {
 		self.streams.set_max_concurrent(dir, count);
@@ -2371,7 +2395,7 @@ impl<R: Route> Conn<R> {
 	}
 
 	pub fn is_stale(&self) -> bool {
-		self.stale
+		self.liveness.is_stale()
 	}
 
 	pub fn poll_stale(&mut self, waiter: &kio::Waiter, stale: bool) -> Poll<bool> {
@@ -2492,6 +2516,10 @@ impl<R: Route> Conn<R> {
 		p.spaces[space].newly_acked(&p.packet_number_filter, space, &ack, &mut newly_acked)?;
 
 		if newly_acked.is_empty() {
+			let numbers = &mut self.paths[path].spaces[space];
+			if numbers.ecn_prior_forgotten != 0 {
+				numbers.on_forgotten_marks(ack.ecn);
+			}
 			if response_heard && let Some(conn) = R::many(self) {
 				conn.on_response_heard(now, R::id(path));
 			}
@@ -2507,6 +2535,9 @@ impl<R: Route> Conn<R> {
 				{
 					conn.on_forgotten_acked(now, R::id(path));
 				}
+				if space == SpaceId::Data && self.paths[path].forgot_probe(ack.largest) {
+					self.on_ack_progress(now, path, now);
+				}
 				self.set_loss_detection_timer(now, path);
 			}
 			if open {
@@ -2516,8 +2547,10 @@ impl<R: Route> Conn<R> {
 		}
 
 		let mut ack_eliciting_acked = false;
-		// Newly acknowledged packets sent marked on this path, which the peer's ECN counts cover
+		// Newly acknowledged packets sent marked, which the peer's ECN counts cover, on this path and
+		// on an earlier one
 		let mut ecn_acked = 0;
+		let mut ecn_acked_prior = 0;
 		let mut acked = mem::take(&mut self.acked);
 		acked.clear();
 		// This end's PATH_ABANDONs the peer now holds, whose path IDs may return their credit
@@ -2531,7 +2564,7 @@ impl<R: Route> Conn<R> {
 			}
 			if let Some(info) = self.paths[path].spaces[space].sent_packets.remove(packet) {
 				if let Some(acked) = info.largest_acked {
-					if let State::Handshake(state) = &mut self.state {
+					if let Some(state) = self.state.handshake_mut() {
 						state.ack_heard |= space == SpaceId::Handshake;
 					}
 					// Assume ACKs for all packets below the largest acknowledged in `packet` have
@@ -2547,6 +2580,7 @@ impl<R: Route> Conn<R> {
 				let numbers = &mut self.paths[path].spaces[space];
 				// One an earlier path or controller sent may carry a mark that isn't this one's
 				if info.ecn && (!this_path || packet < numbers.controller_since) {
+					ecn_acked_prior += u64::from(!this_path);
 					numbers.on_prior_path_acked(ack.ecn);
 				}
 
@@ -2619,7 +2653,23 @@ impl<R: Route> Conn<R> {
 			conn.on_response_heard(now, R::id(path));
 		}
 
+		if open && space == SpaceId::Data {
+			let p = &self.paths[path];
+			if ack_eliciting_acked || (new_largest && !largest_tracked && p.forgot_probe(ack.largest)) {
+				self.on_ack_progress(now, path, now);
+			} else if new_largest && largest_tracked {
+				// Nothing makes the peer acknowledge an ACK-only packet promptly, so its ACK proves only
+				// that the peer heard us as that left
+				self.on_ack_progress(now, path, p.spaces[space].largest_acked_packet_sent);
+			}
+		}
+
 		// Explicit congestion notification
+		let numbers = &mut self.paths[path].spaces[space];
+		numbers.ecn_accounted += ecn_acked + ecn_acked_prior;
+		if numbers.ecn_prior_forgotten != 0 {
+			numbers.on_forgotten_marks(ack.ecn);
+		}
 		if open && self.paths[path].data.sending_ecn {
 			if let Some(ecn) = ack.ecn {
 				// We only examine ECN counters from ACKs that we are certain we received in transmit
@@ -2693,16 +2743,20 @@ impl<R: Route> Conn<R> {
 
 		// Update state for confirmed delivery of frames
 		if let Some(retransmits) = info.retransmits.get() {
-			for &(id, reliable_size) in retransmits.reset_stream.iter() {
-				self.streams.reset_acked(id, reliable_size);
+			for (&id, &reliable_size) in &retransmits.reset_stream {
+				self.streams
+					.reset_acked(id, reliable_size, &mut self.spaces.data.pending);
+			}
+			for frame in &retransmits.stop_sending {
+				self.streams.stop_sending_acked(frame.id);
 			}
 		}
 
 		for frame in info.stream_frames {
 			let id = frame.id;
 			// A reset held for a peer without RESET_STREAM_AT goes out once it holds the data
-			if let Some(reliable_size) = self.streams.received_ack_of(frame) {
-				self.spaces.data.pending.reset_stream.push((id, reliable_size));
+			if let Some(reliable_size) = self.streams.received_ack_of(frame, &mut self.spaces.data.pending) {
+				self.spaces.data.pending.reset_stream.insert(id, reliable_size);
 			}
 		}
 		acked
@@ -3137,17 +3191,20 @@ impl<R: Route> Conn<R> {
 		// Only a protected packet is the peer's word: anyone on the path can send a Retry or a
 		// Version Negotiation packet.
 		if packet.is_some() {
-			self.heard = self.heard.max(now);
+			self.liveness.heard = self.liveness.heard.max(now);
 			self.paths[path].route.on_heard(now);
-			if mem::take(&mut self.stale) {
+			if self.liveness.is_stale()
+				&& let Some(interval) = self.stale_interval()
+				&& self.liveness.on_heard(now, interval)
+			{
 				debug!("peer is live again");
 				self.streams.waits.wake_stale();
+				self.arm_stale();
 			}
 			// Only a packet on the path itself keeps it from idling out
 			if let Some(conn) = R::many(self) {
 				conn.reset_path_idle(now, R::id(path));
 			}
-			self.arm_keep_alive(Some(path));
 		}
 		if packet.is_some() || self.is_handshaking() {
 			self.reset_idle_timeout(now, space_id);
@@ -3192,67 +3249,130 @@ impl<R: Route> Conn<R> {
 	}
 
 	fn reset_idle_timeout(&mut self, now: Instant, space: SpaceId) {
-		let timeout = match &self.state {
-			state if state.is_closed() => None,
-			State::Handshake(_) => Some(self.config.handshake_timeout),
-			_ => self.idle_timeout,
+		let timeout = match self.state.phase() {
+			// This end's own bound, taken as configured
+			Phase::Handshake(_) => Some(self.config.handshake_timeout),
+			// At least three probe timeouts, so a lost probe can be repaired (RFC 9000 section 10.1)
+			Phase::Established => self
+				.idle_timeout
+				.map(|timeout| cmp::max(timeout, 3 * self.max_pto(space))),
+			Phase::Closed { .. } | Phase::Draining { .. } | Phase::Drained => None,
 		};
 		// A deadline too far out to represent never fires.
-		let deadline = timeout.and_then(|timeout| now.checked_add(cmp::max(timeout, 3 * self.max_pto(space))));
+		let deadline = timeout.and_then(|timeout| now.checked_add(timeout));
 		match deadline {
 			Some(deadline) => self.timers.set(Timer::Idle, deadline),
 			None => self.timers.stop(Timer::Idle),
 		}
 	}
 
+	/// An ACK of `path` proved the peer heard us at `heard_us` or later. Count only flight left after
+	/// this ACK's loss detection, on the current data path.
+	fn on_ack_progress(&mut self, now: Instant, path: R::Path, heard_us: Instant) {
+		let data_path = R::data_path(self);
+		let p = &self.paths[data_path];
+		let remaining = p.data.in_flight.ack_eliciting > 0 && p.spaces[SpaceId::Data].has_in_flight();
+		if self
+			.liveness
+			.on_ack_progress(now, heard_us, R::id(path) == R::id(data_path), remaining)
+		{
+			self.streams.waits.wake_stale();
+		}
+		self.arm_keep_alive(Some(path));
+	}
+
+	/// Whether an ACK about to go out should ask for one back, see [`keep_alive::Liveness::wants_proof`]
+	///
+	/// Out of line, as `transmit_on` runs for every packet but asks only for one that is all ACKs.
+	#[inline(never)]
+	fn wants_proof(&self, now: Instant) -> bool {
+		self.probe_interval()
+			.is_some_and(|interval| self.liveness.wants_proof(now, interval))
+	}
+
 	/// The interval to probe an unheard peer at, once established: the configured
 	/// [`Limits::ping_interval`] if it is shorter than the effective idle timeout, else one
 	/// derived from that timeout (see [`transport::ping_interval`])
+	///
+	/// The peer can only shorten it: never longer than [`Self::stale_interval`], or a healthy idle
+	/// peer would turn stale before its probe.
 	fn probe_interval(&self) -> Option<Duration> {
-		match &self.state {
-			State::Established => {
+		let interval = self.interval_within(self.idle_timeout)?;
+		match self.config.idle_timeout {
+			// The negotiated timeout is no longer than ours, so neither is the interval
+			Some(_) => Some(interval),
+			None => self.stale_interval().map(|stale| interval.min(stale)),
+		}
+	}
+
+	/// The interval the peer turns stale after twice of, once established: what
+	/// [`Self::probe_interval`] would be if the peer advertised no idle timeout
+	///
+	/// A peer advertising a short one is probed sooner, but doesn't decide when it counts as stale.
+	fn stale_interval(&self) -> Option<Duration> {
+		self.interval_within(self.config.idle_timeout)
+	}
+
+	/// The interval to probe at under `idle_timeout`
+	fn interval_within(&self, idle_timeout: Option<Duration>) -> Option<Duration> {
+		match self.state.phase() {
+			Phase::Established => {
 				// The deadline the idle timer keeps (see `reset_idle_timeout`), never under three
 				// probe timeouts, so a peer advertising a tiny idle timeout can't set the probe rate.
 				// Our PTO counts the peer's max_ack_delay while its idle timer counts ours, so a peer
 				// pairing a tiny idle timeout with a far larger max_ack_delay can time out between our
 				// probes. Left as is: only a peer that sends nothing itself is hit, it closes only its own
 				// connection, and RFC 9000 section 10.1.2 leaves keep-alive to the end that wants it.
-				let idle_timeout = self
-					.idle_timeout
-					.map(|timeout| cmp::max(timeout, 3 * self.max_pto(SpaceId::Data)));
+				let idle_timeout = idle_timeout.map(|timeout| cmp::max(timeout, 3 * self.max_pto(SpaceId::Data)));
 				Some(transport::ping_interval(self.ping_interval, idle_timeout))
 			}
 			_ => None,
 		}
 	}
 
-	/// Arm the probe timer of `heard`, the path the peer was just heard on, and the connection's
-	/// stale timer, from when the peer was last heard; every path's probe timer when `heard` is
-	/// `None`, as when the probe interval itself may have changed
+	/// When `path` is next due a probe: once the peer has been unheard on it for the jittered
+	/// interval or, on the data path, once [`keep_alive::Liveness::outbound_due`] says so, and no
+	/// sooner than the jittered interval after the last ack-eliciting send
 	///
-	/// Each path's timer runs from its own last hearing, so re-arming a quiet one for a packet on
-	/// another would put its deadline back in the past and fire it again for each such packet.
-	#[inline]
-	fn arm_keep_alive(&mut self, heard: Option<R::Path>) {
+	/// `None` for a deadline too far out to represent, which never fires.
+	fn keep_alive_due(&self, path: R::Path, interval: Duration) -> Option<Instant> {
+		let after = self.keep_alive_jitter.probe_after(interval);
+		let p = &self.paths[path];
+		let mut due = p.route.heard(self.liveness.heard).checked_add(after)?;
+		if R::id(path) == R::id(R::data_path(self))
+			&& let Some(outbound) = self.liveness.outbound_due(interval)
+		{
+			due = due.min(outbound);
+		}
+		match p.spaces[SpaceId::Data].time_of_last_ack_eliciting_packet {
+			Some(sent) => Some(due.max(sent.checked_add(after)?)),
+			None => Some(due),
+		}
+	}
+
+	/// Arm the probe timer of `path`, or of every path when `None`, and the connection's stale timer
+	///
+	/// Called when ACK progress or the probe interval changes them. Packets heard or sent since only
+	/// put the deadlines off, so neither pays for a timer: each is checked again when it fires, which
+	/// is also when a path that took over the data picks up the probe it now owes.
+	fn arm_keep_alive(&mut self, path: Option<R::Path>) {
 		let Some(interval) = self.probe_interval() else {
 			self.paths.for_each_mut(|p| p.timers.stop(PathTimer::KeepAlive));
 			self.timers.stop(Timer::Stale);
 			return;
 		};
-		let connection = self.heard;
-		let after = self.keep_alive_jitter.probe_after(interval);
 		let arm = |conn: &mut Self, path| {
 			if path != R::ZERO && !conn.sends_on(path) {
 				return;
 			}
+			let due = conn.keep_alive_due(path, interval);
 			let p = &mut conn.paths[path];
-			// A deadline too far out to represent never fires.
-			match p.route.heard(connection).checked_add(after).filter(|_| p.is_open()) {
+			match due.filter(|_| p.is_open()) {
 				Some(at) => p.timers.set(PathTimer::KeepAlive, at),
 				None => p.timers.stop(PathTimer::KeepAlive),
 			}
 		};
-		match heard {
+		match path {
 			Some(path) => arm(self, path),
 			None => {
 				let mut next = Some(self.paths.lowest());
@@ -3262,36 +3382,36 @@ impl<R: Route> Conn<R> {
 				}
 			}
 		}
-		match self.heard.checked_add(keep_alive::stale_after(interval)) {
-			Some(at) if !self.stale => self.timers.set(Timer::Stale, at),
+		self.arm_stale();
+	}
+
+	fn arm_stale(&mut self) {
+		let deadline = self
+			.stale_interval()
+			.and_then(|interval| self.liveness.stale_deadline(interval));
+		match deadline {
+			Some(at) => self.timers.set(Timer::Stale, at),
 			_ => self.timers.stop(Timer::Stale),
 		}
 	}
 
-	/// Probe the unheard peer, unless something ack-eliciting went out within the probe interval,
-	/// then check again an interval after the latest
+	/// Probe `path` if it is due by now ([`Self::keep_alive_due`]), then check again when it next is
 	///
 	/// Even a capped PTO can exceed the probe interval on a long path. Keep probing at the
 	/// requested interval when the congestion window is full or nothing is in flight.
 	fn probe(&mut self, now: Instant, path: R::Path) {
-		let Some(after) = self
-			.probe_interval()
-			.map(|interval| self.keep_alive_jitter.probe_after(interval))
-		else {
+		let Some(interval) = self.probe_interval() else {
 			return;
 		};
-		let sent = self.paths[path].spaces[SpaceId::Data].time_of_last_ack_eliciting_packet;
-		match sent.and_then(|sent| sent.checked_add(after)).filter(|&at| at > now) {
-			Some(at) => self.paths[path].timers.set(PathTimer::KeepAlive, at),
-			None => {
-				trace!("queueing keep-alive probe");
-				// See `send_keep_alive_probe` for why it skips the congestion window and pacer.
-				self.paths[path].keep_alive_probe = true;
-				match now.checked_add(after) {
-					Some(at) => self.paths[path].timers.set(PathTimer::KeepAlive, at),
-					None => self.paths[path].timers.stop(PathTimer::KeepAlive),
-				}
-			}
+		let mut due = self.keep_alive_due(path, interval);
+		if due.is_some_and(|at| at <= now) {
+			trace!("queueing keep-alive probe");
+			// See `send_keep_alive_probe` for why it skips the congestion window and pacer.
+			self.paths[path].keep_alive_probe = true;
+			due = now.checked_add(self.keep_alive_jitter.probe_after(interval));
+		}
+		if let Some(at) = due {
+			self.paths[path].timers.set(PathTimer::KeepAlive, at);
 		}
 	}
 
@@ -3415,12 +3535,10 @@ impl<R: Route> Conn<R> {
 		let path = R::ZERO;
 		self.paths[path].data.total_recvd = len as u64;
 
-		match &mut self.state {
-			State::Handshake(state) => {
-				state.expected_token = packet.header.token.clone();
-			}
-			_ => unreachable!("first packet must be delivered in Handshake state"),
-		}
+		self.state
+			.handshake_mut()
+			.expect("first packet must be delivered in Handshake state")
+			.expected_token = packet.header.token.clone();
 
 		self.on_packet_authenticated(
 			PacketTime::live(now),
@@ -3441,7 +3559,7 @@ impl<R: Route> Conn<R> {
 		)?;
 		// The first packet can already close the connection, as a client's close sent before
 		// its first flight reached us, which needs the bookkeeping of any other packet.
-		self.finish_packet(now, path, remote, Ok(()), false, false);
+		self.finish_packet(now, path, remote, Ok(()), false);
 		// A packet coalesced behind may complete the handshake, as a peer's Finished can, which
 		// moves the connection with the rest of the datagram. The path took this datagram's
 		// address, so all of it counts.
@@ -3466,12 +3584,7 @@ impl<R: Route> Conn<R> {
 		Ok(None)
 	}
 
-	fn read_crypto(
-		&mut self,
-		space: SpaceId,
-		crypto: &frame::Crypto,
-		payload_len: usize,
-	) -> Result<(), TransportError> {
+	fn read_crypto(&mut self, space: SpaceId, crypto: &frame::Crypto) -> Result<(), TransportError> {
 		let expected = if !self.state.is_handshake() {
 			SpaceId::Data
 		} else if self.highest_space == SpaceId::Initial {
@@ -3487,7 +3600,7 @@ impl<R: Route> Conn<R> {
 
 		let end = crypto.offset + crypto.data.len() as u64;
 		if space < expected && end > self.spaces[space].crypto_stream.bytes_read() {
-			warn!("received new {:?} CRYPTO data when expecting {:?}", space, expected);
+			debug!("received new {:?} CRYPTO data when expecting {:?}", space, expected);
 			return Err(TransportError::PROTOCOL_VIOLATION(
 				"new data at unexpected encryption level",
 			));
@@ -3503,9 +3616,7 @@ impl<R: Route> Conn<R> {
 			return Err(TransportError::CRYPTO_BUFFER_EXCEEDED(""));
 		}
 
-		space
-			.crypto_stream
-			.insert(crypto.offset, crypto.data.clone(), payload_len);
+		space.crypto_stream.insert(crypto.offset, &crypto.data);
 
 		while let Some(chunk) = space.crypto_stream.read(usize::MAX) {
 			trace!("consumed {} CRYPTO bytes", chunk.len());
@@ -3542,7 +3653,7 @@ impl<R: Route> Conn<R> {
 			}
 			let offset = self.spaces[space].crypto_offset;
 			let outgoing = Bytes::from(outgoing);
-			if let State::Handshake(state) = &mut self.state
+			if let Some(state) = self.state.handshake_mut()
 				&& space == SpaceId::Initial
 				&& offset == 0
 				&& self.side.is_client()
@@ -3678,7 +3789,7 @@ impl<R: Route> Conn<R> {
 		remote: SocketAddr,
 		local_ip: Option<IpAddr>,
 		ecn: Option<EcnCodepoint>,
-		partial_decode: PartialDecode,
+		mut partial_decode: PartialDecode,
 	) -> Step {
 		// Keep established traffic on the direct path (wire_decode).
 		if !self.state.is_handshake() || !self.side.is_client() {
@@ -3690,6 +3801,8 @@ impl<R: Route> Conn<R> {
 				self.recover_crypto_early(now, path, Missing::Theirs);
 			}
 			if self.undecryptable.len() < MAX_UNDECRYPTABLE_PACKETS {
+				// The limit counts packets, so each holds only its own bytes
+				partial_decode.detach();
 				self.undecryptable.push(UndecryptablePacket {
 					received: now,
 					arrival: self.arrival,
@@ -3744,7 +3857,13 @@ impl<R: Route> Conn<R> {
 
 		let handshaking = self.state.is_handshake();
 		let was_closed = self.state.is_closed();
-		let was_drained = self.state.is_drained();
+		if was_closed && self.state.is_draining() {
+			// The connection reads nothing more, but the peer's reset ends the draining period early
+			if stateless_reset {
+				self.drain();
+			}
+			return Step::Next;
+		}
 
 		let decrypted = match packet {
 			None => Err(None),
@@ -3758,7 +3877,11 @@ impl<R: Route> Conn<R> {
 				Err(Error::Reset)
 			}
 			Err(Some(e)) => {
-				warn!("illegal packet: {}", e);
+				debug!("illegal packet: {}", e);
+				// A closed connection answers only the packets it accepts
+				if was_closed {
+					return Step::Next;
+				}
 				Err(e.into())
 			}
 			Err(None) => {
@@ -3777,7 +3900,7 @@ impl<R: Route> Conn<R> {
 					return Step::Next;
 				}
 			}
-			Ok((packet, number)) => {
+			Ok((mut packet, number)) => {
 				let span = match number {
 					Some(pn) => trace_span!("recv", space = ?packet.header.space(), pn),
 					None => trace_span!("recv", space = ?packet.header.space()),
@@ -3803,6 +3926,11 @@ impl<R: Route> Conn<R> {
 						if self.side.is_server() {
 							self.recover_crypto_early(now, path, Missing::Theirs);
 						}
+						// The limit counts packets, so each holds only its own bytes. Not
+						// `Bytes::copy_from_slice`, whose second caller here would move it out of
+						// line for every received DATAGRAM frame.
+						packet.header_data = packet.header_data.to_vec().into();
+						packet.payload = BytesMut::from(&packet.payload[..]);
 						self.early_1rtt.push(EarlyPacket {
 							received: time.received,
 							arrival: self.arrival,
@@ -3818,14 +3946,14 @@ impl<R: Route> Conn<R> {
 					return Step::Next;
 				} else {
 					if let Header::Initial(InitialHeader { token, .. }) = &packet.header
-						&& let State::Handshake(hs) = &self.state
+						&& let Phase::Handshake(hs) = self.state.phase()
 						&& self.side.is_server()
 						&& token != &hs.expected_token
 					{
 						// Clients must send the same retry token in every Initial. Initial
 						// packets can be spoofed, so we discard rather than killing the
 						// connection.
-						warn!("discarding Initial with invalid retry token");
+						debug!("discarding Initial with invalid retry token");
 						return Step::Next;
 					}
 
@@ -3834,7 +3962,7 @@ impl<R: Route> Conn<R> {
 			}
 		};
 
-		self.finish_packet(now, path, remote, result, was_closed, was_drained);
+		self.finish_packet(now, path, remote, result, was_closed);
 
 		// The handshake completed on this packet, which is authenticated: the one place a
 		// connection becomes established
@@ -3891,7 +4019,6 @@ impl<R: Route> Conn<R> {
 			let _guard = trace_span!("recv", space = ?SpaceId::Data, pn = early.number).entered();
 			trace!("processing short packet buffered during handshake");
 			let was_closed = self.state.is_closed();
-			let was_drained = self.state.is_drained();
 			// Only path 0 runs during the handshake
 			let arrival = mem::replace(&mut self.arrival, early.arrival);
 			let result = self.process_authenticated_packet(
@@ -3907,7 +4034,7 @@ impl<R: Route> Conn<R> {
 				early.packet,
 			);
 			self.arrival = arrival;
-			self.finish_packet(now, R::ZERO, early.remote, result, was_closed, was_drained);
+			self.finish_packet(now, R::ZERO, early.remote, result, was_closed);
 		}
 	}
 
@@ -3997,6 +4124,7 @@ impl<R: Route> Conn<R> {
 	}
 
 	/// Apply the state transitions that follow processing a packet
+	#[inline(always)]
 	fn finish_packet(
 		&mut self,
 		now: Instant,
@@ -4004,65 +4132,65 @@ impl<R: Route> Conn<R> {
 		remote: SocketAddr,
 		result: Result<(), Error>,
 		was_closed: bool,
-		was_drained: bool,
+	) {
+		// Almost every packet leaves the connection open, which keeps the rest out of line
+		if result.is_err() || self.state.is_closed() {
+			self.finish_closing(now, path, remote, result, was_closed);
+		}
+	}
+
+	/// [`Self::finish_packet`] for one that closes the connection, or arrived on a closed one
+	#[cold]
+	#[inline(never)]
+	fn finish_closing(
+		&mut self,
+		now: Instant,
+		path: R::Path,
+		remote: SocketAddr,
+		result: Result<(), Error>,
+		was_closed: bool,
 	) {
 		// State transitions for error cases
-		if let Err(Error::Reset) = result
-			&& matches!(self.state, State::Closed(_) | State::Draining { .. } | State::Drained)
-		{
-			// Preserve the original close reason once the connection has closed.
-			self.state = State::Drained;
-		} else if let Err(conn_err) = result {
+		if let Err(conn_err) = result {
 			self.lose(conn_err.clone());
-			self.state = match conn_err {
-				Error::ApplicationClosed(reason) => State::closed(reason),
-				Error::ConnectionClosed(reason) => State::closed(reason),
+			match conn_err {
+				Error::ApplicationClosed(reason) => self.state.close(reason, false),
+				Error::ConnectionClosed(reason) => self.state.close(reason, false),
 				Error::Reset
 				| Error::TransportError(TransportError {
 					code: TransportErrorCode::AEAD_LIMIT_REACHED,
 					..
-				}) => State::Drained,
+				}) => self.drain(),
 				Error::TimedOut | Error::HandshakeTimeout => {
 					unreachable!("timeouts aren't generated by packet processing");
 				}
 				Error::TransportError(err) => {
 					debug!("closing connection due to transport error: {}", err);
-					State::closed(err)
+					self.state.close(err, false);
 				}
-				Error::VersionMismatch => State::Draining { send_close: false },
+				Error::VersionMismatch => self.state.start_draining(false),
 				Error::LocallyClosed { .. } => {
 					unreachable!("LocallyClosed isn't generated by packet processing");
 				}
 				Error::CidsExhausted => {
 					unreachable!("CidsExhausted isn't generated by packet processing");
 				}
-			};
+			}
 		}
 
-		if !was_closed && self.state.is_closed() {
+		if !was_closed {
 			self.close_common();
 			if !self.state.is_drained() {
 				self.set_close_timer(now);
 			}
 		}
-		if matches!(self.state, State::Draining { .. } | State::Drained) {
+		if self.state.is_draining() {
 			self.report_draining();
-		}
-		if !was_drained && self.state.is_drained() {
-			self.endpoint_events.push_back(EndpointEventInner::Drained);
-			// Close timer may have been started previously, e.g. if we sent a close and got a
-			// stateless reset in response
-			self.timers.stop(Timer::Close);
 		}
 
 		// Transmit CONNECTION_CLOSE if necessary
-		if !self.state.is_closed() {
-			return;
-		}
 		let on_path = self.paths.get(path).is_some_and(|p| remote == p.data.remote);
-		if let State::Closed(closed) = &mut self.state {
-			closed.send_close = on_path;
-		}
+		self.state.answer(on_path);
 		// The close goes on the data path alone, which may be silent: the path this packet came
 		// on is heard, so the close goes there
 		if on_path
@@ -4083,23 +4211,18 @@ impl<R: Route> Conn<R> {
 		packet: Packet,
 	) -> Result<(), Error> {
 		let now = time.now;
-		if matches!(self.state, State::Closed(_)) {
-			return self.process_closed_packet(packet);
-		}
-		let state = match &mut self.state {
-			State::Established => {
-				match packet.header.space() {
-					SpaceId::Data => self.process_payload(time, path, remote, local_ip, number.unwrap(), packet)?,
-					_ if packet.header.has_frames() => self.process_early_payload(time, path, packet)?,
-					_ => {
-						trace!("discarding unexpected pre-handshake packet");
-					}
+		if self.state.is_established() {
+			match packet.header.space() {
+				SpaceId::Data => self.process_payload(time, path, remote, local_ip, number.unwrap(), packet)?,
+				_ if packet.header.has_frames() => self.process_early_payload(time, path, packet)?,
+				_ => {
+					trace!("discarding unexpected pre-handshake packet");
 				}
-				return Ok(());
 			}
-			State::Closed(_) => unreachable!(),
-			State::Draining { .. } | State::Drained => return Ok(()),
-			State::Handshake(state) => state,
+			return Ok(());
+		}
+		let Some(state) = self.state.handshake_mut() else {
+			return self.process_closed_packet(packet);
 		};
 		// Whether a server Initial was processed or a Retry accepted. Packets the client discards
 		// never count, or a forged Retry would make it ignore the genuine one.
@@ -4177,13 +4300,16 @@ impl<R: Route> Conn<R> {
 				let ConnectionSide::Client { token, .. } = &mut self.side else {
 					unreachable!("we already short-circuited if we're server");
 				};
-				*token = packet.payload.freeze().split_to(token_len);
-				self.state = State::Handshake(state::Handshake {
-					expected_token: Bytes::new(),
-					rem_cid_set: false,
-					client_hello: None,
-					ack_heard: false,
-				});
+				// Kept past the packet, so it holds only its own bytes
+				*token = packet.payload[..token_len].to_vec().into();
+				if let Some(state) = self.state.handshake_mut() {
+					*state = state::Handshake {
+						expected_token: Bytes::new(),
+						rem_cid_set: false,
+						client_hello: None,
+						ack_heard: false,
+					};
+				}
 				Ok(())
 			}
 			Header::Long {
@@ -4238,7 +4364,8 @@ impl<R: Route> Conn<R> {
 				}
 
 				self.streams.waits.connected();
-				self.state = State::Established;
+				self.state.establish();
+				self.liveness = keep_alive::Liveness::new(now);
 				self.report_address(path);
 				// Swap the handshake idle timeout for the negotiated one.
 				self.reset_idle_timeout(now, SpaceId::Data);
@@ -4249,12 +4376,10 @@ impl<R: Route> Conn<R> {
 			Header::Initial(InitialHeader { src_cid: rem_cid, .. }) => {
 				if !state.rem_cid_set {
 					trace!("switching remote CID to {}", rem_cid);
-					let mut state = state.clone();
 					self.cids[R::ZERO].remote_mut().update_initial_cid(rem_cid);
 					self.rem_handshake_cid = rem_cid;
 					self.orig_rem_cid = rem_cid;
 					state.rem_cid_set = true;
-					self.state = State::Handshake(state);
 				} else if rem_cid != self.rem_handshake_cid {
 					debug!(
 						"discarding packet with mismatched remote CID: {} != {}",
@@ -4303,10 +4428,7 @@ impl<R: Route> Conn<R> {
 	#[cold]
 	#[inline(never)]
 	fn process_closed_packet(&mut self, packet: Packet) -> Result<(), Error> {
-		let State::Closed(closed) = &self.state else {
-			unreachable!()
-		};
-		let send_close = closed.send_close;
+		let send_close = self.state.owes_close();
 		for result in frame::Iter::new(packet.payload.freeze(), self.multipath_frames())? {
 			let frame = match result {
 				Ok(frame) => frame,
@@ -4324,7 +4446,7 @@ impl<R: Route> Conn<R> {
 			}
 			if let Frame::Close(_) = frame {
 				trace!("draining");
-				self.state = State::Draining { send_close };
+				self.state.start_draining(send_close);
 				break;
 			}
 		}
@@ -4336,7 +4458,6 @@ impl<R: Route> Conn<R> {
 		debug_assert_ne!(packet.header.space(), SpaceId::Data);
 		let space = packet.header.space();
 		let read = self.spaces[space].crypto_stream.bytes_read();
-		let payload_len = packet.payload.len();
 		let mut ack_eliciting = false;
 		// RFC 10069 section 4 refuses its frames outside 1-RTT packets: decoded, they fall to the
 		// catch-all below, rather than read as unknown types
@@ -4359,7 +4480,7 @@ impl<R: Route> Conn<R> {
 			match frame {
 				Frame::Padding | Frame::Ping => {}
 				Frame::Crypto(frame) => {
-					self.read_crypto(packet.header.space(), &frame, payload_len)?;
+					self.read_crypto(packet.header.space(), &frame)?;
 				}
 				Frame::Ack(ack) if ack.timestamps.is_none() => {
 					self.on_ack_received(time, path, packet.header.space(), ack)?;
@@ -4369,7 +4490,7 @@ impl<R: Route> Conn<R> {
 				// through to the catch-all arm below.
 				Frame::Close(reason @ Close::Connection(_)) => {
 					self.lose(reason.into());
-					self.state = State::Draining { send_close: false };
+					self.state.start_draining(false);
 					return Ok(());
 				}
 				_ => {
@@ -4390,7 +4511,7 @@ impl<R: Route> Conn<R> {
 			}
 		} else if space == SpaceId::Handshake
 			&& self.side.is_server()
-			&& let State::Handshake(state) = &self.state
+			&& let Phase::Handshake(state) = self.state.phase()
 			&& !state.ack_heard
 			&& !self.paths[path].spaces[space].has_in_flight()
 			&& self.spaces[space].pending.crypto.is_empty()
@@ -4429,10 +4550,9 @@ impl<R: Route> Conn<R> {
 		}
 		let mut is_probing_packet = true;
 		let mut close = None;
-		let payload_len = payload.len();
 		// No larger than the datagram that carried it, all its address is known to have sent:
 		// credited to the first PATH_CHALLENGE alone, so more of them in one packet earn no more
-		let mut packet_len = (packet.header_data.len() + payload_len) as u64;
+		let mut packet_len = (packet.header_data.len() + payload.len()) as u64;
 		let mut ack_eliciting = false;
 		let mut frames = frame::Iter::new(payload, self.multipath_frames())?;
 		while let Some((result, frame_size)) = frames.next_with_size() {
@@ -4475,10 +4595,10 @@ impl<R: Route> Conn<R> {
 			}
 			match frame {
 				Frame::Crypto(frame) => {
-					self.read_crypto(SpaceId::Data, &frame, payload_len)?;
+					self.read_crypto(SpaceId::Data, &frame)?;
 				}
 				Frame::Stream(frame) => {
-					if self.streams.received(frame, payload_len)? {
+					if self.streams.received(frame, &mut self.spaces.data.pending)? {
 						self.spaces.data.pending.max_data = true;
 					}
 				}
@@ -4524,7 +4644,8 @@ impl<R: Route> Conn<R> {
 					self.streams.received_max_data(bytes);
 				}
 				Frame::MaxStreamData { id, offset } => {
-					self.streams.received_max_stream_data(id, offset)?;
+					self.streams
+						.received_max_stream_data(id, offset, &mut self.spaces.data.pending)?;
 				}
 				Frame::MaxStreams { dir, count } => {
 					self.streams.received_max_streams(dir, count)?;
@@ -4536,7 +4657,7 @@ impl<R: Route> Conn<R> {
 						err.frame = Some(frame::FrameType::RESET_STREAM_AT);
 						return Err(err);
 					}
-					if self.streams.received_reset(frame)? {
+					if self.streams.received_reset(frame, &mut self.spaces.data.pending)? {
 						self.spaces.data.pending.max_data = true;
 					}
 				}
@@ -4562,8 +4683,11 @@ impl<R: Route> Conn<R> {
 					debug!("peer claims to be blocked opening more than {} {} streams", limit, dir);
 				}
 				Frame::StopSending(frame::StopSending { id, error_code }) => {
-					if let Some(reliable_size) = self.streams.received_stop_sending(id, error_code)? {
-						self.spaces.data.pending.reset_stream.push((id, reliable_size));
+					if let Some(reliable_size) =
+						self.streams
+							.received_stop_sending(id, error_code, &mut self.spaces.data.pending)?
+					{
+						self.spaces.data.pending.reset_stream.insert(id, reliable_size);
 					}
 				}
 				// RFC 10069's PATH_ forms name the path, which ours never do for path 0 but a peer's
@@ -4606,7 +4730,8 @@ impl<R: Route> Conn<R> {
 						return Err(TransportError::FRAME_ENCODING_ERROR("empty token"));
 					}
 					trace!("got new token");
-					token_store.insert(server_name, token);
+					// Kept past the connection, so it holds only its own bytes
+					token_store.insert(server_name, token.to_vec().into());
 				}
 				Frame::Datagram(datagram) => {
 					// Refused before the rate cap is asked, which would otherwise drop it as if
@@ -4664,6 +4789,14 @@ impl<R: Route> Conn<R> {
 					self.paths[path].spaces[SpaceId::Data]
 						.pending_acks
 						.set_immediate_ack_required();
+					// A probe's prompt answer asks for one too when we need proof the peer hears us,
+					// so an idle link settles both directions within a round trip
+					if R::id(path) == R::id(R::data_path(self))
+						&& self.peer_supports_ack_frequency()
+						&& self.wants_proof(now)
+					{
+						self.paths[path].spaces[SpaceId::Data].immediate_ack_pending = true;
+					}
 				}
 				Frame::HandshakeDone => {
 					if self.side.is_server() {
@@ -4767,7 +4900,7 @@ impl<R: Route> Conn<R> {
 		if let Some(reason) = close {
 			self.lose(reason.into());
 			// Reply with a close of our own, the one packet draining allows (RFC 9000 §10.2.2)
-			self.state = State::Draining { send_close: true };
+			self.state.start_draining(true);
 		}
 
 		// The packet may have abandoned its own path, which then migrates nowhere
@@ -4889,6 +5022,9 @@ impl<R: Route> Conn<R> {
 		let p = &mut self.paths[path];
 		p.timers.stop(PathTimer::PathValidation);
 		p.data.challenge = None;
+		// What went to the previous 4-tuple stays tracked, as the ACKs of a healthy flight follow the
+		// peer here, and the ACK of the challenge that validated this one finds the rest lost. The
+		// next migration takes any still left, so no more than one 4-tuple's ever waits.
 		p.prev = None;
 		if let Some(conn) = R::many(self) {
 			conn.report(R::id(path));
@@ -5006,7 +5142,11 @@ impl<R: Route> Conn<R> {
 				)),
 			};
 		};
-		let allow_more_cids = cids.local.on_cid_retirement(sequence, limit)? && replace;
+		let allow_more_cids = match cids.local.on_cid_retirement(sequence, limit)? {
+			// The endpoint heard of it the first time
+			Retirement::Repeat => return Ok(()),
+			Retirement::Retired { replace: room } => room && replace,
+		};
 		if allow_more_cids {
 			cids.local.request(1);
 		}
@@ -5058,6 +5198,7 @@ impl<R: Route> Conn<R> {
 		};
 		bandwidth_probe::report_target(&mut *new_path.congestion, self.bandwidth_probe.target());
 		new_path.challenge = Some(Challenge::new(self.rng.random()));
+		new_path.first_packet = self.paths[path].spaces.data.next_packet_number;
 		let prev_timeout = self.validation_window(path);
 
 		let previous_local_ip = R::local(self, path);
@@ -5073,14 +5214,26 @@ impl<R: Route> Conn<R> {
 		if prev.challenge.is_none()
 			&& let Some(cid) = self.cids[path].remote.as_ref().map(CidQueue::active)
 		{
+			let first_packet = prev.first_packet;
 			prev.challenge = Some(Challenge::new(self.rng.random()));
 			self.paths[path].prev = Some(Box::new((cid, prev, previous_local_ip)));
+			// What the one before it left (`finish_validation`)
+			self.requeue_sent(path, ..first_packet);
+		} else {
+			// The path keeps the 4-tuple it validated before this one, if any, and gives this one up.
+			// With neither kept, nothing counts any packet in flight.
+			let kept = self.paths[path].prev.is_some();
+			self.requeue_sent(path, if kept { prev.first_packet } else { 0 }..);
 		}
 
-		let timeout = cmp::max(self.validation_window(path), prev_timeout);
-		self.paths[path]
-			.timers
-			.set(PathTimer::PathValidation, now.saturating_add(timeout));
+		// A path still waiting for the peer's first connection ID cannot challenge the address yet:
+		// `Conn::start_path` starts its window once that arrives
+		if self.sends_on(path) {
+			let timeout = cmp::max(self.validation_window(path), prev_timeout);
+			self.paths[path]
+				.timers
+				.set(PathTimer::PathValidation, now.saturating_add(timeout));
+		}
 		// The loss detection timer was armed for the 4-tuple the peer left, whose counters went
 		// with it (moq-dev/moq#11210). Set for the new one, which has not yet been credited the
 		// datagram that moved here, it stops until a send there arms it again.
@@ -5094,7 +5247,7 @@ impl<R: Route> Conn<R> {
 
 	/// Return to the path the peer left, abandoning the unvalidated ones it moved to
 	fn fall_back(&mut self, now: Instant, path: R::Path, prev: PathData, previous_local_ip: Option<IpAddr>) {
-		self.replace_path(now, path, prev);
+		let abandoned = self.replace_path(now, path, prev);
 		R::set_local_ip(self, path, previous_local_ip);
 		let p = &mut self.paths[path];
 		p.data.challenge = None;
@@ -5103,34 +5256,7 @@ impl<R: Route> Conn<R> {
 		// No path counts what went out on the abandoned ones in flight, so loss detection would
 		// never find it lost: requeue it, as those addresses may never have reached the peer. A
 		// late ACK of it then goes unmatched, as one of a packet already declared lost may.
-		let p = &mut self.paths[path];
-		let generation = p.data.generation();
-		let space = &mut p.spaces[SpaceId::Data];
-		let sent: Vec<u64> = space
-			.sent_packets
-			.range(..)
-			.filter(|(_, info)| info.path_generation != generation)
-			.map(|(pn, _)| pn)
-			.collect();
-		for packet in sent {
-			let info = self.paths[path].spaces[SpaceId::Data]
-				.sent_packets
-				.remove(packet)
-				.expect("listed above");
-			// A probe's duplicates leave the loss of their data to the originals
-			if !info.bandwidth_probe {
-				for frame in info.stream_frames {
-					self.streams.retransmit(frame);
-				}
-			}
-			self.ack_frequency.on_lost(R::id(path), packet);
-			self.spaces.data.pending |= info.retransmits;
-			if let Some(frames) = self.paths[path].route.take_sent(packet)
-				&& let Some(conn) = R::many(self)
-			{
-				conn.requeue_path_frames(frames);
-			}
-		}
+		self.requeue_sent(path, abandoned.first_packet..);
 
 		self.datagrams().drop_oversized();
 		// Its oldest unacknowledged packet may have gone with the 4-tuples it gave up
@@ -5142,6 +5268,38 @@ impl<R: Route> Conn<R> {
 		if let Some(conn) = R::many(self) {
 			conn.report(R::id(path));
 			conn.on_path_up(now, R::id(path));
+		}
+	}
+
+	/// Forget the 1-RTT packets numbered in `range` that `path` sent on a 4-tuple it gave up, and
+	/// queue what they carried to go out again
+	#[cold]
+	#[inline(never)]
+	fn requeue_sent(&mut self, path: R::Path, range: impl RangeBounds<u64>) {
+		let space = &mut self.paths[path].spaces[SpaceId::Data];
+		debug_assert!(
+			space
+				.sent_packets
+				.range(..)
+				.is_sorted_by_key(|(_, info)| info.path_generation),
+			"each 4-tuple's packets form one run"
+		);
+		for (packet, info) in space.sent_packets.take_range(range) {
+			let space = &mut self.paths[path].spaces[SpaceId::Data];
+			space.ecn_prior_forgotten += u64::from(info.ecn);
+			// A probe's duplicates leave the loss of their data to the originals
+			if !info.bandwidth_probe {
+				for frame in info.stream_frames {
+					self.streams.retransmit(frame);
+				}
+			}
+			self.ack_frequency.on_lost(R::id(path), packet);
+			self.spaces.data.pending.requeue(info.retransmits, &self.streams);
+			if let Some(frames) = self.paths[path].route.take_sent(packet)
+				&& let Some(conn) = R::many(self)
+			{
+				conn.requeue_path_frames(frames);
+			}
 		}
 	}
 
@@ -5924,11 +6082,26 @@ impl<R: Route> Conn<R> {
 			self.timers.stop(timer);
 		}
 		self.paths.for_each_mut(Path::stop_timers);
+		// Only this connection read these, and a closed one reads nothing but a close. What the
+		// application reads stays until it lets go.
+		self.undecryptable = Vec::new();
+		self.early_1rtt = Vec::new();
+		for space in SpaceId::iter() {
+			if let Some(space) = self.spaces.get_mut(space) {
+				space.crypto_stream = Assembler::new();
+			}
+		}
 	}
 
+	/// Bound the closing period: three probe timeouts (RFC 9000 section 10.2), but no longer than
+	/// this end's own timeout for a silent peer
 	fn set_close_timer(&mut self, now: Instant) {
-		self.timers
-			.set(Timer::Close, now.saturating_add(3 * self.max_pto(self.highest_space)));
+		let limit = match self.streams.waits.is_connected() {
+			true => self.config.idle_timeout.unwrap_or(self.config.handshake_timeout),
+			false => self.config.handshake_timeout,
+		};
+		let period = cmp::min(3 * self.max_pto(self.highest_space), limit);
+		self.timers.set(Timer::Close, now.saturating_add(period));
 	}
 
 	/// Handle transport parameters received from the peer
@@ -6180,6 +6353,12 @@ impl<R: Route> Conn<R> {
 	}
 
 	#[cfg(test)]
+	pub(crate) fn tracked_packets(&self) -> (usize, usize) {
+		let space = &self.paths[R::data_path(self)].spaces[SpaceId::Data];
+		(space.sent_packets.range(..).count(), space.lost_packets.len())
+	}
+
+	#[cfg(test)]
 	pub(crate) fn ecn_counters(&self, space: SpaceId) -> frame::EcnCounts {
 		self.paths[R::data_path(self)].spaces[space].ecn_counters
 	}
@@ -6343,7 +6522,18 @@ impl<R: Route> Conn<R> {
 	fn kill(&mut self, reason: Error) {
 		self.close_common();
 		self.lose(reason);
-		self.state = State::Drained;
+		self.drain();
+	}
+
+	/// Finish the connection, telling the endpoint to free its handle
+	///
+	/// The one place that does, so the endpoint hears it once.
+	fn drain(&mut self) {
+		if !self.state.drain() {
+			return;
+		}
+		// A close sent earlier may have started it
+		self.timers.stop(Timer::Close);
 		self.report_draining();
 		self.endpoint_events.push_back(EndpointEventInner::Drained);
 	}
@@ -6393,12 +6583,12 @@ impl<R: Route> Conn<R> {
 
 impl<R: Route> fmt::Debug for Conn<R> {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		let state = match &self.state {
-			State::Handshake(_) => "handshake",
-			State::Established => "established",
-			State::Closed(_) => "closed",
-			State::Draining { .. } => "draining",
-			State::Drained => "drained",
+		let state = match self.state.phase() {
+			Phase::Handshake(_) => "handshake",
+			Phase::Established => "established",
+			Phase::Closed { .. } => "closed",
+			Phase::Draining { .. } => "draining",
+			Phase::Drained => "drained",
 		};
 		f.debug_struct("Connection")
 			.field("handshake_cid", &self.handshake_cid)
@@ -6598,90 +6788,6 @@ impl From<Error> for io::Error {
 	}
 }
 
-#[derive(Clone)]
-pub(crate) enum State {
-	Handshake(state::Handshake),
-	Established,
-	Closed(state::Closed),
-	Draining {
-		/// A packet with a CONNECTION_CLOSE is due
-		send_close: bool,
-	},
-	/// Waiting for application to call close so we can dispose of the resources
-	Drained,
-}
-
-impl State {
-	fn closed<R: Into<Close>>(reason: R) -> Self {
-		Self::Closed(state::Closed {
-			reason: reason.into(),
-			send_close: false,
-		})
-	}
-
-	/// A CONNECTION_CLOSE went out, so none is due until another packet asks for one
-	fn close_sent(&mut self) {
-		match self {
-			Self::Closed(state::Closed { send_close, .. }) | Self::Draining { send_close } => *send_close = false,
-			Self::Handshake(_) | Self::Established | Self::Drained => {}
-		}
-	}
-
-	fn is_handshake(&self) -> bool {
-		matches!(*self, Self::Handshake(_))
-	}
-
-	fn is_established(&self) -> bool {
-		matches!(*self, Self::Established)
-	}
-
-	fn is_closed(&self) -> bool {
-		matches!(*self, Self::Closed(_) | Self::Draining { .. } | Self::Drained)
-	}
-
-	fn is_drained(&self) -> bool {
-		matches!(*self, Self::Drained)
-	}
-
-	fn owes_close(&self) -> bool {
-		match self {
-			Self::Closed(state::Closed { send_close, .. }) | Self::Draining { send_close } => *send_close,
-			Self::Handshake(_) | Self::Established | Self::Drained => false,
-		}
-	}
-}
-
-mod state {
-	use super::*;
-
-	#[derive(Clone)]
-	pub(crate) struct Handshake {
-		/// Whether the remote CID has been set by the peer yet
-		///
-		/// Always set for servers
-		pub(super) rem_cid_set: bool,
-		/// Stateless retry token received in the first Initial by a server.
-		///
-		/// Must be present in every Initial. Always empty for clients.
-		pub(super) expected_token: Bytes,
-		/// First cryptographic message
-		///
-		/// Only set for clients
-		pub(super) client_hello: Option<Bytes>,
-		/// The peer acknowledged a Handshake packet carrying our ACK, so it knows we validated its
-		/// address and which of its Handshake packets we lack
-		pub(super) ack_heard: bool,
-	}
-
-	#[derive(Clone)]
-	pub(crate) struct Closed {
-		pub(super) reason: Close,
-		/// A packet with a CONNECTION_CLOSE is due: set on closing, and again by each packet the
-		/// peer sends on the current path meanwhile
-		pub(super) send_close: bool,
-	}
-}
-
 /// Whose handshake CRYPTO a peer's packet showed is missing
 #[derive(Debug, Clone, Copy)]
 enum Missing {
@@ -6816,14 +6922,8 @@ fn detect_lost_packets(cx: LossContext<'_>) -> bool {
 	}
 
 	// Forget the losses we reasonably think will never arrive late, by `msquic`'s criterion: two
-	// probe timeouts after the packet was sent. Packets are sent, and so declared lost, in
-	// send-time order.
-	let two_pto = 2 * data.rtt.pto_base();
-	while let Some((_, info)) = space.lost_packets.first()
-		&& now.saturating_duration_since(info.time_sent) > two_pto
-	{
-		space.lost_packets.pop_first();
-	}
+	// probe timeouts after the packet was sent.
+	space.lost_packets.expire(now, 2 * data.rtt.pto_base());
 
 	// The 4-tuple a packet was sent on: the previous one if it went there, otherwise the current
 	// one
@@ -6847,6 +6947,19 @@ fn detect_lost_packets(cx: LossContext<'_>) -> bool {
 		// losses alone read as a path that delivers nothing.
 		let generation = data.generation();
 		let controller = data.challenge.is_none();
+		// Older records make room before these, so a detection's own losses are always recorded
+		let (prev_window, prev_in_flight) = prev
+			.as_deref()
+			.map_or((0, 0), |prev| (prev.congestion.window(), prev.in_flight.bytes));
+		let window = data.congestion.window().saturating_add(prev_window);
+		let in_flight = data.in_flight.bytes.saturating_add(prev_in_flight);
+		// Whether a packet may carry a mark that isn't the running controller's
+		let since = space.controller_since;
+		let prior = |path_generation: u64, packet: u64| path_generation != generation || packet < since;
+		let mut prior_forgotten = 0;
+		space.lost_packets.make_room(now, window, in_flight, |lost| {
+			prior_forgotten += u64::from(lost.ecn && prior(lost.path_generation, lost.number));
+		});
 		for &packet in &lost_packets {
 			let info = space.sent_packets.remove(packet).unwrap(); // safe: lost_packets is populated just above
 			let state = info
@@ -6878,19 +6991,25 @@ fn detect_lost_packets(cx: LossContext<'_>) -> bool {
 					tuple.report = Report::Pending(sequence);
 				}
 			}
-			*pending |= info.retransmits;
+			pending.requeue(info.retransmits, streams);
 			// Judged against the ACKs of the path that sent it, which `on_ack` feeds the same way
 			tuple.mtud.on_non_probe_lost(pn_space, packet, info.size);
 
-			space.lost_packets.insert(
-				packet,
-				spaces::LostPacket {
+			// A packet that never counted in flight, such as one of ACKs alone, has no loss to answer
+			if info.size != 0 {
+				space.lost_packets.insert(lost_packets::LostPacket {
+					number: packet,
 					time_sent: info.time_sent,
-					ecn_path: info.ecn.then_some(info.path_generation),
-					congestion_path: state.is_some().then_some(generation),
-				},
-			);
+					path_generation: info.path_generation,
+					size: info.size,
+					ecn: info.ecn,
+					answered: state.is_some(),
+				});
+			} else {
+				prior_forgotten += u64::from(info.ecn && prior(info.path_generation, packet));
+			}
 		}
+		space.ecn_prior_forgotten += prior_forgotten;
 
 		if data.mtud.black_hole_detected(now) {
 			stats.black_holes_detected += 1;
@@ -7167,7 +7286,7 @@ mod tests {
 		);
 		assert!(conn.timers.get(Timer::Idle) > handshake_deadline);
 
-		conn.state = State::Established;
+		conn.state.establish();
 		conn.idle_timeout = Some(Duration::from_secs(10));
 		conn.on_packet_authenticated(
 			PacketTime::live(now),
@@ -7233,10 +7352,7 @@ mod tests {
 			let mut buf = Vec::new();
 			assert!(conn.transmit(now, 1, &mut buf).is_some());
 			assert!(buf.len() <= 1200);
-			assert!(matches!(
-				conn.state,
-				State::Closed(state::Closed { send_close: false, .. })
-			));
+			assert!(matches!(conn.state.phase(), Phase::Closed { send_close: false, .. }));
 
 			let (packet, rest) =
 				PartialDecode::new(buf.as_slice().into(), &FixedLengthConnectionIdParser::new(0), false).unwrap();

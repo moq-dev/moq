@@ -1,17 +1,17 @@
 use std::{
 	cmp,
-	collections::VecDeque,
+	collections::{BTreeMap, BTreeSet, VecDeque},
 	mem,
 	ops::{Index, IndexMut, Range},
 };
 
 use rand::{Rng, RngExt};
-use rustc_hash::{FxBuildHasher, FxHashSet};
+use tinyvec::TinyVec;
 use tracing::trace;
 
 use super::assembler::Assembler;
+use super::lost_packets::LostPackets;
 use super::sent_packets::SentPackets;
-use super::slots::Slots;
 use crate::{
 	Dir, Duration, Instant, SocketAddr, StreamId, TransportError, VarInt, cid_queue::CidQueue, congestion,
 	connection::StreamsState, crypto::Keys, frame, packet::SpaceId, path::Id as PathId, range_set::ArrayRangeSet,
@@ -62,9 +62,10 @@ impl PacketSpace {
 	pub(super) fn can_send(&mut self, numbers: &NumberSpace, streams: &StreamsState) -> SendableFrames {
 		let acks = numbers.pending_acks.can_send();
 		let pending = !self.pending.is_empty(streams);
-		if !pending {
-			// Drop both drained queue capacity and obsolete per-stream credit updates. Merely
-			// testing them as unsendable would retain their slots until more traffic arrives.
+		// Checked first, as this runs for every packet and dropping even empty queues adds up
+		// (counted: `send_write_counted` runs 3% more instructions without the check)
+		if !pending && self.pending.retains_capacity() {
+			// Drop drained queue capacity, which would otherwise stay until more traffic arrives
 			self.pending = Retransmits::default();
 		}
 		let other = pending || numbers.ping_pending || numbers.immediate_ack_pending;
@@ -157,8 +158,7 @@ pub(crate) struct NumberSpace {
 	/// Transmitted but not acked
 	pub(super) sent_packets: SentPackets,
 	/// Packets that were deemed lost
-	// Older packets are regularly removed in `detect_lost_packets`.
-	pub(super) lost_packets: Slots<LostPacket>,
+	pub(super) lost_packets: LostPackets,
 	/// Number of explicit congestion notification codepoints seen on incoming packets
 	pub(super) ecn_counters: frame::EcnCounts,
 	/// Recent ECN counters sent by the peer in ACK frames
@@ -173,6 +173,12 @@ pub(crate) struct NumberSpace {
 	/// An ACK of a packet sent before `controller_since` bounds it the same way, so the marks of
 	/// packets an earlier controller sent never reach the one running the path now.
 	pub(super) ecn_prior_ce: u64,
+	/// Packets sent marked on an earlier path, or before `controller_since`, that were forgotten
+	/// unacknowledged, so whose marks may yet raise the peer's counts
+	pub(super) ecn_prior_forgotten: u64,
+	/// The marked packets the peer's counts are known to hold: those it acknowledged, and those
+	/// forgotten that its counts showed it received
+	pub(super) ecn_accounted: u64,
 	/// The first packet number sent under the path's current congestion controllers, zero unless
 	/// swapped (`Path::rebuild_congestion`)
 	pub(super) controller_since: u64,
@@ -197,7 +203,9 @@ impl NumberSpace {
 	/// Add the packets `ack` newly acknowledges in this space, `space`, to `newly_acked`, refusing
 	/// one `filter` skipped
 	///
-	/// Filled in place rather than returned, which would copy the whole set out per ACK.
+	/// Filled in place rather than returned, which would copy the whole set out per ACK. An ACK
+	/// lists its ranges from the highest down, so they are walked in reverse: every packet then
+	/// goes at the end of the set, and the ACK costs its ranges plus the packets they cover.
 	#[inline(never)]
 	pub(super) fn newly_acked(
 		&self,
@@ -207,9 +215,14 @@ impl NumberSpace {
 		newly_acked: &mut ArrayRangeSet,
 	) -> Result<(), TransportError> {
 		// Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks.
+		let mut ranges = TinyVec::<[(u64, u64); 4]>::new();
 		for range in ack.iter() {
 			filter.check_ack(space, range.clone())?;
-			for (pn, _) in self.sent_packets.range(range) {
+			ranges.push(range.into_inner());
+		}
+		for &(start, end) in ranges.iter().rev() {
+			for (pn, _) in self.sent_packets.range(start..=end) {
+				debug_assert!(newly_acked.max().is_none_or(|max| max < pn), "packets must ascend");
 				newly_acked.insert_one(pn);
 			}
 		}
@@ -227,10 +240,12 @@ impl NumberSpace {
 			largest_acked_packet: None,
 			largest_acked_packet_sent: now,
 			sent_packets: SentPackets::default(),
-			lost_packets: Slots::default(),
+			lost_packets: LostPackets::default(),
 			ecn_counters: frame::EcnCounts::ZERO,
 			ecn_feedback: frame::EcnCounts::ZERO,
 			ecn_prior_ce: 0,
+			ecn_prior_forgotten: 0,
+			ecn_accounted: 0,
 			controller_since: 0,
 
 			time_of_last_ack_eliciting_packet: None,
@@ -249,7 +264,7 @@ impl NumberSpace {
 		// Its probes can never be sent, and one left owed would read as a probe in flight
 		self.loss_probes = 0;
 		self.pending_acks = PendingAcks::new();
-		self.lost_packets = Slots::default();
+		self.lost_packets = LostPackets::default();
 		mem::take(&mut self.sent_packets)
 	}
 
@@ -312,12 +327,9 @@ impl NumberSpace {
 			if taken == self.loss_probes {
 				break;
 			}
-			if !packet.retransmits.is_empty(streams) {
-				// Remove retransmitted data from the old packet so we don't end up retransmitting
-				// it *again* even if the copy we're sending now gets acknowledged.
-				*pending |= mem::take(&mut packet.retransmits);
-				taken += 1;
-			}
+			// Remove retransmitted data from the old packet so we don't end up retransmitting
+			// it *again* even if the copy we're sending now gets acknowledged.
+			taken += u32::from(pending.requeue(mem::take(&mut packet.retransmits), streams));
 		}
 		let mut queued = taken > 0;
 
@@ -353,7 +365,7 @@ impl NumberSpace {
 	/// while it stays on its packet, so an ACK of either copy credits it
 	pub(super) fn resend_in_flight(&mut self, from: u64, pending: &mut Retransmits, streams: &mut StreamsState) {
 		for packet in self.sent_packets.values_mut(from) {
-			*pending |= mem::take(&mut packet.retransmits);
+			pending.requeue(mem::take(&mut packet.retransmits), streams);
 			if !packet.bandwidth_probe {
 				for frame in packet.stream_frames.iter() {
 					streams.retransmit(frame.clone());
@@ -382,6 +394,27 @@ impl NumberSpace {
 	pub(super) fn on_prior_path_acked(&mut self, ecn: Option<frame::EcnCounts>) {
 		if let Some(ecn) = ecn {
 			self.ecn_prior_ce = self.ecn_prior_ce.max(ecn.ce);
+		}
+	}
+
+	/// Bounds the marks of the packets counted in `ecn_prior_forgotten` as `on_prior_path_acked`
+	/// does, given an ACK carrying `ecn` whose packets `ecn_accounted` holds.
+	///
+	/// No packet number says that the peer received a forgotten packet, but its counts do, by
+	/// exceeding the packets known to be in them. Each forgotten packet explains one such count, so
+	/// what they excuse is bounded however long they stay unheard of.
+	#[cold]
+	#[inline(never)]
+	pub(super) fn on_forgotten_marks(&mut self, ecn: Option<frame::EcnCounts>) {
+		let Some(counts) = ecn else {
+			return;
+		};
+		let total = counts.ect0.saturating_add(counts.ect1).saturating_add(counts.ce);
+		let unexplained = total.saturating_sub(self.ecn_accounted);
+		if unexplained > 0 {
+			self.ecn_accounted = total;
+			self.ecn_prior_forgotten = self.ecn_prior_forgotten.saturating_sub(unexplained);
+			self.on_prior_path_acked(ecn);
 		}
 	}
 
@@ -550,17 +583,6 @@ pub(super) struct SentPacket {
 	pub(super) ecn: bool,
 }
 
-/// Represents one or more packets that are deemed lost.
-#[derive(Debug)]
-pub(super) struct LostPacket {
-	/// The time the packet was sent.
-	pub(super) time_sent: Instant,
-	/// The generation of the path it was sent marked ECT(0) on, if marked
-	pub(super) ecn_path: Option<u64>,
-	/// The generation of the path whose controller answered its loss, if one did
-	pub(super) congestion_path: Option<u64>,
-}
-
 /// Retransmittable data queue
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Retransmits {
@@ -569,10 +591,15 @@ pub(crate) struct Retransmits {
 	pub(super) max_stream_id: [bool; 2],
 	pub(super) streams_blocked: [bool; 2],
 	/// Each reset stream with the Reliable Size it delivers when its reset frame was sent
-	pub(super) reset_stream: Vec<(StreamId, u64)>,
+	///
+	/// Every ID queued to send in this and the two sets of IDs below is sendable: what makes its
+	/// frame obsolete removes it. A sent packet's record may outlive that, so
+	/// [`Self::requeue`] filters it.
+	pub(super) reset_stream: BTreeMap<StreamId, u64>,
+	/// Each stream's one STOP_SENDING, whose stream stays until it is acknowledged
 	pub(super) stop_sending: Vec<frame::StopSending>,
-	pub(super) max_stream_data: FxHashSet<StreamId>,
-	pub(super) stream_data_blocked: FxHashSet<StreamId>,
+	pub(super) max_stream_data: BTreeSet<StreamId>,
+	pub(super) stream_data_blocked: BTreeSet<StreamId>,
 	pub(super) crypto: VecDeque<frame::Crypto>,
 	pub(super) new_cids: Vec<IssuedCid>,
 	/// Each retired remote CID, by its path and sequence number, once each however often a stale
@@ -607,10 +634,10 @@ impl Retransmits {
 			data_blocked: false,
 			max_stream_id: [false; 2],
 			streams_blocked: [false; 2],
-			reset_stream: Vec::new(),
+			reset_stream: BTreeMap::new(),
 			stop_sending: Vec::new(),
-			max_stream_data: FxHashSet::with_hasher(FxBuildHasher),
-			stream_data_blocked: FxHashSet::with_hasher(FxBuildHasher),
+			max_stream_data: BTreeSet::new(),
+			stream_data_blocked: BTreeSet::new(),
 			crypto: VecDeque::new(),
 			new_cids: Vec::new(),
 			retire_cids: Vec::new(),
@@ -664,27 +691,127 @@ impl Retransmits {
 		self.retire_cids.retain(|&(p, _)| p != path);
 	}
 
+	/// Whether nothing is left to send, for a queue or a record whose stream IDs are all sendable
 	pub(super) fn is_empty(&self, streams: &StreamsState) -> bool {
+		#[cfg(debug_assertions)]
+		self.assert_sendable(streams);
 		!self.max_data
 			&& !(self.data_blocked && streams.can_send_data_blocked())
 			&& !self.max_stream_id.into_iter().any(|x| x)
 			&& !self.streams_blocked.into_iter().any(|x| x)
-			&& self.reset_stream.iter().all(|&(id, _)| !streams.can_send_reset(id))
+			&& self.reset_stream.is_empty()
 			&& self.stop_sending.is_empty()
-			&& self
-				.max_stream_data
-				.iter()
-				.all(|&id| !streams.can_send_flow_control(id))
-			&& self
-				.stream_data_blocked
-				.iter()
-				.all(|&id| streams.stream_data_blocked_limit(id).is_none())
+			&& self.max_stream_data.is_empty()
+			&& self.stream_data_blocked.is_empty()
 			&& self.crypto.is_empty()
 			&& self.new_cids.is_empty()
 			&& self.retire_cids.is_empty()
 			&& !self.ack_frequency
 			&& !self.handshake_done
 			&& self.new_tokens.is_empty()
+	}
+
+	/// Whether an empty queue still holds capacity, or a DATA_BLOCKED now obsolete
+	///
+	/// The queues of stream IDs do not count: they free all but one node as they empty, and that
+	/// node too unless the packet that wrote the last ID left another frame queued.
+	fn retains_capacity(&self) -> bool {
+		self.data_blocked
+			|| self.stop_sending.capacity() != 0
+			|| self.crypto.capacity() != 0
+			|| self.new_cids.capacity() != 0
+			|| self.retire_cids.capacity() != 0
+			|| self.new_tokens.capacity() != 0
+	}
+
+	/// Drop `id`'s RESET_STREAM, now that the stream is freed
+	pub(super) fn drop_reset(&mut self, id: StreamId) {
+		if self.reset_stream.remove(&id).is_some() && self.reset_stream.is_empty() {
+			self.reset_stream = BTreeMap::new();
+		}
+	}
+
+	/// Drop `id`'s MAX_STREAM_DATA, now that its final size is known or nobody reads it
+	pub(super) fn drop_max_stream_data(&mut self, id: StreamId) {
+		if self.max_stream_data.remove(&id) && self.max_stream_data.is_empty() {
+			self.max_stream_data = BTreeSet::new();
+		}
+	}
+
+	/// Drop `id`'s STREAM_DATA_BLOCKED, now that it writes nothing more or has new credit
+	pub(super) fn drop_stream_data_blocked(&mut self, id: StreamId) {
+		if self.stream_data_blocked.remove(&id) && self.stream_data_blocked.is_empty() {
+			self.stream_data_blocked = BTreeSet::new();
+		}
+	}
+
+	/// Panics if a queued stream ID's frame is obsolete
+	#[cfg(debug_assertions)]
+	fn assert_sendable(&self, streams: &StreamsState) {
+		for &id in self.reset_stream.keys() {
+			assert!(streams.can_send_reset(id), "obsolete RESET_STREAM queued for {id}");
+		}
+		for frame in &self.stop_sending {
+			let id = frame.id;
+			assert!(streams.owes_stop_sending(id), "obsolete STOP_SENDING queued for {id}");
+		}
+		for &id in &self.max_stream_data {
+			assert!(
+				streams.can_send_flow_control(id),
+				"obsolete MAX_STREAM_DATA queued for {id}"
+			);
+		}
+		for &id in &self.stream_data_blocked {
+			assert!(
+				streams.stream_data_blocked_limit(id).is_some(),
+				"obsolete STREAM_DATA_BLOCKED queued for {id}"
+			);
+		}
+	}
+
+	/// Queue again what `sent` recorded that is not obsolete since, returning whether anything was
+	pub(super) fn requeue(&mut self, sent: ThinRetransmits, streams: &StreamsState) -> bool {
+		let Some(mut sent) = sent.retransmits else {
+			return false;
+		};
+		sent.reset_stream.retain(|&id, _| streams.can_send_reset(id));
+		sent.stop_sending.retain(|frame| streams.owes_stop_sending(frame.id));
+		sent.max_stream_data.retain(|&id| streams.can_send_flow_control(id));
+		sent.stream_data_blocked
+			.retain(|&id| streams.stream_data_blocked_limit(id).is_some());
+		if sent.is_empty(streams) {
+			return false;
+		}
+		self.merge(*sent);
+		true
+	}
+
+	/// Queue all of `sent`, whose stream IDs are all sendable
+	pub(super) fn merge(&mut self, sent: Self) {
+		// We reduce in-stream head-of-line blocking by queueing retransmits before other data for
+		// STREAM frames.
+		self.max_data |= sent.max_data;
+		self.data_blocked |= sent.data_blocked;
+		for dir in Dir::iter() {
+			self.max_stream_id[dir as usize] |= sent.max_stream_id[dir as usize];
+			self.streams_blocked[dir as usize] |= sent.streams_blocked[dir as usize];
+		}
+		for (id, reliable_size) in sent.reset_stream {
+			// One queued since has the newer Reliable Size
+			self.reset_stream.entry(id).or_insert(reliable_size);
+		}
+		self.stop_sending.extend_from_slice(&sent.stop_sending);
+		self.max_stream_data.extend(sent.max_stream_data);
+		self.stream_data_blocked.extend(sent.stream_data_blocked);
+		queue_crypto(&mut self.crypto, sent.crypto);
+		self.new_cids.extend(&sent.new_cids);
+		// A lost packet's, still queued again by a stale NEW_CONNECTION_ID, is queued once
+		for (path, sequence) in sent.retire_cids {
+			self.retire_cid(path, sequence);
+		}
+		self.ack_frequency |= sent.ack_frequency;
+		self.handshake_done |= sent.handshake_done;
+		self.new_tokens.extend_from_slice(&sent.new_tokens);
 	}
 
 	/// Ensure `pending_retired` cannot grow without bound, per path the connection may keep: the
@@ -764,53 +891,6 @@ pub(super) fn queue_crypto(queue: &mut VecDeque<frame::Crypto>, frames: impl Int
 	for frame in frames {
 		let at = queue.partition_point(|queued| queued.offset <= frame.offset);
 		queue.insert(at, frame);
-	}
-}
-
-impl ::std::ops::BitOrAssign for Retransmits {
-	fn bitor_assign(&mut self, rhs: Self) {
-		// We reduce in-stream head-of-line blocking by queueing retransmits before other data for
-		// STREAM frames.
-		self.max_data |= rhs.max_data;
-		self.data_blocked |= rhs.data_blocked;
-		for dir in Dir::iter() {
-			self.max_stream_id[dir as usize] |= rhs.max_stream_id[dir as usize];
-			self.streams_blocked[dir as usize] |= rhs.streams_blocked[dir as usize];
-		}
-		self.reset_stream.extend_from_slice(&rhs.reset_stream);
-		self.stop_sending.extend_from_slice(&rhs.stop_sending);
-		self.max_stream_data.extend(&rhs.max_stream_data);
-		self.stream_data_blocked.extend(&rhs.stream_data_blocked);
-		queue_crypto(&mut self.crypto, rhs.crypto);
-		self.new_cids.extend(&rhs.new_cids);
-		// A lost packet's, still queued again by a stale NEW_CONNECTION_ID, is queued once
-		for (path, sequence) in rhs.retire_cids {
-			self.retire_cid(path, sequence);
-		}
-		self.ack_frequency |= rhs.ack_frequency;
-		self.handshake_done |= rhs.handshake_done;
-		self.new_tokens.extend_from_slice(&rhs.new_tokens);
-	}
-}
-
-impl ::std::ops::BitOrAssign<ThinRetransmits> for Retransmits {
-	fn bitor_assign(&mut self, rhs: ThinRetransmits) {
-		if let Some(retransmits) = rhs.retransmits {
-			self.bitor_assign(*retransmits)
-		}
-	}
-}
-
-impl ::std::iter::FromIterator<Self> for Retransmits {
-	fn from_iter<T>(iter: T) -> Self
-	where
-		T: IntoIterator<Item = Self>,
-	{
-		let mut result = Self::default();
-		for packet in iter {
-			result |= packet;
-		}
-		result
 	}
 }
 
@@ -1347,6 +1427,48 @@ const MAX_ACK_BLOCKS: usize = 64;
 mod test {
 	use super::*;
 
+	/// An ACK of many ranges newly acknowledges the tracked packets they cover, each once
+	#[test]
+	fn newly_acked_covers_every_range() {
+		let now = Instant::ZERO;
+		let mut space = NumberSpace::new(now);
+		for pn in 0..100 {
+			space.sent_packets.insert(
+				pn,
+				SentPacket {
+					path_generation: 0,
+					time_sent: now,
+					size: 1200,
+					ack_eliciting: true,
+					congestion: None,
+					largest_acked: None,
+					retransmits: Default::default(),
+					stream_frames: Default::default(),
+					bandwidth_probe: false,
+					ecn: false,
+				},
+			);
+		}
+		// Already acknowledged
+		space.sent_packets.remove(40);
+		let mut ranges = ArrayRangeSet::new();
+		for start in (0..100).step_by(5) {
+			ranges.insert(start..start + 3);
+		}
+		let mut buf = Vec::new();
+		frame::Ack::encode(0, &ranges, None, false, &mut buf);
+		let Some(Ok(frame::Frame::Ack(ack))) = frame::Iter::new(buf.into(), false).unwrap().next() else {
+			panic!("expected an ACK");
+		};
+		let filter = PacketNumberFilter::disabled();
+		let mut newly_acked = ArrayRangeSet::new();
+		space
+			.newly_acked(&filter, SpaceId::Data, &ack, &mut newly_acked)
+			.unwrap();
+		let expected: Vec<_> = (0..100).filter(|pn| pn % 5 < 3 && *pn != 40).collect();
+		assert_eq!(newly_acked.elts().collect::<Vec<_>>(), expected);
+	}
+
 	#[test]
 	fn sanity() {
 		let mut dedup = Dedup::new();
@@ -1580,6 +1702,33 @@ mod test {
 			reordering_acks(5, 11, &shift(&[0, 1, 3, 5, 6, 7, 8, 9])),
 			[false, false, false, false, false, true, false, true]
 		);
+	}
+
+	fn counts(ect0: u64, ce: u64) -> Option<frame::EcnCounts> {
+		Some(frame::EcnCounts { ect0, ect1: 0, ce })
+	}
+
+	/// Each forgotten packet excuses one count that no acknowledged packet explains, however the
+	/// ACKs divide or order them
+	#[test]
+	fn forgotten_marks_are_charged_once() {
+		let mut space = NumberSpace::new(Instant::ZERO);
+		space.ecn_prior_forgotten = 20;
+		// Acknowledged packets explain a rise whether or not their ACK arrived in order
+		space.ecn_accounted = 5;
+		space.on_forgotten_marks(counts(5, 0));
+		space.ecn_accounted = 7;
+		space.on_forgotten_marks(counts(5, 2));
+		assert_eq!((space.ecn_prior_forgotten, space.ecn_prior_ce), (20, 0));
+
+		for ce in (4..=22).step_by(2) {
+			space.on_forgotten_marks(counts(5, ce));
+			assert_eq!(space.ecn_prior_ce, ce);
+		}
+		assert_eq!(space.ecn_prior_forgotten, 0);
+		assert_eq!(space.ecn_accounted, 27);
+		space.on_forgotten_marks(counts(5, 22));
+		assert_eq!(space.ecn_prior_forgotten, 0);
 	}
 }
 

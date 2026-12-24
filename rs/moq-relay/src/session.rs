@@ -11,14 +11,15 @@ use kio::clock::Wall;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use moq_auth::{Peer, Request, Role, Transport};
 use moq_net::Prefix;
 use serde::{Deserialize, Serialize};
-use serde_with::serde_as;
+use serde_with::{DurationSecondsWithFrac, serde_as};
 
 /// The live sessions on this node, cloned into every connection and the
 /// internal listener.
@@ -46,9 +47,33 @@ struct Entry {
 }
 
 enum Phase {
+	/// The decider has yet to answer. A push is kept for the session, which lists once admitted.
+	Admitting,
 	Admitted,
-	Established(Arc<activity::Live>),
+	Established {
+		/// Weak, so the table never keeps a finished session's transport open.
+		session: Weak<moq_net::Session>,
+		/// Absent when nothing took [`Relay::activity`](crate::Relay::activity) first.
+		observed: Option<Arc<activity::Live>>,
+	},
+	/// A link that carries tunnels, whose transport may count what crosses it.
+	Linked(Option<kixel_net::transport::Wire>),
 	Closed(Wall),
+}
+
+/// Where a live session's [`Stats`] are read.
+enum Sample {
+	Session(Weak<moq_net::Session>),
+	Link(kixel_net::transport::Wire),
+}
+
+impl Sample {
+	fn take(self) -> Option<Stats> {
+		match self {
+			Self::Session(session) => Some(Stats::new(session.upgrade()?.stats())),
+			Self::Link(wire) => Some(Stats::crossed(&wire)),
+		}
+	}
 }
 
 /// A cloneable wake: a push increments `generation` and every waiter parked on
@@ -88,7 +113,12 @@ pub struct Registration {
 
 impl Sessions {
 	fn unindex(&mut self, key: u64, phase: Phase) -> Option<moq_net::stats::Changes> {
-		let Phase::Established(live) = phase else { return None };
+		let Phase::Established {
+			observed: Some(live), ..
+		} = phase
+		else {
+			return None;
+		};
 		let keys = self.roots.get_mut(&live.root)?;
 		keys.remove(&key);
 		if keys.is_empty() {
@@ -99,6 +129,21 @@ impl Sessions {
 }
 
 impl Registration {
+	/// The session is a link that carries tunnels, over a transport that counts on `wire`.
+	pub(crate) fn linked(&self, wire: Option<kixel_net::transport::Wire>) {
+		let mut sessions = self.registry.inner.lock().unwrap_or_else(PoisonError::into_inner);
+		let entry = sessions.entries.get_mut(&self.key).expect("registered until drop");
+		entry.phase = Phase::Linked(wire);
+	}
+
+	/// The decider admitted the session, which starts now.
+	pub(crate) fn admitted(&self) {
+		let started = kio::clock::wall();
+		let mut sessions = self.registry.inner.lock().unwrap_or_else(PoisonError::into_inner);
+		let entry = sessions.entries.get_mut(&self.key).expect("registered until drop");
+		(entry.started, entry.phase) = (started, Phase::Admitted);
+	}
+
 	pub(crate) fn closed(&self) {
 		let mut sessions = self.registry.inner.lock().unwrap_or_else(PoisonError::into_inner);
 		let entry = sessions.entries.get_mut(&self.key).expect("registered until drop");
@@ -140,12 +185,23 @@ impl Registry {
 
 	/// Track an admitted session until the returned guard is dropped.
 	pub fn register(&self, request: Request) -> Registration {
+		self.insert(request, Phase::Admitted)
+	}
+
+	/// Track a session the decider is about to be asked about, until the returned guard is
+	/// dropped. A push from here on reaches the session once it is
+	/// [`admitted`](Registration::admitted).
+	pub(crate) fn admitting(&self, request: Request) -> Registration {
+		self.insert(request, Phase::Admitting)
+	}
+
+	fn insert(&self, request: Request, phase: Phase) -> Registration {
 		let handle = Handle::default();
 		// Allocated before the node-wide lock is taken.
 		let entry = Box::new(Entry {
 			request,
 			started: kio::clock::wall(),
-			phase: Phase::Admitted,
+			phase,
 			handle: handle.clone(),
 		});
 		// Process-wide so an activity id from another relay can never select this session.
@@ -163,28 +219,42 @@ impl Registry {
 	}
 
 	/// The sessions matching `filter`, as the list route returns them.
+	///
+	/// Reads each live session's latest transport sample without waiting for a new one, and
+	/// asks its driver to refresh it for the next call.
 	pub fn list(&self, filter: &Filter) -> Vec<View> {
-		self.inner
+		// Sample after releasing the lock: a read takes the session's own lock, and
+		// dropping the upgraded handle can be what closes the session.
+		let matched: Vec<_> = self
+			.inner
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner)
 			.entries
 			.values()
 			.filter(|entry| filter.matches(&entry.request))
-			.map(|entry| {
-				View::from_session(
-					&entry.request,
-					entry.started,
-					match entry.phase {
-						Phase::Closed(at) => Some(at),
-						_ => None,
-					},
-				)
+			.filter_map(|entry| {
+				let (sample, closed): (Option<Sample>, _) = match &entry.phase {
+					Phase::Admitting => return None,
+					Phase::Admitted => (None, None),
+					Phase::Established { session, .. } => (Some(Sample::Session(session.clone())), None),
+					Phase::Linked(wire) => (wire.clone().map(Sample::Link), None),
+					Phase::Closed(at) => (None, Some(*at)),
+				};
+				Some((View::from_session(&entry.request, entry.started, closed), sample))
+			})
+			.collect();
+		matched
+			.into_iter()
+			.map(|(mut view, sample)| {
+				view.stats = sample.and_then(Sample::take);
+				view
 			})
 			.collect()
 	}
 
 	/// Nudge every matching session and return their ids, in the order they
-	/// currently sit in the table.
+	/// currently sit in the table. A session still being admitted is one of them, though
+	/// [`list`](Self::list) leaves it out: it re-checks once admitted.
 	pub fn revalidate(&self, filter: &Filter) -> Vec<String> {
 		let mut ids = Vec::new();
 		for entry in self
@@ -505,7 +575,8 @@ impl IntoResponse for Error {
 }
 
 /// One live session as the list route returns it: a subset of the request the server
-/// saw, never its credentials (`query` and `token`), plus its admission and close times.
+/// saw, never its credentials (`query` and `token`), plus its admission and close times
+/// and its transport stats.
 #[serde_as]
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -539,6 +610,8 @@ pub struct View {
 	/// When supervision observed the session closed, as unix seconds, absent while open.
 	#[serde_as(as = "Option<kio::clock::serde::UnixSeconds>")]
 	pub closed: Option<Wall>,
+	/// The latest transport sample, absent until the session is established and once it closed.
+	pub stats: Option<Stats>,
 }
 
 impl View {
@@ -557,6 +630,91 @@ impl View {
 			identity: request.identity.clone(),
 			started,
 			closed,
+			stats: None,
+		}
+	}
+}
+
+/// One session's transport counters since it connected, as its driver last sampled them.
+///
+/// An absent field is one the transport does not report, not a zero. See
+/// [`moq_net::session::Stats`] for what each one measures.
+#[serde_as]
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[non_exhaustive]
+pub struct Stats {
+	/// How old the sample was when listed. Listing asks for a new one rather than waiting,
+	/// so the first read of an idle session can be old. `datagrams_unrouted` is always current.
+	#[serde_as(as = "DurationSecondsWithFrac<f64>")]
+	#[serde(rename = "sampled_seconds_ago")]
+	pub age: Duration,
+	/// Smoothed round-trip time, in seconds on the wire.
+	#[serde_as(as = "Option<DurationSecondsWithFrac<f64>>")]
+	#[serde(rename = "rtt_seconds")]
+	pub rtt: Option<Duration>,
+	/// The congestion controller's send estimate, in bits per second.
+	pub estimated_send_rate: Option<u64>,
+	/// Bytes sent, including retransmissions and overhead.
+	pub bytes_sent: Option<u64>,
+	/// Bytes received, including duplicates and overhead.
+	pub bytes_received: Option<u64>,
+	/// Bytes detected as lost.
+	pub bytes_lost: Option<u64>,
+	/// Transport datagrams sent.
+	pub packets_sent: Option<u64>,
+	/// Transport datagrams received.
+	pub packets_received: Option<u64>,
+	/// Transport datagrams detected as lost.
+	pub packets_lost: Option<u64>,
+	/// Receive streams evicted because incomplete messages exhausted the receive window.
+	pub streams_evicted: Option<u64>,
+	/// Times sending blocked with all the peer's connection-level credit spent.
+	pub credit_stalls: Option<u64>,
+	/// Total time spent in `credit_stalls`, in seconds on the wire.
+	#[serde_as(as = "Option<DurationSecondsWithFrac<f64>>")]
+	#[serde(rename = "credit_stalled_seconds")]
+	pub credit_stalled: Option<Duration>,
+	/// MoQ datagrams received that matched no subscription.
+	pub datagrams_unrouted: Option<u64>,
+}
+
+impl Stats {
+	/// A link's, which counts bytes alone.
+	fn crossed(wire: &kixel_net::transport::Wire) -> Self {
+		let bytes = wire.counts_bytes().then(|| crate::connection::crossed(wire));
+		Self {
+			age: Duration::ZERO,
+			rtt: None,
+			estimated_send_rate: None,
+			bytes_sent: bytes.map(|(sent, _)| sent),
+			bytes_received: bytes.map(|(_, received)| received),
+			bytes_lost: None,
+			packets_sent: None,
+			packets_received: None,
+			packets_lost: None,
+			streams_evicted: None,
+			credit_stalls: None,
+			credit_stalled: None,
+			datagrams_unrouted: None,
+		}
+	}
+
+	fn new(stats: moq_net::session::Stats) -> Self {
+		Self {
+			age: kio::clock::now().saturating_duration_since(stats.at),
+			rtt: stats.rtt,
+			estimated_send_rate: stats.estimated_send_rate.map(|rate| rate.as_bps()),
+			bytes_sent: stats.bytes_sent,
+			bytes_received: stats.bytes_received,
+			bytes_lost: stats.bytes_lost,
+			packets_sent: stats.packets_sent,
+			packets_received: stats.packets_received,
+			packets_lost: stats.packets_lost,
+			streams_evicted: stats.streams_evicted,
+			credit_stalls: stats.credit_stalls,
+			credit_stalled: stats.credit_stalled,
+			datagrams_unrouted: stats.datagrams_unrouted,
 		}
 	}
 }

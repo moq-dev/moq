@@ -1,7 +1,8 @@
 # Content-addressed tasks for the non-Rust checks. A local `just check` or `just ci` still picks
 # the modules a diff selects (sh/dispatch.sh) and runs these for them through `quest test`,
 # which skips a task, or a JS package, whose inputs match a pass this user recorded on this host
-# (~/.cache/quest/tasks). The merge queue runs each module's own command instead, uncached.
+# (~/.cache/quest/tasks) or one a task cache server holds (task_cache below). The merge queue runs
+# each module's own command instead, uncached.
 #
 # A task's digest is the dev shell's derivation, its `run`, and the files its `paths` and `inputs`
 # name, so they cover at least what selects its module in sh/dispatch.sh (sh/quest-tasks.test.py
@@ -13,13 +14,33 @@
 invalidate_all = ["justfile", "sh/local.sh", "sh/local.ts", "sh/quest.sh"]
 # The Nix the flake imports; flake.nix and flake.lock count already.
 shell = ["nix/"]
+# After a disk miss, look the digest up on the host's configured cache server, else Kixel Quest,
+# without credentials. Only a host holding a write token shares its own passes.
+task_cache = "public"
 
-# `quest land` regenerates a dropped PR's stale rs/Cargo.nix itself instead of handing it back.
-# Only the plan: the app fails when Cargo.lock, rs/crate-hashes.json, or the Hakari workspace-hack
-# would change, since those carry upgrade intent or need a verified git revision.
+# Two PRs that each finish one of an epic's last quests land together: the queue deletes the README
+# they empty, which `quest check` would otherwise reject.
+[land]
+prune_empty_epics = true
+
+# `quest land` regenerates a dropped PR's stale rs/Cargo.nix and standalone Cargo.lock files itself
+# instead of handing it back. The app fails when the root Cargo.lock, rs/crate-hashes.json, or the
+# Hakari workspace-hack would change, or a standalone lock would take a version the root lock does
+# not pin, since those carry upgrade intent or need a verified git revision.
+# sh/quest-tasks.test.py holds the paths to the tracked standalone locks.
 [land.generated]
-paths = ["rs/Cargo.nix"]
-command = ["nix", "run", ".#cargo-nix-land"]
+paths = [
+    "rs/Cargo.nix",
+    "bench/cc-sim/Cargo.lock",
+    "bench/fanout/session/Cargo.lock",
+    "demo/carla/bridge/Cargo.lock",
+    "demo/relay-free/Cargo.lock",
+    "rs/kio/verify/Cargo.lock",
+    "rs/kongest/verify/Cargo.lock",
+    "rs/moq-net/verify-verus/Cargo.lock",
+    "rs/moq-relay/verify/Cargo.lock",
+]
+command = ["nix", "run", ".#land-generated"]
 
 # The JS packages' type checks, builds, API reports, and dist checks, cached per package. A change
 # reaches the packages whose files it touches and their dependents, as sh/js/workspace.py selects
@@ -75,6 +96,7 @@ inputs = [
     "test/soak/",
     "test/steady/",
     "test/stream-limits/",
+    "test/transcode/",
     "test/ts/",
     "test/video-quality/",
     "test/vr/",
@@ -131,6 +153,7 @@ inputs = [
     "test/soak/",
     "test/steady/",
     "test/stream-limits/",
+    "test/transcode/",
     "test/ts/",
     "test/video-quality/",
     "test/vr/",
@@ -176,8 +199,8 @@ python3 sh/js/workspace.py test --units moq-doc
 # configuration as well as their own trees.
 [tests.go]
 tier = "pr"
-paths = ["sdk/", "go/", "sh/go/", "doc/lib/go/", "doc/lib/samples.sh"]
-inputs = ["rs/", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/", "sh/notices.sh", "about.toml", "notices/", "LICENSE-APACHE"]
+paths = ["sdk/", "go/", "test/interop/clients/go/", "sh/go/", "doc/lib/go/", "doc/lib/samples.sh"]
+inputs = ["rs/", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/"]
 run = "just go check"
 
 [tests.c]
@@ -188,7 +211,7 @@ run = "just c check"
 
 [tests.cpp]
 tier = "pr"
-paths = ["sdk/", "cpp/moq/", "sh/cpp/", "sh/clang-format.sh", ".clang-format", "doc/lib/cpp/", "doc/lib/samples.sh"]
+paths = ["sdk/", "cpp/moq/", "test/interop/clients/cpp/", "sh/cpp/", "sh/clang-format.sh", ".clang-format", "doc/lib/cpp/", "doc/lib/samples.sh"]
 inputs = ["rs/", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/"]
 run = "just cpp check"
 
@@ -275,6 +298,22 @@ tier = "pr"
 tags = ["tooling"]
 paths = ["test/smoke/runner.test.py", "test/smoke/runner.py", "test/smoke/"]
 run = "python3 test/smoke/runner.test.py"
+
+[tests.tooling-staging]
+tier = "pr"
+tags = ["tooling"]
+paths = [
+    "test/interop/staging.test.py",
+    "test/interop/interop.sh",
+    "test/interop/run.sh",
+    "test/interop/compat.sh",
+    "test/interop/compat/container.rs",
+    "test/lib/harness.sh",
+    "test/lib/release.sh",
+    "rs/moq-gst/smoke.sh",
+    "rs/libmoq/native-libs/",
+]
+run = "python3 test/interop/staging.test.py"
 
 [tests.tooling-coverage]
 tier = "pr"
@@ -441,7 +480,6 @@ paths = [
     "sh/dispatch-query.test.py",
     "quest.toml",
     "sh/dispatch.sh",
-    "sh/jq.sh",
     "sh/changed.sh",
     "sh/ls-files.sh",
     "sh/flake-inputs.py",
@@ -496,6 +534,8 @@ paths = [
     ".github/justfile",
     "js/libav/",
     "infra/nix/",
+    "nix/",
+    "rs/Cargo.nix",
     "flake.nix",
     "flake.lock",
 ]
@@ -555,6 +595,7 @@ tags = ["tooling"]
 paths = [
     "sh/api-diff/scope.test.py",
     "sh/api-diff/scope.py",
+    "sh/api-diff/floors.py",
     "sh/changed.sh",
     "sh/flake-inputs.py",
     "sh/rs/lock-seeds.py",
@@ -569,11 +610,33 @@ paths = [
 ]
 run = "python3 sh/api-diff/scope.test.py"
 
+[tests.tooling-floors]
+tier = "pr"
+tags = ["tooling"]
+paths = [
+    "sh/api-diff/floors.test.py",
+    "sh/api-diff/floors.py",
+    "sh/api-diff/run.sh",
+    "sh/jq.sh",
+    "**/package.json",
+    "Cargo.toml",
+    "Cargo.lock",
+    "rs/**/Cargo.toml",
+    "**/pyproject.toml",
+]
+run = "python3 sh/api-diff/floors.test.py"
+
 [tests.tooling-reexports]
 tier = "pr"
 tags = ["tooling"]
 paths = ["sh/api-diff/reexports.test.py", "sh/api-diff/reexports.py"]
 run = "python3 sh/api-diff/reexports.test.py"
+
+[tests.tooling-api-diff-run]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/api-diff/", "sh/jq.sh", "sh/rs/lock-seeds.py"]
+run = "python3 sh/api-diff/run.test.py"
 
 [tests.tooling-rustdoc-additions]
 tier = "pr"
@@ -599,16 +662,10 @@ tags = ["tooling"]
 paths = ["sh/gh/publish.test.ts", ".github/workflows/", "sh/gh/trigger-repo-publish.sh"]
 run = "bun test ./sh/gh/publish.test.ts"
 
-[tests.tooling-notices]
-tier = "pr"
-tags = ["tooling"]
-paths = ["sh/notices.test.py", "sh/notices.sh", "about.toml", "notices/", "LICENSE-APACHE", "Cargo.toml", "Cargo.lock"]
-run = "python3 sh/notices.test.py"
-
 [tests.tooling-package-rename]
 tier = "pr"
 tags = ["tooling"]
-paths = ["sh/rs/package-rename.test.py", "sh/rs/package-nfpm.sh", "packaging/"]
+paths = ["sh/rs/package-rename.test.py", "sh/rs/package-nfpm.sh", "packaging/", "LICENSE-OPUS", "LICENSE-IJG"]
 run = "python3 sh/rs/package-rename.test.py"
 
 [tests.tooling-gradle]
@@ -664,8 +721,14 @@ run = "sh/rs/tsan.test.sh"
 [tests.tooling-standalone-locks]
 tier = "pr"
 tags = ["tooling"]
-paths = ["sh/rs/standalone-locks.test.py", "sh/xtask", "rs/xtask/", "Cargo.toml", "Cargo.lock", "rs/**/Cargo.toml", ".cargo/"]
+paths = ["sh/rs/standalone-locks.test.py", "sh/rs/standalone-locks.py"]
 run = "python3 sh/rs/standalone-locks.test.py"
+
+[tests.tooling-rs-audit]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/rs/audit.test.py", "sh/rs/audit.sh"]
+run = "python3 sh/rs/audit.test.py"
 
 [tests.tooling-lock-seeds]
 tier = "pr"
@@ -684,6 +747,12 @@ tier = "pr"
 tags = ["tooling"]
 paths = ["sh/rs/config.test.py", ".cargo/config.toml"]
 run = "python3 sh/rs/config.test.py"
+
+[tests.tooling-cargo-nix]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/rs/cargo-nix.test.py", "sh/rs/cargo-nix.sh"]
+run = "python3 sh/rs/cargo-nix.test.py"
 
 [tests.tooling-hakari]
 tier = "pr"

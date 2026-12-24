@@ -1,4 +1,9 @@
-/** Run networking microbenchmarks in warmed Chromium pages. */
+/**
+ * Run networking microbenchmarks in warmed Chromium pages.
+ *
+ * `--smoke` checks correctness only: one unwarmed, untraced run of the current checkout. Every
+ * fixture assertion, the row count and the retired-route check hold on a single build and run.
+ */
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { chromium, type Page } from "playwright";
@@ -12,6 +17,7 @@ const { values, positionals } = parseArgs({
 		bench: { type: "string", default: "frames" },
 		out: { type: "string", default: ".tmp/browser-micro.json" },
 		rounds: { type: "string", default: "3" },
+		smoke: { type: "boolean", default: false },
 	},
 });
 const benchmark = values.bench;
@@ -29,10 +35,13 @@ const selected = Object.hasOwn(benchmarks, benchmark) ? benchmarks[benchmark] : 
 if (!selected) throw new Error(`--bench must be one of: ${Object.keys(benchmarks).join(", ")}`);
 // The fixture directory, relative to each checkout; buffered drives @moq/hang's container consumer.
 const dir = benchmark === "buffered" ? "js/hang/bench" : "js/net/bench";
-const rounds = Number(values.rounds);
+const smoke = values.smoke;
+// Warmup and tracing only serve timing and GC figures, which smoke never reads.
+const warmup = smoke ? 0 : 1;
+const rounds = smoke ? 1 : Number(values.rounds);
 if (!Number.isSafeInteger(rounds) || rounds < 1) throw new Error("--rounds must be a positive integer");
 const roots = new Map<string, string>();
-for (const argument of positionals.length ? positionals : ["current=.", "aa=."]) {
+for (const argument of positionals.length ? positionals : smoke ? ["current=."] : ["current=.", "aa=."]) {
 	const separator = argument.indexOf("=");
 	const name = argument.slice(0, separator);
 	if (separator < 1 || !/^[a-z]+$/.test(name) || roots.has(name)) throw new Error(`invalid variant: ${argument}`);
@@ -126,7 +135,16 @@ const save = () =>
 	Bun.write(
 		values.out,
 		JSON.stringify(
-			{ benchmark, browser: browser.version(), warmup: 1, roots: Object.fromEntries(roots), samples, traced, gc },
+			{
+				benchmark,
+				browser: browser.version(),
+				smoke,
+				warmup,
+				roots: Object.fromEntries(roots),
+				samples,
+				traced,
+				gc,
+			},
 			null,
 			2,
 		),
@@ -149,6 +167,7 @@ try {
 		await page.goto(`http://127.0.0.1:${server.port}/${name}`);
 		if (!(await page.evaluate("crossOriginIsolated"))) throw new Error(`${name} page is not cross-origin isolated`);
 		await page.waitForFunction(() => typeof Reflect.get(globalThis, "measure") === "function");
+		if (!warmup) continue;
 		await page.evaluate("globalThis.measure()");
 		console.log(`warmed ${name}`);
 	}
@@ -172,7 +191,7 @@ try {
 	}
 	// Traced apart from the timed rounds, so tracing overhead never enters a timing.
 	for (const [variant, page] of pages) {
-		if (benchmark !== "replay" && benchmark !== "resume-history") continue;
+		if (smoke || (benchmark !== "replay" && benchmark !== "resume-history")) continue;
 		await browser.startTracing(page, { categories: GC_CATEGORIES });
 		let buffer: Buffer | undefined;
 		try {

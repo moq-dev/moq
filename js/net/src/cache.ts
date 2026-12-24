@@ -70,9 +70,12 @@ export class Pool {
 		this.#arm();
 	}
 
-	/** Stop visiting `track`, which holds nothing that may expire. */
+	/** Stop visiting `track`, which holds nothing that may expire. The last one out stops the sweep. */
 	unregister(track: Track<Entry>): void {
 		this.#tracks.delete(track);
+		if (this.#tracks.size > 0) return;
+		this.#sweep?.abort();
+		this.#sweep = undefined;
 	}
 
 	/** Expire the idle groups of every registered track. */

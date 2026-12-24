@@ -71,23 +71,24 @@ use kodecs_v4l::sys::{
 use moq_net::Timestamp;
 
 use super::super::encoder::{Applied, Codec, Config, FrameDrops, Qp};
-use super::{Backend, Choice, Encoded, keyframe_annexb};
+use super::{Backend, Choice, Encoded, keyframe_unit};
 use crate::v4l2::{self, Dequeue, Device, Dir, Engine, Planes, Queue, Rect, Request, Role};
 use crate::{Error, Frame, FrameRate, I420, Size, Surface};
 
 pub(crate) const NAME: &str = "v4l2";
 
 /// Which node encodes `codec`: one that takes raw 4:2:0 in and gives the codec back under
-/// either of its names.
-fn role(codec: Codec) -> Role {
+/// either of its names, or `None` for a codec this backend does not encode.
+fn role(codec: Codec) -> Option<Role> {
 	let output: &'static [u32] = match codec {
 		Codec::H264 => &[v4l2::H264],
 		Codec::H265 => &[v4l2::HEVC, v4l2::H265],
+		Codec::Av1 => return None,
 	};
-	Role {
+	Some(Role {
 		input: v4l2::RAW,
 		output,
-	}
+	})
 }
 
 /// `libnvv4l2`'s controls, as offsets from `V4L2_CID_MPEG_BASE` in `v4l2_nv_extensions.h`: how
@@ -125,7 +126,7 @@ fn answers(encoder: &mut dyn Backend, size: Size) -> Result<(), Error> {
 
 /// Whether the node [`V4l2::open`] would pick for `codec` honors a cut, or there is none to pick.
 pub(super) fn always_cuts(codec: Codec, device: &crate::Device) -> bool {
-	v4l2::open(&role(codec), device.video()).map_or(true, |device| takes_cuts(&device))
+	role(codec).is_none_or(|role| v4l2::open(&role, device.video()).map_or(true, |device| takes_cuts(&device)))
 }
 
 /// Whether `device` takes a keyframe request. `libnvv4l2` answers no `VIDIOC_QUERYCTRL`; its
@@ -224,7 +225,9 @@ impl V4l2 {
 		let size = config.size();
 		size.validate("V4L2 encode of")?;
 
-		let role = role(config.codec);
+		let Some(role) = role(config.codec) else {
+			return Err(Error::UnsupportedCodec(format!("{NAME} encodes H.264 and H.265 only")));
+		};
 		let device = v4l2::open(&role, config.device.video())?;
 		// A caller that named this backend gets it, and any fault at the first frame.
 		if device.jetson() && !matches!(config.backend, Choice::Named(_)) {
@@ -415,7 +418,7 @@ impl V4l2 {
 				// work came out on, so this is the picture that was encoded rather than
 				// whatever went in last, and the timestamp is that frame's own.
 				// Read from the bitstream: drivers set `V4L2_BUF_FLAG_KEYFRAME` unevenly.
-				let keyframe = keyframe_annexb(self.pending.codec, &payload);
+				let keyframe = keyframe_unit(self.pending.codec, &payload);
 				self.ready.push_back(Encoded::new(timestamp, payload, keyframe));
 			}
 
@@ -1700,20 +1703,16 @@ mod tests {
 	fn only_an_encoder_that_codes_the_picture_answers() {
 		use super::super::{open, probe};
 
-		let config = Config {
-			backend: Choice::Named("kodecs-h264".to_owned()),
-			..config(320, 240, 30)
-		};
-		let mut encoder = open(&config).expect("open the software encoder");
-		answers(encoder.as_mut(), config.size()).expect("a software encoder answers");
-
 		let _exclusive = probe::exclusive();
-		probe::lose_tail();
 		let config = Config {
 			backend: Choice::Named(probe::NAME.to_owned()),
-			..config
+			..config(320, 240, 30)
 		};
 		let mut encoder = open(&config).expect("open the probe");
+		answers(encoder.as_mut(), config.size()).expect("the probe answers");
+
+		probe::lose_tail();
+		let mut encoder = open(&config).expect("open the probe again");
 		assert!(answers(encoder.as_mut(), config.size()).is_err());
 	}
 
@@ -1899,6 +1898,7 @@ mod tests {
 		let declared = match codec {
 			Codec::H264 => moq_mux::codec::h264::config(&units[0].payload),
 			Codec::H265 => moq_mux::codec::h265::config(&units[0].payload),
+			Codec::Av1 => unreachable!("V4L2 encodes no AV1"),
 		};
 		let color = declared.expect("parameter sets").color;
 		let color = color.unwrap_or_else(|| panic!("{codec:?}: the SPS describes no colour"));
@@ -1917,7 +1917,7 @@ mod tests {
 			);
 			assert_eq!(
 				unit.keyframe,
-				keyframe_annexb(codec, &unit.payload),
+				keyframe_unit(codec, &unit.payload),
 				"{codec:?}: unit {index}"
 			);
 		}
@@ -1929,6 +1929,7 @@ mod tests {
 		let target = match codec {
 			Codec::H264 => DecodeCodec::H264,
 			Codec::H265 => DecodeCodec::H265,
+			Codec::Av1 => unreachable!("V4L2 encodes no AV1"),
 		};
 		let mut decoder = decode::open(&target.into(), &decode_config).expect("open the decoder");
 		let mut pictures = Vec::new();

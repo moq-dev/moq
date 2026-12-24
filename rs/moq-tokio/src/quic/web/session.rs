@@ -1,16 +1,14 @@
 use std::{
 	fmt,
-	future::Future,
 	io::Cursor,
-	pin::Pin,
 	sync::{Arc, Mutex},
-	task::{Context, Poll, Waker},
+	task::Poll,
 	time::Duration,
 };
 
 use bytes::{Buf, Bytes};
-use futures::stream::{FuturesUnordered, StreamExt};
-use kio::Waiter;
+use kio::{Waiter, coop::Budget};
+use moq_net::transport::web;
 
 use web_transport_proto::{Frame, StreamUni, VarInt};
 
@@ -96,7 +94,8 @@ impl Web {
 impl Session {
 	pub(crate) fn new(
 		conn: crate::quic::driver::connection::Connection,
-		mut settings: Settings,
+		settings: Settings,
+		sorter: Sorter,
 		connect: Connected,
 	) -> Self {
 		// The session ID is the stream ID of the CONNECT request.
@@ -117,8 +116,7 @@ impl Session {
 		let close = Arc::new(CloseReason::new(false));
 
 		// Accept logic is stateful, so use an Arc<Mutex> to share it.
-		let early = std::mem::take(settings.early.get_mut().unwrap());
-		let accept = SessionAccept::new(conn.clone(), session_id, close.clone(), early);
+		let accept = SessionAccept::new(conn.clone(), session_id, close.clone(), sorter);
 
 		let web = Web {
 			session_id,
@@ -145,14 +143,31 @@ impl Session {
 		this
 	}
 
-	// Read capsules from the CONNECT recv stream until it's closed,
-	// then record the close error and tear down the connection.
+	// Read capsules from the CONNECT recv stream until it's closed, or until the grace after
+	// WT_SESSION_GONE ends, then record the close error and tear down the connection.
 	async fn run_recv(
 		conn: crate::quic::driver::connection::Connection,
 		mut recv: crate::quic::driver::recv::Stream,
 		close: Arc<CloseReason>,
 	) {
-		let read = Self::read_capsules(&mut recv).await;
+		let read = {
+			let mut capsules = std::pin::pin!(Self::read_capsules(&mut recv));
+			let mut gone = std::pin::pin!(async {
+				kio::wait(|waiter| close.poll_gone(waiter)).await;
+				kio::clock::sleep(web::gone_grace(conn.rtt())).await;
+				// A local close since then owns the teardown, so this never ends.
+				kio::wait(|waiter| close.poll_gone(waiter)).await;
+				tracing::debug!("the peer closed the session without a reason");
+			});
+			kio::wait(|waiter| {
+				if let Poll::Ready(read) = waiter.poll_future(capsules.as_mut()) {
+					return Poll::Ready(read);
+				}
+				// A close without a capsule, as a FIN is.
+				waiter.poll_future(gone.as_mut()).map(|()| Ok(None))
+			})
+			.await
+		};
 		// The capsule reader can lose the QUIC error when it reports a failed read.
 		// Record the connection's reason to wake streams waiting after WT_SESSION_GONE.
 		if !matches!(read, Ok(Some(_)))
@@ -226,7 +241,7 @@ impl Session {
 			let request = request.into();
 
 			// Perform the H3 handshake by sending/receiving SETTINGS frames.
-			let settings = Settings::connect(&conn).await?;
+			let (settings, sorter) = Settings::connect(&conn).await?;
 
 			// Send the HTTP/3 CONNECT request.
 			let connect = Connected::open(&conn, request).await?;
@@ -234,7 +249,7 @@ impl Session {
 			// Return the resulting session with a reference to the control/connect streams.
 			// If either stream is closed, then the session will be closed, so we need to keep them
 			// around.
-			let session = Session::new(conn, settings, connect);
+			let session = Session::new(conn, settings, sorter, connect);
 
 			Ok(session)
 		})
@@ -245,6 +260,7 @@ impl Session {
 	#[kio::wrapper]
 	pub fn poll_accept_uni(&self, waiter: &Waiter) -> Poll<Result<RecvStream, Error>> {
 		if let Some(web) = self.web() {
+			std::task::ready!(self.close.poll_accepting(waiter));
 			poll_accept_uni_shared(&web.accept, waiter).map_err(|e| self.map_error(e))
 		} else {
 			self.conn
@@ -258,6 +274,7 @@ impl Session {
 	#[kio::wrapper]
 	pub fn poll_accept_bi(&self, waiter: &Waiter) -> Poll<Result<(SendStream, RecvStream), Error>> {
 		if let Some(web) = self.web() {
+			std::task::ready!(self.close.poll_accepting(waiter));
 			poll_accept_bi_shared(&web.accept, waiter).map_err(|e| self.map_error(e))
 		} else {
 			self.conn
@@ -303,7 +320,9 @@ impl Session {
 	/// connection, is dropped: datagrams are unreliable, so a stray one must not end the session.
 	#[kio::wrapper]
 	pub fn poll_recv_datagram(&self, waiter: &Waiter) -> Poll<Result<Bytes, Error>> {
+		let mut budget = Budget::new(web::SORT_BUDGET);
 		loop {
+			std::task::ready!(budget.poll_yield(waiter));
 			let mut datagram =
 				std::task::ready!(self.conn.poll_recv_datagram(waiter)).map_err(|e| self.map_error(e))?;
 			let Some(web) = self.web() else {
@@ -696,35 +715,6 @@ fn poll_accept_bi_shared(
 	result
 }
 
-/// A stream whose header is being read, with its ID, which a close spares until it knows the
-/// stream's type.
-pub(crate) struct Classifying<T: ?Sized> {
-	id: crate::quic::driver::stream::Id,
-	header: Pin<Box<T>>,
-}
-
-impl<T: ?Sized> Classifying<T> {
-	pub(crate) fn new(id: crate::quic::driver::stream::Id, header: Pin<Box<T>>) -> Self {
-		Self { id, header }
-	}
-}
-
-impl<T: Future + ?Sized> Future for Classifying<T> {
-	type Output = T::Output;
-
-	fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T::Output> {
-		self.header.as_mut().poll(cx)
-	}
-}
-
-/// A unidirectional stream's header: its type, the session a WebTransport stream names, and the
-/// stream positioned after it.
-pub(crate) type UniHeader = (StreamUni, Option<VarInt>, crate::quic::driver::recv::Stream);
-/// A unidirectional stream whose header is being read.
-pub(crate) type PendingUni = dyn Future<Output = Result<UniHeader, Error>> + Send;
-type PendingBi = dyn Future<Output = Result<Option<(crate::quic::driver::send::Stream, crate::quic::driver::recv::Stream)>, Error>>
-	+ Send;
-
 // Logic just for accepting streams, which is annoying because of the stream header.
 struct SessionAccept {
 	session_id: VarInt,
@@ -732,22 +722,9 @@ struct SessionAccept {
 	// Shared close reason for propagation to accepted streams.
 	close: Arc<CloseReason>,
 
-	// We also need to keep a reference to the qpack streams if the endpoint (incorrectly) creates
-	// them. Again, this is just so they don't get closed until we drop the session. Boxed, so
-	// a session whose peer opens neither keeps no room for them.
-	qpack_encoder: Option<Box<crate::quic::driver::recv::Stream>>,
-	qpack_decoder: Option<Box<crate::quic::driver::recv::Stream>>,
-
 	conn: crate::quic::driver::connection::Connection,
-	uni_park: kio::Park,
-	bi_park: kio::Park,
-	// Pending WebTransport headers must be decoded before returning this error.
-	uni_end: Option<Error>,
-	bi_end: Option<Error>,
 
-	// Keep track of work being done to read/write the WebTransport stream header.
-	pending_uni: FuturesUnordered<Classifying<PendingUni>>,
-	pending_bi: FuturesUnordered<Classifying<PendingBi>>,
+	sorter: Sorter,
 
 	// Waiters from concurrent callers of accept_bi / accept_uni.
 	// Every clone of the session polls this one struct, so an arrival has to be fanned
@@ -756,48 +733,37 @@ struct SessionAccept {
 	bi_waiters: Fan,
 	uni_waiters: Fan,
 
-	// `Waker::from(waiters.clone())`, cached so the inner accept futures are polled with
+	// `Waiter::new(waiters.waker())`, cached so the inner accept futures are polled with
 	// the same waker every time. That waker outlives every caller, so an accepter that
 	// drops its future cannot take the wakeup path with it, and the layer below holds
-	// one registration rather than one per caller.
-	bi_waker: Waker,
-	uni_waker: Waker,
+	// one registration rather than one per caller. A yield wakes it too, so another
+	// accepter goes on if the one that yielded gives up.
+	bi_waiter: Waiter,
+	uni_waiter: Waiter,
 }
 
 impl SessionAccept {
-	/// Accept `session_id`'s streams on `conn`, starting with the unidirectional streams the
-	/// HTTP/3 handshake found ahead of the peer's control stream.
+	/// Accept `session_id`'s streams on `conn`, going on from what the HTTP/3 handshake sorted.
 	pub(crate) fn new(
 		conn: crate::quic::driver::connection::Connection,
 		session_id: VarInt,
 		close: Arc<CloseReason>,
-		early: Vec<Classifying<PendingUni>>,
+		sorter: Sorter,
 	) -> Self {
 		let bi_waiters = Fan::default();
 		let uni_waiters = Fan::default();
-		let bi_waker = bi_waiters.waker();
-		let uni_waker = uni_waiters.waker();
+		let bi_waiter = Waiter::new(bi_waiters.waker());
+		let uni_waiter = Waiter::new(uni_waiters.waker());
 
 		Self {
 			session_id,
 			close,
-
-			qpack_decoder: None,
-			qpack_encoder: None,
-
 			conn,
-			uni_park: Default::default(),
-			bi_park: Default::default(),
-			uni_end: None,
-			bi_end: None,
-
-			pending_uni: early.into_iter().collect(),
-			pending_bi: FuturesUnordered::new(),
-
+			sorter,
 			bi_waiters,
 			uni_waiters,
-			bi_waker,
-			uni_waker,
+			bi_waiter,
+			uni_waiter,
 		}
 	}
 
@@ -811,76 +777,15 @@ impl SessionAccept {
 	/// A `Ready` here means every *other* parked accepter should be woken so it can
 	/// retry. This does not do that itself - see `poll_accept_uni_shared`, which wakes
 	/// them once the lock on this struct is released.
-	//
-	// Poll-based because we accept and decode streams in parallel. In async land this
-	// would be a `tokio::JoinSet`, but that needs a runtime; `FuturesUnordered` is
-	// runtime-agnostic.
 	fn poll_accept_uni(&mut self, waiter: &Waiter) -> Poll<Result<RecvStream, Error>> {
 		// Register before polling, not on the way out: the shared waker can fire from the
 		// layer below at any point here, and a wake that lands before the caller is on
 		// the list would be lost.
 		self.uni_waiters.register(waiter);
-
-		let cx = &mut Context::from_waker(&self.uni_waker);
-
-		loop {
-			// Accept any new streams, decoding already-buffered headers inline to avoid
-			// boxing a future and touching FuturesUnordered on every group stream.
-			let (typ, session, recv) = if self.uni_end.is_none()
-				&& let Poll::Ready(res) = self.uni_park.poll(cx, |waiter| self.conn.poll_accept_uni(waiter))
-			{
-				match res {
-					Ok(mut recv) => match try_read_uni_header(&mut recv) {
-						Some((typ, session)) => (typ, session, recv),
-						None => {
-							let id = recv.id();
-							self.pending_uni
-								.push(Classifying::new(id, Box::pin(read_uni_header(recv))));
-							continue;
-						}
-					},
-					Err(err) => {
-						self.uni_end = Some(err.into());
-						continue;
-					}
-				}
-			} else if self.pending_uni.is_empty() {
-				return self.uni_end.clone().map_or(Poll::Pending, |err| Poll::Ready(Err(err)));
-			} else {
-				match self.pending_uni.poll_next_unpin(cx) {
-					Poll::Ready(Some(Ok(res))) => res,
-					Poll::Ready(Some(Err(err))) => {
-						log_header_error(err, "unidirectional");
-						continue;
-					}
-					Poll::Ready(None) => {
-						return self.uni_end.clone().map_or(Poll::Pending, |err| Poll::Ready(Err(err)));
-					}
-					Poll::Pending => return Poll::Pending,
-				}
-			};
-
-			// Decide if we keep looping based on the type.
-			match typ {
-				StreamUni::WEBTRANSPORT if session == Some(self.session_id) => {
-					let recv = RecvStream::new(recv, self.close.clone());
-					return Poll::Ready(Ok(recv));
-				}
-				StreamUni::WEBTRANSPORT => {
-					log_header_error(Error::UnknownSession, "unidirectional");
-				}
-				StreamUni::QPACK_DECODER => {
-					self.qpack_decoder = Some(Box::new(recv));
-				}
-				StreamUni::QPACK_ENCODER => {
-					self.qpack_encoder = Some(Box::new(recv));
-				}
-				_ => {
-					// ignore unknown streams
-					tracing::debug!(?typ, "ignoring unknown unidirectional stream");
-				}
-			}
-		}
+		self.sorter
+			.poll_accept_uni(&self.conn, self.session_id.into_inner(), &self.uni_waiter)
+			.map_ok(|recv| RecvStream::new(recv, self.close.clone()))
+			.map_err(Into::into)
 	}
 
 	/// Poll for the next bidirectional WebTransport stream.
@@ -891,48 +796,17 @@ impl SessionAccept {
 	fn poll_accept_bi(&mut self, waiter: &Waiter) -> Poll<Result<(SendStream, RecvStream), Error>> {
 		// Register before polling; see `poll_accept_uni`.
 		self.bi_waiters.register(waiter);
-
-		let waker = self.bi_waker.clone();
-		let cx = &mut Context::from_waker(&waker);
-
-		loop {
-			// Accept any new streams.
-			if self.bi_end.is_none()
-				&& let Poll::Ready(res) = self.bi_park.poll(cx, |waiter| self.conn.poll_accept_bi(waiter))
-			{
-				// Start decoding the header and add the future to the list of pending streams.
-				match res {
-					Ok((send, recv)) => {
-						let id = recv.id();
-						let header = Box::pin(Self::decode_bi(send, recv, self.session_id));
-						self.pending_bi.push(Classifying::new(id, header));
-						continue;
-					}
-					Err(err) => self.bi_end = Some(err.into()),
-				}
-			}
-
-			// Poll the list of pending streams.
-			let res = match self.pending_bi.poll_next_unpin(cx) {
-				Poll::Ready(Some(Ok(res))) => res,
-				Poll::Ready(Some(Err(err))) => {
-					log_header_error(err, "bidirectional");
-					continue;
-				}
-				Poll::Ready(None) => return self.bi_end.clone().map_or(Poll::Pending, |err| Poll::Ready(Err(err))),
-				Poll::Pending => return Poll::Pending,
-			};
-
-			if let Some((send, recv)) = res {
+		self.sorter
+			.poll_accept_bi(&self.conn, self.session_id.into_inner(), &self.bi_waiter)
+			.map_ok(|(send, recv)| {
 				// Wrap the streams in our own types for correct error codes.
 				// The peer opened it, so this half carries no header.
-				let send = SendStream::new(send, self.close.clone(), Bytes::new());
-				let recv = RecvStream::new(recv, self.close.clone());
-				return Poll::Ready(Ok((send, recv)));
-			}
-
-			// Keep looping if it's a stream we want to ignore.
-		}
+				(
+					SendStream::new(send, self.close.clone(), Bytes::new()),
+					RecvStream::new(recv, self.close.clone()),
+				)
+			})
+			.map_err(Into::into)
 	}
 
 	/// End every stream either side sends on, sparing `critical` and the QPACK streams, as
@@ -940,19 +814,27 @@ impl SessionAccept {
 	/// does with `code`.
 	///
 	/// Nobody else accepts once the session closed, so this accepts and classifies the peer's
-	/// streams itself, dropping the session's, which ends them. A stream still mid-header may be
-	/// a QPACK stream, so it is spared, without waiting on it: Chrome opens its QPACK streams
-	/// without writing to them, and waiting out the grace lets the page open more streams under
-	/// the capsule. Poll it through [`poll_quiesce_shared`], which holds the wakes the
-	/// classification causes.
+	/// streams itself, ending the session's. A stream still mid-header may be a QPACK stream, so
+	/// it is spared, without waiting on it: Chrome opens its QPACK streams without writing to
+	/// them, and waiting out the grace lets the page open more streams under the capsule. Poll it
+	/// through [`poll_quiesce_shared`], which holds the wakes the classification causes.
 	fn poll_quiesce(
 		&mut self,
 		waiter: &Waiter,
 		code: crate::quic::driver::VarInt,
 		critical: &[crate::quic::driver::stream::Id],
 	) -> Poll<Result<(), Error>> {
-		while let Poll::Ready(Ok(_)) = self.poll_accept_uni(waiter) {}
-		while let Poll::Ready(Ok(_)) = self.poll_accept_bi(waiter) {}
+		// Register before polling; see `poll_accept_uni`.
+		self.uni_waiters.register(waiter);
+		self.bi_waiters.register(waiter);
+		let waiters = [&self.uni_waiter, &self.bi_waiter];
+		let session = self.session_id.into_inner();
+		std::task::ready!(self.sorter.poll_drain(&self.conn, session, waiters, |send, recv| {
+			if let Some(send) = send {
+				send.reset(code);
+			}
+			recv.stop(code);
+		}));
 		let keep = self.quiesce_keep(critical);
 		self.conn.poll_quiesce(waiter, code, &keep).map_err(Into::into)
 	}
@@ -964,98 +846,41 @@ impl SessionAccept {
 		self.conn.abandon_quiesce(code, &self.quiesce_keep(critical));
 	}
 
-	// The streams a quiesce spares: `critical`, the QPACK streams, and those still mid-header.
+	// The streams a quiesce spares: `critical`, and those the sorter does.
 	fn quiesce_keep(&self, critical: &[crate::quic::driver::stream::Id]) -> Vec<crate::quic::driver::stream::Id> {
-		let qpack = [&self.qpack_encoder, &self.qpack_decoder];
-		let qpack = qpack.into_iter().flatten().map(|recv| recv.id());
-		let pending = self.pending_uni.iter().map(|header| header.id);
-		let pending = pending.chain(self.pending_bi.iter().map(|header| header.id));
-		critical.iter().copied().chain(qpack).chain(pending).collect()
-	}
-
-	// Reads the stream header, returning Some if it's a WebTransport stream.
-	async fn decode_bi(
-		send: crate::quic::driver::send::Stream,
-		mut recv: crate::quic::driver::recv::Stream,
-		expected_session: VarInt,
-	) -> Result<Option<(crate::quic::driver::send::Stream, crate::quic::driver::recv::Stream)>, Error> {
-		let typ = read_varint(&mut recv).await?;
-		if Frame(typ) != Frame::WEBTRANSPORT {
-			tracing::debug!(?typ, "ignoring unknown bidirectional stream");
-			return Ok(None);
-		}
-
-		// Read the session ID and validate it.
-		let session_id = read_varint(&mut recv).await?;
-		if session_id != expected_session {
-			return Err(Error::UnknownSession);
-		}
-
-		Ok(Some((send, recv)))
+		critical.iter().copied().chain(self.sorter.critical()).collect()
 	}
 }
 
-/// Decode a unidirectional stream's header inline if its bytes are already buffered in the
-/// first chunk, consuming nothing on partial/reset/EOF so the async fallback handles it.
-fn try_read_uni_header(recv: &mut crate::quic::driver::recv::Stream) -> Option<(StreamUni, Option<VarInt>)> {
-	let Poll::Ready(Ok(mut lease)) = recv.poll_lease(&Waiter::noop(), 1) else {
-		return None;
-	};
-	let mut slice = lease.chunk();
-	let start = slice.len();
-	let Ok(typ) = VarInt::decode(&mut slice).map(StreamUni) else {
-		lease.release();
-		return None;
-	};
-	let session = match typ {
-		StreamUni::WEBTRANSPORT => match VarInt::decode(&mut slice) {
-			Ok(id) => Some(id),
-			Err(_) => {
-				lease.release();
-				return None;
-			}
-		},
-		_ => None,
-	};
-	let consumed = start - slice.len();
-	lease.advance(consumed);
-	lease.release();
-	Some((typ, session))
+/// The peer's streams, sorted from the HTTP/3 handshake on.
+pub(crate) type Sorter = web::Sorter<crate::quic::driver::connection::Connection>;
+
+impl web::Connection for crate::quic::driver::connection::Connection {
+	type Send = crate::quic::driver::send::Stream;
+	type Recv = crate::quic::driver::recv::Stream;
+	type Error = crate::quic::driver::connection::Error;
+
+	fn poll_accept_uni(&self, waiter: &Waiter) -> Poll<Result<Self::Recv, Self::Error>> {
+		Self::poll_accept_uni(self, waiter)
+	}
+	fn poll_accept_bi(&self, waiter: &Waiter) -> Poll<Result<(Self::Send, Self::Recv), Self::Error>> {
+		Self::poll_accept_bi(self, waiter)
+	}
 }
 
-/// Read a unidirectional stream's header: its type, then the session ID if it is a WebTransport
-/// stream. Which session is the caller's to check.
-pub(crate) async fn read_uni_header(mut recv: crate::quic::driver::recv::Stream) -> Result<UniHeader, Error> {
-	let typ = StreamUni(read_varint(&mut recv).await?);
-	let session = match typ {
-		StreamUni::WEBTRANSPORT => Some(read_varint(&mut recv).await?),
-		_ => None,
-	};
-	Ok((typ, session, recv))
-}
+impl web::Recv for crate::quic::driver::recv::Stream {
+	type Id = crate::quic::driver::stream::Id;
+	type Error = crate::quic::driver::recv::Error;
+	type Lease<'a> = crate::quic::driver::recv::Lease<'a>;
 
-// Read a stream header VarInt, keeping the read's real cause. `VarInt::read` reports any
-// failure as a truncation, which would hide a stream the peer reset before its header
-// arrived.
-async fn read_varint(recv: &mut crate::quic::driver::recv::Stream) -> Result<VarInt, Error> {
-	let mut buf = [0u8; 8];
-	recv.read_exact(&mut buf[..1]).await?;
-
-	// The first two bits encode the length.
-	let size = 1 << (buf[0] >> 6);
-	recv.read_exact(&mut buf[1..size]).await?;
-
-	Ok(VarInt::decode(&mut &buf[..size]).expect("a complete varint"))
-}
-
-// Without reliable reset, a stream the peer resets early loses its header with it, which
-// moq does routinely. Anything else is a misbehaving peer.
-pub(crate) fn log_header_error(err: Error, direction: &'static str) {
-	match err {
-		Error::Read(crate::quic::driver::recv::Error::Reset(_) | crate::quic::driver::recv::Error::Connection(_)) => {
-			tracing::debug!(?err, direction, "stream closed before its header")
-		}
-		_ => tracing::warn!(?err, direction, "failed to decode stream header"),
+	fn id(&self) -> Self::Id {
+		Self::id(self)
+	}
+	fn is_ended(&self) -> bool {
+		Self::is_ended(self)
+	}
+	fn poll_lease(&mut self, waiter: &Waiter, want: usize) -> Poll<Result<Self::Lease<'_>, Self::Error>> {
+		Self::poll_lease(self, waiter, want)
 	}
 }
 

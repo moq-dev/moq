@@ -473,15 +473,13 @@ func (v *Viewer) Update(maxBps uint64) error {
 
 // Close releases the claim, handing its share to the other viewers, lowering
 // the PROBE target, and ending its receive-estimate demand without waiting for
-// garbage collection. Call it from the goroutine that last used the viewer;
-// the viewer is unusable afterwards.
+// garbage collection. Afterwards Rate returns nil and Update fails with
+// ErrCancelled, as after Cancel; closing again does nothing.
 func (v *Viewer) Close() {
-	v.inner.Destroy()
+	v.inner.Cancel()
 }
 
-// Cancel stops watching the broadcast now, from any goroutine, returning its
-// slice of the receive estimate to the other viewers; Close still releases the
-// handle. Terminal.
+// Cancel stops watching the broadcast now, as Close does. Terminal.
 func (v *Viewer) Cancel() {
 	v.inner.Cancel()
 }

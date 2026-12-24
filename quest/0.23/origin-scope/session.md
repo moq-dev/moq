@@ -49,5 +49,5 @@ Public API: breaking in `moq-net` (`auth::Handle::authorize` and `#[cfg(feature 
 ## Related
 
 - [Rename AUTH_OK to AUTH_GRANT and allow unsolicited connection grants in moq-lite-08-wip](/quest/0.23/lite-answer-before-auth-verdict.md) - touches `DefaultGrant` / `AUTH` stream setup in `0.23`
-- [A regrant re-checks only the routes it can change](/quest/m4/regrant-route-recheck.md) - check whether legacy lite-06 regrant work simplifies or retires after this cleanup
+- [A regrant re-checks only the routes it can change](/quest/0.24/regrant-route-recheck.md) - check whether legacy lite-06 regrant work simplifies or retires after this cleanup
 - [Require an origin to create broadcasts](/quest/0.23/origin-scope/broadcast-origin.md) - companion `0.23` cleanup making `origin` the sole broadcast owner

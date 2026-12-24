@@ -6,7 +6,7 @@ import type { Key } from "../feedback.ts";
 import { SupportProbe } from "../support-probe.ts";
 import type { Origin } from "../sync.ts";
 import { decoderConfigKey, type PlaybackIdentity, playbackIdentity } from "./config.ts";
-import { choose, enabledRenditions, MARGIN, price, steers } from "./selection.ts";
+import { choose, enabledRenditions, MARGIN, pinned, price, steers } from "./selection.ts";
 import { accepted } from "./supported.ts";
 
 // The media a rendition reads: its track, in the broadcast its catalog entry names.
@@ -21,6 +21,14 @@ type Observed = {
 	path: Moq.Path.Valid;
 	active: Moq.Broadcast.Consumer | undefined;
 	rates: ReadonlyMap<string, Measured>;
+};
+
+// The renditions whose decoder failed for good, by ID, on the catalog broadcast instance that listed them.
+// Each failure holds only for the decoder inputs and the media broadcast it happened on.
+type Failed = {
+	path: Moq.Path.Valid;
+	active: Moq.Broadcast.Consumer | undefined;
+	renditions: ReadonlyMap<string, { playback: string; media: unknown }>;
 };
 
 // No rendition observed.
@@ -160,6 +168,9 @@ export class Source {
 	readonly #origin = new Signal<Origin | undefined>(undefined);
 	/** The timeline origin of the catalog snapshot the selection came from, set with it. @internal */
 	readonly origin: Getter<Origin | undefined> = this.#origin;
+	readonly #from = new Signal<Broadcast | undefined>(undefined);
+	/** The broadcast whose catalog the selection came from, set with it. @internal */
+	readonly from: Getter<Broadcast | undefined> = this.#from;
 	readonly #snapshot = new Signal<number | undefined>(undefined);
 	/** The sequence of the catalog snapshot the selection came from, set with it. @internal */
 	readonly snapshot: Getter<number | undefined> = this.#snapshot;
@@ -173,6 +184,19 @@ export class Source {
 
 	// What the decoder measured of each rendition it read.
 	readonly #observed = new Signal<Observed | undefined>(undefined);
+
+	readonly #failures = new Signal<Failed | undefined>(undefined);
+	// The renditions selection skipped when it last ran.
+	#skipped: ReadonlySet<string> = new Set();
+	// What selection may pick from: the enabled renditions, without the failed ones while another is left.
+	readonly #candidates = new Signal<Record<string, Catalog.VideoConfig>>({});
+	readonly #failed = new Signal(false);
+	/** Whether automatic selection has only renditions that already failed to decode. @internal */
+	readonly failed: Getter<boolean> = this.#failed;
+	readonly #retries = new Signal(0);
+	readonly #attempt = new Signal(0);
+	/** Counts retries, set with the selection each one led to. @internal */
+	readonly attempt: Getter<number> = this.#attempt;
 
 	#signals = new Effect();
 
@@ -219,7 +243,9 @@ export class Source {
 			(closed) => closed.peek(),
 		);
 		const order = Catalog.Video.ranked(renditions).map(([name]) => name);
-		const tag = broadcast ? { origin: effect.get(broadcast.origin), snapshot: effect.get(broadcast.snapshot) } : {};
+		const tag = broadcast
+			? { broadcast, origin: effect.get(broadcast.origin), snapshot: effect.get(broadcast.snapshot) }
+			: {};
 		this.#probe.run(
 			effect,
 			renditions,
@@ -231,14 +257,28 @@ export class Source {
 
 	#runSelected(effect: Effect): void {
 		const available = enabledRenditions(effect.get(this.#out.available));
-		const { origin, snapshot } = effect.get(this.#probe.tag);
+		const { broadcast, origin, snapshot } = effect.get(this.#probe.tag);
 		const target = effect.get(this.in.target);
+		// A pinned rendition is the viewer's choice, so it stays selected even after it failed.
+		const skipped = pinned(available, target) ? new Set<string>() : this.#skip(effect, available);
+		const working = Object.fromEntries(Object.entries(available).filter(([id]) => !skipped.has(id)));
+		const failed = skipped.size > 0 && Object.keys(working).length === 0;
+		const candidates = failed ? available : working;
+		this.#skipped = skipped;
+		this.#candidates.set(candidates);
+		this.#failed.set(failed);
+		this.#attempt.set(effect.get(this.#retries));
 		// Read the rate only when it steers selection, so a pinned choice doesn't rerun with it.
 		if (steers(available, target)) this.#rate = effect.get(this.in.rate) ?? this.#rate;
 		const observed = this.#observing(effect, available);
-		const selected = choose(effect.get(this.#out.catalog), available, target, this.#rate, observed, this.#track);
+		// With nothing left to try, stay on the rendition whose failure shows.
+		const held = failed && this.#track !== undefined && Object.hasOwn(available, this.#track);
+		const selected = held
+			? this.#track
+			: choose(effect.get(this.#out.catalog), candidates, target, this.#rate, observed, this.#track);
 		this.#track = selected;
 		// Even an empty selection belongs to its catalog, so a seek to it can clear the picture.
+		effect.set(this.#from, broadcast);
 		effect.set(this.#origin, origin);
 		effect.set(this.#snapshot, snapshot);
 		if (!selected) return;
@@ -250,7 +290,7 @@ export class Source {
 	}
 
 	#runCeiling(effect: Effect): void {
-		const available = enabledRenditions(effect.get(this.#out.available));
+		const available = effect.get(this.#candidates);
 		const target = effect.get(this.in.target);
 		const observed = this.#observing(effect, available);
 		// An unlimited rate picks the best rendition bandwidth could ever buy.
@@ -299,6 +339,59 @@ export class Source {
 		const path = broadcast && effect.get(broadcast.in.name);
 		const active = broadcast?.out.active && effect.get(broadcast.out.active);
 		return observedOn(path, active, effect.get(this.#observed), available, (closed) => effect.get(closed));
+	}
+
+	/**
+	 * Record that the rendition `key` names failed to decode for good, playing `playback` read from the
+	 * broadcast `media` under the catalog broadcast `active`. Returns whether automatic selection moves
+	 * on to another rendition. It skips this one until its media, decoder inputs, or catalog broadcast
+	 * change, or a {@link retry}.
+	 *
+	 * @internal Fed by the decoder reading the rendition.
+	 */
+	fail(key: Key, playback: PlaybackIdentity, media: unknown, active?: Moq.Broadcast.Consumer): boolean {
+		const broadcast = this.in.broadcast.peek();
+		if (!broadcast || key.path !== broadcast.in.name.peek() || active !== broadcast.out.active?.peek())
+			return false;
+		const available = enabledRenditions(this.#out.available.peek());
+		const previous = this.#failures.peek();
+		const same = previous?.path === key.path && previous.active === active;
+		// Only renditions still offered, so a catalog that keeps renaming its own can't grow it.
+		const kept = same ? [...previous.renditions].filter(([id]) => Object.hasOwn(available, id)) : [];
+		const renditions = new Map(kept).set(key.id, { playback: JSON.stringify(playback), media });
+		this.#failures.set({ path: key.path, active, renditions });
+		if (pinned(available, this.in.target.peek())) return false;
+		return Object.keys(available).some((id) => id !== key.id && !this.#skipped.has(id));
+	}
+
+	/** Forget which renditions failed, so selection may pick them again. @internal */
+	forget(): void {
+		this.#failures.set(undefined);
+	}
+
+	/** {@link forget} the failures and start the selection over, even when it stays the same. @internal */
+	retry(): void {
+		this.forget();
+		this.#retries.update((retries) => retries + 1);
+	}
+
+	// The renditions `available` lists that failed as they are now.
+	#skip(effect: Effect, available: Record<string, Catalog.VideoConfig>): Set<string> {
+		const skipped = new Set<string>();
+		const broadcast = effect.get(this.in.broadcast);
+		const failures = effect.get(this.#failures);
+		if (!broadcast || !failures || failures.path !== effect.get(broadcast.in.name)) return skipped;
+		if (failures.active !== (broadcast.out.active && effect.get(broadcast.out.active))) return skipped;
+		for (const [id, { playback, media }] of failures.renditions) {
+			if (!Object.hasOwn(available, id)) continue;
+			const config = available[id];
+			if (JSON.stringify(playbackIdentity({ ...config, codec: this.#probe.codec(id) })) !== playback) continue;
+			// Another broadcast's media can restart on its own. While it is offline, nothing changed.
+			const source = config.broadcast && broadcast.relativeBroadcast(effect, config.broadcast);
+			if (source && source.closed !== media) continue;
+			skipped.add(id);
+		}
+		return skipped;
 	}
 
 	/** Stop and release everything this holds. */

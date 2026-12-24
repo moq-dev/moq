@@ -194,6 +194,14 @@ impl Counted {
 			.replace(Some(&self.admitted), Some(&admitted), self.front);
 		self.admitted = admitted;
 	}
+
+	/// Count the same groups in the track behind `cache` instead, if it is another.
+	pub(super) fn moved(self, cache: &Arc<cache::Track>) -> Self {
+		match Arc::ptr_eq(&self.cache, cache) {
+			true => self,
+			false => Self::new(cache.clone(), self.admitted.clone(), self.front),
+		}
+	}
 }
 
 impl Drop for Counted {
@@ -214,6 +222,14 @@ impl StandIn {
 	pub(super) fn new(cache: Arc<cache::Track>, front: Front) -> Self {
 		cache.admits().stand(front, true);
 		Self { cache, front }
+	}
+
+	/// Stand in on the track behind `cache` instead, if it is another.
+	pub(super) fn moved(self, cache: &Arc<cache::Track>) -> Self {
+		match Arc::ptr_eq(&self.cache, cache) {
+			true => self,
+			false => Self::new(cache.clone(), self.front),
+		}
 	}
 }
 

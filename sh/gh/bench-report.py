@@ -232,7 +232,7 @@ def measurement_unit(column):
     # Named exactly: other benchmarks print frame and stream counts as workload dimensions.
     if column == "delivered_frames":
         return "frames"
-    if column in ("evicted_streams", "announce_streams"):
+    if column in ("evicted_streams", "announce_streams", "recovery_subscriptions", "peak_recoveries"):
         return "streams"
     # The video-quality rows' grade: a VMAF score, and the worst GoP boundary's pop ratio.
     if column in ("vmaf_mean", "vmaf_min"):

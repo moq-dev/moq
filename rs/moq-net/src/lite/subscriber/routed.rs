@@ -33,6 +33,10 @@ mod bench;
 #[cfg(feature = "_fuzz")]
 pub use bench::{ClaimBench, ClaimShape};
 
+/// The prefixes the origin wants, each holding its readers unsynced until answered. Boxed, as in
+/// [`Routed::asked`]: a map's leaf reserves room for 11 entries, and most sessions hold one.
+type Wants = BTreeMap<Path, Option<Box<crate::model::Snapshot>>>;
+
 /// A prefix this session asked the peer for, by its Prefix ID.
 struct Asked {
 	/// Absolute.
@@ -55,7 +59,21 @@ struct Editing {
 enum Refile<'a> {
 	Start,
 	Change(&'a Claim),
-	Permit,
+	/// A permit change. Without `grow`, a claim that would take more slots or bytes than it
+	/// holds gives back what it no longer needs and stays filed where it was.
+	Permit {
+		grow: bool,
+	},
+}
+
+/// One live route the peer sent, by its Route ID.
+struct LiveRoute {
+	/// The node it leads to.
+	origin: NodeName,
+	/// The Announce IDs of that node's claims.
+	claims: BTreeSet<u64>,
+	/// Its slot of the session's announce cap.
+	_slot: crate::session::Slot,
 }
 
 /// One live claim the peer sent, by its Announce ID.
@@ -74,8 +92,12 @@ struct WireClaim {
 	/// filed at one of them too; the node holds whichever ranks first (see
 	/// [`Routed::reconcile`]).
 	filed: Vec<Path>,
-	/// The bytes of its path, charged to the session's budget while it lives.
-	_bytes: crate::session::Slot,
+	/// Its slots of the session's announce cap: one for each place in `filed`, or one while it
+	/// is filed nowhere.
+	slots: crate::session::Slot,
+	/// The bytes of the path of each of those places, relative to the session, charged to the
+	/// session's budget: those of `relative` while it is filed nowhere.
+	bytes: crate::session::Slot,
 }
 
 /// A change to the claim with an Announce ID, waiting for the floor that closes its batch.
@@ -185,8 +207,9 @@ pub(in crate::lite) struct Routed {
 	permit: crate::auth::View,
 	regions: BTreeSet<Path>,
 	root: Path,
-	/// The session's origin handle, whose exclusions and mounts also gate the claims.
-	origin: crate::origin::Producer,
+	/// The session's half this feeds, whose origin handle's exclusions and mounts also gate the
+	/// claims.
+	subscriber: Subscriber,
 	/// What the origin's handle allows, relative to the root.
 	allowed: crate::auth::Members,
 	/// What the origin's handle and the permit's limit both allow, relative to the root: where
@@ -194,9 +217,9 @@ pub(in crate::lite) struct Routed {
 	scope: crate::auth::Members,
 	/// The prefixes the origin wants of the peer, relative to the root, each holding the
 	/// origin's readers unsynced until the peer's initial set for it is in.
-	wants: BTreeMap<Path, Option<crate::model::Snapshot>>,
+	wants: Wants,
 	/// The prefixes asked of the peer.
-	asked: BTreeMap<u64, Asked>,
+	asked: BTreeMap<u64, Box<Asked>>,
 	/// The latest Prefix ID sent for each absolute path, excluding retiring IDs.
 	ids: BTreeMap<Path, u64>,
 	/// Absolute paths whose desired membership differs from `asking`. Edits cancel
@@ -228,8 +251,7 @@ pub(in crate::lite) struct Routed {
 	finished: bool,
 	/// This side finished its stream: it asks for nothing more.
 	silent: bool,
-	/// The node each live Route ID leads to, and the Announce IDs of its claims.
-	routes: HashMap<u64, (NodeName, BTreeSet<u64>)>,
+	routes: HashMap<u64, LiveRoute>,
 	/// The live Route ID of each node: the stream carries at most one.
 	named: HashMap<NodeName, u64>,
 	next_route: u64,
@@ -247,11 +269,10 @@ pub(in crate::lite) struct Routed {
 	/// The claim changes since the last floor.
 	pending: Batch,
 	decoder: lite::AnnounceDecoder,
-	/// The session's announce cap: one slot per live route and claim.
+	/// The session's announce cap: one slot per live route, and per place each claim is filed at.
 	slots: crate::session::Slots,
 	/// The session's budget for the bytes of its claims' paths.
 	bytes: crate::session::Slots,
-	held: Vec<crate::session::Slot>,
 	served: HashMap<ServedKey, ServedClaim>,
 	/// Served claims whose request queue woke since the last pass.
 	ready: kio::Queue<ServedKey>,
@@ -270,7 +291,7 @@ struct Gain {
 }
 
 /// The exact requests before coarsening, relative to the session root.
-fn asks(regions: &BTreeSet<Path>, wants: &BTreeMap<Path, Option<crate::model::Snapshot>>) -> BTreeSet<Path> {
+fn asks(regions: &BTreeSet<Path>, wants: &Wants) -> BTreeSet<Path> {
 	let mut relative: BTreeSet<Path> = BTreeSet::new();
 	for want in wants.keys() {
 		// Whichever of the two lies within the other: each region within the want, and the want
@@ -395,7 +416,7 @@ impl Routed {
 			routing: routing.is_some(),
 			regions: permit.granted.paths().collect(),
 			root,
-			origin: subscriber.origin.clone(),
+			subscriber: subscriber.clone(),
 			scope: allowed.intersect(&permit.limit),
 			allowed,
 			permit,
@@ -427,7 +448,6 @@ impl Routed {
 			decoder: Default::default(),
 			slots: subscriber.announces.clone(),
 			bytes: subscriber.announce_bytes.clone(),
-			held: Vec::new(),
 			served: HashMap::new(),
 			ready: Default::default(),
 			cause: None,
@@ -455,7 +475,7 @@ impl Routed {
 		for change in changes {
 			match change {
 				crate::discovery::Change::Open(prefix, snapshot) => {
-					self.wants.insert(prefix, Some(snapshot));
+					self.wants.insert(prefix, Some(Box::new(snapshot)));
 				}
 				crate::discovery::Change::Close(prefix) => {
 					self.wants.remove(&prefix);
@@ -612,6 +632,10 @@ impl Routed {
 
 	/// The peer finished its stream: it is leaving, and answers nothing more.
 	pub(in crate::lite) fn finish(&mut self) {
+		if !self.finished {
+			// Leaving, it may never deliver what this session replaced another for.
+			self.subscriber.origin.unsync();
+		}
 		self.finished = true;
 		self.orphan();
 		self.stream.finished();
@@ -642,9 +666,14 @@ impl Routed {
 		shrink(&mut self.named);
 		shrink(&mut self.claims);
 		shrink(&mut self.shown);
-		shrink(&mut self.held);
 		shrink(&mut self.pending.live);
 		shrink(&mut self.served);
+		// An emptied set keeps a leaf with room for 11 paths, and both rest empty once synced.
+		for set in [&mut self.unsynced, &mut self.missing] {
+			if set.is_empty() {
+				*set = BTreeSet::new();
+			}
+		}
 	}
 
 	/// This side finished its stream: the prefixes asked of the peer stay as they are.
@@ -677,11 +706,11 @@ impl Routed {
 			let id = self.next_prefix;
 			self.next_prefix += 1;
 			self.ids.insert(path.clone(), id);
-			let asked = Asked {
+			let asked = Box::new(Asked {
 				path,
 				relative: relative.clone(),
 				live: false,
-			};
+			});
 			self.asked.insert(id, asked);
 			editing.add.push(id);
 			// Hidden claims too: the session mirrors the peer into the origin, and each
@@ -738,7 +767,6 @@ impl Routed {
 				self.retire(id)?;
 			}
 			if self.routing {
-				self.held.truncate(self.held.len().saturating_sub(self.routes.len()));
 				self.routes.clear();
 				self.named.clear();
 			}
@@ -788,15 +816,16 @@ impl Routed {
 			Wire::Route { offer } => {
 				let origin = offer.path.first().ok_or(Error::ProtocolViolation)?.node;
 				if !self.named.contains_key(&origin) {
-					self.held.push(
-						self.slots
-							.acquire()
-							.inspect_err(|_| self.cause = Some(RouteClose::Other))?,
-					);
+					let slot = (self.slots.acquire()).inspect_err(|_| self.cause = Some(RouteClose::Other))?;
 					let id = self.next_route;
 					self.next_route += 1;
 					self.named.insert(origin, id);
-					self.routes.insert(id, (origin, BTreeSet::new()));
+					let route = LiveRoute {
+						origin,
+						claims: BTreeSet::new(),
+						_slot: slot,
+					};
+					self.routes.insert(id, route);
 				}
 				let offer = Some(offer);
 				self.stream
@@ -804,9 +833,8 @@ impl Routed {
 					.map_err(|err| refused(err, &mut self.cause))?;
 			}
 			Wire::RouteEnd { id } => {
-				let (origin, claims) = self.routes.remove(&id).ok_or(Error::ProtocolViolation)?;
+				let LiveRoute { origin, claims, .. } = self.routes.remove(&id).ok_or(Error::ProtocolViolation)?;
 				self.named.remove(&origin);
-				self.held.pop();
 				// The route's end retires every claim under it.
 				for claim in claims {
 					self.retire(claim)?;
@@ -817,13 +845,13 @@ impl Routed {
 					.map_err(|err| refused(err, &mut self.cause))?;
 			}
 			Wire::Dead { hop, far } => {
-				self.origin.stats().withdrawal(Withdrawal::Dead, true);
+				self.subscriber.origin.stats().withdrawal(Withdrawal::Dead, true);
 				self.stream
 					.recv(Msg::Dead { hop, far })
 					.map_err(|err| refused(err, &mut self.cause))?
 			}
 			Wire::Drain { node } => {
-				self.origin.stats().withdrawal(Withdrawal::Drain, true);
+				self.subscriber.origin.stats().withdrawal(Withdrawal::Drain, true);
 				self.stream
 					.recv(Msg::Drain { node })
 					.map_err(|err| refused(err, &mut self.cause))?
@@ -847,18 +875,14 @@ impl Routed {
 					}
 					shown.insert(relative.clone(), id);
 				}
-				let path = relative.as_ref().and_then(|relative| self.root.join(relative).ok());
+				let path = (relative.as_ref()).and_then(|relative| crate::path::reroot(&self.root, relative));
 				// Fields valid alone can still resolve to a path this node cannot hold. The
 				// claim keeps its id, and reaches no reader here.
 				if path.is_none() {
-					self.origin.stats().refuse_route(RouteRefusal::Path);
+					self.subscriber.origin.stats().refuse_route(RouteRefusal::Path);
 				}
 				self.above(relative.as_ref(), &claim)?;
-				self.held.push(
-					self.slots
-						.acquire()
-						.inspect_err(|_| self.cause = Some(RouteClose::Other))?,
-				);
+				let slots = (self.slots.acquire()).inspect_err(|_| self.cause = Some(RouteClose::Other))?;
 				// A few bytes naming a base can resolve to a long path, so what it holds is
 				// charged by the path, not by the message.
 				let bytes = (self.bytes)
@@ -871,7 +895,8 @@ impl Routed {
 					claim,
 					origin: None,
 					filed: Vec::new(),
-					_bytes: bytes,
+					slots,
+					bytes,
 				};
 				if let Some(relative) = &wire.relative {
 					self.by_relative.entry(relative.clone()).or_default().insert(id);
@@ -896,11 +921,11 @@ impl Routed {
 				};
 				let broadcast = wire.path.clone().map(|path| (path, wire.identity.clone()));
 				if self.routing {
-					if let Some((_, claims)) = wire
+					if let Some(route) = wire
 						.origin
 						.and_then(|origin| self.routes.get_mut(self.named.get(&origin)?))
 					{
-						claims.remove(&id);
+						route.claims.remove(&id);
 					}
 					// Every forwarding node holds every path another does.
 					let broadcast = broadcast.ok_or(Error::ProtocolViolation)?;
@@ -952,11 +977,10 @@ impl Routed {
 		}
 	}
 
-	/// Retire the live claim with Announce ID `id`, giving back its slot.
+	/// Retire the live claim with Announce ID `id`, giving back its slots as it drops.
 	fn retire(&mut self, id: u64) -> Result<WireClaim, Error> {
 		self.decoder.end(id)?;
 		let wire = self.forget(id).ok_or(Error::ProtocolViolation)?;
-		self.held.pop();
 		if let Some(relative) = &wire.relative
 			&& let Some(shown) = self.shown.get_mut(&wire.identity)
 		{
@@ -969,33 +993,34 @@ impl Routed {
 	}
 
 	/// Routing neighbours wait for their floor. For scoped peers, apply the node's admission
-	/// rules to each announcement before combining overlapping filings.
-	fn refile(&mut self, id: u64, cause: Refile<'_>) -> Result<(), Error> {
+	/// rules to each announcement before combining overlapping filings. Returns whether the claim
+	/// is filed where it belongs now, which only a [`Refile::Permit`] may put off.
+	fn refile(&mut self, id: u64, cause: Refile<'_>) -> Result<bool, Error> {
 		if self.routing {
 			let wire = &self.claims[&id];
 			// Every forwarding node holds every path another does.
 			let path = wire.path.clone().ok_or(Error::ProtocolViolation)?;
 			self.pending
 				.live(id, (path, wire.identity.clone()), Change::Live(wire.claim.clone()));
-			return Ok(());
+			return Ok(true);
 		}
 		let wire = self.claims.get_mut(&id).expect("a live claim");
 		// A claim at no path this node can hold reaches no reader here.
 		let Some(path) = wire.path.clone() else {
-			return Ok(());
+			return Ok(true);
 		};
-		let mut filing = filing(&self.origin, &self.root, &self.scope, &path, &wire.claim);
+		let mut filing = filing(&self.subscriber.origin, &self.root, &self.scope, &path, &wire.claim);
 		let was = match cause {
 			Refile::Change(previous) => Some(previous),
 			_ => None,
 		};
 		if filing.is_empty() {
 			if matches!(cause, Refile::Start) || (was.is_some() && !wire.filed.is_empty()) {
-				self.origin.stats().refuse_route(RouteRefusal::Scope);
+				self.subscriber.origin.stats().refuse_route(RouteRefusal::Scope);
 			}
-		} else if !relay::takes(&wire.claim.chain, self.me.relay, self.origin.proxy()) {
-			if !matches!(cause, Refile::Permit) {
-				self.origin.stats().refuse_route(RouteRefusal::Looped);
+		} else if !relay::takes(&wire.claim.chain, self.me.relay, self.subscriber.origin.proxy()) {
+			if !matches!(cause, Refile::Permit { .. }) {
+				self.subscriber.origin.stats().refuse_route(RouteRefusal::Looped);
 			}
 			filing.clear();
 		} else if wire.claim.unavailable {
@@ -1010,12 +1035,34 @@ impl Routed {
 					.collect();
 			}
 		}
+		// Every place holds a route of its own, so each is paid for before the node hears of it.
+		let slots = filing.len().max(1);
+		let bytes = match filing.is_empty() {
+			true => wire.relative.as_ref().map_or(0, |relative| relative.len()),
+			false => (filing.iter())
+				.filter_map(|at| at.strip_prefix(&self.root))
+				.map(|at| at.len())
+				.sum(),
+		};
+		let put_off = matches!(cause, Refile::Permit { grow: false })
+			&& (slots > wire.slots.count() || bytes > wire.bytes.count());
+		let (slots, bytes) = match put_off {
+			true => (slots.min(wire.slots.count()), bytes.min(wire.bytes.count())),
+			false => (slots, bytes),
+		};
+		(wire.slots.resize(&self.slots, slots))
+			.and_then(|()| wire.bytes.resize(&self.bytes, bytes))
+			.inspect_err(|_| self.cause = Some(RouteClose::Other))?;
+		if put_off {
+			return Ok(false);
+		}
 		let filed = std::mem::replace(&mut wire.filed, filing);
 		let wire = &self.claims[&id];
 		let was = (filed.as_slice(), was.unwrap_or(&wire.claim));
 		let now = (wire.filed.as_slice(), &wire.claim);
 		let changes = self.reconcile(id, &wire.identity, &path, was, now, &Change::Lost);
-		self.announce(changes)
+		self.announce(changes)?;
+		Ok(true)
 	}
 
 	/// Tell the node `changes` to the peer's claims, if any.
@@ -1089,8 +1136,8 @@ impl Routed {
 	/// ANNOUNCE_FLOOR: the claim changes since the last one are those of the node the
 	/// route with Route ID `id` leads to, complete as of its `revision`.
 	fn floor(&mut self, id: u64, revision: route::Rev) -> Result<(), Error> {
-		let (origin, claims) = self.routes.get_mut(&id).ok_or(Error::ProtocolViolation)?;
-		let origin = *origin;
+		let route = self.routes.get_mut(&id).ok_or(Error::ProtocolViolation)?;
+		let origin = route.origin;
 		let mut changes = Vec::new();
 		for pending in self.pending.take() {
 			let broadcast = pending.broadcast;
@@ -1100,7 +1147,7 @@ impl Routed {
 					return Err(Error::ProtocolViolation);
 				}
 				wire.origin = Some(origin);
-				claims.insert(pending.id);
+				route.claims.insert(pending.id);
 			}
 			changes.push((broadcast, pending.change));
 		}
@@ -1121,8 +1168,14 @@ impl Routed {
 		self.stream.goaway();
 	}
 
-	/// The peer went unheard for twice its PING interval, or was heard again: what
-	/// it gave ranks below everything else while it is stale.
+	/// This side is leaving the session: every route over it ranks below everything else at both
+	/// ends, while other sessions to the peer rank as usual. Idempotent.
+	pub(in crate::lite) fn leave(&mut self) {
+		self.stream.leave();
+	}
+
+	/// The peer turned stale, or live again: what it gave ranks below everything else
+	/// while it is stale.
 	pub(in crate::lite) fn stale(&mut self, stale: bool) {
 		self.stream.stale(stale);
 	}
@@ -1176,9 +1229,16 @@ impl Routed {
 			.flat_map(|region| region.reach(&self.by_relative))
 			.flat_map(|(_, ids)| ids.iter().copied())
 			.collect();
-		// One claim at a time, so each is judged against the others as the node holds them.
+		// One claim at a time, so each is judged against the others as the node holds them. Those
+		// taking more go last, so places moving between claims fit whatever order they are in.
+		let mut growing = Vec::new();
 		for id in moved {
-			self.refile(id, Refile::Permit)?;
+			if !self.refile(id, Refile::Permit { grow: false })? {
+				growing.push(id);
+			}
+		}
+		for id in growing {
+			self.refile(id, Refile::Permit { grow: true })?;
 		}
 		self.stream.flush();
 		Ok(())
@@ -1220,7 +1280,7 @@ impl Routed {
 					};
 					Gain {
 						want: want.clone(),
-						_snapshot: self.origin.snapshot(held.clone()),
+						_snapshot: self.subscriber.origin.snapshot(held.clone()),
 						held,
 					}
 				})
@@ -1273,7 +1333,7 @@ impl Routed {
 				let refused = self.stream.serving(origin, &(path, identity), served.is_ok());
 				// Counted as the claim's slot turns refused, not on each update behind it.
 				if refused && let Err(Some(kind)) = served {
-					self.origin.stats().refuse_route(kind);
+					self.subscriber.origin.stats().refuse_route(kind);
 				}
 			}
 			node::Output::Unserve {
@@ -1313,12 +1373,12 @@ impl Routed {
 			return Err(None);
 		}
 		// The chain a claim travels to a lite-06 peer: the relays it entered or left a
-		// routing domain by, then the node claiming it, so a relay it reaches back through
-		// recognizes it. A chain already naming this node looped back across lite-06, and
-		// the hop limit bounds the whole path across both versions.
-		// A forwarding node that announced the claim already ends the chain.
-		let claimant = (*origin != self.me && !served.chain.contains(&origin.relay)).then_some(origin.relay);
-		let relays = (served.chain.iter().copied())
+		// routing domain by, then the node claiming it, last wherever the chain names it, so
+		// a relay it reaches back through recognizes it. A chain already naming this node
+		// looped back across lite-06, and the hop limit bounds the whole path across both
+		// versions.
+		let claimant = std::iter::once(origin.relay);
+		let relays = (served.chain.iter().copied().filter(|relay| *relay != origin.relay))
 			.chain(claimant)
 			.filter(|relay| *relay != self.me.relay);
 		let mut hops = crate::Hops::new();
@@ -1327,7 +1387,7 @@ impl Routed {
 				return Err(Some(RouteRefusal::Looped));
 			}
 		}
-		if subscriber.names_self(&hops) || hops.len() > self.origin.max_hops().get() {
+		if subscriber.names_self(&hops) || hops.len() > self.subscriber.origin.max_hops().get() {
 			tracing::debug!(route = %subscriber.log_path(&path), node = ?origin, "dropping looped claim");
 			return Err(Some(RouteRefusal::Looped));
 		}
@@ -1339,12 +1399,19 @@ impl Routed {
 			above: u8::try_from(served.attr.above).unwrap_or(u8::MAX),
 			lifecycle: served.lifecycle,
 		};
+		// The publisher excludes the same identity when it serves this peer, on this session or
+		// a sibling. Routes are exchanged only after SETUP. A scoped peer's claim may beat its
+		// SETUP, but a peer with an identity to declare already ends that claim's chain.
+		let declared = match subscriber.peer_setup.poll_hop(&kio::Waiter::noop()) {
+			Poll::Ready(declared) => declared,
+			Poll::Pending => None,
+		};
 		// A claim no route reaches is unavailable: it stays shown, and serves nothing.
 		let route = crate::origin::RouteInfo::new()
 			.with_identity(identity.clone(), served.attr.epoch)
 			.with_hops(hops)
 			.with_cost(served.cost)
-			.with_via(subscriber.via(None))
+			.with_via(subscriber.via(declared))
 			.with_peer_node(subscriber.peer_node)
 			.with_node(Some(*origin))
 			.with_lane(lane)
@@ -1435,7 +1502,6 @@ fn filing(
 			};
 			(scope.beneath(&prefix))
 				.filter_map(|p| Path::new(p.as_str()).ok())
-				.filter(|p| crate::path::wire_depth(p) <= Path::MAX_PARTS)
 				.filter_map(|p| root.join(&p).ok())
 				.filter(|p| origin.publishable(p))
 				.collect()

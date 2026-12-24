@@ -135,6 +135,8 @@ pub(crate) use kixel_net::identity::wire as identity;
 mod ietf;
 mod ledger;
 mod lite;
+#[cfg(any(test, feature = "_loopback"))]
+pub mod loopback;
 mod model;
 pub mod path;
 #[cfg(feature = "async")]

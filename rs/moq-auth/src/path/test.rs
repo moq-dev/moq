@@ -43,3 +43,19 @@ fn test_strip_prefix() {
 	// `a\` ends inside the segment `a\/b`.
 	assert_eq!(strip_prefix(r"a\/b", r"a\"), None);
 }
+
+// Every ordered pair of `tests/path-parts.json`, which `@moq/auth`, `kixel-net`, and `@moq/net`
+// replay too. Joining the parts left over loses a lone empty one, as `strip_prefix` does.
+#[test]
+fn test_strip_prefix_parity_fixture() {
+	let cases: Vec<(String, Vec<String>)> =
+		serde_json::from_str(include_str!("../../tests/path-parts.json")).expect("a malformed fixture");
+	for (path, path_parts) in &cases {
+		for (prefix, prefix_parts) in &cases {
+			let want = path_parts
+				.strip_prefix(prefix_parts.as_slice())
+				.map(|rest| rest.join("/"));
+			assert_eq!(strip_prefix(path, prefix), want.as_deref(), "{prefix:?} from {path:?}");
+		}
+	}
+}

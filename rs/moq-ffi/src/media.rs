@@ -584,6 +584,17 @@ impl MoqMediaTimebase {
 		})?;
 		Ok(handle)
 	}
+
+	/// Release this timebase, as dropping the handle does but without waiting for a garbage
+	/// collector. Existing imports keep their offset, a later import naming it fails with
+	/// `Closed`, and closing again is a no-op.
+	pub fn close(&self) {
+		if let Some(broadcast) = self.broadcast.upgrade()
+			&& let Some(state) = broadcast.state.lock().unwrap().open()
+		{
+			state.timebases.remove(&(Arc::as_ptr(&self.key) as usize));
+		}
+	}
 }
 
 impl MoqMediaTimebase {
@@ -608,11 +619,7 @@ impl MoqMediaTimebase {
 
 impl Drop for MoqMediaTimebase {
 	fn drop(&mut self) {
-		if let Some(broadcast) = self.broadcast.upgrade()
-			&& let Some(state) = broadcast.state.lock().unwrap().open()
-		{
-			state.timebases.remove(&(Arc::as_ptr(&self.key) as usize));
-		}
+		self.close();
 	}
 }
 
@@ -1053,10 +1060,16 @@ impl MoqMediaCatalogProducer {
 		let _guard = crate::ffi::enter();
 		let value: serde_json::Value = serde_json::from_str(&json)?;
 		self.broadcast.upgrade().ok_or(MoqError::Closed)?.with_state(|state| {
-			let mut guard = state.catalog.modify(None)?;
-			guard.set_section(name, value)?;
-			guard.commit()?;
-			Ok(())
+			// A reserved name is refused before the edit, which would publish the catalog as it was.
+			hang::catalog::Extra::default()
+				.set(name.as_str(), serde_json::Value::Null)
+				.map_err(moq_mux::Error::from)?;
+			// An edit refused for its size is undone, so it can't hold up the renditions written after it.
+			let mut set = Ok(());
+			state
+				.catalog
+				.mutate(|catalog| set = catalog.ext.set(name, value), None)?;
+			Ok(set.map_err(moq_mux::Error::from)?)
 		})
 	}
 
@@ -1356,6 +1369,12 @@ impl MoqMediaTrackProducer {
 		))
 	}
 
+	/// Release the track without finishing it, as dropping the handle does but without waiting
+	/// for a garbage collector. Later calls fail with `Closed`; closing again is a no-op.
+	pub fn close(&self) {
+		Child::close(self);
+	}
+
 	/// Write `frame` to this track.
 	///
 	/// The importer derives keyframe status from the bitstream, so a [`MoqFrame`] carries only the
@@ -1521,6 +1540,12 @@ impl MoqMediaTrackStreamProducer {
 		Ok(MoqTrackDemand::new(
 			guard.as_ref().ok_or(MoqError::Closed)?.import.demand(),
 		))
+	}
+
+	/// Release the track without finishing it, as dropping the handle does but without waiting
+	/// for a garbage collector. Later calls fail with `Closed`; closing again is a no-op.
+	pub fn close(&self) {
+		Child::close(self);
 	}
 
 	/// Push raw stream bytes (e.g. Annex-B H.264 from an encoder). The importer frames whole access
@@ -2189,8 +2214,30 @@ mod catalog_tests {
 		catalog.remove_section("app".into()).unwrap();
 		assert!(!consumer.next().await.unwrap().unwrap().sections.contains_key("app"));
 		assert!(catalog.set_section("video".into(), "{}".into()).is_err());
+		let big = format!("\"{}\"", "x".repeat(1024 * 1024));
+		assert!(catalog.set_section("app".into(), big).is_err());
+		// Undone, so the next edit isn't refused for it.
+		catalog.set_section("next".into(), "1".into()).unwrap();
+		assert!(!consumer.next().await.unwrap().unwrap().sections.contains_key("app"));
 		assert!(catalog.set_section("app".into(), "{".into()).is_err());
 		consumer.cancel();
+	}
+
+	/// A reserved name is refused without publishing a catalog that names nothing.
+	#[tokio::test]
+	async fn a_reserved_section_publishes_nothing() {
+		use moq_mux::catalog::Stream as _;
+
+		let broadcast = MoqBroadcastProducer::new().unwrap();
+		let catalog = MoqMediaCatalogProducer::new(broadcast.clone()).unwrap();
+		let mut reader = moq_mux::catalog::Consumer::<Extra>::new(
+			&broadcast.consume_inner().unwrap(),
+			moq_mux::catalog::CatalogFormat::Hang,
+		)
+		.await
+		.unwrap();
+		assert!(catalog.set_section("video".into(), "{}".into()).is_err());
+		assert!(reader.poll_next(&kio::Waiter::noop()).is_pending());
 	}
 
 	/// A broadcast without a catalog fails the subscribe itself, not its first read.
@@ -2393,6 +2440,24 @@ mod timebase_tests {
 				"shared={shared}"
 			);
 		}
+	}
+
+	#[test]
+	fn a_closed_timebase_is_refused() {
+		let broadcast = MoqBroadcastProducer::new().unwrap();
+		let timebase = MoqMediaTimebase::new(broadcast.clone()).unwrap();
+		timebase.close();
+		timebase.close();
+		let init = MoqContainerInit {
+			format: MoqContainerFormat::fmp4(),
+			data: Vec::new(),
+			timebase: Some(timebase),
+		};
+		assert!(matches!(
+			MoqMediaContainerProducer::new(&broadcast, init),
+			Err(MoqError::Closed)
+		));
+		assert!(broadcast.with_state(|state| Ok(state.timebases.is_empty())).unwrap());
 	}
 
 	#[test]

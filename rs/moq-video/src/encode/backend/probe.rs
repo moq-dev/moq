@@ -23,6 +23,13 @@ pub(crate) const NAME: &str = "probe";
 /// V4L2 driver that actually behaves that way.
 pub(crate) const NO_CUT: &str = "probe-nocut";
 
+/// The same probe with a driver minimum of [`MIN_WIDTH`], so a caller of the
+/// selection can be tested on a picture below it without the GPU that has one.
+pub(crate) const MINIMUM: &str = "probe-minimum";
+
+/// The narrowest picture [`MINIMUM`] opens.
+pub(crate) const MIN_WIDTH: u32 = 128;
+
 /// OpenH264 held back by one access unit, like Media Foundation and MediaCodec:
 /// a real bitstream a track can publish, whose last frame only a flush returns.
 #[cfg(feature = "openh264")]

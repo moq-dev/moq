@@ -98,6 +98,16 @@ impl Errors {
 		}
 	}
 
+	/// These counts, with only `pids`' own of the per-PID ones.
+	fn on(&self, pids: &[u16]) -> Self {
+		Self {
+			pids: (pids.iter())
+				.filter_map(|pid| Some((*pid, *self.pids.get(pid)?)))
+				.collect(),
+			..*self
+		}
+	}
+
 	/// The `checks` counted on `pid` alone.
 	pub(super) fn only(&self, pid: u16, checks: Checks) -> Self {
 		let all = self.pids.get(&pid).copied().unwrap_or_default();
@@ -292,6 +302,28 @@ impl Health {
 
 	pub(super) fn errors(&self) -> &Errors {
 		&self.errors
+	}
+
+	/// This checker as it stands, with only `pids`' counts and timers, for a later
+	/// [`hand_over`](Self::hand_over) of one of them.
+	pub(super) fn on(&self, pids: &[u16]) -> Self {
+		let timers = |timers: &HashMap<u16, Timer>| {
+			(pids.iter())
+				.filter_map(|pid| Some((*pid, *timers.get(pid)?)))
+				.collect()
+		};
+		Self {
+			errors: self.errors.on(pids),
+			pcr_pid: self.pcr_pid,
+			pcr: self.pcr,
+			clock: self.clock.clone(),
+			progress: self.progress,
+			missing: self.missing,
+			due: self.due,
+			pat: self.pat,
+			pmt: timers(&self.pmt),
+			pts: timers(&self.pts),
+		}
 	}
 
 	/// The input reached the packet at `at`, whether this program reads it or not. A later
@@ -567,7 +599,7 @@ impl Clock {
 	/// The anchor extrapolated to the packet at `count`, read whole through `arrival`.
 	fn reading(&self, count: u64, arrival: Option<Instant>) -> Option<u64> {
 		let (ticks, from) = self.anchor?;
-		let elapsed = match self.meter.published() {
+		let elapsed = match self.meter.constant() {
 			Some(rate) => {
 				let packets = count.saturating_sub(from.count);
 				(u128::from(packets) * u128::from(PACKET_BITS) * u128::from(PCR_HZ) / u128::from(rate)) as u64
@@ -624,7 +656,7 @@ impl Clock {
 			return Due::default();
 		};
 		let ahead = u128::try_from(deadline.saturating_sub(self::ticks(ticks))).unwrap_or(0);
-		match self.meter.published() {
+		match self.meter.constant() {
 			Some(rate) => {
 				let packets = (ahead * u128::from(rate)).div_ceil(u128::from(PACKET_BITS) * u128::from(PCR_HZ));
 				Due {
@@ -1187,6 +1219,40 @@ mod test {
 		}
 		assert_eq!(health.now(), Some(1_500 * MS));
 		assert_eq!(health.errors.pids[&VIDEO].pcr_repetition_error, 0);
+	}
+
+	/// A window that measures a variable rate leaves the clock on arrival, as before it: packets
+	/// alone move neither the reading nor a deadline, and a PCR that stops is counted.
+	#[tokio::test(start_paused = true)]
+	async fn a_measured_variable_rate_stays_on_arrival_timing() {
+		let mut health = super::Health::default();
+		let start = kio::clock::Instant::now();
+		let after = |ms| start.saturating_add(std::time::Duration::from_millis(ms));
+		health.advance(at(0, start));
+		health.pcr_pid(Some(VIDEO));
+		let mut feed = Feed::default();
+		let mut count = 0;
+		for i in 0..=60 {
+			feed.pcr(i * 50 * MS, false);
+			count += if i % 2 == 0 { 10 } else { 60 };
+			health.packet(
+				(&*feed.last_packet()).try_into().unwrap(),
+				super::Continuation::Contiguous,
+				at(count, after(i * 50)),
+			);
+			health.flush();
+		}
+		assert_eq!(health.clock.meter.published(), Some(0), "a window settled");
+		assert_eq!(health.now(), Some(3_000 * MS));
+
+		health.advance(at(count + 100_000, after(3_010)));
+		health.flush();
+		assert_eq!(health.now(), Some(3_010 * MS));
+		assert_eq!(health.errors.pids[&VIDEO].pcr_repetition_error, 0);
+		health.advance(at(count + 100_001, after(3_200)));
+		health.flush();
+		assert_eq!(health.now(), Some(3_200 * MS));
+		assert_eq!(health.errors.pids[&VIDEO].pcr_repetition_error, 1);
 	}
 
 	/// Before any rate is measured, a PCR that stops or freezes while chunks keep arriving is

@@ -355,6 +355,59 @@ async fn a_time_end_between_groups_ends_an_ordered_read_at_the_next() {
 	}
 }
 
+/// A viewer at the reserved group key gets no group, yet a relay with no other viewer still
+/// follows the live edge for it, so it learns of the track's end.
+#[kio::test]
+async fn a_relay_follows_the_edge_for_a_viewer_at_the_reserved_key() {
+	let publisher = produce_origin(1);
+	let relay = produce_origin(2);
+	let viewer = produce_origin(3);
+	let broadcast = publisher
+		.route("room", moq_net::origin::RouteOptions::hidden())
+		.unwrap();
+	let track = broadcast
+		.broadcast()
+		.create_track(
+			"data",
+			Info::default().with_timescale(Timescale::MILLI).with_max_age(FOREVER),
+		)
+		.unwrap();
+	let append = |key| {
+		let group = track.append_group(Frame::new(millis(key), &b"x"[..])).unwrap();
+		group.finish().unwrap();
+	};
+	append(0);
+	broadcast.announce().unwrap();
+	let version = "moq-lite-07".parse::<Version>().unwrap();
+	let _up = peer(version, &publisher, &relay).await;
+	let _down = peer(version, &relay, &viewer).await;
+	let remote = viewer
+		.consume()
+		.follow("room", None)
+		.unwrap()
+		.available()
+		.await
+		.unwrap()
+		.unwrap();
+	let mut read = remote
+		.track("data")
+		.unwrap()
+		.subscribe(Subscription::default().with_ranges([range(Some(u64::MAX), None)]))
+		.await
+		.unwrap();
+	assert!(
+		kio::clock::timeout(TIMEOUT, read.recv_group()).await.is_err(),
+		"open while the track is"
+	);
+	append(1000);
+	let _finished = track.finish().unwrap();
+	let end = kio::clock::timeout(TIMEOUT, read.recv_group())
+		.await
+		.expect("the track's end arrives")
+		.unwrap();
+	assert!(end.is_none());
+}
+
 /// A bounded read in a pause learns the preceding End even beside a later live join.
 #[kio::test]
 async fn a_pause_keeps_its_floor_through_a_live_relay() {

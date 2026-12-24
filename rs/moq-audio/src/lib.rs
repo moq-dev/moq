@@ -4,19 +4,19 @@
 //! tracks, and shaped the same way. Sits on top of [`moq_mux`] and [`hang`] and
 //! adds the missing piece for native callers: Rust-native Opus and uncompressed
 //! PCM codecs that turn raw samples into HANG audio tracks and back, plus AAC-LC,
-//! which is what the gateways (RTMP, SRT, HLS, gstreamer) publish. Mono and
-//! stereo AAC-LC decodes in software. On Apple platforms AudioToolbox decodes
-//! every AAC profile plus AC-3, E-AC-3, MP3, and FLAC; on Windows, Media
-//! Foundation decodes HE-AAC signaled in the config and multichannel AAC-LC.
-//! AAC encodes only through a platform encoder.
+//! which is what the gateways (RTMP, SRT, HLS, gstreamer) publish. AAC-LC up to
+//! 7.1 and HE-AAC signaled in the config decode on every platform, in software
+//! where the OS has no decoder. On Apple platforms AudioToolbox also decodes MP3
+//! and FLAC. AAC encodes through a platform encoder, or in software on hosts
+//! without one, such as Linux.
 //!
 //! - `capture` describes an audio source (`capture::Config`) and grabs buffers
 //!   per platform: a microphone via cpal (CoreAudio / WASAPI / ALSA) everywhere,
-//!   system audio via ScreenCaptureKit on macOS, WASAPI process loopback on
-//!   Windows, or PipeWire on Linux (with `pipewire`), or one application's
-//!   audio on Windows or Linux (with `pipewire`). `capture::Source` picks
-//!   between them, and `capture::devices` and `capture::apps` list the inputs
-//!   and applications and hand back the ids it takes. Open `capture::Producer` once, give each bus or encoder a consumer,
+//!   or system audio or one application's audio via ScreenCaptureKit on macOS,
+//!   WASAPI process loopback on Windows, or PipeWire on Linux (with `pipewire`).
+//!   `capture::Source` picks between them, and `capture::devices` and
+//!   `capture::apps` list the inputs and applications and hand back the ids it
+//!   takes. Open `capture::Producer` once, give each bus or encoder a consumer,
 //!   and drive its `run` alongside them. Requires the `capture` feature:
 //!   they don't exist in a default build.
 //! - [`encode`] encodes PCM and publishes it through `moq_mux::container`,

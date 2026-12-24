@@ -4,10 +4,14 @@
 //! certificate is reported to whoever decides as a fact.
 
 mod caps;
+mod issue;
+mod metadata;
 mod refresh;
 
 pub use caps::Limits;
 pub(crate) use caps::{Caps, Pacer};
+pub(crate) use issue::{Handle, Requests, code, refusal};
+pub use metadata::Metadata;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -276,8 +280,8 @@ fn session_error(err: &Error) -> moq_net::SessionError {
 		},
 		Error::Forbidden(_) | Error::Unenforced { .. } => SessionError::Unauthorized,
 		// The status is what separates "your credential is bad" from "the auth server is
-		// down". Collapsing both into Unauthorized tells a client to stop reconnecting
-		// through an outage it could have waited out.
+		// down", so the client reports the real cause. Whether it reconnects does not
+		// depend on the code.
 		err => SessionError::App(http::StatusCode::from(err).as_u16()),
 	}
 }
@@ -308,6 +312,12 @@ pub struct Granted {
 	pub subscribe: moq_auth::Access,
 	/// What the session may publish, relative to `root`, and its cap.
 	pub publish: moq_auth::Access,
+	/// Where the session may dial 1:1 tunnels, relative to `root`. Neither publish nor
+	/// subscribe implies it.
+	pub dial: Prefixes,
+	/// Where the session may accept 1:1 tunnels, relative to `root`. Neither publish nor
+	/// subscribe implies it.
+	pub accept: Prefixes,
 	/// The tier this session's stats record under.
 	pub tier: Tier,
 	/// The path this session's stats record under, empty when the grant names none.
@@ -348,6 +358,8 @@ impl Granted {
 				.map_err(invalid)?,
 			subscribe: grant.subscribe.clone(),
 			publish: grant.publish.access(),
+			dial: grant.dial.clone(),
+			accept: grant.accept.clone(),
 			tier: crate::configured_tier(grant.tier.clone()).map_err(invalid)?,
 			label: Path::new(grant.label.as_deref().unwrap_or_default()).map_err(invalid)?,
 			link: grant.link,
@@ -361,13 +373,37 @@ impl Granted {
 	}
 
 	/// Whether `other` still covers everything this scopes: the same root, mounts, and
-	/// hidden exclusions, and every path still held.
+	/// hidden exclusions, and every path still held under each verb.
 	pub(crate) fn covered_by(&self, other: &Self) -> bool {
 		self.root == other.root
 			&& self.mounts == other.mounts
 			&& self.exclude_hidden == other.exclude_hidden
 			&& other.subscribe.path.covers(&self.subscribe.path)
 			&& other.publish.path.covers(&self.publish.path)
+			&& other.dial.covers(&self.dial)
+			&& other.accept.covers(&self.accept)
+	}
+
+	/// Drop what `serves` does not allow, under every verb.
+	fn restrict(&mut self, serves: &moq_net::auth::Grant) {
+		self.publish.path = self.publish.path.intersect(&serves.publish);
+		self.subscribe.path = self.subscribe.path.intersect(&serves.subscribe);
+		self.dial = self.dial.intersect(&serves.dial);
+		self.accept = self.accept.intersect(&serves.accept);
+	}
+
+	/// What a session is authorized for under this scope.
+	pub(crate) fn wire(&self) -> moq_net::auth::Grant {
+		moq_net::auth::Grant::default()
+			.with_publish(self.publish.path.clone())
+			.with_subscribe(self.subscribe.path.clone())
+			.with_dial(self.dial.clone())
+			.with_accept(self.accept.clone())
+	}
+
+	/// Whether the session may dial or accept a tunnel anywhere.
+	pub(crate) fn tunnels(&self) -> bool {
+		!self.dial.is_empty() || !self.accept.is_empty()
 	}
 }
 
@@ -384,19 +420,24 @@ pub struct Lease {
 	consumer: lease::Consumer,
 	token: Granted,
 	/// The live session a re-check re-authorizes in place, once attached.
-	session: Option<moq_net::auth::Handle>,
+	session: Option<issue::Handle>,
+	/// What the endpoint serves, when less than any grant may allow: `token` stays within it
+	/// through every re-check.
+	serves: Option<moq_net::auth::Grant>,
 	/// When the grant runs out, enforced here whoever drives the lease: a fixed
 	/// grant has no driver, and an auth server's may be mid-outage. Fixed on the ambient
 	/// clock when the grant arrives, so re-polling [`ended`](Self::ended) never
 	/// restarts the countdown.
 	expires: Option<kio::clock::Instant>,
 	/// The session's stats context, moved to a re-checked tier.
-	stats: moq_net::stats::Session,
+	pub(crate) stats: moq_net::stats::Session,
 	/// What holds the connection to its grant's caps, or `None` on a transport that
 	/// cannot, which refuses any capped grant.
 	pacer: Option<Pacer>,
 	/// The caps the connection holds.
 	caps: Caps,
+	/// Each live credential's metadata, for [`metadata`](Self::metadata).
+	metadata: metadata::Live,
 }
 
 /// What [`Lease::outcome`] watches.
@@ -455,13 +496,17 @@ impl Lease {
 		if let Some(pacer @ Pacer::Gateway(_)) = &pacer {
 			pacer.pace(caps);
 		}
+		let metadata = metadata::Live::default();
+		metadata.set([(0, &grant.dial, &Arc::new(grant.metadata.clone()))]);
 		Ok(Self {
 			watch: Watch::Lease,
 			source: None,
 			token,
+			metadata,
 			expires: grant.deadline(),
 			consumer,
 			session: None,
+			serves: None,
 			stats: Default::default(),
 			pacer,
 			caps,
@@ -471,28 +516,27 @@ impl Lease {
 	/// Take AUTH decisions before the protocol driver chooses its default acceptor.
 	pub(crate) fn preparing(
 		mut self,
-		handle: moq_net::auth::Handle,
-		requests: moq_net::auth::Requests,
+		handle: impl Into<issue::Handle>,
+		requests: impl Into<issue::Requests>,
 		role: Option<moq_net::setup::Role>,
 	) -> Result<Self, moq_net::Error> {
-		let refresh = refresh::Refresh::new(&mut self, handle, requests, role)?;
+		let refresh = refresh::Refresh::new(&mut self, handle.into(), requests.into(), role)?;
 		self.watch = Watch::Refresh(Box::new(refresh));
 		Ok(self)
 	}
 
-	/// Re-authorize `session` in place when a re-check changes what the grant allows,
-	/// narrower or wider. Without it a narrower grant ends the lease.
-	pub(crate) fn authorizing(mut self, session: &moq_net::Session) -> Self {
-		self.session = Some(session.auth());
-		self
+	/// Hold the scope to what `serves` allows, now and on every re-check, for an endpoint that
+	/// serves less than the grant may allow. In-band credentials are not held to it.
+	pub(crate) fn restrict(&mut self, serves: moq_net::auth::Grant) {
+		self.token.restrict(&serves);
+		self.serves = Some(serves);
 	}
 
-	pub(crate) fn close_session(self, error: &moq_net::Error, bytes: Bytes) {
-		let reason = match error {
-			moq_net::Error::Session(moq_net::SessionError::Cancel) => "closed".to_string(),
-			error => error.to_string(),
-		};
-		self.close(reason, bytes);
+	/// Re-authorize the session of `handle` in place when a re-check changes what the grant
+	/// allows, narrower or wider. Without it a narrower grant ends the lease.
+	pub(crate) fn authorizing(mut self, handle: issue::Handle) -> Self {
+		self.session = Some(handle);
+		self
 	}
 
 	/// Attach the session's stats context, so a re-checked tier retags it live.
@@ -503,8 +547,20 @@ impl Lease {
 
 	/// The scope the session holds: what it was admitted under, with the patterns of
 	/// the latest re-check that resized it.
+	///
+	/// Once the session answers in-band AUTH, `publish` and `subscribe` stay as admitted,
+	/// since the session enforces each credential's itself. `dial` and `accept` are then the
+	/// union of its live credentials'.
 	pub fn granted(&self) -> &Granted {
-		&self.token
+		match &self.watch {
+			Watch::Refresh(refresh) => refresh.granted(),
+			Watch::Lease | Watch::Drained => &self.token,
+		}
+	}
+
+	/// Whose metadata a tunnel this session dials carries, as a handle that outlives this borrow.
+	pub fn metadata(&self) -> Metadata {
+		self.metadata.handle()
 	}
 
 	/// The caps the connection is held to: the union of its live credentials once
@@ -516,7 +572,8 @@ impl Lease {
 		}
 	}
 
-	/// Ask the lease's producer to re-check now. A no-op on a fixed lease.
+	/// Ask the decider to re-check every credential the session holds now, and each one it is
+	/// still verifying once that is answered. A no-op on a fixed lease.
 	pub fn revalidate(&self) {
 		if let Watch::Refresh(refresh) = &self.watch {
 			refresh.revalidate();
@@ -563,7 +620,10 @@ impl Lease {
 				self.watch = Watch::Drained;
 				Ended::Drain
 			}
-			reason => Ended::Close(Verdict::of(reason, &self.consumer)),
+			reason => {
+				self.metadata.set([]);
+				Ended::Close(Verdict::of(reason, &self.consumer))
+			}
 		}
 	}
 
@@ -585,10 +645,13 @@ impl Lease {
 						if let Err(reason) = still_valid(&grant) {
 							return reason;
 						}
-						let fresh = match self.token.recheck(&grant) {
+						let mut fresh = match self.token.recheck(&grant) {
 							Ok(fresh) => fresh,
 							Err(err) => return err.to_string().into(),
 						};
+						if let Some(serves) = &self.serves {
+							fresh.restrict(serves);
+						}
 						if fresh.root != self.token.root {
 							return lease::Reason::Narrowed;
 						}
@@ -618,20 +681,23 @@ impl Lease {
 						(self.token.publish.rate, self.token.subscribe.rate) = (fresh.publish.rate, fresh.subscribe.rate);
 						if fresh.publish.path != self.token.publish.path
 							|| fresh.subscribe.path != self.token.subscribe.path
+							|| fresh.dial != self.token.dial
+							|| fresh.accept != self.token.accept
 						{
 							match &self.session {
 								Some(session) => {
 									tracing::info!(
 										publish = %join(&fresh.publish.path),
 										subscribe = %join(&fresh.subscribe.path),
+										dial = %join(&fresh.dial),
+										accept = %join(&fresh.accept),
 										"grant changed; re-authorizing the session",
 									);
-									let mut grant = moq_net::auth::Grant::default();
-									grant.publish = fresh.publish.path.clone();
-									grant.subscribe = fresh.subscribe.path.clone();
-									session.authorize(&grant);
+									session.authorize(&fresh.wire());
 									self.token.publish.path = fresh.publish.path;
 									self.token.subscribe.path = fresh.subscribe.path;
+									self.token.dial = fresh.dial;
+									self.token.accept = fresh.accept;
 								}
 								None if !self.token.covered_by(&fresh) => return lease::Reason::Narrowed,
 								None => {}
@@ -644,6 +710,7 @@ impl Lease {
 							self.token.label = fresh.label;
 						}
 						self.expires = grant.deadline();
+						self.metadata.set([(0, &self.token.dial, &Arc::new(grant.metadata))]);
 					},
 					Err(reason) => return reason,
 				},
@@ -978,7 +1045,8 @@ impl Auth {
 	/// and `/tenant-a/../tenant-b` would reach the decider spelled under `tenant-a`.
 	///
 	/// A client certificate whose chain the relay could not trace is refused too, before
-	/// the decider could scope it as a bare leaf.
+	/// the decider could scope it as a bare leaf, and so is one whose chain has
+	/// [ended](moq_auth::Peer::expires) since its handshake.
 	///
 	/// A grant that caps a bitrate is refused: nothing here holds the session to it.
 	pub async fn admit(&self, request: Request) -> Result<Lease, Error> {
@@ -1019,14 +1087,22 @@ impl Auth {
 		if navigates(&request.path) {
 			return Err(Error::Request(format!("path {:?} has a dot segment", request.path)));
 		}
-		if request.tls.as_ref().is_some_and(|peer| peer.chain.is_empty()) {
-			return Err(Error::Request(
-				"the client certificate chain is too complex to trace".into(),
-			));
+		if let Some(peer) = &request.tls {
+			if peer.chain.is_empty() {
+				return Err(Error::Request(
+					"the client certificate chain could not be traced".into(),
+				));
+			}
+			if peer.expires.is_some_and(|expires| expires <= kio::clock::wall()) {
+				return Err(moq_auth::Error::GrantExpired.into());
+			}
 		}
 		// Build the token from the grant the admission checked: re-reading it could
 		// pick up an update that skipped the check.
 		let (consumer, grant) = self.decide(request.clone()).await?;
+		if !grant.metadata.is_empty() {
+			tracing::debug!(id = %request.id, metadata = ?grant.metadata, "session admitted with metadata");
+		}
 		let mut lease = Lease::from_grant(&request.path, &grant, consumer, pacer)?;
 		lease.source = self.in_band.then(|| {
 			Box::new(Source {
@@ -1304,6 +1380,30 @@ pub fn request_for(auth: &Auth, request: &moq_tokio::server::Request) -> Request
 	out
 }
 
+/// Build an auth request for a link, from the target and credential its SETUP carried. It
+/// declares no role and names no implementation.
+pub(crate) fn request_for_link(
+	auth: &Auth,
+	transport: moq_auth::Transport,
+	target: &str,
+	peer: &kixel_net::link::Peer,
+) -> Request {
+	let (path, query) = match target.split_once('?') {
+		Some((path, query)) => (path, Some(query)),
+		None => (target, None),
+	};
+	let path = match path {
+		"" => "/",
+		path => path,
+	};
+	let mut out = auth.request(transport, path);
+	out.query = query.map(str::to_owned);
+	// The auth server reads its bytes as it does a MoQ session's token.
+	out.token = (peer.credential.as_ref())
+		.map(|credential| moq_auth::Token::new(moq_auth::Token::OUT_OF_BAND, credential.as_bytes().to_vec()));
+	out
+}
+
 /// Build an auth request from the path, credential, role, and implementation carried in SETUP.
 pub(crate) fn request_for_setup(
 	auth: &Auth,
@@ -1325,7 +1425,7 @@ pub(crate) fn request_for_setup(
 }
 
 /// The auth transport for a session's transport.
-fn transport(transport: moq_tokio::Transport) -> moq_auth::Transport {
+pub(crate) fn transport(transport: moq_tokio::Transport) -> moq_auth::Transport {
 	match transport {
 		moq_tokio::Transport::Quic => moq_auth::Transport::Quic,
 		moq_tokio::Transport::WebTransport => moq_auth::Transport::WebTransport,
@@ -1350,9 +1450,9 @@ pub(crate) fn role(role: moq_net::setup::Role) -> Option<moq_auth::Role> {
 
 /// The certificate facts for a verified peer, or `None` when the chain does not parse.
 ///
-/// A chain too complex to trace reports an empty [`chain`](moq_auth::Peer::chain), which
-/// [`Auth::admit`] refuses: reporting the leaf alone would let padding hide the
-/// intermediate a server scopes by.
+/// Reads the verdict the identity was built with at the handshake, so every admission on
+/// one connection reports the same chain and end. A chain that could not be traced reports
+/// an empty [`chain`](moq_auth::Peer::chain), which [`Auth::admit`] refuses.
 pub(crate) fn peer(identity: &moq_tokio::tls::PeerIdentity) -> Option<moq_auth::Peer> {
 	let fingerprint = identity.fingerprint()?;
 	let chain = identity
@@ -1814,6 +1914,28 @@ mod tests {
 			peer
 		});
 		assert!(matches!(auth.admit(request).await, Err(Error::Request(_))));
+	}
+
+	/// A certificate admits until its chain ends, not after.
+	#[tokio::test]
+	async fn an_ended_certificate_chain_is_refused() {
+		let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+		let auth = config(None, &["anon"])
+			.init("relay-1", &moq_tokio::tls::Connect::default(), false)
+			.unwrap();
+		let mut request = auth.request(moq_auth::Transport::Quic, "/anon/room");
+		request.tls = Some({
+			let mut peer = moq_auth::Peer::new("edge0", "ab".repeat(32));
+			peer.chain = vec!["ab".repeat(32)];
+			peer.expires = Some(clock.wall() + std::time::Duration::from_secs(60));
+			peer
+		});
+		assert!(auth.admit(request.clone()).await.is_ok());
+		clock.advance(std::time::Duration::from_secs(60)).unwrap();
+		let Err(Error::Refused(refusal)) = auth.admit(request).await else {
+			panic!("an ended chain was admitted");
+		};
+		assert_eq!(refusal.reason, moq_auth::refusal::Reason::Expired);
 	}
 
 	/// The relay reports the chain the leaf provably descends from, leaf first, ending

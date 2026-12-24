@@ -43,6 +43,9 @@ pub(super) struct Encoder {
 
 impl Encoder {
 	pub(super) fn open(config: &Config) -> Result<Box<dyn super::Backend>, Error> {
+		if config.codec == crate::encode::Codec::Av1 {
+			return Err(super::refuse_codec(NAME, config.codec));
+		}
 		let input = config
 			.input
 			.ok_or_else(|| unsupported("set encode::Config::input to the producer's Vulkan device"))?;

@@ -512,6 +512,19 @@ async fn dropping_a_metadata_reader_closes_its_subscriptions() {
 	);
 }
 
+/// Accept the payload and the metadata request for `name`, in whichever order they come.
+async fn accept_both(
+	requests: &mut crate::broadcast::Requests,
+	name: &str,
+) -> (crate::track::Producer, crate::track::Producer) {
+	let first = requests.requested_track().await.unwrap();
+	let second = requests.requested_track().await.unwrap();
+	assert!(first.name() == name && second.name() == name);
+	assert_ne!(first.meta(), second.meta());
+	let (payload, metadata) = if first.meta() { (second, first) } else { (first, second) };
+	(payload.accept(timed()), metadata.accept(timed()))
+}
+
 /// A publisher can serve exact headers without producing the payload. An older
 /// hop instead asks for payload, even when the end reader wants only headers.
 #[kio::test]
@@ -521,16 +534,24 @@ async fn publishers_can_serve_metadata_separately() {
 		("moq-lite-06", "moq-lite-07", false),
 		("moq-lite-07", "moq-lite-06", false),
 	] {
-		let chain = chain(upstream, downstream).await;
-		let publisher = chain.broadcast.broadcast();
+		let Chain {
+			track,
+			remote,
+			upstream,
+			broadcast,
+			_keep,
+			..
+		} = chain(upstream, downstream).await;
+		// Only a name served on request has a metadata copy of its own.
+		drop(track);
+		let publisher = broadcast.broadcast();
 		publisher.serve_meta();
 		let mut requests = publisher.requests();
-		let subscribe = meta(&chain.remote, None);
+		let subscribe = meta(&remote, None);
 		if separate {
+			// The track's info is the payload copy's, so a hop asks for that too, reading none of it.
 			let serve = async {
-				let request = requests.requested_track().await.unwrap();
-				assert!(request.meta());
-				let track = request.accept(timed());
+				let (payload, track) = accept_both(&mut requests, "video").await;
 				let header = |ms, size| crate::frame::Info {
 					timestamp: Timestamp::from_millis(ms).unwrap(),
 					size,
@@ -538,23 +559,101 @@ async fn publishers_can_serve_metadata_separately() {
 				let mut group = track.append_header(header(0, BIG as u64)).unwrap();
 				group.write_header(header(1, 0)).unwrap();
 				group.finish().unwrap();
-				track
+				(payload, track)
 			};
-			let (mut reader, headers) = futures::join!(subscribe, serve);
+			let (mut reader, (track, headers)) = futures::join!(subscribe, serve);
 			assert_eq!(read_headers(&mut reader).await, (0, vec![(BIG as u64, 0), (0, 1)]));
-			assert_eq!(sent(&chain.upstream), (0, 0));
-			assert!(chain.track.subscription().is_none());
-			let mut payload = chain.remote.track("video").unwrap().subscribe(None).await.unwrap();
-			write_group(&chain.track, 0);
+			assert_eq!(sent(&upstream), (0, 0));
+			assert!(track.subscription().is_none());
+			let mut payload = remote.track("video").unwrap().subscribe(None).await.unwrap();
+			write_group(&track, 0);
 			let mut group = payload.recv_group().await.unwrap().unwrap();
 			assert_eq!(group.read_frame().await.unwrap().unwrap().payload.len(), BIG);
 			drop(headers);
 		} else {
-			write_group(&chain.track, 0);
-			let mut reader = subscribe.await;
+			let serve = async {
+				let request = requests.requested_track().await.unwrap();
+				assert!(!request.meta());
+				let track = request.accept(timed());
+				write_group(&track, 0);
+				track
+			};
+			let (mut reader, track) = futures::join!(subscribe, serve);
 			assert_eq!(read_headers(&mut reader).await, (0, vec![(BIG as u64, 0), (0, 0)]));
-			assert!(chain.track.subscription().is_some());
+			assert!(track.subscription().is_some());
 		}
+	}
+}
+
+/// A created track beside one served on request, read through fronts and two hops: the created one
+/// answers metadata from its payload copy, asking the handler for nothing.
+#[kio::test]
+async fn created_tracks_share_metadata_beside_requested_ones() {
+	let chain = chain("moq-lite-07", "moq-lite-07").await;
+	let publisher = chain.broadcast.broadcast();
+	publisher.serve_meta();
+	let mut requests = publisher.requests();
+	let mut created = meta(&chain.remote, None).await;
+	write_group(&chain.track, 0);
+	assert_eq!(read_headers(&mut created).await, (0, vec![(BIG as u64, 0), (0, 1)]));
+	assert_eq!(sent(&chain.upstream), (0, 0), "headers alone cross the hop");
+	settle().await;
+	requests.assert_no_request();
+
+	let pending = chain.remote.meta("archive").unwrap().subscribe(None);
+	let serve = async {
+		let (payload, track) = accept_both(&mut requests, "archive").await;
+		let header = crate::frame::Info {
+			timestamp: Timestamp::from_millis(5).unwrap(),
+			size: 7,
+		};
+		track.append_header(header).unwrap().finish().unwrap();
+		(payload, track)
+	};
+	let (archive, _tracks) = futures::join!(pending, serve);
+	assert_eq!(read_headers(&mut archive.unwrap()).await, (5, vec![(7, 5)]));
+}
+
+/// An origin front already asked for both copies before the track existed: creating it answers
+/// both, and the front's demand follows its readers on the created track.
+#[kio::test]
+async fn a_front_follows_requests_a_created_track_takes_over() {
+	for beside in [false, true] {
+		let publisher = origin(1);
+		let route = publisher.route("bcast", crate::origin::RouteOptions::hidden()).unwrap();
+		let broadcast = route.broadcast();
+		broadcast.serve_meta();
+		let mut requests = broadcast.requests();
+		route.announce().unwrap();
+		let front = kio::clock::timeout(TIMEOUT, publisher.consume().follow("bcast", None).unwrap().available())
+			.await
+			.expect("resolve timeout")
+			.expect("broadcast resolves")
+			.unwrap();
+		let payload = beside.then(|| front.track("video").unwrap().subscribe(None));
+		let pending = front.meta("video").unwrap().subscribe(None);
+		settle().await;
+
+		let track = broadcast.create_track("video", timed()).unwrap();
+		write_group(&track, 0);
+		let mut reader = pending.await.unwrap();
+		assert_eq!(read_headers(&mut reader).await, (0, vec![(BIG as u64, 0), (0, 1)]));
+		if let Some(payload) = payload {
+			let mut group = payload.await.unwrap().recv_group().await.unwrap().unwrap();
+			assert_eq!(group.read_frame().await.unwrap().unwrap().payload.len(), BIG);
+		}
+		write_group(&track, 10);
+		assert_eq!(read_headers(&mut reader).await.0, 10);
+		requests.assert_no_request();
+		assert!(track.subscription().is_some());
+		reader
+			.update(crate::track::Subscription::default().prioritized(9))
+			.unwrap();
+		settle().await;
+		assert_eq!(track.subscription().unwrap().ranges[0].priority, 9);
+		drop(reader);
+		settle().await;
+		assert!(track.subscription().is_none(), "nothing lingers once the readers left");
 	}
 }
 

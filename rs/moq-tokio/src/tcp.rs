@@ -164,23 +164,23 @@ type Result<T> = std::result::Result<T, Error>;
 /// negotiation. Returns a qmux session over plain TCP.
 ///
 /// The host is resolved alongside an IPv4-only lookup that answers without
-/// waiting for its AAAA record, `resolution_delay` apart, and the answers raced
-/// Happy Eyeballs style, staggered by `failover_delay` (see [`crate::failover`]).
+/// waiting for its AAAA record, and the answers raced
+/// Happy Eyeballs style at `pace` (see [`crate::failover`]).
 ///
 /// The port is required; there is no default for the `tcp` scheme.
 pub(crate) async fn connect(
 	url: Url,
 	protocols: &[&str],
 	session: &qmux::Config,
-	failover_delay: std::time::Duration,
-	resolution_delay: std::time::Duration,
+	pace: crate::failover::Pace,
+	arm: &crate::failover::Arm,
 ) -> Result<qmux::Session> {
 	let host = url.host().ok_or(Error::MissingHostname)?;
 	let port = url.port().ok_or(Error::MissingPort)?;
 
 	tracing::debug!(peer = %crate::connect::Endpoint(&url), "connecting via TCP");
-	let candidates = crate::resolve::Candidates::resolve(host, port, resolution_delay);
-	connect_addrs(candidates, protocols, session, failover_delay).await
+	let candidates = crate::resolve::Candidates::resolve(host, port, pace.resolution_delay);
+	connect_addrs(candidates, protocols, session, pace.race, arm).await
 }
 
 /// Dial a `tls://host:port` URL: qmux over TLS over TCP, negotiating one of
@@ -195,8 +195,8 @@ pub(crate) async fn connect_tls(
 	tls: &rustls::ClientConfig,
 	host_name: Option<&str>,
 	session: &qmux::Config,
-	failover_delay: std::time::Duration,
-	resolution_delay: std::time::Duration,
+	pace: crate::failover::Pace,
+	arm: &crate::failover::Arm,
 ) -> crate::Result<qmux::Session> {
 	let host = url.host().ok_or(Error::MissingHostname)?;
 	let port = url.port().ok_or(Error::MissingPort)?;
@@ -212,8 +212,8 @@ pub(crate) async fn connect_tls(
 		.with_session_config(session.clone());
 
 	tracing::debug!(peer = %crate::connect::Endpoint(&url), "connecting via TLS over TCP");
-	let candidates = crate::resolve::Candidates::resolve(host, port, resolution_delay);
-	Ok(crate::failover::race(candidates, failover_delay, |addr| {
+	let candidates = crate::resolve::Candidates::resolve(host, port, pace.resolution_delay);
+	Ok(crate::failover::race(candidates, pace.race, arm.race(), |addr| {
 		let client = client.clone();
 		let name = name.clone();
 		async move {
@@ -234,8 +234,9 @@ async fn connect_addrs(
 	protocols: &[&str],
 	session: &qmux::Config,
 	failover_delay: std::time::Duration,
+	arm: &crate::failover::Arm,
 ) -> Result<qmux::Session> {
-	crate::failover::race(candidates, failover_delay, |addr| {
+	crate::failover::race(candidates, failover_delay, arm.race(), |addr| {
 		let protocols: Vec<String> = protocols.iter().map(|&p| p.to_owned()).collect();
 		let mut config = session.clone();
 		async move {
@@ -299,11 +300,27 @@ impl TlsAcceptor {
 	/// the config's verifier accepted, as the server's own `tls://` listener does.
 	/// The listen timeout bounds the handshake from this call, and `active` keeps
 	/// the connection counted toward the drain.
+	///
+	/// Fails for a client that negotiated a [`link`](crate::link), which [`Self::accept_peer`]
+	/// takes.
 	pub async fn accept<T>(
 		&self,
 		stream: tokio_rustls::server::TlsStream<T>,
 		active: kuic_sock::admission::Admitted,
 	) -> crate::Result<crate::server::Request>
+	where
+		T: tokio::io::AsyncRead + tokio::io::AsyncWrite + AsRef<tokio::net::TcpStream> + Send + Unpin + 'static,
+	{
+		let peer = self.accept_peer(stream, active).await?;
+		peer.moq().ok_or(crate::Error::UnexpectedLink)
+	}
+
+	/// Like [`Self::accept`], handing out links beside MoQ sessions.
+	pub async fn accept_peer<T>(
+		&self,
+		stream: tokio_rustls::server::TlsStream<T>,
+		active: kuic_sock::admission::Admitted,
+	) -> crate::Result<crate::server::Peer>
 	where
 		T: tokio::io::AsyncRead + tokio::io::AsyncWrite + AsRef<tokio::net::TcpStream> + Send + Unpin + 'static,
 	{
@@ -323,7 +340,7 @@ impl TlsAcceptor {
 			};
 			let session = crate::server::within(deadline, handshake).await?;
 			let incoming = crate::server::Incoming::tcp(&session, Some(&self.tls), remote, local, deadline, active);
-			crate::server::Request::accept_qmux(&self.server, session, incoming).await
+			crate::server::Peer::accept_qmux(&self.server, session, incoming).await
 		})
 		.await
 	}
@@ -348,7 +365,9 @@ impl Listener {
 	/// Bind a TCP listener to the given address.
 	pub async fn bind(addr: net::SocketAddr) -> Result<Self> {
 		crate::runtime::scope(async move {
-			let listener = tokio::net::TcpListener::bind(addr).await?;
+			let listener = tokio::net::TcpListener::bind(addr)
+				.await
+				.map_err(|err| crate::error::bind(addr, err))?;
 			Ok(Self {
 				listener,
 				protocols: Vec::new(),
@@ -732,6 +751,7 @@ mod tests {
 				&["moq-test"],
 				&crate::qmux_default(),
 				Duration::from_millis(50),
+				&Default::default(),
 			),
 		)
 		.await
@@ -757,9 +777,15 @@ mod tests {
 			listener.accept().await.expect("accept")
 		}));
 		let candidates = crate::resolve::Candidates::fixed([addr]);
-		let client = connect_addrs(candidates, &["moq-test"], &crate::qmux_default(), Duration::ZERO)
-			.await
-			.expect("connect failed");
+		let client = connect_addrs(
+			candidates,
+			&["moq-test"],
+			&crate::qmux_default(),
+			Duration::ZERO,
+			&Default::default(),
+		)
+		.await
+		.expect("connect failed");
 		let server = accept.await.expect("accept task panicked");
 
 		// Both handshakes are done, so each end knows its peer's grant, and an open
@@ -780,7 +806,14 @@ mod tests {
 	#[tokio::test]
 	async fn connect_addrs_rejects_empty() {
 		let candidates = crate::resolve::Candidates::fixed([]);
-		let res = connect_addrs(candidates, &["moq-test"], &crate::qmux_default(), Duration::ZERO).await;
+		let res = connect_addrs(
+			candidates,
+			&["moq-test"],
+			&crate::qmux_default(),
+			Duration::ZERO,
+			&Default::default(),
+		)
+		.await;
 		assert!(matches!(res, Err(Error::NoAddresses)));
 	}
 }

@@ -55,7 +55,7 @@ pub(super) struct SubscriberConfig {
 	/// Local policy for what pulling from this peer costs, overriding whatever it
 	/// declared in its SETUP. `None` charges the peer's declared price.
 	pub cost: Option<u64>,
-	/// Set once the peer sends a GOAWAY; this session's routes then rank below every
+	/// Set once either side sends a GOAWAY; this session's routes then rank below every
 	/// available route (draining), so a replacement session outranks it.
 	pub going_away: crate::goaway::GoingAway,
 	/// Our tokens' grants: a subscription the union stops covering is cancelled.
@@ -155,6 +155,8 @@ pub(super) struct Shared {
 	/// becoming [`Error::Dropped`].
 	ended: Lock<Option<Error>>,
 	next_id: Arc<atomic::AtomicU64>,
+	/// Lite-07: what the tails of [`Self::subscribes`] hold together.
+	budget: tail::Budget,
 	version: Version,
 	/// The peer's advertised SETUP (lite-05+), set when its Setup stream is read.
 	peer_setup: super::PeerSetup,
@@ -170,9 +172,9 @@ pub(super) struct Shared {
 	/// Direct unannounced broadcasts requested through [`crate::Session::consume_broadcast`].
 	pub(super) direct: kio::Queue<crate::session::DirectRequest>,
 	/// Lite-07: the Announce Streams the peer opened, for the route layer to read. It
-	/// allows the peer one.
-	announce_streams: kio::Queue<route_stream::Reader>,
-	/// Whether this session's routes rank as draining: the peer sent a GOAWAY or is stale.
+	/// allows the peer one. Boxed, since the queue keeps room for several once it held one.
+	announce_streams: kio::Queue<Box<route_stream::Reader>>,
+	/// Whether this session's routes rank as draining: either side sent a GOAWAY, or the peer is stale.
 	draining: crate::goaway::Draining,
 	auth: crate::auth::Link,
 	/// Broadcasts the peer may have announced at once (`session::Limits::announces`).
@@ -311,24 +313,79 @@ impl TrackEntry {
 struct Accepted {
 	producer: track::Producer,
 	/// A separate recovery supplies history even where the feed overlaps it.
-	recovery: bool,
+	/// Holds the budget it asked under, `Duration::MAX` for none.
+	recovery: Option<Duration>,
 	/// How to read the track, from its TRACK_INFO.
 	framing: lite::Framing,
 }
 
+impl Accepted {
+	/// Create the group a stream whose header is `hdr` carries.
+	fn receive(&self, hdr: &lite::Group) -> Result<track::Received, Error> {
+		let info = group::Info { start: hdr.key };
+		match self.recovery {
+			Some(budget) => self.producer.fill_group_at(info, hdr.frame_start, budget),
+			None => self.producer.create_group_at(info, hdr.frame_start, 0..0),
+		}
+	}
+}
+
+/// The most streams that failed while parked a subscription remembers for its accept.
+///
+/// A live parked stream costs the peer stream credit, but a reset one returns it, so nothing
+/// else bounds how many a peer opens and resets before its TRACK_INFO. Each names a group of
+/// its own (see [`TrackEntry::refuse_duplicate`]), and the subscription's tail remembers no
+/// more disjoint groups than this either. A publisher reaches it only by resetting thousands of
+/// groups within the round trip its TRACK_INFO takes.
+const MAX_FAILED_PARKED: usize = crate::ledger::MAX_RUNS;
+
 /// Group streams that beat their subscription's TRACK_INFO, each parked unread after its
 /// header, which flow control bounds. The accept opens their groups at once, in the order
 /// they arrived, so the copy receives them as it would have without the wait, and each
-/// stream then takes its own.
+/// stream then takes its own. One that failed meanwhile keeps its place, so its group opens
+/// and fails with the rest, as it would have without the wait, rather than go missing.
 #[derive(Default)]
 struct Parked {
-	/// The headers still waiting on the accept, by ticket, in arrival order, each already
-	/// holding its [`Reading`] so its group start is accounted for even if reset or evicted
-	/// while parked.
-	waiting: Vec<(u64, lite::Group, Reading)>,
+	/// The headers still waiting on the accept, in arrival order, which is ticket order.
+	waiting: Vec<Waiting>,
+	/// How many of `waiting` failed, at most [`MAX_FAILED_PARKED`].
+	failed: usize,
+	/// Another failed past [`MAX_FAILED_PARKED`]. Its group would go missing, so the accept
+	/// fails the whole subscription instead.
+	flooded: bool,
 	/// What the accept opened for each, until its stream takes it.
 	opened: HashMap<u64, Result<Open, Error>>,
 	next: u64,
+}
+
+/// A group stream's header waiting on the accept.
+struct Waiting {
+	ticket: u64,
+	hdr: lite::Group,
+	/// Opened on arrival, so the group start is accounted for even if the stream fails, and
+	/// held until the accept, so the subscription does not end before the group does.
+	reading: Reading,
+	/// Why the stream already ended, for the accept to end its group with.
+	failed: Option<Failure>,
+}
+
+/// Why a group stream ended before its group did.
+struct Failure {
+	err: Error,
+	/// This side's transport evicted the stream, rather than the peer resetting it.
+	evicted: bool,
+}
+
+impl Failure {
+	/// End the stream's `group`: given up if evicted, so a reader asks for it again.
+	fn end(self, group: crate::recv::Group) {
+		match self.evicted {
+			true => group.evict(),
+			false => {
+				let _ = group.abort(self.err);
+			}
+		}
+	}
 }
 
 /// What a group stream's header opened in its subscription's copy.
@@ -338,7 +395,8 @@ enum Open {
 	/// once SETUP has settled, so callers never observe a half-created group before its frames
 	/// and Group State are read.
 	Fill(Reading),
-	Duplicate(Duplicate),
+	/// Boxed: the rare arm, and the largest.
+	Duplicate(Box<Duplicate>),
 }
 
 #[expect(clippy::large_enum_variant, reason = "transient return value matching Open")]
@@ -380,8 +438,9 @@ impl Drop for TrackEntry {
 		let Some(parked) = &self.parked else {
 			return;
 		};
-		let opened = match parked.write() {
-			Ok(mut state) => std::mem::take(&mut state.opened),
+		// Parked streams share the state until they see it closed, so what waits lets go here.
+		let (opened, _waiting) = match parked.write() {
+			Ok(mut state) => (std::mem::take(&mut state.opened), std::mem::take(&mut state.waiting)),
 			Err(_) => return,
 		};
 		for opened in opened.into_values().flatten() {
@@ -432,18 +491,44 @@ impl TrackEntry {
 	/// Give a single-group fill target to the subscription, unparking any waiting group streams.
 	fn accept_fill(&mut self, fill: FillTarget) {
 		self.target = TrackTarget::Fill(fill);
-		let Some(parked) = self.parked.clone() else {
-			return;
-		};
-		let waiting = match parked.write() {
-			Ok(mut state) => std::mem::take(&mut state.waiting),
-			Err(_) => return,
-		};
-		let opened: Vec<_> = waiting
-			.into_iter()
-			.map(|(ticket, _, reading)| (ticket, Ok(Open::Fill(reading))))
-			.collect();
-		if let Ok(mut state) = parked.write() {
+		let (waiting, flooded) = self.take_waiting();
+		if flooded && let Some(request) = self.take_fill_request() {
+			request.reject(Error::TooManyRequests);
+		}
+		let mut opened = Vec::new();
+		for waiting in waiting {
+			match waiting.failed {
+				None => opened.push((waiting.ticket, Ok(Open::Fill(waiting.reading)))),
+				// No stream will take this one, so its group opens and fails here.
+				Some(failure) => {
+					if let Ok(opened) = self.open_fill(&waiting.hdr, waiting.reading) {
+						failure.end(opened.group);
+					}
+				}
+			}
+		}
+		self.resume_parked(opened);
+	}
+
+	/// Take the headers waiting on the accept, and whether more failed than it remembers.
+	fn take_waiting(&mut self) -> (Vec<Waiting>, bool) {
+		match self.parked.as_ref().map(kio::Producer::write) {
+			Some(Ok(mut state)) => {
+				state.failed = 0;
+				(std::mem::take(&mut state.waiting), state.flooded)
+			}
+			_ => (Vec::new(), false),
+		}
+	}
+
+	/// Hand each parked stream what the accept `opened` for it, by ticket.
+	fn resume_parked(&mut self, opened: Vec<(u64, Result<Open, Error>)>) {
+		if opened.is_empty() {
+			// Every parked stream failed, so none is left to release this.
+			self.parked = None;
+		} else if let Some(parked) = &self.parked
+			&& let Ok(mut state) = parked.write()
+		{
 			state.opened.extend(opened);
 		}
 	}
@@ -467,7 +552,7 @@ impl TrackEntry {
 			Some(Accepted {
 				producer,
 				framing,
-				recovery: false,
+				recovery: None,
 			}),
 			tail,
 		)
@@ -482,7 +567,12 @@ impl TrackEntry {
 			Ok(mut state) => {
 				let ticket = state.next;
 				state.next += 1;
-				state.waiting.push((ticket, hdr.clone(), reading));
+				state.waiting.push(Waiting {
+					ticket,
+					hdr: hdr.clone(),
+					reading,
+					failed: None,
+				});
 				ticket
 			}
 			Err(_) => unreachable!("open while the entry holds it"),
@@ -490,26 +580,39 @@ impl TrackEntry {
 		(parked.consume(), ticket)
 	}
 
+	/// Refuse a stream whose group this subscription already carries, since the publisher opens
+	/// one per group on a subscription. Another subscription's, such as a recovery's or another
+	/// route's, may still take the group over (see [`Duplicate`]). So may one before lite-05,
+	/// whose publisher may reset a group's stream and serve the group again, the reset landing last.
+	fn refuse_duplicate(&self, hdr: &lite::Group, version: Version) -> Result<(), Error> {
+		if !version.has_track_stream() || !self.tail.read().carries(hdr.key) {
+			return Ok(());
+		}
+		if let Ok(mut tail) = self.tail.write() {
+			tail.refuse();
+		}
+		Err(Error::Duplicate)
+	}
+
 	/// Give the copy to the subscription, opening the groups of the streams parked on it.
 	fn accept(&mut self, copy: Accepted, version: Version, now: crate::clock::Instant) {
-		let waiting = match &self.parked {
-			Some(parked) => match parked.write() {
-				Ok(mut state) => std::mem::take(&mut state.waiting),
-				Err(_) => Vec::new(),
-			},
-			None => Vec::new(),
-		};
-		self.target = TrackTarget::Copy(copy);
-		let Some(parked) = self.parked.clone() else {
-			return;
-		};
-		let opened: Vec<_> = waiting
-			.into_iter()
-			.map(|(ticket, hdr, reading)| (ticket, self.open_with_reading(&hdr, reading, version, now)))
-			.collect();
-		if let Ok(mut state) = parked.write() {
-			state.opened.extend(opened);
+		let (waiting, flooded) = self.take_waiting();
+		if flooded {
+			tracing::warn!("too many groups reset before TRACK_INFO");
+			let _ = copy.producer.clone().abort(Error::TooManyRequests);
 		}
+		self.target = TrackTarget::Copy(copy);
+		let mut opened = Vec::new();
+		for waiting in waiting {
+			let open = self.open_with_reading(&waiting.hdr, waiting.reading, version, now);
+			match (waiting.failed, open) {
+				(None, open) => opened.push((waiting.ticket, open)),
+				(Some(failure), Ok(Open::Group(opened))) => failure.end(opened.group),
+				// Another copy holds the group, or the track refused it.
+				(Some(_), _) => {}
+			}
+		}
+		self.resume_parked(opened);
 	}
 
 	/// Take what the accept opened for the parked stream `ticket`.
@@ -533,28 +636,33 @@ impl TrackEntry {
 		opened
 	}
 
-	/// Withdraw the parked stream `ticket`, which failed before taking its group: a group the
-	/// accept already opened for it ends with `err` rather than waiting for a writer, or is
-	/// given up as the transport `evicted` its stream, so a reader asks for it again.
-	fn withdraw(&mut self, ticket: u64, err: &Error, evicted: bool) {
+	/// Withdraw the parked stream `ticket`, which failed before taking its group: the group ends
+	/// with `failure` rather than waiting for a writer, now if the accept already opened it, else
+	/// once it does.
+	fn withdraw(&mut self, ticket: u64, failure: Failure) {
 		let Some(parked) = &self.parked else {
 			return;
 		};
 		let (opened, done) = match parked.write() {
 			Ok(mut state) => {
-				state.waiting.retain(|(waiting, _, _)| *waiting != ticket);
+				let state = &mut *state;
+				if let Ok(at) = state.waiting.binary_search_by_key(&ticket, |waiting| waiting.ticket) {
+					if state.failed < MAX_FAILED_PARKED {
+						state.failed += 1;
+						state.waiting[at].failed = Some(failure);
+					} else {
+						state.flooded = true;
+						state.waiting.remove(at);
+					}
+					return;
+				}
 				let opened = state.opened.remove(&ticket);
 				(opened, state.opened.is_empty() && state.waiting.is_empty())
 			}
 			Err(_) => return,
 		};
 		if let Some(Ok(Open::Group(opened))) = opened {
-			match evicted {
-				true => opened.group.evict(),
-				false => {
-					let _ = opened.group.abort(err.clone());
-				}
-			}
+			failure.end(opened.group);
 		}
 		if done {
 			self.parked = None;
@@ -563,16 +671,15 @@ impl TrackEntry {
 
 	/// Open the group of a stream whose header is `hdr` in the copy or fill.
 	fn open(&mut self, hdr: &lite::Group, version: Version, now: crate::clock::Instant) -> Result<Open, Error> {
-		let producer = match &mut self.target {
+		let copy = match &self.target {
 			TrackTarget::Fill(_) => return Ok(Open::Fill(Reading::open(&self.tail, Some(hdr.key), now))),
-			TrackTarget::Copy(Accepted { producer, .. }) => producer,
+			TrackTarget::Copy(copy) => copy,
 			TrackTarget::Pending => return Err(Error::Stream(crate::StreamError::Cancel)),
 		};
-		let group_info = group::Info { start: hdr.key };
 		// Stats (groups/frames/bytes) are counted in the model as the group
 		// is written, through the tagged `track::Producer`. The track counts
 		// it as content once its first frame lands.
-		let received = producer.create_group_at(group_info, hdr.frame_start, 0..0);
+		let received = copy.receive(hdr);
 		// The subscription's end waits until this stream is read. Counted
 		// whatever the cache said, since the publisher counts every stream it
 		// opens (a resubscribe resends a cached group), and only after the
@@ -590,13 +697,12 @@ impl TrackEntry {
 		version: Version,
 		now: crate::clock::Instant,
 	) -> Result<Open, Error> {
-		let producer = match &mut self.target {
+		let copy = match &self.target {
 			TrackTarget::Fill(_) => return Ok(Open::Fill(reading)),
-			TrackTarget::Copy(Accepted { producer, .. }) => producer,
+			TrackTarget::Copy(copy) => copy,
 			TrackTarget::Pending => return Err(Error::Stream(crate::StreamError::Cancel)),
 		};
-		let group_info = group::Info { start: hdr.key };
-		let received = producer.create_group_at(group_info, hdr.frame_start, 0..0);
+		let received = copy.receive(hdr);
 		self.finish_open(hdr, version, received, reading, now)
 	}
 
@@ -670,10 +776,10 @@ impl TrackEntry {
 		reading: Reading,
 		now: crate::clock::Instant,
 	) -> Result<Open, Error> {
-		let TrackTarget::Copy(Accepted { producer, .. }) = &self.target else {
+		let TrackTarget::Copy(copy) = &self.target else {
 			return Err(Error::Stream(crate::StreamError::Cancel));
 		};
-		let received = producer.create_group_at(group::Info { start: hdr.key }, hdr.frame_start, 0..0);
+		let received = copy.receive(hdr);
 		self.place(hdr, version, received, reading, now)
 	}
 
@@ -697,11 +803,11 @@ impl TrackEntry {
 		let mut group = match received {
 			Ok(track::Received::Group(group)) => group,
 			Ok(track::Received::Held(arriving)) => {
-				return Ok(Open::Duplicate(Duplicate {
+				return Ok(Open::Duplicate(Box::new(Duplicate {
 					arriving,
 					track: producer.clone(),
 					reading,
-				}));
+				})));
 			}
 			// The group is at or past the end the publisher declared, which no
 			// later stream can repair. Before lite-05 only a local finish sets
@@ -727,7 +833,7 @@ impl TrackEntry {
 				return Err(err);
 			}
 		};
-		if *recovery {
+		if recovery.is_some() {
 			group.historical();
 		}
 		if version.has_track_stream() {
@@ -782,6 +888,7 @@ impl Subscriber {
 			self_origin,
 			peer_node: config.peer_node,
 			subscribes: Default::default(),
+			budget: Default::default(),
 			datagrams: Default::default(),
 			datagram_ends: Default::default(),
 			datagrams_unrouted: Default::default(),
@@ -855,12 +962,13 @@ impl Subscriber {
 	}
 
 	/// Apply one received announce message to the origin and the per-stream
-	/// bookkeeping in `run`.
+	/// bookkeeping in `run` and `announced`.
 	fn handle_announce(
 		&mut self,
 		prefix: &Path,
 		announce: lite::AnnounceBroadcast,
 		run: &mut PrefixRun,
+		announced: &mut Announced,
 	) -> Result<(), Error> {
 		match announce {
 			lite::AnnounceBroadcast::Active { suffix, hops, cost } => {
@@ -872,60 +980,36 @@ impl Subscriber {
 					false => suffix.rest,
 				};
 				let path = prefix.join(&suffix)?;
-				if lite::update_supported(self.version)
-					&& !self.version.has_announce_id()
-					&& run.announced.contains(&path)
+				if lite::update_supported(self.version) && !self.version.has_announce_id() && announced.contains(&path)
 				{
 					// lite-05 only: a duplicate ANNOUNCE for an already-announced path is an update;
 					// atomically replace its metadata. Lite06+ updates by announce id, and older
 					// versions never defined updates, so both fall through to start_announce, which
 					// rejects the duplicate (Error::ProtocolViolation).
-					self.update_announce(
-						path,
-						hops,
-						cost,
-						run.link_cost,
-						run.responder_origin,
-						&mut run.announced,
-					)?;
+					self.update_announce(path, hops, cost, run.link_cost, run.responder_origin, announced)?;
 				} else {
 					// An announcement here names no identity, so the session mints one.
-					self.start_announce(
-						path,
-						None,
-						hops,
-						cost,
-						run.link_cost,
-						run.responder_origin,
-						&mut run.announced,
-					)?;
+					self.start_announce(path, None, hops, cost, run.link_cost, run.responder_origin, announced)?;
 				}
 			}
 			lite::AnnounceBroadcast::Ended { suffix, .. } => {
 				let path = prefix.join(&suffix)?;
 				tracing::debug!(broadcast = %self.log_path(&path), "unannounced");
-				run.announced.withdraw(&path);
+				announced.withdraw(&path);
 			}
 			lite::AnnounceBroadcast::EndedId { id } => {
 				// Resolve and retire the id; an unknown or already-retired id is a
 				// protocol violation.
 				let path = prefix.join(&run.decoder.end(id)?.ok_or(Error::ProtocolViolation)?)?;
 				tracing::debug!(broadcast = %self.log_path(&path), "unannounced");
-				run.announced.withdraw(&path);
+				announced.withdraw(&path);
 			}
 			lite::AnnounceBroadcast::Update { id, hops, cost, .. } => {
 				// Resolve the id; it stays live (the replacement reuses it). An unknown
 				// or retired id is a protocol violation.
 				let suffix = run.decoder.get(id)?;
 				let path = prefix.join(&suffix)?;
-				self.update_announce(
-					path,
-					hops,
-					cost,
-					run.link_cost,
-					run.responder_origin,
-					&mut run.announced,
-				)?;
+				self.update_announce(path, hops, cost, run.link_cost, run.responder_origin, announced)?;
 			}
 			lite::AnnounceBroadcast::Skipped => {}
 			// Only lite-07 carries the route layer, on a stream of its own.
@@ -991,7 +1075,7 @@ impl Subscriber {
 		// outside our scope, so don't serve it. Reflections are already
 		// filtered above.
 		let route = self.announced_route(&path, hops, cost, link_cost, responder_origin, announced);
-		Ok(announced.offer(self, path, route))
+		announced.offer(self, path, route)
 	}
 
 	/// The route to announce for a prefix this peer advertised, charging our
@@ -1076,7 +1160,7 @@ impl Subscriber {
 			return Ok(true);
 		}
 
-		Ok(announced.offer(self, path, metadata))
+		announced.offer(self, path, metadata)
 	}
 
 	/// Whether `hops` passed through this node: the claim came back, and filed again it
@@ -1281,6 +1365,8 @@ enum DiscoveryTasks {
 	Announces {
 		tasks: kio::Tasks<AnnouncePrefix>,
 		prefixes: HashMap<Path, kio::TaskKey>,
+		/// The auth epoch last applied, so a new limit holds back or brings back routes.
+		auth_epoch: u64,
 	},
 	/// Lite-07's one Announce Stream, kept separate from idle group/frame polls so
 	/// they skip its channel polls and flushes.
@@ -1311,6 +1397,7 @@ impl SubscriberDriver {
 				DiscoveryTasks::Announces {
 					tasks: kio::Tasks::new(),
 					prefixes: HashMap::new(),
+					auth_epoch: 0,
 				}
 			},
 			cleanup: SubscriptionCleanup(subscriber.subscribes.clone(), subscriber.datagrams.clone()),
@@ -1395,7 +1482,11 @@ impl SubscriberDriver {
 						return Poll::Ready(Err(err));
 					}
 				}
-				DiscoveryTasks::Announces { tasks, prefixes } => {
+				DiscoveryTasks::Announces {
+					tasks,
+					prefixes,
+					auth_epoch,
+				} => {
 					for change in changes {
 						match change {
 							crate::discovery::Change::Open(prefix, snapshot) => {
@@ -1407,6 +1498,25 @@ impl SubscriberDriver {
 									tasks.remove(key);
 								}
 							}
+						}
+					}
+					let mut permit = None;
+					while let Poll::Ready(next) =
+						(self.subscriber.auth).poll_permit(crate::auth::Direction::Subscribe, auth_epoch, waiter)
+					{
+						permit = Some(next);
+					}
+					if let Some(permit) = permit {
+						let mut machines: Vec<_> =
+							(prefixes.drain()).filter_map(|(_, key)| tasks.remove(key)).collect();
+						let limited = limit(&permit, &mut machines);
+						for machine in machines {
+							prefixes.insert(machine.prefix.clone(), tasks.insert(machine));
+						}
+						if let Err(err) = limited {
+							// As a failed stream does: a set the peer never delivered never lands.
+							self.subscriber.origin.unsync();
+							return Poll::Ready(Err(err));
 						}
 					}
 				}
@@ -1465,8 +1575,8 @@ impl SubscriberDriver {
 				self.subscriber.clone(),
 				MintedSource {
 					path: req.path,
-					node: req.pin.as_ref().and_then(|(_, node)| *node),
-					identity: req.pin.map(|(identity, _)| identity),
+					identity: None,
+					node: None,
 					source: req.source,
 					handlers: req.handlers,
 					route: None,
@@ -1521,8 +1631,6 @@ impl Drop for SubscriberDriver {
 /// each as a child machine. Resolves only on a transport error.
 struct UniAccept {
 	subscriber: Subscriber,
-	// A dedicated accept handle: the poll interface takes `&mut self`.
-	accept: Transport,
 	children: kio::Tasks<UniServe>,
 }
 
@@ -1532,7 +1640,6 @@ impl UniAccept {
 		early: Vec<Reader<crate::transport::boxed::RecvStream, Version>>,
 		trailing: Option<Reader<crate::transport::boxed::RecvStream, Version>>,
 	) -> Self {
-		let accept = subscriber.session.clone();
 		let mut children = kio::Tasks::new();
 		if let Some(reader) = trailing {
 			children.push(UniServe {
@@ -1548,11 +1655,7 @@ impl UniAccept {
 				},
 			});
 		}
-		Self {
-			subscriber,
-			accept,
-			children,
-		}
+		Self { subscriber, children }
 	}
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
@@ -1563,7 +1666,7 @@ impl UniAccept {
 		// the task, and this always ends Pending, so the children below still run.
 		let mut budget = kio::coop::Budget::new(32);
 		while budget.poll_yield(waiter).is_ready() {
-			match self.accept.poll_accept_uni(waiter) {
+			match self.subscriber.session.poll_accept_uni(waiter) {
 				Poll::Ready(Ok(stream)) => {
 					self.children.push(UniServe {
 						subscriber: self.subscriber.clone(),
@@ -1674,7 +1777,7 @@ impl UniServe {
 							let mut reader = reader;
 							// The route layer reads it, and closes the session on a second.
 							reader.set_priority(crate::priority::RECV_CONTROL);
-							let _ = self.subscriber.announce_streams.try_push(reader);
+							let _ = self.subscriber.announce_streams.try_push(Box::new(reader));
 							return Poll::Ready(Ok(()));
 						}
 					};
@@ -1784,12 +1887,17 @@ impl GroupRecv {
 		// SETUP, and reading it first lets us account for `hdr.key` in the subscription's tail
 		// before parking, so a reset or eviction while parked never drops the group unaccounted.
 		let hdr: lite::Group = wait!(Header => self.reader.poll_decode::<lite::Group>(waiter))?;
-		self.unspanned = Some((hdr.subscribe, hdr.key));
 		// A SUBSCRIBE sent alongside its TRACK may be served before the TRACK_INFO that says
 		// how to read it: the stream parks, unread, until the accept opens its group.
 		let parked: Option<(kio::Consumer<SendCell<Parked>>, u64)> = {
 			let mut subs = self.subscriber.subscribes.lock();
-			match subs.get_mut(&hdr.subscribe) {
+			let entry = subs.get_mut(&hdr.subscribe);
+			if let Some(entry) = &entry {
+				entry.refuse_duplicate(&hdr, self.subscriber.version)?;
+			}
+			// Only the stream carrying the group answers for its span.
+			self.unspanned = Some((hdr.subscribe, hdr.key));
+			match entry {
 				Some(entry) if !entry.is_ready() => {
 					self.park_wait = Some(ParkWait::new(&self.subscriber.park_waits));
 					self.reader.set_priority(crate::priority::RECV_PARKED);
@@ -1815,7 +1923,11 @@ impl GroupRecv {
 		if let (Err(err), Some((_, ticket))) = (&accepted, &parked)
 			&& let Some(entry) = self.subscriber.subscribes.lock().get_mut(&hdr.subscribe)
 		{
-			entry.withdraw(*ticket, err, self.reader.evicted());
+			let failure = Failure {
+				err: err.clone(),
+				evicted: self.reader.evicted(),
+			};
+			entry.withdraw(*ticket, failure);
 		}
 		accepted?;
 
@@ -1872,7 +1984,7 @@ impl GroupRecv {
 					};
 					let Duplicate {
 						arriving, mut reading, ..
-					} = duplicate;
+					} = *duplicate;
 					// Taking the group, this stream alone holds the end open for it.
 					reading.resume();
 					let reopened = entry.reopen(hdr, self.subscriber.version, reading, self.subscriber.runtime.now());
@@ -2570,8 +2682,6 @@ impl FrameIngest {
 /// down the session (best-effort); only a transport-level failure ends the loop.
 struct DatagramRecv {
 	subscriber: Subscriber,
-	// A dedicated receive handle: the poll interface takes `&mut self`.
-	recv: Transport,
 	enabled: bool,
 	/// The datagrams with no known track before the sources ran, routed once they have. At
 	/// most one pass's budget, and empty again by the end of each driver poll.
@@ -2583,11 +2693,9 @@ struct DatagramRecv {
 
 impl DatagramRecv {
 	fn new(subscriber: Subscriber) -> Self {
-		let recv = subscriber.session.clone();
-		let enabled = subscriber.version.has_datagrams() && recv.max_datagram_size() > 0;
+		let enabled = subscriber.version.has_datagrams() && subscriber.session.max_datagram_size() > 0;
 		Self {
 			subscriber,
-			recv,
 			enabled,
 			held: Vec::new(),
 			caught_up: true,
@@ -2614,7 +2722,7 @@ impl DatagramRecv {
 			self.caught_up = false;
 			ready!(budget.poll_yield(waiter));
 			self.caught_up = true;
-			let payload = match ready!(self.recv.poll_recv_datagram(waiter)) {
+			let payload = match ready!(self.subscriber.session.poll_recv_datagram(waiter)) {
 				Ok(payload) => payload,
 				Err(err) => {
 					// The session ends without the sources' answers: what is held finds no track.
@@ -2665,8 +2773,9 @@ enum BandwidthState {
 	Gate,
 	/// Wait until at least one consumer is interested in the estimate.
 	WaitUsed,
-	/// Race the last consumer leaving against the probe stream ending.
-	Probing(ProbeStream),
+	/// Race the last consumer leaving against the probe stream ending. Boxed, so a session
+	/// nobody reads the estimate of keeps no room for the stream.
+	Probing(Box<ProbeStream>),
 }
 
 impl RecvBandwidth {
@@ -2702,7 +2811,7 @@ impl RecvBandwidth {
 				BandwidthState::WaitUsed => {
 					let bandwidth = self.subscriber.recv_bandwidth.as_ref().expect("gated above");
 					match ready!(bandwidth.poll_wanted_changed(waiter, false)) {
-						Ok(_) => self.state = BandwidthState::Probing(ProbeStream::new(&self.subscriber)),
+						Ok(_) => self.state = BandwidthState::Probing(Box::new(ProbeStream::new(&self.subscriber))),
 						Err(_) => return Poll::Ready(Ok(())),
 					}
 				}
@@ -2823,13 +2932,37 @@ struct AnnouncePrefix {
 	/// until the peer's initial set is in. Dropped at the boundary the version
 	/// marks, or with the stream.
 	snapshot: Option<crate::model::Snapshot>,
+	/// What the peer advertises on the stream, outside its state so [`limit`] reaches it.
+	announced: Announced,
+}
+
+/// Apply a new limit to every announce stream of a session: hold back what the peer may no
+/// longer publish to us, then bring back what it may again. The peer still holds each
+/// advertisement either way.
+///
+/// The streams share the session's announce cap, so all of them give places back before any
+/// takes more, and a limit that moves places between routes fits whatever order they are in.
+fn limit(permit: &crate::auth::Permit, streams: &mut [AnnouncePrefix]) -> Result<(), Error> {
+	for stream in streams.iter_mut() {
+		stream.announced.withhold(permit, &stream.subscriber);
+	}
+	for stream in streams {
+		stream.announced.restore(permit, &stream.subscriber)?;
+	}
+	Ok(())
 }
 
 impl kio::Task for AnnouncePrefix {
 	type Output = Result<(), Error>;
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Self::Output> {
-		AnnouncePrefix::poll(self, waiter)
+		let res = ready!(AnnouncePrefix::poll(self, waiter));
+		if res.is_err() {
+			// Ending the session, this drops a set the peer never delivered before the session's
+			// close says why.
+			self.subscriber.origin.unsync();
+		}
+		Poll::Ready(res)
 	}
 }
 
@@ -2840,14 +2973,11 @@ struct PrefixRun {
 	/// it comes from the connect config or the peer's SETUP, neither of which
 	/// changes for the life of the session.
 	link_cost: u64,
-	announced: Announced,
 	// Lite06+: announce ids. Each received `active` implicitly assigns the next
 	// per-stream ordinal; `ended`/`restart` reference it instead of repeating the
 	// path, and lite-07 bases name it too. Tracked even for announces we drop
 	// locally (reflected loops), since the sender doesn't know we dropped them.
 	decoder: lite::AnnounceDecoder,
-	/// The auth epoch last applied, so a new limit holds back or brings back routes.
-	auth_epoch: u64,
 	/// Lite05+: the ANNOUNCE_STARTs of the initial set still to read. Anything else
 	/// before them, or the stream ending, cuts the counted set short.
 	initial: u64,
@@ -2860,6 +2990,7 @@ impl AnnouncePrefix {
 	fn new(subscriber: Subscriber, prefix: Path, snapshot: crate::model::Snapshot) -> Self {
 		Self {
 			open: Default::default(),
+			announced: Announced::new(subscriber.announces.clone(), subscriber.minted.clone()),
 			subscriber,
 			prefix,
 			state: PrefixState::Start,
@@ -2892,8 +3023,11 @@ impl AnnouncePrefix {
 		let version: Version = self.subscriber.version;
 		// Lite03/04 mark no initial set, so the request going out is the best
 		// boundary. Lite01/02 use ANNOUNCE_INIT, lite05/06 a count.
-		if !version.has_announce_ok() && !matches!(version, Version::Lite01 | Version::Lite02) {
-			self.snapshot = None;
+		if !version.has_announce_ok()
+			&& !matches!(version, Version::Lite01 | Version::Lite02)
+			&& let Some(snapshot) = self.snapshot.take()
+		{
+			snapshot.land_unmarked();
 		}
 
 		// Lite05+: reading the publisher's ANNOUNCE_OK.
@@ -2921,12 +3055,10 @@ impl AnnouncePrefix {
 		let mut run: PrefixRun = PrefixRun {
 			responder_origin,
 			link_cost,
-			announced: Announced::new(self.subscriber.announces.clone(), self.subscriber.minted.clone()),
 			decoder: lite::AnnounceDecoder::default(),
-			auth_epoch: 0,
 			initial,
 		};
-		run.announced.draining = self.subscriber.draining.is_set();
+		self.announced.draining = self.subscriber.draining.is_set();
 
 		// Lite01/02 send the initial set as one ANNOUNCE_INIT message, so they
 		// read that before the update stream. Every other version streams it as
@@ -2934,7 +3066,7 @@ impl AnnouncePrefix {
 		// what is left of the budget is refused before it is decoded.
 		let init = wait!(ReadInit => match self.subscriber.version {
 			Version::Lite01 | Version::Lite02 => {
-				let budget = run.announced.slots.available();
+				let budget = self.announced.slots.available();
 				stream
 					.reader
 					.poll_recv_with(waiter, |r| lite::AnnounceInit::decode_within(r, *version, budget)).map(|msg| msg.announce().required(&self.subscriber.session))
@@ -2955,7 +3087,7 @@ impl AnnouncePrefix {
 					crate::origin::Cost::UNKNOWN,
 					0,
 					run.responder_origin,
-					&mut run.announced,
+					&mut self.announced,
 				)?;
 			}
 			self.snapshot = None;
@@ -2966,18 +3098,8 @@ impl AnnouncePrefix {
 			// A draining peer usually stops announcing, and a stale one says nothing at all,
 			// so react to the signal itself; waiting for another message would leave the
 			// route primary until the session finally closed.
-			while let Poll::Ready(draining) = self.subscriber.draining.poll_changed(waiter, run.announced.draining) {
-				run.announced.drain(draining);
-			}
-			// A new limit holds back what the peer may no longer publish to us,
-			// and brings back what it may again. The peer still holds each
-			// advertisement either way.
-			while let Poll::Ready(permit) =
-				self.subscriber
-					.auth
-					.poll_permit(crate::auth::Direction::Subscribe, &mut run.auth_epoch, waiter)
-			{
-				run.announced.limit(&permit, &self.subscriber);
+			while let Poll::Ready(draining) = self.subscriber.draining.poll_changed(waiter, self.announced.draining) {
+				self.announced.drain(draining);
 			}
 			// Each announce routes into the origin, so a peer streaming them must not hold
 			// the session's other tasks. A yield has woken the task, and this arm always
@@ -2994,7 +3116,7 @@ impl AnnouncePrefix {
 								_ => return Poll::Ready(Err(Error::ProtocolViolation)),
 							}
 						}
-						self.subscriber.handle_announce(&self.prefix, announce, run)?;
+						self.subscriber.handle_announce(&self.prefix, announce, run, &mut self.announced)?;
 						// Released only once the last counted route is in the origin.
 						if run.initial == 0 {
 							self.snapshot = None;
@@ -3019,7 +3141,7 @@ impl AnnouncePrefix {
 			}
 			// Serve the routes whose request queue woke, including any attached
 			// above. Each route parks on its own waker, so the rest cost nothing.
-			run.announced.poll_serve(&self.subscriber, waiter);
+			self.announced.poll_serve(&self.subscriber, waiter);
 			Poll::Pending
 		}))
 	}
@@ -3066,7 +3188,9 @@ struct SourceServe {
 	/// Answers listings of the source with the peer's TRACKS.
 	lister: crate::broadcast::Lister,
 	/// The peer's listing, while anyone lists the source.
-	listing: Option<TracksRecv>,
+	///
+	/// Boxed: a poll takes it out while it runs, and most sources have none.
+	listing: Option<Box<TracksRecv>>,
 }
 
 /// Forwards the peer's TRACKS listing of a source into the source's lister.
@@ -3280,7 +3404,7 @@ impl SourceServe {
 						self.lister.abort(Error::Stream(crate::StreamError::NotSupported));
 						continue;
 					}
-					listing = Some(TracksRecv {
+					listing = Some(Box::new(TracksRecv {
 						open: Default::default(),
 						session: self.subscriber.session.clone(),
 						stream: None,
@@ -3289,7 +3413,7 @@ impl SourceServe {
 						budget: kio::coop::Budget::new(32),
 						gate: self.gate(),
 						unanswered: Some(self.dynamic.validity().start()),
-					});
+					}));
 				}
 				Some(_) if self.lister.poll_unwanted(waiter).is_ready() => {
 					// Dropping the stream resets it.
@@ -3365,6 +3489,11 @@ impl kio::Task for SourceServe {
 						node: self.node,
 						name: request.name().to_string(),
 						meta: request.meta(),
+						share: self
+							.subscriber
+							.version
+							.has_skip()
+							.then(|| self.subscriber.budget.open()),
 					};
 					// One machine per track serves its lone subscription and any number
 					// of fetches concurrently.
@@ -4561,10 +4690,12 @@ fn wire_join(range: &lite::Range) -> Option<(Option<Duration>, Option<u64>)> {
 }
 
 /// Why a lite-07 subscription whose tail lost the proof for what it owes gives its track back:
-/// this route cannot prove the track's end, so another one is asked, and the session stays up.
+/// only this subscription forgot, so the same route may still serve the rest on a fresh one, and
+/// the session stays up. Not `Unroutable`, which would leave the readers waiting for a route
+/// change that a relay with one route never sees.
 fn lost_proof(serve: &TrackServe) -> Error {
 	tracing::warn!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, "subscription tail forgot runs it still owes");
-	Error::Stream(crate::StreamError::Unroutable)
+	Error::Stream(crate::StreamError::Cancel)
 }
 
 /// The narrowest max age among the live joins of `live`, `Duration::MAX` for none: the budget
@@ -4684,8 +4815,11 @@ enum Held {
 	/// Outside the session's limit: the route as advertised, attached once a
 	/// limit allows it.
 	Withheld(crate::origin::RouteInfo),
-	/// In the origin, serving requests.
-	Attached(Box<AnnouncedRoute>),
+	/// In the origin, serving requests, with a slot for each place past the first it is filed at.
+	Attached {
+		route: Box<AnnouncedRoute>,
+		_slots: crate::session::Slot,
+	},
 }
 
 #[cfg(test)]
@@ -4724,34 +4858,48 @@ impl Announced {
 	}
 
 	/// Attach a route, queued for its first serve pass.
-	fn attach(&mut self, path: Path, route: crate::origin::RouteInfo, dynamic: crate::origin::Claim) {
+	fn attach(
+		&mut self,
+		path: Path,
+		route: crate::origin::RouteInfo,
+		dynamic: crate::origin::Claim,
+		slots: crate::session::Slot,
+	) {
 		let wake = crate::util::QueueWake::new(path.clone(), self.ready.clone());
 		let route = AnnouncedRoute::new(route, dynamic, wake);
 		route.waker.wake_by_ref();
-		self.routes.insert(path, Held::Attached(Box::new(route)));
+		let held = Held::Attached {
+			route: Box::new(route),
+			_slots: slots,
+		};
+		self.routes.insert(path, held);
 	}
 
 	/// Put the peer's route into the origin, so paths under it resolve through this
 	/// session on demand, or hold it back when the session's limit does not cover it.
 	/// Returns whether it attached.
-	fn offer(&mut self, subscriber: &Subscriber, path: Path, route: crate::origin::RouteInfo) -> bool {
+	///
+	/// Fails with [`Error::TooManyRequests`] once the places it is filed at pass the session's cap.
+	fn offer(&mut self, subscriber: &Subscriber, path: Path, route: crate::origin::RouteInfo) -> Result<bool, Error> {
 		if !subscriber
 			.auth
 			.within_limit(crate::auth::Direction::Subscribe, path.as_str())
 		{
 			tracing::debug!(route = %subscriber.log_path(&path), "withholding announce outside the limit");
 			self.routes.insert(path, Held::Withheld(route));
-			return false;
+			return Ok(false);
 		}
+		// `reserve` took the slot of the first place.
+		let slots = (self.slots).take(subscriber.origin.places(&path).saturating_sub(1))?;
 		// An error means the prefix is outside our origin's scope, so don't serve it.
 		match subscriber.origin.forward(&path, route.clone()) {
 			Ok(dynamic) => {
-				self.attach(path, route, dynamic);
-				true
+				self.attach(path, route, dynamic, slots);
+				Ok(true)
 			}
 			Err(_) => {
 				self.declined(path);
-				false
+				Ok(false)
 			}
 		}
 	}
@@ -4800,7 +4948,7 @@ impl Announced {
 
 	fn attached(&mut self, path: &Path) -> Option<&mut AnnouncedRoute> {
 		match self.routes.get_mut(path)? {
-			Held::Attached(route) => Some(route.as_mut()),
+			Held::Attached { route, .. } => Some(route.as_mut()),
 			_ => None,
 		}
 	}
@@ -4813,7 +4961,7 @@ impl Announced {
 			return;
 		};
 		self.held.pop();
-		if let Held::Attached(entry) = held {
+		if let Held::Attached { route: entry, .. } = held {
 			entry.dynamic.withdrawn();
 		}
 	}
@@ -4824,7 +4972,7 @@ impl Announced {
 	fn poll_serve(&mut self, subscriber: &Subscriber, waiter: &kio::Waiter) {
 		while let Poll::Ready(Ok(path)) = self.ready.poll_pop(waiter) {
 			// A route retired since it woke has nothing left to serve.
-			let Some(Held::Attached(entry)) = self.routes.get_mut(&path) else {
+			let Some(Held::Attached { route: entry, .. }) = self.routes.get_mut(&path) else {
 				continue;
 			};
 			// No origin node to name before lite-07.
@@ -4832,42 +4980,42 @@ impl Announced {
 		}
 	}
 
-	/// Apply a new limit: hold back every attached route it no longer covers, closing
-	/// its sources (tracks in flight end on their own gates, with `Unauthorized`), and
-	/// attach every withheld one it now does.
-	fn limit(&mut self, permit: &crate::auth::Permit, subscriber: &Subscriber) {
-		let changed: Vec<Path> = self
-			.routes
-			.iter()
-			.filter(|(path, held)| match held {
-				Held::Attached(_) => !permit.within_limit(path.as_str()),
-				Held::Withheld(_) => permit.within_limit(path.as_str()),
-				Held::Declined => false,
-			})
-			.map(|(path, _)| path.clone())
-			.collect();
-		for path in changed {
-			match self.routes.remove(&path) {
-				Some(Held::Attached(entry)) => {
-					tracing::info!(route = %subscriber.log_path(&path), "announce no longer authorized");
-					self.routes.insert(path, Held::Withheld(entry.route.clone()));
-				}
-				Some(Held::Withheld(mut route)) => {
-					tracing::info!(route = %subscriber.log_path(&path), "announce authorized again");
-					route.draining = self.draining;
-					self.offer(subscriber, path, route);
-				}
-				_ => unreachable!("only attached and withheld routes change"),
+	/// Hold back every attached route `permit` no longer covers, closing its sources (tracks in
+	/// flight end on their own gates, with `Unauthorized`) and giving back the slots it took
+	/// past its first.
+	fn withhold(&mut self, permit: &crate::auth::Permit, subscriber: &Subscriber) {
+		for (path, held) in &mut self.routes {
+			if let Held::Attached { route, .. } = held
+				&& !permit.within_limit(path.as_str())
+			{
+				tracing::info!(route = %subscriber.log_path(path), "announce no longer authorized");
+				*held = Held::Withheld(route.route.clone());
 			}
 		}
 	}
 
-	/// Rank every attached route last (the peer sent a GOAWAY or is stale), or not (it was
-	/// heard again).
+	/// Attach every withheld route `permit` covers.
+	fn restore(&mut self, permit: &crate::auth::Permit, subscriber: &Subscriber) -> Result<(), Error> {
+		let covered: Vec<_> = (self.routes.iter())
+			.filter_map(|(path, held)| match held {
+				Held::Withheld(route) if permit.within_limit(path.as_str()) => Some((path.clone(), route.clone())),
+				_ => None,
+			})
+			.collect();
+		for (path, mut route) in covered {
+			tracing::info!(route = %subscriber.log_path(&path), "announce authorized again");
+			route.draining = self.draining;
+			self.offer(subscriber, path, route)?;
+		}
+		Ok(())
+	}
+
+	/// Rank every attached route last (the peer sent a GOAWAY or is stale), or not (it is
+	/// live again).
 	fn drain(&mut self, draining: bool) {
 		self.draining = draining;
 		for held in self.routes.values_mut() {
-			if let Held::Attached(entry) = held {
+			if let Held::Attached { route: entry, .. } = held {
 				entry.drain(draining);
 			}
 		}
@@ -5014,6 +5162,10 @@ struct TrackServe {
 	/// Whether this serves the track's metadata copy, asking with a metadata subscription
 	/// (lite-07 `Meta`) for each frame's header alone.
 	meta: bool,
+	/// Lite-07: what the tails of the copy's subscriptions, its recoveries included, hold of the
+	/// session's budget. A recovery cut alone would leave its readers passing groups the route
+	/// still holds, so the copy ends as one.
+	share: Option<tail::Share>,
 }
 
 impl TrackServe {
@@ -5314,6 +5466,12 @@ impl TrackServe {
 	/// `idle` when this opens a subscription for a copy whose newest cached group, while
 	/// idle, is its first.
 	fn wire_request(&self, pref: Option<Subscription>, idle: Option<u64>) -> Option<Request> {
+		// A reader covering no group may still need the live edge, which only an answer to a range
+		// following it says: ask as the narrowest such range does.
+		let pref = pref.map(|sub| match sub.feed && sub.ranges.iter().all(track::Range::is_empty) {
+			true => sub.with_ranges([track::Range::from(track::Start::LATEST)]),
+			false => sub,
+		});
 		// An empty half-open range asks for nothing, and the wire cannot say that: its
 		// bounds are inclusive, so the nearest encoding either hands back the position
 		// the caller excluded or inverts the range outright once the two bounds meet. No
@@ -5410,7 +5568,7 @@ impl TrackServe {
 		let mut establish = self.register(
 			request,
 			Some(Accepted {
-				recovery: false,
+				recovery: None,
 				producer: producer.clone(),
 				framing,
 			}),
@@ -5445,7 +5603,7 @@ impl TrackServe {
 			return;
 		};
 		let copy = Accepted {
-			recovery: false,
+			recovery: None,
 			producer: producer.clone(),
 			framing,
 		};
@@ -5473,7 +5631,7 @@ impl TrackServe {
 		// A pipelined SUBSCRIBE has no copy, so no max age, until it is adopted. Lite-07 names
 		// every start, so its tail waits out no grace.
 		let tail = match self.subscriber.version.has_skip() {
-			true => Tail::proven(),
+			true => self.share.as_ref().map_or_else(Tail::proven, Tail::shared),
 			false => Tail::new(tail::grace(track::budget(max_age))),
 		};
 		let tail = kio::Producer::new(tail);
@@ -6135,13 +6293,22 @@ impl TrackServeRun {
 		}
 	}
 
-	/// The session no longer allows the broadcast: end the track and cancel the
-	/// upstream subscription and fetches, leaving the rest of the session alone.
-	fn revoke(&mut self) {
-		if let Some(datagrams) = &mut self.datagrams {
-			datagrams.end(Err(Error::Stream(crate::StreamError::Unauthorized)));
+	/// End the track with `err` through `abort` and cancel its upstream subscription and fetches,
+	/// leaving the rest of the session alone. A subscription that only waits for its FIN to be
+	/// acknowledged keeps waiting: `true` once nothing is left to drive.
+	fn stop(&mut self, err: Error, abort: fn(track::Producer, Error) -> Result<(), Error>) -> bool {
+		// Aborted before its fills drop, which would name what they still owe lost.
+		if let Some(mut finished) = self.finished.take()
+			&& let Some(serving) = finished.serving.take()
+		{
+			let _ = abort(serving, err.clone());
 		}
-		self.revoke_finished();
+		if self.is_ended() {
+			return false;
+		}
+		if let Some(datagrams) = &mut self.datagrams {
+			datagrams.end(Err(err.clone()));
+		}
 		match std::mem::replace(&mut self.state, TrackRunState::Done) {
 			TrackRunState::Info {
 				request,
@@ -6151,47 +6318,39 @@ impl TrackServeRun {
 				..
 			} => {
 				// Each fetch sent alongside resets itself as it drops, seeing the denial.
-				known.resolve(Err(Error::Stream(crate::StreamError::Unauthorized)));
+				known.resolve(Err(err.clone()));
 				for fill in pending_fills {
-					fill.refuse(Error::Stream(crate::StreamError::Unauthorized));
+					fill.refuse(err.clone());
 				}
 				if let Some(request) = request {
-					request.reject(Error::Stream(crate::StreamError::Unauthorized));
+					request.reject(err.clone());
 				}
 				// Reset like a live one.
 				if let Some(pipelined) = pipelined {
-					pipelined.abort(&self.serve, &Error::Stream(crate::StreamError::Unauthorized));
+					pipelined.abort(&self.serve, &err);
 				}
 			}
 			TrackRunState::Serve(serve_loop) => {
-				let _ = serve_loop
-					.serving
-					.abort(Error::Stream(crate::StreamError::Unauthorized));
-				// Reset rather than finish, so the publisher reads a revocation instead of
-				// a routine unsubscribe. A SUBSCRIBE still opening is on the wire too.
+				let _ = abort(serve_loop.serving, err.clone());
+				// Reset rather than finish, so the publisher reads why instead of a routine
+				// unsubscribe. A SUBSCRIBE still opening is on the wire too.
 				if let Sub::Active(active) = serve_loop.sub {
 					self.serve.subscriber.remove_subscribe(active.id);
-					active
-						.stream
-						.writer
-						.abort(&Error::Stream(crate::StreamError::Unauthorized));
+					active.stream.writer.abort(&err);
 				}
 				if let ServeMode::Establish(establish) = serve_loop.mode {
-					establish.abort(&Error::Stream(crate::StreamError::Unauthorized));
+					establish.abort(&err);
 				}
 				// Each fetch in flight resets itself as it drops, seeing the same denial.
 			}
 			TrackRunState::Ending { .. } | TrackRunState::Finish { .. } | TrackRunState::Done => {}
 		}
+		true
 	}
 
-	/// The session no longer allows the broadcast: end the finished copy and its fetches.
-	fn revoke_finished(&mut self) {
-		tracing::info!(broadcast = %self.serve.subscriber.log_path(&self.serve.path), track = %self.serve.name, "subscription no longer authorized");
-		// Each fetch in flight resets itself as it drops, seeing the denial.
-		if let Some(serving) = self.finished.take().and_then(|finished| finished.serving) {
-			let _ = serving.abort(Error::Stream(crate::StreamError::Unauthorized));
-		}
+	/// Whether the subscription ended, and only its FIN is left to be acknowledged.
+	fn is_ended(&self) -> bool {
+		matches!(self.state, TrackRunState::Ending { .. } | TrackRunState::Finish { .. })
 	}
 }
 
@@ -6255,6 +6414,17 @@ impl kio::Task for TrackServeRun {
 	type Output = ();
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
+		// Nothing is wrong with the route, so it is asked again, as `lost_proof` leaves it. A fill
+		// on its way may owe a reader groups below an end that settled, so none ends cleanly.
+		if (self.serve.share)
+			.take_if(|share| share.poll_cut(waiter).is_ready())
+			.is_some()
+		{
+			tracing::warn!(broadcast = %self.serve.subscriber.log_path(&self.serve.path), track = %self.serve.name, "subscription holds too many runs to prove");
+			if self.stop(Error::Stream(crate::StreamError::Cancel), track::Producer::cut) {
+				return Poll::Ready(());
+			}
+		}
 		let run = self.poll_run(waiter);
 		if let Some(finished) = &mut self.finished
 			&& finished.poll(&self.serve, waiter).is_ready()
@@ -6278,16 +6448,14 @@ impl TrackServeRun {
 		// A finished track only waits for its FIN to be acknowledged: only its finished copy,
 		// still serving fetches, is left to revoke. Nothing is on a closed session, whose grants
 		// end with it: the session's end decides how its tracks end.
-		let ended = matches!(self.state, TrackRunState::Ending { .. } | TrackRunState::Finish { .. });
-		if (!ended || self.finished.is_some())
+		if (!self.is_ended() || self.finished.is_some())
 			&& self.gate.poll_denied(waiter).is_ready()
 			&& self.serve.subscriber.session.poll_ending(waiter).is_pending()
 		{
-			if !ended {
-				self.revoke();
+			tracing::info!(broadcast = %self.serve.subscriber.log_path(&self.serve.path), track = %self.serve.name, "subscription no longer authorized");
+			if self.stop(Error::Stream(crate::StreamError::Unauthorized), track::Producer::abort) {
 				return Poll::Ready(());
 			}
-			self.revoke_finished();
 		}
 		loop {
 			match &mut self.state {
@@ -7491,9 +7659,10 @@ impl ServeLoop {
 			}
 			// Lite-07 judged it stale, recorded under the max age the drop names it judged under.
 			// A reader no wider settles on it; a wider one asks for the group on a request of its
-			// own, since this subscription never delivers it. A key already skipped stays skipped,
-			// and one whose group arrived keeps it. A group a fill asked for is recovered on its
-			// own, so the copy does not record it given up meanwhile.
+			// own, since this subscription never delivers it. That holds for a group a fill asked for
+			// too: its recovery ends with that fill's readers, and left unrecorded it would look owed
+			// by the live feed to the readers after them. A key already skipped stays skipped, and one
+			// whose group arrived keeps it.
 			lite::SubscribeResponse::Old(old) => {
 				let groups = old.groups.clone();
 				if groups.is_empty() {
@@ -7502,15 +7671,8 @@ impl ServeLoop {
 				if let Ok(mut tail) = active.tail.write() {
 					tail.account(groups.clone(), serve.subscriber.runtime.now());
 				}
-				let mut given = rangemap::RangeSet::new();
-				given.insert(groups.clone());
-				for asked in active.fill_groups.overlapping(&groups) {
-					given.remove(asked.clone());
-				}
-				for given in given.iter() {
-					self.serving
-						.give_up(given.clone(), track::Hole::stale(old.max_age).capped(active.stale_cap));
-				}
+				self.serving
+					.give_up(groups.clone(), track::Hole::stale(old.max_age).capped(active.stale_cap));
 				self.range_fills.refuse(groups, Refusal::Stale);
 			}
 			// OK just resolves the range (the producer already orders
@@ -8309,7 +8471,7 @@ impl SubFillRun {
 		let group = request.key();
 		let readers = request.readers();
 		let id = serve.subscriber.next_id.fetch_add(1, atomic::Ordering::Relaxed);
-		let tail = kio::Producer::new(Tail::proven());
+		let tail = kio::Producer::new(Tail::proven_group(group));
 		let entry = TrackEntry::new(None, tail.clone());
 		serve.subscriber.subscribes.lock().insert(id, entry);
 		Self {

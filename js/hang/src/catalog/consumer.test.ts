@@ -6,10 +6,11 @@ import * as Moq from "@moq/net";
 import { defined } from "../defined.test-util.ts";
 import { TRACK } from "./format";
 import {
-	checkRenditions,
 	checkResolvable,
 	EscapingBroadcast,
 	type Root,
+	TooLarge,
+	TooManyRenditions,
 	UnsupportedVersion,
 	VERSION,
 	watch,
@@ -36,9 +37,8 @@ function catalog(count: number): Root {
 	} as Root;
 }
 
-test("the rendition count is the publisher's to choose", () => {
-	expect(Object.keys(checkRenditions(catalog(1000)).audio?.renditions ?? {})).toHaveLength(1000);
-});
+// The limits every hang and MSF catalog implementation shares.
+const LIMITS = await Bun.file(new URL("../../../../rs/hang/fixtures/catalog-limits.json", import.meta.url)).json();
 
 test("the shared containment check covers every section carrying a broadcast reference", () => {
 	// @moq/watch runs this same check on the hang, MSF, and manual catalogs, so a section left
@@ -65,14 +65,16 @@ test("the shared containment check covers every section carrying a broadcast ref
 	expect(checkResolvable(include("../x"), base)).toBeDefined();
 });
 
-test("watch yields a catalog with many renditions", async () => {
+test("watch yields a catalog of 256 renditions and refuses one more", async () => {
 	const broadcast = new Moq.Broadcast.Producer();
 	const track = defined(broadcast.createTrack(TRACK, { timescale: Moq.Time.Timescale.MILLI }));
 	const producer = new Json.Snapshot.Producer<Root>({ track, deltas: false });
 	const consumer = watch(broadcast.consume())[Symbol.asyncIterator]();
-	producer.update(catalog(1000), Moq.Time.Timestamp.now());
+	producer.update(catalog(LIMITS.renditions), Moq.Time.Timestamp.fromMillis(1));
 	const next = await consumer.next();
-	expect(Object.keys(next.value?.value.audio?.renditions ?? {})).toHaveLength(1000);
+	expect(Object.keys(next.value?.value.audio?.renditions ?? {})).toHaveLength(LIMITS.renditions);
+	producer.update(catalog(LIMITS.renditions + 1), Moq.Time.Timestamp.fromMillis(2));
+	await expect(consumer.next()).rejects.toBeInstanceOf(TooManyRenditions);
 	producer.finish();
 	broadcast.close();
 });
@@ -207,4 +209,34 @@ test("watch refuses an echo prefix escaping the requested broadcast root", async
 	).rejects.toBeInstanceOf(EscapingBroadcast);
 	const root = { echo: { path: Moq.Path.normalizeRelative("viewers") } };
 	expect(await watchRequested(root)).toMatchObject({ value: { value: root } });
+});
+
+test("watch throws on a catalog over the size limit", async () => {
+	const broadcast = new Moq.Broadcast.Producer();
+	const track = defined(broadcast.createTrack(TRACK, { timescale: Moq.Time.Timescale.MILLI }));
+	const producer = new Json.Snapshot.Producer<Root>({ track, deltas: false });
+	const consumer = watch(broadcast.consume())[Symbol.asyncIterator]();
+	const sized = (bytes: number) => ({ pad: "x".repeat(bytes - JSON.stringify({ pad: "" }).length) }) as Root;
+	producer.update(sized(LIMITS.bytes), Moq.Time.Timestamp.fromMillis(1));
+	expect((await consumer.next()).value?.at.asMillis()).toBe(1);
+	producer.update(sized(LIMITS.bytes + 1), Moq.Time.Timestamp.fromMillis(2));
+	await expect(consumer.next()).rejects.toThrow(TooLarge);
+	producer.finish();
+	broadcast.close();
+});
+
+test("watch reads one snapshot per group", async () => {
+	const broadcast = new Moq.Broadcast.Producer();
+	const track = defined(broadcast.createTrack(TRACK, { timescale: Moq.Time.Timescale.MILLI }));
+	// A group left open, whose second frame would add a rendition.
+	const producer = new Json.Snapshot.Producer<Root>({ track, deltas: true });
+	const consumer = watch(broadcast.consume())[Symbol.asyncIterator]();
+	producer.update(catalog(1), Moq.Time.Timestamp.fromMillis(1));
+	producer.update(catalog(2), Moq.Time.Timestamp.fromMillis(2));
+	expect((await consumer.next()).value?.value).toEqual(catalog(1));
+	producer.cut();
+	producer.update(catalog(3), Moq.Time.Timestamp.fromMillis(3));
+	expect((await consumer.next()).value?.value).toEqual(catalog(3));
+	producer.finish();
+	broadcast.close();
 });

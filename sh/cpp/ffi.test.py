@@ -124,29 +124,6 @@ class Inputs(unittest.TestCase):
             ffi.fetch("x86_64-unknown-linux-gnu", self.root / "out")
         self.assertEqual((self.root / "out/library").read_bytes(), b"static native library")
 
-    def test_notices_come_from_the_native_input(self):
-        directory = self.root / "input"
-        directory.mkdir()
-        (directory / "manifest.json").write_text(json.dumps({"version": "1.2.3", "target": "x86_64-unknown-linux-gnu"}))
-        staged = "Third-party notices\n\f\nMIT License: some-crate 1.0.0\n\nCopyright (c) Someone\n"
-        (directory / "THIRD-PARTY-NOTICES").write_text(staged)
-        # The archive's own notices: no moq-ffi-v1.2.3 tag exists to generate from.
-        ffi.notices(directory, self.root / "out")
-        self.assertEqual(staged, (self.root / "out").read_text())
-
-    def test_stage_refuses_missing_or_empty_notices(self):
-        library = self.root / "library"
-        library.mkdir()
-        static, metadata, _ = ffi.TARGETS["x86_64-unknown-linux-gnu"]
-        for filename in (static, metadata):
-            (library / filename).write_bytes(b"native")
-        for notices in (None, ""):
-            if notices is not None:
-                (library / "THIRD-PARTY-NOTICES").write_text(notices)
-            with self.assertRaisesRegex(ValueError, "notices"):
-                ffi.stage("1.2.3", "x86_64-unknown-linux-gnu", library, self.root / "out")
-            self.assertFalse((self.root / "out").exists())
-
     def test_same_run_extract_checks_sidecar_and_manifest(self):
         directory = self.root / "input"
         directory.mkdir()

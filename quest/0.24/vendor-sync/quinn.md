@@ -41,7 +41,7 @@ backports `main`; compare its commits by subject.
 
 Ruled out: quinn's batched `read_datagrams`
 ([`2697de1e`](https://github.com/quinn-rs/quinn/commit/2697de1e1314cb9f98502b7323acd5bdd836b582))
-waits on [slab-pooled zero-copy kuic](/quest/m4/relay-fast-path/quic-engine.md).
+waits on [slab-pooled zero-copy kuic](/quest/0.24/relay-fast-path/quic-engine.md).
 
 Public API: none expected; a ported fix that changes one says so. Wire: QUIC
 behavior follows upstream's fixes.

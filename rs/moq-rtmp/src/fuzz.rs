@@ -1,7 +1,7 @@
 //! Test support, enabled by the `_fuzz` feature: fuzz target bodies for the RTMP glue around
 //! [`kodecs_rtmp`], plus their seeds.
 //!
-//! `kodecs-rtmp` fuzzes its own handshake, chunk stream, AMF0, and session state machines. These
+//! `kodecs-rtmp` fuzzes its own handshake, chunk stream, AMF0, and roles. These
 //! targets cover what this crate adds: `rtmp_publish` plays a hostile encoder against
 //! [`Request::handshake`](crate::Request::handshake) and [`Publish::accept`](crate::Publish::accept)
 //! on kio's simulated clock, re-wrapping its media as FLV tags into moq-mux's importer;

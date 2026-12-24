@@ -110,7 +110,7 @@ pub(crate) struct Stream {
 	/// ceiling the picture resizes below in band, so it says nothing a device
 	/// could refuse.
 	#[cfg_attr(
-		not(all(target_os = "linux", feature = "nvidia")),
+		not(any(test, all(target_os = "linux", feature = "nvidia"))),
 		expect(dead_code, reason = "only NVDEC checks a size before the first keyframe")
 	)]
 	pub size: Option<Size>,
@@ -123,7 +123,6 @@ pub(crate) struct Stream {
 	pub parameter_sets: Option<Bytes>,
 	/// The catalog's `reorder`: the most pictures the publisher declares any
 	/// picture follows in decode order and precedes in presentation order.
-	#[cfg_attr(not(apple), expect(dead_code, reason = "only VideoToolbox reorders its output"))]
 	pub reorder: Option<u8>,
 }
 
@@ -192,6 +191,19 @@ pub(crate) trait Backend {
 	/// pictures queues its tail here so the end of a track does not drop it.
 	fn flush(&mut self) -> Result<(), Error>;
 
+	/// Pictures dropped by calls that still succeeded, counted from open and never
+	/// reset. A codec that never says it dropped one leaves this at zero.
+	fn lost(&self) -> u64 {
+		0
+	}
+
+	/// Take the count of access units the last [`flush`](Self::flush) left without a picture, which
+	/// is how a codec that drops one unannounced shows it. Not in [`lost`](Self::lost), because two
+	/// fields coded as access units of their own share one picture.
+	fn undecoded(&mut self) -> u64 {
+		0
+	}
+
 	/// Submit one access unit and collect everything it readied.
 	#[cfg(test)]
 	fn decode_all(&mut self, access_unit: Bytes, timestamp: Timestamp, keyframe: bool) -> Result<Vec<Frame>, Error> {
@@ -201,15 +213,6 @@ pub(crate) trait Backend {
 
 	/// Flush and collect the tail.
 	#[cfg(test)]
-	#[cfg_attr(
-		not(any(
-			apple,
-			feature = "openh264",
-			feature = "vpx",
-			all(target_os = "linux", any(feature = "nvidia", feature = "vaapi"))
-		)),
-		expect(dead_code, reason = "only backend tests that drain delayed frames use this helper")
-	)]
 	fn flush_all(&mut self) -> Result<Vec<Frame>, Error> {
 		self.flush()?;
 		self.receive_all()

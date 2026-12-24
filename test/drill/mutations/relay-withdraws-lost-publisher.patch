@@ -14,7 +14,7 @@ diff --git a/rs/moq-net/src/lite/subscriber.rs b/rs/moq-net/src/lite/subscriber.
 @@ -10472,7 +10472,7 @@ impl Announced {
  		};
  		self.held.pop();
- 		if let Held::Attached(entry) = held {
+ 		if let Held::Attached { route: entry, .. } = held {
 -			entry.dynamic.withdrawn();
 +			std::mem::ManuallyDrop::into_inner(entry.dynamic).withdrawn();
  		}

@@ -90,12 +90,13 @@ fn create_track(
 
 // Produce a broadcast and publish it to the origin.
 async fn run_broadcast(origin: moq_net::origin::Producer) -> anyhow::Result<()> {
-	// Create a broadcast on the origin and announce its path.
+	// Create a broadcast on the origin, hidden until its catalog and tracks exist.
 	// NOTE: The path is empty because we're using the URL to scope the broadcast.
 	let route = origin
-		.route("", moq_net::origin::RouteOptions::default())
-		.context("failed to announce broadcast")?;
+		.route("", moq_net::origin::RouteOptions::hidden())
+		.context("failed to create the route")?;
 	let (_catalog, track) = create_track(&mut route.broadcast().clone())?;
+	route.announce().context("failed to announce broadcast")?;
 
 	// Wrap in a Producer for keyframe-based group management.
 	let mut producer = moq_mux::container::Producer::new(

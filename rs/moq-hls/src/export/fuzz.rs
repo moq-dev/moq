@@ -77,6 +77,7 @@ pub(crate) fn hls_media(data: &[u8]) -> bool {
 			gap: bits & 1 != 0,
 			discontinuity: bits & 2 != 0,
 			program_date_time: (bits & 4 != 0).then(|| Wall::UNIX_EPOCH.saturating_add(since_epoch)),
+			parts: Vec::new(),
 		});
 	}
 	let snapshot = Snapshot {
@@ -86,6 +87,10 @@ pub(crate) fn hls_media(data: &[u8]) -> bool {
 		segments,
 		finished: flags & 1 != 0,
 		generation: (flags & 2 != 0).then(|| "run-7".into()),
+		part_target: None,
+		hold_back: None,
+		open: None,
+		skip: false,
 	};
 
 	let out = render_media(&snapshot, MAPS[0], (flags & 4 != 0).then_some(query.as_str()));

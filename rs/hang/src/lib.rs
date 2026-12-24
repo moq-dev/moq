@@ -22,7 +22,7 @@ mod snapshot;
 /// Publisher media and transport snapshots.
 pub mod stats;
 
-/// Solicited viewer feedback and echo broadcast names.
+/// Solicited viewer feedback and echo broadcast names, replaced by `hang::feedback` in 0.23.0.
 pub mod echo;
 
 /// Client health graded from two consecutive stats or feedback reports.
@@ -38,7 +38,7 @@ pub mod container;
 #[cfg(any(test, feature = "_fuzz"))]
 pub mod fuzz;
 
-/// Reading a broadcast's latest thumbnail still on demand.
+/// Reading a broadcast's thumbnail stills, live or from its history.
 pub mod thumbnail;
 
 pub use catalog::Catalog;

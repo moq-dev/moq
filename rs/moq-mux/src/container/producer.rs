@@ -210,7 +210,9 @@ pub struct Producer<C: Container, R = ()> {
 /// A frame whose payload streams into its track as it arrives, opened by [`Producer::open`].
 ///
 /// It holds the track's open group until [`Producer::commit`] returns it, so nothing else writes to
-/// the track meanwhile. Dropping it unfinished aborts that group.
+/// the track meanwhile. Dropping it unfinished aborts that group. A cache past its budget may take
+/// the group back first: the rest of the frame is then discarded, and the track resumes at its next
+/// group.
 pub(crate) struct Streamed {
 	payload: Payload,
 	/// The decode timestamp the source gave, which the producer measures; a group start may have
@@ -234,14 +236,28 @@ enum Payload {
 	Written(moq_net::frame::Producer),
 	/// The producer dropped the frame (see [`Producer::write`]); this many bytes are still to come.
 	Dropped(usize),
+	/// The cache took the frame's group back mid-frame; this many bytes are still to come.
+	Lost(usize),
+}
+
+/// Whether the cache gave up the group `frame` is streaming into. Nothing else ends a group while
+/// its only writer holds a frame open.
+pub(super) fn lost(frame: &moq_net::frame::Producer) -> bool {
+	frame.group().poll_closed(&kio::Waiter::noop()).is_ready()
 }
 
 impl Streamed {
 	/// Append payload bytes, readable by subscribers at once.
 	pub fn write(&mut self, chunk: &[u8]) -> crate::Result<()> {
+		// Before the write, so a lost frame stops buffering bytes nobody can read.
+		if let Payload::Written(writer) = &self.payload
+			&& lost(writer)
+		{
+			self.payload = Payload::Lost(writer.remaining());
+		}
 		match &mut self.payload {
 			Payload::Written(writer) => writer.write(chunk)?,
-			Payload::Dropped(remaining) => {
+			Payload::Dropped(remaining) | Payload::Lost(remaining) => {
 				*remaining = remaining.checked_sub(chunk.len()).ok_or(moq_net::Error::WrongSize)?;
 			}
 		}
@@ -252,7 +268,7 @@ impl Streamed {
 	pub fn remaining(&self) -> usize {
 		match &self.payload {
 			Payload::Written(writer) => writer.remaining(),
-			Payload::Dropped(remaining) => *remaining,
+			Payload::Dropped(remaining) | Payload::Lost(remaining) => *remaining,
 		}
 	}
 
@@ -349,14 +365,22 @@ impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Wire, R> {
 	}
 
 	/// Finish a frame [`open`](Self::open) returned once its payload is written, handing its group
-	/// back to the track.
+	/// back to the track. A frame whose group the cache took back is counted as skipped, with those
+	/// after it until a keyframe opens the next group.
 	pub(crate) fn commit(&mut self, frame: Streamed) -> crate::Result<()> {
 		let writer = match frame.payload {
 			Payload::Written(writer) => writer,
 			Payload::Dropped(0) => return Ok(()),
-			Payload::Dropped(_) => return Err(moq_net::Error::WrongSize.into()),
+			Payload::Lost(0) => return self.lose(frame.source),
+			Payload::Dropped(_) | Payload::Lost(_) => return Err(moq_net::Error::WrongSize.into()),
 		};
-		let group = writer.finish()?;
+		if writer.remaining() > 0 {
+			return Err(moq_net::Error::WrongSize.into());
+		}
+		// A whole frame is refused only once its group ended under it.
+		let Ok(group) = writer.finish() else {
+			return self.lose(frame.source);
+		};
 		self.group = Some(Open {
 			key: group.start,
 			created: Some(group),
@@ -374,6 +398,17 @@ impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Wire, R> {
 		);
 		Ok(())
 	}
+
+	/// Carry on without the open group, which the cache took back while the frame at `timestamp`
+	/// was streaming into it: the frames that decode from it are dropped until a keyframe.
+	fn lose(&mut self, timestamp: moq_net::Timestamp) -> crate::Result<()> {
+		tracing::debug!(?timestamp, "the cache dropped the group being written");
+		// The frame took the group with it, so this only ends the group's measurements.
+		self.cut_unended()?;
+		self.skipping = true;
+		self.report_skipped(1);
+		Ok(())
+	}
 }
 
 trait Rendition<R>: Send + Sync {
@@ -384,6 +419,9 @@ trait Rendition<R>: Send + Sync {
 	fn replace(&mut self, config: R) -> crate::Result<()>;
 	fn replace_on_drop(&mut self, config: R) -> crate::Result<()>;
 	fn supply_bitrate(&mut self, bitrate: u64) -> crate::Result<()>;
+	fn raise_jitter(&mut self, jitter: std::time::Duration) -> crate::Result<()>;
+	fn measuring(&self) -> bool;
+	fn measure(&mut self, measurement: crate::catalog::tracks::Measurement);
 	fn fresh(
 		&self,
 		container: crate::catalog::hang::Wire,
@@ -432,6 +470,18 @@ where
 
 	fn supply_bitrate(&mut self, bitrate: u64) -> crate::Result<()> {
 		self.supply_bitrate(bitrate)
+	}
+
+	fn raise_jitter(&mut self, jitter: std::time::Duration) -> crate::Result<()> {
+		self.raise_jitter(jitter)
+	}
+
+	fn measuring(&self) -> bool {
+		self.measuring()
+	}
+
+	fn measure(&mut self, measurement: crate::catalog::tracks::Measurement) {
+		self.measure(measurement)
 	}
 }
 
@@ -522,11 +572,37 @@ where
 		}
 	}
 
-	/// Report the longest group measured so far into the broadcast's join interval.
-	fn report_interval(&mut self) {
+	/// Report the longest group measured so far into the broadcast's join interval, and every
+	/// estimate into an initial catalog waiting for them, or not again once the track `ended`.
+	fn report(&mut self, ended: bool) {
 		if let Some(member) = self.member.as_mut() {
 			member.report(self.estimator.interval());
+			// A track that ended before measuring declares what it saw, and no longer holds the join
+			// interval back.
+			if ended {
+				member.finish(self.estimator.partial_interval());
+				self.member = None;
+			}
 		}
+		self.measure(ended);
+	}
+
+	/// Report every estimate, and how much media they cover, into an initial catalog waiting for them.
+	fn measure(&mut self, ended: bool) {
+		if let Some(rendition) = self.rendition.as_mut().filter(|rendition| rendition.measuring()) {
+			rendition.measure(self.estimator.measurement(ended));
+		}
+	}
+
+	/// Advertise at least `jitter`, which the container says its frames arrive late by.
+	pub(crate) fn raise_jitter(&mut self, jitter: std::time::Duration) -> crate::Result<()> {
+		let rendition = self.rendition.as_mut().ok_or(crate::Error::NotPublished)?;
+		rendition.raise_jitter(jitter)
+	}
+
+	/// The config the catalog holds for this track, once one is published.
+	pub(crate) fn config(&self) -> crate::Result<R> {
+		self.rendition.as_ref().ok_or(crate::Error::NotPublished)?.config()
 	}
 
 	/// The catalog key owned by this producer.
@@ -581,14 +657,14 @@ where
 
 	/// Resolve a timestamp on the broadcast's shared clock: `hint`, or the clock's reading now.
 	///
-	/// A reading comes from the clock rather than media, so one landing on the newest group's start,
-	/// as a burst of untimed frames can, is moved one unit of the track's timescale past it: group
-	/// starts strictly increase.
+	/// A reading comes from the clock rather than media, so one landing inside the newest group
+	/// (or on its start) is moved past its latest frame and declared end so a keyframe still opens
+	/// a fresh group.
 	pub fn timestamp(&self, hint: Option<moq_net::Timestamp>) -> crate::Result<moq_net::Timestamp> {
 		let rendition = self.rendition.as_ref().ok_or(crate::Error::NotPublished)?;
 		match hint {
 			Some(pts) => rendition.timestamp(Some(pts)),
-			None => Ok(crate::start::next(&self.inner, rendition.timestamp(None)?)?.1),
+			None => Ok(crate::start::next_after(&self.inner, rendition.timestamp(None)?, self.newest, self.ended)?.1),
 		}
 	}
 }
@@ -722,7 +798,9 @@ where
 
 	/// The jitter, bitrate, delay, and framerate measured from the frames written so far.
 	///
-	/// The catalog doesn't publish it: declare a value on the config to advertise it.
+	/// The catalog doesn't publish it unless its initial publish
+	/// [waits](crate::catalog::Config::with_estimate_wait): declare a value on the config to
+	/// advertise it.
 	pub fn estimate(&self) -> crate::catalog::Estimate {
 		self.estimator.estimate()
 	}
@@ -949,6 +1027,8 @@ where
 				self.flush_buffer(None)?;
 			}
 		}
+		// The group may outlast the wait, which is bounded by the media written rather than cut.
+		self.measure(false);
 
 		Ok(())
 	}
@@ -1273,7 +1353,7 @@ where
 				return Err(err);
 			}
 		};
-		self.report_interval();
+		self.report(false);
 		Ok(closing)
 	}
 
@@ -1594,12 +1674,7 @@ where
 		}
 		// The producer keeps its own clone, whose appends the end refuses.
 		drop(self.inner.clone().finish()?);
-		self.report_interval();
-		// A track that ended before measuring declares what it saw, and no longer holds the join
-		// interval back.
-		if let Some(mut member) = self.member.take() {
-			member.finish(self.estimator.partial_interval());
-		}
+		self.report(true);
 		// A finished track may be kept around, but its media stops holding the other tracks back.
 		self.estimator.discontinuity();
 		Ok(())
@@ -1901,6 +1976,54 @@ mod tests {
 			assert_eq!(result.is_ok(), raised, "{result:?}");
 			// A refusal leaves the group open for the frames after it.
 			stream(&mut producer, 100_000, false).unwrap();
+		}
+	}
+
+	/// A frame whose group the cache takes back while it streams in is discarded, and the frames
+	/// after it dropped, until a keyframe opens the next group: the producer never fails.
+	#[tokio::test]
+	async fn a_streamed_frame_survives_losing_its_group() {
+		const SIZE: usize = 10_000;
+		// Taken back between the frame's chunks, or once all of it is written.
+		for written in [SIZE / 2, SIZE] {
+			let (origin, _driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
+			let route = (origin.with_live_edges(Some(SIZE as u64)))
+				.route("live", moq_net::origin::RouteOptions::default())
+				.unwrap();
+			let broadcast = route.broadcast().clone();
+			let create = |name: &str| {
+				let info = hang::container::track_info(hang::catalog::PRIORITY.video);
+				let track = broadcast.create_track(name, info).unwrap();
+				(track.consume(), Producer::new(track, Wire::legacy(Kind::Video)))
+			};
+			let (consumer, mut producer) = create("lost");
+			let (_other, mut other) = create("other");
+			let mut reader = consumer.subscribe(replay()).await.unwrap();
+
+			let mut streamed = producer.open(frame(0, true), SIZE).unwrap();
+			streamed.write(&vec![0; written]).unwrap();
+			// Past the budget, which only the frame still streaming in can pay.
+			other.write(sized_frame(0, true, 2 * SIZE)).unwrap();
+			streamed.write(&vec![0; SIZE - written]).unwrap();
+			assert_eq!(streamed.remaining(), 0);
+			producer.commit(streamed).unwrap();
+			assert!(producer.needs_keyframe());
+
+			// Decodes from the lost frame, so it goes too.
+			producer.write(frame(40_000, false)).unwrap();
+			producer.write(frame(80_000, true)).unwrap();
+			producer.write(frame(120_000, false)).unwrap();
+			let _finished = producer.finish().unwrap();
+
+			let mut frames = Vec::new();
+			while let Some(mut group) = reader.recv_group().await.unwrap() {
+				while let Ok(Some(read)) = group.read_frame().await {
+					frames.push((group.start, read.timestamp.as_micros().unwrap()));
+				}
+			}
+			assert_eq!(frames.len(), 2, "{frames:?}");
+			assert!(frames.iter().all(|(start, _)| *start == frames[0].0), "{frames:?}");
+			assert_eq!((frames[0].1, frames[1].1), (80_000, 120_000));
 		}
 	}
 

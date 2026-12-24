@@ -1,10 +1,11 @@
 #![cfg(feature = "async")]
 
 //! In-band AUTH over the in-memory mock transport: both sides learn their grant,
-//! tokens union, and a publication outside the grant fails loud, on moq-lite-07.
+//! tokens union, and a publication outside the grant is withheld, on moq-lite-07.
 //! moq-transport carries the session credential on its requests instead.
 
 use crate::WithMax as _;
+use crate::logs::Errors;
 use crate::support;
 use moq_net::frame::Frame;
 
@@ -49,10 +50,12 @@ macro_rules! cases {
 cases!(
 	both_sides_learn_their_grant_from_scoped_origins,
 	a_publish_only_session_allows_direct_reads,
-	an_out_of_scope_announce_aborts_with_the_path,
+	an_out_of_scope_announce_is_withheld_without_closing,
 	a_cluster_link_withholds_what_its_grant_leaves_out,
 	a_broadcast_published_before_the_grant_is_checked,
 	an_unanswered_token_holds_the_check,
+	a_wider_grant_announces_a_withheld_broadcast,
+	a_withheld_broadcast_is_logged_once,
 	a_broadcast_withdrawn_while_its_token_waits_is_not_refused,
 	tokens_union_and_withdrawing_one_shrinks_it,
 	an_update_replaces_one_tokens_grant,
@@ -405,6 +408,14 @@ async fn wait_announced(origin: &origin::Consumer, path: &str, active: bool) {
 	}
 }
 
+/// Give `path` a simulated second to cross, then check that `origin` never heard of it.
+async fn assert_withheld(origin: &origin::Consumer, path: &str) {
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	let mut routes = origin.routes();
+	let live = std::iter::from_fn(|| routes.try_next()).any(|event| event.announce.prefix.as_str() == path);
+	assert!(!live, "{path} crossed outside the grant");
+}
+
 #[derive(Default)]
 struct Options {
 	client_publish: Option<origin::Producer>,
@@ -585,9 +596,9 @@ async fn a_publish_only_session_allows_direct_reads(version: &'static str) {
 	.expect("timed out");
 }
 
-/// A broadcast outside the grant aborts the session and names the path, where it
-/// used to wait forever for a solicitation that never comes.
-async fn an_out_of_scope_announce_aborts_with_the_path(version: &'static str) {
+/// A broadcast outside the grant is withheld while covered siblings cross and the
+/// session remains available for later grant changes.
+async fn an_out_of_scope_announce_is_withheld_without_closing(version: &'static str) {
 	within(async {
 		let publisher = produce_origin(2);
 		let relay = produce_origin(1);
@@ -611,14 +622,19 @@ async fn an_out_of_scope_announce_aborts_with_the_path(version: &'static str) {
 			.route("foo/bar", moq_net::origin::RouteOptions::hidden())
 			.unwrap();
 		bad.announce().unwrap();
-		let err = pair.server.closed().await;
+		assert_withheld(&relay.consume(), "foo/bar").await;
 		assert!(
-			matches!(err, Error::Session(SessionError::Unauthorized)),
-			"server saw {err:?}"
+			relay.consume().request("foo/bar", None).await.is_err(),
+			"a direct request reached an uncovered broadcast"
 		);
-		let (code, reason) = pair.client_transport.close_reason().expect("closed");
-		assert_eq!(code, SessionError::Unauthorized.to_code());
-		assert_eq!(reason, "unauthorized: foo/bar");
+		assert_eq!(pair.client_transport.close_reason(), None);
+
+		let later = publisher
+			.route("baz/later", moq_net::origin::RouteOptions::hidden())
+			.unwrap();
+		later.announce().unwrap();
+		wait_announced(&relay.consume(), "baz/later", true).await;
+		assert_eq!(pair.client_transport.close_reason(), None);
 	})
 	.await
 	.expect("timed out");
@@ -670,10 +686,11 @@ async fn a_cluster_link_withholds_what_its_grant_leaves_out(version: &'static st
 	.expect("timed out");
 }
 
-/// A broadcast published before the grant arrives is checked at admission too.
+/// A broadcast published before the grant arrives is withheld at admission too.
 async fn a_broadcast_published_before_the_grant_is_checked(version: &'static str) {
 	within(async {
 		let publisher = produce_origin(2);
+		let relay = produce_origin(1);
 		let early = publisher
 			.route("foo/bar", moq_net::origin::RouteOptions::hidden())
 			.unwrap();
@@ -682,19 +699,13 @@ async fn a_broadcast_published_before_the_grant_is_checked(version: &'static str
 		let pair = connect(Options {
 			version: Some(version),
 			client_publish: Some(publisher.clone()),
-			server_subscribe: Some(produce_origin(1).scope("", &prefixes(&["baz"])).unwrap()),
+			server_subscribe: Some(relay.scope("", &prefixes(&["baz"])).unwrap()),
 			..Default::default()
 		})
 		.await;
 
-		assert!(matches!(
-			pair.server.closed().await,
-			Error::Session(SessionError::Unauthorized)
-		));
-		assert_eq!(
-			pair.client_transport.close_reason().map(|(_, reason)| reason),
-			Some("unauthorized: foo/bar".to_string())
-		);
+		assert_withheld(&relay.consume(), "foo/bar").await;
+		assert_eq!(pair.client_transport.close_reason(), None);
 	})
 	.await
 	.expect("timed out");
@@ -702,12 +713,14 @@ async fn a_broadcast_published_before_the_grant_is_checked(version: &'static str
 
 /// A publication waits on a presented token, then is judged against the settled union.
 async fn an_unanswered_token_holds_the_check(version: &'static str) {
+	let errors = Errors::capture();
 	within(async {
 		let publisher = produce_origin(2);
+		let relay = produce_origin(1);
 		let mut pair = connect(Options {
 			version: Some(version),
 			client_publish: Some(publisher.clone()),
-			server_subscribe: Some(produce_origin(1)),
+			server_subscribe: Some(relay.clone()),
 			server_requests: true,
 			..Default::default()
 		})
@@ -722,25 +735,119 @@ async fn an_unanswered_token_holds_the_check(version: &'static str) {
 			.route("foo/bar", moq_net::origin::RouteOptions::hidden())
 			.unwrap();
 		broadcast.announce().unwrap();
+		let bad = publisher
+			.route("still-bad", moq_net::origin::RouteOptions::hidden())
+			.unwrap();
+		bad.announce().unwrap();
 		kio::clock::sleep(Duration::from_secs(1)).await;
 		use futures::FutureExt;
 		assert!(
 			pair.server.closed().now_or_never().is_none(),
 			"publication refused before token answered"
 		);
+		assert_eq!(errors.outside_grant(), [""; 0], "judged before the token answered");
 		let _issued = unanswered.accept(grant(&["foo"], &[]));
 		let _token = pending.await.unwrap().unwrap();
 		assert_eq!(granted(&pair.client).await, grant(&["baz", "foo"], &[]));
-		let bad = publisher
-			.route("still-bad", moq_net::origin::RouteOptions::hidden())
+		wait_announced(&relay.consume(), "foo/bar", true).await;
+		assert_withheld(&relay.consume(), "still-bad").await;
+		assert!(relay.consume().request("still-bad", None).await.is_err());
+		bad.set_cost(1u64).unwrap();
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		assert_eq!(errors.outside_grant(), ["still-bad"]);
+		assert_eq!(pair.client_transport.close_reason(), None);
+	})
+	.await
+	.expect("timed out");
+}
+
+/// A later token that covers a withheld broadcast announces it on the same session, and a
+/// grant that shrinks again withdraws it as it would any other, with nothing more logged.
+async fn a_wider_grant_announces_a_withheld_broadcast(version: &'static str) {
+	let errors = Errors::capture();
+	within(async {
+		let publisher = produce_origin(2);
+		let relay = produce_origin(1);
+		// The relay accepts anything, so only the client's grant withholds.
+		let mut pair = connect(Options {
+			version: Some(version),
+			client_publish: Some(publisher.clone()),
+			server_subscribe: Some(relay.clone()),
+			server_requests: true,
+			..Default::default()
+		})
+		.await;
+		let mut issued = serve(pair.requests.take().unwrap(), |token| match token {
+			b"" => Some(grant(&["baz"], &[])),
+			b"wider" => Some(grant(&["foo"], &[])),
+			_ => None,
+		});
+		let (_, _setup) = issued.next().await.unwrap();
+		assert_eq!(granted(&pair.client).await, grant(&["baz"], &[]));
+
+		let route = publisher
+			.route("foo/bar", moq_net::origin::RouteOptions::hidden())
 			.unwrap();
-		bad.announce().unwrap();
-		assert!(matches!(
-			pair.server.closed().await,
-			Error::Session(SessionError::Unauthorized)
-		));
-		let (_, reason) = pair.client_transport.close_reason().expect("closed");
-		assert_eq!(reason, "unauthorized: still-bad");
+		route.announce().unwrap();
+		let served = relay.consume();
+		assert_withheld(&served, "foo/bar").await;
+		assert_eq!(errors.outside_grant(), ["foo/bar"]);
+
+		let _wider = added(&pair.client.auth(), "wider").await.expect("granted");
+		let (_, wider) = issued.next().await.unwrap();
+		wait_announced(&served, "foo/bar", true).await;
+
+		wider.update(grant(&["other"], &[]));
+		wait_announced(&served, "foo/bar", false).await;
+		route.set_cost(1u64).unwrap();
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		assert_eq!(
+			errors.outside_grant(),
+			["foo/bar"],
+			"a withdrawal was reported as a refusal"
+		);
+
+		wider.update(grant(&["foo"], &[]));
+		wait_announced(&served, "foo/bar", true).await;
+		assert_eq!(pair.client_transport.close_reason(), None);
+	})
+	.await
+	.expect("timed out");
+}
+
+/// The error names a withheld broadcast once however often its route is updated, and again
+/// only when it is published anew.
+async fn a_withheld_broadcast_is_logged_once(version: &'static str) {
+	let errors = Errors::capture();
+	within(async {
+		let publisher = produce_origin(2);
+		let relay = produce_origin(1);
+		let pair = connect(Options {
+			version: Some(version),
+			client_publish: Some(publisher.clone()),
+			server_subscribe: Some(relay.scope("", &prefixes(&["baz"])).unwrap()),
+			..Default::default()
+		})
+		.await;
+		assert_eq!(granted(&pair.client).await, grant(&["baz"], &[]));
+
+		let route = publisher
+			.route("foo/bar", moq_net::origin::RouteOptions::hidden())
+			.unwrap();
+		route.announce().unwrap();
+		assert_withheld(&relay.consume(), "foo/bar").await;
+		for cost in 1..4u64 {
+			route.set_cost(cost).unwrap();
+			kio::clock::sleep(Duration::from_secs(1)).await;
+		}
+		assert_eq!(errors.outside_grant(), ["foo/bar"]);
+
+		route.withdraw();
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		route.announce().unwrap();
+		assert_withheld(&relay.consume(), "foo/bar").await;
+		assert_eq!(errors.outside_grant(), ["foo/bar", "foo/bar"]);
+		assert_eq!(pair.client_transport.close_reason(), None);
 	})
 	.await
 	.expect("timed out");
@@ -748,12 +855,14 @@ async fn an_unanswered_token_holds_the_check(version: &'static str) {
 
 /// A broadcast withdrawn while its token is unanswered is not judged once the token settles.
 async fn a_broadcast_withdrawn_while_its_token_waits_is_not_refused(version: &'static str) {
+	let errors = Errors::capture();
 	within(async {
 		let publisher = produce_origin(2);
+		let relay = produce_origin(1);
 		let mut pair = connect(Options {
 			version: Some(version),
 			client_publish: Some(publisher.clone()),
-			server_subscribe: Some(produce_origin(1)),
+			server_subscribe: Some(relay.clone()),
 			server_requests: true,
 			..Default::default()
 		})
@@ -774,17 +883,14 @@ async fn a_broadcast_withdrawn_while_its_token_waits_is_not_refused(version: &'s
 		let _issued = unanswered.accept(grant(&["other"], &[]));
 		let _token = pending.await.unwrap().unwrap();
 		assert_eq!(granted(&pair.client).await, grant(&["baz", "other"], &[]));
-		// Still enforcing: the next uncovered broadcast is the one named.
+		// The next uncovered broadcast is the only one named.
 		let bad = publisher
 			.route("still-bad", moq_net::origin::RouteOptions::hidden())
 			.unwrap();
 		bad.announce().unwrap();
-		assert!(matches!(
-			pair.server.closed().await,
-			Error::Session(SessionError::Unauthorized)
-		));
-		let (_, reason) = pair.client_transport.close_reason().expect("closed");
-		assert_eq!(reason, "unauthorized: still-bad");
+		assert_withheld(&relay.consume(), "still-bad").await;
+		assert_eq!(errors.outside_grant(), ["still-bad"]);
+		assert_eq!(pair.client_transport.close_reason(), None);
 	})
 	.await
 	.expect("timed out");
@@ -1944,7 +2050,7 @@ async fn prefix_grants_arrive_exactly(version: &'static str) {
 }
 
 /// A prefix grant admits its path and every path beneath it, and a publish that shares
-/// only its bytes, not its segments, still aborts naming the path.
+/// only its bytes, not its segments, is withheld.
 async fn a_prefix_grant_is_enforced_by_segment(version: &'static str) {
 	within(async {
 		let publisher = produce_origin(2);
@@ -1972,22 +2078,15 @@ async fn a_prefix_grant_is_enforced_by_segment(version: &'static str) {
 			.route("room/alice-mic", moq_net::origin::RouteOptions::hidden())
 			.unwrap();
 		bad.announce().unwrap();
-		assert!(matches!(
-			pair.server.closed().await,
-			Error::Session(SessionError::Unauthorized)
-		));
-		assert_eq!(
-			pair.client_transport.close_reason().map(|(_, reason)| reason),
-			Some("unauthorized: room/alice-mic".to_string())
-		);
+		assert_withheld(&relay.consume(), "room/alice-mic").await;
+		assert_eq!(pair.client_transport.close_reason(), None);
 	})
 	.await
 	.expect("timed out");
 }
 
-/// The session closes before the peer ever hears of a broadcast outside the grant,
-/// even one published before the grant arrived: nothing is advertised until the
-/// setup token is answered.
+/// The peer never hears a broadcast outside the grant, even one published before
+/// the setup token is answered.
 async fn nothing_outside_the_grant_reaches_the_peer(version: &'static str) {
 	within(async {
 		let publisher = produce_origin(2);
@@ -2018,10 +2117,8 @@ async fn nothing_outside_the_grant_reaches_the_peer(version: &'static str) {
 		assert!(leaked.is_err(), "advertised before the grant was known");
 
 		let _issued = setup.accept(grant(&["baz"], &[]));
-		assert!(matches!(
-			pair.server.closed().await,
-			Error::Session(SessionError::Unauthorized)
-		));
+		assert_withheld(&relay.consume(), "foo/bar").await;
+		assert_eq!(pair.client_transport.close_reason(), None);
 	})
 	.await
 	.expect("timed out");
@@ -2051,15 +2148,11 @@ async fn a_broadcast_received_from_the_peer_is_not_ours_to_check(version: &'stat
 
 		wait_announced(&local.consume(), "remote/x", true).await;
 
-		// The first broadcast refused is the one we published, not the one we received.
+		// The broadcast withheld is the one we published, not the one we received.
 		let bad = local.route("bad/x", moq_net::origin::RouteOptions::hidden()).unwrap();
 		bad.announce().unwrap();
-		assert!(matches!(
-			pair.server.closed().await,
-			Error::Session(SessionError::Unauthorized)
-		));
-		let (_, reason) = pair.client_transport.close_reason().expect("closed");
-		assert_eq!(reason, "unauthorized: bad/x");
+		assert_withheld(&relay.consume(), "bad/x").await;
+		assert_eq!(pair.client_transport.close_reason(), None);
 	})
 	.await
 	.expect("timed out");
@@ -2734,15 +2827,11 @@ async fn a_broadcast_relayed_from_another_client_is_not_ours_to_check(version: &
 		let mut sub = remote.track("video").unwrap().subscribe(prefs).await.unwrap();
 		sub.recv_group().await.unwrap().expect("a group");
 
-		// The first broadcast refused is the one we published, not the one relayed to us.
+		// The broadcast withheld is the one we published, not the one relayed to us.
 		let bad = local.route("bad/x", moq_net::origin::RouteOptions::hidden()).unwrap();
 		bad.announce().unwrap();
-		assert!(matches!(
-			pair.server.closed().await,
-			Error::Session(SessionError::Unauthorized)
-		));
-		let (_, reason) = pair.client_transport.close_reason().expect("closed");
-		assert_eq!(reason, "unauthorized: bad/x");
+		assert_withheld(&relay.consume(), "bad/x").await;
+		assert_eq!(pair.client_transport.close_reason(), None);
 	})
 	.await
 	.expect("timed out");

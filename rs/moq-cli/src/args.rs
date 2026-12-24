@@ -51,13 +51,13 @@ use crate::subscribe::{CatalogFormatArg, SubscribeFormat};
                         connection and one Origin. Every `--` starts a stage, so it is not an \
                         end-of-options marker: write a path starting with `-` as `./-name`.")]
 pub struct Cli {
-	/// Logging configuration.
-	#[usage(flatten)]
-	pub log: moq_tokio::Log,
-
 	/// The MoQ attachment, shared by both directions.
 	#[usage(flatten)]
 	pub moq: MoqSide,
+
+	/// Logging configuration.
+	#[usage(flatten, help_heading = "Tuning")]
+	pub log: moq_tokio::Log,
 
 	/// The verb and endpoint.
 	#[usage(subcommand)]
@@ -335,10 +335,16 @@ impl Invocation {
 		}
 
 		for command in &self.stages {
+			#[cfg(feature = "capture")]
 			if let Command::Import(import) = command
 				&& let ImportSource::Capture(capture) = &import.source
 			{
 				capture.validate()?;
+			}
+			if let Command::Import(import) = command
+				&& let ImportSource::Raw(raw) = &import.source
+			{
+				raw.validate()?;
 			}
 			if let Command::Import(import) = command
 				&& import.report
@@ -434,7 +440,7 @@ impl Invocation {
 				moq_mux::container::ts::rtp::Packetizer::new(rate, 0)?;
 				crate::subscribe::rtp_destination(url)?;
 				anyhow::ensure!(
-					!Duration::from(ts.delay).is_zero(),
+					!ts.delay.is_some_and(|delay| Duration::from(delay).is_zero()),
 					"--rtp needs a --delay: without one no clock paces the datagrams"
 				);
 			}
@@ -499,7 +505,35 @@ fn parse_error(
 		usage_rs::Error::InvalidValue(_) | usage_rs::Error::InvalidChoice { .. } => ParseErrorKind::ValueValidation,
 		_ => ParseErrorKind::Other,
 	};
-	ParseError::new(kind, moq_tokio::cli::answer(spec, root, argv, err).message())
+	// Change only the rendered root page. Parsing and completion still use the shared listener.
+	let mut flags = spec.root.flags.to_vec();
+	for flag in &mut flags {
+		let name = flag.flag.longs.first().copied().unwrap_or_default();
+		flag.hide |= name.starts_with("listen-lb-") || name.starts_with("listen-preferred-");
+		if matches!(
+			&err,
+			usage_rs::Error::Help { long: false, .. } | usage_rs::Error::MissingArgsHelp { .. }
+		) {
+			flag.hide_env = true;
+			flag.help = match name {
+				"broadcast" | "connect" | "connect-token" => flag.help,
+				"cluster-lan" => Some("Discover peers on the LAN."),
+				"listen" | "listen-tls-cert" | "listen-tls-key" => flag.help,
+				"listen-tls-generate" => Some("Generate a self-signed certificate for these hosts."),
+				"auth-url" => Some("Ask this server to authorize sessions."),
+				"auth-public" => Some("Allow anonymous access under this prefix."),
+				_ => {
+					flag.hide_short_help |= !flag.builtin;
+					flag.help
+				}
+			};
+		}
+	}
+	let mut page = *spec.root;
+	page.flags = &flags;
+	let mut spec = *spec;
+	spec.root = &page;
+	ParseError::new(kind, moq_tokio::cli::answer(&spec, root, argv, err).message())
 }
 
 /// The MoQ attachment: a relay dial, a server listener, a LAN mesh, or any
@@ -521,7 +555,7 @@ pub struct MoqSide {
 	/// `--connect` dials), which default to the root broadcast at the connection
 	/// path; required by the `--listen` endpoints and `hls export`, which bridge one
 	/// named broadcast.
-	#[usage(long, help_heading = "MoQ")]
+	#[usage(long, help_heading = "Connect")]
 	pub broadcast: Option<String>,
 
 	/// The released spelling of [`Self::broadcast`].
@@ -529,36 +563,36 @@ pub struct MoqSide {
 	name: Option<String>,
 
 	/// The peer to dial (`--connect`, `--connect-token`).
-	#[usage(flatten)]
+	#[usage(flatten, help_heading = "Connect")]
 	pub target: moq_tokio::connect::Target,
 
 	/// How to dial it, and the template cluster dials share (`--connect-bind`, `--connect-tls-*`, ...).
-	#[usage(flatten)]
+	#[usage(flatten, help_heading = "Connect")]
 	pub client: moq_tokio::connect::Config,
-
-	/// QUIC transport tuning (`--quic-*`), shared by the dial and accept sides.
-	#[usage(flatten)]
-	pub quic: moq_tokio::quic::Config,
 
 	/// MoQ server transport config (`--listen`, `--listen-tcp-bind`,
 	/// `--listen-unix-bind`, `--listen-tls-*`).
-	#[usage(flatten)]
+	#[usage(flatten, help_heading = "Listen")]
 	pub server: moq_tokio::listen::Config,
-
-	/// Clustering config (`--cluster-*`, including LAN). The same flags as
-	/// `moq-relay`, so a CLI process and a relay on the same network mesh
-	/// through one implementation.
-	#[usage(flatten)]
-	pub cluster: moq_relay::cluster::Config,
 
 	/// Who a `--listen` endpoint admits: `--auth-url` asks an auth server per
 	/// session, `--auth-public` grants anonymous patterns. The same flags as
 	/// `moq-relay`; a listener needs exactly one.
-	#[usage(flatten)]
+	#[usage(flatten, help_heading = "Auth")]
 	pub auth: moq_relay::auth::Config,
 
+	/// Clustering config (`--cluster-*`, including LAN). The same flags as
+	/// `moq-relay`, so a CLI process and a relay on the same network mesh
+	/// through one implementation.
+	#[usage(flatten, help_heading = "Cluster")]
+	pub cluster: moq_relay::cluster::Config,
+
+	/// QUIC transport tuning (`--quic-*`), shared by the dial and accept sides.
+	#[usage(flatten, help_heading = "Tuning")]
+	pub quic: moq_tokio::quic::Config,
+
 	/// Drain accepted sessions for up to this long after SIGINT or SIGTERM; defaults to 10s.
-	#[usage(long, env = "MOQ_DRAIN_TIMEOUT", help_heading = "MoQ")]
+	#[usage(long, env = "MOQ_DRAIN_TIMEOUT", help_heading = "Tuning", hide_short_help)]
 	pub drain_timeout: Option<moq_tokio::cli::Duration>,
 }
 
@@ -579,8 +613,25 @@ impl MoqSide {
 	/// The cluster this process publishes and subscribes on, with the driver that
 	/// must run for as long as it serves. Built once; the origin is its origin, whose
 	/// Hop ID is random per run.
-	pub fn cluster(&self) -> anyhow::Result<(moq_relay::cluster::Cluster, moq_relay::cluster::Driver)> {
-		moq_relay::cluster::Cluster::new(moq_relay::cluster::Options::new(self.cluster.clone()))
+	///
+	/// Its cache keeps what `stages` import for at least their `--max-age`: nobody downstream
+	/// holds media that no player asked for yet, so this process has the only copy.
+	pub fn cluster(
+		&self,
+		stages: &[Command],
+	) -> anyhow::Result<(moq_relay::cluster::Cluster, moq_relay::cluster::Driver)> {
+		let max_age = stages.iter().filter_map(|stage| match stage {
+			Command::Import(import) => import.max_age.map(std::time::Duration::from),
+			_ => None,
+		});
+		let mut cache = moq_relay::cache::Config::default();
+		cache.duration = max_age
+			.max()
+			.filter(|max_age| *max_age > moq_net::cache::DEFAULT_EXPIRY)
+			.map(Into::into);
+		moq_relay::cluster::Cluster::new(
+			moq_relay::cluster::Options::new(self.cluster.clone()).with_cache(cache.init()?),
+		)
 	}
 
 	/// Whether `--cluster-lan` asked this process to mesh over the LAN.
@@ -729,7 +780,7 @@ impl Command {
 	/// The globals are only half the command line: a stage can flatten a
 	/// `moq-tokio` config of its own, and `export hls` does. Its TLS section is the
 	/// sharp case, because the listener decides whether to serve TLS at all from the
-	/// canonical `cert`/`generate` fields, so a released `--tls-cert` would leave it
+	/// canonical `cert`/`key`/`generate` fields, so a released `--tls-cert` would leave it
 	/// serving plaintext rather than reaching the builder that refuses.
 	fn deprecated(&self) -> moq_tokio::cli::Deprecated {
 		match self {
@@ -824,7 +875,8 @@ pub struct Import {
 	/// A freshness bound, not a delivery one: it never makes a subscriber play further behind
 	/// live, it caps how far back a FETCH can still reach (and how long a subscriber may ask to
 	/// wait for a late group). The default suits a segmented egress (HLS/DASH), which may only
-	/// advertise segments that are still fetchable; lower it when nothing reads history. Media
+	/// advertise segments that are still fetchable; lower it when nothing reads history. Above
+	/// 30s, this process also caches groups nobody reads for that long, memory permitting. Media
 	/// tracks only -- the catalog and HLS records keep moq-net's zero default, since they are read at the
 	/// live edge, which never goes stale.
 	#[usage(long)]
@@ -836,7 +888,7 @@ pub struct Import {
 	/// Subscribers already reading get the tail either way; this serves one that arrives after
 	/// the end, such as a player that read the final catalog late. A clean end is stdin EOF, an
 	/// RTMP unpublish or completed play, the end of an SRT stream, a WHIP `DELETE`, a clean WebRTC
-	/// peer close, an HLS playlist's `EXT-X-ENDLIST`, or the end of `import capture`'s
+	/// peer close, an HLS playlist's `EXT-X-ENDLIST`, or the end of `import raw`'s
 	/// `--video-file`/`--audio-file`. A failure or Ctrl-C closes it at once.
 	#[usage(long)]
 	pub linger: Option<moq_tokio::cli::Duration>,
@@ -852,8 +904,9 @@ pub struct Import {
 
 	/// Solicit viewer feedback in the catalog: `export --echo <NAME>` publishes `<NAME>.echo`
 	/// under this prefix, resolved against the broadcast like a relative URL (`viewers` from
-	/// `room/event` is `room/viewers`). Capture also subscribes under this prefix and adapts
-	/// to one reporting player's receive rate. Grant the publisher subscribe access there.
+	/// `room/event` is `room/viewers`). Available on media imports that build a catalog.
+	///
+	/// Deprecated: 0.23.0 replaces `.echo` broadcasts with feedback over `LISTEN`/`PUBLISH`.
 	#[usage(long, value_name = "PATH")]
 	pub echo_path: Option<String>,
 
@@ -874,6 +927,7 @@ impl Import {
 		if let ImportSource::Rtc(_) = &self.source {
 			found.flag("import rtc", None, "import webrtc");
 		}
+		#[cfg(feature = "capture")]
 		if let ImportSource::Capture(capture) = &self.source {
 			found.extend(capture.deprecated());
 		}
@@ -911,12 +965,25 @@ pub enum ImportSource {
 	Rtc(crate::webrtc::Args),
 	/// Replay a recording from an object store, serving its groups on demand.
 	Archive(crate::archive::ImportArgs),
-	/// Capture a local source (camera, display, window, app, microphone, or Y4M/WAV
-	/// files) and encode natively. Run `moq devices` to list them.
+	/// Capture a local source (camera, display, window, app, microphone) and
+	/// encode natively. Run `moq devices` to list them.
+	#[cfg(feature = "capture")]
 	Capture(crate::publish::CaptureArgs),
+	/// Pace raw YUV4MPEG2 (`.y4m`) and/or 48 kHz WAV (`.wav`) files into the
+	/// native encoders in real time.
+	Raw(crate::publish::RawArgs),
 }
 
 impl ImportSource {
+	/// Whether this source expands one configured broadcast into numbered program broadcasts.
+	pub(crate) fn is_program_all(&self) -> bool {
+		match self {
+			Self::Ts(args) => args.program == Some(TsProgram::All),
+			Self::Srt(args) => args.program == Some(TsProgram::All),
+			_ => false,
+		}
+	}
+
 	/// The stdin container format, when this source is one of the container formats.
 	pub fn stdin_format(&self) -> Option<PublishFormat> {
 		Some(match self {
@@ -934,8 +1001,13 @@ impl ImportSource {
 		})
 	}
 
-	pub(crate) fn is_capture(&self) -> bool {
-		matches!(self, Self::Capture(_))
+	/// Whether this source runs a local encode pipeline (`capture` or `raw`) rather than a gateway.
+	pub(crate) fn is_local_encode(&self) -> bool {
+		#[cfg(feature = "capture")]
+		if matches!(self, Self::Capture(_)) {
+			return true;
+		}
+		matches!(self, Self::Raw(_))
 	}
 
 	/// Why this source cannot add a section to its published catalog.
@@ -957,9 +1029,10 @@ impl ImportSource {
 			// the end of the content, and its finished catalog would tell readers to stop.
 			Self::Rtsp(_) => Some("`import rtsp` redials after every session, so a run's end is not the content's"),
 			Self::Archive(_) => Some("`import archive` serves its recording until stopped"),
-			Self::Capture(capture) if !capture.files() => Some("`import capture` of a device has no clean end"),
-			Self::Capture(capture) if capture.looping => Some("`import capture --loop` has no clean end"),
-			Self::Capture(_) => None,
+			#[cfg(feature = "capture")]
+			Self::Capture(_) => Some("`import capture` has no clean end"),
+			Self::Raw(raw) if raw.looping => Some("`import raw --loop` has no clean end"),
+			Self::Raw(_) => None,
 			Self::H264
 			| Self::Fmp4(_)
 			| Self::Mp4
@@ -1132,6 +1205,8 @@ pub struct Export {
 	/// under the catalog's `echo` path, reporting what each rendition this export reads has
 	/// received. One path segment, not starting with `.`. Container exports to stdout or
 	/// `--rtp` only.
+	///
+	/// Deprecated: 0.23.0 replaces `.echo` broadcasts with feedback over `LISTEN`/`PUBLISH`.
 	#[usage(long, value_name = "NAME")]
 	pub echo: Option<crate::report::EchoName>,
 
@@ -1198,6 +1273,8 @@ pub enum ExportSink {
 	/// Write the grade of the broadcast's media reports (`import --report`) to stdout as JSON lines.
 	Health,
 	/// Write the feedback of every `.echo` broadcast under `--broadcast` to stdout as JSON lines.
+	///
+	/// Deprecated: 0.23.0 replaces `.echo` broadcasts with feedback over `LISTEN`/`PUBLISH`.
 	Echo,
 }
 
@@ -1242,6 +1319,7 @@ impl ExportSink {
 		let container = |format, container: &Container| ContainerSink {
 			format,
 			max_delay: container.max_delay.into(),
+			delay: None,
 			follow: Duration::ZERO,
 			stitch: false,
 			fragment_duration: None,
@@ -1253,7 +1331,8 @@ impl ExportSink {
 		};
 		let buffered = |format, args: &Buffered| ContainerSink {
 			format,
-			max_delay: args.delay.into(),
+			max_delay: Duration::ZERO,
+			delay: args.delay.map(Into::into),
 			follow: Duration::ZERO,
 			stitch: false,
 			fragment_duration: None,
@@ -1279,7 +1358,8 @@ impl ExportSink {
 			},
 			Self::Ts(args) => ContainerSink {
 				format: SubscribeFormat::Ts,
-				max_delay: args.delay.into(),
+				max_delay: Duration::ZERO,
+				delay: args.delay.map(Into::into),
 				follow: args.follow.into(),
 				stitch: args.stitch,
 				fragment_duration: None,
@@ -1304,9 +1384,11 @@ impl ExportSink {
 /// A container sink's format and the options that apply to it.
 pub struct ContainerSink {
 	pub format: SubscribeFormat,
-	/// The staleness budget, also the FLV/MKV release delay and how far behind the source `ts`
-	/// runs (`--delay`).
+	/// The staleness budget (`--max-delay`) of a format without a release delay.
 	pub max_delay: Duration,
+	/// How far behind the source `ts`, `flv` and `mkv` run (`--delay`), or `None` to size it from
+	/// the source.
+	pub delay: Option<Duration>,
 	/// How long to wait for the broadcast to come back (`ts` only).
 	pub follow: Duration,
 	/// Follow a replacement as a program switch (`ts` only).
@@ -1360,8 +1442,10 @@ pub struct Buffered {
 	/// late are dropped, while a source that pauses past it re-anchors the output a delay behind
 	/// its frames after the pause. The same delay bounds source staleness. Zero writes each frame as soon as it is read and
 	/// drops none as late, but still skips a stalled group once a newer one is ready.
-	#[usage(long, default = "500ms")]
-	pub delay: moq_tokio::cli::Duration,
+	/// Omit it to wait as long as the source needs: 500ms past the largest `delay` and `jitter` its
+	/// catalog declares, so a source sent in bursts, such as HLS segments, goes out whole.
+	#[usage(long)]
+	pub delay: Option<moq_tokio::cli::Duration>,
 	/// An older spelling of the staleness setting.
 	#[usage(long = "max-age", hide = true)]
 	max_age: Option<moq_tokio::cli::Duration>,
@@ -1404,8 +1488,11 @@ pub struct Transport {
 	/// including how far ahead of its decode time each frame is sent. A frame a stall made later
 	/// than this is dropped (a source that pauses past it re-anchors the output instead), and a
 	/// stalled group is skipped once it falls this far behind the newest content.
-	#[usage(long, default = "1s")]
-	pub delay: moq_tokio::cli::Duration,
+	/// Omit it to wait as long as the source needs: 1s past the largest `delay` and `jitter` its
+	/// catalog declares, so a source sent in bursts, such as HLS segments, goes out whole.
+	/// `--passthrough` waits 1s.
+	#[usage(long)]
+	pub delay: Option<moq_tokio::cli::Duration>,
 
 	/// How long to wait for the same publisher identity, or with `--stitch` a replacement, to
 	/// come back once the broadcast ends (e.g. `10s`), then carry on with the same stream.
@@ -1439,7 +1526,8 @@ pub struct Transport {
 	/// Write the multiplex an `import ts --passthrough` published back out byte-identical,
 	/// paced on its own PCR, `--delay` behind it. Packets a stall made later than that are
 	/// dropped, leaving a continuity error. `--stitch` carries on with a replacement's
-	/// packets verbatim from its first group, so the seam shows as each PID's continuity break.
+	/// packets verbatim from its first group, behind added packets that declare the
+	/// seam on each PID buffered across it.
 	#[usage(long, conflicts("--mux-rate"))]
 	pub passthrough: bool,
 
@@ -1528,8 +1616,70 @@ pub struct Fragmented {
 }
 
 #[cfg(test)]
+mod retention_test;
+
+#[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn grouped_help() {
+		let help = |flag| Invocation::try_parse_from(["moq", flag]).err().unwrap().to_string();
+		let full = help("--help");
+		let mut lines = full.lines();
+		for title in ["Connect:", "Listen:", "Auth:", "Cluster:", "Tuning:"] {
+			assert!(lines.any(|line| line == title), "{title}");
+		}
+		let short = help("-h");
+		// Optional commands change the command list above the flags.
+		assert_eq!(
+			short.lines().skip_while(|line| *line != "Flags:").count(),
+			30,
+			"{short}"
+		);
+		for page in [&short, &full] {
+			assert!(!page.contains("--listen-lb-") && !page.contains("--listen-preferred-"));
+		}
+		let flags: Vec<_> = short
+			.lines()
+			.filter_map(|line| line.trim_start().strip_prefix("--")?.split_whitespace().next())
+			.collect();
+		assert_eq!(
+			flags,
+			[
+				"broadcast",
+				"connect",
+				"connect-token",
+				"listen",
+				"listen-tls-cert",
+				"listen-tls-key",
+				"listen-tls-generate",
+				"auth-url",
+				"auth-public",
+				"cluster-lan"
+			]
+		);
+		Invocation::try_parse_from([
+			"moq",
+			"--listen-lb-id",
+			"01",
+			"--listen-lb-nonce",
+			"8",
+			"--listen-lb-forward-bind",
+			"127.0.0.1:9000",
+			"--listen-lb-forward-key",
+			"key",
+			"--listen-lb-forward-peers",
+			"peers",
+			"--listen-preferred-v4",
+			"127.0.0.1:443",
+			"--listen-preferred-v6",
+			"[::1]:443",
+			"import",
+			"ts",
+		])
+		.unwrap();
+	}
 
 	// Materializing the spec catches invalid relationships, duplicate selectors,
 	// and flattened arguments colliding with an existing one.
@@ -1579,10 +1729,11 @@ mod tests {
 			let Command::Export(export) = &cli.stages[0] else {
 				panic!("not an export");
 			};
-			export.sink.container().unwrap().max_delay
+			export.sink.container().unwrap().delay
 		};
-		assert_eq!(stdout(&[]), Duration::from_secs(1));
-		assert_eq!(stdout(&["--delay", "2s"]), Duration::from_secs(2));
+		assert_eq!(stdout(&[]), None, "sized from the source");
+		assert_eq!(stdout(&["--delay", "2s"]), Some(Duration::from_secs(2)));
+		assert_eq!(stdout(&["--delay", "0s"]), Some(Duration::ZERO));
 		for old in ["--max-age", "--latency-max"] {
 			let Err(err) = parse(&[old, "1s"]) else {
 				panic!("{old} must not start a run");
@@ -1849,7 +2000,7 @@ mod tests {
 		};
 		let stdout = export.sink.container().unwrap();
 		assert!(stdout.passthrough);
-		assert_eq!(stdout.max_delay, Duration::from_secs(2));
+		assert_eq!(stdout.delay, Some(Duration::from_secs(2)));
 		assert!(
 			parse(&["--mux-rate", "20000000"]).is_err(),
 			"--mux-rate must not start a run"
@@ -1956,11 +2107,10 @@ mod tests {
 	fn media_modes_are_command_specific() {
 		// Each command and the arguments that follow its flags: export's selection flags
 		// come before the sink.
-		let commands = vec![
-			(vec!["export"], vec!["fmp4"]),
-			(vec!["play"], vec![]),
-			(vec!["import", "capture"], vec![]),
-		];
+		let mut commands = vec![(vec!["export"], vec!["fmp4"]), (vec!["play"], vec![])];
+		if cfg!(feature = "capture") {
+			commands.push((vec!["import", "capture"], vec![]));
+		}
 		for (command, rest) in commands {
 			let argv = |flags: &[&'static str]| [vec!["moq"], command.clone(), flags.to_vec(), rest.clone()].concat();
 			for flag in ["--video", "--audio"] {
@@ -2002,6 +2152,7 @@ mod tests {
 	}
 
 	/// Capture's released `--no-*` spellings name their replacement instead of an unknown flag.
+	#[cfg(feature = "capture")]
 	#[test]
 	fn capture_names_the_released_spellings() {
 		for (old, new) in [("--no-video", "--video off"), ("--no-audio", "--audio off")] {
@@ -2229,6 +2380,7 @@ mod tests {
 				&["hls", "http://origin/master.m3u8"],
 				&["rtmp", "--listen", "127.0.0.1:1935"],
 				&["rtsp", "--connect", "rtsp://camera/stream"],
+				&["raw", "--video-file", "in.y4m"],
 			] {
 				import(flags, source).validate().unwrap();
 			}
@@ -2549,7 +2701,7 @@ mod tests {
 	/// A stage carries config of its own, and the check has to reach it.
 	///
 	/// `export hls` adapts its TLS arguments. Its listener decides whether to serve
-	/// TLS at all from the canonical `cert`/`generate` fields, so a released
+	/// TLS at all from the canonical `cert`/`key`/`generate` fields, so a released
 	/// `--tls-cert` left it serving plaintext HTTP without ever reaching the builder
 	/// that refuses: the certificate and the mTLS roots both silently gone.
 	#[test]
@@ -3050,14 +3202,15 @@ mod tests {
 			let Command::Export(export) = &cli.stages[0] else {
 				panic!("expected export")
 			};
-			export.sink.container().unwrap().max_delay
+			let container = export.sink.container().unwrap();
+			(container.max_delay, container.delay)
 		};
 
 		for format in ["fmp4", "h264", "h265"] {
-			assert_eq!(stdout(&[format]), Duration::from_millis(500), "{format}");
+			assert_eq!(stdout(&[format]), (Duration::from_millis(500), None), "{format}");
 			assert_eq!(
 				stdout(&[format, "--max-delay", "2s"]),
-				Duration::from_secs(2),
+				(Duration::from_secs(2), None),
 				"{format}"
 			);
 			let Err(err) = export(&[format, "--max-age", "2s"]) else {
@@ -3067,8 +3220,8 @@ mod tests {
 		}
 
 		for format in ["flv", "mkv"] {
-			assert_eq!(stdout(&[format]), Duration::from_millis(500));
-			assert_eq!(stdout(&[format, "--delay", "2s"]), Duration::from_secs(2));
+			assert_eq!(stdout(&[format]).1, None);
+			assert_eq!(stdout(&[format, "--delay", "2s"]).1, Some(Duration::from_secs(2)));
 			for old in ["--max-age", "--latency-max"] {
 				let Err(err) = export(&[format, old, "2s"]) else {
 					panic!("{old} must be refused")
@@ -3080,7 +3233,7 @@ mod tests {
 			}
 		}
 
-		assert_eq!(stdout(&["ts", "--delay", "2s"]), Duration::from_secs(2));
+		assert_eq!(stdout(&["ts", "--delay", "2s"]).1, Some(Duration::from_secs(2)));
 		assert!(export(&["ts", "--max-delay", "2s"]).is_err(), "ts spells it --delay");
 
 		let rtmp = |flag: &str| export(&["rtmp", "--connect", "rtmp://example.com/live/key", flag, "2s"]);

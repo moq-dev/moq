@@ -11950,6 +11950,10 @@ rec {
             name = "thiserror";
             packageId = "thiserror 2.0.21";
           }
+          {
+            name = "tracing";
+            packageId = "tracing";
+          }
         ];
         devDependencies = [
           {
@@ -11977,10 +11981,6 @@ rec {
               "macros"
               "fs"
             ];
-          }
-          {
-            name = "tracing";
-            packageId = "tracing";
           }
           {
             name = "url";
@@ -15579,6 +15579,10 @@ rec {
             name = "thiserror";
             packageId = "thiserror 2.0.21";
           }
+          {
+            name = "tracing";
+            packageId = "tracing";
+          }
         ];
         devDependencies = [
           {
@@ -15644,11 +15648,11 @@ rec {
         ];
 
       };
-      "kodecs-h264" = rec {
+      "kodecs-h264 0.5.3" = rec {
         crateName = "kodecs-h264";
-        version = "0.5.2";
+        version = "0.5.3";
         edition = "2024";
-        sha256 = "0b7j3rdwmb8fiqpmr81jj5h260rnjydazkdr2icc5h1jn48rdh8g";
+        sha256 = "1g4zxdq8a89058w5k0bsxjxqnv8aqhvbhigh24d855x9fvakjkyy";
         libName = "kodecs_h264";
         authors = [
           "Luke Curley <kixelated@gmail.com>"
@@ -15673,11 +15677,39 @@ rec {
           "encode"
         ];
       };
+      "kodecs-h264 0.6.0" = rec {
+        crateName = "kodecs-h264";
+        version = "0.6.0";
+        edition = "2024";
+        sha256 = "0453q3lr4q3rq95smxy485rwjzqxb495za2qmpbx8xzny0njn3h5";
+        libName = "kodecs_h264";
+        authors = [
+          "Luke Curley <kixelated@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+        ];
+        features = {
+          "default" = [
+            "decode"
+            "encode"
+          ];
+          "encode" = [ "decode" ];
+          "internals" = [ "encode" ];
+        };
+        resolvedDefaultFeatures = [
+          "decode"
+          "encode"
+        ];
+      };
       "kodecs-h265" = rec {
         crateName = "kodecs-h265";
-        version = "0.4.0";
+        version = "0.4.2";
         edition = "2024";
-        sha256 = "06ar5szk1s3n6xcjab3zcirix0f7rw68b6cfbg7dszb5aq9hy43j";
+        sha256 = "14d6jw0yzyzr217lfywqbw4xdfcjskkhn35njl3pcgk7rr7hi3r1";
         libName = "kodecs_h265";
         authors = [
           "The ChromiumOS Authors"
@@ -15687,7 +15719,7 @@ rec {
         dependencies = [
           {
             name = "kodecs-h264";
-            packageId = "kodecs-h264";
+            packageId = "kodecs-h264 0.6.0";
             usesDefaultFeatures = false;
           }
           {
@@ -15699,9 +15731,9 @@ rec {
       };
       "kodecs-nvenc" = rec {
         crateName = "kodecs-nvenc";
-        version = "0.5.0";
+        version = "0.6.0";
         edition = "2021";
-        sha256 = "1008w10j4bw3wdnfp4a8qgip5jllbn5sk7j7b119p80jsx8lf5x6";
+        sha256 = "029kkj88m6najdgv0px6dnlraanqzajxqh30dwvj9zmcz2hv6sdh";
         libName = "kodecs_nvenc";
         dependencies = [
           {
@@ -15742,9 +15774,9 @@ rec {
       };
       "kodecs-rtmp" = rec {
         crateName = "kodecs-rtmp";
-        version = "0.4.1";
+        version = "0.5.0";
         edition = "2024";
-        sha256 = "0mzi05bgg32xad5v0apynwa72kvhkiqnqxjsb3gr4zyb9j0sjd55";
+        sha256 = "1mxrkil02jl30s594ak8aj7r8c5d16ycqhgg85ak82pcd951iy92";
         libName = "kodecs_rtmp";
         authors = [
           "Luke Curley <kixelated@gmail.com>"
@@ -15777,9 +15809,9 @@ rec {
       };
       "kodecs-srt" = rec {
         crateName = "kodecs-srt";
-        version = "0.6.0";
+        version = "0.6.3";
         edition = "2024";
-        sha256 = "0if9ajrkl1ij169zh1imgmp28y3xn0dcgc1q8n0ddjavk5cysr57";
+        sha256 = "0xhn4q90ln9chvhzasjg64sphqdisilbh1wwwlqbp73ik3q47fs1";
         libName = "kodecs_srt";
         authors = [
           "Luke Curley <kixelated@gmail.com>"
@@ -15876,9 +15908,9 @@ rec {
       };
       "kodecs-v4l" = rec {
         crateName = "kodecs-v4l";
-        version = "0.3.2";
+        version = "0.3.3";
         edition = "2021";
-        sha256 = "111006ax89mj8wqvpdsixbfiv1fvl46vndksmpgpsh8f7b84y7n2";
+        sha256 = "0g20q358l68zcgr96fi290xcm851f61krl0byyw0rjyb67krak6z";
         libName = "kodecs_v4l";
         dependencies = [
           {
@@ -15896,9 +15928,9 @@ rec {
       };
       "kodecs-vaapi" = rec {
         crateName = "kodecs-vaapi";
-        version = "0.6.0";
+        version = "0.6.1";
         edition = "2021";
-        sha256 = "1gpa8dxw1q67646mrlydvx6v1sa8vj42li2xl3q5az2sb885k5mc";
+        sha256 = "00rhy58rcp47s5d25a4qhq5y2s9i13ivgh955pvpwzv61vxgqj0y";
         libName = "kodecs_vaapi";
         authors = [
           "The ChromiumOS Authors"
@@ -15918,7 +15950,7 @@ rec {
           }
           {
             name = "kodecs-h264";
-            packageId = "kodecs-h264";
+            packageId = "kodecs-h264 0.5.3";
             target = { target, features }: ("linux" == target."os" or null);
           }
           {
@@ -16290,6 +16322,10 @@ rec {
           {
             name = "core_affinity";
             packageId = "core_affinity";
+          }
+          {
+            name = "foldhash";
+            packageId = "foldhash";
           }
           {
             name = "kio";
@@ -18011,6 +18047,10 @@ rec {
             ];
           }
           {
+            name = "oxideav-aac";
+            packageId = "oxideav-aac";
+          }
+          {
             name = "oxideav-ac3";
             packageId = "oxideav-ac3";
           }
@@ -18386,6 +18426,7 @@ rec {
             "dep:reqwest"
             "dep:moq-crypto"
             "moq-crypto/provider"
+            "moq-net/_loopback"
             "dep:rustls"
             "dep:rustls-platform-verifier"
             "dep:tokio"
@@ -18704,11 +18745,6 @@ rec {
             ];
           }
           {
-            name = "axum-server";
-            packageId = "axum-server";
-            features = [ "tls-rustls-no-provider" ];
-          }
-          {
             name = "base64";
             packageId = "base64 0.23.1";
           }
@@ -18963,7 +18999,7 @@ rec {
             name = "moq-watch";
             packageId = "moq-watch";
             usesDefaultFeatures = false;
-            features = [ "test-support" ];
+            features = [ "_test" ];
           }
           {
             name = "mp4-atom";
@@ -18985,6 +19021,15 @@ rec {
             name = "tokio";
             packageId = "tokio";
             features = [ "test-util" ];
+          }
+          {
+            name = "tower";
+            packageId = "tower";
+            features = [ "util" ];
+          }
+          {
+            name = "tracing-subscriber";
+            packageId = "tracing-subscriber";
           }
           {
             name = "vt100";
@@ -19019,6 +19064,10 @@ rec {
             "dep:rind-object-store"
           ];
           "jemalloc" = [ "moq-tokio/jemalloc" ];
+          "kodecs-h264-encode" = [
+            "moq-video/kodecs-h264-encode"
+            "moq-transcode?/kodecs-h264-encode"
+          ];
           "nvidia" = [
             "moq-video/nvidia"
             "moq-transcode?/nvidia"
@@ -19070,6 +19119,7 @@ rec {
           "default"
           "gcs"
           "jemalloc"
+          "kodecs-h264-encode"
           "nvidia"
           "openh264"
           "pipewire"
@@ -19604,6 +19654,10 @@ rec {
             name = "moq-tokio";
             packageId = "moq-tokio";
             usesDefaultFeatures = false;
+            features = [
+              "_plugin"
+              "env-filter"
+            ];
           }
           {
             name = "tokio";
@@ -19613,11 +19667,6 @@ rec {
           {
             name = "tracing";
             packageId = "tracing";
-          }
-          {
-            name = "tracing-subscriber";
-            packageId = "tracing-subscriber";
-            features = [ "env-filter" ];
           }
           {
             name = "url";
@@ -19642,6 +19691,10 @@ rec {
             features = [ "v1_16" ];
           }
           {
+            name = "log";
+            packageId = "log";
+          }
+          {
             name = "moq-audio";
             packageId = "moq-audio";
             usesDefaultFeatures = false;
@@ -19658,6 +19711,10 @@ rec {
             name = "tokio";
             packageId = "tokio";
             features = [ "test-util" ];
+          }
+          {
+            name = "tracing-subscriber";
+            packageId = "tracing-subscriber";
           }
           {
             name = "workspace-hack";
@@ -19725,6 +19782,7 @@ rec {
           {
             name = "m3u8-rs";
             packageId = "m3u8-rs";
+            optional = true;
           }
           {
             name = "moq-crypto";
@@ -19800,8 +19858,17 @@ rec {
             packageId = "async-trait";
           }
           {
+            name = "kio";
+            packageId = "kio";
+            features = [ "manual" ];
+          }
+          {
             name = "klaw";
             packageId = "klaw";
+          }
+          {
+            name = "m3u8-rs";
+            packageId = "m3u8-rs";
           }
           {
             name = "moq-archive";
@@ -19851,6 +19918,12 @@ rec {
             usesDefaultFeatures = false;
           }
           {
+            name = "proptest";
+            packageId = "proptest";
+            usesDefaultFeatures = false;
+            features = [ "std" ];
+          }
+          {
             name = "swole";
             packageId = "swole";
           }
@@ -19881,6 +19954,7 @@ rec {
           "_fuzz" = [
             "async"
             "moq-mux/_fuzz"
+            "dep:m3u8-rs"
             "dep:tempfile"
           ];
           "async" = [
@@ -20181,7 +20255,8 @@ rec {
           }
           {
             name = "kodecs-h264";
-            packageId = "kodecs-h264";
+            packageId = "kodecs-h264 0.6.0";
+            usesDefaultFeatures = false;
           }
           {
             name = "kodecs-h265";
@@ -20450,10 +20525,6 @@ rec {
         ];
         devDependencies = [
           {
-            name = "crossbeam-epoch";
-            packageId = "crossbeam-epoch";
-          }
-          {
             name = "futures";
             packageId = "futures";
           }
@@ -20521,6 +20592,11 @@ rec {
             "kio/sim"
             "kixel-net/_fuzz"
           ];
+          "_model" = [
+            "async"
+            "test-support"
+          ];
+          "_web" = [ "async" ];
           "async" = [
             "dep:futures"
             "dep:slab"
@@ -20538,7 +20614,10 @@ rec {
         resolvedDefaultFeatures = [
           "_archive"
           "_fuzz"
+          "_loopback"
+          "_model"
           "_relay"
+          "_web"
           "async"
           "default"
           "test-support"
@@ -20682,6 +20761,7 @@ rec {
             features = [
               "tokio"
               "server-auto"
+              "service"
             ];
           }
           {
@@ -20697,6 +20777,7 @@ rec {
             name = "kixel-net";
             packageId = "kixel-net";
             usesDefaultFeatures = false;
+            features = [ "async" ];
           }
           {
             name = "kuic";
@@ -20724,6 +20805,7 @@ rec {
           {
             name = "moq-net";
             packageId = "moq-net";
+            features = [ "_loopback" ];
           }
           {
             name = "moq-stats";
@@ -20950,6 +21032,12 @@ rec {
           {
             name = "pem";
             packageId = "pem";
+          }
+          {
+            name = "proptest";
+            packageId = "proptest";
+            usesDefaultFeatures = false;
+            features = [ "std" ];
           }
           {
             name = "rcgen";
@@ -21344,6 +21432,15 @@ rec {
             ];
           }
           {
+            name = "kuic-sock";
+            packageId = "kuic-sock";
+          }
+          {
+            name = "libc";
+            packageId = "libc";
+            target = { target, features }: ("linux" == target."os" or null);
+          }
+          {
             name = "rand";
             packageId = "rand 0.10.5";
           }
@@ -21453,6 +21550,12 @@ rec {
             features = [ "async" ];
           }
           {
+            name = "moq-tokio";
+            packageId = "moq-tokio";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+          {
             name = "rand";
             packageId = "rand 0.10.5";
           }
@@ -21494,7 +21597,16 @@ rec {
           {
             name = "moq-srt";
             packageId = "moq-srt";
-            features = [ "_sim" ];
+            features = [
+              "_sim"
+              "demux"
+            ];
+          }
+          {
+            name = "moq-tokio";
+            packageId = "moq-tokio";
+            usesDefaultFeatures = false;
+            features = [ "test-support" ];
           }
           {
             name = "swole";
@@ -21509,6 +21621,10 @@ rec {
             packageId = "tracing-test";
           }
           {
+            name = "url";
+            packageId = "url";
+          }
+          {
             name = "workspace-hack";
             packageId = "workspace-hack";
           }
@@ -21520,10 +21636,12 @@ rec {
             "kuic/sim"
             "kio/sim"
           ];
+          "demux" = [ "dep:moq-tokio" ];
         };
         resolvedDefaultFeatures = [
           "_fuzz"
           "_sim"
+          "demux"
         ];
       };
       "moq-stats" = rec {
@@ -21687,6 +21805,12 @@ rec {
             ];
           }
           {
+            name = "kixel-net";
+            packageId = "kixel-net";
+            usesDefaultFeatures = false;
+            features = [ "async" ];
+          }
+          {
             name = "kongest";
             packageId = "kongest";
           }
@@ -21722,7 +21846,11 @@ rec {
           {
             name = "moq-net";
             packageId = "moq-net";
-            features = [ "async" ];
+            features = [
+              "_loopback"
+              "_web"
+              "async"
+            ];
           }
           {
             name = "qmux";
@@ -21832,7 +21960,7 @@ rec {
           }
           {
             name = "web-transport-proto";
-            packageId = "web-transport-proto 0.7.0";
+            packageId = "web-transport-proto 0.7.1";
           }
         ];
         devDependencies = [
@@ -21869,6 +21997,16 @@ rec {
             packageId = "kuic";
             usesDefaultFeatures = false;
             features = [ "_fuzz" ];
+          }
+          {
+            name = "log";
+            packageId = "log";
+          }
+          {
+            name = "moq-net";
+            packageId = "moq-net";
+            usesDefaultFeatures = false;
+            features = [ "_model" ];
           }
           {
             name = "moq-shaper";
@@ -21973,6 +22111,7 @@ rec {
         };
         resolvedDefaultFeatures = [
           "_manual"
+          "_plugin"
           "_relay"
           "default"
           "env-filter"
@@ -22099,6 +22238,10 @@ rec {
             ];
           }
           {
+            name = "tracing-test";
+            packageId = "tracing-test";
+          }
+          {
             name = "url";
             packageId = "url";
           }
@@ -22117,6 +22260,7 @@ rec {
             "v4l2"
             "vaapi"
           ];
+          "kodecs-h264-encode" = [ "moq-video/kodecs-h264-encode" ];
           "nvidia" = [ "moq-video/nvidia" ];
           "openh264" = [ "moq-video/openh264" ];
           "v4l2" = [ "moq-video/v4l2" ];
@@ -22124,6 +22268,7 @@ rec {
         };
         resolvedDefaultFeatures = [
           "default"
+          "kodecs-h264-encode"
           "nvidia"
           "openh264"
           "v4l2"
@@ -22153,11 +22298,6 @@ rec {
           {
             name = "bytes";
             packageId = "bytes";
-            target = { target, features }: ("linux" == target."os" or null);
-          }
-          {
-            name = "futures";
-            packageId = "futures";
             target = { target, features }: ("linux" == target."os" or null);
           }
           {
@@ -22216,7 +22356,10 @@ rec {
             name = "moq-net";
             packageId = "moq-net";
             target = { target, features }: ("linux" == target."os" or null);
-            features = [ "async" ];
+            features = [
+              "_web"
+              "async"
+            ];
           }
           {
             name = "rustc-hash";
@@ -22258,7 +22401,7 @@ rec {
           }
           {
             name = "web-transport-proto";
-            packageId = "web-transport-proto 0.7.0";
+            packageId = "web-transport-proto 0.7.1";
             target = { target, features }: ("linux" == target."os" or null);
           }
         ];
@@ -22270,6 +22413,11 @@ rec {
           {
             name = "bytes";
             packageId = "bytes";
+          }
+          {
+            name = "futures";
+            packageId = "futures";
+            target = { target, features }: ("linux" == target."os" or null);
           }
           {
             name = "io-uring";
@@ -22516,11 +22664,9 @@ rec {
           }
           {
             name = "kodecs-h264";
-            packageId = "kodecs-h264";
-            features = [
-              "decode"
-              "encode"
-            ];
+            packageId = "kodecs-h264 0.6.0";
+            usesDefaultFeatures = false;
+            features = [ "decode" ];
           }
           {
             name = "kodecs-h265";
@@ -22828,6 +22974,11 @@ rec {
             packageId = "libc";
           }
           {
+            name = "moq-net";
+            packageId = "moq-net";
+            features = [ "_fuzz" ];
+          }
+          {
             name = "pollster";
             packageId = "pollster";
           }
@@ -22885,6 +23036,7 @@ rec {
             "v4l2"
             "vaapi"
           ];
+          "kodecs-h264-encode" = [ "kodecs-h264/encode" ];
           "mediacodec" = [ "dep:ndk" ];
           "nvidia" = [
             "dep:ash"
@@ -22925,6 +23077,7 @@ rec {
         resolvedDefaultFeatures = [
           "capture"
           "default"
+          "kodecs-h264-encode"
           "mediacodec"
           "nvidia"
           "openh264"
@@ -23065,12 +23218,12 @@ rec {
           "vpx" = [ "moq-video/vpx" ];
         };
         resolvedDefaultFeatures = [
+          "_test"
           "default"
           "mediacodec"
           "nvidia"
           "openh264"
           "speaker"
-          "test-support"
           "v4l2"
           "vaapi"
           "vpx"
@@ -40288,6 +40441,23 @@ rec {
           "variable-fonts"
         ];
       };
+      "oxideav-aac" = rec {
+        crateName = "oxideav-aac";
+        version = "0.2.0";
+        edition = "2024";
+        sha256 = "0p8pq0bd2s3ksi3365p7h7v9i9mabwph6nnza34d5wrq602xmapi";
+        libName = "oxideav_aac";
+        authors = [
+          "Mark Karpeles"
+        ];
+        dependencies = [
+          {
+            name = "oxideav-core";
+            packageId = "oxideav-core";
+          }
+        ];
+
+      };
       "oxideav-ac3" = rec {
         crateName = "oxideav-ac3";
         version = "0.0.13";
@@ -49818,8 +49988,8 @@ rec {
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/kixel-ai/swole";
-          rev = "dc67ef933194382d70d72ed3d4ba84b798dde203";
-          sha256 = "0175rn9yn2ira0w6ml5dfpgs21xx0jjf9yjx30940jlqx2g4x29q";
+          rev = "0cc50d407c662049f350a50a5abe9fd65b2dbdea";
+          sha256 = "03qinlkb328vz30qp6gr9c78qwswb0vfj0v5fg56x08kkz4spgm1";
         };
         dependencies = [
           {
@@ -49840,8 +50010,8 @@ rec {
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/kixel-ai/swole";
-          rev = "dc67ef933194382d70d72ed3d4ba84b798dde203";
-          sha256 = "0175rn9yn2ira0w6ml5dfpgs21xx0jjf9yjx30940jlqx2g4x29q";
+          rev = "0cc50d407c662049f350a50a5abe9fd65b2dbdea";
+          sha256 = "03qinlkb328vz30qp6gr9c78qwswb0vfj0v5fg56x08kkz4spgm1";
         };
         procMacro = true;
         libName = "swole_macros";
@@ -51351,9 +51521,9 @@ rec {
       };
       "tokio" = rec {
         crateName = "tokio";
-        version = "1.54.2";
+        version = "1.55.0";
         edition = "2021";
-        sha256 = "04kksrh2zimyd0177vb379h8v26aqd35y5jiv62mvhl69qyjsw7p";
+        sha256 = "07mgw9ywb5z2gpp2gw969lka32j58cvp6jmws5yygnvvis2imcpc";
         authors = [
           "Tokio Contributors <team@tokio.rs>"
         ];
@@ -51401,11 +51571,6 @@ rec {
             ];
           }
           {
-            name = "parking_lot";
-            packageId = "parking_lot 0.12.5";
-            optional = true;
-          }
-          {
             name = "pin-project-lite";
             packageId = "pin-project-lite";
           }
@@ -51434,8 +51599,8 @@ rec {
             optional = true;
           }
           {
-            name = "windows-sys";
-            packageId = "windows-sys 0.61.2";
+            name = "windows-link";
+            packageId = "windows-link 0.101.0";
             optional = true;
             target = { target, features }: (target."windows" or false);
           }
@@ -51451,15 +51616,6 @@ rec {
             packageId = "socket2 0.6.7";
             target = { target, features }: (!(builtins.elem "wasm" target."family"));
           }
-          {
-            name = "windows-sys";
-            packageId = "windows-sys 0.61.2";
-            target = { target, features }: (target."windows" or false);
-            features = [
-              "Win32_Foundation"
-              "Win32_Security_Authorization"
-            ];
-          }
         ];
         features = {
           "bytes" = [ "dep:bytes" ];
@@ -51469,7 +51625,6 @@ rec {
             "io-std"
             "macros"
             "net"
-            "parking_lot"
             "process"
             "rt"
             "rt-multi-thread"
@@ -51494,11 +51649,7 @@ rec {
             "mio/os-ext"
             "mio/net"
             "socket2"
-            "windows-sys/Win32_Foundation"
-            "windows-sys/Win32_Security"
-            "windows-sys/Win32_Storage_FileSystem"
-            "windows-sys/Win32_System_Pipes"
-            "windows-sys/Win32_System_SystemServices"
+            "dep:windows-link"
           ];
           "parking_lot" = [ "dep:parking_lot" ];
           "process" = [
@@ -51508,9 +51659,7 @@ rec {
             "mio/os-ext"
             "mio/net"
             "signal-hook-registry"
-            "windows-sys/Win32_Foundation"
-            "windows-sys/Win32_System_Threading"
-            "windows-sys/Win32_System_WindowsProgramming"
+            "dep:windows-link"
           ];
           "rt-multi-thread" = [ "rt" ];
           "signal" = [
@@ -51519,8 +51668,7 @@ rec {
             "mio/net"
             "mio/os-ext"
             "signal-hook-registry"
-            "windows-sys/Win32_Foundation"
-            "windows-sys/Win32_System_Console"
+            "dep:windows-link"
           ];
           "signal-hook-registry" = [ "dep:signal-hook-registry" ];
           "socket2" = [ "dep:socket2" ];
@@ -51532,7 +51680,6 @@ rec {
           ];
           "tokio-macros" = [ "dep:tokio-macros" ];
           "tracing" = [ "dep:tracing" ];
-          "windows-sys" = [ "dep:windows-sys" ];
         };
         resolvedDefaultFeatures = [
           "bytes"
@@ -51545,7 +51692,6 @@ rec {
           "macros"
           "mio"
           "net"
-          "parking_lot"
           "process"
           "rt"
           "rt-multi-thread"
@@ -51556,7 +51702,6 @@ rec {
           "test-util"
           "time"
           "tokio-macros"
-          "windows-sys"
         ];
       };
       "tokio-macros" = rec {
@@ -56985,11 +57130,11 @@ rec {
         ];
 
       };
-      "web-transport-proto 0.7.0" = rec {
+      "web-transport-proto 0.7.1" = rec {
         crateName = "web-transport-proto";
-        version = "0.7.0";
+        version = "0.7.1";
         edition = "2021";
-        sha256 = "1i8plybxlmbpmkgq50mw48kh06hn5mzhnwchqz7g52mpib0i8gsd";
+        sha256 = "1w4i9i4v7jndsm175bszr1wn8vmmyn5rvj7p5f9q7adwddcv3y18";
         libName = "web_transport_proto";
         authors = [
           "Luke Curley"
@@ -61396,7 +61541,6 @@ rec {
           "Win32_System_Memory"
           "Win32_System_Pipes"
           "Win32_System_SystemInformation"
-          "Win32_System_SystemServices"
           "Win32_System_Threading"
           "Win32_System_WindowsProgramming"
           "default"
@@ -63071,6 +63215,12 @@ rec {
             features = [ "serde" ];
           }
           {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264 0.6.0";
+            usesDefaultFeatures = false;
+            features = [ "encode" ];
+          }
+          {
             name = "libc";
             packageId = "libc";
             target = { target, features }: (target.name == "aarch64-apple-darwin");
@@ -63137,24 +63287,6 @@ rec {
             packageId = "memchr";
           }
           {
-            name = "miniz_oxide";
-            packageId = "miniz_oxide 0.8.9";
-            target = { target, features }: (target.name == "aarch64-apple-darwin");
-            features = [ "simd" ];
-          }
-          {
-            name = "miniz_oxide";
-            packageId = "miniz_oxide 0.8.9";
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-            features = [ "simd" ];
-          }
-          {
-            name = "miniz_oxide";
-            packageId = "miniz_oxide 0.8.9";
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-            features = [ "simd" ];
-          }
-          {
             name = "mio";
             packageId = "mio";
             features = [
@@ -63208,10 +63340,6 @@ rec {
             name = "nom";
             packageId = "nom 8.0.0";
             rename = "nom-181b0d20215bb231";
-          }
-          {
-            name = "num-bigint";
-            packageId = "num-bigint";
           }
           {
             name = "num-complex";
@@ -63791,46 +63919,6 @@ rec {
             ];
           }
           {
-            name = "tower-http";
-            packageId = "tower-http 0.6.11";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "aarch64-apple-darwin");
-            features = [
-              "decompression-gzip"
-              "follow-redirect"
-            ];
-          }
-          {
-            name = "tower-http";
-            packageId = "tower-http 0.6.11";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-            features = [
-              "decompression-gzip"
-              "follow-redirect"
-            ];
-          }
-          {
-            name = "tower-http";
-            packageId = "tower-http 0.6.11";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
-            features = [
-              "decompression-gzip"
-              "follow-redirect"
-            ];
-          }
-          {
-            name = "tower-http";
-            packageId = "tower-http 0.6.11";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-            features = [
-              "decompression-gzip"
-              "follow-redirect"
-            ];
-          }
-          {
             name = "tracing";
             packageId = "tracing";
           }
@@ -64074,7 +64162,6 @@ rec {
               "Win32_System_Memory"
               "Win32_System_Pipes"
               "Win32_System_SystemInformation"
-              "Win32_System_SystemServices"
               "Win32_System_Threading"
               "Win32_System_WindowsProgramming"
             ];
@@ -64632,6 +64719,12 @@ rec {
             features = [ "serde" ];
           }
           {
+            name = "kodecs-h264";
+            packageId = "kodecs-h264 0.6.0";
+            usesDefaultFeatures = false;
+            features = [ "encode" ];
+          }
+          {
             name = "libc";
             packageId = "libc";
             target = { target, features }: (target.name == "aarch64-apple-darwin");
@@ -64698,24 +64791,6 @@ rec {
             packageId = "memchr";
           }
           {
-            name = "miniz_oxide";
-            packageId = "miniz_oxide 0.8.9";
-            target = { target, features }: (target.name == "aarch64-apple-darwin");
-            features = [ "simd" ];
-          }
-          {
-            name = "miniz_oxide";
-            packageId = "miniz_oxide 0.8.9";
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-            features = [ "simd" ];
-          }
-          {
-            name = "miniz_oxide";
-            packageId = "miniz_oxide 0.8.9";
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-            features = [ "simd" ];
-          }
-          {
             name = "mio";
             packageId = "mio";
             features = [
@@ -64769,10 +64844,6 @@ rec {
             name = "nom";
             packageId = "nom 8.0.0";
             rename = "nom-181b0d20215bb231";
-          }
-          {
-            name = "num-bigint";
-            packageId = "num-bigint";
           }
           {
             name = "num-complex";
@@ -65350,46 +65421,6 @@ rec {
             ];
           }
           {
-            name = "tower-http";
-            packageId = "tower-http 0.6.11";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "aarch64-apple-darwin");
-            features = [
-              "decompression-gzip"
-              "follow-redirect"
-            ];
-          }
-          {
-            name = "tower-http";
-            packageId = "tower-http 0.6.11";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-            features = [
-              "decompression-gzip"
-              "follow-redirect"
-            ];
-          }
-          {
-            name = "tower-http";
-            packageId = "tower-http 0.6.11";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
-            features = [
-              "decompression-gzip"
-              "follow-redirect"
-            ];
-          }
-          {
-            name = "tower-http";
-            packageId = "tower-http 0.6.11";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-            features = [
-              "decompression-gzip"
-              "follow-redirect"
-            ];
-          }
-          {
             name = "tracing";
             packageId = "tracing";
           }
@@ -65633,7 +65664,6 @@ rec {
               "Win32_System_Memory"
               "Win32_System_Pipes"
               "Win32_System_SystemInformation"
-              "Win32_System_SystemServices"
               "Win32_System_Threading"
               "Win32_System_WindowsProgramming"
             ];

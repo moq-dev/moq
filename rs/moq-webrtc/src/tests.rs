@@ -1,6 +1,9 @@
 mod clean_end;
+mod connected;
 mod ffmpeg;
+mod references;
 mod shared_port;
+mod sync;
 mod wire;
 use std::time::Duration;
 

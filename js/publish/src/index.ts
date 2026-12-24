@@ -27,7 +27,6 @@ export {
 	type OnDemand,
 } from "./broadcast.ts";
 export type { CatalogProducer } from "./catalog.ts";
-export { EchoBandwidth } from "./echo-bandwidth.ts";
 /** The page's media clock, which every timestamp this package publishes is stamped on. */
 export * as MediaClock from "./media-clock.ts";
 /** The local canvas preview. */

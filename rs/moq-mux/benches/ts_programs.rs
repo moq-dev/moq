@@ -287,7 +287,8 @@ impl fmt::Display for Case {
 fn cases() -> Vec<Case> {
 	let mut cases = Vec::new();
 	for programs in [1u16, 4, 16] {
-		for idle in [0u16, 1000] {
+		// Beside 16 described programs, 237 make the 253 a PAT may list.
+		for idle in [0u16, 237] {
 			for mbps in [1u64, 4] {
 				let extra = Extra {
 					idle,

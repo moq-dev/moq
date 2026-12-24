@@ -21,6 +21,7 @@ import type * as Identity from "../identity.ts";
 import { arrival, bestOfTier, coveringPrefixes, type Filed, hiddenBelow, overlapping } from "../internal.ts";
 import * as Path from "../path.ts";
 import { type Filing, Front, Ranking } from "../ranking.ts";
+import type { Count } from "../util/count.ts";
 import { SlotMap, type Slots } from "../util/limits.ts";
 import {
 	type Add,
@@ -57,10 +58,14 @@ export interface Session {
 	cost(): Promise<Cost>;
 	/** This link's rank, which every claim through it carries at most. */
 	priority: number;
-	/** Whether the session's claims rank last: the peer sent a GOAWAY or went stale. */
+	/** Whether the session's claims rank last: either side sent a GOAWAY, or the peer went stale. */
 	draining: Getter<boolean>;
 	/** Our grant: the peer answers a prefix wider than what it lets us subscribe to region by region. */
 	grant?: Getter<Grant | undefined>;
+	/** Whether the peer answered every token we presented, each of which may widen the grant. */
+	answered?: Getter<boolean>;
+	/** What the session has yet to hear, which those tokens join until the grant they earn is read. */
+	announcing?: Count;
 	/** Send one message on this session's Announce Stream. */
 	send(msg: AnnounceBroadcast): Promise<void>;
 }
@@ -172,6 +177,21 @@ export class Routed {
 		this.#stopDrain = session.draining.subscribe(() => this.#drain());
 		this.#grant.read(session.grant, "subscribe");
 		this.#stopGrant = changes(session.grant)?.subscribe(() => this.#ask(false));
+		this.#await();
+	}
+
+	// Count the tokens unanswered now as one until the peer answers them all. The grant is read
+	// before that count goes, so what the last answer shows a reader is already counted in its place.
+	#await(): void {
+		const { answered, announcing } = this.#session;
+		if (!answered || answered.peek()) return;
+		const heard = announcing?.hold();
+		const stop = answered.subscribe((all) => {
+			if (!all) return;
+			stop();
+			this.#ask(false);
+			heard?.();
+		});
 	}
 
 	// A subscriber can attach a reader or a queued announce can change a claim before the

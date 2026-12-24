@@ -66,7 +66,7 @@ pub(crate) enum Item<T> {
 	End(Option<u64>),
 	/// The source track ended cleanly; no more items follow.
 	Finished,
-	/// The current group will never end: its source read failed, it failed to
+	/// The current group will never end: its source read failed, some of it failed to
 	/// decode, or this listener fell behind and the queue rolled over. Abandon it and pick up at
 	/// the next [`Item::Group`].
 	Lost,
@@ -93,8 +93,13 @@ pub(crate) trait Source: Clone + Send + Sync + 'static {
 		end: Option<moq_net::Timestamp>,
 		sender: &broadcast::Sender<Item<Self::Frame>>,
 	) -> impl Future<Output = Result<(), Error>> + Send;
-	/// Discard the tail of a group the source abandoned before its end.
+	/// Reset after a group that ended before its boundary, discarding what the decoder still
+	/// holds of it. An error means the decoder cannot be reused.
 	fn lost(decoder: &mut Self::Decoder) -> impl Future<Output = Result<(), Error>> + Send;
+	/// Pictures the decoder dropped without failing, counted from open.
+	fn dropped(_decoder: &Self::Decoder) -> u64 {
+		0
+	}
 	fn finish(_decoder: &mut Self::Decoder, _sender: &broadcast::Sender<Item<Self::Frame>>) -> Result<(), Error> {
 		Ok(())
 	}
@@ -183,6 +188,10 @@ impl Source for VideoConfig {
 		while decoder.sink.receive()?.is_some() {}
 		decoder.cached = 0;
 		Ok(())
+	}
+
+	fn dropped(decoder: &Self::Decoder) -> u64 {
+		decoder.sink.lost()
 	}
 }
 
@@ -386,7 +395,7 @@ impl Groups {
 /// Subscribe to the source and decode group for group into the channel.
 async fn decode<S: Source>(inner: &Inner<S>, sender: &broadcast::Sender<Item<S::Frame>>) -> Result<(), Error> {
 	let container = inner.config.wire()?;
-	let mut decoder = Some(inner.config.open(&inner.decoder).await?);
+	let mut session = Session::Open(inner.config.open(&inner.decoder).await?);
 
 	// Starts at the live edge, and keeps a superseded group for [`SUPERSEDED`]:
 	// every rung mirrors each source group as a whole, so a tail dropped because the
@@ -434,9 +443,10 @@ async fn decode<S: Source>(inner: &Inner<S>, sender: &broadcast::Sender<Item<S::
 				_ => local,
 			}
 		});
-		let sink = match &mut decoder {
-			Some(sink) => sink,
-			None => decoder.insert(inner.config.open(&inner.decoder).await?),
+		let (mut decoder, suspect) = match std::mem::replace(&mut session, Session::Closed) {
+			Session::Closed => (inner.config.open(&inner.decoder).await?, false),
+			Session::Open(decoder) => (decoder, false),
+			Session::Suspect(decoder) => (decoder, true),
 		};
 
 		// Sends only fail with zero receivers, which is fine: teardown aborts
@@ -446,23 +456,45 @@ async fn decode<S: Source>(inner: &Inner<S>, sender: &broadcast::Sender<Item<S::
 
 		// A lost group is never finished short, and every rung hears of it now
 		// rather than at a next group that may never come.
-		let item = match decode_group::<S>(&container, sink, &mut group, edge, &mut skips, &subscriber, sender).await {
-			Ok(true) => Item::End(group.end()),
-			Ok(false) => Item::Lost,
-			// A corrupt packet costs its own group, not every rung's track: each group decodes
-			// from its own keyframe, so the next one starts clean on a fresh decoder. Closed
-			// before that one opens, so a reset never needs a second hardware session.
-			Err(err) => {
-				tracing::warn!(%err, group = group.start, "could not decode a source group");
-				decoder = None;
-				Item::Lost
-			}
+		let outcome = decode_group::<S>(
+			&container,
+			&mut decoder,
+			&mut group,
+			edge,
+			&mut skips,
+			&subscriber,
+			sender,
+		)
+		.await;
+		let item = match outcome {
+			Decoded::Whole => Item::End(group.end()),
+			Decoded::Unfed | Decoded::Cut | Decoded::Failed => Item::Lost,
+		};
+		// A corrupt packet costs its own group, not a new hardware session: each video group
+		// decodes from its own keyframe, so the next one starts clean on the reset decoder. A
+		// decoder let go here closes before the next one opens, so replacing it never needs a
+		// second hardware session.
+		session = match outcome {
+			Decoded::Whole => Session::Open(decoder),
+			// The decoder never saw it, so holds nothing to discard.
+			Decoded::Unfed if suspect => Session::Suspect(decoder),
+			Decoded::Unfed => Session::Open(decoder),
+			// Its reset did not help, such as when the driver lost the session.
+			Decoded::Failed if suspect => Session::Closed,
+			Decoded::Cut | Decoded::Failed => match S::lost(&mut decoder).await {
+				Ok(()) if suspect || matches!(outcome, Decoded::Failed) => Session::Suspect(decoder),
+				Ok(()) => Session::Open(decoder),
+				Err(err) => {
+					tracing::warn!(%err, "could not reset the decoder; reopening it");
+					Session::Closed
+				}
+			},
 		};
 		skips.ended(group.start, &item);
 		let _ = sender.send(item);
 	}
 	skips.recheck(&subscriber, sender);
-	if let Some(decoder) = &mut decoder {
+	if let Session::Open(decoder) | Session::Suspect(decoder) = &mut session {
 		S::finish(decoder, sender)?;
 	}
 	Ok(())
@@ -518,10 +550,30 @@ impl Skips {
 	}
 }
 
-/// Decode one source group into the channel. Returns whether
-/// the group arrived whole; a read that failed loses it, leaving the decoder empty for the next.
-///
-/// An error is the decoder's or the container's, after which the decoder may hold anything.
+/// The decoder between source groups.
+enum Session<D> {
+	/// None: the last one could not be reset, so the next group opens another.
+	Closed,
+	Open(D),
+	/// Reset after failing a group, and yet to decode one whole since. Failing another means
+	/// the reset did not help.
+	Suspect(D),
+}
+
+/// How a source group left the decoder.
+enum Decoded {
+	/// It arrived and decoded whole.
+	Whole,
+	/// It was lost before the decoder took any of it.
+	Unfed,
+	/// It was lost part way, or the decoder dropped some of it without failing, so the decoder may
+	/// hold some of it.
+	Cut,
+	/// The decoder failed on it, and may hold anything.
+	Failed,
+}
+
+/// Decode one source group into the channel.
 async fn decode_group<S: Source>(
 	container: &moq_mux::catalog::hang::Wire,
 	decoder: &mut S::Decoder,
@@ -530,40 +582,66 @@ async fn decode_group<S: Source>(
 	skips: &mut Skips,
 	subscriber: &Groups,
 	sender: &broadcast::Sender<Item<S::Frame>>,
-) -> Result<bool, Error> {
+) -> Decoded {
+	let dropped = S::dropped(decoder);
 	let mut first = true;
-	let complete = loop {
+	loop {
+		let lost = if first { Decoded::Unfed } else { Decoded::Cut };
 		let catching_up = Position::new(group.start, group.index()) <= edge;
 		let read = group.read_frame().await;
 		skips.recheck(subscriber, sender);
 		let wire = match read {
 			Ok(Some(wire)) => wire,
-			Ok(None) => break true,
+			Ok(None) => break,
 			// A failed group read loses that group alone, such as one its
 			// publisher gave up; a failed track ends `recv_group` instead.
 			Err(err) => {
 				tracing::debug!(%err, group = group.start, "lost a source group");
-				break false;
+				return lost;
 			}
 		};
-		for mut frame in container.decode(wire)? {
+		let frames = match container.decode(wire) {
+			Ok(frames) => frames,
+			Err(err) => {
+				tracing::warn!(%err, group = group.start, "could not parse a source group");
+				return lost;
+			}
+		};
+		for mut frame in frames {
 			// Legacy has no keyframe bit. The first picture of a group is always a keyframe.
 			frame.keyframe |= first;
 			first = false;
-			S::decode(decoder, frame, catching_up, sender).await?;
+			if let Err(err) = S::decode(decoder, frame, catching_up, sender).await {
+				tracing::warn!(%err, group = group.start, "could not decode a source group");
+				return Decoded::Failed;
+			}
 		}
-	};
-	if complete {
-		let end = group
-			.end()
-			.zip(group.timescale())
-			.map(|(end, scale)| moq_net::Timestamp::new(end, scale))
-			.transpose()?;
-		S::boundary(decoder, end, sender).await?;
-	} else {
-		S::lost(decoder).await?;
 	}
-	Ok(complete)
+
+	let end = group
+		.end()
+		.zip(group.timescale())
+		.map(|(end, scale)| moq_net::Timestamp::new(end, scale))
+		.transpose();
+	let boundary = match end {
+		Ok(end) => S::boundary(decoder, end, sender).await,
+		Err(err) => Err(err.into()),
+	};
+	if let Err(err) = boundary {
+		tracing::warn!(%err, group = group.start, "could not finish decoding a source group");
+		return Decoded::Failed;
+	}
+	// Asked after the boundary, which a decoder may only report the last pictures at.
+	let dropped = S::dropped(decoder) - dropped;
+	if dropped > 0 {
+		tracing::warn!(
+			dropped,
+			group = group.start,
+			"the decoder dropped pictures of a source group"
+		);
+		return Decoded::Cut;
+	}
+	Decoded::Whole
 }
 
 #[cfg(test)]

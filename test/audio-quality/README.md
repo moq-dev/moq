@@ -243,7 +243,8 @@ Headless Chromium has no Bluetooth sink, so the `bluetooth` row simulates one (`
 while unmuted, the context reports 250 ms more `outputLatency`, and `getOutputTimestamp` places
 what sounds now 250 ms earlier to match, as an A2DP sink waking on unmute does. The driver fails
 the row unless its samples saw the latency rise and fall. The native player opens a null sink
-whose latency is its own, so it has no such row; real devices are `safari-bt-native-av`'s.
+whose latency is its own, so it has no such row. The transitions are unit tested in both players (`js/watch/src/playback.test.ts`,
+`rs/moq-audio/src/playout/tests.rs`).
 
 The `ptt` row (`ptt.ts --clip`) is the push-to-talk lane's page with the speech clip as Chromium's
 fake microphone: the publisher's voice gate and each release declare silence, so both players play
@@ -262,36 +263,6 @@ the click detector's clicks and buzz, its time under -60 dBFS, the gain applied,
 matched the reference, and the player's own underruns, skips, and trimmed audio. The clean clip is
 the detector's control: a click found in it fails the run. A listening run keeps its directory
 even when it passes, and prints the page's path.
-
-### Perceptual scores
-
-`--listen` builds Google's ViSQOL v3 CLI with Nix on demand. Both players' looped
-speech and music rows use the full-band audio model. The listening decoder converts
-the recording to 48 kHz first, including 44.1 kHz output. Push-to-talk has a
-different, intentionally gated reference and stays a listening trial.
-
-The Nix package runs the upstream full-band conformance suite. With Google's
-SVR model and search radius 60, `visqol-rs` 0.4.1 in 32-band full-band mode
-scored the 24 kbps AAC contrabassoon sample 4.093 against Google's 2.347.
-The reference CLI avoids that discrepancy. A segment scoring error leaves
-that segment out of coverage and reports a tool failure after writing the
-listening page and other results.
-
-Open the blinded page before reading `grade.md`. The report gives duration-weighted
-MOS-LQO and coverage. `listen/visqol.json` preserves each segment's score, start,
-duration, reference offset and correlation. The scorer excludes observation intervals
-where skips or trimmed time changed, finds the clip offset again after each jump,
-and lets ViSQOL realign patches through time stretch. The browser tap records the
-render frame where capture began. For PulseAudio the monitor starts before playback,
-so the last device pull estimates the offset from the end of the recording.
-Exclude an extra sampling interval plus device latency on both sides of a native jump.
-
-Coverage divides scored duration by export duration plus skipped media. Intervals
-too short for ViSQOL's first patch (960 ms) stay unscored. Missing scores read
-`n/a`. Keep the tone skip and trim budgets for time lost and use the listening
-trials for natural pauses. An optional `mosFloors` object in `budgets.json` maps
-listening row names to inclusive lower bounds. No floors are set. Even under
-`--enforce`, these comparisons only inform listening calibration.
 
 ## Clicks
 
@@ -630,7 +601,7 @@ the profiles now include the fork's batch, step, and order-preserving jitter tre
 
 ## Not covered
 
-Safari and Firefox, native playback on macOS and Windows, native video, and perceptual scoring: the
+Safari and Firefox, native playback on macOS and Windows devices, and perceptual scoring: the
 grade is glitches and latency, not an opinion about how it sounds or looks; `--listen` leaves the
 opinion to a person. A real microphone is covered
 only by the hand-recorded `relay-mic` trace, not by any live row; `--listen`'s `ptt` row uses a

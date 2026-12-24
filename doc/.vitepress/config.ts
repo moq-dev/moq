@@ -196,13 +196,60 @@ export default defineConfig({
 						{ text: "Quick start", link: "/setup/" },
 						{ text: "Examples", link: "/setup/examples" },
 						{ text: "Install", link: "/setup/install" },
-						{ text: "Development", link: "/setup/dev" },
-						{ text: "Repository map", link: "/setup/repository" },
-						{ text: "Troubleshooting", link: "/setup/troubleshooting" },
+						{ text: "Hosting & proxies", link: "/setup/hosting" },
 						{ text: "Production", link: "/setup/prod" },
 						{ text: "Redundant ingest", link: "/setup/redundancy" },
 						{ text: "Upgrade", link: "/setup/upgrade" },
+						{ text: "Troubleshooting", link: "/setup/troubleshooting" },
 						{ text: "Coding agents", link: "/setup/agent" },
+					],
+				},
+				{
+					text: "Guides",
+					items: [
+						{ text: "Authentication", link: "/guide/auth" },
+						{ text: "Media & latency", link: "/guide/media" },
+					],
+				},
+				{
+					text: "Contributing",
+					collapsed: true,
+					items: [
+						{ text: "Development", link: "/setup/dev" },
+						{ text: "Repository map", link: "/setup/repository" },
+					],
+				},
+			],
+
+			"/guide/": [
+				{
+					text: "Guides",
+					items: [
+						{ text: "Authentication", link: "/guide/auth" },
+						{ text: "Media & latency", link: "/guide/media" },
+					],
+				},
+				{
+					text: "Setup",
+					link: "/setup/",
+					items: [
+						{ text: "Quick start", link: "/setup/" },
+						{ text: "Examples", link: "/setup/examples" },
+						{ text: "Install", link: "/setup/install" },
+						{ text: "Hosting & proxies", link: "/setup/hosting" },
+						{ text: "Production", link: "/setup/prod" },
+						{ text: "Redundant ingest", link: "/setup/redundancy" },
+						{ text: "Upgrade", link: "/setup/upgrade" },
+						{ text: "Troubleshooting", link: "/setup/troubleshooting" },
+						{ text: "Coding agents", link: "/setup/agent" },
+					],
+				},
+				{
+					text: "Contributing",
+					collapsed: true,
+					items: [
+						{ text: "Development", link: "/setup/dev" },
+						{ text: "Repository map", link: "/setup/repository" },
 					],
 				},
 			],
@@ -215,26 +262,32 @@ export default defineConfig({
 						{ text: "Overview", link: "/concept/" },
 						{ text: "Transport", link: "/concept/transport" },
 						{ text: "moq-lite", link: "/concept/moq-lite" },
-						{ text: "Addressing by time", link: "/concept/time-addressing" },
-						{ text: "Identity and recovery", link: "/concept/identity" },
-						{ text: "Routing and federation", link: "/concept/routing" },
 						{ text: "hang", link: "/concept/hang" },
-						{ text: "Archives", link: "/concept/archives" },
-						{ text: "Audio jitter", link: "/concept/audio-jitter" },
-						{ text: "Compressed tracks", link: "/concept/compression" },
-						{ text: "Stats", link: "/concept/stats" },
-						{ text: "Standards", link: "/concept/standard" },
 						{
 							text: "Use cases",
 							link: "/concept/use-case/",
 							items: [
-								{ text: "MoQ, WebRTC, or LL-HLS?", link: "/concept/use-case/compare" },
-								{ text: "vs HLS/DASH", link: "/concept/use-case/distribution" },
-								{ text: "vs RTMP/SRT", link: "/concept/use-case/contribution" },
-								{ text: "IP camera dashboards", link: "/concept/use-case/cameras" },
-								{ text: "vs WebRTC", link: "/concept/use-case/conferencing" },
+								{ text: "Distribution (vs HLS/DASH)", link: "/concept/use-case/distribution" },
+								{ text: "Conferencing (vs WebRTC)", link: "/concept/use-case/conferencing" },
+								{ text: "Contribution (vs RTMP/SRT)", link: "/concept/use-case/contribution" },
 								{ text: "Interactive live video", link: "/concept/use-case/interactive" },
-								{ text: "For AI", link: "/concept/use-case/ai" },
+								{ text: "IP camera dashboards", link: "/concept/use-case/cameras" },
+								{ text: "Voice and video AI", link: "/concept/use-case/ai" },
+								{ text: "MoQ, WebRTC, or LL-HLS?", link: "/concept/use-case/compare" },
+							],
+						},
+						{
+							text: "Deep dives",
+							collapsed: true,
+							items: [
+								{ text: "Addressing by time", link: "/concept/time-addressing" },
+								{ text: "Identity and recovery", link: "/concept/identity" },
+								{ text: "Routing and federation", link: "/concept/routing" },
+								{ text: "Archives", link: "/concept/archives" },
+								{ text: "Audio jitter", link: "/concept/audio-jitter" },
+								{ text: "Compressed tracks", link: "/concept/compression" },
+								{ text: "Stats", link: "/concept/stats" },
+								{ text: "Standards", link: "/concept/standard" },
 							],
 						},
 					],
@@ -329,6 +382,7 @@ export default defineConfig({
 								{ text: "@moq/signals", link: "/lib/js/signals" },
 								{ text: "@moq/clock", link: "/lib/js/clock" },
 								{ text: "@moq/json", link: "/lib/js/json" },
+								{ text: "Frameworks", link: "/lib/js/frameworks" },
 								{ text: "API reference", link: "/lib/js/api/" },
 							],
 						},
@@ -427,8 +481,8 @@ export default defineConfig({
 		],
 	},
 
-	// Keep instructions and verbatim public assets out of the page tree.
-	srcExclude: ["AGENTS.md", "public/**"],
+	// Keep instructions, contributor specs, and verbatim public assets out of the page tree.
+	srcExclude: ["AGENTS.md", "public/**", "concept/audio-jitter/SPEC.md"],
 
 	// A build writes into its own output so a running dev server keeps its reference.
 	async buildEnd(site) {

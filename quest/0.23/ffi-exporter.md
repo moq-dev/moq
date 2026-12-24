@@ -16,7 +16,7 @@ with no second moq-ffi build for the Python wheels.
 
 ## Plan
 
-Decided 2026-12-01 (maintainer, `/quest-import` of [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)): ✅ Nightly's duplicate moq-ffi compiles wait for this switch, which builds each target once for every binding (rejected: an interim fix now, assembling the Python wheels from the shared build's libraries, building its Linux legs at manylinux_2_28, and generating Dart's bindings from its x86_64 Linux library). The interim would be deleted when the exporter lands, and lowering the Linux glibc floor first reruns the [C and C++ four-host gates](/.github/ffi.md). Measured in Nightly [46499174170](https://github.com/moq-dev/moq/actions/runs/46499174170): `Release Py FFI` runs maturin on the shared build's four desktop targets with the same `openh264` feature, plus an sdist wheel, about 55 runner-minutes (16 on macOS); `Release Dart / Check package` and `Release FFI / Release Dart FFI / Check pub package` each compile a debug x86_64 Linux library for `just dart generate`, about 4 minutes each. Every release candidate pays the same through [moq's release checks](/quest/0.22.0/ci/release-checks.md).
+Decided 2026-12-01 (maintainer, `/quest-import` of [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)): ✅ Nightly's duplicate moq-ffi compiles wait for this switch, which builds each target once for every binding (rejected: an interim fix now, assembling the Python wheels from the shared build's libraries, building its Linux legs at manylinux_2_28, and generating Dart's bindings from its x86_64 Linux library). The interim would be deleted when the exporter lands, and lowering the Linux glibc floor first reruns the [C and C++ four-host gates](/.github/ffi.md). Measured in Nightly [46499174170](https://github.com/moq-dev/moq/actions/runs/46499174170): `Release Py FFI` runs maturin on the shared build's four desktop targets with the same `openh264` feature, plus an sdist wheel, about 55 runner-minutes (16 on macOS); `Release Dart / Check package` and `Release FFI / Release Dart FFI / Check pub package` each compile a debug x86_64 Linux library for `just dart generate`, about 4 minutes each. Every release candidate pays the same through [moq's release checks](/quest/0.24/release-checks.md).
 
 Decided 2026-11-02 (maintainer, /quest-unblock): moq skips rust2's UniFFI fork and switches straight to the
 exporter. rust2 decided on 2026-10-25, from
@@ -95,6 +95,7 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
   `Route::instance()` to `Route::identity()`, which also avoids the old C++
   private `uint64_t instance` clash that forced `MoqRoute.instanceId()`.
 - Verify rust2's C backend accepts `Duration` (used by moq-ffi's audio configs).
+- **Handle lifetime rules moq-ffi adds over Rust's.** The exported facade must keep both rather than expose Rust's drop rules directly: a broadcast stays announced while any publishing handle is alive ([ffi-route-ownership](/quest/0.23/ffi-route-ownership.md)), and in Go a call after or racing `Close` returns `ErrClosed` instead of panicking.
 - **One pin**: rust2 becomes a flake input, its `ffi` package the exporter, and `flake.nix`, the release
   workflows, `rs/moq-ffi/build.sh`, and `sh/` read the generators from it.
   Delete `rs/uniffi-bindgen` and the "five places" comments in `flake.nix`.
@@ -173,7 +174,7 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
     (`dev.moq:moq-ffi` and `dev.moq:moq`) to self-hosted `maven.moq.dev`
     ([moq-dev/moq#9905](https://github.com/moq-dev/moq/pull/9905); moves from
     Backblaze B2 to Cloudflare R2 in
-    [retire-infra-nix](/quest/0.22.0/ci/retire-infra-nix.md)),
+    [retire-infra-nix](/quest/0.24/retire-infra-nix.md)),
     waiting on `github-release` so `android-symbols.zip` is public before the
     stripped AAR publishes (rejected: returning to Maven Central via `rust2`'s
     template, which still exceeds Central's 78 MB monthly quota past one
@@ -214,6 +215,14 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
   [kixel-ai/rust2#364](https://github.com/kixel-ai/rust2/pull/364) mirrors it
   into the maintenance fork. The exporter's Python generator must retain this
   behavior too, rechecking against its design before the switch.
+- Python after `fork` (2026-12-21, from
+  [moq-dev/moq#12940](https://github.com/moq-dev/moq/issues/12940)): in a child
+  forked after the runtime started, every new call raises `RuntimeError`,
+  releasing an inherited handle does nothing, and the exit hook is skipped, so
+  the child exits. A call already awaiting at the fork is not covered. A child
+  forked earlier works normally. `moq_ffi/__init__.py` does this by replacing
+  the generated `_UniffiLib`, asking `moq_ffi_started`; the exporter's Python package must keep the behavior, and
+  `py/moq-ffi/tests/test_fork.py` must pass unchanged but for generated names.
 - Update the quests that name a `kixelated/uniffi-*` fork
   ([Generated C bindings](/quest/0.23/c/README.md)) to point at rust2, then
   archive the three forks.

@@ -224,10 +224,19 @@ impl Setup {
 	}
 }
 
+/// Resume the paused clock only around real I/O.
+async fn socket_step<T>(future: impl IntoFuture<Output = T>) -> T {
+	kio::clock::host_time();
+	tokio::time::resume();
+	let result = kio::clock::timeout(Duration::from_secs(10), future)
+		.await
+		.expect("socket operation stalled");
+	tokio::time::pause();
+	result
+}
+
 #[tokio::test(start_paused = true)]
 async fn quic_frames_survive_a_shaper_rebind() {
-	use crate::fresh_port::socket_step;
-
 	let at = Duration::from_secs(5);
 	let step = moq_shaper::Step {
 		at,

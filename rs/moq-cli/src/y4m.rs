@@ -1,4 +1,4 @@
-//! YUV4MPEG2 (`.y4m`): raw 4:2:0 video that `import capture --video-file` paces into the
+//! YUV4MPEG2 (`.y4m`): raw 4:2:0 video that `import raw --video-file` paces into the
 //! encoder and `play --output-video` writes decoded pictures to.
 //!
 //! Only progressive 8-bit 4:2:0 is supported, the layout the encoders take and the decoders

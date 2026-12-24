@@ -72,7 +72,7 @@ tokio = { workspace = true, features = ["test-util"] }
 tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 
-# The ts_schedule bench pins glibc's heap.
+# The ts_schedule and media_paths benches pin glibc's heap.
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dev-dependencies]
 libc = { workspace = true }
 
@@ -91,6 +91,10 @@ required-features = ["_fuzz"]
 
 [[bench]]
 name = "catalog"
+harness = false
+
+[[bench]]
+name = "catalog_limits"
 harness = false
 
 [[bench]]
@@ -115,6 +119,10 @@ harness = false
 
 [[bench]]
 name = "containers"
+harness = false
+
+[[bench]]
+name = "media_paths"
 harness = false
 
 [[bench]]

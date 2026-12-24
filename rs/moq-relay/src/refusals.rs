@@ -7,14 +7,18 @@ use moq_net::{
 	stats::{Registry, Tier},
 };
 
-/// LAN membership puts the proof in the path itself, even on failed admission.
-pub(crate) fn endpoint(request: &moq_auth::Request) -> moq_net::stats::Endpoint {
-	let path = if crate::cluster::Cluster::is_lan_path(&request.path) {
+/// The dialed path without its credential: LAN membership puts the proof in the path
+/// itself, even on failed admission.
+pub(crate) fn dialed(request: &moq_auth::Request) -> &str {
+	if crate::cluster::Cluster::is_lan_path(&request.path) {
 		"/.cluster"
 	} else {
 		&request.path
-	};
-	moq_net::stats::Endpoint::new(path, request.transport.as_str())
+	}
+}
+
+pub(crate) fn endpoint(request: &moq_auth::Request) -> moq_net::stats::Endpoint {
+	moq_net::stats::Endpoint::new(dialed(request), request.transport.as_str())
 }
 
 impl From<&auth::Error> for RefusalKind {

@@ -167,7 +167,7 @@ impl Vaapi {
 		Ok(Box::new(Self {
 			decoder,
 			export,
-			submitted: Submitted::default(),
+			submitted: Submitted::new(stream.codec),
 			ready: VecDeque::new(),
 		}))
 	}
@@ -180,7 +180,7 @@ impl Vaapi {
 		}
 
 		let exported = match self.decoder.decode_exported(access_unit, key) {
-			Ok(exported) => share(exported),
+			Ok(exported) => exported,
 			Err(DecodeExportedError::Decode(err)) => {
 				return Some(Err(Error::codec(anyhow::Error::from(err).context("VAAPI decode"))));
 			}
@@ -200,7 +200,7 @@ impl Vaapi {
 		}
 
 		let exported = match self.decoder.flush_exported() {
-			Ok(exported) => share(exported),
+			Ok(exported) => exported,
 			Err(err) => return self.refused(err).err().map(Err),
 		};
 		Some(self.exported(exported))
@@ -222,57 +222,58 @@ impl Vaapi {
 		Ok(())
 	}
 
-	/// Queues the pictures a shared decode produced, and decides what a failure
-	/// to wrap them as DMA-BUFs means.
+	/// Queues the pictures a shared decode produced, wrapped as DMA-BUFs.
 	///
-	/// The driver exported them, but in a layout the renderer cannot import, and
-	/// native output permits CPU pictures, so until one picture has come back
-	/// that way a failure is read as this driver answering the question. Losing
-	/// the pictures of the call that found out beats losing the stream.
+	/// The driver may export them in a layout the renderer cannot import. Native
+	/// output permits CPU pictures, so until one picture has come back wrapped, a
+	/// refusal is read as this driver answering the question, and every picture
+	/// downloads, starting with these.
 	///
 	/// Once a picture has come back the question is settled, and a later failure
 	/// is an error rather than a verdict on the driver.
-	fn exported(&mut self, exported: anyhow::Result<Vec<(u64, Surface)>>) -> Result<(), Error> {
-		match exported {
-			Ok(pictures) => {
-				// An access unit whose pictures are all still in the DPB proves
-				// nothing about exporting, so only a non-empty answer counts.
-				if !pictures.is_empty() {
-					self.export = Export::Exporting;
-				}
-				for (key, surface) in pictures {
-					let timestamp = self.submitted.restore(key)?;
-					self.ready.push_back(Frame::new(timestamp, surface));
-				}
-				Ok(())
-			}
-			Err(err) if self.export == Export::Exporting => Err(Error::codec(err.context("VAAPI shared surface"))),
-			Err(err) => {
-				tracing::warn!(%err, "VAAPI cannot hand out decoded surfaces; downloading them instead");
-				self.export = Export::Downloading;
-				Ok(())
-			}
+	fn exported(&mut self, exported: Vec<ExportedFrame>) -> Result<(), Error> {
+		if self.export == Export::Trying
+			&& let Some(err) = exported.iter().find_map(|frame| vaapi::layout(frame, None).err())
+		{
+			tracing::warn!(%err, "VAAPI cannot hand out decoded surfaces; downloading them instead");
+			self.export = Export::Downloading;
+			let downloaded: anyhow::Result<Vec<_>> = exported.iter().map(ExportedFrame::download).collect();
+			return self.convert(downloaded.map_err(|err| Error::codec(err.context("VAAPI download")))?);
 		}
+
+		let pictures = share(exported).map_err(|err| Error::codec(err.context("VAAPI shared surface")))?;
+		// An access unit whose pictures are all still in the DPB proves nothing
+		// about exporting, so only a non-empty answer counts.
+		if !pictures.is_empty() {
+			self.export = Export::Exporting;
+		}
+		for (key, surface) in pictures {
+			let timestamp = self.submitted.restore(key)?;
+			self.ready.push_back(Frame::new(timestamp, surface));
+		}
+		Ok(())
 	}
 }
 
 impl Backend for Vaapi {
-	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, _keyframe: bool) -> Result<(), Error> {
+	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, keyframe: bool) -> Result<(), Error> {
 		// The microseconds ride through the decoder with the picture, so they
 		// survive the DPB reordering a stream with B-frames goes through, and name
 		// the exact timestamp to give it back.
 		let key = self.submitted.key(timestamp)?;
-		self.submitted.remember(key, timestamp);
-		if let Some(frames) = self.decode_shared(&access_unit, key) {
-			return frames;
+		self.submitted.remember(key, timestamp, &access_unit, keyframe);
+		let decoded = match self.decode_shared(&access_unit, key) {
+			Some(shared) => shared,
+			None => self
+				.decoder
+				.decode(&access_unit, key)
+				.map_err(|e| Error::codec(anyhow::Error::from(e).context("VAAPI decode")))
+				.and_then(|decoded| self.convert(decoded)),
+		};
+		if decoded.is_err() {
+			self.submitted.forget(key);
 		}
-
-		let decoded = self
-			.decoder
-			.decode(&access_unit, key)
-			.map_err(|e| Error::codec(anyhow::Error::from(e).context("VAAPI decode")))?;
-
-		self.convert(decoded)
+		decoded
 	}
 
 	fn receive(&mut self) -> Result<Option<super::Picture>, Error> {
@@ -292,6 +293,10 @@ impl Backend for Vaapi {
 		// The drain released every picture, so none is still owed a timestamp.
 		self.submitted.clear();
 		flushed
+	}
+
+	fn undecoded(&mut self) -> u64 {
+		self.submitted.undecoded()
 	}
 
 	fn name(&self) -> &str {
@@ -344,8 +349,9 @@ impl Vaapi {
 	/// crate speaks, keeping the timestamp the picture was coded with.
 	fn convert(&mut self, decoded: Vec<kodecs_vaapi::decode::Frame>) -> Result<(), Error> {
 		for frame in decoded {
-			let i420 = I420::from_nv12(&frame.data, crate::Size::new(frame.width, frame.height))?;
+			// Before the conversion can fail, so the error alone reports the picture.
 			let timestamp = self.submitted.restore(frame.timestamp)?;
+			let i420 = I420::from_nv12(&frame.data, crate::Size::new(frame.width, frame.height))?;
 			self.ready.push_back(Frame::new(timestamp, Surface::I420(i420)));
 		}
 		Ok(())

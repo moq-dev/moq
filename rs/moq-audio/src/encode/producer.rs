@@ -1062,13 +1062,15 @@ impl Producer {
 	}
 
 	/// Publish terminal packets after an empty frame that carries their logical endpoint, returning
-	/// where their group ends.
+	/// where their group ends. They join the open group, since a subscriber with no delay budget
+	/// drops an unfinished group once a newer one arrives; with none open they start their own.
 	fn publish_terminal(
 		track: &mut moq_mux::container::Producer<moq_mux::container::legacy::Wire, hang::catalog::AudioConfig>,
 		recording: &Recording,
 		terminal: Terminal,
 	) -> Result<Timestamp, Error> {
-		track.write(MuxFrame::new(terminal.end, Bytes::new()).with_keyframe(true))?;
+		let keyframe = track.needs_keyframe();
+		track.write(MuxFrame::new(terminal.end, Bytes::new()).with_keyframe(keyframe))?;
 
 		// The group ends where the source does, unless the padding the codec needs to finish it
 		// starts past that: a group never ends below a frame of its own.
@@ -2414,6 +2416,70 @@ mod tests {
 		}
 	}
 
+	/// The codec's terminal flush joins the open group, end marker included, so a subscriber with no
+	/// delay budget cannot give that group up for the tail's. Only a full group leaves the tail its own.
+	#[kio::test]
+	async fn the_terminal_flush_joins_the_open_group() {
+		// Samples written, and the group the tail lands in, with five frames filling a group.
+		for (samples, tail_group) in [(1_920, 0), (2_400, 0), (4_800, 100_000)] {
+			for discontinuity in [false, true] {
+				let case = format!("samples={samples} discontinuity={discontinuity}");
+				let options = Options {
+					track: Some("audio".to_string()),
+					join: Duration::from_millis(100),
+					config: mono(None),
+					..Options::default()
+				};
+				let mut broadcast = moq_net::broadcast::Info::new().produce();
+				let catalog =
+					moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+				let consumer = broadcast.consume();
+				let input = Input::new(48_000, Layout::Mono);
+				let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
+				let track = consumer
+					.track("audio")
+					.unwrap()
+					.subscribe(
+						moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+							moq_net::track::Start::Live {
+								min: Some(Duration::from_secs(60)),
+								max: Some(Duration::from_secs(60)),
+							},
+						)]),
+					)
+					.await
+					.unwrap();
+				let mut reader = moq_mux::container::Consumer::new(
+					track,
+					moq_mux::container::legacy::Wire(moq_mux::container::Kind::Audio),
+				);
+
+				producer.write(&pcm_frame(&vec![0.1; samples], 0)).unwrap();
+				if discontinuity {
+					producer.discontinuity().unwrap();
+				}
+				let _finished = producer.finish().unwrap();
+
+				let mut full = 0;
+				let (end_group, end) = loop {
+					match reader.read().await.unwrap().expect("no end was published") {
+						moq_mux::container::Read::Frame { .. } => full += 1,
+						moq_mux::container::Read::End { group, end, .. } => break (group, end),
+						other => panic!("{case}: {other:?}"),
+					}
+				};
+				assert_eq!(full, samples / 960, "{case}: full packets before the end");
+				assert_eq!(micros(end), samples as u64 * 1_000_000 / 48_000, "{case}");
+				assert_eq!(end_group, tail_group, "{case}: the end's group");
+				let tail = reader.read().await.unwrap().expect("no tail was published");
+				assert!(
+					matches!(tail, moq_mux::container::Read::Frame { group, .. } if group == tail_group),
+					"{case}: {tail:?}"
+				);
+			}
+		}
+	}
+
 	/// Batching cannot change what is published: every packet, timestamp, group boundary
 	/// and the flushed tail match whether PCM arrives a frame at a time or in one burst,
 	/// with or without resampling.
@@ -3153,6 +3219,12 @@ mod tests {
 				assert!(partial.poll_read_frame(&kio::Waiter::noop()).is_pending());
 			} else {
 				producer.discontinuity().unwrap();
+				for _ in 0..2 {
+					assert!(
+						partial.read_frame().await.unwrap().is_some(),
+						"the flush's end and tail packet join the group"
+					);
+				}
 				assert!(partial.read_frame().await.unwrap().is_none());
 			}
 			for index in 0..5 {

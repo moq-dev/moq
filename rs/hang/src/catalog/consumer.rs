@@ -6,16 +6,47 @@ use moq_net::Path;
 use serde::de::DeserializeOwned;
 
 use super::Catalog;
+use super::root::MAX_BYTES;
 use crate::Result;
 
 /// Reads typed catalog roots from a catalog track, subscribing to it at catalog priority.
+///
+/// Reads the one snapshot each group carries and nothing after it. A snapshot that isn't valid JSON
+/// is skipped with a warning, and the reader waits for the next group.
 pub struct Consumer<E = ()> {
+	track: Track,
+	// The group whose snapshot is still to be read.
+	group: Option<moq_net::group::Consumer>,
 	// Decoded in two steps, so a catalog needing a newer reader fails with a typed error.
-	inner: moq_json::snapshot::Consumer<serde_json::Value>,
+	decoder: moq_json::snapshot::Decoder<serde_json::Value>,
 	base: Path,
 	// Whether the reader holds each update until its timestamp, so it reads every one in order.
 	holds: bool,
 	_ext: std::marker::PhantomData<E>,
+}
+
+/// The consumer's own subscription, resolved by the first read.
+enum Track {
+	Subscribing(moq_net::track::Subscribing),
+	// Boxed: the reader dwarfs the pending subscription.
+	Ordered(Box<moq_net::track::Ordered>),
+}
+
+impl Track {
+	/// The resolved subscription, waiting for it first.
+	fn poll_ordered(&mut self, waiter: &kio::Waiter) -> Poll<moq_net::Result<&mut moq_net::track::Ordered>> {
+		if let Self::Subscribing(pending) = self {
+			*self = Self::Ordered(Box::new(ready!(pending.poll_ok(waiter))?.ordered()));
+		}
+		let Self::Ordered(track) = self else {
+			unreachable!("resolved above")
+		};
+		Poll::Ready(Ok(track))
+	}
+
+	fn poll_next_group(&mut self, waiter: &kio::Waiter) -> Poll<moq_net::Result<Option<moq_net::group::Consumer>>> {
+		ready!(self.poll_ordered(waiter))?.poll_next_group(waiter)
+	}
 }
 
 impl<E: DeserializeOwned + Default> Consumer<E> {
@@ -25,14 +56,29 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 	/// the newest catalog, for a reader that applies each on arrival. A reader that holds each update
 	/// until its media reaches the update's timestamp passes its playout delay instead, and reads
 	/// every update in order that it may still need: an update stays deliverable until it falls
-	/// `delay` behind the live edge. See [`moq_json::snapshot::Consumer::new`].
+	/// `delay` behind the live edge.
 	pub fn new(track: moq_net::track::Consumer, delay: std::time::Duration) -> Self {
-		let mut config = moq_json::snapshot::consumer::Config::default();
-		config.priority = crate::catalog::PRIORITY.catalog;
-		config.delay = delay;
+		let base = track.broadcast().path.clone();
+		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+			moq_net::track::Start::Live {
+				min: Some(delay),
+				max: Some(delay),
+			},
+		)
+		.with_priority(crate::catalog::PRIORITY.catalog)]);
+		let mut track = Track::Subscribing(track.subscribe(subscription).into_inner());
+		// Join now when the track already resolves, as an in-process one does, so the publisher sees
+		// the reader before its first read. An error stays for that read to report.
+		if let Track::Subscribing(pending) = &mut track
+			&& let Poll::Ready(Ok(subscriber)) = pending.poll_ok(&kio::Waiter::noop())
+		{
+			track = Track::Ordered(Box::new(subscriber.ordered()));
+		}
 		Self {
-			base: track.broadcast().path.clone(),
-			inner: moq_json::snapshot::Consumer::new(track, config),
+			track,
+			group: None,
+			decoder: moq_json::snapshot::Decoder::new(Default::default()),
+			base,
 			holds: !delay.is_zero(),
 			_ext: std::marker::PhantomData,
 		}
@@ -41,10 +87,10 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 	/// Wait for the consumer's subscription to resolve, returning the catalog track's info.
 	///
 	/// Fails with [`Error::Moq`](crate::Error::Moq) if the catalog is refused or missing, on the
-	/// same subscription the reads use; see [`moq_json::snapshot::Consumer::poll_info`].
+	/// same subscription the reads use.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_info(&mut self, waiter: &kio::Waiter) -> Poll<Result<moq_net::track::Info>> {
-		Poll::Ready(ready!(self.inner.poll_info(waiter)).map_err(json_error))
+		Poll::Ready(Ok(ready!(self.track.poll_ordered(waiter))?.info().clone()))
 	}
 
 	/// Get the next catalog update and its timestamp, or `None` when the track ends.
@@ -60,28 +106,62 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 	/// consumer cannot name. The whole catalog is rejected rather than the one rendition: a
 	/// publisher that emits one has a bug (or is hostile), and silently serving the rest hides
 	/// that from the operator while the missing rendition surfaces much later as a track that
-	/// never fills.
+	/// never fills. A catalog over 1 MiB of JSON or 256 renditions fails the same way, with
+	/// [`Error::TooLarge`](crate::Error::TooLarge) or
+	/// [`Error::TooManyRenditions`](crate::Error::TooManyRenditions).
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<moq_json::Timed<Catalog<E>>>>> {
-		let next = match self.holds {
-			true => ready!(self.inner.poll_next(waiter)),
-			false => ready!(self.inner.poll_latest(waiter)),
-		};
-		let next = next.map_err(json_error)?;
-		let Some(moq_json::Timed { value, at }) = next else {
+		let Some(moq_json::Timed { value, at }) = ready!(self.poll_snapshot(waiter))? else {
 			return Poll::Ready(Ok(None));
 		};
 		let catalog = Catalog::from_value(value)?;
 		check_resolvable(&self.base, &catalog)?;
 		Poll::Ready(Ok(Some(moq_json::Timed::new(catalog, at))))
 	}
-}
 
-pub(crate) fn json_error(err: moq_json::Error) -> crate::Error {
-	match err {
-		// A transport failure stays typed so callers can tell a lost source from a bad catalog.
-		moq_json::Error::Net(err) => crate::Error::Moq(err),
-		err => crate::Error::Json(err.to_string()),
+	/// The next group's snapshot, or the newest one's for a reader that doesn't hold them.
+	///
+	/// A catalog group is one snapshot, so the group is let go once that is read. A group that fails,
+	/// or whose snapshot isn't valid JSON, is that group's gap. The track's own error ends the
+	/// reader, as does a snapshot over the size limit, which is refused before it is parsed.
+	fn poll_snapshot(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<moq_json::Timed<serde_json::Value>>>> {
+		loop {
+			if !self.holds {
+				// Jump to the newest group; a newer one supersedes the rest.
+				while let Poll::Ready(Some(group)) = self.track.poll_next_group(waiter)? {
+					self.group = Some(group);
+				}
+			}
+			let Some(group) = &mut self.group else {
+				let Some(group) = ready!(self.track.poll_next_group(waiter)?) else {
+					return Poll::Ready(Ok(None));
+				};
+				self.group = Some(group);
+				continue;
+			};
+			let start = group.start;
+			let read = ready!(group.poll_read_frame(waiter));
+			self.group = None;
+			let refused = match read {
+				Ok(Some(frame)) if frame.payload.len() > MAX_BYTES => {
+					return Poll::Ready(Err(crate::Error::TooLarge(MAX_BYTES)));
+				}
+				Ok(Some(frame)) => match self
+					.decoder
+					.snapshot(&frame.payload)
+					.and_then(|()| self.decoder.decode())
+				{
+					Ok(value) => {
+						let value = value.expect("a snapshot was just applied");
+						return Poll::Ready(Ok(Some(moq_json::Timed::new(value, frame.timestamp))));
+					}
+					Err(err) => err,
+				},
+				Ok(None) => continue,
+				Err(err) => err.into(),
+			};
+			tracing::warn!(group = start, error = ?refused, "catalog refused; waiting for a newer one");
+		}
 	}
 }
 
@@ -89,6 +169,7 @@ pub(crate) fn json_error(err: moq_json::Error) -> crate::Error {
 ///
 /// Every section carrying a relative broadcast path must be included here; a section left out
 /// silently exempts its paths from the containment check.
+#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 fn check_resolvable<E>(base: &Path, catalog: &Catalog<E>) -> Result<()> {
 	let video = catalog.video.renditions.iter();
 	let audio = catalog.audio.renditions.iter();
@@ -121,173 +202,4 @@ fn check_resolvable<E>(base: &Path, catalog: &Catalog<E>) -> Result<()> {
 }
 
 #[cfg(test)]
-mod test {
-	use super::*;
-	use moq_net::frame::Frame;
-	use std::str::FromStr;
-
-	#[test]
-	fn echo_prefix_cannot_escape_the_catalog_root() {
-		let base = moq_net::Path::from_static("room/live");
-		let mut catalog = Catalog::<()>::from_str(include_str!("../../fixtures/catalog-stats-echo.json")).unwrap();
-		assert!(check_resolvable(&base, &catalog).is_ok());
-		let echo = catalog.echo.as_mut().unwrap();
-		echo.path = moq_net::path::Relative::new("../viewers").unwrap();
-		assert!(check_resolvable(&base, &catalog).is_ok());
-		catalog.echo.as_mut().unwrap().path = moq_net::path::Relative::new("../../viewers").unwrap();
-		assert!(matches!(
-			check_resolvable(&base, &catalog),
-			Err(crate::Error::EscapingBroadcast(_))
-		));
-	}
-
-	#[test]
-	fn includes_cannot_escape_the_root() {
-		let base = moq_net::Path::from_static("room/main.hang");
-		for (reference, accepted) in [("./alice.hang", true), ("../alice.hang", true), ("../../escape", false)] {
-			let json = serde_json::json!({ "include": { "alice": { "broadcast": reference } } }).to_string();
-			let catalog = Catalog::<()>::from_str(&json).unwrap();
-			match check_resolvable(&base, &catalog) {
-				Ok(()) => assert!(accepted, "{reference} must be refused"),
-				Err(crate::Error::EscapingBroadcast(_)) => assert!(!accepted, "{reference} must be accepted"),
-				Err(err) => panic!("unexpected error: {err}"),
-			}
-		}
-	}
-
-	#[tokio::test]
-	async fn subscribe_validates_echo_prefix_before_yielding() {
-		for (reference, accepted) in [("viewers", true), ("../../viewers", false)] {
-			let mut info = moq_net::broadcast::Info::new();
-			info.path = moq_net::Path::from_static("room/live");
-			let broadcast = info.produce();
-			let track = broadcast
-				.create_track(Catalog::DEFAULT_NAME, Catalog::default_track_info())
-				.unwrap();
-			let mut consumer = Catalog::<()>::subscribe(&broadcast.consume()).await.unwrap();
-			let published = serde_json::json!({ "echo": { "path": reference } }).to_string();
-			let group = track
-				.append_group(Frame::new(moq_net::Timestamp::ZERO, published))
-				.unwrap();
-			group.finish().unwrap();
-			let result = consumer.next().await;
-			if accepted {
-				assert!(result.unwrap().unwrap().value.echo.is_some());
-			} else {
-				assert!(matches!(result, Err(crate::Error::EscapingBroadcast(_))));
-			}
-		}
-	}
-
-	#[tokio::test]
-	async fn subscribe_reads_each_root_with_its_timestamp() {
-		let broadcast = moq_net::broadcast::Info::new().produce();
-		let track = broadcast
-			.create_track(Catalog::DEFAULT_NAME, Catalog::default_track_info())
-			.unwrap();
-		let mut consumer = Catalog::<()>::subscribe(&broadcast.consume()).await.unwrap();
-		for (channels, ms) in [(1, 1_500), (2, 3_000)] {
-			let mut published = Catalog::default();
-			published.audio.renditions.insert(
-				"audio".into(),
-				crate::catalog::AudioConfig::new(crate::catalog::AudioCodec::Opus, 48_000, channels),
-			);
-			let at = moq_net::Timestamp::from_millis(ms).unwrap();
-			let group = track
-				.append_group(Frame::new(at, published.to_json().unwrap()))
-				.unwrap();
-			group.finish().unwrap();
-			assert_eq!(
-				consumer.next().await.unwrap(),
-				Some(moq_json::Timed::new(published, at)),
-				"the update applies at its frame's timestamp"
-			);
-		}
-	}
-
-	/// Updates that arrive together reach a holding reader in order while it may still play them;
-	/// an arrival reader takes only the newest.
-	#[tokio::test]
-	async fn a_holding_reader_reads_every_update_within_its_delay() {
-		// A reader `delay` behind the live edge (3s) plays from `3000 - delay`, so it needs the update
-		// in effect there and every later one.
-		for (delay, expected) in [
-			(0, vec![3_000]),
-			(999, vec![2_000, 3_000]),
-			(1_001, vec![1_000, 2_000, 3_000]),
-		] {
-			let broadcast = moq_net::broadcast::Info::new().produce();
-			let track = broadcast
-				.create_track(Catalog::DEFAULT_NAME, Catalog::default_track_info())
-				.unwrap();
-			let mut consumer = Consumer::<()>::new(
-				broadcast.consume().track(Catalog::DEFAULT_NAME).unwrap(),
-				std::time::Duration::from_millis(delay),
-			);
-			for ms in [1_000, 2_000, 3_000] {
-				let mut catalog = Catalog::<()>::default();
-				catalog.sync.interval = Some(std::time::Duration::from_millis(ms));
-				let group = track
-					.append_group(Frame::new(
-						moq_net::Timestamp::from_millis(ms).unwrap(),
-						catalog.to_json().unwrap(),
-					))
-					.unwrap();
-				group.finish().unwrap();
-			}
-			drop(track.finish().unwrap());
-
-			let mut read = Vec::new();
-			while let Some(update) = consumer.next().await.unwrap() {
-				read.push(update.at.as_millis().unwrap());
-			}
-			assert_eq!(read, expected, "a {delay}ms delay");
-		}
-	}
-
-	#[tokio::test]
-	async fn a_refused_catalog_fails_the_subscribe() {
-		let broadcast = moq_net::broadcast::Info::new().produce();
-		let request = broadcast.reserve_track(Catalog::DEFAULT_NAME).unwrap();
-		let consumer = broadcast.consume();
-		let subscribing = Catalog::<()>::subscribe(&consumer);
-		request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
-		assert!(matches!(
-			subscribing.await,
-			Err(crate::Error::Moq(moq_net::Error::Stream(
-				moq_net::StreamError::NotFound
-			)))
-		));
-	}
-
-	#[tokio::test]
-	async fn a_dropped_track_fails_the_consumer() {
-		let broadcast = moq_net::broadcast::Info::new().produce();
-		let track = broadcast
-			.create_track(Catalog::DEFAULT_NAME, Catalog::default_track_info())
-			.unwrap();
-		let mut consumer = Catalog::<()>::subscribe(&broadcast.consume()).await.unwrap();
-		drop(track);
-		assert!(matches!(
-			consumer.next().await,
-			Err(crate::Error::Moq(moq_net::Error::Dropped))
-		));
-	}
-
-	#[tokio::test]
-	async fn a_newer_version_is_a_typed_refusal() {
-		let broadcast = moq_net::broadcast::Info::new().produce();
-		let track = broadcast
-			.create_track(Catalog::DEFAULT_NAME, Catalog::default_track_info())
-			.unwrap();
-		let mut consumer = Catalog::<()>::subscribe(&broadcast.consume()).await.unwrap();
-		let group = track
-			.append_group(Frame::new(moq_net::Timestamp::ZERO, r#"{"version":5,"video":[]}"#))
-			.unwrap();
-		group.finish().unwrap();
-		assert!(matches!(
-			consumer.next().await,
-			Err(crate::Error::UnsupportedVersion(5))
-		));
-	}
-}
+mod test;

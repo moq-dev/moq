@@ -76,7 +76,12 @@ in
     features = [ "jemalloc" ];
     rustflags = framePointers;
     rootAttrs = {
-      postInstall = caBundle;
+      # moq links Opus (kodecs-opus) through moq-audio and jpeg-encoder's IJG code
+      # through moq-video; their notices must ship.
+      postInstall = caBundle + ''
+        install -Dm644 ${../LICENSE-OPUS} $out/share/doc/moq/LICENSE-OPUS
+        install -Dm644 ${../LICENSE-IJG} $out/share/doc/moq/LICENSE-IJG
+      '';
       # The crate is `moq-cli`, but its `[[bin]]` ships as `moq`.
       meta.mainProgram = "moq";
     };
@@ -95,6 +100,13 @@ in
       "openh264"
     ];
     rustflags = framePointers;
+    # moq-boy links Opus (kodecs-opus) through moq-audio, and jpeg-encoder's IJG code
+    # and OpenH264 through moq-video; their notices must ship.
+    rootAttrs.postInstall = ''
+      install -Dm644 ${../LICENSE-OPUS} $out/share/doc/moq-boy/LICENSE-OPUS
+      install -Dm644 ${../LICENSE-IJG} $out/share/doc/moq-boy/LICENSE-IJG
+      install -Dm644 ${../LICENSE-OPENH264} $out/share/doc/moq-boy/LICENSE-OPENH264
+    '';
   };
 
   # Lay out the artifact tree the way release tarballs and downstream
@@ -115,7 +127,11 @@ in
       # keeps build.rs's OUT_DIR, where it writes the header.
       cp ${libmoqCrate.lib}/lib/libmoq-*.a $out/lib/libmoq.a
       cp ${libmoqCrate.lib}/lib/libmoq.out/include/moq.h $out/include/
-      install -Dm644 ${libmoqCrate.notices} $out/share/doc/libmoq/THIRD-PARTY-NOTICES
+      # libmoq links Opus (kodecs-opus) through moq-audio, and jpeg-encoder's IJG code
+      # and OpenH264 through moq-video; their notices must ship.
+      install -Dm644 ${../LICENSE-OPUS} $out/share/doc/libmoq/LICENSE-OPUS
+      install -Dm644 ${../LICENSE-IJG} $out/share/doc/libmoq/LICENSE-IJG
+      install -Dm644 ${../LICENSE-OPENH264} $out/share/doc/libmoq/LICENSE-OPENH264
 
       # Rendered here rather than by build.rs: the template's paths are relative
       # to the .pc, which only holds once libmoq.a sits beside pkgconfig/.
@@ -166,7 +182,8 @@ in
       mkdir -p $out/lib/gstreamer-1.0
       cp ${moqGstCrate.lib}/lib/libgstmoq-*${final.stdenv.hostPlatform.extensions.sharedLibrary} \
         $out/lib/gstreamer-1.0/libgstmoq${final.stdenv.hostPlatform.extensions.sharedLibrary}
-      install -Dm644 ${moqGstCrate.notices} $out/share/doc/moq-gst/THIRD-PARTY-NOTICES
+      # The plugin links Opus (kodecs-opus) through moq-audio; its BSD notice must ship.
+      install -Dm644 ${../LICENSE-OPUS} $out/share/doc/moq-gst/LICENSE-OPUS
       runHook postInstall
     '';
 

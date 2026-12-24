@@ -11,7 +11,7 @@
 //!
 //! Every datagram is accounted for by counters rather than inferred from
 //! timing: sent (what `sendmsg` accepted), delivered (what a worker read),
-//! socket drops (the kernel's per-socket `sk_drops`, read with `SO_MEMINFO`,
+//! socket drops (the kernel's per-socket `sk_drops`, the shaper's included, read with `SO_MEMINFO`,
 //! the same counter `SO_RXQ_OVFL` reports per receive), and path drops (the
 //! shaper's queue overflow, when the cell routes through one). Whatever is left
 //! is `unattributed`; the per-socket counter cannot locate every loss, so a
@@ -823,7 +823,7 @@ fn measure(path: Path, cell: Cell) -> anyhow::Result<Result> {
 	let peak_queue = sampler.join().expect("sampler");
 	let snmp_after = snmp_rcvbuf_errors();
 	// `sk_drops` is a wrapping 32-bit counter: diff each socket on its own.
-	let socket_drops = drops(&monitors)?
+	let mut socket_drops: u64 = drops(&monitors)?
 		.iter()
 		.zip(&drops_before)
 		.map(|(after, before)| u64::from(after.wrapping_sub(*before)))
@@ -832,6 +832,7 @@ fn measure(path: Path, cell: Cell) -> anyhow::Result<Result> {
 	let path_drops = match shaper {
 		Some(shaper) => {
 			let stats = shaper.finish()?;
+			socket_drops += stats.up.socket_dropped.unwrap_or_default();
 			stats.up.overflowed + stats.up.lost
 		}
 		None => 0,

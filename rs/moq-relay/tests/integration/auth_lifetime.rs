@@ -668,7 +668,7 @@ async fn a_configured_token_replaces_an_empty_url_jwt() {
 	policy.keys = Some(moq_auth::serve::Keys::File(key_path));
 	let server = moq_auth::serve::Server::new(policy).unwrap();
 	let auth_url: url::Url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
-	let verifier = tokio::spawn(async move { server.serve(listener).await.unwrap() });
+	let verifier = tokio::spawn(async move { axum::serve(listener, server.router()).await.unwrap() });
 	let (port, relay) = spawn_relay(build_auth(auth_url)).await;
 
 	// The default versions include ones without a SETUP token, so the token rides the URL too.
@@ -705,6 +705,31 @@ async fn refusals_and_outages_refuse_at_connect() {
 	}
 	script.on_connect(Answer::Grant(Grant::default()));
 	assert_refused(&room_url("tcp", port)).await;
+
+	relay.abort();
+}
+
+/// A refused session logs the path it dialed, escaped, and neither its token nor a LAN proof.
+#[tokio::test]
+async fn a_refusal_logs_the_dialed_path_without_credentials() {
+	let _clock = crate::manual();
+	let script = Script::new(grant(Duration::from_secs(3600)));
+	script.on_connect(Answer::Status(403));
+	let (port, relay) = spawn_relay(build_auth(script.spawn().await)).await;
+
+	for (dialed, logged) in [
+		("rooms/lobby?jwt=private-token", r#"path="/rooms/lobby""#),
+		(".cluster/private-proof", r#"path="/.cluster""#),
+	] {
+		let logs = crate::logs::Logs::default();
+		let _logging = logs.capture();
+		let url = format!("tcp://127.0.0.1:{port}/{dialed}").parse().unwrap();
+		assert_refused(&url).await;
+		logs.wait_for("connection closed").await;
+		let text = logs.text();
+		assert!(text.contains(logged), "{text}");
+		assert!(!text.contains("private"), "{text}");
+	}
 
 	relay.abort();
 }
@@ -1510,7 +1535,7 @@ async fn a_certificate_admits_only_what_the_server_grants() {
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let url: url::Url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
 		let server = moq_auth::serve::Server::new(policy).unwrap();
-		tokio::spawn(async move { server.serve(listener).await });
+		tokio::spawn(async move { axum::serve(listener, server.router()).await });
 		url
 	};
 
@@ -1619,7 +1644,7 @@ async fn the_cluster_listener_requires_a_certificate() {
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let auth_url: url::Url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
 	let server = moq_auth::serve::Server::new(policy).unwrap();
-	tokio::spawn(async move { server.serve(listener).await });
+	tokio::spawn(async move { axum::serve(listener, server.router()).await });
 
 	// The cluster listener serves its own identity, apart from the public one.
 	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");
@@ -1738,7 +1763,7 @@ async fn mtls_route_source(mtls_peer: bool) -> Option<moq_net::NodeId> {
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let auth_url: url::Url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
 	let server = moq_auth::serve::Server::new(policy).unwrap();
-	tokio::spawn(async move { server.serve(listener).await });
+	tokio::spawn(async move { axum::serve(listener, server.router()).await });
 
 	let cluster = crate::spawn_cluster(cluster::Options::default());
 	let (addr, relay) = spawn_quic_relay_with(build_auth(auth_url), Some(root), cluster.clone()).await;

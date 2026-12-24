@@ -78,12 +78,26 @@ fn upward_noise_republishes_only_at_a_new_high() {
 }
 
 #[test]
-fn vbr_never_publishes() {
+fn vbr_publishes_zero_once() {
 	let mut meter = Meter::default();
 	// A file-paced source: the clock is a grid but the packets come in bursts.
 	let intervals = (0..PER_WINDOW as u64 * 3).map(|i| (if (i / 7) % 2 == 0 { 10 } else { 60 }, 714_701));
-	assert!(feed(&mut meter, intervals).is_empty());
-	assert_eq!(meter.published(), None);
+	assert_eq!(meter.published(), None, "not measured yet");
+	assert_eq!(feed(&mut meter, intervals), vec![Some(0)], "published once, then held");
+	assert_eq!(meter.constant(), None);
+	// A break keeps the verdict, as it keeps a rate.
+	meter.discontinuity();
+	assert_eq!(meter.published(), Some(0));
+
+	// A restarted import's meter takes the verdict up from the catalog.
+	let mut reused = Meter::measured(Some(0));
+	assert_eq!(reused.constant(), None);
+	let vbr = (0..PER_WINDOW as u64).map(|i| (if (i / 7) % 2 == 0 { 10 } else { 60 }, 714_701));
+	assert!(feed(&mut reused, vbr).is_empty());
+	assert_eq!(
+		feed(&mut reused, std::iter::repeat_n(CBR, PER_WINDOW)),
+		vec![Some(2_499_999)]
+	);
 }
 
 #[test]
@@ -109,16 +123,16 @@ fn a_glitch_holds_the_rate_and_a_new_rate_replaces_it() {
 }
 
 #[test]
-fn instability_clears_and_a_fresh_window_republishes() {
+fn instability_publishes_zero_and_a_fresh_window_republishes() {
 	let mut meter = Meter::default();
 	assert_eq!(
 		feed(&mut meter, std::iter::repeat_n(CBR, PER_WINDOW)),
 		vec![Some(2_499_999)]
 	);
 
-	// A full window with nothing at the published rate clears it once.
+	// A full window with nothing at the published rate replaces it with zero.
 	let vbr = (0..PER_WINDOW as u64).map(|i| (if (i / 7) % 2 == 0 { 10 } else { 30 }, 714_701));
-	assert_eq!(feed(&mut meter, vbr), vec![None]);
+	assert_eq!(feed(&mut meter, vbr), vec![Some(0)]);
 
 	// The stream settles again: published after one fresh stable window, not before.
 	let changes = feed(&mut meter, std::iter::repeat_n(CBR, PER_WINDOW - 1));
@@ -144,10 +158,10 @@ fn a_clock_break_keeps_the_rate_until_a_window_judges_it() {
 	// Its interval to the next PCR is measured: the window restarts from the break.
 	assert!(feed(&mut meter, std::iter::repeat_n(CBR, PER_WINDOW)).is_empty());
 
-	// A window after the break that no longer agrees clears it, as any window would.
+	// A window after the break that no longer agrees replaces it, as any window would.
 	meter.discontinuity();
 	let vbr = (0..PER_WINDOW as u64).map(|i| (if (i / 7) % 2 == 0 { 10 } else { 30 }, 714_701));
-	assert_eq!(feed(&mut meter, vbr), vec![None]);
+	assert_eq!(feed(&mut meter, vbr), vec![Some(0)]);
 }
 
 #[test]
@@ -177,6 +191,35 @@ fn all_intra_vbr_does_not_lock_to_the_average() {
 			.take(120)
 			.map(|packets| (packets, PCR_HZ / 60));
 		let mut meter = Meter::default();
-		assert!(feed(&mut meter, intervals).is_empty(), "{cadence:?}");
+		assert_eq!(feed(&mut meter, intervals), vec![Some(0)], "{cadence:?}");
 	}
+}
+
+/// 10 Mb/s with a PCR every 25 ms: one lost seven-packet datagram in a window is a dip its
+/// other samples outvote, whether or not a rate is published yet.
+#[test]
+fn a_lost_datagram_keeps_a_constant_rate() {
+	const PCR: (u64, u64) = (166, PCR_HZ / 40);
+	let window = |lost: &[usize]| -> Vec<(u64, u64)> {
+		(0..80)
+			.map(|at| (PCR.0 - 7 * u64::from(lost.contains(&at)), PCR.1))
+			.collect()
+	};
+	let mut meter = Meter::default();
+	assert_eq!(
+		feed(&mut meter, window(&[30])),
+		vec![Some(rate(166 * 80 - 7, WINDOW))],
+		"published from the window that lost it"
+	);
+	assert_eq!(feed(&mut meter, window(&[])), vec![Some(rate(166 * 80, WINDOW))]);
+	assert!(feed(&mut meter, window(&[30])).is_empty(), "held through one loss");
+	assert!(
+		feed(&mut meter, window(&[3, 30, 50])).is_empty(),
+		"held while a sample is clean"
+	);
+
+	// One that turns variable at the same average still reports it, though it only dips.
+	let vbr = [168, 168, 168, 168, 158].into_iter().cycle().take(80);
+	let vbr = vbr.map(|packets| (packets, PCR.1));
+	assert_eq!(feed(&mut meter, vbr), vec![Some(0)]);
 }

@@ -17,10 +17,19 @@ Items:
    - **Bounded `Keys::Dir` index**: For `Keys::Dir` (where the token's `kid` selects the filename at `rs/moq-auth/src/serve.rs:468-472`), watch the directory itself and maintain one bounded index of existing key files in that directory, answering `kid` lookups solely from that index. Never allocate a cache entry or watcher per peer-supplied `kid` (preserving `REVIEW.md` Bounds against random-`kid` floods while still doing zero syscalls for unknown `kid`s).
 2. **`js/auth/src/key.ts:212, 484-490` (`importJoseKey`)**: Memoize the imported `CryptoKey` keyed by the current JWK material and operation (`sign` vs `verify`), since signing imports the private half of an asymmetric JWK while verification imports only the public half and `kid` can collide across key sets or rotations.
 
-Verify with unit tests covering live key-file rotation, key-file deletion revoking trust, `Keys::Dir` unknown-`kid` lookups performing zero syscalls/allocations, asymmetric JWK `sign` + `verify` caching in `js/auth`, and before/after numbers on `moq-auth`'s verify benchmark.
+The index holds one entry per existing key file, never one per spelling of a `kid` (ANT-2026-Y9BEN09J).
+
+Verify with unit tests covering live key-file rotation, including one that keeps the file's mtime and size (ANT-2026-V34ZDVBT), key-file deletion revoking trust, `Keys::Dir` unknown-`kid` lookups performing zero syscalls/allocations, asymmetric JWK `sign` + `verify` caching in `js/auth`, and before/after numbers on `moq-auth`'s verify benchmark.
 
 Public API: none. Wire: none.
 
+Include in the commit message and the PR description:
+
+```
+Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-Y9BEN09J.
+Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-V34ZDVBT.
+```
+
 ## Related
 
-- [The auth server's session caps cost O(1) per connect](/quest/m4/auth-session-index.md) - removes O(N) session scans under `moq-auth`'s mutex
+- [The auth server's session caps cost O(1) per connect](/quest/0.24/auth-session-index.md) - removes O(N) session scans under `moq-auth`'s mutex

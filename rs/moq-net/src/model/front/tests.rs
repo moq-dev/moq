@@ -8,6 +8,7 @@ fn remote(route: u64) -> Candidate {
 		local: false,
 		carried: true,
 		claim: false,
+		draining: false,
 	}
 }
 
@@ -17,6 +18,7 @@ fn local(route: u64) -> Candidate {
 		local: true,
 		carried: true,
 		claim: false,
+		draining: false,
 	}
 }
 
@@ -467,6 +469,44 @@ fn a_move_back_whose_alternate_closes_stays_on_its_route() {
 	let track = &front.tracks[&name("video")];
 	assert_eq!(track.state, TrackState::Spliced { source: 200 });
 	assert_eq!(track.detour, Some(2));
+}
+
+/// A track on a detour watches the serving route only until that drains, whether it is still
+/// the best route or another replaces it, and reads on.
+#[test]
+fn a_detour_stops_watching_a_draining_serving_route() {
+	let draining = Candidate {
+		draining: true,
+		..remote(1)
+	};
+	let events = [
+		Event::Selected {
+			best: Some(draining),
+			serving_closing: false,
+			superseded: false,
+		},
+		Event::Alternates {
+			routes: vec![remote(2), draining],
+		},
+	];
+	for event in events {
+		let mut front = moved();
+		front.step(Event::AlternateResolved {
+			route: 1,
+			result: Ok(101),
+		});
+		assert_actions(
+			front.step(event),
+			&[
+				Action::Unwatch { track: name("video") },
+				Action::Detach {
+					source: 101,
+					drain: false,
+				},
+			],
+		);
+		assert_eq!(front.tracks[&name("video")].state, TrackState::Spliced { source: 200 });
+	}
 }
 
 /// A content verdict from the alternate a track moved to ends the track, as from any copy.
@@ -1455,6 +1495,7 @@ fn an_unroutable_route_strands_the_track_until_the_table_moves() {
 				local,
 				carried,
 				claim: false,
+				draining: false,
 			};
 			let abort = [Action::Abort {
 				track: name("video"),
@@ -1494,6 +1535,7 @@ fn a_minted_claim_strands_and_asks_again_on_unroutable() {
 		local: false,
 		carried: false,
 		claim: true,
+		draining: false,
 	};
 	let same = |superseded| Event::Selected {
 		best: Some(minted_claim(1)),
@@ -2040,6 +2082,7 @@ fn a_copy_dying_under_a_minted_identity_ends_the_track() {
 				local,
 				carried: false,
 				claim: false,
+				draining: false,
 			},
 			100,
 		);

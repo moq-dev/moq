@@ -74,8 +74,10 @@ The relay runs on its own tokio runtime and is killed by dropping it. Aborting
 the `run` task is not enough, because the relay accept loop spawns a task per
 connection and those keep serving a relay whose accept loop is gone.
 
-A dropped runtime sends no `CONNECTION_CLOSE`, exactly like a killed process, so
-the clients discover the loss through the QUIC idle timeout. The drills set that
+The killed relay sets `runtime.workers = "shared"`, since per-core workers close
+their connections as they stop. Its dropped runtime then sends no
+`CONNECTION_CLOSE`, exactly like a killed process, so the clients discover the
+loss through the QUIC idle timeout. The drills set that
 to two seconds (and the PING interval well inside it), which is what keeps a crash
 bounded rather than fast.
 
@@ -140,7 +142,8 @@ draws from its own stream, numbered in the order clients first send, so
 concurrent clients that race to connect can swap streams between runs.
 
 The impairment is asserted, not assumed. The shaper counts what it lost,
-throttled, delayed, and reordered, the drill prints those counters, and
+throttled, delayed, and reordered, and on Linux what the kernel dropped at its own
+sockets, which is not path loss. The drill prints those counters, and
 `Shaper::verify` fails the run when an impairment the profile configures never
 acted and the traffic makes that silence implausible (below one in 10,000). A
 delay always acts, so one undelayed run fails outright, while a short run can
@@ -171,7 +174,8 @@ acted:
 
 ```bash
 cargo run -p moq-shaper -- --listen 127.0.0.1:4444 --target 127.0.0.1:4443 \
-    --delay 20ms --jitter 5ms --loss 0.05 --reorder 0.02 --rate 10000000 --seed 1
+    --delay 20ms --jitter 5ms --jitter-model uniform \
+    --loss 0.05 --reorder 0.02 --rate 10000000 --seed 1
 ```
 
 Kernel-real impairment (`netem` in a network namespace) is deliberately not

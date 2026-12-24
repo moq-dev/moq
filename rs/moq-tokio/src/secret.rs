@@ -48,6 +48,17 @@ impl Secret {
 		Ok(Self(secret))
 	}
 
+	/// The secret for one `label`ed role, which reveals neither this one nor another role's.
+	#[cfg(any(feature = "_relay", test))]
+	pub(crate) fn derive(&self, provider: &crate::crypto::Provider, label: &str) -> Result<Self, crate::tls::Error> {
+		let sha = crate::crypto::sha(provider)?;
+		let mut secret = [0; 32];
+		sha.extract(&self.0)
+			.expand_slice(&[b"moq-tokio secret role ", label.as_bytes()], &mut secret)
+			.expect("32 bytes fit HKDF-SHA256");
+		Ok(Self(secret))
+	}
+
 	/// The secret's 32 bytes.
 	pub fn as_bytes(&self) -> &[u8; 32] {
 		&self.0
@@ -149,5 +160,17 @@ mod tests {
 	fn debug_redacts_an_inline_key_only() {
 		assert_eq!(format!("{:?}", Redacted(Path::new(KEY))), "[redacted]");
 		assert_eq!(format!("{:?}", Redacted(Path::new("secret.key"))), "\"secret.key\"");
+	}
+
+	/// The secret a role derives, computed outside this crate: changing it would leave
+	/// connections open across an upgrade unanswered.
+	#[test]
+	fn derive_produces_a_fixed_secret_for_a_role() {
+		let secret = Secret::from([0x5a; 32]);
+		let derived = secret.derive(&crate::crypto::provider(), "cluster").unwrap();
+		assert_eq!(
+			hex::encode(derived.as_bytes()),
+			"1ce7c3a5a04c7b48a716f8f450d08f8b754aa448972fb37ef08a640f0ca5e76e"
+		);
 	}
 }

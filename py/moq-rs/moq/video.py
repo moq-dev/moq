@@ -248,6 +248,14 @@ class Producer:
         """Flush any frames the codec is holding and finalize the track."""
         await self._inner.finish()
 
+    def close(self) -> None:
+        """Release the track without finishing it, without waiting for garbage collection.
+
+        A call in flight raises ``moq.Error.Closed``, as later calls do; closing again is a
+        no-op.
+        """
+        self._inner.close()
+
 
 class Consumer(_Stream[Read]):
     """Async iterator of decoded frames, and the :class:`Gap` and :class:`End` breaks
@@ -323,6 +331,14 @@ class Encoder:
     async def flush(self) -> None:
         """Mark the end of input, so ``receive`` returns every access unit the codec still holds."""
         await self._inner.flush()
+
+    def close(self) -> None:
+        """Release the codec now, dropping any access unit not yet received.
+
+        A call in flight finishes first. Later calls raise ``moq.Error.Closed``; closing again
+        is a no-op.
+        """
+        self._inner.close()
 
 
 __all__ = [

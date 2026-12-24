@@ -1,6 +1,6 @@
 {
-  "git+https://github.com/kixel-ai/swole?rev=dc67ef933194382d70d72ed3d4ba84b798dde203#0.2.0": "0175rn9yn2ira0w6ml5dfpgs21xx0jjf9yjx30940jlqx2g4x29q",
-  "git+https://github.com/kixel-ai/swole?rev=dc67ef933194382d70d72ed3d4ba84b798dde203#swole-macros@0.2.0": "0175rn9yn2ira0w6ml5dfpgs21xx0jjf9yjx30940jlqx2g4x29q",
+  "git+https://github.com/kixel-ai/swole?rev=0cc50d407c662049f350a50a5abe9fd65b2dbdea#0.2.0": "03qinlkb328vz30qp6gr9c78qwswb0vfj0v5fg56x08kkz4spgm1",
+  "git+https://github.com/kixel-ai/swole?rev=0cc50d407c662049f350a50a5abe9fd65b2dbdea#swole-macros@0.2.0": "03qinlkb328vz30qp6gr9c78qwswb0vfj0v5fg56x08kkz4spgm1",
   "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39bdd132f41f7e8764cc8ebb67dff1dd00#uniffi@0.32.2": "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8",
   "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39bdd132f41f7e8764cc8ebb67dff1dd00#uniffi_bindgen@0.32.2": "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8",
   "git+https://github.com/kixelated/uniffi-rs?rev=a9921d39bdd132f41f7e8764cc8ebb67dff1dd00#uniffi_core@0.32.2": "161h1xcf50ba2xqpanvz2w5dvf8qp9p90jxvz8imib667h2fi0c8",

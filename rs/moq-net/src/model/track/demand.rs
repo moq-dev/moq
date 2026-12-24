@@ -803,6 +803,8 @@ pub(crate) struct Edit {
 	/// The group each live join among `add` was already placed at, by its key: see
 	/// [`Subscription::placed`].
 	pub placed: BTreeMap<u64, u64>,
+	/// Whether the subscriber needs the live feed from here on: see [`Subscription::feed`].
+	pub feed: bool,
 }
 
 /// A subscriber's preferences as the model holds them: the ranges by the key each was given,
@@ -1227,6 +1229,21 @@ impl Preferences {
 		}))
 	}
 
+	/// Join the demand of the track behind `copy` with the same preferences, each range keyed
+	/// and each live join stamped as it is here, for a reader whose request that track took over.
+	pub(super) fn moved(&self, copy: &kio::Consumer<TrackState>) -> Self {
+		// Read before the track is locked: a cursor takes its lock while holding these.
+		let (value, keys, since) = {
+			let value = self.0.value.read();
+			let keys: Vec<u64> = value.ranges.keys().copied().collect();
+			(value.subscription(), keys, value.since.clone())
+		};
+		let moved = Self::register(Backend::Cached(copy.read()), value);
+		let _ = moved.rekey(keys);
+		let _ = moved.stamp(since);
+		moved
+	}
+
 	/// When this subscription last gave its ranges, at registration or a change to them since;
 	/// see [`TrackState::unfed_expired`].
 	pub(super) fn opened(&self) -> crate::clock::Instant {
@@ -1338,6 +1355,7 @@ impl Preferences {
 		if edit.retire.is_empty() && edit.add.is_empty() {
 			return Ok(());
 		}
+		value.feed = edit.feed;
 		let tick = join_tick();
 		let mut gone = Vec::new();
 		let mut came = Vec::new();

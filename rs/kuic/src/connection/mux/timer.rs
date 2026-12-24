@@ -8,11 +8,12 @@
 //!
 //! Keep-alive QX_PINGs go out up to an eighth of the probe interval early, so even a
 //! one-way sender whose peer has nothing to say draws an answer before its deadline, and the
-//! peer turns stale once unheard for twice the full interval (see [`keep_alive`]), even while the transport
-//! refuses writes: a peer that neither reads nor speaks is no route to rely on. RTT probes go out on
-//! their own interval with the same jitter, since an application that is busy talking is when latency
-//! matters and the keep-alive never fires. While the transport refuses writes, the peer is
-//! evidently there but slow, so the idle close is deferred by at most one more window.
+//! peer turns stale once unheard for twice the full interval our own settings give (see
+//! [`keep_alive`]), even while the transport refuses writes: a peer that neither reads nor speaks is
+//! no route to rely on. RTT probes go out on their own interval with the same jitter, since an
+//! application that is busy talking is when latency matters and the keep-alive never fires. While
+//! the transport refuses writes, the peer is evidently there but slow, so the idle close is deferred
+//! by at most one more window.
 
 use std::collections::VecDeque;
 
@@ -30,6 +31,8 @@ pub(super) struct Timer {
 	/// The negotiated idle timeout, floored at [`MUX_MIN_IDLE_TIMEOUT`], once the peer's
 	/// parameters arrive
 	idle: Option<Duration>,
+	/// Our own idle timeout, under the same floor, which staleness derives from
+	local_idle: Option<Duration>,
 	jitter: keep_alive::Jitter,
 	rtt_interval: Option<Duration>,
 	/// Whether the peer's parameters arrived on a draft that carries QX_PING, so the peer is
@@ -37,7 +40,7 @@ pub(super) struct Timer {
 	probing: bool,
 	/// The configured PING interval; see [`Self::probe_interval`]
 	ping_interval: Option<Duration>,
-	/// The peer went unheard for [`keep_alive::stale_after`] the probe interval
+	/// The peer went unheard for [`keep_alive::stale_after`] [`Self::stale_interval`]
 	stale: bool,
 
 	last_recv: Instant,
@@ -70,6 +73,7 @@ impl Timer {
 		Self {
 			handshake: handshake.map(|timeout| now.saturating_add(timeout)),
 			idle: None,
+			local_idle: None,
 			jitter: keep_alive::Jitter::random(),
 			rtt_interval: None,
 			probing: false,
@@ -86,7 +90,7 @@ impl Timer {
 		}
 	}
 
-	/// Whether the peer went unheard for twice the probe interval
+	/// Whether the peer went unheard for twice [`Self::stale_interval`]
 	pub(super) fn is_stale(&self) -> bool {
 		self.stale
 	}
@@ -97,10 +101,11 @@ impl Timer {
 	}
 
 	/// Arm the idle timeout, keep-alive, and RTT probing once the peer's parameters arrive, with
-	/// the negotiated idle timeout `idle`; `probing` on a draft that carries QX_PING
+	/// the negotiated idle timeout `idle` and our own `local_idle`; `probing` on a draft that carries QX_PING
 	pub(super) fn established(
 		&mut self,
 		idle: Option<Duration>,
+		local_idle: Option<Duration>,
 		rtt_interval: Option<Duration>,
 		probing: bool,
 		now: Instant,
@@ -108,6 +113,7 @@ impl Timer {
 		self.handshake = None;
 		// A peer can't set our probe rate with a tiny timeout; see `MUX_MIN_IDLE_TIMEOUT`.
 		self.idle = idle.map(|idle| idle.max(MUX_MIN_IDLE_TIMEOUT));
+		self.local_idle = local_idle.map(|idle| idle.max(MUX_MIN_IDLE_TIMEOUT));
 		self.rtt_interval = rtt_interval.map(|every| self.jitter.probe_after(every));
 		self.probing = probing;
 		self.last_recv = now;
@@ -135,8 +141,12 @@ impl Timer {
 		self.backpressured = backpressured;
 	}
 
-	fn last_activity(&self) -> Instant {
-		self.last_recv.max(self.send_reset)
+	/// When the idle timeout next acts, a full window after the latest of the last receive, the
+	/// send that restarted it, and the start of its deferral
+	fn idle_at(&self) -> Option<Instant> {
+		let since = self.last_recv.max(self.send_reset);
+		let since = self.deferred.map_or(since, |deferred| since.max(deferred));
+		Some(since.saturating_add(self.idle?))
 	}
 
 	/// The interval to probe an unheard peer at, once established on a draft that carries
@@ -144,15 +154,24 @@ impl Timer {
 	/// that timeout, as QUIC does ([`transport::ping_interval`])
 	///
 	/// With neither an idle timeout nor a configured interval nothing probes, unlike QUIC, so a
-	/// server that sleeps between messages stays asleep.
+	/// server that sleeps between messages stays asleep. The peer can only shorten it: never longer
+	/// than [`Self::stale_interval`], or a healthy idle peer would turn stale before its probe.
 	fn probe_interval(&self) -> Option<Duration> {
+		let stale = self.stale_interval()?;
+		Some(transport::ping_interval(self.ping_interval, self.idle).min(stale))
+	}
+
+	/// The interval the peer turns stale after twice of: [`Self::probe_interval`], but from our own
+	/// idle timeout, so the peer's can speed up probing without deciding when it is stale
+	fn stale_interval(&self) -> Option<Duration> {
 		let wanted = self.idle.is_some() || self.ping_interval.is_some();
-		(self.probing && wanted).then(|| transport::ping_interval(self.ping_interval, self.idle))
+		(self.probing && wanted).then(|| transport::ping_interval(self.ping_interval, self.local_idle))
 	}
 
 	/// When the peer turns stale, unless it already is
-	fn stale_at(&self, interval: Duration) -> Option<Instant> {
-		(!self.stale).then(|| self.last_recv.saturating_add(keep_alive::stale_after(interval)))
+	fn stale_at(&self) -> Option<Instant> {
+		let interval = self.stale_interval().filter(|_| !self.stale)?;
+		Some(self.last_recv.saturating_add(keep_alive::stale_after(interval)))
 	}
 
 	/// When to probe after the last record or ping, whichever came later
@@ -164,26 +183,25 @@ impl Timer {
 
 	/// The next instant [`Self::poll`] has something to do
 	pub(super) fn next(&self) -> Option<Instant> {
-		let idle = self.idle.map(|idle| match self.deferred {
-			Some(since) => since.saturating_add(idle),
-			None => self.last_activity().saturating_add(idle),
-		});
 		let rtt = self.rtt_interval.map(|every| self.last_ping.saturating_add(every));
-		let (probe, stale) = match self.probe_interval() {
-			Some(interval) => (Some(self.probe_at(interval)), self.stale_at(interval)),
-			None => (None, None),
-		};
-		[self.handshake, idle, probe, rtt, stale].into_iter().flatten().min()
+		let probe = self.probe_interval().map(|interval| self.probe_at(interval));
+		[self.handshake, self.idle_at(), probe, rtt, self.stale_at()]
+			.into_iter()
+			.flatten()
+			.min()
 	}
 
+	/// Act on every deadline reached by `now`, leaving [`Self::next`] later than `now` unless the
+	/// handshake or idle timeout closes the connection
 	pub(super) fn poll(&mut self, now: Instant) -> Due {
 		let mut due = Due {
 			handshake: self.handshake.is_some_and(|at| now >= at),
 			..Due::default()
 		};
 
-		let interval = self.probe_interval();
-		let probe = interval.is_some_and(|interval| now >= self.probe_at(interval));
+		let probe = self
+			.probe_interval()
+			.is_some_and(|interval| now >= self.probe_at(interval));
 		let rtt = self
 			.rtt_interval
 			.is_some_and(|every| now >= self.last_ping.saturating_add(every));
@@ -192,23 +210,22 @@ impl Timer {
 			due.ping = !self.backpressured;
 			self.last_ping = now;
 		}
-		if let Some(at) = interval.and_then(|interval| self.stale_at(interval))
-			&& now >= at
-		{
+		if self.stale_at().is_some_and(|at| now >= at) {
 			self.stale = true;
 			due.stale = true;
 		}
 
-		if let Some(idle) = self.idle
-			&& now >= self.last_activity().saturating_add(idle)
-		{
-			match self.deferred {
-				// A peer that died with our buffers full must not hang here forever
-				Some(since) => due.idle = now >= since.saturating_add(idle),
-				None if self.backpressured => self.deferred = Some(now),
-				None => due.idle = true,
+		if self.idle_at().is_some_and(|at| now >= at) {
+			// Defer only once: a peer that died with our buffers full must not hang here forever
+			match self.backpressured && self.deferred.is_none() {
+				true => self.deferred = Some(now),
+				false => due.idle = true,
 			}
 		}
+		debug_assert!(
+			due.handshake || due.idle || self.next().is_none_or(|at| at > now),
+			"a handled deadline is still due"
+		);
 		due
 	}
 

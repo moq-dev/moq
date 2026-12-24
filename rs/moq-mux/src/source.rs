@@ -13,6 +13,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, ready};
 
+use crate::follow::Reference;
+
 /// The broadcast held for each path, shared by a source's clones and its requests.
 type Pins = Arc<Mutex<Table>>;
 
@@ -327,9 +329,9 @@ impl Source {
 		let following = match pinned {
 			true => None,
 			false => {
-				let mut following = self.origin.follow(path, None);
+				let mut following = Reference::new(&self.origin, path).inspect_err(|err| warn_refused(path, err));
 				// Ask now if discovery has settled. Otherwise the first read resumes the wait.
-				match poll_first(&mut following, &kio::Waiter::noop()) {
+				match poll_first(&mut following, path, &kio::Waiter::noop()) {
 					// The follower hands an identity out once, so an answer on hand is pinned now.
 					Poll::Ready(Ok(broadcast)) => {
 						let mut pins = self.pins.lock().expect("pins poisoned");
@@ -481,9 +483,10 @@ impl Source {
 	/// which may already be a replacement. Following does not move the source's pin.
 	/// Fails if the origin cannot follow this path within its scope.
 	pub fn identities(&self) -> crate::Result<crate::follow::Identities> {
-		Ok(crate::follow::Identities::following(
-			self.origin.follow(&self.path, None)?,
-		))
+		Ok(crate::follow::Identities::following(Reference::unnamed(
+			&self.origin,
+			&self.path,
+		)?))
 	}
 
 	/// Follow the broadcast a rendition's reference names across its announcements.
@@ -499,7 +502,7 @@ impl Source {
 		let path = self.target(rel)?;
 		Ok(match path == self.path {
 			true => crate::follow::Identities::fixed(self.broadcast()),
-			false => crate::follow::Identities::following(self.origin.follow(&path, None)?),
+			false => crate::follow::Identities::following(Reference::new(&self.origin, &path)?),
 		})
 	}
 }
@@ -520,6 +523,19 @@ impl Source {
 #[derive(Clone)]
 pub struct Binding {
 	bound: Bound,
+}
+
+/// How a [`Binding`]'s broadcast stands once discovery answers.
+#[derive(Clone)]
+#[non_exhaustive]
+pub enum Status {
+	/// Nothing serves the path, as when the session may not read it. An announcement can still
+	/// resolve it.
+	Unannounced,
+	/// The bound broadcast.
+	Resolved(moq_net::broadcast::Consumer),
+	/// It could not be resolved, for good.
+	Failed(crate::Error),
 }
 
 #[derive(Clone)]
@@ -584,9 +600,21 @@ impl Binding {
 	/// the path over, so a reader opening tracks uses [`open`](Self::open) and its kin instead.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_broadcast(&self, waiter: &kio::Waiter) -> Poll<crate::Result<moq_net::broadcast::Consumer>> {
+		match ready!(self.poll_status(waiter)) {
+			Status::Resolved(broadcast) => Poll::Ready(Ok(broadcast)),
+			Status::Failed(err) => Poll::Ready(Err(err)),
+			Status::Unannounced => Poll::Pending,
+		}
+	}
+
+	/// How the bound broadcast stands, pending while discovery has yet to answer.
+	///
+	/// [`Status::Unannounced`] also registers `waiter` for the announcement that ends it.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_status(&self, waiter: &kio::Waiter) -> Poll<Status> {
 		match &self.bound {
-			Bound::Ready(broadcast) => Poll::Ready(Ok(broadcast.clone())),
-			Bound::Path(pinned) => pinned.poll_broadcast(waiter).map_err(Into::into),
+			Bound::Ready(broadcast) => Poll::Ready(Status::Resolved(broadcast.clone())),
+			Bound::Path(pinned) => pinned.poll_status(waiter),
 		}
 	}
 
@@ -919,7 +947,7 @@ where
 }
 
 impl Pinned {
-	fn poll_broadcast(&self, waiter: &kio::Waiter) -> Poll<Result<moq_net::broadcast::Consumer, moq_net::Error>> {
+	fn poll_status(&self, waiter: &kio::Waiter) -> Poll<Status> {
 		// The follower stays locked until its answer is pinned: it hands each identity out once,
 		// so a concurrent read that polled it in between would wait for the next.
 		let mut following = self.following.lock().expect("following poisoned");
@@ -927,14 +955,21 @@ impl Pinned {
 		// takes the one pinned first, and the follower is never polled again, since it would wait
 		// out the gap after the pinned identity goes.
 		if let Some(pin) = self.pins.lock().expect("pins poisoned").get(&self.path) {
-			return Poll::Ready(Ok(pin.broadcast().clone()));
+			return Poll::Ready(Status::Resolved(pin.broadcast().clone()));
 		}
 		let following = following.as_mut().expect("an unpinned path keeps its request");
-		let broadcast = ready!(poll_first(following, waiter))?;
+		let broadcast = match (poll_first(following, &self.path, waiter), following) {
+			(Poll::Ready(Ok(broadcast)), _) => broadcast,
+			(Poll::Ready(Err(err)), _) => return Poll::Ready(Status::Failed(err.into())),
+			(Poll::Pending, Ok(reference)) => {
+				return reference.poll_unannounced(waiter).map(|()| Status::Unannounced);
+			}
+			(Poll::Pending, Err(_)) => unreachable!("a failed follower answers at once"),
+		};
 		// The path's first answer is pinned, so no later reference resolves the path independently.
 		let mut pins = self.pins.lock().expect("pins poisoned");
 		let pin = pins.entry(self.path.clone()).or_insert(Pin::Provisional(broadcast));
-		Poll::Ready(Ok(pin.broadcast().clone()))
+		Poll::Ready(Status::Resolved(pin.broadcast().clone()))
 	}
 }
 
@@ -947,12 +982,13 @@ fn prioritized(mut subscription: moq_net::track::Subscription, priority: i8) -> 
 }
 
 /// A binding's follower, or the failure it ended with.
-type Following = Result<moq_net::origin::Following, moq_net::Error>;
+type Following = Result<Reference, moq_net::Error>;
 
-/// Poll a binding's follower for its first identity, keeping the failure it ends with so every
-/// later read answers the same.
+/// Poll a binding's follower of `path` for its first identity, keeping the failure it ends with
+/// so every later read answers the same.
 fn poll_first(
 	following: &mut Following,
+	path: &moq_net::Path,
 	waiter: &kio::Waiter,
 ) -> Poll<Result<moq_net::broadcast::Consumer, moq_net::Error>> {
 	let result = match following {
@@ -964,12 +1000,21 @@ fn poll_first(
 				Err(err) => break Err(err),
 			}
 		},
-		Err(err) => Err(err.clone()),
+		Err(err) => return Poll::Ready(Err(err.clone())),
 	};
 	if let Err(err) = &result {
+		warn_refused(path, err);
 		*following = Err(err.clone());
 	}
 	Poll::Ready(result)
+}
+
+/// Name a referenced broadcast the reader may not have, which otherwise only goes missing. Called
+/// once per binding, as its refusal is final.
+fn warn_refused(path: &moq_net::Path, err: &moq_net::Error) {
+	if matches!(err, moq_net::Error::Stream(moq_net::StreamError::Unauthorized)) {
+		tracing::warn!(%err, %path, "broadcast reference refused");
+	}
 }
 
 /// Test helper: build an origin producer, spawning its driver on the ambient runtime.
@@ -1771,6 +1816,72 @@ mod tests {
 			.subscribe_track(Some(&rel), "video")
 			.await
 			.expect("referenced track should resolve");
+	}
+
+	/// A reference outside the origin's scope names its path once, however often it is read.
+	#[tokio::test]
+	#[tracing_test::traced_test]
+	async fn a_refused_reference_logs_its_path() {
+		let origin = produce_origin();
+		let _live = origin.route("room/live", Default::default()).unwrap();
+		let _source = origin.route("source", Default::default()).unwrap();
+		let live = resolved(&origin, "room/live").await.broadcast();
+		let scope = moq_net::Prefixes::from("room".parse::<moq_net::Prefix>().unwrap());
+		let source = Source::new(origin.consume().scope("", &scope).unwrap(), live);
+
+		let binding = source.bind(Some(&Relative::new("../source").unwrap())).unwrap();
+		for _ in 0..2 {
+			assert!(matches!(
+				binding.broadcast().await,
+				Err(crate::Error::Moq(moq_net::Error::Stream(
+					moq_net::StreamError::Unauthorized
+				)))
+			));
+			assert!(matches!(binding.status().await, Status::Failed(_)));
+		}
+		logs_assert(|lines| {
+			match lines
+				.iter()
+				.filter(|line| line.contains("reference refused"))
+				.collect::<Vec<_>>()[..]
+			{
+				[line] if line.contains("WARN") && line.contains("path=source") => Ok(()),
+				ref lines => Err(format!("{lines:?}")),
+			}
+		});
+	}
+
+	/// A relay leaves a path outside the session's grant unannounced rather than refusing it, so a
+	/// reference nothing serves names its path once, and resolves if it is announced after all.
+	#[tokio::test]
+	#[tracing_test::traced_test]
+	async fn an_unannounced_reference_logs_its_path() {
+		let origin = produce_origin();
+		let _live = origin.route("room/live", Default::default()).unwrap();
+		let live = resolved(&origin, "room/live").await;
+		let rel = Relative::new("../source").unwrap();
+
+		let binding = live.bind(Some(&rel)).unwrap();
+		let mut follow = live.follow(Some(&rel)).unwrap();
+		for _ in 0..3 {
+			assert!(binding.poll_broadcast(&kio::Waiter::noop()).is_pending());
+			assert!(follow.poll_next(&kio::Waiter::noop()).is_pending());
+			settle().await;
+		}
+		assert!(matches!(binding.status().await, Status::Unannounced));
+		logs_assert(|lines| {
+			let named =
+				|line: &&&str| line.contains("WARN") && line.contains("not announced") && line.contains("path=source");
+			match lines.iter().filter(named).count() {
+				2 => Ok(()),
+				count => Err(format!("{count} lines for one binding and one follower")),
+			}
+		});
+
+		let _source = origin.route("source", Default::default()).unwrap();
+		binding.broadcast().await.unwrap();
+		assert!(follow.next().await.unwrap().is_some());
+		assert!(matches!(binding.status().await, Status::Resolved(_)));
 	}
 
 	#[tokio::test]

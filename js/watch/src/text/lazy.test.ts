@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { dirname, join, relative } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 
 // Captions are opt-in, so no format's decoder or renderer may reach a player's first load: the
 // renderer imports each once a track selects it.
@@ -19,7 +19,8 @@ test("the caption renderer loads each format on demand", async () => {
 		}
 	}
 
-	const names = (files: Set<string>) => [...files].map((file) => relative(import.meta.dir, file));
+	const names = (files: Set<string>) =>
+		[...files].map((file) => relative(import.meta.dir, file).replaceAll(sep, "/"));
 	const formats = ["captions.ts", "cea608/index.ts", "transcript.ts"];
 	expect(names(lazy)).toEqual(expect.arrayContaining(formats));
 	for (const file of [...formats, "cea608/decoder.ts", "cea608/feed.ts", "grid.ts"]) {

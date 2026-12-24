@@ -11,7 +11,7 @@ use moq_net::frame::Frame;
 use std::time::Duration;
 
 use moq_net::track::{Info, Order, Range, Start, Subscription};
-use moq_net::{Timestamp, Version};
+use moq_net::{Timestamp, Version, cache};
 use support::harness::{MockConnectOptions, connect_mock};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -955,4 +955,85 @@ async fn holes_through_a_relay(version: &str, budget: Option<Duration>) {
 /// The groups keyed in `range`, as a time range: a time end is the last key it holds.
 fn keys(range: std::ops::Range<u64>) -> Range {
 	Range::from(moq_net::track::Start::Time(range.start)).with_end(range.end - 1)
+}
+
+/// A viewer reading each round's finished groups as one bounded span through a relay gets every
+/// group whole. Each round's subscription widens the last one, then narrows once that reader
+/// leaves, and the upstream serves the newest group again for each update.
+#[kio::test]
+async fn a_bounded_span_over_cached_groups_arrives_whole() {
+	const BURST: u64 = 2;
+	const FRAMES: usize = 4;
+	// A pool that expires groups only when the test polls it, so each round misses the last's.
+	let pooled = |hop: u64| {
+		let pool = cache::Pool::new(cache::Config::default().with_expiry(cache::DEFAULT_EXPIRY));
+		let mut config = moq_net::origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
+		config.pool = pool.clone();
+		config.proxy = true;
+		let (producer, driver) = moq_net::origin::Producer::new(config);
+		support::harness::spawn(driver);
+		(producer, pool)
+	};
+	for version in LITE.iter().chain(TRANSPORT) {
+		let (publisher, publisher_pool) = pooled(1);
+		let (relay, relay_pool) = pooled(2);
+		let (viewer, viewer_pool) = pooled(3);
+		let route = publisher
+			.route("ranges", moq_net::origin::RouteOptions::default())
+			.unwrap();
+		let track = route.broadcast().create_track("quiet", timed()).unwrap();
+		let mut options = MockConnectOptions::new(version.parse().unwrap());
+		options.client_publish = Some(publisher.consume());
+		options.server_subscribe = Some(relay.clone());
+		let _upstream = connect_mock(options).await;
+		let mut options = MockConnectOptions::new(version.parse().unwrap());
+		options.server_publish = Some(relay.consume());
+		options.client_subscribe = Some(viewer.clone());
+		let _downstream = connect_mock(options).await;
+		let remote = viewer
+			.consume()
+			.follow("ranges", None)
+			.unwrap()
+			.available()
+			.await
+			.unwrap()
+			.unwrap();
+
+		let mut now = moq_net::clock::Instant::now();
+		for round in 0..8 {
+			now = now.saturating_add(cache::DEFAULT_EXPIRY);
+			for pool in [&publisher_pool, &relay_pool, &viewer_pool] {
+				pool.poll(now, &kio::Waiter::noop());
+			}
+			let keys = round * BURST..(round + 1) * BURST;
+			for key in keys.clone() {
+				let frame = || Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice());
+				let mut group = track.append_group(frame()).unwrap();
+				for _ in 1..FRAMES {
+					group.write_frame(frame()).unwrap();
+				}
+				group.finish().unwrap();
+			}
+			let range = Range::from(Start::Time(keys.start))
+				.with_end(keys.end - 1)
+				.with_order(Order::Ascending);
+			let mut span = subscribe(&remote, Subscription::from(range)).await;
+			let mut got = Vec::new();
+			for _ in keys.clone() {
+				let group = kio::clock::timeout(TIMEOUT, span.recv_group()).await;
+				let mut group = group
+					.unwrap_or_else(|_| panic!("{version} round {round}: stalled after {got:?}"))
+					.unwrap()
+					.unwrap_or_else(|| panic!("{version} round {round}: ended after {got:?}"));
+				let mut frames = 0;
+				while group.read_frame().await.unwrap().is_some() {
+					frames += 1;
+				}
+				got.push((group.start, frames));
+			}
+			got.sort_unstable();
+			let whole: Vec<_> = keys.map(|key| (key, FRAMES)).collect();
+			assert_eq!(got, whole, "{version} round {round}");
+		}
+	}
 }

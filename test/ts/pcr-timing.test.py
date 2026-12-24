@@ -16,18 +16,44 @@ spec.loader.exec_module(timing)
 
 
 class Schedule(unittest.TestCase):
-    def test_unpadded_start_is_graded(self):
+    def check(self, first_null=20, unpadded_s=None):
         scan = types.SimpleNamespace(
             pcr=[(index, i * 1_080_000) for i, index in enumerate([0, 10, 20, 120, 220, 320])],
-            first_null=20,
+            first_null=first_null,
             new_base=set(),
             pcr_pid=256,
             other_pcr_pids=set(),
         )
-        args = types.SimpleNamespace(mux_rate=3_760_000, schedule_pct_min=99, schedule_tolerance_pct=1)
-        result = timing.check_schedule(scan, args)
+        args = types.SimpleNamespace(
+            mux_rate=3_760_000, schedule_pct_min=99, schedule_tolerance_pct=1, unpadded_s=unpadded_s
+        )
+        return timing.check_schedule(scan, args)
+
+    def test_unpadded_start_is_graded(self):
+        result = self.check()
         self.assertFalse(result[2], result)
         self.assertEqual(result[4]["count"], 5)
+
+    def test_an_allowed_unpadded_start_is_not_graded(self):
+        result = self.check(unpadded_s=0.08)
+        self.assertTrue(result[2], result)
+        self.assertEqual(result[4]["count"], 3)
+        self.assertEqual(result[4]["unpadded_s"], 0.08)
+        # Padded from the first slot: nothing is left out.
+        self.assertFalse(self.check(first_null=0, unpadded_s=0.08)[2])
+
+    def test_position_leaves_out_an_allowed_unpadded_start(self):
+        scan = types.SimpleNamespace(
+            pcr=[(index, i * 1_080_000) for i, index in enumerate([0, 1, 2, 102, 202, 302])], first_null=2
+        )
+        args = types.SimpleNamespace(adjacent_packets=1, adjacent_pct_max=1.0, unpadded_s=None)
+        self.assertFalse(timing.check_position(scan, args)[2])
+        args.unpadded_s = 4.0
+        self.assertTrue(timing.check_position(scan, args)[2])
+
+    def test_padding_that_comes_late_or_never_fails(self):
+        self.assertFalse(self.check(unpadded_s=0.07)[2])
+        self.assertFalse(self.check(first_null=None, unpadded_s=0.08)[2])
 
 
 class Rate(unittest.TestCase):

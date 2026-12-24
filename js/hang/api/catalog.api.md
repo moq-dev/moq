@@ -712,6 +712,21 @@ export const TimelineSchema: ZodMiniObject<{
 	interval: ZodMiniOptional<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>;
 }, $strip>;
 
+export class TooLarge extends Error {
+	constructor(limit: number);
+	readonly limit: number;
+}
+
+export class TooManyIncludes extends Error {
+	constructor(limit: number);
+	readonly limit: number;
+}
+
+export class TooManyRenditions extends Error {
+	constructor(limit: number);
+	readonly limit: number;
+}
+
 export type Transcript = infer<typeof TranscriptSchema>;
 
 export const TranscriptSchema: ZodMiniObject<{

@@ -16,6 +16,9 @@ pub(super) const MAX_ACK_ONLY: usize = 256;
 
 /// The packets sent in one space that are not yet acknowledged or declared lost.
 ///
+/// Packets are numbered as they are sent, so those of each address the path had form one run of
+/// packet numbers, starting at its [`PathData::first_packet`](super::PathData::first_packet).
+/// They stay for at most two addresses at once, as `Conn::migrate` takes those of any other.
 /// Ack-eliciting packets are bounded by the congestion window plus loss probes. Once 1-RTT
 /// backoff reaches its cap, probes are PINGs sharing the keep-alive history of at most
 /// [`MAX_TRACKED_PROBES`](super::MAX_TRACKED_PROBES) packets.
@@ -50,9 +53,32 @@ impl SentPackets {
 
 	/// Remove and return the entry for `pn`.
 	pub(super) fn remove(&mut self, pn: u64) -> Option<SentPacket> {
-		let packet = self.packets.remove(pn)?;
+		// Returned apart from the chunks' below, as one return of either would copy each packet twice
+		if self.packets.is_sparse()
+			&& let Some(packet) = self.remove_sparse(pn)
+		{
+			return Some(packet);
+		}
+		let packet = self.packets.remove_dense(pn)?;
 		self.in_flight -= usize::from(packet.size != 0);
 		Some(packet)
+	}
+
+	#[cold]
+	#[inline(never)]
+	fn remove_sparse(&mut self, pn: u64) -> Option<SentPacket> {
+		let packet = self.packets.remove_sparse(pn)?;
+		self.in_flight -= usize::from(packet.size != 0);
+		Some(packet)
+	}
+
+	/// Remove and return the entries in `range`, in increasing packet-number order.
+	pub(super) fn take_range(&mut self, range: impl RangeBounds<u64>) -> Vec<(u64, SentPacket)> {
+		let numbers: Vec<u64> = self.range(range).map(|(pn, _)| pn).collect();
+		numbers
+			.into_iter()
+			.map(|pn| (pn, self.remove(pn).expect("listed above")))
+			.collect()
 	}
 
 	/// Return the entry for `pn`.

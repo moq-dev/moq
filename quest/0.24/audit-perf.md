@@ -31,8 +31,8 @@ Previous run: [moq-dev/moq#12746](https://github.com/moq-dev/moq/pull/12746)
   `19b68cf50a` (2026-12-13) until
   [moq-dev/moq#12749](https://github.com/moq-dev/moq/issues/12749) restores the
   Weekly upload; read any newer weekly paired comparison first.
-- The Instructions workflow's `kixel-metrics` artifacts (30-day retention,
-  `ubuntu-24.04`) are the regression signal. Counts compare only within one
+- The Instructions workflow's counts (`ubuntu-24.04`), which `quest query` reads
+  as job `instructions`, are the regression signal. Counts compare only within one
   swole fingerprint (the simulated CPU changed between 2026-12-13 and
   2026-12-20) and one swole `PROTOCOL` (`0.1.3` until
   `5cbbd4d66f`, then `549d8cb`, then `0.2.0` from `695c1770c5`). Across either
@@ -53,7 +53,7 @@ Pair it with the last cut, keeping the evidence outside the checkout, and
 record `/proc/loadavg` around each run:
 
 ```bash
-sh/rs/instructions.sh compare origin/release   # x86_64; Valgrind
+sh/rs/instructions.sh compare origin/release   # x86_64; SwoleSim
 BENCH_ARTIFACTS=<scratch> just bench-relay origin/release "quic ws"
 bun bench/browser/micro.ts --bench frames --out <scratch>/frames.json base=<release> current=. aa=.
 nix develop --command just bench-kuic compare --hardware --base origin/release  # on the quiet measurement host when the diff falls within rs/kuic/AGENTS.md's measurement scope
@@ -138,8 +138,7 @@ rose at most 5.9%. Recheck only if they grow with a sweep:
   [moq-dev/moq#12711](https://github.com/moq-dev/moq/issues/12711), kuic
   congestion control under bufferbloat is
   kuic CC sim, and `js/qmux`'s
-  `TransformStream` and `Array.shift()` are
-  [JS qmux perf](/quest/m4/js-qmux-perf.md).
+  `TransformStream` and `Array.shift()` are gone.
 - Settled, do not recheck: per-keyframe copies in `find_sps` /
   `find_sequence_header` (one per GoP); `moq-archive` `Object::encode`'s two
   copies (recording bitrate); TS passthrough's queue size (O(1) since

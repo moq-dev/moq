@@ -5,7 +5,7 @@
 When a connection's credential changes (a `tokens` Signal in `@moq/net`, the
 `Tokens` a `moq_tokio::Connection` presents) and the live session cannot
 carry it in band, the connection hands over through
-[`handover()`](/quest/m3/session-handover.md), establishing the session on
+[the session handover](https://github.com/moq-dev/moq/pull/12999), establishing the session on
 the new credential before it closes the old one, so a room participant's
 broadcasts stay announced throughout, as a second client observes, and
 viewers' subscriptions carry over as the handover guarantees.
@@ -28,11 +28,14 @@ refuses.
 - Reproduce first as a connection test in each language: a credential replaced on a
   lite-06 session leaves a window with no established session.
 - Decided 2026-12-05 (maintainer, `/quest-plan` of
-  [the session handover](/quest/m3/session-handover.md)): ✅ the switch calls the
+  [the session handover](https://github.com/moq-dev/moq/pull/12999)): ✅ the switch calls the
   same path as the public `handover()`, which that quest builds, so a `tokens`
   caller never decides itself whether the session carries the credential
   (rejected: leaving `tokens` callers to call `handover()` themselves, which
-  makes them branch on the version and `urlAuth`). Mind the pitfalls found
+  makes them branch on the version and `urlAuth`). Amended 2026-12-21: there is
+  no public `handover()`, so this calls the internal entry points that PR added:
+  `Reconnect::handover` in `rs/moq-net/src/reconnect.rs` (drop its
+  `expect(dead_code)`) and `Reload.handover` in `js/net/src/connection/reload.ts`. Mind the pitfalls found
   while planning it: do not present the replacement on AUTH where the
   session cannot carry it (or the `Unsupported` verdict in
   `js/net/src/connection/tokens.ts` and `rs/moq-net/src/auth/tokens.rs` ends
@@ -53,11 +56,7 @@ refuses.
 
 Remotes already stay on screen through your own connection blip (`js/room`),
 but not your own broadcast as others see it.
-[Rust tokens carry the credential in the URL](/quest/m4/tokens-url-auth.md) is
+[Rust tokens carry the credential in the URL](/quest/0.24/tokens-url-auth.md) is
 the Rust side of replacing a credential on redial.
 
-Public API: none beyond the handover's. Wire: none.
-
-## Required
-
-- [Session handover](/quest/m3/session-handover.md) - the `handover()` path this calls
+Public API: none. Wire: none.

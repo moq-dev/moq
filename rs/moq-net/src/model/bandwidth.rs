@@ -315,7 +315,6 @@ enum Kind {
 /// One connection's registry and the estimate it divides.
 #[derive(Clone)]
 struct Divider {
-	cap: bool,
 	estimate: Source,
 	registry: kio::Producer<Registry>,
 }
@@ -356,7 +355,6 @@ impl Divider {
 	fn new(estimate: Consumer) -> Self {
 		Self {
 			estimate: estimate.into(),
-			cap: false,
 			registry: kio::Producer::default(),
 		}
 	}
@@ -454,7 +452,6 @@ impl Divider {
 
 		Ok(Claim {
 			share: Share {
-				cap: self.cap,
 				estimate,
 				registry: self.registry.consume(),
 				grants,
@@ -504,34 +501,9 @@ impl Allocator {
 			};
 			// A connection passed twice claims once, or its track would compete with itself.
 			for divider in flat {
-				if let Some(known) = dividers
-					.iter_mut()
-					.find(|known| known.registry.is_clone(&divider.registry))
-				{
-					// An explicit connection takes precedence over the same budget used as a cap.
-					known.cap &= divider.cap;
-				} else {
+				if !dividers.iter().any(|known| known.registry.is_clone(&divider.registry)) {
 					dividers.push(divider);
 				}
-			}
-		}
-		Self(Kind::Lowest(dividers.into()))
-	}
-
-	/// Limit this allocator by a second budget shared across the same reservations.
-	/// The cap divides by demand and priority, but only the underlying connections
-	/// determine whether a sender can stop and rely on probing to resume.
-	/// An unavailable cap leaves the connection grants unchanged. If neither
-	/// has an estimate, grant the reservation ceiling so a sender can ramp
-	/// back up instead of holding a departed viewer's last rate.
-	pub fn capped(&self, cap: &Self) -> Self {
-		let mut dividers = self.dividers().to_vec();
-		for divider in cap.dividers() {
-			if !dividers.iter().any(|known| known.registry.is_clone(&divider.registry)) {
-				dividers.push(Divider {
-					cap: true,
-					..divider.clone()
-				});
 			}
 		}
 		Self(Kind::Lowest(dividers.into()))
@@ -551,7 +523,6 @@ impl Allocator {
 	pub(crate) fn with_estimate(&self, estimate: Option<Consumer>) -> Self {
 		match &self.0 {
 			Kind::One(divider) => Self(Kind::One(Divider {
-				cap: divider.cap,
 				estimate: estimate
 					.unwrap_or(Consumer {
 						inner: Inner::Unavailable,
@@ -575,7 +546,7 @@ impl Allocator {
 	/// from [`lowest`](Self::lowest) it overrides every connection's.
 	pub fn set_target(&self, target: Option<Rate>) {
 		for divider in self.dividers() {
-			if !divider.cap && divider.retarget(target).is_err() {
+			if divider.retarget(target).is_err() {
 				unreachable!("an allocator's registry has no limit")
 			}
 		}
@@ -785,8 +756,6 @@ impl Drop for Claim {
 /// among those reading the track while any does, else among every one with an estimate.
 #[derive(Default)]
 struct Lowest {
-	/// An independent cap does not count as another network reader.
-	cap: Option<Rate>,
 	/// The lowest slice of a connection reading the track, and whether every such one probes.
 	read: Option<(Rate, bool)>,
 	/// The lowest slice of any connection with an estimate, and whether every one probes.
@@ -802,10 +771,6 @@ impl Lowest {
 		let Some(reading) = reading else {
 			return;
 		};
-		if reading.cap {
-			self.cap = self.cap.into_iter().chain(reading.rate).min();
-			return;
-		}
 		self.reader |= reading.read;
 		let Some(rate) = reading.rate else {
 			return;
@@ -830,7 +795,7 @@ impl Lowest {
 
 	/// The slice followed, or `None` while none of the connections it follows has an estimate.
 	fn rate(&self) -> Option<Rate> {
-		self.followed().map(|(rate, _)| rate).into_iter().chain(self.cap).min()
+		self.followed().map(|(rate, _)| rate)
 	}
 
 	/// Whether every connection counted toward [`Self::rate`] is probed, so it can rise.
@@ -1151,7 +1116,6 @@ impl Target {
 /// A share's view of the estimate it divides.
 #[derive(Clone)]
 struct Share {
-	cap: bool,
 	/// What's being divided, which may itself be a share.
 	estimate: Consumer,
 	registry: kio::Consumer<Registry>,
@@ -1180,8 +1144,7 @@ impl Share {
 			.grants
 			.slice(&self.registry, estimate.unwrap_or(Rate::ZERO), self.id)?;
 		Some(Reading {
-			cap: self.cap,
-			rate: estimate.map(|_| slice.rate).or(self.cap.then_some(slice.max)),
+			rate: estimate.map(|_| slice.rate),
 			read: slice.read,
 		})
 	}
@@ -1247,7 +1210,6 @@ impl Share {
 /// One connection's view of a claim.
 #[derive(Copy, Clone)]
 struct Reading {
-	cap: bool,
 	/// Its slice, `None` while the connection has no estimate.
 	rate: Option<Rate>,
 	/// Whether the connection reads the claim's track.
@@ -1258,7 +1220,6 @@ struct Reading {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 struct Slice {
 	rate: Rate,
-	max: Rate,
 	/// Whether the connection reads the claim's track, so it counts toward the others'
 	/// division rather than reporting what it would get back.
 	read: bool,
@@ -1492,12 +1453,10 @@ impl Plan {
 		match entry.state {
 			track::DemandState::Active => Some(Slice {
 				rate: Rate::from_bps(entry.grant),
-				max: entry.want.max,
 				read: true,
 			}),
 			track::DemandState::Idle => Some(Slice {
 				rate: Rate::from_bps(self.rejoin(entry.want)),
-				max: entry.want.max,
 				read: false,
 			}),
 			track::DemandState::Closed => None,

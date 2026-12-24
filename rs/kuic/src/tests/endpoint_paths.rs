@@ -220,6 +220,28 @@ fn path_cids_route_to_their_path() {
 	endpoint.assert_routes();
 }
 
+/// A datagram is handled up to the `max_udp_payload_size` the endpoint advertises, on any path
+#[test]
+fn datagrams_over_the_advertised_size_are_dropped() {
+	let _guard = subscribe();
+	for max in [1200, crate::endpoint::Config::default().max_udp_payload_size, 9000] {
+		let config = crate::endpoint::Config {
+			max_udp_payload_size: max,
+			..crate::endpoint::Config::default()
+		};
+		let mut endpoint = Endpoint::new(config, true).unwrap();
+		let (ch, _conn) = dial(&mut endpoint);
+		for path in [PathId::ZERO, PathId(1)] {
+			let id = issue(&mut endpoint, ch, path, 1)[0].id;
+			// `route_datagram` starts with 64 bytes
+			let mut tail = vec![0; usize::from(max) - 64];
+			assert_eq!(route_datagram(&mut endpoint, server(), &id, &tail), Some((ch, path)));
+			tail.push(0);
+			assert_eq!(route_datagram(&mut endpoint, server(), &id, &tail), None);
+		}
+	}
+}
+
 /// Connection IDs come from one space whichever path holds them: never one twice, and the space
 /// fills, refusing new connections and then issuing no more, counting every path's
 #[test]

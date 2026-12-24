@@ -632,7 +632,8 @@ Sender identity comes from the broadcast path.
 
 # Security Considerations
 - **Path containment**: `broadcast` references ({{field-broadcast}}), `include` references ({{include}}), and `echo` paths ({{media-stats}}) resolve strictly within the consumer's authorized root; consumers MUST reject any reference escaping above that root rather than clamping it.
-- **Untrusted catalog & container metadata**: catalogs, codec `description` blobs, `cmaf` `init` segments, and text cues (`vtt`/`ttml`) are attacker-controlled input passed to decoders and parsers. Consumers MUST reject duplicate JSON keys, out-of-range fields, and malformed renditions ({{malformed}}), and bound catalog/track/group sizes before allocating buffers.
+- **Untrusted catalog & container metadata**: catalogs, codec `description` blobs, `cmaf` `init` segments, and text cues (`vtt`/`ttml`) are attacker-controlled input passed to decoders and parsers. Consumers MUST reject duplicate JSON keys, out-of-range fields, and malformed renditions ({{malformed}}), and bound track and group sizes before allocating buffers.
+- **Catalog limits**: a consumer MUST refuse a catalog snapshot over 1 MiB (1048576 bytes) of uncompressed JSON before parsing it, and a catalog listing over 256 renditions across `video`, `audio`, `text`, and `thumbnail`. An `include` ({{include}}) is not a rendition, and its broadcast's catalog is limited separately, but a consumer may open one catalog per `include`, so it MUST also refuse a catalog listing over 256 of them. A publisher MUST NOT publish a catalog over any of these limits.
 - **Feedback and statistics**: `.echo` broadcasts and `stats.json` carry no authentication beyond MoQ publish/subscribe authorization; receivers MUST NOT trust reported metrics for security or billing decisions.
 - **Transport security**: confidentiality and integrity rely on the underlying {{moql}} transport or end-to-end encryption; catalog metadata itself is visible to relays unless encrypted.
 
@@ -650,6 +651,7 @@ This document has no IANA actions.
 {:numbered="false"}
 
 - Defined the range of video `framerate` and the meaning of zero.
+- Limited a catalog to 1 MiB of JSON, 256 renditions, and 256 `include`s.
 - Added the optional `thumbnail` section for still image renditions ({{thumbnail}}).
 - Restricted the VP9 full-range flag to `00` or `01`.
 - Added optional audio rendition `lang` and grouped MSF audio alternatives by language.

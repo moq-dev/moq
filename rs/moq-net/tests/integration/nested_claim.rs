@@ -15,7 +15,7 @@ use support::AppendNext;
 
 use std::time::Duration;
 
-use moq_net::{Prefix, Prefixes, Version, origin, track};
+use moq_net::{Error, Prefix, Prefixes, StreamError, Version, origin, track};
 use support::harness::{MockConnectOptions, MockPair, connect_mock};
 
 fn produce_origin(hop: u64) -> origin::Producer {
@@ -108,6 +108,55 @@ async fn a_nested_broadcast_wins_over_the_claim_above_it() {
 			"derived",
 			"source node {source_hop}, derivative node {derived_hop}"
 		);
+	}
+}
+
+/// Only `cam.hang` is published, and a viewer one or two relays away asks for a path nested
+/// beneath it. The claim covers the path, so each relay forwards the request, but its publisher
+/// has nothing there: it answers `NOT_FOUND`, which ends the reader at once on every stream
+/// rather than wait at a relay for routes that never move.
+#[kio::test]
+async fn an_unserved_path_beneath_a_broadcast_is_not_found() {
+	const NESTED: &str = "cam.hang/transcode.hang";
+	fn absent<T>(res: moq_net::Result<T>) -> bool {
+		matches!(res, Err(Error::Stream(StreamError::NotFound)))
+	}
+	for relays in [1, 2] {
+		let publisher = produce_origin(10);
+		let _published = publish(&publisher, "cam.hang", "source");
+		let mut last = publisher;
+		let mut links = Vec::new();
+		for hop in 0..=relays {
+			let next = produce_origin(20 + hop);
+			links.push(link(&last, &next).await);
+			last = next;
+		}
+		settle().await;
+
+		// The path stays reachable optimistically: a claim asserts capability, not inventory.
+		let request = async || last.consume().request(NESTED, None).await.unwrap();
+		let answers = async {
+			let track = request().await.track("video").unwrap();
+			assert!(absent(track.info().await), "TRACK through {relays} relays");
+			let subscription = request().await.track("video").unwrap().subscribe(None);
+			let read = async { subscription.await?.recv_group().await };
+			assert!(absent(read.await), "SUBSCRIBE through {relays} relays");
+			let mut tracks = request().await.tracks().unwrap();
+			let listed = loop {
+				match tracks.next().await {
+					Ok(Some(_)) => {}
+					end => break end,
+				}
+			};
+			assert!(absent(listed), "TRACKS through {relays} relays");
+			let mut datagrams = request().await.datagrams("chat").unwrap();
+			assert!(absent(datagrams.recv().await), "DATAGRAMS through {relays} relays");
+		};
+		kio::clock::timeout(Duration::from_secs(1), answers)
+			.await
+			.expect("an unserved path must not wait");
+		// The broadcast above it serves on.
+		assert_eq!(first(&last, "cam.hang").await, "source");
 	}
 }
 

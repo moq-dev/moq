@@ -75,6 +75,7 @@ bench-shard $SHARDS="0 1 4 16" $CONNECTIONS="16 64 256":
 # stacks (cpu), hardware instructions and fixed-period stacks (instructions), or
 # jemalloc heap and churn (heap), over one transport (quic, ws, wss, tcp, or tls).
 # Example: `just bench-profile "cpu heap" fanout-heavy 4`, or `just bench-profile cpu chat 4 tokio-workers "" ws`.
+# The `idle` workload reports relay memory per idle connection: `just bench-profile heap idle 4`.
 bench-profile $MODES $WORKLOAD="fanout" $WORKERS="1 4 16" $RUNTIME="tokio-workers" $BASE="" $TRANSPORT="quic":
     BENCH_PROFILE_MODES="$MODES" BENCH_PROFILE_WORKLOAD="$WORKLOAD" BENCH_PROFILE_WORKERS="$WORKERS" BENCH_PROFILE_RUNTIME="$RUNTIME" BENCH_BASE="$BASE" BENCH_PROFILE_TRANSPORT="$TRANSPORT" bench/run.sh --profile
 
@@ -98,8 +99,7 @@ install:
 # Lints, compiles, and tests only the packages the branch changed plus
 # everything depending on them; `check --all` is the unscoped suite. BASE
 # defaults to the PR base, then a main/release upstream, then origin/main.
-# Rust's test build doubles as the clippy gate, with a targeted default-media
-# lint for cfgs hidden by the device features (see sh/rs/select.sh).
+# Rust's test build doubles as the clippy gate (see sh/rs/select.sh).
 
 # Lint, compile, and test what the branch changed since BASE, plus its dependents.
 # A Rust phase that already passed here on the same inputs is skipped; CHECK_RERUN=1 runs it.
@@ -107,8 +107,7 @@ check $BASE="":
     sh/dispatch.sh check "$BASE"
 
 # The landing worker runs this gate in one job. The test build also enforces
-# clippy; a separate lint covers media tests with default features. The
-# feature matrix and optimized bindings run
+# clippy. The feature matrix, the WASI lint, and optimized bindings run
 # nightly. Missing tools fail under CI_STRICT. The host
 # land gate also sets CHECK_FAIL_FAST=1, so a failing batch stops at its first
 # failed module.
@@ -123,7 +122,8 @@ ci $BASE="":
 gate *modules:
     CHECK_MODULES={{ quote(modules) }} just ci --all
 
-# Diff every published API against its last release: `just api-diff [--deny] [--changed=BASE] [rust|js|ffi]...`.
+# Diff every published API against its last release: `just api-diff [--deny] [--changed=BASE] [rust|js|ffi|floors]...`.
+# `floors` treats a raised minimum Python, Rust, or JS engine as a break.
 # `--deny` fails on any break, as backports into `release` must; `--changed=BASE` diffs only what the diff since BASE can change.
 [positional-arguments]
 api-diff *args:

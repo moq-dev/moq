@@ -391,6 +391,9 @@ assert.equal(build.jobs.build.outputs.nvidia, "${{ steps.nvidia.outputs.affected
 assert.equal(build.on.workflow_call.outputs.nvidia.value, "${{ jobs.build.outputs.nvidia }}");
 assert.equal(step("Gate").if, release);
 assert.match(step("Gate").run, /just gate$/m);
+// No Nightly follows a backport, so its group builds the feature shapes `main` leaves to Nightly.
+assert.equal(step("Isolated features").if, release);
+assert.match(step("Isolated features").run, /just rs::no-async rs::net-fuzz rs::media-defaults$/);
 assert.equal(step("API diff").if, undefined);
 assert.match(step("API diff").run, /^args=\(--deny\)$/m);
 assert.match(step("API diff").run, /^exec nix develop --command just api-diff "\$\{args\[@\]\}"$/m);
@@ -595,7 +598,7 @@ for (const checkout of request.steps.filter((step: { uses?: string }) => step.us
 }
 
 // Platform runs its native suites over every package, and Nightly runs it on main.
-assert.deepEqual(Object.keys(platform.jobs).sort(), ["macos", "windows"]);
+assert.deepEqual(Object.keys(platform.jobs).sort(), ["macos", "post", "windows"]);
 assert.equal(nightly.jobs.platform.uses, "./.github/workflows/platform.yml");
 assert.deepEqual(platform.on.push.branches, ["release"]);
 
@@ -653,6 +656,9 @@ assert.deepEqual(
 	features.jobs.features.strategy.matrix.recipe,
 	shards.map((shard) => `rs features ${shard}`),
 );
+// The queue's Rust modules overlap only when both are set: the lanes, and the jobs to run them.
+assert.equal(build.jobs.build.env.CHECK_PARALLEL_RUST, "1");
+assert.equal(build.jobs.build.env.CHECK_JOBS, "6");
 // Nightly runs the whole gate over every package on a GitHub-hosted runner.
 // The exact command: `just gate -rs` would skip a module.
 assert.match(nightly.jobs.gate.steps.at(-1).run, /^exec nix develop --command just gate$/m);

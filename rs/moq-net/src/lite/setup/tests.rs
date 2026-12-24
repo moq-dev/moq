@@ -525,3 +525,24 @@ fn track_resync_needs_two_empty_offers() {
 		}
 	}
 }
+
+/// Leaving a session sends no GOAWAY while the peer may be a relay, an older one taking it for
+/// the whole node draining, and sends one to a peer known to be a leaf.
+#[test]
+fn leaving_spares_only_a_possible_relay_a_goaway() {
+	let node = Some(crate::route::NodeName::new(crate::NodeId::new(7).unwrap()));
+	for (declared, sends) in [(None, false), (Some(node), false), (Some(None), true)] {
+		let peer = PeerSetup::new(false, crate::transport::Address::Setup);
+		let (handle, protocol) = crate::goaway::Handle::new(true);
+		let handle = handle.with_relay(peer.relay());
+		if let Some(node) = declared {
+			peer.set(Setup {
+				node,
+				..Default::default()
+			})
+			.unwrap();
+		}
+		handle.leave().unwrap();
+		assert_eq!(protocol.poll_triggered(&kio::Waiter::noop()).is_ready(), sends);
+	}
+}

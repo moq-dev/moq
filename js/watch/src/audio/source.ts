@@ -81,6 +81,9 @@ export class Source {
 	readonly #origin = new Signal<Origin | undefined>(undefined);
 	/** The timeline origin of the catalog snapshot the selection came from, set with it. @internal */
 	readonly origin: Getter<Origin | undefined> = this.#origin;
+	readonly #from = new Signal<Broadcast | undefined>(undefined);
+	/** The broadcast whose catalog the selection came from, set with it. @internal */
+	readonly from: Getter<Broadcast | undefined> = this.#from;
 	readonly #snapshot = new Signal<number | undefined>(undefined);
 	/** The sequence of the catalog snapshot the selection came from, set with it. @internal */
 	readonly snapshot: Getter<number | undefined> = this.#snapshot;
@@ -120,7 +123,9 @@ export class Source {
 			const matches = (name: string) => Number(renditions[name].lang?.toLowerCase() === lang);
 			order.sort((a, b) => matches(b) - matches(a));
 		}
-		const tag = broadcast ? { origin: effect.get(broadcast.origin), snapshot: effect.get(broadcast.snapshot) } : {};
+		const tag = broadcast
+			? { broadcast, origin: effect.get(broadcast.origin), snapshot: effect.get(broadcast.snapshot) }
+			: {};
 		this.#probe.run(effect, renditions, (candidates) => choose(candidates, target, languages), order, tag);
 	}
 
@@ -128,9 +133,10 @@ export class Source {
 		const target = effect.get(this.in.target);
 
 		const available = effect.get(this.#out.available);
-		const { origin, snapshot } = effect.get(this.#probe.tag);
+		const { broadcast, origin, snapshot } = effect.get(this.#probe.tag);
 		const track = choose(available, target, globalThis.navigator?.languages ?? []);
 		// Even an empty selection belongs to its catalog, so a seek to it moves on.
+		effect.set(this.#from, broadcast);
 		effect.set(this.#origin, origin);
 		effect.set(this.#snapshot, snapshot);
 		if (track === undefined) return;

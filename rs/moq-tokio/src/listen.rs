@@ -127,8 +127,8 @@ pub struct Config {
 
 	/// Restrict the server to specific MoQ protocol version(s).
 	///
-	/// By default, the server accepts every supported version except the work-in-progress
-	/// the partial `moq-transport-23`.
+	/// By default, the server accepts every supported version except the partial
+	/// `moq-transport-23`.
 	/// Use this to restrict to specific versions, e.g. `--listen-version moq-lite-02`.
 	/// Can be specified multiple times to accept a subset of versions.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -287,14 +287,24 @@ pub struct Reset {
 	#[usage(value_hint = usage_rs::ValueHint::FilePath)]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub secret: Option<std::path::PathBuf>,
+
+	/// The role of this listener among those configured with the same secret, or `None`
+	/// for the secret's own key. Exposed via the private `_relay` feature for
+	/// `moq-relay`'s cluster listener.
+	#[cfg(any(feature = "_relay", test))]
+	#[usage(skip)]
+	#[serde(skip)]
+	pub label: Option<String>,
 }
 
 impl std::fmt::Debug for Reset {
 	/// Redact an inline key: the relay traces its whole resolved config.
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.debug_struct("Reset")
-			.field("secret", &self.secret.as_deref().map(crate::secret::Redacted))
-			.finish()
+		let mut s = f.debug_struct("Reset");
+		s.field("secret", &self.secret.as_deref().map(crate::secret::Redacted));
+		#[cfg(any(feature = "_relay", test))]
+		s.field("label", &self.label);
+		s.finish()
 	}
 }
 
@@ -619,7 +629,9 @@ impl Config {
 			preferred_v4,
 			preferred_v6,
 			lb,
-			reset: Reset { secret: reset_secret },
+			reset: Reset {
+				secret: reset_secret, ..
+			},
 			// Served by `Server` on the caller's runtime, never by a QUIC listener.
 			tcp: _,
 			#[cfg(unix)]
@@ -671,6 +683,7 @@ mod tests {
 		let key = "00".repeat(32);
 		let reset = Reset {
 			secret: Some(key.clone().into()),
+			..Default::default()
 		};
 		let forward = Forward {
 			key: Some(key.clone().into()),

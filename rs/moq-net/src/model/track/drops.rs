@@ -1,5 +1,6 @@
 use super::*;
 use crate::clock::Instant;
+use crate::util::{WindowMap, WindowSet};
 
 /// A peer can fragment a track even without an expiry window. Keep the highest final
 /// verdicts independently of the media budget, including across eviction of their groups.
@@ -10,7 +11,7 @@ pub(in super::super) const MAX_FINAL_RUNS: usize = 1024;
 /// Round up from the first insert so contiguous skips cost about 64 dates per lifetime.
 #[derive(Default)]
 pub(super) struct Fresh {
-	pub(super) runs: RangeMap<u64, Instant>,
+	pub(super) runs: WindowMap<Instant>,
 	/// Ranges grouped by expiry deadline so [`Self::prune`] touches only expired buckets
 	/// instead of scanning every fresh run. Rebuilt when overwritten/removed entries accumulate.
 	by_expiry: BTreeMap<Instant, Vec<ops::Range<u64>>>,
@@ -178,24 +179,41 @@ impl Fresh {
 	}
 }
 
+/// A verdict the track carries in full: every key given up as `hole`, skipped, or finished here.
+struct Verdict {
+	groups: ops::Range<u64>,
+	hole: Hole,
+	/// When its runs expire, `None` when they never do.
+	expires: Option<u64>,
+}
+
 /// Keys the upstream publisher or producer gave up, together with their change index, expiry
 /// timestamps, pool billing, and reclaimed-run ledger.
+///
+/// Every index is a flat window rather than a B-tree: a feed with sparse timestamps skips the
+/// keys between any two groups, so each group adds a run at the top of every index and, once
+/// [`MAX_FINAL_RUNS`] fill up, trims one at the bottom. A received copy holds at most that many
+/// final runs and [`ledger::MAX_RUNS`] stale ones, which bounds what a run in the middle shifts.
 #[derive(Default)]
 pub(super) struct Drops {
+	/// The last verdict that left nothing more to record, so repeating it costs a comparison
+	/// however many finished groups it names. Only the last one, never a history. Locked on its
+	/// own, since writing the track's state wakes its readers.
+	last: Mutex<Option<Verdict>>,
 	/// Keys the upstream publisher gave up, with why: an incoming SUBSCRIBE_SKIP or
 	/// SUBSCRIBE_DROP, or a producer cut. Kept apart from the cache so reclaiming a slot
 	/// cannot erase a disposition a relay must forward, and as ranges so a wide one costs
 	/// one entry.
-	pub(super) map: RangeMap<u64, Hole>,
+	pub(super) map: WindowMap<Hole>,
 	/// The keys in `map` no budget takes back, skips and final drops, as coalesced runs: a
 	/// stale drop says nothing of a reader wider than the budget it was judged under.
-	pub(super) gone: RangeSet<u64>,
+	pub(super) gone: WindowSet,
 	/// Coalesced union of `gone` and `old`, materialized lazily on the first stale drop and
-	/// cleared only once `map` empties so `cover` stays O(log n) without paying extra B-tree
-	/// churn on tracks with only final drops.
-	keys: Option<RangeSet<u64>>,
+	/// cleared only once `map` empties, so `cover` stays O(log n) and a track with only final
+	/// drops pays nothing for it.
+	keys: Option<WindowSet>,
 	/// Coalesced withdrawable stale runs. Pressure can seek past all final verdicts.
-	pub(super) old: RangeSet<u64>,
+	pub(super) old: WindowSet,
 	/// Number of verdicts in `map` covered by `gone`, including a pre-07 drop with no budget.
 	pub(super) finals: usize,
 	/// Bumped on every insert or removal in `map`, so a cursor rescans it only after a change.
@@ -206,10 +224,10 @@ pub(super) struct Drops {
 	pub(super) changes: ledger::Changes,
 	/// Expiry ticks rounded to a quarter window. Keep the two kinds separate so a
 	/// refresh can split an expiry entry without charging a final run to the pool.
-	pub(super) born: RangeMap<u64, u64>,
+	pub(super) born: WindowMap<u64>,
 	/// A finite publisher Max Age protects fresh skips independently of idle expiry.
 	pub(super) fresh: Fresh,
-	old_born: RangeMap<u64, u64>,
+	old_born: WindowMap<u64>,
 	/// Lower bound on the next expiry in either index.
 	pub(super) oldest: Option<u64>,
 	/// Only stale verdicts and their expiry entries can pay eviction debt.
@@ -227,9 +245,81 @@ impl Drops {
 		}
 	}
 
+	/// When a run given up now expires, rounded up to a quarter window. `None` when none does.
+	fn expiry(pool: &cache::Pool) -> Option<u64> {
+		let max_ticks = pool.expiry_ticks();
+		if max_ticks == u64::MAX {
+			return None;
+		}
+		let quarter = (max_ticks / 4).max(1);
+		let next = (pool.now() / quarter).saturating_add(1).saturating_mul(quarter);
+		Some(next.saturating_add(max_ticks))
+	}
+
+	/// Whether giving `groups` up as `hole` now repeats the [last](Self::remember) verdict.
+	pub(super) fn repeats(&self, groups: &ops::Range<u64>, hole: &Hole, pool: &cache::Pool) -> bool {
+		let last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+		last.as_ref().is_some_and(|last| {
+			last.hole == *hole
+				&& last.groups.start <= groups.start
+				&& groups.end <= last.groups.end
+				&& last.expires >= Self::expiry(pool)
+		})
+	}
+
+	/// Remember that the track carries `hole` on `groups` in full.
+	pub(super) fn remember(&self, groups: ops::Range<u64>, hole: Hole, pool: &cache::Pool) {
+		*self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(Verdict {
+			groups,
+			hole,
+			expires: Self::expiry(pool),
+		});
+	}
+
+	/// Forget the last verdict if it names any of `groups`, whose runs or cached groups change.
+	pub(super) fn forget_last(&mut self, groups: &ops::Range<u64>) {
+		let last = self.last.get_mut().unwrap_or_else(PoisonError::into_inner);
+		if last
+			.as_ref()
+			.is_some_and(|last| last.groups.start < groups.end && groups.start < last.groups.end)
+		{
+			*last = None;
+		}
+	}
+
+	/// The parts of `groups` giving them up as `hole` now would change: neither skipped, nor
+	/// carrying `hole` for as long as saying it now keeps it.
+	pub(super) fn unnamed(&self, groups: ops::Range<u64>, hole: &Hole, pool: &cache::Pool) -> RangeSet<u64> {
+		let mut left = RangeSet::new();
+		if groups.is_empty() {
+			return left;
+		}
+		left.insert(groups.clone());
+		let born = match hole.stale_budget() {
+			Some(_) => &self.old_born,
+			None => &self.born,
+		};
+		let expires = Self::expiry(pool);
+		for (run, given) in self.map.overlapping(&groups) {
+			let run = run.start.max(groups.start)..run.end.min(groups.end);
+			match expires {
+				_ if *given == Hole::Skip => left.remove(run),
+				_ if given != hole => {}
+				None => left.remove(run),
+				Some(expires) => {
+					for (dated, _) in born.overlapping(&run).filter(|(_, at)| **at >= expires) {
+						left.remove(dated.start.max(run.start)..dated.end.min(run.end));
+					}
+				}
+			}
+		}
+		left
+	}
+
 	/// Update `groups` to `hole` (or remove it when `None`), keeping the coalesced key sets,
 	/// change index, expiry schedule, revision counters, and pool bill aligned.
 	pub(super) fn change(&mut self, groups: ops::Range<u64>, hole: Option<Hole>, pool: &cache::Pool) {
+		self.forget_last(&groups);
 		// Reclaiming one exact final run (the steady-state trim path) touches no neighbors,
 		// changes neither stale count nor bill, and needs no overlapping scans.
 		if hole.is_none()
@@ -301,13 +391,7 @@ impl Drops {
 						other_born.remove(groups.clone());
 					}
 				}
-				let max_ticks = pool.expiry_ticks();
-				if max_ticks != u64::MAX {
-					let quarter = (max_ticks / 4).max(1);
-					let expires = (pool.now() / quarter)
-						.saturating_add(1)
-						.saturating_mul(quarter)
-						.saturating_add(max_ticks);
+				if let Some(expires) = Self::expiry(pool) {
 					born.insert(groups.clone(), expires);
 					self.oldest = Some(self.oldest.map_or(expires, |oldest| oldest.min(expires)));
 				}

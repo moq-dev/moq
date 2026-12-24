@@ -75,7 +75,7 @@ test-changed list:
 coverage package="":
     python3 ../sh/js/coverage.py '{{ package }}'
 
-# Run one net benchmark: broadcasts, forward, requests, fills, fill-probe, reader, frames, track, resume, observed, drift, ledger, bandwidth, replay, varint, lite-varint, priority, subscribe-drop, drop-drain, window-drop, publisher-update, refresh, compression, datagrams, routed-claims, consume-claims, origin-claims, exact-claims, initial-listing, watches, or timed-joins.
+# Run one net benchmark: broadcasts, forward, requests, fills, fill-probe, reader, frames, track, resume, observed, drift, ledger, bandwidth, replay, varint, lite-varint, priority, subscribe-drop, drop-drain, window-drop, recover-drops, publisher-update, refresh, compression, datagrams, routed-claims, consume-claims, origin-claims, exact-claims, initial-listing, watches, or timed-joins.
 bench name:
     uv run --no-project python ../sh/js/install.py frozen
     bun net/bench/{{ name }}.ts
@@ -83,7 +83,6 @@ bench name:
 # Sweep browser publisher fairness over backlog x viewers using the devShell's Chromium.
 serve-bench:
     uv run --no-project python ../sh/js/install.py frozen
-    bun check --no-script -p net/bench/tsconfig.json
     bun net/bench/serve-browser.ts
 
 # Sweep paced video frame distribution over decoders x readers.
@@ -100,6 +99,16 @@ qmux-record-bench:
 qmux-datagrams-bench:
     uv run --no-project python ../sh/js/install.py frozen
     bun qmux/bench/datagrams.ts
+
+# Sweep QMux stream sending over concurrent streams x payload size (median of 7 runs).
+qmux-send-bench:
+    uv run --no-project python ../sh/js/install.py frozen
+    bun qmux/bench/send.ts
+
+# Sweep QMux uploads over link rate x send buffer size, for throughput against urgent-frame latency.
+qmux-upload-bench:
+    uv run --no-project python ../sh/js/install.py frozen
+    bun qmux/bench/upload.ts
 
 # Sweep CMAF fragment decode over mdat bytes x declared sample count, including a hostile count.
 cmaf-bench:
@@ -124,7 +133,6 @@ build:
 # Compare eager and cold lazy WebSocket fallback setup in Chromium.
 qmux-bench:
     uv run --no-project python ../sh/js/install.py frozen
-    bun check --no-script -p net/bench/tsconfig.json
     bun net/bench/qmux.ts
 
 # Sweep manual-clock armed timers x due timers, with independent and shared abort scopes.
@@ -135,19 +143,16 @@ clock-bench:
 # Sweep buffered JSON stream reads over record count, payload size, and compression.
 json-stream-bench:
     uv run --no-project python ../sh/js/install.py frozen
-    bun check --no-script -p json/bench/tsconfig.json
     bun json/bench/stream.ts
 
 # Sweep snapshot codec cost over document size and changed keys.
 json-codec-bench:
     uv run --no-project python ../sh/js/install.py frozen
-    bun check --no-script -p json/bench/tsconfig.json
     bun json/bench/codec.ts
 
 # Compare the duplicate-refusing JSON frame parse against bare JSON.parse.
 json-parse-bench:
     uv run --no-project python ../sh/js/install.py frozen
-    bun check --no-script -p json/bench/tsconfig.json
     bun json/bench/parse.ts
 
 # Sweep a slow hang consumer's skipped groups against its warning traffic and catch-up time.
@@ -158,7 +163,6 @@ slow-group-bench:
 # Sweep a hang consumer's buffered groups, frames per group, publishers and players across arrival orders.
 buffered-bench:
     uv run --no-project python ../sh/js/install.py frozen
-    bun check --no-script -p hang/bench/tsconfig.json
     bun hang/bench/buffered.ts
 
 # Sweep the audio jitter estimator's held history against in-order and reordered frames.
@@ -189,7 +193,6 @@ e2ee-bench:
 # Sweep audio renditions x raw retention through native WebCodecs in Chromium.
 raw-audio-bench:
     uv run --no-project python ../sh/js/install.py frozen
-    bun check --no-script -p publish/bench/tsconfig.json
     bun publish/bench/audio.ts
 
 room-bench:

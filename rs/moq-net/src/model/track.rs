@@ -19,7 +19,7 @@ use std::sync::Mutex;
 
 use super::delivered::Delivered;
 use super::idle;
-use super::record::{Beside, Pending, Record, Report, SkipEnd, SkipLookup, Standing};
+use super::record::{Beside, Gap, Pending, Record, Report, SkipEnd, SkipLookup, Standing};
 use crate::ledger::{self, Ledger};
 
 use super::subscription;
@@ -940,6 +940,9 @@ pub(crate) struct CacheState {
 	// So a handler failing every time is asked again at most once per reader join, whatever
 	// the cache holds. Atomic so a join refills it under the read lock it already takes.
 	renewal_spent: AtomicBool,
+	// The created track that took over this queued metadata request, set as it closes: every
+	// handle still waiting here reads that track instead (see [`Request::hand_over`]).
+	successor: Option<kio::ConsumerPassive<TrackState>>,
 
 	// Ingress stats scope, inherited from a tagged [`broadcast::Producer`] or [`Request`].
 	// Every group written into the track meters against it, whether the publisher wrote
@@ -1145,20 +1148,22 @@ use cursor::{
 	Admitted, Cursor, DropCursor, Edge, Filter, LiveWalk, PresentationEdge, Published, Servable, Walk, WholeEdge,
 	since_of,
 };
-pub(super) use cursor::{FoldTerms, Live, Peeked, Scan};
+pub(super) use cursor::{FoldTerms, Live, Reservation, Scan};
 #[cfg(test)]
 use cursor::{Walked, below};
 pub(super) use expiry::{Coverage, settles};
 use expiry::{
 	Drift, FetchExpiry, GroupExpiry, Reading, Stale, Successor, Successors, Superseded, settled_from, settling,
 };
-use flight::{Admit, OpenGroups, commit_abort, is_stale, largest_ended, largest_live, poll_largest};
+use flight::{Admit, OpenGroups, commit_abort, commit_cut, is_stale, largest_ended, largest_live, poll_largest};
 pub(super) use flight::{
 	Board, Boarding, Bounds, Deferred, Failure, Refly, board, first_open, flies, flight_failed, hand_over, successor,
 };
 pub(crate) use flight::{Held, Hold, Received};
 #[cfg(test)]
 use futures::FutureExt;
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+pub(crate) use miss::{MissBench, MissRuns};
 pub use ordered::{Item, Ordered};
 pub(super) use ordered::{SkipCursor, SkipSource, queue_skips};
 pub(crate) use producer::Arrivals;

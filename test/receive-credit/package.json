@@ -7,7 +7,7 @@
 	},
 	"dependencies": {
 		"@moq/net": "workspace:*",
-		"@moq/web-transport": "^0.1.6"
+		"@moq/web-transport": "^0.2.0"
 	},
 	"devDependencies": {
 		"typescript": "7.1.2"

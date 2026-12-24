@@ -5,8 +5,8 @@ import { VarInt } from "./varint.ts";
 
 /** Decide the new receive-window limit to advertise (MAX_DATA / MAX_STREAM_DATA).
  *
- * Replenishes only when the remaining advertised window has dropped to at most
- * half, and always sets the new limit relative to bytes the application has
+ * Replenishes once the limit can rise by an eighth of the window, as Rust's kuic does,
+ * so a long round trip doesn't leave the peer stalled on it, and always sets the new limit relative to bytes the application has
  * actually **consumed** (`consumed` is cumulative) - never relative to bytes
  * received. That keeps the peer's send credit bounded to one `window` ahead of
  * the reader: a stalled reader stops advancing `consumed`, so the limit stops
@@ -15,9 +15,9 @@ import { VarInt } from "./varint.ts";
  * Returns the new limit, or `null` if no update is warranted.
  */
 export function replenishWindow(consumed: bigint, currentMax: bigint, window: bigint): bigint | null {
-	if (window === 0n) return null;
-	if (currentMax - consumed <= window / 2n) return consumed + window;
-	return null;
+	const next = consumed + window;
+	// At least a byte, so a tiny window never resends an unchanged limit.
+	return next - currentMax >= (window / 8n || 1n) ? next : null;
 }
 
 /** Connection-wide MAX_DATA waits, shared by all sending streams. */
@@ -155,8 +155,9 @@ export class Credit {
 		for (const { reject } of waiters) reject(this.#closed);
 	}
 
-	/** Get current available credit (max - used). */
+	/** Get current available credit (max - used), or none once closed. */
 	get available(): bigint {
+		if (this.#closed) return 0n;
 		const avail = this.#max - this.#used;
 		return avail > 0n ? avail : 0n;
 	}
@@ -217,7 +218,7 @@ export class Window {
 		if (end > this.#received) this.#received = end;
 	}
 
-	/** Return `bytes` of credit, marking an update pending once half the window is spent. */
+	/** Return `bytes` of credit, marking an update pending once {@link replenishWindow} finds one due. */
 	release(bytes: bigint): void {
 		if (bytes === 0n) return;
 		this.#consumed += bytes;

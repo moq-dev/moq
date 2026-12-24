@@ -49,6 +49,15 @@ fn route(node: NodeName) -> Wire {
 	}
 }
 
+/// [`route`], which the peer ranks as draining.
+fn draining(node: NodeName) -> Wire {
+	let Wire::Route { mut offer } = route(node) else {
+		unreachable!()
+	};
+	offer.draining = true;
+	Wire::Route { offer }
+}
+
 fn claim(above: u64) -> Claim<Attr> {
 	Claim {
 		item: Attr { epoch: 0, above },
@@ -347,8 +356,8 @@ async fn removal_retires_only_the_named_subtree_even_when_the_root_overflows() {
 	routed.receive(Wire::End { id: 2, lost: false }).unwrap();
 }
 
-/// What the peer sends counts against the session's announce cap, one slot per live
-/// claim, so the claims held never pass it.
+/// What the peer sends counts against the session's announce cap, one slot per claim filed
+/// at one place, so the claims held never pass it.
 #[kio::test]
 async fn claims_never_pass_the_announce_cap() {
 	let (mut subscriber, _consumer) = subscriber();
@@ -366,6 +375,83 @@ async fn claims_never_pass_the_announce_cap() {
 	routed.receive(start("b")).unwrap();
 	routed.receive(Wire::End { id: 0, lost: false }).unwrap();
 	routed.receive(start("c")).unwrap();
+}
+
+/// A permit whose limit is each of `prefixes`.
+fn limited_to(prefixes: &[&str]) -> Permit {
+	Permit::limited(
+		(prefixes.iter())
+			.map(|prefix| crate::Prefix::try_from(*prefix).unwrap())
+			.collect(),
+	)
+}
+
+/// What of the session's announce slots and bytes is taken.
+fn taken(subscriber: &Subscriber, slots: usize, bytes: usize) -> (usize, usize) {
+	(
+		slots - subscriber.announces.available(),
+		bytes - subscriber.announce_bytes.available(),
+	)
+}
+
+/// A claim takes a slot, and its path's bytes, for each place it is filed at, and one filed
+/// nowhere takes its own. A permit change moves what each takes, whichever is refiled first.
+#[kio::test]
+async fn a_claim_is_counted_at_each_place_it_is_filed() {
+	const SLOTS: usize = 5;
+	const BYTES: usize = 20;
+	let subscriber = || {
+		let (mut subscriber, consumer) = subscriber();
+		subscriber.announces = crate::session::Slots::new(SLOTS);
+		subscriber.announce_bytes = crate::session::Slots::new(BYTES);
+		(subscriber, consumer)
+	};
+	let (subscriber, _consumer) = subscriber();
+	let taken = || taken(&subscriber, SLOTS, BYTES);
+	let mut routed = asking(&subscriber, &limited_to(&["a/1", "a/2", "a/3", "b/1"]));
+	routed.receive(start("a")).unwrap();
+	assert_eq!(taken(), (3, 9));
+	routed.receive(start("b")).unwrap();
+	assert_eq!(taken(), (4, 12));
+	routed.receive(start("c/d")).unwrap();
+	assert_eq!(taken(), (5, 15));
+	pump(&mut routed, &subscriber);
+	assert_eq!(served(&routed), ["a/1", "a/2", "a/3", "b/1"]);
+
+	// The places move between the claims with every slot taken, and back.
+	for _ in 0..8 {
+		routed.limit(&limited_to(&["a/1", "b/1", "b/2", "b/3"])).unwrap();
+		assert_eq!(taken(), (5, 15));
+		routed.limit(&limited_to(&["a/1", "a/2", "a/3", "b/1"])).unwrap();
+		assert_eq!(taken(), (5, 15));
+	}
+	routed.limit(&Permit::default()).unwrap();
+	assert_eq!(taken(), (3, 5));
+
+	for id in 0..3 {
+		routed.receive(Wire::End { id, lost: false }).unwrap();
+	}
+	assert_eq!(taken(), (0, 0));
+
+	// Filed at more places than are left, it passes the cap, as one claim too many does.
+	routed.limit(&limited_to(&["a/1", "a/2", "a/3"])).unwrap();
+	routed.receive(start("a")).unwrap();
+	assert!(matches!(routed.receive(start("a")), Err(Error::TooManyRequests)));
+	assert_eq!(routed.cause(), Some(crate::stats::RouteClose::Other));
+}
+
+/// A claim above a prefix of the limit that is too deep beneath the session's root is filed at,
+/// and counted at, the others alone.
+#[kio::test]
+async fn a_claim_is_not_filed_too_deep_beneath_the_root() {
+	let (mut subscriber, _consumer) = subscriber();
+	subscriber.origin = subscriber.origin.scope("t", &crate::Prefixes::all()).unwrap();
+	let deep = [r"d\/d"; Path::MAX_PARTS / 2].join("/");
+	let mut routed = asking(&subscriber, &limited_to(&[&deep, "a", "b"]));
+	routed.receive(start("")).unwrap();
+	pump(&mut routed, &subscriber);
+	assert_eq!(served(&routed), ["t/a", "t/b"]);
+	assert_eq!(taken(&subscriber, usize::MAX, usize::MAX), (2, 2));
 }
 
 /// A limit leaves out the claims it does not admit, and a change of limit brings them
@@ -1034,6 +1120,42 @@ async fn a_claim_outside_the_limit_counts_once() {
 	assert_eq!((refused.scope, refused.total()), (1, 1), "{refused:?}");
 }
 
+/// A claim no broadcast may be named by never reaches the node, so no other session hears of
+/// it, and costs its peer nothing else.
+#[kio::test]
+async fn an_unpublishable_claim_is_refused_alone() {
+	for refused in ["live/a\nb", "live/../b", "live/*"] {
+		let (mut subscriber, _consumer) = forwarding();
+		let registry = counted(&mut subscriber);
+		let mut routed = asking(&subscriber, &Permit::default());
+		for msg in [start("live/a"), start(refused), start("live/c")] {
+			routed.receive(msg).unwrap();
+		}
+		pump(&mut routed, &subscriber);
+		assert_eq!(served(&routed), ["live/a", "live/c"]);
+		assert!(routed.claims[&1].filed.is_empty(), "{refused:?} reached the node");
+		let counts = routes(&registry).refused;
+		assert_eq!((counts.scope, counts.total()), (1, 1), "{counts:?}");
+		routed.receive(Wire::End { id: 1, lost: false }).unwrap();
+		pump(&mut routed, &subscriber);
+		assert_eq!(served(&routed), ["live/a", "live/c"]);
+	}
+}
+
+/// A forwarding neighbour's claim under such a name, from a relay that still admits one, is
+/// not served here, and its session stays up.
+#[kio::test]
+async fn a_routing_neighbours_unpublishable_claim_is_not_served() {
+	let (subscriber, _consumer) = forwarding();
+	let mut routed = routing(&subscriber);
+	routed.receive(route(PEER)).unwrap();
+	routed.receive(start("live/a\nb")).unwrap();
+	routed.receive(start("live/c")).unwrap();
+	routed.receive(Wire::Floor { id: 0, revision: 1 }).unwrap();
+	pump(&mut routed, &subscriber);
+	assert_eq!(served(&routed), ["live/c"]);
+}
+
 /// A routing neighbour's withdrawals count as received, and an input the route layer
 /// refuses counts the session closed by its kind.
 #[kio::test]
@@ -1063,6 +1185,42 @@ async fn a_routing_neighbours_withdrawals_and_errors_count() {
 	assert!(matches!(err, Err(Error::ProtocolViolation)), "{err:?}");
 	// The session's route stream counts the close, by the kind the route layer gave.
 	assert_eq!(routed.closed(), crate::stats::RouteClose::Malformed);
+}
+
+/// An older relay names a neighbour that sent GOAWAY in a DRAIN, which the session takes,
+/// counts, and otherwise ignores: only the relay's own route drains what it serves. One
+/// naming a node on no route it offered closes the session.
+#[kio::test]
+async fn an_older_relays_drain_is_counted_and_ignored() {
+	let (mut subscriber, _consumer) = forwarding();
+	let registry = counted(&mut subscriber);
+	let mut routed = routing(&subscriber);
+	let node = |id| NodeName {
+		relay: crate::NodeId::new(id).unwrap(),
+		..PEER
+	};
+	routed.receive(route(node(8))).unwrap();
+	routed.receive(start("live/a")).unwrap();
+	routed.receive(Wire::Floor { id: 0, revision: 1 }).unwrap();
+	pump(&mut routed, &subscriber);
+	let drains = |routed: &Routed| -> Vec<bool> {
+		(routed.served.values())
+			.map(|served| served.route.route.draining)
+			.collect()
+	};
+	assert_eq!(drains(&routed), [false]);
+
+	routed.receive(Wire::Drain { node: node(8) }).unwrap();
+	pump(&mut routed, &subscriber);
+	assert_eq!(drains(&routed), [false]);
+	routed.receive(draining(node(8))).unwrap();
+	pump(&mut routed, &subscriber);
+	assert_eq!(drains(&routed), [true]);
+	let counted = routes(&registry);
+	assert_eq!((counted.received.drain, counted.sent.drain), (1, 0), "{counted:?}");
+
+	let err = routed.receive(Wire::Drain { node: node(9) });
+	assert!(matches!(err, Err(Error::ProtocolViolation)), "{err:?}");
 }
 
 /// A peer that declared no Node ID sends no routes: the close it earns is its role's.
@@ -1118,7 +1276,7 @@ async fn a_claim_refused_in_serve_counts_once_across_route_changes() {
 	assert_eq!(routes(&registry).refused.scope, 1);
 
 	// The route drains, so the node hands the claim over again with its new rank.
-	routed.receive(Wire::Drain { node: far }).unwrap();
+	routed.receive(draining(far)).unwrap();
 	pump(&mut routed, &subscriber);
 	let refused = routes(&registry).refused;
 	assert_eq!((refused.scope, refused.total()), (1, 1), "{refused:?}");
@@ -1176,7 +1334,6 @@ async fn ended_routes_and_claims_give_back_their_room() {
 		("claims", routed.claims.capacity()),
 		("served", routed.served.capacity()),
 		("batch", routed.pending.live.capacity()),
-		("slots", routed.held.capacity()),
 		("routes", routed.routes.capacity()),
 		("named", routed.named.capacity()),
 	];
@@ -1475,6 +1632,21 @@ async fn a_permit_change_after_finish_files_nothing() {
 	assert!(reachable(&consumer).await.is_empty());
 }
 
+/// A peer that leaves before its initial set is in releases the origin's readers, but the
+/// session never reads as holding that set.
+#[kio::test]
+async fn a_peer_leaving_first_never_syncs_the_session() {
+	let (mut subscriber, _consumer) = exact(&["room"]);
+	let (landing, unsynced) = crate::model::Landing::new();
+	subscriber.origin = subscriber.origin.clone().with_landing(landing);
+	let mut routed = asking(&subscriber, &Permit::default());
+	assert_eq!(*unsynced.read(), 1);
+	routed.finish();
+	routed.finish();
+	routed.release();
+	assert_eq!(*unsynced.read(), 1);
+}
+
 /// A claim of `identity` at `path` from the peer.
 fn started_as(path: &str, identity: &Identity, claim: Claim<Attr>) -> Wire {
 	Wire::Start {
@@ -1624,6 +1796,17 @@ async fn overlapping_claims_are_held_as_a_fresh_look_would() {
 			let expected: std::collections::BTreeMap<_, _> =
 				(expected.into_iter()).map(|(key, (_, held))| (key, held)).collect();
 			assert_eq!(held(&routed), expected, "exact {exact:?}");
+
+			// Each claim is counted at each place it is filed, or once while it is filed nowhere.
+			let mut counted = (0, 0);
+			for wire in routed.claims.values() {
+				counted.0 += wire.filed.len().max(1);
+				counted.1 += match wire.filed.is_empty() {
+					true => wire.path.as_ref().unwrap().len(),
+					false => wire.filed.iter().map(|at| at.len()).sum(),
+				};
+			}
+			assert_eq!(taken(&subscriber, usize::MAX, usize::MAX), counted, "exact {exact:?}");
 		}
 	}
 }

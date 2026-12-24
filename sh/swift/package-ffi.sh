@@ -159,14 +159,11 @@ env ${xcode_sdk_env[@]+"${xcode_sdk_env[@]}"} xcodebuild -create-xcframework \
 # --- Zip and checksum the XCFramework ---
 XCF_ZIP="$OUTPUT_DIR/MoqFFI.xcframework.zip"
 rm -f "$XCF_ZIP"
-# The third-party notices of the three slices ride beside the framework, since the zip
-# is a release asset of its own; SwiftPM ignores files next to the .xcframework.
-"$WORKSPACE_DIR/sh/notices.sh" collect --version "$VERSION" \
-    --output "$STAGING/THIRD-PARTY-NOTICES" \
-    "aarch64-apple-ios=$LIB_DIR/aarch64-apple-ios" \
-    "aarch64-apple-ios-sim=$LIB_DIR/aarch64-apple-ios-sim" \
-    "aarch64-apple-darwin=$LIB_DIR/aarch64-apple-darwin"
-(cd "$STAGING" && zip -r -q "$XCF_ZIP" "$(basename "$XCF")" THIRD-PARTY-NOTICES)
+# The Opus (kodecs-opus), IJG (jpeg-encoder), and OpenH264 notices ride beside the
+# framework, since the zip is a release asset of its own; SwiftPM ignores files next to
+# the .xcframework.
+cp "$WORKSPACE_DIR/LICENSE-OPUS" "$WORKSPACE_DIR/LICENSE-IJG" "$WORKSPACE_DIR/LICENSE-OPENH264" "$STAGING/"
+(cd "$STAGING" && zip -r -q "$XCF_ZIP" "$(basename "$XCF")" LICENSE-OPUS LICENSE-IJG LICENSE-OPENH264)
 
 # Move/copy to absolute path before computing checksum (swift requires
 # it to live in a package).
@@ -180,10 +177,10 @@ mkdir -p "$PKG_STAGE/Sources/MoqFFI"
 
 cp "$BINDINGS_DIR/moq.swift" "$PKG_STAGE/Sources/MoqFFI/Generated.swift"
 
-# Dual-license files lifted from the workspace root, plus the notices of the
-# third-party code the framework links, which binary redistributions must carry.
-cp "$STAGING/THIRD-PARTY-NOTICES" "$PKG_STAGE/THIRD-PARTY-NOTICES"
-for license in LICENSE-MIT:LICENSE-MIT LICENSE-APACHE:LICENSE-APACHE; do
+# Dual-license files lifted from the workspace root, plus the notices of Opus
+# (kodecs-opus), jpeg-encoder's IJG code, and OpenH264 that moq-ffi links, which
+# binary redistributions must carry.
+for license in LICENSE-MIT:LICENSE-MIT LICENSE-APACHE:LICENSE-APACHE LICENSE-OPUS:LICENSE-OPUS LICENSE-IJG:LICENSE-IJG LICENSE-OPENH264:LICENSE-OPENH264; do
     src="$WORKSPACE_DIR/${license%%:*}"
     [[ -f "$src" ]] || {
         echo "Error: missing $src" >&2

@@ -586,6 +586,20 @@ impl From<Start> for Subscription {
 	}
 }
 
+/// Lets `subscribe` take a bare [`Range`].
+impl From<Range> for Option<Subscription> {
+	fn from(range: Range) -> Self {
+		Some(range.into())
+	}
+}
+
+/// Lets `subscribe` take a bare [`Start`].
+impl From<Start> for Option<Subscription> {
+	fn from(start: Start) -> Self {
+		Some(start.into())
+	}
+}
+
 impl Default for Subscription {
 	fn default() -> Self {
 		Self {

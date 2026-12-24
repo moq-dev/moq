@@ -41,9 +41,6 @@ pub(super) struct Tune {
 	/// A node advertises once it has read everything delivered to it, not after
 	/// every message.
 	pub batch: bool,
-	/// A node that sent GOAWAY is named once per neighbour, as a closed session is,
-	/// so every route through it ranks as draining at once.
-	pub drain: bool,
 	/// A node offers a route to itself only once it has a claim to announce, its
 	/// endpoints' or one it announces again across a scoped grant, and from then on:
 	/// nothing routes to a node that announces nothing.
@@ -127,7 +124,6 @@ pub(super) struct Here<'a> {
 	pub tune: Tune,
 	pub closed: &'a BTreeMap<(Id, Id), (u64, u64)>,
 	pub dead: &'a BTreeMap<Hop, Id>,
-	pub draining: &'a BTreeSet<Id>,
 }
 
 impl Here<'_> {
@@ -145,10 +141,9 @@ impl Here<'_> {
 		{
 			return None;
 		}
-		let crosses_draining = offer.path.iter().any(|hop| self.draining.contains(&hop.node));
 		Some(Offer {
 			path: offer.path.clone(),
-			draining: offer.draining || draining || crosses_draining,
+			draining: offer.draining || draining,
 			priority: offer.priority.min(port.priority),
 			cost: offer.cost + port.cost,
 			marked: offer.marked || port.upstream,
@@ -219,8 +214,6 @@ pub(super) enum Msg {
 	},
 	/// The session `hop` names closed. `far` is the node at its other end.
 	Dead { hop: Hop, far: Id },
-	/// `node` sent GOAWAY.
-	Drain { node: Id },
 	/// Claims from an endpoint, or across a scoped grant: no route comes with them.
 	Foreign { changes: Vec<(Broadcast, Change)> },
 }
@@ -334,7 +327,7 @@ pub(super) struct Kept {
 	pub heard: usize,
 	/// Claims sent across scoped grants.
 	pub foreign: usize,
-	/// Dead hops and draining nodes.
+	/// Dead hops.
 	pub pending: usize,
 	/// Pairs of nodes with a session known closed, kept for good.
 	pub closed: usize,
@@ -352,8 +345,6 @@ pub(super) struct Router<N> {
 	/// The highest session known closed that the first node held to the second, as
 	/// the start of the first and its session.
 	closed: BTreeMap<(Id, Id), (u64, u64)>,
-	/// Nodes named as draining that some heard route still crosses.
-	draining: BTreeSet<Id>,
 	/// Forwarding nodes whose route changed since the neighbours were last told.
 	stale: BTreeSet<Id>,
 	best: BTreeMap<Id, Best<N>>,
@@ -391,7 +382,6 @@ impl<N: Key> Router<N> {
 			heard: BTreeMap::new(),
 			dead: BTreeMap::new(),
 			closed: BTreeMap::new(),
-			draining: BTreeSet::new(),
 			stale: BTreeSet::new(),
 			best: BTreeMap::new(),
 			sent: BTreeMap::new(),
@@ -419,7 +409,6 @@ impl<N: Key> Router<N> {
 			tune: self.tune,
 			closed: &self.closed,
 			dead: &self.dead,
-			draining: &self.draining,
 		}
 	}
 
@@ -520,15 +509,14 @@ impl<N: Key> Router<N> {
 		self.done();
 	}
 
-	/// `peer` sent GOAWAY: every route through it ranks as draining.
+	/// `peer` sent GOAWAY: every route heard from it ranks as draining.
 	pub fn goaway(&mut self, peer: N) {
 		let peer_key = peer;
 		let Some(peer) = self.peers.get_mut(&peer) else {
 			return;
 		};
 		peer.draining = true;
-		let (node, role) = (peer.id, peer.port.role);
-		if role != Role::Routing {
+		if peer.port.role != Role::Routing {
 			// The claims it gave this node now lead through a draining neighbour.
 			let claims = self.local.get(&peer_key).into_iter().flatten();
 			let broadcasts: Vec<Broadcast> = claims.map(|(broadcast, _)| broadcast.clone()).collect();
@@ -538,27 +526,8 @@ impl<N: Key> Router<N> {
 			self.done();
 			return;
 		}
-		match self.tune.drain {
-			true => self.drains(node, None),
-			false => self.reselect_all(),
-		}
-		self.done();
-	}
-
-	/// `node` is draining: `from` said so, or its own GOAWAY when `None`.
-	fn drains(&mut self, node: Id, from: Option<N>) {
-		if !self.draining.insert(node) {
-			return;
-		}
-		let tell: Vec<N> = (self.sent.iter())
-			.filter(|(peer, sent)| Some(**peer) != from && sent.values().flatten().any(|offer| offer.names(node)))
-			.map(|(&peer, _)| peer)
-			.collect();
-		for peer in tell {
-			self.out.push((peer, Msg::Drain { node }));
-		}
-		self.forget();
 		self.reselect_all();
+		self.done();
 	}
 
 	pub fn recv(&mut self, from: N, msg: Msg) {
@@ -572,7 +541,6 @@ impl<N: Key> Router<N> {
 				self.claims(from, origin, changes, floor)
 			}
 			Msg::Dead { hop, far } if role == Role::Routing => self.closed(hop, far, Some(from)),
-			Msg::Drain { node } if role == Role::Routing => self.drains(node, Some(from)),
 			Msg::Foreign { changes } if role != Role::Routing => self.adopt(from, changes),
 			// A neighbour sends only what its role allows; anything else would close the session.
 			other => panic!("{other:?} from a {role:?} neighbour"),
@@ -854,26 +822,21 @@ impl<N: Key> Router<N> {
 		self.reselect_all();
 	}
 
-	/// Forget each dead hop and draining node no heard route names.
+	/// Forget each dead hop no heard route names.
 	fn forget(&mut self) {
-		if self.dead.is_empty() && self.draining.is_empty() {
+		if self.dead.is_empty() {
 			return;
 		}
 		let mut hops = BTreeSet::new();
-		let mut nodes = BTreeSet::new();
 		for heard in self
 			.heard
 			.values()
 			.flat_map(BTreeMap::values)
 			.filter(|heard| !heard.ended)
 		{
-			for hop in &heard.offer.path {
-				hops.insert(*hop);
-				nodes.insert(hop.node);
-			}
+			hops.extend(heard.offer.path.iter().copied());
 		}
 		self.dead.retain(|hop, _| hops.contains(hop));
-		self.draining.retain(|node| nodes.contains(node));
 	}
 
 	fn reselect_all(&mut self) {
@@ -1146,7 +1109,7 @@ impl<N: Key> Router<N> {
 			items: self.known.values().map(|known| known.items.len()).sum(),
 			heard: heard().map(|heard| heard.items.len()).sum(),
 			foreign: self.foreign.values().map(BTreeMap::len).sum(),
-			pending: self.dead.len() + self.draining.len(),
+			pending: self.dead.len(),
 			closed: self.closed.len(),
 		}
 	}
@@ -1391,7 +1354,7 @@ impl MultiSim {
 
 	fn send(&mut self, from: Node, to: Node, msg: Msg) {
 		match &msg {
-			Msg::Route { .. } | Msg::Dead { .. } | Msg::Drain { .. } => {
+			Msg::Route { .. } | Msg::Dead { .. } => {
 				self.stats.route_msgs += 1;
 				self.stats.route_items += 1;
 			}

@@ -6,7 +6,7 @@
 
 use crate::support::{
 	Kind, drain,
-	harness::{peer, spawn},
+	harness::{MockConnectOptions, connect_mock, peer, spawn},
 	watch,
 };
 
@@ -138,4 +138,32 @@ async fn hop_limit_falls_back_to_a_forwardable_route() {
 			"{name}: forwarded a route at the cap: {ended:?}"
 		);
 	}
+}
+
+/// A client's lite-07 broadcast costs a relay one hop past the one its client connected to,
+/// which counts as the last however its claim names it: a lite-06 peer reads the publisher
+/// first and the relay it came from last.
+#[kio::test]
+async fn a_clients_broadcast_reads_from_its_publisher() {
+	let version = "moq-lite-07".parse().unwrap();
+	let publisher = produce_origin(1);
+	let relay = produce_origin(2);
+	let mut config = origin::Config::new(std::num::NonZeroU64::new(3).unwrap());
+	config.max_hops = NonZeroUsize::new(2).unwrap();
+	config.pool = cache::Pool::unbounded();
+	config.proxy = true;
+	let (far, driver) = origin::Producer::new(config);
+	spawn(driver);
+	let mut options = MockConnectOptions::new(version);
+	options.client_publish = Some(publisher.consume());
+	options.server_subscribe = Some(relay.clone());
+	let _client = connect_mock(options).await;
+	let _peers = peer(version, &relay, &far).await;
+
+	let room = publisher.route("room", origin::RouteOptions::default()).unwrap();
+	room.announce().unwrap();
+	kio::clock::sim::idle().await;
+	let mut routes = far.consume().routes();
+	let shown = routes.try_next().expect("within the hop limit");
+	assert_eq!(moq_net::fuzz::route_hops(&shown.announce.route), [1, 2]);
 }

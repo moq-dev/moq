@@ -14,7 +14,7 @@ use str0m::{
 };
 use url::Url;
 
-use crate::{Error, Result, client::Client, egress::EgressSource, session};
+use crate::{Error, Result, client::Client, egress::EgressSource, sdp, session};
 
 pub(crate) async fn dial(client: &Client, url: Url, source: moq_mux::Source) -> Result<()> {
 	let source = EgressSource::new(source).await?;
@@ -37,14 +37,15 @@ pub(crate) async fn dial(client: &Client, url: Url, source: moq_mux::Source) -> 
 	// valid SDP and cannot be parsed by the WHIP server.
 	let mut api = rtc.sdp_api();
 	let mut mids = Vec::new();
+	let stream = || Some(sdp::STREAM_ID.to_string());
 	if codecs.iter().any(|codec| matches!(codec, Codec::Opus)) {
-		mids.push(api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None));
+		mids.push(api.add_media(MediaKind::Audio, Direction::SendOnly, stream(), None, None));
 	}
 	if codecs
 		.iter()
 		.any(|codec| matches!(codec, Codec::H264 | Codec::H265 | Codec::Vp8 | Codec::Vp9 | Codec::Av1))
 	{
-		mids.push(api.add_media(MediaKind::Video, Direction::SendOnly, None, None, None));
+		mids.push(api.add_media(MediaKind::Video, Direction::SendOnly, stream(), None, None));
 	}
 	let (offer, pending) = api.apply().ok_or(Error::NoSdpChanges)?;
 

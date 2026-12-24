@@ -29,7 +29,10 @@ the import's downtime plus the restarted import's first group: from the killed i
 PCR, where the object it held began, to the restarted import's first packet, plus the span
 from its first group's random access point to its second's. The importer opens its first group
 at the first random access point once it has seen the PMT and a PCR. The run is the only loss:
-the capture still ends on the source's last packet.
+the capture still ends on the source's last packet. The restart is a stitch, which the export
+declares: at that run, and nowhere else, the capture carries one adaptation-only packet setting
+`discontinuity_indicator` for each PID it marks, the clock's first. Every other packet is still
+the source's own.
 
 Exit status is 0 when the capture passes, 1 otherwise.
 """
@@ -69,6 +72,7 @@ class Placement:
     gaps: list[tuple[int, int]] = field(default_factory=list)  # (source packet, length)
     tail: int = 0  # source packets after the capture's last one
     missing_pids: Counter = field(default_factory=Counter)
+    markers: list[int] = field(default_factory=list)  # PIDs a stitch declares its seam on, in order
 
     @property
     def complete(self) -> bool:
@@ -85,8 +89,37 @@ def packets(data: bytes) -> list[bytes]:
     return [data[i : i + PACKET] for i in range(0, len(data), PACKET)]
 
 
-def place(source: list[bytes], capture: list[bytes]) -> Placement:
-    """Map every captured packet onto its source position, or raise Mismatch."""
+def is_marker(pkt: bytes) -> bool:
+    """Whether the packet is one an export adds to declare a seam: nothing but an adaptation
+    field with `discontinuity_indicator`, perhaps a PCR, and stuffing."""
+    stuffing = 12 if pkt[5] & 0x10 else 6
+    head = pkt[1] & 0xE0 == 0 and pkt[3] & 0xF0 == 0x20 and pkt[4] == 183 and pkt[5] & 0xEF == 0x80
+    return head and set(pkt[stuffing:]) == {0xFF}
+
+
+def check_markers(before: list[bytes], markers: list[bytes], after: list[bytes], clock: int) -> list[int]:
+    """The PIDs `markers` declare a seam on between `before` and `after`, or raise Mismatch."""
+    marked = [pid(pkt) for pkt in markers]
+    if marked[0] != clock or len(set(marked)) != len(marked):
+        raise Mismatch(f"the seam marks PIDs {[hex(p) for p in marked]}: not each once, the clock {clock:#x} first")
+    sent = {pid(pkt) for pkt in before}
+    for marker in markers:
+        p = pid(marker)
+        following = [pkt for pkt in after if pid(pkt) == p]
+        if p == 0x1FFF or p not in sent or not following:
+            raise Mismatch(f"the seam marks PID {p:#x}, which does not cross it")
+        # Only a packet with a payload advances the counter.
+        counter = (following[0][3] - (following[0][3] >> 4 & 1)) & 0x0F
+        if marker[3] & 0x0F != counter:
+            raise Mismatch(f"the seam's marker on PID {p:#x} is not under the counter its next packet continues")
+        if pcr(marker) != next((value for pkt in following if (value := pcr(pkt)) is not None), None):
+            raise Mismatch(f"the seam's marker on PID {p:#x} does not carry its next PCR")
+    return marked
+
+
+def place(source: list[bytes], capture: list[bytes], clock: int | None = None) -> Placement:
+    """Map every captured packet onto its source position, or raise Mismatch. With `clock`, the
+    PCR PID, one gap may open on the packets a stitch adds to declare its seam."""
     if not capture:
         raise Mismatch("the capture is empty")
     positions = defaultdict(list)
@@ -105,11 +138,18 @@ def place(source: list[bytes], capture: list[bytes]) -> Placement:
     placement = Placement(start=starts[0], total=len(source))
 
     j = placement.start
-    for i, pkt in enumerate(capture):
+    i = 0
+    while i < len(capture):
+        pkt = capture[i]
         if j < len(source) and source[j] == pkt:
-            j += 1
+            i, j = i + 1, j + 1
             continue
         found = runs(i, j)
+        if not found and clock is not None and not placement.markers:
+            end = next((k for k in range(i, len(capture)) if not is_marker(capture[k])), len(capture))
+            if i < end < len(capture) and (resumed := runs(end, j)) and resumed[0] > j:
+                placement.markers = check_markers(capture[:i], capture[i:end], capture[end:], clock)
+                i, found = end, resumed
         if not found:
             raise Mismatch(
                 f"captured packet {i} (PID {pid(pkt):#x}) is not the source's at or after packet {j}: "
@@ -117,7 +157,7 @@ def place(source: list[bytes], capture: list[bytes]) -> Placement:
             )
         placement.gaps.append((j, found[0] - j))
         placement.missing_pids.update(pid(p) for p in source[j : found[0]])
-        j = found[0] + 1
+        i, j = i + 1, found[0] + 1
     placement.tail = len(source) - j
     placement.missing_pids.update(pid(p) for p in source[j:])
     return placement
@@ -267,6 +307,8 @@ def restart_shortfall(placement: Placement, clock: Clock, bound: Restart) -> str
     start, length = placement.gaps[0]
     if not start <= bound.resumed <= start + length:
         return f"the capture misses source packets {start} to {start + length}, not the restart at {bound.resumed}"
+    if not placement.markers:
+        return "the capture does not declare the stitch at the restart"
     lost = clock.at(start + length) - clock.at(start)
     if lost < 0:
         return f"the source's clock steps back {-lost:.3f} s across the capture's gap, so its loss is unknown"
@@ -312,7 +354,7 @@ def main() -> int:
     capture_data = args.capture.read_bytes()
     try:
         source = packets(source_data)
-        placement = place(source, packets(capture_data))
+        placement = place(source, packets(capture_data), layout(source).pcr_pid if args.restart else None)
         if args.restart:
             first, second = (place(source, packets(path.read_bytes())) for path in args.restart)
             bound = restart(source, first, second)
@@ -346,7 +388,9 @@ def main() -> int:
         print(f"  down: {down:.3f} s, from the killed import's last PCR to the restarted import's first packet")
         print(f"  first group: {group:.3f} s; bound {bound.bound:.3f} s")
         print(f"  lost: {', '.join(f'{s:.3f} s' for s in lost) or 'nothing'}; resumed on its own: {resumed}")
+        print(f"  seam declared on: {', '.join(f'{p:#x}' for p in placement.markers) or 'nothing'}")
         report["restart"] = {
+            "marked_pids": placement.markers,
             "down_seconds": down,
             "first_group_seconds": group,
             "bound_seconds": bound.bound,

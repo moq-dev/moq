@@ -8,10 +8,10 @@ const src = import.meta.dir;
 // Each case runs as its own test under the real preload, since the guard fails a test from a host callback.
 const fixture = `
 import { expect, test } from "bun:test";
-import { Clock, Duration, now, origin, sleep, timeout, wall } from "${join(src, "index.ts")}";
-import { host } from "${join(src, "host.ts")}";
-import { hostTime } from "${join(src, "test.ts")}";
-import { Manual } from "${join(src, "manual.ts")}";
+import { Clock, Duration, now, origin, sleep, timeout, wall } from ${JSON.stringify(join(src, "index.ts"))};
+import { host } from ${JSON.stringify(join(src, "host.ts"))};
+import { hostTime } from ${JSON.stringify(join(src, "test.ts"))};
+import { Manual } from ${JSON.stringify(join(src, "manual.ts"))};
 
 const ms = (n) => Duration.millis(n);
 

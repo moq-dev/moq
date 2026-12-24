@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use moq_mux::catalog::Stream;
 use moq_net::{Identity, Timestamp, origin, track};
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 const LITE_07: &str = "moq-lite-07";
 
@@ -22,7 +23,24 @@ impl Drop for Relay {
 	}
 }
 
+/// Print the relay's and the clients' events when a test fails.
+///
+/// Process-wide rather than scoped to the test's thread, so events from any thread the relay starts
+/// are kept. The test writer leaves a passing test silent.
+fn logs() {
+	static INSTALLED: std::sync::Once = std::sync::Once::new();
+	INSTALLED.call_once(|| {
+		let filter = tracing_subscriber::filter::Targets::new()
+			.with_default(tracing::Level::INFO)
+			.with_target("moq_net", tracing::Level::DEBUG)
+			.with_target("moq_relay", tracing::Level::DEBUG);
+		let layer = tracing_subscriber::fmt::layer().with_ansi(false).with_test_writer();
+		tracing_subscriber::registry().with(filter).with(layer).init();
+	});
+}
+
 async fn relay() -> Relay {
+	logs();
 	kio::clock::host_time(); // a real relay on real sockets
 	moq_tokio::crypto::install_default();
 	let mut config = moq_relay::Config::default();
@@ -319,6 +337,78 @@ macro_rules! versions {
 versions! {
 	lite07: "moq-lite-07",
 	ietf22: "moq-transport-22",
+}
+
+/// A derivative published beneath its source's path, as `moq transcode` does, ends a TS export
+/// cleanly while the source stays up: its route covers the path without serving a catalog there.
+/// The source refuses that catalog on every version, so the export ends once its follow runs out,
+/// rather than wait longer for an answer.
+async fn nested_end(version: &str) {
+	const NESTED: &str = "cam.hang/transcode.hang";
+	let relay = relay().await;
+	let publish = |path: &'static str, options: origin::RouteOptions| {
+		let publisher = client(version);
+		let url = relay.url.clone();
+		async move {
+			let origin = moq_tokio::origin::spawn();
+			let route = origin.route(path, options).unwrap();
+			let catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), Default::default()).unwrap();
+			let _ = route.announce();
+			let connection = publisher.with_publisher(&origin).connect(url).await.unwrap();
+			(catalog, route, connection, origin)
+		}
+	};
+	let _source = publish("cam.hang", origin::RouteOptions::default()).await;
+
+	for stitch in [false, true] {
+		let (mut catalog, route, _connection, _origin) = publish(NESTED, origin::RouteOptions::hidden()).await;
+		let viewer_origin = moq_tokio::origin::spawn();
+		let viewer = viewer_origin.consume();
+		let mut routes = viewer.routes();
+		let _viewer_connection = client(version)
+			.with_subscriber(viewer_origin)
+			.connect(relay.url.clone())
+			.await
+			.unwrap();
+		while !matches!(
+			routes.next().await.unwrap(),
+			origin::RouteEvent { kind: origin::RouteKind::Start, announce, .. } if announce.prefix.as_str() == NESTED
+		) {}
+
+		let nested = moq_mux::Source::new(viewer.clone(), viewer.request(NESTED, None).await.unwrap());
+		let read = nested.catalog::<()>(Default::default()).await.unwrap();
+		let mut watched = nested.catalog::<()>(Default::default()).await.unwrap();
+		let export = moq_mux::container::ts::Export::new(nested, read, Duration::ZERO);
+		let follow = Duration::from_secs(1);
+		let mut follower = moq_mux::container::ts::Follower::new(export)
+			.unwrap()
+			.with_follow(follow)
+			.with_stitch(stitch);
+
+		// The route goes once the viewer read the end, which it would cut short.
+		catalog.finish().unwrap();
+		while watched.next().await.unwrap().is_some() {}
+		drop((catalog, route));
+		let end = kio::clock::timeout(Duration::from_secs(20), follower.next())
+			.await
+			.expect("the source's route must not keep the export");
+		assert!(matches!(end, Ok(None)), "stitch {stitch}: {end:?}");
+	}
+}
+
+#[tokio::test]
+async fn a_nested_end_under_its_source_is_clean_on_lite07() {
+	nested_end(LITE_07).await;
+}
+
+#[tokio::test]
+async fn a_nested_end_under_its_source_is_clean_on_lite06() {
+	nested_end("moq-lite-06").await;
+}
+
+#[tokio::test]
+async fn a_nested_end_under_its_source_is_clean_on_ietf22() {
+	nested_end("moq-transport-22").await;
 }
 
 /// A worker claiming `live`, answering each request with a job's exact route: the catalog,

@@ -135,7 +135,8 @@ impl Rendition {
 		&self.0.rung.name
 	}
 
-	/// The output resolution, derived from the source aspect ratio.
+	/// The output resolution, derived from the source aspect ratio. An AV1 encoder can settle a
+	/// few pixels below it; the catalog carries what it coded.
 	///
 	/// Fixed for the life of the rendition: a source that resizes the ladder
 	/// under it retires this rung and publishes the replacement under a new name

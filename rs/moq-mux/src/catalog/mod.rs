@@ -30,11 +30,16 @@ mod entry;
 mod estimate;
 mod format;
 pub(crate) mod interval;
+#[cfg(test)]
+mod limits_test;
 mod producer;
 mod select;
 mod stream;
 mod timebase;
 pub(crate) mod tracks;
+mod wait;
+#[cfg(test)]
+mod wait_test;
 
 pub(crate) use claim::Claim;
 pub use consumer::Consumer;

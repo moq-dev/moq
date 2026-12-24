@@ -12,7 +12,7 @@ use moq_net::frame::Frame;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use moq_net::track::{Info, Range, Subscription};
+use moq_net::track::{Info, Range, Start, Subscription};
 use moq_net::{Timescale, Timestamp, Version, origin, track};
 
 use crate::support::harness::{MockConnectOptions, MockPair, connect_mock, peer, spawn};
@@ -186,8 +186,7 @@ async fn a_tightened_start_leaves_history_fillable_by_an_intermediate_reader() {
 			.update(Subscription::default().with_ranges([Range::ALL]).with_max(NARROW))
 			.unwrap();
 		let narrowed = |s: &Subscription| {
-			(s.ranges.iter())
-				.all(|range| matches!(range.start, moq_net::track::Start::Live { max: Some(max), .. } if max == NARROW))
+			(s.ranges.iter()).all(|range| matches!(range.start, Start::Live { max: Some(max), .. } if max == NARROW))
 		};
 		while !source
 			.subscription_changed()
@@ -447,12 +446,17 @@ async fn wider_newcomers_after_the_first_pull_nothing_upstream() {
 	assert_eq!(sent_groups(&registry), widened, "later newcomers pull nothing upstream");
 }
 
-/// A lite-03/04 viewer that beats a relay's copy resolving starts at the largest group the
-/// relay's lite-07 feed reports, though the feed delivers the history the budget reaches after
-/// its answer: the SUBSCRIBE names no start, which those drafts define as the latest group.
+/// A moq-transport viewer that joined live widens into history while a lite-07 upstream has
+/// only reported the newest group: it reads every group from its new start once, up to and
+/// including the one still in flight.
 #[kio::test]
-async fn a_legacy_viewer_beating_a_relay_copy_joins_at_the_live_edge() {
-	for legacy in ["moq-lite-03", "moq-lite-04"] {
+async fn a_transport_viewer_widens_below_a_group_still_in_flight() {
+	for downstream in [
+		"moq-transport-18",
+		"moq-transport-20",
+		"moq-transport-22",
+		"moq-transport-23",
+	] {
 		let publisher = origin(1);
 		let relay = origin(2);
 		let viewer = origin(3);
@@ -460,7 +464,7 @@ async fn a_legacy_viewer_beating_a_relay_copy_joins_at_the_live_edge() {
 		options.server_publish = Some(publisher.consume());
 		options.client_subscribe = Some(relay.clone());
 		let upstream = connect_mock(options).await;
-		let _downstream = peer(legacy.parse().unwrap(), &relay, &viewer).await;
+		let _downstream = peer(downstream.parse().unwrap(), &relay, &viewer).await;
 		let route = publisher
 			.route("live", moq_net::origin::RouteOptions::hidden())
 			.unwrap();
@@ -472,7 +476,6 @@ async fn a_legacy_viewer_beating_a_relay_copy_joins_at_the_live_edge() {
 				.unwrap();
 			group.finish().unwrap();
 		}
-
 		let consumer = viewer.consume();
 		let remote = consumer
 			.follow("live", None)
@@ -482,13 +485,106 @@ async fn a_legacy_viewer_beating_a_relay_copy_joins_at_the_live_edge() {
 			.unwrap()
 			.expect("broadcast resolves");
 		upstream.server_transport.hold_unis();
-		let subscription = Subscription::default().with_max(WIDE);
-		let mut reader = kio::clock::timeout(TIMEOUT, remote.track("video").unwrap().subscribe(subscription))
-			.await
-			.unwrap()
-			.unwrap();
+		let live = Subscription::default().with_max(WIDE);
+		let subscribing = remote.track("video").unwrap().subscribe(live);
+		let mut reader = kio::clock::timeout(TIMEOUT, subscribing).await.unwrap().unwrap();
+		kio::clock::sleep(Duration::from_millis(100)).await;
+		let widened = Subscription::default()
+			.with_ranges([crate::support::keys(1..)])
+			.with_max(Duration::from_secs(100));
+		reader.update(widened).unwrap();
+		kio::clock::sleep(Duration::from_millis(100)).await;
 		upstream.server_transport.release_unis();
 		let got = kio::clock::timeout(TIMEOUT, received(&mut reader)).await.unwrap();
-		assert_eq!(got, BTreeSet::from([GROUPS - 1]), "{legacy}");
+		assert_eq!(got, (1..GROUPS).collect(), "{downstream}");
 	}
+}
+
+/// A viewer whose wire names no start beats a relay's cold copy of a lite-07 broadcast: its
+/// request resolves before the feed's groups land, or before the feed says where it is at all.
+/// It starts at the largest group upstream reports, and one whose wire carries no max age
+/// either has the relay pull no history.
+#[kio::test]
+async fn a_legacy_viewer_beating_a_relay_copy_joins_at_the_live_edge() {
+	let mut failures = Vec::new();
+	for (legacy, budgeted) in [
+		("moq-lite-01", false),
+		("moq-lite-02", false),
+		("moq-lite-03", true),
+		("moq-lite-04", true),
+		("moq-lite-05", true),
+		("moq-transport-18", false),
+		("moq-transport-20", false),
+		("moq-transport-22", false),
+		("moq-transport-23", false),
+	] {
+		for answered in [true, false] {
+			// A wire with a max age still reaches that far back when the edge is unknown.
+			if budgeted && !answered {
+				continue;
+			}
+			let publisher = origin(1);
+			let relay = origin(2);
+			let viewer = origin(3);
+			let mut options = MockConnectOptions::new(VERSION.parse().unwrap());
+			options.server_publish = Some(publisher.consume());
+			options.client_subscribe = Some(relay.clone());
+			let upstream = connect_mock(options).await;
+			let _downstream = peer(legacy.parse().unwrap(), &relay, &viewer).await;
+			let route = publisher
+				.route("live", moq_net::origin::RouteOptions::hidden())
+				.unwrap();
+			let source = route.broadcast().create_track("video", timed()).unwrap();
+			route.announce().unwrap();
+			for key in 0..GROUPS {
+				let group = source
+					.append_group(Frame::new(Timestamp::new(key, Timescale::SECOND).unwrap(), &b"x"[..]))
+					.unwrap();
+				group.finish().unwrap();
+			}
+
+			let consumer = viewer.consume();
+			let remote = consumer
+				.follow("live", None)
+				.unwrap()
+				.available()
+				.await
+				.unwrap()
+				.expect("broadcast resolves");
+			upstream.server_transport.hold_unis();
+			if !answered {
+				upstream.client_transport.hold_bidis();
+			}
+			let subscription = Subscription::default().with_max(WIDE);
+			let subscribing =
+				kio::clock::sim::spawn(
+					async move { remote.track("video").unwrap().subscribe(subscription).await.unwrap() },
+				);
+			let settle = || kio::clock::sleep(Duration::from_millis(100));
+			settle().await;
+			if !answered {
+				// The TRACK, whose answer accepts the copy, ahead of the SUBSCRIBE.
+				upstream.client_transport.release_oldest_bidi();
+				settle().await;
+				upstream.client_transport.release_bidis();
+				settle().await;
+			}
+			let mut reader = kio::clock::timeout(TIMEOUT, subscribing).await.unwrap().unwrap();
+			let asked = source.subscription().expect("the relay subscribed").ranges;
+			let live = asked.iter().all(|range| {
+				let Start::Live { min, .. } = range.start else {
+					return false;
+				};
+				budgeted || min == Some(Duration::ZERO)
+			});
+			upstream.server_transport.release_unis();
+			let got = kio::clock::timeout(TIMEOUT, received(&mut reader)).await.unwrap();
+			if !live || got != BTreeSet::from([GROUPS - 1]) {
+				failures.push(format!(
+					"{legacy} answered={answered}: received {got:?}, the relay asked for {asked:?}"
+				));
+			}
+		}
+	}
+	assert!(failures.is_empty(), "{failures:#?}");
 }

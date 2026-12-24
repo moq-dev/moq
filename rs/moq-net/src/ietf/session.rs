@@ -170,7 +170,9 @@ impl Machine {
 	}
 }
 
-pub fn start(config: Config) -> Result<(Driver, crate::goaway::Handle), Error> {
+/// Start the session's driver, returning it with the session-side GOAWAY halves and the count
+/// of announce snapshots still landing, for [`crate::Session::poll_synced`].
+pub fn start(config: Config) -> Result<(Driver, crate::goaway::Handle, kio::Consumer<usize>), Error> {
 	let Config {
 		runtime,
 		stats,
@@ -204,6 +206,8 @@ pub fn start(config: Config) -> Result<(Driver, crate::goaway::Handle), Error> {
 	// its origin's readers watch, a server or relay link about its whole scope. Decided
 	// now, so the origin's announce consumers never read as synced before a request goes
 	// out. An unset half asks nothing.
+	let (landing, synced) = crate::model::Landing::new();
+	let subscribe = subscribe.map(|origin| origin.with_landing(landing));
 	let discovery = subscribe
 		.as_ref()
 		.map(|origin| crate::discovery::Discovery::new(origin, client, runtime.clone()));
@@ -221,7 +225,7 @@ pub fn start(config: Config) -> Result<(Driver, crate::goaway::Handle), Error> {
 	let collect = subscribe.is_none();
 	let subscribe = subscribe
 		.unwrap_or_else(|| origin::Producer::empty().with_stats(stats.clone()))
-		.with_own_budgets(limits.live_edges);
+		.with_live_edges(limits.live_edges);
 
 	let withdrawal = crate::session::Withdrawal::default();
 	let owed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -239,12 +243,9 @@ pub fn start(config: Config) -> Result<(Driver, crate::goaway::Handle), Error> {
 		None => {}
 	}
 
-	let local_publish = publish.as_ref().and_then(origin::Consumer::local_publish);
 	let direct_queue = kio::Queue::new();
 	let direct = crate::session::Direct {
-		local_publish,
 		queue: direct_queue.clone(),
-		setup: Some(crate::session::DirectSetup::Ietf(peer_setup.clone())),
 		params: subscribe.direct_params(),
 		kinds: false,
 		meta: false,
@@ -293,6 +294,7 @@ pub fn start(config: Config) -> Result<(Driver, crate::goaway::Handle), Error> {
 			park: Default::default(),
 		},
 		goaway_handle,
+		synced,
 	))
 }
 
@@ -403,11 +405,11 @@ impl Launch {
 		publisher.owed = owed;
 		publisher.subscriptions = subscriptions;
 
-		// Only the dialing side fails loud on a publication outside its grant: a
+		// Only the dialing side reports a publication outside its grant: a
 		// server's publish origin is everything the peer may read, not what it
 		// intends to push. So is a cluster link's, which serves every broadcast its
 		// origin holds: a grant narrower than that only bounds what crosses.
-		let enforce = (client && !linked).then(|| EnforceGrant::new(auth.clone(), publisher.clone(), session.clone()));
+		let enforce = (client && !linked).then(|| EnforceGrant::new(auth.clone(), publisher.clone()));
 
 		let mut subscriber = Subscriber::new(
 			runtime.clone(),
@@ -421,11 +423,11 @@ impl Launch {
 			version,
 			tasks,
 			goaway.going_away().clone(),
-		)
-		.with_auth(auth.clone());
-
+		);
 		subscriber.announces = announces;
 		subscriber.tracks = tracks;
+		// Last, so the task following the limit counts against the same slots.
+		let subscriber = subscriber.with_auth(auth.clone());
 
 		// When the peer's SETUP was pre-read (a gated server accept), monitor GOAWAY on
 		// that stream here; otherwise `Unis` does it when the SETUP arrives on the wire.
@@ -1790,7 +1792,8 @@ impl<R: crate::transport::poll::RecvStream> ReadGoaways<R> {
 				.stats()
 				.control(crate::stats::Message::Goaway, body.0.len() + 2, true);
 
-			// The first valid GOAWAY stands: a repeat only hurts the peer's own drain, so it is ignored.
+			// The peer's first GOAWAY stands: a repeat only hurts its own drain, so it is ignored.
+			// Ours, sent first, says nothing about the peer's.
 			if !self.goaway.going_away().is_set() {
 				tracing::info!(message = ?msg, "received GOAWAY");
 				let timeout = (msg.timeout > 0).then(|| std::time::Duration::from_millis(msg.timeout));
@@ -1816,45 +1819,44 @@ impl Drop for AuthClose {
 	}
 }
 
-/// Close the session when we publish a broadcast our grant never covered, instead of
-/// leaving it to wait for a subscription that never comes. See [`crate::auth::Enforce`].
+/// Logs each broadcast our grant does not cover. The announce paths withhold it until a
+/// later grant covers it. See [`crate::auth::Enforce`].
 ///
 /// Judges the publisher's serving origin rather than the raw one: an origin that also
 /// consumes holds what the peer sent us, which is not ours to publish back.
 struct EnforceGrant {
 	auth: crate::auth::Link,
 	publisher: Publisher,
-	session: Transport,
-	state: EnforceGrantState,
+	/// The serving origin and its routes, once it is known.
+	announced: Option<(origin::Consumer, crate::origin::Routes)>,
+	check: crate::auth::Enforce,
 }
 
-#[kio::machine(self.state: EnforceGrantState)]
 impl EnforceGrant {
-	fn new(auth: crate::auth::Link, publisher: Publisher, session: Transport) -> Self {
+	fn new(auth: crate::auth::Link, publisher: Publisher) -> Self {
 		Self {
 			auth,
 			publisher,
-			session,
-			state: EnforceGrantState::Start,
+			announced: None,
+			check: Default::default(),
 		}
 	}
 
-	fn poll(&mut self, waiter: &kio::Waiter) -> std::task::Poll<Result<(), Error>> {
-		let origin: origin::Consumer = wait!(Origin => self.publisher.poll_serving_origin(waiter));
-		// Checking what we publish is not a local reader asking to discover anything.
-		let mut announced: crate::origin::Routes = origin.clone().serving().routes();
-		let mut check: crate::auth::Enforce = crate::auth::Enforce::default();
-		let path = wait!(Check => check.poll(&self.auth, announced, waiter));
-		let Some(path) = path else {
-			return std::task::Poll::Ready(Ok(()));
+	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
+		let (origin, announced) = match &mut self.announced {
+			Some(announced) => announced,
+			None => {
+				let origin = ready!(self.publisher.poll_serving_origin(waiter));
+				// Checking what we publish is not a local reader asking to discover anything, and is
+				// untagged so it does not count as egress.
+				let routes = origin.clone().untagged().serving().routes();
+				self.announced.insert((origin, routes))
+			}
 		};
-		tracing::error!(broadcast = %crate::path::Rooted(origin.root(), &path), "publishing outside our grant; closing the session");
-		let err = Error::Stream(StreamError::Unauthorized);
-		self.session.close(
-			super::error::to_session_code(&SessionError::from(&err)),
-			&crate::auth::unauthorized_reason(&path),
-		);
-		std::task::Poll::Ready(Err(err))
+		while let Some(path) = ready!(self.check.poll(&self.auth, announced, waiter)) {
+			tracing::error!(broadcast = %crate::path::Rooted(origin.root(), &path), "publishing outside our grant");
+		}
+		Poll::Ready(Ok(()))
 	}
 }
 

@@ -432,10 +432,7 @@ impl Stream {
 	}
 
 	/// Report the turn `rotation` follows.
-	#[cfg_attr(
-		not(any(apple_capture, all(test, feature = "openh264"))),
-		expect(dead_code, reason = "only Apple backends report a turn")
-	)]
+	#[cfg(any(apple_capture, all(test, feature = "openh264")))]
 	fn with_rotation(mut self, rotation: Arc<Rotation>) -> Self {
 		self.rotation = Some(rotation);
 		self

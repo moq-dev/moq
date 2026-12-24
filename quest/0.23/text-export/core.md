@@ -22,6 +22,21 @@ when no such boundary exists. The decoder must never bridge a dropped group or
 invent a media-time end. Keep the CLI, decoder, reader, transcript, and
 documentation tests with this implementation.
 
+The 2026-12-15 security scan found these in the removed code, so the restored
+version must hold them:
+
+- A cue time that doesn't fit `Timestamp` is an error, never zero
+  (ANT-2026-CU2FHYAI).
+- Held cues live in an ordered map, bounded by the bytes they hold
+  (ANT-2026-NB97ML28).
+
+Include in the commit message and the PR description:
+
+```
+Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-CU2FHYAI.
+Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-NB97ML28.
+```
+
 ## Role
 
 - advice

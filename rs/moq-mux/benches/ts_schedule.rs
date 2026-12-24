@@ -11,6 +11,7 @@ use swole::bench;
 
 mod export {
 	pub const PCR_INTERVAL: Duration = Duration::from_millis(25);
+	pub const PSI_INTERVAL: Duration = Duration::from_millis(500);
 	use std::time::Duration;
 }
 #[path = "../src/container/ts/schedule.rs"]

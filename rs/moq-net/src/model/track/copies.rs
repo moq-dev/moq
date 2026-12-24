@@ -13,9 +13,10 @@ pub(super) struct Copies {
 	/// the readers riding them; see [`board`]. Held weakly, so the last rider
 	/// leaving frees one, and pruned as they are looked up.
 	pub(super) flights: BTreeMap<u64, Vec<group::Detached>>,
-	/// The copies of each key still arriving that another received copy waits on, once per
-	/// [`Hold`], which a reader of that copy waits out when it fails; see [`successor`].
-	pub(super) holds: BTreeMap<u64, Vec<group::Handle>>,
+	/// The copies of each key still arriving that another received copy waits on, with how many
+	/// [`Hold`]s wait on each, which a reader of that copy waits out when it fails; see
+	/// [`successor`].
+	pub(super) holds: BTreeMap<u64, Vec<(group::Handle, usize)>>,
 	/// The frames of each group a reader already held when it asked this copy to resume that
 	/// group past them, by key, which the group adopts as it arrives (see
 	/// [`Consumer::lend_head`]). Filled through a read guard, so it needs its own lock. One

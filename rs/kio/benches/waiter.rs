@@ -164,6 +164,61 @@ fn waiter_fanout_cycle_parked((list, parked, parks): &mut (WaiterList, WaiterLis
 	list.take().wake();
 }
 
+/// Lists each task polls, within and past what a waiter records.
+const BROAD: [usize; 3] = [8, 20, 40];
+
+fn broad<const TASKS: usize>(lists: usize) -> (Vec<WaiterList>, Vec<Park>) {
+	(
+		(0..lists).map(|_| WaiterList::new()).collect(),
+		(0..TASKS).map(|_| Park::default()).collect(),
+	)
+}
+
+/// The fan-out cycle when each of 8 tasks polls many lists and one of them wakes.
+#[bench(args = BROAD, setup = broad::<8>, items = |_| 8)]
+fn waiter_fanout_broad_8((lists, parks): &mut (Vec<WaiterList>, Vec<Park>)) {
+	broad_cycle(lists, parks);
+}
+
+/// The same with 128 tasks.
+#[bench(args = BROAD, setup = broad::<128>, items = |_| 128)]
+fn waiter_fanout_broad_128((lists, parks): &mut (Vec<WaiterList>, Vec<Park>)) {
+	broad_cycle(lists, parks);
+}
+
+fn broad_cycle(lists: &mut [WaiterList], parks: &mut [Park]) {
+	let cx = Context::from_waker(Waker::noop());
+	for park in parks.iter_mut() {
+		let _ = park.poll(&cx, |waiter| {
+			for list in lists.iter_mut() {
+				waiter.register(list);
+			}
+			std::task::Poll::<()>::Pending
+		});
+	}
+	lists[0].take().wake();
+}
+
+/// The fan-out cycle for N waiters kept past their records, each of which has to look
+/// for itself on the list.
+#[bench(args = FANOUT, setup = worn, items = |n| n)]
+fn waiter_fanout_worn((list, waiters): &mut (WaiterList, Vec<Waiter>)) {
+	for waiter in waiters.iter() {
+		waiter.register(list);
+	}
+	list.take().wake();
+}
+
+fn worn(n: usize) -> (WaiterList, Vec<Waiter>) {
+	let (list, waiters) = waiters(n);
+	for waiter in &waiters {
+		for _ in 0..64 {
+			waiter.register(&mut WaiterList::new());
+		}
+	}
+	(list, waiters)
+}
+
 fn main() {
 	swole::main();
 }

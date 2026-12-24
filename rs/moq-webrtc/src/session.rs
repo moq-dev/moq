@@ -28,6 +28,12 @@ use crate::{Error, Result, codec};
 /// [`rtc_config_with_codecs`].
 const EGRESS_SEND_BUFFER_VIDEO: usize = 3000;
 
+/// How often egress sends an audio sender report, matching str0m's video default.
+///
+/// A receiver plays audio and video in sync only once it holds two reports of each, and
+/// str0m's audio default of 5 s leaves a viewer's sound late for its first ten seconds.
+const EGRESS_AUDIO_REPORT_INTERVAL: Duration = Duration::from_secs(1);
+
 /// How often a capped ingest repeats its REMB, as libwebrtc does, so a lost one costs
 /// at most this long, and an encoder that drifted up is pulled back.
 const REMB_INTERVAL: Duration = Duration::from_secs(1);
@@ -142,6 +148,11 @@ impl Session {
 			egress_clock: EgressClock::default(),
 			rate: None,
 		})
+	}
+
+	/// Watch for ICE connecting; closes once the session releases its transport.
+	pub(crate) fn connected(&self) -> kio::Consumer<bool> {
+		self.agent.connected()
 	}
 
 	/// Pace a viewer, including str0m's autonomous repairs.
@@ -764,8 +775,14 @@ impl IngestClock {
 	/// Record the newest RTP-to-NTP correlation for a track.
 	///
 	/// A report outside the wall range is ignored, keeping the track on arrival
-	/// time: RFC 3550 lets a sender without a wall clock report NTP time zero.
+	/// time: RFC 3550 lets a sender without a wall clock report NTP time zero. So is
+	/// one ahead of the track's first packet, as FFmpeg sends: str0m learns the clock
+	/// rate from that packet, and until then counts the RTP ticks as seconds.
 	fn observe(&mut self, mid: str0m::media::Mid, sender: str0m::rtp::rtcp::SenderInfo) {
+		if sender.rtp_time.frequency() == str0m::media::Frequency::SECONDS {
+			tracing::debug!(?mid, "ignoring a sender report ahead of its media");
+			return;
+		}
 		let Ok(anchor) = SenderAnchor::new(sender) else {
 			tracing::debug!(?mid, "ignoring a sender report outside the wall range");
 			return;
@@ -992,7 +1009,8 @@ pub fn rtc_config_with_codecs(codecs: &[str0m::format::Codec]) -> str0m::RtcConf
 	// group stays recoverable instead of aging out after ~1000 packets.
 	let mut config = rtc_config()
 		.clear_codecs()
-		.set_send_buffer_video(EGRESS_SEND_BUFFER_VIDEO);
+		.set_send_buffer_video(EGRESS_SEND_BUFFER_VIDEO)
+		.set_rtcp_report_interval_audio(EGRESS_AUDIO_REPORT_INTERVAL);
 	for c in codecs {
 		config = match c {
 			Codec::Opus => config.enable_opus(true, false),
@@ -1411,6 +1429,32 @@ mod tests {
 		for ms in (1_020..2_000).step_by(20) {
 			assert!(!frame(&mut clock, audio, ms, 0, audio_base, true).stepped);
 			assert!(!frame(&mut clock, video, ms, 300, video_base, false).stepped);
+		}
+	}
+
+	/// FFmpeg reports before its first packet, when str0m still counts the RTP ticks as seconds.
+	/// Reading those would put the tracks years apart.
+	#[test]
+	fn a_report_ahead_of_its_media_is_ignored() {
+		let mut clock = IngestClock::default();
+		let (audio, video) = (Mid::from("0"), Mid::from("1"));
+		let t0 = Instant::now();
+		let start = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+		// (track, RTP clock rate, first RTP timestamp).
+		let tracks = [(audio, 48_000, 1_152_523_129), (video, 90_000, 4_000_000_000)];
+		for (mid, _, ticks) in tracks {
+			let mut early = sender_info(1, start, 0);
+			early.rtp_time = str0m::media::MediaTime::from_secs(ticks);
+			clock.observe(mid, early);
+		}
+		for second in 0..3 {
+			for (mid, rate, ticks) in tracks {
+				let media_us = ticks * 1_000_000 / rate + second * 1_000_000;
+				let arrival = t0.saturating_add(Duration::from_secs(second));
+				assert_eq!(normalize(&mut clock, mid, arrival, media_us), second * 1_000_000);
+				let report = sender_info(1, start + Duration::from_secs(second), media_us);
+				clock.observe(mid, report);
+			}
 		}
 	}
 

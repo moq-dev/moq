@@ -214,3 +214,125 @@ fn set_limits_refuses_without_changing_anything() {
 	);
 	assert_eq!(pair.server_conn_mut(server_ch).max_concurrent_streams(Dir::Uni), 1);
 }
+
+/// Bidirectional streams start with the smaller window they are given, whichever end opens them.
+/// Reading past a header brings the rest, unless the reader set a smaller window first.
+#[test]
+fn a_bidirectional_stream_starts_with_its_initial_window() {
+	const STREAM: u64 = 4000;
+	const INITIAL: u64 = 500;
+	const PACED: u64 = 700;
+	const HEADER: usize = 10;
+	let _guard = subscribe();
+	let limits = Limits {
+		stream_receive_window: NonZeroU64::new(STREAM),
+		initial_bidi_window: NonZeroU64::new(INITIAL),
+		..Default::default()
+	};
+	let (mut pair, client_ch, server_ch) = connected_with(|t| t.limits = limits, |_| {});
+	let msg = vec![0xAB; 2 * STREAM as usize];
+	let client_write = |pair: &mut Pair, s| match pair.client_send(client_ch, s).try_write(&mut &msg[..]) {
+		Poll::Ready(Ok(n)) => n as u64,
+		_ => 0,
+	};
+
+	let uni = pair
+		.client_streams(client_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	assert_eq!(
+		client_write(&mut pair, uni),
+		STREAM,
+		"a one-way stream starts with all of it"
+	);
+
+	for (window, want) in [(None, STREAM), (Some(PACED), PACED)] {
+		let s = pair
+			.client_streams(client_ch)
+			.open(Dir::Bi, Default::default())
+			.unwrap();
+		assert_eq!(client_write(&mut pair, s), INITIAL);
+		pair.drive();
+		assert_eq!(client_write(&mut pair, s), 0, "nobody reads it yet");
+
+		let take = |pair: &mut Pair, bytes: usize| {
+			let mut recv = pair.server_recv(server_ch, s);
+			let mut lease = recv.lease(0).unwrap();
+			lease.advance(bytes);
+			recv.release(lease);
+			pair.drive();
+		};
+		take(&mut pair, HEADER);
+		assert_eq!(client_write(&mut pair, s), 0, "a header earns nothing");
+
+		if let Some(window) = window {
+			pair.server_recv(server_ch, s).set_window(window);
+		}
+		take(&mut pair, INITIAL as usize - HEADER);
+		assert_eq!(client_write(&mut pair, s), want);
+	}
+
+	// The answer to a stream this end opened is held to the same start.
+	let s = pair
+		.server_streams(server_ch)
+		.open(Dir::Bi, Default::default())
+		.unwrap();
+	pair.server_send(server_ch, s).write(&mut &b"x"[..]).unwrap();
+	pair.drive();
+	assert_eq!(client_write(&mut pair, s), INITIAL);
+	pair.drive();
+	assert_matches!(
+		pair.server_recv(server_ch, s).try_lease(INITIAL as usize + 1),
+		Poll::Pending
+	);
+	pair.drive();
+	assert_eq!(client_write(&mut pair, s), STREAM - INITIAL);
+}
+
+/// A bidirectional stream never starts with more than a stream may hold
+#[test]
+fn an_initial_window_stays_under_the_stream_window() {
+	let _guard = subscribe();
+	let limits = Limits {
+		stream_receive_window: NonZeroU64::new(1000),
+		initial_bidi_window: NonZeroU64::new(2000),
+		..Default::default()
+	};
+	let (mut pair, client_ch, _) = connected_with(|t| t.limits = limits, |_| {});
+	let s = pair
+		.client_streams(client_ch)
+		.open(Dir::Bi, Default::default())
+		.unwrap();
+	assert_eq!(pair.client_send(client_ch, s).write(&mut &[0; 4000][..]).unwrap(), 1000);
+}
+
+/// With one stream allowed a side, cancelling each stream makes room for the next at both ends,
+/// once the peer acknowledged its end
+#[test]
+fn cancelled_streams_make_room_once_acknowledged() {
+	const CODE: VarInt = VarInt(7);
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected_with(
+		|t| t.limits.max_streams = NonZeroU64::new(1),
+		|t| t.limits.max_streams = NonZeroU64::new(1),
+	);
+	for round in 0..20 {
+		let id = pair.client_streams(client_ch).open(Dir::Bi, Default::default());
+		let id = id.unwrap_or_else(|| panic!("no room in round {round}"));
+		assert_eq!(pair.client_streams(client_ch).open(Dir::Bi, Default::default()), None);
+		pair.client_send(client_ch, id).write(&mut &b"hello"[..]).unwrap();
+		pair.drive();
+		assert_eq!(pair.server_streams(server_ch).accept(Dir::Bi), Some(id));
+
+		pair.server_recv(server_ch, id).stop(CODE).unwrap();
+		pair.server_send(server_ch, id).reset(CODE).unwrap();
+		pair.server_send(server_ch, id).release();
+		assert_eq!(pair.server_streams(server_ch).remote_open_streams(Dir::Bi), 1);
+		pair.client_recv(client_ch, id).stop(CODE).unwrap();
+		pair.client_send(client_ch, id).reset(CODE).unwrap();
+		pair.client_send(client_ch, id).release();
+		assert_eq!(pair.client_streams(client_ch).open(Dir::Bi, Default::default()), None);
+		pair.drive();
+		assert_eq!(pair.server_streams(server_ch).remote_open_streams(Dir::Bi), 0);
+	}
+}

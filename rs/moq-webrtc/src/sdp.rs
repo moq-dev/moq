@@ -43,8 +43,13 @@ pub struct Offer {
 	pub password: Option<String>,
 }
 
+/// The most audio and video sections an answer may accept. An ingest publishes each as a catalog
+/// rendition, and readers refuse a catalog with more. An egress accepts at most one of each kind.
+const MAX_SECTIONS: usize = 256;
+
 /// Parse an `application/sdp` body as an offer, setting aside every section that is not
-/// audio or video and any media section `lines` refuses.
+/// audio or video and any media section `lines` refuses. An offer still left with more than
+/// [`MAX_SECTIONS`] is refused whole.
 pub fn parse_offer(body: &str, lines: Lines) -> Result<Offer> {
 	let sections = body.split('\n').filter(|line| line.starts_with("m=")).count();
 	let (body, refused) = refuse(body, lines)?;
@@ -52,6 +57,11 @@ pub fn parse_offer(body: &str, lines: Lines) -> Result<Offer> {
 	// Nothing left to negotiate, which str0m refuses only once a session is set up.
 	if offered == 0 {
 		return Err(Error::InvalidSdp("the offer has no audio or video section".into()));
+	}
+	if offered > MAX_SECTIONS {
+		return Err(Error::InvalidSdp(format!(
+			"the offer has more than {MAX_SECTIONS} audio and video sections"
+		)));
 	}
 	let sdp = read_whole(&body, offered).map_err(Error::InvalidSdp)?;
 	let password = ice_password(&body).map(str::to_string);
@@ -296,13 +306,15 @@ fn refuse(offer: &str, lines: Lines) -> Result<(Cow<'_, str>, Refused)> {
 /// of the media (e.g. video) that WAS negotiated. So we give any such line a
 /// placeholder static payload; the media stays rejected (port 0), so the
 /// placeholder is never used.
+///
+/// str0m also mints a MediaStream per line, so every line is moved to [`STREAM_ID`].
 pub fn render_answer(answer: &str0m::change::SdpAnswer, refused: &Refused) -> String {
 	// SDP uses CRLF line endings (RFC 4566); splitting and rejoining on "\r\n"
 	// round-trips exactly, including the trailing CRLF.
 	let answer = answer
 		.to_sdp_string()
 		.split("\r\n")
-		.map(ensure_media_format)
+		.map(|line| share_stream(line).unwrap_or_else(|| ensure_media_format(line)))
 		.collect::<Vec<Cow<str>>>()
 		.join("\r\n");
 	restore_sections(&candidates_on_accepted(&answer), refused)
@@ -386,6 +398,27 @@ pub fn cap_answer(answer: &str, rate: moq_net::bandwidth::Rate) -> String {
 	out
 }
 
+/// The MediaStream every line we send belongs to. A browser plays audio and video in sync
+/// only within one stream.
+pub const STREAM_ID: &str = "moq";
+
+/// Move a line naming str0m's own MediaStreams to [`STREAM_ID`], keeping its track; `None`
+/// for any other line.
+fn share_stream(line: &str) -> Option<Cow<'_, str>> {
+	const SEMANTIC: &str = "a=msid-semantic: WMS ";
+	if line.starts_with(SEMANTIC) {
+		return Some(Cow::Owned(format!("{SEMANTIC}{STREAM_ID}")));
+	}
+	// `a=msid:<stream> <track>`, or the same as an `a=ssrc:<ssrc>` attribute.
+	let attribute = line.strip_prefix("a=")?;
+	let attribute = attribute.strip_prefix("ssrc:").map_or(Some(attribute), |ssrc| {
+		ssrc.split_once(' ').map(|(_, attribute)| attribute)
+	})?;
+	let (_, track) = attribute.strip_prefix("msid:")?.split_once(' ')?;
+	let prefix = &line[..line.len() - attribute.len()];
+	Some(Cow::Owned(format!("{prefix}msid:{STREAM_ID} {track}")))
+}
+
 /// Give an `m=` line a placeholder format payload when it has none (see
 /// [`render_answer`]); every other line passes through untouched.
 fn ensure_media_format(line: &str) -> Cow<'_, str> {
@@ -462,6 +495,28 @@ mod tests {
 			"{session}a=group:BUNDLE 1 0\r\n{audio}a=mid:0\r\na=ice-ufrag:a\r\na=ice-pwd:first\r\n{audio}a=mid:1\r\na=ice-ufrag:b\r\na=ice-pwd:bundled\r\n"
 		);
 		assert_eq!(password(&bundled).as_deref(), Some("bundled"));
+	}
+
+	/// An offer has at most as many media sections as a catalog lists renditions, and a data
+	/// channel beside them is not one.
+	#[test]
+	fn an_offer_with_257_media_sections_is_refused() {
+		let limits = include_str!("../../hang/fixtures/catalog-limits.json");
+		assert!(limits.contains(&format!("\"renditions\": {}\n", super::MAX_SECTIONS)));
+
+		let offer = |count: usize| {
+			let mut rtc = crate::session::rtc_config().build(kio::clock::now().into_std());
+			let mut api = rtc.sdp_api();
+			api.add_channel("chat".into());
+			for _ in 0..count {
+				api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+			}
+			let (offer, _) = api.apply().unwrap();
+			parse_offer(&offer.to_sdp_string(), super::Lines::Every)
+		};
+		assert_eq!(offer(256).unwrap().sdp.media_lines.len(), 256);
+		let refused = offer(257).err().unwrap();
+		assert!(matches!(refused, crate::Error::InvalidSdp(_)), "{refused:?}");
 	}
 
 	/// The gateway carries no data channels, so an offered one is answered rejected and

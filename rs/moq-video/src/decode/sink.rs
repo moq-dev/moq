@@ -96,6 +96,11 @@ impl Sink {
 	pub async fn flush(&mut self) -> Result<(), Error> {
 		self.0.flush().await
 	}
+
+	/// [`Decoder::lost`](super::Decoder::lost) as of the last [`decode`](Self::decode) or [`flush`](Self::flush).
+	pub fn lost(&self) -> u64 {
+		self.0.lost()
+	}
 }
 
 mod threaded {
@@ -114,11 +119,19 @@ mod threaded {
 			payload: Bytes,
 			timestamp: Timestamp,
 			keyframe: bool,
-			resp: oneshot::Sender<Result<(), Error>>,
+			resp: oneshot::Sender<Result<Served, Error>>,
 		},
 		Flush {
-			resp: oneshot::Sender<Result<(), Error>>,
+			resp: oneshot::Sender<Result<Served, Error>>,
 		},
+	}
+
+	/// What a request left behind: its own outcome, and [`Decoder::lost`] after it.
+	///
+	/// The count travels beside the outcome, so a failed request reports it too.
+	struct Served {
+		outcome: Result<(), Error>,
+		lost: u64,
 	}
 
 	/// Move everything the decoder has ready into `queue`.
@@ -161,14 +174,20 @@ mod threaded {
 					let decoded = decoder
 						.decode(&payload, timestamp, keyframe)
 						.and_then(|()| collect(&mut decoder, &queue));
-					let _ = resp.send(decoded);
+					let _ = resp.send(Ok(Served {
+						outcome: decoded,
+						lost: decoder.lost(),
+					}));
 				}
 				Request::Flush { resp } => {
 					// Collected even when the flush failed, so the pictures it readied come out
 					// ahead of whatever the caller queues behind the drain.
 					let flushed = decoder.flush();
 					let collected = collect(&mut decoder, &queue);
-					let _ = resp.send(flushed.and(collected));
+					let _ = resp.send(Ok(Served {
+						outcome: flushed.and(collected),
+						lost: decoder.lost(),
+					}));
 				}
 			}
 		}
@@ -179,6 +198,8 @@ mod threaded {
 	pub struct Inner {
 		worker: Worker<Request, String>,
 		queue: Queue<Frame>,
+		/// [`Decoder::lost`] as of the last request served.
+		lost: u64,
 	}
 
 	impl Inner {
@@ -193,7 +214,7 @@ mod threaded {
 				run(catalog, config, filled, ready, requests)
 			})
 			.await?;
-			Ok(Self { worker, queue })
+			Ok(Self { worker, queue, lost: 0 })
 		}
 
 		pub fn name(&self) -> &str {
@@ -201,14 +222,25 @@ mod threaded {
 		}
 
 		pub async fn decode(&mut self, payload: Bytes, timestamp: Timestamp, keyframe: bool) -> Result<(), Error> {
-			self.worker
+			let served = self
+				.worker
 				.request(|resp| Request::Decode {
 					payload,
 					timestamp,
 					keyframe,
 					resp,
 				})
-				.await
+				.await?;
+			self.served(served)
+		}
+
+		fn served(&mut self, served: Served) -> Result<(), Error> {
+			self.lost = served.lost;
+			served.outcome
+		}
+
+		pub fn lost(&self) -> u64 {
+			self.lost
 		}
 
 		pub fn receive(&mut self) -> Result<Option<Frame>, Error> {
@@ -216,7 +248,8 @@ mod threaded {
 		}
 
 		pub async fn flush(&mut self) -> Result<(), Error> {
-			self.worker.request(|resp| Request::Flush { resp }).await
+			let served = self.worker.request(|resp| Request::Flush { resp }).await?;
+			self.served(served)
 		}
 	}
 }
@@ -307,6 +340,33 @@ mod tests {
 			!callers.contains(&codec),
 			"the codec ran on a caller's thread rather than its own: {log:?}"
 		);
+	}
+
+	/// The sink reports its decoder's count as of each call, a mid-stream join adds nothing to it,
+	/// and neither a flush nor the next keyframe resets it.
+	#[test]
+	fn lost_pictures_are_counted_across_recovery_and_flush() {
+		let mut config = Config::new();
+		config.backend = Backend::Named("kodecs-h264".into());
+		let units = super::super::conformance::split(include_bytes!("test_data/seq_64x64_pattern_5f.h264"));
+		let mut sink = pollster::block_on(Sink::open(&probe_catalog(), &config)).unwrap();
+		let decode = |sink: &mut Sink, index: usize, payload: Bytes| {
+			pollster::block_on(sink.decode(payload, at(index as u64), units[index].keyframe)).unwrap();
+			sink.lost()
+		};
+		let clean = |index: usize| units[index].payload.clone();
+
+		assert_eq!(
+			decode(&mut sink, 1, clean(1)),
+			0,
+			"a delta before any keyframe is a join"
+		);
+		assert_eq!(decode(&mut sink, 0, clean(0)), 0);
+		assert_eq!(decode(&mut sink, 1, clean(1).slice(..12)), 1);
+		assert_eq!(decode(&mut sink, 2, clean(2)), 2, "its reference is missing");
+		assert_eq!(decode(&mut sink, 4, clean(4)), 2, "the next keyframe recovers");
+		pollster::block_on(sink.flush()).unwrap();
+		assert_eq!(sink.lost(), 2, "a flush resets nothing");
 	}
 
 	/// Regression: a reader closed mid-decode drops its sink on whichever

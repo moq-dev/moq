@@ -26,12 +26,14 @@ pub use parts::{Part, Parts};
 /// The error fragmented and regular MP4 share, which [`isobmff`](crate::container::isobmff) names.
 pub use crate::container::isobmff::{Error, Result};
 
-/// The largest text sample [`Import`] holds whole.
+/// The largest text sample [`Import`] holds whole, and the largest video Block the
+/// [MKV import](crate::container::mkv::Import) does.
 ///
 /// A text sample is rewritten only once its last byte arrives, so a larger one is refused before
 /// any of it is staged. It matches moq-net's 32 MiB frame bound,
 /// which the rewritten sample must fit.
-/// Media samples stream into their frames and have no such bound.
+/// An MKV video Block is held when fields after it decide whether it is a keyframe.
+/// Other media samples stream into their frames and have no such bound.
 pub(crate) const MAX_HELD_BYTES: usize = 32 * 1024 * 1024;
 
 /// The largest metadata box body parsed on import or from received CMAF.
@@ -666,6 +668,37 @@ fn vpcc_color(mut vpcc: mp4_atom::VpcC, color: Option<&hang::catalog::Color>) ->
 	vpcc
 }
 
+/// The coded size and `pasp` box of a video sample entry, or `None` for any other codec.
+fn visual_pasp(codec: &mut mp4_atom::Codec) -> Option<(&mp4_atom::Visual, &mut Option<mp4_atom::Pasp>)> {
+	Some(match codec {
+		mp4_atom::Codec::Avc1(entry) => (&entry.visual, &mut entry.pasp),
+		mp4_atom::Codec::Avc3(entry) => (&entry.visual, &mut entry.pasp),
+		mp4_atom::Codec::Hvc1(entry) => (&entry.visual, &mut entry.pasp),
+		mp4_atom::Codec::Hev1(entry) => (&entry.visual, &mut entry.pasp),
+		mp4_atom::Codec::Av01(entry) => (&entry.visual, &mut entry.pasp),
+		mp4_atom::Codec::Vp08(entry) => (&entry.visual, &mut entry.pasp),
+		mp4_atom::Codec::Vp09(entry) => (&entry.visual, &mut entry.pasp),
+		_ => return None,
+	})
+}
+
+/// Write the catalog's display aspect into a sample entry that has no `pasp`, unless its samples
+/// are square.
+fn fill_pasp(codec: &mut mp4_atom::Codec, config: &VideoConfig) {
+	let Some((visual, pasp @ None)) = visual_pasp(codec) else {
+		return;
+	};
+	let (Some(width), Some(height)) = (config.display_aspect_width, config.display_aspect_height) else {
+		return;
+	};
+	*pasp = crate::codec::video::reduce_aspect(
+		u128::from(width) * u128::from(visual.height),
+		u128::from(height) * u128::from(visual.width),
+	)
+	.filter(|(horizontal, vertical)| horizontal != vertical)
+	.map(|(h_spacing, v_spacing)| mp4_atom::Pasp { h_spacing, v_spacing });
+}
+
 pub(crate) fn synthesize_video_trak(
 	track_id: u32,
 	timescale: u64,
@@ -705,7 +738,7 @@ pub(crate) fn synthesize_video_trak(
 	let require_description = || description.ok_or_else(|| Error::MissingVideoDescription(config.codec.to_string()));
 
 	let colr = color_colr(config.color.as_ref()).into_iter().collect();
-	let sample_entry = match &config.codec {
+	let mut sample_entry = match &config.codec {
 		VideoCodec::H264(h264) => {
 			let mut cursor = std::io::Cursor::new(require_description()?);
 			let avcc = mp4_atom::Avcc::decode_body(&mut cursor).map_err(Error::mp4)?;
@@ -771,6 +804,7 @@ pub(crate) fn synthesize_video_trak(
 		}),
 		other => unreachable!("unsupported codecs rejected before geometry synthesis: {other:?}"),
 	};
+	fill_pasp(&mut sample_entry, config);
 
 	Ok(build_video_trak(
 		track_id,
@@ -942,7 +976,9 @@ pub(crate) fn synthesize_audio_trak(track_id: u32, timescale: u64, config: &Audi
 		other => return Err(Error::UnsupportedSynthesis(format!("audio codec {:?}", other))),
 	};
 
-	Ok(build_audio_trak(track_id, mdhd_timescale(timescale)?, sample_entry))
+	let mut trak = build_audio_trak(track_id, mdhd_timescale(timescale)?, sample_entry);
+	trak.mdia.mdhd.language = crate::container::lang::terminology(config.lang.as_deref());
+	Ok(trak)
 }
 
 /// All-ones: the ISO/IEC 14496-12 spelling of "duration not known up front", which is always
@@ -1077,6 +1113,8 @@ fn build_mdia(timescale: u32, handler: &[u8; 4], is_video: bool, sample_entry: m
 	mp4_atom::Mdia {
 		mdhd: mp4_atom::Mdhd {
 			timescale,
+			// An empty language packs to 0, the old Macintosh code for English.
+			language: crate::container::lang::UNDETERMINED.into(),
 			..Default::default()
 		},
 		hdlr: mp4_atom::Hdlr {
@@ -1475,7 +1513,7 @@ mod tests {
 						)
 						.unwrap();
 						let mut traks = Vec::new();
-						extract_init(&Bytes::from(init), 1, &mut None, &mut traks, &mut Vec::new()).unwrap();
+						extract_init(&Bytes::from(init), 1, None, &mut None, &mut traks, &mut Vec::new()).unwrap();
 						trak = traks.pop().unwrap();
 					}
 					let init = encode_init(None, vec![trak], Vec::new()).unwrap();

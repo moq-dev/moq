@@ -184,7 +184,8 @@ impl kio::Task for Fetching {
 						.with_range(self.options.options.frame_start..)
 						.with_end(self.options.end);
 					let handoff = group.handoff();
-					let news = Some(asked.news);
+					let news = asked.news;
+					let filled = group.filled();
 					Poll::Ready(Ok(group.with_recover(Recover {
 						key: self.key,
 						reader: None,
@@ -198,7 +199,7 @@ impl kio::Task for Fetching {
 						fetch: None,
 						news,
 						recovering: false,
-						judged: false,
+						filled,
 						priority: self.options.options.priority,
 						attempts: None,
 						live: Arc::default(),

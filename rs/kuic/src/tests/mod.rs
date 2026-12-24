@@ -65,6 +65,7 @@ mod recovery_model;
 mod reset_stream_at;
 mod retired_cids;
 mod scream;
+mod sent_history;
 mod set_congestion;
 mod sim;
 mod token;
@@ -662,6 +663,19 @@ fn reset_secret_survives_a_restart() {
 #[test]
 fn reset_secret_must_match() {
 	assert!(!restarted_server_resets(&[2; 32]));
+}
+
+/// The token a secret gives a connection ID, computed outside this crate: changing it would leave
+/// the connections open across an upgrade unanswered.
+#[test]
+fn reset_secret_derives_a_fixed_token() {
+	let config = endpoint::Config {
+		reset_secret: Some([0x5a; 32]),
+		..endpoint::Config::default()
+	};
+	let (resolved, _) = config.resolve().unwrap();
+	let token = crate::ResetToken::new(&*resolved.reset_key, ConnectionId::new(&[0, 1, 2, 3, 4, 5, 6, 7]));
+	assert_eq!(token.to_string(), "942c003a0720ea8021ff8f90ba10ba4e");
 }
 
 /// After a restart every peer's next packet draws a reset at once, so a reset secret answers
@@ -3020,8 +3034,8 @@ fn keep_alive_explicit_cap_and_default() {
 	assert!(gaps.iter().all(|&gap| gap * 3 < IDLE), "{gaps:?}");
 }
 
-/// A peer advertising the largest idle timeout the wire carries derives a keep-alive too far
-/// out to schedule, which must not panic.
+/// The largest idle timeout the wire carries derives a keep-alive too far out to schedule for the
+/// end that sets it, which must not panic it or a peer without one.
 #[test]
 fn keep_alive_derived_from_a_huge_peer_idle_timeout() {
 	let _guard = subscribe();
@@ -3220,6 +3234,45 @@ fn server_half_rtt_data() {
 	assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk == MSG);
 }
 
+/// Make `datagram` a slice of a larger receive batch, and return the rest of the batch
+fn batched(datagram: &mut BytesMut) -> Bytes {
+	let mut batch = BytesMut::from(&datagram[..]);
+	batch.resize(64 * 1024, 0);
+	*datagram = batch.split_to(datagram.len());
+	batch.freeze()
+}
+
+/// Stream data waits for its reader without holding the receive batches it arrived in
+#[test]
+fn unread_stream_data_does_not_hold_its_batch() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	let (client_ch, server_ch) = pair.connect();
+	let s = pair
+		.client_streams(client_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	let msg: Vec<u8> = (0..8 * 1024).map(|at| (at % 251) as u8).collect();
+	assert_eq!(pair.client_send(client_ch, s).write(&mut &msg[..]).unwrap(), msg.len());
+	pair.client_send(client_ch, s).finish().unwrap();
+	pair.drive_client();
+
+	let batches: Vec<_> = pair.server.inbound.iter_mut().map(|x| batched(&mut x.2)).collect();
+	assert!(!batches.is_empty());
+	assert!(!batches.iter().any(Bytes::is_unique));
+	pair.drive();
+	assert!(batches.iter().all(Bytes::is_unique), "unread data holds its batch");
+
+	assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), Some(id) if id == s);
+	let mut recv = pair.server_recv(server_ch, s);
+	let mut chunks = recv.test_reader();
+	let mut read = Vec::new();
+	while let Some(chunk) = chunks.next(usize::MAX).unwrap() {
+		read.extend_from_slice(&chunk);
+	}
+	assert_eq!(read, msg);
+}
+
 #[test]
 fn handshake_1rtt_handling() {
 	let _guard = subscribe();
@@ -3241,13 +3294,18 @@ fn handshake_1rtt_handling() {
 	const MSG: &[u8] = b"hello";
 	pair.client_send(client_ch, s).write(&mut &MSG[..]).unwrap();
 	pair.client_send(client_ch, s).finish().unwrap();
+	// The pacer holds it back at the instant the handshake flight left
+	pair.time = pair.time.saturating_add(Duration::from_micros(1));
 	pair.client.drive(pair.time, pair.server.addr);
 	let early = pair.client.outbound.len();
+	assert!(early > 0);
 
 	// Add the handshake flight back on, and deliver only the 1-RTT data first.
 	pair.client.finish_delay();
 	pair.drive_client();
 	let rest = pair.server.inbound.split_off(early);
+	let batches: Vec<_> = pair.server.inbound.iter_mut().map(|x| batched(&mut x.2)).collect();
+	assert!(!batches.iter().any(Bytes::is_unique));
 	let received = pair.server_conn_mut(server_ch).stats().udp_rx.datagrams;
 	pair.drive_server();
 	// The 1-RTT data arrived ahead of the client's Finished, so the server has not processed it.
@@ -3255,6 +3313,7 @@ fn handshake_1rtt_handling() {
 	assert_eq!(server.stats().udp_rx.datagrams, received + early as u64);
 	assert!(server.is_handshaking());
 	assert_matches!(pair.server_streams(server_ch).accept(Dir::Uni), None);
+	assert!(batches.iter().all(Bytes::is_unique), "an early packet holds its batch");
 
 	pair.server.inbound.extend(rest);
 	pair.drive();
@@ -3288,7 +3347,6 @@ fn handshake_packet_before_initial() {
 	let (first, _) = PartialDecode::new(initial.clone(), &FixedLengthConnectionIdParser::new(0), true).unwrap();
 	assert_eq!(first.space(), Some(SpaceId::Initial));
 	let handshake = initial.split_off(first.len());
-	pair.client.inbound.push_front((time, ecn, initial));
 	// A 1-RTT PING arrives even earlier. Replaying the Handshake promotes the route
 	// before the PING can be read.
 	let ping = pair
@@ -3296,6 +3354,14 @@ fn handshake_packet_before_initial() {
 		.forge_packet(time, SpaceId::Data, &[0x01]);
 	pair.client.inbound.push_front((time, ecn, handshake));
 	pair.client.inbound.push_front((time, ecn, ping.as_slice().into()));
+	let rest = pair.client.inbound.split_off(2);
+	let batches: Vec<_> = pair.client.inbound.iter_mut().map(|x| batched(&mut x.2)).collect();
+	assert!(!batches.iter().any(Bytes::is_unique));
+	pair.drive_client();
+	assert!(batches.iter().all(Bytes::is_unique), "an early packet holds its batch");
+
+	pair.client.inbound.push_back((time, ecn, initial));
+	pair.client.inbound.extend(rest);
 	pair.drive_client();
 	assert!(is_connected(pair.client_conn_mut(client_ch)));
 	assert!(pair.client_conn_mut(client_ch).is_many());

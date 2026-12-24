@@ -73,6 +73,10 @@ pub enum Error {
 	#[error("video bridge initialization failed")]
 	BridgeFailed,
 
+	/// A WHEP request's references resolve through an origin rooted elsewhere than its subscriber.
+	#[error("the reference origin has another root than the subscriber")]
+	ReferenceRoot,
+
 	/// The dial policy refused the destination. Do not retry this URL.
 	#[error("dial refused by policy")]
 	DialRefused,

@@ -22,10 +22,14 @@ try {
 		if (!video) throw new Error("missing video");
 		// Seed the high rendition. Start on its 4–6s segment so the next cut is a
 		// keyframe on both grids. Leave every subsequent choice to the bandwidth estimator.
-		const hls = new Hls({ startLevel: 1, startPosition: 4, liveSyncDurationCount: 5 });
+		// Force whole-segment loading for this ABR test. At 2 Mbit/s over a 1 Mbit/s
+		// link, each 500 ms part takes about a second. Playback needs the full seed
+		// segment buffered before the estimator can switch levels without stalling.
+		const hls = new Hls({ lowLatencyMode: false, startLevel: 1, startPosition: 4, liveSyncDurationCount: 5 });
 		const widths: number[] = [];
 		const playlists = new Map<number, Set<number>>();
 		let longGop = false;
+		let blocking = false;
 		let start: { wall: number; media: number } | undefined;
 		const done = Promise.withResolvers<void>();
 		const fail = (reason: string) => done.reject(new Error(reason));
@@ -39,7 +43,8 @@ try {
 				fail(data.details);
 			}
 		});
-		hls.on(Hls.Events.LEVEL_LOADED, (_, { level, details }) => {
+		hls.on(Hls.Events.LEVEL_LOADED, (_, { level, details, deliveryDirectives }) => {
+			blocking ||= deliveryDirectives?.msn !== undefined;
 			console.log("playlist", level, details.startSN, details.endSN, details.live, details.m3u8);
 			const ends = playlists.get(level) ?? new Set<number>();
 			playlists.set(level, ends.add(details.endSN));
@@ -89,6 +94,7 @@ try {
 			return {
 				widths,
 				longGop,
+				blocking,
 				reloaded: [...playlists.values()].some((ends) => ends.size > 1),
 				media: video.currentTime - start.media,
 				wall: (performance.now() - start.wall) / 1000,
@@ -99,6 +105,7 @@ try {
 	});
 	console.log(report);
 	assert.deepEqual(report.widths, [640, 320, 480]);
+	assert(report.blocking);
 	assert(report.reloaded && report.longGop);
 	// Allow one audio/video segment boundary's worth of clock skew.
 	assert(Math.abs(report.media - report.wall) < 2);

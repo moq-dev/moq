@@ -11,10 +11,6 @@ use std::io::SeekFrom;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use m3u8_rs::{
-	AlternativeMedia, AlternativeMediaType, ByteRange, Map, MasterPlaylist, MediaPlaylist, MediaSegment, Resolution,
-	VariantStream,
-};
 use moq_mux::catalog::Producer as CatalogProducer;
 use moq_mux::container::fmp4::Import as Fmp4;
 use moq_mux::select;
@@ -26,6 +22,9 @@ use url::Url;
 
 use crate::error::redact;
 use crate::{Error, Result, SequenceKind};
+
+mod playlist;
+use playlist::{Audio, ByteRange, Map, Master, Media, Resolution, Segment, Variant};
 
 /// Per-request timeout for the default HTTP client (playlist + segment fetches).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -53,7 +52,7 @@ const ANCHOR_SEGMENTS: usize = 3;
 /// genuinely dead variant leaves the catalog within a few seconds.
 const MAX_RENDITION_FAILURES: usize = 3;
 
-/// The largest playlist held, since one must be whole to parse.
+/// The largest playlist held, since its tags apply across the whole of it.
 ///
 /// A live playlist lists its whole window, and an `EVENT` playlist every segment since it began:
 /// a day of 2 s segments with long signed URIs is about 15 MiB.
@@ -156,7 +155,7 @@ struct RangeCursor {
 }
 
 impl RangeCursor {
-	fn resolve(&mut self, url: Url, range: Option<&ByteRange>) -> Result<Resource> {
+	fn resolve(&mut self, url: Url, range: Option<ByteRange>) -> Result<Resource> {
 		let Some(range) = range else {
 			self.previous = None;
 			return Ok(Resource { url, range: None });
@@ -191,7 +190,7 @@ impl RangeCursor {
 	}
 }
 
-fn resolve_map(url: Url, range: Option<&ByteRange>) -> Result<Resource> {
+fn resolve_map(url: Url, range: Option<ByteRange>) -> Result<Resource> {
 	// EXT-X-MAP ranges require explicit offsets; they do not chain like media ranges.
 	RangeCursor::default().resolve(url, range)
 }
@@ -253,17 +252,6 @@ impl Fetcher {
 			client: Some(client),
 			entry,
 		})
-	}
-
-	/// Fetch and parse a media playlist, with the URL its relative URIs resolve against.
-	async fn media_playlist(&self, url: Url) -> Result<(MediaPlaylist, Url)> {
-		let (body, base) = self.playlist(url).await?;
-
-		// Nom errors take ownership of the input, so we need to stringify any error messages.
-		let playlist = m3u8_rs::parse_media_playlist_res(&body)
-			.map_err(|e| Error::ParsePlaylist(e.map(|e| e.code).to_string()))?;
-
-		Ok((playlist, base))
 	}
 
 	/// Fetch a playlist, with the URL its relative URIs resolve against: where any redirects ended.
@@ -524,9 +512,12 @@ impl TrackState {
 		}
 	}
 
-	fn set_audio(&mut self, entry: &AlternativeMedia) {
-		self.audio_lang = entry.language.clone().filter(|lang| !lang.trim().is_empty());
-		self.audio_label = (!entry.name.trim().is_empty()).then(|| entry.name.clone());
+	fn set_audio(&mut self, entry: Audio) {
+		self.audio_lang = entry
+			.language
+			.filter(|lang| !lang.trim().is_empty())
+			.map(str::to_string);
+		self.audio_label = (!entry.name.trim().is_empty()).then(|| entry.name.to_string());
 	}
 
 	/// Give up on this rendition's current importer generation after repeated failures.
@@ -543,7 +534,8 @@ impl TrackState {
 	/// recording the playlist's target duration if not already known.
 	async fn ingest(&mut self, fetcher: &Fetcher, target_duration: &mut Option<u64>) -> Result<usize> {
 		// Reloads request the listed URL, so a redirect that moves is followed anew each time.
-		let (playlist, base) = fetcher.media_playlist(self.playlist.clone()).await?;
+		let (body, base) = fetcher.playlist(self.playlist.clone()).await?;
+		let playlist = Media::parse(&body)?;
 		let end = sequence_end(&playlist)?;
 		if target_duration.is_none() {
 			*target_duration = Some(playlist.target_duration);
@@ -566,9 +558,9 @@ impl TrackState {
 		Ok(consumed)
 	}
 
-	/// Where in `playlist.segments` this track resumes, re-anchoring (and warning) if the
+	/// Where in `playlist`'s segments this track resumes, re-anchoring (and warning) if the
 	/// upstream window moved out from under us.
-	fn anchor(&mut self, playlist: &MediaPlaylist) -> Result<usize> {
+	fn anchor(&mut self, playlist: &Media<'_>) -> Result<usize> {
 		let playlist_seq = playlist.media_sequence;
 		let last_playlist_seq = sequence_end(playlist)?;
 
@@ -611,13 +603,13 @@ impl TrackState {
 	/// burst it out faster than real time, withholding the catalog until the last segment
 	/// downloads. One that ended after it was followed live, even while this track had no position
 	/// in it (it was empty, or the rendition was evicted), is the live stream ending.
-	fn join(&mut self, playlist: &MediaPlaylist) -> Result<usize> {
+	fn join(&mut self, playlist: &Media<'_>) -> Result<usize> {
 		if !playlist.end_list {
 			self.followed = true;
 		} else if !self.followed {
 			return Err(Error::PlaylistEnded);
 		}
-		Ok(playlist.segments.len().saturating_sub(ANCHOR_SEGMENTS))
+		Ok(playlist.count.saturating_sub(ANCHOR_SEGMENTS))
 	}
 
 	/// Forget where we were, so the next pushed segment rejoins the importer.
@@ -628,9 +620,9 @@ impl TrackState {
 	}
 
 	/// Import `playlist`'s fresh segments, resolving its relative URIs against `base`.
-	async fn consume_segments(&mut self, fetcher: &Fetcher, playlist: &MediaPlaylist, base: &Url) -> Result<usize> {
+	async fn consume_segments(&mut self, fetcher: &Fetcher, playlist: &Media<'_>, base: &Url) -> Result<usize> {
 		let playlist_seq = playlist.media_sequence;
-		let total_segments = playlist.segments.len();
+		let total_segments = playlist.count;
 
 		let skip = self.anchor(playlist)?;
 		let to_process = total_segments.saturating_sub(skip);
@@ -662,39 +654,43 @@ impl TrackState {
 		let mut discontinuity_seq = playlist.discontinuity_sequence;
 		let mut map = None;
 		self.media_range = RangeCursor::default();
-		for segment in &playlist.segments[..skip] {
+		let mut segments = playlist.segments();
+		for segment in segments.by_ref().take(skip) {
+			let segment = segment?;
 			if segment.discontinuity {
 				discontinuity_seq = bump_discontinuity(discontinuity_seq)?;
 			}
 			if segment.map.is_some() {
-				map = segment.map.as_ref();
+				map = segment.map;
 			}
 			if !segment.uri.is_empty() {
-				let url = resolve_uri(base, &segment.uri)?;
-				self.media_range.resolve(url, segment.byte_range.as_ref())?;
+				let url = resolve_uri(base, segment.uri)?;
+				self.media_range.resolve(url, segment.byte_range)?;
 			}
 		}
 
 		let base_seq = playlist_seq + skip as u64;
 
-		for (i, segment) in playlist.segments[skip..].iter().enumerate() {
+		for (i, segment) in segments.enumerate() {
+			let segment = segment?;
 			let sequence = base_seq + i as u64;
 			if segment.discontinuity {
 				discontinuity_seq = bump_discontinuity(discontinuity_seq)?;
 			}
 			if segment.map.is_some() {
-				map = segment.map.as_ref();
+				map = segment.map;
 			}
-			if is_gap(segment) {
-				self.skip_gap(segment, base, sequence)?;
+			if segment.gap {
+				self.skip_gap(&segment, base, sequence)?;
 				continue;
 			}
-			// m3u8-rs only attaches `EXT-X-MAP` to the segment directly after the tag, so
-			// on every segment but that one this is the map carried down from the prefix.
 			if let Some(map) = map {
-				self.ensure_map(fetcher, map, base, sequence, discontinuity_seq).await?;
+				// Up to a target duration of media, listed for up to another before the next reload.
+				let jitter = Duration::from_secs(playlist.target_duration).saturating_mul(2);
+				self.ensure_map(fetcher, map, base, jitter, sequence, discontinuity_seq)
+					.await?;
 			}
-			self.push_segment(fetcher, segment, base, sequence, discontinuity_seq)
+			self.push_segment(fetcher, &segment, base, sequence, discontinuity_seq)
 				.await?;
 		}
 
@@ -704,17 +700,19 @@ impl TrackState {
 
 	/// Point this track at `map`'s init segment, replacing the importer if it changed.
 	///
-	/// `sequence` and `discontinuity_sequence` belong to the segment that needs `map`.
+	/// `jitter` is what its tracks declare, as each segment is imported whole at the first reload
+	/// that lists it. `sequence` and `discontinuity_sequence` belong to the segment that needs `map`.
 	async fn ensure_map(
 		&mut self,
 		fetcher: &Fetcher,
-		map: &Map,
+		map: Map<'_>,
 		base: &Url,
+		jitter: Duration,
 		sequence: u64,
 		discontinuity_sequence: u64,
 	) -> Result<()> {
-		let url = resolve_uri(base, &map.uri)?;
-		let resource = resolve_map(url, map.byte_range.as_ref())?;
+		let url = resolve_uri(base, map.uri)?;
+		let resource = resolve_map(url, map.byte_range)?;
 
 		// The resolved resource IS the init segment's identity: same bytes, same generation.
 		if self
@@ -727,7 +725,7 @@ impl TrackState {
 
 		// Held whole, so a transfer that fails part way leaves the current generation untouched.
 		let bytes = fetcher.open(&resource).await?.hold(MAX_INIT_BYTES).await?;
-		let mut importer = self.sink.importer(&self.select);
+		let mut importer = self.sink.importer(&self.select).with_jitter(jitter);
 		if let Some(lang) = &self.audio_lang {
 			importer = importer.with_audio_lang(lang);
 		}
@@ -773,11 +771,11 @@ impl TrackState {
 	/// Pass over an `EXT-X-GAP` entry without requesting it: the source has no media there, so its
 	/// URI is not loaded. Open groups close without an end, as for a skipped sequence, so a reader
 	/// sees the gap rather than a group that seems to run up to the media after it.
-	fn skip_gap(&mut self, segment: &MediaSegment, base: &Url, sequence: u64) -> Result<()> {
+	fn skip_gap(&mut self, segment: &Segment<'_>, base: &Url, sequence: u64) -> Result<()> {
 		// A gap keeps its slot in a byte-range chain, so the next implicit offset follows it.
 		if !segment.uri.is_empty() {
-			let url = resolve_uri(base, &segment.uri)?;
-			self.media_range.resolve(url, segment.byte_range.as_ref())?;
+			let url = resolve_uri(base, segment.uri)?;
+			self.media_range.resolve(url, segment.byte_range)?;
 		}
 		if let Some(generation) = self.generation.as_mut() {
 			generation.importer.rejoin()?;
@@ -789,7 +787,7 @@ impl TrackState {
 	async fn push_segment(
 		&mut self,
 		fetcher: &Fetcher,
-		segment: &MediaSegment,
+		segment: &Segment<'_>,
 		base: &Url,
 		sequence: u64,
 		discontinuity_sequence: u64,
@@ -798,9 +796,9 @@ impl TrackState {
 			return Err(Error::EmptySegmentUri);
 		}
 
-		let url = resolve_uri(base, &segment.uri)?;
+		let url = resolve_uri(base, segment.uri)?;
 		let mut range = self.media_range.clone();
-		let resource = range.resolve(url, segment.byte_range.as_ref())?;
+		let resource = range.resolve(url, segment.byte_range)?;
 		let mut body = fetcher.open(&resource).await?;
 
 		// `consume_segments` resolves the effective map before every segment, so a missing
@@ -969,6 +967,7 @@ impl Import {
 			// Keyed on renditions that ingested, not on segments written: a healthy live playlist
 			// with nothing new this pass writes no segments, and reading that as a failure would end
 			// a multi-rendition import over one dead variant the others were covering for.
+			let began = kio::clock::now();
 			let stepped = match self.step(OnError::Warn).await {
 				Ok(StepOutcome {
 					ok: 0,
@@ -1023,7 +1022,9 @@ impl Import {
 				"HLS import step complete"
 			);
 
-			kio::clock::sleep(delay).await;
+			// From when the playlist load began (RFC 8216 6.3.4): counting from its end would add the
+			// time each step took, so the import would fall ever further behind its source.
+			kio::clock::sleep_until(began.saturating_add(delay)).await;
 		}
 	}
 
@@ -1142,36 +1143,31 @@ impl Import {
 		}
 
 		let (body, base) = self.fetcher.playlist(self.playlist.clone()).await?;
-		if !m3u8_rs::is_master_playlist(&body) {
+		let Some(master) = Master::parse(&body)? else {
 			// Fallback: treat the provided URL as a single (muxed) media playlist.
 			let track = self.track("video[0]", self.playlist.clone(), select_muxed());
 			self.video.push(track);
 			return Ok(());
-		}
+		};
 
-		let master = parse_master(&body)?;
-		let variants = select_variants(&master);
+		let variants = select_variants(master);
 		let primary = variants.first().ok_or(Error::NoVariants)?;
 
 		// Resolve the whole selection before committing it: a bad URI must not leave a
 		// partially discovered ladder for the next pass.
 		let mut audio = Vec::new();
 		let mut muxed = None;
-		if let Some(group_id) = primary.audio.as_deref() {
-			let mut entries: Vec<_> = master
-				.alternatives
-				.iter()
-				.filter(|alt| alt.media_type == AlternativeMediaType::Audio && alt.group_id == group_id)
-				.collect();
-			if entries.is_empty() {
+		if let Some(group_id) = primary.audio {
+			if master.audio(group_id).next().is_none() {
 				warn!(%group_id, "audio group not found in master playlist");
 			}
 			// The default wins aliases of the same playlist, including the single
 			// in-band source. Otherwise keep the first entry in playlist order.
-			entries.sort_by_key(|entry| !entry.default);
+			let defaults = master.audio(group_id).filter(|entry| entry.default);
+			let others = master.audio(group_id).filter(|entry| !entry.default);
 			let mut seen = HashSet::new();
-			for entry in entries {
-				let Some(uri) = &entry.uri else {
+			for entry in defaults.chain(others) {
+				let Some(uri) = entry.uri else {
 					muxed.get_or_insert(entry);
 					continue;
 				};
@@ -1188,7 +1184,7 @@ impl Import {
 		// take it once from the highest-quality variant.
 		let mut video = Vec::new();
 		for (index, variant) in variants.iter().enumerate() {
-			let url = resolve_uri(&base, &variant.uri)?;
+			let url = resolve_uri(&base, variant.uri)?;
 			let select = if index == 0 && (audio.is_empty() || muxed.is_some()) {
 				select_muxed()
 			} else {
@@ -1245,107 +1241,61 @@ fn select_audio_only() -> select::Broadcast {
 	select::Broadcast::default().audio(select::Audio::default())
 }
 
-fn parse_master(body: &[u8]) -> Result<MasterPlaylist> {
-	// m3u8-rs 6 treats empty quoted attributes as unquoted and silently
-	// drops the entire entry. Keep the source and treat blank metadata as absent.
-	let body = std::str::from_utf8(body).map_err(|e| Error::ParsePlaylist(e.to_string()))?;
-	let mut normalized = String::new();
-	let body = if body.contains("=\"\"") {
-		for line in body.split_inclusive('\n') {
-			if line.starts_with("#EXT-X-MEDIA:") {
-				normalized.push_str(
-					&line
-						.replace("NAME=\"\"", "NAME=\" \"")
-						.replace("LANGUAGE=\"\"", "LANGUAGE=\" \""),
-				);
-			} else {
-				normalized.push_str(line);
-			}
-		}
-		&normalized
-	} else {
-		body
-	};
-	m3u8_rs::parse_master_playlist_res(body.as_bytes()).map_err(|e| Error::ParsePlaylist(e.map(|e| e.code).to_string()))
+/// A video codec family the fMP4 importer reads.
+///
+/// Ordered by how many players decode it: H.264 everywhere, then AV1 and VP9 in every modern
+/// browser, then HEVC, which many decode only in hardware.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Family {
+	H264,
+	Av1,
+	Vp9,
+	Hevc,
 }
 
-fn select_variants(master: &MasterPlaylist) -> Vec<&VariantStream> {
-	// Map codec strings into a coarse "family", for each video codec the fMP4 importer reads.
-	fn codec_family(codec: &str) -> Option<&'static str> {
-		const FAMILIES: &[(&str, &str)] = &[
-			("avc1.", "h264"),
-			("avc3.", "h264"),
-			("hvc1.", "hevc"),
-			("hev1.", "hevc"),
-			("av01.", "av1"),
-			("vp09.", "vp9"),
+impl Family {
+	/// The family of the first *video* codec in a `CODECS` list. A list like
+	/// `mp4a.40.2,avc1.4d401f` (audio first) must still surface the video codec.
+	fn first(codecs: &str) -> Option<Self> {
+		const PREFIXES: &[(&str, Family)] = &[
+			("avc1.", Family::H264),
+			("avc3.", Family::H264),
+			("hvc1.", Family::Hevc),
+			("hev1.", Family::Hevc),
+			("av01.", Family::Av1),
+			("vp09.", Family::Vp9),
 		];
-		FAMILIES
-			.iter()
-			.find(|(prefix, _)| codec.starts_with(prefix))
-			.map(|(_, family)| *family)
-	}
-
-	// Extract the first *video* codec token from the CODECS attribute. A list like
-	// `mp4a.40.2,avc1.4d401f` (audio first) must still surface the video codec.
-	fn first_video_codec(variant: &VariantStream) -> Option<&str> {
-		let codecs = variant.codecs.as_deref()?;
-		codecs
-			.split(',')
-			.map(|s| s.trim())
-			.find(|codec| codec_family(codec).is_some())
-	}
-
-	fn bandwidth(variant: &VariantStream) -> u64 {
-		variant.average_bandwidth.unwrap_or(variant.bandwidth)
-	}
-
-	// Consider only non-i-frame variants with a URI and a known codec family.
-	let candidates: Vec<(&VariantStream, &str, &str)> = master
-		.variants
-		.iter()
-		.filter(|variant| !variant.is_i_frame && !variant.uri.is_empty())
-		.filter_map(|variant| {
-			let codec = first_video_codec(variant)?;
-			let family = codec_family(codec)?;
-			Some((variant, codec, family))
+		codecs.split(',').find_map(|codec| {
+			let codec = codec.trim();
+			let (_, family) = PREFIXES.iter().find(|(prefix, _)| codec.starts_with(prefix))?;
+			Some(*family)
 		})
-		.collect();
-
-	if candidates.is_empty() {
-		return Vec::new();
 	}
+}
 
-	// Prefer the families more players decode: H.264 everywhere, then AV1 and VP9 in every modern
-	// browser, then HEVC, which many decode only in hardware.
-	const FAMILY_PREFERENCE: &[&str] = &["h264", "av1", "vp9", "hevc"];
-
-	let families_present: Vec<&str> = candidates.iter().map(|(_, _, fam)| *fam).collect();
-
-	let target_family = FAMILY_PREFERENCE
-		.iter()
-		.find(|fav| families_present.iter().any(|fam| fam == *fav))
-		.copied()
-		.unwrap_or(families_present[0]);
-
-	// Keep only variants in the chosen family.
-	let family_variants: Vec<&VariantStream> = candidates
-		.into_iter()
-		.filter(|(_, _, fam)| *fam == target_family)
-		.map(|(variant, _, _)| variant)
-		.collect();
+/// The variants to import: the most widely decoded codec family's best one per resolution, highest
+/// quality first.
+fn select_variants(master: Master<'_>) -> Vec<Variant<'_>> {
+	// Consider only variants with a known codec family.
+	let candidates = || {
+		master
+			.variants()
+			.filter_map(|variant| Some((Family::first(variant.codecs?)?, variant)))
+	};
+	let Some(target) = candidates().map(|(family, _)| family).min() else {
+		return Vec::new();
+	};
 
 	// Deduplicate by resolution, keeping the highest-bandwidth variant for each size:
 	// same pixels, more bits is the better rendition to re-publish.
-	let mut by_resolution: HashMap<Option<Resolution>, &VariantStream> = HashMap::new();
-
-	for variant in family_variants {
+	let mut by_resolution: HashMap<Option<Resolution>, Variant> = HashMap::new();
+	for (_, variant) in candidates().filter(|(family, _)| *family == target) {
 		match by_resolution.entry(variant.resolution) {
 			Entry::Vacant(entry) => {
 				entry.insert(variant);
 			}
 			Entry::Occupied(mut entry) => {
-				if bandwidth(variant) > bandwidth(entry.get()) {
+				if variant.bandwidth > entry.get().bandwidth {
 					entry.insert(variant);
 				}
 			}
@@ -1354,14 +1304,14 @@ fn select_variants(master: &MasterPlaylist) -> Vec<&VariantStream> {
 
 	// The map has no order of its own, so sort highest quality first: track names and
 	// logs stay stable across runs.
-	let mut selected: Vec<&VariantStream> = by_resolution.into_values().collect();
-	selected.sort_by_key(|&variant| {
+	let mut selected: Vec<Variant> = by_resolution.into_values().collect();
+	selected.sort_by_key(|variant| {
 		// Widened so a hostile RESOLUTION neither panics nor wraps into a false rank.
 		let pixels = variant
 			.resolution
 			.map(|r| u128::from(r.width) * u128::from(r.height))
 			.unwrap_or(0);
-		(std::cmp::Reverse((pixels, bandwidth(variant))), &variant.uri)
+		(std::cmp::Reverse((pixels, variant.bandwidth)), variant.uri)
 	});
 	selected
 }
@@ -1378,19 +1328,14 @@ fn resolve_uri(base: &Url, value: &str) -> std::result::Result<Url, url::ParseEr
 ///
 /// Every sequence a segment of the window carries is below this, so validating it once keeps
 /// the per-segment arithmetic in range.
-fn sequence_end(playlist: &MediaPlaylist) -> Result<u64> {
+fn sequence_end(playlist: &Media<'_>) -> Result<u64> {
 	playlist
 		.media_sequence
-		.checked_add(playlist.segments.len() as u64)
+		.checked_add(playlist.count as u64)
 		.ok_or(Error::SequenceOverflow {
 			kind: SequenceKind::Media,
 			value: playlist.media_sequence,
 		})
-}
-
-/// The segment carries `EXT-X-GAP`: its media is missing and its URI must not be loaded.
-fn is_gap(segment: &MediaSegment) -> bool {
-	segment.unknown_tags.iter().any(|tag| tag.tag == "X-GAP")
 }
 
 /// Advance the running discontinuity sequence, rejecting a u64 wrap on absurd input.
@@ -1407,7 +1352,10 @@ pub(crate) mod fuzz;
 #[cfg(test)]
 mod tests {
 	mod bitrate;
+	mod held;
 	mod languages;
+	mod reload;
+	mod segments;
 	use super::fuzz::fmp4_parts;
 	use super::*;
 	use moq_mux::catalog::Stream as _;
@@ -1763,8 +1711,8 @@ mod tests {
 	fn select_variants_handles_audio_first_codecs() {
 		// CODECS lists the audio codec first; the video codec must still be found.
 		let master = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,CODECS=\"mp4a.40.2,avc1.4d401f\"\nvideo.m3u8\n";
-		let (_, master) = m3u8_rs::parse_master_playlist(master).unwrap();
-		let variants = select_variants(&master);
+		let master = Master::parse(master).unwrap().unwrap();
+		let variants = select_variants(master);
 		assert_eq!(variants.len(), 1);
 	}
 
@@ -1775,14 +1723,14 @@ mod tests {
 		for codec in ["hvc1.1.6.L93.B0", "hev1.1.6.L93.B0", "av01.0.04M.08", "vp09.00.10.08"] {
 			let master =
 				format!("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,CODECS=\"mp4a.40.2,{codec}\"\nvideo.m3u8\n");
-			let (_, master) = m3u8_rs::parse_master_playlist(master.as_bytes()).unwrap();
-			assert_eq!(select_variants(&master).len(), 1, "{codec}");
+			let master = Master::parse(master.as_bytes()).unwrap().unwrap();
+			assert_eq!(select_variants(master).len(), 1, "{codec}");
 		}
 		let master = b"#EXTM3U\n\
 			#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080,CODECS=\"hvc1.1.6.L120.B0\"\nhevc.m3u8\n\
 			#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1920x1080,CODECS=\"av01.0.08M.08\"\nav1.m3u8\n";
-		let (_, master) = m3u8_rs::parse_master_playlist(master).unwrap();
-		let uris: Vec<&str> = select_variants(&master).iter().map(|v| v.uri.as_str()).collect();
+		let master = Master::parse(master).unwrap().unwrap();
+		let uris: Vec<&str> = select_variants(master).iter().map(|v| v.uri).collect();
 		assert_eq!(uris, ["av1.m3u8"]);
 	}
 
@@ -1792,8 +1740,8 @@ mod tests {
 		let master = b"#EXTM3U\n\
 			#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720,CODECS=\"avc1.4d401f\"\nlow.m3u8\n\
 			#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS=\"avc1.4d401f\"\nhigh.m3u8\n";
-		let (_, master) = m3u8_rs::parse_master_playlist(master).unwrap();
-		let variants = select_variants(&master);
+		let master = Master::parse(master).unwrap().unwrap();
+		let variants = select_variants(master);
 		assert_eq!(variants.len(), 1);
 		assert_eq!(variants[0].uri, "high.m3u8");
 	}
@@ -1805,8 +1753,8 @@ mod tests {
 			#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=640x360,CODECS=\"avc1.4d401f\"\nsmall.m3u8\n\
 			#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,CODECS=\"avc1.4d401f\"\nlarge.m3u8\n\
 			#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS=\"avc1.4d401f\"\nmedium.m3u8\n";
-		let (_, master) = m3u8_rs::parse_master_playlist(master).unwrap();
-		let uris: Vec<&str> = select_variants(&master).iter().map(|v| v.uri.as_str()).collect();
+		let master = Master::parse(master).unwrap().unwrap();
+		let uris: Vec<&str> = select_variants(master).iter().map(|v| v.uri).collect();
 		assert_eq!(uris, ["large.m3u8", "medium.m3u8", "small.m3u8"]);
 	}
 
@@ -1816,19 +1764,17 @@ mod tests {
 		let master = b"#EXTM3U\n\
 			#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,CODECS=\"avc1.4d401f\"\nlarge.m3u8\n\
 			#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=4294967296x4294967296,CODECS=\"avc1.4d401f\"\nhuge.m3u8\n";
-		let (_, master) = m3u8_rs::parse_master_playlist(master).unwrap();
-		let uris: Vec<&str> = select_variants(&master).iter().map(|v| v.uri.as_str()).collect();
+		let master = Master::parse(master).unwrap().unwrap();
+		let uris: Vec<&str> = select_variants(master).iter().map(|v| v.uri).collect();
 		assert_eq!(uris, ["huge.m3u8", "large.m3u8"]);
 	}
 
 	/// A `len`-segment window starting at `media_sequence`, ended with `EXT-X-ENDLIST` or not.
-	fn window(media_sequence: u64, len: usize, end_list: bool) -> MediaPlaylist {
-		MediaPlaylist {
-			media_sequence,
-			segments: vec![MediaSegment::default(); len],
-			end_list,
-			..Default::default()
-		}
+	fn window(media_sequence: u64, len: usize, end_list: bool) -> Media<'static> {
+		let segments = "0.m4s\n".repeat(len);
+		let end = if end_list { "#EXT-X-ENDLIST\n" } else { "" };
+		let playlist = format!("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:{media_sequence}\n{segments}{end}");
+		Media::parse(playlist.leak().as_bytes()).unwrap()
 	}
 
 	/// Joining a live window must start near its edge, not replay the whole thing.
@@ -1958,7 +1904,7 @@ mod tests {
 		let first = cursor
 			.resolve(
 				url.clone(),
-				Some(&ByteRange {
+				Some(ByteRange {
 					length: 20,
 					offset: Some(10),
 				}),
@@ -1967,7 +1913,7 @@ mod tests {
 		let second = cursor
 			.resolve(
 				url,
-				Some(&ByteRange {
+				Some(ByteRange {
 					length: 5,
 					offset: None,
 				}),
@@ -1984,7 +1930,7 @@ mod tests {
 		cursor
 			.resolve(
 				Url::parse("https://example.com/a.mp4").unwrap(),
-				Some(&ByteRange {
+				Some(ByteRange {
 					length: 20,
 					offset: Some(10),
 				}),
@@ -1993,7 +1939,7 @@ mod tests {
 		let err = cursor
 			.resolve(
 				signed(&Url::parse("https://example.com/b.mp4").unwrap()),
-				Some(&ByteRange {
+				Some(ByteRange {
 					length: 5,
 					offset: None,
 				}),
@@ -2008,7 +1954,7 @@ mod tests {
 	fn map_byte_range_requires_an_explicit_offset() {
 		let err = resolve_map(
 			Url::parse("https://example.com/init.mp4").unwrap(),
-			Some(&ByteRange {
+			Some(ByteRange {
 				length: 20,
 				offset: None,
 			}),
@@ -2023,7 +1969,7 @@ mod tests {
 		let err = RangeCursor::default()
 			.resolve(
 				signed(&Url::parse("https://example.com/media.mp4").unwrap()),
-				Some(&ByteRange {
+				Some(ByteRange {
 					length: 0,
 					offset: Some(10),
 				}),
@@ -2048,7 +1994,8 @@ mod tests {
 		std::fs::write(&path, "#EXTINF:1,\nseg.m4s?jwt=s3cret\n").unwrap();
 		let url = Url::from_file_path(&path).unwrap();
 
-		let err = fetcher(&url).media_playlist(url).await.unwrap_err();
+		let (body, _) = fetcher(&url).playlist(url).await.unwrap();
+		let err = Media::parse(&body).unwrap_err();
 
 		assert!(matches!(err, Error::ParsePlaylist(_)));
 		assert_redacted(&err);
@@ -2500,7 +2447,7 @@ mod tests {
 
 	/// A live window longer than `ANCHOR_SEGMENTS` is joined mid-playlist, which means the
 	/// state HLS carries across the whole playlist has to be replayed from the skipped
-	/// prefix. m3u8-rs attaches `EXT-X-MAP` only to the segment right after the tag, so
+	/// prefix. `EXT-X-MAP` is read only on the segment right after the tag, so
 	/// without that replay the importer is never built and every segment fails with
 	/// `MissingMap`; the offset-less byte ranges would not resolve either.
 	#[tokio::test(start_paused = true)]
@@ -2669,7 +2616,7 @@ mod tests {
 			sink,
 		);
 		let before = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1,\n0.m4s\n";
-		let before = m3u8_rs::parse_media_playlist_res(before.as_bytes()).unwrap();
+		let before = Media::parse(before.as_bytes()).unwrap();
 		let local = fetcher(&track.playlist);
 		let base = track.playlist.clone();
 		track.consume_segments(&local, &before, &base).await.unwrap();
@@ -2697,7 +2644,7 @@ mod tests {
 			.unwrap()
 			.ordered();
 		let after = format!("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"init.mp4\"\n{after}");
-		let after = m3u8_rs::parse_media_playlist_res(after.as_bytes()).unwrap();
+		let after = Media::parse(after.as_bytes()).unwrap();
 		let result = track.consume_segments(&local, &after, &base).await;
 		let after_name = name(&catalog.snapshot());
 		let (old_groups, terminal) = group_stamps(&mut old);
@@ -2819,7 +2766,7 @@ mod tests {
 		let local = fetcher(&track.playlist);
 		let base = track.playlist.clone();
 		let before = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"text.mp4\"\n#EXTINF:1,\n0.m4s\n";
-		let before = m3u8_rs::parse_media_playlist_res(before.as_bytes()).unwrap();
+		let before = Media::parse(before.as_bytes()).unwrap();
 		track.consume_segments(&local, &before, &base).await.unwrap();
 		let text = catalog.snapshot().text.renditions.keys().next().unwrap().clone();
 		let mut text = consumer.track(&text).unwrap().subscribe(None).await.unwrap().ordered();
@@ -2828,7 +2775,7 @@ mod tests {
 			"{}#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1,\n1.m4s\n",
 			"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"text.mp4\"\n#EXTINF:1,\n0.m4s\n"
 		);
-		let after = m3u8_rs::parse_media_playlist_res(after.as_bytes()).unwrap();
+		let after = Media::parse(after.as_bytes()).unwrap();
 		track.consume_segments(&local, &after, &base).await.unwrap();
 		let snapshot = catalog.snapshot();
 		assert!(snapshot.text.renditions.is_empty());
@@ -2867,7 +2814,7 @@ mod tests {
 #EXTINF:1,
 0.m4s
 ";
-		let parsed = m3u8_rs::parse_media_playlist_res(before.as_bytes()).unwrap();
+		let parsed = Media::parse(before.as_bytes()).unwrap();
 		track.consume_segments(&local, &parsed, &base).await.unwrap();
 
 		let after = format!(
@@ -2876,7 +2823,7 @@ mod tests {
 1.m4s
 "
 		);
-		let after = m3u8_rs::parse_media_playlist_res(after.as_bytes()).unwrap();
+		let after = Media::parse(after.as_bytes()).unwrap();
 		let result = track.consume_segments(&local, &after, &base).await;
 		assert!(matches!(result, Err(Error::Decode { .. })), "{result:?}");
 		std::fs::remove_dir_all(dir).unwrap();

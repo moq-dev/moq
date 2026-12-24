@@ -5,7 +5,8 @@
 //! asking for the whole tree or for a prefix no claim falls under. A sweep holds the other
 //! axes fixed and counts the measured relay's work and messages, so an event that visits
 //! what it did not change fails here rather than only timing slower: `cost.rs` for the
-//! rule the switch puts lite-07 sessions on. The events: a claim announced, a route the
+//! rule the switch puts lite-07 sessions on. The events: a claim announced, one ended above
+//! every other claim of its forwarding node, a route the
 //! relay does not use breaking, the one it uses going round dearer, a downstream session
 //! leaving, and a copy of a forwarding node's claims overtaking the relay's.
 
@@ -139,8 +140,12 @@ impl Bed {
 	}
 
 	fn measure(&mut self, change: impl FnOnce(&mut Self)) -> Cost {
-		let router = |bed: &Self| bed.sim.router(ME).expect("the measured relay").work_done();
-		let sent = |bed: &Self| bed.sim.sent.get(&ME).copied().unwrap_or(0);
+		self.measure_at(ME, change)
+	}
+
+	fn measure_at(&mut self, relay: Node, change: impl FnOnce(&mut Self)) -> Cost {
+		let router = |bed: &Self| bed.sim.router(relay).expect("the measured relay").work_done();
+		let sent = |bed: &Self| bed.sim.sent.get(&relay).copied().unwrap_or(0);
 		let (work, was) = (router(self), sent(self));
 		change(self);
 		quiesce(&mut self.sim);
@@ -155,6 +160,24 @@ impl Bed {
 		let (publisher, claim) = (self.publisher(0, 0), format!("o0/p0/new{}", self.next));
 		self.next += 1;
 		self.measure(|bed| bed.sim.claim(publisher, &claim, true))
+	}
+
+	/// The first publisher ends a claim above every claim of its forwarding node's
+	/// publishers, announced unmeasured.
+	fn end(&mut self) -> Cost {
+		self.end_at(ME)
+	}
+
+	/// The same, at the forwarding node that takes it from the publisher.
+	fn end_home(&mut self) -> Cost {
+		self.end_at(self.origin(0))
+	}
+
+	fn end_at(&mut self, relay: Node) -> Cost {
+		let publisher = self.publisher(0, 0);
+		self.sim.claim(publisher, "o0", true);
+		quiesce(&mut self.sim);
+		self.measure_at(relay, |bed| bed.sim.claim(publisher, "o0", false))
 	}
 
 	/// The last upstream relay's session to the first forwarding node closes, then reopens
@@ -284,6 +307,22 @@ fn an_announce_costs_the_sessions_it_reaches() {
 	assert_linear("watchers it reaches", sweep(watched, LINEAR, Bed::announce));
 }
 
+/// A claim that ends costs the relay the sessions it hears it on and tells, wherever it
+/// took the claim from, and nothing per claim beneath its path: the publisher's own or
+/// another's.
+#[test]
+fn an_end_costs_the_sessions_it_reaches() {
+	for end in [Bed::end, Bed::end_home] {
+		assert_flat("forwarding nodes", sweep(origins, FLAT, end));
+		assert_flat("publishers beneath", sweep(publishers, FLAT, end));
+		assert_flat("broadcasts beneath", sweep(broadcasts, FLAT, end));
+		assert_flat("watchers it misses", sweep(unwatched, FLAT, end));
+	}
+	assert_linear("upstream", sweep(upstream, LINEAR, Bed::end));
+	assert_linear("downstream", sweep(downstream, LINEAR, Bed::end));
+	assert_linear("watchers it reaches", sweep(watched, LINEAR, Bed::end));
+}
+
 /// A neighbour's route that breaks, one the relay does not use, costs it the neighbours
 /// offering the same route, which it ranks, and nothing per other forwarding node,
 /// publisher, broadcast, or session it sends to.
@@ -388,8 +427,9 @@ fn benchmark_relay_event_work() {
 		("unwatched", unwatched),
 	];
 	type Event = (&'static str, Shape, fn(&mut Bed) -> Cost);
-	let events: [Event; 5] = [
+	let events: [Event; 6] = [
 		("announce", BASE, Bed::announce),
+		("end", BASE, Bed::end),
 		("cut", BASE, Bed::cut),
 		("detour", BASE, Bed::detour),
 		("detour_quiet", QUIET, Bed::detour),

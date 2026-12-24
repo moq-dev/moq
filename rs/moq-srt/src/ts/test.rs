@@ -482,11 +482,9 @@ async fn publisher_preserves_scte35_cues() {
 	let expected_cue = cue.payload;
 	assert_eq!(expected_cue[0], 0xFC, "a verbatim splice_info_section (table_id 0xFC)");
 
-	// The egress joins the clip's last group, read at once and two seconds long, once it has
-	// waited a mux-rate window on a catalog that records no rate. Under a shorter delay the
-	// keyframe is stale by then, and the egress waits on the next one.
+	// The egress joins the clip's last group, read at once and two seconds long.
 	let options = Options {
-		latency: Duration::from_secs(5),
+		latency: Duration::from_secs(3),
 		..Default::default()
 	};
 	let mut subscriber = Subscriber::new(&origin.consume(), "ingest", options)

@@ -35,6 +35,8 @@ identity.
 let client = moq_rtsp::Client::new("rtsp://admin:secret@192.168.1.64/stream1".parse()?, Default::default())?;
 
 loop {
+	// Bound what the newest groups of this camera's tracks hold in cache.
+	let origin = origin.clone().with_live_edges(Some(256 << 20));
 	// Each route mints a fresh identity.
 	let route = origin.route("camera", moq_net::origin::RouteOptions::default())?;
 	let mut catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), Default::default())?;
@@ -72,7 +74,9 @@ other and restart both on a fresh broadcast and catalog: a jumped timeline is ne
 content.
 
 Credentials ride the URL's userinfo, as every RTSP tool takes them; they are
-taken out of the URL before dialing and never logged.
+taken out of the URL before dialing and never logged. Errors drop the query of
+every URL they quote and any SDP they fail to parse, since a camera's may hold a
+token.
 
 Pure Rust: RTSP and RTP depacketizing come from
 [`retina`](https://github.com/scottlamb/retina).

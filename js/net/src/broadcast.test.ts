@@ -7,12 +7,13 @@ import { useManualClock } from "./clock.test-util.ts";
 import { defined } from "./defined.test-util.ts";
 import { Dropped, NotFound, StreamCode, StreamError } from "./error.ts";
 import { hooks } from "./internal.ts";
+import type { Subscriber as MetaSubscriber } from "./meta.ts";
 import { frameText, textFrame } from "./mock.ts";
 import { everyRange, withMax } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import { Producer as TrackProducer, type Request as TrackRequest } from "./track.ts";
 import { unwanted } from "./util/demand.ts";
-import { wireOf } from "./wire.ts";
+import { trackMetaOf, wireOf } from "./wire.ts";
 
 const manual = useManualClock();
 
@@ -1283,4 +1284,338 @@ test("a wire failure reaches accepted and staged readers with its original cause
 		expect(await reader.closed).toBe(cause);
 		consumer.close();
 	}
+});
+
+const visible = (name: string) => !name.startsWith(".");
+
+test("broadcast demand follows every track, and filtered demand only those it counts", async () => {
+	const producer = new BroadcastProducer();
+	const status = defined(producer.createTrack(".status"));
+	const all = producer.demand();
+	const filtered = producer.demandWhere(visible);
+	const video = defined(producer.createTrack("video"));
+	const heard: [string, boolean][] = [];
+	all.wanted.subscribe((wanted) => heard.push(["all", wanted]));
+	filtered.wanted.subscribe((wanted) => heard.push(["filtered", wanted]));
+	const edge = filtered.wanted.changed();
+	expect([all.wanted.peek(), filtered.wanted.peek()]).toEqual([false, false]);
+
+	const readingStatus = status.subscribe();
+	expect([all.wanted.peek(), filtered.wanted.peek()]).toEqual([true, false]);
+	await yieldNow();
+	expect(heard.splice(0)).toEqual([["all", true]]);
+
+	const readingVideo = producer.consume().track("video").subscribe();
+	expect(filtered.wanted.peek()).toBe(true);
+	expect(await edge).toBe(true);
+	await yieldNow();
+	expect(heard.splice(0)).toEqual([["filtered", true]]);
+
+	readingVideo.close();
+	await yieldNow();
+	expect([all.wanted.peek(), filtered.wanted.peek()]).toEqual([true, false]);
+	expect(heard.splice(0)).toEqual([["filtered", false]]);
+
+	readingStatus.close();
+	await yieldNow();
+	expect(all.wanted.peek()).toBe(false);
+	expect(heard.splice(0)).toEqual([["all", false]]);
+
+	video.close();
+	status.close();
+	producer.close();
+});
+
+test("a pending request is broadcast demand its filter judges, until its reader leaves", async () => {
+	const producer = new BroadcastProducer();
+	producer.serveMeta();
+	using requests = producer.requests();
+	const all = producer.demand();
+	const filtered = producer.demandWhere(visible);
+	const consumer = producer.consume();
+
+	// Withdrawn before any handler took it.
+	const early = consumer.track("video").subscribe();
+	expect(filtered.wanted.peek()).toBe(true);
+	early.close();
+	await yieldNow();
+	expect(filtered.wanted.peek()).toBe(false);
+
+	const status = consumer.track(".status").subscribe();
+	const headers = consumer.meta(".status").subscribe();
+	expect([all.wanted.peek(), filtered.wanted.peek()]).toEqual([true, false]);
+	const video = consumer.track("video").subscribe();
+	expect(filtered.wanted.peek()).toBe(true);
+
+	for (let i = 0; i < 3; i++) {
+		defined(await requests.requestedTrack()).accept();
+		expect(filtered.wanted.peek()).toBe(true);
+	}
+	video.close();
+	await yieldNow();
+	expect([all.wanted.peek(), filtered.wanted.peek()]).toEqual([true, false]);
+	status.close();
+	await yieldNow();
+	expect(all.wanted.peek()).toBe(true);
+	headers.close();
+	await yieldNow();
+	expect(all.wanted.peek()).toBe(false);
+	producer.close();
+});
+
+test("a closed track or broadcast is not demand", async () => {
+	const producer = new BroadcastProducer();
+	const demand = producer.demand();
+	const audio = defined(producer.createTrack("audio"));
+	audio.subscribe();
+	expect(demand.wanted.peek()).toBe(true);
+	audio.close();
+	expect(demand.wanted.peek()).toBe(false);
+
+	defined(producer.createTrack("video")).subscribe();
+	expect(demand.wanted.peek()).toBe(true);
+	const edge = demand.wanted.changed();
+	producer.close();
+	expect(demand.wanted.peek()).toBe(false);
+	expect(await edge).toBe(false);
+	expect(await demand.closed).toBe(null);
+});
+
+const TIMED = { timescale: Timescale.MILLI, maxAge: null };
+
+// A broadcast whose handler serves metadata copies apart, with its handler and what it was asked for.
+function separate() {
+	const broadcast = new BroadcastProducer();
+	broadcast.serveMeta();
+	const requests = broadcast.requests();
+	return { broadcast, requests, consumer: broadcast.consume() };
+}
+
+// The next request once everything queued settled, or undefined when none waits.
+async function queued(broadcast: BroadcastProducer): Promise<TrackRequest | undefined> {
+	await yieldNow();
+	return pendingRequest(broadcast);
+}
+
+// Write a group at `at` ms of one frame that many bytes long, so its header names its group.
+function writeAt(track: TrackProducer, at: number): void {
+	track.appendGroup({ payload: new Uint8Array(at), timestamp: Timestamp.fromMillis(at) }).finish();
+}
+
+async function nextSize(reader: MetaSubscriber): Promise<number | undefined> {
+	return (await defined(await reader.recvGroup()).nextHeader())?.size;
+}
+
+test("a created track shares its payload with metadata readers", async () => {
+	const { broadcast, consumer } = separate();
+	const track = defined(broadcast.createTrack("video", TIMED));
+	writeAt(track, 10);
+	const reader = consumer.meta("video").subscribe();
+	expect(await nextSize(reader)).toBe(10);
+	const lazy = trackMetaOf("video", consumer);
+	expect((await lazy.info()).maxAge).toBeNull();
+	const group = await lazy.fetchGroup(10n);
+	expect(group.start).toBe(10n);
+	expect(defined(wireOf(consumer).meta?.())?.largest("video")?.groupId).toBe(10n);
+	expect(await queued(broadcast)).toBeUndefined();
+	group.close();
+	reader.close();
+	broadcast.close();
+});
+
+test("a created track serves metadata without a handler", async () => {
+	const broadcast = new BroadcastProducer();
+	broadcast.serveMeta();
+	const track = defined(broadcast.createTrack("video", TIMED));
+	writeAt(track, 10);
+	const consumer = broadcast.consume();
+	const reader = consumer.meta("video").subscribe();
+	expect(await nextSize(reader)).toBe(10);
+	await expect(trackMetaOf("audio", consumer).info()).rejects.toBeInstanceOf(NotFound);
+	reader.close();
+	// Closed unfinished, it keeps what it holds for them too.
+	track.close();
+	const late = consumer.meta("video").subscribe();
+	expect(await nextSize(late)).toBe(10);
+	const lazy = trackMetaOf("video", consumer);
+	expect((await lazy.fetchGroup(10n)).start).toBe(10n);
+	await expect(lazy.fetchGroup(11n)).rejects.toBeInstanceOf(NotFound);
+	late.close();
+	broadcast.close();
+});
+
+test("a lazy metadata handle follows the track", async () => {
+	const { broadcast, consumer, requests } = separate();
+	const lazy = consumer.meta("video");
+	const track = defined(broadcast.createTrack("video", TIMED));
+	writeAt(track, 10);
+	const reader = lazy.subscribe();
+	expect(await nextSize(reader)).toBe(10);
+	reader.close();
+	expect(await queued(broadcast)).toBeUndefined();
+	track.close();
+	const live = lazy.subscribe();
+	expect(defined(await requests.requestedTrack()).meta).toBe(true);
+	live.close();
+	broadcast.close();
+});
+
+test.each([false, true])("creating a track takes over queued metadata requests, payload beside: %p", async (beside) => {
+	const { broadcast, consumer } = separate();
+	const lazy = trackMetaOf("video", consumer);
+	const reader = consumer.meta("video").subscribe();
+	const info = lazy.info();
+	const held = new AbortController();
+	const holding = defined(wireOf(consumer).meta?.()).resolveTrackInfo("video", held.signal);
+	const fetch = lazy.fetchGroup(10n);
+	const gone = lazy.subscribe();
+	const payload = beside ? consumer.track("video").subscribe() : undefined;
+	gone.close();
+
+	const track = defined(broadcast.createTrack("video", TIMED));
+	writeAt(track, 10);
+	reader.update({ ranges: [{ priority: 7 }] });
+	expect(track.subscription.peek()?.ranges?.some((range) => range.priority === 7)).toBe(true);
+	expect((await info).maxAge).toBeNull();
+	expect((await holding)?.maxAge).toBeNull();
+	const group = await fetch;
+	expect(group.start).toBe(10n);
+	group.close();
+	expect(await nextSize(reader)).toBe(10);
+	if (payload) {
+		const paid = defined(await payload.recvGroup());
+		expect(defined(await paid.readFrame()).payload.byteLength).toBe(10);
+		payload.close();
+	}
+	writeAt(track, 20);
+	expect(await nextSize(reader)).toBe(20);
+	expect(await queued(broadcast)).toBeUndefined();
+
+	// Its readers are the track's demand, a held lookup included, and leave with it.
+	const wanted = track.demand().wanted;
+	reader.close();
+	await yieldNow();
+	expect(wanted.peek()).toBe(true);
+	held.abort();
+	await yieldNow();
+	expect(wanted.peek()).toBe(false);
+	expect(broadcast.demand().wanted.peek()).toBe(false);
+	broadcast.close();
+});
+
+test("a live payload track leaves metadata to its handler", async () => {
+	const { broadcast, consumer, requests } = separate();
+	const payload = consumer.track("video").subscribe();
+	const request = defined(await requests.requestedTrack());
+	expect(request.meta).toBe(false);
+	request.accept(TIMED);
+	const reader = consumer.meta("video").subscribe();
+	expect(broadcast.createTrack("video", TIMED)).toBeUndefined();
+	const metadata = defined(await requests.requestedTrack());
+	expect(metadata.meta).toBe(true);
+	metadata
+		.accept(TIMED)
+		.appendHeader({ timestamp: Timestamp.fromMillis(30), size: 3 })
+		.finish();
+	expect(await nextSize(reader)).toBe(3);
+	reader.close();
+	payload.close();
+	broadcast.close();
+});
+
+test.each([false, true])("creating a track ends a queued metadata renewal, payload beside: %p", async (beside) => {
+	const { broadcast, consumer, requests } = separate();
+	const reader = consumer.meta("video").subscribe();
+	const copy = defined(await requests.requestedTrack()).accept(TIMED);
+	copy.appendHeader({ timestamp: Timestamp.fromMillis(5), size: 5 }).finish();
+	expect(await nextSize(reader)).toBe(5);
+	const payload = beside ? consumer.track("video").subscribe() : undefined;
+	copy.close();
+
+	const track = defined(broadcast.createTrack("video", TIMED));
+	writeAt(track, 10);
+	await expect(reader.recvGroup()).rejects.toBeInstanceOf(Dropped);
+	const again = consumer.meta("video").subscribe();
+	expect(await nextSize(again)).toBe(10);
+	expect(await queued(broadcast)).toBeUndefined();
+	again.close();
+	payload?.close();
+	broadcast.close();
+});
+
+test("a live metadata copy is read past what a released created track kept", async () => {
+	const { broadcast, consumer, requests } = separate();
+	const track = defined(broadcast.createTrack("video", TIMED));
+	writeAt(track, 10);
+	track.close();
+	const lazy = trackMetaOf("video", consumer);
+	const reader = lazy.subscribe();
+	const copy = defined(await requests.requestedTrack()).accept(TIMED);
+	copy.appendHeader({ timestamp: Timestamp.fromMillis(20), size: 20 }).finish();
+
+	const wire = defined(wireOf(consumer).meta?.());
+	expect(wire.largest("video")?.groupId).toBe(20n);
+	expect(defined(await wire.fetchGroup?.("video", 20n, { cached: true })).start).toBe(20n);
+	expect(defined(await wire.fetchGroup?.("video", 10n, { cached: true })).start).toBe(10n);
+	reader.close();
+	broadcast.close();
+});
+
+test("a track created over a payload renewal shares its payload", async () => {
+	const { broadcast, consumer, requests } = separate();
+	const payload = consumer.track("video").subscribe();
+	const served = defined(await requests.requestedTrack()).accept(TIMED);
+	await payload.info();
+	served.close();
+
+	const track = defined(broadcast.createTrack("video", TIMED));
+	writeAt(track, 10);
+	const reader = consumer.meta("video").subscribe();
+	expect(await nextSize(reader)).toBe(10);
+	expect(defined(await payload.recvGroup()).start).toBe(10n);
+	expect(await queued(broadcast)).toBeUndefined();
+	reader.close();
+	payload.close();
+	broadcast.close();
+});
+
+test("a refused track info rejects the metadata readers waiting on it", async () => {
+	const { broadcast, consumer } = separate();
+	const reader = consumer.meta("video").subscribe();
+	const info = trackMetaOf("video", consumer).info();
+	expect(() => broadcast.createTrack("video", { priority: Number.NaN })).toThrow();
+	await expect(info).rejects.toBeInstanceOf(Error);
+	await expect(reader.recvGroup()).rejects.toBeInstanceOf(Error);
+	broadcast.close();
+});
+
+test.each([true, false])("a released created track answers metadata as payload, finished: %p", async (finished) => {
+	const { broadcast, consumer, requests } = separate();
+	const track = defined(broadcast.createTrack("video", TIMED));
+	writeAt(track, 10);
+	writeAt(track, 20);
+	const lazy = trackMetaOf("video", consumer);
+	if (finished) track.finish();
+	track.close();
+
+	expect((await lazy.fetchGroup(10n)).start).toBe(10n);
+	const history = lazy.subscribe({ ranges: [{ start: 10n, end: 19n }] });
+	expect(defined(await history.recvGroup()).start).toBe(10n);
+	expect(await queued(broadcast)).toBeUndefined();
+	history.close();
+
+	// A finished track stays inserted until it is removed, serving every read.
+	const live = lazy.subscribe();
+	if (finished) {
+		expect(defined(await live.recvGroup()).start).toBe(20n);
+		expect(await queued(broadcast)).toBeUndefined();
+		broadcast.removeTrack("video");
+		const removed = lazy.subscribe();
+		expect(defined(await requests.requestedTrack()).meta).toBe(true);
+		removed.close();
+	} else {
+		expect(defined(await requests.requestedTrack()).meta).toBe(true);
+	}
+	live.close();
+	broadcast.close();
 });

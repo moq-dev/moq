@@ -33,7 +33,6 @@ _fuzz = ["kuic-sock/_fuzz"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 bytes = { workspace = true }
-futures = { workspace = true }
 http = "1"
 io-uring = { workspace = true }
 # The worker is a kio clock backend: its turn's instant is the ambient clock.
@@ -44,7 +43,7 @@ kuic-sock = { workspace = true }
 libc = { workspace = true }
 # The rustls provider the transport crates share: the process default, installing rind's when none is.
 moq-crypto = { workspace = true, features = ["provider"], optional = true }
-moq-net = { workspace = true, features = ["async"] }
+moq-net = { workspace = true, features = ["_web", "async"] }
 rustc-hash = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["std"], optional = true }
 # Runtime thread checks for the session moq-transport's `Send` drivers capture.
@@ -67,6 +66,7 @@ tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 workspace-hack = { path = "../workspace-hack" }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+futures = { workspace = true }
 io-uring = { workspace = true }
 klaw = { workspace = true }
 # The control-message fuzz target's input format, which its tests replay.

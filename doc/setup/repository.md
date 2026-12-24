@@ -32,7 +32,7 @@ wrap the Rust core. [Layers](/lib/layers) maps the binding namespaces.
 | Language bindings | [`rs/moq-ffi`](https://github.com/moq-dev/moq/tree/main/rs/moq-ffi), [`rs/libmoq`](https://github.com/moq-dev/moq/tree/main/rs/libmoq), then `py/`, `swift/`, `kt/`, `go/`, or `cpp/moq/` | [Binding layers](/lib/layers) |
 | Rooms, chat, and application data | [`js/room`](https://github.com/moq-dev/moq/tree/main/js/room), `rs/moq-json`, `js/json` | [Rooms](/lib/js/room), [JSON tracks](/lib/js/json) |
 | End-to-end encryption (experimental) | [`rs/moq-e2ee`](https://github.com/moq-dev/moq/tree/main/rs/moq-e2ee), [`js/e2ee`](https://github.com/moq-dev/moq/tree/main/js/e2ee) | [Media encryption](/concept/hang#encryption), [E2EE draft](/draft/moq-e2ee) |
-| Paths, transport traits, and relay route selection (sans-IO) | [`rs/kixel-net`](https://github.com/moq-dev/moq/tree/main/rs/kixel-net) | [Route proof](https://github.com/moq-dev/moq/tree/main/rs/kixel-net/verify) |
+| Paths, transport traits, relay route selection (sans-IO), and the Kixel link with its tunnels | [`rs/kixel-net`](https://github.com/moq-dev/moq/tree/main/rs/kixel-net) | [Route proof](https://github.com/moq-dev/moq/tree/main/rs/kixel-net/verify), [Kixel draft](/draft/kixel) |
 | Async primitives and deterministic time | [`rs/kio`](https://github.com/moq-dev/moq/tree/main/rs/kio), [`js/clock`](https://github.com/moq-dev/moq/tree/main/js/clock) | [Rust conventions](/lib/rs/#conventions), [clock](/lib/js/clock) |
 
 ## Find the surrounding work

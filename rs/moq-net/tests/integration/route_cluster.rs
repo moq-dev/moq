@@ -861,8 +861,7 @@ async fn a_grant_union_crosses_the_scoped_boundary_each_way() {
 
 	let wide = uplink.client.auth().add("wide").unwrap();
 	wide.answered().await.unwrap();
-	// A dialer announcing outside its union closes its session, so `other/z` waits on the
-	// wide grant.
+	// Announced once the wide grant covers it, so the dialer never withholds `other/z`.
 	let outside = publisher.route("other/z", origin::RouteOptions::hidden()).unwrap();
 	outside.announce().unwrap();
 	kio::clock::sleep(Duration::from_secs(5)).await;

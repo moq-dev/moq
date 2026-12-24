@@ -1,6 +1,8 @@
-/// Both paths must already be normalized.
 /// `path` with `prefix` and its trailing delimiter removed, or `None` when
 /// `prefix` isn't a segment-aligned prefix of `path`.
+///
+/// Both paths must already be normalized. In raw text, a lone empty segment left
+/// after the prefix is lost: stripping `a` from `a/` returns `""`, the same as from `a`.
 pub(crate) fn strip_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
 	if prefix.is_empty() {
 		return Some(path);

@@ -422,6 +422,78 @@ fn session_setup(fixture: &Clip) {
 	run(fixture)
 }
 
+/// One offer with `lines` audio sections, up to the most a catalog lists, until every one is a
+/// rendition.
+async fn offer(network: udp::Network, lines: usize) -> (Outcomes, ()) {
+	let server = Server::simulated(network.bind(SocketAddr::from(([10, 0, 0, 1], 5000))).unwrap()).unwrap();
+	let origin = moq_tokio::origin::spawn();
+	let socket = network.bind(SocketAddr::from(([10, 1, 0, 1], 0))).unwrap();
+	for (from, to) in [
+		(socket.local_addr(), server.local_addr()),
+		(server.local_addr(), socket.local_addr()),
+	] {
+		network.path(from, to, |path| path.latency = Duration::from_millis(20));
+	}
+	let mut peer = Peer::new(socket, &[Codec::Opus]);
+	let (offer, pending) = {
+		let mut rtc = peer.rtc();
+		let mut api = rtc.sdp_api();
+		for _ in 0..lines {
+			api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+		}
+		let (offer, pending) = api.apply().unwrap();
+		(offer.to_sdp_string(), pending)
+	};
+	let mut request = whip::Request::new(&origin, path(0), &offer);
+	request.ingest.linger = Duration::ZERO;
+	let response = whip::accept(&server, request).await.unwrap();
+	let answer = str0m::change::SdpAnswer::from_sdp_string(&response.answer).unwrap();
+	peer.rtc().sdp_api().accept_answer(pending, answer).unwrap();
+	let id = response.resource_id.clone();
+	let task = sim::spawn(response.run());
+	let listed = async {
+		let broadcast = origin.consume().request(path(0).as_str(), None).await.unwrap();
+		let mut catalogs = catalog::Consumer::<()>::new(&broadcast, catalog::CatalogFormat::Hang)
+			.await
+			.unwrap();
+		while catalogs.next().await.unwrap().unwrap().value.audio.renditions.len() < lines {}
+	};
+	tokio::select! {
+		biased;
+		_ = listed => (),
+		_ = async { loop { peer.event().await; } } => (),
+	}
+	assert!(server.terminate(&id));
+	task.await.unwrap().unwrap();
+	(Outcomes::default(), ())
+}
+
+struct Lines {
+	lines: usize,
+	seed: u64,
+	epoch: Duration,
+}
+
+fn lines(lines: usize) -> Lines {
+	// The first simulated clock fixes the process epoch.
+	sim::run_seeded(0, async {});
+	Lines {
+		lines,
+		seed: simulation::seeds()[0],
+		epoch: clock::origin().0 - Instant::ZERO,
+	}
+}
+
+#[swole::bench(args = [1, 16, 256], setup = lines, items = |lines| lines)]
+fn offered_lines(fixture: &Lines) {
+	simulation::run(fixture.seed, async move |network| {
+		sim::advance(fixture.epoch).await;
+		clock::timeout(Duration::from_secs(30), offer(network, fixture.lines))
+			.await
+			.expect("gateway stalled")
+	})
+}
+
 fn main() {
 	swole::main();
 }

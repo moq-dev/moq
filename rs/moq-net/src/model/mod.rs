@@ -75,20 +75,20 @@ pub mod origin {
 	pub use super::follow::Following;
 	#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 	pub(crate) use super::origin_impl::Footprint;
-	#[cfg(feature = "async")]
-	pub(crate) use super::origin_impl::Mounted;
 	#[cfg(all(feature = "async", test))]
 	pub(crate) use super::origin_impl::filed;
 	#[cfg(feature = "async")]
 	// private: capability gap
 	pub(crate) use super::origin_impl::{Admission, Lookup};
+	#[cfg(feature = "async")]
+	pub(crate) use super::origin_impl::{Affected, Hold, Limited, Mounted};
 	pub(crate) use super::origin_impl::{Binding, Bindings};
 	pub use super::origin_impl::{
-		Claim, Config, Consumer, Cost, Driver, Incarnation, Link, ListedClaim, Missing, Priority, Producer, Request,
-		Requester, Requesting, Resolver, Route, RouteInfo, RouteOptions, Unlisted, UnlistedClaim,
+		Claim, Config, Consumer, Cost, Driver, Incarnation, Link, ListedClaim, Priority, Producer, Request, Requester,
+		Requesting, Route, RouteInfo, RouteOptions, Unlisted, UnlistedClaim,
 	};
 	#[cfg(feature = "async")]
-	pub(crate) use super::origin_impl::{DirectParams, Lane, NodeFilter, OriginId, validate_direct_path};
+	pub(crate) use super::origin_impl::{DirectParams, Lane, NodeFilter, validate_direct_path};
 	#[cfg(feature = "_relay")]
 	pub use super::origin_impl::{Inspection, Provenance};
 
@@ -111,9 +111,9 @@ pub use origin_impl::Consume;
 // plain ids.
 pub(crate) use origin_impl::{Hop, Hops, InvalidHop};
 
-// Held by a session while its peer's initial announcements arrive.
+// Held by a session while its peer's initial announcements arrive, and counted on its landing.
 #[cfg(feature = "async")]
-pub(crate) use origin_impl::Snapshot;
+pub(crate) use origin_impl::{Landing, Owed, Snapshot};
 
 // What a client session asks its peer to announce, as the origin's readers change.
 #[cfg(feature = "async")]

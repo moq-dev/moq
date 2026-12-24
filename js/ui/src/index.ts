@@ -11,6 +11,8 @@
 export { controlButton, fullscreenButton, icon, settingsButton } from "./button.ts";
 /** Human-readable stats values. */
 export { formatBitrate, formatFps, formatHz, formatMillis } from "./format.ts";
+/** Whether a player is the one maximized. */
+export { isFullscreen } from "./fullscreen.ts";
 /** A rolling sparkline. */
 export { type Graph, type GraphOptions, graph } from "./graph.ts";
 /** Stats panel cards and key/value rows. */

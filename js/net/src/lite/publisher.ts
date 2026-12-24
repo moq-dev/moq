@@ -60,6 +60,7 @@ import { floorAt, type Timescale, type Timestamp } from "../time.ts";
 import type * as track from "../track.ts";
 import { untilAborted } from "../util/abort.ts";
 import { nextChange } from "../util/change.ts";
+import type { Count } from "../util/count.ts";
 import { GivenUp } from "../util/given_up.ts";
 import { max, min } from "../util/key.ts";
 import { Budget } from "../util/yield.ts";
@@ -84,6 +85,7 @@ import {
 	groupPolicy,
 	LiveRanges,
 	legacyStart,
+	placedAt,
 	policyOf,
 	positionFrames,
 	positionStops,
@@ -1015,6 +1017,11 @@ export class Publisher {
 	#answer?: Answer;
 	#answering?: Promise<void>;
 
+	// What the session carries, and our hold there once we announced a broadcast: nothing says when
+	// a session replacing this one has announced it too.
+	#work?: Count;
+	#announced?: Dispose;
+
 	// TRACK_INFO is immutable per track, so resolve it from the application once
 	// (via a throwaway subscribe whose info() resolves when the app calls accept)
 	// and reuse it for every later TRACK request of the same track. Keyed by the
@@ -1052,8 +1059,10 @@ export class Publisher {
 		publish?: OriginConsumer,
 		auth?: { grant: Getter<Grant | undefined>; ready: Promise<void> },
 		audience?: Audience,
+		work?: Count,
 	) {
 		this.#quic = quic;
+		this.#work = work;
 		this.#audience = audience;
 		this.#grant = auth?.grant;
 		this.#gate = new Gate(auth?.grant);
@@ -1072,6 +1081,7 @@ export class Publisher {
 				ready: this.#ready,
 				closing: this.#withdrawal.closing,
 				stream: AnnounceStream.of(quic, version),
+				announced: () => this.#announce(),
 			});
 		}
 
@@ -1106,6 +1116,10 @@ export class Publisher {
 		// The session is ending under it, or its Announce Stream broke, which closes it: its close
 		// says why.
 		this.#answering.catch((err: unknown) => console.debug("announce stream failed:", err));
+	}
+
+	#announce(): void {
+		this.#announced ??= this.#work?.hold();
 	}
 
 	/**
@@ -1153,6 +1167,7 @@ export class Publisher {
 
 		const announce = async (suffix: Path.Valid, route: WireRoute) => {
 			console.debug(`announce: broadcast=${suffix} active=true identity=${route.identity}`);
+			this.#announce();
 			if (hasAnnounceId(this.version)) announceIds.set(suffix, nextAnnounceId++);
 			await encodeAnnounceBroadcast(
 				stream.writer,
@@ -1255,6 +1270,7 @@ export class Publisher {
 				case Version.DRAFT_02: {
 					for (const suffix of active.keys()) {
 						console.debug(`announce: broadcast=${suffix} active=true`);
+						this.#announce();
 					}
 					const init = new AnnounceInit([...active.keys()]);
 					await init.encode(stream.writer, this.version);
@@ -1322,9 +1338,9 @@ export class Publisher {
 	async #resolve(
 		msg: { broadcast: Path.Valid; identity?: Identity.Valid },
 		signal: AbortSignal,
-	): Promise<broadcast.Consumer | undefined> {
+	): Promise<broadcast.Consumer> {
 		const origin = this.#publish && wireOf(this.#publish);
-		if (!origin) return undefined;
+		if (!origin) throw new StreamError(StreamCode.Unroutable, { message: "unroutable" });
 		return origin.local(msg.broadcast, msg.identity) ?? (await origin.demand(msg.broadcast, msg.identity, signal));
 	}
 
@@ -1393,20 +1409,17 @@ export class Publisher {
 			void race([stream.reader.closed, stream.writer.closed]).then(leave, leave);
 		}
 
-		let front: broadcast.Consumer | undefined;
+		let front: broadcast.Consumer;
 		try {
 			front = await this.#resolve(msg, left.signal);
 		} catch (err: unknown) {
-			stream.writer.reset(servedError(error(err)));
+			const e = error(err);
+			console.debug(`publish refused: broadcast=${msg.broadcast} error=${reason(e)}`);
+			stream.writer.reset(servedError(e));
 			return;
 		}
 		// Revoked while the broadcast resolved: the watch already reset the stream.
 		if (watch.revoked()) return;
-		if (!front) {
-			console.debug(`publish unknown: broadcast=${msg.broadcast}`);
-			stream.writer.reset(new NotFound(`broadcast ${msg.broadcast}`));
-			return;
-		}
 
 		const consumer = subscribed(front, msg);
 		// The live joins already placed, which start where they were placed.
@@ -1654,7 +1667,7 @@ export class Publisher {
 					// A placed join or exact-group Position range stays placed where it was.
 					const placed = new Map<bigint, bigint>();
 					for (const [id, range] of [...replaced, ...added]) {
-						const at = range.start?.joined?.absolute ?? range.start?.absolute;
+						const at = placedAt(range);
 						if (at !== undefined) placed.set(id, at);
 					}
 					for (const id of retired) exact.delete(id);
@@ -1738,11 +1751,10 @@ export class Publisher {
 			// The lookups hold the broadcast and track only until the track info answers.
 			const hold = new AbortController();
 			let info: TrackInfoMessage;
-			let front: broadcast.Consumer | undefined;
+			let front: broadcast.Consumer;
 			try {
 				const holding = AbortSignal.any([left.signal, hold.signal]);
 				front = await this.#resolve(msg, holding);
-				if (!front) throw new NotFound(`broadcast ${msg.broadcast}`);
 				// The timescale is immutable, so serve exactly what TRACK_INFO advertised.
 				const found = await this.#resolveTrackInfo(front, msg.track, holding);
 				// FETCH reads a stream group, so a name with only a datagram track has nothing to serve.
@@ -1781,7 +1793,8 @@ export class Publisher {
 		} catch (err: unknown) {
 			const e = error(err);
 			// Giving up a group past its budget is routine, as in Rust's `RequestServe`.
-			const log = e === givenUp?.peek() || e instanceof NotFound ? console.debug : console.warn;
+			const missing = e instanceof StreamError && [StreamCode.NotFound, StreamCode.Unroutable].includes(e.code);
+			const log = e === givenUp?.peek() || missing ? console.debug : console.warn;
 			log(`fetch error: broadcast=${msg.broadcast} track=${msg.track} group=${msg.group} error=${reason(e)}`);
 			if (fetched) hooks.releaseGroupReader(fetched, e);
 			stream.abort(servedError(e));
@@ -2019,10 +2032,6 @@ export class Publisher {
 		// Lite-07: the ranges no SUBSCRIBE_START answered yet, by Range ID, each as it was asked.
 		const unstarted = new Map<bigint, Asked>();
 		// Lite-07: placed Range IDs still to check against cached whole spans (mirrors Rust `TrackRun::skip_spanned`).
-		const placedStart = (range: WireRange): bigint | undefined => {
-			if (isEmpty(requestedRange(range))) return undefined;
-			return range.start?.joined?.absolute ?? range.start?.absolute;
-		};
 		const spannedPending = new Set<bigint>();
 		const spannedCovered = new Set<bigint>();
 		const spannedOpen = new Set<Getter<unknown>>();
@@ -2031,7 +2040,7 @@ export class Publisher {
 				const range = controls.range(id);
 				if (range) {
 					unstarted.set(id, asked(range));
-					if (placedStart(range) !== undefined) spannedPending.add(id);
+					if (placedAt(range) !== undefined) spannedPending.add(id);
 				}
 			}
 		}
@@ -2602,7 +2611,7 @@ export class Publisher {
 					done.push(id);
 					continue;
 				}
-				const at = placedStart(range);
+				const at = placedAt(range);
 				if (at === undefined) {
 					done.push(id);
 					continue;
@@ -2708,7 +2717,7 @@ export class Publisher {
 								}
 								for (const [id, range] of control.applied.added) {
 									unstarted.set(id, asked(range));
-									if (placedStart(range) !== undefined) spannedPending.add(id);
+									if (placedAt(range) !== undefined) spannedPending.add(id);
 								}
 								for (const id of spannedCovered) spannedPending.add(id);
 								spannedCovered.clear();
@@ -3201,7 +3210,6 @@ export class Publisher {
 		);
 		try {
 			const front = await this.#resolve(msg, hold.signal);
-			if (!front) throw new NotFound(`broadcast ${msg.broadcast}`);
 
 			let info = await this.#resolveTrackInfo(front, msg.track, hold.signal);
 			let datagrams: datagram.Consumer | undefined;
@@ -3276,7 +3284,6 @@ export class Publisher {
 		try {
 			if (watch.revoked()) throw unauthorized(msg.broadcast);
 			const front = await this.#resolve(msg, cancel.signal);
-			if (!front) throw new NotFound(`broadcast ${msg.broadcast}`);
 
 			const resync = await trackResync(peerSetup, cancel.signal);
 			tracks = wireOf(front).tracks(this);
@@ -3417,7 +3424,6 @@ export class Publisher {
 				},
 			);
 			const front = await this.#resolve(msg, cancel.signal);
-			if (!front) throw new NotFound(`broadcast ${msg.broadcast}`);
 			track = front.datagrams(msg.track);
 			track.setPriority(msg.priority);
 			const info = await untilAborted(track.info(), cancel.signal);
@@ -3911,7 +3917,7 @@ export class Publisher {
 	}
 
 	/**
-	 * Close the session when our origin publishes a broadcast our grant does not cover;
+	 * Report each broadcast our origin publishes that our grant does not cover;
 	 * see {@link enforceGrant}.
 	 *
 	 * @internal

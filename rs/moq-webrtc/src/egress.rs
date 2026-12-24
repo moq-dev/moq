@@ -3,15 +3,16 @@
 //! Counterpart to [`crate::ingest::IngestSink`]. Holds a
 //! [`moq_net::broadcast::Consumer`] and follows its catalog; on each
 //! `MediaAdded` event the session loop calls [`EgressSource::on_track`]
-//! which spawns a pump task that serves the best enabled rendition in any of the
-//! line's negotiated codecs, re-picks as the catalog changes, and feeds RTP-ready
-//! frames back to the session loop via separate audio and video channels.
+//! which spawns a pump task that serves the best reachable rendition in any of the
+//! line's negotiated codecs, re-picks as the catalog and the broadcasts it references
+//! change, and feeds RTP-ready frames back to the session loop via separate audio and video channels.
 //!
 //! Used by `server subscribe` (WHEP server) and `client publish` (WHIP
 //! client). SDP negotiation lives in the matching modules; this file is
 //! transport-agnostic.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::task::{Poll, ready};
 use std::time::Duration;
 
 use kio::clock::Instant;
@@ -125,7 +126,7 @@ pub struct EgressSource {
 	/// sibling broadcast (its catalog `broadcast` field) resolves against the origin.
 	source: moq_mux::Source,
 	/// The latest catalog snapshot, followed for the session's life so each pump serves the
-	/// best enabled rendition. Its sender drops when the catalog ends.
+	/// best reachable rendition. Its sender drops when the catalog ends.
 	catalog: watch::Receiver<Catalog>,
 	/// Why the catalog stopped, until the session takes it.
 	catalog_end: Option<crate::task::Task<Result<()>>>,
@@ -184,7 +185,7 @@ impl EgressSource {
 	/// Spawn a pump task for a newly added (sendonly) media line.
 	///
 	/// `mid` and `formats` come from str0m's negotiated state, `formats` in the peer's order.
-	/// The pump serves the best enabled catalog rendition in any of them and forwards every
+	/// The pump serves the best reachable catalog rendition in any of them and forwards every
 	/// frame as a [`WriteRequest`] in that rendition's format. A line added after
 	/// [`Self::end`] serves nothing.
 	pub fn on_track(&mut self, mid: Mid, formats: Vec<Format>) -> Result<()> {
@@ -202,6 +203,7 @@ impl EgressSource {
 		let tx = if format.codec.is_audio() { &tx.audio } else { &tx.video };
 		let pump = Pump {
 			timelines: self.timelines.clone(),
+			history: HashMap::new(),
 			interval: None,
 			mid,
 			formats,
@@ -209,6 +211,10 @@ impl EgressSource {
 			catalog: self.catalog.clone(),
 			tx: tx.clone(),
 			playhead: None,
+			ladder: Ladder::default(),
+			serving: None,
+			switch: None,
+			held: Held::default(),
 		};
 		// Subscribing blocks on SUBSCRIBE_OK, so keep it inside the pump task to keep this
 		// str0m callback non-blocking.
@@ -304,22 +310,42 @@ fn video_kind(codec: Codec) -> Option<VideoCodecKind> {
 	})
 }
 
-/// The best rendition a line negotiating `formats` can serve, with the format to send it in.
+/// Every rendition a line negotiating `formats` can serve, best first, each with the format to
+/// send it in.
 ///
-/// Video takes the first [enabled](hang::catalog::Video::enabled) rendition in any negotiated
-/// codec, so the catalog's preference decides rather than the peer's codec order: a peer that
-/// offers a fallback's codec first still gets the source when it also negotiated the source's.
-fn pick(source: &moq_mux::Source, catalog: &Catalog, formats: &[Format]) -> Option<(Rendition, Format)> {
+/// Video takes the [enabled](hang::catalog::Video::enabled) renditions in any negotiated codec,
+/// so the catalog's preference decides rather than the peer's codec order: a peer that offers a
+/// fallback's codec first still gets the source when it also negotiated the source's.
+fn candidates(source: &moq_mux::Source, catalog: &Catalog, formats: &[Format]) -> Vec<Candidate> {
 	let format = |codec: Codec| formats.iter().find(|format| format.codec == codec).copied();
+	let candidate = |rendition: Rendition, format: Format| {
+		let target = rendition.target(source)?;
+		Some(Candidate {
+			target,
+			rendition,
+			format,
+		})
+	};
 	if let Some(format) = format(Codec::Opus) {
-		let (name, config) = pick_audio(source, catalog)?;
-		return Some((Rendition::Audio(name.clone(), config.clone()), format));
+		let opus = (catalog.audio.enabled()).filter(|(_, config)| matches!(config.codec, AudioCodec::Opus));
+		return opus
+			.filter_map(|(name, config)| candidate(Rendition::Audio(name.clone(), config.clone()), format))
+			.collect();
 	}
-	catalog.video.enabled().find_map(|(name, config)| {
-		let format = format(rtp_codec(config.codec.kind())?)?;
-		valid_reference(source, config.broadcast.as_ref())
-			.then(|| (Rendition::Video(name.clone(), config.clone()), format))
-	})
+	(catalog.video.enabled())
+		.filter_map(|(name, config)| {
+			let format = format(rtp_codec(config.codec.kind())?)?;
+			candidate(Rendition::Video(name.clone(), config.clone()), format)
+		})
+		.collect()
+}
+
+/// A rendition a line could serve, and how.
+#[derive(Clone)]
+struct Candidate {
+	target: Target,
+	rendition: Rendition,
+	format: Format,
 }
 
 /// A catalog rendition a media line can serve.
@@ -336,18 +362,18 @@ impl Rendition {
 		}
 	}
 
-	/// The track the rendition reads through `source`.
-	fn target(&self, source: &moq_mux::Source) -> Target {
+	/// The track the rendition reads through `source`, unless its reference escapes the root.
+	fn target(&self, source: &moq_mux::Source) -> Option<Target> {
 		use hang::catalog::Reference;
 
 		let (name, config): (_, &dyn Reference) = match self {
 			Self::Audio(name, config) => (name, config),
 			Self::Video(name, config) => (name, config),
 		};
-		Target {
-			path: source.resolve_reference(config.broadcast()),
+		Some(Target {
+			path: source.resolve_reference(config.broadcast())?,
 			track: config.track(name).to_string(),
-		}
+		})
 	}
 
 	fn reference(&self) -> Option<&moq_net::path::Relative> {
@@ -379,45 +405,265 @@ fn live() -> moq_net::track::Subscription {
 	})])
 }
 
-/// The best [enabled](hang::catalog::Audio::enabled) Opus rendition that `source` can reach.
-fn pick_audio<'a>(
-	source: &moq_mux::Source,
-	catalog: &'a Catalog,
-) -> Option<(&'a String, &'a hang::catalog::AudioConfig)> {
-	catalog.audio.enabled().find(|(_, config)| {
-		matches!(config.codec, AudioCodec::Opus) && valid_reference(source, config.broadcast.as_ref())
-	})
-}
-
 /// The track a rendition reads: its broadcast's path and the track's name there. A catalog
 /// update that changes it moves the rendition.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Target {
-	path: Option<moq_net::Path>,
+	path: moq_net::Path,
 	track: String,
 }
 
-/// A subscribed rendition, sent in `format`.
-struct Serving {
+/// A line's candidates and the broadcasts they read, each followed once however many share it.
+///
+/// Following a broadcast subscribes to none of its tracks. A catalog lists at most 256
+/// renditions, which bounds both collections.
+#[derive(Default)]
+struct Ladder {
+	/// Best first.
+	candidates: Vec<Candidate>,
+	followers: HashMap<moq_net::Path, Follower>,
+}
+
+/// Follows one referenced broadcast.
+struct Follower {
+	/// `None` once nothing more can be learned, as the reference was refused outright or the
+	/// origin closed.
+	identities: Option<moq_mux::follow::Identities>,
+	reach: Reach,
+}
+
+/// Whether a candidate's broadcast can serve it.
+enum Reach {
+	/// Discovery has yet to answer.
+	Discovering,
+	Online {
+		broadcast: moq_net::broadcast::Consumer,
+		/// The tracks that failed or ended on this broadcast, not worth asking it for again.
+		failed: HashSet<String>,
+	},
+	/// Whatever serves it now would not answer, though what already plays may go on.
+	Refused,
+	/// Unannounced or offline.
+	Gone,
+}
+
+impl Follower {
+	fn new(source: &moq_mux::Source, candidate: &Candidate) -> Self {
+		match source.follow(candidate.rendition.reference()) {
+			Ok(identities) => Self {
+				identities: Some(identities),
+				reach: Reach::Discovering,
+			},
+			Err(err) => {
+				tracing::warn!(%err, path = %candidate.target.path, "cannot follow rendition");
+				Self {
+					identities: None,
+					reach: Reach::Refused,
+				}
+			}
+		}
+	}
+
+	/// Apply the next change to what serves `path`.
+	fn poll(&mut self, path: &moq_net::Path, waiter: &kio::Waiter) -> Poll<()> {
+		use moq_mux::follow::Event;
+
+		let Some(identities) = &mut self.identities else {
+			return Poll::Pending;
+		};
+		let event = match ready!(identities.poll_event(waiter)) {
+			Ok(event) => event,
+			Err(err) => {
+				tracing::warn!(%err, %path, "egress follow failed");
+				self.reach = Reach::Refused;
+				// A refusal waits for another route to answer, so only a closed origin fails
+				// again at once.
+				match identities.poll_event(waiter) {
+					Poll::Ready(Ok(event)) => event,
+					Poll::Ready(Err(_)) => {
+						self.identities = None;
+						return Poll::Ready(());
+					}
+					Poll::Pending => return Poll::Ready(()),
+				}
+			}
+		};
+		match event {
+			Event::Online(new) => match &self.reach {
+				Reach::Online { broadcast, .. } if broadcast.is_clone(&new) => {}
+				_ => {
+					self.reach = Reach::Online {
+						broadcast: new,
+						failed: HashSet::new(),
+					}
+				}
+			},
+			_ => self.reach = Reach::Gone,
+		}
+		Poll::Ready(())
+	}
+}
+
+impl Ladder {
+	/// Replace the candidates, keeping what is known of each broadcast and track that remains.
+	fn update(&mut self, source: &moq_mux::Source, candidates: Vec<Candidate>) {
+		self.candidates = candidates;
+		let mut known = std::mem::take(&mut self.followers);
+		let mut tracks: HashMap<&moq_net::Path, HashSet<&str>> = HashMap::new();
+		for candidate in &self.candidates {
+			let target = &candidate.target;
+			tracks.entry(&target.path).or_default().insert(&target.track);
+			if !self.followers.contains_key(&target.path) {
+				let follower = (known.remove(&target.path)).unwrap_or_else(|| Follower::new(source, candidate));
+				self.followers.insert(target.path.clone(), follower);
+			}
+		}
+		for (path, follower) in &mut self.followers {
+			if let Reach::Online { failed, .. } = &mut follower.reach {
+				failed.retain(|track| tracks[path].contains(track.as_str()));
+			}
+		}
+	}
+
+	/// Wait for what serves any candidate to change.
+	async fn changed(&mut self) {
+		kio::wait(|waiter| {
+			// Take everything already known at once, so a rendition isn't started just before a
+			// better one that is just as ready.
+			let mut changed = false;
+			for (path, follower) in &mut self.followers {
+				changed |= follower.poll(path, waiter).is_ready();
+			}
+			match changed {
+				true => Poll::Ready(()),
+				false => Poll::Pending,
+			}
+		})
+		.await
+	}
+
+	/// The best candidate that can be served, or `None` without one. With `settle`, a better
+	/// one still being discovered holds the answer back.
+	fn best(&self, settle: bool) -> Option<(Candidate, Pick)> {
+		for candidate in &self.candidates {
+			match &self.followers[&candidate.target.path].reach {
+				Reach::Discovering if settle => return None,
+				Reach::Online { broadcast, failed } if !failed.contains(&candidate.target.track) => {
+					let pick = Pick {
+						target: candidate.target.clone(),
+						broadcast: broadcast.clone(),
+					};
+					return Some((candidate.clone(), pick));
+				}
+				_ => {}
+			}
+		}
+		None
+	}
+
+	/// Whether `pick` is still a candidate that can be served.
+	fn offers(&self, pick: &Pick) -> bool {
+		self.candidates.iter().any(|candidate| candidate.target == pick.target)
+			&& matches!(
+				&self.followers[&pick.target.path].reach,
+				Reach::Online { broadcast, failed }
+					if broadcast.is_clone(&pick.broadcast) && !failed.contains(&pick.target.track)
+			)
+	}
+
+	/// Stop offering a track that failed or ended until its broadcast is replaced.
+	fn fail(&mut self, pick: &Pick) {
+		if let Some(follower) = self.followers.get_mut(&pick.target.path)
+			&& let Reach::Online { broadcast, failed } = &mut follower.reach
+			&& broadcast.is_clone(&pick.broadcast)
+		{
+			failed.insert(pick.target.track.clone());
+		}
+	}
+
+	fn gone(&self, path: &moq_net::Path) -> bool {
+		(self.followers.get(path)).is_some_and(|follower| matches!(follower.reach, Reach::Gone))
+	}
+
+	fn discovering(&self) -> bool {
+		(self.followers.values()).any(|follower| matches!(follower.reach, Reach::Discovering))
+	}
+
+	/// Whether a line that played `line` takes part in the next cutover at its path: the
+	/// publisher it played is current, or its replacement is yet to come.
+	fn follows(&self, line: &Timeline) -> bool {
+		self.followers.get(&line.path).is_some_and(|follower| {
+			follower.identities.is_some()
+				&& match &follower.reach {
+					Reach::Online { broadcast, .. } => broadcast.info().identity == line.identity,
+					_ => true,
+				}
+		})
+	}
+}
+
+/// A track on the broadcast that serves it.
+struct Pick {
+	target: Target,
 	broadcast: moq_net::broadcast::Consumer,
+}
+
+impl PartialEq for Pick {
+	fn eq(&self, other: &Self) -> bool {
+		self.target == other.target && self.broadcast.is_clone(&other.broadcast)
+	}
+}
+
+/// A subscribed rendition, sent in `format`.
+struct Reader {
 	name: String,
-	target: Target,
 	format: Format,
-	track: codec::Track,
+	track: Box<codec::Track>,
 	offset: i128,
+	/// A frame read ahead to find `offset`.
 	first: Option<codec::PacketizedFrame>,
+	/// The group the subscription joined was read, so the next one starts live.
+	joined: bool,
 }
 
-/// A catalog pick outlives any one publisher or subscription.
-struct Selection {
-	initial: bool,
-	target: Target,
-	rendition: Rendition,
-	format: Format,
-	identities: moq_mux::follow::Identities,
+/// The rendition a line plays.
+struct Serving {
+	pick: Pick,
+	reader: Reader,
 }
 
-type Subscribing = std::pin::Pin<Box<dyn Future<Output = Result<Option<Serving>>> + Send>>;
+/// The rendition a line is moving to.
+struct Switch {
+	pick: Pick,
+	stage: Stage,
+}
+
+enum Stage {
+	Opening(BoxFuture<Result<Option<Reader>>>),
+	/// Holding the reader's first frame until every line on its path agrees on an offset.
+	Aligning {
+		reader: Reader,
+		offset: BoxFuture<i128>,
+	},
+	/// Reading until a frame the line can switch at.
+	Ready(Reader),
+}
+
+impl Switch {
+	/// Whether the switch has a frame in hand, so the current rendition waits for it.
+	fn paces(&self) -> bool {
+		!matches!(self.stage, Stage::Opening(_))
+	}
+}
+
+/// What a [`Switch`] did.
+enum Progress {
+	Opened(Result<Option<Reader>>),
+	Aligned(i128),
+	Read(Option<(Format, codec::PacketizedFrame)>),
+}
+
+type BoxFuture<T> = std::pin::Pin<Box<dyn Future<Output = T> + Send>>;
 
 /// One entry per selected line. A replacement must advance even the line with the
 /// furthest playhead, without changing the separation between its first frames.
@@ -432,12 +678,16 @@ struct Timeline {
 
 #[derive(Clone, Copy)]
 enum Mapping {
+	/// Unshifted, as renditions share a clock, until a line plays it or finds otherwise.
+	Assumed,
 	Playing(i128),
 	Waiting,
 	Offered(i128),
 }
 
 impl Timeline {
+	/// Put `mid` on `broadcast`, taking it off any other path. `previous` is what the line last
+	/// played at this one.
 	fn select(
 		lines: &mut HashMap<Mid, Self>,
 		mid: Mid,
@@ -446,24 +696,46 @@ impl Timeline {
 	) -> Mapping {
 		let path = broadcast.info().path.clone();
 		let identity = broadcast.info().identity.clone();
-		let state = if let Some(offset) = lines.values().find_map(|line| match line.state {
-			Mapping::Playing(offset) if line.path == path && line.identity == identity => Some(offset),
-			_ => None,
-		}) {
-			Mapping::Playing(offset)
+		if lines.get(&mid).is_some_and(|line| line.path != path) {
+			Self::replace(lines, mid, None);
+		}
+		let same = |line: &&Self| line.path == path && line.identity == identity;
+		let state = if let Some(state) = (lines.values().filter(same).map(|line| line.state))
+			.find(|state| matches!(state, Mapping::Playing(_) | Mapping::Assumed))
+		{
+			state
 		} else if lines.values().any(|line| line.path == path) {
 			Mapping::Waiting
-		} else if let Some(last) = previous.filter(|last| last.path == path) {
-			if last.identity == identity {
-				last.state
-			} else {
-				Mapping::Waiting
-			}
 		} else {
-			Mapping::Playing(0)
+			(previous.filter(same)).map_or(Mapping::Assumed, |previous| previous.state)
 		};
 		lines.insert(mid, Self { path, identity, state });
 		state
+	}
+
+	/// Replace the entry of `mid`, which may have been all its path waited for.
+	fn replace(lines: &mut HashMap<Mid, Self>, mid: Mid, line: Option<Self>) {
+		let old = match line {
+			Some(line) => lines.insert(mid, line),
+			None => lines.remove(&mid),
+		};
+		if let Some(old) = old {
+			Self::settle(lines, &old.path);
+		}
+	}
+
+	/// `mid` plays, which proves an assumed mapping for every line on the same publisher.
+	fn play(lines: &mut HashMap<Mid, Self>, mid: Mid) -> Option<Self> {
+		let mut line = lines.get(&mid)?.clone();
+		if matches!(line.state, Mapping::Assumed) {
+			line.state = Mapping::Playing(0);
+			for other in lines.values_mut() {
+				if other.path == line.path && other.identity == line.identity {
+					other.state = line.state;
+				}
+			}
+		}
+		Some(line)
 	}
 
 	/// Hold only the first decodable frame. The pump can still cancel this wait
@@ -506,16 +778,20 @@ impl Timeline {
 	}
 }
 
-/// Serves one negotiated media line from the best enabled rendition in its codecs.
+/// Serves one negotiated media line from the best reachable rendition in its codecs.
 ///
-/// The pump re-picks on every catalog change. A better or newly enabled rendition, or the
-/// current one moved to another track, is subscribed beside the current one, which keeps
-/// flowing until the new one reaches a keyframe past the line's playhead, so a switch leaves
-/// no gap and never steps back in time: a new subscription starts at the rendition's latest
-/// group, which for one re-enabled is the stale group it stopped on. A switch across codecs
+/// The pump re-picks whenever the catalog or a broadcast it references changes. A rendition is
+/// reachable while its broadcast is announced and its track neither failed nor ended there. The
+/// first pick waits for every better rendition's discovery to settle, never for a timer.
+///
+/// A better or newly reachable rendition, or the current one moved to another track or
+/// publisher, is subscribed beside the current one, which keeps flowing until the new one
+/// reaches a keyframe past the line's playhead, so a switch leaves no gap and never steps back
+/// in time: a new subscription starts at the rendition's latest group, which for one re-enabled
+/// is the stale group it stopped on. Only those two are ever subscribed. A switch across codecs
 /// changes the payload type at that keyframe. With nothing enabled it serves nothing until a
-/// rendition re-enables. There is no ABR on the peer, so a re-enabled top rendition wins
-/// the line back.
+/// rendition re-enables. There is no ABR on the peer, so a returning top rendition wins the
+/// line back.
 ///
 /// While a switch is pending, the current rendition is paced to the new one: each of its
 /// frames is held until the new rendition reaches the same time. Simulcast rungs share
@@ -523,6 +799,8 @@ impl Timeline {
 /// keyframe and the switch would never happen. See [`Held`] for how far the pacing goes.
 struct Pump {
 	timelines: Timelines,
+	/// What the line last played at each path, so a publisher it returns to keeps its shift.
+	history: HashMap<moq_net::Path, Timeline>,
 	interval: Option<u64>,
 	mid: Mid,
 	/// The negotiated formats, in the peer's order.
@@ -532,232 +810,206 @@ struct Pump {
 	tx: mpsc::Sender<WriteRequest>,
 	/// The latest presentation time written, in microseconds.
 	playhead: Option<u64>,
+	ladder: Ladder,
+	serving: Option<Serving>,
+	switch: Option<Switch>,
+	held: Held,
 }
 
 impl Pump {
-	fn leave(&self) {
-		self.timelines.send_modify(|lines| {
-			if let Some(old) = lines.remove(&self.mid) {
-				Timeline::settle(lines, &old.path);
-			}
-		});
-	}
-
-	fn withdraw_unserved(&self, serving: Option<&Serving>) {
-		let active = serving.as_ref().is_some_and(|track| {
-			self.timelines
-				.borrow()
-				.get(&self.mid)
-				.is_some_and(|line| line.path == track.broadcast.info().path)
-		});
-		if !active {
-			self.leave();
-		}
-	}
-
 	async fn run(mut self) {
-		// An idle line no longer participates in cutover, but its last publisher
-		// still needs the same shift if the catalog re-enables the line.
-		let mut previous = None;
-		let mut serving: Option<Serving> = None;
-		let mut selection: Option<Selection> = None;
-		let mut subscribing: Option<Subscribing> = None;
-		let mut next: Option<Serving> = None;
-		let mut held = Held::default();
 		let mut following = true;
-		let mut repick = true;
+		self.repick();
 
 		loop {
-			if repick {
-				repick = false;
-				let pick = pick(&self.source, &self.catalog.borrow_and_update(), &self.formats)
-					.map(|(r, f)| (r.target(&self.source), r, f));
-				if pick.as_ref().map(|p| &p.0) != selection.as_ref().map(|s| &s.target) {
-					if pick.as_ref().and_then(|p| p.0.path.as_ref())
-						!= selection.as_ref().and_then(|s| s.target.path.as_ref())
-					{
-						self.leave();
-					}
-					subscribing = None;
-					next = None;
-
-					selection =
-						pick.and_then(
-							|(target, rendition, format)| match self.source.follow(rendition.reference()) {
-								Ok(identities) => Some(Selection {
-									initial: true,
-									target,
-									rendition,
-									format,
-									identities,
-								}),
-								Err(err) => {
-									tracing::warn!(%err, "cannot follow rendition");
-									None
-								}
-							},
-						);
-					if selection.is_none() {
-						serving = None;
-						held = Held::default();
-					}
-				}
-			}
-
 			// Without a pending switch, nothing paces the held frames.
-			while let Some(frame) = held.pop(next.is_none()) {
+			while let Some(frame) = self.held.pop(!self.switch.as_ref().is_some_and(Switch::paces)) {
 				if !self.write(frame).await {
 					return;
 				}
 			}
 
 			// The catalog ended, so nothing new will be picked: serve what is left.
-			if !following
-				&& !selection.as_ref().is_some_and(|s| s.initial)
-				&& serving.is_none()
-				&& next.is_none()
-				&& subscribing.is_none()
-			{
+			if !following && self.serving.is_none() && self.switch.is_none() && !self.ladder.discovering() {
 				tracing::debug!(mid = ?self.mid, "egress track ended");
 				return;
 			}
 
 			tokio::select! {
 				_ = self.tx.closed() => return,
-				identity = selected_identity(&mut selection) => {
-					subscribing = None;
-					next = None;
-					let broadcast = match identity {
-						Ok(Some(broadcast)) => broadcast,
-						Ok(None) => {
-							serving = None;
-							held = Held::default();
-							continue;
-						}
-						Err(err) => {
-							tracing::warn!(%err, "egress follow failed");
-							self.leave();
-							selection = None;
-							continue;
-						}
-					};
-					let selected = selection.as_mut().expect("a selected identity");
-					selected.initial = false;
-					let mut mapping = Mapping::Waiting;
-					self.timelines.send_modify(|lines| {
-						mapping = Timeline::select(lines, self.mid, &broadcast, previous.as_ref());
-					});
-					if matches!(mapping, Mapping::Waiting) {
-						// Freeze this playhead before offering its cutover constraint.
-						serving = None;
-						held = Held::default();
-					} else if serving.as_ref().is_some_and(|s| s.target == selected.target && s.broadcast.is_clone(&broadcast)) {
-						continue;
-					}
-					subscribing = Some(self.subscribe(selected, broadcast, mapping));
-				},
-				subscribed = subscribe(&mut subscribing) => {
-					subscribing = None;
-					match subscribed {
-						Ok(Some(track)) => {
-							next = Some(track);
-							held.reached = None;
-						}
-						Ok(None) => {},
-						Err(err) => {
-							tracing::warn!(mid = ?self.mid, %err, "egress track subscribe failed");
-						}
-					}
-					if next.is_none() {
-						self.withdraw_unserved(serving.as_ref());
-					}
-				},
+				() = self.ladder.changed() => self.steer(),
 				changed = self.catalog.changed(), if following => match changed {
-					Ok(()) => repick = true,
+					Ok(()) => self.repick(),
 					Err(_) => following = false,
 				},
-				frame = read(self.mid, &mut serving) => match frame {
-					Some(frame) if next.is_some() => held.frames.push_back(frame),
+				progress = advance(self.mid, &mut self.switch) => {
+					if !self.progress(progress).await {
+						return;
+					}
+				},
+				frame = play(self.mid, &mut self.serving) => match frame {
+					Some(frame) if self.switch.as_ref().is_some_and(Switch::paces) => self.held.frames.push_back(frame),
 					Some(frame) => {
 						if !self.write(frame).await {
 							return;
 						}
 					}
-					None => serving = None,
-				},
-				frame = read(self.mid, &mut next) => match frame {
-					Some(mut frame) if self.joins(&frame) => {
-						// The join keyframe starts this rendition for the viewer even mid-group.
-						frame.1.group_start = true;
-						// Held frames play out first unless the new rendition covers their time.
-						while let Some((_, prev)) = held.frames.front()
-							&& prev.timestamp_us < frame.1.timestamp_us
-						{
-							let prev = held.frames.pop_front().expect("a held frame");
-							if !self.write(prev).await {
-								return;
-							}
-						}
-						held = Held::default();
-						previous = self.timelines.borrow().get(&self.mid).cloned();
-						serving = next.take();
-						if !self.write(frame).await {
-							return;
-						}
-					}
-					Some((_, frame)) => held.reached = held.reached.max(Some(frame.timestamp_us)),
 					None => {
-						next = None;
-						self.withdraw_unserved(serving.as_ref());
+						let ended = self.serving.take().expect("a serving rendition");
+						self.ladder.fail(&ended.pick);
+						self.steer();
 					}
 				},
 			}
 		}
 	}
 
-	fn subscribe(
-		&self,
-		selected: &Selection,
-		broadcast: moq_net::broadcast::Consumer,
-		mapping: Mapping,
-	) -> Subscribing {
-		let rendition = selected.rendition.clone();
-		let target = selected.target.clone();
-		let format = selected.format;
-		let lines = self.timelines.clone();
-		let mid = self.mid;
+	/// Follow the latest catalog.
+	fn repick(&mut self) {
+		let candidates = candidates(&self.source, &self.catalog.borrow_and_update(), &self.formats);
+		self.ladder.update(&self.source, candidates);
+		self.steer();
+	}
+
+	/// Move toward the best rendition that can be served now.
+	fn steer(&mut self) {
+		if self.ladder.candidates.is_empty()
+			|| (self.serving.as_ref()).is_some_and(|serving| self.ladder.gone(&serving.pick.target.path))
+		{
+			self.serving = None;
+			self.held = Held::default();
+		}
+
+		// A line that lost what it played takes what it can get.
+		let settle = self.serving.is_some() || self.playhead.is_none();
+		match self.ladder.best(settle) {
+			Some((_, pick)) if self.serving.as_ref().is_some_and(|serving| serving.pick == pick) => self.switch = None,
+			Some((_, pick)) if self.switch.as_ref().is_some_and(|switch| switch.pick == pick) => {}
+			Some((candidate, pick)) => self.start(candidate, pick),
+			None if self
+				.switch
+				.as_ref()
+				.is_some_and(|switch| self.ladder.offers(&switch.pick)) => {}
+			None => self.switch = None,
+		}
+
+		if self.switch.is_none() {
+			self.rest();
+		}
+	}
+
+	/// Subscribe to `pick` beside what is serving.
+	fn start(&mut self, candidate: Candidate, pick: Pick) {
+		// An abandoned cutover must not outlive its timeline entry.
+		self.switch = None;
+		self.held.reached = None;
+		let mut mapping = Mapping::Waiting;
+		self.timelines.send_modify(|lines| {
+			mapping = Timeline::select(lines, self.mid, &pick.broadcast, self.history.get(&pick.target.path));
+		});
+		let opening = open(candidate, pick.broadcast.clone(), mapping);
+		self.switch = Some(Switch {
+			pick,
+			stage: Stage::Opening(Box::pin(opening)),
+		});
+	}
+
+	/// With no switch pending, keep the line's place in its path's next cutover only if it
+	/// will take part, as the others wait for it.
+	fn rest(&self) {
+		self.timelines.send_modify(|lines| {
+			let path = match &self.serving {
+				Some(serving) => Some(&serving.pick.target.path),
+				None => lines.get(&self.mid).map(|line| &line.path),
+			};
+			let line = path.and_then(|path| self.history.get(path));
+			let line = line.filter(|line| self.ladder.follows(line)).cloned();
+			Timeline::replace(lines, self.mid, line);
+		});
+	}
+
+	/// Apply what the pending switch did, or return false once the session is gone.
+	async fn progress(&mut self, progress: Progress) -> bool {
+		let switch = self.switch.take().expect("a pending switch");
+		let pick = switch.pick;
+		let stage = match (progress, switch.stage) {
+			(Progress::Opened(Ok(Some(mut reader))), _) => match reader.first.take() {
+				Some(first) => self.align(reader, first),
+				None => Stage::Ready(reader),
+			},
+			(Progress::Aligned(offset), Stage::Aligning { mut reader, .. }) => {
+				reader.offset = offset;
+				Stage::Ready(reader)
+			}
+			(Progress::Read(Some(frame)), Stage::Ready(reader)) if self.joins(&frame) => {
+				return self.join(Serving { pick, reader }, frame).await;
+			}
+			(Progress::Read(Some((_, frame))), Stage::Ready(mut reader)) => {
+				let live = std::mem::replace(&mut reader.joined, true) && frame.group_start;
+				if live && self.misaligned(&frame) {
+					self.align(reader, frame)
+				} else {
+					self.held.reached = self.held.reached.max(Some(frame.timestamp_us));
+					Stage::Ready(reader)
+				}
+			}
+			(progress, _) => {
+				if let Progress::Opened(Err(err)) = progress {
+					tracing::warn!(mid = ?self.mid, %err, "egress track subscribe failed");
+				}
+				self.ladder.fail(&pick);
+				self.steer();
+				return true;
+			}
+		};
+		self.switch = Some(Switch { pick, stage });
+		true
+	}
+
+	/// Offer to play `first` right after the playhead.
+	fn align(&self, mut reader: Reader, first: codec::PacketizedFrame) -> Stage {
 		// Use the observed frame spacing, or nominal Opus / 30 fps spacing
 		// if the old publisher sent only one frame.
-		let interval = self
-			.interval
-			.unwrap_or(if format.codec.is_audio() { 20_000 } else { 33_333 });
-		let after = self.playhead.map(|t| i128::from(t) + i128::from(interval));
-		Box::pin(async move {
-			let name = rendition.name().to_owned();
-			let mut track = rendition.subscribe(broadcast.clone(), target.track.clone()).await?;
-			let (offset, first) = if let Mapping::Playing(offset) = mapping {
-				(offset, None)
-			} else {
-				loop {
-					let Some(frame) = track.next().await? else {
-						return Ok(None);
-					};
-					if frame.keyframe || format.codec.is_audio() {
-						let required = after.map_or(0, |t| t - i128::from(frame.timestamp_us));
-						break (Timeline::cutover(lines, mid, required).await, Some(frame));
-					}
-				}
-			};
-			Ok(Some(Serving {
-				broadcast,
-				name,
-				target,
-				format,
-				track,
-				offset,
-				first,
-			}))
-		})
+		let nominal = if reader.format.codec.is_audio() { 20_000 } else { 33_333 };
+		let interval = self.interval.unwrap_or(nominal);
+		let required = self.playhead.map_or(0, |playhead| {
+			i128::from(playhead) + i128::from(interval) - i128::from(first.timestamp_us)
+		});
+		reader.first = Some(first);
+		Stage::Aligning {
+			reader,
+			offset: Box::pin(Timeline::cutover(self.timelines.clone(), self.mid, required)),
+		}
+	}
+
+	/// Whether a live `frame` proves the assumed clock wrong: pacing the line cannot bring it
+	/// past the playhead, so it would never join.
+	fn misaligned(&self, frame: &codec::PacketizedFrame) -> bool {
+		matches!(self.timelines.borrow()[&self.mid].state, Mapping::Assumed)
+			&& (self.playhead).is_some_and(|playhead| frame.timestamp_us.saturating_add(MAX_SWITCH_LAG_US) < playhead)
+	}
+
+	/// Switch to `next` at `frame`, or return false once the session is gone.
+	async fn join(&mut self, next: Serving, mut frame: (Format, codec::PacketizedFrame)) -> bool {
+		// The join keyframe starts this rendition for the viewer even mid-group.
+		frame.1.group_start = true;
+		// Held frames play out first unless the new rendition covers their time.
+		for prev in std::mem::take(&mut self.held).frames {
+			if prev.1.timestamp_us >= frame.1.timestamp_us {
+				break;
+			}
+			if !self.write(prev).await {
+				return false;
+			}
+		}
+		self.history.retain(|path, _| self.ladder.followers.contains_key(path));
+		let mut line = None;
+		(self.timelines).send_modify(|lines| line = Timeline::play(lines, self.mid));
+		if let Some(line) = line {
+			self.history.insert(line.path.clone(), line);
+		}
+		self.serving = Some(next);
+		self.write(frame).await
 	}
 
 	/// Whether the line can switch to a new rendition at `frame`: one the peer can start
@@ -798,7 +1050,9 @@ impl Pump {
 
 impl Drop for Pump {
 	fn drop(&mut self) {
-		self.leave();
+		// An abandoned cutover must not outlive its timeline entry.
+		self.switch = None;
+		(self.timelines).send_modify(|lines| Timeline::replace(lines, self.mid, None));
 	}
 }
 
@@ -835,40 +1089,79 @@ impl Held {
 	}
 }
 
-async fn selected_identity(selection: &mut Option<Selection>) -> moq_mux::Result<Option<moq_net::broadcast::Consumer>> {
-	match selection {
-		Some(selected) => selected.identities.next().await,
-		None => std::future::pending().await,
-	}
+/// Subscribe to `candidate`, reading its first decodable frame when `mapping` waits for one.
+/// `None` if the track ended first.
+async fn open(
+	candidate: Candidate,
+	broadcast: moq_net::broadcast::Consumer,
+	mapping: Mapping,
+) -> Result<Option<Reader>> {
+	let Candidate {
+		target,
+		rendition,
+		format,
+	} = candidate;
+	let name = rendition.name().to_owned();
+	let mut track = Box::new(rendition.subscribe(broadcast, target.track).await?);
+	let (offset, first) = match mapping {
+		Mapping::Playing(offset) => (offset, None),
+		Mapping::Assumed => (0, None),
+		Mapping::Waiting | Mapping::Offered(_) => loop {
+			let Some(frame) = track.next().await? else {
+				return Ok(None);
+			};
+			if frame.keyframe || format.codec.is_audio() {
+				break (0, Some(frame));
+			}
+		},
+	};
+	Ok(Some(Reader {
+		name,
+		format,
+		track,
+		offset,
+		first,
+		joined: false,
+	}))
 }
 
-/// The resolved subscription of `subscribing`. Pending forever without one.
-async fn subscribe(subscribing: &mut Option<Subscribing>) -> Result<Option<Serving>> {
-	match subscribing {
-		Some(subscribing) => subscribing.as_mut().await,
-		None => std::future::pending().await,
-	}
-}
-
-/// The next frame of `serving` in its format, or `None` once it ends or fails. Pending forever
-/// without one.
-async fn read(mid: Mid, serving: &mut Option<Serving>) -> Option<(Format, codec::PacketizedFrame)> {
-	let Some(serving) = serving else {
+/// The next step of `switch`. Pending forever without one.
+async fn advance(mid: Mid, switch: &mut Option<Switch>) -> Progress {
+	let Some(switch) = switch else {
 		return std::future::pending().await;
 	};
-	let result = match serving.first.take() {
-		Some(first) => Ok(Some(first)),
-		None => serving.track.next().await,
-	};
-	match result {
-		Ok(frame) => {
-			let mut frame = frame?;
-			frame.timestamp_us = shift(frame.timestamp_us, serving.offset);
-			Some((serving.format, frame))
-		}
-		Err(err) => {
-			tracing::warn!(?mid, rendition = serving.name, %err, "egress track error");
-			None
+	match &mut switch.stage {
+		Stage::Opening(opening) => Progress::Opened(opening.as_mut().await),
+		Stage::Aligning { offset, .. } => Progress::Aligned(offset.as_mut().await),
+		Stage::Ready(reader) => Progress::Read(reader.read(mid).await),
+	}
+}
+
+/// The next frame of `serving`, or `None` once it ends or fails. Pending forever without one.
+async fn play(mid: Mid, serving: &mut Option<Serving>) -> Option<(Format, codec::PacketizedFrame)> {
+	match serving {
+		Some(serving) => serving.reader.read(mid).await,
+		None => std::future::pending().await,
+	}
+}
+
+impl Reader {
+	/// The next frame in the line's time, or `None` once the track ends or fails.
+	async fn read(&mut self, mid: Mid) -> Option<(Format, codec::PacketizedFrame)> {
+		let result = match self.first.take() {
+			Some(first) => Ok(Some(first)),
+			None => self.track.next().await,
+		};
+		match result {
+			Ok(frame) => {
+				let mut frame = frame?;
+				frame.timestamp_us = shift(frame.timestamp_us, self.offset);
+				Some((self.format, frame))
+			}
+			Err(err) => {
+				tracing::warn!(?mid, rendition = self.name, %err, "egress track error");
+				None
+			}
 		}
 	}
 }

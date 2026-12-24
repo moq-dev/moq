@@ -28,18 +28,16 @@ impl Arm {
 	pub const TUNED: Self = Self::Multi(Tune {
 		floor: true,
 		batch: true,
-		drain: true,
 		claimed: false,
 		epoch: false,
 	});
 	/// [`Self::TUNED`], with no route to a node with nothing to announce and the floor kept per pair of relays: what the bake-off recommended
 	/// while a Node ID carried a Start. The router keys its floors by Relay ID alone.
 	pub const KEPT: Self = Self::Multi(Self::TUNE);
-	/// The prototype's settings under [`Self::KEPT`]: floor, epoch, batch, drain, and claimed.
+	/// The prototype's settings under [`Self::KEPT`]: floor, epoch, batch, and claimed.
 	pub const TUNE: Tune = Tune {
 		floor: true,
 		batch: true,
-		drain: true,
 		claimed: true,
 		epoch: true,
 	};
@@ -56,7 +54,6 @@ impl Arm {
 		let parts = [
 			(tune.floor, "+floor"),
 			(tune.batch, "+batch"),
-			(tune.drain, "+drain"),
 			(tune.claimed, "+claimed"),
 			(tune.epoch, "+epoch"),
 		];
@@ -80,7 +77,7 @@ pub(super) struct Held {
 	pub offers: usize,
 	/// Claims, in every copy a node keeps.
 	pub claims: usize,
-	/// What waits on another node: dead hops and draining nodes.
+	/// What waits on another node: dead hops.
 	pub pending: usize,
 }
 

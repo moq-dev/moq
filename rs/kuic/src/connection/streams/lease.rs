@@ -29,7 +29,7 @@ mod test;
 /// before, besides what it took and has not released.
 #[derive(Debug, Default)]
 pub(super) struct Leased {
-	chunks: VecDeque<Bytes>,
+	chunks: Chunks,
 	/// Bytes in `chunks`.
 	len: u64,
 	/// Bytes out in a [`Lease`], until it is handed back.
@@ -65,6 +65,92 @@ fn unlooked(unread: u64, lease: &Leased) -> bool {
 	(unread > 0 && (!lease.filled || lease.want.is_some())) || lease.ready || lease.out
 }
 
+/// Leased bytes in order, one buffer per chunk, and how much of the first buffer was read.
+#[derive(Debug, Default)]
+struct Chunks {
+	queue: VecDeque<Bytes>,
+	/// Bytes read off the front chunk, whose buffer still holds them.
+	spent: usize,
+}
+
+impl Chunks {
+	fn iter(&self) -> impl Iterator<Item = &[u8]> {
+		self.queue.iter().map(|chunk| &chunk[..])
+	}
+
+	/// Take up to `max` leading bytes without copying, stopping at a chunk boundary.
+	fn take(&mut self, max: usize) -> Option<Bytes> {
+		let front = self.queue.front_mut()?;
+		if front.len() > max {
+			self.spent += max;
+			return Some(front.split_to(max));
+		}
+		self.spent = 0;
+		self.queue.pop_front()
+	}
+
+	/// Drop the `n` leading bytes, which must be there.
+	fn advance(&mut self, mut n: usize) {
+		while n > 0 {
+			let front = self.queue.front_mut().expect("advanced past the leased bytes");
+			if front.len() > n {
+				front.advance(n);
+				self.spent += n;
+				break;
+			}
+			n -= front.len();
+			self.queue.pop_front();
+			self.spent = 0;
+		}
+	}
+
+	/// Copy the front chunk out of its buffer once more than half of that was read, so what is
+	/// left pins at most twice its own size. Each copy moves fewer bytes than were read since
+	/// the last, so a chunk read in small pieces is copied less than once over.
+	fn trim(&mut self) {
+		if let Some(front) = self.queue.front_mut()
+			&& front.len() < self.spent
+		{
+			// Not `Bytes::copy_from_slice`, whose second caller here would move it out of line for
+			// every received DATAGRAM frame.
+			*front = BytesMut::from(&front[..]).freeze();
+			self.spent = 0;
+		}
+	}
+
+	/// Append `read`, `len` bytes in all, as one buffer that absorbs each smaller predecessor. A
+	/// lone chunk with none to absorb is that buffer already.
+	fn extend(&mut self, read: &mut [Bytes], len: usize) {
+		let (mut start, mut size) = (self.queue.len(), len);
+		while start > 0 && self.queue[start - 1].len() <= size {
+			start -= 1;
+			size += self.queue[start].len();
+		}
+		if start == 0 {
+			self.spent = 0;
+		}
+		if start == self.queue.len()
+			&& let [chunk] = read
+		{
+			self.queue.push_back(std::mem::take(chunk));
+			return;
+		}
+		let mut buf = BytesMut::with_capacity(size);
+		for chunk in self.queue.drain(start..) {
+			buf.extend_from_slice(&chunk);
+		}
+		for chunk in read {
+			buf.extend_from_slice(chunk);
+		}
+		self.queue.push_back(buf.freeze());
+	}
+
+	fn clear(&mut self) {
+		self.queue.clear();
+		self.spent = 0;
+	}
+}
+
 #[derive(Debug, Clone, Copy)]
 enum End {
 	Fin,
@@ -87,20 +173,14 @@ impl Leased {
 	/// The leased bytes not out in a [`Lease`], one contiguous chunk at a time.
 	#[cfg(test)]
 	pub(super) fn chunks(&self) -> impl Iterator<Item = &[u8]> {
-		self.chunks.iter().map(|chunk| &chunk[..])
+		self.chunks.iter()
 	}
 
 	/// Hand out up to `max` leading bytes without copying, stopping at a chunk boundary, as a
 	/// [`Lease`] read of them does.
 	#[cfg(test)]
 	fn take(&mut self, max: usize) -> Bytes {
-		let Some(front) = self.chunks.front_mut() else {
-			return Bytes::new();
-		};
-		let chunk = match front.len() > max {
-			true => front.split_to(max),
-			false => self.chunks.pop_front().expect("front exists"),
-		};
+		let chunk = self.chunks.take(max).unwrap_or_default();
 		self.len -= chunk.len() as u64;
 		chunk
 	}
@@ -124,31 +204,18 @@ impl Leased {
 		freed
 	}
 
-	/// Lease `read`, copied out of the datagram buffers it arrived in.
+	/// Lease `read`, which the assembler already copied out of the datagram buffers it arrived in.
 	///
-	/// Credit counts the leased bytes, but a slice keeps its whole receive buffer alive, so a
-	/// peer splitting a unit into tiny frames would otherwise hold many buffers per byte of
-	/// credit, whether the reader waits on them, parks, or takes them. Absorbing each smaller
+	/// Credit counts the leased bytes, not a buffer and its bookkeeping per chunk, which a peer
+	/// splitting a unit into tiny frames would otherwise run up. Absorbing each smaller
 	/// predecessor keeps a slowly arriving unit to few chunks while copying each byte only a
 	/// logarithmic number of times.
-	fn extend(&mut self, read: &[Bytes]) {
+	fn extend(&mut self, read: &mut [Bytes]) {
 		let len: usize = read.iter().map(Bytes::len).sum();
 		if len == 0 {
 			return;
 		}
-		let (mut start, mut size) = (self.chunks.len(), len);
-		while start > 0 && self.chunks[start - 1].len() <= size {
-			start -= 1;
-			size += self.chunks[start].len();
-		}
-		let mut buf = BytesMut::with_capacity(size);
-		for chunk in self.chunks.drain(start..) {
-			buf.extend_from_slice(&chunk);
-		}
-		for chunk in read {
-			buf.extend_from_slice(chunk);
-		}
-		self.chunks.push_back(buf.freeze());
+		self.chunks.extend(read, len);
 		self.len += len as u64;
 		self.held += len as u64;
 	}
@@ -185,7 +252,7 @@ impl Leased {
 			read.push(chunk);
 		}
 		let len = self.len;
-		self.extend(&read);
+		self.extend(&mut read);
 		self.len - len
 	}
 
@@ -228,7 +295,7 @@ pub struct Lease {
 	/// The stream and connection it came from, the only ones that take it back.
 	id: StreamId,
 	tag: ConnectionTag,
-	chunks: VecDeque<Bytes>,
+	chunks: Chunks,
 	/// Bytes in `chunks`.
 	len: usize,
 	fin: bool,
@@ -257,7 +324,7 @@ impl Lease {
 
 	/// The bytes not yet read, in order, one contiguous chunk at a time.
 	pub fn chunks(&self) -> impl Iterator<Item = &[u8]> {
-		self.chunks.iter().map(|chunk| &chunk[..])
+		self.chunks.iter()
 	}
 }
 
@@ -267,37 +334,24 @@ impl Buf for Lease {
 	}
 
 	fn chunk(&self) -> &[u8] {
-		self.chunks.front().map_or(&[], |chunk| &chunk[..])
+		self.chunks.iter().next().unwrap_or_default()
 	}
 
 	fn advance(&mut self, n: usize) {
 		assert!(n <= self.len, "advanced {n} past {} leased bytes", self.len);
 		self.len -= n;
-		let mut left = n;
-		while left > 0 {
-			let front = self.chunks.front_mut().expect("counted above");
-			if front.len() > left {
-				front.advance(left);
-				break;
-			}
-			left -= front.len();
-			self.chunks.pop_front();
-		}
+		self.chunks.advance(n);
 	}
 
 	/// Without copying when the bytes lie within one chunk.
 	fn copy_to_bytes(&mut self, n: usize) -> Bytes {
-		let Some(front) = self.chunks.front_mut().filter(|front| front.len() >= n) else {
+		if self.chunk().len() < n {
 			let mut bytes = BytesMut::with_capacity(n);
 			bytes.put(self.take(n));
 			return bytes.freeze();
-		};
-		let chunk = match front.len() > n {
-			true => front.split_to(n),
-			false => self.chunks.pop_front().expect("front exists"),
-		};
+		}
 		self.len -= n;
-		chunk
+		self.chunks.take(n).unwrap_or_default()
 	}
 }
 
@@ -557,8 +611,9 @@ impl Stream<'_> {
 			return false;
 		}
 		// An out lease holds eviction off, and nothing fills a lease while it is out.
-		debug_assert!(!recv.reader.is_evicted() && state.chunks.is_empty());
+		debug_assert!(!recv.reader.is_evicted() && state.chunks.queue.is_empty());
 		state.chunks = lease.chunks;
+		state.chunks.trim();
 		state.len = lease.len as u64;
 		state.lent = 0;
 		// Before the grant the bytes taken queue, which the driver builds from this window.
@@ -585,7 +640,7 @@ impl Stream<'_> {
 			return 0;
 		};
 		// A stream this side opened has no receive state until something arrives or reads it.
-		let recv = get_or_insert_recv(slot, self.state.initial_stream_receive_window);
+		let recv = get_or_insert_recv(slot, &self.state.initial_window, self.id);
 		recv.set_window(window);
 		let credit = recv.credit(stream_receive_window);
 		let transmit = recv.queue_max_stream_data(stream_receive_window, self.pending, self.id);
@@ -599,7 +654,7 @@ impl Stream<'_> {
 		let Some(slot) = self.state.recv.get_mut(&self.id) else {
 			return;
 		};
-		let lease = &mut get_or_insert_recv(slot, self.state.initial_stream_receive_window).lease;
+		let lease = &mut get_or_insert_recv(slot, &self.state.initial_window, self.id).lease;
 		if lease.ranked {
 			self.state.ranks.remove(&lease.rank(self.id));
 			self.state.ranks.insert((priority, Reverse(self.id)));
@@ -621,7 +676,7 @@ impl Stream<'_> {
 	/// window's debt: the peer stays blocked, and the readers that would rerun it may all be
 	/// waiting already. Returns whether it evicted anything.
 	pub(super) fn unstick(&mut self) -> bool {
-		let Some(transmit) = self.state.evict_if_stuck() else {
+		let Some(transmit) = self.state.evict_if_stuck(self.pending) else {
 			return false;
 		};
 		self.pending.max_data |= transmit;
@@ -632,7 +687,8 @@ impl Stream<'_> {
 impl Recv {
 	/// Queue a `MAX_STREAM_DATA` if the stream's credit grew enough to send, returning whether.
 	fn queue_max_stream_data(&self, window: u64, pending: &mut Retransmits, id: StreamId) -> bool {
-		let (_, transmit) = self.max_stream_data(window);
+		// Short streams have mostly ended by the time they are read, and want no more credit.
+		let transmit = self.can_send_flow_control() && self.max_stream_data(window).1;
 		if transmit {
 			pending.max_stream_data.insert(id);
 		}
@@ -646,7 +702,7 @@ impl StreamsState {
 		let Some(slot) = self.recv.get_mut(&id) else {
 			return Err(Error::Closed);
 		};
-		let recv = get_or_insert_recv(slot, self.initial_stream_receive_window);
+		let recv = get_or_insert_recv(slot, &self.initial_window, id);
 		assert!(!recv.lease.out, "leased again before the last lease was handed back");
 		match recv.reader {
 			Reader::Reading => {}
@@ -746,7 +802,7 @@ impl StreamsState {
 	///
 	/// Returns `None` if nothing was evicted, or whether to transmit the `MAX_DATA` the evictions
 	/// freed; each evicted stream's reader wakes.
-	pub(super) fn evict_if_stuck(&mut self) -> Option<bool> {
+	pub(super) fn evict_if_stuck(&mut self, pending: &mut Retransmits) -> Option<bool> {
 		self.stuck_waiting = false;
 		self.holds.by = None;
 		// The window, not the credit a rate cap paces, says whether memory is stuck: a capped
@@ -788,7 +844,7 @@ impl StreamsState {
 				!unlooked(recv.unread_credit(), &recv.lease),
 				"{id} has data its reader has not looked at"
 			);
-			transmit = Some(self.evict(id));
+			transmit = Some(self.evict(id, pending));
 		}
 		// A victim's reader took bytes whose credit returns only at its stop.
 		if self.window_max_data <= self.data_recvd && self.evicted_held > 0 {
@@ -830,7 +886,7 @@ impl StreamsState {
 	///
 	/// The stream stays until the application stops it, which tells the peer, and bytes the
 	/// reader took live on outside the connection until then, so their credit stays held too.
-	fn evict(&mut self, id: StreamId) -> bool {
+	fn evict(&mut self, id: StreamId, pending: &mut Retransmits) -> bool {
 		tracing::debug!(%id, "evicting a stream to free a stuck receive window");
 		let recv = self
 			.recv
@@ -843,6 +899,7 @@ impl StreamsState {
 		let has_gaps = !recv.assembler.is_contiguous_to(recv.end);
 		let (unread, _) = recv.stop().expect("a candidate is not stopped");
 		recv.reader = Reader::Evicted { has_gaps };
+		pending.drop_max_stream_data(id);
 		self.held -= leased;
 		self.unlooked.remove(&id);
 		self.evicted += 1;

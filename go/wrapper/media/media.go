@@ -115,8 +115,9 @@ func NewTimebase(broadcast *moq.BroadcastProducer) (*Timebase, error) {
 	return &Timebase{inner: inner}, nil
 }
 
-// Close releases this timebase handle on the calling goroutine; existing imports keep their offset.
-func (t *Timebase) Close() { t.inner.Destroy() }
+// Close releases this timebase on the calling goroutine; existing imports keep their offset, and a
+// later import naming it fails with moq.ErrClosed. Closing again does nothing.
+func (t *Timebase) Close() { t.inner.Close() }
 
 // ContainerInit describes a container, its leading bytes and an optional shared timebase.
 type ContainerInit struct {
@@ -515,8 +516,9 @@ func (m *TrackProducer) Cut() error {
 
 // Close releases the producer on the calling goroutine without finishing its track: a
 // track nobody wants ends cleanly, and a reader that joined since is served by the next
-// request for it while a request handler is live. The producer is unusable afterwards.
-func (m *TrackProducer) Close() { m.inner.Destroy() }
+// request for it while a request handler is live. Later calls fail with moq.ErrClosed;
+// closing again does nothing.
+func (m *TrackProducer) Close() { m.inner.Close() }
 
 // Finish closes the media track.
 func (m *TrackProducer) Finish() error {
@@ -585,8 +587,9 @@ func (m *TrackStreamProducer) SetEnabled(enabled bool) error {
 
 // Close releases the producer on the calling goroutine without finishing its track: a
 // track nobody wants ends cleanly, and a reader that joined since is served by the next
-// request for it while a request handler is live. The producer is unusable afterwards.
-func (m *TrackStreamProducer) Close() { m.inner.Destroy() }
+// request for it while a request handler is live. Later calls fail with moq.ErrClosed;
+// closing again does nothing.
+func (m *TrackStreamProducer) Close() { m.inner.Close() }
 
 // Finish closes the stream.
 func (m *TrackStreamProducer) Finish() error {

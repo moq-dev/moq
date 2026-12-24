@@ -392,7 +392,16 @@ impl Muxer {
 
 		match self.catalog_container() {
 			CatalogContainer::Cmaf { init, .. } => {
-				extract_init(init, TRACK_ID, &mut ftyp, &mut traks, &mut trexs)?;
+				let lang = match &self.kind {
+					Kind::Audio(config) => config.lang.as_deref(),
+					Kind::Video(_) => None,
+				};
+				extract_init(init, TRACK_ID, lang, &mut ftyp, &mut traks, &mut trexs)?;
+				if let Kind::Video(config) = &self.kind {
+					for codec in traks.iter_mut().flat_map(|trak| &mut trak.mdia.minf.stbl.stsd.codecs) {
+						super::fill_pasp(codec, config);
+					}
+				}
 			}
 			CatalogContainer::Legacy | CatalogContainer::Loc | CatalogContainer::Raw | CatalogContainer::Cts => {
 				let trak = match &self.kind {

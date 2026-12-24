@@ -35,19 +35,12 @@ these rules with local fixtures.
 ## C and C++
 
 The C and C++ packages keep independent `c-v*` and `cpp-v*` tags. Both
-package scripts use `cpp/moq/FFI_VERSION` (currently `0.22.3`) and
+package scripts use `cpp/moq/FFI_VERSION` (currently `0.22.5`) and
 `cpp/moq/FFI_SHA256.json` to download and verify the target archive from
 the corresponding `moq-ffi-v*` release. A failed download or validation
 stops packaging. Direct CMake builds use source by default. An explicit
 `MOQ_FFI_DIR` (CMake) or `--ffi-dir DIR` (package scripts) selects an
 extracted native input and skips Cargo.
-
-Each package ships the `THIRD-PARTY-NOTICES` of the native input it links: the
-archive's own, staged beside the library by `rs/moq-ffi/build.sh`. An archive
-of a 0.22.0 to 0.22.4 release, from before it carried one, gets them regenerated
-from its `moq-ffi-v*` tag when that tag is the commit its `manifest.json` names as
-`source`. This needs `git` (to fetch the tag), `cargo`, and `cargo-about` beside
-the packager. Any other archive without them fails.
 
 The coordinator runs `just cpp check --ffi-dir DIR` and `just c check --ffi-dir DIR`
 on Linux x86, Linux ARM, macOS ARM and Windows MSVC. Once both suites pass on

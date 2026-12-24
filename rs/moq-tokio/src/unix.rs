@@ -286,18 +286,19 @@ impl Listener {
 	/// clobbering an unrelated file.
 	pub(crate) async fn bind(path: impl AsRef<Path>) -> Result<Self> {
 		let path = path.as_ref().to_path_buf();
+		let at_path = |err| crate::error::bind(path.display(), err);
 
 		// A leftover socket from a crashed run would make bind() fail with
 		// EADDRINUSE, so unlink it first. Anything that isn't a socket we leave
 		// alone and error out.
 		match fs::symlink_metadata(&path) {
-			Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&path)?,
+			Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&path).map_err(at_path)?,
 			Ok(_) => return Err(Error::NotASocket(path)),
 			Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-			Err(err) => return Err(err.into()),
+			Err(err) => return Err(at_path(err).into()),
 		}
 
-		let listener = tokio::net::UnixListener::bind(&path)?;
+		let listener = tokio::net::UnixListener::bind(&path).map_err(at_path)?;
 		Ok(Self {
 			listener,
 			path,

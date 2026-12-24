@@ -40,6 +40,7 @@ async fn snapshot(format: SubscribeFormat, mixed: bool, name: Option<&str>) -> a
 	let args = SubscribeArgs {
 		format,
 		max_delay: Duration::ZERO,
+		delay: None,
 		follow: Duration::ZERO,
 		stitch: false,
 		fragment_duration: None,

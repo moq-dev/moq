@@ -30,7 +30,7 @@ use std::sync::{
 use std::time::Duration;
 
 use futures::channel::mpsc;
-use moq_net::{Identity, Timestamp, Version, origin, track};
+use moq_net::{Identity, Prefix, Prefixes, Timestamp, Version, origin, track};
 use support::harness::{MockConnectOptions, MockPair, connect_mock};
 
 /// How often a publisher writes a group.
@@ -49,9 +49,9 @@ pub(super) struct Join {
 	pub cost: u64,
 	/// How the dialer marks the link.
 	pub link: origin::Link,
-	/// The acceptor confines the dialer as a local client, so the session carries claims
-	/// across a scoped grant rather than routes.
-	pub scoped: bool,
+	/// The acceptor confines the dialer, a cluster peer or a client as this says, so the
+	/// session carries claims across a scoped grant rather than routes.
+	pub scoped: Option<origin::Link>,
 }
 
 impl Join {
@@ -60,7 +60,7 @@ impl Join {
 		Self {
 			cost,
 			link: origin::Link::Peer,
-			scoped: false,
+			scoped: None,
 		}
 	}
 }
@@ -94,9 +94,13 @@ impl Mesh {
 	/// Relay `a` dials relay `b` over lite-07, configured by `join`.
 	pub async fn join(&mut self, a: usize, b: usize, join: Join) {
 		let dialer = self.relays[a].clone().with_link(join.link);
+		let acceptor = self.relays[b].clone();
 		let acceptor = match join.scoped {
-			true => self.relays[b].clone(),
-			false => self.relays[b].clone().with_link(origin::Link::Peer),
+			None => acceptor.with_link(origin::Link::Peer),
+			Some(link) => {
+				let grant = Prefixes::from(Prefix::try_from(PATH).unwrap());
+				acceptor.with_link(link).scope("", &grant).unwrap()
+			}
 		};
 		let mut options = MockConnectOptions::new(lite07());
 		options.client_publish = Some(dialer.consume().with_hidden(true));

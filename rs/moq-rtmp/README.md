@@ -99,8 +99,7 @@ Two ways to serve `rtmps://`:
 `Publish::forward` tees an accepted publish: it publishes into the origin like
 `accept` and relays the client's audio, video, and AMF0 script data messages
 (captions and enhanced-RTMP multitrack included) to a remote server unchanged, with
-their timestamps. A data message `kodecs-rtmp` cannot decode as AMF0 (an AMF3 body,
-or AMF0 values such as dates and long strings) ends the publish, as it does for `accept`. It takes the remote publish still being opened and starts it once
+their timestamps. AMF3 data messages are skipped, as they are by `accept`. It takes the remote publish still being opened and starts it once
 the broadcast path is reserved: the client hears it succeeded only once the
 remote agreed, is rejected when the remote refuses, and a client that leaves
 first drops the dial unfinished:
@@ -120,17 +119,45 @@ let dial = async {
 publish.forward(moq_rtmp::Import::new(&origin, path), dial).await?;
 ```
 
+`Client::connect` only sets up the transport; the remote is first spoken to by `forward`,
+`publish`, or `pull`. To have a destination ready ahead of its source, call `forward` early
+and hold the `Forward`, reading and flushing it so the remote's pings are answered.
+
 Either side ending ends both: the remote failing or closing drops the client,
 and the client unpublishing or disconnecting does the same at the remote. The
 client runs at the remote's pace, as it would dialing the remote directly, and
 nothing is transcoded, so the remote must take the client's codecs and framing.
 
-For custom fanout, independent failure isolation, or mid-stream target switching,
+To keep the remote running when the local broadcast fails (a refused path, a timestamp
+restart), pass `Isolation::ProtectRemote` to `Publish::forward_with`, which reports how
+each leg ended:
+
+```rust
+let ended = publish
+    .forward_with(moq_rtmp::Import::new(&origin, path), dial, moq_rtmp::Isolation::ProtectRemote)
+    .await;
+if let Err(err) = &ended.local {
+    tracing::warn!(%err, "the broadcast failed");
+}
+ended.remote?;
+```
+
+For custom fanout, other failure policies, or mid-stream target switching,
 call `Publish::open` to read raw `Message`s (`Audio`, `Video`, `Data`) directly
 and feed them into any number of `Import::open` (`Importer`) and `Client::forward`
 (`Forward`) sinks under your own scheduling and failover policy. `open` tells the
 client its publish succeeded, so open the sinks it needs first (`Import::open`
-reserves the broadcast path) and `reject` the publish when one fails.
+reserves the broadcast path) and `reject` the publish when one fails. Race that
+work against `Publish::closed`, which resolves when the client hangs up:
+
+```rust
+let remote = tokio::select! {
+    biased;
+    err = publish.closed() => return Err(err.into()),
+    remote = dial => remote?,
+};
+let published = publish.open().await?;
+```
 
 ## CLI
 

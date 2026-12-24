@@ -180,7 +180,9 @@ async fn taking_the_sockets_does_not_drain_before_streams_stop() {
 	let old = old.finish().unwrap().unwrap();
 	let (handed, stop) = tokio::sync::watch::channel(false);
 	let (drain, shutdown) = Observer::new(Duration::from_secs(10));
+	let (cluster, _driver) = crate::cluster::Cluster::new(Default::default()).unwrap();
 	let events = Events {
+		cluster,
 		handed,
 		alone: None,
 		drain: drain.clone(),

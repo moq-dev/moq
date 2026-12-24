@@ -12,6 +12,7 @@ import * as z from "zod/mini";
 import * as Path from "./path.ts";
 import {
 	MAX_SEGMENTS,
+	PrefixListSchema,
 	paths,
 	UnixSecondsSchema,
 	WireAccessSchema,
@@ -102,6 +103,21 @@ export const PublishSchema = z.pipe(WirePublishSchema, z.transform(writtenPublis
 /** A value parsed by {@link PublishSchema}. */
 export type Publish = z.infer<typeof PublishSchema>;
 
+// Control characters, which nothing in a grant's metadata holds, and lone surrogates, which UTF-8 cannot spell.
+const UNPRINTABLE = /[\p{Cc}\p{Surrogate}]/u;
+
+// `z.custom` rather than `z.record`, which drops a `__proto__` key and names the key it refuses.
+// The input passes through as given, and a refusal says only the rule.
+const MetadataSchema = z.custom<Record<string, string>>((input) => {
+	if (typeof input !== "object" || input === null || Array.isArray(input)) return false;
+	const entries = Object.entries(input);
+	if (entries.length > 64) return false;
+	if (!entries.every(([key, value]) => key !== "" && typeof value === "string")) return false;
+	// Each on its own: joined, a lone surrogate ending one could pair with the next.
+	if (entries.flat().some((text) => UNPRINTABLE.test(text))) return false;
+	return new TextEncoder().encode(entries.flat().join("")).length <= 4096;
+}, "metadata must be at most 64 text entries and 4096 UTF-8 bytes, with no empty key or control character");
+
 /** How a cluster peer (another relay) links to this one. */
 export const LinkSchema = z.enum(["peer", "upstream"]);
 /** A value parsed by {@link LinkSchema}. */
@@ -127,7 +143,9 @@ export const PeerSchema = z.object({
 	 * nearest first, hex, ending at the root the relay's listener verified it against.
 	 * Absent from a relay that predates it: read that as the leaf alone. */
 	chain: z.optional(z.array(z.string())),
-	/** The certificate's notAfter, as unix seconds. */
+	/** When the `chain` ends, as unix seconds: the earliest notAfter on it, except its root's,
+	 * which the relay trusts whatever its dates. The relay admits nothing on the certificate
+	 * from then on. A relay that predates this reports the leaf's notAfter. */
 	expires: z.optional(UnixSecondsSchema),
 	/** The issuer's distinguished name. */
 	issuer: z.string(),
@@ -273,6 +291,18 @@ const GrantWireSchema = z.strictObject({
 	publish: z.optional(PublishSchema),
 	/** What the session may subscribe to, relative to the root: prefixes, or `{path, rate}` with a bitrate cap. */
 	subscribe: z.optional(WrittenAccessSchema),
+	/**
+	 * Where the session may dial 1:1 tunnels, as prefixes relative to the root. Never implied by
+	 * `publish` or `subscribe`, and written as bare prefixes (`svc`, never `svc/**`).
+	 *
+	 * A relay holds `dial` and `accept` for a transport that carries tunnels; a MoQ session has none.
+	 * A 0.22 relay that predates them, as every release up to 0.22.4 does, refuses a grant that names
+	 * one, and a relay before 0.22 ignores them, so send them only when the request's `relay` names a
+	 * release that carries them.
+	 */
+	dial: z.optional(PrefixListSchema),
+	/** Where the session may accept 1:1 tunnels, as prefixes relative to the root. Never implied by `publish` or `subscribe`. */
+	accept: z.optional(PrefixListSchema),
 	/** The path the prefixes are relative to, replacing the dialed one. Absent means the dialed path. */
 	root: z.optional(GrantPathSchema),
 	/** Subtrees read from elsewhere: each path, relative to the root, resolves at the absolute path it maps to. Read-only. */
@@ -286,10 +316,33 @@ const GrantWireSchema = z.strictObject({
 	/** The literal path this session's stats record under, independent of its root. Absent records under the empty label. */
 	label: z.optional(PathSchema),
 	/**
-	 * How the session, another relay, links into the cluster; absent for a client. A `peer`'s
-	 * announcements entered the cluster elsewhere, and it discovers hidden routes without asking;
-	 * an `upstream` is a peer that is never offered a route learned from another upstream.
-	 * A client certificate alone is not a link.
+	 * What the auth server says about the connection, as named text entries of its own choosing:
+	 * a user, a device, or an ID to look up.
+	 *
+	 * A tunnel the session dials carries the entries to whoever accepts it, and the relay writes
+	 * them to debug logs; it interprets none and adds none of its own. An empty set says nothing
+	 * about the connection, so never read it as internal or trusted. Never put a credential in
+	 * one, since whoever reads it could use it: send the token's ID, or the facts it proved. A
+	 * server may copy in the request's `id`, to match a tunnel's logs on every relay to the
+	 * connection that opened it.
+	 *
+	 * At most 64 entries and 4,096 bytes of keys and values, counted as UTF-8. Keys are not
+	 * empty, and neither keys nor values hold control characters. More refuses the whole grant,
+	 * and on a re-check ends the credential, so trim it before answering.
+	 *
+	 * Every relay up to 0.22.4 lacks it, and a 0.22 one refuses the grant: send it only when the
+	 * request's `relay` names a release that carries it.
+	 */
+	metadata: z.optional(MetadataSchema),
+	/**
+	 * How the session, another relay, links into the cluster. Never set it for a client, or for a
+	 * device that is not a relay; a client certificate alone is not a link. A `peer`'s
+	 * announcements entered the cluster elsewhere; an `upstream` is a peer that is never offered a
+	 * route learned from another upstream.
+	 *
+	 * It lifts the session to the relay's limits for peers, shows it hidden routes, and drains it
+	 * after the clients at shutdown. With `dial`, its word is also taken on who opened each tunnel
+	 * it carries for others.
 	 */
 	link: z.optional(LinkSchema),
 	/**
@@ -313,8 +366,9 @@ const GrantWireSchema = z.strictObject({
  * the grant, and a reader that skipped it would widen the session. Read the request's
  * `relay` before sending a field newer than the relay that asks.
  *
- * TEMPORARY MIGRATION: parsing spells each prefix as the subtree pattern a relay before 0.22
- * reads (`foo/**`, `**`), and reads one spelled that way back as its prefix, so answer with
+ * TEMPORARY MIGRATION: parsing spells each `publish` and `subscribe` prefix as the subtree
+ * pattern a relay before 0.22 reads (`foo/**`, `**`), and reads one spelled that way back as its
+ * prefix, while `dial` and `accept` stay bare and refuse it, so answer with
  * the parsed grant: such a relay reads a bare `foo` as the one path `foo`. Any other wildcard
  * is refused. Removed with `readPrefix` in `wire.ts` over the next two version migrations.
  *
@@ -323,9 +377,13 @@ const GrantWireSchema = z.strictObject({
  */
 export const GrantSchema = z.pipe(
 	GrantWireSchema.check(
-		z.refine((grant) => paths(grant.publish).length > 0 || paths(grant.subscribe).length > 0, {
-			message: "a grant must name something",
-		}),
+		z.refine(
+			(grant) =>
+				[grant.publish, grant.subscribe, grant.dial, grant.accept].some((role) => paths(role).length > 0),
+			{
+				message: "a grant must name something",
+			},
+		),
 		z.refine((grant) => grant.revalidate === undefined || grant.expires !== undefined, {
 			message: "a grant that asks to be revalidated must expire",
 		}),
@@ -333,13 +391,29 @@ export const GrantSchema = z.pipe(
 			message: "a grant that names a link must not say it is not a peer",
 		}),
 	),
-	z.transform(linked),
+	z.transform(spelled),
 );
 /** A value parsed by {@link GrantSchema}. */
 export type Grant = z.infer<typeof GrantSchema>;
 
-/** TEMPORARY(0.22): `grant` with a legacy `peer: true` read as its link, and `peer: true` beside any link. */
-function linked<T extends { link?: Link; peer?: boolean }>({ link, peer, ...rest }: T): T {
+/**
+ * `grant` as the Rust crate writes it: without an empty `dial`, `accept`, or `metadata`, which a
+ * relay that predates them refuses, and TEMPORARY(0.22) with a legacy `peer: true` read as its link, and
+ * `peer: true` beside any link.
+ */
+function spelled<
+	T extends {
+		dial?: string[];
+		accept?: string[];
+		metadata?: Record<string, string>;
+		link?: Link;
+		peer?: boolean;
+	},
+>({ link, peer, ...rest }: T): T {
+	const kept: Pick<T, "dial" | "accept" | "metadata"> = rest;
+	if (kept.dial?.length === 0) delete kept.dial;
+	if (kept.accept?.length === 0) delete kept.accept;
+	if (kept.metadata && Object.keys(kept.metadata).length === 0) delete kept.metadata;
 	const read = link ?? (peer ? "peer" : undefined);
 	return (read === undefined ? rest : { ...rest, link: read, peer: true }) as T;
 }

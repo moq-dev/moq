@@ -7,7 +7,7 @@ import { announcedView } from "./announced.test-util";
 import { type Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
 import { askedFirst } from "./claim.test-util.ts";
 import { defined } from "./defined.test-util.ts";
-import { StreamCode, StreamError } from "./error.ts";
+import { NotFound, StreamCode, StreamError } from "./error.ts";
 import { type Cost, type Incarnation, routeInfo, toHop, WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
 import {
@@ -3063,10 +3063,12 @@ test("a broadcast above a request shadows a broader claim, as the root row annou
 	expect(wireOf(reader).advertised.peek()?.get(Path.empty())?.[0]?.route.identity).toBe(broadcast.identity);
 	expect(covering.peek().get(Path.empty())?.identity).toBe(broadcast.identity);
 	await covering.close();
-	const demanded = wireOf(reader).demand(Path.empty());
+	const demanded = wireOf(reader)
+		.demand(Path.empty())
+		.catch((err: unknown) => err);
 	await settle();
 	expect(asked()).toBe(false);
-	await expect(demanded).resolves.toBeUndefined();
+	expect(await demanded).toBeInstanceOf(NotFound);
 	// The broadcast still serves its own path.
 	expect(await wireOf(origin.consume()).demand(Path.from("src"))).toBeDefined();
 	broadcast.close();
@@ -3103,10 +3105,12 @@ for (const superseding of [false, true]) {
 			.claim(Path.from("src"), { identity: { id: identity, epoch: 1n } });
 		const broadcast = origin.route(Path.from("src"), superseding ? { identity: { id: identity, epoch: 2n } } : {});
 		const asked = watchAsked(filed);
-		const demanded = wireOf(origin.consume()).demand(Path.from("src/a/b"));
+		const demanded = wireOf(origin.consume())
+			.demand(Path.from("src/a/b"))
+			.catch((err: unknown) => err);
 		await settle();
 		expect(asked()).toBe(!superseding);
-		if (superseding) await expect(demanded).resolves.toBeUndefined();
+		if (superseding) expect(await demanded).toBeInstanceOf(NotFound);
 		broadcast.close();
 		filed.close();
 		origin.close();
@@ -3164,7 +3168,9 @@ test("a request resolves to the identity its covering announcement presents", as
 		const reader = origin.scope(root, Path.Prefixes.all()).consume();
 		const covering = await announcedView(reader, undefined, { covering: true });
 		const presented = covering.peek().get(Path.empty());
-		const demanded = wireOf(reader).demand(Path.empty());
+		const demanded = wireOf(reader)
+			.demand(Path.empty())
+			.catch(() => undefined);
 		await settle();
 		const exact = routes.find((item) => item.depth === 3);
 		const local = await Promise.race([demanded, settle().then(() => "pending" as const)]);
@@ -3990,12 +3996,52 @@ test("published names refuse navigation segments", () => {
 			expect(() => origin.route(path, { hidden: true }).broadcast).toThrow();
 			expect(() => origin.claim(path)).toThrow();
 			expect(() => wireOf(origin).receive(path, WireRoute.default)).toThrow();
+			expect(wireOf(origin).accepts(path)).toBe(false);
 		}
 		const scoped = origin.scope(Path.from("room/.."), Path.Prefixes.all());
 		expect(() => scoped.route(Path.from("cam"), { hidden: true }).broadcast).toThrow();
 		for (const path of ["room/.pro/cam", "room/a..b", "room/cam"]) {
 			origin.route(Path.from(path), { hidden: true }).broadcast.close();
 		}
+	} finally {
+		origin.close();
+	}
+});
+
+test("published names refuse control characters", () => {
+	const origin = new Producer();
+	try {
+		for (const char of ["\0", "\n", "\u001f", "\u007f", "\u0080", "\u009f"]) {
+			const path = Path.from(`room/a${char}b`);
+			expect(() => origin.route(path, { hidden: true })).toThrow("control character");
+			expect(() => origin.claim(path)).toThrow("control character");
+			expect(() => wireOf(origin).receive(path, WireRoute.default)).toThrow("control character");
+			expect(wireOf(origin).accepts(path)).toBe(false);
+		}
+		// The characters on either side of each control range, and a format character.
+		for (const char of [" ", "~", "\u00a0", "\u200b"]) {
+			const path = Path.from(`room/a${char}b`);
+			expect(wireOf(origin).accepts(path)).toBe(true);
+			origin.route(path, { hidden: true }).broadcast.close();
+		}
+	} finally {
+		origin.close();
+	}
+});
+
+// A handler answers a request by publishing at its path, which would throw for these.
+test("a peer's request for an unpublishable path never reaches a claim", async () => {
+	const origin = new Producer();
+	try {
+		const claim = origin.claim(Path.from("pool"));
+		const requested = claim.requested().next();
+		for (const path of ["pool/a\nb", "pool/../b", "pool/*"]) {
+			await expect(wireOf(origin.consume()).demand(Path.from(path))).rejects.toMatchObject({
+				code: StreamCode.Unroutable,
+			});
+		}
+		claim.close();
+		expect((await requested).done).toBe(true);
 	} finally {
 		origin.close();
 	}
@@ -4137,7 +4183,9 @@ test("a `*` is refused everywhere a path is named", async () => {
 		unlisten();
 		// A peer's request for one never reaches a claim covering it.
 		const claim = origin.claim(Path.from("room"));
-		expect(await wireOf(origin.consume()).demand(Path.from("room/cam*1"))).toBeUndefined();
+		await expect(wireOf(origin.consume()).demand(Path.from("room/cam*1"))).rejects.toMatchObject({
+			code: StreamCode.Unroutable,
+		});
 		claim.close();
 	} finally {
 		origin.close();

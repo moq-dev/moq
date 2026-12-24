@@ -60,11 +60,20 @@ pub(super) struct Outbox {
 	/// Sequence for breaking ties between independent claims messages.
 	seq: u64,
 	pub serve: VecDeque<Output>,
+	/// How many claims broader than a prefix the peer asks for the node told it, at each.
+	pub presented: usize,
 	/// The session is leaving: it sends nothing more.
 	muted: bool,
+	/// The router has yet to queue some of what the peer asked for.
+	filling: bool,
+	/// How many messages were sent since it last queued some.
+	popped: usize,
 	/// Coalesce everything, as if the peer had fallen behind.
 	#[cfg(test)]
 	pub(super) eager: bool,
+	/// Take this much of what the peer asked for at once, in place of [`RAW`].
+	#[cfg(test)]
+	pub(super) step: Option<usize>,
 }
 
 /// A route the peer holds.
@@ -85,8 +94,6 @@ struct Epoch {
 	phase: Phase,
 	/// Closed sessions to name, each with its far end, in the order the router named them.
 	dead: VecDeque<(Hop, NodeName)>,
-	/// Nodes that sent GOAWAY.
-	drain: BTreeSet<NodeName>,
 	/// Claims to announce.
 	arrive: BTreeMap<Broadcast, Arrive>,
 	/// Claims the peer holds that go, and why.
@@ -218,7 +225,6 @@ impl Epoch {
 		self.origins.is_empty()
 			&& self.dead.is_empty()
 			&& !matches!(&self.phase, Phase::Ordered(order) if !order.is_empty())
-			&& self.drain.is_empty()
 			&& self.arrive.is_empty()
 			&& self.depart.is_empty()
 			&& self.replaced.is_empty()
@@ -249,20 +255,8 @@ impl Epoch {
 				}
 			}
 		}
-		// A draining node, before a route naming it goes.
-		let draining = (self.drain.iter()).find(|node| live(wire, &|hop| hop.node == **node));
-		if let Some(node) = draining.copied() {
-			self.drain.remove(&node);
-			return Some(Msg::Drain { node });
-		}
 		if !self.origins.is_empty() {
 			return Some(self.next_origin(wire));
-		}
-		// A draining node a route sent here names.
-		while let Some(node) = self.drain.pop_first() {
-			if live(wire, &|hop| hop.node == node) {
-				return Some(Msg::Drain { node });
-			}
 		}
 		// Freeze the scoped delta too. Repeated changes to one path must not
 		// indefinitely postpone the withdrawal of another.
@@ -492,6 +486,32 @@ impl Outbox {
 		self.asks.is_empty() && self.raw.is_empty() && self.epochs.is_empty()
 	}
 
+	/// Whether the router has yet to queue some of what the peer asked for.
+	pub fn filling(&self) -> bool {
+		self.filling
+	}
+
+	/// How much of what the peer asked for the router queues at once.
+	pub fn chunk(&self) -> usize {
+		#[cfg(test)]
+		if let Some(step) = self.step {
+			return step;
+		}
+		RAW
+	}
+
+	/// Whether the router has yet to queue some of what the peer asked for changed.
+	pub fn fill(&mut self, filling: bool) {
+		self.filling = filling && !self.muted;
+		self.popped = 0;
+	}
+
+	/// Whether as many messages were sent since the router last queued some of what the peer
+	/// asked for as it queues at once: under constant change nothing else would let it.
+	pub fn starved(&self) -> bool {
+		self.filling && self.popped >= self.chunk()
+	}
+
 	/// Drop the epochs at either end left with nothing to send, so none is ever held.
 	fn trim(&mut self) {
 		let spent = |epoch: &Epoch| epoch.is_empty() && epoch.markers.is_empty();
@@ -509,17 +529,6 @@ impl Outbox {
 			self.epochs.push_back(Epoch::default());
 		}
 		self.epochs.back_mut().expect("opened above")
-	}
-
-	/// Whether a live route the peer holds or one queued to it names this node.
-	fn names(&self, node: NodeName) -> bool {
-		let named = |hop: &Hop| hop.node == node;
-		let wired = (self.wire.values()).any(|wired| !wired.ended && wired.path.iter().any(named));
-		let queued = (self.epochs.iter().flat_map(|epoch| epoch.origins.values())).any(|origin| match &origin.route {
-			Route::Offer(offer) | Route::Reset(offer) => offer.path.iter().any(named),
-			Route::Same | Route::End => false,
-		});
-		wired || queued
 	}
 
 	/// Take what the router queued for the peer, in its `flush`th flush.
@@ -598,11 +607,8 @@ impl Outbox {
 					dead.push_back((hop, far));
 				}
 			}
-			Msg::Drain { node } => {
-				if self.names(node) {
-					self.open().drain.insert(node);
-				}
-			}
+			// The router never sends one.
+			Msg::Drain { .. } => {}
 			Msg::Announce { changes } => {
 				let epoch = self.open();
 				for (index, (broadcast, change)) in changes.into_iter().enumerate() {
@@ -700,23 +706,13 @@ impl Outbox {
 				origin.clear();
 			}
 		}
-		// A queued offer can be the last route naming a draining node. Forget its
-		// notice now: a slow peer may never pop any of these short-lived routes.
-		if !epoch.drain.is_empty()
-			&& let Route::Offer(old) | Route::Reset(old) = previous
-		{
-			for hop in old.path.iter() {
-				if self.open().drain.contains(&hop.node) && !self.names(hop.node) {
-					self.open().drain.remove(&hop.node);
-				}
-			}
-		}
 	}
 
 	/// The next message to send, if any.
 	pub fn pop(&mut self) -> Option<Msg> {
 		let msg = self.next();
 		self.trim();
+		self.popped = self.popped.saturating_add(1);
 		msg
 	}
 
@@ -789,6 +785,7 @@ impl Outbox {
 	/// The session is leaving: nothing more is sent.
 	pub fn mute(&mut self) {
 		self.muted = true;
+		self.filling = false;
 		self.asks.clear();
 		self.raw.clear();
 		self.weight = 0;
@@ -803,7 +800,6 @@ impl Outbox {
 			let origins: usize = epoch.origins.values().map(|origin| 1 + origin.claims.len()).sum();
 			origins
 				+ epoch.dead.len()
-				+ epoch.drain.len()
 				+ epoch.arrive.len()
 				+ epoch.depart.len()
 				+ epoch.replaced.len()

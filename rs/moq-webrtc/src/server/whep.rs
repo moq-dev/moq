@@ -24,7 +24,7 @@ pub use crate::server::Response;
 #[derive(Clone)]
 struct RouterState {
 	server: Server,
-	subscriber: moq_net::origin::Consumer,
+	config: Config,
 	/// Watches the whole subscribe scope while the router lives, so a lazily discovering
 	/// client session asks its peer once rather than once per offered path, which an
 	/// unauthenticated caller could otherwise name without bound.
@@ -37,15 +37,55 @@ struct RouterState {
 /// `accept` future parks forever inside the HTTP handler, leaking the request.
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// What a [`Server::whep_router`] serves. Only with the `server` feature.
+#[cfg(feature = "server")]
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct Config {
+	/// The broadcasts a request may play.
+	pub subscriber: moq_net::origin::Consumer,
+	/// Where a played catalog's `broadcast` references resolve (see [`Request::references`]).
+	pub references: Option<moq_net::origin::Consumer>,
+}
+
+#[cfg(feature = "server")]
+impl Config {
+	/// Serve the broadcasts on `subscriber`, resolving their references there too.
+	pub fn new(subscriber: moq_net::origin::Consumer) -> Self {
+		Self {
+			subscriber,
+			references: None,
+		}
+	}
+}
+
+#[cfg(feature = "server")]
+impl std::fmt::Debug for Config {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		let references = self.references.as_ref().map(|origin| origin.allowed());
+		f.debug_struct("Config")
+			.field("subscriber", &self.subscriber.allowed())
+			.field("references", &references)
+			.finish()
+	}
+}
+
 /// Build the WHEP axum router. Only with the `server` feature.
 #[cfg(feature = "server")]
-pub(crate) fn router(server: Server, subscriber: moq_net::origin::Consumer) -> Router {
+pub(crate) fn router(server: Server, config: Config) -> Router {
+	if let Some(references) = &config.references {
+		assert_eq!(
+			references.root(),
+			config.subscriber.root(),
+			"references need the subscriber's root"
+		);
+	}
 	Router::new()
 		.route("/{*path}", post(handle).delete(delete))
 		.with_state(RouterState {
-			_watch: std::sync::Arc::new(subscriber.clone().with_hidden(true).announced()),
+			_watch: std::sync::Arc::new(config.subscriber.clone().with_hidden(true).announced()),
 			server,
-			subscriber,
+			config,
 		})
 }
 
@@ -58,7 +98,7 @@ async fn handle(
 	body: Bytes,
 ) -> HttpResponse {
 	let (state, path) = (state.0, path.0);
-	match accept_offer(&state.server, &state.subscriber, &path, &headers, body).await {
+	match accept_offer(&state.server, &state.config, &path, &headers, body).await {
 		Ok(response) => {
 			let Response {
 				resource_id,
@@ -88,7 +128,7 @@ async fn handle(
 #[cfg(feature = "server")]
 async fn accept_offer(
 	server: &Server,
-	subscriber: &moq_net::origin::Consumer,
+	config: &Config,
 	path: &str,
 	headers: &HeaderMap,
 	body: Bytes,
@@ -97,7 +137,9 @@ async fn accept_offer(
 		return Err(Error::InvalidSdp("expected Content-Type: application/sdp".into()));
 	}
 	let offer = std::str::from_utf8(&body).map_err(|err| Error::InvalidSdp(err.to_string()))?;
-	accept(server, Request::new(subscriber, moq_net::Path::new(path)?, offer)).await
+	let mut request = Request::new(&config.subscriber, moq_net::Path::new(path)?, offer);
+	request.references = config.references.as_ref();
+	accept(server, request).await
 }
 
 #[cfg(feature = "server")]
@@ -124,6 +166,15 @@ pub struct Request<'a> {
 	/// the next keyframe. A packet larger than the burst earns the excess before
 	/// it is sent whole. Defaults to uncapped.
 	pub rate: Option<moq_net::bandwidth::Limit>,
+	/// Where the catalog's `broadcast` references resolve, defaulting to
+	/// [`subscriber`](Self::subscriber). References are relative to the catalog's path, so this
+	/// must have the subscriber's [root](moq_net::origin::Consumer::root).
+	///
+	/// Set a wider scope to serve one broadcast that draws on others, such as a transcode
+	/// pointing back at `../source`, without letting a request play those. A catalog then reaches
+	/// any broadcast in this scope, so grant no more than the viewer may see. A reference it
+	/// can't reach is not played, and its path is logged.
+	pub references: Option<&'a moq_net::origin::Consumer>,
 }
 
 impl<'a> Request<'a> {
@@ -134,6 +185,7 @@ impl<'a> Request<'a> {
 			broadcast: broadcast.into(),
 			offer,
 			rate: None,
+			references: None,
 		}
 	}
 }
@@ -162,21 +214,27 @@ impl<'a> Request<'a> {
 /// `offer` is the raw SDP body; the caller is responsible for checking the
 /// `Content-Type: application/sdp` request header. Fails with [`Error::InvalidSdp`]
 /// on a malformed offer, and surfaces a broadcast still unannounced after 5s (or one
-/// outside `subscriber`'s scope) as [`Error::Moq`].
+/// outside `subscriber`'s scope) as [`Error::Moq`], and [`Request::references`] rooted elsewhere
+/// than `subscriber` as [`Error::ReferenceRoot`].
 pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	let Request {
 		subscriber,
 		broadcast,
 		offer,
 		rate,
+		references,
 	} = request;
+	let references = references.unwrap_or(subscriber);
+	if references.root() != subscriber.root() {
+		return Err(Error::ReferenceRoot);
+	}
 	let sdp::Offer {
 		sdp: offer,
 		refused,
 		password,
 	} = sdp::parse_offer(offer, sdp::Lines::FirstOfKind)?;
 
-	let source = resolve(subscriber, broadcast).await?;
+	let source = resolve(subscriber, references, broadcast).await?;
 	let codecs = source.catalog_codecs();
 	if codecs.is_empty() {
 		return Err(Error::NoRenditions);
@@ -233,12 +291,16 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 /// Following the path watches it while it resolves, which is what makes a lazily
 /// discovering client session ask its peer about it, and waits out a publisher that has not
 /// announced yet. The `Source` resolves any sibling broadcast a rendition's catalog `broadcast` field
-/// references (e.g. `./source`) through the same origin.
+/// references (e.g. `./source`) through `references`.
 ///
 /// Both waits share one bound, or an unannounced broadcast, or an announced-but-catalog-less
 /// one, would park the handler forever. No route by the deadline is
 /// [`moq_net::StreamError::Unroutable`], so the WHEP client sees a 404 and retries (typical).
-async fn resolve(subscriber: &moq_net::origin::Consumer, path: moq_net::Path) -> Result<EgressSource> {
+async fn resolve(
+	subscriber: &moq_net::origin::Consumer,
+	references: &moq_net::origin::Consumer,
+	path: moq_net::Path,
+) -> Result<EgressSource> {
 	let deadline = kio::clock::now().saturating_add(CATALOG_TIMEOUT);
 	let mut following = subscriber.follow(path, None)?;
 	let broadcast = kio::clock::timeout_at(deadline, following.available())
@@ -247,7 +309,7 @@ async fn resolve(subscriber: &moq_net::origin::Consumer, path: moq_net::Path) ->
 		.ok_or(Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Unroutable)))?;
 	kio::clock::timeout_at(
 		deadline,
-		EgressSource::new(moq_mux::Source::new(subscriber.clone(), broadcast)),
+		EgressSource::new(moq_mux::Source::new(references.clone(), broadcast)),
 	)
 	.await
 	.map_err(|_| Error::CatalogTimeout)?
@@ -258,11 +320,10 @@ fn status_for(err: &Error) -> StatusCode {
 	match err {
 		Error::InvalidSdp(_) | Error::InvalidPath(_) => StatusCode::BAD_REQUEST,
 		Error::UnsupportedCodec(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
-		Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Unauthorized)) => StatusCode::UNAUTHORIZED,
-		Error::Moq(
-			moq_net::Error::Stream(moq_net::StreamError::NotFound)
-			| moq_net::Error::Stream(moq_net::StreamError::Unroutable),
-		) => StatusCode::NOT_FOUND,
+		// The router takes no credentials, so a path outside its scope is one it does not serve.
+		Error::Moq(moq_net::Error::Stream(
+			moq_net::StreamError::NotFound | moq_net::StreamError::Unroutable | moq_net::StreamError::Unauthorized,
+		)) => StatusCode::NOT_FOUND,
 		_ => StatusCode::INTERNAL_SERVER_ERROR,
 	}
 }
@@ -343,7 +404,8 @@ mod tests {
 
 		let (sub_origin, _connection, accept) = lazy_client(pub_origin).await;
 
-		let resolved = super::resolve(&sub_origin.consume(), moq_net::Path::from_static("cam"))
+		let subscriber = sub_origin.consume();
+		let resolved = super::resolve(&subscriber, &subscriber, moq_net::Path::from_static("cam"))
 			.await
 			.expect("the broadcast resolves");
 		assert!(!resolved.catalog_codecs().is_empty());
@@ -365,7 +427,7 @@ mod tests {
 		let server = crate::server::Server::bind("127.0.0.1:0".parse().unwrap(), Default::default())
 			.await
 			.unwrap();
-		let _router = super::router(server, sub_origin.consume());
+		let _router = super::router(server, super::Config::new(sub_origin.consume()));
 		let missing = kio::clock::timeout(TIMEOUT, sub_origin.consume().request("missing", None))
 			.await
 			.expect("sync timed out");

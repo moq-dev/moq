@@ -9,7 +9,7 @@ import { CAP } from "./audio/stretch.ts";
  * How far playback trails the live edge.
  *
  * `"auto"` (the default) holds the largest playout target the registered decoders measure from how
- * late their frames arrive (see doc/concept/audio-jitter.md), at most 10 s. A `Duration` fixes the
+ * late their frames arrive (see doc/concept/audio-jitter/SPEC.md), at most 10 s. A `Duration` fixes the
  * delay at exactly that value and disables adaptation.
  *
  * `"instant"` drops the buffer and the pacing together: nothing is held, and the wait before
@@ -54,7 +54,12 @@ export type Mode = "live" | "dvr";
  * seek and mode change renews `id`, so repeating a seek to the same time still starts over.
  * @internal
  */
-export type Origin = { start: Duration; id: number };
+export type Origin = {
+	start: Duration;
+	id: number;
+	/** Whether the seek is still choosing which broadcast answers it, so nothing reads from here yet. */
+	pending?: boolean;
+};
 
 /** Signals the sync reads. */
 export type SyncInput = {
@@ -112,7 +117,7 @@ export type SyncOutput = {
 	 * The earliest time we've received a frame, relative to its timestamp: arrival minus timestamp
 	 * in milliseconds, an offset that is negative when the timestamps run ahead of the local clock.
 	 * This will keep being updated as we catch up to the live playhead then will be relatively static,
-	 * moving later only after a lasting step in path delay (see doc/concept/audio-jitter.md).
+	 * moving later only after a lasting step in path delay (see doc/concept/audio-jitter/SPEC.md).
 	 * Each track holds its own part of it; see `Track.reset()`.
 	 *
 	 * @internal Read by the audio buffer.
@@ -490,12 +495,7 @@ export class Clock {
 		return wall() - reference - this.out.delay.peek().asMillis();
 	}
 
-	async wait(
-		part: Part | undefined,
-		timestamp: Duration,
-		signal?: AbortSignal,
-		publicWait = false,
-	): Promise<boolean> {
+	async wait(part: Part | undefined, timestamp: Duration, signal?: AbortSignal): Promise<boolean> {
 		const epoch = this.epoch.peek();
 		const own = part?.epoch.peek();
 
@@ -505,17 +505,12 @@ export class Clock {
 
 			// A reset clears the reference, so an unanchored frame predates the current timeline.
 			const reference = this.out.reference.peek();
-			if (publicWait && this.epoch.peek() !== epoch) return false;
 			// A range can drain before the first frame has anchored playback.
 			if (!part && (reference === undefined || !this.playing.peek())) {
 				await this.sleep(part, undefined, signal);
 				continue;
 			}
-			if (
-				reference === undefined ||
-				(part !== undefined && this.epoch.peek() !== epoch) ||
-				this.skipped(timestamp)
-			)
+			if (reference === undefined || (part && this.epoch.peek() !== epoch) || this.skipped(timestamp))
 				return false;
 			if (part?.epoch.peek() !== own) return false;
 
@@ -687,10 +682,9 @@ export class Sync {
 			mode = next;
 			// Live playback has no origin, so switching to DVR opens at the oldest retained media,
 			// unless a seek in the same turn chose where.
-			this.#clock.origin.update(({ start, id }) => ({
-				start: next === "live" ? Duration.ZERO : start,
-				id: id + 1,
-			}));
+			this.#clock.origin.update((origin) =>
+				next === "live" ? { start: Duration.ZERO, id: origin.id + 1 } : { ...origin, id: origin.id + 1 },
+			);
 		});
 		this.#signals.run(this.#runInstant.bind(this));
 		this.#signals.run(this.#runDelay.bind(this));
@@ -772,7 +766,7 @@ export class Sync {
 	}
 
 	// A fixed delay is taken literally and "auto" holds the deepest track's target, so every track
-	// plays from one clock. See doc/concept/audio-jitter.md for how a target is measured.
+	// plays from one clock. See doc/concept/audio-jitter/SPEC.md for how a target is measured.
 	#runDelay(effect: Effect): void {
 		const mode = effect.get(this.in.delay);
 		const dvr = effect.get(this.mode) === "dvr";
@@ -817,20 +811,28 @@ export class Sync {
 		return this.#clock.wait(undefined, timestamp, signal);
 	}
 
-	/** Wait until playout reaches `timestamp`, or return `false` when this timeline cannot present it. */
-	wait(timestamp: Duration, signal?: AbortSignal): Promise<boolean> {
-		return this.#clock.wait(undefined, timestamp, signal, true);
-	}
-
 	/**
 	 * Restart historical playback at `timestamp`, or at the next group when it falls between groups
 	 * or before the oldest retained one. Requires DVR mode.
 	 * A Broadcast follows the sought DVR origin when its `sync` input is wired to this instance.
 	 */
 	seek(timestamp: Duration): void {
+		this.#seek({ start: timestamp });
+	}
+
+	/**
+	 * Leave the current position without reading another yet, until a {@link seek} says where. The
+	 * picture holds meanwhile.
+	 * @internal
+	 */
+	hold(): void {
+		this.#seek({ start: this.#clock.origin.peek().start, pending: true });
+	}
+
+	#seek(origin: Omit<Origin, "id">): void {
 		if (this.mode.peek() !== "dvr") throw new Error("seeking requires DVR mode");
 		const clock = this.#clock;
-		clock.origin.update(({ id }) => ({ start: timestamp, id: id + 1 }));
+		clock.origin.update(({ id }) => ({ ...origin, id: id + 1 }));
 		// The newest frame received belongs to the timeline being left.
 		clock.out.timestamp.set(undefined);
 		clock.reset();

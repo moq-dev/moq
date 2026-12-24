@@ -32,6 +32,4 @@ and velocity milestone (`0.22.0`), so a port never blocks the backport it
 describes. Signal-only suite failures (Interop, `quic-interop`,
 `ietf-conformance`, Smoke, Cache, sizes, the OSS scanner, emulated legs, and
 weekly tiers) follow the flake and velocity rule in
-[quest/README.md](/quest/README.md) (`0.22.0` once migrated, with
-`0.22.x/test-flakes-6` holding open non-Interop flakes until
-[moq-dev/moq#11238](https://github.com/moq-dev/moq/pull/11238) merges).
+[quest/README.md](/quest/README.md) (`0.22.0`).

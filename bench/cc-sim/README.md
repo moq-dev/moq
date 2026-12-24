@@ -37,7 +37,7 @@ Headline metrics as of the commit that last refreshed the scorecard:
 - Capacity step from 4 to 1 Mbit/s: kuic KBR drains the queue in 1.81 s (p95 48 ms), where kuic BBR3, KBR without its RTT step-down, takes 7.09 s (p95 352 ms) and noq 1.3.5 BBR3 3.5 s (p95 306 ms).
 - App-limited live media at 2.5 and 4 Mbit/s: kuic KBR enters no ProbeRTT and keeps p99 frame delay at the baseline. With the skip off it enters 5.7-6, with a max frame delay of 339 and 181 ms against KBR's 187 and 139. noq 1.3.5 BBR3 enters 9-11, with a higher p99 and max frame delay.
 - The control beside a CUBIC upload: kuic KBR still enters ProbeRTT (4.3 entries over 60 s), so the skip holds only without a standing queue.
-- Simulcast step-down, alone: kuic KBR picks a rung the path carries 1.37 s after the drop to 500 kbit/s, where kuic BBR3 takes 14.2 s and noq 1.3.5 BBR3 16 s (quinn BBRv1 mostly never does). With native probing, KBR climbs back to the top rung 1.37 s after the path returns. kuic and noq BBR3 without probing stay on the low rung. quinn BBRv1 never recovers in the usual sense: in two of three seeds its estimate climbs back to the top rung while the path still carries only 500 kbit/s, and it misses the deadline on half its frames.
+- Simulcast step-down, alone: kuic KBR picks a rung the path carries 1.37 s after the drop to 500 kbit/s, where kuic BBR3 takes 14.5 s and noq 1.3.5 BBR3 16 s (quinn BBRv1 mostly never does). With native probing, KBR climbs back to the top rung 1.37 s after the path returns. kuic and noq BBR3 without probing stay on the low rung. quinn BBRv1 never recovers in the usual sense: in two of three seeds its estimate climbs back to the top rung while the path still carries only 500 kbit/s, and it misses the deadline on half its frames.
 
 ## Audit
 
@@ -203,10 +203,10 @@ A 2 Mbit/s 30 fps stream with a 50 KB keyframe every 2 s, one stream per group, 
 
 | Stack | Frame p50 (ms) | p99 | max | Late | ProbeRTT entries | Standing queue (ms) |
 |---|---|---|---|---|---|---|
-| kuic KBR | 1539 | 2673 | 3309 | 1789.0 (745.0 dropped) / 1801 | 4.3 | 514 |
-| kuic KBR, ProbeRTT skip off | 1539 | 2673 | 3309 | 1789.0 (745.0 dropped) / 1801 | 4.3 | 514 |
-| kuic KBR, aged estimate off | 1539 | 2673 | 3309 | 1789.0 (745.0 dropped) / 1801 | 4.3 | 514 |
-| kuic BBR3 | 1539 | 2673 | 3309 | 1789.0 (745.0 dropped) / 1801 | 4.3 | 514 |
+| kuic KBR | 1490 | 2688 | 3309 | 1789.0 (691.7 dropped) / 1801 | 4.7 | 499 |
+| kuic KBR, ProbeRTT skip off | 1490 | 2688 | 3309 | 1789.0 (691.7 dropped) / 1801 | 4.7 | 499 |
+| kuic KBR, aged estimate off | 1490 | 2688 | 3309 | 1789.0 (691.7 dropped) / 1801 | 4.7 | 499 |
+| kuic BBR3 | 1490 | 2688 | 3309 | 1789.0 (691.7 dropped) / 1801 | 4.7 | 499 |
 | kuic CUBIC | 1466 | 2532 | 2694 | 1785.0 (524.7 dropped) / 1801 | N/A | 534 |
 | noq 1.3.5 BBR3 | 1688 | 2650 | 3281 | 1790.0 (866.7 dropped) / 1801 | 9.3 | 504 |
 | noq 1.3.5 CUBIC | 1164 | 2375 | 2635 | 1784.7 (256.7 dropped) / 1801 | N/A | 539 |
@@ -225,7 +225,7 @@ A 30 fps sender holds the top rung through the first 5 s, then picks a rung of 2
 | kuic KBR + probe | estimate | 1.37 s | 1.37 s | 1.0% | 966 | 317.7 (64.0 dropped) / 1501 | N/A |
 | kuic KBR, ProbeRTT skip off | estimate | 1.53 s | stuck | 0.0% | 574 | 132.3 (66.0 dropped) / 1501 | N/A |
 | kuic KBR, aged estimate off | estimate | 1.37 s | stuck | 0.0% | 474 | 79.7 (61.0 dropped) / 1501 | N/A |
-| kuic BBR3 | estimate | 14.20 s | stuck | 0.0% | 2531 | 499.3 (409.0 dropped) / 1501 | N/A |
+| kuic BBR3 | estimate | 14.53 s | stuck | 0.0% | 2536 | 499.3 (409.3 dropped) / 1501 | N/A |
 | kuic CUBIC | cwnd/RTT | 1.53 s | 2.53 s | 0.0% | 2952 | 567.7 (159.0 dropped) / 1501 | N/A |
 | noq 1.3.5 BBR3 | estimate | 16.03 s | stuck | N/A | 2708 | 665.0 (447.3 dropped) / 1501 | N/A |
 | noq 1.3.5 CUBIC | cwnd/RTT | 1.53 s | 2.03 s | N/A | 2519 | 567.0 (179.7 dropped) / 1501 | N/A |
@@ -236,11 +236,11 @@ A 30 fps sender holds the top rung through the first 5 s, then picks a rung of 2
 
 | Stack | Rung from | Down | Up | Overhead | Frame p99 (ms) | Late | Competitor share |
 |---|---|---|---|---|---|---|---|
-| kuic KBR | estimate | 9.20 s | stuck | 0.0% | 3415 | 940.0 (598.7 dropped) / 1501 | 0.85 |
-| kuic KBR + probe | estimate | 9.20 s | stuck | 0.8% | 3415 | 940.3 (598.7 dropped) / 1501 | 0.85 |
-| kuic KBR, ProbeRTT skip off | estimate | 9.20 s | stuck | 0.0% | 3415 | 940.0 (598.7 dropped) / 1501 | 0.85 |
-| kuic KBR, aged estimate off | estimate | 9.20 s | stuck | 0.0% | 3415 | 940.0 (598.7 dropped) / 1501 | 0.85 |
-| kuic BBR3 | estimate | 6.87 s | stuck | 0.0% | 3295 | 968.0 (654.0 dropped) / 1501 | 0.86 |
+| kuic KBR | estimate | 9.20 s | stuck | 0.0% | 3415 | 945.0 (599.0 dropped) / 1501 | 0.85 |
+| kuic KBR + probe | estimate | 9.20 s | stuck | 0.6% | 3415 | 945.0 (599.0 dropped) / 1501 | 0.85 |
+| kuic KBR, ProbeRTT skip off | estimate | 9.20 s | stuck | 0.0% | 3415 | 945.0 (599.0 dropped) / 1501 | 0.85 |
+| kuic KBR, aged estimate off | estimate | 9.20 s | stuck | 0.0% | 3415 | 945.0 (599.0 dropped) / 1501 | 0.85 |
+| kuic BBR3 | estimate | 6.87 s | stuck | 0.0% | 3295 | 967.7 (654.7 dropped) / 1501 | 0.86 |
 | kuic CUBIC | cwnd/RTT | 1.37 s | stuck | 0.0% | 2993 | 1101.0 (301.3 dropped) / 1501 | 0.56 |
 | noq 1.3.5 BBR3 | estimate | 15.53 s (2/3 stuck) | 2.53 s (2/3 stuck) | N/A | 3457 | 1186.3 (801.3 dropped) / 1501 | 0.62 |
 | noq 1.3.5 CUBIC | cwnd/RTT | 1.03 s | 2.03 s (2/3 stuck) | N/A | 3071 | 1045.3 (248.3 dropped) / 1501 | 0.50 |

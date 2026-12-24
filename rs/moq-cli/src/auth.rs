@@ -528,7 +528,7 @@ struct MtlsRules {
 	#[usage(name = "mtls-subscribe", long = "mtls-subscribe", setting = "mtls.subscribe")]
 	subscribe: Vec<Prefix>,
 
-	/// The role verified certificates have on cluster links: peer or upstream.
+	/// The role verified certificates have on cluster links: peer or upstream. It covers every certificate and marks another relay, so give a device that is not one its own rule with `link = "none"`.
 	#[usage(
 		name = "mtls-link",
 		long = "mtls-link",
@@ -845,7 +845,10 @@ impl Serve {
 					// Log the bound address, so `--listen 127.0.0.1:0` reports the port the OS picked.
 					let addr = listener.local_addr().context("failed to read the bound address")?;
 					tracing::info!(%addr, "auth server listening");
-					server.serve(listener).await?;
+					let listener = listener.into_std().context("failed to serve the auth listener")?;
+					moq_relay::listener::Server::tcp(listener)
+						.serve(server.router())
+						.await?;
 				}
 				#[cfg(unix)]
 				Listen::Unix(path) => {
@@ -853,7 +856,10 @@ impl Serve {
 					let listener = tokio::net::UnixListener::bind(&path)
 						.with_context(|| format!("failed to bind {}", path.display()))?;
 					tracing::info!(path = %path.display(), "auth server listening");
-					server.serve_unix(listener).await?;
+					let listener = listener.into_std().context("failed to serve the auth listener")?;
+					moq_relay::listener::Server::unix(listener)
+						.serve(server.router())
+						.await?;
 				}
 				#[cfg(not(unix))]
 				Listen::Unix(path) => anyhow::bail!("unix sockets are not supported here: {}", path.display()),

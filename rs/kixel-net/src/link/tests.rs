@@ -1,0 +1,733 @@
+//! A link against a peer that writes whatever bytes it likes.
+
+use std::task::Poll;
+
+use super::*;
+use crate::{
+	Path,
+	route::{
+		Node, NodeName,
+		node::{Attr, Claim},
+		relay::{Hop, Offer},
+	},
+	transport::{
+		memory,
+		poll::{RecvStream as _, SendStream as _},
+	},
+	wire::{Encoder, Message, Route},
+};
+
+type Send = <memory::Session as Session>::SendStream;
+
+fn noop() -> kio::Waiter {
+	kio::Waiter::noop()
+}
+
+/// A server's link that ends the tests' peer, granting it everything unless said otherwise.
+struct Victim {
+	driver: Driver<memory::Session>,
+	link: Link<memory::Session>,
+	peer: memory::Session,
+	now: Instant,
+}
+
+/// A stream the peer opened, that starts with `typ`.
+fn open(peer: &memory::Session, typ: u64) -> Send {
+	let Poll::Ready(Ok(mut stream)) = peer.poll_open_uni(&noop(), Default::default()) else {
+		panic!("streams are free");
+	};
+	let mut out = Encoder::default();
+	out.varint(typ);
+	write(&mut stream, &out.into_inner());
+	stream
+}
+
+fn write(stream: &mut Send, bytes: &[u8]) {
+	assert!(matches!(stream.poll_write(&noop(), bytes), Poll::Ready(Ok(n)) if n == bytes.len()));
+}
+
+fn send(stream: &mut Send, msg: &impl Message) {
+	write(stream, &msg.to_vec().unwrap());
+}
+
+/// Open a stream of type `typ` for `msg` alone.
+fn once(peer: &memory::Session, typ: u64, msg: &impl Message) {
+	let mut stream = open(peer, typ);
+	send(&mut stream, msg);
+	stream.finish().unwrap();
+}
+
+fn path(path: &str) -> Path {
+	Path::new(path).unwrap()
+}
+
+fn node(id: u64) -> NodeId {
+	NodeId::new(id).unwrap()
+}
+
+fn claim(at: &str) -> Route {
+	Route::Start {
+		path: path(at),
+		identity: "i".parse().unwrap(),
+		claim: attrs(),
+	}
+}
+
+fn attrs() -> Claim {
+	Claim {
+		item: Attr { epoch: 0, above: 0 },
+		cost: 0,
+		priority: 0,
+		draining: false,
+		unavailable: false,
+		chain: Vec::new(),
+		marked: false,
+	}
+}
+
+fn offer(hops: &[u64]) -> Route {
+	let hop = |(at, id): (usize, &u64)| Hop {
+		node: NodeName::new(node(*id)),
+		session: at as u64,
+	};
+	Route::Offer(Offer {
+		path: hops.iter().enumerate().map(hop).collect(),
+		draining: false,
+		priority: 0,
+		cost: hops.len() as u64 - 1,
+		marked: false,
+	})
+}
+
+impl Victim {
+	fn new(setup: wire::Setup, edit: impl FnOnce(Config) -> Config) -> Self {
+		let (peer, session) = memory::pair(Default::default());
+		once(&peer, wire::stream::SETUP, &setup);
+		let now = Instant::now();
+		let router = Node::origin(node(1), true, kio::clock::Deadlines::new(now));
+		let config = Config::new()
+			.with_node(node(1))
+			.with_grant(Grant::all())
+			.with_service(Service::Moq, Attach::new(router));
+		let Poll::Ready(Ok(request)) = Accept::new(session).poll_request(&noop()) else {
+			panic!("the SETUP arrived");
+		};
+		let (link, driver) = request.ok(edit(config), now).unwrap();
+		Self {
+			driver,
+			link,
+			peer,
+			now,
+		}
+	}
+
+	/// A peer that never forwards, and a Route Stream of its.
+	fn edge(edit: impl FnOnce(Config) -> Config) -> (Self, Send) {
+		let mut victim = Self::new(
+			wire::Setup {
+				services: [Service::Moq].into(),
+				..Default::default()
+			},
+			edit,
+		);
+		let mut route = victim.auth_all().route(false);
+		victim.poll().unwrap();
+		send(&mut route, &Route::Ok);
+		victim.poll().unwrap();
+		(victim, route)
+	}
+
+	/// A relay that exchanges routes, and its Route Stream.
+	fn relay() -> (Self, Send) {
+		let mut victim = Self::new(
+			wire::Setup {
+				node: Some(node(2)),
+				services: [Service::Moq].into(),
+				..Default::default()
+			},
+			|config| config,
+		);
+		victim.auth_all();
+		let mut route = victim.route(true);
+		victim.poll().unwrap();
+		send(&mut route, &Route::Ok);
+		victim.poll().unwrap();
+		(victim, route)
+	}
+
+	/// Grant the link everything, on the Auth Stream it opened.
+	fn auth_all(&mut self) -> &mut Self {
+		self.poll().unwrap();
+		let Poll::Ready(Ok((mut auth, _))) = self.peer.poll_accept_bi(&noop()) else {
+			panic!("the link asks what its credential earns");
+		};
+		let all = Grant::all();
+		send(
+			&mut auth,
+			&wire::AuthReply::Ok {
+				publish: all.publish,
+				subscribe: all.subscribe,
+				dial: all.dial,
+				accept: all.accept,
+				expires: None,
+			},
+		);
+		// The stream stays open as long as the grant stands.
+		std::mem::forget(auth);
+		self
+	}
+
+	fn route(&self, routing: bool) -> Send {
+		let mut route = open(&self.peer, wire::stream::ROUTE);
+		let mut out = Encoder::default();
+		let service = Service::Moq;
+		wire::Header { service, routing }.encode(&mut out);
+		write(&mut route, &out.into_inner());
+		route
+	}
+
+	fn poll(&mut self) -> Result<(), Error> {
+		for _ in 0..8 {
+			self.driver.poll(self.now, &noop())?;
+		}
+		Ok(())
+	}
+
+	/// The link ends for the peer breaking the protocol, and tells both sides.
+	#[track_caller]
+	fn violated(mut self) -> String {
+		let err = self.poll().expect_err("the link carries on");
+		assert_eq!(err.code(), CloseCode::PROTOCOL_VIOLATION, "{err}");
+		assert!(matches!(
+			self.link.poll_closed(&noop()),
+			Poll::Ready(Error::Protocol(_))
+		));
+		assert!(matches!(self.peer.poll_closed(&noop()), Poll::Ready(_)));
+		err.to_string()
+	}
+}
+
+/// Each script breaks the rules of a Route Stream between ends that exchange claims alone.
+#[test]
+fn claims_out_of_line_close_the_link() {
+	let end = |id| Route::End { id, lost: false };
+	let request = |remove: Vec<u64>, add: &[&str]| Route::Request {
+		remove,
+		add: add.iter().map(|at| (path(at), false)).collect(),
+	};
+	let scripts: Vec<Vec<Route>> = vec![
+		vec![Route::Ok],
+		vec![end(0)],
+		vec![claim("a"), end(0), end(0)],
+		vec![Route::Update { id: 0, claim: attrs() }],
+		vec![claim("a"), claim("a")],
+		vec![Route::Synced { prefix: 1 }],
+		vec![Route::Synced { prefix: 0 }, Route::Synced { prefix: 0 }],
+		vec![request(vec![0], &[])],
+		vec![request(vec![], &["a", "a/b"])],
+		vec![request(vec![], &["a", "a"])],
+		vec![request(vec![], &["a"]), request(vec![0, 0], &[])],
+		// None of these belong between them.
+		vec![Route::Floor { route: 0, revision: 1 }],
+		vec![offer(&[2])],
+		vec![Route::OfferEnd { id: 0 }],
+	];
+	for script in scripts {
+		let (mut victim, mut route) = Victim::edge(|config| config);
+		assert!(victim.poll().is_ok());
+		script.iter().for_each(|msg| send(&mut route, msg));
+		victim.violated();
+	}
+}
+
+#[test]
+fn a_claim_outside_what_was_asked_closes_the_link() {
+	let (victim, mut route) = Victim::edge(|mut config| {
+		let attach = config.services.remove(&Service::Moq).unwrap();
+		config.with_service(Service::Moq, attach.with_watch([path("in")]))
+	});
+	send(&mut route, &claim("in/a"));
+	send(&mut route, &claim("out/a"));
+	assert!(victim.violated().contains("outside"));
+}
+
+/// Each script breaks the rules between ends that exchange routes.
+#[test]
+fn routes_out_of_line_close_the_link() {
+	let floor = |route, revision| Route::Floor { route, revision };
+	let scripts: Vec<Vec<Route>> = vec![
+		// A route that names someone else as its last hop, or this very node.
+		vec![offer(&[3])],
+		vec![offer(&[2]), floor(1, 1)],
+		vec![offer(&[2]), claim("a"), offer(&[2])],
+		vec![offer(&[2]), claim("a"), claim("a"), floor(0, 1)],
+		vec![
+			offer(&[2]),
+			claim("a"),
+			floor(0, 1),
+			offer(&[4, 2]),
+			Route::End { id: 0, lost: false },
+			floor(1, 1),
+		],
+		vec![Route::OfferEnd { id: 0 }],
+	];
+	for script in scripts {
+		let (mut victim, mut route) = Victim::relay();
+		assert!(victim.poll().is_ok());
+		script.iter().for_each(|msg| send(&mut route, msg));
+		victim.violated();
+	}
+	// In line, all of it stands.
+	let (mut victim, mut route) = Victim::relay();
+	for msg in [
+		offer(&[2]),
+		claim("a"),
+		floor(0, 1),
+		Route::End { id: 0, lost: true },
+		floor(0, 2),
+	] {
+		send(&mut route, &msg);
+	}
+	victim.poll().unwrap();
+}
+
+/// A link opens each control stream once, the right way round, and never loses one.
+#[test]
+fn control_streams_out_of_line_close_the_link() {
+	type Break = (&'static str, fn(&mut Victim));
+	let breaks: [Break; 7] = [
+		("a second SETUP", |Victim { peer, .. }| {
+			once(peer, wire::stream::SETUP, &wire::Setup::default())
+		}),
+		("AUTH one way", |Victim { peer, .. }| {
+			std::mem::forget(open(peer, wire::stream::AUTH))
+		}),
+		("two GOAWAYs", |Victim { peer, .. }| {
+			for _ in 0..2 {
+				std::mem::forget(open(peer, wire::stream::GOAWAY));
+			}
+		}),
+		("a client's redirect", |Victim { peer, .. }| {
+			let goaway = wire::Goaway {
+				uri: "https://x/".to_owned(),
+				timeout: None,
+			};
+			once(peer, wire::stream::GOAWAY, &goaway);
+		}),
+		("two Route Streams", |Victim { peer, .. }| {
+			for _ in 0..2 {
+				let mut route = open(peer, wire::stream::ROUTE);
+				write(&mut route, &[0x20, 0]);
+				std::mem::forget(route);
+			}
+		}),
+		("a Route Stream reset", |victim| {
+			let mut route = victim.route(false);
+			victim.poll().unwrap();
+			route.reset(7);
+		}),
+		("a header of nonsense", |Victim { peer, .. }| {
+			let mut route = open(peer, wire::stream::ROUTE);
+			write(&mut route, &[0x20, 7]);
+			std::mem::forget(route);
+		}),
+	];
+	for (what, act) in breaks {
+		let mut victim = Victim::new(
+			wire::Setup {
+				services: [Service::Moq].into(),
+				..Default::default()
+			},
+			|config| config,
+		);
+		victim.auth_all();
+		victim.poll().unwrap();
+		eprintln!("{what}");
+		act(&mut victim);
+		victim.violated();
+	}
+}
+
+/// A Route Stream for a service nobody here knows, or runs, is refused alone.
+#[test]
+fn an_unknown_service_resets_only_its_route_stream() {
+	let mut victim = Victim::new(wire::Setup::default(), |config| config);
+	victim.auth_all();
+	for service in [0x12, 0x10] {
+		let mut route = open(&victim.peer, wire::stream::ROUTE);
+		write(&mut route, &[service, 0]);
+		victim.poll().unwrap();
+		let Poll::Ready(Err(err)) = route.poll_closed(&noop()) else {
+			panic!("the stream is refused");
+		};
+		assert_eq!(
+			crate::transport::Error::stream_error(&err),
+			Some(ResetCode::NOT_SUPPORTED.0)
+		);
+	}
+}
+
+/// Only a client names a path, and only where no request URI does.
+#[test]
+fn a_path_out_of_place_is_a_violation() {
+	let setup = wire::Setup {
+		path: Some("/room".to_owned()),
+		..Default::default()
+	};
+	assert!(driver::check_setup(&setup, true, Address::Setup).is_ok());
+	assert!(driver::check_setup(&setup, true, Address::Uri).is_err());
+	assert!(driver::check_setup(&setup, false, Address::Setup).is_err());
+}
+
+/// A Route Stream reset before its header arrived names no service, so it breaks no rule: the
+/// peer's SETUP crossed one saying this end lacks the service.
+#[test]
+fn a_route_stream_reset_before_its_header_is_nothing() {
+	let mut victim = Victim::new(wire::Setup::default(), |config| config);
+	victim.auth_all();
+	let mut route = open(&victim.peer, wire::stream::ROUTE);
+	victim.poll().unwrap();
+	route.reset(ResetCode::NOT_SUPPORTED.0);
+	victim.poll().unwrap();
+}
+
+/// A peer slow to say it exchanges routes gets none of them once its grant narrowed.
+#[test]
+fn a_grant_narrowed_before_the_peer_offers_routes_closes() {
+	let setup = wire::Setup {
+		node: Some(node(2)),
+		services: [Service::Moq].into(),
+		..Default::default()
+	};
+	let mut victim = Victim::new(setup, |config| config);
+	victim.auth_all();
+	victim.poll().unwrap();
+	victim.link.grant(Grant::default());
+	victim.poll().unwrap();
+	let _route = victim.route(true);
+	assert!(matches!(victim.poll(), Err(Error::Unauthorized)));
+}
+
+#[test]
+fn a_peer_past_its_limits_loses_the_link() {
+	let limits = |claims, claim_bytes| {
+		move |config: Config| {
+			config.with_limits(Limits {
+				claims,
+				claim_bytes,
+				..Limits::default()
+			})
+		}
+	};
+	for limits in [limits(3, 1 << 20), limits(1000, 8)] {
+		let (mut victim, mut route) = Victim::edge(limits);
+		// Ended claims give their room back.
+		for id in 0..10 {
+			send(&mut route, &claim("aa"));
+			send(&mut route, &Route::End { id, lost: false });
+		}
+		victim.poll().unwrap();
+		for at in 0..4 {
+			send(&mut route, &claim(&format!("a{at}")));
+		}
+		assert!(matches!(victim.poll(), Err(Error::TooMany(_))));
+	}
+}
+
+/// A claim this end tells above several of the peer's prefixes counts once for each against the
+/// peer's limit, until the prefix or the claim goes.
+#[test]
+fn claims_told_above_prefixes_count_against_the_peer() {
+	let router = Node::origin(node(1), true, kio::clock::Deadlines::new(Instant::now()));
+	let own = |change| router.own(Default::default(), (path("a"), "i".parse().unwrap()), change);
+	own(crate::route::node::Change::Live(attrs()));
+	let (mut victim, mut route) = Victim::edge(|config| {
+		(config.with_service(Service::Moq, Attach::new(router.clone()))).with_limits(Limits {
+			claims: 4,
+			..Limits::default()
+		})
+	});
+	let mut request = |victim: &mut Victim, remove: Vec<u64>, add: std::ops::Range<usize>| {
+		let add = add.map(|i| (path(&format!("a/{i}")), false)).collect();
+		send(&mut route, &Route::Request { remove, add });
+		victim.poll()
+	};
+	request(&mut victim, vec![], 0..4).unwrap();
+	request(&mut victim, vec![0, 1], 4..6).unwrap();
+	own(crate::route::node::Change::Ended);
+	request(&mut victim, vec![], 6..10).unwrap();
+	own(crate::route::node::Change::Live(attrs()));
+	assert!(matches!(victim.poll(), Err(Error::TooMany(_))));
+}
+
+/// A claim outside the grant is no violation, since it may have crossed the grant's change: it
+/// waits for one that covers it.
+#[test]
+fn an_uncovered_claim_waits() {
+	let grant = |at: &str| Grant::default().with_publish(crate::Prefixes::from(at.parse::<crate::Prefix>().unwrap()));
+	let (mut victim, mut route) = Victim::edge(|config| config.with_grant(grant("in")));
+	send(&mut route, &claim("out/a"));
+	victim.poll().unwrap();
+	let service = victim.link.service(Service::Moq).unwrap();
+	assert!(service.poll_serve(&noop()).is_pending());
+	victim.link.grant(grant("out"));
+	victim.poll().unwrap();
+	assert!(service.poll_serve(&noop()).is_ready());
+}
+
+/// A grant that lands just after the driver looked for one to send is sent by the same poll, since
+/// nothing else would wake it to.
+#[test]
+fn a_grant_racing_the_auth_streams_is_told() {
+	/// Decides the connection's grant from inside the driver's poll, as another thread might.
+	struct Racer(Link<memory::Session>);
+
+	impl std::task::Wake for Racer {
+		fn wake(self: std::sync::Arc<Self>) {
+			self.0.grant(Grant::all());
+		}
+	}
+
+	let mut victim = Victim::new(wire::Setup::default(), |mut config| {
+		config.grant = None;
+		config
+	});
+	let auth = |credential| {
+		let Poll::Ready(Ok((mut send, recv))) = victim.peer.poll_open_bi(&noop(), Default::default()) else {
+			panic!("streams are free");
+		};
+		let mut out = Encoder::default();
+		out.varint(wire::stream::AUTH);
+		write(&mut send, &out.into_inner());
+		self::send(&mut send, &wire::Auth { credential });
+		(send, recv)
+	};
+	// Asked about first, so the driver is past it when the second one's arrival wakes the racer.
+	let (_send, mut asked) = auth(None);
+	victim.driver.poll(victim.now, &noop()).unwrap();
+	assert!(asked.poll_read_chunk(&noop(), usize::MAX).is_pending());
+
+	let racer = kio::Waiter::new(std::sync::Arc::new(Racer(victim.link.clone())).into());
+	assert!(victim.link.poll_auth(&racer).is_pending());
+	let _other = auth(Some(b"other".to_vec().into()));
+	victim.driver.poll(victim.now, &noop()).unwrap();
+	assert_eq!(victim.link.issued(), Grant::all());
+	assert!(asked.poll_read_chunk(&noop(), usize::MAX).is_ready());
+}
+
+/// However many grants the peer sends at once, the rest of the link gets its turn between them.
+#[test]
+fn a_long_auth_stream_yields() {
+	let mut victim = Victim::new(wire::Setup::default(), |config| config);
+	victim.poll().unwrap();
+	let Poll::Ready(Ok((mut auth, _))) = victim.peer.poll_accept_bi(&noop()) else {
+		panic!("the link asks what its credential earns");
+	};
+	let grant =
+		|at: usize| Grant::default().with_dial(crate::Prefixes::from(at.to_string().parse::<crate::Prefix>().unwrap()));
+	const GRANTS: usize = 10_000;
+	for at in 0..GRANTS {
+		let Grant {
+			publish,
+			subscribe,
+			dial,
+			accept,
+			..
+		} = grant(at);
+		let expires = None;
+		send(
+			&mut auth,
+			&wire::AuthReply::Ok {
+				publish,
+				subscribe,
+				dial,
+				accept,
+				expires,
+			},
+		);
+	}
+	victim.driver.poll(victim.now, &noop()).unwrap();
+	assert_ne!(victim.link.granted(), grant(GRANTS - 1));
+	for _ in 0..GRANTS {
+		victim.driver.poll(victim.now, &noop()).unwrap();
+	}
+	assert_eq!(victim.link.granted(), grant(GRANTS - 1));
+}
+
+/// A claim made once the peer's grant lapsed is never told, even when the driver finds both at
+/// once.
+#[test]
+fn a_lapsed_grant_tells_nothing_more() {
+	use crate::clock::{Deadlines, EPOCH};
+
+	let clock = Deadlines::with_wall(Instant::now(), EPOCH);
+	let _entered = clock.enter();
+	let minute = Duration::from_secs(60);
+	let grant = Grant::all().with_expires(EPOCH + minute);
+	let (mut victim, mut route) = Victim::edge(|config| config.with_grant(grant));
+	let (remove, add) = (Vec::new(), vec![(path(""), false)]);
+	send(&mut route, &Route::Request { remove, add });
+	let node = victim.link.service(Service::Moq).unwrap().node().clone();
+	let own = |at: &str| {
+		let broadcast = (path(at), "i".parse().unwrap());
+		node.own(Default::default(), broadcast, crate::route::node::Change::Live(attrs()));
+	};
+	own("early");
+	victim.poll().unwrap();
+
+	victim.now = victim.now.saturating_add(2 * minute);
+	clock.advance(victim.now);
+	own("late");
+	victim.poll().unwrap();
+
+	let mut told = Vec::new();
+	while let Poll::Ready(Ok(mut stream)) = victim.peer.poll_accept_uni(&noop()) {
+		while let Poll::Ready(Ok(Some(chunk))) = stream.poll_read_chunk(&noop(), usize::MAX) {
+			told.extend_from_slice(&chunk);
+		}
+	}
+	let told = |at: &str| told.windows(at.len()).any(|bytes| bytes == at.as_bytes());
+	assert!(told("early") && !told("late"));
+}
+
+/// The peer finishing its Route Stream takes its claims with it and leaves the link up.
+#[test]
+fn a_finished_route_stream_ends_the_service() {
+	let (mut victim, mut route) = Victim::edge(|config| config);
+	send(&mut route, &claim("a"));
+	victim.poll().unwrap();
+	let service = victim.link.service(Service::Moq).unwrap();
+	assert!(service.poll_serve(&noop()).is_ready());
+	route.finish().unwrap();
+	victim.poll().unwrap();
+	assert!(matches!(
+		service.poll_serve(&noop()),
+		Poll::Ready(Err(Error::NotSupported))
+	));
+}
+
+/// What the peer opened for a service goes with it, accepted or not.
+#[test]
+fn an_ended_service_refuses_what_nobody_accepted() {
+	let (mut victim, mut route) = Victim::edge(|config| config);
+	let typ = Service::Moq.id();
+	let uni = open(&victim.peer, typ);
+	let Poll::Ready(Ok((mut bi, mut answer))) = victim.peer.poll_open_bi(&noop(), Default::default()) else {
+		panic!("streams are free");
+	};
+	let mut out = Encoder::default();
+	out.varint(typ);
+	let typ = out.into_inner();
+	write(&mut bi, &typ);
+	victim.peer.send_datagram(typ.into(), Default::default()).unwrap();
+	victim.poll().unwrap();
+	route.finish().unwrap();
+	victim.poll().unwrap();
+
+	let code = |err| crate::transport::Error::stream_error(&err);
+	for stream in [&uni, &bi] {
+		let Poll::Ready(Err(err)) = stream.poll_closed(&noop()) else {
+			panic!("the stream is refused");
+		};
+		assert_eq!(code(err), Some(ResetCode::NOT_SUPPORTED.0));
+	}
+	let Poll::Ready(Err(err)) = answer.poll_read_chunk(&noop(), usize::MAX) else {
+		panic!("the answer is refused");
+	};
+	assert_eq!(code(err), Some(ResetCode::NOT_SUPPORTED.0));
+	let service = victim.link.service(Service::Moq).unwrap();
+	assert!(matches!(
+		service.poll_accept_uni(&noop()),
+		Poll::Ready(Err(Error::NotSupported))
+	));
+	assert!(matches!(
+		service.poll_accept_bi(&noop()),
+		Poll::Ready(Err(Error::NotSupported))
+	));
+	assert!(matches!(
+		service.poll_recv_datagram(&noop()),
+		Poll::Ready(Err(Error::NotSupported))
+	));
+}
+
+/// However much the peer sent, a plane reads only so much of it before the rest of the link
+/// gets a turn.
+#[test]
+fn a_long_route_stream_yields() {
+	let (mut victim, mut route) = Victim::edge(|config| config);
+	let service = victim.link.service(Service::Moq).unwrap();
+	send(&mut route, &claim("first"));
+	for cost in 0..10_000 {
+		let claim = Claim { cost, ..attrs() };
+		send(&mut route, &Route::Update { id: 0, claim });
+	}
+	send(&mut route, &claim("last"));
+	let mut heard = || {
+		victim.driver.poll(victim.now, &noop()).unwrap();
+		let outputs = std::iter::from_fn(|| match service.poll_serve(&noop()) {
+			Poll::Ready(output) => Some(format!("{:?}", output.unwrap())),
+			Poll::Pending => None,
+		});
+		outputs.collect::<String>()
+	};
+	let once = heard();
+	assert!(once.contains("first") && !once.contains("last"));
+	assert!((0..100).any(|_| heard().contains("last")));
+}
+
+/// Two threads editing one watch never ask for more between them than the peer allows.
+#[test]
+fn racing_watches_stay_within_the_cap() {
+	for _ in 0..50 {
+		let (mut victim, _route) = Victim::edge(|mut config| {
+			let attach = config.services.remove(&Service::Moq).unwrap();
+			config.with_service(Service::Moq, attach.with_watch([path("x")]))
+		});
+		let service = victim.link.service(Service::Moq).unwrap();
+		let barrier = std::sync::Barrier::new(2);
+		let watch = |name: &str| {
+			let add = (0..600).map(|at| path(&format!("{name}{at}"))).collect();
+			let edit = crate::route::relay::Edit {
+				remove: Vec::new(),
+				add,
+			};
+			barrier.wait();
+			service.watch(edit).is_ok()
+		};
+		let watched = std::thread::scope(|scope| {
+			let other = scope.spawn(|| watch("a"));
+			[watch("b"), other.join().unwrap()]
+		});
+		assert_eq!(watched.iter().filter(|ok| **ok).count(), 1);
+		victim.poll().unwrap();
+	}
+}
+
+/// PROBE reports what the transport measures as it moves, and asks for what the peer wants.
+#[test]
+fn a_probe_waits_less_for_a_larger_change() {
+	let second = Duration::from_secs(1);
+	assert_eq!(probe::wait(None, None), probe::wait(Some(5), Some(5)));
+	assert_eq!(probe::wait(None, Some(5)), Duration::ZERO);
+	assert_eq!(probe::wait(Some(100), Some(50)), Duration::ZERO);
+	assert_eq!(probe::wait(Some(0), Some(50)), Duration::ZERO);
+	assert_eq!(probe::wait(Some(1000), Some(900)), 6 * second);
+	assert_eq!(probe::wait(Some(1000), Some(1100)), 6 * second);
+}
+
+/// A credential never shows in a log.
+#[test]
+fn debug_hides_credentials() {
+	let config = Config::new()
+		.with_credential(Credential::new("secret").unwrap())
+		.with_path("/room?jwt=secret");
+	let text = format!("{config:?} {:?}", config.setup(&memory::pair(Default::default()).0));
+	assert!(!text.contains("secret") && text.contains('6'));
+	assert!(Credential::new("").is_err());
+	assert!(Credential::new(vec![0; Credential::MAX_LEN + 1]).is_err());
+	// The largest of everything still makes one SETUP.
+	let config = Config::new()
+		.with_credential(Credential::new(vec![0; Credential::MAX_LEN]).unwrap())
+		.with_path(format!("/{}", "a".repeat(MAX_PATH - 1)));
+	config.setup(&memory::pair(Default::default()).0).to_vec().unwrap();
+}

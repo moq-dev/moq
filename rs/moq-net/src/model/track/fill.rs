@@ -13,10 +13,7 @@
 use std::{
 	collections::{BTreeMap, BTreeSet, HashMap, VecDeque, btree_map},
 	ops,
-	sync::{
-		Arc,
-		atomic::{AtomicBool, Ordering},
-	},
+	sync::Arc,
 	task::Poll,
 	time::Duration,
 };
@@ -24,7 +21,11 @@ use std::{
 use rangemap::{RangeMap, RangeSet};
 
 use super::{Info, Order, Position, TrackState, demand};
-use crate::{Error, Result, StreamError, group, model::broadcast, util::SendCell};
+use crate::{
+	Error, Result, StreamError, group,
+	model::{broadcast, cache},
+	util::SendCell,
+};
 
 /// How many frames past a pending flight's start a reader may still share it, skipping what
 /// it already read rather than asking upstream again: joiners a few frames apart, such as
@@ -38,9 +39,8 @@ pub(in crate::model) struct FillState {
 	handlers: usize,
 	// How many of `handlers` serve a fill from any frame; see `Requests::partial_groups`.
 	partial: usize,
-	// Whether a handler serves part of a live group, so the cache may shed what its readers
-	// took and refly it on demand; shared with the track's cache account.
-	refly: Arc<AtomicBool>,
+	// What the handlers bring back once shed, shared with the track's cache account.
+	refill: Arc<cache::Refill>,
 	// Bumped as a renewal retires the outgoing producer's handles, so one of them never takes a
 	// fill meant for the replacement's.
 	generation: u64,
@@ -242,6 +242,11 @@ pub(crate) struct Outcome {
 	// reader finding the eviction gives it up, and a lite-07 recovery is not asked again.
 	// Kept until no join reads it, so neither a grace nor a debt forgets it.
 	unfit: RangeSet<u64>,
+	// What it asked for, answered or still landing, whose source gave the copy up, as a peer
+	// resetting the group's stream does. The source may do so every time, so a reader finding
+	// it gone asks for it again once at most, and a recovery that landed it is not asked again.
+	// Kept as `unfit` is, even once a later copy answers it: that copy may already be gone.
+	cut: RangeSet<u64>,
 }
 
 impl Outcome {
@@ -257,6 +262,14 @@ impl Outcome {
 	/// The keys of `groups` it answered that a debt evicted with no room to hold them again.
 	pub(super) fn unfit(&self, groups: &ops::Range<u64>) -> RangeSet<u64> {
 		self.unfit
+			.overlapping(groups)
+			.map(|run| run.start.max(groups.start)..run.end.min(groups.end))
+			.collect()
+	}
+
+	/// The keys of `groups` it asked for whose source gave their copy up.
+	pub(super) fn cut(&self, groups: &ops::Range<u64>) -> RangeSet<u64> {
+		self.cut
 			.overlapping(groups)
 			.map(|run| run.start.max(groups.start)..run.end.min(groups.end))
 			.collect()
@@ -544,7 +557,7 @@ impl FillState {
 	/// Count a handler in, returning the generation it serves.
 	pub(super) fn add_handler(&mut self) -> u64 {
 		self.handlers += 1;
-		self.sync_refly();
+		self.sync_refill();
 		self.generation
 	}
 
@@ -554,7 +567,7 @@ impl FillState {
 		if generation == self.generation {
 			self.handlers += 1;
 			self.partial += usize::from(partial);
-			self.sync_refly();
+			self.sync_refill();
 		}
 	}
 
@@ -563,7 +576,7 @@ impl FillState {
 	pub(super) fn partial_handler(&mut self, generation: u64) {
 		if generation == self.generation {
 			self.partial += 1;
-			self.sync_refly();
+			self.sync_refill();
 		}
 	}
 
@@ -573,14 +586,14 @@ impl FillState {
 		self.has_handlers() && self.partial > 0
 	}
 
-	/// Keep [`Self::reflyable`] in `flag`, which the track's cache account reads.
-	pub(super) fn share_refly(&mut self, flag: Arc<AtomicBool>) {
-		self.refly = flag;
-		self.sync_refly();
+	/// Keep what the handlers serve in `refill`, which the track's cache account reads.
+	pub(super) fn share_refill(&mut self, refill: Arc<cache::Refill>) {
+		self.refill = refill;
+		self.sync_refill();
 	}
 
-	fn sync_refly(&self) {
-		self.refly.store(self.reflyable(), Ordering::Relaxed);
+	fn sync_refill(&self) {
+		self.refill.set(self.has_handlers(), self.reflyable());
 	}
 
 	/// The generation of the handlers serving this track now.
@@ -597,7 +610,7 @@ impl FillState {
 		self.generation += 1;
 		self.handlers = 1;
 		self.partial = 0;
-		self.sync_refly();
+		self.sync_refill();
 		self.generation
 	}
 
@@ -613,7 +626,7 @@ impl FillState {
 		}
 		self.handlers -= 1;
 		self.partial -= usize::from(partial);
-		self.sync_refly();
+		self.sync_refill();
 		if self.handlers > 0 {
 			return None;
 		}
@@ -640,7 +653,7 @@ impl FillState {
 			return;
 		}
 		self.serving = Serving::Released;
-		self.sync_refly();
+		self.sync_refill();
 		for id in std::mem::take(&mut self.queue) {
 			self.end(id);
 		}
@@ -670,7 +683,7 @@ impl FillState {
 		let Serving::History(listing) = std::mem::replace(&mut self.serving, Serving::Released) else {
 			unreachable!("serving history");
 		};
-		self.sync_refly();
+		self.sync_refill();
 		for id in std::mem::take(&mut self.queue) {
 			self.end(id);
 		}
@@ -1158,7 +1171,10 @@ impl FillState {
 		let answered = {
 			let outcome = pending.result.read();
 			unwanted.iter().any(|run| {
-				outcome.refused.overlaps(run) || outcome.accepted.overlaps(run) || outcome.unfit.overlaps(run)
+				[&outcome.accepted, &outcome.unfit, &outcome.cut]
+					.into_iter()
+					.any(|answered| answered.overlaps(run))
+					|| outcome.refused.overlaps(run)
 			})
 		};
 		if answered && let Ok(mut outcome) = pending.result.write() {
@@ -1166,6 +1182,7 @@ impl FillState {
 				outcome.refused.remove(run.clone());
 				outcome.accepted.remove(run.clone());
 				outcome.unfit.remove(run.clone());
+				outcome.cut.remove(run.clone());
 			}
 		}
 		for run in unwanted {
@@ -1184,6 +1201,21 @@ impl FillState {
 			&& let Ok(mut outcome) = pending.result.write()
 		{
 			outcome.unfit.insert(key..key + 1);
+		}
+	}
+
+	/// The source of `key` gave its copy up, so each taken fill a join still reads it from keeps
+	/// that: see `Outcome::cut`. Bounded as [`Self::unfit`] is. A scan, as [`Self::owing`] makes:
+	/// a fill that answered `key` is indexed nowhere, and one no reader fronts holds nothing.
+	pub(super) fn cut(&self, key: u64) {
+		for pending in self.pending.values() {
+			if !pending.queued
+				&& !pending.flight
+				&& pending.wants.contains_key(&key)
+				&& let Ok(mut outcome) = pending.result.write()
+			{
+				outcome.cut.insert(key..key + 1);
+			}
 		}
 	}
 
@@ -1731,11 +1763,14 @@ impl FillGroups {
 		}
 	}
 
-	/// What this fill held that a debt evicted with no room to hold it again, answered or
-	/// still landing: asking for it again would see it evicted the same way.
+	/// What this fill held, answered or still landing, that asking for again may lose the same
+	/// way every time: a debt evicted it with no room to hold it again, or its source gave it up.
 	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn unfit(&self) -> RangeSet<u64> {
-		self.inner.result.read().unfit.clone()
+		let outcome = self.inner.result.read();
+		let mut unfit = outcome.unfit.clone();
+		unfit.extend(outcome.cut.iter().cloned());
+		unfit
 	}
 
 	/// Whether a group this fill answered has yet to reach a reader, so it asks for nothing

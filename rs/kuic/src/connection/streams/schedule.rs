@@ -489,7 +489,15 @@ impl<K: Copy, D> Schedule<K, D> {
 	}
 
 	/// Requeue every datagram [`Self::defer_datagram`] took out of line.
+	#[inline]
 	pub(super) fn restore(&mut self) {
+		if !self.deferred.is_empty() {
+			self.requeue_deferred();
+		}
+	}
+
+	#[cold]
+	fn requeue_deferred(&mut self) {
 		for (group, key, item) in std::mem::take(&mut self.deferred) {
 			self.queue(group).items.insert(key, item);
 			self.activate(group);

@@ -730,3 +730,44 @@ async fn lookups_and_metadata_subscriptions_list_nothing() {
 		.unwrap();
 	assert_eq!(egress(&session, "data").map(|egress| egress.0), Some(1));
 }
+
+/// Checking a dialed session's grant reads what it publishes, which is not a second
+/// announcement. The origins are plain ones: a cluster link never checks.
+#[kio::test]
+async fn a_dialing_publisher_counts_each_announcement_once() {
+	for &version in VERSIONS {
+		let publisher = produce_origin(1).with_link(moq_net::origin::Link::Local);
+		let downstream = produce_origin(2).with_link(moq_net::origin::Link::Local);
+		let registry = stats::Registry::new(Default::default());
+		let mut options = MockConnectOptions::new(version.parse::<Version>().unwrap());
+		options.client_publish = Some(publisher.consume());
+		options.server_subscribe = Some(downstream.clone());
+		options.client_stats = registry
+			.tier(stats::Tier::default())
+			.session(stats::SessionInfo::new(moq_net::Path::from_static("")));
+		let _pair = connect_mock(options).await;
+		let _discovery = downstream.consume().routes();
+
+		let announces = || {
+			registry
+				.snapshot()
+				.traffic()
+				.into_iter()
+				.filter(|(_, role, _)| *role == stats::Role::Publisher)
+				.fold((0, 0), |(started, ended), (_, _, traffic)| {
+					(started + traffic.announces_started, ended + traffic.announces_ended)
+				})
+		};
+
+		let broadcast = publisher
+			.route("room", moq_net::origin::RouteOptions::default())
+			.unwrap();
+		broadcast.announce().unwrap();
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		assert_eq!(announces(), (1, 0), "{version}");
+
+		drop(broadcast);
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		assert_eq!(announces(), (1, 1), "{version}");
+	}
+}

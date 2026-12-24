@@ -160,17 +160,22 @@ describe("RecvStream", () => {
 describe("replenishWindow", () => {
 	const W = 1000n;
 
-	test("no update while more than half the window remains", () => {
-		// Fresh window: max=W, consumed=0 → W remaining → no update.
+	test("no update while less than an eighth of the window is consumed", () => {
 		expect(replenishWindow(0n, W, W)).toBeNull();
-		// 400 consumed → 600 remaining (> 500) → no update.
-		expect(replenishWindow(400n, W, W)).toBeNull();
+		expect(replenishWindow(124n, W, W)).toBeNull();
 	});
 
-	test("replenishes relative to consumed once half is reached", () => {
-		// 500 consumed → 500 remaining (≤ half) → new max = consumed + window.
-		expect(replenishWindow(500n, W, W)).toBe(1500n);
+	test("replenishes relative to consumed once an eighth is reached", () => {
+		expect(replenishWindow(125n, W, W)).toBe(1125n);
 		expect(replenishWindow(900n, W, W)).toBe(1900n);
+		// Measured from the limit already advertised, not from zero.
+		expect(replenishWindow(249n, 1125n, W)).toBeNull();
+		expect(replenishWindow(250n, 1125n, W)).toBe(1250n);
+	});
+
+	test("a window under eight bytes replenishes by the byte, never repeating a limit", () => {
+		expect(replenishWindow(0n, 4n, 4n)).toBeNull();
+		expect(replenishWindow(1n, 4n, 4n)).toBe(5n);
 	});
 
 	test("bounds the peer to one window beyond consumed", () => {

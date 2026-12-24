@@ -17,7 +17,7 @@ features = ["async"]
 
 [features]
 default = ["unsafe"]
-# Lock-free log reads and zero-copy reads of in-progress frames.
+# Zero-copy reads of in-progress frames, and kio's and kixel-net's own unsafe storage.
 unsafe = ["kio/unsafe", "kixel-net/unsafe"]
 # The Lite/IETF sessions, runtime-backed helpers, and the generated async wrappers for the
 # poll methods. Off by default: enable it where you connect, accept, or `.await`. The poll
@@ -33,9 +33,17 @@ _fuzz = ["async", "kio/sim", "kixel-net/_fuzz"]
 # Object-store cache deadlines private to moq-archive.
 _archive = []
 
+# The `loopback` module, the one definition of a loopback URL that moq-auth, moq-relay, and
+# moq-tokio share. Private to them. Off by default and left out of docs.rs.
+_loopback = []
+
 # `Client::with_ietf` and `Server::with_ietf`, which offer the lite-07 `ietf` extension:
 # private to moq-relay's own links. Off by default and left out of docs.rs.
 _relay = []
+
+# `transport::web`, which sorts a WebTransport peer's streams by their HTTP/3 headers: private
+# to moq-tokio and moq-uring. Off by default and left out of docs.rs.
+_web = ["async"]
 
 # `Client::with_solicit` and `Server::with_solicit`, which let a test act as a moq-transport
 # peer without MoQ Solicit, and `track::Producer::evict`, which evicts an open or finished
@@ -43,6 +51,10 @@ _relay = []
 # policy inputs for joint lifecycle checks. Meant for dev-dependencies. Off by default and
 # left out of docs.rs.
 test-support = ["kixel-net/test-support"]
+
+# The reconnect model's inputs newer than the published `Event`, which is exhaustive, so a
+# variant without this feature would break it. Private to moq-tokio's lifecycle checks.
+_model = ["async", "test-support"]
 
 [dependencies]
 arrayvec = "0.7"
@@ -64,9 +76,6 @@ tracing = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
-# Holds a read open so the pool tests see the group log defer its frees, and runs the
-# deferred frees around the `backing` bench's `evicted` calls.
-crossbeam-epoch = "0.9.21"
 futures = { workspace = true }
 # The tests' executor, with simulated time and the installed manual clock.
 kio = { path = "../kio", default-features = false, features = ["manual", "runtime", "sim"] }
@@ -270,7 +279,7 @@ name = "path"
 harness = false
 required-features = ["_fuzz"]
 
-# Uses private weak-index ownership rather than timing deferred log retirement.
+# Reads private weak-index ownership through the `fuzz` module.
 [[bench]]
 name = "canonical"
 harness = false

@@ -1,7 +1,9 @@
 //! Session tests over the in-memory transport.
 //!
 //! [`Session::poll_idle`] reports a session that carries no subscription or fetch in either
-//! direction, which is when a migrated session can close without cutting anything off.
+//! direction, which is when a migrated session can close without cutting anything off, and
+//! [`Session::poll_synced`] one that holds its peer's initial announcements, which is when its
+//! predecessor can.
 //!
 //! Deterministic: simulated time over the in-memory transport.
 
@@ -117,56 +119,19 @@ async fn connect(
 	}
 }
 
-#[kio::test]
-async fn resolver_requires_a_known_different_peer() {
-	let mut driver = None;
-	let pair = connect("moq-lite-06", &origin(1), &origin(2), |server| driver = Some(server)).await;
-	let target = pair.client.clone();
-	let mut config = crate::origin::Config::default();
-	let identity = crate::Identity::random();
-	config.resolver = Some(crate::origin::Resolver::new(move |request| {
-		request.forward(&target, crate::Path::from_static("cam"), identity.clone());
-	}));
-	let relay = config.produce().with_link(crate::origin::Link::Peer);
-	let from = |hop| relay.consume().excluding(crate::Hop::new(hop).unwrap());
-	// The server driver hasn't sent its SETUP yet.
-	assert!(from(2).request("cam", None).await.is_err());
-	drop(kio::clock::sim::spawn(crate::clock::run(driver.unwrap())));
-	pair.client.peer_implementation().await;
-	assert!(from(2).request("cam", None).await.is_err());
-	assert!(from(3).request("cam", None).await.is_ok());
-}
-
-#[kio::test]
-async fn resolver_shares_direct_sources_only_within_a_pool() {
-	let pair = connect("moq-lite-07", &origin(1), &origin(2), |driver| {
-		drop(kio::clock::sim::spawn(crate::clock::run(driver)));
-	})
-	.await;
-	let identity = crate::Identity::random();
-	let read = |pool| {
-		pair.server
-			.routed(crate::Path::from_static("cam"), identity.clone(), None, pool)
-			.unwrap()
-	};
-	let pool = crate::cache::Pool::default();
-	let first = read(pool.clone());
-	assert!(first.is_clone(&read(pool)));
-	assert!(!first.is_clone(&read(crate::cache::Pool::default())));
-}
-
 /// An empty inventory loses sync across both hops until route news permits a retry.
 #[kio::test]
 async fn parked_listing_recovers_across_two_hops() {
-	use crate::broadcast::{Tracks, TracksEvent, TracksOptions};
+	use crate::broadcast::{Tracks, TracksEvent, TracksUpdate};
 
-	async fn update(reader: &mut Tracks) -> TracksEvent {
+	async fn update(reader: &mut Tracks) -> TracksUpdate {
 		kio::clock::timeout(TIMEOUT, reader.next_update())
 			.await
 			.expect("listing stalled")
 			.unwrap()
 			.expect("listing ended")
 	}
+
 	let [publisher, relay, subscriber] = [1, 2, 3].map(|hop| {
 		let mut config = crate::origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
 		config.proxy = true;
@@ -192,22 +157,19 @@ async fn parked_listing_recovers_across_two_hops() {
 			.unwrap()
 			.unwrap();
 		let mut reader = broadcast.tracks().unwrap();
-		assert!(matches!(update(&mut reader).await, TracksEvent::Synced));
+		assert!(matches!(
+			update(&mut reader).await,
+			TracksUpdate::Event(TracksEvent::Synced)
+		));
 		readers.push(reader);
 	}
-	let mut public = readers
-		.last()
-		.unwrap()
-		.broadcast()
-		.tracks_with(TracksOptions { resync: true })
-		.unwrap();
+	let mut public = readers.last().unwrap().broadcast().tracks().unwrap();
 	assert!(matches!(public.next().await.unwrap(), Some(TracksEvent::Synced)));
 
 	lister.abort(crate::Error::Stream(crate::StreamError::Unroutable));
 	for reader in &mut readers {
-		assert!(matches!(update(reader).await, TracksEvent::Incomplete));
+		assert!(matches!(update(reader).await, TracksUpdate::Incomplete));
 	}
-	assert!(matches!(public.next().await.unwrap(), Some(TracksEvent::Incomplete)));
 	let waiter = kio::Waiter::noop();
 	assert!(public.poll_next(&waiter).is_pending());
 	let _late = source.broadcast().create_track("late", None).unwrap();
@@ -219,81 +181,18 @@ async fn parked_listing_recovers_across_two_hops() {
 
 	source.set_cost(2).unwrap();
 	for reader in &mut readers {
-		assert!(matches!(update(reader).await, TracksEvent::Added { name, .. } if &*name == "late"));
+		assert!(
+			matches!(update(reader).await, TracksUpdate::Event(TracksEvent::Added { name, .. }) if &*name == "late")
+		);
 		assert!(reader.poll_next_update(&waiter).is_pending());
 	}
 	lister.synced();
 	for reader in &mut readers {
-		assert!(matches!(update(reader).await, TracksEvent::Synced));
+		assert!(matches!(update(reader).await, TracksUpdate::Event(TracksEvent::Synced)));
 		assert!(reader.poll_next_update(&waiter).is_pending());
 	}
 	assert!(matches!(public.next().await.unwrap(), Some(TracksEvent::Added { name, .. }) if &*name == "late"));
-	assert!(matches!(public.next().await.unwrap(), Some(TracksEvent::Synced)));
 	assert!(public.poll_next(&waiter).is_pending());
-}
-
-/// A two-hop resync reports loss and recovery even when no track names change.
-#[kio::test]
-async fn parked_listing_recovers_without_name_changes_across_two_hops() {
-	use crate::broadcast::{Tracks, TracksEvent, TracksOptions};
-
-	async fn update(reader: &mut Tracks) -> TracksEvent {
-		kio::clock::timeout(TIMEOUT, reader.next_update())
-			.await
-			.expect("listing stalled")
-			.unwrap()
-			.expect("listing ended")
-	}
-
-	let [publisher, relay, subscriber] = [1, 2, 3].map(|hop| {
-		let mut config = crate::origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
-		config.proxy = true;
-		config.produce()
-	});
-	let source = publisher
-		.route("bcast", crate::origin::RouteOptions::default())
-		.unwrap();
-	let lister = source.broadcast().requests().lister().unwrap();
-	let _stable = source.broadcast().create_track("stable", None).unwrap();
-	lister.synced();
-	let spawn = |driver| drop(kio::clock::sim::spawn(crate::clock::run(driver)));
-	let _upstream = connect("moq-lite-07", &publisher, &relay, spawn).await;
-	let _downstream = connect("moq-lite-07", &relay, &subscriber, spawn).await;
-
-	let mut readers = Vec::new();
-	for origin in [&publisher, &relay, &subscriber] {
-		let broadcast = origin
-			.consume()
-			.follow("bcast", None)
-			.unwrap()
-			.available()
-			.await
-			.unwrap()
-			.unwrap();
-		let mut reader = broadcast.tracks().unwrap();
-		assert!(matches!(update(&mut reader).await, TracksEvent::Added { name, .. } if &*name == "stable"));
-		assert!(matches!(update(&mut reader).await, TracksEvent::Synced));
-		readers.push(reader);
-	}
-	let mut public = readers
-		.last()
-		.unwrap()
-		.broadcast()
-		.tracks_with(TracksOptions { resync: true })
-		.unwrap();
-	assert!(matches!(public.next().await.unwrap(), Some(TracksEvent::Added { name, .. }) if &*name == "stable"));
-	assert!(matches!(public.next().await.unwrap(), Some(TracksEvent::Synced)));
-
-	lister.unsync();
-	assert!(matches!(public.next().await.unwrap(), Some(TracksEvent::Incomplete)));
-	for reader in &mut readers {
-		assert!(matches!(update(reader).await, TracksEvent::Incomplete));
-	}
-	lister.synced();
-	assert!(matches!(public.next().await.unwrap(), Some(TracksEvent::Synced)));
-	for reader in &mut readers {
-		assert!(matches!(update(reader).await, TracksEvent::Synced));
-	}
 }
 
 /// An announcement alone leaves both ends idle. A subscription keeps the end serving it
@@ -557,4 +456,128 @@ async fn clean_local_close_with_open_subscription_logs_no_warnings() {
 	assert!(sub.recv_group().await.is_err());
 }
 
+mod idle_model;
 mod lifecycle_model;
+fn synced(session: &Session) -> bool {
+	session.poll_synced(&kio::Waiter::noop()).is_ready()
+}
+
+/// A session that asks its peer about a prefix is synced only once the peer's initial
+/// announcements there are all in its origin, and again pending while it asks about another;
+/// one asking about nothing, as a server with no subscribe origin, is synced once its peer
+/// answered its tokens, at once on a version without AUTH.
+async fn synced_once_the_initial_announcements_land(version: &str) {
+	let version: Version = version.parse().unwrap();
+	let publisher = origin(1);
+	let routes: Vec<_> = ["a/one", "a/two", "b/three"]
+		.into_iter()
+		.map(|path| {
+			let route = publisher.route(path, crate::origin::RouteOptions::hidden()).unwrap();
+			route.announce().unwrap();
+			route
+		})
+		.collect();
+	let subscriber = origin(2);
+	let mut config = crate::transport::memory::Config::default();
+	config.protocol = Some(version.alpn().to_string());
+	config.latency = Duration::from_millis(50);
+	let (client, server) = crate::transport::memory::pair(config);
+	let dial = crate::Client::new()
+		.with_versions(version.into())
+		.with_subscriber(subscriber.clone());
+	let serve = crate::Server::new()
+		.with_versions(version.into())
+		.with_publisher(publisher.consume());
+	let (client, server) = futures::join!(
+		async {
+			let (session, driver) = dial.connect(kio::clock::now(), client).await.unwrap();
+			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
+			session
+		},
+		async {
+			let (session, driver) = serve.accept(kio::clock::now(), server).await.unwrap();
+			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
+			session
+		},
+	);
+	assert_eq!(synced(&server), version.to_string() != "moq-lite-07");
+	kio::clock::timeout(TIMEOUT, kio::wait(|waiter| server.poll_synced(waiter)))
+		.await
+		.expect("a session asking about nothing never synced");
+
+	// A reader watching `a` makes the client ask about it.
+	let mut watched = subscriber
+		.consume()
+		.scope("a", &crate::Prefixes::all())
+		.unwrap()
+		.routes();
+	assert!(!synced(&client), "synced before the peer answered");
+	kio::clock::timeout(TIMEOUT, kio::wait(|waiter| client.poll_synced(waiter)))
+		.await
+		.expect("never synced");
+	let mut landed = Vec::new();
+	while let std::task::Poll::Ready(Some(event)) = watched.poll_next(&kio::Waiter::noop()) {
+		landed.push(event.announce.prefix.to_string());
+	}
+	landed.sort();
+	assert_eq!(landed, ["one", "two"], "synced before every initial route landed");
+
+	// Watching `b` too asks again, and the session waits for that answer.
+	let _also = subscriber
+		.consume()
+		.scope("b", &crate::Prefixes::all())
+		.unwrap()
+		.routes();
+	assert!(!synced(&client), "synced before the new request was answered");
+	kio::clock::timeout(TIMEOUT, kio::wait(|waiter| client.poll_synced(waiter)))
+		.await
+		.expect("never synced again");
+	drop(routes);
+}
+
+/// moq-lite-04 marks no end to the initial set, so a session that asked never reads as synced:
+/// closing the one it replaces could show the peer's routes gone.
+#[kio::test]
+async fn never_synced_without_a_marked_initial_set() {
+	let version: Version = "moq-lite-04".parse().unwrap();
+	let subscriber = origin(2);
+	let mut config = crate::transport::memory::Config::default();
+	config.protocol = Some(version.alpn().to_string());
+	let (client, server) = crate::transport::memory::pair(config);
+	let dial = crate::Client::new()
+		.with_versions(version.into())
+		.with_subscriber(subscriber.clone());
+	let serve = crate::Server::new()
+		.with_versions(version.into())
+		.with_publisher(origin(1).consume());
+	let (client, _server) = futures::join!(
+		async {
+			let (session, driver) = dial.connect(kio::clock::now(), client).await.unwrap();
+			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
+			session
+		},
+		async {
+			let (session, driver) = serve.accept(kio::clock::now(), server).await.unwrap();
+			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
+			session
+		},
+	);
+	let _watched = subscriber.consume().routes();
+	kio::clock::sleep(Duration::from_secs(5)).await;
+	assert!(!synced(&client), "synced with no word that the initial set is in");
+}
+
+#[kio::test]
+async fn synced_once_the_initial_announcements_land_lite_05() {
+	synced_once_the_initial_announcements_land("moq-lite-05").await;
+}
+
+#[kio::test]
+async fn synced_once_the_initial_announcements_land_lite_07() {
+	synced_once_the_initial_announcements_land("moq-lite-07").await;
+}
+
+#[kio::test]
+async fn synced_once_the_initial_announcements_land_moq_transport_23() {
+	synced_once_the_initial_announcements_land("moq-transport-23").await;
+}

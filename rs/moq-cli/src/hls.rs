@@ -55,8 +55,8 @@ pub struct ExportArgs {
 	pub tls: Tls,
 
 	/// Minimum media listed in each rendition's playlist window, at most 256 segments.
-	/// Keep it within the media's max age and the relay's group-cache retention, since
-	/// segments are fetched from there on request.
+	/// A track whose `--max-age` can't serve that much lists less, since a segment is
+	/// fetched from the publisher's cache when it is first requested.
 	#[usage(long, default = "16s")]
 	pub window: moq_tokio::cli::Duration,
 
@@ -184,6 +184,11 @@ impl Tls {
 /// announced under `identity`. Once the playlist ends, serve the finished broadcast for the linger.
 pub async fn import(target: ImportTarget, args: ImportArgs, identity: moq_net::Identity) -> anyhow::Result<()> {
 	let ImportTarget { origin, name, ingest } = target;
+	// A budget of its own, so this import's newest groups never crowd out another publisher's.
+	let origin = match ingest.live_edges {
+		Some(limit) => origin.with_live_edges(Some(limit)),
+		None => origin,
+	};
 	// Held through the linger, so the finished broadcast stays announced while it serves the tail.
 	let route = origin
 		.route(
@@ -270,11 +275,13 @@ fn playlist_url(playlist: &str) -> anyhow::Result<Url> {
 	Url::from_file_path(&absolute).map_err(|_| anyhow::anyhow!("invalid HLS playlist path: {}", absolute.display()))
 }
 
-/// Serve HLS and DASH over HTTP for the single broadcast `name` (reached at
-/// `/<name>/master.m3u8` and `/<name>/manifest.mpd`); other broadcasts in the
-/// Origin are not served. Only one catalog is read: the format `catalog` names, else the one
-/// `name`'s suffix picks (Hang by default). A recording waits for the broadcast to be served, unless `stop` is
-/// cancelled first.
+/// Serve HLS and DASH over HTTP for exactly the broadcast `name`, reached at
+/// `/<name>/master.m3u8` and `/<name>/manifest.mpd`. No other broadcast is served by request, not
+/// even one beneath `name`, though its catalog may reference or include any broadcast the Origin
+/// reaches, which plays under `name`.
+///
+/// Only one catalog is read: the format `catalog` names, else the one `name`'s suffix picks (Hang
+/// by default). A recording waits for the broadcast to be served, unless `stop` is cancelled first.
 pub async fn export(
 	origin: moq_net::origin::Consumer,
 	args: ExportArgs,
@@ -282,20 +289,13 @@ pub async fn export(
 	catalog: Option<moq_mux::catalog::CatalogFormat>,
 	stop: CancellationToken,
 ) -> anyhow::Result<()> {
-	let scope = moq_net::Prefixes::from(
-		moq_net::Prefix::try_from(name.as_str()).with_context(|| format!("invalid broadcast name `{name}`"))?,
-	);
-	let scoped = origin
-		.scope("", &scope)
-		.with_context(|| format!("failed to scope origin to broadcast `{name}`"))?;
-
+	let path = moq_net::Path::new(&name).with_context(|| format!("invalid broadcast name `{name}`"))?;
 	let mut config = moq_hls::export::Config::default();
 	config.window = args.window.into();
 	config.catalog_format = catalog;
-
 	// Serving and recording share one server, which follows the publisher identities: a recording
 	// ends at what its identity listed once another takes the broadcast over.
-	let server = moq_hls::Server::new(scoped.clone(), config.into());
+	let server = server(&origin, &path, config)?;
 
 	let tls = args.tls.into_config()?;
 	let listen = match (args.listen, &args.output) {
@@ -325,11 +325,10 @@ pub async fn export(
 		};
 		// Wait for a covering route rather than asking on the spot: a recording started beside
 		// its publisher, or over a session that discovers only watched paths, sees no route yet.
-		let path = moq_net::Path::new(&name)?;
 		let format = catalog
 			.or_else(|| moq_mux::catalog::CatalogFormat::detect(&name))
 			.unwrap_or_default();
-		if crate::follow::serving(&scoped, path, format, stop.cancelled_owned())
+		if crate::follow::serving(&origin, path, format, stop.cancelled_owned())
 			.await?
 			.is_none()
 		{
@@ -348,6 +347,20 @@ pub async fn export(
 	}
 }
 
+/// A server answering for exactly `name`, whose catalog may draw on anything `origin` reaches.
+fn server(
+	origin: &moq_net::origin::Consumer,
+	name: &moq_net::Path,
+	export: moq_hls::export::Config,
+) -> anyhow::Result<moq_hls::Server> {
+	let served = origin
+		.scope_exact("", std::slice::from_ref(name))
+		.with_context(|| format!("failed to scope origin to broadcast `{name}`"))?;
+	let mut config = moq_hls::server::Config::from(export);
+	config.references = Some(origin.clone());
+	Ok(moq_hls::Server::new(served, config))
+}
+
 /// Bind the HLS listener, returning the server to run.
 fn serve(
 	server: moq_hls::Server,
@@ -356,16 +369,22 @@ fn serve(
 	cors: &crate::web::Cors,
 ) -> anyhow::Result<impl Future<Output = anyhow::Result<()>> + use<>> {
 	let app = server.router().layer(cors.layer([Method::GET])?);
-	let tls = if tls.cert.is_empty() && tls.generate.is_empty() {
+	let tls = if tls.cert.is_empty() && tls.key.is_empty() && tls.generate.is_empty() {
 		None
 	} else {
 		let alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-		Some(tls.server_config(alpn)?)
+		Some(
+			tls.server_config(alpn)
+				.context("check --hls-tls-cert, --hls-tls-key, --hls-tls-generate and --hls-tls-root")?,
+		)
 	};
-	let listener = moq_tokio::bind::tcp(listen)?;
+	let listener = moq_tokio::bind::tcp(listen).with_context(|| format!("failed to bind HLS listener at {listen}"))?;
 	tracing::info!(%listen, "serving HLS");
 	Ok(crate::web::serve(listener, app, tls))
 }
+
+#[cfg(test)]
+mod served_test;
 
 #[cfg(test)]
 pub(crate) mod test {
@@ -611,6 +630,33 @@ pub(crate) mod test {
 			.unwrap();
 		for track in [&mut media, &mut listing] {
 			while track.recv_group().await.expect("finished cleanly").is_some() {}
+		}
+	}
+
+	/// An import publishes under the ingest's `live_edges` in place of the caller's budget, which
+	/// `None` keeps.
+	#[tokio::test(start_paused = true)]
+	async fn an_import_applies_its_live_edge_limit() {
+		for limit in [moq_mux::Ingest::default().live_edges, None] {
+			let dir = tempfile::tempdir().unwrap();
+			write_playlist(dir.path(), 2, false);
+			let origin = moq_tokio::origin::spawn().with_live_edges(Some(0));
+			let consumer = origin.consume();
+			let mut ingest = moq_mux::Ingest::default();
+			ingest.live_edges = limit;
+			let target = ImportTarget {
+				origin,
+				name: "hls".to_string(),
+				ingest,
+			};
+			let args = ImportArgs {
+				playlist: dir.path().join("media.m3u8").to_str().unwrap().to_string(),
+				cmaf: false,
+			};
+			let importing = tokio::spawn(import(target, args, moq_net::Identity::random()));
+			let kept = crate::moq::test::cached(&consumer, "hls", std::time::Duration::from_secs(10)).await;
+			assert_eq!(kept, limit.is_some());
+			importing.abort();
 		}
 	}
 

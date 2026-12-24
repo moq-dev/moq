@@ -54,4 +54,4 @@ every user still on an affected release.
 
 ## Related
 
-- [A Chromium patch stops a WebTransport close from crashing the tab](/quest/m4/browser-fixes/chromium-close-crash.md) - the fix we write for issue 589817008
+- [A Chromium patch stops a WebTransport close from crashing the tab](/quest/0.24/browser-fixes/chromium-close-crash.md) - the fix we write for issue 589817008

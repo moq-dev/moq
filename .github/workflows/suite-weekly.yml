@@ -267,6 +267,9 @@ jobs:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
+      - name: Start
+        id: start
+        run: echo "at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -314,17 +317,16 @@ jobs:
       - name: Write Kixel Quest metrics
         id: kixel
         if: ${{ !cancelled() && steps.reports.outcome == 'success' }}
-        run: nix shell --inputs-from . nixpkgs#just --command just gh benchmark-report nightly-metrics benchmark-inputs kixel-metrics/metrics.json
-      # Kixel Quest reads it once the run attempt finishes; a rerun overwrites it.
-      # No file when every source failed: their series are missing, not zero.
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: ${{ !cancelled() && steps.kixel.outcome == 'success' }}
-        with:
-          name: kixel-metrics
-          path: kixel-metrics/metrics.json
-          if-no-files-found: ignore
-          overwrite: true
-          retention-days: 30
+        run: nix shell --inputs-from . nixpkgs#just --command just gh benchmark-report nightly-metrics benchmark-inputs kixel-metrics/benchmark-site/metrics.json
+      # No metrics when every source failed: their series are missing, not zero.
+      # Kixel Quest being down or refusing the post never fails the job.
+      - name: Post results
+        if: ${{ always() }}
+        continue-on-error: true
+        run: nix shell --inputs-from . nixpkgs#just --command just gh ci-post benchmark-site "$STATUS" "$STARTED" kixel-metrics
+        env:
+          STATUS: ${{ job.status }}
+          STARTED: ${{ steps.start.outputs.at }}
 
   swift-bench:
     name: Swift binding benchmark runner
@@ -569,7 +571,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [lite, announce, ietf, varint, path, ingest, request, session_lite, session_ietf, packet, params, streamid, streams, frame, connection, endpoint, mux_wire, fmp4, mp4, mkv, ts, flv, cmaf, annexb, catalog, mp4_repair, sock_cmsg, uring_cmsg, qmux, token, jwk, archive, loc, mux_export, rtmp_publish, rtmp_tags, rtmp_receive, hang, msf, json, sdp, stun, rtp, srt, playlist, hls_export, hls_media, rtsp, rtsp_describe]
+        target: [lite, announce, ietf, varint, path, ingest, request, session_lite, session_ietf, packet, params, streamid, streams, frame, connection, endpoint, mux_wire, fmp4, mp4, mkv, ts, flv, cmaf, annexb, catalog, mp4_repair, sock_cmsg, uring_cmsg, qmux, token, jwk, archive, loc, mux_export, rtmp_publish, rtmp_tags, rtmp_receive, hang, msf, json, sdp, stun, rtp, srt, playlist, hls_export, hls_media, rtsp, rtsp_describe, kixel_wire, kixel_link, kixel_claims, kixel_tunnels]
         # A whole session or gateway ingest runs at 50 to 300 inputs a second, and its
         # coverage still climbs after five minutes, so it gets fifteen.
         include:
@@ -588,6 +590,12 @@ jobs:
           - target: rtsp
             seconds: 900
           - target: rtsp_describe
+            seconds: 900
+          - target: kixel_link
+            seconds: 900
+          - target: kixel_claims
+            seconds: 900
+          - target: kixel_tunnels
             seconds: 900
     steps:
       - name: Checkout

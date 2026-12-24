@@ -1,6 +1,8 @@
 /**
  * Media report schemas with cumulative counters and optional gauges.
  * Missing counters mean zero; parsing preserves omission.
+ *
+ * @deprecated 0.23.0 replaces `.echo` broadcasts with `Hang.Feedback` over `LISTEN`/`PUBLISH`.
  * @module
  */
 
@@ -12,7 +14,11 @@ import { u53Schema } from "./catalog/integers.ts";
 import { idMapSchema, millisSchema, toWire } from "./snapshot.ts";
 import { TransportSchema } from "./stats.ts";
 
-/** The newest received media timestamp paired with its arrival wall time. */
+/**
+ * The newest received media timestamp paired with its arrival wall time.
+ *
+ * @deprecated 0.23.0 replaces `.echo` broadcasts with `Hang.Feedback` over `LISTEN`/`PUBLISH`.
+ */
 export const ArrivalSchema = z.object({
 	/** Media timestamp, in milliseconds on the wire. */
 	timestamp: millisSchema,
@@ -23,10 +29,18 @@ export const ArrivalSchema = z.object({
 		z.transform((millis) => Wall.unixMillis(MOQ_EPOCH_UNIX_MILLIS + millis)),
 	),
 });
-/** The newest received media timestamp and its wall-clock arrival. */
+/**
+ * The newest received media timestamp and its wall-clock arrival.
+ *
+ * @deprecated 0.23.0 replaces `.echo` broadcasts with `Hang.Feedback` over `LISTEN`/`PUBLISH`.
+ */
 export type Arrival = z.infer<typeof ArrivalSchema>;
 
-/** Cumulative counters and latest playout measurements for one rendition. */
+/**
+ * Cumulative counters and latest playout measurements for one rendition.
+ *
+ * @deprecated 0.23.0 replaces `.echo` broadcasts with `Hang.Feedback` over `LISTEN`/`PUBLISH`.
+ */
 export const RenditionSchema = z.object({
 	/** Cumulative media frames received. */
 	frames: z.optional(u53Schema),
@@ -52,32 +66,68 @@ export const RenditionSchema = z.object({
 		),
 	),
 });
-/** One rendition's delivery counters and latest playout measurements. */
+/**
+ * One rendition's delivery counters and latest playout measurements.
+ *
+ * @deprecated 0.23.0 replaces `.echo` broadcasts with `Hang.Feedback` over `LISTEN`/`PUBLISH`.
+ */
 export type Rendition = z.infer<typeof RenditionSchema>;
-/** What a viewer writes for one rendition: {@link Rendition} with plain numbers, durations in milliseconds and walls in milliseconds since the MoQ epoch. */
+/**
+ * What a viewer writes for one rendition: {@link Rendition} with plain numbers, durations in milliseconds and walls in milliseconds since the MoQ epoch.
+ *
+ * @deprecated 0.23.0 replaces `.echo` broadcasts with `Hang.Feedback` over `LISTEN`/`PUBLISH`.
+ */
 export type RenditionInput = z.input<typeof RenditionSchema>;
-/** One cumulative viewer report, keyed by the catalog's rendition IDs. Serialize a parsed one through {@link toJSON}. */
+/**
+ * One cumulative viewer report, keyed by the catalog's rendition IDs. Serialize a parsed one through {@link toJSON}.
+ *
+ * @deprecated 0.23.0 replaces `.echo` broadcasts with `Hang.Feedback` over `LISTEN`/`PUBLISH`.
+ */
 export const SnapshotSchema = z.looseObject({
 	/** Connection measurements; unavailable fields remain absent. */
 	transport: z.optional(TransportSchema),
 	/** Empty entries retain a rendition ID whose counters are all zero. */
 	renditions: z.optional(idMapSchema("rendition", RenditionSchema)),
 });
-/** One viewer report, with application or container sections flattened beside it. */
+/**
+ * One viewer report, with application or container sections flattened beside it.
+ *
+ * @deprecated 0.23.0 replaces `.echo` broadcasts with `Hang.Feedback` over `LISTEN`/`PUBLISH`.
+ */
 export type Snapshot = z.infer<typeof SnapshotSchema>;
-/** What a viewer writes for one report: {@link Snapshot} with plain numbers, durations in milliseconds and walls in milliseconds since the MoQ epoch. */
+/**
+ * What a viewer writes for one report: {@link Snapshot} with plain numbers, durations in milliseconds and walls in milliseconds since the MoQ epoch.
+ *
+ * @deprecated 0.23.0 replaces `.echo` broadcasts with `Hang.Feedback` over `LISTEN`/`PUBLISH`.
+ */
 export type SnapshotInput = z.input<typeof SnapshotSchema>;
 
-/** `snapshot` as its JSON carries it, durations in whole milliseconds and walls in whole milliseconds since the MoQ epoch, ready for `JSON.stringify`. */
+/**
+ * `snapshot` as its JSON carries it, durations in whole milliseconds and walls in whole milliseconds since the MoQ epoch, ready for `JSON.stringify`.
+ *
+ * @deprecated 0.23.0 replaces `.echo` broadcasts with `Hang.Feedback` over `LISTEN`/`PUBLISH`.
+ */
 export function toJSON(snapshot: Snapshot): unknown {
 	return toWire(snapshot);
 }
 
-/** The suffix identifying viewer feedback broadcasts at announce time. */
+/**
+ * The suffix identifying viewer feedback broadcasts at announce time.
+ *
+ * @deprecated 0.23.0 replaces `.echo` broadcasts with `Hang.Feedback` over `LISTEN`/`PUBLISH`.
+ */
 export const SUFFIX = ".echo";
-/** The snapshot track carried by an echo broadcast. */
+/**
+ * The snapshot track carried by an echo broadcast.
+ *
+ * @deprecated 0.23.0 replaces `.echo` broadcasts with `Hang.Feedback` over `LISTEN`/`PUBLISH`.
+ */
 export const TRACK = "feedback.json";
-/** Whether a broadcast path identifies feedback rather than playable media. */
+/**
+ * Whether a broadcast path identifies feedback rather than playable media.
+ *
+ * @deprecated 0.23.0 replaces `.echo` broadcasts with `Hang.Feedback` over `LISTEN`/`PUBLISH`.
+ */
 export function isEcho(path: Path.Valid): boolean {
 	return path.endsWith(SUFFIX);
 }

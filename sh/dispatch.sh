@@ -6,6 +6,10 @@
 # large for one job splits across several.
 # CHECK_FAIL_FAST=1 stops every lane at the first failed module, for the land
 # gate, which ejects a failing batch either way and gains nothing from the rest.
+# CHECK_PARALLEL_RUST=1 gives each Rust module that builds in a Cargo target
+# directory of its own a lane of its own (see parallel=). Concurrent Cargo builds
+# oversubscribe fewer cores, so it defaults on, with 6 lanes, only from the 64
+# the merge queue's runner has (queue-build.yml). Empty turns it off.
 # CHECK_TIMES=FILE also writes each phase's wall seconds, CPU milliseconds, and
 # label there, one per line, ending with the whole run's.
 # `--query` prints the selection before CI installs its toolchain and caches.
@@ -48,6 +52,14 @@ fi
 
 cd "$(git rev-parse --show-toplevel)"
 
+# The run's own output goes through tee, never echo or cat: stdout and stderr
+# may be a non-blocking pipe, such as one SSH or a child set up, where a reader
+# that falls behind fails their writes and with them the run. GNU tee waits for
+# the reader instead.
+say() {
+    tee <<<"$1"
+}
+
 changed=$(mktemp)
 selecting=$(mktemp)
 js_changed=$(mktemp)
@@ -67,9 +79,14 @@ else
     # These files hold the map and the recipes that call it, and match no
     # module, so a change to them would otherwise validate none of it.
     if grep -qE '^(justfile|sh/(dispatch|changed)\.sh|sh/local\.(sh|ts))$' "$changed"; then
-        echo "$action: root orchestration changed; running everything." >&2
+        say "$action: root orchestration changed; running everything." >&2
         all=1
     fi
+fi
+
+if (($(getconf _NPROCESSORS_ONLN) >= 64)); then
+    CHECK_JOBS=${CHECK_JOBS:-6}
+    CHECK_PARALLEL_RUST=${CHECK_PARALLEL_RUST-1}
 fi
 
 # The impact map: each module registers once, in the order its lane starts, so
@@ -86,6 +103,8 @@ fi
 #   lane=NAME       Modules that share mutable state run in one lane, in module
 #                   order; every other module is a lane of its own, and lanes
 #                   run concurrently.
+#   parallel=NAME   Its lane instead under CHECK_PARALLEL_RUST=1. Modules that
+#                   build in one Cargo target directory must share a lane.
 #   alone           Its lane runs with no other lane beside it, so it waits for
 #                   the rest.
 #   fix             `just fix` runs it too; check and ci run every module.
@@ -120,6 +139,7 @@ module() {
             tools=*) tools[$name]=${option#tools=} ;;
             compiles=*) for each in ${option#compiles=}; do compiles[$each]+=" $name"; done ;;
             lane=*) lane[$name]=${option#lane=} ;;
+            parallel=*) [[ -z "${CHECK_PARALLEL_RUST:-}" ]] || lane[$name]=${option#parallel=} ;;
             alone) solo=1 ;;
             fix) fixes+=("$name") ;;
             strict) strict[$name]=1 ;;
@@ -139,7 +159,8 @@ module() {
 
 # maturin bundles rs/moq-ffi into the moq-ffi wheel, and the other bindings
 # generate from it, built by the `cargo build-ffi` alias in .cargo/config.toml.
-# Each binding's check also compiles its doc samples. Python, Kotlin, and Swift
+# Each binding's check also compiles its doc samples, and py, go, and cpp build
+# or type-check their interop client. Python, Kotlin, and Swift
 # render through the rs/uniffi-bindgen generator fork. kt, swift, go, and cpp
 # each build moq-ffi's cdylib with the same features and profile
 # before reading target/debug/libmoq_ffi.so. Cargo runs one build at a time per
@@ -147,7 +168,7 @@ module() {
 # lanes builds it while the rest wait in Cargo, and none rewrites it while
 # another reads it. py takes target/ffi-testing for its testing,openh264
 # build, and carla runs its tools outside py's venv.
-module py '^(sdk/|py/|sh/py/|pyproject\.toml$|uv\.lock$|rs/moq-ffi/|rs/uniffi-bindgen/|doc/lib/py/|doc/lib/samples\.sh$)' \
+module py '^(sdk/|py/|test/interop/clients/python/|sh/py/|pyproject\.toml$|uv\.lock$|rs/moq-ffi/|rs/uniffi-bindgen/|doc/lib/py/|doc/lib/samples\.sh$)' \
     tools='uv' compiles=check
 # sh/rs/select.sh widens to the whole workspace for inputs every crate shares.
 # moq-cli builds the Rust interop clients as examples from outside its
@@ -159,18 +180,25 @@ module py '^(sdk/|py/|sh/py/|pyproject\.toml$|uv\.lock$|rs/moq-ffi/|rs/uniffi-bi
 module rs '^(vectors/|\.cargo/|fuzz/|doc/lib/c/|doc/lib/samples\.sh$|sh/local\.(sh|ts)$|rs/|test/interop/clients/rust/|sh/rs/|Cargo\.(toml|lock)$|clippy\.toml$|rust-toolchain\.toml$|\.config/(nextest|hakari)\.toml$|nix/modules/moq-relay\.nix$|(demo/relay|packaging|test)/.*\.toml$|packaging/moq-relay/moq-relay\.service$|test/interop/[^/]*\.ts$|test/(audio-properties|datagram-tracks/client|max-age/client|receive-credit/sender|relay-fill/relay|stream-limits/client)\.ts$|doc/concept/audio-jitter/.*\.json$|drafts/moq-e2ee-01\.json$)' \
     tools='cargo jq cc python3' compiles='check fix' lane=rust fix memo
 # Compile the Rust guide and README fences against the local crates, sharing Cargo's target.
-module rs_snippets '^(rs/|doc/.*\.md$|doc/lib/snippets/|Cargo\.(toml|lock)$|\.cargo/|rust-toolchain\.toml$)' \
+# A crate change can break a fence too, but selecting every rs/ diff cost the
+# queue a minute each; Nightly's `just gate` catches that drift.
+module rs_snippets '^(doc/.*\.md$|rs/.*/README\.md$|doc/lib/snippets/|Cargo\.toml$|\.cargo/|rust-toolchain\.toml$)' \
     tools='cargo python3' compiles=check lane=rust memo
 # Clippy for macOS and Windows over rs's selection, so a platform-gated error
 # fails in `just ci` and the merge queue rather than in the nightly native
-# lanes. Local `just check` skips it (strict); `just ci` (CI_STRICT) runs it on
-# lane=rust after rs so concurrent Cargo builds do not oversubscribe cores. The
-# flake pins its toolchain and the zig that compiles its build scripts' C, so a
-# change there lints the whole workspace (see sh/rs/select.sh).
+# lanes. Local `just check` skips it (strict); `just ci` (CI_STRICT) runs it,
+# after rs unless CHECK_PARALLEL_RUST gives it a lane of its own. The flake pins
+# its toolchain and the zig that compiles its build scripts' C, so a change
+# there lints the whole workspace (see sh/rs/select.sh). Nightly's Features
+# lints the browser crates for WASI (`just rs wasm`).
 module rs_cross "${scope[rs]%)}|flake\.(nix|lock)$)" \
-    tools='cargo jq nix zig python3' compiles=check lane=rust strict memo
+    tools='cargo jq nix zig python3' compiles=check lane=rust parallel=rs_cross strict memo
+# The Send-depth proofs of the selected crates that spawn or nest deep futures,
+# on the nightly compiler the flake pins (see sh/rs/send-depth.sh).
+module rs_send_depth "${scope[rs]%)}|flake\.(nix|lock)$)" \
+    tools='cargo jq nix python3' compiles=check lane=rust parallel=rs_send_depth strict memo
 # Standalone manifests can live outside the Rust workspace selection.
-module standalone_locks '(^|/)Cargo\.(toml|lock)$' tools='cargo cc' compiles='check fix' fix
+module standalone_locks '((^|/)Cargo\.(toml|lock)|^sh/rs/standalone-locks\.py)$' tools='cargo python3' fix
 # rs/Cargo.nix records each crate's dependencies, features, and targets,
 # read from the manifests, the lockfile, and the files cargo discovers targets
 # from. The pinned crate2nix comes from flake.lock.
@@ -181,7 +209,7 @@ module cargo_nix '((^|/)(Cargo\.(toml|lock)|build\.rs)$|^rs/.*/src/(lib\.rs|main
 module c '^(sdk/|\.cargo/config\.toml$|c/|sh/c/|sh/clang-format\.sh$|\.clang-format$|rs/moq-ffi/|rs/libmoq/native-libs/|cpp/moq/FFI_VERSION$|cpp/moq/cmake/moq-ffi\.cmake$)' \
     tools='cargo cmake cc c++ pkg-config uniffi-bindgen-cpp clang-format' compiles=check fix
 # The package links libmoq's native-libs lists, and compiles its doc samples.
-module cpp '^(sdk/|\.cargo/config\.toml$|cpp/moq/|sh/cpp/|sh/clang-format\.sh$|\.clang-format$|rs/moq-ffi/|rs/libmoq/native-libs/|doc/lib/cpp/|doc/lib/samples\.sh$)' \
+module cpp '^(sdk/|\.cargo/config\.toml$|cpp/moq/|test/interop/clients/cpp/|sh/cpp/|sh/clang-format\.sh$|\.clang-format$|rs/moq-ffi/|rs/libmoq/native-libs/|doc/lib/cpp/|doc/lib/samples\.sh$)' \
     tools='cargo cmake c++ uniffi-bindgen-cpp clang-format' compiles=check lane=cpp fix
 # Dependency setup uses sh/js/install.py (locked) across every entry point,
 # and fix already sets limit=1, so read-only JS/Bun checks run in parallel.
@@ -235,53 +263,26 @@ module bench '^bench/' \
 # in-tree moq wrapper, so its changes run them too.
 module carla '^(demo/carla/sim/|demo/python/|demo/justfile$|py/moq-rs/)' \
     tools='uv'
-# The CARLA demo's GPU bridge, a Cargo workspace of its own. It also matches
-# rs/, narrowed after the tool check to the crates it path-depends on, so their
-# API changes compile it while other rs/ changes skip it.
-module carla_bridge '^(\.cargo/config\.toml$|Cargo\.toml$|clippy\.toml$|rust-toolchain\.toml$|demo/carla/bridge/|demo/justfile$|rs/)' \
-    tools='cargo jq' compiles='check fix' lane=rust fix memo
-# The relay-free producer and its transitive checkout dependencies.
-module relay_free_rust '^(\.cargo/config\.toml$|Cargo\.toml$|clippy\.toml$|rust-toolchain\.toml$|demo/justfile$|demo/relay-free/(Cargo\.(toml|lock)$|.*\.rs$|justfile$)|rs/)' \
-    tools='cargo jq' compiles='check fix' lane=rust fix memo
+# The CARLA demo's GPU bridge and the relay-free producer, each a Cargo workspace
+# of its own that path-depends on rs/ crates. A crate change does not select
+# them: their builds share nothing with the workspace's and mbx cannot store
+# them, so each cost the queue over a minute on nearly every rs/ diff. Nightly's
+# `just gate` checks both against rs/.
+module carla_bridge '^(\.cargo/config\.toml$|Cargo\.toml$|clippy\.toml$|rust-toolchain\.toml$|demo/carla/bridge/|demo/justfile$)' \
+    tools='cargo' compiles='check fix' lane=rust parallel=carla_bridge fix memo
+module relay_free_rust '^(\.cargo/config\.toml$|Cargo\.toml$|clippy\.toml$|rust-toolchain\.toml$|demo/justfile$|demo/relay-free/(Cargo\.(toml|lock)$|.*\.rs$|justfile$))' \
+    tools='cargo' compiles='check fix' lane=rust parallel=relay_free fix memo
 # Run the browser smoke when the demo itself changes; nightly runs it against all packages.
 module relay_free_smoke '^(demo/justfile$|demo/relay-free/)' \
-    tools='cargo bun uv' lane=rust compiles=check
-# Standalone demo workspaces use only their own path dependencies and the
-# transitive non-dev path dependencies of those crates. Replace the trailing
-# rs/ alternative in each demo selector with those dependency roots.
-demo_scope() {
-    local pattern=$1 manifest=$2 crates
-    # shellcheck source-path=SCRIPTDIR source=jq.sh
-    source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/jq.sh"
-    crates=$(
-        {
-            cargo metadata --no-deps --format-version 1 --manifest-path "$manifest"
-            cargo metadata --no-deps --format-version 1
-        } | jq --binary -rs '
-            def path: gsub("\\\\"; "/");
-            (.[1].workspace_root | path + "/") as $root
-            | (.[1].packages | map({
-                key: (.manifest_path | path | rtrimstr("/Cargo.toml")),
-                value: [.dependencies[] | select(.kind != "dev") | .path // empty | path]
-            }) | from_entries) as $deps
-            | def close: (. + [.[] | $deps[.][]?] | unique) as $next | if $next == . then . else $next | close end;
-            [.[0].packages[].dependencies[] | .path // empty | path] | unique | close | .[] | ltrimstr($root) | gsub("\\."; "\\.")' |
-            tr '\n' '|'
-    )
-    [[ -n "$crates" ]] || {
-        echo "error: found no rs/ crates for $manifest" >&2
-        exit 1
-    }
-    echo "${pattern%rs/)}(${crates%|})/)"
-}
+    tools='cargo bun uv' lane=rust parallel=relay_free compiles=check
 # swift needs no tools: it skips off macOS by design, and platform.yml is its
 # real gate. Its formatter is absent where nixpkgs cannot build it (see
 # flake.nix), Nightly's arm Gate included, so flake.lock selects it: the x86_64
 # queue then checks a formatter bump.
 module swift '^(sdk/|\.cargo/config\.toml$|flake\.lock$|swift/|sh/swift/|rs/moq-ffi/|rs/uniffi-bindgen/|doc/lib/swift/|doc/lib/samples\.sh$)' \
     fix
-module go '^(sdk/|\.cargo/config\.toml$|go/|sh/go/|rs/moq-ffi/|doc/lib/go/|doc/lib/samples\.sh$)' \
-    tools='cargo cargo-about go uniffi-bindgen-go' compiles=check fix
+module go '^(sdk/|\.cargo/config\.toml$|go/|test/interop/clients/go/|sh/go/|rs/moq-ffi/|doc/lib/go/|doc/lib/samples\.sh$)' \
+    tools='cargo go uniffi-bindgen-go' compiles=check fix
 module drafts '^(drafts/|sh/drafts/|doc/\.vitepress/drafts\.ts$)' \
     tools='bun uv kramdown-rfc xml2rfc'
 # rumdl, configured in .rumdl.toml.
@@ -293,11 +294,12 @@ module gh '' \
     tools='actionlint zizmor bun python3 uv cargo jq' compiles=check
 # `just gh test`, the repository tooling tests, follow what they run and read,
 # including the selectors under sh/, the release-plz configuration, the nfpm
-# configs, the Cargo and Bun workspace manifests and lockfiles, and the flake
-# that pins their tools. Local checks let Quest select and cache individual
-# tests. The merge queue and host toolchains keep the uncached xtask runner.
-module tooling '^(rs/xtask/|sdk/|quest\.toml$|sh/|fuzz/|js/common/coverage-symbols\.ts$|bench/|test/smoke/|packaging/|\.github/|\.cargo/|\.config/hakari\.toml$|\.release-plz\.toml$|Cargo\.(toml|lock)$|about\.toml$|notices/|LICENSE-APACHE$|rs/moq-ffi/build\.sh$|go/wrapper/|infra/maven/|infra/go/|rs/[^/]+/(Cargo\.toml|verify/.*\.cfg)$|js/[^/]+/(bench/|package\.json$)|package\.json$|bun\.lock$|flake\.(nix|lock)$)|(^|/)justfile$' \
-    tools='bun python3 uv cargo cargo-about release-plz clippy-driver dpkg-deb nfpm rpm shellcheck shfmt' compiles=check flake=swole
+# configs, the Cargo and Bun workspace manifests and lockfiles, the Nix
+# package definitions, and the flake that pins their tools. Local checks let
+# Quest select and cache individual tests. The merge queue and host toolchains
+# keep the uncached xtask runner.
+module tooling '^(rs/xtask/|sdk/|quest\.toml$|sh/|fuzz/|js/common/coverage-symbols\.ts$|bench/|test/smoke/|test/interop/(staging\.test\.py|(interop|run|compat)\.sh|compat/container\.rs)$|test/lib/(harness|release)\.sh$|rs/moq-gst/smoke\.sh$|rs/libmoq/native-libs/|packaging/|\.github/|\.cargo/|\.config/hakari\.toml$|\.release-plz\.toml$|Cargo\.(toml|lock)$|rs/moq-ffi/build\.sh$|go/wrapper/|infra/maven/|infra/go/|nix/[^/]+\.nix$|rs/[^/]+/(Cargo\.toml|verify/.*\.cfg)$|js/[^/]+/(bench/|package\.json$)|package\.json$|bun\.lock$|flake\.(nix|lock)$)|(^|/)justfile$' \
+    tools='bun python3 uv cargo cc release-plz clippy-driver dpkg-deb nfpm rpm shellcheck shfmt' compiles=check flake=swole
 # The drill mutations patch Rust source, so a Rust change can move the code
 # they target. Only nightly runs the drills; this catches a stale patch.
 module drill '^(rs/|test/drill/)'
@@ -322,13 +324,11 @@ module large_files ''
 # check; only an explicit --all has none.
 module migrate '(^|/)MIGRATE\.md$'
 module text ''
-# Every crate a native artifact can link has license text, so its package step can
-# generate THIRD-PARTY-NOTICES: the lockfile and manifests pick the crates, and a
-# workspace crate's license file (any case) may add a text of its own.
-module notices '^(Cargo\.(toml|lock)|rs/[^/]+/Cargo\.toml|notices/.*|about\.toml|sh/notices\.sh|LICENSE-APACHE)$|^rs/.*/([Ll][Ii][Cc][Ee][Nn][CcSs][Ee]|[Cc][Oo][Pp][Yy][Ii][Nn][Gg]|[Cc][Oo][Pp][Yy][Rr][Ii][Gg][Hh][Tt]|[Nn][Oo][Tt][Ii][Cc][Ee]|[Pp][Aa][Tt][Ee][Nn][Tt][Ss])[^/]*$' \
-    tools='cargo cargo-about'
-# deny.toml alone can only move its bans, which `rs lint` runs on every Rust
-# diff, so it runs those rather than the Rust build.
+# The notices (LICENSE-OPUS, LICENSE-IJG, LICENSE-OPENH264) linking artifacts ship against the resolved crates'.
+module license_notices '^(LICENSE-(OPUS|IJG|OPENH264)|Cargo\.(toml|lock)|sh/license-notices\.sh)$' \
+    tools='cargo jq'
+# deny.toml alone can only move its bans and licenses, which `rs lint` checks on
+# every Rust diff, so it checks those rather than running the Rust build.
 module deny '^deny\.toml$' \
     tools='cargo cargo-deny'
 # No tracked `[patch]` or `paths` override: builds resolve what crates.io users get.
@@ -414,24 +414,11 @@ for module in "${modules[@]}"; do
         command -v "$tool" >/dev/null 2>&1 || absent+=("$tool")
     done
     if ((${#absent[@]} == 0)); then
-        # A query keeps every rs/ path: any rs/ change already selects rs,
-        # which reports the same need and Rust cache.
-        if [[ -z "$all" ]]; then
-            case "$module" in
-                carla_bridge) manifest=demo/carla/bridge/Cargo.toml ;;
-                relay_free_rust) manifest=demo/relay-free/Cargo.toml ;;
-                *) manifest= ;;
-            esac
-            if [[ -n "$manifest" ]]; then
-                pattern=$(demo_scope "$pattern" "$manifest")
-                grep -qE "$pattern" "$selecting" || continue
-            fi
-        fi
         selected+=("$module")
     elif [[ -n "${CI_STRICT:-}" ]]; then
         missing+=("${absent[@]}")
     else
-        echo "$action: skipping $module; missing ${absent[*]}" >&2
+        say "$action: skipping $module; missing ${absent[*]}" >&2
     fi
 done
 
@@ -530,7 +517,7 @@ files() {
 }
 
 # Whether a module's quest.toml task runs through `quest test`, which skips it
-# while its inputs match a pass this user recorded on this host: in the dev
+# while its inputs match a pass from this host or the shared cache: in the dev
 # shell with Nix and Quest on PATH. GitHub Actions runs each
 # module's own command instead, so the merge queue checks everything it
 # selects, as it does for a memo module, and so does a host toolchain.
@@ -588,6 +575,7 @@ step() {
         check:rs) run just rs lint-changed "$rs_list" ;;
         check:rs_snippets) run python3 doc/lib/snippets/check.py rust ;;
         check:rs_cross) run just rs cross-lint-changed "$rs_list" ;;
+        check:rs_send_depth) run just rs send-depth-changed "$rs_list" ;;
         check:relay_free_rust) run just relay-free rust-check ;;
         check:relay_free_smoke) run just relay-free smoke ;;
         check:carla_bridge) run just carla bridge-check ;;
@@ -621,7 +609,7 @@ step() {
         check:large_files) run sh/large-files.sh "$large_base" ;;
         check:migrate) [[ "$base" == --all ]] || run sh/migrate.sh "$base" ;;
         check:text) run sh/text.sh ;;
-        check:notices) run sh/notices.sh check ;;
+        check:license_notices) run sh/license-notices.sh ;;
         check:deny) run just rs bans ;;
         check:cargo_patch) run uv run --no-project --python '>=3.11' python sh/cargo-patch.py ;;
         check:coverage_tables) run python3 sh/coverage-tables.py ;;
@@ -823,7 +811,7 @@ run_lane() {
             lane_cpu
             cpu_began=$cpu
             if github; then echo "::group::$current"; else echo "==> $current"; fi
-            echo "$action: $current started" >&3
+            say "$action: $current started" >&3
             key=${keys["$phase $module"]:-}
             if [[ -n "$key" && -z "${CHECK_RERUN:-}" && -f "$memo_dir/$phase-$module" &&
                 "$(<"$memo_dir/$phase-$module")" == "$key" ]]; then
@@ -872,7 +860,7 @@ record() {
     local seconds=$((SECONDS - began))
     lane_cpu
     echo "$seconds $((cpu - cpu_began)) $current${1:+ ($1)}" >>"$times"
-    echo "$action: $current ${1:-passed} in ${seconds}s" >&3
+    say "$action: $current ${1:-passed} in ${seconds}s" >&3
 }
 cancelled() {
     [[ -n "$current" ]] || return 0
@@ -896,11 +884,13 @@ report() {
     done
     rows+=("$SECONDS $total whole run")
     [[ -z "${CHECK_TIMES:-}" ]] || printf '%s\n' "${rows[@]}" >"$CHECK_TIMES"
-    echo "$action: wall and CPU seconds per module" >&2
-    for row in "${rows[@]}"; do
-        read -r seconds cpu label <<<"$row"
-        printf '%6d %7d  %s\n' "$seconds" "$((cpu / 1000))" "$label" >&2
-    done
+    {
+        echo "$action: wall and CPU seconds per module"
+        for row in "${rows[@]}"; do
+            read -r seconds cpu label <<<"$row"
+            printf '%6d %7d  %s\n' "$seconds" "$((cpu / 1000))" "$label"
+        done
+    } | tee >&2
     [[ -n "${GITHUB_STEP_SUMMARY:-}" ]] || return 0
     {
         printf '| %s module | Wall seconds | CPU seconds |\n| --- | ---: | ---: |\n' "$action"
@@ -971,10 +961,12 @@ stopped() {
     local pid name
     for pid in "${!running[@]}"; do
         name=${running[$pid]}
-        if github; then echo "::error::$action: lane $name was still running"; else echo "$action: lane $name was still running" >&2; fi
-        processes "$pid"
-        tail -c 65536 "$logs/$name.log"
-        ! github || echo "::endgroup::"
+        if github; then say "::error::$action: lane $name was still running"; else say "$action: lane $name was still running" >&2; fi
+        {
+            processes "$pid"
+            tail -c 65536 "$logs/$name.log"
+            ! github || echo "::endgroup::"
+        } | tee
     done
 }
 
@@ -1032,7 +1024,7 @@ while true; do
             cancel
         fi
     fi
-    ((limit == 1)) || cat "$logs/$name.log"
+    ((limit == 1)) || tee <"$logs/$name.log"
 done
 
 # Name every failed module after all independent work has completed.
@@ -1040,7 +1032,7 @@ if ((${#failed[@]})); then
     for name in "${failed[@]}"; do
         failed_phases=$(sed -n 's/^[0-9]* [0-9]* \(.*\) (failed)$/\1/p' "$logs/$name.times")
         while IFS= read -r phase; do
-            if github; then echo "::error::$action: $phase failed"; else echo "$action: $phase failed" >&2; fi
+            if github; then say "::error::$action: $phase failed"; else say "$action: $phase failed" >&2; fi
         done <<<"${failed_phases:-${members[$name]# }}"
     done
     exit "$failed_status"

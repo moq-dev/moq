@@ -985,11 +985,12 @@ fn lineage_ends_at_the_listener_root() {
 	let leaf = lineage_leaf(&intermediate_issuer);
 
 	let lineage = |chain: &[&CertificateDer<'static>]| {
-		PeerIdentity {
-			provider: crypto::provider(),
-			chain: chain.iter().map(|cert| (*cert).clone()).collect(),
-			roots: Arc::from([stranger.clone(), root.clone()]),
-		}
+		PeerIdentity::new(
+			crypto::provider(),
+			chain.iter().map(|cert| (*cert).clone()).collect(),
+			&[stranger.clone(), root.clone()],
+			true,
+		)
 		.lineage()
 		.unwrap()
 	};
@@ -1076,12 +1077,201 @@ fn client_roots_keep_a_rotated_out_root() {
 	load(&new);
 	load(&new);
 	assert_eq!(roots.current().len(), 2, "a reloaded root is held once");
-	let peer = PeerIdentity {
-		provider,
-		chain: vec![leaf.clone()],
-		roots: roots.current(),
-	};
+	let peer = PeerIdentity::new(provider, vec![leaf.clone()], &roots.current(), true);
 	assert_eq!(peer.lineage().unwrap(), hashes(&[&leaf, &old]));
+}
+
+/// A certificate valid until `not_after`, and the issuer it signs with when it is a CA.
+fn dated(
+	parent: Option<&rcgen::Issuer<'_, rind_rcgen::KeyPair>>,
+	ca: bool,
+	not_after: i64,
+) -> (CertificateDer<'static>, rcgen::Issuer<'static, rind_rcgen::KeyPair>) {
+	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+	let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+	params.serial_number = Some(1u64.into());
+	params.not_before = ::time::OffsetDateTime::UNIX_EPOCH;
+	params.not_after = ::time::OffsetDateTime::from_unix_timestamp(not_after).unwrap();
+	if ca {
+		params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+	}
+	let cert = match parent {
+		Some(parent) => params.signed_by(&key, parent).unwrap(),
+		None => params.self_signed(&key).unwrap(),
+	};
+	(cert.into(), rcgen::Issuer::new(params, key))
+}
+
+/// [`trace`] at `now` against listener `roots`.
+fn traced(chain: &[&CertificateDer<'static>], roots: &[&CertificateDer<'static>], now: u64) -> Verdict {
+	let own = |certs: &[&CertificateDer<'static>]| certs.iter().map(|cert| (*cert).clone()).collect::<Vec<_>>();
+	let now = UnixTime::since_unix_epoch(std::time::Duration::from_secs(now));
+	trace(&crypto::provider(), &own(chain), &own(roots), true, now)
+}
+
+/// The chain ends with whichever certificate below the root ends first. The root's own
+/// dates never count, as TLS trusts it regardless.
+#[test]
+fn a_chain_ends_with_its_earliest_certificate() {
+	for (leaf_end, issuer_end, scoped_end, expected) in [
+		(3000, 4000, 5000, 3000),
+		(5000, 3000, 4000, 3000),
+		(5000, 4000, 3000, 3000),
+	] {
+		let (root, root_issuer) = dated(None, true, 1000);
+		let (scoped, scoped_issuer) = dated(Some(&root_issuer), true, scoped_end);
+		let (issuer, issuer_issuer) = dated(Some(&scoped_issuer), true, issuer_end);
+		let (leaf, _) = dated(Some(&issuer_issuer), false, leaf_end);
+		let chain = [&leaf, &issuer, &scoped];
+		let Verdict::Traced(trace) = traced(&chain, &[&root], 2000) else {
+			panic!("a valid chain traces");
+		};
+		assert_eq!(trace.lineage, hashes(&[&leaf, &issuer, &scoped, &root]));
+		assert_eq!(trace.expiry, wall(expected));
+
+		// Sending the root changes nothing.
+		let Verdict::Traced(sent) = traced(&[&leaf, &issuer, &scoped, &root], &[&root], 500) else {
+			panic!("a valid chain traces");
+		};
+		assert_eq!((sent.lineage, sent.expiry), (trace.lineage, trace.expiry));
+
+		assert!(
+			matches!(traced(&chain, &[&root], expected + 1), Verdict::Untraced(_)),
+			"a chain past its end does not trace"
+		);
+	}
+}
+
+/// A root's dates count where it sits below another root, and not where it ends the path.
+#[test]
+fn a_root_below_another_counts() {
+	let (root, root_issuer) = dated(None, true, 9000);
+	let (issuer, issuer_issuer) = dated(Some(&root_issuer), true, 3000);
+	let (leaf, _) = dated(Some(&issuer_issuer), false, 5000);
+	for (chain, now, lineage, expected) in [
+		(&[&leaf, &issuer][..], 2000, hashes(&[&leaf, &issuer, &root]), 3000),
+		(&[&leaf, &issuer][..], 4000, hashes(&[&leaf, &issuer]), 5000),
+		(&[&leaf][..], 2000, hashes(&[&leaf, &issuer]), 5000),
+	] {
+		let Verdict::Traced(trace) = traced(chain, &[&root, &issuer], now) else {
+			panic!("a valid chain traces");
+		};
+		assert_eq!((trace.lineage, trace.expiry), (lineage, wall(expected)));
+	}
+}
+
+/// A path that already ended is ignored while another still reaches the root.
+#[test]
+fn a_renewed_issuer_keeps_the_chain() {
+	let (root, root_issuer) = dated(None, true, 9000);
+	let (scoped, scoped_issuer) = dated(Some(&root_issuer), true, 8000);
+	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+	let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+	params.serial_number = Some(1u64.into());
+	params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+	params.not_before = ::time::OffsetDateTime::UNIX_EPOCH;
+	let mut issue = |not_after| -> CertificateDer<'static> {
+		params.not_after = ::time::OffsetDateTime::from_unix_timestamp(not_after).unwrap();
+		params.signed_by(&key, &scoped_issuer).unwrap().into()
+	};
+	let (old, renewed) = (issue(1000), issue(7000));
+	let (leaf, _) = dated(Some(&rcgen::Issuer::new(params, key)), false, 6000);
+
+	let Verdict::Traced(trace) = traced(&[&leaf, &old, &renewed, &scoped], &[&root], 2000) else {
+		panic!("the renewed path traces");
+	};
+	assert_eq!(trace.lineage, hashes(&[&leaf, &renewed, &scoped, &root]));
+	assert_eq!(trace.expiry, wall(6000));
+}
+
+/// A self-signed client certificate configured as a root still ends when it does.
+#[test]
+fn a_leaf_that_is_a_root_still_expires() {
+	let (leaf, _) = dated(None, false, 3000);
+	let Verdict::Traced(trace) = traced(&[&leaf], &[&leaf], 2000) else {
+		panic!("a trusted leaf traces");
+	};
+	assert_eq!(trace.lineage, hashes(&[&leaf]));
+	assert_eq!(trace.expiry, wall(3000));
+	assert!(matches!(traced(&[&leaf], &[&leaf], 3001), Verdict::Untraced(_)));
+}
+
+/// An identity keeps the verdict it was built with, so its list and end never change.
+#[test]
+fn an_identity_keeps_its_verdict() {
+	let (root, root_issuer) = dated(None, true, 1000);
+	let (leaf, _) = dated(Some(&root_issuer), false, 4_000_000_000);
+	let peer = PeerIdentity::new(
+		crypto::provider(),
+		vec![leaf.clone()],
+		std::slice::from_ref(&root),
+		true,
+	);
+	assert_eq!(peer.lineage().unwrap(), hashes(&[&leaf, &root]));
+	assert_eq!(peer.expiry(), Some(wall(4_000_000_000)));
+
+	// Already past its end when built.
+	let (ended, _) = dated(Some(&root_issuer), false, 1000);
+	let peer = PeerIdentity::new(crypto::provider(), vec![ended], &[root], true);
+	assert!(matches!(peer.lineage(), Err(Error::Lineage(_))));
+	assert_eq!(peer.expiry(), None);
+}
+
+/// Certificates no configured root vouches for cost the trace nothing, however many
+/// share the issuer's name or key.
+#[test]
+fn unrelated_certificates_do_not_affect_the_trace() {
+	let (root, root_issuer) = dated(None, true, 9000);
+	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+	let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+	params.serial_number = Some(1u64.into());
+	params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+	params.not_before = ::time::OffsetDateTime::UNIX_EPOCH;
+	params.not_after = ::time::OffsetDateTime::from_unix_timestamp(8000).unwrap();
+	let issuer: CertificateDer<'static> = params.signed_by(&key, &root_issuer).unwrap().into();
+	// The issuer's name and key, signed by someone else.
+	let (_, stranger) = dated(None, true, 9000);
+	let copies: Vec<CertificateDer<'static>> = (0..128u64)
+		.map(|serial| {
+			params.serial_number = Some((serial + 2).into());
+			params.signed_by(&key, &stranger).unwrap().into()
+		})
+		.collect();
+	let (leaf, _) = dated(Some(&rcgen::Issuer::new(params, key)), false, 7000);
+
+	let mut chain = vec![&leaf];
+	chain.extend(&copies);
+	chain.push(&issuer);
+	let Verdict::Traced(trace) = traced(&chain, &[&root], 2000) else {
+		panic!("unrelated certificates stopped the trace");
+	};
+	assert_eq!(trace.lineage, hashes(&[&leaf, &issuer, &root]));
+	assert_eq!(trace.expiry, wall(7000));
+}
+
+/// A chain holding more real issuers than the limit is refused, even when path building
+/// would skip them by name.
+#[test]
+fn lineage_refuses_too_many_issuers() {
+	let (root, root_issuer) = dated(None, true, 9000);
+	let (leaf, _) = dated(Some(&root_issuer), false, 7000);
+	let issuers: Vec<CertificateDer<'static>> = (0..=MAX_ISSUERS)
+		.map(|index| {
+			let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+			let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+			params.serial_number = Some(1u64.into());
+			params
+				.distinguished_name
+				.push(rcgen::DnType::CommonName, format!("issuer {index}"));
+			params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+			params.signed_by(&key, &root_issuer).unwrap().into()
+		})
+		.collect();
+	let mut chain = vec![&leaf];
+	chain.extend(&issuers);
+	assert!(matches!(traced(&chain, &[&root], 2000), Verdict::Untraced(_)));
+	chain.pop();
+	assert!(matches!(traced(&chain, &[&root], 2000), Verdict::Traced(_)));
 }
 
 /// Padding the chain until path building gives up is an error, never a lineage
@@ -1802,4 +1992,115 @@ fn released_listen_spellings_are_reported_not_applied() {
 	] {
 		assert!(reported.contains(line), "missing {line:?} from {reported}");
 	}
+}
+
+/// Write a certificate for `key` that expires at `not_after`.
+fn write_cert(path: &Path, key: &rind_rcgen::KeyPair, not_after: i64) {
+	let mut params = rcgen::CertificateParams::new(vec!["expiry.invalid".to_string()]).unwrap();
+	params.serial_number = Some(1u64.into());
+	params.not_after = ::time::OffsetDateTime::from_unix_timestamp(not_after).unwrap();
+	std::fs::write(path, params.self_signed(key).unwrap().pem()).unwrap();
+}
+
+/// A manually reloaded listener whose one certificate expires at `not_after`, and its key.
+fn expiring(dir: &Path, not_after: i64) -> (Listen, rind_rcgen::KeyPair) {
+	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+	let listen = Listen {
+		cert: vec![dir.join("cert.pem")],
+		key: vec![dir.join("key.pem")],
+		reload: Some(ReloadTrigger::default()),
+		..Default::default()
+	};
+	write_cert(&listen.cert[0], &key, not_after);
+	std::fs::write(
+		&listen.key[0],
+		pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
+	)
+	.unwrap();
+	(listen, key)
+}
+
+/// The one served certificate's expiry in Unix seconds.
+fn served_expiry(certificates: &Certificates) -> u64 {
+	let [cert] = &certificates.served()[..] else {
+		panic!("expected one certificate")
+	};
+	assert_eq!(cert.name.as_deref(), Some("expiry.invalid"));
+	assert_eq!(cert.fingerprint, certificates.fingerprints().pop());
+	let expiry = cert.expiry.unwrap();
+	expiry.saturating_duration_since(kio::clock::Wall::UNIX_EPOCH).as_secs()
+}
+
+/// How many expiry warnings were logged, each naming the certificate and when it expired.
+fn expiry_warnings(lines: &[&str], expected: usize) -> std::result::Result<(), String> {
+	let warnings: Vec<_> = lines
+		.iter()
+		.filter(|line| line.contains("serving an expired TLS certificate"))
+		.collect();
+	let detailed = warnings
+		.iter()
+		.all(|line| line.contains("WARN") && line.contains("expiry.invalid") && line.contains("not_after=1000000000"));
+	if warnings.len() == expected && detailed {
+		Ok(())
+	} else {
+		Err(format!("expected {expected} expiry warnings: {warnings:?}"))
+	}
+}
+
+/// An expired certificate still loads and serves, with one warning per load.
+#[tracing_test::traced_test]
+#[test]
+fn an_expired_certificate_warns_and_serves() {
+	let dir = tempfile::tempdir().unwrap();
+	let (mut listen, key) = expiring(dir.path(), 1_000_000_000);
+	let trigger = listen.reload.clone().unwrap();
+	let serve = listen.load().unwrap();
+	assert_eq!(served_expiry(&serve.certificates()), 1_000_000_000);
+	assert!(serve.0.certs.select(None).is_some());
+	logs_assert(|lines| expiry_warnings(lines, 1));
+
+	trigger.reload();
+	logs_assert(|lines| expiry_warnings(lines, 2));
+
+	// The default source reads the files again once its watch is up, and still warns once.
+	listen.reload = None;
+	let _watched = listen.load().unwrap();
+	logs_assert(|lines| expiry_warnings(lines, 3));
+
+	write_cert(&listen.cert[0], &key, 3_200_000_000);
+	trigger.reload();
+	assert_eq!(served_expiry(&serve.certificates()), 3_200_000_000);
+	assert_eq!(serve.certificates().reload_failures(), 0);
+}
+
+/// A bad rotation is counted and keeps the previous certificate, and a good one replaces it.
+#[test]
+fn a_failed_reload_is_counted_and_keeps_the_certificate() {
+	let dir = tempfile::tempdir().unwrap();
+	let (listen, key) = expiring(dir.path(), 2_000_000_000);
+	let trigger = listen.reload.clone().unwrap();
+	let serve = listen.load().unwrap();
+	let certificates = serve.certificates();
+	assert_eq!(certificates.reload_failures(), 0);
+
+	std::fs::write(&listen.cert[0], "broken").unwrap();
+	trigger.reload();
+	trigger.reload();
+	assert_eq!(certificates.reload_failures(), 2);
+	assert_eq!(served_expiry(&certificates), 2_000_000_000);
+
+	write_cert(&listen.cert[0], &key, 2_100_000_000);
+	trigger.reload();
+	assert_eq!(certificates.reload_failures(), 2);
+	assert_eq!(served_expiry(&certificates), 2_100_000_000);
+}
+
+#[test]
+fn a_fixed_handle_reports_each_certificate() {
+	let dir = tempfile::tempdir().unwrap();
+	let (listen, _) = expiring(dir.path(), 2_000_000_000);
+	let certificates = Certificates::from_pem(&std::fs::read(&listen.cert[0]).unwrap()).unwrap();
+	assert_eq!(served_expiry(&certificates), 2_000_000_000);
+	assert_eq!(certificates.reload_failures(), 0);
+	assert!(Certificates::default().served().is_empty());
 }

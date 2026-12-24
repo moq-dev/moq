@@ -24,6 +24,7 @@ import { Stream } from "../stream.ts";
 import { Timescale, Timestamp } from "../time.ts";
 import { closeUnwanted } from "../util/announce.ts";
 import { wireOf } from "../wire.ts";
+import { busy } from "./busy.test-util.ts";
 import { type AcceptProps, accept as acceptSession } from "./index.ts";
 import { Connection, resetShared } from "./pool.ts";
 import { type Backoff, pumpAnnounced, Redirects, Reload, type ReloadProps } from "./reload.ts";
@@ -404,49 +405,6 @@ test("an ended auth handle gives up instead of retrying", async () => {
 		await until(() => reload.error.peek() !== undefined);
 		expect(reload.error.peek()).toBe(aborted);
 		expect(servers.length).toBe(1);
-	} finally {
-		reload.close();
-	}
-});
-
-test("a page hide after give-up does not retry the failed URL", async () => {
-	const { win } = stubPage();
-
-	const url = new URL("https://example.com/");
-	let attempts = 0;
-	const stub = function StubWebTransport() {
-		attempts++;
-		// Refused before any session, so the URL's first attempt fails and the loop gives up.
-		const pair = createMockTransportPair(Lite.ALPN_06);
-		pair.server.close({ closeCode: SessionCode.Unauthorized, reason: "unauthorized" });
-		return pair.client;
-	};
-	stubTransport(stub);
-
-	const reload = new Reload({
-		enabled: true,
-		url,
-		websocket: { enabled: false },
-		backoff: { initial: Duration.millis(1), multiplier: 1, max: Duration.millis(1), timeout: null },
-	});
-
-	try {
-		await waitUntil(() => reload.error.peek() !== undefined);
-		const givenUp = attempts;
-		const err = reload.error.peek();
-
-		// Suspension shares sequence reset with give-up; resume must not look like a new
-		// sequence or it would clear `error` and redial a URL that already gave up.
-		win.dispatchEvent(new Event("pagehide"));
-		await settle();
-		win.dispatchEvent(new Event("pageshow"));
-		for (let i = 0; i < 20; i++) await settle();
-		expect(attempts).toBe(givenUp);
-		expect(reload.error.peek()).toBe(err);
-		expect(reload.closed.peek()).toBeUndefined();
-
-		reload.url.set(new URL("https://example.com/changed"));
-		await waitUntil(() => attempts > givenUp);
 	} finally {
 		reload.close();
 	}
@@ -2361,6 +2319,8 @@ test("a redirect from the draining WebSocket fallback outlives a replacement tha
 	const replacements: Promise<Session>[] = [];
 	const servers: Promise<Session>[] = [];
 	let fallback: WebTransport | undefined;
+	// What the fallback serves, which a subscription holds open so it drains rather than closing idle.
+	const served = new OriginProducer();
 	globalThis.WebTransport = function StubWebTransport(to: string | URL) {
 		if (blocked) {
 			const refused = Promise.reject(new Error("UDP blocked"));
@@ -2378,7 +2338,7 @@ test("a redirect from the draining WebSocket fallback outlives a replacement tha
 	(globalThis as { WebSocketStream?: unknown }).WebSocketStream = linkedWebSocketStream((socket, protocol) => {
 		const transport = Qmux.accept(socket, { protocol }) as unknown as WebTransport;
 		fallback = transport;
-		servers.push(transport.ready.then(() => accept(transport, url)));
+		servers.push(transport.ready.then(() => accept(transport, url, { publish: served.consume() })));
 	});
 
 	spyOn(console, "warn").mockImplementation(() => {});
@@ -2393,6 +2353,7 @@ test("a redirect from the draining WebSocket fallback outlives a replacement tha
 			await clock.advance(Duration.millis(100));
 		}
 		if (!fallback) throw new Error("no fallback session");
+		busy(reload.established.peek(), served);
 
 		blocked = false;
 		for (let i = 0; i < 20 && reload.established.peek()?.transport !== "webtransport"; i++) {
@@ -2413,6 +2374,153 @@ test("a redirect from the draining WebSocket fallback outlives a replacement tha
 		reload.close();
 		for (const server of servers) (await server.catch(() => undefined))?.abort();
 		globalThis.WebTransport = originalWebTransport;
+		(globalThis as { WebSocketStream?: unknown }).WebSocketStream = originalStream;
+	}
+});
+
+// https://github.com/moq-dev/moq/issues/10372: the replacement's handshake outlasts the whole
+// handover window, which starts only once it serves, and neither end's reader loses a frame.
+test("leaving the WebSocket fallback keeps subscriptions both ways", async () => {
+	using clock = manual();
+	const originalStream = (globalThis as { WebSocketStream?: unknown }).WebSocketStream;
+	spyOn(console, "warn").mockImplementation(() => {});
+	const url = new URL("https://fallback-readers.example.com/");
+	const handover = Duration.millis(2_000);
+
+	// The relay's origins, which every session it accepts shares, and the page's.
+	const down = new OriginProducer();
+	const up = new OriginProducer();
+	const page = { publish: new OriginProducer(), consume: new OriginProducer() };
+	const tracks = [down, page.publish].map((origin) =>
+		defined(publish(origin, Path.from("cam")).createTrack("video") ?? undefined),
+	);
+	let blocked = true;
+	const held = Promise.withResolvers<void>();
+	const transports: WebTransport[] = [];
+	const serve = (transport: WebTransport) => {
+		transports.push(transport);
+		void accept(transport, url, { publish: down.consume(), consume: up }).catch(() => {});
+	};
+	stubTransport(function StubWebTransport() {
+		if (blocked) {
+			const refused = Promise.reject(new Error("UDP blocked"));
+			refused.catch(() => {});
+			return { ready: refused, closed: refused, close() {} };
+		}
+		const pair = createMockTransportPair(Lite.ALPN_07);
+		// QUIC reaches the relay at once, but the MoQ handshake over it is slow.
+		void held.promise.then(() => serve(pair.server));
+		return pair.client;
+	});
+	(globalThis as { WebSocketStream?: unknown }).WebSocketStream = linkedWebSocketStream((socket, protocol) => {
+		const transport: unknown = Qmux.accept(socket, { protocol });
+		void (transport as WebTransport).ready.then(() => serve(transport as WebTransport));
+	});
+
+	const reload = new Reload({
+		url,
+		versions: [Lite.ALPN_07],
+		publish: page.publish.consume(),
+		consume: page.consume,
+		goaway: { handover },
+	});
+	const watched = [page.consume, up].map((origin) => origin.follow(Path.from("cam")));
+	const received: number[][] = [[], []];
+	const failed: unknown[] = [];
+	let sent = 0;
+	const write = async () => {
+		for (const track of tracks) {
+			track.writeFrame({ payload: new Uint8Array([sent]), timestamp: Timestamp.unscaled(sent) });
+		}
+		sent++;
+		await clock.advance(Duration.millis(100));
+	};
+	try {
+		for (let i = 0; i < 50 && watched.some((follow) => !follow.active.peek()); i++) {
+			await clock.advance(Duration.millis(100));
+		}
+		expect(reload.established.peek()?.transport).toBe("websocket");
+		watched.forEach((follow, i) => {
+			const reader = defined(follow.active.peek()).track("video").subscribe().ordered();
+			void (async () => {
+				for (let frame = await reader.readFrame(); frame; frame = await reader.readFrame()) {
+					received[i]?.push(Number(frame.group));
+				}
+			})().catch((err: unknown) => failed.push(err));
+		});
+		await clock.advance(Duration.millis(100));
+		await write();
+
+		const fallback = reload.established.peek();
+		blocked = false;
+		// Long past the probe and then the whole handover window, all on the fallback.
+		for (let i = 0; i < 150; i++) await write();
+		expect(reload.established.peek()).toBe(fallback);
+		held.resolve();
+		for (let i = 0; i < 50 && reload.established.peek() === fallback; i++) await write();
+		expect(reload.established.peek()?.transport).toBe("webtransport");
+		for (let i = 0; i < 30; i++) await write();
+		expect(transports).toHaveLength(2);
+
+		expect(failed).toEqual([]);
+		const all = Array.from({ length: sent }, (_, i) => i);
+		expect(received).toEqual([all, all]);
+	} finally {
+		reload.close();
+		for (const follow of watched) follow.close();
+		for (const transport of transports) transport.close();
+		(globalThis as { WebSocketStream?: unknown }).WebSocketStream = originalStream;
+	}
+});
+
+// Leaving a fallback for the probe would end the session before it, which its readers still use.
+test("a fallback session is not left while its predecessor drains", async () => {
+	using clock = manual();
+	const originalStream = (globalThis as { WebSocketStream?: unknown }).WebSocketStream;
+	spyOn(console, "warn").mockImplementation(() => {});
+	const url = new URL("https://fallback-drains.example.com/");
+	const served = new OriginProducer();
+	const sockets: WebTransport[] = [];
+	let blocked = true;
+	stubTransport(function StubWebTransport() {
+		if (blocked) {
+			const refused = Promise.reject(new Error("UDP blocked"));
+			refused.catch(() => {});
+			return { ready: refused, closed: refused, close() {} };
+		}
+		const pair = createMockTransportPair(Lite.ALPN_07);
+		void accept(pair.server, url).catch(() => {});
+		return pair.client;
+	});
+	(globalThis as { WebSocketStream?: unknown }).WebSocketStream = linkedWebSocketStream((socket, protocol) => {
+		const accepted: unknown = Qmux.accept(socket, { protocol });
+		const transport = accepted as WebTransport;
+		// Only the first session serves the reader, so it has nowhere to move.
+		const publish = sockets.push(transport) === 1 ? served : new OriginProducer();
+		void transport.ready.then(() => accept(transport, url, { publish: publish.consume() })).catch(() => {});
+	});
+	const reload = new Reload({ url, versions: [Lite.ALPN_07], goaway: { handover: Duration.millis(60_000) } });
+	try {
+		for (let i = 0; i < 50 && !reload.established.peek(); i++) await clock.advance(Duration.millis(100));
+		const first = defined(reload.established.peek());
+		busy(first, served);
+		await clock.advance(Duration.millis(2_000));
+		const stream = await Stream.open(defined(sockets[0]), { version: Lite.Version.DRAFT_07 });
+		await stream.writer.u53(Lite.StreamId.Goaway);
+		await new Lite.Goaway("").encode(stream.writer, Lite.Version.DRAFT_07);
+		for (let i = 0; i < 50 && reload.established.peek() === first; i++) await clock.advance(Duration.millis(100));
+		expect(reload.established.peek()?.transport).toBe("websocket");
+
+		blocked = false;
+		for (let i = 0; i < 50; i++) await clock.advance(Duration.millis(1_000));
+		expect(first.closed.peek()).toBeUndefined();
+		expect(reload.established.peek()?.transport).toBe("websocket");
+		for (let i = 0; i < 20; i++) await clock.advance(Duration.millis(1_000));
+		expect(first.closed.peek()).not.toBeUndefined();
+		expect(reload.established.peek()?.transport).toBe("webtransport");
+	} finally {
+		reload.close();
+		for (const transport of sockets) transport.close();
 		(globalThis as { WebSocketStream?: unknown }).WebSocketStream = originalStream;
 	}
 });
@@ -2561,51 +2669,6 @@ test("resume when already visible reconnects immediately", async () => {
 	} finally {
 		reload.close();
 		for (const server of servers) (await server.catch(() => undefined))?.abort();
-	}
-});
-
-test("give-up survives freeze, resume, visibilitychange, and online", async () => {
-	const { win, doc } = stubPage();
-	using clock = manual();
-	const url = new URL("https://example.com/");
-	let attempts = 0;
-
-	stubTransport(function StubWebTransport() {
-		attempts++;
-		const pair = createMockTransportPair(Lite.ALPN_06);
-		pair.server.close({ closeCode: SessionCode.Unauthorized, reason: "unauthorized" });
-		return pair.client;
-	});
-	spyOn(console, "warn").mockImplementation(() => {});
-
-	const reload = new Reload({
-		enabled: true,
-		url,
-		websocket: { enabled: false },
-		backoff: { initial: Duration.millis(10), multiplier: 1, max: Duration.millis(10), timeout: null },
-	});
-	try {
-		const err = await clock.drive(waitFor(reload.error, (error) => error !== undefined));
-		const givenUp = attempts;
-
-		doc.hidden = true;
-		doc.dispatchEvent(new Event("freeze"));
-		await settle();
-		doc.dispatchEvent(new Event("resume"));
-		await settle();
-		doc.hidden = false;
-		doc.dispatchEvent(new Event("visibilitychange"));
-		await settle();
-		doc.dispatchEvent(new Event("resume"));
-		await settle();
-		win.dispatchEvent(new Event("online"));
-		await clock.advance(Duration.millis(100));
-
-		expect(attempts).toBe(givenUp);
-		expect(reload.error.peek()).toBe(err);
-		expect(reload.closed.peek()).toBeUndefined();
-	} finally {
-		reload.close();
 	}
 });
 

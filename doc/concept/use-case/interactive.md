@@ -45,5 +45,11 @@ That bidder may have less time to react than someone on WebTransport.
 
 Give each lot a common closing time on the server's clock. Have the app
 show a countdown against that clock and the server decide which bids
-arrived in time. Waiting for the auctioneer's “sold” to play would give
+arrived in time. Waiting for the auctioneer's "sold" to play would give
 each viewer a different deadline.
+
+## How to build it
+
+- **Ingest & fan-out**: publish from [OBS](/bin/obs), [SRT](/bin/srt), or [`<moq-publish>`](/lib/js/publish) into [moq-relay](/bin/relay/).
+- **Browser viewer**: embed [`<moq-watch delay="300ms">`](/lib/js/watch) and subscribe to your state track with [`@moq/json`](/lib/js/json).
+- **Auth & reference demo**: grant viewers subscribe-only (or per-bidder publish prefixes) with [Authentication](/guide/auth); see [MoQ Boy](/bin/demo#moq-boy) and [relay-free interactive video](/bin/demo#relay-free-interactive-video) for working examples.

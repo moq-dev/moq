@@ -76,6 +76,14 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 		}
 	}
 
+	/// An empty buffer like this one was built, at another `delay`.
+	pub fn resized(&self, delay: Duration) -> Self {
+		let mut resized = Self::new(delay);
+		resized.active.replay = self.active.replay;
+		resized.active.max_bytes = self.active.max_bytes;
+		resized
+	}
+
 	#[cfg(test)]
 	pub fn replay(mut self) -> Self {
 		self.active = self.active.replay();
@@ -349,7 +357,8 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 			.map_or(Duration::ZERO, |(old, new)| old.saturating_duration_since(new));
 		tracing::debug!(target: "moq_mux::container::ts::handoff", phase = "commit-clock", now = ?kio::clock::now(), old_released = ?self.active.released, new_first = ?first, ?shift, old_clock = ?self.active.clock.map(|clock| (clock.anchor, clock.base, clock.generation)), new_clock = ?engine.clock.map(|clock| (clock.anchor, clock.base, clock.generation)));
 		let offset = self.active.clock.map_or(0, |clock| clock.generation + 1);
-		for clock in [&mut engine.clock, &mut engine.previous].into_iter().flatten() {
+		let previous = engine.previous.as_mut().map(|previous| &mut previous.clock);
+		for clock in engine.clock.as_mut().into_iter().chain(previous) {
 			clock.anchor = clock.anchor.checked_add(shift).ok_or(moq_net::TimeOverflow)?;
 			clock.generation += offset;
 		}
@@ -375,6 +384,7 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 			.transpose()?
 			.max(self.active.released);
 		engine.tracks.append(&mut self.active.tracks);
+		engine.rescan();
 		let old = std::mem::replace(&mut self.active, engine);
 		self.handoff = Some(Box::new(Handoff::Committed(Committed { keys, old })));
 		Ok(())
@@ -401,6 +411,8 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 				.tracks
 				.extract_if(.., |key, _| !keys.contains(key))
 				.collect();
+			debug_assert!(old.is_empty(), "a retired track holds frames");
+			old.rescan();
 			self.active = old;
 		}
 	}
@@ -692,7 +704,7 @@ pub(crate) struct Engine<K, T> {
 	clock: Option<Clock>,
 	/// The generation before it, for a track the restart has not reached yet, until the
 	/// current generation's first frame goes out.
-	previous: Option<Clock>,
+	previous: Option<Previous<K>>,
 	/// The next generation's frames, held while its clock is acquired.
 	acquire: Option<Acquire<K, T>>,
 	tracks: BTreeMap<K, Track<T>>,
@@ -715,8 +727,10 @@ pub(crate) struct Engine<K, T> {
 	/// of its decode time a source sends each track belongs to its mux, not to one generation,
 	/// so a new generation keeps the track sent latest at the delay even before that track
 	/// reaches it, and a step that does not hear that track still measures against it.
-	leads: BTreeMap<K, VecDeque<f64>>,
+	leads: BTreeMap<K, Leads>,
 	timer: Option<Pin<Box<Sleep>>>,
+	/// Wakes [`Self::poll_starved`] once a track that ended has been empty for its grace.
+	starve_timer: Option<Pin<Box<Sleep>>>,
 	dropped: u64,
 	trimmed: u64,
 	/// Steps at which the source's clock ran further off ours than the clock may follow, though
@@ -768,6 +782,32 @@ struct Behind {
 	since: Instant,
 	/// How far behind, in seconds: the feed's backlog may drain that far ahead of the clock.
 	lagged: f64,
+}
+
+/// A track's last [`LEADS`] leads and their median, which is read several times a frame but
+/// moves only as a steering step adds a lead.
+struct Leads {
+	recent: VecDeque<f64>,
+	median: f64,
+}
+
+impl Leads {
+	fn new(lead: f64) -> Self {
+		Self {
+			recent: VecDeque::from([lead]),
+			median: lead,
+		}
+	}
+
+	fn push(&mut self, lead: f64) {
+		self.recent.push_back(lead);
+		if self.recent.len() > LEADS {
+			self.recent.pop_front();
+		}
+		let mut sorted: Vec<f64> = self.recent.iter().copied().collect();
+		let middle = sorted.len() / 2;
+		self.median = *sorted.select_nth_unstable_by(middle, f64::total_cmp).1;
+	}
 }
 
 /// How long a lag must keep growing through one hold after another, at the least, before
@@ -828,6 +868,50 @@ struct Clock {
 	/// It was re-acquired on a lag past the delay and has not steered since: a lag that
 	/// outlasts the delay again on it is one the re-acquisition did not fix.
 	resynced: bool,
+}
+
+/// The clock the current generation replaced, kept until that generation's first frame goes out,
+/// so none it queued has gone out yet.
+struct Previous<K> {
+	clock: Clock,
+	/// The deadlines queued on the current generation.
+	queued: Earliest<K>,
+}
+
+/// The earliest deadline each track has queued on one generation, and the earliest of them all.
+struct Earliest<K> {
+	tracks: BTreeMap<K, Instant>,
+	order: BTreeSet<(Instant, K)>,
+}
+
+impl<K: Ord + Clone> Earliest<K> {
+	fn new() -> Self {
+		Self {
+			tracks: BTreeMap::new(),
+			order: BTreeSet::new(),
+		}
+	}
+
+	/// `key` queued a frame due at `deadline`.
+	fn insert(&mut self, key: K, deadline: Instant) {
+		if self.tracks.get(&key).is_some_and(|earliest| *earliest <= deadline) {
+			return;
+		}
+		self.remove(&key);
+		self.tracks.insert(key.clone(), deadline);
+		self.order.insert((deadline, key));
+	}
+
+	/// `key` dropped everything it had queued.
+	fn remove(&mut self, key: &K) {
+		if let Some((key, deadline)) = self.tracks.remove_entry(key) {
+			self.order.remove(&(deadline, key));
+		}
+	}
+
+	fn first(&self) -> Option<Instant> {
+		self.order.first().map(|(deadline, _)| *deadline)
+	}
 }
 
 /// What opened an acquisition, which decides how it ends.
@@ -1225,7 +1309,44 @@ struct Track<T> {
 	/// When its unbroken run of frames missing their deadline began, while the last one did, since
 	/// its timeline last moved.
 	late: Option<Instant>,
+	/// What it dropped for its deadline, while no frame of it has gone out.
+	starved: Option<Starved>,
 }
+
+/// What a track dropped before any frame of it went out ([`Engine::poll_starved`]).
+#[derive(Clone, Copy)]
+struct Starved {
+	/// When the first and the last of it were read.
+	since: Instant,
+	last: Instant,
+	/// How many of them were sync frames, each one a start the track missed.
+	syncs: u32,
+}
+
+impl Starved {
+	/// Count a dropped frame read at `read`.
+	fn count(starved: &mut Option<Self>, read: Instant, sync: bool) {
+		let starved = starved.get_or_insert(Self {
+			since: read,
+			last: read,
+			syncs: 0,
+		});
+		starved.last = starved.last.max(read);
+		starved.syncs = starved.syncs.saturating_add(u32::from(sync));
+	}
+
+	/// Whether the track keeps missing its start under `delay` rather than riding out its join or
+	/// a stall: it missed [`STARTS`] over the time a lag may grow ([`growth`]), or everything for a
+	/// [`RATE_WINDOW`], as video refreshed without keyframes, which gets no other start.
+	fn sustained(&self, delay: Duration) -> bool {
+		let span = self.last.saturating_duration_since(self.since);
+		(self.syncs >= STARTS && span >= growth(delay)) || span >= Duration::from_secs_f64(RATE_WINDOW)
+	}
+}
+
+/// How many sync frames a track misses before it counts as [starved](Starved::sustained): the one a
+/// joiner is handed already old, one a stall may cost, and one neither explains.
+const STARTS: u32 = 3;
 
 impl<K: Ord + Clone, T> Engine<K, T> {
 	pub fn new(delay: Duration) -> Self {
@@ -1244,6 +1365,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			steer: Steer::default(),
 			leads: BTreeMap::new(),
 			timer: None,
+			starve_timer: None,
 			dropped: 0,
 			trimmed: 0,
 			out_of_tolerance: 0,
@@ -1437,7 +1559,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	/// on that clock, and due no later than the current generation's first frame, so the
 	/// generations still go out in turn.
 	fn lagging(&self, key: &K, arrival: &Arrival<T>) -> Option<Clock> {
-		let previous = self.previous?;
+		let previous = self.previous.as_ref()?.clock;
 		let track = self.tracks.get(key)?;
 		let deadline = self.deadline(&previous, arrival.decode);
 		let lags = track.generation == previous.generation
@@ -1447,15 +1569,44 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		lags.then_some(previous)
 	}
 
-	/// The earliest deadline queued on the current generation.
+	/// The earliest deadline queued on the current generation, while the previous clock is kept.
 	fn opened(&self) -> Option<Instant> {
-		let generation = self.clock?.generation;
-		self.tracks
-			.values()
-			.flat_map(|track| &track.queue)
-			.filter(|(queued, ..)| *queued == generation)
-			.map(|(_, _, deadline, ..)| *deadline)
-			.min()
+		let first = self.previous.as_ref()?.queued.first();
+		debug_assert_eq!(first, self.current().map(|(_, deadline)| deadline).min());
+		first
+	}
+
+	/// The track and deadline of every frame queued on the current generation.
+	fn current(&self) -> impl Iterator<Item = (&K, Instant)> {
+		let generation = self.clock.map(|clock| clock.generation);
+		self.tracks.iter().flat_map(move |(key, track)| {
+			(track.queue.iter())
+				.filter(move |(queued, ..)| Some(*queued) == generation)
+				.map(move |(_, _, deadline, ..)| (key, *deadline))
+		})
+	}
+
+	/// Recompute [`Self::opened`] from the queues, after frames left them or moved some way other
+	/// than [`Self::queue`].
+	fn rescan(&mut self) {
+		if self.previous.is_none() {
+			return;
+		}
+		let mut queued = Earliest::new();
+		for (key, deadline) in self.current() {
+			queued.insert(key.clone(), deadline);
+		}
+		if let Some(previous) = &mut self.previous {
+			previous.queued = queued;
+		}
+	}
+
+	/// Open the next generation on `clock`, keeping the one it replaces.
+	fn replace(&mut self, clock: Clock) {
+		self.previous = self.clock.replace(clock).map(|clock| Previous {
+			clock,
+			queued: Earliest::new(),
+		});
 	}
 
 	/// Whether a frame moves its track off the clock: a restart, unless the track is crossing
@@ -1694,7 +1845,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		for (key, frame) in acquire.freshest() {
 			if let Some(deadline) = self.deadline(&clock, frame.decode) {
 				let lead = since(frame.read, deadline) as f64 / 1e9 - self.delay.as_secs_f64();
-				self.leads.entry(key.clone()).or_insert_with(|| VecDeque::from([lead]));
+				self.leads.entry(key.clone()).or_insert_with(|| Leads::new(lead));
 			}
 		}
 		// A moved timeline starts afresh, and a skip heard while acquiring it is on it, so is heard as
@@ -1706,7 +1857,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 				track.late = None;
 			}
 		}
-		self.previous = self.clock.replace(clock);
+		self.replace(clock);
 		self.steer = Steer::default();
 		for (key, frame) in acquire.frames {
 			let (deadline, stale) = self.judge(&clock, &frame, acquiring);
@@ -1779,6 +1930,8 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		if let Some(deadline) = deadline.filter(|_| !stale && !self.delay.is_zero()) {
 			self.spare(arrival.read, since(arrival.arrived, deadline) as f64 / 1e9);
 		}
+		let current = self.clock.is_some_and(|clock| clock.generation == generation);
+		let mut opening = (self.previous.as_mut()).map(|previous| (&mut previous.queued, key.clone()));
 		let track = self.tracks.entry(key).or_insert_with(|| Track {
 			queue: VecDeque::new(),
 			read_timer: None,
@@ -1791,6 +1944,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			started: false,
 			lost: false,
 			late: None,
+			starved: None,
 		});
 		track.restart = arrival.restart;
 		track.decode = arrival.decode;
@@ -1798,7 +1952,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		track.generation = generation;
 		// A skip renews a fast feed's exemption only on the timeline it is on: queued on an earlier
 		// generation, it may be an old timeline's, whose decode times mean nothing on this one.
-		if arrival.delivered.gap && self.clock.is_some_and(|clock| clock.generation == generation) {
+		if arrival.delivered.gap && current {
 			self.fed.gap = Some(arrival.decode.as_nanos() as f64 / 1e9);
 		}
 		let missed = !self.delay.is_zero() && deadline.is_none_or(|deadline| deadline < arrival.arrived);
@@ -1838,6 +1992,9 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 					},
 				));
 				self.horizon = self.horizon.max(Some(deadline));
+				if let Some((queued, key)) = opening.take_if(|_| current) {
+					queued.insert(key, deadline);
+				}
 				Push::Queued
 			}
 			// Past the deadline, or so far off the clock that no instant holds it.
@@ -1862,8 +2019,12 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			_ if track.admit != Admit::Waiting => self.trimmed += 1,
 			_ => {
 				self.trimmed += 1 + track.queue.len() as u64;
+				Starved::count(&mut track.starved, arrival.read, arrival.sync);
 				track.queue.clear();
 				track.bytes = 0;
+				if let Some((queued, key)) = opening {
+					queued.remove(&key);
+				}
 			}
 		}
 		push
@@ -1998,11 +2159,11 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			base = unheard + (phase - placed);
 		}
 		for (key, (track, _)) in &floor.tracks {
-			let leads = self.leads.entry(key.clone()).or_default();
-			leads.push_back(track - phase + base);
-			if leads.len() > LEADS {
-				leads.pop_front();
-			}
+			let lead = track - phase + base;
+			self.leads
+				.entry(key.clone())
+				.and_modify(|leads| leads.push(lead))
+				.or_insert_with(|| Leads::new(lead));
 		}
 		self.steer.steered += elapsed * clock.drift;
 		let window = |series: &mut VecDeque<(f64, f64)>| {
@@ -2118,7 +2279,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 				since: arrival.read,
 				lagged: since(anchor, lagged.anchor) as f64 / 1e9,
 			});
-			self.previous = self.clock.replace(lagged);
+			self.replace(lagged);
 			self.steer = Steer::default();
 		}
 		Ok(())
@@ -2183,7 +2344,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	/// When a frame of `generation` decoding at `decode` goes out: on the current clock, or on the
 	/// previous one while that generation's tail is still going out.
 	pub fn at(&self, generation: u64, decode: Decode) -> Option<Instant> {
-		let clock = [self.clock, self.previous]
+		let clock = [self.clock, self.previous.as_ref().map(|previous| previous.clock)]
 			.into_iter()
 			.flatten()
 			.find(|clock| clock.generation == generation)?;
@@ -2269,9 +2430,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	/// How much more slack a track has than the track sent latest, in seconds: the median of
 	/// its last [`LEADS`], so a spell of queueing does not move it.
 	fn lead(&self, key: &K) -> Option<f64> {
-		let mut leads: Vec<f64> = self.leads.get(key)?.iter().copied().collect();
-		leads.sort_by(f64::total_cmp);
-		Some(leads[leads.len() / 2])
+		Some(self.leads.get(key)?.median)
 	}
 
 	/// When `acquire` ends: a track not yet heard from may be the one sent latest, so until
@@ -2429,9 +2588,61 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			}
 			match track.started {
 				true => self.dropped += lost,
-				false => self.trimmed += lost,
+				false => {
+					self.trimmed += lost;
+					Starved::count(&mut track.starved, kio::clock::now(), false);
+				}
 			}
 			track.admit = admit;
+		}
+		self.rescan();
+	}
+
+	/// Whether every frame of `key` dropped for its deadline so far, with none waiting to go out.
+	pub fn starved<Q: Ord + ?Sized>(&self, key: &Q) -> bool
+	where
+		K: Borrow<Q>,
+	{
+		let starved = |track: &Track<T>| !track.started && track.starved.is_some();
+		self.tracks.get(key).is_some_and(starved) && !self.holds(key)
+	}
+
+	/// The first track to write nothing for good: every start it was given missed its deadline for
+	/// longer than a join or a stall explains ([`Starved::sustained`]), or it ended and nothing
+	/// continued it within [`growth`]. `ended` says whether a track ended, or `None` for one that
+	/// may stay empty.
+	pub fn poll_starved(&mut self, waiter: &kio::Waiter, ended: impl Fn(&K) -> Option<bool>) -> Poll<K> {
+		loop {
+			let now = kio::clock::now();
+			let mut wake: Option<Instant> = None;
+			for (key, track) in &self.tracks {
+				let Some(starved) = track.starved.filter(|_| self.starved(key)) else {
+					continue;
+				};
+				let Some(ended) = ended(key) else {
+					continue;
+				};
+				let end = starved.last.saturating_add(growth(self.delay));
+				if starved.sustained(self.delay) || (ended && now >= end) {
+					return Poll::Ready(key.clone());
+				}
+				if ended {
+					wake = Some(wake.map_or(end, |wake| wake.min(end)));
+				}
+			}
+			let Some(wake) = wake else {
+				self.starve_timer = None;
+				return Poll::Pending;
+			};
+			let timer = self
+				.starve_timer
+				.get_or_insert_with(|| Box::pin(kio::clock::sleep_until(wake)));
+			if timer.deadline() != wake {
+				timer.as_mut().reset(wake);
+			}
+			if waiter.poll_future(timer.as_mut()).is_pending() {
+				return Poll::Pending;
+			}
 		}
 	}
 
@@ -2442,6 +2653,21 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	{
 		let (_, _, _, item, ..) = self.tracks.get(key)?.queue.front()?;
 		Some(item)
+	}
+
+	/// Every frame of `key` held, in arrival order: those queued, then those a clock is still
+	/// being acquired for.
+	pub fn held<'a, Q: Ord + ?Sized>(&'a self, key: &'a Q) -> impl Iterator<Item = &'a T>
+	where
+		K: Borrow<Q>,
+	{
+		let queued = self.tracks.get(key).into_iter().flat_map(|track| &track.queue);
+		let acquiring = self.acquire.iter().flat_map(|acquire| &acquire.frames);
+		queued.map(|(_, _, _, item, ..)| item).chain(
+			acquiring
+				.filter(move |(held, _)| held.borrow() == key)
+				.map(|(_, arrival)| &arrival.item),
+		)
 	}
 
 	/// Whether the next frame queued of `key` follows one this buffer dropped after the track
@@ -2708,6 +2934,14 @@ mod turnaround;
 #[cfg(test)]
 #[path = "jitter/backlog.rs"]
 mod backlog;
+
+#[cfg(test)]
+#[path = "jitter/leads.rs"]
+mod leads;
+
+#[cfg(test)]
+#[path = "jitter/opened.rs"]
+mod opened;
 
 #[cfg(test)]
 mod tests {
@@ -5913,7 +6147,7 @@ mod tests {
 			!buffer.full(&2, &kio::Waiter::noop()),
 			"the future tail only stops its own track"
 		);
-		buffer.leads.insert(1, VecDeque::from([0.2]));
+		buffer.leads.insert(1, Leads::new(0.2));
 		assert!(
 			!buffer.full(&1, &kio::Waiter::noop()),
 			"a track sent ahead keeps its measured lead"

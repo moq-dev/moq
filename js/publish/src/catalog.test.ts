@@ -64,6 +64,22 @@ test("catalog producer refuses an ID naming both a video and an audio rendition"
 	).toThrow(Catalog.DuplicateRendition);
 });
 
+test("catalog producer keeps its catalog when an edit passes a limit", () => {
+	const catalog = new CatalogProducer();
+	catalog.mutate((c) => {
+		c.first = 1;
+	});
+	expect(() =>
+		catalog.mutate((c) => {
+			c.pad = "x".repeat(1024 * 1024);
+		}),
+	).toThrow(Catalog.TooLarge);
+	catalog.mutate((c) => {
+		expect(c.first).toBe(1);
+		expect(c.pad).toBeUndefined();
+	});
+});
+
 test("catalog producer computes each entry version from the fields it uses", async () => {
 	const catalog = new CatalogProducer();
 	const effect = new Effect();

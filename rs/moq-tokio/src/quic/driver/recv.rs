@@ -248,6 +248,11 @@ impl Stream {
 		}
 	}
 
+	/// Whether a read reached the stream's end, which returned its stream credit to the peer.
+	pub(crate) fn is_ended(&self) -> bool {
+		self.reader.end != End::Reading
+	}
+
 	/// Resolves once every byte up to the stream's end was read: `None` at a finish, including
 	/// an empty stream's, or `Some` with the reset's code once the bytes it still delivers were.
 	///
@@ -462,11 +467,11 @@ impl Drop for Stream {
 		let Some(mut conn) = reader.conn.state.lock_for_drop() else {
 			return;
 		};
-		if reader.end != End::Reading || conn.is_lost() {
+		if reader.end != End::Reading {
 			return;
 		}
 
-		// Fails harmlessly once the stream is gone.
+		// Frees the unread data, on a lost connection too. Fails harmlessly once the stream is gone.
 		let _ = conn.inner.recv_stream(reader.id).stop(reader.drop_stop);
 	}
 }

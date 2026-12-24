@@ -4367,7 +4367,7 @@ test("a refill reaching a mid-group end resolves the cut", async () => {
 test("a late subscriber sees an abort after the legacy feed finished with a recovery open", () => {
 	const producer = receivedTrack();
 	const reader = producer.subscribe();
-	hooks.receiveGroup(producer, { start: 0n, offset: 0, fill: true });
+	hooks.receiveGroup(producer, { start: 0n, offset: 0, fill: Number.POSITIVE_INFINITY });
 	hooks.endTrack(producer, { group: 1n, frame: 0 });
 	hooks.settleTail(producer);
 	hooks.finishReaders(producer);
@@ -8734,8 +8734,9 @@ test("a fold finds the successor of the groups outside the window once", async (
 // empty, or yet to start), groups starting, the clock moving, budgets moving, and the cache evicting,
 // is only what each key's own successor puts past the budget then: a reader that folded asks for no
 // fewer keys than one that judges each key alone. Mirrors the Rust
-// `a_fold_writes_off_only_keys_stale_by_their_own_successor`.
-test("a fold writes off only keys stale by their own successor", async () => {
+// `a_fold_writes_off_only_keys_stale_by_their_own_successor`. Split by max age, one at or under
+// the budget writing a group off for good, so each part has its own time limit.
+test.each([null, 50, 100])("a fold writes off only keys stale by their own successor, max age %p", async (maxAge) => {
 	const KEYS = 120n;
 	type Op =
 		| { kind: "land"; key: bigint; form: "stamped" | "empty" | "open" }
@@ -8766,12 +8767,10 @@ test("a fold writes off only keys stale by their own successor", async () => {
 	);
 	await fc.assert(
 		fc.asyncProperty(
-			// A max age at or under the budget writes a group off for good, and a cache shorter than the
-			// budget lets go of groups still bounding the keys below them.
-			fc.constantFrom(null, 50, 100),
+			// A cache shorter than the budget lets go of groups still bounding the keys below them.
 			fc.constantFrom(150, 400),
 			fc.array(op, { minLength: 40, maxLength: 80 }),
-			async (maxAge, expiry, ops) => {
+			async (expiry, ops) => {
 				const clock = manual();
 				const producer = new TrackProducer("audio", {
 					timescale: Timescale.MILLI,
@@ -8790,7 +8789,9 @@ test("a fold writes off only keys stale by their own successor", async () => {
 				) {
 					for (const gap of this.gaps(0n, floor)) {
 						for (let key = gap.start; key < gap.end; key++) {
-							expect({ key, stale: hooks.staleAt(reader, key).expired() }).toEqual({ key, stale: true });
+							// A throw, not an `expect`: this checks thousands of keys.
+							if (!hooks.staleAt(reader, key).expired())
+								throw new Error(`the fold wrote off key ${key}, which is not stale`);
 						}
 					}
 					foldBelow.call(this, floor, judged);
@@ -8831,25 +8832,28 @@ test("a fold writes off only keys stale by their own successor", async () => {
 			},
 		),
 		{
-			numRuns: 200,
+			// 201 runs across the three max ages.
+			numRuns: 67,
 			// Seed -1986062983, reduced to the steps that retire key 1 while draining arrivals.
-			examples: [
-				[
-					50,
-					150,
-					[
-						{ kind: "land", key: 0n, form: "stamped" },
-						{ kind: "advance", ms: 1 },
-						{ kind: "budget", max: 20 },
-						{ kind: "land", key: 16n, form: "stamped" },
-						{ kind: "advance", ms: 20 },
-						{ kind: "land", key: 1n, form: "stamped" },
-						{ kind: "land", key: 66n, form: "stamped" },
-						{ kind: "land", key: 2n, form: "open" },
-						{ kind: "budget", max: 250 },
-					],
-				],
-			],
+			examples:
+				maxAge !== 50
+					? []
+					: [
+							[
+								150,
+								[
+									{ kind: "land", key: 0n, form: "stamped" },
+									{ kind: "advance", ms: 1 },
+									{ kind: "budget", max: 20 },
+									{ kind: "land", key: 16n, form: "stamped" },
+									{ kind: "advance", ms: 20 },
+									{ kind: "land", key: 1n, form: "stamped" },
+									{ kind: "land", key: 66n, form: "stamped" },
+									{ kind: "land", key: 2n, form: "open" },
+									{ kind: "budget", max: 250 },
+								],
+							],
+						],
 		},
 	);
 });

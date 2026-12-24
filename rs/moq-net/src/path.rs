@@ -44,7 +44,7 @@ impl From<Error> for DecodeError {
 	fn from(err: Error) -> Self {
 		match err {
 			Error::TooLong | Error::TooDeep => DecodeError::BoundsExceeded,
-			Error::EmptySegment | Error::InvalidEscape | Error::Wildcard | Error::Navigation => {
+			Error::EmptySegment | Error::InvalidEscape | Error::Wildcard | Error::Navigation | Error::ControlChar => {
 				DecodeError::InvalidValue
 			}
 			// `kixel_net::path::Error` is `#[non_exhaustive]`; map any new variants explicitly above.
@@ -61,6 +61,12 @@ impl From<Error> for DecodeError {
 /// gone, the limit counts every `/`, which is never fewer than the segments.
 pub(crate) fn wire_depth(path: &Path) -> usize {
 	path.as_str().split_terminator('/').count()
+}
+
+/// `rest` rooted at `base`, or `None` when no path this node can hold is that long or deep:
+/// each may fit alone where the two together do not.
+pub(crate) fn reroot(base: &Path, rest: &Path) -> Option<Path> {
+	(base.join(rest).ok()).filter(|path| wire_depth(path) <= Path::MAX_PARTS)
 }
 
 impl From<Error> for crate::Error {

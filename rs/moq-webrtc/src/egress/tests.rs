@@ -158,9 +158,9 @@ fn format(codec: Codec, pt: u8) -> Format {
 
 /// The video rendition and payload type a line negotiating `formats` serves.
 fn picked<'a>(source: &moq_mux::Source, catalog: &'a Catalog, formats: &[Format]) -> Option<(&'a str, u8)> {
-	let (rendition, format) = pick(source, catalog, formats)?;
-	let (name, _) = catalog.video.renditions.get_key_value(rendition.name())?;
-	Some((name.as_str(), *format.pt))
+	let best = candidates(source, catalog, formats).into_iter().next()?;
+	let (name, _) = catalog.video.renditions.get_key_value(best.rendition.name())?;
+	Some((name.as_str(), *best.format.pt))
 }
 
 #[test]
@@ -175,6 +175,12 @@ fn picks_the_best_opus_rendition_whatever_its_name() {
 			.consume(),
 	);
 	let mut catalog = Catalog::default();
+	let best = |catalog: &Catalog| {
+		candidates(&source, catalog, &[format(Codec::Opus, 111)])[0]
+			.rendition
+			.name()
+			.to_owned()
+	};
 
 	let opus = |bitrate: Option<u64>| {
 		let mut config = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
@@ -188,20 +194,17 @@ fn picks_the_best_opus_rendition_whatever_its_name() {
 	catalog.audio.renditions.insert("b".to_string(), louder);
 	catalog.audio.renditions.insert("c".to_string(), opus(Some(128_000)));
 
-	let (name, _) = pick_audio(&source, &catalog).unwrap();
-	assert_eq!(name, "c");
+	assert_eq!(best(&catalog), "c");
 
 	// A higher-bitrate Opus this source cannot reach loses to the best one it can.
 	let mut escaped = opus(Some(512_000));
 	escaped.broadcast = Some(Relative::new("../../source").unwrap());
 	catalog.audio.renditions.insert("d".to_string(), escaped);
-	let (name, _) = pick_audio(&source, &catalog).unwrap();
-	assert_eq!(name, "c");
+	assert_eq!(best(&catalog), "c");
 
 	// A disabled Opus rendition is never picked.
 	catalog.audio.renditions.get_mut("c").unwrap().enabled = false;
-	let (name, _) = pick_audio(&source, &catalog).unwrap();
-	assert_eq!(name, "a");
+	assert_eq!(best(&catalog), "a");
 }
 
 /// A live VP8 rendition `name` of `height` lines, registered in `catalog`.
@@ -716,6 +719,32 @@ async fn a_pending_subscription_keeps_the_line_serving() {
 	assert_eq!(written(&mut writes).await.as_ref(), b"low-2");
 }
 
+/// A line whose rendition references a broadcast nothing announces ends with the catalog, so it
+/// never holds the peer's session open, but waits for the broadcast until then.
+#[tokio::test(start_paused = true)]
+async fn an_unannounced_reference_ends_with_the_catalog() {
+	let origin = produce_origin();
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+	let mut config = VideoConfig::new(VideoCodec::VP8);
+	config.broadcast = Some(Relative::new("source").unwrap());
+	let _video = video(&mut broadcast, &mut catalog, "remote", config);
+
+	let mut egress = EgressSource::new(moq_mux::Source::new(origin.consume(), broadcast.consume()))
+		.await
+		.unwrap();
+	let mut writes = egress.take_writes();
+	egress.on_track(Mid::from("0"), vec![format(Codec::Vp8, 96)]).unwrap();
+	idle(&mut writes).await;
+
+	catalog.finish().unwrap();
+	egress.end();
+	let end = kio::clock::timeout(Duration::from_secs(1), writes.recv(true))
+		.await
+		.expect("the line outlived its catalog");
+	assert!(end.is_none());
+}
+
 /// An idle line ends with its session rather than holding its subscription.
 #[tokio::test(start_paused = true)]
 async fn a_closed_session_ends_an_idle_line() {
@@ -969,4 +998,466 @@ async fn replace_sibling(offline: bool, audio: bool, start: u64) {
 		replacement.write(frame(start + 266, b"resumed", true)).unwrap();
 		assert_eq!(written(&mut writes).await.as_ref(), b"resumed");
 	}
+}
+
+/// A line whose catalog ranks renditions best first, each the track `media` of a broadcast of
+/// its own named after it.
+struct Ranked {
+	video: bool,
+	origin: moq_net::origin::Producer,
+	_live: moq_net::origin::Route,
+	catalog: moq_mux::catalog::Producer,
+	egress: EgressSource,
+	writes: Writes,
+}
+
+/// A rendition's announced broadcast and its track.
+struct Rung {
+	route: moq_net::origin::Route,
+	media: moq_mux::container::Producer<moq_mux::catalog::hang::Wire>,
+}
+
+impl Rung {
+	/// Whether anything subscribes to the track.
+	fn wanted(&self) -> bool {
+		self.media.demand().wanted()
+	}
+
+	/// Send `payload`, which opens a group in audio and in video only as a keyframe.
+	fn send(&mut self, millis: u64, payload: &'static [u8], keyframe: bool) {
+		self.media.write(frame(millis, payload, keyframe)).unwrap();
+	}
+}
+
+impl Ranked {
+	/// A line for the renditions `names`, reading their broadcasts through `references`.
+	async fn new(
+		origin: moq_net::origin::Producer,
+		references: moq_net::origin::Consumer,
+		video: bool,
+		names: &[&str],
+	) -> Self {
+		let live = origin.route("live", Default::default()).unwrap();
+		let mut catalog = moq_mux::catalog::Producer::new(&mut live.broadcast().clone(), Default::default()).unwrap();
+		for (rank, name) in names.iter().enumerate() {
+			rank_rendition(&mut catalog, video, name, 1_000_000 - rank as u64);
+		}
+		let broadcast = origin.consume().request("live", None).await.unwrap();
+		let mut egress = EgressSource::new(moq_mux::Source::new(references, broadcast))
+			.await
+			.unwrap();
+		let writes = egress.take_writes();
+		let mut ranked = Self {
+			video,
+			origin,
+			_live: live,
+			catalog,
+			egress,
+			writes,
+		};
+		ranked.line("0", video);
+		ranked
+	}
+
+	fn line(&mut self, mid: &str, video: bool) {
+		let format = match video {
+			true => format(Codec::Vp8, 96),
+			false => Format {
+				clock_rate: Frequency::FORTY_EIGHT_KHZ,
+				..format(Codec::Opus, 111)
+			},
+		};
+		self.egress.on_track(Mid::from(mid), vec![format]).unwrap();
+	}
+
+	/// Announce a fresh identity of the broadcast `name`, serving its track.
+	fn publish(&self, name: &str) -> Rung {
+		let route = self.announce(name);
+		let media = media(&route, self.video, "media");
+		Rung { route, media }
+	}
+
+	/// Announce a fresh identity of the broadcast `name` without any track.
+	fn announce(&self, name: &str) -> moq_net::origin::Route {
+		announce(&self.origin, name)
+	}
+
+	/// The next write's payload and time, within the origin's update hold.
+	async fn next(&mut self) -> (Bytes, Duration) {
+		let request = kio::clock::timeout(Duration::from_secs(1), self.writes.recv(true))
+			.await
+			.expect("a frame is written")
+			.expect("the pump is alive");
+		(request.payload, request.time.into())
+	}
+
+	/// Require `payload` next.
+	async fn plays(&mut self, payload: &'static [u8]) {
+		assert_eq!(self.next().await.0, payload, "video: {}", self.video);
+	}
+
+	/// Outlast the origin's update hold, in which nothing is written.
+	async fn quiet(&mut self) {
+		let next = kio::clock::timeout(Duration::from_secs(1), self.writes.recv(true)).await;
+		assert!(
+			next.is_err(),
+			"unexpected write: {:?}",
+			next.unwrap().map(|w| w.payload)
+		);
+	}
+}
+
+fn announce(origin: &moq_net::origin::Producer, name: &str) -> moq_net::origin::Route {
+	let options = moq_net::origin::RouteOptions::default().with_identity(moq_net::Identity::random(), 0);
+	origin.route(name, options).unwrap()
+}
+
+fn media(
+	route: &moq_net::origin::Route,
+	video: bool,
+	name: &str,
+) -> moq_mux::container::Producer<moq_mux::catalog::hang::Wire> {
+	let kind = match video {
+		true => moq_mux::container::Kind::Video,
+		false => moq_mux::container::Kind::Audio,
+	};
+	let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
+	moq_mux::container::Producer::new(
+		route.broadcast().clone().create_track(name, info).unwrap(),
+		moq_mux::catalog::hang::Wire::legacy(kind),
+	)
+}
+
+/// List rendition `name`, the track `media` of the broadcast `name`.
+fn rank_rendition(catalog: &mut moq_mux::catalog::Producer, video: bool, name: &str, bitrate: u64) {
+	let mut catalog = catalog.modify(None).unwrap();
+	let broadcast = Some(Relative::new(name).unwrap());
+	if video {
+		let mut config = VideoConfig::new(VideoCodec::VP8);
+		config.container = hang::catalog::Container::Legacy;
+		config.track = Some("media".into());
+		(config.broadcast, config.bitrate) = (broadcast, Some(bitrate));
+		catalog.video.renditions.insert(name.into(), config);
+	} else {
+		let mut config = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
+		config.container = hang::catalog::Container::Legacy;
+		config.track = Some("media".into());
+		(config.broadcast, config.bitrate) = (broadcast, Some(bitrate));
+		catalog.audio.renditions.insert(name.into(), config);
+	}
+}
+
+/// A top rendition this session may not read yields to the next one at once.
+#[tokio::test(start_paused = true)]
+async fn a_reference_beyond_the_grant_falls_back() {
+	for video in [true, false] {
+		let origin = produce_origin();
+		let scope = moq_net::Prefixes::from("low".parse::<moq_net::Prefix>().unwrap());
+		let references = origin.consume().scope("", &scope).unwrap();
+		let top = announce(&origin, "top");
+		let top = media(&top, video, "media");
+		let low = announce(&origin, "low");
+		let mut low = Rung {
+			media: media(&low, video, "media"),
+			route: low,
+		};
+		let mut line = Ranked::new(origin, references, video, &["top", "low"]).await;
+		low.send(0, b"low-0", true);
+		assert_eq!(written(&mut line.writes).await.as_ref(), b"low-0");
+		assert!(!top.demand().wanted());
+	}
+}
+
+/// A top rendition whose broadcast is claimed but refused yields once refused, not before.
+#[tokio::test(start_paused = true)]
+async fn a_refused_broadcast_falls_back() {
+	for video in [true, false] {
+		let origin = produce_origin();
+		let claim = origin.claim("top", Default::default()).unwrap();
+		let mut line = Ranked::new(origin.clone(), origin.consume(), video, &["top", "low"]).await;
+		let mut low = line.publish("low");
+		low.send(0, b"low-0", true);
+		let request = kio::clock::timeout(Duration::from_secs(1), claim.requested())
+			.await
+			.expect("the top broadcast is requested")
+			.unwrap();
+		line.quiet().await;
+		assert!(!low.wanted());
+
+		request.reject(moq_net::Error::Stream(moq_net::StreamError::Unauthorized));
+		assert_eq!(written(&mut line.writes).await.as_ref(), b"low-0");
+
+		// The refused broadcast is still followed, so a publisher that answers takes over.
+		drop(claim);
+		let mut top = line.publish("top");
+		line.quiet().await;
+		top.send(33, b"top-1", true);
+		line.plays(b"top-1").await;
+	}
+}
+
+/// An unannounced top rendition yields as soon as discovery settles. Announced late, it takes
+/// the line at its first keyframe past the playhead while the lower one plays without a gap.
+#[tokio::test(start_paused = true)]
+async fn an_unannounced_rendition_falls_back_until_it_is_announced() {
+	for video in [true, false] {
+		let origin = produce_origin();
+		let references = origin.consume();
+		let low = announce(&origin, "low");
+		let mut low = Rung {
+			media: media(&low, video, "media"),
+			route: low,
+		};
+		let mut line = Ranked::new(origin, references, video, &["top", "low"]).await;
+		low.send(1000, b"low-0", true);
+		assert_eq!(written(&mut line.writes).await.as_ref(), b"low-0");
+
+		let mut top = line.publish("top");
+		// Its latest group is behind the playhead, so the line never steps back to it.
+		top.send(900, b"top-stale", true);
+		line.quiet().await;
+		assert!(top.wanted() && low.wanted());
+		low.send(1033, b"low-1", false);
+		line.quiet().await;
+		top.send(1033, b"top-1", true);
+		line.plays(b"top-1").await;
+		line.quiet().await;
+		assert!(top.wanted() && !low.wanted());
+		low.send(1066, b"low-2", true);
+		line.quiet().await;
+		top.send(1066, b"top-2", false);
+		line.plays(b"top-2").await;
+	}
+}
+
+/// Only the chosen rendition is subscribed. Losing it mid-play moves the line to the next one
+/// at once, skipping what already played, and its return takes the line back.
+#[tokio::test(start_paused = true)]
+async fn a_lost_rendition_falls_back_and_returns() {
+	for video in [true, false] {
+		let origin = produce_origin();
+		let references = origin.consume();
+		let mut line = Ranked::new(origin, references, video, &["top", "mid", "low"]).await;
+		let (mut top, mut mid, low) = (line.publish("top"), line.publish("mid"), line.publish("low"));
+		top.send(0, b"top-0", true);
+		mid.send(0, b"mid-0", true);
+		line.plays(b"top-0").await;
+		line.quiet().await;
+		assert!(top.wanted() && !mid.wanted() && !low.wanted());
+
+		drop(top);
+		line.quiet().await;
+		assert!(mid.wanted() && !low.wanted());
+		mid.send(33, b"mid-1", true);
+		line.plays(b"mid-1").await;
+
+		let mut top = line.publish("top");
+		line.quiet().await;
+		top.send(66, b"top-2", true);
+		let (payload, time) = line.next().await;
+		// The returning publisher shares the clock of what played meanwhile.
+		assert_eq!((payload.as_ref(), time), (&b"top-2"[..], Duration::from_millis(66)));
+		line.quiet().await;
+		assert!(!mid.wanted() && !low.wanted());
+	}
+}
+
+/// A rendition whose track ends falls back though its broadcast stays online, and is not
+/// subscribed again.
+#[tokio::test(start_paused = true)]
+async fn an_ended_track_falls_back() {
+	for video in [true, false] {
+		let origin = produce_origin();
+		let references = origin.consume();
+		let mut line = Ranked::new(origin, references, video, &["top", "low"]).await;
+		let (mut top, mut low) = (line.publish("top"), line.publish("low"));
+		top.send(0, b"top-0", true);
+		line.plays(b"top-0").await;
+		let _ended = top.media.finish().unwrap();
+		line.quiet().await;
+		assert!(low.wanted());
+		low.send(33, b"low-1", true);
+		line.plays(b"low-1").await;
+		// Nothing paces the line to a rendition it gave up on.
+		low.send(66, b"low-2", false);
+		line.plays(b"low-2").await;
+		drop(top.route);
+	}
+}
+
+/// A track that refuses its subscription is asked for once per publisher, whatever else the
+/// catalog changes, and the lower rendition plays throughout.
+#[tokio::test(start_paused = true)]
+async fn a_failed_subscription_is_not_retried() {
+	for video in [true, false] {
+		let origin = produce_origin();
+		let references = origin.consume();
+		let mut line = Ranked::new(origin, references, video, &["top", "low"]).await;
+		let mut low = line.publish("low");
+		let mut routes = Vec::new();
+		for publisher in 0..2 {
+			let route = line.announce("top");
+			let mut requests = route.broadcast().requests();
+			routes.push(route);
+			let request = kio::clock::timeout(Duration::from_secs(1), requests.requested_track())
+				.await
+				.expect("the top track is requested")
+				.unwrap();
+			request.reject(moq_net::Error::Stream(moq_net::StreamError::App(1)));
+			for i in 0..3 {
+				rank_rendition(&mut line.catalog, video, "other", 1 + i);
+				low.send(publisher * 1000 + i * 33, b"low", i == 0);
+				line.plays(b"low").await;
+			}
+			let retried = kio::clock::timeout(Duration::from_secs(1), requests.requested_track()).await;
+			assert!(retried.is_err(), "a failed track was requested again");
+		}
+	}
+}
+
+/// A top rendition that comes and goes without ever sending never interrupts the lower one.
+#[tokio::test(start_paused = true)]
+async fn a_flapping_rendition_never_interrupts() {
+	for video in [true, false] {
+		let origin = produce_origin();
+		let references = origin.consume();
+		let mut line = Ranked::new(origin, references, video, &["top", "low"]).await;
+		let mut low = line.publish("low");
+		low.send(0, b"low", true);
+		line.plays(b"low").await;
+		for i in 0..5 {
+			let top = line.publish("top");
+			line.quiet().await;
+			assert!(top.wanted() && low.wanted());
+			low.send(33 + i * 33, b"low", false);
+			drop(top);
+			// Paced to the top rendition until it goes.
+			line.plays(b"low").await;
+			assert!(low.wanted());
+		}
+	}
+}
+
+/// Falling back to a publisher on another clock, such as after every source restarted, plays it
+/// right after what already played rather than freezing until its clock catches up.
+#[tokio::test(start_paused = true)]
+async fn a_fallback_on_another_clock_realigns() {
+	for video in [true, false] {
+		let origin = produce_origin();
+		let references = origin.consume();
+		let mut line = Ranked::new(origin, references, video, &["top", "low"]).await;
+		let mut top = line.publish("top");
+		top.send(100_000, b"top-0", true);
+		line.plays(b"top-0").await;
+		drop(top);
+		line.quiet().await;
+
+		let mut low = line.publish("low");
+		low.send(0, b"low-0", true);
+		line.quiet().await;
+		low.send(33, b"low-1", true);
+		let (payload, first) = line.next().await;
+		assert_eq!(payload.as_ref(), b"low-1");
+		assert!(first > Duration::from_secs(100) && first < Duration::from_millis(100_100));
+		low.send(66, b"low-2", false);
+		let (payload, second) = line.next().await;
+		assert_eq!(
+			(payload.as_ref(), second - first),
+			(&b"low-2"[..], Duration::from_millis(33))
+		);
+	}
+}
+
+/// A top rendition that restarts its clock still takes the line back from the one that plays
+/// meanwhile, right after what already played.
+#[tokio::test(start_paused = true)]
+async fn a_return_on_another_clock_realigns() {
+	for video in [true, false] {
+		let origin = produce_origin();
+		let references = origin.consume();
+		let mut line = Ranked::new(origin, references, video, &["top", "low"]).await;
+		let (mut top, mut low) = (line.publish("top"), line.publish("low"));
+		top.send(100_000, b"top-0", true);
+		line.plays(b"top-0").await;
+		drop(top);
+		line.quiet().await;
+		low.send(100_033, b"low-1", true);
+		line.plays(b"low-1").await;
+
+		let mut top = line.publish("top");
+		line.quiet().await;
+		top.send(0, b"top-1", true);
+		line.quiet().await;
+		top.send(33, b"top-2", true);
+		let (payload, time) = line.next().await;
+		assert_eq!(payload.as_ref(), b"top-2");
+		assert!(time > Duration::from_millis(100_033) && time < Duration::from_millis(100_100));
+		line.quiet().await;
+		assert!(!low.wanted());
+	}
+}
+
+/// Audio and video falling back together to a publisher on another clock keep their sync.
+#[tokio::test(start_paused = true)]
+async fn lines_realign_together() {
+	let origin = produce_origin();
+	let references = origin.consume();
+	let mut line = Ranked::new(origin, references, true, &["top", "low"]).await;
+	for (rank, name) in ["top", "low"].into_iter().enumerate() {
+		let mut catalog = line.catalog.modify(None).unwrap();
+		let mut config = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
+		config.container = hang::catalog::Container::Legacy;
+		config.track = Some("sound".into());
+		config.broadcast = Some(Relative::new(name).unwrap());
+		config.bitrate = Some(10 - rank as u64);
+		catalog.audio.renditions.insert(format!("{name}-sound"), config);
+	}
+	line.line("1", false);
+	let mut top = line.publish("top");
+	let mut sound = media(&top.route, false, "sound");
+	top.send(100_000, b"video", true);
+	line.plays(b"video").await;
+	sound.write(frame(99_000, b"sound", true)).unwrap();
+	line.plays(b"sound").await;
+	drop((top, sound));
+	line.quiet().await;
+
+	let mut low = line.publish("low");
+	let mut sound = media(&low.route, false, "sound");
+	low.send(0, b"video-0", true);
+	sound.write(frame(0, b"sound-0", true)).unwrap();
+	line.quiet().await;
+	// Audio finds the clock wrong first and waits for video to agree on the shift.
+	sound.write(frame(50, b"sound-1", true)).unwrap();
+	line.quiet().await;
+	low.send(100, b"video-1", true);
+	let mut times = HashMap::from([line.next().await, line.next().await]);
+	let video = times.remove(&b"video-1"[..]).unwrap();
+	assert!(video > Duration::from_secs(100));
+	// Each time rounds to a tick of its own RTP clock.
+	let apart = video - times[&b"sound-1"[..]];
+	assert!(
+		apart.abs_diff(Duration::from_millis(50)) < Duration::from_millis(1),
+		"{apart:?}"
+	);
+}
+
+/// The catalog's end lets a line fall back and play out before it ends.
+#[tokio::test(start_paused = true)]
+async fn a_line_falls_back_past_the_catalogs_end() {
+	let origin = produce_origin();
+	let references = origin.consume();
+	let mut line = Ranked::new(origin, references, true, &["top", "low"]).await;
+	let (mut top, mut low) = (line.publish("top"), line.publish("low"));
+	top.send(0, b"top-0", true);
+	line.plays(b"top-0").await;
+	line.catalog.finish().unwrap();
+	line.egress.end();
+	drop(top);
+	line.quiet().await;
+	low.send(33, b"low-1", true);
+	line.plays(b"low-1").await;
+	drop(low);
+	let end = kio::clock::timeout(Duration::from_secs(1), line.writes.recv(true)).await;
+	assert!(end.expect("the line ends").is_none());
 }

@@ -9,7 +9,7 @@
 //! ([`Surface::Cuda`]).
 //! Each mapped cuvid surface is copied device-to-device into an owned buffer
 //! (surfaces come from a small fixed pool, so holding them across calls would
-//! stall the decoder), which the NVENC encode backend then registers directly:
+//! stall the decoder), which the NVENC encode backend then reads on the GPU:
 //! the decode -> scale -> encode transcode path never touches the CPU. Scaling
 //! rides the decoder itself: [`Config::scale_hint`] maps to cuvid's target size, so
 //! the hardware emits frames already at the output resolution.
@@ -187,7 +187,7 @@ impl Nvdec {
 			parser: Some(parser),
 			codec: cuda_codec,
 			state,
-			submitted: Submitted::default(),
+			submitted: Submitted::new(codec),
 			ready: VecDeque::new(),
 		})
 	}
@@ -222,9 +222,10 @@ impl Nvdec {
 		// A failed map discards this parse's pictures so an error never precedes them.
 		let queued = self.ready.len();
 		let mapped = displayed.iter().try_for_each(|disp| {
-			let surface = self.state.map_frame(disp)?;
-			// Timestamps rode the parser from `decode` (microseconds, unsigned).
+			// Timestamps rode the parser from `decode` (microseconds, unsigned). Taken before
+			// anything can fail, so the error alone reports the picture.
 			let timestamp = self.submitted.restore(disp.timestamp.max(0) as u64)?;
+			let surface = self.state.map_frame(disp)?;
 			self.ready.push_back(super::Picture {
 				frame: Frame::new(timestamp, surface),
 				scan: super::Scan::Handled,
@@ -241,21 +242,25 @@ impl Nvdec {
 }
 
 impl Backend for Nvdec {
-	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, _keyframe: bool) -> Result<(), Error> {
+	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, keyframe: bool) -> Result<(), Error> {
 		let key = self.submitted.key(timestamp)?;
 		let mut packet = CUVIDSOURCEDATAPACKET {
 			// ENDOFPICTURE: each payload is one complete access unit, so the
 			// parser sees the picture boundary without waiting for the next AU.
-			flags: (CUvideopacketflags::CUVID_PKT_TIMESTAMP as c_ulong)
-				| (CUvideopacketflags::CUVID_PKT_ENDOFPICTURE as c_ulong),
+			flags: c_ulong::from(CUvideopacketflags::CUVID_PKT_TIMESTAMP.0)
+				| c_ulong::from(CUvideopacketflags::CUVID_PKT_ENDOFPICTURE.0),
 			payload_size: access_unit.len() as c_ulong,
 			payload: access_unit.as_ptr(),
 			// cuvid's clock rate is microseconds (set at parser creation).
 			timestamp: key as i64,
 		};
 
-		self.submitted.remember(key, timestamp);
-		self.parse(&mut packet)
+		self.submitted.remember(key, timestamp, &access_unit, keyframe);
+		let parsed = self.parse(&mut packet);
+		if parsed.is_err() {
+			self.submitted.forget(key);
+		}
+		parsed
 	}
 
 	fn receive(&mut self) -> Result<Option<super::Picture>, Error> {
@@ -270,7 +275,7 @@ impl Backend for Nvdec {
 		let mut packet = CUVIDSOURCEDATAPACKET {
 			// NVIDIA requires an explicit EOS packet to release every picture still
 			// waiting in display order, even with zero display delay.
-			flags: CUvideopacketflags::CUVID_PKT_ENDOFSTREAM as c_ulong,
+			flags: c_ulong::from(CUvideopacketflags::CUVID_PKT_ENDOFSTREAM.0),
 			payload_size: 0,
 			payload: ptr::null(),
 			timestamp: 0,
@@ -287,6 +292,10 @@ impl Backend for Nvdec {
 			.map_err(|err| Error::CodecGone(format!("NVDEC parser replacement: {err}")))?;
 		self.parser = Some(parser);
 		parsed
+	}
+
+	fn undecoded(&mut self) -> u64 {
+		self.submitted.undecoded()
 	}
 
 	fn name(&self) -> &str {
@@ -344,8 +353,8 @@ impl State {
 	fn on_sequence(&mut self, format: &CUVIDEOFORMAT) -> Result<c_int, Error> {
 		if format.chroma_format != cudaVideoChromaFormat::cudaVideoChromaFormat_420 {
 			return Err(Error::UnsupportedCodec(format!(
-				"{NAME} decodes 4:2:0 only, not {:?}",
-				format.chroma_format
+				"{NAME} decodes 4:2:0 only, not chroma_format_idc {}",
+				format.chroma_format.0
 			)));
 		}
 		if format.bit_depth_luma_minus8 != 0 || format.bit_depth_chroma_minus8 != 0 {
@@ -407,7 +416,7 @@ impl State {
 			ulNumDecodeSurfaces: surfaces as c_ulong,
 			CodecType: format.codec,
 			ChromaFormat: format.chroma_format,
-			ulCreationFlags: cudaVideoCreateFlags::cudaVideoCreate_PreferCUVID as c_ulong,
+			ulCreationFlags: c_ulong::from(cudaVideoCreateFlags::cudaVideoCreate_PreferCUVID.0),
 			bitDepthMinus8: 0,
 			// We recreate on geometry changes instead of reconfiguring, so no
 			// headroom beyond the current coded size is needed.
@@ -525,6 +534,16 @@ impl State {
 	}
 }
 
+/// How errors name `codec`, which is only a number to the driver.
+fn label(codec: cudaVideoCodec) -> &'static str {
+	match codec {
+		cudaVideoCodec::cudaVideoCodec_H264 => Codec::H264.label(),
+		cudaVideoCodec::cudaVideoCodec_HEVC => Codec::H265.label(),
+		cudaVideoCodec::cudaVideoCodec_AV1 => Codec::Av1.label(),
+		_ => "this codec",
+	}
+}
+
 /// What [`check_caps`] knows of the coded size.
 enum Coded {
 	/// Nothing yet: no size pinned before the first sequence header.
@@ -552,11 +571,15 @@ fn check_caps(api: &cuvid::Api, codec: cudaVideoCodec, coded: Coded) -> Result<(
 	let result = unsafe { (api.get_decoder_caps)(&mut caps) };
 	check("cuvidGetDecoderCaps", result)?;
 	if caps.bIsSupported == 0 {
-		return Err(Error::UnsupportedCodec(format!("this GPU cannot decode {codec:?}")));
-	}
-	if caps.nOutputFormatMask & (1 << cudaVideoSurfaceFormat::cudaVideoSurfaceFormat_NV12 as u16) == 0 {
 		return Err(Error::UnsupportedCodec(format!(
-			"this GPU cannot output {codec:?} as NV12"
+			"this GPU cannot decode {}",
+			label(codec)
+		)));
+	}
+	if caps.nOutputFormatMask & (1 << cudaVideoSurfaceFormat::cudaVideoSurfaceFormat_NV12.0) == 0 {
+		return Err(Error::UnsupportedCodec(format!(
+			"this GPU cannot output {} as NV12",
+			label(codec)
 		)));
 	}
 	let (width, height, exact) = match coded {
@@ -573,8 +596,13 @@ fn check_caps(api: &cuvid::Api, codec: cudaVideoCodec, coded: Coded) -> Result<(
 	let too_small = exact && (width < u32::from(caps.nMinWidth) || height < u32::from(caps.nMinHeight));
 	if too_large || too_small {
 		return Err(Error::UnsupportedCodec(format!(
-			"{width}x{height} is outside this GPU's {codec:?} decode range ({}x{} to {}x{}, {} macroblocks)",
-			caps.nMinWidth, caps.nMinHeight, caps.nMaxWidth, caps.nMaxHeight, caps.nMaxMBCount
+			"{width}x{height} is outside this GPU's {} decode range ({}x{} to {}x{}, {} macroblocks)",
+			label(codec),
+			caps.nMinWidth,
+			caps.nMinHeight,
+			caps.nMaxWidth,
+			caps.nMaxHeight,
+			caps.nMaxMBCount
 		)));
 	}
 	Ok(())

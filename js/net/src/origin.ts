@@ -16,7 +16,7 @@ import type * as Announce from "./announce.ts";
 import * as announce from "./announced.ts";
 import type { Credential } from "./auth.ts";
 import * as broadcast from "./broadcast.ts";
-import { StreamCode, StreamError } from "./error.ts";
+import { NotFound, StreamCode, StreamError } from "./error.ts";
 import { type Cost, routesEqual, WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
 import {
@@ -729,12 +729,21 @@ interface ListingView {
 // that could serve it from above too (`covering`), or only those at or above it (`exact`).
 type Reach = "beneath" | "both" | "above";
 
-// Navigation belongs to relative references, resolved before publication.
-function publishPath(path: Path.Valid): void {
-	nameable(path);
+// Why no broadcast may be published at `path`, undefined when one may. Navigation belongs to
+// relative references, resolved before publication, and a control character would let a name
+// forge lines in logs and listings. `\p{Cc}` is exactly Rust's `char::is_control`.
+function unpublishable(path: Path.Valid): string | undefined {
+	if (path.includes("*")) return "path contains a `*`";
+	if (/\p{Cc}/u.test(path)) return "broadcast path contains a control character";
 	if (Path.parts(path).some((segment) => segment === "." || segment === "..")) {
-		throw new Error("broadcast path contains a navigation segment");
+		return "broadcast path contains a navigation segment";
 	}
+	return undefined;
+}
+
+function publishPath(path: Path.Valid): void {
+	const reason = unpublishable(path);
+	if (reason !== undefined) throw new Error(reason);
 }
 
 // A `*` stays out of every path while a prefix refuses one (so a pattern written where a
@@ -950,6 +959,27 @@ class OriginState {
 	best(path: Path.Valid, identity?: Identity.Valid, table = this.filed): Source | undefined {
 		const row = this.#winner(path, identity, table);
 		return row?.exact && row.prefix !== path ? undefined : row?.key;
+	}
+
+	/**
+	 * Why a peer's request that found no route is refused. `NotFound`, which the peer never asks
+	 * again, when it asked a broadcast published here above `path`: the peer is told a claim on
+	 * everything beneath one, even from a handle limited to exact paths. A more specific route
+	 * serving `path`, even a received one, is what the peer should ask instead, so that and any
+	 * other miss is `Unroutable`. Mirrors the Rust `RouteTable::absent`.
+	 */
+	miss(path: Path.Valid, identity?: Identity.Valid): StreamError {
+		// How specific the nearest route serving the path is, among those filed no higher than here.
+		let nearest = -1;
+		for (const prefix of coveringPrefixes(path)) {
+			for (const row of this.filed.get(prefix)?.values() ?? []) {
+				if (row.exact && prefix !== path) {
+					if (nearest <= row.depth && (identity === undefined || row.route.identity === identity))
+						return new NotFound(`broadcast ${path}`);
+				} else if (admitted(row, path)) nearest = Math.max(nearest, specificity(row));
+			}
+		}
+		return unroutable();
 	}
 
 	#winner(path: Path.Valid, identity?: Identity.Valid, table = this.filed) {
@@ -2342,14 +2372,14 @@ export class Producer implements Table {
 					for (const [prefix, count] of wants) for (let i = 0; i < count; i++) listener(prefix, false);
 				});
 			},
-			// A peer's route holding a `*`, or one that overflows the path bounds once rooted, is
-			// skipped: `receive` would refuse it (see `nameable`), and that throw would end
-			// discovery for the whole session.
+			// A peer's route no broadcast may be published at, or one that overflows the path bounds
+			// once rooted, is skipped: `receive` would refuse it (see `publishPath`), and that throw
+			// would end discovery for the whole session.
 			accepts: (prefix) => {
-				if (prefix.includes("*")) return false;
 				const path = Path.tryJoin(this.#scope.root, prefix);
+				if (path === undefined || unpublishable(path) !== undefined) return false;
 				// The wire still counts escaped `/`s, which `receive` checks when it encodes the path.
-				return path !== undefined && Path.check(path) === undefined && this.#scope.overlaps(path);
+				return Path.check(path) === undefined && this.#scope.overlaps(path);
 			},
 			attach: (discovery) => this.#attach(discovery),
 			snapshot: (prefix, kind = "session") => {
@@ -3972,17 +4002,13 @@ export class Consumer implements Reader {
 
 	/**
 	 * Resolve `path` for serving: an announced local broadcast, or wait for an originated
-	 * dynamic to accept it. Undefined when nothing here can serve the path.
+	 * dynamic to accept it. Fails with {@link OriginState.miss} when nothing here can serve the path.
 	 */
-	async #demand(
-		path: Path.Valid,
-		identity?: Identity.Valid,
-		signal?: AbortSignal,
-	): Promise<broadcast.Consumer | undefined> {
+	async #demand(path: Path.Valid, identity?: Identity.Valid, signal?: AbortSignal): Promise<broadcast.Consumer> {
 		signal?.throwIfAborted();
-		// Nothing can serve a path holding `*` (see `nameable`), so a peer's request for one is
-		// refused here rather than handed to a claim whose answer would throw.
-		if (path.includes("*")) return undefined;
+		// Nothing can be published at such a path, so a peer's request for one is refused here
+		// rather than handed to a claim whose answer would throw.
+		if (unpublishable(path) !== undefined) throw unroutable();
 		const cancelled = new Once<true>();
 		let release: Dispose | undefined;
 		const abort = () => {
@@ -3999,11 +4025,7 @@ export class Consumer implements Reader {
 				// wins, and is never handed another.
 				const server = this.#state.best(path, identity, this.#state.offered);
 				if (server instanceof broadcast.Consumer) return server;
-				if (!server) {
-					if (identity !== undefined && this.#state.best(path, undefined, this.#state.offered))
-						throw unroutable();
-					return undefined;
-				}
+				if (!server) throw this.#state.miss(path, identity);
 
 				// Past a broadcast this origin publishes at the path, such as the job answering it,
 				// an application's claim refuses rather than ask its handler for another or hand
@@ -4036,10 +4058,7 @@ export class Consumer implements Reader {
 						if (identity !== undefined && server.route.identity !== identity) throw unroutable();
 						const winner = this.#state.best(path, identity, this.#state.offered);
 						const closed = server.closed.peek();
-						if (closed !== undefined && !winner) {
-							if (closed) throw closed;
-							return undefined;
-						}
+						if (closed !== undefined && !winner) throw closed ?? unroutable();
 						// Released by an identity change, which also dropped this pass's count: ask again.
 						if (server.resets !== resets) break;
 						const served = server.served.get(path);
@@ -4048,8 +4067,7 @@ export class Consumer implements Reader {
 						if (!live && !rejected && !server.pending.has(path)) {
 							// A job released this request without answering it. An unpinned peer must
 							// subscribe again once the job's own announcement reaches it.
-							if (identity === undefined) return undefined;
-							if (winner instanceof broadcast.Consumer) return winner;
+							if (identity !== undefined && winner instanceof broadcast.Consumer) return winner;
 							throw unroutable();
 						}
 						// Even an answer or refusal delivered this turn belongs to the old winner.

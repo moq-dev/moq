@@ -40,7 +40,7 @@
 //! track listing while the bucket is live; compute and parse names with
 //! [`bucket_track`] and [`parse_bucket_track`]. With
 //! [`produce::Config::roots`], each root a session is scoped to also gets its own
-//! view at [`root_prefix`]`/node/<node>`. The full contract (paths,
+//! view at [`root_prefix`]`/node/<node>`, whose tracks exist only while read. The full contract (paths,
 //! tracks, and counter semantics) is at
 //! <https://doc.moq.dev/concept/stats>.
 //!
@@ -205,8 +205,9 @@ pub struct Bucket {
 	/// Sessions connected under the bucket's stats labels this epoch.
 	pub sessions: Presence,
 	/// Each live broadcast path's [`Usage`], from its first moved counter until
-	/// the relay drops its counters. A side that never moved is left off the
-	/// wire and reads as zero.
+	/// the relay drops its counters, counting on when the path returns by the next
+	/// frame and from zero after a frame without it. A side that never moved is
+	/// left off the wire and reads as zero.
 	pub paths: BTreeMap<String, Usage>,
 	/// Each live stats label's [`Presence`], while a session or request holds
 	/// it and on the drain its last one ends.
@@ -247,9 +248,11 @@ pub fn prefix_track(path: impl Into<Path>) -> String {
 /// The track name for one counter run of a bucket: `<bucket>/bucket.<epoch>.json`,
 /// or `bucket.<epoch>.json` for the empty bucket.
 ///
-/// Each run has its own name, so no name is ever reused and its first MoQ group is
-/// where the run's counters start, for every reader and every relay cache. A
-/// reader finds the current run through the broadcast's track listing.
+/// Each run has its own name and counts from zero, so no name is ever reused for other
+/// counters. On the node's broadcast its first MoQ group is where they start; a root's view
+/// counts from the start but writes a group only while someone reads it, so its first group
+/// can carry earlier counts. A reader finds the current run through the broadcast's track
+/// listing.
 pub fn bucket_track(bucket: impl Into<Path>, epoch: &Epoch) -> String {
 	keyed_track(&bucket.into(), &format!("{BUCKET_PREFIX}{epoch}{BUCKET_SUFFIX}"))
 }

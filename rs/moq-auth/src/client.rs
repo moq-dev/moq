@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kio::clock::Instant;
+use moq_net::loopback;
 use url::Url;
 
 use crate::lease::{self, Due, DueTimers, Reason};
@@ -14,6 +15,10 @@ pub use trace::TraceContext;
 
 /// Every request is bounded so a hung server refuses rather than parks the session.
 const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a pooled connection is reused, well under the 30 seconds after which
+/// `moq auth serve` closes an idle one, so no request races that close.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The largest reply read from the auth server. Each one is held whole before it is
 /// parsed, once per admission in flight, so the size bounds that memory; a grant
@@ -62,19 +67,16 @@ impl Client<Http> {
 		// points, so a redirect is refused rather than followed. Nor does a request take a detour
 		// through `HTTP_PROXY` and friends: the auth server is configured explicitly, and a
 		// proxy would see the credential in plaintext on `http://` and could answer for the server.
+		// `localhost` is pinned to loopback instead of resolved, since DNS could name another host.
 		let builder = reqwest::Client::builder()
+			.pool_idle_timeout(IDLE_TIMEOUT)
 			.no_proxy()
+			.resolve_to_addrs(loopback::NAME, &loopback::ADDRS)
 			.redirect(reqwest::redirect::Policy::none());
 
 		let (builder, url) = match url.scheme() {
 			"http" => {
-				let loopback = match url.host() {
-					Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-					Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-					Some(url::Host::Domain(host)) => host == "localhost",
-					None => false,
-				};
-				if !loopback {
+				if !loopback::contains(&url) {
 					return Err(Error::InsecureUrl(redact(&url)));
 				}
 				(builder, url)
@@ -391,12 +393,18 @@ impl Http {
 
 impl Server for Http {
 	/// A 2xx carries the grant, a 401 or 403 refuses, and everything else, a redirect
-	/// included, is an outage the caller decides about. A JSON refusal carries its reason and
+	/// included, is an outage the caller decides about. So is a 401 with a `Basic` challenge,
+	/// which rejects this client's own secret rather than the session's credential. A JSON refusal carries its reason and
 	/// verified attribution; other bodies refuse without attribution, as `forbidden` on a 403
 	/// and `refused` on a 401.
 	async fn request(&self, request: &Request) -> Result<Grant, Failure> {
 		let response = self.post(request).send().await.map_err(http_unavailable)?;
 		let status = response.status();
+		if status == reqwest::StatusCode::UNAUTHORIZED && challenges_basic(response.headers()) {
+			return Err(Failure::Unavailable(format!(
+				"auth server answered {status} with a Basic challenge; check the secret in the auth URL"
+			)));
+		}
 		if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
 			let body = reply(response).await.ok().flatten().unwrap_or_default();
 			return Err(Failure::Refused(refused(status, &body)));
@@ -413,6 +421,27 @@ impl Server for Http {
 		let response = self.post(request).send().await?;
 		check(response.status()).map_err(Into::into)
 	}
+}
+
+/// Whether any `WWW-Authenticate` challenge names the `Basic` scheme. A header may list several
+/// challenges, separated by commas that also separate and appear quoted within their parameters.
+fn challenges_basic(headers: &reqwest::header::HeaderMap) -> bool {
+	headers.get_all(reqwest::header::WWW_AUTHENTICATE).iter().any(|value| {
+		let (mut quoted, mut escaped) = (false, false);
+		value
+			.as_bytes()
+			.split(|&byte| {
+				match byte {
+					_ if escaped => escaped = false,
+					b'\\' if quoted => escaped = true,
+					b'"' => quoted = !quoted,
+					_ => {}
+				}
+				byte == b',' && !quoted
+			})
+			.filter_map(|item| item.trim_ascii().split(u8::is_ascii_whitespace).next())
+			.any(|scheme| scheme.eq_ignore_ascii_case(b"Basic"))
+	})
 }
 
 /// Read a 401 or 403 body: the whole refusal, else its reason alone when its attribution
@@ -484,7 +513,7 @@ async fn admit<S: Server>(server: Arc<S>, mut request: Request, context: Context
 	if context.connection.lifecycle.read().ended.is_some() {
 		return Err(Error::Refused(Default::default()));
 	}
-	let (producer, mut consumer) = lease::Producer::new(grant.clone());
+	let (producer, mut consumer) = lease::Producer::new(grant);
 	consumer.set_context(context.clone());
 
 	let driver = Driver {
@@ -1244,6 +1273,40 @@ mod tests {
 			matches!(&err, Error::Refused(r) if r.reason == crate::refusal::Reason::Forbidden),
 			"{err}"
 		);
+	}
+
+	/// A 401 rejects the relay's own secret only when it carries a `Basic` challenge.
+	#[tokio::test]
+	async fn only_a_basic_challenge_makes_a_401_an_outage() {
+		for (challenges, outage) in [
+			(&["Basic"][..], true),
+			(&["basic"], true),
+			(&[r#"Basic realm="auth""#], true),
+			(
+				&[r#"Bearer realm="a, b", error="invalid_token", BASIC realm="auth""#],
+				true,
+			),
+			(&["Bearer", "Basic"], true),
+			(&[], false),
+			(&["Bearer"], false),
+			(&["Basically"], false),
+			(&[r#"Bearer realm="a, Basic b""#], false),
+			(&[r#"Bearer realm="a\", Basic b""#], false),
+		] {
+			// A refusal in the body does not outweigh the challenge.
+			let server = server(Log::default(), move |_| {
+				challenges.iter().fold(
+					ResponseTemplate::new(401).set_body_json(Refusal::default()),
+					|response, challenge| response.append_header("WWW-Authenticate", *challenge),
+				)
+			})
+			.await;
+			let err = client(&server).connect(request()).await.unwrap_err();
+			match outage {
+				true => assert!(matches!(err, Error::Unavailable(_)), "{challenges:?}: {err}"),
+				false => assert!(matches!(err, Error::Refused(_)), "{challenges:?}: {err}"),
+			}
+		}
 	}
 
 	/// A reply of exactly `MAX_REPLY` bytes admits; one byte more is an unreadable grant, or a

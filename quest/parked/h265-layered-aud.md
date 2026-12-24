@@ -19,7 +19,7 @@ access unit on any `NalType::AUD`, which H.265 F.7.4.2.4.4 requires for a
 layer-0 AUD, so each view becomes its own frame.
 
 - First find out whether that stream conforms. If x265 is wrong, report it
-  (with the [upstream reports](/quest/m4/upstream-reports.md)) and make the
+  (with the [upstream reports](/quest/0.24/upstream-reports.md)) and make the
   splitter refuse that specific violation with an error naming it, instead
   of adding a heuristic. Annex F allows an access unit with no layer-0
   picture, so the refusal never rejects those by itself.
