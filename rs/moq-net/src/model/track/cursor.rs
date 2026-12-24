@@ -654,6 +654,7 @@ impl<'a> Judge<'a> {
 			return Some(Stale::MaxAge);
 		}
 		self.above.key = key;
+		let budget = clamp_max_delay(budget, state.max_age_bound());
 		(state.drifted_by(key, self.edge, budget, true, &mut self.above)).then_some(Stale::Budget)
 	}
 
@@ -2201,7 +2202,7 @@ impl Cursor {
 			let (key, taken) = self.first_fresh(&state, owed, ascending, proven.under(policy), |key| {
 				layer
 					.at(key)
-					.is_some_and(|budget| !judge.is_stale(key, clamp_max_delay(budget, drift.bound)))
+					.is_some_and(|budget| !judge.is_stale(key, budget))
 			})?;
 			Some((
 				key,
@@ -2221,7 +2222,7 @@ impl Cursor {
 				.reads()
 				.filter_map(|(range, run)| {
 					let policy = range.policy();
-					let budget = clamp_max_delay(range.budget(), drift.bound);
+					let budget = range.budget();
 					let (key, taken) =
 						self.first_unread(&state, owed, run, policy.order == Order::Ascending, |key| {
 							!judge.is_stale(key, budget)
@@ -2512,7 +2513,6 @@ impl Cursor {
 		let Poll::Ready(Ok(drift)) = self.poll_drift(&self.servable, &kio::Waiter::noop()) else {
 			return None;
 		};
-		let bound = drift.bound.unwrap_or(Duration::MAX);
 		let state = self.state.read();
 		let mut judge = Judge::new(&state, &drift.edge);
 		loop {
@@ -2523,7 +2523,7 @@ impl Cursor {
 				from = delivered.gaps(key..u64::MAX).next()?.start;
 				continue;
 			}
-			if !judge.is_stale(key, bound) {
+			if !judge.is_stale(key, Duration::MAX) {
 				return Some(key);
 			}
 			from = key.checked_add(1)?;
@@ -2567,7 +2567,8 @@ impl Cursor {
 		let naming_bound = state.stale_naming_bound();
 		Drift {
 			naming: (bound != naming_bound).then(|| budget.clone().clamped(naming_bound)),
-			budget: budget.clamped(bound),
+			budget: budget.clone().clamped(bound),
+			asked: budget,
 			bound,
 			edge: state.drift_edge(servable),
 			coverage: self.coverage(),
@@ -2630,15 +2631,11 @@ impl Cursor {
 			{
 				return Poll::Ready(Ok(true));
 			}
-			// An unjudgeable old gap cannot stand in for a fresh gap above the floor.
-			let floor = groups.start.max(drift.budget.floor(state.data.upstream.live_floor));
-			if floor >= groups.end {
-				return Poll::Ready(Ok(false));
-			}
 			// Each owed run is judged by its first group under its own budget: its groups share
 			// the arrival above them that their drift is measured from. One pass over the runs,
-			// never their keys, which a peer can make arbitrarily many.
-			for (run, budget) in drift.budget.runs(floor..groups.end) {
+			// never their keys, which a peer can make arbitrarily many. An unjudgeable old gap
+			// cannot stand in for a fresh gap above the floor.
+			for (run, budget) in drift.judged(state, groups.clone()) {
 				let parked = self.find_unanswered(state, run, |owed| {
 					// Parked first, so a successor's first frame, which wakes only landing waiters,
 					// judges it again. As a held group: never cached, it may lie below the oldest
@@ -2703,10 +2700,13 @@ impl Cursor {
 		let closed = self
 			.poll(waiter, |state| {
 				waited.borrow_mut().clear();
-				// An unjudgeable old gap cannot hold a finite read, as for an owed group.
-				let floor = times.start.max(drift.budget.floor(state.data.upstream.live_floor));
+				let floor = times.start;
 				let grace = state.arrival_grace();
 				for time in window.unresolved_in(floor..times.end) {
+					// An unjudgeable old gap cannot hold a finite join, as for an owed group.
+					if time < state.cache_floor(drift.asked.at(time)) {
+						continue;
+					}
 					// With every key from the floor through the time accounted for, a group still
 					// to come containing it lies below the floor, which the read never hands out.
 					let unaccounted = match state.data.upstream.anchors.received() {
@@ -2780,7 +2780,7 @@ impl Cursor {
 	/// resolved for this poll.
 	pub(super) fn poll_stale(&self, key: u64, drift: &Drift, waiter: &kio::Waiter) -> Poll<Result<Option<Stale>>> {
 		self.poll(waiter, |state| {
-			Poll::Ready(Ok(state.stale(key, &drift.edge, drift.budget.at(key))))
+			Poll::Ready(Ok(state.stale(key, &drift.edge, drift.asked.at(key))))
 		})
 	}
 
@@ -3604,7 +3604,7 @@ impl Cursor {
 			let goes_first = if ascending { next.0 < first.0 } else { next.0 > first.0 };
 			if goes_first { next } else { first }
 		})?;
-		let stale = state.stale(key, &drift.edge, drift.budget.at(key));
+		let stale = state.stale(key, &drift.edge, drift.asked.at(key));
 		drop(state);
 		if stale_only && stale.is_none() {
 			return None;
@@ -3791,7 +3791,7 @@ impl Cursor {
 	/// Whether, and why, the budget gave up group `key`, whose head an ordered read waits on,
 	/// parking `waiter` on what may give it up later; see [`TrackState::poll_head_stale`].
 	pub(super) fn poll_head_stale(&self, key: u64, drift: &Drift, waiter: &kio::Waiter) -> Option<Stale> {
-		let budget = drift.budget.at(key);
+		let budget = drift.asked.at(key);
 		let polled = self.poll(waiter, |state| {
 			Poll::Ready(Ok(state.poll_head_stale(key, &self.servable, budget, waiter)))
 		});
@@ -3814,12 +3814,7 @@ impl Cursor {
 		let Poll::Ready(Ok(stale)) = self.poll(waiter, |state| {
 			let stale: Vec<(u64, stats::Content, Stale)> = asked
 				.iter()
-				.filter_map(|&key| {
-					Some((
-						key,
-						state.poll_head_stale(key, &servable, drift.budget.at(key), waiter)?,
-					))
-				})
+				.filter_map(|&key| Some((key, state.poll_head_stale(key, &servable, drift.asked.at(key), waiter)?)))
 				.map(|(key, stale)| {
 					// An evicted headless copy counts as a group of unknown size.
 					let content = match state.data.lookup.get(&key) {

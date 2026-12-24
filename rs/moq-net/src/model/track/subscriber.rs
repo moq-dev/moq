@@ -160,7 +160,7 @@ impl Taking<'_> {
 						Some(drift) => {
 							let budget = drift.budget.at(key);
 							(!record.written_off.contains(&key) || record.skipped.widens(key, budget))
-								&& !cursor.state.read().is_stale(key, &drift.edge, budget)
+								&& !cursor.state.read().is_stale(key, &drift.edge, drift.asked.at(key))
 						}
 					}
 			}
@@ -1033,12 +1033,9 @@ impl Subscriber {
 			Inner::Resume(resume, _) => return resume.has_unread_group(unread),
 		};
 		let state = cursor.state.read();
-		// A finite budget skips the cache below its floor at once, so it is not unread.
-		let budget = cursor.filter.window.budget().clamped(state.max_age_bound());
-		let floor = cursor
-			.floor()
-			.max(budget.floor(state.data.upstream.live_floor))
-			.max(unread.start);
+		let asked = cursor.filter.window.budget();
+		let floor = cursor.floor().max(unread.start);
+		let budget = asked.clone().clamped(state.max_age_bound());
 		let local = unread
 			.after_expiry
 			.map(|waiter| (cursor.servable.below(unread.end), waiter));
@@ -1047,6 +1044,8 @@ impl Subscriber {
 				&& super::super::subscription::before_end(key, unread.end)
 				&& cursor.filter.window.contains(key)
 				&& !unread.delivered.contains(key)
+				// A finite budget skips the cache below its floor at once, so it is not unread.
+				&& key >= state.cache_floor(asked.at(key))
 				&& local.as_ref().is_none_or(|(servable, waiter)| {
 					key >= cursor.next_key
 						&& state.arrival(key, servable).is_some()

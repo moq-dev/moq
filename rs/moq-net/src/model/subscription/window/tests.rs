@@ -535,8 +535,6 @@ fn a_group_takes_the_widest_budget_covering_it() {
 		);
 		assert_eq!(budget.stretch(30), (narrow, Some(50)));
 		assert_eq!((budget.widest(), budget.is_uniform()), (Duration::MAX, false));
-		// A group none covers gets the widest budget, which is unlimited, so all are judged.
-		assert_eq!(budget.floor(Some(70)), 0);
 		let clamped = budget.clamped(Some(Duration::from_millis(200)));
 		assert_eq!(clamped.at(55), Duration::from_millis(200));
 		assert_eq!(clamped.at(30), narrow);
