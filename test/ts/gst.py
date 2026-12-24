@@ -59,8 +59,10 @@ class Stream:
     decode: list[Fraction] = field(default_factory=list)
 
     def media(self):
-        """The caps' media type and the coded parameters among its fields."""
-        kind, _, rest = self.caps.partition(",")
+        """The caps' media type, without its features, and the coded parameters among its fields."""
+        # A hardware decoder's type carries where its buffers live, as in `video/x-raw(memory:GLMemory)`,
+        # and that list can hold commas of its own.
+        kind, _, rest = re.sub(r"^([^,(]+)\([^)]*\)", r"\1", self.caps).partition(",")
         fields = dict(re.findall(r"(\w[\w-]*)=\([^)]*\)([^,]+)", rest))
         return kind.strip(), {k: fields[k].strip() for k in CAPS_KEYS if k in fields}
 

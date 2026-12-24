@@ -34,6 +34,16 @@ def edit(data: bytes, keep) -> bytes:
     return b"".join(p for p in out if p is not None)
 
 
+class Media(unittest.TestCase):
+    def test_caps_features_are_not_part_of_the_media_type(self):
+        fields = ", format=(string)NV12, width=(int)320, height=(int)240, framerate=(fraction)25/1"
+        plain = gst.Stream("s0", "video/x-raw" + fields).media()
+        self.assertEqual(plain, ("video/x-raw", {"width": "320", "height": "240", "framerate": "25/1"}))
+        for features in ("(memory:GLMemory)", "(memory:GLMemory, meta:GstVideoOverlayComposition)"):
+            with self.subTest(features):
+                self.assertEqual(gst.Stream("s0", "video/x-raw" + features + fields).media(), plain)
+
+
 class Gst(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
