@@ -3197,6 +3197,38 @@ impl Request {
 		self.renewed && self.state.read().info.as_ref().is_some_and(|held| held != info)
 	}
 
+	/// Whether this asks again for a track accepted before; see [`Self::renew`].
+	pub(in super::super) fn is_renewal(&self) -> bool {
+		self.renewed
+	}
+
+	/// Whether everyone who asked for a track nobody accepted has left.
+	pub(in super::super) fn is_abandoned(&self) -> bool {
+		!self.renewed && !self.state.wanted()
+	}
+
+	/// Turn a metadata request nobody accepted into one for the payload copy, whose headers
+	/// its readers take, so a created track can serve it.
+	pub(in super::super) fn into_payload(self) -> Self {
+		debug_assert!(!self.renewed, "a renewed metadata copy holds headers alone");
+		if let Ok(mut state) = self.state.write() {
+			state.meta = false;
+		}
+		self
+	}
+
+	/// Close this request, which nobody accepted, handing every handle waiting on it over to
+	/// `track`: each joins its demand and reads it once it next polls.
+	pub(in super::super) fn hand_over(&self, track: &Producer) {
+		debug_assert!(!self.renewed, "a renewed track's readers hold its groups");
+		if let Ok(mut state) = self.state.write() {
+			state.release_ingress();
+			state.data.successor = Some(track.state.passive().consume_passive());
+			state.close_cache();
+			state.close();
+		}
+	}
+
 	/// Reject the request, waking all waiting subscribers with `err`.
 	///
 	/// `Error::Stream(StreamError::NotFound)` says the broadcast has no track of this name, so

@@ -1015,6 +1015,8 @@ function firstOpen(runs: readonly Run[], end: (key: bigint) => bigint | undefine
 class TrackState {
 	/** The producer fanning into this sink, so a subscriber can mint a sibling of itself. */
 	producer?: Producer;
+	/** Stop telling the producer once this sink closes, as it moves to another. */
+	detach?: Dispose;
 	/** This sink's reader as the producer's fills know it, once it asked one. */
 	asker?: Asker;
 	/** The same for the kept-out keys its reader asks about (see `KeptOut`), once it asked. */
@@ -1950,6 +1952,8 @@ export class Producer {
 	#onWanted?: (wanted: boolean) => void;
 	// The info lookups holding the track, which count as demand as subscribers do.
 	#holds = 0;
+	// The created track that took over whoever waited on this request; see `hooks.handOver`.
+	#successor?: Producer;
 	// Whether one asks for a new group now; see {@link Demand.refresh}.
 	#refreshing = new Signal(false);
 	// The group start asked for while it is past every key written; see `hooks.demandAsked`.
@@ -2502,6 +2506,11 @@ export class Producer {
 			if (producer.#cache.size > 0 || producer.#received > 0n) throw new Error("track already holds groups");
 			producer.#meta = true;
 		};
+		hooks.payloadTrack = (producer) => {
+			if (producer.#state.info.peek()) throw new Error("track already accepted");
+			producer.#meta = false;
+		};
+		hooks.handOver = (from, to) => from.#handOver(to);
 		hooks.subscribing = (producer) => producer.#subscribing;
 		hooks.requested = (producer) => producer.#requested;
 		unlive = (producer, sink) => producer.#unlive(sink);
@@ -2839,8 +2848,9 @@ export class Producer {
 			producer.#holds++;
 			producer.#reportWanted();
 			return () => {
-				producer.#holds--;
-				producer.#reportWanted();
+				const held = producer.#successor ?? producer;
+				held.#holds--;
+				held.#reportWanted();
 			};
 		};
 		hooks.reportedLargest = (producer, largest, finished) => {
@@ -3547,6 +3557,7 @@ export class Producer {
 				for (const group of sink.groups.peek()) hooks.releaseGroupReader(group, abort);
 				dispose();
 			});
+			sink.detach = dispose;
 		}
 
 		// Full, unlike a write's bounded scan, so the subscriber gets no group already idled out.
@@ -3567,6 +3578,28 @@ export class Producer {
 			sink.outcome.peek() === undefined
 		)
 			sink.outcome.set(null);
+	}
+
+	// Move whoever waits on this request, which nobody accepted and so holds no group, to `to`, which
+	// answers them now. Mirrors the Rust `track::Request::hand_over`.
+	#handOver(to: Producer): void {
+		if (this.#state.info.peek()) throw new Error("track already accepted");
+		for (const sink of [...this.#sinks]) {
+			const audience = this.#seats.get(sink);
+			const { asks, joins } = sink;
+			sink.detach?.();
+			this.#sinks.delete(sink);
+			this.#unseat(sink);
+			this.#leave(sink);
+			to.#addSink(sink, audience);
+			to.#countAsks(sink, asks, joins);
+		}
+		this.#successor = to;
+		to.#holds += this.#holds;
+		this.#holds = 0;
+		to.#reportWanted();
+		this.#reportWanted();
+		this.#state.info.set(to.#state.info.peek());
 	}
 
 	// Count `sink`'s preferences into the aggregates, then move them by each change it makes, so a

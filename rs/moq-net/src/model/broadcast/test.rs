@@ -2623,3 +2623,350 @@ async fn viewer_lag_excludes_metadata_sharing_a_payload_cache() {
 	assert_eq!((traffic.active_broadcasts(), traffic.active_subscriptions()), (1, 2));
 	assert_eq!(traffic.lag.total(), 10);
 }
+
+/// A broadcast whose handler serves metadata copies apart, with its handler.
+#[cfg(feature = "async")]
+fn separate() -> (Producer, Requests) {
+	let broadcast = Info::new().produce();
+	broadcast.serve_meta();
+	let requests = broadcast.requests();
+	(broadcast, requests)
+}
+
+/// A timed track whose superseded groups stay fresh.
+#[cfg(feature = "async")]
+fn timed() -> track::Info {
+	kept_info().with_timescale(crate::Timescale::MILLI)
+}
+
+/// Write a group at `at` of one frame as large as `at`, so a header names its group.
+#[cfg(feature = "async")]
+fn write_at(track: &track::Producer, at: u64) {
+	track
+		.append_group(Frame::new(
+			crate::Timestamp::from_millis(at).unwrap(),
+			vec![0; at as usize],
+		))
+		.unwrap()
+		.finish()
+		.unwrap();
+}
+
+#[cfg(feature = "async")]
+fn at(ms: u64) -> crate::frame::Info {
+	crate::frame::Info {
+		timestamp: crate::Timestamp::from_millis(ms).unwrap(),
+		size: ms,
+	}
+}
+
+/// The start of the next group and its first frame's size, as a metadata reader reads them.
+#[cfg(feature = "async")]
+async fn header(reader: &mut crate::meta::Subscriber) -> (u64, u64) {
+	let mut group = reader.recv_group().await.unwrap().unwrap();
+	let frame = group.next_header().await.unwrap().unwrap();
+	(group.start, frame.size)
+}
+
+/// The history from `start` through `end`.
+#[cfg(feature = "async")]
+fn between(start: u64, end: u64) -> track::Subscription {
+	track::Subscription::default().with_ranges([track::Range::from(track::Start::Time(start)).with_end(end)])
+}
+
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_created_track_shares_its_payload_with_metadata_readers() {
+	let (broadcast, mut requests) = separate();
+	let unique = broadcast.unique_track(".video", timed());
+	let created = broadcast.create_track("video", timed()).unwrap();
+	for track in [created, unique] {
+		write_at(&track, 10);
+		let consumer = broadcast.consume();
+		let mut reader = consumer.meta(track.name()).unwrap().subscribe(None).await.unwrap();
+		assert_eq!(header(&mut reader).await, (10, 10));
+		let mut lazy = consumer.track_meta(track.name()).unwrap();
+		assert_eq!(lazy.info().await.unwrap(), timed());
+		assert_eq!(lazy.fetch_group(10, None).await.unwrap().start, 10);
+		assert_eq!(lazy.largest().await.unwrap().group, 10);
+	}
+	requests.assert_no_request();
+}
+
+/// Without a handler, a created track still answers metadata readers and any other name is absent.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_created_track_serves_metadata_without_a_handler() {
+	let broadcast = Info::new().produce();
+	broadcast.serve_meta();
+	let track = broadcast.create_track("video", timed()).unwrap();
+	write_at(&track, 10);
+	let consumer = broadcast.consume();
+	let mut reader = consumer.meta("video").unwrap().subscribe(None).await.unwrap();
+	assert_eq!(header(&mut reader).await, (10, 10));
+	assert!(matches!(consumer.lookup("audio", true), Err(Unserved::Absent)));
+
+	// Dropped unfinished, it keeps what it holds for them too.
+	drop(reader);
+	drop(track);
+	let mut late = consumer.meta("video").unwrap().subscribe(None).await.unwrap();
+	assert_eq!(header(&mut late).await, (10, 10));
+	let kept = consumer.track_meta("video").unwrap();
+	assert_eq!(kept.fetch_group(10, None).await.unwrap().start, 10);
+	assert!(matches!(
+		kept.fetch_group(11, None).await,
+		Err(Error::Stream(crate::StreamError::NotFound))
+	));
+}
+
+#[kio::test]
+#[cfg(feature = "async")]
+async fn metadata_readers_wait_for_a_reservation() {
+	for listed in [true, false] {
+		let (broadcast, mut requests) = separate();
+		let reserved = match listed {
+			true => broadcast.reserve_track("video"),
+			false => broadcast.reserve_unlisted_track("video"),
+		}
+		.unwrap();
+		let mut pending = broadcast.consume().meta("video").unwrap().subscribe(None);
+		assert!(kio::Task::poll(&mut *pending, &kio::Waiter::noop()).is_pending());
+		requests.assert_no_request();
+		let track = reserved.accept(timed());
+		write_at(&track, 10);
+		assert_eq!(header(&mut pending.await.unwrap()).await, (10, 10));
+		requests.assert_no_request();
+	}
+}
+
+/// A handle picks its copy on each use, so one from before the track exists shares it, and one from
+/// while it lived asks the handler once it is gone.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_lazy_metadata_handle_follows_the_track() {
+	let (broadcast, mut requests) = separate();
+	let lazy = broadcast.consume().meta("video").unwrap();
+	let track = broadcast.create_track("video", timed()).unwrap();
+	write_at(&track, 10);
+	assert_eq!(header(&mut lazy.subscribe(None).await.unwrap()).await, (10, 10));
+	requests.assert_no_request();
+	drop(track);
+	let _live = lazy.subscribe(None);
+	assert!(requests.assert_request().meta());
+}
+
+/// Creating a track serves every metadata reader whose request no handler took, whether or not a
+/// payload reader waits beside them.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn creating_a_track_takes_over_queued_metadata_requests() {
+	for beside in [false, true] {
+		let (broadcast, mut requests) = separate();
+		let consumer = broadcast.consume();
+		let lazy = consumer.track_meta("video").unwrap();
+		let mut sub = consumer.meta("video").unwrap().subscribe(None);
+		let info = lazy.info();
+		// Made from the request itself, before anything answered it.
+		let mut instance = info.track();
+		let fetch = lazy.fetch_group(10, None);
+		let gone = lazy.subscribe(None);
+		let payload = beside.then(|| consumer.track("video").unwrap().subscribe(None));
+		assert!(kio::Task::poll(&mut *sub, &kio::Waiter::noop()).is_pending());
+		drop(gone);
+
+		let track = broadcast.create_track("video", timed()).unwrap();
+		write_at(&track, 10);
+		assert_eq!(info.await.unwrap(), timed());
+		assert_eq!(fetch.await.unwrap().start, 10);
+		// Changed after the track took it over, before the reader saw it.
+		sub.update(track::Subscription::default().prioritized(7)).unwrap();
+		assert_eq!(track.subscription().unwrap().ranges[0].priority, 7);
+		let mut sub = sub.await.unwrap();
+		assert_eq!(header(&mut sub).await, (10, 10));
+		assert_eq!(instance.largest().await.unwrap().group, 10);
+		if let Some(payload) = payload {
+			let mut group = payload.await.unwrap().recv_group().await.unwrap().unwrap();
+			assert_eq!(group.read_frame().await.unwrap().unwrap().payload.len(), 10);
+		}
+		write_at(&track, 20);
+		assert_eq!(header(&mut sub).await, (20, 20));
+
+		// Its readers are the track's demand, and leave with it.
+		assert!(track.demand().wanted());
+		drop((sub, lazy, instance));
+		assert!(!track.demand().wanted());
+		requests.assert_no_request();
+	}
+}
+
+/// A reader woken by the hand-over reads the track, rather than an error.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_parked_metadata_reader_wakes_on_the_created_track() {
+	let (broadcast, _requests) = separate();
+	let consumer = broadcast.consume();
+	let _payload = consumer.track("video").unwrap().subscribe(None);
+	let lazy = consumer.track_meta("video").unwrap();
+	let (sub, info, fetch) = (lazy.subscribe(None), lazy.info(), lazy.fetch_group(10, None));
+	let create = async {
+		kio::clock::sleep(std::time::Duration::from_secs(1)).await;
+		let track = broadcast.create_track("video", timed()).unwrap();
+		write_at(&track, 10);
+		track
+	};
+	let (sub, info, fetch, _track) = futures::join!(sub, info, fetch, create);
+	assert_eq!(sub.unwrap().recv_group().await.unwrap().unwrap().start, 10);
+	assert_eq!(info.unwrap(), timed());
+	assert_eq!(fetch.unwrap().start, 10);
+}
+
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_live_payload_track_leaves_metadata_to_its_handler() {
+	let (broadcast, mut requests) = separate();
+	let consumer = broadcast.consume();
+	let _payload = consumer.track("video").unwrap().subscribe(None);
+	let request = requests.assert_request();
+	assert!(!request.meta());
+	let _track = request.accept(timed());
+	let pending = consumer.meta("video").unwrap().subscribe(None);
+	assert!(broadcast.create_track("video", timed()).is_none());
+	let request = requests.assert_request();
+	assert!(request.meta());
+	let copy = request.accept(timed());
+	copy.append_header(at(30)).unwrap().finish().unwrap();
+	assert_eq!(header(&mut pending.await.unwrap()).await, (30, 30));
+}
+
+/// A name served on request keeps its copies apart, also once its producers are renewed.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_requested_track_keeps_its_metadata_apart() {
+	let (broadcast, mut requests) = separate();
+	let _created = broadcast.create_track("audio", timed()).unwrap();
+	let consumer = broadcast.consume();
+	let payload = consumer.track("video").unwrap().subscribe(None);
+	let meta = consumer.meta("video").unwrap().subscribe(None);
+	let mut serve = |at_ms: u64| {
+		let (first, second) = (requests.assert_request(), requests.assert_request());
+		requests.assert_no_request();
+		let (request, metadata) = match first.meta() {
+			false => (first, second),
+			true => (second, first),
+		};
+		assert!(!request.meta() && metadata.meta());
+		let (track, copy) = (request.accept(timed()), metadata.accept(timed()));
+		write_at(&track, at_ms);
+		copy.append_header(at(at_ms + 1)).unwrap().finish().unwrap();
+		(track, copy)
+	};
+	let served = serve(10);
+	let (mut payload, mut meta) = (payload.await.unwrap(), meta.await.unwrap());
+	assert_eq!(payload.recv_group().await.unwrap().unwrap().start, 10);
+	assert_eq!(header(&mut meta).await, (11, 11));
+	// Dropped while read, each copy is asked for again as what it was.
+	drop(served);
+	let _renewed = serve(20);
+	assert_eq!(payload.recv_group().await.unwrap().unwrap().start, 20);
+	assert_eq!(header(&mut meta).await, (21, 21));
+}
+
+/// A track created over a queued payload renewal is a created one, though its entry was the handler's.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_track_created_over_a_renewal_shares_its_payload() {
+	let (broadcast, mut requests) = separate();
+	let consumer = broadcast.consume();
+	let payload = consumer.track("video").unwrap().subscribe(None);
+	let served = requests.assert_request().accept(timed());
+	let mut payload = payload.await.unwrap();
+	drop(served);
+
+	let track = broadcast.create_track("video", timed()).unwrap();
+	write_at(&track, 10);
+	let mut meta = consumer.meta("video").unwrap().subscribe(None).await.unwrap();
+	assert_eq!(header(&mut meta).await, (10, 10));
+	assert_eq!(payload.recv_group().await.unwrap().unwrap().start, 10);
+	requests.assert_no_request();
+}
+
+/// A metadata copy waiting for renewal holds groups of headers alone, so its readers end rather
+/// than read the created track's payload into them, and ask again.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn creating_a_track_ends_a_queued_metadata_renewal() {
+	for beside in [false, true] {
+		let (broadcast, mut requests) = separate();
+		let consumer = broadcast.consume();
+		let pending = consumer.meta("video").unwrap().subscribe(None);
+		let copy = requests.assert_request().accept(timed());
+		copy.append_header(at(5)).unwrap().finish().unwrap();
+		let mut reader = pending.await.unwrap();
+		assert_eq!(header(&mut reader).await, (5, 5));
+		let _payload = beside.then(|| consumer.track("video").unwrap().subscribe(None));
+		drop(copy);
+
+		let track = broadcast.create_track("video", timed()).unwrap();
+		write_at(&track, 10);
+		assert!(matches!(reader.recv_group().await, Err(Error::Dropped)));
+		let mut again = consumer.meta("video").unwrap().subscribe(None).await.unwrap();
+		assert_eq!(header(&mut again).await, (10, 10));
+		requests.assert_no_request();
+	}
+}
+
+/// A finished track still held serves every metadata read, and a dropped one those it answers
+/// payload readers, leaving the rest to the handler.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_dropped_created_track_answers_metadata_as_payload() {
+	for finished in [true, false] {
+		let (broadcast, mut requests) = separate();
+		let mut track = broadcast.create_track("video", timed()).unwrap();
+		write_at(&track, 10);
+		write_at(&track, 20);
+		let lazy = broadcast.consume().track_meta("video").unwrap();
+		if finished {
+			track.finish_at(track::Position::group(21)).unwrap();
+			let mut live = lazy.subscribe(None).await.unwrap();
+			assert_eq!(live.recv_group().await.unwrap().unwrap().start, 20);
+			assert!(live.recv_group().await.unwrap().is_none());
+			assert_eq!(lazy.fetch_group(10, None).await.unwrap().start, 10);
+			requests.assert_no_request();
+		}
+		drop(track);
+
+		assert_eq!(lazy.fetch_group(10, None).await.unwrap().start, 10);
+		let mut history = lazy.subscribe(between(10, 19)).await.unwrap();
+		assert_eq!(history.recv_group().await.unwrap().unwrap().start, 10);
+		requests.assert_no_request();
+
+		// A live join and the groups past the cut are the handler's.
+		let _live = lazy.subscribe(None);
+		assert!(requests.assert_request().meta());
+		if !finished {
+			let _past = lazy.fetch_group(21, None);
+			assert!(requests.assert_request().meta());
+		}
+	}
+}
+
+/// The payload readers left before the track was created: the metadata reader still waiting is its
+/// demand at once, and learns that an empty track dropped unfinished.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_metadata_reader_outlives_the_payload_request_beside_it() {
+	let (broadcast, _requests) = separate();
+	let consumer = broadcast.consume();
+	// A handle kept on the payload request still reads the track that answered it.
+	let kept = consumer.track("video").unwrap().info().track();
+	let meta = consumer.meta("video").unwrap().subscribe(None);
+	let track = broadcast.create_track("video", timed()).unwrap();
+	assert!(track.subscription().is_some());
+	drop(kept.subscribe(None).await.unwrap());
+	drop(track);
+	assert!(matches!(
+		meta.await.unwrap().recv_group().await,
+		Err(crate::Error::Dropped)
+	));
+}

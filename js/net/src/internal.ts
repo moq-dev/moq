@@ -1247,6 +1247,13 @@ interface Hooks {
 	 * frame headers alone (see {@link metaGroup}). Assigned by `track.ts`.
 	 */
 	metaTrack: (producer: Producer) => void;
+	/** Undo {@link metaTrack} on a request nobody accepted, so a created track can serve it. Assigned by `track.ts`. */
+	payloadTrack: (producer: Producer) => void;
+	/**
+	 * Move every subscriber and info lookup waiting on `from`, a request nobody accepted, to the
+	 * accepted track `to`. Assigned by `track.ts`.
+	 */
+	handOver: (from: Producer, to: Producer) => void;
 	/**
 	 * Settles once the producer is released (closed or aborted), unlike its public `closed`,
 	 * which also settles on a reached end while the producer keeps serving. Assigned by `track.ts`.

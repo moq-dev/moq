@@ -34,8 +34,7 @@ Scope:
    `rs/moq-net/src/model/group.rs`, plus their `js/net` mirrors `serveMeta`,
    `serveTimestamps`, `appendHeader`, `writeHeader`) are now public on `main`,
    along with `broadcast::Requests::lister()` (`rs/moq-net/src/model/listing.rs`).
-   Because [created-track-share-payload-timing.md](/quest/0.22.0/created-track-share-payload-timing.md)
-   scopes `serve_meta()` to tracks served through `Requests`, `moq-archive`
+   Because `serve_meta()` covers only tracks served through `Requests`, `moq-archive`
    serves its archived tracks through `broadcast::Producer::requests()` paired
    with `Requests::lister()` (rather than eager `create_track`), keeping every
    stored track listed in `broadcast.tracks()` while receiving separate
@@ -117,7 +116,3 @@ Scope:
 Public API: additive VOD/range playlist API in `moq-hls`. Stored format: none
 beyond [moq-dev/moq#11362](https://github.com/moq-dev/moq/pull/11362). Wire:
 none beyond metadata subscriptions.
-
-## Related
-
-- [Share payload timing for created tracks when serving metadata separately](/quest/0.22.0/created-track-share-payload-timing.md) - scopes `serve_meta` / `serve_timestamps` to on-demand tracks so created tracks share their payload copy

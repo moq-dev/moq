@@ -7921,7 +7921,11 @@ impl kio::Task for FrontServe {
 				FrontStep::Standby(track, super::standby::Verdict::Quiet) => Event::Quiet { track },
 				FrontStep::Info(name, source, result) => {
 					let Some(io) = self.tracks.get_mut(&name) else { continue };
-					let Some(asked) = io.query.take() else { continue };
+					let Some(mut asked) = io.query.take() else { continue };
+					// Created since it was asked: keep the demand on the track that answered.
+					if let Some(held) = &mut asked.sub {
+						held.rejoin();
+					}
 					// An aborted copy with history still splices, so its readers drain that
 					// history before the outcome, as local readers do. One reaching no further
 					// than the copies that already failed here, nothing at all on a fresh track,

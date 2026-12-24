@@ -82,6 +82,7 @@ impl RouteRequest {
 		TrackWeak {
 			key: self.key.clone(),
 			state: Backend::Routed(self.state.passive()),
+			created: false,
 		}
 	}
 

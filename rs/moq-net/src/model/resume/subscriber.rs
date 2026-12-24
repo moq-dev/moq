@@ -1099,6 +1099,11 @@ impl Held {
 		Self { sub, fold: None }
 	}
 
+	/// Ask the created track that took the copy's request over, if one did.
+	pub(in super::super) fn rejoin(&mut self) {
+		self.sub.rejoin();
+	}
+
 	/// Resolve the copy's info with this subscription registered.
 	pub(in super::super) fn info(&self) -> track::Resolving {
 		self.sub.info()

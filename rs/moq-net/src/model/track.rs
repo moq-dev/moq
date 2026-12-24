@@ -940,6 +940,9 @@ pub(crate) struct CacheState {
 	// So a handler failing every time is asked again at most once per reader join, whatever
 	// the cache holds. Atomic so a join refills it under the read lock it already takes.
 	renewal_spent: AtomicBool,
+	// The created track that took over this queued metadata request, set as it closes: every
+	// handle still waiting here reads that track instead (see [`Request::hand_over`]).
+	successor: Option<kio::ConsumerPassive<TrackState>>,
 
 	// Ingress stats scope, inherited from a tagged [`broadcast::Producer`] or [`Request`].
 	// Every group written into the track meters against it, whether the publisher wrote

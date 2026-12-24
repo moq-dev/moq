@@ -102,6 +102,7 @@ async function chain(up: Version, down: Version, via: (typeof VIA)[number], info
 	const remote = wireOf(viewer).consume(path);
 	return {
 		remote,
+		broadcast,
 		track,
 		// A group at `at` ms, its key, of one big frame and an empty one after it.
 		write(at: number) {
@@ -266,6 +267,40 @@ test.each(VIA)("a payload reader and a metadata reader each get their own via th
 		await clock.advance(Duration.millis(1000));
 		expect(payloads()).toBe(before);
 		meta.close();
+	} finally {
+		await chained.close();
+	}
+});
+
+// A created track beside one served on request: the created one answers metadata from its payload
+// copy, asking the handler for nothing.
+test.each(VIA)("created tracks share metadata beside requested ones via the relay's %s", async (via) => {
+	using clock = manual();
+	const { payloads } = tap();
+	const chained = await chain(Version.DRAFT_07, Version.DRAFT_07, via);
+	try {
+		chained.broadcast.serveMeta();
+		using requests = chained.broadcast.requests();
+		chained.write(0);
+		const created = chained.remote.meta("video").subscribe();
+		const headed = await headers(clock, created);
+		expect(headed[1].map(([size]) => size)).toEqual([BIG, 0]);
+		expect(payloads()).toBe(0);
+
+		// Every request is the other name's, so the created track's never reached the handler. Its info
+		// is the payload copy's, so the hop asks for that first.
+		const archive = chained.remote.meta("archive").subscribe();
+		const pull = async (meta: boolean) => {
+			const request = defined(await clock.drive(timeout(TIMEOUT, requests.requestedTrack())));
+			expect([request.name, request.meta]).toEqual(["archive", meta]);
+			return request.accept({ timescale: Timescale.MILLI });
+		};
+		await pull(false);
+		const served = await pull(true);
+		served.appendHeader({ timestamp: Timestamp.fromMillis(5), size: 7 }).finish();
+		expect(await headers(clock, archive)).toEqual([5n, [[7, 5]]]);
+		archive.close();
+		created.close();
 	} finally {
 		await chained.close();
 	}

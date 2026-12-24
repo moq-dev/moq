@@ -55,10 +55,6 @@ since that puts more work on the critical path).
 - Maintainer (action): ask for the next on-demand patch cut once the fixes waiting on publication are worth shipping; the cut never starts on its own, and the run that executes it restores this item when it re-creates the quest
 - moq-dev/moq: 0.22 release audit revert PRs [moq-dev/moq#13273](https://github.com/moq-dev/moq/pull/13273) and [moq-dev/moq#13279](https://github.com/moq-dev/moq/pull/13279) merge before cutting so reverted `0.22.x` APIs do not publish. Check: both PRs are merged on GitHub.
 
-## Required
-
-- [Share payload timing for created tracks when serving metadata separately](/quest/0.22.0/created-track-share-payload-timing.md) - unreleased `serve_meta` / `serve_timestamps` must scope to on-demand tracks before the next additive patch cut publishes them
-
 ## Closes
 
 - [#11073](https://github.com/moq-dev/moq/issues/11073)

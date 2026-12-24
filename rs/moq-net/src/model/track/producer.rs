@@ -2643,6 +2643,8 @@ impl JoinBench {
 pub(in super::super) struct TrackWeak {
 	pub(super) key: Key,
 	pub(super) state: Observer,
+	/// See [`Self::created`].
+	pub(super) created: bool,
 }
 
 impl Observer {
@@ -2660,7 +2662,20 @@ impl TrackWeak {
 		Self {
 			key: Key { name, meta },
 			state: Backend::Cached(state.passive()),
+			created: false,
 		}
+	}
+
+	/// Mark the entry as one the broadcast's producer created or reserved, rather than one a
+	/// handler served on request: metadata readers share its payload copy.
+	pub(in super::super) fn created(mut self) -> Self {
+		self.created = true;
+		self
+	}
+
+	/// Whether the broadcast's producer created or reserved the track; see [`Self::created`].
+	pub(in super::super) fn is_created(&self) -> bool {
+		self.created
 	}
 
 	/// Join the cached track's demand, or `None` once it has closed, unless `kept`: the caller

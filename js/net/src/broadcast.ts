@@ -273,8 +273,11 @@ function closeState(state: BroadcastState) {
 // history, serves only a `read` it answers (see `hooks.trackAnswers`), which a new request for the
 // name otherwise serves; without a `read`, any it keeps. Mirrors the Rust
 // `BroadcastState::live_track` and `TrackWeak::answers`.
+//
+// An inserted track shares its payload copy with metadata readers, so only a name it does not answer
+// for has a metadata copy. Mirrors the Rust `BroadcastState::key`.
 function lookup(state: BroadcastState, name: string, meta = false, read?: KeptRead): track.Producer | undefined {
-	const tables = meta ? [requestsOf(state, true)] : [state.tracks, requestsOf(state, false)];
+	const tables = [state.tracks, requestsOf(state, meta)];
 	let kept: track.Producer | undefined;
 	for (const table of tables) {
 		const producer = table.get(name);
@@ -283,7 +286,11 @@ function lookup(state: BroadcastState, name: string, meta = false, read?: KeptRe
 		if (released === undefined || (table === state.tracks && !(released instanceof Error))) return producer;
 		const handled = state.served || state.handlers > 0;
 		if (!hooks.trackAnswers(producer, undefined, handled)) table.delete(name);
-		else if (!kept && hooks.trackAnswers(producer, read, handled)) kept = producer;
+		else if (!kept && hooks.trackAnswers(producer, read, handled)) {
+			// Without a read, a live metadata copy says more than what the track kept.
+			if (meta && read) return producer;
+			kept = producer;
+		}
 	}
 	return kept;
 }
@@ -302,7 +309,8 @@ function requestsOf(state: BroadcastState, meta: boolean): Map<string, track.Pro
 // the entry so a later subscribe requests the track again.
 //
 // A metadata reader (`meta`) gets a logical track of its own only where the handler fills one
-// (`state.meta`), and the payload one otherwise, whose headers it takes.
+// (`state.meta`) and no inserted track serves the name, and the payload one otherwise, whose headers
+// it takes.
 function logical(
 	state: BroadcastState,
 	name: string,
@@ -458,7 +466,7 @@ async function fetchGroup(
 	options.signal?.throwIfAborted();
 	// A cache-only read of a group nobody holds is a miss now, before a subscription asks upstream.
 	if (options.cached) {
-		const producer = lookup(state, name, meta && state.meta);
+		const producer = lookup(state, name, meta && state.meta, { kind: "fetch", key });
 		if (!producer || !hooks.producerHoldsGroup(producer, key)) throw new NotFound(`group ${key}`);
 	}
 	const range: track.Range = { start: key, end: key };
@@ -540,9 +548,10 @@ function changed(subscriber: track.Subscriber): Promise<void> {
 	});
 }
 
-// Remove and return the payload request queued for `name`, if no handler has taken it yet.
-function takeQueued(state: BroadcastState, name: string): track.Request | undefined {
-	const queued = state.requested.peek().find((request) => request.name === name && !request.meta);
+// Remove and return the request queued for `name`, or for its metadata copy when `meta`, if no
+// handler has taken it yet.
+function takeQueued(state: BroadcastState, name: string, meta: boolean): track.Request | undefined {
+	const queued = state.requested.peek().find((request) => request.name === name && request.meta === meta);
 	if (!queued) return undefined;
 	state.requested.mutate((requests) => {
 		requests.splice(requests.indexOf(queued), 1);
@@ -679,7 +688,9 @@ export class Producer {
 	 * Serve metadata subscriptions separately for the lifetime of this broadcast.
 	 * Call before sharing it. Answer each metadata {@link track.Request} with the
 	 * exact frame timestamps and plain sizes using {@link track.Producer.appendHeader}.
-	 * Without this call, metadata readers take headers from the payload track.
+	 * Only names served through {@link requests} get one: a track made with
+	 * {@link createTrack} shares its payload copy with metadata readers, as every track
+	 * does without this call.
 	 */
 	serveMeta(): void {
 		this.#state.meta = true;
@@ -723,6 +734,8 @@ export class Producer {
 	 *
 	 * A payload request still queued for the name is answered with this track, so its subscribers read
 	 * from the returned producer. A request a handler has already taken stays a duplicate.
+	 * Metadata readers ({@link serveMeta}) whose request is still queued read from it too, while a
+	 * metadata copy queued for renewal ends, so its readers look the track up again.
 	 * An append on the track throws if it would reuse a key an earlier track of the name
 	 * wrote in this broadcast, so a replacement writes its first group explicitly. Throws if the
 	 * broadcast is closed, or if the name holds a lone surrogate, which UTF-8 cannot carry. An omitted
@@ -734,41 +747,54 @@ export class Producer {
 			throw new Error("broadcast is closed");
 		}
 
-		const request = takeQueued(this.#state, name);
-		if (request) {
-			let resolved: track.Info;
-			try {
-				resolved = track.authoredInfo(info);
-			} catch (err) {
-				request.reject(err instanceof Error ? err : new Error(String(err)));
-				throw err;
-			}
-			if (hooks.requestConflicts(request, resolved)) {
-				hooks.failRequest(
-					request,
-					new StreamError(StreamCode.MalformedTrack, { message: `track ${name} info changed on renewal` }),
-				);
-				this.#state.requests.delete(name);
-				const producer = createProducer(this.#state, name).accept(resolved);
-				adopt(this.#state, producer, resolved);
-				return producer;
-			}
-			const producer = request.accept(resolved);
-			hooks.keepRequest(request);
-			this.#state.requests.delete(name);
-			adopt(this.#state, producer, hooks.acceptedInfo(producer) ?? resolved);
-			return producer;
-		}
-
+		const state = this.#state;
+		const queued = takeQueued(state, name, false);
 		// One logical track per name: an open track or a live request already serves it.
 		// A request a handler already pulled stays duplicate, as in Rust.
-		const live = [this.#state.tracks.get(name), this.#state.requests.get(name)];
-		if (live.some((existing) => existing && hooks.trackReleased(existing).peek() === undefined)) {
+		const live = [state.tracks.get(name), state.requests.get(name)];
+		if (!queued && live.some((existing) => existing && hooks.trackReleased(existing).peek() === undefined)) {
 			return undefined;
 		}
 
-		const producer = createProducer(this.#state, name).accept(info);
-		adopt(this.#state, producer, hooks.acceptedInfo(producer) ?? track.authoredInfo(info));
+		const metadata = takeQueued(state, name, true);
+		// Its readers hold groups of headers alone, which no payload may join.
+		const renewal = metadata && hooks.acceptedInfo(hooks.queuedRequestProducer(metadata)) !== undefined;
+		const waiting = renewal ? undefined : metadata;
+		const request = queued ?? waiting;
+
+		let resolved: track.Info;
+		try {
+			resolved = track.authoredInfo(info);
+		} catch (err) {
+			const error = err instanceof Error ? err : new Error(String(err));
+			queued?.reject(error);
+			metadata?.reject(error);
+			throw err;
+		}
+
+		let producer: track.Producer;
+		if (!request) {
+			producer = createProducer(state, name).accept(resolved);
+		} else if (hooks.requestConflicts(request, resolved)) {
+			hooks.failRequest(
+				request,
+				new StreamError(StreamCode.MalformedTrack, { message: `track ${name} info changed on renewal` }),
+			);
+			producer = createProducer(state, name).accept(resolved);
+		} else {
+			if (request === waiting) hooks.payloadTrack(hooks.queuedRequestProducer(request));
+			producer = request.accept(resolved);
+			hooks.keepRequest(request);
+		}
+		if (request) requestsOf(state, request.meta).delete(name);
+		adopt(state, producer, hooks.acceptedInfo(producer) ?? resolved);
+
+		// Once the track is there, so whoever wakes finds it.
+		if (metadata && metadata !== request) {
+			if (waiting) hooks.handOver(hooks.queuedRequestProducer(waiting), producer);
+			hooks.dropRequest(metadata);
+			state.metaRequests.delete(name);
+		}
 		return producer;
 	}
 
