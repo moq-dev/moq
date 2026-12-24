@@ -663,9 +663,12 @@ export class Producer {
 	 * Frames written so far are replayed synchronously; later writes and close are teed
 	 * in as they happen.
 	 *
+	 * Without `frames`, a finished group's handle carries its metadata alone, for a timeline that
+	 * never reads it.
+	 *
 	 * @internal Track fan-out and fetch coalescing only. Use {@link consume} instead.
 	 */
-	mirror(): Consumer {
+	mirror({ frames = true }: { frames?: boolean } = {}): Consumer {
 		const dst = new GroupState(this.start);
 		dst.timestamp = this.#state.timestamp;
 		dst.latest = this.#state.latest;
@@ -678,7 +681,7 @@ export class Producer {
 		// A track restamps its own mirror with when the group joined it.
 		dst.created = this.#state.created;
 		if (this.#state.index === this.#state.offset && !headShed(this.#state.frames.peek().first)) {
-			for (const frame of this.#state.frames.peek()) appendFrame(dst, frame);
+			if (frames) for (const frame of this.#state.frames.peek()) appendFrame(dst, frame);
 		} else {
 			dst.flate = undefined;
 			const closed = this.#state.closed.peek();

@@ -1339,6 +1339,101 @@ function halfSecondGroups(): TrackProducer {
 	return producer;
 }
 
+// A finished track of `count` one-frame groups, a second apart.
+function history(count: number): TrackProducer {
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
+	for (let n = 0; n < count; n++) stampGroup(producer, BigInt(n), n * 1000);
+	return producer;
+}
+
+const LATEST: Subscription = { ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.ZERO } } }] };
+const readFrom = (start: bigint, end?: bigint) =>
+	withMax({ delay: { max: null }, order: "ascending", ranges: [end === undefined ? { start } : { start, end }] });
+
+// Joining at the live edge copies the group it reads, not the history below it, however many join.
+test("a latest-only join mirrors only the latest group", () => {
+	const producer = history(256);
+	const prototype: GroupProducer = Object.getPrototypeOf(hooks.createEmpty(producer, 256n));
+	const mirror = spyOn(prototype, "mirror");
+	try {
+		const readers = Array.from({ length: 8 }, () => producer.subscribe(LATEST));
+		// The first reader included, though it finds no group observed yet.
+		expect(mirror.mock.calls.filter(([options]) => options?.frames !== false).length).toBe(8);
+		for (const reader of readers) expect(hooks.latestKey(reader)).toBe(256n);
+	} finally {
+		mirror.mockRestore();
+	}
+	producer.close();
+});
+
+test("a latest-only reader that widens reads the history it joined with", () => {
+	const producer = history(4);
+	const reader = producer.subscribe(LATEST);
+	expect(readable(reader)).toEqual([3n]);
+	// A late group lands among the ones held from before the join.
+	stampGroup(producer, 5n, 5000);
+	stampGroup(producer, 4n, 4000);
+	expect(readable(reader)).toEqual([5n]);
+
+	reader.update(readFrom(1n));
+	expect(readable(reader)).toEqual([1n, 2n, 4n]);
+	reader.update(readFrom(0n));
+	expect(readable(reader)).toEqual([0n]);
+	producer.finish();
+	producer.close();
+	expect(readable(reader)).toEqual([]);
+});
+
+test("a latest-only reader that widens after a clean close reads the history", () => {
+	const producer = history(3);
+	const reader = producer.subscribe(LATEST);
+	producer.finish();
+	producer.close();
+	reader.update(readFrom(0n));
+	expect(readable(reader)).toEqual([0n, 1n, 2n]);
+	reader.close();
+	reader.update(readFrom(0n, 9n));
+	expect(readable(reader)).toEqual([]);
+});
+
+// What the cache reclaimed since the join is gone for a widening too.
+test("a latest-only reader that widens past an eviction reads only what is still held", async () => {
+	const clock = manualTime(0);
+	const producer = history(3);
+	const reader = producer.subscribe(LATEST);
+	await clock.advanceTo(CACHE_WINDOW_MS + SWEEP_LAG_MS);
+	reader.update(readFrom(0n));
+	expect(readable(reader)).toEqual([2n]);
+	producer.close();
+});
+
+// An ordered read never goes back below the group it returned, so widening offers it nothing there.
+test("an ordered latest-only reader that widens keeps its place", () => {
+	const producer = history(3);
+	const reader = producer.subscribe(LATEST).ordered();
+	expect(reader.tryNextItem()).toMatchObject({ kind: "group", group: { start: 2n } });
+	reader.update(readFrom(0n));
+	expect(reader.tryNextItem()).toBeUndefined();
+	stampGroup(producer, 3n, 3000);
+	expect(reader.tryNextItem()).toMatchObject({ kind: "group", group: { start: 3n } });
+	producer.close();
+});
+
+// The held group 0 may contain time 5, so an ordered read waits for that start to be placed even
+// once the track's max age would give up on a group arriving there.
+test("a group cached before the join may still contain a waiting time start", () => {
+	const clock = manualTime(0);
+	const producer = receivedTrack({ timescale: Timescale.MILLI, maxAge: Duration.millis(100) });
+	stampGroup(producer, 0n, 0);
+	stampGroup(producer, 20n, 20);
+	clock.set(200);
+	const reader = producer.subscribe({ ranges: [{ start: 5n, end: 5n }, { start: 20n }] }).ordered();
+	expect(reader.tryNextGroup()).toBeUndefined();
+	hooks.skipTrackGroups(producer, 1n, 20n);
+	expect(reader.tryNextGroup()?.start).toBe(20n);
+	producer.close();
+});
+
 // Append the `n`th 500 ms group, starting and presenting at `n` half seconds.
 function appendHalfSecond(producer: TrackProducer, n: bigint): void {
 	const group = hooks.createEmpty(producer, n * 500n);

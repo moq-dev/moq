@@ -380,6 +380,8 @@ test("range fills: a lost wait releases what it listened to", async () => {
 	fills.poll(tail, true);
 	fills.refuse(1n, 3n, stale(new StreamError(StreamCode.Old)));
 	fills.poll(tail, true);
+	// The parked reader registers again for what the setup woke it with.
+	await yieldNow();
 
 	// Count the change listeners every signal still holds.
 	const original = Signal.prototype.changed;

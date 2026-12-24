@@ -895,9 +895,16 @@ function unlinkMirror(sink: TrackState, mirror: GroupConsumer): void {
 		const i = groups.indexOf(mirror);
 		if (i >= 0) groups.splice(i, 1);
 	});
-	const index = lowerBound(sink.timeline, mirror.start);
-	if (sink.timeline[index] === mirror) sink.timeline.splice(index, 1);
+	forget(sink, mirror);
 	lose(sink, mirror.start);
+}
+
+// Take `group` out of the timeline of `sink`, returning whether it was there.
+function forget(sink: TrackState, group: GroupConsumer): boolean {
+	const index = lowerBound(sink.timeline, group.start);
+	if (sink.timeline[index] !== group) return false;
+	sink.timeline.splice(index, 1);
+	return true;
 }
 
 /**
@@ -1040,8 +1047,11 @@ class TrackState {
 	 */
 	reads?: (key: bigint) => boolean;
 	groups = new Signal<GroupConsumer[]>([]);
-	// How many groups were mirrored in, whatever this sink reads: one arriving after its reader
-	// ran out is still in flight below the end.
+	// The keys where a finished group cached before this sink joined is still missing from `groups`:
+	// `timeline` holds its shared observer until the read window reaches it (see `Producer.#buffer`).
+	deferred?: Run;
+	// How many groups were mirrored or deferred in, whatever this sink reads: one arriving after its
+	// reader ran out is still in flight below the end.
 	arrived = 0;
 	// Keys the upstream publisher gave up, with why: an incoming SUBSCRIBE_SKIP or
 	// SUBSCRIBE_DROP, or a producer cut. Kept apart from the cache so reclaim cannot
@@ -1212,10 +1222,13 @@ async function resolveInfo(state: TrackState): Promise<Info> {
 // `bound` marks one whose frame 0 fit between its neighbors', so its span (see `Span`) bounds
 // theirs; `unverified` marks one accepted below the eviction watermark instead.
 // `fetched` marks one a fill answered, which the feed never promised.
+// `observer` stands in the timeline of every sink that joined after it finished and has yet to
+// read it, so a join costs no mirror. It holds no frames and is never handed out.
 type CachedGroup = {
 	group: GroupProducer;
 	charge: cache.Charge;
 	mirrors: Map<TrackState, GroupConsumer>;
+	observer?: GroupConsumer;
 	arrived: Instant;
 	bound?: boolean;
 	unverified?: boolean;
@@ -1284,6 +1297,9 @@ let reofferCached: (
 // Mirror the cached groups at `keys` into a sink again, for a reader whose budget widened
 // past the one it skipped them under; assigned in the producer's static block.
 let reofferKeys: (producer: Producer, sink: TrackState, keys: readonly bigint[]) => void;
+// Buffer the cached groups from `from` up whose mirrors a sink's join deferred; assigned in the
+// producer's static block.
+let bufferCached: (producer: Producer, sink: TrackState, from: bigint) => void;
 // Let a cached group go that expired unfed for a read opened at `opened`, returning whether it did;
 // assigned in the producer's static block.
 let expireUnfed: (producer: Producer, key: bigint, opened: Instant) => boolean;
@@ -1958,6 +1974,9 @@ export class Producer {
 
 	// One independent downstream state per live subscriber.
 	#sinks = new Set<TrackState>();
+	// The sinks whose timelines hold observers (see `CachedGroup`), which outlive a clean close
+	// with the buffered mirrors.
+	#observing = new Set<TrackState>();
 	/** The audience each seated sink counts in; see {@link #seat}. */
 	#seats = new Map<TrackState, Audience>();
 	/** How many sinks each audience holds, which {@link Demand} reports to allocators. */
@@ -2960,12 +2979,14 @@ export class Producer {
 			}
 		};
 		reofferKeys = (producer, sink, keys) => {
+			for (const key of keys) producer.#buffer(sink, key);
 			const held = new Set(sink.groups.peek().map((group) => group.start));
 			for (const key of keys) {
 				const entry = producer.#cached.get(key);
 				if (entry && !held.has(key)) producer.#mirror(entry, sink);
 			}
 		};
+		bufferCached = (producer, sink, from) => producer.#buffer(sink, from);
 		mayLand = (producer, land) => producer.#landable(land) !== undefined;
 		expireUnfed = (producer, key, opened) => producer.#expireUnfed(key, opened);
 		unaccounted = (producer, start, end, settled) => producer.#unaccounted(start, end, settled);
@@ -3563,6 +3584,7 @@ export class Producer {
 					dispose();
 					return;
 				}
+				this.#observing.delete(sink);
 				for (const entry of this.#cache) {
 					const mirror = entry.mirrors.get(sink);
 					if (mirror) {
@@ -3579,7 +3601,7 @@ export class Producer {
 
 		// Full, unlike a write's bounded scan, so the subscriber gets no group already idled out.
 		this.#evictExpired(true);
-		if (sink.closed.peek() === undefined) for (const entry of this.#cache) this.#mirror(entry, sink);
+		if (sink.closed.peek() === undefined) this.#replay(sink);
 
 		sink.received.set(this.#received);
 		sink.end.set(this.#state.end.peek());
@@ -3777,6 +3799,61 @@ export class Producer {
 		this.#subscribing.set([...this.#counted].some((sink) => sink.closed.peek() === undefined));
 	}
 
+	// Give a joining sink the cached groups. A finished one never changes, so its mirror waits until
+	// the read window reaches it and a shared observer dates and bounds its neighbors meanwhile: a
+	// join at the live edge copies none of the history below it.
+	#replay(sink: TrackState): void {
+		// A reader handed over from another track placed its window already, so nothing is deferred.
+		const defer = sink.reads === undefined;
+		let first: bigint | undefined;
+		let last = 0n;
+		for (const key of this.#keys) {
+			const entry = this.#cached.get(key);
+			if (!entry) continue;
+			if (!defer || entry.group.closed.peek() !== null) {
+				this.#mirror(entry, sink);
+				continue;
+			}
+			entry.observer ??= this.#mirrorOf(entry, false);
+			sink.timeline.push(entry.observer);
+			sink.arrived++;
+			first ??= key;
+			last = key;
+		}
+		if (first === undefined) return;
+		sink.latest = max(sink.latest ?? 0n, last);
+		sink.deferred = { start: first, end: last + 1n };
+		this.#observing.add(sink);
+	}
+
+	// Buffer the groups from `from` up that `sink` deferred, each mirror taking its observer's place.
+	#buffer(sink: TrackState, from: bigint): void {
+		const { deferred, timeline } = sink;
+		if (!deferred || from >= deferred.end) return;
+		const start = max(from, deferred.start);
+		const mirrors: GroupConsumer[] = [];
+		for (let i = lowerBound(timeline, start); i < timeline.length && timeline[i].start < deferred.end; i++) {
+			const entry = this.#cached.get(timeline[i].start);
+			if (!entry || timeline[i] !== entry.observer) continue;
+			const mirror = this.#mirrorOf(entry);
+			entry.mirrors.set(sink, mirror);
+			timeline[i] = mirror;
+			mirrors.push(mirror);
+		}
+		sink.deferred = deferred.start < start ? { start: deferred.start, end: start } : undefined;
+		if (mirrors.length === 0) return;
+		sink.groups.mutate((groups) => {
+			for (const mirror of mirrors) bufferInsert(groups, mirror);
+		});
+	}
+
+	#mirrorOf(entry: CachedGroup, frames = true): GroupConsumer {
+		const mirror = entry.group.mirror({ frames });
+		hooks.arriveGroup(mirror, entry.arrived);
+		if (entry.unverified) hooks.unverifyGroup(mirror);
+		return mirror;
+	}
+
 	// Mirror a cached source group into a sink. The mirror fills synchronously as the
 	// source is written and keeps its own read cursor; frame bytes are shared by
 	// reference. Tracked on the entry so eviction can drop it from the sink.
@@ -3784,9 +3861,7 @@ export class Producer {
 		// A failed copy, a fill answer or an aborted live group, is no new reader's: like an evicted
 		// group it holds nothing to read, so the reader misses the key and asks a fill for it.
 		if (entry.group.closed.peek() instanceof Error) return;
-		const dst = entry.group.mirror();
-		hooks.arriveGroup(dst, entry.arrived);
-		if (entry.unverified) hooks.unverifyGroup(dst);
+		const dst = this.#mirrorOf(entry);
 		entry.mirrors.set(sink, dst);
 		if (sink.reads?.(dst.start) === false) hooks.groupReads(dst, false);
 		if ((sink.timeline.at(-1)?.start ?? -1n) >= dst.start) lose(sink, dst.start);
@@ -3865,6 +3940,14 @@ export class Producer {
 	#unlink(entry: CachedGroup): void {
 		for (const [sink, mirror] of entry.mirrors) unlinkMirror(sink, mirror);
 		entry.mirrors.clear();
+		const { observer } = entry;
+		if (!observer) return;
+		entry.observer = undefined;
+		for (const sink of this.#observing) {
+			if (!forget(sink, observer)) continue;
+			lose(sink, observer.start);
+			sink.timelineChanged.update((revision) => revision + 1);
+		}
 	}
 
 	// Take a cached group out of the cache lookups and its track's account.
@@ -3872,6 +3955,7 @@ export class Producer {
 		// Judged while the entry still shows whether it finished.
 		this.#retireCut();
 		this.#cache.delete(entry);
+		if (this.#cache.size === 0) this.#observing.clear();
 		const key = entry.group.start;
 		if (this.#cached.get(key) === entry) {
 			this.#cached.delete(key);
@@ -7016,12 +7100,21 @@ export class Subscriber {
 			start: max(local.start, this.#window.floor() ?? 0n),
 			end: end === undefined ? local.end : min(local.end ?? end, end),
 		});
+		// A time start still waiting may resolve to any group held.
+		if (this.#state.deferred)
+			this.#buffer(this.#window.unresolvedIn(0n, UNBOUNDED).length > 0 ? 0n : this.#window.next(0n));
 		this.#judge(0n, UNBOUNDED);
 		// What it reads changed, so its fill probe judges everything again.
 		this.#judgedAt = undefined;
 		// A fill this reader alone waited on for a group it no longer reads is withdrawn.
 		this.#fillsMoved();
 		this.#letGoKeptOut();
+	}
+
+	// Buffer the groups held from `from` up that joining deferred.
+	#buffer(from: bigint | undefined): void {
+		const { producer, deferred } = this.#state;
+		if (producer && deferred && from !== undefined) bufferCached(producer, this.#state, from);
 	}
 
 	// The parts of `[start, end)` this reader still reads: inside its cursor and window, not
@@ -8295,6 +8388,7 @@ export class Subscriber {
 		hooks.hasUnreadGroup = (subscriber, start, end, delivered, afterExpiry) => {
 			if (subscriber.#resume) return subscriber.#resume.hasUnreadGroup(start, end, delivered, afterExpiry);
 			const taking = afterExpiry && hooks.taking(subscriber);
+			subscriber.#buffer(start);
 			return subscriber.#state.groups
 				.peek()
 				.some(
@@ -8757,15 +8851,20 @@ export class Subscriber {
 		const latest = this.#state.latest;
 		if (latest === undefined) return undefined;
 
+		this.#buffer(latest);
 		const groups = this.#state.groups.peek();
 		const newest = groups[groups.length - 1];
 		if (!newest || newest.start !== latest) return undefined;
 
-		for (let i = groups.length - 1; i >= 0; i--) {
-			const count = groups[i].frameCount;
-			if (count > 0) return { group: groups[i].start, frame: count - 1 };
-		}
-		return undefined;
+		const edge = () => {
+			const group = groups.findLast((group) => group.frameCount > 0);
+			return group && { group: group.start, frame: group.frameCount - 1 };
+		};
+		const found = edge();
+		// One this reader deferred may lie above the newest buffered.
+		if (!this.#state.deferred || (found && found.group >= this.#state.deferred.end)) return found;
+		this.#buffer(0n);
+		return edge();
 	}
 
 	/**
@@ -8851,6 +8950,7 @@ export class Subscriber {
 		if (this.#items?.held) hooks.releaseGroupReader(this.#items.held, abort);
 		if (this.#items) this.#items.held = undefined;
 		this.#state.timeline.length = 0;
+		this.#state.deferred = undefined;
 		// A lookup still out holds a fill, or a probe whose reader keeps its group wanted.
 		for (const { stage } of this.#lookups) leaveLook(stage);
 		this.#lookups = [];
@@ -9794,6 +9894,7 @@ export class Subscriber {
 	// Mirrors the Rust `TrackState::key_after`.
 	#keyAfter(key: bigint): bigint | undefined {
 		if (this.#resume) return this.#resume.keyAfter(key);
+		this.#buffer(key);
 		// Buffered in key order, and every one past the held group, so this stops at the first.
 		for (const group of this.#state.groups.peek()) if (group.start > key) return group.start;
 		return undefined;
@@ -10357,6 +10458,10 @@ export class Subscriber {
 		const groups = this.#state.groups.peek();
 		const cursor = this.#cursor.peek();
 		let start = max(cursor.start, this.#nextKey);
+		// It passed the groups it never buffered below there too, outside every range it read so far.
+		const deferred = this.#state.deferred;
+		if (deferred && deferred.start < start)
+			this.#state.deferred = start < deferred.end ? { start, end: deferred.end } : undefined;
 		// A group landing after the read passed its key is old: the read never goes back.
 		for (let group = groups[0]; group && group.start < start; group = groups[0]) {
 			groups.shift();
