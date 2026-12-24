@@ -11,8 +11,9 @@
 //! it lists, by its token (`@<token>/<kind>/<rendition>/...`). The rendition name is
 //! percent-encoded as one path segment, using the HLS master's set, and the finished URL
 //! is then XML-escaped, so a name containing `/` still resolves under the broadcast. The
-//! `Representation` id keeps the raw name. The resources are shared byte-for-byte with the
-//! HLS routes; only the time-addressed segment alias `seg/t<pts>.m4s` is DASH's own.
+//! `Representation` id keeps the raw name, percent-encoding only what XML cannot carry. The
+//! resources are shared byte-for-byte with the HLS routes; only the time-addressed segment
+//! alias `seg/t<pts>.m4s` is DASH's own.
 
 use kio::clock::Wall;
 use std::collections::BTreeMap;
@@ -27,7 +28,8 @@ use super::master::PATH_SEGMENT;
 
 /// One DASH representation: master-level metadata plus its segment timeline.
 pub(crate) struct Representation {
-	/// Rendition name. URLs carry it as one percent-encoded path segment; the id keeps it raw.
+	/// Rendition name. URLs carry it as one percent-encoded path segment; the id keeps it raw,
+	/// but for what XML cannot carry.
 	pub name: String,
 	/// Whether this is a video or audio rendition (also the URL path component).
 	pub kind: Kind,
@@ -86,6 +88,9 @@ pub(crate) struct Manifest {
 }
 
 /// Escape a string for use inside an XML attribute value.
+///
+/// XML 1.0 has no way to write most control characters, even as a reference, so those are
+/// percent-encoded.
 fn escape(value: &str) -> String {
 	let mut out = String::with_capacity(value.len());
 	for c in value.chars() {
@@ -95,6 +100,11 @@ fn escape(value: &str) -> String {
 			'>' => out.push_str("&gt;"),
 			'"' => out.push_str("&quot;"),
 			'\'' => out.push_str("&apos;"),
+			'\t' | '\n' | '\r' => out.push(c),
+			// Outside the Char production (XML 1.0 section 2.2).
+			'\0'..'\u{20}' | '\u{fffe}' | '\u{ffff}' => {
+				out.extend(utf8_percent_encode(c.encode_utf8(&mut [0; 4]), PATH_SEGMENT));
+			}
 			_ => out.push(c),
 		}
 	}
@@ -551,6 +561,21 @@ mod tests {
 				"media for {name}: {out}"
 			);
 		}
+	}
+
+	/// A name with characters XML cannot carry leaves the manifest well-formed, for every
+	/// rendition in it: the id percent-encodes them as the URLs do.
+	#[test]
+	fn a_name_xml_cannot_carry_leaves_the_manifest_well_formed() {
+		let unwritable = (0..0x20).filter(|c| ![9, 10, 13].contains(c)).chain([0xfffe, 0xffff]);
+		for c in unwritable.map(|c| char::from_u32(c).unwrap()) {
+			let out = render_named(&format!("a{c}b"), None);
+			assert!(!out.contains(c), "{c:?}: {out}");
+			let encoded = utf8_percent_encode(&c.to_string(), PATH_SEGMENT).to_string();
+			assert!(out.contains(&format!("id=\"video/a{encoded}b\"")), "{c:?}: {out}");
+		}
+		assert!(render_named("a\u{1}b", None).contains("id=\"video/a%01b\""));
+		assert!(render_named("a\tb音", None).contains("id=\"video/a\tb音\""));
 	}
 
 	#[test]
