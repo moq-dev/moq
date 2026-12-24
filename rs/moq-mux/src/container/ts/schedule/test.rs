@@ -135,3 +135,36 @@ fn a_rate_fits_by_what_the_slots_of_a_pes_hold() {
 	assert!(fits(5 * PACKET, &track(5 * PAYLOAD - HEADER - 16)));
 	assert!(!fits(5 * PACKET, &track(5 * PAYLOAD - HEADER - 15)));
 }
+
+/// Announcing a program without streams leaves the rate that tables already queued bring.
+#[test]
+fn announcing_no_streams_keeps_a_queued_rate() {
+	const RATE: u64 = 40 * PACKET;
+	for queued in [Some(2 * RATE), None] {
+		let mut schedule = Schedule::new(Duration::ZERO);
+		schedule.set_tables(100);
+		schedule.set_rate(Some(RATE));
+		let push = |schedule: &mut Schedule, ms: u128| {
+			let at = ms * 1_000_000;
+			schedule
+				.push(1, Timing { by: at, decode: at }, audio(100), true)
+				.unwrap();
+		};
+		push(&mut schedule, 1_000);
+		while schedule.next(None).unwrap().is_some() {}
+		set_psi(&mut schedule);
+		schedule.lead(Tables {
+			rate: queued,
+			added: Vec::new(),
+		});
+		push(&mut schedule, 1_200);
+		schedule.clock_only().unwrap();
+		assert_eq!(schedule.rate(), Some(RATE), "the queued tables have not gone out");
+		let mut tables = 0;
+		while let Some(slot) = schedule.next(None).unwrap() {
+			tables += slot.tables;
+		}
+		assert_eq!(tables, 2);
+		assert_eq!(schedule.rate(), queued);
+	}
+}

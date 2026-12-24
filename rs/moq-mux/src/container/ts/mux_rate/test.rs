@@ -194,3 +194,32 @@ fn all_intra_vbr_does_not_lock_to_the_average() {
 		assert_eq!(feed(&mut meter, intervals), vec![Some(0)], "{cadence:?}");
 	}
 }
+
+/// 10 Mb/s with a PCR every 25 ms: one lost seven-packet datagram in a window is a dip its
+/// other samples outvote, whether or not a rate is published yet.
+#[test]
+fn a_lost_datagram_keeps_a_constant_rate() {
+	const PCR: (u64, u64) = (166, PCR_HZ / 40);
+	let window = |lost: &[usize]| -> Vec<(u64, u64)> {
+		(0..80)
+			.map(|at| (PCR.0 - 7 * u64::from(lost.contains(&at)), PCR.1))
+			.collect()
+	};
+	let mut meter = Meter::default();
+	assert_eq!(
+		feed(&mut meter, window(&[30])),
+		vec![Some(rate(166 * 80 - 7, WINDOW))],
+		"published from the window that lost it"
+	);
+	assert_eq!(feed(&mut meter, window(&[])), vec![Some(rate(166 * 80, WINDOW))]);
+	assert!(feed(&mut meter, window(&[30])).is_empty(), "held through one loss");
+	assert!(
+		feed(&mut meter, window(&[3, 30, 50])).is_empty(),
+		"held while a sample is clean"
+	);
+
+	// One that turns variable at the same average still reports it, though it only dips.
+	let vbr = [168, 168, 168, 168, 158].into_iter().cycle().take(80);
+	let vbr = vbr.map(|packets| (packets, PCR.1));
+	assert_eq!(feed(&mut meter, vbr), vec![Some(0)]);
+}

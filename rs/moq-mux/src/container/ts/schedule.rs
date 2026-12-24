@@ -1465,8 +1465,10 @@ impl Schedule {
 		};
 		let clock = self.psi.as_ref().ok_or(Error::Unset)?.clock;
 		let by = next * PCR_INTERVAL.as_nanos();
+		// It follows the tables already queued, so it carries the rate they leave in force.
+		let queued = self.units.iter().rev().find_map(|unit| unit.tables.as_ref());
 		let tables = Tables {
-			rate: self.rate(),
+			rate: queued.map_or(self.rate(), |program| program.rate),
 			added: Vec::new(),
 		};
 		self.queue_tables(clock, Timing { by, decode: by }, tables, true)

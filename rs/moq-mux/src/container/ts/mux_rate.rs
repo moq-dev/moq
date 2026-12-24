@@ -63,8 +63,12 @@ impl Interval {
 		// pace of its own sample, then check that pace against the window.
 		let sample = self.rate();
 		self.floor.saturating_sub(sample) * 1000 <= sample * AGREEMENT
-			&& self.ceil.is_none_or(|ceil| sample <= ceil)
 			&& sample.abs_diff(rate) * 1000 <= rate * AGREEMENT
+	}
+
+	/// Whether an interval carried fewer packets than the sample's pace.
+	fn dips(&self) -> bool {
+		self.ceil.is_some_and(|ceil| self.rate() > ceil)
 	}
 }
 
@@ -196,7 +200,9 @@ impl Meter {
 		// A hardware clock can wander enough for an isolated burst to need
 		// the drift allowance. Recurring bursts rule out a constant pace.
 		let bursts = window.iter().filter(|s| s.floor > s.rate()).count();
-		let stable = bursts <= 1 && window.iter().all(|s| s.agrees(rate));
+		// So can an isolated dip, which is what a lost datagram leaves.
+		let dips = window.iter().filter(|s| s.dips()).count();
+		let stable = bursts <= 1 && dips <= 1 && window.iter().all(|s| s.agrees(rate));
 		let verdict = match self.verdict {
 			// Loss only lowers a measurement. Recover after one good window, while
 			// tolerating one packet of rounding and retaining downward hysteresis.
@@ -212,7 +218,9 @@ impl Meter {
 			// An unstable window still holding samples at the published rate is a
 			// glitch in a source that is otherwise the same; one holding none is a
 			// source that stopped being constant-rate.
-			Verdict::Constant(published) if bursts <= 1 && window.iter().any(|s| s.agrees(published)) => self.verdict,
+			Verdict::Constant(published) if bursts <= 1 && window.iter().any(|s| !s.dips() && s.agrees(published)) => {
+				self.verdict
+			}
 			_ => Verdict::Variable,
 		};
 		std::mem::replace(&mut self.verdict, verdict) != verdict
