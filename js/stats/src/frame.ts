@@ -61,6 +61,7 @@ export const RefusalsSchema = zeros({
 	forbidden: counter,
 	membership: counter,
 	expired: counter,
+	limit: counter,
 });
 
 /** Admitted sessions that ended abnormally, by kind. */
@@ -219,7 +220,14 @@ export const OutcomeSchema = z.discriminatedUnion("type", [
 		type: z.literal("refused"),
 		at: count,
 		endpoint,
-		reason: z.enum(["refused", "unavailable", "request", "forbidden", "membership", "expired"]),
+		// Unknown reasons read as `refused`, so a newer relay can add one.
+		reason: z.pipe(
+			z.string(),
+			z.catch(
+				z.enum(["refused", "unavailable", "request", "forbidden", "membership", "expired", "limit"]),
+				"refused",
+			),
+		),
 	}),
 	z.object({
 		type: z.literal("failed"),

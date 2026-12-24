@@ -27,7 +27,8 @@
 			"request": 0,
 			"forbidden": 9968,
 			"membership": 0,
-			"expired": 0
+			"expired": 0,
+			"limit": 12
 		},
 		"failed": {
 			"idle_timeout": 0,

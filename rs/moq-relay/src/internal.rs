@@ -2438,6 +2438,7 @@ counter moq_relay_sessions_failed_total{kind="transport",tier="edge"} 0
 counter moq_relay_sessions_opened_total{tier="edge"} 1
 counter moq_relay_sessions_refused_total{reason="expired"} 0
 counter moq_relay_sessions_refused_total{reason="forbidden"} 0
+counter moq_relay_sessions_refused_total{reason="limit"} 0
 counter moq_relay_sessions_refused_total{reason="membership"} 0
 counter moq_relay_sessions_refused_total{reason="refused"} 0
 counter moq_relay_sessions_refused_total{reason="request"} 0

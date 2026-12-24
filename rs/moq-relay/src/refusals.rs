@@ -28,6 +28,7 @@ impl From<&auth::Error> for RefusalKind {
 			auth::Error::Refused(refusal) => match refusal.reason {
 				moq_auth::refusal::Reason::Forbidden => RefusalKind::Forbidden,
 				moq_auth::refusal::Reason::Expired => RefusalKind::Expired,
+				moq_auth::refusal::Reason::Limit => RefusalKind::Limit,
 				_ => RefusalKind::Refused,
 			},
 			auth::Error::Unavailable(_) => RefusalKind::Unavailable,
@@ -111,6 +112,7 @@ mod tests {
 			moq_auth::refusal::Reason::Refused,
 			moq_auth::refusal::Reason::Forbidden,
 			moq_auth::refusal::Reason::Expired,
+			moq_auth::refusal::Reason::Limit,
 		] {
 			for root in [None, Some("tenant/a"), Some("tenant/b")] {
 				for tier in [None, Some("edge")] {
@@ -136,10 +138,12 @@ mod tests {
 			assert_eq!(presence.sessions_refused.refused, 2);
 			assert_eq!(presence.sessions_refused.forbidden, 2);
 			assert_eq!(presence.sessions_refused.expired, 2);
+			assert_eq!(presence.sessions_refused.limit, 2);
 		}
 		registry.report(&mut report, moq_net::clock::Instant::now());
 		assert!(report.sessions.is_empty());
 		assert_eq!(refusals.count(RefusalKind::Expired), 12);
+		assert_eq!(refusals.count(RefusalKind::Limit), 12);
 	}
 
 	/// Nothing prunes a private registry, so it keeps one entry whatever names

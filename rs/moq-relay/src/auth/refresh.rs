@@ -998,6 +998,39 @@ mod tests {
 		(lease.unwrap(), admissions)
 	}
 
+	/// A token at its limit is undecided, so the client presents it again after a backoff and is
+	/// admitted once a session frees its place. Any other refusal ends the token.
+	#[tokio::test(start_paused = true)]
+	async fn an_in_band_token_at_its_limit_is_presented_again() {
+		use moq_auth::refusal::Reason;
+		let (lease, mut admissions) = admission(grant("a", 3000)).await;
+		let (client, _supervising) = sessions(lease).await;
+		let mut refuse = async |reason| {
+			let admission = admissions.next().await.unwrap();
+			assert_eq!(presented(&admission), b"token");
+			let mut refusal = moq_auth::Refusal::default();
+			refusal.reason = reason;
+			admission.refuse(super::super::Error::Refused(refusal));
+		};
+
+		let refused = client.auth().add("token").unwrap();
+		refuse(Reason::Refused).await;
+		assert!(matches!(
+			refused.answered().await,
+			Err(moq_net::Error::Session(SessionError::Unauthorized))
+		));
+
+		let limited = client.auth().add("token").unwrap();
+		refuse(Reason::Limit).await;
+		let start = kio::clock::now();
+		let again = admissions.next().await.unwrap();
+		assert_eq!(presented(&again), b"token");
+		assert!(kio::clock::now() > start, "presented again without a backoff");
+		again.grant(lease::Consumer::fixed(grant("b", 3000)));
+		limited.answered().await.unwrap();
+		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+	}
+
 	#[tokio::test(start_paused = true)]
 	async fn an_in_band_recheck_cannot_apply_an_invalid_label() {
 		let (auth, mut admissions) = super::super::Auth::embedded("test");

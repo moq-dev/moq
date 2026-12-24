@@ -1034,11 +1034,11 @@ struct OutcomeTrack {
 impl OutcomeTrack {
 	fn publish(&mut self, waiter: &kio::Waiter, boundary: bool) -> moq_json::Result<()> {
 		while let Poll::Ready(event) = self.receiver.poll_next(waiter) {
-			self.write(&event)?;
+			self.write(event)?;
 		}
 		if boundary {
 			if let Some(summary) = self.receiver.flush() {
-				self.write(&summary)?;
+				self.write(summary)?;
 			}
 			if let Some(group) = self.group.take() {
 				group.finish()?;
@@ -1047,8 +1047,17 @@ impl OutcomeTrack {
 		Ok(())
 	}
 
-	fn write(&mut self, event: &crate::Outcome) -> moq_json::Result<()> {
-		let payload = moq_json::stream::Encoder::new(Default::default()).encode(event)?;
+	fn write(&mut self, mut event: crate::Outcome) -> moq_json::Result<()> {
+		use moq_net::stats::RefusalKind;
+		// TEMPORARY MIGRATION: moq-stats and @moq/stats readers up to 0.22.4 fail on a reason they do
+		// not know, so a record spells `limit` as `refused`; counters and summaries carry `limit`.
+		// Delete in 0.23 (quest/0.23/auth-limit-refusal-023.md).
+		if let crate::Outcome::Refused { reason, .. } = &mut event
+			&& *reason == RefusalKind::Limit
+		{
+			*reason = RefusalKind::Refused;
+		}
+		let payload = moq_json::stream::Encoder::new(Default::default()).encode(&event)?;
 		let frame = moq_net::frame::Frame::new(self.at, payload);
 		if let Some(group) = &mut self.group {
 			group.write_frame(frame)?;
@@ -3572,6 +3581,67 @@ mod tests {
 		assert!(reader.next().now_or_never().is_none());
 		drop(producer);
 		assert_eq!(reader.next().await.unwrap(), None);
+	}
+
+	/// Released readers fail on a record reason they do not know, so a record spells `limit` as
+	/// `refused` until 0.23, while every counter names it.
+	#[tokio::test(start_paused = true)]
+	async fn limit_refusals_keep_released_record_readers_working() {
+		use moq_net::stats::{Outcome, Refusal, RefusalKind};
+		let (producer, origin) = test_producer(None);
+		drive_tick().await;
+		let (_, broadcast) = announced(&origin).await;
+		let label = Path::from_static("acme");
+		let consumer = crate::Consumer::new(broadcast.clone());
+		let mut reader = consumer.outcomes(&label).unwrap();
+		let mut totals = consumer.totals().unwrap();
+		let mut presence = hold_presence(&broadcast, "acme").await;
+		let mut local = producer.registry().outcomes(&label).unwrap();
+		let handle = producer.registry().tier(Tier::default());
+		for _ in 0..40 {
+			handle.refuse(Refusal::new(&label, RefusalKind::Limit));
+		}
+		assert!(matches!(
+			local.next().await,
+			Outcome::Refused {
+				reason: RefusalKind::Limit,
+				..
+			}
+		));
+		for _ in 0..32 {
+			let event = reader.next().await.unwrap().unwrap();
+			assert!(
+				matches!(
+					event,
+					Outcome::Refused {
+						reason: RefusalKind::Refused,
+						..
+					}
+				),
+				"{event:?}"
+			);
+		}
+		drive_tick().await;
+		let Some(Outcome::Summary { refused, .. }) = reader.next().await.unwrap() else {
+			panic!("expected overflow")
+		};
+		assert_eq!((refused.limit, refused.refused), (8, 0));
+
+		let mut last = None;
+		while let Some(frame) = try_presence(&mut presence) {
+			last = Some(frame);
+		}
+		let counts = last.expect("a presence frame")[""].sessions_refused;
+		assert_eq!((counts.limit, counts.refused), (40, 0));
+		loop {
+			let frame = totals.next().await.unwrap().expect("a totals frame");
+			let Some(total) = frame.get("") else { continue };
+			let counts = total.sessions.sessions_refused;
+			assert_eq!(counts.refused, 0);
+			if counts.limit == 40 {
+				break;
+			}
+		}
 	}
 
 	/// A held presence track is cumulative from when it was first held: it

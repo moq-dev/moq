@@ -1352,7 +1352,13 @@ mod tests {
 	#[tokio::test]
 	async fn typed_refusal_preserves_reason_root_tier_and_detail() {
 		use crate::refusal::Reason;
-		for reason in [Reason::Refused, Reason::Forbidden, Reason::Expired, Reason::Malformed] {
+		for reason in [
+			Reason::Refused,
+			Reason::Forbidden,
+			Reason::Expired,
+			Reason::Malformed,
+			Reason::Limit,
+		] {
 			for root in [None, Some("tenant")] {
 				for (tier, detail) in [(None, None), (Some("edge"), Some("plan-limit"))] {
 					let expected = crate::Refusal {

@@ -420,7 +420,13 @@ function spelled<
 
 /** The reason and verified attribution an auth server returns with HTTP 403. */
 export const RefusalSchema = z.object({
-	/** Unknown reason strings read as `refused`. */
+	/**
+	 * Unknown reason strings read as `refused`.
+	 *
+	 * Rust's `moq_auth::refusal::Reason` also has `limit`, for a credential or address at its limit
+	 * of live sessions. This union lacks it until the next API-breaking release, so it reads as
+	 * `refused` here.
+	 */
 	reason: z.pipe(z.string(), z.catch(z.enum(["refused", "forbidden", "expired", "malformed"]), "refused")),
 	/** A root named by a verified credential, never an unverified request path; read normalized, absent when no path can spell it. */
 	root: z.optional(RefusalRootSchema),

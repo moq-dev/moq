@@ -364,6 +364,7 @@ impl Denial {
 			Self::Expired { .. } => Reason::Expired,
 			Self::RootMismatch { .. } | Self::NoAccess { .. } => Reason::Forbidden,
 			Self::MalformedToken(_) => Reason::Malformed,
+			Self::TokenLimit { .. } | Self::RemoteLimit { .. } => Reason::Limit,
 			_ => Reason::Refused,
 		};
 		let root = match self {

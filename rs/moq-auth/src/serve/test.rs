@@ -916,6 +916,24 @@ fn a_refusal_names_a_legacy_root_as_it_matched() {
 }
 
 #[test]
+fn a_session_limit_is_refused_as_limit() {
+	for root in [None, Some("tenant")] {
+		let root = root.map(str::to_owned);
+		for denial in [
+			Denial::TokenLimit { root: root.clone() },
+			Denial::RemoteLimit { root: root.clone() },
+		] {
+			let mut expected = serde_json::json!({"reason": "limit", "tier": "edge"});
+			if let Some(root) = &root {
+				expected["root"] = root.as_str().into();
+			}
+			let body = serde_json::to_value(denial.body(Some("edge".into()))).unwrap();
+			assert_eq!(body, expected, "{denial}");
+		}
+	}
+}
+
+#[test]
 fn fingerprints_are_64_hex_digits() {
 	let text = "AB".repeat(32);
 	let parsed: Fingerprint = text.parse().unwrap();
@@ -1404,7 +1422,10 @@ async fn the_client_admits_and_reads_the_refusal() {
 	assert_eq!(consumer.grant().publish.path, prefixes(&[""]));
 
 	let err = client.connect(request("/demo")).await.unwrap_err();
-	assert!(matches!(err, Error::Refused(_)), "{err}");
+	assert!(
+		matches!(&err, Error::Refused(refusal) if refusal.reason == crate::refusal::Reason::Limit),
+		"{err}"
+	);
 
 	// The end frees the slot for the next session.
 	consumer.close("done", Bytes::default());

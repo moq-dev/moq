@@ -250,6 +250,10 @@ impl From<&Error> for http::StatusCode {
 			Error::Refused(refusal) if refusal.reason == moq_auth::refusal::Reason::Forbidden => {
 				http::StatusCode::FORBIDDEN
 			}
+			// The credential is fine but at its limit, so the client may retry once a session ends.
+			Error::Refused(refusal) if refusal.reason == moq_auth::refusal::Reason::Limit => {
+				http::StatusCode::TOO_MANY_REQUESTS
+			}
 			_ => http::StatusCode::UNAUTHORIZED,
 		}
 	}
@@ -276,6 +280,7 @@ fn session_error(err: &Error) -> moq_net::SessionError {
 			Reason::Expired => SessionError::Expired,
 			Reason::Malformed => SessionError::MalformedAuthToken,
 			Reason::Forbidden => SessionError::Unauthorized,
+			Reason::Limit => SessionError::TooManyRequests,
 			_ => SessionError::Unauthorized,
 		},
 		Error::Forbidden(_) | Error::Unenforced { .. } => SessionError::Unauthorized,
@@ -1668,6 +1673,11 @@ mod tests {
 				Reason::Malformed,
 				http::StatusCode::UNAUTHORIZED,
 				SessionError::MalformedAuthToken,
+			),
+			(
+				Reason::Limit,
+				http::StatusCode::TOO_MANY_REQUESTS,
+				SessionError::TooManyRequests,
 			),
 		] {
 			let mut refusal = moq_auth::Refusal::default();
