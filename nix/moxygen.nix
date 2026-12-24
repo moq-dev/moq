@@ -33,6 +33,7 @@ stdenv.mkDerivation {
   patches = [
     # The relay conformance profile: request the configured fixture's start,
     # accept track-level priority and END_OF_TRACK after its last object.
+    # Its server hunk leaves the CONNECT token check to Proxygen, patched below.
     ./moxygen-profile.patch
   ];
   nativeBuildInputs = [
@@ -72,6 +73,9 @@ stdenv.mkDerivation {
       '') (builtins.removeAttrs sources [ "moxygen" ])
     )
     + ''
+      # Accept the draft 15+ `webtransport-h3` CONNECT token, which clients send
+      # because this Proxygen advertises WT_ENABLED=1.
+      patch -p1 -d .vendor-proxygen < ${./moxygen-proxygen.patch}
       substituteInPlace moxygen/moqtest/CMakeLists.txt \
         --replace-fail 'moqtest_client PUBLIC' \
           'moqtest_client PUBLIC Folly::folly_executors_manual_executor'

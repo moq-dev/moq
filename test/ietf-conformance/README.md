@@ -93,6 +93,14 @@ using the upstream implementation from
 instead of a local patch. The build supplies CMake's dependency revisions from
 our source pins because the upstream export omits Meta's revision files.
 
+The pinned Proxygen advertises `WT_ENABLED=1`, so draft 15+ clients such as
+`@moq/web-transport` send the CONNECT token `webtransport-h3`, but this pin accepts
+only `webtransport`. [`nix/moxygen-proxygen.patch`](../../nix/moxygen-proxygen.patch)
+and the profile patch's `MoQServer.cpp` hunk backport
+[facebook/proxygen@9a3753c](https://github.com/facebook/proxygen/commit/9a3753c805bb92c4aa0850c693839b207e62cfdc)
+and [moxygen@d2b9e54](https://github.com/facebookexperimental/moxygen/commit/d2b9e54b4c151a434601c04d8388fb99cb6f76b0);
+drop both once the pins include them.
+
 ## Known verifier flake
 
 One early run of the direct draft-18 control failed upstream's "Large scale:

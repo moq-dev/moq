@@ -1,3 +1,15 @@
+--- a/moxygen/MoQServer.cpp
++++ b/moxygen/MoQServer.cpp
+@@ -329,8 +329,7 @@
+     txn_->sendHeadersWithEOM(resp);
+     return;
+   }
+-  if (req->getMethod() != HTTPMethod::CONNECT || !req->getUpgradeProtocol() ||
+-      *req->getUpgradeProtocol() != std::string("webtransport")) {
++  if (!HTTPWebTransport::isConnectMessage(*req)) {
+     resp.setStatusCode(400);
+     txn_->sendHeadersWithEOM(resp);
+     return;
 --- a/moxygen/moqtest/MoQTestClient.cpp
 +++ b/moxygen/moqtest/MoQTestClient.cpp
 @@ -18,7 +18,6 @@
