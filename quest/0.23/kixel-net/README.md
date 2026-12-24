@@ -20,6 +20,6 @@ Decided 2026-12-21 (maintainer, `/quest-plan` for [#12656](https://github.com/mo
 
 ## Related
 
-- [Add push-initiated MoQ PUBLISH with LISTEN routing](/quest/0.23/moq-publish.md) - `0.23` MoQ push fan-out primitive (`LISTEN`/`PUBLISH` + `moq-transport` `SUBSCRIBE_TRACKS`) running over `moq-lite-08-wip` and `kixel-00-wip`
+- [Add isolated N:M MoQ PUBLISH with prefix-only LISTEN routing and push/listen grants](/quest/0.23/moq-publish.md) - `0.23` isolated N:M MoQ push service (`LISTEN(prefix)`/`PUBLISH` + standard `moq-transport` `SUBSCRIBE_TRACKS`, gated by `push`/`listen` grants) running over `moq-lite-08-wip` and `kixel-00-wip`
 - Routing concept page (`doc/concept/routing.md`) - the shipped route layer that moves under `rs/kixel-net`, and the standing route-layer decisions it keeps
 - [Cache-aware routing](/quest/0.23/cache-routing/README.md) - multicast-only warm pulls layered on top of Kixel's cold route costs
