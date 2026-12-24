@@ -2518,6 +2518,7 @@ fn a_reshape_costs_what_moves_not_what_stays() {
 	assert_eq!(work(10), work(1_000));
 }
 
+mod anycast;
 mod copies;
 mod exports;
 mod limits;

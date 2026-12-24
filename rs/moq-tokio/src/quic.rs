@@ -832,6 +832,7 @@ impl Config {
 			congestion_control: self.congestion_control.clone().unwrap_or_default(),
 			receive_window: self.receive_window.unwrap_or(DEFAULT_RECEIVE_WINDOW),
 			stream_receive_window: self.stream_receive_window.unwrap_or(DEFAULT_STREAM_RECEIVE_WINDOW),
+			initial_bidi_window: None,
 			send_window: self.send_window.unwrap_or(DEFAULT_SEND_WINDOW),
 			qlog: self.qlog.clone(),
 			keylog: self.keylog.clone(),
@@ -884,6 +885,9 @@ pub struct Resolved {
 	pub receive_window: u64,
 	/// Per-stream receive window in bytes, defaulting to [`DEFAULT_STREAM_RECEIVE_WINDOW`].
 	pub stream_receive_window: u64,
+	/// What a bidirectional stream may receive before anything reads it, in bytes, or `None` for all
+	/// of its window. No setting: whoever runs [`link`](crate::link)s sets it.
+	pub initial_bidi_window: Option<std::num::NonZeroU64>,
 	/// Cap on outgoing data held until acknowledged, in bytes, defaulting to [`DEFAULT_SEND_WINDOW`].
 	pub send_window: u64,
 	/// Directory to write qlog traces into, or `None` to not capture them.
@@ -906,6 +910,7 @@ impl Resolved {
 		limits.max_streams = NonZeroU64::new(self.max_streams);
 		limits.receive_window = NonZeroU64::new(self.receive_window);
 		limits.stream_receive_window = NonZeroU64::new(self.stream_receive_window);
+		limits.initial_bidi_window = self.initial_bidi_window;
 		limits.send_window = NonZeroU64::new(self.send_window);
 		limits.ping_interval = self.ping_interval;
 		limits

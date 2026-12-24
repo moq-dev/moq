@@ -34,7 +34,7 @@ impl Stream<'_> {
 		let hash_map::Entry::Occupied(mut entry) = self.state.recv.entry(self.id) else {
 			return Err(Error::Closed);
 		};
-		let stream = get_or_insert_recv(entry.get_mut(), self.state.initial_stream_receive_window);
+		let stream = get_or_insert_recv(entry.get_mut(), &self.state.initial_window, self.id);
 
 		// An eviction already discarded the buffer, leaving the peer and the bytes the reader
 		// took to this stop. Send STOP_SENDING if the final size is still unknown or if gaps
@@ -308,7 +308,10 @@ impl Recv {
 		let short = self.sent_max_stream_data < limit(taken + self.lease.wanted());
 		// At least a byte, so a tiny window never resends an unchanged limit.
 		let threshold = (stream_receive_window / 8).max(1);
-		let transmit = self.can_send_flow_control() && (diff >= threshold || short);
+		// A stream that started with less than its window keeps to that while its reader only
+		// looked at a header, and has yet to say what window it wants.
+		let begun = || self.window.is_some() || taken >= self.sent_max_stream_data / 8;
+		let transmit = self.can_send_flow_control() && (diff >= threshold && begun() || short);
 		(max_stream_data, transmit)
 	}
 

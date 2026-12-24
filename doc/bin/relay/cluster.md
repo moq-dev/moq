@@ -50,6 +50,7 @@ Dialed peer objects can scope what is exchanged on the link:
 | `import` | Prefixes the peer may publish here (omitted = all; `[]` = none). |
 | `export` | Prefixes the peer may read from here (omitted = all; `[]` = none). |
 | `mounts` | Read-only subtrees mapped from other local paths. |
+| `dial`, `accept` | Prefixes where the peer may open and accept [tunnels](#tunnels) here (omitted = none on a scoped peer, all on an unscoped one). |
 
 ### Priority
 
@@ -94,9 +95,20 @@ enabled = true
 # priority = 0
 ```
 
-Without `secret`, any host on the LAN can join; set `secret` on untrusted networks.
+Without `secret`, any host on the LAN can join, so those links carry no [tunnels](#tunnels). Set `secret` on untrusted networks, and give it only to relays: whoever holds it is admitted as one. A device that only publishes or watches, such as one running `moq --cluster-lan`, should not have it.
 
 With LAN discovery on, `cluster.node` must be an `https`, `moqt`, `moql`, `wss`, or `tls` URL. Startup fails on any other scheme, and a peer advertising one is skipped, whatever `connect.tls` sets.
+
+## Tunnels
+
+With [`[kixel]`](/bin/relay/config#kixel) enabled (experimental, off by default), a relay also carries 1:1 byte streams between its clients and across the cluster, for traffic that never fans out: HTTP requests, SSH, RPCs. One client accepts at a prefix, another dials a path beneath it, and the longest accepted prefix wins. Of several clients accepting there, one behind a relay that is not draining wins, then the highest `priority`, then the cheapest route. The relays forward the bytes as sent and never cache them, and a slow reader slows its writer instead of losing data.
+
+- A tunnel needs the `dial` and `accept` [grants](/bin/relay/auth#tunnel-rights), which `publish` and `subscribe` never imply.
+- Clients use a connection of their own for tunnels, beside any MoQ session: in Rust, [`moq_tokio::Client::link`](https://docs.rs/moq-tokio) with [`kixel_net::stream`](https://docs.rs/kixel-net). A relay embedded in an application opens and accepts its own through `Cluster::tunnels`.
+- The first relay tells whoever accepts what its auth server said of the dialer ([connection metadata](/bin/relay/auth#connection-metadata)), and later relays pass it on. Every relay on the way is believed, so treat it as their report, not as proof.
+- Relays dial each peer a second connection for tunnels. A new token is presented on it. A new cost, priority, or address replaces it, and its open tunnels get the usual drain grace to end. Removing the peer's entry, or changing what it may exchange, ends them at once. An unscoped `connect` entry may carry them everywhere. A [scoped](#peer-scope) one carries none until `dial` or `accept` names where. Name `dial` only for a peer whose word you take on who is dialing.
+- The link between an old and a new relay across a [handoff](/bin/relay/config#handoff) carries no tunnels. A client that stays on the old relay cannot open new ones through peers that moved to the new one.
+- `[internal]` lists tunnel connections and their bytes in [`/sessions`](/bin/relay/http#get-sessions), but per-broadcast stats do not count them.
 
 ## Dynamic peer lists
 
@@ -126,6 +138,6 @@ Authenticate cluster peers with **mTLS** (recommended) or **JWTs** (`cluster.tok
 - **mTLS**: configure a dedicated `[cluster.listen]` port with `root = ["cluster-ca.pem"]` (so the public port never prompts browsers for client certs), give each dialing relay `[connect.tls]` `cert`/`key`, and authorize peers in `moq auth serve` with `--mtls-publish '' --mtls-subscribe '' --mtls-link peer`.
 - **JWT**: put a token file in `cluster.token` (auto-reloaded and renewed in band on `moq-lite-07`) or per peer in `connect` / `api.url`.
 
-The accepting relay treats an inbound relay as a cluster peer only when its auth grant sets `link` (`peer` or `upstream`). Never set it for a client or a device that is not a relay: it unlocks relay limits, hidden routes, a later drain, and, with `dial`, carrying tunnels for others. `--mtls-link` covers every certificate, so give such a device its own rule with `link = "none"`. See [Authentication](/bin/relay/auth#mtls). A relay left as a client still carries broadcasts, but one that reaches readers over several such links may reappear for a moment as it ends.
+The accepting relay treats an inbound relay as a cluster peer only when its auth grant sets `link` (`peer` or `upstream`). Never set it for a client or a device that is not a relay: it unlocks relay limits, hidden routes, a later drain, and, with `dial`, carrying tunnels for others. `--mtls-link` covers every certificate, so give such a device its own rule with `link = "none"`. See [Authentication](/bin/relay/auth#mtls). `moq auth serve` sets `link` for certificates only: for a relay that joins with a token, answer with `link` from [your own auth server](/bin/relay/auth#the-contract). A relay left as a client still carries broadcasts, but one that reaches readers over several such links may reappear for a moment as it ends.
 
 Inspect live outbound peer status and reconnect counts via [`GET /nodes`](/bin/relay/http#get-nodes) on the internal listener.

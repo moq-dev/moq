@@ -62,6 +62,11 @@ pub struct Config {
 	#[serde(default)]
 	pub cluster: cluster::Config,
 
+	/// 1:1 byte-stream tunnels between sessions. Off by default.
+	#[usage(flatten, help_heading = "Tunnels")]
+	#[serde(default)]
+	pub kixel: crate::kixel::Config,
+
 	/// Request and transport limits grouped by client and cluster-peer role.
 	#[usage(flatten, help_heading = "Tuning")]
 	pub limits: crate::limits::Config,
@@ -616,6 +621,7 @@ impl Config {
 		self.stats.default_mode(self.internal.listen.is_some());
 		self.stats.check(&self.cluster)?;
 		self.cluster.check_dials()?;
+		self.kixel.check()?;
 		// Only file pairs are shared. Each listener owns its client trust policy.
 		let tls = &self.listen.tls;
 		let https = &mut self.web.https;

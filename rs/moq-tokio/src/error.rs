@@ -84,6 +84,18 @@ pub enum Error {
 	#[error(transparent)]
 	MoqNet(#[from] moq_net::Error),
 
+	/// A [`link`](crate::link) could not start, or its client never asked for one.
+	#[error(transparent)]
+	Link(#[from] kixel_net::link::Error),
+
+	/// The peer connected for a [`link`](crate::link), where only a MoQ session is taken.
+	#[error("the peer asked for a link rather than a MoQ session")]
+	UnexpectedLink,
+
+	/// The server dialed for a [`link`](crate::link) takes none.
+	#[error("the server takes no links")]
+	NoLinks,
+
 	/// The log filter string (ex. `RUST_LOG`) isn't a valid tracing directive.
 	#[error("invalid log directive: {0}")]
 	Directive(String),

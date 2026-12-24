@@ -3573,6 +3573,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tracing",
  "workspace-hack",
 ]
 
@@ -4875,6 +4876,7 @@ dependencies = [
  "humantime",
  "humantime-serde",
  "kio",
+ "kixel-net",
  "klaw",
  "kongest",
  "kuic",

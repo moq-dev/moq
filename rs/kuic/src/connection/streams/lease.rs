@@ -640,7 +640,7 @@ impl Stream<'_> {
 			return 0;
 		};
 		// A stream this side opened has no receive state until something arrives or reads it.
-		let recv = get_or_insert_recv(slot, self.state.initial_stream_receive_window);
+		let recv = get_or_insert_recv(slot, &self.state.initial_window, self.id);
 		recv.set_window(window);
 		let credit = recv.credit(stream_receive_window);
 		let transmit = recv.queue_max_stream_data(stream_receive_window, self.pending, self.id);
@@ -654,7 +654,7 @@ impl Stream<'_> {
 		let Some(slot) = self.state.recv.get_mut(&self.id) else {
 			return;
 		};
-		let lease = &mut get_or_insert_recv(slot, self.state.initial_stream_receive_window).lease;
+		let lease = &mut get_or_insert_recv(slot, &self.state.initial_window, self.id).lease;
 		if lease.ranked {
 			self.state.ranks.remove(&lease.rank(self.id));
 			self.state.ranks.insert((priority, Reverse(self.id)));
@@ -687,7 +687,8 @@ impl Stream<'_> {
 impl Recv {
 	/// Queue a `MAX_STREAM_DATA` if the stream's credit grew enough to send, returning whether.
 	fn queue_max_stream_data(&self, window: u64, pending: &mut Retransmits, id: StreamId) -> bool {
-		let (_, transmit) = self.max_stream_data(window);
+		// Short streams have mostly ended by the time they are read, and want no more credit.
+		let transmit = self.can_send_flow_control() && self.max_stream_data(window).1;
 		if transmit {
 			pending.max_stream_data.insert(id);
 		}
@@ -701,7 +702,7 @@ impl StreamsState {
 		let Some(slot) = self.recv.get_mut(&id) else {
 			return Err(Error::Closed);
 		};
-		let recv = get_or_insert_recv(slot, self.initial_stream_receive_window);
+		let recv = get_or_insert_recv(slot, &self.initial_window, id);
 		assert!(!recv.lease.out, "leased again before the last lease was handed back");
 		match recv.reader {
 			Reader::Reading => {}

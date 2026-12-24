@@ -235,6 +235,10 @@ path = "fuzz_targets/kixel-net/kixel_link.rs"
 name = "kixel_claims"
 path = "fuzz_targets/kixel-net/kixel_claims.rs"
 
+[[bin]]
+name = "kixel_tunnels"
+path = "fuzz_targets/kixel-net/kixel_tunnels.rs"
+
 [dependencies]
 hang = { path = "../rs/hang", features = ["_fuzz"] }
 kixel-net = { path = "../rs/kixel-net", features = ["_fuzz"] }

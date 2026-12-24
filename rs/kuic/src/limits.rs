@@ -37,6 +37,15 @@ pub struct Limits {
 	/// monopolize receive buffers. Changed on a live connection, it applies as each stream's
 	/// credit is next extended.
 	pub stream_receive_window: Option<NonZeroU64>,
+	/// The part of its receive window a bidirectional stream starts with, in bytes, `None` for
+	/// all of it
+	///
+	/// The rest is granted once its reader took an eighth of that or waits for more than that, up
+	/// to the window it sets ([`recv::Stream::set_window`](crate::recv::Stream::set_window)). So
+	/// streams nobody reads past a header, or whose readers keep a small window, hold little of
+	/// `receive_window` between them. The peer learns it in the handshake, so a live connection
+	/// keeps the one it was built with.
+	pub initial_bidi_window: Option<NonZeroU64>,
 	/// Cap on outgoing data held until the peer acknowledges it, in bytes
 	///
 	/// Data counts until the buffer it was written from is released, and so does tracking which
@@ -98,6 +107,9 @@ impl Limits {
 		if varint(self.stream_receive_window) {
 			return Err(LimitsError::StreamReceiveWindow);
 		}
+		if varint(self.initial_bidi_window) {
+			return Err(LimitsError::InitialBidiWindow);
+		}
 		if self.ping_interval.is_some_and(|interval| interval.is_zero()) {
 			return Err(LimitsError::PingInterval);
 		}
@@ -121,6 +133,9 @@ pub enum LimitsError {
 	/// The PING interval is zero
 	#[error("ping_interval must be non-zero")]
 	PingInterval,
+	/// The initial window of bidirectional streams does not fit a QUIC varint
+	#[error("initial_bidi_window must fit a QUIC varint")]
+	InitialBidiWindow,
 }
 
 #[cfg(test)]

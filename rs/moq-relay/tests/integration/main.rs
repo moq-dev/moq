@@ -72,6 +72,7 @@ mod tenant_matrix;
 mod tls_metrics;
 #[cfg(feature = "test-support")]
 mod transport_peer_history;
+mod tunnels;
 mod upstream_links;
 mod wire_stats;
 

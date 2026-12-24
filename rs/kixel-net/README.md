@@ -13,6 +13,9 @@ own streams, grants, and claims. The dialing end calls `link::connect` and the a
 `link::Accept`. Poll the `Driver` each returns to run the link. The wire is unpublished and
 changes freely until `kixel-00`.
 
+[`stream`](src/stream/mod.rs) carries 1:1 byte streams (tunnels) over those links. A `Switch` holds an end's
+or a relay's links: attach each one, then `dial` a path or `claim` a prefix and accept what is dialed beneath it.
+
 Its decoders and driver are [fuzzed](fuzz/README.md).
 
 ## Routing model checks

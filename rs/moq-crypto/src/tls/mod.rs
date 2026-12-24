@@ -1743,6 +1743,18 @@ impl Serve {
 		Certificates::new(self.0.certs.info.clone())
 	}
 
+	/// The leaf certificate a client asking for `server_name` is served, for whoever ties a
+	/// credential to the connection it is presented on.
+	///
+	/// `None` with a [`Listen::resolver`], whose choice it cannot know. Right after a reload it may
+	/// name a newer certificate than the handshake that just ended was served.
+	pub fn certificate(&self, server_name: Option<&str>) -> Option<CertificateDer<'static>> {
+		match self.0.resolver {
+			Some(_) => None,
+			None => Some(self.0.certs.select(server_name)?.leaf().clone()),
+		}
+	}
+
 	/// Build a TLS policy with these ALPNs and the shared identity and client verifier.
 	pub fn config(&self, alpn: Vec<Vec<u8>>) -> Result<Arc<rustls::ServerConfig>> {
 		// The provider that loaded the keys.

@@ -11,6 +11,7 @@ use super::{
 	answer::Answer,
 	driver,
 	heard::{Heard, Usage},
+	rooted::{self, Rooted},
 	service::{Lane, Plane as Shown, Service},
 	stream::{Ended, Recv},
 	violation,
@@ -88,6 +89,8 @@ enum Phase {
 
 struct Running {
 	stream: Arc<node::Stream>,
+	/// The same, in the paths the peer uses.
+	rooted: Rooted,
 	routing: bool,
 	/// The peer's cost and priority are in effect.
 	priced: bool,
@@ -99,6 +102,8 @@ struct Running {
 	rights: Rights,
 	answer: Answer,
 	heard: Heard,
+	/// Until the peer sent what it held at first; see [`Lane::synced`].
+	syncing: Option<kio::Shared<bool>>,
 	/// How many claims broader than one of its prefixes the peer is told, as charged to it.
 	presented: usize,
 	/// Messages for the peer the writer has yet to take.
@@ -180,7 +185,9 @@ impl<S: Session> Plane<S> {
 					let Some(peer) = link.peer.filter(|_| link.rights.decided && link.rights.answered) else {
 						return Ok(());
 					};
-					peer.node.is_some() && link.rights.whole(service)
+					let attach = &self.lane.attach;
+					// A client carries for nobody else, whatever it says of itself or may claim.
+					peer.node.is_some() && !attach.local && attach.root.is_empty() && link.rights.whole(service)
 				}
 			};
 			self.phase = match routing {
@@ -262,7 +269,7 @@ impl<S: Session> Plane<S> {
 		let service = self.lane.service;
 		let role = match peer {
 			Some(peer) => relay::Role::Routing(peer),
-			None => relay::Role::Scoped(attach.watch.iter().cloned().collect()),
+			None => relay::Role::Scoped(rooted::join(&attach.root, &attach.watch)?),
 		};
 		// The router ranks routes; a peer's claims are ranked as they arrive.
 		let priority = link.peer.map_or(self.priority, |peer| self.priority.min(peer.priority));
@@ -281,6 +288,7 @@ impl<S: Session> Plane<S> {
 		let routing = peer.is_some();
 		let allowed = service.claims(&link.rights.issued).clone();
 		Ok(Phase::Running(Box::new(Running {
+			rooted: Rooted::new(stream.clone(), attach.root.clone()),
 			stream,
 			routing,
 			priced: link.peer.is_some(),
@@ -290,6 +298,7 @@ impl<S: Session> Plane<S> {
 			rights: link.rights.clone(),
 			answer: Answer::new(routing, link.rights.regions(service)),
 			heard: Heard::new(routing, allowed, priority, attach.hidden),
+			syncing: Some(self.lane.synced.clone()),
 			presented: 0,
 			out: Vec::new(),
 			stall: None,
@@ -358,9 +367,9 @@ impl Running {
 			}
 			self.rights = link.rights.clone();
 			self.heard
-				.permit(&self.stream, service.claims(&self.rights.issued).clone())?;
+				.permit(&self.rooted, service.claims(&self.rights.issued).clone())?;
 			let regions = self.rights.regions(service);
-			self.answer.permit(&self.stream, regions, &mut self.out)?;
+			self.answer.permit(&self.rooted, regions, &mut self.out)?;
 		}
 		loop {
 			while let Poll::Ready(now) = self.stream.poll_broader(self.presented, waiter) {
@@ -378,6 +387,11 @@ impl Running {
 			let read = self.poll_recv(link, reader, usage, waiter);
 			// A burst reaches the node's other links as one change.
 			self.stream.flush();
+			if self.heard.synced()
+				&& let Some(synced) = self.syncing.take()
+			{
+				*synced.lock() = true;
+			}
 			match read? {
 				// One read each poll, so a long send never starves it.
 				Poll::Ready(None) if yielded => return Ok(None),
@@ -421,9 +435,9 @@ impl Running {
 					};
 				}
 			}
-			match self.stream.poll_wire(waiter) {
+			match self.rooted.poll_wire(waiter) {
 				Poll::Ready(node::Msg::Ask(edit)) => self.heard.ask(edit, &mut self.out),
-				Poll::Ready(msg) => self.answer.output(&self.stream, msg, &mut self.out)?,
+				Poll::Ready(msg) => self.answer.output(&self.rooted, msg, &mut self.out)?,
 				Poll::Pending => {
 					return Ok(match writer.poll_stopped(waiter) {
 						Poll::Ready(ended) => Sent::Stopped(ended),
@@ -461,9 +475,9 @@ impl Running {
 			read = true;
 			match msg {
 				Route::Request { remove, add } if !self.heard.batching() => {
-					self.answer.request(&self.stream, remove, add)?;
+					self.answer.request(&self.rooted, remove, add)?;
 				}
-				msg => self.heard.recv(&self.stream, msg, link.limits, usage, &mut self.out)?,
+				msg => self.heard.recv(&self.rooted, msg, link.limits, usage, &mut self.out)?,
 			}
 		}
 		Ok(Poll::Ready(None))

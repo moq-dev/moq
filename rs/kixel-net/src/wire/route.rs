@@ -112,6 +112,24 @@ fn decode_node(body: &mut Decoder<'_>) -> Result<NodeName, DecodeError> {
 	})
 }
 
+/// A forwarding node a request names, or none.
+pub(super) fn encode_target(body: &mut Encoder, node: Option<NodeName>) {
+	match node {
+		Some(node) => encode_node(body, node),
+		None => body.varint(0),
+	}
+}
+
+pub(super) fn decode_target(body: &mut Decoder<'_>) -> Result<Option<NodeName>, DecodeError> {
+	Ok(match body.varint()? {
+		0 => None,
+		id => Some(NodeName {
+			relay: NodeId::new(id).ok_or(DecodeError::Invalid("an invalid Node ID"))?,
+			marked: body.bool()?,
+		}),
+	})
+}
+
 /// A node that holds sessions, which a marked one never does.
 fn decode_session_node(body: &mut Decoder<'_>) -> Result<NodeName, DecodeError> {
 	match decode_node(body)? {

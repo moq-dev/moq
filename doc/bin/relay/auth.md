@@ -44,12 +44,13 @@ A grant can also set `dial` and `accept`, prefix lists for opening and accepting
 { "dial": ["svc"], "accept": ["alice/shell"] }
 ```
 
-The relay holds and revalidates these, but MoQ sessions carry no tunnels yet, so they change nothing a session can do today.
+They take effect on a relay that has [tunnels](/bin/relay/cluster#tunnels) enabled, on connections opened for them. MoQ sessions carry none, so there they change nothing.
 
 - `publish`, `subscribe`, `dial`, and `accept` never imply each other. Tunnel rights alone admit a session, unless its `SETUP` declares a publisher or subscriber role.
 - `dial` and `accept` take bare prefixes (`svc`, not `svc/**`) and no bitrate cap.
 - Relays up to 0.22.4 do not know these fields: 0.22 releases refuse a grant naming one, and older ones ignore it. Send them only when the request's `relay` names a release that has them.
-- Only an auth server or an embedded decider can grant these, not JWT claims, key scopes, or `--auth-public`.
+- Taking a path away on `revalidate` cuts the tunnels open on it, unless another credential of the connection still covers them, so renewing a token cuts none.
+- Only your own auth server or an embedded decider can grant these, not JWT claims, key scopes, `moq auth serve`, or `--auth-public`.
 
 ### Connection metadata
 
@@ -59,10 +60,11 @@ A grant can say who the connection belongs to, as text entries your auth server 
 { "dial": ["svc"], "metadata": { "user": "alice", "session": "00ff" } }
 ```
 
-Whoever accepts a tunnel will receive the entries of the connection that dialed it, once relays carry tunnels. Until then, they only appear in the relay's debug logs. The relay never interprets them or adds its own.
+Whoever accepts a [tunnel](/bin/relay/cluster#tunnels) receives the entries of the connection that dialed it, and every relay on the way writes them to its debug logs as the tunnel opens and ends. No relay interprets them or adds its own, and a client that sends any itself is refused.
 
 - Never put a credential in metadata, such as a bearer token or private key: services and logs would hold something they could use. Send the token's ID or the facts it proved.
 - Missing metadata means the connection is unidentified. A service never reads it as internal or trusted.
+- It is the word of the relays the tunnel crossed. A connection granted `link` and `dial` says who dialed for others, so never grant both to one you do not believe.
 - Copy the request's `id` in to match a tunnel's logs on every relay to the connection that opened it.
 - Trim it before answering: at most 64 entries and 4,096 UTF-8 bytes of keys and values, with no empty key or control character. Anything else refuses the session, and on `revalidate` ends that credential, media included.
 - When several credentials cover a tunnel, it carries the metadata of the one the client presented last. `revalidate` changes only new tunnels.

@@ -139,7 +139,7 @@ See [Authentication](/bin/relay/auth).
 
 ```toml
 [cluster]
-connect = ["https://us-east.example.com/?cost=10"]   # Peer URLs or {url, cost, priority, token, upstream, root, import, export, mounts}.
+connect = ["https://us-east.example.com/?cost=10"]   # Peer URLs or {url, cost, priority, token, upstream, root, import, export, mounts, dial, accept}.
 node = "https://us-west.example.com/"                # This relay's own URL (skipped when present in shared peer lists).
 token = "cluster.jwt"                                # Shared JWT file for peers without an inline token.
 # tier = "edge"                                      # Stats tier for dialed links and LAN peers.
@@ -158,11 +158,33 @@ root = ["cluster-ca.pem"]                            # Required. Only this CA ad
 
 [cluster.lan]                                        # Automatic mDNS peer discovery on a LAN.
 enabled = true
-# secret = "/etc/moq/cluster.key"                    # Optional 64-hex-char shared secret.
+# secret = "/etc/moq/cluster.key"                    # Optional 64-hex-char shared secret, for relays only.
 # app = "default"
 ```
 
 See [Clustering](/bin/relay/cluster).
+
+## \[kixel]
+
+Experimental 1:1 byte-stream tunnels over the draft `kixel-00-wip` protocol, which changes between releases. Off by default:
+
+```toml
+[kixel]
+enabled = true                       # --kixel. Take tunnel connections on every MoQ listener and dial them to cluster peers.
+metadata = { service = "ops" }       # What this relay says of itself on tunnels it dials for itself. File only.
+
+[kixel.client]
+tunnels = 128                        # Most tunnels each client connection may have open at once of those it dialed, and as many it accepted. One more is refused.
+buffer = "64KiB"                     # Bytes held per tunnel each way while the next hop is slow.
+
+[kixel.peer]
+tunnels = 1024                       # The same, for each connection to another relay.
+buffer = "64KiB"
+```
+
+The prefixes a connection accepts at count against `announces` and `announce_bytes` in its `[limits]`.
+
+See [Tunnels](/bin/relay/cluster#tunnels).
 
 ## \[connect]
 

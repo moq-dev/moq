@@ -6,12 +6,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
-use super::{Error, Limits, violation};
+use super::{Error, Limits, rooted::Rooted, violation};
 use crate::{
 	Identity, Path, Prefixes,
 	route::{
 		self,
-		node::{self, Broadcast, Change, Claim},
+		node::{Broadcast, Change, Claim, Msg},
 		relay::{Edit, NodeName},
 	},
 	wire::Route,
@@ -157,6 +157,11 @@ impl Heard {
 		!self.batch.is_empty()
 	}
 
+	/// Whether the peer sent every claim it held of all this side asks it for.
+	pub fn synced(&self) -> bool {
+		self.answered && self.editing.is_none() && self.asks.is_empty() && self.asked.values().all(|asked| asked.synced)
+	}
+
 	/// The node edits what this side asks the peer for.
 	pub fn ask(&mut self, edit: Edit, out: &mut Vec<Route>) {
 		self.asks.push_back(edit);
@@ -188,7 +193,7 @@ impl Heard {
 	/// links at its next flush.
 	pub fn recv(
 		&mut self,
-		stream: &node::Stream,
+		stream: &Rooted,
 		msg: Route,
 		limits: &Limits,
 		usage: &mut Usage,
@@ -214,7 +219,7 @@ impl Heard {
 				let asked = (self.asked.get_mut(&prefix)).filter(|asked| !asked.synced);
 				let asked = asked.ok_or(violation("SYNCED for no such prefix"))?;
 				asked.synced = true;
-				node(stream.recv(node::Msg::Synced(asked.path.clone())))
+				stream.recv(Msg::Synced(asked.path.clone()))
 			}
 			Route::Start { path, identity, claim } => self.start(stream, (path, identity), claim, limits, usage),
 			Route::Update { id, claim } => self.update(stream, id, claim),
@@ -240,25 +245,25 @@ impl Heard {
 					self.next_route += 1;
 				}
 				let offer = Some(offer);
-				node(stream.recv(node::Msg::Route { origin, offer }))
+				stream.recv(Msg::Route { origin, offer })
 			}
 			Route::OfferEnd { id } => {
 				let route = (self.routes.remove(&id)).ok_or(violation("ROUTE_END for no such route"))?;
 				self.named.remove(&route.origin);
 				usage.release(0);
 				route.claims.values().for_each(|id| self.forget(*id, usage));
-				node(stream.recv(node::Msg::Route {
+				stream.recv(Msg::Route {
 					origin: route.origin,
 					offer: None,
-				}))
+				})
 			}
-			Route::Dead { hop, far } => node(stream.recv(node::Msg::Dead { hop, far })),
+			Route::Dead { hop, far } => stream.recv(Msg::Dead { hop, far }),
 			Route::Request { .. } => Err(violation("a CLAIM_REQUEST inside a batch of claims")),
 		}
 	}
 
 	/// What the peer may claim changed: file what it now covers, and take back the rest.
-	pub fn permit(&mut self, stream: &node::Stream, allowed: Prefixes) -> Result<(), Error> {
+	pub fn permit(&mut self, stream: &Rooted, allowed: Prefixes) -> Result<(), Error> {
 		if self.routing || self.allowed == allowed {
 			return Ok(());
 		}
@@ -275,7 +280,7 @@ impl Heard {
 			}
 		}
 		if !changes.is_empty() {
-			node(stream.recv(node::Msg::Announce { changes }))?;
+			stream.recv(Msg::Announce { changes })?;
 			stream.flush();
 		}
 		Ok(())
@@ -306,7 +311,7 @@ impl Heard {
 	}
 
 	/// CLAIM_OK: the unanswered edit takes effect here. Both sides drop what it removes.
-	fn ok(&mut self, stream: &node::Stream, usage: &mut Usage) -> Result<(), Error> {
+	fn ok(&mut self, stream: &Rooted, usage: &mut Usage) -> Result<(), Error> {
 		let editing = (self.editing.take()).ok_or(violation("CLAIM_OK answers no CLAIM_REQUEST"))?;
 		self.answered = true;
 		for id in editing.remove {
@@ -325,12 +330,12 @@ impl Heard {
 		for (id, path) in editing.add {
 			self.asked.insert(id, Asked { path, synced: false });
 		}
-		node(stream.recv(node::Msg::Edited))
+		stream.recv(Msg::Edited)
 	}
 
 	fn start(
 		&mut self,
-		stream: &node::Stream,
+		stream: &Rooted,
 		broadcast: Broadcast,
 		mut claim: Claim,
 		limits: &Limits,
@@ -374,7 +379,7 @@ impl Heard {
 		let filed = self.allowed.matches(path.as_str());
 		if filed {
 			let changes = vec![(broadcast.clone(), Change::Live(claim.clone()))];
-			node(stream.recv(node::Msg::Announce { changes }))?;
+			stream.recv(Msg::Announce { changes })?;
 		}
 		let held = Held {
 			broadcast,
@@ -385,7 +390,7 @@ impl Heard {
 		Ok(())
 	}
 
-	fn update(&mut self, stream: &node::Stream, id: u64, mut claim: Claim) -> Result<(), Error> {
+	fn update(&mut self, stream: &Rooted, id: u64, mut claim: Claim) -> Result<(), Error> {
 		let held = (self.claims.get_mut(&id)).ok_or(violation("CLAIM_UPDATE for no such claim"))?;
 		if claim.item.above > held.broadcast.0.parts().count() as u64 {
 			return Err(violation("a claim above the root"));
@@ -406,10 +411,10 @@ impl Heard {
 			return Ok(());
 		}
 		let changes = vec![(held.broadcast.clone(), Change::Live(claim))];
-		node(stream.recv(node::Msg::Announce { changes }))
+		stream.recv(Msg::Announce { changes })
 	}
 
-	fn end(&mut self, stream: &node::Stream, id: u64, lost: bool, usage: &mut Usage) -> Result<(), Error> {
+	fn end(&mut self, stream: &Rooted, id: u64, lost: bool, usage: &mut Usage) -> Result<(), Error> {
 		let change = match lost {
 			true => Change::Lost,
 			false => Change::Ended,
@@ -419,9 +424,9 @@ impl Heard {
 		self.forget(id, usage);
 		if !self.routing {
 			return match filed {
-				true => node(stream.recv(node::Msg::Announce {
+				true => stream.recv(Msg::Announce {
 					changes: vec![(broadcast, change)],
-				})),
+				}),
 				false => Ok(()),
 			};
 		}
@@ -439,7 +444,7 @@ impl Heard {
 	}
 
 	/// CLAIM_FLOOR: the batch is all of the route's, and brings its claims to `revision`.
-	fn floor(&mut self, stream: &node::Stream, id: u64, revision: route::Rev) -> Result<(), Error> {
+	fn floor(&mut self, stream: &Rooted, id: u64, revision: route::Rev) -> Result<(), Error> {
 		let route = (self.routes.get_mut(&id)).ok_or(violation("CLAIM_FLOOR for no such route"))?;
 		let mut changes = Vec::new();
 		let mut named = BTreeSet::new();
@@ -459,15 +464,10 @@ impl Heard {
 			}
 			changes.push((pending.broadcast, pending.change));
 		}
-		node(stream.recv(node::Msg::Claims {
+		stream.recv(Msg::Claims {
 			origin: route.origin,
 			changes,
 			floor: revision,
-		}))
+		})
 	}
-}
-
-/// The node refuses only what the draft forbids.
-fn node(result: Result<(), route::Error>) -> Result<(), Error> {
-	result.map_err(|err| violation(format!("the route layer refused a message: {err}")))
 }

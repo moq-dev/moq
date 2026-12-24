@@ -5,7 +5,7 @@ use std::{
 };
 
 use super::{
-	Alive, Auth, CloseCode, Config, Error, Lanes, Limits, Link, Peer, Reader, ResetCode, State, Writer, auth,
+	Alive, Auth, CloseCode, Config, Control, Error, Lanes, Limits, Link, Peer, Reader, ResetCode, State, Writer, auth,
 	dispatch::{Dispatch, Gate, Incoming},
 	heard::Usage,
 	plane::{self, Plane, Rights},
@@ -322,9 +322,11 @@ fn build<S: Session>(
 	let alive = Alive {
 		session,
 		tag,
-		state,
-		goaway: handle,
-		requests,
+		control: Control {
+			state,
+			goaway: Arc::new(handle),
+			requests,
+		},
 		lanes,
 	};
 	let driver = Driver {

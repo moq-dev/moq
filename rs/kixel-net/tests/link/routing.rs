@@ -105,6 +105,44 @@ fn a_draining_relay_is_routed_around() {
 	);
 }
 
+/// A link left for another to the same relay empties, whichever end leaves it, and neither relay
+/// passes for one that is going.
+#[test]
+fn a_left_link_hands_over_to_its_successor() {
+	for dialer in [true, false] {
+		let mut world = World::new();
+		let nodes: Vec<Node> = (1..=3).map(|id| world.node(id, true)).collect();
+		claim(&nodes[0], "show");
+		claim(&nodes[1], "back");
+		let old = world.link(relay(1, &nodes[0]), |_| relay(2, &nodes[1]));
+		let new = world.link(relay(1, &nodes[0]).with_cost(5), |_| relay(2, &nodes[1]).with_cost(5));
+		// 3 hears of 1 through 2, and at a price from 1 itself.
+		let near = world.link(relay(2, &nodes[1]), |_| relay(3, &nodes[2]));
+		let far = world.link(relay(1, &nodes[0]).with_cost(20), |_| relay(3, &nodes[2]));
+		let [out, inward, near, far] =
+			[&old.client, &old.server, &near.server, &far.server].map(|link| link.service(Service::Moq).unwrap());
+		assert_eq!(serve(&out), [from("back", 2, 1)]);
+		assert_eq!(serve(&inward), [from("show", 1, 1)]);
+		serve(&near);
+		serve(&far);
+
+		match dialer {
+			true => old.client.leave(),
+			false => old.server.leave(),
+		}
+		world.settle();
+		let [out, inward] = [&new.client, &new.server].map(|link| link.service(Service::Moq).unwrap());
+		assert_eq!(last(serve(&out)), [from("back", 2, 5)], "{dialer}");
+		assert_eq!(last(serve(&inward)), [from("show", 1, 5)], "{dialer}");
+		assert_eq!(last(serve(&near)), [from("show", 1, 6)], "{dialer}");
+		let far = serve(&far);
+		assert!(
+			!far.iter().any(|seen| matches!(seen, Seen::Live(..))),
+			"{dialer}: {far:?}"
+		);
+	}
+}
+
 /// A GOAWAY drains its link at both ends, so each moves to a dearer successor beside it.
 #[test]
 fn a_goaway_moves_both_ends_to_a_successor() {

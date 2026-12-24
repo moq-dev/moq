@@ -45,6 +45,8 @@ connect = [
 
 One outbound connection carries both directions: local cameras under `tenant-a/` are reachable from the CDN, and CDN broadcasts under `tenant-a/` are reachable locally. Paths outside `tenant-a` stay isolated.
 
+Neither side carries [tunnels](/bin/relay/cluster#tunnels) yet: the grant names no `dial` or `accept`, and a scoped `connect` entry allows none until it does. Add them only where you want them, and `dial` only for a side whose word you take: a linked relay with `dial` says who opened each tunnel it passes on, so it can name anyone within those paths.
+
 ### Two uplinks, one copy
 
 Add `local-b` with a backup CDN uplink at priority `-1` and a local peer link to `local-a`:

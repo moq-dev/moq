@@ -11,6 +11,7 @@ use crate::{
 		node::{Attr, Claim},
 		relay::{Hop, Offer},
 	},
+	stream::{Metadata, RefuseCode},
 };
 
 /// Decode the one message `bytes` hold.
@@ -351,5 +352,138 @@ fn a_grant_prefix_past_a_path_does_not_encode() {
 	for at in 0..4 {
 		assert!(reply(Path::MAX_BYTES, at).to_vec().is_ok());
 		assert!(reply(Path::MAX_BYTES + 1, at).to_vec().is_err());
+	}
+}
+
+/// `body` framed as a message without a type.
+fn untyped(body: &[u8]) -> Vec<u8> {
+	typed(0, body).split_off(1)
+}
+
+fn dial() -> Dial {
+	Dial {
+		path: path("a/b"),
+		identity: None,
+		node: None,
+		protocol: String::new(),
+		metadata: Ok(None),
+	}
+}
+
+#[test]
+fn dial_layout() {
+	golden(dial(), &untyped(&[3, b'a', b'/', b'b', 0, 0, 0, 0, 0]));
+	let full = Dial {
+		identity: Some("i".parse().unwrap()),
+		node: Some(NodeName {
+			relay: node(7),
+			marked: true,
+		}),
+		protocol: "ssh".to_owned(),
+		metadata: Metadata::new([("user", "al"), ("org", "")]).map(Some),
+		..dial()
+	};
+	let entries = [3, 3, b'o', b'r', b'g', 0, 4, b'u', b's', b'e', b'r', 2, b'a', b'l'];
+	golden(
+		full,
+		&untyped(
+			&[
+				&[3, b'a', b'/', b'b', 1, b'i', 0, 7, 1, 3, b's', b's', b'h'][..],
+				&entries,
+			]
+			.concat(),
+		),
+	);
+	// Nobody known, which is not the same as nothing said.
+	let nobody = Dial {
+		metadata: Ok(Some(Metadata::default())),
+		..dial()
+	};
+	golden(nobody, &untyped(&[3, b'a', b'/', b'b', 0, 0, 0, 0, 1]));
+
+	golden(Verdict::Accept, &typed(0, &[]));
+	golden(Verdict::Refuse(RefuseCode::NO_CAPACITY), &typed(1, &[3]));
+	golden(
+		Verdict::Refuse(RefuseCode(u32::MAX)),
+		&typed(1, &[0xf0, 0xff, 0xff, 0xff, 0xff]),
+	);
+}
+
+#[test]
+fn dials_refuse_nonsense() {
+	let protocol = [&[0, 0, 0, 0, 0x81, 1][..], &[b'x'; 257], &[0]].concat();
+	let identity = [&[0, 0x81, 1][..], &[b'x'; 257], &[0, 0, 0, 0]].concat();
+	let refused: [&[u8]; 8] = [
+		&[],
+		// A path not normal, an Identity minted of nothing, a flag of 2, a node flag of 2, and a
+		// field cut short.
+		&[1, b'/', 0, 0, 0, 0, 0],
+		&[0, 0, 1, 0, 0, 0],
+		&[0, 1, b'i', 2, 0, 0, 0],
+		&[0, 0, 0, 7, 2, 0, 0],
+		&[0, 0, 0, 7],
+		// Past what an Identity and a protocol hold.
+		&identity,
+		&protocol,
+	];
+	for body in refused {
+		assert!(decode::<Dial>(&untyped(body)).is_err(), "{body:?}");
+	}
+	for (typ, body) in [
+		(0, &[0][..]),
+		(1, &[]),
+		(1, &[0xf1, 0, 0, 0, 0]),
+		(1, &[0, 0]),
+		(2, &[]),
+	] {
+		assert!(decode::<Verdict>(&typed(typ, body)).is_err(), "{typ} {body:?}");
+	}
+	let long = Dial {
+		protocol: "x".repeat(MAX_PROTOCOL + 1),
+		..dial()
+	};
+	assert_eq!(long.to_vec(), Err(EncodeError));
+}
+
+/// Metadata that breaks a rule spoils its own dial, which still decodes, and never the link.
+#[test]
+fn bad_metadata_spoils_one_dial() {
+	let string = |bytes: &[u8]| {
+		let mut out = Encoder::default();
+		out.blob(bytes);
+		out.into_inner()
+	};
+	let entry = |key: &[u8], value: &[u8]| [string(key), string(value)].concat();
+	let many = |count: u8| {
+		(0..count).fold(vec![count + 1], |mut out, at| {
+			out.extend(entry(&[b'a' + at / 26, b'a' + at % 26], b""));
+			out
+		})
+	};
+	let big = |len: usize| [vec![2], entry(b"k", &vec![b'v'; len])].concat();
+	let decoded = |entries: &[u8]| {
+		let bytes = untyped(&[&[0, 0, 0, 0, 0][..], entries].concat());
+		decode::<Dial>(&bytes).unwrap().metadata
+	};
+	for good in [many(64), big(4095)] {
+		assert!(matches!(decoded(&good), Ok(Some(_))));
+	}
+	let bad = [
+		// No count, one past the end, one past the limit, a value cut short, and a tail.
+		vec![],
+		vec![3, 1, b'k', 0],
+		many(65),
+		vec![2, 1, b'k', 2, b'v'],
+		vec![1, 0],
+		vec![0, 0],
+		// A byte past the limit, the same key twice, none, a control character, and not UTF-8.
+		big(4096),
+		[vec![3], entry(b"k", b"1"), entry(b"k", b"2")].concat(),
+		[vec![2], entry(b"", b"v")].concat(),
+		[vec![2], entry(b"k", b"a\nb")].concat(),
+		[vec![2], entry(b"k", &[0xff])].concat(),
+	];
+	for bad in bad {
+		assert!(decoded(&bad).is_err(), "{bad:?}");
 	}
 }

@@ -1,11 +1,20 @@
 //! What a live session's `dial` and `accept` follow: every live credential's tunnel rights.
 
-use super::super::{Admissions, Lease};
+use super::super::{
+	Admissions, Lease,
+	issue::{Handle, Requests},
+};
 use super::tests::{added, connect_both as connect, paced};
 use super::{Grant, lease};
 use crate::auth::Metadata;
+use kixel_net::{
+	link,
+	transport::memory::{self, Session as Memory},
+};
 use moq_auth::{Prefix, Prefixes};
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 fn prefixes(texts: &[&str]) -> Prefixes {
@@ -299,4 +308,78 @@ async fn a_gateway_lease_follows_its_only_credential() {
 	producer.revoke(lease::Reason::Refused);
 	assert_eq!(lease.ended().await, lease::Reason::Refused);
 	assert_eq!(user(&metadata, "svc"), None);
+}
+
+/// Looks at `metadata` the moment a link lets its peer dial more, as a tunnel's driver on another
+/// thread may.
+struct Watching {
+	link: link::Link<Memory>,
+	metadata: Metadata,
+	seen: Mutex<Seen>,
+}
+
+#[derive(Default)]
+struct Seen {
+	issued: kixel_net::auth::Grant,
+	/// Each path once it may be dialed, with whom the metadata then named.
+	dialed: Vec<(&'static str, Option<String>)>,
+	/// Kept, or the link forgets who waits.
+	waiter: Option<kio::Waiter>,
+}
+
+impl Watching {
+	fn look(self: &Arc<Self>) {
+		let mut seen = self.seen.lock().unwrap();
+		let waiter = kio::Waiter::new(self.clone().into());
+		while let Poll::Ready(Ok(issued)) = self.link.poll_issued_changed(&waiter, &seen.issued) {
+			for path in ["svc", "job", "extra"] {
+				if issued.dial.matches(path) && !seen.issued.dial.matches(path) {
+					let user = user(&self.metadata, path);
+					seen.dialed.push((path, user));
+				}
+			}
+			seen.issued = issued;
+		}
+		seen.waiter = Some(waiter);
+	}
+}
+
+impl std::task::Wake for Watching {
+	fn wake(self: Arc<Self>) {
+		self.look();
+	}
+}
+
+/// No path may be dialed before the metadata names who dials it, whether a credential brings it
+/// or a re-check widens to it.
+#[tokio::test(start_paused = true)]
+async fn metadata_leads_every_grant() {
+	let (lease, mut admissions) = paced(lease::Consumer::fixed(named(&["svc"], "dialed")), None).await;
+	let metadata = lease.metadata();
+	let (near, far) = memory::pair(Default::default());
+	let (client, driver) = link::connect(near, link::Config::new(), kio::clock::now()).unwrap();
+	tokio::spawn(driver.run());
+	let request = link::Accept::new(far).request().await.unwrap();
+	let (server, driver) = request.ok(link::Config::new(), kio::clock::now()).unwrap();
+	tokio::spawn(driver.run());
+	let watching = Arc::new(Watching {
+		link: server.clone(),
+		metadata,
+		seen: Default::default(),
+	});
+	watching.look();
+
+	let (handle, requests) = (Handle::Link(server.control()), Requests::Link(server.control()));
+	let mut lease = lease.preparing(handle, requests, None).unwrap();
+	let _presented = client.present(link::Credential::new("attached").unwrap());
+	let (producer, consumer) = lease::Producer::new(named(&["job"], "attached"));
+	let admission = during(&mut lease, admissions.next()).await.unwrap();
+	admission.grant(consumer);
+	settle(&mut lease).await;
+	producer.update(named(&["job", "extra"], "widened"));
+	settle(&mut lease).await;
+
+	let seen = std::mem::take(&mut watching.seen.lock().unwrap().dialed);
+	let expected = [("svc", "dialed"), ("job", "attached"), ("extra", "widened")];
+	assert_eq!(seen, expected.map(|(path, user)| (path, Some(user.to_owned()))));
 }

@@ -9,7 +9,8 @@
 //!
 //! Every transport is compiled in, and the URL scheme or config picks one at runtime.
 //! [`client::Client`] connects to relays, [`server::Server`] accepts connections, and
-//! [`mdns`] finds peers on the local network.
+//! [`mdns`] finds peers on the local network. [`link`] carries what is not MoQ, such as
+//! byte-stream tunnels, over the same transports.
 //!
 //! Each listener and dialer can override the process-default rustls provider. See
 //! [`crypto`]. rind checks CPU support during TLS setup and returns an error naming a missing CPU
@@ -30,6 +31,7 @@ mod error;
 pub mod failover;
 #[cfg(feature = "jemalloc")]
 pub mod jemalloc;
+pub mod link;
 pub mod listen;
 mod log;
 pub mod mdns;

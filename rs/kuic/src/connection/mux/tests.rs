@@ -168,6 +168,35 @@ fn credit_returns_for_unread_and_stopped_streams() {
 	assert!(pair.server.is_established());
 }
 
+/// Bidirectional streams start with the smaller window they are given, and a waiting read brings
+/// the rest
+#[test]
+fn bidirectional_streams_start_with_their_initial_window() {
+	for &version in Version::ALL {
+		let mut cfg = config(version);
+		cfg.limits.stream_receive_window = NonZeroU64::new(4000);
+		cfg.limits.initial_bidi_window = NonZeroU64::new(500);
+		let mut pair = Pair::new(cfg);
+		let msg = [1u8; 8000];
+
+		let id = pair.client.streams().open(Dir::Uni, send::Options::default()).unwrap();
+		assert_eq!(pair.client.send_stream(id).write(&mut &msg[..]).unwrap(), 4000);
+
+		let id = pair.client.streams().open(Dir::Bi, send::Options::default()).unwrap();
+		assert_eq!(pair.client.send_stream(id).write(&mut &msg[..]).unwrap(), 500);
+		pair.drive();
+		assert!(pair.client.send_stream(id).try_write(&mut &msg[..]).is_pending());
+		assert_eq!(read_all(&mut pair.server, id).0.len(), 500);
+		assert!(read_all(&mut pair.server, id).0.is_empty());
+		pair.drive();
+		assert_eq!(
+			pair.client.send_stream(id).write(&mut &msg[..]).unwrap(),
+			4000,
+			"{version:?}"
+		);
+	}
+}
+
 #[test]
 fn close_delivers_application_close() {
 	let mut pair = Pair::new(config(Version::QMux02));

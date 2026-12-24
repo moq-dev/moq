@@ -258,7 +258,10 @@ async fn unenforced_cap_refusals_keep_the_grants_label_and_tier() {
 		admission.grant(lease::Consumer::fixed(decided));
 	}));
 	let request = auth.request(Transport::WebSocket, "/room");
-	let Err(err) = cluster.admit_session(&auth, request, None).await else {
+	let Err(err) = cluster
+		.admit_session(&auth, request, None, cluster::Carries::Broadcasts)
+		.await
+	else {
 		panic!("a session admitted a cap without a pacer");
 	};
 	decider.await.unwrap();

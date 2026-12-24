@@ -426,6 +426,7 @@ impl<R: Route> Conn<R> {
 			stats: Counters::default(),
 			version,
 		};
+		this.streams.set_initial_bidi_window(this.config.initial_bidi_window());
 		R::set_local_ip(&mut this, R::ZERO, local_ip);
 		// The caps take the live path, so the initial window counts as credit already granted.
 		let rates = Limits {

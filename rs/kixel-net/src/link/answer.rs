@@ -6,12 +6,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use super::{Error, violation};
+use super::{Error, rooted::Rooted, violation};
 use crate::{
 	Identity, Path,
 	route::{
 		self,
-		node::{self, Broadcast, Change, Claim},
+		node::{Broadcast, Change, Claim, Msg},
 		relay::{Edit, NodeName, Offer},
 	},
 	wire::{MAX_PREFIX_BYTES, MAX_PREFIXES, Route, prefix_size},
@@ -95,7 +95,7 @@ impl Answer {
 	}
 
 	/// CLAIM_REQUEST: the peer edits what it asks for.
-	pub fn request(&mut self, stream: &node::Stream, remove: Vec<u64>, add: Vec<(Path, bool)>) -> Result<(), Error> {
+	pub fn request(&mut self, stream: &Rooted, remove: Vec<u64>, add: Vec<(Path, bool)>) -> Result<(), Error> {
 		let unanswered = (self.editing.as_ref()).is_some_and(|editing| editing.removed.is_some());
 		if unanswered || self.request.is_some() {
 			return Err(violation("a CLAIM_REQUEST before the last was answered"));
@@ -138,12 +138,7 @@ impl Answer {
 	}
 
 	/// What the peer may be told of changed.
-	pub fn permit(
-		&mut self,
-		stream: &node::Stream,
-		regions: BTreeSet<Path>,
-		out: &mut Vec<Route>,
-	) -> Result<(), Error> {
+	pub fn permit(&mut self, stream: &Rooted, regions: BTreeSet<Path>, out: &mut Vec<Route>) -> Result<(), Error> {
 		if self.routing || self.regions == regions {
 			return Ok(());
 		}
@@ -162,26 +157,26 @@ impl Answer {
 	}
 
 	/// Take in what the node says next.
-	pub fn output(&mut self, stream: &node::Stream, msg: node::Msg, out: &mut Vec<Route>) -> Result<(), Error> {
+	pub fn output(&mut self, stream: &Rooted, msg: Msg, out: &mut Vec<Route>) -> Result<(), Error> {
 		match msg {
-			node::Msg::Route { origin, offer } => self.route(origin, offer, out),
-			node::Msg::Claims { origin, changes, floor } => self.claims(origin, changes, floor, out),
-			node::Msg::Dead { hop, far } => out.push(Route::Dead { hop, far }),
-			node::Msg::Announce { changes } => {
+			Msg::Route { origin, offer } => self.route(origin, offer, out),
+			Msg::Claims { origin, changes, floor } => self.claims(origin, changes, floor, out),
+			Msg::Dead { hop, far } => out.push(Route::Dead { hop, far }),
+			Msg::Announce { changes } => {
 				for ((path, identity), change) in changes {
 					self.announce(path, identity, change, out);
 				}
 			}
-			node::Msg::Edited => {
+			Msg::Edited => {
 				self.edited(out);
 				self.pump(stream)?;
 			}
-			node::Msg::Synced(read) => {
+			Msg::Synced(read) => {
 				self.synced(&read, out);
 				self.pump(stream)?;
 			}
 			// The other half asks, and the router never sends a drain.
-			node::Msg::Ask(_) | node::Msg::Drain { .. } => {}
+			Msg::Ask(_) | Msg::Drain { .. } => {}
 		}
 		Ok(())
 	}
@@ -206,7 +201,7 @@ impl Answer {
 
 	/// Ask the node for the next edit, unless it is still putting one into effect. A grant
 	/// change goes before a request, so the CLAIM_OK of the request follows what it shows.
-	fn pump(&mut self, stream: &node::Stream) -> Result<(), Error> {
+	fn pump(&mut self, stream: &Rooted) -> Result<(), Error> {
 		if self.editing.is_some() {
 			return Ok(());
 		}
@@ -230,7 +225,7 @@ impl Answer {
 				if edit == Edit::default() {
 					continue;
 				}
-				stream.reshape(edit).map_err(refused)?;
+				stream.reshape(edit)?;
 				self.editing = Some(Editing {
 					removed: None,
 					waits,
@@ -252,7 +247,7 @@ impl Answer {
 					unsynced.insert(id, reads.len());
 					self.prefixes.get_mut(&id).expect("added by the request").reads = Some(reads);
 				}
-				stream.recv(node::Msg::Ask(edit)).map_err(refused)?;
+				stream.recv(Msg::Ask(edit))?;
 				self.editing = Some(Editing {
 					removed: Some(removed),
 					waits,
@@ -417,9 +412,4 @@ impl Answer {
 			revision,
 		});
 	}
-}
-
-/// The node refuses only what the peer asked for wrongly.
-fn refused(err: route::Error) -> Error {
-	violation(format!("the route layer refused a CLAIM_REQUEST: {err}"))
 }

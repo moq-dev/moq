@@ -40,6 +40,7 @@ kio = { workspace = true, features = ["macros"] }
 rand = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 kio = { path = "../kio", default-features = false, features = ["manual", "runtime", "sim"] }
@@ -53,6 +54,12 @@ workspace-hack = { path = "../workspace-hack" }
 name = "fuzz-seeds"
 path = "examples/fuzz-seeds.rs"
 required-features = ["_fuzz"]
+
+# Runs whole networks on the simulated clock.
+[[test]]
+name = "stream"
+path = "tests/stream/main.rs"
+required-features = ["async"]
 
 # Not the workspace's lints: `cargo kani` sets `kani` for the route proofs. The clippy lints repeat the workspace's.
 [lints.rust]

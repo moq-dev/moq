@@ -42,6 +42,8 @@ impl ResetCode {
 	pub const CANCELLED: Self = Self(0x1);
 	/// The link is closing.
 	pub const SESSION_CLOSED: Self = Self(0x3);
+	/// A grant that covered the stream no longer does.
+	pub const UNAUTHORIZED: Self = Self(0x3b);
 	/// The resetting end does not know the stream's type, or runs no service for it.
 	pub const NOT_SUPPORTED: Self = Self(0x30);
 }

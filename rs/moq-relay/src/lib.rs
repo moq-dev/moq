@@ -24,6 +24,7 @@ pub mod handoff;
 mod http_client;
 mod incoming;
 pub mod internal;
+pub mod kixel;
 pub mod limits;
 pub mod listener;
 mod nodes;

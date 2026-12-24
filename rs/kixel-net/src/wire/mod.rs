@@ -5,11 +5,13 @@
 
 mod auth;
 mod control;
+mod dial;
 mod route;
 mod setup;
 
 pub(crate) use auth::{Auth, AuthReply, MAX_REASON};
 pub(crate) use control::{Goaway, Probe};
+pub(crate) use dial::{Dial, MAX_PROTOCOL, Verdict};
 pub(crate) use route::{Header, MAX_PREFIX_BYTES, MAX_PREFIXES, Route, prefix_size};
 pub(crate) use setup::{Level, Setup, valid_target};
 

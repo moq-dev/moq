@@ -48,16 +48,27 @@ fn sim_server(
 	addr: net::SocketAddr,
 	pre_handshake: Option<listen::PreHandshake>,
 ) -> Server {
+	sim_server_with(network, addr, pre_handshake, crate::tls::generated())
+}
+
+#[cfg(feature = "test-support")]
+fn sim_server_with(
+	network: &driver::sim::Network,
+	addr: net::SocketAddr,
+	pre_handshake: Option<listen::PreHandshake>,
+	tls: crate::tls::Listen,
+) -> Server {
 	let config = listen::Config {
 		bind: Some(listen::Bind::Addr(addr)),
-		tls: crate::tls::generated(),
+		tls,
 		pre_handshake,
 		..Default::default()
 	};
 	let tls = config.tls.load().unwrap();
 	Server::new(Options {
 		config,
-		quic: Default::default(),
+		quic: crate::quic::Config::default().resolve(),
+		alpns: moq_net::Versions::default().alpns(),
 		member: None,
 		tls,
 		demux: Default::default(),
@@ -121,13 +132,13 @@ fn pre_handshake_validates_unvalidated_and_admits_validated_sources() {
 			network.path(b, a, |p| *p = path.clone());
 		}
 
-		let versions = moq_net::Versions::default();
-		let alpns: Vec<Vec<u8>> = versions.alpns().iter().map(|a| a.as_bytes().to_vec()).collect();
+		let alpns = moq_net::Versions::default().alpns();
+		let offered: Vec<Vec<u8>> = alpns.iter().map(|a| a.as_bytes().to_vec()).collect();
 
 		let mut protected_tls = crate::tls::Connect::default();
 		protected_tls.fingerprint = protected.certificates().fingerprints();
 		let mut protected_rustls = protected_tls.build().expect("protected tls");
-		protected_rustls.alpn_protocols = alpns.clone();
+		protected_rustls.alpn_protocols = offered.clone();
 		let protected_cfg = driver::client::Config::new(Arc::new(protected_rustls));
 		let client_ep = network
 			.endpoint(client_addr, driver::endpoint::Config::default())
@@ -139,7 +150,7 @@ fn pre_handshake_validates_unvalidated_and_admits_validated_sources() {
 		let accept1 = async {
 			let (incoming, permit) = protected.accept_with_admission().await.expect("incoming");
 			assert!(matches!(permit, PreHandshakePermit::Source(_)));
-			let accepted = super::accept(incoming, versions.alpns(), protected.tls.clone()).await;
+			let accepted = super::accept(incoming, alpns.clone(), protected.tls.clone()).await;
 			drop(permit);
 			accepted
 		};
@@ -158,7 +169,7 @@ fn pre_handshake_validates_unvalidated_and_admits_validated_sources() {
 		let mut public_tls = crate::tls::Connect::default();
 		public_tls.fingerprint = public.certificates().fingerprints();
 		let mut public_rustls = public_tls.build().expect("public tls");
-		public_rustls.alpn_protocols = alpns;
+		public_rustls.alpn_protocols = offered;
 		let public_cfg = driver::client::Config::new(Arc::new(public_rustls));
 		let public_ep = network
 			.endpoint(public_client_addr, driver::endpoint::Config::default())
@@ -169,7 +180,7 @@ fn pre_handshake_validates_unvalidated_and_admits_validated_sources() {
 		let accept_pub = async {
 			let (incoming, permit) = public.accept_with_admission().await.expect("public incoming");
 			assert!(matches!(permit, PreHandshakePermit::Backlog(_)));
-			super::accept(incoming, versions.alpns(), public.tls.clone()).await
+			super::accept(incoming, alpns.clone(), public.tls.clone()).await
 		};
 		let (_pub_conn, _pub_srv) = kio::clock::timeout(Duration::from_secs(5), async {
 			tokio::try_join!(
@@ -195,7 +206,7 @@ fn pre_handshake_validates_unvalidated_and_admits_validated_sources() {
 		let accept2 = async {
 			let (incoming, permit) = protected.accept_with_admission().await.expect("validated incoming");
 			assert!(matches!(permit, PreHandshakePermit::Source(_)));
-			let accepted = super::accept(incoming, versions.alpns(), protected.tls.clone()).await;
+			let accepted = super::accept(incoming, alpns.clone(), protected.tls.clone()).await;
 			drop(permit);
 			accepted
 		};
@@ -241,7 +252,7 @@ fn pre_handshake_saturation_refuses_source_without_blocking_peers_sessions_dials
 		let public = sim_server(&network, public_addr, None);
 		let remote = sim_server(&network, remote_addr, None);
 
-		let versions = moq_net::Versions::default();
+		let alpns = moq_net::Versions::default().alpns();
 		let protected_url: Url = format!("moqt://{protected_addr}/.cluster/test").parse().unwrap();
 		let public_url: Url = format!("moqt://{public_addr}/public").parse().unwrap();
 		let remote_url: Url = format!("moqt://{remote_addr}/remote").parse().unwrap();
@@ -253,10 +264,10 @@ fn pre_handshake_saturation_refuses_source_without_blocking_peers_sessions_dials
 			protected.certificates().fingerprints(),
 		);
 		let (existing_client, existing_server) = kio::clock::timeout(Duration::from_secs(5), async {
-			let dial = client_a0.connect(&tls_a0, protected_url.clone().into(), &versions, Default::default());
+			let dial = client_a0.connect(&tls_a0, protected_url.clone().into(), &alpns, None, Default::default());
 			let accept = async {
 				let (incoming, permit) = protected.accept_with_admission().await.expect("existing incoming");
-				let accepted = super::accept(incoming, versions.alpns(), protected.tls.clone()).await;
+				let accepted = super::accept(incoming, alpns.clone(), protected.tls.clone()).await;
 				drop(permit);
 				accepted
 			};
@@ -273,11 +284,11 @@ fn pre_handshake_saturation_refuses_source_without_blocking_peers_sessions_dials
 			net::SocketAddr::new(source_a, 0),
 			protected.certificates().fingerprints(),
 		);
-		let versions_a1 = versions.clone();
+		let alpns_a1 = alpns.clone();
 		let url_a1 = protected_url.clone();
 		let _in_flight_a1 = kio::clock::sim::spawn(async move {
 			let _ = client_a1
-				.connect(&tls_a1, url_a1.into(), &versions_a1, Default::default())
+				.connect(&tls_a1, url_a1.into(), &alpns_a1, None, Default::default())
 				.await;
 		});
 		let (held_incoming, held_permit) =
@@ -294,7 +305,7 @@ fn pre_handshake_saturation_refuses_source_without_blocking_peers_sessions_dials
 			protected.certificates().fingerprints(),
 		);
 		let res_a2 = kio::clock::timeout(Duration::from_secs(5), async {
-			let dial = client_a2.connect(&tls_a2, protected_url.clone().into(), &versions, Default::default());
+			let dial = client_a2.connect(&tls_a2, protected_url.clone().into(), &alpns, None, Default::default());
 			let accept = protected.accept_with_admission();
 			tokio::select! {
 				res = dial => res,
@@ -312,12 +323,12 @@ fn pre_handshake_saturation_refuses_source_without_blocking_peers_sessions_dials
 			protected.certificates().fingerprints(),
 		);
 		kio::clock::timeout(Duration::from_secs(5), async {
-			let dial = client_b.connect(&tls_b, protected_url.clone().into(), &versions, Default::default());
+			let dial = client_b.connect(&tls_b, protected_url.clone().into(), &alpns, None, Default::default());
 			let accept = async {
 				let (incoming, permit) = protected.accept_with_admission().await.expect("second peer incoming");
 				assert_eq!(incoming.remote_address().ip(), source_b);
 				assert!(matches!(permit, PreHandshakePermit::Source(_)));
-				let accepted = super::accept(incoming, versions.alpns(), protected.tls.clone()).await;
+				let accepted = super::accept(incoming, alpns.clone(), protected.tls.clone()).await;
 				drop(permit);
 				accepted
 			};
@@ -334,11 +345,11 @@ fn pre_handshake_saturation_refuses_source_without_blocking_peers_sessions_dials
 			public.certificates().fingerprints(),
 		);
 		kio::clock::timeout(Duration::from_secs(5), async {
-			let dial = client_pub.connect(&tls_pub, public_url.into(), &versions, Default::default());
+			let dial = client_pub.connect(&tls_pub, public_url.into(), &alpns, None, Default::default());
 			let accept = async {
 				let (incoming, permit) = public.accept_with_admission().await.expect("public incoming");
 				assert!(matches!(permit, PreHandshakePermit::Backlog(_)));
-				super::accept(incoming, versions.alpns(), public.tls.clone()).await
+				super::accept(incoming, alpns.clone(), public.tls.clone()).await
 			};
 			tokio::try_join!(dial, accept)
 		})
@@ -353,10 +364,10 @@ fn pre_handshake_saturation_refuses_source_without_blocking_peers_sessions_dials
 			remote.certificates().fingerprints(),
 		);
 		kio::clock::timeout(Duration::from_secs(5), async {
-			let dial = outbound.connect(&outbound_tls, remote_url.into(), &versions, Default::default());
+			let dial = outbound.connect(&outbound_tls, remote_url.into(), &alpns, None, Default::default());
 			let accept = async {
 				let (incoming, _) = remote.accept_with_admission().await.expect("remote incoming");
-				super::accept(incoming, versions.alpns(), remote.tls.clone()).await
+				super::accept(incoming, alpns.clone(), remote.tls.clone()).await
 			};
 			tokio::try_join!(dial, accept)
 		})
@@ -392,11 +403,11 @@ fn pre_handshake_saturation_refuses_source_without_blocking_peers_sessions_dials
 			protected.certificates().fingerprints(),
 		);
 		kio::clock::timeout(Duration::from_secs(5), async {
-			let dial = client_a3.connect(&tls_a3, protected_url.into(), &versions, Default::default());
+			let dial = client_a3.connect(&tls_a3, protected_url.into(), &alpns, None, Default::default());
 			let accept = async {
 				let (incoming, permit) = protected.accept_with_admission().await.expect("post-release incoming");
 				assert!(matches!(permit, PreHandshakePermit::Source(_)));
-				let accepted = super::accept(incoming, versions.alpns(), protected.tls.clone()).await;
+				let accepted = super::accept(incoming, alpns.clone(), protected.tls.clone()).await;
 				drop(permit);
 				accepted
 			};
@@ -430,8 +441,10 @@ fn sim_dial(
 	let url: Url = format!("moqt://{addr}/public").parse().unwrap();
 	let dial = kio::clock::sim::spawn(async move {
 		let start = kio::clock::Instant::now();
-		let versions = moq_net::Versions::default();
-		client.connect(&tls, url.into(), &versions, Default::default()).await?;
+		let alpns = moq_net::Versions::default().alpns();
+		client
+			.connect(&tls, url.into(), &alpns, None, Default::default())
+			.await?;
 		Ok(kio::clock::Instant::now() - start)
 	});
 	async move { dial.await.expect("dial task") }
@@ -450,7 +463,7 @@ fn public_backlog_sends_retry_only_once_full() {
 		let network = driver::sim::Network::new(3);
 		let mut server = sim_server(&network, "10.0.0.1:443".parse().unwrap(), None);
 		server.set_backlog(1);
-		let versions = moq_net::Versions::default();
+		let alpns = moq_net::Versions::default().alpns();
 		let dial = |source: &str| sim_dial(&network, &server, source.parse().unwrap(), LATENCY);
 		let admit = || async {
 			kio::clock::timeout(LIMIT, server.accept_with_admission())
@@ -463,7 +476,7 @@ fn public_backlog_sends_retry_only_once_full() {
 		let dialed = dial("10.0.0.2:1000");
 		let (incoming, permit) = admit().await;
 		assert!(!incoming.address_validated(), "a Retry was sent under the bound");
-		let _first = super::accept(incoming, versions.alpns(), server.tls.clone())
+		let _first = super::accept(incoming, alpns.clone(), server.tls.clone())
 			.await
 			.expect("first handshake");
 		drop(permit);
@@ -477,7 +490,7 @@ fn public_backlog_sends_retry_only_once_full() {
 		let dialed = dial("10.0.0.4:1000");
 		let (incoming, permit) = admit().await;
 		assert!(incoming.address_validated(), "admitted without proving its address");
-		let _second = super::accept(incoming, versions.alpns(), server.tls.clone())
+		let _second = super::accept(incoming, alpns.clone(), server.tls.clone())
 			.await
 			.expect("handshake after a Retry");
 		drop(permit);
@@ -503,7 +516,7 @@ fn public_backlog_sends_retry_only_once_full() {
 		drop(validated);
 		let (incoming, _permit) = admit().await;
 		assert_eq!(incoming.remote_address(), "10.0.0.6:1000".parse().unwrap());
-		let _third = super::accept(incoming, versions.alpns(), server.tls.clone())
+		let _third = super::accept(incoming, alpns.clone(), server.tls.clone())
 			.await
 			.expect("handshake once a slot is free");
 		dialed.await.expect("dial once a slot is free");
@@ -582,10 +595,10 @@ async fn http_dial_needs_no_installed_provider() {
 	let client =
 		Client::new(&config, &crate::quic::Config::default(), tls.crypto_provider().clone()).expect("client init");
 	let url: Url = format!("http://127.0.0.1:{port}/").parse().unwrap();
-	let versions = moq_net::Versions::default();
+	let alpns = moq_net::Versions::default().alpns();
 	let result = kio::clock::timeout(
 		Duration::from_secs(5),
-		client.connect(&tls, url.into(), &versions, Default::default()),
+		client.connect(&tls, url.into(), &alpns, None, Default::default()),
 	)
 	.await
 	.expect("dial timed out");
@@ -707,7 +720,8 @@ async fn one_port_serves_quic_and_webrtc() {
 	let tls = config.tls.load().unwrap();
 	let server = Server::new(Options {
 		config,
-		quic: quic.clone(),
+		quic: quic.resolve(),
+		alpns: moq_net::Versions::default().alpns(),
 		member: None,
 		tls,
 		demux,
@@ -743,11 +757,11 @@ async fn one_port_serves_quic_and_webrtc() {
 	let tls = config.tls.build().expect("tls config");
 	let client = Client::new(&config, &quic, tls.crypto_provider().clone()).expect("client init");
 	let url: Url = format!("moqt://localhost:{port}/test").parse().unwrap();
-	let versions = moq_net::Versions::default();
-	let dial = client.connect(&tls, url.into(), &versions, Default::default());
+	let alpns = moq_net::Versions::default().alpns();
+	let dial = client.connect(&tls, url.into(), &alpns, None, Default::default());
 	let accept = async {
 		let incoming = server.accept().await.expect("incoming connection");
-		super::accept(incoming, versions.alpns(), server.tls.clone()).await
+		super::accept(incoming, alpns.clone(), server.tls.clone()).await
 	};
 	let webrtc = async {
 		let mut received = Vec::new();
@@ -801,7 +815,8 @@ async fn pinned_connection(bind: &str, host_name: Option<&str>) {
 	let tls = config.tls.load().unwrap();
 	let server = Server::new(Options {
 		config,
-		quic: quic.clone(),
+		quic: quic.resolve(),
+		alpns: moq_net::Versions::default().alpns(),
 		member: None,
 		tls,
 		demux: Default::default(),
@@ -822,11 +837,11 @@ async fn pinned_connection(bind: &str, host_name: Option<&str>) {
 	let tls = config.tls.build().expect("tls config");
 	let client = Client::new(&config, &quic, tls.crypto_provider().clone()).expect("client init");
 	let url: Url = format!("moqt://{addr}/.cluster/test").parse().unwrap();
-	let versions = moq_net::Versions::default();
-	let dial = client.connect(&tls, url.into(), &versions, Default::default());
+	let alpns = moq_net::Versions::default().alpns();
+	let dial = client.connect(&tls, url.into(), &alpns, None, Default::default());
 	let accept = async {
 		let (incoming, _permit) = server.accept_with_admission().await.expect("incoming connection");
-		super::accept(incoming, versions.alpns(), server.tls.clone()).await
+		super::accept(incoming, alpns.clone(), server.tls.clone()).await
 	};
 	let result = kio::clock::timeout(Duration::from_secs(5), async { tokio::try_join!(dial, accept) })
 		.await
@@ -924,7 +939,8 @@ async fn live(quic: crate::quic::Config) -> Live {
 	let tls = server_config.tls.load().unwrap();
 	let server = Server::new(Options {
 		config: server_config,
-		quic: quic.clone(),
+		quic: quic.resolve(),
+		alpns: moq_net::Versions::default().alpns(),
 		member: None,
 		tls,
 		demux: Default::default(),
@@ -959,7 +975,13 @@ async fn live(quic: crate::quic::Config) -> Live {
 	// instead of stalling CI.
 	kio::clock::timeout(Duration::from_secs(5), async move {
 		let session = client
-			.connect(&tls, url.into(), &moq_net::Versions::default(), Default::default())
+			.connect(
+				&tls,
+				url.into(),
+				&moq_net::Versions::default().alpns(),
+				None,
+				Default::default(),
+			)
 			.await
 			.expect("connect failed")
 			.session;
@@ -1078,4 +1100,56 @@ fn peers_file_is_shared_and_refused_whole() {
 		let err = read(body).expect_err(body).to_string();
 		assert!(err.contains(needle), "{body}: {err}");
 	}
+}
+
+/// The certificate reported is the one the client was served, though it asks for its session only
+/// after the server moved on to another.
+#[cfg(feature = "test-support")]
+#[test]
+fn a_reload_before_the_request_keeps_the_certificate_served() {
+	kio::clock::sim::run(async {
+		let dir = tempfile::tempdir().unwrap();
+		let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+		let write = |serial: u64| {
+			let signing = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+			let mut params = rcgen::CertificateParams::new(["localhost".to_string()]).unwrap();
+			params.serial_number = Some(serial.into());
+			std::fs::write(&cert, params.self_signed(&signing).unwrap().pem()).unwrap();
+			std::fs::write(&key, signing.serialize_pem()).unwrap();
+		};
+		write(1);
+		let reload = crate::tls::ReloadTrigger::default();
+		let mut listen = crate::tls::Listen::default();
+		(listen.cert, listen.key) = (vec![cert.clone()], vec![key.clone()]);
+		listen.reload = Some(reload.clone());
+
+		let network = driver::sim::Network::new(1);
+		let (server, addr) = ("10.0.0.1:443".parse().unwrap(), "10.0.0.2:4433".parse().unwrap());
+		let listening = sim_server_with(&network, server, None, listen);
+
+		let mut tls = crate::tls::Connect::default();
+		tls.insecure = Some(true);
+		let mut tls = tls.build().unwrap();
+		tls.alpn_protocols = vec![web::ALPN.into()];
+		let endpoint = network.endpoint(addr, Default::default()).unwrap();
+		let dialing = endpoint
+			.connect(&driver::client::Config::new(Arc::new(tls)), server, "localhost")
+			.unwrap();
+		let policy = listening.tls.clone();
+		let accepting = kio::clock::sim::spawn(async move {
+			let (incoming, _permit) = listening.accept_with_admission().await.unwrap();
+			super::accept(incoming, moq_net::Versions::default().alpns(), listening.tls.clone()).await
+		});
+		let conn = dialing.await.unwrap();
+		let served = conn.peer_identity().unwrap().remove(0);
+		kio::clock::sleep(Duration::from_secs(1)).await;
+
+		write(2);
+		reload.reload();
+		assert_ne!(policy.certificate(Some("localhost")).as_ref(), Some(&served));
+		let url: Url = "https://localhost/".parse().unwrap();
+		let _session = web::Session::connect(conn, url).await.unwrap();
+		let accepted = accepting.await.unwrap().unwrap();
+		assert_eq!(accepted.certificate, Some(served));
+	});
 }

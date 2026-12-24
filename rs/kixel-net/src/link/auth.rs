@@ -146,6 +146,17 @@ impl Auth {
 	pub fn refuse(self, refusal: Refusal) {
 		self.issued.revoke(refusal);
 	}
+
+	/// As [`Issued::poll_withdrawn`].
+	pub fn poll_withdrawn(&self, waiter: &kio::Waiter) -> Poll<()> {
+		self.issued.poll_withdrawn(waiter)
+	}
+
+	/// As [`Issued::withdrawn`].
+	#[cfg(feature = "async")]
+	pub fn withdrawn(&self) -> impl Future<Output = ()> + Send + 'static {
+		self.issued.withdrawn()
+	}
 }
 
 /// What one of the peer's credentials earns it, revoked when this drops.
@@ -166,12 +177,35 @@ impl Issued {
 		self.decide(Verdict::Refused(refusal));
 	}
 
+	/// Ready once the peer withdraws the credential, or the link closed.
+	pub fn poll_withdrawn(&self, waiter: &kio::Waiter) -> Poll<()> {
+		poll_withdrawn(&self.state.0, self.id, waiter)
+	}
+
+	/// Wait for the peer to withdraw the credential, or for the link to close. It outlives this
+	/// handle.
+	#[cfg(feature = "async")]
+	pub fn withdrawn(&self) -> impl Future<Output = ()> + Send + 'static {
+		let (state, id) = (self.state.0.clone(), self.id);
+		kio::wait(move |waiter| poll_withdrawn(&state, id, waiter))
+	}
+
 	fn decide(&self, verdict: Verdict) {
 		let mut state = self.state.0.lock();
 		if state.auth.decide(self.id, verdict) {
 			state.revision += 1;
 		}
 	}
+}
+
+fn poll_withdrawn(state: &kio::Shared<super::State>, id: u64, waiter: &kio::Waiter) -> Poll<()> {
+	let live = |state: &super::State| state.auth.issued.contains_key(&id) && state.closed.is_none();
+	state
+		.poll(waiter, |state| match live(state) {
+			true => Poll::Pending,
+			false => Poll::Ready(()),
+		})
+		.map(drop)
 }
 
 impl Drop for Issued {

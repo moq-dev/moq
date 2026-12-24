@@ -4,11 +4,13 @@
 //! certificate is reported to whoever decides as a fact.
 
 mod caps;
+mod issue;
 mod metadata;
 mod refresh;
 
 pub use caps::Limits;
 pub(crate) use caps::{Caps, Pacer};
+pub(crate) use issue::{Handle, Requests, code, refusal};
 pub use metadata::Metadata;
 
 use std::collections::VecDeque;
@@ -418,7 +420,7 @@ pub struct Lease {
 	consumer: lease::Consumer,
 	token: Granted,
 	/// The live session a re-check re-authorizes in place, once attached.
-	session: Option<moq_net::auth::Handle>,
+	session: Option<issue::Handle>,
 	/// What the endpoint serves, when less than any grant may allow: `token` stays within it
 	/// through every re-check.
 	serves: Option<moq_net::auth::Grant>,
@@ -514,11 +516,11 @@ impl Lease {
 	/// Take AUTH decisions before the protocol driver chooses its default acceptor.
 	pub(crate) fn preparing(
 		mut self,
-		handle: moq_net::auth::Handle,
-		requests: moq_net::auth::Requests,
+		handle: impl Into<issue::Handle>,
+		requests: impl Into<issue::Requests>,
 		role: Option<moq_net::setup::Role>,
 	) -> Result<Self, moq_net::Error> {
-		let refresh = refresh::Refresh::new(&mut self, handle, requests, role)?;
+		let refresh = refresh::Refresh::new(&mut self, handle.into(), requests.into(), role)?;
 		self.watch = Watch::Refresh(Box::new(refresh));
 		Ok(self)
 	}
@@ -530,19 +532,11 @@ impl Lease {
 		self.serves = Some(serves);
 	}
 
-	/// Re-authorize `session` in place when a re-check changes what the grant allows,
-	/// narrower or wider. Without it a narrower grant ends the lease.
-	pub(crate) fn authorizing(mut self, session: &moq_net::Session) -> Self {
-		self.session = Some(session.auth());
+	/// Re-authorize the session of `handle` in place when a re-check changes what the grant
+	/// allows, narrower or wider. Without it a narrower grant ends the lease.
+	pub(crate) fn authorizing(mut self, handle: issue::Handle) -> Self {
+		self.session = Some(handle);
 		self
-	}
-
-	pub(crate) fn close_session(self, error: &moq_net::Error, bytes: Bytes) {
-		let reason = match error {
-			moq_net::Error::Session(moq_net::SessionError::Cancel) => "closed".to_string(),
-			error => error.to_string(),
-		};
-		self.close(reason, bytes);
 	}
 
 	/// Attach the session's stats context, so a re-checked tier retags it live.
@@ -1386,6 +1380,30 @@ pub fn request_for(auth: &Auth, request: &moq_tokio::server::Request) -> Request
 	out
 }
 
+/// Build an auth request for a link, from the target and credential its SETUP carried. It
+/// declares no role and names no implementation.
+pub(crate) fn request_for_link(
+	auth: &Auth,
+	transport: moq_auth::Transport,
+	target: &str,
+	peer: &kixel_net::link::Peer,
+) -> Request {
+	let (path, query) = match target.split_once('?') {
+		Some((path, query)) => (path, Some(query)),
+		None => (target, None),
+	};
+	let path = match path {
+		"" => "/",
+		path => path,
+	};
+	let mut out = auth.request(transport, path);
+	out.query = query.map(str::to_owned);
+	// The auth server reads its bytes as it does a MoQ session's token.
+	out.token = (peer.credential.as_ref())
+		.map(|credential| moq_auth::Token::new(moq_auth::Token::OUT_OF_BAND, credential.as_bytes().to_vec()));
+	out
+}
+
 /// Build an auth request from the path, credential, role, and implementation carried in SETUP.
 pub(crate) fn request_for_setup(
 	auth: &Auth,
@@ -1407,7 +1425,7 @@ pub(crate) fn request_for_setup(
 }
 
 /// The auth transport for a session's transport.
-fn transport(transport: moq_tokio::Transport) -> moq_auth::Transport {
+pub(crate) fn transport(transport: moq_tokio::Transport) -> moq_auth::Transport {
 	match transport {
 		moq_tokio::Transport::Quic => moq_auth::Transport::Quic,
 		moq_tokio::Transport::WebTransport => moq_auth::Transport::WebTransport,

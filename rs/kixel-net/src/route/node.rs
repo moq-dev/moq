@@ -200,6 +200,25 @@ pub enum Via {
 	},
 }
 
+/// Where a request naming a path goes; see [`Node::poll_route`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Toward {
+	/// The claim it follows.
+	pub identity: Identity,
+	pub leg: Leg,
+}
+
+/// How a request leaves this node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Leg {
+	/// It is for this very node.
+	Here,
+	/// To the end of the session `tag` names, whose own claim it is.
+	End { tag: u64 },
+	/// Through the session `tag` names, on to `node`.
+	Onward { tag: u64, node: NodeName },
+}
+
 /// Whether a session serves a claim it was handed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Confirm {
@@ -535,12 +554,35 @@ impl Node {
 		broadcast: &Broadcast,
 		waiter: &kio::Waiter,
 	) -> Poll<Option<Via>> {
+		self.poll_moved(waiter, |state| state.forward(tag, named, broadcast))
+	}
+
+	/// Where a request for `path` goes that the session `tag` names sent, or this node
+	/// itself: along the claim of the longest prefix covering it, and of those the one that
+	/// ranks best. `node` and `identity` narrow which claims those are.
+	///
+	/// `None` when nothing reaches one, even if a shorter prefix is claimed, or the way leads
+	/// back to the sender. Waits only while this node knows such a claim to be available and
+	/// no way to it yet, as when a route arrives before the claims behind it.
+	pub(crate) fn poll_route(
+		&self,
+		tag: Option<u64>,
+		path: &Path,
+		node: Option<NodeName>,
+		identity: Option<&Identity>,
+		waiter: &kio::Waiter,
+	) -> Poll<Option<Toward>> {
+		self.poll_moved(waiter, |state| state.toward(tag, path, node, identity))
+	}
+
+	/// Ask `read` again whenever what reaches a claim changed, until it answers.
+	fn poll_moved<T>(&self, waiter: &kio::Waiter, read: impl Fn(&State) -> Option<T>) -> Poll<T> {
 		loop {
 			let seen = *self.moved.read();
 			let mut state = self.lock();
 			state.catch_up();
-			if let Some(via) = state.forward(tag, named, broadcast) {
-				return Poll::Ready(via);
+			if let Some(answer) = read(&state) {
+				return Poll::Ready(answer);
 			}
 			drop(state);
 			ready!(self.moved.poll(waiter, |moved| match **moved != seen {
@@ -1282,43 +1324,17 @@ impl State {
 
 	/// Where a request goes ([`Node::poll_forward`]), or `None` to wait.
 	fn forward(&self, tag: u64, named: Option<NodeName>, broadcast: &Broadcast) -> Option<Option<Via>> {
-		// A routing session has a single key. Independent watches have
-		// no named routes and must never forward back over any sibling.
-		let keys = self.tags.get(&tag);
-		let from = keys.and_then(BTreeSet::first).copied();
-		let Some(origin) = named.or_else(|| self.router.pick_for(broadcast, from)) else {
+		let Some(way) = self.way(self.tags.get(&tag), named, broadcast)? else {
 			return Some(None);
 		};
-		let Some(next) = self.router.step(origin, broadcast, from) else {
-			// Shown available with no way yet: hold the request rather than answer it
-			// unroutable, which nothing this node shows would ever make its sender retry.
-			return match self.router.awaits(origin, broadcast, from) {
-				true => None,
-				false => Some(None),
-			};
-		};
-		let (Next::Via(session) | Next::Local(session)) = next;
-		let (path, identity) = broadcast;
-		// A claim of the broadcast's Identity, filed at a path covering it.
-		let claim = |above: Path| (above, identity.clone());
-		// A session not filed here yet is told nothing, so any claim may serve it.
-		let admits = |claim: &Broadcast| from.is_none_or(|from| self.router.admits(from, origin, claim));
-		if OWN.contains(&session) {
-			let admitted = (ancestors(path).rev()).any(|above| admits(&claim(above)));
-			return Some(admitted.then_some(Via::Here));
+		if OWN.contains(&way.session) {
+			return Some(Some(Via::Here));
 		}
-		if keys.is_some_and(|keys| keys.contains(&session)) {
-			return Some(None);
-		}
+		let Way {
+			origin, session, claim, ..
+		} = way;
 		// The lane of the filing the router followed, not a deeper one of the same claimant
 		// that may be unavailable.
-		let Some(filing) = self.router.filed(origin, broadcast, from) else {
-			return Some(None);
-		};
-		let claim = claim(filing);
-		if !admits(&claim) {
-			return Some(None);
-		}
 		match self.lanes.get(&claim).and_then(|slots| slots.get(&(origin, session))) {
 			Some(slot) => match slot.confirm {
 				Confirm::Serving if slot.served.available => Some(Some(Via::Route { node: origin })),
@@ -1333,6 +1349,106 @@ impl State {
 			None => Some(None),
 		}
 	}
+
+	/// Where a request for a path goes ([`Node::poll_route`]), or `None` to wait.
+	fn toward(
+		&self,
+		tag: Option<u64>,
+		path: &Path,
+		named: Option<NodeName>,
+		identity: Option<&Identity>,
+	) -> Option<Option<Toward>> {
+		let keys = tag.and_then(|tag| self.tags.get(&tag));
+		let asker = keys.and_then(BTreeSet::first).copied();
+		let ways: Vec<(Identity, Option<NodeName>)> = match identity {
+			Some(identity) => vec![(identity.clone(), named)],
+			None => (self.router.covering(path, named, asker).into_iter())
+				.map(|(identity, origin)| (identity, Some(origin)))
+				.collect(),
+		};
+		let mut waits = false;
+		let mut best = None;
+		for (identity, origin) in ways {
+			let broadcast = (path.clone(), identity);
+			let Some(way) = self.way(keys, origin, &broadcast) else {
+				waits = true;
+				continue;
+			};
+			let Some((way, order)) = way.and_then(|way| {
+				let order = self.router.order_of(way.origin, &way.claim)?;
+				Some((way, order))
+			}) else {
+				continue;
+			};
+			// Equals go to the lower Identity, so one path keeps its end.
+			if best.as_ref().is_none_or(|(best, _)| order < *best) {
+				best = Some((order, way));
+			}
+		}
+		let Some((_, way)) = best else {
+			return (!waits).then_some(None);
+		};
+		let leg = match (OWN.contains(&way.session), self.router.tag(way.session)) {
+			(true, _) => Leg::Here,
+			(false, Some(tag)) if way.onward => Leg::Onward { tag, node: way.origin },
+			(false, Some(tag)) => Leg::End { tag },
+			// Every session but the origin's own has one.
+			(false, None) => return Some(None),
+		};
+		let (_, identity) = way.claim;
+		Some(Some(Toward { identity, leg }))
+	}
+
+	/// The way a request for `broadcast` from one of `keys` takes, or `None` to wait.
+	fn way(&self, keys: Option<&BTreeSet<Key>>, named: Option<NodeName>, broadcast: &Broadcast) -> Option<Option<Way>> {
+		// A routing session has a single key. Independent watches have
+		// no named routes and must never forward back over any sibling.
+		let from = keys.and_then(BTreeSet::first).copied();
+		let Some(origin) = named.or_else(|| self.router.pick_for(broadcast, from)) else {
+			return Some(None);
+		};
+		let Some(next) = self.router.step(origin, broadcast, from) else {
+			// Shown available with no way yet: hold the request rather than answer it
+			// unroutable, which nothing this node shows would ever make its sender retry.
+			return match self.router.awaits(origin, broadcast, from) {
+				true => None,
+				false => Some(None),
+			};
+		};
+		let (Next::Via(session) | Next::Local(session)) = next;
+		if keys.is_some_and(|keys| keys.contains(&session)) {
+			return Some(None);
+		}
+		let Some(filing) = self.router.filed(origin, broadcast, from) else {
+			return Some(None);
+		};
+		let (path, identity) = broadcast;
+		// A claim of the broadcast's Identity, filed at a path covering it.
+		let claim = |above: Path| (above, identity.clone());
+		// A session not filed here yet is told nothing, so any claim may serve it.
+		let admits = |claim: &Broadcast| from.is_none_or(|from| self.router.admits(from, origin, claim));
+		let admitted = match OWN.contains(&session) {
+			true => (ancestors(path).rev()).any(|above| admits(&claim(above))),
+			false => admits(&claim(filing.clone())),
+		};
+		Some(admitted.then(|| Way {
+			origin,
+			session,
+			onward: matches!(next, Next::Via(_)),
+			claim: claim(filing),
+		}))
+	}
+}
+
+/// The way a request leaves by.
+struct Way {
+	/// The node whose claim it follows.
+	origin: NodeName,
+	session: Key,
+	/// The session leads on to `origin`, rather than to whom this node took the claim from.
+	onward: bool,
+	/// The claim, where it is filed.
+	claim: Broadcast,
 }
 
 impl Slot {

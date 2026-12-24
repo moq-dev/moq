@@ -12,7 +12,7 @@ use crate::{
 
 /// How a stream ended before this side was done with it.
 #[derive(Debug)]
-pub(super) enum Ended {
+pub(crate) enum Ended {
 	/// The peer reset or stopped it.
 	Reset(ResetCode),
 	/// The transport gave it up, with its session or for want of room. The link fails with it,
@@ -30,7 +30,7 @@ impl Ended {
 }
 
 /// What a read of a stream found.
-pub(super) enum Recv<T> {
+pub(crate) enum Recv<T> {
 	Message(T),
 	/// The peer finished the stream, between messages.
 	Finished,
@@ -52,7 +52,7 @@ impl<T> Recv<T> {
 }
 
 /// A receive stream read one value at a time.
-pub(super) struct Reader<R> {
+pub(crate) struct Reader<R> {
 	stream: R,
 	/// What the next value takes, as far as its first bytes say.
 	want: usize,
@@ -163,7 +163,7 @@ impl<R: poll::RecvStream> Reader<R> {
 }
 
 /// A send stream written one message at a time.
-pub(super) struct Writer<W> {
+pub(crate) struct Writer<W> {
 	stream: W,
 	buf: BytesMut,
 	/// Bytes the transport took, which tell a slow peer from a stuck one.

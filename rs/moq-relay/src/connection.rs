@@ -1,3 +1,7 @@
+mod session;
+
+pub(crate) use session::{Link, Session, crossed};
+
 use crate::{auth, cluster, incoming::Incoming, refusals::RefusalKind};
 
 use std::{pin::Pin, sync::Arc};
@@ -33,18 +37,16 @@ impl From<auth::Error> for Rejection {
 /// publish/subscribe origins, and serve the session until it closes.
 pub struct Connection(Request);
 
-/// The requests a [`Connection`] serves: a moq-tokio one, or an in-memory accepted
-/// session with `test-support`. An io_uring worker's runs through [`Serving`] itself,
+/// The requests a [`Connection`] serves: a moq-tokio one of either protocol, or an in-memory
+/// accepted session with `test-support`. An io_uring worker's runs through [`Serving`] itself,
 /// since its future is not `Send`.
-#[cfg_attr(
-	feature = "test-support",
-	expect(
-		clippy::large_enum_variant,
-		reason = "the in-memory variant exists only in tests, and each session holds one Connection"
-	)
+#[expect(
+	clippy::large_enum_variant,
+	reason = "each session has one, taken apart before its task is built"
 )]
 enum Request {
 	Tokio(Serving<moq_tokio::server::Request>),
+	Link(Serving<crate::incoming::Linking>),
 	#[cfg(feature = "test-support")]
 	Accepted(Serving<crate::incoming::Accepted>),
 }
@@ -54,6 +56,15 @@ impl Connection {
 	/// its grant through `auth`.
 	pub fn new(request: moq_tokio::server::Request, cluster: cluster::Cluster, auth: auth::Auth) -> Self {
 		Self(Request::Tokio(Serving::new(request, cluster, auth)))
+	}
+
+	/// Wrap whatever a listener accepted, as [`new`](Self::new) does a MoQ request.
+	pub(crate) fn peer(peer: moq_tokio::server::Peer, cluster: cluster::Cluster, auth: auth::Auth) -> Self {
+		Self(match peer {
+			moq_tokio::server::Peer::Moq(request) => Request::Tokio(Serving::new(request, cluster, auth)),
+			moq_tokio::server::Peer::Link(request) => Request::Link(Serving::new(request.into(), cluster, auth)),
+			_ => unreachable!("a listener takes only the protocols it was configured for"),
+		})
 	}
 
 	/// Wrap an in-memory accepted session, as [`new`](Self::new) does a moq-tokio request.
@@ -85,33 +96,38 @@ impl Connection {
 		// Picked before the task is built, so the task never holds the admission request:
 		// [`Serving::begin`] boxes it into the startup future, freed once the session starts.
 		let Self(request) = self;
-		match request {
-			#[cfg(not(feature = "test-support"))]
-			Request::Tokio(serving) => run_tokio(serving),
+		let (lifecycle, shared, start): (_, _, Startup) = match request {
+			Request::Tokio(serving) => {
+				let (lifecycle, shared, start) = serving.begin();
+				(lifecycle, shared, start)
+			}
+			Request::Link(serving) => {
+				let (lifecycle, shared, start) = serving.begin();
+				(lifecycle, shared, start)
+			}
 			#[cfg(feature = "test-support")]
-			Request::Tokio(serving) => futures::future::Either::Left(run_tokio(serving)),
-			#[cfg(feature = "test-support")]
-			Request::Accepted(serving) => futures::future::Either::Right(serving.run()),
-		}
+			Request::Accepted(serving) => {
+				let (lifecycle, shared, start) = serving.begin();
+				(lifecycle, shared, start)
+			}
+		};
+		lifecycle.start_then_serve(shared, start)
 	}
 
 	fn map(self, lifecycle: impl FnOnce(Lifecycle) -> Lifecycle) -> Self {
 		let Self(request) = self;
 		Self(match request {
 			Request::Tokio(serving) => Request::Tokio(serving.map(lifecycle)),
+			Request::Link(serving) => Request::Link(serving.map(lifecycle)),
 			#[cfg(feature = "test-support")]
 			Request::Accepted(serving) => Request::Accepted(serving.map(lifecycle)),
 		})
 	}
 }
 
-/// [`Serving::run`], with the startup erased to `dyn Send`: proving the whole connection
-/// task `Send` in one piece exceeds rustc's recursion limit.
-fn run_tokio(serving: Serving<moq_tokio::server::Request>) -> impl std::future::Future<Output = ()> + Send {
-	let (lifecycle, shared, start) = serving.begin();
-	let start: Pin<Box<dyn std::future::Future<Output = anyhow::Result<Supervision>> + Send>> = start;
-	lifecycle.start_then_serve(shared, start)
-}
+/// Starts a session. Erased to `dyn Send`: proving the whole connection task `Send` in one piece
+/// exceeds rustc's recursion limit.
+type Startup = Pin<Box<dyn std::future::Future<Output = anyhow::Result<Supervision>> + Send>>;
 
 /// A [`Connection`] over any [`Incoming`] request, including an io_uring worker's.
 pub(crate) struct Serving<R: Incoming> {
@@ -147,7 +163,7 @@ impl<R: Incoming> Serving<R> {
 		self
 	}
 
-	/// See [`Connection::run`]; the tokio path takes [`run_tokio`] instead.
+	/// See [`Connection::run`], for a request whose startup is not `Send`, or the simulator's.
 	#[cfg(any(uring, feature = "test-support"))]
 	pub(crate) fn run(self) -> impl std::future::Future<Output = ()> {
 		let (lifecycle, shared, start) = self.begin();
@@ -193,7 +209,7 @@ impl<R: Incoming> Serving<R> {
 			let pacer = request.pacer();
 			let admission = admission.clone();
 			let lifecycle = lifecycle.clone();
-			async move { lifecycle.admit(&admission, pacer).await }
+			async move { lifecycle.admit(&admission, pacer, R::CARRIES).await }
 		};
 		// Abandoned at the drain deadline, so the deadline bounds this task and its
 		// socket like it bounds a session, and at the handshake deadline, so a peer
@@ -229,34 +245,7 @@ pub(crate) async fn answer<R: Incoming>(
 	shutdown: &crate::shutdown::Observer,
 ) -> anyhow::Result<Supervision> {
 	let transport = lifecycle.map(|_| request.transport());
-	let cluster::Scoped {
-		lease,
-		publisher,
-		subscriber,
-		stats,
-		limits,
-		..
-	} = admitted;
-
-	// A relay publishes what its client reads and subscribes to what it publishes.
-	// Clear unadmitted directions even if the server configured default origins.
-	let request = request.with_stats(stats).with_limits(limits);
-	let request = match subscriber {
-		Some(subscriber) => request.with_publisher(subscriber),
-		None => request.without_publisher(),
-	};
-	let mut request = match publisher {
-		Some(publisher) => request.with_subscriber(publisher),
-		None => request.without_subscriber(),
-	};
-	// A grant that no longer holds is refused, so the session records why it ended.
-	let lease = match lease.preparing(request.auth(), request.requests(), request.role()) {
-		Ok(lease) => lease,
-		Err(err) => {
-			request.reject(moq_net::SessionError::from(&err)).await;
-			return Err(err.into());
-		}
-	};
+	let (request, lease) = request.prepare(admitted).await?;
 	// Open the QUIC window under the grant's caps. Embedders own their transport.
 	let request = match lifecycle {
 		Some(owner) => request.with_quic_limits(owner.cluster.quic_limits(&lease))?,
@@ -271,24 +260,24 @@ pub(crate) async fn answer<R: Incoming>(
 		tokio::select! {
 			biased;
 			_ = owner.on(shared.as_ref(), async move { shutdown.expired().await }) => None,
-			reply = request.ok() => Some(reply),
+			reply = request.ok(lease) => Some(reply),
 		}
 	} else {
-		shutdown.until_deadline(request.ok()).await
+		shutdown.until_deadline(request.ok(lease)).await
 	};
 	let Some(reply) = reply else {
 		anyhow::bail!("the SETUP reply was still pending at the drain deadline");
 	};
-	let (session, driver) = reply?;
+	let (session, lease, driver) = reply?;
 	if let Some(transport) = transport {
 		tracing::info!(version = %session.version(), %transport, "negotiated");
 	}
 	// Joined rather than awaited in turn, for a driver that runs only when polled. A
 	// spawned driver's panic still surfaces here, so it cannot look like cancellation.
 	// Mapped, not awaited in an async block, which would hold a second copy of the
-	// session's state beside the one `supervise` holds.
+	// session's state beside the one `hold` holds.
 	Ok(
-		futures::future::join(supervise(session, lease, serving, registration), R::drive(driver))
+		futures::future::join(hold(session, lease, serving, registration), R::drive(driver))
 			.map(|(result, driven)| {
 				driven?;
 				result
@@ -443,6 +432,7 @@ impl Lifecycle {
 		&self,
 		request: &moq_auth::Request,
 		pacer: Option<auth::Pacer>,
+		carries: cluster::Carries,
 	) -> Result<(cluster::Scoped, Option<crate::session::Registration>), Rejection> {
 		// Peer-controlled fields are recorded escaped rather than displayed raw.
 		self.span
@@ -452,7 +442,7 @@ impl Lifecycle {
 			self.span
 				.record("implementation", tracing::field::debug(implementation));
 		}
-		let admitted = self.shutdown.admit(self.authorize(request, pacer)).await;
+		let admitted = self.shutdown.admit(self.authorize(request, pacer, carries)).await;
 		// Cluster admission records its own refusals; LAN and drain refusals are recorded here.
 		if let Err(err) = &admitted
 			&& let Some(refusal) = err.refusal
@@ -466,6 +456,7 @@ impl Lifecycle {
 		&self,
 		request: &moq_auth::Request,
 		pacer: Option<auth::Pacer>,
+		carries: cluster::Carries,
 	) -> Result<(cluster::Scoped, Option<crate::session::Registration>), Rejection> {
 		if cluster::Cluster::is_lan_path(&request.path) {
 			let Some(presented) = cluster::Cluster::lan_credential(&request.path) else {
@@ -479,7 +470,7 @@ impl Lifecycle {
 				Some(true) => {
 					tracing::info!("accepted LAN peer");
 					let lease = self.auth.admit_fixed("/", self.cluster.lan_peer_grant());
-					return Ok((self.cluster.scope_lan(lease, request)?, None));
+					return Ok((self.cluster.scope_lan(lease, request, carries)?, None));
 				}
 				Some(false) => {
 					return Err(Rejection {
@@ -505,7 +496,7 @@ impl Lifecycle {
 		let registration = sessions.map(|sessions| sessions.admitting(request.clone()));
 		let admitted = self
 			.cluster
-			.admit_session(&self.auth, request.clone(), pacer)
+			.admit_session(&self.auth, request.clone(), pacer, carries)
 			.await
 			.map_err(|err| {
 				// Cluster admission owns this refusal; only local/drain refusals remain here.
@@ -548,17 +539,29 @@ impl Lifecycle {
 pub fn supervise(
 	session: moq_net::Session,
 	lease: auth::Lease,
+	serving: crate::shutdown::Serving,
+	registration: Option<crate::session::Registration>,
+) -> impl std::future::Future<Output = anyhow::Result<()>> {
+	hold(session.into(), lease, serving, registration)
+}
+
+/// [`supervise`], for a session of either protocol.
+fn hold(
+	session: Session,
+	lease: auth::Lease,
 	mut serving: crate::shutdown::Serving,
 	registration: Option<crate::session::Registration>,
 ) -> impl std::future::Future<Output = anyhow::Result<()>> {
-	let session = std::sync::Arc::new(session);
 	if let Some(registration) = &registration {
-		registration.established(&session, &lease);
+		match &session {
+			Session::Moq(session) => registration.established(session, &lease),
+			Session::Link(link) => registration.linked(link.wire.clone()),
+		}
 	}
 	if lease.granted().link.is_some() {
 		serving.accepted_link();
 	}
-	let mut lease = lease.authorizing(&session);
+	let mut lease = lease.authorizing(session.handle());
 	let stats = lease.stats.clone();
 	let mut shutdown = serving.shutdown.clone();
 	// An async block, not an async fn: an async fn stores each argument twice, as a capture and
@@ -575,10 +578,10 @@ pub fn supervise(
 				// A close withdraws every in-band credential in the same step, so the lease
 				// can end with it; the close is the cause, not a revocation.
 				biased;
-				err = session.closed() => {
+				closed = session.closed() => {
 					let reported = lease.reported();
-					lease.close_session(&err, session_bytes(&session));
-					break (Err(err.into()), reported);
+					lease.close(closed.reason(), session.bytes());
+					break (Err(closed.into()), reported);
 				}
 				ended = lease.outcome() => {
 					let why = match ended {
@@ -597,7 +600,7 @@ pub fn supervise(
 						}
 					};
 					let reported = lease.reported();
-					lease.conclude(why, session_bytes(&session));
+					lease.conclude(why, session.bytes());
 					break (Ok(()), reported);
 				}
 				_ = shutdown.started() => {
@@ -608,7 +611,7 @@ pub fn supervise(
 					let drain = serving.drain(&session);
 					let why = Box::pin(draining(&session, &mut lease, &registration, drain, moq_auth::lease::Reason::Shutdown)).await;
 					let reported = lease.reported();
-					lease.conclude(why, session_bytes(&session));
+					lease.conclude(why, session.bytes());
 					break (Ok(()), reported);
 				}
 				() = nudged(&registration) => lease.revalidate(),
@@ -633,7 +636,7 @@ pub fn supervise(
 /// session closes it before the deadline. Returns the verdict the session ended with,
 /// `drained` when the drain ran its course.
 async fn draining(
-	session: &moq_net::Session,
+	session: &Session,
 	lease: &mut auth::Lease,
 	registration: &Option<crate::session::Registration>,
 	drain: impl std::future::Future<Output = ()>,
@@ -667,16 +670,6 @@ async fn nudged(registration: &Option<crate::session::Registration>) {
 	match registration {
 		Some(registration) => registration.nudged().await,
 		None => std::future::pending().await,
-	}
-}
-
-/// The transport's own totals, read once at the end so the `end` event carries
-/// what the session moved without the payload path paying for a second meter.
-pub(crate) fn session_bytes(session: &moq_net::Session) -> moq_auth::Bytes {
-	let stats = session.stats();
-	moq_auth::Bytes {
-		sent: stats.bytes_sent.unwrap_or_default(),
-		received: stats.bytes_received.unwrap_or_default(),
 	}
 }
 

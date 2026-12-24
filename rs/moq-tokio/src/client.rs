@@ -484,6 +484,69 @@ impl Client {
 		Connecting::new(self.clone(), addrs.into())
 	}
 
+	/// Reach a peer for a [`link`](crate::link), which starts once the caller says who it is.
+	///
+	/// Tries `addrs` in order, each within the connect timeout, and keeps the first that answers.
+	/// One dial: nothing redials a link that closes, or takes it elsewhere when the peer leaves.
+	/// The tokens, origins, and statistics of [`Self::connect`] are MoQ's and have no part in it.
+	pub async fn link(
+		&self,
+		addrs: impl Into<Addrs>,
+		config: crate::link::Config,
+	) -> crate::Result<crate::link::Dialed> {
+		let addrs = addrs.into();
+		let offer = Offer {
+			alpns: crate::link::ALPNS,
+			link: true,
+			// QUIC and QMux are set up with the same.
+			initial_window: config.window(self.qmux.limits.receive_window),
+		};
+		crate::runtime::scope(async move {
+			let mut failed = None;
+			for addr in addrs.as_slice() {
+				match self.reach_link(offer, addr).await {
+					Ok(dialed) => return Ok(dialed),
+					Err(err) => {
+						tracing::debug!(%err, peer = %crate::connect::Endpoint(addr.url()), "failed to reach a peer for a link");
+						failed = Some(err);
+					}
+				}
+			}
+			Err(failed.unwrap_or(Error::ConnectFailed))
+		})
+		.await
+	}
+
+	/// Reach one address for a link within the connect timeout.
+	async fn reach_link(&self, offer: Offer<'_>, addr: &crate::connect::Addr) -> crate::Result<crate::link::Dialed> {
+		self.dialable(addr.url())?;
+		let record = Record::default();
+		// Boxed for the same reason as `dial`'s.
+		let reach = Box::pin(self.reach(offer, addr.clone(), &record));
+		let (transport, reached) = match self.policy.timeout {
+			None => reach.await?,
+			Some(timeout) => match kio::clock::timeout(timeout, reach).await {
+				Ok(reached) => reached?,
+				Err(_) => {
+					return Err(match record.take() {
+						failures if failures.is_empty() => Error::ConnectTimeout(timeout),
+						failures => Error::ConnectTimeoutFailures { timeout, failures },
+					});
+				}
+			},
+		};
+		let url = addr.url().clone();
+		tracing::info!(peer = %crate::connect::Endpoint(&url), %transport, "reached a peer for a link");
+		Ok(crate::link::Dialed {
+			session: reached.session.into(),
+			authority: crate::link::authority(&url, transport, self.tls_host_name.as_deref()),
+			identity: self.identity(reached.chain.clone()),
+			chain: reached.chain,
+			transport,
+			url,
+		})
+	}
+
 	/// Whether this client can ever dial `url`, decided from its scheme and the transports
 	/// and certificate it was built with, not from a failed dial.
 	///
@@ -623,7 +686,8 @@ impl Client {
 		}
 		// A probe that fails is retried quietly, so nothing reports what it tried.
 		let arm = crate::failover::Arm::default();
-		let reached = self.quic()?.connect(&self.tls, addr, &self.versions, arm).await?;
+		let alpns = self.versions.alpns();
+		let reached = self.quic()?.connect(&self.tls, addr, &alpns, None, arm).await?;
 		let identity = self.identity(reached.chain);
 		Ok(Box::pin(async move {
 			Ok(
@@ -641,144 +705,115 @@ impl Client {
 		addr: crate::connect::Addr,
 		record: &Record,
 	) -> crate::Result<Dialed> {
+		let alpns = self.versions.alpns();
+		let reached = self.reach(Offer::moq(&alpns), addr, record).await?;
+		self.handshake(moq, reached).await
+	}
+
+	/// Run `moq` over what [`Self::reach`] brought up.
+	async fn handshake(
+		&self,
+		moq: &moq_net::Client,
+		(transport, reached): (crate::Transport, Reached<Carrier>),
+	) -> crate::Result<Dialed> {
+		let identity = self.identity(reached.chain);
+		// Over the transport itself, not the enum, which would branch on every poll.
+		let session = match reached.session {
+			Carrier::Quic(session) => connect_session(moq, session).await?,
+			Carrier::Qmux(session) => connect_session(moq, session).await?,
+		};
+		Ok(Dialed::new(session, transport, identity).with_watch(reached.watch))
+	}
+
+	/// Bring up a transport to `addr`, over whichever its scheme names. `https://` races QUIC
+	/// against the WebSocket fallback, and the loser is cancelled as soon as the winner is up.
+	async fn reach(
+		&self,
+		offer: Offer<'_>,
+		addr: crate::connect::Addr,
+		record: &Record,
+	) -> crate::Result<(crate::Transport, Reached<Carrier>)> {
+		let Offer {
+			alpns, initial_window, ..
+		} = offer;
 		let url = addr.url().clone();
+		let mut qmux = self.qmux.clone();
+		qmux.limits.initial_bidi_window = initial_window;
 
 		// Plain TCP (qmux, no TLS). Explicit opt-in scheme; never raced against
 		// QUIC, which can't speak it. Use only on a trusted network.
 		if url.scheme() == "tcp" {
-			let session = crate::tcp::connect(
-				url,
-				&self.versions.alpns(),
-				&self.qmux,
-				self.pace,
-				&record.arm(crate::Transport::Tcp),
-			)
-			.await?;
-			let session = connect_session(moq, session).await?;
-			return Ok(Dialed::new(session, crate::Transport::Tcp, None));
+			let arm = record.arm(crate::Transport::Tcp);
+			let session = crate::tcp::connect(url, alpns, &qmux, self.pace, &arm).await?;
+			return Ok((crate::Transport::Tcp, offer.taken(session.into())?.map(Carrier::Qmux)));
 		}
 
 		// Qmux over TLS over TCP, for links that need neither QUIC nor a WebSocket.
 		if url.scheme() == "tls" {
 			let session = crate::tcp::connect_tls(
 				url,
-				&self.versions.alpns(),
+				alpns,
 				&self.tls,
 				self.tls_host_name.as_deref(),
-				&self.qmux,
+				&qmux,
 				self.pace,
 				&record.arm(crate::Transport::Tls),
 			)
 			.await?;
-			let reached = Reached::from(session);
-			let identity = self.identity(reached.chain);
-			let session = connect_session(moq, reached.session).await?;
-			return Ok(Dialed::new(session, crate::Transport::Tls, identity));
+			return Ok((crate::Transport::Tls, offer.taken(session.into())?.map(Carrier::Qmux)));
 		}
 
 		// Unix domain socket (qmux, no TLS). Same-host only; the server can
 		// authenticate us by uid/gid via SO_PEERCRED.
 		#[cfg(unix)]
 		if url.scheme() == "unix" {
-			let session = crate::unix::connect(url, &self.versions.alpns(), &self.qmux).await?;
-			let session = connect_session(moq, session).await?;
-			return Ok(Dialed::new(session, crate::Transport::Unix, None));
+			let session = crate::unix::connect(url, alpns, &qmux).await?;
+			return Ok((crate::Transport::Unix, offer.taken(session.into())?.map(Carrier::Qmux)));
 		}
+
+		let dial = self.websocket_dial(alpns, &qmux);
 
 		// A WebSocket URL names its transport. No QUIC backend can dial it, so there is
 		// nothing to race and the fallback's answer is the connect's verdict. Without a QUIC
 		// endpoint the same holds for an HTTP URL, which skips QUIC's head start.
 		if matches!(url.scheme(), "ws" | "wss") || (self.quic.is_none() && matches!(url.scheme(), "http" | "https")) {
-			return self.connect_websocket(moq, addr, record).await;
+			let arm = record.arm(crate::Transport::WebSocket);
+			let reached = dial.connect(addr, &arm).await?;
+			return Ok((crate::Transport::WebSocket, offer.taken(reached)?.map(Carrier::Qmux)));
 		}
 
 		// QUIC first, so its failures lead the report.
-		let quic_arm = record.arm(quic_transport(&url));
+		let transport = quic_transport(&url);
+		let quic_arm = record.arm(transport);
 		let quic_addr = addr.clone();
-		let quic_handle = async {
+		let quic = async {
 			self.quic()?
-				.connect(&self.tls, quic_addr, &self.versions, quic_arm.clone())
+				.connect(&self.tls, quic_addr, alpns, initial_window, quic_arm.clone())
 				.await
 				.map_err(Error::from)
 		};
 
 		// A simulated host has no TCP for the fallback to race.
-		if !self.quic.as_ref().is_some_and(crate::quic::Client::is_simulated) {
-			let arms = Arms {
-				quic: quic_arm.clone(),
-				websocket: record.arm(crate::Transport::WebSocket),
-			};
-			return self.race_moq_connect(moq, addr, &arms, quic_handle).await;
+		if self.quic.as_ref().is_some_and(crate::quic::Client::is_simulated) {
+			return Ok((transport, offer.taken(quic.await?)?.map(Carrier::Quic)));
 		}
 
-		let reached = quic_handle.await?;
-		let identity = self.identity(reached.chain);
-		let session = connect_session(moq, reached.session).await?;
-		Ok(Dialed::new(session, quic_transport(&url), identity).with_watch(reached.watch))
+		let arms = Arms {
+			quic: quic_arm.clone(),
+			websocket: record.arm(crate::Transport::WebSocket),
+		};
+		race(dial, addr, offer, &arms, quic).await
 	}
 
-	/// Connect over WebSocket alone.
-	async fn connect_websocket(
-		&self,
-		moq: &moq_net::Client,
-		addr: crate::connect::Addr,
-		record: &Record,
-	) -> crate::Result<Dialed> {
-		let arm = record.arm(crate::Transport::WebSocket);
-		let reached = self.websocket_dial(&self.versions.alpns()).connect(addr, &arm).await?;
-		let identity = self.identity(reached.chain);
-		let session = connect_session(moq, reached.session).await?;
-		Ok(Dialed::new(session, crate::Transport::WebSocket, identity))
-	}
-
-	fn websocket_dial<'a>(&'a self, alpns: &'a [&'a str]) -> crate::websocket::Dial<'a> {
+	fn websocket_dial<'a>(&'a self, alpns: &'a [&'a str], session: &'a qmux::Config) -> crate::websocket::Dial<'a> {
 		crate::websocket::Dial {
 			config: &self.websocket,
 			tls: &self.tls,
 			host_name: self.tls_host_name.as_deref(),
 			alpns,
-			session: &self.qmux,
+			session,
 			pace: self.pace,
 		}
-	}
-
-	/// Race the QUIC dial against the WebSocket fallback, handshaking whichever wins.
-	/// The loser is cancelled as soon as the winner's transport is up.
-	async fn race_moq_connect<Q, S>(
-		&self,
-		moq: &moq_net::Client,
-		addr: crate::connect::Addr,
-		arms: &Arms,
-		quic: Q,
-	) -> crate::Result<Dialed>
-	where
-		Q: Future<Output = crate::Result<Reached<S>>>,
-		S: moq_net::transport::poll::Boxable,
-	{
-		let url = addr.url().clone();
-		let transport = quic_transport(&url);
-		let alpns = self.versions.alpns();
-		let dial = self.websocket_dial(&alpns);
-		let websocket = async {
-			let res = dial.fallback(addr, &arms.websocket).await;
-			res.map(|res| res.map_err(Error::from))
-		};
-
-		let (session, transport, chain, watch) = match race_transport_connect(&url, arms, quic, websocket).await? {
-			TransportRace::Quic(quic) => (
-				connect_session(moq, quic.session).await?,
-				transport,
-				quic.chain,
-				quic.watch,
-			),
-			TransportRace::WebSocket(websocket) => (
-				connect_session(moq, websocket.session).await?,
-				crate::Transport::WebSocket,
-				websocket.chain,
-				None,
-			),
-		};
-		Ok(Dialed::new(session, transport, self.identity(chain)).with_watch(watch))
 	}
 
 	/// The server a TLS dial reached, from the `chain` its handshake verified.
@@ -867,6 +902,84 @@ impl Dialed {
 	}
 }
 
+/// Race the QUIC dial against the WebSocket fallback, cancelling the loser as soon as the winner
+/// is up. One that brings up a peer that does not take `offer` loses.
+async fn race(
+	dial: crate::websocket::Dial<'_>,
+	addr: crate::connect::Addr,
+	offer: Offer<'_>,
+	arms: &Arms,
+	quic: impl Future<Output = crate::Result<Reached<crate::quic::web::Session>>>,
+) -> crate::Result<(crate::Transport, Reached<Carrier>)> {
+	let url = addr.url().clone();
+	let answered = std::sync::atomic::AtomicBool::new(false);
+	let quic = async {
+		let reached = quic.await?;
+		answered.store(true, std::sync::atomic::Ordering::Relaxed);
+		offer.taken(reached)
+	};
+	let websocket = async {
+		let res = dial.fallback(addr, &arms.websocket).await;
+		res.map(|res| offer.taken(res?))
+	};
+	let won = race_transport_connect(&url, arms, quic, websocket).await;
+	if answered.into_inner() {
+		// QUIC gets through, so the next dial gives it its head start whatever this one asked for.
+		crate::websocket::forget(&url);
+	}
+	Ok(match won? {
+		TransportRace::Quic(quic) => (quic_transport(&url), quic.map(Carrier::Quic)),
+		TransportRace::WebSocket(websocket) => (crate::Transport::WebSocket, websocket.map(Carrier::Qmux)),
+	})
+}
+
+/// What a dial offers the peer.
+#[derive(Clone, Copy)]
+struct Offer<'a> {
+	/// The application protocols, most preferred first.
+	alpns: &'a [&'a str],
+	/// They are a [`link`](crate::link)'s, which a peer has to pick one of. A MoQ session may
+	/// settle its version in its SETUP instead.
+	link: bool,
+	/// What each bidirectional stream may receive before anything reads it.
+	initial_window: Option<std::num::NonZeroU64>,
+}
+
+impl<'a> Offer<'a> {
+	fn moq(alpns: &'a [&'a str]) -> Self {
+		Self {
+			alpns,
+			link: false,
+			initial_window: None,
+		}
+	}
+
+	/// `reached`, unless the peer connected without a protocol it had to pick, as a WebTransport
+	/// or QMux server that knows none of them does.
+	fn taken<S: moq_net::transport::poll::Session>(&self, reached: Reached<S>) -> crate::Result<Reached<S>> {
+		let picked = reached.session.protocol();
+		match self.link && !picked.is_some_and(|picked| self.alpns.contains(&picked)) {
+			true => Err(Error::NoLinks),
+			false => Ok(reached),
+		}
+	}
+}
+
+/// The two sessions a dial can bring up.
+enum Carrier {
+	Quic(crate::quic::web::Session),
+	Qmux(qmux::Session),
+}
+
+impl From<Carrier> for crate::link::Session {
+	fn from(carrier: Carrier) -> Self {
+		match carrier {
+			Carrier::Quic(session) => session.into(),
+			Carrier::Qmux(session) => session.into(),
+		}
+	}
+}
+
 /// A transport a dial brought up, and the server certificate chain its TLS handshake
 /// verified against the configured trust.
 pub(crate) struct Reached<S> {
@@ -875,6 +988,16 @@ pub(crate) struct Reached<S> {
 	/// `None` off TLS, or when something other than the configured trust, such as an
 	/// `http://` fingerprint fetched over plaintext, verified the chain.
 	pub chain: Option<Vec<CertificateDer<'static>>>,
+}
+
+impl<S> Reached<S> {
+	fn map<T>(self, session: impl FnOnce(S) -> T) -> Reached<T> {
+		Reached {
+			session: session(self.session),
+			watch: self.watch,
+			chain: self.chain,
+		}
+	}
 }
 
 impl From<qmux::Session> for Reached<qmux::Session> {
@@ -995,6 +1118,8 @@ async fn connect_session<S: moq_net::transport::poll::Boxable>(
 	Ok(session)
 }
 
+#[cfg(test)]
+mod links;
 #[cfg(test)]
 mod timeout;
 
@@ -1571,15 +1696,17 @@ tls.insecure = true
 		// Hold QUIC until the fallback has been refused, so the 403 is always exercised.
 		let quic = Box::pin(async move {
 			forbid.await.unwrap().expect("fallback listener failed");
-			quic.connect(&tls, quic_addr, &versions, Default::default())
+			quic.connect(&tls, quic_addr, &versions.alpns(), None, Default::default())
 				.await
 				.map_err(Error::from)
 		});
 
-		let dialed = kio::clock::timeout(
-			std::time::Duration::from_secs(10),
-			client.race_moq_connect(&client.moq, ws_addr, &Arms::default(), quic),
-		)
+		let alpns = client.versions.alpns();
+		let dial = client.websocket_dial(&alpns, &client.qmux);
+		let dialed = kio::clock::timeout(std::time::Duration::from_secs(10), async {
+			let reached = race(dial, ws_addr, Offer::moq(&alpns), &Arms::default(), quic).await?;
+			client.handshake(&client.moq, reached).await
+		})
 		.await
 		.expect("client connect timed out")
 		.expect("a fallback refused on auth must not end a connect whose QUIC arm succeeds");
@@ -1665,15 +1792,26 @@ tls.insecure = true
 		let quic = Box::pin(async move {
 			let quic = dialer.quic().unwrap();
 			let session = quic
-				.connect(&dialer.tls, quic_addr, &dialer.versions, Default::default())
+				.connect(
+					&dialer.tls,
+					quic_addr,
+					&dialer.versions.alpns(),
+					None,
+					Default::default(),
+				)
 				.await?;
 			connected.send(()).expect("fallback listener alive");
 			Ok::<_, crate::Error>(session)
 		});
-		let cc = client
-			.race_moq_connect(&client.moq, ws_addr, &Arms::default(), quic)
+		let alpns = client.versions.alpns();
+		let dial = client.websocket_dial(&alpns, &client.qmux);
+		let reached = race(dial, ws_addr, Offer::moq(&alpns), &Arms::default(), quic)
 			.await
 			.expect("client connect failed");
+		let cc = client
+			.handshake(&client.moq, reached)
+			.await
+			.expect("client handshake failed");
 
 		assert_eq!(
 			cc.session.version(),

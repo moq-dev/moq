@@ -206,10 +206,10 @@ pub(crate) struct StreamsState {
 	pub(super) send_window: u64,
 	/// Configured upper bound for how much unacked data the peer can send us per stream
 	pub(super) stream_receive_window: u64,
-	/// The stream receive window our transport parameters announced, which is the credit every
-	/// new stream starts with whatever [`stream_receive_window`](Self::stream_receive_window)
+	/// The stream receive windows our transport parameters announced, by direction, which are the
+	/// credit new streams start with whatever [`stream_receive_window`](Self::stream_receive_window)
 	/// became since
-	pub(super) initial_stream_receive_window: u64,
+	pub(super) initial_window: [u64; 2],
 	/// The largest stream receive window ever in force, which bounds the credit a stream may
 	/// still hold after the window shrinks
 	peak_stream_receive_window: u64,
@@ -346,7 +346,7 @@ impl StreamsState {
 			buffered_data: 0,
 			send_window,
 			stream_receive_window: stream_receive_window.into(),
-			initial_stream_receive_window: stream_receive_window.into(),
+			initial_window: [stream_receive_window.into(); 2],
 			peak_stream_receive_window: stream_receive_window.into(),
 			initial_max_stream_data_uni: 0u32.into(),
 			initial_max_stream_data_bidi_local: 0u32.into(),
@@ -361,6 +361,11 @@ impl StreamsState {
 			send_stalls: SendStalls::default(),
 			holds: Holds::default(),
 		}
+	}
+
+	/// The transport parameters announce `window` for bidirectional streams
+	pub(crate) fn set_initial_bidi_window(&mut self, window: VarInt) {
+		self.initial_window[Dir::Bi as usize] = window.into();
 	}
 
 	/// Frames reach the peer in the order they are written, as on QMux's byte stream
@@ -423,7 +428,7 @@ impl StreamsState {
 		let Some(rs) = self
 			.recv
 			.get_mut(&id)
-			.map(|opt| get_or_insert_recv(opt, self.initial_stream_receive_window))
+			.map(|opt| get_or_insert_recv(opt, &self.initial_window, id))
 		else {
 			trace!("dropping frame for closed stream");
 			return Ok(false);
@@ -520,7 +525,7 @@ impl StreamsState {
 		let Some(rs) = self
 			.recv
 			.get_mut(&id)
-			.map(|opt| get_or_insert_recv(opt, self.initial_stream_receive_window))
+			.map(|opt| get_or_insert_recv(opt, &self.initial_window, id))
 		else {
 			trace!("received RESET_STREAM on closed stream");
 			return Ok(false);
@@ -686,7 +691,7 @@ impl StreamsState {
 				open = true;
 				continue;
 			}
-			let rs = get_or_insert_recv(slot, self.initial_stream_receive_window);
+			let rs = get_or_insert_recv(slot, &self.initial_window, id);
 			if !rs.final_offset_unknown() {
 				continue;
 			}
@@ -2128,8 +2133,12 @@ fn rate_step(bucket: &Bucket) -> u64 {
 }
 
 #[inline]
-pub(super) fn get_or_insert_recv(opt: &mut Option<Box<Recv>>, initial_max_data: u64) -> &mut Recv {
-	opt.get_or_insert_with(|| Recv::new(initial_max_data))
+pub(super) fn get_or_insert_recv<'a>(
+	opt: &'a mut Option<Box<Recv>>,
+	initial_window: &[u64; 2],
+	id: StreamId,
+) -> &'a mut Recv {
+	opt.get_or_insert_with(|| Recv::new(initial_window[id.dir() as usize]))
 }
 
 #[cfg(test)]
@@ -2319,7 +2328,7 @@ mod tests {
 				initial_max_data: 1024u32.into(),
 				..TransportParameters::default()
 			});
-			server.initial_stream_receive_window = 1;
+			server.initial_window = [1; 2];
 			server.stream_receive_window = 1;
 			let mut pending = Retransmits::default();
 			let mut sent = Vec::new();

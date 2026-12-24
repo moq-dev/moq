@@ -9,7 +9,7 @@ use std::{
 
 use bytes::{Buf, Bytes, BytesMut};
 
-use super::{Alive, Error, dispatch::Incoming};
+use super::{Alive, Error, dispatch::Incoming, rooted};
 use crate::{
 	Path, Prefixes,
 	auth::Grant,
@@ -94,9 +94,14 @@ pub struct Attach {
 	/// The link feeds it but never fires its timers: whoever owns it does
 	/// ([`Node::poll_deadline`], [`Node::timeout`]).
 	pub node: Node,
+	/// Where in the router's tree the peer's paths start: it names every path from there down,
+	/// and its grants do too. Two ends exchange routes only where both start at the top, and
+	/// neither is `local`.
+	pub root: Path,
 	/// The link's mark: what is learned here is never told to another marked link.
 	pub upstream: bool,
-	/// The peer enters the network here, a client rather than a cluster peer.
+	/// The peer enters the network here, a client rather than a cluster peer, so it is offered no
+	/// routes and none of its own are taken.
 	pub local: bool,
 	/// Tell the peer only what `local` links claim.
 	pub view_local: bool,
@@ -112,12 +117,19 @@ impl Attach {
 	pub fn new(node: Node) -> Self {
 		Self {
 			node,
+			root: Path::empty(),
 			upstream: false,
 			local: false,
 			view_local: false,
 			watch: BTreeSet::from([Path::empty()]),
 			hidden: false,
 		}
+	}
+
+	/// Start the peer's paths at `root`.
+	pub fn with_root(mut self, root: Path) -> Self {
+		self.root = root;
+		self
 	}
 
 	/// Mark the link: what is learned here is never told to another marked link.
@@ -165,6 +177,8 @@ pub(super) struct Lane<S: Session> {
 	pub service: Service,
 	pub attach: Attach,
 	pub plane: kio::Shared<Plane>,
+	/// The peer sent every claim it held when first asked.
+	pub synced: kio::Shared<bool>,
 	pub uni: kio::Queue<(u64, S::RecvStream)>,
 	pub bi: kio::Queue<(u64, poll::BiStreams<S>)>,
 	pub datagrams: kio::Queue<(u64, Bytes)>,
@@ -176,6 +190,7 @@ impl<S: Session> Lane<S> {
 			service,
 			attach,
 			plane: kio::Shared::new(Plane::Starting),
+			synced: kio::Shared::new(false),
 			uni: kio::Queue::new(),
 			bi: kio::Queue::new(),
 			datagrams: kio::Queue::bounded(DATAGRAMS),
@@ -243,6 +258,25 @@ impl<S: Session> Attached<S> {
 	/// peer sent.
 	pub fn tag(&self) -> u64 {
 		self.alive.tag
+	}
+
+	/// Where the peer's paths start, as [`Attach::root`] says.
+	pub fn root(&self) -> &Path {
+		&self.lane.attach.root
+	}
+
+	/// Whether the peer sent every claim it held when first asked.
+	pub(crate) fn synced(&self) -> kio::Shared<bool> {
+		self.lane.synced.clone()
+	}
+
+	pub(crate) fn weak(&self) -> Weak<S> {
+		Weak {
+			session: self.alive.session.clone(),
+			state: self.alive.control.state.clone(),
+			lane: self.lane.clone(),
+			tag: self.alive.tag,
+		}
 	}
 
 	/// Why nothing more comes: the link's close, or else the peer not running the service.
@@ -351,7 +385,8 @@ impl<S: Session> Attached<S> {
 		}
 	}
 
-	/// The next change to the claims this side serves through the link. Answer each
+	/// The next change to the claims this side serves through the link, in the router's own
+	/// paths. Answer each
 	/// [`Output::Serve`] with [`Self::serving`].
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_serve(&self, waiter: &kio::Waiter) -> Poll<Result<Output, Error>> {
@@ -382,7 +417,82 @@ impl<S: Session> Attached<S> {
 	/// plane starts, which the first [`Self::poll_serve`] waits for.
 	pub fn watch(&self, edit: Edit) -> Result<(), Error> {
 		let stream = self.plane().ok_or(Error::Invalid("the service has yet to start"))?;
-		stream.ask_if(edit, check_watch)
+		let root = &self.lane.attach.root;
+		let edit = Edit {
+			remove: rooted::join(root, &edit.remove)?,
+			add: rooted::join(root, &edit.add)?,
+		};
+		// The peer is sent them from the root down.
+		stream.ask_if(edit, |watch| {
+			check_watch(&watch.iter().filter_map(|path| path.strip_prefix(root)).collect())
+		})
+	}
+}
+
+/// A service on a link, for whoever runs it without keeping the link open.
+pub(crate) struct Weak<S: Session> {
+	session: Arc<S>,
+	state: kio::Shared<super::State>,
+	lane: Arc<Lane<S>>,
+	tag: u64,
+}
+
+impl<S: Session> Weak<S> {
+	pub fn session(&self) -> &S {
+		&self.session
+	}
+
+	/// See [`Attached::tag`].
+	pub fn tag(&self) -> u64 {
+		self.tag
+	}
+
+	/// The next stream the peer opened, or `None` once the service is over.
+	pub fn poll_accept_bi(&self, waiter: &kio::Waiter) -> Poll<Option<poll::BiStreams<S>>> {
+		(self.lane.bi.poll_pop(waiter)).map(|stream| stream.ok().map(|(_, stream)| stream))
+	}
+
+	/// Take every claim the router serves through the link, for a service that routes by the
+	/// router alone.
+	pub fn serve(&self, waiter: &kio::Waiter) {
+		let running = self.lane.plane.poll(waiter, |plane| match **plane {
+			Plane::Running(_) => Poll::Ready(()),
+			Plane::Starting | Plane::Off => Poll::Pending,
+		});
+		let Poll::Ready(plane) = running else { return };
+		let Plane::Running(stream) = &*plane else { return };
+		let stream = stream.clone();
+		drop(plane);
+		while let Poll::Ready(output) = stream.poll_serve(waiter) {
+			if let Output::Serve {
+				origin, path, identity, ..
+			} = output
+			{
+				stream.serving(origin, &(path, identity), true);
+			}
+		}
+	}
+
+	/// What the peer may do, once that is decided and differs from `last`.
+	pub fn poll_issued(&self, waiter: &kio::Waiter, last: Option<&Grant>) -> Poll<Grant> {
+		let mut issued = None;
+		let changed = self.state.poll(waiter, |state| {
+			let now = state.auth.decided().then(|| state.auth.issued());
+			issued = now.filter(|now| last != Some(now));
+			match issued.is_some() {
+				true => Poll::Ready(()),
+				false => Poll::Pending,
+			}
+		});
+		match (changed.map(drop), issued) {
+			(Poll::Ready(()), Some(issued)) => Poll::Ready(issued),
+			_ => Poll::Pending,
+		}
+	}
+
+	/// Close the link: the peer broke the protocol.
+	pub fn violation(&self, reason: &str) {
+		self.state.lock().end(super::CloseCode::PROTOCOL_VIOLATION, reason);
 	}
 }
 

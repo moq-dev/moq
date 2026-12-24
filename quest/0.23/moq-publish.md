@@ -40,4 +40,4 @@ Public API: `moq-net` and `@moq/net` `listen(prefix, track)`/`publish` push-trac
 ## Related
 
 - [Open independent lite-08 watches on shared announcement streams](/quest/0.23/announce-watches.md) - sibling `moq-lite-08-wip` edge watch framing (`LISTEN` follows the same bounded watch principles)
-- [Add native Service::Stream unicast forwarding to kixel-net and opt-in moq-relay](/quest/0.22.x/kixel-net/unicast-stream.md) - explicit 1:1 non-fanout tunnel primitive (`dial`/`accept`), contrasted with MoQ push fan-out here
+- `kixel_net::stream` tunnels ([`rs/kixel-net`](/rs/kixel-net/README.md)) - explicit 1:1 non-fanout tunnel primitive (`dial`/`accept`), contrasted with MoQ push fan-out here

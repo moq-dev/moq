@@ -857,6 +857,13 @@ pub enum Next<N> {
 	Local(N),
 }
 
+/// Claims by Identity, each with where it is filed and its claimant.
+type Covering<'a, I, A> = BTreeMap<I, Vec<(Path, NodeName, &'a Claim<A>)>>;
+
+/// The most claims one request naming no Identity chooses among: well above how many ends
+/// serve one path at once.
+const MAX_ANYCAST: usize = 1024;
+
 /// The hop delay the bake-off simulated: one round of deliveries.
 pub const HOP: Duration = Duration::from_millis(25);
 
@@ -3665,6 +3672,89 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		self.resolve(identity, &tier, admit).map(|(origin, ..)| origin)
 	}
 
+	/// What a request at `path` naming no Identity chooses among: each Identity claiming the
+	/// longest prefix that covers it, of the claims `asker` may follow, with the claimant
+	/// [`Self::pick_for`] chooses, or `named` alone if it names a node.
+	///
+	/// It looks at no more than [`MAX_ANYCAST`] claims, so what one request costs has a bound
+	/// however many claim a path.
+	pub(super) fn covering(&self, path: &Path, named: Option<NodeName>, asker: Option<N>) -> BTreeMap<I, NodeName> {
+		let found = self.covering_claims(path, named, asker).into_iter();
+		found
+			.filter_map(|(identity, claims)| {
+				let origin = named.or_else(|| {
+					let tier = self.tier(path, &identity, ancestors(path).rev());
+					let tellable = |origin: NodeName, from: &Path| {
+						asker.is_none_or(|asker| self.tellable(asker, origin, &(from.clone(), identity.clone())))
+					};
+					self.resolve_among(&tier, |from| {
+						(claims.iter())
+							.filter(move |(at, ..)| at == from)
+							.map(|(_, origin, claim)| (*origin, *claim))
+							.filter(move |(origin, _)| tellable(*origin, from))
+					})
+					.map(|(origin, ..)| origin)
+				})?;
+				Some((identity, origin))
+			})
+			.collect()
+	}
+
+	/// The claims [`Self::covering`] chooses among.
+	fn covering_claims(&self, path: &Path, named: Option<NodeName>, asker: Option<N>) -> Covering<'_, I, A> {
+		let mut longest = 0;
+		let mut found = BTreeMap::<I, Vec<_>>::new();
+		let mut left = MAX_ANYCAST;
+		for from in ancestors(path).rev() {
+			let depth = from.parts().count() as u64;
+			// Every claim filed from here up is of a shorter prefix.
+			if !found.is_empty() && depth < longest {
+				break;
+			}
+			for (identity, origins) in self.claimants.get(&from).into_iter().flatten() {
+				let broadcast = (from.clone(), identity.clone());
+				for &origin in origins {
+					// Ahead of any filter, as a claim passed over costs as much.
+					let Some(rest) = left.checked_sub(1) else {
+						return found;
+					};
+					left = rest;
+					let Some(claim) = self.claim_of(origin, &broadcast) else {
+						continue;
+					};
+					let follows = named.is_none_or(|named| named == origin)
+						&& asker.is_none_or(|asker| self.admits(asker, origin, &broadcast));
+					let length = depth.saturating_sub(claim.item.above());
+					if !follows || (!found.is_empty() && length < longest) {
+						continue;
+					}
+					if length > longest {
+						longest = length;
+						found.clear();
+					}
+					(found.entry(identity.clone()).or_default()).push((from.clone(), origin, claim));
+				}
+			}
+		}
+		found
+	}
+
+	/// How the claim of `origin`'s filed at `broadcast` ranks for a request, lower first.
+	/// `None` when no route reaches it.
+	pub(super) fn order_of(&self, origin: NodeName, broadcast: &Broadcast<I>) -> Option<ClaimOrder> {
+		let claim = self.known.get(&origin)?.items.get(broadcast)?;
+		let route = match self.is_self(origin) {
+			true => None,
+			false => Some(&self.best.get(&origin)?.offer),
+		};
+		Some(claim_order(claim, route, origin))
+	}
+
+	/// The tag `peer` connected under.
+	pub(super) fn tag(&self, peer: N) -> Option<u64> {
+		self.peers.get(&peer)?.tag
+	}
+
 	/// Whether `peer` may be told `origin`'s claim of `broadcast`: one it admits a request
 	/// for (`Self::admits`), whose chain, stamped as it leaves this node, stays short of the
 	/// longest path, as [`Claim::exported`] requires.
@@ -3721,10 +3811,22 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		tier: &'a Tier,
 		admit: impl Fn(NodeName, &Path) -> bool,
 	) -> Option<(NodeName, &'a Path, &'a Claim<A>)> {
+		let admit = &admit;
+		self.resolve_among(tier, |from| {
+			self.claims_of(&(from.clone(), identity.clone()))
+				.filter(move |(origin, _)| admit(*origin, from))
+		})
+	}
+
+	/// As [`Self::resolve`], among the claims `claims` gives of those filed at each path.
+	fn resolve_among<'a, C: Iterator<Item = (NodeName, &'a Claim<A>)>>(
+		&'a self,
+		tier: &'a Tier,
+		claims: impl Fn(&'a Path) -> C,
+	) -> Option<(NodeName, &'a Path, &'a Claim<A>)> {
 		(tier.iter())
 			.filter_map(|(from, at)| {
-				let broadcast = (from.clone(), identity.clone());
-				let (key, claim) = self.closest_of(&broadcast, Some(*at), |origin| admit(origin, from))?;
+				let (key, claim) = self.closest_of(claims(from), Some(*at))?;
 				Some((key, from, claim))
 			})
 			.min_by_key(|(key, ..)| *key)
@@ -3872,11 +3974,15 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		let (path, identity) = broadcast;
 		let origins = self.claimants.get(path).and_then(|claims| claims.get(identity));
 		let broadcast = broadcast.clone();
-		(origins.into_iter().flatten()).filter_map(move |&origin| {
-			self.visit();
-			let claim = self.known.get(&origin)?.items.get(&broadcast)?;
-			(!self.stale_copy(&broadcast, claim, Holder::Origin(origin))).then_some((origin, claim))
-		})
+		(origins.into_iter().flatten())
+			.filter_map(move |&origin| self.claim_of(origin, &broadcast).map(|claim| (origin, claim)))
+	}
+
+	/// `origin`'s claim of `broadcast`, unless what is held is a copy of one that ended.
+	fn claim_of(&self, origin: NodeName, broadcast: &Broadcast<I>) -> Option<&Claim<A>> {
+		self.visit();
+		let claim = self.known.get(&origin)?.items.get(broadcast)?;
+		(!self.stale_copy(broadcast, claim, Holder::Origin(origin))).then_some(claim)
 	}
 
 	/// Every claim of `broadcast` a request may follow from here, as `Self::closest`
@@ -3954,20 +4060,19 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 	/// claims of the best precedence, reachable or not, the best rank of the route and the
 	/// claim together that a route reaches.
 	fn closest(&self, broadcast: &Broadcast<I>) -> Option<(NodeName, &Claim<A>)> {
-		(self.closest_of(broadcast, None, |_| true)).map(|((.., origin), claim)| (origin, claim))
+		(self.closest_of(self.claims_of(broadcast), None)).map(|((.., origin), claim)| (origin, claim))
 	}
 
-	/// As [`Self::closest`], with its order, among the claims of precedence `at`, or of the
-	/// best precedence there without one, of the claimants `admit` lets through.
-	fn closest_of(
-		&self,
-		broadcast: &Broadcast<I>,
+	/// As [`Self::closest`], with its order, among `claims` of precedence `at`, or of the best
+	/// precedence there without one.
+	fn closest_of<'a>(
+		&'a self,
+		claims: impl Iterator<Item = (NodeName, &'a Claim<A>)>,
 		at: Option<Precedence>,
-		admit: impl Fn(NodeName) -> bool,
-	) -> Option<(ClaimOrder, &Claim<A>)> {
+	) -> Option<(ClaimOrder, &'a Claim<A>)> {
 		let mut top = at;
 		let mut pick: Option<(ClaimOrder, &Claim<A>)> = None;
-		for (origin, claim) in self.claims_of(broadcast).filter(|(origin, _)| admit(*origin)) {
+		for (origin, claim) in claims {
 			let precedence = precedence(&claim.item);
 			if top.is_some_and(|top| precedence > top) || at.is_some_and(|at| precedence != at) {
 				continue;

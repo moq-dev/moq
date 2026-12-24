@@ -15579,6 +15579,10 @@ rec {
             name = "thiserror";
             packageId = "thiserror 2.0.21";
           }
+          {
+            name = "tracing";
+            packageId = "tracing";
+          }
         ];
         devDependencies = [
           {
@@ -20773,6 +20777,7 @@ rec {
             name = "kixel-net";
             packageId = "kixel-net";
             usesDefaultFeatures = false;
+            features = [ "async" ];
           }
           {
             name = "kuic";
@@ -21798,6 +21803,12 @@ rec {
               "async"
               "runtime"
             ];
+          }
+          {
+            name = "kixel-net";
+            packageId = "kixel-net";
+            usesDefaultFeatures = false;
+            features = [ "async" ];
           }
           {
             name = "kongest";

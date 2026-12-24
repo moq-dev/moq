@@ -203,6 +203,12 @@ impl Relay {
 			.transpose()
 			.context("check --listen-tls-cert, --listen-tls-key, --listen-tls-generate and --listen-tls-root")?;
 
+		// Every port that takes MoQ sessions takes links too.
+		let link = config.kixel.listen(
+			config.quic.resolve().receive_window,
+			config.limits.peer.quic.receive_window,
+		)?;
+
 		// Shared by whichever tokio listener serves QUIC, so one feed and one set of
 		// counters covers every worker.
 		let demux = moq_tokio::quic::demux::Demux::default();
@@ -215,6 +221,7 @@ impl Relay {
 				server.quic = config.quic.clone();
 				server.admission = shutdown.admission.clone();
 				server.demux = demux.clone();
+				server.link = link;
 				let workers = sockets.workers(server, worker);
 				Some(workers.with_context(|| {
 					format!(
@@ -242,6 +249,7 @@ impl Relay {
 				server.listen = listen.clone();
 				server.quic = config.quic.clone();
 				server.tls = served.clone();
+				server.link = link;
 				Some(
 					crate::uring::Workers::bind(server, worker, &mut sockets)
 						.context("failed to start the io_uring QUIC workers")?,
@@ -268,6 +276,7 @@ impl Relay {
 		server_config.quic = config.quic.clone();
 		server_config.admission = shutdown.admission.clone();
 		server_config.demux = demux.clone();
+		server_config.link = link;
 		let server = match quic_owned_elsewhere {
 			true => server_config.init_streams()?,
 			false => server_config.init()?,
@@ -281,6 +290,7 @@ impl Relay {
 				peers.listen = listen;
 				peers.quic = config.quic.clone();
 				peers.admission = peer_shutdown.admission.clone();
+				peers.link = link;
 				Some(peers.init().context(
 					"failed to start the cluster listener (--cluster-listen-cert, --cluster-listen-key, --cluster-listen-root)",
 				)?)
@@ -327,6 +337,7 @@ impl Relay {
 		let mut cluster_options = cluster::Options::new(config.cluster)
 			.with_cache(cache)
 			.with_stats(config.stats);
+		cluster_options.kixel = config.kixel;
 		cluster_options.client = config.limits.client;
 		cluster_options.peer = config.limits.peer;
 		cluster_options.shutdown = Some(peer_shutdown.clone());
@@ -1163,23 +1174,23 @@ async fn serve_listening(
 	sessions: &crate::session::Registry,
 ) -> anyhow::Result<()> {
 	loop {
-		let request = listener.accept().await?;
-		spawn_connection(request, cluster, auth, shutdown, sessions);
+		let peer = listener.accept_peer().await?;
+		spawn_connection(peer, cluster, auth, shutdown, sessions);
 	}
 }
 
-/// Spawn the [`Connection`] task for one accepted `request`.
+/// Spawn the [`Connection`] task for one accepted `peer`.
 ///
 /// Its own frame, so the session future built on the stack before `spawn` moves it
 /// to the heap stays out of the accept loop's frame, which every accept stacks on.
 fn spawn_connection(
-	request: moq_tokio::server::Request,
+	peer: moq_tokio::server::Peer,
 	cluster: &cluster::Cluster,
 	auth: &auth::Auth,
 	shutdown: &shutdown::Observer,
 	sessions: &crate::session::Registry,
 ) {
-	let conn = Connection::new(request, cluster.clone(), auth.clone())
+	let conn = Connection::peer(peer, cluster.clone(), auth.clone())
 		.with_id(cluster.next_connection_id())
 		.with_shutdown(shutdown.clone())
 		.with_sessions(sessions.clone());

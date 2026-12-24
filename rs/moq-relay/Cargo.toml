@@ -53,7 +53,7 @@ hyper = { workspace = true }
 # `server-auto` serves the web listeners, and reclaims the socket from under a WebSocket upgrade.
 hyper-util = { workspace = true, features = ["server-auto", "service"] }
 kio = { workspace = true, features = ["runtime", "serde"] }
-kixel-net = { workspace = true }
+kixel-net = { workspace = true, features = ["async"] }
 # The flow-control limits both QUIC runtimes take, for widening a peer's connection.
 kuic = { workspace = true }
 moq-auth = { workspace = true, features = ["async", "client"] }

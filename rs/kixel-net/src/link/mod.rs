@@ -43,6 +43,7 @@ mod error;
 mod heard;
 mod plane;
 mod probe;
+mod rooted;
 mod service;
 mod stream;
 
@@ -51,6 +52,9 @@ pub use driver::Driver;
 pub use error::{CloseCode, Error, Refusal, ResetCode, Verdict};
 pub use probe::Report;
 pub use service::{Attach, Attached, OpenBi, OpenUni, Service};
+
+pub(crate) use service::Weak;
+pub(crate) use stream::{Ended, Recv};
 
 use error::violation;
 use service::Lane;
@@ -254,6 +258,7 @@ impl Config {
 		}
 		for attach in self.services.values() {
 			service::check_watch(&attach.watch)?;
+			rooted::join(&attach.root, &attach.watch)?;
 			if self
 				.node
 				.is_some_and(|node| attach.node.me() != crate::route::NodeName::new(node))
@@ -323,35 +328,131 @@ struct State {
 	closed: Option<Error>,
 }
 
+impl State {
+	/// Ask the driver to close the link, unless something already did.
+	fn end(&mut self, code: CloseCode, reason: &str) {
+		if self.closing.is_none() && self.closed.is_none() {
+			self.closing = Some((code, reason.to_owned()));
+			self.revision += 1;
+		}
+	}
+}
+
 /// A link, as its handles share it. The last to drop closes it.
 struct Alive<S: Session> {
 	session: Arc<S>,
 	tag: u64,
-	state: kio::Shared<State>,
-	goaway: goaway::Handle,
-	requests: kio::Queue<Auth>,
+	control: Control,
 	lanes: Lanes<S>,
 }
 
 impl<S: Session> Alive<S> {
 	/// Why the link closed, once it has.
 	fn closed(&self) -> Option<Error> {
-		self.state.read().closed.clone()
+		self.control.state.read().closed.clone()
 	}
 }
 
 impl<S: Session> Drop for Alive<S> {
 	fn drop(&mut self) {
-		close(&self.state, CloseCode::NO_ERROR, "");
+		self.control.close(CloseCode::NO_ERROR, "");
 	}
 }
 
-/// Ask the driver to close the link, unless something already did.
-fn close(state: &kio::Shared<State>, code: CloseCode, reason: &str) {
-	let mut state = state.lock();
-	if state.closing.is_none() && state.closed.is_none() {
-		state.closing = Some((code, reason.to_owned()));
+/// Decides on a link without its transport, and without keeping it open.
+///
+/// It is `Send` whatever the transport is, so a link pinned to one thread can be authorized and
+/// closed from another. Clones share the link.
+#[derive(Clone)]
+pub struct Control {
+	state: kio::Shared<State>,
+	goaway: Arc<goaway::Handle>,
+	requests: kio::Queue<Auth>,
+}
+
+impl std::fmt::Debug for Control {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Control").finish_non_exhaustive()
+	}
+}
+
+impl Control {
+	/// Poll the shared state, failing once the link closed.
+	fn poll_state<T>(&self, waiter: &kio::Waiter, mut read: impl FnMut(&State) -> Option<T>) -> Poll<Result<T, Error>> {
+		let mut found = None;
+		let state = ready!(self.state.poll(waiter, |state| {
+			found = read(state);
+			match found.is_some() || state.closed.is_some() {
+				true => Poll::Ready(()),
+				false => Poll::Pending,
+			}
+		}));
+		let closed = state.closed.clone();
+		drop(state);
+		Poll::Ready(found.ok_or_else(|| closed.unwrap_or(Error::Cancelled)))
+	}
+
+	fn decide(&self, verdict: Verdict) {
+		let mut state = self.state.lock();
+		if state.auth.decide(auth::CONNECTION, verdict) {
+			state.revision += 1;
+		}
+	}
+
+	/// See [`Link::grant`].
+	pub fn grant(&self, grant: Grant) {
+		self.decide(Verdict::Granted(grant));
+	}
+
+	/// See [`Link::refuse`].
+	pub fn refuse(&self, refusal: Refusal) {
+		self.decide(Verdict::Refused(refusal));
+	}
+
+	/// See [`Link::present`].
+	pub fn present(&self, credential: Credential) -> Presented {
+		let mut state = self.state.lock();
+		let id = state.auth.present(Some(credential));
 		state.revision += 1;
+		drop(state);
+		Presented::new(self.state.clone(), id)
+	}
+
+	/// See [`Link::poll_auth`].
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_auth(&self, waiter: &kio::Waiter) -> Poll<Result<Auth, Error>> {
+		(self.requests.poll_pop(waiter))
+			.map(|auth| auth.map_err(|_| self.state.read().closed.clone().unwrap_or(Error::Cancelled)))
+	}
+
+	/// See [`Link::goaway`].
+	pub fn goaway(&self, goaway: Goaway) -> Result<(), Error> {
+		Ok(self.goaway.send(goaway)?)
+	}
+
+	/// See [`Link::leave`].
+	pub fn leave(&self) {
+		self.goaway.leave();
+	}
+
+	/// See [`Link::draining`].
+	pub fn draining(&self) -> goaway::Consumer {
+		self.goaway.consumer()
+	}
+
+	/// Close the link at once, unless something already did.
+	pub fn close(&self, code: CloseCode, reason: &str) {
+		self.state.lock().end(code, reason);
+	}
+
+	/// See [`Link::poll_closed`].
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Error> {
+		self.poll_state(waiter, |_| None::<std::convert::Infallible>)
+			.map(|closed| match closed {
+				Err(err) => err,
+				Ok(never) => match never {},
+			})
 	}
 }
 
@@ -391,25 +492,15 @@ impl<S: Session> Link<S> {
 		})
 	}
 
-	/// Poll the shared state, failing once the link closed.
-	fn poll_state<T>(&self, waiter: &kio::Waiter, mut read: impl FnMut(&State) -> Option<T>) -> Poll<Result<T, Error>> {
-		let mut found = None;
-		let state = ready!(self.alive.state.poll(waiter, |state| {
-			found = read(state);
-			match found.is_some() || state.closed.is_some() {
-				true => Poll::Ready(()),
-				false => Poll::Pending,
-			}
-		}));
-		let closed = state.closed.clone();
-		drop(state);
-		Poll::Ready(found.ok_or_else(|| closed.unwrap_or(Error::Cancelled)))
+	/// The link without its transport, for whoever decides on it elsewhere.
+	pub fn control(&self) -> Control {
+		self.alive.control.clone()
 	}
 
 	/// What the peer says it is, once its SETUP arrives.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_peer(&self, waiter: &kio::Waiter) -> Poll<Result<Peer, Error>> {
-		self.poll_state(waiter, |state| state.peer.clone())
+		self.alive.control.poll_state(waiter, |state| state.peer.clone())
 	}
 
 	/// Grant the peer what the credential in its SETUP earns, replacing what it was granted
@@ -422,43 +513,38 @@ impl<S: Session> Link<S> {
 	/// Does nothing once the credential was [refused](Self::refuse) or its grant expired, which
 	/// the peer takes as final: it [presents](Self::present) a fresh one instead.
 	pub fn grant(&self, grant: Grant) {
-		self.decide(Verdict::Granted(grant));
+		self.alive.control.grant(grant);
 	}
 
 	/// Grant the peer nothing for the credential in its SETUP, which leaves the link up for
 	/// another it may [present](Self::present). [`Self::close`] turns it away instead.
 	pub fn refuse(&self, refusal: Refusal) {
-		self.decide(Verdict::Refused(refusal));
-	}
-
-	fn decide(&self, verdict: Verdict) {
-		let mut state = self.alive.state.lock();
-		if state.auth.decide(auth::CONNECTION, verdict) {
-			state.revision += 1;
-		}
+		self.alive.control.refuse(refusal);
 	}
 
 	/// Everything the peer may do now: the union of what each of its credentials earns.
 	pub fn issued(&self) -> Grant {
-		self.alive.state.read().auth.issued()
+		self.alive.control.state.read().auth.issued()
 	}
 
 	/// What the peer may do, once that differs from `last`.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_issued_changed(&self, waiter: &kio::Waiter, last: &Grant) -> Poll<Result<Grant, Error>> {
-		self.poll_state(waiter, |state| Some(state.auth.issued()).filter(|grant| grant != last))
+		self.alive
+			.control
+			.poll_state(waiter, |state| Some(state.auth.issued()).filter(|grant| grant != last))
 	}
 
 	/// Everything this end may do now: the union of what each of its credentials earns.
 	pub fn granted(&self) -> Grant {
-		self.alive.state.read().auth.granted()
+		self.alive.control.state.read().auth.granted()
 	}
 
 	/// What this end may do, once that differs from `last`, or once the peer first answered with
 	/// `last` as `None`.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_granted_changed(&self, waiter: &kio::Waiter, last: Option<&Grant>) -> Poll<Result<Grant, Error>> {
-		self.poll_state(waiter, |state| {
+		self.alive.control.poll_state(waiter, |state| {
 			let answered = state.auth.answered();
 			Some(state.auth.granted()).filter(|grant| last.map_or(answered, |last| grant != last))
 		})
@@ -466,34 +552,36 @@ impl<S: Session> Link<S> {
 
 	/// Present another credential, whose grant adds to the rest until the handle drops.
 	pub fn present(&self, credential: Credential) -> Presented {
-		let mut state = self.alive.state.lock();
-		let id = state.auth.present(Some(credential));
-		state.revision += 1;
-		drop(state);
-		Presented::new(self.alive.state.clone(), id)
+		self.alive.control.present(credential)
 	}
 
 	/// The next credential the peer presents beyond the one in its SETUP.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_auth(&self, waiter: &kio::Waiter) -> Poll<Result<Auth, Error>> {
-		(self.alive.requests.poll_pop(waiter))
-			.map(|auth| auth.map_err(|_| self.alive.closed().unwrap_or(Error::Cancelled)))
+		self.alive.control.poll_auth(waiter)
 	}
 
-	/// Tell the peer to move elsewhere. Only a server may name where.
+	/// Tell the peer to move elsewhere: both ends rank what goes over this link below everything
+	/// else, as [`Self::leave`] does. Only a server may name where.
 	pub fn goaway(&self, goaway: Goaway) -> Result<(), Error> {
-		Ok(self.alive.goaway.send(goaway)?)
+		self.alive.control.goaway(goaway)
+	}
+
+	/// Leave the link for another to the same peer: both ends rank what goes over it below
+	/// everything else, so it empties. Unlike [`Self::goaway`], it does not ask the peer to move.
+	pub fn leave(&self) {
+		self.alive.control.leave()
 	}
 
 	/// The peer's GOAWAY, once it sends one.
 	pub fn draining(&self) -> goaway::Consumer {
-		self.alive.goaway.consumer()
+		self.alive.control.draining()
 	}
 
 	/// Ask the peer to measure what it can send here, and to probe up to `target` if it can.
 	/// `None` stops it.
 	pub fn probe(&self, target: Option<Rate>) {
-		let mut state = self.alive.state.lock();
+		let mut state = self.alive.control.state.lock();
 		if state.probe.target != target {
 			state.probe.target = target;
 			state.revision += 1;
@@ -504,24 +592,20 @@ impl<S: Session> Link<S> {
 	/// asks.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_report(&self, waiter: &kio::Waiter, last: Option<Report>) -> Poll<Result<Report, Error>> {
-		self.poll_state(waiter, |state| {
+		self.alive.control.poll_state(waiter, |state| {
 			state.probe.report.filter(|report| Some(*report) != last)
 		})
 	}
 
 	/// Close the link at once.
 	pub fn close(&self, code: CloseCode, reason: &str) {
-		close(&self.alive.state, code, reason);
+		self.alive.control.close(code, reason);
 	}
 
 	/// Why the link closed, once it does.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Error> {
-		self.poll_state(waiter, |_| None::<std::convert::Infallible>)
-			.map(|closed| match closed {
-				Err(err) => err,
-				Ok(never) => match never {},
-			})
+		self.alive.control.poll_closed(waiter)
 	}
 }
 
@@ -674,7 +758,7 @@ impl<S: Session> Drop for Request<S> {
 }
 
 /// The streams of a session, as this module names them.
-type Reader<S> = stream::Reader<<S as Session>::RecvStream>;
+pub(crate) type Reader<S> = stream::Reader<<S as Session>::RecvStream>;
 type Writer<S> = stream::Writer<<S as Session>::SendStream>;
 
 #[cfg(test)]

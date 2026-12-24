@@ -1,6 +1,18 @@
 use super::*;
 use std::time::Duration;
 
+/// A link's byte totals are left out where its transport measures none, and zero where it did.
+#[test]
+fn a_link_reports_only_bytes_it_counts() {
+	use kixel_net::transport::Wire;
+	let bytes = |wire: &Wire| {
+		let stats = Stats::crossed(wire);
+		(stats.bytes_sent, stats.bytes_received)
+	};
+	assert_eq!(bytes(&Wire::without_bytes()), (None, None));
+	assert_eq!(bytes(&Wire::new()), (Some(0), Some(0)));
+}
+
 fn request(id: &str, path: &str, remote: &str) -> Request {
 	let mut request = Request::new("relay-1", Transport::Quic, path);
 	request.id = id.to_owned();

@@ -57,3 +57,8 @@ fn link() {
 fn claims() {
 	run("kixel_claims", 300, 200);
 }
+
+#[test]
+fn tunnels() {
+	run("kixel_tunnels", 500, 300);
+}

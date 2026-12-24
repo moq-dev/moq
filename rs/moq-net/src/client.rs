@@ -126,36 +126,14 @@ impl Client {
 		self.url.as_ref()
 	}
 
-	/// The request target our SETUP carries: the dialed URL's path, plus `?` and the
-	/// query when there is one (draft-ietf-moq-transport-22, section 9.1.2).
-	///
-	/// `None` on a transport that carries its own request URI, where a SETUP path is a
-	/// protocol violation, and when the target is empty, which means the server's
-	/// default path: a peer on published lite-05 rejects an empty value outright.
+	/// The request target our SETUP carries. `None` on a transport that carries its own request
+	/// URI, where a SETUP path is a protocol violation.
 	fn setup_path(&self, address: crate::transport::Address) -> Option<String> {
 		let url = self
 			.url
 			.as_ref()
 			.filter(|_| address == crate::transport::Address::Setup)?;
-
-		let target = match url.scheme() {
-			// One form-encoded value, so a target with its own `?query` arrives percent-encoded.
-			"unix" => {
-				let mut target = url.query_pairs().find(|(k, _)| k == "path")?.1.into_owned();
-				if !target.is_empty() && !target.starts_with('/') {
-					target.insert(0, '/');
-				}
-				target
-			}
-			// A trailing `?` parses as an empty query, which is not a query: appending it
-			// would spell one target two ways.
-			_ => match url.query().filter(|query| !query.is_empty()) {
-				Some(query) => format!("{}?{}", url.path(), query),
-				None => url.path().to_owned(),
-			},
-		};
-
-		(!target.is_empty()).then(|| lite::encode_target(target))
+		crate::setup::target(url)
 	}
 
 	/// The URI authority our SETUP carries, which a raw-QUIC `moqt://` client must send

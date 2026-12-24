@@ -295,6 +295,12 @@ impl Config {
 		varint(self.limits.stream_receive_window, STREAM_RWND.into())
 	}
 
+	/// The receive window each bidirectional stream starts with
+	pub(crate) fn initial_bidi_window(&self) -> VarInt {
+		let window = self.stream_receive_window();
+		varint(self.limits.initial_bidi_window, window.into_inner()).min(window)
+	}
+
 	/// The receive window across every stream
 	pub(crate) fn receive_window(&self) -> VarInt {
 		varint(self.limits.receive_window, RECEIVE_WINDOW)

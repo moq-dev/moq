@@ -1,5 +1,5 @@
 //! Test support, enabled by the `_fuzz` feature: fuzz target bodies for the [`link`]
-//! protocol.
+//! protocol and the tunnels over it.
 //!
 //! Each takes raw fuzzer bytes and panics on a bug. The bodies live here rather than in the
 //! root `fuzz/` package's shims because the codec is private, and so that the crate's own tests
@@ -22,18 +22,23 @@ use crate::{
 	auth::Grant,
 	clock::{Deadlines, Instant},
 	goaway::Goaway,
-	link::{self, Accept, Attach, Attached, CloseCode, Config, Credential, Driver, Limits, Link, Refusal, Service},
+	link::{self, Accept, Attach, Attached, CloseCode, Config, Credential, Limits, Link, Refusal, Service},
 	route::{
 		Node, NodeName,
 		node::{Attr, Broadcast, Change, Claim, Filing, Output},
 		relay::{Edit, Hop, Offer},
 	},
+	stream::{self, Claim as Accepting, Dial, Metadata, RefuseCode, Role, Switch},
 	transport::{
 		memory,
 		poll::{RecvStream as _, SendStream as _, Session as _},
 	},
 	wire::{self, Decoder, Encoder, Message, Route},
 };
+
+mod tunnels;
+
+pub use tunnels::kixel_tunnels;
 
 type Session = memory::Session;
 type SendStream = <Session as crate::transport::poll::Session>::SendStream;
@@ -101,13 +106,17 @@ pub fn kixel_wire(data: &[u8]) {
 	let Some((kind, data)) = data.split_first() else {
 		return;
 	};
-	match kind % 7 {
+	match kind % 9 {
 		0 => round_trip::<wire::Setup>(data),
 		1 => round_trip::<wire::Auth>(data),
 		2 => round_trip::<wire::AuthReply>(data),
 		3 => round_trip::<wire::Goaway>(data),
 		4 => round_trip::<wire::Probe>(data),
 		5 => round_trip::<Route>(data),
+		// Metadata against the rules decodes, to refuse one tunnel, and is never passed on.
+		7 if decode::<wire::Dial>(data).is_some_and(|dial| dial.metadata.is_err()) => {}
+		7 => round_trip::<wire::Dial>(data),
+		8 => round_trip::<wire::Verdict>(data),
 		_ => {
 			if let Ok(Some(header)) = wire::Header::decode(&mut Decoder::new(data)) {
 				let mut out = Encoder::default();
@@ -119,12 +128,13 @@ pub fn kixel_wire(data: &[u8]) {
 	}
 }
 
+fn decode<M: Message>(data: &[u8]) -> Option<M> {
+	let mut buf = Decoder::new(data);
+	let (typ, len) = wire::frame::<M>(&mut buf).ok()?;
+	M::decode(typ, Decoder::new(buf.bytes(len).ok()?)).ok()
+}
+
 fn round_trip<M: Message + PartialEq + Debug>(data: &[u8]) {
-	fn decode<M: Message>(data: &[u8]) -> Option<M> {
-		let mut buf = Decoder::new(data);
-		let (typ, len) = wire::frame::<M>(&mut buf).ok()?;
-		M::decode(typ, Decoder::new(buf.bytes(len).ok()?)).ok()
-	}
 	let Some(msg) = decode::<M>(data) else { return };
 	// Every value has one shortest form, so what was read never outgrows its message.
 	let bytes = msg.to_vec().expect("a decoded message encodes");
@@ -135,10 +145,11 @@ fn round_trip<M: Message + PartialEq + Debug>(data: &[u8]) {
 pub type Target = (&'static str, fn(&[u8]));
 
 /// Every target.
-pub const TARGETS: [Target; 3] = [
+pub const TARGETS: [Target; 4] = [
 	("kixel_wire", kixel_wire),
 	("kixel_link", kixel_link),
 	("kixel_claims", kixel_claims),
+	("kixel_tunnels", kixel_tunnels),
 ];
 
 /// One input to start fuzzing a target from.
@@ -150,7 +161,7 @@ pub struct Seed {
 }
 
 /// The starting corpus: a message of each kind, a peer that gets as far as exchanging claims and
-/// one that exchanges routes, and two ends that claim, grant and watch.
+/// one that exchanges routes, two ends that claim, grant and watch, and tunnels across relays.
 pub fn seeds() -> Vec<Seed> {
 	fn wire(kind: u8, msg: &impl Message) -> Seed {
 		let mut data = vec![kind];
@@ -210,6 +221,18 @@ pub fn seeds() -> Vec<Seed> {
 				rtt: Some(Duration::from_millis(1)),
 			},
 		),
+		wire(
+			7,
+			&wire::Dial {
+				path: Path::new("a/b").expect("a valid path"),
+				identity: Some("i".parse().expect("a valid Identity")),
+				node: Some(NodeName::new(node_id(1))),
+				protocol: "p".to_owned(),
+				metadata: Ok(Some(Metadata::new([("k", "v")]).expect("within the limits"))),
+			},
+		),
+		wire(8, &wire::Verdict::Accept),
+		wire(8, &wire::Verdict::Refuse(RefuseCode::NO_CAPACITY)),
 	];
 	for kind in 0..14 {
 		// Its cost, its kind, and a few small numbers.
@@ -234,7 +257,16 @@ pub fn seeds() -> Vec<Seed> {
 			&floor,
 		]
 		.concat();
-		seeds.extend([edge, relay].map(|data| Seed {
+		// It dials what the link accepts, takes what the link dials, and both sides write.
+		let tunnels = [
+			&[0xb8 | client][..],
+			&grants,
+			&[
+				9, 14, 1, 0, 14, 0, 1, 15, 0, 9, 5, 3, 1, 2, 3, 0, 14, 1, 1, 0, 9, 15, 0, 0, 15, 0,
+			],
+		]
+		.concat();
+		seeds.extend([edge, relay, tunnels].map(|data| Seed {
 			target: "kixel_link",
 			data,
 		}));
@@ -246,6 +278,10 @@ pub fn seeds() -> Vec<Seed> {
 	seeds.push(Seed {
 		target: "kixel_claims",
 		data,
+	});
+	seeds.push(Seed {
+		target: "kixel_tunnels",
+		data: tunnels::seed(),
 	});
 	seeds
 }
@@ -259,9 +295,23 @@ impl Wake for Flag {
 	}
 }
 
-/// A link's driver, polled only once woken or due.
+/// Polls something at an instant, for when to do so next. An error once it is over.
+type Machine = Box<dyn FnMut(Instant, &kio::Waiter) -> Result<Option<Instant>, ()>>;
+
+fn link_driver(mut driver: link::Driver<Session>) -> Machine {
+	Box::new(move |now, waiter| driver.poll(now, waiter).map_err(drop))
+}
+
+fn stream_driver(mut driver: stream::Driver<Session>) -> Machine {
+	Box::new(move |now, waiter| match driver.poll(now, waiter) {
+		Poll::Ready(()) => Err(()),
+		Poll::Pending => Ok(None),
+	})
+}
+
+/// A driver, polled only once woken or due.
 struct Running {
-	driver: Driver<Session>,
+	machine: Machine,
 	flag: Arc<Flag>,
 	waiter: kio::Waiter,
 	due: Option<Instant>,
@@ -269,10 +319,10 @@ struct Running {
 }
 
 impl Running {
-	fn new(driver: Driver<Session>) -> Self {
+	fn new(machine: Machine) -> Self {
 		let flag = Arc::new(Flag(AtomicBool::new(true)));
 		Self {
-			driver,
+			machine,
 			waiter: kio::Waiter::new(flag.clone().into()),
 			flag,
 			due: None,
@@ -286,9 +336,9 @@ impl Running {
 		if self.ended || !(self.flag.0.swap(false, Ordering::SeqCst) || due) {
 			return false;
 		}
-		match self.driver.poll(now, &self.waiter) {
+		match (self.machine)(now, &self.waiter) {
 			Ok(due) => self.due = due,
-			Err(_) => self.ended = true,
+			Err(()) => self.ended = true,
 		}
 		true
 	}
@@ -312,6 +362,17 @@ impl World {
 			running: Vec::new(),
 			nodes: Vec::new(),
 		}
+	}
+
+	fn run(&mut self, machine: Machine) {
+		self.running.push(Running::new(machine));
+	}
+
+	/// The switch of a relay, or of an end that forwards nothing.
+	fn switch(&mut self, relay: Option<NodeId>) -> Switch {
+		let (switch, mut timers) = Switch::new(relay, self.now);
+		self.run(Box::new(move |now, waiter| Ok(timers.poll(now, waiter))));
+		switch
 	}
 
 	fn node(&mut self, id: u64, forwards: bool) -> Node {
@@ -391,9 +452,15 @@ pub fn kixel_link(data: &[u8]) {
 	};
 	let router = world.node(1, true);
 	let attach = Attach::new(router.clone()).with_hidden(shape & 2 != 0);
+	let switch = world.switch(Some(node_id(1)));
+	let role = match (shape & 0x80 != 0, client) {
+		(true, _) => Role::Mesh,
+		(false, true) => Role::Client,
+		(false, false) => Role::Relay(Arc::new(|path| (path.as_str() != "c").then(Metadata::default))),
+	};
 	let mut config = Config::new()
 		.with_service(Service::Moq, attach)
-		.with_service(Service::Stream, Attach::new(world.node(1, true)))
+		.with_service(Service::Stream, Attach::new(switch.node().clone()))
 		.with_limits(limits);
 	if shape & 4 != 0 {
 		config = config.with_node(node_id(1));
@@ -435,12 +502,25 @@ pub fn kixel_link(data: &[u8]) {
 		}
 	};
 	let Ok((link, driver)) = started else { return };
-	world.running.push(Running::new(driver));
-	world.settle();
+	let at = world.running.len();
+	world.run(link_driver(driver));
 	let service = link.service(Service::Moq).expect("attached above");
+	let tunnels = stream::Config::new(role).with_limits(stream::Limits { tunnels: 3, buffer: 32 });
+	let (port, driver) = (switch.attach(
+		&link.service(Service::Stream).expect("attached above"),
+		tunnels,
+		world.now,
+	))
+	.expect("a link of this switch");
+	world.run(stream_driver(driver));
+	world.settle();
+	let acceptor = switch
+		.accept(Accepting::new(Path::new("a").expect("a valid path")).with_identity("t".parse().expect("valid")))
+		.expect("its only claim");
+	let (mut answers, mut sends, mut recvs) = (Vec::new(), Vec::new(), Vec::new());
 	let mut presented = Vec::new();
 	let mut issued = Vec::new();
-	while !input.done() && !world.running[0].ended {
+	while !input.done() && !world.running[at].ended {
 		match input.below(16) {
 			0 => link.grant(input.grant()),
 			1 => router.own(Filing::default(), cast(input.path()), Change::Live(attrs(1))),
@@ -456,9 +536,47 @@ pub fn kixel_link(data: &[u8]) {
 					add: vec![input.path()],
 				});
 			}
+			14 => {
+				let dial = Dial::new(input.path());
+				if let Ok(dialed) = port.dial(dial) {
+					sends.push(dialed.send);
+					answers.push(dialed.answer);
+				}
+			}
+			15 => {
+				if let Poll::Ready(tunnel) = acceptor.poll_accept(&noop()) {
+					assert!(tunnel.path().strip_prefix(tunnel.prefix()).is_some());
+					match input.below(4) {
+						0 => tunnel.refuse(RefuseCode(input.u8().into())),
+						_ => {
+							let (send, recv) = tunnel.accept();
+							sends.push(send);
+							recvs.push(recv);
+						}
+					}
+				}
+			}
 			_ => raw.act(&mut input),
 		}
 		world.settle();
+		// Its own ends keep up, so that only what the peer does stalls a tunnel.
+		answers.retain_mut(|answer| match answer.poll_accepted(&noop()) {
+			Poll::Ready(recv) => {
+				recvs.extend(recv);
+				false
+			}
+			Poll::Pending => true,
+		});
+		sends.retain_mut(|send| !matches!(send.poll_write(&noop(), b"tunnel"), Poll::Ready(Err(_))));
+		recvs.retain_mut(|recv| {
+			loop {
+				match recv.poll_read_chunk(&noop(), usize::MAX) {
+					Poll::Ready(Ok(Some(_))) => {}
+					Poll::Ready(_) => break false,
+					Poll::Pending => break true,
+				}
+			}
+		});
 		while let Poll::Ready(Ok(auth)) = link.poll_auth(&noop()) {
 			match input.flag() {
 				true => issued.push(auth.grant(input.grant())),
@@ -468,10 +586,16 @@ pub fn kixel_link(data: &[u8]) {
 		serve(&service, &mut BTreeMap::new());
 		world.settle();
 	}
-	let live = service.node().clone();
+	let live = (service.node().clone(), switch);
 	drop((link, service, presented, issued));
 	world.settle();
-	assert!(world.running[0].ended, "nothing holds the link");
+	assert!(
+		world.running[at..].iter().all(|running| running.ended),
+		"nothing holds the link"
+	);
+	for send in sends {
+		assert!(send.poll_closed(&noop()).is_ready(), "its tunnels end with it");
+	}
 	drop(live);
 }
 
@@ -505,6 +629,32 @@ impl Peer {
 	fn write(&mut self, at: usize, bytes: &[u8]) {
 		if let Some(stream) = self.uni.get_mut(at) {
 			let _ = stream.poll_write(&noop(), bytes);
+		}
+	}
+
+	/// Dial, or answer what the link dialed.
+	fn tunnel(&mut self, input: &mut Input<'_>, dials: bool) {
+		if !dials {
+			let verdict = match input.below(3) {
+				0 => wire::Verdict::Refuse(RefuseCode(input.u8().into())),
+				_ => wire::Verdict::Accept,
+			};
+			let at = usize::from(input.u8()) % self.accepted.len().max(1);
+			if let (Some((send, _)), Ok(bytes)) = (self.accepted.get_mut(at), verdict.to_vec()) {
+				let _ = send.poll_write(&noop(), &bytes);
+			}
+			return;
+		}
+		let dial = wire::Dial {
+			path: input.path(),
+			identity: input.flag().then(|| "t".parse().expect("a valid Identity")),
+			node: None,
+			protocol: String::new(),
+			metadata: Ok(input.flag().then(Metadata::default)),
+		};
+		self.open(Service::Stream.id());
+		if let (Some((send, _)), Ok(bytes)) = (self.bi.last_mut(), dial.to_vec()) {
+			let _ = send.poll_write(&noop(), &bytes);
 		}
 	}
 
@@ -580,6 +730,7 @@ impl Peer {
 				let payload = input.bytes(64).to_vec();
 				let _ = self.session.send_datagram(payload.into(), Default::default());
 			}
+			kind @ (14 | 15) => self.tunnel(input, kind == 14),
 			_ => {
 				let msg = message(input);
 				let at = at(input, self.uni.len());
@@ -746,13 +897,13 @@ pub fn kixel_claims(data: &[u8]) {
 	});
 	let [client, server] = configs;
 	let (client, driver) = link::connect(near, client, world.now).expect("a valid config");
-	world.running.push(Running::new(driver));
+	world.run(link_driver(driver));
 	world.settle();
 	let Poll::Ready(Ok(request)) = Accept::new(far).poll_request(&noop()) else {
 		panic!("the client sent its SETUP");
 	};
 	let (server, driver) = request.ok(server, world.now).expect("a valid config");
-	world.running.push(Running::new(driver));
+	world.run(link_driver(driver));
 	let mut hidden = hidden.into_iter();
 	let mut ends = [client, server].map(|link| End {
 		service: link.service(Service::Moq).expect("attached above"),

@@ -237,7 +237,7 @@ async fn a_websocket_dial_names_its_refused_address() {
 			websocket: record.arm(Transport::WebSocket),
 		};
 		let alpns = client.versions.alpns();
-		let dial = client.websocket_dial(&alpns);
+		let dial = client.websocket_dial(&alpns, &client.qmux);
 		let refused = tokio::sync::Notify::new();
 		let websocket = async {
 			let dialed = dial.connect(url.clone().into(), &arms.websocket).await;

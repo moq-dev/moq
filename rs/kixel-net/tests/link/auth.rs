@@ -97,6 +97,44 @@ fn credentials_add_up_and_come_and_go() {
 	assert_eq!(pair.server.issued(), all(&["base"]));
 }
 
+/// Whoever decides on a link can do so without its transport, and without keeping it open.
+#[test]
+fn a_link_is_decided_apart_from_its_transport() {
+	let mut world = World::new();
+	let pair = world.link(Config::new(), |_| Config::new());
+	let control = pair.server.control();
+	control.grant(Grant::default().with_dial(prefix("a")));
+	let presented = pair.client.present(credential("x"));
+	world.settle();
+	assert_eq!(pair.client.granted(), Grant::default().with_dial(prefix("a")));
+	let issued = ready(control.poll_auth(&noop()))
+		.unwrap()
+		.grant(Grant::default().with_dial(prefix("x")));
+	#[cfg(feature = "async")]
+	let mut withdrawn = std::pin::pin!(issued.withdrawn());
+	assert!(issued.poll_withdrawn(&noop()).is_pending());
+	drop(presented);
+	world.settle();
+	assert!(issued.poll_withdrawn(&noop()).is_ready());
+	#[cfg(feature = "async")]
+	assert!(noop().poll_future(withdrawn.as_mut()).is_ready());
+
+	let _presented = pair.client.present(credential("y"));
+	world.settle();
+	let asking = ready(control.poll_auth(&noop())).unwrap();
+	assert!(asking.poll_withdrawn(&noop()).is_pending() && control.poll_closed(&noop()).is_pending());
+	drop(pair.server);
+	world.settle();
+	assert!(asking.poll_withdrawn(&noop()).is_ready());
+	assert!(matches!(
+		ready(control.poll_closed(&noop())),
+		Error::Closed {
+			code: CloseCode::NO_ERROR,
+			..
+		}
+	));
+}
+
 /// A grant that expires earns nothing past its time, on both ends, and a fresh one does again.
 #[test]
 fn a_grant_lapses() {

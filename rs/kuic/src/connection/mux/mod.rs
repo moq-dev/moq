@@ -120,6 +120,11 @@ impl Config {
 		limit(self.limits.stream_receive_window, 256 << 10)
 	}
 
+	fn initial_bidi_window(&self) -> VarInt {
+		let window = self.stream_receive_window();
+		limit(self.limits.initial_bidi_window, window.into_inner()).min(window)
+	}
+
 	fn send_window(&self) -> u64 {
 		self.limits.send_window.map_or(8 << 20, NonZeroU64::get)
 	}
@@ -205,6 +210,7 @@ impl Connection {
 			config.stream_receive_window(),
 		);
 		streams.set_ordered();
+		streams.set_initial_bidi_window(config.initial_bidi_window());
 		let timer = Timer::new(config.handshake_timeout, config.limits.ping_interval, now);
 		Self {
 			side,
@@ -603,8 +609,8 @@ impl Connection {
 			VarInt::from_u64(timeout.as_millis() as u64).unwrap_or(VarInt::MAX)
 		});
 		tp.initial_max_data = config.receive_window();
-		tp.initial_max_stream_data_bidi_local = config.stream_receive_window();
-		tp.initial_max_stream_data_bidi_remote = config.stream_receive_window();
+		tp.initial_max_stream_data_bidi_local = config.initial_bidi_window();
+		tp.initial_max_stream_data_bidi_remote = config.initial_bidi_window();
 		tp.initial_max_stream_data_uni = config.stream_receive_window();
 		tp.initial_max_streams_bidi = config.max_streams();
 		tp.initial_max_streams_uni = config.max_streams();

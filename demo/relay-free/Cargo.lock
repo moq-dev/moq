@@ -1311,6 +1311,7 @@ dependencies = [
  "rand",
  "serde",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -1662,6 +1663,7 @@ dependencies = [
  "humantime",
  "humantime-serde",
  "kio",
+ "kixel-net",
  "kongest",
  "kuic",
  "kuic-sock",

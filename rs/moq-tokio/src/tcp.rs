@@ -300,11 +300,27 @@ impl TlsAcceptor {
 	/// the config's verifier accepted, as the server's own `tls://` listener does.
 	/// The listen timeout bounds the handshake from this call, and `active` keeps
 	/// the connection counted toward the drain.
+	///
+	/// Fails for a client that negotiated a [`link`](crate::link), which [`Self::accept_peer`]
+	/// takes.
 	pub async fn accept<T>(
 		&self,
 		stream: tokio_rustls::server::TlsStream<T>,
 		active: kuic_sock::admission::Admitted,
 	) -> crate::Result<crate::server::Request>
+	where
+		T: tokio::io::AsyncRead + tokio::io::AsyncWrite + AsRef<tokio::net::TcpStream> + Send + Unpin + 'static,
+	{
+		let peer = self.accept_peer(stream, active).await?;
+		peer.moq().ok_or(crate::Error::UnexpectedLink)
+	}
+
+	/// Like [`Self::accept`], handing out links beside MoQ sessions.
+	pub async fn accept_peer<T>(
+		&self,
+		stream: tokio_rustls::server::TlsStream<T>,
+		active: kuic_sock::admission::Admitted,
+	) -> crate::Result<crate::server::Peer>
 	where
 		T: tokio::io::AsyncRead + tokio::io::AsyncWrite + AsRef<tokio::net::TcpStream> + Send + Unpin + 'static,
 	{
@@ -324,7 +340,7 @@ impl TlsAcceptor {
 			};
 			let session = crate::server::within(deadline, handshake).await?;
 			let incoming = crate::server::Incoming::tcp(&session, Some(&self.tls), remote, local, deadline, active);
-			crate::server::Request::accept_qmux(&self.server, session, incoming).await
+			crate::server::Peer::accept_qmux(&self.server, session, incoming).await
 		})
 		.await
 	}

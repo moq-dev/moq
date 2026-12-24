@@ -307,7 +307,10 @@ impl Builder {
 	}
 
 	/// Finish the web server, its state fixed from here on.
-	pub fn build(self) -> Web {
+	pub fn build(mut self) -> Web {
+		if let Some(link) = self.state.cluster.links(self.state.quic.receive_window) {
+			self.state.quic.initial_bidi_window = link.initial_window;
+		}
 		Web {
 			state: Arc::new(self.state),
 			config: self.config,
@@ -781,7 +784,7 @@ impl WebAcceptor {
 		}
 	}
 
-	/// Run a `tls://` connection as a MoQ session on its own task, past the idle
+	/// Run a `tls://` connection as a session on its own task, past the idle
 	/// deadline that bounds this acceptor.
 	fn serve_qmux(&self, stream: Box<tokio_rustls::server::TlsStream<crate::listener::Accepted>>) {
 		let Some(acceptor) = self.tls.as_ref().and_then(|tls| tls.qmux.clone()) else {
@@ -800,17 +803,21 @@ impl WebAcceptor {
 			return;
 		};
 		tokio::spawn(crate::task::boxed(async move {
-			let Some(request) = state.shutdown.until_deadline(acceptor.accept(*stream, active)).await else {
+			let Some(peer) = state
+				.shutdown
+				.until_deadline(acceptor.accept_peer(*stream, active))
+				.await
+			else {
 				return;
 			};
-			let request = match request {
-				Ok(request) => request,
+			let peer = match peer {
+				Ok(peer) => peer,
 				Err(err) => {
 					tracing::debug!(%err, "failed to accept tls:// on the HTTPS listener");
 					return;
 				}
 			};
-			crate::connection::Connection::new(request, state.cluster.clone(), state.auth.clone())
+			crate::connection::Connection::peer(peer, state.cluster.clone(), state.auth.clone())
 				.with_id(state.cluster.next_connection_id())
 				.with_shutdown(state.shutdown.clone())
 				.with_sessions(state.sessions.clone())

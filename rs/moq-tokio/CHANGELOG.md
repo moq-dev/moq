@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Client::link` reaches a server for a [`kixel_net::link`](https://docs.rs/kixel-net) (experimental `kixel-00-wip`), and `server::Config::link` takes them beside MoQ sessions, handed out by `Listener::accept_peer`, on QUIC, WebTransport, TCP, TLS, Unix sockets, and WebSocket. `Listener::accept` still returns MoQ sessions only, and turns links away.
 - `quic::demux::WebRtc::local_addr` reports the shared port's address, so a WebRTC stack fed from it can advertise that port.
 - `server::Request::qmux_pacer` returns live send and receive limits for QMux sessions.
 - `server::Request::with_allocator` hands an accepted session the allocator its publishers reserve on.
@@ -28,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A WebTransport client that offers several protocols gets the server's most preferred one, as raw QUIC and WebSocket clients do, rather than the first of its own list the server knows.
 - WebSocket dials race the host's addresses and report each one that failed, as QUIC and TCP dials do. `connect.race` and `connect.resolution_delay` now apply to them.
 - Dedicated `tls://` listeners now report the negotiated ALPN in `Request::link().alpn`. Plain `tcp://` still reports `None`.
 - `Client::close` closes every QUIC endpoint when called, and the returned future only waits for the closes to go out, so the client's close stands over the cancel of a session dropped just before it.

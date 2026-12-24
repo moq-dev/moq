@@ -628,11 +628,13 @@ impl Client {
 		endpoints.dialed.push(conn);
 	}
 
+	/// Reach `addr`, offering `alpns` and starting each bidirectional stream with `initial_window`.
 	pub async fn connect(
 		&self,
 		tls: &rustls::ClientConfig,
 		addr: crate::connect::Addr,
-		versions: &moq_net::Versions,
+		alpns: &[&str],
+		initial_window: Option<std::num::NonZeroU64>,
 		arm: crate::failover::Arm,
 	) -> Result<crate::client::Reached<web::Session>> {
 		let mut url = addr.url().clone();
@@ -701,19 +703,18 @@ impl Client {
 			url.set_scheme("https").expect("failed to set scheme");
 		}
 
-		let alpns: Vec<Vec<u8>> = match url.scheme() {
+		config.alpn_protocols = match url.scheme() {
 			"https" => vec![web::ALPN.as_bytes().to_vec()],
-			"moqt" | "moql" => versions.alpns().iter().map(|alpn| alpn.as_bytes().to_vec()).collect(),
+			"moqt" | "moql" => alpns.iter().map(|alpn| alpn.as_bytes().to_vec()).collect(),
 			_ => return Err(Error::InvalidScheme),
 		};
-
-		config.alpn_protocols = alpns;
 		if let Some(keylog) = &self.keylog {
 			config.key_log = keylog.clone();
 		}
 
 		let mut config = driver::client::Config::new(Arc::new(config));
 		config.transport = self.transport.clone();
+		config.transport.limits.initial_bidi_window = initial_window;
 
 		tracing::debug!(peer = %crate::connect::Endpoint(&url), "connecting");
 
@@ -734,7 +735,7 @@ impl Client {
 		let session = match url.scheme() {
 			"https" => {
 				let mut request = web::ConnectRequest::new(url.clone());
-				for protocol in versions.alpns() {
+				for protocol in alpns {
 					request = request.with_protocol(protocol.to_string());
 				}
 				web::Session::connect(connection, request)
@@ -968,7 +969,9 @@ impl PreHandshakeAdmission {
 
 pub(crate) struct Options {
 	pub config: listen::Config,
-	pub quic: crate::quic::Config,
+	pub quic: Resolved,
+	/// The application protocols offered, most preferred first.
+	pub alpns: Vec<&'static str>,
 	pub member: Option<listen::Socket>,
 	pub tls: crate::tls::Serve,
 	pub demux: super::demux::Demux,
@@ -982,13 +985,13 @@ impl Server {
 		let Options {
 			config,
 			quic,
+			alpns,
 			member,
 			tls: served,
 			demux,
 			#[cfg(feature = "test-support")]
 			sim,
 		} = options;
-		let quic = quic.resolve();
 		let mut transport = transport(&quic, "server")?;
 		// Held back until admission, when moq-net opens the configured window
 		// (`moq_net::Server::with_receive_window`).
@@ -1001,12 +1004,7 @@ impl Server {
 			.map(Arc::new);
 
 		// H3 is last because it requires WebTransport framing which not all H3 endpoints support.
-		let mut alpns: Vec<Vec<u8>> = config
-			.versions()
-			.alpns()
-			.iter()
-			.map(|alpn| alpn.as_bytes().to_vec())
-			.collect();
+		let mut alpns: Vec<Vec<u8>> = alpns.iter().map(|alpn| alpn.as_bytes().to_vec()).collect();
 		alpns.push(web::ALPN.as_bytes().to_vec());
 
 		let mut tls = (*served.config(alpns)?).clone();
@@ -1269,6 +1267,10 @@ pub(crate) fn accept(
 			alpn: None,
 		};
 
+		// The handshake picked it on the ClientHello that just arrived. A client may hold back its
+		// CONNECT past any number of reloads.
+		let certificate = tls.certificate(link.server_name.as_deref());
+
 		match alpn.as_str() {
 			web::ALPN => {
 				// Start HTTP/3 before the handshake completes, so our SETTINGS go out as 0.5-RTT
@@ -1295,9 +1297,11 @@ pub(crate) fn accept(
 
 				let mut response = web::ConnectResponse::new(http::StatusCode::OK);
 				let mut link = link;
-				if let Some(protocol) = request.request().protocols.iter().find(|p| alpns.contains(&p.as_str())) {
-					response = response.with_protocol(protocol);
-					link.alpn = Some(protocol.clone());
+				// The server's preference decides, as it does for raw QUIC's ALPN.
+				let offered = &request.request().protocols;
+				if let Some(protocol) = alpns.iter().find(|alpn| offered.iter().any(|p| p == *alpn)) {
+					response = response.with_protocol(*protocol);
+					link.alpn = Some(protocol.to_string());
 				}
 				let session = request
 					.respond(response)
@@ -1307,14 +1311,14 @@ pub(crate) fn accept(
 					session,
 					url,
 					identity,
+					certificate,
 					authority,
 					link,
 				})
 			}
-			// Recognize any moq ALPN this server actually offered (its configured versions),
-			// not the global default set. rustls only negotiates an ALPN the server offered, so
-			// this also covers versions omitted from `moq_net::ALPNS` but enabled
-			// in this server's configuration.
+			// Recognize any ALPN this server actually offered, not the global default set. rustls
+			// only negotiates an ALPN the server offered, so this also covers versions omitted from
+			// `moq_net::ALPNS` but enabled in this server's configuration.
 			alpn if alpns.contains(&alpn) => {
 				let conn = conn.await.map_err(|err| Error::Establish(crate::error::message(err)))?;
 				tracing::Span::current().record("id", conn.stable_id());
@@ -1328,6 +1332,7 @@ pub(crate) fn accept(
 					session,
 					url: None,
 					identity,
+					certificate,
 					authority,
 					link: crate::server::Link {
 						alpn: Some(alpn.to_string()),

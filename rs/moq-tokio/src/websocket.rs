@@ -208,7 +208,16 @@ pub struct Setup {
 
 impl Setup {
 	/// Read SETUP by the accept deadline, leaving admission to the returned request.
+	///
+	/// Fails for an upgrade that negotiated a [`link`](crate::link), which [`Self::read_peer`]
+	/// takes.
 	pub async fn read(self) -> crate::Result<crate::server::Request> {
+		self.read_peer().await?.moq().ok_or(crate::Error::UnexpectedLink)
+	}
+
+	/// Like [`Self::read`], for an HTTP server that takes links too, whose subprotocol is
+	/// `qmux-01.` and [`kixel_net::ALPN`].
+	pub async fn read_peer(self) -> crate::Result<crate::server::Peer> {
 		crate::runtime::scope(crate::server::accept_websocket(
 			self.session,
 			self.options,
@@ -664,12 +673,12 @@ async fn upgrade<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, request: &ht
 	}
 }
 
-/// The QMux drafts a moq ALPN is allowed to ride on, for [`supported_subprotocols`].
+/// The QMux drafts an ALPN is allowed to ride on, for [`supported_subprotocols`].
 ///
-/// moq-transport-18 and newer require qmux-01, so we never pair them with qmux-00.
+/// moq-transport-18 and newer require qmux-01, as links do, so we never pair them with qmux-00.
 /// This mirrors the policy in `js/net`'s `connect.ts`. Every other ALPN returns
 /// `&[]`, meaning every draft qmux knows about.
-const QMUX01_ONLY_ALPNS: &[&str] = &["moqt-18", "moqt-20", "moqt-22", "moqt-23"];
+const QMUX01_ONLY_ALPNS: &[&str] = &["moqt-18", "moqt-20", "moqt-22", "moqt-23", kixel_net::ALPN];
 
 fn qmux_versions_for(alpn: &str) -> &'static [qmux::Version] {
 	if QMUX01_ONLY_ALPNS.contains(&alpn) {
@@ -773,11 +782,11 @@ impl Listener {
 		Ok(self)
 	}
 
-	/// Accept `versions`, a [`crate::Server`]'s `listen.version`, unless
+	/// Accept `alpns`, those a [`crate::Server`] offers, unless
 	/// [`with_protocols`](Self::with_protocols) already named the subprotocols.
-	pub(crate) fn with_versions(mut self, versions: &moq_net::Versions) -> Self {
+	pub(crate) fn with_alpns(mut self, alpns: &[&str]) -> Self {
 		if self.protocols.is_none() {
-			self.protocols = Some(supported_subprotocols(&versions.alpns()));
+			self.protocols = Some(supported_subprotocols(alpns));
 		}
 		self
 	}
@@ -937,7 +946,7 @@ fn websocket_request_url(request: &tungstenite::handshake::server::Request) -> O
 	Url::parse(&format!("ws://{host}{uri}")).ok()
 }
 
-/// WebSocket subprotocols accepted for the given MoQ ALPNs, in preference order.
+/// WebSocket subprotocols accepted for the given ALPNs, in preference order.
 fn supported_subprotocols(alpns: &[&str]) -> Vec<String> {
 	let mut protocols = Vec::new();
 	for &alpn in alpns {
@@ -954,7 +963,10 @@ fn supported_subprotocols(alpns: &[&str]) -> Vec<String> {
 				.map(|version| format!("{}{alpn}", version.prefix())),
 		);
 	}
-	protocols.extend(qmux::Version::ALL.iter().map(|version| version.alpn().to_string()));
+	// A bare QMux version leaves the protocol to MoQ's SETUP, which a link does not have.
+	if alpns.iter().any(|&alpn| alpn != kixel_net::ALPN) {
+		protocols.extend(qmux::Version::ALL.iter().map(|version| version.alpn().to_string()));
+	}
 	protocols
 }
 
@@ -1397,7 +1409,7 @@ mod tests {
 	}
 
 	#[test]
-	fn moqt_18_and_newer_pin_to_qmux01() {
+	fn moqt_18_and_newer_and_links_pin_to_qmux01() {
 		// The literals in `qmux_versions_for` must stay the IETF draft ALPNs;
 		// otherwise the pin silently stops matching.
 		let drafts: Vec<_> = [
@@ -1408,6 +1420,7 @@ mod tests {
 		]
 		.into_iter()
 		.map(|name| name.parse::<moq_net::Version>().unwrap().alpn())
+		.chain([kixel_net::ALPN])
 		.collect();
 		assert_eq!(QMUX01_ONLY_ALPNS, drafts);
 		for &alpn in QMUX01_ONLY_ALPNS {
@@ -1420,6 +1433,7 @@ mod tests {
 				assert!(qmux_versions_for(alpn).is_empty(), "{alpn} should not be pinned");
 			}
 		}
+		assert_eq!(supported_subprotocols(crate::link::ALPNS), ["qmux-01.kixel-00-wip"]);
 	}
 }
 

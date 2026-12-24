@@ -36,7 +36,7 @@ git history.
 Decided 2026-12-06 (maintainer, `/quest-plan` in [moq-dev/moq#10845](https://github.com/moq-dev/moq/pull/10845)):
 ✅ deleting `PROXY` inside MoQ stands, but the `draft-lcurley-moq-socket` rationale above
 is superseded: hop-by-hop unicast `stream` and `datagram` forwarding now lives in
-`rs/kixel-net` ([unicast-stream](/quest/0.22.x/kixel-net/unicast-stream.md) and [unicast-datagram](/quest/0.23/kixel-net/unicast-datagram.md), `kixel-00-wip`, outside MoQ)
+`rs/kixel-net` (`kixel_net::stream` and [unicast-datagram](/quest/0.23/kixel-net/unicast-datagram.md), `kixel-00-wip`, outside MoQ)
 behind explicit `dial`/`accept` grants, and `draft-lcurley-moq-socket` is dropped from
 IETF submission.
 

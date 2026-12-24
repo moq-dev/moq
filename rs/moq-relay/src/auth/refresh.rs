@@ -11,12 +11,12 @@ use futures::{
 };
 use moq_net::{SessionError, auth, setup::Role};
 
-use super::{Caps, Ended, Grant, Granted, Pacer, Source, Verdict, caps, lease, metadata};
+use super::{Caps, Ended, Grant, Granted, Pacer, Source, Verdict, caps, issue, lease, metadata};
 
 /// A connection owns its lifecycle while each credential owns only its grant.
 pub(super) struct Refresh {
-	handle: auth::Handle,
-	requests: auth::Requests,
+	handle: issue::Handle,
+	requests: issue::Requests,
 	requests_open: bool,
 	owner: lease::Consumer,
 	source: Option<Box<Source>>,
@@ -70,7 +70,7 @@ type Settling = BoxFuture<'static, ()>;
 /// The decider's answer to a token the peer still presents.
 struct Verified {
 	id: u64,
-	request: auth::Request,
+	request: issue::Request,
 	result: Result<lease::Consumer, super::Error>,
 	/// [`Refresh::pushes`] when the decider was asked.
 	pushes: u64,
@@ -79,7 +79,7 @@ struct Verified {
 /// A token waiting for a verification slot.
 struct Waiting {
 	id: u64,
-	request: auth::Request,
+	request: issue::Request,
 	facts: moq_auth::Request,
 	/// When its admission times out, counted from its arrival.
 	deadline: kio::clock::Instant,
@@ -87,7 +87,7 @@ struct Waiting {
 
 impl Waiting {
 	fn withdrawn(&self) -> bool {
-		self.request.closed().now_or_never().is_some()
+		self.request.withdrawn()
 	}
 }
 
@@ -181,7 +181,7 @@ struct Credential {
 
 /// A credential's grant on one of the peer's AUTH streams.
 struct Issued {
-	grant: auth::Issued,
+	grant: issue::Issued,
 	_withdrawal: Armed,
 }
 
@@ -236,8 +236,8 @@ impl Credential {
 impl Refresh {
 	pub(super) fn new(
 		lease: &mut super::Lease,
-		handle: auth::Handle,
-		requests: auth::Requests,
+		handle: issue::Handle,
+		requests: issue::Requests,
 		role: Option<Role>,
 	) -> Result<Self, moq_net::Error> {
 		let initial = Credential::new(lease.consumer.clone());
@@ -277,10 +277,12 @@ impl Refresh {
 		if !this.valid(&initial.grant) {
 			return Err(moq_net::Error::Stream(moq_net::StreamError::Unauthorized));
 		}
-		// A gateway's transport took the caps the lease was built with, so a grant that
-		// changed them since reaches it here rather than with the window.
-		if let Some(pacer @ Pacer::Gateway(_)) = &this.pacer
+		// A gateway's transport, and a link's, took the caps the lease was built with, so a grant
+		// that changed them since reaches it here rather than with the window.
+		let paced = matches!(this.pacer, Some(Pacer::Gateway(_))) || matches!(this.handle, issue::Handle::Link(_));
+		if paced
 			&& caps != lease.caps
+			&& let Some(pacer) = &this.pacer
 		{
 			pacer.pace(caps);
 		}
@@ -325,11 +327,11 @@ impl Refresh {
 	fn issue(
 		withdrawals: &Withdrawals,
 		(id, credential): (u64, &mut Credential),
-		(stream, request): (u64, auth::Request),
+		(stream, request): (u64, issue::Request),
 		role: Option<Role>,
 	) {
 		let grant = request.accept(credential.wire(role));
-		let closed = grant.closed();
+		let closed = grant.withdrawn();
 		let (watch, handle) = futures::future::abortable(
 			async move {
 				closed.await;
@@ -412,6 +414,9 @@ impl Refresh {
 	/// The caps cover every live credential, request tokens included: each is a grant the
 	/// decider issued to this connection.
 	fn authorize(&mut self) {
+		// Ahead of the grant, so no tunnel a wider one lets through finds nothing said of it.
+		let live = self.credentials.iter();
+		(self.metadata).set(live.map(|(id, held)| (held.presented(id), &held.grant.dial, &held.metadata)));
 		let connection = self.connection.and_then(|id| self.credentials.get_mut(id));
 		let mut connection = connection.map_or_else(auth::Grant::default, |held| held.wire(self.role));
 		// The credential's own timer removes it; the session's limit has no deadline of its own.
@@ -422,8 +427,6 @@ impl Refresh {
 		let dial = live().flat_map(|grant| grant.dial.iter().cloned()).collect();
 		let accept = live().flat_map(|grant| grant.accept.iter().cloned()).collect();
 		(self.admitted.dial, self.admitted.accept) = (dial, accept);
-		let live = self.credentials.iter();
-		(self.metadata).set(live.map(|(id, held)| (held.presented(id), &held.grant.dial, &held.metadata)));
 
 		// The last credential leaving ends the session, which needs no caps.
 		if self.credentials.is_empty() {
@@ -439,48 +442,60 @@ impl Refresh {
 		}
 	}
 
-	fn request(&mut self, request: auth::Request) {
-		if request.token().is_empty() {
-			// The connection's own lease answers an empty token while it lives, even
-			// after every earlier empty-token stream was withdrawn. One that asked for a
-			// reconnect still answers the first: the drain keeps its grant.
-			let ended = self.owner.closed().now_or_never();
-			let id = self.present();
-			if let Some(connection) = self.connection {
-				let held = self.credentials.get_mut(connection).expect("held until it ends");
-				let first = held.issued.is_empty();
-				if ended.is_none() || (first && ended == Some(lease::Reason::Reconnect)) {
-					// The first stream presents what admission did, so it counts from then.
-					let stream = if first { connection } else { id };
-					let before = held.presented(connection);
-					Self::issue(&self.withdrawals, (connection, held), (stream, request), self.role);
-					self.metadata.presented(before, stream);
-					return;
-				}
-			}
-			if let Some(reason) = ended {
-				let verdict = Verdict::of(reason, &self.owner);
-				request.reject(verdict.code(), "connection credential ended");
+	/// Answer the credential the session connected with, asked for again.
+	fn reissue(&mut self, request: issue::Request) {
+		// The connection's own lease answers it while it lives, even after every earlier such
+		// stream was withdrawn. One that asked for a reconnect still answers the first: the
+		// drain keeps its grant.
+		let ended = self.owner.closed().now_or_never();
+		let id = self.present();
+		if let Some(connection) = self.connection {
+			let held = self.credentials.get_mut(connection).expect("held until it ends");
+			let first = held.issued.is_empty();
+			if ended.is_none() || (first && ended == Some(lease::Reason::Reconnect)) {
+				// The first stream presents what admission did, so it counts from then.
+				let stream = if first { connection } else { id };
+				let before = held.presented(connection);
+				Self::issue(&self.withdrawals, (connection, held), (stream, request), self.role);
+				self.metadata.presented(before, stream);
 				return;
 			}
-			// The lease may have revalidated to a grant this session can no longer
-			// use while another credential keeps the session alive. Validate the
-			// exact snapshot that would be issued.
-			let mut credential = Credential::new(self.owner.clone());
-			if !self.valid(&credential.grant) {
-				let reason = match self.unenforced(&credential.grant) {
-					true => caps::UNENFORCED,
-					false => "connection credential no longer valid",
-				};
-				request.reject(SessionError::Unauthorized, reason);
-				return;
-			}
-			Self::issue(&self.withdrawals, (id, &mut credential), (id, request), self.role);
-			self.insert(id, credential);
-			self.connection = Some(id);
-			self.authorize();
 			return;
 		}
+		if let Some(reason) = ended {
+			let verdict = Verdict::of(reason, &self.owner);
+			request.reject(verdict.code(), "connection credential ended");
+			return;
+		}
+		// The lease may have revalidated to a grant this session can no longer
+		// use while another credential keeps the session alive. Validate the
+		// exact snapshot that would be issued.
+		let credential = Credential::new(self.owner.clone());
+		if !self.valid(&credential.grant) {
+			let reason = match self.unenforced(&credential.grant) {
+				true => caps::UNENFORCED,
+				false => "connection credential no longer valid",
+			};
+			request.reject(SessionError::Unauthorized, reason);
+			return;
+		}
+		self.connection = Some(id);
+		self.admit(id, credential, request);
+	}
+
+	/// Hold `credential`, and answer the `request` that presented it as `id` with its grant.
+	fn admit(&mut self, id: u64, credential: Credential, request: issue::Request) {
+		self.insert(id, credential);
+		// Ahead of the answer, so no tunnel it lets through finds nothing said of it.
+		self.authorize();
+		let credential = self.credentials.get_mut(id).expect("just inserted");
+		Self::issue(&self.withdrawals, (id, credential), (id, request), self.role);
+	}
+
+	fn request(&mut self, request: issue::Request) {
+		let Some(token) = request.token() else {
+			return self.reissue(request);
+		};
 		let Some(source) = self.source.as_ref() else {
 			request.reject(SessionError::Unsupported, "tokens are not verified in band");
 			return;
@@ -492,10 +507,7 @@ impl Refresh {
 		// The dialed query stays as dialed: the attached credential rides `token`,
 		// whatever bytes it holds.
 		let mut facts = source.request.clone();
-		facts.token = Some(moq_auth::Token::new(
-			moq_auth::Token::OUT_OF_BAND,
-			request.token().to_vec(),
-		));
+		facts.token = Some(moq_auth::Token::new(moq_auth::Token::OUT_OF_BAND, token.to_vec()));
 		if self.waiting.len() >= 2 * self.survivors.max(1) {
 			self.waiting.retain(|waiting| !waiting.withdrawn());
 			self.survivors = self.waiting.len();
@@ -558,7 +570,7 @@ impl Refresh {
 						(Err(super::timed_out()), Some(settling))
 					}
 				};
-				let verdict = request.closed().now_or_never().is_none().then_some(Verified {
+				let verdict = (!request.withdrawn()).then_some(Verified {
 					id,
 					request,
 					result,
@@ -600,7 +612,7 @@ impl Refresh {
 	pub(super) async fn ended(&mut self) -> Ended {
 		loop {
 			enum Event {
-				Request(Option<auth::Request>),
+				Request(Option<issue::Request>),
 				Verified(Option<Verified>, Option<Settling>),
 				Settled,
 				Expired,
@@ -661,18 +673,16 @@ impl Refresh {
 					// Validate the exact snapshot that is issued, not a later read.
 					let credential = result.map(Credential::new);
 					match credential {
-						Ok(mut credential) => match self.refusal(&credential.grant) {
+						Ok(credential) => match self.refusal(&credential.grant) {
 							None => {
 								// The answer may predate what a push since asked about.
 								if pushes != self.pushes.load(Ordering::Relaxed) {
 									credential.consumer.revalidate();
 								}
-								Self::issue(&self.withdrawals, (id, &mut credential), (id, request), self.role);
 								if !credential.grant.metadata.is_empty() {
 									log(self.source.as_deref(), &credential.grant.metadata);
 								}
-								self.insert(id, credential);
-								self.authorize();
+								self.admit(id, credential, request);
 							}
 							Some(refusal) => request.reject(SessionError::Unauthorized, refusal),
 						},
@@ -692,11 +702,13 @@ impl Refresh {
 						credential.metadata = Arc::new(metadata);
 					}
 					credential.grant = *grant;
+					Self::arm_changes(&self.changes, id, credential, consumer);
+					// Ahead of the streams' grants, as in `admit`.
+					self.authorize();
+					let credential = self.credentials.get_mut(id).expect("observed credential");
 					for issued in credential.issued.values() {
 						issued.grant.update(credential.wire(self.role));
 					}
-					Self::arm_changes(&self.changes, id, credential, consumer);
-					self.authorize();
 				}
 				// The connection lease asking for a reconnect drains the whole session, which
 				// keeps that credential's grant until the drain ends while the others stay
@@ -765,7 +777,7 @@ async fn changed(consumer: &mut lease::Consumer, expires: Option<kio::clock::Ins
 
 /// Refuse a token the decider did not admit. An auth server that could not decide
 /// is no verdict on the token, so the presenter may present it again.
-fn refuse(request: auth::Request, err: super::Error) {
+fn refuse(request: issue::Request, err: super::Error) {
 	match err {
 		super::Error::Unavailable(reason) => {
 			tracing::debug!(%reason, "in-band token not verified; auth server unavailable");
@@ -1331,7 +1343,7 @@ mod tests {
 		let server = tokio::spawn(crate::task::boxed(async move {
 			tokio::select! {
 				reason = lease.ended() => panic!("the replacement did not keep the session: {reason}"),
-				_ = closing => lease.close_session(&moq_net::Error::Session(moq_net::SessionError::Cancel), Default::default()),
+				_ = closing => drop(lease.close("closed", Default::default())),
 			}
 		}));
 
@@ -1675,7 +1687,7 @@ mod tests {
 			kio::wait(|waiter| draining.poll(waiter)).await.expect("GOAWAY");
 			let mut drain = tokio::spawn(async move {
 				if let Some(link) = link {
-					link.drain_dialed(Some(&client), None).await;
+					link.drain_dialed(Some(&client.clone().into()), None).await;
 				} else {
 					client.closed().await;
 				}

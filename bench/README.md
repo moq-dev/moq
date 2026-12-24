@@ -230,7 +230,14 @@ the run fails if one published more than a second after the subscription was req
 lost; losses within that second are its `skipped_groups`. `listed_ranges` sweeps the ranges one
 viewer's subscription lists (1, 10, 100, and the most `limits.client.ranges` allows) by what
 they ask for (history on a live track, history once it ended, or live joins), beside a viewer
-at the live edge, and fails unless every group they name arrives. Each case runs one
+at the live edge, and fails unless every group they name arrives. `tunnel_setup` dials 1:1
+tunnels (1, 64 at once) across relays (1, 2, 4) with each request sent beside its dial or once
+the tunnel is accepted, and fails unless every reply takes the one round trip, or two, that it
+says; it records each as delivery. `tunnel_bulk` sends bulk tunnels (1, 8, 64) of 64 and 512 KB
+through two relays to a client behind a 4 MB/s link with a second of queue, half of them
+unread until the rest are done, beside an interactive tunnel, and fails unless every byte
+arrives; it records the interactive round trips as delivery and the bulk's share of the link
+as `goodput_percent`. Each case runs one
 seed, `KIO_SIM_SEED` or the first default, since queueing alone draws nothing from it, and
 returns the relays' state, so `retained_bytes` reads what they hold once the run ends. It runs
 weekly in its own leg on x86-64, timing its head alone, since a paired run of calls this long

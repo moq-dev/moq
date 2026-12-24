@@ -23,7 +23,7 @@ Steps:
   - When a relay receives a valid `SUBSCRIBE_PATH` `P` containing its own `Node ID` (cycle detected) or with `P.len() >= MAX_HOPS` (cannot append `self` within `32` hops), reset that upstream subscribe stream (`CANCELLED`) and abort its upstream copy with `StreamError::Unroutable` without closing the link. This breaks simultaneous 3-relay cycles both while `Front` is active (`Front` strands the track off the looped copy at `rs/moq-net/src/model/front.rs:1015-1029,1073-1089` rather than immediately re-subscribing to the same source, failing over when another route is selected or ending once routes retract) and while draining a spliced copy after `Front::end`. Mixed `moq-lite-07`/`kixel-00-wip` bridges reset the path to `[self]` at each `moq-lite-07` hop, leaving `moq-lite-07` wire framing completely unchanged.
   - Have a closing link leave the broadcasts it served behind until another link serves them, as `lite/subscriber/routed.rs` does with `node::Stream::orphan` (`rs/moq-net/src/lite/subscriber/routed.rs:646`): `kixel_net::link` finishes the node's stream before its handles hear of the close, so it must take the orphans ahead of time. Keep `rs/moq-net/src/version.rs` (`Version`, `Draft`, `ALPNS`, `Version::ALL`) completely free of `kixel-00-wip`.
 - Bridge `kixel-00-wip` MoQ sessions, `moq-lite-07`, and `moq-transport` onto the same `kixel_net::route::Node` / `Origin` inside `rs/moq-net` (never branching on negotiated MoQ wire version outside `moq-net`, per `AGENTS.md`). Keep `rs/moq-net/src/lite/ietf.rs` (`draft-lcurley-moq-ietf`) working across `kixel-00-wip` MoQ relay hops so IETF `moq-transport` tracks preserve object IDs, properties, and `END_OF_GROUP`.
-- Attach the MoQ service onto `[kixel]`-enabled `kixel-00-wip` links in `rs/moq-relay` alongside `Service::Stream` so a single `kixel-00-wip` link simultaneously carries MoQ multicast (`0x20..0x2F`) and unicast `stream` (`0x10..0x1F`) under their independent grant scopes (`publish`/`subscribe` vs `dial`/`accept`).
+- Attach the MoQ service onto `[kixel]`-enabled `kixel-00-wip` links in `rs/moq-relay` alongside `Service::Stream` so a single `kixel-00-wip` link simultaneously carries MoQ multicast (`0x20..0x2F`) and unicast `stream` (`0x10..0x1F`) under their independent grant scopes (`publish`/`subscribe` vs `dial`/`accept`). Cluster peers then need one dial again, offering `[kixel-00-wip, moq-lite-07, ...]`: delete the separate tunnel link each peer gets until then (`rs/moq-relay/src/cluster/tunnels.rs`).
 - Add end-to-end integration tests verifying:
   - A unified `kixel-00-wip` link carrying simultaneous MoQ multicast fan-out and slow bulk unicast `stream` transfers (verifying zero media-cache eviction and independent grant enforcement).
   - Mixed `moq-lite-07` <-> `kixel-00-wip` relay bridging and multi-hop failover sharing one `kixel_net::route::Node`, plus `moq-transport` edge interop across a `kixel-00-wip` hop.
@@ -34,10 +34,6 @@ Steps:
 - Run `just check`, `just drafts check`, `just api-diff --deny --changed=origin/main`, and `just test interop --all`.
 
 Public API: additive `moq-net` Kixel MoQ-service registration APIs (no changes to `moq_net::Version`, `ALPNS`, `Versions::default()`, or default `moq-relay` behavior). Wire: MoQ service framing (`0x20..0x2F`, including downstream `SUBSCRIBE_PATH`) on unpublished `kixel-00-wip`; zero changes to `moq-lite-07`.
-
-## Required
-
-- [Native Service::Stream unicast forwarding](/quest/0.22.x/kixel-net/unicast-stream.md) - provides the `kixel-00-wip` link, transport-boundary `[kixel]` relay plumbing, and unicast `Service::Stream`
 
 ## Related
 

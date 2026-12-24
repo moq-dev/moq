@@ -14,6 +14,35 @@ use crate::{
 /// The session direction a client advertises in its SETUP (moq-lite-05+).
 pub use crate::lite::Role;
 
+/// The request target a client dialing `url` names in its SETUP, over a transport that carries no
+/// request URI of its own ([`Address::Setup`](crate::transport::Address::Setup)): the URL's path,
+/// plus `?` and the query when there is one (draft-ietf-moq-transport-22, section 9.1.2).
+///
+/// A `unix://` URL names its target in its `?path=` query, since its path is the socket file.
+/// `None` when the target is empty, which means the server's default path: a peer on published
+/// lite-05 rejects an empty value outright.
+#[cfg(feature = "async")]
+pub fn target(url: &url::Url) -> Option<String> {
+	let target = match url.scheme() {
+		// One form-encoded value, so a target with its own `?query` arrives percent-encoded.
+		"unix" => {
+			let mut target = url.query_pairs().find(|(k, _)| k == "path")?.1.into_owned();
+			if !target.is_empty() && !target.starts_with('/') {
+				target.insert(0, '/');
+			}
+			target
+		}
+		// A trailing `?` parses as an empty query, which is not a query: appending it
+		// would spell one target two ways.
+		_ => match url.query().filter(|query| !query.is_empty()) {
+			Some(query) => format!("{}?{}", url.path(), query),
+			None => url.path().to_owned(),
+		},
+	};
+
+	(!target.is_empty()).then(|| lite::encode_target(target))
+}
+
 // SETUP only carries negotiation parameters. Bound it independently of control messages.
 pub(crate) const MAX_SETUP_SIZE: usize = u16::MAX as usize;
 

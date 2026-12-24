@@ -40,7 +40,8 @@ pub(crate) async fn serve_ws(
 		.and_then(|Extension(admission)| admission.take())
 		.or_else(|| state.shutdown.admission.enter())
 		.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-	let protocol = negotiate_subprotocol(request.headers(), &versions)?;
+	let links = state.cluster.tunnels().is_some();
+	let protocol = negotiate_subprotocol(request.headers(), &versions, links)?;
 
 	let headers = request.headers();
 	let host = uri
@@ -120,7 +121,7 @@ fn switching_protocols(key: &HeaderValue, protocol: &str) -> Response {
 #[cfg(test)]
 pub(crate) static RECLAIMED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Reclaim the socket from under hyper's upgrade and serve a MoQ session on it.
+/// Reclaim the socket from under hyper's upgrade and serve a session on it.
 ///
 /// The relay's web listener hands hyper a classified plain or TLS stream, which comes back whole with
 /// whatever hyper read past the request, so qmux polls the socket directly rather than through
@@ -143,16 +144,16 @@ async fn serve_upgraded(
 }
 
 /// Establish QMux on `io` with its driver on the shared runtime, then read SETUP.
-async fn accept<S>(io: S, options: moq_tokio::websocket::Options) -> moq_tokio::Result<moq_tokio::server::Request>
+async fn accept<S>(io: S, options: moq_tokio::websocket::Options) -> moq_tokio::Result<moq_tokio::server::Peer>
 where
 	S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
 	let (setup, driver) = moq_tokio::websocket::accept(io, options).await?;
 	tokio::spawn(crate::task::boxed(driver));
-	setup.read().await
+	setup.read_peer().await
 }
 
-/// Run a MoQ session over the WebSocket on `io`, after `read`, the bytes hyper already
+/// Run a session over the WebSocket on `io`, after `read`, the bytes hyper already
 /// read past the request.
 ///
 /// A client sends no frame until it has the 101, so bytes already read past the request
@@ -168,18 +169,18 @@ where
 		);
 		return;
 	}
-	let Some(request) = state.shutdown.until_deadline(accept(io, options)).await else {
+	let Some(peer) = state.shutdown.until_deadline(accept(io, options)).await else {
 		return;
 	};
-	let request = match request {
-		Ok(request) => request,
+	let peer = match peer {
+		Ok(peer) => peer,
 		Err(err) => {
 			tracing::debug!(%err, "failed to accept WebSocket SETUP");
 			return;
 		}
 	};
 	// Numbered like a QUIC accept, so its `conn{id=...}` never reuses a QUIC one's id.
-	crate::connection::Connection::new(request, state.cluster.clone(), state.auth.clone())
+	crate::connection::Connection::peer(peer, state.cluster.clone(), state.auth.clone())
 		.with_id(state.cluster.next_connection_id())
 		.with_shutdown(state.shutdown.clone())
 		.with_sessions(state.sessions.clone())
@@ -199,8 +200,8 @@ where
 /// client MUST treat a missing `Sec-WebSocket-Protocol` response header as a
 /// failure anyway, so upgrading only wastes a connection that has already agreed
 /// on nothing. A client that offers none at all names no QMux version either.
-fn negotiate_subprotocol(headers: &HeaderMap, versions: &moq_net::Versions) -> Result<String, StatusCode> {
-	let supported = supported_subprotocols(versions);
+fn negotiate_subprotocol(headers: &HeaderMap, versions: &moq_net::Versions, links: bool) -> Result<String, StatusCode> {
+	let supported = supported_subprotocols(versions, links);
 	let requested = headers
 		.get_all(header::SEC_WEBSOCKET_PROTOCOL)
 		.iter()
@@ -236,8 +237,9 @@ const QMUX_VERSIONS: &[qmux::Version] = &[qmux::Version::QMux01, qmux::Version::
 /// Lite02 via SETUP-based negotiation.
 ///
 /// No moq-transport version pairs with qmux-00: every draft this build speaks is
-/// 18 or newer, and those require qmux-01.
-fn supported_subprotocols(versions: &moq_net::Versions) -> Vec<String> {
+/// 18 or newer, and those require qmux-01. A link, which `links` takes, does too, and goes
+/// after every MoQ version.
+fn supported_subprotocols(versions: &moq_net::Versions, links: bool) -> Vec<String> {
 	let mut out = Vec::new();
 	for version in versions.iter() {
 		for &qmux in QMUX_VERSIONS {
@@ -250,6 +252,9 @@ fn supported_subprotocols(versions: &moq_net::Versions) -> Vec<String> {
 				out.push(entry);
 			}
 		}
+	}
+	if links {
+		out.push(format!("{}{}", qmux::Version::QMux01.prefix(), kixel_net::ALPN));
 	}
 	for version in qmux::Version::ALL {
 		out.push(version.alpn().to_string());
@@ -298,7 +303,7 @@ mod tests {
 			.map(|name| name.parse::<moq_net::Version>().unwrap().alpn())
 			.collect();
 
-		let list = supported_subprotocols(&moq_net::Versions::default());
+		let list = supported_subprotocols(&moq_net::Versions::default(), false);
 
 		// Newest moq ALPN under the preferred prefix must come first so axum
 		// picks it whenever the client offers it.
@@ -340,7 +345,7 @@ mod tests {
 
 	#[test]
 	fn supported_subprotocols_only_lists_configured_alpns() {
-		let list = supported_subprotocols(&versions(&["moq-transport-18"]));
+		let list = supported_subprotocols(&versions(&["moq-transport-18"]), false);
 
 		assert!(list.contains(&"qmux-01.moqt-18".to_string()));
 		assert!(!list.contains(&"qmux-00.moqt-18".to_string()));
@@ -348,9 +353,28 @@ mod tests {
 		assert!(list.iter().all(|entry| !entry.contains("moqt-22")));
 	}
 
+	/// A link goes over QMux 1 alone, and only to a client that offers no MoQ version.
+	#[test]
+	fn supported_subprotocols_lists_links_after_every_moq_version() {
+		let versions = moq_net::Versions::default();
+		let link = format!("qmux-01.{}", kixel_net::ALPN);
+		let is_link = |entry: &&String| entry.ends_with(kixel_net::ALPN);
+		assert_eq!(
+			supported_subprotocols(&versions, false).iter().filter(is_link).count(),
+			0
+		);
+
+		let list = supported_subprotocols(&versions, true);
+		assert_eq!(list.iter().filter(is_link).collect::<Vec<_>>(), [&link]);
+		let select = |requested: &[&[u8]]| select_subprotocol(requested.iter().copied(), &list).cloned();
+		let moq = format!("qmux-01.{}", newest_moq_alpn());
+		assert_eq!(select(&[link.as_bytes(), moq.as_bytes()]), Some(moq));
+		assert_eq!(select(&[link.as_bytes(), b"qmux-01"]), Some(link.clone()));
+	}
+
 	#[test]
 	fn supported_subprotocols_preserves_moq_preference_across_qmux_versions() {
-		let list = supported_subprotocols(&versions(&["moq-lite-06", "moq-transport-18"]));
+		let list = supported_subprotocols(&versions(&["moq-lite-06", "moq-transport-18"]), false);
 		let preferred = list
 			.iter()
 			.position(|entry| entry == "qmux-00.moq-lite-06")
@@ -368,7 +392,7 @@ mod tests {
 
 	#[test]
 	fn select_subprotocol_requires_a_match_when_any_are_offered() {
-		let supported = supported_subprotocols(&moq_net::Versions::default());
+		let supported = supported_subprotocols(&moq_net::Versions::default(), false);
 		let known = supported.first().expect("no supported subprotocols").clone();
 		let select = |requested: &[&[u8]]| select_subprotocol(requested.iter().copied(), &supported).cloned();
 
@@ -449,7 +473,7 @@ mod tests {
 		);
 
 		// A supported identifier still upgrades.
-		let supported = supported_subprotocols(&moq_net::Versions::default());
+		let supported = supported_subprotocols(&moq_net::Versions::default(), false);
 		let known = supported.first().expect("no supported subprotocols");
 		let status = handshake_status(addr, Some(&format!("bogus-99, {known}"))).await;
 		assert!(
@@ -485,7 +509,7 @@ mod tests {
 			let tx = tx.clone();
 			async move {
 				let key = upgrade_key(&request).ok_or(StatusCode::BAD_REQUEST)?;
-				let wire = negotiate_subprotocol(request.headers(), &moq_net::Versions::default())?;
+				let wire = negotiate_subprotocol(request.headers(), &moq_net::Versions::default(), false)?;
 				let upgrade = hyper::upgrade::on(&mut request);
 				let response = switching_protocols(&key, &wire);
 				tokio::spawn(crate::task::boxed(async move {
@@ -574,7 +598,7 @@ mod tests {
 		let (addr, mut rx) = spawn_test_server().await;
 		let url = format!("ws://{addr}/");
 
-		for entry in supported_subprotocols(&moq_net::Versions::default()) {
+		for entry in supported_subprotocols(&moq_net::Versions::default(), false) {
 			// Bare fallbacks can't be offered in isolation via the qmux client API;
 			// they're covered by `axum_ws_negotiates_newest_moq_alpn`.
 			let Some((version, app)) = split_pair(&entry) else {

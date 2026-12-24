@@ -19,6 +19,12 @@
 //! - `listed_ranges`: one viewer whose subscription lists many ranges beside one following
 //!   the live edge, swept over the ranges, up to `limits.client.ranges`, and what they ask
 //!   for. Every group a range names must arrive whole.
+//! - `tunnel_setup`: requests through tunnels across a chain of relays, swept over the relays,
+//!   the tunnels dialed at once, and whether a request leaves with its dial or waits for the
+//!   answer. Every reply must take the one round trip, or two, that it says.
+//! - `tunnel_bulk`: bulk tunnels sharing one bufferbloated link with an interactive one, half of
+//!   them unread until the rest are done, swept over the tunnels and the bytes in each. Every
+//!   byte must arrive.
 //!
 //! Beside swole's compute and memory measures, each call records the shared
 //! [`simulation::Outcomes`] and its own counters. A call returns the relays' clusters, so
@@ -46,7 +52,7 @@ use moq_net::{
 	origin,
 	track::{self, Range, Start, Subscription},
 };
-use moq_relay::{Connection, auth, cluster, shutdown};
+use moq_relay::{auth, cluster, shutdown};
 use moq_tokio::quic::driver::sim::{Bottleneck, Link, Network, Path};
 use simulation::{Outcomes, run, seeds};
 use swole::Counter;
@@ -116,6 +122,18 @@ impl Relay {
 	/// cost from its own listening socket. Its cache never expires idle groups, so no sweep
 	/// runs in a call.
 	async fn start(network: &Network, tls: &moq_tokio::tls::Serve, ip: IpAddr, peers: &[(&Relay, u64)]) -> Self {
+		Self::serve(network, tls, ip, peers, public(), false).await
+	}
+
+	/// [`Self::start`], admitting by `auth` and carrying tunnels if `kixel`.
+	async fn serve(
+		network: &Network,
+		tls: &moq_tokio::tls::Serve,
+		ip: IpAddr,
+		peers: &[(&Relay, u64)],
+		auth: auth::Auth,
+		kixel: bool,
+	) -> Self {
 		let addr = SocketAddr::new(ip, PORT);
 		let mut config = cluster::Config::default();
 		config.connect = peers
@@ -125,7 +143,8 @@ impl Relay {
 		let mut cache = moq_relay::cache::Config::default();
 		cache.duration = Some(Duration::MAX.into());
 		cache.headroom = Some(moq_relay::Size::NONE);
-		let options = cluster::Options::new(config).with_cache(cache.init().expect("cache"));
+		let mut options = cluster::Options::new(config).with_cache(cache.init().expect("cache"));
+		options.kixel.enabled = kixel;
 		let (cluster, driver) = cluster::Cluster::new(options).expect("cluster init");
 		drop(kio::clock::sim::spawn(async move {
 			if let Err(err) = driver.run().await {
@@ -140,6 +159,7 @@ impl Relay {
 		server.listen.bind = Some(moq_tokio::listen::Bind::Addr(addr));
 		server.tls = Some(tls.clone());
 		server.sim = Some(network.host(ip));
+		server.link = moq_relay::links(&cluster, server.quic.resolve().receive_window);
 		let mut listener = server.init().expect("init server").listen().await.expect("listen");
 		let dialer = listener.dialer().expect("QUIC listener");
 
@@ -158,13 +178,13 @@ impl Relay {
 			}
 		}));
 
-		let (served, auth) = (cluster.clone(), public());
+		let served = cluster.clone();
 		let (stopped, closed) = futures::channel::oneshot::channel();
 		drop(kio::clock::sim::spawn(async move {
 			let accept = async {
-				while let Ok(request) = listener.accept().await {
+				while let Ok(peer) = listener.accept_peer().await {
 					let connection =
-						Connection::new(request, served.clone(), auth.clone()).with_shutdown(observer.clone());
+						moq_relay::accepted(peer, served.clone(), auth.clone()).with_shutdown(observer.clone());
 					drop(kio::clock::sim::spawn(connection.run()));
 				}
 			};
@@ -1390,6 +1410,366 @@ mod listed {
 			outcomes.delivery.push(arrived - from);
 		}
 		outcomes
+	}
+}
+
+mod tunnels {
+	//! 1:1 byte streams between clients of a chain of relays.
+
+	use super::*;
+	use bytes::Bytes;
+	use kixel_net::{
+		link::{Attach, Service},
+		stream::{self, Acceptor, Claim, Dial, Port, RecvStream, SendStream, Switch},
+		transport::poll::{RecvStream as _, SendStream as _},
+	};
+
+	/// Long enough for a claim to cross every relay.
+	const SETTLE: Duration = Duration::from_secs(1);
+
+	fn fixture<C>(case: C) -> Fixture<C> {
+		Fixture { case, tls: identity() }
+	}
+
+	/// A client that opens and accepts tunnels.
+	struct End {
+		switch: Switch,
+		port: Port,
+		_link: moq_tokio::link::Link,
+		_client: moq_tokio::Client,
+	}
+
+	/// Everyone may dial and accept anywhere, and whoever presents a peer's certificate relays.
+	fn admits() -> auth::Auth {
+		let (auth, mut admissions) = auth::Auth::embedded("bench");
+		drop(kio::clock::sim::spawn(async move {
+			let mut leases = Vec::new();
+			while let Some(admission) = admissions.next().await {
+				let everywhere = moq_net::Prefixes::all;
+				let mut grant = moq_auth::Grant::new(everywhere(), everywhere());
+				(grant.dial, grant.accept) = (everywhere(), everywhere());
+				grant.metadata = BTreeMap::from([("user".to_owned(), "bench".to_owned())]);
+				// Relays dial from the port they serve.
+				if admission.request.remote.is_some_and(|remote| remote.port() == PORT) {
+					grant.link = Some(moq_auth::Link::Peer);
+				}
+				let (lease, consumer) = moq_auth::lease::Producer::new(grant);
+				leases.push(lease);
+				admission.grant(consumer);
+			}
+		}));
+		auth
+	}
+
+	/// `count` relays in a row, each dialing the one before, over clean links.
+	async fn chain(network: &Network, tls: &moq_tokio::tls::Serve, count: usize) -> Vec<Relay> {
+		let mut relays: Vec<Relay> = Vec::new();
+		for at in 0..count {
+			let ip = relay_ip(at as u8 + 1);
+			let peers: Vec<_> = relays.last().map(|peer| (peer, 1)).into_iter().collect();
+			for (peer, _) in &peers {
+				link(network, peer.addr, SocketAddr::new(ip, PORT), None);
+			}
+			let relay = Relay::serve(network, tls, ip, &peers, admits(), true).await;
+			relays.push(relay);
+		}
+		relays
+	}
+
+	impl End {
+		/// The `n`th client, of `relay`, whose bytes to it cross `downlink`.
+		async fn new(
+			network: &Network,
+			tls: &moq_tokio::tls::Serve,
+			relay: &Relay,
+			n: usize,
+			downlink: Option<Bottleneck>,
+		) -> Self {
+			let ip = client_ip(n);
+			link(network, relay.addr, SocketAddr::new(ip, CLIENT_PORT), downlink);
+			let client = relay.client(network, ip, tls);
+			let dialed = client.link(relay.url(), Default::default()).await.expect("dial");
+			let (switch, timers) = Switch::new(None, kio::clock::now());
+			drop(kio::clock::sim::spawn(async move { match timers.run().await {} }));
+			let config = kixel_net::link::Config::new()
+				.with_grant(moq_net::auth::Grant::tunnel())
+				.with_service(Service::Stream, Attach::new(switch.node().clone()));
+			let link = dialed.start(config).expect("link");
+			let service = link.service(Service::Stream).expect("attached above");
+			let config = stream::Config::new(stream::Role::Client);
+			let (port, driver) = switch
+				.attach(&service, config, kio::clock::now())
+				.expect("this switch's link");
+			drop(kio::clock::sim::spawn(driver.run()));
+			link.peer().await.expect("admitted");
+			Self {
+				switch,
+				port,
+				_link: link,
+				_client: client,
+			}
+		}
+
+		fn accept(&self, prefix: &str) -> Acceptor {
+			let claim = Claim::new(moq_net::Path::new(prefix).unwrap());
+			self.switch.accept(claim).expect("not accepted yet")
+		}
+
+		fn dial(&self, path: &str) -> (SendStream, stream::Answer) {
+			let dialed = self
+				.port
+				.dial(Dial::new(moq_net::Path::new(path).unwrap()))
+				.expect("dial");
+			(dialed.send, dialed.answer)
+		}
+	}
+
+	async fn write(send: &mut SendStream, mut bytes: Bytes) {
+		while !bytes.is_empty() {
+			send.write_buf(&mut bytes).await.expect("write");
+		}
+	}
+
+	/// Read `len` bytes that are all `byte`.
+	async fn read(recv: &mut RecvStream, len: usize, byte: u8) {
+		let mut left = len;
+		while left > 0 {
+			let chunk = recv
+				.read_chunk(left)
+				.await
+				.expect("read")
+				.expect("the stream ended early");
+			assert!(chunk.iter().all(|&got| got == byte), "bytes of another tunnel");
+			left -= chunk.len();
+		}
+	}
+
+	/// Answer every tunnel dialed to `acceptor` with as many bytes as it is sent.
+	fn echo(acceptor: Acceptor) {
+		drop(kio::clock::sim::spawn(async move {
+			loop {
+				let (mut send, mut recv) = acceptor.accept().await.accept();
+				drop(kio::clock::sim::spawn(async move {
+					while let Ok(Some(chunk)) = recv.read_chunk(usize::MAX).await {
+						write(&mut send, chunk).await;
+					}
+					let _finished = send.finish();
+				}));
+			}
+		}));
+	}
+
+	#[derive(Clone, Copy)]
+	enum Request {
+		/// It leaves with the dial.
+		First,
+		/// It leaves once the acceptor took the tunnel.
+		Answered,
+	}
+
+	#[derive(Clone, Copy)]
+	struct Setup {
+		seed: u64,
+		relays: usize,
+		dials: usize,
+		request: Request,
+	}
+
+	impl fmt::Display for Setup {
+		fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+			let request = match self.request {
+				Request::First => "first",
+				Request::Answered => "answered",
+			};
+			write!(
+				f,
+				"{}relays-{}dials-{request}-seed{}",
+				self.relays, self.dials, self.seed
+			)
+		}
+	}
+
+	fn setups() -> Vec<Setup> {
+		let seed = seed();
+		let mut cases = Vec::new();
+		for relays in [1, 2, 4] {
+			for dials in [1, 64] {
+				for request in [Request::First, Request::Answered] {
+					cases.push(Setup {
+						seed,
+						relays,
+						dials,
+						request,
+					});
+				}
+			}
+		}
+		cases
+	}
+
+	/// What a request and its reply hold: little enough for every dial to fit the first
+	/// congestion window, past which a round trip more is the path's to charge.
+	const REQUEST: usize = 64;
+
+	/// Records the time from a dial to the last byte of its reply as `delivery_*`.
+	#[swole::bench(args = setups(), setup = fixture)]
+	fn tunnel_setup(Fixture { case, tls }: Fixture<Setup>) -> Vec<cluster::Cluster> {
+		run(case.seed, async move |udp| {
+			let network = Network::from_udp(udp);
+			let relays = chain(&network, &tls, case.relays).await;
+			let outcomes = within("tunnel_setup", async {
+				let near = End::new(&network, &tls, &relays[0], 0, None).await;
+				let far = End::new(&network, &tls, relays.last().unwrap(), 1, None).await;
+				echo(far.accept("svc"));
+				kio::clock::sleep(SETTLE).await;
+				let dials = (0..case.dials).map(|_| async {
+					let start = kio::clock::now();
+					let (mut send, mut answer) = near.dial("svc/request");
+					let mut back = match case.request {
+						Request::First => {
+							write(&mut send, Bytes::from_static(&[7; REQUEST])).await;
+							answer.accepted().await.expect("accepted")
+						}
+						Request::Answered => {
+							let back = answer.accepted().await.expect("accepted");
+							write(&mut send, Bytes::from_static(&[7; REQUEST])).await;
+							back
+						}
+					};
+					read(&mut back, REQUEST, 7).await;
+					kio::clock::now() - start
+				});
+				let delivery = futures::future::join_all(dials).await;
+				let trips = match case.request {
+					Request::First => 1,
+					Request::Answered => 2,
+				};
+				// Each hop's packets may wait for others, but never for another round trip.
+				let trip = LATENCY * 2 * (case.relays as u32 + 1);
+				let expected = trip * trips..trip * trips + trip / 2;
+				for took in &delivery {
+					assert!(expected.contains(took), "{took:?} for {trips} round trips of {trip:?}");
+				}
+				Outcomes {
+					delivery,
+					..Default::default()
+				}
+			})
+			.await;
+			(outcomes, relays.into_iter().map(|relay| relay.cluster).collect())
+		})
+	}
+
+	#[derive(Clone, Copy)]
+	struct Bulk {
+		seed: u64,
+		streams: usize,
+		bytes: usize,
+	}
+
+	impl fmt::Display for Bulk {
+		fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+			write!(f, "{}streams-{}KiB-seed{}", self.streams, self.bytes / 1024, self.seed)
+		}
+	}
+
+	fn bulks() -> Vec<Bulk> {
+		let seed = seed();
+		[1, 8, 64]
+			.into_iter()
+			.flat_map(|streams| {
+				[64, 512].map(|kib| Bulk {
+					seed,
+					streams,
+					bytes: kib * 1024,
+				})
+			})
+			.collect()
+	}
+
+	/// The acceptor's link, in bytes a second, behind a second of queue.
+	const RATE: u64 = 4_000_000;
+	/// How often the interactive tunnel sends, and what.
+	const PING: (Duration, usize) = (Duration::from_millis(50), 64);
+
+	/// Two relays, and a client of the second that accepts all of it over a slow link. Every other
+	/// bulk tunnel is read only once the others are done, as by a far end that stalls.
+	///
+	/// Records each interactive round trip as `delivery_*`, and `goodput_percent`: the bulk bytes
+	/// read, of what the link could have carried from the first dial to the last byte.
+	#[swole::bench(args = bulks(), setup = fixture)]
+	fn tunnel_bulk(Fixture { case, tls }: Fixture<Bulk>) -> Vec<cluster::Cluster> {
+		static GOODPUT: Counter = Counter::new("goodput_percent");
+		run(case.seed, async move |udp| {
+			let network = Network::from_udp(udp);
+			let relays = chain(&network, &tls, 2).await;
+			let outcomes = within("tunnel_bulk", async {
+				let near = End::new(&network, &tls, &relays[0], 0, None).await;
+				let slow = bufferbloat(RATE, Duration::from_secs(1));
+				let far = End::new(&network, &tls, &relays[1], 1, Some(slow)).await;
+				echo(far.accept("ping"));
+				let acceptor = far.accept("bulk");
+				kio::clock::sleep(SETTLE).await;
+
+				let (mut ping, mut answer) = near.dial("ping");
+				let mut pong = answer.accepted().await.expect("accepted");
+				let start = kio::clock::now();
+				let done = Cell::new(false);
+				let pings = async {
+					let mut delivery = Vec::new();
+					while !done.get() {
+						let sent = kio::clock::now();
+						write(&mut ping, Bytes::from_static(&[9; PING.1])).await;
+						read(&mut pong, PING.1, 9).await;
+						delivery.push(kio::clock::now() - sent);
+						kio::clock::sleep_until(sent.saturating_add(PING.0)).await;
+					}
+					delivery
+				};
+				let writes = futures::future::join_all((0..case.streams).map(|stream| {
+					let (mut send, mut answer) = near.dial(&format!("bulk/{stream}"));
+					async move {
+						let _back = answer.accepted().await.expect("accepted");
+						write(&mut send, Bytes::from(vec![stream as u8; case.bytes])).await;
+						send.finish().expect("finish");
+						// It is over once the acceptor read all of it.
+						send.closed().await.expect("read whole");
+					}
+				}));
+				let reads = async {
+					let mut stalled = Vec::new();
+					let mut prompt = Vec::new();
+					for _ in 0..case.streams {
+						let incoming = acceptor.accept().await;
+						let stream: u8 = incoming.path().as_str().rsplit('/').next().unwrap().parse().unwrap();
+						let (send, recv) = incoming.accept();
+						match stream % 2 {
+							0 => prompt.push((stream, send, recv)),
+							_ => stalled.push((stream, send, recv)),
+						}
+					}
+					for streams in [prompt, stalled] {
+						futures::future::join_all(streams.into_iter().map(|(stream, _send, mut recv)| async move {
+							read(&mut recv, case.bytes, stream).await;
+							assert!(recv.read_chunk(1).await.expect("read").is_none(), "more than was sent");
+						}))
+						.await;
+					}
+					let took = kio::clock::now() - start;
+					done.set(true);
+					took
+				};
+				let (delivery, _, took) = futures::join!(pings, writes, reads);
+				let sent = (case.streams * case.bytes) as f64;
+				GOODPUT.add((sent * 100.0 / (RATE as f64 * took.as_secs_f64())) as u64);
+				Outcomes {
+					delivery,
+					..Default::default()
+				}
+			})
+			.await;
+			(outcomes, relays.into_iter().map(|relay| relay.cluster).collect())
+		})
 	}
 }
 

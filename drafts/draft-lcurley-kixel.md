@@ -24,6 +24,7 @@ normative:
   RFC3986:
   RFC9000:
   RFC9002:
+  reliable-reset: I-D.ietf-quic-reliable-stream-reset
 
 informative:
 
@@ -87,7 +88,7 @@ A service owns a range of stream types and datagram contexts, and is numbered by
 | Range           | Service                | Number |
 |:----------------|:-----------------------|:-------|
 | `0x00`–`0x0F`   | Link control ({{streams}}) |    |
-| `0x10`          | Stream: byte streams dialed by path | `0x10` |
+| `0x10`          | Stream: byte streams dialed by path ({{tunnels}}) | `0x10` |
 | `0x11`          | Datagram: datagram flows dialed by path | `0x11` |
 | `0x12`–`0x1F`   | Reserved for unicast services |  |
 | `0x20`–`0x2F`   | MoQ data plane         | `0x20` |
@@ -116,8 +117,9 @@ The link itself uses:
 |:-----|:-----|:------------|
 | `0x0` | `INTERNAL_ERROR` | The resetting endpoint failed. |
 | `0x1` | `CANCELLED` | The resetting endpoint no longer wants the stream. |
-| `0x3` | `SESSION_CLOSED` | The link is closing. |
+| `0x3` | `SESSION_CLOSED` | The link is closing, or one a tunnel crosses did. |
 | `0x30` | `NOT_SUPPORTED` | An unknown stream type, or a service the endpoint does not run. |
+| `0x3B` | `UNAUTHORIZED` | A grant that covered the tunnel no longer does. |
 
 
 # Credentials and Grants {#credentials}
@@ -222,6 +224,70 @@ Session Numbers are compared only within one service.
 A receiver adds the peer's `Cost` to what it learns over the link, and lowers its priority to the lower of the two endpoints' `Priority`.
 
 
+# Tunnels {#tunnels}
+The Stream service carries a byte stream each way between two endpoints, across any number of routing nodes.
+Nothing frames, caches, or copies the bytes; what many receivers want belongs on MoQ.
+
+The endpoint that dials opens a bidirectional stream of type `0x10`, sends one `DIAL` ({{dial-message}}), and MAY send bytes right behind it.
+The other endpoint answers with one `ACCEPT` or `REFUSE` ahead of any bytes of its own.
+`DIAL` has no `Type`, and the answers have one.
+A stream that finishes before its `DIAL` or answer is whole is a `PROTOCOL_VIOLATION`.
+
+## Routing a Tunnel {#dial-routing}
+A `DIAL` follows a claim for the Stream service that covers its `Path`: of those the `Identity` and `Node ID` allow, the ones of the longest prefix, and of those the one that ranks first as in {{claims}}.
+The claims those two exclude never count toward the longest prefix, so naming an `Identity` MAY reach a shorter one than the same `Path` alone.
+A node with no way to any claim that is left refuses with `UNROUTABLE` rather than try a shorter prefix.
+
+A node forwards the `DIAL` over the link it chose, naming the claim's `Identity`, and its `Node ID` if the link exchanges routes ({{routing}}).
+The `Path` starts where the receiving link's paths do, so the two ends MAY see different ones.
+A node MUST NOT send a tunnel back over the link it came from.
+
+A node forwards bytes both ways as they arrive, without waiting for the answer to forward those behind the `DIAL`, and holds back a sender only by flow control.
+It forwards a FIN, a reset, and a `STOP_SENDING` each on its own, with the code it came with, and the answer as it came.
+Closing a link resets both directions of every tunnel over it with `SESSION_CLOSED`.
+
+An accepting endpoint MAY read bytes before it answers, but MUST NOT act on them until it sends `ACCEPT`: a dial that is refused MAY be tried elsewhere, with the same bytes.
+A dialer that sends `STOP_SENDING` before the answer arrives hangs up, which ends both directions.
+A dialer that only resets still gets its answer.
+
+An endpoint that resets a direction after its `DIAL` or `ACCEPT` SHOULD use `RESET_STREAM_AT` {{reliable-reset}} with a `Reliable Size` that covers that message whenever the peer negotiated it.
+Any other reset may lose the message, and a tunnel whose `DIAL` or answer was reset is over in both directions.
+
+## Refusals {#refusals}
+`REFUSE` says the tunnel never opened, which a reset does not.
+The sender follows it with a FIN and stops reading.
+
+| Code | Name | Meaning |
+|:-----|:-----|:------------|
+| `0x0` | `REFUSED` | No reason given. |
+| `0x1` | `UNAUTHORIZED` | The dialer may not dial the path, or sent `Metadata` it may not. |
+| `0x2` | `UNROUTABLE` | No reachable claim covers the path. |
+| `0x3` | `NO_CAPACITY` | The refusing endpoint has no room for another tunnel now. |
+| `0x4` | `UNSUPPORTED_PROTOCOL` | The accepting endpoint does not speak `Protocol`. |
+| `0x5` | `INVALID_METADATA` | `Metadata` breaks a rule of {{metadata}}. |
+
+Codes from `0x40` up belong to applications.
+A receiver treats a code it does not know as `REFUSED`, and a node forwards it unchanged.
+
+## Metadata {#metadata}
+`Metadata` is what the dialer's first routing node says of who dials, for the accepting endpoint and the logs of nodes on the way.
+
+- An edge MUST omit it, and a routing node MUST send it in every `DIAL` to another node or to an edge, empty when it has nothing to say.
+- A node that receives a `DIAL` from an edge sets it from what it knows of that edge.
+  It MUST refuse one that carries `Metadata`, even empty, with `UNAUTHORIZED` rather than replace it: the sender may be a routing node that was taken for an edge, and all its dialers would pass for one.
+- A node that receives a `DIAL` from another node it trusts for this forwards `Metadata` unchanged.
+  Whom to trust is local policy; a `Node ID` proves nothing.
+
+`Metadata` holds at most 64 entries, whose keys and values take at most 4,096 bytes together.
+A key MUST NOT be empty or repeat, and neither a key nor a value contains a control character.
+An endpoint refuses a `DIAL` whose `Metadata` breaks a rule or does not parse with `INVALID_METADATA`, and MUST NOT close the link for it.
+
+## Grants for Tunnels {#tunnel-grants}
+The receiver of a `DIAL` refuses it with `UNAUTHORIZED` unless the sender's `Dial` grant covers `Path`, and its sender refuses one to a peer whose `Accept` grant does not with `UNROUTABLE`.
+When a grant changes so that nothing covers the path of an open tunnel, the granting endpoint resets both directions with `UNAUTHORIZED`.
+A change to what a node says in `Metadata` affects later tunnels only.
+
+
 # Control Streams {#streams}
 
 | Type  | Stream                          | Direction      | Opened by |
@@ -248,9 +314,9 @@ The sender closes the link with `GOAWAY_TIMEOUT` once `Timeout` passes.
 # Messages
 
 ## Encoding {#encoding}
-Every message begins with `Message Length (i)`, preceded by `Type (i)` on Route Streams and in answers on Auth Streams.
+Every message begins with `Message Length (i)`, preceded by `Type (i)` on Route Streams and in answers on Auth Streams and tunnels.
 `Message Length` counts the bytes after itself and MUST NOT exceed 65,535.
-A message whose fields do not take exactly its length, a field past its limit, a count larger than its message could hold, an unlisted value, or a control stream that ends inside a message is a `PROTOCOL_VIOLATION`.
+Except in the `Metadata` of a `DIAL` ({{metadata}}), a message whose fields do not take exactly its length, a field past its limit, a count larger than its message could hold, an unlisted value, or a control stream that ends inside a message is a `PROTOCOL_VIOLATION`.
 
 ## SETUP {#setup}
 ~~~
@@ -438,12 +504,45 @@ DEAD Message {
 }
 ~~~
 
+## Tunnel Messages {#dial-message}
+~~~
+DIAL Message {
+  Message Length (i),
+  Path (s),
+  Identity (s),           ; at most 256 bytes, empty = any
+  Minted (8),             ; 0 or 1, and 0 without an Identity
+  Node ID (..),           ; or a Relay of 0 alone = any
+  Protocol (s),           ; at most 256 bytes
+  Metadata Count (i),     ; 0 = absent, else entries + 1
+  Metadata Entry (..) ...,
+}
+
+Metadata Entry {
+  Key (s),
+  Value (s),
+}
+
+ACCEPT Message {
+  Type (i) = 0x0,
+  Message Length (i) = 0,
+}
+
+REFUSE Message {
+  Type (i) = 0x1,
+  Message Length (i),
+  Code (i),               ; at most 32 bits
+}
+~~~
+`Protocol` names what the two ends speak inside the tunnel, such as `http/1.1`, and is empty when the dialer does not say.
+A node forwards it unchanged, known or not.
+
 
 # Security Considerations
 The considerations of {{moql}} apply, and the transport provides confidentiality and integrity.
 
 - **Credentials**: a bearer credential in `SETUP` is sent before the peer's own arrives, so a client sends one only to a server the transport authenticated. One that signs the host, the path, and the server's certificate ({{credentials}}) is of no use on another connection.
 - **Trust**: routes describe the whole tree, so a node exchanges them only with a peer trusted for all of it. A partly trusted peer gets an edge's claims within its grant.
+- **Tunnels**: `Path`, `Protocol`, `Metadata`, and the answer are the word of the nodes on the way, not of the far end. A node given a `Dial` grant and trusted to forward for others can name anyone as the dialer within it, so an endpoint grants `Dial` only to a node whose word it takes. Empty `Metadata` means the dialer is unknown, never that it is trusted. Endpoints that need more authenticate each other inside the tunnel once it is accepted, naming the target other than by `Path`, which changes on the way.
 - **Services**: rights to media and to tunnels are separate, so a viewer's grant never lets it dial or be dialed.
 - **Resources**: an endpoint bounds the streams it holds before a grant ({{first-flight}}), the credentials a peer presents, and the claims and routes it keeps, and closes a link that exceeds them with `TOO_MANY_REQUESTS`. It SHOULD close one whose peer leaves a Route Stream unread for 10 seconds with `CONTROL_MESSAGE_TIMEOUT`.
 - **Redirects**: a client validates a `GOAWAY` URI against local policy before it dials it.
@@ -462,6 +561,7 @@ This document has no IANA actions.
 {:numbered="false"}
 
 - Initial version.
+- Added tunnels: `DIAL`, `ACCEPT`, and `REFUSE` on the Stream service.
 
 
 # Acknowledgments

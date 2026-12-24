@@ -49,10 +49,6 @@ Decided 2026-12-23 (maintainer, `/quest-import` of [moq-dev/moq#13447](https://g
 
 Public API: additive (`drain_timeout: Duration` on `#[non_exhaustive] kixel_net::stream::Limits`). Wire: behavior clarification on unpublished `kixel-00-wip` (`drafts/draft-lcurley-kixel.md`).
 
-## Required
-
-- [Add native Service::Stream unicast forwarding to kixel-net and opt-in moq-relay](/quest/0.22.x/kixel-net/unicast-stream.md) - introduces `kixel_net::stream`, `Limits`, `Driver`, `Flow`, and the `draft-lcurley-kixel.md` tunnel text (in flight in [moq-dev/moq#13303](https://github.com/moq-dev/moq/pull/13303))
-
 ## Closes
 
 - [#13447](https://github.com/moq-dev/moq/issues/13447)

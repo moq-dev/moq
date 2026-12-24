@@ -12,6 +12,7 @@
 //! - [`goaway`]: graceful session drain signaling ([`goaway::Goaway`]).
 //! - [`route`]: sans-IO path-vector [`route::Router`] and per-origin [`route::Node`].
 //! - [`link`]: the [`ALPN`] protocol, multiplexing byte streams, datagrams, and MoQ over one connection.
+//! - [`stream`]: 1:1 byte-stream tunnels over a [`link`], dialed by path.
 //!
 //! ## Features
 //!
@@ -33,6 +34,7 @@ pub mod node;
 pub mod path;
 pub mod rate;
 pub mod route;
+pub mod stream;
 pub mod transport;
 mod wire;
 
