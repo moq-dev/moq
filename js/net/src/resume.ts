@@ -229,6 +229,14 @@ function routeLost(copy: Copy): boolean {
 	return copyFailed(copy) || (aborted !== undefined && closing(aborted));
 }
 
+// Whether the copy's route finished the track and still answers. While no other route serves, that
+// makes its word on each group final: every route serves what one publisher wrote, and the publisher
+// is done. Waiting for a route only staged instead can last as long as a dead session goes unnoticed.
+// Mirrors the Rust `copy_finished`.
+function copyFinished(copy: Copy): boolean {
+	return copy.sub.closed.peek() === null && hooks.subscriberEnd(copy.sub) !== undefined && !routeLost(copy);
+}
+
 // Every `track.Info` field, so one added later fails to compile until it is listed here. `ietf` is
 // compared, like Rust's moq-transport `properties`.
 const INFO_FIELDS = Object.keys({
@@ -4009,7 +4017,7 @@ class Recover implements GroupRecover {
 		// stages the copy to replace it, looks to the route replacing it. Mirrors the Rust
 		// `Recover::wants`.
 		if (cause.kind === "stalled" && copyFailed(copy)) return true;
-		if (cause.kind === "closed" && (routeLost(copy) || route.staged)) return true;
+		if (cause.kind === "closed" && (routeLost(copy) || (route.staged && !copyFinished(copy)))) return true;
 		if (route.concluded) return true;
 		if (route.generation !== this.#generation) {
 			// A route that returned serves the copy being read again, which a stalled group reuses.
@@ -4132,8 +4140,12 @@ class Recover implements GroupRecover {
 			// The front refused the route that would continue it: nothing will.
 			if (settled && route.refusal) throw route.refusal;
 			const generation = route.generation;
-			const serving = route.source ? reader.copy(generation) : undefined;
+			// It serves on once withdrawn, until another route does.
+			const finished = !route.concluded && generation === this.#generation && copyFinished(current);
+			const serving = route.source || finished ? reader.copy(generation) : undefined;
 			const waits: Getter<unknown>[] = [route.changed];
+			// Its subscription may yet finish the track, or fail.
+			if (settled && current.sub.closed.peek() === undefined) waits.push(current.sub.closed);
 			// A failed group continues from any copy still holding it, newest first: its name fixes
 			// its content. A stall only moves to the serving copy, so two stalled copies never trade
 			// the group back and forth.
@@ -4157,7 +4169,6 @@ class Recover implements GroupRecover {
 			if (withdrawn && !route.concluded && route.source === current.source) {
 				const closed = current.sub.closed.peek();
 				if (closed instanceof Error && unroutable(closed)) route.strand(current.source, true);
-				else if (closed === undefined) waits.push(current.sub.closed);
 			}
 			// Nor does a read that is all that polls leave a route that failed otherwise unasked.
 			if (serving === current && failed && lost instanceof Error && sourceFailed(lost, current.source)) {
@@ -4183,7 +4194,8 @@ class Recover implements GroupRecover {
 				// if the subscription fails while this read waits for a continuation.
 				// It serves on with no front to replace it, so its close stands, unless its route
 				// failed or the front stages the copy to replace it: then that one may hold more.
-				if ((!routeLost(current) && !route.staged) || route.concluded) throw standing();
+				// One that finished the track holds as much as any will.
+				if ((!routeLost(current) && !route.staged) || route.concluded || finished) throw standing();
 			} else if (generation !== this.#generation || failed) {
 				// The serving route gave the group up, which ends it with that route's error however
 				// a fetch of the rest would answer. A copy that failed dropped its open groups with
@@ -4249,6 +4261,8 @@ class Recover implements GroupRecover {
 				const stale = hooks.staleAt(serving.sub, this.key, undefined, reader.within);
 				if (stale.expired()) throw new StreamError(StreamCode.Old, { message: "group is past the budget" });
 				waits.push(...stale.changed, ...(asked && !asked.outcome ? [asked.settled] : []));
+				// Refusing the rest of a track it finished, it leaves none to wait for.
+				if (outcome && failed && finished && !withdrawn && !closing(outcome.error)) throw failed;
 				// That route failing too waits for the next one or for news, up to its request limit.
 				// Any other refusal is a verdict only for a copy that delivers no more, once the
 				// serving subscription will not deliver the group either.

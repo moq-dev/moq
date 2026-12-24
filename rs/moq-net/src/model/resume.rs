@@ -928,7 +928,7 @@ mod reader;
 mod recover;
 mod subscriber;
 
-use copy::{Below, Copy, Retain, Retains, Serving, Span, Sub, copy_failed, raised, route_lost};
+use copy::{Below, Copy, Retain, Retains, Serving, Span, Sub, copy_failed, copy_finished, raised, route_lost};
 pub(super) use fetch::Fetching;
 use fold::{AskedRange, Fold, Mirrored, asked, mirrored_window, split, widens};
 #[cfg(test)]

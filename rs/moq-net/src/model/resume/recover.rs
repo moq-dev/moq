@@ -110,7 +110,12 @@ impl Recover {
 			// bare FIN arrived, the copy will not deliver frames past `range_end`.
 			Cause::Cut | Cause::LegacyDrop => return true,
 			Cause::Stalled if copy_failed(&self.copy) => return true,
-			Cause::Closed if route_lost(&self.copy) || self.route.consumer().read().staged.is_some() => return true,
+			Cause::Closed
+				if route_lost(&self.copy)
+					|| (self.route.consumer().read().staged.is_some() && !copy_finished(&self.copy, waiter)) =>
+			{
+				return true;
+			}
 			_ => {}
 		}
 		while self
@@ -354,8 +359,11 @@ impl Recover {
 					// Position End cut asks it again for the missing suffix.
 					Cause::Stalled => return Poll::Pending,
 					// Its route failed, or the front stages the copy to replace it, so that one
-					// may hold more, unless none will come.
-					Cause::Closed if (route_lost(&self.copy) || staged.is_some()) && !done => {
+					// may hold more, unless none will come or the route finished the track.
+					Cause::Closed
+						if (route_lost(&self.copy) || (staged.is_some() && !copy_finished(&self.copy, waiter)))
+							&& !done =>
+					{
 						return Poll::Pending;
 					}
 					// It serves on with no front to replace it, so its close stands.
@@ -377,8 +385,17 @@ impl Recover {
 				res = Poll::Pending;
 			}
 			// The serving route failed too, or will not fetch the rest while its subscription
-			// will not deliver it either, and no front is left to replace it.
-			if res.is_pending() && settled && done && (copy_failed(&serving) || self.refused(generation, &serving)) {
+			// will not deliver it either, and no front is left to replace it, or it finished the
+			// track, so no route holds more. A route going away gives no verdict, a withdrawn copy
+			// was never asked, and a fetch without a reader still moves to the next route.
+			let last = done
+				|| (self.reader.is_some()
+					&& failed.is_some()
+					&& withdrawn.is_none()
+					&& generation == self.generation
+					&& !matches!(&self.fetch, Some((_, Fetch::Refused(err))) if err.closing())
+					&& copy_finished(&self.copy, waiter));
+			if res.is_pending() && settled && last && (copy_failed(&serving) || self.refused(generation, &serving)) {
 				let fallback = match cause {
 					Cause::Cut => Error::Stream(StreamError::Evicted),
 					_ => Error::Stream(StreamError::NotFound),

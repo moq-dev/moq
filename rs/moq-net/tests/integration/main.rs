@@ -123,6 +123,7 @@ mod session_panic;
 mod settled_end_survives_abort;
 mod setup_negotiation;
 mod shared_copy_start;
+mod silent_hangup;
 mod slow_joiner;
 mod source_errors;
 mod startup_rtts;

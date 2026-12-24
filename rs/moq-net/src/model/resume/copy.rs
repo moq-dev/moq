@@ -24,6 +24,14 @@ pub(super) fn route_lost(copy: &track::Consumer) -> bool {
 	copy_failed(copy) || copy.aborted().is_some_and(|err| err.closing())
 }
 
+/// Whether the copy's route finished the track and still answers. While no other route serves,
+/// that makes its word on each group final: every route serves what one publisher wrote, and the
+/// publisher is done. Waiting for a route only staged instead can last as long as a dead session
+/// goes unnoticed. Mirrors the JS `copyFinished`.
+pub(super) fn copy_finished(copy: &track::Consumer, waiter: &kio::Waiter) -> bool {
+	matches!(copy.poll_complete(waiter), Poll::Ready(Ok(_))) && !route_lost(copy)
+}
+
 /// A route's copy, as one reader reads it.
 pub(super) struct Copy {
 	pub(super) generation: u64,
