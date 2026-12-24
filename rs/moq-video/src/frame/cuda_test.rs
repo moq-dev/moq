@@ -643,32 +643,19 @@ fn cuda_resize_matches_cpu() {
 	let (w, h) = (322u32, 242u32); // odd-ish sizes: exercise pitch != width
 	let src_i420 = crate::frame::tests::gradient_i420(w, h);
 
-	// Upload as pitched NV12: Y rows, then interleaved UV rows.
-	let pitch = 512u32;
-	let frame = Frames::new(&ctx).alloc(Size::new(w, h), pitch).unwrap();
-	let mut host = vec![0u8; pitch as usize * h as usize * 3 / 2];
-	for row in 0..h as usize {
-		let dst = row * pitch as usize;
-		host[dst..dst + w as usize].copy_from_slice(&src_i420.y()[row * w as usize..(row + 1) * w as usize]);
-	}
-	let (cw, ch) = (w as usize / 2, h as usize / 2);
-	for row in 0..ch {
-		let dst = (h as usize + row) * pitch as usize;
-		for col in 0..cw {
-			host[dst + 2 * col] = src_i420.u()[row * cw + col];
-			host[dst + 2 * col + 1] = src_i420.v()[row * cw + col];
-		}
-	}
-	// SAFETY: the frame's buffer is exactly host.len() bytes.
-	unsafe { result::memcpy_htod_sync(frame.device_ptr(), &host) }.unwrap();
+	let mut nv12 = src_i420.y().to_vec();
+	nv12.extend(src_i420.u().iter().zip(src_i420.v()).flat_map(|(u, v)| [*u, *v]));
+	let frame = decoded(&Frames::new(&ctx), &ctx, Size::new(w, h), &nv12);
+	assert!(frame.pitch > w);
 
 	// A consumer can request packed NV12 without copying the source padding.
 	assert_eq!(frame.device_ordinal(), ctx.ordinal());
-	let packed = Frames::new(&ctx).alloc(Size::new(w, h), w).unwrap();
+	let pool = Arc::new(Pool::new(Device::new(&ctx), None));
+	let packed = Frame::pooled(pool.reserve().unwrap(), Size::new(w, h), w, None).unwrap();
 	let stream = ctx.new_stream().unwrap();
 	let dst = Destination {
-		ptr: packed.device_ptr(),
-		len: packed.buf.len,
+		ptr: packed.buf.ptr(),
+		len: nv12_len(h, w).unwrap(),
 		pitch: w,
 	};
 	// SAFETY: packed is a distinct allocation of that length on this stream's device.
@@ -691,11 +678,16 @@ fn download(target: &Target) -> I420 {
 	I420::from_nv12(&buffer.download().unwrap(), Size::new(buffer.width(), buffer.height())).unwrap()
 }
 
-fn gray_frame(pool: &Frames) -> Frame {
-	let frame = pool.alloc(Size::new(32, 32), 32).unwrap();
-	// SAFETY: allocation made its context current and the frame owns the full buffer.
-	unsafe { result::memset_d8_sync(frame.device_ptr(), 128, frame.buf.len) }.unwrap();
-	frame
+/// A frame as NVDEC returns one, holding the packed `nv12` picture.
+fn decoded(frames: &Frames, ctx: &Arc<CudaContext>, size: Size, nv12: &[u8]) -> Frame {
+	let mut buffer =
+		kodecs_nvenc::cuda::Buffer::new(ctx, kodecs_nvenc::cuda::Size::new(size.width, size.height)).unwrap();
+	buffer.upload(nv12).unwrap();
+	frames.wrap(buffer)
+}
+
+fn gray_frame(frames: &Frames, ctx: &Arc<CudaContext>) -> Frame {
+	decoded(frames, ctx, Size::new(32, 32), &[128; 32 * 32 * 3 / 2])
 }
 
 #[test]
@@ -704,7 +696,7 @@ fn resize_releases_idle_context() {
 	let ctx = CudaContext::new(0).unwrap();
 	let context = Arc::downgrade(&ctx);
 	let pool = Frames::new(&ctx);
-	let frame = gray_frame(&pool);
+	let frame = gray_frame(&pool, &ctx);
 	let mut target = Target::new(&ctx, Size::new(16, 16)).unwrap();
 	target.fill(&frame).unwrap();
 	let loaded = Arc::downgrade(&kernels(&ctx).unwrap());
@@ -723,7 +715,7 @@ fn resize_reuses_kernels_between_frames() {
 	let ctx = CudaContext::new(0).unwrap();
 	let pool = Frames::new(&ctx);
 	let resize = || {
-		let frame = gray_frame(&pool);
+		let frame = gray_frame(&pool, &ctx);
 		frame.resize(Size::new(16, 16)).unwrap();
 	};
 	resize();

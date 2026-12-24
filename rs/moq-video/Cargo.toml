@@ -52,13 +52,12 @@ capture = [
 # building for an older floor can leave it out.
 mediacodec = ["dep:ndk"]
 # The NVIDIA codecs on Linux: the NVENC encoder and the NVDEC decoder. One
-# feature because they are one dependency stack (cudarc + kodecs-nvenc, plus a
-# libloading probe for NVDEC's) and one code path: NVDEC hands NVENC a
-# CUDA frame to encode in place, so splitting them saves no build and costs the
-# zero-copy transcode path. Everything is dlopen'd at runtime, so a build with
-# this on still links GPU-less and starts driverless, falling back to the next
-# encoder or decoder.
-nvidia = ["dep:ash", "dep:cudarc", "dep:kodecs-nvenc", "dep:libloading"]
+# feature because they are one dependency stack (cudarc + kodecs-nvenc) and one
+# code path: NVDEC hands NVENC a CUDA frame to encode in place, so splitting them
+# saves no build and costs the zero-copy transcode path. Everything is dlopen'd at
+# runtime, so a build with this on still links GPU-less and starts driverless,
+# falling back to the next encoder or decoder.
+nvidia = ["dep:ash", "dep:cudarc", "dep:kodecs-nvenc"]
 # Vulkan Video encoding of external images on Linux. Opt in to compile the
 # compute shader with naga. The driver is loaded at runtime.
 vulkan-video = ["dep:ash", "dep:bytemuck", "dep:naga"]
@@ -267,9 +266,6 @@ kodecs-vaapi = { workspace = true, optional = true }
 # codec node's poll / mmap flags. Non-linear modifiers stay GPU-only and return
 # an honest error instead of treating tiled memory as rows.
 libc = { workspace = true }
-# Probe for libcuda before NVDEC calls cudarc, which panics if it is absent.
-# Lets a GPU-less host fall back to the next decoder instead of crashing.
-libloading = { workspace = true, optional = true }
 # Architecture-correct DMA_BUF_IOCTL_SYNC request values for CPU access.
 linux-raw-sys = { workspace = true }
 naga = { workspace = true, optional = true, features = ["wgsl-in", "spv-out"] }

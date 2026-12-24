@@ -5015,7 +5015,6 @@ dependencies = [
  "kodecs-v4l",
  "kodecs-vaapi",
  "libc",
- "libloading 0.9.1",
  "libvpx-native-sys",
  "linux-raw-sys 0.12.1",
  "moq-mux",

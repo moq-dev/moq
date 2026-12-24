@@ -18,7 +18,7 @@ before shipping.
   Nix shell's loader path lacks Ubuntu's `/usr/lib/x86_64-linux-gnu`.
 - Select every test that needs the GPU, not only names containing `nvdec`,
   `nvenc`, or `cuda`. Find them by
-  their driver probes (`hw_available`, `driver_libs_present`, `Api::get` and
+  their driver probes (`hw_available`, `kodecs_nvenc::cuda::open` and
   friends in `moq-video`, and `hardware_available` in
   `moq-transcode`, whose `live_multi_rung_hardware` and
   `end_to_end_hardware` pass on Linux without a GPU). Recommendation: follow the
