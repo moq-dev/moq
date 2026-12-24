@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.8](https://github.com/moq-dev/moq/compare/moq-srt-v0.22.7...moq-srt-v0.22.8) - 2026-12-24
+
+### Other
+
+- *(srt)* shorten the slow publisher clock export (from #13003)
+
 ## [0.22.7](https://github.com/moq-dev/moq/compare/moq-srt-v0.22.6...moq-srt-v0.22.7) - 2026-12-22
 
 ### Other

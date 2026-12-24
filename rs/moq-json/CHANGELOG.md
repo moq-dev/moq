@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.5](https://github.com/moq-dev/moq/compare/moq-json-v0.22.4...moq-json-v0.22.5) - 2026-12-24
+
+### Other
+
+- updated the following local packages: kio, moq-net
+
 ## [0.22.4](https://github.com/moq-dev/moq/compare/moq-json-v0.22.3...moq-json-v0.22.4) - 2026-12-20
 
 ### Changed

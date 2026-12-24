@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.5](https://github.com/moq-dev/moq/compare/kuic-v0.1.4...kuic-v0.1.5) - 2026-12-24
+
+### Fixed
+
+- *(kuic)* bound reassembly, ACK and CID work by what a packet carries (backport #13204)
+- *(kuic)* make connection phases move only forward (backport #13206)
+- *(kuic)* give the mux idle timer one deadline (backport #13209)
+
 ## [0.1.4](https://github.com/moq-dev/moq/compare/kuic-v0.1.3...kuic-v0.1.4) - 2026-12-20
 
 ### Added

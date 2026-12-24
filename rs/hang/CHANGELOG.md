@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.5](https://github.com/moq-dev/moq/compare/hang-v0.22.4...hang-v0.22.5) - 2026-12-24
+
+### Fixed
+
+- *(hang)* drop retired root archive section in Catalog<Extra> (backport #13281)
+
 ## [0.22.4](https://github.com/moq-dev/moq/compare/hang-v0.22.3...hang-v0.22.4) - 2026-12-20
 
 ### Added
