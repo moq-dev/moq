@@ -4,7 +4,7 @@
 
 Exhaustively check the stateful non-core Rust crates (`moq-hls`, `moq-transcode`, `moq-mux`, `moq-audio`, `moq-video`, `moq-json`, and `moq-webrtc`) with `klaw` in `cargo nextest` (`Machine` + `klaw::live` for graphs and fair liveness immediately on `klaw 0.6.0`, and `klaw::history` for unmodified real-object replay once published and adopted in [moq-dev/moq#11390](https://github.com/moq-dev/moq/issues/11390)), fixing small non-breaking root causes inline and filing reproducible fix quests for larger counterexamples.
 
-Non-goals: `moq-e2ee` (scheduled for deletion in [delete-e2ee](/quest/0.23/delete-e2ee.md)), DASH MPD export in `moq-hls` (scheduled for deletion in [delete-hls-dash](/quest/0.23/delete-hls-dash.md)), pure MPEG-TS engine parsing and T-STD scheduling moved to `kodecs-mpegts` ([moq-dev/kodecs#220](https://github.com/moq-dev/kodecs/issues/220)), numeric or parser arithmetic better suited to Kani or fuzzing, weak-memory atomics (Miri GenMC / Verus), or adding standalone `.tla` specs.
+Non-goals: `moq-e2ee` (scheduled for deletion in [delete-e2ee](/quest/0.22.0/delete-e2ee.md)), DASH MPD export in `moq-hls` (scheduled for deletion in [delete-hls-dash](/quest/0.23/delete-hls-dash.md)), pure MPEG-TS engine parsing and T-STD scheduling moved to `kodecs-mpegts` ([moq-dev/kodecs#220](https://github.com/moq-dev/kodecs/issues/220)), numeric or parser arithmetic better suited to Kani or fuzzing, weak-memory atomics (Miri GenMC / Verus), or adding standalone `.tla` specs.
 
 ## Plan
 

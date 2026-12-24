@@ -50,12 +50,13 @@ cut PR, and document this step in `RELEASE.md` (rejected: changing
 `release-plz`'s config to skip reverted breaking commits before the cut,
 since that puts more work on the critical path).
 
+## Required
+
+- [Delete moq-e2ee](/quest/0.22.0/delete-e2ee.md) - it has no trusted publisher, so a cut carrying it would stop partway through publishing
+
 ## Waiting
 
 - Maintainer (action): ask for the next on-demand patch cut once the fixes waiting on publication are worth shipping; the cut never starts on its own, and the run that executes it restores this item when it re-creates the quest
-- Maintainer (action): add a trusted publisher to `moq-e2ee` on crates.io (repository `moq-dev/moq`, workflow `release-rs.yml`, environment `publish`), since the cut brings `main`'s token-free workflow to `release`. Check: `https://crates.io/crates/moq-e2ee/settings` lists it. This item clears once and is not restored
-- Maintainer (action): claim `moq-watch` on crates.io and add its trusted publisher as [Releases](/RELEASE.md#releases) describes, since `moq-cli` depends on it and it has never been published. Check: `https://crates.io/api/v1/crates/moq-watch` answers 200 and the crate's settings page lists `moq-dev/moq`, `release-rs.yml`, environment `publish`. This item clears once and is not restored
-- moq-dev/moq: 0.22 release audit revert PRs [moq-dev/moq#13273](https://github.com/moq-dev/moq/pull/13273) and [moq-dev/moq#13279](https://github.com/moq-dev/moq/pull/13279) merge before cutting so reverted `0.22.x` APIs do not publish. Check: both PRs are merged on GitHub.
 
 ## Closes
 

@@ -9,7 +9,7 @@ Unify group termination across Rust (`moq-net`), JS (`@moq/net`), and bindings (
 
 Migrate partial/unknown-end callers (`moq-archive`, `moq-transcode`, and `moq-mux`'s unknown-bound branch) to dropping the writer, so partial groups are never served as whole and no third public finish method is needed. Rust loses `group::Producer::abort()`. JS and the bindings keep `abort()` as the explicit form of dropping, since garbage collection can't be relied on to run.
 
-Non-goals: changing `moq-lite-07` wire framing (bare `FIN` without `GROUP_END` already exists on `lite-07`); touching `moq-e2ee` or `js/e2ee` (deleted by [delete-e2ee](/quest/0.23/delete-e2ee.md)); changing `group.skip()`.
+Non-goals: changing `moq-lite-07` wire framing (bare `FIN` without `GROUP_END` already exists on `lite-07`); touching `moq-e2ee` or `js/e2ee` (deleted by [delete-e2ee](/quest/0.22.0/delete-e2ee.md)); changing `group.skip()`.
 
 ## Plan
 
@@ -34,7 +34,7 @@ Steps:
 2. **Migrate partial/unknown-end workspace callers to dropping the writer**:
    - Update `rs/moq-archive/src/consumer/track.rs:1061`, `rs/moq-transcode/src/rung.rs:230`, and `rs/moq-mux/src/container/producer.rs:1326` from deprecated `group.finish()` to dropping the writer, preserving `moq-archive`'s `end() == None` replay tests (`rs/moq-archive/src/consumer/tests.rs:409,463`) without fabricating any `GROUP_END`.
 3. **Remove deprecated APIs and rename `finish_at(end)` → `finish(end)` across Rust, JS, and FFI**:
-   - Rust (`moq-net`): delete public end-less `group::Producer::finish()` and `track::Producer::write_frame()`, rename `group::Producer::finish_at(self, end: u64)` → `finish(self, end: u64)`. Update all workspace crates, benches, examples, and tests (skip `moq-e2ee` if still present before [delete-e2ee](/quest/0.23/delete-e2ee.md) lands, or update only what is needed to keep the workspace compiling).
+   - Rust (`moq-net`): delete public end-less `group::Producer::finish()` and `track::Producer::write_frame()`, rename `group::Producer::finish_at(self, end: u64)` → `finish(self, end: u64)`. Update all workspace crates, benches, examples, and tests (skip `moq-e2ee` if still present before [delete-e2ee](/quest/0.22.0/delete-e2ee.md) lands, or update only what is needed to keep the workspace compiling).
    - JS (`@moq/net`, `@moq/hang`, `@moq/json`, `@moq/publish`): delete `Group.Producer.finish()` and `Track.Producer.writeFrame()`, rename `Group.Producer.finishAt(end)` → `finish(end)`, mirror the non-evicting `abort()` semantics, update `js/net/api/index.api.md` and all JS callers/tests.
    - FFI & bindings (`moq-ffi`, Python/Go/Swift/Kotlin/C/C++; [`libmoq`](/quest/0.24/c-retire.md) keeps its C signatures, as below): apply the same removals and `finish_at` → `finish` rename across every binding and wrapper that exposes them in one PR, update `doc/`, and record the migration in the PR `## Impact` section (leaving `MIGRATE.md` to the release cut, per `sh/migrate.sh` and `RELEASE.md`).
    - `libmoq` (`rs/libmoq/src/publish.rs`), where no C signature changes:
@@ -46,5 +46,5 @@ Public API: breaking removal of end-less `group::Producer::finish`, `track::Prod
 
 ## Related
 
-- [Delete moq-e2ee](/quest/0.23/delete-e2ee.md) - removes `moq-e2ee` and `js/e2ee`
+- [Delete moq-e2ee](/quest/0.22.0/delete-e2ee.md) - removes `moq-e2ee` and `js/e2ee`
 - [moq-dev/moq#11202](https://github.com/moq-dev/moq/issues/11202) - motivating group-open CPU investigation

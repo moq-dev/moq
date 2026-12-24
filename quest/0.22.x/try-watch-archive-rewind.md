@@ -37,7 +37,6 @@ Public API: none. Wire: none.
 
 ## Waiting
 
-- moq-dev/moq: https://github.com/moq-dev/moq/pull/13386 to merge (ships archive rewind past live cache in `@moq/watch`). Check via `gh pr view -R moq-dev/moq 13386 --json state,mergedAt`.
 - Maintainer (action): run the archive-rewind trial steps and decide on promotion. Verify by checking off the maintainer's confirmation here and deleting this quest (or filing a bug if a check fails).
 
 ## Closes
