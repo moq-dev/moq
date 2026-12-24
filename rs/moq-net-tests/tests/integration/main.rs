@@ -2,6 +2,7 @@
 
 mod hop_limit;
 mod ietf_conformance;
+mod lost_snapshot;
 mod refresh;
 mod restart;
 mod serve;

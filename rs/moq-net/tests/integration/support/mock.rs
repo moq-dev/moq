@@ -211,8 +211,12 @@ pub struct MockSendStream {
 	log: Option<WriteLog>,
 	/// The groups this side cuts short, for a uni stream (see [`MockSession::cut_group`]).
 	cuts: Option<Cuts>,
-	/// Reset after its GROUP header, so whatever the session writes next is swallowed.
+	/// Reset by the mock, so whatever the session writes next is swallowed.
 	cut: bool,
+	/// This side's [`MockSession::lose_groups`] count when a group stream opened, `None` for any
+	/// other stream.
+	losses: Option<usize>,
+	side_losses: Arc<AtomicUsize>,
 	/// Finished or reset.
 	done: bool,
 	/// Finished, so the FIN is acknowledged when [`Self::ack`] says so.
@@ -268,10 +272,21 @@ impl poll::SendStream for MockSendStream {
 		if self.cut {
 			return Poll::Ready(Ok(buf.len()));
 		}
-		let kind = buf.first().map(|first| lite_kind(&self.session, *first));
-		if kind == Some(super::lite07::GROUP_STREAM)
-			&& let Some(header) = self.cuts.take().and_then(|cuts| cut_header(&cuts, buf))
+		if self
+			.losses
+			.is_some_and(|seen| seen != self.side_losses.load(Ordering::Relaxed))
 		{
+			poll::SendStream::reset(self, moq_net::StreamError::TooFarBehind.to_code());
+			self.cut = true;
+			return Poll::Ready(Ok(buf.len()));
+		}
+		let kind = buf.first().map(|first| lite_kind(&self.session, *first));
+		// Taken by the first write, the only one that starts with the stream's type.
+		let cuts = (self.cuts.take()).filter(|_| kind == Some(super::lite07::GROUP_STREAM));
+		if cuts.is_some() {
+			self.losses = Some(self.side_losses.load(Ordering::Relaxed));
+		}
+		if let Some(header) = cuts.and_then(|cuts| cut_header(&cuts, buf)) {
 			let written = ready!(self.inner.poll_write(waiter, &buf[..header]))?;
 			assert_eq!(written, header, "the stream takes a GROUP header whole");
 			let _ = self.wrote(buf.first().copied(), Poll::Ready(Ok(written)));
@@ -584,6 +599,8 @@ struct Side {
 	resets: Resets,
 	/// See [`MockSession::cut_group`].
 	cuts: Cuts,
+	/// How many times [`MockSession::lose_groups`] was called.
+	losses: Arc<AtomicUsize>,
 	/// What [`poll::Session::metrics`] reports.
 	stats: Mutex<MockStats>,
 	/// How many times the stats were read.
@@ -650,6 +667,8 @@ impl MockSession {
 			blocked: false,
 			cuts: None,
 			cut: false,
+			losses: None,
+			side_losses: self.side.losses.clone(),
 			done: false,
 			finished: false,
 			ack: false,
@@ -1105,6 +1124,12 @@ impl MockSession {
 		self.side.cuts.lock().unwrap().insert(start, times);
 	}
 
+	/// Reset every lite-07 group stream this side has open at its next write, as a publisher
+	/// making room for a higher priority one does.
+	pub fn lose_groups(&self) {
+		self.side.losses.fetch_add(1, Ordering::Relaxed);
+	}
+
 	/// How many more streams of the group starting at `start` will be cut.
 	pub fn cuts_left(&self, start: u64) -> usize {
 		self.side.cuts.lock().unwrap().get(&start).copied().unwrap_or(0)
@@ -1254,6 +1279,7 @@ pub fn create_mock_session_pair(config: memory::Config) -> (MockSession, MockSes
 			bidi_writes: Default::default(),
 			resets: Default::default(),
 			cuts: Default::default(),
+			losses: Default::default(),
 			stats: Default::default(),
 			stats_reads: Default::default(),
 			panic_on_stats: Default::default(),
