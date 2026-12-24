@@ -22,7 +22,11 @@ Each run:
 - Confirm `main`'s `quest/0/` holds no quest (besides its `README.md`)
   before queueing.
 - Merge `release` into `main` first (a merge commit with `--admin`, never
-  squashed), then run the additive readiness checks in
+  squashed), keeping the `cfg(any())` `moq-net` guard in `rs/kuic/Cargo.toml`
+  (from [#13601](https://github.com/moq-dev/moq/pull/13601)) and its
+  `sh/rs/select.sh` case intact until the `0.23` breaking cut moves `kuic` to
+  `0.2.0` ([#13641](https://github.com/moq-dev/moq/issues/13641)), then run the
+  additive readiness checks in
   [Releases](/RELEASE.md#releases) on the candidate: the API diff with
   `--deny`, `just test wire-compat`, package dry-runs, draft checks,
   all-language interop, the smoke clients, and the kuic hardware comparison

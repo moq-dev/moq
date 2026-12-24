@@ -51,6 +51,12 @@ before executing it.
   behavior (not just the text) of every `release`-only fix
   (`git log --no-merges origin/main..origin/release`), with a test of each on
   the candidate.
+- One-time for `0.23` ([#13641](https://github.com/moq-dev/moq/issues/13641)):
+  right after `release` merges into `main`, run `just version --group kuic
+  0.2.0` (so published `moq-net` `0.22` crates cannot resolve the paused-only
+  eviction in `kuic`), and delete the `release` branch's `cfg(any())` `moq-net`
+  guard in `rs/kuic/Cargo.toml` along with its `sh/rs/select.sh` case in the
+  same PR.
 - Advance the shared minor with `just version <v>.0` and verify with
   `just version`. `just version` skips every package off the shared minor (`version.json`
   `exemptions` and `groups`): check each against its registry by hand, move a
@@ -145,3 +151,7 @@ Only `/quest-delete` ends the recurrence.
 ## Required
 
 - [0.23](/quest/0.23/README.md) - the cycle's breaking milestone (`<v>`) finishes or defers its work
+
+## Closes
+
+- [#13641](https://github.com/moq-dev/moq/issues/13641)
