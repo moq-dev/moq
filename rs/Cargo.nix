@@ -20501,6 +20501,7 @@ rec {
             "kio/sim"
             "kixel-net/_fuzz"
           ];
+          "_web" = [ "async" ];
           "async" = [
             "dep:futures"
             "dep:slab"
@@ -20519,6 +20520,7 @@ rec {
           "_archive"
           "_fuzz"
           "_relay"
+          "_web"
           "async"
           "default"
           "test-support"
@@ -21645,7 +21647,10 @@ rec {
           {
             name = "moq-net";
             packageId = "moq-net";
-            features = [ "async" ];
+            features = [
+              "_web"
+              "async"
+            ];
           }
           {
             name = "qmux";
@@ -22078,11 +22083,6 @@ rec {
             target = { target, features }: ("linux" == target."os" or null);
           }
           {
-            name = "futures";
-            packageId = "futures";
-            target = { target, features }: ("linux" == target."os" or null);
-          }
-          {
             name = "http";
             packageId = "http";
             target = { target, features }: ("linux" == target."os" or null);
@@ -22138,7 +22138,10 @@ rec {
             name = "moq-net";
             packageId = "moq-net";
             target = { target, features }: ("linux" == target."os" or null);
-            features = [ "async" ];
+            features = [
+              "_web"
+              "async"
+            ];
           }
           {
             name = "rustc-hash";
@@ -22192,6 +22195,11 @@ rec {
           {
             name = "bytes";
             packageId = "bytes";
+          }
+          {
+            name = "futures";
+            packageId = "futures";
+            target = { target, features }: ("linux" == target."os" or null);
           }
           {
             name = "io-uring";

@@ -248,6 +248,11 @@ impl Stream {
 		}
 	}
 
+	/// Whether a read reached the stream's end, which returned its stream credit to the peer.
+	pub(crate) fn is_ended(&self) -> bool {
+		self.reader.end != End::Reading
+	}
+
 	/// Resolves once every byte up to the stream's end was read: `None` at a finish, including
 	/// an empty stream's, or `Some` with the reset's code once the bytes it still delivers were.
 	///
