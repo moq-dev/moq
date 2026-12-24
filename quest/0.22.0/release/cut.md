@@ -50,9 +50,16 @@ cut PR, and document this step in `RELEASE.md` (rejected: changing
 `release-plz`'s config to skip reverted breaking commits before the cut,
 since that puts more work on the critical path).
 
+Decided 2026-12-24 (maintainer): ✅ prepare the next cut now. The backports in
+[#13601](https://github.com/moq-dev/moq/pull/13601) release first, and the cut
+starts from that release. Preparing it covers the checks and the cut PR; the
+maintainer approves queueing it, which publishes. The run that executes it
+restores the original maintainer-action item below when it re-creates the quest.
+
 ## Waiting
 
 - Maintainer (action): ask for the next on-demand patch cut once the fixes waiting on publication are worth shipping; the cut never starts on its own, and the run that executes it restores this item when it re-creates the quest
+- moq-dev/moq: [#13601](https://github.com/moq-dev/moq/pull/13601) merges into `release` and the release carrying it publishes, since the cut starts from that release. Check: its backported crate versions are on crates.io
 
 ## Closes
 
