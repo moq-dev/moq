@@ -39,6 +39,10 @@ Public API: none. Wire: none.
 
 - Maintainer (action): run the archive-rewind trial steps and decide on promotion. Verify by checking off the maintainer's confirmation here and deleting this quest (or filing a bug if a check fails).
 
+## Required
+
+- [Diagnose and fix DVR startup hang on the first frame](/quest/0.22.0/watch-dvr-startup-hang.md) - fix the intermittent first-frame DVR startup hang before verifying and promoting archive rewind
+
 ## Closes
 
 - [#13395](https://github.com/moq-dev/moq/issues/13395)
