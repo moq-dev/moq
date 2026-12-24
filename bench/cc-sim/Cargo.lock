@@ -753,7 +753,7 @@ dependencies = [
 
 [[package]]
 name = "kixel-net"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "arrayvec",
  "bytes",
@@ -774,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "kuic"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "bytes",
  "fastbloom",
@@ -892,7 +892,7 @@ dependencies = [
 
 [[package]]
 name = "moq-net"
-version = "0.22.5"
+version = "0.22.6"
 dependencies = [
  "arrayvec",
  "bytes",

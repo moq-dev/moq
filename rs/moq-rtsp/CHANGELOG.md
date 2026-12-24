@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.10](https://github.com/moq-dev/moq/compare/moq-rtsp-v0.0.9...moq-rtsp-v0.0.10) - 2026-12-24
+
+### Other
+
+- updated the following local packages: moq-net, moq-tokio, hang, moq-mux
+
 ## [0.0.9](https://github.com/moq-dev/moq/compare/moq-rtsp-v0.0.8...moq-rtsp-v0.0.9) - 2026-12-24
 
 ### Other

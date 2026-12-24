@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2](https://github.com/moq-dev/moq/compare/kixel-net-v0.1.1...kixel-net-v0.1.2) - 2026-12-24
+
+### Fixed
+
+- *(kuic)* evict only paused streams over unread data, and drain paced streams (backport #13479)
+
+### Other
+
+- Merge remote-tracking branch 'origin/release' into t3/backport-release-fixes
+
 ## [0.1.1](https://github.com/moq-dev/moq/compare/kixel-net-v0.1.0...kixel-net-v0.1.1) - 2026-12-24
 
 ### Other
