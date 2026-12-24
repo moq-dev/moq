@@ -29,6 +29,9 @@ SCENE_CUT_RATIO = 4.0
 # The summary keys a budget floors and ceils.
 FLOORS = ("vmaf_mean", "vmaf_min")
 CEILINGS = ("vmaf_pop", "flicker_pop")
+# The ceilings only an on-demand row has, against the steady row: a cold encoder can open
+# a whole GoP low, or starve a few frames after a keyframe no pop shows.
+COLD = ("vmaf_drop", "vmaf_dip")
 
 # How far below the worst measured night a floor sits, in VMAF points. OpenH264 and
 # VMAF's integer features are deterministic, so this covers only what moves between
@@ -112,6 +115,7 @@ def gops(records):
         scores = [record["vmaf"] for record in members]
         gop = {
             "start": records[start]["index"],
+            "end": members[-1]["index"] + 1,
             "frames": len(members),
             "bytes": sum(record["bytes"] for record in members),
             "vmaf_mean": statistics.fmean(scores),
@@ -148,6 +152,48 @@ def summary(records, groups):
     }
 
 
+def split(records, live):
+    """A fetched run's frames, and its last fetched GoP on into the live ones from frame `live`."""
+    starts = [i for i, record in enumerate(records) if record["type"] == "I"]
+    joins = [n for n, i in enumerate(starts) if records[i]["index"] >= live]
+    if not joins or joins[0] == 0:
+        raise ValueError(f"no GoP on both sides of frame {live}")
+    return records[: starts[joins[0]]], records[starts[joins[0] - 1] :]
+
+
+def kbps(records, end, fps):
+    """The row's bitrate from its first frame up to frame `end`, over the time skipped frames took too."""
+    return sum(record["bytes"] for record in records) * 8 / 1000 * fps / (end - records[0]["index"])
+
+
+def cold(groups, records, steady):
+    """How far the row falls below the steady row, by GoP mean (`vmaf_drop`) and by frame (`vmaf_dip`).
+
+    Each GoP records its own as `drop` and `dip`, over the frames both rows decoded, since
+    either encoder may have skipped some. The run's first frame, the one with no
+    `source_change`, counts only where it is the steady row's too: with no picture before it
+    VMAF sees no motion, and scores it low. A splice opens later in its run, so all of it counts.
+    """
+    shown = {record["index"]: record for record in steady}
+    for gop in groups:
+        falls = [
+            shown[record["index"]]["vmaf"] - record["vmaf"]
+            for record in records
+            if gop["start"] <= record["index"] < gop["end"]
+            and record["index"] in shown
+            and (shown[record["index"]]["source_change"] is None) == (record["source_change"] is None)
+        ]
+        if not falls:
+            raise ValueError(f"the steady row shows none of the GoP at frame {gop['start']}")
+        gop["drop"], gop["dip"] = statistics.fmean(falls), max(falls)
+    return {f"vmaf_{fall}": max(0.0, *(gop[fall] for gop in groups)) for fall in ("drop", "dip")}
+
+
+def ceilings(numbers):
+    """The keys `numbers` are held under."""
+    return CEILINGS + tuple(key for key in COLD if key in numbers)
+
+
 def grade(numbers, budget):
     """The breaches of `budget` ({"floor": {...}, "ceiling": {...}}), as readable strings."""
     if budget is None:
@@ -159,7 +205,7 @@ def grade(numbers, budget):
             breaches.append(f"no {key} floor")
         elif not math.isfinite(numbers[key]) or numbers[key] < floor:
             breaches.append(f"{key} {numbers[key]:.2f} < floor {floor}")
-    for key in CEILINGS:
+    for key in ceilings(numbers):
         ceiling = budget["ceiling"].get(key)
         if ceiling is None:
             breaches.append(f"no {key} ceiling")
@@ -176,7 +222,8 @@ def budget(nights):
     return {
         "floor": {key: tenths(min(n[key] for n in nights) - FLOOR_MARGIN[key], math.floor) for key in FLOORS},
         "ceiling": {
-            key: tenths(max(n[key] for n in nights) * CEILING_SCALE + CEILING_SLACK, math.ceil) for key in CEILINGS
+            key: tenths(max(n[key] for n in nights) * CEILING_SCALE + CEILING_SLACK, math.ceil)
+            for key in ceilings(nights[0])
         },
     }
 

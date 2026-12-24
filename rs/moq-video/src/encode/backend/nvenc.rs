@@ -298,6 +298,12 @@ impl Backend for Nvenc {
 		true
 	}
 
+	fn rehearsal(&self) -> Option<u32> {
+		// The rehearsed keyframe drains the VBV, which refills a frame at a time.
+		// Coded again at once, the opening one got under half a running one's bytes.
+		Some(VBV_FRAMES)
+	}
+
 	fn scales(&self, surface: &Surface) -> bool {
 		matches!(surface, Surface::Cuda(frame) if frame.size() != self.size) && self.scaler.available(&self.cuda)
 	}

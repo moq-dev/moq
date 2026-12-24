@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use super::Encoded;
 use super::backend;
-use crate::{Color, Device, Error, Frame, FrameRate, Size};
+use crate::{Color, Device, Error, Frame, FrameRate, I420, Size, Surface};
 
 /// Output video codec. `#[non_exhaustive]` so new codecs can be added without
 /// breaking external `match`es.
@@ -663,6 +663,9 @@ pub struct Encoder {
 	/// rather than applied immediately because the caller decides a group
 	/// boundary before it has the frame that opens it.
 	pending_cut: bool,
+	/// How to rehearse the first frame, until it is in; see
+	/// [`Backend::rehearsal`](backend::Backend::rehearsal).
+	rehearsal: Option<u32>,
 	/// Where [`Config::join`] cuts a source slower than its frame rate.
 	join: Join,
 	/// How to scale a frame at another size, if at all; see [`Config::resize`].
@@ -694,6 +697,7 @@ impl Encoder {
 		tracing::debug!(encoder = backend.name(), requested = ?config.preset, applied = ?applied.preset, frame_drops = ?applied.frame_drops, controls = %applied.controls, "encoder preset");
 		Ok(Self {
 			size: backend.size().unwrap_or(size),
+			rehearsal: backend.rehearsal(),
 			backend,
 			codec: config.codec,
 			bitrate: config.resolved_bitrate(),
@@ -884,12 +888,34 @@ impl Encoder {
 		// Video is timed: an unscaled frame has no time to space keyframes by.
 		let timestamp = std::time::Duration::try_from(frame.timestamp)?;
 		let cut = self.pending_cut || (self.backend.can_cut() && self.join.due(timestamp));
-		self.backend.encode(frame, cut)?;
+		if let Some(flat) = self.rehearsal {
+			self.rehearse(frame, flat)?;
+		}
+		// A rehearsed picture is coded again as the keyframe it already was.
+		self.backend.encode(frame, cut || self.rehearsal.is_some())?;
+		self.rehearsal = None;
 		// Cleared only once the frame is through: a failed encode produced no
 		// picture, so the request still belongs to whatever comes next rather than
 		// being swallowed. The size check above returns early for the same reason.
 		self.pending_cut = false;
 		self.join.encoded(timestamp, cut);
+		Ok(())
+	}
+
+	/// Code the first picture, then `flat` flat ones, and discard them all.
+	fn rehearse(&mut self, frame: &Frame, flat: u32) -> Result<(), Error> {
+		// Discarded one by one, so a failure leaves none of them for the caller to receive.
+		let mut discard = |frame: &Frame, cut| {
+			self.backend.encode(frame, cut)?;
+			while self.backend.receive()?.is_some() {}
+			Ok::<_, Error>(())
+		};
+		discard(frame, true)?;
+		let gray = I420::new(self.size, vec![128; I420::len(self.size)?])?;
+		let gray = Frame::new(frame.timestamp, Surface::I420(gray));
+		for _ in 0..flat {
+			discard(&gray, false)?;
+		}
 		Ok(())
 	}
 
@@ -1660,6 +1686,7 @@ mod tests {
 	/// behavior rather than take whatever this machine's hardware does.
 	fn encoder_with(backend: Box<dyn backend::Backend>, config: &Config) -> Encoder {
 		Encoder {
+			rehearsal: backend.rehearsal(),
 			backend,
 			codec: config.codec,
 			size: config.size(),
@@ -1672,6 +1699,98 @@ mod tests {
 			input: None,
 			_thread_bound: PhantomData,
 		}
+	}
+
+	/// Rehearses the first frame like NVENC, readies each frame's output with it, and
+	/// records the luma and cut every picture reached the codec with. It refuses the
+	/// pictures `fail` counts to.
+	struct Rehearsing {
+		log: std::sync::Arc<std::sync::Mutex<Vec<(u8, bool)>>>,
+		fail: Vec<usize>,
+		ready: VecDeque<Encoded>,
+	}
+
+	impl backend::Backend for Rehearsing {
+		fn encode(&mut self, frame: &Frame, cut: bool) -> Result<(), Error> {
+			let mut log = self.log.lock().unwrap();
+			log.push((frame.surface.to_i420()?.y()[0], cut));
+			if self.fail.contains(&(log.len() - 1)) {
+				return Err(Error::codec(anyhow::anyhow!("refused")));
+			}
+			let payload = bytes::Bytes::from(log.len().to_string());
+			self.ready.push_back(Encoded::new(frame.timestamp, payload, cut));
+			Ok(())
+		}
+
+		fn receive(&mut self) -> Result<Option<Encoded>, Error> {
+			Ok(self.ready.pop_front())
+		}
+
+		fn flush(&mut self) -> Result<(), Error> {
+			Ok(())
+		}
+
+		fn set_bitrate(&mut self, _bitrate: u64) -> Result<(), Error> {
+			Ok(())
+		}
+
+		fn can_cut(&self) -> bool {
+			true
+		}
+
+		fn rehearsal(&self) -> Option<u32> {
+			Some(2)
+		}
+
+		fn name(&self) -> &'static str {
+			"rehearsing"
+		}
+	}
+
+	/// The first frame goes in, then the flat pictures, then the first frame again as
+	/// a keyframe, and only that last one comes out. Later frames go in once. An
+	/// opening that failed is rehearsed again, since nothing came of it.
+	#[test]
+	fn the_first_frame_is_rehearsed() {
+		let config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
+		let picture = |index: u64| {
+			let size = config.size();
+			let i420 = I420::new(size, vec![index as u8 + 10; I420::len(size).unwrap()]).unwrap();
+			Frame::new(
+				moq_net::Timestamp::from_micros(index * 33_333).unwrap(),
+				Surface::I420(i420),
+			)
+		};
+		let opening = |luma| [(luma, true), (128, false), (128, false), (luma, true)];
+
+		let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+		let backend = |fail| {
+			Box::new(Rehearsing {
+				log: log.clone(),
+				fail,
+				ready: VecDeque::new(),
+			})
+		};
+		let mut encoder = encoder_with(backend(Vec::new()), &config);
+		let units = [encoder.encode_all(&picture(0)), encoder.encode_all(&picture(1))].map(|units| {
+			units
+				.unwrap()
+				.iter()
+				.map(|unit| unit.payload.clone())
+				.collect::<Vec<_>>()
+		});
+		assert_eq!(units, [vec!["4"], vec!["5"]]);
+		assert_eq!(
+			std::mem::take(&mut *log.lock().unwrap()),
+			[&opening(10)[..], &[(11, false)]].concat()
+		);
+
+		let mut encoder = encoder_with(backend(vec![3]), &config);
+		encoder.encode(&picture(0)).expect_err("the opening is refused");
+		let units = encoder.encode_all(&picture(1)).unwrap();
+		assert_eq!(units.len(), 1);
+		assert_eq!(units[0].timestamp, picture(1).timestamp);
+		assert_eq!(*log.lock().unwrap(), [opening(10), opening(11)].concat());
 	}
 
 	/// Scales every surface itself, the way NVENC scales CUDA frames into its

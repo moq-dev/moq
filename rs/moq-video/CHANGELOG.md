@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An encoder opened mid-stream, such as a transcode rung's for a new viewer or a fetched group, no longer shows as a quality jump at the group boundary on OpenH264, NVENC (H.264 and H.265), and AMD VA-API (H.264 and H.265). Its rate control used to size the opening keyframe blind, up to 16 VMAF points below a running encoder's. It now codes the first picture once and discards it before the opening keyframe, which adds 5 ms at 240p and 32 ms at 720p on an Arm server's OpenH264 and up to 7 ms on a GPU. Intel VA-API and the other backends open as before.
 - A portal capture of a virtual output on KDE, such as a headless KWin's, keeps the output's size. KWin resizes a virtual output to the size its consumer names, and the capture named 1920x1080.
 - A PipeWire capture whose screen or camera is gone fails instead of being linked to another video source, such as a webcam in a screen's place.
 - A VA-API encode that fails is an error instead of sending every later DMA-BUF of its format and modifier through the CPU; only a buffer the driver refuses does that. A failed scale likewise no longer rules out the next buffer like it.

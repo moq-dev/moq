@@ -234,6 +234,15 @@ impl Backend for Vaapi {
 		true
 	}
 
+	fn rehearsal(&self) -> Option<u32> {
+		// radeonsi's H.264 and H.265. The flat pictures shrink its next AV1 keyframe
+		// to a tenth, and push iHD's H.264 over the bitrate when a still scene wakes.
+		let measured = self.encoder.rate_control() == RateControl::Constant && self.codec != Codec::Av1;
+		// The rehearsed keyframe drains the HRD buffer. With no refill, the pictures
+		// after the opening one starved, up to 17 VMAF points down.
+		measured.then_some(HRD_FRAMES)
+	}
+
 	fn size(&self) -> Option<Size> {
 		Some(self.size)
 	}

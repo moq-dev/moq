@@ -406,3 +406,31 @@ fn h265_below_the_drivers_minimum_names_it() {
 	assert_eq!(place(&config(width, height), nodes()), Some((node.clone(), size)));
 	assert_eq!(place(&config(width, height), nodes().take(1)), None);
 }
+
+/// A new radeonsi encoder opens with the keyframe a running one codes of the same
+/// picture, and has the bits left for the picture after it. Unrehearsed, the
+/// keyframe was about two thirds the size; rehearsed with no refill, the next
+/// picture got a few dozen bytes.
+#[test]
+#[ignore = "requires a VA-API encoder; run just rs gpu"]
+fn radeonsi_opens_like_a_running_encoder() {
+	use super::super::test_util::openings;
+
+	for codec in [Codec::H264, Codec::H265] {
+		let mut config = Config::new(640, 360, FrameRate::new(30, 1).unwrap());
+		config.backend = encode::Backend::Named(NAME.into());
+		config.device = crate::Device::Render(vaapi::test_node());
+		config.codec = codec;
+		config.join = std::time::Duration::from_secs(8);
+		config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(4_000_000));
+		if Vaapi::new(&config).expect("open the encoder").rehearsal().is_none() {
+			eprintln!("skipping {codec:?}: only radeonsi rehearses");
+			continue;
+		}
+		let [running, opening] = openings(&config);
+		assert!(
+			opening[0].abs_diff(running[0]) * 5 < running[0] && opening[1] * 2 > running[1],
+			"{codec:?}: opened with {opening:?} bytes against {running:?}"
+		);
+	}
+}

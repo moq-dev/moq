@@ -138,6 +138,19 @@ pub(crate) trait Backend {
 	/// inherit a yes and let the refusal surface as a mislaid group boundary.
 	fn can_cut(&self) -> bool;
 
+	/// Whether the encoder rehearses the first picture, coding it once and
+	/// discarding that before it codes the opening keyframe, and how many flat
+	/// pictures to discard after it so the rate buffer refills.
+	///
+	/// A cold rate control guesses what its first keyframe should cost and sizes
+	/// every later one from what it has coded. That shows as a jump in quality at
+	/// a group boundary wherever encoders open mid-stream, such as a rung per
+	/// viewer or per fetched group. Rehearse only where that was measured, on a
+	/// backend that honors a cut and readies each frame's output with the frame.
+	fn rehearsal(&self) -> Option<u32> {
+		None
+	}
+
 	/// Whether [`encode`](Self::encode) scales `surface` to the session size
 	/// itself, on the surface's device, so a resizing encoder hands the frame
 	/// over at its own size. The default leaves scaling to the encoder.
@@ -779,6 +792,16 @@ pub(crate) mod test_util {
 	/// cannot open on this machine; once it opens, any failure panics, so an
 	/// encoder that opens but cannot encode fails the test instead of skipping it.
 	pub(crate) fn spend(config: &crate::encode::Config, scene: Scene, retune: Option<u64>) -> Option<Spent> {
+		spend_for(3, config, scene, retune)
+	}
+
+	/// [`spend`] over `seconds`, for a rate control whose bursts outlast three.
+	pub(crate) fn spend_for(
+		seconds: usize,
+		config: &crate::encode::Config,
+		scene: Scene,
+		retune: Option<u64>,
+	) -> Option<Spent> {
 		let mut encoder = crate::encode::Encoder::new(config).ok()?;
 		// Name the encoder measured, which on a host with several picks its own.
 		eprintln!("{scene:?} encodes on {}", encoder.applied().controls);
@@ -786,7 +809,7 @@ pub(crate) mod test_util {
 		let fps = config.framerate.rounded() as usize;
 		let mut sizes = Vec::new();
 		let mut noise = 0x2545_f491_4f6c_dd1du64;
-		for index in 0..3 * fps {
+		for index in 0..seconds * fps {
 			if let Some(bps) = retune.filter(|_| index == fps / 2) {
 				encoder
 					.set_bitrate(moq_net::bandwidth::Rate::from_bps(bps))
@@ -796,7 +819,7 @@ pub(crate) mod test_util {
 			let busy = match scene {
 				Scene::Calm => false,
 				Scene::Busy => true,
-				Scene::Waking => index >= 3 * fps / 2,
+				Scene::Waking => index >= seconds * fps / 2,
 			};
 			// The still picture is the calm one's first frame.
 			let shift = if scene == Scene::Waking { 0 } else { index };
@@ -870,6 +893,55 @@ pub(crate) mod test_util {
 		let flushed = encoder.flush_all().expect("flush the encoder");
 		units.extend(flushed.into_iter().map(|unit| unit.timestamp));
 		Some((fed, units))
+	}
+
+	/// The sizes a running encoder codes a keyframe and the picture after it at, then
+	/// those a new encoder opens the same two pictures with, two seconds into a
+	/// drifting, grainy scene. The caller cuts, as a rung does at its source's groups:
+	/// `config` joins later than that, since a hardware codec budgets the keyframes of
+	/// its own cadence apart. Panics when the backend `config` names cannot open, so
+	/// only a test that requires it asks.
+	#[cfg(all(target_os = "linux", any(feature = "nvidia", feature = "vaapi")))]
+	pub(crate) fn openings(config: &crate::encode::Config) -> [[usize; 2]; 2] {
+		const FRAMES: u64 = 60;
+		assert!(config.join > std::time::Duration::from_secs(2), "the codec cuts first");
+		let size = crate::Size::new(config.width, config.height);
+		let picture = |index: u64| {
+			let mut noise = 0x2545_f491_4f6c_dd1d ^ (index + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+			let mut pixels = vec![128u8; crate::I420::len(size).expect("frame size")];
+			for (at, luma) in pixels[..size.pixels() as usize].iter_mut().enumerate() {
+				noise ^= noise << 13;
+				noise ^= noise >> 7;
+				noise ^= noise << 17;
+				let (x, y) = (
+					at as u64 % u64::from(size.width) + index,
+					at as u64 / u64::from(size.width),
+				);
+				*luma = (40 + ((x / 8) ^ (y / 8)) % 16 * 6 + (x * 3 + y * 5) % 32 + noise % 8) as u8;
+			}
+			let surface = crate::Surface::I420(crate::I420::new(size, pixels).expect("wrap the frame"));
+			let timestamp = moq_net::Timestamp::from_micros(index * 33_333).expect("frame timestamp");
+			crate::Frame::new(timestamp, surface)
+		};
+		let coded = |encoder: &mut crate::encode::Encoder| {
+			std::array::from_fn(|at| {
+				let units = encoder
+					.encode_all(&picture(FRAMES + at as u64))
+					.expect("encode a frame");
+				assert!(
+					units.len() == 1 && units[0].keyframe == (at == 0),
+					"not one keyframe first"
+				);
+				units[0].payload.len()
+			})
+		};
+		let open = || crate::encode::Encoder::new(config).expect("open the encoder");
+		let mut running = open();
+		for index in 0..FRAMES {
+			running.encode_all(&picture(index)).expect("encode a frame");
+		}
+		running.cut().expect("cut a keyframe");
+		[coded(&mut running), coded(&mut open())]
 	}
 
 	/// The size of the second keyframe of a still, detailed picture (dark

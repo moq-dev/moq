@@ -41,8 +41,14 @@ const LEAD: f64 = 0.5;
 /// rung that is merely slow, and a lost group fails the run regardless.
 const IDLE: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// How long the transcoder may take to publish its ladder.
-const LADDER: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long the transcoder may take to publish its ladder, or to close an encoder nobody watches.
+const SETTLE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How many groups [`Demand::Resubscribe`]'s viewer watches before leaving during the last.
+const LEAVE: usize = 2;
+
+/// The first source group [`Demand::Fetch`]'s viewer reads live.
+const LIVE: usize = 3;
 
 #[derive(usage_rs::Cli)]
 #[usage(bin = "video-quality", unknown_flags = "error", args_override_self = false)]
@@ -94,6 +100,36 @@ struct Transcode {
 	/// The transcoder's source decoder backend, by name.
 	#[usage(long, default = "openh264")]
 	decoder: String,
+	/// When a viewer watches the rungs: `steady`, `resubscribe`, or `fetch`.
+	#[usage(long, default = "steady")]
+	demand: Demand,
+}
+
+/// When a viewer watches the rungs. The clip's source groups are numbered from zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Demand {
+	/// From the clip's first frame to its last, so each rung's encoder opens once.
+	Steady,
+	/// From group 1 on, leaving during its [`LEAVE`]th group and returning at the next, so each rung's
+	/// encoder opens cold twice and the viewer misses no picture.
+	Resubscribe,
+	/// Fetch the groups before [`LIVE`] from a transcoder nobody watches, then read on live from one
+	/// watched since the first frame: a viewer seeking back past what the live rung still caches,
+	/// then catching up with it.
+	Fetch,
+}
+
+impl std::str::FromStr for Demand {
+	type Err = String;
+
+	fn from_str(value: &str) -> Result<Self, Self::Err> {
+		match value {
+			"steady" => Ok(Self::Steady),
+			"resubscribe" => Ok(Self::Resubscribe),
+			"fetch" => Ok(Self::Fetch),
+			_ => Err(format!("unknown demand {value}")),
+		}
+	}
 }
 
 #[derive(usage_rs::Args)]
@@ -158,17 +194,12 @@ struct Track<'a> {
 	height: u32,
 	frames: &'a [Coded],
 	decoded: &'a [u64],
+	/// The first frame read live after fetched ones, when some were fetched.
+	live: Option<u64>,
 }
 
-fn write_track(path: &Path, name: &str, size: Size, frames: &[Coded], decoded: &[u64]) -> anyhow::Result<()> {
-	let track = Track {
-		name,
-		width: size.width,
-		height: size.height,
-		frames,
-		decoded,
-	};
-	std::fs::write(path, serde_json::to_vec(&track)?)?;
+fn write_track(path: &Path, track: &Track) -> anyhow::Result<()> {
+	std::fs::write(path, serde_json::to_vec(track)?)?;
 	Ok(())
 }
 
@@ -222,10 +253,14 @@ async fn run_encode(args: Encode) -> anyhow::Result<()> {
 	run.reference_out.finish()?;
 	write_track(
 		&args.output.join("frames.json"),
-		encoder.name(),
-		size,
-		&run.coded,
-		&run.decoded,
+		&Track {
+			name: encoder.name(),
+			width: size.width,
+			height: size.height,
+			frames: &run.coded,
+			decoded: &run.decoded,
+			live: None,
+		},
 	)
 }
 
@@ -306,91 +341,150 @@ impl EncodeRun {
 	}
 }
 
-/// What reading one track produced.
-struct Read {
+/// Reads one track, decoding every group in software into a Y4M file.
+struct Reader {
+	label: String,
 	size: Size,
-	groups: u64,
+	rate: FrameRate,
+	wire: moq_mux::catalog::hang::Wire,
+	decoder: decode::Sink,
+	writer: y4m::Writer,
+	/// The newest decoded picture's index, which paces the source.
+	progress: tokio::sync::watch::Sender<Option<u64>>,
+	/// The key of every group read.
+	groups: Vec<u64>,
 	coded: Vec<Coded>,
 	decoded: Vec<u64>,
 }
 
-/// Decode every group in software and write the pictures to `path`.
-///
-/// `progress` carries the newest decoded picture's index, which paces the source.
-async fn read_track(
-	mut subscriber: moq_net::track::Subscriber,
-	rendition: hang::catalog::VideoConfig,
-	rate: FrameRate,
-	path: PathBuf,
-	progress: tokio::sync::watch::Sender<Option<u64>>,
-) -> anyhow::Result<Read> {
-	let size = Size::new(
-		rendition.coded_width.context("a rendition without a width")?,
-		rendition.coded_height.context("a rendition without a height")?,
-	);
-	let wire = moq_mux::catalog::hang::Wire::try_from(&rendition)?;
-	let mut decoder = decode::Sink::open(&rendition, &software()).await?;
-	let mut writer = y4m::Writer::create(&path, size, rate)?;
-
-	let mut groups = 0;
-	let mut coded = Vec::new();
-	let mut decoded = Vec::new();
-	let mut write = |frame: moq_video::Frame, decoded: &mut Vec<u64>| -> anyhow::Result<()> {
-		let at = index(frame.timestamp, rate)?;
-		let picture = frame.surface.to_i420()?;
-		anyhow::ensure!(
-			picture.size() == size,
-			"decoded {} from a {size} rendition",
-			picture.size()
+impl Reader {
+	async fn open(
+		label: String,
+		rendition: &hang::catalog::VideoConfig,
+		rate: FrameRate,
+		output: &Path,
+	) -> anyhow::Result<Self> {
+		let size = Size::new(
+			rendition.coded_width.context("a rendition without a width")?,
+			rendition.coded_height.context("a rendition without a height")?,
 		);
-		writer.write(picture.data())?;
-		decoded.push(at);
-		progress.send_replace(Some(at));
-		Ok(())
-	};
+		Ok(Self {
+			size,
+			rate,
+			wire: moq_mux::catalog::hang::Wire::try_from(rendition)?,
+			decoder: decode::Sink::open(rendition, &software()).await?,
+			writer: y4m::Writer::create(&output.join(format!("{label}.y4m")), size, rate)?,
+			progress: tokio::sync::watch::channel(None).0,
+			groups: Vec::new(),
+			coded: Vec::new(),
+			decoded: Vec::new(),
+			label,
+		})
+	}
 
-	while let Some(mut group) = kio::wait(|waiter| subscriber.poll_recv_group(waiter))
-		.await
-		.context("receiving a group")?
-	{
-		groups += 1;
+	/// Read `subscriber`'s groups to the track's end.
+	async fn watch(&mut self, mut subscriber: moq_net::track::Subscriber) -> anyhow::Result<()> {
+		while let Some(group) = next_group(&mut subscriber).await? {
+			self.group(group).await?;
+		}
+		Ok(())
+	}
+
+	/// Read `subscriber`'s next `groups` groups, unsubscribing as the last one opens.
+	async fn watch_until(&mut self, mut subscriber: moq_net::track::Subscriber, groups: usize) -> anyhow::Result<()> {
+		for _ in 1..groups {
+			let group = next_group(&mut subscriber).await?.context("the rung ended early")?;
+			self.group(group).await?;
+		}
+		let last = next_group(&mut subscriber).await?.context("the rung ended early")?;
+		drop(subscriber);
+		self.group(last).await
+	}
+
+	/// Read `group`, unless it was read already: a returning live join starts at the newest group
+	/// its rung still holds, which a player has shown.
+	async fn group(&mut self, group: moq_net::group::Consumer) -> anyhow::Result<()> {
+		if self.groups.last().is_some_and(|last| group.start <= *last) {
+			return Ok(());
+		}
+		self.groups.push(group.start);
+		self.decode(group)
+			.await
+			.with_context(|| format!("reading {}", self.label))
+	}
+
+	async fn decode(&mut self, mut group: moq_net::group::Consumer) -> anyhow::Result<()> {
 		let mut first = true;
 		while let Some(frame) = group.read_frame().await.context("reading a frame")? {
-			for frame in wire.decode(frame)? {
+			for frame in self.wire.decode(frame)? {
 				// A group opens on a keyframe by construction.
 				let keyframe = frame.keyframe || first;
 				first = false;
-				let at = index(frame.timestamp, rate)?;
+				let at = index(frame.timestamp, self.rate)?;
 				// Parameter sets may travel as a frame of their own at the keyframe's time.
-				match coded.last_mut() {
+				match self.coded.last_mut() {
 					Some(last @ &mut Coded { index, .. }) if index == at => {
 						last.bytes += frame.payload.len();
 						last.keyframe |= keyframe;
 					}
-					_ => coded.push(Coded {
+					_ => self.coded.push(Coded {
 						index: at,
 						bytes: frame.payload.len(),
 						keyframe,
 					}),
 				}
-				decoder.decode(frame.payload, frame.timestamp, keyframe).await?;
-				while let Some(picture) = decoder.receive()? {
-					write(picture, &mut decoded)?;
-				}
+				self.decoder.decode(frame.payload, frame.timestamp, keyframe).await?;
+				self.drain()?;
 			}
 		}
-		decoder.flush().await?;
-		while let Some(picture) = decoder.receive()? {
-			write(picture, &mut decoded)?;
-		}
+		self.decoder.flush().await?;
+		self.drain()
 	}
-	writer.finish()?;
-	Ok(Read {
-		size,
-		groups,
-		coded,
-		decoded,
-	})
+
+	/// Write every picture the decoder has ready.
+	fn drain(&mut self) -> anyhow::Result<()> {
+		while let Some(frame) = self.decoder.receive()? {
+			let at = index(frame.timestamp, self.rate)?;
+			let picture = frame.surface.to_i420()?;
+			anyhow::ensure!(
+				picture.size() == self.size,
+				"decoded {} from a {} rendition",
+				picture.size(),
+				self.size
+			);
+			self.writer.write(picture.data())?;
+			self.decoded.push(at);
+			self.progress.send_replace(Some(at));
+		}
+		Ok(())
+	}
+}
+
+async fn next_group(subscriber: &mut moq_net::track::Subscriber) -> anyhow::Result<Option<moq_net::group::Consumer>> {
+	kio::wait(|waiter| subscriber.poll_recv_group(waiter))
+		.await
+		.context("receiving a group")
+}
+
+/// Subscribe to `track` from `start`, in order.
+async fn subscribe(
+	track: &moq_net::track::Consumer,
+	start: moq_net::track::Start,
+) -> anyhow::Result<moq_net::track::Subscriber> {
+	let range = moq_net::track::Range::from(start).with_order(moq_net::track::Order::Ascending);
+	track
+		.subscribe(moq_net::track::Subscription::default().with_ranges([range]))
+		.await
+		.context("subscribing")
+}
+
+/// What each of `tasks` returned, once all have ended.
+async fn join<T: 'static>(mut tasks: tokio::task::JoinSet<anyhow::Result<T>>) -> anyhow::Result<Vec<T>> {
+	let mut returned = Vec::new();
+	while let Some(joined) = tasks.join_next().await {
+		returned.push(joined??);
+	}
+	Ok(returned)
 }
 
 /// The video renditions in a broadcast's first catalog that names any, by name.
@@ -414,172 +508,365 @@ async fn renditions(
 	}
 }
 
-async fn run_transcode(args: Transcode) -> anyhow::Result<()> {
-	std::fs::create_dir_all(&args.output)?;
-	let mut input = y4m::Reader::open(&args.input)?;
-	let (size, rate) = (input.size, input.rate);
+/// One rung of a transcoder's ladder.
+#[derive(Clone)]
+struct Rung {
+	/// Its height, such as `240p`.
+	label: String,
+	track: moq_net::track::Consumer,
+	rendition: hang::catalog::VideoConfig,
+}
 
-	// The source is OpenH264 on every host, so a hardware row's rungs start from the
-	// same stream as the software row's.
-	let mut source = encode::Config::new(size.width, size.height, rate);
-	source.backend = encode::Backend::Named("openh264".into());
-	source.bitrate = Some(moq_net::bandwidth::Rate::from_bps(
-		source.resolved_bitrate().as_bps() * SOURCE_BITRATE_SCALE,
-	));
-	let mut broadcast = moq_net::broadcast::Info::default().produce();
-	let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default())?;
-	let mut options = encode::Options::new(source);
-	options.track = Some("video".into());
-	let mut producer = encode::Producer::new(&broadcast, catalog.clone(), options).await?;
+/// A transcoder running over the source broadcast, and the ladder it published.
+struct Transcoding {
+	task: tokio::task::JoinHandle<Result<(), moq_transcode::Error>>,
+	active: moq_transcode::active::Consumer,
+	/// Smallest first.
+	rungs: Vec<Rung>,
+}
 
-	let mut config = moq_transcode::Config::default();
-	config.encoder.backend = encode::Backend::Named(args.backend.clone());
-	config.decoder.backend = decode::Backend::Named(args.decoder.clone());
-	config.output = moq_video::Output::Cpu;
-	let output = moq_net::broadcast::Info::default().produce();
-	let derived = output.consume();
-	// Built before it is spawned, so its catalog exists by the time it is read.
-	let transcoder = tokio::spawn(moq_transcode::Transcoder::new(broadcast.consume(), output, config)?.run());
+impl Transcoding {
+	async fn start(source: moq_net::broadcast::Consumer, args: &Transcode) -> anyhow::Result<Self> {
+		let mut config = moq_transcode::Config::default();
+		config.encoder.backend = encode::Backend::Named(args.backend.clone());
+		config.decoder.backend = decode::Backend::Named(args.decoder.clone());
+		config.output = moq_video::Output::Cpu;
+		let output = moq_net::broadcast::Info::default().produce();
+		let derived = output.consume();
+		// Built before it is spawned, so its catalog exists by the time it is read.
+		let transcoder = moq_transcode::Transcoder::new(source, output, config)?;
+		let active = transcoder.active();
+		let task = tokio::spawn(transcoder.run());
 
-	let source_consumer = broadcast.consume();
-	let mut tracks = renditions(&source_consumer).await.context("the source catalog")?;
-	anyhow::ensure!(
-		tracks.len() == 1,
-		"the source catalog names {} renditions",
-		tracks.len()
-	);
-	let (_, source_rendition) = tracks.remove(0);
-
-	// A source smaller than every rung yields a catalog with no video, which never fills.
-	let mut rungs = tokio::time::timeout(LADDER, renditions(&derived))
-		.await
-		.with_context(|| format!("the transcoder published no rung within {LADDER:?}"))?
-		.context("the derived catalog")?;
-	// Smallest first, named by height.
-	rungs.sort_by_key(|(_, config)| config.coded_height);
-
-	let mut readers = tokio::task::JoinSet::new();
-	let mut progress = Vec::new();
-	let mut labels = Vec::new();
-	for (label, track, rendition) in std::iter::once((
-		"source".to_owned(),
-		source_consumer.track("video").context("the source track")?,
-		source_rendition,
-	))
-	.chain(
-		rungs
-			.iter()
-			.map(|(name, config)| {
-				let label = format!("{}p", config.coded_height.context("a rung without a height")?);
-				let track = derived.track(name).with_context(|| format!("rung {name}"))?;
-				Ok((label, track, config.clone()))
+		// A source smaller than every rung yields a catalog with no video, which never fills.
+		let mut ladder = tokio::time::timeout(SETTLE, renditions(&derived))
+			.await
+			.with_context(|| format!("the transcoder published no rung within {SETTLE:?}"))?
+			.context("the derived catalog")?;
+		ladder.sort_by_key(|(_, rendition)| rendition.coded_height);
+		let rungs = ladder
+			.into_iter()
+			.map(|(name, rendition)| {
+				Ok(Rung {
+					label: format!("{}p", rendition.coded_height.context("a rung without a height")?),
+					track: derived.track(&name).with_context(|| format!("rung {name}"))?,
+					rendition,
+				})
 			})
-			.collect::<anyhow::Result<Vec<_>>>()?,
-	) {
-		// Subscribe before feeding the source, which drops unwatched pictures.
-		let subscription = moq_net::track::Subscription::default()
-			.with_ranges([
-				moq_net::track::Range::from(moq_net::track::Start::Oldest).with_order(moq_net::track::Order::Ascending)
-			]);
-		let subscriber = track.subscribe(subscription).await.context("subscribing")?;
-		let (sender, receiver) = tokio::sync::watch::channel(None);
-		if label != "source" {
-			progress.push(receiver);
-		}
-		let path = args.output.join(format!("{label}.y4m"));
-		let task_label = label.clone();
-		readers.spawn(async move {
-			let read = read_track(subscriber, rendition, rate, path, sender).await;
-			(task_label, read)
-		});
-		labels.push(label);
+			.collect::<anyhow::Result<_>>()?;
+		Ok(Self { task, active, rungs })
 	}
 
-	// Feed the source no further ahead of the slowest rung than LEAD, by the rungs'
-	// progress rather than the wall clock, so a slow runner loses no group and every run
-	// scores the same pictures. A rung idle for IDLE is let one frame further behind.
-	let lead = (rate.as_f64() * LEAD).ceil() as u64;
-	let mut next = 0u64;
-	while let Some(picture) = input.next()? {
-		if let Some(behind) = next.checked_sub(lead) {
-			for receiver in &mut progress {
+	/// Wait until the one rung it was watched on has encoded and closed its encoder.
+	async fn idle(&mut self) -> anyhow::Result<()> {
+		let settle = async {
+			loop {
+				let update = self.active.next().await.context("the transcoder ended")?;
+				if !update.encoding && update.rendition.frames() > 0 {
+					return anyhow::Ok(());
+				}
+			}
+		};
+		tokio::time::timeout(SETTLE, settle)
+			.await
+			.with_context(|| format!("a rung nobody watches still encoded after {SETTLE:?}"))?
+	}
+}
+
+/// The clip being published as the source broadcast.
+struct Source {
+	input: y4m::Reader,
+	producer: encode::Producer,
+	/// The next frame to publish.
+	next: u64,
+	/// The rungs' progress, which the source is fed no more than [`LEAD`] ahead of.
+	progress: Vec<tokio::sync::watch::Receiver<Option<u64>>>,
+	/// The published track, to learn where its groups start: an encoder that skips a frame due a
+	/// keyframe moves the rest.
+	track: moq_net::track::Consumer,
+	/// The key of every group opened so far.
+	groups: Vec<u64>,
+}
+
+impl Source {
+	/// Feed frames until group `group` opens, returning its key.
+	async fn feed_until(&mut self, group: usize) -> anyhow::Result<u64> {
+		while self.groups.len() <= group {
+			anyhow::ensure!(self.feed().await?, "the clip ends before its group {group}");
+		}
+		Ok(self.groups[group])
+	}
+
+	/// Feed the next frame, or `false` at the clip's end.
+	///
+	/// No further ahead of the slowest rung than LEAD, by the rungs' progress rather than the wall
+	/// clock, so a slow runner loses no group and every run scores the same pictures. A rung idle
+	/// for IDLE is let one frame further behind.
+	async fn feed(&mut self) -> anyhow::Result<bool> {
+		let (size, rate) = (self.input.size, self.input.rate);
+		let Some(picture) = self.input.next()? else {
+			return Ok(false);
+		};
+		let lead = (rate.as_f64() * LEAD).ceil() as u64;
+		if let Some(behind) = self.next.checked_sub(lead) {
+			for receiver in &mut self.progress {
 				let caught_up = receiver.wait_for(|latest| latest.is_some_and(|latest| latest >= behind));
-				// A reader that failed closes its channel and reports why when joined below;
+				// A reader that failed closes its channel and reports why when joined;
 				// an idle one is let one frame further behind.
 				let _ = tokio::time::timeout(IDLE, caught_up).await;
 			}
 		}
-		let timestamp = moq_net::Timestamp::from_micros(micros(next, rate))?;
-		producer
+		let timestamp = moq_net::Timestamp::from_micros(micros(self.next, rate))?;
+		self.producer
 			.write(moq_video::Frame::new(
 				timestamp,
 				Surface::I420(I420::new(size, picture)?),
 			))
 			.await?;
-		next += 1;
+		self.next += 1;
+		if let std::task::Poll::Ready(Some(largest)) = self.track.poll_largest(&kio::Waiter::noop())
+			&& self.groups.last() != Some(&largest.group)
+		{
+			self.groups.push(largest.group);
+		}
+		Ok(true)
 	}
+}
+
+async fn run_transcode(args: Transcode) -> anyhow::Result<()> {
+	std::fs::create_dir_all(&args.output)?;
+	let input = y4m::Reader::open(&args.input)?;
+	let (size, rate) = (input.size, input.rate);
+
+	// The source is OpenH264 on every host, so a hardware row's rungs start from the
+	// same stream as the software row's.
+	let mut config = encode::Config::new(size.width, size.height, rate);
+	config.backend = encode::Backend::Named("openh264".into());
+	config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(
+		config.resolved_bitrate().as_bps() * SOURCE_BITRATE_SCALE,
+	));
+	let mut broadcast = moq_net::broadcast::Info::default().produce();
+	let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default())?;
+	let mut options = encode::Options::new(config);
+	options.track = Some("video".into());
+	let producer = encode::Producer::new(&broadcast, catalog.clone(), options).await?;
+	let consumer = broadcast.consume();
+	let track = consumer.track("video").context("the source track")?;
+	let mut source = Source {
+		input,
+		producer,
+		next: 0,
+		progress: Vec::new(),
+		track: track.clone(),
+		groups: Vec::new(),
+	};
+
+	let mut tracks = renditions(&consumer).await.context("the source catalog")?;
+	anyhow::ensure!(
+		tracks.len() == 1,
+		"the source catalog names {} renditions",
+		tracks.len()
+	);
+	let (_, rendition) = tracks.remove(0);
+
+	let transcoding = Transcoding::start(broadcast.consume(), &args).await?;
+	let rungs = transcoding.rungs.clone();
+	let mut readers = Vec::new();
+	for rung in &rungs {
+		let reader = Reader::open(rung.label.clone(), &rung.rendition, rate, &args.output).await?;
+		source.progress.push(reader.progress.subscribe());
+		readers.push(reader);
+	}
+
+	// Subscribe before feeding the source, which drops unwatched pictures.
+	let subscriber = subscribe(&track, moq_net::track::Start::Oldest).await?;
+	let mut original = Reader::open("source".into(), &rendition, rate, &args.output).await?;
+	let original = tokio::spawn(async move {
+		original.watch(subscriber).await?;
+		anyhow::Ok(original)
+	});
+
+	// The first source group the rungs' readers are there for, the transcoder serving fetches with
+	// the readers keeping the live one watched, the transcoders each watched on one rung, and the
+	// key the fetching readers went live at.
+	let mut first = 0;
+	let mut fetching = None;
+	let mut alone = Vec::new();
+	let mut live = None;
+	let mut watching = tokio::task::JoinSet::new();
+	let mut leaving = tokio::task::JoinSet::new();
+	match args.demand {
+		Demand::Steady => {
+			for (rung, mut reader) in rungs.iter().zip(readers) {
+				let subscriber = subscribe(&rung.track, moq_net::track::Start::Oldest).await?;
+				watching.spawn(async move {
+					reader.watch(subscriber).await?;
+					Ok(reader)
+				});
+			}
+		}
+		Demand::Resubscribe => {
+			// Join as group 1 opens, then leave as LEAVE does, reading it out.
+			first = 1;
+			let progress = std::mem::take(&mut source.progress);
+			source.feed_until(first).await?;
+			source.progress = progress;
+			for (at, mut reader) in readers.into_iter().enumerate() {
+				// One viewer to a transcoder: its rungs share a decode, so of several joining at
+				// once, those that attach after a group opened wait for the next.
+				let transcoding = Transcoding::start(broadcast.consume(), &args).await?;
+				let track = transcoding
+					.rungs
+					.get(at)
+					.context("the two ladders differ")?
+					.track
+					.clone();
+				let subscriber = track.subscribe(None).await.context("subscribing")?;
+				leaving.spawn(async move {
+					reader.watch_until(subscriber, LEAVE).await?;
+					Ok((transcoding, track, reader))
+				});
+			}
+			// The next group's first frame ends the group each encoder is riding out, closing it.
+			source.feed_until(first + LEAVE).await?;
+			let left = tokio::time::timeout(SETTLE, join(leaving))
+				.await
+				.with_context(|| format!("a rung handed over no {LEAVE} groups within {SETTLE:?}"))??;
+			for (mut transcoding, track, mut reader) in left {
+				transcoding.idle().await?;
+				let subscriber = track.subscribe(None).await.context("resubscribing")?;
+				alone.push(transcoding.task);
+				watching.spawn(async move {
+					reader.watch(subscriber).await?;
+					Ok(reader)
+				});
+			}
+		}
+		Demand::Fetch => {
+			let past = Transcoding::start(broadcast.consume(), &args).await?;
+			// Watched from the first frame, so every encoder is warm by LIVE.
+			let mut warm = tokio::task::JoinSet::new();
+			for rung in &rungs {
+				let mut subscriber = subscribe(&rung.track, moq_net::track::Start::Oldest).await?;
+				let wire = moq_mux::catalog::hang::Wire::try_from(&rung.rendition)?;
+				let (sender, receiver) = tokio::sync::watch::channel(None);
+				source.progress.push(receiver);
+				warm.spawn(async move {
+					while let Some(mut group) = next_group(&mut subscriber).await? {
+						while let Some(frame) = group.read_frame().await? {
+							for frame in wire.decode(frame)? {
+								sender.send_replace(Some(index(frame.timestamp, rate)?));
+							}
+						}
+					}
+					anyhow::Ok(())
+				});
+			}
+			// The fetching readers have nothing to read until the groups they fetch are whole.
+			let fetchers: Vec<_> = source.progress.drain(..rungs.len()).collect();
+			let key = source.feed_until(LIVE).await?;
+			live = Some(key);
+			for ((rung, past), mut reader) in rungs.iter().zip(&past.rungs).zip(readers) {
+				anyhow::ensure!(rung.label == past.label, "the two ladders differ");
+				let (live, past) = (rung.track.clone(), past.track.clone());
+				let fetched = source.groups[..LIVE].to_vec();
+				watching.spawn(async move {
+					for key in fetched {
+						let group = past.fetch_group(key, None).await.context("fetching a group")?;
+						reader.group(group).await?;
+					}
+					reader
+						.watch(subscribe(&live, moq_net::track::Start::Time(key)).await?)
+						.await?;
+					Ok(reader)
+				});
+			}
+			source.progress.extend(fetchers);
+			fetching = Some((past, warm));
+		}
+	}
+	while source.feed().await? {}
 	// The finished track and the broadcast are held until every reader ends: dropping
 	// either would cut the rungs off rather than let them finish what they were sent.
-	let finished = producer.finish().await?;
+	let finished = source.producer.finish().await?;
 	catalog.finish()?;
 
-	let mut reads = std::collections::BTreeMap::new();
-	while let Some(joined) = readers.join_next().await {
-		let (label, read) = joined?;
-		reads.insert(label.clone(), read.with_context(|| format!("reading {label}"))?);
+	let original = original.await??;
+	let mut readers = join(watching).await?;
+	readers.sort_by_key(|reader| reader.size.height);
+	transcoding.task.await??;
+	for task in alone {
+		task.await??;
 	}
-	transcoder.await??;
+	if let Some((past, mut warm)) = fetching {
+		past.task.await??;
+		while let Some(joined) = warm.join_next().await {
+			joined??;
+		}
+	}
 	drop(finished);
 	drop(broadcast);
 
-	// Every source group reaches every rung, which opens a group of its own on each.
-	let source_groups = reads["source"].groups;
-	for label in labels.iter().skip(1) {
-		let groups = reads[label].groups;
+	// Every source group a rung's reader was there for reaches it, opening a group of its own.
+	for reader in &readers {
 		anyhow::ensure!(
-			groups == source_groups,
-			"{label} received {groups} of the source's {source_groups} groups"
+			reader.groups == original.groups[first..],
+			"{} received groups {:?} of the source's {:?}",
+			reader.label,
+			reader.groups,
+			original.groups
 		);
 	}
+	// Every track keeps the source's timescale, so its keys are the source's frame times.
+	let live = match live {
+		Some(key) => {
+			let scale = track.info().await?.timescale.context("an untimed source")?;
+			Some(index(moq_net::Timestamp::new(key, scale)?, rate)?)
+		}
+		None => None,
+	};
 
-	for label in &labels {
-		let read = &reads[label];
+	let tracks = std::iter::once(&original).chain(&readers);
+	for reader in tracks {
 		write_track(
-			&args.output.join(format!("{label}.json")),
-			label,
-			read.size,
-			&read.coded,
-			&read.decoded,
+			&args.output.join(format!("{}.json", reader.label)),
+			&Track {
+				name: &reader.label,
+				width: reader.size.width,
+				height: reader.size.height,
+				frames: &reader.coded,
+				decoded: &reader.decoded,
+				live: live.filter(|_| reader.label != original.label),
+			},
 		)?;
 	}
 
 	// Each rung's reference: the decoded source pictures its own pictures show.
-	let source = &reads["source"];
-	let rung_labels: Vec<&String> = labels.iter().filter(|label| *label != "source").collect();
-	let mut writers = rung_labels
-		.iter()
-		.map(|label| {
-			let wanted: BTreeSet<u64> = reads[*label].decoded.iter().copied().collect();
-			let writer = y4m::Writer::create(&args.output.join(format!("{label}.reference.y4m")), source.size, rate)?;
-			Ok((wanted, writer))
-		})
-		.collect::<anyhow::Result<Vec<_>>>()?;
+	let shown = original.decoded;
+	let mut references = Vec::new();
+	for reader in readers {
+		reader.writer.finish()?;
+		let wanted: BTreeSet<u64> = reader.decoded.into_iter().collect();
+		anyhow::ensure!(
+			wanted.iter().all(|at| shown.binary_search(at).is_ok()),
+			"{} shows pictures the decoded source lacks",
+			reader.label
+		);
+		let path = args.output.join(format!("{}.reference.y4m", reader.label));
+		references.push((wanted, y4m::Writer::create(&path, original.size, rate)?));
+	}
+	original.writer.finish()?;
 	let mut decoded_source = y4m::Reader::open(&args.output.join("source.y4m"))?;
-	for at in &source.decoded {
+	for at in &shown {
 		let picture = decoded_source.next()?.context("source.y4m ended early")?;
-		for (wanted, writer) in &mut writers {
+		for (wanted, writer) in &mut references {
 			if wanted.contains(at) {
 				writer.write(&picture)?;
 			}
 		}
 	}
-	for (label, (wanted, writer)) in rung_labels.iter().zip(writers) {
+	for (_, writer) in references {
 		writer.finish()?;
-		let shown: BTreeSet<u64> = source.decoded.iter().copied().collect();
-		anyhow::ensure!(
-			wanted.is_subset(&shown),
-			"{label} shows pictures the decoded source lacks"
-		);
 	}
 	Ok(())
 }

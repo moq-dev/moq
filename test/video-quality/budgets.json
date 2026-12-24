@@ -1,5 +1,5 @@
 {
-	"note": "Each row's floors and ceilings, per host, set by `--measure` from runs' summary.json files: each floor is the worst run less 0.5 VMAF points (mean) or 1.0 (minimum), rounded down to 0.1, and each ceiling is the worst run's pop ratio times 1.1 plus 0.1, rounded up to 0.1 (analyze.budget). OpenH264 and VMAF's integer features are deterministic, so the floors sit close to what was measured. The ubuntu-24.04-arm rows were measured from the video-quality-run artifacts of seven scheduled runs on main, 2026-12-07 to 2026-12-13, whose summaries are byte-identical: 47910128023, 48138916837, 48414090850, 48674357925, 48902276209, 49036477014, and 49172158894. Against the provisional x86_64 measurement only the zoom rows moved, because FFmpeg generates that clip's source differently on x86_64 and aarch64; compare zoom only with runs on the same architecture. The +step rows are negative controls graded against their clean row's ceilings and carry no budget of their own.",
+	"note": "Each row's floors and ceilings, per host, set by `--measure` from runs' summary.json files: each floor is the worst run less 0.5 VMAF points (mean) or 1.0 (minimum), rounded down to 0.1, and each ceiling is the worst run's value times 1.1 plus 0.1, rounded up to 0.1 (analyze.budget). OpenH264 and VMAF's integer features are deterministic, so the floors sit close to what was measured. The ubuntu-24.04-arm rows were measured from one local run of every kind on another aarch64 Linux host, 2026-12-24. That host reproduces the runner: from the code before that change it gave exactly the budgets seven scheduled runs on main (2026-12-07 to 2026-12-13) had set for every transcode row. Zoom rows differ on x86_64, because FFmpeg generates that clip's source differently there; compare zoom only with runs on the same architecture. The +step rows are negative controls graded against their clean row's ceilings and carry no budget of their own.",
 	"hosts": {
 		"ubuntu-24.04-arm": {
 			"encode/openh264/constant": {
@@ -15,7 +15,7 @@
 			"encode/openh264/fade": {
 				"floor": {
 					"vmaf_mean": 95.3,
-					"vmaf_min": 89.1
+					"vmaf_min": 89.9
 				},
 				"ceiling": {
 					"vmaf_pop": 2.3,
@@ -28,14 +28,14 @@
 					"vmaf_min": 94.2
 				},
 				"ceiling": {
-					"vmaf_pop": 0.6,
-					"flicker_pop": 0.7
+					"vmaf_pop": 0.3,
+					"flicker_pop": 0.2
 				}
 			},
 			"encode/openh264/sintel-credits": {
 				"floor": {
 					"vmaf_mean": 99.2,
-					"vmaf_min": 89.8
+					"vmaf_min": 86.1
 				},
 				"ceiling": {
 					"vmaf_pop": 2.7,
@@ -44,7 +44,7 @@
 			},
 			"encode/openh264/sintel-dissolve": {
 				"floor": {
-					"vmaf_mean": 88.9,
+					"vmaf_mean": 89.0,
 					"vmaf_min": 82.9
 				},
 				"ceiling": {
@@ -54,8 +54,8 @@
 			},
 			"encode/openh264/sintel-face": {
 				"floor": {
-					"vmaf_mean": 93.0,
-					"vmaf_min": 84.0
+					"vmaf_mean": 93.1,
+					"vmaf_min": 85.5
 				},
 				"ceiling": {
 					"vmaf_pop": 1.3,
@@ -64,8 +64,8 @@
 			},
 			"encode/openh264/sintel-fight": {
 				"floor": {
-					"vmaf_mean": 97.3,
-					"vmaf_min": 89.5
+					"vmaf_mean": 97.4,
+					"vmaf_min": 92.8
 				},
 				"ceiling": {
 					"vmaf_pop": 0.7,
@@ -74,12 +74,1164 @@
 			},
 			"encode/openh264/zoom": {
 				"floor": {
-					"vmaf_mean": 75.5,
-					"vmaf_min": 68.3
+					"vmaf_mean": 75.6,
+					"vmaf_min": 68.4
 				},
 				"ceiling": {
-					"vmaf_pop": 13.9,
+					"vmaf_pop": 14.1,
 					"flicker_pop": 1.4
+				}
+			},
+			"fetch/openh264/constant/240p": {
+				"floor": {
+					"vmaf_mean": 96.9,
+					"vmaf_min": 96.4
+				},
+				"ceiling": {
+					"vmaf_pop": 0.1,
+					"flicker_pop": 0.1,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"fetch/openh264/constant/360p": {
+				"floor": {
+					"vmaf_mean": 96.9,
+					"vmaf_min": 96.4
+				},
+				"ceiling": {
+					"vmaf_pop": 0.1,
+					"flicker_pop": 0.1,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"fetch/openh264/constant/480p": {
+				"floor": {
+					"vmaf_mean": 96.9,
+					"vmaf_min": 96.4
+				},
+				"ceiling": {
+					"vmaf_pop": 0.1,
+					"flicker_pop": 0.1,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"fetch/openh264/constant/720p": {
+				"floor": {
+					"vmaf_mean": 96.9,
+					"vmaf_min": 96.4
+				},
+				"ceiling": {
+					"vmaf_pop": 0.1,
+					"flicker_pop": 0.1,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"fetch/openh264/fade/240p": {
+				"floor": {
+					"vmaf_mean": 64.1,
+					"vmaf_min": 58.7
+				},
+				"ceiling": {
+					"vmaf_pop": 1.0,
+					"flicker_pop": 1.6,
+					"vmaf_drop": 0.3,
+					"vmaf_dip": 2.1
+				}
+			},
+			"fetch/openh264/fade/360p": {
+				"floor": {
+					"vmaf_mean": 77.5,
+					"vmaf_min": 73.7
+				},
+				"ceiling": {
+					"vmaf_pop": 0.7,
+					"flicker_pop": 1.4,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"fetch/openh264/fade/480p": {
+				"floor": {
+					"vmaf_mean": 83.2,
+					"vmaf_min": 80.2
+				},
+				"ceiling": {
+					"vmaf_pop": 1.5,
+					"flicker_pop": 1.2,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.4
+				}
+			},
+			"fetch/openh264/fade/720p": {
+				"floor": {
+					"vmaf_mean": 95.9,
+					"vmaf_min": 90.8
+				},
+				"ceiling": {
+					"vmaf_pop": 2.3,
+					"flicker_pop": 0.7,
+					"vmaf_drop": 0.2,
+					"vmaf_dip": 1.2
+				}
+			},
+			"fetch/openh264/screen/240p": {
+				"floor": {
+					"vmaf_mean": 34.0,
+					"vmaf_min": 32.8
+				},
+				"ceiling": {
+					"vmaf_pop": 0.6,
+					"flicker_pop": 0.4,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.3
+				}
+			},
+			"fetch/openh264/screen/360p": {
+				"floor": {
+					"vmaf_mean": 58.8,
+					"vmaf_min": 58.3
+				},
+				"ceiling": {
+					"vmaf_pop": 0.3,
+					"flicker_pop": 0.2,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"fetch/openh264/screen/480p": {
+				"floor": {
+					"vmaf_mean": 71.8,
+					"vmaf_min": 71.3
+				},
+				"ceiling": {
+					"vmaf_pop": 0.2,
+					"flicker_pop": 0.2,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"fetch/openh264/screen/720p": {
+				"floor": {
+					"vmaf_mean": 96.5,
+					"vmaf_min": 96.0
+				},
+				"ceiling": {
+					"vmaf_pop": 0.2,
+					"flicker_pop": 0.2,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"fetch/openh264/sintel-credits/240p": {
+				"floor": {
+					"vmaf_mean": 24.2,
+					"vmaf_min": 15.4
+				},
+				"ceiling": {
+					"vmaf_pop": 1.0,
+					"flicker_pop": 1.3,
+					"vmaf_drop": 0.3,
+					"vmaf_dip": 0.8
+				}
+			},
+			"fetch/openh264/sintel-credits/360p": {
+				"floor": {
+					"vmaf_mean": 54.0,
+					"vmaf_min": 41.5
+				},
+				"ceiling": {
+					"vmaf_pop": 1.4,
+					"flicker_pop": 1.3,
+					"vmaf_drop": 0.4,
+					"vmaf_dip": 4.9
+				}
+			},
+			"fetch/openh264/sintel-credits/480p": {
+				"floor": {
+					"vmaf_mean": 73.7,
+					"vmaf_min": 59.4
+				},
+				"ceiling": {
+					"vmaf_pop": 1.9,
+					"flicker_pop": 1.3,
+					"vmaf_drop": 1.0,
+					"vmaf_dip": 3.4
+				}
+			},
+			"fetch/openh264/sintel-credits/720p": {
+				"floor": {
+					"vmaf_mean": 99.4,
+					"vmaf_min": 88.6
+				},
+				"ceiling": {
+					"vmaf_pop": 0.1,
+					"flicker_pop": 1.4,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"fetch/openh264/sintel-dissolve/240p": {
+				"floor": {
+					"vmaf_mean": 59.6,
+					"vmaf_min": 49.5
+				},
+				"ceiling": {
+					"vmaf_pop": 1.3,
+					"flicker_pop": 1.4,
+					"vmaf_drop": 0.3,
+					"vmaf_dip": 1.9
+				}
+			},
+			"fetch/openh264/sintel-dissolve/360p": {
+				"floor": {
+					"vmaf_mean": 71.4,
+					"vmaf_min": 68.1
+				},
+				"ceiling": {
+					"vmaf_pop": 1.8,
+					"flicker_pop": 1.3,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"fetch/openh264/sintel-dissolve/480p": {
+				"floor": {
+					"vmaf_mean": 78.7,
+					"vmaf_min": 74.8
+				},
+				"ceiling": {
+					"vmaf_pop": 1.8,
+					"flicker_pop": 1.3,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"fetch/openh264/sintel-dissolve/720p": {
+				"floor": {
+					"vmaf_mean": 90.6,
+					"vmaf_min": 85.3
+				},
+				"ceiling": {
+					"vmaf_pop": 3.0,
+					"flicker_pop": 1.0,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"fetch/openh264/sintel-face/240p": {
+				"floor": {
+					"vmaf_mean": 50.2,
+					"vmaf_min": 38.7
+				},
+				"ceiling": {
+					"vmaf_pop": 0.9,
+					"flicker_pop": 1.9,
+					"vmaf_drop": 0.2,
+					"vmaf_dip": 1.5
+				}
+			},
+			"fetch/openh264/sintel-face/360p": {
+				"floor": {
+					"vmaf_mean": 66.4,
+					"vmaf_min": 57.6
+				},
+				"ceiling": {
+					"vmaf_pop": 1.8,
+					"flicker_pop": 1.8,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"fetch/openh264/sintel-face/480p": {
+				"floor": {
+					"vmaf_mean": 77.0,
+					"vmaf_min": 70.4
+				},
+				"ceiling": {
+					"vmaf_pop": 1.3,
+					"flicker_pop": 1.7,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"fetch/openh264/sintel-face/720p": {
+				"floor": {
+					"vmaf_mean": 93.7,
+					"vmaf_min": 90.4
+				},
+				"ceiling": {
+					"vmaf_pop": 1.5,
+					"flicker_pop": 1.1,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"fetch/openh264/sintel-fight/240p": {
+				"floor": {
+					"vmaf_mean": 58.4,
+					"vmaf_min": 53.2
+				},
+				"ceiling": {
+					"vmaf_pop": 1.7,
+					"flicker_pop": 1.5,
+					"vmaf_drop": 0.2,
+					"vmaf_dip": 0.9
+				}
+			},
+			"fetch/openh264/sintel-fight/360p": {
+				"floor": {
+					"vmaf_mean": 74.4,
+					"vmaf_min": 69.2
+				},
+				"ceiling": {
+					"vmaf_pop": 1.2,
+					"flicker_pop": 1.5,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"fetch/openh264/sintel-fight/480p": {
+				"floor": {
+					"vmaf_mean": 84.3,
+					"vmaf_min": 78.9
+				},
+				"ceiling": {
+					"vmaf_pop": 1.1,
+					"flicker_pop": 1.5,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"fetch/openh264/sintel-fight/720p": {
+				"floor": {
+					"vmaf_mean": 97.3,
+					"vmaf_min": 93.9
+				},
+				"ceiling": {
+					"vmaf_pop": 0.7,
+					"flicker_pop": 0.7,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"fetch/openh264/zoom/240p": {
+				"floor": {
+					"vmaf_mean": 40.4,
+					"vmaf_min": 33.0
+				},
+				"ceiling": {
+					"vmaf_pop": 1.2,
+					"flicker_pop": 1.7,
+					"vmaf_drop": 0.5,
+					"vmaf_dip": 3.2
+				}
+			},
+			"fetch/openh264/zoom/360p": {
+				"floor": {
+					"vmaf_mean": 56.6,
+					"vmaf_min": 51.4
+				},
+				"ceiling": {
+					"vmaf_pop": 0.8,
+					"flicker_pop": 1.6,
+					"vmaf_drop": 0.4,
+					"vmaf_dip": 3.2
+				}
+			},
+			"fetch/openh264/zoom/480p": {
+				"floor": {
+					"vmaf_mean": 66.7,
+					"vmaf_min": 61.6
+				},
+				"ceiling": {
+					"vmaf_pop": 2.0,
+					"flicker_pop": 1.6,
+					"vmaf_drop": 0.5,
+					"vmaf_dip": 2.5
+				}
+			},
+			"fetch/openh264/zoom/720p": {
+				"floor": {
+					"vmaf_mean": 79.3,
+					"vmaf_min": 71.0
+				},
+				"ceiling": {
+					"vmaf_pop": 8.2,
+					"flicker_pop": 1.6,
+					"vmaf_drop": 1.8,
+					"vmaf_dip": 16.3
+				}
+			},
+			"resubscribe/openh264/constant/240p": {
+				"floor": {
+					"vmaf_mean": 96.9,
+					"vmaf_min": 96.4
+				},
+				"ceiling": {
+					"vmaf_pop": 0.1,
+					"flicker_pop": 0.1,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"resubscribe/openh264/constant/360p": {
+				"floor": {
+					"vmaf_mean": 96.9,
+					"vmaf_min": 96.4
+				},
+				"ceiling": {
+					"vmaf_pop": 0.1,
+					"flicker_pop": 0.1,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"resubscribe/openh264/constant/480p": {
+				"floor": {
+					"vmaf_mean": 96.9,
+					"vmaf_min": 96.4
+				},
+				"ceiling": {
+					"vmaf_pop": 0.1,
+					"flicker_pop": 0.1,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"resubscribe/openh264/constant/720p": {
+				"floor": {
+					"vmaf_mean": 96.9,
+					"vmaf_min": 96.4
+				},
+				"ceiling": {
+					"vmaf_pop": 0.1,
+					"flicker_pop": 0.1,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"resubscribe/openh264/fade/240p": {
+				"floor": {
+					"vmaf_mean": 65.5,
+					"vmaf_min": 58.4
+				},
+				"ceiling": {
+					"vmaf_pop": 2.6,
+					"flicker_pop": 1.6,
+					"vmaf_drop": 0.3,
+					"vmaf_dip": 2.3
+				}
+			},
+			"resubscribe/openh264/fade/360p": {
+				"floor": {
+					"vmaf_mean": 78.1,
+					"vmaf_min": 73.7
+				},
+				"ceiling": {
+					"vmaf_pop": 0.5,
+					"flicker_pop": 1.4,
+					"vmaf_drop": 0.2,
+					"vmaf_dip": 2.3
+				}
+			},
+			"resubscribe/openh264/fade/480p": {
+				"floor": {
+					"vmaf_mean": 84.2,
+					"vmaf_min": 80.7
+				},
+				"ceiling": {
+					"vmaf_pop": 0.7,
+					"flicker_pop": 1.2,
+					"vmaf_drop": 0.2,
+					"vmaf_dip": 1.3
+				}
+			},
+			"resubscribe/openh264/fade/720p": {
+				"floor": {
+					"vmaf_mean": 96.6,
+					"vmaf_min": 93.2
+				},
+				"ceiling": {
+					"vmaf_pop": 2.0,
+					"flicker_pop": 0.7,
+					"vmaf_drop": 0.4,
+					"vmaf_dip": 1.6
+				}
+			},
+			"resubscribe/openh264/screen/240p": {
+				"floor": {
+					"vmaf_mean": 34.0,
+					"vmaf_min": 32.8
+				},
+				"ceiling": {
+					"vmaf_pop": 0.6,
+					"flicker_pop": 0.4,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.3
+				}
+			},
+			"resubscribe/openh264/screen/360p": {
+				"floor": {
+					"vmaf_mean": 58.8,
+					"vmaf_min": 58.3
+				},
+				"ceiling": {
+					"vmaf_pop": 0.3,
+					"flicker_pop": 0.2,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"resubscribe/openh264/screen/480p": {
+				"floor": {
+					"vmaf_mean": 71.8,
+					"vmaf_min": 71.3
+				},
+				"ceiling": {
+					"vmaf_pop": 0.2,
+					"flicker_pop": 0.2,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"resubscribe/openh264/screen/720p": {
+				"floor": {
+					"vmaf_mean": 96.5,
+					"vmaf_min": 96.0
+				},
+				"ceiling": {
+					"vmaf_pop": 0.2,
+					"flicker_pop": 0.2,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"resubscribe/openh264/sintel-credits/240p": {
+				"floor": {
+					"vmaf_mean": 23.3,
+					"vmaf_min": 13.8
+				},
+				"ceiling": {
+					"vmaf_pop": 1.9,
+					"flicker_pop": 1.4,
+					"vmaf_drop": 1.5,
+					"vmaf_dip": 6.2
+				}
+			},
+			"resubscribe/openh264/sintel-credits/360p": {
+				"floor": {
+					"vmaf_mean": 53.3,
+					"vmaf_min": 39.8
+				},
+				"ceiling": {
+					"vmaf_pop": 1.7,
+					"flicker_pop": 1.4,
+					"vmaf_drop": 0.6,
+					"vmaf_dip": 5.3
+				}
+			},
+			"resubscribe/openh264/sintel-credits/480p": {
+				"floor": {
+					"vmaf_mean": 72.7,
+					"vmaf_min": 58.5
+				},
+				"ceiling": {
+					"vmaf_pop": 2.1,
+					"flicker_pop": 1.4,
+					"vmaf_drop": 2.3,
+					"vmaf_dip": 8.4
+				}
+			},
+			"resubscribe/openh264/sintel-credits/720p": {
+				"floor": {
+					"vmaf_mean": 99.3,
+					"vmaf_min": 88.2
+				},
+				"ceiling": {
+					"vmaf_pop": 1.5,
+					"flicker_pop": 1.6,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"resubscribe/openh264/sintel-dissolve/240p": {
+				"floor": {
+					"vmaf_mean": 60.9,
+					"vmaf_min": 51.8
+				},
+				"ceiling": {
+					"vmaf_pop": 1.0,
+					"flicker_pop": 1.4,
+					"vmaf_drop": 0.3,
+					"vmaf_dip": 1.9
+				}
+			},
+			"resubscribe/openh264/sintel-dissolve/360p": {
+				"floor": {
+					"vmaf_mean": 72.2,
+					"vmaf_min": 66.1
+				},
+				"ceiling": {
+					"vmaf_pop": 2.3,
+					"flicker_pop": 1.4,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"resubscribe/openh264/sintel-dissolve/480p": {
+				"floor": {
+					"vmaf_mean": 79.1,
+					"vmaf_min": 74.3
+				},
+				"ceiling": {
+					"vmaf_pop": 1.8,
+					"flicker_pop": 1.4,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"resubscribe/openh264/sintel-dissolve/720p": {
+				"floor": {
+					"vmaf_mean": 90.6,
+					"vmaf_min": 85.3
+				},
+				"ceiling": {
+					"vmaf_pop": 3.0,
+					"flicker_pop": 1.0,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"resubscribe/openh264/sintel-face/240p": {
+				"floor": {
+					"vmaf_mean": 53.0,
+					"vmaf_min": 45.1
+				},
+				"ceiling": {
+					"vmaf_pop": 3.1,
+					"flicker_pop": 1.7,
+					"vmaf_drop": 0.2,
+					"vmaf_dip": 1.5
+				}
+			},
+			"resubscribe/openh264/sintel-face/360p": {
+				"floor": {
+					"vmaf_mean": 68.2,
+					"vmaf_min": 62.8
+				},
+				"ceiling": {
+					"vmaf_pop": 1.8,
+					"flicker_pop": 1.7,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"resubscribe/openh264/sintel-face/480p": {
+				"floor": {
+					"vmaf_mean": 78.3,
+					"vmaf_min": 74.2
+				},
+				"ceiling": {
+					"vmaf_pop": 1.3,
+					"flicker_pop": 1.7,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"resubscribe/openh264/sintel-face/720p": {
+				"floor": {
+					"vmaf_mean": 94.5,
+					"vmaf_min": 90.0
+				},
+				"ceiling": {
+					"vmaf_pop": 2.1,
+					"flicker_pop": 1.2,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"resubscribe/openh264/sintel-fight/240p": {
+				"floor": {
+					"vmaf_mean": 61.9,
+					"vmaf_min": 53.1
+				},
+				"ceiling": {
+					"vmaf_pop": 1.7,
+					"flicker_pop": 1.5,
+					"vmaf_drop": 0.2,
+					"vmaf_dip": 0.9
+				}
+			},
+			"resubscribe/openh264/sintel-fight/360p": {
+				"floor": {
+					"vmaf_mean": 77.5,
+					"vmaf_min": 69.8
+				},
+				"ceiling": {
+					"vmaf_pop": 0.9,
+					"flicker_pop": 1.5,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"resubscribe/openh264/sintel-fight/480p": {
+				"floor": {
+					"vmaf_mean": 86.9,
+					"vmaf_min": 80.5
+				},
+				"ceiling": {
+					"vmaf_pop": 1.0,
+					"flicker_pop": 1.5,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"resubscribe/openh264/sintel-fight/720p": {
+				"floor": {
+					"vmaf_mean": 98.1,
+					"vmaf_min": 95.1
+				},
+				"ceiling": {
+					"vmaf_pop": 1.2,
+					"flicker_pop": 0.7,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"resubscribe/openh264/zoom/240p": {
+				"floor": {
+					"vmaf_mean": 38.1,
+					"vmaf_min": 32.5
+				},
+				"ceiling": {
+					"vmaf_pop": 1.4,
+					"flicker_pop": 1.5,
+					"vmaf_drop": 0.2,
+					"vmaf_dip": 1.4
+				}
+			},
+			"resubscribe/openh264/zoom/360p": {
+				"floor": {
+					"vmaf_mean": 54.2,
+					"vmaf_min": 49.5
+				},
+				"ceiling": {
+					"vmaf_pop": 2.3,
+					"flicker_pop": 1.4,
+					"vmaf_drop": 0.4,
+					"vmaf_dip": 2.9
+				}
+			},
+			"resubscribe/openh264/zoom/480p": {
+				"floor": {
+					"vmaf_mean": 64.5,
+					"vmaf_min": 59.8
+				},
+				"ceiling": {
+					"vmaf_pop": 3.6,
+					"flicker_pop": 1.4,
+					"vmaf_drop": 0.2,
+					"vmaf_dip": 1.0
+				}
+			},
+			"resubscribe/openh264/zoom/720p": {
+				"floor": {
+					"vmaf_mean": 75.2,
+					"vmaf_min": 69.3
+				},
+				"ceiling": {
+					"vmaf_pop": 10.9,
+					"flicker_pop": 1.4,
+					"vmaf_drop": 1.2,
+					"vmaf_dip": 14.1
+				}
+			},
+			"splice/openh264/constant/240p": {
+				"floor": {
+					"vmaf_mean": 96.9,
+					"vmaf_min": 96.4
+				},
+				"ceiling": {
+					"vmaf_pop": 0.1,
+					"flicker_pop": 0.1,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"splice/openh264/constant/360p": {
+				"floor": {
+					"vmaf_mean": 96.9,
+					"vmaf_min": 96.4
+				},
+				"ceiling": {
+					"vmaf_pop": 0.1,
+					"flicker_pop": 0.1,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"splice/openh264/constant/480p": {
+				"floor": {
+					"vmaf_mean": 96.9,
+					"vmaf_min": 96.4
+				},
+				"ceiling": {
+					"vmaf_pop": 0.1,
+					"flicker_pop": 0.1,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"splice/openh264/constant/720p": {
+				"floor": {
+					"vmaf_mean": 96.9,
+					"vmaf_min": 96.4
+				},
+				"ceiling": {
+					"vmaf_pop": 0.1,
+					"flicker_pop": 0.1,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"splice/openh264/fade/240p": {
+				"floor": {
+					"vmaf_mean": 66.9,
+					"vmaf_min": 58.4
+				},
+				"ceiling": {
+					"vmaf_pop": 2.8,
+					"flicker_pop": 1.6,
+					"vmaf_drop": 0.2,
+					"vmaf_dip": 0.8
+				}
+			},
+			"splice/openh264/fade/360p": {
+				"floor": {
+					"vmaf_mean": 79.0,
+					"vmaf_min": 73.7
+				},
+				"ceiling": {
+					"vmaf_pop": 0.5,
+					"flicker_pop": 1.3,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"splice/openh264/fade/480p": {
+				"floor": {
+					"vmaf_mean": 84.7,
+					"vmaf_min": 80.9
+				},
+				"ceiling": {
+					"vmaf_pop": 0.7,
+					"flicker_pop": 1.2,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.4
+				}
+			},
+			"splice/openh264/fade/720p": {
+				"floor": {
+					"vmaf_mean": 96.8,
+					"vmaf_min": 93.0
+				},
+				"ceiling": {
+					"vmaf_pop": 2.0,
+					"flicker_pop": 0.5,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.6
+				}
+			},
+			"splice/openh264/screen/240p": {
+				"floor": {
+					"vmaf_mean": 34.0,
+					"vmaf_min": 32.8
+				},
+				"ceiling": {
+					"vmaf_pop": 0.6,
+					"flicker_pop": 0.4,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.3
+				}
+			},
+			"splice/openh264/screen/360p": {
+				"floor": {
+					"vmaf_mean": 58.8,
+					"vmaf_min": 58.3
+				},
+				"ceiling": {
+					"vmaf_pop": 0.3,
+					"flicker_pop": 0.2,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"splice/openh264/screen/480p": {
+				"floor": {
+					"vmaf_mean": 71.8,
+					"vmaf_min": 71.3
+				},
+				"ceiling": {
+					"vmaf_pop": 0.2,
+					"flicker_pop": 0.2,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"splice/openh264/screen/720p": {
+				"floor": {
+					"vmaf_mean": 96.5,
+					"vmaf_min": 96.0
+				},
+				"ceiling": {
+					"vmaf_pop": 0.2,
+					"flicker_pop": 0.2,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"splice/openh264/sintel-credits/240p": {
+				"floor": {
+					"vmaf_mean": 23.4,
+					"vmaf_min": 19.6
+				},
+				"ceiling": {
+					"vmaf_pop": 1.9,
+					"flicker_pop": 1.3,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.2
+				}
+			},
+			"splice/openh264/sintel-credits/360p": {
+				"floor": {
+					"vmaf_mean": 53.3,
+					"vmaf_min": 49.3
+				},
+				"ceiling": {
+					"vmaf_pop": 1.4,
+					"flicker_pop": 1.3,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.4
+				}
+			},
+			"splice/openh264/sintel-credits/480p": {
+				"floor": {
+					"vmaf_mean": 73.4,
+					"vmaf_min": 70.0
+				},
+				"ceiling": {
+					"vmaf_pop": 1.1,
+					"flicker_pop": 1.3,
+					"vmaf_drop": 1.0,
+					"vmaf_dip": 2.6
+				}
+			},
+			"splice/openh264/sintel-credits/720p": {
+				"floor": {
+					"vmaf_mean": 99.4,
+					"vmaf_min": 96.4
+				},
+				"ceiling": {
+					"vmaf_pop": 1.5,
+					"flicker_pop": 1.5,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"splice/openh264/sintel-dissolve/240p": {
+				"floor": {
+					"vmaf_mean": 60.9,
+					"vmaf_min": 51.3
+				},
+				"ceiling": {
+					"vmaf_pop": 0.8,
+					"flicker_pop": 1.4,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 1.1
+				}
+			},
+			"splice/openh264/sintel-dissolve/360p": {
+				"floor": {
+					"vmaf_mean": 72.6,
+					"vmaf_min": 66.1
+				},
+				"ceiling": {
+					"vmaf_pop": 2.3,
+					"flicker_pop": 1.4,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"splice/openh264/sintel-dissolve/480p": {
+				"floor": {
+					"vmaf_mean": 79.7,
+					"vmaf_min": 74.3
+				},
+				"ceiling": {
+					"vmaf_pop": 1.8,
+					"flicker_pop": 1.4,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"splice/openh264/sintel-dissolve/720p": {
+				"floor": {
+					"vmaf_mean": 91.3,
+					"vmaf_min": 87.6
+				},
+				"ceiling": {
+					"vmaf_pop": 2.4,
+					"flicker_pop": 1.0,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"splice/openh264/sintel-face/240p": {
+				"floor": {
+					"vmaf_mean": 53.5,
+					"vmaf_min": 45.1
+				},
+				"ceiling": {
+					"vmaf_pop": 3.1,
+					"flicker_pop": 1.8,
+					"vmaf_drop": 0.2,
+					"vmaf_dip": 0.9
+				}
+			},
+			"splice/openh264/sintel-face/360p": {
+				"floor": {
+					"vmaf_mean": 68.5,
+					"vmaf_min": 62.8
+				},
+				"ceiling": {
+					"vmaf_pop": 0.9,
+					"flicker_pop": 1.7,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"splice/openh264/sintel-face/480p": {
+				"floor": {
+					"vmaf_mean": 78.6,
+					"vmaf_min": 74.2
+				},
+				"ceiling": {
+					"vmaf_pop": 0.7,
+					"flicker_pop": 1.7,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"splice/openh264/sintel-face/720p": {
+				"floor": {
+					"vmaf_mean": 94.8,
+					"vmaf_min": 90.0
+				},
+				"ceiling": {
+					"vmaf_pop": 2.1,
+					"flicker_pop": 1.2,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"splice/openh264/sintel-fight/240p": {
+				"floor": {
+					"vmaf_mean": 61.7,
+					"vmaf_min": 53.1
+				},
+				"ceiling": {
+					"vmaf_pop": 0.9,
+					"flicker_pop": 1.4,
+					"vmaf_drop": 0.2,
+					"vmaf_dip": 0.8
+				}
+			},
+			"splice/openh264/sintel-fight/360p": {
+				"floor": {
+					"vmaf_mean": 77.2,
+					"vmaf_min": 69.8
+				},
+				"ceiling": {
+					"vmaf_pop": 0.9,
+					"flicker_pop": 1.4,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"splice/openh264/sintel-fight/480p": {
+				"floor": {
+					"vmaf_mean": 86.5,
+					"vmaf_min": 80.5
+				},
+				"ceiling": {
+					"vmaf_pop": 1.0,
+					"flicker_pop": 1.4,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"splice/openh264/sintel-fight/720p": {
+				"floor": {
+					"vmaf_mean": 97.8,
+					"vmaf_min": 95.1
+				},
+				"ceiling": {
+					"vmaf_pop": 1.2,
+					"flicker_pop": 0.7,
+					"vmaf_drop": 0.1,
+					"vmaf_dip": 0.1
+				}
+			},
+			"splice/openh264/zoom/240p": {
+				"floor": {
+					"vmaf_mean": 37.4,
+					"vmaf_min": 32.5
+				},
+				"ceiling": {
+					"vmaf_pop": 1.5,
+					"flicker_pop": 1.5,
+					"vmaf_drop": 0.5,
+					"vmaf_dip": 3.2
+				}
+			},
+			"splice/openh264/zoom/360p": {
+				"floor": {
+					"vmaf_mean": 53.6,
+					"vmaf_min": 49.4
+				},
+				"ceiling": {
+					"vmaf_pop": 2.7,
+					"flicker_pop": 1.4,
+					"vmaf_drop": 0.4,
+					"vmaf_dip": 3.2
+				}
+			},
+			"splice/openh264/zoom/480p": {
+				"floor": {
+					"vmaf_mean": 63.8,
+					"vmaf_min": 59.6
+				},
+				"ceiling": {
+					"vmaf_pop": 3.8,
+					"flicker_pop": 1.4,
+					"vmaf_drop": 0.5,
+					"vmaf_dip": 2.5
+				}
+			},
+			"splice/openh264/zoom/720p": {
+				"floor": {
+					"vmaf_mean": 74.6,
+					"vmaf_min": 70.4
+				},
+				"ceiling": {
+					"vmaf_pop": 14.1,
+					"flicker_pop": 1.3,
+					"vmaf_drop": 1.8,
+					"vmaf_dip": 16.3
 				}
 			},
 			"transcode/openh264/constant/240p": {
@@ -88,8 +1240,8 @@
 					"vmaf_min": 96.4
 				},
 				"ceiling": {
-					"vmaf_pop": 0.2,
-					"flicker_pop": 0.2
+					"vmaf_pop": 0.1,
+					"flicker_pop": 0.1
 				}
 			},
 			"transcode/openh264/constant/360p": {
@@ -108,8 +1260,8 @@
 					"vmaf_min": 96.4
 				},
 				"ceiling": {
-					"vmaf_pop": 0.2,
-					"flicker_pop": 0.2
+					"vmaf_pop": 0.1,
+					"flicker_pop": 0.1
 				}
 			},
 			"transcode/openh264/constant/720p": {
@@ -134,31 +1286,31 @@
 			},
 			"transcode/openh264/fade/360p": {
 				"floor": {
-					"vmaf_mean": 78.9,
+					"vmaf_mean": 78.8,
 					"vmaf_min": 73.7
 				},
 				"ceiling": {
-					"vmaf_pop": 0.5,
+					"vmaf_pop": 0.7,
 					"flicker_pop": 1.4
 				}
 			},
 			"transcode/openh264/fade/480p": {
 				"floor": {
 					"vmaf_mean": 84.3,
-					"vmaf_min": 79.6
+					"vmaf_min": 80.2
 				},
 				"ceiling": {
-					"vmaf_pop": 1.6,
+					"vmaf_pop": 1.5,
 					"flicker_pop": 1.2
 				}
 			},
 			"transcode/openh264/fade/720p": {
 				"floor": {
-					"vmaf_mean": 96.3,
-					"vmaf_min": 92.0
+					"vmaf_mean": 96.2,
+					"vmaf_min": 90.8
 				},
 				"ceiling": {
-					"vmaf_pop": 2.2,
+					"vmaf_pop": 2.3,
 					"flicker_pop": 0.6
 				}
 			},
@@ -168,94 +1320,94 @@
 					"vmaf_min": 32.8
 				},
 				"ceiling": {
-					"vmaf_pop": 0.9,
-					"flicker_pop": 1.9
+					"vmaf_pop": 0.6,
+					"flicker_pop": 0.4
 				}
 			},
 			"transcode/openh264/screen/360p": {
 				"floor": {
-					"vmaf_mean": 57.3,
-					"vmaf_min": 55.0
+					"vmaf_mean": 58.8,
+					"vmaf_min": 58.3
 				},
 				"ceiling": {
-					"vmaf_pop": 1.1,
-					"flicker_pop": 1.5
+					"vmaf_pop": 0.3,
+					"flicker_pop": 0.2
 				}
 			},
 			"transcode/openh264/screen/480p": {
 				"floor": {
-					"vmaf_mean": 70.9,
-					"vmaf_min": 68.6
+					"vmaf_mean": 71.8,
+					"vmaf_min": 71.3
 				},
 				"ceiling": {
-					"vmaf_pop": 1.2,
-					"flicker_pop": 1.5
+					"vmaf_pop": 0.2,
+					"flicker_pop": 0.2
 				}
 			},
 			"transcode/openh264/screen/720p": {
 				"floor": {
 					"vmaf_mean": 96.5,
-					"vmaf_min": 95.4
+					"vmaf_min": 96.0
 				},
 				"ceiling": {
 					"vmaf_pop": 0.2,
-					"flicker_pop": 0.4
+					"flicker_pop": 0.2
 				}
 			},
 			"transcode/openh264/sintel-credits/240p": {
 				"floor": {
-					"vmaf_mean": 23.0,
-					"vmaf_min": 12.9
-				},
-				"ceiling": {
-					"vmaf_pop": 1.2,
-					"flicker_pop": 1.4
-				}
-			},
-			"transcode/openh264/sintel-credits/360p": {
-				"floor": {
-					"vmaf_mean": 52.9,
-					"vmaf_min": 39.3
-				},
-				"ceiling": {
-					"vmaf_pop": 2.7,
-					"flicker_pop": 1.4
-				}
-			},
-			"transcode/openh264/sintel-credits/480p": {
-				"floor": {
-					"vmaf_mean": 73.4,
-					"vmaf_min": 60.1
+					"vmaf_mean": 23.6,
+					"vmaf_min": 15.4
 				},
 				"ceiling": {
 					"vmaf_pop": 1.9,
 					"flicker_pop": 1.4
 				}
 			},
-			"transcode/openh264/sintel-credits/720p": {
+			"transcode/openh264/sintel-credits/360p": {
 				"floor": {
-					"vmaf_mean": 99.3,
-					"vmaf_min": 91.9
+					"vmaf_mean": 53.6,
+					"vmaf_min": 41.5
 				},
 				"ceiling": {
-					"vmaf_pop": 2.3,
+					"vmaf_pop": 1.7,
+					"flicker_pop": 1.5
+				}
+			},
+			"transcode/openh264/sintel-credits/480p": {
+				"floor": {
+					"vmaf_mean": 73.7,
+					"vmaf_min": 59.4
+				},
+				"ceiling": {
+					"vmaf_pop": 1.1,
+					"flicker_pop": 1.4
+				}
+			},
+			"transcode/openh264/sintel-credits/720p": {
+				"floor": {
+					"vmaf_mean": 99.4,
+					"vmaf_min": 88.6
+				},
+				"ceiling": {
+					"vmaf_pop": 1.5,
 					"flicker_pop": 1.7
 				}
 			},
 			"transcode/openh264/sintel-dissolve/240p": {
 				"floor": {
-					"vmaf_mean": 60.3,
-					"vmaf_min": 41.4
+					"vmaf_mean": 60.4,
+					"vmaf_min": 49.5
 				},
 				"ceiling": {
-					"vmaf_pop": 1.6,
+					"vmaf_pop": 1.3,
 					"flicker_pop": 1.4
 				}
 			},
 			"transcode/openh264/sintel-dissolve/360p": {
 				"floor": {
-					"vmaf_mean": 72.1,
-					"vmaf_min": 62.0
+					"vmaf_mean": 72.2,
+					"vmaf_min": 66.1
 				},
 				"ceiling": {
 					"vmaf_pop": 2.3,
@@ -264,8 +1416,8 @@
 			},
 			"transcode/openh264/sintel-dissolve/480p": {
 				"floor": {
-					"vmaf_mean": 79.3,
-					"vmaf_min": 72.2
+					"vmaf_mean": 79.4,
+					"vmaf_min": 74.3
 				},
 				"ceiling": {
 					"vmaf_pop": 1.8,
@@ -274,7 +1426,7 @@
 			},
 			"transcode/openh264/sintel-dissolve/720p": {
 				"floor": {
-					"vmaf_mean": 91.1,
+					"vmaf_mean": 91.2,
 					"vmaf_min": 85.3
 				},
 				"ceiling": {
@@ -284,8 +1436,8 @@
 			},
 			"transcode/openh264/sintel-face/240p": {
 				"floor": {
-					"vmaf_mean": 51.6,
-					"vmaf_min": 32.4
+					"vmaf_mean": 51.7,
+					"vmaf_min": 38.7
 				},
 				"ceiling": {
 					"vmaf_pop": 3.1,
@@ -294,8 +1446,8 @@
 			},
 			"transcode/openh264/sintel-face/360p": {
 				"floor": {
-					"vmaf_mean": 67.3,
-					"vmaf_min": 54.4
+					"vmaf_mean": 67.4,
+					"vmaf_min": 57.6
 				},
 				"ceiling": {
 					"vmaf_pop": 1.8,
@@ -304,8 +1456,8 @@
 			},
 			"transcode/openh264/sintel-face/480p": {
 				"floor": {
-					"vmaf_mean": 77.8,
-					"vmaf_min": 69.0
+					"vmaf_mean": 77.9,
+					"vmaf_min": 70.4
 				},
 				"ceiling": {
 					"vmaf_pop": 1.3,
@@ -314,8 +1466,8 @@
 			},
 			"transcode/openh264/sintel-face/720p": {
 				"floor": {
-					"vmaf_mean": 94.2,
-					"vmaf_min": 88.2
+					"vmaf_mean": 94.3,
+					"vmaf_min": 90.0
 				},
 				"ceiling": {
 					"vmaf_pop": 2.1,
@@ -324,8 +1476,8 @@
 			},
 			"transcode/openh264/sintel-fight/240p": {
 				"floor": {
-					"vmaf_mean": 60.9,
-					"vmaf_min": 49.3
+					"vmaf_mean": 61.0,
+					"vmaf_min": 53.1
 				},
 				"ceiling": {
 					"vmaf_pop": 1.7,
@@ -334,8 +1486,8 @@
 			},
 			"transcode/openh264/sintel-fight/360p": {
 				"floor": {
-					"vmaf_mean": 76.5,
-					"vmaf_min": 67.9
+					"vmaf_mean": 76.6,
+					"vmaf_min": 69.2
 				},
 				"ceiling": {
 					"vmaf_pop": 1.2,
@@ -344,18 +1496,18 @@
 			},
 			"transcode/openh264/sintel-fight/480p": {
 				"floor": {
-					"vmaf_mean": 85.9,
-					"vmaf_min": 77.8
+					"vmaf_mean": 86.0,
+					"vmaf_min": 78.9
 				},
 				"ceiling": {
-					"vmaf_pop": 1.2,
+					"vmaf_pop": 1.1,
 					"flicker_pop": 1.5
 				}
 			},
 			"transcode/openh264/sintel-fight/720p": {
 				"floor": {
-					"vmaf_mean": 97.6,
-					"vmaf_min": 92.5
+					"vmaf_mean": 97.7,
+					"vmaf_min": 93.9
 				},
 				"ceiling": {
 					"vmaf_pop": 1.2,
@@ -364,28 +1516,28 @@
 			},
 			"transcode/openh264/zoom/240p": {
 				"floor": {
-					"vmaf_mean": 39.1,
+					"vmaf_mean": 39.3,
 					"vmaf_min": 32.5
 				},
 				"ceiling": {
-					"vmaf_pop": 1.6,
+					"vmaf_pop": 1.5,
 					"flicker_pop": 1.5
 				}
 			},
 			"transcode/openh264/zoom/360p": {
 				"floor": {
-					"vmaf_mean": 55.3,
-					"vmaf_min": 48.8
+					"vmaf_mean": 55.4,
+					"vmaf_min": 49.4
 				},
 				"ceiling": {
-					"vmaf_pop": 2.3,
+					"vmaf_pop": 2.6,
 					"flicker_pop": 1.5
 				}
 			},
 			"transcode/openh264/zoom/480p": {
 				"floor": {
 					"vmaf_mean": 65.5,
-					"vmaf_min": 59.4
+					"vmaf_min": 59.6
 				},
 				"ceiling": {
 					"vmaf_pop": 3.7,
@@ -394,11 +1546,11 @@
 			},
 			"transcode/openh264/zoom/720p": {
 				"floor": {
-					"vmaf_mean": 77.7,
-					"vmaf_min": 70.3
+					"vmaf_mean": 78.0,
+					"vmaf_min": 70.4
 				},
 				"ceiling": {
-					"vmaf_pop": 12.7,
+					"vmaf_pop": 14.1,
 					"flicker_pop": 1.4
 				}
 			}

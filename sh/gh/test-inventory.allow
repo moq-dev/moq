@@ -39,6 +39,7 @@ ignore rs/moq-video/src/decode/decoder.rs::mediafoundation_resized_texture_reenc
 ignore rs/moq-video/src/decode/decoder/tests/vaapi_gpu.rs::vaapi_hevc_round_trip /quest/0.24/gpu-ci.md
 ignore rs/moq-video/src/encode/backend/vaapi/vaapi_gpu.rs::av1_groups_decode_from_a_forced_cut /quest/0.24/gpu-ci.md
 ignore rs/moq-video/src/encode/backend/vaapi/vaapi_gpu.rs::h265_below_the_drivers_minimum_names_it /quest/0.24/gpu-ci.md
+ignore rs/moq-video/src/encode/backend/vaapi/vaapi_gpu.rs::radeonsi_opens_like_a_running_encoder /quest/0.24/gpu-ci.md
 ignore rs/moq-video/src/encode/backend/vaapi/vaapi_gpu.rs::vaapi_1080p_ladder_stays_on_the_gpu /quest/0.24/gpu-ci.md
 ignore rs/moq-video/src/encode/encoder.rs::mediafoundation_camera_texture /quest/parked/video-hardware.md
 ignore rs/moq-video/src/encode/encoder.rs::mediafoundation_cpu_rgba /quest/parked/video-hardware.md

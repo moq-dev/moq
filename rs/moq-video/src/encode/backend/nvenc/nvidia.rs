@@ -206,6 +206,28 @@ fn nvenc_quality_under_a_cap() {
 	}
 }
 
+/// A new session's opening keyframe is the size a running one codes the same
+/// picture at. Unrehearsed, it was half again to twice that, spending the VBV the
+/// pictures after it needed; rehearsed with no refill, it was under half.
+#[test]
+#[ignore = "requires NVIDIA NVENC; run just rs nvidia"]
+fn nvenc_opens_on_the_keyframe_a_running_session_codes() {
+	use super::super::test_util::openings;
+
+	for codec in [Codec::H264, Codec::H265] {
+		let mut config = crate::encode::Config::new(640, 360, crate::FrameRate::new(30, 1).unwrap());
+		config.backend = crate::encode::Backend::Named(NAME.into());
+		config.codec = codec;
+		config.join = std::time::Duration::from_secs(8);
+		config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(2_500_000));
+		let [running, opening] = openings(&config);
+		assert!(
+			opening[0].abs_diff(running[0]) * 5 < running[0],
+			"{codec:?}: opened with {opening:?} bytes against {running:?}"
+		);
+	}
+}
+
 /// A still, detailed picture's periodic keyframe is held to the VBV, a few
 /// frames of the cap; a ceiling keeps it sharp by spending past the cap
 /// instead.

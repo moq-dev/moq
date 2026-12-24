@@ -27,11 +27,16 @@ for tool in cargo ffmpeg vmaf curl; do
 done
 # Cargo builds in the workspace, whose .cargo/config.toml applies; run.py stays in the
 # caller's directory, as the recipe runs there, so path arguments resolve against it.
-# Release: a debug OpenH264 and decode take several times as long per frame.
+# Optimized: a debug OpenH264 and decode take several times as long per frame. Without the
+# release profile's fat LTO, which takes minutes after every edit and codes the same pictures.
 TARGET=$(
     cd "$WORKSPACE" &&
-        cargo build --locked --release -p moq-transcode --features openh264 --example video-quality >&2 &&
+        cargo build --locked --profile harness \
+            --config 'profile.harness.inherits="release"' \
+            --config 'profile.harness.lto=false' \
+            --config 'profile.harness.codegen-units=16' \
+            -p moq-transcode --features openh264 --example video-quality >&2 &&
         cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])'
 )
-harness_stage bin/video-quality "$TARGET/release/examples/video-quality"
+harness_stage bin/video-quality "$TARGET/harness/examples/video-quality"
 python3 "$DIR/run.py" --run "$HARNESS_RUN" --tool "$HARNESS_RUN/bin/video-quality" "$@"

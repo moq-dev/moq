@@ -26,7 +26,9 @@ BUDGETS = DIR / "budgets.json"
 PRIVATE_ENDPOINT = "https://dd618f5dbd5da77b8296f1613c301f5c.r2.cloudflarestorage.com/corpus-private-moq-dev"
 PRIVATE_PROBE = "probe.txt"
 
-KINDS = ("encode", "transcode")
+KINDS = ("encode", "transcode", "resubscribe", "fetch")
+# The tool's `--demand` for each kind that transcodes; see README.md, "Rows".
+DEMANDS = {"transcode": "steady", "resubscribe": "resubscribe", "fetch": "fetch"}
 
 
 def log(message):
@@ -94,7 +96,8 @@ def blob(clip, cache):
     if path.exists() and sha256(path) == entry["sha256"]:
         return path
     cache.mkdir(parents=True, exist_ok=True)
-    partial = path.with_suffix(".part")
+    # Its own name, since runs beside each other share the cache.
+    partial = path.with_suffix(f".{os.getpid()}.part")
     log(f"fetching {clip['name']} from {url}")
     fetch(url, partial, private="private" in clip)
     digest = sha256(partial)
@@ -132,6 +135,9 @@ def materialize(clip, directory, cache):
 
 def rows(clips, kinds, backends):
     """Every row to run, as (row id, kind, backend, clip, step) in run order."""
+    # An on-demand row is graded against the steady transcode of the same clip.
+    if set(kinds) & {"resubscribe", "fetch"}:
+        kinds = [*kinds, "transcode"]
     result = []
     for backend in backends:
         for clip in clips:
@@ -139,8 +145,9 @@ def rows(clips, kinds, backends):
                 result.append((f"encode/{backend}/{clip['name']}", "encode", backend, clip, 0))
                 if clip.get("step"):
                     result.append((f"encode/{backend}/{clip['name']}+step", "encode", backend, clip, clip["step"]))
-            if "transcode" in kinds:
-                result.append((f"transcode/{backend}/{clip['name']}", "transcode", backend, clip, 0))
+            for kind in DEMANDS:
+                if kind in kinds:
+                    result.append((f"{kind}/{backend}/{clip['name']}", kind, backend, clip, 0))
     return result
 
 
@@ -161,16 +168,22 @@ def vmaf(reference, distorted, output, threads):
     return [frame["metrics"]["vmaf"] for frame in json.loads(Path(output).read_text())["frames"]]
 
 
-def score(tool, reference, distorted, track, directory, threads, seconds, step=0):
+def score(tool, reference, distorted, track, directory, threads, clip, step=0):
     """Score one track's decoded pictures against their references, returning its report."""
     scores = vmaf(reference, distorted, directory / "vmaf.json", threads)
     run(tool, "compare", "--reference", reference, "--distorted", distorted, "--output", directory / "changes.json")
     changes = json.loads((directory / "changes.json").read_text())
     records = analyze.frames(track["frames"], track["decoded"], scores, changes)
+    return report(track["name"], records, clip["frames"], clip, step)
+
+
+def report(encoder, records, end, clip, step=0):
+    """One row's report: its frames up to the clip's frame `end`, their reduction to GoPs, and its numbers."""
     groups = analyze.gops(records)
     numbers = analyze.summary(records, groups)
-    numbers["kbps"] = numbers["bytes"] * 8 / 1000 / seconds
-    return {"encoder": track["name"], "step": step, "summary": numbers, "gops": groups, "frames": records}
+    numerator, denominator = (int(part) for part in clip["rate"].split(":"))
+    numbers["kbps"] = analyze.kbps(records, end, numerator / denominator)
+    return {"encoder": encoder, "step": step, "summary": numbers, "gops": groups, "frames": records}
 
 
 def upscale(path, width, height, output):
@@ -192,19 +205,29 @@ def upscale(path, width, height, output):
     )
 
 
-def run_encode(tool, clip_path, backend, step, directory, threads, seconds):
+def run_encode(tool, clip, clip_path, row, backend, step, directory, threads):
     run(tool, "encode", "--input", clip_path, "--output", directory, "--backend", backend, "--step", step)
     track = json.loads((directory / "frames.json").read_text())
-    report = score(
-        tool, directory / "reference.y4m", directory / "decoded.y4m", track, directory, threads, seconds, step
-    )
+    scored = score(tool, directory / "reference.y4m", directory / "decoded.y4m", track, directory, threads, clip, step)
     for name in ("reference.y4m", "decoded.y4m"):
         (directory / name).unlink()
-    return {"": report}
+    return {row: (directory, scored)}
 
 
-def run_transcode(tool, clip_path, backend, directory, threads, seconds):
-    run(tool, "transcode", "--input", clip_path, "--output", directory, "--backend", backend)
+def run_transcode(tool, clip, clip_path, row, kind, backend, directory, threads):
+    """Each rung's report, by row name. A fetch run is two rows: the fetched groups, and the splice onto live."""
+    run(
+        tool,
+        "transcode",
+        "--input",
+        clip_path,
+        "--output",
+        directory,
+        "--backend",
+        backend,
+        "--demand",
+        DEMANDS[kind],
+    )
     source = json.loads((directory / "source.json").read_text())
     reports = {}
     for path in sorted(directory.glob("*p.json"), key=lambda path: int(path.stem[:-1])):
@@ -214,7 +237,18 @@ def run_transcode(tool, clip_path, backend, directory, threads, seconds):
         rung.mkdir()
         upscaled = rung / "upscaled.y4m"
         upscale(directory / f"{label}.y4m", source["width"], source["height"], upscaled)
-        reports[label] = score(tool, directory / f"{label}.reference.y4m", upscaled, track, rung, threads, seconds)
+        scored = score(tool, directory / f"{label}.reference.y4m", upscaled, track, rung, threads, clip)
+        if kind == "fetch":
+            fetched, splice = analyze.split(scored["frames"], track["live"])
+            reports[f"{row}/{label}"] = (rung, report(track["name"], fetched, track["live"], clip))
+            joined = rung / "splice"
+            joined.mkdir()
+            reports[f"splice/{backend}/{row.rsplit('/', 1)[1]}/{label}"] = (
+                joined,
+                report(track["name"], splice, clip["frames"], clip),
+            )
+        else:
+            reports[f"{row}/{label}"] = (rung, scored)
         upscaled.unlink()
         (directory / f"{label}.y4m").unlink()
         (directory / f"{label}.reference.y4m").unlink()
@@ -268,15 +302,17 @@ def plot(report, title, path):
 def table(results):
     """A Markdown table of every row's numbers and grade."""
     lines = [
-        "| Row | Encoder | Frames | kbit/s | VMAF mean | VMAF min | VMAF pop | Flicker pop | Cuts | Grade |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+        "| Row | Encoder | Frames | kbit/s | VMAF mean | VMAF min | VMAF pop | Flicker pop "
+        "| VMAF drop | VMAF dip | Cuts | Grade |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
     for row, result in results.items():
         numbers = result["summary"]
+        cold = " | ".join(f"{numbers[key]:.2f}" if key in numbers else "" for key in analyze.COLD)
         lines.append(
             f"| `{row}` | {result['encoder']} | {numbers['frames']} | {numbers['kbps']:.0f} | "
             f"{numbers['vmaf_mean']:.2f} | {numbers['vmaf_min']:.2f} | {numbers['vmaf_pop']:.2f} | "
-            f"{numbers['flicker_pop']:.2f} | {numbers['excluded']} | {result['grade']} |"
+            f"{numbers['flicker_pop']:.2f} | {cold} | {numbers['excluded']} | {result['grade']} |"
         )
     return "\n".join(lines) + "\n"
 
@@ -306,10 +342,10 @@ def grade(results, budgets, host):
         failures += [f"{row}: {breach}" for breach in breaches]
     if rows is not None:
         # The transcoder leaves out a rung whose encoder fails to open, so a budgeted
-        # rung of a transcode row that ran must be present to be graded at all.
-        ran = {row.rsplit("/", 1)[0] for row in results if row.startswith("transcode/")}
+        # rung of a transcode that ran must be present to be graded at all.
+        ran = {row.rsplit("/", 1)[0] for row in results if not row.startswith("encode/")}
         for row in rows:
-            if row.startswith("transcode/") and row.rsplit("/", 1)[0] in ran and row not in results:
+            if row.rsplit("/", 1)[0] in ran and row not in results:
                 failures.append(f"{row}: budgeted, but the transcoder produced no such rung")
     return failures
 
@@ -404,7 +440,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--clips", help="comma-separated clip names; every clip by default")
     parser.add_argument("--no-private", action="store_true", help="leave out the private clips")
-    parser.add_argument("--kinds", default=",".join(KINDS), help="comma-separated: encode, transcode")
+    parser.add_argument("--kinds", default=",".join(KINDS), help=f"comma-separated: {', '.join(KINDS)}")
     parser.add_argument("--backends", default="openh264", help="comma-separated encoder backends")
     parser.add_argument("--host", help="the budgets.json host whose budgets grade the rows")
     parser.add_argument("--enforce", action="store_true", help="fail on a breach or a row with no budget")
@@ -478,22 +514,22 @@ def main():
     for clip in clips:
         log(f"clip {clip['name']}")
         clip_path = materialize(clip, sources, args.cache)
-        numerator, denominator = (int(part) for part in clip["rate"].split(":"))
-        seconds = clip["frames"] * denominator / numerator
         for row, kind, backend, _, step in [entry for entry in planned if entry[3] is clip]:
             log(f"  {row}")
             directory = args.run / "rows" / row.replace("/", "_")
             directory.mkdir(parents=True)
             if kind == "encode":
-                reports = run_encode(args.tool, clip_path, backend, step, directory, threads, seconds)
+                reports = run_encode(args.tool, clip, clip_path, row, backend, step, directory, threads)
             else:
-                reports = run_transcode(args.tool, clip_path, backend, directory, threads, seconds)
-            for label, report in reports.items():
-                name = f"{row}/{label}" if label else row
-                report_dir = directory / label if label else directory
-                (report_dir / "report.json").write_text(json.dumps(report, indent=1) + "\n")
-                plot(report, name, report_dir / "vmaf.svg")
-                results[name] = report
+                reports = run_transcode(args.tool, clip, clip_path, row, kind, backend, directory, threads)
+            for name, (report_dir, scored) in reports.items():
+                if kind in ("resubscribe", "fetch"):
+                    # Planned before the on-demand kinds, so its steady row has run.
+                    steady = results["/".join(["transcode", *name.split("/")[1:]])]
+                    scored["summary"] |= analyze.cold(scored["gops"], scored["frames"], steady["frames"])
+                (report_dir / "report.json").write_text(json.dumps(scored, indent=1) + "\n")
+                plot(scored, name, report_dir / "vmaf.svg")
+                results[name] = scored
         clip_path.unlink()
     shutil.rmtree(sources)
 
