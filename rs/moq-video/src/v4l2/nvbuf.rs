@@ -358,6 +358,8 @@ pub(crate) fn gpu() -> Result<(), &'static str> {
 		// SAFETY: loading runs the library's initializers, which `libnvbufsurftransform` runs in
 		// this process in any case.
 		let cuda = unsafe { libloading::Library::new("libcuda.so.1") }.map_err(|err| err.to_string())?;
+		// CUDA starts threads of its own, so it stays loaded.
+		let cuda = std::mem::ManuallyDrop::new(cuda);
 		type Init = unsafe extern "C" fn(c_uint) -> c_int;
 		type GetCount = unsafe extern "C" fn(*mut c_int) -> c_int;
 		let mut count = 0;
@@ -371,8 +373,6 @@ pub(crate) fn gpu() -> Result<(), &'static str> {
 			check("cuInit", init(0)).map_err(|err| err.to_string())?;
 			check("cuDeviceGetCount", devices(&mut count)).map_err(|err| err.to_string())?;
 		}
-		// CUDA starts threads of its own, so it stays loaded.
-		std::mem::forget(cuda);
 		match count {
 			0 => Err("CUDA finds no device".to_owned()),
 			_ => Ok(()),

@@ -292,7 +292,7 @@ impl std::fmt::Debug for DmaBuf {
 	}
 }
 
-#[cfg(any(test, feature = "vaapi", feature = "pipewire"))]
+#[cfg(any(test, feature = "vaapi", feature = "v4l2", feature = "pipewire"))]
 #[cfg(target_os = "linux")]
 impl DmaBufLayout {
 	/// Whether [`DmaBuf::adopt`] takes this layout.
