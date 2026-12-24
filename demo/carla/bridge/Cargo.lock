@@ -541,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "hang"
-version = "0.22.5"
+version = "0.22.6"
 dependencies = [
  "bytes",
  "derive_more",
@@ -895,7 +895,7 @@ dependencies = [
 
 [[package]]
 name = "kixel-net"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "arrayvec",
  "bytes",
@@ -1038,7 +1038,7 @@ dependencies = [
 
 [[package]]
 name = "moq-json"
-version = "0.22.5"
+version = "0.22.6"
 dependencies = [
  "bytes",
  "kio",
@@ -1061,7 +1061,7 @@ dependencies = [
 
 [[package]]
 name = "moq-mux"
-version = "0.22.8"
+version = "0.22.9"
 dependencies = [
  "base64",
  "bitstream-io",
@@ -1094,7 +1094,7 @@ dependencies = [
 
 [[package]]
 name = "moq-net"
-version = "0.22.5"
+version = "0.22.6"
 dependencies = [
  "arrayvec",
  "bytes",
@@ -1115,7 +1115,7 @@ dependencies = [
 
 [[package]]
 name = "moq-video"
-version = "0.22.8"
+version = "0.22.9"
 dependencies = [
  "anyhow",
  "ash",
