@@ -51,6 +51,7 @@ pub(crate) mod deadline;
 mod endpoint_paths;
 mod initial_rtt;
 mod keep_alive;
+mod key_limits;
 mod multipath;
 mod outage;
 mod path_lifecycle;

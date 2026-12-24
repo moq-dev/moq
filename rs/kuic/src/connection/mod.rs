@@ -674,7 +674,7 @@ impl<R: Route> Conn<R> {
 			if data != R::ZERO && !self.sends_on(data) {
 				return None;
 			}
-			let transmit = self.transmit_on::<true>(now, data, max_datagrams, buf, send_window_full)?;
+			let transmit = self.transmit_data(now, data, max_datagrams, buf, send_window_full)?;
 			return Some((transmit, R::local_handle(self, data)));
 		}
 		self.transmit_paths(now, data, max_datagrams, buf, send_window_full)
@@ -728,10 +728,30 @@ impl<R: Route> Conn<R> {
 			next = self.owing_path(data, Some(path));
 		}
 		let transmit = match self.sends_on(data) {
-			true => self.transmit_on::<true>(now, data, max_datagrams, buf, send_window_full),
+			true => self.transmit_data(now, data, max_datagrams, buf, send_window_full),
 			false => None,
 		};
 		Some((transmit?, R::local_handle(self, data)))
+	}
+
+	/// [`Self::transmit_on`] for `data`, the path that carries data
+	///
+	/// A packet refused at the AEAD's confidentiality limit closes the connection unsent. Its
+	/// CONNECTION_CLOSE goes out in the same call, as the caller waits for a wake once told there
+	/// is nothing to send.
+	fn transmit_data(
+		&mut self,
+		now: Instant,
+		data: R::Path,
+		max_datagrams: usize,
+		buf: &mut Vec<u8>,
+		send_window_full: bool,
+	) -> Option<Transmit> {
+		let transmit = self.transmit_on::<true>(now, data, max_datagrams, buf, send_window_full);
+		if transmit.is_none() && self.state.owes_close() {
+			return self.transmit_on::<true>(now, data, max_datagrams, buf, send_window_full);
+		}
+		transmit
 	}
 
 	/// The lowest path above `above`, or of all without it, besides `data`, that may send and owes
@@ -2264,6 +2284,12 @@ impl<R: Route> Conn<R> {
 	pub(crate) fn force_key_update(&mut self) -> bool {
 		if !self.state.is_established() {
 			debug!("ignoring forced key update in illegal state");
+			return false;
+		}
+		// HANDSHAKE_DONE confirms a client's handshake, which RFC 9001 section 6.1 has an update wait
+		// for, and discards these keys. A server's is confirmed once established, without them.
+		if self.spaces[SpaceId::Handshake].crypto.is_some() {
+			debug!("ignoring key update before the handshake is confirmed");
 			return false;
 		}
 		if self.prev_crypto.is_some() {
@@ -6449,6 +6475,12 @@ impl<R: Route> Conn<R> {
 		buf.extend_from_slice(payload);
 		builder.finish(self, now, &mut buf);
 		buf
+	}
+
+	/// Packet numbers taken with the current keys of `space`
+	#[cfg(test)]
+	pub(crate) fn sent_with_keys(&mut self, space: SpaceId) -> &mut u64 {
+		&mut self.spaces.get_mut(space).expect("a space not freed").sent_with_keys
 	}
 
 	#[cfg(test)]

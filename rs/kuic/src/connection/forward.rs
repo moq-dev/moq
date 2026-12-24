@@ -735,6 +735,12 @@ impl Connection {
 		route!(&mut self.inner, c => c.forge_packet(now, space, payload))
 	}
 
+	/// Packet numbers taken with the current keys of `space`
+	#[cfg(test)]
+	pub(crate) fn sent_with_keys(&mut self, space: SpaceId) -> &mut u64 {
+		route!(&mut self.inner, c => c.sent_with_keys(space))
+	}
+
 	/// The packet number this connection sends next in `space`, and the largest the peer
 	/// acknowledged
 	#[cfg(test)]
