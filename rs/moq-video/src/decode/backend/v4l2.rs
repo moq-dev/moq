@@ -1,6 +1,6 @@
 //! Hardware H.264 decode via the V4L2 stateful M2M decoder (Linux).
 //!
-//! The mirror of the encode backend, on the same device abstraction and usually
+//! The mirror of the encode backend, on the same `kodecs-v4l` codec API and usually
 //! on a sibling node of the same driver: a Raspberry Pi decodes on
 //! `/dev/video10` and encodes on `/dev/video11`, both `bcm2835-codec`. Behind
 //! the same opt-in `v4l2` feature.
@@ -34,16 +34,19 @@
 
 use kio::clock::Instant;
 use std::collections::VecDeque;
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use bytes::Bytes;
-use kodecs_v4l::sys::{V4L2_CID_MIN_BUFFERS_FOR_CAPTURE, V4L2_DEC_CMD_START, V4L2_DEC_CMD_STOP};
+use kodecs_v4l::buffer::Flags;
+use kodecs_v4l::control;
+use kodecs_v4l::m2m::{Capture, Decoder, Dequeue, Format, Layout, Output, Queue, Ready, Rect, Request};
 use moq_net::Timestamp;
 
 use super::submitted::Submitted;
 use super::{Backend, Codec, Config, Stream};
-use crate::v4l2::{self, Dequeue, Device, Dir, Format, Planes, Queue, Rect, Request, Role};
-use crate::{Error, Frame, Size, Surface};
+use crate::device::v4l2::{self, Node, Role};
+use crate::{Error, Frame, I420, Size, Surface};
 
 pub(crate) const NAME: &str = "v4l2";
 
@@ -54,7 +57,7 @@ const ROLE: Role = Role {
 };
 
 /// Access units the driver may hold at once.
-const CODED_BUFFERS: u32 = 4;
+const CODED_BUFFERS: NonZeroU32 = NonZeroU32::new(4).unwrap();
 
 /// Bytes to reserve per access unit. The catalog does not reach a backend, so
 /// there is no resolution to size this from, and one megabyte clears a 1080p
@@ -66,7 +69,7 @@ const CODED_SIZE: u32 = 1024 * 1024;
 const SPARE_PICTURES: u32 = 3;
 
 /// Pictures to allocate when the driver will not say what it needs.
-const DEFAULT_PICTURES: u32 = 8;
+const DEFAULT_PICTURES: NonZeroU32 = NonZeroU32::new(8).unwrap();
 
 /// How long [`Backend::decode`] waits for the driver to take an access unit
 /// before giving up on it.
@@ -98,9 +101,10 @@ const DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 pub(crate) struct V4l2 {
-	device: Device,
+	node: Node,
+	decoder: Decoder,
 	/// The OUTPUT queue: access units going in.
-	coded: Queue,
+	coded: Output,
 	phase: Phase,
 	/// Access units the driver has taken, for the timestamp to give their
 	/// pictures: the buffer carries whole microseconds, which would change a
@@ -130,8 +134,9 @@ fn failed() -> Error {
 
 /// The CAPTURE queue plus where a picture sits in one of its buffers.
 struct Pictures {
-	queue: Queue,
-	planes: Planes,
+	queue: Capture,
+	layout: Layout,
+	size: Size,
 }
 
 impl V4l2 {
@@ -141,43 +146,45 @@ impl V4l2 {
 			return Err(Error::UnsupportedCodec(format!("{NAME} decodes H.264 only")));
 		}
 
-		let device = v4l2::open(&ROLE, config.device.video())?;
-		// Before the first access unit, so the announcement of the stream's size
-		// cannot be missed.
-		device.subscribe_source_change()?;
+		// Opening the codec subscribes to source changes, so the announcement of the
+		// stream's size cannot be missed.
+		let (node, decoder) = Node::open(&ROLE, config.device.video(), Decoder::new)?;
 
-		let coded = device.set_format(
-			Dir::Output,
-			&Request {
-				pixelformat: v4l2::H264,
-				// The driver reads the real dimensions out of the bitstream. This is
-				// only a hint for how large a coded buffer to allocate, which the
-				// explicit `sizeimage` overrides anyway.
-				size: Size::new(1920, 1088),
-				sizeimage: Some(CODED_SIZE),
-				color: None,
-			},
-		)?;
-		if coded.pixelformat != v4l2::H264 {
+		let format = decoder
+			.set_format(
+				Queue::Output,
+				&Request {
+					size: Some(CODED_SIZE),
+					// The driver reads the real dimensions out of the bitstream. This is
+					// only a hint for how large a coded buffer to allocate, which the
+					// explicit `size` overrides anyway.
+					..Request::new(1920, 1088, v4l2::H264)
+				},
+			)
+			.map_err(node.err("set the coded format"))?;
+		if format.fourcc != v4l2::H264 {
 			return Err(Error::codec(anyhow::anyhow!(
 				"V4L2 decoder answered an H264 request with {}",
-				v4l2::name(coded.pixelformat)
+				format.fourcc
 			)));
 		}
 
-		let mut coded = Queue::alloc(&device, Dir::Output, coded, CODED_BUFFERS)?;
+		let mut coded = decoder
+			.output(CODED_BUFFERS)
+			.map_err(node.err("allocate coded buffers"))?;
 		// Started immediately, unlike the encoder's: a stateful decoder has to be
 		// consuming before it can parse a stream and report its size.
-		coded.stream_on(&device)?;
+		coded.start().map_err(node.err("start the coded queue"))?;
 
 		tracing::info!(
 			decoder = NAME,
-			device = %device.path().display(),
+			device = %node.path().display(),
 			"opened H.264 decoder"
 		);
 
 		Ok(Box::new(Self {
-			device,
+			node,
+			decoder,
 			coded,
 			phase: Phase::Sizing { since: None },
 			submitted: Submitted::new(codec),
@@ -187,53 +194,65 @@ impl V4l2 {
 
 	/// Hand one access unit to the driver, waiting for a free buffer.
 	fn submit(&mut self, access_unit: &Bytes, timestamp: Timestamp, keyframe: bool) -> Result<(), Error> {
-		// Ahead of taking a buffer, so a timestamp with no time leaves none claimed.
-		let key = Duration::from_micros(self.submitted.key(timestamp)?);
+		let key = self.submitted.key(timestamp)?;
+		let stamp = Duration::from_micros(key)
+			.try_into()
+			.map_err(|_| moq_net::TimeOverflow)?;
 		let deadline = Instant::now().saturating_add(BUFFER_TIMEOUT);
-		let index = loop {
+		loop {
 			self.reclaim_coded()?;
-			if let Some(index) = self.coded.take_free() {
-				break index;
+			if self.coded.buffer().is_some() || Instant::now() >= deadline {
+				break;
 			}
-			if Instant::now() >= deadline {
-				return Err(Error::codec(anyhow::anyhow!(
-					"V4L2 decoder held every input buffer for {BUFFER_TIMEOUT:?}"
-				)));
-			}
-			self.device.wait(POLL_INTERVAL);
-		};
-
-		let capacity = self.coded.plane(index, 0).len();
-		if access_unit.len() > capacity {
-			// The buffer goes back on the free list: losing one to a single oversized
-			// access unit would shrink the pool for the rest of the stream.
-			self.coded.reclaim(index);
-			return Err(Error::codec(anyhow::anyhow!(
-				"access unit of {} bytes exceeds the V4L2 decoder's {capacity} byte buffer",
-				access_unit.len()
-			)));
+			self.wait(Ready::OUTPUT)?;
 		}
-		self.coded.plane_mut(index, 0)[..access_unit.len()].copy_from_slice(access_unit);
+		let mut buffer = self.coded.buffer().ok_or_else(|| {
+			Error::codec(anyhow::anyhow!(
+				"V4L2 decoder held every input buffer for {BUFFER_TIMEOUT:?}"
+			))
+		})?;
 
-		let bytesused = [access_unit.len() as u32];
-		self.coded.queue(&self.device, index, &bytesused, key)?;
-		self.submitted
-			.remember(key.as_micros() as u64, timestamp, access_unit, keyframe);
+		let plane = buffer.plane_mut(0).unwrap_or_default();
+		let capacity = plane.len();
+		plane
+			.get_mut(..access_unit.len())
+			.ok_or_else(|| {
+				Error::codec(anyhow::anyhow!(
+					"access unit of {} bytes exceeds the V4L2 decoder's {capacity} byte buffer",
+					access_unit.len()
+				))
+			})?
+			.copy_from_slice(access_unit);
+
+		buffer
+			.queue(&[access_unit.len()], stamp)
+			.map_err(self.node.err("queue an access unit"))?;
+		self.submitted.remember(key, timestamp, access_unit, keyframe);
 		Ok(())
+	}
+
+	/// Park until any of `interest` comes, or [`POLL_INTERVAL`] elapses.
+	fn wait(&self, interest: Ready) -> Result<(), Error> {
+		self.decoder
+			.wait(interest, POLL_INTERVAL)
+			.map_err(self.node.err("wait"))?;
+		Ok(())
+	}
+
+	/// Whether the driver has reported a new picture size since the last call.
+	fn take_source_change(&self) -> Result<bool, Error> {
+		self.decoder
+			.take_source_change()
+			.map_err(self.node.err("read source changes"))
 	}
 
 	/// Reclaim every access-unit buffer the driver has finished reading.
 	fn reclaim_coded(&mut self) -> Result<usize, Error> {
 		let mut reclaimed = 0;
-		while let Some(buffer) = self.coded.dequeue(&self.device)?.buffer() {
-			if buffer.failed() {
-				tracing::warn!(
-					decoder = NAME,
-					buffer = buffer.index,
-					"V4L2 decoder could not decode an access unit"
-				);
+		while let Some(read) = self.coded.reclaim().map_err(self.node.err("reclaim an access unit"))? {
+			if read.flags.contains(Flags::ERROR) {
+				tracing::warn!(decoder = NAME, "V4L2 decoder could not decode an access unit");
 			}
-			self.coded.reclaim(buffer.index);
 			reclaimed += 1;
 		}
 		Ok(reclaimed)
@@ -246,48 +265,55 @@ impl V4l2 {
 	/// already consumed the source change, so nothing would announce the size
 	/// again.
 	fn negotiate(&mut self) -> Result<(), Error> {
-		if let Phase::Decoding(pictures) = std::mem::replace(&mut self.phase, Phase::Failed) {
-			pictures.queue.release(&self.device)?;
-		}
+		// Dropping the old queue stops it and frees its buffers, which the driver
+		// needs before it takes another format.
+		self.phase = Phase::Failed;
 
 		let format = self.capture_format()?;
-		// Read after the format is settled, since `VIDIOC_S_FMT` on CAPTURE resets
+		// Read after the format is settled, since setting the CAPTURE format resets
 		// the compose rectangle to the default for the format it just took.
 		//
 		// The coded size is rounded up to whole macroblocks, so the picture is the
-		// compose rectangle inside it. A driver that reports none codes exactly the
+		// compose rectangle inside it: 1080p codes as 1088 rows, of which the last 8
+		// are not part of the picture. A driver that reports none codes exactly the
 		// picture.
 		let visible = self
-			.device
-			.visible(Dir::Capture)
-			.unwrap_or_else(|| Rect::whole(format.size));
-		let planes = Planes::new(&format, visible)?;
+			.decoder
+			.visible()
+			.map_err(self.node.err("read the visible rectangle"))?
+			.unwrap_or_else(|| Rect::new(format.width, format.height));
+		let size = Size::new(visible.width, visible.height);
+		size.validate("V4L2 decoded picture")?;
+		let layout = Layout::new(&format, visible).map_err(self.node.err("lay out a picture"))?;
 
 		// The driver needs a minimum of its own to hold reference frames; anything
 		// below it decodes wrong or not at all.
 		let minimum = self
+			.node
 			.device
-			.control(V4L2_CID_MIN_BUFFERS_FOR_CAPTURE)
-			.map_or(DEFAULT_PICTURES, |minimum| minimum.max(1) as u32 + SPARE_PICTURES);
+			.control(control::MIN_BUFFERS_FOR_CAPTURE)
+			.ok()
+			.and_then(|minimum| NonZeroU32::new(minimum.max(1) as u32 + SPARE_PICTURES))
+			.unwrap_or(DEFAULT_PICTURES);
 
 		tracing::info!(
 			decoder = NAME,
-			format = v4l2::name(format.pixelformat),
-			coded = %format.size,
-			visible = %visible.size,
+			format = %format.fourcc,
+			coded = %Size::new(format.width, format.height),
+			visible = %size,
 			left = visible.left,
 			top = visible.top,
 			buffers = minimum,
 			"V4L2 decoder negotiated its output"
 		);
 
-		let mut queue = Queue::alloc(&self.device, Dir::Capture, format, minimum)?;
-		while let Some(index) = queue.take_free() {
-			queue.queue(&self.device, index, &[], Duration::ZERO)?;
-		}
-		queue.stream_on(&self.device)?;
+		let mut queue = self
+			.decoder
+			.capture(minimum)
+			.map_err(self.node.err("allocate pictures"))?;
+		queue.start().map_err(self.node.err("start the picture queue"))?;
 
-		self.phase = Phase::Decoding(Pictures { queue, planes });
+		self.phase = Phase::Decoding(Pictures { queue, layout, size });
 		Ok(())
 	}
 
@@ -302,36 +328,33 @@ impl V4l2 {
 	/// `Documentation/userspace-api/media/v4l/dev-decoder.rst`, "Capture Setup",
 	/// steps 3 and 4.
 	fn capture_format(&self) -> Result<Format, Error> {
-		let format = self.device.format(Dir::Capture)?;
-		if v4l2::RAW.contains(&format.pixelformat) {
+		let format = self
+			.decoder
+			.format(Queue::Capture)
+			.map_err(self.node.err("read the picture format"))?;
+		if v4l2::RAW.contains(&format.fourcc) {
 			return Ok(format);
 		}
 
-		let offered = self.device.formats(Dir::Capture)?;
-		let Some(&pixelformat) = v4l2::RAW.iter().find(|code| offered.contains(code)) else {
+		let offered = self.node.formats(Queue::Capture)?;
+		let Some(&fourcc) = v4l2::RAW.iter().find(|code| offered.contains(code)) else {
 			return Err(Error::codec(anyhow::anyhow!(
 				"V4L2 decoder defaults to {} and offers no 8-bit 4:2:0 format for this stream",
-				v4l2::name(format.pixelformat)
+				format.fourcc
 			)));
 		};
 
 		tracing::debug!(
 			decoder = NAME,
-			default = v4l2::name(format.pixelformat),
-			selected = v4l2::name(pixelformat),
+			default = %format.fourcc,
+			selected = %fourcc,
 			"V4L2 decoder defaulted to a format this cannot read"
 		);
-		self.device.set_format(
-			Dir::Capture,
-			&Request {
-				pixelformat,
-				// Unchanged from what the driver parsed out of the stream: this has no
-				// compose or scaling to ask for.
-				size: format.size,
-				sizeimage: None,
-				color: None,
-			},
-		)
+		// The size is unchanged from what the driver parsed out of the stream: this
+		// has no compose or scaling to ask for.
+		self.decoder
+			.set_format(Queue::Capture, &Request::new(format.width, format.height, fourcc))
+			.map_err(self.node.err("set the picture format"))
 	}
 
 	/// Queue every picture the driver has finished, re-queueing each buffer as
@@ -346,40 +369,36 @@ impl V4l2 {
 		};
 
 		loop {
-			let buffer = match pictures.queue.dequeue(&self.device)? {
-				Dequeue::Buffer(buffer) => buffer,
+			let frame = match pictures.queue.dequeue().map_err(self.node.err("dequeue a picture"))? {
+				Dequeue::Frame(frame) => frame,
 				Dequeue::Empty => return Ok(false),
 				Dequeue::Ended => return Ok(true),
 			};
 
-			// A zero-length picture is the driver marking the end of a sequence
-			// rather than a frame, which is what arrives just before a source change.
-			let decoded = match buffer.written(0) {
-				0 => None,
-				// A buffer flagged `V4L2_BUF_FLAG_ERROR` dequeues successfully and holds
-				// a picture the driver could not decode, so reading it out would publish
+			let metadata = frame.metadata();
+			// Some drivers return an empty buffer, which holds no picture, before a
+			// source change.
+			let decoded = if frame.plane(0).is_none_or(<[u8]>::is_empty) {
+				None
+			} else if metadata.flags.contains(Flags::ERROR) {
+				// A picture the driver could not decode, so reading it out would publish
 				// garbage under a valid timestamp.
-				_ if buffer.failed() => {
-					tracing::warn!(
-						decoder = NAME,
-						buffer = buffer.index,
-						"V4L2 decoder flagged a picture bad"
-					);
-					None
-				}
-				_ => Some(pictures.planes.read(&pictures.queue, &buffer)),
+				tracing::warn!(decoder = NAME, "V4L2 decoder flagged a picture bad");
+				None
+			} else {
+				Some(I420::read_v4l2(&frame, &pictures.layout, pictures.size))
 			};
-			// Back to the driver before anything can fail, a bad read included: a
-			// picture buffer left out of the pool is one the decoder never gets to
-			// write again.
-			pictures.queue.queue(&self.device, buffer.index, &[], Duration::ZERO)?;
+			// Back to the driver before anything can fail, a bad read included.
+			drop(frame);
 
 			if let Some(decoded) = decoded {
-				// Before a bad read fails, so the error alone reports the picture.
-				let timestamp = self.submitted.restore(buffer.timestamp.as_micros() as u64)?;
+				// Before a bad read fails, so the error alone reports the picture. A
+				// negative timestamp is no time, so it matches nothing as zero.
+				let key = Duration::try_from(metadata.timestamp).unwrap_or_default();
+				let timestamp = self.submitted.restore(key.as_micros() as u64)?;
 				self.ready.push_back(Frame::new(timestamp, Surface::I420(decoded?)));
 			}
-			if buffer.last() {
+			if metadata.flags.contains(Flags::LAST) {
 				return Ok(true);
 			}
 		}
@@ -412,7 +431,7 @@ impl V4l2 {
 				);
 				return Ok(());
 			}
-			self.device.wait(POLL_INTERVAL);
+			self.wait(Ready::CAPTURE)?;
 		}
 	}
 
@@ -428,7 +447,7 @@ impl V4l2 {
 		loop {
 			let before = self.ready.len();
 			let reclaimed = self.reclaim_coded()?;
-			changed |= self.device.take_source_change();
+			changed |= self.take_source_change()?;
 			if !ended {
 				ended = self.drain()?;
 			}
@@ -437,7 +456,7 @@ impl V4l2 {
 			// the new format may remain on OUTPUT. Renegotiation is what lets those
 			// continue, so do not wait here for buffers the stopped decoder cannot
 			// return yet.
-			if ended && (changed || self.coded.outstanding() == 0) {
+			if ended && (changed || self.coded.queued() == 0) {
 				return Ok(changed);
 			}
 
@@ -446,10 +465,13 @@ impl V4l2 {
 			} else if Instant::now() >= deadline {
 				return Err(Error::codec(anyhow::anyhow!(
 					"V4L2 decoder did not finish its drain within {DRAIN_TIMEOUT:?}, holding {} access unit(s)",
-					self.coded.outstanding()
+					self.coded.queued()
 				)));
 			}
-			self.device.wait(POLL_INTERVAL);
+			// Past the end CAPTURE stays ready, so waiting on it would spin.
+			let mut interest = Ready::OUTPUT | Ready::SOURCE_CHANGE;
+			interest.set(Ready::CAPTURE, !ended);
+			self.wait(interest)?;
 		}
 	}
 
@@ -474,15 +496,13 @@ impl V4l2 {
 	/// Restart both queues, handing every CAPTURE buffer back to the driver.
 	fn restart(&mut self) -> Result<(), Error> {
 		self.submitted.clear();
-		self.coded.restart(&self.device)?;
+		self.coded.stop().map_err(self.node.err("stop the coded queue"))?;
+		self.coded.start().map_err(self.node.err("start the coded queue"))?;
 		let Phase::Decoding(pictures) = &mut self.phase else {
 			return Ok(());
 		};
-		pictures.queue.restart(&self.device)?;
-		while let Some(index) = pictures.queue.take_free() {
-			pictures.queue.queue(&self.device, index, &[], Duration::ZERO)?;
-		}
-		Ok(())
+		pictures.queue.stop().map_err(self.node.err("stop the picture queue"))?;
+		pictures.queue.start().map_err(self.node.err("start the picture queue"))
 	}
 
 	/// End the stream and drain it, leaving the decoder ready for the next
@@ -490,7 +510,7 @@ impl V4l2 {
 	fn drain_stream(&mut self) -> Result<(), Error> {
 		loop {
 			// Refused, no drain began, so the decoder carries on as it was.
-			self.device.decoder_cmd(V4L2_DEC_CMD_STOP)?;
+			self.decoder.drain().map_err(self.node.err("start a drain"))?;
 			let changed = match self.drain_sequence() {
 				Ok(changed) => changed,
 				Err(err) => {
@@ -502,7 +522,7 @@ impl V4l2 {
 			if changed {
 				self.negotiate()?;
 			}
-			if let Err(err) = self.device.decoder_cmd(V4L2_DEC_CMD_START) {
+			if let Err(err) = self.decoder.resume().map_err(self.node.err("resume after a drain")) {
 				self.reset()?;
 				return Err(err);
 			}
@@ -531,7 +551,7 @@ impl Backend for V4l2 {
 		if let Phase::Sizing { since } = &mut self.phase {
 			let since = *since.get_or_insert_with(Instant::now);
 			let deadline = Instant::now().saturating_add(SOURCE_CHANGE_TIMEOUT);
-			while !self.device.take_source_change() {
+			while !self.take_source_change()? {
 				if Instant::now() >= deadline {
 					let waited = since.elapsed();
 					if waited >= SOURCE_CHANGE_LIMIT {
@@ -546,10 +566,10 @@ impl Backend for V4l2 {
 					);
 					return Ok(());
 				}
-				self.device.wait(POLL_INTERVAL);
+				self.wait(Ready::SOURCE_CHANGE)?;
 			}
 			self.negotiate()?;
-		} else if self.device.take_source_change() {
+		} else if self.take_source_change()? {
 			// The pictures decoded before the change are still in the CAPTURE queue,
 			// and the kernel wants them taken before the queue is released.
 			self.drain_tail()?;

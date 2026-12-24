@@ -45,7 +45,7 @@ then fails to open a device is the same gap one layer down.
 `rs/moq-cli/Cargo.toml` already includes `v4l2` in `default` (activating whenever
 `capture`/`transcode`/`play` enables `moq-video`). Verify the Linux ARM release
 builds run on a Raspberry Pi 4 (or a 32-bit board on the armv7 release) through
-the V4L2 M2M hardware encoder (`rs/moq-video/src/v4l2.rs`, already run on a Pi
+the V4L2 M2M hardware encoder (`rs/moq-video/src/encode/backend/v4l2.rs`, already run on a Pi
 4's `bcm2835-codec`) with no GStreamer detour. That Pi 4 run covered only
 640x360 once, so the hardware check also covers `set_bitrate` on a running
 encoder (congestion control retunes through it) and 1080p, which codes as 1088

@@ -4,6 +4,9 @@ use std::path::{Path, PathBuf};
 
 use crate::Error;
 
+#[cfg(all(target_os = "linux", feature = "v4l2"))]
+pub(crate) mod v4l2;
+
 /// The hardware a decoder, encoder, or scaler opens.
 ///
 /// Present on every platform and honoured by whichever backend opens. A Linux

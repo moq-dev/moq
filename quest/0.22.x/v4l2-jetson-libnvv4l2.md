@@ -12,13 +12,13 @@ Decided 2026-12-17 (maintainer, `/quest-import` of [moq-dev/moq#12148](https://g
 
 Context from [#12148](https://github.com/moq-dev/moq/issues/12148):
 - Desktop NVIDIA Video Codec SDK (`nvdec`/`nvenc`) fails on Jetson (`CUDA_ERROR_INVALID_DEVICE` / `UnsupportedDevice`).
-- On JetPack 7 (L4T r39.2, Orin NX), `/dev/v4l2-nvenc` and `/dev/v4l2-nvdec` are char device `1,3` (like `/dev/null`), where only userspace `libnvv4l2` (`v4l2_open`, `v4l2_ioctl`, `v4l2_mmap`, `v4l2_munmap`, `v4l2_close`) routes ioctls to the hardware; raw kernel ioctls in `rs/moq-video/src/v4l2.rs` cannot reach them.
+- On JetPack 7 (L4T r39.2, Orin NX), `/dev/v4l2-nvenc` and `/dev/v4l2-nvdec` are char device `1,3` (like `/dev/null`), where only userspace `libnvv4l2` (`v4l2_open`, `v4l2_ioctl`, `v4l2_mmap`, `v4l2_munmap`, `v4l2_close`) routes ioctls to the hardware; the kernel ioctls `kodecs-v4l` issues cannot reach them.
 
 Guidance:
 
-1. **Runtime loader in `rs/moq-video/src/v4l2.rs`**:
+1. **Runtime loader in a dedicated Jetson module**, such as `rs/moq-video/src/device/v4l2/jetson.rs`:
    - Dynamically `dlopen` `libnvv4l2.so` (and `libnvbufsurface.so` / `libnvbufsurftransform.so` for NVMM DMA-BUF and VIC scaling) at runtime, matching `moq-video`'s runtime-loaded backend pattern (`nvenc`, `vaapi`) so standard `v4l2`-enabled Linux ARM64 builds need no Jetson SDK headers at build time and carry no `NEEDED libnvv4l2`.
-   - Abstract the V4L2 fd operations in `rs/moq-video/src/v4l2.rs` behind kernel syscalls vs `libnvv4l2` dispatch when `/dev/v4l2-nvdec` / `/dev/v4l2-nvenc` are probed and `libnvv4l2` loads; fall back cleanly to standard kernel V4L2 M2M (e.g., Pi 4 `bcm2835-codec`) when absent. Note that [Adopt kodecs-v4l's safe listing, capture, and M2M codec APIs](/quest/0.22.x/kodecs-apis/v4l2.md) (upstream `moq-dev/kodecs` `quest/m2/kodecs-v4l/`) moves kernel V4L2 M2M out of `rs/moq-video/src/v4l2.rs` into `kodecs-v4l` with `sys`/`v4l2` private; if that quest lands first, implement the Jetson `libnvv4l2`/NVMM dispatch either upstream in `kodecs-v4l` (filing an issue there first) or in a dedicated Jetson `libnvv4l2` module in `moq-video` alongside `kodecs-v4l` kernel M2M.
+   - The kernel path has no raw layer here: `kodecs-v4l` owns its ioctls behind `kodecs_v4l::m2m`, with its `sys` and `v4l2` modules private, and `rs/moq-video/src/device/v4l2.rs` finds the node. Dispatch V4L2 through `libnvv4l2` either in the Jetson module alongside it, or upstream in `kodecs-v4l` (filing an issue there first). Use it when `/dev/v4l2-nvdec` / `/dev/v4l2-nvenc` are probed and `libnvv4l2` loads; otherwise keep the kernel path unchanged (e.g., Pi 4 `bcm2835-codec`).
 2. **Codecs and zero-copy NVMM pipeline**:
    - Support H.264 and H.265 decode and encode plus AV1 decode (and AV1 encode once `Codec::Av1` lands in `/quest/parked/av1-encode/README.md`) through `rs/moq-video/src/decode/backend/v4l2.rs` and `rs/moq-video/src/encode/backend/v4l2.rs`.
    - Keep decoded frames in NVMM (DMA-BUF) so decode -> VIC scale (`NvBufSurfTransform`) -> encode stay off the CPU, with CPU I420 fallback when needed.
@@ -37,7 +37,6 @@ Public API: none (reuses existing `Backend::Named("v4l2")` and `Backend::Auto`).
 
 - [AV1 hardware encoding](/quest/parked/av1-encode/README.md) - adds `Codec::Av1` for Orin AV1 encode
 - [CLI packaging](/quest/parked/cli-packaging.md) - board hardware notes in `doc/bin/cli.md`
-- [Adopt kodecs-v4l's safe listing, capture, and M2M codec APIs](/quest/0.22.x/kodecs-apis/v4l2.md) - moves kernel V4L2 M2M out of `rs/moq-video/src/v4l2.rs` into `kodecs-v4l`
 - [Verify V4L2 M2M codecs on a Pi 4](/quest/parked/v4l2-m2m-device.md) - standard kernel V4L2 M2M path
 
 ## Closes

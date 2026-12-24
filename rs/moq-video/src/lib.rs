@@ -108,9 +108,6 @@ mod mf;
 #[cfg(apple)]
 mod vt;
 
-#[cfg(all(target_os = "linux", feature = "v4l2"))]
-mod v4l2;
-
 pub use color::Color;
 pub use deinterlace::Deinterlace;
 pub use device::Device;
