@@ -22563,6 +22563,241 @@ fn an_aborted_copy_never_reports_its_pending_fill_as_lost() {
 	}
 }
 
+/// Errors by which a fill says serving it failed, rather than that its groups are gone.
+#[cfg(feature = "async")]
+fn failed_recoveries() -> [Error; 5] {
+	[
+		Error::Stream(StreamError::Cancel),
+		Error::Stream(StreamError::Internal),
+		Error::Stream(StreamError::ControlTimeout),
+		Error::Stream(StreamError::Unroutable),
+		// Its session is ending, which the copy's own abort may only report later.
+		Error::IdleTimeout,
+	]
+}
+
+/// [`started_late`] with its live groups taken, and the fill asked for the two below them.
+#[cfg(feature = "async")]
+fn owed_history() -> (Producer, Requests, Subscriber, FillGroups) {
+	let (producer, dynamic, mut reader) = started_late();
+	assert_eq!(drain_groups(&mut reader), [3, 2]);
+	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&kio::Waiter::noop()) else {
+		panic!("below the start is a miss");
+	};
+	assert_eq!(fill.next_run(), Some(0..2));
+	(producer, dynamic, reader, fill)
+}
+
+/// A finished track's history a fill failed to bring back is no clean end for the reader owed
+/// it, whichever came first: nothing says those groups are gone.
+#[test]
+#[cfg(feature = "async")]
+fn a_finished_track_fails_a_reader_its_recovery_failed() {
+	for err in failed_recoveries() {
+		for refused_first in [false, true] {
+			let (mut producer, dynamic, mut reader, fill) = owed_history();
+			let waiter = kio::Waiter::noop();
+			if refused_first {
+				fill.refuse_groups(0..2, err.clone());
+				assert!(
+					reader.poll_recv_group(&waiter).is_pending(),
+					"the feed may still deliver them"
+				);
+			}
+			producer.finish_at(Position::group(4)).unwrap();
+			if !refused_first {
+				assert!(reader.poll_recv_group(&waiter).is_pending(), "{err}: still asked");
+				fill.refuse_groups(0..2, err.clone());
+			}
+			let end = reader
+				.poll_recv_group(&waiter)
+				.map(|res| res.map(|group| group.map(|group| group.start)));
+			assert!(
+				matches!(&end, Poll::Ready(Err(end)) if end.to_string() == err.to_string()),
+				"{err}, refused first {refused_first}: {end:?}"
+			);
+			assert_eq!(drained_drops(&mut reader), [], "{err}: they may still exist");
+			assert!(reader.poll_recv_group(&waiter).is_ready());
+			assert!(
+				dynamic.poll_requested_fill(&waiter).is_pending(),
+				"{err}: not asked again"
+			);
+
+			// A reader owed none of them still ends cleanly, and one asking anew is answered anew.
+			let mut above = producer.subscribe(replay().with_range(2..));
+			assert_eq!(drain_groups(&mut above), [3, 2]);
+			assert!(matches!(above.poll_recv_group(&waiter), Poll::Ready(Ok(None))), "{err}");
+		}
+	}
+}
+
+/// A reader in key order is handed what the track holds past the history a fill failed to bring
+/// back, then fails too.
+#[test]
+#[cfg(feature = "async")]
+fn a_finished_track_fails_an_ordered_reader_its_recovery_failed() {
+	for err in failed_recoveries() {
+		let (mut producer, dynamic, reader) = started_late();
+		drop(reader);
+		producer.finish_at(Position::group(4)).unwrap();
+		let mut reader = producer.subscribe(replay().with_range(0..)).ordered();
+		assert_eq!(items(&mut reader), ["pending"]);
+		let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&kio::Waiter::noop()) else {
+			panic!("below the start is a miss");
+		};
+		fill.refuse_groups(0..2, err.clone());
+		assert_eq!(items(&mut reader), ["group 2", "group 3", &format!("error ({err})")]);
+	}
+}
+
+/// A group a finished copy's fill was still writing as its session died is owed the reader yet to
+/// take it, though no fill holds it any more.
+#[test]
+#[cfg(feature = "async")]
+fn a_finished_track_fails_a_reader_its_recovery_was_cut() {
+	for polled in [false, true] {
+		let (mut producer, dynamic, mut reader, fill) = owed_history();
+		let waiter = kio::Waiter::noop();
+		producer.finish_at(Position::group(4)).unwrap();
+		write_filled(fill.accept(0, None), 0);
+		assert_eq!(drain_groups(&mut reader), [0]);
+		let cut = fill.accept(1, None).unwrap().expect("a fresh group");
+		if polled {
+			assert!(reader.poll_drop(&waiter).is_pending());
+		}
+		cut.handle().abort(Error::IdleTimeout).unwrap();
+		producer.abort(Error::IdleTimeout).unwrap();
+		drop(fill);
+		drop(dynamic);
+		assert_eq!(drained_drops(&mut reader), [], "polled {polled}");
+		let end = reader
+			.poll_recv_group(&waiter)
+			.map(|res| res.map(|group| group.map(|group| group.start)));
+		assert!(
+			matches!(end, Poll::Ready(Err(Error::IdleTimeout))),
+			"polled {polled}: {end:?}"
+		);
+	}
+}
+
+/// A reader whose ranges leave the history a fill failed to bring back is owed none of it.
+#[test]
+#[cfg(feature = "async")]
+fn a_reader_that_left_the_history_its_recovery_failed_ends_cleanly() {
+	let (mut producer, dynamic, mut reader, fill) = owed_history();
+	let waiter = kio::Waiter::noop();
+	producer.finish_at(Position::group(4)).unwrap();
+	fill.refuse_groups(0..2, Error::Stream(StreamError::Cancel));
+	assert!(matches!(reader.poll_recv_group(&waiter), Poll::Ready(Err(_))));
+	reader.update(replay().with_range(2..)).unwrap();
+	assert!(matches!(reader.poll_recv_group(&waiter), Poll::Ready(Ok(None))));
+
+	// Naming it again asks for it afresh.
+	reader.update(replay().with_range(0..)).unwrap();
+	assert!(reader.poll_recv_group(&waiter).is_pending());
+	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
+		panic!("the reader owes it again");
+	};
+	for key in 0..2 {
+		write_filled(fill.accept(key, None), key);
+		assert_eq!(drain_groups(&mut reader), [key]);
+	}
+	assert!(matches!(reader.poll_recv_group(&waiter), Poll::Ready(Ok(None))));
+}
+
+/// A source answering that a finished track's history is gone leaves a gap, as does a handler
+/// dropping its fill: the read ends cleanly past it.
+#[test]
+#[cfg(feature = "async")]
+fn a_finished_tracks_lost_history_is_a_gap() {
+	for answer in ["not found", "not supported", "drop groups", "drop fill"] {
+		let (mut producer, _dynamic, mut reader, fill) = owed_history();
+		producer.finish_at(Position::group(4)).unwrap();
+		match answer {
+			"not found" => fill.refuse_groups(0..2, Error::Stream(StreamError::NotFound)),
+			"not supported" => fill.refuse_groups(0..2, Error::Stream(StreamError::NotSupported)),
+			"drop groups" => fill.drop_groups(0..2),
+			_ => drop(fill),
+		}
+		assert_eq!(drained_drops(&mut reader), [(0, 2)], "{answer}");
+		let end = reader.poll_recv_group(&kio::Waiter::noop());
+		assert!(matches!(end, Poll::Ready(Ok(None))), "{answer}");
+	}
+}
+
+/// Of two groups refused while the feed might still deliver them, only the one whose recovery
+/// failed fails the read as the track finishes: the other is a gap, named to the reader.
+#[test]
+#[cfg(feature = "async")]
+fn a_finished_track_tells_a_lost_group_from_a_failed_one() {
+	let (mut producer, _dynamic, mut reader, fill) = owed_history();
+	let waiter = kio::Waiter::noop();
+	fill.refuse_groups(0..1, Error::Stream(StreamError::NotFound));
+	fill.refuse_groups(1..2, Error::Stream(StreamError::Internal));
+	assert!(reader.poll_recv_group(&waiter).is_pending());
+	producer.finish_at(Position::group(4)).unwrap();
+	assert_eq!(drained_drops(&mut reader), [(0, 1)]);
+	assert!(matches!(
+		reader.poll_recv_group(&waiter),
+		Poll::Ready(Err(Error::Stream(StreamError::Internal)))
+	));
+}
+
+/// A live track passes over history a fill failed to bring back, once its feed gives up on it
+/// too, and finishing later does not bring the failure back.
+#[test]
+#[cfg(feature = "async")]
+fn a_live_tracks_failed_recovery_is_a_gap() {
+	for err in failed_recoveries() {
+		let (mut producer, _dynamic, mut reader, fill) = owed_history();
+		fill.refuse_groups(0..2, err.clone());
+		assert!(reader.poll_recv_group(&kio::Waiter::noop()).is_pending());
+		elapse(&producer, Duration::from_secs(31));
+		assert_eq!(drained_drops(&mut reader), [(0, 2)], "{err}");
+		producer.finish_at(Position::group(4)).unwrap();
+		let end = reader.poll_recv_group(&kio::Waiter::noop());
+		assert!(matches!(end, Poll::Ready(Ok(None))), "{err}");
+	}
+}
+
+/// Keys no fill was asked for are no history a finished copy owes once its session dies: a
+/// publisher may number its groups sparsely.
+#[test]
+#[cfg(feature = "async")]
+fn an_aborted_finished_copys_sparse_keys_end_cleanly() {
+	for ordered in [false, true] {
+		let mut producer = received_producer(Info::timed());
+		for key in [0, 2, 4] {
+			put(&producer, key, Some(key));
+		}
+		producer.finish_at(Position::group(5)).unwrap();
+		elapse(&producer, Duration::from_secs(31));
+		assert!(producer.state.read().is_complete(), "the tail gave up on keys 1 and 3");
+		producer.clone().abort(Error::IdleTimeout).unwrap();
+		let mut reader = producer
+			.consume()
+			.subscribe(replay().with_range(0..))
+			.now_or_never()
+			.unwrap()
+			.unwrap();
+		if ordered {
+			let items = items(&mut reader.ordered());
+			assert!(items.iter().all(|item| !item.starts_with("error")), "{items:?}");
+			assert_eq!(
+				items.iter().filter(|item| item.starts_with("group")).count(),
+				3,
+				"{items:?}"
+			);
+			continue;
+		}
+		assert_eq!(drain_groups(&mut reader), [4, 2, 0]);
+		assert!(matches!(
+			reader.poll_recv_group(&kio::Waiter::noop()),
+			Poll::Ready(Ok(None))
+		));
+	}
+}
+
 /// A refused miss is named dropped as soon as the feed ends, since nothing more arrives,
 /// and the read ends with it.
 #[test]

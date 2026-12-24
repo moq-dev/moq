@@ -72,9 +72,9 @@ Decided 2026-12-23 (maintainer, `/quest-import` of
    any open key remains unsettled by delivered groups or skips.
 3. **Check coordination with adjacent `resume/reader.rs` work**: note open
    draft [moq-dev/moq#13184](https://github.com/moq-dev/moq/pull/13184) and
-   unclaimed
-   [finished-track-recovery-error](/quest/0.22.0/finished-track-recovery-error.md)
-   on `main`, both touching `Reader::poll_end`.
+   [moq-dev/moq#13487](https://github.com/moq-dev/moq/pull/13487) (a finished
+   track's failed recovery ends its reader with an error), both touching
+   `Reader::poll_end`.
 
 ### Verification
 
@@ -102,5 +102,5 @@ Public API: none. Wire: none.
 - [moq-dev/moq#9686](https://github.com/moq-dev/moq/pull/9686) - culprit PR that made proven lite-07 copies wait with `Duration::MAX`
 - [moq-dev/moq#13345](https://github.com/moq-dev/moq/pull/13345) - merged fix taking back reopened ranges from replaced copies (re-measure after this)
 - [moq-dev/moq#13184](https://github.com/moq-dev/moq/pull/13184) - open draft PR touching `rs/moq-net/src/model/resume/reader.rs` for ordered-reader session loss
-- [Return an error when owed history on a finished track cannot be recovered](/quest/0.22.0/finished-track-recovery-error.md) - unclaimed quest on `main` touching `Reader::poll_end`
+- [moq-dev/moq#13487](https://github.com/moq-dev/moq/pull/13487) - ends a finished track's reader with an error when owed history cannot be recovered, touching `Reader::poll_end`
 - [Ship shared-.wasm crate family and retire the JS protocol port](/quest/0.23/rust2-wasm/retire-js-protocol-port.md) - why hand-written `js/net` is skipped

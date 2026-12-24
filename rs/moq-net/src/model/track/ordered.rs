@@ -260,7 +260,8 @@ impl Ordered {
 	///
 	/// Returns `Ok(Some(item))` when a group or gap is available, `Ok(None)` when the track is
 	/// finished (including a session reset after its declared end settled) or the ranges are
-	/// read, or the error when the track ended short of its end.
+	/// read, or the error when the track ended short of its end or history this reader was owed
+	/// could not be recovered.
 	/// Every gap below the declared end is returned before the end, even a clean one.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next_item(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Item>>> {

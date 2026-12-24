@@ -2902,6 +2902,9 @@ impl Cursor {
 			self.record.delivered.pass_below(key);
 		}
 		self.record.delivered.insert(key);
+		if let Some(misses) = &mut self.misses {
+			misses.handed_out(key);
+		}
 		let mut delivered = std::mem::take(&mut self.record.delivered);
 		let terms = FoldTerms {
 			budget: self.filter.window.budget(),
@@ -3444,7 +3447,16 @@ impl Cursor {
 	/// A settled track end still stands for readers that needed no failed backfill, as does a
 	/// cut-off one for a read it leaves whole (see [`TrackState::read_end`]).
 	pub(super) fn end_read(&self) -> Result<Walked> {
-		if let Some(err) = self.misses.as_ref().and_then(|misses| misses.failure.as_ref()) {
+		// Only what the ranges name now: a reader that moved off a failed backfill is not owed it.
+		let end = self.end_key.unwrap_or(u64::MAX);
+		let runs = (self.filter.window.runs(0))
+			.map(|run| (*run.start()).max(self.min_key)..run.end().saturating_add(1).min(end))
+			.filter(|run| !run.is_empty());
+		if let Some(err) = self
+			.misses
+			.as_ref()
+			.and_then(|misses| misses.unrecovered().within(runs))
+		{
 			return Err(err.clone());
 		}
 		let cap = match (self.end_key, self.filter.window.end()) {

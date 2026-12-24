@@ -7271,9 +7271,10 @@ enum ServePhase {
 	/// Handing out groups as they arrive.
 	Serving,
 	/// The groups ran out, so the group machines in flight drain, then FIN. Holds the track's
-	/// exclusive end when the track finishing is what ran them out. Entered only once no
+	/// exclusive end when the track finishing is what ran them out, or the error that ends the
+	/// subscription when it finished owing history it could not recover. Entered only once no
 	/// group waits to open and no fill tail is owed.
-	Draining(Option<track::Position>),
+	Draining(Result<Option<track::Position>, Error>),
 	/// Reading the track failed, which ends the subscription.
 	Failed(Error),
 }
@@ -7587,7 +7588,7 @@ impl TrackServe {
 		if self.datagram_track.is_some() {
 			return None;
 		}
-		let ServePhase::Draining(Some(end)) = self.phase else {
+		let ServePhase::Draining(Ok(Some(end))) = self.phase else {
 			return None;
 		};
 		if self.terminal.sent.load(Ordering::Relaxed) {
@@ -7690,7 +7691,10 @@ impl TrackServe {
 		}
 		match &self.phase {
 			ServePhase::Serving => {}
-			ServePhase::Draining(_) => return self.children.poll(waiter).map(Ok),
+			ServePhase::Draining(end) => {
+				ready!(self.children.poll(waiter));
+				return Poll::Ready(end.clone().map(|_| ()));
+			}
 			ServePhase::Failed(err) => return Poll::Ready(Err(err.clone())),
 		}
 
@@ -7772,8 +7776,16 @@ impl TrackServe {
 						Poll::Ready(Ok(end)) => Some(end),
 						_ => None,
 					};
-					self.phase = ServePhase::Draining(end);
+					self.phase = ServePhase::Draining(Ok(end));
 					return self.children.poll(waiter).map(Ok);
+				}
+				Poll::Ready(Err(err)) if self.track.lost_history(&err) => {
+					if self.tail.is_some() {
+						return Poll::Pending;
+					}
+					self.phase = ServePhase::Draining(Err(err.clone()));
+					ready!(self.children.poll(waiter));
+					return Poll::Ready(Err(err));
 				}
 				Poll::Ready(Err(err)) => {
 					self.phase = ServePhase::Failed(err.clone());

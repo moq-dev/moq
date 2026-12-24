@@ -6124,7 +6124,17 @@ impl TrackRun {
 			}
 		}
 		if let Poll::Ready(res) = polled {
-			match res? {
+			let recv = match res {
+				Ok(recv) => recv,
+				// A finished track owed history it could not recover: the groups in flight are whole,
+				// so they drain as they do at a clean end, and the same error is read again after.
+				Err(err) if self.track.lost_history(&err) && (!self.children.is_empty() || self.opening.is_some()) => {
+					self.waited_on_children = !self.children.is_empty();
+					return Poll::Pending;
+				}
+				Err(err) => return Poll::Ready(Err(err)),
+			};
+			match recv {
 				Recv::Group(group) => {
 					// Never a second stream for a key this subscription already accounted
 					// for (served or dropped, stale or not): a group re-created after its DROP,

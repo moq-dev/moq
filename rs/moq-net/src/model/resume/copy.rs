@@ -299,12 +299,40 @@ impl Copy {
 	}
 
 	/// Read this copy again: one that ran out under the reader's old ranges, budget, or
-	/// bounds may hold a group the new ones admit, and runs out again at once otherwise. A
-	/// copy that failed stays failed.
+	/// bounds may hold a group the new ones admit, and runs out again at once otherwise. So does
+	/// one that failed though its track finished, only owing groups the new ones may leave out.
+	/// Any other copy that failed stays failed.
 	pub(super) fn reopen(&mut self) {
-		if matches!(self.done, Some(Ok(_))) {
+		let reads = match &self.done {
+			Some(Ok(_)) => true,
+			Some(Err(_)) => matches!(self.sub, Sub::Ready(_)) && self.finished(),
+			None => false,
+		};
+		if reads {
 			self.done = None;
 		}
+	}
+
+	/// Whether the copy's track finished, its declared end settled.
+	fn finished(&self) -> bool {
+		matches!(self.track.poll_complete(&kio::Waiter::noop()), Poll::Ready(Ok(_)))
+	}
+
+	/// The groups this copy failed to bring back, though its track finished: all it was asked
+	/// for, when a backfill failed before it was answered.
+	pub(super) fn lost(&self) -> track::Failed {
+		let mut lost = track::Failed::default();
+		if !self.finished() {
+			return lost;
+		}
+		match (&self.sub, &self.done, self.floor, self.end()) {
+			(Sub::Ready(sub), ..) => lost = sub.unrecovered(),
+			(Sub::Pending(_), Some(Err(err)), Some(floor), Some(end)) if err.retryable() => {
+				lost.insert(floor..end, err);
+			}
+			_ => {}
+		}
+		lost
 	}
 
 	/// The range keyed `key` as this copy is asked for it: the reader's own, from no earlier

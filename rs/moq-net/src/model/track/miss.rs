@@ -72,8 +72,9 @@ pub(super) struct Bound {
 /// The misses of one cursor, judged as what it reads or the feed moves.
 #[derive(Default)]
 pub(super) struct Misses {
-	/// A failed route left a hole unanswered. Drain held groups, then fail this reader.
-	pub(super) failure: Option<Error>,
+	/// What this reader is owed that nothing brings back any more: it drains the groups it holds,
+	/// then fails while its ranges still name any of these (see [`Self::unrecovered`]).
+	unrecovered: Failed,
 	/// What the last probe judged against. A probe that sees the same skips judging.
 	at: Option<JudgedAt>,
 	ledger_revision: u64,
@@ -90,6 +91,9 @@ pub(super) struct Misses {
 	/// Asked under the feed's start and refused, never asked again: given up once the feed
 	/// gives up on them, unless they arrive first.
 	refused: RangeSet<u64>,
+	/// Runs of `refused` whose fill failed to serve them, rather than answered that its source
+	/// has none. Read only where `refused` holds the run, which may leave it first.
+	failed: Failed,
 	/// The fills this reader waits on, under the ids `holders` names them by.
 	joins: BTreeMap<u64, Join>,
 	/// The join holding each key: a reader's joins hold disjoint groups, so a change
@@ -362,6 +366,66 @@ impl Stale {
 		}
 		run.start..low
 	}
+}
+
+/// Groups fills failed to bring back, with the error the last one failed with: a read ends with
+/// one error, however many groups it lacks.
+#[derive(Clone, Default)]
+pub(in super::super) struct Failed {
+	groups: RangeSet<u64>,
+	err: Option<Error>,
+}
+
+impl Failed {
+	pub fn insert(&mut self, groups: ops::Range<u64>, err: &Error) {
+		self.groups.insert(groups);
+		self.err = Some(err.clone());
+	}
+
+	pub fn remove(&mut self, groups: ops::Range<u64>) {
+		if !self.groups.is_empty() {
+			self.groups.remove(groups);
+		}
+	}
+
+	pub fn is_empty(&self) -> bool {
+		self.groups.is_empty()
+	}
+
+	/// Keep only the parts of each run that `keep` returns of it.
+	pub fn retain<I: Iterator<Item = ops::Range<u64>>>(&mut self, keep: impl Fn(ops::Range<u64>) -> I) {
+		self.groups = std::mem::take(&mut self.groups).into_iter().flat_map(keep).collect();
+	}
+
+	pub fn extend(&mut self, other: Self) {
+		self.groups.extend(other.groups);
+		self.err = other.err.or(self.err.take());
+	}
+
+	/// `groups` cut where they failed, each piece with its error if it did.
+	fn split(&self, groups: &ops::Range<u64>) -> Vec<(ops::Range<u64>, Option<Error>)> {
+		let failed = (self.groups.overlapping(groups))
+			.map(|run| (run.start.max(groups.start)..run.end.min(groups.end), self.err.clone()));
+		failed.chain(self.groups.gaps(groups).map(|run| (run, None))).collect()
+	}
+
+	/// The error `runs` failed with, if any group in them did.
+	pub fn within(&self, mut runs: impl Iterator<Item = ops::Range<u64>>) -> Option<&Error> {
+		let err = self.err.as_ref().filter(|_| !self.groups.is_empty())?;
+		runs.any(|run| self.groups.overlaps(&run)).then_some(err)
+	}
+}
+
+/// What a reader knows of the groups no fill brings it, which decides whether missing them is a
+/// gap or a failure (see [`Misses::settle_refusal`]).
+#[derive(Clone, Copy)]
+enum Owed<'a> {
+	/// Nothing says they were produced: a publisher may number its groups sparsely.
+	Unknown,
+	/// They were: a fill answered them, or the feed delivered them, and they are gone since.
+	Produced,
+	/// The fill asked for them failed with this error, which says nothing of the source.
+	Failed(&'a Error),
 }
 
 /// Groups a fill answered that were gone before the reader took them, and why.
@@ -757,7 +821,8 @@ impl Misses {
 			}
 			self.unwant(run.clone());
 		}
-		self.refused.remove(run);
+		self.refused.remove(run.clone());
+		self.unrecovered.remove(run);
 		self.filled.extend(keys.clone());
 		self.added = Some(match self.added.take() {
 			Some(added) => (*added.start()).min(*keys.start())..=(*added.end()).max(*keys.end()),
@@ -1064,7 +1129,7 @@ impl Misses {
 							}
 						}
 						for run in evicted.gaps(&groups) {
-							retry.extend(self.settle(&state, run, given_up));
+							retry.extend(self.settle(&state, run, Owed::Unknown, given_up));
 						}
 						for (&key, slot) in state.data.lookup.range(groups) {
 							if slot.serves_end() {
@@ -1086,9 +1151,14 @@ impl Misses {
 					}
 					// A drop the track recorded is named by the drop cursor already. The source
 					// answered, so a group lost to the cache since is its verdict too.
-					Err(_) => {
-						for run in self.settle(&state, groups, given_up).iter() {
-							self.settle_refusal(&state, run.clone(), given_up);
+					Err((err, hole)) => {
+						// One naming no hole failed for now, unless its error repeats on every ask.
+						let owed = match hole.is_none() && err.retryable() {
+							true => Owed::Failed(&err),
+							false => Owed::Unknown,
+						};
+						for run in self.settle(&state, groups, owed, given_up).iter() {
+							self.settle_refusal(&state, run.clone(), owed, given_up);
 						}
 					}
 				}
@@ -1155,7 +1225,7 @@ impl Misses {
 		}
 		for run in unholdable.iter() {
 			lost.remove(run.clone());
-			self.give_up(run.clone(), given_up);
+			self.settle_refusal(state, run.clone(), Owed::Produced, given_up);
 		}
 		lost
 	}
@@ -1198,6 +1268,8 @@ impl Misses {
 			expiry.fresh.wanted.insert(run.clone());
 			expiry.track.reset();
 		}
+		// Its next answer decides afresh.
+		self.unrecovered.remove(run.clone());
 		self.wanted.insert(run);
 	}
 
@@ -1517,6 +1589,7 @@ impl Misses {
 			};
 			self.judged = clip(&self.judged);
 			self.refused = clip(&self.refused);
+			self.failed.groups = clip(&self.failed.groups);
 			self.given_up = clip(&self.given_up);
 			self.skipped = clip(&self.skipped);
 			if !self.stale.is_empty() {
@@ -1556,6 +1629,7 @@ impl Misses {
 				for set in [
 					&mut self.judged,
 					&mut self.refused,
+					&mut self.failed.groups,
 					&mut self.given_up,
 					&mut self.skipped,
 				] {
@@ -1577,6 +1651,7 @@ impl Misses {
 					for set in [
 						&mut self.judged,
 						&mut self.refused,
+						&mut self.failed.groups,
 						&mut self.given_up,
 						&mut self.skipped,
 					] {
@@ -1790,7 +1865,10 @@ impl Misses {
 							let gone = refused.start.max(run.start)..refused.end.min(run.end);
 							self.refused.remove(gone.clone());
 							asks.remove(gone.clone());
-							self.settle_refusal(state, gone, given_up);
+							for (run, err) in self.failed.split(&gone) {
+								let owed = err.as_ref().map_or(Owed::Unknown, Owed::Failed);
+								self.settle_refusal(state, run, owed, given_up);
+							}
 						}
 					}
 					for (run, folds) in awaited {
@@ -2016,6 +2094,7 @@ impl Misses {
 			for set in [
 				&mut self.judged,
 				&mut self.refused,
+				&mut self.failed.groups,
 				&mut self.given_up,
 				&mut self.skipped,
 			] {
@@ -2447,10 +2526,10 @@ impl Misses {
 		let allowance = self.allowance();
 		while self.asked.len() < allowance {
 			// A lapsed run at the front comes before every unasked one, which lies past it.
-			let run = match self.front_lapsed() {
+			let (run, owed) = match self.front_lapsed() {
 				Some(run) => {
 					self.lapsed.remove(run.clone());
-					run
+					(run, Owed::Produced)
 				}
 				None => {
 					let run = match asking.order {
@@ -2460,7 +2539,7 @@ impl Misses {
 					let Some(run) = run else { break };
 					let run = run.clone();
 					self.unasked.remove(run.clone());
-					run
+					(run, Owed::Unknown)
 				}
 			};
 			self.asked.insert(run.clone());
@@ -2475,9 +2554,9 @@ impl Misses {
 				self.unwant(groups.clone());
 				// No fill can bring back a group lost to the cache either.
 				let state = state.read();
-				let lost = self.settle(&state, groups, given_up);
+				let lost = self.settle(&state, groups, owed, given_up);
 				for run in lost.iter() {
-					self.settle_refusal(&state, run.clone(), given_up);
+					self.settle_refusal(&state, run.clone(), Owed::Produced, given_up);
 				}
 			}
 			self.hold(joins);
@@ -2711,18 +2790,36 @@ impl Misses {
 		left
 	}
 
-	/// A refusal becomes a drop only if the feed can vouch for the missing groups.
-	fn settle_refusal(&mut self, state: &TrackState, groups: ops::Range<u64>, given_up: &mut GivenUp) {
-		if let Some(err) = state.outcome.aborted().filter(|err| err.retryable())
-			&& state.data.upstream.anchors.received()
-			// A settled feed may have sparse keys. Only a fill already joined when
-			// the route failed can still owe a reader history below that end.
-			&& (state.outcome.cut_off().is_some() || self.holders.overlaps(&groups))
-		{
-			self.failure = Some(err.clone());
-		} else {
-			self.give_up(groups, given_up);
+	/// Settle `groups`, which neither the feed nor a fill brings this reader any more: given up as
+	/// a gap, unless the reader is `owed` them and only their recovery failed. That is so once the
+	/// copy was aborted for a reason another could get past, or once the track finished and the
+	/// fill asked for them failed. A live track's reader passes over a failed fill's groups instead.
+	fn settle_refusal(&mut self, state: &TrackState, groups: ops::Range<u64>, owed: Owed, given_up: &mut GivenUp) {
+		let aborted = (state.outcome.aborted())
+			.filter(|err| err.retryable() && state.data.upstream.anchors.received())
+			// A settled feed may have sparse keys: below its end, only groups known of or asked of a
+			// fill as the route failed are owed.
+			.filter(|_| {
+				!matches!(owed, Owed::Unknown) || state.outcome.cut_off().is_some() || self.holders.overlaps(&groups)
+			});
+		let failed = match owed {
+			Owed::Failed(err) if state.is_complete() => Some(err),
+			_ => None,
+		};
+		match aborted.or(failed) {
+			Some(err) => self.unrecovered.insert(groups, err),
+			None => self.give_up(groups, given_up),
 		}
+	}
+
+	/// The groups this reader is owed that nothing brings back, and why.
+	pub(super) fn unrecovered(&self) -> &Failed {
+		&self.unrecovered
+	}
+
+	/// Take in that the reader was handed `key`, which it is owed no more.
+	pub(super) fn handed_out(&mut self, key: u64) {
+		self.unrecovered.remove(key..key.saturating_add(1));
 	}
 
 	/// Take in a fill's refusal of `groups`: final where the feed gave up on them too,
@@ -2730,7 +2827,13 @@ impl Misses {
 	/// Returns what the feed delivered and the pool evicted before this reader took it, for
 	/// the caller to ask again.
 	#[must_use = "a group lost to the cache is asked again"]
-	fn settle(&mut self, state: &TrackState, groups: ops::Range<u64>, given_up: &mut GivenUp) -> RangeSet<u64> {
+	fn settle(
+		&mut self,
+		state: &TrackState,
+		groups: ops::Range<u64>,
+		owed: Owed,
+		given_up: &mut GivenUp,
+	) -> RangeSet<u64> {
 		let now = state.cache.pool().now_wall();
 		let mut lost = RangeSet::new();
 		// What arrived meanwhile is the feed's to serve.
@@ -2740,7 +2843,7 @@ impl Misses {
 			let unfed = state.unfed(hole, now, self.fetch);
 			for run in unfed.never.iter() {
 				left.remove(run.clone());
-				self.settle_refusal(state, run.clone(), given_up);
+				self.settle_refusal(state, run.clone(), owed, given_up);
 			}
 			for run in unfed.lost.iter() {
 				left.remove(run.clone());
@@ -2748,6 +2851,10 @@ impl Misses {
 			}
 			for run in left.iter() {
 				self.refused.insert(run.clone());
+				match owed {
+					Owed::Failed(err) => self.failed.insert(run.clone(), err),
+					Owed::Unknown | Owed::Produced => self.failed.remove(run.clone()),
+				}
 				self.deferred.insert(
 					run.clone(),
 					state

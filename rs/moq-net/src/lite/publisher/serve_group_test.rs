@@ -8707,3 +8707,46 @@ async fn unnamed_gaps_past_the_limit_end_the_subscription() {
 		assert!(n >= limit, "credit={credit}: ended after {n} groups");
 	}
 }
+
+/// A finished track that could not recover the history a subscription is owed fails it, but only
+/// once the group still being sent has gone out whole.
+#[kio::test]
+async fn lite07_lost_history_ends_a_subscription_once_its_groups_drain() {
+	let mut track = track_producer("test");
+	track.received();
+	let requests = track.requests();
+	track.start_resolved(2).unwrap();
+	write_group(&mut track, 2, 2);
+	let gate = kio::Producer::new(false);
+	let session = SinkSession::gated_uni(gate.consume());
+	let sent = session.log.clone();
+	let range = track::Range::groups(0..);
+	let subscriber = track.subscribe(track::Subscription::default().with_ranges([range]));
+	let (mut run, mut writer, _) = lite07_run(session, subscriber);
+	asked(&mut run, &[range]);
+	settle_run(&mut run, &mut writer).await;
+	let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&kio::Waiter::noop()) else {
+		panic!("the history is asked for");
+	};
+	track.finish_at(track::Position::group(3)).unwrap();
+	fill.refuse_groups(0..2, Error::Stream(crate::StreamError::Internal));
+
+	let end = {
+		let mut serving = std::pin::pin!(kio::wait(|waiter| run.poll(&mut writer, waiter)));
+		for _ in 0..10 {
+			assert!(
+				futures::poll!(serving.as_mut()).is_pending(),
+				"the group in flight was cut"
+			);
+			kio::clock::sim::yield_now().await;
+		}
+		*gate.write().ok().expect("credit is live") = true;
+		serving.await
+	};
+	assert!(
+		matches!(end, Err(Error::Stream(crate::StreamError::Internal))),
+		"{end:?}"
+	);
+	assert_eq!(group_headers(&sent, Version::Lite07), [2]);
+	assert_eq!(sent.resets(), Vec::<u32>::new());
+}

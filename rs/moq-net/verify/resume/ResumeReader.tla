@@ -374,7 +374,9 @@ PollEnd(r, drained, waits) ==
     IN
     IF \E c \in s : c.done = "ok" THEN ok
     ELSE IF front.end = "err" THEN "err"
-    ELSE IF front.end = "ok" /\ (s = {} \/ \E c \in s : c.done # "no") THEN ok
+    ELSE IF front.end = "ok" /\ s = {} THEN ok
+    \* A finished track's copy that fails owing the reader history fails the read.
+    ELSE IF front.end = "ok" /\ \E c \in s : c.done = "err" THEN "err"
     ELSE "no"
 
 \* A poll retries once under the lock. A second retry wakes the reader and

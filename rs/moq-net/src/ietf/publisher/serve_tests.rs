@@ -9947,3 +9947,56 @@ async fn a_request_token_cannot_exceed_the_peers_grant() {
 		"the token must not reach the application"
 	);
 }
+
+/// A finished track that could not recover the history a subscription is owed fails it, but only
+/// once the group still being sent has gone out whole.
+#[kio::test]
+async fn lost_history_ends_a_subscription_once_its_groups_drain() {
+	let mut track = track::Producer::new(Default::default(), "video", track::Info::timed());
+	track.received();
+	let requests = track.requests();
+	track.start_resolved(2).unwrap();
+	let mut group = track.create_empty(group::Info { start: 2 }).unwrap();
+	group
+		.write_frame(Frame::new(group.key_time(), b"whole".as_slice()))
+		.unwrap();
+	group.finish().unwrap();
+	let gate = kio::Producer::new(false);
+	let session = SinkSession::gated_uni(gate.consume());
+	let log = session.log.clone();
+	let range = track::Range::groups(0..);
+	let mut serve = TrackServe::new(
+		crate::driver::Transport::new(session),
+		track.subscribe(track::Subscription::default().with_ranges([range])),
+		RequestId(2),
+		Version::Draft22,
+		ServeRange {
+			start: Some(Location { group: 0, object: 0 }),
+			end: None,
+		},
+	);
+	let waiter = kio::Waiter::noop();
+	assert!(serve.poll(&waiter).is_pending());
+	let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
+		panic!("the history is asked for");
+	};
+	track.finish_at(track::Position::group(3)).unwrap();
+	fill.refuse_groups(0..2, Error::Stream(crate::StreamError::Internal));
+
+	let mut serving = std::pin::pin!(kio::wait(|waiter| serve.poll(waiter)));
+	for _ in 0..10 {
+		assert!(
+			futures::poll!(serving.as_mut()).is_pending(),
+			"the group in flight was cut"
+		);
+		kio::clock::sim::yield_now().await;
+	}
+	*gate.write().ok().expect("credit is live") = true;
+	let end = serving.await;
+	assert!(
+		matches!(end, Err(Error::Stream(crate::StreamError::Internal))),
+		"{end:?}"
+	);
+	assert_eq!(occurrences(&log, b"whole"), 1);
+	assert_eq!(log.resets(), Vec::<u32>::new());
+}

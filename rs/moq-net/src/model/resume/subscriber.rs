@@ -778,6 +778,12 @@ impl Subscriber {
 		.collect()
 	}
 
+	/// The groups this reader is owed that no copy brings back; see
+	/// [`track::Subscriber::unrecovered`].
+	pub(in super::super) fn unrecovered(&self) -> track::Failed {
+		self.reader().unrecovered()
+	}
+
 	/// Take the serving copy's queued runs below `below`; see [`Reader::take_drops_below`].
 	pub(in super::super) fn take_drops_below(
 		&mut self,

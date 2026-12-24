@@ -370,7 +370,7 @@ async fn standalone_end_of_track_uses_the_timestamp_object_id() {
 				}),
 			},
 		);
-		serve.phase = ServePhase::Draining(Some(track::Position { group: 1000, frame: 2 }));
+		serve.phase = ServePhase::Draining(Ok(Some(track::Position { group: 1000, frame: 2 })));
 		assert_eq!(serve.end(), expect_end, "cap={cap:?}");
 	}
 }
@@ -693,7 +693,7 @@ async fn timed_end_of_track_regressions() {
 		Version::Draft23,
 		ServeRange::default(),
 	);
-	empty_serve.phase = ServePhase::Draining(Some(track::Position { group: 3000, frame: 3 }));
+	empty_serve.phase = ServePhase::Draining(Ok(Some(track::Position { group: 3000, frame: 3 })));
 	assert_eq!(empty_serve.end(), Some(track::Position { group: 3001, frame: 0 }));
 
 	// 6. Ordinary finish() checks range.end.object on final group G before emitting END_OF_TRACK.
@@ -726,7 +726,7 @@ async fn timed_end_of_track_regressions() {
 				}),
 			},
 		);
-		cap_serve.phase = ServePhase::Draining(Some(finish_pos));
+		cap_serve.phase = ServePhase::Draining(Ok(Some(finish_pos)));
 		assert_eq!(cap_serve.end(), expect_end, "ordinary finish cap={cap:?}");
 	}
 }

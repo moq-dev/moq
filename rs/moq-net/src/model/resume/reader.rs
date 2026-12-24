@@ -22,6 +22,18 @@ pub(super) enum Resumed {
 	Ranges(BTreeSet<u64>),
 }
 
+/// What backfills of one route failed to get.
+pub(super) struct Refused {
+	/// The route's generation.
+	pub(super) generation: u64,
+	/// The groups the last one was asked for, which that route is not asked for again until the
+	/// route or the reader's preferences change: a backfill it refuses would only fail again, and
+	/// asking each poll would spin.
+	pub(super) asked: std::ops::Range<u64>,
+	/// The ones the reader is owed though the track finished, which end its read with an error.
+	pub(super) lost: track::Failed,
+}
+
 /// Each of `keys` with what `resolved` holds in its place, leaving out the unresolved.
 pub(super) fn keyed_resolution(
 	keys: impl IntoIterator<Item = u64>,
@@ -73,10 +85,8 @@ pub(super) struct Reader {
 	/// route changed, or the ranges did. Kept until the gaps are backfilled: see
 	/// [`Reader::backfill_gaps`].
 	pub(super) resumed: Option<Resumed>,
-	/// The groups a backfill of route `generation` failed to get, which that route is not
-	/// asked for again until the route or the reader's preferences change: a backfill it
-	/// refuses would only fail again, and asking each poll would spin.
-	pub(super) refused: Option<(u64, std::ops::Range<u64>)>,
+	/// What the serving route's backfills failed to get.
+	pub(super) refused: Option<Refused>,
 	/// The reader's ranges resolved; see [`Reader::window`].
 	pub(super) window: Window,
 	/// The local floor and exclusive cap; see [`track::Subscriber::with_range`].
@@ -1323,6 +1333,9 @@ impl Reader {
 
 	pub(super) fn hand_out(&mut self, index: usize, group: group::Consumer) -> group::Consumer {
 		let key = group.start;
+		if let Some(refused) = &mut self.refused {
+			refused.lost.remove(key..key.saturating_add(1));
+		}
 		self.newest = self.newest.max(Some(key));
 		self.first = Some(self.first.map_or(key, |first| first.min(key)));
 		// Another copy holding the group, now or once it lands there, is where a failure
@@ -1612,7 +1625,13 @@ impl Reader {
 						return Some(Poll::Ready(Err(Failure::Refused(err))));
 					}
 					Poll::Ready(Err(failure)) => {
-						self.copies[index].done = Some(Err(failure.into()));
+						let lost = self.copies[index].lost();
+						// Lacking only what the reader has from another copy, it owes nothing.
+						let owes = lost.is_empty() || !Self::unmet(lost, delivered, ordered).is_empty();
+						self.copies[index].done = Some(match owes {
+							true => Err(failure.into()),
+							false => Ok(arrivals),
+						});
 						break;
 					}
 				}
@@ -1628,7 +1647,18 @@ impl Reader {
 				&& Some(copy.generation) == self.generation
 				&& let (Some(floor), Some(end)) = (copy.floor, copy.end())
 			{
-				self.refused = Some((copy.generation, floor..end));
+				let generation = copy.generation;
+				let missing = Self::unmet(copy.lost(), delivered, ordered);
+				let mut lost = match &mut self.refused {
+					Some(refused) if refused.generation == generation => std::mem::take(&mut refused.lost),
+					_ => track::Failed::default(),
+				};
+				lost.extend(missing);
+				self.refused = Some(Refused {
+					generation,
+					asked: floor..end,
+					lost,
+				});
 			}
 			// A replaced copy that ran out short of a group the reader lacks has that group
 			// asked again: a fill let go while that copy still fed it would otherwise leave it
@@ -1701,8 +1731,52 @@ impl Reader {
 			// The serving copy drained, but a copy it replaced may still deliver a group below
 			// its end: the track ends once that copy has.
 			Some(Poll::Ready(Ok(None))) if drained && waits => Some(Poll::Pending),
+			Some(Poll::Ready(Ok(None))) => Some(Poll::Ready(self.end_clean())),
 			end => end.map(|end| end.map(|end| end.map_err(Failure::Ended))),
 		}
+	}
+
+	/// The parts of `lost` the reader was not handed by another copy. An `ordered` read's record
+	/// counts the groups it passed over too, but it asks no copy for one below its last.
+	fn unmet(mut lost: track::Failed, delivered: &Delivered, ordered: bool) -> track::Failed {
+		if !ordered {
+			lost.retain(|run| delivered.gaps(run));
+		}
+		lost
+	}
+
+	/// End the read, which nothing is left to deliver to: cleanly, unless the serving route's
+	/// backfill failed to bring back groups the reader still asks for, which its copy never owed.
+	fn end_clean<T>(&self) -> std::result::Result<Option<T>, Failure> {
+		let Some(refused) = (self.refused.as_ref()).filter(|refused| Some(refused.generation) == self.generation)
+		else {
+			return Ok(None);
+		};
+		let (start, cap) = self.groups;
+		let cap = cap.unwrap_or(u64::MAX);
+		let runs = (self.window.runs(start))
+			.map(|run| *run.start()..run.end().saturating_add(1).min(cap))
+			.filter(|run| !run.is_empty());
+		match refused.lost.within(runs) {
+			Some(err) => Err(Failure::Ended(err.clone())),
+			None => Ok(None),
+		}
+	}
+
+	/// The groups this reader is owed that no copy brings back; see
+	/// [`track::Subscriber::unrecovered`].
+	pub(super) fn unrecovered(&self) -> track::Failed {
+		let serving = |generation| Some(generation) == self.generation;
+		let mut lost = track::Failed::default();
+		for copy in self.copies.iter().filter(|copy| serving(copy.generation)) {
+			if let Sub::Ready(sub) = &copy.sub {
+				lost.extend(sub.unrecovered());
+			}
+		}
+		if let Some(refused) = self.refused.as_ref().filter(|refused| serving(refused.generation)) {
+			lost.extend(refused.lost.clone());
+		}
+		lost
 	}
 
 	/// Where the reader's window ends, once it is placed and bounded.
@@ -1845,9 +1919,11 @@ impl Reader {
 		let ended = end.is_some();
 		match end {
 			Some(Some(Err(err))) => return Some(Poll::Ready(Err(err))),
-			// Ended cleanly: once the serving copy (if any) drained.
+			// Ended cleanly: once the serving copy (if any) drained, which a copy that lost what it
+			// owed the reader never did. No other route is asked for the rest.
 			Some(Some(Ok(()))) => match serving.map(&done) {
-				None | Some(Some(_)) => return Some(Poll::Ready(Ok(None))),
+				None => return Some(Poll::Ready(Ok(None))),
+				Some(Some(end)) => return Some(Poll::Ready(end.map(|()| None))),
 				Some(None) => {}
 			},
 			// No front is left to replace the copy: the track ends as it does, or unroutable
@@ -2535,12 +2611,12 @@ impl Reader {
 		let newest = self.copies.last().expect("checked above");
 		let (generation, track, harvest) = (newest.generation, newest.track.clone(), newest.harvest.clone());
 		// What a backfill of this route already failed to get, it would fail to get again.
-		if let Some((refused, range)) = &self.refused
-			&& *refused == generation
-			&& range.start <= lowered.start
-			&& lowered.end <= range.end
-		{
-			return;
+		if let Some(refused) = self.refused.as_mut().filter(|refused| refused.generation == generation) {
+			if refused.asked.start <= lowered.start && lowered.end <= refused.asked.end {
+				return;
+			}
+			// Its next answer decides afresh.
+			refused.lost.remove(lowered.clone());
 		}
 		// A floor lowered again asks once.
 		let asks =

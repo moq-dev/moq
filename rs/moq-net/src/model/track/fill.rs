@@ -1569,8 +1569,9 @@ impl FillGroups {
 
 	/// Refuse `groups` with `err` without saying the source lost them, as when serving them
 	/// failed for now or this request asks what the source can't serve. The readers waiting
-	/// now stop waiting, and a later reader asks again. Only the groups a reader still reads
-	/// count, as with [`Self::drop_groups`].
+	/// now stop waiting, and a later reader asks again. On a finished track, one [`Error::retry`]
+	/// says to ask again fails them, since the groups may still exist. Only the groups a reader
+	/// still reads count, as with [`Self::drop_groups`].
 	pub fn refuse_groups(&self, groups: ops::Range<u64>, err: Error) {
 		let owed = self.inner.owed(groups);
 		self.inner.refuse(&owed, err);

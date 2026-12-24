@@ -2680,6 +2680,223 @@ fn a_reader_stays_on_the_copy_its_track_finished_on() {
 	assert!(matches!(end, Poll::Ready(Ok(None))), "the track ends cleanly");
 }
 
+/// A reader through a front of the history a finished copy evicted learns that recovering it
+/// failed, though the track ended cleanly: the copy's session died, or it refused the recovery and
+/// serves on. It stays on that copy rather than chase another route.
+#[test]
+#[cfg(feature = "async")]
+fn a_finished_tracks_failed_recovery_fails_its_reader() {
+	let session = || Error::Stream(StreamError::Session(SessionError::Cancel));
+	for (aborts, err) in [
+		(true, session()),
+		(false, Error::Stream(StreamError::Cancel)),
+		(false, Error::Stream(StreamError::Internal)),
+		(false, Error::Stream(StreamError::ControlTimeout)),
+		(false, Error::Stream(StreamError::Unroutable)),
+	] {
+		for owed in [true, false] {
+			let routes = Producer::new();
+			let logical = logical(&routes);
+			let mut a = received_copy();
+			let fills = a.requests();
+			a.start_resolved(2).unwrap();
+			routes.serve(a.consume());
+			write(&a, 2);
+			a.finish_at(Position::group(3)).unwrap();
+			routes.end(Ok(()));
+			let range = track::Range::groups(if owed { 0 } else { 2 }..);
+			let mut sub = logical
+				.consume()
+				.subscribe(Subscription::default().with_ranges([range]))
+				.now_or_never()
+				.unwrap()
+				.unwrap();
+			assert_eq!(drain(&mut sub, false), [2]);
+			let fill = match fills.poll_requested_fill(&kio::Waiter::noop()) {
+				Poll::Ready(Ok(Some(fill))) => Some(fill),
+				_ => None,
+			};
+			assert_eq!(fill.is_some(), owed, "{err}");
+			let b = copy();
+			write(&b, 0);
+			routes.serve(b.consume());
+			match (&fill, aborts) {
+				(_, true) => a.clone().abort(err.clone()).unwrap(),
+				(Some(fill), false) => fill.refuse_groups(0..2, err.clone()),
+				(None, false) => {}
+			}
+			drop(fill);
+			let end = sub
+				.poll_recv_group(&kio::Waiter::noop())
+				.map(|res| res.map(|group| group.map(|group| group.start)));
+			match owed {
+				true => assert!(
+					matches!(&end, Poll::Ready(Err(end)) if end.to_string() == err.to_string()),
+					"{err}: {end:?}"
+				),
+				false => assert!(matches!(end, Poll::Ready(Ok(None))), "{err}: {end:?}"),
+			}
+		}
+	}
+}
+
+/// A reader whose first route died asks the next one for the history it still lacks, on a copy of
+/// its own. That failing on a finished track fails the read too, bounded or not, unless the
+/// reader moves off the history or its source says that it is gone.
+#[test]
+#[cfg(feature = "async")]
+fn a_finished_tracks_failed_backfill_fails_its_reader() {
+	#[derive(Clone, Copy, Debug)]
+	enum Then {
+		Reads,
+		/// Its local floor passes the history.
+		Raises,
+		/// Its ranges leave the history.
+		Leaves,
+	}
+	let failed = || Error::Stream(StreamError::Internal);
+	let gone = || Error::Stream(StreamError::NotFound);
+	for end in [None, Some(4)] {
+		for (err, then) in [
+			(failed(), Then::Reads),
+			(failed(), Then::Raises),
+			(failed(), Then::Leaves),
+			(gone(), Then::Reads),
+		] {
+			let case = format!("{err}, {then:?}, end {end:?}");
+			let range = |start: u64| {
+				let range = track::Range::groups(start..);
+				Subscription::default().with_ranges([match end {
+					Some(end) => range.with_end(end),
+					None => range,
+				}])
+			};
+			let waiter = kio::Waiter::noop();
+			let routes = Producer::new();
+			let logical = logical(&routes);
+			let a = received_copy();
+			routes.serve(a.consume());
+			let mut sub = logical.consume().subscribe(range(0)).now_or_never().unwrap().unwrap();
+			write(&a, 2);
+			assert_eq!(drain(&mut sub, false), [2], "{case}");
+			let mut b = received_copy();
+			let fills = b.requests();
+			b.start_resolved(2).unwrap();
+			write(&b, 2);
+			write(&b, 3);
+			routes.serve(b.consume());
+			a.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
+				.unwrap();
+			assert_eq!(drain(&mut sub, false), [3], "{case}");
+			let Poll::Ready(Ok(Some(fill))) = fills.poll_requested_fill(&waiter) else {
+				panic!("{case}: the next route is asked for the history");
+			};
+			b.finish_at(Position::group(4)).unwrap();
+			routes.end(Ok(()));
+			assert!(sub.poll_recv_group(&waiter).is_pending(), "{case}: still asked");
+			let clean = matches!(err, Error::Stream(StreamError::NotFound));
+			fill.refuse_groups(0..2, err);
+			let mut read = || {
+				let read = sub.poll_recv_group(&waiter);
+				read.map(|res| res.map(|group| group.map(|group| group.start)))
+			};
+			let end = read();
+			if clean {
+				assert!(matches!(end, Poll::Ready(Ok(None))), "{case}: {end:?}");
+				continue;
+			}
+			assert!(
+				matches!(end, Poll::Ready(Err(Error::Stream(StreamError::Internal)))),
+				"{case}: {end:?}"
+			);
+			match then {
+				Then::Reads => continue,
+				Then::Raises => sub.set_range(2..),
+				Then::Leaves => sub.update(range(2)).unwrap(),
+			}
+			let end = sub.poll_recv_group(&waiter).map(|res| res.map(|group| group.is_some()));
+			assert!(matches!(end, Poll::Ready(Ok(false))), "{case}: {end:?}");
+		}
+	}
+}
+
+/// A route failing to recover a group that the route before it delivered costs the reader nothing.
+#[test]
+#[cfg(feature = "async")]
+fn a_finished_copy_lacking_a_group_the_reader_has_ends_it_cleanly() {
+	for ordered in [false, true] {
+		let waiter = kio::Waiter::noop();
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = received_copy();
+		routes.serve(a.consume());
+		let mut sub = history(&logical);
+		for key in 0..3 {
+			write(&a, key);
+		}
+		assert_eq!(drain(&mut sub, ordered).len(), 3);
+		let mut b = received_copy();
+		let fills = b.requests();
+		b.start_resolved(3).unwrap();
+		write(&b, 3);
+		routes.serve(b.consume());
+		a.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
+			.unwrap();
+		assert_eq!(drain(&mut sub, ordered), [3]);
+		let fill = match fills.poll_requested_fill(&waiter) {
+			Poll::Ready(Ok(Some(fill))) => Some(fill),
+			_ => None,
+		};
+		// An ordered read asks for nothing at or below the last group it was handed.
+		let asked = fill.as_ref().and_then(|fill| fill.next_run());
+		assert_eq!(asked, (!ordered).then_some(2..3));
+		b.finish_at(Position::group(4)).unwrap();
+		routes.end(Ok(()));
+		if let Some(fill) = fill {
+			fill.refuse_groups(2..3, Error::Stream(StreamError::Internal));
+		}
+		let end = match ordered {
+			true => sub.poll_next_group(&waiter),
+			false => sub.poll_recv_group(&waiter),
+		}
+		.map(|res| res.map(|group| group.is_some()));
+		assert!(matches!(end, Poll::Ready(Ok(false))), "ordered {ordered}: {end:?}");
+	}
+}
+
+/// A front's reader whose ranges leave the history its serving copy failed to recover is owed
+/// none of it, as one reading that copy directly is not.
+#[test]
+#[cfg(feature = "async")]
+fn a_reader_that_left_a_finished_copys_failed_history_ends_cleanly() {
+	for raises in [false, true] {
+		let waiter = kio::Waiter::noop();
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let mut a = received_copy();
+		let fills = a.requests();
+		a.start_resolved(2).unwrap();
+		routes.serve(a.consume());
+		write(&a, 2);
+		a.finish_at(Position::group(3)).unwrap();
+		routes.end(Ok(()));
+		let from = |start: u64| Subscription::default().with_ranges([track::Range::groups(start..)]);
+		let mut sub = logical.consume().subscribe(from(0)).now_or_never().unwrap().unwrap();
+		assert_eq!(drain(&mut sub, false), [2]);
+		let Poll::Ready(Ok(Some(fill))) = fills.poll_requested_fill(&waiter) else {
+			panic!("the history is asked for");
+		};
+		fill.refuse_groups(0..2, Error::Stream(StreamError::Internal));
+		assert!(matches!(sub.poll_recv_group(&waiter), Poll::Ready(Err(_))));
+		match raises {
+			true => sub.set_range(2..),
+			false => sub.update(from(2)).unwrap(),
+		}
+		let end = sub.poll_recv_group(&waiter).map(|res| res.map(|group| group.is_some()));
+		assert!(matches!(end, Poll::Ready(Ok(false))), "raises {raises}: {end:?}");
+	}
+}
+
 /// A session's copy whose info is still in flight, and its fetch handler.
 fn pending_copy() -> (track::Request, track::Requests) {
 	let request = track::Request::new(Arc::new(broadcast::Info::default()), "video");

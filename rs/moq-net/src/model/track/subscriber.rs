@@ -389,7 +389,9 @@ impl Subscriber {
 	/// of them it ends with a retryable error, and a new subscription reads on.
 	///
 	/// Returns `Ok(Some(group))` when a group is available, `Ok(None)` when the track is
-	/// finished or the ranges are read, or the error when the track has been aborted.
+	/// finished or the ranges are read, or the error when the track has been aborted. A finished
+	/// track whose history could not be recovered ends with the error that recovery failed with,
+	/// since its groups may still exist: a new subscription asks for them again.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_recv_group(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<group::Consumer>>> {
 		self.poll_group(false, waiter)
@@ -1027,6 +1029,14 @@ impl Subscriber {
 				});
 			}
 		}
+	}
+
+	/// Whether `err`, which a group read failed with, says only that a finished track's history
+	/// could not be recovered: every group handed out before it is good.
+	pub(crate) fn lost_history(&mut self, err: &Error) -> bool {
+		err.retryable()
+			&& self.exceeded().is_none()
+			&& matches!(self.poll_finished(&kio::Waiter::noop()), Poll::Ready(Ok(_)))
 	}
 
 	/// Why this reader ended, once its record passed [`MAX_GAPS`](super::super::record::MAX_GAPS):
@@ -1720,6 +1730,16 @@ impl Subscriber {
 				None => Vec::new(),
 			},
 			Inner::Resume(resume, _) => resume.refused_below(below),
+		}
+	}
+
+	/// The groups this reader is owed that nothing here brings back, and why.
+	pub(in super::super) fn unrecovered(&self) -> Failed {
+		match &self.inner {
+			Inner::Plain(cursor) => {
+				(cursor.misses.as_ref()).map_or_else(Failed::default, |misses| misses.unrecovered().clone())
+			}
+			Inner::Resume(resume, _) => resume.unrecovered(),
 		}
 	}
 

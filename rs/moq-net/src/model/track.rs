@@ -70,6 +70,7 @@ pub(super) use fill::Asking;
 pub use fill::FillGroups;
 use fill::FillState;
 pub(crate) use hole::Hole;
+pub(super) use miss::Failed;
 
 #[cfg_attr(not(feature = "async"), expect(unused_imports, reason = "async-only"))]
 pub(crate) use fill::{GroupFill, Readers as FillReaders};
