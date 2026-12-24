@@ -5968,3 +5968,82 @@ test("an old OK cannot release a region revoked and granted again", async () => 
 		subscriber.close();
 	}
 });
+
+// TEMPORARY MIGRATION, delete in 0.23: `moq-cli` 0.22.0-0.22.4 closed each video group with an empty
+// frame at the next group's start, then ended the group there. Both groups arrive whole, whichever
+// lands first: a successor overtaking the marker reset live groups 46 frames in. A frame past that
+// start still fails its group. Mirrors the Rust `a_relay_forwards_a_released_end_marker`.
+test.each([
+	["after the marker", false, 0n],
+	["before the marker", true, 0n],
+	["before a frame past its start", true, 1n],
+])("a lite-07 group whose successor lands %s", async (_, overtakes, past) => {
+	const version = Version.DRAFT_07;
+	const { quic, streams, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	const track = subscriber
+		.consume(Path.from("room"))
+		.track("video")
+		.subscribe({ ranges: [{}] });
+	const timestamps = async (group: Awaited<ReturnType<typeof track.recvGroup>>) => {
+		const out: number[] = [];
+		for (let frame = await group?.readFrame(); frame; frame = await group?.readFrame())
+			out.push(frame.timestamp.value);
+		return out;
+	};
+	const delta = (ticks: bigint, payload: Uint8Array) =>
+		Writer.collect(version, async (w) => {
+			await w.u53(payload.byteLength + 1);
+			await w.u62(ticks);
+			await w.write(payload);
+		});
+	try {
+		await opened(0);
+		await answerTrackInfo(streams[0], version, 1000);
+		await (await opened(1)).reading;
+
+		const lower = handStream(version);
+		lower.write(await liteFrame(new Uint8Array([1])));
+		for (let i = 1; i < 46; i++) lower.write(await delta(1n, new Uint8Array([1])));
+		const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 1000n }), lower.reader);
+		const first = await track.recvGroup();
+		// The marker, an empty legacy frame, then the End at its own time.
+		const close = async () => {
+			lower.write(await delta(1n + past, new Uint8Array([0])));
+			lower.write(
+				await Writer.collect(version, async (w) => {
+					await w.u53(0);
+					await w.u62(0n);
+				}),
+			);
+			lower.finish();
+			await running;
+		};
+		const succeed = async () => {
+			const higher = handStream(version);
+			higher.write(await liteFrame(new Uint8Array([2])));
+			higher.finish();
+			await subscriber.runGroup(new Group({ subscribe: 0n, key: 1046n }), higher.reader);
+		};
+		if (overtakes) {
+			await succeed();
+			await close();
+		} else {
+			await close();
+			await succeed();
+		}
+
+		const second = await track.recvGroup();
+		expect(second?.start).toBe(1046n);
+		expect(await timestamps(second)).toEqual([1046]);
+		if (past > 0n) {
+			expect(await first?.closed).toBeInstanceOf(TimestampMismatch);
+		} else {
+			expect(await timestamps(first)).toEqual(Array.from({ length: 47 }, (_, i) => 1000 + i));
+			expect(first?.end).toBe(1046n);
+		}
+	} finally {
+		track.close();
+		subscriber.close();
+	}
+});

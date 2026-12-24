@@ -1155,13 +1155,14 @@ function keepLowest(record: Departed, other: Departed["first"]): void {
 	if (other && (!record.first || other.start < record.first.start)) record.first = other;
 }
 
-// A checked group's span, kept by key (`start`): where its frame 0 landed, and the lowest start the
-// group after it may take, past its latest frame and at or past the end it finished at. Raw counts
-// in the track's timescale, or keys on a scale-less track. Mirrors the Rust `track::Spans`.
+// A checked group's span, kept by key (`start`): where its frame 0 landed, its latest frame, and the
+// end it finished at (`first` until then). Raw counts in the track's timescale, or keys on a
+// scale-less track. Mirrors the Rust `track::Spans`.
 interface Span {
 	start: bigint;
 	first: bigint;
-	next: bigint;
+	latest: bigint;
+	end: bigint;
 }
 
 // Only an untyped legacy drop leaves the reason for a lost delivery unknown.
@@ -3689,7 +3690,8 @@ export class Producer {
 	#neighbors(key: bigint): { floor?: bigint; ceiling?: bigint; late: boolean } {
 		const bounds = this.#bounds;
 		const index = lowerBound(bounds, key);
-		const floor = bounds[index - 1]?.next;
+		const below = bounds[index - 1];
+		const floor = below && this.#floorAfter(below);
 		const ceiling = bounds[bounds[index]?.start === key ? index + 1 : index]?.first;
 		const evicted = this.#evicted;
 		// The evicted group itself, fetched again, starts where it did: only its neighbors bound it.
@@ -3697,7 +3699,19 @@ export class Producer {
 		if (key < evicted.start) {
 			return { floor, ceiling: ceiling === undefined ? evicted.first : min(ceiling, evicted.first), late: true };
 		}
-		return { floor: floor === undefined ? evicted.next : max(floor, evicted.next), ceiling, late: false };
+		const next = this.#floorAfter(evicted);
+		return { floor: floor === undefined ? next : max(floor, next), ceiling, late: false };
+	}
+
+	// The lowest start the group after `span` may take: past its latest frame and at or past its end.
+	//
+	// TEMPORARY MIGRATION, delete in 0.23 with the one in `spanGroup`'s `reach`: `moq-cli`
+	// 0.22.0-0.22.4 closed each video group with an empty frame at the next group's start, so on a
+	// received copy a group may start at the latest frame below it, whichever arrives first. Starts
+	// still strictly increase. Mirrors the Rust `Rule::Received`.
+	#floorAfter(span: Span): bigint {
+		const past = this.#copy && span.latest > span.first ? span.latest : span.latest + 1n;
+		return max(past, span.end);
 	}
 
 	// Throw {@link TimestampMismatch} for frame 0 of group `key` at `start` inside the span below,
@@ -3724,17 +3738,16 @@ export class Producer {
 		// A copy the cache already let go of bounds nothing.
 		if (this.#cached.get(key) !== entry) return;
 		entry.bound = true;
-		sortedInsert(this.#bounds, { start: key, first: start, next: start + 1n });
+		sortedInsert(this.#bounds, { start: key, first: start, latest: start, end: start });
 	}
 
-	// Group `key` reached `next`, past a frame or at its end: no later group starts below it. Only
-	// a group still bound, or the watermark's, has a span to raise: a writer the cache let go of
-	// may still write past where it was evicted. Mirrors the Rust `Spans::extend`.
-	#extend(key: bigint, next: bigint): void {
+	// The span of group `key` to raise as it writes a frame or ends: no later group starts below
+	// either. Only a group still bound, or the watermark's, has one: a writer the cache let go of
+	// may still write past where it was evicted. Mirrors the Rust `Spans::held`.
+	#spanOf(key: bigint): Span | undefined {
 		const bounds = this.#bounds;
 		const at = bounds[lowerBound(bounds, key)];
-		const span = this.#evicted?.start === key ? this.#evicted : at?.start === key ? at : undefined;
-		if (span && next > span.next) span.next = next;
+		return this.#evicted?.start === key ? this.#evicted : at?.start === key ? at : undefined;
 	}
 
 	// Drop a group's checked span as it leaves the cache, raising the watermark to it when it was
@@ -3901,10 +3914,22 @@ export class Producer {
 				const late = this.#admitStart(key, start);
 				return () => this.#record(entry, start, late);
 			},
-			reach: (next) => {
+			reach: (at) => {
 				const ceiling = this.#neighbors(key).ceiling;
-				if (ceiling !== undefined && next > ceiling) throw new TimestampMismatch();
-				return () => this.#extend(key, next);
+				// TEMPORARY MIGRATION, delete the received copy's `>` in 0.23; see `#floorAfter`.
+				if (ceiling !== undefined && (this.#copy ? at > ceiling : at >= ceiling)) throw new TimestampMismatch();
+				return () => {
+					const span = this.#spanOf(key);
+					if (span) span.latest = max(span.latest, at);
+				};
+			},
+			finish: (end) => {
+				const ceiling = this.#neighbors(key).ceiling;
+				if (ceiling !== undefined && end > ceiling) throw new TimestampMismatch();
+				return () => {
+					const span = this.#spanOf(key);
+					if (span) span.end = max(span.end, end);
+				};
 			},
 		});
 		this.#cache.add(entry);

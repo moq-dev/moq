@@ -391,6 +391,9 @@ pub(super) struct GroupState {
 	// writer stamps frame 0 itself (see [`Producer::keyed`]).
 	keyed: bool,
 
+	// How its span is checked against its neighbors' (see [`Producer::mark_received`]).
+	rule: track::Rule,
+
 	// How the group ended, if it did. The finished count outlives an abort that frees the
 	// cache. Mirrored into `Alive::fall` by the one abort path, `Handle::commit_abort`:
 	// anything else ending it would leave track scans reading a group as live.
@@ -1132,13 +1135,13 @@ enum Timeline {
 }
 
 /// How far a write admitting frame 0 took its group's span once it committed: its start, if
-/// frame 0 bound it, and the lowest start the group after it may now take, unless the copy
+/// frame 0 bound it, and its latest frame, which the group after it starts past, unless the copy
 /// started mid-group and so was never checked (see [`Origin::Unchecked`]). A later frame
 /// raises the span as its check passes ([`track::Spans::frame`]), so it leaves nothing here.
 #[derive(Clone, Copy, Default)]
 struct Reached {
 	bound: Option<u64>,
-	next: Option<u64>,
+	latest: Option<u64>,
 }
 
 impl Reached {
@@ -1147,7 +1150,7 @@ impl Reached {
 	fn new(checked: Checked, bound: Option<u64>, latest: u64) -> Self {
 		Self {
 			bound,
-			next: (checked.admitted && checked.origin != Origin::Unchecked).then(|| latest.saturating_add(1)),
+			latest: (checked.admitted && checked.origin != Origin::Unchecked).then_some(latest),
 		}
 	}
 }
@@ -2133,13 +2136,13 @@ impl GroupState {
 		}
 		let origin = match (first && admit, self.origin) {
 			(true, _) => {
-				let neighbors = spans.neighbors(key);
+				let neighbors = spans.neighbors(key, self.rule);
 				let origin = neighbors.admit(timestamp.value())?;
 				neighbors.frame(latest.value())?;
 				origin
 			}
 			(false, Origin::Unchecked) => Origin::Unchecked,
-			(false, origin) => spans.frame(key, latest.value()).map(|()| origin)?,
+			(false, origin) => spans.frame(key, latest.value(), self.rule).map(|()| origin)?,
 		};
 		Ok(Checked {
 			origin,
@@ -2648,6 +2651,7 @@ impl Producer {
 			timeline: Timeline::Empty,
 			origin: Origin::Unchecked,
 			keyed: false,
+			rule: track::Rule::Strict,
 			outcome: Outcome::Open,
 			handoff: Mutex::new(Weak::new()),
 			wrote: false,
@@ -2691,6 +2695,16 @@ impl Producer {
 			state.keyed = true;
 		}
 		self
+	}
+
+	/// Check this group's span as one a session receives, before its first frame.
+	///
+	/// TEMPORARY MIGRATION, delete in 0.23; see [`track::Rule::Received`].
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn mark_received(&self) {
+		if let Ok(mut state) = modify(&self.handle.state) {
+			state.rule = track::Rule::Received;
+		}
 	}
 
 	/// Attach an ingress payload meter, counting this as one group once its first frame is
@@ -3437,7 +3451,7 @@ impl Producer {
 			if bind {
 				spans.bind(self.start, self.start);
 			}
-			spans.extend(self.start, end);
+			spans.finish(self.start, end);
 		}
 		// An empty group counts as content once it ends.
 		if first {
@@ -3656,7 +3670,7 @@ impl Handle {
 		if end < self.start.max(highest) {
 			return Err(Error::Stream(StreamError::TimestampMismatch));
 		}
-		let neighbors = spans.neighbors(self.start);
+		let neighbors = spans.neighbors(self.start, state.rule);
 		neighbors.end(end)?;
 		if state.next_index == 0 && state.range_end != Some(0) && state.wire().is_none_or(|wire| wire.first_object) {
 			return neighbors.admit(self.start);
@@ -4520,8 +4534,8 @@ impl Handle {
 		{
 			spans.bind(self.start, start);
 		}
-		if let Some(next) = reached.next {
-			spans.extend(self.start, next);
+		if let Some(latest) = reached.latest {
+			spans.reach(self.start, latest);
 		}
 		// Revealing may write the track, which no spans guard may wait on.
 		drop(spans);

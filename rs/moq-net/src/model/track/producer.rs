@@ -47,7 +47,7 @@ impl Writer<'_> {
 			.ok_or(Error::Stream(StreamError::NotFound))?
 			.rescale(timestamp)?;
 		let start = timestamp.value();
-		state.cache.spans().neighbors(start).admit(start)?;
+		state.cache.spans().neighbors(start, Rule::Strict).admit(start)?;
 		Ok(timestamp)
 	}
 
@@ -645,7 +645,7 @@ impl Producer {
 		// Inside a neighbor's span, refused before the append records anything; frame 0 checks
 		// it again as it lands.
 		if let Some(first) = first
-			&& let Err(err) = state.cache.spans().neighbors(start).admit(start)
+			&& let Err(err) = state.cache.spans().neighbors(start, Rule::Strict).admit(start)
 		{
 			// Counted as the group would count the frame it refuses, had it opened it.
 			state

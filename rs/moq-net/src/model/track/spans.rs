@@ -11,12 +11,37 @@ use std::ops::Bound;
 
 use crate::{Error, Result, StreamError, group};
 
-/// Where a checked group starts, and the lowest start the group after it may take: past its
-/// latest frame and at or past the end it finished at.
+/// How strictly a group's frames are kept off its neighbors'.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::model) enum Rule {
+	/// A local producer: a lower group's frames all come before a higher one's start.
+	#[default]
+	Strict,
+	/// TEMPORARY MIGRATION, delete in 0.23 with [`crate::recv::Group::new`]'s mark: a session
+	/// receiving the group. `moq-cli` 0.22.0-0.22.4 closed each video group with an empty frame
+	/// at the next group's start, so a received group's later frames may reach the start above,
+	/// and a received group may start at the latest frame below, whichever arrives first.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	Received,
+}
+
+impl Rule {
+	/// Whether a frame after frame 0 at `timestamp` runs into the group starting at `ceiling`.
+	fn overlaps(self, timestamp: u64, ceiling: u64) -> bool {
+		match self {
+			Self::Strict => timestamp >= ceiling,
+			Self::Received => timestamp > ceiling,
+		}
+	}
+}
+
+/// Where a checked group starts, its latest frame, and the end it finished at (its start until
+/// then).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Span {
 	start: u64,
-	next: u64,
+	latest: u64,
+	end: u64,
 }
 
 impl Span {
@@ -24,8 +49,19 @@ impl Span {
 	fn new(start: u64) -> Self {
 		Self {
 			start,
-			next: start.saturating_add(1),
+			latest: start,
+			end: start,
 		}
+	}
+
+	/// The lowest start the group after it may take under its `rule`: past its latest frame and at
+	/// or past its end. Starts strictly increase whoever writes them.
+	fn next(&self, rule: Rule) -> u64 {
+		let past = match rule {
+			Rule::Received if self.latest > self.start => self.latest,
+			_ => self.latest.saturating_add(1),
+		};
+		past.max(self.end)
 	}
 }
 
@@ -46,17 +82,17 @@ pub(in crate::model) struct Spans {
 }
 
 impl Spans {
-	/// Where group `key` must start and the starts above it its frames and end stay below:
-	/// the nearest checked spans cached on either side, since groups land out of key order,
-	/// and the eviction watermark. A group at or below the watermark is late: its floor may be
+	/// Where group `key`, checked by `rule`, must start and the starts above it its frames and
+	/// end stay below: the nearest checked spans cached on either side, since groups land out of
+	/// key order, and the eviction watermark. A group at or below the watermark is late: its floor may be
 	/// gone, so the watermark caps it instead.
-	pub(in crate::model) fn neighbors(&self, key: u64) -> Neighbors {
+	pub(in crate::model) fn neighbors(&self, key: u64, rule: Rule) -> Neighbors {
 		let (below, above) = match self.bounds.last_key_value() {
 			// Past every span, as an append is: one walk down the spine.
-			Some((&last, span)) if last < key => (Some(span.next), None),
+			Some((&last, span)) if last < key => (Some(span.next(rule)), None),
 			None => (None, None),
 			Some(_) => (
-				self.bounds.range(..key).next_back().map(|(_, span)| span.next),
+				self.bounds.range(..key).next_back().map(|(_, span)| span.next(rule)),
 				self.bounds
 					.range((Bound::Excluded(key), Bound::Unbounded))
 					.next()
@@ -69,21 +105,28 @@ impl Spans {
 				floor: below,
 				ceiling: above,
 				late: true,
+				rule,
 			},
 			Some((evicted, span)) if key < evicted => Neighbors {
 				floor: below,
 				ceiling: Some(above.map_or(span.start, |above| above.min(span.start))),
 				late: true,
+				rule,
 			},
-			Some((_, span)) => Neighbors {
-				floor: Some(below.map_or(span.next, |below| below.max(span.next))),
-				ceiling: above,
-				late: false,
-			},
+			Some((_, span)) => {
+				let next = span.next(rule);
+				Neighbors {
+					floor: Some(below.map_or(next, |below| below.max(next))),
+					ceiling: above,
+					late: false,
+					rule,
+				}
+			}
 			None => Neighbors {
 				floor: below,
 				ceiling: above,
 				late: false,
+				rule,
 			},
 		}
 	}
@@ -95,11 +138,11 @@ impl Spans {
 	}
 
 	/// Refuse a frame of group `key` at `timestamp` at or past the start above with
-	/// [`StreamError::TimestampMismatch`], else raise the group's span past it, as
-	/// [`Self::extend`] does: one walk of the spans, since every frame after the first pays
+	/// [`StreamError::TimestampMismatch`], else raise the group's span to it, as
+	/// [`Self::reach`] does: one walk of the spans, since every frame after the first pays
 	/// for it. Raised before the write commits, so a write that fails after its check still
 	/// holds the span past it, which only refuses a neighbor's start inside it.
-	pub(in crate::model) fn frame(&mut self, key: u64, timestamp: u64) -> Result<()> {
+	pub(in crate::model) fn frame(&mut self, key: u64, timestamp: u64, rule: Rule) -> Result<()> {
 		let (own, above) = match self.bounds.last_key_value() {
 			// The live edge, the usual writer, has no span above it: one walk down the spine.
 			Some((&last, _)) if last == key => (self.bounds.last_entry().map(|edge| edge.into_mut()), None),
@@ -118,25 +161,35 @@ impl Spans {
 			}
 			_ => (own, above),
 		};
-		if ceiling.is_some_and(|ceiling| timestamp >= ceiling) {
+		if ceiling.is_some_and(|ceiling| rule.overlaps(timestamp, ceiling)) {
 			return Err(Error::Stream(StreamError::TimestampMismatch));
 		}
 		if let Some(span) = own {
-			span.next = span.next.max(timestamp.saturating_add(1));
+			span.latest = span.latest.max(timestamp);
 		}
 		Ok(())
 	}
 
-	/// Group `key` reached `next`, past a frame or at its end: no later group starts below
-	/// it. Only a group still bound, or the watermark's, has a span to raise: a writer the
-	/// cache let go of may still write past where it was evicted.
-	pub(in crate::model) fn extend(&mut self, key: u64, next: u64) {
-		let span = match &mut self.evicted {
+	/// Group `key` wrote a frame at `latest`: no later group starts below it.
+	pub(in crate::model) fn reach(&mut self, key: u64, latest: u64) {
+		if let Some(span) = self.held(key) {
+			span.latest = span.latest.max(latest);
+		}
+	}
+
+	/// Group `key` finished at `end`: no later group starts below it.
+	pub(in crate::model) fn finish(&mut self, key: u64, end: u64) {
+		if let Some(span) = self.held(key) {
+			span.end = span.end.max(end);
+		}
+	}
+
+	/// The span of group `key` to raise. Only a group still bound, or the watermark's, has one:
+	/// a writer the cache let go of may still write past where it was evicted.
+	fn held(&mut self, key: u64) -> Option<&mut Span> {
+		match &mut self.evicted {
 			Some((evicted, span)) if *evicted == key => Some(span),
 			_ => self.bounds.get_mut(&key),
-		};
-		if let Some(span) = span {
-			span.next = span.next.max(next);
 		}
 	}
 
@@ -170,6 +223,8 @@ pub(in crate::model) struct Neighbors {
 	ceiling: Option<u64>,
 	/// At or below the eviction watermark, where the floor may have been evicted.
 	late: bool,
+	/// How the group is checked.
+	rule: Rule,
 }
 
 impl Neighbors {
@@ -180,17 +235,22 @@ impl Neighbors {
 		if self.floor.is_some_and(|floor| start < floor) {
 			return Err(Error::Stream(StreamError::TimestampMismatch));
 		}
-		self.frame(start)?;
+		if self.ceiling.is_some_and(|ceiling| start >= ceiling) {
+			return Err(Error::Stream(StreamError::TimestampMismatch));
+		}
 		Ok(match self.late {
 			true => group::Origin::Unverified,
 			false => group::Origin::Bound,
 		})
 	}
 
-	/// Refuse a frame at `timestamp` at or past the start above with
+	/// Refuse a frame after frame 0 at `timestamp` at or past the start above with
 	/// [`StreamError::TimestampMismatch`]: a lower group's frames come before a higher one's.
 	pub(in crate::model) fn frame(&self, timestamp: u64) -> Result<()> {
-		match self.ceiling.is_some_and(|ceiling| timestamp >= ceiling) {
+		match self
+			.ceiling
+			.is_some_and(|ceiling| self.rule.overlaps(timestamp, ceiling))
+		{
 			true => Err(Error::Stream(StreamError::TimestampMismatch)),
 			false => Ok(()),
 		}
@@ -210,8 +270,8 @@ impl Neighbors {
 fn replaying_a_head_keeps_the_furthest_frame_of_another_copy() {
 	let mut spans = Spans::default();
 	spans.bind(10, 10);
-	spans.frame(10, 40).unwrap();
+	spans.frame(10, 40, Rule::Strict).unwrap();
 	spans.bind(10, 10);
-	assert!(spans.neighbors(20).admit(20).is_err());
-	assert!(spans.neighbors(41).admit(41).is_ok());
+	assert!(spans.neighbors(20, Rule::Strict).admit(20).is_err());
+	assert!(spans.neighbors(41, Rule::Strict).admit(41).is_ok());
 }
