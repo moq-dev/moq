@@ -1914,23 +1914,39 @@ fn handshake_keeps_only_streams_holding_credit() {
 		.expect("worker");
 }
 
-/// Bytes the peer leaves on the HTTP/3 streams nobody reads neither keep a stuck window from
-/// evicting the least urgent stream nor get those streams stopped, which would end the connection.
+/// What the peer sends on the HTTP/3 critical streams never holds the connection window, however
+/// much that is, nor keeps a stuck one from evicting the least urgent stream. They stay open, since
+/// stopping one would end the connection.
 #[test]
-fn unread_critical_streams_let_a_stuck_window_evict() {
+fn critical_streams_never_hold_the_window() {
 	use bytes::Buf;
 
+	const WINDOW: usize = 16 * 1024;
 	const UNIT: usize = 12 * 1024;
 	let Some(mut worker) = worker("web") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 	worker
 		.block_on(async {
-			let window = std::num::NonZeroU64::new(16 * 1024);
+			let window = std::num::NonZeroU64::new(WINDOW as u64);
 			let (mut peer, session, _) = Peer::connect_within(&handle, &certs, window, async |_| {}).await;
-			// A reserved frame, as browsers send, and a QPACK encoder's instructions.
-			write_raw(&mut peer.control, &[0x21, 0x02, b'h', b'i']).await;
-			let qpack = open_uni(&peer.conn, &[0x02, 0x20], false).await.unwrap();
+			let mut encoder = open_uni(&peer.conn, &[0x02], false).await.unwrap();
+			let mut decoder = open_uni(&peer.conn, &[0x03], false).await.unwrap();
+
+			// Each takes several windows, so the writes end only as their credit comes back.
+			let flood = vec![0; 4 * WINDOW];
+			for stream in [&mut encoder, &mut decoder, &mut peer.control] {
+				let mut flooded = std::pin::pin!(async {
+					write_raw(stream, &flood).await;
+					settle(&peer.conn).await;
+				});
+				let flooded = kio::wait(|waiter| {
+					assert!(session.poll_accept_uni(waiter).is_pending());
+					waiter.poll_future(flooded.as_mut())
+				});
+				within(&handle, "the flood", flooded).await;
+			}
+			assert_eq!(session.stats().credit.evicted, 0);
 
 			// Two units arrive in part, and neither has room for the rest.
 			let mut unit = vec![0x40, 0x54, 0x00];
@@ -1955,7 +1971,7 @@ fn unread_critical_streams_let_a_stuck_window_evict() {
 			let (_high, (low, high)) = within(&handle, "an eviction", both).await;
 			assert!(matches!(low, Err(quic::web::recv::Error::Evicted)), "{low:?}");
 			assert_eq!(high.unwrap(), UNIT);
-			for stream in [&peer.control, &qpack] {
+			for stream in [&encoder, &decoder, &peer.control] {
 				let closed = stream.poll_closed(&kio::Waiter::noop());
 				assert!(closed.is_pending(), "a critical stream was stopped");
 			}

@@ -83,32 +83,17 @@ pub trait Recv: Unpin {
 	fn poll_lease(&mut self, waiter: &Waiter, want: usize) -> Poll<Result<Self::Lease<'_>, Self::Error>>;
 }
 
-/// Pause an HTTP/3 critical stream, which stays open unread because closing it ends the
-/// connection, so a stuck connection window may evict what the peer sends on it.
-///
-/// What already arrived, and what the stream's initial window lets the peer send, can still be
-/// read. Eviction returns all its credit, as nothing it carries is held outside the transport.
-fn pause<R: Recv>(recv: &mut R) {
-	// Asking for no bytes never waits. A failed stream holds nothing.
-	if let Poll::Ready(Ok(mut lease)) = recv.poll_lease(&Waiter::noop(), 0) {
-		lease.set_window(0);
-	}
-}
-
-/// Keep `recv` in `slot`, paused, unless one is there already.
-fn keep<R: Recv>(slot: &mut Option<Box<R>>, mut recv: R) {
-	if slot.is_none() {
-		pause(&mut recv);
-		*slot = Some(Box::new(recv));
-	}
-}
-
 /// The streams a WebTransport peer opened, sorted by their headers from the HTTP/3 handshake to
 /// the session's end.
 ///
-/// It keeps the first QPACK stream of each type, the streams still mid-header, and those
+/// It keeps the peer's critical streams, those still mid-header, and those
 /// [`Self::poll_control`] came across, all of which hold the peer's stream credit. Any other is
 /// handed over, or dropped, as soon as its header is read.
+///
+/// The critical streams are the control stream, once [`Self::keep_control`] takes it back, and
+/// the QPACK ones, since closing any of them ends the peer's HTTP/3 connection. Every poll for a
+/// unidirectional stream discards what arrived on them, so they never hold connection credit
+/// from the session's own streams for long.
 ///
 /// Every poll sorts a bounded number of streams, then wakes its waiter and returns `Pending`.
 pub struct Sorter<C: Connection> {
@@ -116,10 +101,7 @@ pub struct Sorter<C: Connection> {
 	bi: Headers<C::Send, C::Recv, C::Error>,
 	/// WebTransport streams that arrived ahead of the control stream, with the session each names.
 	early: VecDeque<(u64, C::Recv)>,
-	/// Never read, but closing one ends the peer's HTTP/3 connection. Boxed, so a session whose
-	/// peer opens neither keeps no room for them.
-	qpack_encoder: Option<Box<C::Recv>>,
-	qpack_decoder: Option<Box<C::Recv>>,
+	critical: FuturesUnordered<Critical<C::Recv>>,
 	budget: Budget,
 }
 
@@ -129,15 +111,15 @@ impl<C: Connection> Default for Sorter<C> {
 			uni: Headers::new(WEBTRANSPORT_UNI),
 			bi: Headers::new(WEBTRANSPORT_BI),
 			early: VecDeque::new(),
-			qpack_encoder: None,
-			qpack_decoder: None,
+			critical: FuturesUnordered::new(),
 			budget: Budget::default(),
 		}
 	}
 }
 
 impl<C: Connection> Sorter<C> {
-	/// The peer's control stream, positioned after its type.
+	/// The peer's control stream, positioned after its type. Hand it back with
+	/// [`Self::keep_control`] once its SETTINGS are read.
 	///
 	/// QPACK and an eager peer's WebTransport streams may arrive ahead of it, and one that stalls
 	/// mid-header does not hold it off. A WebTransport stream is kept for the session only while
@@ -155,6 +137,12 @@ impl<C: Connection> Sorter<C> {
 				Err(stop) => return stop.poll(),
 			}
 		}
+	}
+
+	/// Hold the peer's control stream open until this drops, discarding whatever follows the
+	/// SETTINGS already read off it.
+	pub fn keep_control(&mut self, control: C::Recv) {
+		self.keep(CONTROL, control);
 	}
 
 	/// The next unidirectional stream of `session`, positioned after its header.
@@ -210,29 +198,39 @@ impl<C: Connection> Sorter<C> {
 		}
 	}
 
-	/// The streams a close must leave open: the QPACK ones, and those still mid-header, which
+	/// The streams a close must leave open: the critical ones, and those still mid-header, which
 	/// may be.
 	pub fn critical(&self) -> impl Iterator<Item = <C::Recv as Recv>::Id> + '_ {
-		let qpack = [&self.qpack_encoder, &self.qpack_decoder];
-		let qpack = qpack.into_iter().flatten().map(|recv| recv.id());
-		qpack.chain(self.uni.ids()).chain(self.bi.ids())
+		let critical = self.critical.iter().map(|critical| critical.recv.id());
+		critical.chain(self.uni.ids()).chain(self.bi.ids())
+	}
+
+	/// Keep a critical stream of type `typ`, unless one is open already.
+	fn keep(&mut self, typ: u64, recv: C::Recv) {
+		if self.critical.iter().any(|critical| critical.typ == typ) {
+			tracing::debug!(typ, "ignoring a second critical stream");
+			return;
+		}
+		self.critical.push(Critical {
+			typ,
+			recv,
+			park: Default::default(),
+		});
 	}
 
 	/// The next control or WebTransport stream.
 	fn next_uni(&mut self, conn: &C, waiter: &Waiter) -> Result<Uni<C::Recv>, Stop<C::Error>> {
 		loop {
+			// Ahead of every arrival, so a peer that keeps opening streams still gets this credit
+			// back, and again once one is kept, so it waits for its own bytes. Polls only those
+			// more bytes arrived for.
+			while let Poll::Ready(Some(())) = self.critical.poll_next_unpin(&mut waiter.context()) {}
 			let accept = |waiter: &Waiter| conn.poll_accept_uni(waiter).map_ok(|recv| ((), recv));
-			let (header, (), mut recv) = self.uni.next(waiter, &self.budget, accept)?;
+			let (header, (), recv) = self.uni.next(waiter, &self.budget, accept)?;
 			match header {
 				Header::WebTransport(session) => return Ok(Uni::WebTransport(session, recv)),
-				// Its SETTINGS come in the initial window, and nobody reads past them. Paused here,
-				// so a transport that only holds it open afterwards needs no pause of its own.
-				Header::Other(CONTROL) => {
-					pause(&mut recv);
-					return Ok(Uni::Control(recv));
-				}
-				Header::Other(QPACK_ENCODER) => keep(&mut self.qpack_encoder, recv),
-				Header::Other(QPACK_DECODER) => keep(&mut self.qpack_decoder, recv),
+				Header::Other(CONTROL) => return Ok(Uni::Control(recv)),
+				Header::Other(typ @ (QPACK_ENCODER | QPACK_DECODER)) => self.keep(typ, recv),
 				Header::Other(typ) => tracing::debug!(typ, "ignoring an unknown unidirectional stream"),
 			}
 		}
@@ -338,26 +336,26 @@ enum Header {
 }
 
 impl Header {
-	/// Decode a header and its length off the front of `buf`, or the length to retry with.
-	fn decode(buf: &[u8], webtransport: u64) -> Result<(Self, usize), usize> {
+	/// Decode a header and its length off the front of `buf`, or `None` while it is cut short.
+	fn decode(buf: &[u8], webtransport: u64) -> Option<(Self, usize)> {
 		let (typ, start) = varint(buf, 0)?;
 		if typ != webtransport {
-			return Ok((Self::Other(typ), start));
+			return Some((Self::Other(typ), start));
 		}
 		let (session, end) = varint(buf, start)?;
-		Ok((Self::WebTransport(session), end))
+		Some((Self::WebTransport(session), end))
 	}
 }
 
-/// Decode the QUIC varint at `start` and where it ends, or the length `buf` needs first.
-fn varint(buf: &[u8], start: usize) -> Result<(u64, usize), usize> {
-	let first = *buf.get(start).ok_or(start + 1)?;
+/// Decode the QUIC varint at `start` and where it ends, or `None` while `buf` cuts it short.
+fn varint(buf: &[u8], start: usize) -> Option<(u64, usize)> {
+	let first = *buf.get(start)?;
 	let end = start + (1 << (first >> 6));
-	let rest = buf.get(start + 1..end).ok_or(end)?;
+	let rest = buf.get(start + 1..end)?;
 	let value = rest
 		.iter()
 		.fold(u64::from(first & 0x3f), |value, byte| (value << 8) | u64::from(*byte));
-	Ok((value, end))
+	Some((value, end))
 }
 
 /// One kind of stream, unidirectional or bidirectional, with every header read at once.
@@ -469,32 +467,59 @@ impl<S: Unpin, R: Recv> Future for Pending<S, R> {
 	}
 }
 
+/// An open critical stream, resolving once it ended, however it did.
+///
+/// What arrives on it is discarded, which returns its credit. Leaving it unread instead would
+/// hold that credit from every other stream on the connection.
+struct Critical<R> {
+	/// The type it led with.
+	typ: u64,
+	recv: R,
+	park: kio::Park,
+}
+
+impl<R: Recv> Future for Critical<R> {
+	type Output = ();
+
+	fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+		let Self { typ, recv, park } = self.get_mut();
+		let ended = ready!(park.poll(cx, |waiter| poll_discard(recv, waiter)));
+		if ended {
+			tracing::debug!(typ, "the peer ended a critical stream");
+			return Poll::Ready(());
+		}
+		// The next poll waits for more, so a peer that never stops sending can't hold this one.
+		cx.waker().wake_by_ref();
+		Poll::Pending
+	}
+}
+
+/// Discard what arrived on `recv`, returning its credit, and whether the stream ended there.
+fn poll_discard<R: Recv>(recv: &mut R, waiter: &Waiter) -> Poll<bool> {
+	let Ok(mut lease) = ready!(recv.poll_lease(waiter, 1)) else {
+		return Poll::Ready(true);
+	};
+	let ended = lease.is_fin();
+	lease.advance(lease.remaining());
+	lease.release();
+	Poll::Ready(ended)
+}
+
 /// The start of a header.
 ///
-/// Its bytes are taken off the stream as they arrive: each left there would keep the whole
-/// receive buffer it came in.
+/// Its bytes are taken off the stream as they arrive: each left there would hold its credit and
+/// keep the whole receive buffer it came in.
+#[derive(Default)]
 struct Partial {
 	buf: [u8; HEADER],
 	len: usize,
-	/// How long the header is, as far as is known.
-	want: usize,
-}
-
-impl Default for Partial {
-	fn default() -> Self {
-		Self {
-			buf: [0; HEADER],
-			len: 0,
-			want: 1,
-		}
-	}
 }
 
 impl Partial {
 	/// Read the rest of `recv`'s header, never past it, or `None` if the stream ends first.
 	fn poll<R: Recv>(&mut self, recv: &mut R, waiter: &Waiter, webtransport: u64) -> Poll<Option<Header>> {
 		loop {
-			let mut lease = match ready!(recv.poll_lease(waiter, self.want - self.len)) {
+			let mut lease = match ready!(recv.poll_lease(waiter, 1)) {
 				Ok(lease) => lease,
 				// moq resets streams early as a matter of course, which loses the header with them.
 				Err(err) => {
@@ -510,16 +535,15 @@ impl Partial {
 			}
 			let header = Header::decode(&self.buf[..self.len], webtransport);
 			let end = header.as_ref().map_or(self.len, |(_, end)| *end);
+			let ended = lease.is_fin();
 			lease.advance(end - start);
 			lease.release();
-			match header {
-				Ok((header, _)) => return Poll::Ready(Some(header)),
-				// A lease shorter than asked for is all the stream will ever carry.
-				Err(_) if self.len < self.want => {
-					tracing::debug!("dropping a stream that ended before its header");
-					return Poll::Ready(None);
-				}
-				Err(want) => self.want = want,
+			if let Some((header, _)) = header {
+				return Poll::Ready(Some(header));
+			}
+			if ended {
+				tracing::debug!("dropping a stream that ended before its header");
+				return Poll::Ready(None);
 			}
 		}
 	}

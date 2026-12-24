@@ -1193,9 +1193,13 @@ async fn handshake_takes_qpack_and_unknown_streams_first() {
 	let mut recv = server.accept_uni().await.unwrap();
 	assert_eq!(recv.read_to_end(64).await.unwrap(), b"after");
 
-	// Closing the QPACK stream would end the peer's HTTP/3 connection, so the session holds it.
+	// Closing either would end the peer's HTTP/3 connection, so the session holds them.
 	let accept = server.web().expect("an HTTP/3 session").accept.lock().unwrap();
-	assert_eq!(accept.sorter.critical().count(), 1, "the QPACK stream was dropped");
+	assert_eq!(
+		accept.sorter.critical().count(),
+		2,
+		"the control or QPACK stream was dropped"
+	);
 }
 
 /// A stream that stalls partway through its header does not hold off the control stream
@@ -1367,18 +1371,19 @@ async fn handshake_keeps_only_streams_holding_credit() {
 	};
 	assert!(yields >= MANY / web::SORT_BUDGET as usize, "{yields} yields");
 	let (_settings, sorter) = result.unwrap();
-	// One QPACK stream of each type, and the one still mid-header.
-	assert_eq!(sorter.critical().count(), 3);
+	// The control stream, and the one still mid-header. The QPACK ones ended.
+	assert_eq!(sorter.critical().count(), 2);
 	let mut accept = SessionAccept::new(server, SESSION, Arc::new(CloseReason::new(false)), sorter);
 	let mut kept = kio::wait(|waiter| accept.poll_accept_uni(waiter)).await.unwrap();
 	assert_eq!(kept.read_to_end(8).await.unwrap(), b"x");
 	assert!(accept.poll_accept_uni(&Waiter::noop()).is_pending());
 }
 
-/// Bytes the peer leaves on the HTTP/3 streams nobody reads neither keep a stuck window from
-/// evicting the least urgent stream nor get those streams stopped, which would end the connection.
+/// What the peer sends on the HTTP/3 critical streams never holds the connection window, however
+/// much that is, nor keeps a stuck one from evicting the least urgent stream. They stay open, since
+/// stopping one would end the connection.
 #[tokio::test]
-async fn unread_critical_streams_let_a_stuck_window_evict() {
+async fn critical_streams_never_hold_the_window() {
 	use bytes::Buf;
 	use futures::FutureExt;
 
@@ -1388,18 +1393,34 @@ async fn unread_critical_streams_let_a_stuck_window_evict() {
 	transport.limits.receive_window = std::num::NonZeroU64::new(WINDOW as u64);
 	let (client, server, _endpoints, _gate) = gated_pair_with_transport(transport, Default::default()).await;
 
-	// SETTINGS and then a reserved frame, as browsers send, and a QPACK encoder's instructions.
+	// SETTINGS and then a reserved frame, as browsers send, and QPACK instructions.
 	let mut control = Vec::new();
 	let mut settings = web_transport_proto::Settings::default();
 	settings.enable_webtransport(1);
 	settings.encode(&mut control);
 	control.extend_from_slice(&[0x21, 0x02, b'h', b'i']);
-	let critical = [
+	let mut critical = [
 		open_uni(&client, &[0x02, 0x20], false).await.unwrap(),
+		open_uni(&client, &[0x03, 0x40], false).await.unwrap(),
 		open_uni(&client, &control, false).await.unwrap(),
 	];
 	let (_settings, sorter) = Settings::connect(&server).await.unwrap();
-	let mut accept = SessionAccept::new(server, SESSION, Arc::new(CloseReason::new(false)), sorter);
+	let mut accept = SessionAccept::new(server.clone(), SESSION, Arc::new(CloseReason::new(false)), sorter);
+
+	// Each takes several windows, so the writes end only as their credit comes back.
+	let flood = vec![0; 4 * WINDOW];
+	for stream in &mut critical {
+		let mut flooded = std::pin::pin!(async {
+			stream.write_all(&flood[..]).await.unwrap();
+			acked(stream).await;
+		});
+		kio::wait(|waiter| {
+			assert!(accept.poll_accept_uni(waiter).is_pending());
+			waiter.poll_future(flooded.as_mut())
+		})
+		.await;
+	}
+	assert_eq!(server.stats().credit.evicted, 0);
 
 	// Two units arrive in part, and neither has room for the rest.
 	let mut unit = vec![0x40, 0x54, 0x00];

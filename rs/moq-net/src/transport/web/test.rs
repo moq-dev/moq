@@ -25,8 +25,8 @@ struct Pipe {
 	waiters: kio::WaiterList,
 	/// How many times a lease was asked for.
 	reads: usize,
-	/// The window the reader last set.
-	window: Option<u64>,
+	/// The peer writes more as soon as a read empties it.
+	endless: bool,
 }
 
 struct MockRecv {
@@ -78,9 +78,6 @@ impl Lease for MockLease<'_> {
 	fn release(self) {
 		self.recv.ended = self.fin && self.chunks.is_empty();
 	}
-	fn set_window(&mut self, window: u64) {
-		self.recv.pipe.borrow_mut().window = Some(window);
-	}
 }
 
 impl Drop for MockLease<'_> {
@@ -104,6 +101,9 @@ impl Recv for MockRecv {
 		let (chunks, fin) = {
 			let mut pipe = self.pipe.borrow_mut();
 			pipe.reads += 1;
+			if pipe.endless && pipe.chunks.is_empty() {
+				pipe.chunks.push_back(Bytes::from_static(b"more"));
+			}
 			if pipe.reset {
 				return Poll::Ready(Err("reset"));
 			}
@@ -135,6 +135,10 @@ impl Peer {
 			pipe.waiters.take()
 		};
 		waiters.wake();
+	}
+	/// Whether the reader took every byte written so far, which returns its credit.
+	fn is_drained(&self) -> bool {
+		self.pipe.borrow().chunks.is_empty()
 	}
 	fn finish(self) -> Self {
 		self.pipe.borrow_mut().fin = true;
@@ -273,16 +277,10 @@ fn control_keeps_only_streams_holding_credit() {
 	assert_eq!(recv.pipe.borrow().chunks, [&[0x04][..]]);
 	assert!(yields >= least(2 * MANY));
 	assert_eq!(
-		sorter.critical().collect::<Vec<_>>(),
-		[qpack[0].id, qpack[1].id, partial.id],
+		sorter.critical().collect::<BTreeSet<_>>(),
+		[qpack[0].id, qpack[1].id, partial.id].into(),
 		"the first of each, and what may yet be one"
 	);
-	// Nobody reads them to their end, so they give way in a stuck window.
-	assert_eq!(recv.pipe.borrow().window, Some(0));
-	for peer in &qpack {
-		assert_eq!(peer.pipe.borrow().window, Some(0));
-	}
-	assert_eq!(partial.pipe.borrow().window, None, "still being read");
 	assert!(kept.iter().all(|id| !conn.dropped.borrow().contains(id)));
 
 	// The session skips a bounded number of those kept per poll too.
@@ -321,7 +319,143 @@ fn a_poll_reads_a_bounded_number_of_partial_headers() {
 	assert_eq!(reads() - before, 2 * MANY, "every header is read in the end");
 	assert_eq!(sorter.critical().count(), MANY);
 	// A byte left on its stream would keep the receive buffer it came in.
-	assert!(peers.iter().all(|peer| peer.pipe.borrow().chunks.is_empty()));
+	assert!(peers.iter().all(Peer::is_drained));
+}
+
+/// The control and QPACK streams a session holds, with their peer's halves and the sorter's IDs
+/// for them.
+fn critical_streams(conn: &Mock, sorter: &mut Sorter<Mock>) -> [Peer; 3] {
+	let peers = [conn.uni(&[0x02]), conn.uni(&[0x03]), conn.uni(&[0x00, 0x04])];
+	let mut control = drive(|waiter| sorter.poll_control(conn, waiter))
+		.1
+		.expect("the control stream")
+		.unwrap();
+	assert!(sorter.poll_accept_uni(conn, SESSION, &Waiter::noop()).is_pending());
+	// The transport reads the SETTINGS, however much else came with them.
+	let Poll::Ready(Ok(mut lease)) = control.poll_lease(&Waiter::noop(), 1) else {
+		panic!("no SETTINGS");
+	};
+	lease.advance(1);
+	lease.release();
+	sorter.keep_control(control);
+	peers
+}
+
+/// Whatever the peer goes on sending on a critical stream wakes the accept, which discards it
+/// without polling the others, or holding off the streams of the session.
+#[test]
+fn critical_streams_are_drained() {
+	let conn = Mock::default();
+	let mut sorter = Sorter::default();
+	let peers = critical_streams(&conn, &mut sorter);
+	let ids: BTreeSet<_> = peers.iter().map(|peer| peer.id).collect();
+	let reads = || peers.each_ref().map(|peer| peer.pipe.borrow().reads);
+
+	let wakes = Arc::new(Wakes::default());
+	let waiter = Waiter::new(Waker::from(wakes.clone()));
+	for _ in 0..3 {
+		for (i, peer) in peers.iter().enumerate() {
+			while sorter.poll_accept_uni(&conn, SESSION, &waiter).is_pending() && wakes.0.swap(0, Ordering::SeqCst) > 0
+			{
+			}
+			let before = reads();
+			peer.write(&[0; 1000]);
+			peer.write(&[0; 1000]);
+			assert!(wakes.0.load(Ordering::SeqCst) > 0, "the accept slept through it");
+			let own = conn.uni(OWN_UNI);
+			let Poll::Ready(Ok(recv)) = sorter.poll_accept_uni(&conn, SESSION, &waiter) else {
+				panic!("a critical stream held off the session's");
+			};
+			assert_eq!(recv.id, own.id);
+			assert!(peer.is_drained(), "a stream that keeps arriving held off the credit");
+			let after = reads();
+			for other in (0..peers.len()).filter(|other| *other != i) {
+				assert_eq!(after[other], before[other], "nothing arrived there");
+			}
+		}
+	}
+	assert_eq!(sorter.critical().collect::<BTreeSet<_>>(), ids);
+	assert!(ids.is_disjoint(&conn.dropped.borrow()));
+}
+
+/// One poll takes a bounded amount from a critical stream that never runs dry, and goes on
+/// sorting.
+#[test]
+fn a_critical_flood_does_not_hold_the_poll() {
+	let conn = Mock::default();
+	let mut sorter = Sorter::default();
+	let peers = critical_streams(&conn, &mut sorter);
+	for peer in &peers {
+		peer.pipe.borrow_mut().endless = true;
+	}
+	let skipped = MANY;
+	for _ in 0..skipped {
+		conn.uni(&[0x21]).finish();
+	}
+	let own = conn.uni(OWN_UNI);
+	let mut polls = 0;
+	let recv = loop {
+		polls += 1;
+		if let Poll::Ready(recv) = sorter.poll_accept_uni(&conn, SESSION, &Waiter::noop()) {
+			break recv.unwrap();
+		}
+	};
+	assert_eq!(recv.id, own.id);
+	assert_eq!(polls, least(skipped + 1) + 1, "the flood cost the session polls");
+}
+
+/// A critical stream the peer ended is let go, and only its type may open again.
+#[test]
+fn an_ended_critical_stream_is_let_go() {
+	for reset in [false, true] {
+		let conn = Mock::default();
+		let mut sorter = Sorter::default();
+		let [encoder, decoder, control] = critical_streams(&conn, &mut sorter);
+		let second = conn.uni(&[0x03]);
+		encoder.write(b"last");
+		encoder.pipe.borrow_mut().reset = reset;
+		let encoder = encoder.finish();
+		assert!(
+			drive(|waiter| sorter.poll_accept_uni(&conn, SESSION, waiter))
+				.1
+				.is_none()
+		);
+		assert!(reset || encoder.is_drained());
+		assert_eq!(*conn.dropped.borrow(), [encoder.id, second.id].into());
+
+		let encoder = conn.uni(&[0x02, b'x']);
+		assert!(
+			drive(|waiter| sorter.poll_accept_uni(&conn, SESSION, waiter))
+				.1
+				.is_none()
+		);
+		assert!(encoder.is_drained());
+		assert_eq!(
+			sorter.critical().collect::<BTreeSet<_>>(),
+			[encoder.id, decoder.id, control.id].into()
+		);
+	}
+}
+
+/// Each byte of a header is taken as it arrives, so one that stalls holds no credit.
+#[test]
+fn a_partial_header_leaves_nothing_unread() {
+	let conn = Mock::default();
+	let mut sorter = Sorter::default();
+	let peer = conn.uni(&[]);
+	let header = [0xc0, 0, 0, 0, 0, 0, 0, 0x54, 0xc0, 0, 0, 0, 0, 0, 0];
+	for byte in header {
+		peer.write(&[byte]);
+		assert!(
+			drive(|waiter| sorter.poll_accept_uni(&conn, SESSION, waiter))
+				.1
+				.is_none()
+		);
+		assert!(peer.is_drained());
+	}
+	peer.write(&[0x04]);
+	let recv = drive(|waiter| sorter.poll_accept_uni(&conn, SESSION, waiter)).1;
+	assert_eq!(recv.unwrap().unwrap().id, peer.id);
 }
 
 /// A drain is ready only once every arrival is sorted, however many polls that takes.

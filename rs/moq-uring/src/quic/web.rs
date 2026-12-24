@@ -82,9 +82,9 @@ pub struct Request {
 	rest: BytesMut,
 	/// The peer's streams, which the session goes on sorting.
 	sorter: Sorter,
-	/// Both control streams, held open for the session's life: closing one
-	/// reads as tearing the H3 connection down.
-	control: (driver_send::Stream, driver_recv::Stream),
+	/// Our control stream, held open for the session's life: closing it
+	/// reads as tearing the H3 connection down. The sorter holds the peer's.
+	control: driver_send::Stream,
 }
 
 /// Closes a connection whose handshake was abandoned, disarmed once the peer
@@ -174,6 +174,7 @@ impl Request {
 		if settings.supports_webtransport() == 0 {
 			return Err(HandshakeError::Unsupported.into());
 		}
+		sorter.keep_control(peer_control);
 
 		// The CONNECT request rides the client's first bidirectional stream,
 		// which arrives first: QUIC creates lower-numbered streams
@@ -189,7 +190,7 @@ impl Request {
 			recv,
 			rest,
 			sorter,
-			control: (control, peer_control),
+			control,
 		})
 	}
 
@@ -352,8 +353,8 @@ impl Web {
 
 struct State {
 	sorter: Sorter,
-	/// Our control stream and the peer's, held open.
-	control: (driver_send::Stream, driver_recv::Stream),
+	/// Our control stream, held open.
+	control: driver_send::Stream,
 	/// The CONNECT stream's send half; taken exactly once by the close path.
 	connect_send: Option<driver_send::Stream>,
 }
@@ -978,10 +979,9 @@ fn abandon_quiesce(conn: &Connection, web: &Web, connect: super::stream::Id) {
 	conn.abandon_quiesce(http3_code(WT_SESSION_GONE), &keep);
 }
 
-// The streams a quiesce spares: `connect`, both control streams, and those the sorter does.
+// The streams a quiesce spares: `connect`, our control stream, and those the sorter does.
 fn quiesce_keep(state: &State, connect: super::stream::Id) -> Vec<super::stream::Id> {
-	let (ours, peer) = &state.control;
-	[connect, ours.id(), peer.id()]
+	[connect, state.control.id()]
 		.into_iter()
 		.chain(state.sorter.critical())
 		.collect()
