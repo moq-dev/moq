@@ -48,7 +48,7 @@ Sync commit: `bdda60ac0cf0442dc0bea01e6a315b034165a841`, plus a finished track's
 | `rs/moq-net/src/model/resume.rs` `Producer::splice`, `serve_from`, `Producer::end`, `Phase::Finished` | `Serve`, `FrontFinish`, `FrontFail` |
 | `rs/moq-net/src/model/track/state.rs` `is_complete`, `may_land`; `rs/moq-net/src/model/track.rs` `max_key`; `rs/moq-net/src/model/track/consumer.rs` `Consumer::latest_key`, `Consumer::poll_arrived`; `rs/moq-net/src/model/track/subscriber.rs` `track::Subscriber::has_unread_group`; `rs/moq-net/src/model/track/producer.rs` `Producer::finish_shared` | `Seal`, `Held`, `MayLand`, `Latest`, `Landed`, `HasUnread`, `Settle` |
 | `rs/moq-net/src/model/track/state.rs` `evict_group` | `Evict`, `Arrived` |
-| `rs/moq-net/src/model/resume/reader.rs` `Reader::skipped_in`; `rs/moq-net/src/model/resume/copy.rs` `Copy::skipped_in`; `rs/moq-net/src/model/skips.rs` `Skips::learn` (via `Harvest::release` on switch and release, excluding drop polls) | `Known`, `kept` in `Serve`, `Sync` and `LetGo` |
+| `rs/moq-net/src/model/resume/reader.rs` `Reader::skipped_in`, `settle_spans`; `rs/moq-net/src/model/resume/copy.rs` `Copy::skipped_in`; `rs/moq-net/src/model/skips.rs` `Skips::learn` (via `Harvest::release` on switch and release, excluding drop polls) | `Known`, `kept` in `Serve`, `Sync` and `LetGo` |
 | `rs/moq-net/src/model/track/state.rs` `skip_groups` | `Skip` |
 
 ## Not covered

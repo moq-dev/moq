@@ -7,6 +7,8 @@ use super::*;
 use crate::{SessionError, Timestamp, broadcast};
 
 #[cfg(feature = "async")]
+mod roamed;
+#[cfg(feature = "async")]
 mod stale_model;
 
 #[test]

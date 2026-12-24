@@ -330,6 +330,8 @@ Take(r, b) ==
 \* (`Copy::skipped_in` clips to `Copy::end`), which `Reader::let_go` takes once,
 \* from every copy it holds, as `Retain::skipped`, and every skip a copy it
 \* replaced or let go of declared, whole (`kept`, the logical track's `Skips`).
+\* A key inside the span of a group some copy holds whole is one too, since no route starts a
+\* group there; the code looks only once an end is declared (`Reader::settle_spans`).
 Known(r) == r.kept \cup UNION {{g \in trk[r.copies[i].t].skp : g < End(r.copies[i])} : i \in 1 .. Len(r.copies)}
 
 \* `Copy::retains` for a replaced copy: "wait" while it may still deliver a

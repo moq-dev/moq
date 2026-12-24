@@ -107,6 +107,7 @@ mod remove_fetch;
 mod replacement;
 mod request_caps;
 mod request_sync;
+mod roamed_finish;
 mod rooted_depth;
 mod route_acceptance;
 mod route_audit;

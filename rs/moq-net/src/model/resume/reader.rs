@@ -765,10 +765,15 @@ impl Reader {
 			.filter(|copy| copy.done.is_none())
 			.filter_map(|copy| copy.end())
 			.max();
-		let skipped = match capped {
+		let mut skipped = match capped {
 			Some(end) => self.skipped_in(self.groups.0..end, waiter),
 			None => RangeSet::new(),
 		};
+		// Only the end of the track waits on every key, so until one is declared this spares the
+		// walk of each copy.
+		if let Some(end) = capped.filter(|_| self.declared.is_some()) {
+			self.settle_spans(&mut skipped, self.groups.0..end, delivered, waiter);
+		}
 		let reader = Retain {
 			groups: self.groups,
 			window: &self.window,
@@ -1227,6 +1232,39 @@ impl Reader {
 			open.remove(run.clone());
 		}
 		self.outside_spans(open)
+	}
+
+	/// Add to `settled` the keys of `groups` that `delivered` lacks inside the span of a group any
+	/// copy holds whole: its end proves no group starts there, on every route. Parks `waiter` on
+	/// the open groups that may yet end past a key left, which wake no track.
+	fn settle_spans(
+		&mut self,
+		settled: &mut RangeSet<u64>,
+		groups: std::ops::Range<u64>,
+		delivered: &Delivered,
+		waiter: &kio::Waiter,
+	) {
+		let mut inside: RangeSet<u64> = (self.window().runs(groups.start))
+			.take_while(|run| *run.start() < groups.end)
+			.flat_map(|run| delivered.gaps(*run.start()..run.end().saturating_add(1).min(groups.end)))
+			.collect();
+		for run in settled.iter() {
+			inside.remove(run.clone());
+		}
+		// Watched around each run: the lowest may be one no copy waits on, such as history before the
+		// first group. A group ending while this looks is judged again.
+		let open = loop {
+			let open = self.outside_spans(inside.clone());
+			let ended = (open.iter())
+				.any(|run| (self.copies.iter()).any(|copy| copy.track.poll_whole_around(run.start, waiter).is_some()));
+			if !ended {
+				break open;
+			}
+		};
+		for run in open.iter() {
+			inside.remove(run.clone());
+		}
+		settled.extend(inside.iter().cloned());
 	}
 
 	/// The keys of `open` outside the span of every group held whole, where one may still start.
