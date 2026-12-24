@@ -2,7 +2,7 @@
 
 ## Goal
 
-The Instructions workflow (`.github/workflows/instructions.yml`) becomes a `batch`-tier suite of the 6-hour Nightly batches. On each run it counts its range: the commits since its checkpoint, which the batch step hands it. It counts the range's base and head under `swole sim`, on the counted targets whose packages the range changed.
+The Instructions workflow (`.github/workflows/instructions.yml`) becomes a `batch`-tier suite of the daily Nightly batches. On each run it counts its range: the commits since its checkpoint, which the batch step hands it. It counts the range's base and head under `swole sim`, on the counted targets whose packages the range changed.
 
 For each row that rose more than 1% (or a sampled row that rose beyond its spread), it runs `git bisect run` across the batch range over `swole sim --benchmarks <regressed> --allow-missing --report <report.json>` (exiting 125 on unmeasurable steps) to find the first bad commit and the PR that landed it. The suite then fails, with each culprit PR, its moved rows, and swole's table and moved functions in the job summary and an artifact.
 

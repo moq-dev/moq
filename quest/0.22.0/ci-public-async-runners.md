@@ -34,4 +34,4 @@ Implementation:
 ## Related
 
 - [20-minute release checks](/quest/0.24/release-checks-fast.md) - signal-only nightly batching (#10164)
-- [6-hour signal-only batches](/quest/0.24/nightly-batch.md) - cadence and batching for scheduled workflows
+- [Daily signal-only batches](/quest/0.24/nightly-batch.md) - cadence and batching for scheduled workflows

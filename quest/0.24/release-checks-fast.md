@@ -14,7 +14,7 @@ Decided 2026-12-01 (maintainer, cross-repo release model, [kixel-ai/quest#1154](
 
 Carried from 2026-11-30 (maintainer, [kixel-ai/quest#1150](https://github.com/kixel-ai/quest/pull/1150)): the Windows PC takes public release candidates' Windows legs, and macOS release legs stay on hosted runners.
 
-Decided 2026-12-01 (maintainer, `/quest-import` of [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)): ✅ keep the plan: 6-hour signal-only batches, and one reusable `release-checks.yml` of about 20 minutes that `release`'s merge queue and the publishers run on every candidate (rejected: dropping it and keeping today's `nightly.yml` and `release-gate.yml`). This quest closes the issue once the release checks, the batches, Cache's cadence, and the x86_64 macOS drop it requires have landed.
+Decided 2026-12-01 (maintainer, `/quest-import` of [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)): ✅ keep the plan: signal-only batches (daily since 2026-12-23), and one reusable `release-checks.yml` of about 20 minutes that `release`'s merge queue and the publishers run on every candidate (rejected: dropping it and keeping today's `nightly.yml` and `release-gate.yml`). This quest closes the issue once the release checks, the batches, Cache's cadence, and the x86_64 macOS drop it requires have landed.
 
 Agent: m3, in the ci epic, since a slow release check blocks no release. Features finishes inside its job limit stayed in m0, since a Features run cancelled at its limit fails every candidate.
 
