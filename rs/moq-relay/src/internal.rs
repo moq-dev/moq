@@ -371,7 +371,7 @@ impl Internal {
 			crate::listener::Config {
 				health,
 				timeout,
-				admission: None,
+				shutdown: None,
 			},
 			InternalAcceptor,
 		)?

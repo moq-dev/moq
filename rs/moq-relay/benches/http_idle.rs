@@ -10,6 +10,22 @@
 #[path = "../src/listener/idle.rs"]
 mod idle;
 
+/// What `idle` takes from the relay's drain, which no listener here joins.
+mod shutdown {
+	#[derive(Clone)]
+	pub enum Observer {}
+	pub enum ServingHttp {}
+
+	impl Observer {
+		pub fn serve_http(&self) -> ServingHttp {
+			match *self {}
+		}
+		pub fn is_draining(&self) -> bool {
+			match *self {}
+		}
+	}
+}
+
 use axum::{
 	body::Body,
 	http::{Request, Response},
@@ -119,6 +135,7 @@ fn idle(held: Held) -> Idle {
 		let acceptor = idle::Acceptor {
 			inner: DefaultAcceptor::new(),
 			timeout: Some(std::time::Duration::from_secs(30)),
+			shutdown: None,
 		};
 		let mut clients = Vec::new();
 		let mut peers = Vec::new();
@@ -215,14 +232,14 @@ mod http_admission {
 
 	#[bench(args = shapes(), setup = admission)]
 	fn plain(admission: &Admission) {
-		let accepted = idle::Admission::new(admission.admission.enter().unwrap());
+		let accepted = idle::Admission::new(admission.admission.enter().unwrap(), None);
 		drop(black_box(accepted.take().unwrap()));
 	}
 
 	#[bench(args = shapes(), setup = admission)]
 	fn upgrade(admission: &Admission) {
-		let accepted = idle::Admission::new(admission.admission.enter().unwrap());
-		let request = idle::Admission::new(accepted.take().unwrap());
+		let accepted = idle::Admission::new(admission.admission.enter().unwrap(), None);
+		let request = idle::Admission::new(accepted.take().unwrap(), None);
 		drop(black_box(request.take().unwrap()));
 	}
 }

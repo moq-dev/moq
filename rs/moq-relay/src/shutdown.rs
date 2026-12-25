@@ -11,6 +11,10 @@
 //! or until the shared deadline. The deadline cuts what is still pending and
 //! closes every established session left, then waits for those to finish their
 //! cleanup: the lease's `end`, reported to the decider.
+//!
+//! A public HTTP request holds the drain too, until its response body ends or the
+//! deadline passes, so the relay's final stats count what it read. A connection
+//! idle between requests holds nothing.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -149,7 +153,8 @@ pub struct Drained {
 	pub forced_links: usize,
 	/// Sessions closed strictly before the deadline and still reporting their end at it.
 	pub ending: usize,
-	/// Time from the trigger until admission ended and every counted session left.
+	/// Time from the trigger until admission ended, every counted session left, and the
+	/// HTTP responses in flight ended or reached the deadline.
 	pub elapsed: Duration,
 }
 
@@ -165,8 +170,13 @@ struct State {
 	ending: usize,
 	/// Dialed cluster links in `tally.open`, so the rest are accepted sessions.
 	links: usize,
-	/// The most recent counted session finished reporting.
+	/// Public HTTP requests whose response has not ended.
+	http: usize,
+	/// The most recent counted session finished reporting, or HTTP response ended.
 	last_left: Option<Instant>,
+	/// Set by the first observer to see the drain end. HTTP requests keep coming after
+	/// that, and must not change what a later observer reads.
+	drained: Option<Drained>,
 }
 
 #[derive(Clone, Copy)]
@@ -296,6 +306,11 @@ impl Observer {
 		self.rx.borrow().map(|window| window.deadline)
 	}
 
+	/// Whether the drain window has ended.
+	fn is_expired(&self) -> bool {
+		self.deadline().is_some_and(|deadline| Instant::now() >= deadline)
+	}
+
 	/// Whether this drain has started, or on a relay with a
 	/// [separate peer drain](crate::Config::cluster_shutdown), the external one.
 	pub(crate) fn is_draining(&self) -> bool {
@@ -328,7 +343,7 @@ impl Observer {
 	}
 
 	fn serve_as(&self, role: Role) -> Serving {
-		let counted = self.deadline().is_none_or(|deadline| Instant::now() < deadline);
+		let counted = !self.is_expired();
 		if counted {
 			self.state.send_modify(|state| {
 				state.tally.open += 1;
@@ -347,6 +362,17 @@ impl Observer {
 		}
 	}
 
+	/// Count a public HTTP request until the returned guard drops, so the drain waits for
+	/// its response, though never past the deadline: nothing closes one still running then.
+	pub(crate) fn serve_http(&self) -> ServingHttp {
+		// Waiters only ask whether any is in flight.
+		self.state.send_if_modified(|state| {
+			state.http += 1;
+			state.http == 1
+		});
+		ServingHttp(self.clone())
+	}
+
 	pub(crate) fn with_external(mut self, external: &Self) -> Self {
 		self.external = Some(Arc::new(external.clone()));
 		self
@@ -356,31 +382,40 @@ impl Observer {
 		self.external.as_deref().unwrap_or(self)
 	}
 
+	/// Whether an accepted session is open, or an HTTP response is in flight before the
+	/// deadline.
+	fn is_serving(&self) -> bool {
+		let state = *self.state.borrow();
+		state.tally.open > state.links || (state.http > 0 && !self.is_expired())
+	}
+
+	/// Wait until accepted sessions and HTTP responses are (`open`) or are not in flight.
+	///
 	/// During overlapping drains, a dialed link still carries the publishers
 	/// accepted under either observer. Watch both until the last one leaves.
 	async fn wait_accepted(&self, open: bool) {
-		let accepted = |state: &State| state.tally.open > state.links;
-		let mut peers = self.state.subscribe();
-		let Some(external) = &self.external else {
-			let _ = peers.wait_for(|state| accepted(state) == open).await;
-			return;
-		};
-		let mut clients = external.state.subscribe();
+		let clients = self.clients();
+		let mut peer_changes = self.state.subscribe();
+		let mut client_changes = clients.state.subscribe();
 		loop {
-			let peer_open = accepted(&peers.borrow_and_update());
-			let client_open = accepted(&clients.borrow_and_update());
-			if (peer_open || client_open) == open {
+			peer_changes.borrow_and_update();
+			client_changes.borrow_and_update();
+			if (self.is_serving() || clients.is_serving()) == open {
 				return;
 			}
 			tokio::select! {
-				_ = peers.changed() => {}
-				_ = clients.changed() => {}
+				_ = peer_changes.changed() => {}
+				_ = client_changes.changed() => {}
+				// A deadline stops the HTTP responses under it from counting.
+				() = self.expired(), if !self.is_expired() => {}
+				() = clients.expired(), if !clients.is_expired() => {}
 			}
 		}
 	}
 
-	/// Resolve the first time this drain has started with no accepted session left, on
-	/// the external drain either. Never resolves for [`disabled`](Self::disabled) handles.
+	/// Resolve the first time this drain has started with no accepted session or HTTP
+	/// response left, on the external drain either. Never resolves for
+	/// [`disabled`](Self::disabled) handles.
 	pub(crate) async fn accepted_left(mut self) {
 		self.started().await;
 		self.wait_accepted(false).await;
@@ -415,7 +450,7 @@ impl Observer {
 	/// Resolve once the drain is over and return the final [`Drained`] tally:
 	/// every admitted connection has left, refusing any that arrives after that,
 	/// or the deadline passed and every established session it closed has
-	/// reported its end.
+	/// reported its end. A public HTTP response in flight holds it too, until the deadline.
 	///
 	/// Pure observation with no logging side effects; [`Relay::run`](crate::Relay::run)
 	/// logs the drain outcome once. Multiple observers may await this and receive
@@ -435,21 +470,33 @@ impl Observer {
 		// Either way, wait for the counted sessions: past the deadline they are still
 		// reporting their end, and before it one served without an admission still
 		// holds the drain. Sessions served after the deadline are not counted, so
-		// this only falls.
-		let mut state = self.state.subscribe();
-		// The sender lives in `self`, so this cannot close.
-		let state = *state
-			.wait_for(|state| state.tally == Tally::default())
-			.await
-			.expect("sender held");
+		// this only falls. HTTP responses hold it only until then.
+		let mut changes = self.state.subscribe();
+		let left = |state: &State| state.drained.is_some() || state.tally == Tally::default();
+		// The sender lives in `self`, so neither wait can close.
+		tokio::select! {
+			biased;
+			_ = changes.wait_for(|state| state.drained.is_some() || (left(state) && state.http == 0)) => {}
+			() = self.expired() => {}
+		}
+		let state = *changes.wait_for(left).await.expect("sender held");
 
-		let ended = wait_ended.max(state.last_left.unwrap_or(window.started));
-		Drained {
+		let mut ended = wait_ended.max(state.last_left.unwrap_or(window.started));
+		if state.http > 0 {
+			ended = ended.max(window.deadline);
+		}
+		let mut drained = Drained {
 			forced: state.forced,
 			forced_links: state.forced_links,
 			ending: state.ending,
 			elapsed: ended.saturating_duration_since(window.started),
-		}
+		};
+		self.state.send_if_modified(|state| {
+			let first = state.drained.is_none();
+			drained = *state.drained.get_or_insert(drained);
+			first
+		});
+		drained
 	}
 
 	/// How many accepted sessions the drain deadline force-closed, by the grant tier each held
@@ -653,6 +700,22 @@ pub struct Serving {
 	/// The tier of the session's grant, once [`admitted`](Self::admitted) names its lease.
 	tier: Option<LiveTier>,
 	pub(crate) shutdown: Observer,
+}
+
+/// A public HTTP request the drain waits on, from [`Observer::serve_http`].
+#[must_use = "the drain stops waiting for the response once this drops"]
+pub(crate) struct ServingHttp(Observer);
+
+impl Drop for ServingHttp {
+	fn drop(&mut self) {
+		// The drain stopped waiting at its deadline.
+		let left = self.0.deadline().map(|deadline| Instant::now().min(deadline));
+		self.0.state.send_if_modified(|state| {
+			state.http -= 1;
+			state.last_left = state.last_left.max(left);
+			state.http == 0
+		});
+	}
 }
 
 /// Only dialed links count in [`State::links`]. Accepted links keep them open
@@ -1450,6 +1513,63 @@ mod tests {
 			.expect("the drain waited on a dial that carries nothing");
 		drop(dial);
 		assert!(established.await.unwrap().is_err(), "the first dial outlived the drain");
+	}
+
+	/// The drain, and the last word of the stats, wait for an HTTP response in flight.
+	#[kio::test]
+	async fn an_http_response_holds_the_drain() {
+		use futures::FutureExt;
+		let (trigger, shutdown) = Observer::new(Duration::from_secs(10));
+		let first = shutdown.serve_http();
+		trigger.start();
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		// One that starts during the drain holds it as well.
+		let second = shutdown.serve_http();
+		drop(first);
+		assert!(shutdown.drained().now_or_never().is_none());
+		assert!(shutdown.clone().accepted_left().now_or_never().is_none());
+		assert_eq!(shutdown.tally(), Tally::default(), "a response is no session");
+
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		drop(second);
+		shutdown.clone().accepted_left().await;
+		let drained = shutdown.drained().await;
+		assert_eq!((drained.forced, drained.elapsed), (0, Duration::from_secs(2)));
+
+		// The listener outlives the drain, whose outcome is settled.
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		let _late = shutdown.serve_http();
+		let again = shutdown.drained().now_or_never();
+		assert_eq!(again, Some(drained), "a late request changed the outcome");
+	}
+
+	/// A stalled response holds the drain to its deadline and no further.
+	#[kio::test]
+	async fn a_stalled_http_response_ends_with_the_deadline() {
+		let window = Duration::from_secs(10);
+		let (trigger, shutdown) = Observer::new(window);
+		let _stalled = shutdown.serve_http();
+		trigger.start();
+		let started = Instant::now();
+		let ((), drained) = tokio::join!(shutdown.clone().accepted_left(), shutdown.drained());
+		assert_eq!(started.elapsed(), window);
+		assert_eq!((drained.forced, drained.elapsed), (0, window));
+	}
+
+	/// Peer links wait for the responses of both drains, each until its own deadline.
+	#[kio::test]
+	async fn a_peer_drain_waits_for_external_responses() {
+		use futures::FutureExt;
+		let (stop, external) = Observer::new(Duration::from_secs(1));
+		let (trigger, peers) = Observer::new(Duration::from_secs(10));
+		let peers = peers.with_external(&external);
+		let _stalled = external.serve_http();
+		trigger.start();
+		assert!(peers.clone().accepted_left().now_or_never().is_none());
+		stop.start();
+		let started = Instant::now();
+		peers.accepted_left().await;
+		assert_eq!(started.elapsed(), Duration::from_secs(1));
 	}
 
 	#[tokio::test(start_paused = true)]

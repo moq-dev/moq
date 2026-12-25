@@ -560,7 +560,7 @@ impl Relay {
 	/// The stats producer, for publishing extra counters through the same registry.
 	/// The cluster holds it, so publishing lasts as long as the cluster and its
 	/// driver do, whether or not this handle is cloned, or until the relay's final
-	/// drain finds every accepted session gone.
+	/// drain finds every accepted session gone and no public HTTP response in flight.
 	pub fn stats(&self) -> &moq_stats::Producer {
 		&self.cluster.shared.stats_producer
 	}
@@ -653,8 +653,8 @@ impl Relay {
 	/// the cluster, and serve both HTTP surfaces. Notifies systemd once
 	/// everything is up. Returns once a drain started by a signal (see
 	/// [`Self::with_signals`]) or [`shutdown::Trigger::start`] ends, as soon as
-	/// every session has left or at the drain deadline, with every listener
-	/// released and every worker joined. With [`Config::cluster_shutdown`], waits
+	/// every session has left and every public HTTP response has ended, or at the
+	/// drain deadline, with every listener released and every worker joined. With [`Config::cluster_shutdown`], waits
 	/// for both drains, keeping the cluster running between them.
 	///
 	/// This is also the embedding loop. Extra routes go on via [`Self::with_web`]

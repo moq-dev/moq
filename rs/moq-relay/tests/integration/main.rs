@@ -37,6 +37,7 @@ mod docs;
 #[cfg(feature = "test-support")]
 mod drain;
 mod drain_dialed;
+mod drain_http;
 mod egress;
 mod embed;
 // `kio::clock::sim::Replay` seeds each case through glibc's `getrandom`.

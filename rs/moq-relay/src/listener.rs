@@ -246,7 +246,7 @@ impl axum::extract::connect_info::Connected<Peer> for SocketAddr {
 pub(crate) struct Listener {
 	inner: TcpListener,
 	health: Health,
-	admission: Option<moq_tokio::server::Admission>,
+	shutdown: Option<crate::shutdown::Observer>,
 }
 
 impl Listener {
@@ -255,12 +255,12 @@ impl Listener {
 	pub(crate) fn new(
 		listener: std::net::TcpListener,
 		health: Health,
-		admission: Option<moq_tokio::server::Admission>,
+		shutdown: Option<crate::shutdown::Observer>,
 	) -> io::Result<Self> {
 		Ok(Self {
 			inner: TcpListener::from_std(listener)?,
 			health,
-			admission,
+			shutdown,
 		})
 	}
 }
@@ -268,8 +268,10 @@ impl Listener {
 /// Policy shared by the public and internal HTTP listeners.
 pub(crate) struct Config {
 	pub health: Health,
-	/// Count public web sockets from TCP accept through their first request.
-	pub admission: Option<moq_tokio::server::Admission>,
+	/// The drain a public listener takes part in: it counts web sockets from TCP accept
+	/// through their first request and each request through its response, and has
+	/// connections close once it starts.
+	pub shutdown: Option<crate::shutdown::Observer>,
 	pub timeout: Option<Duration>,
 }
 
@@ -281,13 +283,11 @@ pub(crate) fn server<A>(listener: std::net::TcpListener, config: Config, accepto
 	let Config {
 		health,
 		timeout,
-		admission,
+		shutdown,
 	} = config;
-	Ok(Http::new(
-		Listener::new(listener, health, admission)?,
-		timeout,
-		acceptor,
-	))
+	let mut http = Http::new(Listener::new(listener, health, shutdown.clone())?, timeout, acceptor);
+	http.acceptor.shutdown = shutdown;
+	Ok(http)
 }
 
 /// Serves HTTP on a listener, bounding each connection's progress as [`idle`] describes.
@@ -308,6 +308,7 @@ impl<P: Address, A> Http<P, A> {
 			acceptor: idle::Acceptor {
 				inner: acceptor,
 				timeout,
+				shutdown: None,
 			},
 			builder: idle::builder(timeout),
 		}
@@ -338,6 +339,7 @@ impl<P: Address, A> Http<P, A> {
 			};
 			let accepting = self.acceptor.accept(stream, service);
 			let builder = self.builder.clone();
+			let shutdown = self.acceptor.shutdown.clone();
 			tokio::spawn(crate::task::boxed(async move {
 				let (stream, service) = match accepting.await {
 					Ok(accepted) => accepted,
@@ -346,9 +348,26 @@ impl<P: Address, A> Http<P, A> {
 						return;
 					}
 				};
-				let served = builder
-					.serve_connection_with_upgrades(TokioIo::new(stream), TowerToHyperService::new(service))
-					.await;
+				let closable = stream.closable();
+				let connection =
+					builder.serve_connection_with_upgrades(TokioIo::new(stream), TowerToHyperService::new(service));
+				tokio::pin!(connection);
+				let goaway = async {
+					match shutdown {
+						Some(mut shutdown) => shutdown.started().await,
+						None => std::future::pending().await,
+					}
+					closable.await;
+				};
+				let served = tokio::select! {
+					biased;
+					served = connection.as_mut() => served,
+					() = goaway => {
+						// Responses in flight still finish.
+						connection.as_mut().graceful_shutdown();
+						connection.await
+					}
+				};
 				if let Err(err) = served {
 					tracing::debug!(%err, "HTTP connection failed");
 				}
@@ -364,7 +383,7 @@ impl AddrListener<Accepted, Peer> for Listener {
 		Ok(Self {
 			inner: TcpListener::bind(addr.0).await?,
 			health: Health::new("tcp"),
-			admission: None,
+			shutdown: None,
 		})
 	}
 
@@ -386,11 +405,10 @@ impl AddrListener<Accepted, Peer> for Listener {
 					}
 					// Enter before returning the socket: axum_server spawns the TLS
 					// acceptor, and waiting for that task would leave an uncounted gap.
-					let admission = self
-						.admission
-						.as_ref()
-						.and_then(|admission| admission.enter())
-						.map(Admission::new);
+					let admission = self.shutdown.as_ref().and_then(|shutdown| {
+						let active = shutdown.admission.enter()?;
+						Some(Admission::new(active, Some(shutdown.serve_http())))
+					});
 					self.health.accepted();
 					return Ok((Accepted { stream, admission }, Peer(peer)));
 				}

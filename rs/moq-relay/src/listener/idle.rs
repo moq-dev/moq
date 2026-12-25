@@ -13,7 +13,7 @@
 
 use axum::{
 	body::Body,
-	http::{Request, Response, Version},
+	http::{HeaderValue, Request, Response, StatusCode, Version, header},
 };
 use axum_server::accept::Accept;
 use bytes::Bytes;
@@ -31,17 +31,31 @@ use std::{
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tower_service::Service;
 
+use crate::shutdown::{Observer, ServingHttp};
+
 /// A connection's accept guard, handed off once to a WebSocket upgrade.
+///
+/// Until then the connection also counts as an HTTP response, so the final stats wait for a
+/// first request still arriving: its own count starts before this ends.
 #[derive(Clone)]
-pub(crate) struct Admission(Arc<Mutex<Option<moq_tokio::server::Admitted>>>);
+pub(crate) struct Admission(Arc<Mutex<Option<Arriving>>>);
+
+struct Arriving {
+	active: moq_tokio::server::Admitted,
+	_serving: Option<ServingHttp>,
+}
 
 impl Admission {
-	pub(crate) fn new(active: moq_tokio::server::Admitted) -> Self {
-		Self(Arc::new(Mutex::new(Some(active))))
+	pub(crate) fn new(active: moq_tokio::server::Admitted, serving: Option<ServingHttp>) -> Self {
+		Self(Arc::new(Mutex::new(Some(Arriving {
+			active,
+			_serving: serving,
+		}))))
 	}
 
 	pub(crate) fn take(&self) -> Option<moq_tokio::server::Admitted> {
-		self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+		let taken = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+		taken.map(|arriving| arriving.active)
 	}
 }
 
@@ -49,6 +63,8 @@ impl Admission {
 pub(crate) struct Acceptor<A> {
 	pub inner: A,
 	pub timeout: Option<Duration>,
+	/// The drain that waits for each response.
+	pub shutdown: Option<Observer>,
 }
 
 impl<I, S, A> Accept<I, S> for Acceptor<A>
@@ -64,6 +80,7 @@ where
 	fn accept(&self, stream: I, service: S) -> Self::Future {
 		let accepted = self.inner.accept(stream, service);
 		let timeout = self.timeout;
+		let shutdown = self.shutdown.clone();
 		// The clock starts at accept, so a peer that stalls the inner (TLS) handshake
 		// is bounded by the same deadline as one that stalls its first request.
 		let since = Instant::now();
@@ -76,12 +93,16 @@ where
 			};
 			let state = Arc::new(State {
 				timeout,
+				shutdown,
 				activity: Mutex::new(Activity {
 					active: 0,
 					since,
 					http1: false,
+					streaming: false,
+					unflushed: None,
 				}),
 				wake: AtomicWaker::new(),
+				http2: Default::default(),
 			});
 			let timer = Box::pin(kio::clock::sleep(Duration::ZERO));
 			Ok((
@@ -106,11 +127,18 @@ struct Activity {
 	/// Every byte written to an HTTP/1 connection belongs to a response, where HTTP/2 also
 	/// writes PINGs, so only there does a write count as progress.
 	http1: bool,
+	/// An HTTP/1 response is under way, past its headers.
+	streaming: bool,
+	/// Holds the drain for an HTTP/1 response hyper has taken all of, until the socket has too.
+	unflushed: Option<ServingHttp>,
 }
 struct State {
 	timeout: Option<Duration>,
+	shutdown: Option<Observer>,
 	activity: Mutex<Activity>,
 	wake: AtomicWaker,
+	/// Notified by each HTTP/2 request.
+	http2: tokio::sync::Notify,
 }
 
 impl State {
@@ -129,7 +157,10 @@ impl State {
 	}
 }
 
-struct Active(Arc<State>);
+struct Active {
+	state: Arc<State>,
+	serving: Option<ServingHttp>,
+}
 impl Active {
 	fn new(state: Arc<State>, version: Version) -> Self {
 		let mut activity = state.lock();
@@ -137,18 +168,26 @@ impl Active {
 		activity.http1 = version < Version::HTTP_2;
 		drop(activity);
 		state.wake.wake();
-		Self(state)
+		if version == Version::HTTP_2 {
+			state.http2.notify_one();
+		}
+		let serving = state.shutdown.as_ref().map(Observer::serve_http);
+		Self { state, serving }
 	}
 }
 impl Drop for Active {
 	fn drop(&mut self) {
-		let mut activity = self.0.lock();
+		let mut activity = self.state.lock();
 		activity.active -= 1;
 		if activity.active == 0 {
 			activity.since = Instant::now();
 		}
+		if activity.http1 {
+			activity.streaming = false;
+			activity.unflushed = self.serving.take();
+		}
 		drop(activity);
-		self.0.wake.wake();
+		self.state.wake.wake();
 	}
 }
 
@@ -170,7 +209,9 @@ where
 		self.inner.poll_ready(cx)
 	}
 	fn call(&mut self, request: Request<B>) -> Self::Future {
-		let active = Active::new(self.state.clone(), request.version());
+		let version = request.version();
+		let state = self.state.clone();
+		let active = Active::new(state.clone(), version);
 		let timeout = self.state.timeout;
 		let response = self.inner.call(request.map(|body| RequestBody {
 			body,
@@ -178,7 +219,15 @@ where
 			timer: None,
 		}));
 		Box::pin(async move {
-			let response = response.await?;
+			let mut response = response.await?;
+			// HTTP/2 has no such header: the listener sends a GOAWAY instead.
+			if version < Version::HTTP_2
+				&& response.status() != StatusCode::SWITCHING_PROTOCOLS
+				&& state.shutdown.as_ref().is_some_and(Observer::is_draining)
+			{
+				let close = HeaderValue::from_static("close");
+				response.headers_mut().insert(header::CONNECTION, close);
+			}
 			let sending = STREAM.try_with(Clone::clone).ok();
 			Ok(response.map(|body| {
 				if body.is_end_stream() {
@@ -195,10 +244,13 @@ where
 					}),
 					// An HTTP/1 connection carries one response at a time, so its socket already
 					// tells whether the client takes it.
-					None => Body::new(ResponseBody {
-						body,
-						active: Some(active),
-					}),
+					None => {
+						state.lock().streaming = true;
+						Body::new(ResponseBody {
+							body,
+							active: Some(active),
+						})
+					}
 				}
 			}))
 		})
@@ -255,6 +307,8 @@ impl http_body::Body for ResponseBody {
 	) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
 		let frame = Pin::new(&mut self.body).poll_frame(cx);
 		if matches!(frame, Poll::Ready(None | Some(Err(_)))) || self.body.is_end_stream() {
+			// First, so whatever dropping it meters is recorded before the drain moves on.
+			self.body = Body::empty();
 			self.active = None;
 		}
 		frame
@@ -290,7 +344,7 @@ where
 {
 	fn execute(&self, stream: F) {
 		let stream: BoxFuture<'static, ()> = match self.timeout {
-			None => Box::pin(stream),
+			None => Box::pin(STREAM.scope(Default::default(), stream)),
 			Some(timeout) => {
 				let sending = Arc::new(Sending::default());
 				Box::pin(Stalling {
@@ -493,6 +547,19 @@ impl<I> Io<I> {
 		self.inner
 	}
 
+	/// Resolve once hyper can shut the connection down without cutting anything: during an
+	/// HTTP/1 response, whose headers may have gone out with no `Connection: close`, or after
+	/// an HTTP/2 request. hyper closes an HTTP/1 connection between responses at once, though
+	/// it may be sending a request that upgrades.
+	pub(crate) fn closable(&self) -> impl Future<Output = ()> + Send + use<I> {
+		let state = self.state.clone();
+		async move {
+			if !state.lock().streaming {
+				state.http2.notified().await;
+			}
+		}
+	}
+
 	fn poll_deadline(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
 		self.state.wake.register(cx.waker());
 		let Some(at) = self.state.deadline(self.blocked) else {
@@ -545,6 +612,10 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for Io<I> {
 	fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
 		self.poll_deadline(cx)?;
 		let result = Pin::new(&mut self.inner).poll_flush(cx);
+		if result.is_ready() {
+			// Dropped once unlocked: it wakes the drain.
+			let _flushed = self.state.lock().unflushed.take();
+		}
 		self.track(cx, result)
 	}
 	fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

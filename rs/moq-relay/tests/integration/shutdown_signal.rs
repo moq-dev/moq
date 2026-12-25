@@ -357,19 +357,20 @@ async fn a_drain_ends_once_every_session_leaves_inner() {
 
 	let left = connect(&client(Vec::new()), port).await;
 	let straggler = straggler(port, &mut shutdown).await;
-	let mut probes = Vec::new();
-	for port in [web, internal] {
-		let mut probe = Probe::connect(port).await;
+	let mut public = Probe::connect(web).await;
+	let mut private = Probe::connect(internal).await;
+	for probe in [&mut public, &mut private] {
 		assert_eq!(probe.get("/ready").await, (200, "ok\n".into()));
 		assert_eq!(probe.get("/health").await, (200, "ok\n".into()));
-		probes.push(probe);
 	}
 	trigger.start();
-	for probe in &mut probes {
-		assert_eq!(probe.get("/health").await, (200, "ok\n".into()));
-		assert_eq!(probe.get("/ready").await, (503, "draining\n".into()));
-		probe.closed().await;
-	}
+	// Every public answer closes its connection now, where the internal listener closes only
+	// on the one that says to look elsewhere.
+	assert_eq!(public.get("/health").await, (200, "ok\n".into()));
+	public.closed().await;
+	assert_eq!(private.get("/health").await, (200, "ok\n".into()));
+	assert_eq!(private.get("/ready").await, (503, "draining\n".into()));
+	private.closed().await;
 
 	// The one-shot client leaves on its GOAWAY; the straggler is still draining.
 	kio::clock::timeout(Duration::from_secs(5), left.closed())

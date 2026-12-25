@@ -560,7 +560,7 @@ impl Web {
 				crate::listener::Config {
 					health: health.clone(),
 					timeout: state.timeout,
-					admission: Some(state.shutdown.admission.clone()),
+					shutdown: Some(state.shutdown.clone()),
 				},
 				WebAcceptor::plain(ws, rtmp.clone(), state.clone()),
 			)?;
@@ -579,7 +579,7 @@ impl Web {
 				crate::listener::Config {
 					health: health.clone(),
 					timeout: state.timeout,
-					admission: Some(state.shutdown.admission.clone()),
+					shutdown: Some(state.shutdown.clone()),
 				},
 				WebAcceptor::tls(tls, ws, rtmp, state.clone()),
 			)?;
@@ -922,7 +922,8 @@ where
 					.get(http::header::UPGRADE)
 					.is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"));
 			if upgrade {
-				req.extensions_mut().insert(crate::listener::Admission::new(active));
+				req.extensions_mut()
+					.insert(crate::listener::Admission::new(active, None));
 			}
 		}
 
@@ -3080,6 +3081,11 @@ mod tests {
 				.unwrap();
 			web.holds_drain();
 			web.trigger.start();
+			let stats = web.shutdown.clone().accepted_left();
+			assert!(
+				futures::FutureExt::now_or_never(stats).is_none(),
+				"the final stats left out a request still arriving"
+			);
 			socket_step(web.stream.write_all(b"\r\n")).await.unwrap();
 			socket_step(web.running).await.unwrap().unwrap();
 		}
@@ -3108,12 +3114,12 @@ mod tests {
 				.with_no_client_auth();
 			client.alpn_protocols = vec![b"h2".to_vec()];
 			let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
-			let admission = moq_tokio::server::Admission::default();
+			let (_trigger, shutdown) = crate::shutdown::Observer::new(DRAIN_WINDOW);
+			let admission = shutdown.admission().clone();
 			let bound = moq_tokio::bind::tcp("127.0.0.1:0".parse().unwrap()).unwrap();
 			let addr = bound.local_addr().unwrap();
 			let listener =
-				crate::listener::Listener::new(bound, moq_tokio::accept::Health::new("h2"), Some(admission.clone()))
-					.unwrap();
+				crate::listener::Listener::new(bound, moq_tokio::accept::Health::new("h2"), Some(shutdown)).unwrap();
 			let ((accepted, _), connected) =
 				socket_step(async { tokio::try_join!(listener.accept_stream(), tokio::net::TcpStream::connect(addr)) })
 					.await

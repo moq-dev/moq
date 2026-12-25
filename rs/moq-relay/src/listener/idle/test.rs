@@ -9,6 +9,7 @@ async fn pair(timeout: Option<Duration>) -> (Io<tokio::io::DuplexStream>, tokio:
 	let acceptor = Acceptor {
 		inner: axum_server::accept::DefaultAcceptor::new(),
 		timeout,
+		shutdown: None,
 	};
 	let (io, service) = acceptor.accept(server, ()).await.unwrap();
 	(io, client, service.state)
@@ -33,6 +34,7 @@ async fn a_stalled_handshake_counts_toward_idle() {
 	let acceptor = Acceptor {
 		inner: Stalled,
 		timeout: Some(TIMEOUT),
+		shutdown: None,
 	};
 	let start = Instant::now();
 	let result = kio::clock::timeout(TIMEOUT * 2, acceptor.accept(server, ()))
@@ -98,6 +100,7 @@ async fn http2_pings_and_partial_headers_do_not_extend_idle() {
 		let acceptor = Acceptor {
 			inner: axum_server::accept::DefaultAcceptor::new(),
 			timeout: Some(TIMEOUT),
+			shutdown: None,
 		};
 		let (started_tx, started_rx) = tokio::sync::oneshot::channel();
 		let started = Arc::new(Mutex::new(Some(started_tx)));
@@ -205,6 +208,7 @@ async fn serve(router: Router, buffer: usize) -> (tokio::io::DuplexStream, tokio
 	let acceptor = Acceptor {
 		inner: axum_server::accept::DefaultAcceptor::new(),
 		timeout: Some(TIMEOUT),
+		shutdown: None,
 	};
 	let (io, service) = acceptor.accept(server, router).await.unwrap();
 	let serving = tokio::spawn(crate::task::boxed(async move {

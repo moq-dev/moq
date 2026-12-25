@@ -129,7 +129,7 @@ pub struct Config {
 	/// after their lease asks them to reconnect, e.g. "10s" or "500ms". The first
 	/// signal sends every session a GOAWAY and waits up to this long for clients
 	/// to reconnect elsewhere before force-closing them, exiting as soon as they
-	/// have all left; a second signal exits immediately. A lease revoked with
+	/// have all left and the public HTTP responses in flight have ended; a second signal exits immediately. A lease revoked with
 	/// `reconnect` drains its session the same way while the relay keeps running.
 	/// Zero closes sessions at once on shutdown, with no GOAWAY they would have no
 	/// time to act on; a reconnect closes its session at once with `GoawayTimeout`,

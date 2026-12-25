@@ -23,6 +23,8 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// One relay running on the test runtime.
 struct Node {
 	port: u16,
+	/// The public HTTP listener, which also serves [`embedded`].
+	http: std::net::SocketAddr,
 	stats: Registry,
 	origin: moq_net::origin::Producer,
 	cluster: moq_relay::cluster::Cluster,
@@ -40,6 +42,7 @@ impl Node {
 		let mut config = crate::relay_config();
 		config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
 		config.listen.tls.generate = vec!["localhost".into()];
+		config.web.http.listen = Some("127.0.0.1:0".parse().unwrap());
 		config.drain_timeout = Some(drain.into());
 		// Counted, but published only once.
 		config.stats.mode = Some(moq_relay::stats::Mode::Full);
@@ -76,10 +79,13 @@ impl Node {
 		let trigger = relay.shutdown_trigger().clone();
 		let shutdown = relay.shutdown().clone();
 		let ready = relay.ready();
-		let running = tokio::spawn(relay.run());
+		let http = relay.web_addrs().http.expect("bound HTTP");
+		let web = relay.web().routes().merge(embedded(&cluster));
+		let running = tokio::spawn(relay.with_web(web).run());
 		ready.wait().await.expect("relay ready");
 		Self {
 			port,
+			http,
 			stats,
 			origin,
 			cluster,
@@ -167,6 +173,31 @@ impl Node {
 			.expect("relay task")
 			.expect("relay run");
 	}
+}
+
+/// `/embedded/<broadcast>`, an embedder's route streaming the newest group of `video`. Like a
+/// pooled HLS origin, it meters every request through one session that outlives them all.
+fn embedded(cluster: &moq_relay::cluster::Cluster) -> axum::Router {
+	let cluster = cluster.clone();
+	let pool = std::sync::LazyLock::new(move || {
+		let stats = cluster.stats.tier(Default::default());
+		let session = moq_net::stats::SessionInfo::new(moq_net::Path::from_static("pool"));
+		cluster.origin.consume().with_stats(stats.session(session))
+	});
+	let pool = std::sync::Arc::new(pool);
+	let serve = async move |axum::extract::Path(name): axum::extract::Path<String>| {
+		let broadcast = pool.follow(name, None).unwrap().available().await.unwrap().unwrap();
+		let mut track = broadcast.track("video").unwrap().subscribe(None).await.unwrap();
+		let group = track.recv_group().await.unwrap().unwrap();
+		axum::body::Body::from_stream(futures::stream::try_unfold(
+			(track, group),
+			async |(track, mut group)| {
+				let frame = group.read_frame().await?;
+				Ok::<_, moq_net::Error>(frame.map(|frame| (frame.payload, (track, group))))
+			},
+		))
+	};
+	axum::Router::new().route("/embedded/{name}", axum::routing::get(serve))
 }
 
 /// A and C linked, then L dialing both and draining over `drain`, with a reader at A
@@ -391,12 +422,9 @@ async fn a_dialed_link_announces_until_the_relays_publishers_leave() {
 	a.stop().await;
 }
 
-/// Drain L, which publishes a client's broadcast over the link it dialed to A, while a
-/// collector at A reads L's stats over that link. The stats last until the client leaves,
-/// then end with its final counters, which frees the link for L to exit. The client closes
-/// cleanly, or `crashes`.
-async fn stats_end_with_the_accepted_sessions(a: &Node, l: Node, drain: Duration, crashes: bool) {
-	// Only its first frame is published on the interval, which outlasts the test.
+/// A collector at A reading L's stats over the link between them, past their first frame: the
+/// only one published on the interval, which outlasts the test.
+async fn collect(a: &Node) -> moq_stats::consume::TotalsConsumer {
 	let mut stats = a.origin.consume().follow(".stats/node/l", None).unwrap();
 	let stats = kio::clock::timeout(TIMEOUT, stats.available())
 		.await
@@ -409,6 +437,27 @@ async fn stats_end_with_the_accepted_sessions(a: &Node, l: Node, drain: Duration
 		.expect("no first frame")
 		.expect("the read failed")
 		.expect("the stats ended");
+	totals
+}
+
+/// The final frame, once the stats end.
+async fn last_frame(mut totals: moq_stats::consume::TotalsConsumer) -> moq_stats::TotalsFrame {
+	kio::clock::timeout(TIMEOUT, async {
+		let last = totals.next().await.expect("the read failed");
+		assert!(totals.next().await.unwrap().is_none(), "more than one final frame");
+		last
+	})
+	.await
+	.expect("the stats never ended")
+	.expect("no final frame")
+}
+
+/// Drain L, which publishes a client's broadcast over the link it dialed to A, while a
+/// collector at A reads L's stats over that link. The stats last until the client leaves,
+/// then end with its final counters, which frees the link for L to exit. The client closes
+/// cleanly, or `crashes`.
+async fn stats_end_with_the_accepted_sessions(a: &Node, l: Node, drain: Duration, crashes: bool) {
+	let mut totals = collect(a).await;
 
 	let (publisher, _broadcast) = publisher(l.port, "p").await;
 	a.learns("p").await;
@@ -425,14 +474,7 @@ async fn stats_end_with_the_accepted_sessions(a: &Node, l: Node, drain: Duration
 		true => publisher.abort(moq_net::Error::Session(moq_net::SessionError::Internal)),
 		false => publisher.close().await.expect("publisher closes"),
 	}
-	let last = kio::clock::timeout(TIMEOUT, async {
-		let last = totals.next().await.expect("the read failed");
-		assert!(totals.next().await.unwrap().is_none(), "more than one final frame");
-		last
-	})
-	.await
-	.expect("the stats never ended")
-	.expect("no final frame");
+	let last = last_frame(totals).await;
 	let mut sessions = moq_net::stats::Presence::default();
 	for totals in last.values() {
 		sessions.add(totals.sessions);
@@ -513,4 +555,74 @@ async fn a_stats_collector_frees_an_embedder_dialed_link() {
 	link.await.expect("link task").expect("link drained");
 	let _ = served.await.expect("served");
 	a.stop().await;
+}
+
+/// An HTTP response still streaming when L drains, with no session left on it, is in L's final
+/// stats, which end once it does.
+async fn http_reads_reach_the_final_stats(path: &str) -> moq_stats::Totals {
+	const DRAIN: Duration = Duration::from_secs(600);
+	kio::clock::host_time(); // real relays on real sockets
+	moq_tokio::crypto::install_default();
+
+	let a = Node::start("a", &[], Duration::ZERO).await;
+	let l = Node::start("l", &[a.port], DRAIN).await;
+	let mut totals = collect(&a).await;
+
+	let broadcast = l.publish("v");
+	let track = broadcast.broadcast().create_track("video", timed()).unwrap();
+	let frame = |at, payload: &'static [u8]| Frame::new(moq_net::Timestamp::from_millis(at).unwrap(), payload);
+	let mut group = track.append_group(frame(1, b"before")).unwrap();
+	let mut response = kio::clock::timeout(TIMEOUT, reqwest::get(format!("http://{}{path}", l.http)))
+		.await
+		.expect("no response")
+		.expect("request");
+	assert_eq!(response.status(), 200);
+	assert_eq!(response.chunk().await.unwrap().unwrap(), "before");
+
+	let started = kio::clock::now();
+	l.trigger.start();
+	a.drains("v").await;
+	assert!(
+		futures::FutureExt::now_or_never(totals.next()).is_none(),
+		"stats moved under a response"
+	);
+	assert!(!l.running.is_finished(), "L exited under a response");
+
+	group.write_frame(frame(2, b"after")).unwrap();
+	group.finish().unwrap();
+	let rest = kio::clock::timeout(TIMEOUT, response.bytes())
+		.await
+		.expect("body stalled");
+	assert_eq!(rest.unwrap(), "after");
+
+	let mut sum = moq_stats::Totals::default();
+	for totals in last_frame(totals).await.values() {
+		sum.add(*totals);
+	}
+	l.stop().await;
+	assert!(started.elapsed() < DRAIN, "L held its link to the deadline");
+	a.stop().await;
+	sum
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fetch_reaches_the_final_stats() {
+	let totals = http_reads_reach_the_final_stats("/fetch/v/video").await;
+	assert_eq!(totals.sessions.requests, 1, "{totals:?}");
+	let served = totals.publisher;
+	assert!(
+		served.bytes >= 11 && served.frames >= 2 && served.groups >= 1,
+		"{served:?}"
+	);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_embedded_http_read_reaches_the_final_stats() {
+	let totals = http_reads_reach_the_final_stats("/embedded/v").await;
+	assert_eq!(totals.sessions.requests, 0, "{totals:?}");
+	let served = totals.publisher;
+	assert!(
+		served.bytes >= 11 && served.frames >= 2 && served.groups >= 1,
+		"{served:?}"
+	);
 }
