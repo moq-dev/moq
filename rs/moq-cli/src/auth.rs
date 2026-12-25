@@ -18,23 +18,17 @@ pub struct Args {
 }
 
 impl Args {
-	/// Run the requested command, writing the key, token, or payload to the chosen
-	/// destination (stdout by default). `serve` runs until SIGINT or SIGTERM.
-	///
-	/// `cli` holds the settings the command line gave, which `serve` layers over its file.
-	pub async fn run(self, cli: &usage_rs::config::CliLayer) -> anyhow::Result<()> {
+	/// Whether this subcommand runs a multi-threaded HTTP server (`auth serve`) rather than
+	/// a single-request client call (`sessions` / `revalidate`).
+	pub fn needs_multi_thread(&self) -> bool {
+		matches!(self.command, Command::Serve(_))
+	}
+
+	/// Run purely local synchronous subcommands (`generate`, `sign`, `verify`, `public`) without
+	/// starting a Tokio runtime or initializing rustls. Returns `Ok(Some(self))` for async
+	/// subcommands (`serve`, `sessions`, `revalidate`).
+	pub fn try_run_sync(self) -> anyhow::Result<Option<Self>> {
 		match self.command {
-			// A container runs `moq` as PID 1, where a signal without a handler is
-			// dropped. Only `serve` races one: `sign` and `verify` block on stdin, so a
-			// handler would swallow the signal that used to end them. The handlers are
-			// installed before `serve` logs that it is listening.
-			Command::Serve(serve) => {
-				let mut signals = crate::Signals::new()?;
-				tokio::select! {
-					() = signals.recv() => {}
-					res = serve.run(cli) => res?,
-				}
-			}
 			Command::Generate {
 				algorithm,
 				id,
@@ -94,6 +88,7 @@ impl Args {
 					out.write(public)?;
 				}
 				output.write(&key)?;
+				Ok(None)
 			}
 
 			Command::Sign {
@@ -128,6 +123,7 @@ impl Args {
 
 				let token = key.sign(&payload)?;
 				println!("{token}");
+				Ok(None)
 			}
 
 			Command::Verify { key, token } => {
@@ -139,6 +135,7 @@ impl Args {
 				let payload = key.verify(&token)?;
 
 				println!("{}", serde_json::to_string_pretty(&payload)?);
+				Ok(None)
 			}
 
 			Command::Public { key, out } => {
@@ -160,10 +157,36 @@ impl Args {
 					anyhow::bail!("--out must not name the private key from --key");
 				}
 				output.write(&public)?;
+				Ok(None)
 			}
 
+			other => Ok(Some(Self { command: other })),
+		}
+	}
+
+	/// Run the requested command, writing the key, token, or payload to the chosen
+	/// destination (stdout by default). `serve` runs until SIGINT or SIGTERM.
+	///
+	/// `cli` holds the settings the command line gave, which `serve` layers over its file.
+	pub async fn run(self, cli: &usage_rs::config::CliLayer) -> anyhow::Result<()> {
+		let Some(this) = self.try_run_sync()? else {
+			return Ok(());
+		};
+		match this.command {
+			// A container runs `moq` as PID 1, where a signal without a handler is
+			// dropped. Only `serve` races one: `sign` and `verify` block on stdin, so a
+			// handler would swallow the signal that used to end them. The handlers are
+			// installed before `serve` logs that it is listening.
+			Command::Serve(serve) => {
+				let mut signals = crate::Signals::new()?;
+				tokio::select! {
+					() = signals.recv() => {}
+					res = serve.run(cli) => res?,
+				}
+			}
 			Command::Sessions(filter) => filter.get("/sessions").await?,
 			Command::Revalidate(filter) => filter.post("/sessions/revalidate").await?,
+			_ => unreachable!("synchronous subcommands return in try_run_sync"),
 		}
 
 		Ok(())

@@ -167,20 +167,8 @@ fn owns<T: usage_rs::spec::CommandArgs>(flag: &usage_rs::Flag<'_>) -> bool {
 }
 
 impl Invocation {
-	/// Parse the process arguments, exiting with Usage's rendered message on error.
-	///
-	/// Async because a completion request is answered first, and the capture
-	/// completers enumerate devices asynchronously (see [`crate::complete`]).
-	pub async fn parse() -> Self {
-		let args: Vec<OsString> = std::env::args_os().collect();
-		// `#[usage(completion)]` installs the `__complete_word__` interception in the
-		// generated `Cli::parse()`, which the stage grammar cannot use: without this
-		// the request reaches the ordinary grammar and is refused. Recognized before
-		// the split on `--`, because a completion is not a command this binary runs.
-		if let Some(reply) = crate::complete::answer(args.get(1..).unwrap_or_default()).await {
-			print!("{reply}");
-			std::process::exit(0);
-		}
+	/// Parse the given arguments synchronously, exiting with Usage's rendered message on error.
+	pub fn parse_from(args: Vec<OsString>) -> Self {
 		match Self::try_parse_from(args) {
 			Ok(parsed) => parsed,
 			Err(err) => err.exit(),

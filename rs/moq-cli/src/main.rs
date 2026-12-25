@@ -383,13 +383,121 @@ async fn drain(shutdown: Shutdown, signals: &mut Signals) {
 	}
 }
 
-fn main() -> anyhow::Result<()> {
-	let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-	let result = runtime.block_on(run());
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Runtime {
+	CurrentThread,
+	MultiThread,
+}
+
+fn run_async<F: std::future::Future<Output = anyhow::Result<()>>>(
+	mode: Runtime,
+	make: impl FnOnce() -> F,
+) -> anyhow::Result<()> {
+	let runtime = match mode {
+		Runtime::CurrentThread => tokio::runtime::Builder::new_current_thread().enable_all().build()?,
+		Runtime::MultiThread => tokio::runtime::Builder::new_multi_thread().enable_all().build()?,
+	};
+	let result = runtime.block_on(boxed(make));
 	// Tokio's stdin read cannot be cancelled. Async cleanup has finished, so
 	// runtime teardown must not wait for a pipe its producer still holds open.
 	runtime.shutdown_background();
 	result
+}
+
+fn runtime_for_network_stages(stages: &[Command]) -> Runtime {
+	match stages {
+		[Command::Fetch(_)] | [Command::Announced(_)] => Runtime::CurrentThread,
+		_ => Runtime::MultiThread,
+	}
+}
+
+fn main() -> anyhow::Result<()> {
+	let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+
+	// `#[usage(completion)]` installs the `__complete_word__` interception in the
+	// generated `Cli::parse()`, which the stage grammar cannot use: without this
+	// the request reaches the ordinary grammar and is refused. Recognized before
+	// the split on `--`, because a completion is not a command this binary runs.
+	if let Some(request) = complete::parse(args.get(1..).unwrap_or_default()) {
+		run_async(Runtime::CurrentThread, || async move {
+			print!("{}", complete::answer_request(&request).await);
+			Ok(())
+		})?;
+		std::process::exit(0);
+	}
+
+	// Parse synchronously before building any Tokio runtime or initializing rustls,
+	// so `--version`, `--help`, parse errors, and local verbs spawn zero worker threads.
+	let mut cli = Invocation::parse_from(args);
+
+	// Tracing into the alternate screen corrupts both image placement and the cell diff.
+	let drawing = matches!(cli.stages.as_slice(), [Command::Play(args)] if args.terminal() && !args.files())
+		&& std::io::IsTerminal::is_terminal(&std::io::stderr());
+	if !drawing {
+		cli.log.init()?;
+	}
+	cli.validate()?;
+
+	// The local verbs never touch the network, so answer them before binding any
+	// transport. `validate` has already refused to pair them with another stage, so
+	// the single stage here is the whole invocation.
+	// Taken rather than moved out: the local verbs below still ask `cli` whether the
+	// command line named a MoQ side.
+	let mut stages = std::mem::take(&mut cli.stages);
+	if stages.len() == 1 {
+		match stages.remove(0) {
+			Command::Auth(auth) => {
+				cli.reject("auth")?;
+				let Some(auth) = auth.try_run_sync()? else {
+					return Ok(());
+				};
+				moq_tokio::crypto::install_default();
+				let mode = match auth.needs_multi_thread() {
+					true => Runtime::MultiThread,
+					false => Runtime::CurrentThread,
+				};
+				let settings = &cli.settings;
+				return run_async(mode, || auth.run(settings));
+			}
+			Command::Completion(completion) => {
+				cli.reject("completion")?;
+				return completion.run();
+			}
+			Command::Repair(repair) => {
+				cli.reject("repair")?;
+				return repair.run();
+			}
+			#[cfg(feature = "capture")]
+			Command::Devices => {
+				cli.reject("devices")?;
+				return run_async(Runtime::CurrentThread, devices::run);
+			}
+			// Put it back: it needs the transport bound below.
+			other => stages.push(other),
+		}
+	}
+
+	// `fetch` and `announced` only dial, so an ambient listener or cluster setting they
+	// never use is not validated either.
+	if let [Command::Fetch(_)] = stages.as_slice() {
+		cli.dial_only("fetch", &["--broadcast"])?;
+	} else if let [Command::Announced(_)] = stages.as_slice() {
+		cli.dial_only("announced", &[])?;
+	} else {
+		cli.unserved()?;
+		cli.moq.validate()?;
+	}
+
+	// The transport, reqwest, the HTTP listeners, and object_store all read rustls's process default.
+	moq_tokio::crypto::install_default();
+
+	let mode = runtime_for_network_stages(&stages);
+	let net = Net {
+		quic: cli.moq.quic.clone(),
+	};
+	let moq = cli.moq;
+
+	run_async(mode, move || run_network(moq, stages, net))
 }
 
 #[cfg(test)]
@@ -487,64 +595,7 @@ pub(crate) fn boxed<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pi
 	Box::pin(make())
 }
 
-async fn run() -> anyhow::Result<()> {
-	// The transport, reqwest, the HTTP listeners, and object_store all read rustls's process default.
-	moq_tokio::crypto::install_default();
-
-	let mut cli = boxed(Invocation::parse).await;
-	// Tracing into the alternate screen corrupts both image placement and the cell diff.
-	let drawing = matches!(cli.stages.as_slice(), [Command::Play(args)] if args.terminal() && !args.files())
-		&& std::io::IsTerminal::is_terminal(&std::io::stderr());
-	if !drawing {
-		cli.log.init()?;
-	}
-	cli.validate()?;
-
-	// The local verbs never touch the network, so answer them before binding any
-	// transport. `validate` has already refused to pair them with another stage, so
-	// the single stage here is the whole invocation.
-	// Taken rather than moved out: the local verbs below still ask `cli` whether the
-	// command line named a MoQ side.
-	let mut stages = std::mem::take(&mut cli.stages);
-	if stages.len() == 1 {
-		match stages.remove(0) {
-			Command::Auth(auth) => {
-				cli.reject("auth")?;
-				return boxed(|| auth.run(&cli.settings)).await;
-			}
-			Command::Completion(completion) => {
-				cli.reject("completion")?;
-				return completion.run();
-			}
-			Command::Repair(repair) => {
-				cli.reject("repair")?;
-				return boxed(|| repair.run()).await;
-			}
-			#[cfg(feature = "capture")]
-			Command::Devices => {
-				cli.reject("devices")?;
-				return boxed(devices::run).await;
-			}
-			// Put it back: it needs the transport bound below.
-			other => stages.push(other),
-		}
-	}
-
-	// `fetch` and `announced` only dial, so an ambient listener or cluster setting they
-	// never use is not validated either.
-	if let [Command::Fetch(_)] = stages.as_slice() {
-		cli.dial_only("fetch", &["--broadcast"])?;
-	} else if let [Command::Announced(_)] = stages.as_slice() {
-		cli.dial_only("announced", &[])?;
-	} else {
-		cli.unserved()?;
-		cli.moq.validate()?;
-	}
-
-	let net = Net {
-		quic: cli.moq.quic.clone(),
-	};
-
+async fn run_network(moq: MoqSide, mut stages: Vec<Command>, net: Net) -> anyhow::Result<()> {
 	#[cfg(feature = "jemalloc")]
 	let jemalloc = moq_tokio::jemalloc::run();
 	#[cfg(not(feature = "jemalloc"))]
@@ -555,16 +606,16 @@ async fn run() -> anyhow::Result<()> {
 		// lone one of those runs by itself; everything else is a list of stages.
 		if stages.len() == 1 && !stages[0].is_stageable() {
 			match stages.remove(0) {
-				Command::Fetch(args) => return boxed(|| fetch::run(cli.moq, args, net)).await,
-				Command::Announced(args) => return boxed(|| announced::run(cli.moq, args, net)).await,
-				Command::Play(args) => return boxed(|| run_play(cli.moq, args, net)).await,
+				Command::Fetch(args) => return boxed(|| fetch::run(moq, args, net)).await,
+				Command::Announced(args) => return boxed(|| announced::run(moq, args, net)).await,
+				Command::Play(args) => return boxed(|| run_play(moq, args, net)).await,
 				#[cfg(feature = "transcode")]
-				Command::Transcode(args) => return boxed(|| transcode::run(cli.moq, args, net)).await,
+				Command::Transcode(args) => return boxed(|| transcode::run(moq, args, net)).await,
 				_ => unreachable!("the local verbs returned before the transport was bound"),
 			}
 		}
 
-		boxed(|| run_stages(cli.moq, stages, net)).await
+		boxed(|| run_stages(moq, stages, net)).await
 	});
 
 	tokio::select! {
@@ -2129,5 +2180,29 @@ mod tests {
 			event
 		);
 		assert_eq!(default_ssrc(Some(&url("unix:///run/moq.sock")), "event"), event);
+	}
+
+	#[test]
+	fn runtime_selection_matches_verb_concurrency() {
+		let mode = |argv: &[&str]| {
+			let invocation = Invocation::try_parse_from(argv).unwrap();
+			runtime_for_network_stages(&invocation.stages)
+		};
+		assert_eq!(
+			mode(&["moq", "--connect", "https://relay/live", "fetch", "video"]),
+			Runtime::CurrentThread
+		);
+		assert_eq!(
+			mode(&["moq", "--connect", "https://relay/", "announced"]),
+			Runtime::CurrentThread
+		);
+		assert_eq!(
+			mode(&["moq", "--connect", "https://relay/live", "import", "ts"]),
+			Runtime::MultiThread
+		);
+		assert_eq!(
+			mode(&["moq", "--listen", "[::]:4443", "export", "ts"]),
+			Runtime::MultiThread
+		);
 	}
 }
