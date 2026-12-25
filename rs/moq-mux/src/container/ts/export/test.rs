@@ -30,3 +30,17 @@ async fn a_keyframe_sent_ahead_keeps_the_old_audio_rate() {
 		assert_eq!(export.program.schedule.rate(), expected, "keyframe at {send} ms");
 	}
 }
+
+/// Every frame read under an avcC shares one parse of it.
+#[tokio::test(start_paused = true)]
+async fn a_codec_config_is_parsed_once() {
+	let (mut export, _keep) = super::super::export_test::export_declared(0, &[&[0, 40]]).await;
+	export.next().await.unwrap().unwrap();
+	let track = export.program.tracks.get_mut("video").unwrap();
+	let read = track.record.clone().expect("a frame was read");
+	let next = track.record(StreamType::H264).unwrap().unwrap();
+	assert!(
+		Arc::ptr_eq(&read, &next),
+		"the next frame parsed the codec config again"
+	);
+}

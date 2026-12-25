@@ -381,6 +381,7 @@ impl Avcc {
 /// and any bytes after the PPS array must form a whole High-profile extension.
 fn decode_avcc(avcc: &[u8]) -> Result<mp4_atom::Avcc> {
 	use mp4_atom::Atom;
+	InBandCodec::H264.check_record(avcc)?;
 	mp4_atom::Avcc::decode_body(&mut &avcc[..]).map_err(|err| match err {
 		mp4_atom::Error::UnknownVersion(version) => Error::AvccVersion(version),
 		_ => Error::AvccTruncated,
@@ -497,9 +498,9 @@ pub(crate) fn avcc_params(avcc: &[u8]) -> Result<(usize, Vec<Bytes>)> {
 pub struct Avc1 {
 	avcc: Option<Bytes>,
 	/// The active SPS NALs (from the most recent keyframe that carried them).
-	sps: Vec<Bytes>,
+	sps: ParameterSets,
 	/// The active PPS NALs.
-	pps: Vec<Bytes>,
+	pps: ParameterSets,
 }
 
 impl Default for Avc1 {
@@ -513,8 +514,8 @@ impl Avc1 {
 	pub fn new() -> Self {
 		Self {
 			avcc: None,
-			sps: Vec::new(),
-			pps: Vec::new(),
+			sps: ParameterSets::new(),
+			pps: ParameterSets::new(),
 		}
 	}
 
@@ -563,18 +564,7 @@ impl Avc1 {
 		// set; adopt it so SPS/PPS from a superseded configuration are dropped
 		// rather than lingering in the avcC. Per type, so a frame that updates only
 		// one of SPS/PPS keeps the other.
-		let mut changed = false;
-		let frame_sps: Vec<Bytes> = frame_sps.into_values().collect();
-		if !frame_sps.is_empty() && frame_sps != self.sps {
-			self.sps = frame_sps;
-			changed = true;
-		}
-		let frame_pps: Vec<Bytes> = frame_pps.into_values().collect();
-		if !frame_pps.is_empty() && frame_pps != self.pps {
-			self.pps = frame_pps;
-			changed = true;
-		}
-		if changed {
+		if crate::codec::annexb::adopt_parameter_sets([(&mut self.sps, frame_sps), (&mut self.pps, frame_pps)])? {
 			self.rebuild_avcc()?;
 		}
 
@@ -589,7 +579,8 @@ impl Avc1 {
 		if self.sps.is_empty() || self.pps.is_empty() {
 			return Ok(());
 		}
-		self.avcc = Some(build_avcc(&self.sps, &self.pps)?);
+		let [sps, pps] = [&self.sps, &self.pps].map(|sets| sets.values().cloned().collect::<Vec<_>>());
+		self.avcc = Some(build_avcc(&sps, &pps)?);
 		Ok(())
 	}
 }

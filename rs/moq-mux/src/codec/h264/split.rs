@@ -109,7 +109,10 @@ impl Split {
 		// The init is complete, so its final NAL ends with it.
 		self.end_tail(pts)?;
 		frames.append(&mut self.pending);
-		if InBandCodec::H264.adopt_init(data, &mut [&mut self.sps, &mut self.pps])? {
+		if InBandCodec::H264
+			.adopt_init(data, &mut [&mut self.sps, &mut self.pps])
+			.inspect_err(|_| self.current = Avc3Frame::default())?
+		{
 			self.revision += 1;
 		}
 		Ok(frames)
@@ -248,7 +251,10 @@ impl Split {
 			&mut self.current.chunks,
 			&mut [&mut self.sps, &mut self.pps],
 			&mut [&mut self.current.sps_seen, &mut self.current.pps_seen],
-		)? {
+		)
+		// A refused picture is dropped, or the next one would carry its sets.
+		.inspect_err(|_| self.current = Avc3Frame::default())?
+		{
 			self.revision += 1;
 		}
 		Ok(())

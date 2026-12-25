@@ -46,6 +46,7 @@ use super::{
 };
 use moq_net::Timestamp;
 
+use crate::codec::annexb::InBandCodec;
 use crate::container::Frame;
 
 /// Implicit RTMP track id for a legacy or single-track enhanced tag (which carry
@@ -270,7 +271,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	///
 	/// A malformed or unsupported tag leaves the importer usable, since tags are framed
 	/// independently. A failure to publish, such as a
-	/// [`TimestampRewind`](crate::container::TimestampRewind) from a restarted source,
+	/// [`TimestampRewind`](crate::container::TimestampRewind) from a restarted source, or an H.264
+	/// or H.265 sequence header with more parameter sets than any export takes
+	/// ([`ParameterSetsTooLarge`](crate::codec::annexb::Error::ParameterSetsTooLarge)),
 	/// refuses all later input, so a caller skipping bad tags can tell the two apart by
 	/// whether the next call is refused.
 	///
@@ -728,6 +731,13 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// which holds it until the next keyframe says whether the parameter sets also ride in band.
 	/// A header for another codec replaces the track.
 	fn video_record(&mut self, track_id: u8, fourcc: &[u8; 4], record: &[u8]) -> crate::Result<()> {
+		// No export takes a larger record, so the track could never play: say so to the caller, which
+		// may go on past a malformed header.
+		let codec = match fourcc {
+			b"hvc1" => InBandCodec::H265,
+			_ => InBandCodec::H264,
+		};
+		self.refuse(codec.check_record(record).map_err(Into::into))?;
 		// Validate before touching the track, so a malformed header leaves it as it was.
 		match fourcc {
 			b"hvc1" => drop(crate::codec::h265::config_from_hvcc(record)?),

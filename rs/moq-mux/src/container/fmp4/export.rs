@@ -13,6 +13,7 @@ use crate::container::Frame;
 use crate::container::consumer::Event;
 use crate::container::declared::{self, DeclaredClock};
 use crate::container::fmp4::Error;
+use crate::container::source::check_record;
 use crate::container::{ExportSource, Resume};
 use moq_net::Timestamp;
 
@@ -675,10 +676,13 @@ impl Fmp4Track {
 		if config.is_video() != self.is_video {
 			return Err(Error::TrackChanged(name.to_string()).into());
 		}
-		if let (Rendition::Video(video), Some(subscription)) = (&config, self.subscription_mut())
-			&& !subscription.source.note_catalog(video)
-		{
-			return Err(Error::TrackChanged(name.to_string()).into());
+		if let Rendition::Video(video) = &config {
+			check_record(video)?;
+			if let Some(subscription) = self.subscription_mut()
+				&& !subscription.source.note_catalog(video)
+			{
+				return Err(Error::TrackChanged(name.to_string()).into());
+			}
 		}
 		self.default_frame = config.default_frame();
 		self.config = config;

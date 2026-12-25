@@ -24,6 +24,8 @@ mod input;
 mod join;
 mod lang;
 mod producer;
+#[cfg(test)]
+mod record_test;
 mod source;
 #[cfg(test)]
 pub(crate) mod test_util;

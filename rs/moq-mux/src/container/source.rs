@@ -325,12 +325,13 @@ impl ExportSource {
 			return Ok(None);
 		};
 
+		check_record(config)?;
 		let mut export = Self::new(source, name, target, media, delay);
 		export.transform = transform;
 		export.description = config.description.as_ref().filter(|b| !b.is_empty()).cloned();
 		export.video_codec = Some(config.codec.clone());
 		export.video_dimensions = catalog_dimensions(config);
-		export.resolve_video_dimensions(&[])?;
+		export.resolve_record_dimensions()?;
 		Ok(Some(export))
 	}
 
@@ -865,7 +866,7 @@ impl ExportSource {
 			};
 
 			let Some(transform) = self.transform.as_mut() else {
-				self.resolve_video_dimensions(&frame.payload)?;
+				self.resolve_frame_dimensions(&frame.payload)?;
 				if !fresh {
 					continue;
 				}
@@ -880,13 +881,11 @@ impl ExportSource {
 					// resolved description (it may have just become available)
 					// and pull the next frame.
 					self.absorbed_keyframe = keyframe;
-					self.refresh_description();
-					self.resolve_video_dimensions(&frame.payload)?;
+					self.refresh_description()?;
 					continue;
 				}
 				Some(payload) => {
-					self.refresh_description();
-					self.resolve_video_dimensions(&payload)?;
+					self.refresh_description()?;
 					// A replayed frame still passes the transform, which rebuilds the codec config
 					// from the group's in-band parameter sets, and the geometry from them.
 					if !fresh {
@@ -936,7 +935,7 @@ impl ExportSource {
 		}
 	}
 
-	fn refresh_description(&mut self) {
+	fn refresh_description(&mut self) -> crate::Result<()> {
 		// Track the transform's record even after it is first set: a mid-stream
 		// reconfiguration rebuilds the avcC/hvcC with a new parameter set, and the
 		// muxer re-injects from this on every keyframe, so a stale record would
@@ -946,19 +945,37 @@ impl ExportSource {
 			&& self.description.as_ref() != Some(d)
 		{
 			self.description = Some(d.clone());
+			self.resolve_record_dimensions()?;
 		}
-	}
-
-	fn resolve_video_dimensions(&mut self, payload: &[u8]) -> crate::Result<()> {
-		if self.video_dimensions.is_some() {
-			return Ok(());
-		}
-		let Some(codec) = self.video_codec.as_ref() else {
-			return Ok(());
-		};
-		self.video_dimensions = codec_dimensions(codec, self.description.as_deref(), payload)?;
 		Ok(())
 	}
+
+	/// Read the picture size off a new record, unless one is known.
+	fn resolve_record_dimensions(&mut self) -> crate::Result<()> {
+		if let (None, Some(codec), Some(record)) = (self.video_dimensions, &self.video_codec, &self.description) {
+			self.video_dimensions = record_dimensions(codec, record)?;
+		}
+		Ok(())
+	}
+
+	/// Read the picture size off a frame, unless one is known.
+	fn resolve_frame_dimensions(&mut self, payload: &[u8]) -> crate::Result<()> {
+		if let (None, Some(codec)) = (self.video_dimensions, &self.video_codec) {
+			self.video_dimensions = frame_dimensions(codec, payload)?;
+		}
+		Ok(())
+	}
+}
+
+/// Refuse a rendition whose avcC or hvcC carries more parameter sets than a track may keep, before
+/// an export repeats them, whether or not the export parses the record.
+pub(crate) fn check_record(config: &VideoConfig) -> crate::Result<()> {
+	let codec = match &config.codec {
+		VideoCodec::H264(_) => InBandCodec::H264,
+		VideoCodec::H265(_) => InBandCodec::H265,
+		_ => return Ok(()),
+	};
+	Ok(codec.check_record(config.description.as_deref().unwrap_or_default())?)
 }
 
 pub(crate) fn catalog_dimensions(config: &VideoConfig) -> Option<(u32, u32)> {
@@ -966,21 +983,20 @@ pub(crate) fn catalog_dimensions(config: &VideoConfig) -> Option<(u32, u32)> {
 	(dimensions.0 > 0 && dimensions.1 > 0).then_some(dimensions)
 }
 
-/// Resolve encoded dimensions from codec configuration or an in-band keyframe.
-pub(crate) fn codec_dimensions(
-	codec: &VideoCodec,
-	description: Option<&[u8]>,
-	payload: &[u8],
-) -> crate::Result<Option<(u32, u32)>> {
+/// The picture size an avcC or hvcC states, and `None` for any other record. It parses all of the
+/// record, so a caller asks once for each.
+pub(crate) fn record_dimensions(codec: &VideoCodec, record: &[u8]) -> crate::Result<Option<(u32, u32)>> {
+	Ok(match codec {
+		VideoCodec::H264(_) => catalog_dimensions(&crate::codec::h264::config(record)?),
+		VideoCodec::H265(_) => catalog_dimensions(&crate::codec::h265::config(record)?),
+		_ => None,
+	})
+}
+
+/// The picture size a VP8, VP9 or AV1 keyframe states, and `None` for a frame of any other codec,
+/// whose record states it ([`record_dimensions`]).
+pub(crate) fn frame_dimensions(codec: &VideoCodec, payload: &[u8]) -> crate::Result<Option<(u32, u32)>> {
 	let dimensions = match codec {
-		VideoCodec::H264(_) => match description {
-			Some(description) => catalog_dimensions(&crate::codec::h264::config(description)?),
-			None => None,
-		},
-		VideoCodec::H265(_) => match description {
-			Some(description) => catalog_dimensions(&crate::codec::h265::config(description)?),
-			None => None,
-		},
 		VideoCodec::VP8 if !payload.is_empty() => crate::codec::vp8::FrameHeader::parse(payload)?
 			.dimensions
 			.map(|(width, height)| (u32::from(width), u32::from(height))),

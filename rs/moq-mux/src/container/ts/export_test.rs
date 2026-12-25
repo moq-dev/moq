@@ -14433,3 +14433,23 @@ fn mpegts_catalog_matches_hang_validation() {
 		assert_eq!(valid, case["valid"], "{case}");
 	}
 }
+
+/// A frame waiting to go out counts the config record it was read under against the track's byte
+/// budget.
+#[tokio::test(start_paused = true)]
+async fn waiting_frames_are_charged_their_config_records() {
+	use crate::container::record_test::{LARGE_SPS, changing_records};
+	for reorder in [Some(0), None] {
+		let live = changing_records(reorder);
+		let mut export = open_export(live.source().await, RECORDING_MAX_AGE)
+			.await
+			.unwrap()
+			.with_replay();
+		poll_frames(&mut export);
+		// The record and the Annex-B prefix built from it.
+		let held = export.buffered() * 2 * LARGE_SPS;
+		let budget = crate::jitter::MAX_BYTES;
+		assert!(held <= budget + 2 * LARGE_SPS, "{reorder:?}: {held} bytes held");
+		assert!(held >= budget / 2, "{reorder:?}: {held} bytes held");
+	}
+}

@@ -421,15 +421,11 @@ impl Hvc1 {
 		// set; adopt it so a superseded configuration's VPS/SPS/PPS are dropped
 		// rather than lingering in the hvcC. Per type and layer, so a frame that
 		// updates only one kind or layer keeps the others.
-		let mut changed = false;
-		for (active, frame) in [
+		if crate::codec::annexb::adopt_parameter_sets([
 			(&mut self.vps, frame_vps),
 			(&mut self.sps, frame_sps),
 			(&mut self.pps, frame_pps),
-		] {
-			changed |= crate::codec::annexb::adopt_parameter_sets(active, frame);
-		}
-		if changed {
+		])? {
 			self.rebuild_hvcc()?;
 		}
 
@@ -594,6 +590,7 @@ pub(crate) fn hvcc_params(hvcc: &[u8]) -> Result<(usize, Vec<Bytes>)> {
 /// Decode an HEVCDecoderConfigurationRecord body with mp4-atom.
 fn decode_hvcc(hvcc: &[u8]) -> Result<mp4_atom::Hvcc> {
 	use mp4_atom::Atom;
+	InBandCodec::H265.check_record(hvcc)?;
 	if hvcc.len() < 23 {
 		return Err(Error::HvccTooShort);
 	}

@@ -545,7 +545,7 @@ impl<S: Stream> Export<S> {
 					if !self.header_emitted && track.pending.is_some() {
 						break;
 					}
-					let (arrival, bill) = if let Some(pending) = track.pending.take() {
+					let (mut arrival, bill) = if let Some(pending) = track.pending.take() {
 						pending
 					} else {
 						if track.finished() {
@@ -600,6 +600,8 @@ impl<S: Stream> Export<S> {
 					}
 					let key = (kind, index);
 					let record = track.config_record()?;
+					// The frame holds the record while it waits, so the record counts against the budget too.
+					arrival.bytes += record.as_ref().map_or(0, Bytes::len);
 					if kind == 0 && arrival.item.keyframe {
 						track.start_group(key, arrival.arrived, self.shift, &mut self.jitter)?;
 					}
