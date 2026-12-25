@@ -51,7 +51,7 @@ quiescence.
 Decided 2026-10-08: the CPU and allocation profile merged into the profiling
 recipe (`just bench-profile`), so the relay has one recipe with capture modes; #3199 moved to m2 beside 3200, since it is an
 equally unmeasured ring micro-opt; cache shard was deleted, since #5031's
-profile shows no pool contention.
+profile shows no pool contention (superseded 2026-12-25 for multi-writer ingest by [Shard cache::Pool accounting and track registry across cores](/quest/0.24/perf/cache-pool-sharding.md)).
 
 #3122's per-turn clock read landed in
 [#5926](https://github.com/moq-dev/moq/pull/5926): the io_uring worker is a
