@@ -474,6 +474,37 @@ fn kbr_ignores_a_viewers_rtt_step() {
     }
 }
 
+/// A busy host freezes the sender for most of every 100ms on a fast path. Each stall inflates a
+/// round's RTT and dilutes its delivery rate, but the link never slowed and no queue stands, so
+/// the estimate holds, whether the flow is bulk or application-limited.
+#[test]
+fn kbr_ignores_a_stalled_host() {
+    const FAST: u64 = 12_500_000;
+    // 32 Mbit/s
+    let media = Source::Media {
+        packets: 10,
+        every: ms(3),
+    };
+    for (source, floor) in [(Source::Bulk, FAST * 3 / 4), (media, 10 * MSS * 1000 / 3)] {
+        for stall in [30, 60, 90] {
+            for phase in 0..5 {
+                let mut sim = Variant::Kbr.sim(Link::new(FAST, ms(1)), source);
+                sim.run(secs(1));
+                sim.run(Duration::from_micros(300 * phase));
+                let mut least = u64::MAX;
+                for _ in 0..20 {
+                    sim.stall(ms(stall));
+                    least = least.min(sim.run(ms(100 - stall)).estimate.min);
+                }
+                assert!(
+                    least >= floor,
+                    "{source:?} stalled {stall}ms, phase {phase}: fell to {least}"
+                );
+            }
+        }
+    }
+}
+
 /// Filling the probes with duplicates finds the link the media alone never measures, whether or
 /// not Startup ended, and without a backlog's queue. Nothing asks for them otherwise.
 #[test]

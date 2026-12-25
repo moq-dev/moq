@@ -71,7 +71,3 @@ coalesce queued timestamps naturally as landed groups finish.
    - Run `quest gate cargo test -p moq-net`.
 
 Public API: none. Wire: none.
-
-## Related
-
-- [Prune TrackEntry::capped, cap moq-watch buffer bytes, and bound WEBSOCKET_WON](/quest/0.22.0/rust-bounded-state-leaks.md) - sibling `0.22.0` peer-resource bounding fix in `rs/moq-net`

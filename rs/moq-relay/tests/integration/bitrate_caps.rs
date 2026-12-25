@@ -134,6 +134,27 @@ async fn connect(
 	(connection, producer)
 }
 
+/// Wait for `step` of the transfer on `path`, or fail with what the `[publisher, subscriber]`
+/// sessions had moved, lost, and waited on credit for, so a stall names its side.
+async fn progress<F: std::future::Future>(
+	step: &str,
+	path: &str,
+	sessions: [&moq_tokio::Connection; 2],
+	future: F,
+) -> F::Output {
+	if let Ok(output) = kio::clock::timeout(TIMEOUT, future).await {
+		return output;
+	}
+	// The first read asks each session's driver for a fresh sample.
+	let stalled = sessions.map(|session| session.monitor().stats());
+	kio::clock::sleep(Duration::from_millis(500)).await;
+	let [publisher, subscriber] = sessions.map(|session| session.monitor().stats());
+	panic!(
+		"{step} timeout on {path}\npublisher: {:#?}\nthen: {publisher:#?}\nsubscriber: {:#?}\nthen: {subscriber:#?}",
+		stalled[0], stalled[1]
+	);
+}
+
 /// Publish one [`FRAME`] on `<path>/video` from the host at `publisher`, and how long a
 /// subscriber on the host at `subscriber` takes to read it. Each transfer takes its own
 /// path, so a later one never resolves an earlier publisher's route while it closes.
@@ -157,12 +178,12 @@ async fn transfer(
 		)
 		.expect("create track");
 	let client = dial.client(hosts[0]).with_publisher(&origin);
-	let _publishing = connect(dial, client, admissions, publisher).await;
+	let publishing = connect(dial, client, admissions, publisher).await;
 
 	let subscribing = moq_tokio::origin::spawn();
 	let consumer = subscribing.consume();
 	let client = dial.client(hosts[1]).with_subscriber(subscribing);
-	let _subscribed = connect(dial, client, admissions, subscriber).await;
+	let subscribed = connect(dial, client, admissions, subscriber).await;
 	let broadcast_consumer = kio::clock::timeout(TIMEOUT, consumer.request(path, None))
 		.await
 		.expect("request timeout")
@@ -182,14 +203,13 @@ async fn transfer(
 		))
 		.expect("append group");
 	group.finish().expect("finish group");
-	let mut group = kio::clock::timeout(TIMEOUT, subscription.recv_group())
+	let sessions = [&publishing.0, &subscribed.0];
+	let mut group = progress("recv_group", path, sessions, subscription.recv_group())
 		.await
-		.expect("recv_group timeout")
 		.expect("recv_group failed")
 		.expect("track closed");
-	let frame = kio::clock::timeout(TIMEOUT, group.read_frame())
+	let frame = progress("read_frame", path, sessions, group.read_frame())
 		.await
-		.expect("read_frame timeout")
 		.expect("read_frame failed")
 		.expect("group closed");
 	assert_eq!(frame.payload.len(), FRAME);

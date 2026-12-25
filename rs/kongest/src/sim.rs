@@ -367,6 +367,12 @@ impl Sim {
         self.run_until(limit, done).0
     }
 
+    /// Freezes the sender for `duration`, as a busy host's scheduler does. What arrived meanwhile
+    /// waits, and is handled together once it runs again.
+    pub fn stall(&mut self, duration: Duration) {
+        self.now = self.now.saturating_add(duration);
+    }
+
     fn run_until(
         &mut self,
         limit: Duration,

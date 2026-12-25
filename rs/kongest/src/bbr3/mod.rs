@@ -94,7 +94,8 @@ const DELAY_BETA: f64 = 0.85;
 const STEP_DOWN_RTT_RATIO: f64 = 2.0;
 
 /// Minimum absolute standing queueing delay (`round_min_rtt - min_rtt`) required before the
-/// RTT-based capacity-drop detector acts, preventing low-RTT LAN jitter from tripping it.
+/// RTT-based capacity-drop detector acts, preventing low-RTT LAN jitter from tripping it. The
+/// round's longest silence between ACKs ([`StepDownRound::silence`]) does not count toward it.
 const STEP_DOWN_MIN_QUEUE: Duration = Duration::from_millis(20);
 
 /// A completed round's ceiling delivery rate must sit below this fraction of `BBR.bw` alongside
@@ -571,6 +572,8 @@ pub(crate) struct Bbr3 {
 struct RttStepDown {
     phase: StepDownPhase,
     round: StepDownRound,
+    /// When the latest sampled ACK arrived, in this round or an earlier one.
+    last_ack: Option<Instant>,
 }
 
 /// Lifecycle of the RTT-based lossless capacity-drop detector.
@@ -602,6 +605,10 @@ enum StepDownPhase {
 struct StepDownRound {
     /// The least RTT sampled: the standing queue's floor.
     min_rtt: Option<Duration>,
+    /// The longest an ACK's packet waited with no other ACK arriving. A standing queue keeps
+    /// delivering, so its ACKs arrive throughout the RTT it inflates. A stalled host, at either
+    /// end, hears nothing and then everything at once, so this much of an RTT is no queue.
+    silence: Duration,
     /// The most delivery rate sampled: the bottleneck's ceiling.
     max_bw: f64,
     /// Whether a packet was declared lost.
@@ -620,6 +627,7 @@ impl Default for StepDownRound {
     fn default() -> Self {
         Self {
             min_rtt: None,
+            silence: Duration::ZERO,
             max_bw: 0.0,
             loss: false,
             steady: true,
@@ -2139,6 +2147,10 @@ impl Bbr3 {
         if !rs.rtt.is_zero() {
             detector.round.min_rtt = Some(detector.round.min_rtt.map_or(rs.rtt, |m| m.min(rs.rtt)));
         }
+        let gap = detector.last_ack.replace(now).map_or(rs.rtt, |last| {
+            now.saturating_duration_since(last).min(rs.rtt)
+        });
+        detector.round.silence = detector.round.silence.max(gap);
         detector.round.max_bw = detector.round.max_bw.max(rs.delivery_rate);
         detector.round.steady &= match prior_state {
             BbrState::Startup | BbrState::ProbeBw(ProbeBwSubstate::Up) => rs.is_app_limited,
@@ -2213,7 +2225,10 @@ impl Bbr3 {
             }
             StepDownPhase::Watching => {
                 let queue_grown = round_rtt > min_rtt * STEP_DOWN_RTT_RATIO
-                    && round_min_rtt.saturating_sub(self.min_rtt) > STEP_DOWN_MIN_QUEUE;
+                    && round_min_rtt
+                        .saturating_sub(self.min_rtt)
+                        .saturating_sub(round.silence)
+                        > STEP_DOWN_MIN_QUEUE;
                 let bw_depressed =
                     round.max_bw > 0.0 && round.max_bw < STEP_DOWN_BW_RATIO * self.bw;
                 // The probe itself can leave a queue until its final feedback arrives.
