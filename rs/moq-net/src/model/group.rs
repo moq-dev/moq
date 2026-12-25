@@ -41,7 +41,7 @@ use crate::{
 	util::{SendBox, SendCell},
 };
 use bytes::Bytes;
-#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+#[cfg(feature = "_fuzz")]
 use codec::Release;
 use codec::{Flate, Inflate, InflateBudget, Plain, Source};
 pub use consumer::Consumer;
