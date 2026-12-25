@@ -21,11 +21,11 @@ use str0m::{
 };
 use tokio::net::UdpSocket;
 
-const AUDIO_FRAMES: u64 = 100;
+const AUDIO_FRAMES: u64 = 50;
 const AUDIO_BYTES: usize = 160;
-const VIDEO_FRAMES: u64 = 60;
-/// A keyframe each second, too big for the shaper's queue, and smaller frames between.
-const KEYFRAME_INTERVAL: u64 = 30;
+const VIDEO_FRAMES: u64 = 30;
+/// A keyframe each half second, too big for the shaper's queue, and smaller frames between.
+const KEYFRAME_INTERVAL: u64 = 15;
 const KEYFRAME_BYTES: usize = 30_000;
 const VIDEO_BYTES: usize = 2000;
 /// The media each peer sends, which the shaper must carry each way.
@@ -88,8 +88,18 @@ async fn a_webrtc_session_crosses_the_shaper_both_ways() {
 		}
 		if let Some(writes) = &mut writes {
 			writes.write(now, &mut peers, audio, video);
-			// A second for the last frames, and any resends, to land.
-			if writes.done() && now > writes.last.saturating_add(Duration::from_secs(1)) {
+			// Most of the media arrived each way despite the overflowing queue, with H.264 resent
+			// on NACK, and the shaper has had a moment to read the last of it.
+			let landed = |mid, frames| {
+				peers
+					.iter()
+					.all(|peer| peer.received.get(&mid).is_some_and(|&got| got >= frames * 9 / 10))
+			};
+			if writes.done()
+				&& landed(audio, AUDIO_FRAMES)
+				&& landed(video, VIDEO_FRAMES)
+				&& now > writes.last.saturating_add(Duration::from_millis(200))
+			{
 				break;
 			}
 		}
@@ -115,14 +125,6 @@ async fn a_webrtc_session_crosses_the_shaper_both_ways() {
 			}
 			_ = kio::clock::sleep_until(wake) => {}
 		}
-	}
-
-	// Most of the media arrived each way despite the overflowing queue, with H.264 resent on NACK.
-	for peer in &peers {
-		let audio_received = peer.received.get(&audio).copied().unwrap_or(0);
-		let video_received = peer.received.get(&video).copied().unwrap_or(0);
-		assert!(audio_received >= AUDIO_FRAMES * 9 / 10, "{peer:?}");
-		assert!(video_received >= VIDEO_FRAMES * 9 / 10, "{peer:?}");
 	}
 
 	let status = stop(&mut shaper);

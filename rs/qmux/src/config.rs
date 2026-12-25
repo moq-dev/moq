@@ -269,73 +269,43 @@ mod tests {
 	}
 
 	#[test]
-	fn datagrams_are_disabled_explicitly() {
-		let disabled = Config {
-			max_datagram_frame_size: None,
-			..Config::default()
-		};
-		assert!(disabled.to_mux().unwrap().max_datagram_frame_size.is_none());
-		let zero = Config {
-			max_datagram_frame_size: Some(0),
-			..Config::default()
-		};
-		assert!(matches!(zero.to_mux(), Err(crate::Error::InvalidConfig(_))));
-	}
+	fn unworkable_values_are_refused() {
+		let cap = Some(kuic::Rate::BytesPerSecond(std::num::NonZeroU64::new(1000).unwrap()));
+		let edits: [fn(&mut Config, Option<kuic::Rate>); 6] = [
+			|config, _| config.max_datagram_frame_size = Some(0),
+			|config, _| config.idle_timeout = Some(Duration::ZERO),
+			|config, _| config.rtt_interval = Some(Duration::ZERO),
+			|config, _| config.handshake_timeout = Some(Duration::ZERO),
+			// A rate cap, as `Session::set_limits` refuses it later.
+			|config, cap| config.limits.send_rate = cap,
+			|config, cap| config.limits.receive_rate = cap,
+		];
+		for (index, edit) in edits.into_iter().enumerate() {
+			let mut config = Config::default();
+			edit(&mut config, cap);
+			let refused = config.to_mux();
+			assert!(matches!(refused, Err(crate::Error::InvalidConfig(_))), "edit {index}");
+		}
 
-	#[test]
-	fn zero_timers_are_refused() {
-		let idle = Config {
-			idle_timeout: Some(Duration::ZERO),
-			..Config::default()
-		};
-		assert!(matches!(idle.to_mux(), Err(crate::Error::InvalidConfig(_))));
-		let rtt = Config {
-			rtt_interval: Some(Duration::ZERO),
-			..Config::default()
-		};
-		assert!(matches!(rtt.to_mux(), Err(crate::Error::InvalidConfig(_))));
-		let handshake = Config {
-			handshake_timeout: Some(Duration::ZERO),
-			..Config::default()
-		};
-		assert!(matches!(handshake.to_mux(), Err(crate::Error::InvalidConfig(_))));
-	}
-
-	/// Incomplete messages hold leased credit, so a window that cannot fit the largest unit is
-	/// refused rather than left to stall.
-	#[test]
-	fn a_receive_window_below_the_largest_unit_is_refused() {
 		let min = moq_net::transport::MIN_RECEIVE_WINDOW;
 		let mut config = Config::default();
+		// More streams than a peer would accept.
+		config.limits.max_streams = std::num::NonZeroU64::new((1 << 60) + 1);
+		assert!(matches!(config.to_mux(), Err(crate::Error::Limits(_))));
+		config.limits.max_streams = None;
+		// Incomplete messages hold leased credit, so a window that cannot fit the largest unit
+		// would stall.
 		config.limits.receive_window = std::num::NonZeroU64::new(min - 1);
 		assert!(matches!(
 			config.to_mux(),
 			Err(crate::Error::ReceiveWindowTooSmall(got)) if got == min
 		));
-		config.limits.receive_window = std::num::NonZeroU64::new(min);
-		assert!(config.to_mux().is_ok());
-	}
 
-	/// A rate cap is refused at construction as `Session::set_limits` refuses
-	/// it later, while an explicit "no cap" is fine.
-	#[test]
-	fn a_rate_cap_is_refused() {
-		let cap = Some(kuic::Rate::BytesPerSecond(std::num::NonZeroU64::new(1000).unwrap()));
-		let mut config = Config::default();
-		config.limits.send_rate = cap;
-		assert!(matches!(config.to_mux(), Err(crate::Error::InvalidConfig(_))));
-		config.limits.send_rate = None;
-		config.limits.receive_rate = cap;
-		assert!(matches!(config.to_mux(), Err(crate::Error::InvalidConfig(_))));
+		// The least window, an explicit "no cap", and disabled datagrams are all fine.
+		config.limits.receive_window = std::num::NonZeroU64::new(min);
 		config.limits.receive_rate = Some(kuic::Rate::Unlimited);
 		config.limits.send_rate = Some(kuic::Rate::Unlimited);
-		assert!(config.to_mux().is_ok());
-	}
-
-	#[test]
-	fn limits_a_peer_would_refuse_are_refused() {
-		let mut over = Config::default();
-		over.limits.max_streams = std::num::NonZeroU64::new((1 << 60) + 1);
-		assert!(matches!(over.to_mux(), Err(crate::Error::Limits(_))));
+		config.max_datagram_frame_size = None;
+		assert!(config.to_mux().unwrap().max_datagram_frame_size.is_none());
 	}
 }

@@ -1,14 +1,12 @@
 #[cfg(apple)]
 use std::io::{self, IoSlice};
-#[cfg(not(any(target_os = "openbsd", target_os = "netbsd", solarish)))]
-use std::net::{SocketAddr, SocketAddrV6};
 #[cfg(apple)]
 use std::os::fd::AsRawFd;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::time::Duration;
 use std::{
 	io::IoSliceMut,
-	net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4, UdpSocket},
+	net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
 	slice,
 };
 
@@ -17,24 +15,43 @@ use kuic_sock::udp::{EcnCodepoint, RecvMeta, Transmit, UdpSockRef, UdpSocketStat
 use socket2::MsgHdr;
 use socket2::Socket;
 
+/// A sender and a receiver on loopback, IPv6 where the host has it.
+fn loopback() -> (UdpSocket, UdpSocket) {
+	let bind = || {
+		UdpSocket::bind((Ipv6Addr::LOCALHOST, 0))
+			.or_else(|_| UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)))
+			.unwrap()
+	};
+	(bind(), bind())
+}
+
+/// `contents` to `destination` as one datagram, with nothing else asked for.
+fn plain(destination: SocketAddr, contents: &[u8]) -> Transmit<'_> {
+	Transmit {
+		destination,
+		ecn: None,
+		contents,
+		segment_size: None,
+		src_ip: None,
+	}
+}
+
 #[test]
-fn basic() {
-	let send = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0))
-		.or_else(|_| UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)))
-		.unwrap();
-	let recv = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0))
-		.or_else(|_| UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)))
-		.unwrap();
-	let dst_addr = recv.local_addr().unwrap();
+fn a_datagram_arrives_whole() {
+	// Larger than the 1500 byte segment size of the GSO probe, which must not leave segmentation
+	// enabled on the socket.
+	let large = vec![0xCD; 2048];
+	let (send, recv) = loopback();
+	let (src_ip, dst) = (send.local_addr().unwrap().ip(), recv.local_addr().unwrap());
+	let (send, recv) = (send.into(), recv.into());
+	test_send_recv(&send, &recv, plain(dst, b"hello"));
+	test_send_recv(&send, &recv, plain(dst, &large));
 	test_send_recv(
-		&send.into(),
-		&recv.into(),
+		&send,
+		&recv,
 		Transmit {
-			destination: dst_addr,
-			ecn: None,
-			contents: b"hello",
-			segment_size: None,
-			src_ip: None,
+			src_ip: Some(src_ip),
+			..plain(dst, b"hello")
 		},
 	);
 }
@@ -47,29 +64,6 @@ fn state_before_bind() {
 		};
 		UdpSocketState::new((&socket).into()).unwrap();
 	}
-}
-
-#[test]
-fn basic_src_ip() {
-	let send = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0))
-		.or_else(|_| UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)))
-		.unwrap();
-	let recv = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0))
-		.or_else(|_| UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)))
-		.unwrap();
-	let src_ip = send.local_addr().unwrap().ip();
-	let dst_addr = recv.local_addr().unwrap();
-	test_send_recv(
-		&send.into(),
-		&recv.into(),
-		Transmit {
-			destination: dst_addr,
-			ecn: None,
-			contents: b"hello",
-			segment_size: None,
-			src_ip: Some(src_ip),
-		},
-	);
 }
 
 #[test]
@@ -115,225 +109,72 @@ fn ipv4_source_address_override() {
 	assert_eq!(source.ip(), src_ip);
 }
 
+/// ECN crosses every pairing of address families, dual-stack and IPv4-mapped included.
 #[test]
-fn ecn_v6() {
-	let send = Socket::from(UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap());
-	let recv = Socket::from(UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap());
-	for codepoint in [EcnCodepoint::Ect0, EcnCodepoint::Ect1] {
-		test_send_recv(
-			&send,
-			&recv,
-			Transmit {
-				destination: recv.local_addr().unwrap().as_socket().unwrap(),
-				ecn: Some(codepoint),
-				contents: b"hello",
-				segment_size: None,
-				src_ip: None,
-			},
-		);
+fn ecn_crosses_every_address_family() {
+	let v6 = || Socket::from(UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap());
+	#[cfg_attr(
+		any(target_os = "openbsd", target_os = "netbsd", solarish),
+		expect(unused_mut, reason = "these have no IPv4 ECN or dual-stack sockets")
+	)]
+	let mut pairs = vec![(v6(), v6(), IpAddr::from(Ipv6Addr::LOCALHOST))];
+	#[cfg(not(any(target_os = "openbsd", target_os = "netbsd", solarish)))]
+	{
+		let v4 = || Socket::from(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+		// Dual-stack needs the unspecified address rather than a local one.
+		let dual = || {
+			let (domain, protocol) = (socket2::Domain::IPV6, socket2::Protocol::UDP);
+			let socket = Socket::new(domain, socket2::Type::DGRAM, Some(protocol)).unwrap();
+			socket.set_only_v6(false).unwrap();
+			let any = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
+			socket.bind(&any.into()).unwrap();
+			socket
+		};
+		pairs.push((v4(), v4(), Ipv4Addr::LOCALHOST.into()));
+		pairs.push((v6(), dual(), Ipv6Addr::LOCALHOST.into()));
+		pairs.push((v4(), dual(), Ipv4Addr::LOCALHOST.into()));
+		pairs.push((dual(), v4(), Ipv4Addr::LOCALHOST.to_ipv6_mapped().into()));
 	}
-}
-
-#[test]
-#[cfg(not(any(target_os = "openbsd", target_os = "netbsd", solarish)))]
-fn ecn_v4() {
-	let send = Socket::from(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
-	let recv = Socket::from(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
-	for codepoint in [EcnCodepoint::Ect0, EcnCodepoint::Ect1] {
-		test_send_recv(
-			&send,
-			&recv,
-			Transmit {
-				destination: recv.local_addr().unwrap().as_socket().unwrap(),
-				ecn: Some(codepoint),
-				contents: b"hello",
-				segment_size: None,
-				src_ip: None,
-			},
-		);
-	}
-}
-
-#[test]
-#[cfg(not(any(target_os = "openbsd", target_os = "netbsd", solarish)))]
-fn ecn_v6_dualstack() {
-	let recv = Socket::new(
-		socket2::Domain::IPV6,
-		socket2::Type::DGRAM,
-		Some(socket2::Protocol::UDP),
-	)
-	.unwrap();
-	recv.set_only_v6(false).unwrap();
-	// We must use the unspecified address here, rather than a local address, to support dual-stack
-	// mode
-	recv.bind(&socket2::SockAddr::from("[::]:0".parse::<SocketAddr>().unwrap()))
-		.unwrap();
-	let recv_v6 = SocketAddr::V6(SocketAddrV6::new(
-		Ipv6Addr::LOCALHOST,
-		recv.local_addr().unwrap().as_socket().unwrap().port(),
-		0,
-		0,
-	));
-	let recv_v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, recv_v6.port()));
-	for (src, dst) in [
-		(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0), recv_v6),
-		(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), recv_v4),
-	] {
-		dbg!(src, dst);
-		let send = UdpSocket::bind(src).unwrap();
-		let send = Socket::from(send);
+	for (send, recv, ip) in &pairs {
+		let port = recv.local_addr().unwrap().as_socket().unwrap().port();
 		for codepoint in [EcnCodepoint::Ect0, EcnCodepoint::Ect1] {
-			test_send_recv(
-				&send,
-				&recv,
-				Transmit {
-					destination: dst,
-					ecn: Some(codepoint),
-					contents: b"hello",
-					segment_size: None,
-					src_ip: None,
-				},
-			);
+			let transmit = Transmit {
+				ecn: Some(codepoint),
+				..plain(SocketAddr::new(*ip, port), b"hello")
+			};
+			test_send_recv(send, recv, transmit);
 		}
 	}
 }
 
-#[test]
-#[cfg(not(any(target_os = "openbsd", target_os = "netbsd", solarish)))]
-fn ecn_v4_mapped_v6() {
-	let send = Socket::new(
-		socket2::Domain::IPV6,
-		socket2::Type::DGRAM,
-		Some(socket2::Protocol::UDP),
-	)
-	.unwrap();
-	send.set_only_v6(false).unwrap();
-	send.bind(&socket2::SockAddr::from("[::]:0".parse::<SocketAddr>().unwrap()))
-		.unwrap();
-
-	let recv = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-	let recv = Socket::from(recv);
-	let recv_v4_mapped_v6 = SocketAddr::V6(SocketAddrV6::new(
-		Ipv4Addr::LOCALHOST.to_ipv6_mapped(),
-		recv.local_addr().unwrap().as_socket().unwrap().port(),
-		0,
-		0,
-	));
-
-	for codepoint in [EcnCodepoint::Ect0, EcnCodepoint::Ect1] {
-		test_send_recv(
-			&send,
-			&recv,
-			Transmit {
-				destination: recv_v4_mapped_v6,
-				ecn: Some(codepoint),
-				contents: b"hello",
-				segment_size: None,
-				src_ip: None,
-			},
-		);
-	}
-}
+const SEGMENT_SIZE: usize = 128;
 
 #[test]
 #[cfg_attr(not(any(target_os = "linux", target_os = "windows", target_os = "android")), ignore)]
 fn gso() {
-	let send = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0))
-		.or_else(|_| UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)))
-		.unwrap();
-	let recv = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0))
-		.or_else(|_| UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)))
-		.unwrap();
+	let (send, recv) = loopback();
 	let max_segments = UdpSocketState::new((&send).into()).unwrap().max_gso_segments();
-	let dst_addr = recv.local_addr().unwrap();
-	const SEGMENT_SIZE: usize = 128;
 	let msg = vec![0xAB; SEGMENT_SIZE * max_segments];
-	test_send_recv(
-		&send.into(),
-		&recv.into(),
-		Transmit {
-			destination: dst_addr,
-			ecn: None,
-			contents: &msg,
-			segment_size: Some(SEGMENT_SIZE),
-			src_ip: None,
-		},
-	);
+	let transmit = Transmit {
+		segment_size: Some(SEGMENT_SIZE),
+		..plain(recv.local_addr().unwrap(), &msg)
+	};
+	test_send_recv(&send.into(), &recv.into(), transmit);
 }
 
-/// A single datagram larger than the segment size used to probe for GSO support must be
-/// delivered as one datagram. The probe must not leave segmentation enabled on the socket.
-#[test]
-fn large_single_datagram_is_not_segmented() {
-	let send = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-	let recv = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-	let dst_addr = recv.local_addr().unwrap();
-	// Larger than the 1500 byte segment size of the GSO probe.
-	let msg = vec![0xCD; 2048];
-	test_send_recv(
-		&send.into(),
-		&recv.into(),
-		Transmit {
-			destination: dst_addr,
-			ecn: None,
-			contents: &msg,
-			segment_size: None,
-			src_ip: None,
-		},
-	);
-}
-
-/// A GSO batch the kernel rejects is resent as individual datagrams instead of dropped.
+/// A GSO batch the kernel rejects is resent as individual datagrams instead of dropped, and so is
+/// one built before that rejection halted offload, as another connection on the endpoint may have:
+/// it must not fall through to the `IP_TOS` fallback.
 ///
 /// `SO_NO_CHECK` makes Linux refuse every `UDP_SEGMENT` send with `EINVAL` while plain
 /// sends still go through, standing in for a driver without segmentation offload.
 #[test]
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn gso_rejected_batch_is_resent() {
+fn a_rejected_gso_batch_is_resent() {
 	let send = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
 	let recv = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
 	let one: libc::c_int = 1;
-	let rc = unsafe {
-		libc::setsockopt(
-			std::os::fd::AsRawFd::as_raw_fd(&send),
-			libc::SOL_SOCKET,
-			libc::SO_NO_CHECK,
-			(&raw const one).cast(),
-			size_of_val(&one) as libc::socklen_t,
-		)
-	};
-	assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
-	assert!(
-		UdpSocketState::new((&send).into()).unwrap().max_gso_segments() > 1,
-		"GSO unsupported, so there is no batch to reject"
-	);
-
-	const SEGMENT_SIZE: usize = 128;
-	let msg = vec![0xEF; SEGMENT_SIZE * 2];
-	let dst_addr = recv.local_addr().unwrap();
-	test_send_recv(
-		&send.into(),
-		&recv.into(),
-		Transmit {
-			destination: dst_addr,
-			ecn: None,
-			contents: &msg,
-			segment_size: Some(SEGMENT_SIZE),
-			src_ip: None,
-		},
-	);
-}
-
-/// A GSO batch built before offload was halted is resent like the batch that halted it.
-///
-/// Another connection on the endpoint may have prepared its batch while GSO was still on, so
-/// the second rejection must not fall through to the `IP_TOS` fallback and drop the batch.
-#[test]
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn gso_stale_batch_is_resent() {
-	let send = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-	let recv = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-	let one: libc::c_int = 1;
+	// SAFETY: `one` outlives the call, and the length passed is its size.
 	let rc = unsafe {
 		libc::setsockopt(
 			std::os::fd::AsRawFd::as_raw_fd(&send),
@@ -352,23 +193,19 @@ fn gso_stale_batch_is_resent() {
 	UdpSockRef::from(&send).set_nonblocking(false).unwrap();
 	recv.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
 
-	const SEGMENT_SIZE: usize = 128;
-	let msg = vec![0xEF; SEGMENT_SIZE * 2];
+	let msg: Vec<u8> = (0..2 * SEGMENT_SIZE).map(|i| i as u8).collect();
 	let transmit = Transmit {
-		destination: recv.local_addr().unwrap(),
-		ecn: None,
-		contents: &msg,
 		segment_size: Some(SEGMENT_SIZE),
-		src_ip: None,
+		..plain(recv.local_addr().unwrap(), &msg)
 	};
-	state.try_send((&send).into(), &transmit).unwrap();
-	assert_eq!(state.max_gso_segments(), 1);
-	// Built while GSO was still on, so it still asks for segmentation.
-	state.try_send((&send).into(), &transmit).unwrap();
-
 	let mut buf = [0; SEGMENT_SIZE * 2];
-	for _ in 0..4 {
-		assert_eq!(recv.recv(&mut buf).unwrap(), SEGMENT_SIZE);
+	for _ in 0..2 {
+		state.try_send((&send).into(), &transmit).unwrap();
+		assert_eq!(state.max_gso_segments(), 1);
+		for segment in msg.chunks(SEGMENT_SIZE) {
+			assert_eq!(recv.recv(&mut buf).unwrap(), SEGMENT_SIZE);
+			assert_eq!(&buf[..SEGMENT_SIZE], segment);
+		}
 	}
 }
 
@@ -379,7 +216,6 @@ fn gso_stale_batch_is_resent() {
 #[test]
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn unrelated_failure_keeps_offloads() {
-	const SEGMENT_SIZE: usize = 128;
 	let msg = [0xEF; SEGMENT_SIZE * 2];
 	let refused: [(IpAddr, IpAddr); 2] = [
 		(Ipv4Addr::LOCALHOST.into(), Ipv4Addr::BROADCAST.into()),

@@ -318,7 +318,131 @@ impl Drop for FakeSink {
 	}
 }
 
-#[cfg(test)]
+/// A codec whose reorder buffer holds `depth` pictures and bumps the
+/// earliest one out, the way a real decoder returns display order.
+pub(crate) struct Buffered {
+	pub(crate) depth: usize,
+	/// How long each decode takes.
+	pub(crate) cost: Duration,
+	pub(crate) held: Vec<moq_video::Frame>,
+	pub(crate) ready: std::collections::VecDeque<moq_video::Frame>,
+	pub(crate) decoded: Arc<Mutex<Vec<(moq_net::Timestamp, Instant)>>>,
+	pub(crate) flushed: Arc<Mutex<usize>>,
+}
+
+impl Default for Buffered {
+	fn default() -> Self {
+		Self::new(1)
+	}
+}
+
+impl Buffered {
+	pub(crate) fn new(depth: usize) -> Self {
+		Self {
+			depth,
+			cost: Duration::ZERO,
+			held: Vec::new(),
+			ready: std::collections::VecDeque::new(),
+			decoded: Default::default(),
+			flushed: Default::default(),
+		}
+	}
+}
+
+impl crate::video::Decoder for Buffered {
+	async fn decode(&mut self, frame: moq_mux::container::Frame) -> anyhow::Result<()> {
+		if !self.cost.is_zero() {
+			kio::clock::sleep(self.cost).await;
+		}
+		self.decoded.lock().unwrap().push((frame.timestamp, Instant::now()));
+		let surface = moq_video::Surface::rgba(&[128; 16 * 16 * 4], moq_video::Size::new(16, 16))?;
+		self.held.push(moq_video::Frame::new(frame.timestamp, surface));
+		self.held.sort_by(|a, b| a.timestamp.partial_cmp(&b.timestamp).unwrap());
+		let bumped = self.held.len().saturating_sub(self.depth);
+		self.ready.extend(self.held.drain(..bumped));
+		Ok(())
+	}
+
+	async fn flush(&mut self) -> anyhow::Result<()> {
+		*self.flushed.lock().unwrap() += 1;
+		self.ready.extend(self.held.drain(..));
+		Ok(())
+	}
+
+	fn receive(&mut self) -> anyhow::Result<Option<moq_video::Frame>> {
+		Ok(self.ready.pop_front())
+	}
+}
+
+/// A reader of a test's track.
+pub(crate) type Track = moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>;
+
+/// The container a test's `kind` tracks are muxed in.
+pub(crate) fn legacy(kind: moq_mux::container::Kind) -> moq_mux::catalog::hang::Wire {
+	moq_mux::catalog::hang::Wire::legacy(kind)
+}
+
+/// A subscription reaching up to `max` behind the live edge.
+pub(crate) fn behind(max: Duration) -> moq_net::track::Subscription {
+	let start = moq_net::track::Start::Live {
+		min: None,
+		max: Some(max),
+	};
+	moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(start)])
+}
+
+/// A live video track on `broadcast`, and a reader of it subscribed as `subscription` says.
+pub(crate) async fn video_track(
+	broadcast: &moq_net::broadcast::Producer,
+	kind: moq_mux::container::Kind,
+	subscription: moq_net::track::Subscription,
+) -> (moq_net::track::Producer, Track) {
+	let track = broadcast
+		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
+		.unwrap();
+	let subscriber = track.consume().subscribe(subscription).await.unwrap();
+	let reader = moq_mux::container::Consumer::new(subscriber, legacy(kind));
+	(track, reader)
+}
+
+/// Video playing into `media`'s queue, at most `max_delay` behind the live edge.
+pub(crate) fn video(media: &crate::media::Media<Recorder>, max_delay: Duration) -> crate::video::Video<Recorder> {
+	crate::video::Video {
+		report: None,
+		presentation: media.presentation.clone(),
+		frames: media.video.clone(),
+		changed: media.drained.clone(),
+		output: media.output.clone(),
+		max_delay,
+		min_delay: max_delay,
+		delay: tokio::sync::watch::channel(None).1,
+	}
+}
+
+/// Run the paused clock for `millis`, a millisecond at a time, presenting as the window does on
+/// each, and return the media milliseconds it showed and when. `step` runs first on each.
+pub(crate) async fn present(
+	media: &crate::media::Media<Recorder>,
+	millis: u64,
+	mut step: impl FnMut(u64),
+) -> Vec<(u64, Instant)> {
+	let mut shown = Vec::new();
+	for at in 0..millis {
+		step(at);
+		tokio::task::yield_now().await;
+		if let Some(timestamp) = media.output.present(media) {
+			shown.push((timestamp.as_millis().unwrap() as u64, Instant::now()));
+		}
+		tokio::time::advance(Duration::from_millis(1)).await;
+	}
+	shown
+}
+
+/// The media milliseconds of what [`present`] showed.
+pub(crate) fn stamps(shown: &[(u64, Instant)]) -> Vec<u64> {
+	shown.iter().map(|&(timestamp, _)| timestamp).collect()
+}
+
 /// Create `frame`'s group on `track` after a group the source lost just before it: the
 /// starts below it read as lost to a reader, where a created group alone would leave them to
 /// the next append to skip.

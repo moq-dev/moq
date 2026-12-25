@@ -107,6 +107,28 @@ fn pulled() -> Config {
 	Config::new(audio::Output::Pcm(Default::default()))
 }
 
+/// Video alone, claiming its slice of `estimate`.
+fn granted(estimate: &moq_net::bandwidth::Producer) -> Config {
+	Config {
+		select: moq_mux::select::Broadcast::default().video(Default::default()),
+		viewers: Some(Viewers::new(estimate.weak())),
+		..config(Duration::from_millis(100))
+	}
+}
+
+/// Whether the video rendition `name` plays.
+fn playing(name: &str) -> impl Fn(&Player) -> bool {
+	move |player| player.stats().video.is_some_and(|video| video.rendition == name)
+}
+
+/// Whether each half plays as given.
+fn halves(video: bool, audio: bool) -> impl Fn(&Player) -> bool {
+	move |player| {
+		let stats = player.stats();
+		stats.video.is_some() == video && stats.audio.is_some() == audio
+	}
+}
+
 /// A player of `room` on `origin`, its driver running.
 fn play(origin: &moq_net::origin::Producer, config: Config) -> Player {
 	let (player, driver) = start(origin, config);
@@ -324,58 +346,47 @@ async fn pcm_at_another_rate_pulls_at_the_mix_rate() {
 	writer.abort();
 }
 
-/// Dropping the player ends every handle it gave out, once each hands over what it holds.
+/// Dropping the player, or its driver while the player is still held, ends every handle it gave
+/// out, once each hands over what it holds.
 #[tokio::test(start_paused = true)]
-async fn dropping_the_player_ends_its_handles() {
-	let origin = moq_tokio::origin::spawn();
-	let (route, catalog) = publish(&origin);
-	let rendition = video(&route, &catalog, "video", 360, None);
-	let mut player = play(&origin, config(Duration::from_millis(100)));
-	let mut frames = player.frames();
-	let mut pcm = player.pcm().expect("pulled PCM");
-	let mut utterances = player.utterances();
-	let writer = tokio::spawn(stream(vec![rendition], None, Duration::from_secs(10)));
-	until(&mut player, |player| player.stats().video.is_some()).await;
-	assert!(frames.next().await.is_some());
+async fn dropping_the_player_or_its_driver_ends_every_handle() {
+	for held in [false, true] {
+		let origin = moq_tokio::origin::spawn();
+		let (route, catalog) = publish(&origin);
+		let rendition = video(&route, &catalog, "video", 360, None);
+		let (mut player, driver) = start(&origin, config(Duration::from_millis(100)));
+		let driving = tokio::spawn(driver.run());
+		let mut frames = player.frames();
+		let mut pcm = player.pcm().expect("pulled PCM");
+		let mut utterances = player.utterances();
+		let writer = tokio::spawn(stream(vec![rendition], None, Duration::from_secs(10)));
+		until(&mut player, |player| player.stats().video.is_some()).await;
+		assert!(frames.next().await.is_some());
 
-	drop(player);
-	let drained = async {
-		while frames.next().await.is_some() {}
-		while pcm.read().await.is_some() {}
-		assert!(utterances.next().await.is_none());
-	};
-	kio::clock::timeout(Duration::from_secs(5), drained)
-		.await
-		.expect("a handle outlived the player");
-	assert!(frames.ended());
-	writer.abort();
-}
-
-/// Dropping the driver ends playback and every handle, while the player is still held.
-#[tokio::test(start_paused = true)]
-async fn dropping_the_driver_ends_the_handles() {
-	let origin = moq_tokio::origin::spawn();
-	let (route, catalog) = publish(&origin);
-	let rendition = video(&route, &catalog, "video", 360, None);
-	let (mut player, driver) = start(&origin, config(Duration::from_millis(100)));
-	let driving = tokio::spawn(driver.run());
-	let mut frames = player.frames();
-	let mut pcm = player.pcm().expect("pulled PCM");
-	let mut utterances = player.utterances();
-	let writer = tokio::spawn(stream(vec![rendition], None, Duration::from_secs(10)));
-	until(&mut player, |player| player.stats().video.is_some()).await;
-
-	driving.abort();
-	let drained = async {
-		while frames.next().await.is_some() {}
-		while pcm.read().await.is_some() {}
-		assert!(utterances.next().await.is_none());
-	};
-	kio::clock::timeout(Duration::from_secs(5), drained)
-		.await
-		.expect("a handle outlived the driver");
-	assert_eq!(player.status(), Status::Ended);
-	writer.abort();
+		let player = match held {
+			true => {
+				driving.abort();
+				Some(player)
+			}
+			false => {
+				drop(player);
+				None
+			}
+		};
+		let drained = async {
+			while frames.next().await.is_some() {}
+			while pcm.read().await.is_some() {}
+			assert!(utterances.next().await.is_none());
+		};
+		kio::clock::timeout(Duration::from_secs(5), drained)
+			.await
+			.expect("a handle outlived what it plays");
+		assert!(frames.ended());
+		if let Some(player) = player {
+			assert_eq!(player.status(), Status::Ended);
+		}
+		writer.abort();
+	}
 }
 
 /// Once the origin closes, the run finishes and the PCM ends, while the player and its driver,
@@ -453,28 +464,22 @@ async fn mute_and_pause_stop_renditions_until_released() {
 	let speech = audio(&route, &catalog);
 	let mut player = play(&origin, config(Duration::from_millis(100)));
 	let writer = tokio::spawn(stream(vec![rendition], Some(speech), Duration::from_secs(60)));
-	let playing = |video: bool, audio: bool| {
-		move |player: &Player| {
-			let stats = player.stats();
-			stats.video.is_some() == video && stats.audio.is_some() == audio
-		}
-	};
-	until(&mut player, playing(true, true)).await;
+	until(&mut player, halves(true, true)).await;
 
 	player.set_muted(true);
-	until(&mut player, playing(true, false)).await;
+	until(&mut player, halves(true, false)).await;
 	player.set_muted(false);
-	until(&mut player, playing(true, true)).await;
+	until(&mut player, halves(true, true)).await;
 
 	player.set_paused(true);
-	until(&mut player, playing(false, false)).await;
+	until(&mut player, halves(false, false)).await;
 	// Unmuting while paused plays nothing.
 	player.set_muted(true);
 	player.set_muted(false);
 	kio::clock::sleep(Duration::from_secs(1)).await;
-	assert!(playing(false, false)(&player));
+	assert!(halves(false, false)(&player));
 	player.set_paused(false);
-	until(&mut player, playing(true, true)).await;
+	until(&mut player, halves(true, true)).await;
 	writer.abort();
 }
 
@@ -527,9 +532,7 @@ async fn a_muted_broadcast_without_video_ends_unplayed() {
 async fn congested_join_restart_and_resume_open_sd_first() {
 	let origin = moq_tokio::origin::spawn();
 	let estimate = moq_net::bandwidth::Producer::new();
-	let mut config = config(Duration::from_millis(100));
-	config.select = moq_mux::select::Broadcast::default().video(Default::default());
-	config.viewers = Some(Viewers::new(estimate.weak()));
+	let config = granted(&estimate);
 	// Stats can coalesce a wrong first pick and a correction in one driver poll.
 	#[derive(Clone, Default)]
 	struct Opens(Arc<Mutex<Vec<u32>>>);
@@ -563,10 +566,7 @@ async fn congested_join_restart_and_resume_open_sd_first() {
 		assert_eq!(player.stats().grant, low);
 
 		estimate.set(Some(Rate::from_mbps(10))).unwrap();
-		until(&mut player, |p| {
-			p.stats().video.map(|video| video.rendition).as_deref() == Some("hd")
-		})
-		.await;
+		until(&mut player, playing("hd")).await;
 		assert_eq!(std::mem::take(&mut *opens.0.lock().unwrap()), [720]);
 		player.set_paused(true);
 		until(&mut player, |p| p.stats().grant.is_none() && p.stats().video.is_none()).await;
@@ -588,22 +588,14 @@ async fn resizing_a_live_claim_switches_to_the_newly_funded_rendition() {
 	sd.write(picture(0)).unwrap();
 	let estimate = moq_net::bandwidth::Producer::new();
 	estimate.set(Some(Rate::from_mbps(10))).unwrap();
-	let mut config = config(Duration::from_millis(100));
-	config.select = moq_mux::select::Broadcast::default().video(Default::default());
-	config.viewers = Some(Viewers::new(estimate.weak()));
+	let config = granted(&estimate);
 	let mut player = play(&origin, config);
-	until(&mut player, |p| {
-		p.stats().video.map(|video| video.rendition).as_deref() == Some("sd")
-	})
-	.await;
+	until(&mut player, playing("sd")).await;
 	assert_eq!(player.stats().grant, Some(Rate::from_kbps(625)));
 
 	let mut hd = video(&route, &catalog, "hd", 720, Some(2_000_000));
 	hd.write(picture(0)).unwrap();
-	until(&mut player, |p| {
-		p.stats().video.map(|video| video.rendition).as_deref() == Some("hd")
-	})
-	.await;
+	until(&mut player, playing("hd")).await;
 	assert_eq!(player.stats().grant, Some(Rate::from_kbps(2500)));
 }
 
@@ -618,15 +610,10 @@ async fn the_grant_switches_video_down_and_back_up() {
 	let writer = tokio::spawn(stream(vec![hd, sd], None, Duration::from_secs(60)));
 	let estimate = moq_net::bandwidth::Producer::new();
 	estimate.set(Some(Rate::from_mbps(10))).unwrap();
-	let mut config = config(Duration::from_millis(100));
-	config.select = moq_mux::select::Broadcast::default().video(Default::default());
-	config.viewers = Some(Viewers::new(estimate.weak()));
+	let config = granted(&estimate);
 	let mut player = play(&origin, config);
 	let mut frames = player.frames();
 	let presenter = tokio::spawn(async move { while frames.next().await.is_some() {} });
-	let playing = |name: &'static str| {
-		move |player: &Player| player.stats().video.map(|video| video.rendition).as_deref() == Some(name)
-	};
 
 	until(&mut player, playing("hd")).await;
 	// Claimed up to what the best rendition needs over the margin.
@@ -686,15 +673,10 @@ async fn a_switch_taken_back_switches_down_again() {
 	});
 	let estimate = moq_net::bandwidth::Producer::new();
 	estimate.set(Some(Rate::from_mbps(10))).unwrap();
-	let mut config = config(Duration::from_millis(100));
-	config.select = moq_mux::select::Broadcast::default().video(Default::default());
-	config.viewers = Some(Viewers::new(estimate.weak()));
+	let config = granted(&estimate);
 	let mut player = play(&origin, config);
 	let mut frames = player.frames();
 	let presenter = tokio::spawn(async move { while frames.next().await.is_some() {} });
-	let playing = |name: &'static str| {
-		move |player: &Player| player.stats().video.map(|video| video.rendition).as_deref() == Some(name)
-	};
 	until(&mut player, playing("hd")).await;
 
 	// The switch down waits on a rendition that never answers, until the grant takes it back.
@@ -904,9 +886,9 @@ async fn no_lookahead_joins_a_burst_live() {
 /// it resumes past rather than replay.
 #[tokio::test(start_paused = true)]
 async fn a_lookahead_switch_replays_nothing() {
-	// Longer than a live join could reach back, within what the track caches.
-	const SWITCH: u64 = 1250;
-	const END: u64 = 1400;
+	// Longer than any playout delay could reach back ([`moq_mux::container::DELAY_MAX`]).
+	const SWITCH: u64 = 550;
+	const END: u64 = 700;
 	let origin = moq_tokio::origin::spawn();
 	let (route, mut catalog) = publish(&origin);
 	let track = route
@@ -927,7 +909,7 @@ async fn a_lookahead_switch_replays_nothing() {
 	let mut pcm = player.pcm().unwrap();
 	let writer = tokio::spawn(async move {
 		let start = Instant::now();
-		let playing = || player.stats().audio.unwrap().rendition;
+		let current = || player.stats().audio.unwrap().rendition;
 		let mut retired = None;
 		for index in 0..END {
 			kio::clock::sleep_until(start.saturating_add(PACKET_DURATION * index as u32)).await;
@@ -935,7 +917,7 @@ async fn a_lookahead_switch_replays_nothing() {
 				track.write(packet(index)).unwrap();
 			}
 			if index == SWITCH {
-				let name = playing();
+				let name = current();
 				catalog
 					.mutate(
 						|catalog| {
@@ -949,7 +931,7 @@ async fn a_lookahead_switch_replays_nothing() {
 			}
 		}
 		let (name, finished) = retired.unwrap();
-		assert_ne!(name, playing(), "never switched");
+		assert_ne!(name, current(), "never switched");
 		// Held until the last packets sound.
 		(player, tracks, catalog, finished)
 	});
@@ -977,22 +959,16 @@ async fn lookahead_resumes_at_the_live_edge() {
 		let mut settings = config(Duration::from_millis(100));
 		settings.lookahead = Duration::from_secs(30);
 		let mut player = play(&origin, settings);
-		let playing = |video: bool, audio: bool| {
-			move |player: &Player| {
-				let stats = player.stats();
-				stats.video.is_some() == video && stats.audio.is_some() == audio
-			}
-		};
-		until(&mut player, playing(true, true)).await;
+		until(&mut player, halves(true, true)).await;
 		assert!(reaches_back(&pictures.subscription().unwrap(), 0));
 		assert!(reaches_back(&speech.subscription().unwrap(), 0));
 
 		control(&player, true);
-		until(&mut player, playing(!pauses_video, false)).await;
+		until(&mut player, halves(!pauses_video, false)).await;
 		// The subscription goes once its reader does.
 		kio::clock::sleep(Duration::from_secs(1)).await;
 		control(&player, false);
-		until(&mut player, playing(true, true)).await;
+		until(&mut player, halves(true, true)).await;
 		assert!(!reaches_back(&speech.subscription().unwrap(), 0));
 		if pauses_video {
 			assert!(!reaches_back(&pictures.subscription().unwrap(), 0));

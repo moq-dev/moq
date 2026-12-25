@@ -9,39 +9,6 @@ use serde_json::Value;
 
 use super::{Config, Decoder, Encoded, Encoder, Event, consumer};
 
-// Mirror the JS generator, including nulls and keys that are special to JS objects.
-fn value() -> BoxedStrategy<Value> {
-	let key = prop_oneof![
-		proptest::sample::select(vec![
-			"a",
-			"b",
-			"c",
-			"",
-			"__proto__",
-			"constructor",
-			"prototype",
-			"\0",
-			"雪"
-		])
-		.prop_map(str::to_owned),
-		"[ -~]{0,8}",
-	];
-	let leaf = prop_oneof![
-		Just(Value::Null),
-		any::<bool>().prop_map(Value::Bool),
-		(-1_000_000i32..=1_000_000).prop_map(|n| Value::from(f64::from(n) / 4.0)),
-		prop_oneof!["[ -~]{0,16}", Just("雪\0".to_owned())].prop_map(Value::String),
-	];
-	leaf.prop_recursive(4, 64, 4, move |inner| {
-		prop_oneof![
-			proptest::collection::vec(inner.clone(), 0..5).prop_map(Value::Array),
-			proptest::collection::btree_map(key.clone(), inner, 0..5)
-				.prop_map(|map| Value::Object(map.into_iter().collect())),
-		]
-	})
-	.boxed()
-}
-
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Edit {
@@ -253,7 +220,7 @@ fn window_codec_property_matches_every_readers_logical_window() {
 	let steps = proptest::collection::vec(
 		(
 			prop_oneof![
-				4 => value().prop_map(Edit::Push),
+				4 => crate::property::value().prop_map(Edit::Push),
 				4 => (0u64..=8).prop_map(Edit::Pop),
 				1 => Just(Edit::Restate),
 			],

@@ -43,10 +43,7 @@ async fn refusal_fields_are_escaped_and_credentials_are_redacted() {
 	let (dir, key) = key_dir();
 	let root = "root\nforged-root\r\x1b[31m";
 	let jwt = sign(&key, root, &[""], &[], None);
-	let policy = Policy {
-		keys: Some(Keys::Dir(dir.path().into())),
-		..Default::default()
-	};
+	let policy = keyed(&dir);
 	let response = handle(
 		State(Server::new(policy).unwrap()),
 		Json(with_token(request("/elsewhere"), &jwt)),
@@ -72,17 +69,6 @@ async fn refusal_fields_are_escaped_and_credentials_are_redacted() {
 	] {
 		assert!(!err.contains('\n'));
 	}
-}
-
-#[kio::test]
-async fn default_expiry_uses_the_ambient_wall() {
-	let policy = Policy {
-		public: rules(&[""], &[]),
-		expires: Some(Duration::from_secs(30)),
-		..Default::default()
-	};
-	let grant = policy.decide(&request("/demo")).await.unwrap();
-	assert_eq!(grant.expires, Some(kio::clock::wall() + Duration::from_secs(30)));
 }
 
 fn with_token(mut request: Request, jwt: &str) -> Request {
@@ -143,9 +129,21 @@ fn certificates(rules: impl IntoIterator<Item = (&'static str, Rule)>) -> BTreeM
 /// A key on disk under its kid, the way `--key-dir` reads it.
 fn key_dir() -> (tempfile::TempDir, Key) {
 	let dir = tempfile::tempdir().unwrap();
-	let key = Key::generate(Algorithm::HS256, Some(KeyId::decode("kid1").unwrap())).unwrap();
+	let key = hs256("kid1");
 	key.to_file(dir.path().join("kid1.jwk")).unwrap();
 	(dir, key)
+}
+
+fn hs256(kid: &str) -> Key {
+	Key::generate(Algorithm::HS256, Some(KeyId::decode(kid).unwrap())).unwrap()
+}
+
+/// A policy admitting tokens signed by the keys in `dir`.
+fn keyed(dir: &tempfile::TempDir) -> Policy {
+	Policy {
+		keys: Some(Keys::Dir(dir.path().into())),
+		..Default::default()
+	}
 }
 
 fn sign(key: &Key, root: &str, publish: &[&str], subscribe: &[&str], expires: Option<kio::clock::Wall>) -> String {
@@ -187,9 +185,8 @@ async fn serve(policy: Policy) -> (Client, Arc<tokio::sync::Notify>) {
 async fn a_token_is_its_own_grant() {
 	let (dir, key) = key_dir();
 	let policy = Policy {
-		keys: Some(Keys::Dir(dir.path().into())),
 		tier: Some("gold".into()),
-		..Default::default()
+		..keyed(&dir)
 	};
 	// `exp` is whole seconds on the wire.
 	let secs = kio::clock::wall()
@@ -308,28 +305,9 @@ async fn the_secret_guards_the_route() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_token_without_exp_gets_the_default_bound() {
-	let (dir, key) = key_dir();
-	let policy = Policy {
-		keys: Some(Keys::Dir(dir.path().into())),
-		expires: Some(Duration::from_secs(3600)),
-		..Default::default()
-	};
-	let jwt = sign(&key, "demo", &[""], &[], None);
-	let before = kio::clock::wall();
-	let grant = policy.decide(&with_token(request("/demo"), &jwt)).await.unwrap();
-	let expires = grant.expires.unwrap();
-	assert!(expires >= before + Duration::from_secs(3600));
-	assert!(expires <= kio::clock::wall() + Duration::from_secs(3600));
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_token_is_authorized_at_the_dialed_path() {
 	let (dir, key) = key_dir();
-	let policy = Policy {
-		keys: Some(Keys::Dir(dir.path().into())),
-		..Default::default()
-	};
+	let policy = keyed(&dir);
 	let jwt = sign(&key, "demo", &["alice"], &[""], None);
 	let grant = policy.decide(&with_token(request("/demo/alice"), &jwt)).await.unwrap();
 	assert_eq!(grant.publish.path, prefixes(&[""]));
@@ -343,78 +321,19 @@ async fn a_token_is_authorized_at_the_dialed_path() {
 	assert!(matches!(err, Denial::NoAccess { .. }), "{err}");
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_bad_token_never_falls_through_to_public() {
-	let (dir, key) = key_dir();
-	let policy = Policy {
-		keys: Some(Keys::Dir(dir.path().into())),
-		public: rules(&[""], &[""]),
-		..Default::default()
-	};
-
-	// Expired.
-	let jwt = sign(
-		&key,
-		"demo",
-		&[""],
-		&[],
-		Some(kio::clock::wall() - Duration::from_secs(1)),
-	);
-	let err = policy.decide(&with_token(request("/demo"), &jwt)).await.unwrap_err();
-	assert!(matches!(err, Denial::Expired { .. }), "{err}");
-
-	// Signed by a stranger.
-	let stranger = Key::generate(Algorithm::HS256, Some(KeyId::decode("kid1").unwrap())).unwrap();
-	let jwt = sign(&stranger, "demo", &[""], &[], None);
-	let err = policy.decide(&with_token(request("/demo"), &jwt)).await.unwrap_err();
-	assert!(matches!(err, Denial::InvalidToken(_)), "{err}");
-
-	// Unknown kid, and no kid at all.
-	let other = Key::generate(Algorithm::HS256, Some(KeyId::decode("kid2").unwrap())).unwrap();
-	let jwt = sign(&other, "demo", &[""], &[], None);
-	assert_eq!(
-		policy.decide(&with_token(request("/demo"), &jwt)).await.unwrap_err(),
-		Denial::UnknownKey
-	);
-	let bare = Key::generate(Algorithm::HS256, None).unwrap();
-	let jwt = sign(&bare, "demo", &[""], &[], None);
-	assert_eq!(
-		policy.decide(&with_token(request("/demo"), &jwt)).await.unwrap_err(),
-		Denial::MissingKeyId
-	);
-
-	// Garbage, and a token with no keys configured at all.
-	let err = policy.decide(&with_token(request("/demo"), "nope")).await.unwrap_err();
-	assert!(matches!(err, Denial::MalformedToken(_)), "{err}");
-	let keyless = Policy {
-		public: rules(&[""], &[""]),
-		..Default::default()
-	};
-	assert_eq!(
-		keyless.decide(&with_token(request("/demo"), &jwt)).await.unwrap_err(),
-		Denial::NoKeys
-	);
-
-	// The same request with no token is admitted by the public rules.
-	assert!(policy.decide(&request("/demo")).await.is_ok());
-}
-
 /// A key file is parsed once and re-read only when it changes, so rotating it still
 /// takes effect without a restart.
 #[tokio::test(start_paused = true)]
 async fn a_key_file_is_cached_until_it_changes() {
 	let (dir, key) = key_dir();
 	let path = dir.path().join("kid1.jwk");
-	let policy = Policy {
-		keys: Some(Keys::Dir(dir.path().into())),
-		..Default::default()
-	};
+	let policy = keyed(&dir);
 	let old = with_token(request("/demo"), &sign(&key, "demo", &[""], &[], None));
 	policy.decide(&old).await.unwrap();
 
 	// Rewritten at the same size and modification time, the cached key still answers.
 	let before = std::fs::metadata(&path).unwrap();
-	let rotated = Key::generate(Algorithm::HS256, Some(KeyId::decode("kid1").unwrap())).unwrap();
+	let rotated = hs256("kid1");
 	rotated.to_file(&path).unwrap();
 	let file = std::fs::File::options().write(true).open(&path).unwrap();
 	assert_eq!(file.metadata().unwrap().len(), before.len());
@@ -433,120 +352,6 @@ async fn a_key_file_is_cached_until_it_changes() {
 	assert_eq!(policy.decide(&new).await.unwrap_err(), Denial::UnknownKey);
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_single_key_file_checks_the_kid() {
-	let dir = tempfile::tempdir().unwrap();
-	let key = Key::generate(Algorithm::ES256, None).unwrap();
-	let path = dir.path().join("key.jwk");
-	key.to_file(&path).unwrap();
-	let policy = Policy {
-		keys: Some(Keys::File(path)),
-		..Default::default()
-	};
-	let jwt = sign(&key, "demo", &[""], &[], None);
-	assert!(policy.decide(&with_token(request("/demo"), &jwt)).await.is_ok());
-
-	let mut wrong = key.export();
-	wrong.kid = Some(KeyId::decode("unexpected").unwrap());
-	let wrong = wrong.import().unwrap();
-	let mismatched = sign(&wrong, "demo", &[""], &[], None);
-	assert_eq!(
-		policy
-			.decide(&with_token(request("/demo"), &mismatched))
-			.await
-			.unwrap_err(),
-		Denial::UnknownKey
-	);
-}
-
-#[tokio::test(start_paused = true)]
-async fn loaded_keys_verify_without_a_file() {
-	let key = Key::generate(Algorithm::HS256, Some(KeyId::decode("kid1").unwrap())).unwrap();
-	let other = Key::generate(Algorithm::HS256, Some(KeyId::decode("kid2").unwrap())).unwrap();
-	let loaded = |keys: &[&Key]| {
-		Some(Keys::Loaded(Arc::new(
-			KeySet::new(keys.iter().map(|key| (*key).clone())).unwrap(),
-		)))
-	};
-	let mut policy = Policy {
-		keys: loaded(&[&key, &other]),
-		..Default::default()
-	};
-	let jwt = sign(&key, "demo", &[""], &[], None);
-	assert!(policy.decide(&with_token(request("/demo"), &jwt)).await.is_ok());
-
-	// Rotated out: the same token names a key the policy no longer holds.
-	policy.keys = loaded(&[&other]);
-	assert_eq!(
-		policy.decide(&with_token(request("/demo"), &jwt)).await.unwrap_err(),
-		Denial::UnknownKey
-	);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_key_set_selects_by_kid_and_refuses_a_mismatch() {
-	let dir = tempfile::tempdir().unwrap();
-	let key = Key::generate(Algorithm::HS256, Some(KeyId::decode("kid1").unwrap())).unwrap();
-	let other = Key::generate(Algorithm::HS256, Some(KeyId::decode("kid2").unwrap())).unwrap();
-	let set = KeySet::new([key.clone(), other]).unwrap();
-	let path = dir.path().join("keys.jwks");
-	set.to_file(&path).unwrap();
-	let policy = Policy {
-		keys: Some(Keys::Set(path)),
-		..Default::default()
-	};
-	let jwt = sign(&key, "demo", &[""], &[], None);
-	assert!(policy.decide(&with_token(request("/demo"), &jwt)).await.is_ok());
-
-	// The same file read as a single key is no key, whatever the set cached.
-	let mut single = policy.clone();
-	single.keys = Some(Keys::File(dir.path().join("keys.jwks")));
-	assert_eq!(
-		single.decide(&with_token(request("/demo"), &jwt)).await.unwrap_err(),
-		Denial::UnknownKey
-	);
-
-	let mut wrong = key.export();
-	wrong.kid = Some(KeyId::decode("kid2").unwrap());
-	let wrong = wrong.import().unwrap();
-	let mismatched = sign(&wrong, "demo", &[""], &[], None);
-	assert!(matches!(
-		policy.decide(&with_token(request("/demo"), &mismatched)).await,
-		Err(Denial::InvalidToken(_))
-	));
-}
-
-#[tokio::test(start_paused = true)]
-async fn gateway_transports_count_toward_session_limits() {
-	let server = Server::new(Policy {
-		public: rules(&[""], &[]),
-		limits: Limits {
-			remote: Some(1),
-			..Default::default()
-		},
-		..limited()
-	})
-	.unwrap();
-	for transport in [Transport::Rtmp, Transport::Srt, Transport::WebRtc] {
-		let mut first = request("/room");
-		first.transport = transport;
-		assert!(server.answer(&first).await.unwrap().is_some());
-		let mut second = request("/room");
-		second.transport = transport;
-		assert_eq!(
-			server.answer(&second).await.unwrap_err(),
-			Denial::RemoteLimit { root: None }
-		);
-		first.event = Event::End {
-			auth: None,
-			reason: Reason::Shutdown,
-			duration: Duration::ZERO,
-			bytes: Bytes::default(),
-		};
-		assert!(server.answer(&first).await.unwrap().is_none());
-	}
-}
-
 fn with_setup_token(mut request: Request, kind: u64, value: &str) -> Request {
 	request.token = Some(Token {
 		kind,
@@ -555,84 +360,12 @@ fn with_setup_token(mut request: Request, kind: u64, value: &str) -> Request {
 	request
 }
 
-/// A type-0 SETUP token is the deployment's JWT, verified exactly like `?jwt=`.
-#[tokio::test(start_paused = true)]
-async fn a_type_zero_setup_token_is_a_jwt() {
-	let (dir, key) = key_dir();
-	let policy = Policy {
-		keys: Some(Keys::Dir(dir.path().into())),
-		..Default::default()
-	};
-	let jwt = sign(&key, "demo", &["alice"], &[], None);
-	let grant = policy
-		.decide(&with_setup_token(request("/demo"), Token::OUT_OF_BAND, &jwt))
-		.await
-		.unwrap();
-	assert_eq!(grant.publish.path, prefixes(&["alice"]));
-
-	// And refused like one: a stranger's key never falls through to public.
-	let stranger = Key::generate(Algorithm::HS256, Some(KeyId::decode("kid1").unwrap())).unwrap();
-	let forged = sign(&stranger, "demo", &[""], &[], None);
-	let err = policy
-		.decide(&with_setup_token(request("/demo"), Token::OUT_OF_BAND, &forged))
-		.await
-		.unwrap_err();
-	assert!(matches!(err, Denial::InvalidToken(_)), "{err}");
-
-	// Bytes that are not text cannot be a JWT, whoever signed them.
-	let mut binary = request("/demo");
-	binary.token = Some(Token {
-		kind: Token::OUT_OF_BAND,
-		value: vec![0xff],
-	});
-	let err = policy.decide(&binary).await.unwrap_err();
-	assert!(matches!(err, Denial::MalformedToken(_)), "{err}");
-}
-
-#[tokio::test]
-async fn a_setup_token_of_another_type_is_refused() {
-	let (dir, key) = key_dir();
-	let policy = Policy {
-		keys: Some(Keys::Dir(dir.path().into())),
-		public: rules(&[""], &[""]),
-		..Default::default()
-	};
-	let jwt = sign(&key, "demo", &[""], &[], None);
-	let err = policy
-		.decide(&with_setup_token(request("/demo"), Token::CAT, &jwt))
-		.await
-		.unwrap_err();
-	assert_eq!(err, Denial::UnsupportedToken(Token::CAT));
-	assert_eq!(
-		err.to_string(),
-		"SETUP token type 0x1 is not supported; only type 0 (a JWT) is"
-	);
-}
-
-/// The same JWT in the SETUP token and the query is one credential, evaluated once.
-#[tokio::test(start_paused = true)]
-async fn a_setup_token_equal_to_the_query_jwt_is_admitted() {
-	let (dir, key) = key_dir();
-	let policy = Policy {
-		keys: Some(Keys::Dir(dir.path().into())),
-		..Default::default()
-	};
-	let jwt = sign(&key, "demo", &[""], &[], None);
-	let request = with_setup_token(with_token(request("/demo"), &jwt), Token::OUT_OF_BAND, &jwt);
-	let grant = policy.decide(&request).await.unwrap();
-	assert_eq!(grant.publish.path, prefixes(&[""]));
-}
-
 /// An attachment is its `token` alone: the dialed query's `jwt` is the connection's, so
 /// it neither conflicts with the token nor stands in for a missing one.
 #[tokio::test(start_paused = true)]
 async fn an_attached_credential_is_read_from_its_token() {
 	let (dir, key) = key_dir();
-	let server = Server::new(Policy {
-		keys: Some(Keys::Dir(dir.path().into())),
-		..Default::default()
-	})
-	.unwrap();
+	let server = Server::new(keyed(&dir)).unwrap();
 	// The connection dialed with a credential that has since expired.
 	let expired = Some(kio::clock::Wall::UNIX_EPOCH + Duration::from_secs(1));
 	let dialed = sign(&key, "demo", &[""], &[], expired);
@@ -673,11 +406,7 @@ async fn an_attached_credential_is_read_from_its_token() {
 #[tokio::test(start_paused = true)]
 async fn a_previous_relays_attachment_is_read_from_its_query() {
 	let (dir, key) = key_dir();
-	let server = Server::new(Policy {
-		keys: Some(Keys::Dir(dir.path().into())),
-		..Default::default()
-	})
-	.unwrap();
+	let server = Server::new(keyed(&dir)).unwrap();
 	let attached = sign(&key, "demo", &[], &[""], None);
 	let mut attach = with_token(request("/demo"), &attached);
 	let auth = || "attachment".to_string();
@@ -689,32 +418,13 @@ async fn a_previous_relays_attachment_is_read_from_its_query() {
 	}
 }
 
-/// Two different credentials would leave the server guessing which one the client meant.
-#[tokio::test]
-async fn a_setup_token_and_a_different_query_jwt_are_refused() {
-	let (dir, key) = key_dir();
-	let policy = Policy {
-		keys: Some(Keys::Dir(dir.path().into())),
-		..Default::default()
-	};
-	let setup = sign(&key, "demo", &[""], &[], None);
-	let query = sign(&key, "demo", &[], &[""], None);
-	let different = with_setup_token(with_token(request("/demo"), &query), Token::OUT_OF_BAND, &setup);
-	assert_eq!(policy.decide(&different).await.unwrap_err(), Denial::TwoTokens);
-
-	// The same bytes under another token type are still a second credential.
-	let other_type = with_setup_token(with_token(request("/demo"), &setup), Token::CAT, &setup);
-	assert_eq!(policy.decide(&other_type).await.unwrap_err(), Denial::TwoTokens);
-}
-
 /// Two `jwt` parameters would leave the server guessing which one the client meant.
 #[tokio::test(start_paused = true)]
 async fn a_duplicate_jwt_is_refused() {
 	let (dir, key) = key_dir();
 	let policy = Policy {
-		keys: Some(Keys::Dir(dir.path().into())),
 		public: rules(&[""], &[""]),
-		..Default::default()
+		..keyed(&dir)
 	};
 	let jwt = sign(&key, "demo", &[""], &[], None);
 
@@ -949,66 +659,14 @@ fn fingerprints_are_64_hex_digits() {
 	}
 }
 
-/// The link role marks only a certificate's grant, never an anonymous session or JWT.
-#[tokio::test(start_paused = true)]
-async fn mtls_peer_marks_only_certificates() {
-	let (dir, key) = key_dir();
-	let policy = Policy {
-		keys: Some(Keys::Dir(dir.path().into())),
-		public: rules(&[""], &[""]),
-		mtls: rules(&[""], &[""]),
-		mtls_link: Some(Link::Peer),
-		..Default::default()
-	};
-	let grant = policy.decide(&with_peer(request("/"), None)).await.unwrap();
-	assert_eq!(grant.link, Some(Link::Peer));
-
-	let policy = Policy {
-		mtls_link: Some(Link::Upstream),
-		..policy
-	};
-	let grant = policy.decide(&with_peer(request("/"), None)).await.unwrap();
-	assert_eq!(grant.link, Some(Link::Upstream));
-	grant.validate().unwrap();
-	let grant = policy.decide(&request("/")).await.unwrap();
-	assert_eq!(grant.link, None);
-	let jwt = sign(&key, "", &[""], &[], None);
-	let grant = policy.decide(&with_token(request("/"), &jwt)).await.unwrap();
-	assert_eq!(grant.link, None);
-}
-
-/// Every representable mTLS link role produces a valid grant that the strict
-/// reader reads back, with the `peer` a relay before 0.22 reads in its place.
-#[tokio::test]
-async fn mtls_link_roles_preserve_the_grant_contract() {
-	for (link, peer) in [
-		(None, None),
-		(Some(Link::Peer), Some(true)),
-		(Some(Link::Upstream), Some(true)),
-	] {
-		let policy = Policy {
-			mtls: rules(&[""], &[""]),
-			mtls_link: link,
-			..Default::default()
-		};
-		let grant = policy.decide(&with_peer(request("/"), None)).await.unwrap();
-		assert_eq!(grant.link, link);
-		grant.validate().unwrap();
-		let json = serde_json::to_value(&grant).unwrap();
-		assert_eq!(json.get("peer").and_then(|peer| peer.as_bool()), peer);
-		assert_eq!(serde_json::from_value::<Grant>(json).unwrap(), grant);
-	}
-}
-
 /// A certificate would override a JWT meant to narrow it, and a JWT would narrow or
 /// refuse a peer by accident, so presenting both is refused, even with a bad JWT.
 #[tokio::test(start_paused = true)]
 async fn a_jwt_and_a_certificate_together_are_refused() {
 	let (dir, key) = key_dir();
 	let policy = Policy {
-		keys: Some(Keys::Dir(dir.path().into())),
 		mtls: rules(&[""], &[""]),
-		..Default::default()
+		..keyed(&dir)
 	};
 	let jwt = sign(&key, "demo", &[""], &[], None);
 	for request in [
@@ -1092,9 +750,13 @@ async fn limits_count_connect_end_and_aging() {
 	})
 	.unwrap();
 
-	let first = request("/");
-	let second = request("/");
-	let third = request("/");
+	// Every transport counts toward the same limit.
+	let mut first = request("/");
+	first.transport = Transport::Rtmp;
+	let mut second = request("/");
+	second.transport = Transport::Srt;
+	let mut third = request("/");
+	third.transport = Transport::WebRtc;
 	server.answer(&first).await.unwrap();
 	server.answer(&second).await.unwrap();
 	assert_eq!(
@@ -1146,64 +808,6 @@ fn limited() -> Policy {
 		revalidate: Some(Duration::from_secs(60)),
 		expires: Some(Duration::from_secs(3600)),
 		..Default::default()
-	}
-}
-
-/// Without a re-check, a relay that died would hold its slots forever, and a
-/// re-check without a bound would outlive an outage.
-#[test]
-fn a_server_refuses_limits_without_a_cadence() {
-	let capped = Policy {
-		limits: Limits {
-			token: Some(1),
-			remote: None,
-		},
-		..Default::default()
-	};
-	assert!(matches!(Server::new(capped), Err(Error::LimitsWithoutRevalidate)));
-	let unbounded = Policy {
-		revalidate: Some(Duration::from_secs(60)),
-		..Default::default()
-	};
-	assert!(matches!(Server::new(unbounded), Err(Error::UnboundedRevalidate)));
-	let quoted = Policy {
-		tier: Some("edge\"".into()),
-		..Default::default()
-	};
-	assert!(matches!(Server::new(quoted), Err(Error::InvalidTier(_))));
-}
-
-/// Regression: `--expires` past the system clock's range panicked every answer.
-/// The server refuses it up front, and the policy alone refuses the session
-/// rather than grant it no bound.
-#[tokio::test(start_paused = true)]
-async fn a_bound_past_the_clock_is_refused() {
-	let endless = Policy {
-		public: rules(&[""], &[""]),
-		expires: Some(Duration::MAX),
-		..Default::default()
-	};
-	assert_eq!(
-		endless.decide(&request("/")).await.unwrap_err(),
-		Denial::ExpiresOutOfRange
-	);
-	assert!(matches!(Server::new(endless), Err(Error::ExpiresOutOfRange)));
-}
-
-/// A cadence under a second would write as zero in the grant it stamps, so the policy is refused.
-#[test]
-fn a_subsecond_cadence_is_refused() {
-	for cadence in [Duration::ZERO, Duration::from_millis(400), Duration::from_millis(999)] {
-		let policy = Policy {
-			public: rules(&[""], &[""]),
-			revalidate: Some(cadence),
-			expires: Some(Duration::from_secs(60)),
-			..Default::default()
-		};
-		assert!(
-			matches!(Server::new(policy), Err(Error::ShortRevalidate)),
-			"{cadence:?}"
-		);
 	}
 }
 
@@ -1443,9 +1047,8 @@ async fn serve_client_refusals_attribute_only_verified_roots() {
 	let expired = Some(kio::clock::Wall::UNIX_EPOCH + Duration::from_secs(1));
 	for tier in [None, Some("edge")] {
 		let (client, _) = serve(Policy {
-			keys: Some(Keys::Dir(dir.path().into())),
 			tier: tier.map(str::to_owned),
-			..Default::default()
+			..keyed(&dir)
 		})
 		.await;
 		let expired_jwt = sign(&key, "tenant", &["media"], &[], expired);
@@ -1500,11 +1103,7 @@ async fn expired_out_of_scope_claims_are_never_attributed() {
 		})
 		.unwrap();
 	scoped.to_file(dir.path().join("kid1.jwk")).unwrap();
-	let (client, _) = serve(Policy {
-		keys: Some(Keys::Dir(dir.path().into())),
-		..Default::default()
-	})
-	.await;
+	let (client, _) = serve(keyed(&dir)).await;
 	let token = sign(
 		&key,
 		"attacker",
@@ -1540,4 +1139,240 @@ async fn serves_on_a_unix_socket() {
 	let client = Client::new(url, None).unwrap();
 	let consumer = client.connect(request("/")).await.unwrap();
 	assert_eq!(consumer.grant().subscribe.path, prefixes(&[""]));
+}
+
+/// A grant with no `exp` of its own, token or not, ends after the policy's bound.
+#[tokio::test(start_paused = true)]
+async fn an_unbounded_grant_gets_the_default_bound() {
+	let (dir, key) = key_dir();
+	let bound = Duration::from_secs(3600);
+	let policy = Policy {
+		public: rules(&[""], &[]),
+		expires: Some(bound),
+		..keyed(&dir)
+	};
+	let jwt = sign(&key, "demo", &[""], &[], None);
+	for request in [request("/demo"), with_token(request("/demo"), &jwt)] {
+		let before = kio::clock::wall();
+		let expires = policy.decide(&request).await.unwrap().expires.unwrap();
+		assert!(expires >= before + bound && expires <= kio::clock::wall() + bound);
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bad_token_never_falls_through_to_public() {
+	let (dir, key) = key_dir();
+	let policy = Policy {
+		public: rules(&[""], &[""]),
+		..keyed(&dir)
+	};
+	let refused = async |policy: &Policy, jwt: &str| {
+		// The same token in either place is the same refusal.
+		let query = policy.decide(&with_token(request("/demo"), jwt)).await.unwrap_err();
+		let setup = with_setup_token(request("/demo"), Token::OUT_OF_BAND, jwt);
+		assert_eq!(policy.decide(&setup).await.unwrap_err(), query);
+		query
+	};
+
+	let past = Some(kio::clock::wall() - Duration::from_secs(1));
+	let err = refused(&policy, &sign(&key, "demo", &[""], &[], past)).await;
+	assert!(matches!(err, Denial::Expired { .. }), "{err}");
+	// Signed by a stranger.
+	let err = refused(&policy, &sign(&hs256("kid1"), "demo", &[""], &[], None)).await;
+	assert!(matches!(err, Denial::InvalidToken(_)), "{err}");
+	let err = refused(&policy, "nope").await;
+	assert!(matches!(err, Denial::MalformedToken(_)), "{err}");
+	let unknown = sign(&hs256("kid2"), "demo", &[""], &[], None);
+	assert_eq!(refused(&policy, &unknown).await, Denial::UnknownKey);
+	let bare = Key::generate(Algorithm::HS256, None).unwrap();
+	let bare = sign(&bare, "demo", &[""], &[], None);
+	assert_eq!(refused(&policy, &bare).await, Denial::MissingKeyId);
+	let keyless = Policy {
+		keys: None,
+		..policy.clone()
+	};
+	assert_eq!(refused(&keyless, &bare).await, Denial::NoKeys);
+
+	// The same request with no token is admitted by the public rules.
+	assert!(policy.decide(&request("/demo")).await.is_ok());
+}
+
+/// A key from a file, a set, or memory verifies its own tokens, and never answers for
+/// another kid.
+#[tokio::test(start_paused = true)]
+async fn every_key_source_selects_by_kid() {
+	let dir = tempfile::tempdir().unwrap();
+	let (key, other) = (hs256("kid1"), hs256("kid2"));
+	let (file, jwks) = (dir.path().join("key.jwk"), dir.path().join("keys.jwks"));
+	key.to_file(&file).unwrap();
+	let set = KeySet::new([key.clone(), other.clone()]).unwrap();
+	set.to_file(&jwks).unwrap();
+	let policy = |keys| Policy {
+		keys: Some(keys),
+		..Default::default()
+	};
+	let signed = |key: &Key| with_token(request("/demo"), &sign(key, "demo", &[""], &[], None));
+	let renamed = |kid: &str| {
+		let mut key = key.export();
+		key.kid = Some(KeyId::decode(kid).unwrap());
+		signed(&key.import().unwrap())
+	};
+
+	for keys in [Keys::File(file), Keys::Set(jwks.clone()), Keys::Loaded(Arc::new(set))] {
+		let policy = policy(keys);
+		policy.decide(&signed(&key)).await.unwrap();
+		assert_eq!(
+			policy.decide(&renamed("unexpected")).await.unwrap_err(),
+			Denial::UnknownKey
+		);
+		// `kid2` names the other key, which did not sign this, or no key at all.
+		let expected = match &policy.keys {
+			Some(Keys::File(_)) => matches!(policy.decide(&renamed("kid2")).await, Err(Denial::UnknownKey)),
+			_ => matches!(policy.decide(&renamed("kid2")).await, Err(Denial::InvalidToken(_))),
+		};
+		assert!(expected, "{:?}", policy.keys);
+	}
+
+	// A set read as a single key is no key, whatever the set cached, and a key rotated out
+	// of a loaded set no longer answers.
+	let rotated = Keys::Loaded(Arc::new(KeySet::new([other]).unwrap()));
+	for keys in [Keys::File(jwks), rotated] {
+		assert_eq!(
+			policy(keys).decide(&signed(&key)).await.unwrap_err(),
+			Denial::UnknownKey
+		);
+	}
+
+	// A single key file needs no kid at all.
+	let key = Key::generate(Algorithm::ES256, None).unwrap();
+	let path = dir.path().join("bare.jwk");
+	key.to_file(&path).unwrap();
+	policy(Keys::File(path)).decide(&signed(&key)).await.unwrap();
+}
+
+/// A type-0 SETUP token is the deployment's JWT, verified like `?jwt=`. Beside a query JWT
+/// it must be the same credential, or the server would guess which one the client meant.
+#[tokio::test(start_paused = true)]
+async fn a_setup_token_is_one_credential() {
+	let (dir, key) = key_dir();
+	let policy = Policy {
+		public: rules(&[""], &[""]),
+		..keyed(&dir)
+	};
+	let jwt = sign(&key, "demo", &["alice"], &[], None);
+	let other = sign(&key, "demo", &[], &[""], None);
+	let setup = |kind, query: Option<&str>| {
+		let request = query.map_or(request("/demo"), |jwt| with_token(request("/demo"), jwt));
+		with_setup_token(request, kind, &jwt)
+	};
+	for query in [None, Some(jwt.as_str())] {
+		let grant = policy.decide(&setup(Token::OUT_OF_BAND, query)).await.unwrap();
+		assert_eq!(grant.publish.path, prefixes(&["alice"]));
+	}
+	for (request, denial) in [
+		(setup(Token::OUT_OF_BAND, Some(&other)), Denial::TwoTokens),
+		// The same bytes under another token type are still a second credential.
+		(setup(Token::CAT, Some(&jwt)), Denial::TwoTokens),
+		(setup(Token::CAT, None), Denial::UnsupportedToken(Token::CAT)),
+	] {
+		assert_eq!(policy.decide(&request).await.unwrap_err(), denial);
+	}
+	assert_eq!(
+		Denial::UnsupportedToken(Token::CAT).to_string(),
+		"SETUP token type 0x1 is not supported; only type 0 (a JWT) is"
+	);
+
+	// Bytes that are not text cannot be a JWT, whoever signed them.
+	let mut binary = request("/demo");
+	binary.token = Some(Token {
+		kind: Token::OUT_OF_BAND,
+		value: vec![0xff],
+	});
+	let err = policy.decide(&binary).await.unwrap_err();
+	assert!(matches!(err, Denial::MalformedToken(_)), "{err}");
+}
+
+/// The link role marks only a certificate's grant, never an anonymous session or JWT. Each
+/// role reads back through the strict reader, with the `peer` a relay before 0.22 reads.
+#[tokio::test(start_paused = true)]
+async fn mtls_link_roles_mark_only_certificates() {
+	let (dir, key) = key_dir();
+	for (link, peer) in [
+		(None, None),
+		(Some(Link::Peer), Some(true)),
+		(Some(Link::Upstream), Some(true)),
+	] {
+		let policy = Policy {
+			public: rules(&[""], &[""]),
+			mtls: rules(&[""], &[""]),
+			mtls_link: link,
+			..keyed(&dir)
+		};
+		let grant = policy.decide(&with_peer(request("/"), None)).await.unwrap();
+		assert_eq!(grant.link, link);
+		grant.validate().unwrap();
+		let json = serde_json::to_value(&grant).unwrap();
+		assert_eq!(json.get("peer").and_then(|peer| peer.as_bool()), peer);
+		assert_eq!(serde_json::from_value::<Grant>(json).unwrap(), grant);
+
+		let jwt = sign(&key, "", &[""], &[], None);
+		for request in [request("/"), with_token(request("/"), &jwt)] {
+			assert_eq!(policy.decide(&request).await.unwrap().link, None);
+		}
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unworkable_policy_is_refused_at_startup() {
+	type Expected = fn(&Error) -> bool;
+	let secs = |secs| Some(Duration::from_secs(secs));
+	let bounds = |revalidate, expires| Policy {
+		public: rules(&[""], &[""]),
+		revalidate,
+		expires,
+		..Default::default()
+	};
+	let short: Expected = |err| matches!(err, Error::ShortRevalidate);
+	let mut cases: Vec<(Policy, Expected)> = vec![
+		// Without a re-check, a relay that died would hold its slots forever.
+		(
+			Policy {
+				limits: Limits {
+					token: Some(1),
+					remote: None,
+				},
+				..Default::default()
+			},
+			|err| matches!(err, Error::LimitsWithoutRevalidate),
+		),
+		// A re-check without a bound would outlive an outage.
+		(bounds(secs(60), None), |err| matches!(err, Error::UnboundedRevalidate)),
+		(
+			Policy {
+				tier: Some("edge\"".into()),
+				..Default::default()
+			},
+			|err| matches!(err, Error::InvalidTier(_)),
+		),
+		(bounds(None, Some(Duration::MAX)), |err| {
+			matches!(err, Error::ExpiresOutOfRange)
+		}),
+	];
+	// A cadence under a second would write as zero in the grant it stamps.
+	for millis in [0, 400, 999] {
+		cases.push((bounds(Some(Duration::from_millis(millis)), secs(60)), short));
+	}
+	for (index, (policy, expected)) in cases.into_iter().enumerate() {
+		let Err(err) = Server::new(policy) else {
+			panic!("case {index}: started");
+		};
+		assert!(expected(&err), "case {index}: {err}");
+	}
+
+	// The policy alone refuses the session rather than grant it no bound.
+	let endless = bounds(None, Some(Duration::MAX));
+	assert_eq!(
+		endless.decide(&request("/")).await.unwrap_err(),
+		Denial::ExpiresOutOfRange
+	);
 }

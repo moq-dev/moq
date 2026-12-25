@@ -417,3 +417,20 @@ impl<T: Send> std::task::Wake for Reentry<T> {
 		}
 	}
 }
+
+/// The limit an encoder refuses at is the one moq-net's group cache holds, so nothing it accepts is
+/// refused on write.
+#[cfg(test)]
+#[test]
+fn the_group_limit_is_what_a_track_accepts() {
+	let limit = crate::MAX_GROUP_BYTES as usize;
+	let payload = bytes::Bytes::from(vec![0; limit + 1]);
+	for (len, fits) in [(limit, true), (limit + 1, false)] {
+		let track = moq_net::broadcast::Info::new()
+			.produce()
+			.create_track("test", moq_net::track::Info::default())
+			.unwrap();
+		let frame = moq_net::frame::Frame::new(moq_net::Timestamp::unscaled(0), payload.slice(..len));
+		assert_eq!(track.append_group(frame).is_ok(), fits, "{len} bytes");
+	}
+}
