@@ -37,4 +37,4 @@ Public API: breaking in `moq-mux` (`Playout` removed; `Consumer::info` and `cont
 
 ## Related
 
-- [Split Rendition from the raw Producer](/quest/0.23/mux-rendition-split.md) - the spike's kept `Producer` piece
+- [Hold Producer group state in one phase enum](/quest/0.22.x/mux-producer-phase-enum.md) - the spike's kept `Producer` piece

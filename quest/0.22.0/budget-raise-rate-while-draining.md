@@ -10,6 +10,8 @@ Boundaries and non-goals: keep `phase = "additive"` (`just api-diff --deny` pass
 
 Decided 2026-12-25 (maintainer, closing [moq-dev/moq#13867](https://github.com/moq-dev/moq/pull/13867)): ✅ replan around draining or skipping the 85-130 KB already queued when the drop hits (rejected: raising `Budget`'s rate while draining, which was this quest's plan and failed; keeping only that PR's stall handling; accepting the longer freeze).
 
+Decided 2026-12-25 (maintainer): ✅ reset the queued video group on uplink drop and restart on a keyframe (rejected: capping how much video can queue beforehand).
+
 ### What #13867 measured
 
 On `cellular-step` (2 Mbps to 500 kbps at 10 s) in Chromium, with the moq-dev/bench `moq-js-relay` sender:
@@ -26,7 +28,7 @@ On `cellular-step` (2 Mbps to 500 kbps at 10 s) in Chromium, with the moq-dev/be
 
 The host was busy, so treat these as diagnostic. Both attempts are at `refs/pull/13867/head`, and its trace replay in `budget.test.ts` is worth reusing.
 
-### Constraints on either design
+### Design constraints
 
 - Resetting a stream discards only what the browser hasn't sent. First measure how much of the backlog still waits in the page, and how much is already on the path, from `Egressed.outstanding` (`js/net/src/egress.ts`) against the congestion window.
 - A reset group must read as lost, never as whole, and video resumes on a keyframe in a new group.
@@ -38,12 +40,6 @@ The host was busy, so treat these as diagnostic. Both attempts are at `refs/pull
 - Run `just check`.
 
 Public API: none (behavior-only bug fix). Wire: none.
-
-## Waiting
-
-- Maintainer: how should a browser publisher clear the 85-130 KB already queued when its uplink drops? [moq-dev/moq#13867](https://github.com/moq-dev/moq/pull/13867) showed that lowering or raising the send rate can't.
-  - Reset the queued video group and restart on a keyframe at the reduced rate (Recommended) - drops what no viewer would see in time, but only the part still in the browser, and the new keyframe costs bytes on a slow link
-  - Cap how much may queue before a drop - never builds the backlog and needs no reset, but can hold the congestion estimate down on a healthy link
 
 ## Closes
 
