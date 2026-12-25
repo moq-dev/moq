@@ -1,5 +1,5 @@
 name: Rust cache
-description: Install mbx and its Cargo shim, using the runner's remote cache on x86-64 Linux self-hosted runners (local on other self-hosted ones) and Kixel Quest's shared public cache on hosted runners, which needs the job to grant the `id-token` permission.
+description: Install mbx and its Cargo shim, using the runner's persistent local cache on self-hosted runners and Kixel Quest's shared public cache on hosted runners, which needs the job to grant the `id-token` permission.
 
 inputs:
   write:
@@ -37,18 +37,15 @@ runs:
         echo "::error::Persistent self-hosted caches require Queue on refs/heads/quest-queue/main/candidate or refs/heads/main, got $WORKFLOW on $REF." >&2
         exit 1
 
-    # x86-64 Linux self-hosted runners export MBX_REMOTE_URL, MBX_REMOTE_NAMESPACE,
-    # and MBX_REMOTE_TOKEN_FILE from their unit (kixel-ai/dotfiles' ci-slot/),
-    # so `backend: remote` without remote-url or namespace inherits the shared
-    # public mbx cache; `local` would blank MBX_REMOTE_URL. The others (arm64
-    # Linux, whose region has no cache server, and Windows) only set
-    # MBX_CACHE_DIR, and `remote` fails without a URL.
+    # Self-hosted runners keep a persistent store at the MBX_CACHE_DIR their unit
+    # sets and have no remote cache server, so `backend: remote` would fail
+    # without a URL.
     - name: Set up mbx (self-hosted)
       uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
       id: mbx-self-hosted
       if: runner.environment == 'self-hosted'
       with:
-        backend: ${{ runner.os == 'Linux' && runner.arch == 'X64' && 'remote' || 'local' }}
+        backend: local
 
     # mbx 2.0 packs rustc's incremental state into each workspace crate's
     # result under CI, which nearly tripled the store in a replay of moq's queue
