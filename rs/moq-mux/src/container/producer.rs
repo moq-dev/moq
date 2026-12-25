@@ -3190,9 +3190,117 @@ mod tests {
 	/// Random reordering, splices, and cuts: every frame of a group presents after every frame of
 	/// the groups before it, and a frame is dropped only when it presents at or before a frame
 	/// published ahead of it.
+	///
+	/// Each frame is its offset from a 33ms cadence, whether it is a keyframe, and whether a cut
+	/// precedes it.
+	fn check_groups_never_overlap(frames: Vec<(i64, bool, bool)>) -> proptest::test_runner::TestCaseResult {
+		use proptest::prelude::*;
+
+		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
+		let mut consumer = track.subscribe(replay());
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
+		let mut accepted = Vec::new();
+		for (index, (offset, keyframe, cut)) in frames.into_iter().enumerate() {
+			if cut {
+				producer.cut(None).unwrap();
+			}
+			let timestamp = (1_000_000 + 33_000 * index as i64 + offset) as u64;
+			let written = producer.write(Frame {
+				timestamp: Timestamp::from_micros(timestamp).unwrap(),
+				decode: None,
+				payload: Bytes::copy_from_slice(&(index as u32).to_be_bytes()),
+				keyframe,
+				duration: None,
+			});
+			if written.is_ok() {
+				accepted.push((index as u32, timestamp as u128, keyframe));
+			}
+		}
+		let _finished = producer.finish().unwrap();
+
+		let mut groups: Vec<Vec<(u32, u128)>> = Vec::new();
+		let mut spans = Vec::new();
+		futures::executor::block_on(async {
+			while let Some(mut group) = consumer.recv_group().await.unwrap() {
+				let mut frames = Vec::new();
+				while let Some(frame) = group.read_frame().await.unwrap() {
+					let decoded = hang::container::Frame::decode(frame.payload).unwrap();
+					if let Ok(index) = <[u8; 4]>::try_from(decoded.payload.as_ref()) {
+						frames.push((u32::from_be_bytes(index), decoded.timestamp.as_micros().unwrap()));
+					}
+				}
+				groups.push(frames);
+				spans.push((group.start, group.end()));
+			}
+		});
+
+		// No group starts inside the span of a group that ended whole.
+		for pair in spans.windows(2) {
+			let ((_, end), (next, _)) = (pair[0], pair[1]);
+			prop_assert!(end.is_none_or(|end| next >= end), "{spans:?}");
+		}
+
+		let mut ceiling = None;
+		for group in &groups {
+			for &(_, timestamp) in group {
+				prop_assert!(ceiling.is_none_or(|ceiling| timestamp > ceiling), "{groups:?}");
+			}
+			ceiling = group.iter().map(|&(_, timestamp)| timestamp).max().max(ceiling);
+		}
+
+		// Published frames are the accepted ones in order, less those at or before a frame
+		// published ahead of them, those after a dropped keyframe until one is published, and
+		// the leading pictures of a keyframe after one of them was dropped.
+		let published: Vec<(bool, u32, u128)> = groups
+			.iter()
+			.flat_map(|group| group.iter().enumerate())
+			.map(|(position, &(index, stamped))| (position == 0, index, stamped))
+			.collect();
+		let mut next = published.iter().peekable();
+		let (mut newest, mut skipping) = (None, false);
+		let (mut latest, mut tainted) = (None, false);
+		// The source and stamped timestamps of the keyframe that opened the latest group.
+		let mut opened = None;
+		for &(index, source, keyframe) in &accepted {
+			let published = next.next_if(|&&(_, published, _)| published == index);
+			if let Some(&(true, _, stamped)) = published {
+				// A keyframe opening a group inside a whole group's span is stamped past it.
+				prop_assert!(keyframe && stamped >= source);
+				opened = Some((source, stamped));
+			}
+			// A frame sharing the opening keyframe's source timestamp moves with it. Any other keeps
+			// its own, even after a keyframe that continues the group.
+			let timestamp = match opened {
+				Some((opening, stamped)) if opening == source => stamped,
+				_ => source,
+			};
+			if let Some(&(_, _, stamped)) = published {
+				prop_assert_eq!(stamped, timestamp, "frame {} from {}", index, source);
+				newest = newest.max(Some(stamped));
+				skipping &= !keyframe;
+				if keyframe {
+					(latest, tainted) = (Some(stamped), false);
+				}
+				prop_assert!(
+					keyframe || !tainted || latest.is_none_or(|latest| timestamp >= latest),
+					"frame {index} at {timestamp} kept after a leading picture of {latest:?} was dropped"
+				);
+			} else {
+				let leading = tainted && !keyframe && latest.is_some_and(|latest| timestamp < latest);
+				prop_assert!(
+					newest.is_some_and(|newest| timestamp <= newest) || (skipping && !keyframe) || leading,
+					"frame {index} at {timestamp} was dropped above {newest:?}"
+				);
+				skipping |= keyframe;
+				tainted |= !keyframe && latest.is_some_and(|latest| timestamp < latest);
+			}
+		}
+		prop_assert!(next.peek().is_none(), "published a frame never accepted");
+		Ok(())
+	}
+
 	#[test]
 	fn groups_never_overlap_on_random_streams() {
-		use proptest::prelude::*;
 		use proptest::test_runner::{Config, TestRunner};
 
 		let mut runner = TestRunner::new(Config {
@@ -3200,8 +3308,6 @@ mod tests {
 			failure_persistence: None,
 			..Default::default()
 		});
-		// Per frame: its offset from a 33ms cadence, whether it is a keyframe, and whether a cut
-		// precedes it.
 		let stream = proptest::collection::vec(
 			(
 				-150_000i64..150_000,
@@ -3210,94 +3316,30 @@ mod tests {
 			),
 			1..120,
 		);
-		runner
-			.run(&stream, |frames| {
-				let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-				let mut consumer = track.subscribe(replay());
-				let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
-				let mut accepted = Vec::new();
-				for (index, (offset, keyframe, cut)) in frames.into_iter().enumerate() {
-					if cut {
-						producer.cut(None).unwrap();
-					}
-					let timestamp = (1_000_000 + 33_000 * index as i64 + offset) as u64;
-					let written = producer.write(Frame {
-						timestamp: Timestamp::from_micros(timestamp).unwrap(),
-						decode: None,
-						payload: Bytes::copy_from_slice(&(index as u32).to_be_bytes()),
-						keyframe,
-						duration: None,
-					});
-					if written.is_ok() {
-						accepted.push((index as u32, timestamp as u128, keyframe));
-					}
-				}
-				let _finished = producer.finish().unwrap();
+		runner.run(&stream, check_groups_never_overlap).unwrap();
+	}
 
-				let mut groups: Vec<Vec<(u32, u128)>> = Vec::new();
-				let mut spans = Vec::new();
-				futures::executor::block_on(async {
-					while let Some(mut group) = consumer.recv_group().await.unwrap() {
-						let mut frames = Vec::new();
-						while let Some(frame) = group.read_frame().await.unwrap() {
-							let decoded = hang::container::Frame::decode(frame.payload).unwrap();
-							if let Ok(index) = <[u8; 4]>::try_from(decoded.payload.as_ref()) {
-								frames.push((u32::from_be_bytes(index), decoded.timestamp.as_micros().unwrap()));
-							}
-						}
-						groups.push(frames);
-						spans.push((group.start, group.end()));
-					}
-				});
-
-				// No group starts inside the span of a group that ended whole.
-				for pair in spans.windows(2) {
-					let ((_, end), (next, _)) = (pair[0], pair[1]);
-					prop_assert!(end.is_none_or(|end| next >= end), "{spans:?}");
-				}
-
-				let mut ceiling = None;
-				for group in &groups {
-					for &(_, timestamp) in group {
-						prop_assert!(ceiling.is_none_or(|ceiling| timestamp > ceiling), "{groups:?}");
-					}
-					ceiling = group.iter().map(|&(_, timestamp)| timestamp).max().max(ceiling);
-				}
-
-				// Published frames are the accepted ones in order, less those at or before a frame
-				// published ahead of them, those after a dropped keyframe until one is published, and
-				// the leading pictures of a keyframe after one of them was dropped.
-				let published: Vec<(u32, u128)> = groups.concat();
-				let mut next = published.iter().peekable();
-				let (mut newest, mut skipping) = (None, false);
-				let (mut latest, mut tainted) = (None, false);
-				for &(index, timestamp, keyframe) in &accepted {
-					if let Some(&(_, stamped)) = next.next_if(|&&(published, _)| published == index) {
-						// A keyframe opening a group past a whole group's End is stamped there.
-						prop_assert!(stamped >= timestamp && (keyframe || stamped == timestamp));
-						newest = newest.max(Some(stamped));
-						skipping &= !keyframe;
-						if keyframe {
-							(latest, tainted) = (Some(stamped), false);
-						}
-						prop_assert!(
-							keyframe || !tainted || latest.is_none_or(|latest| timestamp >= latest),
-							"frame {index} at {timestamp} kept after a leading picture of {latest:?} was dropped"
-						);
-					} else {
-						let leading = tainted && !keyframe && latest.is_some_and(|latest| timestamp < latest);
-						prop_assert!(
-							newest.is_some_and(|newest| timestamp <= newest) || (skipping && !keyframe) || leading,
-							"frame {index} at {timestamp} was dropped above {newest:?}"
-						);
-						skipping |= keyframe;
-						tainted |= !keyframe && latest.is_some_and(|latest| timestamp < latest);
-					}
-				}
-				prop_assert!(next.peek().is_none(), "published a frame never accepted");
-				Ok(())
-			})
-			.unwrap();
+	/// A delta sharing the source timestamp of the keyframe that opened its group moves with it, even
+	/// after another keyframe continued the group.
+	#[test]
+	fn groups_never_overlap_when_a_delta_shares_a_moved_start() {
+		check_groups_never_overlap(vec![
+			(-5492, true, false),
+			(133_673, false, false),
+			(141_878, true, false),
+			(0, false, false),
+			(0, false, false),
+			(0, false, false),
+			(0, false, false),
+			(0, true, false),
+			(0, false, true),
+			(83_042, true, false),
+			(0, false, false),
+			(0, false, false),
+			(0, false, false),
+			(-48_958, false, false),
+		])
+		.unwrap();
 	}
 
 	#[tokio::test]
