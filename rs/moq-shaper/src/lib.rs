@@ -496,6 +496,7 @@ pub struct Shaper {
 	ingress: [ingress::Control; 2],
 	addr: SocketAddr,
 	setup: Setup,
+	schedule: Schedule,
 	tally: Arc<[Tally; 2]>,
 	/// Why forwarding stopped, if it did.
 	failed: Arc<OnceLock<String>>,
@@ -529,10 +530,15 @@ impl Shaper {
 		let failed = Arc::new(OnceLock::new());
 		let cuts = Arc::new(AtomicU64::new(0));
 		let target = Arc::new(Mutex::new(config.target));
+		let schedule = Schedule {
+			start: Instant::now(),
+			steps: [&setup.up, &setup.down].map(|options| Steps::new(Mutex::new(options.steps.clone()))),
+		};
 		#[cfg(any(test, feature = "test"))]
 		let ingress: [ingress::Control; 2] = Default::default();
 		let task = tokio::spawn({
 			let setup = setup.clone();
+			let schedule = schedule.clone();
 			let tally = tally.clone();
 			let failed = failed.clone();
 			let cuts = cuts.clone();
@@ -543,6 +549,7 @@ impl Shaper {
 				if let Err(err) = run(
 					listen,
 					setup,
+					schedule,
 					tally,
 					cuts,
 					target,
@@ -561,6 +568,7 @@ impl Shaper {
 			ingress,
 			addr,
 			setup,
+			schedule,
 			tally,
 			failed,
 			cuts,
@@ -581,13 +589,44 @@ impl Shaper {
 	/// allowance.
 	#[cfg(any(test, feature = "test"))]
 	pub fn burst(&self, direction: ingress::Direction) -> anyhow::Result<ingress::Burst> {
+		let (index, profile) = match direction {
+			ingress::Direction::Up => (UP, &self.setup.config.up),
+			ingress::Direction::Down => (DOWN, &self.setup.config.down),
+		};
+		anyhow::ensure!(profile.rate.is_some(), "an ingress burst needs a rate limit");
+		anyhow::ensure!(
+			self.schedule.steps[index].lock().expect("steps poisoned").is_empty(),
+			"an ingress burst needs a fixed rate profile"
+		);
+		self.ingress[index].arm()
+	}
+
+	/// Change the rate limit's sustained rate in `direction` from now on.
+	///
+	/// The same change as a [`Step`] with `bits_per_second`, made when the test chooses
+	/// rather than at a time fixed up front, so what is already queued keeps its departure
+	/// and [`Shaper::verify`] expects traffic after it. Refused where that step would be:
+	/// without a rate limit, with a rate that changes nothing, or ahead of a step still due.
+	#[cfg(any(test, feature = "test"))]
+	pub fn rerate(&self, direction: ingress::Direction, bits_per_second: u64) -> anyhow::Result<()> {
 		let (index, profile, options) = match direction {
 			ingress::Direction::Up => (UP, &self.setup.config.up, &self.setup.up),
 			ingress::Direction::Down => (DOWN, &self.setup.config.down, &self.setup.down),
 		};
-		anyhow::ensure!(profile.rate.is_some(), "an ingress burst needs a rate limit");
-		anyhow::ensure!(options.steps.is_empty(), "an ingress burst needs a fixed rate profile");
-		self.ingress[index].arm()
+		let mut current = self.schedule.steps[index].lock().expect("steps poisoned");
+		let mut steps = current.clone();
+		steps.push(Step {
+			at: Instant::now() - self.schedule.start,
+			bits_per_second: Some(bits_per_second),
+			..Default::default()
+		});
+		let options = Options {
+			steps,
+			..options.clone()
+		};
+		options.validate(profile)?;
+		*current = options.steps;
+		Ok(())
 	}
 
 	/// Hold every datagram leaving in `direction` until the returned [`ingress::Hold`] drops.
@@ -670,12 +709,13 @@ impl Shaper {
 		}
 
 		let counts = [UP, DOWN].map(|dir| self.tally[dir].phases.lock().unwrap().clone());
+		let steps = [UP, DOWN].map(|dir| self.schedule.steps[dir].lock().expect("steps poisoned").clone());
 		let phases: Vec<(Profile, u64)> = [
-			(&self.setup.config.up, &self.setup.up, &counts[UP]),
-			(&self.setup.config.down, &self.setup.down, &counts[DOWN]),
+			(&self.setup.config.up, &steps[UP], &counts[UP]),
+			(&self.setup.config.down, &steps[DOWN], &counts[DOWN]),
 		]
 		.into_iter()
-		.flat_map(|(profile, options, counts)| phased(profile, &options.steps, counts))
+		.flat_map(|(profile, steps, counts)| phased(profile, steps, counts))
 		.collect();
 		let mut missing: Vec<String> = unapplied(&phases, &stats).into_iter().map(String::from).collect();
 		let batched = self
@@ -686,17 +726,17 @@ impl Shaper {
 		if unbatched(&self.setup, &stats, batched) {
 			missing.push("batch".to_string());
 		}
-		for (name, options, phases, counters) in [
-			("up", &self.setup.up, &counts[UP], &stats.up),
-			("down", &self.setup.down, &counts[DOWN], &stats.down),
+		for (name, steps, phases, counters) in [
+			("up", &steps[UP], &counts[UP], &stats.up),
+			("down", &steps[DOWN], &counts[DOWN], &stats.down),
 		] {
-			let Some(first) = options.steps.first().filter(|_| counters.packets > 0) else {
+			let Some(first) = steps.first().filter(|_| counters.packets > 0) else {
 				continue;
 			};
 			if !phases.contains_key(&0) {
 				missing.push(format!("the {name} profile before its step at {:?}", first.at));
 			}
-			for (index, step) in options.steps.iter().enumerate() {
+			for (index, step) in steps.iter().enumerate() {
 				if !phases.contains_key(&(index + 1)) {
 					missing.push(format!("the {name} step at {:?}", step.at));
 				}
@@ -742,6 +782,18 @@ impl Drop for Outage {
 /// Whether an [`Outage`] is holding the path down.
 fn is_cut(cuts: &AtomicU64) -> bool {
 	cuts.load(Ordering::Relaxed) > 0
+}
+
+/// One direction's steps, earliest first, shared by its links.
+type Steps = Arc<Mutex<Vec<Step>>>;
+
+/// The changes a run makes part-way through.
+#[derive(Clone)]
+struct Schedule {
+	/// When forwarding started, which a step's `at` counts from.
+	start: Instant,
+	/// Each direction's steps: those configured, then those `Shaper::rerate` adds.
+	steps: [Steps; 2],
 }
 
 const UP: usize = 0;
@@ -831,6 +883,7 @@ fn bump(counter: &AtomicU64) {
 async fn run(
 	listen: Arc<UdpSocket>,
 	setup: Setup,
+	schedule: Schedule,
 	tally: Arc<[Tally; 2]>,
 	cuts: Arc<AtomicU64>,
 	target: Arc<Mutex<SocketAddr>>,
@@ -840,8 +893,6 @@ async fn run(
 	let mut tasks = JoinSet::new();
 	let mut buf = vec![0u8; u16::MAX as usize];
 
-	// What a step's `at` counts from.
-	let start = Instant::now();
 	let mut changes = setup.up.steps.iter().peekable();
 	let mut mapping = None;
 
@@ -853,7 +904,7 @@ async fn run(
 				&setup,
 				direction,
 				0,
-				start,
+				&schedule,
 				&tally,
 				#[cfg(any(test, feature = "test"))]
 				&ingress,
@@ -878,7 +929,7 @@ async fn run(
 
 		let number = flows.len() as u64;
 		// A flow silent across several handoffs can only exercise the latest one.
-		while let Some(step) = changes.next_if(|step| step.at <= now - start) {
+		while let Some(step) = changes.next_if(|step| step.at <= now - schedule.start) {
 			if step.rebind {
 				mapping = Some(step.at);
 			}
@@ -915,7 +966,7 @@ async fn run(
 							&setup,
 							direction,
 							number,
-							start,
+							&schedule,
 							&tally,
 							#[cfg(any(test, feature = "test"))]
 							&ingress,
@@ -957,7 +1008,7 @@ fn link(
 	setup: &Setup,
 	direction: usize,
 	flow: u64,
-	start: Instant,
+	schedule: &Schedule,
 	tally: &Arc<[Tally; 2]>,
 	#[cfg(any(test, feature = "test"))] ingress: &[ingress::Control; 2],
 ) -> Arc<Mutex<Link>> {
@@ -972,7 +1023,10 @@ fn link(
 	let gate = Watch;
 	tasks.spawn(deliver(queued, options.batch, tally.clone(), direction, gate));
 	let stream = 2 * flow + direction as u64;
-	let link = Link::new(profile, options, setup.config.seed, stream, start, queue);
+	let link = Link {
+		steps: schedule.steps[direction].clone(),
+		..Link::new(profile, options, setup.config.seed, stream, schedule.start, queue)
+	};
 	#[cfg(any(test, feature = "test"))]
 	let link = Link {
 		ingress: ingress[direction].clone(),
@@ -1201,8 +1255,8 @@ struct Link {
 	floor: Instant,
 	/// When the run started, which a step's `at` counts from.
 	start: Instant,
-	/// Every step, earliest first.
-	steps: Vec<Step>,
+	/// Every step so far, earliest first.
+	steps: Steps,
 	/// How many of `steps` have applied.
 	stepped: usize,
 	queue: mpsc::UnboundedSender<Parcel>,
@@ -1235,7 +1289,7 @@ impl Link {
 			full_at: start,
 			floor: start,
 			start,
-			steps: options.steps.clone(),
+			steps: Steps::new(Mutex::new(options.steps.clone())),
 			stepped: 0,
 			queue,
 		}
@@ -1244,7 +1298,8 @@ impl Link {
 	/// Apply every step the run has reached by `now`, in order, and record the
 	/// phase a datagram arriving then sees, and whether loss can drop it.
 	fn step(&mut self, now: Instant, tally: &Tally, exempt: bool) {
-		while let Some(step) = self.steps.get(self.stepped) {
+		let steps = self.steps.lock().expect("steps poisoned");
+		while let Some(step) = steps.get(self.stepped) {
 			// A step past what the clock can hold is one the run never reaches.
 			let Some(at) = self.start.checked_add(step.at).filter(|&at| at <= now) else {
 				break;
@@ -1258,6 +1313,7 @@ impl Link {
 			}
 			self.stepped += 1;
 		}
+		drop(steps);
 		// Applying a step is no evidence it acted, so count the datagrams each phase treated.
 		let mut phases = tally.phases.lock().unwrap();
 		let treated = phases.entry(self.stepped).or_default();
@@ -2956,6 +3012,88 @@ mod tests {
 		let after = start.saturating_add(ms(500));
 		let owed = owed(&mut link, after, &[1000; 2]);
 		assert_eq!(owed, [ms(2000), ms(2500)]);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_live_rate_change_applies_from_then_on() {
+		let ms = Duration::from_millis;
+		let limited = Profile {
+			rate: Some(Rate {
+				bits_per_second: 8000,
+				burst: 1000,
+				queue: Duration::from_secs(10),
+			}),
+			..Default::default()
+		};
+		let (shaper, client) = setup(1, limited, Profile::default()).await;
+		// How far apart two datagrams sent together arrive, the first taking the whole burst.
+		let spacing = async || {
+			kio::clock::sleep(Duration::from_secs(10)).await;
+			let mut buf = [0u8; 1000];
+			client.send(&buf).await.unwrap();
+			client.send(&buf).await.unwrap();
+			client.recv(&mut buf).await.unwrap();
+			let first = Instant::now();
+			client.recv(&mut buf).await.unwrap();
+			first.elapsed()
+		};
+
+		assert_eq!(spacing().await, ms(1000));
+		shaper.rerate(ingress::Direction::Up, 80_000).unwrap();
+		assert!(
+			shaper.verify().is_err(),
+			"passed with no datagram since the rate changed"
+		);
+		assert_eq!(spacing().await, ms(100));
+		shaper.rerate(ingress::Direction::Up, 8000).unwrap();
+		assert_eq!(spacing().await, ms(1000));
+		shaper.verify().unwrap();
+
+		let refused = |direction, rate, why| {
+			let err = format!("{:#}", shaper.rerate(direction, rate).expect_err(why));
+			assert!(err.contains(why), "{err}");
+		};
+		kio::clock::sleep(ms(1)).await;
+		refused(ingress::Direction::Up, 0, "a rate limit of zero passes nothing");
+		refused(ingress::Direction::Up, 8000, "changes nothing");
+		refused(
+			ingress::Direction::Down,
+			8000,
+			"a rate limit the direction does not have",
+		);
+		assert!(
+			shaper.burst(ingress::Direction::Up).is_err(),
+			"burst a rate that changed"
+		);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_live_rate_change_ahead_of_a_step_is_refused() {
+		let (shaper, _client) = shaped(|config| Setup {
+			up: stepped(vec![Step {
+				at: Duration::from_secs(60),
+				bits_per_second: Some(4000),
+				..Default::default()
+			}]),
+			..Config {
+				up: Profile {
+					rate: Some(Rate {
+						bits_per_second: 8000,
+						burst: 1000,
+						queue: Duration::from_secs(1),
+					}),
+					..Default::default()
+				},
+				..config
+			}
+			.into()
+		})
+		.await;
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		let err = shaper.rerate(ingress::Direction::Up, 16_000).expect_err("out of order");
+		assert!(format!("{err:#}").contains("steps go in order"), "{err:#}");
+		kio::clock::sleep(Duration::from_secs(60)).await;
+		shaper.rerate(ingress::Direction::Up, 16_000).unwrap();
 	}
 
 	#[test]

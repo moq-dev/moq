@@ -152,7 +152,7 @@ moq-relay = { path = "../moq-relay", default-features = false, features = ["_kix
 # The scripted RTSP server `import rtsp` pulls from.
 moq-rtsp = { path = "../moq-rtsp", features = ["test-support"] }
 # Applies the finite bufferbloat queue to redundant-ingest acceptance tests.
-moq-shaper = { path = "../moq-shaper" }
+moq-shaper = { path = "../moq-shaper", features = ["test"] }
 # `examples/ts-roundtrip.rs` calls the gateway over its simulated network.
 moq-srt = { path = "../moq-srt", features = ["_sim"] }
 # The file playback tests play synthetic video through the real player.

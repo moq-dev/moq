@@ -51,6 +51,8 @@ the path down both ways until the `Outage` it returns drops, so a test can sever
 restore it when it chooses rather than on a timer. With the `test` feature, `Shaper::hold` keeps one
 direction's datagrams from leaving until the `Hold` it returns drops, then lets them out in order, so a
 test can see what a sender did before it hears the reply, such as payload before its acknowledgements.
+Also with that feature, `Shaper::rerate` changes one direction's rate limit when the test chooses, as a
+[step](#steps) does at a time fixed up front.
 `Shaper::retarget` forwards to a new target from then
 on, keeping each client's flow, so a restarted server can come back on a fresh port behind the address
 clients already dial. The relay's drills

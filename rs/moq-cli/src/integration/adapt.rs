@@ -12,6 +12,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use crate::y4m;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the encoder has to open up, lower and recover, inside the minute nextest allows, so a
+/// failure still says which it never did.
+const ADAPTS: Duration = Duration::from_secs(45);
 const WIDTH: u32 = 128;
 const HEIGHT: u32 = 72;
 const FPS: u32 = 30;
@@ -21,11 +24,11 @@ const BITRATE: u64 = 1_000_000;
 const OPEN: u64 = 50_000_000;
 /// The bottleneck, well under the encoder's rate.
 const NARROW: u64 = 200_000;
-/// When the downlink narrows and widens again, from the shaper's start.
-const NARROWS: Duration = Duration::from_secs(4);
-const WIDENS: Duration = Duration::from_secs(14);
 /// What the frames are measured over: one group, so a keyframe never skews it.
 const WINDOW: Duration = Duration::from_secs(2);
+/// The mean frame size that shows the encoder at its open rate: two thirds of its share of
+/// [`BITRATE`], as it spends about three quarters.
+const UNCONSTRAINED: usize = (BITRATE / 8 / FPS as u64 * 2 / 3) as usize;
 /// The bytes received in a [`WINDOW`] once the encoder recovers: twice what the bottleneck
 /// carries, so only a wider downlink delivers them.
 const RECOVERED: usize = (2 * NARROW / 8 * WINDOW.as_secs()) as usize;
@@ -59,22 +62,43 @@ pub(super) fn grain(path: &std::path::Path) {
 	writer.finish().unwrap();
 }
 
-/// The sizes of the frames received in the [`WINDOW`] ending `end` after `start`.
-fn window(frames: &[(Instant, usize)], start: Instant, end: Duration) -> Vec<usize> {
-	frames
-		.iter()
-		.filter(|(at, _)| {
-			let at = at.saturating_duration_since(start);
-			at + WINDOW > end && at <= end
-		})
-		.map(|(_, size)| *size)
-		.collect()
+/// The frames received so far, as they arrive.
+struct Frames {
+	arrivals: tokio::sync::mpsc::UnboundedReceiver<(Instant, usize)>,
+	received: Vec<(Instant, usize)>,
+	deadline: Instant,
 }
 
-/// The mean frame size of a [`window`], or `None` if fewer than half its frames arrived, as when
+impl Frames {
+	/// Wait for a [`WINDOW`] ending with a frame, all of it after `since`, that `accept` returns
+	/// something for, or `None` once the deadline passes without one.
+	async fn window<T>(&mut self, since: Instant, accept: impl Fn(&[usize]) -> Option<T>) -> Option<T> {
+		let accepted = async {
+			loop {
+				let frame = self.arrivals.recv().await.expect("the reader outlives the test");
+				self.received.push(frame);
+				let end = frame.0;
+				if end.saturating_duration_since(since) < WINDOW {
+					continue;
+				}
+				let window: Vec<_> = self
+					.received
+					.iter()
+					.filter(|(at, _)| end.saturating_duration_since(*at) < WINDOW)
+					.map(|(_, size)| *size)
+					.collect();
+				if let Some(accepted) = accept(&window) {
+					return accepted;
+				}
+			}
+		};
+		kio::clock::timeout_at(self.deadline, accepted).await.ok()
+	}
+}
+
+/// The mean frame size of a [`WINDOW`], or `None` if fewer than half its frames arrived, as when
 /// they are too big for the bottleneck.
-fn mean(frames: &[(Instant, usize)], start: Instant, end: Duration) -> Option<usize> {
-	let window = window(frames, start, end);
+fn mean(window: &[usize]) -> Option<usize> {
 	(window.len() as u64 * 2 >= u64::from(FPS) * WINDOW.as_secs()).then(|| window.iter().sum::<usize>() / window.len())
 }
 
@@ -171,11 +195,6 @@ async fn a_listening_publisher_adapts_to_its_subscriber() {
 		// A deep queue: the bottleneck delays before it drops.
 		queue: Duration::from_millis(200),
 	};
-	let step = |at, bits_per_second| moq_shaper::Step {
-		at,
-		bits_per_second: Some(bits_per_second),
-		..Default::default()
-	};
 	let shaper = moq_shaper::Shaper::bind(moq_shaper::Setup {
 		config: moq_shaper::Config {
 			bind: "127.0.0.1:0".parse().unwrap(),
@@ -189,10 +208,7 @@ async fn a_listening_publisher_adapts_to_its_subscriber() {
 		},
 		shared: false,
 		up: Default::default(),
-		down: moq_shaper::Options {
-			steps: vec![step(NARROWS, NARROW), step(WIDENS, OPEN)],
-			..Default::default()
-		},
+		down: Default::default(),
 	})
 	.await
 	.unwrap();
@@ -217,10 +233,11 @@ async fn a_listening_publisher_adapts_to_its_subscriber() {
 		.value;
 	let name = catalog.video.renditions.keys().next().unwrap().clone();
 	let mut track = broadcast.track(&name).unwrap().subscribe(None).await.unwrap();
+	let subscribed = Instant::now();
 
 	// Every group read at once, so a stale group queued behind the bottleneck never holds up
 	// the newer ones the publisher sends first.
-	let (arrived, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+	let (arrived, arrivals) = tokio::sync::mpsc::unbounded_channel();
 	let reading = async {
 		let mut groups = tokio::task::JoinSet::new();
 		while let Some(mut group) = track.recv_group().await.expect("video group") {
@@ -235,35 +252,49 @@ async fn a_listening_publisher_adapts_to_its_subscriber() {
 		}
 		panic!("the looping video ended");
 	};
-	// The grant ramps back in however long it takes: a low sample as the link widens sends the ramp
-	// back to its floor. So this reads until the frames recover.
-	let mut frames = Vec::new();
-	let recovering = async {
-		while let Some(frame) = arrivals.recv().await {
-			frames.push(frame);
-			let at = frame.0.saturating_duration_since(start);
-			if at >= WIDENS + WINDOW && window(&frames, start, at).iter().sum::<usize>() > RECOVERED {
-				return;
-			}
-		}
+	let mut frames = Frames {
+		arrivals,
+		received: Vec::new(),
+		deadline: subscribed.saturating_add(ADAPTS),
 	};
-	let recovered = tokio::select! {
+	let rerate = |bits_per_second| {
+		shaper
+			.rerate(moq_shaper::ingress::Direction::Down, bits_per_second)
+			.unwrap();
+		Instant::now()
+	};
+	// Each change of the link waits for the frames to show the encoder settled at the last one,
+	// however long a slow publisher or its estimate takes: a low sample sends the grant back to
+	// its floor, from where it ramps in again.
+	let adapting = async {
+		let open = frames
+			.window(subscribed, |window| mean(window).filter(|&open| open >= UNCONSTRAINED))
+			.await
+			.ok_or("the encoder never reached its open rate")?;
+		// A fixed-rate encoder keeps one frame size throughout; an adapting one spends what fits.
+		let narrowed = rerate(NARROW);
+		frames
+			.window(narrowed, |window| mean(window).filter(|narrow| narrow * 2 < open))
+			.await
+			.ok_or("the encoder never lowered")?;
+		let widened = rerate(OPEN);
+		frames
+			.window(widened, |window| {
+				(window.iter().sum::<usize>() > RECOVERED).then_some(())
+			})
+			.await
+			.ok_or("the encoder never recovered")
+	};
+	let adapted = tokio::select! {
 		never = reading => never,
-		recovered = kio::clock::timeout(WIDENS + TIMEOUT, recovering) => recovered.is_ok(),
+		adapted = adapting => adapted,
 	};
 	publisher.kill().await.unwrap();
 	let published = published.await.unwrap();
 
-	let open = mean(&frames, start, NARROWS).expect("no video while the downlink was open");
-	// The estimate finds the bottleneck in however long it takes too, so any window counts.
-	let narrow = frames
-		.iter()
-		.map(|(at, _)| at.saturating_duration_since(start))
-		.filter(|end| (NARROWS + WINDOW..WIDENS).contains(end))
-		.filter_map(|end| mean(&frames, start, end))
-		.min();
 	// What arrived each second, and what the publisher estimated and encoded at, for a failure.
-	let mut timeline = format!("mean frame bytes: open {open}, narrow {narrow:?}\n");
+	let mut timeline = String::new();
+	let frames = frames.received;
 	let last = frames.last().map(|(at, _)| at.saturating_duration_since(start));
 	for second in 0..=last.unwrap_or_default().as_secs() {
 		let from = Duration::from_secs(second);
@@ -282,10 +313,7 @@ async fn a_listening_publisher_adapts_to_its_subscriber() {
 		timeline.push_str(line);
 		timeline.push('\n');
 	}
-	// A fixed-rate encoder keeps one frame size throughout; an adapting one spends what fits.
-	assert!(
-		narrow.is_some_and(|narrow| narrow * 2 < open),
-		"the encoder never lowered: {timeline}"
-	);
-	assert!(recovered, "the encoder never recovered: {timeline}");
+	if let Err(failure) = adapted {
+		panic!("{failure}:\n{timeline}");
+	}
 }

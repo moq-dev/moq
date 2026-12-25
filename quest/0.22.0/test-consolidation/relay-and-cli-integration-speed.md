@@ -4,7 +4,7 @@
 
 Cut ~220-265 slot-seconds per PR across `rs/moq-relay/tests/integration/` (342.5 slot-s outside `auth_lifetime.rs`, 15.2% of the Rust workspace) and `rs/moq-cli/src/integration/` + `rs/moq-cli/src/rtsp/test.rs` (63.7 slot-s outside `adapt.rs`) by collapsing redundant per-test relay/subprocess launches and replacing real wall-clock negative-control sleeps with event checks, while preserving every empirically proven bug-catching contract.
 
-Non-goals: touching `rs/moq-relay/tests/integration/auth_lifetime.rs` or `rs/moq-relay/src/` (owned by [moq-relay](/quest/0.22.0/test-consolidation/moq-relay.md)), `rs/moq-relay/tests/drills.rs`, `rs/moq-cli/src/args.rs` / `publish.rs` / `main.rs` (owned by [hls-kixel-archive-stats-cli](/quest/0.22.0/test-consolidation/hls-kixel-archive-stats-cli.md)), `rs/moq-cli/src/integration/adapt.rs` (owned by [cli-adapt-event-driven](/quest/0.22.0/test-flakes-9/cli-adapt-event-driven.md)), or doing the full Vango `Manual`-clock rewrite (owned by [strict-tests/relay](/quest/0.24/strict-tests/relay.md) and [strict-tests/cli](/quest/0.24/strict-tests/cli.md)).
+Non-goals: touching `rs/moq-relay/tests/integration/auth_lifetime.rs` or `rs/moq-relay/src/` (owned by [moq-relay](/quest/0.22.0/test-consolidation/moq-relay.md)), `rs/moq-relay/tests/drills.rs`, `rs/moq-cli/src/args.rs` / `publish.rs` / `main.rs` (owned by [hls-kixel-archive-stats-cli](/quest/0.22.0/test-consolidation/hls-kixel-archive-stats-cli.md)), or doing the full Vango `Manual`-clock rewrite (owned by [strict-tests/relay](/quest/0.24/strict-tests/relay.md) and [strict-tests/cli](/quest/0.24/strict-tests/cli.md)).
 
 ## Plan
 
@@ -35,6 +35,5 @@ Public API: none. Wire: none.
 
 - [Consolidate rs/moq-relay cluster, auth, config, and web test bloat](/quest/0.22.0/test-consolidation/moq-relay.md) - sibling quest owning `auth_lifetime.rs` and `rs/moq-relay/src/`
 - [Consolidate tests in moq-hls, kixel-net, moq-cli, moq-archive, and moq-stats](/quest/0.22.0/test-consolidation/hls-kixel-archive-stats-cli.md) - sibling quest owning `moq-cli` unit tests
-- [Narrow moq-cli adapt link once frames reach open rate](/quest/0.22.0/test-flakes-9/cli-adapt-event-driven.md) - owns `rs/moq-cli/src/integration/adapt.rs`
 - [Relay tests stop waiting on real time](/quest/0.24/strict-tests/relay.md) - later full Vango rewrite shrunk by this quest
 - [CLI tests stop waiting on real time](/quest/0.24/strict-tests/cli.md) - later full Vango rewrite shrunk by this quest
