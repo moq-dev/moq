@@ -31,7 +31,7 @@ notification changes do not apply. QUIC supplies ACKs directly, so receiver
 feedback generation and its stats do not apply. Neither the RTP router, the
 queued pacer, nor TURN is ported.
 
-GoogCC is a candidate in the [realtime uplink bake-off](/quest/0.24/quic-realtime.md);
+GoogCC is a candidate in the realtime uplink bake-off;
 check whether the bake-off kept it first, and drop this child if it deleted
 GoogCC. No WebRTC audio code remains to sync.
 

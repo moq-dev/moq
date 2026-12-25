@@ -19,7 +19,7 @@ Steps:
 - **Route `@moq/auth` authorization decisions through the generated Rattle core:**
   - Replace duplicated hand-written decision/validation logic in `js/auth/src/{claims,contract,path,wire}.ts` with calls into the generated `moq_auth` `decide::*` exports (`Claims.authorize`/`validate`, `Scope.allows`/`validate`, `Grant.validate`, `Fields.read`, `check_prefix`, `check_root`, `check_signable`, `check_tier`, `check_token_id`, `check_detail`, `check_rate`, `refused_root`, `read_pattern`/`write_pattern`, `parse_link`/`read_link`, and timestamp bounds).
   - Keep WebCrypto/`jose` key generation, JWK parsing, and JWT signing/verification (`js/auth/src/{key,set,algorithm,json}.ts`) plus the Zod/JSON HTTP request/grant/refusal schemas (`js/auth/src/contract.ts`) hand-written, delegating their policy/validation checks to the generated core.
-  - Honor the settled resolution of [moq-dev/moq#13835](https://github.com/moq-dev/moq/issues/13835) (`GrantSchema` expiry check vs `Grant::validate(wall)`) and follow whatever [Preserve every literal mount key in JS grants](/quest/0.23/auth-mount-record.md) settles (keeping Zod's current behavior if unanswered or retired).
+  - Honor the settled resolution of [moq-dev/moq#13835](https://github.com/moq-dev/moq/issues/13835) (`GrantSchema` expiry check vs `Grant::validate(wall)`) and follow whatever Preserve every literal mount key in JS grants settles (keeping Zod's current behavior if unanswered or retired).
   - Refresh `js/auth/api/index.api.md` and document any breaking `0.23` TypeScript API changes in `js/auth/MIGRATE.md` (marking the PR title `!` if `just api-diff js` reports a break).
 - **Verify parity, packaging, and trust boundary:**
   - Migrate any unique JS-side regression vectors from `kixel-ai/rattle2`'s `parity/js/compare.ts` into `js/auth`'s permanent tests so nothing is lost when `rattle2` deletes `parity/`.
@@ -46,7 +46,5 @@ Public API: check via `just api-diff js` (mark PR title `!` and update `js/auth/
 ## Related
 
 - [GrantSchema in @moq/auth accepts already-expired grants](https://github.com/moq-dev/moq/issues/13835) - verified Rust/JS divergence on grant expiry validation
-- [Preserve every literal mount key in JS grants](/quest/0.23/auth-mount-record.md) - related `0.23` JS `GrantSchema` mounts quest
 - [Add embedded to the @moq/auth Transport union](/quest/0.23/auth-embedded-transport.md) - sibling `0.23` `@moq/auth` `TransportSchema` quest
 - [Grants stop spelling prefixes as subtree patterns](/quest/0.23/grant-alias-delete.md) - modifies `wire.ts` / `rattle/moq_auth` `wire.rt`
-- [Pre-shared key lookup in moq-auth for SRT passphrases](/quest/0.23/auth-psk-and-srt-handshake-split.md) - sibling `0.23` `@moq/auth` `RequestSchema` quest

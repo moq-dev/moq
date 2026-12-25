@@ -34,5 +34,4 @@ Public API: none. Wire: none.
 
 - [Optimize hot test deps, align moq-audio to windows 0.62, narrow js install key](/quest/0.22.0/dev-velocity/dev-profile-windows-and-js-install.md) - adds `[profile.dev.package.klaw] opt-level = 3`
 - [Speed up exhaustive kixel-net and moq-net model searches](/quest/0.22.0/test-flakes-9/exhaustive-model-search-speed.md) - sibling `klaw` search speedup quest
-- [Speed up moq-relay shutdown model test replacement_and_drain](/quest/0.22.0/test-flakes-9/relay-shutdown-model-speed.md) - sibling `klaw` search speedup quest
 - [kixel-ai/klaw#61](https://github.com/kixel-ai/klaw/issues/61) - upstream de-genericization of `Wide` visited tables

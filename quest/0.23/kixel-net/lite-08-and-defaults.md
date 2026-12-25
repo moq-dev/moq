@@ -51,5 +51,4 @@ Public API: `moq-relay` `[kixel]` default flipped to enabled (`kixel-00-wip` fir
 
 ## Related
 
-- [The moq.pro mesh runs lite-07](/quest/parked/lite07-mesh.md) - `0.22` rollout baseline that the `moq-lite-07` shim bridges from
 - [Start a lazy HLS encoder only when a player fetches media](/quest/0.23/hls-lazy-demand.md) - builds on the timing-only metadata

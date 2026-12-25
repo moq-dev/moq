@@ -10,7 +10,7 @@ Implement as a spike in `0.23` and evaluate after implementation whether replaci
 
 Because this is an **API-shape spike** spanning six language SDKs, build the change in a draft PR on UniFFI `rs/moq-ffi`, inspect the generated API ergonomics in Python, Go, Swift, Kotlin, C++, and C, and pause for a maintainer keep/revise/drop verdict before merging (never auto-merge).
 
-Non-goals: duplicating [ffi-drop-niche-client-knobs](/quest/0.23/ffi-drop-niche-client-knobs.md) (`max_unlimited`, `race`, `resolution_delay`, `keylog`) or patching retiring `rs/libmoq`.
+Non-goals: duplicating ffi-drop-niche-client-knobs (`max_unlimited`, `race`, `resolution_delay`, `keylog`) or patching retiring `rs/libmoq`.
 
 ## Plan
 
@@ -35,5 +35,4 @@ Public API: breaking in `moq-ffi` and all retained SDK wrappers (`py/`, `swift/`
 
 ## Related
 
-- [Drop niche client config knobs from moq-ffi and language wrappers](/quest/0.23/ffi-drop-niche-client-knobs.md) - edits the same `MoqClientConfig` / `MoqQuicConfig` structs in `0.23`
 - [Spike: Separate flat CLI/TOML flags from programmatic moq_crypto::tls::Connect Trust and ClientIdentity enums](/quest/0.23/tls-connect-enums-spike.md) - Rust counterpart for `MoqTlsTrust` / `MoqTlsIdentity`

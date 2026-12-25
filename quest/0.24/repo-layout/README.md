@@ -22,4 +22,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [Move root pyproject.toml and uv.lock into sdk/py/](/quest/parked/py-manifest-into-sdk.md) - follow-up after `snek ffi` v2 drops maturin
-- [Move remaining infra/ workers and bucket configs to moq-dev/moq.dev](/quest/0.24/extract-infra-to-moq-dev.md) - moves `infra/` once `retire-infra-nix` lands

@@ -14,7 +14,3 @@ Follow the [epic's rules](/quest/0.24/strict-tests/README.md).
 - **macOS**: 15 `tests/element.rs` cases and some in `src/sink/imp.rs` also fail there.
 
 Public API: none. Wire: none.
-
-## Related
-
-- [RTSP replay clock](/quest/parked/rtsp-replay-clock.md) - changes the clock some `moq-rtsp` tests cover

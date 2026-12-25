@@ -62,4 +62,3 @@ Public API: none (behavior-only change; `Producer::name()` continues returning t
 ## Related
 
 - [A finished track stays in the hang catalog with its start and end](/quest/0.23/catalog-finished-tracks.md) - a decoder change moves the entry to a new track rather than finishing it
-- [Match FLV successor renditions using catalog metadata](/quest/0.24/flv-metadata-successor-matching.md) - other publishers can still rename renditions on reconfigure

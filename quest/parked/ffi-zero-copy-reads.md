@@ -25,10 +25,6 @@ Public API: potentially breaking across `moq-ffi` wrappers if buffer ownership c
 
 - [Migrate moq-ffi off UniFFI to rattle2 snek ffi v2](/quest/parked/snek-ffi-v2.md) - runs the zero-copy buffer-lending spike directly on `snek ffi` v2
 
-## Related
-
-- [Shrink FFI future sizes](/quest/0.24/ffi-future-size.md) - sibling `moq-ffi` efficiency work
-
 ## Closes
 
 - [#10199](https://github.com/moq-dev/moq/issues/10199)

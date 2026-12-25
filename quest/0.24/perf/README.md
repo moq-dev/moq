@@ -70,7 +70,7 @@ recipe it needs has shipped. It stays in later work (`0.24`), since the release 
 optimization.
 
 Decided 2026-10-22: the WebSocket and TCP stream transports join this line
-as the [Stream transports](/quest/0.24/stream-transports/README.md) epic, ranked
+as the Stream transports epic, ranked
 second, and the io_uring TCP line moves in from m3. io_uring pays far more
 for TCP than for UDP, so it no longer waits on fleet demand.
 
@@ -87,4 +87,3 @@ L-sized port; they are part of this line, not blockers of it.
 ## Related
 
 - [Relay data-plane 10x to 100x fast path](/quest/0.24/relay-fast-path/README.md) - architectural 10x to 100x fast-path epic (already superseded `relay-allocs`, `route-lock`, `quic-hot-path-allocs`, `quic-lock-contention`, and `cluster-route-memory`, deleted 2026-12-07)
-- [Stream transports](/quest/0.24/stream-transports/README.md) - qmux drives its own WebSocket and TCP sockets, then serves them from the io_uring workers

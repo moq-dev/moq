@@ -28,7 +28,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#13085](https://github.com/moq-dev/moq/issues/13085)
-
-## Related
-
-- [Probe up to a target bitrate](/quest/parked/probe/README.md) - session probing architecture and target-recovery contract

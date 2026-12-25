@@ -8,7 +8,7 @@ Non-goals: making `LocalProps` constructor options required (`Inputs<LocalInput>
 
 ## Plan
 
-Imported 2026-12-17 from [moq-dev/moq#12303](https://github.com/moq-dev/moq/issues/12303). Mirrors [js-route-info-incarnation-required](/quest/0.23/js-route-info-incarnation-required.md).
+Imported 2026-12-17 from [moq-dev/moq#12303](https://github.com/moq-dev/moq/issues/12303). Mirrors js-route-info-incarnation-required.
 
 [moq-dev/moq#12296](https://github.com/moq-dev/moq/pull/12296) added these fields as optional under `phase = "additive"` so `just api-diff --deny` stayed green for structural implementations. `LocalInput.echoPath` is intentionally excluded here because [feedback-publish.md](/quest/0.23/feedback-publish.md) replaces it with required `LocalInput.feedbackPath`. `0.22.x` also added `Local.Camera.{error?,retry?}` and `Local.Screen.{error?,retry?}` under the same additive constraint.
 

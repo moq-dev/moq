@@ -42,5 +42,4 @@ Public API: breaking in `moq-auth` and `@moq/auth` (`Key`/`KeySet` replaced by `
 
 - [moq-dev/moq#13783](https://github.com/moq-dev/moq/issues/13783) - graduates `moq_auth`'s pure authorization core via `rattle2` `snek js` while keeping WebCrypto key glue in `js/auth`
 
-- [auth-ml-dsa](/quest/0.23/auth-ml-dsa.md) - sibling `0.23` `moq-auth` key-type work
 - [auth-limit-refusal-023](/quest/0.23/auth-limit-refusal-023.md) - sibling `0.23` `moq-auth` refusal work

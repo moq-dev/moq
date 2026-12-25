@@ -4,7 +4,7 @@
 
 Cut ~10.3k LoC and ~36-42 slot-seconds across the four uncovered gateway crates (`rs/moq-srt` 5.2kL / 50.5s, `rs/moq-webrtc` 9.8kL / 23.3s, `rs/moq-rtsp` 2.3kL / 7.9s, `rs/moq-rtmp` 3.6kL / 2.4s) by consolidating redundant real-socket/subprocess setups and single-case unit piles into parameterized behavioral tests while preserving all `klaw` models and FFmpeg/libsrt interop checks.
 
-Non-goals: touching `rs/moq-srt/src/server/test.rs:555-622` (`semantic_export_follows_a_slow_publisher_clock`, owned by [srt-slow-clock-export-speed](/quest/0.22.0/test-flakes-9/srt-slow-clock-export-speed.md)), weakening `rs/moq-webrtc/src/server/mux/model.rs` (`klaw`), `rs/moq-webrtc/src/server/mux/feed.rs`, or FFmpeg interop checks (`ffmpeg_publishes_over_whip`, `accept_libsrt`, `call_ffmpeg_key_sizes`), or doing the full `0.24` Vango rewrite ([strict-tests/media](/quest/0.24/strict-tests/media.md)).
+Non-goals: touching `rs/moq-srt/src/server/test.rs:555-622` (`semantic_export_follows_a_slow_publisher_clock`, owned by srt-slow-clock-export-speed), weakening `rs/moq-webrtc/src/server/mux/model.rs` (`klaw`), `rs/moq-webrtc/src/server/mux/feed.rs`, or FFmpeg interop checks (`ffmpeg_publishes_over_whip`, `accept_libsrt`, `call_ffmpeg_key_sizes`), or doing the full `0.24` Vango rewrite ([strict-tests/media](/quest/0.24/strict-tests/media.md)).
 
 ## Plan
 
@@ -28,5 +28,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Speed up moq-srt semantic_export_follows_a_slow_publisher_clock](/quest/0.22.0/test-flakes-9/srt-slow-clock-export-speed.md) - owns the 5.38 s slow-clock export test
 - [Gateway and GStreamer tests stop waiting on real time](/quest/0.24/strict-tests/media.md) - later Vango rewrite shrunk by this quest

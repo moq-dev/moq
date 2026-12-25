@@ -9,7 +9,7 @@ Boundaries:
 - Live TS broadcasts keep existing behavior unchanged: join at the live edge (`at_edge`), skip stalled groups at `delay`, acquire the clock on the freshest frame, steer drift, shed on sink lag, and fail with `Error::EmptyTrack` (`rs/moq-mux/src/error.rs:130`) when a live track's frames all miss the delay (including a live track that starts open and finishes later, as `a_source_that_ends_with_nothing_written_fails` at `rs/moq-mux/src/container/auto/test.rs:155` asserts).
 - No public Rust API or wire format changes (`ts::Export` and `ts::Release` detect already-finished recordings automatically; `moq-net`'s existing `Ordered::poll_finished` and `Ordered::poll_largest` suffice).
 - `moq export ts --delay 0s` on a finished recording reads from the start and emits immediately in decode order (unpaced because `delay` is zero, merging audio and video by decode time), while on a live broadcast it still joins at the live edge and emits immediately.
-- Pure-TS engine refactors remain out of scope (tracked in [kodecs-mpegts](/quest/0.24/kodecs-mpegts.md) and [ts-simplify-export](/quest/0.24/ts-simplify-export.md)).
+- Pure-TS engine refactors remain out of scope (tracked in [kodecs-mpegts](/quest/0.24/kodecs-mpegts.md) and ts-simplify-export).
 
 ## Plan
 
@@ -87,5 +87,4 @@ Public API: none. Wire: none.
 
 - [Replay catalog history in unbounded fMP4, MP4, H.264, and H.265 exports](/quest/0.22.x/mux-export-catalog-history.md) - catalog history replay for unbounded container exports
 - [Adopt kodecs-mpegts in moq-mux](/quest/0.24/kodecs-mpegts.md) - future pure-TS engine extraction (leaves MoQ `Export`/`Release` adapters in `moq-mux`)
-- [Simplify TS export Program handoff and CLI runner](/quest/0.24/ts-simplify-export.md) - future `Program` handoff and CLI `Follower` cleanup
 - [moq-dev/moq#13631](https://github.com/moq-dev/moq/pull/13631) - precedent making `fmp4`, `mp4`, `h264`, and `h265` read from the start unless `--max-delay` is set

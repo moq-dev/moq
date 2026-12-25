@@ -22,7 +22,7 @@ Approach by crate:
    - **Keep** `src/main.rs:395-477` (`mod grant_tests`, 82L testing `moq-cli`'s own `check_publish_grant`, including `--program all` refusal) and never touch production CLI code (`src/main.rs:478-1457`).
 4. **`rs/moq-archive`** (-4k LoC from 7,137L):
    - Replace repetitive cases in `consumer/tests.rs` (3,369L/83 tests) and `producer/tests.rs` (2,391L/57 tests) with **1 randomized write/read/seek/truncate property test against an in-memory reference model**, alongside the 2 `klaw` models (`consumer/index/model.rs`, `producer/model.rs`) and `dvr_interop`.
-   - **Keep** `consumer/tests.rs`'s `end() == None` replay tests (`consumer/tests.rs:409,463`, relied on by [group-finish-end](/quest/0.23/group-finish-end.md)) and any other tests referenced by [moq-dev/moq#13609](https://github.com/moq-dev/moq/pull/13609) or [archive-store-bench](/quest/0.24/archive-store-bench.md).
+   - **Keep** `consumer/tests.rs`'s `end() == None` replay tests (`consumer/tests.rs:409,463`, relied on by [group-finish-end](/quest/0.23/group-finish-end.md)) and any other tests referenced by [moq-dev/moq#13609](https://github.com/moq-dev/moq/pull/13609) or archive-store-bench.
 5. **`rs/moq-stats`** (-3.5k LoC from 5,950L, 1.37× prod):
    - Consolidate `src/produce.rs:2135-4781` (2,647L/51 tests) and `src/aggregate.rs:1439-3465` (2,027L/47 tests) into **1 rollup/monotonicity/wire-snapshot property test**.
 6. **30-day empirical `"good tests"` guardrails (KEEP invariants)**:

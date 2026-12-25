@@ -43,10 +43,6 @@ Public API: breaking (`PlayerQuality` type, `PlayerOutput.quality: Getter<Player
 
 - [Expose combined player.out.state and drive @moq/watch/ui solely from it](/quest/0.23/watch-playback-state/player-state.md) - establishes `player.out.state` and the connection wiring on `Player`
 
-## Related
-
-- [Plan: where the watch worker lives and who spawns it](/quest/0.24/plan-watch-worker.md) - `player.out.quality` stays plain serializable data and demand-driven for worker transport
-
 ## Closes
 
 - [#12923](https://github.com/moq-dev/moq/issues/12923)

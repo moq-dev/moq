@@ -19,7 +19,7 @@ If silent-open or browser helper audio fails, file a bug and do not promote;
 otherwise promote the feature and delete this quest.
 
 Non-goals: Core Audio process taps; excluding apps from display capture
-([Leaving apps out of a display capture](/quest/0.23/capture-exclude.md)).
+(Leaving apps out of a display capture).
 
 ## Plan
 
@@ -31,7 +31,7 @@ launch follow-up for
 Decided 2026-12-23 (maintainer, `/quest-import` of
 [#13392](https://github.com/moq-dev/moq/issues/13392)):
 - Plan a macOS verification and promotion quest following the
-  [try-text-export](/quest/0.23/try-text-export.md) precedent, gated on
+  try-text-export precedent, gated on
   [moq-dev/moq#13381](https://github.com/moq-dev/moq/pull/13381) merging and
   Screen Recording permission being granted to the terminal on `mini`.
 
@@ -69,5 +69,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [moq-dev/moq#13381](https://github.com/moq-dev/moq/pull/13381) - implements `--app-audio` and `capture::Source::App` on macOS
-- [Leaving apps out of a display capture](/quest/0.23/capture-exclude.md) - display-side `SCContentFilter` exclusion (non-goal here)
-- [Try and promote text export (WebVTT/SubRip and HLS subtitles)](/quest/0.23/try-text-export.md) - precedent for a try-and-promote quest

@@ -390,7 +390,7 @@ also run during timing. Every call reads and checks all payload bytes, returns
 lease credit, and fills each stream again. Throughput counts delivered payload
 once. Weekly's standalone Rust benchmark leg records the series and keeps the
 memory output with its raw results. The broader MoQ session transport
-and version sweep remains in [its quest](/quest/parked/bench-transport-sweep.md).
+and version sweep is currently deferred.
 
 Compare one multi-threaded Tokio runtime with the same number of independent
 Tokio/epoll and io\_uring workers:
@@ -625,9 +625,8 @@ from other host work.
 count instructions against its merge-base with `main` (`count`, on any x86-64
 Linux host swole's `sim` runs on). Hardware benchmarks (`compare`: code size,
 perf counters, swole timing, and paired QUIC relay rounds) are not required
-per PR. A nightly kuic hardware series is planned (`quest/0.24/perf/kuic-series.md`);
-until that dedicated runner is active, pre-release runs (`RELEASE.md`) provide
-kuic's hardware coverage. Pass `--hardware` on nightly and pre-release runs so
+per PR. Until a dedicated nightly kuic hardware runner is active,
+pre-release runs (`RELEASE.md`) provide kuic's hardware coverage. Pass `--hardware` on nightly and pre-release runs so
 hardware sampling is never skipped when counts and `.text` are unchanged; keep
 plain `compare` for conditional on-demand investigations:
 

@@ -47,5 +47,4 @@ Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-2X7Z6BIO.
 
 - PR [#12566](https://github.com/moq-dev/moq/pull/12566) cleaned up unpublished `moq_net::stats` fields ahead of this work.
 - PR [moq-dev/moq#12576](https://github.com/moq-dev/moq/pull/12576) deprecates `moq_relay::stats::Config::enabled` ahead of this work.
-- [Drop legacy stats.enabled from moq-relay](/quest/0.23/relay-drop-stats-enabled.md) - `0.23` relay stats config cleanup
 - [kixel-ai/kixel.ai#674](https://github.com/kixel-ai/kixel.ai/pull/674) - downstream multi-mesh stats adoption deferred until `0.23`

@@ -11,7 +11,7 @@ Non-goals: adding a scrub bar UI; adding new archive features.
 Imported 2026-12-23 from [moq-dev/moq#13395](https://github.com/moq-dev/moq/issues/13395) (user-facing launch follow-up for [moq-dev/moq#13386](https://github.com/moq-dev/moq/pull/13386)).
 
 Decided 2026-12-23 (maintainer, Wave 17):
-- ✅ Track manual verification and promotion as a try-it quest following [try-capture-app-audio-macos](/quest/0.22.x/try-capture-app-audio-macos.md) and [try-text-export](/quest/0.23/try-text-export.md), gated on [moq-dev/moq#13386](https://github.com/moq-dev/moq/pull/13386) merging and the maintainer running the trial steps.
+- ✅ Track manual verification and promotion as a try-it quest following [try-capture-app-audio-macos](/quest/0.22.x/try-capture-app-audio-macos.md) and try-text-export, gated on [moq-dev/moq#13386](https://github.com/moq-dev/moq/pull/13386) merging and the maintainer running the trial steps.
 
 ### Trial steps
 
@@ -47,4 +47,3 @@ Public API: none. Wire: none.
 
 - [moq-dev/moq#13386](https://github.com/moq-dev/moq/pull/13386) - implements rewinding past the live cache into an archive in `@moq/watch`
 - [Try and promote per-app audio capture on macOS](/quest/0.22.x/try-capture-app-audio-macos.md) - precedent for a try-and-promote quest
-- [Try and promote text export (WebVTT/SubRip and HLS subtitles)](/quest/0.23/try-text-export.md) - precedent for a try-and-promote quest

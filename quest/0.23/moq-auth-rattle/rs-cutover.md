@@ -47,7 +47,6 @@ Public API: potentially breaking in `rs/moq-auth` (`0.23`, allowed per [#13783](
 
 - [Graduate moq_auth from rattle2 as native Rattle](https://github.com/moq-dev/moq/issues/13783) - parent graduation issue
 - [Grants stop spelling prefixes as subtree patterns](/quest/0.23/grant-alias-delete.md) - modifies `wire.rs` / `wire.ts` if landed before or after cutover
-- [Pre-shared key lookup in moq-auth for SRT passphrases](/quest/0.23/auth-psk-and-srt-handshake-split.md) - modifies `request.rs` / `serve.rs` in the same crate
 - [Add embedded to the @moq/auth Transport union](/quest/0.23/auth-embedded-transport.md) - sibling `0.23` `@moq/auth` contract quest
 
 ## Hosts

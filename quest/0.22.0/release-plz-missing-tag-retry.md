@@ -126,5 +126,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Replace release-plz with rust2-release](/quest/0.24/release-rust2.md) - supersedes `release-plz` once `rust2-release` lands
 - [Cut an on-demand patch release](/quest/0.22.0/release/cut.md) - carries this fix onto `release` if not backported separately first

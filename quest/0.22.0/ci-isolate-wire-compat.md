@@ -25,4 +25,3 @@
 ## Related
 
 - [Verify the first public-async runs of the moved x86 Linux CI jobs](/quest/0.22.0/ci-public-async-runners.md) - moving the rest of `interop.yml` onto `public-async` waits on isolating `wire-compat`
-- [Test browser publish stream credit in stream-credit](/quest/0.22.0/stream-credit-browser-publish.md) - also runs in the nightly Interop workflow

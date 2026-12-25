@@ -33,4 +33,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [moq's release checks take about 20 minutes](/quest/0.24/release-checks-fast.md) - unblocks `platform.yml` sharding previously gated by `sh/gh/queue.test.ts:606`
-- [Retire alert.yml and Discord workflow alerting](/quest/parked/retire-alert-workflow.md) - removes remaining alert checks

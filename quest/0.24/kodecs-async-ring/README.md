@@ -14,6 +14,6 @@ Whichever child quest lands second deletes this empty group README and closes [#
 
 Public API: none. Wire: none.
 
-## Closes
+## Related
 
-- [#13809](https://github.com/moq-dev/moq/issues/13809)
+- [#13809](https://github.com/moq-dev/moq/issues/13809) - closed when whichever child lands second deletes this empty group README

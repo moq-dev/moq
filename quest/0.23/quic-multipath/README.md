@@ -28,7 +28,7 @@ extension comes back, now with a consumer.
 - ✅ Striping first: each packet goes once, on the lowest-RTT path with
   window room, and data lost on one path is retransmitted on another. The
   scheduler is designed as configurable, and
-  [redundancy](/quest/0.23/quic-multipath-redundancy.md) follows (rejected:
+  redundancy follows (rejected:
   striping with an opt-in duplicate mode now; duplicating everything, which
   multiplies bytes and adds no capacity).
 - ✅ Redundancy is one later quest: a per-stream property with a connection
@@ -308,7 +308,7 @@ waits for what), after [the many-path route](https://github.com/moq-dev/moq/pull
 [the path API](/quest/0.23/quic-multipath/path-api.md),
 [paths on Linux](/quest/0.23/quic-multipath/paths-linux.md), then
 [striping](/quest/0.23/quic-multipath/stripe.md), with
-[the interop case](/quest/0.23/quic-multipath/interop.md) once paths on Linux
+the interop case once paths on Linux
 lands. The path lifecycle and failover land in either phase; the path API
 and paths on Linux land in the cycle's breaking phase.
 

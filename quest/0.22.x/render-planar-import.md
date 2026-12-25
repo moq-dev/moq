@@ -36,7 +36,6 @@ Public API: additive in `moq-video` (`render` feature, `0.22.x`). Wire: none.
 
 - [Direct3D11 render import](/quest/0.24/render-d3d11.md) - Windows GPU surface import stays there
 - [Bump workspace wgpu to 31](/quest/0.23/wgpu-31.md) - updates `moq-video/render` for wgpu 31
-- [VA-API encodes an external Vulkan image](/quest/parked/vaapi-vulkan-import.md) - adjacent Vulkan/DMA-BUF interop
 - [Batched GPU export and Vulkan GPU timeline signaling](/quest/0.22.x/render-batched-export.md) - egress half of the batched `moq-video` GPU pipeline
 
 ## Closes

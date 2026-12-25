@@ -117,7 +117,3 @@ classifies every red cell of the 2026-12-21 runner nightly and the
 ## Required
 
 - [Cycle cut](/quest/0.24/cycle-cut.md) - next cycle
-
-## Related
-
-- [Runner teardown](/quest/parked/interop-runner-approval.md) - the runner's moq.dev clients move to the withdrawing `close()` once it ships

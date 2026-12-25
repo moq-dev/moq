@@ -87,4 +87,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [/quest/0.22.0/ci-local-api-diff.md](/quest/0.22.0/ci-local-api-diff.md) - runs scoped `api-diff` in `just ci` and in parallel with `Check` on `main`
-- [/quest/0.22.0/api-diff-sibling-private-features.md](/quest/0.22.0/api-diff-sibling-private-features.md) - adds sibling-enabled private features to the checked surface

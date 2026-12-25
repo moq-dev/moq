@@ -37,7 +37,7 @@ Implement in `kuic`.
   deadline, estimate the arrival instant as now plus the forward one-way
   delay. Start with `min_rtt / 2`, corrected by the peer's reported ACK delay.
   Measure whether receive-time differences (`kongest::Acked::received`,
-  from the [realtime epic](/quest/0.24/quic-realtime.md)) improve that
+  from the realtime epic) improve that
   estimate, accounting for clock offset, drift, and uncertainty. They do not
   alone measure absolute one-way delay. If the estimate is past the deadline,
   reset the stream with a dedicated error code and drop its retransmit ranges,
@@ -49,7 +49,7 @@ Implement in `kuic`.
   the congestion window; the probe is a scheduling choice, not extra credit.
 - moq-net cannot call `kuic` directly, so the deadline crosses its own
   `transport::poll::SendStream` trait, the way
-  [the ACK hook](/quest/0.24/quic-ack-hook.md) does: a method whose default
+  the ACK hook does: a method whose default
   reports unsupported, implemented by the moq-tokio and moq-uring adapters
   over `kuic`. A backend without it sends as today.
 - moq-net: the per-group `GroupServe` machine in the lite and IETF
@@ -121,4 +121,3 @@ precondition.)
 ## Related
 
 - [Datagram Max Delay](/quest/0.23/datagram-max-delay.md) - feeds the datagram deadline from moq-lite-08's `DATAGRAMS`
-- [ACK hook](/quest/0.24/quic-ack-hook.md) - the same pattern for a moq-net method backed by `kuic`

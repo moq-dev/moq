@@ -51,6 +51,4 @@ Public API: none. Wire: none (reuses existing `END_OF_UNKNOWN_RANGE` / `END_OF_N
 
 ## Related
 
-- [A moq-transport group head is a flight](/quest/0.24/ietf-fill-refill.md) - redesigns the `Fill` handoff in the same `rs/moq-net/src/ietf/subscriber.rs` paths
-- [An Absolute join never races an older-history FETCH](/quest/0.24/ietf-absolute-join-race.md) - related draft-22 fill and range `FETCH` interaction in `rs/moq-net/src/ietf/subscriber.rs`
 - [PR #13742](https://github.com/moq-dev/moq/pull/13742) - currently open; fixes bounded `moq-transport` range replacement in `publisher.rs` and `subscribe_ranges.rs`

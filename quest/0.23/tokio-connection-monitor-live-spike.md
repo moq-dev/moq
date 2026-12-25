@@ -43,4 +43,3 @@ Public API: breaking in `moq-tokio` (and additive `redial()` in `moq-net`/`moq-t
 ## Related
 
 - [Replace reconnect::Config.once with an explicit Mode enum](/quest/0.23/reconnect-mode-enum.md) - sibling `0.23` reconnect config cleanup
-- [Read reconnect policy state from a snapshot](/quest/0.24/connect-policy-state.md) - internal reconnect policy cleanup

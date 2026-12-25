@@ -56,7 +56,7 @@ refuses.
 
 Remotes already stay on screen through your own connection blip (`js/room`),
 but not your own broadcast as others see it.
-[Rust tokens carry the credential in the URL](/quest/0.24/tokens-url-auth.md) is
+Rust tokens carry the credential in the URL is
 the Rust side of replacing a credential on redial.
 
 Public API: none. Wire: none.

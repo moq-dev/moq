@@ -25,7 +25,3 @@ Public API: `kixel-net` and `@kixel/net` `Service::Datagram` APIs and `moq-relay
 ## Required
 
 - [Implement @kixel/net and @moq/net over kixel-00-wip in JS](/quest/0.23/kixel-net/js-kixel-net.md) - provides `@kixel/net` for JS `datagram` parity
-
-## Related
-
-- [Benchmark coverage](/quest/0.24/bench-coverage/README.md) - tracks unicast datagram benchmarks

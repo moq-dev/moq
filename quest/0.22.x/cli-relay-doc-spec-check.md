@@ -21,7 +21,3 @@ Steps:
 3. Run `just ci` and confirm that introducing a bogus flag or omitting a relay route fails the check.
 
 Public API: none. Wire: none.
-
-## Related
-
-- [Audit the docs](/quest/0.24/audit-docs.md) - recurring repo-wide doc audit

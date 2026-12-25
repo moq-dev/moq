@@ -20,7 +20,7 @@ Verified baseline facts on `main` (ground the comparison in what the code actual
 
 What to prototype and measure:
 
-1. If [Fix COPY_WHOLE spanning-chunk and first-frame recv64k heap pinning](/quest/0.24/perf/recv-backing-pinning.md) has not landed yet, fix `rs/moq-net/benches/backing.rs:306-318` first so each group's first frame goes through `GroupRecv` instead of bypassing `poll_read_frame`.
+1. If Fix COPY_WHOLE spanning-chunk and first-frame recv64k heap pinning has not landed yet, fix `rs/moq-net/benches/backing.rs:306-318` first so each group's first frame goes through `GroupRecv` instead of bypassing `poll_read_frame`.
 2. Benchmark three storage candidates head-to-head against `main` (noting whether [SPMC fanout](/quest/0.24/relay-fast-path/spmc-fanout.md) is already on `main` when measuring `chat`/`fanout` and whether any win holds under its storage layout):
    - Current `rs/moq-net/src/model/frame/segment.rs` + `COPY_WHOLE` baseline.
    - Packed small-frame blocks (reclaimed without `crossbeam-epoch`, e.g. per-block refcount or shard-local reclamation) while keeping `frame/segment.rs` for large chunked frames.
@@ -39,7 +39,6 @@ Public API: none (spike). Wire: none.
 
 ## Related
 
-- [Fix COPY_WHOLE spanning-chunk and first-frame recv64k heap pinning](/quest/0.24/perf/recv-backing-pinning.md) - fixes `benches/backing.rs`'s first-frame bypass
 - [Delete deprecated kio::log and crossbeam-epoch](/quest/0.23/delete-kio-log.md) - removes `crossbeam-epoch`, ruling out epoch-based slab reclamation
 - [SPMC fanout](/quest/0.24/relay-fast-path/spmc-fanout.md) - implements the lock-free fanout ring if the spike succeeds
 - [Slab-pooled zero-copy kuic](/quest/0.24/relay-fast-path/quic-engine.md) - owns `kuic` send-buffer storage past `moq-net`'s `Bytes` boundary

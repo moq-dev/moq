@@ -28,4 +28,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [Gateway and format parsers have fuzz targets](https://github.com/moq-dev/moq/pull/12316) - sibling fuzzing work for gateways and catalog formats
-- [OSS-Fuzz](/quest/0.24/oss-fuzz.md) - runs these targets continuously once wired

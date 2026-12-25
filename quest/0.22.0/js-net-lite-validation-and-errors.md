@@ -23,7 +23,3 @@ Steps:
 4. Add unit tests covering each fix and run `just ci`.
 
 Public API: none (`NotFound` already subclasses `Stream` in `@moq/net`; peer `StreamCode.NotFound` resets now instantiate it as documented). Wire: aligns JS `moq-lite` validation with `rs/moq-net` and `draft-lcurley-moq-lite.md`.
-
-## Related
-
-- [Make Connection.Session's consumeBroadcast required in @moq/net](/quest/0.23/js-session-consume-broadcast-required.md) - `0.23` API tightening for `consumeBroadcast`

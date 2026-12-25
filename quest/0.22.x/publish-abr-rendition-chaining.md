@@ -10,7 +10,7 @@ Boundaries and non-goals: keep `phase = "additive"` (`just api-diff --deny` pass
 
 Decided 2026-12-24 (maintainer, `/quest-import` on [#13804](https://github.com/moq-dev/moq/issues/13804)): ✅ plan a separate `[L]` quest for JS ABR rendition chaining mirroring Rust's `lower` API alongside `[S]` even video dimensions (rejected: planning even dimensions only and leaving apps to toggle `enabled` manually).
 
-Historical context: `js/publish` already advertises `enabled: false` in the catalog (`js/publish/src/video/encoder.ts:806-813`), and `js/net`'s `Allocator` already computes an unwatched reservation's hypothetical rejoin slice via `plan.rejoin(entry)` (`js/net/src/bandwidth.ts:201-208`). Wire padding stream `0x2` was removed before `moq-lite-07` froze (2026-11-16) and the prior `probe-padding` / `probe-rung-disable-js` quests were deleted on 2026-12-07 because the maintainer rejected wire padding streams (see [Probe up to a target bitrate](/quest/parked/probe/README.md)). Earlier on 2026-11-07 the maintainer settled mirroring `moq_mux::rate::Policy`'s constants (`(max + 2 * lower) / 3`, 5% hysteresis, 4 s ramp) with no extra rate-policy knob.
+Historical context: `js/publish` already advertises `enabled: false` in the catalog (`js/publish/src/video/encoder.ts:806-813`), and `js/net`'s `Allocator` already computes an unwatched reservation's hypothetical rejoin slice via `plan.rejoin(entry)` (`js/net/src/bandwidth.ts:201-208`). Wire padding stream `0x2` was removed before `moq-lite-07` froze (2026-11-16) and the prior `probe-padding` / `probe-rung-disable-js` quests were deleted on 2026-12-07 because the maintainer rejected wire padding streams (see Probe up to a target bitrate). Earlier on 2026-11-07 the maintainer settled mirroring `moq_mux::rate::Policy`'s constants (`(max + 2 * lower) / 3`, 5% hysteresis, 4 s ramp) with no extra rate-policy knob.
 
 ### 1. Shared rate-control state machine (`js/publish/src/rate.ts`)
 
@@ -75,7 +75,7 @@ Handle recovery through two complementary paths without any wire changes:
   - Closing, failing, or manually disabling the lower rung immediately clears `lower` so the upper rung resumes and never disables.
   - Missing send estimate (`Allocator.unlimited()` / `undefined` estimate) never disables any rung.
   - `@moq/room` `Local` chains `cameraHd` → `cameraSd` and `screenHd` → `screenSd`.
-- **Shaped-uplink end-to-end check:** Verify through `moq-shaper` (reusing the shaped uplink setup from [Browser publishers adapt to their send estimate](/quest/parked/probe/browser-send-estimate.md)) in Firefox (which already exposes `estimatedSendRate` by default) and in Chromium (with `--enable-blink-features=WebTransportStats` until stable Chrome exposes `WebTransport.getStats()` by default) that a 2-rung browser publisher sheds the top rung under a step-down so a viewer steps down to SD cleanly, and recovers HD once the link reopens.
+- **Shaped-uplink end-to-end check:** Verify through `moq-shaper` (reusing the shaped uplink setup from Browser publishers adapt to their send estimate) in Firefox (which already exposes `estimatedSendRate` by default) and in Chromium (with `--enable-blink-features=WebTransportStats` until stable Chrome exposes `WebTransport.getStats()` by default) that a 2-rung browser publisher sheds the top rung under a step-down so a viewer steps down to SD cleanly, and recovers HD once the link reopens.
 - Run `just check` (including `just api-diff --deny` to verify strict additive compatibility).
 
 Public API: additive `Video.Rung`, `Video.Encoder.rung()`, optional `EncoderProps.lower`, and optional `Broadcast.video(name, { priority })` in `@moq/publish`. Wire: none (under the recommended trial re-enable design).
@@ -97,6 +97,4 @@ Public API: additive `Video.Rung`, `Video.Encoder.rung()`, optional `EncoderProp
 
 - [Align browser video dimensions to even pixels](/quest/0.22.0/publish-even-video-dimensions.md) - sibling `[S]` quest from `#13804`
 - [Adapt publisher encoder bitrate from LISTEN/PUBLISH feedback](/quest/0.23/feedback-bitrate-adaptation.md) - sole-viewer feedback bitrate adaptation (orthogonal to multi-viewer simulcast rung chaining)
-- [Probe up to a target bitrate](/quest/parked/probe/README.md) - prior probe epic recording the 2026-12-07 deletion of wire padding probes
-- [Browser publishers adapt to their send estimate](/quest/parked/probe/browser-send-estimate.md) - Chrome `WebTransport.getStats()` `estimatedSendRate` shaped-uplink verification
 - [Drain old video track whole on codec identity change](/quest/0.22.0/publish-video-codec-change-drain.md) - also edits `js/publish/src/video/encoder.ts` and `js/publish/src/broadcast.ts`

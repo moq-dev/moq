@@ -38,5 +38,4 @@ authorized workflow.
 
 ## Related
 
-- [Replace release-plz with rust2-release](/quest/0.24/release-rust2.md) - replaces this quest once `kixel-ai/rust2` `m1/release` lands: whichever lands second carries the OIDC setup over (that quest deletes this one if it lands first)
 - [Cut an on-demand patch release](/quest/0.22.0/release/cut.md) - its release counts as the one to check, if it comes first

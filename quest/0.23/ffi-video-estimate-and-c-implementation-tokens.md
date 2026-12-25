@@ -21,7 +21,3 @@ Steps:
 - Mark PR with `!` and document the breaking UniFFI record layout addition under `## Impact` for `MIGRATE.md`.
 
 Public API: breaking UniFFI record field addition (`MoqVideoDecoderOutput.estimate` with default `true`) and additive `MoqVideoConsumer::delay()`. Wire: none.
-
-## Related
-
-- [Drop niche client config knobs from moq-ffi](/quest/0.23/ffi-drop-niche-client-knobs.md) - 0.23 breaking FFI knob cleanup

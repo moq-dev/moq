@@ -103,5 +103,4 @@ Tests:
 
 ## Related
 
-- [caption-708](/quest/0.24/caption-708.md) - `cea708` captions have the same final-caption gap
 - [moq-dev/moq#10642](https://github.com/moq-dev/moq/pull/10642) - renders `cea608` and documents the final-caption gap this closes

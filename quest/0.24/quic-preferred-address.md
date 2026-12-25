@@ -36,7 +36,3 @@ Not here: serving the runner's server-role `connectionmigration`, which needs
 a second socket on one driver endpoint; nothing in MoQ needs that yet.
 
 Public API: none. Wire: none.
-
-## Related
-
-- [Public interop listing](/quest/0.24/quic-interop-listing.md) - a red `connectionmigration` column is public there

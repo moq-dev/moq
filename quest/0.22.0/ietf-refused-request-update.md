@@ -27,7 +27,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#13637](https://github.com/moq-dev/moq/issues/13637)
-
-## Related
-
-- [moq-transport requests end through one lease](/quest/0.24/ietf-request-lease.md)

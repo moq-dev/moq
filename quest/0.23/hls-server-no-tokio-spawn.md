@@ -14,7 +14,3 @@ Decided 2026-12-09 (maintainer, `/quest-import` of [moq-dev/moq#11200](https://g
 - Update `rs/moq-cli`, `rs/moq-hls` tests and examples, docs, and `MIGRATE.md` for 0.23. Keep the simulator coverage for HTTP responses, takeover, and recording after server shutdown.
 
 Public API change is breaking. Every caller drives or spawns the returned driver. No wire changes.
-
-## Related
-
-- [HLS follow once](/quest/0.24/hls-follow-once.md) - sibling `moq_hls::Server` work

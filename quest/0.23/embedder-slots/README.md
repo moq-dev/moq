@@ -51,7 +51,3 @@ reconnect for that slot's leftover gateway publishers (RTMP, SRT, WebRTC). A
 rollback restarts the draining slot cold instead. The work stays at
 `refs/pull/10137/head` (closed draft
 [moq-dev/moq#10137](https://github.com/moq-dev/moq/pull/10137)).
-
-## Related
-
-- [Keep WebRTC flows across a relay handoff](/quest/parked/relay-handoff-webrtc.md) - shared-port non-QUIC UDP forwarding across generations

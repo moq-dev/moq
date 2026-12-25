@@ -8,7 +8,7 @@ Non-goals: changing `moq-net` behavior (it stores group frames itself since `0.2
 
 ## Plan
 
-Decided 2026-12-21 (maintainer, `/quest-plan`): ✅ delete `kio::log` and its `crossbeam-epoch` + `unsafe` machinery once the `0.22.x` safe replacement lands and `phase = "breaking"` opens for `0.23` / `kio 0.8` (split from `0.22.x` so `just api-diff --deny` passes during `phase = "additive"`, mirroring [Drop kio's deprecated model feature](/quest/0.23/kio-drop-model.md)).
+Decided 2026-12-21 (maintainer, `/quest-plan`): ✅ delete `kio::log` and its `crossbeam-epoch` + `unsafe` machinery once the `0.22.x` safe replacement lands and `phase = "breaking"` opens for `0.23` / `kio 0.8` (split from `0.22.x` so `just api-diff --deny` passes during `phase = "additive"`, mirroring Drop kio's deprecated model feature).
 
 Steps:
 
@@ -19,8 +19,3 @@ Steps:
 5. Record the `kio 0.8` removal in the PR `Impact` section (leaving `rs/kio/MIGRATE.md` to the release cut) and verify `just rs verify`, `just ci`, and `just rs no-async` (if still present).
 
 Public API: breaking removal of `kio::log` in `kio 0.8`. Wire: none.
-
-## Related
-
-- [Drop kio's deprecated model feature and src/model.rs](/quest/0.23/kio-drop-model.md) - sibling `kio 0.8` breaking cleanup
-- [Drop kio's epoch fence once crossbeam fixes pin](/quest/parked/crossbeam-pin-fence.md) - deleted alongside `kio::log`

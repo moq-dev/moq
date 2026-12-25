@@ -10,7 +10,7 @@ A range that changes no counted package skips the count and passes. The `benchma
 
 - `bench/README.md`'s "Instruction counts" and "Kixel Quest" sections;
 - `sh/rs/instructions.sh`'s `--benchmarks` comment about bisect steps;
-- the "Instructions" entries in `.github/workflows/alert.yml` and [retire-alert-workflow](/quest/parked/retire-alert-workflow.md), once per-suite alerts replace them.
+- the "Instructions" entries in `.github/workflows/alert.yml` and retire-alert-workflow, once per-suite alerts replace them.
 
 ## Plan
 

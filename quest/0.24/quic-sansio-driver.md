@@ -43,4 +43,3 @@ Public API: additive in `rs/kuic` (feature-gated driver, WebTransport, and `kixe
 
 - [Pre-encoded wire group buffers and concrete unboxed relay egress](/quest/0.24/relay-fast-path/unboxed-egress.md) - consumes the concrete `kuic` transport core for unboxed relay egress
 - [Slab-pooled zero-copy kuic, concrete AEAD, and worker-fused TX](/quest/0.24/relay-fast-path/quic-engine.md) - pairs with caller-owned TX buffers on the unified driver
-- [Batch cross-connection UDP sends via sendmmsg in kuic-sock and moq-tokio](/quest/0.24/tokio-sendmmsg-batch.md) - uses `moq-tokio`'s single-loop pass over this driver

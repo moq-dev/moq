@@ -157,4 +157,3 @@ Public API: none (behavior-only; passes `just api-diff --deny`). Wire: none.
 ## Related
 
 - [Implement the moq-agent Rust crate](/quest/0.23/agent/rust.md) - faster-than-real-time voice agent producer whose native listeners pull PCM with lookahead
-- [Remove avoidable startup and poll latency in moq-video, moq-transcode, and moq-audio](/quest/0.24/native-media-startup-and-poll.md) - sibling native media latency work (leaves jitter-buffer targets out of scope)

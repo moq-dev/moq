@@ -129,4 +129,3 @@ history lives in git):
   `version.json` uses `additive` and `breaking` (no separate `api` and `wire`
   phases), matching [Releases](/RELEASE.md#releases). No quest may require a
   quest in a later milestone.
-

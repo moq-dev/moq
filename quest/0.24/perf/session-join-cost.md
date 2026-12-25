@@ -19,11 +19,6 @@ Steps:
 
 Public API: none. Wire: none.
 
-## Related
-
-- [Measure known-path viewer joins independently of full discovery](/quest/0.24/perf/mesh-known-path-join.md) - isolates join cost from full discovery in mesh bench
-- [Mesh session cost](/quest/0.24/perf/mesh-session-cost.md) - per-session memory and CPU in mesh tests
-
 ## Closes
 
 - [#10327](https://github.com/moq-dev/moq/issues/10327)

@@ -26,7 +26,7 @@ Implementation guidance:
   - Add a `source === "microphone"` branch in `#runSource` that creates only `new Source.Microphone({ enabled: this.#audioCapture, device: { enabled: this.#enabled } })`, sets `this.#sources.audio` and wires `this.#audioSource`, leaves `this.#sources.video` and `this.#videoSource` `undefined` and `#orientation` at `0`, and closes the microphone on cleanup. Never construct or prompt `Source.Camera` regardless of `visible` or `idle`.
   - Keep existing `muted` and `idle` semantics unchanged: `idle="hold"` + `muted="true"` holds the microphone open (`#audioCapture = true`) so `audio.capture.out.root` / `audio.out.root` stays live while `Audio.Encoder` sends no audio; `idle="release"` + `muted="true"` closes the microphone (`#audioCapture = false`) until unmuted.
 - **Announce gating (`js/publish/src/announce.ts`, `js/publish/src/element.ts`)**:
-  - Update `Announce.run` and `gate()` so `source="microphone"` announces cleanly in default `announce="source"` mode without relying on `announce="always"` (which [js-drop-niche-and-dead-knobs](/quest/0.23/js-drop-niche-and-dead-knobs.md) removes in `0.23`):
+  - Update `Announce.run` and `gate()` so `source="microphone"` announces cleanly in default `announce="source"` mode without relying on `announce="always"` (which js-drop-niche-and-dead-knobs removes in `0.23`):
     - Treat `"microphone"` as a latching device source alongside `"camera"` so once announced it stays announced across mute, `idle="release"`, device-swap, and retry gaps while `source="microphone"` stays selected and connected.
     - For `"microphone"`, allow initial announcement while `muted="true"` once audio is captured (`props.audio.source !== undefined`, e.g. under `idle="hold"`) and `audio.settled` resolves, since `Audio.Encoder` already publishes its catalog rendition and holds listeners silently while muted. Under `idle="release"` + `muted="true"`, no microphone is captured yet, so wait until capture opens and settles before announcing.
     - Keep `startupError` scoped to `source === "camera"`.
@@ -41,10 +41,6 @@ Implementation guidance:
   - Add unit tests in `js/publish/src/element.test.ts` verifying `source="microphone"` parsing/reflection, zero camera instantiation even with `visible="always"` and `idle="hold"`, live audio capture under `idle="hold"` + `muted="true"`, and release under `idle="release"` + `muted="true"`.
 
 Public API: breaking widening of `SourceType` (`"camera" | "microphone" | "screen" | "file"`) in `@moq/publish/element` (`<moq-publish source="microphone">`, returned by `MoqPublish.source` and held by `controls.source`). Wire: none.
-
-## Related
-
-- [Drop niche and dead knobs from @moq/publish and @moq/qmux](/quest/0.23/js-drop-niche-and-dead-knobs.md) - removes `announce="always"` in `0.23`, so `source="microphone"` must announce cleanly in default mode
 
 ## Closes
 

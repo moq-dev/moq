@@ -9,7 +9,3 @@ Non-goals: relocating existing fixtures already tracked in `/quest/0.24/repo-lay
 ## Plan
 
 `vectors/` is already wired into both `rs` and `js` CI dispatch (`sh/dispatch.sh:180,232`), so adding shared manifests and fixtures under `vectors/` automatically gates both stacks without extra routing. Children split cleanly into three independent PRs (registry, wire corpora, and state transcripts) that run in parallel once the underlying `0.22.0` parity fixes land.
-
-## Related
-
-- [Centralize shared vectors/, fix moq-interop paths, and group test/](/quest/0.24/repo-layout/vectors-and-test-layout.md) - relocates older fixtures into `vectors/` in `0.24`

@@ -31,4 +31,3 @@ Public API: additive `watch` and `publish` modules across `moq-ffi` and every la
 ## Related
 
 - [Hang rendition start/end windows for barge-in, splicing, and DVR](/quest/0.23/hang-rendition-window.md) - updates `moq-watch` rendition selection and draining for windowed renditions
-- [Move rendition-switch audio resume trim into moq-audio and bindings](/quest/0.24/audio-decoder-resume-trim.md) - sibling OBS audio cleanup in `moq-audio` and `moq-ffi`

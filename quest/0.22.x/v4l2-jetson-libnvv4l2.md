@@ -37,7 +37,6 @@ Public API: none (reuses existing `Backend::Named("v4l2")` and `Backend::Auto`).
 
 - [AV1 hardware encoding](/quest/parked/av1-encode/README.md) - adds `Codec::Av1` for Orin AV1 encode
 - [CLI packaging](/quest/parked/cli-packaging.md) - board hardware notes in `doc/bin/cli.md`
-- [Verify V4L2 M2M codecs on a Pi 4](/quest/parked/v4l2-m2m-device.md) - standard kernel V4L2 M2M path
 
 ## Closes
 

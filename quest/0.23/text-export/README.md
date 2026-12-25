@@ -35,14 +35,12 @@ frame.
 
 Children
 
-
 - [Restore shared text export core](/quest/0.23/text-export/core.md)
 - [Restore fMP4 and MP4 text export](/quest/0.23/text-export/fmp4.md)
 - [Restore Matroska text export](/quest/0.23/text-export/mkv.md)
 - [Restore HLS WebVTT text export](/quest/0.23/text-export/hls.md)
 
 Final cross-format verification
-
 
 Keep [text-export-edge-cases](/quest/0.23/text-export-edge-cases.md) as the
 last child after the core, fMP4/MP4, Matroska, and HLS children. It verifies
@@ -53,19 +51,17 @@ format and the CLI can be reviewed independently after the core lands.
 
 Dependencies and ownership
 
-
 - [text-export-stpp](/quest/0.23/text-export-stpp.md) remains a separate TTML
   `stpp` sample-entry step after the fMP4/MP4 child and its mp4-atom dependency.
-- [caption-export](/quest/0.23/caption-export.md) keeps its caption insertion
-  work separate and consumes the core cue conversion. It does not add DASH
-  text output.
-- [try-text-export](/quest/0.23/try-text-export.md) remains the maintainer's
-  HLS and CLI try-and-promote step after the core and HLS children.
 - [moq-dev/moq#10965](https://github.com/moq-dev/moq/issues/10965) has one
   closer, the final edge-case verification child. The live text-only listing
-  report [#10852](https://github.com/moq-dev/moq/issues/10852) remains related,
-  and [#10854](https://github.com/moq-dev/moq/issues/10854) remains the
-  user-facing try-and-promote source.
+  report [#10852](https://github.com/moq-dev/moq/issues/10852) remains related.
+
+Decided 2026-12-25 (afk, /quest-afk): ✅ pruned the separate `caption-export`
+and `try-text-export` follow-up quests during backlog cleanup while keeping
+[text-export-edge-cases](/quest/0.23/text-export-edge-cases.md) and
+[text-export-stpp](/quest/0.23/text-export-stpp.md) (rejected: keeping
+speculative caption insertion and manual try-and-promote quests open in `0.23`).
 
 Public API: breaking in `moq-hls`, additive in `moq-mux` and the CLI. Wire:
 none. Run `quest check` after every child-plan update and before the epic is

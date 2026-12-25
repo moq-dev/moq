@@ -4,7 +4,7 @@
 
 Live video that trails the playout clock by more than the max delay skips to the newest queued keyframe at or before the playout clock (or the earliest queued keyframe after it if none is at or before the playout clock).
 
-Non-goals: moving `@moq/watch` playback into a worker ([watch-worker](/quest/0.24/watch-worker.md)); changing DVR playback (which paces historical media rather than chasing live); truncating a single GOP mid-group (dropping deltas breaks decoder reference chains, so catch-up within one long group stays bounded by group length); public API or wire changes.
+Non-goals: moving `@moq/watch` playback into a worker (watch-worker); changing DVR playback (which paces historical media rather than chasing live); truncating a single GOP mid-group (dropping deltas breaks decoder reference chains, so catch-up within one long group stays bounded by group length); public API or wire changes.
 
 ## Plan
 
@@ -38,7 +38,3 @@ Public API: none (behavior-only bug fix). Wire: none.
 ## Closes
 
 - [#13452](https://github.com/moq-dev/moq/issues/13452)
-
-## Related
-
-- [js/watch: playback runs in a worker, drawing to an OffscreenCanvas](/quest/0.24/watch-worker.md) - offloads decoding in 0.24, while live `#queue` still needs keyframe skipping when decoding falls behind

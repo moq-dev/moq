@@ -23,7 +23,3 @@ Steps:
 3. Add JS snapshot delta-growth tests (including `@moq/room` metadata) and run `just ci`.
 
 Public API: additive optional `maxSize?: number` on `@moq/json` `Snapshot.Decoder` and `Snapshot.Consumer` config. Wire: aligns Rust window `start: null` rejection with JS.
-
-## Related
-
-- [moq-json's size check costs the delta, not the document](/quest/0.24/json-check-size.md) - Rust delta-cost optimization for `max_size`

@@ -200,8 +200,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#13684](https://github.com/moq-dev/moq/issues/13684)
-
-## Related
-
-- [Confirm audio playout on desktop Safari, a Bluetooth headset, and a finger tap](/quest/parked/audio-playout-quality/safari-bt-native-av.md) - hardware/Safari A/V sync verification
-- [moqsrc keeps audio and video in sync through real sinks](/quest/0.24/moqsrc-av-sync.md) - GStreamer A/V sync verification

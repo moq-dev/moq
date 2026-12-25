@@ -60,4 +60,3 @@ Public API: breaking (`Audio.DecoderOutput.blocked: Getter<boolean>`, `PlayerOut
 ## Related
 
 - [#12926](https://github.com/moq-dev/moq/issues/12926) - owns the `LIVE` badge while paused or rewound bullet; resize and docs stay with the quest closing `#12926`
-- [Plan: where the watch worker lives and who spawns it](/quest/0.24/plan-watch-worker.md) - `player.out.state` stays plain serializable data so it can cross a worker signal bridge

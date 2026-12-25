@@ -88,7 +88,7 @@ CI cost and latency.
     (keep 763,343 raw and 209,515 Brotli bytes as the baseline for net).
 
   For bundled JS compression, keep
-  pako until [native decoding](/quest/parked/native-compression-adopt.md)
+  pako until native decoding
   satisfies the frame contract. Keep the
   [workspace minus test_data in the sdist](https://github.com/moq-dev/moq/pull/6867),
   and out of it the [unit-test files](https://github.com/moq-dev/moq/pull/12859).

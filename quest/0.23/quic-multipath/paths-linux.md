@@ -55,8 +55,8 @@ Recommended:
   VIP, and that an io_uring relay refuses `lb.id` and preferred addresses,
   so it accepts paths only on a unicast address of one family.
 - Not in moq-ffi or JS until the
-  [Android](/quest/0.24/quic-multipath-android.md) and
-  [iOS](/quest/0.24/quic-multipath-ios.md) quests need it.
+  Android and
+  iOS quests need it.
 
 Tests in network namespaces, links shaped with bufferbloat: a relay and a
 publisher joined by two links; the second path validates; cutting the
