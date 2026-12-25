@@ -861,7 +861,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
         ];
         buildDependencies = [
@@ -1703,7 +1703,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "time";
@@ -4191,7 +4191,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
         ];
         features = {
@@ -4888,7 +4888,7 @@ rec {
         dependencies = [
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
             usesDefaultFeatures = false;
           }
         ];
@@ -6813,7 +6813,7 @@ rec {
         dependencies = [
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
         ];
         features = {
@@ -8157,7 +8157,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
             usesDefaultFeatures = false;
           }
         ];
@@ -10676,7 +10676,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
             usesDefaultFeatures = false;
           }
           {
@@ -10847,7 +10847,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
         ];
         features = {
@@ -11554,7 +11554,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "tracing";
@@ -14431,7 +14431,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "windows-link";
@@ -14654,7 +14654,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
         ];
         devDependencies = [
@@ -15147,7 +15147,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "tracing";
@@ -15238,7 +15238,7 @@ rec {
         dependencies = [
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
         ];
         features = {
@@ -15274,7 +15274,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
         ];
 
@@ -15302,7 +15302,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
         ];
 
@@ -15316,7 +15316,7 @@ rec {
         dependencies = [
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
         ];
         features = {
@@ -15351,7 +15351,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
         ];
         features = {
@@ -15438,7 +15438,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "tracing";
@@ -15511,7 +15511,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
             target = { target, features }: ("linux" == target."os" or null);
           }
           {
@@ -15722,7 +15722,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "tinyvec";
@@ -15894,7 +15894,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "tracing";
@@ -16211,7 +16211,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "tokio";
@@ -17359,7 +17359,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "tracing";
@@ -17628,7 +17628,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "tokio";
@@ -17876,7 +17876,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "tokio";
@@ -18766,7 +18766,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
             optional = true;
           }
           {
@@ -18965,7 +18965,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "tokio";
@@ -19284,7 +19284,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "tokio";
@@ -19546,7 +19546,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "tracing";
@@ -19771,7 +19771,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "tokio";
@@ -19963,7 +19963,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "tracing";
@@ -20385,7 +20385,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "tokio";
@@ -20654,7 +20654,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "tokio";
@@ -20787,7 +20787,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "tokio";
@@ -21046,7 +21046,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "tokio";
@@ -21206,7 +21206,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "tracing";
@@ -21422,7 +21422,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "tikv-jemalloc-ctl";
@@ -21706,7 +21706,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "tokio";
@@ -21920,7 +21920,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
             target = { target, features }: ("linux" == target."os" or null);
           }
           {
@@ -22056,7 +22056,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "tokio";
@@ -22415,7 +22415,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "tokio";
@@ -22696,7 +22696,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "tokio";
@@ -22879,7 +22879,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "tokio";
@@ -23221,7 +23221,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
             usesDefaultFeatures = false;
           }
           {
@@ -23384,7 +23384,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
             usesDefaultFeatures = false;
           }
           {
@@ -23485,7 +23485,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
             usesDefaultFeatures = false;
           }
         ];
@@ -41707,7 +41707,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "tokio";
@@ -42318,7 +42318,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
         ];
         features = {
@@ -43893,7 +43893,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "tokio";
@@ -44039,7 +44039,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "tokio";
@@ -46377,7 +46377,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "tower-service";
@@ -47042,9 +47042,9 @@ rec {
       };
       "ringbuf" = rec {
         crateName = "ringbuf";
-        version = "0.6.0";
+        version = "0.6.1";
         edition = "2024";
-        sha256 = "1qzawqbsjrxfc02mf4lcppvysgwa98wqjqsbx0lmzps586ggbm9k";
+        sha256 = "0d4037v0ax7hm4lay29m3105a2wy8a60b3dpf82b2a8frqs274sw";
         authors = [
           "Alexey Gerasev <alexey.gerasev@gmail.com>"
         ];
@@ -48703,7 +48703,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
         ];
         features = {
@@ -48827,7 +48827,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
         ];
         features = {
@@ -50029,7 +50029,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
             usesDefaultFeatures = false;
           }
           {
@@ -50060,9 +50060,9 @@ rec {
       };
       "siphasher" = rec {
         crateName = "siphasher";
-        version = "1.0.5";
+        version = "1.0.6";
         edition = "2018";
-        sha256 = "0kj5d26zx3f40r83h0p6zjsypiaqcmkcxnl3a1vy9dmjbnh6ifal";
+        sha256 = "1dfg1b1hrxzrqxsa6rs4r29wjpbqmshwickk5r7w7k0i2rqnzi6f";
         authors = [
           "Frank Denis <github@pureftpd.org>"
         ];
@@ -51965,18 +51965,18 @@ rec {
         ];
 
       };
-      "thiserror 2.0.21" = rec {
+      "thiserror 2.0.24" = rec {
         crateName = "thiserror";
-        version = "2.0.21";
+        version = "2.0.24";
         edition = "2021";
-        sha256 = "17hq1lh5dyr3bkc7zzjrbrp4qgkvhc48kgq1n5fdxkindaw2rr89";
+        sha256 = "1mnq2sqy2kn284drqy4ds25151cybsap6k1dih94aw435b5h04y2";
         authors = [
           "David Tolnay <dtolnay@gmail.com>"
         ];
         dependencies = [
           {
             name = "thiserror-impl";
-            packageId = "thiserror-impl 2.0.21";
+            packageId = "thiserror-impl 2.0.24";
           }
         ];
         features = {
@@ -52013,11 +52013,11 @@ rec {
         ];
 
       };
-      "thiserror-impl 2.0.21" = rec {
+      "thiserror-impl 2.0.24" = rec {
         crateName = "thiserror-impl";
-        version = "2.0.21";
+        version = "2.0.24";
         edition = "2021";
-        sha256 = "0945n8agp7kg6n6b35yyjb4g5xv2q22vrw15h6jj1nw76a99flgy";
+        sha256 = "18gjnfza1ghsbdhm820491fz159gacn970l65kd6hymlgbgfwkm3";
         procMacro = true;
         libName = "thiserror_impl";
         authors = [
@@ -54795,7 +54795,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
         ];
         devDependencies = [
@@ -58019,7 +58019,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "tokio";
@@ -58069,7 +58069,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "tokio";
@@ -58578,7 +58578,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
             usesDefaultFeatures = false;
           }
           {
@@ -59122,7 +59122,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
             usesDefaultFeatures = false;
           }
           {
@@ -67330,7 +67330,7 @@ rec {
           }
           {
             name = "thiserror";
-            packageId = "thiserror 2.0.21";
+            packageId = "thiserror 2.0.24";
           }
           {
             name = "time";
@@ -68309,9 +68309,9 @@ rec {
       };
       "zune-core" = rec {
         crateName = "zune-core";
-        version = "0.5.5";
+        version = "0.5.6";
         edition = "2021";
-        sha256 = "0ls4vbhrpxjpsz20d6wi0p1mc5g9004dpqxs773jns8wdzyya51m";
+        sha256 = "0njr1iw0lkzd1ds573km9h54wv4m83lawi4n55zn7pa8rcc9c33s";
         libName = "zune_core";
         features = {
           "log" = [ "dep:log" ];
@@ -68321,9 +68321,9 @@ rec {
       };
       "zune-jpeg" = rec {
         crateName = "zune-jpeg";
-        version = "0.5.17";
+        version = "0.5.19";
         edition = "2021";
-        sha256 = "0rci90a30s0j2rmdbpi35fka6h1aywgy8iss53dgch131bjcxcbf";
+        sha256 = "05fab6yy22f9nxx4yppdcxbi8i51yqnm7njk31cp70kpihw95473";
         libName = "zune_jpeg";
         authors = [
           "caleb <etemesicaleb@gmail.com>"
@@ -68339,6 +68339,7 @@ rec {
             "x86"
             "neon"
             "std"
+            "scaled"
           ];
           "log" = [ "zune-core/log" ];
           "std" = [ "zune-core/std" ];
@@ -68346,6 +68347,7 @@ rec {
         resolvedDefaultFeatures = [
           "default"
           "neon"
+          "scaled"
           "std"
           "x86"
         ];
