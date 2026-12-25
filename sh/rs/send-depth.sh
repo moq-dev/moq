@@ -32,10 +32,21 @@ if ! command -v nix >/dev/null 2>&1; then
     echo "rs: nix is missing; skipping send-depth, which needs the flake's pinned nightly" >&2
     exit 0
 fi
+target="${CARGO_TARGET_DIR:-$PWD/target}"
 # Root the toolchain so a store collection cannot delete it between runs.
 # mbx may have evicted the directory a `target` symlink points to, so create that.
-mkdir -p "$(readlink -m "${CARGO_TARGET_DIR:-$PWD/target}")"
-send_sysroot=$(nix build --out-link "${CARGO_TARGET_DIR:-$PWD/target}/nix-rust-nightly" --print-out-paths .#rust-nightly)
+mkdir -p "$(readlink -m "$target")"
+# Evaluating the flake takes seconds even when the toolchain is built, so reuse
+# the link while the two files that pin it are unchanged. The stamp also names
+# the store path, since sh/rs/fuzz.sh moves the same link without stamping it.
+link="$target/nix-rust-nightly"
+stamp="$target/nix-rust-nightly.stamp"
+pin=$(git hash-object flake.nix flake.lock)
+send_sysroot=$(readlink "$link" || true)
+if [[ ! -x "$link/bin/rustc" || "$(cat "$stamp" 2>/dev/null)" != "$pin"$'\n'"$send_sysroot" ]]; then
+    send_sysroot=$(nix build --out-link "$link" --print-out-paths .#rust-nightly)
+    printf '%s\n' "$pin" "$send_sysroot" >"$stamp"
+fi
 
 # Nix puts its pinned stable compiler first; cargo and rustc must both be nightly.
 export PATH="$send_sysroot/bin:$PATH"
@@ -51,32 +62,93 @@ export RUSTDOC="$send_sysroot/bin/rustdoc"
 export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-D recursion_depth_exceeding_limit"
 rustc --version
 cargo --version
-# Nightly shares no artifacts with stable target/; isolate its target dir so it
-# never thrashes stable build fingerprints.
-target_dir="${CARGO_TARGET_DIR:-$PWD/target}/send-depth"
-check() {
-    cargo check --locked --target-dir "$target_dir" "$@"
-}
+
+# One command per proof, since Cargo unifies features across the packages and
+# targets one command selects: moq-relay turns on moq-tokio's `_kixel`, and
+# `--tests` turns on `test-support`, hiding the code that ships without them.
+proofs=()
 for crate in "${crates[@]}"; do
     case "$crate" in
         moq-net)
-            check -p moq-net --features async --lib --test send
-            check -p moq-net --no-default-features --features async --lib --test send
+            proofs+=(
+                "moq-net -p moq-net --features async --lib --test send"
+                "moq-net-minimal -p moq-net --no-default-features --features async --lib --test send"
+            )
             ;;
         # It spawns the session future, which must prove Send at the same limit.
-        moq-tokio) check -p moq-tokio --lib ;;
+        moq-tokio) proofs+=("moq-tokio -p moq-tokio --lib") ;;
         # The relay spawns cluster dials and accepted sessions, which nest the deepest futures.
-        moq-relay) check -p moq-relay --lib ;;
+        moq-relay) proofs+=("moq-relay -p moq-relay --lib") ;;
         # HLS spawns include followers with async alone and path followers with the default server.
         moq-hls)
-            check -p moq-hls --lib --no-default-features --features async
-            check -p moq-hls --lib
+            proofs+=(
+                "moq-hls-minimal -p moq-hls --lib --no-default-features --features async"
+                "moq-hls -p moq-hls --lib"
+            )
             ;;
         # These spawn or export nested async work whose Send proofs must remain shallow.
-        moq-watch | moq-ffi | moq-audio) check -p "$crate" --lib --tests ;;
+        moq-watch | moq-ffi | moq-audio) proofs+=("$crate -p $crate --lib --tests") ;;
         *)
             echo "error: $crate has no Send proof" >&2
             exit 1
             ;;
     esac
 done
+
+# Cargo locks a target directory for a whole build, so each lane has its own. A
+# small host gets one lane, and so one copy of the dependencies, as a hosted
+# runner has little disk. Separate commands stay apart in a shared directory.
+# Nightly shares no artifacts with stable target/, so none thrash its fingerprints.
+target_dir="$target/send-depth"
+# The proofs together start about as many compilers as one Cargo would.
+cpus=$(nproc)
+lanes=$((cpus / 4))
+((lanes >= 1)) || lanes=1
+((lanes <= ${#proofs[@]})) || lanes=${#proofs[@]}
+jobs=$((cpus / lanes))
+
+logs=$(mktemp -d)
+declare -A running=() lane_of=()
+free=()
+for ((lane = lanes - 1; lane >= 0; lane--)); do free+=("$lane"); done
+cleanup() {
+    local pid
+    for pid in "${!running[@]}"; do kill -TERM -- "-$pid" 2>/dev/null || true; done
+    until wait; do :; done
+    rm -rf "$logs"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+# Each proof runs in its own process group, since the mbx shim exits on a TERM
+# without passing it to its cargo.
+set -m
+
+failed=()
+# Wait for one proof, then print its whole log so none interleave.
+reap() {
+    local pid key status=0
+    wait -n -p pid "${!running[@]}" || status=$?
+    key=${running[$pid]}
+    free+=("${lane_of[$pid]}")
+    unset "running[$pid]"
+    echo "==> send-depth $key"
+    cat "$logs/$key"
+    ((status == 0)) || failed+=("$key")
+}
+for proof in "${proofs[@]}"; do
+    ((${#free[@]})) || reap
+    lane=${free[-1]}
+    unset "free[-1]"
+    read -ra args <<<"$proof"
+    key=${args[0]}
+    cargo check --locked -j "$jobs" --target-dir "$target_dir/$lane" "${args[@]:1}" </dev/null >"$logs/$key" 2>&1 &
+    running[$!]=$key
+    lane_of[$!]=$lane
+done
+while ((${#running[@]})); do reap; done
+
+if ((${#failed[@]})); then
+    echo "error: send-depth failed: ${failed[*]}" >&2
+    exit 1
+fi

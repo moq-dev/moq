@@ -283,6 +283,95 @@ class SelectTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("usage: sh/rs/send-depth.sh", result.stderr)
 
+    def send_depth(self, tmp, *crates, fail="", cpus=64):
+        """Run sh/rs/send-depth.sh on stub tools: the result, and the `cargo check` and `nix` calls."""
+        tmp = Path(tmp)
+        calls = tmp / "calls"
+        calls.write_text("")
+        for path, body in (
+            # `nix build --out-link LINK --print-out-paths ATTR`
+            ("path/nix", f'echo nix >>"{calls}"; ln -sfn "{tmp}/sysroot" "$3"; echo "{tmp}/sysroot"'),
+            ("path/mbx", "exit 0"),
+            ("path/nproc", f"echo {cpus}"),
+            ("sysroot/bin/rustc", "exit 0"),
+            (
+                "sysroot/bin/cargo",
+                f'[[ $1 == check ]] || exit 0; echo "$*" >>"{calls}"; echo "log $*"; '
+                f'[[ -z "{fail}" || "$*" != *"{fail}"* ]]',
+            ),
+        ):
+            path = tmp / path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"#!/usr/bin/env bash\n{body}\n")
+            path.chmod(0o755)
+        result = subprocess.run(
+            ["bash", "sh/rs/send-depth.sh", *crates],
+            cwd=ROOT,
+            env={**os.environ, "PATH": f"{tmp}/path:{os.environ['PATH']}", "CARGO_TARGET_DIR": f"{tmp}/target"},
+            capture_output=True,
+            text=True,
+        )
+        lines = calls.read_text().splitlines()
+        return result, [line for line in lines if line != "nix"], lines.count("nix")
+
+    def test_send_depth_proves_each_feature_set_apart(self):
+        # Cargo locks a target directory, so each lane has its own, and a small host just one.
+        for cpus, lanes in ((64, 9), (16, 4), (4, 1), (1, 1)):
+            with self.subTest(cpus=cpus), tempfile.TemporaryDirectory() as tmp:
+                result, checks, _ = self.send_depth(tmp, cpus=cpus)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = [re.search(r"-j (\d+) --target-dir (\S+) (.*)$", check).groups() for check in checks]
+                self.assertEqual(
+                    sorted(proof for _, _, proof in calls),
+                    [
+                        "-p moq-audio --lib --tests",
+                        "-p moq-ffi --lib --tests",
+                        "-p moq-hls --lib",
+                        "-p moq-hls --lib --no-default-features --features async",
+                        "-p moq-net --features async --lib --test send",
+                        "-p moq-net --no-default-features --features async --lib --test send",
+                        "-p moq-relay --lib",
+                        "-p moq-tokio --lib",
+                        "-p moq-watch --lib --tests",
+                    ],
+                )
+                self.assertEqual({jobs for jobs, _, _ in calls}, {str(cpus // lanes)})
+                self.assertLessEqual(len({directory for _, directory, _ in calls}), lanes)
+                if lanes == len(calls):
+                    self.assertEqual(len({directory for _, directory, _ in calls}), lanes)
+
+    def test_send_depth_fails_when_one_proof_does(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, checks, _ = self.send_depth(tmp, "moq-net", "moq-tokio", fail="--no-default-features")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("send-depth failed: moq-net-minimal\n", result.stderr)
+        # The others still run, and every log prints.
+        self.assertEqual(len(checks), 3)
+        for check in checks:
+            self.assertIn(f"log {check}", result.stdout)
+
+    def test_send_depth_builds_its_nightly_only_when_the_pin_moves(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "target"
+
+            def builds():
+                result, _, count = self.send_depth(tmp, "moq-tokio")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return count
+
+            self.assertEqual(builds(), 1)
+            self.assertEqual(builds(), 0)
+            # Another flake.nix or flake.lock.
+            stamp = target / "nix-rust-nightly.stamp"
+            stamp.write_text("0" + stamp.read_text())
+            self.assertEqual(builds(), 1)
+            # sh/rs/fuzz.sh moved the link to another toolchain.
+            link = target / "nix-rust-nightly"
+            shutil.copytree(Path(tmp) / "sysroot", Path(tmp) / "other")
+            link.unlink()
+            link.symlink_to(Path(tmp) / "other")
+            self.assertEqual(builds(), 1)
+
     def test_gate_proves_kuic_frame_drop(self):
         # kuic and its dependencies can make its receive loop drop a decoded frame whole.
         for path in ("rs/kuic/src/frame.rs", "rs/kio/src/lib.rs", "Cargo.lock"):
