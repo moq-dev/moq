@@ -14,9 +14,9 @@ Steps:
 
 1. Confirm nothing in the workspace still imports `kio::log`.
 2. Delete `rs/kio/src/log.rs`, `rs/kio/src/log/` submodules/specs, and `kio::log`'s Verus proof wiring in `rs/kio/verify/` and `justfile` (preserving `moq-net` cache-pool Verus proofs).
-3. Remove `crossbeam-epoch` from `rs/kio/Cargo.toml` (and check whether `rs/kio` still needs the `unsafe` feature at all; drop it if unused), update `sh/rs/net-tree.sh` and `rs/justfile`'s `no-async` storage matrix to match the removed `crossbeam-epoch`/`unsafe` log contract, regenerate `rs/Cargo.nix`, and update `rs/kio/src/lib.rs`, `rs/kio/README.md`, and `rs/kio/benches/contended.rs`.
+3. Remove `crossbeam-epoch` from `rs/kio/Cargo.toml` (and check whether `rs/kio` still needs the `unsafe` feature at all; drop it if unused), update `sh/rs/net-tree.sh` and `rs/justfile`'s `no-async` storage matrix if still present (before [drop-no-async-feature](/quest/0.23/drop-no-async-feature.md) and [drop-unsafe-feature](/quest/0.23/drop-unsafe-feature.md) retire them), regenerate `rs/Cargo.nix`, and update `rs/kio/src/lib.rs`, `rs/kio/README.md`, and `rs/kio/benches/contended.rs`.
 4. Delete `/quest/parked/crossbeam-pin-fence.md` and remove its stale reference from `/quest/parked/miri-genmc.md`.
-5. Record the `kio 0.8` removal in the PR `Impact` section (leaving `rs/kio/MIGRATE.md` to the release cut) and verify `just rs no-async`, `just verify`, and `just ci`.
+5. Record the `kio 0.8` removal in the PR `Impact` section (leaving `rs/kio/MIGRATE.md` to the release cut) and verify `just rs verify`, `just ci`, and `just rs no-async` (if still present).
 
 Public API: breaking removal of `kio::log` in `kio 0.8`. Wire: none.
 
