@@ -675,16 +675,21 @@ impl Subscription {
 
 	/// Replace the ranges with one from [`Self::start`] up to the exclusive `end`, or onward
 	/// for `None`, returning `self` for chaining: the form a wire without ranges carries.
-	#[cfg(any(feature = "async", test))]
+	#[cfg(test)]
 	pub(crate) fn with_end(self, end: impl Into<Option<u64>>) -> Self {
 		let start = self.start();
 		self.with_span(start, end.into())
 	}
 
+	/// Replace the ranges with one from `start` (or no start) up to the exclusive `end`, or
+	/// onward for `None`, returning `self` for chaining: the form a wire without ranges carries.
+	/// Replacing both bounds takes this one call: a new start past the old end would leave a
+	/// range holding nothing, whose start the new end could not keep.
+	///
 	/// The one span keeps the policy the ranges ask as a whole, as a wire carrying one span
 	/// carries one policy.
 	#[cfg(any(feature = "async", test))]
-	fn with_span(self, start: Option<u64>, end: Option<u64>) -> Self {
+	pub(crate) fn with_span(self, start: Option<u64>, end: Option<u64>) -> Self {
 		let policy = self.policy();
 		self.with_ranges(Range::span(start, end).map(|range| range.with_policy(policy)))
 	}

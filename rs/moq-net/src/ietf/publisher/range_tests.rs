@@ -55,6 +55,43 @@ async fn a_future_start_is_not_clamped_to_the_live_edge() {
 	assert_eq!(group.start, 9);
 }
 
+/// An update's range replaces the held one whole, wherever the two lie: one starting past the
+/// held end keeps its start, rather than asking the route for everything from the oldest group.
+#[test]
+fn an_updated_range_replaces_a_disjoint_one() {
+	let absolute = |start: u64, end: Option<u64>| Filter::Absolute {
+		start: Location {
+			group: start,
+			object: 0,
+		},
+		end: end.map(|group| EndLocation { group, object: None }),
+	};
+	let held = [(4, Some(5)), (4, None)];
+	let updates = [
+		(0, Some(1)),
+		(3, Some(4)),
+		(5, Some(9)),
+		(6, Some(7)),
+		(8, Some(9)),
+		(8, None),
+	];
+	for (from, to) in held {
+		for (start, end) in updates {
+			let mut subscription = Subscription::default().with_span(Some(from), to.map(|to| to + 1));
+			let filter = absolute(start, end);
+			filter_range(filter, EDGE)
+				.unwrap()
+				.request(&mut subscription, filter, EDGE, true, None);
+			let expected = track::Range::from(track::Start::Time(start)).with_end(end);
+			assert_eq!(
+				subscription.ranges,
+				[expected],
+				"from {from}..={to:?} to {start}..={end:?}"
+			);
+		}
+	}
+}
+
 /// An absolute start and end retain their bounds on every draft.
 #[test]
 fn absolute_filters_keep_their_bounds() {

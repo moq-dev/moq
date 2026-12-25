@@ -9891,9 +9891,10 @@ impl ServeRange {
 	/// Bound `subscription` to the whole groups this range touches: a model subscription
 	/// starts and ends on a group boundary, and [`GroupSlice`] cuts the objects when serving.
 	fn apply(&self, subscription: &mut Subscription) {
-		*subscription = std::mem::take(subscription)
-			.with_start(self.start.map(|start| start.group))
-			.with_end(self.end.and_then(|end| end.group.checked_add(1)));
+		*subscription = std::mem::take(subscription).with_span(
+			self.start.map(|start| start.group),
+			self.end.and_then(|end| end.group.checked_add(1)),
+		);
 	}
 }
 

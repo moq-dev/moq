@@ -673,19 +673,9 @@ async fn draft22_cold_widening_finishes_the_largest_group() {
 			reader
 				.update(initial.clone().with_ranges([support::keys(future..)]))
 				.unwrap();
-			// What the publisher holds once every update so far landed, whichever order the
-			// run took: waiting for it orders the last step's widening before this step's
-			// groups too.
-			let narrowed = match start {
-				0 => support::keys(future..),
-				// The copy holds group 0, so its live SUBSCRIBE still covers the narrowing, and
-				// the publisher serves that as a live join, kept at the group it joined at.
-				1 => support::keys(0..),
-				// The last widening asked from group 1. This narrowing asks from group 3, past
-				// every group written, and a time start there resolves to the newest group,
-				// which covers that time until a later one starts: still from group 1.
-				_ => support::keys(start - 1..),
-			};
+			// Only the narrowing itself says it landed: what the last step left the publisher
+			// holding may still be there, or still be on its way.
+			let narrowed = support::keys(future..);
 			kio::clock::timeout(
 				TIMEOUT,
 				kio::wait(|waiter| {
@@ -1007,11 +997,57 @@ async fn a_bounded_span_over_cached_groups_arrives_whole() {
 	}
 }
 
+/// Moving a bounded range wholly past its old end asks the publisher for the new range alone,
+/// not for its history, which it may no longer hold and would then refuse with the rest.
+#[kio::test]
+async fn a_range_moved_past_its_end_leaves_history_alone() {
+	for version in LITE.iter().chain(TRANSPORT) {
+		for relay in [false, true] {
+			let mut fixture = range_fixture_history(version, relay, 2).await;
+			let bounded = |range| Subscription::default().with_ranges([keys(range)]).with_max(None);
+			let mut reader = subscribe(&fixture.remote, bounded(0..2)).await;
+			let mut got = vec![next(&mut reader).await, next(&mut reader).await];
+			got.sort_unstable();
+			assert_eq!(got, [Some(0), Some(1)], "{version} relay={relay}");
+
+			reader.update(bounded(4..6)).unwrap();
+			kio::clock::timeout(
+				TIMEOUT,
+				kio::wait(|waiter| {
+					assert!(reader.poll_recv_group(waiter).is_pending());
+					loop {
+						let demand = fixture.track.subscription().map_or(Vec::new(), |demand| demand.ranges);
+						assert!(
+							demand.iter().all(|range| range.start != Start::Oldest),
+							"{version} relay={relay}: {demand:?}"
+						);
+						if demand.iter().any(|range| range.end == Some(5)) {
+							return std::task::Poll::Ready(());
+						}
+						if fixture.track.poll_subscription_changed(waiter).is_pending() {
+							return std::task::Poll::Pending;
+						}
+					}
+				}),
+			)
+			.await
+			.unwrap_or_else(|_| panic!("{version} relay={relay}: the move never reached the publisher"));
+			for key in 2..=6 {
+				write_group(&fixture.track, key);
+			}
+			let mut got = vec![next(&mut reader).await, next(&mut reader).await];
+			got.sort_unstable();
+			assert_eq!(got, [Some(4), Some(5)], "{version} relay={relay}");
+		}
+	}
+}
+
 over_a_link!(
 	a_bounded_span_over_cached_groups_arrives_whole,
 	a_covered_bounded_subscription_stays_open,
 	a_live_subscriber_merged_with_one_ahead_still_gets_the_newest_group,
 	a_live_viewer_asks_lite07_upstream_for_the_live_edge,
+	a_range_moved_past_its_end_leaves_history_alone,
 	a_relay_with_holes_answers_a_wide_past_range_plus_live,
 	sparse_ranges_reach_the_publisher_on_lite07,
 );
