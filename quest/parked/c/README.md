@@ -1,4 +1,4 @@
-# Generated C bindings
+# [S] Generated C bindings
 
 ## Goal
 

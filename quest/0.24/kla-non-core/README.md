@@ -1,4 +1,4 @@
-# Prove non-core media, JSON, and gateway invariants with klaw
+# [S] Prove non-core media, JSON, and gateway invariants with klaw
 
 ## Goal
 

@@ -1,4 +1,4 @@
-# Prove core implicit invariants and retire Rust TLA+ models
+# [M] Prove core implicit invariants and retire Rust TLA+ models
 
 ## Goal
 

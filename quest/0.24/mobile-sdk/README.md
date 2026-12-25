@@ -1,4 +1,4 @@
-# Headless mobile and native player and publisher SDK
+# [L] Headless mobile and native player and publisher SDK
 
 ## Goal
 
