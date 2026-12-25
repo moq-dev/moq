@@ -20,7 +20,7 @@ wait url="http://localhost:4443/certificate.sha256":
 boy-default:
     uv run --no-project python ../../sh/js/install.py update
 
-    bun run concurrently --kill-others --prefix-colors auto \
+    bun ../../sh/demo/parallel.ts relay,b2s,dangan,web \
         "just relay" \
         "just wait && just boy-b2s" \
         "just wait && just boy-dangan" \
@@ -108,7 +108,7 @@ carla_dev := "uv run --project ../../.. --isolated --only-group dev"
 [working-directory("carla")]
 carla-default:
     uv run --no-project python ../../sh/js/install.py update
-    bun run concurrently --kill-others --names relay,trucks,web --prefix-colors auto \
+    bun ../../sh/demo/parallel.ts relay,trucks,web \
         "just relay" \
         "just wait && just carla-wait-port 127.0.0.1 2000 && just carla-worker" \
         "just wait && just carla-web"
@@ -485,7 +485,7 @@ relay-default:
 relay-cluster:
     uv run --no-project python ../../sh/js/install.py update
 
-    bun run concurrently --kill-others --names root,leaf0,leaf1,bbb,tos,web --prefix-colors auto \
+    bun ../../sh/demo/parallel.ts root,leaf0,leaf1,bbb,tos,web \
         "just relay-root" \
         "just wait http://localhost:4443/certificate.sha256 && just relay-leaf0" \
         "just wait http://localhost:4443/certificate.sha256 && just relay-leaf1" \

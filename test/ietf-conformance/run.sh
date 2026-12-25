@@ -117,7 +117,7 @@ run_js_ranges() {
     for runtime in node bun; do
         status=0
         local command=(bun)
-        [[ "$runtime" != node ]] || command=(node --import tsx)
+        [[ "$runtime" != node ]] || command=(node)
         harness_spawn "fetch-$runtime" "$HARNESS_RUN/fetch-$runtime.log" \
             timeout -k 3 30 "${command[@]}" "$WORKSPACE/test/interop/clients/js-native/ranges.ts" \
             "https://127.0.0.1:$publisher_port/test" "$HARNESS_RUN/cert.pem"

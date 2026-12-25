@@ -2,7 +2,7 @@ set fallback
 
 # Start the producer and browser viewer.
 default: dependencies
-    bun run concurrently --kill-others --names producer,web \
+    bun ../../sh/demo/parallel.ts producer,web \
         "just producer" \
         "../../sh/demo/wait.sh http://127.0.0.1:4444/certificate.sha256 && just web"
 

@@ -41,10 +41,8 @@
 		"doc/.vitepress/api/package.json"
 	],
 	"ignoreDependencies": [
-		// Used by path, never imported: justfiles run concurrently,
-		// test/worklet/matrix.ts resolves webpack with Bun.resolveSync, and doc runs
-		// moq-doc-api's generator.
-		"concurrently",
+		// Used by path, never imported: test/worklet/matrix.ts resolves webpack with
+		// Bun.resolveSync, and doc runs moq-doc-api's generator.
 		"webpack",
 		"webpack-cli",
 		"moq-doc-api",

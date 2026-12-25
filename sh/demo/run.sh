@@ -18,7 +18,7 @@ base="http://localhost:$port"
 # Scope the bind env vars to the relay only. The unified `moq` binary also
 # reads MOQ_LISTEN, so exporting it globally would make the `pub` client
 # try to start a server (and fail without a TLS cert).
-bun run concurrently --kill-others --names rly,bbb,web --prefix-colors auto \
+bun "$(dirname "$0")/parallel.ts" rly,bbb,web \
     "MOQ_LISTEN='[::]:$port' MOQ_WEB_HTTP_LISTEN='[::]:$port' just relay" \
     "just wait $base/certificate.sha256 && just pub bbb $base" \
     "just wait $base/certificate.sha256 && just web serve $base"

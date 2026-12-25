@@ -1,4 +1,4 @@
-import open from "open";
+import { spawn } from "node:child_process";
 import type { Plugin } from "vite";
 
 /**
@@ -23,11 +23,19 @@ export function openTabs(paths: string[]): Plugin {
 				const base = `${protocol}://localhost:${port}`;
 
 				for (const path of paths) {
-					open(`${base}/${path}`).catch(() => {
-						// Opening a browser is best-effort (e.g. headless CI); ignore failures.
-					});
+					open(`${base}/${path}`);
 				}
 			});
 		},
 	};
+}
+
+// Best-effort: a headless host has no opener to run.
+function open(url: string) {
+	const [command, ...args] = { darwin: ["open"], win32: ["cmd", "/c", "start", '""'] }[
+		process.platform as string
+	] ?? ["xdg-open"];
+	spawn(command, [...args, url], { stdio: "ignore", detached: true, windowsVerbatimArguments: true })
+		.on("error", () => {})
+		.unref();
 }

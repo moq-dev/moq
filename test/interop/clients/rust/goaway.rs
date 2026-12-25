@@ -49,11 +49,7 @@ async fn main() -> anyhow::Result<()> {
 		env!("CARGO_MANIFEST_DIR"),
 		"/../../test/interop/clients/js-native/goaway.ts"
 	);
-	let mut command = tokio::process::Command::new(&args[2]);
-	if args[2] == "node" {
-		command.args(["--import", "tsx"]);
-	}
-	let mut child = command
+	let mut child = tokio::process::Command::new(&args[2])
 		.args([script, &first_url, &second_url, &args[1]])
 		.stdout(Stdio::piped())
 		.kill_on_drop(true)

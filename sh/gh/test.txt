@@ -30,6 +30,7 @@ python3 sh/quest-tasks.test.py
 python3 sh/gh/test-inventory.test.py
 python3 sh/gh/tooling-tests.test.py
 bun test ./sh/gh/remeasure.test.ts
+bun test ./sh/demo/parallel.test.ts
 bun test ./sh/gh/setup.test.ts
 bun test ./sh/gh/cache.test.ts
 bun sh/gh/queue.test.ts

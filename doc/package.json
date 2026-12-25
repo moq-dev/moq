@@ -17,7 +17,6 @@
 		"moq-doc-api": "workspace:*",
 		"typescript": "7.1.2",
 		"vitepress": "^1.6.4",
-		"vitepress-plugin-llms": "^1.15.0",
 		"vue": "^3.5.48",
 		"wrangler": "^4.177.0",
 		"yaml": "^2.9.1"

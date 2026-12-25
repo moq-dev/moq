@@ -889,8 +889,8 @@ run_subscriber() {
                 --url "$URL" --broadcast "$broadcast" --timeout "$TIMEOUT")
             ;;
         js-node)
-            # Same, under node (tsx runs the TS directly).
-            (cd "$CLIENTS/js-native" && run_client node --import tsx subscribe.ts subscribe \
+            # Same, under node (which strips the types itself).
+            (cd "$CLIENTS/js-native" && run_client node subscribe.ts subscribe \
                 --url "$URL" --broadcast "$broadcast" --timeout "$TIMEOUT")
             ;;
         *)

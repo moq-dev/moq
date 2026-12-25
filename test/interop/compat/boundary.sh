@@ -53,7 +53,7 @@ esac
 
 case "$reader" in
     rust) subscriber=("$SUB_BIN") ;;
-    js-native-node) subscriber=(node --import tsx "$WORKSPACE/test/interop/clients/js-native/boundary.ts") ;;
+    js-native-node) subscriber=(node "$WORKSPACE/test/interop/clients/js-native/boundary.ts") ;;
     *)
         echo "unknown reader: $reader" >&2
         exit 2

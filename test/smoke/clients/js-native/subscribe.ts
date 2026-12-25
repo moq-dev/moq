@@ -6,7 +6,7 @@
 // Connect, read the .hang catalog to find the video track, subscribe it, and
 // exit 0 as soon as any non-empty frame arrives (1 on timeout).
 //
-//   node --import tsx subscribe.ts subscribe --url http://127.0.0.1:4443 --broadcast b.hang --timeout 20
+//   node subscribe.ts subscribe --url http://127.0.0.1:4443 --broadcast b.hang --timeout 20
 //
 // Subscribe-only: publishing media needs a WebCodecs encoder, which a native JS
 // runtime doesn't have. Reading raw container frames needs no codec.

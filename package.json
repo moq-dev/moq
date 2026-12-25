@@ -12,7 +12,6 @@
 		"@moq/net": "workspace:*",
 		"@moq/qmux": "workspace:*",
 		"@moq/web-transport": "^0.2.0",
-		"concurrently": "^10.1.0",
 		"esbuild": "^0.28.1",
 		"fallow": "4.0.0",
 		"fallow-type-aware": "4.0.0"
@@ -21,9 +20,7 @@
 	"overrides": {
 		"minimatch": "^11.0.8",
 		"postcss-selector-parser@6": "^7.1.7",
-		"undici@7": "^7.30.1",
-		"vite@5": "^6.4.5",
-		"ws@8": "^8.23.0"
+		"vite@5": "^6.4.5"
 	},
 	"private": true,
 	"scripts": {

@@ -1,22 +1,12 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import {
-	copyFileSync,
-	cpSync,
-	existsSync,
-	mkdirSync,
-	mkdtempSync,
-	readdirSync,
-	readFileSync,
-	renameSync,
-	rmSync,
-} from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { type DefaultTheme, defineConfig } from "vitepress";
-import llmstxt from "vitepress-plugin-llms";
+import { type DefaultTheme, defineConfig, type HeadConfig } from "vitepress";
 import { syncDrafts } from "./drafts";
 import { brokenFragments } from "./fragments";
+import { markdownPath, writeLlms } from "./llms";
 import { deadSidebarLinks } from "./sidebar";
 import { publishSkill } from "./skill";
 
@@ -450,8 +440,6 @@ export default defineConfig({
 		lineNumbers: true,
 	},
 
-	// Serves /llms.txt (an index), /llms-full.txt (every page inline), and a
-	// .md twin of every page so agents can read the docs without the HTML.
 	vite: {
 		plugins: [
 			{
@@ -470,28 +458,31 @@ export default defineConfig({
 					}
 				},
 			},
-			llmstxt({
-				domain: "https://doc.moq.dev",
-				// Static files are already served verbatim.
-				ignoreFiles: ["public/**"],
-				// llms.txt still indexes the API reference and each page has its .md twin,
-				// but inlining its 1.2 MB of signatures would more than double llms-full.txt.
-				ignoreFilesPerOutput: { llmsFullTxt: ["lib/js/api/**"] },
-			}),
 		],
 	},
 
 	// Keep instructions, contributor specs, and verbatim public assets out of the page tree.
 	srcExclude: ["AGENTS.md", "public/**", "concept/audio-jitter/SPEC.md"],
 
+	// Points agents at each page's Markdown twin and the index of them, which buildEnd writes.
+	transformHead: ({ page }) => [
+		...(page === "404.md"
+			? []
+			: [
+					[
+						"link",
+						{ rel: "alternate", type: "text/markdown", href: `/${markdownPath(page)}` },
+					] satisfies HeadConfig,
+				]),
+		["link", { rel: "describedby", href: "/llms.txt" }],
+	],
+
 	// A build writes into its own output so a running dev server keeps its reference.
 	async buildEnd(site) {
-		const { outDir, mpa } = site;
+		const { outDir } = site;
 		const dead = deadSidebarLinks(site);
 		if (dead.length) throw new Error(`sidebar links name no page: ${dead.join(", ")}`);
-		// The home page is a Vue layout. Its Markdown equivalent is the docs index, which the client
-		// build writes; a local check renders only on the server (`--mpa`), skipping it.
-		if (!mpa) copyFileSync(join(outDir, "llms.txt"), join(outDir, "index.md"));
+		writeLlms(site);
 		publishSkill(outDir);
 		installPythonReference(await (python ?? pythonReference()), join(outDir, "lib/py/api"));
 		// VitePress checks that a linked page exists, not the section within it.

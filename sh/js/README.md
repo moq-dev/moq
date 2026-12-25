@@ -63,8 +63,8 @@ and `node_modules/.cache/moq-sphinx`. The changed packages convert on one shared
 TypeDoc's TypeScript 6 compiler diagnostics; each selected package's `check` script type-checks the
 same sources with `bun check` (TypeScript 7), and the merge gate still runs TypeDoc's diagnostics.
 A local check renders the site on the server alone (`vitepress build --mpa`): every page, with its
-dead-link, sidebar-link and TypeDoc warning checks, but without the client bundle, search index and
-`llms.txt`, into `node_modules/.cache/moq-doc-check` rather than the previewable `doc/.vitepress/dist`.
+dead-link, sidebar-link and TypeDoc warning checks, but without the client bundle and
+search index, into `node_modules/.cache/moq-doc-check` rather than the previewable `doc/.vitepress/dist`.
 The merge gate builds the whole site after the packages. Run `python3 bench/js-loop.py` to time
 implementation, internal declaration and public TSDoc edits, and a clean build.
 

@@ -1337,7 +1337,7 @@ run_native() {
 observe_group() {
     local broadcast="$1"
     shift
-    (cd "$INTEROP_COMPAT_CLIENT" && node --import tsx client.ts subscribe --url "$URL" --broadcast "$broadcast" \
+    (cd "$INTEROP_COMPAT_CLIENT" && node client.ts subscribe --url "$URL" --broadcast "$broadcast" \
         --timeout "$TIMEOUT" --track-file "$HARNESS_RUN/$broadcast.track" "$@")
 }
 
@@ -1600,8 +1600,8 @@ PYCODE
                 --url "$url" --broadcast "$broadcast" --timeout "$TIMEOUT" ${FLAGS[@]+"${FLAGS[@]}"} ${audio[@]+"${audio[@]}"}
             ;;
         js-native-node)
-            # Same, under node (tsx runs the TS directly).
-            run_native node --import tsx "$NATIVE_SCRIPT" subscribe \
+            # Same, under node (which strips the types itself).
+            run_native node "$NATIVE_SCRIPT" subscribe \
                 --url "$url" --broadcast "$broadcast" --timeout "$TIMEOUT" ${FLAGS[@]+"${FLAGS[@]}"} ${audio[@]+"${audio[@]}"}
             ;;
         *)
@@ -1776,7 +1776,7 @@ run_finish_client() {
             ;;
         c) timeout -k 3 "$limit" "$C_INTEROP" "${args[@]}" ;;
         js) (cd "$CLIENTS/js" && timeout -k 3 "$limit" bun driver.ts "${args[@]}") ;;
-        js-native-node) (cd "$CLIENTS/js-native" && timeout -k 3 "$limit" node --import tsx subscribe.ts "${args[@]}") ;;
+        js-native-node) (cd "$CLIENTS/js-native" && timeout -k 3 "$limit" node subscribe.ts "${args[@]}") ;;
         js-native-bun) (cd "$CLIENTS/js-native" && timeout -k 3 "$limit" bun subscribe.ts "${args[@]}") ;;
         *)
             echo "finish assertions unavailable for $lang" >&2
@@ -2030,7 +2030,7 @@ run_tail_client() {
     fi
     case "$lang" in
         rust) timeout -k 3 "$limit" "$EXAMPLES/interop-tail" "$role" "$url" "$broadcast" ${extra[@]+"${extra[@]}"} ;;
-        js-native-node) (cd "$CLIENTS/js-native" && timeout -k 3 "$limit" node --import tsx tail.ts "$role" "$url" "$broadcast" ${extra[@]+"${extra[@]}"}) ;;
+        js-native-node) (cd "$CLIENTS/js-native" && timeout -k 3 "$limit" node tail.ts "$role" "$url" "$broadcast" ${extra[@]+"${extra[@]}"}) ;;
         js-native-bun) (cd "$CLIENTS/js-native" && timeout -k 3 "$limit" bun tail.ts "$role" "$url" "$broadcast" ${extra[@]+"${extra[@]}"}) ;;
         *)
             echo "unknown tail client: $lang" >&2
@@ -2509,7 +2509,7 @@ run_claims_case() {
     local runtime="$1" transport="$2" name="claims-$1-$2" started=$SECONDS
     local prefix="claims-$1-$2-$$-$RANDOM" command=(bun)
     local cell=(case="claims $transport" publisher="$runtime" subscriber="$runtime" version=moq-lite-07 log="$LOGS/$name.log")
-    [[ "$runtime" != js-native-node ]] || command=(node --import tsx)
+    [[ "$runtime" != js-native-node ]] || command=(node)
     if is_broken "$runtime"; then
         record fail "${cell[@]}" detail="client unavailable"
         overall=1
@@ -2573,7 +2573,7 @@ run_replacement_case() {
         return
     fi
     local command=(bun)
-    [[ "$runtime" != js-native-node ]] || command=(node --import tsx)
+    [[ "$runtime" != js-native-node ]] || command=(node)
     harness_spawn "$name" "$LOGS/$name.log" timeout -k 3 "$TIMEOUT" \
         "${command[@]}" "$CLIENTS/js-native/replace.ts" \
         "$(token_url --publish "$prefix")" "$(token_url --subscribe "$prefix")" "$prefix" "$transport"
@@ -2608,7 +2608,7 @@ run_catalog_reader() {
     local runtime="$1"
     shift
     case "$runtime" in
-        js-native-node) (cd "$CLIENTS/js-native" && timeout -k 3 "$TIMEOUT" node --import tsx catalog.ts "$@") ;;
+        js-native-node) (cd "$CLIENTS/js-native" && timeout -k 3 "$TIMEOUT" node catalog.ts "$@") ;;
         js-native-bun) (cd "$CLIENTS/js-native" && timeout -k 3 "$TIMEOUT" bun catalog.ts "$@") ;;
     esac
 }
@@ -2677,7 +2677,7 @@ run_hls_publisher() {
     shift 2
     case "$runtime" in
         rust) timeout -k 3 $((TIMEOUT * 2)) "$EXAMPLES/interop-hls" publish "$@" <"$fifo" 9>&- ;;
-        js-native-node) (cd "$CLIENTS/js-native" && timeout -k 3 $((TIMEOUT * 2)) node --import tsx hls.ts "$@" <"$fifo" 9>&-) ;;
+        js-native-node) (cd "$CLIENTS/js-native" && timeout -k 3 $((TIMEOUT * 2)) node hls.ts "$@" <"$fifo" 9>&-) ;;
         js-native-bun) (cd "$CLIENTS/js-native" && timeout -k 3 $((TIMEOUT * 2)) bun hls.ts "$@" <"$fifo" 9>&-) ;;
     esac
 }
@@ -2736,7 +2736,7 @@ run_lite07_client() {
     shift
     case "$lang" in
         rust) timeout -k 3 $((TIMEOUT * 2)) "$EXAMPLES/interop-lite07" "$@" ;;
-        js-native-node) (cd "$CLIENTS/js-native" && timeout -k 3 $((TIMEOUT * 2)) node --import tsx lite07.ts "$@") ;;
+        js-native-node) (cd "$CLIENTS/js-native" && timeout -k 3 $((TIMEOUT * 2)) node lite07.ts "$@") ;;
         js-native-bun) (cd "$CLIENTS/js-native" && timeout -k 3 $((TIMEOUT * 2)) bun lite07.ts "$@") ;;
         *)
             echo "unknown lite07 client: $lang" >&2

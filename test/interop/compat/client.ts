@@ -6,7 +6,7 @@ import * as Container from "@moq/hang/container";
 import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
 import { install } from "@moq/web-transport";
-import { connect } from "./transport";
+import { connect } from "./transport.ts";
 
 // This one client runs against both the checkout's and the released packages, so it sticks to
 // API both have: the group and frame primitives, the snapshot decoder, and the libav WebCodecs

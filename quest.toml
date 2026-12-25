@@ -514,6 +514,12 @@ tags = ["tooling"]
 paths = ["sh/gh/remeasure.test.ts", "sh/gh/remeasure.ts", ".github/workflows/release-remeasure.yml"]
 run = "bun test ./sh/gh/remeasure.test.ts"
 
+[tests.tooling-demo-parallel]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/demo/parallel.test.ts", "sh/demo/parallel.ts"]
+run = "bun test ./sh/demo/parallel.test.ts"
+
 [tests.tooling-setup]
 tier = "pr"
 tags = ["tooling"]

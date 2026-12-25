@@ -34,11 +34,7 @@ async fn main() -> anyhow::Result<()> {
 	config.websocket = Some(socket);
 	config.publisher = Some(origin.consume());
 	let mut listener = config.init_streams()?.listen().await?;
-	let mut command = tokio::process::Command::new(&args[3]);
-	if args[3] == "node" {
-		command.args(["--import", "tsx"]);
-	}
-	let mut child = command
+	let mut child = tokio::process::Command::new(&args[3])
 		.args([
 			concat!(
 				env!("CARGO_MANIFEST_DIR"),

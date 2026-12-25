@@ -169,7 +169,7 @@ player survive the publication lifecycle. See [Media QA](#media-qa).
 | Swift | `swift/Sources/Moq` (+ `rs/moq-ffi`) | `swiftc` + host shared library | publish (video + audio) + subscribe |
 | C++ | `cpp/moq` (+ `rs/moq-ffi`, `find_package(moq-cpp)`) | `cmake` build + install of `cpp/moq` (uniffi-bindgen-cpp), then `cmake` for the client | publish (video + audio) + subscribe |
 | Browser | `js/watch` + `js/publish` | `vite build` + headless Chromium (Playwright) | publish (video + audio) + rendered playback |
-| Native JS | `js/net` + `js/hang` + the npm `@moq/web-transport` polyfill | `node` (tsx) and `bun` | subscribe |
+| Native JS | `js/net` + `js/hang` + the npm `@moq/web-transport` polyfill | `node` and `bun` | subscribe |
 | C | `rs/libmoq` | `cargo build` + `cc` | subscribe |
 | GStreamer | `rs/moq-gst` (`moqsrc`) | `cargo build` + `gst-launch-1.0` | subscribe |
 

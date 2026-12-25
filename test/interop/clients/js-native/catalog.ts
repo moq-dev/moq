@@ -3,7 +3,7 @@
  * does, and report whether the track arrived compressed. Only moq-lite-07 carries the flag; every
  * other version receives the relay's inflated copy.
  *
- *     node --import tsx catalog.ts URL BROADCAST VERSION
+ *     node catalog.ts URL BROADCAST VERSION
  *
  * @module
  */

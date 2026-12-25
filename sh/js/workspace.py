@@ -51,8 +51,7 @@ LOCAL_SITE_OUTPUT = Path("node_modules/.cache/moq-doc-check")
 
 def local_site(root):
     """How a local check in ROOT builds the site: on the server alone, rendering every page with its link,
-    sidebar and TypeDoc checks, without the client bundle, search index and llms.txt that no local check
-    reads."""
+    sidebar and TypeDoc checks, without the client bundle and search index that no local check reads."""
     return ("--mpa", "--outDir", str(root / LOCAL_SITE_OUTPUT))
 
 

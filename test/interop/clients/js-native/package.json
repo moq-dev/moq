@@ -14,7 +14,6 @@
 		"@moq/web-transport": "^0.2.0"
 	},
 	"devDependencies": {
-		"tsx": "^4.23.16",
 		"typescript": "7.1.2"
 	}
 }
