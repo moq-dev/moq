@@ -2655,8 +2655,14 @@ impl Config {
     ///
     /// Without receive timestamps, BBR3 holds its bandwidth estimate for up to two probe cycles
     /// after a lossless capacity drop, so the bottleneck queue grows for seconds. KBR detects the
-    /// drop from round-level RTT and delivery rate and drains the queue within about 2 s, standing
-    /// down under competing loss-based traffic or a propagation-RTT route change.
+    /// drop from round-level RTT and delivery rate and drains the queue, standing down under
+    /// competing loss-based traffic or a propagation-RTT route change.
+    ///
+    /// How soon depends on the size of the drop and where in the probe cycle it lands. In
+    /// simulated bulk flows at 40 ms RTT, the estimate follows a drop to half the rate in
+    /// about 1 s at worst. A drop to a quarter typically takes under 1 s but up to 6.5 s, and one
+    /// to a tenth typically about 3 s but up to about 11 s, while the queue grows:
+    /// <https://github.com/moq-dev/moq/issues/13929>.
     pub fn kbr() -> Self {
         Self {
             rtt_step_down: true,

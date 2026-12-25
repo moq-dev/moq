@@ -118,7 +118,9 @@ pub(crate) struct Forward {
 #[non_exhaustive]
 pub enum CongestionControl {
 	/// KBR, the default: [`Self::Bbr`] that also steps down when a lossless capacity drop builds
-	/// a queue, read from the round trip time, so the queue drains in about 2 s.
+	/// a queue, read from the round trip time. It typically reacts within 1 s when a bulk flow's
+	/// capacity falls to a quarter, but can take about 11 s when it falls to a tenth
+	/// (<https://github.com/moq-dev/moq/issues/13929>).
 	#[default]
 	Kbr,
 	/// BBR v3: tracks the measured delivery rate and RTT instead of waiting for loss, which
