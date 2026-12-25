@@ -29,6 +29,9 @@ pub struct UdpSocketState {
 	gro_segments: usize,
 	may_fragment: bool,
 
+	/// Whether the socket is IPv6, and so names IPv4 peers by their IPv4-mapped addresses.
+	is_ipv6: bool,
+
 	/// True once a send that `sendmsg` refused went through without its `IP_TOS` cmsg.
 	///
 	/// If enabled, we assume that old kernel is used and switch to fallback mode.
@@ -151,6 +154,7 @@ impl UdpSocketState {
 			max_gso_segments: AtomicUsize::new(gso::max_gso_segments(&*io)),
 			gro_segments,
 			may_fragment,
+			is_ipv6: !is_ipv4,
 			sendmsg_einval: AtomicBool::new(false),
 			#[cfg(apple)]
 			send_buffer_size: io.send_buffer_size().unwrap_or(usize::MAX),
@@ -178,7 +182,9 @@ impl UdpSocketState {
 		bufs: &mut [IoSliceMut<'_>],
 		meta: &mut [RecvMeta],
 	) -> io::Result<usize> {
-		recv_via_recvmmsg(socket.0, bufs, meta)
+		let received = recv_via_recvmmsg(socket.0, bufs, meta)?;
+		self.map_senders(&mut meta[..received]);
+		Ok(received)
 	}
 
 	/// Receives datagrams into `bufs`, filling one [`RecvMeta`] per message, and returns how many messages arrived.
@@ -197,7 +203,24 @@ impl UdpSocketState {
 		bufs: &mut [IoSliceMut<'_>],
 		meta: &mut [RecvMeta],
 	) -> io::Result<usize> {
-		recv_single(socket.0, bufs, meta)
+		let received = recv_single(socket.0, bufs, meta)?;
+		self.map_senders(&mut meta[..received]);
+		Ok(received)
+	}
+
+	/// Rewrites IPv4 senders as IPv4-mapped on an IPv6 socket, the form it sends to them in.
+	///
+	/// BSD-derived kernels, macOS included, report a plain `AF_INET` sender once a dual-stack socket
+	/// is bound to an IPv4-mapped address, though an unspecified bind reports a mapped one.
+	fn map_senders(&self, meta: &mut [RecvMeta]) {
+		if !self.is_ipv6 {
+			return;
+		}
+		for meta in meta {
+			if let SocketAddr::V4(addr) = meta.addr {
+				meta.addr = SocketAddr::from((addr.ip().to_ipv6_mapped(), addr.port()));
+			}
+		}
 	}
 
 	/// Maximum number of segments to transmit if Generic Send Offload (GSO) is enabled

@@ -147,6 +147,58 @@ fn ecn_crosses_every_address_family() {
 	}
 }
 
+/// A dual-stack socket reports an IPv4 sender as IPv4-mapped wherever it is bound, and the metadata
+/// it reports is enough to answer from the address the datagram reached.
+#[test]
+#[cfg(not(any(target_os = "openbsd", target_os = "netbsd", solarish)))]
+fn a_dual_stack_socket_reports_ipv4_senders_as_mapped() {
+	let mapped = Ipv4Addr::LOCALHOST.to_ipv6_mapped();
+	for bind in [Ipv6Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED.to_ipv6_mapped(), mapped] {
+		let (domain, protocol) = (socket2::Domain::IPV6, socket2::Protocol::UDP);
+		let dual = Socket::new(domain, socket2::Type::DGRAM, Some(protocol)).unwrap();
+		dual.set_only_v6(false).unwrap();
+		// Before the bind, which is what narrows some systems' sockets to IPv4.
+		let state = UdpSocketState::new((&dual).into()).unwrap();
+		dual.bind(&SocketAddr::from((bind, 0)).into()).unwrap();
+		dual.set_nonblocking(false).unwrap();
+		dual.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+		let port = dual.local_addr().unwrap().as_socket().unwrap().port();
+
+		let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+		peer.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+		let ping = Transmit {
+			ecn: Some(EcnCodepoint::Ect0),
+			..plain((Ipv4Addr::LOCALHOST, port).into(), b"ping")
+		};
+		let peer_state = UdpSocketState::new((&peer).into()).unwrap();
+		peer.set_nonblocking(false).unwrap();
+		peer_state.try_send((&peer).into(), &ping).unwrap();
+
+		let mut buf = [0; 32];
+		let mut meta = RecvMeta::default();
+		let received = state.recv(
+			(&dual).into(),
+			&mut [IoSliceMut::new(&mut buf)],
+			slice::from_mut(&mut meta),
+		);
+		assert_eq!(received.unwrap(), 1, "{bind}");
+		assert_eq!(&buf[..meta.len], b"ping", "{bind}");
+		assert_eq!(meta.ecn, ping.ecn, "{bind}");
+		let expected = SocketAddr::from((mapped, peer.local_addr().unwrap().port()));
+		assert_eq!(meta.addr, expected, "{bind}");
+		assert!(meta.dst_ip.is_none_or(|ip| ip == mapped), "{bind}: {:?}", meta.dst_ip);
+
+		let reply = Transmit {
+			src_ip: meta.dst_ip,
+			..plain(meta.addr, b"pong")
+		};
+		state.try_send((&dual).into(), &reply).unwrap();
+		let (len, from) = peer.recv_from(&mut buf).unwrap();
+		assert_eq!(&buf[..len], b"pong", "{bind}");
+		assert_eq!(from, SocketAddr::from((Ipv4Addr::LOCALHOST, port)), "{bind}");
+	}
+}
+
 const SEGMENT_SIZE: usize = 128;
 
 #[test]

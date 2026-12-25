@@ -83,6 +83,8 @@ pub const BATCH_SIZE: usize = imp::BATCH_SIZE;
 #[non_exhaustive]
 pub struct RecvMeta {
 	/// The source address of the datagram(s) contained in the buffer
+	///
+	/// On Unix, an IPv6 socket reports an IPv4 sender as IPv4-mapped.
 	pub addr: SocketAddr,
 	/// The number of bytes the associated buffer has
 	pub len: usize,
