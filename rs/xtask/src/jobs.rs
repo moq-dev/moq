@@ -25,12 +25,14 @@ impl Pool {
 				let list = fs::read_to_string(if test { "sh/gh/test.txt" } else { "sh/gh/check.txt" })?;
 				let mut lines: Vec<_> = list.lines().collect();
 				if let Self::Test { changed } = self {
-					limit = env::var("CHECK_TOOLING_JOBS")
-						.ok()
-						.filter(|s| !s.is_empty())
-						.unwrap_or_else(|| "8".into())
-						.parse()
-						.context("CHECK_TOOLING_JOBS must be a positive integer")?;
+					limit = if let Some(value) = env::var("CHECK_TOOLING_JOBS").ok().filter(|s| !s.is_empty()) {
+						value.parse().context("CHECK_TOOLING_JOBS must be a positive integer")?
+					} else {
+						thread::available_parallelism()
+							.context("could not determine available parallelism")?
+							.get()
+							.min(16)
+					};
 					ensure!(limit > 0, "CHECK_TOOLING_JOBS must be a positive integer");
 					let files = lines
 						.iter()
