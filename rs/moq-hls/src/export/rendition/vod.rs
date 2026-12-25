@@ -21,7 +21,12 @@ use moq_net::{Timescale, Timestamp, track};
 
 use super::super::playlist::{Segment, Snapshot};
 use super::super::{Sources, grid, segments};
-use super::{Config, First, GroupTrack, Init, InitRead, Kind, Probe, Reach, Rendition, first_frame, index, timed_row};
+use super::config::{Config, target_duration};
+use super::follow::timed_row;
+use super::init::{Init, InitRead};
+use super::read::{First, GroupTrack, Reach, first_frame};
+use super::watch::Probe;
+use super::{Kind, Rendition, index};
 use crate::{Error, Result};
 
 /// The most segments one playlist lists: three days of two-second segments.
@@ -417,7 +422,7 @@ impl Listing {
 			target_duration: match self.complete {
 				true => longest,
 				// A later segment may still be as long as a live one.
-				false => longest.max(super::target_duration(rendition.segment)),
+				false => longest.max(target_duration(rendition.segment)),
 			},
 			media_sequence: self.entries.first().map_or(0, |entry| entry.row.segment),
 			discontinuity_sequence: 0,
@@ -985,7 +990,7 @@ impl Scan {
 			None => self.config_at(super::super::nanos(pts)),
 		};
 		let rendition = &self.configs[config];
-		let target = super::target_duration(rendition.segment);
+		let target = target_duration(rendition.segment);
 		let row = timed_row(rendition, target, &rendition.tag, slot, &mut self.covered);
 		if row.stop {
 			held.clear();

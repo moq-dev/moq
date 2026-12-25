@@ -6,7 +6,9 @@ use hang::catalog::Container;
 use moq_mux::container::Container as _;
 use moq_net::{Timestamp, frame, group, meta, track};
 
-use super::{Config, First, Reach, Rendition};
+use super::Rendition;
+use super::config::Config;
+use super::read::{First, Reach};
 
 /// A timed container whose transport timestamps track the newest sample so far.
 #[derive(Clone, Copy)]

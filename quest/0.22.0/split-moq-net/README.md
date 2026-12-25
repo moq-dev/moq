@@ -8,7 +8,7 @@ Non-goals: changing runtime behavior, locking semantics, wire encodings, or publ
 
 ## Plan
 
-Decided 2026-12-24 (maintainer, `/quest-plan` agent-DX audit): ✅ decompose `moq-net`'s seven largest production monoliths in four independent, zero-behavior-change `[M]` quests in `0.22.0`, leaving `moq-mux/ts` to `kodecs-mpegts` and splitting `moq-hls/src/export/rendition.rs` in [split-hls-rendition](/quest/0.22.0/split-hls-rendition.md) (rejected: also splitting `moq-mux/ts`; skipping production splits and relying only on test pruning).
+Decided 2026-12-24 (maintainer, `/quest-plan` agent-DX audit): ✅ decompose `moq-net`'s seven largest production monoliths in four independent, zero-behavior-change `[M]` quests in `0.22.0`, leaving `moq-mux/ts` to `kodecs-mpegts` and splitting `moq-hls/src/export/rendition.rs` in [moq-dev/moq#13944](https://github.com/moq-dev/moq/pull/13944) (rejected: also splitting `moq-mux/ts`; skipping production splits and relying only on test pruning).
 
 Each child quest is strictly structural (moving types and `impl` blocks into private submodules and re-exporting crate-internal items as needed), preserves all `verus_spec` / `verus!` / `proof!` annotations and existing `pub` / `pub(crate)` paths verbatim, updates any still-present `test/drill/mutations/*.patch` targets (`superseded-groups-never-expire.patch`, `relay-withdraws-lost-publisher.patch`, `subscriber-leaks-broadcasts.patch`) and `.claude/skills/verify-{failover,resume}/SKILL.md` Coverage paths when a named function moves into a new submodule, and verifies with `just ci` and `just api-diff --deny` (plus `just rs verify` if any Verus-annotated file moves).
 
@@ -18,6 +18,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Split moq-hls export/rendition.rs into domain submodules](/quest/0.22.0/split-hls-rendition.md) - sibling production-monolith split in `moq-hls`
 - [Move wire protocols and sessions out of moq-net into moq-wire](/quest/0.23/moq-wire-crate.md) - cleaner crate extraction once `lite/` and `ietf/` are decomposed
 - [Prune the rest of rs/moq-net's tests that other checks already prove](/quest/0.24/prune-tests/moq-net.md) - complementary test-suite reduction

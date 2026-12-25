@@ -1,5 +1,14 @@
 //! One reader drives the shared cuts. Only byte-range metadata survives completed cuts.
-use super::*;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
+use std::task::Poll;
+use std::time::Duration;
+
+use super::super::{grid, segments};
+use super::Rendition;
+use super::config::PartTarget;
+use super::fetch::{Cutting, FetchKey};
 use crate::export::playlist::{Part, recent};
 
 #[derive(Default, PartialEq)]
