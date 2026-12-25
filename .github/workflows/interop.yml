@@ -3,14 +3,16 @@ name: Interop
 # Cross-language interop test built from THIS checkout (not the published
 # packages, unlike smoke.yml). Stands up a relay and runs the
 # publish x subscribe matrix across rust / python / go / browser / native-js / c,
-# on moq-lite and then on each even moq-transport draft, then browser-to-browser
+# on moq-lite and then on moq-transport, then browser-to-browser
 # media QA. TS validation has its own workflow.
 on:
   # Manual on-demand runs.
   workflow_dispatch:
   # Nightly: catch an interop regression in the current tree before a user does.
+  # Sunday's run also covers every moq-transport draft and client.
   schedule:
-    - cron: "0 8 * * *"
+    - cron: "0 8 * * 1-6"
+    - cron: "0 8 * * 0"
 
 # Keyed by event too, so a manual run on main cannot cancel the scheduled one that
 # publishes the night's report.
@@ -141,14 +143,20 @@ jobs:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
           HARNESS_RESULTS: ${{ runner.temp }}/moq-test-runs/results.jsonl
 
-      # The same matrix with every client pinned to one moq-transport draft per pass, over every
-      # even draft and every client.
+      # The same matrix with every client pinned to one moq-transport draft per pass: every even
+      # draft and every client on Sunday and on demand, else Rust and the browser on the newest.
       - name: Interop (moq-transport)
         id: interop-ietf
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: nix develop --command just test interop --all --versions ietf
+        run: |
+          args=(--all --versions ietf)
+          if [ "$SCHEDULE" = "0 8 * * 1-6" ]; then
+            args=(--publishers "rust,js" --subscribers "rust,js" --versions moq-transport-22 --timeout 30)
+          fi
+          nix develop --command just test interop "${args[@]}"
         shell: bash -leo pipefail {0}
         env:
+          SCHEDULE: ${{ github.event.schedule }}
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
           HARNESS_RESULTS: ${{ runner.temp }}/moq-test-runs/results.jsonl
 

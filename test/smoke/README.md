@@ -2,7 +2,7 @@
 
 ### [Latest smoke results](https://moq-dev.github.io/moq/relays/)
 
-Nightly publish/subscribe results for the published clients through public MoQ relays. One row per relay, sorted by name ignoring case, with a passing pair count per transport (WebTransport, QUIC, WebSocket). An empty cell means that relay has no endpoint there. Hover a count for the failure, click it for the logs. The page keeps the last 60 runs and updates from `main`.
+Weekly publish/subscribe results for the published clients through public MoQ relays. One row per relay, sorted by name ignoring case, with a passing pair count per transport (WebTransport, QUIC, WebSocket). An empty cell means that relay has no endpoint there. Hover a count for the failure, click it for the logs. The page keeps the last 60 runs and updates from `main`.
 
 This suite installs the published moq packages and checks that they exchange media. [`test/interop`](../interop) is its in-tree companion: it builds each client from this checkout instead, to catch interop regressions before anything is published. A missing wheel, a stale Homebrew formula, a broken `.deb`, or an export lost in packaging shows up as a red cell. A cell passes when the subscriber receives a non-empty frame.
 
@@ -19,7 +19,9 @@ This suite installs the published moq packages and checks that they exchange med
 
 Hang media, Cloudflare, and moxygen each have their own lane.
 
-CI runs the matrix nightly, on pushes to `main` that touch `test/smoke/`, and on dispatch: [`.github/workflows/smoke.yml`](../../.github/workflows/smoke.yml).
+CI runs every lane weekly, on pushes to `main` that touch `test/smoke/`, and on dispatch: [`.github/workflows/smoke.yml`](../../.github/workflows/smoke.yml). The cross-language and token matrices run on the apt channel; cargo, Docker, and Nix run Rust to Rust, a negative control, and `moq auth`.
+
+After apt.moq.dev publishes a release tag, [`apt-repo.yml`](../../.github/workflows/apt-repo.yml) dispatches the same workflow with that tag. That run covers the package lanes, plus the public relays for a `moq-cli` tag, and `just expect TAG` fails a channel that still installs an older version (Nix follows `main`, so it is not checked).
 
 ## Clients
 

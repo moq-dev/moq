@@ -626,7 +626,7 @@ as well. `--source` also requires the source's SI tables and PAT-declared PMTs, 
 actual grader. Identical streams, different PES interleave, late acquisition with
 bootstrap tables, and PCR wrap must pass. Persistent phase shifts, accumulating
 drift, disappearing/absent/sparse tables, and insufficient shared media must fail.
-Controls and the real pair run nightly and on manual TS validation.
+Controls and the real pair run in every [TS validation](#ci).
 
 ## Open GOP (`open-gop.py`)
 
@@ -694,7 +694,7 @@ fanout and input batching independently.
 `just test ts --clockless audio-scte35`, `--clockless sections`, and
 `--clockless pes` generate an audio/SCTE-35 program or a data-only program.
 The audio profile carries PCR on its audio PID; the data-only profiles use a
-PCR-only PID with no elementary-stream entry. These nightly arms run the same
+PCR-only PID with no elementary-stream entry. These arms run the same
 TSDuck compliance and PCR schedule checks, then compare every captured data
 unit and its placement with an exact source suffix through EOF. Audio content
 is not decoded in this profile. Rust tests also cover PCR wrap, media joining
@@ -788,7 +788,7 @@ MOQ_QUIC_CONGESTION_CONTROL=cubic just test ts --headroom --rate 7000000 --queue
 ```
 
 Measured on 2026-10-18 and 2026-10-19 through `moq-shaper` on the host's clock, with
-other test runs sharing the host. The nightly arms pass on the simulated link too:
+other test runs sharing the host. The CI arms pass on the simulated link too:
 
 | Run | Queue | Duration | Result |
 |---|---:|---:|---|
@@ -833,7 +833,7 @@ delivered and when, and decodes it with FFmpeg from each point a receiver
 acquires at, against the continuous source decode. Each of those points must
 carry its own PAT and PMT, sent after the picture before it. Its graders' failure
 paths run beside it, and `just rs ts-recovery` runs two minutes of the same faults
-nightly, failing if the latency drifts and keeping a failing arm's export and
+in CI, failing if the latency drifts and keeping a failing arm's export and
 ledgers under `$HARNESS_RUNS/ts-recovery/`.
 
 Semantic loss also has paused-clock wire checks in `export_test.rs` and
@@ -1152,15 +1152,15 @@ pending acquisition. `rs/moq-net/tests/integration/catalog_acquisition.rs` cover
 outcomes deterministically in Rust CI, without retries or implicit `--stitch`.
 
 [`.github/workflows/ts.yml`](../../.github/workflows/ts.yml) is independent of
-browser interop. It runs nightly on `main`, and on demand:
+browser interop. It runs weekly on `main`, and on demand:
 `just test ts-controls`, `just test ts-pair-controls`, the default and 2 Mb/s round trips, HRD, leak, full, headroom,
-open-GOP, KLV (strict), MPEG-2 video, PMT revision, passthrough (generated, Kyrion, MPTS, an encoder switch back and forward, and a restarted import), one program of the MPTS joined late (real and simulated), EIT, and T-STD controls. Each step runs even after another test fails.
+open-GOP, KLV (strict), MPEG-2 video, PMT revision, passthrough (Kyrion, MPTS, an encoder switch back and forward, and a restarted import), one program of the MPTS joined late (simulated), EIT, and T-STD controls. Each step runs even after another test fails.
 A second job runs in parallel, so that neither nears its hour: HEVC, Opus, E-AC-3,
 the clock wrap, `ts-captures`, and the four SRT arms (semantic and passthrough, each
 clean and squeezed) with the two simulated ones.
 All recipes use the same pinned Nix FFmpeg and TSDuck locally and in CI.
 
-Nightly and manual runs also invoke `just test ts --pair`,
+It also invokes `just test ts --pair`,
 `just test ts --sim --duration 120` (and with `--passthrough`), `just test ts --headroom --rate 7000000 --duration 120`,
 the same with `--queue 250ms` and `MOQ_QUIC_CONGESTION_CONTROL=cubic`,
 and `just test ts --passthrough --rate 7000000 --queue 250ms --duration 120`

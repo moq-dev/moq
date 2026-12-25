@@ -39,7 +39,7 @@ Amended 2026-12-24 (maintainer, `/quest-plan` CI trim, [ci-trim](/quest/0.22.0/c
 
 `weekly`, release-check members (still block release cuts; red runs file in `0`):
 
-- All 12 release dry-runs, unscoped `Gate`, full `api-diff`, full-workspace `--all-features` tests, `ts.yml` (also path-triggered on `rs/moq-{mux,srt,cli}/**` + `test/ts/**`), and weekly `suite-tests` release-check members (`rs tsan {core,relay,media}`, `rs sweep`, full-seed `quic-sim`/`route-sweep`/`route-race`).
+- All 12 release dry-runs, unscoped `Gate`, full `api-diff`, full-workspace `--all-features` tests, `ts.yml`, and weekly `suite-tests` release-check members (`rs tsan {core,relay,media}`, `rs sweep`, full-seed `quic-sim`/`route-sweep`/`route-race`).
 
 `weekly`, signal only (red runs file in `0.22.0`):
 

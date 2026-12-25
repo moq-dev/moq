@@ -18,17 +18,15 @@ on:
 permissions:
   contents: read
 
-# Only one apt-repo job can mutate the bucket at a time. `queue: max` holds
-# every concurrent invocation, in order: the default queue keeps one pending
-# run and cancels the rest, which would drop a package from a release cut that
-# tags several binaries at once.
-concurrency:
-  group: apt-repo
-  queue: max
-
 jobs:
   publish:
     name: Publish to apt.moq.dev
+    # Only one job can mutate the bucket at a time. `queue: max` holds every
+    # concurrent invocation, while the post-publish Smoke barrier stays out of
+    # this lock so another tag can publish its .debs immediately.
+    concurrency:
+      group: apt-repo
+      queue: max
     runs-on: ubuntu-22.04
     # Write credentials live in the `publish` Environment, which only release
     # refs can deploy to, so dispatch this on `release` (any tag ingests there).
@@ -66,3 +64,68 @@ jobs:
           SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
           SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
         run: just infra apt publish "$GITHUB_WORKSPACE/artifacts"
+
+  # Install the release as a user would, now that apt serves it. Its own job, so the
+  # grant to dispatch stays off the one holding the bucket and signing keys. Smoke runs
+  # on `main`, whose harness and Pages environment it needs.
+  smoke:
+    name: Smoke the release
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      # The binary release can finish before the FFI, JS, Python, Kotlin, or Go
+      # publishers for the same release commit. Wait for any of those runs that
+      # GitHub created before dispatching Smoke, so its latest-package clients
+      # cannot resolve the previous release by racing their publishers. A failed
+      # publisher is reported by its own alert and does not suppress Smoke.
+      - name: Wait for package publishers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          sha=$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq .sha)
+          FFI_STARTED=$(gh run list --repo "$GH_REPO" --workflow release-py-ffi.yml --commit "$sha" --limit 1 --json createdAt --jq '.[0].createdAt // empty')
+          export FFI_STARTED
+          declare -A seen=()
+          quiet=0
+          for _ in {1..36}; do
+            current=$(gh run list --repo "$GH_REPO" --commit "$sha" --limit 100 \
+              --json databaseId,workflowName \
+              --jq '.[] | select(.workflowName == "Release FFI" or .workflowName == "Release Py FFI" or .workflowName == "Release JS" or .workflowName == "Release Py" or .workflowName == "Release Kotlin FFI" or .workflowName == "Release Kotlin lib" or .workflowName == "Release Go" or .workflowName == "libmoq") | .databaseId')
+            if [[ -n "$FFI_STARTED" ]]; then
+              current+=$'\n'$(gh run list --repo "$GH_REPO" --workflow release-py.yml --event workflow_run --limit 20 \
+                --json databaseId,createdAt --jq '.[] | select(.createdAt >= env.FFI_STARTED) | .databaseId')
+            fi
+            new=0
+            while read -r run; do
+              [[ -z "$run" ]] && continue
+              if [[ -z "${seen[$run]+x}" ]]; then
+                new=1
+                echo "waiting for package publisher run $run"
+                if gh run watch "$run" --interval 30 --compact; then
+                  seen[$run]=1
+                else
+                  echo "retrying publisher $run after a watch error" >&2
+                fi
+              fi
+            done <<<"$current"
+
+            if [[ "$new" == 0 ]]; then
+              quiet=$((quiet + 1))
+              [[ "$quiet" -ge 3 ]] && break
+            else
+              quiet=0
+            fi
+            sleep 10
+          done
+
+      - name: Dispatch Smoke
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: gh workflow run smoke.yml --ref main -f "tag=$TAG"

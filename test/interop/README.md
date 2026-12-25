@@ -684,7 +684,8 @@ clients/
 ## CI
 
 `.github/workflows/interop.yml` runs the full matrix nightly (and on demand), then
-again with `--versions ietf`. A red cell means a real interop break in the current tree.
+Rust and the browser again on the newest moq-transport draft. Sunday's run and a manual
+one replace that second pass with the full matrix on every even draft (`--all --versions ietf`). A red cell means a real interop break in the current tree.
 
 The released wire compatibility check installs packages no lock file pins, so it has its
 own job, with a read-only token and no shared build cache. It runs only on `main`, on the

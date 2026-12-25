@@ -6,12 +6,16 @@ name: TS
 # they run on simulated time, so no verdict here depends on how busy the runner is.
 on:
   workflow_dispatch:
+  # Weekly, with no push trigger: TS and SRT sources land several times a day, and a
+  # run costs over an hour of runner time.
   schedule:
-    - cron: "0 8 * * *"
+    - cron: "0 8 * * 0"
 
+# A run takes most of an hour, so a manual one on main waits for the weekly one instead of
+# cancelling it.
 concurrency:
   group: ts-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -117,15 +121,7 @@ jobs:
 
       # `import/export ts --passthrough`: from its first packet the capture is the source's
       # packets in place, and every compliance check grades it as it grades that interval of
-      # the source. The generated clip fails the T-STD model on its own; the capture must too.
-      - name: TS passthrough
-        if: ${{ !cancelled() }}
-        run: nix develop .#rs --command just test ts --passthrough
-        env:
-          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-        shell: bash -leo pipefail {0}
-
-      # The same over a hardware encoder's capture the T-STD model passes, with a dirty start
+      # the source. Here, a hardware encoder's capture the T-STD model passes, with a dirty start
       # the importer acquires past.
       - name: TS passthrough of a broadcast capture
         if: ${{ !cancelled() }}
@@ -143,16 +139,9 @@ jobs:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
         shell: bash -leo pipefail {0}
 
-      # The same multiplex split into a broadcast per program, and one program exported late:
-      # it must carry that program alone, and lose nothing once joined.
-      - name: TS late join to one program of an MPTS
-        if: ${{ !cancelled() }}
-        run: nix develop .#rs --command just test ts --mpts --program 2 --join 5
-        env:
-          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-        shell: bash -leo pipefail {0}
-
-      # The same on simulated time: it must also start within 3 s, on the group its join allows.
+      # The same multiplex split into a broadcast per program, and one program exported late, on
+      # simulated time: it must carry that program alone, start within 3 s on the group its join
+      # allows, and lose nothing once joined.
       - name: TS late join latency
         if: ${{ !cancelled() }}
         run: nix develop .#rs --command just test ts --sim --mpts --program 2 --join 5
@@ -277,6 +266,8 @@ jobs:
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
 
+      # Also the generated clip's packet and decode grading. It fails the T-STD model on its own, so
+      # the capture must too.
       - name: TS passthrough release timing
         if: ${{ !cancelled() }}
         run: nix develop .#rs --command just test ts --sim --passthrough --duration 120
