@@ -58,6 +58,7 @@ use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_I4, VT_UI4, VariantCl
 use windows::core::{GUID, Interface};
 
 use super::super::encoder::{Applied, Codec, Config, FrameDrops, Qp};
+use super::sps_color::SpsColor;
 use super::{Backend, Encoded, keyframe_unit};
 use crate::color::{Matrix, Primaries, Range, Transfer};
 use crate::frame::{Surface, interleave_uv};
@@ -103,6 +104,8 @@ pub(crate) struct MediaFoundation {
 	/// The color space of the input frames, stamped onto both media types to
 	/// request it in the bitstream's VUI. See [`Self::set_color`].
 	color: Color,
+	/// Fills in the color an H.264 MFT leaves out of its SPS; `None` for H.265.
+	sps_color: Option<SpsColor>,
 	phase: Phase,
 	sample_index: i64,
 	/// Frames handed to the MFT that haven't come back out, oldest first: the
@@ -185,6 +188,7 @@ impl MediaFoundation {
 			.map_err(|e| mf_err("MFT has no ICodecAPI", e))?;
 		let rate = Rate::probe(&codec_api, config.qp)?;
 
+		let color = config.resolved_color();
 		let encoder = Self {
 			transform,
 			events,
@@ -197,7 +201,8 @@ impl MediaFoundation {
 			bitrate: clamp_u32(config.resolved_bitrate().as_bps()),
 			rate,
 			gop: config.keyframe_interval(),
-			color: config.resolved_color(),
+			color,
+			sps_color: (config.codec == Codec::H264).then(|| SpsColor::new(color)),
 			phase: Phase::Unstarted,
 			sample_index: 0,
 			pending: VecDeque::new(),
@@ -390,8 +395,10 @@ impl MediaFoundation {
 
 	/// Stamp the color space onto a media type. Media Foundation takes these as a
 	/// request rather than a guarantee, so a driver may still emit an untagged
-	/// stream, as Intel's Quick Sync H.264 does. That plays right only when the
-	/// space is the one the picture size implies ([`Color::infer`]).
+	/// stream, as Intel's Quick Sync H.264 does. For H.264, [`SpsColor`] then
+	/// fills in the VUI whenever the SPS parses. An untagged H.265 stream plays
+	/// right only when the space is the one the picture size implies
+	/// ([`Color::infer`]).
 	fn set_color(&self, media: &IMFMediaType) -> Result<(), Error> {
 		let primaries = match self.color.primaries {
 			Primaries::Smpte170m => MFVideoPrimaries_SMPTE170M,
@@ -701,7 +708,10 @@ impl MediaFoundation {
 
 		let Some(sample) = sample else { return Ok(None) };
 		let sample_time = unsafe { sample.GetSampleTime() }.ok();
-		let payload = sample_to_bytes(&sample)?;
+		let mut payload = sample_to_bytes(&sample)?;
+		if let Some(sps_color) = &mut self.sps_color {
+			payload = sps_color.declare(payload, &self.mft);
+		}
 		// Read from the bitstream rather than `MFSampleExtension_CleanPoint`, which a
 		// hardware MFT is not required to set.
 		let keyframe = keyframe_unit(self.codec, &payload);

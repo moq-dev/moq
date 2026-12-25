@@ -255,3 +255,116 @@ fn quality_under_a_cap() {
 		);
 	}
 }
+
+/// The LUID of the first Intel adapter, whose H.264 MFT leaves its SPS untagged.
+fn intel_adapter() -> Option<u64> {
+	use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+
+	// SAFETY: plain factory creation, enumeration, and description reads.
+	let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.unwrap();
+	(0..)
+		.map_while(|index| unsafe { factory.EnumAdapters1(index) }.ok())
+		.map(|adapter| unsafe { adapter.GetDesc1() }.unwrap())
+		.find(|desc| desc.VendorId == 0x8086)
+		.map(|desc| pack_2x32(desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart))
+}
+
+/// Every keyframe's SPS declares the color it was configured with, including
+/// spaces a player would not guess from the picture size, and the pixels decode
+/// back to the source through it. Covers the MFT enumerated first and Intel's.
+/// Skips one the host lacks.
+#[test]
+fn h264_declares_the_configured_color() {
+	use super::super::test_util::declared_color;
+	use crate::color::CodePoints;
+
+	let red = [255u8, 0, 0, 255];
+	let mut adapters = vec![None];
+	adapters.extend(intel_adapter().map(Some));
+	for adapter_luid in adapters {
+		for (width, height, color) in [
+			(640, 480, Color::BT601),
+			(640, 480, Color::BT709),
+			(640, 480, Color::BT709.with_range(Range::Full)),
+			(
+				640,
+				480,
+				Color {
+					primaries: Primaries::Bt470bg,
+					..Color::BT601
+				},
+			),
+			(1280, 720, Color::BT601),
+			(1280, 720, Color::BT709),
+		] {
+			let size = crate::Size::new(width, height);
+			let config = Config {
+				backend: crate::encode::Backend::Named(NAME.into()),
+				color: Some(color),
+				adapter_luid,
+				..Config::new(width, height, crate::FrameRate::new(30, 1).unwrap())
+			};
+			let Ok(mut encoder) = crate::encode::Encoder::new(&config) else {
+				eprintln!("skipping: no hardware H.264 MFT on adapter {adapter_luid:x?}");
+				break;
+			};
+			let what = format!("{} {size} {color:?}", encoder.applied().controls);
+			let pixels = red.repeat(size.pixels() as usize);
+			let mut encoded = Vec::new();
+			for index in 0..4 {
+				if index == 2 {
+					encoder.cut().unwrap();
+				}
+				let i420 = crate::frame::I420::from_rgba(&pixels, width * 4, size, color).unwrap();
+				let timestamp = Timestamp::from_millis(index * 33).unwrap();
+				encoded.extend(encoder.encode_all(&Frame::new(timestamp, Surface::I420(i420))).unwrap());
+			}
+			encoded.extend(encoder.flush_all().unwrap());
+
+			let keyframes: Vec<_> = encoded.iter().filter(|unit| unit.keyframe).collect();
+			assert_eq!(keyframes.len(), 2, "{what}");
+			for unit in keyframes {
+				let described = declared_color(&unit.payload).unwrap_or_else(|| panic!("{what}: untagged SPS"));
+				let codes = CodePoints {
+					primaries: described.primaries,
+					transfer: described.transfer,
+					matrix: described.matrix,
+				};
+				let range = match described.full_range {
+					true => Range::Full,
+					false => Range::Limited,
+				};
+				assert_eq!(Color::from_code_points(Some(codes), range, size), Some(color), "{what}");
+			}
+
+			let catalog = hang::catalog::VideoConfig::new(hang::catalog::H264 {
+				in_band: true,
+				profile: 0x64,
+				constraints: 0,
+				level: 0x1f,
+			});
+			let mut decode = crate::decode::Config::new();
+			decode.backend = crate::decode::Backend::Software;
+			let mut decoder = crate::decode::Decoder::new(&catalog, &decode).unwrap();
+			let mut decoded = Vec::new();
+			for unit in &encoded {
+				decoded.extend(
+					decoder
+						.decode_all(&unit.payload, unit.timestamp, unit.keyframe)
+						.unwrap(),
+				);
+			}
+			decoded.extend(decoder.flush_all().unwrap());
+			assert_eq!(decoded.len(), 4, "{what}");
+			for picture in &decoded {
+				assert_eq!(picture.surface.color(), Some(color), "{what}");
+				let rgba = picture.surface.to_rgba(&crate::convert::Config::default()).unwrap();
+				let center = rgba.stride() * height as usize / 2 + width as usize / 2 * 4;
+				for (actual, expected) in rgba.data()[center..].iter().zip(red) {
+					assert!(actual.abs_diff(expected) <= 8, "{what}: {actual}, expected {expected}");
+				}
+			}
+			eprintln!("{what}: declared");
+		}
+	}
+}

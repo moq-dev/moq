@@ -37,6 +37,8 @@ mod videotoolbox;
 
 #[cfg(target_os = "windows")]
 mod mediafoundation;
+#[cfg(any(target_os = "windows", test))]
+mod sps_color;
 
 #[cfg(all(target_os = "android", feature = "mediacodec"))]
 mod mediacodec;

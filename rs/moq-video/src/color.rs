@@ -188,7 +188,7 @@ impl Color {
 	/// BT.709 (1): SMPTE 170M and BT.2020 define the same curve under other
 	/// numbers, and 1 is the one every backend can emit. Backends name these
 	/// through their own APIs; tests check what they wrote against this.
-	#[cfg(any(test, all(target_os = "linux", feature = "vulkan-video")))]
+	#[cfg(any(test, target_os = "windows", all(target_os = "linux", feature = "vulkan-video")))]
 	pub(crate) fn code_points(self) -> CodePoints {
 		CodePoints {
 			primaries: match self.primaries {
