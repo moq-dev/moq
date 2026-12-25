@@ -237,3 +237,178 @@ async fn a_replacement_shares_a_part_target_that_fits_both_tracks() {
 		}
 	}
 }
+
+/// A replaced track's open segment keeps its parts and preload hint, and answers blocking reloads
+/// as it goes on, until the track closes: even where the replacement can't build its own init yet.
+#[tokio::test(start_paused = true)]
+async fn a_replacement_keeps_its_predecessors_open_segment() {
+	for inline in [false, true] {
+		let mut edge = Edge::at_5_fps();
+		gop(&mut edge.track, 0, 2_000);
+		let mut open = open_gop(&edge.track, 2_000, 3_000);
+		edge.wait_playlist(".0.m4s").await;
+		settle().await;
+		let before = edge.playlist().await;
+		assert_eq!([0, 1].map(|segment| parts(&before, segment)), [4, 1], "{before}");
+		assert!(before.contains("#EXT-X-PRELOAD-HINT:"), "{before}");
+
+		let replaced = edge.rendition().await;
+		let mut next = edge.replace("next");
+		if inline {
+			edge.change(|config| config.codec = "avc3.64001f".parse().unwrap());
+		}
+		settle().await;
+		let rendition = edge.rendition().await;
+		assert!(!Arc::ptr_eq(&rendition, &replaced));
+		// Nobody requested the replacement yet, so a sibling's report still follows the predecessor.
+		assert_eq!(rendition.last_part(), Some((1, 0)));
+		assert_eq!(edge.playlist().await, before, "inline {inline}");
+		assert_eq!(rendition.last_part(), Some((1, 0)));
+
+		let app = edge.app.clone();
+		let reload = tokio::spawn(async move {
+			let uri = format!("/live/@{AT}/video/video0/media.m3u8?_HLS_msn=1&_HLS_part=2");
+			let response = oneshot(app, &uri).await;
+			assert_eq!(response.status(), StatusCode::OK);
+			let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+			String::from_utf8(body.to_vec()).unwrap()
+		});
+		for ms in [3_000, 3_200, 3_400, 3_600] {
+			open.write_frame(legacy_vp8(ms, false)).unwrap();
+		}
+		settle().await;
+		assert!(!reload.is_finished(), "part 2 is not cut yet");
+		open.write_frame(legacy_vp8(3_800, false)).unwrap();
+		settle().await;
+		assert!(reload.is_finished(), "inline {inline}: part 2 is cut");
+		let reloaded = reload.await.unwrap();
+		assert_eq!(parts(&reloaded, 1), 3, "{reloaded}");
+
+		// Completing it keeps what was listed, all of it now a segment.
+		open.finish_at(4_000).unwrap();
+		drop(std::mem::replace(&mut edge.track, next.clone()));
+		settle().await;
+		let whole = edge.playlist().await;
+		assert_eq!([0, 1].map(|segment| parts(&whole, segment)), [4, 4], "{whole}");
+		assert!(whole.contains(".1.m4s\n"), "{whole}");
+		if !inline {
+			gop(&mut next, 4_000, 6_000);
+			let _open = open_gop(&next, 6_000, 7_000);
+			settle().await;
+			let after = edge.playlist().await;
+			assert_eq!(
+				[0, 1, 2, 3].map(|segment| parts(&after, segment)),
+				[4, 4, 4, 1],
+				"{after}"
+			);
+		}
+	}
+}
+
+/// A segment whose media already left the cache keeps the parts its predecessor cut, without
+/// waiting for a refill.
+#[tokio::test(start_paused = true)]
+async fn a_replacement_keeps_the_parts_of_an_evicted_segment() {
+	let mut edge = Edge::at_5_fps();
+	// Leaves a refill of the evicted group waiting.
+	let _requests = edge.track.requests();
+	for at in [0, 2_000, 4_000] {
+		gop(&mut edge.track, at, at + 2_000);
+	}
+	let _open = open_gop(&edge.track, 6_000, 7_000);
+	edge.wait_playlist(".2.m4s").await;
+	settle().await;
+	let before = edge.playlist().await;
+	assert_eq!([1, 2, 3].map(|segment| parts(&before, segment)), [4, 4, 1], "{before}");
+
+	edge.track.evict(2_000);
+	let _next = edge.replace("next");
+	settle().await;
+	assert_eq!(edge.playlist().await, before);
+}
+
+/// A predecessor that fails before completing its open segment stops listing it, and a reload
+/// waiting on it is answered by the replacement's next segment.
+#[tokio::test(start_paused = true)]
+async fn a_failed_predecessor_drops_its_open_segment() {
+	let mut edge = Edge::at_5_fps();
+	gop(&mut edge.track, 0, 2_000);
+	let open = open_gop(&edge.track, 2_000, 3_000);
+	edge.wait_playlist(".0.m4s").await;
+	settle().await;
+	let mut next = edge.replace("next");
+	settle().await;
+	let before = edge.playlist().await;
+	assert_eq!(parts(&before, 1), 1, "{before}");
+
+	let app = edge.app.clone();
+	let reload = tokio::spawn(async move {
+		let uri = format!("/live/@{AT}/video/video0/media.m3u8?_HLS_msn=1&_HLS_part=2");
+		oneshot(app, &uri).await.status()
+	});
+	settle().await;
+	open.abort();
+	drop(std::mem::replace(&mut edge.track, next.clone()));
+	settle().await;
+	let after = edge.playlist().await;
+	assert_eq!(parts(&after, 1), 0, "{after}");
+	assert!(!after.contains("#EXT-X-PRELOAD-HINT:"), "{after}");
+	assert!(!reload.is_finished());
+
+	gop(&mut next, 4_000, 6_000);
+	let _open = open_gop(&next, 6_000, 7_000);
+	settle().await;
+	assert!(reload.is_finished());
+	assert_eq!(reload.await.unwrap(), StatusCode::OK);
+}
+
+/// A resize cuts the open segment short under a URL of its own, but the parts already listed stay
+/// listed as they were, and each part's URL serves it.
+#[tokio::test(start_paused = true)]
+async fn a_segment_cut_short_keeps_the_parts_already_listed() {
+	let mut edge = Edge::at_5_fps();
+	gop(&mut edge.track, 0, 2_000);
+	gop(&mut edge.track, 2_000, 3_000);
+	edge.wait_playlist(".0.m4s").await;
+	settle().await;
+	let listed = |playlist: &str| -> Vec<String> {
+		let part = |line: &&str| line.starts_with("#EXT-X-PART:") && line.contains(".1.m4s");
+		playlist.lines().filter(part).map(str::to_owned).collect()
+	};
+	let before = listed(&edge.playlist().await);
+	assert_eq!(before.len(), 1, "{before:?}");
+
+	let resized = edge.track.append_group(legacy_vp8_resized(3_000)).unwrap();
+	settle().await;
+	edge.change(|config| {
+		config.coded_width = Some(640);
+		config.coded_height = Some(480);
+	});
+	settle().await;
+	assert_eq!(listed(&edge.playlist().await), before, "still open");
+
+	resized.finish_at(4_000).unwrap();
+	let _next = edge.track.append_group(legacy_vp8_resized(4_000)).unwrap();
+	settle().await;
+	let playlist = edge.playlist().await;
+	assert!(playlist.matches("#EXTINF:").count() > 1, "{playlist}");
+	let after = listed(&playlist);
+	assert_eq!(after.len(), 2, "{playlist}");
+	assert_eq!(after[0], before[0], "{playlist}");
+	let quoted = |line: &str, name: &str| {
+		let value = line.split_once(&format!("{name}=\"")).unwrap().1;
+		value.split_once('"').unwrap().0.to_owned()
+	};
+	assert_ne!(quoted(&after[0], "URI"), quoted(&after[1], "URI"), "{playlist}");
+	for part in &after {
+		let range = quoted(part, "BYTERANGE");
+		let (length, offset) = range.split_once('@').unwrap();
+		let (length, offset): (usize, usize) = (length.parse().unwrap(), offset.parse().unwrap());
+		let uri = format!("/live/@{AT}/video/video0/{}", quoted(part, "URI"));
+		let range = format!("bytes={offset}-{}", offset + length - 1);
+		let response = get(&edge.app, &uri, Some(&range)).await;
+		assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT, "{part}");
+		let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+		assert_eq!(body.len(), length, "{part}");
+	}
+}

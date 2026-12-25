@@ -108,6 +108,9 @@ pub(crate) struct Part {
 	pub length: u64,
 	/// Whether the fragment starts at a random-access point.
 	pub independent: bool,
+	/// The tag it was first listed under, when its segment was then cut short under another (see
+	/// [`segments::cut`](super::segments::cut)): its URL still serves it.
+	pub tag: Option<Arc<str>>,
 }
 
 /// The open segment's already-cut parts.
@@ -121,10 +124,11 @@ pub(crate) struct OpenSegment {
 	pub parts: Vec<Part>,
 }
 
-/// Write consecutive byte ranges, returning the next preload offset.
-fn write_parts(out: &mut String, uri: &str, parts: &[Part]) -> u64 {
+/// Write consecutive byte ranges of the segment `uri` names by tag, returning the next preload offset.
+fn write_parts(out: &mut String, tag: &str, uri: impl Fn(&str) -> String, parts: &[Part]) -> u64 {
 	let mut offset = 0;
 	for part in parts {
+		let uri = uri(part.tag.as_deref().unwrap_or(tag));
 		let independent = if part.independent { ",INDEPENDENT=YES" } else { "" };
 		let _ = writeln!(
 			out,
@@ -251,11 +255,8 @@ pub(crate) fn render_media(snapshot: &Snapshot, init: &str, query: Option<&str>)
 			let _ = writeln!(out, "#EXT-X-GAP");
 		}
 		if snapshot.part_target.is_some() {
-			write_parts(
-				&mut out,
-				&format!("seg/{generation}{}.{}.m4s{suffix}", segment.tag, segment.segment),
-				&segment.parts,
-			);
+			let uri = |tag: &str| format!("seg/{generation}{tag}.{}.m4s{suffix}", segment.segment);
+			write_parts(&mut out, &segment.tag, uri, &segment.parts);
 		}
 		let _ = writeln!(out, "#EXTINF:{:.5},", segment.duration.as_secs_f64());
 		let _ = writeln!(out, "seg/{generation}{}.{}.m4s{suffix}", segment.tag, segment.segment);
@@ -271,8 +272,9 @@ pub(crate) fn render_media(snapshot: &Snapshot, init: &str, query: Option<&str>)
 			current = open_map;
 			let _ = writeln!(out, "#EXT-X-MAP:URI=\"init.{current}.mp4{suffix}\"");
 		}
-		let uri = format!("seg/{generation}{}.{}.m4s{suffix}", open.tag, open.segment);
-		let offset = write_parts(&mut out, &uri, &open.parts);
+		let uri = |tag: &str| format!("seg/{generation}{tag}.{}.m4s{suffix}", open.segment);
+		let offset = write_parts(&mut out, &open.tag, uri, &open.parts);
+		let uri = uri(&open.tag);
 		let _ = writeln!(
 			out,
 			"#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"{uri}\",BYTERANGE-START={offset}"
@@ -370,12 +372,14 @@ mod tests {
 
 						length: 120,
 						independent: true,
+						tag: None,
 					},
 					Part {
 						duration: Duration::from_millis(500),
 
 						length: 80,
 						independent: false,
+						tag: None,
 					},
 				],
 			}],
@@ -426,6 +430,7 @@ mod tests {
 
 					length: 123,
 					independent: true,
+					tag: None,
 				}],
 			}),
 			skip: false,
@@ -606,6 +611,7 @@ mod tests {
 					duration: Duration::from_millis(500),
 					length: 120,
 					independent: true,
+					tag: None,
 				}],
 			}],
 			finished: true,

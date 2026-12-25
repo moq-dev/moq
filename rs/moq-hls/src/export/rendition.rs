@@ -1865,6 +1865,11 @@ impl Rendition {
 		let has_open = ll && window.open.is_some();
 		#[cfg(not(feature = "server"))]
 		let has_open = false;
+		#[cfg(feature = "server")]
+		let opens = match ll && !finished {
+			true => self.inherited_opens(),
+			false => Vec::new(),
+		};
 		let inherited = self.playlist_rows(&mut window.segments);
 		// Collect only after trimming, once per owner, before the snapshot loses row ownership.
 		let mut sources = Sources::default();
@@ -1874,8 +1879,26 @@ impl Rendition {
 		if !window.segments.is_empty() || (finished && inherited.is_empty()) || has_open {
 			self.add_sources(&mut sources);
 		}
+		#[cfg(feature = "server")]
+		let inherited_open = {
+			let last = window.segments.last().or(inherited.last().map(|(_, row)| row));
+			let next = last.and_then(|row| row.segment.checked_add(1));
+			opens.into_iter().find(|(_, open)| Some(open.segment) == next)
+		};
+		#[cfg(feature = "server")]
+		if let Some((owner, _)) = &inherited_open {
+			owner.add_sources(&mut sources);
+		}
 		Ok((
-			self.snapshot_from_window(inherited, window, finished, generation, ll),
+			self.snapshot_from_window(
+				inherited,
+				window,
+				finished,
+				generation,
+				ll,
+				#[cfg(feature = "server")]
+				inherited_open,
+			),
 			sources,
 		))
 	}
@@ -1996,6 +2019,12 @@ impl Rendition {
 		inherited
 	}
 
+	/// The init its segments map once a replacement lists them, or `""` while that is not built.
+	fn inherited_map(&self) -> String {
+		self.built_init(&self.run())
+			.map_or_else(String::new, |init| init.hash.clone())
+	}
+
 	/// The snapshot listing `inherited` (see [`inherited`](Self::inherited)), then `window`.
 	///
 	/// An inherited segment maps its identity's init, or `""` while that is not built, which
@@ -2007,6 +2036,7 @@ impl Rendition {
 		finished: bool,
 		generation: Option<Arc<str>>,
 		ll: bool,
+		#[cfg(feature = "server")] inherited_open: Option<(Arc<Rendition>, segments::Open)>,
 	) -> Snapshot {
 		let media_sequence = inherited.first().map_or(window.sequence, |(_, row)| row.segment);
 		let discontinuity_sequence = inherited
@@ -2024,8 +2054,7 @@ impl Rendition {
 			.iter()
 			.map(|(rendition, row)| {
 				// Cached once built, so this is a read for every row after the first.
-				let map = rendition.built_init(&rendition.run());
-				(Some(map.map_or_else(String::new, |init| init.hash.clone())), row)
+				(Some(rendition.inherited_map()), row)
 			})
 			.chain(window.segments.iter().map(|row| (None, row)));
 		let mut previous = None;
@@ -2049,8 +2078,8 @@ impl Rendition {
 		let mut popped = None;
 		#[cfg(feature = "server")]
 		if ll && !finished {
-			while let Some((map, row)) = rows.last() {
-				if map.is_none() && row.stop && row.duration.is_zero() {
+			while let Some((_, row)) = rows.last() {
+				if row.stop && row.duration.is_zero() {
 					let cutting = rows[..rows.len() - 1]
 						.iter()
 						.rev()
@@ -2063,9 +2092,7 @@ impl Rendition {
 						continue;
 					}
 				}
-				if map.is_none()
-					&& !row.stop && index.is_listed_cutting(&generation, &row.tag, row.segment, &row.groups)
-				{
+				if !row.stop && index.is_listed_cutting(&generation, &row.tag, row.segment, &row.groups) {
 					popped = rows.pop();
 					continue;
 				}
@@ -2073,12 +2100,7 @@ impl Rendition {
 			}
 		}
 		#[cfg(feature = "server")]
-		let open_after = rows
-			.iter()
-			.rev()
-			.map(|(_, row)| row.segment)
-			.zip(window.open.as_ref().map(|open| open.segment))
-			.find(|(last, open)| last.checked_add(1) == Some(*open));
+		let next = rows.last().and_then(|(_, row)| row.segment.checked_add(1));
 		#[cfg(feature = "server")]
 		let popped_open = popped.as_ref().and_then(|(map, row)| {
 			(!finished
@@ -2127,21 +2149,25 @@ impl Rendition {
 				}
 			})
 		} else {
-			window
-				.open
-				.filter(|open| {
-					!finished
-						&& open_after.is_some_and(|(_, candidate)| candidate == open.segment)
-						&& !index.is_unavailable(&generation, &open.tag, open.segment, &open.groups)
+			let own = window.open.map(|open| (None, open));
+			let inherited = inherited_open.map(|(owner, open)| (Some(owner.inherited_map()), open));
+			own.into_iter()
+				.chain(inherited)
+				.find(|(_, open)| Some(open.segment) == next)
+				.filter(|(_, open)| {
+					!finished && !index.is_unavailable(&generation, &open.tag, open.segment, &open.groups)
 				})
-				.map(|open| super::playlist::OpenSegment {
+				.map(|(map, open)| super::playlist::OpenSegment {
 					segment: open.segment,
 					tag: open.tag.to_string(),
-					map: None,
+					map,
 					discontinuity: !leads && open.broken,
 					parts: index.get(&generation, &open.tag, open.segment, &open.groups, false),
 				})
 		};
+		// A predecessor's init that is not built can't be mapped yet.
+		#[cfg(feature = "server")]
+		let open = open.filter(|open| open.map.as_deref() != Some(""));
 		Snapshot {
 			target_duration: self.target_duration,
 			media_sequence,

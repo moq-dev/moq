@@ -917,6 +917,12 @@ impl Parts {
 		self.listed
 	}
 
+	/// Read on from part `next`, for a reader that already knows those before it.
+	#[cfg(feature = "server")]
+	pub(crate) fn resume(&mut self, next: usize) {
+		self.next = next;
+	}
+
 	/// The next part, or how the segment ended.
 	pub(crate) fn poll_cut(&mut self, waiter: &kio::Waiter) -> Poll<Result<Cutting>> {
 		let cutting = ready!(self.cut().poll_part(waiter, self.next))?;

@@ -127,7 +127,41 @@ impl Rendition {
 		if index.resets != self.live.resets() || self.live.finished() {
 			return None;
 		}
-		index.edge().or_else(|| index.listed.map(|msn| (msn, 0)))
+		let edge = |index: &Index| index.edge().or_else(|| index.listed.map(|msn| (msn, 0)));
+		// A replacement nobody requested yet indexes nothing, while its predecessor still leads.
+		edge(&index).or_else(|| {
+			self.lineage()
+				.iter()
+				.rev()
+				.filter(|previous| !previous.live.finished())
+				.find_map(|previous| {
+					let index = previous.parts.read().clone();
+					(index.resets == previous.live.resets()).then(|| edge(&index))?
+				})
+		})
+	}
+
+	/// The segments its predecessors still have open, each with its identity: the playlist keeps
+	/// listing one until that predecessor lists or drops it.
+	///
+	/// Read before the rows, so a segment listed in between is found in either.
+	pub(super) fn inherited_opens(&self) -> Vec<(Arc<Rendition>, segments::Open)> {
+		let open = |previous: Arc<Rendition>| {
+			let window = previous.live.window();
+			let open = window.open.filter(|_| !window.closed)?;
+			Some((previous, open))
+		};
+		self.lineage().into_iter().filter_map(open).collect()
+	}
+
+	/// What a predecessor's index holds of the segment `key` names.
+	fn inherited_entry(&self, key: &FetchKey) -> Option<Entry> {
+		self.lineage().iter().find_map(|previous| {
+			let index = previous.parts.read().clone();
+			(index.resets == previous.live.resets())
+				.then(|| index.entry(&key.0, &key.1, key.2, key.3).cloned())
+				.flatten()
+		})
 	}
 
 	pub(crate) fn ended(&self) -> bool {
@@ -205,8 +239,14 @@ impl Rendition {
 			if index.is_cutting_msn(last, index.open) {
 				return Poll::Pending;
 			}
-			if reload.is_some_and(|(msn, _, _)| Some(msn) == index.open) && self.built_init(&self.run()).is_none() {
-				return Poll::Pending;
+			// The open segment maps the init of whichever identity has it open.
+			if reload.is_some_and(|(msn, _, _)| Some(msn) == index.open) {
+				let opens = self.inherited_opens();
+				let inherited = opens.iter().find(|(_, open)| Some(open.segment) == index.open);
+				let owner = inherited.map_or(self, |(owner, _)| &**owner);
+				if owner.built_init(&owner.run()).is_none() {
+					return Poll::Pending;
+				}
 			}
 			let Some((msn, part, _)) = reload else {
 				return Poll::Ready(true);
@@ -263,7 +303,12 @@ impl Watch {
 		waiter: &kio::Waiter,
 		key: &FetchKey,
 		previous: Option<Entry>,
+		inherited: Option<Entry>,
 	) -> Entry {
+		// How a predecessor's cut ended needs no media, which may be gone from the cache.
+		if let Some(ended @ (Entry::Whole(_) | Entry::Unavailable)) = inherited {
+			return ended;
+		}
 		let mut parts = match previous {
 			Some(Entry::Cutting(parts)) => parts,
 			Some(done) => return done,
@@ -283,6 +328,14 @@ impl Watch {
 		let Some(reader) = self.readers.get_mut(key) else {
 			return Entry::Unavailable;
 		};
+		// Parts it already listed stay listed while this reader catches up. Every reader cuts the
+		// same ones, so this one goes on after them.
+		if let Some(Entry::Cutting(ahead)) = inherited
+			&& ahead.len() > parts.len()
+		{
+			reader.resume(ahead.len());
+			parts = ahead;
+		}
 		loop {
 			match reader.poll_cut(waiter) {
 				Poll::Ready(Ok(Cutting::Part(part))) => {
@@ -296,6 +349,7 @@ impl Watch {
 						duration: part.duration,
 						independent: part.independent,
 						length: part.bytes.len() as u64,
+						tag: None,
 					};
 					parts.push(part);
 				}
@@ -321,9 +375,11 @@ impl kio::Task for Watch {
 		rendition.live.observe(waiter);
 		for previous in rendition.lineage() {
 			previous.live.observe(waiter);
+			let _ = previous.parts.poll_ref(waiter, |_| Poll::<()>::Pending);
 		}
 		let generation = rendition.generation();
 		let mut window = rendition.live.window();
+		let opens = rendition.inherited_opens();
 		let inherited = rendition.playlist_rows(&mut window.segments);
 		let rows: Vec<_> = inherited
 			.iter()
@@ -347,22 +403,24 @@ impl kio::Task for Watch {
 		let recent = recent(boundary, rows.iter().rev().map(|row| row.duration));
 		for row in rows.iter().rev().take(recent) {
 			if !row.stop {
-				wanted.push((generation.clone(), row.tag.clone(), row.segment, row.groups.first()));
+				let key = (generation.clone(), row.tag.clone(), row.segment, row.groups.first());
+				wanted.push((key, row.original.clone()));
 			}
 		}
 		wanted.reverse();
-		let open_adjacent = window.open.as_ref().is_some_and(|open| {
-			rows.last()
-				.is_some_and(|row| row.segment.checked_add(1) == Some(open.segment))
-		});
-		if !window.ended
-			&& open_adjacent
-			&& let Some(ref open) = window.open
-		{
-			wanted.push((generation.clone(), open.tag.clone(), open.segment, open.groups.first()));
+		let last = rows.last().map(|row| row.segment);
+		let open = window
+			.open
+			.iter()
+			.chain(opens.iter().map(|(_, open)| open))
+			.find(|open| last.and_then(|last| last.checked_add(1)) == Some(open.segment))
+			.filter(|_| !window.ended);
+		if let Some(open) = open {
 			next.open = Some(open.segment);
+			let key = (generation.clone(), open.tag.clone(), open.segment, open.groups.first());
+			wanted.push((key, None));
 		}
-		for key in wanted {
+		for (key, original) in wanted {
 			// A relabel changes no bytes, so a whole cut keeps its parts even once its media is gone.
 			// One still cutting starts over, as its reader is keyed by the old label.
 			let relabeled = || {
@@ -376,7 +434,28 @@ impl kio::Task for Watch {
 				.or_else(relabeled)
 				.filter(|_| prior.resets == window.resets)
 				.cloned();
-			let entry = self.advance(&rendition, waiter, &key, previous);
+			let inherited = rendition.inherited_entry(&key).or_else(|| {
+				// Cut short, it keeps the parts listed while it was open at the URL that still serves them.
+				let tag = original?;
+				let key = (key.0.clone(), tag.clone(), key.2, key.3);
+				let own = prior.entry(&key.0, &key.1, key.2, key.3);
+				let own = own.filter(|_| prior.resets == window.resets).cloned();
+				let Entry::Cutting(mut parts) = own.or_else(|| rendition.inherited_entry(&key))? else {
+					return None;
+				};
+				for part in &mut parts {
+					part.tag = Some(tag.clone());
+				}
+				Some(Entry::Cutting(parts))
+			});
+			let mut entry = self.advance(&rendition, waiter, &key, previous, inherited.clone());
+			// The predecessor still cuts its open segment from groups it read before they were gone.
+			if entry == Entry::Unavailable
+				&& next.open == Some(key.2)
+				&& let Some(cutting @ Entry::Cutting(_)) = inherited
+			{
+				entry = cutting;
+			}
 			if let Some(first) = entry.parts().first()
 				&& first.duration >= rendition.part_step()
 			{
@@ -385,7 +464,7 @@ impl kio::Task for Watch {
 			}
 			next.cuts.insert(key, entry);
 		}
-		next.listed = rows.last().map(|row| row.segment);
+		next.listed = last;
 		self.readers
 			.retain(|key, _| matches!(next.cuts.get(key), Some(Entry::Cutting(_))));
 		next.finished = window.ended && self.readers.is_empty();
