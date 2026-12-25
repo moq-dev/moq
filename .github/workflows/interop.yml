@@ -225,7 +225,8 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-      # A job that recorded nothing still has its steps and result in the report.
+      # Fail when no records were written, even if every suite passed: the report joins them
+      # with wire-compat's, so it would otherwise pass on those alone.
       - name: Upload results
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -233,7 +234,7 @@ jobs:
           name: interop-results
           path: ${{ runner.temp }}/moq-test-runs/results.jsonl
           retention-days: 7
-          if-no-files-found: ignore
+          if-no-files-found: error
 
   # Compares this checkout with the published packages, on main (nightly or on demand):
   # the last chance to catch a break against them before it ships. It installs npm
