@@ -65,6 +65,9 @@ pub(crate) struct Record {
 	fold_wait: u64,
 	/// Whether the reader is still within [`MAX_GAPS`].
 	room: Room,
+	/// A limit below [`MAX_GAPS`], so a test passes it without thousands of groups.
+	#[cfg(test)]
+	few_gaps: Option<usize>,
 	/// Conservative hint that `reported` may hold a `Report::Stale` entry, letting hot reads
 	/// skip scanning `reported` when none exists.
 	stale_reports: bool,
@@ -557,6 +560,23 @@ impl Record {
 			.collect()
 	}
 
+	/// The most [`Gap::Open`] gaps this reader may leave: [`MAX_GAPS`].
+	fn max_gaps(&self) -> usize {
+		#[cfg(test)]
+		if let Some(limit) = self.few_gaps {
+			return limit;
+		}
+		MAX_GAPS
+	}
+
+	/// Lower the limit [`MAX_GAPS`] sets to `limit`, before the reader settles anything.
+	#[cfg(test)]
+	pub(super) fn limit_gaps(&mut self, limit: usize) {
+		assert_eq!(self.runs(), 0, "the reader already settled a run");
+		self.few_gaps = Some(limit);
+		self.room = Room::Within { count_at: limit };
+	}
+
 	/// Settle each of `gaps` that is [`Gap::Given`], as a drop to report when the reader
 	/// `reports`, and end the reader once more than [`MAX_GAPS`] are [`Gap::Open`]. Otherwise
 	/// they are counted again only once the record could hold that many: no sooner than a quarter
@@ -572,7 +592,7 @@ impl Record {
 			}
 		}
 		let runs = self.runs() as usize;
-		self.room = match MAX_GAPS.checked_sub(open) {
+		self.room = match self.max_gaps().checked_sub(open) {
 			Some(left) => Room::Within {
 				count_at: runs + left.max(runs / 4),
 			},

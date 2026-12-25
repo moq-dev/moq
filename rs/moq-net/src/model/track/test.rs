@@ -32040,6 +32040,12 @@ fn reuse_ignores_provisional_fill_info() {
 	}
 }
 
+/// The gap limit these tests give a reader in place of [`MAX_GAPS`](super::super::record::MAX_GAPS),
+/// which takes thousands of groups to pass. `resume`'s
+/// `unnamed_gaps_past_the_limit_end_a_front_reader` passes the real one.
+#[cfg(feature = "async")]
+const FEW_GAPS: u64 = 256;
+
 /// Read and report every group of a received feed whose groups sit two starts apart, naming the
 /// start between each two when `named`, until the reader fails. Returns how many it read, the most
 /// runs its record billed, and why it ended.
@@ -32049,6 +32055,7 @@ fn read_every_other_start(groups: u64, named: bool) -> (u64, u64, Option<Error>)
 	producer.received();
 	producer.proven();
 	let mut subscriber = producer.subscribe(Subscription::default().with_max(None));
+	subscriber.record_mut().limit_gaps(FEW_GAPS as usize);
 	let mut most = 0;
 	for n in 0..groups {
 		let key = 2 * n;
@@ -32075,7 +32082,7 @@ fn read_every_other_start(groups: u64, named: bool) -> (u64, u64, Option<Error>)
 #[test]
 #[cfg(feature = "async")]
 fn unnamed_gaps_past_the_limit_end_a_reader() {
-	let limit = super::super::record::MAX_GAPS as u64;
+	let limit = FEW_GAPS;
 	let (read, most, err) = read_every_other_start(2 * limit, false);
 	let err = err.expect("the reader ends");
 	assert!(err.transient(), "{err} is worth asking the same source again");
@@ -32093,8 +32100,8 @@ fn unnamed_gaps_past_the_limit_end_a_reader() {
 #[test]
 #[cfg(feature = "async")]
 fn a_long_backlog_leaves_no_open_gap() {
-	// Past the limit by more than a count may lag, and by the skips the track retains.
-	let groups = super::super::record::MAX_GAPS as u64 * 7 / 4;
+	// Past the skips the track retains, by more than the limit and what a count may lag it.
+	let groups = MAX_FINAL_RUNS as u64 + 2 * FEW_GAPS;
 	let (producer, _pool) = pooled_producer(1 << 40);
 	producer.received();
 	producer.proven();
@@ -32111,6 +32118,7 @@ fn a_long_backlog_leaves_no_open_gap() {
 		let _unanswered = fills.then(|| producer.requests());
 		let mut subscriber =
 			producer.subscribe(Subscription::default().with_ranges([Range::from(Start::Oldest).with_order(order)]));
+		subscriber.record_mut().limit_gaps(FEW_GAPS as usize);
 		let mut read = 0;
 		loop {
 			// One drop a group, as a publisher forwards them.
@@ -32140,12 +32148,13 @@ fn a_long_backlog_leaves_no_open_gap() {
 #[test]
 #[cfg(feature = "async")]
 fn unnamed_gaps_in_a_backlog_end_its_reader() {
-	let groups = 3 * super::super::record::MAX_GAPS as u64;
+	let groups = 3 * FEW_GAPS;
 	let (mut producer, _pool) = pooled_producer(1 << 40);
 	producer.received();
 	producer.proven();
 	let _unanswered = producer.requests();
 	let mut subscriber = producer.subscribe(Subscription::default().with_ranges([Range::from(Start::Oldest)]));
+	subscriber.record_mut().limit_gaps(FEW_GAPS as usize);
 	producer.start_at(2 * groups).unwrap();
 	for n in 0..groups {
 		let frame = Frame::new(Timestamp::from_millis(2 * n).unwrap(), &b"x"[..]);

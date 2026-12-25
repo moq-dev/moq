@@ -179,6 +179,8 @@ impl Producer {
 			written: 0,
 			largest: 0,
 			overflowed: false,
+			#[cfg(test)]
+			small_tail: None,
 			charge,
 			timeline: Timeline::Empty,
 			origin: Origin::Unchecked,

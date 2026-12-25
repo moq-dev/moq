@@ -4,12 +4,8 @@ fn url(value: &str) -> Url {
 	value.parse().expect("valid url")
 }
 
-fn refused(res: Result<Option<Url>, Failure>) -> bool {
-	matches!(res, Err(Failure::Refused(_)))
-}
-
-/// A peer must not be able to redirect us somewhere we could not already
-/// reach. IPv4-mapped and link-local forms are the easy ones to miss.
+/// The classifier behind the guard against a peer redirecting us somewhere it could not reach.
+/// IPv4-mapped and link-local forms are the easy ones to miss.
 #[test]
 fn local_targets_are_recognized() {
 	// Shared with js/net's endpoint test, so the two classifiers cannot drift.
@@ -23,99 +19,100 @@ fn local_targets_are_recognized() {
 	for case in cases {
 		assert_eq!(is_local(&url(&case.url)), case.local, "{}", case.url);
 	}
-
-	// A public endpoint may not redirect us inward, but a local one may stay local.
-	let public = url("https://relay.example/");
-	let localhost = url("https://127.0.0.1:4443/");
-	assert!(refused(Redirect::Follow.target(
-		"https://[::ffff:127.0.0.1]/",
-		&public,
-		false
-	)));
-	assert!(refused(Redirect::Follow.target(
-		"moqt://127.1/",
-		&url("moqt://relay.example/"),
-		false
-	)));
-	assert_eq!(
-		Redirect::Follow
-			.target("https://127.0.0.1:9999/", &localhost, false)
-			.unwrap()
-			.unwrap()
-			.port(),
-		Some(9999)
-	);
+	// Native schemes classify address literals even when the URL parser returns a domain.
+	for (value, local) in [
+		("tcp://169.254.169.254/", true),
+		("moql://10.0.0.1/", true),
+		("moqt://[::1]/", true),
+		("moql://[2606:4700::1]/", false),
+		("tcp://relay.example/", false),
+	] {
+		assert_eq!(is_local(&url(value)), local, "{value}");
+	}
 }
 
-/// The scheme ranking is what stops a peer from quietly moving us off an
-/// encrypted transport. An unknown scheme ranks lowest so a classification we
-/// forgot to add is refused rather than trusted.
+/// The scheme ranking is what stops a peer from quietly moving us off an encrypted transport,
+/// and a certificate pin covers the encrypted ones alone. An unknown scheme ranks lowest so a
+/// classification we forgot to add is refused rather than trusted, and `unix` is a different
+/// reachability class, not an upgrade over a network transport.
 #[test]
 fn scheme_tiers_rank_encrypted_above_plaintext() {
-	for scheme in ["https", "moqt", "moql", "wss", "tls"] {
-		assert_eq!(scheme_tier(scheme), 2, "{scheme} is encrypted");
-	}
-	for scheme in ["tcp", "ws", "http"] {
-		assert_eq!(scheme_tier(scheme), 1, "{scheme} is plaintext");
-	}
-	// `unix` is not an upgrade over a network transport, it is a different
-	// reachability class, so it must not outrank one.
-	for scheme in ["unix", "gopher", ""] {
-		assert_eq!(scheme_tier(scheme), 0, "{scheme} is unclassified");
-	}
-}
-
-/// A redirect may hold the scheme or improve it, never weaken it. A downgrade
-/// is a refusal, not a reason to redial the address the peer is leaving.
-#[test]
-fn target_refuses_a_scheme_downgrade() {
-	let secure = url("https://relay.example/");
-	let plain = url("http://relay.example/");
-
-	assert!(refused(Redirect::Follow.target(
-		"http://other.example/",
-		&secure,
-		false
-	)));
-	assert!(refused(Redirect::Follow.target("unix:///tmp/moq.sock", &secure, false)));
-
-	// Same tier and upgrades are followed.
-	let same = url("https://other.example/");
-	assert_eq!(
-		Redirect::Follow
-			.target("https://other.example/", &secure, false)
-			.unwrap(),
-		Some(same.clone())
-	);
-	assert_eq!(
-		Redirect::Follow
-			.target("https://other.example/", &plain, false)
-			.unwrap(),
-		Some(same)
-	);
-}
-
-/// Native schemes must classify address literals even when the URL parser returns a domain.
-#[test]
-fn a_non_special_scheme_classifies_its_literal_host() {
-	for url in [
-		"moqt://127.0.0.1/",
-		"moql://10.0.0.1/",
-		"tcp://169.254.169.254/",
-		"moqt://[::1]/",
-		"moqt://[::ffff:127.0.0.1]/",
+	for (tier, schemes) in [
+		(2, &["https", "moqt", "moql", "wss", "tls"][..]),
+		(1, &["tcp", "ws", "http"]),
+		(0, &["unix", "gopher", ""]),
 	] {
-		assert!(is_local(&url.parse().unwrap()), "{url} should be local");
+		for scheme in schemes {
+			assert_eq!(scheme_tier(scheme), tier, "{scheme}");
+			assert_eq!(encrypted(scheme), tier == 2, "{scheme}");
+		}
 	}
-	for url in ["moqt://8.8.8.8/", "moql://[2606:4700::1]/", "tcp://relay.example/"] {
-		assert!(!is_local(&url.parse().unwrap()), "{url} should not be local");
-	}
+}
 
-	let public = url("moqt://relay.example/");
-	assert!(
-		refused(Redirect::Follow.target("moqt://169.254.169.254/", &public, false)),
-		"a literal local target is refused whatever the scheme"
-	);
+/// What each policy does with the URI a peer names. One it will not follow is a refusal that
+/// ends the loop, rather than a quiet fallback to redialing the address the peer is leaving.
+#[test]
+fn a_redirect_is_followed_ignored_or_refused() {
+	#[derive(Clone, Copy, Debug, PartialEq)]
+	enum Want {
+		/// Dial the URI the peer named, even one it already serves from.
+		Moves,
+		/// Keep the current targets.
+		Stays,
+		Refused,
+	}
+	use Redirect::{Follow, Ignore, SameHost};
+	use Want::{Moves, Refused, Stays};
+
+	let relay = "https://relay.example/";
+	let native = "moqt://relay.example/";
+	let pinned = |policy, current, uri, want| (policy, current, uri, true, want);
+	let any = |policy, current, uri, want| (policy, current, uri, false, want);
+	for (policy, current, uri, pin, want) in [
+		// Without a URI, or with a policy that ignores it, nothing changes.
+		any(Follow, relay, "", Stays),
+		any(Ignore, relay, "https://relay.example:5443/", Stays),
+		any(Follow, relay, "not a url", Refused),
+		any(Ignore, relay, "not a url", Refused),
+		// The scheme holds or improves, never weakens.
+		any(Follow, relay, "https://other.example/", Moves),
+		any(Follow, "http://relay.example/", "https://other.example/", Moves),
+		any(Follow, relay, "http://relay.example/", Refused),
+		any(Follow, relay, "http://other.example/", Refused),
+		any(Follow, relay, "unix:///tmp/moq.sock", Refused),
+		// A public endpoint may not send us inward, whatever the scheme, but a local one may stay
+		// local.
+		any(Follow, relay, "https://127.0.0.1/", Refused),
+		any(Follow, relay, "https://[::ffff:127.0.0.1]/", Refused),
+		any(Follow, native, "moqt://127.1/", Refused),
+		any(Follow, native, "moqt://169.254.169.254/", Refused),
+		any(Follow, "https://127.0.0.1:4443/", "https://127.0.0.1:9999/", Moves),
+		// `SameHost` moves between ports on the endpoint we chose, but not onto another host.
+		any(SameHost, relay, relay, Moves),
+		any(SameHost, relay, "https://relay.example:5443/", Moves),
+		any(
+			SameHost,
+			"https://relay.example:4443/",
+			"https://relay.example:5443/",
+			Moves,
+		),
+		any(SameHost, relay, "https://other.example/", Refused),
+		// A certificate pin verifies only its own host, and a plaintext dial never consulted it.
+		pinned(Follow, relay, "https://relay.example:5443/", Moves),
+		pinned(Follow, relay, "https://other.example/", Refused),
+		pinned(Follow, "tcp://relay.example:1/", "tcp://other.example:1/", Moves),
+	] {
+		let got = match policy.target(uri, &url(current), pin) {
+			Ok(Some(target)) => {
+				assert_eq!(target, url(uri));
+				Moves
+			}
+			Ok(None) => Stays,
+			Err(Failure::Refused(_)) => Refused,
+			Err(err) => panic!("{policy:?} {current} -> {uri}: {err}"),
+		};
+		assert_eq!(got, want, "{policy:?} {current} -> {uri}, pinned: {pin}");
+	}
 }
 
 /// The reachability guard reads the URL, so it cannot see a local address
@@ -126,9 +123,6 @@ fn a_non_special_scheme_classifies_its_literal_host() {
 #[test]
 fn a_peer_named_host_is_refused_by_default() {
 	let public = url("https://relay.example/");
-
-	// The bypass: a name is not local on its face, so the reachability guard
-	// passes it through whatever it resolves to.
 	let rebindable = url("https://rebind.attacker.example/");
 	assert!(!is_local(&rebindable), "a hostname is never classified as local");
 	assert_eq!(
@@ -137,112 +131,14 @@ fn a_peer_named_host_is_refused_by_default() {
 		"Follow is explicit trust: it dials the name the peer chose"
 	);
 
-	// So the default refuses the host change instead of trying to judge it.
 	assert_eq!(Redirect::default(), Redirect::SameHost);
+	assert_eq!(super::super::Handover::default().redirect, Redirect::SameHost);
 	assert!(
-		refused(Redirect::default().target(rebindable.as_str(), &public, false)),
+		matches!(
+			Redirect::default().target(rebindable.as_str(), &public, false),
+			Err(Failure::Refused(_))
+		),
 		"a peer-named host is refused without resolving it"
-	);
-	assert_eq!(
-		super::super::Handover::default().redirect,
-		Redirect::SameHost,
-		"and the default config carries that default"
-	);
-}
-
-/// Only an explicit URI can assign, and one the policy will not follow is an
-/// error rather than a quiet fallback: the loop ends on it instead of redialing.
-#[test]
-fn only_an_accepted_redirect_replaces_the_targets() {
-	let current = url("https://relay.example/");
-
-	// No URI, or a policy that ignores it: keep the current targets.
-	assert_eq!(Redirect::Follow.target("", &current, false).unwrap(), None);
-	assert_eq!(
-		Redirect::Ignore
-			.target("https://relay.example:5443/", &current, false)
-			.unwrap(),
-		None
-	);
-
-	// An explicit URI the policy will not follow is refused.
-	for (policy, uri) in [
-		(Redirect::SameHost, "https://other.example/"),
-		(Redirect::Follow, "not a url"),
-		(Redirect::Ignore, "not a url"),
-		(Redirect::Follow, "http://relay.example/"),
-		(Redirect::Follow, "https://127.0.0.1/"),
-	] {
-		assert!(refused(policy.target(uri, &current, false)), "{policy:?}: {uri}");
-	}
-
-	// An explicit assignment remains an assignment even if its URL is unchanged.
-	assert_eq!(
-		Redirect::SameHost.target(current.as_str(), &current, false).unwrap(),
-		Some(current.clone())
-	);
-	let moved = "https://relay.example:5443/";
-	assert_eq!(
-		Redirect::SameHost.target(moved, &current, false).unwrap(),
-		Some(url(moved))
-	);
-}
-
-/// A fingerprint is a Rustls check, installed only on encrypted dials. Schemes that
-/// never install that verifier must not inherit the pin.
-#[test]
-fn a_certificate_pin_only_covers_encrypted_schemes() {
-	for scheme in ["https", "wss", "moqt", "moql", "tls"] {
-		assert!(encrypted(scheme), "{scheme}");
-	}
-	for scheme in ["http", "ws", "tcp", "unix"] {
-		assert!(!encrypted(scheme), "{scheme}");
-	}
-	assert_eq!(
-		Redirect::Follow
-			.target("tcp://other.example:1/", &url("tcp://relay.example:1/"), true)
-			.unwrap(),
-		Some(url("tcp://other.example:1/")),
-		"a plaintext dial never consulted the pin"
-	);
-}
-
-/// A certificate pin verifies only the host it was configured for, so it
-/// refuses a host change even when the policy would follow one.
-#[test]
-fn a_certificate_pin_holds_the_host() {
-	let current = url("https://relay.example/");
-	assert!(refused(Redirect::Follow.target(
-		"https://other.example/",
-		&current,
-		true
-	)));
-	let moved = "https://relay.example:5443/";
-	assert_eq!(
-		Redirect::Follow.target(moved, &current, true).unwrap(),
-		Some(url(moved))
-	);
-}
-
-/// `SameHost` lets a peer move us between ports or schemes on the endpoint we
-/// already chose, but not onto a different host.
-#[test]
-fn same_host_follows_a_port_not_a_host() {
-	let current = url("https://relay.example:4443/");
-
-	assert!(
-		refused(Redirect::SameHost.target("https://elsewhere.example/", &current, false)),
-		"another host is refused"
-	);
-
-	let moved = Redirect::SameHost
-		.target("https://relay.example:5443/", &current, false)
-		.unwrap()
-		.unwrap();
-	assert_eq!(
-		moved.port(),
-		Some(5443),
-		"a different port on the same host is followed"
 	);
 }
 

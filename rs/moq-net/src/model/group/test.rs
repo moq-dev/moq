@@ -1463,19 +1463,30 @@ fn a_long_group_sheds_its_front() {
 	assert!(live.read_frame().now_or_never().unwrap().unwrap().is_none());
 }
 
+/// A live-tail cap that takes thousands of writes to fill rather than the hundreds of thousands
+/// [`MAX_CACHE_BYTES`] does, yet holds many segments of slots.
+const SMALL_TAIL: u64 = 256 * 1024;
+
+/// A group that sheds past [`SMALL_TAIL`]. [`a_long_group_sheds_its_front`] covers the real cap.
+fn small_tailed() -> Producer {
+	let producer = Info { start: 0 }.produce();
+	producer.handle.state.write().ok().unwrap().small_tail = Some(SMALL_TAIL);
+	producer
+}
+
 /// Empty frames still cost their slot, so a group of them sheds its front too.
 #[test]
-#[cfg_attr(miri, ignore = "fills the 32 MiB group tail, past Miri's 15-minute cap")]
+#[cfg_attr(miri, ignore = "each write takes Miri ~30 ms, so thousands run past its SLOW mark")]
 fn empty_frames_shed_by_their_slots() {
-	let mut producer = Info { start: 0 }.produce();
+	let mut producer = small_tailed();
 	let slot = size_of::<Entry>();
-	let count = 2 * MAX_CACHE_BYTES as usize / slot;
+	let count = 2 * SMALL_TAIL as usize / slot;
 	for _ in 0..count {
 		producer.write_frame(Frame::new(Timestamp::ZERO, Bytes::new())).unwrap();
 	}
 	let state = producer.handle.state.read();
 	assert!(state.held() > 0, "the front was shed");
-	assert!(state.slots() <= MAX_CACHE_BYTES, "{} bytes of slots", state.slots());
+	assert!(state.slots() <= SMALL_TAIL, "{} bytes of slots", state.slots());
 	assert!(state.outcome.error().is_none());
 }
 
@@ -1483,14 +1494,11 @@ fn empty_frames_shed_by_their_slots() {
 /// really frees: it holds the tail within one eviction's worth of the cap, and never past
 /// it, even as the log reserves its next segment.
 #[test]
-#[cfg_attr(miri, ignore = "fills the 32 MiB group tail, past Miri's 15-minute cap")]
+#[cfg_attr(miri, ignore = "each write takes Miri ~30 ms, so thousands run past its SLOW mark")]
 fn frames_shed_only_what_a_growing_log_needs() {
-	const ENTRIES: usize = 1 << 16;
-	let payload = (MAX_CACHE_BYTES as usize / ENTRIES)
-		.saturating_sub(size_of::<Entry>())
-		.max(1);
-	let count = 2 * MAX_CACHE_BYTES as usize / (payload + size_of::<Entry>());
-	let mut producer = Info { start: 0 }.produce();
+	let payload = 512 - size_of::<Entry>();
+	let count = 2 * SMALL_TAIL as usize / (payload + size_of::<Entry>());
+	let mut producer = small_tailed();
 	// The most one shed frame frees: a whole segment, with the frame's payload.
 	let step = SEGMENT_HEAP + payload as u64 + 1;
 	let payload = Bytes::from(vec![0; payload]);
@@ -1503,9 +1511,9 @@ fn frames_shed_only_what_a_growing_log_needs() {
 			continue;
 		}
 		let held = state.tail() + state.slots();
-		assert!(held <= MAX_CACHE_BYTES, "{held} bytes held past the cap");
+		assert!(held <= SMALL_TAIL, "{held} bytes held past the cap");
 		assert!(
-			held + step > MAX_CACHE_BYTES,
+			held + step > SMALL_TAIL,
 			"{held} bytes held: shed more than the cap needed"
 		);
 	}
@@ -1515,10 +1523,10 @@ fn frames_shed_only_what_a_growing_log_needs() {
 /// Batches of empty frames count their new slots too, so they shed the front as
 /// single writes do.
 #[test]
-#[cfg_attr(miri, ignore = "fills the 32 MiB group tail, past Miri's 15-minute cap")]
+#[cfg_attr(miri, ignore = "each write takes Miri ~30 ms, so thousands run past its SLOW mark")]
 fn empty_frame_batches_shed_by_their_slots() {
-	let mut producer = Info { start: 0 }.produce();
-	let count = 2 * MAX_CACHE_BYTES as usize / size_of::<Entry>();
+	let mut producer = small_tailed();
+	let count = 2 * SMALL_TAIL as usize / size_of::<Entry>();
 	for _ in 0..count / 64 {
 		let mut batch = frame::Buffer::<64>::new();
 		for _ in 0..64 {
@@ -1528,7 +1536,7 @@ fn empty_frame_batches_shed_by_their_slots() {
 	}
 	let state = producer.handle.state.read();
 	assert!(state.held() > 0, "the front was shed");
-	assert!(state.slots() <= MAX_CACHE_BYTES, "{} bytes of slots", state.slots());
+	assert!(state.slots() <= SMALL_TAIL, "{} bytes of slots", state.slots());
 	assert!(state.outcome.error().is_none());
 }
 

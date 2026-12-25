@@ -47,29 +47,14 @@ impl crate::transport::poll::SendStream for Stopped {
 
 #[kio::test]
 async fn raw_payload_stop_uses_the_negotiated_registry() {
-	for (version, expected) in [
-		(
-			crate::Version::ietf(crate::ietf::Version::Draft22),
-			Error::Stream(crate::StreamError::GoingAway),
-		),
-		(
-			crate::Version::lite(crate::lite::Version::Lite05),
-			Error::Stream(crate::StreamError::GoingAway),
-		),
+	for version in [
+		crate::Version::ietf(crate::ietf::Version::Draft22),
+		crate::Version::lite(crate::lite::Version::Lite05),
 	] {
 		let mut writer = Writer::new(Stopped(0x4), version);
 		let err = writer.write_all(&mut b"payload".as_slice()).await.unwrap_err();
 		assert!(
-			matches!(
-				(&err, &expected),
-				(
-					Error::Stream(crate::StreamError::Unknown(4)),
-					Error::Stream(crate::StreamError::Unknown(4))
-				) | (
-					Error::Stream(crate::StreamError::GoingAway),
-					Error::Stream(crate::StreamError::GoingAway)
-				)
-			),
+			matches!(err, Error::Stream(StreamError::GoingAway)),
 			"{version} decoded the STOP_SENDING with the wrong registry: {err:?}"
 		);
 	}
@@ -629,17 +614,6 @@ fn egress_counts_each_group_with_its_first_delivered_frame() {
 	assert_eq!((billed(&registry), billed_groups(&registry)), ((300, 3), 2));
 }
 
-/// A transport that cannot see acknowledgments bills the bytes the stream took.
-#[test]
-fn egress_bills_taken_payload_without_acknowledgments() {
-	let stream = Acking::unsupported();
-	let (mut writer, registry) = billing(&stream);
-	write_frame(&mut writer, 100, 100);
-	write_frame(&mut writer, 100, 60);
-	writer.poll_settle(&kio::Waiter::noop());
-	assert_eq!(billed(&registry), (160, 1));
-}
-
 /// Payload counts as transmitted once the transport sent it, to the byte, ahead of its
 /// acknowledgment: a reset keeps what went out unacknowledged as transmitted while billing
 /// none of it, and what was still queued counts neither way.
@@ -720,15 +694,18 @@ fn egress_mints_no_offset_for_a_header() {
 	assert_eq!(readout().transmitted_bytes, Some(200));
 }
 
-/// A transport that cannot see transmissions counts the payload the stream took as sent.
+/// A transport that cannot see acknowledgments or transmissions bills the bytes the stream
+/// took, and counts them as sent.
 #[test]
-fn egress_counts_taken_payload_transmitted_without_visibility() {
+fn egress_bills_taken_payload_without_visibility() {
 	let stream = Acking::unsupported();
-	let (mut writer, readout, _session) = session_billing(&stream);
+	let registry = crate::stats::Registry::new(crate::stats::Config::new());
+	let (mut writer, _session) = registered_billing(&stream, &registry);
 	write_frame(&mut writer, 100, 100);
 	write_frame(&mut writer, 100, 60);
 	writer.poll_settle(&kio::Waiter::noop());
-	let presence = readout();
+	assert_eq!(billed(&registry), (160, 1));
+	let presence = presence(&registry);
 	assert_eq!((presence.sent_bytes, presence.transmitted_bytes), (160, Some(160)));
 }
 

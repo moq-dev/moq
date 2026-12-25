@@ -228,6 +228,9 @@ pub(in crate::model) struct GroupState {
 	// Whether the live tail ever passed [`MAX_CACHE_BYTES`], so a reflyable copy nobody reads
 	// any more keeps only [`FLOOR`] of it: a pool shed of its front alone never sets it.
 	pub(super) overflowed: bool,
+	// A live-tail cap below [`MAX_CACHE_BYTES`], so a test sheds without filling the real one.
+	#[cfg(test)]
+	pub(super) small_tail: Option<u64>,
 
 	// Bills payload and frame-slot growth to the track's shared cache pool, so its bytes count
 	// against the byte budget tracks evict toward.
@@ -1046,6 +1049,15 @@ impl GroupState {
 		evicted.iter().map(Entry::release).sum()
 	}
 
+	/// The most the live tail holds with its slots: [`MAX_CACHE_BYTES`].
+	fn tail_cap(&self) -> u64 {
+		#[cfg(test)]
+		if let Some(cap) = self.small_tail {
+			return cap;
+		}
+		MAX_CACHE_BYTES
+	}
+
 	/// Make room for one frame, its slot included: one that needs a new segment counts the
 	/// whole segment in this trim.
 	pub(super) fn trim_frame(&mut self, extra: u64, wanted: bool) {
@@ -1070,7 +1082,7 @@ impl GroupState {
 	pub(super) fn trim(&mut self, extra: u64, wanted: bool) {
 		let mut tail = self.tail().saturating_add(extra);
 		let mut slots = self.slots();
-		self.overflowed |= tail.saturating_add(slots) > MAX_CACHE_BYTES;
+		self.overflowed |= tail.saturating_add(slots) > self.tail_cap();
 		let floor = self.overflowed
 			&& self.reflies()
 			&& self.held.load(Ordering::Relaxed)
@@ -1078,7 +1090,7 @@ impl GroupState {
 			&& !self.returned.get().is_some_and(kio::Producer::wanted);
 		let cap = match floor {
 			true => FLOOR.saturating_add(self.warm_bytes()),
-			false => MAX_CACHE_BYTES,
+			false => self.tail_cap(),
 		};
 		if tail.saturating_add(slots) <= cap {
 			return;

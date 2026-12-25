@@ -167,48 +167,33 @@ fn a_read_tells_a_cut_stream_from_malformed_bytes() {
 	));
 }
 
-/// STOP_SENDING refuses a stream, so it must carry a stream code. Reusing the session
-/// table here would have the peer decode it against the wrong registry: `Cancel` would
-/// arrive as INTERNAL_ERROR, and `Unauthorized` as DELIVERY_TIMEOUT.
+/// STOP_SENDING refuses a stream, so it must carry a stream code: reusing the session table
+/// would have the peer decode `Cancel` as INTERNAL_ERROR, and `Unauthorized` as
+/// DELIVERY_TIMEOUT. The registry follows the negotiated protocol too: a group dropped for being
+/// old is a moq-lite code with no moq-transport value.
 #[test]
-fn abort_stops_with_a_stream_code() {
-	const VERSION: crate::lite::Version = crate::lite::Version::Lite05;
-
-	for (err, expected) in [
-		(Error::Stream(StreamError::Cancel), StreamError::Cancel.to_code()),
-		(Error::Lagged, StreamError::TooFarBehind.to_code()),
+fn abort_stops_with_the_negotiated_stream_code() {
+	let lite = crate::Version::from(crate::lite::Version::Lite05);
+	let ietf = crate::Version::from(crate::ietf::Version::Draft22);
+	for (version, err, expected) in [
+		(lite, StreamError::Cancel.into(), StreamError::Cancel.to_code()),
+		(lite, Error::Lagged, StreamError::TooFarBehind.to_code()),
 		(
-			Error::Stream(StreamError::Unauthorized),
+			lite,
+			StreamError::Unauthorized.into(),
 			StreamError::Unauthorized.to_code(),
 		),
+		(lite, StreamError::Old.into(), StreamError::Old.to_code()),
+		(ietf, StreamError::Old.into(), crate::ietf::error::INTERNAL_ERROR),
 	] {
-		let mut reader = stop_log(VERSION);
+		let mut reader = stop_log(version);
 		reader.abort(&err);
-		assert_eq!(
-			reader.stream.get_ref().stops(),
-			vec![expected],
-			"{err:?} used the wrong registry"
-		);
+		assert_eq!(reader.stream.get_ref().stops(), [expected], "{version} {err:?}");
 	}
 
-	// The two registries disagree about 0 and 1, which is what makes the mix-up silent.
+	// The registries disagree about these, which is what makes a mix-up silent.
 	assert_ne!(StreamError::Cancel.to_code(), crate::SessionError::Cancel.to_code());
-}
-
-/// And the registry follows the negotiated protocol, not just the stream direction. A
-/// group dropped for being old is a moq-lite code with no moq-transport value, so
-/// the same abort has to leave a different number on each wire.
-#[test]
-fn abort_stops_with_the_negotiated_protocols_code() {
-	let mut lite = stop_log(crate::lite::Version::Lite05);
-	lite.abort(&Error::Stream(StreamError::Old));
-
-	let mut ietf = stop_log(crate::ietf::Version::Draft22);
-	ietf.abort(&Error::Stream(StreamError::Old));
-
-	assert_eq!(lite.stream.get_ref().stops(), vec![StreamError::Old.to_code()]);
-	assert_eq!(ietf.stream.get_ref().stops(), vec![crate::ietf::error::INTERNAL_ERROR]);
-	assert_ne!(lite.stream.get_ref().stops(), ietf.stream.get_ref().stops());
+	assert_ne!(StreamError::Old.to_code(), crate::ietf::error::INTERNAL_ERROR);
 }
 
 /// A requester that walks away by dropping its reader cancels, the same code a dropped
@@ -1065,9 +1050,13 @@ fn a_paused_stream_admits_what_the_tail_holds() {
 }
 
 /// While a reader holds the group back, ingest sizes the stream's credit to the room the
-/// group has left, a frame short, since it pauses once the next frame does not fit.
+/// group has left, a frame short, since it pauses once the next frame does not fit. The window
+/// shrinks as the lease goes back, in the same step as the credit returns: a shrink after the
+/// hand back could lose the race to a grant the transport builds from the old window, and
+/// credit granted cannot be taken back, so the stream would hold more than its allowance once
+/// it pauses.
 #[test]
-fn credit_is_shaped_a_frame_short_of_the_room() {
+fn credit_returns_under_a_window_a_frame_short_of_the_room() {
 	const FRAME: usize = 1000;
 	const WINDOW: u64 = 100_000;
 
@@ -1084,51 +1073,7 @@ fn credit_is_shaped_a_frame_short_of_the_room() {
 	};
 	let mut reader = Reader::new(stream, crate::lite::Version::Lite05);
 	let noop = &kio::Waiter::noop();
-	let mut room = None;
-	for _ in 0..3 {
-		assert!(matches!(
-			reader.poll_admit(noop, &group, &info.into()),
-			Poll::Ready(Ok(()))
-		));
-		let mut frame = group.create_object(info.into()).unwrap();
-		reader.stream.chunks.push_back(Bytes::from(vec![0u8; FRAME]));
-		assert!(matches!(reader.poll_read_frame(noop, &mut frame), Poll::Ready(Ok(()))));
-		room = frame.room(WINDOW, 0);
-		group.restore(frame.finish().unwrap());
-	}
-
-	let room = room.expect("a reader holds it back");
-	assert!(room <= WINDOW - 3 * FRAME as u64, "the frames took room");
-	assert_eq!(
-		reader.stream.windows.last(),
-		Some(&(room - FRAME as u64)),
-		"a frame short, nothing more to seal between frames"
-	);
-}
-
-/// The window shrinks as the lease goes back, in the same step as the credit returns: a
-/// shrink after the hand back could lose the race to a grant the transport builds from the
-/// old window, and credit granted cannot be taken back, so the stream would hold more than
-/// its allowance once it pauses.
-#[test]
-fn the_window_shrinks_as_the_credit_returns() {
-	const FRAME: usize = 1000;
-	const WINDOW: u64 = 100_000;
-
-	let group = crate::group::Info { start: 0 }.produce();
-	let _idle = group.consume();
-	let mut group = crate::recv::Group::new(group);
-	let info = crate::frame::Info {
-		size: FRAME as u64,
-		timestamp: crate::Timestamp::ZERO,
-	};
-	let stream = Credited {
-		window: WINDOW,
-		..Default::default()
-	};
-	let mut reader = Reader::new(stream, crate::lite::Version::Lite05);
-	let noop = &kio::Waiter::noop();
-	for _ in 0..3 {
+	for taken in 1..=3 {
 		assert!(matches!(
 			reader.poll_admit(noop, &group, &info.into()),
 			Poll::Ready(Ok(()))
@@ -1139,10 +1084,9 @@ fn the_window_shrinks_as_the_credit_returns() {
 		let room = frame.room(WINDOW, 0).expect("a reader holds it back");
 		group.restore(frame.finish().unwrap());
 
-		assert_eq!(
-			reader.stream.released_under.last(),
-			Some(&Some(room - FRAME as u64)),
-			"the credit returned under the window the chunk left room for"
-		);
+		assert!(room <= WINDOW - taken * FRAME as u64, "the frames took room");
+		let short = room - FRAME as u64;
+		assert_eq!(reader.stream.released_under.last(), Some(&Some(short)));
+		assert_eq!(reader.stream.windows.last(), Some(&short), "nothing more to seal");
 	}
 }
