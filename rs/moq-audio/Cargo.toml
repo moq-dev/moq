@@ -137,7 +137,7 @@ tracing = { workspace = true }
 # no build dependency, and `capture` reads ScreenCaptureKit's PCM through the same types.
 [target.'cfg(any(target_os="macos", target_os="ios"))'.dependencies]
 objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = ["std", "AudioConverter", "AudioFormat", "objc2-core-audio-types"] }
-objc2-core-audio-types = "0.3.2"
+objc2-core-audio-types = { version = "0.3.2", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
 
 # Linux system and per-application audio, behind the `pipewire` feature: a
 # capture stream linked to the default sink's monitor or to an application's
@@ -156,7 +156,7 @@ pipewire = { version = "0.10", optional = true }
 block2 = { workspace = true, optional = true }
 dispatch2 = { workspace = true, optional = true }
 objc2 = { workspace = true, optional = true }
-objc2-av-foundation = { workspace = true, optional = true }
+objc2-av-foundation = { workspace = true, features = ["AVCaptureDevice", "AVMediaFormat", "block2"], optional = true }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGWindow"], optional = true }
 objc2-core-media = { workspace = true, features = [
     "CMSampleBuffer",
@@ -165,8 +165,15 @@ objc2-core-media = { workspace = true, features = [
     "CMSync",
     "objc2-core-audio-types",
 ], optional = true }
-objc2-foundation = { workspace = true, optional = true }
-objc2-screen-capture-kit = { workspace = true, features = ["SCStream", "SCShareableContent"], optional = true }
+objc2-foundation = { workspace = true, features = ["NSArray", "NSEnumerator", "NSError", "NSString"], optional = true }
+objc2-screen-capture-kit = { workspace = true, features = [
+    "SCShareableContent",
+    "SCStream",
+    "block2",
+    "dispatch2",
+    "libc",
+    "objc2-core-media",
+], optional = true }
 
 # Windows-only. The Media Foundation decoder MFTs (AAC, and whichever of AC-3
 # and E-AC-3 the host registers) and its AAC encoder MFT load `mfplat.dll` at

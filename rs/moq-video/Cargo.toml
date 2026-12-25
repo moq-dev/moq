@@ -114,6 +114,7 @@ render = [
     "dep:objc2-metal",
     "objc2-core-video/CVMetalTexture",
     "objc2-core-video/CVMetalTextureCache",
+    "objc2-core-video/objc2",
     "objc2-core-video/objc2-metal",
 ]
 # Screen capture on Linux via xdg-desktop-portal + PipeWire (Wayland and X11),
@@ -180,14 +181,41 @@ yuv = "0.8.14"
 # VideoToolbox codecs and CoreVideo surfaces, shared by macOS and iOS (the
 # `apple` cfg alias in build.rs).
 [target.'cfg(any(target_os="macos", target_os="ios"))'.dependencies]
-objc2-core-foundation = "0.3.2"
-objc2-core-media = { workspace = true }
-objc2-core-video = "0.3.2"
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CFArray",
+    "CFCGTypes",
+    "CFDictionary",
+    "CFNumber",
+    "CFString",
+] }
+objc2-core-media = { workspace = true, features = ["CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime", "objc2-core-video"] }
+objc2-core-video = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "bitflags",
+    "CVBase",
+    "CVBuffer",
+    "CVImageBuffer",
+    "CVPixelBuffer",
+    "CVPixelBufferPool",
+    "CVReturn",
+] }
 # MTLDevice / MTLTexture for the `render` feature's zero-copy CVPixelBuffer
 # import (CVMetalTextureCache aliases the decoder's IOSurface as a Metal texture,
 # which wgpu then adopts).
-objc2-metal = { version = "0.3.2", optional = true }
-objc2-video-toolbox = "0.3.2"
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLPixelFormat", "MTLTexture"], optional = true }
+objc2-video-toolbox = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "VTCompressionProperties",
+    "VTCompressionSession",
+    "VTDecompressionProperties",
+    "VTDecompressionSession",
+    "VTErrors",
+    "VTPixelTransferSession",
+    "VTSession",
+    "objc2-core-media",
+    "objc2-core-video",
+] }
 
 [target.'cfg(not(any(target_vendor = "apple", target_os = "windows")))'.dependencies]
 wgpu = { workspace = true, optional = true, features = ["vulkan"] }
@@ -206,8 +234,31 @@ ndk = { version = "0.9", optional = true, default-features = false, features = [
 block2 = { workspace = true, optional = true }
 dispatch2 = { workspace = true, optional = true }
 objc2 = { workspace = true, optional = true }
-objc2-av-foundation = { workspace = true, optional = true }
-objc2-foundation = { workspace = true, optional = true }
+objc2-av-foundation = { workspace = true, features = [
+    "AVCaptureDevice",
+    "AVCaptureInput",
+    "AVCaptureOutputBase",
+    "AVCaptureSession",
+    "AVCaptureSessionPreset",
+    "AVCaptureVideoDataOutput",
+    "AVError",
+    "AVMediaFormat",
+    "block2",
+    "dispatch2",
+    "objc2-core-foundation",
+    "objc2-core-media",
+    "objc2-quartz-core",
+], optional = true }
+objc2-foundation = { workspace = true, features = [
+    "NSArray",
+    "NSDictionary",
+    "NSError",
+    "NSKeyValueObserving",
+    "NSNotification",
+    "NSString",
+    "NSValue",
+    "objc2-core-foundation",
+], optional = true }
 # RPScreenRecorder, capturing this app's own screen in process. Its capture
 # call and sample types sit in the `RPBroadcastExtension` feature.
 objc2-replay-kit = { version = "0.3.2", optional = true, default-features = false, features = [
@@ -299,10 +350,54 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSImage",
     "NSImageRep",
 ] }
-objc2-av-foundation = { workspace = true }
-objc2-core-graphics = { version = "0.3.2", features = ["CGDirectDisplay"] }
-objc2-foundation = { workspace = true }
-objc2-screen-capture-kit = { workspace = true }
+objc2-av-foundation = { workspace = true, features = [
+    "AVCaptureDevice",
+    "AVCaptureInput",
+    "AVCaptureOutputBase",
+    "AVCaptureSession",
+    "AVCaptureSessionPreset",
+    "AVCaptureVideoDataOutput",
+    "AVError",
+    "AVMediaFormat",
+    "block2",
+    "dispatch2",
+    "objc2-core-media",
+] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CGBitmapContext",
+    "CGColorSpace",
+    "CGContext",
+    "CGDirectDisplay",
+    "CGError",
+    "CGEvent",
+    "CGEventSource",
+    "CGEventTypes",
+    "CGGeometry",
+    "CGImage",
+    "CGRemoteOperation",
+    "CGWindow",
+    "libc",
+] }
+objc2-foundation = { workspace = true, features = [
+    "NSArray",
+    "NSDictionary",
+    "NSError",
+    "NSKeyValueObserving",
+    "NSNotification",
+    "NSString",
+    "NSValue",
+    "objc2-core-foundation",
+] }
+objc2-screen-capture-kit = { workspace = true, features = [
+    "SCShareableContent",
+    "SCStream",
+    "block2",
+    "dispatch2",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-core-media",
+] }
 
 [target.'cfg(target_os="windows")'.dependencies]
 wgpu = { workspace = true, optional = true, features = ["dx12"] }

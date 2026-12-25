@@ -16875,12 +16875,24 @@ rec {
             name = "objc2-av-foundation";
             packageId = "objc2-av-foundation";
             optional = true;
+            usesDefaultFeatures = false;
             target = { target, features }: ("macos" == target."os" or null);
+            features = [
+              "std"
+              "AVCaptureDevice"
+              "AVMediaFormat"
+              "block2"
+            ];
           }
           {
             name = "objc2-core-audio-types";
             packageId = "objc2-core-audio-types";
+            usesDefaultFeatures = false;
             target = { target, features }: (("macos" == target."os" or null) || ("ios" == target."os" or null));
+            features = [
+              "std"
+              "CoreAudioBaseTypes"
+            ];
           }
           {
             name = "objc2-core-graphics";
@@ -16894,8 +16906,10 @@ rec {
             name = "objc2-core-media";
             packageId = "objc2-core-media";
             optional = true;
+            usesDefaultFeatures = false;
             target = { target, features }: ("macos" == target."os" or null);
             features = [
+              "std"
               "CMSampleBuffer"
               "CMBlockBuffer"
               "CMFormatDescription"
@@ -16907,16 +16921,30 @@ rec {
             name = "objc2-foundation";
             packageId = "objc2-foundation 0.3.2";
             optional = true;
+            usesDefaultFeatures = false;
             target = { target, features }: ("macos" == target."os" or null);
+            features = [
+              "std"
+              "NSArray"
+              "NSEnumerator"
+              "NSError"
+              "NSString"
+            ];
           }
           {
             name = "objc2-screen-capture-kit";
             packageId = "objc2-screen-capture-kit";
             optional = true;
+            usesDefaultFeatures = false;
             target = { target, features }: ("macos" == target."os" or null);
             features = [
-              "SCStream"
+              "std"
               "SCShareableContent"
+              "SCStream"
+              "block2"
+              "dispatch2"
+              "libc"
+              "objc2-core-media"
             ];
           }
           {
@@ -19173,13 +19201,31 @@ rec {
           {
             name = "objc2-av-foundation";
             packageId = "objc2-av-foundation";
+            usesDefaultFeatures = false;
             target = { target, features }: ("macos" == target."os" or null);
-            features = [ "objc2-core-media" ];
+            features = [
+              "std"
+              "AVAsset"
+              "AVMetadataFormat"
+              "AVMetadataItem"
+              "AVTimedMetadataGroup"
+              "block2"
+              "objc2-core-media"
+            ];
           }
           {
             name = "objc2-foundation";
             packageId = "objc2-foundation 0.3.2";
+            usesDefaultFeatures = false;
             target = { target, features }: ("macos" == target."os" or null);
+            features = [
+              "std"
+              "NSArray"
+              "NSEnumerator"
+              "NSError"
+              "NSString"
+              "NSURL"
+            ];
           }
           {
             name = "proptest";
@@ -21601,50 +21647,157 @@ rec {
             name = "objc2-av-foundation";
             packageId = "objc2-av-foundation";
             optional = true;
+            usesDefaultFeatures = false;
             target = { target, features }: ("ios" == target."os" or null);
+            features = [
+              "std"
+              "AVCaptureDevice"
+              "AVCaptureInput"
+              "AVCaptureOutputBase"
+              "AVCaptureSession"
+              "AVCaptureSessionPreset"
+              "AVCaptureVideoDataOutput"
+              "AVError"
+              "AVMediaFormat"
+              "block2"
+              "dispatch2"
+              "objc2-core-foundation"
+              "objc2-core-media"
+              "objc2-quartz-core"
+            ];
           }
           {
             name = "objc2-av-foundation";
             packageId = "objc2-av-foundation";
+            usesDefaultFeatures = false;
             target = { target, features }: ("macos" == target."os" or null);
+            features = [
+              "std"
+              "AVCaptureDevice"
+              "AVCaptureInput"
+              "AVCaptureOutputBase"
+              "AVCaptureSession"
+              "AVCaptureSessionPreset"
+              "AVCaptureVideoDataOutput"
+              "AVError"
+              "AVMediaFormat"
+              "block2"
+              "dispatch2"
+              "objc2-core-media"
+            ];
           }
           {
             name = "objc2-core-foundation";
             packageId = "objc2-core-foundation";
+            usesDefaultFeatures = false;
             target = { target, features }: (("macos" == target."os" or null) || ("ios" == target."os" or null));
+            features = [
+              "std"
+              "CFArray"
+              "CFCGTypes"
+              "CFDictionary"
+              "CFNumber"
+              "CFString"
+            ];
           }
           {
             name = "objc2-core-graphics";
             packageId = "objc2-core-graphics";
+            usesDefaultFeatures = false;
             target = { target, features }: ("macos" == target."os" or null);
-            features = [ "CGDirectDisplay" ];
+            features = [
+              "std"
+              "CGBitmapContext"
+              "CGColorSpace"
+              "CGContext"
+              "CGDirectDisplay"
+              "CGError"
+              "CGEvent"
+              "CGEventSource"
+              "CGEventTypes"
+              "CGGeometry"
+              "CGImage"
+              "CGRemoteOperation"
+              "CGWindow"
+              "libc"
+            ];
           }
           {
             name = "objc2-core-media";
             packageId = "objc2-core-media";
+            usesDefaultFeatures = false;
             target = { target, features }: (("macos" == target."os" or null) || ("ios" == target."os" or null));
+            features = [
+              "std"
+              "CMBlockBuffer"
+              "CMFormatDescription"
+              "CMSampleBuffer"
+              "CMTime"
+              "objc2-core-video"
+            ];
           }
           {
             name = "objc2-core-video";
             packageId = "objc2-core-video";
+            usesDefaultFeatures = false;
             target = { target, features }: (("macos" == target."os" or null) || ("ios" == target."os" or null));
+            features = [
+              "std"
+              "bitflags"
+              "CVBase"
+              "CVBuffer"
+              "CVImageBuffer"
+              "CVPixelBuffer"
+              "CVPixelBufferPool"
+              "CVReturn"
+            ];
           }
           {
             name = "objc2-foundation";
             packageId = "objc2-foundation 0.3.2";
             optional = true;
+            usesDefaultFeatures = false;
             target = { target, features }: ("ios" == target."os" or null);
+            features = [
+              "std"
+              "NSArray"
+              "NSDictionary"
+              "NSError"
+              "NSKeyValueObserving"
+              "NSNotification"
+              "NSString"
+              "NSValue"
+              "objc2-core-foundation"
+            ];
           }
           {
             name = "objc2-foundation";
             packageId = "objc2-foundation 0.3.2";
+            usesDefaultFeatures = false;
             target = { target, features }: ("macos" == target."os" or null);
+            features = [
+              "std"
+              "NSArray"
+              "NSDictionary"
+              "NSError"
+              "NSKeyValueObserving"
+              "NSNotification"
+              "NSString"
+              "NSValue"
+              "objc2-core-foundation"
+            ];
           }
           {
             name = "objc2-metal";
             packageId = "objc2-metal 0.3.2";
             optional = true;
+            usesDefaultFeatures = false;
             target = { target, features }: (("macos" == target."os" or null) || ("ios" == target."os" or null));
+            features = [
+              "std"
+              "MTLPixelFormat"
+              "MTLTexture"
+            ];
           }
           {
             name = "objc2-replay-kit";
@@ -21665,7 +21818,18 @@ rec {
           {
             name = "objc2-screen-capture-kit";
             packageId = "objc2-screen-capture-kit";
+            usesDefaultFeatures = false;
             target = { target, features }: ("macos" == target."os" or null);
+            features = [
+              "std"
+              "SCShareableContent"
+              "SCStream"
+              "block2"
+              "dispatch2"
+              "objc2-core-foundation"
+              "objc2-core-graphics"
+              "objc2-core-media"
+            ];
           }
           {
             name = "objc2-ui-kit";
@@ -21682,7 +21846,20 @@ rec {
           {
             name = "objc2-video-toolbox";
             packageId = "objc2-video-toolbox";
+            usesDefaultFeatures = false;
             target = { target, features }: (("macos" == target."os" or null) || ("ios" == target."os" or null));
+            features = [
+              "std"
+              "VTCompressionProperties"
+              "VTCompressionSession"
+              "VTDecompressionProperties"
+              "VTDecompressionSession"
+              "VTErrors"
+              "VTPixelTransferSession"
+              "VTSession"
+              "objc2-core-media"
+              "objc2-core-video"
+            ];
           }
           {
             name = "openh264";
@@ -21940,6 +22117,7 @@ rec {
             "dep:objc2-metal"
             "objc2-core-video/CVMetalTexture"
             "objc2-core-video/CVMetalTextureCache"
+            "objc2-core-video/objc2"
             "objc2-core-video/objc2-metal"
           ];
           "v4l2" = [ "dep:kodecs-v4l" ];
@@ -23923,7 +24101,7 @@ rec {
           }
           {
             name = "objc2-core-image";
-            packageId = "objc2-core-image 0.2.2";
+            packageId = "objc2-core-image";
             optional = true;
             usesDefaultFeatures = false;
             target = { target, features }: ("apple" == target."vendor" or null);
@@ -28667,23 +28845,6 @@ rec {
             features = [ "std" ];
           }
           {
-            name = "objc2-avf-audio";
-            packageId = "objc2-avf-audio";
-            optional = true;
-            usesDefaultFeatures = false;
-            features = [ "AVAudioSessionRoute" ];
-          }
-          {
-            name = "objc2-core-audio-types";
-            packageId = "objc2-core-audio-types";
-            optional = true;
-            usesDefaultFeatures = false;
-            features = [
-              "CoreAudioBaseTypes"
-              "objc2"
-            ];
-          }
-          {
             name = "objc2-core-foundation";
             packageId = "objc2-core-foundation";
             optional = true;
@@ -28692,31 +28853,6 @@ rec {
               "CFCGTypes"
               "CFDate"
               "objc2"
-            ];
-          }
-          {
-            name = "objc2-core-graphics";
-            packageId = "objc2-core-graphics";
-            optional = true;
-            usesDefaultFeatures = false;
-            features = [
-              "CGColor"
-              "CGContext"
-              "CGDirectDisplay"
-              "CGImage"
-              "objc2"
-            ];
-          }
-          {
-            name = "objc2-core-image";
-            packageId = "objc2-core-image 0.3.2";
-            optional = true;
-            usesDefaultFeatures = false;
-            target = { target, features }: (!("watchos" == target."os" or null));
-            features = [
-              "CIBarcodeDescriptor"
-              "CIContext"
-              "CIImage"
             ];
           }
           {
@@ -28738,45 +28874,10 @@ rec {
             ];
           }
           {
-            name = "objc2-core-video";
-            packageId = "objc2-core-video";
-            optional = true;
-            usesDefaultFeatures = false;
-            features = [
-              "CVBase"
-              "CVBuffer"
-              "CVImageBuffer"
-              "CVPixelBuffer"
-              "CVPixelBufferPool"
-              "objc2"
-            ];
-          }
-          {
             name = "objc2-foundation";
             packageId = "objc2-foundation 0.3.2";
             usesDefaultFeatures = false;
             features = [ "alloc" ];
-          }
-          {
-            name = "objc2-image-io";
-            packageId = "objc2-image-io";
-            optional = true;
-            usesDefaultFeatures = false;
-            features = [
-              "CGImageProperties"
-              "objc2"
-            ];
-          }
-          {
-            name = "objc2-media-toolbox";
-            packageId = "objc2-media-toolbox";
-            optional = true;
-            usesDefaultFeatures = false;
-            target = { target, features }: (!("watchos" == target."os" or null));
-            features = [
-              "MTAudioProcessingTap"
-              "objc2"
-            ];
           }
           {
             name = "objc2-quartz-core";
@@ -29519,174 +29620,24 @@ rec {
           "std" = [ "alloc" ];
         };
         resolvedDefaultFeatures = [
-          "AVAnimation"
           "AVAsset"
-          "AVAssetCache"
-          "AVAssetDownloadStorageManager"
-          "AVAssetDownloadTask"
-          "AVAssetExportSession"
-          "AVAssetImageGenerator"
-          "AVAssetPlaybackAssistant"
-          "AVAssetReader"
-          "AVAssetReaderOutput"
-          "AVAssetResourceLoader"
-          "AVAssetSegmentReport"
-          "AVAssetTrack"
-          "AVAssetTrackGroup"
-          "AVAssetTrackSegment"
-          "AVAssetVariant"
-          "AVAssetWriter"
-          "AVAssetWriterInput"
-          "AVAsynchronousKeyValueLoading"
-          "AVAudioBuffer"
-          "AVAudioChannelLayout"
-          "AVAudioConnectionPoint"
-          "AVAudioConverter"
-          "AVAudioEngine"
-          "AVAudioEnvironmentNode"
-          "AVAudioFile"
-          "AVAudioFormat"
-          "AVAudioIONode"
-          "AVAudioMix"
-          "AVAudioMixerNode"
-          "AVAudioMixing"
-          "AVAudioNode"
-          "AVAudioPlayer"
-          "AVAudioPlayerNode"
-          "AVAudioProcessingSettings"
-          "AVAudioRecorder"
-          "AVAudioRoutingArbiter"
-          "AVAudioSequencer"
-          "AVAudioSession"
-          "AVAudioSessionDeprecated"
-          "AVAudioSessionRoute"
-          "AVAudioSessionTypes"
-          "AVAudioSettings"
-          "AVAudioTime"
-          "AVAudioTypes"
-          "AVAudioUnit"
-          "AVAudioUnitComponent"
-          "AVAudioUnitDelay"
-          "AVAudioUnitDistortion"
-          "AVAudioUnitEQ"
-          "AVAudioUnitEffect"
-          "AVAudioUnitGenerator"
-          "AVAudioUnitMIDIInstrument"
-          "AVAudioUnitReverb"
-          "AVAudioUnitSampler"
-          "AVAudioUnitTimeEffect"
-          "AVAudioUnitTimePitch"
-          "AVAudioUnitVarispeed"
-          "AVBase"
-          "AVCameraCalibrationData"
-          "AVCaption"
-          "AVCaptionConversionValidator"
-          "AVCaptionFormatConformer"
-          "AVCaptionGroup"
-          "AVCaptionGrouper"
-          "AVCaptionRenderer"
-          "AVCaptionSettings"
-          "AVCaptureAudioDataOutput"
-          "AVCaptureAudioPreviewOutput"
-          "AVCaptureControl"
-          "AVCaptureDataOutputSynchronizer"
-          "AVCaptureDepthDataOutput"
-          "AVCaptureDeskViewApplication"
           "AVCaptureDevice"
-          "AVCaptureExternalDisplayConfigurator"
-          "AVCaptureFileOutput"
-          "AVCaptureIndexPicker"
           "AVCaptureInput"
-          "AVCaptureMetadataOutput"
-          "AVCaptureOutput"
           "AVCaptureOutputBase"
-          "AVCapturePhotoOutput"
-          "AVCaptureReactions"
           "AVCaptureSession"
           "AVCaptureSessionPreset"
-          "AVCaptureSlider"
-          "AVCaptureSpatialAudioMetadataSampleGenerator"
-          "AVCaptureStillImageOutput"
-          "AVCaptureSystemExposureBiasSlider"
-          "AVCaptureSystemPressure"
-          "AVCaptureSystemZoomSlider"
-          "AVCaptureTimecodeGenerator"
           "AVCaptureVideoDataOutput"
-          "AVCaptureVideoPreviewLayer"
-          "AVComposition"
-          "AVCompositionTrack"
-          "AVCompositionTrackSegment"
-          "AVContentKeySession"
-          "AVContinuityDevice"
-          "AVDepthData"
           "AVError"
-          "AVExternalStorageDevice"
-          "AVExternalSyncDevice"
-          "AVFAudio"
-          "AVFCapture"
-          "AVFCore"
-          "AVGeometry"
-          "AVMIDIPlayer"
           "AVMediaFormat"
-          "AVMediaSelection"
-          "AVMediaSelectionGroup"
           "AVMetadataFormat"
-          "AVMetadataIdentifiers"
           "AVMetadataItem"
-          "AVMetadataObject"
-          "AVMetrics"
-          "AVMovie"
-          "AVMovieTrack"
-          "AVOutputSettingsAssistant"
-          "AVPlaybackCoordinationMedium"
-          "AVPlaybackCoordinator"
-          "AVPlayer"
-          "AVPlayerInterstitialEventController"
-          "AVPlayerItem"
-          "AVPlayerItemIntegratedTimeline"
-          "AVPlayerItemMediaDataCollector"
-          "AVPlayerItemOutput"
-          "AVPlayerItemProtectedContentAdditions"
-          "AVPlayerItemTrack"
-          "AVPlayerLayer"
-          "AVPlayerLooper"
-          "AVPlayerMediaSelectionCriteria"
-          "AVPlayerOutput"
-          "AVPortraitEffectsMatte"
-          "AVQueuedSampleBufferRendering"
-          "AVRenderedCaptionImage"
-          "AVRouteDetector"
-          "AVSampleBufferAudioRenderer"
-          "AVSampleBufferDisplayLayer"
-          "AVSampleBufferGenerator"
-          "AVSampleBufferRenderSynchronizer"
-          "AVSampleBufferVideoRenderer"
-          "AVSampleCursor"
-          "AVSemanticSegmentationMatte"
-          "AVSpatialVideoConfiguration"
-          "AVSynchronizedLayer"
-          "AVTextStyleRule"
-          "AVTime"
           "AVTimedMetadataGroup"
-          "AVUtilities"
-          "AVVideoCompositing"
-          "AVVideoComposition"
-          "AVVideoPerformanceMetrics"
-          "AVVideoSettings"
           "alloc"
           "bitflags"
           "block2"
-          "default"
           "dispatch2"
-          "objc2-avf-audio"
-          "objc2-core-audio-types"
           "objc2-core-foundation"
-          "objc2-core-graphics"
-          "objc2-core-image"
           "objc2-core-media"
-          "objc2-core-video"
-          "objc2-image-io"
-          "objc2-media-toolbox"
           "objc2-quartz-core"
           "std"
         ];
@@ -29922,7 +29873,6 @@ rec {
         };
         resolvedDefaultFeatures = [
           "AVAudioSession"
-          "AVAudioSessionRoute"
           "AVAudioSessionTypes"
           "alloc"
           "bitflags"
@@ -30621,11 +30571,9 @@ rec {
           "std" = [ "alloc" ];
         };
         resolvedDefaultFeatures = [
-          "AudioSessionTypes"
           "CoreAudioBaseTypes"
           "alloc"
           "bitflags"
-          "default"
           "objc2"
           "std"
         ];
@@ -31219,13 +31167,6 @@ rec {
             features = [ "std" ];
           }
           {
-            name = "block2";
-            packageId = "block2 0.6.2";
-            optional = true;
-            usesDefaultFeatures = false;
-            features = [ "alloc" ];
-          }
-          {
             name = "dispatch2";
             packageId = "dispatch2";
             optional = true;
@@ -31257,14 +31198,6 @@ rec {
             usesDefaultFeatures = false;
             target = { target, features }: (!("watchos" == target."os" or null));
             features = [ "IOSurfaceRef" ];
-          }
-          {
-            name = "objc2-metal";
-            packageId = "objc2-metal 0.3.2";
-            optional = true;
-            usesDefaultFeatures = false;
-            target = { target, features }: (!("watchos" == target."os" or null));
-            features = [ "MTLDevice" ];
           }
         ];
         features = {
@@ -31465,67 +31398,29 @@ rec {
           "std" = [ "alloc" ];
         };
         resolvedDefaultFeatures = [
-          "CGAffineTransform"
-          "CGBase"
           "CGBitmapContext"
           "CGColor"
-          "CGColorConversionInfo"
           "CGColorSpace"
           "CGContext"
-          "CGConvertColorDataWithFormat"
-          "CGDataConsumer"
-          "CGDataProvider"
           "CGDirectDisplay"
-          "CGDirectDisplayMetal"
-          "CGDirectPalette"
-          "CGDisplayConfiguration"
-          "CGDisplayFade"
-          "CGDisplayStream"
-          "CGEXRToneMappingGamma"
           "CGError"
           "CGEvent"
           "CGEventSource"
           "CGEventTypes"
           "CGFont"
-          "CGFunction"
           "CGGeometry"
-          "CGGradient"
-          "CGITUToneMapping"
           "CGImage"
-          "CGLayer"
-          "CGPDFArray"
-          "CGPDFContentStream"
-          "CGPDFContext"
-          "CGPDFDictionary"
-          "CGPDFDocument"
-          "CGPDFObject"
-          "CGPDFOperatorTable"
-          "CGPDFPage"
-          "CGPDFScanner"
-          "CGPDFStream"
-          "CGPDFString"
-          "CGPSConverter"
           "CGPath"
-          "CGPattern"
           "CGRemoteOperation"
-          "CGRenderingBufferProvider"
-          "CGSession"
-          "CGShading"
-          "CGToneMapping"
           "CGWindow"
-          "CGWindowLevel"
           "alloc"
           "bitflags"
-          "block2"
-          "default"
-          "dispatch2"
           "libc"
           "objc2"
-          "objc2-metal"
           "std"
         ];
       };
-      "objc2-core-image 0.2.2" = rec {
+      "objc2-core-image" = rec {
         crateName = "objc2-core-image";
         version = "0.2.2";
         edition = "2021";
@@ -31759,209 +31654,6 @@ rec {
           "std"
         ];
       };
-      "objc2-core-image 0.3.2" = rec {
-        crateName = "objc2-core-image";
-        version = "0.3.2";
-        edition = "2021";
-        sha256 = "01phi7cx2k32a8x45qr0y1623l2b8gg764c6isgj15rbinrn7mg5";
-        libName = "objc2_core_image";
-        dependencies = [
-          {
-            name = "objc2";
-            packageId = "objc2 0.6.5";
-            usesDefaultFeatures = false;
-            features = [ "std" ];
-          }
-          {
-            name = "objc2-foundation";
-            packageId = "objc2-foundation 0.3.2";
-            usesDefaultFeatures = false;
-            features = [ "alloc" ];
-          }
-        ];
-        features = {
-          "CIBarcodeDescriptor" = [
-            "objc2-foundation/NSData"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSUserActivity"
-          ];
-          "CIColor" = [
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "CIContext" = [
-            "objc2-foundation/NSData"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSError"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-          ];
-          "CIDetector" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSString"
-          ];
-          "CIFeature" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "CIFilter" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSData"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSError"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-          ];
-          "CIFilterBuiltins" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSAttributedString"
-            "objc2-foundation/NSData"
-            "objc2-foundation/NSString"
-          ];
-          "CIFilterConstructor" = [ "objc2-foundation/NSString" ];
-          "CIFilterGenerator" = [
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-          ];
-          "CIFilterShape" = [ "objc2-foundation/NSObject" ];
-          "CIImage" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSData"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-          ];
-          "CIImageProcessor" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSError"
-            "objc2-foundation/NSString"
-          ];
-          "CIImageProvider" = [
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSString"
-          ];
-          "CIKernel" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSData"
-            "objc2-foundation/NSError"
-            "objc2-foundation/NSString"
-          ];
-          "CIPlugIn" = [ "objc2-foundation/NSURL" ];
-          "CIRAWFilter" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSData"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-          ];
-          "CIRAWFilter_Deprecated" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSData"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-          ];
-          "CIRenderDestination" = [
-            "objc2-foundation/NSDate"
-            "objc2-foundation/NSError"
-            "objc2-foundation/NSURL"
-          ];
-          "CISampler" = [
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "CIVector" = [
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSString"
-          ];
-          "block2" = [ "dep:block2" ];
-          "default" = [
-            "std"
-            "CIBarcodeDescriptor"
-            "CIColor"
-            "CIContext"
-            "CIDetector"
-            "CIFeature"
-            "CIFilter"
-            "CIFilterBuiltins"
-            "CIFilterConstructor"
-            "CIFilterGenerator"
-            "CIFilterShape"
-            "CIImage"
-            "CIImageAccumulator"
-            "CIImageProcessor"
-            "CIImageProvider"
-            "CIKernel"
-            "CIKernelMetalLib"
-            "CIPlugIn"
-            "CIPlugInInterface"
-            "CIRAWFilter"
-            "CIRAWFilter_Deprecated"
-            "CIRenderDestination"
-            "CISampler"
-            "CIVector"
-            "CoreImageDefines"
-            "block2"
-            "objc2-core-foundation"
-            "objc2-core-graphics"
-            "objc2-core-video"
-            "objc2-image-io"
-            "objc2-metal"
-          ];
-          "gnustep-1-7" = [
-            "objc2/gnustep-1-7"
-            "block2?/gnustep-1-7"
-            "objc2-foundation/gnustep-1-7"
-          ];
-          "gnustep-1-8" = [
-            "gnustep-1-7"
-            "objc2/gnustep-1-8"
-            "block2?/gnustep-1-8"
-            "objc2-foundation/gnustep-1-8"
-          ];
-          "gnustep-1-9" = [
-            "gnustep-1-8"
-            "objc2/gnustep-1-9"
-            "block2?/gnustep-1-9"
-            "objc2-foundation/gnustep-1-9"
-          ];
-          "gnustep-2-0" = [
-            "gnustep-1-9"
-            "objc2/gnustep-2-0"
-            "block2?/gnustep-2-0"
-            "objc2-foundation/gnustep-2-0"
-          ];
-          "gnustep-2-1" = [
-            "gnustep-2-0"
-            "objc2/gnustep-2-1"
-            "block2?/gnustep-2-1"
-            "objc2-foundation/gnustep-2-1"
-          ];
-          "objc2-core-foundation" = [ "dep:objc2-core-foundation" ];
-          "objc2-core-graphics" = [ "dep:objc2-core-graphics" ];
-          "objc2-core-ml" = [ "dep:objc2-core-ml" ];
-          "objc2-core-video" = [ "dep:objc2-core-video" ];
-          "objc2-image-io" = [ "dep:objc2-image-io" ];
-          "objc2-io-surface" = [ "dep:objc2-io-surface" ];
-          "objc2-metal" = [ "dep:objc2-metal" ];
-          "objc2-open-gl" = [ "dep:objc2-open-gl" ];
-          "std" = [ "alloc" ];
-        };
-        resolvedDefaultFeatures = [
-          "CIBarcodeDescriptor"
-          "CIContext"
-          "CIImage"
-        ];
-      };
       "objc2-core-location" = rec {
         crateName = "objc2-core-location";
         version = "0.2.2";
@@ -32153,13 +31845,6 @@ rec {
             features = [ "std" ];
           }
           {
-            name = "block2";
-            packageId = "block2 0.6.2";
-            optional = true;
-            usesDefaultFeatures = false;
-            features = [ "alloc" ];
-          }
-          {
             name = "dispatch2";
             packageId = "dispatch2";
             optional = true;
@@ -32285,32 +31970,19 @@ rec {
           "std" = [ "alloc" ];
         };
         resolvedDefaultFeatures = [
-          "CMAttachment"
-          "CMAudioClock"
-          "CMAudioDeviceClock"
           "CMBase"
           "CMBlockBuffer"
-          "CMBufferQueue"
           "CMFormatDescription"
-          "CMFormatDescriptionBridge"
-          "CMMemoryPool"
-          "CMMetadata"
           "CMSampleBuffer"
-          "CMSimpleQueue"
           "CMSync"
           "CMTag"
           "CMTagCollection"
           "CMTaggedBufferGroup"
-          "CMTextMarkup"
           "CMTime"
           "CMTimeRange"
           "alloc"
           "bitflags"
-          "block2"
-          "default"
-          "dispatch2"
           "objc2"
-          "objc2-core-audio"
           "objc2-core-audio-types"
           "objc2-core-video"
           "std"
@@ -32523,13 +32195,6 @@ rec {
             features = [ "std" ];
           }
           {
-            name = "block2";
-            packageId = "block2 0.6.2";
-            optional = true;
-            usesDefaultFeatures = false;
-            features = [ "alloc" ];
-          }
-          {
             name = "objc2";
             packageId = "objc2 0.6.5";
             optional = true;
@@ -32644,28 +32309,15 @@ rec {
         resolvedDefaultFeatures = [
           "CVBase"
           "CVBuffer"
-          "CVDisplayLink"
-          "CVHostTime"
           "CVImageBuffer"
-          "CVMetalBuffer"
-          "CVMetalBufferCache"
           "CVMetalTexture"
           "CVMetalTextureCache"
-          "CVOpenGLBuffer"
-          "CVOpenGLBufferPool"
-          "CVOpenGLTexture"
-          "CVOpenGLTextureCache"
           "CVPixelBuffer"
-          "CVPixelBufferIOSurface"
           "CVPixelBufferPool"
-          "CVPixelFormatDescription"
           "CVReturn"
           "alloc"
           "bitflags"
-          "block2"
-          "default"
           "objc2"
-          "objc2-core-graphics"
           "objc2-metal"
           "std"
         ];
@@ -33519,88 +33171,6 @@ rec {
           "std"
         ];
       };
-      "objc2-image-io" = rec {
-        crateName = "objc2-image-io";
-        version = "0.3.2";
-        edition = "2021";
-        sha256 = "1sn4agws92n7rwbcch9q8slflziizwapf5x0qx67hjngk1p49c1j";
-        libName = "objc2_image_io";
-        dependencies = [
-          {
-            name = "objc2";
-            packageId = "objc2 0.6.5";
-            optional = true;
-            usesDefaultFeatures = false;
-            features = [ "std" ];
-          }
-          {
-            name = "objc2-core-foundation";
-            packageId = "objc2-core-foundation";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "objc2-core-graphics";
-            packageId = "objc2-core-graphics";
-            optional = true;
-            usesDefaultFeatures = false;
-            features = [
-              "CGDataConsumer"
-              "CGDataProvider"
-              "CGImage"
-            ];
-          }
-        ];
-        features = {
-          "CGImageAnimation" = [
-            "objc2-core-foundation/CFData"
-            "objc2-core-foundation/CFDictionary"
-            "objc2-core-foundation/CFURL"
-          ];
-          "CGImageDestination" = [
-            "objc2-core-foundation/CFArray"
-            "objc2-core-foundation/CFData"
-            "objc2-core-foundation/CFDictionary"
-            "objc2-core-foundation/CFError"
-            "objc2-core-foundation/CFURL"
-          ];
-          "CGImageMetadata" = [
-            "objc2-core-foundation/CFArray"
-            "objc2-core-foundation/CFData"
-            "objc2-core-foundation/CFDictionary"
-            "objc2-core-foundation/CFError"
-          ];
-          "CGImageSource" = [
-            "objc2-core-foundation/CFArray"
-            "objc2-core-foundation/CFData"
-            "objc2-core-foundation/CFDictionary"
-            "objc2-core-foundation/CFURL"
-          ];
-          "block2" = [ "dep:block2" ];
-          "default" = [
-            "std"
-            "CGImageAnimation"
-            "CGImageDestination"
-            "CGImageMetadata"
-            "CGImageProperties"
-            "CGImageSource"
-            "ImageIOBase"
-            "block2"
-            "objc2"
-            "objc2-core-graphics"
-          ];
-          "objc2" = [
-            "dep:objc2"
-            "objc2-core-foundation/objc2"
-            "objc2-core-graphics?/objc2"
-          ];
-          "objc2-core-graphics" = [ "dep:objc2-core-graphics" ];
-          "std" = [ "alloc" ];
-        };
-        resolvedDefaultFeatures = [
-          "CGImageProperties"
-          "objc2"
-        ];
-      };
       "objc2-io-surface" = rec {
         crateName = "objc2-io-surface";
         version = "0.3.2";
@@ -33757,70 +33327,6 @@ rec {
         resolvedDefaultFeatures = [
           "alloc"
           "std"
-        ];
-      };
-      "objc2-media-toolbox" = rec {
-        crateName = "objc2-media-toolbox";
-        version = "0.3.2";
-        edition = "2021";
-        sha256 = "0c7vh5kxa9vbv64zlyfmbjmygh80220rg45v8rqdmwqdfbggvngd";
-        libName = "objc2_media_toolbox";
-        dependencies = [
-          {
-            name = "objc2";
-            packageId = "objc2 0.6.5";
-            optional = true;
-            usesDefaultFeatures = false;
-            features = [ "std" ];
-          }
-          {
-            name = "objc2-core-audio-types";
-            packageId = "objc2-core-audio-types";
-            optional = true;
-            usesDefaultFeatures = false;
-            features = [ "CoreAudioBaseTypes" ];
-          }
-          {
-            name = "objc2-core-foundation";
-            packageId = "objc2-core-foundation";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "objc2-core-media";
-            packageId = "objc2-core-media";
-            optional = true;
-            usesDefaultFeatures = false;
-            features = [
-              "CMBase"
-              "CMFormatDescription"
-              "CMTime"
-              "CMTimeRange"
-            ];
-          }
-        ];
-        features = {
-          "default" = [
-            "std"
-            "MTAudioProcessingTap"
-            "MTFormatNames"
-            "MTProfessionalVideoWorkflow"
-            "objc2"
-            "objc2-core-audio-types"
-            "objc2-core-media"
-          ];
-          "objc2" = [
-            "dep:objc2"
-            "objc2-core-audio-types?/objc2"
-            "objc2-core-foundation/objc2"
-            "objc2-core-media?/objc2"
-          ];
-          "objc2-core-audio-types" = [ "dep:objc2-core-audio-types" ];
-          "objc2-core-media" = [ "dep:objc2-core-media" ];
-          "std" = [ "alloc" ];
-        };
-        resolvedDefaultFeatures = [
-          "MTAudioProcessingTap"
-          "objc2"
         ];
       };
       "objc2-metal 0.2.2" = rec {
@@ -34163,30 +33669,10 @@ rec {
             features = [ "alloc" ];
           }
           {
-            name = "dispatch2";
-            packageId = "dispatch2";
-            optional = true;
-            usesDefaultFeatures = false;
-            features = [
-              "alloc"
-              "objc2"
-            ];
-          }
-          {
             name = "objc2";
             packageId = "objc2 0.6.5";
             usesDefaultFeatures = false;
             features = [ "std" ];
-          }
-          {
-            name = "objc2-core-foundation";
-            packageId = "objc2-core-foundation";
-            optional = true;
-            usesDefaultFeatures = false;
-            features = [
-              "CFDate"
-              "objc2"
-            ];
           }
           {
             name = "objc2-foundation";
@@ -34648,44 +34134,11 @@ rec {
           ];
         };
         resolvedDefaultFeatures = [
-          "MTL4AccelerationStructure"
-          "MTL4Archive"
-          "MTL4ArgumentTable"
-          "MTL4BinaryFunction"
-          "MTL4BinaryFunctionDescriptor"
-          "MTL4BufferRange"
-          "MTL4CommandAllocator"
-          "MTL4CommandBuffer"
-          "MTL4CommandEncoder"
-          "MTL4CommandQueue"
-          "MTL4CommitFeedback"
-          "MTL4Compiler"
-          "MTL4CompilerTask"
-          "MTL4ComputeCommandEncoder"
-          "MTL4ComputePipeline"
-          "MTL4Counters"
-          "MTL4FunctionDescriptor"
-          "MTL4LibraryDescriptor"
-          "MTL4LibraryFunctionDescriptor"
-          "MTL4LinkingDescriptor"
-          "MTL4MachineLearningCommandEncoder"
-          "MTL4MachineLearningPipeline"
-          "MTL4MeshRenderPipeline"
-          "MTL4PipelineDataSetSerializer"
-          "MTL4PipelineState"
-          "MTL4RenderCommandEncoder"
-          "MTL4RenderPass"
-          "MTL4RenderPipeline"
-          "MTL4SpecializedFunctionDescriptor"
-          "MTL4StitchedFunctionDescriptor"
-          "MTL4TileRenderPipeline"
           "MTLAccelerationStructure"
           "MTLAccelerationStructureCommandEncoder"
           "MTLAccelerationStructureTypes"
           "MTLAllocation"
           "MTLArgument"
-          "MTLArgumentEncoder"
-          "MTLBinaryArchive"
           "MTLBlitCommandEncoder"
           "MTLBlitPass"
           "MTLBuffer"
@@ -34699,56 +34152,27 @@ rec {
           "MTLComputePipeline"
           "MTLCounters"
           "MTLDataType"
-          "MTLDefines"
           "MTLDepthStencil"
           "MTLDevice"
-          "MTLDeviceCertification"
           "MTLDrawable"
-          "MTLDynamicLibrary"
           "MTLEvent"
-          "MTLFence"
-          "MTLFunctionConstantValues"
-          "MTLFunctionDescriptor"
-          "MTLFunctionHandle"
-          "MTLFunctionLog"
-          "MTLFunctionStitching"
           "MTLGPUAddress"
-          "MTLHeap"
-          "MTLIOCommandBuffer"
-          "MTLIOCommandQueue"
-          "MTLIOCompressor"
-          "MTLIndirectCommandBuffer"
-          "MTLIndirectCommandEncoder"
-          "MTLIntersectionFunctionTable"
           "MTLLibrary"
-          "MTLLinkedFunctions"
-          "MTLLogState"
-          "MTLParallelRenderCommandEncoder"
           "MTLPipeline"
           "MTLPixelFormat"
-          "MTLRasterizationRate"
           "MTLRenderCommandEncoder"
           "MTLRenderPass"
           "MTLRenderPipeline"
           "MTLResidencySet"
           "MTLResource"
-          "MTLResourceStateCommandEncoder"
-          "MTLResourceStatePass"
-          "MTLResourceViewPool"
           "MTLSampler"
           "MTLStageInputOutputDescriptor"
-          "MTLTensor"
           "MTLTexture"
-          "MTLTextureViewPool"
           "MTLTypes"
           "MTLVertexDescriptor"
-          "MTLVisibleFunctionTable"
           "alloc"
           "bitflags"
           "block2"
-          "default"
-          "dispatch2"
-          "objc2-core-foundation"
           "std"
         ];
       };
@@ -35302,13 +34726,6 @@ rec {
         libName = "objc2_screen_capture_kit";
         dependencies = [
           {
-            name = "bitflags";
-            packageId = "bitflags 2.13.2";
-            optional = true;
-            usesDefaultFeatures = false;
-            features = [ "std" ];
-          }
-          {
             name = "block2";
             packageId = "block2 0.6.2";
             optional = true;
@@ -35336,16 +34753,6 @@ rec {
             packageId = "objc2 0.6.5";
             usesDefaultFeatures = false;
             features = [ "std" ];
-          }
-          {
-            name = "objc2-av-foundation";
-            packageId = "objc2-av-foundation";
-            optional = true;
-            usesDefaultFeatures = false;
-            features = [
-              "AVMediaFormat"
-              "AVVideoSettings"
-            ];
           }
           {
             name = "objc2-core-foundation";
@@ -35387,13 +34794,6 @@ rec {
             packageId = "objc2-foundation 0.3.2";
             usesDefaultFeatures = false;
             features = [ "alloc" ];
-          }
-          {
-            name = "objc2-uniform-type-identifiers";
-            packageId = "objc2-uniform-type-identifiers 0.3.2";
-            optional = true;
-            usesDefaultFeatures = false;
-            features = [ "UTType" ];
           }
         ];
         features = {
@@ -35455,23 +34855,15 @@ rec {
           "std" = [ "alloc" ];
         };
         resolvedDefaultFeatures = [
-          "SCContentSharingPicker"
-          "SCError"
-          "SCRecordingOutput"
-          "SCScreenshotManager"
           "SCShareableContent"
           "SCStream"
           "alloc"
-          "bitflags"
           "block2"
-          "default"
           "dispatch2"
           "libc"
-          "objc2-av-foundation"
           "objc2-core-foundation"
           "objc2-core-graphics"
           "objc2-core-media"
-          "objc2-uniform-type-identifiers"
           "std"
         ];
       };
@@ -35550,7 +34942,7 @@ rec {
           }
           {
             name = "objc2-core-image";
-            packageId = "objc2-core-image 0.2.2";
+            packageId = "objc2-core-image";
             optional = true;
             usesDefaultFeatures = false;
             target = { target, features }: (!("watchos" == target."os" or null));
@@ -35588,7 +34980,7 @@ rec {
           }
           {
             name = "objc2-uniform-type-identifiers";
-            packageId = "objc2-uniform-type-identifiers 0.2.2";
+            packageId = "objc2-uniform-type-identifiers";
             optional = true;
             usesDefaultFeatures = false;
           }
@@ -40019,7 +39411,7 @@ rec {
           "std"
         ];
       };
-      "objc2-uniform-type-identifiers 0.2.2" = rec {
+      "objc2-uniform-type-identifiers" = rec {
         crateName = "objc2-uniform-type-identifiers";
         version = "0.2.2";
         edition = "2021";
@@ -40096,64 +39488,6 @@ rec {
           "alloc"
           "std"
         ];
-      };
-      "objc2-uniform-type-identifiers 0.3.2" = rec {
-        crateName = "objc2-uniform-type-identifiers";
-        version = "0.3.2";
-        edition = "2021";
-        sha256 = "192gjxawk8yryg4rnsm0xbpwf35fy5iqqncbbw2gghczhl1aq0kr";
-        libName = "objc2_uniform_type_identifiers";
-        dependencies = [
-          {
-            name = "objc2";
-            packageId = "objc2 0.6.5";
-            usesDefaultFeatures = false;
-            features = [ "std" ];
-          }
-          {
-            name = "objc2-foundation";
-            packageId = "objc2-foundation 0.3.2";
-            usesDefaultFeatures = false;
-            features = [ "alloc" ];
-          }
-        ];
-        features = {
-          "NSItemProvider_UTType" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSData"
-            "objc2-foundation/NSError"
-            "objc2-foundation/NSItemProvider"
-            "objc2-foundation/NSProgress"
-            "objc2-foundation/NSURL"
-          ];
-          "UTAdditions" = [
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-          ];
-          "UTTagClass" = [ "objc2-foundation/NSString" ];
-          "UTType" = [
-            "objc2-foundation/NSArray"
-            "objc2-foundation/NSDictionary"
-            "objc2-foundation/NSObject"
-            "objc2-foundation/NSSet"
-            "objc2-foundation/NSString"
-            "objc2-foundation/NSURL"
-            "objc2-foundation/NSValue"
-          ];
-          "block2" = [ "dep:block2" ];
-          "default" = [
-            "std"
-            "NSItemProvider_UTType"
-            "UTAdditions"
-            "UTCoreTypes"
-            "UTDefines"
-            "UTTagClass"
-            "UTType"
-            "block2"
-          ];
-          "std" = [ "alloc" ];
-        };
-        resolvedDefaultFeatures = [ "UTType" ];
       };
       "objc2-user-notifications" = rec {
         crateName = "objc2-user-notifications";
@@ -40324,30 +39658,9 @@ rec {
             features = [ "std" ];
           }
           {
-            name = "block2";
-            packageId = "block2 0.6.2";
-            optional = true;
-            usesDefaultFeatures = false;
-            features = [ "alloc" ];
-          }
-          {
-            name = "objc2";
-            packageId = "objc2 0.6.5";
-            optional = true;
-            usesDefaultFeatures = false;
-            features = [ "std" ];
-          }
-          {
             name = "objc2-core-foundation";
             packageId = "objc2-core-foundation";
             usesDefaultFeatures = false;
-          }
-          {
-            name = "objc2-core-graphics";
-            packageId = "objc2-core-graphics";
-            optional = true;
-            usesDefaultFeatures = false;
-            features = [ "CGImage" ];
           }
           {
             name = "objc2-core-media";
@@ -40374,28 +39687,6 @@ rec {
               "CVPixelBuffer"
               "CVPixelBufferPool"
             ];
-          }
-          {
-            name = "objc2-foundation";
-            packageId = "objc2-foundation 0.3.2";
-            optional = true;
-            usesDefaultFeatures = false;
-            features = [
-              "NSArray"
-              "NSDictionary"
-              "NSError"
-              "NSIndexSet"
-              "NSString"
-              "NSValue"
-              "alloc"
-            ];
-          }
-          {
-            name = "objc2-metal";
-            packageId = "objc2-metal 0.3.2";
-            optional = true;
-            usesDefaultFeatures = false;
-            features = [ "MTLCommandBuffer" ];
           }
         ];
         features = {
@@ -40489,49 +39780,17 @@ rec {
           "std" = [ "alloc" ];
         };
         resolvedDefaultFeatures = [
-          "VTBase"
           "VTCompressionProperties"
           "VTCompressionSession"
           "VTDecompressionProperties"
           "VTDecompressionSession"
           "VTErrors"
-          "VTFrameProcessor"
-          "VTFrameProcessorConfiguration"
-          "VTFrameProcessorErrors"
-          "VTFrameProcessorFrame"
-          "VTFrameProcessorParameters"
-          "VTFrameProcessor_FrameRateConversion"
-          "VTFrameProcessor_LowLatencyFrameInterpolation"
-          "VTFrameProcessor_LowLatencySuperResolutionScaler"
-          "VTFrameProcessor_MotionBlur"
-          "VTFrameProcessor_OpticalFlow"
-          "VTFrameProcessor_SuperResolutionScaler"
-          "VTFrameProcessor_TemporalNoiseFilter"
-          "VTFrameSilo"
-          "VTHDRPerFrameMetadataGenerationSession"
-          "VTMotionEstimationSession"
-          "VTMotionEstimationSessionProperties"
-          "VTMultiPassStorage"
-          "VTPixelRotationProperties"
-          "VTPixelRotationSession"
-          "VTPixelTransferProperties"
           "VTPixelTransferSession"
-          "VTProfessionalVideoWorkflow"
-          "VTRAWProcessingProperties"
-          "VTRAWProcessingSession"
           "VTSession"
-          "VTUtilities"
-          "VTVideoEncoderList"
           "alloc"
           "bitflags"
-          "block2"
-          "default"
-          "objc2"
-          "objc2-core-graphics"
           "objc2-core-media"
           "objc2-core-video"
-          "objc2-foundation"
-          "objc2-metal"
           "std"
         ];
       };
@@ -61634,27 +60893,26 @@ rec {
           {
             name = "objc2-av-foundation";
             packageId = "objc2-av-foundation";
-            target = { target, features }: (target.name == "aarch64-apple-darwin");
-            features = [ "objc2-core-media" ];
-          }
-          {
-            name = "objc2-core-audio";
-            packageId = "objc2-core-audio";
             usesDefaultFeatures = false;
             target = { target, features }: (target.name == "aarch64-apple-darwin");
             features = [
-              "AudioHardware"
-              "AudioHardwareDeprecated"
-              "objc2"
-              "objc2-core-audio-types"
-              "objc2-foundation"
+              "AVAsset"
+              "AVCaptureDevice"
+              "AVCaptureInput"
+              "AVCaptureOutputBase"
+              "AVCaptureSession"
+              "AVCaptureSessionPreset"
+              "AVCaptureVideoDataOutput"
+              "AVError"
+              "AVMediaFormat"
+              "AVMetadataFormat"
+              "AVMetadataItem"
+              "AVTimedMetadataGroup"
+              "block2"
+              "dispatch2"
+              "objc2-core-media"
               "std"
             ];
-          }
-          {
-            name = "objc2-core-audio-types";
-            packageId = "objc2-core-audio-types";
-            target = { target, features }: (target.name == "aarch64-apple-darwin");
           }
           {
             name = "objc2-core-foundation";
@@ -61664,40 +60922,118 @@ rec {
           {
             name = "objc2-core-graphics";
             packageId = "objc2-core-graphics";
+            usesDefaultFeatures = false;
             target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [
+              "CGBitmapContext"
+              "CGColor"
+              "CGColorSpace"
+              "CGContext"
+              "CGDirectDisplay"
+              "CGError"
+              "CGEvent"
+              "CGEventSource"
+              "CGEventTypes"
+              "CGFont"
+              "CGGeometry"
+              "CGImage"
+              "CGPath"
+              "CGRemoteOperation"
+              "CGWindow"
+              "libc"
+              "objc2"
+              "std"
+            ];
           }
           {
             name = "objc2-core-media";
             packageId = "objc2-core-media";
+            usesDefaultFeatures = false;
             target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [
+              "CMBase"
+              "CMBlockBuffer"
+              "CMFormatDescription"
+              "CMSampleBuffer"
+              "CMSync"
+              "CMTag"
+              "CMTagCollection"
+              "CMTaggedBufferGroup"
+              "CMTime"
+              "CMTimeRange"
+              "objc2"
+              "objc2-core-audio-types"
+              "objc2-core-video"
+              "std"
+            ];
           }
           {
             name = "objc2-core-video";
             packageId = "objc2-core-video";
+            usesDefaultFeatures = false;
             target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [
+              "CVBase"
+              "CVBuffer"
+              "CVImageBuffer"
+              "CVMetalTexture"
+              "CVMetalTextureCache"
+              "CVPixelBuffer"
+              "CVPixelBufferPool"
+              "CVReturn"
+              "objc2"
+              "objc2-metal"
+              "std"
+            ];
           }
           {
             name = "objc2-foundation";
             packageId = "objc2-foundation 0.3.2";
-            target = { target, features }: (target.name == "aarch64-apple-darwin");
-          }
-          {
-            name = "objc2-metal";
-            packageId = "objc2-metal 0.3.2";
-            target = { target, features }: (target.name == "aarch64-apple-darwin");
-          }
-          {
-            name = "objc2-quartz-core";
-            packageId = "objc2-quartz-core 0.3.2";
             usesDefaultFeatures = false;
             target = { target, features }: (target.name == "aarch64-apple-darwin");
             features = [
-              "CALayer"
-              "CAMediaTiming"
-              "CAMetalLayer"
+              "NSArray"
+              "NSBundle"
+              "NSCoder"
+              "NSData"
+              "NSDate"
+              "NSDictionary"
+              "NSEnumerator"
+              "NSError"
+              "NSGeometry"
+              "NSItemProvider"
+              "NSKeyValueObserving"
+              "NSLocale"
+              "NSNotification"
+              "NSNull"
+              "NSObjCRuntime"
+              "NSObject"
+              "NSProcessInfo"
+              "NSRange"
+              "NSSet"
+              "NSString"
+              "NSThread"
+              "NSURL"
+              "NSUUID"
+              "NSValue"
+              "objc2-core-foundation"
+              "std"
+            ];
+          }
+          {
+            name = "objc2-screen-capture-kit";
+            packageId = "objc2-screen-capture-kit";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [
+              "SCShareableContent"
+              "SCStream"
+              "block2"
+              "dispatch2"
+              "libc"
               "objc2-core-foundation"
               "objc2-core-graphics"
-              "objc2-metal"
+              "objc2-core-media"
               "std"
             ];
           }
@@ -63151,27 +62487,26 @@ rec {
           {
             name = "objc2-av-foundation";
             packageId = "objc2-av-foundation";
-            target = { target, features }: (target.name == "aarch64-apple-darwin");
-            features = [ "objc2-core-media" ];
-          }
-          {
-            name = "objc2-core-audio";
-            packageId = "objc2-core-audio";
             usesDefaultFeatures = false;
             target = { target, features }: (target.name == "aarch64-apple-darwin");
             features = [
-              "AudioHardware"
-              "AudioHardwareDeprecated"
-              "objc2"
-              "objc2-core-audio-types"
-              "objc2-foundation"
+              "AVAsset"
+              "AVCaptureDevice"
+              "AVCaptureInput"
+              "AVCaptureOutputBase"
+              "AVCaptureSession"
+              "AVCaptureSessionPreset"
+              "AVCaptureVideoDataOutput"
+              "AVError"
+              "AVMediaFormat"
+              "AVMetadataFormat"
+              "AVMetadataItem"
+              "AVTimedMetadataGroup"
+              "block2"
+              "dispatch2"
+              "objc2-core-media"
               "std"
             ];
-          }
-          {
-            name = "objc2-core-audio-types";
-            packageId = "objc2-core-audio-types";
-            target = { target, features }: (target.name == "aarch64-apple-darwin");
           }
           {
             name = "objc2-core-foundation";
@@ -63181,40 +62516,118 @@ rec {
           {
             name = "objc2-core-graphics";
             packageId = "objc2-core-graphics";
+            usesDefaultFeatures = false;
             target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [
+              "CGBitmapContext"
+              "CGColor"
+              "CGColorSpace"
+              "CGContext"
+              "CGDirectDisplay"
+              "CGError"
+              "CGEvent"
+              "CGEventSource"
+              "CGEventTypes"
+              "CGFont"
+              "CGGeometry"
+              "CGImage"
+              "CGPath"
+              "CGRemoteOperation"
+              "CGWindow"
+              "libc"
+              "objc2"
+              "std"
+            ];
           }
           {
             name = "objc2-core-media";
             packageId = "objc2-core-media";
+            usesDefaultFeatures = false;
             target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [
+              "CMBase"
+              "CMBlockBuffer"
+              "CMFormatDescription"
+              "CMSampleBuffer"
+              "CMSync"
+              "CMTag"
+              "CMTagCollection"
+              "CMTaggedBufferGroup"
+              "CMTime"
+              "CMTimeRange"
+              "objc2"
+              "objc2-core-audio-types"
+              "objc2-core-video"
+              "std"
+            ];
           }
           {
             name = "objc2-core-video";
             packageId = "objc2-core-video";
+            usesDefaultFeatures = false;
             target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [
+              "CVBase"
+              "CVBuffer"
+              "CVImageBuffer"
+              "CVMetalTexture"
+              "CVMetalTextureCache"
+              "CVPixelBuffer"
+              "CVPixelBufferPool"
+              "CVReturn"
+              "objc2"
+              "objc2-metal"
+              "std"
+            ];
           }
           {
             name = "objc2-foundation";
             packageId = "objc2-foundation 0.3.2";
-            target = { target, features }: (target.name == "aarch64-apple-darwin");
-          }
-          {
-            name = "objc2-metal";
-            packageId = "objc2-metal 0.3.2";
-            target = { target, features }: (target.name == "aarch64-apple-darwin");
-          }
-          {
-            name = "objc2-quartz-core";
-            packageId = "objc2-quartz-core 0.3.2";
             usesDefaultFeatures = false;
             target = { target, features }: (target.name == "aarch64-apple-darwin");
             features = [
-              "CALayer"
-              "CAMediaTiming"
-              "CAMetalLayer"
+              "NSArray"
+              "NSBundle"
+              "NSCoder"
+              "NSData"
+              "NSDate"
+              "NSDictionary"
+              "NSEnumerator"
+              "NSError"
+              "NSGeometry"
+              "NSItemProvider"
+              "NSKeyValueObserving"
+              "NSLocale"
+              "NSNotification"
+              "NSNull"
+              "NSObjCRuntime"
+              "NSObject"
+              "NSProcessInfo"
+              "NSRange"
+              "NSSet"
+              "NSString"
+              "NSThread"
+              "NSURL"
+              "NSUUID"
+              "NSValue"
+              "objc2-core-foundation"
+              "std"
+            ];
+          }
+          {
+            name = "objc2-screen-capture-kit";
+            packageId = "objc2-screen-capture-kit";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [
+              "SCShareableContent"
+              "SCStream"
+              "block2"
+              "dispatch2"
+              "libc"
               "objc2-core-foundation"
               "objc2-core-graphics"
-              "objc2-metal"
+              "objc2-core-media"
               "std"
             ];
           }

@@ -224,16 +224,13 @@ nix = { version = "0.32", features = ["net", "time", "uio"] }
 num-traits = { version = "0.2", default-features = false, features = ["libm"] }
 objc2 = { version = "0.6" }
 objc2-audio-toolbox = { version = "0.3", default-features = false, features = ["AUComponent", "AudioCodec", "AudioComponent", "AudioConverter", "AudioFormat", "AudioOutputUnit", "AudioServices", "AudioSession", "AudioUnitProperties", "libc", "objc2-core-audio", "objc2-core-audio-types", "objc2-core-foundation", "std"] }
-objc2-av-foundation = { version = "0.3", features = ["objc2-core-media"] }
-objc2-core-audio = { version = "0.3", default-features = false, features = ["AudioHardware", "AudioHardwareDeprecated", "objc2", "objc2-core-audio-types", "objc2-foundation", "std"] }
-objc2-core-audio-types = { version = "0.3" }
+objc2-av-foundation = { version = "0.3", default-features = false, features = ["AVAsset", "AVCaptureDevice", "AVCaptureInput", "AVCaptureOutputBase", "AVCaptureSession", "AVCaptureSessionPreset", "AVCaptureVideoDataOutput", "AVError", "AVMediaFormat", "AVMetadataFormat", "AVMetadataItem", "AVTimedMetadataGroup", "block2", "dispatch2", "objc2-core-media", "std"] }
 objc2-core-foundation = { version = "0.3" }
-objc2-core-graphics = { version = "0.3" }
-objc2-core-media = { version = "0.3" }
-objc2-core-video = { version = "0.3" }
-objc2-foundation = { version = "0.3" }
-objc2-metal = { version = "0.3" }
-objc2-quartz-core = { version = "0.3", default-features = false, features = ["CALayer", "CAMediaTiming", "CAMetalLayer", "objc2-core-foundation", "objc2-core-graphics", "objc2-metal", "std"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["CGBitmapContext", "CGColor", "CGColorSpace", "CGContext", "CGDirectDisplay", "CGError", "CGEvent", "CGEventSource", "CGEventTypes", "CGFont", "CGGeometry", "CGImage", "CGPath", "CGRemoteOperation", "CGWindow", "libc", "objc2", "std"] }
+objc2-core-media = { version = "0.3", default-features = false, features = ["CMBase", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMSync", "CMTag", "CMTagCollection", "CMTaggedBufferGroup", "CMTime", "CMTimeRange", "objc2", "objc2-core-audio-types", "objc2-core-video", "std"] }
+objc2-core-video = { version = "0.3", default-features = false, features = ["CVBase", "CVBuffer", "CVImageBuffer", "CVMetalTexture", "CVMetalTextureCache", "CVPixelBuffer", "CVPixelBufferPool", "CVReturn", "objc2", "objc2-metal", "std"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSBundle", "NSCoder", "NSData", "NSDate", "NSDictionary", "NSEnumerator", "NSError", "NSGeometry", "NSItemProvider", "NSKeyValueObserving", "NSLocale", "NSNotification", "NSNull", "NSObjCRuntime", "NSObject", "NSProcessInfo", "NSRange", "NSSet", "NSString", "NSThread", "NSURL", "NSUUID", "NSValue", "objc2-core-foundation", "std"] }
+objc2-screen-capture-kit = { version = "0.3", default-features = false, features = ["SCShareableContent", "SCStream", "block2", "dispatch2", "libc", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media", "std"] }
 rustix = { version = "1", features = ["fs", "termios"] }
 semver = { version = "1", features = ["serde"] }
 subtle = { version = "2", default-features = false, features = ["const-generics"] }
@@ -256,16 +253,13 @@ nix = { version = "0.32", features = ["net", "time", "uio"] }
 num-traits = { version = "0.2", default-features = false, features = ["libm"] }
 objc2 = { version = "0.6" }
 objc2-audio-toolbox = { version = "0.3", default-features = false, features = ["AUComponent", "AudioCodec", "AudioComponent", "AudioConverter", "AudioFormat", "AudioOutputUnit", "AudioServices", "AudioSession", "AudioUnitProperties", "libc", "objc2-core-audio", "objc2-core-audio-types", "objc2-core-foundation", "std"] }
-objc2-av-foundation = { version = "0.3", features = ["objc2-core-media"] }
-objc2-core-audio = { version = "0.3", default-features = false, features = ["AudioHardware", "AudioHardwareDeprecated", "objc2", "objc2-core-audio-types", "objc2-foundation", "std"] }
-objc2-core-audio-types = { version = "0.3" }
+objc2-av-foundation = { version = "0.3", default-features = false, features = ["AVAsset", "AVCaptureDevice", "AVCaptureInput", "AVCaptureOutputBase", "AVCaptureSession", "AVCaptureSessionPreset", "AVCaptureVideoDataOutput", "AVError", "AVMediaFormat", "AVMetadataFormat", "AVMetadataItem", "AVTimedMetadataGroup", "block2", "dispatch2", "objc2-core-media", "std"] }
 objc2-core-foundation = { version = "0.3" }
-objc2-core-graphics = { version = "0.3" }
-objc2-core-media = { version = "0.3" }
-objc2-core-video = { version = "0.3" }
-objc2-foundation = { version = "0.3" }
-objc2-metal = { version = "0.3" }
-objc2-quartz-core = { version = "0.3", default-features = false, features = ["CALayer", "CAMediaTiming", "CAMetalLayer", "objc2-core-foundation", "objc2-core-graphics", "objc2-metal", "std"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["CGBitmapContext", "CGColor", "CGColorSpace", "CGContext", "CGDirectDisplay", "CGError", "CGEvent", "CGEventSource", "CGEventTypes", "CGFont", "CGGeometry", "CGImage", "CGPath", "CGRemoteOperation", "CGWindow", "libc", "objc2", "std"] }
+objc2-core-media = { version = "0.3", default-features = false, features = ["CMBase", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMSync", "CMTag", "CMTagCollection", "CMTaggedBufferGroup", "CMTime", "CMTimeRange", "objc2", "objc2-core-audio-types", "objc2-core-video", "std"] }
+objc2-core-video = { version = "0.3", default-features = false, features = ["CVBase", "CVBuffer", "CVImageBuffer", "CVMetalTexture", "CVMetalTextureCache", "CVPixelBuffer", "CVPixelBufferPool", "CVReturn", "objc2", "objc2-metal", "std"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSBundle", "NSCoder", "NSData", "NSDate", "NSDictionary", "NSEnumerator", "NSError", "NSGeometry", "NSItemProvider", "NSKeyValueObserving", "NSLocale", "NSNotification", "NSNull", "NSObjCRuntime", "NSObject", "NSProcessInfo", "NSRange", "NSSet", "NSString", "NSThread", "NSURL", "NSUUID", "NSValue", "objc2-core-foundation", "std"] }
+objc2-screen-capture-kit = { version = "0.3", default-features = false, features = ["SCShareableContent", "SCStream", "block2", "dispatch2", "libc", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media", "std"] }
 rustix = { version = "1", features = ["fs", "termios"] }
 semver = { version = "1", features = ["serde"] }
 subtle = { version = "2", default-features = false, features = ["const-generics"] }

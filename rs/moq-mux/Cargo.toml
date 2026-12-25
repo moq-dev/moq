@@ -78,8 +78,15 @@ libc = { workspace = true }
 # Reads a finished file's chapters the way Apple's players do.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 block2 = { workspace = true }
-objc2-av-foundation = { workspace = true, features = ["objc2-core-media"] }
-objc2-foundation = { workspace = true }
+objc2-av-foundation = { workspace = true, features = [
+    "AVAsset",
+    "AVMetadataFormat",
+    "AVMetadataItem",
+    "AVTimedMetadataGroup",
+    "block2",
+    "objc2-core-media",
+] }
+objc2-foundation = { workspace = true, features = ["NSArray", "NSEnumerator", "NSError", "NSString", "NSURL"] }
 
 # Writes the generated fuzzer corpus to disk. Needs the `_fuzz` feature, so a default
 # `--all-targets` build skips it rather than failing to find the module.
