@@ -13,7 +13,7 @@ import { DELAY_MAX, type Delay, STRETCH, Sync, Track } from "../sync.ts";
 import { Decoder as VideoDecoder } from "../video/decoder.ts";
 import { Source as VideoSource } from "../video/source.ts";
 import { waitFor } from "../wait-for.test-util.ts";
-import { stubSupport } from "../webcodecs.test-util.ts";
+import { FakeAudioData, stubGlobals, stubSupport } from "../webcodecs.test-util.ts";
 import { AudioBuffer } from "./buffer.ts";
 import type { Message, State, Terms } from "./render.ts";
 import { AudioRingBuffer } from "./ring-buffer.ts";
@@ -156,16 +156,16 @@ class FakeWorklet {
 
 let decodedRate = 48_000;
 
-class FakeData {
-	readonly sampleRate = decodedRate;
-	readonly numberOfChannels = 2;
-	readonly numberOfFrames = this.sampleRate / 50;
-	readonly timestamp: number;
-	constructor(timestamp: number) {
-		this.timestamp = timestamp;
-	}
-	copyTo() {}
-	close() {}
+function fakeAudioData(timestamp: number): FakeAudioData {
+	const numberOfFrames = decodedRate / 50;
+	return new FakeAudioData({
+		format: "f32-planar",
+		sampleRate: decodedRate,
+		numberOfChannels: 2,
+		numberOfFrames,
+		timestamp,
+		data: new Float32Array(numberOfFrames),
+	});
 }
 
 type Read = Container.Read;
@@ -185,15 +185,7 @@ function frame(): Extract<Read, { kind: "frame" }> {
 	};
 }
 
-const globals = [
-	"AudioContext",
-	"AudioWorkletNode",
-	"AudioDecoder",
-	"AudioEncoder",
-	"EncodedAudioChunk",
-	"document",
-] as const;
-const originals = new Map<string, PropertyDescriptor | undefined>();
+let codecGlobals: Disposable;
 let codecs = 0;
 let codecErrors: AudioDecoderInit["error"][] = [];
 // Thrown by the next `decode`, as WebCodecs does synchronously for a chunk it refuses.
@@ -226,8 +218,6 @@ beforeEach(() => {
 	autoplay = true;
 	worklets = [];
 	moduleLoaded = Promise.resolve();
-	for (const name of globals) originals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
-
 	class Codec {
 		static async isConfigSupported(config: AudioDecoderConfig) {
 			return { supported: await audioSupport(config), config };
@@ -258,7 +248,7 @@ beforeEach(() => {
 			if (this.needsKey && chunk.type !== "key") throw new DOMException("key chunk required", "DataError");
 			this.needsKey = false;
 			audioInputs.push(chunk.timestamp);
-			const emit = () => this.init.output(new FakeData(chunk.timestamp) as unknown as AudioData);
+			const emit = () => this.init.output(fakeAudioData(chunk.timestamp) as unknown as AudioData);
 			if (deferAudioOutput) pendingAudio.push(emit);
 			else emit();
 		}
@@ -285,15 +275,11 @@ beforeEach(() => {
 		// Gesture.unlock listens here while a context is suspended.
 		document: new EventTarget(),
 	};
-	for (const name of globals) Object.defineProperty(globalThis, name, { configurable: true, value: values[name] });
+	codecGlobals = stubGlobals(values);
 });
 
 afterEach(() => {
-	for (const name of globals) {
-		const original = originals.get(name);
-		if (original) Object.defineProperty(globalThis, name, original);
-		else Reflect.deleteProperty(globalThis, name);
-	}
+	codecGlobals[Symbol.dispose]();
 	mock.restore();
 });
 

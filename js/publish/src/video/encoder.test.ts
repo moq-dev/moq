@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { Duration, type Installed, sleep } from "@moq/clock";
+import { Duration, type Installed } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
+import { FakeVideoEncoder, FakeVideoFrame, stubGlobals } from "@moq/common/media.test";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Json from "@moq/json";
@@ -31,196 +32,9 @@ beforeEach(() => {
 });
 afterEach(() => installed?.close());
 
-class FakeVideoEncoder {
-	static instances: FakeVideoEncoder[] = [];
-	// How many times the hardware has been probed, so a test can assert it isn't re-probed.
-	static probes = 0;
-
-	// Every accepted probe, so a test can assert a published config was actually validated.
-	static accepted: { codec: string; width: number; height: number }[] = [];
-
-	// The codec string the encoder reports in its output for a configured one. Echoes by default,
-	// like Chrome and Firefox.
-	static report: (codec: string) => string | undefined = (codec) => codec;
-
-	// Whether the encoder emits a configured codec's chunks out of presentation order, as Firefox's
-	// software H.264 does for High and Main.
-	static reorders: (codec: string) => boolean = () => false;
-
-	// The first NAL unit's size when the encoder ignores a configured codec's requested Annex B
-	// format and emits length-prefixed NAL units with a description instead, as Safari 26's HEVC
-	// encoder does. Undefined for Annex B.
-	static lengthPrefixed: (codec: string) => number | undefined = () => undefined;
-
-	// How the encoder treats a per-frame quantizer: refuses quantizer mode, as Chrome's software
-	// H.264 does; accepts the mode and ignores the value, as Firefox does; or honors it.
-	static quantizer: "refused" | "ignored" | "honored" = "refused";
-
-	// Whether a new bitrate costs a keyframe, as in Firefox but not Chrome.
-	static rekeys = true;
-
-	// The coded size the encoder reports for a configured one, smaller when it crops. Unreported by default.
-	static coded: (config: VideoEncoderConfig) => { codedWidth: number; codedHeight: number } | undefined = () =>
-		undefined;
-
-	// How many bytes the live encoder outputs per frame, as soon as it takes one. Undefined outputs none.
-	static size: number | undefined;
-
-	// How many probe pictures a configured codec's encoder holds before emitting the oldest, each
-	// taken a microtask after encode() as a hardware encoder takes it. Infinite holds every picture
-	// until flush, as Firefox's software H.264 does under realtime latency.
-	static delay: (codec: string) => number = () => Number.POSITIVE_INFINITY;
-
-	state: CodecState = "unconfigured";
-	encodeQueueSize = 0;
-	// An accessor, like WebCodecs' event handler attribute, so the prototype reports it.
-	#ondequeue: (() => void) | null = null;
-	get ondequeue(): (() => void) | null {
-		return this.#ondequeue;
-	}
-	set ondequeue(handler: (() => void) | null) {
-		this.#ondequeue = handler;
-	}
-	// Every config and encode option this instance took, oldest first.
-	configs: VideoEncoderConfig[] = [];
-	options: VideoEncoderEncodeOptions[] = [];
-	#output: VideoEncoderInit["output"];
-	#codec?: string;
-	#error: VideoEncoderInit["error"];
-	// Whether the last configure only changed the bitrate, so the next picture shows its cost.
-	#retuned = false;
-	#showsRetune?: number;
-	// Probe pictures taken but not yet emitted, and whether any came out.
-	#held: number[] = [];
-	#emitted = false;
-
-	constructor(init: VideoEncoderInit) {
-		this.#output = init.output;
-		this.#error = init.error;
-		FakeVideoEncoder.instances.push(this);
-	}
-
-	fail(error: Error): void {
-		this.state = "closed";
-		this.#error(error as DOMException);
-	}
-
-	static async isConfigSupported(config: VideoEncoderConfig): Promise<{ supported: boolean }> {
-		FakeVideoEncoder.probes++;
-		// Pretend the GPU takes a while, like a real probe under load.
-		await sleep(PROBE);
-
-		const supported =
-			config.codec.startsWith("avc1") &&
-			(config.framerate === undefined || config.framerate > 0) &&
-			(config.bitrateMode !== "quantizer" || FakeVideoEncoder.quantizer !== "refused");
-		if (supported)
-			FakeVideoEncoder.accepted.push({ codec: config.codec, width: config.width, height: config.height });
-		return { supported };
-	}
-
-	configure(config: VideoEncoderConfig): void {
-		// As browsers do: a bitrate must be positive.
-		if (config.bitrate === 0) throw new TypeError("invalid bitrate");
-		this.#retuned = this.state === "configured";
-		this.state = "configured";
-		this.#codec = config.codec;
-		this.configs.push(config);
-	}
-
-	encode(frame: unknown, options: VideoEncoderEncodeOptions): void {
-		this.options.push(options);
-		if (!(frame instanceof FakeVideoFrame)) {
-			const { timestamp } = frame as VideoFrame;
-			const byteLength = FakeVideoEncoder.size;
-			if (byteLength === undefined) return;
-			const chunk = { type: options.keyFrame ? "key" : "delta", timestamp, byteLength, copyTo: () => {} };
-			this.#output(chunk as never, {} as never);
-			return;
-		}
-		if (this.#retuned) this.#showsRetune = frame.timestamp;
-		const delay = FakeVideoEncoder.delay(this.#codec ?? "");
-		if (!Number.isFinite(delay)) return;
-		this.encodeQueueSize++;
-		queueMicrotask(() => {
-			if (this.state !== "configured") return;
-			this.encodeQueueSize--;
-			this.#held.push(frame.timestamp);
-			const oldest = this.#held.length > delay ? this.#held.shift() : undefined;
-			if (oldest !== undefined) this.#emit(oldest);
-			this.ondequeue?.();
-		});
-	}
-
-	// Only the probe flushes, so only it sees an output; the live encoder holds every frame.
-	async flush(): Promise<void> {
-		// Take every queued picture first, then emit what the encoder still holds.
-		await null;
-		for (const timestamp of this.#held.splice(0)) this.#emit(timestamp);
-		if (!this.#emitted) {
-			this.#emit(0);
-			const retuned = this.#showsRetune;
-			if (retuned !== undefined) this.#emit(retuned, FakeVideoEncoder.rekeys ? "key" : "delta");
-		}
-		if (this.#codec && FakeVideoEncoder.reorders(this.#codec)) {
-			for (const timestamp of [66_666, 33_333]) this.#emit(timestamp, "delta");
-		}
-		this.#emitted = false;
-	}
-
-	#emit(timestamp: number, type: "key" | "delta" = "key"): void {
-		this.#emitted = true;
-		const codec = this.#codec && FakeVideoEncoder.report(this.#codec);
-		// A slice NAL unit behind an Annex B start code, or behind Safari's four-byte big-endian length.
-		const size = this.#codec ? FakeVideoEncoder.lengthPrefixed(this.#codec) : undefined;
-		const data = size === undefined ? new Uint8Array([0, 0, 0, 1, 0x26, 0x01]) : new Uint8Array(4 + size);
-		if (size !== undefined) {
-			new DataView(data.buffer).setUint32(0, size);
-			data.set([0x26, 0x01], 4);
-		}
-		const description = size === undefined ? undefined : new Uint8Array([1]);
-		// A keyframe that halves every 6 QP when the encoder honors a quantizer.
-		const quantizer = this.options.at(-1)?.avc?.quantizer;
-		const padding =
-			FakeVideoEncoder.quantizer === "honored" && quantizer != null
-				? Math.round(100_000 * 2 ** (-quantizer / 6))
-				: 0;
-		const chunk = {
-			type,
-			timestamp,
-			byteLength: data.byteLength + padding,
-			copyTo: (dest: Uint8Array) => dest.set(data),
-		};
-		const config = this.configs.at(-1);
-		const coded = config && FakeVideoEncoder.coded(config);
-		const metadata = type === "key" && codec ? { decoderConfig: { codec, description, ...coded } } : {};
-		this.#output(chunk as never, metadata as never);
-	}
-
-	close(): void {
-		this.state = "closed";
-	}
-}
-
-class FakeVideoFrame {
-	timestamp: number;
-	constructor(_data?: unknown, init?: { timestamp?: number }) {
-		this.timestamp = init?.timestamp ?? 0;
-	}
-	close(): void {}
-}
-
 function installFakeVideoEncoder() {
 	FakeVideoEncoder.instances = [];
-	const original = Object.getOwnPropertyDescriptor(globalThis, "VideoEncoder");
-	const frame = Object.getOwnPropertyDescriptor(globalThis, "VideoFrame");
-	Object.defineProperty(globalThis, "VideoEncoder", {
-		configurable: true,
-		value: FakeVideoEncoder,
-		writable: true,
-	});
-	Object.defineProperty(globalThis, "VideoFrame", { configurable: true, value: FakeVideoFrame, writable: true });
-
+	const globals = stubGlobals({ VideoEncoder: FakeVideoEncoder, VideoFrame: FakeVideoFrame });
 	return {
 		[Symbol.dispose]() {
 			FakeVideoEncoder.report = (codec) => codec;
@@ -231,13 +45,7 @@ function installFakeVideoEncoder() {
 			FakeVideoEncoder.coded = () => undefined;
 			FakeVideoEncoder.size = undefined;
 			FakeVideoEncoder.delay = () => Number.POSITIVE_INFINITY;
-			if (original) {
-				Object.defineProperty(globalThis, "VideoEncoder", original);
-			} else {
-				Reflect.deleteProperty(globalThis, "VideoEncoder");
-			}
-			if (frame) Object.defineProperty(globalThis, "VideoFrame", frame);
-			else Reflect.deleteProperty(globalThis, "VideoFrame");
+			globals[Symbol.dispose]();
 		},
 	};
 }

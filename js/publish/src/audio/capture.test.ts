@@ -1,10 +1,17 @@
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
 import { Duration, type Installed, wall, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
+import {
+	FakeAudioData,
+	FakeAudioDecoder,
+	FakeEncodedAudioChunk,
+	samplesOf,
+	stubAudioCapture,
+	stubGlobals,
+} from "@moq/common/media.test";
 import * as Moq from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import * as MediaClock from "../media-clock.ts";
-import { FakeAudioData, FakeEncodedAudioChunk, samplesOf } from "./webcodecs.test-util.ts";
 
 let clock: Manual;
 let installed: Installed;
@@ -31,76 +38,7 @@ async function settle(times = 5): Promise<void> {
 // Models the WebAudio surface the audio Capture touches. The key detail is `AudioContext.close()`: on
 // Firefox and Safari it does NOT synchronously flip `.state` to "closed" (it stays "suspended"), which
 // is exactly the browser behavior the old `context.state === "closed"` guard failed to account for.
-function installFakeWebAudio(userAgent = "Mozilla/5.0 (X11; Linux x86_64)") {
-	// Never resolves during the test, so the spawned worklet load stays pending until teardown.
-	const addModule = () => new Promise<void>(() => {});
-	let audioWorkletNodes = 0;
-	const requested: (AudioContextOptions & { sinkId?: unknown })[] = [];
-
-	// Already running, as after a gesture, so only the pending module load holds the worklet back.
-	class FakeAudioContext extends EventTarget {
-		state: AudioContextState = "running";
-		audioWorklet = { addModule };
-		constructor(options?: AudioContextOptions) {
-			super();
-			requested.push(options ?? {});
-		}
-		resume(): Promise<void> {
-			return Promise.resolve();
-		}
-		close(): Promise<void> {
-			// Firefox/Safari behavior: never flips to "closed" synchronously.
-			return Promise.resolve();
-		}
-	}
-
-	class FakeMediaStream {}
-
-	class FakeGraphNode {
-		channelCount = 2;
-		connect(): void {}
-		disconnect(): void {}
-	}
-
-	class FakeAudioWorkletNode {
-		constructor(_context: unknown, _name: string) {
-			audioWorkletNodes++;
-			// The real constructor throws when the module registration was abandoned mid-load.
-			throw new DOMException("Unknown AudioWorklet name 'capture'", "InvalidStateError");
-		}
-	}
-
-	const globals: Record<string, unknown> = {
-		navigator: { userAgent },
-		document: new EventTarget(),
-		AudioContext: FakeAudioContext,
-		MediaStream: FakeMediaStream,
-		MediaStreamAudioSourceNode: FakeGraphNode,
-		GainNode: FakeGraphNode,
-		AudioWorkletNode: FakeAudioWorkletNode,
-	};
-
-	const originals = new Map<string, PropertyDescriptor | undefined>();
-	for (const [name, value] of Object.entries(globals)) {
-		originals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
-		Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
-	}
-
-	return {
-		get audioWorkletNodes() {
-			return audioWorkletNodes;
-		},
-		get requested() {
-			return requested;
-		},
-		[Symbol.dispose]() {
-			for (const [name, original] of originals) {
-				if (original) Object.defineProperty(globalThis, name, original);
-				else Reflect.deleteProperty(globalThis, name);
-			}
-		},
-	};
-}
+const installFakeWebAudio = (userAgent?: string) => stubAudioCapture("pending", undefined, userAgent);
 
 function fakeSource(sampleRate: number | undefined = 48_000) {
 	return {
@@ -274,107 +212,7 @@ test("feeds every rendition off one decoded source", async () => {
 
 // Models a browser that gates audio on a gesture: a context built without user activation starts
 // suspended, renders nothing, and `resume()` never settles until the page has been interacted with.
-function installGatedWebAudio(addModule: () => Promise<void> = () => Promise.resolve()) {
-	const page = new EventTarget();
-	let activated = false;
-	const contexts: GatedContext[] = [];
-	const worklets: GatedWorklet[] = [];
-	const roots: FakeGraphNode[] = [];
-
-	class GatedContext extends EventTarget {
-		state: string = "suspended";
-		sampleRate: number;
-		audioWorklet = { addModule };
-		constructor(options?: AudioContextOptions) {
-			super();
-			this.sampleRate = options?.sampleRate ?? 48_000;
-			contexts.push(this);
-		}
-		resume(): Promise<void> {
-			// Safari holds an interrupted context until the interruption ends, whatever the page does.
-			if (!activated || this.state === "interrupted") return new Promise(() => {});
-			this.transition("running");
-			return Promise.resolve();
-		}
-		close(): Promise<void> {
-			return Promise.resolve();
-		}
-		transition(state: string): void {
-			if (this.state === state) return;
-			this.state = state;
-			this.dispatchEvent(new Event("statechange"));
-		}
-	}
-
-	class GatedWorklet {
-		port = Object.assign(new EventTarget(), { start: () => {} });
-		constructor() {
-			worklets.push(this);
-		}
-		connect(): void {}
-		disconnect(): void {}
-		// What the processor posts once the graph renders a quantum, by default now.
-		render(rendered = wall().asUnixMillis(), samples = 128, value = 0): void {
-			const data = { channels: [new Float32Array(samples).fill(value)], rendered };
-			this.port.dispatchEvent(new MessageEvent("message", { data }));
-		}
-	}
-
-	class FakeGraphNode {
-		channelCount = 2;
-		outputs = new Set<unknown>();
-		constructor() {
-			roots.push(this);
-		}
-		connect(node: unknown): void {
-			this.outputs.add(node);
-		}
-		disconnect(node?: unknown): void {
-			if (node === undefined) this.outputs.clear();
-			// As browsers do: there is no such edge to remove.
-			else if (!this.outputs.delete(node)) throw new DOMException("not connected", "InvalidAccessError");
-		}
-	}
-
-	const globals: Record<string, unknown> = {
-		document: page,
-		AudioContext: GatedContext,
-		MediaStream: class {},
-		MediaStreamAudioSourceNode: FakeGraphNode,
-		AudioWorkletNode: GatedWorklet,
-		navigator: {
-			userAgent: "",
-			userActivation: {
-				get hasBeenActive() {
-					return activated;
-				},
-			},
-		},
-	};
-
-	const originals = new Map<string, PropertyDescriptor | undefined>();
-	for (const [name, value] of Object.entries(globals)) {
-		originals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
-		Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
-	}
-
-	return {
-		contexts,
-		worklets,
-		roots,
-		// A real click: the page gains user activation, then the event reaches its listeners.
-		gesture() {
-			activated = true;
-			page.dispatchEvent(new Event("pointerdown"));
-		},
-		[Symbol.dispose]() {
-			for (const [name, original] of originals) {
-				if (original) Object.defineProperty(globalThis, name, original);
-				else Reflect.deleteProperty(globalThis, name);
-			}
-		},
-	};
-}
+const installGatedWebAudio = (addModule?: () => Promise<void>) => stubAudioCapture("gated", addModule);
 
 // Regression: a source handed over before any gesture (a pre-granted microphone on page load) built a
 // context that stayed suspended forever, since nothing ever resumed it. The worklet never posted, so the
@@ -616,54 +454,18 @@ function installFailableAudioEncoder() {
 		}
 	}
 
-	class FakeAudioDecoder {
-		state: CodecState = "unconfigured";
-		#output: AudioDecoderInit["output"];
-		#rate = 0;
-		constructor(init: AudioDecoderInit) {
-			this.#output = init.output;
-		}
-		configure(config: AudioDecoderConfig): void {
-			this.state = "configured";
-			this.#rate = config.sampleRate;
-		}
-		decode(chunk: EncodedAudioChunk): void {
-			const samples = samplesOf(chunk);
-			const data = new FakeAudioData({
-				format: "f32-planar",
-				sampleRate: this.#rate,
-				numberOfChannels: 1,
-				numberOfFrames: samples.length,
-				timestamp: chunk.timestamp,
-				data: Float32Array.from(samples),
-			});
-			this.#output(data);
-		}
-		async flush(): Promise<void> {}
-		close(): void {
-			this.state = "closed";
-		}
-	}
-
 	// The decoder has to exist, or the encoder loads the Opus polyfill instead.
 	const globals: Record<string, unknown> = {
 		AudioEncoder: FailableAudioEncoder,
 		AudioDecoder: FakeAudioDecoder,
 		AudioData: FakeAudioData,
 	};
-	const originals = new Map<string, PropertyDescriptor | undefined>();
-	for (const [name, value] of Object.entries(globals)) {
-		originals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
-		Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
-	}
+	const globalsHandle = stubGlobals(globals);
 
 	return {
 		instances,
 		[Symbol.dispose]() {
-			for (const [name, original] of originals) {
-				if (original) Object.defineProperty(globalThis, name, original);
-				else Reflect.deleteProperty(globalThis, name);
-			}
+			globalsHandle[Symbol.dispose]();
 		},
 	};
 }

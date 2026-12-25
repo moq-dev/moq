@@ -9,7 +9,8 @@
 	"exports": {
 		"./test": "./globals.test-util.ts",
 		"./vite-plugin-worklet": "./vite-plugin-worklet.ts",
-		"./vite-plugin-libav": "./vite-plugin-libav.ts"
+		"./vite-plugin-libav": "./vite-plugin-libav.ts",
+		"./media.test": "./media.test-util.ts"
 	},
 	"dependencies": {
 		"@moq/clock": "workspace:^",

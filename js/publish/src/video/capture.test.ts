@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, mock, test } from "bun:test";
 import { Duration, type Installed, Instant } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
+import { FakeVideoFrame as Frame } from "@moq/common/media.test";
 import * as Moq from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import type { StreamTrack } from "./types.ts";
@@ -28,35 +29,6 @@ function manualAt(ms: number) {
 	const set = (to: number) => clock.jump(Duration.millis(to).sub(clock.now().since(Instant.ZERO)));
 	set(ms);
 	return { set, close: () => {}, [Symbol.dispose]: () => {} };
-}
-
-class Frame {
-	// Every frame built, so a test can assert none is left open.
-	static all: Frame[] = [];
-
-	codedWidth: number;
-	codedHeight: number;
-	rotation?: number;
-	timestamp: number;
-	closed = false;
-
-	constructor(source?: Frame, init?: { timestamp?: number; rotation?: number }) {
-		this.codedWidth = source?.codedWidth ?? 1920;
-		this.codedHeight = source?.codedHeight ?? 1080;
-		// Like WebCodecs, a constructor rotation adds to the source frame's own.
-		this.rotation =
-			init?.rotation === undefined ? source?.rotation : ((source?.rotation ?? 0) + init.rotation) % 360;
-		this.timestamp = init?.timestamp ?? source?.timestamp ?? 0;
-		Frame.all.push(this);
-	}
-
-	clone(): Frame {
-		return new Frame(this);
-	}
-
-	close(): void {
-		this.closed = true;
-	}
 }
 
 test("capture resamples live scale when frame dimensions stay unchanged", async () => {

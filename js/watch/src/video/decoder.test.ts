@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { readFileSync } from "node:fs";
 import { Duration, type Installed, Instant, now, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
+import { FakeVideoFrame, stubGlobals } from "@moq/common/media.test";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Moq from "@moq/net";
@@ -171,25 +172,8 @@ describe("Decoder jitter across a source switch", () => {
 	});
 });
 
-class Picture {
-	closed = false;
-	displayWidth = 16;
-	displayHeight = 16;
-	readonly timestamp: number;
-	readonly #pictures: Picture[];
-	constructor(timestamp: number, pictures: Picture[]) {
-		this.#pictures = pictures;
-		pictures.push(this);
-		this.timestamp = timestamp;
-	}
-	clone() {
-		if (this.closed) throw new Error("clone of a closed frame");
-		return new Picture(this.timestamp, this.#pictures);
-	}
-	close() {
-		this.closed = true;
-	}
-}
+const Picture = FakeVideoFrame;
+type Picture = FakeVideoFrame;
 
 type Read = Container.Read;
 
@@ -285,8 +269,6 @@ async function guardedPlayback(
 ) {
 	// Load the optional container before the fixture drains only reactive microtasks.
 	if (kind === "cmaf") await import("@moq/hang/cmaf");
-	const originalDecoder = Object.getOwnPropertyDescriptor(globalThis, "VideoDecoder");
-	const originalChunk = Object.getOwnPropertyDescriptor(globalThis, "EncodedVideoChunk");
 	const submitted: number[] = [];
 	// What each codec, in creation order, was given.
 	const decoded: number[][] = [];
@@ -373,10 +355,9 @@ async function guardedPlayback(
 			closed.add(this.index);
 		}
 	}
-	Object.defineProperty(globalThis, "VideoDecoder", { configurable: true, value: Codec });
-	Object.defineProperty(globalThis, "EncodedVideoChunk", {
-		configurable: true,
-		value: class {
+	const globals = stubGlobals({
+		VideoDecoder: Codec,
+		EncodedVideoChunk: class {
 			timestamp: number;
 			type: EncodedVideoChunkType;
 			data: Uint8Array;
@@ -533,13 +514,7 @@ async function guardedPlayback(
 			closeAll();
 			feeds?.close();
 			next.mockRestore();
-			for (const [name, original] of [
-				["VideoDecoder", originalDecoder],
-				["EncodedVideoChunk", originalChunk],
-			] as const) {
-				if (original) Object.defineProperty(globalThis, name, original);
-				else Reflect.deleteProperty(globalThis, name);
-			}
+			globals[Symbol.dispose]();
 		},
 	};
 }
@@ -2509,12 +2484,9 @@ it("video tells its source the rate an unlabelled rendition's media needs", asyn
 // immediately reprice at its size estimate and bounce back.
 it("switching away from a referenced rendition keeps its measured bitrate", async () => {
 	const clock = manualAt(0);
-	const prevDecoder = Object.getOwnPropertyDescriptor(globalThis, "VideoDecoder");
-	const prevChunk = Object.getOwnPropertyDescriptor(globalThis, "EncodedVideoChunk");
 	const pictures: Picture[] = [];
-	Object.defineProperty(globalThis, "VideoDecoder", {
-		configurable: true,
-		value: class {
+	const globals = stubGlobals({
+		VideoDecoder: class {
 			static async isConfigSupported(config: VideoDecoderConfig) {
 				return { supported: true, config };
 			}
@@ -2537,10 +2509,7 @@ it("switching away from a referenced rendition keeps its measured bitrate", asyn
 				this.state = "closed";
 			}
 		},
-	});
-	Object.defineProperty(globalThis, "EncodedVideoChunk", {
-		configurable: true,
-		value: class {
+		EncodedVideoChunk: class {
 			timestamp: number;
 			type: EncodedVideoChunkType;
 			data: Uint8Array;
@@ -2615,10 +2584,7 @@ it("switching away from a referenced rendition keeps its measured bitrate", asyn
 		ladderConsumer.close();
 		rawProducer.close();
 		ladderProducer.close();
-		if (prevDecoder) Object.defineProperty(globalThis, "VideoDecoder", prevDecoder);
-		else delete (globalThis as Record<string, unknown>).VideoDecoder;
-		if (prevChunk) Object.defineProperty(globalThis, "EncodedVideoChunk", prevChunk);
-		else delete (globalThis as Record<string, unknown>).EncodedVideoChunk;
+		globals[Symbol.dispose]();
 		clock.installed.close();
 	}
 });
@@ -3092,7 +3058,7 @@ describe("live decode-ahead backpressure", () => {
 				this.state = "closed";
 			}
 		}
-		Object.defineProperty(globalThis, "VideoDecoder", { configurable: true, value: AsyncCodec });
+		const globals = stubGlobals({ VideoDecoder: AsyncCodec });
 		try {
 			playback.enabled.set(false);
 			await yieldNow();
@@ -3114,7 +3080,7 @@ describe("live decode-ahead backpressure", () => {
 			);
 			expect(asyncSubmitted).toEqual([0, 16_000, 32_000, 48_000, 64_000]);
 		} finally {
-			Object.defineProperty(globalThis, "VideoDecoder", { configurable: true, value: PrevDecoder });
+			globals[Symbol.dispose]();
 			feeds.close();
 			playback.close();
 			clock.installed.close();
@@ -3265,7 +3231,7 @@ describe("live decode-ahead backpressure", () => {
 				this.state = "closed";
 			}
 		}
-		Object.defineProperty(globalThis, "VideoDecoder", { configurable: true, value: StalledCodec });
+		const globals = stubGlobals({ VideoDecoder: StalledCodec });
 		return {
 			submitted,
 			get resets() {
@@ -3278,7 +3244,7 @@ describe("live decode-ahead backpressure", () => {
 				}
 			},
 			restore() {
-				Object.defineProperty(globalThis, "VideoDecoder", { configurable: true, value: PrevDecoder });
+				globals[Symbol.dispose]();
 			},
 		};
 	}

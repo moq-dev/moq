@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { Duration, type Installed, Instant, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
+import { FakeAudioData, FakeAudioDecoder, FakeAudioEncoder, samplesOf, stubGlobals } from "@moq/common/media.test";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Json from "@moq/json";
@@ -9,7 +10,6 @@ import { Signal } from "@moq/signals";
 import { Broadcast } from "../broadcast.ts";
 import type { AudioFrame, Format } from "./capture.ts";
 import { type Codec, Encoder, groupSpacing, resolve, toEncoderConfig } from "./encoder.ts";
-import { FakeAudioData, FakeEncodedAudioChunk, samplesOf } from "./webcodecs.test-util.ts";
 
 let clock: Manual;
 let installed: Installed;
@@ -123,161 +123,6 @@ describe("toEncoderConfig", () => {
 // `LAG` holds that many of the newest chunks until later input pushes them out, a slower codec than
 // any browser measured, for the tests that need one. Each chunk carries its first channel's samples
 // unencoded, behind `DELAY` samples of priming, which FakeAudioDecoder plays back.
-class FakeAudioEncoder {
-	static instances: FakeAudioEncoder[] = [];
-	static probes: AudioEncoderConfig[] = [];
-	static probing?: PromiseWithResolvers<void>;
-	static description: ((config: AudioEncoderConfig) => Uint8Array) | undefined;
-	static LAG = 0;
-	static DELAY = 0;
-
-	// Called on configure; the encoder publishes its pipeline synchronously right after.
-	static onConfigure: ((config: AudioEncoderConfig) => void) | undefined;
-
-	state: CodecState = "unconfigured";
-	#output: EncodedAudioChunkOutputCallback;
-	#held: { timestamp: number; duration: number; samples: Float32Array }[] = [];
-	// The first channel's input not yet emitted, behind the priming.
-	#pcm: number[] = [];
-	#base: number | undefined;
-	#encoded = 0;
-	#probe = false;
-	// Flushed since it was configured, after which libav's Opus encoder takes no more input.
-	#ended = false;
-	// Configured this tick: the probe flushes at once, while the live pipeline flushes only before a break.
-	#fresh = false;
-	#config?: AudioEncoderConfig;
-	#error: AudioEncoderInit["error"];
-
-	constructor(init: AudioEncoderInit) {
-		this.#output = init.output;
-		this.#error = init.error;
-		FakeAudioEncoder.instances.push(this);
-	}
-
-	get outstanding(): number {
-		return this.#held.length;
-	}
-
-	release(count: number): void {
-		for (const chunk of this.#held.splice(0, count)) this.#emit(chunk);
-	}
-
-	fail(error: Error): void {
-		this.state = "closed";
-		this.#error(error as DOMException);
-	}
-
-	configure(config: AudioEncoderConfig): void {
-		this.state = "configured";
-		this.#ended = false;
-		this.#config = config;
-		this.#pcm = new Array(FakeAudioEncoder.DELAY).fill(0);
-		this.#fresh = true;
-		queueMicrotask(() => {
-			this.#fresh = false;
-			if (!this.#probe) FakeAudioEncoder.onConfigure?.(config);
-		});
-	}
-
-	encode(data: AudioData): void {
-		if (this.#ended) {
-			this.fail(new Error("input after a flush"));
-			return;
-		}
-		const duration = Math.round((data.numberOfFrames / data.sampleRate) * 1_000_000);
-		this.#base ??= data.timestamp;
-		const input = samplesOf(data);
-		for (let i = 0; i < data.numberOfFrames; i++) this.#pcm.push(input[i] ?? 0);
-		const samples = Float32Array.from(this.#pcm.splice(0, data.numberOfFrames));
-		this.#held.push({ timestamp: this.#base + this.#encoded, duration, samples });
-		this.#encoded += duration;
-		while (this.#held.length > FakeAudioEncoder.LAG) {
-			this.#emit(this.#held.shift() as { timestamp: number; duration: number; samples: Float32Array });
-		}
-	}
-
-	#emit({ timestamp, duration, samples }: { timestamp: number; duration: number; samples: Float32Array }): void {
-		const chunk = new FakeEncodedAudioChunk({ timestamp, duration, samples });
-		const config = this.#config;
-		const description = config && FakeAudioEncoder.description?.(config);
-		const metadata =
-			config && description
-				? {
-						decoderConfig: {
-							codec: config.codec,
-							sampleRate: config.sampleRate,
-							numberOfChannels: config.numberOfChannels,
-							description,
-						},
-					}
-				: undefined;
-		this.#output(chunk, metadata);
-	}
-
-	async flush(): Promise<void> {
-		if (this.#fresh) {
-			this.#probe = true;
-			if (this.#config) FakeAudioEncoder.probes.push(structuredClone(this.#config));
-			const index = FakeAudioEncoder.instances.indexOf(this);
-			if (index !== -1) FakeAudioEncoder.instances.splice(index, 1);
-			if (FakeAudioEncoder.probing) await FakeAudioEncoder.probing.promise;
-		}
-		this.release(this.outstanding);
-		this.#ended = true;
-		// AAC flush can also deliver the buffered lookahead, past the last submitted chunk.
-		if (!this.#probe && this.#config?.codec === "mp4a.40.2" && this.#pcm.length) {
-			this.#emit({ timestamp: this.#encoded, duration: 0, samples: Float32Array.from(this.#pcm) });
-		}
-	}
-
-	reset(): void {
-		this.state = "unconfigured";
-		this.#held = [];
-		this.#base = undefined;
-		this.#encoded = 0;
-	}
-
-	close(): void {
-		this.state = "closed";
-	}
-}
-
-// Plays back the samples FakeAudioEncoder carries, priming included, trimming nothing.
-class FakeAudioDecoder {
-	state: CodecState = "unconfigured";
-	#output: AudioDataOutputCallback;
-	#rate = 0;
-
-	constructor(init: AudioDecoderInit) {
-		this.#output = init.output;
-	}
-
-	configure(config: AudioDecoderConfig): void {
-		this.state = "configured";
-		this.#rate = config.sampleRate;
-	}
-
-	decode(chunk: EncodedAudioChunk): void {
-		const samples = samplesOf(chunk);
-		const data = new FakeAudioData({
-			format: "f32-planar",
-			sampleRate: this.#rate,
-			numberOfChannels: 1,
-			numberOfFrames: samples.length,
-			timestamp: chunk.timestamp,
-			data: Float32Array.from(samples),
-		});
-		this.#output(data);
-	}
-
-	async flush(): Promise<void> {}
-
-	close(): void {
-		this.state = "closed";
-	}
-}
-
 function installFakeWebCodecs() {
 	FakeAudioEncoder.instances = [];
 	FakeAudioEncoder.probes = [];
@@ -285,22 +130,7 @@ function installFakeWebCodecs() {
 	FakeAudioEncoder.LAG = 0;
 	FakeAudioEncoder.DELAY = 0;
 	FakeAudioEncoder.description = undefined;
-	const names = ["AudioEncoder", "AudioDecoder", "AudioData"] as const;
-	const originals = names.map((name) => Object.getOwnPropertyDescriptor(globalThis, name));
-	const fakes = [FakeAudioEncoder, FakeAudioDecoder, FakeAudioData];
-	names.forEach((name, i) => {
-		Object.defineProperty(globalThis, name, { configurable: true, writable: true, value: fakes[i] });
-	});
-
-	return {
-		[Symbol.dispose]() {
-			names.forEach((name, i) => {
-				const original = originals[i];
-				if (original) Object.defineProperty(globalThis, name, original);
-				else Reflect.deleteProperty(globalThis, name);
-			});
-		},
-	};
+	return stubGlobals({ AudioEncoder: FakeAudioEncoder, AudioDecoder: FakeAudioDecoder, AudioData: FakeAudioData });
 }
 
 // A capture stream that hands over one frame per read. The reader pushes each frame through the
