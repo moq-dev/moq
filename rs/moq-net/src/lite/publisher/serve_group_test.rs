@@ -3384,6 +3384,70 @@ async fn lite07_a_range_added_back_gets_the_gaps_left_behind() {
 	assert!(holes.is_empty(), "nothing was given up: {holes:?}");
 }
 
+/// Serving a newer group gives up the older ones its live join's max age expires, on the wire too:
+/// one landing late counts as handed out here, so a range added over it later never serves it, and a
+/// subscriber told nothing of it would wait until the track ends. The update adding the range lands
+/// after each of the publisher's steps in turn, so one before it told the wire withdraws nothing.
+#[kio::test]
+async fn lite07_a_range_reopened_over_late_groups_leaves_none_unanswered() {
+	let late = [10_000, 10_500];
+	for (routed, steps) in [false, true]
+		.into_iter()
+		.flat_map(|routed| (0..8).map(move |steps| (routed, steps)))
+	{
+		let mut source = track::Routed::new("test", crate::track::Info::timed());
+		let join = lite::Range {
+			start: Some(lite::Anchor::Joined {
+				at: track::Position::group(9500),
+				max: Some(Duration::from_secs(1)),
+			}),
+			end: None,
+			priority: 0,
+			order: Order::Descending,
+		};
+		let terms = Bounds::new(&[join], None).groups();
+		let subscriber = match routed {
+			true => (source.logical.consume().subscribe(terms).now_or_never())
+				.expect("an accepted logical track answers at once")
+				.unwrap(),
+			false => source.copy.subscribe(terms),
+		};
+		let session = SinkSession::new(Log::default()).with_groups().with_unacked_fin();
+		let streams = session.log.clone();
+		let (mut run, (mut writer, log)) = lite07_policy_run_on(session, subscriber, &[join]);
+		for key in [11_500, 12_000] {
+			write_group(&mut source.copy, key, key);
+			settle_run(&mut run, &mut writer).await;
+		}
+		write_group(&mut source.copy, 13_000, 13_000);
+		for _ in 0..steps {
+			let _ = run.poll_step(&mut writer, &kio::Waiter::noop());
+		}
+
+		for key in late {
+			write_group(&mut source.copy, key, key);
+		}
+		let history = from_group(9500, -1, Order::Ascending);
+		run.update(lite07_add(&run, &[(0, join)], 1, &[history]));
+		settle_run(&mut run, &mut writer).await;
+
+		let served = group_headers(&streams, Version::Lite07);
+		let named: Vec<_> = (responses(&mut writer, &log).await.into_iter())
+			.filter_map(|msg| match msg {
+				lite::SubscribeResponse::Old(old) => Some(old.groups),
+				lite::SubscribeResponse::Drop(drop) => Some(drop.groups),
+				_ => None,
+			})
+			.collect();
+		for key in late {
+			assert!(
+				served.contains(&key) || named.iter().any(|groups| groups.contains(&key)),
+				"routed {routed}, {steps} steps: group {key} is neither served ({served:?}) nor named ({named:?})"
+			);
+		}
+	}
+}
+
 /// A range retired before SUBSCRIBE_START reported it gets none, and one still waiting
 /// once the track ends is reported with no start.
 #[kio::test]

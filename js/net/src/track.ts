@@ -6418,8 +6418,10 @@ export class Subscriber {
 		}
 		// Another copy of it buffered here is never handed out.
 		this.#judge(key, key + 1n);
-		if (this.#resume) this.#resume.forgetPastBudget(this.#delivered);
-		else this.#forgetPastBudget(this.#delivered);
+		const passed = this.#resume
+			? this.#resume.forgetPastBudget(this.#delivered)
+			: this.#forgetPastBudget(this.#delivered);
+		if (!ordered) this.#giveUpPassed(passed);
 		// What it hands out, and forgets below it, it no longer wants from a fill: tell the fills
 		// owing it there, so their handlers stop serving it.
 		const forgot = this.#delivered.runEnd(0n) ?? 0n;
@@ -6519,9 +6521,17 @@ export class Subscriber {
 	// judged, a range added later owes again (see `Delivered.foldBelow`). Mirrors the Rust
 	// `Cursor::forget_past_budget` keeping what the arrivals still owe. No gap at or above `keep` is
 	// forgotten either.
-	#forgetPastBudget(delivered: Delivered, terms = this.#foldTerms(), keep?: bigint): void {
+	//
+	// Returns the runs it forgot that the ranges may miss, each as the budget the reader asked gives it
+	// up, whatever the publisher's bound. Only from the group a range names on, or where none does, from
+	// the lowest handed out: the wire says where such a range starts. Mirrors the Rust
+	// `Delivered::keep_folded`.
+	#forgetPastBudget(delivered: Delivered, terms = this.#foldTerms(), keep?: bigint): DropRun[] {
+		const passed: DropRun[] = [];
 		const end = delivered.end();
-		if (delivered.aboveGap() === undefined || end === undefined) return;
+		const above = delivered.aboveGap();
+		if (above === undefined || end === undefined) return passed;
+		const from = terms.ranges?.named() ?? delivered.runEnd(0n) ?? above;
 		// One edge for every gap judged, and one split for every gap forgotten.
 		const own = this.#drift();
 		const drift = { ...own, budget: terms.budget.clamped(own.bound) };
@@ -6547,12 +6557,41 @@ export class Subscriber {
 			const until = kept === undefined ? gap.end : min(kept, gap.end);
 			if (until <= gap.start || !this.#allStale(gap.start, until, judged)) break;
 			forget = until;
+			const missed = terms.ranges?.missable(max(gap.start, from), until) ?? [];
+			if (missed.length > 0) {
+				let asked = 0;
+				for (const [, budget] of terms.budget.runs(gap.start, until)) asked = Math.max(asked, budget);
+				for (const run of missed) passed.push({ ...run, ...staleHole(asked) });
+			}
 			if (until < gap.end) break;
 		}
-		if (forget === undefined) return;
+		if (forget === undefined) return passed;
 		delivered.foldBelow(forget, terms.ranges);
 		// A buffered group in a gap forgotten here is never handed out.
 		if (delivered === this.#delivered) this.#judge(0n, forget);
+		return passed;
+	}
+
+	// Give up what a fold passed that the wire was told nothing of: a group landing there would be too
+	// old to hand out, and nothing else would tell a subscriber waiting on it. A verdict already
+	// pending stands. Mirrors the Rust `Record::give_up_passed`.
+	#giveUpPassed(passed: readonly DropRun[]): void {
+		if (!this.#dropsSeen && !this.#resumeDropping) return;
+		const untold = passed.flatMap((run) => {
+			const start = max(run.start, this.#floor);
+			if (start >= run.end) return [];
+			const gaps = runGaps(this.#reported.overlapping(start, run.end), start, run.end);
+			return gaps.map((gap) => ({ ...run, ...gap }));
+		});
+		if (untold.length === 0) return;
+		if (this.#resume) {
+			// Its queue reports each key once, by its first verdict.
+			for (const run of untold) this.#pending.push(run);
+			return;
+		}
+		const pending = [...this.#pending];
+		const given = untold.flatMap((run) => runGaps(pending, run.start, run.end).map((gap) => ({ ...run, ...gap })));
+		this.#pending = new Queue(insertDrops(pending, given));
 	}
 
 	// A walk over keys under `drift`, lowest first. A departed search stops at the group held above
@@ -8352,8 +8391,8 @@ export class Subscriber {
 			return subscriber.#peekGroup(ordered);
 		};
 		hooks.forgetPastBudget = (subscriber, delivered, terms, keep) => {
-			if (subscriber.#resume) subscriber.#resume.forgetPast(delivered, terms, keep);
-			else subscriber.#forgetPastBudget(delivered, terms, keep);
+			if (subscriber.#resume) return subscriber.#resume.forgetPast(delivered, terms, keep);
+			return subscriber.#forgetPastBudget(delivered, terms, keep);
 		};
 		hooks.keyAfter = (subscriber, key) => subscriber.#keyAfter(key);
 		hooks.refused = (subscriber) => subscriber.#settle() ?? subscriber.#resume?.refused();
@@ -9465,6 +9504,8 @@ export class Subscriber {
 	// A group from the routes' copies; see #resume.
 	#tryResumed(ordered: boolean, dispositions = false, admit?: bigint): Recv {
 		const resume = this.#resume as ResumeSource;
+		// A lite publisher reads its drops here rather than through #tryDrop.
+		if (dispositions) this.#resumeDropping = true;
 		// Rejudge before polling copies so a widened budget untells copies before their
 		// fill probe consumes stale verdicts.
 		this.#rejudgeResumed();
@@ -10102,7 +10143,11 @@ export class Subscriber {
 			for (const run of pending) {
 				if (run.received || run.maxAge === undefined) continue;
 				for (const [part, within] of budget.runs(run.start, run.end)) {
-					if (within > run.maxAge) insertRun(reopenedPending, part.start, part.end);
+					if (within <= run.maxAge) continue;
+					// Keys that count as delivered, as a fold leaves them, are never handed out again, so
+					// withdrawing their verdict would leave them unanswered.
+					for (const gap of this.#delivered.gaps(part.start, part.end))
+						insertRun(reopenedPending, gap.start, gap.end);
 				}
 			}
 		}

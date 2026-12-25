@@ -576,7 +576,15 @@ async function lostRun(readers: ("wide" | "narrow")[]): Promise<void> {
 	// Past the pool's idle window the relay's copy and the viewer's forget the run.
 	await clock.advance(cache.DEFAULT_EXPIRY.mul(2));
 	chained.write(6100, 64 * 1024);
-	expect(settled(await next(reader))).toEqual(["group", 6100n]);
+	// It ages out the keys between the groups too, which no hop ever named, so the reader hears of them.
+	const aged: unknown[][] = [];
+	while (aged.length < 4) aged.push(settled(await next(reader)));
+	expect(aged.filter((row) => row[0] !== "drop")).toEqual([["group", 6100n]]);
+	expect(aged.filter((row) => row[0] === "drop")).toEqual([
+		["drop", 1n, 1000n, StreamCode.Old],
+		["drop", 1001n, 2000n, StreamCode.Old],
+		["drop", 2001n, 3000n, StreamCode.Old],
+	]);
 	const before = chained.fetches();
 	const heard = wire.heard.length;
 
@@ -584,7 +592,17 @@ async function lostRun(readers: ("wide" | "narrow")[]): Promise<void> {
 		if (name === "wide") {
 			const wide = chained.remote.track("video").subscribe(WIDE);
 			const filled = await drain(clock, wide);
-			expect(filled.filter((row) => row[0] !== "group")).toEqual([]);
+			// The keys between the groups, given up as old for the narrower budget, are asked again:
+			// the publisher never had them.
+			const missing = filled.filter((row) => row[0] !== "group");
+			expect(missing).toHaveLength(3);
+			expect(missing).toEqual(
+				expect.arrayContaining([
+					["drop", 1n, 1000n, StreamCode.NotFound],
+					["drop", 1001n, 2000n, StreamCode.NotFound],
+					["drop", 2001n, 3000n, StreamCode.NotFound],
+				]),
+			);
 			expect(groupsOf(filled)).toEqual(expect.arrayContaining([1000n, 2000n]));
 			expect(chained.fetches().up).toBeGreaterThan(before.up);
 			wide.close();

@@ -3216,8 +3216,8 @@ class Reader implements ResumeSource {
 		if (whole) hooks.wholeGroups(copy.sub, (key) => (this.#delivered.has(key) ? undefined : whole(key)));
 	}
 
-	forgetPastBudget(delivered: Delivered): void {
-		this.forgetPast(delivered, { budget: this.#readerBudget(), ranges: this.#placed() });
+	forgetPastBudget(delivered: Delivered): DropRun[] {
+		return this.forgetPast(delivered, { budget: this.#readerBudget(), ranges: this.#placed() });
 	}
 
 	// The reader's window once nothing waits on a copy to place a live join.
@@ -3264,9 +3264,9 @@ class Reader implements ResumeSource {
 	// expired copy again, so only a copy whose channel ran out is passed over, and only a group
 	// stale even at the track's max age, which bounds every budget: a lease on the copy never
 	// holds back the fold for good. Nor past `keep`, an outer reader's own such group.
-	forgetPast(delivered: Delivered, terms: FoldTerms, keep?: bigint): void {
+	forgetPast(delivered: Delivered, terms: FoldTerms, keep?: bigint): DropRun[] {
 		const newest = this.#copies.at(-1);
-		if (!newest) return;
+		if (!newest) return [];
 		let kept = keep;
 		for (const copy of this.#copies) {
 			if (copy === newest || !copy.replaced || copy.done !== undefined) continue;
@@ -3280,7 +3280,7 @@ class Reader implements ResumeSource {
 			)
 				kept = min(kept ?? key, key);
 		}
-		hooks.forgetPastBudget(newest.sub, delivered, terms, kept);
+		return hooks.forgetPastBudget(newest.sub, delivered, terms, kept);
 	}
 
 	// The same key is the same group on every copy, so it bounds group `key` whichever copy holds it.

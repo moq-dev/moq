@@ -1309,11 +1309,15 @@ export class Window {
 			if (asks) missable.push(asks);
 			if (span.floored) named = min(named ?? span.start, span.start);
 		}
-		return { runs: merge(groups), missable: merge(missable), named };
+		return { runs: merge(groups), missable: merge(missable), named: this.#unplaced() ? undefined : named };
 	}
 
-	/** The lowest start the spans name, counted. */
+	/**
+	 * The lowest group a range names, undefined when none does or a start waits. Unlike {@link start}, a
+	 * range reaching back to the oldest group names nothing. Mirrors the Rust `Window::named`.
+	 */
 	named(): bigint | undefined {
+		if (this.pending || this.#unplaced()) return undefined;
 		return this.#named.first();
 	}
 

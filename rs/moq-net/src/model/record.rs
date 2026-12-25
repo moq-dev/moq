@@ -240,7 +240,9 @@ impl Record {
 
 	/// Reopen stale pending runs (and, when `withdrawable`, stale reports) whose judged max age
 	/// is narrower than `budget`, evaluated piecewise over each range. Final reports, including
-	/// returned gaps, stay told and are excluded from the returned reopened set.
+	/// returned gaps, stay told and are excluded from the returned reopened set. So does a pending
+	/// run whose keys count as delivered, as a fold leaves them (see [`Self::give_up_passed`]):
+	/// nothing hands those out any more, so withdrawing it would leave them unanswered.
 	pub(super) fn rejudge(&mut self, budget: &super::subscription::Budget, withdrawable: bool) -> RangeSet<u64> {
 		let mut reopened = RangeSet::new();
 		if withdrawable && self.stale_reports {
@@ -278,7 +280,7 @@ impl Record {
 						.runs(range)
 						.into_iter()
 						.filter(move |(_, within)| *within > judged)
-						.map(|(part, _)| part)
+						.flat_map(|(part, _)| self.delivered.gaps(part))
 				})
 				.collect();
 			for range in pending {

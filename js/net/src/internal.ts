@@ -11,7 +11,7 @@ import type { Audience } from "./bandwidth.ts";
 import type { Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
 import type { Charge, Pool } from "./cache.ts";
 import type * as datagram from "./datagram.ts";
-import type { Delivered, Judged } from "./delivered.ts";
+import type { Delivered } from "./delivered.ts";
 import type { Edit, Prefs, Subscriptions } from "./demand.ts";
 import { NotFound, StreamCode, StreamError, toStreamCode } from "./error.ts";
 import type { Flying, Requests } from "./fill.ts";
@@ -322,7 +322,7 @@ export function within(path: Path.Valid, scopes: Iterable<Path.Prefixes | undefi
  */
 export interface FoldTerms {
 	budget: Budget;
-	ranges: Judged | undefined;
+	ranges: Window | undefined;
 }
 
 export interface Run {
@@ -969,13 +969,13 @@ export interface ResumeSource {
 	/** Wake once a read may go differently; fires at most once. */
 	changed(fn: () => void): Dispose;
 	/** Forget the gaps in `delivered` below each group past the budget, as {@link forgetPast} does. */
-	forgetPastBudget(delivered: Delivered): void;
+	forgetPastBudget(delivered: Delivered): DropRun[];
 	/**
 	 * Forget the gaps in `delivered` below each group past the budget of `terms`, an outer reader's
 	 * whose `delivered` this is, judged on the newest copy, but never past a group a replaced copy
 	 * still feeding the reader holds unread, nor past `keep`. Mirrors the Rust `Subscriber::forget_past`.
 	 */
-	forgetPast(delivered: Delivered, terms: FoldTerms, keep?: bigint): void;
+	forgetPast(delivered: Delivered, terms: FoldTerms, keep?: bigint): DropRun[];
 	/** The lowest group any copy holds unread that `delivered` lacks; see `hooks.lowestBuffered`. */
 	lowestBuffered(delivered: Delivered, fresh?: boolean): bigint | undefined;
 	/** The first key any copy holds past `key`; see `hooks.keyAfter`. */
@@ -1875,7 +1875,7 @@ interface Hooks {
 	 * resume point, cannot judge by its own, forgetting no gap at or above `keep`. Mirrors the Rust
 	 * `Subscriber::forget_past_budget`.
 	 */
-	forgetPastBudget: (subscriber: Subscriber, delivered: Delivered, terms: FoldTerms, keep?: bigint) => void;
+	forgetPastBudget: (subscriber: Subscriber, delivered: Delivered, terms: FoldTerms, keep?: bigint) => DropRun[];
 	/**
 	 * The lowest unread group another reader's `delivered` lacks on any copy, including one skipped
 	 * under a narrower budget. With `fresh`, only one still fresh at the track's max age.

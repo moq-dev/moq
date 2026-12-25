@@ -2978,6 +2978,58 @@ async function settle() {
 	for (let i = 0; i < 20; i++) await flush();
 }
 
+// Serving a newer group gives up the older ones its live join's max age expires. One landing late is
+// still answered once an update adds a range over it, served or named, since a subscriber told nothing
+// of it would wait until the track ends. The last hand-out lands at each microtask of the update in turn,
+// so one applied before the wire was told withdraws nothing. Mirrors the Rust
+// `lite07_a_range_reopened_over_late_groups_leaves_none_unanswered`.
+test.each([false, true])(
+	"lite draft-07: a range reopened over late groups answers them (routed %p)",
+	async (routed) => {
+		const version = Version.DRAFT_07;
+		const late = [10_000n, 10_500n];
+		for (let steps = 0; steps < 200; steps++) {
+			const sub = await servedSubscription({
+				version,
+				routed,
+				ranges: [{ start: { joined: { absolute: 9500n, frame: 0, max: 1000 } } }],
+			});
+			const served = collectServed(sub);
+			const holes: [bigint, bigint][] = [];
+			void (async () => {
+				for (;;) {
+					const resp = await decodeSubscribeResponseMaybe(sub.client.reader, version);
+					if (!resp) return;
+					const hole = given(resp);
+					if (hole) holes.push([hole[1], hole[2]]);
+				}
+			})().catch(() => {});
+			try {
+				for (const key of [11_500n, 12_000n]) {
+					sub.serve(key);
+					await settle();
+				}
+				const update = new SubscribeUpdate({
+					priority: 0,
+					ranges: [{ start: { absolute: 9500n }, order: "ascending" }],
+				}).encode(sub.client.writer, version);
+				for (let i = 0; i < steps; i++) await Promise.resolve();
+				sub.serve(13_000n);
+				await update;
+				await settle();
+				for (const key of late) sub.serve(key);
+				await settle();
+				const silent = late.filter(
+					(key) => !served.includes(key) && !holes.some(([start, end]) => start <= key && key < end),
+				);
+				expect({ steps, silent }).toEqual({ steps, silent: [] });
+			} finally {
+				await sub.close();
+			}
+		}
+	},
+);
+
 // A copy whose source has yet to say where its feed starts serves each lite-07 group as it lands,
 // rather than hold the first one and the cursor behind it until the source answers. Mirrors the
 // Rust `lite07_serves_groups_before_the_source_says_where_its_feed_starts`.
