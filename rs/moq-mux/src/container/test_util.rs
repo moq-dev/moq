@@ -976,6 +976,8 @@ pub(crate) struct Recording {
 	pub(crate) catalog: crate::catalog::Producer,
 	pub(crate) origin: moq_net::origin::Producer,
 	route: moq_net::origin::Route,
+	/// Where exports read from, once [relayed](Self::relay), and the sessions feeding it.
+	relayed: Option<(moq_net::origin::Producer, [moq_net::Session; 2])>,
 }
 
 pub(crate) type Track = crate::container::Producer<crate::catalog::hang::Wire>;
@@ -985,7 +987,43 @@ impl Recording {
 		let origin = crate::source::produce_origin();
 		let route = origin.route("live", Default::default()).unwrap();
 		let catalog = crate::catalog::Producer::new(&mut route.broadcast().clone(), Default::default()).unwrap();
-		Self { catalog, origin, route }
+		Self {
+			catalog,
+			origin,
+			route,
+			relayed: None,
+		}
+	}
+
+	/// Have exports read a copy received over a moq-lite-07 session, as from a relay.
+	pub(crate) async fn relay(&mut self) {
+		let version: moq_net::Version = "moq-lite-07".parse().unwrap();
+		let viewer = crate::source::produce_origin();
+		let mut transport = moq_net::transport::memory::Config::default();
+		transport.protocol = Some(version.alpn().to_string());
+		let (near, far) = moq_net::transport::memory::pair(transport);
+		let client = moq_net::Client::new()
+			.with_versions(version.into())
+			.with_subscriber(viewer.clone());
+		let server = moq_net::Server::new()
+			.with_versions(version.into())
+			.with_publisher(self.origin.consume());
+		self.route.announce().unwrap();
+		let now = kio::clock::now();
+		// Each side's driver runs at once, since the other side's handshake waits on it.
+		let (client, server) = tokio::join!(
+			async {
+				let (session, driver) = client.connect(now, near).await.unwrap();
+				tokio::spawn(moq_net::clock::run(driver));
+				session
+			},
+			async {
+				let (session, driver) = server.accept(now, far).await.unwrap();
+				tokio::spawn(moq_net::clock::run(driver));
+				session
+			}
+		);
+		self.relayed = Some((viewer, [client, server]));
 	}
 
 	/// Publish the catalog `edit` leaves, from `ms` on.
@@ -1054,7 +1092,8 @@ impl Recording {
 	}
 
 	pub(crate) async fn source(&self) -> crate::Source {
-		crate::source::resolved(&self.origin, "live").await
+		let origin = self.relayed.as_ref().map_or(&self.origin, |(viewer, _)| viewer);
+		crate::source::resolved(origin, "live").await
 	}
 
 	pub(crate) async fn history(&self) -> crate::catalog::Consumer {

@@ -63,8 +63,9 @@ klaw = { workspace = true }
 moq-json = { path = "../moq-json", features = ["async"] }
 # Compile the async API used by the tests, benches, and examples.
 moq-mux = { path = ".", features = ["async"] }
-# Evicts a finished group in a test, as the cache pool does.
-moq-net = { path = "../moq-net", features = ["test-support"] }
+# Evicts a finished group in a test, as the cache pool does, and leaves a track's live edge
+# unanswered, as an archive does before it lists its store.
+moq-net = { path = "../moq-net", features = ["_archive", "test-support"] }
 proptest = { workspace = true }
 swole = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

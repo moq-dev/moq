@@ -166,6 +166,8 @@ struct Listing {
 	unread: HashSet<String>,
 	/// The track id each new rendition of this snapshot is written under.
 	continues: HashMap<String, u32>,
+	/// Whether [`Export::prepare`] took it in.
+	scanned: bool,
 }
 
 impl Listing {
@@ -196,6 +198,7 @@ impl Listing {
 			prepared: HashMap::new(),
 			unread: HashSet::new(),
 			continues: HashMap::new(),
+			scanned: false,
 		}
 	}
 
@@ -1419,6 +1422,16 @@ impl<S: Stream> Export<S> {
 			// 3. Emit the init segment once every track can be described, then the
 			// fragments queued while it waited.
 			let prepared = self.scan != Scan::Tracks || self.describe_prepared(waiter)?;
+			// An update published meanwhile may end the listing of a track nothing describes yet.
+			if self.timed()
+				&& !self.init.written()
+				&& !(prepared
+					&& self.tracks.values().all(Fmp4Track::described)
+					&& self.catalog.queued().all(|update| update.value.scanned))
+				&& self.scan_later(waiter)?
+			{
+				continue;
+			}
 			if let Init::Waiting { queued, .. } = &self.init {
 				if prepared && self.init_ready() {
 					if self.scan == Scan::Tracks {
@@ -1616,6 +1629,7 @@ impl<S: Stream> Export<S> {
 			mut prepared,
 			unread,
 			continues,
+			..
 		} = value;
 		let listed: HashSet<String> = renditions.iter().map(|(name, _)| name.clone()).collect();
 		if self.failed.as_ref().is_some_and(|(name, _)| !listed.contains(name)) {
@@ -1967,7 +1981,20 @@ impl<S: Stream> Export<S> {
 		if self.init.written() || self.tracks.is_empty() {
 			return true;
 		}
-		// The init declares the tracks first, except one that ends here with nothing to describe it.
+		// The init declares the tracks first, except one that ends here with nothing to describe it, or
+		// at a later update having published nothing by then.
+		let mut silent = HashSet::new();
+		for (name, track) in &mut self.tracks {
+			let ends = (self.catalog.queued())
+				.any(|update| !(update.value.get(name)).is_some_and(|config| config.agrees(&track.config)));
+			if !track.described()
+				&& ends && let Some(subscription) = track.subscription_mut()
+				&& !subscription.source.read()
+				&& subscription.source.caught_up(waiter)
+			{
+				silent.insert(name.clone());
+			}
+		}
 		let held = self.catalog.held();
 		let drop: Vec<_> = self
 			.tracks
@@ -1976,7 +2003,8 @@ impl<S: Stream> Export<S> {
 				if track.described() {
 					return None;
 				}
-				let empty = track.finished() && !track.subscription().is_some_and(|s| s.source.read());
+				let finished = track.finished() && !track.subscription().is_some_and(|s| s.source.read());
+				let empty = finished || silent.contains(name);
 				let kept = held.and_then(|update| update.value.get(name));
 				(empty || !kept.is_some_and(|config| config.agrees(&track.config))).then(|| (name.clone(), empty))
 			})
@@ -1992,7 +2020,21 @@ impl<S: Stream> Export<S> {
 		self.tracks.is_empty()
 	}
 
-	/// Prepare a track for each rendition the history adds or changes, for the init to declare.
+	/// Read the updates published since the history was scanned, returning whether there are any.
+	fn scan_later(&mut self, waiter: &kio::Waiter) -> Result<bool> {
+		let source = &self.source;
+		let listing = |catalog| Listing::new(source, catalog);
+		// Those read so far count, whether or not more are on their way.
+		let _ = (self.catalog).poll_scan(MAX_RENDITIONS, waiter, listing, Listing::merge)?;
+		if self.catalog.queued().all(|update| update.value.scanned) {
+			return Ok(false);
+		}
+		self.prepare()?;
+		Ok(true)
+	}
+
+	/// Prepare a track for each rendition the updates not taken in yet add or change, for the init to
+	/// declare.
 	fn prepare(&mut self) -> Result<()> {
 		let updates = self.catalog.queued();
 		let listings: Vec<_> = updates
@@ -2001,36 +2043,60 @@ impl<S: Stream> Export<S> {
 		let lists = |listing: &[(String, Rendition)], name: &str, config: &Rendition| {
 			(listing.iter()).any(|(listed, entry)| listed == name && entry.agrees(config))
 		};
-		// The first applies before the init is written, so its renditions need nothing ahead of it.
-		let mut count = listings.first().map_or(0, |(_, first)| first.len());
-		// They still number first, so a player defaults to what the recording opens with.
-		if let Some(first) = self.catalog.queued_mut().next() {
-			for (name, _) in &first.value.renditions {
-				first.value.continues.insert(name.clone(), self.next_track_id);
-				self.next_track_id += 1;
-			}
-		}
-		for (index, update) in self.catalog.queued_mut().enumerate().skip(1) {
+		// What the export reads as the first of them applies.
+		let applied = self.tracks.iter().map(|(name, track)| (name, &track.config));
+		let applied = applied.chain(&self.unread).chain(&self.retired);
+		let applied: Vec<_> = applied.map(|(name, config)| (name.clone(), config.clone())).collect();
+		let mut count = applied.len();
+		for (index, update) in self.catalog.queued_mut().enumerate() {
 			let listing = &mut update.value;
+			let until = |name: &str, config: &Rendition| {
+				let mut later = listings[index + 1..].iter();
+				later
+					.find(|(_, later)| !lists(later, name, config))
+					.and_then(|(at, _)| *at)
+			};
+			if std::mem::replace(&mut listing.scanned, true) {
+				count += listing.prepared.len();
+				for (name, prepared) in &mut listing.prepared {
+					prepared.until = until(name, &prepared.track.config);
+				}
+				continue;
+			}
+			// Late tracks are declared as they are written.
+			if self.late {
+				continue;
+			}
+			// The first snapshot applies before the init is written, so its renditions need nothing ahead
+			// of it. They still number first, so a player defaults to what the recording opens with.
+			if update.at.is_none() {
+				count += listing.renditions.len();
+				for (name, _) in &listing.renditions {
+					listing.continues.insert(name.clone(), self.next_track_id);
+					self.next_track_id += 1;
+				}
+				continue;
+			}
+			let previous = match index.checked_sub(1) {
+				Some(previous) => &listings[previous].1,
+				None => &applied,
+			};
 			for (name, config) in &listing.renditions {
-				if lists(&listings[index - 1].1, name, config) {
+				if lists(previous, name, config) {
 					continue;
 				}
 				// Whatever lies past the bound fails like one added after the init.
 				if count >= MAX_RENDITIONS {
-					return Ok(());
+					break;
 				}
 				let Some(source) = config.subscribe(&self.source, name, self.delay)? else {
 					continue;
 				};
 				let mut track = Fmp4Track::new(source.around(update.since), config.clone(), self.next_track_id)?;
 				track.describe()?;
-				let later = &listings[index + 1..];
-				let until = later.iter().find(|(_, listing)| !lists(listing, name, config));
-				let until = until.and_then(|(at, _)| *at);
 				let prepared = Prepared {
 					track,
-					until,
+					until: until(name, config),
 					keyed: false,
 				};
 				listing.prepared.insert(name.clone(), prepared);

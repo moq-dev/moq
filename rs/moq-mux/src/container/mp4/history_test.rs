@@ -147,3 +147,48 @@ async fn a_departed_rendition_returning_as_the_other_medium_opens_a_new_track() 
 		[("vide".into(), vec![(V, 20)]), ("soun".into(), vec![(A, 100)])]
 	);
 }
+
+/// A track removed without ever getting a group, though left open, doesn't hold up the audio beside it.
+#[tokio::test(start_paused = true)]
+async fn an_open_track_never_written_stalls_no_recording() {
+	for relayed in [false, true] {
+		for listed in [1, 1_000] {
+			for described in [true, false] {
+				let mut recording = Recording::new();
+				if relayed {
+					recording.relay().await;
+				}
+				let (_video, mut audio) = (recording.video("v"), recording.audio("a"));
+				recording.at(0, |catalog| {
+					let config = Recording::audio_config("a");
+					catalog.audio.renditions.insert("a".into(), config);
+				});
+				recording.at(listed, |catalog| {
+					let mut config = Recording::video_config("v", SPS);
+					if !described {
+						(config.description, config.coded_width, config.coded_height) = (None, None, None);
+					}
+					catalog.video.renditions.insert("v".into(), config);
+				});
+				// Another rendition comes in between, whose track is never written either.
+				let _other = recording.video("w");
+				recording.at(1_500, |catalog| {
+					let config = Recording::video_config("w", SPS);
+					catalog.video.renditions.insert("w".into(), config);
+				});
+				recording.at(2_000, |catalog| catalog.video.renditions.clear());
+				Recording::speak(&mut audio, 0..4_000, A);
+				let _audio = audio.finish().unwrap();
+				recording.catalog.finish().unwrap();
+
+				let recorded = record(&recording).await;
+				let written: Vec<_> = (recorded.iter()).filter(|(_, marks)| !marks.is_empty()).collect();
+				assert_eq!(
+					written,
+					[&("soun".to_string(), vec![(A, 200)])],
+					"relayed {relayed}, listed at {listed}, described {described}"
+				);
+			}
+		}
+	}
+}

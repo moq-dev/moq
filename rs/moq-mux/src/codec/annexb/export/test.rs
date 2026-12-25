@@ -249,6 +249,45 @@ async fn a_lost_track_waits_for_its_replacement() {
 	}
 }
 
+/// A rendition whose open track never got a group gives way to its replacement, also once it returned
+/// from an earlier removal.
+#[tokio::test(start_paused = true)]
+async fn a_rendition_never_written_gives_way() {
+	for relayed in [false, true] {
+		for returns in [false, true] {
+			for live in [false, true] {
+				let mut recording = Recording::new();
+				if relayed {
+					recording.relay().await;
+				}
+				let (_old, mut new) = (recording.video("old"), recording.video("new"));
+				only(&mut recording, 0, "v", "old", SPS);
+				let mut export = from_start(&recording).await;
+				if live {
+					assert_eq!(written!(export), []);
+				}
+				if returns {
+					recording.at(500, |catalog| catalog.video.renditions.clear());
+					if live {
+						assert_eq!(written!(export), []);
+					}
+					only(&mut recording, 1_000, "v", "old", SPS);
+					if live {
+						assert_eq!(written!(export), []);
+					}
+				}
+				only(&mut recording, 2_000, "w", "new", SPS);
+				Recording::film(&mut new, 2_000..4_000, W);
+				assert_eq!(
+					written!(export),
+					[(W, 20)],
+					"relayed {relayed}, returns {returns}, live {live}"
+				);
+			}
+		}
+	}
+}
+
 /// H.265 replays the catalog's history the same way.
 #[tokio::test(start_paused = true)]
 async fn h265_follows_the_catalog_history() {

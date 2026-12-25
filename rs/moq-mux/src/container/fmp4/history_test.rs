@@ -730,3 +730,223 @@ async fn an_empty_undescribed_track_does_not_drop_a_later_track() {
 	let written = Written::read(&mut export(&recording).await).await;
 	assert_eq!(written.tracks(), Tracks::from([(2, vec![(A, 2_000, 4_000)])]));
 }
+
+/// Where a video track the publisher has yet to write is first listed.
+#[derive(Clone, Copy, Debug)]
+enum Silent {
+	/// From the first snapshot.
+	First,
+	/// Partway through the history.
+	Later,
+}
+
+/// List audio throughout and video "v" from where `silent` says, `described` or by its keyframes alone.
+fn list_silent(recording: &mut Recording, silent: Silent, described: bool) {
+	let mut config = Recording::video_config("v", SPS);
+	if !described {
+		(config.description, config.coded_width, config.coded_height) = (None, None, None);
+	}
+	recording.at(0, |catalog| {
+		let audio = Recording::audio_config("a");
+		catalog.audio.renditions.insert("a".into(), audio);
+		if let Silent::First = silent {
+			catalog.video.renditions.insert("v".into(), config.clone());
+		}
+	});
+	if let Silent::Later = silent {
+		recording.at(1_000, |catalog| {
+			catalog.video.renditions.insert("v".into(), config);
+		});
+	}
+}
+
+/// A track listed and then removed or disabled without ever getting a group, though left open, doesn't
+/// hold the audio beside it at the change, whether or not the change is there before the init.
+#[tokio::test(start_paused = true)]
+async fn an_open_track_never_written_stalls_no_change() {
+	for relayed in [false, true] {
+		for silent in [Silent::First, Silent::Later] {
+			for (described, before_init, remove) in [
+				(true, true, true),
+				(true, true, false),
+				(true, false, true),
+				(true, false, false),
+				// Nothing declares it but its keyframe, so the init waits for the change.
+				(false, true, true),
+				(false, true, false),
+				(false, false, true),
+			] {
+				let case = format!(
+					"{silent:?}, relayed {relayed}, described {described}, before {before_init}, remove {remove}"
+				);
+				let mut recording = Recording::new();
+				if relayed {
+					recording.relay().await;
+				}
+				let (_video, mut audio) = (recording.video("v"), recording.audio("a"));
+				let leave = |recording: &mut Recording| {
+					recording.at(2_000, |catalog| match remove {
+						true => drop(catalog.video.renditions.remove("v")),
+						false => catalog.video.renditions.get_mut("v").unwrap().enabled = false,
+					});
+				};
+				list_silent(&mut recording, silent, described);
+				Recording::speak(&mut audio, 0..2_000, A);
+				if before_init {
+					leave(&mut recording);
+				}
+				let mut export = export(&recording).await;
+				let mut written = Written::read(&mut export).await;
+				if !before_init {
+					assert_eq!(!written.init.is_empty(), described, "{case}");
+					leave(&mut recording);
+				}
+				Recording::speak(&mut audio, 2_000..4_000, A);
+				if let Err(err) = written.extend(&mut export).await {
+					panic!("{case}: {err:?}");
+				}
+				let tracks: Vec<_> = written.tracks().into_values().collect();
+				// The last group is still open.
+				assert_eq!(tracks, [[(A, 0, 3_900)]], "{case}");
+			}
+		}
+	}
+}
+
+/// A track whose copy can't say yet whether it holds anything, as an archive's before it lists its store,
+/// holds the change that removes it, so what the store holds is written.
+#[tokio::test(start_paused = true)]
+async fn a_track_yet_to_find_its_edge_holds_its_removal() {
+	for silent in [Silent::First, Silent::Later] {
+		for held in [true, false] {
+			let mut recording = Recording::new();
+			let (mut video, mut audio) = (recording.video("v"), recording.audio("a"));
+			let requests = video.track().requests();
+			requests.await_edge();
+			list_silent(&mut recording, silent, true);
+			recording.at(2_000, |catalog| {
+				catalog.video.renditions.clear();
+			});
+			Recording::speak(&mut audio, 0..4_000, A);
+			let mut export = export(&recording).await;
+			let mut written = Written::read(&mut export).await;
+			let ends = |written: &Written| {
+				let tracks = written.tracks().into_values().flatten();
+				tracks.map(|(mark, _, end)| (mark, end)).collect::<BTreeMap<_, _>>()
+			};
+			let end = ends(&written).get(&A).copied();
+			assert!(
+				end <= Some(2_000),
+				"{silent:?}: audio went past the removal, to {end:?}"
+			);
+
+			if held {
+				Recording::film(&mut video, 1_000..3_000, V);
+			}
+			requests.settle_edge();
+			written.extend(&mut export).await.unwrap();
+			let mut expected = BTreeMap::from([(A, 3_900)]);
+			if held {
+				expected.insert(V, 2_000);
+			}
+			assert_eq!(ends(&written), expected, "{silent:?}, held {held}");
+		}
+	}
+}
+
+/// Nor does one that returned from an earlier removal, still never written.
+#[tokio::test(start_paused = true)]
+async fn a_returned_track_never_written_stalls_no_change() {
+	for relayed in [false, true] {
+		for silent in [Silent::First, Silent::Later] {
+			for live in [false, true] {
+				let mut recording = Recording::new();
+				if relayed {
+					recording.relay().await;
+				}
+				let (_video, mut audio) = (recording.video("v"), recording.audio("a"));
+				list_silent(&mut recording, silent, true);
+				Recording::speak(&mut audio, 0..2_000, A);
+				let mut export = export(&recording).await;
+				let mut written = match live {
+					true => Written::read(&mut export).await,
+					false => Written {
+						init: Bytes::new(),
+						fragments: Vec::new(),
+					},
+				};
+				for (ms, enabled) in [(2_000, false), (3_000, true), (4_000, false)] {
+					recording.at(ms, |catalog| {
+						catalog.video.renditions.get_mut("v").unwrap().enabled = enabled;
+					});
+					Recording::speak(&mut audio, ms..ms + 1_000, A);
+					if live {
+						written.extend(&mut export).await.unwrap();
+					}
+				}
+				written.extend(&mut export).await.unwrap();
+				let tracks: Vec<_> = written.tracks().into_values().collect();
+				assert_eq!(tracks, [[(A, 0, 4_900)]], "{silent:?}, relayed {relayed}, live {live}");
+			}
+		}
+	}
+}
+
+/// Nor does another update between its listing and its removal hold up the removal.
+#[tokio::test(start_paused = true)]
+async fn an_update_before_the_removal_of_a_track_never_written_stalls_nothing() {
+	for relayed in [false, true] {
+		for silent in [Silent::First, Silent::Later] {
+			for described in [true, false] {
+				for live in [false, true] {
+					for touched in [false, true] {
+						let mut recording = Recording::new();
+						if relayed {
+							recording.relay().await;
+						}
+						let (_video, mut audio) = (recording.video("v"), recording.audio("a"));
+						list_silent(&mut recording, silent, described);
+						Recording::speak(&mut audio, 0..2_000, A);
+						let change = |recording: &mut Recording| {
+							recording.at(1_500, |catalog| match touched {
+								true => catalog.video.renditions.get_mut("v").unwrap().framerate = Some(20.0),
+								false => {
+									let config = Recording::video_config("w", SPS);
+									catalog.video.renditions.insert("w".into(), config);
+								}
+							});
+							recording.at(1_600, |catalog| {
+								catalog.video.renditions.remove("w");
+							});
+							recording.at(2_000, |catalog| {
+								catalog.video.renditions.remove("v");
+							});
+						};
+						let _other = recording.video("w");
+						if !live {
+							change(&mut recording);
+						}
+						let mut export = export(&recording).await;
+						let mut written = Written::read(&mut export).await;
+						if live {
+							change(&mut recording);
+						}
+						Recording::speak(&mut audio, 2_000..4_000, A);
+						let result = written.extend(&mut export).await;
+						let tracks: Vec<_> = written.tracks().into_values().collect();
+						// A track added after the init fails the export.
+						let added = live && described && !touched;
+						if added {
+							continue;
+						}
+						let case = format!(
+							"{silent:?}, relayed {relayed}, described {described}, live {live}, touched {touched}"
+						);
+						assert!(result.is_ok(), "{case}: {result:?}");
+						assert_eq!(tracks, [[(A, 0, 3_900)]], "{case}");
+					}
+				}
+			}
+		}
+	}
+}

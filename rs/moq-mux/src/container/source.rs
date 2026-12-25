@@ -61,10 +61,19 @@ impl VideoTransform {
 struct Requesting {
 	binding: crate::Binding,
 	start: Start,
-	/// Opened on the first poll, once the start is configured.
-	subscribing: Option<crate::binding::Open<moq_net::track::Subscribing>>,
+	subscribing: Opening,
 	/// Whether the subscription starts where the splice does, which takes the track's scale to say.
 	placed: bool,
+}
+
+/// How far the subscription a source opens got.
+enum Opening {
+	/// Opened on the first poll, once the start is configured.
+	Unasked,
+	Asked(Box<crate::binding::Open<moq_net::track::Subscribing>>),
+	/// Waiting to hear where the live edge is before starting at an instant instead: the publisher of
+	/// a track with no group yet says so only to a range from its oldest.
+	Answering(Box<moq_net::track::Subscriber>),
 }
 
 /// A subscription that resolves on first poll, then the live consumer.
@@ -129,7 +138,7 @@ impl Target {
 	fn request(&self, source: &crate::Source, media: HangWire) -> SourceState {
 		SourceState::Requesting(Box::new(Requesting {
 			binding: source.request_path(&self.path),
-			subscribing: None,
+			subscribing: Opening::Unasked,
 			placed: false,
 			start: Start {
 				media,
@@ -925,9 +934,29 @@ impl ExportSource {
 			} = &mut **requesting;
 			// A reference that cannot resolve fails the export.
 			ready!(binding.poll_broadcast(waiter))?;
-			let opening = match subscribing {
-				Some(opening) => opening,
-				None => {
+			let mut track = match subscribing {
+				Opening::Answering(track) => {
+					// A failed answer is the track's, which the first read reports.
+					let _ = ready!(track.poll_answered(waiter));
+					let Opening::Answering(track) = std::mem::replace(subscribing, Opening::Unasked) else {
+						unreachable!("just matched Answering");
+					};
+					*track
+				}
+				Opening::Asked(opening) => {
+					let track = match opening.poll_ok(waiter) {
+						Poll::Ready(Ok((_, track))) => track,
+						Poll::Ready(Err(err)) => return self.lose(err),
+						Poll::Pending => return Poll::Pending,
+					};
+					let moves = self.history && !*placed && self.splice.is_some() && track.info().timescale.is_some();
+					if moves {
+						*subscribing = Opening::Answering(Box::new(track));
+						continue;
+					}
+					track
+				}
+				Opening::Unasked => {
 					// A live start reads from the newest group, so it joins there: history behind the
 					// edge would only be skipped, after crowding out the newest group on a narrow path.
 					let delay = match start.join {
@@ -949,13 +978,10 @@ impl ExportSource {
 					};
 					let range = range.with_order(order);
 					let subscription = self.source.subscription(delay.subscription(range.into()));
-					subscribing.insert(binding.subscribe(&self.target.track, subscription).into_inner())
+					let opening = binding.subscribe(&self.target.track, subscription).into_inner();
+					*subscribing = Opening::Asked(Box::new(opening));
+					continue;
 				}
-			};
-			let (_, mut track) = match opening.poll_ok(waiter) {
-				Poll::Ready(Ok(opened)) => opened,
-				Poll::Ready(Err(err)) => return self.lose(err),
-				Poll::Pending => return Poll::Pending,
 			};
 			let history = self.history;
 			let scale = track.info().timescale;
@@ -984,7 +1010,8 @@ impl ExportSource {
 				}
 				if track.update(subscription.clone()).is_err() {
 					// The track ended, which fixed what this one reads: another starts there.
-					*subscribing = Some(binding.subscribe(&self.target.track, subscription).into_inner());
+					let opening = binding.subscribe(&self.target.track, subscription).into_inner();
+					*subscribing = Opening::Asked(Box::new(opening));
 					continue;
 				}
 			}
