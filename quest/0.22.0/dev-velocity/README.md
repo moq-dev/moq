@@ -15,8 +15,8 @@ in other velocity quests (such as
 
 Every child targets a distinct structural bottleneck measured across live `main`
 and `release` merge-queue runs, Cargo `--timings`, Nix closure audits, and local
-`quest gate` runs, and lands independently in parallel with no cross-child
-blockers.
+`quest gate` runs, and lands in parallel unless a child explicitly sequences
+behind a prerequisite orchestration split via `## Required`.
 
 Shared verification rules for every child:
 
