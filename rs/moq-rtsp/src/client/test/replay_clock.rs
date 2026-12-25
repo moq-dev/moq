@@ -76,11 +76,22 @@ async fn live_pace_releases_before_the_report_deadline() {
 	let server = Server::bind(vec![Media::H265]).await;
 	let (_broadcast, catalog, pull) = pull(client(server.url()).waiting(10 * WAIT));
 	let mut session = within("PLAY", server.accept(0)).await;
+	let start = kio::clock::now();
 	session.video(0, 0, H265_KEYFRAME).await;
 	session.report(0, 0, ntp(wall_now())).await;
-	kio::clock::sleep(SETTLE_WINDOW + Duration::from_millis(50)).await;
-	session.video(0, 9 * FRAME, &[fake::H265_TRAIL]).await;
-	catalog_with(&catalog, 1, 0).await;
+	// A frame the host delays past the jitter allowance restarts the window, so pace until it settles.
+	let live = async {
+		loop {
+			kio::clock::sleep(Duration::from_millis(33)).await;
+			let elapsed = kio::clock::now().saturating_duration_since(start);
+			let pts = u32::try_from(elapsed.as_millis()).unwrap() * 90;
+			session.video(0, pts, &[fake::H265_TRAIL]).await;
+		}
+	};
+	tokio::select! {
+		() = live => unreachable!("the camera never stops"),
+		_ = catalog_with(&catalog, 1, 0) => {}
+	}
 	session.close().await;
 	assert_eq!(within("the pull", pull).await.unwrap().unwrap(), End::Closed);
 }
