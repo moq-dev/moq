@@ -7,7 +7,7 @@ A `lite-07` publisher in Rust (`rs/moq-net`) and JS (`js/net`) answers, accounts
 Boundaries:
 
 - Applies to both Rust (`rs/moq-net`) and JS (`js/net`) per `AGENTS.md` Cross-Package Sync, and updates `drafts/draft-lcurley-moq-lite.md` in the same PR.
-- No public API or breaking wire changes (`phase = "additive"`, `just api-diff --deny --changed=origin/main` passes); keep the relay caching rule excluding `Max Age`-limited `Joined` answers from cached `Time` starts for published-peer compatibility.
+- No public API or breaking wire changes (`phase = "additive"`, `just api-diff --deny --changed=origin/main` passes); per the 2026-12-25 decision recorded in [start-placement](/quest/0.22.0/cache-oracle-bugs/start-placement.md), that quest owns changing `report_starts`, `#reportStarts`, and `drafts/draft-lcurley-moq-lite.md:831` to stop using `Joined` answers to place `Time` starts, so this quest leaves them alone.
 
 ## Plan
 
@@ -46,7 +46,7 @@ Decided (triage of [moq-dev/moq#13863](https://github.com/moq-dev/moq/issues/138
 
 ### 3. Update the specification (`drafts/draft-lcurley-moq-lite.md`)
 
-- Under `0x4` **Joined** (`drafts/draft-lcurley-moq-lite.md:827`): specify that `Joined` keeps its placed start position and already-expired groups from there are named in `SUBSCRIBE_OLD` (mirroring `0x3` **Live** at `:825`), while keeping the relay caching rule at `:831` (*"excluding `Max Age`-limited Joined answers"*) intact so published peers remain compatible.
+- Under `0x4` **Joined** (`drafts/draft-lcurley-moq-lite.md:827`): specify that `Joined` keeps its placed start position and already-expired groups from there are named in `SUBSCRIBE_OLD` (mirroring `0x3` **Live** at `:825`). Per the 2026-12-25 decision in [start-placement](/quest/0.22.0/cache-oracle-bugs/start-placement.md), the relay caching rule at `:831` is moving to exclude all `Joined` answers (not only `Max Age`-limited ones) from placing another reader's `Time` start, so do not re-assert the old unlimited-`Joined` exception here.
 - Under **Position `End`** (`drafts/draft-lcurley-moq-lite.md:834`): specify that a Position `End` cuts only groups its own Range covers; a Range that does not cover a group (including a `Live` or `Joined` Range placed past it or resolving to no Group) neither suppresses nor imposes a cut on that group.
 
 ### 4. Regression tests and verification
@@ -67,5 +67,6 @@ Public API: none (behavior-only bug fix). Wire: draft clarification only, compat
 
 ## Related
 
+- [Fix Time, Oldest, and Live start placement across Rust, JS, and the lite draft](/quest/0.22.0/cache-oracle-bugs/start-placement.md) - settles the 2026-12-25 rule stopping `Joined` answers from placing `Time` starts
 - [Start live joins with finite max_age at live edge minus max_age over history handlers](/quest/0.22.0/live-join-history-cutoff.md) - sibling live-join placement work in `rs/moq-net` and `js/net`
 - [Remove wire Min Age, rename subscriber Max Age to Max Delay, and replace Delay with Delivery](/quest/0.23/remove-wire-min-age.md) - `0.23` wire cleanup of `Anchor::Live` and `Max Delay` naming

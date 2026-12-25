@@ -2,12 +2,13 @@
 
 ## Goal
 
-Close [#13129](https://github.com/moq-dev/moq/issues/13129), [#13531](https://github.com/moq-dev/moq/issues/13531), and [#13620](https://github.com/moq-dev/moq/issues/13620) across `rs/moq-net` and `js/net`:
+Close [#13129](https://github.com/moq-dev/moq/issues/13129), [#13531](https://github.com/moq-dev/moq/issues/13531), [#13620](https://github.com/moq-dev/moq/issues/13620), and [#14203](https://github.com/moq-dev/moq/issues/14203) across `rs/moq-net` and `js/net`:
 
 - When a reader's budget fold (`Cursor::forget_past_budget` in Rust, `Subscriber.#forgetPastBudget` in JS) folds gaps below a delivered group into `delivered`, preserve any upstream `SUBSCRIBE_OLD` runs inside those closed gaps (`Hole::Old { max_age: Some(budget), .. }` in Rust, `{ reason: "old", maxAge }` in JS) in `Record::skipped` (on both the copy's reader and the front's logical reader) with each run's judged budget so widening a live join's `Max Delay` (legacy `moq-lite-07` wire `Max Age`) reopens and delivers those groups just as a cold relay does. A wider second viewer gets every group its max age covers, even when the track finishes just after it joins.
 - In `rs/moq-net` (Rust-only; `js/net`'s `track.ts` and `resume.ts` have no equivalent resumed-feed cache floor), when a reader skips groups below a resumed feed's floor (`TrackState::cache_floor`) and later widens its `Max Delay` to unlimited (`Duration::MAX`), reopen and deliver those floor-skipped groups just as a fresh unlimited reader does (unless past the track's `max_age`).
+- Widening a live reader's `Max Delay` (or removing it after narrowing) never hands out an already-delivered whole group twice and never leaves a direct read of a finished track hanging beside an aborted group ([#14203](https://github.com/moq-dev/moq/issues/14203), clearing `widened_after_delivery` and `widened_beside_an_aborted_group` from `KNOWN` in `rs/moq-net/tests/integration/cache_oracle/mod.rs`).
 
-Boundaries and non-goals: keep `phase = "additive"` (`just api-diff --deny` passes) and zero wire changes; ordered reads (`ordered == true`) still never go back or reopen past groups; write standalone deterministic Rust and JS regression tests directly (do not reference or depend on any unmerged cache-oracle branch).
+Boundaries and non-goals: keep `phase = "additive"` (`just api-diff --deny` passes) and zero wire changes; ordered reads (`ordered == true`) still never go back or reopen past groups.
 
 ## Plan
 
@@ -19,6 +20,7 @@ Boundaries and non-goals: keep `phase = "additive"` (`just api-diff --deny` pass
 - Because the live join's range already covered `1000`, `Delivered::fold_below` counts `1000..1001` as handed out in `delivered` without marking it `unjudged`. When the viewer later widens or drops its `Max Delay`, neither `Cursor::reoffer` (`cursor.rs:2486`) nor `resume::Reader::poll_first` (`rs/moq-net/src/model/resume/reader.rs:1539-1541`) sees `1000..1001` in `Record::skipped`, so the warm relay never reopens or refetches `1000` while a cold relay (whose reader never handed out `2000` and never folded) offers `1000` again.
 - `js/net` mirrors the same structure: `Subscriber.#forgetPastBudget` (`js/net/src/track.ts:6137-6170`) and `resume` `forgetPastBudget` / `forgetPast` (`js/net/src/resume.ts:3209-3274`) call `Delivered.foldBelow` (`js/net/src/delivered.ts:155`), while upstream `SUBSCRIBE_OLD` runs live only in `this.#state.drops` (`reason === "old"` with finite `maxAge`) and never enter `this.#skipped` (`js/net/src/track.ts:6325-6372`) or the front's `#shell.skipped` (`js/net/src/resume.ts:1055`, `js/net/src/track.ts:8287`).
 - Separately, in `rs/moq-net` ([#13531](https://github.com/moq-dev/moq/issues/13531)), `TrackState::stale` (`rs/moq-net/src/model/track/state.rs:2313-2316`) returns `Stale::Budget` (`rs/moq-net/src/model/track/expiry.rs:5-11`) when `key < self.cache_floor(budget)` (`state.rs:2468`), where `cache_floor` applies `live_floor` to every finite budget (`budget != Duration::MAX`) but returns `0` for an unlimited reader (`Duration::MAX`). In `Cursor::write_off_stale` (`rs/moq-net/src/model/track/cursor.rs:3917-3930`), a track with a `max_age` bound (`drift.bound`) treats any `drift.budget.at(key) >= bound` verdict as final and removes `key` from `Record::skipped` instead of keeping floor-skipped keys reofferable; moreover, `Cursor::reoffer` (`cursor.rs:2486`, `:3380`, `:3624`) and `resume::Reader::poll_first` (`rs/moq-net/src/model/resume/reader.rs:1539-1541`) widen against the clamped budget rather than `Drift::asked` (`expiry.rs:20`), so once a finite reader's budget reaches or exceeds `max_age` (directly or via an intermediate widening), widening to unlimited (`Duration::MAX`) never reopens groups skipped below `live_floor`. `js/net` (`track.ts`, `resume.ts`) has no equivalent resumed-feed cache floor.
+- Also in `rs/moq-net` ([#14203](https://github.com/moq-dev/moq/issues/14203)), `Cursor::reowe` (`rs/moq-net/src/model/track/cursor.rs:2494-2527`) deliberately removes `span` from `self.record.delivered` (`:2498`, which section 2 relies on to reopen folded runs on the assumption that skipped keys were never handed out). In `widened_after_delivery`, lowering a live reader's max age and then removing it hands out group `2000` whole twice on a direct read: find how already-delivered group `2000` enters `Record::skipped` and prevent that while keeping `reowe`'s removal from `delivered` for genuinely skipped folded runs. In `widened_beside_an_aborted_group`, widening beside an aborted group leaves a direct read of a finished track waiting forever (while a relayed read finishes); check whether fixing that path clears it or whether it has a separate cause in `cursor.rs` / aborted-group accounting.
 
 ### 1. Reproduce with standalone deterministic failing regression tests
 
@@ -56,6 +58,7 @@ Add failing regression tests before changing production code (no dependency on u
 ### 4. Verification
 
 - Confirm the new Rust and JS regression tests fail before the fix and pass after.
+- Once [sim-metamorphic-cache](/quest/0.22.0/sim-metamorphic-cache.md) lands, delete `widened_after_delivery` and `widened_beside_an_aborted_group` from `KNOWN` in `rs/moq-net/tests/integration/cache_oracle/mod.rs` and confirm `just rs test -p moq-net --features async --test integration -E 'test(=cache_oracle::found_bugs_stay_fixed)'` passes.
 - Run `just check`, `just api-diff --deny`, and `just test interop --all`.
 
 Public API: none (behavior-only bug fix). Wire: none.
@@ -65,7 +68,10 @@ Public API: none (behavior-only bug fix). Wire: none.
 - [#13129](https://github.com/moq-dev/moq/issues/13129)
 - [#13531](https://github.com/moq-dev/moq/issues/13531)
 - [#13620](https://github.com/moq-dev/moq/issues/13620)
+- [#14203](https://github.com/moq-dev/moq/issues/14203)
 
 ## Related
 
+- [Metamorphic cache-transparency oracle and recovery branch reachability](/quest/0.22.0/sim-metamorphic-cache.md) - lands the cache oracle harness and `vectors/cache-oracle/cases/` fixtures for [#14203](https://github.com/moq-dev/moq/issues/14203)
+- [Replay moq-net cache-oracle cases against the @moq/net reader](/quest/0.22.0/js-net-oracle-case-replay.md) - replays the shared oracle cases in `@moq/net`
 - [Remove wire Min Age, rename subscriber Max Age to Max Delay, and replace Delay with Delivery](/quest/0.23/remove-wire-min-age.md) - renames the subscriber live-join `Max Age` wire field to `Max Delay` on `moq-lite-08-wip`
