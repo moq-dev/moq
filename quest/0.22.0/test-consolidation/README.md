@@ -12,6 +12,7 @@ Decided 2026-12-24 (maintainer, `/quest-plan` test & CI pruning audit):
 
 - ✅ **Delete `cargo-mutants` entirely**: consolidate directly onto behavioral, property, differential, and formal/model suites without running mutation-kill campaigns or chasing per-helper line coverage (rejected: keeping `cargo-mutants` for `moq-net` or `ietf/`).
 - ✅ Plan the full wave across `moq-net` integration/`ietf/`, `kuic`, `kongest`, `libmoq`, `moq-relay`, `moq-tokio`/`moq-uring`, `js/{watch,publish,signals}`, `js/net`, and the 9 `klaw`/Kani/Agda-backed crates (rejected: deferring the 9-crate wave or deferring `js/{watch,publish,signals}`).
+- ✅ **Split the four gateways by crate** (2026-12-25): `moq-srt` moved onto the simulated network in [moq-dev/moq#13920](https://github.com/moq-dev/moq/pull/13920), and `moq-webrtc`, `moq-rtsp` and `moq-rtmp` each get a quest, since only SRT had a simulated transport ready for its tests (rejected: one PR over all four).
 
 Each child PR runs independently in parallel, preserves mocked time (`AGENTS.md`), and follows two mandatory guardrails before deleting any test or module:
 

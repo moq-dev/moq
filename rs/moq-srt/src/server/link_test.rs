@@ -4,6 +4,7 @@ use kio::clock::sim;
 use kuic::sim::Bottleneck;
 
 use super::pull_test::{GROUP, host, publish};
+use super::test::produce_origin;
 use super::*;
 
 /// The one-way delay of the path, each way.
@@ -63,13 +64,6 @@ impl Pushed {
 	}
 }
 
-/// An origin driven for the rest of the simulation.
-fn origin() -> origin::Producer {
-	let (origin, driver) = origin::Producer::new(origin::Config::default());
-	drop(sim::spawn(moq_net::clock::run(driver)));
-	origin
-}
-
 /// The one handle of a gateway's reports, sampled every second as `moq import --report` does.
 fn sampled() -> report::Reports {
 	let reports = report::Reports::default();
@@ -115,7 +109,7 @@ fn push_each(latency: Duration, links: Vec<Option<Bottleneck>>) -> Vec<Pushed> {
 		let listening = host(&network, 1);
 		let importer = listening.bind;
 		let mut server = Server::bind(importer, config(listening)).await.unwrap();
-		let destination = origin();
+		let destination = produce_origin();
 		let reports = sampled();
 
 		let mut pushes = Vec::new();
@@ -134,7 +128,7 @@ fn push_each(latency: Duration, links: Vec<Option<Bottleneck>>) -> Vec<Pushed> {
 
 			// A keyframe of 60 kB a second, amid 800 kb/s.
 			let size = |index: u64| if index.is_multiple_of(GROUP) { 60_000 } else { 4_000 };
-			let source = origin();
+			let source = produce_origin();
 			drop(sim::spawn(publish(source.clone(), 8 * GROUP, size, None)));
 			let wire = sent.clone();
 			let called = sim::spawn(async move {
@@ -269,7 +263,7 @@ fn a_short_connection_reports_its_link_on_every_program() {
 		let listening = host(&network, 1);
 		let addr = listening.bind;
 		let mut server = Server::bind(addr, config(listening)).await.unwrap();
-		let destination = origin();
+		let destination = produce_origin();
 		let readers = [1, 2].map(|program| sim::spawn(reported(destination.consume(), format!("live/{program}"))));
 
 		let client = crate::Client::new(addr, "live", config(host(&network, 2))).unwrap();

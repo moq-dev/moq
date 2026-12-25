@@ -1,6 +1,6 @@
 use super::*;
 use crate::Error;
-use crate::srt::{SHARED_PAYLOAD, SRT_PAYLOAD};
+use crate::srt::{Network, SHARED_PAYLOAD, SRT_PAYLOAD};
 use bytes::Bytes;
 use kio::clock::sim;
 use kodecs_srt::{Dial, KeySize, Reason};
@@ -18,14 +18,27 @@ use std::time::Duration;
 ))]
 mod uring;
 
-/// Dial `addr` with `stream_id` as the gateway's own client does.
-async fn call(addr: SocketAddr, stream_id: &str, latency: Duration) -> Connection {
-	try_call(dial(addr, Some(stream_id), None), latency).await.unwrap()
+/// Dial `addr` from `network` with `stream_id` as the gateway's own client does.
+async fn call(network: &Network, addr: SocketAddr, stream_id: &str, latency: Duration) -> Connection {
+	try_call(network, dial(addr, Some(stream_id), None), latency)
+		.await
+		.unwrap()
 }
 
-/// Make the call `dial` describes over real sockets, which may be refused.
-async fn try_call(dial: Dial, latency: Duration) -> std::io::Result<Connection> {
-	crate::srt::call(&crate::srt::Network::Host, dial, options(latency).unwrap()).await
+/// [`call`] `server` on a task of its own, while this one answers.
+fn dialing(
+	network: &Network,
+	server: &Server,
+	stream_id: &'static str,
+	latency: Duration,
+) -> sim::JoinHandle<Connection> {
+	let (network, addr) = (network.clone(), server.local_addr());
+	sim::spawn(async move { call(&network, addr, stream_id, latency).await })
+}
+
+/// Make the call `dial` describes from `network`, which may be refused.
+async fn try_call(network: &Network, dial: Dial, latency: Duration) -> std::io::Result<Connection> {
+	crate::srt::call(network, dial, options(latency).unwrap()).await
 }
 
 /// A call to `remote`.
@@ -49,21 +62,18 @@ fn the_sender_buffer_holds_libsrts_window() {
 
 /// A stream id is where encoders put their token, so rejecting one that names no resource
 /// must not log it.
-#[tokio::test]
+#[kio::test]
 #[tracing_test::traced_test]
 async fn rejecting_a_stream_id_logs_no_credentials() {
 	const SECRET: &str = "s3cr3t-tok3n";
-	kio::clock::host_time(); // real SRT sockets
-	let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), Config::default())
-		.await
-		.unwrap();
+	let (mut server, network) = listening(DEFAULT_LATENCY).await;
 	let addr = server.local_addr();
-	let accept = tokio::spawn(async move { server.accept().await.is_some() });
+	let accept = sim::spawn(async move { server.accept().await.is_some() });
 
 	let stream_id = format!("#!::m=publish,jwt={SECRET}");
 	let result = kio::clock::timeout(
 		Duration::from_secs(10),
-		try_call(dial(addr, Some(&stream_id), None), DEFAULT_LATENCY),
+		try_call(&network, dial(addr, Some(&stream_id), None), DEFAULT_LATENCY),
 	)
 	.await
 	.expect("the caller never heard back");
@@ -76,22 +86,10 @@ async fn rejecting_a_stream_id_logs_no_credentials() {
 
 /// Regression: a 32-packet sender buffer, srt-tokio's and kodecs-srt 0.1's default, evicts unsent packets
 /// once a burst overflows it, wedging the connection within the first few messages.
-#[tokio::test]
+#[kio::test]
 async fn accepted_socket_sends_a_burst_larger_than_the_default_buffer() {
-	kio::clock::host_time(); // real SRT sockets
-	// TSBPD holds every payload for the negotiated latency before releasing it, so
-	// ask for a short one: this asserts buffering, not delay.
-	let mut server = Server::bind(
-		"127.0.0.1:0".parse().unwrap(),
-		Config {
-			latency: Duration::from_millis(50),
-			..Config::default()
-		},
-	)
-	.await
-	.unwrap();
-	let addr = server.local_addr();
-	let caller = tokio::spawn(call(addr, "#!::r=buffer-test,m=request", Duration::from_millis(50)));
+	let (mut server, network) = loopback().await;
+	let caller = dialing(&network, &server, "#!::r=buffer-test,m=request", LATENCY);
 
 	let request = server.accept().await.expect("an SRT request");
 	let Request::Play(play) = request else {
@@ -123,26 +121,18 @@ async fn accepted_socket_sends_a_burst_larger_than_the_default_buffer() {
 
 /// An ingest's clock starts when the sender sent its first timestamp, not once TSBPD released
 /// it a receive latency later.
-#[tokio::test]
+#[kio::test]
 async fn an_ingest_clock_starts_at_the_send_time() {
-	kio::clock::host_time(); // real SRT sockets
+	/// One tick of the 90 kHz clock the PTS rounds to.
+	const TICK: Duration = Duration::from_nanos(1_000_000_000 / 90_000);
 	const LATENCY: Duration = Duration::from_millis(300);
 	const CLIP: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data/scte35/bbb5s.ts");
-	let mut server = Server::bind(
-		"127.0.0.1:0".parse().unwrap(),
-		Config {
-			latency: LATENCY,
-			..Config::default()
-		},
-	)
-	.await
-	.unwrap();
-	let caller = tokio::spawn(call(server.local_addr(), "#!::r=live,m=publish", LATENCY));
+	let (mut server, network) = listening(LATENCY).await;
+	let caller = dialing(&network, &server, "#!::r=live,m=publish", LATENCY);
 	let Some(Request::Publish(publish)) = server.accept().await else {
 		panic!("m=publish must create a publish request");
 	};
-	let (origin, driver) = origin::Producer::new(origin::Config::default());
-	tokio::spawn(moq_net::clock::run(driver));
+	let origin = produce_origin();
 	let consumer = origin.consume();
 
 	let send = async {
@@ -203,34 +193,21 @@ async fn an_ingest_clock_starts_at_the_send_time() {
 		.unwrap();
 	let gap = placed.checked_duration_since(sent).unwrap_or_default()
 		+ sent.checked_duration_since(placed).unwrap_or_default();
-	assert!(
-		gap < LATENCY / 3,
-		"placed {gap:?} from the send time, under a {LATENCY:?} latency"
-	);
+	assert!(gap < TICK, "placed {gap:?} from the send time");
 }
 
 /// A fired stop ends a live publish cleanly without the linger: its catalog finishes where it
 /// got to, and the ingest returns at once while the caller is still connected.
-#[tokio::test]
+#[kio::test]
 async fn a_stop_finishes_the_ingest_without_lingering() {
-	kio::clock::host_time(); // real SRT sockets
 	const LATENCY: Duration = Duration::from_millis(300);
 	const CLIP: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data/scte35/bbb5s.ts");
-	let mut server = Server::bind(
-		"127.0.0.1:0".parse().unwrap(),
-		Config {
-			latency: LATENCY,
-			..Config::default()
-		},
-	)
-	.await
-	.unwrap();
-	let caller = tokio::spawn(call(server.local_addr(), "#!::r=live,m=publish", LATENCY));
+	let (mut server, network) = listening(LATENCY).await;
+	let caller = dialing(&network, &server, "#!::r=live,m=publish", LATENCY);
 	let Some(Request::Publish(publish)) = server.accept().await else {
 		panic!("m=publish must create a publish request");
 	};
-	let (origin, driver) = origin::Producer::new(origin::Config::default());
-	tokio::spawn(moq_net::clock::run(driver));
+	let origin = produce_origin();
 	let consumer = origin.consume();
 	let mut import = Import::new(&origin, moq_net::Path::from_static("live"));
 	import.ingest.linger = Duration::from_secs(3600);
@@ -349,22 +326,12 @@ async fn settled_waits_for_the_last_report() {
 /// A play's connection counts at least the SRT packets of the payload it sent.
 /// kodecs-srt's own data-only counters give the ground truth: payload plus a 16 byte SRT
 /// header per packet, retransmits included, once the 28 byte IP and UDP estimate is gone.
-#[tokio::test]
+#[kio::test]
 async fn wire_covers_the_payload_a_connection_carried() {
-	kio::clock::host_time(); // real SRT sockets
 	const MESSAGES: u64 = 64;
 	const PAYLOAD: u64 = SRT_PAYLOAD as u64;
-	let mut server = Server::bind(
-		"127.0.0.1:0".parse().unwrap(),
-		Config {
-			latency: Duration::from_millis(50),
-			..Config::default()
-		},
-	)
-	.await
-	.unwrap();
-	let addr = server.local_addr();
-	let caller = tokio::spawn(call(addr, "#!::r=wire-test,m=request", Duration::from_millis(50)));
+	let (mut server, network) = loopback().await;
+	let caller = dialing(&network, &server, "#!::r=wire-test,m=request", LATENCY);
 	let Some(Request::Play(play)) = server.accept().await else {
 		panic!("m=request must create a play request");
 	};
@@ -373,13 +340,13 @@ async fn wire_covers_the_payload_a_connection_carried() {
 
 	let (sent, received) = (Wire::new(), Wire::new());
 	let tracking = [
-		tokio::spawn(record(
+		sim::spawn(record(
 			reports(sender.statistics()),
 			sent.clone(),
 			health(MediaDirection::Send),
 			None,
 		)),
-		tokio::spawn(record(
+		sim::spawn(record(
 			reports(receiver.statistics()),
 			received.clone(),
 			health(MediaDirection::Receive),
@@ -411,8 +378,7 @@ async fn wire_covers_the_payload_a_connection_carried() {
 	.expect("the sender never reported its data")
 	.expect("the sender's connection ended")
 	.clone();
-	// A late ACK under load makes SRT retransmit even on loopback, and the data counters count
-	// every copy, so each packet sent carries the payload and its SRT header.
+	// The data counters count every copy, so each packet sent carries the payload and its SRT header.
 	assert_eq!(report.tx_unique_data, MESSAGES);
 	assert_eq!(
 		srt_bytes(report.tx_bytes, report.tx_data),
@@ -629,14 +595,11 @@ async fn semantic_export_follows_a_slow_publisher_clock() {
 /// Over a real connection at the default latency, kodecs-srt's sender expires a
 /// payload stamped past [`SENDER_DROP_WINDOW`] before sending it, and delivers one
 /// stamped at its send.
-#[tokio::test]
+#[kio::test]
 async fn a_send_past_the_drop_window_expires() {
 	const EXPIRED: u64 = 32;
-	kio::clock::host_time(); // real SRT sockets
-	let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), Config::default())
-		.await
-		.unwrap();
-	let caller = tokio::spawn(call(server.local_addr(), "#!::r=live,m=request", DEFAULT_LATENCY));
+	let (mut server, network) = listening(DEFAULT_LATENCY).await;
+	let caller = dialing(&network, &server, "#!::r=live,m=request", DEFAULT_LATENCY);
 	let Some(Request::Play(play)) = server.accept().await else {
 		panic!("expected a play request");
 	};
@@ -933,16 +896,15 @@ impl Identity {
 }
 
 /// The caller's larger receive buffer also sets the muxer's delay before SRT sends.
-#[tokio::test]
+#[kio::test]
 async fn export_uses_the_negotiated_send_latency() {
 	const REQUESTED: Duration = Duration::from_secs(2);
-	let mut server = loopback().await;
-	let caller = tokio::spawn(call(server.local_addr(), "#!::r=live,m=request", REQUESTED));
+	let (mut server, network) = loopback().await;
+	let caller = dialing(&network, &server, "#!::r=live,m=request", REQUESTED);
 	let Some(Request::Play(play)) = server.accept().await else {
 		panic!("expected a play request");
 	};
-	let (origin, driver) = origin::Producer::new(origin::Config::default());
-	tokio::spawn(moq_net::clock::run(driver));
+	let origin = produce_origin();
 	let mut source = Identity::publish(&origin, "audio");
 	let consumer = origin.consume();
 	let receive = async {
@@ -967,25 +929,15 @@ async fn egress(
 	origin: &moq_net::origin::Producer,
 	follow: Duration,
 	stitch: bool,
-) -> (Connection, tokio::task::JoinHandle<Result<()>>) {
-	kio::clock::host_time(); // real SRT sockets
+) -> (Connection, sim::JoinHandle<Result<()>>) {
 	const LATENCY: Duration = Duration::from_millis(300);
-	let mut server = Server::bind(
-		"127.0.0.1:0".parse().unwrap(),
-		Config {
-			latency: LATENCY,
-			..Config::default()
-		},
-	)
-	.await
-	.unwrap();
-	let addr = server.local_addr();
-	let caller = tokio::spawn(call(addr, "#!::r=live,m=request", LATENCY));
+	let (mut server, network) = listening(LATENCY).await;
+	let caller = dialing(&network, &server, "#!::r=live,m=request", LATENCY);
 	let Request::Play(play) = server.accept().await.expect("an SRT request") else {
 		panic!("m=request must create a play request");
 	};
 	let consumer = origin.consume();
-	let task = tokio::spawn(async move {
+	let task = sim::spawn(async move {
 		let _server = server;
 		play.accept(Export {
 			subscriber: &consumer,
@@ -1020,11 +972,9 @@ fn pat_versions(payload: &[u8]) -> Vec<u8> {
 
 /// With stitch, another identity replacing the broadcast switches the program on the same
 /// SRT connection: the caller keeps receiving, now under a new PAT version.
-#[tokio::test]
+#[kio::test]
 async fn a_stitched_replacement_keeps_the_srt_connection() {
-	kio::clock::host_time(); // real sockets
-	let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
-	tokio::spawn(moq_net::clock::run(driver));
+	let origin = produce_origin();
 	let mut old = Identity::publish(&origin, "old.aac");
 	let (mut receiver, egress) = egress(&origin, Duration::from_secs(10), true).await;
 
@@ -1051,12 +1001,11 @@ async fn a_stitched_replacement_keeps_the_srt_connection() {
 
 /// An end that nothing replaces closes the SRT stream once the follow runs out, so a
 /// finished broadcast never leaves a caller connected indefinitely.
-#[tokio::test]
+#[kio::test]
 async fn an_unreplaced_end_closes_the_srt_stream_once_the_follow_ends() {
-	kio::clock::host_time(); // real sockets
-	const FOLLOW: Duration = Duration::from_secs(1);
-	let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
-	tokio::spawn(moq_net::clock::run(driver));
+	// Well past what the muxer still holds when the broadcast ends, which plays out regardless.
+	const FOLLOW: Duration = Duration::from_secs(30);
+	let origin = produce_origin();
 	let mut live = Identity::publish(&origin, "a.aac");
 	let (mut receiver, egress) = egress(&origin, FOLLOW, false).await;
 
@@ -1064,22 +1013,18 @@ async fn an_unreplaced_end_closes_the_srt_stream_once_the_follow_ends() {
 	let ended = kio::clock::now();
 	live.finish();
 
-	kio::clock::timeout(Duration::from_secs(10), async {
-		while receiver.recv().await.is_some() {}
-	})
-	.await
-	.expect("the SRT stream stayed open past the follow");
+	kio::clock::timeout(2 * FOLLOW, async { while receiver.recv().await.is_some() {} })
+		.await
+		.expect("the SRT stream stayed open past the follow");
 	assert!(ended.elapsed() >= FOLLOW, "closed after only {:?}", ended.elapsed());
 	egress.await.unwrap().unwrap();
 }
 
 /// A caller hanging up while the egress follows ends it then, rather than holding the
 /// task and its socket until the follow runs out.
-#[tokio::test]
+#[kio::test]
 async fn a_caller_hanging_up_during_the_follow_ends_the_egress() {
-	kio::clock::host_time(); // real sockets
-	let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
-	tokio::spawn(moq_net::clock::run(driver));
+	let origin = produce_origin();
 	let mut live = Identity::publish(&origin, "a.aac");
 	let (mut receiver, egress) = egress(&origin, Duration::from_secs(600), false).await;
 
@@ -1111,35 +1056,16 @@ fn parse(s: &str) -> Option<(String, ConnectionMode)> {
 }
 
 #[test]
-fn standard_resource_form() {
-	let (resource, mode) = parse("#!::r=live/cam0,m=publish").unwrap();
-	assert_eq!(resource, "live/cam0");
-	assert_eq!(mode, ConnectionMode::Publish);
-}
-
-#[test]
-fn request_mode_is_egress() {
-	let (resource, mode) = parse("#!::r=live/cam0,m=request").unwrap();
-	assert_eq!(resource, "live/cam0");
-	assert_eq!(mode, ConnectionMode::Request);
-}
-
-#[test]
-fn absent_mode_defaults_to_publish() {
-	// Both a bare stream id and an `r=`-only ACL ingest by default.
-	assert_eq!(parse("app/key").unwrap().1, ConnectionMode::Publish);
-	assert_eq!(parse("#!::r=cam0").unwrap().1, ConnectionMode::Publish);
-}
-
-#[test]
-fn raw_stream_id() {
-	let (resource, mode) = parse("app/key").unwrap();
-	assert_eq!(resource, "app/key");
-	assert_eq!(mode, ConnectionMode::Publish);
-}
-
-#[test]
-fn missing_or_empty_is_rejected() {
+fn stream_id_parsing_cases() {
+	for (stream_id, resource, mode) in [
+		("#!::r=live/cam0,m=publish", "live/cam0", ConnectionMode::Publish),
+		("#!::r=live/cam0,m=request", "live/cam0", ConnectionMode::Request),
+		// A bare stream id and an `r=`-only one both publish by default.
+		("app/key", "app/key", ConnectionMode::Publish),
+		("#!::r=cam0", "cam0", ConnectionMode::Publish),
+	] {
+		assert_eq!(parse(stream_id), Some((resource.to_string(), mode)));
+	}
 	assert!(parse_stream_id(None, None).is_none());
 	assert!(parse("").is_none());
 	assert!(parse("#!::").is_none());
@@ -1150,17 +1076,37 @@ const PASSPHRASE: &str = "correct horse battery";
 /// TSBPD holds every payload for the negotiated latency, so a short one keeps these quick.
 const LATENCY: Duration = Duration::from_millis(50);
 
-async fn loopback() -> Server {
-	kio::clock::host_time(); // real SRT sockets
-	Server::bind(
-		"127.0.0.1:0".parse().unwrap(),
-		Config {
-			latency: LATENCY,
-			..Config::default()
-		},
-	)
-	.await
-	.unwrap()
+/// A listener at `latency` on a simulated network of its own, and the network its callers dial
+/// from, each on a port of its own.
+async fn listening(latency: Duration) -> (Server, Network) {
+	let network = kuic::sim::udp::Network::new(1);
+	let sim = pull_test::host(&network, 1);
+	let addr = sim.bind;
+	let config = Config {
+		latency,
+		sim: Some(sim),
+	};
+	(Server::bind(addr, config).await.unwrap(), callers(&network))
+}
+
+/// [`listening`] at the default test [`LATENCY`].
+async fn loopback() -> (Server, Network) {
+	listening(LATENCY).await
+}
+
+/// Where callers dial from on `network`.
+fn callers(network: &kuic::sim::udp::Network) -> Network {
+	Network::Sim(crate::sim::Host {
+		network: network.clone(),
+		bind: "10.0.0.2:0".parse().unwrap(),
+	})
+}
+
+/// An origin driven for the rest of the simulation.
+pub(super) fn produce_origin() -> origin::Producer {
+	let (origin, driver) = origin::Producer::new(origin::Config::default());
+	drop(sim::spawn(moq_net::clock::run(driver)));
+	origin
 }
 
 /// A caller's encryption with `passphrase`, advertising `key_size`.
@@ -1175,20 +1121,22 @@ fn encrypted(passphrase: &str, key_size: KeySize) -> kodecs_srt::Encryption {
 /// Both directions a caller asks for in its stream id's `m=`.
 const MODES: [&str; 2] = ["publish", "request"];
 
-/// Dial `server` with `caller` asking for `mode` while it handshakes the request with
+/// Dial `server` from `network` with `caller` asking for `mode` while it handshakes the request with
 /// `passphrase`, handing back the listener's connection and the caller's.
 async fn handshake(
+	network: &Network,
 	server: &mut Server,
 	mode: &str,
 	passphrase: Option<&str>,
 	caller: impl Into<Option<kodecs_srt::Encryption>>,
 ) -> (Result<Connection>, std::io::Result<Connection>) {
 	let encryption = passphrase.map(|text| Encryption::new(text.parse::<Passphrase>().unwrap()));
-	handshake_with(server, mode, encryption.as_ref(), caller).await
+	handshake_with(network, server, mode, encryption.as_ref(), caller).await
 }
 
 /// [`handshake`] with the listener's whole `encryption`, key size included.
 async fn handshake_with(
+	network: &Network,
 	server: &mut Server,
 	mode: &str,
 	encryption: Option<&Encryption>,
@@ -1213,7 +1161,7 @@ async fn handshake_with(
 					None => panic!("the listener stopped"),
 				}
 			},
-			try_call(dial(addr, Some(&stream_id), caller), LATENCY),
+			try_call(network, dial(addr, Some(&stream_id), caller), LATENCY),
 		)
 	};
 	kio::clock::timeout(Duration::from_secs(10), handshakes)
@@ -1245,12 +1193,12 @@ fn refused(accepted: Result<Connection>) -> Refused {
 
 /// A caller with the passphrase connects, and what it receives was decrypted with it,
 /// whether it advertises its key size or leaves it to the listener as libsrt does by default.
-#[tokio::test]
+#[kio::test]
 async fn a_passphrase_encrypts_the_connection() {
-	let mut server = loopback().await;
+	let (mut server, network) = loopback().await;
 	for key_size in [KeySize::Unspecified, KeySize::AES128, KeySize::AES256] {
 		let caller = encrypted(PASSPHRASE, key_size);
-		let (sender, receiver) = handshake(&mut server, "request", Some(PASSPHRASE), caller).await;
+		let (sender, receiver) = handshake(&network, &mut server, "request", Some(PASSPHRASE), caller).await;
 		let (mut sender, mut receiver) = (sender.unwrap(), receiver.unwrap());
 		sender
 			.send(kio::clock::now(), Bytes::from_static(b"plaintext"))
@@ -1266,9 +1214,9 @@ async fn a_passphrase_encrypts_the_connection() {
 
 /// A publish handshake with the passphrase hands back the connection with no media read: what
 /// the caller sent the moment it connected is still the first payload waiting on it.
-#[tokio::test]
+#[kio::test]
 async fn a_publish_handshake_reads_no_media() {
-	let mut server = loopback().await;
+	let (mut server, network) = loopback().await;
 	let addr = server.local_addr();
 	let passphrase = PASSPHRASE.parse::<Passphrase>().unwrap();
 	let mut caller = encrypted(PASSPHRASE, KeySize::Unspecified);
@@ -1285,7 +1233,7 @@ async fn a_publish_handshake_reads_no_media() {
 			},
 			async {
 				let dial = dial(addr, Some("#!::r=encrypted,m=publish"), Some(caller));
-				let mut caller = try_call(dial, LATENCY).await.unwrap();
+				let mut caller = try_call(&network, dial, LATENCY).await.unwrap();
 				for payload in [&b"first"[..], b"second"] {
 					caller
 						.send(kio::clock::now(), Bytes::from_static(payload))
@@ -1307,107 +1255,82 @@ async fn a_publish_handshake_reads_no_media() {
 	assert_eq!(payload.as_ref(), b"first");
 }
 
-/// A caller without the passphrase is refused in the handshake, in either direction.
-#[tokio::test]
-async fn a_caller_without_the_passphrase_is_refused() {
-	let mut server = loopback().await;
-	for mode in MODES {
-		let (accepted, caller) = handshake(&mut server, mode, Some(PASSPHRASE), None).await;
-		assert_eq!(refused(accepted), Refused::Unencrypted, "m={mode}");
-		assert_eq!(refusal(caller), RejectReason::Core(CoreRejectReason::Unsecure));
-	}
-}
-
-#[tokio::test]
-async fn published_serve_encryption_error_aborts_the_socket() {
-	let mut server = loopback().await;
+/// Encryption passed to `serve`, too late for the handshake, fails it and ends the connection.
+#[kio::test]
+async fn serving_with_encryption_aborts_the_socket() {
+	let (mut server, network) = loopback().await;
 	let addr = server.local_addr();
-	let (published, mut caller) = tokio::join!(
-		async {
-			let Some(Request::Publish(publish)) = server.accept().await else {
-				panic!("m=publish must create a publish request");
-			};
-			publish.handshake_encryption(None).await
-		},
-		call(addr, "#!::r=live,m=publish", LATENCY),
-	);
-	let published = published.unwrap();
-	let (origin, _driver) = origin::Producer::new(origin::Config::default());
-	let mut import = Import::new(&origin, moq_net::Path::from_static("live"));
-	import.encryption = Some(Encryption::new(PASSPHRASE.parse().unwrap()));
-	assert!(matches!(published.serve(import).await, Err(Error::EncryptionOnServe)));
-	assert!(
-		kio::clock::timeout(Duration::from_secs(3), caller.recv())
-			.await
-			.expect("the aborted publish socket stayed open")
-			.is_none()
-	);
-}
-
-#[tokio::test]
-async fn played_serve_encryption_error_aborts_the_socket() {
-	let mut server = loopback().await;
-	let addr = server.local_addr();
-	let (played, mut caller) = tokio::join!(
-		async {
-			let Some(Request::Play(play)) = server.accept().await else {
-				panic!("m=request must create a play request");
-			};
-			play.handshake_encryption(None).await
-		},
-		call(addr, "#!::r=live,m=request", LATENCY),
-	);
-	let played = played.unwrap();
-	let (origin, _driver) = origin::Producer::new(origin::Config::default());
+	let origin = produce_origin();
 	let consumer = origin.consume();
-	let mut export = Export::new(&consumer, moq_net::Path::from_static("live"));
-	export.encryption = Some(Encryption::new(PASSPHRASE.parse().unwrap()));
-	assert!(matches!(played.serve(export).await, Err(Error::EncryptionOnServe)));
-	assert!(
-		kio::clock::timeout(Duration::from_secs(3), caller.recv())
-			.await
-			.expect("the aborted play socket stayed open")
-			.is_none()
-	);
-}
-
-/// A caller with another passphrase is refused in the handshake, in either direction.
-#[tokio::test]
-async fn a_wrong_passphrase_is_refused() {
-	let mut server = loopback().await;
+	let encryption = Some(Encryption::new(PASSPHRASE.parse().unwrap()));
 	for mode in MODES {
-		let caller = encrypted("the wrong passphrase", KeySize::Unspecified);
-		let (accepted, caller) = handshake(&mut server, mode, Some(PASSPHRASE), caller).await;
-		assert_eq!(refused(accepted), Refused::Passphrase, "m={mode}");
-		assert_eq!(refusal(caller), RejectReason::Core(CoreRejectReason::BadSecret));
+		let serve = async {
+			match server.accept().await.expect("a request") {
+				Request::Publish(publish) => {
+					let mut import = Import::new(&origin, moq_net::Path::from_static("live"));
+					import.encryption = encryption.clone();
+					publish.handshake_encryption(None).await.unwrap().serve(import).await
+				}
+				Request::Play(play) => {
+					let mut export = Export::new(&consumer, moq_net::Path::from_static("live"));
+					export.encryption = encryption.clone();
+					play.handshake_encryption(None).await.unwrap().serve(export).await
+				}
+			}
+		};
+		let stream_id = format!("#!::r=live,m={mode}");
+		let (served, mut caller) = tokio::join!(serve, call(&network, addr, &stream_id, LATENCY));
+		assert!(matches!(served, Err(Error::EncryptionOnServe)), "m={mode}: {served:?}");
+		let closed = kio::clock::timeout(Duration::from_secs(3), caller.recv()).await;
+		assert!(closed.expect("the aborted socket stayed open").is_none(), "m={mode}");
 	}
 }
 
-/// A caller that sends keys to a listener accepting it without a passphrase is refused, as
-/// libsrt refuses it, and the listener keeps serving the next caller. srt-protocol panicked
-/// here, taking every connection on the listener down, including for a caller advertising
-/// no key size (libsrt without `pbkeylen`).
-#[tokio::test]
-async fn an_encrypted_caller_is_refused_and_the_listener_keeps_serving() {
-	let mut server = loopback().await;
-	for key_size in [KeySize::Unspecified, KeySize::AES128] {
-		let caller = encrypted(PASSPHRASE, key_size);
-		let (accepted, caller) = handshake(&mut server, "request", None, caller).await;
-		assert_eq!(refused(accepted), Refused::Encrypted, "key size {key_size:?}");
-		assert_eq!(refusal(caller), RejectReason::Core(CoreRejectReason::Unsecure));
+/// A caller whose passphrase does not match the listener's is refused in the handshake, in either
+/// direction, and the listener keeps serving the next one. srt-protocol panicked on a caller that
+/// sends keys to a listener without a passphrase, taking every connection on the listener down,
+/// including for one advertising no key size (libsrt without `pbkeylen`).
+#[kio::test]
+async fn a_mismatched_passphrase_is_refused_and_the_listener_keeps_serving() {
+	use CoreRejectReason::{BadSecret, Unsecure};
+	let (mut server, network) = loopback().await;
+	let wrong = "the wrong passphrase";
+	for (listener, caller, reason, core) in [
+		(Some(PASSPHRASE), None, Refused::Unencrypted, Unsecure),
+		(
+			Some(PASSPHRASE),
+			Some((wrong, KeySize::Unspecified)),
+			Refused::Passphrase,
+			BadSecret,
+		),
+		(
+			None,
+			Some((PASSPHRASE, KeySize::Unspecified)),
+			Refused::Encrypted,
+			Unsecure,
+		),
+		(None, Some((PASSPHRASE, KeySize::AES128)), Refused::Encrypted, Unsecure),
+	] {
+		for mode in MODES {
+			let case = format!("{caller:?} calling a listener with {listener:?}, m={mode}");
+			let caller = caller.map(|(passphrase, key_size)| encrypted(passphrase, key_size));
+			let (accepted, caller) = handshake(&network, &mut server, mode, listener, caller).await;
+			assert_eq!(refused(accepted), reason, "{case}");
+			assert_eq!(refusal(caller), RejectReason::Core(core), "{case}");
+		}
 	}
 
-	let (accepted, caller) = handshake(&mut server, "request", None, None).await;
+	let (accepted, caller) = handshake(&network, &mut server, "request", None, None).await;
 	accepted.expect("the listener stopped serving");
 	caller.expect("a plaintext caller connects");
 }
 
 /// A listener's key size is the shortest it accepts, in either direction: a caller with a
 /// shorter key is refused in the handshake, and one with that key or a longer one connects.
-#[tokio::test]
+#[kio::test]
 async fn a_listener_enforces_its_minimum_key_size() {
 	use crate::KeySize::*;
-	let mut server = loopback().await;
+	let (mut server, network) = loopback().await;
 	for (minimum, accepted) in [
 		(Aes128, &[KeySize::AES128, KeySize::AES192, KeySize::AES256][..]),
 		(Aes192, &[KeySize::AES192, KeySize::AES256]),
@@ -1419,7 +1342,7 @@ async fn a_listener_enforces_its_minimum_key_size() {
 			for mode in MODES {
 				let case = format!("{key_size:?} calling a {minimum:?} listener, m={mode}");
 				let caller = encrypted(PASSPHRASE, key_size);
-				let (listener, caller) = handshake_with(&mut server, mode, Some(&encryption), caller).await;
+				let (listener, caller) = handshake_with(&network, &mut server, mode, Some(&encryption), caller).await;
 				if accepted.contains(&key_size) {
 					assert!(listener.is_ok() && caller.is_ok(), "{case}");
 				} else {
@@ -1436,9 +1359,9 @@ async fn a_listener_enforces_its_minimum_key_size() {
 }
 
 /// The key size of an [`Import`] or [`Export`] is enforced by `accept`, before any session runs.
-#[tokio::test]
+#[kio::test]
 async fn accept_enforces_the_minimum_key_size() {
-	let mut server = loopback().await;
+	let (mut server, network) = loopback().await;
 	let addr = server.local_addr();
 	let (origin, _driver) = origin::Producer::new(origin::Config::default());
 	let consumer = origin.consume();
@@ -1463,7 +1386,7 @@ async fn accept_enforces_the_minimum_key_size() {
 				}
 			}
 		};
-		let call = try_call(dial(addr, Some(&stream_id), Some(caller)), LATENCY);
+		let call = try_call(&network, dial(addr, Some(&stream_id), Some(caller)), LATENCY);
 		let (accepted, caller) = kio::clock::timeout(Duration::from_secs(10), async { tokio::join!(accept, call) })
 			.await
 			.expect("a refused caller was served");
@@ -1478,26 +1401,27 @@ async fn accept_enforces_the_minimum_key_size() {
 /// A caller asking for a feature the listener lacks, in a handshake extension srt-protocol
 /// panicked parsing, is refused with libsrt's reason before access control, and the listener
 /// keeps serving the next caller.
-#[tokio::test]
+#[kio::test]
 async fn an_unsupported_extension_is_refused_and_the_listener_keeps_serving() {
 	/// Send the `caller`'s next datagram, with `extension` added, and hand it the listener's answer.
-	async fn exchange(socket: &tokio::net::UdpSocket, caller: &mut kodecs_srt::Connection, extension: &[u8]) {
+	async fn exchange(socket: &crate::srt::Socket, caller: &mut kodecs_srt::Connection, extension: &[u8]) {
 		let now = kodecs_srt::Instant::ZERO;
 		let mut datagram = Vec::new();
 		let transmit = caller
 			.poll_transmit(now, 0, 1, &mut datagram)
 			.expect("a handshake packet");
 		datagram.extend_from_slice(extension);
-		socket.send_to(&datagram, transmit.remote).await.unwrap();
+		socket.send_to(&datagram, transmit.remote, None).await.unwrap();
 		let mut buffer = vec![0; 1500];
-		let (size, from) = kio::clock::timeout(Duration::from_secs(3), socket.recv_from(&mut buffer))
+		let (size, from, _) = kio::clock::timeout(Duration::from_secs(3), socket.recv_from(&mut buffer))
 			.await
 			.expect("the listener never answered")
+			.unwrap()
 			.unwrap();
 		caller.handle(now, kodecs_srt::Received::new(from, None, &buffer[..size]));
 	}
 
-	let mut server = loopback().await;
+	let (mut server, network) = loopback().await;
 	let addr = server.local_addr();
 	// Each extension block as libsrt sends it: the `file` congestion controller (type 6, one
 	// little-endian word), a packet filter (7), and a group (8).
@@ -1508,7 +1432,7 @@ async fn an_unsupported_extension_is_refused_and_the_listener_keeps_serving() {
 	];
 	for (extension, body, expected) in cases {
 		// Each caller from its own port: the listener remembers only two callers per address.
-		let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let socket = network.bind_caller(addr).await.unwrap();
 		let mut caller = kodecs_srt::Connection::dial(
 			kodecs_srt::Instant::ZERO,
 			dial(addr, Some("#!::r=feature,m=publish"), None),
@@ -1527,7 +1451,7 @@ async fn an_unsupported_extension_is_refused_and_the_listener_keeps_serving() {
 		);
 	}
 
-	let (accepted, caller) = handshake(&mut server, "publish", None, None).await;
+	let (accepted, caller) = handshake(&network, &mut server, "publish", None, None).await;
 	accepted.expect("the listener stopped serving");
 	caller.expect("a plain caller connects");
 }
@@ -1688,8 +1612,7 @@ fn a_finished_ingest_plays_only_over_a_dial_out() {
 			latency: DEFAULT_LATENCY,
 			sim: Some(sim),
 		};
-		let (source, driver) = origin::Producer::new(origin::Config::default());
-		drop(sim::spawn(moq_net::clock::run(driver)));
+		let source = produce_origin();
 		let name = moq_net::Path::from_static("live");
 		let mut publisher =
 			crate::ts::Publisher::new(&source, "live", Default::default(), ImportMode::Passthrough).unwrap();
@@ -1896,9 +1819,9 @@ async fn passthrough_rejects_program_selection_before_dialing() {
 }
 
 /// A refused caller cannot change the listener's direction for the next handshake.
-#[tokio::test]
+#[kio::test]
 async fn single_broadcast_accepts_an_empty_id_after_a_wrong_direction() {
-	let mut server = loopback().await;
+	let (mut server, network) = loopback().await;
 	let addr = server.local_addr();
 	let name = moq_net::Path::from_static("live");
 	let accept = async {
@@ -1912,9 +1835,9 @@ async fn single_broadcast_accepts_an_empty_id_after_a_wrong_direction() {
 	let dial = async {
 		for mode in ["request", "publish"] {
 			let id = format!("#!::r=live,m={mode}");
-			let refused = try_call(dial(addr, Some(&id), None), LATENCY).await;
+			let refused = try_call(&network, dial(addr, Some(&id), None), LATENCY).await;
 			assert_eq!(refusal(refused), Reject::Forbidden.reason());
-			let _connected = call(addr, "", LATENCY).await;
+			let _connected = call(&network, addr, "", LATENCY).await;
 		}
 	};
 	kio::clock::timeout(Duration::from_secs(10), async { tokio::join!(accept, dial) })
@@ -1922,21 +1845,14 @@ async fn single_broadcast_accepts_an_empty_id_after_a_wrong_direction() {
 		.unwrap();
 }
 
-#[tokio::test]
-async fn accept_libsrt() {
-	accept_libsrt_on(loopback().await).await;
-}
-
-/// FFmpeg's libsrt caller connects, or is refused, through a QUIC listener's demuxed port as
-/// through a bound one.
-#[tokio::test]
-async fn accept_libsrt_on_the_quic_port() {
-	accept_libsrt_on(shared_port().await.0).await;
-}
-
-async fn accept_libsrt_on(mut server: Server) {
-	use crate::libsrt::{cases, receive, sender};
-	for (options, local, rejection) in cases("passphrase=shared-secret&pbkeylen=32") {
+/// Call `server` from FFmpeg's libsrt in turn, each caller connecting or being refused under the
+/// listener's encryption. FFmpeg waits on its own timers, so these need real sockets.
+async fn accept_libsrt_on(
+	mut server: Server,
+	cases: impl IntoIterator<Item = (&'static str, Option<Encryption>, Option<Refused>)>,
+) {
+	use crate::libsrt::{receive, sender};
+	for (options, encryption, rejection) in cases {
 		let mut peer = sender(server.local_addr(), "caller", options).await;
 		let Some(Request::Publish(publish)) = kio::clock::timeout(Duration::from_secs(5), server.accept())
 			.await
@@ -1944,14 +1860,13 @@ async fn accept_libsrt_on(mut server: Server) {
 		else {
 			panic!("expected a publish")
 		};
-		let encryption = local.map(Encryption::new);
 		let result = publish
 			.handshake_encryption(encryption.as_ref())
 			.await
 			.map(|p| p.socket);
 		if let Some(reason) = rejection {
-			assert_eq!(refused(result), reason);
-			assert!(!peer.wait().await.unwrap().success());
+			assert_eq!(refused(result), reason, "{options}");
+			assert!(!peer.wait().await.unwrap().success(), "{options}");
 		} else {
 			receive(result.unwrap()).await;
 			peer.kill().await.unwrap();
@@ -1959,50 +1874,63 @@ async fn accept_libsrt_on(mut server: Server) {
 	}
 }
 
+/// A listener on a real port, for FFmpeg to call.
+async fn bound() -> Server {
+	kio::clock::host_time(); // real sockets
+	let config = Config {
+		latency: LATENCY,
+		..Config::default()
+	};
+	Server::bind("127.0.0.1:0".parse().unwrap(), config).await.unwrap()
+}
+
+/// Every passphrase a libsrt caller and the listener can pair, the last with AES-256 spelled out.
+fn libsrt_cases() -> impl Iterator<Item = (&'static str, Option<Encryption>, Option<Refused>)> {
+	crate::libsrt::cases("passphrase=shared-secret&pbkeylen=32")
+}
+
+#[tokio::test]
+async fn accept_libsrt() {
+	accept_libsrt_on(bound().await, libsrt_cases()).await;
+}
+
 /// An AES-256 listener refuses libsrt callers with shorter keys, and serves one with AES-256.
 #[tokio::test]
 async fn accept_libsrt_minimum_key_size() {
-	use crate::libsrt::{receive, sender};
-	let mut server = loopback().await;
 	let mut encryption = Encryption::new("shared-secret".parse().unwrap());
 	encryption.key_size = crate::KeySize::Aes256;
-	for (pbkeylen, accepted) in [(16, false), (24, false), (32, true)] {
-		let options = format!("passphrase=shared-secret&pbkeylen={pbkeylen}");
-		let mut peer = sender(server.local_addr(), "caller", &options).await;
-		let Some(Request::Publish(publish)) = kio::clock::timeout(Duration::from_secs(5), server.accept())
-			.await
-			.unwrap()
-		else {
-			panic!("expected a publish")
-		};
-		let result = publish.handshake_encryption(Some(&encryption)).await.map(|p| p.socket);
-		if accepted {
-			receive(result.unwrap()).await;
-			peer.kill().await.unwrap();
-		} else {
-			assert_eq!(refused(result), Refused::Unencrypted, "pbkeylen={pbkeylen}");
-			assert!(!peer.wait().await.unwrap().success(), "pbkeylen={pbkeylen}");
-		}
-	}
+	let cases = [
+		("passphrase=shared-secret&pbkeylen=16", Some(Refused::Unencrypted)),
+		("passphrase=shared-secret&pbkeylen=24", Some(Refused::Unencrypted)),
+		("passphrase=shared-secret&pbkeylen=32", None),
+	]
+	.map(|(options, rejection)| (options, Some(encryption.clone()), rejection));
+	accept_libsrt_on(bound().await, cases).await;
+}
+
+/// libsrt connects through a QUIC listener's demuxed port. Its refusals run on the bound listener,
+/// and on a relay's demuxed port in [`uring`], since each caller is an FFmpeg process.
+#[tokio::test]
+async fn accept_libsrt_on_the_quic_port() {
+	accept_libsrt_on(shared_port().await.0, libsrt_cases().last()).await;
 }
 
 /// A publish accepted with `configure` applied to its import, ingesting on its own task; the
 /// caller sending it, through a relay that hides the server's shutdown from it when `deaf`; and
 /// the session's wire counters.
 async fn publishing(
-	configure: impl FnOnce(&mut Import<'_>) + Send + 'static,
+	configure: impl FnOnce(&mut Import<'_>) + 'static,
 	deaf: bool,
-) -> (tokio::task::JoinHandle<Result<()>>, Connection, Wire) {
-	let mut server = loopback().await;
+) -> (sim::JoinHandle<Result<()>>, Connection, Wire) {
+	let (mut server, network) = loopback().await;
 	let mut addr = server.local_addr();
 	if deaf {
-		addr = deaf_relay(addr).await;
+		addr = deaf_relay(&network, addr).await;
 	}
-	let (origin, driver) = origin::Producer::new(origin::Config::default());
-	tokio::spawn(moq_net::clock::run(driver));
+	let origin = produce_origin();
 	let wire = Wire::new();
 	let counted = wire.clone();
-	let ingest = tokio::spawn(async move {
+	let ingest = sim::spawn(async move {
 		let Some(Request::Publish(publish)) = server.accept().await else {
 			panic!("m=publish must create a publish request");
 		};
@@ -2013,11 +1941,15 @@ async fn publishing(
 		// Admitted first, so an import that fails fails after the handshake.
 		publish.handshake_encryption(None).await?.serve(import).await
 	});
-	(ingest, call(addr, "#!::r=live,m=publish", LATENCY).await, wire)
+	(
+		ingest,
+		call(&network, addr, "#!::r=live,m=publish", LATENCY).await,
+		wire,
+	)
 }
 
 /// A publish accepted under `cap`, ingesting on its own task, and the caller sending it.
-async fn capped_publish(cap: moq_net::bandwidth::Cap) -> (tokio::task::JoinHandle<Result<()>>, Connection) {
+async fn capped_publish(cap: moq_net::bandwidth::Cap) -> (sim::JoinHandle<Result<()>>, Connection) {
 	let (ingest, caller, _) = publishing(
 		move |import| import.rate = Some(moq_net::bandwidth::Limit::new(cap)),
 		false,
@@ -2026,32 +1958,25 @@ async fn capped_publish(cap: moq_net::bandwidth::Cap) -> (tokio::task::JoinHandl
 	(ingest, caller)
 }
 
-/// A UDP relay to `server` that passes everything but the server's SRT shutdown, so the caller
-/// behind it keeps sending as a peer that ignores the shutdown does. Returns its address.
-async fn deaf_relay(server: SocketAddr) -> SocketAddr {
-	let outside = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-	let inside = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-	inside.connect(server).await.unwrap();
-	let addr = outside.local_addr().unwrap();
-	tokio::spawn(async move {
+/// A relay on `network` to `server` that passes everything but the server's SRT shutdown, so the
+/// caller behind it keeps sending as a peer that ignores the shutdown does. Returns its address.
+async fn deaf_relay(network: &Network, server: SocketAddr) -> SocketAddr {
+	let addr = "10.0.0.3:9000".parse().unwrap();
+	let socket = network.bind(addr).await.unwrap();
+	drop(sim::spawn(async move {
 		let mut caller = None;
-		let (mut up, mut down) = ([0u8; 2048], [0u8; 2048]);
-		loop {
-			tokio::select! {
-				Ok((len, from)) = outside.recv_from(&mut up) => {
-					caller = Some(from);
-					let _ = inside.send(&up[..len]).await;
-				}
-				Ok(len) = inside.recv(&mut down) => {
-					// A control packet sets the top bit; its type 5 is a shutdown.
-					let shutdown = len >= 2 && u16::from_be_bytes([down[0], down[1]]) == 0x8005;
-					if let (Some(caller), false) = (caller, shutdown) {
-						let _ = outside.send_to(&down[..len], caller).await;
-					}
-				}
+		let mut buffer = [0u8; 2048];
+		while let Ok(Some((len, from, _))) = socket.recv_from(&mut buffer).await {
+			let datagram = &buffer[..len];
+			if from != server {
+				caller = Some(from);
+				let _ = socket.send_to(datagram, server, None).await;
+			} else if !datagram.starts_with(&[0x80, 5]) {
+				// A control packet sets the top bit; its type 5 is a shutdown.
+				let _ = socket.send_to(datagram, caller.expect("a caller"), None).await;
 			}
 		}
-	});
+	}));
 	addr
 }
 
@@ -2075,7 +2000,7 @@ async fn flood(caller: &mut Connection) {
 }
 
 /// The ingest's verdict, waiting no longer than `wait` while the caller floods.
-async fn verdict(ingest: tokio::task::JoinHandle<Result<()>>, caller: &mut Connection, wait: Duration) -> Result<()> {
+async fn verdict(ingest: sim::JoinHandle<Result<()>>, caller: &mut Connection, wait: Duration) -> Result<()> {
 	kio::clock::timeout(wait, async {
 		tokio::select! {
 			result = ingest => result.unwrap(),
@@ -2089,7 +2014,7 @@ async fn verdict(ingest: tokio::task::JoinHandle<Result<()>>, caller: &mut Conne
 /// A failed ingest ends its session at once with its own error, its bytes counted, even for a
 /// publisher that never hears the shutdown and keeps sending: past its cap, or refused by its
 /// import after the handshake admitted it.
-#[tokio::test]
+#[kio::test]
 #[expect(deprecated, reason = "exercise the 0.22 compatibility field")]
 async fn a_failed_ingest_ends_its_session_whatever_the_publisher_does() {
 	let cap = moq_net::bandwidth::Cap::new(moq_net::bandwidth::Rate::from_bps(400_000))
@@ -2122,7 +2047,7 @@ async fn a_failed_ingest_ends_its_session_whatever_the_publisher_does() {
 /// A publisher past the cap plus its burst is closed mid-session with a reason for the
 /// embedder, after a handshake that admitted it, even while it keeps sending; null padding
 /// counts toward the cap.
-#[tokio::test]
+#[kio::test]
 async fn a_publisher_past_its_cap_is_closed() {
 	let cap = moq_net::bandwidth::Cap::new(moq_net::bandwidth::Rate::from_bps(400_000))
 		.with_burst(Duration::from_millis(100));
@@ -2139,7 +2064,7 @@ async fn a_publisher_past_its_cap_is_closed() {
 
 /// A publisher whose multiplex, padding included, runs just under the cap for longer than its
 /// burst is untouched.
-#[tokio::test]
+#[kio::test]
 async fn a_publisher_under_its_cap_is_untouched() {
 	// The clip is five seconds of a constant rate multiplex; send two seconds of it at that rate.
 	let rate = CLIP.len() as u64 * 8 / 5;
@@ -2187,21 +2112,18 @@ async fn cached(origin: &moq_net::origin::Consumer, path: &str, wait: Duration) 
 
 /// An ingest, whose import an accepted publish and a dialed pull share, gives the publisher its
 /// `live_edges` in place of the caller's budget, which `None` keeps.
-#[tokio::test]
+#[kio::test]
 async fn an_ingest_applies_its_live_edge_limit() {
-	kio::clock::host_time(); // real SRT sockets
 	const CLIP: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data/scte35/bbb5s.ts");
 	for limit in [moq_mux::Ingest::default().live_edges, None] {
-		let mut server = loopback().await;
-		let caller = tokio::spawn(call(server.local_addr(), "#!::r=live,m=publish", LATENCY));
+		let (mut server, network) = loopback().await;
+		let caller = dialing(&network, &server, "#!::r=live,m=publish", LATENCY);
 		let Some(Request::Publish(publish)) = server.accept().await else {
 			panic!("m=publish must create a publish request");
 		};
-		let (origin, driver) = origin::Producer::new(origin::Config::default());
-		tokio::spawn(moq_net::clock::run(driver));
-		let origin = origin.with_live_edges(Some(0));
+		let origin = produce_origin().with_live_edges(Some(0));
 		let consumer = origin.consume();
-		let ingest = tokio::spawn(async move {
+		let ingest = sim::spawn(async move {
 			let mut import = Import::new(&origin, moq_net::Path::from_static("live"));
 			import.ingest.live_edges = limit;
 			publish.accept(import).await
@@ -2323,7 +2245,7 @@ async fn srt_shares(mut server: Server, quic: SocketAddr) {
 				};
 				publish.handshake_encryption(None).await.unwrap()
 			},
-			call(quic, "#!::r=shared,m=publish", LATENCY),
+			call(&Network::Host, quic, "#!::r=shared,m=publish", LATENCY),
 		)
 	};
 	let (mut published, mut caller) = kio::clock::timeout(Duration::from_secs(10), handshakes)
@@ -2350,22 +2272,32 @@ async fn srt_shares(mut server: Server, quic: SocketAddr) {
 
 /// QUIC's socket forbids fragmentation, so a player on the shared port gets datagrams that fit any
 /// path QUIC does, where a port of SRT's own sends seven TS packets.
-#[tokio::test]
+#[kio::test]
 async fn a_shared_port_sends_payloads_a_quic_path_carries() {
-	for (server, max) in [(loopback().await, SRT_PAYLOAD), (shared_port().await.0, SHARED_PAYLOAD)] {
-		sends_payloads(server, max).await;
-	}
+	let (server, network) = loopback().await;
+	sends_payloads(server, &network, SRT_PAYLOAD).await;
+	let (server, network, _quic) = simulated_shared_port().await;
+	sends_payloads(server, &network, SHARED_PAYLOAD).await;
+}
+
+/// An SRT listener on a QUIC listener's port on a simulated network, the network its callers dial
+/// from, and the QUIC listener, which holds the port while it lives.
+async fn simulated_shared_port() -> (Server, Network, moq_tokio::Listener) {
+	let network = kuic::sim::udp::Network::new(1);
+	let (server, quic) = pull_test::shared_port(&network, pull_test::host(&network, 1).bind).await;
+	(server, callers(&network), quic)
 }
 
 /// A play of two full payloads arrives from `server` in payloads of up to `max`.
-async fn sends_payloads(mut server: Server, max: usize) {
+async fn sends_payloads(mut server: Server, network: &Network, max: usize) {
 	let addr = server.local_addr();
-	let caller = tokio::spawn(call(addr, "#!::r=live,m=request", LATENCY));
-	let Some(Request::Play(play)) = server.accept().await else {
-		panic!("expected a play request");
+	let accept = async {
+		let Some(Request::Play(play)) = server.accept().await else {
+			panic!("expected a play request");
+		};
+		play.0.accept(None, MediaDirection::Send).await.unwrap()
 	};
-	let socket = play.0.accept(None, MediaDirection::Send).await.unwrap();
-	let mut receiver = caller.await.unwrap();
+	let (socket, mut receiver) = tokio::join!(accept, call(network, addr, "#!::r=live,m=request", LATENCY));
 	let mut egress = Egress::new(true, socket.max_payload());
 	let (sender, _closed) = socket.into_egress();
 	for payload in egress.push(&frame(0, &[0x47; 2 * SRT_PAYLOAD]), 0, Instant::now()) {
@@ -2385,14 +2317,15 @@ async fn sends_payloads(mut server: Server, max: usize) {
 
 /// A caller's encryption is refused through a demuxed port as through a bound one, and the
 /// refusal reaches the caller.
-#[tokio::test]
+#[kio::test]
 async fn a_shared_port_refuses_a_wrong_passphrase() {
-	refuses_a_wrong_passphrase(shared_port().await.0).await;
+	let (server, network, _quic) = simulated_shared_port().await;
+	refuses_a_wrong_passphrase(server, &network).await;
 }
 
-async fn refuses_a_wrong_passphrase(mut server: Server) {
+async fn refuses_a_wrong_passphrase(mut server: Server, network: &Network) {
 	let caller = encrypted("the wrong passphrase", KeySize::Unspecified);
-	let (accepted, caller) = handshake(&mut server, "publish", Some(PASSPHRASE), caller).await;
+	let (accepted, caller) = handshake(network, &mut server, "publish", Some(PASSPHRASE), caller).await;
 	assert_eq!(refused(accepted), Refused::Passphrase);
 	assert_eq!(refusal(caller), RejectReason::Core(CoreRejectReason::BadSecret));
 }
@@ -2423,8 +2356,7 @@ fn ingest_until(
 				bind,
 			}),
 		};
-		let (origin, driver) = origin::Producer::new(origin::Config::default());
-		drop(sim::spawn(moq_net::clock::run(driver)));
+		let origin = produce_origin();
 		let consumer = origin.consume();
 		let mut server = Server::bind(listening, config(listening)).await.unwrap();
 

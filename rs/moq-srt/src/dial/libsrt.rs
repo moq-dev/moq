@@ -81,10 +81,9 @@ async fn key_size_tap(
 #[tokio::test]
 async fn call_ffmpeg() {
 	kio::clock::host_time();
-	for (remote, key, rejection) in cases("passphrase=shared-secret&pbkeylen=16") {
+	for (remote, encryption, rejection) in cases("passphrase=shared-secret&pbkeylen=16") {
 		let (addr, mut peer) = listening(unused_addr(), async |addr| sender(addr, "listener", remote).await).await;
 		let client = Client::new(addr, "live", Config::default()).unwrap();
-		let encryption = key.map(crate::Encryption::new);
 		let result = client.call(Mode::Request, encryption.as_ref()).await;
 		if rejection.is_none() {
 			receive(result.unwrap()).await;

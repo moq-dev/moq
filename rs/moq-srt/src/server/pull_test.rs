@@ -7,6 +7,7 @@ use bytes::Bytes;
 use kio::clock::sim;
 use moq_net::bandwidth::{Cap, Limit, Rate};
 
+use super::test::produce_origin;
 use super::*;
 use crate::srt::{Network, SRT_PAYLOAD, Socket};
 
@@ -264,7 +265,7 @@ pub(super) fn host(network: &kuic::sim::udp::Network, last: u8) -> crate::sim::H
 
 /// An SRT listener on the port of a QUIC listener at `addr` on `network`, which holds the port
 /// while it lives.
-async fn shared_port(network: &kuic::sim::udp::Network, addr: SocketAddr) -> (Server, moq_tokio::Listener) {
+pub(super) async fn shared_port(network: &kuic::sim::udp::Network, addr: SocketAddr) -> (Server, moq_tokio::Listener) {
 	let demux = moq_tokio::quic::demux::Demux::default();
 	let mut config = moq_tokio::server::Config::default();
 	config.listen.bind = Some(moq_tokio::listen::Bind::Addr(addr));
@@ -336,8 +337,7 @@ fn simulate(
 ) -> Played {
 	sim::run_seeded(1, async move {
 		let network = kuic::sim::udp::Network::new(1);
-		let (origin, driver) = origin::Producer::new(origin::Config::default());
-		drop(sim::spawn(moq_net::clock::run(driver)));
+		let origin = produce_origin();
 		let listening = host(&network, 1);
 		let addr = listening.bind;
 		let config = Config {
@@ -454,8 +454,7 @@ fn a_player_reporting_everything_lost_stays_under_its_cap() {
 	let logs = sent.clone();
 	let start = sim::run_seeded(1, async move {
 		let network = kuic::sim::udp::Network::new(1);
-		let (origin, driver) = origin::Producer::new(origin::Config::default());
-		drop(sim::spawn(moq_net::clock::run(driver)));
+		let origin = produce_origin();
 		let listening = host(&network, 1);
 		let addr = listening.bind;
 		let config = Config {
@@ -504,8 +503,7 @@ fn a_capped_pull_on_the_quic_port_delays_no_other() {
 	let log = sent.clone();
 	let (start, played) = sim::run_seeded(1, async move {
 		let network = kuic::sim::udp::Network::new(1);
-		let (origin, driver) = origin::Producer::new(origin::Config::default());
-		drop(sim::spawn(moq_net::clock::run(driver)));
+		let origin = produce_origin();
 		let quic = host(&network, 1).bind;
 		let (server, _listener) = shared_port(&network, quic).await;
 		let start = Instant::now();

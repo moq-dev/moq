@@ -35,19 +35,19 @@ async fn srt_shares_the_quic_port() {
 #[tokio::test]
 async fn accept_libsrt() {
 	let Some((server, ..)) = relay().await else { return };
-	accept_libsrt_on(server).await;
+	accept_libsrt_on(server, libsrt_cases()).await;
 }
 
 #[tokio::test]
 async fn a_shared_port_sends_payloads_a_quic_path_carries() {
 	let Some((server, ..)) = relay().await else { return };
-	sends_payloads(server, SHARED_PAYLOAD).await;
+	sends_payloads(server, &Network::Host, SHARED_PAYLOAD).await;
 }
 
 #[tokio::test]
 async fn a_shared_port_refuses_a_wrong_passphrase() {
 	let Some((server, ..)) = relay().await else { return };
-	refuses_a_wrong_passphrase(server).await;
+	refuses_a_wrong_passphrase(server, &Network::Host).await;
 }
 
 /// One port takes a clip in over SRT and gives it back out over both QUIC and SRT.
@@ -72,7 +72,7 @@ async fn a_clip_plays_over_moq_and_srt_from_the_port_it_was_published_to() {
 
 	let received = moq_tokio::origin::spawn();
 	let _session = dial_quic(quic_client().with_subscriber(received.clone()), quic).await;
-	let mut publisher = call(quic, "#!::r=live,m=publish", LATENCY).await;
+	let mut publisher = call(&Network::Host, quic, "#!::r=live,m=publish", LATENCY).await;
 	let publish = async {
 		for payload in CLIP.chunks(SRT_PAYLOAD) {
 			let payload = Bytes::from_static(payload);
@@ -83,7 +83,7 @@ async fn a_clip_plays_over_moq_and_srt_from_the_port_it_was_published_to() {
 	};
 	let play = async {
 		assert!(cached(&received.consume(), "live", WAIT).await, "no media over MoQ");
-		let mut player = call(quic, "#!::r=live,m=request", LATENCY).await;
+		let mut player = call(&Network::Host, quic, "#!::r=live,m=request", LATENCY).await;
 		let (_, payload) = player.recv().await.expect("no media over SRT");
 		assert_eq!(payload[0], 0x47, "not a TS packet");
 	};

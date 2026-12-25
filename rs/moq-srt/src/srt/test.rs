@@ -36,16 +36,13 @@ fn simulated() -> (Network, Network, SocketAddr) {
 
 /// Complete the handshake but never drive the caller again. No data can be ACKed.
 /// kodecs-srt must age unsent and unacknowledged packets out before the idle timeout.
-#[tokio::test]
+#[kio::test]
 async fn a_stalled_peer_drops_late_packets_and_keeps_sending() {
-	clock::host_time();
 	let options = options(Duration::from_millis(50));
-	let mut listener = Listener::bind(&Network::Host, "127.0.0.1:0".parse().unwrap(), options.clone())
-		.await
-		.unwrap();
-	let remote = listener.local_addr();
-	let socket = Arc::new(Network::Host.bind_caller(remote).await.unwrap());
-	let caller = tokio::spawn(connect(socket, dial(remote), options));
+	let (server, client, listening) = simulated();
+	let mut listener = Listener::bind(&server, listening, options.clone()).await.unwrap();
+	let socket = Arc::new(client.bind_caller(listening).await.unwrap());
+	let caller = clock::sim::spawn(connect(socket, dial(listening), options));
 	let mut sender = listener.accept().await.unwrap().accept(None).await.unwrap().unwrap();
 	let _peer = caller.await.unwrap().unwrap();
 	let mut stats = sender.statistics();
@@ -72,17 +69,15 @@ async fn a_stalled_peer_drops_late_packets_and_keeps_sending() {
 
 /// A handle that never reads what its peer floods it with can still send: the payloads it
 /// leaves unread back the peer off instead of stalling its connection.
-#[tokio::test]
+#[kio::test]
 async fn an_unread_connection_keeps_sending() {
-	clock::host_time(); // real SRT sockets
 	// Twice what the queues each way hold, so either filling would stall.
 	const MESSAGES: usize = 2 * DATA_QUEUE;
 	let options = options(Duration::from_millis(50));
 
-	let mut listener = Listener::bind(&Network::Host, "127.0.0.1:0".parse().unwrap(), options.clone())
-		.await
-		.unwrap();
-	let caller = tokio::spawn(call(&Network::Host, dial(listener.local_addr()), options));
+	let (server, client, listening) = simulated();
+	let mut listener = Listener::bind(&server, listening, options.clone()).await.unwrap();
+	let caller = clock::sim::spawn(async move { call(&client, dial(listening), options).await });
 	let mut quiet = listener
 		.accept()
 		.await
@@ -95,7 +90,7 @@ async fn an_unread_connection_keeps_sending() {
 
 	let payload = Bytes::from_static(&[7; 1316]);
 	// The peer streams at about 10 Mb/s for as long as it can, and reads nothing either.
-	let flooding = tokio::spawn({
+	let flooding = clock::sim::spawn({
 		let payload = payload.clone();
 		async move {
 			while flood.send(Instant::now(), payload.clone()).await.is_ok() {
@@ -149,17 +144,15 @@ fn an_unread_connection_sleeps() {
 
 /// A handle that reads only after its peer has closed still gets every payload, including
 /// the one waiting for room in its full queue when the connection ended.
-#[tokio::test]
+#[kio::test]
 async fn a_full_handle_gets_every_payload_after_the_peer_closes() {
-	clock::host_time(); // real SRT sockets
 	// One more than the handle's queue holds, so the last waits for room.
 	const MESSAGES: usize = DATA_QUEUE + 1;
 	let options = options(Duration::from_millis(50));
 
-	let mut listener = Listener::bind(&Network::Host, "127.0.0.1:0".parse().unwrap(), options.clone())
-		.await
-		.unwrap();
-	let caller = tokio::spawn(call(&Network::Host, dial(listener.local_addr()), options));
+	let (server, client, listening) = simulated();
+	let mut listener = Listener::bind(&server, listening, options.clone()).await.unwrap();
+	let caller = clock::sim::spawn(async move { call(&client, dial(listening), options).await });
 	let mut receiver = listener
 		.accept()
 		.await
@@ -240,16 +233,13 @@ fn a_connection_reports_once_more_as_it_ends() {
 /// only to its own: kodecs-srt keeps each caller's session apart, as libsrt does, so the stale
 /// acceptance opens the gone caller's connection, which idles out, and the newer handshake still
 /// opens once answered.
-#[tokio::test]
+#[kio::test]
 async fn a_stale_answer_applies_to_no_later_handshake() {
-	clock::host_time(); // real SRT sockets
 	let options = options(Duration::from_millis(50));
-	let mut listener = Listener::bind(&Network::Host, "127.0.0.1:0".parse().unwrap(), options.clone())
-		.await
-		.unwrap();
-	let addr = listener.local_addr();
-	let socket = Arc::new(Socket::Host(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap()));
-	let call = |options| tokio::spawn(connect(socket.clone(), dial(addr), options));
+	let (server, client, listening) = simulated();
+	let mut listener = Listener::bind(&server, listening, options.clone()).await.unwrap();
+	let socket = Arc::new(client.bind_caller(listening).await.unwrap());
+	let call = |options| clock::sim::spawn(connect(socket.clone(), dial(listening), options));
 
 	// The first caller concludes, then gives up before an answer.
 	let first = call(options.clone());

@@ -8,11 +8,11 @@ use tokio::{
 	process::{Child, Command},
 };
 
-use crate::{Passphrase, Refused};
+use crate::{Encryption, Refused};
 
 /// Run valid calls last to verify the listener survives every refusal.
-pub fn cases(explicit: &'static str) -> impl Iterator<Item = (&'static str, Option<Passphrase>, Option<Refused>)> {
-	let key: Passphrase = "shared-secret".parse().unwrap();
+pub fn cases(explicit: &'static str) -> impl Iterator<Item = (&'static str, Option<Encryption>, Option<Refused>)> {
+	let key = Encryption::new("shared-secret".parse().unwrap());
 	[
 		("passphrase=wrong-secret", Some(key.clone()), Some(Refused::Passphrase)),
 		("", Some(key.clone()), Some(Refused::Unencrypted)),
