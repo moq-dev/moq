@@ -22,15 +22,13 @@ type Job = {
 	steps?: Step[];
 };
 
-test("self-hosted Linux queue jobs inherit the runner's remote mbx cache without B2 credentials", async () => {
+test("self-hosted queue jobs use the runner's persistent local mbx cache", async () => {
 	const action = Bun.YAML.parse(await Bun.file(".github/actions/rust-cache/action.yml").text());
 	const setups = action.runs.steps.filter((step: Step) => step.uses?.startsWith("jdx/mr-boxington-action@"));
 	expect(setups).toHaveLength(1);
 	const selfHosted = setups[0];
 	expect(selfHosted.id).toBe("mbx-self-hosted");
 	expect(selfHosted.if).toBe("runner.environment == 'self-hosted'");
-	const evalExpr = (expr: string) => new Function("runner", `return (${expr.replace(/^\$\{\{\s*|\s*\}\}$/g, "")});`);
-	const selfHostedBackend = evalExpr(selfHosted.with.backend);
 	// GitHub's expression `startsWith`, so the guard evaluates as written.
 	const startsWith = (value: string, prefix: string) => value.startsWith(prefix);
 	const guard = new Function("runner", "github", "startsWith", `return (${action.runs.steps[0].if});`);
@@ -84,14 +82,11 @@ test("self-hosted Linux queue jobs inherit the runner's remote mbx cache without
 		});
 		expect(check.exitCode === 0, `${workflow}@${ref}`).toBe(ok);
 	}
-	// Linux self-hosted runners inherit MBX_REMOTE_* from their ci-slot unit without overrides;
-	// non-Linux self-hosted runners (such as Windows) stay on local storage.
+	// Every self-hosted runner builds from its own persistent store, with no remote cache.
+	expect(selfHosted.with.backend).toBe("local");
 	expect(selfHosted.with["remote-url"]).toBeUndefined();
 	expect(selfHosted.with["server-url"]).toBeUndefined();
 	expect(selfHosted.with.namespace).toBeUndefined();
-	expect(selfHostedBackend({ environment: "self-hosted", os: "Linux" })).toBe("remote");
-	expect(selfHostedBackend({ environment: "self-hosted", os: "Windows" })).toBe("local");
-	expect(selfHostedBackend({ environment: "self-hosted", os: "macOS" })).toBe("local");
 	const dropState = action.runs.steps.find((step: Step) => step.name === "Drop another mbx version's private state");
 	expect(dropState.env.VERSION).toBe("${{ steps.mbx-self-hosted.outputs.mbx-version }}");
 	expect(action.runs.steps.find((step: Step) => step.name === "Cargo shim").if).toBe(
