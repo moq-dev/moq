@@ -176,6 +176,15 @@ impl Drop for Serving {
 	}
 }
 
+/// The clock the JavaScript relay runs on.
+#[derive(Clone, Copy)]
+enum Clock {
+	/// Real time, which qmux needs to wait out WebSocket backpressure.
+	Host,
+	/// Frozen except for `evict`, which needs it.
+	Manual,
+}
+
 /// The JavaScript relay between `publisher`, served upstream of it, and the downstream sessions
 /// it dials.
 struct Running {
@@ -185,7 +194,7 @@ struct Running {
 }
 
 impl Running {
-	async fn start(version: Version, publisher: moq_net::origin::Producer) -> anyhow::Result<Self> {
+	async fn start(version: Version, publisher: moq_net::origin::Producer, clock: Clock) -> anyhow::Result<Self> {
 		let (upstream, upstream_serve) = listen(version, true, move || publisher.clone()).await?;
 		let upstream_serve = Serving(upstream_serve);
 		let (sessions, viewers) = tokio::sync::mpsc::unbounded_channel();
@@ -206,6 +215,10 @@ impl Running {
 			.arg(downstream.as_str())
 			.arg(version.alpn())
 			.arg("history")
+			.arg(match clock {
+				Clock::Host => "host",
+				Clock::Manual => "manual",
+			})
 			.stdin(Stdio::piped())
 			.stdout(Stdio::piped())
 			.stderr(Stdio::inherit())
@@ -261,7 +274,7 @@ async fn relay() -> anyhow::Result<()> {
 		group.finish()?;
 	}
 	broadcast.announce()?;
-	let mut running = Running::start(version, publisher).await?;
+	let mut running = Running::start(version, publisher, Clock::Manual).await?;
 	let relay = &mut running.relay;
 
 	let expect = async |subscriber: &mut moq_net::track::Subscriber, want: BTreeMap<u64, String>, what: &str| {
@@ -408,7 +421,9 @@ async fn flight() -> anyhow::Result<()> {
 	let (asked, ended) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
 	let _archive = Serving(archive(track.requests(), asked.clone(), ended.clone()));
 	broadcast.announce()?;
-	let mut running = Running::start(version, publisher).await?;
+	// The replay overfills the relay's socket. Real time cannot expire its cache meanwhile: the one
+	// group is the live edge, which never expires, and the 30 s idle window is as long as `TIMEOUT`.
+	let mut running = Running::start(version, publisher, Clock::Host).await?;
 	let relay = &mut running.relay;
 
 	// A live reader behind the relay keeps up with the origin.
@@ -562,7 +577,7 @@ async fn table_case(case: &serde_json::Value, groups: &[u64], frames: u64, warm:
 	}
 	broadcast.announce()?;
 	let version = VERSION.parse().map_err(anyhow::Error::msg)?;
-	let mut running = Running::start(version, publisher).await?;
+	let mut running = Running::start(version, publisher, Clock::Manual).await?;
 
 	let mut readers = Vec::new();
 	if warm {

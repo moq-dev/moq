@@ -3,8 +3,11 @@
 // whose received copy every downstream session shares, so a reader there misses whatever that
 // copy lacks. Commands on stdin, each answered on stdout once done: `dial` opens another
 // downstream session, so each reader has a copy of its own in front of this one, `evict` ages
-// out every group the copy received but the live edge, on the relay's manual clock, and
+// out every group the copy received but the live edge, which takes the `manual` CLOCK, and
 // `fetches` reports how many downstream FETCHes the relay forwarded upstream.
+//
+// CLOCK is `manual`, frozen but for `evict`, or `host`. A relay that moves enough to fill a
+// socket needs `host`: qmux waits out WebSocket backpressure on the clock.
 import assert from "node:assert/strict";
 import { createInterface } from "node:readline";
 import { Manual } from "@moq/clock/test";
@@ -29,13 +32,16 @@ console.debug = counting(console.error);
 console.warn = counting(console.warn);
 console.info = console.error;
 
-const [upstream, downstream, protocol, name] = process.argv.slice(2);
-assert(upstream && downstream && protocol && name, "usage: relay.ts UPSTREAM_URL DOWNSTREAM_URL ALPN BROADCAST");
+const [upstream, downstream, protocol, name, mode] = process.argv.slice(2);
+assert(
+	upstream && downstream && protocol && name && (mode === "manual" || mode === "host"),
+	"usage: relay.ts UPSTREAM_URL DOWNSTREAM_URL ALPN BROADCAST manual|host",
+);
 const path = Path.from(name);
 
 // Installed before any session, so the copy's cache ages by it alone.
-const clock = new Manual();
-const installed = clock.install();
+const clock = mode === "manual" ? new Manual() : undefined;
+const installed = clock?.install();
 // A session never announces a received broadcast to another, so the relay advertises it itself.
 const origin = new Producer();
 const claim = origin.claim(path);
@@ -71,6 +77,7 @@ try {
 			continue;
 		}
 		assert.equal(line, "evict", `unknown command: ${line}`);
+		assert(clock, "evict needs the manual clock");
 		// Past the cache window and the sweep that trails it by up to half a window, so the
 		// copy has evicted what nobody touched.
 		await clock.advance(DEFAULT_EXPIRY.mul(2));
@@ -83,5 +90,5 @@ try {
 	for (const sink of sinks) await sink.close();
 	await source.close();
 	origin.close();
-	installed.close();
+	installed?.close();
 }
