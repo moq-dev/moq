@@ -58,9 +58,10 @@ mediacodec = ["dep:ndk"]
 # runtime, so a build with this on still links GPU-less and starts driverless,
 # falling back to the next encoder or decoder.
 nvidia = ["dep:ash", "dep:cudarc", "dep:kodecs-nvenc", "dep:libloading"]
-# Vulkan Video encoding of external images on Linux. Opt in to compile the
-# compute shader with naga. The driver is loaded at runtime.
-vulkan-video = ["dep:ash", "dep:bytemuck", "dep:naga"]
+# Vulkan Video encoding of external images on Linux. The compute shader is
+# precompiled (see encode/backend/vulkan/nv12.wgsl) and the driver is loaded at
+# runtime.
+vulkan-video = ["dep:ash", "dep:bytemuck"]
 # Vendored, statically linked software H.264 encode/decode. Off by default:
 # release builds and CI's test jobs enable it; other builds have no software
 # H.264 encoder unless `kodecs-h264-encode` is enabled (H.264 decoding still
@@ -268,7 +269,6 @@ libc = { workspace = true }
 libloading = { workspace = true, optional = true }
 # Architecture-correct DMA_BUF_IOCTL_SYNC request values for CPU access.
 linux-raw-sys = { workspace = true }
-naga = { workspace = true, optional = true, features = ["wgsl-in", "spv-out"] }
 # PipeWire video stream for a portal's node or a camera node, behind the
 # `pipewire` feature.
 # Links libpipewire-0.3 via pkg-config at build time; bindgen needs libclang.

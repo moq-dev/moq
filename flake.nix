@@ -909,7 +909,8 @@
               ) (throw "moq-boy links no moq-video") overlayPkgs.moq-boy.completeDeps;
             in
             pkgs.runCommand "package-source-assets" { } ''
-                test -f "${moq-video.src}/src/frame/nv12_resize.ptx"
+              test -f "${moq-video.src}/src/frame/nv12_resize.ptx"
+              test -f "${moq-video.src}/src/encode/backend/vulkan/nv12.spv"
               touch "$out"
             '';
 

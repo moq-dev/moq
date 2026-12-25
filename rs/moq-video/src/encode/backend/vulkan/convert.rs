@@ -14,6 +14,21 @@ const BINDINGS: [vk::DescriptorType; 3] = [
 	vk::DescriptorType::STORAGE_BUFFER,
 ];
 
+/// `nv12.wgsl` as SPIR-V words. A truncated or foreign file fails the build.
+static SHADER: [u32; SHADER_BYTES.len() / 4] = {
+	assert!(SHADER_BYTES.len().is_multiple_of(4), "nv12.spv is not whole words");
+	let mut words = [0; SHADER_BYTES.len() / 4];
+	let (chunks, _) = SHADER_BYTES.as_chunks::<4>();
+	let mut i = 0;
+	while i < words.len() {
+		words[i] = u32::from_le_bytes(chunks[i]);
+		i += 1;
+	}
+	assert!(words[0] == 0x0723_0203, "nv12.spv has no SPIR-V magic");
+	words
+};
+const SHADER_BYTES: &[u8] = include_bytes!("nv12.spv");
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Conversion {
@@ -50,28 +65,6 @@ impl Pipeline {
 				v: coefficients.v,
 			},
 		};
-		let module = naga::front::wgsl::parse_str(include_str!("nv12.wgsl")).map_err(|e| Error::codec(e.into()))?;
-		let info = naga::valid::Validator::new(
-			naga::valid::ValidationFlags::all(),
-			naga::valid::Capabilities::IMMEDIATES,
-		)
-		.validate(&module)
-		.map_err(|e| Error::codec(e.into()))?;
-		let mut options = naga::back::spv::Options {
-			lang_version: (1, 3),
-			..Default::default()
-		};
-		for binding in 0..3 {
-			options.binding_map.insert(
-				naga::ResourceBinding { group: 0, binding },
-				naga::back::spv::BindingInfo {
-					descriptor_set: 0,
-					binding,
-					..Default::default()
-				},
-			);
-		}
-		let words = naga::back::spv::write_vec(&module, &info, &options, None).map_err(|e| Error::codec(e.into()))?;
 		let bindings = BINDINGS.map(|kind| {
 			vk::DescriptorSetLayoutBinding::default()
 				.descriptor_type(kind)
@@ -116,7 +109,7 @@ impl Pipeline {
 			)?;
 			let shader = check(
 				"create conversion shader",
-				api.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None),
+				api.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&SHADER), None),
 			)?;
 			let stage = vk::PipelineShaderStageCreateInfo::default()
 				.stage(vk::ShaderStageFlags::COMPUTE)

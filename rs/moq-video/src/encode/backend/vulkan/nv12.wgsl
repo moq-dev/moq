@@ -1,3 +1,8 @@
+// Source of the checked-in nv12.spv, which convert.rs embeds so this crate needs
+// no shader compiler. Regenerate it after any edit here, from this directory:
+//   cargo install naga-cli --version 31.0.1 --locked --root /tmp/naga
+//   /tmp/naga/bin/naga --spirv-version 1.3 nv12.wgsl nv12.spv
+
 // Four adjacent luma pixels and their two chroma pairs pack into whole u32s.
 struct Conversion {
     visible: vec2<u32>,

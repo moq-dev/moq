@@ -3206,7 +3206,7 @@ rec {
           "runtime"
         ];
       };
-      "bit-set 0.10.0" = rec {
+      "bit-set" = rec {
         crateName = "bit-set";
         version = "0.10.0";
         edition = "2021";
@@ -3218,7 +3218,7 @@ rec {
         dependencies = [
           {
             name = "bit-vec";
-            packageId = "bit-vec 0.9.1";
+            packageId = "bit-vec";
             usesDefaultFeatures = false;
           }
         ];
@@ -3248,60 +3248,7 @@ rec {
           "std" = [ "bit-vec/std" ];
         };
       };
-      "bit-set 0.11.1" = rec {
-        crateName = "bit-set";
-        version = "0.11.1";
-        edition = "2021";
-        sha256 = "0739d91jr6k2rbmbcsh26sx6srd40rcl7wkv9yj597r2wia77n2n";
-        libName = "bit_set";
-        authors = [
-          "Alexis Beingessner <a.beingessner@gmail.com>"
-        ];
-        dependencies = [
-          {
-            name = "bit-vec";
-            packageId = "bit-vec 0.10.2";
-            usesDefaultFeatures = false;
-          }
-        ];
-        features = {
-          "borsh" = [
-            "dep:borsh"
-            "bit-vec/borsh"
-          ];
-          "default" = [ "std" ];
-          "miniserde" = [
-            "dep:miniserde"
-            "bit-vec/miniserde"
-          ];
-          "serde" = [
-            "dep:serde"
-            "bit-vec/serde"
-          ];
-          "std" = [ "bit-vec/std" ];
-        };
-      };
-      "bit-vec 0.10.2" = rec {
-        crateName = "bit-vec";
-        version = "0.10.2";
-        edition = "2021";
-        sha256 = "1842f2ls7gd8lg12y9af6lswp3w716rxcp549kbi3r1bwzqkll3j";
-        libName = "bit_vec";
-        authors = [
-          "Alexis Beingessner <a.beingessner@gmail.com>"
-        ];
-        features = {
-          "borsh" = [ "dep:borsh" ];
-          "default" = [ "std" ];
-          "miniserde" = [ "dep:miniserde" ];
-          "serde" = [ "dep:serde" ];
-          "std" = [
-            "serde?/std"
-            "borsh?/std"
-          ];
-        };
-      };
-      "bit-vec 0.9.1" = rec {
+      "bit-vec" = rec {
         crateName = "bit-vec";
         version = "0.9.1";
         edition = "2021";
@@ -22257,16 +22204,6 @@ rec {
             packageId = "moq-net";
           }
           {
-            name = "naga";
-            packageId = "naga 31.0.1";
-            optional = true;
-            target = { target, features }: ("linux" == target."os" or null);
-            features = [
-              "wgsl-in"
-              "spv-out"
-            ];
-          }
-          {
             name = "ndk";
             packageId = "ndk";
             optional = true;
@@ -22624,7 +22561,6 @@ rec {
           "vulkan-video" = [
             "dep:ash"
             "dep:bytemuck"
-            "dep:naga"
           ];
         };
         resolvedDefaultFeatures = [
@@ -23131,7 +23067,7 @@ rec {
         ];
 
       };
-      "naga 30.0.2" = rec {
+      "naga" = rec {
         crateName = "naga";
         version = "30.0.2";
         edition = "2021";
@@ -23147,7 +23083,7 @@ rec {
           }
           {
             name = "bit-set";
-            packageId = "bit-set 0.10.0";
+            packageId = "bit-set";
             usesDefaultFeatures = false;
           }
           {
@@ -23194,7 +23130,7 @@ rec {
           }
           {
             name = "naga-types";
-            packageId = "naga-types 30.0.2";
+            packageId = "naga-types";
           }
           {
             name = "num-traits";
@@ -23297,165 +23233,7 @@ rec {
           "wgsl-out"
         ];
       };
-      "naga 31.0.1" = rec {
-        crateName = "naga";
-        version = "31.0.1";
-        edition = "2021";
-        sha256 = "027mnwkhy6wiy5k3r21xqay19l0v6nny37829wfr0l6dlqb9mfhp";
-        dependencies = [
-          {
-            name = "arrayvec";
-            packageId = "arrayvec";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "bit-set";
-            packageId = "bit-set 0.11.1";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "bitflags";
-            packageId = "bitflags 2.13.2";
-          }
-          {
-            name = "cfg-if";
-            packageId = "cfg-if";
-          }
-          {
-            name = "codespan-reporting";
-            packageId = "codespan-reporting";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "half";
-            packageId = "half";
-            usesDefaultFeatures = false;
-            features = [ "num-traits" ];
-          }
-          {
-            name = "hashbrown";
-            packageId = "hashbrown 0.17.2";
-            usesDefaultFeatures = false;
-            features = [
-              "default-hasher"
-              "inline-more"
-            ];
-          }
-          {
-            name = "indexmap";
-            packageId = "indexmap 2.15.0";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "libm";
-            packageId = "libm";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "log";
-            packageId = "log";
-          }
-          {
-            name = "naga-types";
-            packageId = "naga-types 31.0.1";
-          }
-          {
-            name = "num-traits";
-            packageId = "num-traits";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "once_cell";
-            packageId = "once_cell";
-            usesDefaultFeatures = false;
-            features = [
-              "alloc"
-              "race"
-            ];
-          }
-          {
-            name = "rustc-hash";
-            packageId = "rustc-hash 1.1.0";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "spirv";
-            packageId = "spirv";
-            optional = true;
-          }
-          {
-            name = "thiserror";
-            packageId = "thiserror 2.0.24";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "unicode-ident";
-            packageId = "unicode-ident";
-            optional = true;
-          }
-        ];
-        buildDependencies = [
-          {
-            name = "cfg_aliases";
-            packageId = "cfg_aliases";
-          }
-        ];
-        devDependencies = [
-          {
-            name = "hashbrown";
-            packageId = "hashbrown 0.17.2";
-            usesDefaultFeatures = false;
-            features = [
-              "default-hasher"
-              "inline-more"
-              "serde"
-            ];
-          }
-          {
-            name = "spirv";
-            packageId = "spirv";
-          }
-        ];
-        features = {
-          "arbitrary" = [
-            "dep:arbitrary"
-            "bitflags/arbitrary"
-            "half/arbitrary"
-            "half/std"
-            "naga-types/arbitrary"
-          ];
-          "deserialize" = [
-            "dep:serde"
-            "bitflags/serde"
-            "half/serde"
-            "hashbrown/serde"
-            "naga-types/deserialize"
-          ];
-          "glsl-in" = [ "dep:pp-rs" ];
-          "serialize" = [
-            "dep:serde"
-            "bitflags/serde"
-            "half/serde"
-            "hashbrown/serde"
-            "naga-types/serialize"
-          ];
-          "spv-in" = [
-            "dep:petgraph"
-            "petgraph/graphmap"
-            "dep:spirv"
-          ];
-          "spv-out" = [ "dep:spirv" ];
-          "stderr" = [ "codespan-reporting/std" ];
-          "termcolor" = [ "codespan-reporting/termcolor" ];
-          "wgsl-in" = [ "dep:unicode-ident" ];
-        };
-        resolvedDefaultFeatures = [
-          "default"
-          "spv-out"
-          "wgsl-in"
-        ];
-      };
-      "naga-types 30.0.2" = rec {
+      "naga-types" = rec {
         crateName = "naga-types";
         version = "30.0.2";
         edition = "2021";
@@ -23506,58 +23284,6 @@ rec {
           ];
         };
         resolvedDefaultFeatures = [ "std" ];
-      };
-      "naga-types 31.0.1" = rec {
-        crateName = "naga-types";
-        version = "31.0.1";
-        edition = "2021";
-        sha256 = "1hqcm2pwvq6n430xjfrchmzax99n66b1w6mdl244m7hav4lcha14";
-        libName = "naga_types";
-        dependencies = [
-          {
-            name = "bytemuck";
-            packageId = "bytemuck";
-            features = [
-              "extern_crate_alloc"
-              "min_const_generics"
-              "derive"
-            ];
-          }
-          {
-            name = "hashbrown";
-            packageId = "hashbrown 0.17.2";
-            usesDefaultFeatures = false;
-            features = [
-              "default-hasher"
-              "inline-more"
-            ];
-          }
-          {
-            name = "indexmap";
-            packageId = "indexmap 2.15.0";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "rustc-hash";
-            packageId = "rustc-hash 1.1.0";
-            usesDefaultFeatures = false;
-          }
-        ];
-        features = {
-          "arbitrary" = [
-            "dep:arbitrary"
-            "std"
-            "indexmap/arbitrary"
-          ];
-          "deserialize" = [
-            "dep:serde"
-            "indexmap/serde"
-          ];
-          "serialize" = [
-            "dep:serde"
-            "indexmap/serde"
-          ];
-        };
       };
       "nasm-rs" = rec {
         crateName = "nasm-rs";
@@ -58226,7 +57952,7 @@ rec {
           }
           {
             name = "naga";
-            packageId = "naga 30.0.2";
+            packageId = "naga";
             optional = true;
             features = [ "termcolor" ];
           }
@@ -58492,12 +58218,12 @@ rec {
           }
           {
             name = "bit-set";
-            packageId = "bit-set 0.10.0";
+            packageId = "bit-set";
             usesDefaultFeatures = false;
           }
           {
             name = "bit-vec";
-            packageId = "bit-vec 0.9.1";
+            packageId = "bit-vec";
             usesDefaultFeatures = false;
           }
           {
@@ -58536,11 +58262,11 @@ rec {
           }
           {
             name = "naga";
-            packageId = "naga 30.0.2";
+            packageId = "naga";
           }
           {
             name = "naga-types";
-            packageId = "naga-types 30.0.2";
+            packageId = "naga-types";
           }
           {
             name = "once_cell";
@@ -58818,7 +58544,7 @@ rec {
           }
           {
             name = "bit-set";
-            packageId = "bit-set 0.10.0";
+            packageId = "bit-set";
             optional = true;
             usesDefaultFeatures = false;
             target = { target, features }: (target."windows" or false);
@@ -58935,11 +58661,11 @@ rec {
           }
           {
             name = "naga";
-            packageId = "naga 30.0.2";
+            packageId = "naga";
           }
           {
             name = "naga-types";
-            packageId = "naga-types 30.0.2";
+            packageId = "naga-types";
           }
           {
             name = "ndk-sys";
@@ -59203,7 +58929,7 @@ rec {
         devDependencies = [
           {
             name = "naga";
-            packageId = "naga 30.0.2";
+            packageId = "naga";
             features = [
               "wgsl-in"
               "termcolor"
@@ -59339,7 +59065,7 @@ rec {
         dependencies = [
           {
             name = "naga";
-            packageId = "naga 30.0.2";
+            packageId = "naga";
           }
           {
             name = "wgpu-types";
@@ -59385,7 +59111,7 @@ rec {
           }
           {
             name = "naga-types";
-            packageId = "naga-types 30.0.2";
+            packageId = "naga-types";
           }
           {
             name = "raw-window-handle";
@@ -66412,7 +66138,7 @@ rec {
         dependencies = [
           {
             name = "bit-vec";
-            packageId = "bit-vec 0.9.1";
+            packageId = "bit-vec";
             optional = true;
             usesDefaultFeatures = false;
           }

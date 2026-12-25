@@ -12,8 +12,9 @@ let
   inherit (pkgs) lib;
 
   # The files cargo compiles from (.rs and .toml, as crane's filter keeps), plus
-  # what crates embed at compile time: moq-video's PTX. A README, CHANGELOG, or
-  # test edit rebuilds nothing. A release build that needs a dropped file fails.
+  # what crates embed at compile time: moq-video's PTX and SPIR-V. A README,
+  # CHANGELOG, or test edit rebuilds nothing. A release build that needs a
+  # dropped file fails.
   unreleased = lib.importTOML ./unreleased.toml;
   filterSources =
     src: path: type:
@@ -30,6 +31,7 @@ let
         ".rs"
         ".toml"
         ".ptx"
+        ".spv"
       ];
 
   buildRustCrate = pkgs.buildRustCrate.override {
