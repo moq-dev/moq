@@ -140,6 +140,7 @@ impl<S: Session> Driver<S> {
 		core.session.close(err.code().0, &core.reason(&err));
 		core.requests.close();
 		core.planes.clear();
+		core.usage.clear();
 		core.lanes.values().for_each(|lane| lane.end());
 		self.ended = Some(err.clone());
 		err
@@ -291,6 +292,7 @@ fn build<S: Session>(
 	let planes = (lanes.iter())
 		.map(|(service, lane)| (*service, Plane::new(lane.clone(), tag, node, config.priority)))
 		.collect();
+	let usage = Usage::new((lanes.values()).filter_map(|lane| lane.attach.stats.clone()).collect());
 	let requests = kio::Queue::bounded(config.limits.credentials.max(1));
 	let mut core = Core {
 		session: session.clone(),
@@ -315,7 +317,7 @@ fn build<S: Session>(
 		probe: Probe::new(),
 		headings: kio::Tasks::new(),
 		planes,
-		usage: Usage::default(),
+		usage,
 		budget: kio::coop::Budget::new(64),
 		clock,
 	};

@@ -4,7 +4,10 @@
 //! what its grant covers whole: the rest is held here, filed once a grant covers it, and
 //! taken back from the node once none does. One the service would not take is never filed.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::{
+	collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+	sync::Arc,
+};
 
 use super::{Error, Limits, error::Fault, rooted::Rooted};
 use crate::{
@@ -17,42 +20,66 @@ use crate::{
 	wire::Route,
 };
 
-/// What every Route Stream of a link makes this side hold, against its [`Limits`].
-#[derive(Default)]
+/// What every Route Stream of a link makes this side hold, never past its [`Limits`].
 pub(super) struct Usage {
 	/// Routes and claims, and claims broader than a prefix the peer asks for, once for each.
 	claims: usize,
 	/// Bytes of the claims' paths and identities.
 	bytes: usize,
+	/// Told of every change to `claims`: those of each service, since the limit spans them all.
+	stats: Vec<Arc<dyn route::Stats>>,
 }
 
 impl Usage {
-	fn take(&mut self, limits: &Limits, bytes: usize) -> Result<(), Fault> {
-		self.claims += 1;
-		self.bytes += bytes;
-		match self.claims <= limits.claims && self.bytes <= limits.claim_bytes {
-			true => Ok(()),
-			false => Err(Fault::Route(route::Close::Other, Error::TooMany("claims"))),
+	pub(super) fn new(stats: Vec<Arc<dyn route::Stats>>) -> Self {
+		Self {
+			claims: 0,
+			bytes: 0,
+			stats,
 		}
 	}
 
-	/// The peer is told `now` claims broader than one of its prefixes rather than `was`.
-	pub(super) fn present(&mut self, limits: &Limits, was: usize, now: usize) -> Result<(), Error> {
-		self.claims = self.claims - was + now;
-		match self.claims <= limits.claims {
-			true => Ok(()),
-			false => Err(Error::TooMany("claims")),
+	fn set(&mut self, claims: usize) {
+		if std::mem::replace(&mut self.claims, claims) != claims {
+			self.stats.iter().for_each(|stats| stats.claims(claims));
 		}
+	}
+
+	fn take(&mut self, limits: &Limits, bytes: usize) -> Result<(), Fault> {
+		let (claims, bytes) = (self.claims + 1, self.bytes + bytes);
+		if claims > limits.claims || bytes > limits.claim_bytes {
+			return Err(Fault::Route(route::Close::Other, Error::TooMany("claims")));
+		}
+		self.bytes = bytes;
+		self.set(claims);
+		Ok(())
+	}
+
+	/// The peer is told `now` claims broader than one of its prefixes rather than `was`, which
+	/// stands if this fails.
+	pub(super) fn present(&mut self, limits: &Limits, was: usize, now: usize) -> Result<(), Error> {
+		let claims = self.claims - was + now;
+		if claims > limits.claims {
+			return Err(Error::TooMany("claims"));
+		}
+		self.set(claims);
+		Ok(())
 	}
 
 	/// The peer is told none of the `was` it was charged for.
 	pub(super) fn release_presented(&mut self, was: usize) {
-		self.claims -= was;
+		self.set(self.claims - was);
 	}
 
 	fn release(&mut self, bytes: usize) {
-		self.claims -= 1;
 		self.bytes -= bytes;
+		self.set(self.claims - 1);
+	}
+
+	/// The link is over, and holds nothing.
+	pub(super) fn clear(&mut self) {
+		self.bytes = 0;
+		self.set(0);
 	}
 }
 

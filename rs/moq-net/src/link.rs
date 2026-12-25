@@ -24,12 +24,15 @@
 //! # }
 //! ```
 
-use std::sync::Arc;
+use std::sync::{
+	Arc,
+	atomic::{AtomicUsize, Ordering},
+};
 
-use kixel_net::link;
+use kixel_net::{link, route};
 
 use crate::{
-	Client, Consume, Driver, Session,
+	Client, Consume, Driver, Path, Session,
 	auth::Grant,
 	bandwidth,
 	clock::Instant,
@@ -154,7 +157,8 @@ impl Service {
 	/// handles let it do. It names this end's [implementation](Self::with_implementation). One
 	/// [from](Self::from) a [`Client`] costs what that says, and presents its token.
 	///
-	/// Narrow the grant to what the peer's credential earns, or clear it to decide later.
+	/// Narrow the grant to what the peer's credential earns, or clear it to decide later. Make one
+	/// for each link, as its [stats](Self::with_stats) follow what that link holds.
 	pub fn config(&self) -> Result<link::Config, Error> {
 		let (publish, subscribe) = self.client.handles();
 		if let (Some(publish), Some(subscribe)) = (publish, subscribe)
@@ -182,7 +186,7 @@ impl Service {
 			// The session asks as the origin's readers come to want something.
 			.with_watch([])
 			.with_hidden(true)
-			.with_stats(Arc::new(self.client.stats().clone()));
+			.with_stats(Arc::new(Counted::new(self.client.stats())));
 		if let Some(publish) = publish {
 			attach = publish.attach(attach).ok_or(Error::Exact)?;
 		}
@@ -236,5 +240,61 @@ impl Service {
 		let (mut session, driver) = self.client.start_link(now, transport, linking)?;
 		session.on(link.control());
 		Ok((session, driver))
+	}
+}
+
+/// Counts one link on the stats of its session, which reconnects may share.
+struct Counted {
+	stats: stats::Session,
+	/// What the link holds against [`session::Limits::announces`].
+	claims: Arc<AtomicUsize>,
+}
+
+impl Counted {
+	fn new(stats: &stats::Session) -> Self {
+		let claims = Arc::default();
+		stats.track_held(stats::Cap::Announces, &claims);
+		Self {
+			stats: stats.clone(),
+			claims,
+		}
+	}
+}
+
+impl route::Stats for Counted {
+	fn announce(&self, path: &Path) -> Option<Box<dyn Send + Sync>> {
+		route::Stats::announce(&self.stats, path)
+	}
+
+	fn claims(&self, held: usize) {
+		// Before the peak, so a tier change between the two carries it to the new row.
+		let was = self.claims.swap(held, Ordering::AcqRel);
+		if held > was {
+			self.stats.hold(stats::Cap::Announces, held as u64);
+		}
+	}
+
+	fn withdrawal_dead(&self, received: bool) {
+		route::Stats::withdrawal_dead(&self.stats, received);
+	}
+
+	fn route_closed(&self, reason: route::Close) {
+		route::Stats::route_closed(&self.stats, reason);
+	}
+
+	fn refuse_path(&self, count: u64) {
+		route::Stats::refuse_path(&self.stats, count);
+	}
+
+	fn refuse_looped(&self, count: u64) {
+		route::Stats::refuse_looped(&self.stats, count);
+	}
+
+	fn refuse_scoped(&self, count: u64) {
+		route::Stats::refuse_scoped(&self.stats, count);
+	}
+
+	fn route_changed(&self, rewritten: u64) {
+		route::Stats::route_changed(&self.stats, rewritten);
 	}
 }

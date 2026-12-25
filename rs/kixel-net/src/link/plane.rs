@@ -400,8 +400,8 @@ impl Running {
 		}
 		loop {
 			while let Poll::Ready(now) = self.rooted.poll_broader(waiter) {
-				let was = std::mem::replace(&mut self.presented, now);
-				usage.present(link.limits, was, now)?;
+				usage.present(link.limits, self.presented, now)?;
+				self.presented = now;
 			}
 			let yielded = match self.poll_send(link, writer, waiter)? {
 				Sent::Stopped(over) => return Ok(Some(Over::Stopped(over))),

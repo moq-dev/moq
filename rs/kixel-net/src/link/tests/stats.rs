@@ -19,6 +19,8 @@ struct Counted {
 	path: u64,
 	scope: u64,
 	closed: Vec<Close>,
+	/// The routes and claims held, at each change.
+	held: Vec<usize>,
 }
 
 #[derive(Clone, Default)]
@@ -40,6 +42,10 @@ impl Stats for Counts {
 		counted.told.push(path.to_string());
 		counted.live.push(path.to_string());
 		Some(Box::new(Guard(self.clone(), path.to_string())))
+	}
+
+	fn claims(&self, held: usize) {
+		self.0.lock().unwrap().held.push(held);
 	}
 
 	fn withdrawal_dead(&self, received: bool) {
@@ -390,6 +396,7 @@ fn claims_told_past_the_limit_count_no_close() {
 	send(&mut route, &request(&[], &["a/1", "a/2"]));
 	assert!(matches!(victim.poll(), Err(Error::TooMany(_))));
 	assert_eq!(counts.read().closed, []);
+	assert_eq!(counts.read().held, [0; 0], "nor count as held");
 }
 
 /// A claim counts as told from when the peer hears of it, by the router's name for where the peer
@@ -520,4 +527,55 @@ fn refused_claims_count_by_why() {
 	assert_eq!(refused(&deep(Path::MAX_PARTS)), (1, 2));
 	assert_eq!(refused(&deep(Path::MAX_PARTS - 1)), (1, 2));
 	assert_eq!(counts.read().closed, []);
+}
+
+/// Every change to what the link holds against its limit is told, across all its services, and
+/// nothing past the limit is.
+#[test]
+fn what_the_link_holds_is_told_at_each_change() {
+	let limits = |claims| {
+		move |config: Config| {
+			config.with_limits(Limits {
+				claims,
+				..Limits::default()
+			})
+		}
+	};
+	let end = |id| Route::End { id, lost: false };
+	let (mut victim, mut route, counts) = answered(None, limits(3));
+	for msg in [claim("a"), claim("b"), end(0), claim("c")] {
+		send(&mut route, &msg);
+	}
+	victim.poll().unwrap();
+	assert_eq!(counts.read().held, [1, 2, 1, 2]);
+
+	// One told above what the peer asks for counts beside them, until it ends.
+	own(&victim, "x", Change::Live(attrs()));
+	send(&mut route, &request(&[], &["x/1"]));
+	victim.poll().unwrap();
+	assert_eq!(counts.read().held[4..], [3]);
+	own(&victim, "x", Change::Ended);
+	victim.poll().unwrap();
+	assert_eq!(counts.read().held[5..], [2]);
+
+	// The one past the limit ends the link, which then holds nothing.
+	send(&mut route, &claim("d"));
+	send(&mut route, &claim("e"));
+	assert!(matches!(victim.poll(), Err(Error::TooMany(_))));
+	assert_eq!(counts.read().held[6..], [3, 0]);
+
+	// A route counts as a claim does, and goes with its claims.
+	let (mut victim, mut route, counts) = answered(Some(2), limits(3));
+	for msg in [offer(&[2]), claim("a"), floor(1), Route::OfferEnd { id: 0 }] {
+		send(&mut route, &msg);
+	}
+	victim.poll().unwrap();
+	assert_eq!(counts.read().held, [1, 2, 1, 0]);
+
+	// A service that ends takes its own along.
+	let (mut victim, mut route, counts) = answered(None, limits(3));
+	send(&mut route, &claim("a"));
+	route.finish().unwrap();
+	victim.poll().unwrap();
+	assert_eq!(counts.read().held, [1, 0]);
 }

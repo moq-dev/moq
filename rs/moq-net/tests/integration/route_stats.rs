@@ -440,3 +440,102 @@ async fn an_early_dead_counts_alike_over_a_link() {
 	assert_eq!(session.received, withdrawals(1), "{session:?}");
 	assert_eq!(early(true).await, session);
 }
+
+/// Who a relay holds announcements for.
+#[derive(Clone, Copy, Debug)]
+enum Holding {
+	/// A client that claims.
+	Client,
+	/// A peer that offers routes.
+	Peer,
+	/// A viewer asking beneath what the relay claims.
+	Viewer,
+}
+
+/// The most announcements each tier of a relay saw its session hold, as five are made, four end, the
+/// session changes tiers, and two more are made: past `limit`, the session closes instead.
+async fn peaks(link: bool, holding: Holding, limit: usize) -> Vec<u64> {
+	let registry = stats::Registry::new(stats::Config::new());
+	let tiers = ["silver", "gold"].map(|tier| stats::Tier::new(Path::from_static(tier)));
+	let label = Path::from_static("peer");
+	let session = (registry.tier(tiers[0].clone())).session(stats::SessionInfo::new(label.clone()));
+	let peaks = || {
+		let mut report = stats::Report::default();
+		registry.report(&mut report, moq_net::clock::Instant::now());
+		let peak = |tier: &stats::Tier| {
+			let entry = report.sessions.iter().find(|entry| entry.tier == *tier);
+			entry.map(|entry| entry.presence.announces_peak)
+		};
+		tiers.iter().filter_map(peak).collect::<Vec<_>>()
+	};
+
+	let peer = |origin: origin::Producer| origin.with_link(origin::Link::Peer);
+	let relay = peer(produce_origin(1));
+	let client = match holding {
+		Holding::Peer => peer(produce_origin(2)),
+		Holding::Client | Holding::Viewer => edge(2),
+	};
+	let mut options = MockConnectOptions::new("moq-lite-07".parse().unwrap());
+	options.link = link;
+	options.client_publish = Some(client.consume().with_hidden(true));
+	options.client_subscribe = Some(client.clone());
+	options.server_publish = Some(relay.consume().with_hidden(true));
+	options.server_subscribe = Some(relay.clone());
+	options.server_stats = session.clone();
+	// A viewer asks for all of them itself, not for everything.
+	options.client_discovers_all = !matches!(holding, Holding::Viewer);
+	let mut limits = moq_net::session::Limits::default();
+	limits.announces = limit;
+	options.server_limits = Some(limits);
+	let pair = connect_mock(options).await;
+	let _wanted = relay.consume().routes();
+
+	// What makes the relay hold one more, until it drops.
+	let hold = |at: usize| -> Box<dyn std::any::Any> {
+		match holding {
+			Holding::Client | Holding::Peer => Box::new(publish(&client, &format!("show/{at}"))),
+			Holding::Viewer => {
+				let below = Prefixes::from(format!("show/{at}").parse::<moq_net::Prefix>().unwrap());
+				Box::new(client.consume().scope("", &below).unwrap().routes())
+			}
+		}
+	};
+	let _above = matches!(holding, Holding::Viewer).then(|| publish(&relay, "show"));
+	let mut held: Vec<_> = (0..5).map(hold).collect();
+	settle().await;
+	if pair.server_transport.close_reason().is_some() {
+		return peaks();
+	}
+	held.truncate(1);
+	// What a viewer asks for lingers after its reader.
+	kio::clock::sleep(Duration::from_secs(3)).await;
+	session.retag(tiers[1].clone(), label);
+	// The old tier's last, as its row goes once read.
+	let carried = peaks();
+	held.extend((5..7).map(hold));
+	settle().await;
+	assert_eq!(pair.server_transport.close_reason(), None);
+	[carried, peaks()].concat()
+}
+
+/// The most announcements a session held reads the same over a link as over moq-lite-07, on each tier
+/// it was on, and never past the limit.
+#[kio::test]
+async fn announces_peak_counts_alike_over_a_link() {
+	for (holding, limit, expected) in [
+		(Holding::Client, 100, &[5, 1, 3][..]),
+		// Its route counts too.
+		(Holding::Peer, 100, &[6, 2, 4]),
+		(Holding::Viewer, 100, &[5, 1, 3]),
+		(Holding::Client, 4, &[4]),
+		(Holding::Peer, 4, &[4]),
+	] {
+		for link in [false, true] {
+			assert_eq!(
+				peaks(link, holding, limit).await,
+				expected,
+				"link={link} {holding:?} {limit}"
+			);
+		}
+	}
+}

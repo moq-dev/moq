@@ -34,6 +34,12 @@ pub trait Stats: Send + Sync {
 		None
 	}
 
+	/// Record that the link now holds `held` routes and claims across all its services, as
+	/// [`Limits::claims`](crate::link::Limits::claims) counts them: every change, and never past the limit.
+	fn claims(&self, held: usize) {
+		let _ = held;
+	}
+
 	/// Record a notice that a session between two relays closed, sent to the peer or `received`
 	/// from it.
 	fn withdrawal_dead(&self, received: bool) {
