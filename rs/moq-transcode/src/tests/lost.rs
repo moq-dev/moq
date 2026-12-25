@@ -39,7 +39,7 @@ impl Transcode {
 		let task = tokio::spawn(Transcoder::new(broadcast.consume(), output, config).unwrap().run());
 		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(consumer.track(hang::Catalog::DEFAULT_NAME).unwrap());
 		let name = format!("video/{side}p");
-		await_catalog(&mut catalogs, |c| c.video.renditions.contains_key(&name)).await;
+		await_timed(&mut catalogs, |c| c.video.renditions.contains_key(&name)).await;
 		Self {
 			source,
 			rung: consumer.track(&name).unwrap(),

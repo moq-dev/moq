@@ -678,6 +678,10 @@ multicast:
 ts-recovery:
     just rs test -p moq-mux --lib --run-ignored only -E 'test(/^container::ts::recovery_test::long_/)'
 
+# Mutate AAC and AC-3 input into moq-audio's decoders from a fresh seed; a failing test prints the seed it drew.
+audio-sweep:
+    just rs test --profile=sweep -p moq-audio --lib --run-ignored only -E 'test(hostile_sweep)'
+
 # Run moq-audio's ignored device tests: output devices against a private PulseAudio
 # null sink, and system and per-application capture against a private PipeWire.
 # moq-video's portal session capture runs against a private PipeWire too.
@@ -689,7 +693,7 @@ audio-devices:
     dir=$(mktemp -d)
     trap 'rm -rf "$dir"' EXIT
     run python3 test/lib/pulse.py --dir "$dir/run" -- \
-        just rs test -p moq-audio --features capture,playback,pulseaudio,filter --run-ignored only -E 'not test(/benchmark_/)'
+        just rs test -p moq-audio --features capture,playback,pulseaudio,filter --run-ignored only -E 'not test(/benchmark_|hostile_sweep/)'
     run python3 test/lib/pipewire.py --dir "$dir/pw" -- \
         just rs test -p moq-audio --features capture,pipewire --run-ignored only -E 'test(/^capture::pipewire::/)'
     run python3 test/lib/pipewire.py --dir "$dir/video" -- \

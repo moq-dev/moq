@@ -41,6 +41,7 @@ jobs:
         # `rs hls-conformance` probes every segment moq-hls serves with ffprobe, against its playlists and manifest.
         # `rs audio-devices` plays moq-audio's device tests into a private null sink, and
         # captures system and application audio, and a portal session's screencast, from a private PipeWire.
+        # `rs audio-sweep` decodes mutated AAC and AC-3 from a fresh seed; PRs run a fixed one, briefly.
         # `rs multicast` runs the mDNS tests, which loop multicast back on the runner.
         # `rs render-sw` renders through wgpu on Mesa's software Vulkan driver.
         # `test qmux` runs js/qmux against the in-tree Rust qmux, per draft.
@@ -53,7 +54,7 @@ jobs:
           - recipe: test seed-smoke
             shell: .#rs
           - batch: rs
-            recipe: rs doctest --workspace, rs quic-stress, rs multicast, rs render-sw, rs rung-disable, rs watch-shaped, rs cli-export, rs audio-devices, test drill impaired
+            recipe: rs doctest --workspace, rs quic-stress, rs multicast, rs render-sw, rs rung-disable, rs watch-shaped, rs cli-export, rs audio-devices, rs audio-sweep, test drill impaired
             shell: .#rs
           - batch: js
             recipe: test drain, test qmux, test json-properties, test resume-model, test hang-fuzz, test hls-player, js worklet-matrix

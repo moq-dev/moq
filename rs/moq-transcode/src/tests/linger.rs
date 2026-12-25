@@ -223,9 +223,11 @@ async fn default_and_budgeted_rungs_stop_at_the_open_group() {
 	}
 }
 
-async fn video(mut config: Config) -> (Source, pipeline::Pipeline) {
-	config.ladder = Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap();
-	config.encoder.backend = moq_video::encode::Backend::Software;
-	config.decoder.backend = moq_video::decode::Backend::Software;
+async fn video(config: Config) -> (Source, pipeline::Pipeline) {
+	let config = Config {
+		linger: config.linger,
+		sessions: config.sessions,
+		..software(&[120])
+	};
 	live_ladder(config).await
 }

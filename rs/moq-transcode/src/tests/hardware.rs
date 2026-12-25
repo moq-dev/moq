@@ -31,11 +31,7 @@ async fn live_multi_rung_hardware() {
 	// encode resolution), so the hardware ladder stays a bit larger than the
 	// software test's.
 	let config = Config {
-		ladder: Ladder::new([
-			Rung::new(180, moq_net::bandwidth::Rate::from_bps(200_000)),
-			Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000)),
-		])
-		.unwrap(),
+		ladder: Ladder::new([rung(180, 200_000), rung(120, 100_000)]).unwrap(),
 		..hardware_config()
 	};
 	live_groups(config, &["video/180p", "video/120p"]).await;
@@ -50,15 +46,9 @@ fn hardware_available() -> bool {
 		return false;
 	}
 
-	let video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-		in_band: true,
-		profile: 0x42,
-		constraints: 0,
-		level: 30,
-	});
 	let mut decode = moq_video::decode::Config::new();
 	decode.backend = moq_video::decode::Backend::Hardware;
-	moq_video::decode::Decoder::new(&video, &decode).is_ok()
+	moq_video::decode::Decoder::new(&picture(320, 240), &decode).is_ok()
 }
 
 /// The GPU pipeline end to end: hardware decode (NVDEC, scaling in the
@@ -80,24 +70,15 @@ async fn end_to_end_hardware() {
 
 	let source = source_broadcast(2, 5);
 	let config = Config {
-		ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
+		ladder: Ladder::new([rung(120, 100_000)]).unwrap(),
 		..hardware_config()
 	};
 
-	let output = moq_net::broadcast::Info::default().produce();
-	let consumer = output.consume();
-	let transcoder = tokio::spawn(run(source.broadcast.consume(), output, config));
+	let run = Running::serving(&source.broadcast, config).await;
 
 	// Fetch a specific group: runs a one-shot pipeline to completion, so all
 	// 5 source frames must come through the GPU path.
-	let track = loop {
-		match consumer.track("video/120p") {
-			Ok(track) => break track,
-			Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
-			Err(err) => panic!("rung track: {err}"),
-		}
-	};
-	let mut fetched = track.fetch_group(0, None).await.unwrap();
+	let mut fetched = run.rung("video/120p").fetch_group(0, None).await.unwrap();
 	let payload = fetched.read_frame().await.unwrap().unwrap();
 	let frame = hang::container::Frame::decode(payload.payload).unwrap();
 	assert!(
@@ -106,8 +87,6 @@ async fn end_to_end_hardware() {
 	);
 	while fetched.read_frame().await.unwrap().is_some() {}
 	assert_eq!(fetched.frame_count(), 5, "hardware transcode dropped frames");
-
-	transcoder.abort();
 }
 
 /// A progressive SPS leaves no hardware field hint for forced filtering.

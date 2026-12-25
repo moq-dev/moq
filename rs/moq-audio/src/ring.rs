@@ -1333,4 +1333,4 @@ impl Consumer {
 }
 
 #[cfg(test)]
-mod test;
+pub(crate) mod test;

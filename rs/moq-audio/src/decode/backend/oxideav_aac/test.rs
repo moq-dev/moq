@@ -1,5 +1,6 @@
 use super::super::conformance::fixture;
 use super::*;
+use crate::ring::test::Random;
 
 /// One vector per shape: mono, stereo, and 5.1 AAC-LC, then HE-AAC v1 and v2.
 const VECTORS: [&str; 5] = [
@@ -9,22 +10,6 @@ const VECTORS: [&str; 5] = [
 	"aac-he-v1",
 	"aac-he-v2",
 ];
-
-/// Xorshift, so every run mutates the same way.
-struct Random(u64);
-
-impl Random {
-	fn new() -> Self {
-		Self(0x9e37_79b9_7f4a_7c15)
-	}
-
-	fn below(&mut self, bound: usize) -> usize {
-		self.0 ^= self.0 << 13;
-		self.0 ^= self.0 >> 7;
-		self.0 ^= self.0 << 17;
-		(self.0 % bound as u64) as usize
-	}
-}
 
 fn open(catalog: &AudioConfig) -> Box<dyn Backend> {
 	OxideavAac::open(catalog).unwrap()
@@ -59,16 +44,14 @@ fn described(profile: u8, rate: u32, channels: u32, description: &[u8]) -> Audio
 /// Hostile access units (AAC has no checksum, so every one reaches the parser) never panic,
 /// never end the decoder, never change the output's shape, and never cost an intact packet its
 /// output.
-#[tokio::test(start_paused = true)]
-async fn survives_hostile_access_units() {
-	const ROUNDS: usize = 200;
-	let mut random = Random::new();
+async fn hostile_access_units(seed: u64, rounds: u64) {
+	let mut random = Random::new(seed);
 	for name in VECTORS {
 		let (config, packets) = fixture(name).await;
 		let mut decoder = open(&config);
 		let samples = output_len(&mut decoder, &packets[0]);
 		let mut accepted = 0;
-		for round in 0..ROUNDS {
+		for round in 0..rounds {
 			let good = &packets[random.below(packets.len())];
 			let mut hostile = good.to_vec();
 			match round % 5 {
@@ -99,6 +82,11 @@ async fn survives_hostile_access_units() {
 		}
 		assert!(accepted > 0, "{name}: every hostile packet was refused");
 	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn survives_hostile_access_units() {
+	hostile_access_units(1, 20).await;
 }
 
 /// Every truncation of a packet is refused or decodes to the same shape.
@@ -139,9 +127,8 @@ async fn refuses_an_oversized_or_flooded_access_unit() {
 
 /// Bad AudioSpecificConfigs are refused at open; one that opens has the shape it declares and
 /// survives any packet.
-#[tokio::test(start_paused = true)]
-async fn survives_hostile_configs() {
-	let mut random = Random::new();
+async fn hostile_configs(seed: u64, rounds: u64) {
+	let mut random = Random::new(seed);
 	let (_, packets) = fixture("aac-he-v1").await;
 	let valid: [&[u8]; 7] = [
 		&[0x12, 0x08],
@@ -153,7 +140,7 @@ async fn survives_hostile_configs() {
 		&[0x17, 0x80, 0x56, 0x22, 0x08],
 	];
 	let mut opened = 0;
-	for round in 0..3000 {
+	for round in 0..rounds {
 		let description: Vec<u8> = match round % 3 {
 			0 => (0..random.below(24)).map(|_| random.below(256) as u8).collect(),
 			_ => {
@@ -184,7 +171,22 @@ async fn survives_hostile_configs() {
 			}
 		}
 	}
-	assert!(opened > 100, "only {opened} mutated configs opened");
+	assert!(opened > rounds / 30, "only {opened} mutated configs opened");
+}
+
+#[tokio::test(start_paused = true)]
+async fn survives_hostile_configs() {
+	hostile_configs(1, 300).await;
+}
+
+/// Mutates far more than a pull request's run, differently each time: a failure names its seed.
+#[tokio::test(start_paused = true)]
+#[ignore = "deep randomized sweep; run by just rs audio-sweep"]
+async fn hostile_sweep() {
+	let seed = u64::from(rand::random::<u32>());
+	println!("seed {seed}");
+	hostile_access_units(seed, 5_000).await;
+	hostile_configs(seed, 50_000).await;
 }
 
 /// What this backend opens, by the shape it decodes to.

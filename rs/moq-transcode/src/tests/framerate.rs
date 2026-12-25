@@ -47,34 +47,20 @@ fn source_at(fps: u32, groups: u64, frames: u64) -> Source {
 /// A source advertising `fps`, holding `groups` finished groups of `frames` frames each, frame
 /// `index` at `time(index)` microseconds.
 fn source_timed(fps: f64, groups: u64, frames: u64, time: impl Fn(u64) -> u64) -> Source {
-	let mut broadcast = moq_net::broadcast::Info::default().produce();
-	let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-	let mut video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-		in_band: true,
-		profile: 0x42,
-		constraints: 0,
-		level: 30,
-	});
-	video.coded_width = Some(320);
-	video.coded_height = Some(240);
-	video.bitrate = Some(1_000_000);
+	let mut video = picture(320, 240);
 	video.framerate = Some(fps);
-	catalog.modify(None).unwrap().video.insert("video", video).unwrap();
-
-	let track = broadcast
-		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
-		.unwrap();
+	let info = hang::container::track_info(hang::catalog::PRIORITY.video);
+	let source = source_of(moq_net::broadcast::Info::default().produce(), info, video);
 	for group in 0..groups {
-		media_group(&track, Open::Append, frames_timed(group * frames, frames, &time))
-			.finish()
-			.unwrap();
+		media_group(
+			&source._track,
+			Open::Append,
+			frames_timed(group * frames, frames, &time),
+		)
+		.finish()
+		.unwrap();
 	}
-	Source {
-		broadcast,
-		catalog,
-		_track: track,
-		size: (320, 240),
-	}
+	source
 }
 
 /// The timestamps of a rung group's frames, in microseconds, and whether the first opens on an IDR.
@@ -93,36 +79,16 @@ async fn read(mut group: moq_net::group::Consumer) -> (Vec<u64>, bool) {
 
 /// A transcoder over a source at `fps` with a 120p rung capped at `max` and an uncapped 180p rung,
 /// once its catalog lists both.
-async fn transcode(
-	source: &Source,
-	max: moq_video::FrameRate,
-) -> (
-	moq_net::broadcast::Consumer,
-	moq_mux::catalog::hang::Catalog,
-	tokio::task::JoinHandle<Result<(), Error>>,
-) {
-	let mut capped = Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000));
+async fn transcode(source: &Source, max: moq_video::FrameRate) -> (Running, moq_mux::catalog::hang::Catalog) {
+	let mut capped = rung(120, 100_000);
 	capped.max_framerate = Some(max);
 	let config = Config {
-		ladder: Ladder::new([capped, Rung::new(180, moq_net::bandwidth::Rate::from_bps(200_000))]).unwrap(),
-		encoder: crate::Encoder {
-			backend: moq_video::encode::Backend::Software,
-			..Default::default()
-		},
-		decoder: crate::Decoder {
-			backend: moq_video::decode::Backend::Software,
-			..Default::default()
-		},
-		source: None,
-		..Default::default()
+		ladder: Ladder::new([capped, rung(180, 200_000)]).unwrap(),
+		..software(&[])
 	};
-	let output = moq_net::broadcast::Info::default().produce();
-	let consumer = output.consume();
-	let transcoder = Transcoder::new(source.broadcast.consume(), output, config).unwrap();
-	let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(consumer.track(hang::Catalog::DEFAULT_NAME).unwrap());
-	let task = tokio::spawn(transcoder.run());
-	let derived = await_catalog(&mut catalogs, |snapshot| snapshot.video.renditions.len() == 2).await;
-	(consumer, derived, task)
+	let mut run = Running::start(&source.broadcast, config);
+	let derived = run.until(|catalog| catalog.video.renditions.len() == 2).await;
+	(run, derived)
 }
 
 /// A rung capped at a lower rate keeps one picture per slot of `divisor` source frames, slotted
@@ -155,7 +121,7 @@ async fn a_capped_rung_keeps_one_picture_per_slot_across_groups() {
 
 		// Fetched: nothing serves live, so each group is a fresh pipeline's.
 		let cap = moq_video::FrameRate::new(max, 1).unwrap();
-		let (consumer, derived, task) = transcode(&source, cap).await;
+		let (run, derived) = transcode(&source, cap).await;
 		let framerate = |name: &str| derived.video.renditions[name].framerate;
 		let output = moq_video::FrameRate::new(fps, divisor).unwrap();
 		assert_eq!(framerate("video/120p"), Some(output.as_f64()), "{case}");
@@ -163,7 +129,7 @@ async fn a_capped_rung_keeps_one_picture_per_slot_across_groups() {
 		let mut fetched = Vec::new();
 		for group in 0..2 {
 			let key = at(fps, group * FRAMES);
-			let fetch = |name| consumer.track(name).unwrap().fetch_group(key, None);
+			let fetch = |name| run.rung(name).fetch_group(key, None);
 			let capped = read(fetch("video/120p").await.unwrap()).await;
 			assert_eq!(
 				capped,
@@ -178,12 +144,11 @@ async fn a_capped_rung_keeps_one_picture_per_slot_across_groups() {
 				"{case}: uncapped group {group}"
 			);
 		}
-		task.abort();
 
 		// Live: the shared decode's pictures, slotted the same way. It joins at the newest group,
 		// which must match its fetch, then carries the cadence into a group appended after.
-		let (consumer, _, task) = transcode(&source, cap).await;
-		let mut live = subscribe(&consumer, "video/120p").await.ordered();
+		let (run, _) = transcode(&source, cap).await;
+		let mut live = subscribe(&run.output, "video/120p").await.ordered();
 		let mut appended = false;
 		loop {
 			let group = live.next_group().await.unwrap().unwrap();
@@ -209,7 +174,6 @@ async fn a_capped_rung_keeps_one_picture_per_slot_across_groups() {
 				appended = true;
 			}
 		}
-		task.abort();
 	}
 }
 
@@ -222,7 +186,7 @@ async fn coarse_timestamps_keep_one_grid_across_fetches_and_live() {
 	let ntsc = moq_video::FrameRate::new(60_000, 1_001).unwrap();
 	let cap = moq_video::FrameRate::new(30_000, 1_001).unwrap();
 	let source = source_timed(ntsc.as_f64(), 2, FRAMES, ntsc_millis);
-	let (consumer, derived, task) = transcode(&source, cap).await;
+	let (run, derived) = transcode(&source, cap).await;
 	assert_eq!(derived.video.renditions["video/120p"].framerate, Some(cap.as_f64()));
 	let expected: [&[u64]; 3] = [&[0, 2, 4], &[5, 8], &[10, 12, 14]];
 	let times = |indices: &[u64]| -> Vec<u64> { indices.iter().map(|index| ntsc_millis(*index)).collect() };
@@ -230,10 +194,7 @@ async fn coarse_timestamps_keep_one_grid_across_fetches_and_live() {
 	// The first fetch pins frame 0 at 15.52 frames, so frame 16. Group 1's first frame alone sits
 	// at 20.4995 frames, which a grid of its own would round to 20 and keep three of five.
 	for group in 0..2 {
-		let fetch = consumer
-			.track("video/120p")
-			.unwrap()
-			.fetch_group(ntsc_millis(group * FRAMES), None);
+		let fetch = run.rung("video/120p").fetch_group(ntsc_millis(group * FRAMES), None);
 		let fetched = read(fetch.await.unwrap()).await;
 		assert_eq!(
 			fetched,
@@ -243,7 +204,7 @@ async fn coarse_timestamps_keep_one_grid_across_fetches_and_live() {
 	}
 
 	// Live joins at the newest group, then carries the grid into a group appended after.
-	let mut live = subscribe(&consumer, "video/120p").await.ordered();
+	let mut live = subscribe(&run.output, "video/120p").await.ordered();
 	media_group(
 		&source._track,
 		Open::Append,
@@ -265,7 +226,6 @@ async fn coarse_timestamps_keep_one_grid_across_fetches_and_live() {
 			break;
 		}
 	}
-	task.abort();
 }
 
 /// Each group's first picture is placed on the source frame grid by its distance from one pinned

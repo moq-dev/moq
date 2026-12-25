@@ -74,7 +74,9 @@ pub(super) async fn verify(mut config: Config, interlaced: bool, packets: [Bytes
 	let task = tokio::spawn(transcoder.run());
 	let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(consumer.track(hang::Catalog::DEFAULT_NAME).unwrap());
 	let name = format!("video/{side}p");
-	let snapshot = await_catalog(&mut catalogs, |c| c.video.renditions.contains_key(&name)).await;
+	let snapshot = await_timed(&mut catalogs, |c| c.video.renditions.contains_key(&name))
+		.await
+		.value;
 	let entry = &snapshot.video.renditions[&name];
 	assert!(!entry.interlaced);
 	assert_eq!(entry.framerate, Some(30.0));

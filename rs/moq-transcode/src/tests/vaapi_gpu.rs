@@ -110,7 +110,9 @@ async fn an_hevc_source_feeds_h264_fallback_rungs() {
 	let transcoder = Transcoder::new(broadcast.consume(), output, config).unwrap();
 	let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(consumer.track(hang::Catalog::DEFAULT_NAME).unwrap());
 	let task = tokio::spawn(transcoder.run());
-	let derived = await_catalog(&mut catalogs, |snapshot| !snapshot.video.renditions.is_empty()).await;
+	let derived = await_timed(&mut catalogs, |snapshot| !snapshot.video.renditions.is_empty())
+		.await
+		.value;
 	assert_eq!(derived.video.renditions.len(), if av1.is_ok() { 4 } else { 3 });
 
 	let mut expected = vec![
