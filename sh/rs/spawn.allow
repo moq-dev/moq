@@ -31,7 +31,7 @@ rs/moq-relay/src/listener.rs 1 one task per accepted HTTP connection, as `axum_s
 rs/moq-relay/src/listener/idle.rs 1 one task per HTTP/2 stream, as hyper's own executor does: hyper hands it the stream and gives no owner to poll it
 rs/moq-relay/src/relay.rs 1 one task per accepted connection: a child of the accept loop would serialize every session onto one thread
 rs/moq-relay/src/uring.rs 6 io_uring worker tasks on the worker's own executor (accept loop, connections, session driver, a link's tunnels, pacing) beside supervision on the shared runtime, and joining worker threads, which blocks
-rs/moq-relay/src/web.rs 1 one task per `tls://` connection on the HTTPS listener: a child of the acceptor would serialize every session onto one thread
+rs/moq-relay/src/web.rs 2 one task per `tls://` connection on the HTTPS listener: a child of the acceptor would serialize every session onto one thread; and one per `/fetch` response body: its owner is hyper, which stops polling it when the client stalls, and the task is what lets go then
 rs/moq-relay/src/websocket.rs 2 one task per upgraded WebSocket, and its QMux driver, which `moq_tokio::server::Request` gives the connection no way to poll
 rs/moq-rtsp/src/fake.rs 1 the `test-support` fake RTSP server's keepalive responder
 rs/moq-shaper/src/lib.rs 3 public `Shaper::bind` forwards datagrams on tokio sockets until its handle drops, with one `JoinSet` of reply and delivery tasks: a test and bench tool

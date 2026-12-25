@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- HTTP `/fetch` answers a failed read with the status of its cause (`401`, `403`, `429`, `502`, or `504`) instead of `500` for all but a miss, and logs each failure.
+- A client that stops reading an HTTP `/fetch` response no longer holds its upstream subscription and auth lease for more than 30s, or past the lease's end, when `listen.timeout` is off.
 - A draining relay waits for the responses in flight on its public HTTP listeners, up to `drain_timeout`, so its final stats include reads from `/fetch` and embedder routes while those responses finish. Those listeners close each HTTP/1 connection after its response, and send HTTP/2 connections a `GOAWAY`.
 - Debug builds of `moq-relay` no longer overflow the default 1 MiB Windows main stack when a publisher connects.
 - A cluster link the relay dialed, draining with no accepted session left, holds again for a session counted after the last one left, until it leaves too. A session counted in the same wakeup the link goes idle now holds it too, instead of the close starting under it.

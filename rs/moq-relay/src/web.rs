@@ -18,6 +18,7 @@ use axum_server::{accept::Accept, tls_rustls::RustlsConfig};
 use bytes::Bytes;
 use futures::{FutureExt, future::BoxFuture};
 use tower_service::Service;
+use tracing::Instrument as _;
 
 use crate::{auth, cluster};
 
@@ -1163,6 +1164,13 @@ async fn serve_announced(
 		.join("\n"))
 }
 
+/// How long a fetch waits on upstream in all, and on a client that takes nothing.
+const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The most of a frame handed to the body at once, so a client partway through a large frame
+/// still counts as reading.
+const FETCH_CHUNK: usize = 64 * 1024;
+
 /// Serve the given group for a given track
 #[expect(
 	clippy::too_many_arguments,
@@ -1203,25 +1211,26 @@ async fn serve_fetch(
 
 	tracing::info!(%broadcast, %track, "fetching track");
 
-	let deadline = kio::clock::now().saturating_add(tokio::time::Duration::from_secs(30));
+	let deadline = kio::clock::now().saturating_add(FETCH_TIMEOUT);
 
 	// The lease outlives this handler: the body streams after it returns, so the
 	// response holds the lease and ends it when the last frame is served.
 	let result = kio::clock::timeout_at(deadline, async {
 		// The origin is scoped to the broadcast. Drain its announcements before
 		// treating sync on that same cursor as proof the path is missing.
-		let mut following = origin.follow("", None).map_err(|_| StatusCode::NOT_FOUND)?;
+		let not_found = || moq_net::Error::Stream(moq_net::StreamError::NotFound);
+		let mut following = origin.follow("", None).map_err(|_| not_found())?;
 		let broadcast = kio::wait(|waiter| match following.poll_available(waiter) {
 			Poll::Ready(result) => Poll::Ready(result.ok().flatten()),
 			Poll::Pending => following.poll_synced(waiter).map(|()| None),
 		})
 		.await
-		.ok_or(StatusCode::NOT_FOUND)?;
+		.ok_or_else(not_found)?;
 		let start = match params.group {
 			FetchGroup::Num(start) => Some(start),
 			FetchGroup::Latest => None,
 		};
-		let result = match async { crate::fetch::fetch_group(&broadcast.track(&track)?, start).await }.await {
+		let group = match async { crate::fetch::fetch_group(&broadcast.track(&track)?, start).await }.await {
 			// A cold on-demand path resolves through a peer's claim, whose read this relay
 			// refuses once the job it starts announces its own route here. That route is in the
 			// table by then, so asking the path once finds the job. Follow only another identity,
@@ -1233,18 +1242,7 @@ async fn serve_fetch(
 				_ => Err(err),
 			},
 			result => result,
-		};
-		let group = match result {
-			Ok(group) => group,
-			// A miss upstream arrives as the stream reset that refused the FETCH. A group past
-			// the track's max age is gone, so it is a miss too.
-			Err(moq_net::Error::Stream(
-				moq_net::StreamError::NotFound | moq_net::StreamError::Skip | moq_net::StreamError::Old,
-			)) => {
-				return Err(StatusCode::NOT_FOUND);
-			}
-			Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
-		};
+		}?;
 
 		tracing::info!(%track, group = %group.start, "serving group");
 
@@ -1252,75 +1250,141 @@ async fn serve_fetch(
 	})
 	.await;
 
-	match result {
-		Ok(Ok(group)) => Ok(ServeGroup {
-			group,
-			deadline,
-			lease: Some(lease),
-		}),
-		Ok(Err(status)) => {
-			lease.close(status.to_string(), moq_auth::Bytes::default());
-			Err(status.into())
+	let (err, reason) = match result {
+		Ok(Ok(group)) => {
+			let span = tracing::info_span!("fetch", %broadcast, %track);
+			return Ok(ServeGroup::spawn(group, deadline, lease, span));
 		}
-		Err(_) => {
-			lease.close("timeout", moq_auth::Bytes::default());
-			Err(StatusCode::GATEWAY_TIMEOUT.into())
+		Ok(Err(err)) => {
+			let reason = fetch_status(&err).to_string();
+			(err, reason)
 		}
+		Err(_) => (moq_net::Error::Timeout, "timeout".to_string()),
+	};
+	let status = fetch_status(&err);
+	if status == StatusCode::NOT_FOUND {
+		tracing::debug!(%err, %broadcast, %track, status = %status.as_u16(), "fetch failed");
+	} else {
+		tracing::warn!(%err, %broadcast, %track, status = %status.as_u16(), "fetch failed");
+	}
+	lease.close(reason, moq_auth::Bytes::default());
+	Err(status.into())
+}
+
+/// The status a failed fetch answers with.
+fn fetch_status(err: &moq_net::Error) -> StatusCode {
+	use moq_net::{Error, SessionError, StreamError};
+	match err {
+		// A miss upstream arrives as the stream reset that refused the FETCH. A group past
+		// the track's max age is gone, so it is a miss too.
+		Error::Stream(StreamError::NotFound | StreamError::Skip | StreamError::Old) => StatusCode::NOT_FOUND,
+		Error::Stream(StreamError::Unauthorized) | Error::Session(SessionError::Unauthorized) => StatusCode::FORBIDDEN,
+		Error::Expired | Error::Session(SessionError::Expired | SessionError::MalformedAuthToken) => {
+			StatusCode::UNAUTHORIZED
+		}
+		Error::TooManyRequests | Error::Session(SessionError::TooManyRequests) => StatusCode::TOO_MANY_REQUESTS,
+		Error::Timeout
+		| Error::Session(SessionError::Timeout)
+		| Error::Stream(StreamError::ControlTimeout | StreamError::DeliveryTimeout) => StatusCode::GATEWAY_TIMEOUT,
+		Error::Stream(StreamError::Evicted) => StatusCode::BAD_GATEWAY,
+		// The source failed to deliver, rather than judging the request: its connection
+		// dropped, its session ended, or it lost its route.
+		err if err.retry() != moq_net::Retry::Never => StatusCode::BAD_GATEWAY,
+		_ => StatusCode::INTERNAL_SERVER_ERROR,
 	}
 }
 
-/// A group streamed as the response body, holding the fetch's lease until the
-/// last frame is served so a refusal or expiry mid-transfer cuts it off and the
-/// `end` event carries the outcome.
+/// A group streamed as the response body.
+///
+/// Its own task holds the group and the fetch's lease, since hyper polls the body only as
+/// fast as the client reads: a stalled client must not keep either for longer than
+/// [`FETCH_TIMEOUT`] or past the lease's end.
 struct ServeGroup {
-	group: crate::fetch::Fetched,
-	deadline: kio::clock::Instant,
-	/// Taken when the body ends, so the reason is reported once.
-	lease: Option<auth::Lease>,
+	/// Holds at most one chunk the client has not taken.
+	frames: tokio::sync::mpsc::Receiver<Bytes>,
+	/// How the body ends once `frames` runs out, so a cut never reads as a whole group.
+	outcome: tokio::task::JoinHandle<moq_net::Result<()>>,
 }
 
 impl ServeGroup {
-	async fn next(&mut self) -> moq_net::Result<Option<Bytes>> {
-		let Some(lease) = self.lease.as_mut() else {
-			return Ok(None);
+	fn spawn(
+		group: crate::fetch::Fetched,
+		deadline: kio::clock::Instant,
+		lease: auth::Lease,
+		span: tracing::Span,
+	) -> Self {
+		let (tx, frames) = tokio::sync::mpsc::channel(1);
+		let outcome = tokio::spawn(crate::task::boxed(
+			Self::run(group, deadline, lease, tx).instrument(span),
+		));
+		Self { frames, outcome }
+	}
+
+	/// Read `group` into `frames` until it ends, the client leaves or stalls, upstream misses
+	/// the deadline, or the lease ends. The group is let go before the lease is closed with the outcome.
+	async fn run(
+		mut group: crate::fetch::Fetched,
+		deadline: kio::clock::Instant,
+		mut lease: auth::Lease,
+		frames: tokio::sync::mpsc::Sender<Bytes>,
+	) -> moq_net::Result<()> {
+		let copy = async {
+			let mut payload = Bytes::new();
+			loop {
+				// Room first, so a stalled client holds back the read rather than a second frame.
+				let room = match kio::clock::timeout(FETCH_TIMEOUT, frames.reserve()).await {
+					Ok(Ok(room)) => room,
+					Ok(Err(_)) => break,
+					Err(_) => return Err(moq_net::Error::Timeout),
+				};
+				if payload.is_empty() {
+					// A frame already held is ready, so only waiting on upstream times out.
+					payload = match kio::clock::timeout_at(deadline, group.read_frame()).await {
+						Ok(Ok(Some(frame))) => frame.payload,
+						Ok(Ok(None)) => break,
+						Ok(Err(err)) => return Err(err),
+						Err(_) => return Err(moq_net::Error::Timeout),
+					};
+				}
+				room.send(payload.split_to(payload.len().min(FETCH_CHUNK)));
+			}
+			Ok(())
 		};
-		tokio::select! {
-			res = kio::clock::timeout_at(self.deadline, self.group.read_frame()) => match res {
-				Ok(res) => Ok(res?.map(|frame| frame.payload)),
-				Err(_) => Err(moq_net::Error::Timeout),
-			},
+		let result = tokio::select! {
+			biased;
+			// The client left: dropping the lease reports so.
+			() = frames.closed() => return Ok(()),
 			why = lease.ended() => {
 				tracing::info!(%why, "lease ended, closing fetch");
 				Err(crate::auth::error(&why))
 			}
-		}
-	}
-
-	/// End the lease with the body's outcome.
-	fn end(&mut self, reason: &str) {
-		if let Some(lease) = self.lease.take() {
-			lease.close(reason, moq_auth::Bytes::default());
-		}
+			res = copy => {
+				if let Err(err) = &res {
+					tracing::warn!(%err, "fetch cut short");
+				}
+				res
+			}
+		};
+		drop(group);
+		let reason = match &result {
+			Ok(()) => "done".to_string(),
+			Err(err) => err.to_string(),
+		};
+		lease.close(reason, moq_auth::Bytes::default());
+		result
 	}
 }
 
 impl IntoResponse for ServeGroup {
 	fn into_response(self) -> Response {
-		// One stream owns the body for its whole life, so the waiters `next`
-		// registers with the group and the lease survive between polls.
 		let frames = futures::stream::unfold(Some(self), async |serve| {
 			let mut serve = serve?;
-			match serve.next().await {
-				Ok(Some(data)) => Some((Ok(data), Some(serve))),
-				Ok(None) => {
-					serve.end("done");
-					None
-				}
-				Err(err) => {
-					serve.end(&err.to_string());
-					Some((Err(err), None))
-				}
+			if let Some(data) = serve.frames.recv().await {
+				return Some((Ok(data), Some(serve)));
 			}
+			// A task that never finished, such as at runtime shutdown, left the group incomplete.
+			let outcome = serve.outcome.await.unwrap_or(Err(moq_net::Error::Dropped));
+			outcome.err().map(|err| (Err(err), None))
 		});
 		(
 			[(http::header::CONTENT_TYPE, "application/octet-stream")],
@@ -1531,6 +1595,213 @@ mod tests {
 				(0, 0)
 			);
 		}
+	}
+
+	/// Each failure's status says whose fault it was: the credential's, the reader's, or upstream's.
+	#[test]
+	fn fetch_errors_map_to_their_status() {
+		use moq_net::{Error, SessionError, StreamError};
+		for (status, errors) in [
+			(
+				StatusCode::NOT_FOUND,
+				vec![
+					StreamError::NotFound.into(),
+					StreamError::Skip.into(),
+					StreamError::Old.into(),
+				],
+			),
+			(
+				StatusCode::FORBIDDEN,
+				vec![StreamError::Unauthorized.into(), SessionError::Unauthorized.into()],
+			),
+			(
+				StatusCode::UNAUTHORIZED,
+				vec![
+					Error::Expired,
+					SessionError::Expired.into(),
+					SessionError::MalformedAuthToken.into(),
+				],
+			),
+			(
+				StatusCode::TOO_MANY_REQUESTS,
+				vec![Error::TooManyRequests, SessionError::TooManyRequests.into()],
+			),
+			(
+				StatusCode::GATEWAY_TIMEOUT,
+				vec![
+					Error::Timeout,
+					SessionError::Timeout.into(),
+					StreamError::ControlTimeout.into(),
+					StreamError::DeliveryTimeout.into(),
+				],
+			),
+			(
+				StatusCode::BAD_GATEWAY,
+				vec![
+					Error::Transport("reset".into()),
+					Error::IdleTimeout,
+					Error::Dropped,
+					Error::GoingAway,
+					SessionError::Cancel.into(),
+					StreamError::Unroutable.into(),
+					StreamError::Evicted.into(),
+					StreamError::Cancel.into(),
+					StreamError::Session(SessionError::Internal).into(),
+				],
+			),
+			(
+				StatusCode::INTERNAL_SERVER_ERROR,
+				vec![
+					Error::MalformedTrack,
+					StreamError::MalformedTrack.into(),
+					Error::WrongSize,
+					Error::Remote(7),
+				],
+			),
+		] {
+			for err in errors {
+				assert_eq!(fetch_status(&err), status, "{err:?}");
+			}
+		}
+	}
+
+	/// A read upstream refuses answers with that refusal's status, and one it never answers is a
+	/// 504 at the deadline.
+	#[tokio::test(start_paused = true)]
+	async fn http_fetch_reports_upstream_failures() {
+		use moq_net::StreamError;
+		let cluster = spawn_cluster();
+		let room = cluster.origin.route("room", Default::default()).unwrap();
+		let mut requests = room.broadcast().requests();
+		let web = Builder::new(readers(), cluster, certificates(), Config::default()).build();
+		for (track, refusal, expected) in [
+			("missing", StreamError::NotFound, StatusCode::NOT_FOUND),
+			("denied", StreamError::Unauthorized, StatusCode::FORBIDDEN),
+			("evicted", StreamError::Evicted, StatusCode::BAD_GATEWAY),
+			("late", StreamError::DeliveryTimeout, StatusCode::GATEWAY_TIMEOUT),
+			(
+				"malformed",
+				StreamError::MalformedTrack,
+				StatusCode::INTERNAL_SERVER_ERROR,
+			),
+		] {
+			let uri = format!("/fetch/room/{track}");
+			let (response, ()) = tokio::join!(read(&web, &uri), async {
+				requests.requested_track().await.unwrap().reject(refusal.into());
+			});
+			assert_eq!(response.status(), expected, "{track}");
+		}
+
+		let start = kio::clock::now();
+		let response = read(&web, "/fetch/room/silent").await;
+		assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+		assert_eq!(start.elapsed(), FETCH_TIMEOUT);
+	}
+
+	/// A client that stops reading holds neither the upstream subscription nor the lease past
+	/// [`FETCH_TIMEOUT`] or the lease's end, with no listener timeout to close it. What it reads later
+	/// ends in an error, never as a whole group.
+	#[tokio::test(start_paused = true)]
+	async fn a_stalled_http_fetch_lets_go() {
+		use moq_auth::lease::Reason;
+
+		/// What ends the fetch while its body goes unpolled.
+		#[derive(Debug, PartialEq)]
+		enum End {
+			Deadline,
+			Revoked,
+			ClientLeft,
+		}
+
+		for end in [End::Deadline, End::Revoked, End::ClientLeft] {
+			let (auth, mut admissions) = auth::Auth::embedded("test");
+			let cluster = spawn_cluster();
+			let (_room, video) = publish(&cluster, b"old");
+			// The newest group is still arriving, so the fetch keeps its subscription.
+			let at = moq_net::Timestamp::from_millis(1).unwrap();
+			let mut group = video.append_group(Frame::new(at, b"first".as_ref())).unwrap();
+			for frame in [&b"second"[..], b"third"] {
+				group.write_frame(Frame::new(at, frame)).unwrap();
+			}
+			let web = Builder::new(auth, cluster, certificates(), Config::default())
+				.with_listen(&listen(None))
+				.unwrap()
+				.build();
+			assert_eq!(web.state.timeout, None);
+
+			let grant = moq_auth::Grant::new(moq_auth::Prefixes::new(), moq_auth::Prefix::all());
+			let (lease, consumer) = moq_auth::lease::Producer::new(grant);
+			let start = kio::clock::now();
+			let (response, ()) = tokio::join!(read(&web, "/fetch/room/video"), async {
+				admissions.next().await.unwrap().grant(consumer);
+			});
+			assert_eq!(response.status(), StatusCode::OK);
+			assert!(video.demand().wanted(), "{end:?}: the body holds the feed");
+
+			let response = match end {
+				End::Deadline => {
+					assert_eq!(lease.closed().await.0, Reason::Session("timeout".into()));
+					assert_eq!(start.elapsed(), FETCH_TIMEOUT);
+					Some(response)
+				}
+				End::Revoked => {
+					lease.revoke(Reason::Refused);
+					Some(response)
+				}
+				End::ClientLeft => {
+					drop(response);
+					assert_eq!(lease.closed().await.0, Reason::Dropped);
+					None
+				}
+			};
+			let mut demand = video.demand();
+			while demand.wanted() {
+				demand.wanted_changed().await.unwrap();
+			}
+			if end != End::Deadline {
+				assert_eq!(kio::clock::now(), start, "{end:?}: let go at once");
+			}
+			if let Some(response) = response {
+				let read = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+				assert!(read.is_err(), "{end:?}: a cut group read as whole");
+			}
+		}
+	}
+
+	/// A client slower than the fetch deadline still gets a cached group whole while it keeps
+	/// reading, even partway through one large frame.
+	#[tokio::test(start_paused = true)]
+	async fn a_slow_http_fetch_outlives_the_deadline() {
+		const PAYLOAD: &[u8] = &[7; 5 * FETCH_CHUNK + 1];
+		let cluster = spawn_cluster();
+		let _published = publish(&cluster, PAYLOAD);
+		let web = Builder::new(readers(), cluster, certificates(), Config::default()).build();
+		let start = kio::clock::now();
+		let mut chunks = read(&web, "/fetch/room/video").await.into_body().into_data_stream();
+		let mut received = Vec::new();
+		while let Some(chunk) = futures::StreamExt::next(&mut chunks).await {
+			received.extend_from_slice(&chunk.unwrap());
+			kio::clock::sleep(FETCH_TIMEOUT / 2).await;
+		}
+		assert!(received == PAYLOAD, "read {} bytes", received.len());
+		assert!(start.elapsed() > FETCH_TIMEOUT * 2);
+	}
+
+	/// A group read whole closes the lease as done before the body ends.
+	#[tokio::test(start_paused = true)]
+	async fn a_whole_http_fetch_ends_its_lease() {
+		let (auth, mut admissions) = auth::Auth::embedded("test");
+		let cluster = spawn_cluster();
+		let _published = publish(&cluster, b"hello");
+		let web = Builder::new(auth, cluster, certificates(), Config::default()).build();
+		let grant = moq_auth::Grant::new(moq_auth::Prefixes::new(), moq_auth::Prefix::all());
+		let (lease, consumer) = moq_auth::lease::Producer::new(grant);
+		let (response, ()) = tokio::join!(read(&web, "/fetch/room/video"), async {
+			admissions.next().await.unwrap().grant(consumer);
+		});
+		assert_eq!(body(response).await, "hello");
+		let (reason, _) = lease.closed().now_or_never().expect("the lease ended with the body");
+		assert_eq!(reason, moq_auth::lease::Reason::Session("done".into()));
 	}
 
 	fn fetch_state() -> Arc<WebState> {

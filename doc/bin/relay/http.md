@@ -12,7 +12,7 @@ description: Public and internal HTTP endpoints exposed by moq-relay
 | Endpoint | Returns |
 | --- | --- |
 | `GET /announced/<prefix>` | Snapshot of currently announced broadcasts under `<prefix>`, one path per line. |
-| `GET /fetch/<broadcast>/<track>?group=N` | Raw payload bytes of group `N` (or the latest group if omitted). Returns `404` if missing or `504` after 30s if waiting past the live edge. |
+| `GET /fetch/<broadcast>/<track>?group=N` | Raw payload bytes of group `N` (or the latest group if omitted). Returns `404` if missing, `504` after 30s if waiting past the live edge, or `502` if the upstream source fails. |
 | `GET /certificate.sha256` | SHA-256 fingerprint of the TLS certificate (for local self-signed dev certs). |
 | `GET /health` | `200 ok` while the process runs, even while draining. Unauthenticated, for liveness probes. |
 | `GET /ready` | `200 ok` while serving, `503` once a [shutdown drain](/bin/relay/config#shutdown) starts. Unauthenticated, for load balancers. |
