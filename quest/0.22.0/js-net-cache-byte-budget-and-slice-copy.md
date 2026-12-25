@@ -27,3 +27,7 @@ Verification:
 - Run `quest gate just js check` and `quest gate just js test`.
 
 Public API: none (`Limits` and internal session accounting remain `@internal`). Wire: none.
+
+## Related
+
+- [Fix js/net stream/close leaks and bound @moq/hang #unjoined gaps](/quest/0.22.0/js-net-teardown-and-hang-unjoined-bound.md) - also edits `js/net/src/stream.ts`

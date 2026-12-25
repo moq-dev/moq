@@ -22,3 +22,7 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#10200](https://github.com/moq-dev/moq/issues/10200)
+
+## Related
+
+- [Adopt kodecs-rtsp to replace retina in moq-rtsp](/quest/0.24/kodecs-rtsp.md) - supersedes this `retina` bump if RFC 7587 Opus ingest lands in `kodecs-rtsp` first

@@ -4,7 +4,7 @@
 
 Set `default = []` on `rs/moq-video/Cargo.toml` and `rs/moq-transcode/Cargo.toml` so hardware codec stacks (`mediacodec`, `nvidia`, `v4l2`, `vaapi`) are explicit opt-in features everywhere, matching the workspace `Cargo.toml` and every downstream consumer (`moq-dev/moq.pro`, `moq-dev/obs`, `kixel-ai/kixel.ai`) without forcing every Cargo user to remember `default-features = false`.
 
-Non-goals: gating `usage-rs` behind a `cli` feature (the maintainer decided on 2026-12-25 to keep `usage-rs` unconditional and standardize Rust consumers on `usage-rs`), or changing feature gates on `moq-mux`, `moq-tokio`, or `moq-relay` (tracked separately in open issues for `/quest-import`).
+Non-goals: gating `usage-rs` behind a `cli` feature (the maintainer decided on 2026-12-25 to keep `usage-rs` unconditional and standardize Rust consumers on `usage-rs`), or changing feature gates on `moq-mux`, `moq-tokio`, or `moq-relay` (tracked separately in sibling `0.23` quests linked below).
 
 ## Plan
 
@@ -28,7 +28,6 @@ Public API: breaking (`default` feature sets emptied on `moq-video` and `moq-tra
 ## Related
 
 - [Narrow public crate roots in moq-relay, moq-tokio, moq-net, and moq-auth](/quest/0.23/narrow-rust-crate-roots.md) - sibling `0.23` Rust crate-surface cleanup
-- [moq-dev/moq#14035](https://github.com/moq-dev/moq/issues/14035) - `moq-mux` container feature gates
-- [moq-dev/moq#14036](https://github.com/moq-dev/moq/issues/14036) - `moq-tokio` `mdns-sd` feature gate
-- [moq-dev/moq#14050](https://github.com/moq-dev/moq/issues/14050) - `moq-tokio` `mdns-sd`/`reqwest`/`tokio` trim
-- [moq-dev/moq#14058](https://github.com/moq-dev/moq/issues/14058) - `moq-relay` embedded feature gates
+- [Feature-gate moq-mux container families](/quest/0.23/mux-container-features.md) - `moq-mux` container feature gates
+- [Feature-gate mdns-sd and reqwest in moq-tokio](/quest/0.23/tokio-mdns-and-http-cert-features.md) - `moq-tokio` `mdns` and `http-cert` feature gates
+- [Feature-gate embedded-unused HTTP, metrics, io_uring, and TOML stacks in moq-relay](/quest/0.23/relay-embedded-features.md) - `moq-relay` embedded feature gates

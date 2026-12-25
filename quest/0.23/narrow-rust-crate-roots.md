@@ -45,4 +45,4 @@ Public API: breaking across `moq-relay`, `moq-tokio`, `moq-net`, and `moq-auth` 
 - [Audit public API](/quest/0.23/audit-api.md) - recurring breaking-phase public API audit
 - [Clean up relay CLI flags](/quest/0.23/cli-relay-flag-cleanup.md) - companion `0.23` relay config cleanup
 - [Empty default features on moq-video and moq-transcode](/quest/0.23/empty-media-default-features.md) - sibling `0.23` Rust packaging cleanup
-- [moq-dev/moq#14058](https://github.com/moq-dev/moq/issues/14058) - `moq-relay` embedded feature gates
+- [Feature-gate embedded-unused HTTP, metrics, io_uring, and TOML stacks in moq-relay](/quest/0.23/relay-embedded-features.md) - `moq-relay` embedded feature gates

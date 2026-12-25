@@ -30,3 +30,7 @@ Verification:
 - Run `quest gate just js check` and `quest gate just js test`.
 
 Public API: none. Wire: none.
+
+## Related
+
+- [Shed per-session live edges in js/net and detach small slices in Reader](/quest/0.22.0/js-net-cache-byte-budget-and-slice-copy.md) - also edits `js/net/src/stream.ts`

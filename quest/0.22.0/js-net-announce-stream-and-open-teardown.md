@@ -29,3 +29,7 @@ Verification:
 - Run `quest gate just js check` and `quest gate just js test`.
 
 Public API: none. Wire: none.
+
+## Related
+
+- [Yield in lite-07 SUBSCRIBE_UPDATE decode loop and coalesce range recomputation](/quest/0.22.0/js-net-subscribe-update-yield.md) - also edits `js/net/src/lite/publisher.ts` (alongside [moq-dev/moq#13741](https://github.com/moq-dev/moq/pull/13741))
