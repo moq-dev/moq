@@ -59,6 +59,7 @@ harness:
     python3 interop/report.test.py
     python3 interop/tone.test.py
     python3 mesh-replay/replay.test.py
+    python3 quic-interop/matrix.test.py
     python3 video-quality/analyze.test.py
     cd .. && bun test {{ replace(harness_compat_tests, "\n", " ") }}
     uv run --no-project python ../sh/js/install.py frozen

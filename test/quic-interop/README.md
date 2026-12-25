@@ -32,6 +32,11 @@ The runner marks a client that fails against every server as unsupported;
 the harness turns that off, since it would hide a kuic regression that
 breaks against every peer.
 
+The runner's rebind cases want an answer to the first `PATH_CHALLENGE` on each
+new path even when the simulator dropped it. The harness patches that check:
+the first challenge to reach the client on each path must be answered, and a
+path where none did fails.
+
 The runner names its containers and networks, so a host runs one matrix at a
 time; a second run waits for the first. Rootless Podman needs three changes
 to the runner's Compose file, which the harness applies when `docker` is
