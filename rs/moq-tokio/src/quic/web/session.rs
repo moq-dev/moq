@@ -385,6 +385,9 @@ impl Session {
 	/// share one more `max(3 RTT, 100 ms)` deadline, so a peer withholding flow-control credit or
 	/// acknowledgements cannot hold the connection open; it then sees a plain connection close.
 	///
+	/// Only this sends the capsule: dropping the last [`Session`] handle without calling it ends
+	/// the connection with no capsule, so the peer learns no code or reason.
+	///
 	/// The capsule write and connection close happen asynchronously in a spawned task
 	/// that keeps the session alive until then, so the caller may drop it right away.
 	/// `await` [`Session::closed()`] to learn when the connection is gone. Session

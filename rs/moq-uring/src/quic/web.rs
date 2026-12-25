@@ -64,6 +64,10 @@ const H3_GENERAL_PROTOCOL_ERROR: u64 = 0x0101;
 /// `H3_NO_ERROR`, for closing a connection that did what it came to do: a
 /// rejection the peer has been told about.
 const H3_NO_ERROR: u64 = 0x0100;
+/// `H3_REQUEST_CANCELLED`: the peer abandoned its request, here the CONNECT stream.
+const H3_REQUEST_CANCELLED: u64 = 0x010c;
+/// `H3_MESSAGE_ERROR`: a malformed HTTP/3 message, here a truncated or undecodable capsule.
+const H3_MESSAGE_ERROR: u64 = 0x010e;
 
 /// An incoming WebTransport handshake: the CONNECT request, ready to answer.
 ///
@@ -1182,12 +1186,12 @@ fn take_connect(buf: &mut BytesMut) -> Result<Option<ConnectRequest>, Error> {
 /// A peer that ends a stream with WT_SESSION_GONE has closed the session, so
 /// from the first one it has a grace to say why.
 async fn read_capsules(web: Rc<Web>, conn: Connection, mut recv: driver_recv::Stream, frames: BytesMut) {
-	let capsule = {
+	let read = {
 		let mut close = std::pin::pin!(read_close(&mut recv, frames));
 		let mut grace = None;
 		kio::wait(|waiter| {
-			if let Poll::Ready(capsule) = waiter.poll_future(close.as_mut()) {
-				return Poll::Ready(capsule);
+			if let Poll::Ready(read) = waiter.poll_future(close.as_mut()) {
+				return Poll::Ready(read);
 			}
 			// Asked every time: a local close since then owns the teardown.
 			ready!(web.poll_gone(waiter));
@@ -1197,48 +1201,57 @@ async fn read_capsules(web: Rc<Web>, conn: Connection, mut recv: driver_recv::St
 			});
 			ready!(grace.poll(waiter));
 			tracing::debug!("the peer closed the session without a reason");
-			Poll::Ready(None)
+			Poll::Ready(Ok(None))
 		})
 		.await
 	};
 
-	match capsule {
-		Some((code, reason)) => {
+	// Without a capsule, the session's error is the code the connection closes with here, unless
+	// it already ended, whose own reason stands.
+	match read {
+		Ok(Some((code, reason))) => {
 			web.set_closed(Error::Closed(code, reason.clone()));
 			conn.close_code(proto::error_to_http3(code), &reason);
 		}
-		// The CONNECT stream ending closes the session with no error, unless the connection
-		// already ended, whose own reason stands.
-		None => conn.close_code(proto::error_to_http3(0), ""),
+		// A FIN without a capsule is a clean close with code 0.
+		Ok(None) => conn.close_code(proto::error_to_http3(0), ""),
+		Err(err) => match recv.reset_code().map(VarInt::into_inner) {
+			// A cancelled request is a clean close, which deployed peers expect as code 0.
+			Some(H3_REQUEST_CANCELLED) => conn.close_code(proto::error_to_http3(0), ""),
+			Some(code) => {
+				tracing::debug!(code, "CONNECT stream reset");
+				conn.close_code(code, "");
+			}
+			None => {
+				tracing::debug!(%err, "failed to read a capsule on the CONNECT stream");
+				conn.close_code(H3_MESSAGE_ERROR, "malformed capsule");
+			}
+		},
 	}
 }
 
 /// The code and reason of the peer's close capsule, or `None` once the CONNECT
-/// stream ends without one.
-async fn read_close(recv: &mut driver_recv::Stream, frames: BytesMut) -> Option<(u32, String)> {
+/// stream finishes cleanly without one.
+async fn read_close(recv: &mut driver_recv::Stream, frames: BytesMut) -> Result<Option<(u32, String)>, CapsuleError> {
 	let mut capsules = Capsules {
 		frames,
 		body: BytesMut::new(),
 	};
 	loop {
-		match capsules.take() {
-			Ok(Some(proto::Capsule::CloseWebTransportSession { code, reason })) => {
-				return Some((code, reason));
+		match capsules.take()? {
+			Some(proto::Capsule::CloseWebTransportSession { code, reason }) => {
+				return Ok(Some((code, reason)));
 			}
 			// GREASE and anything else defined later: skip it and keep
 			// reading, since the close capsule may still be behind it.
-			Ok(Some(_)) => continue,
-			Ok(None) => {}
-			Err(err) => {
-				tracing::debug!(%err, "failed to parse a capsule on the CONNECT stream");
-				return None;
-			}
+			Some(_) => continue,
+			None => {}
 		}
-		match read_some(recv, &mut capsules.frames).await {
-			Ok(true) => {}
-			// A clean FIN without a capsule, or the connection died under
-			// the stream; either way the session is over.
-			Ok(false) | Err(_) => return None,
+		if !read_some(recv, &mut capsules.frames).await? {
+			return match capsules.is_empty() {
+				true => Ok(None),
+				false => Err(CapsuleError::Truncated),
+			};
 		}
 	}
 }
@@ -1263,16 +1276,27 @@ impl Capsules {
 		self.demux()?;
 
 		let mut peek: &[u8] = &self.body;
-		match proto::Capsule::decode(&mut peek) {
-			Ok(capsule) => {
-				let consumed = self.body.len() - peek.len();
-				self.body.advance(consumed);
-				Ok(Some(capsule))
-			}
-			// A short header and a short body are both just "not yet".
-			Err(proto::CapsuleError::UnexpectedEnd | proto::CapsuleError::VarInt(_)) => Ok(None),
-			Err(err) => Err(CapsuleError::Malformed(err)),
+		let (Some(_), Some(len)) = (decode_varint(&mut peek), decode_varint(&mut peek)) else {
+			return Ok(None);
+		};
+		if len > MESSAGE_LIMIT as u64 {
+			return Err(CapsuleError::TooLarge);
 		}
+		if (peek.len() as u64) < len {
+			return Ok(None);
+		}
+
+		// The capsule is whole, so any error is final.
+		let mut peek: &[u8] = &self.body;
+		let capsule = proto::Capsule::decode(&mut peek).map_err(CapsuleError::Malformed)?;
+		let consumed = self.body.len() - peek.len();
+		self.body.advance(consumed);
+		Ok(Some(capsule))
+	}
+
+	/// Whether every byte so far belonged to a whole frame and capsule.
+	fn is_empty(&self) -> bool {
+		self.frames.is_empty() && self.body.is_empty()
 	}
 
 	/// Move every whole DATA payload into [`body`](Self::body), skipping other
@@ -1305,14 +1329,18 @@ impl Capsules {
 	}
 }
 
-/// Why the CONNECT stream's capsules could not be read. Only logged: the session is over
-/// either way.
+/// Why the CONNECT stream's capsules could not be read. Only logged: the close code says
+/// whether the peer reset the stream or malformed it.
 #[derive(Debug, thiserror::Error)]
 enum CapsuleError {
 	#[error("malformed capsule: {0}")]
 	Malformed(proto::CapsuleError),
 	#[error("a capsule exceeded the buffer limit")]
 	TooLarge,
+	#[error("the stream finished partway through a capsule")]
+	Truncated,
+	#[error(transparent)]
+	Read(#[from] Error),
 }
 
 impl std::fmt::Debug for Handles {

@@ -120,6 +120,7 @@ macro_rules! web_contract {
 			a_pipelined_capsule_closes_the_session,
 			a_connection_close_keeps_its_reason,
 			the_connect_stream_ends_the_session,
+			a_broken_connect_stream_is_not_a_clean_close,
 			a_gone_session_ends_after_the_grace,
 			a_gone_session_waits_out_the_peers_grace,
 			a_gone_session_leaves_a_local_close_alone,
@@ -626,6 +627,18 @@ enum End {
 	Reset(u64),
 }
 
+impl End {
+	/// End `send` this way, returning it if it stays open.
+	fn apply(self, send: send::Stream) -> Option<send::Stream> {
+		match self {
+			End::Open => return Some(send),
+			End::Fin => drop(send.finish()),
+			End::Reset(code) => send.reset(code.try_into().unwrap()),
+		}
+		None
+	}
+}
+
 /// Every end of the CONNECT stream closes the session, and gives the peer's connection the
 /// matching code: a FIN or a cancel is clean, and a capsule settles it with the stream still open.
 pub async fn the_connect_stream_ends_the_session<S: Server>(dial: Dial<S>) {
@@ -641,21 +654,44 @@ pub async fn the_connect_stream_ends_the_session<S: Server>(dial: Dial<S>) {
 		let (mut send, _recv) = peer.connect;
 		send.write_all(bytes).await.unwrap();
 		// Held open to the end, except as `end` says.
-		let _send = match end {
-			End::Open => Some(send),
-			End::Fin => {
-				send.finish();
-				None
-			}
-			End::Reset(code) => {
-				send.reset(code.try_into().unwrap());
-				None
-			}
-		};
+		let _send = end.apply(send);
 		let err = within("the session", session.closed()).await;
 		assert_eq!(err.session_error(), Some((code, String::new())), "{end:?}: {err:?}");
 		let expected = web_transport_proto::error_to_http3(code);
 		assert_eq!(closed_with(&peer.conn).await, expected, "{end:?}");
+	}
+}
+
+/// A peer that failed is not one that left: a CONNECT stream reset keeps its code, and capsules
+/// that end early or do not parse are an `H3_MESSAGE_ERROR`, for both ends.
+pub async fn a_broken_connect_stream_is_not_a_clean_close<S: Server>(dial: Dial<S>) {
+	const INTERNAL_ERROR: u64 = 0x0102;
+	const MESSAGE_ERROR: u64 = 0x010e;
+	let mapped = web_transport_proto::error_to_http3(7);
+	let capsule = close_capsule(CODE, REASON);
+	// A close capsule with a reason that is no UTF-8, and one too short for its code.
+	let garbled = data(&[0x68, 0x43, 0x05, 0, 0, 0, 0, 0xff]);
+	let short = data(&[0x68, 0x43, 0x03, 0, 0, 0]);
+	for (bytes, end, code, session) in [
+		// The peer's own code, which it may also have picked from the application's space.
+		(&[0x21, 0x00][..], End::Reset(mapped), mapped, Some((7, String::new()))),
+		(&[0x21, 0x00], End::Reset(INTERNAL_ERROR), INTERNAL_ERROR, None),
+		(&capsule[..5], End::Reset(INTERNAL_ERROR), INTERNAL_ERROR, None),
+		// Cut inside the DATA frame, its header, and the capsule it carries whole.
+		(&capsule[..capsule.len() - 1], End::Fin, MESSAGE_ERROR, None),
+		(&capsule[..1], End::Fin, MESSAGE_ERROR, None),
+		(&data(&[0x68, 0x43, 0x08, 0]), End::Fin, MESSAGE_ERROR, None),
+		(&short, End::Open, MESSAGE_ERROR, None),
+		(&garbled, End::Open, MESSAGE_ERROR, None),
+	] {
+		let case = format!("{bytes:x?} {end:?}");
+		let (peer, server) = dial.session().await;
+		let (mut send, _recv) = peer.connect;
+		send.write_all(bytes).await.unwrap();
+		let _send = end.apply(send);
+		let err = within("the session", server.closed()).await;
+		assert_eq!(err.session_error(), session, "{case}: {err:?}");
+		assert_eq!(closed_with(&peer.conn).await, code, "{case}");
 	}
 }
 

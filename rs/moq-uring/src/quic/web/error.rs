@@ -12,8 +12,9 @@ pub enum Error {
 	#[error("closed: code={0} reason={1}")]
 	Closed(u32, String),
 
-	/// HTTP/3 closed the connection with a code of its own, one that names no WebTransport
-	/// code (`H3_NO_ERROR`, say), so not a code the peer's application chose.
+	/// The session ended with an HTTP/3 code that names no WebTransport code, so not one the
+	/// peer's application chose: the peer's connection close (`H3_NO_ERROR`, say) or CONNECT
+	/// stream reset, or a malformed capsule (`H3_MESSAGE_ERROR`).
 	#[error("http/3 closed: code={code} reason={reason:?}")]
 	Http3 {
 		/// The HTTP/3 error code.

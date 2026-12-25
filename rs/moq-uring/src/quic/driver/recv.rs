@@ -242,6 +242,14 @@ impl Stream {
 		}
 	}
 
+	/// The code of the peer's reset once a read reached it, else `None`.
+	pub(crate) fn reset_code(&self) -> Option<VarInt> {
+		match self.end {
+			End::Reset(code) => Some(code),
+			End::Reading | End::Finished => None,
+		}
+	}
+
 	/// Whether a read reached the stream's end, which returned its stream credit to the peer.
 	pub(crate) fn is_ended(&self) -> bool {
 		self.end != End::Reading
