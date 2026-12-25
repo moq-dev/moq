@@ -28,47 +28,49 @@ run `libmoq/build.rs` cbindgen). Separately, `doc/lib/snippets/check.py:133`
 uses a random `TemporaryDirectory(dir=".tmp")`, busting Cargo fingerprints
 every run (**20 s**, 20 misses).
 
+Decided 2026-12-25 (maintainer, closing
+[moq-dev/moq#13927](https://github.com/moq-dev/moq/pull/13927)): ✅ replan
+around a workspace feature-unifier crate, one shared `libmoq` header generator,
+and split Rust doc and lint lanes (rejected: that PR's partial version, which
+rebuilt the feature union in `jq` inside `sh/rs/select.sh`, reused a `moq.h`
+only when an earlier build had left one, and kept doc and lint ahead of tests).
+
 Implementation:
 
-1. **Narrow `test rs` off `--workspace` while preserving `mbx` cache keys
-   (`sh/rs/select.sh:386-435`)**:
-   - Derive the exact per-crate unified feature set from the full `--workspace
-     --tests` feature resolution (including features enabled through other
-     workspace members' normal and dev dependencies such as `moq-net/_kixel`,
-     `moq-net/_relay`, `moq-net/_model`, `moq-net/_archive`, and
-     `moq-tokio/_relay`, not just the explicit `--features` list in
-     `select.sh`).
-   - Pass `--package <selected...>` instead of `--workspace`, unifying that
-     exact full-build feature set for every workspace crate in the selection's
-     transitive dependency closure (via filtered `--features` or a checked
-     dev-only workspace feature unifier crate whose feature map is verified
-     against `--workspace --tests` in `sh/rs/select.test.py`).
-   - Verify via `mbx` stats that a full build followed by a leaf-crate scoped
-     build (e.g., `--package moq-boy`) gets 100% `mbx` dependency cache hits
-     while only compiling and linking the selected crate's test binaries.
-2. **Stop `check rs` from serially blocking `test rs` with redundant builds**:
-   - `sh/rs/c-tests.sh:39` (`--syntax` mode called by `sh/rs/select.sh:364`):
-     generate `moq.h` directly with `cbindgen` (matching `rs/libmoq/build.rs`)
-     into a temp path or consume `OUT_DIR/include/moq.h` from an already-built
-     `libmoq` instead of invoking a separate 18.4 s `cargo check --locked -p
-     libmoq`.
-   - `rs/xtask/src/jobs.rs:90-91` (`cargo doc --locked --no-deps`) and
-     `sh/rs/select.sh:345` (`just rs lint-targets`): run `cargo doc` and
-     `lint-targets` concurrently with `test rs` (using isolated check-only
-     target dirs when `CHECK_PARALLEL_RUST=1`, or unified features where
-     compatible) instead of holding `test rs` serially behind 55–65 s of
-     `cargo doc` + `lint-targets`.
-3. **Stabilize `rs_snippets` scratch path (`doc/lib/snippets/check.py:133`)**:
-   - Replace `tempfile.TemporaryDirectory(dir=".tmp")` with a deterministic
-     reused directory `.tmp/rs-snippets` (cleaning stale snippet `.rs` files
-     while keeping `Cargo.toml` and `Cargo.lock` path-stable) so Cargo and
-     `mbx` reuse compiled crates across runs.
-4. **Verify**:
-   - Measure leaf-crate and `moq-net`-scoped `just rs test`, `just rs lint`,
-     and `rs_snippets` before and after via `quest gate` (checking both wall
-     time and `mbx` hit rates).
-   - Extend `sh/rs/select.test.py` for narrowed `--package` + dep-closure
-     feature selection and run `just gh test` and `just ci`.
+1. **Feature-unifier crate**, so `test rs` drops `--workspace`
+   (`sh/rs/select.sh:386-435`):
+   - Add an unpublished crate beside `rs/workspace-hack`, which already unifies
+     third-party features. It has one feature per workspace member, each turning
+     on that member's workspace dependency closure with the exact features the
+     full `--workspace --tests` build resolves. That includes features only
+     other members enable, such as `moq-net/_relay` and `moq-net/_archive`.
+   - A selection builds `--package <selected...>` plus the unifier with those
+     members' features. It must not pull in crates outside the closure.
+   - Generate the feature map from `cargo metadata`, and have
+     `sh/rs/select.test.py` fail when it is stale.
+2. **Shared `libmoq` header generator**:
+   - Move the cbindgen config and `compat()` out of `rs/libmoq/build.rs` into
+     one file that both `build.rs` and an `rs/xtask` command use.
+   - `sh/rs/c-tests.sh --syntax` calls the command, so checking the C callers
+     compiles no `libmoq` (18.4 s today). Test that both write the same bytes.
+3. **Split doc and lint lanes** (`sh/dispatch.sh`):
+   - Move `cargo doc` (`rs/xtask/src/jobs.rs:104`) and `lint-targets`
+     (`sh/rs/select.sh:348`) out of the `rs` module into modules with
+     `lane=rust`, a `parallel=` lane of their own, and a check-only
+     `--target-dir` of their own, as `rs_cross` has: modules sharing `target/`
+     would still wait on Cargo's lock. Under `CHECK_PARALLEL_RUST=1` neither
+     then holds back `test rs`.
+4. **Stable `rs_snippets` scratch path** (`doc/lib/snippets/check.py:133`): reuse
+   `.tmp/rs-snippets` instead of a random directory, clearing stale snippets.
+   The closed PR's version works (26 examples passed with `mbx` hits), so port it
+   from `refs/pull/13927/head`.
+5. **Verify**:
+   - A full build followed by a leaf-crate build (such as `moq-boy`) gets every
+     dependency from `mbx` and links only that crate's test binaries.
+   - Measure leaf-crate and `moq-net` scoped `just rs test`, `just rs lint`, and
+     `rs_snippets` before and after through `quest gate`: wall time and `mbx`
+     hit rates.
+   - Run `just gh test` and `just ci`.
 
 Public API: none. Wire: none.
 

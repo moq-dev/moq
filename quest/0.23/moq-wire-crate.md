@@ -16,6 +16,8 @@ Decided 2026-12-06 (maintainer, `/quest-plan` on [kixel-net](/quest/0.23/kixel-n
 
 Decided 2026-12-10 (maintainer, `/quest-plan` 10x dev CPU): ✅ split the wire engines into separate **`rs/moq-wire-lite`** and **`rs/moq-wire-ietf`** crates beneath `rs/moq-wire` (session/negotiation facade), with shared wire codecs (`coding/`) and shared relay/property validation (`fits`, cross-protocol object checks) placed in a shared layer below both engines (`moq-net` or a tiny `moq-wire-common` crate) so neither engine depends on the other or on the facade (zero dependency cycle), and routine `moq-lite` edits never recompile or retest the low-priority IETF compatibility layer (rejected: keeping `lite/` and `ietf/` in one `moq-wire` crate). Use fresh crate names (`moq-wire-lite` / `moq-wire-ietf`, or verify crates.io version headroom if reusing `moq-lite`, since pre-rename `moq-net` previously published under `moq-lite`). This yields a clean acyclic stack (`kixel-net` -> `moq-net` [-> `moq-wire-common`] -> `moq-wire-lite` / `moq-wire-ietf` -> `moq-wire`).
 
+Decided 2026-12-25 (maintainer, [retire private cross-crate features](/quest/0.23/retire-private-cross-crate-features.md)): ✅ no published crate relies on another's `_` feature, so the wire-metadata hook is documented public API (rejected: the `#[doc(hidden)]` `_wire` feature this quest first planned).
+
 Decided 2026-12-24 (maintainer, `/quest-plan` clean-room architecture): ✅ keep all published wire versions intact (never break or drop published `moq-lite` or `moq-transport` versions, codified in `AGENTS.md`; deleted `quest/0.23/js-drop-legacy-lite.md`), keep `origin::RouteTable` / `lite06_churn` for legacy hop-chain peers, AND spike purging IETF-specific types and helpers (`crate::ietf::Version`, `TrackProperties`, `object::Fields`, `timestamp_object_id`) out of `moq-net::model` behind an opaque wire-metadata slot / adapter hook so `moq-wire-ietf` is a pure edge adapter, evaluating after implementation (rebuilt crates, complexity, and allocation/CPU impact) whether the purge is a clear net improvement before keeping it (rejected: dropping legacy wire versions; committing without post-implementation evaluation).
 
 Baseline (2026-12-19, `origin/main` `6b7e4e562d`, measured on `azure-arm`):
@@ -93,9 +95,8 @@ Baseline (2026-12-19, `origin/main` `6b7e4e562d`, measured on `azure-arm`):
     (`scheduled`), and IETF in `model/track/test.rs:16,1916-1919`,
     `model/resume/test.rs:7532`, and `model/group/test.rs:336`.
   Replace the IETF-typed slots in `model/object.rs`, `model/track.rs`, and `model/group.rs`
-  with an opaque, version-agnostic wire-metadata slot exposed across crates via a
-  `#[doc(hidden)]` underscore-feature hook (`#[cfg(feature = "_wire")]`, matching
-  `kixel-net`'s `_wire` pattern) so `moq-net::model` carries zero IETF types.
+  with an opaque, version-agnostic wire-metadata slot exposed across crates as
+  documented public API so `moq-net::model` carries zero IETF types.
   Place the shared cross-protocol relay helpers (`ietf` draft version tag,
   `timestamp_object_id`, `object::{MAX_BLOCK, check}`, `properties::MAX_FORWARDED_BYTES`,
   and `flate::{egress, egress_object}`) strictly in `rs/moq-wire-common` below BOTH
@@ -118,8 +119,9 @@ Approach:
 4. Update `rs/Cargo.nix`, `rs/workspace-hack`, `doc/lib/rs/`, `sh/rs/select.sh` (`send-depth`, `net-fuzz`, and `no-async` if still present before `drop-no-async-feature` lands, targeting `moq-wire` as appropriate), and write the breaking migration note in the PR's Impact section covering every moved type (`moq_net::{Session, Driver, Version, Versions, reconnect}` -> `moq_tokio::*` or `moq_wire::*`, and `moq_net::{Client, Server, ALPNS}` -> `moq_wire::*` or `moq_tokio::wire::*`).
 5. Measure before and after warm incremental build CPU and wall time (through `mbx`) for equivalent publisher-file touches in the Lite and IETF publishers. Report selected tests and actual rebuilt libraries for both sides. The after checks must prove a Lite touch does not select or rebuild IETF tests/libraries, and an IETF touch does not select or rebuild Lite tests/libraries. Do not retain a fixed six-package target: compare the measured before and after sets directly.
 
-Public API: breaking move of `Client`, `Server`, `Session`, `Driver`, `ALPNS`, `Version`, `Versions`, and wire setup/reconnect types from `moq-net` to `moq-wire`, plus an internal `#[doc(hidden)]` `#[cfg(feature = "_wire")]` opaque wire-metadata hook on `moq-net` for `moq-wire-common`/`moq-wire-lite`/`moq-wire-ietf` (`goaway`, `auth`, `transport`, and `route/` stay in `kixel-net` with `moq-net` re-exports; `moq-tokio` keeps its existing root `Client`/`Server` wrappers, re-exports non-colliding session types, and directs wire-builder callers to `moq_wire` or a distinct submodule); downstream crates naming moved `moq_net::*` types migrate accordingly. Wire: none.
+Public API: breaking move of `Client`, `Server`, `Session`, `Driver`, `ALPNS`, `Version`, `Versions`, and wire setup/reconnect types from `moq-net` to `moq-wire`, plus a public opaque wire-metadata hook on `moq-net` for `moq-wire-common`/`moq-wire-lite`/`moq-wire-ietf` (`goaway`, `auth`, `transport`, and `route/` stay in `kixel-net` with `moq-net` re-exports; `moq-tokio` keeps its existing root `Client`/`Server` wrappers, re-exports non-colliding session types, and directs wire-builder callers to `moq_wire` or a distinct submodule); downstream crates naming moved `moq_net::*` types migrate accordingly. Wire: none.
 
 ## Related
 
+- [Retire private features that cross crate boundaries](/quest/0.23/retire-private-cross-crate-features.md) - why the wire-metadata hook is public
 - [Prune the rest of rs/moq-net's tests that other checks already prove](/quest/0.24/prune-tests/moq-net.md) - complementary test-suite reduction

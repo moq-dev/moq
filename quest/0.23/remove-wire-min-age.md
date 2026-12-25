@@ -16,6 +16,8 @@ Decided 2026-12-23 (maintainer, updated from PR #13282 after moving `moq-lite-07
 - ✅ Drop `decode::Start::{Oldest, Latest}` across `moq-audio`, `moq-video`, `moq-ffi`, `libmoq`, and bindings, closing [#10792](https://github.com/moq-dev/moq/issues/10792), since `Delivery.max_delay` directly expresses latest (`Some(0)`), bounded backfill (`Some(d)`), and full history (`None`) (rejected: keeping `decode::Start` as a separate enum alongside `max_delay`).
 - ✅ Keep playout latency purely inside `@moq/watch`, `moq-watch`, decoder output configs, and MKV/FLV `jitter::Buffer`, never on the wire or in `Delivery`.
 
+Decided 2026-12-25 (maintainer, on the closed spike [moq-dev/moq#13991](https://github.com/moq-dev/moq/pull/13991)): ✅ [one-step `Consumer::subscribe`](/quest/0.23/mux-consumer-subscribe.md) builds on this quest's `Delivery` and extends it with `warmup`, `ranges`, and `edge`. Land the Rust `Delivery` as `#[non_exhaustive]` with `with_*` builders so those fields stay additive, and leave `Playout` in place for that quest to delete.
+
 ### 1. Specification (`drafts/draft-lcurley-moq-lite.md`, `moq-lite-08-wip`) and docs
 
 Update `drafts/draft-lcurley-moq-lite.md` and `doc/concept/moq-lite.md`:
@@ -77,6 +79,7 @@ Public API: breaking removal of `Start::Live.min`, replacement of `Delay` with `
 
 ## Related
 
+- [Subscribe and play a media track in one step](/quest/0.23/mux-consumer-subscribe.md) - extends `Delivery` and removes `Playout`
 - [Fix live-join Delay defaults and superseded join-group startup buffering](https://github.com/moq-dev/moq/pull/13477) - `0.22.0` consumer-side fix deprecating `Delay::min` and closing [#13269](https://github.com/moq-dev/moq/issues/13269)
 - [#13239](https://github.com/moq-dev/moq/issues/13239) - warm relay live-join uplink RTT issue resolved by [#13632](https://github.com/moq-dev/moq/pull/13632)
 - [#13269](https://github.com/moq-dev/moq/issues/13269) - originating live-join frame-drop issue closed by [#13477](https://github.com/moq-dev/moq/pull/13477)
