@@ -84,6 +84,8 @@ pub async fn run_web(
 	// Dual-stack so the cert endpoint answers over IPv4 too, even on Windows
 	// where `[::]` is IPv6-only by default.
 	let listener = moq_tokio::bind::tcp(listen).with_context(|| format!("failed to bind web listener at {listen}"))?;
+	let addr = listener.local_addr().context("failed to resolve web bind address")?;
+	tracing::info!(%addr, kind = "http", "listening");
 	Ok(moq_relay::listener::Server::tcp(listener)
 		.with_timeout(timeout)
 		.serve(app)
