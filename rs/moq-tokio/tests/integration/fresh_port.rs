@@ -22,7 +22,7 @@ pub(crate) const DIAL: Duration = Duration::from_secs(1);
 
 /// The peer and its [`Proxy`], together because a GOAWAY redirect may not leave the host.
 const PEER: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
-const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+pub(crate) const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
 
 /// Run `test` on a simulated network, failing once it stalls for a simulated minute.
 pub(crate) fn run<F: Future<Output = ()>>(test: impl FnOnce(Net) -> F) {
@@ -39,6 +39,13 @@ pub(crate) struct Net(sim::Network);
 impl Net {
 	pub(crate) fn host(&self, ip: IpAddr) -> sim::Host {
 		self.0.host(ip)
+	}
+
+	/// Lose every datagram between `a` and `b`, as when a device leaves the network one is on.
+	pub(crate) fn cut(&self, a: SocketAddr, b: SocketAddr) {
+		for (from, to) in [(a, b), (b, a)] {
+			self.0.path(from, to, |path| path.link.loss = 1.0);
+		}
 	}
 
 	/// A server for clients to dial, and each session it accepts with the address it came from.
@@ -219,7 +226,7 @@ pub(crate) async fn fail(connection: &Connection) {
 	));
 }
 
-async fn observed(connection: &Connection) -> moq_tokio::connection::Observation {
+pub(crate) async fn observed(connection: &Connection) -> moq_tokio::connection::Observation {
 	let monitor = connection.monitor();
 	let mut state = monitor.state();
 	while state.observed_address.is_none() {

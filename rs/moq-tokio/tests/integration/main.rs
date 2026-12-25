@@ -27,6 +27,7 @@ mod max_age;
 mod migrate;
 mod peer_identity;
 mod provider;
+mod rebind;
 mod receive_credit;
 mod reconnect;
 mod relay_fill;

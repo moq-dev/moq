@@ -2167,6 +2167,22 @@ async fn close_releases_the_port_left_by_a_rebind() {
 	UdpSocket::bind(old).expect("close released the old port");
 }
 
+/// A closed endpoint refuses a new socket and drops it, since nothing would read the port.
+#[tokio::test]
+async fn a_closed_endpoint_drops_the_socket_of_a_rebind() {
+	let _guard = subscribe();
+	let endpoint = endpoint();
+	let old = endpoint.local_addr();
+	let socket = bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+	let new = socket.local_addr().unwrap();
+	// Prepared while it ran, so only the switch can notice the close.
+	let rebind = endpoint.prepare_rebind(socket).unwrap();
+	drop(endpoint.close(0u32.into(), "done"));
+	assert!(!rebind.commit());
+	assert_eq!(endpoint.local_addr(), old);
+	UdpSocket::bind(new).expect("the refused socket was dropped");
+}
+
 #[tokio::test]
 async fn dropped_connection_cleans_up() {
 	let _guard = subscribe();

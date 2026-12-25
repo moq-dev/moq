@@ -33,7 +33,10 @@ async fn previous_socket_budget_must_reschedule() {
 	let endpoint = EndpointRef::new(
 		slot,
 		kuic::endpoint::Endpoint::new(Config::default(), true).unwrap(),
-		"127.0.0.1:1".parse().unwrap(),
+		Local {
+			addr: "127.0.0.1:1".parse().unwrap(),
+			dual_stack: false,
+		},
 		1200,
 		1,
 		crate::runtime::Spawner::current(),
@@ -67,7 +70,10 @@ impl Scenario for Step {
 		let endpoint = EndpointRef::new(
 			Slot::new(Box::new(Burst(current.clone()))),
 			kuic::endpoint::Endpoint::new(Config::default(), true).unwrap(),
-			"127.0.0.1:1".parse().unwrap(),
+			Local {
+				addr: "127.0.0.1:1".parse().unwrap(),
+				dual_stack: false,
+			},
 			1200,
 			1,
 			crate::runtime::Spawner::current(),
@@ -145,7 +151,10 @@ async fn a_forward_wakes_an_idle_endpoint_and_runs_after_the_socket_budget() {
 	let endpoint = EndpointRef::new(
 		Slot::new(Box::new(Burst(remaining.clone()))),
 		kuic::endpoint::Endpoint::new(Config::default(), true).unwrap(),
-		"127.0.0.1:1".parse().unwrap(),
+		Local {
+			addr: "127.0.0.1:1".parse().unwrap(),
+			dual_stack: false,
+		},
 		1200,
 		1,
 		crate::runtime::Spawner::current(),

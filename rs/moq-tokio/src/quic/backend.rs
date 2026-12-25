@@ -118,6 +118,18 @@ pub enum Error {
 	#[error("{0} can't be resolved from a simulated host; dial an IP literal or pinned addresses")]
 	SimResolve(String),
 
+	/// A client was asked to rebind once it closed, or to a fixed port with no socket left to move.
+	#[error("the client is closed")]
+	Closed,
+
+	/// A client dialing from a server's listening socket, which it cannot move, was asked to rebind.
+	#[error("a client dialing from a server's listening socket cannot rebind it")]
+	RebindDialer,
+
+	/// A client bound to IPv4 was asked to rebind to this IPv6 address, which reaches none of its peers.
+	#[error("a client bound to IPv4 cannot rebind to {0}; build a client for it")]
+	RebindFamily(net::SocketAddr),
+
 	/// The QUIC endpoint could not be created around the bound socket.
 	#[error("failed to create QUIC endpoint")]
 	CreateEndpoint(#[source] std::io::Error),
@@ -321,7 +333,6 @@ pub(crate) struct Client {
 	/// A client on a [`Dialer`] owns no endpoint, so close reaches its connections instead.
 	endpoints: Arc<Mutex<Endpoints>>,
 	pub(crate) owner: Option<crate::connection::CloseGuard>,
-	bind: Bind,
 	pub transport: driver::transport::Config,
 	/// Whether an `http://` URL may bootstrap a pin (see [crate::tls::allows_http_bootstrap]).
 	pub http_bootstrap: bool,
@@ -332,10 +343,6 @@ pub(crate) struct Client {
 	/// How long the first candidate waits for the full DNS answer, RFC 8305's
 	/// Resolution Delay (see [`crate::connect::Config::resolution_delay`]).
 	pub resolution_delay: Duration,
-	/// Whether the bound socket really came back dual-stack, which decides
-	/// whether an IPv4 destination is reachable at all. Captured here because the
-	/// endpoint owns the socket from here on and `local_addr` can't tell us.
-	dual_stack: bool,
 	/// A private log opened before this client can start a handshake.
 	keylog: Option<Arc<crate::tls::KeyLog>>,
 }
@@ -351,8 +358,6 @@ pub(crate) struct Client {
 #[derive(Clone)]
 pub struct Dialer {
 	endpoint: driver::endpoint::Endpoint,
-	/// Whether the listening socket reaches IPv4 destinations as well as its own family.
-	dual_stack: bool,
 	/// Whether the server listens on a simulated host, where only QUIC reaches the network.
 	#[cfg(feature = "test-support")]
 	simulated: bool,
@@ -419,33 +424,78 @@ impl Bind {
 		}
 	}
 
-	/// A new endpoint, and whether its socket reaches IPv4 destinations as well as its own family
-	fn endpoint(&self) -> Result<(driver::endpoint::Endpoint, bool)> {
-		let mut config = driver::endpoint::Config::default();
-		config.provider = Some(self.provider.clone());
-		let (socket, dual_stack): (driver::endpoint::Socket, _) = match &self.socket {
+	/// A new socket, and the seed a simulated host gives the endpoint on it
+	fn open(&self) -> Result<(driver::endpoint::Socket, Option<[u8; 32]>)> {
+		match &self.socket {
 			Socket::Udp(addr) => {
 				let socket = crate::bind::udp(crate::bind::Udp::new(*addr))
 					.map_err(|err| Error::BindSocket(crate::error::bind(*addr, err)))?;
-				let dual_stack = crate::bind::udp_is_dual_stack(&socket);
-				(socket.into(), dual_stack)
+				Ok((socket.into(), None))
 			}
 			#[cfg(feature = "test-support")]
 			Socket::Sim(host, port) => {
 				let (socket, seed) = host.bind(*port).map_err(Error::BindSocket)?;
-				config.rng_seed = Some(seed);
-				// A host has one concrete address, so it reaches only its own family.
-				(socket.into(), false)
+				Ok((socket.into(), Some(seed)))
 			}
-			Socket::Server(dialer) => return Ok((dialer.endpoint.clone(), dialer.dual_stack)),
-		};
-		let endpoint = driver::endpoint::Endpoint::new(config, socket).map_err(endpoint_error)?;
-		Ok((endpoint, dual_stack))
+			Socket::Server(_) => Err(Error::RebindDialer),
+		}
 	}
+
+	/// A new endpoint, or the server's
+	fn endpoint(&self) -> Result<driver::endpoint::Endpoint> {
+		if let Socket::Server(dialer) = &self.socket {
+			return Ok(dialer.endpoint.clone());
+		}
+		let (socket, seed) = self.open()?;
+		let mut config = driver::endpoint::Config::default();
+		config.provider = Some(self.provider.clone());
+		config.rng_seed = seed;
+		driver::endpoint::Endpoint::new(config, socket).map_err(endpoint_error)
+	}
+
+	/// This bind at `addr` instead, in the family it already has
+	fn at(&self, addr: net::SocketAddr) -> Result<Self> {
+		let socket = match &self.socket {
+			Socket::Udp(current) => Socket::Udp(in_family(addr, current.ip())?),
+			#[cfg(feature = "test-support")]
+			Socket::Sim(host, _) => {
+				let addr = in_family(addr, host.ip())?;
+				let host = match addr.ip().is_unspecified() {
+					true => host.clone(),
+					false => host.at(addr.ip()),
+				};
+				Socket::Sim(host, addr.port())
+			}
+			Socket::Server(_) => return Err(Error::RebindDialer),
+		};
+		Ok(Self {
+			socket,
+			provider: self.provider.clone(),
+		})
+	}
+}
+
+/// `addr` in the address family of `current`
+///
+/// Live connections hold their peers' addresses in the family their socket started with, IPv4 ones
+/// as IPv4-mapped on a dual-stack socket, and a socket of the other family cannot send to those.
+fn in_family(addr: net::SocketAddr, current: net::IpAddr) -> Result<net::SocketAddr> {
+	if addr.is_ipv4() == current.is_ipv4() {
+		return Ok(addr);
+	}
+	let ip = match addr.ip() {
+		net::IpAddr::V4(net::Ipv4Addr::UNSPECIFIED) => net::Ipv6Addr::UNSPECIFIED.into(),
+		net::IpAddr::V6(net::Ipv6Addr::UNSPECIFIED) => net::Ipv4Addr::UNSPECIFIED.into(),
+		net::IpAddr::V4(ip) => ip.to_ipv6_mapped().into(),
+		net::IpAddr::V6(ip) => ip.to_ipv4_mapped().ok_or(Error::RebindFamily(addr))?.into(),
+	};
+	Ok(net::SocketAddr::new(ip, addr.port()))
 }
 
 struct Endpoints {
 	closed: bool,
+	/// Where the next endpoint binds, which a rebind moves for every clone.
+	bind: Bind,
 	/// The endpoints this client bound, none on a server's.
 	all: Vec<driver::endpoint::WeakEndpoint>,
 	/// The connections this client dialed from a server's endpoint, which close closes
@@ -457,13 +507,13 @@ impl Client {
 	pub fn is_closed(&self) -> bool {
 		// A server can close its listener independently of this client. No retry
 		// can replace that socket, unlike an ephemeral client endpoint.
-		let closed = self.endpoints.lock().unwrap().closed;
-		closed || (matches!(self.bind.socket, Socket::Server(_)) && !self.quic.is_running())
+		let endpoints = self.endpoints.lock().unwrap();
+		endpoints.closed || matches!(&endpoints.bind.socket, Socket::Server(dialer) if !dialer.is_running())
 	}
 
 	/// Whether each endpoint binds on a simulated host rather than a UDP socket.
 	pub fn is_simulated(&self) -> bool {
-		match &self.bind.socket {
+		match &self.endpoints.lock().unwrap().bind.socket {
 			Socket::Udp(_) => false,
 			#[cfg(feature = "test-support")]
 			Socket::Sim(..) => true,
@@ -526,7 +576,7 @@ impl Client {
 
 	fn bound(config: &connect::Config, quic: &crate::quic::Config, bind: Bind) -> Result<Self> {
 		let resolved = config.resolve();
-		let (endpoint, dual_stack) = bind.endpoint()?;
+		let endpoint = bind.endpoint()?;
 
 		let quic = quic.resolve();
 		let transport = transport(&quic, "client")?;
@@ -544,6 +594,7 @@ impl Client {
 		};
 		let endpoints = Arc::new(Mutex::new(Endpoints {
 			closed: false,
+			bind,
 			all: owned,
 			dialed: Vec::new(),
 		}));
@@ -552,13 +603,11 @@ impl Client {
 			quic,
 			endpoints,
 			owner: None,
-			bind,
 			transport,
 			http_bootstrap: crate::tls::allows_http_bootstrap(&config.tls),
 			host_name: config.tls.host_name.clone(),
 			failover_delay: resolved.race,
 			resolution_delay: resolved.resolution_delay,
-			dual_stack,
 			keylog,
 		})
 	}
@@ -566,20 +615,55 @@ impl Client {
 	/// Give only this clone a fresh ephemeral socket; fixed bind ports and a server's
 	/// socket never move.
 	pub fn fresh_port(&mut self) -> Result<()> {
-		if !self.bind.ephemeral() {
-			return Ok(());
-		}
 		let mut endpoints = self.endpoints.lock().unwrap();
-		if endpoints.closed {
+		if endpoints.closed || !endpoints.bind.ephemeral() {
 			return Ok(());
 		}
 		// Bind before dropping the old endpoint so the kernel cannot reuse its port.
-		let (quic, dual_stack) = self.bind.endpoint()?;
+		let quic = endpoints.bind.endpoint()?;
 		endpoints.all.retain(|endpoint| endpoint.upgrade().is_some());
 		endpoints.all.push(quic.downgrade());
 		tracing::info!(old = %self.quic.local_addr(), new = %quic.local_addr(), "redialing from a fresh UDP port");
 		self.quic = quic;
-		self.dual_stack = dual_stack;
+		Ok(())
+	}
+
+	/// Move every live endpoint, and where later ones bind, to `addr`; see
+	/// [`crate::Client::rebind`]
+	pub fn rebind(&self, addr: net::SocketAddr) -> Result<()> {
+		let mut endpoints = self.endpoints.lock().unwrap();
+		if endpoints.closed {
+			return Err(Error::Closed);
+		}
+		let bind = endpoints.bind.at(addr)?;
+		// Skipping stopped endpoints before binding, so none takes a port nothing reads. Every
+		// socket is ready before any endpoint moves, so a failure moves none.
+		let ready = endpoints
+			.all
+			.iter()
+			.filter_map(driver::endpoint::WeakEndpoint::upgrade)
+			.filter(driver::endpoint::Endpoint::is_running)
+			.map(|endpoint| {
+				let (socket, _) = bind.open()?;
+				endpoint.prepare_rebind(socket).map_err(Error::BindSocket)
+			})
+			.collect::<Result<Vec<_>>>()?;
+		let moved = ready
+			.into_iter()
+			.map(driver::endpoint::Rebind::commit)
+			.filter(|moved| *moved)
+			.count();
+		if moved == 0 {
+			// A socket that failed with its network took its endpoint along, and the next redial
+			// replaces both from here. One on a fixed port is never replaced.
+			if !bind.ephemeral() {
+				return Err(Error::Closed);
+			}
+			// Nothing was bound above, so check the address before that redial needs it.
+			drop(bind.open()?);
+		}
+		endpoints.bind = bind;
+		tracing::info!(%addr, endpoints = moved, "moved to a new UDP socket");
 		Ok(())
 	}
 
@@ -611,7 +695,7 @@ impl Client {
 	/// Keep `connecting` for [`Self::close`] when the endpoint is a server's, which close
 	/// leaves open. A dial that raced a close is closed at once.
 	fn dialed(&self, connecting: &driver::connection::Connecting) {
-		if !matches!(self.bind.socket, Socket::Server(_)) {
+		if !matches!(self.endpoints.lock().unwrap().bind.socket, Socket::Server(_)) {
 			return;
 		}
 		if let Some(owner) = &self.owner {
@@ -657,7 +741,7 @@ impl Client {
 		// Resolve, adapted to the local socket's family; the dial below races the
 		// answers Happy Eyeballs style as they land, so neither a broken family nor a
 		// lookup still waiting on its AAAA record can stall the connect.
-		let local = self.quic.local_addr();
+		let local = self.quic.local();
 		#[cfg(feature = "test-support")]
 		if self.is_simulated()
 			&& addr.addresses().is_none()
@@ -670,7 +754,7 @@ impl Client {
 			Some(addrs) => crate::resolve::Candidates::fixed(addrs.iter().copied()),
 			None => crate::resolve::Candidates::resolve(target, port, self.resolution_delay),
 		}
-		.with_local(local, self.dual_stack);
+		.with_local(local.addr, local.dual_stack);
 
 		if url.scheme() == "http" {
 			// Insecure per-connection bootstrap: only honored when no stronger
@@ -838,8 +922,6 @@ fn client_status(err: &web::Error) -> Option<u16> {
 
 pub(crate) struct Server {
 	pub quic: driver::endpoint::Endpoint,
-	/// Whether the listening socket reaches IPv4 destinations as well as its own family.
-	dual_stack: bool,
 	/// Whether it listens on a simulated host.
 	#[cfg(feature = "test-support")]
 	simulated: bool,
@@ -1108,18 +1190,12 @@ impl Server {
 		let simulated = None;
 		#[cfg(feature = "test-support")]
 		let on_sim = simulated.is_some();
-		// A simulated host has one concrete address, so it reaches only its own family.
-		let (socket, dual_stack) = match simulated {
-			Some(socket) => (socket, false),
-			None => {
-				let socket = match member {
-					Some(member) => member.into_inner(),
-					None => crate::bind::udp(crate::bind::Udp::new(listen))
-						.map_err(|err| Error::BindSocket(crate::error::bind(listen, err)))?,
-				};
-				let dual_stack = crate::bind::udp_is_dual_stack(&socket);
-				(socket.into(), dual_stack)
-			}
+		let socket: driver::endpoint::Socket = match (simulated, member) {
+			(Some(socket), _) => socket,
+			(None, Some(member)) => member.into_inner().into(),
+			(None, None) => crate::bind::udp(crate::bind::Udp::new(listen))
+				.map_err(|err| Error::BindSocket(crate::error::bind(listen, err)))?
+				.into(),
 		};
 		let (forward, peers) = forward
 			.map(|Forwarding { forward, watcher }| (forward, watcher))
@@ -1144,7 +1220,6 @@ impl Server {
 
 		Ok(Self {
 			quic,
-			dual_stack,
 			#[cfg(feature = "test-support")]
 			simulated: on_sim,
 			tls: served,
@@ -1157,7 +1232,6 @@ impl Server {
 	pub fn dialer(&self) -> Dialer {
 		Dialer {
 			endpoint: self.quic.clone(),
-			dual_stack: self.dual_stack,
 			#[cfg(feature = "test-support")]
 			simulated: self.simulated,
 		}

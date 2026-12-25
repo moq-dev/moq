@@ -61,6 +61,16 @@ impl Spawner {
 		}
 	}
 
+	/// Enter the runtime until the guard drops, so what a caller elsewhere registers lands here.
+	/// The simulator has none to enter.
+	pub(crate) fn enter(&self) -> Option<tokio::runtime::EnterGuard<'_>> {
+		match self {
+			Self::Tokio(handle) => Some(handle.enter()),
+			#[cfg(feature = "test-support")]
+			Self::Sim => None,
+		}
+	}
+
 	/// Run `future` in the background, with nobody to join it. The simulator names a task by the
 	/// caller.
 	#[cfg_attr(feature = "test-support", track_caller)]

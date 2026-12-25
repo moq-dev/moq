@@ -46,7 +46,10 @@ fn endpoint(socket: TestSocket) -> Endpoint {
 		inner: EndpointRef::new(
 			Slot::new(Box::new(socket)),
 			kuic::endpoint::Endpoint::new(Config::default(), true).unwrap(),
-			"127.0.0.1:0".parse().unwrap(),
+			Local {
+				addr: "127.0.0.1:0".parse().unwrap(),
+				dual_stack: false,
+			},
 			Config::default().max_udp_payload_size,
 			1,
 			crate::runtime::Spawner::current(),

@@ -1153,3 +1153,49 @@ fn a_reload_before_the_request_keeps_the_certificate_served() {
 		assert_eq!(accepted.certificate, Some(served));
 	});
 }
+
+/// A rebind keeps the family live connections address their peers in.
+#[test]
+fn a_rebind_keeps_the_address_family() {
+	let v4: net::IpAddr = "10.0.0.1".parse().unwrap();
+	let v6: net::IpAddr = "::".parse().unwrap();
+	for (bind, current, want) in [
+		("10.0.0.2:0", v4, "10.0.0.2:0"),
+		("[2001:db8::1]:7", v6, "[2001:db8::1]:7"),
+		("10.0.0.2:7", v6, "[::ffff:10.0.0.2]:7"),
+		("0.0.0.0:7", v6, "[::]:7"),
+		("[::]:7", v4, "0.0.0.0:7"),
+		("[::ffff:10.0.0.2]:7", v4, "10.0.0.2:7"),
+	] {
+		assert_eq!(
+			in_family(bind.parse().unwrap(), current).unwrap(),
+			want.parse().unwrap()
+		);
+	}
+	let bind = "[2001:db8::1]:7".parse().unwrap();
+	assert!(matches!(in_family(bind, v4), Err(Error::RebindFamily(addr)) if addr == bind));
+}
+
+/// A client whose socket failed with its network still moves: its next redial leaves from the new
+/// address, which only an ephemeral bind makes.
+#[cfg(feature = "test-support")]
+#[test]
+fn a_rebind_without_a_live_endpoint_moves_the_next_redial() {
+	kio::clock::sim::run(async {
+		let network = driver::sim::Network::new(0);
+		let (mut client, _tls) = sim_client(&network, "10.0.0.2:0".parse().unwrap(), Vec::new());
+		drop(client.quic.close(driver::VarInt::from_u32(0), "lost"));
+
+		let fixed = client.rebind("10.0.0.9:4433".parse().unwrap());
+		assert!(matches!(fixed, Err(Error::Closed)));
+
+		client.rebind("10.0.0.9:0".parse().unwrap()).unwrap();
+		client.fresh_port().unwrap();
+		assert!(client.quic.is_running());
+		assert_eq!(
+			client.quic.local_addr().ip(),
+			"10.0.0.9".parse::<net::IpAddr>().unwrap()
+		);
+		client.close().await;
+	});
+}

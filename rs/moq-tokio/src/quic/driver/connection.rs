@@ -999,7 +999,6 @@ impl State {
 		// lock) from the timer, the socket, and other tasks, as tokio's channel budget kept it.
 		for _ in 0..IO_LOOP_BOUND {
 			match self.conn_events.poll_recv(cx) {
-				#[cfg(test)]
 				Poll::Ready(Some(ConnectionEvent::Rebind)) => {
 					self.inner.local_address_changed();
 				}

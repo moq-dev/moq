@@ -602,6 +602,31 @@ impl Client {
 		Ok(())
 	}
 
+	/// Move every QUIC connection this client dialed to a new UDP socket on `bind`, keeping each
+	/// session live, and dial from there from now on.
+	///
+	/// Call this when the device changes networks, which `moq-tokio` does not watch for. Each
+	/// connection tells its server at once that it moved. Without the call, a client on the default
+	/// wildcard bind follows the change only once it next sends, so one that just receives stalls
+	/// for up to a [`ping_interval`](crate::quic::Config::ping_interval), and a client bound to an
+	/// address the device lost stays there until it times out, and redials from there too.
+	///
+	/// `bind` is as in [`connect::Config::bind`](crate::connect::Config::bind): port 0 takes a free
+	/// port, and `[::]:0` leaves the source address to the OS. A client bound to IPv6, as by
+	/// default, takes an IPv4 address too, but one bound to IPv4 refuses a concrete IPv6 address,
+	/// which reaches none of its peers. A connection is lost if `bind` can't reach its server.
+	///
+	/// Clones share their dials, so this moves theirs too. Prefer port 0: the old socket still holds
+	/// its port, and a clone redialing after a failure may run on a socket of its own, which needs
+	/// another. WebSocket, TCP, and UDS sessions never move.
+	///
+	/// Fails if `bind` can't be bound, the client is closed or has no QUIC, or it dials from a
+	/// server's listener ([`Dialer`](crate::quic::Dialer)). Every connection then keeps the socket
+	/// it has.
+	pub fn rebind(&self, bind: std::net::SocketAddr) -> crate::Result<()> {
+		Ok(self.quic()?.rebind(bind)?)
+	}
+
 	/// Close every QUIC connection this client dialed now; await the returned future to wait
 	/// until each peer has been sent the close.
 	///
