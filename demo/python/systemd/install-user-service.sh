@@ -38,6 +38,7 @@ for unit in "$@"; do
     template="$(<"$demo/systemd/$unit")"
     template="${template//@${prefix}_REPO@/$repo}"
     template="${template//@NIX_BIN@/$nix_bin}"
+    template="${template//@ENV_DIR@/$env_dir}"
     template="${template//@ENV_FILE@/$env_file}"
     install -m 0600 /dev/null "$unit_dir/$unit"
     printf '%s\n' "$template" >"$unit_dir/$unit"

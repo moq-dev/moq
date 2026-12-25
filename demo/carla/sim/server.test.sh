@@ -6,11 +6,18 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-mkdir -p "$tmp/bin" "$tmp/config/cdi"
+# Read no settings of the developer's own, from the environment or carla.env.
+for var in "${!CARLA_@}"; do
+    unset "$var"
+done
+export CARLA_CONFIG_DIR="$tmp/settings"
+
+mkdir -p "$tmp/bin" "$tmp/config/cdi" "$CARLA_CONFIG_DIR"
 cat >"$tmp/bin/podman" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$@" >"${CARLA_TEST_PODMAN_ARGS:?}"
+env >"$CARLA_TEST_PODMAN_ARGS.env"
 EOF
 chmod +x "$tmp/bin/podman"
 
@@ -87,5 +94,136 @@ grep -Fxq -- '--userns=keep-id' "$tmp/podman.args"
 grep -Fxq -- "$tmp/run/carla-bridge:$tmp/run/carla-bridge" "$tmp/podman.args"
 grep -Fxq -- "-moq-bridge-socket=$tmp/run/carla-bridge/bridge.sock" "$tmp/podman.args"
 [[ "$(stat -c %a "$tmp/run/carla-bridge")" == 700 ]]
+
+# From here on, only the settings vary.
+export CARLA_CDI_SPEC="$tmp/config/cdi/nvidia.yaml" CARLA_TEST_PODMAN_ARGS="$tmp/podman.args"
+export XDG_RUNTIME_DIR="$tmp/run"
+unset MOQ_URL
+server() {
+    rm -f "$tmp/podman.args" "$tmp/podman.args.env"
+    env "$@" PATH="$tmp/bin:$PATH" bash "$here/server.sh" 2>"$tmp/server.err"
+}
+refused() {
+    if server "$@"; then
+        echo "server.sh accepted: $*" >&2
+        exit 1
+    fi
+    # Refused before any container could start.
+    test ! -e "$tmp/podman.args"
+}
+has() {
+    grep -Fxq -- "$1" "$tmp/podman.args"
+}
+
+server CARLA_QUALITY_LEVEL=Low
+has '-quality-level=Low'
+server CARLA_QUALITY_LEVEL=Epic
+has '-quality-level=Epic'
+for level in low Medium 'Low -extra'; do
+    refused CARLA_QUALITY_LEVEL="$level"
+    grep -Fq 'must be Low or Epic' "$tmp/server.err"
+done
+
+# carla.env is data. Sourcing it would run each of these commands, and the last
+# line also has no newline.
+cat >"$CARLA_CONFIG_DIR/carla.env" <<EOF
+# CARLA_IMAGE=commented
+; CARLA_IMAGE=commented
+
+MOQ_URL=https://example.com/?a=1&touch=/tmp/pwn&touch\${IFS}$tmp/pwned;touch $tmp/pwned
+\$(touch $tmp/pwned)
+CARLA_IMAGE=first
+CARLA_IMAGE = "localhost/moq-carla:pinned"
+CARLA_NAME='a \$(touch $tmp/pwned) \`touch $tmp/pwned\`'
+CARLA_PORT=2001&touch $tmp/pwned
+CARLA_BRIDGE_DIR=$tmp/shared dir
+EOF
+printf 'CARLA_QUALITY_LEVEL=Low' >>"$CARLA_CONFIG_DIR/carla.env"
+server
+test ! -e "$tmp/pwned"
+has 'localhost/moq-carla:pinned'
+# shellcheck disable=SC2016 # The name is literal: nothing expanded it.
+has 'a $(touch '"$tmp/pwned"') `touch '"$tmp/pwned"'`'
+has "-carla-rpc-port=2001&touch $tmp/pwned"
+has '-quality-level=Low'
+has "-moq-bridge-socket=$tmp/shared dir/bridge.sock"
+if grep -Eq '^(MOQ_URL|touch)=' "$tmp/podman.args.env"; then
+    echo "server.sh read more than CARLA_* from carla.env" >&2
+    exit 1
+fi
+
+# The caller wins, even with an empty value, which means the default.
+server CARLA_IMAGE=mine CARLA_QUALITY_LEVEL='' CARLA_BRIDGE_DIR="$tmp/override"
+has mine
+has '-quality-level=Epic'
+has "$tmp/override:$tmp/override"
+
+# The default config directory, without CARLA_CONFIG_DIR.
+mkdir -p "$tmp/xdg"
+cp -R "$CARLA_CONFIG_DIR" "$tmp/xdg/moq"
+server -u CARLA_CONFIG_DIR XDG_CONFIG_HOME="$tmp/xdg"
+has 'localhost/moq-carla:pinned'
+
+# The worker's launcher loads the same file, so the two agree on the socket.
+mkdir -p "$tmp/demo/carla/sim" "$tmp/demo/python"
+cp "$here/python.sh" "$here/env.sh" "$tmp/demo/carla/sim/"
+cat >"$tmp/demo/python/python.sh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s|%s\n' "$CARLA_BRIDGE_DIR" "${MOQ_URL-unset}"
+EOF
+chmod +x "$tmp/demo/python/python.sh"
+test "$("$tmp/demo/carla/sim/python.sh")" = "$tmp/shared dir|unset"
+test "$(CARLA_BRIDGE_DIR=/mine "$tmp/demo/carla/sim/python.sh")" = '/mine|unset'
+
+# Syntax this cannot read as systemd would is an error, not a stock image.
+for line in 'export CARLA_IMAGE=x' 'CARLA_IMAGE' 'CARLA_IMAGE="x' 'CARLA_IMAGE=x"y"' "CARLA_IMAGE=x\\"; do
+    printf '# header\n%s\n' "$line" >"$CARLA_CONFIG_DIR/carla.env"
+    refused
+    grep -Fq "$CARLA_CONFIG_DIR/carla.env:2:" "$tmp/server.err"
+done
+
+# cdi.sh, on a PATH holding only what it runs, so this host's nix cannot leak in.
+mkdir "$tmp/tools"
+for tool in bash mkdir mktemp mv rm; do
+    ln -s "$(command -v "$tool")" "$tmp/tools/$tool"
+done
+cdi() {
+    env PATH="$tmp/tools" XDG_CONFIG_HOME="$tmp/cdi" XDG_STATE_HOME="$tmp/state" \
+        bash "$here/cdi.sh" 2>"$tmp/cdi.err"
+}
+spec="$tmp/cdi/cdi/nvidia.yaml"
+if cdi; then
+    echo "cdi.sh ran without nix or nvidia-ctk" >&2
+    exit 1
+fi
+grep -Fq 'neither nix nor nvidia-ctk' "$tmp/cdi.err"
+
+# A stand-in nvidia-ctk writes its own path and arguments as the spec.
+cat >"$tmp/tools/nvidia-ctk" <<'EOF'
+#!/usr/bin/env bash
+for arg in "$@"; do
+    case "$arg" in --output=*) output="${arg#--output=}" ;; esac
+done
+printf '%s\n' "$0" "$@" >"$output"
+EOF
+chmod +x "$tmp/tools/nvidia-ctk"
+cdi
+grep -Fxq "$tmp/tools/nvidia-ctk" "$spec"
+grep -Fxq -- "--nvidia-cdi-hook-path=$tmp/tools/nvidia-ctk" "$spec"
+test ! -e "$tmp/state"
+
+# With nix, its rooted toolkit wins over the distro's.
+cat >"$tmp/tools/nix" <<EOF
+#!/usr/bin/env bash
+test "\$1 \$2 \$4" = 'build --out-link nixpkgs#nvidia-container-toolkit' || exit 1
+mkdir -p "\$3/bin"
+printf '#!/usr/bin/env bash\nsource "%s"\n' "$tmp/tools/nvidia-ctk" >"\$3/bin/nvidia-ctk"
+"$(command -v chmod)" +x "\$3/bin/nvidia-ctk"
+EOF
+chmod +x "$tmp/tools/nix"
+cdi
+rooted="$tmp/state/moq/nvidia-container-toolkit/bin/nvidia-ctk"
+grep -Fxq "$rooted" "$spec"
+grep -Fxq -- "--nvidia-cdi-hook-path=$rooted" "$spec"
 
 printf 'CARLA server lifecycle test: ok\n'

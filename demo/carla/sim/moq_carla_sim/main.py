@@ -73,8 +73,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--bridge-socket",
         default=os.environ.get("CARLA_BRIDGE_SOCKET") or default_bridge_socket(),
-        help="the simulator's GPU video bridge (default: CARLA_BRIDGE_SOCKET, or carla-bridge/bridge.sock "
-        "under XDG_RUNTIME_DIR, where server.sh puts it)",
+        help="the simulator's GPU video bridge (default: CARLA_BRIDGE_SOCKET, else bridge.sock in "
+        "CARLA_BRIDGE_DIR, else in carla-bridge under XDG_RUNTIME_DIR, where server.sh puts it)",
     )
     parser.add_argument("--log-level", default="info")
     args = parser.parse_args(argv)
@@ -84,8 +84,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def default_bridge_socket() -> str:
-    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
-    return str(Path(runtime_dir) / "carla-bridge" / "bridge.sock")
+    """Resolve the directory exactly as server.sh does, down to /tmp rather than TMPDIR."""
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    bridge_dir = os.environ.get("CARLA_BRIDGE_DIR") or f"{runtime_dir}/carla-bridge"
+    return str(Path(bridge_dir) / "bridge.sock")
 
 
 def renditions(camera: CameraConfig) -> list[Rendition]:

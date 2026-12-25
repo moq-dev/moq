@@ -35,10 +35,25 @@ just carla                            # relay + every truck + web player
 ```
 
 `just carla cdi` generates the rootless `nvidia.com/gpu` CDI device the
-container runs with; rerun it after a driver update, and `just carla server`
+container runs with, from Nix's `nvidia-ctk` or, on a host without Nix, the
+distro's; rerun it after a driver update, and `just carla server`
 refuses a stale one. On a SELinux host the container runs with
 `label=disable`, because SELinux denies `/dev/nvidia*` in a way that looks like
 a missing driver.
+
+The launchers also read `CARLA_*` settings from `carla.env` (see
+[Keeping it running](#keeping-it-running)), so an image pinned there needs no
+`CARLA_IMAGE=` here. A variable already in the environment wins, and `MOQ_URL`
+is left to the service: a manual worker takes it only from the environment.
+
+| Setting | Default | |
+| --- | --- | --- |
+| `CARLA_IMAGE` | the stock CARLA image, which the worker refuses | the simulator image to run |
+| `CARLA_QUALITY_LEVEL` | `Epic` | `Epic`, about 5.5 GB of VRAM, or `Low`, which drops shadows and post-processing and draws only 50 m, for smaller GPUs |
+| `CARLA_BRIDGE_DIR` | `$XDG_RUNTIME_DIR/carla-bridge` | directory of the socket the simulator and worker share |
+
+`CARLA_BRIDGE_SOCKET` (or `--bridge-socket`) still points the worker alone at
+an exact socket path.
 
 The player alone runs against any relay with `just carla web <url>`. Append
 `?preview` to the local URL for a fixture-driven layout review that opens no
@@ -184,7 +199,7 @@ together, since its image build refuses a mismatch.
 On a Linux workstation, the simulator and worker run as rootless systemd user
 units. The installer records this checkout's path and prints the path for
 `carla.env`. To use another config directory, export `CARLA_CONFIG_DIR` with
-its absolute path before installation. Rerun the installer after moving the
+its absolute path before installation, and for manual runs. Rerun the installer after moving the
 checkout or changing the config directory.
 
 ```bash

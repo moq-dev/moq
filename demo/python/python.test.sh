@@ -8,7 +8,7 @@ repo="$(cd "$tmp" && pwd -P)"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 worker="$repo/demo/${demo#"$root"/}"
 mkdir -p "$worker" "$repo/bin" "$repo/.venv/bin"
-cp "$demo"/{python,venv}.sh "$worker/"
+cp "$demo"/*.sh "$worker/"
 cp -R "$(dirname "$0")" "$repo/demo/python"
 export PATH="$repo/bin:$PATH" PYTHONPATH=/devshell LD_LIBRARY_PATH=/existing
 

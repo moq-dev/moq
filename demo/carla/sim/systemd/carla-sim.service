@@ -5,6 +5,8 @@ Documentation=file://@CARLA_REPO@/demo/carla/README.md
 [Service]
 Type=simple
 Environment=CARLA_REPO=@CARLA_REPO@
+# The launchers read carla.env too; name the directory so they read this one.
+Environment="CARLA_CONFIG_DIR=@ENV_DIR@"
 # Optional, and the same file the worker reads. CARLA_IMAGE belongs here rather
 # than in a systemd drop-in, so reinstalling the units cannot silently return
 # the simulator to the stock image and its idle game-thread spin.
