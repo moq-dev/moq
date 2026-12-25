@@ -46,7 +46,6 @@ Public API: additive in `moq-video` (`render` feature, `0.22.x`). Wire: none.
 
 - [Bump workspace wgpu to 31](/quest/0.23/wgpu-31.md) - `Queue::submit` returns `Option` in wgpu 31
 - [Make Vulkan Slot::new and Slot::publish unsafe](/quest/0.23/vulkan-slot-unsafe.md) - marks `Slot::new` and `Slot::publish` `unsafe` in `export/vulkan.rs`
-- [Direct planar GPU Importer and shared completion](/quest/0.22.x/render-planar-import.md) - ingest half of the batched `moq-video` GPU pipeline
 
 ## Closes
 

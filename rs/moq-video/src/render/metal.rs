@@ -22,7 +22,7 @@ use objc2_core_video::{
 };
 use objc2_metal::{MTLPixelFormat, MTLTextureType};
 
-use super::source::{Layout, Source};
+use super::import::{Imported, Layout};
 use crate::color::Range;
 use crate::frame::apple::PixelBuffer;
 use crate::{Color, Error, Size};
@@ -125,9 +125,9 @@ pub(super) struct Import {
 }
 
 // SAFETY: CVMetalTextureCache is a CoreFoundation type with thread-safe
-// retain/release, and every use here goes through `&mut Import` (the renderer
+// retain/release, and every use here goes through `&mut Import` (an importer
 // owns exactly one), so the cache is never touched concurrently. objc2 leaves
-// CoreVideo types !Send out of conservatism, but a Renderer has to be movable
+// CoreVideo types !Send out of conservatism, but an Importer has to be movable
 // between threads like the rest of the crate's handles.
 unsafe impl Send for Import {}
 
@@ -137,13 +137,18 @@ impl Import {
 	/// Errors when the device is not a Metal one, for which
 	/// [`output`](super::output) picks `Output::Cpu`.
 	pub fn new(device: &wgpu::Device) -> Result<Self, Error> {
+		if !supports(device) {
+			return Err(err(
+				"the wgpu device cannot import pixel buffers: open it on Metal, or decode or capture with render::output(&device)",
+			));
+		}
 		Ok(Self {
 			cache: texture_cache(device, None)?,
 		})
 	}
 
 	/// Alias each plane of `buffer` as a texture.
-	pub fn import(&mut self, device: &wgpu::Device, buffer: &PixelBuffer) -> Result<Source, Error> {
+	pub fn import(&mut self, device: &wgpu::Device, buffer: &PixelBuffer) -> Result<Imported, Error> {
 		let size = Size::new(buffer.width(), buffer.height());
 		let format = CVPixelBufferGetPixelFormatType(&buffer.buffer);
 		let Some((layout, range)) = layout_of(format) else {
@@ -158,7 +163,7 @@ impl Import {
 		// such attachment, so it falls back to the size guess.
 		let color = buffer.color().unwrap_or_else(|| Color::infer(size).with_range(range));
 
-		let (plane0, plane1, plane2) = match layout {
+		let planes = match layout {
 			Layout::Nv12 => {
 				let y = self.plane(device, buffer, 0, MTLPixelFormat::R8Unorm, wgpu::TextureFormat::R8Unorm)?;
 				let uv = self.plane(
@@ -170,13 +175,14 @@ impl Import {
 				)?;
 				// The I420 binding goes unread by the NV12 shader, so it just
 				// needs something of the right kind bound.
-				(y, uv.clone(), uv)
+				[y, uv.clone(), uv]
 			}
-			Layout::I420 => (
+			Layout::I420 => [
 				self.plane(device, buffer, 0, MTLPixelFormat::R8Unorm, wgpu::TextureFormat::R8Unorm)?,
 				self.plane(device, buffer, 1, MTLPixelFormat::R8Unorm, wgpu::TextureFormat::R8Unorm)?,
 				self.plane(device, buffer, 2, MTLPixelFormat::R8Unorm, wgpu::TextureFormat::R8Unorm)?,
-			),
+			],
+			Layout::Rgba => unreachable!("layout_of has no packed format"),
 		};
 
 		// Release the wrappers the cache has been holding for buffers the
@@ -184,12 +190,11 @@ impl Import {
 		// without bound.
 		self.cache.flush(0);
 
-		Ok(Source {
+		Ok(Imported {
 			layout,
 			color: Some(color),
-			plane0,
-			plane1,
-			plane2,
+			planes,
+			// Each texture's drop callback holds its own `Keepalive`.
 			keepalive: None,
 		})
 	}

@@ -23,6 +23,32 @@
 //! # }
 //! ```
 //!
+//! ## Compositing
+//!
+//! A [`Renderer`] draws one video into a texture of its own. To draw several in
+//! one pass, share an [`Importer`]: it hands back each frame's planes to bind
+//! and sample yourself, with [`Conversion`] supplying the YUV to RGB math as a
+//! uniform and a WGSL function. Each video keeps its own [`Upload`].
+//!
+//! ```no_run
+//! # fn example(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(), moq_video::Error> {
+//! use moq_video::render::{Importer, Upload};
+//!
+//! let mut importer = Importer::new(device, queue);
+//! # let mut videos: Vec<(moq_video::Frame, Upload)> = Vec::new();
+//! let mut layers = Vec::new();
+//! for (frame, upload) in &mut videos {
+//!     layers.push(importer.import(frame, upload)?);
+//! }
+//!
+//! // Bind each layer's `planes` and draw them all in one pass.
+//! # let draw = |_: &[moq_video::render::Imported]| -> wgpu::CommandBuffer { todo!() };
+//! let submission = queue.submit([draw(&layers)]);
+//! importer.retain(submission, layers.iter().filter_map(|layer| layer.keepalive.clone()));
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! ## Zero-copy
 //!
 //! A hardware-decoded frame is imported by aliasing the decoder's surface as a
@@ -52,14 +78,14 @@
 //! Enabled by the non-default `render` feature, which is what pulls in `wgpu`.
 
 mod color;
+mod completion;
 mod device;
 pub mod export;
+mod import;
 pub mod readback;
 mod renderer;
-mod source;
 
-pub(crate) use source::imports;
-pub use source::output;
+pub(crate) use import::imports;
 
 #[cfg(target_os = "linux")]
 mod dmabuf;
@@ -67,7 +93,10 @@ mod dmabuf;
 #[cfg(apple)]
 mod metal;
 
+pub use color::Conversion;
+pub use completion::Keepalive;
 pub use device::request_device;
+pub use import::{Imported, Importer, Layout, Upload, output};
 pub use renderer::{Config, Renderer};
 
 #[cfg(test)]
@@ -91,12 +120,19 @@ pub(crate) mod tests {
 	}
 
 	/// An application typically decodes on one task and draws on another, so
-	/// the renderer has to cross threads like the rest of the crate's handles.
+	/// the renderer and importer have to cross threads like the rest of the crate's handles.
 	/// Compile-time check; fails per-platform if an imported GPU handle
 	/// regresses it.
 	#[test]
-	fn renderer_is_thread_safe() {
+	fn handles_are_thread_safe() {
 		fn assert_send<T: Send>() {}
+		fn assert_sync<T: Sync>() {}
 		assert_send::<super::Renderer>();
+		assert_send::<super::Importer>();
+		assert_send::<super::Upload>();
+		assert_send::<super::Imported>();
+		assert_sync::<super::Imported>();
+		assert_send::<super::Keepalive>();
+		assert_sync::<super::Keepalive>();
 	}
 }

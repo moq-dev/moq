@@ -327,7 +327,9 @@ and downloads the rest. The renderer refuses any other GPU surface, so a player
 decodes with `render::output(&device)`, which picks `Output::Render` for a
 device that can import and `Output::Cpu` for one that cannot (wgpu's GL
 backend, or Linux without DMA-BUF import). `capture::Config::output` makes the same choice
-for captured frames. `decode::Config::scale_hint` asks a decoder with a hardware scaler
+for captured frames. An application drawing several videos in one pass shares a
+`render::Importer`, which hands back each frame's planes as textures to sample
+itself. `decode::Config::scale_hint` asks a decoder with a hardware scaler
 (NVDEC) to emit that size; it is a hint, so check `Frame::size` and use
 `Frame::resize` for the exact size. `decode::Consumer` takes `decode::Options`,
 which pairs that config with the subscription's `start` and `delay`: the

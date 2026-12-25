@@ -2,19 +2,10 @@
 // chroma), or I420 (three separate planes).
 //
 // Chroma is sampled with a linear filter, so the half-resolution planes are
-// upsampled by the texture unit rather than in here. Output is gamma-encoded
-// R'G'B', the same encoding the samples arrived in: this converts between color
-// models, not between transfer functions.
+// upsampled by the texture unit rather than in here. color.wgsl is prepended for
+// the conversion.
 
-struct Params {
-	// Columns multiply Y, U and V respectively.
-	matrix: mat3x3<f32>,
-	// Subtracted from (Y, U, V) before the multiply: the black level and the
-	// chroma midpoint.
-	offset: vec4<f32>,
-}
-
-@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(0) var<uniform> params: MoqConversion;
 @group(0) @binding(1) var samp: sampler;
 @group(0) @binding(2) var plane0: texture_2d<f32>;
 @group(0) @binding(3) var plane1: texture_2d<f32>;
@@ -39,10 +30,10 @@ fn vertex(@builtin(vertex_index) index: u32) -> Vertex {
 }
 
 fn convert(yuv: vec3<f32>) -> vec4<f32> {
-	let rgb = params.matrix * (yuv - params.offset.xyz);
-	return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+	return vec4<f32>(moq_yuv_to_rgb(yuv, params), 1.0);
 }
 
+// Alpha is ignored: an XRGB buffer leaves it undefined.
 @fragment
 fn rgba(in: Vertex) -> @location(0) vec4<f32> {
 	return vec4<f32>(textureSample(plane0, samp, in.uv).rgb, 1.0);

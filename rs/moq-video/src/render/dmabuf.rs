@@ -24,7 +24,8 @@ use std::os::fd::{AsFd, BorrowedFd};
 
 use wgpu::hal::MemoryFlags;
 
-use super::source::{Layout, Source};
+use super::completion::Keepalive;
+use super::import::{Imported, Layout};
 use crate::{Color, DmaBuf, DmaBufPlane, DrmFormat, Error, Size};
 
 fn err(message: impl std::fmt::Display) -> Error {
@@ -32,7 +33,7 @@ fn err(message: impl std::fmt::Display) -> Error {
 }
 
 /// Alias one DMA-BUF allocation as the sampled Vulkan textures of a frame.
-pub(super) fn import(device: &wgpu::Device, buffer: &DmaBuf) -> Result<Source, Error> {
+pub(super) fn import(device: &wgpu::Device, buffer: &DmaBuf) -> Result<Imported, Error> {
 	if !supports(device.features()) {
 		return Err(err(
 			"the wgpu device cannot import DMA-BUFs: open it on Vulkan with Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF, or decode or capture with render::output(&device)",
@@ -68,7 +69,7 @@ pub(super) fn import(device: &wgpu::Device, buffer: &DmaBuf) -> Result<Source, E
 			shape.layout,
 			color,
 			&planes,
-			Some(Box::new(lease)),
+			Some(Keepalive::new(lease)),
 		)
 	}?;
 
@@ -121,6 +122,7 @@ impl Shape {
 		};
 
 		Ok(match format {
+			// Alpha or none, every packed format samples opaque (`Layout::Rgba`).
 			DrmFormat::XRGB8888 | DrmFormat::ARGB8888 => packed(wgpu::TextureFormat::Bgra8Unorm),
 			DrmFormat::XBGR8888 | DrmFormat::ABGR8888 => packed(wgpu::TextureFormat::Rgba8Unorm),
 			DrmFormat::NV12 => Self {
@@ -201,8 +203,8 @@ unsafe fn adopt(
 	layout: Layout,
 	color: Option<Color>,
 	planes: &[Plane],
-	keepalive: Option<Box<dyn Send + Sync>>,
-) -> Result<Source, Error> {
+	keepalive: Option<Keepalive>,
+) -> Result<Imported, Error> {
 	let mut views = Vec::with_capacity(planes.len());
 	for plane in planes {
 		// A fresh descriptor per plane: Vulkan takes ownership of the one it is
@@ -224,12 +226,10 @@ unsafe fn adopt(
 	let plane1 = views.next().unwrap_or_else(|| filler.clone());
 	let plane2 = views.next().unwrap_or(filler);
 
-	Ok(Source {
+	Ok(Imported {
 		layout,
 		color,
-		plane0,
-		plane1,
-		plane2,
+		planes: [plane0, plane1, plane2],
 		keepalive,
 	})
 }
@@ -513,6 +513,8 @@ mod tests {
 		let size = Size::new(64, 64);
 		for (format, expected) in [
 			(DrmFormat::XRGB8888, wgpu::TextureFormat::Bgra8Unorm),
+			(DrmFormat::ARGB8888, wgpu::TextureFormat::Bgra8Unorm),
+			(DrmFormat::XBGR8888, wgpu::TextureFormat::Rgba8Unorm),
 			(DrmFormat::ABGR8888, wgpu::TextureFormat::Rgba8Unorm),
 		] {
 			let shape = Shape::of(format, size).expect("a packed format is importable");
@@ -521,6 +523,15 @@ mod tests {
 			assert_eq!(planes.len(), 1);
 			assert_eq!(planes[0].format, expected);
 		}
+	}
+
+	/// A format with no shape is refused by name of the fix, never downloaded.
+	#[test]
+	fn an_unknown_format_is_refused() {
+		let error = Shape::of(DrmFormat::from_bytes(*b"P010"), Size::new(64, 64))
+			.err()
+			.expect("P010 has no shape");
+		assert!(error.to_string().contains("render::output(&device)"), "{error}");
 	}
 
 	/// 4:2:0 chroma has no meaning at an odd width, so the format is refused

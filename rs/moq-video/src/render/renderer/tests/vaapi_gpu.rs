@@ -183,8 +183,8 @@ async fn imported_matches_uploaded(
 	// Which branch ran. These layouts come from the per-plane DMA-BUF
 	// import and from nothing else on this platform.
 	let imported = renderer
-		.source
-		.import(device, &frame.surface)
+		.importer
+		.import(&frame, &mut Upload::new())
 		.expect("import the DMA-BUF");
 	assert_eq!(imported.layout, expected, "the frame imported as the wrong layout");
 	assert_eq!(imported.color, Some(color));
@@ -366,8 +366,8 @@ async fn decoded_frames_reach_the_gpu_without_a_download() {
 		// Which branch ran, per picture: the decoder's own surfaces import
 		// as NV12, and only the per-plane DMA-BUF path produces that.
 		let source = importing
-			.source
-			.import(&device, &gpu.surface)
+			.importer
+			.import(gpu, &mut Upload::new())
 			.expect("import the decoded surface");
 		assert_eq!(source.layout, Layout::Nv12, "picture {index} did not import as NV12");
 		drop(source);
