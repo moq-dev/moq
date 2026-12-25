@@ -1,4 +1,4 @@
-import { Duration, Elapsed, sleep, timeout } from "@moq/clock";
+import { Duration, Elapsed, type Instant, now, sleep, timeout } from "@moq/clock";
 import type { Session as Qmux, SessionOptions as QmuxOptions, Version as QmuxVersion } from "@moq/qmux";
 import { race } from "@moq/signals";
 import type * as Auth from "../auth.ts";
@@ -9,6 +9,7 @@ import {
 	error,
 	fromClose,
 	ProtocolViolation,
+	SETUP_CLOSE_GRACE,
 	SessionCode,
 	SessionError,
 	StreamCode,
@@ -62,10 +63,6 @@ const DEFAULT_MAX_STREAMS = 10_000;
 // Match moq-tokio so WebSocket readers have the same bandwidth-delay budget.
 const DEFAULT_RECEIVE_WINDOW = 4 << 20;
 const DEFAULT_STREAM_RECEIVE_WINDOW = 4 << 20;
-
-// RESET_STREAM and CONNECTION_CLOSE are separate transport notifications. Give the latter
-// time to surface its authoritative code without letting a reset-only peer stall SETUP forever.
-const SETUP_CLOSE_GRACE = Duration.millis(100);
 
 /** Tuning for the WebSocket fallback used when WebTransport is unavailable or loses the connect race. */
 export interface WebSocketProps {
@@ -435,6 +432,7 @@ export async function establish({ url, ...props }: ConnectProps, reached?: Reach
 	if (props.auth) vacant(props.auth);
 	checkCost(props.cost);
 	const limit = connectTimeout(props.timeout);
+	const setupDeadline = limit === null ? undefined : { at: now().saturatingAdd(limit), limit };
 
 	// Resolves on abort or timeout so every in-flight transport tears itself down.
 	const { promise: abort, resolve } = Promise.withResolvers<void>();
@@ -451,7 +449,7 @@ export async function establish({ url, ...props }: ConnectProps, reached?: Reach
 			: () => {};
 
 	const tokens = reached?.tokens ?? props.tokens ?? [];
-	const pending = connectInner(url, tokens, props, offered, abort, reached?.transport, signed);
+	const pending = connectInner(url, tokens, props, offered, abort, reached?.transport, signed, setupDeadline);
 	try {
 		// A `pending` rejection propagates unless the abort or timeout beat it to the finish line.
 		const connected = await Promise.race([pending, abort.then(() => undefined)]);
@@ -538,6 +536,7 @@ async function connectInner(
 	abort: Promise<void>,
 	reached?: WebTransport,
 	signed = false,
+	setupDeadline?: { at: Instant; limit: Duration },
 ): Promise<[Opened, Presentation]> {
 	const carrier = { setupToken: offered.setupToken, urlAuth: props.urlAuth };
 	const dial = credential(raw, tokens, carrier);
@@ -552,6 +551,7 @@ async function connectInner(
 		implementation: props.implementation ?? IMPLEMENTATION,
 		probeTarget: props.viewers?.target,
 		audience: props.allocator && audience(props.allocator),
+		setupDeadline,
 		...link(props),
 	});
 

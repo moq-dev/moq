@@ -1,12 +1,12 @@
-import { Duration } from "@moq/clock";
+import { Duration, type Instant } from "@moq/clock";
 import type { Getter } from "@moq/signals";
 import type * as Auth from "../auth.ts";
 import type { Audience } from "../bandwidth.ts";
 import { closeReason, ProtocolViolation, StreamError } from "../error.ts";
-import { Cost, randomHop } from "../hop.ts";
-import { IetfSessionCode } from "../ietf/error.ts";
+import { Cost } from "../hop.ts";
 import * as Ietf from "../ietf/index.ts";
 import * as Message from "../ietf/message.ts";
+import { buildSetup, decodePeerSetup } from "../ietf/peer.ts";
 import * as Lite from "../lite/index.ts";
 import type { Consumer as OriginConsumer, Producer as OriginProducer } from "../origin.ts";
 import { acceptBudget, Reader, Stream, UnexpectedEnd, Writer } from "../stream.ts";
@@ -72,6 +72,8 @@ export type SessionProps = {
 	audience?: Audience;
 	/** The peer's liveness, on a transport that probes it. */
 	liveness?: Getter<Liveness.Liveness>;
+	/** Connect deadline still covering a deferred peer SETUP (client moq-transport). */
+	setupDeadline?: { at: Instant; limit: Duration };
 } & Link;
 
 /**
@@ -90,7 +92,13 @@ export async function pinned(
 	if ("lite" in version) return new Lite.Connection({ url, quic, version: version.lite, ...wiring });
 
 	// The IETF session code loads on demand, since most sessions negotiate lite; the ALPN already
-	// committed to IETF, so fetch it alongside SETUP.
+	// committed to IETF. A client starts without awaiting the server's SETUP so outbound requests
+	// (such as SUBSCRIBE) can go out in the first flight, as Rust's Client::connect does; a server
+	// still awaits the client's SETUP before accept() resolves, matching Rust's Server::accept.
+	if (wiring.client) {
+		const { Connection } = await import("../ietf/connection.ts");
+		return new Connection({ ...wiring, url, quic, version: version.ietf });
+	}
 	const [setup, { Connection }] = await Promise.all([
 		exchangeSetup(quic, version.ietf, wiring.implementation, wiring),
 		import("../ietf/connection.ts"),
@@ -163,44 +171,17 @@ export async function exchangeSetup(
 		cost?: Cost;
 	},
 ) {
-	const params = new Ietf.SetupOptions();
-	Ietf.implementationIntoSetup(params, implementation);
-	Ietf.solicitIntoSetup(params);
-	Ietf.hiddenIntoSetup(params);
-	Ietf.activeCountIntoSetup(params);
-	// Only a client presents a connection credential.
-	if (client && token !== undefined) {
-		Ietf.tokenIntoSetup(
-			params,
-			typeof token === "string"
-				? { kind: Ietf.TOKEN_OUT_OF_BAND, value: new TextEncoder().encode(token) }
-				: token,
-		);
-	}
-
-	// One id per session, like the moq-lite connection: nothing in this process forwards
-	// between sessions, so there is nothing for a shared id to detect.
-	const self = randomHop();
-	Ietf.Cluster.intoSetup(params, self);
-	if (cost !== undefined) params.setVarint(Ietf.SetupOption.RelayCost, cost);
-
-	const setupMsg = new Ietf.Setup({ parameters: params });
+	const { self, msg: setupMsg } = buildSetup(implementation, { client, token, cost });
 
 	try {
-		const [writer, { reader, early, parameters }] = await Promise.all([
+		const [writer, { reader, early, peer }] = await Promise.all([
 			sendSetup(transport, version, setupMsg),
-			receiveSetup(transport, version, client),
+			receiveSetup(transport, version, client, self, cost),
 		]);
 		return {
 			control: new Stream({ writer, reader }),
 			early,
-			solicit: Ietf.solicitFromSetup(parameters),
-			hidden: Ietf.hiddenFromSetup(parameters),
-			activeCount: Ietf.activeCountFromSetup(parameters),
-			cluster: { self, peer: Ietf.Cluster.fromSetup(parameters) },
-			peerImplementation: Ietf.implementationFromSetup(parameters),
-			// RELAY_COST is directional: the peer's prices what we pull from it, unless we priced it.
-			linkCost: cost ?? parameters.getVarint(Ietf.SetupOption.RelayCost) ?? Cost.link,
+			...peer,
 		};
 	} catch (err) {
 		// A SETUP we refuse closes with the code the draft names for it.
@@ -224,7 +205,13 @@ async function sendSetup(transport: WebTransport, version: Ietf.IetfVersion, set
  * session to classify once it starts: the drafts say to buffer early data rather than
  * reject it. QUIC stream credit bounds how many can pile up.
  */
-async function receiveSetup(transport: WebTransport, version: Ietf.IetfVersion, client: boolean) {
+async function receiveSetup(
+	transport: WebTransport,
+	version: Ietf.IetfVersion,
+	client: boolean,
+	self: ReturnType<typeof buildSetup>["self"],
+	cost?: Cost,
+) {
 	const uniReader = transport.incomingUnidirectionalStreams.getReader() as ReadableStreamDefaultReader<
 		ReadableStream<Uint8Array>
 	>;
@@ -261,24 +248,8 @@ async function receiveSetup(transport: WebTransport, version: Ietf.IetfVersion, 
 	}
 
 	await reader.u53(); // the SETUP type, peeked above
-	const setup = await Ietf.Setup.decode(reader, version);
-	// Option types and varint values, but only lengths for byte options: no credential.
-	const vars = [...setup.parameters.vars].map(([kind, value]) => `0x${kind.toString(16)}=${value}`);
-	const bytes = [...setup.parameters.bytes].map(([kind, value]) => `0x${kind.toString(16)}:${value.length}B`);
-	console.debug(`peer SETUP options: vars=[${vars.join(", ")}] bytes=[${bytes.join(", ")}]`);
-
-	// A server sends neither PATH nor AUTHORITY (draft-22 sections 9.1.1 and 9.1.2).
-	if (client && setup.parameters.getBytes(Ietf.SetupOption.Path) !== undefined) {
-		throw new ProtocolViolation("server SETUP carries PATH", { code: IetfSessionCode.InvalidPath });
-	}
-	if (client && setup.parameters.getBytes(Ietf.SetupOption.Authority) !== undefined) {
-		throw new ProtocolViolation("server SETUP carries AUTHORITY", { code: IetfSessionCode.InvalidAuthority });
-	}
-	// Nothing here uses the peer's token, but one that cannot be decoded still closes the
-	// session (draft-22 section 8.9).
-	Ietf.tokenFromSetup(setup.parameters);
-
-	return { reader, early, parameters: setup.parameters };
+	const peer = await decodePeerSetup(reader, version, client, self, cost);
+	return { reader, early, peer };
 }
 
 /** Whether SETUP selecting `version` ends the SETUP stream, the session continuing as its ALPN would. */

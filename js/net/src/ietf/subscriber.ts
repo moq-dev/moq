@@ -69,6 +69,7 @@ import {
 	statusDefined,
 } from "./object.ts";
 import { Parameters } from "./parameters.ts";
+import type { PeerSetup } from "./peer.ts";
 import { DEFAULT_WIRE, fromWire, toWire } from "./priority.ts";
 import type { Properties } from "./properties.ts";
 import { type Publish, PublishDone, PublishDoneStatus, publishDoneClean } from "./publish.ts";
@@ -264,8 +265,8 @@ export class Subscriber {
 	// their request is off the wire.
 	#announcedConsumers = new Map<announce.Producer, Asking>();
 
-	// Whether the peer understands the HIDDEN parameter (MoQ Hidden).
-	#hidden: boolean;
+	// What the peer's SETUP declared, awaited only where a negotiated option is needed.
+	#peerSetup: Promise<PeerSetup | undefined>;
 
 	// Whether this session's routes rank last: the session departs or its peer went stale.
 	#draining: Getter<boolean>;
@@ -293,6 +294,7 @@ export class Subscriber {
 		quic,
 		cluster,
 		hidden = false,
+		peerSetup,
 		goaway,
 		liveness,
 		work,
@@ -310,6 +312,8 @@ export class Subscriber {
 		cluster?: Cluster.Hops;
 		/** Whether the peer understands the HIDDEN parameter (MoQ Hidden). */
 		hidden?: boolean;
+		/** Deferred peer SETUP, resolved once the peer's SETUP stream is read. */
+		peerSetup?: Promise<PeerSetup | undefined>;
 		/** Settles when the session departs, by the peer's GOAWAY or our leaving, which ranks its routes last. */
 		goaway?: GetPromise<Goaway>;
 		/** The peer's liveness, on a transport that probes it: stale ranks routes last until heard. */
@@ -331,7 +335,14 @@ export class Subscriber {
 		this.#quic = quic;
 		this.#announceSlots = new Slots(limits.announces, { quic, reason: "too many announcements" });
 		this.#cluster = cluster;
-		this.#hidden = hidden;
+		this.#peerSetup =
+			peerSetup ??
+			Promise.resolve({
+				hidden,
+				activeCount: false,
+				cluster,
+				linkCost: link.cost,
+			});
 		this.#work = work ?? new Count();
 		this.#announcing = announcing ?? new Count();
 		this.#grant = grant;
@@ -347,6 +358,11 @@ export class Subscriber {
 		// Let go once the session ends: a caller may hold its `liveness` long after.
 		const stop = this.#draining.subscribe(() => this.#redrain());
 		void quic?.closed.then(stop, stop);
+	}
+
+	#applyPeer(peer: PeerSetup): void {
+		this.#cluster = peer.cluster;
+		this.#link = { cost: peer.linkCost, priority: this.#link.priority };
 	}
 
 	// A route ranks below every available one, at its real cost, while this session drains.
@@ -445,7 +461,7 @@ export class Subscriber {
 		// The last reader leaving ends the stream, which cancels the request.
 		closeUnwanted(announced);
 
-		filter.gone = this.#runAnnounced(announced, prefix, filter.hidden && this.#hidden, blockers).finally(() => {
+		filter.gone = this.#runAnnounced(announced, prefix, filter.hidden, blockers).finally(() => {
 			this.#announcedConsumers.delete(announced);
 			announced.close();
 		});
@@ -560,7 +576,7 @@ export class Subscriber {
 	async #runAnnounced(
 		announced: announce.Producer,
 		prefix: Path.Valid,
-		hidden: boolean,
+		wantHidden: boolean,
 		blockers: Promise<void>[],
 	): Promise<void> {
 		const version = this.#session.version;
@@ -598,6 +614,16 @@ export class Subscriber {
 		if (blockers.length > 0) {
 			await race([Promise.allSettled(blockers), announced.closed]);
 			if (announced.closed.peek() !== undefined) return;
+		}
+
+		// Sending HIDDEN to a peer that did not declare MoQ Hidden fails decoding there, so
+		// wait for its SETUP when hidden routes are asked for, as Rust's `poll_subscribe_namespace` does.
+		let hidden = false;
+		if (wantHidden) {
+			const peer = await race([this.#peerSetup, announced.closed.then(() => undefined)]);
+			if (!peer || announced.closed.peek() !== undefined) return;
+			this.#applyPeer(peer);
+			hidden = peer.hidden;
 		}
 
 		// A consumer that leaves while waiting on request-ID credit takes no ID, so a granted one
@@ -668,6 +694,7 @@ export class Subscriber {
 				const renewals = this.#renewNamespace(request, token);
 
 				// Loop reading Namespace/NamespaceDone entries
+				let peerApplied = wantHidden;
 				const readLoop = (async () => {
 					for (;;) {
 						if (initial === 0) announced.synced();
@@ -683,6 +710,12 @@ export class Subscriber {
 						const msgType = framed.type;
 
 						if (msgType === SubscribeNamespaceEntry.id) {
+							if (!peerApplied) {
+								const peer = await race([this.#peerSetup, announced.closed.then(() => undefined)]);
+								if (!peer || released) break;
+								this.#applyPeer(peer);
+								peerApplied = true;
+							}
 							const entry = await SubscribeNamespaceEntry.decode(framed.reader, version, {
 								cluster: Cluster.negotiated(this.#cluster),
 							});
@@ -1941,6 +1974,9 @@ export class Subscriber {
 	}
 
 	async #runPublishNamespace(msg: PublishNamespace, request: RequestStream) {
+		const peer = await race([this.#peerSetup, request.ended.then(() => undefined)]);
+		if (!peer) return;
+		this.#applyPeer(peer);
 		if (Namespace.reserved(msg.trackNamespace, this.#session.version)) {
 			await refuseReserved(request);
 			return;

@@ -25,7 +25,7 @@ import {
 	unauthorized,
 } from "../error.ts";
 import type * as group from "../group.ts";
-import type { Hop, WireRoute } from "../hop.ts";
+import { Cost, type Hop, type WireRoute } from "../hop.ts";
 import {
 	claiming,
 	datagramTrackInfo,
@@ -71,6 +71,7 @@ import * as Message from "./message.ts";
 import * as Namespace from "./namespace.ts";
 import { encodeFetchEnd, FetchFrame, Frame, Group as GroupMessage, timestampObjectId } from "./object.ts";
 import { type MessageLocation, Parameters } from "./parameters.ts";
+import type { PeerSetup } from "./peer.ts";
 import { fromWire, toWire } from "./priority.ts";
 import * as Properties from "./properties.ts";
 import { PublishDone, PublishDoneStatus } from "./publish.ts";
@@ -420,6 +421,8 @@ export class Publisher {
 	#hidden: boolean;
 	// Whether a SUBSCRIBE_NAMESPACE's REQUEST_OK counts the NAMESPACEs that follow it (MoQ Active Count).
 	#activeCount: boolean;
+	// What the peer's SETUP declared, awaited before advertising or answering namespace subscriptions.
+	#peerSetup: Promise<PeerSetup | undefined>;
 
 	// The origin this session serves, borrowed: it outlives the session, and closing the
 	// session leaves its broadcasts alone. Namespaces go out as an unsolicited
@@ -466,6 +469,7 @@ export class Publisher {
 		hidden = false,
 		activeCount = false,
 		cluster,
+		peerSetup,
 		grant = new Signal<Grant | undefined>(undefined),
 		auth,
 		audience,
@@ -485,6 +489,8 @@ export class Publisher {
 		activeCount?: boolean;
 		/** The Hop IDs the SETUP exchange settled (MoQ Cluster). */
 		cluster?: Cluster.Hops;
+		/** Deferred peer SETUP, resolved once the peer's SETUP stream is read. */
+		peerSetup?: Promise<PeerSetup | undefined>;
 		/** The union of our tokens' grants, which bounds what we publish. */
 		grant?: Getter<Grant | undefined>;
 		/** This session's tokens, which a route names for its request to carry. */
@@ -509,6 +515,22 @@ export class Publisher {
 		this.#hidden = hidden;
 		this.#activeCount = activeCount;
 		this.#advert = Cluster.advertise(cluster);
+		this.#peerSetup =
+			peerSetup ??
+			Promise.resolve({
+				solicit: requiresSolicitation,
+				hidden,
+				activeCount,
+				cluster,
+				linkCost: Cost.zero,
+			});
+	}
+
+	#applyPeer(peer: PeerSetup): void {
+		this.#requiresSolicitation = peer.solicit ?? false;
+		this.#hidden = peer.hidden;
+		this.#activeCount = peer.activeCount;
+		this.#advert = Cluster.advertise(peer.cluster);
 	}
 
 	/** The origin owns broadcasts; transport teardown ends this publisher's served requests. @internal */
@@ -2183,6 +2205,13 @@ export class Publisher {
 			return;
 		}
 		if (this.#withdrawal.closing.peek()) return;
+		const peer = await race([
+			this.#peerSetup,
+			this.#withdrawal.closing.then(() => undefined),
+			request.ended.then(() => undefined),
+		]);
+		if (!peer || this.#withdrawal.closing.peek()) return;
+		this.#applyPeer(peer);
 		const version = this.#session.version;
 		let prefix = msg.namespace;
 
@@ -2333,6 +2362,18 @@ export class Publisher {
 
 	async #runPublishNamespaces() {
 		if (this.#withdrawal.closing.peek()) return;
+		// The origin outlives the session and its signal never ends, so this loop needs the
+		// session's own ending to stop: without it a closed connection leaves the loop parked
+		// on a shared origin forever, waking on someone else's publish to fail on a dead
+		// transport. `runSubscribeNamespace` gets this from the stream the peer asked on; an
+		// unsolicited loop has no stream of its own, so the session is what it watches.
+		const closed = this.#quic.closed.then(
+			() => undefined,
+			() => undefined,
+		);
+		const peer = await race([this.#peerSetup, this.#withdrawal.closing.then(() => undefined), closed]);
+		if (!peer || this.#withdrawal.closing.peek()) return;
+		this.#applyPeer(peer);
 		if (this.#requiresSolicitation) {
 			// The peer asked to be told on request; runSubscribeNamespace answers it.
 			return;
@@ -2347,16 +2388,6 @@ export class Publisher {
 			held: (path) => requests.get(path)?.auth,
 			carry: (auth) => this.#carry(auth),
 		};
-
-		// The origin outlives the session and its signal never ends, so this loop needs the
-		// session's own ending to stop: without it a closed connection leaves the loop parked
-		// on a shared origin forever, waking on someone else's publish to fail on a dead
-		// transport. `runSubscribeNamespace` gets this from the stream the peer asked on; an
-		// unsolicited loop has no stream of its own, so the session is what it watches.
-		const closed = this.#quic.closed.then(
-			() => undefined,
-			() => undefined,
-		);
 
 		const cursor = new RouteCursor();
 		const resetGrant = changes(this.#grant)?.subscribe(() => cursor.reset());

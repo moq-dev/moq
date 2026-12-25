@@ -1,4 +1,4 @@
-import { Duration } from "@moq/clock";
+import { Duration, type Instant, now, sleep } from "@moq/clock";
 import { type GetPromise, type Getter, Once, race, Signal } from "@moq/signals";
 import * as announce from "../announced.ts";
 import type * as Auth from "../auth.ts";
@@ -7,18 +7,32 @@ import type { Audience } from "../bandwidth.ts";
 import type * as Broadcast from "../broadcast.ts";
 import { DirectBroadcasts } from "../connection/direct.ts";
 import type { Goaway } from "../connection/goaway.ts";
-import type { Carried } from "../connection/handshake.ts";
+import type { Carried, SessionProps } from "../connection/handshake.ts";
 import type { Liveness } from "../connection/liveness.ts";
 import type { Session } from "../connection/session.ts";
 import { detect, type Probe, type Stats, transportStats } from "../connection/stats.ts";
 import { type Transport, transportOf } from "../connection/transport.ts";
-import { closeReason, error, fromClose, ProtocolViolation, StreamCode, StreamError, sessionClosed } from "../error.ts";
-import { Cost } from "../hop.ts";
+import {
+	ConnectTimeout,
+	closeReason,
+	error,
+	fromClose,
+	ProtocolViolation,
+	peerEnded,
+	SETUP_CLOSE_GRACE,
+	SessionCode,
+	StreamCode,
+	StreamError,
+	sessionClosed,
+} from "../error.ts";
+import { Cost, type Hop, randomHop } from "../hop.ts";
+import { IMPLEMENTATION } from "../implementation.ts";
 import type { Consumer as OriginConsumer } from "../origin.ts";
 import * as Path from "../path.ts";
-import { type Reader, Readers, type Stream } from "../stream.ts";
+import { type Reader, Readers, type Stream, Writer } from "../stream.ts";
 import { Count } from "../util/count.ts";
 import { withTimeout } from "../util/timeout.ts";
+import { after } from "../util/timer.ts";
 import { Budget } from "../util/yield.ts";
 import { registerWire } from "../wire.ts";
 import * as Cluster from "./cluster.ts";
@@ -27,11 +41,13 @@ import { Fetch, FetchHeader } from "./fetch.ts";
 import { GoAway } from "./goaway.ts";
 import * as Message from "./message.ts";
 import { Group } from "./object.ts";
+import { buildSetup, decodePeerSetup, type PeerSetup } from "./peer.ts";
 import { Publish } from "./publish.ts";
 import { PublishNamespace } from "./publish_namespace.ts";
 import { Publisher } from "./publisher.ts";
 import { malformed, refuse } from "./request_stream.ts";
 import { NativeSession } from "./session.ts";
+import { Setup } from "./setup.ts";
 import { Subscribe, SubscribeUpdate } from "./subscribe.ts";
 import { SUBSCRIBE_TRACKS_ID, SubscribeNamespace } from "./subscribe_namespace.ts";
 import { Subscriber } from "./subscriber.ts";
@@ -108,8 +124,27 @@ export class Connection implements Session {
 	// Broadcasts consumed directly, shared per path and ended with the session.
 	#direct = new DirectBroadcasts();
 
-	// The Hop IDs this session declared; see {@link Cluster}.
-	#cluster?: Cluster.Hops;
+	// Our Hop ID, advertised in our SETUP and used to detect loops in peer announcements.
+	#selfHop: Hop;
+
+	// Our link price, declared in our SETUP and winning over the peer's RELAY_COST.
+	#cost?: Cost;
+
+	// Whether the peer's single SETUP stream has been claimed (either pre-read or on the wire).
+	#setupSeen: boolean;
+
+	// What the peer's SETUP declared, or undefined if the session closed before it arrived.
+	#peerSetup = Promise.withResolvers<PeerSetup | undefined>();
+	#peerSetupSettled = false;
+
+	// Our outgoing SETUP stream writer, kept open for GOAWAY and monitored for peer STOP_SENDING.
+	#setupWriter = Promise.withResolvers<Writer | undefined>();
+
+	// Deferred outgoing SETUP parameters when constructed without a pre-read control stream.
+	#pendingSetup?: { implementation: string; token?: SessionProps["token"]; cost?: Cost };
+
+	// Disarms the connect deadline once the peer's deferred SETUP arrives or the session ends.
+	#disarmSetupTimeout?: () => void;
 
 	// The peer's GOAWAY, read off its SETUP stream.
 	#goaway = new Once<Goaway>();
@@ -125,8 +160,10 @@ export class Connection implements Session {
 	// How the session ended: `fromClose` of the transport's close, settled after auth lets go of it.
 	#closed = new Once<Error | null>();
 
+	#peerImplementation = Promise.withResolvers<string | undefined>();
+
 	/** The implementation the peer advertised; see {@link Session.peerImplementation}. */
-	readonly peerImplementation: Promise<string | undefined>;
+	readonly peerImplementation = this.#peerImplementation.promise;
 
 	/**
 	 * Creates a new Connection instance.
@@ -156,13 +193,18 @@ export class Connection implements Session {
 		peerImplementation,
 		liveness,
 		linkCost,
+		cost,
 		priority = 0,
 		carry,
+		token,
+		implementation,
+		setupDeadline,
 		audience,
 	}: {
 		url: URL;
 		quic: WebTransport;
-		control: Stream;
+		/** The pre-read SETUP stream (tests), or omitted to exchange SETUP asynchronously. */
+		control?: Stream;
 		version: IetfVersion;
 		/** Whether this peer initiated the session, selecting the even request-ID space. */
 		client: boolean;
@@ -189,10 +231,18 @@ export class Connection implements Session {
 		liveness?: Getter<Liveness>;
 		/** What crossing this link costs, which the SETUP exchange settled. Defaults to free. */
 		linkCost?: Cost;
+		/** Our price for this link, declared as RELAY_COST in our SETUP and winning over the peer's. */
+		cost?: Cost;
 		/** This link's rank, which every route the peer sends carries. Defaults to 0. */
 		priority?: number;
 		/** What this dialer's requests carry as the session credential. */
 		carry?: Carried;
+		/** The connection credential our SETUP carries (clients only). */
+		token?: SessionProps["token"];
+		/** The implementation our SETUP advertises; defaults to this library's, empty sends nothing. */
+		implementation?: string;
+		/** Connect deadline covering a deferred peer SETUP (client moq-transport). */
+		setupDeadline?: { at: Instant; limit: Duration };
 		/** The connection whose allocator counts the subscriptions this session serves. */
 		audience?: Audience;
 	}) {
@@ -203,12 +253,43 @@ export class Connection implements Session {
 		detect(this, quic);
 		this.#quic = quic;
 		this.#client = client;
+		this.#cost = cost;
+		this.#selfHop = cluster?.self ?? randomHop();
 		this.#peerIds = { kind: "open", next: client ? 1n : 0n };
-		this.peerImplementation = Promise.resolve(peerImplementation);
 
 		this.#session = new NativeSession(quic, version, client);
-		// The SETUP stream only carries GOAWAY from here on.
-		void this.#runGoAway(control, version);
+
+		if (control) {
+			this.#setupSeen = true;
+			this.#resolvePeerSetup({
+				solicit,
+				hidden,
+				activeCount,
+				cluster,
+				linkCost: linkCost ?? Cost.zero,
+				peerImplementation,
+			});
+			this.#setupWriter.resolve(control.writer);
+			// The SETUP stream only carries GOAWAY from here on.
+			void this.#runGoAway(control.reader, version, control.writer);
+		} else {
+			this.#setupSeen = false;
+			this.#pendingSetup = {
+				implementation: implementation ?? IMPLEMENTATION,
+				token,
+				cost,
+			};
+			// Keep the caller's connect deadline armed until the server's SETUP arrives so a
+			// silent server that never answers SETUP still fails with ConnectTimeout.
+			if (client && setupDeadline) {
+				const remaining = setupDeadline.at.since(now());
+				this.#disarmSetupTimeout = after(remaining, () => {
+					if (this.#peerSetupSettled || this.#phase.kind === "closed") return;
+					this.#setClosed(new ConnectTimeout(setupDeadline.limit));
+					this.#close({ closeCode: SessionCode.Timeout, reason: "SETUP timed out" });
+				});
+			}
+		}
 
 		// What the peer's connection credential earns by default: publishing anything to us,
 		// since we consume on demand, and subscribing to whatever we publish.
@@ -220,16 +301,22 @@ export class Connection implements Session {
 			},
 			handle,
 			draining: () => this.#goaway.peek() !== undefined || this.#phase.kind !== "open",
+			// Without a pre-read peer SETUP, the server's SETUP is what accepts our connection credential.
+			awaiting: client && !control,
 		});
 		// Each request also carries the session credential, for a peer that reads tokens only there.
 		if (client && carry) this.#auth.carry(carry.token, carry.pinned);
 		// Left before anything observes the close, so a successor on the same handle never
 		// finds this session still active.
-		const leave = () => this.#auth.close();
+		const leave = () => {
+			this.#auth.close();
+			this.#resolvePeerSetup(undefined);
+			this.#setupWriter.resolve(undefined);
+		};
 		void quic.closed.then(leave, leave);
 		void quic.closed.then(
-			(info) => this.#closed.set(fromClose(info)),
-			(err: unknown) => this.#closed.set(error(err)),
+			(info) => this.#setClosed(fromClose(info)),
+			(err: unknown) => this.#setClosed(error(err)),
 		);
 
 		this.#auth.violated.subscribe((err) => {
@@ -244,12 +331,12 @@ export class Connection implements Session {
 			hidden,
 			activeCount,
 			cluster,
+			peerSetup: this.#peerSetup.promise,
 			grant: this.#auth.scope,
 			auth: this.#auth,
 			audience,
 			work: this.#work,
 		});
-		this.#cluster = cluster;
 		this.#goaway.changed((goaway) => {
 			if (goaway && this.#departing.peek() === undefined) this.#departing.set(goaway);
 		});
@@ -258,6 +345,7 @@ export class Connection implements Session {
 			quic,
 			cluster,
 			hidden,
+			peerSetup: this.#peerSetup.promise,
 			goaway: this.#departing,
 			liveness,
 			work: this.#work,
@@ -285,10 +373,13 @@ export class Connection implements Session {
 					this.#peerIds = { kind: "frozen", next: requestId };
 				}
 				const msg = new GoAway({ newSessionUri: "", requestId });
-				// The session may close before the peer reads the drain signal.
-				Message.write(control.writer, GoAway.id, msg, version).catch((err: unknown) =>
-					console.debug("failed to send GOAWAY:", err),
-				);
+				// The session may close before SETUP finishes or before the peer reads the drain signal.
+				void this.#setupWriter.promise
+					.then((writer) => {
+						if (!writer || this.#phase.kind === "closed") return;
+						return Message.write(writer, GoAway.id, msg, version);
+					})
+					.catch((err: unknown) => console.debug("failed to send GOAWAY:", err));
 			},
 			work: this.#work,
 			announcing: this.#announcing,
@@ -297,6 +388,39 @@ export class Connection implements Session {
 
 		void this.closed.then(() => this.#direct.end());
 		void this.#run(early);
+	}
+
+	#setClosed(value: Error | null): void {
+		if (this.#closed.peek() === undefined) this.#closed.set(value);
+	}
+
+	#resolvePeerSetup(peer: PeerSetup | undefined): void {
+		if (this.#peerSetupSettled) return;
+		this.#peerSetupSettled = true;
+		this.#disarmSetupTimeout?.();
+		this.#disarmSetupTimeout = undefined;
+		this.#peerSetup.resolve(peer);
+		this.#peerImplementation.resolve(peer?.peerImplementation);
+	}
+
+	// On native WebTransport, a browser can surface a closing session's streams as code-0
+	// resets before CONNECTION_CLOSE arrives. Wait briefly for `quic.closed` before closing
+	// locally so a local PROTOCOL_VIOLATION or clean close never overwrites the peer's code
+	// (such as Unauthorized).
+	async #peerClosing(): Promise<boolean> {
+		const disarm = new AbortController();
+		try {
+			const outcome = await race([
+				this.#quic.closed.then(
+					() => "closed" as const,
+					() => "closed" as const,
+				),
+				sleep(SETUP_CLOSE_GRACE, { signal: disarm.signal }).then(() => "open" as const),
+			]);
+			return outcome === "closed";
+		} finally {
+			disarm.abort();
+		}
 	}
 
 	/** Snapshot the transport's counters; see {@link Session.stats}. */
@@ -340,6 +464,8 @@ export class Connection implements Session {
 		if (this.#phase.kind === "closed") return;
 		this.#phase = { kind: "closed" };
 
+		this.#resolvePeerSetup(undefined);
+		this.#setupWriter.resolve(undefined);
 		this.#publisher.close();
 		this.#auth.close();
 
@@ -371,6 +497,7 @@ export class Connection implements Session {
 				this.#runDatagrams(),
 				this.#publisher.runPublishNamespaces(),
 			];
+			if (this.#pendingSetup) tasks.push(this.#sendSetup(this.#pendingSetup));
 			// Report a publication our grant never covers, once the peer has answered the
 			// credential we presented at setup.
 			if (this.#client) tasks.push(this.#publisher.runEnforce(this.#auth.setupAnswered(), this.#auth));
@@ -380,12 +507,49 @@ export class Connection implements Session {
 				console.error("fatal error running connection", err);
 			}
 		} finally {
+			this.#resolvePeerSetup(undefined);
+			this.#setupWriter.resolve(undefined);
 			// A graceful close owns the teardown while it drains. runPublishNamespaces is
 			// a tracked withdrawal, so a failure in it ends this driver while close() is
 			// still waiting on the sibling loops; closing here would drop their
 			// withdrawals. close() aborts once its barrier settles or the deadline hits.
 			if (this.#phase.kind !== "closing") this.#close();
 		}
+	}
+
+	// Open our SETUP uni stream, write SETUP, and keep it open for GOAWAY while watching for peer STOP_SENDING.
+	async #sendSetup(params: { implementation: string; token?: SessionProps["token"]; cost?: Cost }): Promise<void> {
+		const version = this.#session.version;
+		const { msg } = buildSetup(params.implementation, {
+			client: this.#client,
+			token: params.token,
+			cost: params.cost,
+			self: this.#selfHop,
+		});
+		let writer: Writer;
+		try {
+			writer = await Writer.open(this.#quic, { version });
+			await Message.write(writer, Setup.id, msg, version);
+		} catch (err) {
+			this.#setupWriter.resolve(undefined);
+			if (this.#phase.kind === "closed" || sessionClosed(err)) return;
+			if (peerEnded(this.#quic, err) && (await this.#peerClosing())) return;
+			throw err;
+		}
+		this.#setupWriter.resolve(writer);
+		const stopped = writer.closed.then(
+			() => ({ kind: "stopped" as const, err: undefined }),
+			(err: unknown) => ({ kind: "stopped" as const, err }),
+		);
+		const closed = this.#quic.closed.then(
+			() => ({ kind: "closed" as const }),
+			() => ({ kind: "closed" as const }),
+		);
+		const outcome = await race([stopped, closed]);
+		if (outcome.kind !== "stopped" || this.#phase.kind === "closed") return;
+		if (sessionClosed(outcome.err)) return;
+		if (peerEnded(this.#quic, outcome.err) && (await this.#peerClosing())) return;
+		this.#violated(new ProtocolViolation("control stream stopped"));
 	}
 
 	/** The paths announced at or beneath `prefix`, each present or absent; see {@link Session.announced}. */
@@ -481,8 +645,10 @@ export class Connection implements Session {
 
 			// Subscriber handles incoming notifications
 			case BigInt(PublishNamespace.id): {
+				const peer = await this.#peerSetup.promise;
+				if (!peer) break;
 				const decoded = PublishNamespace.decode(stream.reader, this.#session.version, {
-					cluster: Cluster.negotiated(this.#cluster),
+					cluster: Cluster.negotiated(peer.cluster),
 				});
 				const msg = await this.#request(stream, "publish_namespace", decoded);
 				if (!msg) break;
@@ -624,6 +790,24 @@ export class Connection implements Session {
 			return;
 		}
 
+		// The peer's single SETUP stream, which then carries its GOAWAYs.
+		if (type === BigInt(Setup.id)) {
+			if (this.#setupSeen) throw new ProtocolViolation("duplicate SETUP");
+			this.#setupSeen = true;
+			let peer: PeerSetup;
+			try {
+				peer = await decodePeerSetup(stream, version, this.#client, this.#selfHop, this.#cost);
+			} catch (err) {
+				const raw = err instanceof ProtocolViolation ? err.cause : err;
+				if (peerEnded(this.#quic, raw) && (await this.#peerClosing())) return;
+				throw err;
+			}
+			this.#resolvePeerSetup(peer);
+			this.#auth.accept();
+			await this.#runGoAway(stream, version);
+			return;
+		}
+
 		// Anything else is unknown, and a second SETUP is a violation too.
 		throw new ProtocolViolation(`unknown uni stream type: 0x${type.toString(16)}`);
 	}
@@ -634,14 +818,14 @@ export class Connection implements Session {
 	 * The session keeps serving after a GOAWAY so its groups in flight can finish while the
 	 * caller migrates; only the stream ending closes it here, and any GOAWAY after the first is ignored.
 	 */
-	async #runGoAway(controlStream: Stream, version: IetfVersion) {
+	async #runGoAway(reader: Reader, version: IetfVersion, writer?: Writer) {
 		try {
 			const read = async () => {
 				for (;;) {
-					const done = await controlStream.reader.done();
+					const done = await reader.done();
 					if (done) throw new ProtocolViolation("control stream closed");
 
-					const msg = await this.#readGoAway(controlStream, version).catch((err: unknown) => {
+					const msg = await this.#readGoAway(reader, version).catch((err: unknown) => {
 						throw malformed(err, "setup stream message");
 					});
 					// Only a server may name a new session.
@@ -654,29 +838,36 @@ export class Connection implements Session {
 					if (pause !== undefined) await pause;
 				}
 			};
-			const stopped = controlStream.writer.closed.then(() => {
-				throw new ProtocolViolation("control stream stopped");
-			});
-			await race([read(), stopped]);
+			if (writer) {
+				const stopped = writer.closed.then(() => {
+					throw new ProtocolViolation("control stream stopped");
+				});
+				await race([read(), stopped]);
+			} else {
+				await read();
+			}
 		} catch (err) {
-			if (this.#phase.kind !== "closed" && !sessionClosed(err))
+			const raw = err instanceof ProtocolViolation ? err.cause : err;
+			if (this.#phase.kind !== "closed" && !sessionClosed(err)) {
+				if (peerEnded(this.#quic, raw) && (await this.#peerClosing())) return;
 				this.#violated(
 					err instanceof ProtocolViolation
 						? err
 						: new ProtocolViolation("control stream failed", { cause: err }),
 				);
+			}
 		} finally {
 			this.#close();
 		}
 	}
 
 	// The setup stream carries nothing but GOAWAY after SETUP.
-	async #readGoAway(controlStream: Stream, version: IetfVersion): Promise<GoAway> {
-		const typeId = await controlStream.reader.u53();
+	async #readGoAway(reader: Reader, version: IetfVersion): Promise<GoAway> {
+		const typeId = await reader.u53();
 		if (typeId !== GoAway.id) {
 			throw new ProtocolViolation(`unexpected message on setup stream: 0x${typeId.toString(16)}`);
 		}
-		return GoAway.decode(controlStream.reader, version);
+		return GoAway.decode(reader, version);
 	}
 
 	/** Settles with the peer's GOAWAY; see {@link Session.draining}. */

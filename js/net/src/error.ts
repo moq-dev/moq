@@ -4,7 +4,7 @@
  * @module
  */
 
-import type { Duration } from "@moq/clock";
+import { Duration } from "@moq/clock";
 import { transportOf } from "./connection/transport.ts";
 import { sharedStreamCode } from "./ietf/error.ts";
 import type { IetfVersion } from "./ietf/version.ts";
@@ -740,6 +740,14 @@ export function peerEnded(quic: WebTransport, err: unknown): boolean {
 	const { source, streamErrorCode } = raw as StreamErrorLike;
 	return source === "stream" && (streamErrorCode === 0 || streamErrorCode === null);
 }
+
+/**
+ * Brief grace for `CONNECTION_CLOSE` to arrive after a stream reset on native WebTransport,
+ * so a local close never overwrites the peer's authoritative close code (e.g. `Unauthorized`).
+ *
+ * @internal
+ */
+export const SETUP_CLOSE_GRACE = Duration.millis(100);
 
 /**
  * Report a failure the session's close caused as the session's own error, which carries the

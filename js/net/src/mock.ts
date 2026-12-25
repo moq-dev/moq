@@ -79,7 +79,7 @@ type StreamSet = Set<(err: Error) => void>;
 /** The data one side writes, queued in order while {@link MockTransport.hold} stalls its delivery. */
 type Held = { queue?: (() => void)[] };
 
-type Written = { first?: number; bytes: number };
+type Written = { first?: number; bytes: number; chunks: Uint8Array[] };
 
 /** How fast a side sends its uni streams, and the delay the queue in front of them holds. */
 export interface Bottleneck {
@@ -206,6 +206,7 @@ function newStream(
 				// Copy each chunk to simulate real WebTransport's kernel-boundary copy.
 				// Without this, Writer's scratch buffer reuse corrupts queued data.
 				const copy = new Uint8Array(chunk);
+				if (written) written.chunks.push(copy);
 				if (held.queue) {
 					// Sent, as into a kernel buffer, but not yet delivered.
 					held.queue.push(() => reader.enqueue(copy));
@@ -465,7 +466,7 @@ export class MockTransport implements WebTransport {
 		// One stream for each direction
 		let written: Written | undefined;
 		if (this.#bidiWrites) {
-			written = { bytes: 0 };
+			written = { bytes: 0, chunks: [] };
 			this.#bidiWrites.push(written);
 		}
 		const c2s = newStream(this.#streams, this.#held, this.#latency, written);
@@ -515,7 +516,7 @@ export class MockTransport implements WebTransport {
 		}
 		let written: Written | undefined;
 		if (this.#uniWrites) {
-			written = { bytes: 0 };
+			written = { bytes: 0, chunks: [] };
 			this.#uniWrites.push(written);
 		}
 		const c2s = newStream(this.#streams, held, this.#latency, written, this.#pipe);
