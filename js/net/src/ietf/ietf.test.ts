@@ -2,15 +2,23 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import type { Installed } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 
-import { ProtocolViolation } from "../error.ts";
+import { ProtocolViolation, SessionCode, StreamCode, StreamError } from "../error.ts";
+import { createMockTransportPair } from "../mock.ts";
 import * as Path from "../path.ts";
-import { type Cursor, Reader, Writer } from "../stream.ts";
+import { Cursor, concat, encodeVarint, Reader, Stream, Writer } from "../stream.ts";
 import { Timescale } from "../time.ts";
 import * as Varint from "../varint.ts";
-import { Fetch } from "./fetch.ts";
+import { wireOf } from "../wire.ts";
+import { Connection } from "./connection.ts";
+import { fromRequestCode, IetfSessionCode, type RequestCondition } from "./error.ts";
+import { Fetch, FetchOk } from "./fetch.ts";
+import { decodeFill } from "./filter.ts";
 import * as GoAway from "./goaway.ts";
 import { framed, unframed } from "./message.test-util.ts";
+import * as Message from "./message.ts";
 import {
+	decodeFetchObject,
+	decodeObjectProperties,
 	EndOfRange,
 	FetchEndOfRange,
 	FetchFrame,
@@ -20,6 +28,7 @@ import {
 	type GroupFlags,
 } from "./object.ts";
 import { Parameters } from "./parameters.ts";
+import * as Properties from "./properties.ts";
 import { Publish, PublishDone } from "./publish.ts";
 import * as Announce from "./publish_namespace.ts";
 import { RequestError, RequestOk } from "./request.ts";
@@ -27,8 +36,9 @@ import * as Setup from "./setup.ts";
 import { SetupOptions } from "./setup_options.ts";
 import * as Subscribe from "./subscribe.ts";
 import * as SubscribeNamespace from "./subscribe_namespace.ts";
+import { MalformedAuthToken, type Token, unique } from "./token.ts";
 import * as Track from "./track.ts";
-import { type IetfVersion, Version } from "./version.ts";
+import { ALPN, type IetfVersion, Version } from "./version.ts";
 
 let installed: Installed;
 beforeEach(() => {
@@ -981,3 +991,234 @@ test.each([["v22", Version.DRAFT_22]] as const)(
 		expect(decoded.groupOrder).toBe("ascending");
 	},
 );
+
+const DRAFTS = [
+	[Version.DRAFT_18, ALPN.DRAFT_18],
+	[Version.DRAFT_20, ALPN.DRAFT_20],
+	[Version.DRAFT_22, ALPN.DRAFT_22],
+	[Version.DRAFT_23, ALPN.DRAFT_23],
+] as const;
+
+/** A session in either role, with the peer's transport and its half of the SETUP stream. */
+async function session(version: IetfVersion, alpn: string, client: boolean) {
+	const pair = createMockTransportPair(alpn);
+	const [quic, remote] = client ? [pair.client, pair.server] : [pair.server, pair.client];
+	const control = await Stream.open(quic, { version });
+	const peer = await Stream.accept(remote, version);
+	if (!peer) throw new Error("no setup stream");
+	const connection = new Connection({ url: new URL("https://example.com/"), quic, control, version, client });
+	return { connection, remote, peer };
+}
+
+/** Concatenated varints, as `version` encodes them. */
+const varints = (version: IetfVersion, ...values: (number | bigint)[]) =>
+	concat(values.map((value) => encodeVarint(value, version)));
+
+const MAX_U64 = (1n << 64n) - 1n;
+
+for (const [version, alpn] of DRAFTS) {
+	for (const client of [true, false]) {
+		const role = client ? "client" : "server";
+		const parity = client ? 1n : 0n;
+
+		// One request each side dispatches through its own decoder, and the one only refused.
+		for (const type of [Track.TrackStatusRequest.id, SubscribeNamespace.SUBSCRIBE_TRACKS_ID]) {
+			const request = async (remote: WebTransport, requestId: bigint) => {
+				const stream = await Stream.open(remote, { version });
+				await stream.writer.u53(type);
+				await Message.encode(stream.writer, async (body) => {
+					await body.u62(requestId);
+					await body.write(varints(version, 1, 1, 0x61, 1, 0x62, 0));
+				});
+				return stream;
+			};
+
+			test(`${alpn} ${role}: request 0x${type.toString(16)} IDs are bounded and of the peer's parity`, async () => {
+				for (const bad of [parity ^ 1n, (1n << 62n) + parity]) {
+					const { connection, remote } = await session(version, alpn, client);
+					await request(remote, bad);
+					expect((await remote.closed).closeCode).toBe(IetfSessionCode.InvalidRequestId);
+					connection.abort();
+				}
+			});
+
+			test(`${alpn} ${role}: request 0x${type.toString(16)} past a cutoff we named is refused`, async () => {
+				const { connection, remote } = await session(version, alpn, client);
+				const answer = async (requestId: bigint) => {
+					const { reader } = await request(remote, requestId);
+					expect(await reader.u53()).toBe(RequestError.id);
+					const { errorCode, retryInterval } = await RequestError.decode(reader, version);
+					return [fromRequestCode(errorCode, "track_status", version), retryInterval > 0n];
+				};
+				const served: [RequestCondition, boolean] =
+					type === Track.TrackStatusRequest.id ? ["does_not_exist", true] : ["not_supported", false];
+				// Only a draft-18 client's GOAWAY names one; anyone else keeps serving a handover.
+				const frozen = client && version === Version.DRAFT_18;
+				try {
+					expect(await answer(parity + 4n)).toEqual(served);
+					wireOf(connection).leave();
+					// Below the cutoff, a reordered request still finishes.
+					expect(await answer(parity + 2n)).toEqual(served);
+					expect(await answer(parity + 6n)).toEqual(frozen ? ["going_away", true] : served);
+				} finally {
+					connection.abort();
+				}
+			});
+		}
+
+		test(`${alpn} ${role}: only a server's GOAWAY may name a new session`, async () => {
+			const { connection, remote, peer } = await session(version, alpn, client);
+			try {
+				const msg = new GoAway.GoAway({ newSessionUri: "https://example.com/next" });
+				await Message.write(peer.writer, GoAway.GoAway.id, msg, version);
+				if (client) expect((await connection.draining).uri).toBe(msg.newSessionUri);
+				else expect((await remote.closed).closeCode).toBe(SessionCode.ProtocolViolation);
+			} finally {
+				connection.abort();
+			}
+		});
+	}
+
+	// The answer fails only the read: the request is cancelled, not reset with a code the draft
+	// gives another meaning, and the session stays up.
+	for (const refused of ["SUBSCRIBE_OK", "TRACK_STATUS_OK", "FETCH_OK"] as const) {
+		test(`${alpn}: a Mandatory Track Property in ${refused} cancels the request`, async () => {
+			const { connection, remote } = await session(version, alpn, true);
+			const mandatory = [...varints(version, 0x4000, 0)];
+			const track = connection.consumeBroadcast("room").track("video");
+			const accept = async (type: number, ok: number, body: number[]) => {
+				const request = await Stream.accept(remote, version);
+				if (!request) throw new Error("no request stream");
+				expect(await request.reader.u53()).toBe(type);
+				await Message.decode(request.reader, (rest) => rest.discard());
+				await request.writer.u53(ok);
+				await request.writer.write(framed(body, version));
+				return request.reader;
+			};
+			const { SubscribeOk } = Subscribe;
+			const { TrackStatusRequest, TrackStatusOk } = Track;
+			const live = refused === "SUBSCRIBE_OK" ? track.subscribe() : undefined;
+			const read = live ? live.closed : track.fetchGroup(1n).catch((err: unknown) => err);
+			try {
+				let reader: Reader;
+				if (refused === "SUBSCRIBE_OK") {
+					reader = await accept(Subscribe.Subscribe.id, SubscribeOk.id, [1, 0, ...mandatory]);
+				} else if (refused === "TRACK_STATUS_OK") {
+					reader = await accept(TrackStatusRequest.id, TrackStatusOk.id, [0, ...mandatory]);
+				} else {
+					await accept(TrackStatusRequest.id, TrackStatusOk.id, [0]);
+					const end = version === Version.DRAFT_23 ? [] : [0, 1, 0];
+					reader = await accept(Fetch.id, FetchOk.idFor(version), [...end, 0, ...mandatory]);
+				}
+				expect(await read).toMatchObject({ code: StreamCode.NotSupported });
+				await expect(reader.closed).rejects.toMatchObject({ code: StreamCode.Cancel });
+				expect(connection.closed.peek()).toBeUndefined();
+			} finally {
+				live?.close();
+				connection.abort();
+			}
+		});
+	}
+
+	test(`${alpn}: SUBSCRIBE_OK, FETCH_OK and TRACK_STATUS_OK report a Mandatory Track Property`, async () => {
+		const sealed = varints(version, 0x7ffe, 0);
+		for (const [block, mandatory] of [
+			[varints(version, 0x3ffe, 0), undefined],
+			[varints(version, 0x4000, 0), 0x4000n],
+			[varints(version, 0x7fff, 0), 0x7fffn],
+			[varints(version, 0x8000, 0), undefined],
+			[concat([varints(version, 0x0b, sealed.length), sealed]), 0x7ffen],
+		] as const) {
+			const read = (head: number[]) => new Reader(undefined, framed([...head, ...block], version), version);
+			const fetch = version === Version.DRAFT_23 ? [0] : [0, 0, 0, 0];
+			for (const { properties } of [
+				await Subscribe.SubscribeOk.decode(read([1, 0]), version),
+				await FetchOk.decode(read(fetch), version),
+				await Track.TrackStatusOk.decode(read([0]), version),
+			])
+				expect(properties.mandatory).toBe(mandatory);
+		}
+	});
+
+	test(`${alpn}: Track Properties and parameters are bounded`, async () => {
+		const properties = (bytes: Uint8Array) => Properties.decode(new Reader(undefined, bytes, version));
+		// Unknown properties may repeat, so only their count is bounded.
+		const repeated = (count: number) => varints(version, 0x100, 0, ...new Array((count - 1) * 2).fill(0));
+		await properties(repeated(64));
+		await expect(properties(repeated(65))).rejects.toThrow("too many");
+		await expect(properties(varints(version, MAX_U64 - 1n, 0, 2, 0))).rejects.toThrow("64 bits");
+		const sealed = varints(version, MAX_U64 - 1n, 0, 2, 0);
+		await expect(properties(concat([varints(version, 0x0b, sealed.length), sealed]))).rejects.toThrow("64 bits");
+
+		for (const value of [0, 1]) await properties(varints(version, 0x30, value));
+		await expect(properties(varints(version, 0x30, 2))).rejects.toThrow("DYNAMIC_GROUPS");
+		await expect(properties(varints(version, 0x30, 1, 0, 1))).rejects.toThrow("repeated");
+
+		const parameters = (bytes: Uint8Array) => Parameters.decode(new Reader(undefined, bytes, version), version);
+		// Distinct AUTHORIZATION TOKENs, the one parameter every request may repeat.
+		const tokens = (count: number) =>
+			varints(version, count, ...Array.from({ length: count }, (_, i) => [i === 0 ? 3 : 0, 3, 3, 0, i]).flat());
+		expect((await parameters(tokens(64))).tokens).toHaveLength(64);
+		await expect(parameters(tokens(65))).rejects.toThrow("too many");
+		await expect(parameters(varints(version, 2, 0x02, 0, MAX_U64, 0))).rejects.toThrow("64 bits");
+	});
+
+	test(`${alpn}: object properties that hold one value cannot repeat, sealed or not`, () => {
+		const read = (bytes: Uint8Array) => decodeObjectProperties(new Cursor(bytes, version));
+		for (const id of [0x3c, 0x3e, 0x40b6e, 0x40b72, 0x40b74]) {
+			const once = varints(version, id, 0);
+			read(once);
+			const seal = concat([varints(version, 0x0b, once.length), once]);
+			for (const twice of [
+				concat([once, varints(version, 0, 0)]),
+				concat([seal, varints(version, id - 0x0b, 0)]),
+			]) {
+				expect(() => read(twice)).toThrow(StreamError);
+			}
+		}
+		expect(() => read(varints(version, MAX_U64 - 1n, 0, 2, 0))).toThrow("64 bits");
+	});
+
+	test(`${alpn}: only draft-18 lacks End of Timed-Out Range`, () => {
+		const read = () => decodeFetchObject(new Cursor(varints(version, EndOfRange.TimedOut, 7, 3), version));
+		if (version === Version.DRAFT_18) expect(read).toThrow(ProtocolViolation);
+		else expect(read()).toEqual({ kind: "endOfRange", reason: EndOfRange.TimedOut, group: 7n, object: 3n });
+	});
+
+	test(`${alpn}: a filter's end group fits 64 bits`, async () => {
+		const type = version === Version.DRAFT_20 ? [] : version === Version.DRAFT_18 ? [4] : [3];
+		const read = (delta: bigint) => {
+			const value = varints(version, ...type, MAX_U64 - 1n, 0, delta);
+			const length = version <= Version.DRAFT_20 ? [value.length] : [];
+			const bytes = concat([varints(version, 1, 0x21, ...length), value]);
+			return Parameters.decode(new Reader(undefined, bytes, version), version);
+		};
+		expect((await read(1n)).subscriptionFilter).toMatchObject({ endGroup: MAX_U64 });
+		await expect(read(2n)).rejects.toThrow("64 bits");
+	});
+}
+
+test("FILL_PARAMETERS repeats only Range Filters", () => {
+	for (const [version] of DRAFTS.slice(1)) {
+		for (const id of [0x0a, 0x20]) {
+			decodeFill(varints(version, 1, id, 1), version);
+			expect(() => decodeFill(varints(version, 2, id, 1, 0, 1), version)).toThrow("duplicate");
+		}
+		expect(decodeFill(varints(version, 2, 0x25, 0, 0, 0), version).rangeFilters).toBe(true);
+		expect(() => decodeFill(varints(version, 2, 0x20, 1, MAX_U64, 1), version)).toThrow("64 bits");
+	}
+});
+
+test("AUTHORIZATION TOKENs repeat only with the same type and value", () => {
+	const token = (kind: bigint, ...value: number[]): Token => ({ kind, value: Uint8Array.from(value) });
+	unique([token(0n, 1, 23), token(0n, 12, 3), token(1n, 1, 23), token(0n), token(0n, 0)]);
+	expect(() => unique([token(0n, 1, 23), token(0n), token(0n, 1, 23)])).toThrow(MalformedAuthToken);
+	expect(() => unique([token(0n), token(0n)])).toThrow(MalformedAuthToken);
+});
+
+test("UNSUPPORTED_EXTENSION reads as not supported", () => {
+	for (const [version] of DRAFTS) {
+		for (const kind of ["subscribe", "fetch", "track_status", "publish"] as const)
+			expect(fromRequestCode(0x33, kind, version)).toBe("not_supported");
+	}
+});

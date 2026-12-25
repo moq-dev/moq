@@ -28,6 +28,5 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Fix JS @moq/net IETF control validation, Mandatory Track Properties, and DoS caps](/quest/0.22.0/js-net-ietf-control-and-limits.md) - aligns JS IETF error codes, parameter names, and 64-entry caps before asserting them
 - [Fix JS @moq/net moq-lite validation, consumeBroadcast paths, and NotFound errors](/quest/0.22.0/js-net-lite-validation-and-errors.md) - aligns JS `Group` 27-byte cap before asserting it
 - [Fix Rust wire validation gaps in moq-net and moq-mux LOC](/quest/0.22.0/rs-wire-validation-parity.md) - aligns Rust `CLIENT_SETUP` 128-version cap before asserting it

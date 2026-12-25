@@ -3,9 +3,10 @@ import { decodePayload } from "../payload.ts";
 import type { Cursor, Reader } from "../stream.ts";
 import { asIetf, concat, encodeVarint, Writer } from "../stream.ts";
 import { received, type Timescale, Timestamp } from "../time.ts";
+import { MAX_U64 } from "../util/bigint.ts";
 import { U64 } from "../util/u64.ts";
 import { DEFAULT_WIRE } from "./priority.ts";
-import { type IetfVersion, isDraft23, Version } from "./version.ts";
+import { type IetfVersion, isDraft23, Version, versionName } from "./version.ts";
 
 // Implementation limit for object extension blocks, independent of the IETF draft.
 const MAX_OBJECT_EXTENSIONS = 64 * 1024;
@@ -20,6 +21,9 @@ export function statusDefined(status: number): boolean {
 
 // MOQ Object Property ids. Even types carry bare varints.
 const PRIOR_GROUP_ID_GAP = 0x3cn;
+const PRIOR_OBJECT_ID_GAP = 0x3en;
+/** The Flate extension's Inflated Size. */
+const INFLATED = 0x40b6en;
 const TIMESTAMP_TIE = 0x40b72n;
 const GROUP_FIN = 0x40b74n;
 const IMMUTABLE_PROPERTIES = 0x0bn;
@@ -86,31 +90,45 @@ export function encodeObjectProperties(
  * timing properties, outside or inside Immutable Properties. Every other property is skipped.
  */
 export function decodeObjectProperties(c: Cursor): DecodedObjectProperties {
-	return decodeProperties(c, false);
+	const { groupGap, tie, groupFin } = readProperties(c, {}, false);
+	return { groupGap, tie, groupFin };
 }
 
-function decodeProperties(c: Cursor, immutable: boolean): DecodedObjectProperties {
-	let groupGap: bigint | undefined;
-	let tie: bigint | undefined;
-	let groupFin: boolean | undefined;
-	let sealed = false;
+/** Every property that may appear once, inside Immutable Properties or outside them. */
+interface SeenObjectProperties extends DecodedObjectProperties {
+	/** Checked only for a repeat: a gap shows in the Object IDs themselves. */
+	objectGap?: bigint;
+	/** Checked only for a repeat: we never negotiate compression. */
+	inflated?: bigint;
+	sealed?: boolean;
+}
+
+// Read one property list into `seen`, which the nested Immutable Properties shares.
+function readProperties(c: Cursor, seen: SeenObjectProperties, immutable: boolean): SeenObjectProperties {
 	let prevType = 0n;
 	const malformed = (message: string) => new StreamError(StreamCode.MalformedTrack, { message });
 	while (c.remaining > 0) {
 		const id = prevType + c.u62();
+		if (id > MAX_U64) throw malformed("object property type exceeds 64 bits");
 		prevType = id;
 
 		if (id % 2n === 0n) {
 			const value = c.u62();
 			if (id === PRIOR_GROUP_ID_GAP) {
-				if (groupGap !== undefined) throw malformed("repeated Prior Group ID Gap");
-				groupGap = value;
+				if (seen.groupGap !== undefined) throw malformed("repeated Prior Group ID Gap");
+				seen.groupGap = value;
+			} else if (id === PRIOR_OBJECT_ID_GAP) {
+				if (seen.objectGap !== undefined) throw malformed("repeated Prior Object ID Gap");
+				seen.objectGap = value;
+			} else if (id === INFLATED) {
+				if (seen.inflated !== undefined) throw malformed("repeated Inflated Size");
+				seen.inflated = value;
 			} else if (id === TIMESTAMP_TIE) {
-				if (tie !== undefined) throw malformed("repeated Timestamp Tie");
-				tie = value;
+				if (seen.tie !== undefined) throw malformed("repeated Timestamp Tie");
+				seen.tie = value;
 			} else if (id === GROUP_FIN) {
-				if (groupFin || value !== 0n) throw malformed("invalid GROUP_FIN");
-				groupFin = true;
+				if (seen.groupFin || value !== 0n) throw malformed("invalid GROUP_FIN");
+				seen.groupFin = true;
 			}
 			continue;
 		}
@@ -119,29 +137,16 @@ function decodeProperties(c: Cursor, immutable: boolean): DecodedObjectPropertie
 			c.read(length);
 			continue;
 		}
-		if (immutable || sealed) throw malformed("nested or repeated Immutable Properties");
-		sealed = true;
-		let inner: DecodedObjectProperties;
+		if (immutable || seen.sealed) throw malformed("nested or repeated Immutable Properties");
+		seen.sealed = true;
 		try {
-			inner = c.exact(length, (e) => decodeProperties(e, true));
+			c.exact(length, (inner) => readProperties(inner, seen, true));
 		} catch (err: unknown) {
 			if (err instanceof StreamError) throw err;
 			throw malformed("unreadable Immutable Properties");
 		}
-		if (inner.groupGap !== undefined) {
-			if (groupGap !== undefined) throw malformed("repeated Prior Group ID Gap");
-			groupGap = inner.groupGap;
-		}
-		if (inner.groupFin) {
-			if (groupFin) throw malformed("repeated GROUP_FIN");
-			groupFin = true;
-		}
-		if (inner.tie !== undefined) {
-			if (tie !== undefined) throw malformed("repeated Timestamp Tie");
-			tie = inner.tie;
-		}
 	}
-	return { groupGap, tie, groupFin };
+	return seen;
 }
 
 export interface GroupFlags {
@@ -579,9 +584,9 @@ export class FetchFrame {
 export const EndOfRange = {
 	/** They do not exist. */
 	NonExistent: 0x8c,
-	/** Their state is unknown, which before draft-22 includes a FILL_TIMEOUT running out. */
+	/** Their state is unknown, which before draft-20 includes a FILL_TIMEOUT running out. */
 	Unknown: 0x10c,
-	/** The FILL_TIMEOUT ran out before they arrived, from draft-22. */
+	/** The FILL_TIMEOUT ran out before they arrived, from draft-20. */
 	TimedOut: 0x20c,
 	/** They are gone, from draft-23. */
 	Gone: 0x40c,
@@ -611,11 +616,8 @@ export class FetchEndOfRange {
 	}
 
 	async encode(w: Writer, version: IetfVersion): Promise<void> {
-		if (this.reason === EndOfRange.TimedOut && version === Version.DRAFT_18) {
-			throw new Error("End of Timed-Out Range needs draft-22");
-		}
-		if (this.reason === EndOfRange.Gone && !hasGroupEnd(version)) {
-			throw new Error("End of Gone Range needs draft-23");
+		if (!hasEndOfRange(this.reason, version)) {
+			throw new Error(`${versionName(version)} has no End of Range 0x${this.reason.toString(16)}`);
 		}
 		await w.u53(this.reason);
 		await w.u62(this.group);
@@ -623,7 +625,20 @@ export class FetchEndOfRange {
 	}
 }
 
-const END_OF_RANGE: readonly number[] = [EndOfRange.NonExistent, EndOfRange.Unknown, EndOfRange.TimedOut];
+/** Whether `flags` is an End of Range that `version` defines. */
+function hasEndOfRange(flags: number, version: IetfVersion): boolean {
+	switch (flags) {
+		case EndOfRange.NonExistent:
+		case EndOfRange.Unknown:
+			return true;
+		case EndOfRange.TimedOut:
+			return version !== Version.DRAFT_18;
+		case EndOfRange.Gone:
+			return hasGroupEnd(version);
+		default:
+			return false;
+	}
+}
 
 // Draft-23's indicators: the prior object ends its group, or the track (section 11.4.2.2).
 const FETCH_END_OF_GROUP = 0x80;
@@ -711,14 +726,15 @@ export function decodeFetchHeader(c: Cursor):
 	const wide = c.varint();
 	if (wide.hi !== 0 || wide.lo >= FETCH_NAMED) {
 		const version = asIetf(c.version);
-		const named = version !== undefined && hasGroupEnd(version);
-		if (wide.hi === 0 && named && (wide.lo === FETCH_END_OF_GROUP || wide.lo === FETCH_END_OF_TRACK)) {
-			return { kind: "endOfGroup", track: wide.lo === FETCH_END_OF_TRACK };
+		if (version !== undefined && wide.hi === 0) {
+			if (hasEndOfRange(wide.lo, version)) {
+				return { kind: "endOfRange", reason: wide.lo as EndOfRange, group: c.u62(), object: c.u62() };
+			}
+			if (hasGroupEnd(version) && (wide.lo === FETCH_END_OF_GROUP || wide.lo === FETCH_END_OF_TRACK)) {
+				return { kind: "endOfGroup", track: wide.lo === FETCH_END_OF_TRACK };
+			}
 		}
-		if (wide.hi !== 0 || (!END_OF_RANGE.includes(wide.lo) && !(named && wide.lo === EndOfRange.Gone))) {
-			throw new ProtocolViolation(`unknown fetch serialization flags: 0x${wide.toBigInt().toString(16)}`);
-		}
-		return { kind: "endOfRange", reason: wide.lo as EndOfRange, group: c.u62(), object: c.u62() };
+		throw new ProtocolViolation(`unknown fetch serialization flags: 0x${wide.toBigInt().toString(16)}`);
 	}
 	const flags = wide.lo;
 

@@ -91,11 +91,8 @@ export class MalformedAuthToken extends Error {
  * @internal
  */
 export function unique(tokens: Token[]) {
-	const same = (a: Token, b: Token) =>
-		a.kind === b.kind && a.value.length === b.value.length && a.value.every((byte, i) => byte === b.value[i]);
-	for (let i = 0; i < tokens.length; i++) {
-		if (tokens.slice(0, i).some((prev) => same(prev, tokens[i]))) throw new MalformedAuthToken();
-	}
+	const distinct = new Set(tokens.map(({ kind, value }) => `${kind}:${value.join()}`));
+	if (distinct.size !== tokens.length) throw new MalformedAuthToken();
 }
 
 /**

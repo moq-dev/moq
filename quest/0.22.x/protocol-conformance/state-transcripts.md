@@ -17,7 +17,7 @@ Steps:
      - Bilateral datagram disable: local `max_datagram_frame_size` set to `None` / `null` with peer receive enabled reports `max_datagram_size == 0` on both Rust and JS (preserving MoQ's single `max_datagram_size == 0` contract).
 2. **MoQ control & boundary transcript (`vectors/state/control.json`)**:
    - Script deterministic control-plane cases replayed against both `rs/moq-net` and `js/net`:
-     - IETF Request ID parity (`even`/`odd`), `< 2^62`, and `GoingAway` cutoff across Draft-18, Draft-20, Draft-22, and Draft-23 in both client and server roles, including `SUBSCRIBE_TRACKS`.
+     - IETF Request ID parity (`even`/`odd`), and `< 2^62` across Draft-18, Draft-20, Draft-22, and Draft-23 in both client and server roles, including `SUBSCRIBE_TRACKS`, and the `GoingAway` cutoff on Draft-18, the only draft whose `GOAWAY` names one.
      - Client `GOAWAY` carrying a non-empty `new_session_uri` closing the session with `ProtocolViolation` on both `moq-lite` and IETF.
      - Direct-path validation on `consume_broadcast` / `consumeBroadcast` rejecting `*`, `.`, `..`, control characters, and `> 32` segments on both `moq-lite` and IETF.
      - Stream error boundary round-trip verifying peer `StreamCode.NotFound` (`0x33`), `TooFarBehind`, `FrameTooLarge`, `GroupTooLarge`, and `TimestampMismatch` decode to their typed error variants/subclasses on both sides.
@@ -27,5 +27,4 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Fix JS @moq/net IETF control validation, Mandatory Track Properties, and DoS caps](/quest/0.22.0/js-net-ietf-control-and-limits.md) - JS IETF Request ID and client `GOAWAY` checks must land first
 - [Fix JS @moq/net moq-lite validation, consumeBroadcast paths, and NotFound errors](/quest/0.22.0/js-net-lite-validation-and-errors.md) - JS `consumeBroadcast` validation and `fromTransport(NotFound)` must land first

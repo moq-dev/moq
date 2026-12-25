@@ -373,6 +373,6 @@ test("fill retains its group order between ignored parameter values", () => {
 test("fill refuses repeated group order even when the values agree", () => {
 	for (const repeated of [1, 2]) {
 		const encoded = new Uint8Array([2, 0x22, 1, 0, repeated]);
-		expect(() => Filter.decodeFill(encoded, NEW)).toThrow(/duplicate GROUP_ORDER/);
+		expect(() => Filter.decodeFill(encoded, NEW)).toThrow(/duplicate parameter 34 /);
 	}
 });

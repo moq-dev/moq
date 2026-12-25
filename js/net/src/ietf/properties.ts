@@ -1,6 +1,6 @@
 import { Cursor, type Reader, type Writer } from "../stream.ts";
 import { Timescale } from "../time.ts";
-import { toNumber } from "../util/bigint.ts";
+import { addU64, toNumber } from "../util/bigint.ts";
 
 // ID_TIMESCALE (0x40B70), from draft-lcurley-moq-timestamp.
 // Track scope: it declares the units of the track's Group IDs and Object IDs (`dts =
@@ -16,6 +16,14 @@ const DEFAULT_PUBLISHER_PRIORITY = 0x0en;
 /** Immutable Properties: a nested block of properties the publisher sealed. */
 const IMMUTABLE = 0x0bn;
 const DEFAULT_PUBLISHER_GROUP_ORDER = 0x22n;
+/** Whether the track takes NEW_GROUP_REQUEST, which we never send: only its value is checked. */
+const DYNAMIC_GROUPS = 0x30n;
+
+/** The most Track Properties a message may carry, as in Rust. */
+const MAX_PROPERTIES = 64;
+
+/** Mandatory Track Properties, none of which we understand. */
+const isMandatory = (id: bigint) => id >= 0x4000n && id <= 0x7fffn;
 
 /**
  * DEFAULT_PUBLISHER_GROUP_ORDER's descending value: the newest group first, which is what
@@ -41,6 +49,10 @@ export interface Properties {
 	///
 	/// `undefined` means the draft default, Ascending.
 	groupOrder?: number;
+
+	/// A Mandatory Track Property the track carries, sealed or not, decoded only. We
+	/// understand none, so a subscriber refuses the track.
+	mandatory?: bigint;
 }
 
 /// Write the block, which is the final field of the message: no count and no length, so
@@ -85,7 +97,8 @@ export async function encode(w: Writer, properties: Properties): Promise<void> {
 /// end of the message payload.
 ///
 /// Unlike an unknown message parameter, an unknown property is skipped rather than fatal,
-/// which is what lets a relay forward properties it does not implement.
+/// which is what lets a relay forward properties it does not implement. A mandatory one is
+/// reported for the caller to refuse the track.
 export async function decode(r: Reader): Promise<Properties> {
 	const properties: Properties = {};
 	// Each understood property holds one value, searched in both the top-level list and the
@@ -116,16 +129,19 @@ export async function decode(r: Reader): Promise<Properties> {
 				throw new Error(`unknown group order: ${value}`);
 			}
 			properties.groupOrder = Number(value);
+		} else if (abs === DYNAMIC_GROUPS) {
+			once(abs);
+			if (value > 1n) throw new Error(`invalid DYNAMIC_GROUPS: ${value}`);
 		}
 	};
 	let prevType = 0n;
-	let i = 0;
+	let count = 0;
 
 	while (!(await r.done())) {
-		const delta = await r.u62();
-		const abs = i === 0 ? delta : prevType + delta;
+		if (++count > MAX_PROPERTIES) throw new Error("too many Track Properties");
+		const abs = addU64(prevType, await r.u62());
 		prevType = abs;
-		i++;
+		if (isMandatory(abs)) properties.mandatory = abs;
 
 		if (abs % 2n === 0n) {
 			// Even type: single varint value
@@ -142,8 +158,9 @@ export async function decode(r: Reader): Promise<Properties> {
 		const block = new Cursor(bytes, r.version);
 		let prev = 0n;
 		while (block.remaining > 0) {
-			const id = prev + block.u62();
+			const id = addU64(prev, block.u62());
 			prev = id;
+			if (isMandatory(id)) properties.mandatory = id;
 			if (id === IMMUTABLE) throw new Error("nested Immutable Properties");
 			if (id % 2n === 0n) apply(id, block.u62());
 			else block.read(block.u53());

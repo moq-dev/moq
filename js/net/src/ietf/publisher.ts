@@ -364,6 +364,8 @@ function refusedAs(err: Error): RequestCondition {
 				return "malformed_track";
 			case StreamCode.GoingAway:
 				return "going_away";
+			case StreamCode.NotSupported:
+				return "not_supported";
 			case StreamCode.NotFound:
 			case StreamCode.Skip:
 			case StreamCode.Unroutable:

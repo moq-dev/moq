@@ -29,4 +29,3 @@ Public API: none. Wire: enforces existing `draft-lcurley-moq-lite`, `moq-transpo
 ## Related
 
 - [Split moq-net's largest production monoliths](/quest/0.22.0/split-moq-net/README.md) - touches `rs/moq-net/src/{lite,ietf}`
-- [Fix JS @moq/net IETF control validation, Mandatory Track Properties, and DoS caps](/quest/0.22.0/js-net-ietf-control-and-limits.md) - JS counterpart for IETF fetch/filter fixes

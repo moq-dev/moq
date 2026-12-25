@@ -108,6 +108,9 @@ const UNINTERESTED = 0x20;
 const INVALID_RANGE = 0x11;
 const INVALID_JOINING_REQUEST_ID = 0x32;
 
+/** The track carries a Mandatory Track Property the refuser does not understand. */
+const UNSUPPORTED_EXTENSION = 0x33;
+
 /** Draft-22 added it. */
 const INVALID_FILTER = 0x36;
 
@@ -184,6 +187,7 @@ export function fromRequestCode(code: number, kind: RequestKind, version: IetfVe
 		case TIMEOUT:
 			return "timeout";
 		case NOT_SUPPORTED:
+		case UNSUPPORTED_EXTENSION:
 			return "not_supported";
 	}
 

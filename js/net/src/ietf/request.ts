@@ -1,5 +1,5 @@
 import type { Reader, Writer } from "../stream.ts";
-import { toNumber } from "../util/bigint.ts";
+import { addU64, toNumber } from "../util/bigint.ts";
 import * as Message from "./message.ts";
 import { Parameters } from "./parameters.ts";
 import { type IetfVersion, isDraft23 } from "./version.ts";
@@ -78,9 +78,6 @@ export class RequestError {
 	}
 }
 
-/** The largest Error Detail type: the summed Delta Types must fit in 64 bits, as in Rust. */
-const MAX_DETAIL_TYPE = 0xffff_ffff_ffff_ffffn;
-
 /**
  * Read past draft-23's Error Details (section 9.4.2): Key-Value-Pairs running to the end of
  * the message. None is acted on (a REDIRECT is not followed) and unknown ones must be ignored,
@@ -91,8 +88,7 @@ async function skipDetails(r: Reader): Promise<void> {
 	let kind = 0n;
 	while (!(await r.done())) {
 		// The first Delta Type counts from 0, so one sum covers every pair.
-		kind += await r.u62();
-		if (kind > MAX_DETAIL_TYPE) throw new Error("Error Detail type overflows 64 bits");
+		kind = addU64(kind, await r.u62());
 		if (kind % 2n === 0n) await r.u62();
 		else await r.read(await r.u53());
 	}

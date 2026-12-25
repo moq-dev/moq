@@ -650,9 +650,9 @@ test("a consumed broadcast refuses to list its tracks rather than claim it has n
 	const session = new NativeSession(pair.server, VERSION, true);
 	const subscriber = new Subscriber({ session, cluster: { self: SELF, peer: PEER } });
 	const consumer = subscriber.consume(Path.from("theirs"));
-	await expect(consumer.tracks().next()).rejects.toThrow("track listing requires moq-lite-07");
+	await expect(consumer.tracks().next()).rejects.toThrow("does not support track listing over moq-transport");
 	// A later reader asks again, and is refused again.
-	await expect(consumer.tracks().next()).rejects.toThrow("track listing requires moq-lite-07");
+	await expect(consumer.tracks().next()).rejects.toThrow("does not support track listing over moq-transport");
 	consumer.close();
 });
 

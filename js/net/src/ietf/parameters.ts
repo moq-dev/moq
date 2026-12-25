@@ -1,6 +1,7 @@
 import { ProtocolViolation } from "../error.ts";
 import type * as Path from "../path.ts";
 import type { Reader, Writer } from "../stream.ts";
+import { addU64 } from "../util/bigint.ts";
 import * as Filter from "./filter.ts";
 import * as Namespace from "./namespace.ts";
 import { AUTHORIZATION_TOKEN, type Token, tokenFromRequest, unique } from "./token.ts";
@@ -8,6 +9,9 @@ import { type IetfVersion, isDraft23, Version } from "./version.ts";
 
 // ---- Message Parameters (used in Subscribe, Publish, Fetch, etc.) ----
 // A count, then definition-specific Type-Value pairs with delta-encoded types.
+
+/// The most Message Parameters one message may carry, as in Rust.
+const MAX_PARAMETERS = 64;
 
 // Varint parameter IDs (even)
 const MSG_PARAM_DELIVERY_TIMEOUT = 0x02n;
@@ -17,7 +21,8 @@ const MSG_PARAM_FILL_TIMEOUT = 0x0an;
 const MSG_PARAM_NEW_GROUP_REQUEST = 0x32n;
 /// SUBGROUP_DELIVERY_TIMEOUT, alongside the per-object one above.
 const MSG_PARAM_SUBGROUP_DELIVERY_TIMEOUT = 0x06n;
-const MSG_PARAM_MAX_CACHE_DURATION = 0x04n;
+/// RENDEZVOUS_TIMEOUT, how long a SUBSCRIBE may wait for a publisher.
+const MSG_PARAM_RENDEZVOUS_TIMEOUT = 0x04n;
 const MSG_PARAM_EXPIRES = 0x08n;
 const MSG_PARAM_PUBLISHER_PRIORITY = 0x0en;
 const MSG_PARAM_FORWARD = 0x10n;
@@ -88,7 +93,7 @@ function allows(message: ControlMessage, version: IetfVersion, id: bigint): bool
 				forward ||
 				(from20 &&
 					(objectTimeout ||
-						id === MSG_PARAM_MAX_CACHE_DURATION ||
+						id === MSG_PARAM_RENDEZVOUS_TIMEOUT ||
 						subgroupTimeout ||
 						priority ||
 						filter ||
@@ -103,7 +108,7 @@ function allows(message: ControlMessage, version: IetfVersion, id: bigint): bool
 			return (
 				objectTimeout ||
 				auth ||
-				id === MSG_PARAM_MAX_CACHE_DURATION ||
+				id === MSG_PARAM_RENDEZVOUS_TIMEOUT ||
 				subgroupTimeout ||
 				forward ||
 				priority ||
@@ -192,7 +197,7 @@ function getMessageParamKind(id: bigint): MessageParamKind {
 		case MSG_PARAM_FILL_TIMEOUT:
 		case MSG_PARAM_NEW_GROUP_REQUEST:
 		case MSG_PARAM_SUBGROUP_DELIVERY_TIMEOUT:
-		case MSG_PARAM_MAX_CACHE_DURATION:
+		case MSG_PARAM_RENDEZVOUS_TIMEOUT:
 		case MSG_PARAM_EXPIRES:
 		case MSG_PARAM_ROUTE_COST:
 		case MSG_PARAM_HIDDEN:
@@ -470,13 +475,13 @@ export class Parameters {
 	 */
 	static async decode(r: Reader, version: IetfVersion, message?: ControlMessage): Promise<Parameters> {
 		const count = await r.u53();
+		if (count > MAX_PARAMETERS) throw new ProtocolViolation(`too many message parameters: ${count}`);
 		const params = new Parameters();
 
 		let prevType = 0n;
 
 		for (let i = 0; i < count; i++) {
-			const delta = await r.u62();
-			const id = i === 0 ? delta : prevType + delta;
+			const id = addU64(prevType, await r.u62());
 			prevType = id;
 
 			// A parameter value has no length, so an unlisted id cannot be skipped.

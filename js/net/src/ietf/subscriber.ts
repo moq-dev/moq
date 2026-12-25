@@ -68,6 +68,7 @@ import {
 } from "./object.ts";
 import { Parameters } from "./parameters.ts";
 import { DEFAULT_WIRE, fromWire, toWire } from "./priority.ts";
+import type { Properties } from "./properties.ts";
 import { type Publish, PublishDone, PublishDoneStatus, publishDoneClean } from "./publish.ts";
 import { type AdvertParams, type PublishNamespace, PublishNamespaceUpdate } from "./publish_namespace.ts";
 import { RangeFetch } from "./range.ts";
@@ -79,6 +80,18 @@ import { SubscribeNamespace, SubscribeNamespaceEntry, SubscribeNamespaceEntryDon
 import { MalformedAuthToken, tokenIntoRequest } from "./token.ts";
 import { TrackStatusOk, TrackStatusRequest } from "./track.ts";
 import { isDraft23 } from "./version.ts";
+
+/**
+ * Refuse a track whose answer carries a Mandatory Track Property, which may be neither
+ * processed nor forwarded: cancel the request and fail the local read NOT_SUPPORTED.
+ */
+function checkProperties({ mandatory }: Properties, request: RequestStream): void {
+	if (mandatory === undefined) return;
+	request.abort(new StreamError(StreamCode.Cancel, { message: "cancel" }));
+	throw new StreamError(StreamCode.NotSupported, {
+		message: `unsupported Mandatory Track Property: 0x${mandatory.toString(16)}`,
+	});
+}
 
 /** A fetch stream the head cannot be stitched from, which costs only that head. */
 class JoinUnsupported extends Error {
@@ -890,7 +903,7 @@ export class Subscriber {
 					if (lister.closed.peek() !== undefined) return;
 					await race([Signal.race(lister.wanted, lister.closed)]);
 				}
-				lister.abort(new Error("track listing requires moq-lite-07 or newer"));
+				lister.abort(new Error("@moq/net does not support track listing over moq-transport"));
 			}
 		} finally {
 			lister.close();
@@ -1221,11 +1234,14 @@ export class Subscriber {
 					);
 				}
 				if (response?.type !== TrackStatusOk.id) throw new ProtocolViolation("expected TRACK_STATUS_OK");
+				let ok: TrackStatusOk;
 				try {
-					return await TrackStatusOk.decode(response.reader, this.#session.version);
+					ok = await TrackStatusOk.decode(response.reader, this.#session.version);
 				} catch (err) {
 					throw malformed(err, "TRACK_STATUS_OK");
 				}
+				checkProperties(ok.properties, stream);
+				return ok;
 			};
 			const ok = await untilAborted(
 				race([
@@ -1419,6 +1435,7 @@ export class Subscriber {
 			} catch (err) {
 				throw new ProtocolViolation(`malformed FETCH_OK: ${reason(error(err))}`);
 			}
+			checkProperties(ok.properties, stream);
 			active.throwIfAborted();
 			const end = ok.endLocation;
 			// Draft-23 has no End Location: the answer ends at its LARGEST_OBJECT, inclusive like
@@ -1695,11 +1712,13 @@ export class Subscriber {
 			if (response.type !== FetchOk.idFor(version)) {
 				throw new ProtocolViolation(`unexpected answer to FETCH: 0x${response.type.toString(16)}`);
 			}
+			let ok: FetchOk;
 			try {
-				await FetchOk.decode(response.reader, version);
+				ok = await FetchOk.decode(response.reader, version);
 			} catch (err) {
 				throw new ProtocolViolation(`malformed FETCH_OK: ${reason(error(err))}`);
 			}
+			checkProperties(ok.properties, request);
 
 			// The answer is in; the head arrives on the fetch stream, or never. The request stays
 			// read meanwhile: a reset means its fetch stream cannot be trusted to come, while a
@@ -1809,10 +1828,15 @@ export class Subscriber {
 		const ok = await SubscribeOk.decode(response.reader, version);
 		if (cancelled.aborted) throw new Error("subscribe cancelled before acceptance");
 		const maxCacheDuration = ok.properties.maxCacheDuration;
-		if (maxCacheDuration !== undefined && maxCacheDuration > BigInt(Number.MAX_SAFE_INTEGER)) {
+		try {
+			checkProperties(ok.properties, state.stream);
+			if (maxCacheDuration !== undefined && maxCacheDuration > BigInt(Number.MAX_SAFE_INTEGER)) {
+				throw new RangeError("max cache duration exceeds safe milliseconds");
+			}
+		} catch (err) {
 			// Its groups may have overtaken this answer; they are dropped rather than left waiting.
 			this.#aliases.refuse(ok.trackAlias, { broadcast, name: request.name });
-			throw new RangeError("max cache duration exceeds safe milliseconds");
+			throw err;
 		}
 		// Staged until the answer is written in below, so no reader sees the track before its
 		// Largest and start.

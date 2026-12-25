@@ -92,8 +92,9 @@ export class Connection implements Session {
 	// the dialing side reports a publication its grant does not cover.
 	#client: boolean;
 
-	// Draft 18's client GOAWAY names the first odd ID past the server's requests.
-	#nextServerId = 1n;
+	// `next` is one past the highest Request ID the peer has used, of its parity: a client's are
+	// even, a server's odd. A draft-18 GOAWAY of ours names it as the cutoff, freezing it.
+	#peerIds: { kind: "open" | "frozen"; next: bigint };
 
 	// Opens request streams and allocates request IDs.
 	#session: NativeSession;
@@ -202,6 +203,7 @@ export class Connection implements Session {
 		detect(this, quic);
 		this.#quic = quic;
 		this.#client = client;
+		this.#peerIds = { kind: "open", next: client ? 1n : 0n };
 		this.peerImplementation = Promise.resolve(peerImplementation);
 
 		this.#session = new NativeSession(quic, version, client);
@@ -275,10 +277,14 @@ export class Connection implements Session {
 				this.#phase = { kind: "leaving" };
 				if (this.#departing.peek() === undefined) this.#departing.set({ uri: "" });
 				if (!client) return;
-				const msg = new GoAway({
-					newSessionUri: "",
-					requestId: version === Version.DRAFT_18 ? this.#nextServerId : undefined,
-				});
+				// Only draft 18 can tell the peer a cutoff. Later drafts keep serving new requests
+				// until the replacement takes over, as Rust does.
+				let requestId: bigint | undefined;
+				if (version === Version.DRAFT_18) {
+					requestId = this.#peerIds.next;
+					this.#peerIds = { kind: "frozen", next: requestId };
+				}
+				const msg = new GoAway({ newSessionUri: "", requestId });
 				// The session may close before the peer reads the drain signal.
 				Message.write(control.writer, GoAway.id, msg, version).catch((err: unknown) =>
 					console.debug("failed to send GOAWAY:", err),
@@ -441,12 +447,12 @@ export class Connection implements Session {
 			case BigInt(SUBSCRIBE_TRACKS_ID): {
 				// We list no tracks by PUBLISH, so each listing is refused on its own. Only its
 				// Request ID is read; the rest of the body goes unread.
-				await Message.decode(stream.reader, async (body) => {
-					await body.u62();
+				const decoded = Message.decode(stream.reader, async (body) => {
+					const requestId = await body.u62();
 					await body.discard();
-				}).catch((err: unknown) => {
-					throw malformed(err, "subscribe_tracks");
+					return { requestId };
 				});
+				if (!(await this.#request(stream, "subscribe_namespace", decoded))) break;
 				await handed(
 					refuse(stream, this.#session.version, "subscribe_namespace", {
 						condition: "not_supported",
@@ -496,8 +502,9 @@ export class Connection implements Session {
 	}
 
 	/**
-	 * Finish decoding a request, refusing it instead when its AUTHORIZATION TOKENs repeat.
-	 * Section 8.9 rejects that message rather than the session, unlike any other decode error.
+	 * Finish decoding a request and admit its Request ID, refusing it instead when its
+	 * AUTHORIZATION TOKENs repeat. Section 8.9 rejects that message rather than the session,
+	 * unlike any other decode error.
 	 *
 	 * @returns undefined once refused.
 	 */
@@ -511,22 +518,36 @@ export class Connection implements Session {
 			msg = await decoded;
 		} catch (err) {
 			if (!(err instanceof MalformedAuthToken) || err.requestId === undefined) throw malformed(err, kind);
-			await this.#refuseToken(stream, kind);
+			if (await this.#admit(stream, kind, err.requestId)) await this.#refuseToken(stream, kind);
 			return undefined;
 		}
-		if (this.#client && this.#session.version === Version.DRAFT_18) {
-			if (msg.requestId % 2n !== 1n || msg.requestId >= 1n << 62n) {
-				throw new ProtocolViolation("invalid server request ID", { code: IetfSessionCode.InvalidRequestId });
-			}
-			// A reordered request below the advertised cutoff can still finish.
-			if (msg.requestId < this.#nextServerId) return msg;
-			if (this.#phase.kind !== "open") {
-				await refuse(stream, this.#session.version, kind, { condition: "going_away", reasonPhrase: "leaving" });
-				return undefined;
-			}
-			this.#nextServerId = msg.requestId + 2n;
+		return (await this.#admit(stream, kind, msg.requestId)) ? msg : undefined;
+	}
+
+	/**
+	 * Admit a request the peer opened. Mirrors Rust's `Control::accept`: an ID of our parity
+	 * closes the session, and one past the cutoff our GOAWAY named, if any, is refused.
+	 *
+	 * @returns false once refused.
+	 */
+	async #admit(stream: Stream, kind: RequestKind, requestId: bigint): Promise<boolean> {
+		if (requestId % 2n !== this.#peerIds.next % 2n || requestId >= 1n << 62n) {
+			throw new ProtocolViolation(`invalid peer request ID: ${requestId}`, {
+				code: IetfSessionCode.InvalidRequestId,
+			});
 		}
-		return msg;
+		// Request streams can arrive out of order, so one below the cutoff can still finish.
+		if (requestId < this.#peerIds.next) return true;
+		if (this.#peerIds.kind === "frozen") {
+			await refuse(stream, this.#session.version, kind, {
+				condition: "going_away",
+				reasonPhrase: "leaving",
+				retryable: true,
+			});
+			return false;
+		}
+		this.#peerIds.next = requestId + 2n;
+		return true;
 	}
 
 	/** Refuse a request MALFORMED_AUTH_TOKEN, ending its stream. Mirrors Rust's `token::reject`. */
@@ -623,6 +644,10 @@ export class Connection implements Session {
 					const msg = await this.#readGoAway(controlStream, version).catch((err: unknown) => {
 						throw malformed(err, "setup stream message");
 					});
+					// Only a server may name a new session.
+					if (!this.#client && msg.newSessionUri !== "") {
+						throw new ProtocolViolation("client GOAWAY names a new session");
+					}
 					if (this.#goaway.peek() === undefined) this.#goaway.set(msg.drain());
 					// A peer may send any number of GOAWAYs, so reading them must not hold the host.
 					const pause = goawayBudget.poll();

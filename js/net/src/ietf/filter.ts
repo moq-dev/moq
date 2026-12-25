@@ -7,6 +7,7 @@
 import { ProtocolViolation } from "../error.ts";
 import { concat, type Reader } from "../stream.ts";
 import type { Order } from "../track.ts";
+import { addU64 } from "../util/bigint.ts";
 import * as Varint from "../varint.ts";
 import { type IetfVersion, isDraft23, Version } from "./version.ts";
 
@@ -179,10 +180,7 @@ function fromTyped(type: bigint, fields: bigint[]): Filter {
 			return { kind: "relative", groups: fields[0] };
 		default: {
 			const [startGroup, startObject, delta, endObject] = fields;
-			const endGroup = delta === undefined ? undefined : startGroup + delta;
-			if (endGroup !== undefined && endGroup > 0xffff_ffff_ffff_ffffn) {
-				throw new ProtocolViolation("LOCATION_FILTER end group exceeds 2^64 - 1");
-			}
+			const endGroup = delta === undefined ? undefined : addU64(startGroup, delta);
 			return { kind: "absolute", startGroup, startObject, endGroup, endObject };
 		}
 	}
@@ -267,7 +265,7 @@ function decodeFields(data: Uint8Array): Filter {
 			if (fields.length === 2 && startGroup === 0n && startObject === 0n) {
 				return { kind: "nextObject" };
 			}
-			const endGroup = fields.length >= 3 ? startGroup + fields[2] : undefined;
+			const endGroup = fields.length >= 3 ? addU64(startGroup, fields[2]) : undefined;
 			const endObject = fields.length === 4 ? fields[3] : undefined;
 			return { kind: "absolute", startGroup, startObject, endGroup, endObject };
 		}
@@ -299,7 +297,7 @@ function decodeTag(data: Uint8Array): Filter {
 			const [startGroup, startObject, afterLocation] = readLocation(afterTag);
 			const [delta, rest] = unvarint(afterLocation);
 			expectEmpty(rest);
-			return { kind: "absolute", startGroup, startObject, endGroup: startGroup + delta };
+			return { kind: "absolute", startGroup, startObject, endGroup: addU64(startGroup, delta) };
 		}
 		default:
 			throw new Error(`unsupported filter type: ${tag}`);
@@ -419,18 +417,21 @@ function readFill(data: Uint8Array, version: IetfVersion): [Fill, Uint8Array] {
 	let filter: Filter | undefined;
 	let groupOrder: Order | undefined;
 	let rangeFilters = false;
+	const seen = new Set<bigint>();
 	let prev = 0n;
 	for (let i = 0n; i < count; i++) {
 		const [delta, afterType] = unvarint(rest);
-		const key = i === 0n ? delta : prev + delta;
+		const key = addU64(prev, delta);
 		prev = key;
 		rest = afterType;
 
+		// Only a Range Filter may repeat.
+		const range = key >= 0x25n && key <= 0x28n;
+		if (!range && seen.has(key)) throw new Error(`duplicate parameter ${key} inside FILL_PARAMETERS`);
+		seen.add(key);
+
 		// Its framing depends on the draft, so the filter reads itself.
 		if (key === FILL_LOCATION_FILTER) {
-			if (filter !== undefined) {
-				throw new Error("duplicate LOCATION_FILTER inside FILL_PARAMETERS");
-			}
 			if (isTyped(version)) {
 				[filter, rest] = readTyped(rest);
 			} else {
@@ -448,7 +449,7 @@ function readFill(data: Uint8Array, version: IetfVersion): [Fill, Uint8Array] {
 
 		// A Range Filter changes which objects the fill may contain, so its presence is
 		// recorded even though its value is not interpreted.
-		rangeFilters ||= key >= 0x25n && key <= 0x28n;
+		rangeFilters ||= range;
 
 		// Each parameter must consume its own value or the remaining keys desync.
 		if (framing === "varint") {
@@ -458,7 +459,6 @@ function readFill(data: Uint8Array, version: IetfVersion): [Fill, Uint8Array] {
 		if (framing === "byte") {
 			if (rest.length < 1) throw new Error("truncated value inside FILL_PARAMETERS");
 			if (key === 0x22n) {
-				if (groupOrder !== undefined) throw new Error("duplicate GROUP_ORDER inside FILL_PARAMETERS");
 				if (rest[0] !== 1 && rest[0] !== 2) {
 					throw new ProtocolViolation(`invalid group order: ${rest[0]}`);
 				}

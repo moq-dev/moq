@@ -245,7 +245,7 @@ test("fetch stream indicators are draft-23 only", async () => {
 			Writer.collect(version, (w) =>
 				new FetchEndOfRange({ reason: EndOfRange.Gone, group: 1n, object: 2n }).encode(w, version),
 			),
-		).rejects.toThrow("draft-23");
+		).rejects.toThrow("has no End of Range 0x40c");
 	}
 	// Another value from 128 up is unknown on every draft.
 	for (const version of [Version.DRAFT_22, NEW]) expect(() => decode(Uint8Array.of(0x80, 0x82), version)).toThrow();
