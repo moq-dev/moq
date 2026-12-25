@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.10](https://github.com/moq-dev/moq/compare/moq-mux-v0.22.9...moq-mux-v0.22.10) - 2026-12-25
+
+### Fixed
+
+- *(mux)* parse a config record once and hold it to the parameter set limit
+- *(mux)* keep at most 64 KiB of parameter sets per track
+
 ## [0.22.9](https://github.com/moq-dev/moq/compare/moq-mux-v0.22.8...moq-mux-v0.22.9) - 2026-12-24
 
 ### Other
