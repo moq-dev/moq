@@ -214,6 +214,28 @@ struct Splice {
 	group: Option<u64>,
 }
 
+/// What an [`ExportSource`] reads, and the shape it hands frames out in.
+#[derive(Clone, Copy)]
+pub(crate) enum MediaSpec<'a> {
+	/// Video with length-prefixed NAL units: Annex-B parameter sets move into the resolved record.
+	Video(&'a VideoConfig),
+	/// Video for fMP4: as [`Self::Video`], except that Annex-B whose catalog codec string and
+	/// dimensions determine the sample entry keeps its parameter sets in the samples and exposes that
+	/// record immediately.
+	Fmp4Video(&'a VideoConfig),
+	/// Video as published, with no codec-shape transform (Annex-B stays Annex-B, length-prefixed
+	/// stays length-prefixed), for the Annex-B exporter to keep parameter sets in-band.
+	RawVideo(&'a VideoConfig),
+	/// Audio, which has no codec-shape transform: its record is the catalog's.
+	Audio(&'a AudioConfig),
+	/// A verbatim `mpegts` stream (SCTE-35, private PES, ...), whose Legacy-framed bytes the muxer
+	/// writes back out as PES or private sections. It has no catalog `broadcast` field, so it always
+	/// lives on the catalog broadcast.
+	Stream,
+	/// A whole-multiplex track on the broadcast at `path`, as TS packet runs.
+	Mpeg2ts { path: &'a moq_net::Path },
+}
+
 /// A per-rendition source that normalizes frame shape (Annex-B →
 /// length-prefixed for H.264/H.265) and exposes the resolved codec config
 /// record alongside the frame stream.
@@ -271,154 +293,74 @@ pub(crate) struct ExportSource {
 }
 
 impl ExportSource {
-	/// Subscribe to a video rendition and build an `ExportSource`.
+	/// Subscribe to rendition `name`, reading the media `spec` describes.
 	///
-	/// Fails with [`Error::EscapingBroadcast`](crate::Error::EscapingBroadcast) if the catalog
-	/// `broadcast` reference escapes above the root, naming no broadcast to subscribe on. The
-	/// catalog stream rejects such a reference first, so this is a backstop for a caller that
-	/// built the config itself.
-	pub fn for_video(
+	/// `None` if a config's `broadcast` reference escapes above the root, naming no broadcast to
+	/// subscribe on. The catalog stream rejects such a reference first, so this is a backstop for a
+	/// caller that built the config itself; a [`MediaSpec::Stream`] or [`MediaSpec::Mpeg2ts`] has no
+	/// such reference.
+	pub(crate) fn new(
 		source: &crate::Source,
 		name: &str,
-		config: &VideoConfig,
+		spec: MediaSpec<'_>,
 		delay: crate::container::Delay,
-	) -> Result<Option<Self>, crate::Error> {
-		Self::video(source, name, config, delay, build_video_transform(config))
-	}
-
-	/// Subscribe to a video rendition for fMP4 export.
-	///
-	/// Annex-B H.264 and H.265 whose catalog codec string and dimensions determine
-	/// the sample entry keep their parameter sets in the samples and expose that
-	/// record immediately. Every other source matches [`Self::for_video`].
-	pub(crate) fn for_fmp4_video(
-		source: &crate::Source,
-		name: &str,
-		config: &VideoConfig,
-		delay: crate::container::Delay,
-	) -> Result<Option<Self>, crate::Error> {
-		let record = annexb_catalog_record(config);
-		let transform = match (&config.codec, record.is_some()) {
-			(VideoCodec::H264(_), true) => Some(VideoTransform::InBand(InBand::new(InBandCodec::H264))),
-			(VideoCodec::H265(_), true) => Some(VideoTransform::InBand(InBand::new(InBandCodec::H265))),
-			_ => build_video_transform(config),
+	) -> crate::Result<Option<Self>> {
+		let declared = |description: &Option<Bytes>| description.as_ref().filter(|b| !b.is_empty()).cloned();
+		let track = name.to_string();
+		let (target, media, description, video) = match spec {
+			MediaSpec::Video(config) | MediaSpec::Fmp4Video(config) | MediaSpec::RawVideo(config) => (
+				Target::of(source, name, config),
+				config.try_into()?,
+				declared(&config.description),
+				Some(config),
+			),
+			MediaSpec::Audio(config) => (
+				Target::of(source, name, config),
+				config.try_into()?,
+				declared(&config.description),
+				None,
+			),
+			MediaSpec::Stream => {
+				let path = source.path().clone();
+				let media = HangWire::legacy(crate::container::Kind::Data);
+				(Some(Target { path, track }), media, None, None)
+			}
+			MediaSpec::Mpeg2ts { path } => {
+				let path = path.clone();
+				(Some(Target { path, track }), HangWire::mpeg2ts(), None, None)
+			}
 		};
-		let mut source = Self::video(source, name, config, delay, transform)?;
-		if let (Some(source), Some(record)) = (source.as_mut(), record) {
-			source.description = Some(record);
+		let Some(target) = target else {
+			return Ok(None);
+		};
+		if let Some(config) = video {
+			check_record(config)?;
 		}
-		Ok(source)
-	}
-
-	/// Subscribe to a video rendition without attaching any codec-shape
-	/// transform. Payloads pass through untouched (Annex-B stays Annex-B,
-	/// length-prefixed stays length-prefixed). The Annex-B exporter
-	/// uses this to keep parameter sets in-band.
-	///
-	/// Rejects an escaping `broadcast` reference like [`Self::for_video`].
-	pub fn for_video_raw(
-		source: &crate::Source,
-		name: &str,
-		config: &VideoConfig,
-		delay: crate::container::Delay,
-	) -> Result<Option<Self>, crate::Error> {
-		Self::video(source, name, config, delay, None)
-	}
-
-	fn video(
-		source: &crate::Source,
-		name: &str,
-		config: &VideoConfig,
-		delay: crate::container::Delay,
-		transform: Option<VideoTransform>,
-	) -> Result<Option<Self>, crate::Error> {
-		let media: HangWire = config.try_into()?;
-		let Some(target) = Target::of(source, name, config) else {
-			return Ok(None);
+		let (transform, record) = match spec {
+			MediaSpec::Video(config) => (build_video_transform(config), None),
+			MediaSpec::Fmp4Video(config) => {
+				let record = annexb_catalog_record(config);
+				let transform = match (&config.codec, record.is_some()) {
+					(VideoCodec::H264(_), true) => Some(VideoTransform::InBand(InBand::new(InBandCodec::H264))),
+					(VideoCodec::H265(_), true) => Some(VideoTransform::InBand(InBand::new(InBandCodec::H265))),
+					_ => build_video_transform(config),
+				};
+				(transform, record)
+			}
+			_ => (None, None),
 		};
 
-		check_record(config)?;
-		let mut export = Self::new(source, name, target, media, delay);
-		export.transform = transform;
-		export.description = config.description.as_ref().filter(|b| !b.is_empty()).cloned();
-		export.video_codec = Some(config.codec.clone());
-		export.video_dimensions = catalog_dimensions(config);
-		export.resolve_record_dimensions()?;
-		Ok(Some(export))
-	}
-
-	/// Subscribe to an audio rendition. Audio has no codec-shape transform;
-	/// `description` is taken straight from the catalog.
-	///
-	/// Rejects an escaping `broadcast` reference like [`Self::for_video`].
-	pub fn for_audio(
-		source: &crate::Source,
-		name: &str,
-		config: &AudioConfig,
-		delay: crate::container::Delay,
-	) -> Result<Option<Self>, crate::Error> {
-		let media: HangWire = config.try_into()?;
-		let Some(target) = Target::of(source, name, config) else {
-			return Ok(None);
-		};
-
-		let mut export = Self::new(source, name, target, media, delay);
-		export.description = config.description.as_ref().filter(|b| !b.is_empty()).cloned();
-		Ok(Some(export))
-	}
-
-	/// Subscribe to a verbatim `mpegts` stream rendition (SCTE-35, private PES, ...).
-	/// No codec-shape transform and no description: the frames are Legacy-framed
-	/// verbatim bytes the muxer writes back out as PES or private sections.
-	///
-	/// Such a rendition has no catalog `broadcast` field, so it always lives on the
-	/// catalog broadcast and can never carry an escaping reference.
-	pub fn for_stream(
-		source: &crate::Source,
-		name: &str,
-		delay: crate::container::Delay,
-	) -> Result<Self, crate::Error> {
-		let target = Target {
-			path: source.path().clone(),
-			track: name.to_string(),
-		};
-		let media = HangWire::legacy(crate::container::Kind::Data);
-		Ok(Self::new(source, name, target, media, delay))
-	}
-
-	/// Read a whole-multiplex track as TS packet runs.
-	pub(crate) fn for_mpeg2ts(
-		source: &crate::Source,
-		name: &str,
-		path: moq_net::Path,
-		delay: crate::container::Delay,
-	) -> Self {
-		let target = Target {
-			path,
-			track: name.to_string(),
-		};
-		Self::new(source, name, target, HangWire::mpeg2ts(), delay)
-	}
-
-	/// A source of rendition `name` reading `target`, with no codec configuration yet.
-	fn new(
-		source: &crate::Source,
-		name: &str,
-		target: Target,
-		media: HangWire,
-		delay: crate::container::Delay,
-	) -> Self {
-		Self {
+		let mut export = Self {
 			name: name.to_string(),
 			source: source.clone(),
 			state: target.request(source, media),
 			target,
 			delay,
 			delivery: None,
-			transform: None,
-			description: None,
-			video_codec: None,
-			video_dimensions: None,
+			transform,
+			description: record.or(description),
+			video_codec: video.map(|config| config.codec.clone()),
+			video_dimensions: video.and_then(catalog_dimensions),
 			absorbed_keyframe: false,
 			skips: 0,
 			heard: Default::default(),
@@ -435,7 +377,11 @@ impl ExportSource {
 			splice: None,
 			overlapped: false,
 			bill: Default::default(),
+		};
+		if video.is_some() {
+			export.resolve_record_dimensions()?;
 		}
+		Ok(Some(export))
 	}
 
 	/// Whether this source reads the track `config` names for rendition `name`. A catalog update
@@ -1187,10 +1133,16 @@ mod tests {
 		// single-segment path, so its parent is the root and any `..` walks above it.
 		for reference in ["..", "../source", "../../elsewhere"] {
 			let config = video(Some(reference));
-			escaping(ExportSource::for_video(&source, "video", &config, delay), reference);
-			escaping(ExportSource::for_video_raw(&source, "video", &config, delay), reference);
 			escaping(
-				ExportSource::for_audio(&source, "audio", &audio(Some(reference)), delay),
+				ExportSource::new(&source, "video", MediaSpec::Video(&config), delay),
+				reference,
+			);
+			escaping(
+				ExportSource::new(&source, "video", MediaSpec::RawVideo(&config), delay),
+				reference,
+			);
+			escaping(
+				ExportSource::new(&source, "audio", MediaSpec::Audio(&audio(Some(reference))), delay),
 				reference,
 			);
 		}
@@ -1205,10 +1157,10 @@ mod tests {
 		let delay = crate::container::Delay::default();
 
 		for reference in [None, Some(""), Some("./source"), Some("sub"), Some(".")] {
-			ExportSource::for_video(&source, "video", &video(reference), delay)
+			ExportSource::new(&source, "video", MediaSpec::Video(&video(reference)), delay)
 				.unwrap_or_else(|err| panic!("{reference:?} should keep the rendition: {err:?}"))
 				.unwrap_or_else(|| panic!("{reference:?} should keep the rendition"));
-			ExportSource::for_audio(&source, "audio", &audio(reference), delay)
+			ExportSource::new(&source, "audio", MediaSpec::Audio(&audio(reference)), delay)
 				.unwrap_or_else(|err| panic!("{reference:?} should keep the rendition: {err:?}"))
 				.unwrap_or_else(|| panic!("{reference:?} should keep the rendition"));
 		}
@@ -1227,10 +1179,10 @@ mod tests {
 		tokio::task::yield_now().await;
 		let source = crate::source::resolved(&origin, "a/pub").await;
 		let config = audio(Some("./source"));
-		let mut export = ExportSource::for_audio(
+		let mut export = ExportSource::new(
 			&source,
 			"audio",
-			&config,
+			MediaSpec::Audio(&config),
 			crate::container::Delay::default().with_max(Duration::from_secs(10)),
 		)
 		.unwrap()
@@ -1284,10 +1236,10 @@ mod tests {
 			tokio::task::yield_now().await;
 			let source = crate::source::resolved(&origin, "a/pub").await;
 			let config = audio(Some("./source"));
-			let mut export = ExportSource::for_audio(
+			let mut export = ExportSource::new(
 				&source,
 				"audio",
-				&config,
+				MediaSpec::Audio(&config),
 				crate::container::Delay::default().with_max(Duration::from_secs(10)),
 			)
 			.unwrap()
@@ -1360,10 +1312,10 @@ mod tests {
 				HangWire::legacy(crate::container::Kind::Audio),
 			);
 			track.write(raw_frame(0, b"x", true)).unwrap();
-			let mut export = ExportSource::for_audio(
+			let mut export = ExportSource::new(
 				&source,
 				"audio",
-				&audio(Some("./source")),
+				MediaSpec::Audio(&audio(Some("./source"))),
 				crate::container::Delay::default().with_max(Duration::from_secs(10)),
 			)
 			.unwrap()
@@ -1417,10 +1369,10 @@ mod tests {
 			.expect("the catalog resolves")
 			.unwrap();
 		let source = crate::Source::new(consumer, catalog);
-		let mut export = ExportSource::for_audio(
+		let mut export = ExportSource::new(
 			&source,
 			"audio",
-			&audio(Some("../job/cam")),
+			MediaSpec::Audio(&audio(Some("../job/cam"))),
 			crate::container::Delay::default().with_max(Duration::from_secs(10)),
 		)
 		.unwrap()
@@ -1454,9 +1406,14 @@ mod tests {
 		] {
 			let live = Live::avc3();
 			let delay = crate::container::Delay::default().with_min(min).with_max(max);
-			let export = ExportSource::for_video(&live.source().await, live.track.name(), &video(None), delay)
-				.unwrap()
-				.expect("fixture should produce a video rendition");
+			let export = ExportSource::new(
+				&live.source().await,
+				live.track.name(),
+				MediaSpec::Video(&video(None)),
+				delay,
+			)
+			.unwrap()
+			.expect("fixture should produce a video rendition");
 			let mut export = match live_start {
 				true => export.live(),
 				false => export,
@@ -1493,10 +1450,10 @@ mod tests {
 		for timestamp in [0, 24_000, 48_000] {
 			live.track.write(raw_frame(timestamp, b"audio", true)).unwrap();
 		}
-		let mut export = ExportSource::for_audio(
+		let mut export = ExportSource::new(
 			&live.source().await,
 			live.track.name(),
-			&audio(None),
+			MediaSpec::Audio(&audio(None)),
 			crate::container::Delay::default().with_max(std::time::Duration::from_secs(10)),
 		)
 		.unwrap()
@@ -1541,10 +1498,10 @@ mod tests {
 			.unwrap()
 			.unwrap();
 		let source = crate::Source::new(consumer, remote);
-		let mut export = ExportSource::for_audio(
+		let mut export = ExportSource::new(
 			&source,
 			"audio",
-			&audio(None),
+			MediaSpec::Audio(&audio(None)),
 			crate::container::Delay::default().with_max(Duration::from_secs(1)),
 		)
 		.unwrap()
@@ -1650,10 +1607,10 @@ mod tests {
 				kio::clock::sleep(Duration::from_millis(120)).await;
 			}
 
-			let mut export = ExportSource::for_audio(
+			let mut export = ExportSource::new(
 				&source,
 				"audio",
-				&audio(None),
+				MediaSpec::Audio(&audio(None)),
 				crate::container::Delay::default().with_max(Duration::from_millis(450)),
 			)
 			.unwrap()
@@ -1703,16 +1660,25 @@ mod tests {
 			let mut moving = Moving::new();
 			let source = moving.source().await;
 			let delay = crate::container::Delay::default().with_max(Duration::from_secs(10));
-			let mut previous =
-				ExportSource::for_video(&source, Moving::RENDITION, &Moving::config("a", None, SPS), delay)
-					.unwrap()
-					.unwrap();
+			let mut previous = ExportSource::new(
+				&source,
+				Moving::RENDITION,
+				MediaSpec::Video(&Moving::config("a", None, SPS)),
+				delay,
+			)
+			.unwrap()
+			.unwrap();
 			previous.skips = 2;
 			previous.latest = Some(Duration::from_millis(read));
-			let mut next = ExportSource::for_video(&source, Moving::RENDITION, &Moving::config("b", None, SPS), delay)
-				.unwrap()
-				.unwrap()
-				.continuing(&previous);
+			let mut next = ExportSource::new(
+				&source,
+				Moving::RENDITION,
+				MediaSpec::Video(&Moving::config("b", None, SPS)),
+				delay,
+			)
+			.unwrap()
+			.unwrap()
+			.continuing(&previous);
 			let mut poll = async || {
 				kio::clock::timeout(Duration::from_millis(100), kio::wait(|waiter| next.poll_read(waiter))).await
 			};
@@ -1754,11 +1720,11 @@ mod tests {
 		let source = moving.source().await;
 		let delay = crate::container::Delay::default().with_max(Duration::from_secs(10));
 		let config = Moving::config("a", None, SPS);
-		let mut first = ExportSource::for_video(&source, Moving::RENDITION, &config, delay)
+		let mut first = ExportSource::new(&source, Moving::RENDITION, MediaSpec::Video(&config), delay)
 			.unwrap()
 			.unwrap();
 		first.delivered = Some(7);
-		let second = ExportSource::for_video(&source, Moving::RENDITION, &config, delay)
+		let second = ExportSource::new(&source, Moving::RENDITION, MediaSpec::Video(&config), delay)
 			.unwrap()
 			.unwrap()
 			.resuming(&first.resume());
@@ -1768,7 +1734,7 @@ mod tests {
 			taken: 3,
 			replay: 0,
 		});
-		let third = ExportSource::for_video(&source, Moving::RENDITION, &config, delay)
+		let third = ExportSource::new(&source, Moving::RENDITION, MediaSpec::Video(&config), delay)
 			.unwrap()
 			.unwrap()
 			.resuming(&first.resume());
@@ -1788,10 +1754,10 @@ mod tests {
 	/// A source of `live`'s audio rendition reading `track`, resuming where `resume` says.
 	async fn audio_reader(live: &Live, track: &moq_net::track::Producer, resume: Option<&Resume>) -> ExportSource {
 		use std::time::Duration;
-		let mut export = ExportSource::for_audio(
+		let mut export = ExportSource::new(
 			&live.source().await,
 			live.track.name(),
-			&audio(None),
+			MediaSpec::Audio(&audio(None)),
 			crate::container::Delay::default().with_max(Duration::from_secs(10)),
 		)
 		.unwrap()

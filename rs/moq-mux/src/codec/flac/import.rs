@@ -52,9 +52,7 @@ impl Import {
 	/// track, which keeps it and its catalog rendition published.
 	///
 	/// A finish that fails drops the track instead, so it can't be retried.
-	pub fn finish(
-		self,
-	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire>> {
+	pub fn finish(self) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire>> {
 		self.track.finish()
 	}
 

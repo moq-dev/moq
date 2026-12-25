@@ -15,7 +15,7 @@ use crate::container::declared::{self, DeclaredClock};
 use crate::container::fmp4::Error;
 use crate::container::rotation::Rotation;
 use crate::container::source::check_record;
-use crate::container::{ExportSource, Resume};
+use crate::container::{ExportSource, MediaSpec, Resume};
 use moq_net::Timestamp;
 
 /// How long, on the local clock from the first frame read, the init segment may wait for
@@ -263,8 +263,8 @@ enum Rendition {
 impl Rendition {
 	fn subscribe(&self, source: &crate::Source, name: &str, delay: Delay) -> Result<Option<ExportSource>> {
 		match self {
-			Rendition::Video(config, _) => ExportSource::for_fmp4_video(source, name, config, delay),
-			Rendition::Audio(config) => ExportSource::for_audio(source, name, config, delay),
+			Rendition::Video(config, _) => ExportSource::new(source, name, MediaSpec::Fmp4Video(config), delay),
+			Rendition::Audio(config) => ExportSource::new(source, name, MediaSpec::Audio(config), delay),
 		}
 	}
 

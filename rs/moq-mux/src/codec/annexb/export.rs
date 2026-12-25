@@ -6,7 +6,7 @@ use hang::catalog::{VideoCodecKind, VideoConfig};
 
 use super as annexb;
 use crate::catalog::Stream;
-use crate::container::ExportSource;
+use crate::container::{ExportSource, MediaSpec};
 
 /// Shared single-rendition Annex-B lifecycle.
 pub(crate) struct Export<S: Stream, C: Codec> {
@@ -158,7 +158,7 @@ impl<S: Stream, C: Codec> Export<S, C> {
 			}
 		}
 
-		let Some(source) = ExportSource::for_video_raw(&self.source, name, config, self.delay)? else {
+		let Some(source) = ExportSource::new(&self.source, name, MediaSpec::RawVideo(config), self.delay)? else {
 			unreachable!("invalid broadcast references were removed above");
 		};
 		let convert = C::convert(name, config)?;

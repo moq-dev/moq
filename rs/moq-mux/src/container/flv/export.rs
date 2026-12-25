@@ -43,7 +43,7 @@ use crate::codec::video::Reorder;
 use crate::container::consumer::Event;
 use crate::container::declared::{DeclaredClock, Floor};
 use crate::container::decode::{Bound, DecodeClock, MAX_REORDER_SPAN, Settle};
-use crate::container::{ExportSource, Frame};
+use crate::container::{ExportSource, Frame, MediaSpec};
 use moq_net::stats::Bill;
 
 /// How far behind the source an [auto delay](Export::with_auto_delay) runs past what the catalog
@@ -957,7 +957,7 @@ impl<S: Stream> Export<S> {
 				continue;
 			};
 			let changed = changed(config);
-			let Some(source) = ExportSource::for_video(&self.source, name, config, self.delay)? else {
+			let Some(source) = ExportSource::new(&self.source, name, MediaSpec::Video(config), self.delay)? else {
 				continue;
 			};
 			let (name, config) = (name.clone(), Some(config.clone()));
@@ -978,7 +978,7 @@ impl<S: Stream> Export<S> {
 				continue;
 			};
 			let changed = changed(config);
-			let Some(source) = ExportSource::for_audio(&self.source, name, config, self.delay)? else {
+			let Some(source) = ExportSource::new(&self.source, name, MediaSpec::Audio(config), self.delay)? else {
 				continue;
 			};
 			let (name, config) = (name.clone(), None);
@@ -1130,7 +1130,7 @@ impl<S: Stream> Export<S> {
 				return Err(Error::CodecChanged(track.name.clone()).into());
 			}
 			ensure_legacy(&config.container, "video", &track.name)?;
-			if let Some(source) = ExportSource::for_video(&self.source, &track.name, config, self.delay)? {
+			if let Some(source) = ExportSource::new(&self.source, &track.name, MediaSpec::Video(config), self.delay)? {
 				track.fallback_description = fallback_description(config);
 				let key = (0, index);
 				track.release(key, None, self.shift, true, &mut self.jitter)?;
@@ -1149,7 +1149,7 @@ impl<S: Stream> Export<S> {
 				return Err(Error::CodecChanged(track.name.clone()).into());
 			}
 			ensure_legacy(&config.container, "audio", &track.name)?;
-			if let Some(source) = ExportSource::for_audio(&self.source, &track.name, config, self.delay)? {
+			if let Some(source) = ExportSource::new(&self.source, &track.name, MediaSpec::Audio(config), self.delay)? {
 				track.rebind(source);
 			}
 		}
@@ -1186,7 +1186,7 @@ impl<S: Stream> Export<S> {
 			let flavor = video_flavor(config)?;
 			ensure_legacy(&config.container, "video", name)?;
 			let fallback_description = fallback_description(config);
-			let Some(source) = ExportSource::for_video(&self.source, name, config, self.delay)? else {
+			let Some(source) = ExportSource::new(&self.source, name, MediaSpec::Video(config), self.delay)? else {
 				continue;
 			};
 			let track_id = u8::try_from(self.video.len()).map_err(|_| Error::TooManyTracks("video"))?;
@@ -1243,7 +1243,7 @@ impl<S: Stream> Export<S> {
 			}
 			let flavor = audio_flavor(config)?;
 			ensure_legacy(&config.container, "audio", name)?;
-			let Some(source) = ExportSource::for_audio(&self.source, name, config, self.delay)? else {
+			let Some(source) = ExportSource::new(&self.source, name, MediaSpec::Audio(config), self.delay)? else {
 				continue;
 			};
 			let track_id = u8::try_from(self.audio.len()).map_err(|_| Error::TooManyTracks("audio"))?;

@@ -51,7 +51,7 @@ use crate::container::consumer::Event;
 use crate::container::declared::{DeclaredClock, Floor};
 use crate::container::decode::{Bound, DecodeClock, MAX_REORDER, MAX_REORDER_SPAN, Settle};
 use crate::container::name::{Name, Names};
-use crate::container::{ExportSource, Frame};
+use crate::container::{ExportSource, Frame, MediaSpec};
 use crate::jitter::{self, Arrival, Push};
 
 use super::adts;
@@ -3406,8 +3406,13 @@ where
 			let mut track = match reused {
 				Some(track) => track,
 				None => {
-					match ExportSource::for_video(&self.program.source, name, config, subscribed(self.program.delay))?
-						.map(|s| at_edge(skipping(s, self.program.delay), self.program.replay))
+					match ExportSource::new(
+						&self.program.source,
+						name,
+						MediaSpec::Video(config),
+						subscribed(self.program.delay),
+					)?
+					.map(|s| at_edge(skipping(s, self.program.delay), self.program.replay))
 					{
 						Some(source) => Track::new(source, kind.clone(), self.program.schedule.origin()),
 						None => continue,
@@ -3429,8 +3434,13 @@ where
 			let mut track = match reused {
 				Some(track) => track,
 				None => {
-					match ExportSource::for_audio(&self.program.source, name, config, subscribed(self.program.delay))?
-						.map(|s| at_edge(skipping(s, self.program.delay), self.program.replay))
+					match ExportSource::new(
+						&self.program.source,
+						name,
+						MediaSpec::Audio(config),
+						subscribed(self.program.delay),
+					)?
+					.map(|s| at_edge(skipping(s, self.program.delay), self.program.replay))
 					{
 						Some(source) => Track::new(source, kind.clone(), self.program.schedule.origin()),
 						None => continue,
@@ -3674,10 +3684,10 @@ where
 				false => at_edge(source, replay),
 			};
 			let source = if let Some(config) = catalog.video.renditions.get(&**name) {
-				ExportSource::for_video(&self.program.source, name, config, subscribed(delay))?
+				ExportSource::new(&self.program.source, name, MediaSpec::Video(config), subscribed(delay))?
 					.map(|s| resumed(skipping(s, delay)))
 			} else if let Some(config) = catalog.audio.renditions.get(&**name) {
-				ExportSource::for_audio(&self.program.source, name, config, subscribed(delay))?
+				ExportSource::new(&self.program.source, name, MediaSpec::Audio(config), subscribed(delay))?
 					.map(|s| resumed(skipping(s, delay)))
 			} else if mpegts
 				.tracks
@@ -3729,15 +3739,17 @@ where
 				if track.source.reads(&self.program.source, name, config) {
 					continue;
 				}
-				let source = ExportSource::for_video(&self.program.source, name, config, subscribed(delay))?
-					.map(|s| skipping(s, delay));
+				let source =
+					ExportSource::new(&self.program.source, name, MediaSpec::Video(config), subscribed(delay))?
+						.map(|s| skipping(s, delay));
 				(source, video_kind(config, name)?)
 			} else if let Some(config) = catalog.audio.renditions.get(&**name) {
 				if track.source.reads(&self.program.source, name, config) {
 					continue;
 				}
-				let source = ExportSource::for_audio(&self.program.source, name, config, subscribed(delay))?
-					.map(|s| skipping(s, delay));
+				let source =
+					ExportSource::new(&self.program.source, name, MediaSpec::Audio(config), subscribed(delay))?
+						.map(|s| skipping(s, delay));
 				(source, audio_kind(config, name)?)
 			} else {
 				continue;
@@ -6007,7 +6019,8 @@ fn stream_source(source: &crate::Source, name: &str, kind: &Kind, delay: Duratio
 		Kind::Verbatim { .. } if !delay.is_zero() => delay.saturating_add(PCR_INTERVAL),
 		_ => delay,
 	};
-	let source = ExportSource::for_stream(source, name, subscribed(delay).with_max(max_age))?;
+	let source = ExportSource::new(source, name, MediaSpec::Stream, subscribed(delay).with_max(max_age))?
+		.expect("a stream has no reference to escape");
 	Ok(skipping(source, max_age))
 }
 
@@ -6790,11 +6803,13 @@ mod tests {
 		let publisher = broadcast.create_track("video", hang::container::track_info(0)).unwrap();
 		let _publisher = Producer::new(publisher, Wire::legacy(MediaKind::Video));
 		let source = crate::source::announced(&broadcast.consume()).await;
-		let source = super::ExportSource::for_stream(
+		let source = super::ExportSource::new(
 			&source,
 			"video",
+			super::MediaSpec::Stream,
 			crate::container::Delay::default().with_max(Duration::from_secs(2)),
 		)
+		.unwrap()
 		.unwrap();
 		let mut track = super::Track::new(source, Kind::Video(mpeg2ts::es::StreamType::H264), ORIGIN);
 		track.timing.reorder = reorder;
@@ -6945,11 +6960,13 @@ mod tests {
 				(1, "video", Kind::Video(mpeg2ts::es::StreamType::H264)),
 				(2, "audio", Kind::Mp2 { sample_rate: 48_000 }),
 			] {
-				let source = super::ExportSource::for_stream(
+				let source = super::ExportSource::new(
 					&source,
 					name,
+					super::MediaSpec::Stream,
 					crate::container::Delay::default().with_max(Duration::from_secs(2)),
 				)
+				.unwrap()
 				.unwrap();
 				let mut track = super::Track::new(source, kind, ORIGIN);
 				track.pid = pid;
@@ -7050,11 +7067,13 @@ mod tests {
 		let publisher = broadcast.create_track("video", hang::container::track_info(0)).unwrap();
 		let _publisher = Producer::new(publisher, Wire::legacy(MediaKind::Video));
 		let source = crate::source::announced(&broadcast.consume()).await;
-		let source = super::ExportSource::for_stream(
+		let source = super::ExportSource::new(
 			&source,
 			"video",
+			super::MediaSpec::Stream,
 			crate::container::Delay::default().with_max(Duration::from_secs(2)),
 		)
+		.unwrap()
 		.unwrap();
 		let mut track = super::Track::new(source, Kind::Video(mpeg2ts::es::StreamType::H264), ORIGIN);
 		let name = super::Names::default().intern("video");

@@ -1276,9 +1276,7 @@ where
 	pub(super) fn break_off(&mut self) -> crate::Result<Option<moq_net::Timestamp>> {
 		// The live edge once the open group closes, which raises it to the furthest point written.
 		let edge = match self.phase {
-			Phase::Open(Open { end: Some(end), .. })
-				if self.live_edge.is_none_or(|edge| !timestamp_lt(end, edge)) =>
-			{
+			Phase::Open(Open { end: Some(end), .. }) if self.live_edge.is_none_or(|edge| !timestamp_lt(end, edge)) => {
 				Some(end)
 			}
 			_ => self.live_edge,

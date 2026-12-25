@@ -183,9 +183,7 @@ where
 
 	/// The catalog key owned by this rendition.
 	pub fn name(&self) -> &str {
-		self.entry
-			.as_ref()
-			.map_or(self.producer.name(), |entry| entry.name())
+		self.entry.as_ref().map_or(self.producer.name(), |entry| entry.name())
 	}
 
 	/// Publish or replace this track's catalog config.
@@ -374,7 +372,8 @@ impl<R: Reconfigurable> Rendition<Wire, R> {
 		}
 		let interval = self.producer.member.as_ref().and_then(|member| member.interval());
 		let info = self.producer.inner.info().clone();
-		let mut next = (self.entry()?.fresh(config.wire()?, info, interval)?).with_buffer(self.producer.buffer_duration);
+		let mut next =
+			(self.entry()?.fresh(config.wire()?, info, interval)?).with_buffer(self.producer.buffer_duration);
 		next.set(config)?;
 		self.finish_in_place()?;
 		*self = next;

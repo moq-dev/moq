@@ -28,9 +28,9 @@ mod join;
 mod lang;
 mod name;
 mod producer;
-mod rendition;
 #[cfg(test)]
 mod record_test;
+mod rendition;
 mod source;
 #[cfg(test)]
 pub(crate) mod test_util;
@@ -58,7 +58,7 @@ pub(crate) use input::Input;
 pub use join::Join;
 pub use producer::{Finished, Producer};
 pub use rendition::{Guard, Reconfigurable, Rendition};
-pub(crate) use source::{ExportSource, Resume};
+pub(crate) use source::{ExportSource, MediaSpec, Resume};
 pub use writer::Writer;
 
 // Every use of a producer's catalog rendition goes through `&mut self`, so a `!Sync` rendition

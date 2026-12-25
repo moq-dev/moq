@@ -88,7 +88,7 @@ async fn a_new_source_keeps_the_resolved_bound() {
 	let mut timing = super::Timing::default();
 	let mut configure = |config: &hang::catalog::VideoConfig| {
 		let delay = super::subscribed(std::time::Duration::ZERO);
-		let source = super::ExportSource::for_video(&source, "video", config, delay);
+		let source = super::ExportSource::new(&source, "video", MediaSpec::Video(config), delay);
 		timing.configure(config, &source.unwrap().unwrap(), "video").unwrap();
 		timing.catalog.level_reorder
 	};

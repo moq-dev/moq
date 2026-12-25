@@ -54,8 +54,20 @@ async fn exports_take_records_up_to_the_limit() {
 	for (codec, fits, over) in records() {
 		let take = |config: &VideoConfig| {
 			[
-				ExportSource::for_video(&source, "video", config, Default::default()).map(drop),
-				ExportSource::for_video_raw(&source, "video", config, Default::default()).map(drop),
+				ExportSource::new(
+					&source,
+					"video",
+					crate::container::MediaSpec::Video(config),
+					Default::default(),
+				)
+				.map(drop),
+				ExportSource::new(
+					&source,
+					"video",
+					crate::container::MediaSpec::RawVideo(config),
+					Default::default(),
+				)
+				.map(drop),
 				Muxer::video(config).map(drop),
 			]
 		};

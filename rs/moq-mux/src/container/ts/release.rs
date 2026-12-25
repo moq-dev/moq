@@ -15,7 +15,7 @@ use super::seam;
 use crate::catalog::hang::Catalog;
 use crate::catalog::{CatalogFormat, Stream};
 use crate::container::consumer::Event;
-use crate::container::{ExportSource, Frame, Resume};
+use crate::container::{ExportSource, Frame, MediaSpec, Resume};
 use crate::jitter::{self, Arrival, Push};
 
 /// The packets a release writes at once: a UDP datagram's worth, as SRT and RTP senders take them.
@@ -946,7 +946,11 @@ impl Track {
 		replay: bool,
 	) -> Self {
 		let Target { path, name, .. } = target;
-		let source = ExportSource::for_mpeg2ts(source, &name, path.clone(), export::subscribed(delay));
+		let spec = MediaSpec::Mpeg2ts { path: &path };
+		let source = ExportSource::new(source, &name, spec, export::subscribed(delay))
+			.ok()
+			.flatten()
+			.expect("a named broadcast has no config to refuse");
 		let source = export::skipping(source, delay);
 		let source = match (resume, replay) {
 			(Some(resume), _) => source.resuming(&resume),

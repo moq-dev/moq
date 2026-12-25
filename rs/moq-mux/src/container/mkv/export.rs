@@ -16,7 +16,7 @@ use crate::container::decode::{Bound, DecodeClock, MAX_REORDER_SPAN, Settle};
 use crate::container::mkv::Error;
 use crate::container::name::{Name, Names};
 use crate::container::rotation::Rotation;
-use crate::container::{ExportSource, NINETY_KHZ, ticks};
+use crate::container::{ExportSource, MediaSpec, NINETY_KHZ, ticks};
 
 /// Matroska TimestampScale: 1 ms (in nanoseconds).
 const TIMESTAMP_SCALE_NS: u64 = 1_000_000;
@@ -708,12 +708,18 @@ impl<S: Stream> Export<S> {
 				continue;
 			};
 			let source = match kind {
-				TrackKind::Video => {
-					ExportSource::for_video(&self.source, &name, &catalog.video.renditions[&*name], self.delay)?
-				}
-				TrackKind::Audio => {
-					ExportSource::for_audio(&self.source, &name, &catalog.audio.renditions[&*name], self.delay)?
-				}
+				TrackKind::Video => ExportSource::new(
+					&self.source,
+					&name,
+					MediaSpec::Video(&catalog.video.renditions[&*name]),
+					self.delay,
+				)?,
+				TrackKind::Audio => ExportSource::new(
+					&self.source,
+					&name,
+					MediaSpec::Audio(&catalog.audio.renditions[&*name]),
+					self.delay,
+				)?,
 			};
 			let Some(source) = source else {
 				continue;
@@ -781,7 +787,7 @@ impl<S: Stream> Export<S> {
 				let track = self.tracks.get_mut(key).expect("a track reads it");
 				if track.read != Read::Omitted
 					&& !track.source.reads(&self.source, name, config)
-					&& let Some(source) = ExportSource::for_audio(&self.source, name, config, self.delay)?
+					&& let Some(source) = ExportSource::new(&self.source, name, MediaSpec::Audio(config), self.delay)?
 				{
 					track.rebind(key, source, &mut self.jitter)?;
 				}
@@ -793,7 +799,7 @@ impl<S: Stream> Export<S> {
 					continue;
 				}
 				if !track.source.reads(&self.source, name, config)
-					&& let Some(source) = ExportSource::for_video(&self.source, name, config, self.delay)?
+					&& let Some(source) = ExportSource::new(&self.source, name, MediaSpec::Video(config), self.delay)?
 				{
 					track.rebind(key, source, &mut self.jitter)?;
 				}
@@ -832,7 +838,7 @@ impl<S: Stream> Export<S> {
 			if self.tracks.contains_key(&key) {
 				continue;
 			}
-			let Some(source) = ExportSource::for_video(&self.source, name, config, self.delay)? else {
+			let Some(source) = ExportSource::new(&self.source, name, MediaSpec::Video(config), self.delay)? else {
 				continue;
 			};
 			let track = MkvTrack::new(&key, source, TrackKind::Video, Some(config.clone()), next_track_number);
@@ -845,7 +851,7 @@ impl<S: Stream> Export<S> {
 			if self.tracks.contains_key(&key) {
 				continue;
 			}
-			let Some(source) = ExportSource::for_audio(&self.source, name, config, self.delay)? else {
+			let Some(source) = ExportSource::new(&self.source, name, MediaSpec::Audio(config), self.delay)? else {
 				continue;
 			};
 			let track = MkvTrack::new(&key, source, TrackKind::Audio, None, next_track_number);

@@ -387,10 +387,7 @@ fn units_len(units: &Units) -> usize {
 }
 
 /// A finished codec import, returned so the measured call drops none of it.
-type CodecImported = (
-	Target,
-	moq_mux::container::Finished<moq_mux::catalog::hang::Wire>,
-);
+type CodecImported = (Target, moq_mux::container::Finished<moq_mux::catalog::hang::Wire>);
 
 mod h265_path {
 	use moq_mux::codec::h265::{Import, Split};

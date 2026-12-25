@@ -149,9 +149,7 @@ impl Import {
 	///
 	/// A record no keyframe followed publishes as it stands. A finish that fails drops the track
 	/// instead, so it can't be retried.
-	pub fn finish(
-		mut self,
-	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire>> {
+	pub fn finish(mut self) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire>> {
 		self.publish_pending()?;
 		self.track.finish()
 	}
