@@ -102,6 +102,8 @@ pub(super) const NULL_PACKET: [u8; TsPacket::SIZE] = {
 /// broadcast contribution multiplex, while bounding one slot's null allocation
 /// to a few megabytes.
 const MAX_MUX_RATE: u64 = 1_000_000_000;
+/// Default catalog padding ceiling, based on the DVB-ASI 270 Mb/s line rate.
+pub const DEFAULT_MAX_MUX_RATE: u64 = 270_000_000 * 8 / 10 * 188 / 190;
 
 /// The multiplex a source that recorded `rate` is padded to: a packet a slot more, for the
 /// export's own framing. Every slot carries a clock, and a PES holds no more than the decoder
@@ -360,6 +362,9 @@ where
 	/// none and the output is unpadded ([`Schedule`]).
 	mux_rate: Option<u64>,
 	mux_rate_override: Option<u64>,
+	/// Maximum catalog-driven padding rate.
+	max_mux_rate: u64,
+	max_mux_rate_warned: bool,
 	/// Replaces a program whose output is already going out unpadded, so a rate waits for its
 	/// first tables, before which video whose HRD outlasts the delay declines it ([`Self::decline_rate`]).
 	joins_unpadded: bool,
@@ -2144,6 +2149,8 @@ where
 			empty: None,
 			mux_rate: None,
 			mux_rate_override: None,
+			max_mux_rate: DEFAULT_MAX_MUX_RATE,
+			max_mux_rate_warned: false,
 			joins_unpadded: false,
 			led_rate: None,
 			audio_floor: None,
@@ -2278,7 +2285,7 @@ where
 	/// unpadded until the catalog records one, which a TS import does two seconds into a
 	/// constant-rate source, and for as long as the delay is too short to send audio ahead at it.
 	///
-	/// Use zero for unpadded output. Returns an error for a nonzero rate at or below one PCR
+	/// This explicit rate takes precedence over the catalog padding ceiling. Use zero for unpadded output. Returns an error for a nonzero rate at or below one PCR
 	/// packet per slot (60,160 b/s) or above 1 Gb/s.
 	pub fn with_mux_rate(mut self, rate: u64) -> crate::Result<Self> {
 		ensure_supported!(
@@ -2292,6 +2299,16 @@ where
 		self.program.lead_rate(rate);
 		self.program.schedule.set_rate(rate);
 		Ok(self)
+	}
+
+	/// Limit catalog-driven padding to `rate` bits per second. The default is the
+	/// approximately 213.7 Mb/s payload ceiling of a DVB-ASI 270 Mb/s link
+	/// (CENELEC EN 50083-9 Annex B / ETSI TR 101 891).
+	/// Use zero to disable catalog-driven padding. An explicit [`with_mux_rate`](Self::with_mux_rate)
+	/// override takes precedence.
+	pub fn with_max_mux_rate(mut self, rate: u64) -> Self {
+		self.program.max_mux_rate = rate.min(MAX_MUX_RATE);
+		self
 	}
 
 	/// Read each track from the oldest group the delay still reaches instead of the live
@@ -3069,6 +3086,19 @@ where
 			return Ok(());
 		};
 		let rate = floor.rate(|name| self.program.largest(name));
+		if self.program.mux_rate_override.is_none() && rate > self.program.max_mux_rate {
+			if !self.program.max_mux_rate_warned {
+				tracing::warn!(
+					rate,
+					max = self.program.max_mux_rate,
+					"catalog MPEG-TS padding exceeds export ceiling; exporting unpadded"
+				);
+				self.program.max_mux_rate_warned = true;
+			}
+			self.program.mux_rate = None;
+			self.program.audio_floor = None;
+			return Ok(());
+		}
 		if self.program.mux_rate.is_some_and(|current| current >= rate) {
 			return Ok(());
 		}
@@ -3160,11 +3190,6 @@ where
 		self.size(&catalog);
 		self.program.rotation.check(&catalog.video, "MPEG-TS");
 		let catalog_rate = mpegts.mux_rate.unwrap_or_default();
-		ensure_supported!(
-			self.program.mux_rate_override.is_some() || catalog_rate <= MAX_MUX_RATE - schedule::PACKET,
-			"catalog MPEG-TS multiplex rate {catalog_rate} b/s exceeds {} b/s with export framing",
-			MAX_MUX_RATE - schedule::PACKET
-		);
 		self.program.program_descriptors = mpegts.program_descriptors.clone();
 		self.program.program = mpegts.program.clone();
 		// The desired track set: media renditions plus the verbatim streams.
@@ -3189,6 +3214,21 @@ where
 			(None, Some(floor)) => Some(floor.rate(|name| self.program.largest(name))),
 			(None, None) => (catalog_rate != 0).then_some(catalog_rate).map(padded),
 		};
+		let mux_rate =
+			mux_rate.filter(|rate| self.program.mux_rate_override.is_some() || *rate <= self.program.max_mux_rate);
+		if mux_rate.is_none() && catalog_rate != 0 && self.program.mux_rate_override.is_none() {
+			if !self.program.max_mux_rate_warned {
+				tracing::warn!(
+					rate = catalog_rate,
+					max = self.program.max_mux_rate,
+					"catalog MPEG-TS padding exceeds export ceiling; exporting unpadded"
+				);
+				self.program.max_mux_rate_warned = true;
+			}
+			self.program.audio_floor = None;
+		} else if mux_rate.is_some() {
+			self.program.max_mux_rate_warned = false;
+		}
 		let rate_changed = self.program.mux_rate != mux_rate;
 		self.program.mux_rate = mux_rate;
 		// Before any audio takes the rate up, which the video would then fail.
@@ -4062,6 +4102,7 @@ where
 		next.replay = self.program.replay;
 		next.filters = self.program.filters.clone();
 		next.mux_rate_override = self.program.mux_rate_override;
+		next.max_mux_rate = self.program.max_mux_rate;
 		next.joins_unpadded = match self.program.psi {
 			Some(_) => self.program.led_rate.is_none(),
 			None => self.program.joins_unpadded,

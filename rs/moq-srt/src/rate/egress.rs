@@ -54,11 +54,12 @@ struct Waiting {
 struct Cost {
 	video: u64,
 	other: u64,
+	filler: u64,
 }
 
 impl Cost {
 	fn total(self) -> u64 {
-		self.video + self.other
+		self.video + self.other + self.filler
 	}
 }
 
@@ -102,7 +103,11 @@ impl Egress {
 			false => 0,
 		};
 		let credit = &self.credit;
+		let burst = credit.burst(now);
 		let (payload, cost) = self.filter.apply(payload, starts, idle, |video, cost| {
+			if cost.filler > 0 {
+				return burst.is_none_or(|burst| credit.affords(cost.total() + burst / 2, now));
+			}
 			(idle && credit.affords(cost.total(), now)) || (!video && cost.other <= room && room > 0)
 		});
 		// Under a zero cap the group in progress may wait for good, and tables and clocks with it.
@@ -288,6 +293,7 @@ impl Filter {
 				Cost {
 					video: payload.len() as u64,
 					other: 0,
+					filler: 0,
 				},
 			);
 		}
@@ -296,8 +302,24 @@ impl Filter {
 		for (i, bytes) in payload.as_chunks::<PACKET>().0.iter().enumerate() {
 			let packet = Packet::new(bytes);
 			let packet = match packet.pid {
-				NULL_PID => (idle && self.group != Some(false)).then(|| {
-					cost.video += if self.group.is_some() { PACKET as u64 } else { 0 };
+				NULL_PID => (if self.group.is_some() {
+					idle && self.group != Some(false)
+				} else {
+					idle && self.pids.values().all(|pid| pid.sending)
+						&& admits(
+							false,
+							Cost {
+								filler: cost.filler + PACKET as u64,
+								..cost
+							},
+						)
+				})
+				.then(|| {
+					if self.group.is_some() {
+						cost.video += PACKET as u64;
+					} else {
+						cost.filler += PACKET as u64;
+					}
 					*bytes
 				}),
 				_ => match self.group {
@@ -390,7 +412,9 @@ impl Filter {
 			Unit::Other => through.other += (payload.len() - header) as u64,
 		}
 		if opens {
-			pid.sending = admits(pid.unit == Unit::Video, through);
+			// Filler is charged after the media decision. A null packet may use only
+			// surplus credit and must not make an otherwise affordable group skip.
+			pid.sending = admits(pid.unit == Unit::Video, Cost { filler: 0, ..through });
 		}
 		if !pid.sending && pid.unit != Unit::Table {
 			pid.skipped = (pid.skipped + 1) & 0x0f;

@@ -812,7 +812,10 @@ pub struct Export<'a> {
 	/// A live cap on the media sent, retransmissions included, or `None` (the default) to never
 	/// cap it.
 	///
-	/// It counts elementary stream bytes, so leave headroom for MPEG-TS, SRT, and UDP overhead.
+	/// Remuxed pulls count elementary stream bytes and each emitted null padding packet (188 bytes),
+	/// so leave headroom for MPEG-TS, SRT, and UDP overhead. A nonzero initial cap also sets the remuxer's
+	/// catalog padding ceiling for this session. Raising it later does not raise that ceiling,
+	/// while starting paused at zero keeps the default ceiling. Uncapped pulls use that default.
 	/// [`passthrough`](Self::passthrough) counts whole TS packets, whose muxing the publisher
 	/// chose, and a retransmission counts its whole payload.
 	///
@@ -979,6 +982,14 @@ async fn forward(
 		stitch: export.stitch,
 		passthrough: export.passthrough,
 		join,
+		max_mux_rate: export
+			.rate
+			.as_ref()
+			.and_then(|limit| {
+				let mut limit = limit.clone();
+				limit.get()
+			})
+			.and_then(|cap| (cap.rate != moq_net::bandwidth::Rate::ZERO).then_some(cap.rate.as_bps())),
 	};
 	if let Some(limit) = export.rate {
 		credit.cap(limit, Instant::now());

@@ -9369,7 +9369,7 @@ async fn export_mux_rate_override_is_bounded() {
 	}
 }
 
-/// A catalog rate that cannot be padded within the export's supported rate fails.
+/// A catalog rate above the host ceiling leaves the export unpadded.
 #[tokio::test(start_paused = true)]
 async fn export_refuses_an_absurd_catalog_mux_rate() {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -9381,8 +9381,12 @@ async fn export_refuses_an_absurd_catalog_mux_rate() {
 	.unwrap();
 	catalog.modify(None).unwrap().ext.mpegts.mux_rate = Some(u64::MAX);
 
-	let err = export_of(&consumer).await.next().await.unwrap_err();
-	assert!(err.to_string().contains("catalog MPEG-TS multiplex rate"), "{err}");
+	let mut export = export_of(&consumer).await;
+	assert!(
+		kio::clock::timeout(Duration::from_millis(10), export.next())
+			.await
+			.is_err()
+	);
 
 	let mut unpadded = export_of(&consumer).await.with_mux_rate(0).unwrap();
 	assert!(

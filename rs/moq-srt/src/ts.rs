@@ -302,6 +302,8 @@ pub(crate) struct Options {
 	pub stitch: bool,
 	/// Which broadcast to start on.
 	pub join: Join,
+	/// Initial remux padding ceiling from the negotiated rate.
+	pub max_mux_rate: Option<u64>,
 }
 
 /// Which broadcast an egress starts on. One it already plays drains to its end either way.
@@ -364,6 +366,10 @@ impl Subscriber {
 		} else {
 			let catalog = source.catalog::<ts::Ext>(format).await?;
 			let export = ts::Export::new(source, catalog, options.latency.max(MIN_DELAY));
+			let export = match options.max_mux_rate {
+				Some(rate) => export.with_max_mux_rate(rate),
+				None => export,
+			};
 			Self::Semantic(options.follow(export)?)
 		}))
 	}

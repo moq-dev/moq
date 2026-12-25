@@ -393,7 +393,16 @@ fn a_capped_pull_skips_whole_groups() {
 		assert!((3..8).contains(&groups.len()), "{groups:?}");
 		assert_eq!(demux.audio as u64, heard(FRAMES), "audio went missing");
 		let uncapped = self::demux(&simulate(FRAMES, size, mux_rate, None), size);
-		assert!(demux.clock == uncapped.clock, "a PCR went missing at {mux_rate:?}");
+		if mux_rate.is_none() {
+			assert_eq!(demux.clock, uncapped.clock, "a PCR went missing at {mux_rate:?}");
+		} else {
+			assert_eq!(
+				demux.clock.len(),
+				uncapped.clock.len(),
+				"a PCR went missing at {mux_rate:?}"
+			);
+			assert!(demux.clock.last().unwrap().abs_diff(*uncapped.clock.last().unwrap()) <= 3_000);
+		}
 		assert_eq!(
 			uncapped.clocked_media > 0,
 			mux_rate.is_some(),
@@ -407,18 +416,31 @@ fn a_capped_pull_skips_whole_groups() {
 fn a_pull_under_its_cap_is_unchanged() {
 	const FRAMES: u64 = 3 * GROUP;
 	let size = |index: u64| if index.is_multiple_of(GROUP) { 40_000 } else { 6_000 };
-	let play = |rate| {
-		let played = simulate(FRAMES, size, None, rate);
+	let play = |mux_rate, rate| {
+		let played = simulate(FRAMES, size, mux_rate, rate);
 		let start = played.start;
 		let relative = played.received.into_iter();
 		relative
 			.map(|(at, payload)| (at.saturating_duration_since(start), payload))
 			.collect::<Vec<_>>()
 	};
-	let uncapped = play(None);
-	assert!(uncapped.len() > 200);
-	for rate in [Limit::default(), Limit::new(Cap::new(Rate::from_mbps(4)))] {
-		assert!(play(Some(rate.clone())) == uncapped, "{rate:?} changed the output");
+	for mux_rate in [None, Some(3_000_000)] {
+		let uncapped = play(mux_rate, None);
+		assert!(uncapped.len() > 200);
+		if mux_rate.is_some() {
+			assert!(
+				uncapped
+					.iter()
+					.flat_map(|(_, payload)| payload.as_chunks::<188>().0)
+					.any(|packet| { u16::from_be_bytes([packet[1] & 0x1f, packet[2]]) == 0x1fff })
+			);
+		}
+		for rate in [Limit::default(), Limit::new(Cap::new(Rate::from_mbps(4)))] {
+			assert!(
+				play(mux_rate, Some(rate.clone())) == uncapped,
+				"{rate:?} changed the output"
+			);
+		}
 	}
 }
 
