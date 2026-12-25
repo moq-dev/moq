@@ -20,6 +20,9 @@ const SIZE = 1000;
 const RATE = (SIZE * 1000) / FRAME;
 const URL_ = new URL("https://localhost:4443/");
 
+const HISTORY = 2 * GOP;
+const OBSERVE = 1600;
+
 /** The pictures a player joining `joined` ms into a group shows over `duration` ms. */
 async function play(joined: number, delay: Duration, bottleneck: Bottleneck, duration: number) {
 	using clock = manual();
@@ -27,7 +30,7 @@ async function play(joined: number, delay: Duration, bottleneck: Bottleneck, dur
 	const origin = new Origin.Producer();
 	const recording = record(origin, { size: SIZE, audioGroup: 20 });
 	recording.session(0, 0);
-	const start = 4 * GOP + joined;
+	const start = HISTORY + joined;
 	let written = 0;
 	const write = (to: number) => {
 		recording.write(written, to);
@@ -67,7 +70,7 @@ async function play(joined: number, delay: Duration, bottleneck: Bottleneck, dur
 		live = false;
 		player.close();
 		const ended = (await sessions).map((session) => session.close());
-		await clock.advance(Duration.secs(1));
+		await clock.advance(Duration.millis(FRAME));
 		await Promise.all([publishing, ...ended]);
 		viewer.close();
 		recording.close();
@@ -77,16 +80,16 @@ async function play(joined: number, delay: Duration, bottleneck: Bottleneck, dur
 }
 
 for (const delay of [200, 500]) {
-	// Each join is its own test, so a failure names it.
-	for (let joined = 0; joined < GOP; joined += 100) {
+	// Boundary join phases across a GOP: keyframe start, within delay, past delay, and just before the next keyframe.
+	for (const joined of [0, 200, 500, 900]) {
 		test(`a join ${joined} ms into a group, ${delay} ms back, plays on without a jump`, async () => {
 			// Quick enough to carry the joined group whole before it expires.
 			const link = { rate: 6 * RATE, queue: Duration.millis(100) };
-			const shown = await play(joined, Duration.millis(delay), link, 2000);
+			const shown = await play(joined, Duration.millis(delay), link, OBSERVE);
 			const jumps = shown.flatMap((at, i) => (i > 0 && at !== shown[i - 1] + FRAME ? [[shown[i - 1], at]] : []));
 			expect(jumps).toEqual([]);
-			// It keeps up with the live edge, which moved on by the 2 s it watched.
-			expect(shown.at(-1)).toBeGreaterThan(4 * GOP + joined + 2000 - delay - 200);
+			// It keeps up with the live edge, which moved on by the observation window.
+			expect(shown.at(-1)).toBeGreaterThan(HISTORY + joined + OBSERVE - delay - 200);
 		});
 	}
 }

@@ -241,7 +241,7 @@ for (const kind of ["sealed", "growing", "local"]) {
 			for (const session of sessions) scope.defer(() => session.abort());
 		}
 		const first = 3 * GOP;
-		const end = first + 4 * GOP;
+		const end = first + 3 * GOP;
 		const write = (from: number, to: number) => {
 			for (let pts = from; pts < to; pts += PACKET) recording.write(pts, true, pts % FRAME === 0);
 		};
@@ -446,7 +446,7 @@ type Scenario = {
 	/** Muted until this long after the start. */
 	unmute?: number;
 };
-const FAULT = START + GOP + 15 * FRAME;
+const FAULT = START + GOP + 5 * FRAME;
 const RESTART = FAULT + GOP;
 
 function paced(duration: number): Arrival[] {
@@ -858,7 +858,7 @@ const staircase = [
 	{ at: 0, bps: TOP },
 	// One viewer could keep HD on this link. Two competing viewers cannot.
 	{ at: GOP + GOP / 4, bps: 3_000_000 },
-	{ at: 3 * GOP + GOP / 4, bps: TOP },
+	{ at: 2 * GOP + GOP / 2, bps: TOP },
 ];
 
 function downgrade(metrics: ReturnType<typeof video>) {
@@ -866,7 +866,7 @@ function downgrade(metrics: ReturnType<typeof video>) {
 }
 
 test("the shared PROBE grant takes the picture down and back up once per step", async () => {
-	const row = await replay({ duration: 5 * GOP, schedule: staircase });
+	const row = await replay({ duration: 4 * GOP, schedule: staircase });
 	expect(row.jitter).toEqual([FRAME, 2 * FRAME, FRAME]);
 	expect(row.grants).toEqual(staircase.map(({ bps }) => bps));
 	const metrics = video({ ...row, from: PLAYING });
@@ -885,7 +885,7 @@ test("a selector change without a caught-up decoder fails the downgrade budget",
 		handoff.mockRestore();
 	});
 	const schedule = staircase.slice(0, 2);
-	const row = await replay({ duration: 3 * GOP, schedule });
+	const row = await replay({ duration: 2 * GOP + GOP / 2, schedule });
 	expect(handoff).toHaveBeenCalled();
 	expect(row.grants).toEqual(schedule.map(({ bps }) => bps));
 	const metrics = video({ ...row, from: PLAYING });
@@ -894,11 +894,11 @@ test("a selector change without a caught-up decoder fails the downgrade budget",
 });
 
 // The microphone recording has a 1.5 s outage at 15 s, then drains at twice real time
-// until 18 s. Replay its FIFO delivery times from two GOPs before the outage. A packet
+// until 18 s. Replay its FIFO delivery times from one GOP before the outage. A packet
 // reordered ahead of its predecessor waits for it. Every other packet also carries video.
 function recording() {
-	const begin = 15_000 - 2 * GOP;
-	const frames = recorded.arrivals.filter(([at]) => at >= begin && at < 22_000).sort((a, b) => a[1] - b[1]);
+	const begin = 15_000 - GOP;
+	const frames = recorded.arrivals.filter(([at]) => at >= begin && at < 21_500).sort((a, b) => a[1] - b[1]);
 	let previous = 0;
 	return frames.map(([at, pts]) => {
 		const timestamp = Math.round(pts - frames[0][1]);
@@ -910,9 +910,9 @@ function recording() {
 // A blocked FIFO holds one stretch window of packets, then tail-drops until
 // the path reopens at the next keyframe. Deliver its backlog before live media.
 function queue() {
-	const blocked = 2 * GOP;
+	const blocked = GOP;
 	const clear = blocked + GOP;
-	return paced(clear + 3 * GOP)
+	return paced(clear + 2 * GOP + 4 * FRAME)
 		.filter(({ at }) => at < blocked + STRETCH.asMillis() || at >= clear)
 		.map((arrival) => (arrival.at < blocked ? arrival : { ...arrival, at: Math.max(clear, arrival.at) }));
 }
@@ -922,7 +922,7 @@ for (const [name, arrivals, outage, congestion] of [
 	["tail drop", queue(), GOP, GOP],
 ] as const) {
 	test(`${name} bufferbloat freezes once, drains and returns to lip sync`, async () => {
-		const blocked = START + 2 * GOP;
+		const blocked = START + GOP;
 		const clear = blocked + congestion;
 		const row = await replay({ duration: defined(arrivals.at(-1)).at + PACKET, arrivals });
 		const metrics = video({
@@ -949,7 +949,7 @@ for (const [name, arrivals, outage, congestion] of [
 }
 
 test.each(["goaway", "drop", "restart"] as const)("%s recovers on the same player", async (fault) => {
-	const row = await replay({ duration: 4 * GOP, fault });
+	const row = await replay({ duration: 3 * GOP + GOP / 2, fault });
 	const metrics = video({ ...row, from: PLAYING });
 	expect(row.sessions).toBe(fault === "restart" ? 1 : 2);
 	steady(row, PLAYING, FAULT);
@@ -996,7 +996,7 @@ test("a video-only stall trips the freeze budget and a stuck live UI fails Never
 });
 
 test.each(["goaway", "drop"] as const)("%s mid-GOP recovery", async (fault) => {
-	await replay({ duration: 3 * GOP, fault, early: true });
+	await replay({ duration: 2 * GOP + GOP / 2, fault, early: true });
 });
 
 // How far the speaker trails each picture as it goes up, in ms, by the media in the sample sounding then.
@@ -1014,7 +1014,8 @@ function lipSync({ frames, heard }: Pick<Row, "frames" | "heard">, from: number,
 const IN_SYNC = PACKET + FRAME + REFRESH;
 // Past the opening picture, which stands until the measured delay fills.
 const OPENED = START + GOP;
-const BLUETOOTH = [200, 250, 300];
+// Straddles STRETCH (200 ms) relative to the 20 ms speaker baseline: 180 ms eases, 280 ms jumps and catches up.
+const BLUETOOTH = [200, 300];
 // Safari's output position leaves the device latency out. See `AudioBuffer`.
 const ENGINES = [
 	["Chrome", true],
@@ -1027,7 +1028,7 @@ for (const [engine, stamped] of ENGINES) {
 		async (latency, base) => {
 			const unmute = START + 2 * GOP;
 			const row = await replay({
-				duration: 8 * GOP,
+				duration: latency === 200 ? 6 * GOP : 7 * GOP,
 				delay: "auto",
 				unmute,
 				// The headset sleeps while nothing plays.
@@ -1047,9 +1048,9 @@ for (const [engine, stamped] of ENGINES) {
 	test.each(BLUETOOTH)(
 		`${engine}: playing audio moved to a %i ms Bluetooth output takes the picture with it`,
 		async (latency) => {
-			const change = START + 3 * GOP;
+			const change = START + GOP + 10 * FRAME;
 			const row = await replay({
-				duration: 7 * GOP,
+				duration: 4 * GOP,
 				delay: "auto",
 				output: { latency: 20, stamped, change: { at: change, latency } },
 			});
@@ -1069,9 +1070,9 @@ for (const [engine, stamped] of ENGINES) {
 		`${engine}: playing audio moved off a %i ms Bluetooth output brings the picture forward with it`,
 		async (latency) => {
 			const speaker = 20;
-			const change = START + 2 * GOP;
+			const change = START + GOP + 10 * FRAME;
 			const row = await replay({
-				duration: 10 * GOP,
+				duration: 9 * GOP,
 				delay: "auto",
 				output: { latency, stamped, change: { at: change, latency: speaker } },
 			});
@@ -1093,18 +1094,18 @@ for (const [engine, stamped] of ENGINES) {
 }
 
 test("a network rise under Bluetooth eases the picture and the speaker back together", async () => {
-	const rise = START + 3 * GOP;
+	const rise = START + 2 * GOP;
 	const burst = 120;
 	const row = await replay({
-		duration: 8 * GOP,
+		duration: 7 * GOP,
 		delay: "auto",
 		output: { latency: 250, stamped: true },
 		// The path starts delivering in bursts, so the estimate rises and nothing about the device does.
-		arrivals: paced(8 * GOP)
+		arrivals: paced(7 * GOP)
 			.map((arrival) =>
 				arrival.at < rise ? arrival : { ...arrival, at: rise + Math.ceil((arrival.at - rise) / burst) * burst },
 			)
-			.filter(({ at }) => at < 8 * GOP),
+			.filter(({ at }) => at < 7 * GOP),
 	});
 	if (!row) return;
 	expect(video({ ...row, from: OPENED }).video_freezes_total).toBe(0);

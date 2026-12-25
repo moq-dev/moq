@@ -21,7 +21,7 @@ Approach:
    - Replace `js/signals/src/index.test.ts` (2,119L, 106 tests, 2.03× prod LoC) with **1 randomized signal/computed/effect DAG property test** checking glitch-freedom, coalescing, equality semantics, and disposal cleanup.
 3. **30-day empirical `"good tests"` guardrails (KEEP)**:
    - Preserve the real bug-catching behavioral assertions in `js/watch/src/audio/decoder.test.ts` (53 bug sessions across 4 hosts), `js/watch/src/video/decoder.test.ts` (45), `js/publish/src/audio/encoder.test.ts` (44), `js/watch/src/sync.test.ts` (5), `js/watch/src/audio/render-worklet.test.ts` (5), and `js/watch/src/video/renderer.test.ts` (5), and keep `js/signals/src/index.test.ts`'s self-rearming timer cleanup test fast (timed out at 5,000 ms in Nightly [50845745604](https://github.com/moq-dev/moq/actions/runs/50845745604)).
-   - Leave `archive.test.ts`, `playback.test.ts`, `audio/replay.test.ts`, `live-join.test.ts`, and `seek.test.ts` to [js-watch-runtime](/quest/0.22.0/test-consolidation/js-watch-runtime.md) so both PRs run conflict-free in parallel.
+   - Leave `archive.test.ts`, `playback.test.ts`, `audio/replay.test.ts`, `live-join.test.ts`, and `seek.test.ts` untouched (handled separately).
 4. **Validation**: run `just ci` and `just test harness`, reporting before/after test LoC, test count, Bun runtime, and `just js coverage` in `## Validation`.
 
 Public API: none. Wire: none.
