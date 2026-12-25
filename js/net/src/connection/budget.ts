@@ -48,7 +48,10 @@ export interface Reading {
 type Phase =
 	/** No queue has stood yet, so the estimate is the budget. */
 	| { kind: "following" }
-	/** A queue stands. `link` is the media rate the uplink took, and `rate` is held below it, last cut at `since`. */
+	/**
+	 * A queue stands. `link` is the media rate the uplink took. `rate` is held below it, last cut at `since`,
+	 * and raised as more of the link shows.
+	 */
 	| { kind: "draining"; rate: number; link: number; since: Instant }
 	/** The queue drained. `rate` climbs back to the estimate, past `link` since `past`. */
 	| { kind: "climbing"; rate: number; link: number; past?: Instant };
@@ -81,13 +84,15 @@ export class Budget {
 		const last = this.#recent.at(-1);
 		const phase = this.#phase;
 		const { queue, taken, waiting, window } = this.#standing(reading);
+		// What the link was measured to take, unlike a guess from the estimate, always earns its share.
+		const least = Math.max(LEAST, (taken ?? 0) * FLOOR);
 		if (queue.gt(TARGET)) {
 			const draining = phase.kind === "draining" ? phase : undefined;
 			// Each cut needs time to show: a whole reading window where bytes wait beyond the round trip, or the
 			// time a queue should drain in. A longer round trip alone could be other traffic's queue, which
 			// backing off never drains, so then keep the link's rate rather than chase our own down.
 			if (!draining || at.since(draining.since).ge(waiting ? window : DRAIN)) {
-				const most = phase.kind === "following" ? estimate : Math.min(estimate, phase.rate);
+				const most = phase.kind === "following" ? estimate : Math.min(estimate, Math.max(phase.rate, least));
 				// Nor is a sender that offered little proof that the link takes no more.
 				const known = taken ?? Math.max(LEAST, estimate);
 				const link = waiting ? known : (draining?.link ?? Math.max(known, most * FLOOR));
@@ -97,7 +102,9 @@ export class Budget {
 				this.#phase = { kind: "draining", rate, link, since: at };
 			} else {
 				// A backlog leaves at the link's rate, even one that a stall held back when the cut was made.
-				this.#phase = { ...draining, link: Math.max(draining.link, taken ?? 0) };
+				// The first cut may have come before the link's rate showed, so raise it to match.
+				const link = Math.max(draining.link, taken ?? 0);
+				this.#phase = { ...draining, rate: Math.max(draining.rate, least), link };
 			}
 		} else if (phase.kind === "draining") {
 			const link = Math.max(phase.link, taken ?? 0);

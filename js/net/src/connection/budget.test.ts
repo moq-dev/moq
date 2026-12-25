@@ -71,6 +71,44 @@ test("a stall that delivers its backlog resumes at the rate it left at", () => {
 	expect(rate).toBeLessThan(600_000);
 });
 
+/** Drops a 2 Mbps uplink to 500 kbps: no acknowledgements for `stall` ticks, then the link's rate. */
+function dropped(stall: number, ticks: number): number[] {
+	const next = feed();
+	const estimate = 1_960_000;
+	let delivered = 0;
+	for (let i = 0; i < 10; i++) {
+		delivered += 25_000;
+		next({ estimate, rtt, egress: { delivered, outstanding: 20_000 } });
+	}
+	return Array.from({ length: ticks }, (_, i) => {
+		if (i >= stall) delivered += 6_250;
+		return next({ estimate, rtt, egress: { delivered, outstanding: 150_000 } });
+	});
+}
+
+test("a cut made before the link's rate shows is raised to half of it while the queue still drains", () => {
+	// Nothing was delivered for a whole window, so the first cuts know no better than the floor.
+	const rates = dropped(8, 20);
+	expect(Math.min(...rates)).toBe(64_000);
+	// A window after deliveries resume, and through every later cut, half of 500 kbps.
+	for (const rate of rates.slice(13)) expect(rate).toBe(250_000);
+	// Rising as they show, not all at once.
+	expect(rates[10]).toBeGreaterThan(64_000);
+	expect(rates[10]).toBeLessThan(250_000);
+});
+
+test("an uplink that drops without a stall never cuts media below half the link", () => {
+	for (const rate of dropped(0, 20)) expect(rate).toBeGreaterThanOrEqual(250_000);
+});
+
+test("a cut on the round trip alone is not raised to an estimate nobody measured", () => {
+	const next = feed();
+	next({ estimate: 700_000, rtt }, 10);
+	next({ estimate: 700_000, rtt: Duration.millis(400) }, 10);
+	next({ estimate: 700_000, rtt });
+	expect(next({ estimate: 14_000_000, rtt: Duration.millis(400) }, 15)).toBeLessThan(1_000_000);
+});
+
 test("a round trip that swells backs off where streams report nothing", () => {
 	const next = feed();
 	expect(next({ estimate: 1_000_000, rtt }, 10)).toBe(1_000_000);
