@@ -4,6 +4,7 @@
 mod index;
 #[cfg(feature = "server")]
 mod parts;
+pub mod vod;
 
 use kio::clock::Wall;
 use std::collections::HashMap;
@@ -126,6 +127,7 @@ struct Run {
 /// The rendition's normalized catalog config: what its [tag](segments::tag) hashes and every
 /// [`Muxer`] it builds reads, so a segment URL names the same bytes on every edge, whenever the
 /// edge built the rendition. Fields a publisher edits in place never reach the bytes.
+#[derive(Clone)]
 enum Config {
 	Video(VideoConfig),
 	Audio(AudioConfig),
@@ -735,6 +737,8 @@ pub struct Rendition {
 	pub codec: String,
 
 	config: Config,
+	/// Resolves the broadcasts a config names, for the configs this rendition had before.
+	source: moq_mux::Source,
 	/// The container its media track carries, to decode a group's first frame.
 	container: Arc<moq_mux::catalog::hang::Wire>,
 	/// The catalog's `sync.interval`, which fixes [`segment`](Self::segment).
@@ -758,6 +762,8 @@ pub struct Rendition {
 	served: AtomicU64,
 	/// Payload group lookups made for indexing, apart from delivery to clients.
 	pub(super) probes: AtomicU64,
+	/// What [`vod`] scans read of its keyframes.
+	sizes: vod::Sizes,
 	/// The catalog's `sync.clock`: the wall anchor segment times map through. Absent when the
 	/// publisher exposes none.
 	clock: Option<Clock>,
@@ -979,6 +985,26 @@ impl Rendition {
 		self.track() == previous.track() && source(self) == source(previous)
 	}
 
+	/// Whether a keyframe may change the picture size without a catalog update. Only avc1 and hvc1
+	/// fix it out of band; for other codecs every keyframe says which init its segment decodes under.
+	fn resizes(&self) -> bool {
+		use hang::catalog::VideoCodec;
+		let Config::Video(config) = &self.config else {
+			return false;
+		};
+		let fixed = match &config.codec {
+			VideoCodec::H264(h) => !h.in_band,
+			VideoCodec::H265(h) => !h.in_band,
+			_ => false,
+		};
+		!fixed
+			|| config
+				.description
+				.as_ref()
+				.is_none_or(|description| description.is_empty())
+			|| self.built_init(&self.run()).is_none()
+	}
+
 	/// The media track this rendition lists and serves.
 	pub fn track(&self) -> &str {
 		&self.media.track
@@ -1133,10 +1159,12 @@ impl Rendition {
 			height: config.coded_height,
 			codec: config.codec.to_string(),
 			config: Config::Video(normalized),
+			source: source.clone(),
 			target_duration: target_duration(grid::segment_length(interval)),
 			overruns: AtomicU64::new(0),
 			served: AtomicU64::new(0),
 			probes: AtomicU64::new(0),
+			sizes: Default::default(),
 			interval,
 			segment: grid::segment_length(interval),
 			part_target: part_target(interval, config.framerate),
@@ -1183,10 +1211,12 @@ impl Rendition {
 			height: None,
 			codec: config.codec.to_string(),
 			config: Config::Audio(normalized),
+			source: source.clone(),
 			target_duration: target_duration(grid::segment_length(interval)),
 			overruns: AtomicU64::new(0),
 			served: AtomicU64::new(0),
 			probes: AtomicU64::new(0),
+			sizes: Default::default(),
 			interval,
 			segment: grid::segment_length(interval),
 			part_target: part_target(
@@ -2118,6 +2148,7 @@ impl Rendition {
 			discontinuity_sequence,
 			segments,
 			finished,
+			vod: false,
 			generation,
 			part_target: self.part_target(),
 			hold_back: None,
@@ -2153,6 +2184,15 @@ impl Rendition {
 			return Poll::Pending;
 		}
 		self.poll_playable(waiter)
+	}
+
+	/// Whether only its live window failed, as when the store can't read the newest object of a
+	/// recording: the rest may still list as a [`vod::Playlist`].
+	pub(crate) fn is_recorded(&self) -> bool {
+		self.live.failure().is_some()
+			&& self.fanout.failure().is_none()
+			&& self.authorize().is_ok()
+			&& self.poll_resolved(&kio::Waiter::noop()) == Poll::Ready(true)
 	}
 
 	/// This rendition's DASH representation: its master-level metadata plus its segments as
@@ -2300,6 +2340,13 @@ impl Rendition {
 				return Ok(Some((init.bytes.clone(), rendition.sources())));
 			}
 		}
+		// A recorded init also says where it was read from, which no live one does.
+		if let Some((hash, first)) = hash.split_once('.') {
+			let Ok(first) = first.parse() else {
+				return Ok(None);
+			};
+			return self.under(&self.config)?.recorded_init(hash, first).await;
+		}
 		let mut load = LoadInit::default();
 		let init = kio::wait(|waiter| load.poll(self, waiter)).await?;
 		Ok(init
@@ -2391,8 +2438,9 @@ impl Rendition {
 	/// Fetch and transmux the segment a [`Resource::Segment`](super::Resource::Segment) URL names.
 	///
 	/// Fetches every group the segment holds on this rendition (an audio segment packs many
-	/// short groups) and cuts them into its [parts](Self::parts), back to back. `None` when the
-	/// segment isn't in the playlist window, is a gap, or any group is unavailable. A metadata-only
+	/// short groups) and cuts them into its [parts](Self::parts), back to back. A segment that left
+	/// the playlist window is found in the recording again, as a [`vod`](Self::vod) playlist lists
+	/// it. `None` when neither holds it, it is a gap, or any group is unavailable. A metadata-only
 	/// listing can outlive the publisher without ever caching the payload. After End or Restart,
 	/// only the bound identity's retained media can satisfy the request. A denied referenced
 	/// broadcast returns its authorization error even when the requested row is absent.
@@ -2409,7 +2457,11 @@ impl Rendition {
 
 	/// [`segment`](Self::segment) and the source of the groups muxed into it.
 	pub(crate) async fn segment_with_sources(self: &Arc<Self>, id: &segments::Id) -> Result<Option<(Bytes, Sources)>> {
-		let Some(mut parts) = self.share(id, true, true)? else {
+		let parts = match self.share(id, true, true)? {
+			Some(parts) => Some(parts),
+			None => self.recorded(id).await?,
+		};
+		let Some(mut parts) = parts else {
 			return Ok(None);
 		};
 		// The cut ends unavailable if a generation change while fetching swapped the rows.
@@ -2470,13 +2522,18 @@ impl Rendition {
 		Ok(Some(segments::Parts::new(cut, listed)))
 	}
 
-	/// [`parts`](Self::parts) and the source of the groups cut into them.
+	/// [`parts`](Self::parts), or those of a segment only the recording holds, and the source of
+	/// the groups cut into them.
 	#[cfg(feature = "server")]
-	pub(crate) fn parts_with_sources(
+	pub(crate) async fn parts_with_sources(
 		self: &Arc<Self>,
 		id: &segments::Id,
 	) -> Result<Option<(segments::Parts, Sources)>> {
-		Ok(self.share(id, false, true)?.map(|parts| {
+		let parts = match self.share(id, false, true)? {
+			Some(parts) => Some(parts),
+			None => self.recorded(id).await?,
+		};
+		Ok(parts.map(|parts| {
 			let sources = parts.owner().sources();
 			(parts, sources)
 		}))
@@ -3646,6 +3703,19 @@ enum Probe {
 	Read(moq_net::group::Consumer),
 }
 
+impl Probe {
+	/// The group's first frame, or `None` for an empty group.
+	fn poll_first(&mut self, waiter: &kio::Waiter) -> Poll<moq_net::Result<Option<moq_net::frame::Frame>>> {
+		if let Self::Fetch(fetch) = self {
+			*self = Self::Read(ready!(kio::Task::poll(fetch, waiter))?);
+		}
+		let Self::Read(group) = self else {
+			unreachable!("fetched above");
+		};
+		group.poll_read_frame(waiter)
+	}
+}
+
 impl Rendition {
 	fn probe(
 		&self,
@@ -4402,7 +4472,8 @@ impl WatchMedia {
 					// The binding is settled once here and retained for the watch. A later lookup
 					// could silently bind a replacement publisher under the old catalog URL.
 					follow.tag = rendition.segment_tag(broadcast.info().identity.as_ref());
-					let opening = index::Opening::new(&rendition, &broadcast, track, info)?;
+					let headers = index::Headers::for_rendition(&rendition).filter(|_| info.timescale.is_some());
+					let opening = index::Opening::new(&broadcast, track, headers, feed(rendition.reach()))?;
 					if matches!(opening, index::Opening::Payload(_)) {
 						follow.probe = rendition.muxer().ok();
 					}
@@ -4700,32 +4771,24 @@ impl WatchMedia {
 					self.mark_caught_up(start);
 				}
 				Step::Marker(probe, group, format, header) => {
-					let err = match probe {
-						Probe::Fetch(fetch) => match ready!(kio::Task::poll(fetch, waiter)) {
-							Ok(payload) => {
-								*probe = Probe::Read(payload);
-								continue;
-							}
-							Err(err) => err,
-						},
-						Probe::Read(payload) => match ready!(payload.poll_read_frame(waiter)) {
-							Ok(frame) => {
-								let first =
-									frame.and_then(|frame| first_frame(&follow.container, payload.start, frame, None));
-								let start = payload.start;
-								let done = follow.first(&self.rendition, index::Group::Payload(payload.clone()), first);
-								self.step = Step::Next;
-								self.mark_caught_up(start);
-								if let Some(done) = done {
-									return Poll::Ready(ended(done));
-								}
-								continue;
-							}
-							Err(err) => err,
-						},
+					let done = match ready!(probe.poll_first(waiter)) {
+						Ok(frame) => {
+							let Probe::Read(payload) = probe else {
+								unreachable!("read its first frame");
+							};
+							let start = payload.start;
+							let first = frame.and_then(|frame| first_frame(&follow.container, start, frame, None));
+							let done = follow.first(&self.rendition, index::Group::Payload(payload.clone()), first);
+							self.step = Step::Next;
+							self.mark_caught_up(start);
+							done
+						}
+						Err(err) => {
+							let done = follow.unavailable(&self.rendition, (**group).clone(), *format, *header, err);
+							self.step = Step::Next;
+							done
+						}
 					};
-					let done = follow.unavailable(&self.rendition, (**group).clone(), *format, *header, err);
-					self.step = Step::Next;
 					if let Some(done) = done {
 						return Poll::Ready(ended(done));
 					}
@@ -4938,12 +5001,31 @@ fn first_frame(
 	Some(First::Media(place, pts, reach, size, scale))
 }
 
-/// The row listing `slot`, starting a new discontinuity when `broken`.
+/// The row listing `slot` live, starting a new discontinuity when `broken`.
 fn row(
 	rendition: &Rendition,
 	tag: &Arc<str>,
 	slot: grid::Slot,
 	broken: bool,
+	covered: &mut Option<moq_net::Timestamp>,
+) -> segments::Row {
+	let mut row = timed_row(rendition, rendition.target_duration, tag, slot, covered);
+	// A final group may exceed the target even without borrowing from a gap.
+	if !row.stop && row.duration.as_secs_f64().round() as u64 > rendition.target_duration {
+		rendition.overrun(row.segment, row.duration);
+	}
+	row.discontinuity = rendition.fanout.stamp(&rendition.key(), broken, row.end);
+	row.broken = broken;
+	row
+}
+
+/// The row listing `slot`, extended over the slots its media covers up to `target` seconds. It
+/// continues the row before it.
+fn timed_row(
+	rendition: &Rendition,
+	target: u64,
+	tag: &Arc<str>,
+	slot: grid::Slot,
 	covered: &mut Option<moq_net::Timestamp>,
 ) -> segments::Row {
 	let (segment, groups, pts, media, end, content) = match slot {
@@ -4985,7 +5067,7 @@ fn row(
 	if let Some(grid::ContentEnd::Declared(at)) = content
 		&& at > end
 		&& super::span(at) - super::span(end) > rendition.segment / grid::SLACK
-		&& super::span(at) - start <= Duration::from_secs(rendition.target_duration)
+		&& super::span(at) - start <= Duration::from_secs(target)
 	{
 		end = at;
 	}
@@ -4996,10 +5078,6 @@ fn row(
 	// Keep the number, but never offer that media as a zero-duration fragment.
 	let content = content.filter(|_| !duration.is_zero());
 	let stop = content.is_none();
-	// A final group may exceed the target even without borrowing from a gap.
-	if !stop && duration.as_secs_f64().round() as u64 > rendition.target_duration {
-		rendition.overrun(segment, duration);
-	}
 	segments::Row {
 		index: segment,
 		segment,
@@ -5009,8 +5087,8 @@ fn row(
 		pts,
 		media: if stop { pts } else { media },
 		end,
-		discontinuity: rendition.fanout.stamp(&rendition.key(), broken, end),
-		broken,
+		discontinuity: 0,
+		broken: false,
 		stop,
 		// Listed once a later segment started or the track ended, so its groups are all complete.
 		complete: !stop,

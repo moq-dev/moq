@@ -24,6 +24,6 @@ A recorder follows announcements under a prefix, discovers each broadcast's trac
 
 - Each track starts live at its newest stored group (following a still-growing recording until it ends, listing the store only while something reads it; a track that never recorded its own end then ends just past its newest stored group) and serves any older group on demand by time or group start with no `max_age` expiry.
 - Readers cost only what they read: opening an archive downloads no media, a metadata-only reader downloads the small table at the front of each object, and a payload reader downloads the groups it asks for, plus the track's newest group once.
-- Because the archived catalog is an ordinary track, [`moq export hls`](/bin/hls) serves its newest `--window` (16 s by default, at most 256 segments) with no second stored copy.
+- Because the archived catalog is an ordinary track, [`moq export hls`](/bin/hls) serves its newest `--window` (16 s by default, at most 256 segments), the whole recording, or any range of it, with no second stored copy.
 - [`@moq/watch`](/lib/js/watch) rewinds a live player into it: name the served path as its `archive`, and DVR seeks past the live track's `max_age` play from there, aligned by the catalog's `sync.clock`, until playback returns to live.
 - Serving an archive exposes historical tracks on demand; it is not paced real-time playout from the beginning, and does not automatically replace a live path when a live publisher disconnects.

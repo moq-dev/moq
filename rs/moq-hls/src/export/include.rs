@@ -184,11 +184,12 @@ impl Producer {
 		&self,
 		parent: &str,
 		query: Option<&str>,
+		recorded: bool,
 		sources: &mut super::Sources,
 	) -> (Vec<master::VideoVariant>, Vec<master::LiveAudio>) {
 		let mut video = Vec::new();
 		let mut audio = Vec::new();
-		for (rendition, uri, id) in self.playlists(parent, query) {
+		for (rendition, uri, id) in self.playlists(parent, query, recorded) {
 			rendition.add_sources(sources);
 			match rendition.kind {
 				Kind::Video => video.push(master::VideoVariant {
@@ -204,7 +205,12 @@ impl Producer {
 		(video, audio)
 	}
 
-	pub(super) fn playlists(&self, parent: &str, query: Option<&str>) -> Vec<(Arc<Rendition>, String, String)> {
+	pub(super) fn playlists(
+		&self,
+		parent: &str,
+		query: Option<&str>,
+		recorded: bool,
+	) -> Vec<(Arc<Rendition>, String, String)> {
 		let mut listed = Vec::new();
 		let state = self.state.read();
 		for (id, entry) in &state.entries {
@@ -214,9 +220,10 @@ impl Producer {
 				// A rendition whose binding is still resolving may yet be denied, so it waits; one
 				// whose binding failed has no media to serve.
 				let noop = kio::Waiter::noop();
-				if !rendition.is_enabled()
+				let refused = rendition.poll_refused(&noop).is_ready() && !(recorded && rendition.is_recorded());
+				if !(rendition.is_enabled() || recorded)
 					|| rendition.poll_resolved(&noop) != Poll::Ready(true)
-					|| rendition.poll_refused(&noop).is_ready()
+					|| refused
 				{
 					continue;
 				}

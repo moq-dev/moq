@@ -10,6 +10,7 @@ mod finish;
 mod import;
 mod open_segment;
 mod player;
+mod recording;
 mod restart;
 mod server;
 mod support;

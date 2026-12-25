@@ -5,7 +5,8 @@
 	"scripts": {
 		"check": "bun check --no-script",
 		"hls": "bun ./hls.browser.ts",
-		"ll-hls": "bun ./ll-hls.browser.ts"
+		"ll-hls": "bun ./ll-hls.browser.ts",
+		"vod": "bun ./vod.browser.ts"
 	},
 	"dependencies": {
 		"@moq/clock": "workspace:*",

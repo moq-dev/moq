@@ -1,5 +1,6 @@
 //! axum handlers for the HLS endpoints.
 
+use std::ops::Bound;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -33,6 +34,8 @@ const NO_RENDITIONS: &str = "no renditions available";
 const MINTED: &str = "publisher identity is minted, not named";
 /// A media playlist with nothing to list yet.
 const NOT_PLAYABLE: &str = "rendition not playable";
+/// A range holding no complete segment.
+const NOT_RECORDED: &str = "nothing recorded in range";
 
 fn child_query(query: Option<&str>) -> Option<String> {
 	let query = query?;
@@ -51,6 +54,54 @@ fn query_value<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
 		let (name, value) = field.split_once('=').unwrap_or((field, ""));
 		(name == key).then_some(value)
 	})
+}
+
+/// The range of a recording a media playlist request asks for, and the query its child URLs carry,
+/// or `None` for the live playlist.
+fn recorded(query: Option<&str>) -> Result<Option<(Recorded, Option<String>)>, Response> {
+	let time = |name| {
+		(query_value(query, name))
+			.map(|value| {
+				seconds(value).ok_or_else(|| {
+					refused(
+						StatusCode::BAD_REQUEST,
+						"start and end are media times in decimal seconds",
+					)
+				})
+			})
+			.transpose()
+	};
+	let (start, end) = (time("start")?, time("end")?);
+	if start.is_none() && end.is_none() {
+		return Ok(None);
+	}
+	let start = start.unwrap_or_default();
+	if end.is_some_and(|end| end <= start) {
+		return Err(refused(StatusCode::BAD_REQUEST, "end must be after start"));
+	}
+	let child: Vec<_> = (query.into_iter().flat_map(|query| query.split('&')))
+		.filter(|field| !matches!(field.split_once('=').map_or(*field, |(name, _)| name), "start" | "end"))
+		.collect();
+	let child = child_query(Some(&child.join("&"))).filter(|query| !query.is_empty());
+	Ok(Some((
+		(Bound::Included(start), end.map_or(Bound::Unbounded, Bound::Excluded)),
+		child,
+	)))
+}
+
+type Recorded = (Bound<Duration>, Bound<Duration>);
+
+/// Parse decimal seconds such as `12.5`, to the nanosecond.
+fn seconds(value: &str) -> Option<Duration> {
+	let (whole, fraction) = value.split_once('.').unwrap_or((value, "0"));
+	let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+	if !digits(whole) || !digits(fraction) || fraction.len() > 9 {
+		return None;
+	}
+	Some(Duration::new(
+		whole.parse().ok()?,
+		format!("{fraction:0<9}").parse().ok()?,
+	))
 }
 
 /// A blocking reload holds a rendition from the first lookup through the response.
@@ -142,6 +193,11 @@ impl Server {
 	/// answer `public` for the playlist window; an embedder whose cache keys differ restamps
 	/// `Cache-Control`.
 	///
+	/// A media playlist asked for with `start` or `end`, media times in decimal seconds, lists that
+	/// range of the recording (see [`Rendition::vod`]) rather than the live window: `start=0` for
+	/// all of it. A master carries both to its media playlists. A malformed or empty range, or
+	/// one no playlist can serve, answers 400, and one holding no complete segment 404.
+	///
 	/// A segment still open streams its parts as they are cut, and a [`Range`](super::Range) of
 	/// it waits for the parts holding those bytes (see [`Rendition::parts`]). A segment cut short
 	/// or gone mid-stream aborts its body rather than ending it early.
@@ -179,11 +235,15 @@ async fn master(server: &Server, broadcast: &str, query: Option<&str>, live: boo
 }
 
 async fn master_of(broadcaster: &Broadcaster, query: Option<&str>) -> Response {
+	let recorded = match recorded(query) {
+		Ok(range) => range.is_some(),
+		Err(response) => return response,
+	};
 	// A master listing no variant is unplayable: wait for one that can start, else answer
 	// unavailable.
 	let _ = kio::clock::timeout(READY_TIMEOUT, broadcaster.advertised()).await;
 	let child = child_query(query);
-	let (video, audio, sources) = broadcaster.variants(child.as_deref());
+	let (video, audio, sources) = broadcaster.variants(child.as_deref(), recorded);
 	if video.is_empty() && audio.is_empty() {
 		return refused(StatusCode::NOT_FOUND, NO_RENDITIONS);
 	}
@@ -218,7 +278,33 @@ async fn manifest_of(broadcaster: &Broadcaster, query: Option<&str>) -> Response
 	}
 }
 
+/// A playlist over what a rendition recorded in `range`.
+async fn vod(server: &Server, at: At<'_>, range: Recorded, query: Option<&str>) -> Response {
+	// The visit holds the path followed until the response is ready.
+	let (visit, rendition) = match rendition_found(server, at, Found::Rendition).await {
+		Ok(found) => found,
+		Err(refusal) => return refusal.response(),
+	};
+	let demand = rendition.demand();
+	let response = match rendition.vod(range).render_with_sources(query).await {
+		Ok(Some(playlist)) => m3u8(playlist),
+		Ok(None) if rendition.is_minted() => refuse(Unserved::Minted),
+		Ok(None) => refused(StatusCode::NOT_FOUND, NOT_RECORDED),
+		Err(err) if err.is_range_refused() => {
+			tracing::debug!(%err, "hls range refused");
+			refused(StatusCode::BAD_REQUEST, "range not servable as one playlist")
+		}
+		Err(err) => server_error(err),
+	};
+	demanded(visit.answer(response), demand)
+}
+
 async fn media(server: &Server, at: At<'_>, query: Option<&str>) -> Response {
+	match recorded(query) {
+		Ok(None) => {}
+		Ok(Some((range, child))) => return vod(server, at, range, child.as_deref()).await,
+		Err(response) => return response,
+	}
 	// The visit holds the path followed until the response is ready.
 	let (mut visit, mut rendition) = match rendition_for(server, at).await {
 		Ok(found) => found,
@@ -429,7 +515,7 @@ async fn whole(server: &Server, rendition: &Arc<Rendition>, id: &segments::Id) -
 		true => refuse(Unserved::Minted),
 		false => refused(StatusCode::NOT_FOUND, SEGMENT_MISSING),
 	};
-	let Some((mut parts, sources)) = rendition.parts_with_sources(id).map_err(server_error)? else {
+	let Some((mut parts, sources)) = rendition.parts_with_sources(id).await.map_err(server_error)? else {
 		return Err(missing());
 	};
 	if parts.listed() {
@@ -466,7 +552,7 @@ async fn ranged(
 		true => refuse(Unserved::Minted),
 		false => refused(StatusCode::NOT_FOUND, SEGMENT_MISSING),
 	};
-	let Some((mut parts, sources)) = rendition.parts_with_sources(id).map_err(server_error)? else {
+	let Some((mut parts, sources)) = rendition.parts_with_sources(id).await.map_err(server_error)? else {
 		return Err(missing());
 	};
 	// A listed segment answers once whole, with its length. One still growing answers once the

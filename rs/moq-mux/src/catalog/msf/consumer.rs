@@ -61,20 +61,8 @@ impl<E: CatalogExt> Consumer<E> {
 			match ready!(group.poll_read_frame(waiter)?) {
 				Some(frame) => {
 					self.group = None;
-					let json = std::str::from_utf8(&frame.payload).map_err(|_| Error::InvalidUtf8)?;
-					let mut msf = match moq_msf::Catalog::<E>::from_str(json) {
-						Ok(msf) => msf,
-						Err(err) => {
-							tracing::warn!(error = %err, "failed to parse MSF catalog frame");
-							return Poll::Ready(Err(Error::ParseFrame.into()));
-						}
-					};
-					(self.mpeg2ts, msf.tracks) = msf
-						.tracks
-						.into_iter()
-						.partition(|track| track.packaging == moq_msf::Packaging::Mpeg2ts);
-					let catalog = from_msf(&msf, &self.track.broadcast().path)?;
-					catalog.check_renditions()?;
+					let (catalog, mpeg2ts) = decode(&frame.payload, &self.track.broadcast().path)?;
+					self.mpeg2ts = mpeg2ts;
 					return Poll::Ready(Ok(Some(moq_json::Timed::new(catalog, frame.timestamp))));
 				}
 				None => self.group = None,
@@ -93,6 +81,27 @@ impl<E: CatalogExt> From<moq_net::track::Subscriber> for Consumer<E> {
 	fn from(inner: moq_net::track::Subscriber) -> Self {
 		Self::new(inner)
 	}
+}
+
+/// Decode one MSF catalog served by the broadcast at `base`, beside the MPEG-TS tracks a hang
+/// catalog can't carry.
+pub(crate) fn decode<E: CatalogExt>(json: &[u8], base: &moq_net::Path) -> Result<(Catalog<E>, Vec<moq_msf::Track>)> {
+	let json = std::str::from_utf8(json).map_err(|_| Error::InvalidUtf8)?;
+	let mut msf = match moq_msf::Catalog::<E>::from_str(json) {
+		Ok(msf) => msf,
+		Err(err) => {
+			tracing::warn!(error = %err, "failed to parse MSF catalog frame");
+			return Err(Error::ParseFrame.into());
+		}
+	};
+	let (mpeg2ts, tracks) = msf
+		.tracks
+		.into_iter()
+		.partition(|track| track.packaging == moq_msf::Packaging::Mpeg2ts);
+	msf.tracks = tracks;
+	let catalog = from_msf(&msf, base)?;
+	catalog.check_renditions()?;
+	Ok((catalog, mpeg2ts))
 }
 
 /// Convert an MSF catalog to a hang catalog.

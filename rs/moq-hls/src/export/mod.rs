@@ -24,6 +24,10 @@
 //! [`Driver`] [`Broadcaster::new`] returns: poll it or spawn [`Driver::run`] wherever the
 //! embedder runs tasks.
 //!
+//! The live playlists cover a sliding window. [`Rendition::vod`] renders one over a whole recording
+//! or any range of it instead, reading that range when it renders, and any server answers its
+//! segments and inits without having rendered it.
+//!
 //! The same machinery serves two kinds of consumer:
 //!
 //! * the HTTP serve path (pull): [`Route::parse`] names the resource a request path addresses,
@@ -96,7 +100,7 @@ pub(crate) use playlist::render_media;
 pub(crate) use rendition::Cutting;
 #[cfg(feature = "server")]
 pub(crate) use rendition::Demand;
-pub use rendition::{Kind, Rendition};
+pub use rendition::{Kind, Rendition, vod};
 pub use route::{Include, Resource, Route};
 
 /// Backoff bounds for the initial catalog subscription.
@@ -522,7 +526,7 @@ impl Broadcaster {
 		if let Some(include) = &self.include {
 			listed.extend(
 				include
-					.playlists(&self.token, query)
+					.playlists(&self.token, query, false)
 					.into_iter()
 					.map(|(r, uri, _)| (r, uri)),
 			);
@@ -623,17 +627,24 @@ impl Broadcaster {
 
 	/// [`master_playlist`](Self::master_playlist) with the catalogs and media its variants use.
 	pub(crate) fn master_playlist_with_sources(&self, query: Option<&str>) -> (String, Sources) {
-		let (video, audio, sources) = self.variants(query);
+		let (video, audio, sources) = self.variants(query, false);
 		(master::render_live(&video, &audio), sources)
 	}
 
-	/// The variants [`master_playlist`](Self::master_playlist) lists and their sources.
-	pub(crate) fn variants(&self, query: Option<&str>) -> (Vec<master::VideoVariant>, Vec<master::LiveAudio>, Sources) {
+	/// The variants [`master_playlist`](Self::master_playlist) lists and their sources, or those a
+	/// range of the recording may hold.
+	pub(crate) fn variants(
+		&self,
+		query: Option<&str>,
+		recorded: bool,
+	) -> (Vec<master::VideoVariant>, Vec<master::LiveAudio>, Sources) {
 		let mut sources = Sources([Source::new(self.broadcast.info())].into());
 		let mut video = Vec::new();
 		let mut audio = Vec::new();
 		for rendition in self.renditions.snapshot() {
-			if !rendition.is_enabled() || !rendition.is_advertised() {
+			let listed = rendition.is_advertised() || recorded && rendition.is_recorded();
+			// One disabled by now may have been enabled when it was recorded.
+			if !(rendition.is_enabled() || recorded) || !listed {
 				continue;
 			}
 			rendition.add_sources(&mut sources);
@@ -652,7 +663,7 @@ impl Broadcaster {
 			}
 		}
 		if let Some(include) = &self.include {
-			let (extra_video, extra_audio) = include.variants(&self.token, query, &mut sources);
+			let (extra_video, extra_audio) = include.variants(&self.token, query, recorded, &mut sources);
 			video.extend(extra_video);
 			audio.extend(extra_audio);
 		}
@@ -917,19 +928,22 @@ struct WatchCatalog {
 	state: Watch,
 }
 
-#[expect(
-	clippy::large_enum_variant,
-	reason = "one per catalog watcher, and the reading variant is the working state"
-)]
 enum Watch {
 	/// Waiting for the catalog subscription, or the failure it started with.
 	Subscribing(catalog::Subscribing<()>),
 	/// Waiting out a failed subscription's backoff, unless the broadcast closes first.
 	Backoff(kio::clock::Sleep),
 	Reading {
-		consumer: catalog::Consumer<()>,
+		consumer: Box<catalog::Consumer<()>>,
 		/// An include's latest catalog, re-synced when the root's media changes.
 		latest: Option<catalog::hang::Catalog>,
+	},
+	/// The catalog ended having listed nothing here, as a publisher that drops its tracks before its
+	/// broadcast leaves a recording: looking for the last update that listed something.
+	Recalling {
+		history: Box<catalog::History>,
+		last: Option<catalog::hang::Catalog>,
+		budget: kio::coop::Budget,
 	},
 }
 
@@ -942,11 +956,9 @@ impl WatchCatalog {
 		format: catalog::CatalogFormat,
 		catalog: Option<InitialCatalog>,
 	) -> Self {
+		let _ = renditions.fanout().format.set(format);
 		let state = match catalog {
-			Some(InitialCatalog::Ready(consumer)) => Watch::Reading {
-				consumer: *consumer,
-				latest: None,
-			},
+			Some(InitialCatalog::Ready(consumer)) => Watch::Reading { consumer, latest: None },
 			Some(InitialCatalog::Subscribing(subscribing)) => Watch::Subscribing(subscribing),
 			None => Watch::Subscribing(catalog::Subscribing::new(&broadcast, format)),
 		};
@@ -1032,7 +1044,10 @@ impl kio::Task for WatchCatalog {
 			match &mut self.state {
 				Watch::Subscribing(subscribing) => {
 					self.state = match ready!(subscribing.poll_ok(waiter)) {
-						Ok(consumer) => Watch::Reading { consumer, latest: None },
+						Ok(consumer) => Watch::Reading {
+							consumer: Box::new(consumer),
+							latest: None,
+						},
 						Err(err) => {
 							tracing::warn!(%err, "failed to subscribe to broadcast catalog, retrying");
 							let wait = self.delay.mul_f64(0.5 + kio::clock::rng().random::<f64>() / 2.0);
@@ -1051,6 +1066,13 @@ impl kio::Task for WatchCatalog {
 				}
 				Watch::Reading { .. } => match ready!(self.poll_catalog(waiter)) {
 					Ok(Some(catalog)) => self.sync(catalog),
+					Ok(None) if self.renditions.recall() => {
+						self.state = Watch::Recalling {
+							history: Box::new(catalog::History::new(&self.broadcast, self.format, None..None)),
+							last: None,
+							budget: kio::coop::Budget::new(32),
+						};
+					}
 					Ok(None) => {
 						self.finish(Ok(()));
 						return Poll::Ready(());
@@ -1060,6 +1082,29 @@ impl kio::Task for WatchCatalog {
 						return Poll::Ready(());
 					}
 				},
+				Watch::Recalling { history, last, budget } => {
+					ready!(budget.poll_yield(waiter));
+					match ready!(history.poll_next(waiter)) {
+						Ok(Some(update)) => {
+							let catalog = update.value;
+							// One naming includes this broadcast serves lists what they do.
+							let includes =
+								matches!(self.role, Role::Root { include: Some(_), .. }) && !catalog.include.is_empty();
+							if includes || !catalog.video.renditions.is_empty() || !catalog.audio.renditions.is_empty()
+							{
+								*last = Some(catalog);
+							}
+							continue;
+						}
+						Ok(None) => {}
+						Err(err) => tracing::debug!(%err, "an ended catalog's history can't be read"),
+					}
+					if let Some(catalog) = last.take() {
+						self.sync(catalog);
+					}
+					self.finish(Ok(()));
+					return Poll::Ready(());
+				}
 			}
 		}
 	}
@@ -5863,7 +5908,7 @@ mod tests {
 		assert_eq!(numbers(&snapshot), [0, 1, 2, 3]);
 		let breaks: Vec<_> = snapshot.segments.iter().map(|s| s.discontinuity).collect();
 		assert_eq!(breaks, [false, false, false, true]);
-		assert!(new.segment(&id(old.tag(), 2)).await.unwrap().is_some());
+		let listed = new.segment(&id(old.tag(), 2)).await.unwrap().unwrap();
 		assert!(new.segment(&id(new.tag(), 3)).await.unwrap().is_some());
 		assert!(
 			new.segment(&id(new.tag(), 2)).await.unwrap().is_none(),
@@ -5881,7 +5926,11 @@ mod tests {
 			"the slid-out break is still counted"
 		);
 		assert_eq!(Arc::strong_count(&old), 1, "the replacement released its predecessor");
-		assert!(new.segment(&id(old.tag(), 2)).await.unwrap().is_none());
+		assert_eq!(
+			new.segment(&id(old.tag(), 2)).await.unwrap(),
+			Some(listed),
+			"the cached media still serves what the window listed"
+		);
 	}
 
 	// An inline-codec replacement builds its init only from a segment of its own, so until it lists

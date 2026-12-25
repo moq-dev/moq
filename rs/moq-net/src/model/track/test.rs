@@ -14141,45 +14141,71 @@ async fn a_queued_fetch_ends_with_its_dropped_track() {
 	drop(dynamic);
 }
 
-/// Dropping the last fill handler ends a fetch it queued with the track unlocked, since the
-/// fetch's wake may poll it inline, and polling reads the track.
+/// A fetch whose waker polls it inline, as a waker may. Polling reads the track, so a wake under
+/// the track lock hangs.
+#[cfg(feature = "async")]
+struct Inline {
+	fetch: Mutex<kio::Pending<Fetching>>,
+	/// Whether each inline poll was answered.
+	polls: Mutex<Vec<bool>>,
+}
+
+#[cfg(feature = "async")]
+impl std::task::Wake for Inline {
+	fn wake(self: Arc<Self>) {
+		self.wake_by_ref();
+	}
+	fn wake_by_ref(self: &Arc<Self>) {
+		let Ok(mut fetch) = self.fetch.try_lock() else { return };
+		let answered = kio::Task::poll(&mut **fetch, &kio::Waiter::noop()).is_ready();
+		self.polls.lock().unwrap().push(answered);
+	}
+}
+
+#[cfg(feature = "async")]
+impl Inline {
+	/// A pending fetch of `group`, and the waiter it is parked on.
+	fn parked(consumer: &Consumer, group: u64) -> (Arc<Self>, kio::Waiter) {
+		let inline = Arc::new(Self {
+			fetch: Mutex::new(consumer.fetch_group(group, None)),
+			polls: Default::default(),
+		});
+		let waiter = kio::Waiter::new(std::task::Waker::from(inline.clone()));
+		let queued = kio::Task::poll(&mut **inline.fetch.lock().unwrap(), &waiter);
+		assert!(queued.is_pending(), "queued for the handler");
+		(inline, waiter)
+	}
+}
+
+/// Dropping the last fill handler ends a fetch it queued with the track unlocked.
 #[test]
 #[cfg(feature = "async")]
 fn dropping_the_last_handler_wakes_its_queued_fetch_unlocked() {
-	struct Inline {
-		fetch: Mutex<Option<kio::Pending<Fetching>>>,
-		answered: std::sync::atomic::AtomicBool,
-	}
-	impl std::task::Wake for Inline {
-		fn wake(self: Arc<Self>) {
-			self.wake_by_ref();
-		}
-		fn wake_by_ref(self: &Arc<Self>) {
-			// Polled under the track lock, this hangs.
-			let Ok(mut fetch) = self.fetch.try_lock() else { return };
-			let Some(fetch) = fetch.as_mut() else { return };
-			if kio::Task::poll(&mut **fetch, &kio::Waiter::noop()).is_ready() {
-				self.answered.store(true, std::sync::atomic::Ordering::SeqCst);
-			}
-		}
-	}
-
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
-	let consumer = producer.consume();
-	let inline = Arc::new(Inline {
-		fetch: Mutex::new(Some(consumer.fetch_group(5, None))),
-		answered: Default::default(),
-	});
-	let waiter = kio::Waiter::new(std::task::Waker::from(inline.clone()));
-	let queued = kio::Task::poll(&mut **inline.fetch.lock().unwrap().as_mut().unwrap(), &waiter);
-	assert!(queued.is_pending(), "queued for the handler");
+	let (inline, _waiter) = Inline::parked(&producer.consume(), 5);
 	drop(dynamic);
-	assert!(
-		inline.answered.load(std::sync::atomic::Ordering::SeqCst),
+	assert_eq!(
+		inline.polls.lock().unwrap().last(),
+		Some(&true),
 		"the fetch ended once its handler left"
 	);
 	drop(producer);
+}
+
+/// Saying the store holds more wakes the reads parked on it with the track unlocked.
+#[test]
+#[cfg(all(feature = "async", feature = "_archive"))]
+fn storing_through_wakes_a_queued_fetch_unlocked() {
+	let producer = track_producer("test", Info::timed());
+	let requests = producer.requests();
+	let (inline, _waiter) = Inline::parked(&producer.consume(), 5);
+	requests.store_through(6);
+	let polls = inline.polls.lock().unwrap();
+	assert!(
+		!polls.is_empty() && !polls.contains(&true),
+		"it looks again, and still waits for its fill: {polls:?}"
+	);
 }
 
 /// A finished track's handler stops too once its last producer drops, so a fill loop over a

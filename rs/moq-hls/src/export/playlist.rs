@@ -30,6 +30,8 @@ pub(crate) struct Snapshot {
 	pub segments: Vec<Segment>,
 	/// Whether the broadcast ended (`EXT-X-ENDLIST`).
 	pub finished: bool,
+	/// Whether it is a finished recording no later render changes (`EXT-X-PLAYLIST-TYPE:VOD`).
+	pub vod: bool,
 	/// The publisher run every segment URL carries (`seg/{generation}.{tag}.{segment}.m4s`).
 	pub generation: Option<Arc<str>>,
 	/// Fixed LL-HLS part target for this rendition URI.
@@ -170,6 +172,9 @@ pub(crate) fn render_media(snapshot: &Snapshot, init: &str, query: Option<&str>)
 	let _ = writeln!(out, "#EXT-X-INDEPENDENT-SEGMENTS");
 	let _ = writeln!(out, "#EXT-X-TARGETDURATION:{}", snapshot.target_duration);
 	let _ = writeln!(out, "#EXT-X-MEDIA-SEQUENCE:{}", snapshot.media_sequence);
+	if snapshot.vod {
+		let _ = writeln!(out, "#EXT-X-PLAYLIST-TYPE:VOD");
+	}
 	if let Some(target) = snapshot.part_target {
 		let target = (target.as_secs_f64() * 100_000.0).ceil() / 100_000.0;
 		let _ = writeln!(out, "#EXT-X-PART-INF:PART-TARGET={target:.5}");
@@ -212,7 +217,8 @@ pub(crate) fn render_media(snapshot: &Snapshot, init: &str, query: Option<&str>)
 		let _ = writeln!(out, "#EXT-X-SKIP:SKIPPED-SEGMENTS={skipped}");
 		// The first segment left restates its map and wall clock, whose tags may be skipped.
 		current = "";
-	} else {
+	} else if !current.is_empty() {
+		// A recording that lists only gaps has no init to map.
 		let _ = writeln!(out, "#EXT-X-MAP:URI=\"init.{current}.mp4{suffix}\"");
 	}
 
@@ -318,6 +324,7 @@ mod tests {
 				},
 			],
 			finished: false,
+			vod: false,
 			generation: None,
 			part_target: None,
 			hold_back: None,
@@ -373,6 +380,7 @@ mod tests {
 				],
 			}],
 			finished: false,
+			vod: false,
 			generation: None,
 			part_target: Some(Duration::from_millis(500)),
 			hold_back: None,
@@ -404,6 +412,7 @@ mod tests {
 				parts: Vec::new(),
 			}],
 			finished: false,
+			vod: false,
 			generation: None,
 			part_target: Some(Duration::from_millis(500)),
 			hold_back: None,
@@ -456,6 +465,7 @@ mod tests {
 				segment(3, 2_000, false, false, at(12_000)),
 			],
 			finished: false,
+			vod: false,
 			generation: None,
 			part_target: None,
 			hold_back: None,
@@ -494,6 +504,7 @@ mod tests {
 			discontinuity_sequence: 0,
 			segments: vec![segment(0, at(0)), segment(1, at(2_050)), segment(2, at(4_000))],
 			finished: false,
+			vod: false,
 			generation: None,
 			part_target: None,
 			hold_back: None,
@@ -534,6 +545,7 @@ mod tests {
 				parts: Vec::new(),
 			}],
 			finished: false,
+			vod: false,
 			generation: Some("run-7".into()),
 			part_target: None,
 			hold_back: None,
@@ -563,6 +575,7 @@ mod tests {
 				parts: Vec::new(),
 			}],
 			finished: true,
+			vod: false,
 			generation: None,
 			part_target: None,
 			hold_back: None,
@@ -596,6 +609,7 @@ mod tests {
 				}],
 			}],
 			finished: true,
+			vod: false,
 			generation: None,
 			part_target: Some(Duration::from_millis(500)),
 			hold_back: Some(Duration::from_millis(500)),
@@ -633,6 +647,7 @@ mod tests {
 				segment(5, None, true),
 			],
 			finished: false,
+			vod: false,
 			generation: None,
 			part_target: None,
 			hold_back: None,

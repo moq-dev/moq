@@ -2737,6 +2737,35 @@ fn a_finished_tracks_failed_recovery_fails_its_reader() {
 	}
 }
 
+/// A finished track its publisher still serves history of, but lacks some, as an archive whose
+/// store can't read an object, fails its reader at once: no other route is coming to replace it.
+#[test]
+#[cfg(feature = "async")]
+fn a_served_finished_tracks_lost_history_fails_its_reader() {
+	for finished in [true, false] {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let mut source = copy();
+		let fills = source.requests();
+		routes.serve(source.consume());
+		write(&source, 2);
+		if finished {
+			source.finish_at(Position::group(3)).unwrap();
+		}
+		let mut sub = history(&logical);
+		assert_eq!(drain(&mut sub, false), [2]);
+		let Poll::Ready(Ok(Some(fill))) = fills.poll_requested_fill(&kio::Waiter::noop()) else {
+			panic!("the history is asked for");
+		};
+		fill.refuse_groups(0..2, Error::Stream(StreamError::Internal));
+		let end = sub.poll_recv_group(&kio::Waiter::noop());
+		match finished {
+			true => assert!(matches!(end, Poll::Ready(Err(Error::Stream(StreamError::Internal))))),
+			false => assert!(end.is_pending(), "a live track goes on, on this route or another"),
+		}
+	}
+}
+
 /// A reader whose first route died asks the next one for the history it still lacks, on a copy of
 /// its own. That failing on a finished track fails the read too, bounded or not, unless the
 /// reader moves off the history or its source says that it is gone.

@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `catalog::Producer::sent` returns one media track's counters, as `stats` reports them, without building the map of every track.
 - `json::Subscribing` builds a `json::Consumer` without the `async` feature: `Subscribing::from_track` and `Subscribing::from_entry` are the poll counterparts of `Consumer::from_track` and `Entry::subscribe`, resolving through `poll_ok` or as a `kio::Task`. An unsupported mode or escaping `broadcast` reference is refused at construction.
 - `container::isobmff::{Error, Result}` name the error fragmented MP4, CMAF, and regular MP4 share. `container::fmp4::{Error, Result}` re-export them, so existing code is unchanged.
+- `catalog::History` reads every catalog update in force over a span of a broadcast's timeline, so recorded media can be read under the config it was published with.
 
 ### Changed
 

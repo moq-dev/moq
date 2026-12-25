@@ -175,6 +175,11 @@ impl State {
 			None => (&self.renditions, &self.audio),
 		}
 	}
+
+	/// Whether no catalog update has listed a rendition here, not even one since emptied.
+	fn is_unlisted(&self) -> bool {
+		self.listed().0.is_empty() && self.emptied.is_none()
+	}
 }
 
 /// Where a rendition's media track is: its broadcast and track name.
@@ -247,6 +252,8 @@ pub(crate) struct Fanout {
 	pub(super) named: bool,
 	/// The window recordings keep and playlists list, as far as their track's max age serves it (see [`Config::window`](super::Config::window)).
 	pub(super) window: Duration,
+	/// The catalog encoding the broadcast is read by, once its watcher starts.
+	pub(super) format: std::sync::OnceLock<moq_mux::catalog::CatalogFormat>,
 	feed: kio::Producer<Feed>,
 	/// Starts each rendition's background work on the broadcaster's driver.
 	spawner: Spawner,
@@ -268,6 +275,7 @@ impl Producer {
 				lazy,
 				named,
 				window,
+				format: std::sync::OnceLock::new(),
 				feed: kio::Producer::new(Feed {
 					targets: Vec::new(),
 					discontinuities: Discontinuities::default(),
@@ -351,7 +359,8 @@ impl Producer {
 	/// The rendition `kind` and `name` name, once the catalog lists it, or `None` once a catalog
 	/// declaring its join interval, which lists every rendition it names, lacks it, or the set
 	/// closed without it. A rendition an emptied catalog dropped waits for the set to close, whose
-	/// ended tail serves it again.
+	/// ended tail serves it again, as does any while no catalog has listed one, since an ended
+	/// catalog's history may.
 	#[cfg(feature = "server")]
 	pub(crate) fn poll_found(&self, waiter: &kio::Waiter, kind: Kind, name: &str) -> Poll<Option<Arc<Rendition>>> {
 		let key = (kind, name.to_string());
@@ -364,6 +373,7 @@ impl Producer {
 			{
 				Poll::Pending
 			}
+			None if state.is_unlisted() => Poll::Pending,
 			None if state.sync.is_some_and(|sync| sync.interval.is_some()) => Poll::Ready(None),
 			None => Poll::Pending,
 		}) {
@@ -398,6 +408,19 @@ impl Producer {
 	)]
 	pub fn is_empty(&self) -> bool {
 		self.state.read().listed().0.is_empty()
+	}
+
+	/// Leave lookups undecided until [`finish`](Self::finish) if no catalog update has listed a
+	/// rendition here, returning whether that is so.
+	pub fn recall(&self) -> bool {
+		let Ok(mut current) = self.state.write() else {
+			return false;
+		};
+		let unlisted = current.is_unlisted();
+		if unlisted {
+			current.sync = None;
+		}
+		unlisted
 	}
 
 	/// Whether the root still has tracks awaiting its interval or a rendition it can list,

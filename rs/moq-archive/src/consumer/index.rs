@@ -295,10 +295,13 @@ impl Index {
 		self.torn.get(&start).copied()
 	}
 
-	/// The newest object, which holds the newest stored sequence.
-	pub fn newest(&self) -> Option<(Start, Path)> {
+	/// The newest object, which holds the newest stored sequence, or the newest one holding a
+	/// sequence `below` another.
+	pub fn newest(&self, below: Option<u64>) -> Option<(Start, Path)> {
+		let end = below.map_or(Bound::Unbounded, |below| Bound::Excluded((below, 0)));
 		self.objects
-			.last_key_value()
+			.range((Bound::Unbounded, end))
+			.next_back()
 			.map(|(start, stored)| (*start, stored.path.clone()))
 	}
 

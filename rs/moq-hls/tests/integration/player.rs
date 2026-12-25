@@ -1,5 +1,6 @@
-//! Play live broadcasts through hls.js: the conformance ladder as classic HLS on a link between the
-//! two video rates, and a ladder cut on the segment grid at low latency on an unshaped link.
+//! Play broadcasts through hls.js: the conformance ladder as classic HLS on a link between the two
+//! video rates, a ladder cut on the segment grid at low latency on an unshaped link, and a
+//! recording.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -10,10 +11,13 @@ use axum::extract::{Query, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{Html, Response};
-use futures::{SinkExt, channel::mpsc};
+use futures::{SinkExt, TryStreamExt, channel::mpsc};
 use moq_hls::export::{Kind, Resource, Route};
 
-use crate::{conformance, support::Pair};
+use crate::{
+	conformance,
+	support::{Pair, TIMEOUT},
+};
 
 #[tokio::test]
 #[ignore = "runs ffmpeg and Chrome; just test hls-player runs it nightly"]
@@ -129,6 +133,68 @@ async fn shape(response: Response) -> Response {
 			Ok::<_, std::convert::Infallible>(chunk)
 		})),
 	)
+}
+
+/// A finished archive, republished over the session, plays whole and by range: through a resize the
+/// catalog recorded, and across an object the store can't read.
+#[tokio::test]
+#[ignore = "runs ffmpeg and Chrome; just test hls-player runs it nightly"]
+async fn recorded() {
+	use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory};
+
+	kio::clock::host_time();
+	let dir = tempfile::tempdir().unwrap();
+	let ts = conformance::encode(dir.path(), 18, &[], &[], &[]).await;
+
+	let memory = Arc::new(InMemory::new());
+	let store = moq_archive::Store::new(memory.clone(), "rec");
+	let source = Pair::connect().await;
+	let (publication, mut catalog, mut import) = conformance::publish(&source);
+	let config = moq_archive::producer::Config::default().with_duration(Duration::from_secs(2));
+	let recorder = moq_archive::Producer::new(store.clone(), publication.broadcast().consume(), config);
+	let recorder = tokio::spawn(recorder.run());
+	for chunk in ts.chunks(125_000_usize.next_multiple_of(188)) {
+		import.decode(chunk).unwrap();
+		// The recorder keeps up, as it would with a live source.
+		kio::clock::sleep(Duration::from_millis(50)).await;
+	}
+	let finished = import.finish().unwrap();
+	catalog.finish().unwrap();
+	drop((finished, catalog, publication));
+	let recorded = kio::clock::timeout(TIMEOUT, recorder).await;
+	recorded.expect("the recorder ends with its source").unwrap().unwrap();
+
+	// Damage the resizing rendition's third group: an object each, after the one opening the track.
+	let objects: Vec<_> = memory.list(None).try_collect().await.unwrap();
+	let mut objects: Vec<_> = objects.into_iter().map(|object| object.location).collect();
+	objects.retain(|path| path.as_ref().starts_with("rec/1%2Eavc3/0"));
+	objects.sort();
+	memory.put(&objects[3], "damaged".into()).await.unwrap();
+
+	let pair = Pair::connect().await;
+	let replay = (pair.publisher)
+		.route("live", moq_net::origin::RouteOptions::default())
+		.unwrap();
+	let consumer = moq_archive::Consumer::open(store, replay.broadcast().clone(), Default::default());
+	let consumer = tokio::spawn(consumer.await.unwrap().run());
+	replay.announce().unwrap();
+
+	let app = pair.server().router().route(
+		"/",
+		axum::routing::get(|| async { Html("<link rel=icon href=data:,><video muted></video>") }),
+	);
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let url = format!("http://{}", listener.local_addr().unwrap());
+	let http = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+	let mut player = tokio::process::Command::new("bun")
+		.current_dir("../../test/video")
+		.args(["run", "vod", &url])
+		.kill_on_drop(true)
+		.spawn()
+		.unwrap();
+	assert!(player.wait().await.unwrap().success());
+	http.abort();
+	consumer.abort();
 }
 
 /// hls.js defaults play part by part near the live edge, ahead of a `lowLatencyMode: false` player

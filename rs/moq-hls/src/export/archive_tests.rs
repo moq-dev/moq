@@ -25,6 +25,8 @@ use object_store::{
 
 use super::*;
 
+mod vod;
+
 /// The path and bytes of one GET.
 type Download = (String, Range<u64>);
 
@@ -33,9 +35,16 @@ type Download = (String, Range<u64>);
 struct Counting {
 	inner: Arc<InMemory>,
 	gets: Arc<Mutex<Vec<Download>>>,
+	/// The paths whose GETs fail.
+	broken: Arc<Mutex<Vec<String>>>,
 }
 
 impl Counting {
+	/// Fail every GET of an object whose path contains one of `paths`.
+	fn fail(&self, paths: &[String]) {
+		*self.broken.lock().unwrap() = paths.to_vec();
+	}
+
 	/// The path of every GET since the last call.
 	fn take(&self) -> Vec<String> {
 		self.downloads().into_iter().map(|(path, _)| path).collect()
@@ -80,6 +89,14 @@ impl ObjectStore for Counting {
 	}
 
 	async fn get_opts(&self, location: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+		let path = location.to_string();
+		if self.broken.lock().unwrap().iter().any(|broken| path.contains(broken)) {
+			let source = "outage".into();
+			return Err(object_store::Error::Generic {
+				store: "Counting",
+				source,
+			});
+		}
 		let got = self.inner.get_opts(location, options).await?;
 		self.gets
 			.lock()
@@ -263,15 +280,43 @@ fn catalog() -> hang::Catalog {
 	catalog
 }
 
-/// An archive served back through an origin by a consumer, and a broadcaster exporting it.
-struct Replay {
-	broadcaster: Broadcaster,
-	/// Keeps the served broadcast's origin open.
-	_origin: moq_net::origin::Producer,
+/// An archive served back through an origin by a consumer.
+struct Served {
+	origin: moq_net::origin::Producer,
 	/// Keeps the served broadcast announced.
 	_route: moq_net::origin::Route,
 	consumer: tokio::task::JoinHandle<moq_archive::Result<()>>,
 	driver: tokio::task::JoinHandle<moq_net::Error>,
+}
+
+impl Served {
+	async fn open(store: &Store<Counting>, cache: u64) -> Self {
+		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
+		let driver = tokio::spawn(moq_net::clock::run(driver));
+		let broadcast = origin.route("rec", moq_net::origin::RouteOptions::hidden()).unwrap();
+		let serving = moq_archive::consumer::Config::default().with_cache(cache);
+		let consumer = moq_archive::Consumer::open(store.clone(), broadcast.broadcast().clone(), serving)
+			.await
+			.unwrap();
+		let consumer = tokio::spawn(consumer.run());
+		broadcast.announce().unwrap();
+		Self {
+			origin,
+			_route: broadcast,
+			consumer,
+			driver,
+		}
+	}
+
+	async fn source(&self) -> moq_mux::Source {
+		crate::resolved(&self.origin, "rec").await
+	}
+}
+
+/// A served archive and a broadcaster exporting it.
+struct Replay {
+	broadcaster: Broadcaster,
+	served: Served,
 }
 
 impl Replay {
@@ -285,25 +330,9 @@ impl Replay {
 
 	/// Serve `store` back, exporting it with `config` without waiting for a rendition.
 	async fn serve(store: &Store<Counting>, cache: u64, config: Config) -> Self {
-		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
-		let driver = tokio::spawn(moq_net::clock::run(driver));
-		let broadcast = origin.route("rec", moq_net::origin::RouteOptions::hidden()).unwrap();
-		let serving = moq_archive::consumer::Config::default().with_cache(cache);
-		let consumer = moq_archive::Consumer::open(store.clone(), broadcast.broadcast().clone(), serving)
-			.await
-			.unwrap();
-		let consumer = tokio::spawn(consumer.run());
-		broadcast.announce().unwrap();
-
-		let broadcaster = Broadcaster::spawned(crate::resolved(&origin, "rec").await, config);
-
-		Self {
-			broadcaster,
-			_origin: origin,
-			_route: broadcast,
-			consumer,
-			driver,
-		}
+		let served = Served::open(store, cache).await;
+		let broadcaster = Broadcaster::spawned(served.source().await, config);
+		Self { broadcaster, served }
 	}
 
 	fn rendition(&self, kind: Kind, name: &str) -> Arc<Rendition> {
@@ -334,7 +363,7 @@ impl Replay {
 	}
 }
 
-impl Drop for Replay {
+impl Drop for Served {
 	fn drop(&mut self) {
 		self.consumer.abort();
 		self.driver.abort();

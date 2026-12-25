@@ -77,6 +77,10 @@ use index::Index;
 use object::{Cached, Key, Weight};
 use track::Stage;
 
+/// The most objects a finished track's feed passes over, newest first, looking for one the store
+/// can read, so an unreachable store fails the reader rather than being asked for every object.
+const MAX_UNREADABLE: usize = 16;
+
 /// How a [`Consumer`] follows and caches its archive.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -243,6 +247,8 @@ struct Snapshot {
 	index: Arc<Mutex<Index>>,
 	payload: Stage,
 	meta: Stage,
+	/// The archive grows no more, and says where the track ended.
+	finished: bool,
 }
 
 impl<S: ObjectStore> Consumer<S> {
@@ -302,7 +308,8 @@ impl<S: ObjectStore> Consumer<S> {
 	/// Serve the archive until the broadcast closes, following it while it grows.
 	///
 	/// A track whose newest group can't be read when a reader first asks for it ends its readers
-	/// alone, and the next one asks again. Any other failure of the store, or a key or object the
+	/// alone, and the next one asks again. One that recorded its end first gives them every group the
+	/// store can read. Any other failure of the store, or a key or object the
 	/// layout does not name, fails the archive. The broadcast then closes before every track still
 	/// live drops, so their readers end with [`moq_net::StreamError::Unroutable`] and look for
 	/// another route. Dropping the consumer instead
@@ -462,6 +469,7 @@ impl<S: ObjectStore> Consumer<S> {
 				Snapshot {
 					payload: stage(true),
 					meta: stage(false),
+					finished: track.end.flatten().is_some(),
 					name: name.clone(),
 					index: track.index.clone(),
 				}
@@ -595,17 +603,18 @@ async fn refresh<S: ObjectStore>(
 			index,
 			payload: Stage::Idle,
 			meta: Stage::Idle,
+			finished: false,
 		});
 	}
 
 	let mut ends = Vec::new();
-	for track in tracks {
+	for mut track in tracks {
 		let listed = index::refresh(store.inner(), &track.index, ended).await?;
 		if [track.payload, track.meta].contains(&Stage::Following) {
 			shared.expire(&mut track.index.lock().unwrap());
 		} else if shared.retention.is_some() {
 			// Preserve fallback candidates until a GET shows the newest object is still there.
-			newest(&shared, &track.index, None).await?;
+			newest(&shared, &track.index, None, None).await?;
 		}
 		// Listed after the objects, so a skip recorded before them is known when they are fed.
 		if skips {
@@ -616,6 +625,7 @@ async fn refresh<S: ObjectStore>(
 		}
 		if ended {
 			ends.push((track.name.clone(), listed.end));
+			track.finished = listed.end.is_some();
 		}
 
 		push(&shared, &track, &listed.objects, &mut refreshed.pushes).await;
@@ -642,7 +652,7 @@ async fn push<S: ObjectStore>(
 ) {
 	// Payload first, since the GET of a new object brings the table the headers come from.
 	for (payload, stage) in [(true, track.payload), (false, track.meta)] {
-		let read = next(shared, &track.index, objects, stage, payload).await;
+		let read = next(shared, &track.index, objects, stage, payload, track.finished).await;
 		if !matches!(&read, Ok((objects, _)) if objects.is_empty()) {
 			pushes.push(Push {
 				name: track.name.clone(),
@@ -655,24 +665,67 @@ async fn push<S: ObjectStore>(
 
 /// GET what a live feed at `stage` takes next, and the group it takes it from: all of `objects`
 /// once it follows, or the newest stored group to start it.
+///
+/// A `finished` track starts it at the newest group the store can read, since nothing newer is
+/// coming to start it at. Fills answer for the groups past it, up to its recorded end. Without one,
+/// only the newest object says where the track ends, so failing to read it fails the start.
 async fn next<S: ObjectStore>(
 	shared: &Shared<S>,
 	index: &Mutex<Index>,
 	objects: &[index::Listing],
 	stage: Stage,
 	payload: bool,
+	finished: bool,
 ) -> Result<(Vec<track::Update>, u64)> {
-	let (objects, from) = match stage {
+	let paused = match stage {
 		Stage::Idle => return Ok((Vec::new(), 0)),
 		Stage::Following => {
 			let objects = objects.iter().map(|(start, stored)| (*start, stored.path.clone()));
-			(objects.collect(), 0)
+			return Ok((updates(shared, index, objects.collect(), 0, payload).await?, 0));
 		}
-		Stage::Starting(paused) => match newest(shared, index, paused).await? {
-			Some(newest) => newest,
-			None => return Ok((Vec::new(), 0)),
-		},
+		Stage::Starting(paused) => paused,
 	};
+	let mut below = None;
+	let mut failed: Option<Error> = None;
+	for _ in 0..MAX_UNREADABLE {
+		let tried = index.lock().unwrap().newest(below).map(|(start, _)| start.0);
+		let read = async {
+			let Some((objects, from)) = newest(shared, index, paused, below).await? else {
+				return Ok((Vec::new(), 0));
+			};
+			let mut updates = updates(shared, index, objects, from, payload).await?;
+			// The object unread continues whatever group reaches it, so the feed leaves that to a fill
+			// rather than end it short.
+			for update in &mut updates {
+				if let (track::Update::Media(object), Some(below)) = (update, below) {
+					object.truncate(below);
+				}
+			}
+			Ok((updates, from))
+		};
+		match read.await {
+			// Nothing older is left to start at.
+			Ok((objects, _)) if objects.is_empty() && failed.is_some() => break,
+			Ok(read) => return Ok(read),
+			Err(err) if !finished => return Err(err),
+			Err(err) => {
+				tracing::warn!(dir = %index.lock().unwrap().dir, %err, "an archived track's end can't be read");
+				failed.get_or_insert(err);
+				below = tried;
+			}
+		}
+	}
+	Err(failed.expect("every read failed"))
+}
+
+/// GET `objects` for a live feed taking its groups from `from` on.
+async fn updates<S: ObjectStore>(
+	shared: &Shared<S>,
+	index: &Mutex<Index>,
+	objects: Vec<(index::Start, object_store::path::Path)>,
+	from: u64,
+	payload: bool,
+) -> Result<Vec<track::Update>> {
 	let mut fetched = Vec::with_capacity(objects.len());
 	for (start, path) in objects {
 		match object(shared, index, start, &path, from, payload).await? {
@@ -681,27 +734,32 @@ async fn next<S: ObjectStore>(
 			None => {}
 		}
 	}
-	Ok((fetched, from))
+	Ok(fetched)
 }
 
-/// The newest stored group and the objects holding it, oldest first, or `None` when the track
-/// holds none, or none at or past the group a feed `paused` at.
+/// The newest stored group, `below` a sequence if given, and the objects holding it, oldest first,
+/// or `None` when the track holds none, or none at or past the group a feed `paused` at.
 async fn newest<S: ObjectStore>(
 	shared: &Shared<S>,
 	index: &Mutex<Index>,
 	paused: Option<u64>,
+	below: Option<u64>,
 ) -> Result<Option<(Vec<(index::Start, object_store::path::Path)>, u64)>> {
 	let timed = index.lock().unwrap().timed();
 	// A lifecycle batch may expire the newest before older objects. Reading one that is gone drops
 	// it from the index for good, so only a store pruning as fast as it is read keeps this going.
 	loop {
-		let Some((start, path)) = index.lock().unwrap().newest() else {
+		let Some((start, path)) = index.lock().unwrap().newest(below) else {
 			return Ok(None);
 		};
 		let Some(newest) = object::open(shared, index, &path, start, timed, false).await? else {
 			continue;
 		};
-		let sequence = newest.table.entries.last().ok_or(Error::Empty)?.sequence;
+		// A group the object unread continues can't be served whole.
+		let sequence = (newest.table.entries.iter().rev())
+			.map(|entry| entry.sequence)
+			.find(|sequence| below.is_none_or(|below| *sequence < below))
+			.ok_or(Error::Empty)?;
 		if Some(sequence) < paused {
 			return Ok(None);
 		}

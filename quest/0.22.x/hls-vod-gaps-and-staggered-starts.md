@@ -45,7 +45,7 @@ Decided 2026-12-24 (maintainer, `/quest-import` of [moq-dev/moq#13638](https://g
 - Resolution rule for `master.m3u8` (and an additive `Broadcaster` / `export::vod::Playlist` alignment helper for direct Rust embedders):
   - Probe the earliest listable media start across all listed variants in the master (root plus included broadcasts, using metadata-only oldest lookups with zero media payload reads and ignoring variants that hold nothing in range).
   - Set `shared_start = max(requested_start, min_earliest_listable_start)` snapped to the root's segment grid.
-  - Carry `shared_start` from the root master into every root and included variant's `media.m3u8` URL (for example via an alignment query parameter stripped from child `seg/` and `init` URLs, like `start`/`end` in `rs/moq-hls/src/server/routes.rs`). Each `media.m3u8` request still scans only its own rendition's frame tables (preserving `hls-archive-vod`'s single-rendition isolation) and resolves statelessly on any edge.
+  - Carry `shared_start` from the root master into every root and included variant's `media.m3u8` URL (for example via an alignment query parameter stripped from child `seg/` and `init` URLs, like `start`/`end` in `rs/moq-hls/src/server/routes.rs`). Each `media.m3u8` request still scans only its own rendition's frame tables (preserving `#13609`'s single-rendition isolation) and resolves statelessly on any edge.
   - Standalone `media.m3u8` requests without an alignment anchor keep starting at the rendition's own first listable segment, never padding pruned retention history.
 - When an aligned rendition's first listable segment starts later than `shared_start` (late-added rendition, late-starting included broadcast, or damaged oldest archive object), prepend grid-length leading `#EXT-X-GAP` rows covering `[shared_start, first_segment_start)` without emitting `EXT-X-MAP` before the first real media segment (as `vod.rs` already requires so `hls.js` does not hang on a mapped leading gap) and without adding a spurious `EXT-X-DISCONTINUITY` on the first real init.
 - Enforce the VOD playlist segment bound (`MAX_SEGMENTS` in `vod.rs`, `1 << 17`): if leading padding plus listed segments exceeds `MAX_SEGMENTS`, fail with `Error::RangeTooLong` (HTTP 400). If a rendition has zero real segments in the requested range, keep returning `None` (HTTP 404) rather than an all-gap playlist.
@@ -72,10 +72,6 @@ Decided 2026-12-24 (maintainer, `/quest-import` of [moq-dev/moq#13638](https://g
 
 Public API: additive VOD alignment helper on `Broadcaster` / `export::vod::Playlist` (no breaking changes). Wire: none. Stored format: none.
 
-## Required
-
-- [VOD and range HLS playlists over an archive in moq-hls](/quest/0.22.x/hls-archive-vod.md) - ships `Rendition::vod`, `?start=`/`?end=` routing, `timed_row`, and the VOD `hls.js` browser test
-
 ## Closes
 
 - [#13638](https://github.com/moq-dev/moq/issues/13638)
@@ -83,5 +79,5 @@ Public API: additive VOD alignment helper on `Broadcaster` / `export::vod::Playl
 
 ## Related
 
-- [moq-dev/moq#13609](https://github.com/moq-dev/moq/pull/13609) - open PR implementing `hls-archive-vod` where both issues were reproduced
-- [Read catalog history on every live HLS export](/quest/0.22.x/hls-live-config-history.md) - sibling `0.22.x` `moq-hls` quest also built on `hls-archive-vod`
+- [moq-dev/moq#13609](https://github.com/moq-dev/moq/pull/13609) - shipped `Rendition::vod`, `?start=`/`?end=` routing, `timed_row`, and the VOD `hls.js` browser test; both issues were reproduced there
+- [Read catalog history on every live HLS export](/quest/0.22.x/hls-live-config-history.md) - sibling `0.22.x` `moq-hls` quest also built on `#13609`

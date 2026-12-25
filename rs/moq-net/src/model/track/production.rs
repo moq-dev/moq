@@ -23,6 +23,10 @@ pub(super) struct Production {
 	/// One past the last `append_group`: every key below it arrived, was given up, or was
 	/// skipped.
 	pub(super) appended: Option<u64>,
+	/// One past the newest group the publisher says it stores, whether or not it can produce it;
+	/// see `Requests::store_through`.
+	#[cfg(feature = "_archive")]
+	pub(super) stored: Option<u64>,
 	/// A history read asks its handler again. Only write admission remembers these
 	/// skips, failing open outside the bounded window so old groups remain writable.
 	pub(super) retired_skips: WindowSet,

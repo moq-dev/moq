@@ -29,6 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `Versions::filter` and `Versions::select`. Use `Versions::contains` (or iterate the set) instead.
 
+### Fixed
+
+- A reader through an origin of a finished track whose publisher can't serve some of its history ends with that error, instead of waiting for another route.
+
 ## [0.22.3](https://github.com/moq-dev/moq/compare/moq-net-v0.22.2...moq-net-v0.22.3) - 2026-12-13
 
 ### Fixed

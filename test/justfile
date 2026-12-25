@@ -332,7 +332,7 @@ mixed-cache *args:
 stream-credit *args:
     ./stream-credit/run.sh {{ args }}
 
-# Play live HLS in Chrome: the conformance ladder over a rate-limited link, then low latency.
+# Play HLS in Chrome: the conformance ladder over a rate-limited link, low latency, and a recording.
 hls-player:
     uv run --no-project python ../sh/js/install.py frozen
     just rs test -p moq-hls --test integration --run-ignored only --test-threads 1 -E 'test(/^player::/)'

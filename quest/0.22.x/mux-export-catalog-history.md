@@ -111,6 +111,6 @@ Public API: additive `history` constructors (`hang::catalog::Consumer::history`,
 
 ## Related
 
-- [VOD and range HLS playlists over an archive in moq-hls](/quest/0.22.x/hls-archive-vod.md) - also reads archived catalog history (currently claimed by draft PR [moq-dev/moq#13609](https://github.com/moq-dev/moq/pull/13609))
+- [VOD and range HLS playlists over an archive in moq-hls](https://github.com/moq-dev/moq/pull/13609) - also reads archived catalog history, with `moq_mux::catalog::History`
 - [Share one export reader across FLV, MKV, and fMP4](/quest/0.24/mux-shared-export-reader.md) - later consolidation of fMP4 onto a shared export reader
 - [moq-dev/moq#13631](https://github.com/moq-dev/moq/pull/13631) - made unbounded export read from the start and documented the latest-only catalog gap

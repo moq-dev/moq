@@ -103,15 +103,12 @@ Decided 2026-12-24 (afk, /quest-afk): Advisor (revise) gated FillGroups::{frame_
 
 Public API: additive `moq_net::group::Fetch::{frame_limit, with_frame_limit}` in Rust and mirrored `@moq/net` `Track.FetchGroupOptions.frameLimit` in JS (`FillGroups::{frame_end, accept_bounded}` stay behind `#[cfg(feature = "_archive")]` in Rust and internal `fillOps` in JS; a public dynamic-producer bounded-fill API is deferred to `0.23` after `/quest/0.23/group-finish-end.md`). Wire: none (uses existing `moq-lite-07` `Position` range bounds and bare `FIN`).
 
-## Required
-
-- [VOD and range HLS playlists over an archive in moq-hls](/quest/0.22.x/hls-archive-vod.md) - ships `rs/moq-hls/src/export/rendition/vod.rs`, whose size and marker probes this quest switches to bounded fetches
-
 ## Closes
 
 - [#13640](https://github.com/moq-dev/moq/issues/13640)
 
 ## Related
 
+- [moq-dev/moq#13609](https://github.com/moq-dev/moq/pull/13609) - shipped `rs/moq-hls/src/export/rendition/vod.rs`, whose size and marker probes this quest switches to bounded fetches
 - [Open the newest archived group on demand instead of downloading its payload upfront](/quest/0.22.x/archive-lazy-newest-group.md) - also edits `rs/moq-archive/src/consumer/` and its storage-traffic tests
 - [Require an explicit group end on finish and make dropping a group keep its frames](/quest/0.23/group-finish-end.md) - replaces deprecated end-less `group::Producer::finish()` used to close back-cut copies in `0.22.x`; any public dynamic-producer bounded-fill API is deferred to `0.23` once dropping the writer provides the non-deprecated partial-close surface

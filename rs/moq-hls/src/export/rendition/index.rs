@@ -2,11 +2,11 @@
 
 use std::task::{Poll, ready};
 
-use hang::catalog::{Container, VideoCodec};
+use hang::catalog::Container;
 use moq_mux::container::Container as _;
 use moq_net::{Timestamp, frame, group, meta, track};
 
-use super::{Config, First, Reach, Rendition, feed};
+use super::{Config, First, Reach, Rendition};
 
 /// A timed container whose transport timestamps track the newest sample so far.
 #[derive(Clone, Copy)]
@@ -17,22 +17,19 @@ pub(super) enum Headers {
 }
 
 impl Headers {
-	fn for_rendition(rendition: &Rendition) -> Option<Self> {
-		let container = match &rendition.config {
-			Config::Video(config) => {
-				// Only avc1 and hvc1 fix geometry out of band. Other codecs need
-				// every keyframe checked before a segment can use the current init.
-				match &config.codec {
-					VideoCodec::H264(h) if !h.in_band => {}
-					VideoCodec::H265(h) if !h.in_band => {}
-					_ => return None,
-				}
-				config.description.as_ref().filter(|d| !d.is_empty())?;
-				rendition.built_init(&rendition.run())?;
-				&config.container
-			}
+	/// The headers a live index follows, or `None` when it needs payloads.
+	pub(super) fn for_rendition(rendition: &Rendition) -> Option<Self> {
+		if rendition.resizes() {
+			return None;
+		}
+		Self::for_container(match &rendition.config {
+			Config::Video(config) => &config.container,
 			Config::Audio(config) => &config.container,
-		};
+		})
+	}
+
+	/// The headers `container` places groups by, or `None` when only payloads can.
+	pub(super) fn for_container(container: &Container) -> Option<Self> {
 		match container {
 			Container::Legacy => Some(Self::Legacy),
 			Container::Raw => Some(Self::Raw),
@@ -62,17 +59,15 @@ pub(super) enum Opening {
 }
 
 impl Opening {
+	/// Follow `track` under `subscription`, as `headers` when they place its groups.
 	pub(super) fn new(
-		rendition: &Rendition,
 		broadcast: &moq_net::broadcast::Consumer,
 		track: track::Consumer,
-		info: track::Info,
+		headers: Option<Headers>,
+		subscription: track::Subscription,
 	) -> moq_net::Result<Self> {
-		let subscription = feed(rendition.reach());
 		let track = track.unmetered();
-		if info.timescale.is_some()
-			&& let Some(format) = Headers::for_rendition(rendition)
-		{
+		if let Some(format) = headers {
 			match broadcast.meta(track.name()) {
 				Ok(meta) => {
 					return Ok(Self::Headers(
@@ -112,6 +107,14 @@ pub(super) enum Item {
 }
 
 impl Reader {
+	/// Where the track ends, once it says.
+	pub(super) fn poll_finished(&mut self, waiter: &kio::Waiter) -> Poll<moq_net::Result<track::Position>> {
+		match self {
+			Self::Headers(reader, ..) => reader.poll_finished(waiter),
+			Self::Payload(reader) => reader.poll_finished(waiter),
+		}
+	}
+
 	pub(super) fn update(&mut self, subscription: track::Subscription) -> moq_net::Result<()> {
 		match self {
 			Self::Headers(reader, ..) => reader.update(subscription),

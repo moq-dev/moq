@@ -778,18 +778,19 @@ impl Producer {
 	}
 
 	/// Poll until the window lists segment `at` of the track tagged `tag`, or never will: it lists
-	/// a later segment of that track, or stops listing.
+	/// a later segment, or stops listing.
 	#[cfg(feature = "server")]
 	pub fn poll_indexed(&self, waiter: &kio::Waiter, tag: &str, at: At) -> Poll<()> {
 		let reached = |row: &Row| match at {
-			At::Sequence(segment) => row.segment >= segment,
-			At::Pts(time) => !row.stop && row.media.as_millis().is_ok_and(|media| media >= u128::from(time)),
+			// Every tag numbers segments on the one grid, so a later one passed it.
+			At::Sequence(segment) => row.segment > segment || row.segment == segment && &*row.tag == tag,
+			At::Pts(time) => {
+				let media = row.media.as_millis().is_ok_and(|media| media >= u128::from(time));
+				!row.stop && &*row.tag == tag && media
+			}
 		};
 		match self.state.poll_ref(waiter, |state| {
-			match !state.live()
-				|| state.serves_open(tag, at)
-				|| state.rows.iter().any(|row| &*row.tag == tag && reached(row))
-			{
+			match !state.live() || state.serves_open(tag, at) || state.rows.iter().any(reached) {
 				true => Poll::Ready(()),
 				false => Poll::Pending,
 			}

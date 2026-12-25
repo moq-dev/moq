@@ -100,6 +100,15 @@ impl Groups {
 		}
 	}
 
+	/// The groups starting at `starts`, oldest first.
+	pub fn list(starts: impl IntoIterator<Item = u64>) -> Self {
+		let mut groups = Self::default();
+		for start in starts {
+			groups.push(start);
+		}
+		groups
+	}
+
 	/// The first group's start, or `None` for a gap.
 	pub fn first(&self) -> Option<u64> {
 		self.starts.first().copied()

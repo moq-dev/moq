@@ -91,6 +91,7 @@ pub(crate) fn hls_media(data: &[u8]) -> bool {
 		discontinuity_sequence,
 		segments,
 		finished: flags & 1 != 0,
+		vod: false,
 		generation: (flags & 2 != 0).then(|| "run-7".into()),
 		part_target: None,
 		hold_back: None,

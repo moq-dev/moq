@@ -486,7 +486,8 @@ impl Live {
 
 	/// End the feed of a complete archive: where the track recorded its end, or for a track that
 	/// recorded none, `None`, just past its newest stored group, since nothing more can arrive.
-	/// The keys between are answered as a hole the newest object bounds. A feed no reader needed
+	/// The keys between are answered as a hole the newest object bounds, unless the feed started
+	/// below objects the store couldn't read, whose groups fills answer for. A feed no reader needed
 	/// yet stays unstarted, ending once one does.
 	pub fn end(&mut self, end: Option<End>, index: &mut Index) -> Result<()> {
 		if matches!(*self.reach.read(), Reach::Ended) || !(self.is_started() || self.attempted) {
@@ -495,6 +496,9 @@ impl Live {
 		self.check_continuation(index)?;
 		self.close(None)?;
 		let next = self.reach.read().next().unwrap_or(0);
+		// The store couldn't read the newest object to start the feed there.
+		let unread =
+			(self.newest.as_ref()).is_some_and(|(fed, _)| index.newest(None).is_some_and(|(start, _)| start > *fed));
 		let at = match end {
 			Some(End::Finish(at)) => at,
 			None => At { group: next, frame: 0 },
@@ -502,7 +506,10 @@ impl Live {
 		self.producer.finish_at(Position::new(at.group, at.frame))?;
 		// The end settles over the keys up to it the archive holds nothing for.
 		let fin = at.group.checked_add(u64::from(at.frame != 0)).ok_or(Error::Overflow)?;
-		if next < fin {
+		if unread {
+			// Fills ask the store for them again, so a reader hears of the loss, not of an end.
+			self.requests.store_through(fin);
+		} else if next < fin {
 			let newest = self.newest.as_ref().map(|(_, table)| &**table);
 			self.hole(Hole::new(next..fin, newest, None, index))?;
 		}
@@ -1023,7 +1030,12 @@ async fn serve_stored<S: ObjectStore>(
 			// Without its table no key up to the next object can be answered, and keys are
 			// timestamps, so asking for each alone would read it again thousands of times.
 			Either::Right((Err(read), _)) => {
-				let next = index.lock().unwrap().after(*start).map_or(0, |next| next.0);
+				let next = match index.lock().unwrap().after(*start) {
+					Some(next) => next.0,
+					// The newest of an archive that grows no more holds everything up to its end.
+					None if ended => fill.end(),
+					None => 0,
+				};
 				return failed(read, start.0.min(key)..next.max(key + 1));
 			}
 		}

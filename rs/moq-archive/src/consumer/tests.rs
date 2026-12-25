@@ -865,6 +865,9 @@ async fn a_track_that_cannot_start_ends_its_readers_alone() {
 			for sequence in 0..3 {
 				archive.object(track, 0, vec![frames(true, sequence, 0..2)]).await;
 			}
+			if finished {
+				archive.end(track, End::Finish(At { group: 3, frame: 0 })).await;
+			}
 		}
 		let mock = archive.store.inner();
 		let broadcast = broadcast::Info::new().produce();
@@ -877,6 +880,15 @@ async fn a_track_that_cannot_start_ends_its_readers_alone() {
 
 		mock.fail_gets("rec/1080p/0000000000000000002-");
 		let mut refused = track("1080p").subscribe(all()).await.unwrap().ordered();
+		// Nothing newer is coming, so a finished one still serves what it can read.
+		if finished {
+			for sequence in 0..2 {
+				assert_eq!(
+					next(&mut refused).await,
+					Some((sequence, expected(true, sequence, 0..2)))
+				);
+			}
+		}
 		let read = timeout(5 * REFRESH, refused.next_group()).await.expect("answered");
 		assert!(read.is_err(), "finished {finished}");
 		assert_eq!(next(&mut watching).await, Some((1, expected(true, 1, 0..2))));
@@ -2081,7 +2093,7 @@ async fn consumer_serves_v3_objects_and_keeps_media_listing_skip_free() {
 	let (indexes, _run) = open(&archive.store, &broadcast, Config::default()).await;
 	assert_eq!(indexes["video"].lock().unwrap().len(), 1);
 	let dir = archive.dir("video");
-	let newest = indexes["video"].lock().unwrap().newest().unwrap().1;
+	let newest = indexes["video"].lock().unwrap().newest(None).unwrap().1;
 	let listed_after_media: Vec<_> = archive
 		.store
 		.inner()
@@ -2630,7 +2642,10 @@ async fn retention_racing_refresh_keeps_following() {
 			.await
 			.unwrap();
 		consumer.apply(next).unwrap();
-		assert_eq!(consumer.tracks["t"].index.lock().unwrap().newest().unwrap().0, (2, 0));
+		assert_eq!(
+			consumer.tracks["t"].index.lock().unwrap().newest(None).unwrap().0,
+			(2, 0)
+		);
 		let _run = tokio::spawn(consumer.run());
 		assert_eq!(fetch(&broadcast, "t", 2).await.unwrap(), expected(false, 2, 0..1));
 	}
@@ -2792,7 +2807,7 @@ async fn a_fill_can_confirm_a_missing_continuation_before_the_live_cursor() {
 	archive.prune("t", 0).await;
 	// A fill's reconciliation sees the new continuation without advancing the feed.
 	assert!(index::pruned(archive.store.inner(), index, (0, 0)).await.unwrap());
-	let path = index.lock().unwrap().newest().unwrap().1;
+	let path = index.lock().unwrap().newest(None).unwrap().1;
 	archive.store.inner().delete(&path).await.unwrap();
 	assert!(index::pruned(archive.store.inner(), index, (1, 1)).await.unwrap());
 	archive.complete().await;
@@ -3366,4 +3381,215 @@ async fn a_pause_never_serves_media_past_retention() {
 	}
 	let mut reader = follow(&broadcast, "t").await;
 	assert_eq!(sequence(&mut reader).await, Some(3));
+}
+
+/// A finished archive whose newest object can't be read serves every group before it, then fails
+/// rather than claim they were all, on both copies. The track still says where it ends.
+#[tokio::test(start_paused = true)]
+async fn a_finished_track_with_an_unreadable_end_serves_the_rest() {
+	for v3 in [false, true] {
+		let archive = Archive::new();
+		archive.track("video", 0, true).await;
+		for pair in [[0, 1], [2, 3], [4, 5]] {
+			let entries = pair.map(|sequence| Entry {
+				end: Some(sequence * 1_000 + 900),
+				..timed(sequence, 0..3)
+			});
+			archive
+				.store_object("video", 0, entries.into(), v3.then(Vec::new))
+				.await;
+		}
+		archive.end("video", End::Finish(At { group: 6_000, frame: 0 })).await;
+		archive.complete().await;
+		let bad = "rec/video/0000000000000004000-0000000000000000000";
+		archive.store.inner().fail_gets(bad);
+
+		let broadcast = broadcast::Info::new().produce();
+		let _served = open(&archive.store, &broadcast, Config::default()).await;
+		let all = || Subscription::default().with_ranges([from(0).with_order(Order::Ascending)]);
+
+		let track = broadcast.consume().meta("video").unwrap();
+		let mut reader = track.subscribe(all()).await.unwrap().ordered();
+		for sequence in 0..4 {
+			let group = timeout(5 * REFRESH, reader.next_group()).await.expect("answered");
+			assert_eq!(group.unwrap().unwrap().start, sequence * 1_000, "v3 {v3} metadata");
+		}
+		let end = timeout(5 * REFRESH, reader.next_group()).await.expect("answered");
+		assert!(end.is_err(), "v3 {v3} metadata");
+
+		let track = broadcast.consume().track("video").unwrap();
+		let mut reader = track.subscribe(all()).await.unwrap().ordered();
+		for sequence in 0..4 {
+			let group = timeout(5 * REFRESH, reader.next_group()).await.expect("answered");
+			assert_eq!(group.unwrap().unwrap().start, sequence * 1_000, "v3 {v3}");
+		}
+		let end = timeout(5 * REFRESH, reader.next_group()).await.expect("answered");
+		assert!(end.is_err(), "v3 {v3}");
+		assert_eq!(reader.finished().await.unwrap().group, 6_000);
+		assert_eq!(
+			archive.store.inner().gets().iter().filter(|path| *path == bad).count(),
+			// Each copy's feed, then each reader's, which in v3 also asks it what the hole below holds.
+			4 + 2 * usize::from(v3),
+			"v3 {v3}"
+		);
+
+		// The next reader asks the store again.
+		archive.store.inner().heal_gets();
+		assert_eq!(
+			read_range(&broadcast, "video", from(0)).await,
+			[0, 1_000, 2_000, 3_000, 4_000, 5_000],
+			"v3 {v3}"
+		);
+	}
+}
+
+/// A track that never recorded its end can't say what an unreadable newest object holds, so its
+/// readers fail rather than end before it, and the next one reads it all once the store recovers.
+#[tokio::test(start_paused = true)]
+async fn an_unended_track_never_ends_before_its_unreadable_newest_object() {
+	let archive = Archive::new();
+	archive.track("video", 0, true).await;
+	for pair in [[0, 1], [2, 3], [4, 5]] {
+		let entries = pair.map(|sequence| timed(sequence, 0..3));
+		archive.object("video", 0, entries.into()).await;
+	}
+	archive.complete().await;
+	archive.store.inner().fail_gets("rec/video/0000000000000004000-");
+
+	let broadcast = broadcast::Info::new().produce();
+	let _served = open(&archive.store, &broadcast, Config::default()).await;
+	let all = || Subscription::default().with_ranges([from(0).with_order(Order::Ascending)]);
+	let payload = async {
+		let track = broadcast.consume().track("video")?;
+		let mut reader = track.subscribe(all()).await?.ordered();
+		while reader.next_group().await?.is_some() {}
+		Ok::<_, moq_net::Error>(())
+	};
+	assert!(timeout(5 * REFRESH, payload).await.expect("answered").is_err());
+	let headers = async {
+		let track = broadcast.consume().meta("video")?;
+		let mut reader = track.subscribe(all()).await?.ordered();
+		while reader.next_group().await?.is_some() {}
+		Ok::<_, moq_net::Error>(())
+	};
+	assert!(timeout(5 * REFRESH, headers).await.expect("answered").is_err());
+
+	archive.store.inner().heal_gets();
+	assert_eq!(
+		read_range(&broadcast, "video", from(0)).await,
+		[0, 1_000, 2_000, 3_000, 4_000, 5_000]
+	);
+}
+
+/// A group whose end is in an unreadable object fails rather than end at what the object before it
+/// holds, on both copies.
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_continuation_never_cuts_its_group_short() {
+	let archive = Archive::new();
+	archive.track("video", 0, true).await;
+	let ended = |sequence: u64, frames| Entry {
+		end: Some(sequence * 1_000 + 900),
+		..timed(sequence, frames)
+	};
+	archive.object("video", 0, vec![ended(0, 0..3), timed(1, 0..2)]).await;
+	archive.object("video", 2, vec![ended(1, 2..4)]).await;
+	archive.end("video", End::Finish(At { group: 2_000, frame: 0 })).await;
+	archive.complete().await;
+	let torn = "rec/video/0000000000000001000-0000000000000000002";
+	archive.store.inner().fail_gets(torn);
+
+	let broadcast = broadcast::Info::new().produce();
+	let _served = open(&archive.store, &broadcast, Config::default()).await;
+	let all = || Subscription::default().with_ranges([from(0).with_order(Order::Ascending)]);
+	let wait = 5 * REFRESH;
+
+	let track = broadcast.consume().track("video").unwrap();
+	let mut reader = track.subscribe(all()).await.unwrap().ordered();
+	let mut first = timeout(wait, reader.next_group()).await.unwrap().unwrap().unwrap();
+	assert_eq!(first.start, 0);
+	while timeout(wait, first.read_frame()).await.unwrap().unwrap().is_some() {}
+	let ended = async {
+		let Some(mut group) = reader.next_group().await? else {
+			return Ok(());
+		};
+		while group.read_frame().await?.is_some() {}
+		Ok::<_, moq_net::Error>(())
+	};
+	assert!(timeout(wait, ended).await.unwrap().is_err());
+
+	let track = broadcast.consume().meta("video").unwrap();
+	let mut reader = track.subscribe(all()).await.unwrap().ordered();
+	assert_eq!(
+		timeout(wait, reader.next_group())
+			.await
+			.unwrap()
+			.unwrap()
+			.unwrap()
+			.start,
+		0
+	);
+	let ended = async {
+		let Some(mut group) = reader.next_group().await? else {
+			return Ok(());
+		};
+		while group.next_header().await?.is_some() {}
+		Ok::<_, moq_net::Error>(())
+	};
+	assert!(timeout(wait, ended).await.unwrap().is_err());
+}
+
+/// A finished track's reader hears of an unreadable object in its range, wherever the object and
+/// the range start, through an origin as well as directly, and reads all the others.
+#[tokio::test(start_paused = true)]
+async fn every_range_over_an_unreadable_object_fails_once_read() {
+	for (bad, origin) in [(0, false), (0, true), (4_000, false), (4_000, true)] {
+		let archive = Archive::new();
+		archive.track("video", 0, true).await;
+		for pair in [[0, 1], [2, 3], [4, 5]] {
+			let entries = pair.map(|sequence| Entry {
+				end: Some(sequence * 1_000 + 1_000),
+				..timed(sequence, 0..3)
+			});
+			archive.store_object("video", 0, entries.into(), Some(Vec::new())).await;
+		}
+		archive.end("video", End::Finish(At { group: 5_001, frame: 0 })).await;
+		archive.complete().await;
+		let object = format!("rec/video/{bad:019}-0000000000000000000");
+		archive.store.inner().fail_gets(&object);
+
+		let (origins, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
+		let _driver = tokio::spawn(moq_net::clock::run(driver));
+		let route = origins.route("rec", moq_net::origin::RouteOptions::hidden()).unwrap();
+		let broadcast = route.broadcast().clone();
+		let _served = open(&archive.store, &broadcast, Config::default()).await;
+		route.announce().unwrap();
+		let broadcast = match origin {
+			true => origins.consume().request("rec", None).await.unwrap(),
+			false => broadcast.consume(),
+		};
+		let lost = bad..bad + 2_000;
+		for (start, from) in [
+			(track::Start::Oldest, 0),
+			(track::Start::Time(2_000), 2_000),
+			(track::Start::Time(3_000), 3_000),
+		] {
+			let subscription =
+				Subscription::default().with_ranges([track::Range::from(start).with_order(Order::Ascending)]);
+			let track = broadcast.meta("video").unwrap();
+			let mut reader = track.subscribe(subscription).await.unwrap().ordered();
+			let mut read = Vec::new();
+			let end = loop {
+				match timeout(5 * REFRESH, reader.next_group()).await.expect("answered") {
+					Ok(Some(group)) => read.push(group.start),
+					end => break end.map(drop),
+				}
+			};
+			let expected: Vec<_> = (from / 1_000..6)
+				.map(|sequence| sequence * 1_000)
+				.filter(|start| !lost.contains(start))
+				.collect();
+			assert_eq!(read, expected, "{bad} from {from}, origin {origin}");
+			assert_eq!(end.is_err(), lost.end > from, "{bad} from {from}, origin {origin}");
+		}
+	}
 }

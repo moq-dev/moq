@@ -84,6 +84,15 @@ impl Object {
 		})
 	}
 
+	/// Drop the entries of the groups numbered `below` and later.
+	pub fn truncate(&mut self, below: u64) {
+		let kept = self.table.entries.partition_point(|entry| entry.sequence < below);
+		if kept < self.table.entries.len() {
+			Arc::make_mut(&mut self.table).entries.truncate(kept);
+			self.payloads.split_off(&kept);
+		}
+	}
+
 	/// An object read with every payload.
 	#[cfg(test)]
 	pub fn whole(object: &crate::layout::Object, version: u64, timed: bool) -> Self {

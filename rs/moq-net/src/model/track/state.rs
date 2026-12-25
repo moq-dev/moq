@@ -4432,7 +4432,15 @@ impl TrackState {
 	/// live feed: a replay whose newest stored group was pruned ends just past it.
 	pub(super) fn settled_edge(&self) -> u64 {
 		let next = self.next_key();
-		self.own_dropped_end(next).map_or(next, |end| end.max(next))
+		self.history_end(next).map_or(next, |end| end.max(next))
+	}
+
+	/// [`Self::own_dropped_end`], or one past the newest group the publisher stores if higher.
+	pub(super) fn history_end(&self, from: u64) -> Option<u64> {
+		let dropped = self.own_dropped_end(from);
+		#[cfg(feature = "_archive")]
+		let dropped = dropped.max(self.data.production.stored.filter(|end| *end > from));
+		dropped
 	}
 
 	/// One past the highest group at or past `from` this track's own publisher gave up with

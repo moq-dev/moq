@@ -29,6 +29,7 @@ mod data;
 mod entry;
 mod estimate;
 mod format;
+mod history;
 pub(crate) mod interval;
 #[cfg(test)]
 mod limits_test;
@@ -50,6 +51,7 @@ pub use entry::Entry;
 pub use estimate::Estimate;
 pub(crate) use estimate::Estimator;
 pub use format::*;
+pub use history::History;
 #[cfg(any(test, feature = "_fuzz"))]
 pub(crate) use producer::to_msf;
 pub use producer::{Config, Guard, Producer};

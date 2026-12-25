@@ -1999,6 +1999,13 @@ impl Reader {
 		match serving.and_then(&done) {
 			Some(Ok(())) => return Some(Poll::Ready(Ok(None))),
 			Some(Err(err)) if !err.retryable() => return Some(Poll::Ready(Err(err))),
+			// Nor does the front replace a copy whose track ended: what it lost of its history, as
+			// a handler still held refuses, no other route is asked for.
+			Some(Err(err))
+				if serving.is_some_and(|copy| matches!(copy.track.poll_complete(waiter), Poll::Ready(Ok(())))) =>
+			{
+				return Some(Poll::Ready(Err(err)));
+			}
 			_ => {}
 		}
 		let end = self.route.end();

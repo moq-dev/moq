@@ -191,6 +191,17 @@ pub enum Error {
 		/// The segment whose media cannot be recorded.
 		segment: u64,
 	},
+
+	/// A [`vod`](crate::export::Rendition::vod) range holds more than one playlist lists.
+	#[error("range holds more media than one playlist lists")]
+	RangeTooLong,
+
+	/// A media track declares no timescale, so nothing places its groups in time.
+	#[error("media track {track} declares no timescale, so its recording has no ranges")]
+	UntimedTrack {
+		/// The media track's name.
+		track: String,
+	},
 }
 
 impl Error {
@@ -217,6 +228,11 @@ impl Error {
 			Self::CatalogFailed { source } | Self::MediaFailed { source, .. } => source.is_denied(),
 			_ => false,
 		}
+	}
+
+	/// Whether no playlist can serve the range asked for, which a server answers with `400`.
+	pub fn is_range_refused(&self) -> bool {
+		matches!(self, Self::RangeTooLong | Self::UntimedTrack { .. })
 	}
 
 	/// Whether this is the source's settled answer, which another import pass cannot change.

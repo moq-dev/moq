@@ -1962,6 +1962,19 @@ impl Requests {
 		}
 	}
 
+	/// Say the store holds groups up to `end`, though the live feed produces none past its newest:
+	/// readers ask fills for the keys between as history, and an end declared at `end` settles.
+	#[cfg(feature = "_archive")]
+	pub fn store_through(&self, end: u64) {
+		// A read woken may poll inline, which takes the track lock.
+		let _hold = kio::hold();
+		if let Ok(mut state) = Writer(&self.state, Some(self.generation)).modify() {
+			let stored = &mut state.data.production.stored;
+			*stored = (*stored).max(Some(end));
+			state.cache.wakes().wake_all();
+		}
+	}
+
 	/// Record that the publisher has no copy of `groups`, at any start: none will arrive now,
 	/// so a reader waiting on one moves past it as not found, a group still arriving in them
 	/// ends, the declared end does not wait for them, and a relay serving this track forwards

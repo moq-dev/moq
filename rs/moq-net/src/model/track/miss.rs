@@ -1451,9 +1451,9 @@ impl Misses {
 		if state.is_complete() {
 			newest = newest.max(state.cache.largest().map(|position| position.group));
 		}
-		// A group its own publisher gave up above its newest bounds the history owed, as a
-		// produced one would.
-		let abandoned = state.own_dropped_end(state.next_key()).map(|end| end - 1);
+		// A group its own publisher gave up or stores above its newest bounds the history owed, as
+		// a produced one would.
+		let abandoned = state.history_end(state.next_key()).map(|end| end - 1);
 		// The feed never lands a group below the start its publisher declared, so a read that ends
 		// asks for those without waiting for one above them, which a quiet track may never send.
 		let below = (ends.zip(state.fills_below(named))).and_then(|(end, start)| end.min(start).checked_sub(1));
@@ -3201,6 +3201,8 @@ impl TrackState {
 		if self.is_complete() {
 			newest = newest.max(self.cache.largest().map(|position| position.group));
 		}
+		// What the publisher stores above its newest group is history to ask for.
+		let newest = newest.max(self.history_end(self.next_key()).map(|end| end - 1));
 		let Some(last) = end.map_or(newest, |end| end.checked_sub(1)) else {
 			return true;
 		};
