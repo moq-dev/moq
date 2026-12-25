@@ -13,6 +13,7 @@ fn ask_from(start: u64, end: u64, frame_end: Option<u64>) -> Ask {
 		start: Position::group(start),
 		end,
 		frame_end,
+		skips: Default::default(),
 		asking: asking(),
 	}
 }

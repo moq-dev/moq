@@ -10771,6 +10771,41 @@ fn nested_fronts_coalesce_superseded_keys_between_groups() {
 	}
 }
 
+/// Handing out a group past the track's max age gives up the older ones its upstream never
+/// accounted for, whether or not the wire was told of the groups handed out. Under the reader's
+/// own budget, not the bound that judged them: one with none has no wider budget to ask with.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_newer_group_gives_up_the_missing_ones_it_ages_out() {
+	for (max_delay, asked) in [(None, Duration::MAX), (Some(HOUR), HOUR)] {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let source = track::Producer::new(
+			Arc::new(broadcast::Info::default()),
+			"video",
+			crate::track::Info::timed().with_max_age(Duration::from_secs(30)),
+		);
+		source.received();
+		routes.serve(source.consume());
+		let mut all = Subscription::default().with_ranges([track::Range::ALL]);
+		if let Some(max_delay) = max_delay {
+			all = all.with_max(max_delay);
+		}
+		let mut sub = logical.consume().subscribe(all).now_or_never().unwrap().unwrap();
+		assert!(sub.poll_drop(&kio::Waiter::noop()).is_pending());
+		let mut given_up = Vec::new();
+		// Groups 1 and 3 never arrive.
+		for key in [0, 2, 4, 100_000, 200_000] {
+			write(&source, key);
+			assert_eq!(recv(&mut sub).start, key);
+			while let Poll::Ready((run, hole)) = sub.poll_drop(&kio::Waiter::noop()) {
+				given_up.push((run, hole.stale_budget()));
+			}
+		}
+		assert_eq!(given_up, [(1..2, Some(asked)), (3..4, Some(asked))]);
+	}
+}
+
 /// A capped reader reports none of the keys it already passed of an ordinary drop crossing
 /// the cap: only a superseded run an arrival-order reader passed untold goes out again.
 #[test]
@@ -11632,4 +11667,95 @@ fn only_the_serving_copy_accounts_for_a_gap() {
 	let _newer = second.create_group(Frame::new(ts(20), &b"x"[..])).unwrap();
 	assert_eq!(recv(&mut sub).start, 20);
 	assert_eq!(look(&sub), Gap::Open);
+}
+
+/// A wire is told of every key of the window it reads, handed out or given up, however its reads
+/// interleave with its drop polls while the publisher expires the groups: one it is told nothing
+/// of, its subscriber waits on for good.
+#[test]
+#[cfg(feature = "async")]
+fn a_wire_is_told_of_every_key_that_expires_as_it_reads() {
+	const STEP: u64 = 100;
+	let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+	let mut below = |limit: u64| {
+		state ^= state << 13;
+		state ^= state >> 7;
+		state ^= state << 17;
+		state % limit
+	};
+	for case in 0..300 {
+		let held = 2 + below(20);
+		let before = 1 + below(60);
+		let window = 1 + below(before + 20);
+		let front = below(2) == 0;
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let source = track::Producer::new(
+			Arc::new(broadcast::Info::default()),
+			"video",
+			crate::track::Info::timed().with_max_age(Duration::from_millis(held * STEP)),
+		);
+		routes.serve(source.consume());
+		let mut next = 0;
+		let mut publish = |source: &track::Producer| {
+			append(source, next * STEP);
+			next += 1;
+			elapse(source, Duration::from_millis(STEP));
+		};
+		for _ in 0..before {
+			publish(&source);
+		}
+		let end = window * STEP;
+		let range = track::Range::groups(0..end).with_order(crate::track::Order::Ascending);
+		let all = Subscription::default().with_ranges([range]);
+		let consumer = if front { logical.consume() } else { source.consume() };
+		let mut sub = consumer.subscribe(all).now_or_never().unwrap().unwrap();
+		let mut told = rangemap::RangeSet::new();
+		if let Poll::Ready((run, _)) = sub.poll_drop(&kio::Waiter::noop()) {
+			told.insert(run);
+		}
+		let mut plan = Vec::new();
+		let steps = 40 + below(40);
+		for step in 0..steps + 3 {
+			let (drops, groups) = match step < steps {
+				true => (below(4), below(3)),
+				false => (1000, 1000),
+			};
+			plan.push((drops, groups));
+			for _ in 0..drops {
+				let Poll::Ready((run, _)) = sub.poll_drop(&kio::Waiter::noop()) else {
+					break;
+				};
+				told.insert(run);
+			}
+			for _ in 0..groups {
+				let Poll::Ready(Ok(Some(group))) = sub.poll_recv_group(&kio::Waiter::noop()) else {
+					break;
+				};
+				told.insert(group.start..group.start + 1);
+				sub.record_mut()
+					.tell(group.start..group.start + 1, crate::model::record::Report::Final);
+			}
+			if below(3) == 0 || step >= steps {
+				publish(&source);
+			}
+		}
+		for _ in 0..held + window {
+			publish(&source);
+		}
+		for _ in 0..3 {
+			while let Poll::Ready((run, _)) = sub.poll_drop(&kio::Waiter::noop()) {
+				told.insert(run);
+			}
+			while let Poll::Ready(Ok(Some(group))) = sub.poll_recv_group(&kio::Waiter::noop()) {
+				told.insert(group.start..group.start + 1);
+			}
+		}
+		let untold: Vec<_> = told.gaps(&(0..end)).collect();
+		assert!(
+			untold.is_empty(),
+			"case {case}, front {front}: {before} groups each held for {held}, a window of {window}, \
+			 read by (drops, groups) {plan:?}, leaves {untold:?} untold"
+		);
+	}
 }

@@ -91,6 +91,9 @@ struct Pending {
 	flight: bool,
 	// How many joins still read each key: one a reader narrowed away is no longer owed.
 	wants: RangeMap<u64, u32>,
+	// The declared skips between the runs it was asked for. The track's record of them is
+	// bounded, and the answers to a long history push them out of it before the fill is done.
+	skips: RangeSet<u64>,
 	// How many of those asked for that key alone, as a fetch or a lone missed group does.
 	alone: BTreeMap<u64, u32>,
 	// What it answered that no join has picked up yet, which holds back the next group: see
@@ -380,6 +383,9 @@ pub(super) struct Ask {
 	pub start: Position,
 	pub end: u64,
 	pub frame_end: Option<u64>,
+	/// The part of the span the publisher declared skipped, which the reader does not owe: one
+	/// request reaches across it, so its fills do not split there.
+	pub skips: RangeSet<u64>,
 	pub asking: Asking,
 }
 
@@ -387,8 +393,8 @@ pub(super) struct Ask {
 pub(super) struct Join {
 	fills: kio::Shared<FillState>,
 	id: u64,
-	/// The keys of the fill this reader asked for.
-	pub groups: ops::Range<u64>,
+	// The span of the fill this reader asked for.
+	groups: ops::Range<u64>,
 	// The part of `groups` it still reads, counted in the fill's wants.
 	held: RangeSet<u64>,
 	// Counts this reader in the fill's demand; `None` only while dropping.
@@ -767,8 +773,9 @@ impl FillState {
 			&& self.unrouted.values().all(BTreeSet::is_empty)
 	}
 
-	/// Join every fill covering `ask`, queueing a new one for each run none covers. Returns
-	/// the joins, and the runs nobody can fill: no handler is alive to take a new fill.
+	/// Join every fill covering `ask`, queueing a new one for each run none covers, one for the
+	/// runs only its skips part. Returns the joins, and the runs nobody can fill: no handler is
+	/// alive to take a new fill.
 	pub(super) fn join(&mut self, shared: &kio::Shared<FillState>, ask: &Ask) -> (Vec<Join>, Vec<ops::Range<u64>>) {
 		let span = ask.start.group..ask.end;
 		let mut joins = Vec::new();
@@ -781,11 +788,16 @@ impl FillState {
 			.covers
 			.overlapping(&span)
 			.map(|(groups, id)| (groups.start.max(span.start)..groups.end.min(span.end), *id))
+			.flat_map(|(groups, id)| ask.skips.gaps(&groups).map(move |owed| (owed, id)).collect::<Vec<_>>())
 			.collect();
 		// Each run with whether the fill queued for it takes its route: a group split off a
 		// covering fill leaves the route with that fill.
 		let mut gaps: Vec<(ops::Range<u64>, bool)> = Vec::new();
-		for mut gap in self.covers.gaps(&span).collect::<Vec<_>>() {
+		let uncovered = self
+			.covers
+			.gaps(&span)
+			.flat_map(|gap| ask.skips.gaps(&gap).collect::<Vec<_>>());
+		for mut gap in uncovered.collect::<Vec<_>>() {
 			// A fill split off for the first group's frame owes it unrouted, maybe past the
 			// routed fill it split from.
 			if gap.start == span.start {
@@ -840,6 +852,15 @@ impl FillState {
 				continue;
 			}
 			pending.want(groups.clone());
+			// The runs its skips part are often one fill's: held through one join.
+			if let Some(join) = joins.last_mut().filter(|join: &&mut Join| join.id == id) {
+				join.groups = join.groups.start.min(groups.start)..join.groups.end.max(groups.end);
+				join.held.insert(groups);
+				if let Some(groups) = displaced {
+					self.mark_unrouted(id, groups);
+				}
+				continue;
+			}
 			pending.asks.lock().add(&ask.asking);
 			if alone {
 				*pending.alone.entry(groups.start).or_default() += 1;
@@ -862,15 +883,31 @@ impl FillState {
 		}
 		// Queued in the reader's order, so a descending reader's newest fragment goes first.
 		gaps.sort_unstable_by_key(|(gap, _)| gap.start);
+		// One fill owes every run that only skips part.
+		let mut fills: Vec<(Vec<ops::Range<u64>>, bool)> = Vec::with_capacity(gaps.len());
+		for (gap, routes) in gaps {
+			match fills.last_mut() {
+				Some((runs, true))
+					if routes
+						&& runs
+							.last()
+							.is_some_and(|last| ask.skips.get(&last.end).is_some_and(|skip| skip.end >= gap.start)) =>
+				{
+					runs.push(gap)
+				}
+				_ => fills.push((vec![gap], routes)),
+			}
+		}
 		if ask.asking.order == Order::Descending {
-			gaps.reverse();
+			fills.reverse();
 		}
 		let takes = self.has_handlers();
-		for (groups, routes) in gaps {
+		for (runs, routes) in fills {
 			if !takes {
-				unfillable.push(groups);
+				unfillable.extend(runs);
 				continue;
 			}
+			let groups = runs[0].start..runs[runs.len() - 1].end;
 			let id = self.next;
 			self.next += 1;
 			let start = match groups.start == ask.start.group {
@@ -885,7 +922,7 @@ impl FillState {
 				fills: shared.clone(),
 				id,
 				groups: groups.clone(),
-				held: RangeSet::from_iter([groups.clone()]),
+				held: runs.iter().cloned().collect(),
 				outcome: Some(result.consume()),
 				attempt: result.passive(),
 				asking: ask.asking,
@@ -893,11 +930,11 @@ impl FillState {
 				front: false,
 				alone,
 			});
-			if routes {
-				self.covers.insert(groups.clone(), id);
-			}
-			if !routes {
-				self.mark_unrouted(id, groups.clone());
+			for run in &runs {
+				match routes {
+					true => self.covers.insert(run.clone(), id),
+					false => self.mark_unrouted(id, run.clone()),
+				}
 			}
 			self.pending.insert(
 				id,
@@ -909,7 +946,8 @@ impl FillState {
 					asks,
 					queued: true,
 					flight: false,
-					wants: RangeMap::from_iter([(groups.clone(), 1)]),
+					skips: ask.skips.overlapping(&groups).cloned().collect(),
+					wants: runs.into_iter().map(|run| (run, 1)).collect(),
 					alone: alone.then_some((groups.start, 1)).into_iter().collect(),
 					unseen: RangeSet::new(),
 					untaken: RangeSet::new(),
@@ -1066,6 +1104,7 @@ impl FillState {
 						asks: kio::Shared::new(asks),
 						queued: true,
 						flight: true,
+						skips: RangeSet::new(),
 						wants: RangeMap::from_iter([(groups.clone(), 1)]),
 						alone: BTreeMap::new(),
 						unseen: RangeSet::new(),
@@ -1146,6 +1185,7 @@ impl FillState {
 				asks,
 				queued: true,
 				flight: false,
+				skips: RangeSet::new(),
 				wants: RangeMap::from_iter([(groups, 1)]),
 				alone: BTreeMap::new(),
 				unseen: RangeSet::new(),
@@ -1380,6 +1420,8 @@ pub(super) fn poll_requested(
 			flight,
 			asks,
 			result,
+			#[cfg(test)]
+			passes: Default::default(),
 		};
 		return Poll::Ready(Ok(Some(FillGroups {
 			inner: Arc::new(SendCell::new(inner)),
@@ -1457,6 +1499,9 @@ struct Inner {
 	flight: bool,
 	asks: kio::Shared<Asks>,
 	result: kio::Producer<Outcome>,
+	// How often its owed run was worked out, a pass over every run it still owes.
+	#[cfg(test)]
+	passes: std::sync::atomic::AtomicUsize,
 }
 
 impl FillGroups {
@@ -1619,6 +1664,12 @@ impl FillGroups {
 		outcome.refused.iter().count() + outcome.accepted.iter().count()
 	}
 
+	/// How often the run it owes was worked out, each a pass over all it owes.
+	#[cfg(all(test, feature = "async"))]
+	pub(crate) fn passes(&self) -> usize {
+		self.inner.passes.load(std::sync::atomic::Ordering::Relaxed)
+	}
+
 	/// The runs answered so far, even once their readers consumed the answers.
 	#[cfg(all(test, feature = "async"))]
 	pub(super) fn resolved_runs(&self) -> Vec<ops::Range<u64>> {
@@ -1630,11 +1681,12 @@ impl FillGroups {
 	/// no reader waits on the fill, so stop serving it. It does not wait for the readers to
 	/// take what was served before it; [`poll_wanted_changed`](Self::poll_wanted_changed) does.
 	pub fn wanted(&self) -> Option<u64> {
-		self.wanted_except(None)
+		self.wanted_except(None).map(|(key, _)| key)
 	}
 
-	/// [`Self::wanted`], passing over `skip`.
-	fn wanted_except(&self, skip: Option<u64>) -> Option<u64> {
+	/// [`Self::wanted`], passing over `skip`, and the run from it if the fill waits on one,
+	/// holding nothing a reader has yet to take.
+	fn wanted_except(&self, skip: Option<u64>) -> Option<(u64, Option<ops::Range<u64>>)> {
 		if !self.inner.result.wanted() {
 			return None;
 		}
@@ -1668,11 +1720,9 @@ impl FillGroups {
 			if !cached {
 				// Waiting on a run, the fill holds its first group to land, unless it holds one
 				// a reader has yet to take.
-				let awaiting = front
-					.is_none()
-					.then(|| (self.run_from(key, self.inner.owed_around(key)), self.order()));
-				self.inner.sync_holds(front, awaiting);
-				return Some(key);
+				let run = front.is_none().then(|| self.run_from(key, self.inner.owed_around(key)));
+				self.inner.sync_holds(front, run.clone().map(|run| (run, self.order())));
+				return Some((key, run));
 			}
 			// Held as it is answered, if it is the first a reader has yet to take and a reader
 			// fronts the fill: the pool may evict anything else before the reader gets to it.
@@ -1680,7 +1730,7 @@ impl FillGroups {
 			// since.
 			if front.is_none() && self.inner.fills.read().fronted(self.inner.id) {
 				let Ok(mut state) = TrackState::modify_fill(&self.inner.state) else {
-					return Some(key);
+					return Some((key, None));
 				};
 				if state.covering_range(key, self.inner.bounds(key)).is_none() {
 					continue;
@@ -1688,7 +1738,7 @@ impl FillGroups {
 				state.hold_fill(self.inner.id, Some(key), None);
 			}
 			if !self.inner.answer_cached(key) {
-				return Some(key);
+				return Some((key, None));
 			}
 		}
 	}
@@ -1797,19 +1847,26 @@ impl FillGroups {
 	}
 
 	/// The next run of groups still owed, in the fill's order: [`Self::wanted`]'s group,
-	/// extended over the owed groups beside it up to the nearest one the cache holds, so a
-	/// session asks its source for the whole run at once.
+	/// extended over the owed groups beside it, and the declared skips between them, up to the
+	/// nearest one the cache holds, so a session asks its source for the whole run at once.
 	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn next_run(&self) -> Option<ops::Range<u64>> {
-		let key = self.wanted()?;
-		Some(self.run_from(key, self.inner.owed_around(key)))
+		let (key, run) = self.wanted_except(None)?;
+		Some(run.unwrap_or_else(|| self.run_from(key, self.inner.owed_around(key))))
+	}
+
+	/// The parts of `groups` the publisher declared skipped, never to be produced: a cost in the
+	/// skipped runs it overlaps, not its length.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn skipped(&self, groups: ops::Range<u64>) -> RangeSet<u64> {
+		self.inner.skipped(groups)
 	}
 
 	/// [`Self::next_run`], passing over `skip`: a group another request is already bringing,
 	/// so the groups around it are served while it waits. `None` once nothing else is owed.
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn next_run_except(&self, skip: u64) -> Option<ops::Range<u64>> {
-		let key = self.wanted_except(Some(skip))?;
+		let (key, _) = self.wanted_except(Some(skip))?;
 		let owed = self.inner.owed_around(key);
 		let owed = match skip < key {
 			true => owed.start.max(skip + 1)..owed.end,
@@ -2042,6 +2099,11 @@ impl Inner {
 
 	/// The runs of the fill a reader still reads, read before any other lock.
 	fn wanted(&self) -> RangeSet<u64> {
+		self.wanted_in(self.start.group..self.end)
+	}
+
+	/// [`Self::wanted`] within `groups`, costing the runs it overlaps.
+	fn wanted_in(&self, groups: ops::Range<u64>) -> RangeSet<u64> {
 		// No group may exist at or past the edge a drop froze or the declared end, whatever
 		// the fill asked for while the track was live.
 		let end = self
@@ -2049,7 +2111,10 @@ impl Inner {
 			.read()
 			.limit_key()
 			.map_or(self.end, |limit| self.end.min(limit));
-		let span = self.start.group..end;
+		let span = self.start.group.max(groups.start)..end.min(groups.end);
+		if span.is_empty() {
+			return RangeSet::new();
+		}
 		let fills = self.fills.lock();
 		fills
 			.pending
@@ -2178,15 +2243,10 @@ impl Inner {
 		if groups.is_empty() {
 			return owed;
 		}
-		let wanted = self.wanted();
+		let wanted = self.wanted_in(groups);
 		let outcome = self.result.read();
-		for run in wanted.overlapping(&groups) {
-			for gap in outcome
-				.resolved
-				.gaps(&(run.start.max(groups.start)..run.end.min(groups.end)))
-			{
-				owed.insert(gap);
-			}
+		for run in wanted.iter() {
+			owed.extend(outcome.resolved.gaps(run));
 		}
 		owed
 	}
@@ -2268,15 +2328,43 @@ impl Inner {
 		!alone.is_empty()
 	}
 
-	/// The run of owed keys around `key`: read by a reader and unanswered.
+	/// The run of owed keys around `key`: read by a reader and unanswered, reaching across the
+	/// keys between two of them that the publisher declared skipped, which it need not answer.
 	fn owed_around(&self, key: u64) -> ops::Range<u64> {
-		let wanted = self.wanted();
-		let outcome = self.result.read();
-		wanted
-			.overlapping(&(key..key + 1))
-			.flat_map(|run| outcome.resolved.gaps(run))
-			.find(|gap| gap.contains(&key))
-			.unwrap_or(key..key + 1)
+		#[cfg(test)]
+		self.passes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+		let owed: RangeSet<u64> = {
+			let wanted = self.wanted();
+			let outcome = self.result.read();
+			wanted.iter().flat_map(|run| outcome.resolved.gaps(run)).collect()
+		};
+		let mut around = owed.get(&key).cloned().unwrap_or(key..key + 1);
+		let span = self.start.group..self.end;
+		let skips = self.skipped(span.clone());
+		for next in owed.overlapping(&(around.end..span.end)) {
+			if skips.gaps(&(around.end..next.start)).next().is_some() {
+				break;
+			}
+			around.end = next.end;
+		}
+		for next in owed.overlapping(&(span.start..around.start)).rev() {
+			if skips.gaps(&(next.end..around.start)).next().is_some() {
+				break;
+			}
+			around.start = next.start;
+		}
+		around
+	}
+
+	/// The parts of `groups` the publisher declared skipped, by the track's record or by what the
+	/// fill was asked with, which outlives it there.
+	fn skipped(&self, groups: ops::Range<u64>) -> RangeSet<u64> {
+		let mut skipped = self.state.read().skipped_in(groups.clone());
+		if let Some(pending) = self.fills.lock().pending.get(&self.id) {
+			let asked = pending.skips.overlapping(&groups);
+			skipped.extend(asked.map(|run| run.start.max(groups.start)..run.end.min(groups.end)));
+		}
+		skipped
 	}
 }
 

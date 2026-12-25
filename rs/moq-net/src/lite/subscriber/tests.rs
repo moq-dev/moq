@@ -3301,7 +3301,20 @@ async fn serving_at(
 	version: Version,
 	budget: Duration,
 ) -> (TrackServe, ServeLoop, kio::Producer<Tail>, crate::broadcast::Producer) {
-	let session = crate::lite::test_transport::ScriptedSession::new(Vec::new());
+	serving_over(
+		crate::lite::test_transport::ScriptedSession::new(Vec::new()),
+		version,
+		budget,
+	)
+	.await
+}
+
+/// [`serving_at`] over `session`, whose first stream carries the SUBSCRIBE.
+async fn serving_over(
+	session: crate::lite::test_transport::ScriptedSession,
+	version: Version,
+	budget: Duration,
+) -> (TrackServe, ServeLoop, kio::Producer<Tail>, crate::broadcast::Producer) {
 	let subscriber = Subscriber::new(SubscriberConfig {
 		link: None,
 		runtime: crate::clock::sim(),
@@ -3488,6 +3501,161 @@ async fn a_recovered_run_leaves_the_subscription() {
 		[2..4],
 		"the recovered run is no longer asked"
 	);
+}
+
+/// A run refused group by group is worked out as often however many groups it has: each pass costs
+/// every run the fill owes, so one per refusal would stall the session on a long history.
+#[kio::test]
+async fn refusals_in_a_row_are_answered_in_one_pass() {
+	let (serve, _serving, _tail, _broadcast) = lite07_serving(Duration::from_millis(500)).await;
+	let waiter = kio::Waiter::noop();
+	let passes = |groups: u64, order: crate::track::Order| {
+		let copy = crate::track::Producer::new(
+			std::sync::Arc::new(crate::broadcast::Info::default()),
+			"video",
+			crate::track::Info::default()
+				.with_timescale(crate::Timescale::MILLI)
+				.with_max_age(None),
+		);
+		let requests = copy.requests();
+		for key in (0..=groups).map(|group| group * 3) {
+			let mut group = copy.create_empty(group::Info { start: key }).unwrap();
+			group
+				.write_frame(Frame::new(crate::Timestamp::from_millis(key).unwrap(), b"x".as_slice()))
+				.unwrap();
+			group.finish().unwrap();
+			copy.skip_groups(key + 1..key + 3);
+		}
+		for group in 0..groups {
+			copy.evict_expired_group(group * 3);
+		}
+		let range = crate::track::Range::groups(0..groups * 3).with_order(order);
+		let mut reader = copy.subscribe(crate::track::Subscription::default().with_ranges([range]));
+		assert!(reader.poll_recv_group(&waiter).is_pending(), "the groups are owed");
+		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
+			panic!("the groups are a miss");
+		};
+		let mut fills = fills::RangeFills::default();
+		fills.push(fill.clone());
+		fills.poll(&serve, &copy, None, true, &waiter).unwrap();
+		for group in 0..groups {
+			fills.refuse(group * 3..group * 3 + 1, Refusal::Passing(crate::StreamError::Cancel));
+		}
+		assert_eq!(fill.order(), order);
+		let before = fill.passes();
+		fills.poll(&serve, &copy, None, true, &waiter).unwrap();
+		assert_eq!(fill.wanted(), None, "every group is answered");
+		fill.passes() - before
+	};
+	for order in [crate::track::Order::Ascending, crate::track::Order::Descending] {
+		assert_eq!(passes(64, order), passes(2, order), "{order:?}");
+	}
+}
+
+/// Expired groups only declared skips part go upstream as one range, and once the subscription
+/// drops each for itself, one recovery asks for them all: a request per group would cost a viewer
+/// of a long broadcast's history one stream each.
+#[kio::test]
+#[expect(clippy::single_range_in_vec_init, reason = "the asked runs are a list, here one")]
+async fn expired_groups_between_skips_share_one_recovery() {
+	let (serve, _serving, _tail, _broadcast) = lite07_serving(Duration::from_millis(500)).await;
+	let waiter = kio::Waiter::noop();
+	let copy = crate::track::Producer::new(
+		std::sync::Arc::new(crate::broadcast::Info::default()),
+		"video",
+		crate::track::Info::default()
+			.with_timescale(crate::Timescale::MILLI)
+			.with_max_age(None),
+	);
+	let requests = copy.requests();
+	for key in [0, 3, 6, 9, 12] {
+		let mut group = copy.create_empty(group::Info { start: key }).unwrap();
+		group
+			.write_frame(Frame::new(crate::Timestamp::from_millis(key).unwrap(), b"x".as_slice()))
+			.unwrap();
+		group.finish().unwrap();
+		copy.skip_groups(key + 1..key + 3);
+	}
+	for key in [0, 3, 6, 9] {
+		copy.evict_expired_group(key);
+	}
+	let mut reader = copy
+		.subscribe(crate::track::Subscription::default().with_max(None).with_range(0..=12))
+		.ordered();
+	assert!(
+		reader.poll_next_group(&waiter).is_pending(),
+		"the expired groups are owed"
+	);
+	let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
+		panic!("the expired groups are a miss");
+	};
+	assert!(
+		requests.poll_requested_fill(&waiter).is_pending(),
+		"one fill owes them all"
+	);
+	let mut fills = fills::RangeFills::default();
+	fills.push(fill);
+	assert!(fills.poll(&serve, &copy, None, true, &waiter).unwrap());
+	assert_eq!(fills.ask.groups.iter().cloned().collect::<Vec<_>>(), [0..10]);
+
+	let before = serve.subscriber.subscribes.lock().len();
+	for key in [0, 3, 6, 9] {
+		fills.refuse(key..key + 1, Refusal::Scoped);
+	}
+	assert!(fills.poll(&serve, &copy, None, true, &waiter).unwrap());
+	assert_eq!(serve.subscriber.subscribes.lock().len() - before, 1);
+}
+
+/// A publisher answers a history range on the subscription with a verdict per group, sent
+/// together. They are taken together too, however many polls that takes: settled one at a time,
+/// each would cost an update and a request of its own, and a viewer of a long broadcast's history
+/// would wait out every one before the media still held.
+#[kio::test]
+async fn a_burst_of_verdicts_on_the_subscription_shares_one_recovery() {
+	const GROUPS: u64 = 100;
+	let version = Version::Lite07;
+	let responses = (0..GROUPS).flat_map(|group| {
+		let key = group * 3;
+		[
+			lite::SubscribeResponse::Drop(lite::SubscribeDrop { groups: key..key + 1 }),
+			lite::SubscribeResponse::Skip(lite::SubscribeSkip {
+				groups: key + 1..key + 3,
+			}),
+		]
+	});
+	let session = crate::lite::test_transport::ScriptedSession::per_stream(vec![encode_responses(version, responses)]);
+	let (serve, mut serving, tail, _broadcast) =
+		serving_over(session.clone(), version, Duration::from_millis(500)).await;
+	let newest = GROUPS * 3;
+	serving.serving.start_resolved(0).unwrap();
+	for key in (0..=newest).step_by(3) {
+		let mut group = serving.serving.create_empty(group::Info { start: key }).unwrap();
+		group
+			.write_frame(Frame::new(crate::Timestamp::from_millis(key).unwrap(), b"x".as_slice()))
+			.unwrap();
+		group.finish().unwrap();
+		serving.serving.skip_groups(key + 1..key + 3);
+		if key < newest {
+			serving.serving.evict_expired_group(key);
+		}
+	}
+	let mut reader = serving
+		.serving
+		.subscribe(Subscription::default().with_max(None).with_range(0..newest))
+		.ordered();
+	let waiter = kio::Waiter::noop();
+	assert!(reader.poll_next_group(&waiter).is_pending(), "the history is owed");
+
+	let mut polls = 0;
+	while !tail.read().covers(0..newest) {
+		assert!(serving.poll(&serve, &waiter).is_pending());
+		polls += 1;
+		assert!(polls <= GROUPS, "the burst is never read");
+	}
+	for _ in 0..8 {
+		assert!(serving.poll(&serve, &waiter).is_pending());
+	}
+	assert_eq!(session.log.bi_opens(), 2, "the subscription, and one recovery");
 }
 
 /// A group the subscription delivered, recovered once and evicted again before its reader

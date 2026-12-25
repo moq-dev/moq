@@ -119,11 +119,14 @@ pub(super) struct Misses {
 	/// The part of `wanted` no fill was asked for yet: past the reader's allowance of asks
 	/// (see [`Self::allowance`]).
 	unasked: RangeSet<u64>,
-	/// The rest of `wanted`, asked and unanswered, as runs: one per ask, fewer where asks
-	/// adjoin. Each is a gap the reader's record keeps until its fills answer, so their count
-	/// is what [`Self::allowance`] bounds. Answered and not taken yet does not count: that is
-	/// a cached group, which the pool bounds.
+	/// The rest of `wanted`, asked and unanswered. Each run is a gap the reader's record keeps
+	/// until its fills answer. Answered and not taken yet does not count: that is a cached
+	/// group, which the pool bounds.
 	asked: RangeSet<u64>,
+	/// The spans asked for at once with any of `asked` left, fewer where they adjoin: their
+	/// count is what [`Self::allowance`] bounds. One reaches across the declared skips between
+	/// the runs it owes, which cost no answer.
+	asks: RangeSet<u64>,
 	/// The part of `wanted` a fill answered and the cache lost before the reader took it,
 	/// asked again only once nothing owed comes before it in the reader's order: a fill holds
 	/// only that group for the reader, so any other asked now is lost again before the reader
@@ -850,12 +853,14 @@ impl Misses {
 	fn hold(&mut self, joins: Vec<Join>) {
 		for join in joins {
 			debug_assert!(
-				self.holders.overlapping(&join.groups).next().is_none(),
+				!join.held().iter().any(|held| self.holders.overlaps(held)),
 				"a reader asks only for what no join holds"
 			);
 			let id = self.next_join;
 			self.next_join += 1;
-			self.holders.insert(join.groups.clone(), id);
+			for held in join.held().iter() {
+				self.holders.insert(held.clone(), id);
+			}
 			self.joins.insert(id, join);
 			let wake = Arc::new(JoinWake {
 				id,
@@ -986,6 +991,7 @@ impl Misses {
 		for owed in [&mut self.unasked, &mut self.asked, &mut self.lapsed, &mut self.cut] {
 			*owed = owed.iter().flat_map(|run| clip(run.clone(), from, admitted)).collect();
 		}
+		self.asks = (self.asks.iter().filter(|ask| self.asked.overlaps(ask)).cloned()).collect();
 		// By everything held, not just what is unanswered: a filled group not taken yet is
 		// held too.
 		let mut lost = RangeSet::new();
@@ -1748,7 +1754,7 @@ impl Misses {
 			landed = self.wanted.iter().cloned().collect();
 		}
 		for run in landed {
-			self.adopt_drops(state, run, drift);
+			self.adopt_drops(state, run, drift, given_up);
 		}
 		// What it judged cached and the track evicted since, before this reader took it, is a
 		// miss now.
@@ -1850,7 +1856,7 @@ impl Misses {
 				}
 			}
 			for hole in holes(state, run.clone()).into_iter().flat_map(|hole| taken.gaps(hole)) {
-				self.adopt_drops(state, hole.clone(), drift);
+				self.adopt_drops(state, hole.clone(), drift, given_up);
 				for hole in self.unclaimed(state, hole, drift) {
 					let Unfed { never, lost, awaited } = state.unfed(hole, now, self.fetch);
 					// Delivered since a fill refused it, so the refusal is no verdict on the feed.
@@ -2492,9 +2498,9 @@ impl Misses {
 		self.promote(state, fills, asking, given_up);
 	}
 
-	/// How many runs this reader asks its fills for at once at most: one per run of its ranges,
-	/// plus its front. What it waits on, and the gaps its record keeps meanwhile, are then
-	/// bounded by its ranges, even from an upstream that never answers.
+	/// How many asks this reader has out at once at most: one per run of its ranges, plus its
+	/// front. The requests it waits on are then bounded by its ranges, even from an upstream
+	/// that never answers, and the runs they owe are billed with its record.
 	fn allowance(&self) -> usize {
 		let runs = match &self.clipped {
 			Some((_, _, Some(view))) => view.runs(0).count().max(1),
@@ -2506,11 +2512,13 @@ impl Misses {
 	/// Whether an unasked run, or a lapsed one at the front, waits and the allowance has room
 	/// to ask it.
 	pub fn can_promote(&self) -> bool {
-		(!self.unasked.is_empty() || self.front_lapsed().is_some()) && self.asked.len() < self.allowance()
+		(!self.unasked.is_empty() || self.front_lapsed().is_some()) && self.asks.len() < self.allowance()
 	}
 
 	/// Ask the fills for the unasked runs nearest the front in the reader's order, and a lapsed
-	/// run once it is the front, while it asks fewer runs than its allowance. The rest stay
+	/// run once it is the front, while it has fewer asks out than its allowance. Runs only
+	/// declared skips part go in one ask: history expired here is as many runs as it had groups,
+	/// and asking them one round trip each would never catch up to the media past them. The rest stay
 	/// owed, asked as earlier fills answer, or given up while the reader's record owes a debt
 	/// (see [`Self::give_up_unasked`]).
 	fn promote(
@@ -2524,29 +2532,50 @@ impl Misses {
 			return;
 		}
 		let allowance = self.allowance();
-		while self.asked.len() < allowance {
+		while self.asks.len() < allowance {
+			let mut skips = RangeSet::new();
 			// A lapsed run at the front comes before every unasked one, which lies past it.
-			let (run, owed) = match self.front_lapsed() {
+			let (span, owed) = match self.front_lapsed() {
 				Some(run) => {
 					self.lapsed.remove(run.clone());
+					self.asked.insert(run.clone());
 					(run, Owed::Produced)
 				}
 				None => {
-					let run = match asking.order {
-						Order::Ascending => self.unasked.iter().next(),
-						Order::Descending => self.unasked.iter().next_back(),
+					let state = state.read();
+					let mut unasked = self.unasked.iter();
+					let mut runs: Vec<ops::Range<u64>> = Vec::new();
+					while let Some(run) = match asking.order {
+						Order::Ascending => unasked.next(),
+						Order::Descending => unasked.next_back(),
+					} {
+						if let Some(last) = runs.last() {
+							let gap = last.end.min(run.end)..last.start.max(run.start);
+							if state.skip_end(gap.start).is_none_or(|end| end < gap.end) {
+								break;
+							}
+							skips.insert(gap);
+						}
+						runs.push(run.clone());
+					}
+					drop(state);
+					let Some(span) = (runs.iter().cloned()).reduce(|a, b| a.start.min(b.start)..a.end.max(b.end))
+					else {
+						break;
 					};
-					let Some(run) = run else { break };
-					let run = run.clone();
-					self.unasked.remove(run.clone());
-					(run, Owed::Unknown)
+					for run in runs {
+						self.unasked.remove(run.clone());
+						self.asked.insert(run);
+					}
+					(span, Owed::Unknown)
 				}
 			};
-			self.asked.insert(run.clone());
+			self.asks.insert(span.clone());
 			let ask = Ask {
-				start: Position::group(run.start),
-				end: run.end,
+				start: Position::group(span.start),
+				end: span.end,
 				frame_end: None,
+				skips,
 				asking: *asking,
 			};
 			let (joins, unfillable) = fills.lock().join(fills, &ask);
@@ -2586,7 +2615,14 @@ impl Misses {
 		}
 		self.unasked.remove(run.clone());
 		self.lapsed.remove(run.clone());
-		self.asked.remove(run);
+		self.asked.remove(run.clone());
+		let done: Vec<_> = (self.asks.overlapping(&run))
+			.filter(|ask| !self.asked.overlaps(ask))
+			.cloned()
+			.collect();
+		for ask in done {
+			self.asks.remove(ask);
+		}
 	}
 
 	/// Give up every run still unasked or lapsed: a record owing a debt pays it by folding what the
@@ -2716,6 +2752,14 @@ impl Misses {
 		within("a verdict is given up", &verdicts, &self.given_up);
 
 		within("a join holds what is asked", &self.asked, &held);
+		within("an ask spans what is asked", &self.asked, &self.asks);
+		for ask in self.asks.iter() {
+			assert!(
+				self.asked.overlaps(ask),
+				"nothing of the ask {ask:?} is left: {:?}",
+				self.asked
+			);
+		}
 		let mut due = filled;
 		due.extend(self.asked.iter().cloned());
 		within("a join holds only what is asked or filled", &held, &due);
@@ -2943,10 +2987,12 @@ impl Misses {
 
 	/// Adopt the track's verdicts that settle `hole` so reclaiming them cannot reopen
 	/// what this reader already gave up. The drop poll reports them from the track,
-	/// so a reporting reader cannot count adoption alone as a report when folding.
+	/// so a reporting reader cannot count adoption alone as a report when folding. A final one
+	/// on what a fill owes this reader is that fill's answer, so it is the reader's own: it stands
+	/// once the track forgets it, rather than being asked for again.
 	/// The verdict withdraws any fill still asked, whose late answer would otherwise be
 	/// handed out after the drop.
-	fn adopt_drops(&mut self, state: &TrackState, hole: ops::Range<u64>, drift: &Drift) {
+	fn adopt_drops(&mut self, state: &TrackState, hole: ops::Range<u64>, drift: &Drift, given_up: &mut GivenUp) {
 		let mut adopted = false;
 		let mut settled = RangeSet::new();
 		for (run, gone) in state.data.drops.map.overlapping(&hole) {
@@ -2961,6 +3007,11 @@ impl Misses {
 					budget,
 					adopted: Some(gone.stale_cap()),
 				});
+				if stale.is_none() {
+					for owed in self.wanted.overlapping(&run) {
+						given_up.push((owed.start.max(run.start)..owed.end.min(run.end), gone.clone()));
+					}
+				}
 				self.hold_verdict(run.clone(), stale);
 				settled.insert(run);
 				adopted |= stale.is_some();
@@ -3632,6 +3683,7 @@ impl Beside for Misses {
 			+ self.skipped.len()
 			+ self.stale.len()
 			+ self.unasked.len()
+			+ self.asked.len()
 			+ self.lapsed.len()
 			+ self.cut.len()) as u64
 	}

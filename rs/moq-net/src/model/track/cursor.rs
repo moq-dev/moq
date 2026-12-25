@@ -625,6 +625,10 @@ impl PresentationEdge {
 pub(in super::super) struct FoldTerms<'a> {
 	pub budget: Budget,
 	pub ranges: Option<&'a Cover>,
+	/// The groups of those the reader can miss, whose folding it is told of.
+	pub missable: Option<&'a Cover>,
+	/// The lowest group a range names, `None` when each reaches back or follows the live edge.
+	pub named: Option<u64>,
 }
 
 /// The read cursor behind a [`Subscriber`].
@@ -1081,8 +1085,16 @@ impl DropCursor {
 	}
 
 	/// Record a run this cursor's fills gave up on as a miss, as `hole` says; a reason
-	/// already pending, such as the track's own drop, is kept.
+	/// already pending, such as the track's own drop, is kept, as this reader's own where it is
+	/// the same.
 	pub(super) fn give_up(record: &mut Record, run: ops::Range<u64>, hole: Hole) {
+		let same: Vec<_> = (record.pending.overlapping(&run))
+			.filter(|(_, pending)| pending.received && pending.hole == hole)
+			.map(|(held, _)| held.start.max(run.start)..held.end.min(run.end))
+			.collect();
+		for run in same {
+			record.pending.insert(run, Pending::own(hole.clone()));
+		}
 		let gaps: Vec<_> = record.pending.gaps(&run).collect();
 		for gap in gaps {
 			record.pending.insert(gap, Pending::own(hole.clone()));
@@ -1191,9 +1203,20 @@ impl DropScan {
 					Some((budget, coverage)) => settled_from(budget, coverage, &run, hole),
 					None => hole.stale_budget().is_none().then_some(run.start),
 				};
-				if let Some(start) = settled {
+				let Some(start) = settled else {
+					continue;
+				};
+				// The same verdict from this reader's own fill stands, however soon the track
+				// forgets its copy: borrowed instead, it would be asked for again.
+				let own: RangeSet<u64> = record
+					.pending
+					.overlapping(&(start..run.end))
+					.filter(|(_, pending)| !pending.received && pending.hole == *hole)
+					.map(|(run, _)| run.clone())
+					.collect();
+				for run in own.gaps(&(start..run.end)) {
 					record.pending.insert(
-						start..run.end,
+						run,
 						Pending {
 							hole: hole.clone(),
 							received: true,
@@ -1474,6 +1497,9 @@ impl Cursor {
 		self.sync();
 		if self.drops.is_none() {
 			self.drops = Some(Forwarding::default());
+			if !self.key_order {
+				self.record.delivered.keep_passed();
+			}
 			if let Some(misses) = &self.misses {
 				for run in misses.given_up().iter() {
 					for skipped in misses.skipped().overlapping(run) {
@@ -2956,6 +2982,8 @@ impl Cursor {
 		let terms = FoldTerms {
 			budget: self.filter.window.budget(),
 			ranges: self.filter.window.groups(),
+			missable: self.filter.window.missable_groups(),
+			named: self.filter.window.named(),
 		};
 		match logical {
 			Some((logical_delivered, logical_terms)) => {
@@ -2965,6 +2993,7 @@ impl Cursor {
 			None => self.forget_past_budget([(&mut delivered, terms)], None),
 		}
 		self.record.delivered = delivered;
+		self.record.give_up_passed();
 		self.retire_written_off();
 		// Only prune `misses.given_up` once drops are being polled (so any give-up was already
 		// queued into `record.pending` and will not be lost if `poll_drop` is called later).
@@ -3063,13 +3092,13 @@ impl Cursor {
 		// gaps independently: comparing their entire histories would walk every fresh gap too.
 		let mut snapshot = None;
 		for (delivered, terms) in histories {
-			let budgets = terms.budget.clamped(bound);
+			let budgets = terms.budget.clone().clamped(bound);
 			if matches!(budgets, Budget::Uniform(Duration::MAX)) {
 				continue;
 			}
 			let (edge, now) =
 				snapshot.get_or_insert_with(|| (state.drift_edge(&self.servable), state.cache.pool().now_wall()));
-			Self::forget_past_budget_locked(&state, edge, *now, &budgets, kept, delivered, terms.ranges);
+			Self::forget_past_budget_locked(&state, edge, *now, &budgets, kept, delivered, &terms);
 		}
 	}
 
@@ -3080,7 +3109,7 @@ impl Cursor {
 		budgets: &Budget,
 		kept: Option<u64>,
 		delivered: &mut Delivered,
-		judged: Option<&Cover>,
+		terms: &FoldTerms<'_>,
 	) {
 		while let Some(oldest) = delivered.above_gap() {
 			// The gap below takes this verdict only judged under a budget at least as wide as its own.
@@ -3118,7 +3147,10 @@ impl Cursor {
 			if !state.drifted_through(delivered.floor()..until, delivered, edge, budget) {
 				break;
 			}
-			delivered.fold_below(until, judged);
+			// Named by what the reader asked, as a write-off is, whatever the publisher's bound.
+			let asked = state.stale_name(terms.budget.max_in(delivered.floor()..until));
+			delivered.keep_folded(until, terms.missable, terms.named, asked);
+			delivered.fold_below(until, terms.ranges);
 			if until < last {
 				break;
 			}

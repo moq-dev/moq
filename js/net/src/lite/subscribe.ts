@@ -2012,9 +2012,9 @@ export function startBuffered(r: Reader, version: Version): boolean {
 	return buffered(r, version, [0x4]);
 }
 
-/** Like {@link startBuffered}, but for a SUBSCRIBE_DROP or SUBSCRIBE_OLD. */
-export function dropBuffered(r: Reader, version: Version): boolean {
-	return buffered(r, version, [0x2, 0x5]);
+/** Like {@link startBuffered}, but for a SUBSCRIBE_DROP, SUBSCRIBE_OLD, or SUBSCRIBE_SKIP. */
+export function verdictBuffered(r: Reader, version: Version): boolean {
+	return buffered(r, version, [0x2, 0x3, 0x5]);
 }
 
 function buffered(r: Reader, version: Version, types: readonly number[]): boolean {

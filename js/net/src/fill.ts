@@ -423,16 +423,27 @@ export class FillState {
 	 * `[start, end)` was given up, by a fill or otherwise: nobody waits for it from a fill. A head
 	 * of a group the cache holds is left to its own fill, as the Rust `drop_groups` touches no
 	 * fill: a drop of that group, such as an earlier SUBSCRIBE_DROP arriving late, says nothing of
-	 * whether its source can still bring frame 0.
+	 * whether its source can still bring frame 0. Each reader waiting on one keeps `error` as its own
+	 * answer, since the track's record of it is bounded: a reader would wait on a key it forgot.
 	 */
-	dropped(start: bigint, end: bigint): void {
+	dropped(start: bigint, end: bigint, error: Error): void {
 		const owing = new Set<Pending>();
 		for (const live of this.#overlapping(start, end)) {
 			// A held group is no miss, so the only fill owing it is its head's, one group wide.
 			if (live.end - live.start === 1n && this.#track.holds(live.start) === "headless") continue;
 			owing.add(live.pending);
 		}
-		for (const pending of owing) this.#resolve(pending, start, end);
+		for (const pending of owing) this.#refuse(pending, start, end, error);
+	}
+
+	// Answer `[start, end)` of `pending` with `error`, to each reader still waiting on it.
+	#refuse(pending: Pending, start: bigint, end: bigint, error: Error): void {
+		for (const gap of pending.unresolved(start, end)) {
+			for (const asker of pending.askers) {
+				for (const run of asker.wants(gap.start, gap.end)) asker.refuse(run.start, run.end, error);
+			}
+		}
+		this.#resolve(pending, start, end);
 	}
 
 	/**
@@ -656,12 +667,7 @@ export class FillState {
 					state.#resolve(pending, start, end);
 					return;
 				}
-				for (const gap of pending.unresolved(start, end)) {
-					for (const asker of pending.askers) {
-						for (const run of asker.wants(gap.start, gap.end)) asker.refuse(run.start, run.end, error);
-					}
-				}
-				state.#resolve(pending, start, end);
+				state.#refuse(pending, start, end, error);
 			},
 			settle: (state, pending) => {
 				// The last handler may have left while this fill was out, leaving no one to create what

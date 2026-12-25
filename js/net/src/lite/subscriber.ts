@@ -113,7 +113,6 @@ import { StreamId } from "./stream.ts";
 import {
 	decodeSubscribeResponse,
 	decodeSubscribeResponseMaybe,
-	dropBuffered,
 	EMPTY_RANGE,
 	inclusiveGroupEnd,
 	LiveRanges,
@@ -126,6 +125,7 @@ import {
 	SubscribeUpdate,
 	startBuffered,
 	toWireRanges,
+	verdictBuffered,
 	type WireAnchor,
 	type WireRange,
 	withPolicy,
@@ -434,6 +434,9 @@ const FILL_WORK = 1024;
 
 /** A SUBSCRIBE_DROP or SUBSCRIBE_OLD. */
 type Dropped = Extract<SubscribeResponse, { drop: unknown } | { old: unknown }>;
+
+/** What a publisher says it will not deliver: a {@link Dropped}, or a SUBSCRIBE_SKIP. */
+type Verdict = Dropped | Extract<SubscribeResponse, { skip: unknown }>;
 
 /** The groups a fill's range asks for: absolute at both ends, as `RangeFills` asks them. */
 function fillRun(range: WireRange): Run | undefined {
@@ -3019,6 +3022,33 @@ export class Subscriber {
 		let finished = false;
 		// Before lite-07 START itself refuses this prefix. On lite-07 wait for explicit verdicts.
 		let prefixEnd = groups.start;
+		// A burst is applied together, as {@link runResponses} does.
+		let verdicts: Verdict[] = [];
+		const apply = (verdict: Verdict) => {
+			if ("skip" in verdict) {
+				// Never produced: final, as the subscription feeding the copy records it.
+				const { start, end } = verdict.skip;
+				entry.tail.account(start, end);
+				hooks.skipTrackGroups(entry.track, start, end);
+				return;
+			}
+			const { start, end } = "drop" in verdict ? verdict.drop : verdict.old;
+			// Before lite-07 a drop only ever named staleness.
+			const expired = "old" in verdict || !hasSkip(this.version);
+			const cause = expired ? new StreamError(StreamCode.Old) : new NotFound(`group ${start}`);
+			this.#dropped(entry, start, end, cause);
+			if ("old" in verdict) {
+				const from = max(start, groups.start);
+				const to = min(end, groups.end);
+				if (from < to)
+					hooks.dropTrackGroups(entry.track, from, to, staleHole(verdict.old.maxAge, entry.staleCap));
+			}
+			giveUp(
+				hasSkip(this.version) ? start : max(start, prefixEnd),
+				end,
+				joined && "old" in verdict ? stale(cause) : passing(cause),
+			);
+		};
 		for (;;) {
 			const resp = await decodeSubscribeResponseMaybe(stream.reader, this.version);
 			if (!resp) {
@@ -3049,28 +3079,11 @@ export class Subscriber {
 				prefixEnd = max(groups.start, min(resp.start.start ?? groups.end, groups.end));
 				if (!hasSkip(this.version))
 					giveUp(groups.start, prefixEnd, passing(new NotFound(`group ${groups.start}`)));
-			} else if ("skip" in resp) {
-				// Never produced: final, as the subscription feeding the copy records it.
-				const { start, end } = resp.skip;
-				entry.tail.account(start, end);
-				hooks.skipTrackGroups(entry.track, start, end);
-			} else if ("drop" in resp || "old" in resp) {
-				const { start, end } = "drop" in resp ? resp.drop : resp.old;
-				// Before lite-07 a drop only ever named staleness.
-				const expired = "old" in resp || !hasSkip(this.version);
-				const cause = expired ? new StreamError(StreamCode.Old) : new NotFound(`group ${start}`);
-				this.#dropped(entry, start, end, cause);
-				if ("old" in resp) {
-					const from = max(start, groups.start);
-					const to = min(end, groups.end);
-					if (from < to)
-						hooks.dropTrackGroups(entry.track, from, to, staleHole(resp.old.maxAge, entry.staleCap));
-				}
-				giveUp(
-					hasSkip(this.version) ? start : max(start, prefixEnd),
-					end,
-					joined && "old" in resp ? stale(cause) : passing(cause),
-				);
+			} else if ("skip" in resp || "drop" in resp || "old" in resp) {
+				verdicts.push(resp);
+				if (verdictBuffered(stream.reader, this.version)) continue;
+				for (const verdict of verdicts) apply(verdict);
+				verdicts = [];
 			} else if ("end" in resp) {
 				if (finished) throw new ProtocolViolation("duplicate SUBSCRIBE_END");
 				finished = true;
@@ -3101,8 +3114,8 @@ export class Subscriber {
 	// locally; resets and malformed responses reject.
 	private async runResponses(stream: Stream, entry: SubscribeEntry): Promise<void> {
 		let observed: Sorted<bigint, bigint> | undefined;
-		// A lite-07 burst's drops, applied together: each one wakes every reader waiting in its range.
-		let drops: Dropped[] = [];
+		// A lite-07 burst's verdicts, applied together: each one wakes every reader waiting in its range.
+		let verdicts: Verdict[] = [];
 		for (;;) {
 			const resp = await decodeSubscribeResponseMaybe(stream.reader, this.version);
 			// The publisher answered, so its demand stands on the subscription from here.
@@ -3123,11 +3136,15 @@ export class Subscriber {
 					throw new ProtocolViolation("subscribe stream ended without SUBSCRIBE_END");
 				return;
 			}
-			if (hasSkip(this.version) && ("drop" in resp || "old" in resp)) {
-				drops.push(resp);
-				if (dropBuffered(stream.reader, this.version)) continue;
-				for (const dropped of drops) this.#applyDrop(entry, dropped);
-				drops = [];
+			if (hasSkip(this.version) && ("drop" in resp || "old" in resp || "skip" in resp)) {
+				verdicts.push(resp);
+				if (verdictBuffered(stream.reader, this.version)) continue;
+				for (const verdict of verdicts) {
+					if (!("skip" in verdict)) this.#applyDrop(entry, verdict);
+					// Once its tail is accounted for, this feed no longer owns the copy's placement.
+					else if (!entry.feedEnded?.peek()) this.#skipped(entry, verdict.skip.start, verdict.skip.end);
+				}
+				verdicts = [];
 				continue;
 			}
 			// Once its tail is accounted for, this feed no longer owns the copy's placement.
@@ -3201,8 +3218,6 @@ export class Subscriber {
 				// Lite-07 keeps the stream open past SUBSCRIBE_END: FIN once the tail settles,
 				// and the publisher's FIN in reply ends this loop.
 				if (keepsSubscribeOpen(this.version)) void this.#finishTail(stream, entry).catch(() => {});
-			} else if ("skip" in resp) {
-				this.#skipped(entry, resp.skip.start, resp.skip.end);
 			} else if ("drop" in resp) {
 				const { start, end } = resp.drop;
 				entry.tail.account(start, end);

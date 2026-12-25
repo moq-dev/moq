@@ -318,6 +318,26 @@ impl RangeFills {
 		owed.iter().cloned().collect()
 	}
 
+	/// `groups` with the runs only known skips part joined into one, which one request answers:
+	/// history the publisher expired is as many runs as it had groups.
+	fn across_skips(&self, mut groups: RangeSet<u64>) -> RangeSet<u64> {
+		let (Some(first), Some(last)) = (groups.first(), groups.last()) else {
+			return groups;
+		};
+		let span = first.start..last.end;
+		let skips: RangeSet<u64> = (self.refused.overlapping(&span))
+			.filter(|(_, refusal)| **refusal == Refusal::Skipped)
+			.map(|(skip, _)| skip.start.max(span.start)..skip.end.min(span.end))
+			.collect();
+		let gaps: Vec<_> = groups.gaps(&span).collect();
+		for gap in gaps {
+			if skips.gaps(&gap).next().is_none() {
+				groups.insert(gap);
+			}
+		}
+		groups
+	}
+
 	/// Why the subscription will not deliver the run of groups from `first`, if it said so.
 	fn refusal(&self, first: u64) -> Option<(Range<u64>, Refusal)> {
 		if let Some((groups, refusal)) = self.refused.get_key_value(&first) {
@@ -373,7 +393,7 @@ impl RangeFills {
 		let mut skipped = Vec::new();
 		for fill in &self.held {
 			if let Some(run) = fill.next_run() {
-				skipped.extend(serving.skipped(run).iter().cloned());
+				skipped.extend(fill.skipped(run).iter().cloned());
 			}
 		}
 		for groups in skipped {
@@ -441,7 +461,8 @@ impl RangeFills {
 			.iter()
 			.map(|fill| fill.priority())
 			.fold(self.ask.priority, i8::max);
-		for run in std::mem::take(&mut self.recover).iter() {
+		let recover = std::mem::take(&mut self.recover);
+		for run in self.across_skips(recover).iter() {
 			// Only fills covering this run contribute to its budget. History needs all of it.
 			let max_age = self
 				.held
@@ -534,14 +555,27 @@ impl RangeFills {
 					return fill.is_holding();
 				};
 				// `next_run` extends from the group owed first, which the subscription may have
-				// refused already. Refusing the run answers it, so the loop moves on.
-				let first = match fill.order() {
-					Order::Ascending => run.start,
-					Order::Descending => run.end - 1,
-				};
-				if let Some((groups, refusal)) = this.refusal(first) {
-					let groups = run.start.max(groups.start)..run.end.min(groups.end);
+				// refused already. Refusing the run answers it, so the loop moves on past every
+				// refusal in a row: working out the next run costs all the fill owes, and expired
+				// history is refused group by group.
+				let order = fill.order();
+				let mut left = run.clone();
+				while !left.is_empty() {
+					let first = match order {
+						Order::Ascending => left.start,
+						Order::Descending => left.end - 1,
+					};
+					let Some((groups, refusal)) = this.refusal(first) else {
+						break;
+					};
+					let groups = left.start.max(groups.start)..left.end.min(groups.end);
+					match order {
+						Order::Ascending => left.start = groups.end,
+						Order::Descending => left.end = groups.start,
+					}
 					refusal.answer(fill, groups);
+				}
+				if left != run {
 					continue;
 				}
 				owed.insert(run.clone());
@@ -566,6 +600,7 @@ impl RangeFills {
 			}
 		});
 		self.held = held;
+		ask.groups = self.across_skips(ask.groups);
 
 		self.forget_answered();
 

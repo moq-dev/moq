@@ -7559,7 +7559,8 @@ impl Subscriber {
 /// group always goes alone: a run including the group its source is still writing would
 /// hold the earlier groups until it finishes, or be cut short at the Largest Object by a
 /// publisher following draft-22 section 9.11. So does a group a reader asked for alone,
-/// which a publisher that refuses wider runs still serves.
+/// which a publisher that refuses wider runs still serves, and each piece of a run that
+/// declared skips part, since ours refuses a run it lost any group of.
 ///
 /// `heading` is the subscription's own fill, when it may be bringing a joined group's
 /// head. That group waits for it instead: a FETCH racing it can cache the group first,
@@ -7647,6 +7648,15 @@ impl kio::Task for ServeFill {
 						&& let Some(key) = fill.first_alone(run.clone())
 					{
 						run = first_piece(run, key, fill.order());
+					}
+					// So does each piece a skip parts: a publisher that lost any group refuses the rest with it.
+					let skips = fill.skipped(run.clone());
+					let mut pieces = skips.gaps(&run);
+					if let Some(piece) = match fill.order() {
+						track::Order::Ascending => pieces.next(),
+						track::Order::Descending => pieces.last(),
+					} {
+						run = piece;
 					}
 					if let Some(heading) = &self.heading
 						&& let Some(head) = heading.pending(state)

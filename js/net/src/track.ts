@@ -994,6 +994,15 @@ function holeEnd(drops: DropSet, key: bigint, dropped: boolean): bigint | undefi
 	return run.reason === "skip" || (dropped && run.maxAge === undefined) ? run.end : undefined;
 }
 
+// The parts of `[start, end)` declared skipped, never to be produced. Mirrors the Rust
+// `TrackState::skipped_in`.
+function skippedIn(drops: DropSet, start: bigint, end: bigint): Run[] {
+	return drops
+		.overlapping(start, end)
+		.filter((run) => run.reason === "skip")
+		.map((run) => ({ start: max(run.start, start), end: min(run.end, end) }));
+}
+
 // The first key of `runs`, lowest first, that `end` says no hole covers: each hole it names is
 // stepped past whole. Mirrors the Rust `first_open`.
 function firstOpen(runs: readonly Run[], end: (key: bigint) => bigint | undefined): bigint | undefined {
@@ -1134,7 +1143,7 @@ type End = {
 type Wire = {
 	// How its start bounds the fills readers ask below it.
 	starts: FillStarts;
-	// Keys this feed gave up on its own subscription, eligible for a fill.
+	// Keys this feed gave up on its own subscription, or whose verdict the track forgot, eligible for a fill.
 	dropped?: Run[];
 	// The first group its live feed serves (see `hooks.startTrack`), unset until its START
 	// resolves it, null for a resolved-empty range, and the floor its SUBSCRIBE requested.
@@ -2436,7 +2445,11 @@ export class Producer {
 			return { start, end, skipped: this.#proven ? skipped : [] };
 		});
 		if (!this.#copy) this.#trimRetired(at);
-		for (const run of runs) this.#forgetVerdict(run.start, run.end);
+		for (const run of runs) {
+			this.#forgetVerdict(run.start, run.end);
+			// Below the newest group received, a fill is asked for it already.
+			this.#recoverable(max(run.start, this.#received), run.end);
+		}
 		if (runs.length === 1) this.#state.drops.set(runs[0].start, runs[0].end);
 		else this.#state.drops.clear(runs);
 		this.#forgot(forgotten);
@@ -2610,6 +2623,8 @@ export class Producer {
 			if (!group || group.closed.peek() !== undefined) return undefined;
 			return { settled: group.closed, release: hooks.holdGroup(group) };
 		};
+		hooks.skippedOn = (producer, start, end) => skippedIn(producer.#state.drops, start, end);
+		hooks.unprovenOn = (producer, start, end) => intersect(scopedDrops(producer), start, end);
 		hooks.arrivingIn = (producer, start, end) =>
 			cachedIn(producer, start, end).filter(
 				(key) => producer.#cached.get(key)?.group.closed.peek() === undefined,
@@ -3177,7 +3192,7 @@ export class Producer {
 		}
 		// A fill no longer owes what the track gave up for good. A stale verdict settles only
 		// the readers it covers, so a fill asked by any other is still owed.
-		if (hole.maxAge === undefined) this.#fills.dropped(start, end);
+		if (hole.maxAge === undefined) this.#fills.dropped(start, end, holeError(hole));
 		for (const run of runs) this.#setDrops(run.start, run.end, hole, source);
 		for (const group of arriving) hooks.abortGroup(group, legacyDrop(hole) ? new LegacyDrop() : holeError(hole));
 		// A pending tail owes nothing the publisher gave up (see `#owes`). The arrivals leave the
@@ -3211,12 +3226,7 @@ export class Producer {
 		const gaps = start < lost ? runGaps(this.#wire?.dropped ?? [], start, lost) : [];
 		this.#lastVerdict = { start, end, hole: "lost" };
 		if (!aborted && gaps.length === 0 && this.#arrivals.covers(start, end)) return;
-		if (this.#wire && start < lost) {
-			this.#wire.dropped ??= [];
-			const dropped = this.#wire.dropped;
-			insertRun(dropped, start, lost);
-			if (dropped.length > MAX_RUNS) dropped.shift();
-		}
+		this.#recoverable(start, lost);
 		this.#arrive(start, end);
 		// Each reader still missing a key there asks a fill for it now, and an ordered read waiting on
 		// the feed for one looks again, rather than on its next change.
@@ -3225,6 +3235,16 @@ export class Producer {
 			if (sink.waitingOrdered) sink.timelineChanged.update((revision) => revision + 1);
 		}
 		this.#endLargest();
+	}
+
+	// The feed accounted for `[start, end)` with no verdict left to say so, so a reader still missing
+	// one asks a fill for it, though it lies past the newest group received.
+	#recoverable(start: bigint, end: bigint): void {
+		if (!this.#wire || start >= end) return;
+		this.#wire.dropped ??= [];
+		const dropped = this.#wire.dropped;
+		insertRun(dropped, start, end);
+		if (dropped.length > MAX_RUNS) dropped.shift();
 	}
 
 	// A whole fill answers an unscoped drop that would hide it from every reader.
@@ -7240,13 +7260,17 @@ export class Subscriber {
 			const unknown = this.#unknownRuns(budget, coverage);
 			const seen: Run[] = [];
 			const unjudged = this.#unjudged;
+			// What the feed still owes, found in one pass for every run judged below.
+			let owing: (Run & { folds?: Instant })[] | undefined;
 			for (let at = runsFrom(unjudged, low); at < unjudged.length && unjudged[at].start < end; at++) {
 				const from = max(unjudged[at].start, low);
 				const to = min(unjudged[at].end, end);
 				// Reordered streams still owed by the live feed are not cache misses, and stay unjudged
 				// until the feed gives them up.
 				const accounted: Run[] = [];
-				for (const run of owedRuns(producer, from, to)) {
+				owing ??= [...owedRuns(producer, low, end)];
+				for (let i = runsFrom(owing, from); i < owing.length && owing[i].start < to; i++) {
+					const run = { ...owing[i], start: max(owing[i].start, from), end: min(owing[i].end, to) };
 					// A wire fetch on a copy waits on no group outside every range the feed serves.
 					const parts = bounded ? intersect(bounded.fed, run.start, run.end) : [run];
 					for (const part of parts) insertRun(accounted, part.start, part.end);
@@ -7254,7 +7278,11 @@ export class Subscriber {
 						this.#wakeAt(run.folds.since(Instant.ZERO).asNanos());
 				}
 				for (const run of intersect(bounded?.awaited ?? [], from, to)) insertRun(accounted, run.start, run.end);
-				for (const run of runGaps(accounted, from, to)) seen.push(run);
+				const due = runGaps(accounted, from, to);
+				// The feed still owes every key of it, as it does each expired group it has yet to name in
+				// a long history: nothing to judge, so a probe costs little for each.
+				if (due.length === 0) continue;
+				seen.push(...due);
 				const spans: Run[] = from < min(to, edge) ? [{ start: from, end: min(to, edge) }] : [];
 				// A received stale run that does not settle this reader is unknown to it, so it is
 				// still asked for, as the Rust `Misses::unclaimed` judges it: the upstream accounted
@@ -7849,8 +7877,13 @@ export class Subscriber {
 			);
 			const drops = overlapping.filter((run) => settles(run, budget, coverage));
 			const unknown = overlapping.filter((run) => !settles(run, budget, coverage));
+			// So does one it judged before the track forgot it, which #askFills asks for no more.
+			const adopted = intersectDrops(this.#adopted, gap.start, gap.end).filter((run) =>
+				settles(run, budget, coverage),
+			);
 			// A miss this reader gave up on is never wanted again.
 			const opens = runGaps(drops, gap.start, gap.end)
+				.flatMap((run) => runGaps(adopted, run.start, run.end))
 				.flatMap((run) => runGaps(this.#givenUp, run.start, run.end))
 				.flatMap((run) => (producer ? outsideSpans(producer, run.start, run.end) : [run]));
 			for (const open of opens) {
@@ -8166,11 +8199,7 @@ export class Subscriber {
 			return subscriber.#resume.accounts(own.union(delivered), left, ordered);
 		};
 		hooks.skippedIn = (subscriber, start, end) =>
-			subscriber.#resume?.skippedIn(start, end) ??
-			subscriber.#state.drops
-				.overlapping(start, end)
-				.filter((run) => run.reason === "skip")
-				.map((run) => ({ start: max(run.start, start), end: min(run.end, end) }));
+			subscriber.#resume?.skippedIn(start, end) ?? skippedIn(subscriber.#state.drops, start, end);
 		hooks.fedIn = (subscriber, start, end) => {
 			const serving = subscriber.#resume?.serving();
 			return serving ? hooks.fedIn(serving, start, end) : subscriber.#state.drops.fedIn(start, end);

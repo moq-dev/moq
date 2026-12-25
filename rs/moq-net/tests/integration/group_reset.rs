@@ -164,10 +164,11 @@ async fn a_group_its_publisher_serves_again_still_arrives() {
 	}
 }
 
-/// Several groups reset every time cost a recovery each, though a fill holds one group at a time
-/// and the reader, busy with another group, fronts one fill at most.
+/// Several groups reset every time cost at most a recovery each, and one between them when no
+/// group served lies between, though a fill holds one group at a time and the reader, busy with
+/// another group, fronts one fill at most.
 #[kio::test]
-async fn several_groups_reset_every_time_cost_a_recovery_each() {
+async fn several_groups_reset_every_time_cost_at_most_a_recovery_each() {
 	const RUN: u64 = 8;
 	for apart in [false, true] {
 		for busy in [false, true] {
@@ -220,7 +221,9 @@ async fn several_groups_reset_every_time_cost_a_recovery_each() {
 				"{case}: what the publisher serves arrives"
 			);
 			assert_eq!(resets() - before, cut.len(), "{case}: resets");
-			assert_eq!(subscribes(&pair) - asked, cut.len(), "{case}: recoveries");
+			// Nothing served lies between adjacent ones, so one SUBSCRIBE recovers them all.
+			let recoveries = if apart { cut.len() } else { 1 };
+			assert_eq!(subscribes(&pair) - asked, recoveries, "{case}: recoveries");
 		}
 	}
 }

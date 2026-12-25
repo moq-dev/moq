@@ -815,6 +815,7 @@ impl Subscriber {
 				handed = true;
 				let group = resume.take_unordered(*candidate, &mut logical.record.delivered)?;
 				logical.record.skipped.forget(group.start..group.start + 1);
+				logical.record.give_up_passed();
 				Ok(group)
 			}
 			(Inner::Resume(resume, _), Reserved::Resume(candidate)) => resume.take(*candidate),
@@ -970,6 +971,7 @@ impl Subscriber {
 				}
 				record.delivered.insert(key);
 				resume.forget_past_budget(&mut record.delivered);
+				record.give_up_passed();
 			}
 		}
 	}
@@ -2246,6 +2248,9 @@ impl Subscriber {
 			// going out over what another's already settled.
 			Inner::Resume(resume, logical) => {
 				logical.dropping = true;
+				if !logical.key_order {
+					logical.record.delivered.keep_passed();
+				}
 				// Rejudge once when pulled so stale reports open before polling copies.
 				resume.rejudge(&mut logical.record, logical.key_order.then_some(&mut logical.withdrawn));
 				loop {

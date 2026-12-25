@@ -46,6 +46,7 @@ mod drop_record;
 mod egress_stats;
 mod every_message;
 mod exact;
+mod expired_window;
 mod extensions;
 mod failed_group;
 mod failover_chain;

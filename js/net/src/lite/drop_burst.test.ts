@@ -2,9 +2,10 @@
 // recovery subscriptions at once, which ask for what it dropped and nothing else.
 
 import { afterEach, expect, spyOn, test } from "bun:test";
+import * as fc from "fast-check";
 import { useManualClock } from "../clock.test-util.ts";
-import type { Run } from "../internal.ts";
-import { alternating, DropBurst, settle } from "./drop_burst.test-util.ts";
+import { hooks, type Run } from "../internal.ts";
+import { alternating, DropBurst, type Recovery, settle } from "./drop_burst.test-util.ts";
 import { MAX_DROPPED } from "./fills.ts";
 
 const manual = useManualClock();
@@ -68,4 +69,98 @@ test("what waits goes nowhere once the reader leaves", async () => {
 	expect(burst.out).toBe(0);
 	expect(burst.recoveries).toHaveLength(MAX_DROPPED);
 	burst.close();
+});
+
+test("skips in one write are applied together, on the subscription and on a recovery", async () => {
+	using _clock = manual();
+	const count = 100;
+	const burst = await waiting(count);
+	await burst.drop([{ start: 0n, end: 1n }]);
+	await settle();
+	// Readers wake between two turns, each looking over every run the track records.
+	const turns = new Set<number>();
+	let turn = 0;
+	const apply = hooks.skipTrackGroups;
+	const applied = spyOn(hooks, "skipTrackGroups").mockImplementation((...args) => {
+		if (!turns.has(turn)) queueMicrotask(() => turn++);
+		turns.add(turn);
+		return apply(...args);
+	});
+	try {
+		const skipped = alternating(count);
+		for (const stream of [burst, burst.recoveries[0]]) {
+			turns.clear();
+			applied.mockClear();
+			await stream.skip(skipped);
+			await settle();
+			expect(applied).toHaveBeenCalledTimes(count);
+			expect(turns.size).toBe(1);
+		}
+	} finally {
+		applied.mockRestore();
+		burst.close();
+	}
+});
+
+test("a window of more expired groups than the track records drains in a few recoveries", async () => {
+	using _clock = manual();
+	const history = fc.record({
+		groups: fc.integer({ min: 1, max: 1500 }).map(BigInt),
+		// Where each write of the publisher's answers ends.
+		writes: fc.uniqueArray(fc.integer({ min: 1, max: 1499 }).map(BigInt), { maxLength: 3 }),
+		// How many turns each recovery takes to answer, those out at once overlapping.
+		lag: fc.integer({ min: 0, max: 3 }),
+		// How many groups past the expired ones the publisher still holds.
+		held: fc.integer({ min: 0, max: 2 }).map(BigInt),
+	});
+	await fc.assert(
+		fc.asyncProperty(history, async ({ groups, writes, lag, held }) => {
+			const burst = new DropBurst(groups + held + 1n, groups + held - 1n);
+			const answered: Promise<void>[] = [];
+			const answer = async (recovery: Recovery) => {
+				await settle(lag);
+				await recovery.expire();
+				recovery.finish();
+				await settle();
+			};
+			burst.onRecovery = (recovery) => answered.push(answer(recovery));
+			const ordered = burst.reader.ordered();
+			const read: bigint[] = [];
+			let drained = false;
+			void (async () => {
+				for (let group = await ordered.nextGroup(); group; group = await ordered.nextGroup()) {
+					read.push(group.start);
+					group.close();
+				}
+				drained = true;
+			})();
+			await settle();
+			for (let i = 0n; i < held; i++) await burst.deliver(groups + i);
+			const ends = [...writes.filter((end) => end < groups), groups].sort((a, b) => Number(a - b));
+			let start = 0n;
+			for (const end of ends) {
+				await burst.expire(start, end);
+				await settle(1);
+				start = end;
+			}
+			// Each may open more, which join these.
+			for (const recovery of answered) await recovery;
+			expect(drained).toBe(true);
+			expect(read).toEqual(Array.from({ length: Number(held) }, (_, i) => groups + BigInt(i)));
+			// A write's first verdicts fill every place, and fill them once more when an answer lands
+			// before the rest is joined. Then the rest is asked for together, in two parts where the
+			// track's record of the skips between them starts.
+			expect(burst.recoveries.length).toBeLessThanOrEqual(ends.length * (2 * MAX_DROPPED + 2));
+			// One for what the subscription had already answered goes out beside those waiting for a place.
+			expect(burst.peak).toBeLessThanOrEqual(MAX_DROPPED + 1);
+			burst.close();
+		}),
+		{
+			numRuns: 12,
+			examples: [
+				[{ groups: 2200n, writes: [], lag: 0, held: 0n }],
+				[{ groups: 2809n, writes: [], lag: 2, held: 1n }],
+			],
+		},
+	);
 });

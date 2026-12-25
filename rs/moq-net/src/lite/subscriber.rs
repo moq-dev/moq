@@ -6957,6 +6957,9 @@ struct ServeLoop {
 	/// A demand or fill change that arrived while an update was still flushing, applied once
 	/// that one is on the wire.
 	deferred: bool,
+	/// A yield cut a burst of verdicts short: the fills wait for the rest of it, which settles
+	/// them together, rather than each verdict costing an update and a recovery of its own.
+	burst: bool,
 	/// History groups the subscription is still delivering to their own readers when
 	/// nothing asks for it any more: its cancel waits until each is final or owed to no
 	/// reader, since it would cut them mid-stream.
@@ -7297,6 +7300,7 @@ impl ServeLoop {
 			linger: crate::clock::Deadline::new(&serve.subscriber.runtime),
 			held: None,
 			deferred: false,
+			burst: false,
 			draining: Vec::new(),
 			last_fed: FedState::Unset,
 		}
@@ -8129,7 +8133,7 @@ impl ServeLoop {
 						.poll(&self.sub, serve.subscriber.runtime.now(), waiter);
 					// A stream still arriving on a recovery is kept only for someone reading it.
 					let read = crate::util::poll_unwanted(&mut self.demand, waiter).is_pending();
-					if !self.range_fills.is_idle() {
+					if !self.range_fills.is_idle() && !self.burst {
 						// A fill asking for other groups changes the subscription.
 						let accounted = match &self.sub {
 							Sub::Active(active) => Some(active.tail.clone()),
@@ -8183,6 +8187,7 @@ impl ServeLoop {
 
 					// (4) The upstream subscribe stream closed, or carried a START/END/DROP.
 					// Partial message bytes persist in the reader's buffer across turns.
+					let burst = std::mem::take(&mut self.burst);
 					if let Sub::Active(active) = &mut self.sub
 						&& let Poll::Ready(res) = active.answers.poll(&mut active.stream.reader, waiter)
 					{
@@ -8257,18 +8262,16 @@ impl ServeLoop {
 									if let Err(err) = self.apply_response(serve, msg) {
 										return Poll::Ready(ServeEnd::GiveBack(err));
 									}
-									// Each pass re-polls the whole loop, so a peer streaming
-									// responses must not hold the session's other tasks.
+									// A peer streaming responses must not hold the session's other
+									// tasks, and the yield leaves the burst whole.
+									self.burst = quiet;
 									ready!(budget.poll_yield(waiter));
-									// When a drop/skip touched neither fills nor a finishing tail,
-									// drain the next response directly instead of re-running the
-									// whole select loop.
-									if quiet
-										&& self.range_fills.is_idle() && self.draining.is_empty()
-										&& matches!(self.mode, ServeMode::Select)
-										&& let Sub::Active(active) = &mut self.sub
-										&& active.finishing.is_none()
-									{
+									self.burst = false;
+									// Drain the burst before anything acts on it, which only fills or
+									// a tail do.
+									if quiet && let Sub::Active(active) = &mut self.sub {
+										let acts = !self.range_fills.is_idle()
+											|| !self.draining.is_empty() || active.finishing.is_some();
 										match active.answers.poll(&mut active.stream.reader, waiter) {
 											Poll::Ready(Ok(more)) => next = Some(more),
 											Poll::Ready(Err(looped)) => {
@@ -8276,6 +8279,7 @@ impl ServeLoop {
 											}
 											Poll::Pending => {}
 										}
+										repoll |= acts;
 									} else {
 										repoll = true;
 									}
@@ -8342,6 +8346,9 @@ impl ServeLoop {
 						if repoll {
 							continue;
 						}
+					} else if burst {
+						// The burst ended at the yield: settle the fills that waited for it.
+						continue;
 					}
 
 					// Every response that beat the accept is read.

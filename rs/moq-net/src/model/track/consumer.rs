@@ -1719,6 +1719,7 @@ pub(super) fn queue(fills: &kio::Shared<FillState>, key: u64, request: &FetchOpt
 		},
 		end,
 		frame_end: request.end,
+		skips: Default::default(),
 		asking: fill::Asking {
 			priority: options.priority,
 			// One group either way, so it never turns a wider fill it joins newest first.

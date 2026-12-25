@@ -1105,7 +1105,7 @@ impl Producer {
 
 	/// The parts of `groups` recorded skipped, never to be produced: a cost in the skipped
 	/// runs it overlaps, not its length.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
+	#[cfg(test)]
 	pub(crate) fn skipped(&self, groups: ops::Range<u64>) -> RangeSet<u64> {
 		self.state.read().skipped_in(groups)
 	}

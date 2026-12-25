@@ -198,6 +198,8 @@ export class RangeFills {
 	#recheck: Run[] = [];
 	// Those still owed, which a recovery has yet to ask for without a max age.
 	#unlimited: Run[] = [];
+	// The declared skips found between runs the held fills owe.
+	#parting: Run[] = [];
 	// Groups a recovery asks for now, or is waited on to, which the subscription leaves out meanwhile.
 	#recovering: Run[] = [];
 	// Groups recovered once already, which a second stale drop refuses.
@@ -321,15 +323,20 @@ export class RangeFills {
 		// `RangeFills::poll`.
 		const evicted: Run[] = [];
 		for (const run of this.#unrefused(subtractRuns(asked, this.#recovering))) {
-			const given = tail.droppedIn(run.start, run.end);
+			// One whose verdict the track forgot waits its turn among them, as the drops between it and the
+			// next are asked with it: a long history forgets many at once.
+			const given = mergeRuns(
+				tail.droppedIn(run.start, run.end),
+				hooks.unprovenOn(this.#copy, run.start, run.end).flatMap(({ start, end }) => tail.spent(start, end)),
+			);
 			for (const gone of given) insertRun(this.#toRecover, gone.start, gone.end);
 			evicted.push(...subtractRuns(tail.spent(run.start, run.end), given));
 		}
 		// Answered while they waited, or their readers left.
 		const wanted = mergeRuns(...wants);
-		this.#toRecover = this.#toRecover.flatMap(({ start, end }) => clip(wanted, start, end));
-		this.#unlimited = this.#unlimited.flatMap(({ start, end }) => clip(wanted, start, end));
-		for (const run of evicted) this.#recoverRun(run, false);
+		this.#toRecover = this.#acrossSkips(this.#toRecover.flatMap(({ start, end }) => clip(wanted, start, end)));
+		this.#unlimited = this.#acrossSkips(this.#unlimited.flatMap(({ start, end }) => clip(wanted, start, end)));
+		for (const run of this.#acrossSkips(evicted)) this.#recoverRun(run, false);
 		for (const run of this.#admit(this.#unlimited)) this.#open(run, null, true);
 		for (const run of this.#admit(this.#toRecover)) this.#recoverRun(run, true);
 		// Rebuilt from those still out, so one ending leaves a later one's coverage of the same
@@ -371,6 +378,7 @@ export class RangeFills {
 			}
 		}
 		this.#held = held;
+		ask.groups = this.#acrossSkips(ask.groups);
 		const owed = mergeRuns(...owes);
 
 		// A refusal answers only the fills owing it now: trimmed to the groups a held fill still
@@ -378,6 +386,8 @@ export class RangeFills {
 		// the track alone.
 		const covered: Run[] = [];
 		for (const fill of held) if (fill.start < fill.end) insertRun(covered, fill.start, fill.end);
+		const spanned = { start: covered.at(0)?.start ?? 0n, end: covered.at(-1)?.end ?? 0n };
+		this.#parting = clip(this.#parting, spanned.start, spanned.end);
 		this.#refused = this.#refused.flatMap((run) =>
 			clip(covered, run.start, run.end).map((part) => ({ ...part, refusal: run.refusal })),
 		);
@@ -482,6 +492,35 @@ export class RangeFills {
 	/** Whether {@link close} was called. */
 	get closed(): boolean {
 		return this.#closed;
+	}
+
+	// Sorted `runs` with those only declared skips part joined into one, which one request answers:
+	// history the publisher expired is as many runs as it had groups, too many to ask a few at a time.
+	// The skips stay known while a held fill spans them, and a verdict the track's bounded record
+	// already forgot parts nothing either: the answers to a long history push the first ones out.
+	// Mirrors the Rust `RangeFills::across_skips`.
+	#acrossSkips(runs: readonly Run[]): Run[] {
+		const joined: Run[] = [];
+		for (const run of runs) {
+			const last = joined.at(-1);
+			if (last && this.#skips(last.end, run.start)) last.end = run.end;
+			else joined.push({ ...run });
+		}
+		return joined;
+	}
+
+	// Whether every key of `[start, end)` was declared skipped, or accounted for by a verdict the
+	// track forgot, remembered if so.
+	#skips(start: bigint, end: bigint): boolean {
+		if (runGaps(this.#parting, start, end).length === 0) return true;
+		const given = mergeRuns(
+			hooks.skippedOn(this.#copy, start, end),
+			hooks.unprovenOn(this.#copy, start, end),
+			clip(this.#parting, start, end),
+		);
+		if (runGaps(given, start, end).length > 0) return false;
+		insertRun(this.#parting, start, end);
+		return true;
 	}
 
 	// Take from `waiting` the runs there are places for, the first a reader reaches first.

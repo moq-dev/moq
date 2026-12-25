@@ -18,6 +18,7 @@ import {
 	SubscribeDrop,
 	SubscribeEnd,
 	type SubscribeResponse,
+	SubscribeSkip,
 	SubscribeStart,
 	SubscribeUpdate,
 	type WireRange,
@@ -35,6 +36,10 @@ export interface Recovery {
 	runs: Run[];
 	/** Answer its groups dropped, without ending it. */
 	drop(): Promise<void>;
+	/** Answer `runs` skipped, in one write, without ending it. */
+	skip(runs: readonly Run[]): Promise<void>;
+	/** Answer everything it asks of an expired history (see {@link expired}), in one write. */
+	expire(): Promise<void>;
 	/** Say it is done: nothing more is delivered. */
 	finish(): void;
 	/** Whether the reader still waits on it. */
@@ -61,7 +66,7 @@ export function alternating(count: number): Run[] {
 	return Array.from({ length: count }, (_, i) => ({ start: BigInt(2 * i + 1), end: BigInt(2 * i + 2) }));
 }
 
-/** A reader of a finished lite-07 track of `groups` groups, from group 0. */
+/** A reader of a finished lite-07 track of `groups` groups, from group 0 to `end` if given. */
 export class DropBurst {
 	readonly reader: TrackSubscriber;
 	/** Every recovery subscription opened, in order. */
@@ -76,14 +81,14 @@ export class DropBurst {
 	readonly #groups: bigint;
 	readonly #feed = Promise.withResolvers<{ id: bigint; writer: Writer }>();
 
-	constructor(groups: bigint) {
+	constructor(groups: bigint, end?: bigint) {
 		this.#groups = groups;
 		const pair = createMockTransportPair(ALPN_07);
 		this.#subscriber = new Subscriber(pair.client, version, randomHop());
 		this.#front.serve(this.#subscriber.consume(Path.from("room")));
 		this.reader = this.#front.consumer
 			.track("video")
-			.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 0n }], order: "ascending" }));
+			.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 0n, end }], order: "ascending" }));
 		void this.#accept(pair.server);
 	}
 
@@ -136,6 +141,12 @@ export class DropBurst {
 			id: ask.id,
 			runs,
 			drop: () => respond(stream.writer, drops(runs)),
+			skip: (runs) => respond(stream.writer, skips(runs)),
+			expire: () =>
+				respond(
+					stream.writer,
+					runs.flatMap(({ start, end }) => expired(start, end)),
+				),
 			finish: () => {
 				recovery.open = false;
 				stream.writer.close();
@@ -152,6 +163,16 @@ export class DropBurst {
 	/** Drop `runs` on the reader's subscription, in one write, once it is live. */
 	async drop(runs: readonly Run[]): Promise<void> {
 		await respond((await this.#feed.promise).writer, drops(runs));
+	}
+
+	/** Skip `runs` on the reader's subscription, in one write, once it is live. */
+	async skip(runs: readonly Run[]): Promise<void> {
+		await respond((await this.#feed.promise).writer, skips(runs));
+	}
+
+	/** Answer `[start, end)` as an expired history on the reader's subscription, in one write. */
+	async expire(start: bigint, end: bigint): Promise<void> {
+		await respond((await this.#feed.promise).writer, expired(start, end));
 	}
 
 	/** Declare the track's end on the reader's subscription. */
@@ -181,8 +202,20 @@ export class DropBurst {
 	}
 }
 
+/** What a publisher says of `[start, end)` it no longer holds: each odd group dropped, each even one skipped. */
+function expired(start: bigint, end: bigint): SubscribeResponse[] {
+	return Array.from({ length: Number(end - start) }, (_, i) => {
+		const run = [{ start: start + BigInt(i), end: start + BigInt(i) + 1n }];
+		return (run[0].start % 2n === 0n ? skips(run) : drops(run))[0];
+	});
+}
+
 function drops(runs: readonly Run[]): SubscribeResponse[] {
 	return runs.map(({ start, end }) => ({ drop: new SubscribeDrop({ start, end }) }));
+}
+
+function skips(runs: readonly Run[]): SubscribeResponse[] {
+	return runs.map(({ start, end }) => ({ skip: new SubscribeSkip({ start, end }) }));
 }
 
 /** Write `responses` whole, so the reader takes no turn per response. */

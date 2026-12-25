@@ -148,6 +148,20 @@ impl Record {
 		Some(gap)
 	}
 
+	/// Give up what the folds of `delivered` passed that the wire was told nothing of: a group
+	/// landing there would be too old to hand out, and nothing else would tell a subscriber
+	/// waiting on it. A verdict already pending stands.
+	pub fn give_up_passed(&mut self) {
+		for (run, budget) in self.delivered.take_passed() {
+			for untold in self.untold(run).iter() {
+				let gaps: Vec<_> = self.pending.gaps(untold).collect();
+				for gap in gaps {
+					self.pending.insert(gap, Pending::own(Hole::stale(budget)));
+				}
+			}
+		}
+	}
+
 	/// The lowest pending run's first part nothing reported already, now reported, with why;
 	/// the rest of that run waits its turn.
 	pub fn next_pending(&mut self, withdrawable: bool) -> Option<(Range<u64>, Hole)> {

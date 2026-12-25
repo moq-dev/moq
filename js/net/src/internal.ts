@@ -1425,6 +1425,10 @@ interface Hooks {
 	arrivingGroup: (producer: Producer, key: bigint) => Arriving | undefined;
 	/** The cached groups of `[start, end)` still arriving, by key, costing what the cache holds. Assigned by `track.ts`. */
 	arrivingIn: (producer: Producer, start: bigint, end: bigint) => bigint[];
+	/** The parts of `[start, end)` the track records skipped, never to be produced. Mirrors the Rust `Producer::skipped`. */
+	skippedOn: (producer: Producer, start: bigint, end: bigint) => Run[];
+	/** The parts of `[start, end)` its feed accounted for with no verdict to show: a scoped drop, or a verdict since forgotten. */
+	unprovenOn: (producer: Producer, start: bigint, end: bigint) => Run[];
 	/** The producer's largest reported location and its subsequent changes. */
 	producerLargest: (producer: Producer) => Getter<Position | undefined>;
 

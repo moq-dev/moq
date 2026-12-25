@@ -24808,6 +24808,167 @@ fn an_upstream_that_never_answers_keeps_a_bounded_record() {
 	}
 }
 
+/// A relay's copy of a track whose starts are sparse, as when each is a timestamp: a group at every
+/// `STEP`th key, the starts between them declared skipped, and all but the newest expired here.
+#[cfg(feature = "async")]
+const STEP: u64 = 3;
+
+/// Read `subscriber` until it owes nothing, answering each request its fills make as an upstream
+/// holding only `upstream` would. Returns what it handed out, what it named dropped, and how many
+/// requests that took.
+#[cfg(feature = "async")]
+fn recover(
+	subscriber: &mut Subscriber,
+	dynamic: &Requests,
+	newest: u64,
+	upstream: &BTreeSet<u64>,
+) -> (Vec<u64>, RangeSet<u64>, usize) {
+	let waiter = kio::Waiter::noop();
+	let (mut served, mut dropped, mut requests) = (Vec::new(), RangeSet::new(), 0);
+	let mut fills = Vec::new();
+	loop {
+		served.extend(drain_groups(subscriber));
+		while let Poll::Ready((run, hole)) = subscriber.poll_drop(&waiter) {
+			if !matches!(hole, Hole::Skip) {
+				dropped.insert(run);
+			}
+		}
+		while let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) {
+			fills.push(fill);
+		}
+		fills.retain(|fill: &FillGroups| fill.wanted().is_some());
+		let Some((fill, run)) = fills.iter().find_map(|fill| Some((fill, fill.next_run()?))) else {
+			return (served, dropped, requests);
+		};
+		requests += 1;
+		assert!(requests as u64 <= 4 * newest, "the reader never settles");
+		for key in run {
+			match key % STEP {
+				0 if upstream.contains(&key) => {
+					if let Some(mut group) = fill.accept(key, None).unwrap() {
+						group
+							.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
+							.unwrap();
+						group.finish().unwrap();
+					}
+				}
+				0 => fill.drop_groups(key..key + 1),
+				_ => fill.skip_groups(key..key + 1),
+			}
+			served.extend(drain_groups(subscriber));
+		}
+	}
+}
+
+/// A viewer reading history across groups that expired here asks upstream for all of them at once,
+/// however many there are: the declared skips between them need no answer. Asked one by one, each
+/// a round trip, a viewer of a long broadcast never reaches the media still held.
+#[test]
+#[cfg(feature = "async")]
+fn expired_groups_between_skips_are_asked_together() {
+	// The last more than the track remembers skips and drops for.
+	for groups in [4, MAX_FINAL_RUNS as u64 / 2 + 100] {
+		for order in [Order::Ascending, Order::Descending] {
+			let (producer, _pool) = pooled_producer(1 << 30);
+			producer.received();
+			let dynamic = producer.requests();
+			let newest = groups * STEP;
+			for key in (0..=newest).step_by(STEP as usize) {
+				write_group(&producer, key);
+				producer.skip_groups(key + 1..key + STEP);
+			}
+			for key in (0..newest).step_by(STEP as usize) {
+				evict(&producer, key);
+			}
+			let mut subscriber = producer.subscribe(replay().with_range(0..=newest).ordered(order));
+			let (served, dropped, requests) = recover(&mut subscriber, &dynamic, newest, &BTreeSet::new());
+			assert_eq!(served, [newest], "{groups} groups, {order:?}");
+			for key in (0..newest).step_by(STEP as usize) {
+				assert!(dropped.contains(&key), "{key} is named");
+				assert!(!dropped.contains(&(key + 1)), "a skip is no drop");
+			}
+			assert_eq!(requests, 1, "{groups} groups, {order:?}");
+		}
+	}
+}
+
+/// A fill stays one run however many of its groups are answered: the skips it was asked across
+/// outlive the track's record of them, which the answers overflow.
+#[test]
+#[cfg(feature = "async")]
+fn a_fill_across_skips_stays_one_run_as_it_is_answered() {
+	let (producer, _pool) = pooled_producer(1 << 30);
+	producer.received();
+	let dynamic = producer.requests();
+	let groups = MAX_FINAL_RUNS as u64 / 2 + 100;
+	let newest = groups * STEP;
+	for key in (0..=newest).step_by(STEP as usize) {
+		write_group(&producer, key);
+		producer.skip_groups(key + 1..key + STEP);
+	}
+	for key in (0..newest).step_by(STEP as usize) {
+		evict(&producer, key);
+	}
+	let mut subscriber = producer.subscribe(replay().with_range(0..=newest));
+	let waiter = kio::Waiter::noop();
+	assert_eq!(drain_groups(&mut subscriber), [newest]);
+	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
+		panic!("the expired groups are a miss");
+	};
+	// Newest first, so the record forgets the skips between those still owed.
+	let left = 10 * STEP;
+	for key in (10..groups).rev().map(|group| group * STEP) {
+		fill.drop_groups(key..key + 1);
+	}
+	assert!(
+		producer.skipped(1..STEP).is_empty(),
+		"the record forgot the oldest skips"
+	);
+	assert_eq!(fill.next_run(), Some(0..left - STEP + 1));
+}
+
+#[cfg(feature = "async")]
+proptest::proptest! {
+	/// Whatever a relay holds, lost, or can still get upstream, a viewer of its history gets every
+	/// group either has and hears of each one neither does, in no more requests than there are
+	/// held groups to part them.
+	#[test]
+	fn history_across_skips_is_served_or_named(
+		groups in proptest::collection::vec((proptest::bool::ANY, proptest::bool::ANY), 1..24),
+		descending in proptest::bool::ANY,
+	) {
+		let (producer, _pool) = pooled_producer(1 << 30);
+		producer.received();
+		let dynamic = producer.requests();
+		let newest = groups.len() as u64 * STEP;
+		for key in (0..=newest).step_by(STEP as usize) {
+			write_group(&producer, key);
+			producer.skip_groups(key + 1..key + STEP);
+		}
+		let (mut upstream, mut kept, mut gone) = (BTreeSet::new(), BTreeSet::from([newest]), BTreeSet::new());
+		for (key, &(held, recoverable)) in (0..).step_by(STEP as usize).zip(&groups) {
+			if held {
+				kept.insert(key);
+				continue;
+			}
+			evict(&producer, key);
+			match recoverable {
+				true => upstream.insert(key),
+				false => gone.insert(key),
+			};
+		}
+		let order = if descending { Order::Descending } else { Order::Ascending };
+		let mut subscriber = producer.subscribe(replay().with_range(0..=newest).ordered(order));
+		let (mut served, dropped, requests) = recover(&mut subscriber, &dynamic, newest, &upstream);
+		served.sort_unstable();
+		proptest::prop_assert_eq!(served, kept.union(&upstream).copied().collect::<Vec<_>>());
+		for key in 0..=newest {
+			proptest::prop_assert_eq!(dropped.contains(&key), gone.contains(&key), "{}", key);
+		}
+		proptest::prop_assert!(requests <= kept.len(), "{} requests across {} held groups", requests, kept.len());
+	}
+}
+
 /// One ask for a long run below where the feed starts, which upstream never answers, split
 /// by groups arriving late at every other key inside it: the fragments past the reader's
 /// allowance go back to waiting unasked, so the record stays bounded as the arrivals split it.

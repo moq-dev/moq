@@ -1,6 +1,6 @@
 //! The group keys a reader handed out, so it never hands one out twice.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 use rangemap::RangeSet;
 
@@ -25,6 +25,10 @@ pub(super) struct Delivered {
 	/// them: a range added later owes each it holds (see [`Self::reopen`]). Always within `runs`,
 	/// and never more runs than [`Self::fold_below`] leaves.
 	unjudged: RangeSet<u64>,
+	/// What each fold passed of the keys the reader's ranges hold, and the budget that gave them
+	/// up, until its record takes them (see [`Record::give_up_passed`](super::record::Record)).
+	/// `None` for a reader that tells no wire, which nothing waits on.
+	passed: Option<Vec<(std::ops::Range<u64>, Duration)>>,
 }
 
 impl Delivered {
@@ -278,6 +282,32 @@ impl Delivered {
 				self.unjudged.remove(gap);
 			}
 		}
+	}
+
+	/// Before a fold below `floor`, keep the gaps it closes that `missable` holds and the `budget`
+	/// giving them up, for [`Self::take_passed`]. Only from the group a range `named` on, or where
+	/// none does, from the lowest handed out: the wire says where such a range starts.
+	pub fn keep_folded(&mut self, floor: u64, missable: Option<&Cover>, named: Option<u64>, budget: Duration) {
+		let (Some(missable), Some(lowest)) = (missable, self.runs.keys().next()) else {
+			return;
+		};
+		let from = named.unwrap_or(*lowest).max(self.floor());
+		let Some(mut passed) = self.passed.take() else { return };
+		for gap in self.gaps(from..floor) {
+			let held = missable.within(gap.start, gap.end - 1);
+			passed.extend(held.map(|run| (*run.start()..*run.end() + 1, budget)));
+		}
+		self.passed = Some(passed);
+	}
+
+	/// Keep what each fold passes from now on, for [`Self::take_passed`].
+	pub fn keep_passed(&mut self) {
+		self.passed.get_or_insert_default();
+	}
+
+	/// What folds passed since the last call, and the budget that gave each run up.
+	pub fn take_passed(&mut self) -> Vec<(std::ops::Range<u64>, Duration)> {
+		self.passed.as_mut().map(std::mem::take).unwrap_or_default()
 	}
 
 	/// Bounding span covering keys closed by budget retirement or skip compaction without
