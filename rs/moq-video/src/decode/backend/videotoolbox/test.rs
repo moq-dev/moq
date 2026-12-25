@@ -336,3 +336,25 @@ fn each_field_of_a_clean_stream_is_a_picture() {
 	pictures += backend.flush_all().unwrap().len();
 	assert_eq!((pictures, backend.lost()), (units.len(), 0));
 }
+
+/// A kept parameter set is a copy, so it never holds the access unit it came in. Nothing here
+/// opens a session, so no decoder has to accept the sets.
+#[test]
+fn kept_parameter_sets_release_their_access_unit() {
+	let units: [(Codec, &[&[u8]]); 2] = [
+		(Codec::H264, &[&[0x67, 0x64], &[0x68, 0xeb], &[0x65, 0x88]]),
+		(
+			Codec::H265,
+			&[&[0x40, 0x01], &[0x42, 0x01], &[0x44, 0x01], &[0x26, 0x01, 0x80]],
+		),
+	];
+	for (codec, nals) in units {
+		let nals: Vec<_> = nals.iter().map(|nal| Bytes::copy_from_slice(nal)).collect();
+		let unit = moq_mux::codec::annexb::build_prefix(&nals);
+		let mut backend = VideoToolbox::new(&codec.into()).unwrap();
+		let split = Split::new(codec, unit.clone()).unwrap();
+		backend.remember(split.vps, split.sps, split.pps);
+		assert_eq!(backend.param_sets().unwrap(), nals[..nals.len() - 1]);
+		assert!(unit.is_unique(), "a kept {} set holds its access unit", codec.label());
+	}
+}
