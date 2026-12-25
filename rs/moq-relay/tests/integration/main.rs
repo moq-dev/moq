@@ -33,6 +33,7 @@ mod cluster_two_sessions;
 mod cluster_unknown;
 #[cfg(feature = "test-support")]
 mod connection;
+mod docs;
 #[cfg(feature = "test-support")]
 mod drain;
 mod drain_dialed;

@@ -19,6 +19,10 @@ mod auth;
 mod complete;
 #[cfg(feature = "capture")]
 mod devices;
+// Everything the pages cite is in the spec only on Unix (`--listen-unix-bind`) with both
+// features, which the gate's test build turns on (sh/rs/select.sh).
+#[cfg(all(test, unix, feature = "capture", feature = "transcode"))]
+mod docs_test;
 mod fetch;
 mod follow;
 mod hls;

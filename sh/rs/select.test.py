@@ -17,7 +17,7 @@ import parallel_tests
 ROOT = Path(__file__).resolve().parents[2]
 DEVICE_FEATURES = (
     "moq-video/capture moq-video/openh264 moq-audio/capture moq-audio/playback "
-    "moq-audio/filter moq-cli/play moq-cli/openh264"
+    "moq-audio/filter moq-cli/capture moq-cli/transcode moq-cli/play moq-cli/openh264"
 )
 
 
@@ -716,6 +716,11 @@ class SelectTest(unittest.TestCase):
             ("doc/concept/audio-jitter/added.json", "moq-audio"),
             ("test/interop/added.ts", "moq-net"),
             ("test/max-age/client.ts", "moq-tokio"),
+            # The pages their specs and routes are checked against.
+            ("doc/bin/cli.md", "moq-cli"),
+            ("doc/bin/relay/http.md", "moq-relay"),
+            ("rs/moq-cli/README.md", "moq-cli"),
+            ("rs/moq-relay/README.md", "moq-relay"),
             # A bench module another crate's bench includes, beside a bench-only change.
             ("rs/moq-net/benches/session/added.rs", "moq-relay"),
         ):
