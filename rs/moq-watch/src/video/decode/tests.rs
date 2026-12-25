@@ -631,6 +631,44 @@ async fn a_group_longer_than_the_longest_delay_is_held_in_part() {
 	assert_eq!(decoded.lock().unwrap().len() as u64, FRAMES, "the tail was cut");
 }
 
+/// Media whose timestamps repeat spans nothing, so no delay bounds it: reading stops at the
+/// memory cap instead, empty frames included, and every picture still plays.
+#[tokio::test(start_paused = true)]
+async fn media_crowded_into_one_instant_is_held_in_part() {
+	const FRAMES: u64 = 400;
+	for payload in [1000, 0] {
+		let delay = Duration::from_millis(200);
+		let media = media(delay);
+		let crowd = |index| Frame::new(millis(0), vec![0; payload]).with_keyframe(index == 0);
+		let track = track((0..FRAMES).map(crowd), delay).await;
+		let decoder = Buffered {
+			cost: Duration::from_millis(5),
+			..Buffered::new(0)
+		};
+		let decoded = decoder.decoded.clone();
+		let report = Arc::new(moq_mux::report::Received::default());
+		let each = payload + size_of::<Frame>();
+		let playing = Video {
+			report: Some(report.clone()),
+			max_held: 10 * each,
+			..video(&media, delay)
+		};
+		let task = tokio::spawn(playing.run(track, decoder));
+		let mut most = 0;
+		while !task.is_finished() {
+			tokio::task::yield_now().await;
+			media.output.present(&media);
+			let stats = report.stats();
+			most = most.max(stats.frames - stats.decoded);
+			tokio::time::advance(Duration::from_millis(1)).await;
+		}
+		task.await.unwrap().unwrap();
+		// The cap, the frame that crosses it, and the one being decoded.
+		assert!((10..=12).contains(&most), "held {most} frames of {payload} bytes");
+		assert_eq!(decoded.lock().unwrap().len() as u64, FRAMES, "a picture was shed");
+	}
+}
+
 /// Pictures of a 33 ms burst, given by slot in decode order, each show in order and on time through
 /// a codec holding `depth` of them.
 #[tokio::test(start_paused = true)]

@@ -230,9 +230,10 @@ pub(super) enum TrackTarget {
 pub(super) struct TrackEntry {
 	/// Where the subscription's groups go, once ready.
 	pub(super) target: TrackTarget,
-	/// Lite-07: group keys that were ever capped mid-group by a `Position` End on this
-	/// subscription, so a bare FIN without `GROUP_END` marks them back-cut.
-	pub(super) capped: std::collections::HashSet<u64>,
+	/// Lite-07: group keys capped mid-group by a `Position` End on this subscription, so a bare
+	/// FIN without `GROUP_END` marks them back-cut. Holds only those whose stream may still
+	/// arrive or end (see [`Self::mark_capped`]).
+	pub(super) capped: std::collections::BTreeSet<u64>,
 	/// The group streams that arrived before the copy, while any wait. Parked groups hold
 	/// group writers, which reach the whole track model: the cell proves `Send` once here, so
 	/// the session driver's proof stays within the default recursion limit.
@@ -269,8 +270,18 @@ impl TrackEntry {
 		}
 	}
 
+	/// Remember that `group` is capped, forgetting every group whose stream can no longer end
+	/// here: accounted for with no stream still open, since the publisher never opens a second.
+	/// The rest are in flight. Only a publisher that never accounts for its groups leaves more
+	/// than [`crate::ledger::MAX_RUNS`], which the tail holds no more of either.
 	pub(super) fn mark_capped(&mut self, group: u64) {
 		self.capped.insert(group);
+		let tail = self.tail.read();
+		self.capped
+			.retain(|&key| tail.carries(key) || !tail.covers(key..key.saturating_add(1)));
+		if self.capped.len() > crate::ledger::MAX_RUNS {
+			self.capped.pop_first();
+		}
 	}
 
 	pub(super) fn is_capped(&self, group: u64) -> bool {

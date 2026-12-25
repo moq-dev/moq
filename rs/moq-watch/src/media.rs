@@ -350,6 +350,7 @@ impl<O: Output> Media<O> {
 									output: self.output.clone(),
 									max_delay: self.config.min_delay().saturating_add(self.config.lookahead),
 									min_delay: self.config.min_delay(),
+									max_held: crate::buffer::MAX_HELD,
 									delay: held,
 								};
 								let (stop, mut stopped) = tokio::sync::oneshot::channel();

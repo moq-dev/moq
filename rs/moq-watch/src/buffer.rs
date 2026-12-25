@@ -4,6 +4,11 @@ use moq_mux::container::Frame;
 use std::collections::VecDeque;
 use std::time::Duration;
 
+/// The most encoded media playback holds, by [`Buffer::held`], before it stops reading: ten
+/// seconds, the longest delay, at 200 Mbps. Media is bounded by its span first, so only a
+/// stream denser than any real one reaches it.
+pub(super) const MAX_HELD: usize = 256 * 1024 * 1024;
+
 /// Encoded access units stay in decode order, even when their PTS reorders.
 pub(super) struct Buffer {
 	pub frames: VecDeque<Frame>,
@@ -47,6 +52,11 @@ impl Buffer {
 		self.oldest.front().copied()
 	}
 
+	/// The memory buffered: payloads, and what each frame costs besides, which bounds empty ones.
+	pub fn held(&self) -> usize {
+		self.bytes + self.frames.len() * size_of::<Frame>()
+	}
+
 	/// How much media is buffered, from the earliest picture to the newest one ever pushed.
 	pub fn span(&self) -> Duration {
 		let micros = |at: Option<moq_net::Timestamp>| at.and_then(|at| at.as_micros().ok());
@@ -71,7 +81,7 @@ impl Buffer {
 	/// Return the number of frames evicted when media exceeds the playout budget, which skips to a
 	/// later keyframe. With none buffered the group stays: the decoder catches up sooner than the
 	/// next keyframe arrives, and the last group has none coming. The caller bounds how long that
-	/// grows by its [`span`](Self::span).
+	/// grows by its [`span`](Self::span) and [`held`](Self::held).
 	pub fn push(&mut self, frame: Frame, max_delay: Duration) -> usize {
 		let edge = *self.edge.get_or_insert(frame.timestamp);
 		// Timestamp has no `Ord`; one that doesn't compare keeps the edge.

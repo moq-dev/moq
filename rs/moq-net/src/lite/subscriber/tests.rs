@@ -10970,6 +10970,7 @@ async fn control_reply_ends() {
 mod accounting;
 mod announce_model;
 mod budget;
+mod capped;
 mod judging_model;
 mod relay_model;
 mod repeats;

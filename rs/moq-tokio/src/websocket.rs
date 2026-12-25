@@ -47,8 +47,8 @@
 //! - On a multi-thread runtime, also enable this crate's `test-support` feature in
 //!   dev-dependencies. Otherwise QUIC runs on an I/O thread that reads the host's clock.
 
-use std::collections::HashSet;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use std::{net, time};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, http};
@@ -302,7 +302,33 @@ where
 /// Both arms still race on those dials. The entry is provisional: a QUIC win or probe
 /// clears it through [`forget`], since UDP gets through after all, and so does the end of
 /// the WebSocket session that won, so a redial after an outage gives QUIC its head start.
-static WEBSOCKET_WON: LazyLock<Mutex<HashSet<(String, u16)>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+static WEBSOCKET_WON: Mutex<Won> = Mutex::new(Won(VecDeque::new()));
+
+/// The most servers [`WEBSOCKET_WON`] remembers, well above how many one process dials at once.
+/// Forgetting one only costs its next dial QUIC's head start again.
+const MAX_WON: usize = 256;
+
+/// The servers of [`WEBSOCKET_WON`], the least recent win first.
+struct Won(VecDeque<(String, u16)>);
+
+impl Won {
+	/// Record a win, forgetting the least recent one past [`MAX_WON`].
+	fn insert(&mut self, key: (String, u16)) {
+		self.remove(&key);
+		if self.0.len() >= MAX_WON {
+			self.0.pop_front();
+		}
+		self.0.push_back(key);
+	}
+
+	fn remove(&mut self, key: &(String, u16)) {
+		self.0.retain(|won| won != key);
+	}
+
+	fn contains(&self, key: &(String, u16)) -> bool {
+		self.0.contains(key)
+	}
+}
 
 /// The [`WEBSOCKET_WON`] key for a dial URL: the host and port the fallback dials.
 fn won_key(url: &Url) -> Result<(String, u16)> {
@@ -1038,6 +1064,28 @@ fn dial<'a>(
 mod tests {
 	use super::*;
 	use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+	/// A process dialing any number of servers remembers only the latest wins.
+	#[test]
+	fn websocket_wins_are_bounded() {
+		let key = |index: usize| (format!("{index}.example"), 443);
+		let mut won = Won(VecDeque::new());
+		for index in 0..MAX_WON {
+			won.insert(key(index));
+		}
+		// Winning again makes a server the latest, not a second entry.
+		won.insert(key(0));
+		assert_eq!(won.0.len(), MAX_WON);
+		for index in MAX_WON..3 * MAX_WON {
+			won.insert(key(index));
+			assert_eq!(won.0.len(), MAX_WON);
+			assert!(won.contains(&key(index)));
+			// The refreshed win outlives every older one.
+			assert_eq!(won.contains(&key(0)), index < 2 * MAX_WON - 1);
+		}
+		won.remove(&key(3 * MAX_WON - 1));
+		assert!(!won.contains(&key(3 * MAX_WON - 1)));
+	}
 
 	#[test]
 	fn subprotocol_selection_requires_an_offer() {

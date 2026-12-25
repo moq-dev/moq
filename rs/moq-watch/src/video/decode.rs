@@ -99,6 +99,8 @@ pub(crate) struct Video<O> {
 	pub max_delay: Duration,
 	/// The fixed playout delay, zero under auto; a shared delay past it grows every budget by the excess.
 	pub min_delay: Duration,
+	/// The encoded memory held before reading stops: [`MAX_HELD`](crate::buffer::MAX_HELD).
+	pub max_held: usize,
 	/// The rendition's catalog `delay`, added to the measured target.
 	pub delay: tokio::sync::watch::Receiver<Option<Duration>>,
 }
@@ -294,7 +296,9 @@ impl<O: Output> Video<O> {
 				// the subscription evicts the excess. Each segment ages out only its own
 				// media, so without this the queue would grow a segment per restart. The front
 				// segment keeps a group past the budget until a later keyframe, so one that
-				// spans the longest delay a player may ask for stops the reading too.
+				// spans the longest delay a player may ask for stops the reading too. So does
+				// what every segment holds together: timestamps can repeat or crowd, so no span
+				// bounds memory. Nothing held is shed for it, since the oldest is due next.
 				while {
 					let buffers = buffers.lock().unwrap();
 					buffers
@@ -307,6 +311,7 @@ impl<O: Output> Video<O> {
 						|| buffers
 							.iter()
 							.any(|segment| segment.span() > retention(held).max(DELAY_MAX))
+						|| buffers.iter().map(|segment| segment.held()).sum::<usize>() > self.max_held
 				} {
 					tokio::select! {
 						() = advanced.notified() => {}

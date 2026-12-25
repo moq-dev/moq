@@ -415,6 +415,7 @@ pub(crate) fn video(media: &crate::media::Media<Recorder>, max_delay: Duration) 
 		output: media.output.clone(),
 		max_delay,
 		min_delay: max_delay,
+		max_held: crate::buffer::MAX_HELD,
 		delay: tokio::sync::watch::channel(None).1,
 	}
 }
