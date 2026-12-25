@@ -37,6 +37,7 @@ python3 sh/api-diff/ffi_baseline.test.py
 python3 sh/api-diff/scope.test.py
 python3 sh/api-diff/floors.test.py
 python3 sh/api-diff/reexports.test.py
+python3 sh/api-diff/siblings.test.py
 python3 sh/api-diff/rustdoc-additions.test.py
 python3 sh/rs/package-rename.test.py
 python3 infra/maven/upload.test.py

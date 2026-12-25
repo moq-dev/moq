@@ -568,6 +568,12 @@ tags = ["tooling"]
 paths = ["sh/api-diff/reexports.test.py", "sh/api-diff/reexports.py"]
 run = "python3 sh/api-diff/reexports.test.py"
 
+[tests.tooling-siblings]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/api-diff/siblings.test.py", "sh/api-diff/siblings.py"]
+run = "python3 sh/api-diff/siblings.test.py"
+
 [tests.tooling-api-diff-run]
 tier = "pr"
 tags = ["tooling"]

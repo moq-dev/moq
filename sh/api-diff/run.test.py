@@ -18,7 +18,7 @@ DEP = {
 # `hidden` has a private feature, so run.sh documents it alone.
 CRATES = {"plain": "", "hidden": "[features]\n_private = []\n"}
 # `base` exports `hook` only under a private feature, which its dependent `user` turns on. The
-# release still called it `hooks`. Both sides document each alone.
+# release still called it `hooks`, which the released `user` turned on. Both sides document each alone.
 HOOKED = {
     "base": ("[features]\n_hooks = []\n", '#[cfg(feature = "_hooks")]\npub fn hook() {}\n'),
     "user": (
@@ -34,23 +34,35 @@ MOVED = {
     "home": ("", "", ITEM),
     "facade": ('[dependencies]\nhome = { path = "../home", version = "0.1" }\n', ITEM, "pub use home::Item;\n"),
 }
-# Answers the crates.io index with each crate's one release.
+# `store` gates one item behind each private feature. The released `app`, a binary, turns on `_web`,
+# and `_chained` only through `hop`, whose `_hop` forwards it; `_fuzz` is a test hook.
+STORE = "".join(
+    f'#[cfg(feature = "{feature}")]\npub fn {feature[1:]}() {{}}\n'
+    for feature in ("_web", "_chained", "_private", "_fuzz")
+)
+SIBLINGS = {
+    "store": ("[features]\n_web = []\n_chained = []\n_private = []\n_fuzz = []\n", STORE),
+    "hop": (
+        '[dependencies]\nstore = { path = "../store", version = "0.1" }\n\n[features]\n_hop = ["store/_chained"]\n',
+        "",
+    ),
+    "app": (
+        '[dependencies]\nstore = { path = "../store", version = "0.1" }\nhop = { path = "../hop", version = "0.1" }\n',
+        None,
+    ),
+}
+# Answers the crates.io index from the releases `Rust.release` wrote.
 CURL = """#!/usr/bin/env bash
 while (($#)); do
     case "$1" in
         -o) out=$2 && shift ;;
-        https:*) name=${1##*/} ;;
+        https:*)
+            if cp "index/${1##*/}" "$out" 2>/dev/null; then status=200; else status=404; fi
+            echo "$status $out"
+            ;;
     esac
     shift
 done
-features='{}'
-case $name in
-    hidden) features='{"_private":[]}' ;;
-    base) features='{"hooks":[]}' ;;
-    user) features='{"extra":[],"_private":[]}' ;;
-esac
-printf '{"name":"%s","vers":"0.1.0","yanked":false,"features":%s}\\n' "$name" "$features" >"$out"
-printf 200
 """
 
 
@@ -65,6 +77,11 @@ def checksum(name, version):
 
 def package(name, version, rest=""):
     return f'[package]\nname = "{name}"\nversion = "{version}"\nedition = "2021"\n\n{rest}'
+
+
+def dependency(name, requirement, features, kind="normal"):
+    """A dependency as the crates.io index lists it."""
+    return {"name": name, "req": requirement, "features": features, "kind": kind}
 
 
 class Rust(unittest.TestCase):
@@ -83,6 +100,7 @@ class Rust(unittest.TestCase):
             manifest = package(name, "0.1.0", f'[dependencies]\ndep = "1"\n\n{features}')
             source = "pub struct Outer(pub dep::Inner);\n"
             self.vendor(name, "0.1.0", manifest, source)
+            self.release(name, {"_private": []} if name == "hidden" else {})
             write(self.repo / name / "Cargo.toml", manifest)
             write(self.repo / name / "src/lib.rs", source)
         write(self.repo / "Cargo.toml", f'[workspace]\nresolver = "2"\nmembers = {json.dumps(list(CRATES))}\n')
@@ -108,6 +126,11 @@ class Rust(unittest.TestCase):
         write(crate / "src/lib.rs", source)
         write(crate / ".cargo-checksum.json", json.dumps({"files": {}, "package": checksum(name, version)}))
 
+    def release(self, name, features, deps=()):
+        """Answer the index with this release of `name`."""
+        entry = {"name": name, "vers": "0.1.0", "yanked": False, "features": features, "deps": list(deps)}
+        write(self.repo / "index" / name, json.dumps(entry) + "\n")
+
     def lock(self, version):
         """Lock the workspace to this release of `dep`."""
         source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -117,8 +140,10 @@ class Rust(unittest.TestCase):
         entries += [f'name = "{name}"\nversion = "0.1.0"\ndependencies = ["dep"]\n' for name in CRATES]
         write(self.repo / "Cargo.lock", "version = 4\n\n" + "\n".join(f"[[package]]\n{e}" for e in entries))
 
-    def add_hooked(self):
+    def add_hooked(self, requirement="=0.1.0"):
         """Replace the workspace's crates with `base` and `user`, and release both."""
+        self.release("base", {"hooks": []})
+        self.release("user", {"extra": [], "_private": []}, [dependency("base", requirement, ["hooks"])])
         for name, (manifest, source) in HOOKED.items():
             manifest = package(name, "0.1.0", manifest)
             write(self.repo / name / "Cargo.toml", manifest)
@@ -132,9 +157,58 @@ class Rust(unittest.TestCase):
             '[[package]]\nname = "user"\nversion = "0.1.0"\ndependencies = ["base"]\n',
         )
 
+    def add_siblings(self, requirement="^0.1.0", kind="normal"):
+        """Replace the workspace's crates with `store`, `hop`, and `app`, and release each."""
+        for name, (manifest, source) in SIBLINGS.items():
+            manifest = package(name, "0.1.0", manifest)
+            write(self.repo / name / "Cargo.toml", manifest)
+            write(self.repo / name / ("src/main.rs" if source is None else "src/lib.rs"), source or "fn main() {}\n")
+            if source is not None:
+                released = manifest.replace('path = "../store", ', "")
+                self.vendor(name, "0.1.0", released, source)
+        self.release("store", {"_web": [], "_chained": [], "_private": [], "_fuzz": []})
+        self.release("hop", {"_hop": ["store/_chained"]}, [dependency("store", requirement, [])])
+        self.release(
+            "app",
+            {"bench": ["store/_fuzz"]},
+            [dependency("store", requirement, ["_web"], kind), dependency("hop", "^0.1.0", ["_hop"], kind)],
+        )
+        write(self.repo / "Cargo.toml", f'[workspace]\nresolver = "2"\nmembers = {json.dumps(list(SIBLINGS))}\n')
+        write(
+            self.repo / "Cargo.lock",
+            'version = 4\n\n[[package]]\nname = "app"\nversion = "0.1.0"\ndependencies = ["hop", "store"]\n\n'
+            '[[package]]\nname = "hop"\nversion = "0.1.0"\ndependencies = ["store"]\n\n'
+            '[[package]]\nname = "store"\nversion = "0.1.0"\n',
+        )
+
+    def store(self, old, new, file="src/lib.rs"):
+        """Edit the workspace's `store`."""
+        path = self.repo / "store" / file
+        text = path.read_text()
+        self.assertIn(old, text)
+        path.write_text(text.replace(old, new))
+
+    def deny(self, result):
+        """Assert `store`'s result with the features siblings turn on, and that only a break fails the run."""
+        done = subprocess.run(
+            ["sh/api-diff/run.sh", "--deny", "rust"], cwd=self.repo, env=self.env, capture_output=True, text=True
+        )
+        self.assertEqual(done.returncode, int(result == "break"), done.stdout + done.stderr)
+        self.assertIn(f"| store (sibling features) | 0.1.0 | {result} |", done.stdout)
+        return done.stdout
+
+    def run_denied(self):
+        """The report of a run that must fail on a break."""
+        done = subprocess.run(
+            ["sh/api-diff/run.sh", "--deny", "rust"], cwd=self.repo, env=self.env, capture_output=True, text=True
+        )
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        return done.stdout
+
     def add_moved(self):
         """Replace the workspace's crates with `home` and `facade`, and release both from before the move."""
         for name, (manifest, released, source) in MOVED.items():
+            self.release(name, {})
             self.vendor(name, "0.1.0", package(name, "0.1.0"), released)
             write(self.repo / name / "Cargo.toml", package(name, "0.1.0", manifest))
             write(self.repo / name / "src/lib.rs", source)
@@ -175,6 +249,52 @@ class Rust(unittest.TestCase):
                 for side in ("doc", "api-diff-baseline/doc"):
                     self.assertEqual(self.functions(f"{side}/base.json"), [])
                     self.assertEqual(self.functions(f"{side}/user.json"), ["extra"])
+
+    def test_a_sibling_holds_a_feature_made_private(self):
+        self.add_hooked("^0.1.0")
+        done = subprocess.run(
+            ["sh/api-diff/run.sh", "--deny", "rust"], cwd=self.repo, env=self.env, capture_output=True, text=True
+        )
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("| base (sibling features) | 0.1.0 | break |", done.stdout)
+        self.assertIn("feature hooks removed, which the released user enables", done.stdout)
+
+    def test_a_sibling_holds_its_private_features(self):
+        self.add_siblings()
+        self.deny("unchanged")
+        for side in ("doc", "api-diff-baseline/doc"):
+            self.assertEqual(self.functions(f"{side}/store.json"), [])
+            self.assertEqual(self.functions(f"{side}/siblings/store.json"), ["chained", "web"])
+        # Both are held to the baselines the first run cached, and the hooks no sibling turns on are not.
+        self.store("pub fn private()", "pub fn renamed_private()")
+        self.store("pub fn fuzz()", "pub fn renamed_fuzz()")
+        self.store("pub fn web() {}", 'pub fn web() {}\n#[cfg(feature = "_web")]\npub fn added() {}')
+        self.deny("unchanged")
+        for name in ("web", "chained"):
+            with self.subTest(broken=name):
+                self.store(f"pub fn {name}() {{}}", f"pub fn {name}(_: u8) {{}}")
+                self.assertIn(f"store::{name}", self.deny("break"))
+                self.store(f"pub fn {name}(_: u8) {{}}", f"pub fn {name}() {{}}")
+
+    def test_a_sibling_holds_a_deleted_feature(self):
+        self.add_siblings()
+        self.store("_web = []\n", "", "Cargo.toml")
+        self.assertIn("feature _web removed, which the released app enables", self.deny("break"))
+
+    def test_a_public_item_moved_behind_a_sibling_feature_is_a_break(self):
+        self.add_siblings()
+        release = self.repo / "vendor/store-0.1.0/src/lib.rs"
+        write(release, release.read_text().replace('#[cfg(feature = "_web")]\n', ""))
+        self.assertIn("| store | 0.1.0 | break |", self.run_denied())
+
+    def test_an_exact_pin_or_dev_dependency_holds_nothing(self):
+        for requirement, kind in (("=0.1.0", "normal"), ("^0.1.0", "dev")):
+            with self.subTest(requirement=requirement, kind=kind):
+                self.add_siblings(requirement, kind)
+                self.store("pub fn web() {}", "pub fn web(_: u8) {}")
+                report = self.run_in("sh/api-diff/run.sh", "--deny", "rust")
+                self.assertIn("| store | 0.1.0 | unchanged |", report)
+                self.assertNotIn("store (sibling features)", report)
 
     def test_a_verified_reexport_reports_no_failure(self):
         self.add_moved()

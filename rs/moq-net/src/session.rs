@@ -460,6 +460,15 @@ impl Session {
 			.unwrap_or_default()
 	}
 
+	/// Absolute paths with accepted egress subscriptions on this connection.
+	#[cfg(feature = "_relay")]
+	#[deprecated(note = "use `streams`")]
+	pub fn subscriptions(&self) -> Vec<crate::Path> {
+		// One path can have several serving incarnations.
+		let paths: std::collections::HashSet<_> = self.streams().into_iter().map(|(path, _)| path).collect();
+		paths.into_iter().collect()
+	}
+
 	/// Current session-wide grant, or `None` when only the origins enforce the admission.
 	#[cfg(feature = "_relay")]
 	pub fn scope(&self) -> Option<auth::Grant> {
