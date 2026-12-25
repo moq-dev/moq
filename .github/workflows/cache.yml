@@ -2,7 +2,8 @@ name: Cache
 
 # Publish the packages Smoke and deploys pin independently of the landing worker's local caches.
 # A push outside these paths leaves every runtime derivation unchanged, so the newest published
-# commit still serves it. sh/gh/cache.test.ts fails when the packages read a path missing here.
+# commit still serves it. sh/gh/cache.test.ts fails when the packages read a path missing here,
+# and keeps the exclusions to nix/unreleased.toml's sources and crates no runtime package links.
 # The dev shells that Cache warm publishes have their own workflow.
 permissions:
   contents: read
@@ -12,6 +13,20 @@ on:
     branches: [main]
     paths:
       - rs/**
+      - "!rs/**/*.md"
+      - "!rs/**/tests/**"
+      - "!rs/**/test.rs"
+      - "!rs/**/tests.rs"
+      - "!rs/*/benches/**"
+      - "!rs/*/examples/**"
+      - "!rs/*/fuzz/**"
+      - "!rs/*/proptest-regressions/**"
+      - "!rs/*/verify/**"
+      - "!rs/*/verify-verus/**"
+      - "!rs/libmoq/**"
+      - "!rs/moq-ffi/**"
+      - "!rs/moq-gst/**"
+      - "!rs/xtask/**"
       - Cargo.toml
       - nix/**
       - flake.nix

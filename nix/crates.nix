@@ -12,14 +12,25 @@ let
   inherit (pkgs) lib;
 
   # The files cargo compiles from (.rs and .toml, as crane's filter keeps), plus
-  # what crates embed at compile time: moq-video's PTX. A README or CHANGELOG
-  # edit rebuilds nothing.
+  # what crates embed at compile time: moq-video's PTX. A README, CHANGELOG, or
+  # test edit rebuilds nothing. A release build that needs a dropped file fails.
+  unreleased = lib.importTOML ./unreleased.toml;
   filterSources =
-    path: type:
-    type == "directory"
-    || lib.hasSuffix ".rs" path
-    || lib.hasSuffix ".toml" path
-    || lib.hasSuffix ".ptx" path;
+    src: path: type:
+    let
+      crateRoot = toString (src.origSrc or src);
+      name = baseNameOf path;
+    in
+    if type == "directory" then
+      !(lib.elem name unreleased.directories)
+      && !(dirOf path == crateRoot && lib.elem name unreleased.crate-directories)
+    else
+      !(lib.elem name unreleased.files)
+      && lib.any (suffix: lib.hasSuffix suffix path) [
+        ".rs"
+        ".toml"
+        ".ptx"
+      ];
 
   buildRustCrate = pkgs.buildRustCrate.override {
     rustc = rustToolchain;
@@ -56,7 +67,10 @@ let
     (import ./target-features.nix).${rustTarget}
       or (throw "nix/target-features.nix lists no baseline features for ${rustTarget}; add `rustc --print cfg --target ${rustTarget}`'s");
 
-  generated = import ../rs/Cargo.nix { inherit pkgs targetFeatures; };
+  generated = import ../rs/Cargo.nix {
+    inherit targetFeatures;
+    pkgs = targetPkgs;
+  };
 
   # crate2nix leaves out the manifest's metadata, which buildRustCrate exports
   # as CARGO_PKG_*: moq-gst's plugin description reads it, and GStreamer
@@ -130,6 +144,21 @@ let
     "-C embed-bitcode=no"
   ];
 
+  # As cargo does, LTO a library only when all its crate types allow it
+  # (moq-gst's cdylib is also an rlib), and compile a dependency to bitcode
+  # alone only when everything linking it uses LTO. A root without a crate
+  # type links only its binaries, so its own lib is bitcode alone too.
+  linkage =
+    root:
+    let
+      rootTypes = generated.internal.crates.${root}.type or null;
+      libLto = rootTypes != null && lib.all (t: t == "staticlib" || t == "cdylib") rootTypes;
+    in
+    {
+      inherit rootTypes libLto;
+      dependencyBitcode = rootTypes == null || libLto;
+    };
+
   # Cargo.toml's `[profile.release]`, which buildRustCrate does not read:
   # codegen-units 1, and fat LTO and stripped symbols on the final artifact.
   # Like cargo under fat LTO, a target crate only the final link reads
@@ -151,13 +180,8 @@ let
       isRoot = crate.crateName == root;
       local = lib.isPath crate.src || crate.src ? origSrc;
       resolved = cargoFeatures.${key crate} or null;
-      # As cargo does, LTO a library only when all its crate types allow it
-      # (moq-gst's cdylib is also an rlib), and compile a dependency to bitcode
-      # alone only when everything linking it uses LTO. A root without a crate
-      # type links only its binaries, so its own lib is bitcode alone too.
-      rootTypes = generated.internal.crates.${root}.type or null;
-      libLto = rootTypes != null && lib.all (t: t == "staticlib" || t == "cdylib") rootTypes;
-      bitcode = (rootTypes == null || libLto) && !isRoot && !host;
+      inherit (linkage root) rootTypes libLto dependencyBitcode;
+      bitcode = dependencyBitcode && !isRoot && !host;
       features =
         if resolved != null then
           lib.filter (f: lib.elem f resolved) (crate.features or [ ])
@@ -208,7 +232,7 @@ let
       // lib.optionalAttrs local {
         src = lib.cleanSourceWith {
           inherit (crate) src;
-          filter = filterSources;
+          filter = filterSources crate.src;
         };
       }
       # cargo -p builds no dependency's binaries. An explicit empty list also
@@ -258,41 +282,191 @@ let
             );
       }
     );
+
+  # Third-party crates that build with every feature any root in the group turns
+  # on, because a minor difference in one rebuilds every crate above it per root.
+  # List only crates whose features add API a binary must call to notice, which
+  # fat LTO then drops. A crate whose features change behavior (reqwest's TLS
+  # provider) stays per root, as do workspace crates, whose features pick what a
+  # binary ships (openh264, jemalloc).
+  unifiedCrates = lib.genAttrs [
+    "anyhow"
+    "bitflags"
+    "bytes"
+    "cc"
+    "crc32fast"
+    "crossbeam-utils"
+    "derive_more"
+    "derive_more-impl"
+    "either"
+    "equivalent"
+    "flate2"
+    "form_urlencoded"
+    "futures-util"
+    "hashbrown"
+    "indexmap"
+    "linux-raw-sys"
+    "log"
+    "memchr"
+    "mio"
+    "num-integer"
+    "portable-atomic"
+    "semver"
+    "serde"
+    "serde_core"
+    "serde_json"
+    "serde_with"
+    "simd-adler32"
+    "subtle"
+    "syn"
+    "tokio"
+    "tokio-util"
+    "toml_datetime"
+    "toml_parser"
+    "tower"
+    "tracing-core"
+    "winnow"
+    "zeroize"
+  ] (_: null);
+
+  # Build each workspace crate in `roots` as `cargo build --release -p <root>
+  # --features <features>` would, except for `unifiedCrates`. Roots share every
+  # dependency crate they resolve alike. A root's `deps` links every dependency
+  # crate's output, so one path's closure holds what a later build of the root
+  # substitutes.
+  buildAll =
+    {
+      roots,
+      rustflags ? [ ],
+    }:
+    let
+      featuresOf = root: [ "default" ] ++ (roots.${root}.features or [ ]);
+
+      # Every feature the roots turn on, by package. One root alone already has
+      # them all.
+      allFeatures = lib.optionalAttrs (lib.length (lib.attrNames roots) > 1) (
+        lib.foldl' (
+          featuresByPackageId: root:
+          generated.internal.mergePackageFeatures {
+            inherit featuresByPackageId;
+            packageId = root;
+            features = featuresOf root;
+            target = generated.internal.makeDefaultTarget pkgs.stdenv.hostPlatform;
+          }
+        ) { } (lib.attrNames roots)
+      );
+
+      unify = map (
+        d:
+        if unifiedCrates ? ${d.name} then
+          d // { features = (d.features or [ ]) ++ (allFeatures.${d.packageId} or [ ]); }
+        else
+          d
+      );
+      crateConfigs = lib.mapAttrs (
+        packageId: c:
+        c
+        // {
+          inherit packageId;
+          dependencies = unify (c.dependencies or [ ]);
+          buildDependencies = unify (c.buildDependencies or [ ]);
+        }
+      ) generated.internal.crates;
+
+      # `root`'s crate graph. A node's `key` hashes everything its derivation
+      # depends on that varies between roots, which costs far less than evaluating
+      # the derivation, so nodes with equal keys share one.
+      graph = lib.mapAttrs (
+        root:
+        {
+          rootAttrs ? { },
+          ...
+        }:
+        (generated.internal.builtRustCratesWithFeatures {
+          inherit crateConfigs;
+          packageId = root;
+          features = featuresOf root;
+          runTests = false;
+          buildRustCrateForPkgsFunc =
+            p: crate:
+            let
+              host = p.moqHost or false;
+              built = hideProcMacroDeps crate (
+                profile
+                  {
+                    inherit
+                      root
+                      rustflags
+                      rootAttrs
+                      host
+                      ;
+                  }
+                  (
+                    removeAttrs crate [ "packageId" ]
+                    // {
+                      dependencies = map drvOf crate.dependencies;
+                      buildDependencies = map drvOf crate.buildDependencies;
+                    }
+                  )
+              );
+            in
+            {
+              inherit built;
+              inherit (crate) dependencies buildDependencies;
+              key = builtins.hashString "sha256" (
+                builtins.toJSON [
+                  crate.packageId
+                  crate.features
+                  host
+                  (linkage root).dependencyBitcode
+                  (map (d: d.key) crate.dependencies)
+                  (map (d: d.key) crate.buildDependencies)
+                ]
+              );
+            };
+        }).crates.${root}
+      ) roots;
+
+      # The derivation of each dependency crate, by key. No root is its own
+      # dependency, so none of these carries `rootAttrs`.
+      shared = lib.listToAttrs (
+        map (node: lib.nameValuePair node.key node.built) (
+          builtins.genericClosure {
+            startSet = lib.concatMap (r: r.dependencies ++ r.buildDependencies) (lib.attrValues graph);
+            operator = node: node.dependencies ++ node.buildDependencies;
+          }
+        )
+      );
+      drvOf = node: shared.${node.key};
+    in
+    lib.mapAttrs (
+      root: node:
+      node.built
+      // {
+        deps = pkgs.linkFarm "${root}-deps" (
+          map (d: {
+            name = builtins.unsafeDiscardStringContext (baseNameOf d.outPath);
+            path = d;
+          }) (deps node.built)
+        );
+      }
+    ) graph;
 in
 {
-  # Build workspace crate `root` as `cargo build --release -p <root> --features
-  # <features>` would. `deps` links every dependency crate's output, so one
-  # path's closure holds what a later build of the root substitutes.
+  inherit buildAll;
+
+  # `buildAll` for one crate.
   build =
     {
       root,
-      features ? [ ],
       rustflags ? [ ],
-      rootAttrs ? { },
-    }:
-    let
-      drv =
-        (import ../rs/Cargo.nix {
-          inherit targetFeatures;
-          pkgs = targetPkgs;
-          buildRustCrateForPkgs =
-            p: crate:
-            hideProcMacroDeps crate (
-              profile {
-                inherit root rustflags rootAttrs;
-                host = p.moqHost or false;
-              } crate
-            );
-        }).workspaceMembers.${root}.build.override
-          { features = [ "default" ] ++ features; };
-    in
-    drv
-    // {
-      deps = pkgs.linkFarm "${root}-deps" (
-        map (d: {
-          name = builtins.unsafeDiscardStringContext (baseNameOf d.outPath);
-          path = d;
-        }) (deps drv)
-      );
-    };
+      ...
+    }@args:
+    (buildAll {
+      inherit rustflags;
+      roots.${root} = removeAttrs args [
+        "root"
+        "rustflags"
+      ];
+    }).${root};
 }

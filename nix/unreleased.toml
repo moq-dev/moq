@@ -1,0 +1,10 @@
+# The Rust sources no release build compiles. nix/crates.nix drops them, so
+# editing one rebuilds nothing, and sh/gh/cache.test.ts keeps cache.yml skipping
+# pushes that touch nothing else.
+
+# Skipped at any depth, such as the unit tests under a crate's src/.
+directories = ["tests"]
+files = ["test.rs", "tests.rs"]
+
+# Skipped beside a crate's Cargo.toml. The same name under src/ is a module.
+crate-directories = ["benches", "examples", "fuzz", "proptest-regressions", "verify", "verify-verus"]
