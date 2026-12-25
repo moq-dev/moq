@@ -70,6 +70,23 @@ test("optional null measurements mean unavailable rather than measured zero", ()
 	expect(wire(Echo.RenditionSchema.parse({ arrival: null }))).toEqual({});
 });
 
+test("ingest measurements are optional and checked", () => {
+	const fields = ["rtt", "lostPackets", "retransmittedPackets", "droppedPackets", "buffer"];
+	const absent = Object.fromEntries(fields.map((field) => [field, null]));
+	expect(wire(Stats.SnapshotSchema.parse({ ingest: absent }))).toEqual({ ingest: {} });
+	expect(Object.hasOwn(Stats.SnapshotSchema.parse({}), "ingest")).toBe(false);
+	expect(Stats.IngestSchema.parse({ rtt: 20, buffer: 480 })).toEqual({
+		rtt: Duration.millis(20),
+		buffer: Duration.millis(480),
+	});
+	expect(
+		JSON.parse(JSON.stringify(Stats.toJSON({ ingest: { rtt: Duration.millis(20.9), buffer: undefined } }))),
+	).toEqual({ ingest: { rtt: 20 } });
+	for (const field of fields)
+		for (const value of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1, "1"])
+			expect(() => Stats.SnapshotSchema.parse({ ingest: { [field]: value } })).toThrow();
+});
+
 test("unknown track fields are ignored and flattened snapshot extensions survive", () => {
 	expect(Stats.RenditionSchema.parse({ future: 42 })).toEqual({});
 	expect(Echo.RenditionSchema.parse({ future: 42 })).toEqual({});

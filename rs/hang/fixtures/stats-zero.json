@@ -8,6 +8,13 @@
 		"uptime": 0,
 		"age": 0
 	},
+	"ingest": {
+		"rtt": 0,
+		"lostPackets": 0,
+		"retransmittedPackets": 0,
+		"droppedPackets": 0,
+		"buffer": 0
+	},
 	"renditions": {
 		"reset": {},
 		"hd": {

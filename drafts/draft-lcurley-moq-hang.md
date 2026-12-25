@@ -491,6 +491,7 @@ Readers take the newest complete snapshot and treat broadcast replacement or dec
 ~~~
 type PublisherSnapshot = {
   transport?: Transport,
+  ingest?: Ingest,
   renditions?: { [renditionId: string]: PublisherRendition },
 }
 type ViewerSnapshot = {
@@ -510,16 +511,21 @@ type Transport = {
   rtt?: number, rate?: number, lostBytes?: number, lostPackets?: number,
   sentBytes?: number, uptime?: number, age?: number,
 }
+type Ingest = {
+  rtt?: number, lostPackets?: number, retransmittedPackets?: number,
+  droppedPackets?: number, buffer?: number,
+}
 ~~~
 
 Rules:
-- All numbers are non-negative integers `<= 2^53-1`; malformed/out-of-range known fields MUST be refused, unknown fields ignored (extra sections MAY sit beside `transport`/`renditions`).
+- All numbers are non-negative integers `<= 2^53-1`; malformed/out-of-range known fields MUST be refused, unknown fields ignored (extra sections MAY sit beside the ones defined here).
 - Durations and media timestamps are floored milliseconds; `arrival.wall` is milliseconds since `2020-01-01T00:00:00Z`; rates are bits per second.
-- Absent rendition counters mean `0` (empty rendition entries remain valid); unavailable gauges/transport values MUST be omitted (`null` read as absent), while known zeros MUST be explicit; `arrival` MUST include both `timestamp` and `wall`.
+- Absent rendition counters mean `0` (empty rendition entries remain valid); unavailable gauges and `transport`/`ingest` values MUST be omitted (`null` read as absent), while known zeros MUST be explicit; `arrival` MUST include both `timestamp` and `wall`.
 - Renditions are keyed by the soliciting catalog's unique rendition IDs (even for referenced broadcasts).
 - `frames`/`bytes` count cumulative media payload frames and bytes sent (publisher) or received (viewer); publisher `keyframes` counts sent keyframes and `skipped` frames skipped before sending; viewer `decoded`, `late`, and `errors` count decoded frames, frames too late for playout, and decode errors.
 - `stalls` counts playout stalls, `stalled` is cumulative stalled duration, and `underruns` counts audio buffer underruns; `bitrate` is the latest target encoder bitrate; `arrival` pairs the newest received media timestamp with its arrival wall time.
 - `transport` describes the reporting connection: latest round-trip time `rtt`, estimated bitrate `rate` in the direction the reported media crosses the connection (a publisher's send rate, a viewer's receive rate), cumulative loss counters `lostBytes`/`lostPackets`, cumulative `sentBytes` the connection sent across every broadcast it carries (as its stack counts them), `uptime`, the milliseconds the reporter has run on its monotonic clock, and sample `age` at reporting time; gauges MUST NOT be summed across reports.
+- `ingest` describes the contribution connection feeding the broadcast (e.g., SRT), as its receiving end measures it: latest smoothed round-trip time `rtt`, latest span `buffer` of received media awaiting release, and the cumulative packets found missing (`lostPackets`), received again to repair loss (`retransmittedPackets`), and given up on as too late (`droppedPackets`).
 - MSF conversion carries neither `stats` nor `echo`.
 
 
@@ -657,6 +663,7 @@ This document has no IANA actions.
 - Added optional audio rendition `lang` and grouped MSF audio alternatives by language.
 - An AAC frame's timestamp includes encoder priming: publishers stamp frames earlier by the priming, which an AudioSpecificConfig cannot declare.
 - Added `transport.sentBytes` and `transport.uptime`.
+- Added the optional publisher snapshot `ingest` section.
 - `transport.rate` follows the direction of the reported media: a publisher's send estimate, a viewer's receive estimate.
 - Added the `cea608` text `format` and the text `channel` field, which is part of a text track's identity.
 - A Group's transport timestamps never decrease: a `legacy` or `loc` publisher stamps a reordered frame at the newest presentation time so far in its Group while its prefix keeps its own.

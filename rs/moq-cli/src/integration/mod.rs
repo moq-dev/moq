@@ -46,7 +46,7 @@ impl Relay {
 }
 
 /// Set on a child process to run this test binary as `moq` rather than the test harness.
-const EXEC: &str = "RUN_AS_MOQ_CLI";
+pub(crate) const EXEC: &str = "RUN_AS_MOQ_CLI";
 
 /// The path [`moq`] runs, for a test that builds its own command around it.
 fn exe() -> std::path::PathBuf {

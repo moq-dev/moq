@@ -19,6 +19,10 @@ A publisher can advertise a stats track (`stats: { track }`) and solicit viewer 
 
 `.echo` feedback broadcasts are deprecated: 0.23.0 replaces them with `feedback` over `LISTEN`/`PUBLISH`. Publisher stats and health grading stay.
 
+### Contribution link
+
+`transport` measures the publisher's MoQ uplink. An SRT import (`moq import --report srt`) adds an `ingest` section for the connection feeding the broadcast: round trip (`rtt`), receive `buffer`, and cumulative `lostPackets`, `retransmittedPackets`, and `droppedPackets` (too late to play). It is absent for other sources and does not affect [health](#health).
+
 ### MPEG-TS sections
 
 MPEG-TS imports add an `mpegts` section with per-PID rows (`streams`, keyed by decimal PID) carrying `track`, `class`, `units`, `quiet` (ms since last access unit), and loss counters; an SI PID's row uses `track` `.si` once it counts unplaced, damaged, or refused sections. Stream-wide ETSI TR 101 290 counters sit beside `streams`:

@@ -46,4 +46,6 @@ Every 5 s, and once more as it ends, each connection logs an `SRT link` line, wh
 | `buffer` | Media held: on an import, received and waiting for its release; on an export, sent or queued but not yet acknowledged. |
 | `latency` | The negotiated latency. An import's `buffer` well under it leaves little time for repairs, and an export's `buffer` nearing it means the player is falling behind. |
 
+`moq import --report srt` also publishes each import connection's `rtt`, `buffer`, and total lost, retransmitted, and dropped packets in the `ingest` section of its broadcasts' [media reports](/concept/stats#contribution-link).
+
 Embed SRT in Rust with [`moq-srt`](https://docs.rs/moq-srt).

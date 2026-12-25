@@ -394,3 +394,107 @@ fn non_utf8_pbkeylen_environment_is_rejected() {
 			.expect("invalid MOQ_SRT_PBKEYLEN must not fall back to default");
 	assert!(err.to_string().contains("MOQ_SRT_PBKEYLEN"), "{err}");
 }
+
+/// `moq` as a process on the broadcast `demo`, with the `relay` arguments that dial one.
+#[cfg(unix)]
+fn moq(relay: &[String], args: &[&str]) -> tokio::process::Command {
+	let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+	// A `MOQ_*` variable in the developer's shell must not reconfigure the child, and the guards on
+	// the host clock are for tests, not the binaries they run.
+	for (name, _) in std::env::vars_os() {
+		if name.to_string_lossy().starts_with("MOQ_") {
+			command.env_remove(name);
+		}
+	}
+	command
+		.env_remove("KIO_DENY_HOST_TIMERS")
+		.env_remove("KIO_DENY_HOST_WALL")
+		.env(crate::integration::EXEC, "1")
+		.env("RUST_LOG", "info")
+		.args(relay)
+		.args(["--broadcast", "demo"])
+		.args(args)
+		.stdin(std::process::Stdio::null())
+		.kill_on_drop(true);
+	command
+}
+
+/// `moq import --report srt` reports both legs, read back through `moq export report`: its MoQ
+/// uplink as `transport`, and the SRT connection feeding it as `ingest`.
+#[cfg(unix)]
+#[tokio::test]
+async fn import_reports_the_srt_link() {
+	use std::process::Stdio;
+	use tokio::io::{AsyncBufReadExt, BufReader};
+
+	const TIMEOUT: Duration = Duration::from_secs(30);
+	const CLIP: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data/bbb5s_cbr.ts");
+	const PAYLOAD: usize = 7 * 188;
+
+	kio::clock::host_time(); // real sockets and processes
+	moq_tokio::crypto::install_default();
+	let fixture = moq_relay::test_relay().await.unwrap();
+	let ready = fixture.relay.ready();
+	tokio::spawn(fixture.relay.run());
+	ready.wait().await.expect("relay ready");
+	let relay = [
+		format!("--connect={}", fixture.url),
+		format!("--connect-tls-fingerprint={}", fixture.fingerprint),
+	];
+
+	let report = async {
+		let mut import = moq(&relay, &["import", "--report", "srt", "--listen", "127.0.0.1:0"])
+			.stderr(Stdio::piped())
+			.spawn()
+			.unwrap();
+		let mut sink = moq(&relay, &["export", "report"])
+			.stdout(Stdio::piped())
+			.spawn()
+			.unwrap();
+
+		let mut stderr = BufReader::new(import.stderr.take().unwrap()).lines();
+		let addr: SocketAddr = loop {
+			let line = stderr.next_line().await.unwrap().expect("the import exited");
+			if line.contains("SRT listening (import)") {
+				// The formatter may color each field's name and `=`.
+				let at = line.find("127.0.0.1:").expect("the bound address");
+				let end = line[at..].find(' ').map_or(line.len(), |end| at + end);
+				break line[at..end].parse().unwrap();
+			}
+		};
+		// Drained so the import never blocks on a full pipe.
+		tokio::spawn(async move { while let Ok(Some(_)) = stderr.next_line().await {} });
+
+		let mut caller = moq_srt::Config::default();
+		caller.latency = Duration::from_millis(100);
+		let client = moq_srt::Client::new(addr, "demo", caller).unwrap();
+		let mut caller = moq_srt::sim::Caller::publish(&client).await.unwrap();
+		for payload in CLIP.chunks(PAYLOAD) {
+			caller.send(bytes::Bytes::copy_from_slice(payload)).await.unwrap();
+			kio::clock::sleep(Duration::from_millis(5)).await;
+		}
+
+		// The caller stays connected until both legs were measured.
+		let mut lines = BufReader::new(sink.stdout.take().unwrap()).lines();
+		loop {
+			let line = lines.next_line().await.unwrap().expect("the sink exited");
+			let report: hang::stats::Snapshot = serde_json::from_str(&line).unwrap();
+			if report.transport.rtt.is_some() && report.ingest.rtt.is_some() {
+				break report;
+			}
+		}
+	};
+	let report = kio::clock::timeout(TIMEOUT, report)
+		.await
+		.expect("no report of both legs");
+	let hang::stats::Ingest {
+		lost_packets,
+		retransmitted_packets,
+		dropped_packets,
+		buffer,
+		..
+	} = report.ingest;
+	assert!(lost_packets.is_some() && retransmitted_packets.is_some() && dropped_packets.is_some());
+	assert!(buffer.is_some());
+	assert!(report.transport.sent_bytes > Some(0), "{:?}", report.transport);
+}

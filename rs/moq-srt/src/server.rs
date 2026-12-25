@@ -33,6 +33,7 @@ use kodecs_srt::access::{
 };
 use kodecs_srt::statistics::SocketStatistics;
 use moq_mux::container::Frame;
+use moq_mux::report;
 use moq_net::clock::Instant;
 use moq_net::origin;
 use moq_net::transport::Wire;
@@ -239,30 +240,39 @@ fn reports(statistics: watch::Receiver<SocketStatistics>) -> impl Stream<Item = 
 }
 
 /// Run `serve`, which owns the socket and drops it, beside recording the socket's `statistics`
-/// on `wire` and `health`, and return once both end: the reports end with the connection, so an
-/// embedder that drops its stats guard once this returns has every report counted. Dropping it
-/// early stops recording too.
+/// on `wire`, `health`, and an import's `link`, and return once both end: the reports end with the
+/// connection, so an embedder that drops its stats guard once this returns has every report
+/// counted. Dropping it early stops recording too.
 async fn settled<T>(
 	statistics: watch::Receiver<SocketStatistics>,
 	wire: Wire,
 	health: Health,
+	link: Option<report::Ingest>,
 	serve: impl Future<Output = T>,
 ) -> T {
-	let (result, ()) = futures::future::join(serve, record(reports(statistics), wire, health)).await;
+	let (result, ()) = futures::future::join(serve, record(reports(statistics), wire, health, link)).await;
 	result
 }
 
-/// Record each report's cumulative bytes on `wire`, and its link on `health`.
+/// Record each report's cumulative bytes on `wire`, and its link on `health` and `link`.
 ///
 /// Each retransmission replaces a sent copy declared lost, by the peer's report or a timeout, so
 /// their bytes are the lost bytes. They stay part of the sent bytes whatever the peer reports, and
 /// zero on an import, which sends no media.
-async fn record(mut reports: impl Stream<Item = SocketStatistics> + Unpin, wire: Wire, mut health: Health) {
+async fn record(
+	mut reports: impl Stream<Item = SocketStatistics> + Unpin,
+	wire: Wire,
+	mut health: Health,
+	link: Option<report::Ingest>,
+) {
 	while let Some(stats) = reports.next().await {
 		wire.set_sent_bytes(srt_bytes(stats.tx_all_bytes, stats.tx_all_packets));
 		wire.set_received_bytes(srt_bytes(stats.rx_all_bytes, stats.rx_all_packets));
 		wire.set_lost_bytes(srt_bytes(stats.tx_retransmit_bytes, stats.tx_retransmit_data));
 		health.update(&stats);
+		if let Some(link) = &link {
+			link.set(health.ingest());
+		}
 	}
 	health.finish();
 }
@@ -858,35 +868,41 @@ fn reject_log(request: Incoming, reason: Reject, peer: SocketAddr) {
 ///
 /// A failed ingest, past its cap, with media that won't demux, or whose publisher went silent, aborts the connection rather
 /// than draining it, so a publisher that keeps sending can't hold the verdict back.
-pub(crate) async fn serve_publish(mut socket: Connection, peer: SocketAddr, import: Import<'_>) -> Result<()> {
+pub(crate) async fn serve_publish(mut socket: Connection, peer: SocketAddr, mut import: Import<'_>) -> Result<()> {
 	let path = import.broadcast.clone();
 	let linger = import.ingest.linger;
 	let stop = import.ingest.stop.clone();
 	let latency = socket.negotiated().latency();
 	let health = Health::new(peer, path.clone(), MediaDirection::Receive, latency);
-	settled(socket.statistics(), import.wire.clone(), health, async move {
-		let publisher = match ingest(&mut socket, import).await {
-			Ok(publisher) => publisher,
-			Err(err) => {
-				socket.abort();
-				return Err(err);
-			}
-		};
-		let publisher = if stop.is_stopped() {
+	// The gateway's reports, with this connection's link on the broadcasts it feeds.
+	let link = import.ingest.report.take().map(|reports| {
+		let link = report::Ingest::default();
+		import.ingest.report = Some(reports.with_ingest(link.clone()));
+		link
+	});
+	// Finishing writes the final report, so it waits for the connection's last statistics.
+	let (publisher, stopped) = settled(socket.statistics(), import.wire.clone(), health, link, async {
+		let result = ingest(&mut socket, import).await;
+		let stopped = stop.is_stopped();
+		if stopped || result.is_err() {
 			socket.abort();
-			publisher.finish_partial(linger)?
 		} else {
 			drop(socket);
-			publisher.finish(linger)?
-		};
-		tracing::info!(%path, ?linger, "SRT ingest ended, serving the finished broadcast");
-		tokio::select! {
-			() = publisher.wait() => {}
-			() = stop.stopped() => {}
 		}
-		Ok(())
+		result.map(|publisher| (publisher, stopped))
 	})
-	.await
+	.await?;
+	let publisher = if stopped {
+		publisher.finish_partial(linger)?
+	} else {
+		publisher.finish(linger)?
+	};
+	tracing::info!(%path, ?linger, "SRT ingest ended, serving the finished broadcast");
+	tokio::select! {
+		() = publisher.wait() => {}
+		() = stop.stopped() => {}
+	}
+	Ok(())
 }
 
 /// Demux what the publisher sends into `import` until it shuts the connection down or the ingest
@@ -942,6 +958,7 @@ pub(crate) async fn serve_subscribe(
 		statistics,
 		export.wire.clone(),
 		health,
+		None,
 		forward(export, join, latency, max_payload, credit, sender, closed),
 	)
 	.await

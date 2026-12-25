@@ -304,6 +304,7 @@ async fn wire_counts_srt_packets_without_ip_and_udp() {
 		futures::stream::iter([report(2, 1316), short]),
 		wire.clone(),
 		health(MediaDirection::Send),
+		None,
 	)
 	.await;
 	assert_eq!((wire.sent_bytes(), wire.received_bytes()), (0, 0));
@@ -315,6 +316,7 @@ async fn wire_counts_srt_packets_without_ip_and_udp() {
 		futures::stream::iter([report(2, 1316), last]),
 		wire.clone(),
 		health(MediaDirection::Send),
+		None,
 	)
 	.await;
 	// 16 bytes of SRT header per packet, and nothing of IP or UDP.
@@ -335,7 +337,10 @@ async fn settled_waits_for_the_last_report() {
 		reporter.send_replace(report(3, 1316));
 	});
 	assert_eq!(
-		settled(statistics, wire.clone(), health(MediaDirection::Send), async { 7 }).await,
+		settled(statistics, wire.clone(), health(MediaDirection::Send), None, async {
+			7
+		})
+		.await,
 		7
 	);
 	assert_eq!(wire.sent_bytes(), 3 * (1316 + 16));
@@ -372,11 +377,13 @@ async fn wire_covers_the_payload_a_connection_carried() {
 			reports(sender.statistics()),
 			sent.clone(),
 			health(MediaDirection::Send),
+			None,
 		)),
 		tokio::spawn(record(
 			reports(receiver.statistics()),
 			received.clone(),
 			health(MediaDirection::Receive),
+			None,
 		)),
 	];
 	let mut sender_reports = sender.statistics();

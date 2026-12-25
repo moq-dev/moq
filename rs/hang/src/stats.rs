@@ -14,6 +14,9 @@ pub struct Snapshot<E = ()> {
 	/// The reporting connection's transport measurements.
 	#[serde(skip_serializing_if = "Transport::is_empty")]
 	pub transport: Transport,
+	/// The contribution connection feeding this broadcast, such as SRT.
+	#[serde(skip_serializing_if = "Ingest::is_empty")]
+	pub ingest: Ingest,
 	/// Per-rendition counters, including entries with all counters reset to zero.
 	#[serde(skip_serializing_if = "BTreeMap::is_empty")]
 	pub renditions: BTreeMap<String, Rendition>,
@@ -97,5 +100,44 @@ impl Transport {
 			&& self.sent_bytes.is_none()
 			&& self.uptime.is_none()
 			&& self.age.is_none()
+	}
+}
+
+/// The link of the contribution connection feeding a broadcast, as its receiving end measures it.
+/// Counters are cumulative over that connection, and each field is absent until measured.
+#[serde_with::serde_as]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(default, rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct Ingest {
+	/// Latest smoothed round-trip time.
+	#[serde_as(as = "Option<Millis>")]
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub rtt: Option<Duration>,
+	/// Cumulative packets found missing on arrival, repaired or not.
+	#[serde_as(as = "Option<Number>")]
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub lost_packets: Option<u64>,
+	/// Cumulative packets received again to repair loss.
+	#[serde_as(as = "Option<Number>")]
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub retransmitted_packets: Option<u64>,
+	/// Cumulative packets given up on as too late, each a hole in the media.
+	#[serde_as(as = "Option<Number>")]
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub dropped_packets: Option<u64>,
+	/// Latest span of received media awaiting release.
+	#[serde_as(as = "Option<Millis>")]
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub buffer: Option<Duration>,
+}
+impl Ingest {
+	/// Whether the contribution connection has no measurements to encode.
+	pub(crate) fn is_empty(&self) -> bool {
+		self.rtt.is_none()
+			&& self.lost_packets.is_none()
+			&& self.retransmitted_packets.is_none()
+			&& self.dropped_packets.is_none()
+			&& self.buffer.is_none()
 	}
 }

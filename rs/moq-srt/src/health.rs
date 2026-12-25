@@ -98,6 +98,17 @@ impl Health {
 		}
 	}
 
+	/// The link feeding an import, for its broadcasts' reports.
+	pub fn ingest(&self) -> hang::stats::Ingest {
+		let mut ingest = hang::stats::Ingest::default();
+		ingest.rtt = self.latest.rtt;
+		ingest.lost_packets = Some(self.latest.lost);
+		ingest.retransmitted_packets = Some(self.latest.retransmitted);
+		ingest.dropped_packets = Some(self.latest.dropped);
+		ingest.buffer = Some(self.latest.buffer);
+		ingest
+	}
+
 	/// The connection ended: log what happened since the last line.
 	pub fn finish(mut self) {
 		if self.latest != self.logged {

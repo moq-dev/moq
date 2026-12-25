@@ -93,6 +93,8 @@ impl<T: serde::Serialize> Writer<T> {
 pub struct Stats<X = ()> {
 	tracks: Writer<hang::stats::Snapshot<X>>,
 	renditions: std::sync::Arc<crate::stats::Registry<crate::stats::Sent>>,
+	/// The contribution connection feeding the broadcast, when one is measured.
+	ingest: Option<Ingest>,
 	started: kio::clock::Instant,
 }
 
@@ -120,6 +122,7 @@ impl<X: serde::Serialize + Default> Stats<X> {
 		Ok(Self {
 			tracks: Writer::create(broadcast, hang::stats::TRACK)?,
 			renditions,
+			ingest: None,
 			started: kio::clock::now(),
 		})
 	}
@@ -128,6 +131,7 @@ impl<X: serde::Serialize + Default> Stats<X> {
 		let mut snapshot = hang::stats::Snapshot::default();
 		transport.uptime = Some(self.started.elapsed());
 		snapshot.transport = transport;
+		snapshot.ingest = self.ingest.as_ref().map(Ingest::get).unwrap_or_default();
 		snapshot.renditions = self.renditions.sent();
 		snapshot.ext = ext;
 		snapshot
@@ -151,10 +155,40 @@ impl<X: serde::Serialize + Default> Stats<X> {
 	}
 }
 
+/// The latest link measurements of one contribution connection, such as an SRT publisher's.
+/// Clones share them; [`Reports::with_ingest`] attaches them to the broadcasts it feeds.
+#[derive(Clone, Default)]
+pub struct Ingest(Arc<Mutex<hang::stats::Ingest>>);
+
+impl std::fmt::Debug for Ingest {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_tuple("Ingest").field(&self.get()).finish()
+	}
+}
+
+impl Ingest {
+	/// Replace the measurements, which the next report of each broadcast carries.
+	pub fn set(&self, ingest: hang::stats::Ingest) {
+		*self.0.lock().unwrap() = ingest;
+	}
+
+	pub(crate) fn get(&self) -> hang::stats::Ingest {
+		self.0.lock().unwrap().clone()
+	}
+}
+
 /// Publisher reports for the sessions of a gateway sharing one MoQ connection.
 /// Pass a clone to the ingest and call [`update`](Self::update) with a transport sample about once a second.
 #[derive(Clone, Default)]
-pub struct Reports(Arc<Mutex<Sessions>>);
+pub struct Reports(Scope);
+
+/// The sessions every handle shares, and the connection this one attaches to what it registers.
+#[derive(Clone, Default)]
+struct Scope {
+	/// Locked before a session's writer, which is locked before its [`Ingest`].
+	sessions: Arc<Mutex<Sessions>>,
+	ingest: Option<Ingest>,
+}
 
 #[derive(Default)]
 struct Sessions {
@@ -169,10 +203,17 @@ impl std::fmt::Debug for Reports {
 }
 
 impl Reports {
+	/// A handle on the same reports whose catalogs also carry `ingest`, the contribution
+	/// connection feeding them. Catalogs of other handles are unaffected.
+	pub fn with_ingest(mut self, ingest: Ingest) -> Self {
+		self.0.ingest = Some(ingest);
+		self
+	}
+
 	/// Write each active catalog's own counters with this connection's transport measurements.
 	pub fn update(&self, transport: hang::stats::Transport) {
 		let _hold = kio::hold();
-		let mut sessions = self.0.lock().unwrap();
+		let mut sessions = self.0.sessions.lock().unwrap();
 		sessions.transport = transport.clone();
 		sessions.active.retain(|weak| {
 			let Some(stats) = weak.upgrade() else { return false };
@@ -185,8 +226,9 @@ impl Reports {
 		});
 	}
 
-	pub(crate) fn register(&self, stats: Stats) -> Session {
-		let mut sessions = self.0.lock().unwrap();
+	pub(crate) fn register(&self, mut stats: Stats) -> Session {
+		stats.ingest = self.0.ingest.clone();
+		let mut sessions = self.0.sessions.lock().unwrap();
 		let writer = Arc::new(Mutex::new(stats));
 		if sessions.active.len() == sessions.active.capacity() {
 			sessions.active.retain(|weak| weak.strong_count() > 0);
@@ -208,7 +250,7 @@ pub(crate) struct Session {
 
 impl Session {
 	pub(crate) fn finish(&self) {
-		let transport = self.reports.0.lock().unwrap().transport.clone();
+		let transport = self.reports.0.sessions.lock().unwrap().transport.clone();
 		self.writer.lock().unwrap().finish(transport, ());
 	}
 
@@ -257,6 +299,61 @@ mod tests {
 		assert_eq!(last.renditions.len(), 1);
 		assert_eq!(last.renditions["a"].frames, 5);
 		assert!(first.next().await.unwrap().is_none());
+	}
+
+	/// Connections sharing a gateway's reports each carry their own link, on every report and the
+	/// final one, and a catalog no connection is attached to carries none.
+	#[tokio::test(start_paused = true)]
+	async fn each_connection_reports_its_own_ingest() {
+		let reports = Reports::default();
+		let open = |reports: Reports| {
+			let ingest = crate::Ingest {
+				report: Some(reports),
+				..Default::default()
+			};
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let catalog = crate::catalog::Producer::new(&mut broadcast, ingest.catalog()).unwrap();
+			let track = broadcast.consume().track(hang::stats::TRACK).unwrap();
+			let reader = moq_json::snapshot::Consumer::<hang::stats::Snapshot>::new(track, Default::default());
+			(catalog, reader)
+		};
+		let lost = |packets| {
+			let mut ingest = hang::stats::Ingest::default();
+			ingest.lost_packets = Some(packets);
+			ingest
+		};
+		let (a, b) = (Ingest::default(), Ingest::default());
+		let (mut first, mut first_reader) = open(reports.clone().with_ingest(a.clone()));
+		let (mut second, mut second_reader) = open(reports.clone().with_ingest(b.clone()));
+		let (mut plain, mut plain_reader) = open(reports.clone());
+
+		a.set(lost(3));
+		reports.update(Default::default());
+		assert_eq!(first_reader.next().await.unwrap().unwrap().value.ingest, lost(3));
+		assert_eq!(
+			second_reader.next().await.unwrap().unwrap().value.ingest,
+			Default::default(),
+			"unmeasured"
+		);
+		assert_eq!(
+			plain_reader.next().await.unwrap().unwrap().value.ingest,
+			Default::default()
+		);
+
+		// Set after the last update, so only the final report can carry these.
+		a.set(lost(5));
+		b.set(lost(0));
+		// An unchanged report is not written again, so give the unmeasured one something new.
+		plain.sent.track("a").add(1, 100, 1);
+		for catalog in [&mut first, &mut second, &mut plain] {
+			catalog.finish().unwrap();
+		}
+		assert_eq!(first_reader.next().await.unwrap().unwrap().value.ingest, lost(5));
+		assert_eq!(second_reader.next().await.unwrap().unwrap().value.ingest, lost(0));
+		assert_eq!(
+			plain_reader.next().await.unwrap().unwrap().value.ingest,
+			Default::default()
+		);
 	}
 
 	/// A joiner once the track's deltas outweigh its refresh ratio gets the report restated in a

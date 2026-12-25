@@ -200,7 +200,7 @@ pub async fn listen_import(target: ImportTarget, addr: SocketAddr, args: ImportA
 	let mut server = Server::bind(addr, config(args.endpoint.latency.into()))
 		.await
 		.with_context(|| format!("failed to bind SRT listener at {addr}"))?;
-	tracing::info!(%addr, %name, "SRT listening (import)");
+	tracing::info!(addr = %server.local_addr(), %name, "SRT listening (import)");
 	notify_ready();
 
 	// Each session finishes its tracks once the ingest stops, so they are joined before returning.
@@ -251,7 +251,7 @@ pub async fn listen_export(
 		.await
 		.with_context(|| format!("failed to bind SRT listener at {addr}"))?;
 	let (follow, stitch) = (args.follow.into(), args.stitch);
-	tracing::info!(%addr, %name, "SRT listening (export)");
+	tracing::info!(addr = %server.local_addr(), %name, "SRT listening (export)");
 	notify_ready();
 
 	while let Some(play) = server.accept_play(&name).await {

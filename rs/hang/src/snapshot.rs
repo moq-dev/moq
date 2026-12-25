@@ -158,6 +158,33 @@ mod tests {
 	}
 
 	#[test]
+	fn ingest_measurements_are_optional_and_checked() {
+		let stats: stats::Snapshot = serde_json::from_str(
+			r#"{"ingest":{"rtt":null,"lostPackets":null,"retransmittedPackets":null,"droppedPackets":null,"buffer":null}}"#,
+		)
+		.unwrap();
+		assert_eq!(stats.ingest, stats::Ingest::default());
+		assert_eq!(serde_json::to_value(stats).unwrap(), serde_json::json!({}));
+
+		let ingest = stats::Ingest {
+			rtt: Some(Duration::from_micros(20_900)),
+			dropped_packets: Some(0),
+			..Default::default()
+		};
+		assert_eq!(
+			serde_json::to_value(ingest).unwrap(),
+			serde_json::json!({ "rtt": 20, "droppedPackets": 0 })
+		);
+
+		for field in ["rtt", "lostPackets", "retransmittedPackets", "droppedPackets", "buffer"] {
+			for value in ["-1", "0.5", "9007199254740992", "\"1\""] {
+				let input = format!(r#"{{"ingest":{{"{field}":{value}}}}}"#);
+				assert!(serde_json::from_str::<stats::Snapshot>(&input).is_err(), "{input}");
+			}
+		}
+	}
+
+	#[test]
 	fn extensions_roundtrip_at_both_roles() {
 		#[derive(Serialize, Deserialize, Debug, Default, PartialEq)]
 		struct Ext {
