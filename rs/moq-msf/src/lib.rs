@@ -25,7 +25,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_with::DurationMilliSecondsWithFrac;
 
 /// Test support for the `fuzz/` harness: the target body and its seeds.
 #[cfg(any(test, feature = "_fuzz"))]
@@ -128,33 +127,41 @@ pub struct Track {
 	pub name: String,
 
 	/// The track's absolute namespace; absent inherits the catalog's namespace.
+	#[serde_as(as = "NotNull")]
+	#[serde(default)]
 	pub namespace: Option<String>,
 
 	/// Packaging mode.
 	pub packaging: Packaging,
 
 	/// MPEG-2 TS carriage mode, such as `unmodified-program` or `unmodified-multiplex`.
-	#[serde(rename = "mpeg2tsMode")]
+	#[serde_as(as = "NotNull")]
+	#[serde(default, rename = "mpeg2tsMode")]
 	pub mpeg2ts_mode: Option<String>,
 
 	/// MPEG-2 TS source packet size in bytes.
-	#[serde(rename = "mpeg2tsPacketSize")]
+	#[serde_as(as = "NotNull")]
+	#[serde(default, rename = "mpeg2tsPacketSize")]
 	pub mpeg2ts_packet_size: Option<u16>,
 
 	/// MPEG-2 TS program number, or the reference program of a multiplex.
-	#[serde(rename = "mpeg2tsProgramNumber")]
+	#[serde_as(as = "NotNull")]
+	#[serde(default, rename = "mpeg2tsProgramNumber")]
 	pub mpeg2ts_program_number: Option<u16>,
 
 	/// PID carrying the reference program clock.
-	#[serde(rename = "mpeg2tsPcrPid")]
+	#[serde_as(as = "NotNull<Pid>")]
+	#[serde(default, rename = "mpeg2tsPcrPid")]
 	pub mpeg2ts_pcr_pid: Option<u16>,
 
 	/// Whether every group's first object contains a random access point.
-	#[serde(rename = "mpeg2tsRandomAccess")]
+	#[serde_as(as = "NotNull")]
+	#[serde(default, rename = "mpeg2tsRandomAccess")]
 	pub mpeg2ts_random_access: Option<bool>,
 
 	/// MPEG-2 TS stuffing target in bits per second, for derived tracks.
-	#[serde(rename = "mpeg2tsMuxRate")]
+	#[serde_as(as = "NotNull<Safe>")]
+	#[serde(default, rename = "mpeg2tsMuxRate")]
 	pub mpeg2ts_mux_rate: Option<u64>,
 
 	/// Whether new objects will be appended.
@@ -166,33 +173,53 @@ pub struct Track {
 	pub is_live: bool,
 
 	/// Content role.
+	#[serde_as(as = "NotNull")]
+	#[serde(default)]
 	pub role: Option<Role>,
 
 	/// A human-readable label for the track.
+	#[serde_as(as = "NotNull")]
+	#[serde(default)]
 	pub label: Option<String>,
 
 	/// The BCP-47 language tag of the track.
+	#[serde_as(as = "NotNull")]
+	#[serde(default)]
 	pub lang: Option<String>,
 
 	/// WebCodecs codec string.
+	#[serde_as(as = "NotNull")]
+	#[serde(default)]
 	pub codec: Option<String>,
 
 	/// Video frame width in pixels.
+	#[serde_as(as = "NotNull")]
+	#[serde(default)]
 	pub width: Option<u32>,
 
 	/// Video frame height in pixels.
+	#[serde_as(as = "NotNull")]
+	#[serde(default)]
 	pub height: Option<u32>,
 
 	/// Video frame rate.
+	#[serde_as(as = "NotNull")]
+	#[serde(default)]
 	pub framerate: Option<f64>,
 
 	/// Audio sample rate in Hz.
+	#[serde_as(as = "NotNull")]
+	#[serde(default)]
 	pub samplerate: Option<u32>,
 
 	/// Audio channel configuration.
+	#[serde_as(as = "NotNull")]
+	#[serde(default)]
 	pub channel_config: Option<String>,
 
 	/// Bitrate in bits per second.
+	#[serde_as(as = "NotNull<Safe>")]
+	#[serde(default)]
 	pub bitrate: Option<u64>,
 
 	/// Resolved base64 initialization data, shared by tracks with the same `initRef`.
@@ -200,35 +227,46 @@ pub struct Track {
 	/// On the wire this is carried indirectly through draft-01's `initDataList` +
 	/// `initRef`; [`Catalog`] (de)serialization resolves it so callers always see
 	/// the inline payload here. draft-00's inline `initData` is also accepted.
+	#[serde_as(as = "NotNull")]
+	#[serde(default)]
 	pub init_data: Option<Arc<str>>,
 
 	/// Wire-only pointer into the catalog's `initDataList` (draft-01). Populated
 	/// only while (de)serializing; resolved into `init_data` on parse and never
 	/// surfaced to callers.
+	#[serde_as(as = "NotNull")]
+	#[serde(default)]
 	init_ref: Option<String>,
 
 	/// Render group for synchronized playback.
+	#[serde_as(as = "NotNull")]
+	#[serde(default)]
 	pub render_group: Option<u32>,
 
 	/// Alternate group for quality switching.
+	#[serde_as(as = "NotNull")]
+	#[serde(default)]
 	pub alt_group: Option<u32>,
 
 	/// Maximum SAP starting type for groups (CMSF 3.5.2).
 	/// A value of 1 means every group starts with a closed-GOP IDR.
 	// Explicit rename to lock the wire name independent of rename_all.
-	#[serde(rename = "maxGrpSapStartingType")]
+	#[serde_as(as = "NotNull")]
+	#[serde(default, rename = "maxGrpSapStartingType")]
 	pub max_grp_sap_starting_type: Option<u8>,
 
 	/// Maximum SAP starting type for objects (CMSF 3.5.2).
 	/// A value of 1 means every object starts with a closed-GOP IDR.
 	// Explicit rename to lock the wire name independent of rename_all.
-	#[serde(rename = "maxObjSapStartingType")]
+	#[serde_as(as = "NotNull")]
+	#[serde(default, rename = "maxObjSapStartingType")]
 	pub max_obj_sap_starting_type: Option<u8>,
 
 	/// Jitter (non-standard extension; not in the MSF/CMSF drafts).
 	///
-	/// Serialized as a JSON number of milliseconds, matching the hang catalog.
-	#[serde_as(as = "Option<DurationMilliSecondsWithFrac>")]
+	/// Serialized as a JSON number of milliseconds from 0 to 2^53 - 1, matching the hang catalog.
+	#[serde_as(as = "NotNull<Millis>")]
+	#[serde(default)]
 	pub jitter: Option<Duration>,
 
 	/// How far this rendition trails the broadcast's earliest rendition (non-standard
@@ -237,16 +275,16 @@ pub struct Track {
 	/// Serialized as a JSON number of milliseconds, matching [`jitter`](Self::jitter). Absent on
 	/// the earliest rendition. A consumer holds `delay + jitter` and does not subtract one
 	/// rendition's `delay` from another's.
-	#[serde_as(as = "Option<DurationMilliSecondsWithFrac>")]
+	#[serde_as(as = "NotNull<Millis>")]
+	#[serde(default)]
 	pub delay: Option<Duration>,
 
 	/// The longest any group of this track lasts (draft-ietf-moq-msf-02 §5.2.26).
 	///
-	/// A JSON number of milliseconds from 0 to 2^53 - 1, fractions allowed; `null` reads as absent,
-	/// as for [`jitter`](Self::jitter). Written as whole milliseconds rounded up, so the advertised
-	/// maximum never understates a group.
-	#[serde(rename = "maxGroupDuration")]
-	#[serde_as(as = "Option<MillisCeil>")]
+	/// A JSON number of milliseconds from 0 to 2^53 - 1, fractions allowed. Written as whole
+	/// milliseconds rounded up, so the advertised maximum never understates a group.
+	#[serde_as(as = "NotNull<MillisCeil>")]
+	#[serde(default, rename = "maxGroupDuration")]
 	pub max_group_duration: Option<Duration>,
 }
 
@@ -361,8 +399,111 @@ impl<'de> Deserialize<'de> for Unique {
 	}
 }
 
-/// The largest integer a JSON number carries exactly, and so the largest `maxGroupDuration`.
+/// The largest integer a JSON number carries exactly, bounding every integer wider than 32 bits and
+/// every duration in milliseconds.
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+/// A [`serde_with`] adapter for an optional member that is absent or holds a value, never `null`.
+///
+/// serde reads `null` as `None`, but `@moq/msf` and the hang catalog refuse it. Pair it with
+/// `#[serde(default)]` so an absent member is still `None`.
+struct NotNull<T = serde_with::Same>(std::marker::PhantomData<T>);
+
+impl<T, U: serde_with::SerializeAs<T>> serde_with::SerializeAs<Option<T>> for NotNull<U> {
+	fn serialize_as<S: serde::Serializer>(source: &Option<T>, serializer: S) -> Result<S::Ok, S::Error> {
+		match source {
+			Some(value) => U::serialize_as(value, serializer),
+			None => serializer.serialize_none(),
+		}
+	}
+}
+
+impl<'de, T, U: serde_with::DeserializeAs<'de, T>> serde_with::DeserializeAs<'de, Option<T>> for NotNull<U> {
+	fn deserialize_as<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
+		U::deserialize_as(deserializer).map(Some)
+	}
+}
+
+/// Refuse an integer over [`MAX_SAFE_INTEGER`].
+fn check_safe(value: u64) -> Result<u64, String> {
+	if value > MAX_SAFE_INTEGER {
+		return Err(format!("integer {value} exceeds 2^53 - 1"));
+	}
+	Ok(value)
+}
+
+/// A [`serde_with`] adapter for an integer from 0 to [`MAX_SAFE_INTEGER`].
+struct Safe;
+
+impl serde_with::SerializeAs<u64> for Safe {
+	fn serialize_as<S: serde::Serializer>(source: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.serialize_u64(check_safe(*source).map_err(serde::ser::Error::custom)?)
+	}
+}
+
+impl<'de> serde_with::DeserializeAs<'de, u64> for Safe {
+	fn deserialize_as<D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+		check_safe(u64::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+	}
+}
+
+/// Refuse a PID that can't carry a clock: 0 is the PAT and 0x1fff the null packet.
+fn check_pid(pid: u16) -> Result<u16, String> {
+	if !(1..=0x1ffe).contains(&pid) {
+		return Err(format!("invalid MPEG-TS PID {pid}"));
+	}
+	Ok(pid)
+}
+
+/// A [`serde_with`] adapter for an MPEG-TS PID from 1 to 8190.
+struct Pid;
+
+impl serde_with::SerializeAs<u16> for Pid {
+	fn serialize_as<S: serde::Serializer>(source: &u16, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.serialize_u16(check_pid(*source).map_err(serde::ser::Error::custom)?)
+	}
+}
+
+impl<'de> serde_with::DeserializeAs<'de, u16> for Pid {
+	fn deserialize_as<D: serde::Deserializer<'de>>(deserializer: D) -> Result<u16, D::Error> {
+		check_pid(u16::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+	}
+}
+
+/// Read milliseconds, any number from 0 to [`MAX_SAFE_INTEGER`], with `round` taking the fraction of
+/// one to whole nanoseconds.
+fn read_millis<'de, D: serde::Deserializer<'de>>(deserializer: D, round: fn(f64) -> f64) -> Result<Duration, D::Error> {
+	let millis = f64::deserialize(deserializer)?;
+	// `MAX_SAFE_INTEGER` converts to f64 exactly.
+	if !(0.0..=MAX_SAFE_INTEGER as f64).contains(&millis) {
+		return Err(serde::de::Error::custom(format!(
+			"duration {millis} is outside 0 to 2^53 - 1 milliseconds"
+		)));
+	}
+	let whole = millis.trunc();
+	let nanos = round((millis - whole) * 1_000_000.0) as u64;
+	Ok(Duration::from_millis(whole as u64) + Duration::from_nanos(nanos))
+}
+
+/// A [`serde_with`] adapter for `jitter` and `delay`: milliseconds, read and written as any number
+/// from 0 to [`MAX_SAFE_INTEGER`].
+struct Millis;
+
+impl serde_with::SerializeAs<Duration> for Millis {
+	fn serialize_as<S: serde::Serializer>(source: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
+		let millis = source.as_millis() as f64 + f64::from(source.subsec_nanos() % 1_000_000) / 1_000_000.0;
+		if millis > MAX_SAFE_INTEGER as f64 {
+			return Err(serde::ser::Error::custom("duration exceeds 2^53 - 1 milliseconds"));
+		}
+		serializer.serialize_f64(millis)
+	}
+}
+
+impl<'de> serde_with::DeserializeAs<'de, Duration> for Millis {
+	fn deserialize_as<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+		read_millis(deserializer, f64::round)
+	}
+}
 
 /// A [`serde_with`] adapter for `maxGroupDuration`: milliseconds, read as any number from 0 to
 /// [`MAX_SAFE_INTEGER`] and written as whole milliseconds rounded up.
@@ -380,17 +521,8 @@ impl serde_with::SerializeAs<Duration> for MillisCeil {
 
 impl<'de> serde_with::DeserializeAs<'de, Duration> for MillisCeil {
 	fn deserialize_as<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
-		let millis = f64::deserialize(deserializer)?;
-		// `MAX_SAFE_INTEGER` converts to f64 exactly.
-		if !(0.0..=MAX_SAFE_INTEGER as f64).contains(&millis) {
-			return Err(serde::de::Error::custom(format!(
-				"maxGroupDuration {millis} is outside 0 to 2^53 - 1 milliseconds"
-			)));
-		}
 		// Round a fraction up to the nanosecond, so the maximum is never understated.
-		let whole = millis.trunc();
-		let nanos = ((millis - whole) * 1_000_000.0).ceil() as u64;
-		Ok(Duration::from_millis(whole as u64) + Duration::from_nanos(nanos))
+		read_millis(deserializer, f64::ceil)
 	}
 }
 
@@ -590,17 +722,22 @@ fn is_false(value: &bool) -> bool {
 }
 
 /// The on-wire catalog shape, carrying the bits [`Catalog`] hides from callers.
+#[serde_with::serde_as]
 #[serde_with::skip_serializing_none]
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(bound(serialize = "E: Serialize", deserialize = "E: serde::de::DeserializeOwned"))]
 struct Wire<E> {
 	version: WireVersion,
+	#[serde_as(as = "NotNull<Safe>")]
+	#[serde(default)]
 	generated_at: Option<u64>,
 	#[serde(default, skip_serializing_if = "is_false")]
 	is_complete: bool,
 	#[serde(default)]
 	tracks: Vec<Track>,
+	#[serde_as(as = "NotNull")]
+	#[serde(default)]
 	init_data_list: Option<Vec<InitData>>,
 
 	/// The extension's own root members, written flat alongside the ones above.

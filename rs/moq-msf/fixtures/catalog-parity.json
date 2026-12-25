@@ -1,0 +1,1111 @@
+[
+	{
+		"name": "a draft-00 broadcast with inline init data",
+		"catalog": {
+			"version": 1,
+			"generatedAt": 1746104606044,
+			"tracks": [
+				{
+					"name": "video",
+					"packaging": "cmaf",
+					"isLive": true,
+					"role": "video",
+					"codec": "avc1.42001f",
+					"namespace": "live/alice",
+					"width": 1920,
+					"height": 1080,
+					"framerate": 29.97,
+					"bitrate": 5000000,
+					"renderGroup": 1,
+					"altGroup": 1,
+					"initData": "AAAAEGZ0eXBpc282AAAAAAAAAkZtb292AAAAeG12aGQBAAAAAAAAAAAAAAAAAAAAAAAAAAAAA+gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAABxnRyYWsAAABodGtoZAEAAAcAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAD//////////wAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAHgAAABDgAAAAAAVZtZGlhAAAALG1kaGQBAAAAAAAAAAAAAAAAAAAAAAAAAAABX5AAAAAAAAAAAFXEAAAAAAAhaGRscgAAAAAAAAAAdmlkZQAAAAAAAAAAAAAAAAAAAAEBbWluZgAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAMFzdGJsAAAAdXN0c2QAAAAAAAAAAQAAAGVhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAB4AEOABIAAAASAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGP//AAAAD2F2Y0MBQgAf/+AAAAAAEHN0dHMAAAAAAAAAAAAAABBzdHNjAAAAAAAAAAAAAAAUc3RzegAAAAAAAAAAAAAAAAAAABBzdGNvAAAAAAAAAAAAAAAUdm1oZAAAAAEAAAAAAAAAAA==",
+					"jitter": 33.333333
+				},
+				{
+					"name": "audio",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "audio",
+					"codec": "opus",
+					"samplerate": 48000,
+					"channelConfig": "2",
+					"namespace": "live/bob",
+					"bitrate": 32000,
+					"delay": 200.2
+				},
+				{
+					"name": "text",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "caption",
+					"codec": "vtt",
+					"lang": "en",
+					"label": "English"
+				}
+			]
+		},
+		"base": "live/alice",
+		"video": {
+			"video": {
+				"codec": "avc1.42001f",
+				"container": "cmaf",
+				"description": "0142001fffe000",
+				"jitter": 34
+			}
+		},
+		"audio": {
+			"audio": {
+				"codec": "opus",
+				"container": "loc",
+				"sampleRate": 48000,
+				"numberOfChannels": 2,
+				"delay": 201,
+				"broadcast": "bob"
+			}
+		},
+		"text": {
+			"text": {
+				"format": "vtt",
+				"container": "loc"
+			}
+		}
+	},
+	{
+		"name": "a draft-01 broadcast deriving CMAF audio parameters from its init segments",
+		"catalog": {
+			"version": "draft-01",
+			"initDataList": [
+				{
+					"id": "aac",
+					"type": "inline",
+					"data": "AAAAHGZ0eXBpc29tAAACAGlzb21pc282bXA0MQAAAlBtb292AAAAeG12aGQBAAAAAAAAAAAAAAAAAAAAAAAAAAAAu4D//////////wABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAKG12ZXgAAAAgdHJleAAAAAAAAAABAAAAAQAAAAAAAAAAAAAAAAAAAah0cmFrAAAAaHRraGQBAAAHAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAA//////////8AAAAAAAAAAAAAAAABAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAE4bWRpYQAAACxtZGhkAQAAAAAAAAAAAAAAAAAAAAAAAAAAALuAAAAAAAAAAABVxAAAAAAAIWhkbHIAAAAAAAAAAHNvdW4AAAAAAAAAAAAAAAAAAAAA421pbmYAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAACnc3RibAAAAFtzdHNkAAAAAAAAAAEAAABLbXA0YQAAAAAAAAABAAAAAAAAAAAAAgAQAAAAAKxEAAAAAAAnZXNkcwAAAAADGQAAAAQRQBUAYAAAA+gAAAH0AAUCEhAGAQIAAAAQc3R0cwAAAAAAAAAAAAAAEHN0c2MAAAAAAAAAAAAAABRzdHN6AAAAAAAAAAAAAAAAAAAAEHN0Y28AAAAAAAAAAAAAABBzbWhkAAAAAAAAAAA="
+				},
+				{
+					"id": "opus",
+					"type": "inline",
+					"data": "AAAAHGZ0eXBpc29tAAACAGlzb21pc282bXA0MQAAAjxtb292AAAAeG12aGQBAAAAAAAAAAAAAAAAAAAAAAAAAAAAu4D//////////wABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAKG12ZXgAAAAgdHJleAAAAAAAAAABAAAAAQAAAAAAAAAAAAAAAAAAAZR0cmFrAAAAaHRraGQBAAAHAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAA//////////8AAAAAAAAAAAAAAAABAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAEkbWRpYQAAACxtZGhkAQAAAAAAAAAAAAAAAAAAAAAAAAAAALuAAAAAAAAAAABVxAAAAAAAIWhkbHIAAAAAAAAAAHNvdW4AAAAAAAAAAAAAAAAAAAAAz21pbmYAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAACTc3RibAAAAEdzdHNkAAAAAAAAAAEAAAA3T3B1cwAAAAAAAAABAAAAAAAAAAAAAQAQAAAAALuAAAAAAAATZE9wcwABAAAAALuAAAAAAAAAEHN0dHMAAAAAAAAAAAAAABBzdHNjAAAAAAAAAAAAAAAUc3RzegAAAAAAAAAAAAAAAAAAABBzdGNvAAAAAAAAAAAAAAAQc21oZAAAAAAAAAAA"
+				}
+			],
+			"tracks": [
+				{
+					"name": "aac",
+					"packaging": "cmaf",
+					"isLive": true,
+					"role": "audio",
+					"codec": "mp4a.40.2",
+					"initRef": "aac"
+				},
+				{
+					"name": "opus",
+					"packaging": "cmaf",
+					"isLive": true,
+					"role": "audio",
+					"codec": "opus",
+					"initRef": "opus"
+				}
+			]
+		},
+		"audio": {
+			"aac": {
+				"codec": "mp4a.40.2",
+				"container": "cmaf",
+				"sampleRate": 44100,
+				"numberOfChannels": 2
+			},
+			"opus": {
+				"codec": "opus",
+				"container": "cmaf",
+				"sampleRate": 48000,
+				"numberOfChannels": 1
+			}
+		}
+	},
+	{
+		"name": "bare codec configs give the parameters a track leaves out",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "audio",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "audio",
+					"codec": "opus",
+					"initData": "T3B1c0hlYWQBBjgBgLsAAAAAAQQCAAQBAgMF"
+				},
+				{
+					"name": "aac",
+					"packaging": "legacy",
+					"isLive": true,
+					"role": "audio",
+					"codec": "mp4a.40.2",
+					"initData": "EhA="
+				},
+				{
+					"name": "xhe",
+					"packaging": "raw",
+					"isLive": true,
+					"role": "audio",
+					"codec": "mp4a.40.42",
+					"initData": "+UZA"
+				},
+				{
+					"name": "flac",
+					"packaging": "cts",
+					"isLive": true,
+					"role": "audio",
+					"codec": "flac",
+					"initData": "ZkxhQ4AAACIQABAAAAAAAAAAF3ADcAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+				},
+				{
+					"name": "wide",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "audio",
+					"codec": "opus",
+					"samplerate": 24000,
+					"channelConfig": "4294967296",
+					"initData": "T3B1c0hlYWQBATgBgLsAAAAAAA=="
+				}
+			]
+		},
+		"audio": {
+			"audio": {
+				"codec": "opus",
+				"container": "loc",
+				"sampleRate": 48000,
+				"numberOfChannels": 6,
+				"description": "4f707573486561640106380180bb00000000010402000401020305"
+			},
+			"aac": {
+				"codec": "mp4a.40.2",
+				"container": "legacy",
+				"sampleRate": 44100,
+				"numberOfChannels": 2,
+				"description": "1210"
+			},
+			"xhe": {
+				"codec": "mp4a.40.42",
+				"container": "raw",
+				"sampleRate": 48000,
+				"numberOfChannels": 2,
+				"description": "f94640"
+			},
+			"flac": {
+				"codec": "flac",
+				"container": "cts",
+				"sampleRate": 96000,
+				"numberOfChannels": 2,
+				"description": "664c61438000002210001000000000000000177003700000000000000000000000000000000000000000"
+			},
+			"wide": {
+				"codec": "opus",
+				"container": "loc",
+				"sampleRate": 24000,
+				"numberOfChannels": 1,
+				"description": "4f707573486561640101380180bb0000000000"
+			}
+		}
+	},
+	{
+		"name": "maxGroupDuration sets the join interval, rounded up, from the listed audio and video alone",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "video",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "audio",
+					"codec": "opus",
+					"samplerate": 48000,
+					"channelConfig": "2"
+				},
+				{
+					"name": "video",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "video",
+					"codec": "avc1.42001f",
+					"maxGroupDuration": 2000.25
+				},
+				{
+					"name": "audio",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "audio",
+					"codec": "opus",
+					"samplerate": 48000,
+					"channelConfig": "2",
+					"maxGroupDuration": 1000
+				},
+				{
+					"name": "text",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "caption",
+					"codec": "vtt"
+				},
+				{
+					"name": "timeline",
+					"packaging": "mediatimeline",
+					"isLive": true,
+					"role": "video",
+					"codec": "avc1.42001f"
+				}
+			]
+		},
+		"video": {
+			"video": {
+				"codec": "avc1.42001f",
+				"container": "loc"
+			}
+		},
+		"audio": {
+			"audio": {
+				"codec": "opus",
+				"container": "loc",
+				"sampleRate": 48000,
+				"numberOfChannels": 2
+			}
+		},
+		"text": {
+			"text": {
+				"format": "vtt",
+				"container": "loc"
+			}
+		},
+		"syncInterval": 2001
+	},
+	{
+		"name": "a track without maxGroupDuration leaves no join interval",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "video",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "video",
+					"codec": "avc1.42001f",
+					"maxGroupDuration": 2000
+				},
+				{
+					"name": "audio",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "audio",
+					"codec": "opus",
+					"samplerate": 48000,
+					"channelConfig": "2"
+				}
+			]
+		},
+		"video": {
+			"video": {
+				"codec": "avc1.42001f",
+				"container": "loc"
+			}
+		},
+		"audio": {
+			"audio": {
+				"codec": "opus",
+				"container": "loc",
+				"sampleRate": 48000,
+				"numberOfChannels": 2
+			}
+		}
+	},
+	{
+		"name": "a zero maxGroupDuration leaves no join interval",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "video",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "video",
+					"codec": "avc1.42001f",
+					"maxGroupDuration": 2000
+				},
+				{
+					"name": "audio",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "audio",
+					"codec": "opus",
+					"samplerate": 48000,
+					"channelConfig": "2",
+					"maxGroupDuration": 0
+				}
+			]
+		},
+		"video": {
+			"video": {
+				"codec": "avc1.42001f",
+				"container": "loc"
+			}
+		},
+		"audio": {
+			"audio": {
+				"codec": "opus",
+				"container": "loc",
+				"sampleRate": 48000,
+				"numberOfChannels": 2
+			}
+		}
+	},
+	{
+		"name": "empty and unknown codecs are listed",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "video",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "video",
+					"codec": ""
+				},
+				{
+					"name": "audio",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "audio",
+					"codec": "future",
+					"samplerate": 48000,
+					"channelConfig": "2"
+				},
+				{
+					"name": "text",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "caption",
+					"codec": ""
+				}
+			]
+		},
+		"video": {
+			"video": {
+				"codec": "",
+				"container": "loc"
+			}
+		},
+		"audio": {
+			"audio": {
+				"codec": "future",
+				"container": "loc",
+				"sampleRate": 48000,
+				"numberOfChannels": 2
+			}
+		},
+		"text": {
+			"text": {
+				"format": "",
+				"container": "loc"
+			}
+		}
+	},
+	{
+		"name": "text in unsupported packaging is listed under it",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "events",
+					"packaging": "eventtimeline",
+					"isLive": true,
+					"role": "caption"
+				},
+				{
+					"name": "text",
+					"packaging": "future",
+					"isLive": true,
+					"role": "caption",
+					"codec": "vtt",
+					"delay": 5000
+				}
+			]
+		},
+		"text": {
+			"events": {
+				"format": "eventtimeline",
+				"container": "eventtimeline"
+			},
+			"text": {
+				"format": "vtt",
+				"container": "future",
+				"delay": 5000
+			}
+		}
+	},
+	{
+		"name": "an unrecognized role is text by its codec, even an empty one",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "text",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "",
+					"codec": "vtt"
+				},
+				{
+					"name": "commentary",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "commentary",
+					"codec": "opus"
+				},
+				{
+					"name": "signed",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "signlanguage",
+					"codec": "vtt"
+				},
+				{
+					"name": "plain",
+					"packaging": "loc",
+					"isLive": true,
+					"codec": "vtt"
+				}
+			]
+		},
+		"text": {
+			"text": {
+				"format": "vtt",
+				"container": "loc"
+			}
+		}
+	},
+	{
+		"name": "empty init data is an empty config",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "video",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "video",
+					"codec": "avc1.42001f",
+					"initData": ""
+				},
+				{
+					"name": "text",
+					"packaging": "cmaf",
+					"isLive": true,
+					"role": "caption",
+					"codec": "vtt",
+					"initData": ""
+				}
+			]
+		},
+		"video": {
+			"video": {
+				"codec": "avc1.42001f",
+				"container": "loc",
+				"description": ""
+			}
+		},
+		"text": {
+			"text": {
+				"format": "vtt",
+				"container": "cmaf"
+			}
+		}
+	},
+	{
+		"name": "a zero delay is absent while a zero jitter is stated",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "video",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "video",
+					"codec": "avc1.42001f",
+					"delay": 0,
+					"jitter": 0
+				},
+				{
+					"name": "audio",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "audio",
+					"codec": "opus",
+					"samplerate": 48000,
+					"channelConfig": "2",
+					"delay": 0,
+					"jitter": 0
+				},
+				{
+					"name": "text",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "caption",
+					"codec": "vtt",
+					"delay": 0,
+					"jitter": 0
+				}
+			]
+		},
+		"video": {
+			"video": {
+				"codec": "avc1.42001f",
+				"container": "loc",
+				"jitter": 0
+			}
+		},
+		"audio": {
+			"audio": {
+				"codec": "opus",
+				"container": "loc",
+				"sampleRate": 48000,
+				"numberOfChannels": 2,
+				"jitter": 0
+			}
+		},
+		"text": {
+			"text": {
+				"format": "vtt",
+				"container": "loc",
+				"jitter": 0
+			}
+		}
+	},
+	{
+		"name": "an MPEG-TS multiplex replaces nothing and is no rendition",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "video",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "video",
+					"codec": "avc1.42001f"
+				},
+				{
+					"name": "video",
+					"packaging": "mpeg2ts",
+					"isLive": true,
+					"role": "caption",
+					"mpeg2tsPcrPid": 256
+				}
+			]
+		},
+		"video": {
+			"video": {
+				"codec": "avc1.42001f",
+				"container": "loc"
+			}
+		}
+	},
+	{
+		"name": "CMAF video whose init segment pads its boxes",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "video",
+					"packaging": "cmaf",
+					"isLive": true,
+					"role": "video",
+					"codec": "avc1.42001f",
+					"initData": "AAAAEGZ0eXBpc282AAAAAAAAAkltb292AAAAeG12aGQBAAAAAAAAAAAAAAAAAAAAAAAAAAAAA+gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAABxnRyYWsAAABodGtoZAEAAAcAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAD//////////wAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAHgAAABDgAAAAAAVZtZGlhAAAALG1kaGQBAAAAAAAAAAAAAAAAAAAAAAAAAAABX5AAAAAAAAAAAFXEAAAAAAAhaGRscgAAAAAAAAAAdmlkZQAAAAAAAAAAAAAAAAAAAAEBbWluZgAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAMFzdGJsAAAAdXN0c2QAAAAAAAAAAQAAAGVhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAB4AEOABIAAAASAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGP//AAAAD2F2Y0MBQgAf/+AAAAAAEHN0dHMAAAAAAAAAAAAAABBzdHNjAAAAAAAAAAAAAAAUc3RzegAAAAAAAAAAAAAAAAAAABBzdGNvAAAAAAAAAAAAAAAUdm1oZAAAAAEAAAAAAAAAAAAAAA=="
+				}
+			]
+		},
+		"video": {
+			"video": {
+				"codec": "avc1.42001f",
+				"description": "0142001fffe000",
+				"container": "cmaf"
+			}
+		}
+	},
+	{
+		"name": "one malformed track among playable ones",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "video",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "video",
+					"codec": "avc1.42001f"
+				},
+				{
+					"name": "audio",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "audio",
+					"codec": "opus",
+					"samplerate": 48000,
+					"channelConfig": "2"
+				},
+				{
+					"name": "bad",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "audio",
+					"codec": "opus"
+				}
+			]
+		},
+		"refused": true
+	},
+	{
+		"name": "audio without parameters or init data",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "audio",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "audio",
+					"codec": "opus"
+				}
+			]
+		},
+		"refused": true
+	},
+	{
+		"name": "an AAC spelling with no config to derive from",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "audio",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "audio",
+					"codec": "mp4a.67",
+					"initData": "EhA="
+				}
+			]
+		},
+		"refused": true
+	},
+	{
+		"name": "an OpusHead of a new major version",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "audio",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "audio",
+					"codec": "opus",
+					"initData": "T3B1c0hlYWQQAjgBgLsAAAAAAA=="
+				}
+			]
+		},
+		"refused": true
+	},
+	{
+		"name": "an OpusHead with trailing bytes",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "audio",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "audio",
+					"codec": "opus",
+					"initData": "T3B1c0hlYWQBAjgBgLsAAAAAAAA="
+				}
+			]
+		},
+		"refused": true
+	},
+	{
+		"name": "an AudioSpecificConfig with a reserved rate",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "audio",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "audio",
+					"codec": "mp4a.40.2",
+					"initData": "FpA="
+				}
+			]
+		},
+		"refused": true
+	},
+	{
+		"name": "CMAF without init data",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "video",
+					"packaging": "cmaf",
+					"isLive": true,
+					"role": "video",
+					"codec": "avc1.42001f"
+				}
+			]
+		},
+		"refused": true
+	},
+	{
+		"name": "CMAF video whose init data is no init segment",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "video",
+					"packaging": "cmaf",
+					"isLive": true,
+					"role": "video",
+					"codec": "avc1.42001f",
+					"initData": "bm90IGFuIGluaXQgc2VnbWVudA=="
+				}
+			]
+		},
+		"refused": true
+	},
+	{
+		"name": "CMAF video whose init segment holds another sample entry",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "video",
+					"packaging": "cmaf",
+					"isLive": true,
+					"role": "video",
+					"codec": "avc3.42001f",
+					"initData": "AAAAEGZ0eXBpc282AAAAAAAAAkZtb292AAAAeG12aGQBAAAAAAAAAAAAAAAAAAAAAAAAAAAAA+gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAABxnRyYWsAAABodGtoZAEAAAcAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAD//////////wAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAHgAAABDgAAAAAAVZtZGlhAAAALG1kaGQBAAAAAAAAAAAAAAAAAAAAAAAAAAABX5AAAAAAAAAAAFXEAAAAAAAhaGRscgAAAAAAAAAAdmlkZQAAAAAAAAAAAAAAAAAAAAEBbWluZgAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAMFzdGJsAAAAdXN0c2QAAAAAAAAAAQAAAGVhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAB4AEOABIAAAASAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGP//AAAAD2F2Y0MBQgAf/+AAAAAAEHN0dHMAAAAAAAAAAAAAABBzdHNjAAAAAAAAAAAAAAAUc3RzegAAAAAAAAAAAAAAAAAAABBzdGNvAAAAAAAAAAAAAAAUdm1oZAAAAAEAAAAAAAAAAA=="
+				}
+			]
+		},
+		"refused": true
+	},
+	{
+		"name": "CMAF video whose init segment has bytes after its counted sample entries",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "video",
+					"packaging": "cmaf",
+					"isLive": true,
+					"role": "video",
+					"codec": "avc1.42001f",
+					"initData": "AAAAEGZ0eXBpc282AAAAAAAAAkltb292AAAAeG12aGQBAAAAAAAAAAAAAAAAAAAAAAAAAAAAA+gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAByXRyYWsAAABodGtoZAEAAAcAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAD//////////wAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAHgAAABDgAAAAAAVltZGlhAAAALG1kaGQBAAAAAAAAAAAAAAAAAAAAAAAAAAABX5AAAAAAAAAAAFXEAAAAAAAhaGRscgAAAAAAAAAAdmlkZQAAAAAAAAAAAAAAAAAAAAEEbWluZgAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAMRzdGJsAAAAeHN0c2QAAAAAAAAAAQAAAGVhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAB4AEOABIAAAASAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGP//AAAAD2F2Y0MBQgAf/+AAAAAAAAAAEHN0dHMAAAAAAAAAAAAAABBzdHNjAAAAAAAAAAAAAAAUc3RzegAAAAAAAAAAAAAAAAAAABBzdGNvAAAAAAAAAAAAAAAUdm1oZAAAAAEAAAAAAAAAAA=="
+				}
+			]
+		},
+		"refused": true
+	},
+	{
+		"name": "init data that is not base64",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "video",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "video",
+					"codec": "avc1.42001f",
+					"initData": "not base64!"
+				}
+			]
+		},
+		"refused": true
+	},
+	{
+		"name": "init data without its base64 padding",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "video",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "video",
+					"codec": "avc1.42001f",
+					"initData": "AQ"
+				}
+			]
+		},
+		"refused": true
+	},
+	{
+		"name": "video without a codec",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "video",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "video"
+				}
+			]
+		},
+		"refused": true
+	},
+	{
+		"name": "audio without a codec",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "audio",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "audio",
+					"samplerate": 48000,
+					"channelConfig": "2"
+				}
+			]
+		},
+		"refused": true
+	},
+	{
+		"name": "a malformed H.264 codec",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "video",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "video",
+					"codec": "avc1.zz"
+				}
+			]
+		},
+		"refused": true
+	},
+	{
+		"name": "a malformed AAC codec",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "audio",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "audio",
+					"codec": "mp4a.40.zz",
+					"samplerate": 48000,
+					"channelConfig": "2"
+				}
+			]
+		},
+		"refused": true
+	},
+	{
+		"name": "a width past 32 bits",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "video",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "video",
+					"codec": "avc1.42001f",
+					"width": 4294967296
+				}
+			]
+		},
+		"refused": true
+	},
+	{
+		"name": "a fractional width",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "video",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "video",
+					"codec": "avc1.42001f",
+					"width": 1.5
+				}
+			]
+		},
+		"refused": true
+	},
+	{
+		"name": "a zero height under an empty codec",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "video",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "video",
+					"codec": "",
+					"height": 0
+				}
+			]
+		},
+		"refused": true
+	},
+	{
+		"name": "the PAT's PID as the PCR PID",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "video",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "video",
+					"codec": "avc1.42001f"
+				},
+				{
+					"name": "ts",
+					"packaging": "mpeg2ts",
+					"isLive": true,
+					"mpeg2tsPcrPid": 0
+				}
+			]
+		},
+		"refused": true
+	},
+	{
+		"name": "an unsafe mpeg2tsMuxRate",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "video",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "video",
+					"codec": "avc1.42001f"
+				},
+				{
+					"name": "ts",
+					"packaging": "mpeg2ts",
+					"isLive": true,
+					"mpeg2tsMuxRate": 9007199254740992
+				}
+			]
+		},
+		"refused": true
+	},
+	{
+		"name": "an unsafe generatedAt",
+		"catalog": {
+			"version": "draft-01",
+			"generatedAt": 9007199254740992,
+			"tracks": [
+				{
+					"name": "video",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "video",
+					"codec": "avc1.42001f"
+				}
+			]
+		},
+		"refused": true
+	},
+	{
+		"name": "an unsafe bitrate",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "video",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "video",
+					"codec": "avc1.42001f",
+					"bitrate": 9007199254740992
+				}
+			]
+		},
+		"refused": true
+	},
+	{
+		"name": "an unsafe jitter",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "video",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "video",
+					"codec": "avc1.42001f",
+					"jitter": 9007199254740992
+				}
+			]
+		},
+		"refused": true
+	},
+	{
+		"name": "an unsafe delay",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "video",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "video",
+					"codec": "avc1.42001f",
+					"delay": 9007199254740992
+				}
+			]
+		},
+		"refused": true
+	},
+	{
+		"name": "a null codec",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "text",
+					"packaging": "eventtimeline",
+					"isLive": true,
+					"role": "caption",
+					"codec": null
+				}
+			]
+		},
+		"refused": true
+	},
+	{
+		"name": "a null maxGroupDuration",
+		"catalog": {
+			"version": "draft-01",
+			"tracks": [
+				{
+					"name": "video",
+					"packaging": "loc",
+					"isLive": true,
+					"role": "video",
+					"codec": "avc1.42001f",
+					"maxGroupDuration": null
+				}
+			]
+		},
+		"refused": true
+	}
+]

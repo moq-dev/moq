@@ -3,8 +3,8 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Time } from "@moq/net";
-import { decodeDataSegment, decodeInitSegment, type InitSegment } from "./decode.ts";
-import { ASC, aacInit, box, words } from "./init.test-util.ts";
+import { decodeDataSegment, decodeInitSegment, decodeSampleEntries, type InitSegment } from "./decode.ts";
+import { ASC, aacInit, box, HVCC, hevcInit, videoInit, words } from "./init.test-util.ts";
 
 // A scale-less track's timestamp, its group's key, which carries no time.
 const UNTIMED = Time.Timestamp.unscaled(0n);
@@ -120,5 +120,56 @@ describe("esds AudioSpecificConfig", () => {
 	test("a truncated ES_Descriptor refuses the init segment", () => {
 		// The URL claims more bytes than the descriptor holds.
 		expect(() => decodeInitSegment(aacInit(0x40, [200]))).toThrow();
+	});
+});
+
+describe("sample entries", () => {
+	test("each track's entry is read with its codec configuration", () => {
+		const [aac] = decodeSampleEntries(aacInit());
+		expect(aac.type).toBe("mp4a");
+		expect(Array.from(aac.config ?? [])).toEqual(ASC);
+
+		// An audio track ahead of the video one, in one moov.
+		const tracks = [aacInit(), hevcInit()].map((init) => init.subarray(8));
+		const both = decodeSampleEntries(box("moov", ...tracks));
+		expect(both.map((entry) => entry.type)).toEqual(["mp4a", "hvc1"]);
+		expect(Array.from(both[1].config ?? [])).toEqual(HVCC);
+	});
+
+	test("a remainder too short for a box is padding, except after the counted sample entries", () => {
+		const init = videoInit("dvh1");
+		const pad = new Uint8Array(4);
+		expect(decodeSampleEntries(new Uint8Array([...init, ...pad]))).toEqual([{ type: "dvh1" }]);
+		// `stsd` ends the segment, so growing it and each container around it pads it alone.
+		const tail = new Uint8Array([...init, ...pad]);
+		const view = new DataView(tail.buffer);
+		for (const type of ["moov", "trak", "mdia", "minf", "stbl", "stsd"]) {
+			const at = Buffer.from(tail).indexOf(type) - 4;
+			view.setUint32(at, view.getUint32(at) + pad.byteLength);
+		}
+		expect(() => decodeSampleEntries(tail)).toThrow("Trailing bytes in stsd box");
+	});
+
+	test("an entry this can't configure is listed by type", () => {
+		expect(decodeSampleEntries(videoInit("dvh1"))).toEqual([{ type: "dvh1" }]);
+	});
+
+	test.each([
+		["av01", "av1C", [0x81, 0, 0, 0], [0x82, 0, 0, 0]],
+		["vp09", "vpcC", [1, 0, 0, 0, 0, 31, 0x80, 1, 1, 1, 0, 0], [0, 0, 0, 0, 0, 31, 0x80, 1, 1, 1, 0, 0]],
+		["avc3", "avcC", [1, 0x42, 0, 0x1f, 0xff, 0xe1, 0, 1, 0x67, 0], [2, 0x42, 0, 0x1f, 0xff, 0xe0, 0]],
+	])("%s refuses a missing, truncated, or newer %s", (type, name, valid, newer) => {
+		const entry = (...config: Uint8Array[]) => decodeSampleEntries(videoInit(type, ...config));
+		const config = (bytes: number[]) => box(name, new Uint8Array(bytes));
+		// Four bytes of padding after the last box, as QuickTime muxers leave.
+		expect(entry(config(valid), new Uint8Array(4))).toEqual([{ type, config: new Uint8Array(valid) }]);
+		expect(() => entry()).toThrow(`No ${name} box found`);
+		expect(() => entry(config(valid.slice(0, -1)))).toThrow(`Truncated ${name} box`);
+		expect(() => entry(config(newer))).toThrow(`Unsupported ${name} version`);
+	});
+
+	test("bytes that are no init segment are refused", () => {
+		expect(() => decodeSampleEntries(new TextEncoder().encode("not an init segment"))).toThrow();
+		expect(() => decodeSampleEntries(new Uint8Array())).toThrow("No moov box found");
 	});
 });

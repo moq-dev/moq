@@ -12,6 +12,7 @@ class FakeNode extends EventTarget {
 			this.className = [this.className, ...names].join(" ");
 		},
 		remove() {},
+		toggle() {},
 	};
 
 	setAttribute() {}

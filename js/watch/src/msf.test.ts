@@ -1,8 +1,67 @@
 import { expect, test } from "bun:test";
+import * as Catalog from "@moq/hang/catalog";
 import { u53 } from "@moq/hang/catalog";
 import * as Msf from "@moq/msf";
 import { Path } from "@moq/net";
 import { toHang } from "./msf.ts";
+
+// The parameters hang requires of audio, for tests about something else.
+const PARAMS = { samplerate: 48000, channelConfig: "2" };
+
+type Rendition = Catalog.VideoConfig | Catalog.AudioConfig | Catalog.TextConfig;
+
+// A case of the fixture `rs/moq-mux` replays too: refused whole, or converted to the listed renditions.
+type Case = {
+	name: string;
+	catalog: unknown;
+	base?: string;
+	refused?: boolean;
+	video?: Record<string, Record<string, unknown>>;
+	audio?: Record<string, Record<string, unknown>>;
+	text?: Record<string, Record<string, unknown>>;
+	syncInterval?: number;
+};
+
+const parity = (await Bun.file(
+	new URL("../../../rs/moq-msf/fixtures/catalog-parity.json", import.meta.url),
+).json()) as Case[];
+
+// The members the fixture lists, leaving out the absent ones as it does.
+function listed(renditions: Record<string, Rendition> = {}): Record<string, Record<string, unknown>> {
+	return Object.fromEntries(
+		Object.entries(renditions).map(([id, config]) => {
+			const { container, jitter, delay, broadcast } = config;
+			const kind = container.kind === "unknown" ? container.raw.kind : container.kind;
+			const members = {
+				...("format" in config && { format: config.format }),
+				...("codec" in config && { codec: config.codec, description: config.description }),
+				...("sampleRate" in config && {
+					sampleRate: config.sampleRate,
+					numberOfChannels: config.numberOfChannels,
+				}),
+				container: kind,
+				jitter,
+				delay,
+				broadcast,
+			};
+			return [id, Object.fromEntries(Object.entries(members).filter(([, value]) => value !== undefined))];
+		}),
+	);
+}
+
+test.each(parity.map((c) => [c.name, c] as const))("shared parity fixture: %s", (_, c) => {
+	const convert = () =>
+		toHang(Msf.decode(new TextEncoder().encode(JSON.stringify(c.catalog))), Path.from(c.base ?? ""));
+	if (c.refused) {
+		expect(convert).toThrow();
+		return;
+	}
+	const root = Catalog.checkRenditions(convert());
+	expect(listed(root.video?.renditions)).toEqual(c.video ?? {});
+	expect(listed(root.audio?.renditions)).toEqual(c.audio ?? {});
+	expect(listed(root.text?.renditions)).toEqual(c.text ?? {});
+	expect<number | undefined>(root.sync?.interval).toBe(c.syncInterval);
+});
 
 test("copies delay onto the hang rendition", () => {
 	const catalog: Msf.Catalog = {
@@ -20,6 +79,7 @@ test("copies delay onto the hang rendition", () => {
 				packaging: "loc",
 				role: "audio",
 				codec: "opus",
+				...PARAMS,
 				delay: 80,
 			},
 		],
@@ -39,6 +99,7 @@ test.each(["loc", "legacy"])("reads language and derives Opus decoder warmup fro
 					packaging,
 					role: "audio",
 					codec: "opus",
+					...PARAMS,
 					samplerate,
 					lang: "es-419",
 					delay: 3,
@@ -56,8 +117,8 @@ test.each(["loc", "legacy"])("reads language and derives Opus decoder warmup fro
 });
 
 test.each(["mp4a.40.2", "flac", "future-audio"])("keeps MSF decoder warmup absent for %s", (codec) => {
-	const audio = toHang({ tracks: [{ name: "audio", packaging: "loc", role: "audio", codec }] }).audio?.renditions
-		.audio;
+	const audio = toHang({ tracks: [{ name: "audio", packaging: "loc", role: "audio", codec, ...PARAMS }] }).audio
+		?.renditions.audio;
 	expect(audio?.codec).toBe(codec);
 	expect(audio?.warmup).toBeUndefined();
 });
@@ -98,13 +159,13 @@ test("rejects a zero dimension, sample rate, or channel count, or a negative fra
 	}
 
 	// A fractional frame rate is fine, a zero one is no hint, a signed count is a count, and a
-	// channelConfig that is not a count reads the default.
+	// channelConfig that is not a count is read from the codec config, here stereo AAC.
 	const hang = toHang({
 		tracks: [
 			{ ...video, framerate: 29.97 },
 			{ ...video, name: "still", framerate: 0 },
-			{ ...audio, channelConfig: "2.1" },
-			{ ...audio, name: "mono", channelConfig: "+1" },
+			{ ...audio, codec: "mp4a.40.2", initData: "EhA=", channelConfig: "2.1" },
+			{ ...audio, name: "mono", samplerate: 48000, channelConfig: "+1" },
 		],
 	});
 	expect(hang.video?.renditions.video?.framerate).toBe(29.97);
@@ -128,6 +189,7 @@ test("rounds a fractional MSF delay up, drops zero, and rejects a negative one",
 				packaging: "loc",
 				role: "audio",
 				codec: "opus",
+				...PARAMS,
 				delay: 0.2,
 			},
 			{
@@ -135,6 +197,7 @@ test("rounds a fractional MSF delay up, drops zero, and rejects a negative one",
 				packaging: "loc",
 				role: "audio",
 				codec: "opus",
+				...PARAMS,
 				delay: 0,
 			},
 		],
@@ -148,7 +211,7 @@ test("rounds a fractional MSF delay up, drops zero, and rejects a negative one",
 	// A rendition cannot trail the earliest by a negative amount, even between -1 and 0.
 	for (const delay of [-1, -0.5]) {
 		const negative: Msf.Catalog = {
-			tracks: [{ name: "audio", packaging: "loc", role: "audio", codec: "opus", delay }],
+			tracks: [{ name: "audio", packaging: "loc", role: "audio", codec: "opus", ...PARAMS, delay }],
 		};
 		expect(() => toHang(negative)).toThrow();
 	}
@@ -159,7 +222,7 @@ test("rounds a fractional MSF jitter up, keeps zero, and rejects a negative one"
 	const catalog: Msf.Catalog = {
 		tracks: [
 			{ name: "video", packaging: "loc", role: "video", codec: "vp09.00.10.08", jitter: 33.333333 },
-			{ name: "audio", packaging: "loc", role: "audio", codec: "opus", jitter: 20.5 },
+			{ name: "audio", packaging: "loc", role: "audio", codec: "opus", ...PARAMS, jitter: 20.5 },
 			{ name: "zero", packaging: "loc", role: "video", codec: "vp09.00.10.08", jitter: 0 },
 			{ name: "text", packaging: "loc", role: "caption", codec: "vtt", jitter: 12.5 },
 			{ name: "text-zero", packaging: "loc", role: "caption", codec: "vtt", jitter: 0 },
@@ -176,13 +239,12 @@ test("rounds a fractional MSF jitter up, keeps zero, and rejects a negative one"
 	expect(hang.text?.renditions["text-zero"]?.jitter).toBe(u53(0));
 
 	for (const jitter of [-1, -0.5]) {
-		const negative: Msf.Catalog = {
-			tracks: [
-				{ name: "video", packaging: "loc", role: "video", codec: "vp09.00.10.08", jitter },
-				{ name: "audio", packaging: "loc", role: "audio", codec: "opus", jitter },
-			],
-		};
-		expect(() => toHang(negative)).toThrow();
+		for (const track of [
+			{ name: "video", packaging: "loc", role: "video", codec: "vp09.00.10.08", jitter },
+			{ name: "audio", packaging: "loc", role: "audio", codec: "opus", ...PARAMS, jitter },
+		]) {
+			expect(() => toHang({ tracks: [track] })).toThrow();
+		}
 	}
 });
 
@@ -216,7 +278,8 @@ test("keeps legacy packaging as the legacy container", () => {
 	expect(toHang(catalog).video?.renditions.video?.container).toEqual({ kind: "legacy" });
 });
 
-test("drops a cmaf rendition without a usable init segment", () => {
+test("a cmaf rendition without a usable init segment refuses the catalog", () => {
+	const playable = { name: "playable", packaging: "loc", role: "video", codec: "vp8" };
 	const track: Msf.Track = {
 		name: "video",
 		packaging: "cmaf",
@@ -224,8 +287,8 @@ test("drops a cmaf rendition without a usable init segment", () => {
 		codec: "vp09.00.10.08",
 	};
 
-	expect(toHang({ tracks: [track] }).video?.renditions.video).toBeUndefined();
-	expect(toHang({ tracks: [{ ...track, initData: "not base64!" }] }).video?.renditions.video).toBeUndefined();
+	expect(() => toHang({ tracks: [playable, track] })).toThrow("missing initData");
+	expect(() => toHang({ tracks: [playable, { ...track, initData: "not base64!" }] })).toThrow("malformed initData");
 });
 
 test("drops a rendition whose packaging is unknown", () => {
@@ -279,7 +342,7 @@ test("a track without a role, or with the audiodescription or signlanguage role,
 	expect(catalog).toEqual({});
 });
 
-test("unsupported optional text packaging keeps playable audio and video", () => {
+test("unsupported text packaging stays listed beside playable audio and video", () => {
 	const tracks = [
 		{ name: "video", packaging: "loc", role: "video", codec: "vp09.00.10.08" },
 		{ name: "audio", packaging: "loc", role: "audio", codec: "opus", samplerate: 48000, channelConfig: "2" },
@@ -288,7 +351,11 @@ test("unsupported optional text packaging keeps playable audio and video", () =>
 		const catalog = toHang({ tracks: [...tracks, { name: "text", packaging: "future", role, codec: "vtt" }] });
 		expect(catalog.video?.renditions.video?.codec).toBe("vp09.00.10.08");
 		expect(catalog.audio?.renditions.audio?.codec).toBe("opus");
-		expect(catalog.text).toBeUndefined();
+		expect(catalog.text?.renditions.text).toMatchObject({
+			format: "vtt",
+			role,
+			container: { kind: "unknown", raw: { kind: "future" } },
+		});
 	}
 });
 
@@ -296,9 +363,12 @@ test("a text track with supported packaging still requires its codec", () => {
 	expect(() => toHang({ tracks: [{ name: "text", packaging: "loc", role: "caption" }] })).toThrow("missing codec");
 });
 
-test("unsupported text packaging is skipped before its codec is required", () => {
-	const catalog = toHang({ tracks: [{ name: "text", packaging: "future", role: "caption" }] });
-	expect(catalog.text).toBeUndefined();
+test("text in unsupported packaging needs no codec", () => {
+	const catalog = toHang({ tracks: [{ name: "text", packaging: "eventtimeline", role: "caption" }] });
+	expect(catalog.text?.renditions.text).toMatchObject({
+		format: "eventtimeline",
+		container: { kind: "unknown", raw: { kind: "eventtimeline" } },
+	});
 });
 
 test("a text track named __proto__ is kept as a rendition", () => {
@@ -427,7 +497,7 @@ test("MSF namespaces preserve self and root references and refuse unrepresentabl
 
 test("a later MSF track with a name replaces the earlier one, whatever its role", () => {
 	const video: Msf.Track = { name: "main", packaging: "loc", role: "video", codec: "vp8" };
-	const audio: Msf.Track = { name: "main", packaging: "loc", role: "audio", codec: "opus", samplerate: 48_000 };
+	const audio: Msf.Track = { name: "main", packaging: "loc", role: "audio", codec: "opus", ...PARAMS };
 	const root = toHang({ tracks: [video, { ...video, codec: "vp09.00.10.08" }, audio] });
 	expect(root.video).toBeUndefined();
 	expect(root.audio?.renditions.main?.codec).toBe("opus");

@@ -294,8 +294,7 @@ export class Renderer {
 		// A new track gets its own chance to complain about its clock.
 		this.#skewWarned = false;
 
-		// Pick the frame container. Text uses `legacy`, `loc`, `raw`, or `cts`; anything else
-		// (e.g. `cmaf`) would misread the cue payload, so skip it rather than render garbage.
+		// Pick the frame container.
 		let format: Container.Format;
 		if (config.container.kind === "legacy") {
 			format = new Container.Legacy.Format("data");
@@ -306,7 +305,7 @@ export class Renderer {
 		} else if (config.container.kind === "cts") {
 			format = new Container.Cts.Format("data");
 		} else {
-			console.warn(`captions: unsupported container "${config.container.kind}" for track ${track}`);
+			// `renderable` refused it: reading another container as one of these renders garbage.
 			return;
 		}
 

@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Parsing refuses a catalog over 1 MiB (was 32 MiB) or 256 renditions, and `Catalog::to_json` refuses to write one.
+- Parsing refuses a `null` where MSF defines an optional member, matching `@moq/msf`.
+- Parsing and serializing refuse a `generatedAt`, `bitrate`, `mpeg2tsMuxRate`, `jitter`, or `delay` past 2^53 - 1, and an `mpeg2tsPcrPid` outside 1 to 8190.
 - Serializing a `Catalog` refuses one resolving to over 32 MiB of init data summed across tracks, as parsing already did.
 
 ## [0.5.2](https://github.com/moq-dev/moq/compare/moq-msf-v0.5.1...moq-msf-v0.5.2) - 2026-11-23

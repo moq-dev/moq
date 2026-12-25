@@ -343,7 +343,7 @@ fn text_config_from_msf(track: &moq_msf::Track, init_cache: &mut InitDataCache) 
 	config.label = track.label.clone();
 	config.container = container;
 	config.jitter = track.jitter;
-	config.delay = track.delay;
+	config.delay = track.delay.filter(|delay| !delay.is_zero());
 	Ok(config)
 }
 
@@ -384,7 +384,7 @@ fn video_config_from_msf(track: &moq_msf::Track, init_cache: &mut InitDataCache)
 	config.framerate = track.framerate.filter(|fps| *fps != 0.0);
 	config.container = container;
 	config.jitter = track.jitter;
-	config.delay = track.delay;
+	config.delay = track.delay.filter(|delay| !delay.is_zero());
 	Ok(Some(config))
 }
 
@@ -434,7 +434,7 @@ fn audio_config_from_msf(track: &moq_msf::Track, init_cache: &mut InitDataCache)
 	config.description = legacy_description(track, init_cache)?;
 	config.container = container;
 	config.jitter = track.jitter;
-	config.delay = track.delay;
+	config.delay = track.delay.filter(|delay| !delay.is_zero());
 	Ok(Some(config))
 }
 
@@ -614,6 +614,7 @@ fn derive_from_cmaf_moov(track: &moq_msf::Track, init: bytes::Bytes) -> Result<D
 
 #[cfg(test)]
 mod test {
+	mod parity;
 	mod rendition;
 
 	#[test]
@@ -899,26 +900,6 @@ mod test {
 			let again = from_msf(&msf, &moq_net::Path::empty()).unwrap();
 			assert_eq!(again.text.renditions["events"], catalog.text.renditions["events"]);
 		}
-	}
-
-	/// A `null` maximum reads as absent: on a caption it changes nothing, and on a video track it
-	/// leaves no interval, without failing the catalog either way.
-	#[test]
-	fn a_null_max_group_duration_is_absent() {
-		let parse = |video: &str, caption: &str| {
-			let json = format!(
-				r#"{{"version":"draft-01","tracks":[
-					{{"name":"video","packaging":"loc","role":"video","codec":"avc1.640028","maxGroupDuration":{video}}},
-					{{"name":"caption","packaging":"loc","role":"caption","codec":"vtt","maxGroupDuration":{caption}}}
-				]}}"#
-			);
-			let msf = moq_msf::Catalog::<()>::from_str(&json).unwrap();
-			from_msf(&msf, &moq_net::Path::empty()).unwrap()
-		};
-		let catalog = parse("2000", "null");
-		assert!(catalog.video.renditions.contains_key("video"));
-		assert_eq!(catalog.sync.interval, Some(std::time::Duration::from_millis(2000)));
-		assert_eq!(parse("null", "2000").sync.interval, None);
 	}
 
 	#[test]

@@ -569,19 +569,119 @@ fn max_group_duration_bounds() {
 		assert_eq!(catalog.tracks[0].max_group_duration, Some(expected), "{value}");
 	}
 
-	for value in ["-1", "-0.5", "9007199254740992", "1e300", r#""2000""#, "[2000]"] {
+	for value in ["-1", "-0.5", "9007199254740992", "1e300", r#""2000""#, "[2000]", "null"] {
 		parse_max_group_duration(value).expect_err(value);
 	}
-
-	// `null` is absent, as for `jitter`, and is written back as an omission.
-	let catalog = parse_max_group_duration("null").unwrap();
-	assert_eq!(catalog.tracks[0].max_group_duration, None);
-	assert!(!catalog.to_json().unwrap().contains("maxGroupDuration"));
 
 	// Writing refuses what a reader would refuse.
 	let mut track = track_with_sap_and_jitter();
 	track.max_group_duration = Some(Duration::from_millis(MAX_SAFE_INTEGER + 1));
 	Catalog::new(vec![track]).to_json().expect_err("past 2^53 - 1 ms");
+}
+
+/// An optional member MSF defines is absent or holds a value; only an extension's may be `null`.
+#[test]
+fn a_null_member_is_refused() {
+	let parse = |root: &str, track: &str| {
+		Catalog::<serde_json::Map<String, serde_json::Value>>::from_str(&format!(
+			r#"{{"version":"draft-01"{root},"tracks":[{{"name":"v","packaging":"loc"{track}}}]}}"#
+		))
+	};
+	for name in ["generatedAt", "isComplete", "initDataList"] {
+		parse(&format!(r#","{name}":null"#), "").expect_err(name);
+	}
+	// Every member `Track` writes, so a new one cannot miss the rule.
+	let mut full = track_with_sap_and_jitter();
+	full.namespace = Some("room".into());
+	full.mpeg2ts_mode = Some("unmodified-program".into());
+	full.mpeg2ts_packet_size = Some(188);
+	full.mpeg2ts_program_number = Some(1);
+	full.mpeg2ts_pcr_pid = Some(256);
+	full.mpeg2ts_random_access = Some(true);
+	full.mpeg2ts_mux_rate = Some(6_000_000);
+	full.role = Some(Role::Video);
+	full.label = Some("label".into());
+	full.lang = Some("en".into());
+	full.codec = Some("vp8".into());
+	(full.width, full.height, full.framerate) = (Some(1), Some(1), Some(1.0));
+	(full.samplerate, full.channel_config, full.bitrate) = (Some(48_000), Some("2".into()), Some(1));
+	full.init_data = Some("AQID".into());
+	full.init_ref = Some("init0".into());
+	(full.render_group, full.alt_group) = (Some(1), Some(1));
+	full.delay = Some(Duration::from_millis(1));
+	full.max_group_duration = Some(Duration::from_millis(1));
+	let serde_json::Value::Object(members) = serde_json::to_value(&full).unwrap() else {
+		panic!("a track is an object");
+	};
+	assert_eq!(members.len(), 29);
+	for name in members
+		.keys()
+		.filter(|name| !["name", "packaging"].contains(&name.as_str()))
+	{
+		parse("", &format!(r#","{name}":null"#)).expect_err(name);
+	}
+
+	let catalog = parse(r#","section":null"#, r#","future":null"#).unwrap();
+	assert_eq!(catalog.ext["section"], serde_json::Value::Null);
+}
+
+/// Integers wider than 32 bits and durations stop at 2^53 - 1, and a PCR PID at 8190, whichever way
+/// the catalog goes.
+#[test]
+fn wide_numbers_are_bounded() {
+	let parse = |member: &str, value: &str| {
+		let track = format!(r#"{{"name":"v","packaging":"loc","{member}":{value}}}"#);
+		Catalog::<()>::from_str(&match member {
+			"generatedAt" => format!(r#"{{"version":"draft-01","generatedAt":{value},"tracks":[]}}"#),
+			_ => format!(r#"{{"version":"draft-01","tracks":[{track}]}}"#),
+		})
+	};
+	for member in ["generatedAt", "bitrate", "mpeg2tsMuxRate", "jitter", "delay"] {
+		let catalog = parse(member, "9007199254740991").expect(member);
+		assert_eq!(
+			catalog,
+			Catalog::from_str(&catalog.to_json().unwrap()).unwrap(),
+			"{member}"
+		);
+		parse(member, "9007199254740992").expect_err(member);
+		parse(member, "-1").expect_err(member);
+	}
+	for (pid, valid) in [("0", false), ("1", true), ("8190", true), ("8191", false)] {
+		assert_eq!(parse("mpeg2tsPcrPid", pid).is_ok(), valid, "{pid}");
+	}
+
+	// Writing refuses what a reader would refuse.
+	let catalog = Catalog::<()> {
+		generated_at: Some(MAX_SAFE_INTEGER + 1),
+		..Default::default()
+	};
+	catalog.to_json().expect_err("generatedAt");
+	let edits: [fn(&mut Track); 5] = [
+		|track| track.bitrate = Some(MAX_SAFE_INTEGER + 1),
+		|track| track.mpeg2ts_mux_rate = Some(u64::MAX),
+		|track| track.mpeg2ts_pcr_pid = Some(0x1fff),
+		|track| track.jitter = Some(Duration::from_millis(MAX_SAFE_INTEGER + 1)),
+		|track| track.delay = Some(Duration::MAX),
+	];
+	for (index, edit) in edits.into_iter().enumerate() {
+		let mut track = Track::new("v", Packaging::Loc);
+		edit(&mut track);
+		Catalog::new(vec![track]).to_json().expect_err(&index.to_string());
+	}
+}
+
+/// A fractional duration keeps its value and its text across a rewrite.
+#[test]
+fn fractional_durations_are_stable() {
+	for value in ["33.333333", "0.000001", "15.5", "20.999999", "1099511627776.25"] {
+		let json = format!(r#"{{"version":"draft-01","tracks":[{{"name":"v","packaging":"loc","jitter":{value}}}]}}"#);
+		let written = Catalog::<()>::from_str(&json).unwrap().to_json().unwrap();
+		assert!(
+			written.contains(&format!(r#""jitter":{value}"#)) || value == "0.000001",
+			"{written}"
+		);
+		assert_eq!(Catalog::<()>::from_str(&written).unwrap().to_json().unwrap(), written);
+	}
 }
 
 #[test]

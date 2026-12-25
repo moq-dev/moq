@@ -5,16 +5,19 @@ import type { Origin } from "../sync.ts";
 
 // The cue formats the renderer knows how to display. Renditions in any other format (e.g. "ttml")
 // are still listed in `available` for a picker, but selecting one warns and renders nothing.
-const RENDERABLE = new Set(["vtt", "utf8", "transcript", "cea608"]);
+const FORMATS = new Set(["vtt", "utf8", "transcript", "cea608"]);
+
+// The containers the renderer reads a cue payload from.
+const CONTAINERS = new Set(["legacy", "loc", "raw", "cts"]);
 
 /** Allow late recognition results before the publisher advertises a rendition delay.
  * @internal
  */
 export const DEFAULT_DELAY_MS = 3000;
 
-/** Whether the renderer can display a text rendition's cue format. */
+/** Whether the renderer can display a text rendition: it knows the cue format and reads the container. */
 export function renderable(config: Catalog.TextConfig): boolean {
-	return RENDERABLE.has(config.format);
+	return FORMATS.has(config.format) && CONTAINERS.has(config.container.kind);
 }
 
 /** Signals the source reads. */
@@ -106,7 +109,11 @@ export class Source {
 		}
 
 		if (!renderable(config)) {
-			console.warn(`captions: unsupported format ${JSON.stringify(config.format)} for track ${target}`);
+			const { container } = config;
+			const kind = container.kind === "unknown" ? container.raw.kind : container.kind;
+			console.warn(
+				`captions: unsupported format ${JSON.stringify(config.format)} or container ${JSON.stringify(kind)} for track ${target}`,
+			);
 		}
 
 		effect.set(this.#out.track, target);

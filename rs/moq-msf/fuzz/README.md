@@ -32,7 +32,8 @@ reading the catalog track itself.
 ## When something fails
 
 Fix the bug, then commit the input under `regressions/msf/`, which
-`fuzz::tests::regressions` replays as part of the normal test suite. An input `js/msf`
-decodes differently also goes into `../fixtures/`. Reference it explicitly in both
-`rs/moq-msf/src/lib.rs` and `js/msf/src/catalog.test.ts`, following the
-`catalog-names.json` tests. Neither suite discovers fixtures automatically.
+`fuzz::tests::regressions` replays as part of the normal test suite. A catalog
+JavaScript accepts, refuses, or converts differently also goes into
+`../fixtures/catalog-parity.json`, which `moq-mux` (`catalog/msf/consumer/test/parity.rs`)
+and `js/watch/src/msf.test.ts` both replay, from the wire to the hang catalog. It is not a
+seed: many of its cases are refused, and every seed must be accepted.
