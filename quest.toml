@@ -380,7 +380,7 @@ run = "python3 sh/changed.test.py"
 [tests.tooling-large-files]
 tier = "pr"
 tags = ["tooling"]
-paths = ["sh/large-files.test.py", "sh/large-files.sh", "sh/changed.sh"]
+paths = ["sh/large-files.test.py", "sh/large-files.sh", "sh/changed.sh", "sh/test_env.py"]
 run = "python3 sh/large-files.test.py"
 
 [tests.tooling-migrate]
@@ -629,6 +629,12 @@ tier = "pr"
 tags = ["tooling"]
 paths = ["sh/rs/standalone-locks.test.py", "sh/rs/standalone-locks.py"]
 run = "python3 sh/rs/standalone-locks.test.py"
+
+[tests.tooling-verify-packages]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/rs/verify-packages.test.py", "sh/rs/verify-packages.py"]
+run = "python3 sh/rs/verify-packages.test.py"
 
 [tests.tooling-lock-seeds]
 tier = "pr"

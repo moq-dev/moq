@@ -54,8 +54,8 @@ enabled (`git_release_enable = false` with `git_tag_enable` at its default
 the one-time backfill of the 7 tags missed while `#13700` was active.
 
 Decided 2026-12-24 (maintainer): ✅ add a post-`release-plz release` step in
-`rs/justfile` (`release` recipe, lines 734-736) and
-`.github/workflows/release-rs.yml` (`Release` step, lines 94-97) that verifies
+`rs/justfile` (`release` recipe) and
+`.github/workflows/release-rs.yml` (`Release` step) that verifies
 tags for published workspace crate versions and creates any missing tag with
 retries, running even if `release-plz release` exits non-zero after publishing
 crates (rejected: changing `release-plz` PR rebase/update behavior, since PR
@@ -63,9 +63,9 @@ crates (rejected: changing `release-plz` PR rebase/update behavior, since PR
 
 Implementation steps:
 
-1. Update the `release` recipe in `rs/justfile` (lines 734-736) and its
-   invocation in `.github/workflows/release-rs.yml` (lines 94-97) so that
-   `release-plz release --git-token "$GITHUB_TOKEN"` captures its exit status
+1. Update the `release` recipe in `rs/justfile` and its
+   invocation in `.github/workflows/release-rs.yml` so that
+   `release-plz release --no-verify --git-token "$GITHUB_TOKEN"` captures its exit status
    and always runs tag verification/reconciliation before returning. If
    `release-plz release` failed (for example on a transient GitHub tag error or
    30-minute OIDC token expiry), still reconcile tags for every crate that

@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 
 import parallel_tests
-from test_env import dispatch_env
+from test_env import dispatch_env, real_tool
 
 ROOT = Path(__file__).resolve().parent.parent
 # A stub's body that appends its name and arguments to $LISTED, reading out a
@@ -107,7 +107,7 @@ class QueryTests(unittest.TestCase):
             "tee",
             "python3",
         ):
-            (self.bin / command).symlink_to(shutil.which(command))
+            (self.bin / command).symlink_to(real_tool(command))
         self.env = dispatch_env(
             LOCAL_SUPERVISED="1",
             PATH=str(self.bin),

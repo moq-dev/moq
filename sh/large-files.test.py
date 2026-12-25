@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from test_env import real_tool
+
 ROOT = Path(__file__).resolve().parent.parent
 CAP = 500 * 1024
 
@@ -24,7 +26,7 @@ class LargeFilesTests(unittest.TestCase):
         self.bin = self.root / "bin"
         self.bin.mkdir()
         for command in ("bash", "git", "sort", "wc", "mktemp", "rm", "cp", "tee"):
-            (self.bin / command).symlink_to(shutil.which(command))
+            (self.bin / command).symlink_to(real_tool(command))
         self.env = dict(os.environ, PATH=str(self.bin), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
         self.env.pop("GITHUB_BASE_REF", None)
         self.git("init", "-q", "-b", "main")

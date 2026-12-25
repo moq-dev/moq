@@ -18,6 +18,7 @@ on:
     # or its API shouldn't queue one.
     paths:
       - "rs/**"
+      - "sh/rs/verify-packages.py"
       # The Nix build plan, which no crate reads.
       - "!rs/Cargo.nix"
       - "!rs/crate-hashes.json"
@@ -34,9 +35,50 @@ on:
   workflow_dispatch:
 
 jobs:
+  # crates.io's trusted-publishing token expires 30 minutes after release-plz
+  # mints it, too short to also build every tarball. Build them first, in a job
+  # without write credentials; rerunning a failed publish skips this one.
+  verify:
+    name: Verify packages
+    runs-on: ubuntu-latest
+    if: ${{ github.repository_owner == 'moq-dev' && github.ref == 'refs/heads/release' }}
+    permissions:
+      contents: read
+      pull-requests: read
+      # For the Rust cache's read-only key.
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: ./.github/actions/nix
+
+      - name: Rust cache
+        uses: ./.github/actions/rust-cache
+
+      # For the merge of a release PR, `release-plz release` publishes the PR's
+      # last commit rather than the merge, whose tree differs if the PR was behind.
+      - name: Check out the commit release-plz publishes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
+            --jq 'map(select(.head.ref | startswith("release-plz-")))[0].head.sha // empty')
+          if [ -n "$head" ] && git merge-base --is-ancestor "$head" "$GITHUB_SHA"; then
+            git checkout --detach "$head"
+          fi
+
+      - name: Verify packages
+        run: nix develop .#rs --command just rs verify-packages
+
   release:
     name: Plz
 
+    needs: verify
     runs-on: ubuntu-latest
     if: ${{ github.repository_owner == 'moq-dev' && github.ref == 'refs/heads/release' }}
     # Write credentials live in the `publish` Environment, which only protected

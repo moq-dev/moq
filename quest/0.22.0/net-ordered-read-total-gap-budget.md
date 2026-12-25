@@ -10,7 +10,7 @@ Non-goals: public API or wire changes (`phase = "additive"`, `just api-diff --de
 
 Decided 2026-12-25 (maintainer): ✅ a reader's `max` bounds the total wait per gap across route switches: start one clock per gap when a newer group first becomes deliverable and preserve it across switches, in both Rust (`rs/moq-net/src/model/resume/reader.rs`) and JS (`js/net/src/resume.ts`) (rejected: per-route budget that resets on every replacement copy).
 
-Note: [PR #13999](https://github.com/moq-dev/moq/pull/13999) is already merged on `main`. This quest sequences after [finished-track-group-cut.md](/quest/0/finished-track-group-cut.md) (PR #13741) to avoid conflicts on the same resume reader state.
+Note: [PR #13999](https://github.com/moq-dev/moq/pull/13999) is already merged on `main`. This quest sequences after finished-track-group-cut.md (PR #13741) to avoid conflicts on the same resume reader state.
 
 ### 1. Track per-gap wait start across route copies (Rust and JS)
 
@@ -32,10 +32,6 @@ Note: [PR #13999](https://github.com/moq-dev/moq/pull/13999) is already merged o
 - Run both `verify-resume` and `verify-failover` (`rs/moq-net/verify/failover/FailoverChain.tla`) to confirm no existing resume or failover invariant regresses, plus `just check` and `just api-diff --deny --changed=origin/main`.
 
 Public API: none. Wire: none.
-
-## Required
-
-- [Deliver every group of a finished track whole under any task order](/quest/0/finished-track-group-cut.md) - sequences after the in-flight finished-track resume changes in `rs/moq-net/src/model/resume/` and `js/net/src/resume.ts`
 
 ## Closes
 
