@@ -902,6 +902,103 @@ async fn a_server_answers_ranges() {
 	);
 }
 
+/// A cold server answers recorded resources from only the rendition requested, then starts all
+/// root watchers when a live resource is requested.
+#[cfg(feature = "server")]
+#[tokio::test(start_paused = true)]
+async fn a_cold_server_reads_recorded_resources_without_live_watchers() {
+	use crate::server::{Request, Server};
+	use axum::http::StatusCode;
+
+	let (recording, _) = avc_recording(40).await;
+	let counting = recording.counting.clone();
+	let store = recording.finish().await;
+	let served = Served::open(&store, CACHE).await;
+	let server = Server::new(served.origin.consume(), Default::default());
+	let text = |body: Bytes| String::from_utf8(body.to_vec()).unwrap();
+	let read = |response: axum::response::Response| async move {
+		(
+			response.status(),
+			axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap(),
+		)
+	};
+	let parse = |path: &str| {
+		let path = path.split_once('?').map_or(path, |(path, _)| path);
+		Route::parse(path).unwrap_or_else(|| panic!("invalid test route {path}"))
+	};
+	fn request<'a>(path: &'a str) -> Request<'a> {
+		Request::new(path.split_once('?').map(|(_, query)| query))
+	}
+
+	let recorded_start = kio::clock::now();
+	let (status, master) = read(
+		server
+			.respond(&parse("/rec/master.m3u8"), Request::new(Some("start=0")))
+			.await,
+	)
+	.await;
+	let master = text(master);
+	assert_eq!(status, StatusCode::OK, "{master}");
+	let reads = counting.media();
+	assert!(reads.is_empty(), "recorded master read media: {reads:?}");
+	let media = master
+		.lines()
+		.find(|line| line.contains("video/360p/media.m3u8"))
+		.unwrap();
+	let media_route = format!("/rec/{media}");
+	let (status, media_body) = read(server.respond(&parse(&media_route), request(&media_route)).await).await;
+	let media_body = text(media_body);
+	assert_eq!(status, StatusCode::OK, "{media_body}");
+	let media_reads = counting.media();
+	assert!(!media_reads.is_empty());
+	assert!(
+		media_reads.iter().all(|(path, _)| path.starts_with("rec/360p/")),
+		"{media_reads:?}"
+	);
+	let init = media_body
+		.lines()
+		.find_map(|line| line.strip_prefix("#EXT-X-MAP:URI=\""))
+		.unwrap()
+		.trim_end_matches('\"')
+		.to_string();
+	let segment = media_body
+		.lines()
+		.find(|line| !line.starts_with('#'))
+		.unwrap()
+		.to_string();
+	let base = media_route.rsplit_once('/').unwrap().0;
+	for path in [init, segment] {
+		let route = format!("{base}/{path}");
+		let (status, _) = read(server.respond(&parse(&route), request(&route)).await).await;
+		assert_eq!(status, StatusCode::OK, "{route}");
+		let reads = counting.media();
+		assert!(reads.iter().all(|(path, _)| path.starts_with("rec/360p/")), "{reads:?}");
+	}
+
+	let (status, live_master) = read(server.respond(&parse("/rec/master.m3u8"), Request::new(None)).await).await;
+	let live_master = text(live_master);
+	assert_eq!(status, StatusCode::OK, "{live_master}");
+	for name in ["360p", "1080p", "audio"] {
+		assert!(
+			live_master.contains(&format!("{name}/media.m3u8")),
+			"{name}: {live_master}"
+		);
+	}
+	assert!(
+		recorded_start.elapsed() < crate::server::READY_TIMEOUT,
+		"recorded requests stalled"
+	);
+	let live_reads = counting.media();
+	for name in ["1080p", "audio"] {
+		assert!(
+			live_reads
+				.iter()
+				.any(|(path, _)| path.starts_with(&format!("rec/{name}/"))),
+			"live request did not start {name} watcher: {live_reads:?}"
+		);
+	}
+}
+
 /// A rendition whose live window can't read its newest object still plays by range.
 #[cfg(feature = "server")]
 #[tokio::test(start_paused = true)]

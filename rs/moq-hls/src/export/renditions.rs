@@ -90,6 +90,9 @@ pub enum Event {
 /// cursor's `Arc<Rendition>` must keep its records flowing after `Broadcaster::drop` clears the
 /// map, or its final segments would be silently lost.
 struct Feed {
+	/// Whether root rendition watchers have been started. Separate from `lazy`, which also
+	/// changes media binding and request behavior for included renditions.
+	watching: bool,
 	/// Every rendition created and still alive, the dropped ones pruned as the next registers. The
 	/// key sits beside each so pruning never holds a rendition.
 	targets: Vec<(Key, Weak<Rendition>)>,
@@ -146,6 +149,9 @@ pub(crate) struct Producer {
 struct State {
 	renditions: BTreeMap<Key, Arc<Rendition>>,
 	sync: Option<hang::catalog::Timeline>,
+	/// The latest catalog, retained while root watching is deferred so its unmetered holds can
+	/// start with the first live request.
+	pending: Option<(moq_mux::Source, Catalog)>,
 	/// The catalog's confirmed end, distinct from dropping its watcher.
 	finished: Option<crate::Result<()>>,
 	// Cache catalog quality order without counting it as a holder.
@@ -261,14 +267,18 @@ pub(crate) struct Fanout {
 
 impl Producer {
 	pub fn new(window: Duration, spawner: Spawner, named: bool) -> Self {
-		Self::build(window, spawner, named, false)
+		Self::build(window, spawner, named, false, true)
 	}
 
 	pub fn lazy(window: Duration, spawner: Spawner, named: bool) -> Self {
-		Self::build(window, spawner, named, true)
+		Self::build(window, spawner, named, true, false)
 	}
 
-	fn build(window: Duration, spawner: Spawner, named: bool, lazy: bool) -> Self {
+	pub(crate) fn deferred(window: Duration, spawner: Spawner, named: bool) -> Self {
+		Self::build(window, spawner, named, false, false)
+	}
+
+	fn build(window: Duration, spawner: Spawner, named: bool, lazy: bool, watching: bool) -> Self {
 		Self {
 			state: kio::Producer::new(State::default()),
 			fanout: Arc::new(Fanout {
@@ -277,6 +287,7 @@ impl Producer {
 				window,
 				format: std::sync::OnceLock::new(),
 				feed: kio::Producer::new(Feed {
+					watching,
 					targets: Vec::new(),
 					discontinuities: Discontinuities::default(),
 					baseline: None,
@@ -308,6 +319,56 @@ impl Producer {
 	/// The handle every rendition shares.
 	pub fn fanout(&self) -> Arc<Fanout> {
 		self.fanout.clone()
+	}
+
+	/// Whether this producer has started its root rendition watchers.
+	#[cfg(feature = "server")]
+	pub(crate) fn is_watching(&self) -> bool {
+		self.fanout.watching()
+	}
+
+	/// Start root rendition watchers once, after a deferred server receives a live request.
+	#[cfg(feature = "server")]
+	pub(crate) fn start_watching(&self) {
+		let (live, started) = {
+			let mut feed = self
+				.fanout
+				.feed
+				.write()
+				.unwrap_or_else(|_| unreachable!("fanout is open"));
+			if feed.watching || feed.failed.is_some() || feed.cut {
+				(Vec::new(), false)
+			} else {
+				feed.watching = true;
+				(feed.live(), true)
+			}
+		};
+		if !started {
+			return;
+		}
+		for rendition in live {
+			rendition.watch();
+		}
+
+		self.start_holds();
+	}
+
+	/// Resume the catalog's unmetered holds without starting root rendition watchers.
+	#[cfg(feature = "server")]
+	pub(crate) fn start_holds(&self) {
+		if self.fanout.lazy {
+			return;
+		}
+		let Ok(mut state) = self.state.write() else { return };
+		if state.pending.is_none() {
+			return;
+		}
+		let Some((source, catalog)) = state.pending.take() else {
+			return;
+		};
+		if catalog.sync.interval.is_none() {
+			self.wait(&source, &catalog, &mut state.waiting);
+		}
 	}
 
 	/// The configured window (see [`Config::window`](super::Config::window)).
@@ -509,6 +570,10 @@ impl Producer {
 }
 
 impl Fanout {
+	fn watching(&self) -> bool {
+		self.feed.read().watching
+	}
+
 	/// Record the catalog's clean end.
 	fn finish(&self) {
 		let mut feed = self.feed.write().unwrap_or_else(|_| unreachable!("fanout is open"));
@@ -689,6 +754,22 @@ impl Producer {
 			.map(|_| ())
 	}
 
+	/// Wait until a catalog lists a rendition or closes, so a recorded master does not answer
+	/// before an unnumbered catalog has declared its interval.
+	#[cfg(feature = "server")]
+	pub(crate) fn poll_listed(&self, waiter: &kio::Waiter) -> Poll<()> {
+		match self.state.poll_ref(waiter, |current| {
+			if !current.listed().0.is_empty() || current.finished.is_some() {
+				Poll::Ready(())
+			} else {
+				Poll::Pending
+			}
+		}) {
+			Poll::Ready(Ok(())) | Poll::Ready(Err(_)) => Poll::Ready(()),
+			Poll::Pending => Poll::Pending,
+		}
+	}
+
 	/// Start every enabled video rendition's init build, then be ready once one of them has its
 	/// init and lists a segment of its own, so a manifest lists it, or none is left
 	/// that could be listed: a denied, failed or unannounced one is not waited on. A build that has
@@ -776,10 +857,11 @@ impl Producer {
 		let live: BTreeSet<Key> = feed.targets.iter().map(|(key, _)| key.clone()).collect();
 		feed.discontinuities.retain(&live);
 		let failed = feed.failed.is_some();
+		let watching = feed.watching;
 		// Started once the feed's lock is released: a watcher holds its claim while it stamps
 		// the feed, so starting one under the feed's lock would take the two in both orders.
 		drop(guard);
-		if !failed && !self.fanout.lazy {
+		if !failed && watching && !self.fanout.lazy {
 			for rendition in &added {
 				rendition.watch();
 			}
@@ -909,8 +991,15 @@ impl Producer {
 		// Until the interval is declared, nothing is listed, but every media track is held wanted.
 		let current = &mut *current;
 		match interval {
-			Some(_) => current.waiting.clear(),
-			None if !self.fanout.lazy => self.wait(source, catalog, &mut current.waiting),
+			Some(_) => {
+				current.pending = None;
+				current.waiting.clear();
+			}
+			None if !self.fanout.lazy && self.fanout.watching() => self.wait(source, catalog, &mut current.waiting),
+			None if !self.fanout.lazy => {
+				current.pending = Some((source.clone(), catalog.clone()));
+				current.waiting.clear();
+			}
 			None => current.waiting.clear(),
 		}
 

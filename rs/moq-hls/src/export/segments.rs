@@ -1010,6 +1010,12 @@ impl Parts {
 		self.cut().owner()
 	}
 
+	/// The sources of the rendition that owns these bytes.
+	#[cfg(feature = "server")]
+	pub(crate) fn sources(&self) -> super::Sources {
+		super::rendition::sources_for(self.owner())
+	}
+
 	/// Whether the window listed the segment when the cursor opened, so it will end whole unless
 	/// its media is gone, rather than still open.
 	#[cfg(feature = "server")]

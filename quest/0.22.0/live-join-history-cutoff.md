@@ -58,4 +58,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [Enforce Max Age on refetched time-keyed groups and cold copies](/quest/0.22.0/max-age-refetch-and-cold-copy.md) - touches overlapping live-window staleness and history-refill paths in `rs/moq-net` and `js/net`
-- [Avoid starting root live watchers for cold HLS Server range and recorded requests](/quest/0.22.x/hls-server-deferred-live-watch.md) - avoids starting live watchers altogether on cold HLS recorded and range requests

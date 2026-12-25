@@ -239,9 +239,14 @@ async fn master_of(broadcaster: &Broadcaster, query: Option<&str>) -> Response {
 		Ok(range) => range.is_some(),
 		Err(response) => return response,
 	};
-	// A master listing no variant is unplayable: wait for one that can start, else answer
-	// unavailable.
-	let _ = kio::clock::timeout(READY_TIMEOUT, broadcaster.advertised()).await;
+	if recorded {
+		let _ = kio::clock::timeout(READY_TIMEOUT, broadcaster.recorded()).await;
+	} else {
+		broadcaster.start_watching();
+		// A master listing no variant is unplayable: wait for one that can start, else answer
+		// unavailable.
+		let _ = kio::clock::timeout(READY_TIMEOUT, broadcaster.advertised()).await;
+	}
 	let child = child_query(query);
 	let (video, audio, sources) = broadcaster.variants(child.as_deref(), recorded);
 	if video.is_empty() && audio.is_empty() {
@@ -259,6 +264,7 @@ async fn manifest(server: &Server, broadcast: &str, query: Option<&str>, live: b
 }
 
 async fn manifest_of(broadcaster: &Broadcaster, query: Option<&str>) -> Response {
+	broadcaster.start_watching();
 	let _ = kio::clock::timeout(READY_TIMEOUT, broadcaster.ready()).await;
 	if broadcaster.is_empty() {
 		return refused(StatusCode::NOT_FOUND, NO_RENDITIONS);
@@ -448,7 +454,9 @@ fn not_playable(rendition: &Rendition) -> Response {
 
 async fn init(server: &Server, at: At<'_>, hash: &str) -> Response {
 	// The visit holds the path followed until the response is ready.
-	let (visit, rendition) = match rendition_for(server, at).await {
+	let recorded = hash.contains('.');
+	let found = if recorded { Found::Rendition } else { Found::Playable };
+	let (visit, rendition) = match rendition_found(server, at, found).await {
 		Ok(found) => found,
 		Err(refusal) => return refusal.response(),
 	};
@@ -477,13 +485,30 @@ async fn segment(server: &Server, at: At<'_>, id: &segments::Id, range: Option<s
 		Ok(found) => found,
 		Err(refusal) => return refusal.response(),
 	};
+	let recorded = if !visit.broadcaster.is_watching() {
+		match rendition.recorded(id).await {
+			Ok(Some(parts)) => {
+				let sources = parts.sources();
+				Some((parts, sources))
+			}
+			Ok(None) => {
+				visit.broadcaster.start_watching();
+				None
+			}
+			Err(err) => return server_error(err),
+		}
+	} else {
+		None
+	};
 	let demand = rendition.demand();
 	// A cold server may have yet to index a segment another server listed, so give its index a
 	// moment rather than answering a spurious 404.
-	let _ = kio::clock::timeout(READY_TIMEOUT, rendition.indexed(id)).await;
+	if recorded.is_none() {
+		let _ = kio::clock::timeout(READY_TIMEOUT, rendition.indexed(id)).await;
+	}
 	let response = match range {
-		None => whole(server, &rendition, id).await,
-		Some(range) => ranged(server, &rendition, id, range).await,
+		None => whole(server, &rendition, id, recorded).await,
+		Some(range) => ranged(server, &rendition, id, range, recorded).await,
 	};
 	let response = match response {
 		Ok(Served::Bytes(response)) => visit.answer(response),
@@ -510,12 +535,20 @@ enum Served {
 }
 
 /// The whole segment `id` names: its bytes once listed, else streamed part by part while open.
-async fn whole(server: &Server, rendition: &Arc<Rendition>, id: &segments::Id) -> Result<Served, Response> {
+async fn whole(
+	server: &Server,
+	rendition: &Arc<Rendition>,
+	id: &segments::Id,
+	recorded: Option<(segments::Parts, Sources)>,
+) -> Result<Served, Response> {
 	let missing = || match rendition.is_minted() {
 		true => refuse(Unserved::Minted),
 		false => refused(StatusCode::NOT_FOUND, SEGMENT_MISSING),
 	};
-	let Some((mut parts, sources)) = rendition.parts_with_sources(id).await.map_err(server_error)? else {
+	let Some((mut parts, sources)) = (match recorded {
+		Some(recorded) => Some(recorded),
+		None => rendition.parts_with_sources(id).await.map_err(server_error)?,
+	}) else {
 		return Err(missing());
 	};
 	if parts.listed() {
@@ -547,12 +580,16 @@ async fn ranged(
 	rendition: &Arc<Rendition>,
 	id: &segments::Id,
 	range: super::Range,
+	recorded: Option<(segments::Parts, Sources)>,
 ) -> Result<Served, Response> {
 	let missing = || match rendition.is_minted() {
 		true => refuse(Unserved::Minted),
 		false => refused(StatusCode::NOT_FOUND, SEGMENT_MISSING),
 	};
-	let Some((mut parts, sources)) = rendition.parts_with_sources(id).await.map_err(server_error)? else {
+	let Some((mut parts, sources)) = (match recorded {
+		Some(recorded) => Some(recorded),
+		None => rendition.parts_with_sources(id).await.map_err(server_error)?,
+	}) else {
 		return Err(missing());
 	};
 	// A listed segment answers once whole, with its length. One still growing answers once the
@@ -783,6 +820,9 @@ async fn rendition_found(server: &Server, at: At<'_>, found: Found) -> Result<(V
 		.map_err(Refusal::Unserved)?
 		.ok_or(Refusal::Ended)?;
 	let broadcaster = &visit.broadcaster;
+	if matches!(found, Found::Playable) {
+		broadcaster.start_watching();
+	}
 	let rendition = match &at.route.include {
 		// Resolve a cold edge's include before looking up its rendition. This
 		// bounds discovery only; the requested rendition's first encode waits below.
@@ -1028,6 +1068,57 @@ mod tests {
 		media.write(vp8_frame(4_000_000, true)).unwrap();
 	}
 
+	fn avc3_frame(micros: u64, keyframe: bool) -> moq_mux::container::Frame {
+		let payload = if keyframe {
+			bytes::Bytes::from(avc3_keyframe(640))
+		} else {
+			bytes::Bytes::from_static(&[0, 0, 0, 1, 0x41, 0x88, 0x88])
+		};
+		moq_mux::container::Frame::new(moq_net::Timestamp::from_micros(micros).unwrap(), payload)
+			.with_keyframe(keyframe)
+	}
+
+	fn avc3_keyframe(width: u32) -> Vec<u8> {
+		let mut bits = String::new();
+		let mut ue = |value: u32| {
+			let code = format!("{:b}", value + 1);
+			bits.push_str(&"0".repeat(code.len() - 1));
+			bits.push_str(&code);
+		};
+		for value in [0, 0, 2] {
+			ue(value);
+		}
+		ue(1);
+		bits.push('0');
+		for size in [width, 240] {
+			let code = format!("{:b}", size / 16);
+			bits.push_str(&"0".repeat(code.len() - 1));
+			bits.push_str(&code);
+		}
+		bits.push_str("11001");
+		while !bits.len().is_multiple_of(8) {
+			bits.push('0');
+		}
+		let mut keyframe = vec![0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1f];
+		keyframe.extend((bits.as_bytes().chunks(8)).map(|byte| {
+			let byte = std::str::from_utf8(byte).unwrap();
+			u8::from_str_radix(byte, 2).unwrap()
+		}));
+		keyframe.extend([0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80, 0, 0, 0, 1, 0x65]);
+		keyframe.extend([0x88; 99]);
+		keyframe
+	}
+
+	fn write_three_avc3_gops(
+		media: &mut moq_mux::container::Producer<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>,
+	) {
+		media.write(avc3_frame(0, true)).unwrap();
+		media.write(avc3_frame(1_000_000, false)).unwrap();
+		media.write(avc3_frame(2_000_000, true)).unwrap();
+		media.write(avc3_frame(3_000_000, false)).unwrap();
+		media.write(avc3_frame(4_000_000, true)).unwrap();
+	}
+
 	async fn status(app: &axum::Router, uri: &str) -> StatusCode {
 		oneshot(app.clone(), uri).await.status()
 	}
@@ -1083,6 +1174,46 @@ mod tests {
 		let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
 		let body = String::from_utf8(body.to_vec()).unwrap();
 		assert!(body.contains("id=\"video/video0\""), "{body}");
+	}
+
+	/// A cold server can answer an inline-codec init as its first request, without a playlist
+	/// request having started its root watchers first.
+	#[tokio::test(start_paused = true)]
+	async fn a_cold_server_serves_an_inline_avc3_init_without_a_playlist() {
+		let origin = moq_tokio::origin::spawn();
+		let broadcast = origin.route("live", run()).expect("publish");
+		let mut inline = hang::catalog::VideoConfig::new("avc3.42c01f".parse::<hang::catalog::VideoCodec>().unwrap());
+		inline.coded_width = Some(640);
+		inline.coded_height = Some(240);
+		let (_catalog, _registration, _track, mut media) =
+			publish_video(&mut broadcast.broadcast().clone(), inline, timed());
+		write_three_avc3_gops(&mut media);
+
+		// Learn the deterministic init hash from a separate eager broadcaster. The server under
+		// test is a fresh cold edge and receives only the init request below.
+		let warm = Server::new(origin.consume(), Default::default());
+		let broadcaster = warm.broadcaster("live").await.expect("announced");
+		broadcaster.ready().await;
+		broadcaster
+			.rendition(crate::export::Kind::Video, "video0")
+			.expect("inline rendition")
+			.playlist(None)
+			.await
+			.expect("inline playlist")
+			.expect("inline playlist body");
+		let hash = broadcaster
+			.rendition(crate::export::Kind::Video, "video0")
+			.expect("inline rendition")
+			.built_hash();
+		drop(broadcaster);
+		drop(warm);
+
+		let cold = Server::new(origin.consume(), Default::default());
+		let uri = format!("/live/@{AT}/video/video0/init.{hash}.mp4");
+		let response = oneshot(cold.router(), &uri).await;
+		let status = response.status();
+		let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+		assert_eq!(status, StatusCode::OK, "{uri}: {}", String::from_utf8_lossy(&body));
 	}
 
 	/// A publisher that drops its tracks before its route ends serves its renditions as a tail, so

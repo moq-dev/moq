@@ -445,10 +445,10 @@ impl Rendition {
 	/// Whether only its live window failed, as when the store can't read the newest object of a
 	/// recording: the rest may still list as a [`vod::Playlist`](super::vod::Playlist).
 	pub(crate) fn is_recorded(&self) -> bool {
-		self.live.failure().is_some()
-			&& self.fanout.failure().is_none()
+		self.fanout.failure().is_none()
 			&& self.authorize().is_ok()
 			&& self.poll_resolved(&kio::Waiter::noop()) == Poll::Ready(true)
+			&& !self.is_minted()
 	}
 
 	/// This rendition's DASH representation: its master-level metadata plus its segments as

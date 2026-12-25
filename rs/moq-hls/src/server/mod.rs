@@ -524,7 +524,10 @@ impl Server {
 	///
 	/// The path stays followed while the returned handle or a clone of it lives.
 	pub async fn broadcaster(&self, name: &str) -> Option<Broadcaster> {
-		self.current(name, false).await.ok().map(Visit::used)
+		self.current(name, false).await.ok().map(|visit| {
+			visit.broadcaster.start_watching();
+			Visit::used(visit)
+		})
 	}
 
 	/// The identity serving `name` now, or with `live` unset, the last one while its tail lingers.
@@ -690,6 +693,7 @@ impl Inner {
 			Some(includes),
 			catalog,
 			&self.spawner,
+			false,
 		)
 	}
 

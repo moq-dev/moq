@@ -343,7 +343,7 @@ impl Broadcaster {
 	/// does, or follow the path and start one per identity, rather than hand it a claim's.
 	pub fn new(source: moq_mux::Source, config: Config) -> (Self, Driver) {
 		let (spawner, driver) = driver::Spawner::new();
-		let mut broadcaster = Self::start(source.clone(), config, None, None, &spawner);
+		let mut broadcaster = Self::start(source.clone(), config, None, None, &spawner, true);
 		// A local handle has no resolved identity to compare with the origin's front.
 		if broadcaster.broadcast.info().identity.is_none() {
 			return (broadcaster, driver);
@@ -391,6 +391,7 @@ impl Broadcaster {
 		includes: Option<include::Sources>,
 		catalog: Option<InitialCatalog>,
 		spawner: &driver::Spawner,
+		watching: bool,
 	) -> Self {
 		// Its URLs name this broadcast's identity, so the source holds it for good: a cold claim
 		// it would otherwise follow onto its job is served by a broadcaster of the job's own.
@@ -402,7 +403,11 @@ impl Broadcaster {
 			.as_ref()
 			.map_or_else(|| token(&moq_net::Identity::random()), token);
 		let named = includes.as_ref().is_some_and(|sources| sources.named);
-		let renditions = renditions::Producer::new(config.window, spawner.clone(), named);
+		let renditions = if watching {
+			renditions::Producer::new(config.window, spawner.clone(), named)
+		} else {
+			renditions::Producer::deferred(config.window, spawner.clone(), named)
+		};
 		let grid = Grid::new(config.fallback_interval);
 		let include = includes.map(|sources| {
 			include::Producer::new(
@@ -467,6 +472,54 @@ impl Broadcaster {
 	#[cfg(feature = "server")]
 	pub(crate) fn is_catalogued(&self) -> bool {
 		self.renditions.is_catalogued()
+	}
+
+	/// Start the root rendition watchers once, after a cold server receives a live request.
+	#[cfg(feature = "server")]
+	pub(crate) fn start_watching(&self) {
+		self.renditions.start_watching();
+	}
+
+	/// Whether this server has started its root rendition watchers.
+	#[cfg(feature = "server")]
+	pub(crate) fn is_watching(&self) -> bool {
+		self.renditions.is_watching()
+	}
+
+	/// Wait for a catalog and all root and included media bindings to settle, without waiting for
+	/// live segments. Recorded masters use this so cold servers can list archived renditions.
+	#[cfg(feature = "server")]
+	#[kio::wrapper]
+	pub(crate) fn poll_recorded(&self, waiter: &kio::Waiter) -> Poll<()> {
+		ready!(self.renditions.poll_catalogued(waiter));
+		self.renditions.start_holds();
+		let snapshot = self.renditions.snapshot();
+		if snapshot.is_empty() {
+			let listable = self.renditions.listable(waiter);
+			if let Some(include) = &self.include
+				&& !listable && include.poll_advertised(waiter, listable) == Poll::Ready(true)
+			{
+				return Poll::Ready(());
+			}
+			ready!(self.renditions.poll_listed(waiter));
+		}
+		let mut listable = snapshot
+			.iter()
+			.filter(|rendition| rendition.poll_servable(waiter))
+			.peekable();
+		if listable.peek().is_some() {
+			for rendition in listable {
+				ready!(rendition.poll_resolved(waiter));
+			}
+		} else {
+			for rendition in snapshot {
+				ready!(rendition.poll_resolved(waiter));
+			}
+		}
+		if let Some(include) = &self.include {
+			ready!(include.poll_advertised(waiter, self.renditions.listable(waiter)));
+		}
+		Poll::Ready(())
 	}
 
 	/// How many clones of this broadcaster are alive.

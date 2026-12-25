@@ -258,7 +258,7 @@ impl LoadInit {
 impl Rendition {
 	/// The recorded segment `id` names beyond the live window, or `None` when the recording holds no
 	/// complete segment by that name.
-	pub(super) async fn recorded(self: &Arc<Self>, id: &segments::Id) -> Result<Option<segments::Parts>> {
+	pub(crate) async fn recorded(self: &Arc<Self>, id: &segments::Id) -> Result<Option<segments::Parts>> {
 		let segments::At::Sequence(segment) = id.at else {
 			return Ok(None);
 		};

@@ -40,6 +40,11 @@ use init::{Building, Run};
 use lineage::{Claim, Lineage};
 use media::Media;
 
+#[cfg(feature = "server")]
+pub(super) fn sources_for(rendition: &Rendition) -> super::Sources {
+	rendition.sources()
+}
+
 /// The most groups one segment request ever fetches, whatever interval the catalog declares: see
 /// [`Rendition::max_groups`]. 20 ms audio groups fill it in about 22 minutes.
 pub(crate) const MAX_SEGMENT_GROUPS: u64 = 1 << 16;
