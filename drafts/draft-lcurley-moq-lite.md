@@ -140,7 +140,9 @@ Endpoints do not wait for peer `SETUP` before opening other streams; opening an 
 | 3  | QMux over TCP/TLS   | `qmux-VV.moq-lite-xx` (TLS ALPN)       | QMux Record {{qmux}}        |
 | 4  | QMux over WebSocket | `qmux-VV.moq-lite-xx` (`Sec-WebSocket-Protocol`) | WebSocket binary message {{qmuxws}} |
 
-QUIC datagrams ({{datagrams}}) are supported on bindings 1 and 2 only; publishers MUST NOT send datagrams on bindings 3 and 4, and subscribers SHOULD NOT open a Datagrams Stream there.
+Datagrams ({{datagrams}}) are available on any binding whose transport negotiated them; otherwise publishers MUST NOT send datagrams and subscribers SHOULD NOT open a Datagrams Stream.
+Bindings 3 and 4 negotiate them with a nonzero `max_datagram_frame_size`, on `qmux-01` and later only.
+There, a datagram written to the underlying connection is delivered reliably and in order, so loss comes only from endpoints dropping queued datagrams, such as under backpressure.
 Authentication of the underlying connection is out of scope.
 
 A subscriber holding an Auth Stream needs credit for at least 3 concurrent bidirectional streams (`AUTH`, `TRACK`, `SUBSCRIBE`) and 2 unidirectional streams (`Setup`, `Announce`) alongside Group Streams.
@@ -1123,6 +1125,7 @@ This document has no IANA actions.
 - Decode errors on Setup, Announce, and bidirectional streams close the session with `PROTOCOL_VIOLATION`.
 - Added draft-14 `CLIENT_SETUP`/`SERVER_SETUP` fallback negotiation when subprotocol negotiation is unavailable.
 - QMux bindings negotiate `qmux-VV.moq-lite-xx` (or bare `qmux-VV`) instead of `moq-lite-xx`.
+- Allowed datagrams on QMux bindings that negotiate `max_datagram_frame_size` (`qmux-01` and later).
 - Added SETUP `Implementation` (`0x6`) and client-only `Token` (`0x7`) parameters.
 - `Report`-level publishers ignore `PROBE` targets instead of resetting the stream.
 - `GOAWAY` recipients MAY keep opening requests until migrated; senders MAY reset with `GOING_AWAY`.

@@ -22,10 +22,6 @@ Steps:
 
 Public API: none. Wire: none.
 
-## Required
-
-- [Align QMux datagrams spec/docs and fix stale CLI --max-age help and relay README](/quest/0.22.0/align-qmux-datagrams-and-cli-docs.md) - fixes the known stale `rs/moq-relay/README.md` and `--max-age` help before enforcing the check
-
 ## Related
 
 - [Audit the docs](/quest/0.24/audit-docs.md) - recurring repo-wide doc audit

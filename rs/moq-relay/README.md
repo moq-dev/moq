@@ -3,8 +3,8 @@
 **moq-relay** is a server that forwards subscriptions from publishers to subscribers, caching and deduplicating along the way.
 It's designed to be run in a datacenter, relaying media across multiple hops to deduplicate and improve QoS.
 
-The only argument is the path to a TOML configuration file.
-See [localhost.toml](https://github.com/moq-dev/moq/blob/main/demo/relay/localhost.toml) for an example configuration.
+Configure it with flags, environment variables, or a TOML file passed as the argument (`moq-relay relay.toml`).
+Run `moq-relay --help` for every setting, or see the [configuration guide](https://doc.moq.dev/bin/relay/config) and an example [localhost.toml](https://github.com/moq-dev/moq/blob/main/demo/relay/localhost.toml).
 
 ## Install
 
@@ -47,16 +47,8 @@ The image is the package's nix closure on `scratch`, so it has no shell.
 
 ## HTTP
 
-Primarily for debugging, you can also connect to the relay via HTTP.
-
-- `GET /certificate.sha256`: Returns the fingerprint of the first configured TLS certificate.
-- `GET /announced/*prefix`: Returns all of the announced broadcasts with the given (optional) prefix.
-- `GET /fetch/*path`: Returns the latest group of the given track.
-
-HTTP and HTTPS are off by default. Each listens on its own TCP address:
-
-- `--web-http-listen <addr>` (`listen` under `[web.http]`) serves HTTP.
-- `--web-https-listen <addr>` (`listen` under `[web.https]`) serves HTTPS, using `--web-https-cert` and `--web-https-key`.
+The relay can also serve HTTP and HTTPS, both off by default, for health checks, listing broadcasts, and fetching groups.
+See [HTTP Endpoints](https://doc.moq.dev/bin/relay/http) for the routes and the [configuration guide](https://doc.moq.dev/bin/relay/config) for the `[web]` listeners.
 
 ## Clustering
 

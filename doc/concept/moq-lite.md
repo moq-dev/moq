@@ -102,9 +102,11 @@ A publisher can opt a track into **refresh** so subscribers can request a fresh 
 
 ## Datagrams
 
-A track is either a **stream track** (groups of frames) or a **datagram track** (small, unreliable, unordered QUIC datagrams under ~1200 bytes, never retransmitted or cached). Datagrams suit real-time sensor data or ultra-low-latency audio where loss is better than delay.
+A track is either a **stream track** (groups of frames) or a **datagram track** (small, unreliable, unordered datagrams under ~1200 bytes, never retransmitted or cached). Datagrams suit real-time sensor data or ultra-low-latency audio where loss is better than delay.
 
-Datagram tracks have their own namespace separate from stream tracks, require a datagram-capable transport (not WebSocket/TCP), and support live priority only (no history or fetch).
+Datagram tracks have their own namespace separate from stream tracks and support live priority only (no history or fetch).
+
+They also work over the WebSocket and TCP fallbacks (QMux, `qmux-01` or newer), with a trade-off: a congested sender still drops queued datagrams, but TCP retransmits anything already sent, so one lost packet delays everything behind it. Prefer QUIC or WebTransport when latency matters.
 
 ## What moq-lite leaves out
 

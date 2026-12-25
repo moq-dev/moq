@@ -857,16 +857,15 @@ pub struct Import {
 	#[usage(long = "name", hide = true)]
 	name: Option<String>,
 
-	/// How long a superseded group of the published media tracks stays fresh, e.g. "30s" or
-	/// "5s". Defaults to 30s.
+	/// How long a superseded group of the published media and catalog tracks stays fresh, e.g.
+	/// "30s" or "5s". Defaults to 30s.
 	///
 	/// A freshness bound, not a delivery one: it never makes a subscriber play further behind
 	/// live, it caps how far back a FETCH can still reach (and how long a subscriber may ask to
 	/// wait for a late group). The default suits a segmented egress (HLS/DASH), which may only
 	/// advertise segments that are still fetchable; lower it when nothing reads history. Above
-	/// 30s, this process also caches groups nobody reads for that long, memory permitting. Media
-	/// tracks only -- the catalog and HLS records keep moq-net's zero default, since they are read at the
-	/// live edge, which never goes stale.
+	/// 30s, this process also caches groups nobody reads for that long, memory permitting. The
+	/// catalog shares the bound so a reader playing behind live still receives its updates.
 	#[usage(long)]
 	pub max_age: Option<moq_tokio::cli::Duration>,
 
