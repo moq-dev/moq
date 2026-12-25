@@ -8,7 +8,7 @@
 
 Decided 2026-12-25 (maintainer, `/quest-import` of [moq-dev/moq#13782](https://github.com/moq-dev/moq/issues/13782), superseding the 2026-12-18 `rust2` Phase 2 plan): ✅ retarget browser Wasm Sonora AEC3 onto standard Rust `wasm32-unknown-unknown` / `wasm-bindgen` tooling with opt-in `echoCancellation: "all"`, keeping the exact same Sonora AEC3 engine across native Rust, `moq-ffi` mobile bindings, and browsers without waiting on `rattle2` (rejected: parking behind `kixel-ai/rattle2`'s WasmGC spike [`quest/m14/mir2wasmgc-spike.md`](https://github.com/kixel-ai/rattle2/blob/main/quest/m14/mir2wasmgc-spike.md); dropping `browser-wasm-aec`; standalone `@moq/aec` npm package).
 
-Decided 2026-12-24 (maintainer, `/quest-import` of [moq-dev/moq#13805](https://github.com/moq-dev/moq/issues/13805)): ✅ fold the public played-audio PCM output tap requirement from `#13805` into this quest (alongside splitting voice turn-end flush into [`/quest/0.22.x/publish-audio-voice-flush.md`](/quest/0.22.x/publish-audio-voice-flush.md), folding Node/Bun headless audio into [`/quest/0.23/agent/js.md`](/quest/0.23/agent/js.md), and dropping codec backend name stats because WebCodecs does not expose which implementation ran), anchored post-gain on `@moq/watch`'s `Emitter` (after its volume/mute/fade `GainNode` at `js/watch/src/audio/emitter.ts:74-80`, complementing pre-gain `player.audio.out.root` at `js/watch/src/audio/decoder.ts:77-80`) with an audio-thread worklet path and a main-thread `Fanout`-style API matching `#11884` layered on top (rejected: keeping `@moq/publish`/`@moq/watch` browser-only without Node/Bun support in the agent quest, or creating a standalone headless audio package).
+Decided 2026-12-24 (maintainer, `/quest-import` of [moq-dev/moq#13805](https://github.com/moq-dev/moq/issues/13805)): ✅ fold the public played-audio PCM output tap requirement from `#13805` into this quest (alongside splitting voice turn-end flush into `Audio.Encoder.flush()` (done), folding Node/Bun headless audio into [`/quest/0.23/agent/js.md`](/quest/0.23/agent/js.md), and dropping codec backend name stats because WebCodecs does not expose which implementation ran), anchored post-gain on `@moq/watch`'s `Emitter` (after its volume/mute/fade `GainNode` at `js/watch/src/audio/emitter.ts:74-80`, complementing pre-gain `player.audio.out.root` at `js/watch/src/audio/decoder.ts:77-80`) with an audio-thread worklet path and a main-thread `Fanout`-style API matching `#11884` layered on top (rejected: keeping `@moq/publish`/`@moq/watch` browser-only without Node/Bun support in the agent quest, or creating a standalone headless audio package).
 
 Implementation steps:
 
@@ -33,7 +33,6 @@ Public API: additive AEC configuration/stats on `@moq/publish` and public played
 
 ## Related
 
-- [Flush pending audio frames at voice turn end in @moq/publish](/quest/0.22.x/publish-audio-voice-flush.md) - sibling split from `#13805` (voice turn-end flush)
 - [Implement the @moq/agent TypeScript package](/quest/0.23/agent/js.md) - sibling split from `#13805` (Node/Bun headless audio support)
 - [Expose zero-copy GPU surfaces and moq-audio AEC/bus in moq-ffi](/quest/0.24/mobile-sdk/ffi-surfaces-and-aec.md) - native/mobile FFI exposure of the same Sonora AEC3 engine
 - [moq-dev/bench#8](https://github.com/moq-dev/bench/issues/8) - `m2` RIR-AEC benchmark grader

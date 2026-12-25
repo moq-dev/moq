@@ -1079,6 +1079,29 @@ test("a track processor's backlog drains in one burst without losing a block", a
 	}
 });
 
+test("a track processor's blocks held after a stalled page count as captured", async () => {
+	using _webaudio = installGatedWebAudio();
+	using chromium = installTrackProcessor();
+	const run = await processed();
+	try {
+		const [processor] = chromium.processors;
+		clock.jump(Duration.millis(200));
+		for (let i = 0; i <= 15; i++) processor.push(block(i * 10));
+		let settled = false;
+		const placed = run.capture.placed().then(() => {
+			settled = true;
+		});
+		await yieldNow();
+		await yieldNow();
+		expect(settled).toBe(false);
+		await clock.advance(Duration.millis(5));
+		await placed;
+		expect(run.frames).toHaveLength(16);
+	} finally {
+		await run.close();
+	}
+});
+
 test("a track processor that delivers nothing still reports a format", async () => {
 	using _webaudio = installGatedWebAudio();
 	using chromium = installTrackProcessor();

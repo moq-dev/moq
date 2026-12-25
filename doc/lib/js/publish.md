@@ -120,6 +120,20 @@ new Publish.Audio.Encoder("audio", { broadcast, capture: audioCapture, enabled: 
 
 For a [custom preview](/lib/js/watch#custom-rendering), use `Publish.latestFrame(effect, capture.out.frames)`. Note that browser screen capture must be constructed inside a user gesture, and audio capture activates after the first page interaction.
 
+## Voice turns
+
+End a voice turn with `flush()`, which encodes everything captured so far, pads the last partial frame, and closes its group, so you never append silence to push out the last word. The track stays open for the next turn. Await it before muting, disabling, or closing the encoder, which drop audio still waiting to be encoded:
+
+```ts
+const voice = new Publish.Audio.Encoder("audio", { broadcast, capture: audioCapture });
+
+// When the talker releases the button, or an agent's reply has been fully enqueued:
+await voice.flush();
+voice.muted.set(true);
+```
+
+With no subscriber, the turn is retained up to the broadcast's `maxAge` like any other audio, and `flush()` resolves without waiting for one.
+
 ## Alternate audio and captions
 
 Attach multiple audio tracks with BCP-47 `lang` tags, or publish timed captions on `Publish.MediaClock.now()`:

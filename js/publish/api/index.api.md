@@ -63,6 +63,7 @@ export namespace Audio {
 		get capture(): Audio.Capture | undefined;
 		close(): void;
 		readonly config: Signal<Audio.Config | undefined>;
+		flush(): Promise<void>;
 		readonly in: Readonlys<Audio.EncoderInput>;
 		readonly muted: Signal<boolean>;
 		readonly name: string;

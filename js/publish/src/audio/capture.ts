@@ -177,6 +177,9 @@ export class Capture {
 	 */
 	readonly blocked: Computed<"gesture" | "failed" | undefined>;
 
+	// Pending while blocks a stalled page read late wait to be placed.
+	#held?: PromiseWithResolvers<void>;
+
 	#signals = new Effect();
 
 	constructor(props?: CaptureProps) {
@@ -354,7 +357,10 @@ export class Capture {
 	): void {
 		const { track } = source;
 		const reader = blocks.getReader();
-		effect.cleanup(() => void reader.cancel());
+		effect.cleanup(() => {
+			void reader.cancel();
+			this.#release();
+		});
 
 		effect.run((scope) => {
 			const rate = scope.get(this.sampleRate) ?? pickCaptureRate(track.getSettings().sampleRate);
@@ -413,7 +419,7 @@ export class Capture {
 				if ((output.desiredSize ?? 0) > 0) output.enqueue(frame);
 			};
 
-			// Blocks held until the backlog they may belong to ends.
+			// Blocks held until the backlog they may belong to ends, which `placed` waits for.
 			let held: Block[] = [];
 			for (;;) {
 				const next = reader.read();
@@ -427,6 +433,7 @@ export class Capture {
 							publish(block, late[i]);
 						}
 						held = [];
+						this.#release();
 					}
 				}
 
@@ -439,8 +446,10 @@ export class Capture {
 
 				const at = now();
 				const block = { at, timestamp, from, planes, arrived: MediaClock.capture(at).asMicros() };
-				if (held.length > 0 || delivery.doubts(block)) held.push(block);
-				else publish(block, delivery.late(block));
+				if (held.length > 0 || delivery.doubts(block)) {
+					held.push(block);
+					this.#held ??= Promise.withResolvers();
+				} else publish(block, delivery.late(block));
 			}
 		});
 	}
@@ -538,6 +547,20 @@ export class Capture {
 				}),
 			);
 		});
+	}
+
+	#release(): void {
+		this.#held?.resolve();
+		this.#held = undefined;
+	}
+
+	/** @internal Resolves once every block read from the source so far has reached `out.frames`. */
+	async placed(): Promise<void> {
+		// Blocks reach the page, and then cross its streams, within a task.
+		await yieldNow();
+		if (!this.#held) return;
+		await this.#held.promise;
+		await yieldNow();
 	}
 
 	/** Stop capturing and release the graph. */

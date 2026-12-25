@@ -22,7 +22,7 @@ Decided 2026-12-24 (maintainer, `/quest-import` of
   contradiction between `doc/lib/js/index.md:64`, which says "`@moq/watch` and
   `@moq/publish` are browser-only", and this quest's Goal), while splitting
   voice turn-end flush into
-  [`/quest/0.22.x/publish-audio-voice-flush.md`](/quest/0.22.x/publish-audio-voice-flush.md),
+  `Audio.Encoder.flush()` (done),
   folding the public played-audio PCM output tap into
   [`/quest/0.24/browser-wasm-aec.md`](/quest/0.24/browser-wasm-aec.md), and
   dropping codec backend name stats (rejected: keeping
@@ -112,6 +112,5 @@ the MoQ-native agent track format alongside `rs/moq-agent`.
 
 ## Related
 
-- [Flush pending audio frames at voice turn end in @moq/publish](/quest/0.22.x/publish-audio-voice-flush.md) - sibling split from `#13805` (voice turn-end flush)
 - [Browser Acoustic Echo Cancellation via wasm32 Sonora AEC3 AudioWorklet](/quest/0.24/browser-wasm-aec.md) - sibling split and `## Closes` owner for `#13805` (public played-audio PCM output tap)
 - [#13805](https://github.com/moq-dev/moq/issues/13805) - source issue (Node/Bun headless audio support)

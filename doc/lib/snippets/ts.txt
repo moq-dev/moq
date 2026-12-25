@@ -24,8 +24,11 @@ import * as Catalog from "@moq/hang/catalog";
 declare const broadcast: import("@moq/publish").Broadcast;
 @@ doc/lib/js/publish.md#4
 import * as Publish from "@moq/publish";
-declare const broadcast: Publish.Broadcast, englishTrack: Publish.Audio.StreamTrack, spanishTrack: Publish.Audio.StreamTrack;
+declare const broadcast: Publish.Broadcast, audioCapture: Publish.Audio.Capture;
 @@ doc/lib/js/publish.md#5
+import * as Publish from "@moq/publish";
+declare const broadcast: Publish.Broadcast, englishTrack: Publish.Audio.StreamTrack, spanishTrack: Publish.Audio.StreamTrack;
+@@ doc/lib/js/publish.md#6
 import * as Publish from "@moq/publish";
 declare const broadcast: Publish.Broadcast;
 @@ doc/lib/js/room.md#1

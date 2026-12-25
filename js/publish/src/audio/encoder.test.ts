@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
-import { Duration, type Installed, Instant } from "@moq/clock";
+import { Duration, type Installed, Instant, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
@@ -357,6 +357,7 @@ function fakeCapture(feed: Feed) {
 			frames: new Signal({ subscribe: () => feed.stream }),
 		},
 		blocked: new Signal(undefined),
+		placed: () => yieldNow(),
 	};
 }
 
@@ -1028,7 +1029,7 @@ test("a voice switch advertises the replacement during gated silence before spee
 
 // An Encoder wired to a fake capture feed, recording each written frame as [timestamp, payload bytes]
 // and how many frames each group carries.
-async function setup(codec?: Codec, join?: Duration) {
+async function setup(codec?: Codec, join?: Duration, source?: InstanceType<typeof Audio.Capture>) {
 	const configuring = configured();
 
 	const track = new Moq.Track.Producer("audio", { timescale: Moq.Time.Timescale.MICRO });
@@ -1075,7 +1076,7 @@ async function setup(codec?: Codec, join?: Duration) {
 			audio: () => rendition,
 			in: { maxAge: new Signal(undefined), onDemand: new Signal("off") },
 		} as never,
-		capture: capture as never,
+		capture: source ?? (capture as never),
 		enabled,
 		config: { codec, join },
 	});
@@ -3313,4 +3314,340 @@ test("demand between a re-enable and the resumed audio still breaks after the re
 		encoder.close();
 		broadcast.close();
 	}
+});
+
+// What each epoch written to a track carries: its chunks' samples back to back, and their timestamps in
+// microseconds. A player restarts its decoder at every marker, so each epoch decodes on its own.
+function recordEpochs() {
+	const epochs: { pcm: number[]; timestamps: number[]; ended: boolean }[] = [];
+	const { encode, discontinuity } = Container.Legacy.Producer.prototype;
+	const encoding = spyOn(Container.Legacy.Producer.prototype, "encode").mockImplementation(function (
+		this: Container.Legacy.Producer,
+		chunk,
+		timestamp,
+		keyframe,
+	) {
+		encode.call(this, chunk, timestamp, keyframe);
+		if (epochs.at(-1)?.ended !== false) epochs.push({ pcm: [], timestamps: [], ended: false });
+		const epoch = epochs[epochs.length - 1];
+		epoch.pcm.push(...samplesOf(chunk));
+		epoch.timestamps.push(timestamp.asMicros());
+	});
+	const marking = spyOn(Container.Legacy.Producer.prototype, "discontinuity").mockImplementation(function (
+		this: Container.Legacy.Producer,
+		end,
+	) {
+		discontinuity.call(this, end);
+		const epoch = epochs.at(-1);
+		if (epoch) epoch.ended = true;
+	});
+	return {
+		epochs,
+		[Symbol.dispose]() {
+			encoding.mockRestore();
+			marking.mockRestore();
+		},
+	};
+}
+
+// `count` distinct nonzero samples, so a lost, repeated, or reordered one shows.
+const ramp = (from: number, count: number) => Float32Array.from({ length: count }, (_, i) => from + i);
+
+// Each fake codec's priming, as its real one declares it: Opus in the OpusHead, AAC in its timestamps.
+const PRIMING = { opus: 312, aac: 2112 };
+
+for (const codec of ["opus", "aac"] as const) {
+	const priming = PRIMING[codec];
+	const frame = codec === "opus" ? 960 : 1024;
+	// Ends mid-frame, just short of a frame, and exactly on one, whose lookahead still owes samples.
+	test.each([
+		[frame + 300, 0],
+		[frame * 2 - 10, 2],
+		[frame * 2, 0],
+		[frame * 5, 2],
+	])(`${codec} flush writes a turn of %p samples whole, and the next continues it (codec lag %p)`, async (n, lag) => {
+		using _webcodecs = installFakeWebCodecs();
+		FakeAudioEncoder.DELAY = priming;
+		FakeAudioEncoder.LAG = lag;
+		using env = await setup(codec);
+		using recorded = recordEpochs();
+		const { feed, encoder, written, appended } = env;
+
+		// Capture never pauses: each turn starts on the sample after the last one's end.
+		for (let turn = 0; turn < 3; turn++) {
+			const start = turn * n;
+			await feed.push({
+				timestamp: Duration.secs(1 + start / 48_000),
+				channels: [ramp(1 + start, n)],
+			});
+			await encoder.flush();
+
+			expect(recorded.epochs).toHaveLength(turn + 1);
+			const { pcm, timestamps, ended } = recorded.epochs[turn];
+			expect(ended).toBe(true);
+			expect(pcm.slice(0, priming).every((sample) => sample === 0)).toBe(true);
+			expect(pcm.slice(priming, priming + n)).toEqual([...ramp(1 + start, n)]);
+			expect(pcm.slice(priming + n).every((sample) => sample === 0)).toBe(true);
+			expect(pcm.length - priming - n).toBeLessThan(frame);
+			// The marker is the newest group, after the turn's own, both whole.
+			expect(written.at(-1)?.[1]).toBe(0);
+			for (const group of appended) expect(group.closed.peek()).toBeNull();
+			// Each turn is stamped where it was captured, moved only past the last one's padding.
+			const shift = codec === "aac" ? priming / 48_000 : 0;
+			const late = timestamps[0] - Math.round((1 + start / 48_000 - shift) * 1_000_000);
+			expect(late).toBeGreaterThanOrEqual(0);
+			expect(late).toBeLessThanOrEqual(turn * Math.ceil((priming * 1_000_000) / 48_000 + 2));
+		}
+		const times = written.map(([timestamp]) => timestamp);
+		expect(times).toEqual([...times].sort((a, b) => a - b));
+		expect(encoder.out.error.peek()).toBeUndefined();
+
+		// A real pause puts the next turn back on the capture clock.
+		await feed.push({ timestamp: Duration.secs(3), channels: [ramp(1, frame)] });
+		await encoder.flush();
+		expect(recorded.epochs[3].timestamps[0]).toBe(
+			Math.round((3 - (codec === "aac" ? priming / 48_000 : 0)) * 1_000_000),
+		);
+	});
+
+	// The codec takes no input until its flush settles, so audio captured meanwhile queues behind it.
+	test(`${codec} audio captured while a flush drains the codec starts the next turn`, async () => {
+		using _webcodecs = installFakeWebCodecs();
+		FakeAudioEncoder.DELAY = priming;
+		FakeAudioEncoder.LAG = 2;
+		using env = await setup(codec);
+		using recorded = recordEpochs();
+		const { feed, encoder } = env;
+		const [encoding] = FakeAudioEncoder.instances;
+		const draining = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const flush = encoding.flush.bind(encoding);
+		encoding.flush = async () => {
+			draining.resolve();
+			await release.promise;
+			await flush();
+		};
+
+		const push = (from: number, count: number) =>
+			feed.push({ timestamp: Duration.secs(1 + from / 48_000), channels: [ramp(1 + from, count)] });
+		await push(0, 1500);
+		let settled = false;
+		const first = encoder.flush().then(() => {
+			settled = true;
+		});
+		await draining.promise;
+		await push(1500, 700);
+		await push(2200, 800);
+		// A second flush ends the turn those started, behind the first.
+		const second = encoder.flush();
+		await feed.drain();
+		await settle();
+		expect(settled).toBe(false);
+		release.resolve();
+		await first;
+		await second;
+
+		expect(recorded.epochs).toHaveLength(2);
+		expect(recorded.epochs[0].pcm.slice(priming, priming + 1500)).toEqual([...ramp(1, 1500)]);
+		expect(recorded.epochs[1].pcm.slice(priming, priming + 1500)).toEqual([...ramp(1501, 1500)]);
+		expect(encoder.out.error.peek()).toBeUndefined();
+	});
+}
+
+// Every turn ends just far enough into a frame for its padding to need another, so each moves the next.
+test("no gapless turn loses its onset however many came before", async () => {
+	using _webcodecs = installFakeWebCodecs();
+	FakeAudioEncoder.DELAY = PRIMING.opus;
+	using env = await setup();
+	using recorded = recordEpochs();
+	const n = 960 + 650;
+	for (let turn = 0; turn < 40; turn++) {
+		await env.feed.push({ timestamp: Duration.secs(1 + (turn * n) / 48_000), channels: [ramp(1, n)] });
+		await env.encoder.flush();
+		expect(recorded.epochs[turn].pcm.slice(PRIMING.opus, PRIMING.opus + n)).toEqual([...ramp(1, n)]);
+	}
+});
+
+// Decoded samples cross two streams on their way to the encoder, and a 44.1 kHz file a resampler too.
+// `flush` follows the last block with no turn of the event loop between them.
+test.each([48_000, 44_100])("flush reaches decoded %p Hz samples enqueued just before it", async (rate) => {
+	using _webcodecs = installFakeWebCodecs();
+	FakeAudioEncoder.DELAY = PRIMING.opus;
+	FakeAudioEncoder.LAG = 2;
+	let source!: ReadableStreamDefaultController<AudioData>;
+	const samples = new ReadableStream<AudioData>({
+		start(controller) {
+			source = controller;
+		},
+	});
+	const capture = new Audio.Capture({ source: { samples, sampleRate: rate, channelCount: 1 } });
+	try {
+		using env = await setup("opus", undefined, capture);
+		using recorded = recordEpochs();
+		const block = 441;
+		const blocks = 12;
+		for (let i = 0; i < blocks; i++) {
+			source.enqueue(
+				new FakeAudioData({
+					format: "f32-planar",
+					sampleRate: rate,
+					numberOfChannels: 1,
+					numberOfFrames: block,
+					timestamp: Math.round((i * block * 1_000_000) / rate),
+					data: new Float32Array(block).fill(1),
+				}),
+			);
+		}
+		await env.encoder.flush();
+
+		expect(recorded.epochs).toHaveLength(1);
+		const { pcm, ended } = recorded.epochs[0];
+		expect(ended).toBe(true);
+		const total = Math.round((blocks * block * 48_000) / rate);
+		// The resampler rounds the clip's edges off, so half the level marks where it ends.
+		const last = pcm.findLastIndex((sample) => sample > 0.5);
+		expect(Math.abs(last + 1 - PRIMING.opus - total)).toBeLessThanOrEqual(1);
+	} finally {
+		capture.close();
+	}
+});
+
+// The probe holds capture back, so a turn over before it finishes ends once the pipeline replays it.
+test("a turn flushed during the config probe waits for the encoder", async () => {
+	using _webcodecs = installFakeWebCodecs();
+	const probe = Promise.withResolvers<void>();
+	FakeAudioEncoder.probing = probe;
+	const feed = new Feed();
+	const broadcast = new Broadcast({
+		origin: new Moq.Origin.Producer(),
+		name: Moq.Path.from("probe.hang"),
+		onDemand: "off",
+	});
+	const encoder = new Encoder("audio", { broadcast, capture: fakeCapture(feed) as never });
+	using recorded = recordEpochs();
+	try {
+		await feed.push({ timestamp: Duration.ZERO, channels: [ramp(1, 1500)] });
+		let settled = false;
+		const turn = encoder.flush().then(() => {
+			settled = true;
+		});
+		// Anything captured before the turn is cut would join it.
+		await yieldNow();
+		await feed.push({ timestamp: Duration.secs(1500 / 48_000), channels: [ramp(1501, 960)] });
+		await feed.drain();
+		await settle();
+		expect(settled).toBe(false);
+		probe.resolve();
+		await turn;
+		await settle();
+		expect(recorded.epochs[0].pcm.slice(0, 1500)).toEqual([...ramp(1, 1500)]);
+		expect(recorded.epochs[0].ended).toBe(true);
+		expect(recorded.epochs[1].pcm).toEqual([...ramp(1501, 960)]);
+	} finally {
+		probe.resolve();
+		encoder.close();
+		broadcast.close();
+	}
+});
+
+// Without a subscriber the turn, its padded tail included, is retained like any other audio.
+for (const [name, maxAge, wait, reach, epochs] of [
+	["replays to history before it expires", 1000, 0, undefined, 2],
+	["is gone once expired", 1000, 1100, undefined, 1],
+	["is skipped by a live join short of it", 1000, 500, 100, 1],
+	["is dropped by a zero max age", 0, 0, undefined, 1],
+] as const) {
+	test(`a turn flushed with no subscriber ${name}`, async () => {
+		using _webcodecs = installFakeWebCodecs();
+		FakeAudioEncoder.DELAY = PRIMING.opus;
+		const broadcast = new Broadcast({
+			origin: new Moq.Origin.Producer(),
+			name: Moq.Path.from("turn.hang"),
+			maxAge: Duration.millis(maxAge),
+		});
+		const feed = new Feed();
+		const configuring = configured();
+		const encoder = new Encoder("audio", { broadcast, capture: fakeCapture(feed) as never });
+		using recorded = recordEpochs();
+		let late: Moq.Track.Subscriber | undefined;
+		try {
+			await configuring;
+			await settle();
+			clock.jump(Duration.secs(1500 / 48_000));
+			await feed.push({ timestamp: Duration.ZERO, channels: [ramp(1, 1500)] });
+			await encoder.flush();
+			expect(recorded.epochs).toHaveLength(0);
+			await clock.advance(Duration.millis(wait));
+
+			const net = broadcast.out.active.peek();
+			if (!net) throw new Error("expected network broadcast");
+			late = net.track("audio").subscribe(reach === undefined ? { ranges: [{ end: 1n << 40n }] } : within(reach));
+			await settle();
+			if (epochs === 2) {
+				expect(recorded.epochs[0].pcm.slice(PRIMING.opus, PRIMING.opus + 1500)).toEqual([...ramp(1, 1500)]);
+				expect(recorded.epochs[0].ended).toBe(true);
+			}
+			// The next turn starts its own epoch, whatever became of the last.
+			await feed.push({ timestamp: Duration.secs(2), channels: [ramp(5000, 960)] });
+			await encoder.flush();
+			expect(recorded.epochs).toHaveLength(epochs);
+			expect(recorded.epochs.at(-1)?.timestamps[0]).toBe(2_000_000);
+			expect(recorded.epochs.at(-1)?.ended).toBe(true);
+			expect(encoder.out.error.peek()).toBeUndefined();
+		} finally {
+			late?.close();
+			encoder.close();
+			broadcast.close();
+		}
+	});
+}
+
+test("flush resolves with nothing to send", async () => {
+	using _webcodecs = installFakeWebCodecs();
+	const unattached = new Encoder("audio");
+	await unattached.flush();
+	unattached.close();
+	await unattached.flush();
+
+	using env = await setup();
+	const { encoder, enabled, feed, written } = env;
+	await encoder.flush();
+	const off = [
+		[() => encoder.muted.set(true), () => encoder.muted.set(false)],
+		[() => enabled.set(false), () => enabled.set(true)],
+	];
+	for (const [stop, start] of off) {
+		stop();
+		await settle();
+		await feed.push({ timestamp: Duration.secs(1), channels: [ramp(1, 1500)] });
+		await encoder.flush();
+		start();
+		await settle();
+	}
+	await encoder.flush();
+	expect(written).toEqual([]);
+	expect(FakeAudioEncoder.instances).toHaveLength(1);
+});
+
+// Whatever takes the codec away mid-flush, the turn has nothing left to wait for.
+test.each(["close", "error", "rebuild"] as const)("a flush in flight settles on %s", async (race) => {
+	using _webcodecs = installFakeWebCodecs();
+	FakeAudioEncoder.LAG = 2;
+	using env = await setup();
+	const { encoder, feed } = env;
+	const [codec] = FakeAudioEncoder.instances;
+	const draining = Promise.withResolvers<void>();
+	codec.flush = () => {
+		draining.resolve();
+		return new Promise(() => {});
+	};
+	await feed.push({ timestamp: Duration.secs(1), channels: [ramp(1, 1500)] });
+	const turns = [encoder.flush(), encoder.flush()];
+	await draining.promise;
+	if (race === "close") encoder.close();
+	else if (race === "error") codec.fail(new Error("codec died"));
+	else encoder.config.set({ codec: { mime: "opus", frameDuration: Duration.millis(10) } });
+	await Promise.all(turns);
+	await encoder.flush();
+	expect(encoder.out.error.peek() !== undefined).toBe(race === "error");
 });
