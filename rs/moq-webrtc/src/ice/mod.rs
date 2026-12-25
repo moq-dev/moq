@@ -17,6 +17,9 @@
 
 mod agent;
 mod answer;
+mod sources;
+#[cfg(test)]
+pub(crate) use sources::MAX_CANDIDATES;
 mod wire;
 #[cfg(feature = "test-support")]
 pub(crate) use wire::Receive;

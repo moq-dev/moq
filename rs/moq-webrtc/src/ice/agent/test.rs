@@ -36,6 +36,52 @@ async fn outbox_is_bounded() {
 	assert_eq!(agent.driver.outbox.len(), crate::ice::INBOX);
 }
 
+/// `message` as sent, signed with `password`.
+fn sign(message: StunMessage<'_>, password: &str) -> Vec<u8> {
+	let hmac = rind_str0m::default_provider().sha1_hmac_provider;
+	let mut buf = vec![0; 1024];
+	let len = message
+		.to_bytes(Some(password.as_bytes()), &mut buf, |key, parts| {
+			hmac.sha1_hmac(key, parts)
+		})
+		.unwrap();
+	buf.truncate(len);
+	buf
+}
+
+/// A session on a socket of its own learns addresses up to the cap, as one on a shared port does.
+#[tokio::test]
+async fn a_session_on_its_own_socket_learns_addresses_up_to_the_cap() {
+	use str0m::ice::TransId;
+
+	let mut agent = unpolled(Default::default());
+	let creds = agent.rtc.direct_api().local_ice_credentials();
+	let username = format!("{}:peer", creds.ufrag);
+	for i in 0..crate::ice::MAX_CANDIDATES as u32 * 2 {
+		let src = SocketAddr::from((std::net::Ipv4Addr::from(0x0b00_0000 + i), 5000));
+		let request = StunMessage::binding_request(&username, TransId::new(), true, 0, 1, false);
+		agent.receive(Packet::new(sign(request, &creds.pass), src));
+	}
+	assert_eq!(agent.sources.len(), crate::ice::MAX_CANDIDATES);
+}
+
+/// Only a verified binding request takes a candidate slot, however many sources send anything else.
+#[tokio::test]
+async fn unverified_datagrams_take_no_candidate_slot() {
+	let mut agent = unpolled(Default::default());
+	for i in 0..crate::ice::MAX_CANDIDATES as u32 * 2 {
+		let src = SocketAddr::from((std::net::Ipv4Addr::from(0x0b00_0000 + i), 5000));
+		agent.receive(Packet {
+			data: vec![0xff; 64],
+			src,
+			dst_ip: None,
+			signed: false,
+			copy: false,
+		});
+	}
+	assert_eq!(agent.sources.len(), 0, "unverified datagrams took candidate slots");
+}
+
 /// A peer that answers but never sends: DTLS gives up on its handshake before ICE
 /// connects, which reports as ICE never connecting rather than a DTLS failure.
 #[tokio::test(start_paused = true)]
@@ -232,6 +278,48 @@ fn mapped_addresses_round_trip() {
 	assert_eq!(mapped, "[::ffff:1.2.3.4]:5000".parse().unwrap());
 	assert_eq!(canonical(mapped), v4);
 	assert_eq!(to_family(v4, false), v4);
+}
+
+/// Every verified answer reaches str0m naming the local candidate's own address, which str0m holds
+/// already.
+#[tokio::test]
+async fn a_verified_answer_is_rebuilt_with_the_local_address() {
+	use str0m::ice::TransId;
+
+	const PASSWORD: &str = "the-peers-ice-password";
+	let hmac = rind_str0m::default_provider().sha1_hmac_provider;
+
+	let mut agent = unpolled(Default::default());
+	agent.set_peer_password(Some(PASSWORD.to_string()));
+	let local: SocketAddr = "192.0.2.1:4000".parse().unwrap();
+
+	// The address the peer's answer states never reaches str0m.
+	let claimed: SocketAddr = "203.0.113.9:9999".parse().unwrap();
+	let id = TransId::new();
+	let answer = sign(StunMessage::binding_reply(id, claimed), PASSWORD);
+	let rebuilt = agent.complete(&answer, local).expect("a verified answer is rebuilt");
+	let message = StunMessage::parse(&rebuilt).unwrap();
+	assert_eq!(message.trans_id(), id, "the same check");
+	assert_eq!(
+		message.mapped_address(),
+		Some(local),
+		"str0m sees the local address, not the peer's"
+	);
+	assert!(
+		message.verify(PASSWORD.as_bytes(), |key, parts| hmac.sha1_hmac(key, parts)),
+		"re-signed so str0m accepts it"
+	);
+
+	// An answer signed with another password is left untouched: str0m rejects it.
+	let stranger = sign(StunMessage::binding_reply(TransId::new(), claimed), "someone-else");
+	assert!(agent.complete(&stranger, local).is_none());
+
+	// A binding request is not an answer and is not rewritten.
+	let request = sign(
+		StunMessage::binding_request("a:b", TransId::new(), true, 0, 1, false),
+		PASSWORD,
+	);
+	assert!(agent.complete(&request, local).is_none());
 }
 
 /// An answer reaches and counts on the agent that sent the check. DTLS reaches both the

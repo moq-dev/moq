@@ -12,7 +12,7 @@ use str0m::{Candidate, Event, Input, Output, Rtc};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use super::*;
-use crate::ice::{Agent, Socket};
+use crate::ice::{Agent, MAX_CANDIDATES, Socket};
 
 const SHARED: SocketAddr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)), 443);
 /// Another IP of the server's host, which it does not offer.
@@ -31,13 +31,15 @@ enum Extra {
 	Answers,
 	/// Each of the peer's requests again, from [`MAX_ADDRS`] other addresses and to [`OTHER`].
 	Repeats,
+	/// Each of the peer's requests again, from more sources than ICE holds ([`MAX_CANDIDATES`]).
+	Spread,
 }
 
 /// What both ends of the in-memory network share.
 #[derive(Clone, Default)]
 struct Net {
-	/// A peer address the network drops everything to and from.
-	blocked: Arc<Mutex<Option<SocketAddr>>>,
+	/// The peer addresses the network drops everything to and from.
+	blocked: Arc<Mutex<Vec<SocketAddr>>>,
 	extra: Arc<Mutex<Option<Extra>>>,
 	/// The peer is behind a NAT, which drops what does not come from the IP it sent to.
 	nat: Arc<AtomicBool>,
@@ -45,11 +47,23 @@ struct Net {
 	pins: Arc<Mutex<Vec<SocketAddr>>>,
 	/// The routing table of the mux the port feeds.
 	registry: Arc<OnceLock<Arc<Mutex<Registry>>>>,
+	/// Every address the session sent a non-STUN (DTLS/RTP) datagram to.
+	media_to: Arc<Mutex<Vec<SocketAddr>>>,
 }
 
 impl Net {
 	fn blocks(&self, addr: SocketAddr) -> bool {
-		*self.blocked.lock().unwrap() == Some(addr)
+		self.blocked.lock().unwrap().contains(&addr)
+	}
+
+	/// Drop everything to and from `addr` from now on.
+	fn block(&self, addr: SocketAddr) {
+		self.blocked.lock().unwrap().push(addr);
+	}
+
+	/// Let every address through again.
+	fn unblock(&self) {
+		self.blocked.lock().unwrap().clear();
 	}
 
 	fn adds(&self, extra: Extra) -> bool {
@@ -95,6 +109,10 @@ impl Transmit for Port {
 				registry.lock().unwrap().checks.contains_key(&(message.trans_id(), dst)),
 				"a check left before its answer had a route"
 			);
+		}
+		// A STUN message starts with a byte of at most 3; DTLS and RTP start higher (RFC 7983).
+		if transmit.contents.first().is_some_and(|first| *first > 3) {
+			self.net.media_to.lock().unwrap().push(dst);
 		}
 		let filtered = self.net.nat.load(Relaxed) && transmit.src_ip != Some(SHARED.ip());
 		if !self.net.blocks(dst) && !filtered {
@@ -174,6 +192,11 @@ impl Peer {
 							self.send(data.clone(), SocketAddr::from(([203, 0, 113, 1], port)));
 						}
 						self.send_to(data, transmit.source, OTHER);
+					} else if request && self.net.adds(Extra::Spread) {
+						for i in 0..MAX_CANDIDATES as u32 * 2 {
+							let src = SocketAddr::from((std::net::Ipv4Addr::from(0x0b00_0000 + i), 5000));
+							self.send(data.clone(), src);
+						}
 					}
 				}
 				Output::Event(Event::MediaData(_)) => self.heard = Some(Instant::now()),
@@ -191,6 +214,8 @@ struct Harness {
 	mid: Mid,
 	peer: Peer,
 	net: Net,
+	/// The session's own ICE credentials, to build a request a peer addresses to it.
+	creds: IceCreds,
 }
 
 impl Harness {
@@ -201,7 +226,7 @@ impl Harness {
 	/// The same with a peer that runs `config` behind a network that starts out dropping `blocked`.
 	fn with(config: str0m::RtcConfig, blocked: Option<SocketAddr>) -> Self {
 		let net = Net::default();
-		*net.blocked.lock().unwrap() = blocked;
+		net.blocked.lock().unwrap().extend(blocked);
 		let (server, inbox) = unbounded_channel();
 		let (to_peer, peer_inbox) = unbounded_channel();
 		let port = Arc::new(Port {
@@ -212,12 +237,19 @@ impl Harness {
 		let mux = Mux::fed(port, SHARED, &[]).unwrap();
 		assert!(net.registry.set(mux.registry.clone()).is_ok());
 		assert_eq!(mux.candidates(), [SHARED]);
-		let peer = IceCreds::new();
+		// The username [`tests::binding_request`] signs as, so ICE accepts one from any address.
+		let peer = IceCreds {
+			ufrag: "peer".to_string(),
+			..IceCreds::new()
+		};
 		let (creds, inbound, registration) = mux.register(Some(peer.pass.clone())).unwrap();
 
 		let now = Instant::now().into_std();
+		let stored = creds.clone();
 		let mut answerer = crate::session::rtc_config().set_local_ice_credentials(creds).build(now);
 		answerer.add_local_candidate(Candidate::host(SHARED, "udp").unwrap());
+		// The gateway learns its peer's ICE password from the offer; a real session always has it.
+		let peer_pass = peer.pass.clone();
 		let mut offerer = config.set_local_ice_credentials(peer).build(now);
 		for local in [PREFERRED, FALLBACK] {
 			offerer.add_local_candidate(Candidate::host(local, "udp").unwrap());
@@ -229,7 +261,8 @@ impl Harness {
 		offerer.sdp_api().accept_answer(pending, answer).unwrap();
 
 		let socket = Socket::new(mux.socket(), mux.candidates().to_vec(), inbound).unwrap();
-		let session = Agent::new(answerer, socket).unwrap();
+		let mut session = Agent::new(answerer, socket).unwrap();
+		session.set_peer_password(Some(peer_pass));
 		let mut peer = Peer {
 			rtc: offerer,
 			timeout: Instant::now(),
@@ -246,6 +279,7 @@ impl Harness {
 			mid,
 			peer,
 			net,
+			creds: stored,
 		}
 	}
 
@@ -317,13 +351,13 @@ impl Harness {
 #[tokio::test(start_paused = true)]
 async fn a_fed_session_pins_the_pair_ice_selected() {
 	let mut fed = Harness::new();
-	*fed.net.blocked.lock().unwrap() = Some(PREFERRED);
+	fed.net.block(PREFERRED);
 	fed.until(|fed| fed.session.rtc().is_connected() && fed.peer.rtc.is_connected() && fed.session.pinned().is_some())
 		.await;
 	assert_eq!(fed.net.pins(), [FALLBACK], "the only reachable pair was not pinned");
 
 	// The preferred candidate comes up: the peer, controlling, nominates it.
-	*fed.net.blocked.lock().unwrap() = None;
+	fed.net.unblock();
 	fed.until(|fed| fed.session.pinned() == Some(PREFERRED)).await;
 	assert_eq!(fed.net.pins(), [PREFERRED], "the pair ICE left stayed pinned");
 
@@ -349,7 +383,7 @@ async fn a_session_takes_a_better_pair_held_on_a_request() {
 	inbound.packets.recv().await.unwrap();
 	assert_eq!(fed.holder(PREFERRED), Some(registration.ufrag.clone()));
 
-	*fed.net.blocked.lock().unwrap() = None;
+	fed.net.unblock();
 	fed.until(|fed| fed.session.pinned() == Some(PREFERRED)).await;
 	assert!(fed.holds(PREFERRED), "the request kept the address");
 	assert!(inbound.packets.try_recv().is_err(), "the other session got a datagram");
@@ -387,6 +421,81 @@ async fn a_repeated_request_evicts_no_proved_address() {
 	fed.run(Duration::from_secs(40)).await;
 }
 
+/// A peer's request, repeated from more sources than ICE holds ([`MAX_CANDIDATES`]), neither drops
+/// its session nor moves the pair it is on.
+#[tokio::test(start_paused = true)]
+async fn a_request_from_more_sources_than_ice_holds_keeps_the_session() {
+	let mut fed = Harness::new();
+	fed.until(|fed| fed.connected() && fed.session.pinned().is_some()).await;
+	*fed.net.extra.lock().unwrap() = Some(Extra::Spread);
+	fed.run(Duration::from_secs(10)).await;
+}
+
+/// Whether a session whose peer has gone quiet on both addresses it proved sends anything but STUN
+/// to one of `requests` others, which send requests and never answer a check.
+async fn non_stun_reaches_an_unanswered_address(requests: usize) -> bool {
+	let mut fed = Harness::with(crate::session::rtc_config(), Some(PREFERRED));
+	// Connect on FALLBACK, then let PREFERRED come up so the peer, controlling, moves to it.
+	fed.until(|fed| fed.connected() && fed.session.pinned() == Some(FALLBACK))
+		.await;
+	fed.net.unblock();
+	fed.until(|fed| fed.session.pinned() == Some(PREFERRED)).await;
+
+	fed.net.block(FALLBACK);
+	fed.net.block(PREFERRED);
+
+	let sources: Vec<SocketAddr> = (1..=requests as u32)
+		.map(|i| SocketAddr::from((std::net::Ipv4Addr::from(0x0b00_0000 + i), 5000)))
+		.collect();
+	let server = fed.peer.server.as_ref().unwrap().clone();
+
+	// Drive past PREFERRED losing consent (~21 s at str0m's defaults), with a frame every 20 ms.
+	let run = async {
+		let mut frames = 0u64;
+		let mut tick = kio::clock::interval(Duration::from_millis(20));
+		let mut probe = kio::clock::interval(Duration::from_secs(3));
+		loop {
+			tokio::select! {
+				event = fed.session.drive() => if event.is_err() { break },
+				_ = probe.tick() => {
+					for &src in &sources {
+						let request = Bytes::from(tests::binding_request(&fed.creds));
+						let _ = server.send((request, src, Some(SHARED.ip())));
+					}
+				}
+				_ = tick.tick(), if fed.session.rtc().is_connected() => {
+					let mut rtc = fed.session.rtc_mut();
+					let writer = rtc.writer(fed.mid).unwrap();
+					let pt = writer.payload_params().next().unwrap().pt();
+					let time = MediaTime::new(960 * frames, Frequency::FORTY_EIGHT_KHZ);
+					writer.write(pt, Instant::now().into_std(), time, vec![0xfc, 0xff, 0xfe]).unwrap();
+					frames += 1;
+				}
+			}
+		}
+	};
+	let _ = kio::clock::timeout(Duration::from_secs(28), run).await;
+
+	let media_to = fed.net.media_to.lock().unwrap();
+	media_to
+		.iter()
+		.any(|addr| matches!(addr.ip(), IpAddr::V4(v4) if v4.octets()[0] == 11))
+}
+
+/// Nothing but STUN reaches an address until it answers a check sent to that address, below the cap
+/// and past it.
+#[tokio::test(start_paused = true)]
+async fn nothing_but_stun_reaches_an_unanswered_address() {
+	assert!(
+		!non_stun_reaches_an_unanswered_address(8).await,
+		"a source below the cap received non-STUN without answering a check"
+	);
+	assert!(
+		!non_stun_reaches_an_unanswered_address(MAX_CANDIDATES).await,
+		"a source past the cap received non-STUN without answering a check"
+	);
+}
+
 /// A NAT gives a session's peer the port that a newer session's peer left. The session gets it once
 /// the newer one's peer has not answered there for [`CONSENT`], although the newer one lives on.
 #[tokio::test(start_paused = true)]
@@ -402,7 +511,7 @@ async fn a_session_gets_the_address_a_newer_ones_peer_left() {
 	inbound.packets.recv().await.unwrap();
 	assert_eq!(fed.holder(PREFERRED), Some(registration.ufrag.clone()));
 
-	*fed.net.blocked.lock().unwrap() = None;
+	fed.net.unblock();
 	fed.until(|fed| fed.session.pinned() == Some(PREFERRED)).await;
 	let limit = CONSENT + Duration::from_secs(5);
 	fed.within(limit, |fed| fed.holds(PREFERRED)).await;

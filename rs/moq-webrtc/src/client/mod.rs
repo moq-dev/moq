@@ -100,7 +100,8 @@ impl Client {
 		Ok(res)
 	}
 
-	pub(crate) async fn answer(&self, res: reqwest::Response) -> crate::Result<SdpAnswer> {
+	/// The answer in `res`, and the ICE password it gives, which str0m keeps to itself.
+	pub(crate) async fn answer(&self, res: reqwest::Response) -> crate::Result<(SdpAnswer, Option<String>)> {
 		let body = res.text().await.map_err(Error::http)?;
 		answer(&body, &self.policy)
 	}
@@ -222,7 +223,7 @@ fn resolved(addresses: impl Iterator<Item = std::net::SocketAddr>, policy: &Dial
 	Ok(Box::new(allowed.into_iter()))
 }
 
-fn answer(body: &str, policy: &DialPolicy) -> crate::Result<SdpAnswer> {
+fn answer(body: &str, policy: &DialPolicy) -> crate::Result<(SdpAnswer, Option<String>)> {
 	// str0m exposes candidates read-only. Remove refused attributes at both session
 	// and media level, checking the connection address (not the related raddr).
 	let mut refused = false;
@@ -247,5 +248,7 @@ fn answer(body: &str, policy: &DialPolicy) -> crate::Result<SdpAnswer> {
 		return Err(Error::DialRefused);
 	}
 	crate::sdp::check_candidates(candidates())?;
-	Ok(answer)
+	// str0m drops what follows the longest prefix it can parse, so read what it kept.
+	let password = crate::sdp::ice_password(&answer.to_sdp_string()).map(str::to_string);
+	Ok((answer, password))
 }

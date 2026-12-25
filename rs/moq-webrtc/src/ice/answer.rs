@@ -1,10 +1,16 @@
 //! A peer's answers to ICE checks, including FFmpeg's, which leave out XOR-MAPPED-ADDRESS.
 //!
-//! FFmpeg's WHIP muxer (through 9.0) answers a check with only MESSAGE-INTEGRITY and
-//! FINGERPRINT. A binding success response must carry XOR-MAPPED-ADDRESS (RFC 8489
-//! §14.2), and str0m refuses one without it, so it never sees a check succeed and ICE
-//! never connects. [`Unmapped`] finds such an answer and rebuilds it with the address
-//! str0m needs, once the peer's own signature proves it genuine.
+//! An answer is rebuilt before str0m sees it ([`Answer::complete`]), carrying the local candidate
+//! it reached as the mapped address, for two reasons:
+//!
+//! - FFmpeg's WHIP muxer (through 9.0) answers a check with only MESSAGE-INTEGRITY and
+//!   FINGERPRINT. A binding success response must carry XOR-MAPPED-ADDRESS (RFC 8489
+//!   §14.2), and str0m refuses one without it, so it never sees a check succeed and ICE
+//!   never connects. [`Unmapped`] finds such an answer and rebuilds it with the address
+//!   str0m needs, once the peer's own signature proves it genuine.
+//! - str0m's local candidates stay the ones the gateway offered. It would learn a peer-reflexive
+//!   one from any other address (`is`'s `stun_client_handle_response`), but never use it, so
+//!   nothing is lost.
 
 use std::net::SocketAddr;
 
@@ -54,6 +60,11 @@ impl<'a> Answer<'a> {
 			Self::Unmapped(answer) => answer.verify(password, hmac),
 		}
 	}
+
+	/// The same answer to the same check, rebuilt to carry `mapped` and signed with `password`.
+	pub fn complete(&self, mapped: SocketAddr, password: &str, hmac: &dyn Sha1HmacProvider) -> Vec<u8> {
+		rebuilt(self.id(), mapped, password, hmac)
+	}
 }
 
 /// A signed binding success response without XOR-MAPPED-ADDRESS.
@@ -101,17 +112,6 @@ impl<'a> Unmapped<'a> {
 		expected.iter().zip(signature).fold(0, |diff, (a, b)| diff | (a ^ b)) == 0
 	}
 
-	/// The same answer to the same check, carrying `mapped` and signed with `password`.
-	pub fn complete(&self, mapped: SocketAddr, password: &str, hmac: &dyn Sha1HmacProvider) -> Vec<u8> {
-		let mut buf = [0; 128];
-		let len = StunMessage::binding_reply(self.trans_id(), mapped)
-			.to_bytes(Some(password.as_bytes()), &mut buf, |key, payloads| {
-				hmac.sha1_hmac(key, payloads)
-			})
-			.expect("a binding reply fits");
-		buf[..len].to_vec()
-	}
-
 	/// str0m builds no transaction ID from bytes, but parses a Binding indication with no
 	/// attributes, so this reads the answer's ID through one with the same header.
 	fn trans_id(&self) -> TransId {
@@ -122,6 +122,17 @@ impl<'a> Unmapped<'a> {
 			.expect("a bare Binding indication parses")
 			.trans_id()
 	}
+}
+
+/// A binding success response for `trans_id` carrying `mapped`, signed with `password`.
+pub(super) fn rebuilt(trans_id: TransId, mapped: SocketAddr, password: &str, hmac: &dyn Sha1HmacProvider) -> Vec<u8> {
+	let mut buf = [0; 128];
+	let len = StunMessage::binding_reply(trans_id, mapped)
+		.to_bytes(Some(password.as_bytes()), &mut buf, |key, payloads| {
+			hmac.sha1_hmac(key, payloads)
+		})
+		.expect("a binding reply fits");
+	buf[..len].to_vec()
 }
 
 /// The answer FFmpeg's `ice_create_response` builds to check `id`: the header, MESSAGE-INTEGRITY
@@ -167,8 +178,8 @@ mod test {
 		assert_eq!(data.len(), 52, "the size FFmpeg sends");
 		assert!(StunMessage::parse(&data).is_err(), "str0m refuses it as is");
 
-		let answer = Unmapped::parse(&data).unwrap();
-		assert!(answer.verify(PASSWORD, hmac()));
+		let answer = Answer::parse(&data).unwrap();
+		assert!(answer.succeeded(PASSWORD, hmac()));
 		let mapped = "192.0.2.1:4000".parse().unwrap();
 		let completed = answer.complete(mapped, PASSWORD, hmac());
 		let message = StunMessage::parse(&completed).unwrap();

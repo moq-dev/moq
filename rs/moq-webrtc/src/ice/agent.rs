@@ -108,9 +108,10 @@ pub struct Agent {
 	/// kept routed to WebRTC on a shared port until ICE moves or the connection ends.
 	selected: Option<(SocketAddr, Pin)>,
 	driver: Driver<Event>,
-	/// The peer's ICE password, to complete its answers to checks that leave out
-	/// XOR-MAPPED-ADDRESS (see [`super::answer`]).
+	/// The peer's ICE password, to rebuild its answers to checks (see [`super::answer`]).
 	peer_password: Option<String>,
+	/// The peer addresses str0m has learned (see [`super::sources`]).
+	sources: super::sources::Sources,
 	/// Whether ICE ever connected. The only producer, so dropping the agent ends the wait
 	/// of anyone still watching.
 	connected: kio::Producer<bool>,
@@ -264,6 +265,7 @@ impl Agent {
 			socket_v6,
 			selected: None,
 			peer_password: None,
+			sources: Default::default(),
 			connected: kio::Producer::new(false),
 		};
 		// str0m's ICE has no clock, and asks for no timeout, until its first one. Without
@@ -277,8 +279,8 @@ impl Agent {
 		Ok(agent)
 	}
 
-	/// Accept the peer's answers that leave out XOR-MAPPED-ADDRESS, once signed with
-	/// `password`, its ICE password from signaling.
+	/// Rebuild the peer's answers to checks (see [`super::answer`]), once signed with `password`,
+	/// its ICE password from signaling.
 	pub fn set_peer_password(&mut self, password: Option<String>) {
 		self.peer_password = password;
 	}
@@ -557,8 +559,15 @@ impl Agent {
 			tracing::debug!(%src, len = data.len(), "dropped unrecognized datagram");
 			return;
 		};
+		let input = Input::Receive(Instant::now().into_std(), receive);
 		// A request naming an ended session can reach the one that holds its address.
 		let request = stun(data).filter(|message| message.is_binding_request());
+		// str0m learns a peer address only from a binding request it accepts, and at most
+		// `sources::MAX_CANDIDATES` of them.
+		if !self.sources.admit(src, request.is_some() && self.rtc.accepts(&input)) {
+			tracing::debug!(%src, "dropped a request from a new address: the session has learned the most it keeps");
+			return;
+		}
 		let ours = match (&self.socket.sender.route, &request) {
 			(Some(route), Some(request)) => route.named_by(request),
 			_ => true,
@@ -570,23 +579,25 @@ impl Agent {
 			// Besides requests, only an answer that proves the peer is there counts as signed.
 			route.learn(src, local, ip, request.is_none());
 		}
-		let result = self
-			.rtc_mut()
-			.handle_input(Input::Receive(Instant::now().into_std(), receive));
+		let result = self.rtc_mut().handle_input(input);
 		if let Err(err) = result {
 			self.driver.fail(Error::rtc(err));
 		}
 	}
 
-	/// The answer str0m needs to a check, rebuilt from one the peer signed without
-	/// XOR-MAPPED-ADDRESS. It names the candidate the answer reached, where the check
-	/// left from, so str0m learns no peer-reflexive candidate from it.
+	/// The answer str0m needs to a check, rebuilt to name the local candidate the answer
+	/// reached as the mapped address, so str0m learns no peer-reflexive candidate from it.
+	///
+	/// Every verified answer is rebuilt, whether or not it states an address. [`Answer`] uses
+	/// str0m's own parser and the peer's password, so these are exactly the answers str0m accepts.
+	///
+	/// [`Answer`]: super::answer::Answer
 	fn complete(&self, data: &[u8], local: SocketAddr) -> Option<Vec<u8>> {
 		let password = self.peer_password.as_deref()?;
-		let answer = super::answer::Unmapped::parse(data)?;
+		let answer = super::answer::Answer::parse(data)?;
 		let hmac = rind_str0m::default_provider().sha1_hmac_provider;
 		answer
-			.verify(password, hmac)
+			.succeeded(password, hmac)
 			.then(|| answer.complete(local, password, hmac))
 	}
 }

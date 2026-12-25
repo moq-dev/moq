@@ -228,7 +228,7 @@ async fn raw_view_on(
 	let (offer, pending) = api.apply().unwrap();
 	let client = Client::new().unwrap();
 	let res = client.exchange(&url, offer).await.unwrap();
-	let answer = client.answer(res).await.unwrap();
+	let (answer, _) = client.answer(res).await.unwrap();
 	rtc.sdp_api().accept_answer(pending, answer).unwrap();
 	let mut agent = crate::ice::Agent::new(rtc, socket).unwrap();
 

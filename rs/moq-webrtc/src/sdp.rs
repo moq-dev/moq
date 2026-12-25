@@ -88,8 +88,8 @@ pub(crate) fn check_candidates<'a>(candidates: impl Iterator<Item = &'a Candidat
 
 /// The ICE password `sdp` gives, resolved as str0m resolves it: from the first section
 /// of the BUNDLE group (any section without one) whose ufrag and password are each its
-/// own or the session's.
-fn ice_password(sdp: &str) -> Option<&str> {
+/// own or the session's, or else the session's.
+pub(crate) fn ice_password(sdp: &str) -> Option<&str> {
 	let (session, sections) = split_sections(sdp, "\n");
 	fn find<'a>(lines: &[&'a str], key: &str) -> Option<&'a str> {
 		lines.iter().find_map(|line| line.trim_end().strip_prefix(key))
@@ -103,6 +103,7 @@ fn ice_password(sdp: &str) -> Option<&str> {
 			find(section, "a=ice-ufrag:").or(ufrag)?;
 			find(section, "a=ice-pwd:").or(password)
 		})
+		.or_else(|| ufrag.and(password))
 }
 
 /// Parse SDP text that must hold `sections` media sections, read to its end.
@@ -513,6 +514,8 @@ mod tests {
 			"{session}a=group:BUNDLE 1 0\r\n{audio}a=mid:0\r\na=ice-ufrag:a\r\na=ice-pwd:first\r\n{audio}a=mid:1\r\na=ice-ufrag:b\r\na=ice-pwd:bundled\r\n"
 		);
 		assert_eq!(password(&bundled).as_deref(), Some("bundled"));
+		let unmatched = "v=0\r\na=ice-ufrag:u\r\na=ice-pwd:session\r\na=group:BUNDLE none\r\nm=audio 9\r\na=mid:0\r\n";
+		assert_eq!(super::ice_password(unmatched), Some("session"));
 	}
 
 	/// An offer has at most as many media sections as a catalog lists renditions, and a data
