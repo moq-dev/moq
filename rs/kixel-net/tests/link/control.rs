@@ -40,6 +40,42 @@ fn goaway_redirects_and_closes() {
 	}
 }
 
+/// Each end reads what the other runs, and one that names nothing says so.
+#[test]
+fn each_end_names_its_implementation() {
+	let mut world = World::new();
+	let longest = "x".repeat(1024);
+	for (client, server) in [("app/1 lib/2", ""), ("", &longest), ("", "")] {
+		let pair = world.link(Config::new().with_implementation(client), |request| {
+			assert_eq!(request.peer().implementation.as_deref().unwrap_or_default(), client);
+			Config::new().with_implementation(server)
+		});
+		for (link, named) in [(&pair.server, client), (&pair.client, server)] {
+			let peer = ready(link.poll_peer(&noop())).unwrap();
+			assert_eq!(peer.implementation.as_deref(), (!named.is_empty()).then_some(named));
+		}
+	}
+}
+
+/// An implementation no SETUP carries fails the link of the end that names it.
+#[test]
+fn an_implementation_out_of_bounds_starts_no_link() {
+	let world = World::new();
+	for implementation in [String::new(), "x".repeat(1025)] {
+		let mut config = Config::new();
+		config.implementation = Some(implementation);
+		let (near, _far) = memory::pair(Default::default());
+		let dialed = link::connect(near, config.clone(), world.now());
+		assert!(matches!(dialed.err(), Some(Error::Invalid(_))));
+
+		let (near, far) = memory::pair(Default::default());
+		let (_link, mut driver) = link::connect(near, Config::new(), world.now()).unwrap();
+		driver.poll(world.now(), &noop()).unwrap();
+		let request = ready(link::Accept::new(far).poll_request(&noop())).unwrap();
+		assert!(matches!(request.ok(config, world.now()).err(), Some(Error::Invalid(_))));
+	}
+}
+
 /// A client may go away too, and both may at once.
 #[test]
 fn both_ends_go_away() {

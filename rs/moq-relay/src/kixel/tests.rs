@@ -64,7 +64,9 @@ fn a_link_drains_for_as_long_as_the_relay() {
 		..Default::default()
 	};
 	let grace = Duration::from_secs(3);
-	let (tunnels, _routing) = Tunnels::new(&config, NodeId::new(1).unwrap(), grace).unwrap().unwrap();
+	let (tunnels, _routing) = Tunnels::new(&config, NodeId::new(1).unwrap(), grace, None)
+		.unwrap()
+		.unwrap();
 	for limits in [tunnels.resolved.client, tunnels.resolved.peer] {
 		assert_eq!(limits.drain_timeout, grace);
 	}

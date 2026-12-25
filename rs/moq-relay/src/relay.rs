@@ -334,6 +334,7 @@ impl Relay {
 			.with_cache(cache)
 			.with_stats(config.stats);
 		cluster_options.kixel = config.kixel;
+		cluster_options.implementation = config.listen.implementation.clone();
 		cluster_options.client = config.limits.client;
 		cluster_options.peer = config.limits.peer;
 		cluster_options.shutdown = Some(peer_shutdown.clone());

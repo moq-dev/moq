@@ -89,9 +89,10 @@ fn setup_layout() {
 		credential: Some(Bytes::from_static(b"xyz")),
 		services: [Service::Moq, Service::Stream].into(),
 		probe: ProbeLevel::Increase,
+		implementation: Some("a/1 é/2".to_owned()),
 	};
 	let bytes = [
-		&[28, 7][..],
+		&[38, 8][..],
 		&[1, 1, 9],
 		&[2, 4, b'/', b'a', b'?', b'b'],
 		&[3, 1, 3],
@@ -99,6 +100,7 @@ fn setup_layout() {
 		&[5, 3, b'x', b'y', b'z'],
 		&[6, 2, 0x10, 0x20],
 		&[7, 1, 2],
+		&[8, 8, b'a', b'/', b'1', b' ', 0xc3, 0xa9, b'/', b'2'],
 	]
 	.concat();
 	golden(setup, &bytes);
@@ -117,6 +119,31 @@ fn setup_ignores_what_it_does_not_know() {
 	let mut bytes = vec![body.len() as u8];
 	bytes.extend(body);
 	assert_eq!(decode::<Setup>(&bytes), Ok(setup));
+}
+
+/// An Implementation takes 1 to 1,024 bytes of UTF-8.
+#[test]
+fn setup_bounds_its_implementation() {
+	let setup = |value: &[u8]| {
+		let mut body = Encoder::default();
+		body.varint(1);
+		body.varint(8);
+		body.blob(value);
+		let body = body.into_inner();
+		let mut out = Encoder::default();
+		out.blob(&body);
+		decode::<Setup>(&out.into_inner())
+	};
+	for len in [1, 1024] {
+		let implementation = "x".repeat(len);
+		assert_eq!(
+			setup(implementation.as_bytes()).unwrap().implementation,
+			Some(implementation)
+		);
+	}
+	for refused in [&b""[..], &[b'x'; 1025], &[b'a', 0xff], &[0xc3]] {
+		assert!(matches!(setup(refused), Err(DecodeError::Invalid(_))), "{refused:?}");
+	}
 }
 
 #[test]

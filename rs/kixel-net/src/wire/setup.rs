@@ -12,6 +12,10 @@ const PRIORITY: u64 = 0x4;
 const CREDENTIAL: u64 = 0x5;
 const SERVICES: u64 = 0x6;
 const PROBE: u64 = 0x7;
+const IMPLEMENTATION: u64 = 0x8;
+
+/// The most bytes an Implementation takes.
+pub(crate) const MAX_IMPLEMENTATION: usize = 1024;
 
 /// SETUP: what one end of a link says of itself, once.
 #[derive(Clone, PartialEq, Eq)]
@@ -30,6 +34,8 @@ pub(crate) struct Setup {
 	pub services: BTreeSet<Service>,
 	/// Whether the sender answers PROBE by padding up to its target.
 	pub probe: ProbeLevel,
+	/// The software the sender runs, as space-separated `name/version` product tokens.
+	pub implementation: Option<String>,
 }
 
 /// How one end of a link answers a PROBE. Each level does what the last one does too.
@@ -55,6 +61,7 @@ impl Default for Setup {
 			credential: None,
 			services: BTreeSet::new(),
 			probe: ProbeLevel::None,
+			implementation: None,
 		}
 	}
 }
@@ -70,6 +77,7 @@ impl std::fmt::Debug for Setup {
 			.field("credential_len", &self.credential.as_ref().map(Bytes::len))
 			.field("services", &self.services)
 			.field("probe", &self.probe)
+			.field("implementation", &self.implementation)
 			.finish()
 	}
 }
@@ -82,6 +90,11 @@ pub(super) const fn priority_to_wire(priority: i8) -> u8 {
 /// The inverse of [`priority_to_wire`].
 pub(super) const fn priority_from_wire(priority: u8) -> i8 {
 	(priority ^ 0x80) as i8
+}
+
+/// Whether `implementation` fits a SETUP: absent is how a sender names none.
+pub(crate) fn valid_implementation(implementation: &str) -> bool {
+	(1..=MAX_IMPLEMENTATION).contains(&implementation.len())
 }
 
 /// Whether `path` is a request target: empty, or absolute, in URI characters alone.
@@ -151,6 +164,13 @@ impl Message for Setup {
 						_ => ProbeLevel::Increase,
 					}
 				}
+				IMPLEMENTATION => {
+					let implementation = std::str::from_utf8(value.bytes(value.remaining())?)
+						.ok()
+						.filter(|implementation| valid_implementation(implementation))
+						.ok_or(DecodeError::Invalid("an invalid SETUP Implementation"))?;
+					setup.implementation = Some(implementation.to_string());
+				}
 				_ => continue,
 			}
 			value.finish()?;
@@ -188,6 +208,9 @@ impl Message for Setup {
 		}
 		if self.probe != ProbeLevel::None {
 			param(PROBE, &|value| value.varint(self.probe as u64));
+		}
+		if let Some(implementation) = &self.implementation {
+			param(IMPLEMENTATION, &|value| value.bytes(implementation.as_bytes()));
 		}
 		body.varint(params.len() as u64);
 		for (id, value) in params {

@@ -95,6 +95,8 @@ pub(crate) struct End {
 	link: moq_tokio::link::Link,
 	pub(crate) switch: Switch,
 	port: Port,
+	/// What the relay says it runs.
+	relay: Option<String>,
 }
 
 impl End {
@@ -112,14 +114,20 @@ impl End {
 		let config = LinkConfig::new()
 			.with_grant(kixel_net::auth::Grant::tunnel())
 			.with_credential(Credential::new("a token").unwrap())
+			.with_implementation("app/1 lib/2")
 			.with_service(Service::Stream, Attach::new(switch.node().clone()));
 		let link = dialed.start(config).unwrap();
 		let service = link.service(Service::Stream).unwrap();
 		let config = stream::Config::new(Role::Client);
 		let (port, driver) = switch.attach(&service, config, kio::clock::now()).unwrap();
 		tokio::spawn(driver.run());
-		within(link.peer()).await.unwrap_or_else(|err| panic!("{url}: {err}"));
-		Self { link, switch, port }
+		let peer = within(link.peer()).await.unwrap_or_else(|err| panic!("{url}: {err}"));
+		Self {
+			link,
+			switch,
+			port,
+			relay: peer.implementation,
+		}
 	}
 
 	fn accept(&self, prefix: &str) -> Acceptor {
@@ -177,7 +185,11 @@ async fn reached(near: &End, accepts: &Acceptor) {
 }
 
 async fn every_transport(set: impl FnOnce(&mut Config)) {
-	let relay = spawn(set).await;
+	let relay = spawn(|config| {
+		config.listen.implementation = Some("edge/1".to_owned());
+		set(config);
+	})
+	.await;
 	let mut ends = Vec::new();
 	for (transport, url) in &relay.urls {
 		let end = End::new(url, &format!("/{transport}")).await;
@@ -189,6 +201,8 @@ async fn every_transport(set: impl FnOnce(&mut Config)) {
 		assert_eq!(request.path, format!("/{transport}"));
 		let token = request.token.unwrap().value;
 		assert_eq!(token.to_vec(), b"a token", "{transport}");
+		assert_eq!(request.implementation.as_deref(), Some("app/1 lib/2"), "{transport}");
+		assert_eq!(end.relay.as_deref(), Some("edge/1"), "{transport}");
 		assert!(request.remote.is_some(), "{transport}");
 		// Plain TCP negotiates none.
 		assert!(request.alpn.is_none_or(|alpn| alpn.contains("kixel")), "{transport}");

@@ -379,15 +379,16 @@ Parameter {
 ~~~
 A Parameter ID MUST NOT repeat, known or not.
 
-| ID    | Parameter  | Value                                      | Absent       |
-|:------|:-----------|:-------------------------------------------|:-------------|
-| `0x1` | Node ID    | `(i)`, non-zero                            | an edge      |
-| `0x2` | Path       | UTF-8 to the end                           | `/`          |
-| `0x3` | Cost       | `(i)`, non-zero, read as at most 2^62-1    | 1            |
-| `0x4` | Priority   | `(8)`, higher preferred                    | 128, neutral |
-| `0x5` | Credential | bytes to the end, at least one             | none         |
-| `0x6` | Services   | `(i)` to the end, each a service's number  | none         |
-| `0x7` | Probe      | `(i)`, above 2 read as 2 ({{probe}})       | 0            |
+| ID    | Parameter      | Value                                                  | Absent       |
+|:------|:---------------|:-------------------------------------------------------|:-------------|
+| `0x1` | Node ID        | `(i)`, non-zero                                        | an edge      |
+| `0x2` | Path           | UTF-8 to the end                                       | `/`          |
+| `0x3` | Cost           | `(i)`, non-zero, read as at most 2^62-1                | 1            |
+| `0x4` | Priority       | `(8)`, higher preferred                                | 128, neutral |
+| `0x5` | Credential     | bytes to the end, at least one                         | none         |
+| `0x6` | Services       | `(i)` to the end, each a service's number              | none         |
+| `0x7` | Probe          | `(i)`, above 2 read as 2 ({{probe}})                   | 0            |
+| `0x8` | Implementation | UTF-8 to the end, at least one and at most 1,024 bytes | none         |
 
 Unknown service numbers are ignored.
 
@@ -399,6 +400,10 @@ Only a client sends it, and only on a binding with no request URI; any other is 
 The `Relay` the endpoint forwards as in every service.
 An endpoint that receives its own MUST close the link.
 Nothing proves it, so it MUST NOT authorize anything.
+
+### Implementation {#implementation}
+The sender's software, as space-separated `name/version` tokens.
+Informational only.
 
 ## AUTH {#auth-message}
 ~~~
@@ -662,6 +667,7 @@ This document has no IANA actions.
 - Initial version.
 - Added tunnels: `DIAL`, `ACCEPT`, and `REFUSE` on the Stream service.
 - Added MoQ: the Tracks of {{moql}} from stream type `0x20` up, `SUBSCRIBE_PATH` and `DATAGRAMS_PATH`, typed answers on Datagrams Streams, and the object state of Tracks published over {{moqt}}.
+- Added the Implementation parameter to `SETUP`.
 
 
 # Acknowledgments

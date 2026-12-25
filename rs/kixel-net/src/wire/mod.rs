@@ -14,7 +14,7 @@ pub(crate) use control::{Goaway, Probe};
 pub(crate) use dial::{Dial, MAX_PROTOCOL, Verdict};
 pub(crate) use route::{Header, MAX_PREFIX_BYTES, MAX_PREFIXES, Route, prefix_size};
 pub use setup::ProbeLevel;
-pub(crate) use setup::{Setup, valid_target};
+pub(crate) use setup::{Setup, valid_implementation, valid_target};
 
 use crate::Path;
 

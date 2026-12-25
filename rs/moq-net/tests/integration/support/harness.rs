@@ -409,8 +409,14 @@ async fn connect_link(opts: MockConnectOptions) -> MockPair {
 	let config = |moq: &moq_net::link::Service, cost: Option<u64>| {
 		(moq.config().expect("a link expresses the handles")).with_cost(cost.unwrap_or(1))
 	};
-	let service = |publish: Option<origin::Consumer>, subscribe: Option<origin::Producer>, stats| {
+	let service = |publish: Option<origin::Consumer>,
+	               subscribe: Option<origin::Producer>,
+	               stats,
+	               implementation: Option<String>| {
 		let mut moq = moq_net::link::Service::new().with_stats(stats);
+		if let Some(implementation) = implementation {
+			moq = moq.with_implementation(implementation);
+		}
 		if let Some(publish) = publish {
 			moq = moq.with_publisher(publish);
 		}
@@ -422,8 +428,18 @@ async fn connect_link(opts: MockConnectOptions) -> MockPair {
 	let client_discovery = (opts.client_subscribe.as_ref())
 		.filter(|_| opts.client_discovers_all)
 		.map(|subscribe| subscribe.consume().routes());
-	let near = service(opts.client_publish, opts.client_subscribe, opts.client_stats);
-	let mut far = service(opts.server_publish, opts.server_subscribe, opts.server_stats);
+	let near = service(
+		opts.client_publish,
+		opts.client_subscribe,
+		opts.client_stats,
+		opts.client_implementation,
+	);
+	let mut far = service(
+		opts.server_publish,
+		opts.server_subscribe,
+		opts.server_stats,
+		opts.server_implementation,
+	);
 	if let Some(limits) = opts.server_limits {
 		far = far.with_limits(limits);
 	}

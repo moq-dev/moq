@@ -1386,7 +1386,7 @@ pub fn request_for(auth: &Auth, request: &moq_tokio::server::Request) -> Request
 }
 
 /// Build an auth request for a link, from the target and credential its SETUP carried. It
-/// declares no role and names no implementation.
+/// declares no role.
 pub(crate) fn request_for_link(
 	auth: &Auth,
 	transport: moq_auth::Transport,
@@ -1406,6 +1406,7 @@ pub(crate) fn request_for_link(
 	// The auth server reads its bytes as it does a MoQ session's token.
 	out.token = (peer.credential.as_ref())
 		.map(|credential| moq_auth::Token::new(moq_auth::Token::OUT_OF_BAND, credential.as_bytes().to_vec()));
+	out.implementation = peer.implementation.clone();
 	out
 }
 

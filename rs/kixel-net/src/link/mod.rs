@@ -157,6 +157,9 @@ pub struct Config {
 	pub services: BTreeMap<Service, Attach>,
 	/// Bounds on what the peer can make this end hold.
 	pub limits: Limits,
+	/// The software this end runs, as space-separated `name/version` product tokens, outermost
+	/// first: at least one byte and at most 1,024. `None` says nothing of it.
+	pub implementation: Option<String>,
 }
 
 impl std::fmt::Debug for Config {
@@ -170,6 +173,7 @@ impl std::fmt::Debug for Config {
 			.field("grant", &self.grant)
 			.field("services", &self.services)
 			.field("limits", &self.limits)
+			.field("implementation", &self.implementation)
 			.finish()
 	}
 }
@@ -185,6 +189,7 @@ impl Default for Config {
 			grant: None,
 			services: BTreeMap::new(),
 			limits: Limits::default(),
+			implementation: None,
 		}
 	}
 }
@@ -243,6 +248,12 @@ impl Config {
 		self
 	}
 
+	/// Tell the peer this end runs `implementation`, or nothing if it is empty.
+	pub fn with_implementation(mut self, implementation: impl Into<String>) -> Self {
+		self.implementation = Some(implementation.into()).filter(|implementation| !implementation.is_empty());
+		self
+	}
+
 	fn check(&self, client: bool, session: &impl Session) -> Result<(), Error> {
 		if self.cost == 0 || self.cost > crate::route::MAX_COST {
 			return Err(Error::Invalid("a link cost of 0, or past 2^62-1"));
@@ -255,6 +266,9 @@ impl Config {
 				return Err(Error::Invalid("a path that is no request target"));
 			}
 			_ => {}
+		}
+		if (self.implementation.as_deref()).is_some_and(|implementation| !wire::valid_implementation(implementation)) {
+			return Err(Error::Invalid("an implementation that is empty or past 1,024 bytes"));
 		}
 		if self.services.contains_key(&Service::Datagram) && session.max_datagram_size() == 0 {
 			return Err(Error::Invalid(
@@ -286,6 +300,7 @@ impl Config {
 				Some(_) => wire::ProbeLevel::Increase,
 				None => wire::ProbeLevel::Report,
 			},
+			implementation: self.implementation.clone(),
 		}
 	}
 }
@@ -309,6 +324,9 @@ pub struct Peer {
 	pub services: BTreeSet<Service>,
 	/// How it answers a [`Link::probe`].
 	pub probe: ProbeLevel,
+	/// The software it says it runs, as space-separated `name/version` product tokens. `None` for
+	/// one that says nothing of it.
+	pub implementation: Option<String>,
 }
 
 impl Peer {
@@ -320,6 +338,7 @@ impl Peer {
 			priority: setup.priority,
 			services: setup.services.clone(),
 			probe: setup.probe,
+			implementation: setup.implementation.clone(),
 		}
 	}
 }

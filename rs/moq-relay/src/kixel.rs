@@ -186,6 +186,8 @@ impl Resolved {
 pub struct Tunnels {
 	switch: Switch,
 	resolved: Arc<Resolved>,
+	/// What this relay names itself on the links it accepts. `None` names its core alone.
+	implementation: Option<Arc<str>>,
 	/// Keeps routing up until the last clone drops.
 	_alive: Arc<oneshot::Sender<Infallible>>,
 }
@@ -199,11 +201,12 @@ impl std::fmt::Debug for Tunnels {
 impl Tunnels {
 	/// Carry tunnels as `node`, with what keeps their routes current until every clone drops, or
 	/// `None` while `config` has them off. A link its peer closes cleanly has `drain_timeout` to
-	/// deliver what arrived.
+	/// deliver what arrived. The links it accepts name `implementation`, or its core alone.
 	pub(crate) fn new(
 		config: &Config,
 		node: NodeId,
 		drain_timeout: Duration,
+		implementation: Option<&str>,
 	) -> anyhow::Result<Option<(Self, impl Future<Output = ()> + Send + 'static)>> {
 		config.check()?;
 		if !config.enabled {
@@ -217,6 +220,7 @@ impl Tunnels {
 		let tunnels = Self {
 			switch,
 			resolved: Arc::new(resolved),
+			implementation: implementation.map(Arc::from),
 			_alive: Arc::new(alive),
 		};
 		let routing = async move {
@@ -332,6 +336,9 @@ impl Terms {
 		}
 		if let Some(publisher) = publisher {
 			moq = moq.with_subscriber(publisher);
+		}
+		if let Some(implementation) = &tunnels.implementation {
+			moq = moq.with_implementation(&**implementation);
 		}
 		let tunnels = tunnels.admitted(&lease);
 		Ok((Self { moq, tunnels }, lease))

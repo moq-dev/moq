@@ -808,6 +808,7 @@ fn debug_hides_credentials() {
 	// The largest of everything still makes one SETUP.
 	let config = Config::new()
 		.with_credential(Credential::new(vec![0; Credential::MAX_LEN]).unwrap())
-		.with_path(format!("/{}", "a".repeat(MAX_PATH - 1)));
+		.with_path(format!("/{}", "a".repeat(MAX_PATH - 1)))
+		.with_implementation("a".repeat(1024));
 	config.setup(&memory::pair(Default::default()).0).to_vec().unwrap();
 }

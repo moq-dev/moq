@@ -1445,6 +1445,9 @@ pub struct Options {
 	#[cfg(not(feature = "_kixel"))]
 	pub(crate) kixel: crate::kixel::Config,
 
+	/// What the relay's listeners name it as, on links too. `None` names its core alone.
+	pub(crate) implementation: Option<String>,
+
 	/// Shared group pool. `None` resolves [`crate::cache::Config::default`], as the relay
 	/// binary runs: a governor targeting 10% of memory free, the standard idle window, a
 	/// 1% budget for consumer pins, and 5 s of history kept behind the live edge of
@@ -2506,6 +2509,7 @@ impl Cluster {
 		let Options {
 			config,
 			kixel,
+			implementation,
 			cache,
 			client,
 			peer,
@@ -2587,7 +2591,12 @@ impl Cluster {
 				publishing.await;
 			}));
 		}
-		let tunnels = match crate::kixel::Tunnels::new(&kixel, origin.node(), shutdown.clients().drain_timeout)? {
+		let tunnels = match crate::kixel::Tunnels::new(
+			&kixel,
+			origin.node(),
+			shutdown.clients().drain_timeout,
+			implementation.as_deref(),
+		)? {
 			Some((tunnels, routing)) => {
 				work.push(Child::new("tunnel routing", routing));
 				Some(tunnels)

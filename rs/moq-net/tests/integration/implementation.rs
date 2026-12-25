@@ -9,8 +9,9 @@ use crate::support;
 use moq_net::Version;
 use support::harness::{MockConnectOptions, connect_mock};
 
-/// Every version, and whether its SETUP carries an implementation.
-const VERSIONS: [(&str, bool); 9] = [
+/// Every version, with moq-lite-07 over a Kixel link too, and whether its SETUP carries an
+/// implementation.
+const VERSIONS: [(&str, bool); 10] = [
 	("moq-lite-01", false),
 	("moq-lite-02", false),
 	("moq-lite-03", false),
@@ -18,13 +19,17 @@ const VERSIONS: [(&str, bool); 9] = [
 	("moq-lite-05", false),
 	("moq-lite-06", false),
 	("moq-lite-07", true),
+	(kixel_net::ALPN, true),
 	("moq-transport-18", true),
 	("moq-transport-22", true),
 ];
 
 /// Connect with the given overrides and read what each side learned of the other.
-async fn exchange(version: Version, client: Option<&str>, server: Option<&str>) -> (Option<String>, Option<String>) {
+async fn exchange(name: &str, client: Option<&str>, server: Option<&str>) -> (Option<String>, Option<String>) {
+	let link = name == kixel_net::ALPN;
+	let version: Version = if link { "moq-lite-07" } else { name }.parse().unwrap();
 	let mut opts = MockConnectOptions::new(version);
+	opts.link = link;
 	opts.client_implementation = client.map(str::to_owned);
 	opts.server_implementation = server.map(str::to_owned);
 	let pair = connect_mock(opts).await;
@@ -37,8 +42,7 @@ async fn exchange(version: Version, client: Option<&str>, server: Option<&str>) 
 #[kio::test]
 async fn each_side_reads_the_others_implementation() {
 	for (name, carried) in VERSIONS {
-		let version: Version = name.parse().unwrap();
-		let (seen_by_server, seen_by_client) = exchange(version, Some("app/1 moq-net-rs/9"), Some("relay/2")).await;
+		let (seen_by_server, seen_by_client) = exchange(name, Some("app/1 moq-net-rs/9"), Some("relay/2")).await;
 		match carried {
 			true => {
 				assert_eq!(seen_by_server.as_deref(), Some("app/1 moq-net-rs/9"), "{name}");
@@ -55,9 +59,8 @@ async fn each_side_reads_the_others_implementation() {
 /// Unconfigured, each side names this crate; configured empty, it advertises nothing.
 #[kio::test]
 async fn the_default_names_the_crate_and_empty_omits_it() {
-	for name in ["moq-lite-07", "moq-transport-22", "moq-transport-23"] {
-		let version: Version = name.parse().unwrap();
-		let (seen_by_server, seen_by_client) = exchange(version, None, Some("")).await;
+	for name in ["moq-lite-07", kixel_net::ALPN, "moq-transport-22", "moq-transport-23"] {
+		let (seen_by_server, seen_by_client) = exchange(name, None, Some("")).await;
 		assert_eq!(seen_by_server.as_deref(), Some(moq_net::IMPLEMENTATION), "{name}");
 		assert_eq!(seen_by_client, None, "{name}");
 	}
@@ -76,6 +79,19 @@ async fn an_oversized_implementation_fails_the_dial() {
 		.connect(support::harness::now(), client)
 		.await;
 	assert!(matches!(dial, Err(moq_net::Error::Encode(_))), "{:?}", dial.err());
+}
+
+/// One a link's SETUP has no room for fails the link instead of going unsaid.
+#[test]
+fn an_oversized_implementation_starts_no_link() {
+	use kixel_net::link;
+	let start = |len: usize| {
+		let moq = moq_net::link::Service::new().with_implementation("x".repeat(len));
+		let (client, _server) = support::mock::create_mock_session_pair(Default::default());
+		link::connect(client, moq.config().unwrap(), moq_net::clock::Instant::ZERO).map(drop)
+	};
+	assert!(start(1024).is_ok());
+	assert!(matches!(start(1025), Err(link::Error::Invalid(_))));
 }
 
 /// A session that ends before the peer's SETUP resolves `None`, even while the caller still

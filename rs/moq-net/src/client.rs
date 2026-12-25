@@ -220,7 +220,7 @@ impl Client {
 	}
 
 	/// The Implementation our SETUP carries, or `None` to omit it.
-	fn implementation(&self) -> Option<String> {
+	pub(crate) fn implementation(&self) -> Option<String> {
 		setup::implementation(self.implementation.as_deref().unwrap_or(crate::IMPLEMENTATION))
 	}
 

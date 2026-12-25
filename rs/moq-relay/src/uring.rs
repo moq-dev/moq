@@ -765,7 +765,7 @@ async fn accept(
 			.context("kixel handshake failed")?;
 		return Ok(Accepted::Link(Linking {
 			connected,
-			request,
+			request: Box::new(request),
 			deadline,
 			window: serve.window,
 			terms: None,
@@ -1026,7 +1026,8 @@ type Local = moq_uring::transport::Local<moq_uring::quic::web::Session>;
 /// A link on an io_uring worker whose client awaits the relay's reply.
 struct Linking {
 	connected: Connected,
-	request: kixel_net::link::Request<Local>,
+	/// Boxed for size: it holds what the link's streams said so far.
+	request: Box<kixel_net::link::Request<Local>>,
 	/// When the whole accept must be over.
 	deadline: Option<moq_net::clock::Instant>,
 	/// The receive window to open where the limits name none.

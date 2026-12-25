@@ -131,6 +131,12 @@ impl Service {
 		self
 	}
 
+	/// As [`Client::with_implementation`], in at most 1,024 bytes.
+	pub fn with_implementation(mut self, implementation: impl Into<String>) -> Self {
+		self.client = self.client.with_implementation(implementation);
+		self
+	}
+
 	/// The most the origin handles let the peer do. Never grant it more over the link: it
 	/// would be told of broadcasts it cannot reach.
 	pub fn grant(&self) -> Grant {
@@ -145,8 +151,8 @@ impl Service {
 	/// How to run the link: carrying MoQ alone, forwarding as the origin's node where it
 	/// forwards, ranked as its [priority](origin::Producer::with_priority), within the
 	/// [limits](Self::with_limits) set here, and [granting](Self::grant) the peer all the origin
-	/// handles let it do. One [from](Self::from) a [`Client`] costs what that says, and presents
-	/// its token.
+	/// handles let it do. It names this end's [implementation](Self::with_implementation). One
+	/// [from](Self::from) a [`Client`] costs what that says, and presents its token.
 	///
 	/// Narrow the grant to what the peer's credential earns, or clear it to decide later.
 	pub fn config(&self) -> Result<link::Config, Error> {
@@ -192,6 +198,7 @@ impl Service {
 			.with_grant(self.grant())
 			.with_limits(limits)
 			.with_service(link::Service::Moq, attach);
+		config.implementation = self.client.implementation();
 		config.node = forwards.then(|| reader.node());
 		config.priority = subscribe.map_or(0, |origin| origin.priority().value());
 		if let Some(cost) = self.client.cost() {
