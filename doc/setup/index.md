@@ -53,7 +53,7 @@ there is public and discoverable, so pick a unique name and don't publish
 private media.
 
 ```bash
-# Publish a file, then open https://moq.dev/watch?name=<your-name>
+# Publish a file, then open https://moq.watch/anon/<your-name>.hang
 ffmpeg -re -i video.mp4 -c copy -f mpegts - | \
     moq --connect https://cdn.moq.dev/anon --broadcast <your-name>.hang import ts
 ```
