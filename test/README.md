@@ -124,7 +124,7 @@ ports still released: what is kept is evidence, not a live session. Remove it
 with the `rm -rf` the run prints; nothing expires it for you.
 
 In CI the harness writes under `HARNESS_RUNS`, and `interop.yml`
-uploads that directory as a short-lived artifact when the job fails.
+uploads that directory as a short-lived artifact when a job fails.
 
 `HARNESS_RESULTS` names a JSON Lines file a harness appends one record per case to,
 through `harness_result`; `interop.yml` builds its report from it. See

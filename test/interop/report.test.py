@@ -16,7 +16,7 @@ report = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(report)
 NOW = datetime(2026, 10, 20, 8, tzinfo=timezone.utc)
 LINKS = report.Links(
-    "https://example.test/run", "https://example.test/artifact", "https://example.test/commit/0123456789abcdef"
+    "https://example.test/run", ["https://example.test/artifact"], "https://example.test/commit/0123456789abcdef"
 )
 
 
@@ -62,7 +62,7 @@ class ReportTest(unittest.TestCase):
             "seconds=3",
             f"log={self.run}/rust-rust.log",
         )
-        records = report.load(self.results)
+        records = report.load(self.results, "https://example.test/artifact")
         self.assertEqual([(r["subscriber"], r["outcome"]) for r in records], [("rust", "pass"), ("go", "not run")])
         self.assertEqual(records[0]["log"], "interop-abcd/rust-rust.log")
         self.assertEqual(records[0]["seconds"], 3)
@@ -164,8 +164,10 @@ class ReportTest(unittest.TestCase):
             [
                 "python3",
                 str(HERE / "report.py"),
-                str(self.results),
                 str(out),
+                "--results",
+                str(self.results),
+                "",
                 "--steps",
                 '{"Interop": "success"}',
                 "--run-url",
@@ -175,6 +177,39 @@ class ReportTest(unittest.TestCase):
         )
         self.assertIn("<td>CLI FETCH</td>", (out / "index.html").read_text())
         self.assertEqual((out / "results.jsonl").read_text(), self.results.read_text())
+
+    def cli(self, *args):
+        out = self.root / "site"
+        subprocess.run(["python3", str(HERE / "report.py"), str(out), *args], check=True)
+        return (out / "index.html").read_text(), (out / "results.jsonl").read_text()
+
+    def test_one_page_covers_several_jobs(self):
+        """Each job's red cells link its own logs, and a job that lost its records stays red."""
+        self.record("fail", "suite=interop", "case=relay close", "publisher=rust")
+        interop, self.results = self.results, self.root / "runs" / "wire-compat.jsonl"
+        self.record("fail", "suite=wire-compat", "case=token", "publisher=current")
+        jobs = '{"Interop job": "%s", "Released wire compatibility": "%s"}'
+        both = ("--results", str(interop), "https://a.test/1", "--results", str(self.results), "https://a.test/2")
+        page, records = self.cli(
+            *both, "--steps", '{"Harness regressions": "success"}', "--steps", jobs % ("failure", "failure")
+        )
+        for artifact, suite in (("1", "interop"), ("2", "wire-compat")):
+            section = page.split(f"</span> {suite}</h2>")[1].split("</section>")[0]
+            self.assertIn(f'<a class="logs" href="https://a.test/{artifact}">logs</a>', section)
+            self.assertIn(f'<a href="https://a.test/{artifact}">failure logs</a>', page)
+        self.assertIn('<tr><td>Harness regressions</td><td class="pass">pass</td></tr>', page)
+        self.assertIn('<tr><td>Released wire compatibility</td><td class="fail">fail</td></tr>', page)
+        self.assertEqual(records, interop.read_text() + self.results.read_text())
+
+        interop.unlink()
+        self.results.unlink()
+        self.record("pass", "suite=wire-compat", "case=token", "publisher=current")
+        # A runner that died published no steps and no records: only the job's result shows it.
+        page, _ = self.cli(*both, "--steps", "", "--steps", jobs % ("failure", "success"))
+        self.assertIn('<span class="badge fail">fail</span> MoQ interop', page)
+        page, _ = self.cli(*both, "--steps", '{"Portrait transcode": ""}', "--steps", jobs % ("success", "success"))
+        self.assertIn('<td class="not-run">not run</td>', page)
+        self.assertIn('<span class="badge fail">fail</span> MoQ interop', page)
 
 
 if __name__ == "__main__":

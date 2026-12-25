@@ -88,7 +88,7 @@ interop *args:
 
 # Render interop case records as a static HTML report.
 [positional-arguments]
-interop-report results out *args:
+interop-report out *args:
     python3 interop/report.py "$@"
 
 # Nightly main vs newest installable registry releases: tokens, moq-lite session
@@ -97,6 +97,10 @@ interop-report results out *args:
 [positional-arguments]
 wire-compat *args:
     ./interop/compat.sh "$@"
+
+# Build this checkout's wire-compat binaries into DIR, for WIRE_COMPAT_BIN.
+wire-compat-build dir:
+    ./interop/compat/build.sh {{ quote(dir) }}
 
 # Pinned Moxygen sections 1-7, subgroup zero, through one relay under the conformance profile.
 [positional-arguments]

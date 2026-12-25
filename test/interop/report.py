@@ -1,12 +1,14 @@
 """Render the Interop workflow's results as one static HTML page.
 
-    report.py RESULTS OUT [--steps JSON] [--run-url URL] [--artifact-url URL] [--commit-url URL]
+    report.py OUT --results PATH ARTIFACT_URL [--steps JSON] [--run-url URL] [--commit-url URL]
 
-RESULTS is the JSON Lines file the harnesses append to through `harness_result`
-(test/lib/harness.sh), one record per case. A later record for the same case replaces an
+PATH is the JSON Lines file one job's harnesses append to through `harness_result`
+(test/lib/harness.sh), one record per case, and ARTIFACT_URL its failure artifact, or empty.
+Repeat --results to cover several jobs. A later record for the same case replaces an
 earlier one, so a case still `not run` at the end is one its harness planned and never
-reached. STEPS is the workflow's suite inventory, a JSON object mapping each step's name to
-its outcome, so a suite that never started, or failed outside any case, shows too.
+reached. STEPS is the workflow's suite inventory, a JSON object mapping each step's or job's
+name to its outcome, so a suite that never started, or failed outside any case, shows too.
+Repeat --steps to join several.
 
 OUT receives index.html and a copy of the records as results.jsonl.
 """
@@ -14,19 +16,20 @@ OUT receives index.html and a copy of the records as results.jsonl.
 import argparse
 import html
 import json
-import shutil
 from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 
 FIELDS = ("suite", "case", "publisher", "subscriber", "transport", "version", "outcome", "seconds", "detail", "log")
 OUTCOMES = ("pass", "fail", "skip", "not run")
-# GitHub's step outcomes, as the page names them.
-STEP_OUTCOMES = {"success": "pass", "failure": "fail", "cancelled": "fail", "skipped": "skip"}
+# GitHub's step outcomes and job results, as the page names them. A step its job never reached
+# has an empty outcome.
+STEP_OUTCOMES = {"": "not run", "success": "pass", "failure": "fail", "cancelled": "fail", "skipped": "skip"}
 
 
-def load(path):
-    """The final record for each case, in the order the cases were first recorded."""
+def load(path, artifact=""):
+    """The final record for each case, in the order the cases were first recorded, with the
+    failure artifact holding its log."""
     cases = OrderedDict()
     text = path.read_text() if path.exists() else ""
     for number, line in enumerate(text.splitlines(), 1):
@@ -43,7 +46,7 @@ def load(path):
         if not record["suite"] or not record["case"]:
             raise ValueError(f"{path}:{number}: suite and case are required")
         key = tuple(record[field] for field in ("suite", "case", "publisher", "subscriber", "transport", "version"))
-        cases[key] = record
+        cases[key] = record | {"artifact": artifact}
     return list(cases.values())
 
 
@@ -85,8 +88,8 @@ def cell(record, links):
     if outcome in ("fail", "not run"):
         if links.run:
             text = f'<a href="{html.escape(links.run)}">{text}</a>'
-        if links.artifact:
-            text += f' <a class="logs" href="{html.escape(links.artifact)}">logs</a>'
+        if record["artifact"]:
+            text += f' <a class="logs" href="{html.escape(record["artifact"])}">logs</a>'
     title = f' title="{html.escape(tip)}"' if tip else ""
     return f'<td class="{outcome.replace(" ", "-")}"{title}>{text}</td>'
 
@@ -151,8 +154,8 @@ def suite(name, records, links):
 
 
 class Links:
-    def __init__(self, run="", artifact="", commit=""):
-        self.run, self.artifact, self.commit = run, artifact, commit
+    def __init__(self, run="", artifacts=(), commit=""):
+        self.run, self.artifacts, self.commit = run, artifacts, commit
 
 
 def render(records, suites, links, now):
@@ -164,15 +167,14 @@ def render(records, suites, links, now):
         )
     if links.run:
         meta.append(f'<a href="{html.escape(links.run)}">workflow run</a>')
-    if links.artifact:
-        meta.append(f'<a href="{html.escape(links.artifact)}">failure logs</a>')
+    meta.extend(f'<a href="{html.escape(artifact)}">failure logs</a>' for artifact in links.artifacts)
     body = [
         f'<h1><span class="badge {verdict}">{verdict}</span> MoQ interop</h1>',
         f'<p class="meta">{" · ".join(meta)}</p>',
     ]
     if suites:
         rows = "".join(
-            f'<tr><td>{html.escape(name)}</td><td class="{outcome}">{outcome}</td></tr>'
+            f'<tr><td>{html.escape(name)}</td><td class="{outcome.replace(" ", "-")}">{outcome}</td></tr>'
             for name, outcome in suites.items()
         )
         body.append(
@@ -219,20 +221,19 @@ td.none { background: repeating-linear-gradient(45deg, transparent 0 4px, var(--
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("results", type=Path)
     parser.add_argument("out", type=Path)
-    parser.add_argument("--steps", default="")
+    parser.add_argument("--results", nargs=2, action="append", required=True, metavar=("PATH", "ARTIFACT_URL"))
+    parser.add_argument("--steps", action="append", default=[])
     parser.add_argument("--run-url", default="")
-    parser.add_argument("--artifact-url", default="")
     parser.add_argument("--commit-url", default="")
     args = parser.parse_args()
-    records = load(args.results)
-    suites = steps(args.steps)
-    links = Links(args.run_url, args.artifact_url, args.commit_url)
+    results = [(Path(path), artifact) for path, artifact in args.results]
+    records = [record for path, artifact in results for record in load(path, artifact)]
+    suites = OrderedDict(item for text in args.steps for item in steps(text).items())
+    links = Links(args.run_url, [artifact for _, artifact in results if artifact], args.commit_url)
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "index.html").write_text(render(records, suites, links, datetime.now(timezone.utc)))
-    if args.results.exists():
-        shutil.copyfile(args.results, args.out / "results.jsonl")
+    (args.out / "results.jsonl").write_text("".join(path.read_text() for path, _ in results if path.exists()))
 
 
 if __name__ == "__main__":

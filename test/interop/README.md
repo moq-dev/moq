@@ -366,7 +366,9 @@ resolver and removed-version regressions run through `just test harness`.
 The run records exact releases, npm's resolved lockfile, both CLI help outputs,
 and each matrix cell in the harness artifacts. It uses checksummed GitHub
 binaries when available on Linux x86\_64, with an exact-version `cargo install`
-fallback. Run inside `nix develop` with GitHub CLI registry access.
+fallback. Run inside `nix develop`. `WIRE_COMPAT_BIN` names a directory that
+`just test wire-compat-build DIR` filled with this checkout's binaries, to skip
+building them.
 
 Four sources sign JWTs: current and published Rust CLI, and current and
 published `@moq/auth`. Both Rust CLIs and both JavaScript packages verify every
@@ -684,10 +686,14 @@ clients/
 `.github/workflows/interop.yml` runs the full matrix nightly (and on demand), then
 again with `--versions ietf`. A red cell means a real interop break in the current tree.
 
+The released wire compatibility check installs packages no lock file pins, so it has its
+own job, with a read-only token and no shared build cache. It runs only on `main`, on the
+binaries the matrix job built, or builds them itself when that job uploaded none.
+
 The scheduled run on `main` publishes its report to <https://git.moq.dev/interop/>;
 every other run keeps it as the `interop-report` artifact. The report is a pass/fail
 table of publisher by subscriber for each suite, case, transport, and version, plus each
-workflow step's outcome. A red cell links to its run and to the failure artifact, and
+workflow step's outcome, from both jobs. A red cell links to its run and its job's failure artifact, and
 its tooltip names the log inside that artifact.
 
 The report reads records, never logs. With `HARNESS_RESULTS` set, `interop.sh` and
@@ -700,7 +706,7 @@ its own; a pinned pass, the drop lanes, and wire-compat record their version. `r
 
 ```bash
 HARNESS_RESULTS=/tmp/results.jsonl just test interop
-just test interop-report /tmp/results.jsonl /tmp/interop-report
+just test interop-report /tmp/interop-report --results /tmp/results.jsonl ""
 ```
 
 ## Subscription termination

@@ -32,5 +32,4 @@ Public API: none. Wire: none.
 ## Related
 
 - [Verify the first public-async runs of the moved x86 Linux CI jobs](/quest/0.22.0/ci-public-async-runners.md) - routes `ts.yml` onto `public-async`
-- [Isolate wire-compat in its own Interop job](/quest/0.22.0/ci-isolate-wire-compat.md) - also edits `interop.yml`
 - [Nightly batches scoped to what changed](/quest/0.24/nightly-batch.md) - updated cadence for Smoke, Interop, and TS

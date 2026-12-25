@@ -24,10 +24,6 @@ permissions:
 jobs:
   interop:
     name: Interop
-    # Hosted: the wire-compat step builds crates and npm packages that no lock file
-    # pins, which must not reach the caches the self-hosted runners share with the
-    # merge queue. The rest can move once that step has its own job
-    # (https://github.com/moq-dev/moq/issues/13594).
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -37,7 +33,26 @@ jobs:
     # A full run takes 40 to 60 minutes, so 60 cancelled a run that never hung.
     timeout-minutes: 90
     outputs:
-      report: ${{ steps.report.outcome }}
+      failure-artifact: ${{ steps.failure-artifact.outputs.artifact-url }}
+      # The report's suite inventory and its prerequisites, in run order, named as the
+      # steps below.
+      steps: >-
+        {
+        "Rust cache": "${{ steps.rust-cache.outcome }}",
+        "Playwright Chromium": "${{ steps.setup.outcome }}",
+        "JavaScript peers": "${{ steps.js-peers.outcome }}",
+        "Stream credit in browsers": "${{ steps.stream-credit.outcome }}",
+        "Harness regressions": "${{ steps.harness.outcome }}",
+        "Subscription termination interop": "${{ steps.bare-fin.outcome }}",
+        "Interop (full matrix)": "${{ steps.interop.outcome }}",
+        "Interop (moq-transport)": "${{ steps.interop-ietf.outcome }}",
+        "Portrait transcode": "${{ steps.portrait.outcome }}",
+        "Broadcast transcode": "${{ steps.transcode.outcome }}",
+        "CEA-608 captions": "${{ steps.cc608.outcome }}",
+        "Interop negative control": "${{ steps.negative.outcome }}",
+        "Media output and lifecycle": "${{ steps.media.outcome }}",
+        "Media track identity changes": "${{ steps.media-rename.outcome }}"
+        }
 
     steps:
       - name: Checkout
@@ -62,6 +77,23 @@ jobs:
         id: setup
         run: nix develop --command just js install frozen
         shell: bash -leo pipefail {0}
+
+      # For the wire-compat job, which has no build cache. Before the suites, so none of
+      # them can fail or hang first; they build these crates too.
+      - name: Build wire-compat binaries
+        id: wire-compat-build
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && github.ref == 'refs/heads/main' }}
+        run: nix develop --command just test wire-compat-build "$RUNNER_TEMP/wire-compat-bin"
+        shell: bash -leo pipefail {0}
+
+      - name: Upload wire-compat binaries
+        if: ${{ !cancelled() && steps.wire-compat-build.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: wire-compat-binaries
+          path: ${{ runner.temp }}/wire-compat-bin
+          retention-days: 1
+          if-no-files-found: error
 
       # Each suite reports independently after setup, while a failed step still fails the job.
       - name: JavaScript peers
@@ -117,19 +149,6 @@ jobs:
         run: nix develop --command just test interop --all --versions ietf
         shell: bash -leo pipefail {0}
         env:
-          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-          HARNESS_RESULTS: ${{ runner.temp }}/moq-test-runs/results.jsonl
-
-      # Registry installs and the release matrix run on main (nightly or on demand):
-      # the last chance to catch a break against the published versions before it
-      # ships.
-      - name: Released wire compatibility
-        id: wire-compat
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' && github.ref == 'refs/heads/main' }}
-        run: nix develop --command just test wire-compat
-        shell: bash -leo pipefail {0}
-        env:
-          GH_TOKEN: ${{ github.token }}
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
           HARNESS_RESULTS: ${{ runner.temp }}/moq-test-runs/results.jsonl
 
@@ -206,41 +225,127 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-      # The report: a pass/fail table per suite from the case records, plus every step's
-      # outcome, so a suite that never started or failed outside a case still shows. Every
-      # run keeps it as an artifact; only the scheduled run on main publishes it below.
-      - name: Build report
-        id: report
+      # A job that recorded nothing still has its steps and result in the report.
+      - name: Upload results
         if: ${{ !cancelled() }}
-        run: nix develop --command just test interop-report "$RUNNER_TEMP/moq-test-runs/results.jsonl" "$RUNNER_TEMP/interop-report" --steps "$STEPS" --run-url "$RUN_URL" --artifact-url "$ARTIFACT_URL" --commit-url "$COMMIT_URL"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: interop-results
+          path: ${{ runner.temp }}/moq-test-runs/results.jsonl
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # Compares this checkout with the published packages, on main (nightly or on demand):
+  # the last chance to catch a break against them before it ships. It installs npm
+  # packages and builds crates that no lock file pins, so it stays on a hosted runner,
+  # with a read-only token and no shared build cache.
+  wire-compat:
+    name: Released wire compatibility
+    needs: interop
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    # A safety net like the interop job's, with room to build the binaries uncached.
+    timeout-minutes: 90
+    outputs:
+      failure-artifact: ${{ steps.failure-artifact.outputs.artifact-url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/nix
+
+      # Without them (the build failed, or they expired before a rerun), the check builds
+      # its own.
+      - name: Download binaries
+        id: binaries
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: wire-compat-binaries
+          path: ${{ runner.temp }}/wire-compat-bin
+
+      # Artifacts drop the executable bit.
+      - name: Mark binaries executable
+        if: ${{ steps.binaries.outcome == 'success' }}
+        run: chmod +x "$RUNNER_TEMP"/wire-compat-bin/*
+
+      - name: Released wire compatibility
+        run: nix develop --command just test wire-compat
         shell: bash -leo pipefail {0}
         env:
+          WIRE_COMPAT_BIN: ${{ steps.binaries.outcome == 'success' && format('{0}/wire-compat-bin', runner.temp) || '' }}
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+          HARNESS_RESULTS: ${{ runner.temp }}/moq-test-runs/wire-compat.jsonl
+
+      - name: Upload failure artifacts
+        id: failure-artifact
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: wire-compat-failure
+          path: ${{ runner.temp }}/moq-test-runs
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Upload results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: wire-compat-results
+          path: ${{ runner.temp }}/moq-test-runs/wire-compat.jsonl
+          retention-days: 7
+          if-no-files-found: error
+
+  # A pass/fail table per suite from both jobs' case records, plus every step's outcome
+  # and each job's result, so a suite that never started, failed outside a case, or lost
+  # its records still shows. Every run keeps it as an artifact; only the scheduled run on
+  # main publishes it below.
+  report:
+    name: Build report
+    needs: [interop, wire-compat]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/just
+
+      # Merged, since a lone match (off main) gets no directory of its own; each job names
+      # its records differently.
+      - name: Download results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: "*-results"
+          merge-multiple: true
+          path: ${{ runner.temp }}/results
+
+      - name: Build report
+        run: >-
+          just test interop-report "$RUNNER_TEMP/interop-report"
+          --results "$RUNNER_TEMP/results/results.jsonl" "$INTEROP_ARTIFACT"
+          --results "$RUNNER_TEMP/results/wire-compat.jsonl" "$WIRE_COMPAT_ARTIFACT"
+          --steps "$STEPS" --steps "$JOBS" --run-url "$RUN_URL" --commit-url "$COMMIT_URL"
+        env:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
-          ARTIFACT_URL: ${{ steps.failure-artifact.outputs.artifact-url }}
           COMMIT_URL: ${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}
-          # The suite inventory and its prerequisites, in run order, named as the steps
-          # above. Checkout and Nix need no entry: without them this step cannot run.
-          STEPS: >-
+          INTEROP_ARTIFACT: ${{ needs.interop.outputs.failure-artifact }}
+          WIRE_COMPAT_ARTIFACT: ${{ needs.wire-compat.outputs.failure-artifact }}
+          STEPS: ${{ needs.interop.outputs.steps }}
+          JOBS: >-
             {
-            "Rust cache": "${{ steps.rust-cache.outcome }}",
-            "Playwright Chromium": "${{ steps.setup.outcome }}",
-            "JavaScript peers": "${{ steps.js-peers.outcome }}",
-            "Stream credit in browsers": "${{ steps.stream-credit.outcome }}",
-            "Harness regressions": "${{ steps.harness.outcome }}",
-            "Subscription termination interop": "${{ steps.bare-fin.outcome }}",
-            "Interop (full matrix)": "${{ steps.interop.outcome }}",
-            "Interop (moq-transport)": "${{ steps.interop-ietf.outcome }}",
-            "Released wire compatibility": "${{ steps.wire-compat.outcome }}",
-            "Portrait transcode": "${{ steps.portrait.outcome }}",
-            "Broadcast transcode": "${{ steps.transcode.outcome }}",
-            "CEA-608 captions": "${{ steps.cc608.outcome }}",
-            "Interop negative control": "${{ steps.negative.outcome }}",
-            "Media output and lifecycle": "${{ steps.media.outcome }}",
-            "Media track identity changes": "${{ steps.media-rename.outcome }}"
+            "Interop job": "${{ needs.interop.result }}",
+            "Released wire compatibility": "${{ needs.wire-compat.result }}"
             }
 
       - name: Upload report
-        if: ${{ !cancelled() && steps.report.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: interop-report
@@ -253,10 +358,10 @@ jobs:
   # benchmark-pages group.
   # `queue: max` keeps every waiting writer: the default queue holds one and cancels
   # the older, which would silently drop a night's report.
-  report:
+  publish:
     name: Publish report
-    needs: interop
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name == 'schedule' && needs.interop.outputs.report == 'success' }}
+    needs: report
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name == 'schedule' && needs.report.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     concurrency:
