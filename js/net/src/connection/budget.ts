@@ -45,6 +45,22 @@ export interface Reading {
 	egress?: Egressed;
 }
 
+/**
+ * Acknowledgements that all but stopped behind bytes the path dropped. A stream counts only the bytes
+ * before its first gap, so what the link carries meanwhile stays hidden, then shows all at once.
+ */
+type Stall = {
+	/** The last reading before it, and the rate the link was taking then. */
+	from: Reading & { egress: Egressed };
+	rate: number;
+	/** When `rate` is disproved, as everything owed at `from` would have been acknowledged at it. */
+	until: Instant;
+	/** The delivered total past which nothing sent during the stall is left to show. */
+	hidden: number;
+	/** When that total was reached, so readings since then measure the link again. */
+	passed?: Instant;
+};
+
 type Phase =
 	/** No queue has stood yet, so the estimate is the budget. */
 	| { kind: "following" }
@@ -77,6 +93,9 @@ export class Budget {
 	#owing?: Instant;
 	/** The candidates for the lowest round trip of the last {@link BASELINE}, rising from the front. */
 	#lowest: { at: Instant; rtt: Duration }[] = [];
+	/** The media rate the link took as of the last reading, where it showed. */
+	#taken?: number;
+	#stall?: Stall;
 
 	/** The bits per second to divide among the connection's senders after `reading`. */
 	next(reading: Reading): number {
@@ -143,6 +162,7 @@ export class Budget {
 		while (this.#recent.length > 1 && at.since(this.#recent[1].at).ge(window)) this.#recent.shift();
 		const first = this.#recent[0];
 		const span = at.since(first.at);
+		this.#track(reading, window);
 		if (base.isZero() || span.lt(window)) return { queue: Duration.ZERO, waiting: false, window };
 
 		let owed = Number.POSITIVE_INFINITY;
@@ -160,12 +180,54 @@ export class Budget {
 		let taken: number | undefined;
 		if (egress && first.egress && this.#owing && at.since(this.#owing).ge(span.add(base))) {
 			const delivered = ((egress.delivered - first.egress.delivered) * 8) / span.asSecs();
-			taken = Math.max(LEAST, Math.min(estimate, delivered));
+			taken = Math.max(LEAST, Math.min(estimate, this.#unhide(delivered, reading, window)));
 		}
+		this.#taken = taken;
 		// By Little's law, the time a byte takes to be acknowledged, whether it waits here, on the path, or to
 		// be sent again.
 		const owes = Number.isFinite(owed) ? Duration.secs((owed * 8) / (taken ?? Math.max(LEAST, estimate))) : trip;
 		const delay = owes.max(trip);
 		return { queue: delay.saturatingSub(base), taken, waiting: delay.saturatingSub(trip).gt(TARGET), window };
+	}
+
+	/** Note whether `reading`, already the last of the recent ones, starts, prolongs, or ends a {@link Stall}. */
+	#track({ at, rtt, egress }: Reading, window: Duration) {
+		const last = this.#recent.at(-2);
+		if (!egress || !last?.egress) {
+			this.#stall = undefined;
+			return;
+		}
+		const delivered = (egress.delivered - last.egress.delivered) * 8;
+		const hidden = egress.delivered + egress.outstanding;
+		if (last.egress.outstanding > 0 && egress.outstanding > 0 && delivered < LEAST * at.since(last.at).asSecs()) {
+			if (this.#stall) {
+				// Prolonged, but no later disproved, so a link that really slowed cannot hold its old rate for good.
+				this.#stall = { ...this.#stall, hidden, passed: undefined };
+			} else if (this.#taken !== undefined && this.#taken > LEAST) {
+				const rate = this.#taken;
+				const drained = Duration.secs((last.egress.outstanding * 8) / rate).add(last.rtt ?? Duration.ZERO);
+				const from = { ...last, egress: last.egress };
+				this.#stall = { from, rate, until: last.at.saturatingAdd(drained), hidden };
+			}
+		} else if (this.#stall && !this.#stall.passed && egress.delivered >= this.#stall.hidden) {
+			this.#stall = { ...this.#stall, passed: at };
+		} else if (this.#stall?.passed && at.since(this.#stall.passed).ge(window)) {
+			this.#stall = undefined;
+		}
+		// Not even a round trip was measured for a whole window, so the path is down rather than hiding bytes.
+		const dead = this.#recent.every(
+			(past) => past.egress?.delivered === egress.delivered && past.rtt?.eq(rtt ?? Duration.ZERO),
+		);
+		if (this.#stall && dead) this.#stall = { ...this.#stall, until: at };
+	}
+
+	/** The bits per second the link took, given that `delivered` were acknowledged over the last window. */
+	#unhide(delivered: number, { at, egress }: Reading, window: Duration): number {
+		if (!this.#stall || !egress) return delivered;
+		const { from, rate, until } = this.#stall;
+		// Counted from before the stall, what it hid and then showed is never more than the link carried.
+		const span = at.since(from.at);
+		const average = span.lt(window) ? 0 : ((egress.delivered - from.egress.delivered) * 8) / span.asSecs();
+		return until.since(at).isZero() ? Math.min(delivered, average) : Math.max(rate, average);
 	}
 }

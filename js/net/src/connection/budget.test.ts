@@ -71,34 +71,123 @@ test("a stall that delivers its backlog resumes at the rate it left at", () => {
 	expect(rate).toBeLessThan(600_000);
 });
 
-/** Drops a 2 Mbps uplink to 500 kbps: no acknowledgements for `stall` ticks, then the link's rate. */
-function dropped(stall: number, ticks: number): number[] {
-	const next = feed();
-	const estimate = 1_960_000;
-	let delivered = 0;
-	for (let i = 0; i < 10; i++) {
-		delivered += 25_000;
-		next({ estimate, rtt, egress: { delivered, outstanding: 20_000 } });
-	}
-	return Array.from({ length: ticks }, (_, i) => {
-		if (i >= stall) delivered += 6_250;
-		return next({ estimate, rtt, egress: { delivered, outstanding: 150_000 } });
-	});
-}
+/**
+ * Chromium's readings as `cellular-step` dropped its uplink from 2 Mbps to 500 kbps, from a second before:
+ * the milliseconds since the last one, the estimate in kbps, the round trip in milliseconds, the bytes
+ * acknowledged since the last one, and the bytes still owed.
+ */
+const DROP = [
+	[100, 2109, 84, 23356, 31673],
+	[102, 2109, 84, 23607, 29429],
+	[99, 2109, 101, 20942, 36072],
+	[100, 2109, 122, 24192, 40205],
+	[102, 2109, 127, 23348, 33639],
+	[101, 2110, 158, 24238, 47244],
+	[100, 2110, 152, 22848, 42798],
+	[100, 2110, 188, 20528, 42204],
+	[100, 2110, 182, 23588, 36633],
+	[101, 2109, 157, 24589, 25867],
+	[100, 2110, 148, 16415, 63323],
+	[101, 2110, 163, 7296, 62788],
+	[100, 2110, 212, 5885, 120050],
+	[102, 2110, 242, 4864, 126264],
+	[100, 2110, 283, 4864, 129241],
+	[101, 2110, 390, 5746, 128382],
+	[100, 2110, 472, 393, 86345],
+	[101, 2110, 494, 358, 90859],
+	[100, 2110, 506, 1219, 99269],
+	[101, 2110, 503, 463, 102736],
+	[100, 2110, 504, 219, 102921],
+	[103, 2110, 514, 115, 106838],
+	[101, 2110, 513, 1522, 105791],
+	[99, 2110, 519, 2436, 103727],
+	[100, 2110, 518, 301, 103918],
+	[102, 2110, 515, 490, 108891],
+	[98, 2110, 516, 303, 108987],
+	[100, 2110, 513, 195, 109188],
+	[100, 2110, 513, 2758, 106865],
+	[102, 2110, 487, 943, 106405],
+	[99, 2110, 491, 153, 106712],
+	[101, 1477, 433, 5025, 102092],
+	[100, 1477, 395, 7291, 95195],
+	[100, 1477, 366, 39338, 63718],
+	[105, 1477, 361, 21226, 49471],
+	[98, 1477, 343, 8506, 48732],
+	[100, 1477, 328, 4868, 50517],
+	[100, 1477, 313, 8280, 48596],
+	[100, 1477, 306, 2499, 42762],
+	[103, 1477, 300, 7203, 43343],
+	[107, 1477, 294, 6046, 44150],
+	[96, 1477, 288, 4861, 47688],
+	[105, 1477, 282, 7274, 43334],
+	[96, 1477, 280, 4843, 42185],
+	[100, 1477, 283, 4839, 40991],
+	[100, 1477, 285, 7280, 37147],
+	[102, 1477, 284, 6063, 33871],
+	[100, 1477, 280, 4842, 31964],
+	[100, 1477, 276, 7280, 27939],
+	[101, 1477, 275, 4836, 25772],
+	[100, 1477, 279, 4846, 24333],
+	[100, 1477, 283, 7275, 20426],
+	[100, 1477, 284, 4853, 18871],
+	[100, 1477, 286, 7273, 17818],
+	[101, 1477, 287, 4853, 15329],
+	[100, 1477, 287, 6745, 11384],
+	[100, 1477, 286, 4855, 10102],
+	[100, 1477, 244, 6529, 6119],
+	[101, 1477, 195, 4679, 5386],
+	[100, 1477, 147, 4111, 3382],
+	[100, 1477, 67, 4447, 6313],
+	[100, 1477, 79, 6313, 6498],
+	[100, 1477, 96, 4237, 7245],
+	[101, 1477, 113, 5709, 8337],
+	[100, 2110, 124, 5962, 6797],
+	[100, 2110, 137, 4783, 8078],
+];
 
-test("a cut made before the link's rate shows is raised to half of it while the queue still drains", () => {
-	// Nothing was delivered for a whole window, so the first cuts know no better than the floor.
-	const rates = dropped(8, 20);
-	expect(Math.min(...rates)).toBe(64_000);
-	// A window after deliveries resume, and through every later cut, half of 500 kbps.
-	for (const rate of rates.slice(13)) expect(rate).toBe(250_000);
-	// Rising as they show, not all at once.
-	expect(rates[10]).toBeGreaterThan(64_000);
-	expect(rates[10]).toBeLessThan(250_000);
+test("acknowledgements that stall behind a loss neither starve media nor overshoot once they burst", () => {
+	const budget = new Budget();
+	let [at, delivered] = [Instant.ZERO, 0];
+	const rates = DROP.map(([ms, kbps, trip, bytes, outstanding]) => {
+		at = at.saturatingAdd(Duration.millis(ms));
+		delivered += bytes;
+		return budget.next({
+			at,
+			estimate: kbps * 1000,
+			rtt: Duration.millis(trip),
+			egress: { delivered, outstanding },
+		});
+	});
+	// From the second cut, once the window holds nothing from before the drop, until the queue drained.
+	for (const rate of rates.slice(18, 59)) {
+		expect(rate).toBeGreaterThan(150_000);
+		expect(rate).toBeLessThan(300_000);
+	}
+	// Then it resumes under the link.
+	for (const rate of rates.slice(59)) expect(rate).toBeLessThan(500_000);
 });
 
-test("an uplink that drops without a stall never cuts media below half the link", () => {
-	for (const rate of dropped(0, 20)) expect(rate).toBeGreaterThanOrEqual(250_000);
+/** A 1 Mbps uplink that owes 100 KB when its acknowledgements slow to `bytes` a tick, over a round trip that moves or not. */
+function stalled(bytes: number, moving: boolean, ticks: number): number[] {
+	const next = feed();
+	let delivered = 0;
+	const send = (bytes: number, rtt: Duration) => {
+		delivered += bytes;
+		return next({ estimate: 1_200_000, rtt, egress: { delivered, outstanding: 100_000 } });
+	};
+	for (let i = 0; i < 12; i++) send(12_500, rtt);
+	return Array.from({ length: ticks }, (_, i) => send(bytes, rtt.add(Duration.millis(moving ? 300 + (i % 2) : 300))));
+}
+
+test("a dead path backs off to the least within two windows", () => {
+	expect(stalled(0, false, 16).at(-1)).toBe(64_000);
+});
+
+test("a stall holds the rate only as long as what was owed would have taken", () => {
+	const rates = stalled(100, true, 30);
+	// 100 KB takes 800 ms at 1 Mbps.
+	expect(rates[7]).toBeGreaterThan(400_000);
+	expect(rates.at(-1)).toBe(64_000);
 });
 
 test("a cut on the round trip alone is not raised to an estimate nobody measured", () => {
@@ -224,6 +313,10 @@ function simulate(props: {
 	ceiling?: number;
 	/** The seconds of media the bottleneck queues before it drops the rest. */
 	buffer?: number;
+	/** Count what arrives after a loss only once the loss is repaired, as a stream's acknowledged bytes do. */
+	ordered?: boolean;
+	/** The seconds the controller takes to notice that the link changed. */
+	lag?: number;
 }): Tick[] {
 	const STEP = 0.01;
 	const BASE = props.trip ?? 0.08;
@@ -235,6 +328,8 @@ function simulate(props: {
 	let waiting = 0;
 	let queued = 0;
 	let delivered = 0;
+	let lost = 0;
+	let hidden = 0;
 	let estimate = props.link(0);
 	let rate = estimate;
 	let limited = 0;
@@ -251,7 +346,14 @@ function simulate(props: {
 
 		const learned = through.length - TRIP;
 		if (learned >= 0) {
-			delivered += through[learned];
+			hidden += through[learned];
+			// The repair goes out ahead of anything new.
+			lost = Math.max(0, lost - through[learned]);
+			if (lost === 0 || !props.ordered) {
+				delivered += hidden;
+				hidden = 0;
+			}
+			lost += dropped[learned];
 			waiting += dropped[learned];
 		}
 		const flight = queued + sum(through.slice(-TRIP)) + sum(dropped.slice(-TRIP));
@@ -269,10 +371,10 @@ function simulate(props: {
 		limited = waiting > 0 ? limited + STEP : 0;
 		smoothed += (BASE + queued / link - smoothed) * 0.1;
 		// Only a sender held back by its window learns: at once when the link shrank, by doubling when it grew.
-		const known = props.link(secs) * props.bias;
+		const known = props.link(Math.max(0, secs - (props.lag ?? 0))) * props.bias;
 		if (limited > 0.3 || estimate > known) estimate = Math.min(known, estimate * (1 + STEP));
 		if (step % 10 !== 9) continue;
-		const outstanding = waiting + queued + sum(through.slice(-TRIP)) + sum(dropped.slice(-TRIP));
+		const outstanding = waiting + hidden + queued + sum(through.slice(-TRIP)) + sum(dropped.slice(-TRIP));
 		rate = props.raw
 			? estimate
 			: budget.next({
@@ -335,6 +437,22 @@ for (const [high, low] of [
 		expect(mean(ticks, 55, 70)).toBeGreaterThan(high * 0.75);
 	});
 }
+
+test("media keeps moving right after a drop that overflows a deep queue", () => {
+	const ticks = simulate({
+		link: (secs) => (secs >= 20 ? 500_000 : 2_000_000),
+		bias: 1,
+		secs: 30,
+		buffer: 0.5,
+		ordered: true,
+		lag: 1.5,
+	});
+	// Where the acknowledged bytes alone would leave it at the floor for two seconds.
+	const starved = ticks.filter(({ secs, budget }) => secs >= 20.5 && budget < 150_000);
+	expect(starved.length * 0.1).toBeLessThan(0.5);
+	// And the queue still drains.
+	expect(percentile(ticks, 27, 30, 0.95)).toBeLessThan(0.3);
+});
 
 for (const trip of [0.02, 0.3, 0.6]) {
 	test(`a ${trip * 1000} ms round trip is not a queue on a link with room to spare`, () => {
