@@ -601,13 +601,27 @@ impl MoqSide {
 	/// The cluster this process publishes and subscribes on, with the driver that
 	/// must run for as long as it serves. Built once; the origin is its origin, whose
 	/// Hop ID is random per run.
-	///
-	/// Its cache keeps what `stages` import for at least their `--max-age`: nobody downstream
-	/// holds media that no player asked for yet, so this process has the only copy.
 	pub fn cluster(
 		&self,
 		stages: &[Command],
 	) -> anyhow::Result<(moq_relay::cluster::Cluster, moq_relay::cluster::Driver)> {
+		self.cluster_with(Self::cache(stages))
+	}
+
+	/// [`Self::cluster`] over an explicit cache.
+	fn cluster_with(
+		&self,
+		cache: moq_relay::cache::Config,
+	) -> anyhow::Result<(moq_relay::cluster::Cluster, moq_relay::cluster::Driver)> {
+		moq_relay::cluster::Cluster::new(
+			moq_relay::cluster::Options::new(self.cluster.clone()).with_cache(cache.init()?),
+		)
+	}
+
+	/// The cache that keeps what `stages` import for at least their `--max-age`, memory
+	/// permitting: nobody downstream holds media that no player asked for yet, so this
+	/// process has the only copy.
+	fn cache(stages: &[Command]) -> moq_relay::cache::Config {
 		let max_age = stages.iter().filter_map(|stage| match stage {
 			Command::Import(import) => import.max_age.map(std::time::Duration::from),
 			_ => None,
@@ -617,9 +631,7 @@ impl MoqSide {
 			.max()
 			.filter(|max_age| *max_age > moq_net::cache::DEFAULT_EXPIRY)
 			.map(Into::into);
-		moq_relay::cluster::Cluster::new(
-			moq_relay::cluster::Options::new(self.cluster.clone()).with_cache(cache.init()?),
-		)
+		cache
 	}
 
 	/// Whether `--cluster-lan` asked this process to mesh over the LAN.

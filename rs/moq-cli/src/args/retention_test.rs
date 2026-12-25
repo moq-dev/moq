@@ -6,7 +6,10 @@ use std::time::Duration;
 async fn served(flags: &[&str], age: Duration) -> bool {
 	let args = ["moq", "--connect", "http://127.0.0.1:9/", "import"];
 	let invocation = Invocation::try_parse_from(args.iter().chain(flags).chain(&["ts"])).expect("parse");
-	let (cluster, driver) = invocation.moq.cluster(&invocation.stages).expect("cluster");
+	let mut cache = MoqSide::cache(&invocation.stages);
+	// A host short on memory evicts groups before they age out.
+	cache.headroom = Some(moq_relay::Size::NONE);
+	let (cluster, driver) = invocation.moq.cluster_with(cache).expect("cluster");
 	tokio::spawn(driver.run());
 
 	let route = cluster
