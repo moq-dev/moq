@@ -1385,16 +1385,24 @@ impl TrackState {
 			.min();
 	}
 
-	/// A cached local group protects the following run from idle expiry, up to the
-	/// track-wide history limit. A received copy can always ask upstream again.
+	/// A cached group protects the run above it from idle expiry, up to the track-wide history
+	/// limit, so two cached groups never lose what lies between them. A received copy keeps only
+	/// a skip, which no upstream takes back: forgotten between groups it still serves, each gap
+	/// would cost its readers a request. It can ask upstream again about any other verdict.
 	pub(super) fn pins_drops(&self, key: u64) -> bool {
-		!self.data.upstream.anchors.received()
-			&& self
-				.data
-				.drops
-				.cover(key)
-				.and_then(|run| run.start.checked_sub(1))
-				.is_some_and(|below| self.data.lookup.contains_key(&below))
+		self.pinnable(key)
+			.and_then(|run| run.start.checked_sub(1))
+			.is_some_and(|below| self.data.lookup.contains_key(&below))
+	}
+
+	/// The run holding `key` that a cached group directly below it keeps; see [`Self::pins_drops`].
+	fn pinnable(&self, key: u64) -> Option<ops::Range<u64>> {
+		match self.data.upstream.anchors.received() {
+			true => (self.data.drops.map.get_key_value(&key))
+				.filter(|(_, hole)| **hole == Hole::Skip)
+				.map(|(run, _)| run.clone()),
+			false => self.data.drops.cover(key),
+		}
 	}
 
 	/// Where the runs a reclaim may forget end: every run on a received copy, whose tail
@@ -3241,7 +3249,7 @@ impl TrackState {
 		}
 		// The run it kept above it may expire now.
 		if let Some(above) = key.checked_add(1)
-			&& let Some(run) = self.data.drops.cover(above).filter(|run| run.start == above)
+			&& let Some(run) = self.pinnable(above).filter(|run| run.start == above)
 		{
 			self.rearm_drops(run);
 		}

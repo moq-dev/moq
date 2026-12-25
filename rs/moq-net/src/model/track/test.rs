@@ -26588,6 +26588,57 @@ fn a_local_skip_between_held_groups_outlives_its_expiry() {
 	assert_eq!(read(), ["gap1000..1001", "gap3000..3001", "g4000"]);
 }
 
+/// A received copy keeps the skip above each group it caches, so a reader of cached groups asks
+/// its upstream for none of the gaps between them. The skip goes with the group below it, and a
+/// stale drop, which a wider reader may overturn, never stays.
+/// Mirrored in js/net/src/track.test.ts.
+#[test]
+#[cfg(feature = "async")]
+fn a_received_skip_between_held_groups_outlives_its_expiry() {
+	let expiry = Duration::from_secs(10);
+	let pool = cache::Pool::new(cache::Config::default().with_expiry(expiry));
+	let mut producer = track_producer_pooled("test", pool.clone());
+	producer.received();
+	producer.proven();
+	producer.start_resolved(0).unwrap();
+	let dynamic = producer.requests();
+	let waiter = kio::Waiter::noop();
+	let read = || {
+		let mut reader = producer.subscribe(patient().with_range(0..40)).ordered();
+		let keys: Vec<_> = std::iter::from_fn(|| match reader.next_item().now_or_never() {
+			Some(Ok(Some(Item::Group(group)))) => Some(group.start),
+			_ => None,
+		})
+		.collect();
+		assert!(dynamic.poll_requested_fill(&waiter).is_pending(), "nothing is asked");
+		keys
+	};
+	for key in [0, 10, 20, 30] {
+		write_group(&producer, key);
+		producer.skip_groups(key + 1..key + 10);
+	}
+	producer.give_up(40..41, Hole::stale(Duration::ZERO));
+	// Reading them again keeps the groups past their skips' expiry.
+	elapse(&producer, expiry * 6 / 10);
+	assert_eq!(read(), [0, 10, 20, 30]);
+	elapse(&producer, expiry * 7 / 10);
+	pool.sweep();
+	assert_eq!(read(), [0, 10, 20, 30]);
+	{
+		let state = producer.state.read();
+		assert!([5, 15, 25].into_iter().all(|key| state.skipped(key)));
+		assert!(!state.data.drops.map.contains_key(&40), "a stale drop expires");
+	}
+
+	// Nobody reads the groups any more, so their skips go with them.
+	elapse(&producer, expiry * 2);
+	pool.sweep();
+	pool.sweep();
+	let state = producer.state.read();
+	assert!(!state.data.lookup.contains_key(&0));
+	assert!([5, 15, 25].into_iter().all(|key| !state.skipped(key)));
+}
+
 /// A forgotten run reaching a local track's first arrival extends it down, so a group
 /// landing below it later opens no gap over the run for a reader to wait on.
 #[test]

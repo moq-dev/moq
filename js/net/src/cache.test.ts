@@ -949,16 +949,16 @@ test("a held failed fill answer stays readable", async () => {
 	reader.close();
 });
 
-// A received copy that reached its end through a skip stays ended once the pool forgets the skip,
+// A received copy that reached its end through a drop stays ended once the pool forgets the drop,
 // since the forgotten run stays accounted for. Mirrors Rust
 // `a_reached_end_outlives_its_expired_drops`.
-test("a reached end outlives its forgotten skip", async () => {
+test("a reached end outlives its forgotten drop", async () => {
 	await withClock(async (clock) => {
 		const pool = new cache.Pool({ expiry: Duration.millis(1_000) });
 		const producer = pooled(pool);
 		hooks.receiveTrack(producer);
 		hooks.createEmpty(producer, 0n).finish();
-		hooks.skipTrackGroups(producer, 1n, 3n);
+		hooks.dropTrackGroups(producer, 1n, 3n, { reason: "drop" });
 		hooks.endTrack(producer, { group: 3n, frame: 0 });
 		const done = (reader: ReturnType<TrackProducer["subscribe"]>) => {
 			for (let recv = hooks.tryRecvGroup(reader, false); ; recv = hooks.tryRecvGroup(reader, false)) {

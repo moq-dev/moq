@@ -2455,12 +2455,21 @@ export class Producer {
 		this.#forgot(forgotten);
 	}
 
-	// Cached local groups protect the next run from idle expiry, up to the
-	// track-wide limit. A received copy can always ask upstream again.
+	// Whether a cached group protects the run above it, which holds `key`, from idle expiry, up to
+	// the track-wide limit, so two cached groups never lose what lies between them. A received copy
+	// keeps only a skip, which no upstream takes back: forgotten between groups it still serves, each
+	// gap would cost its readers a request. It can ask upstream again about any other verdict.
+	// Mirrors the Rust `TrackState::pins_drops`.
 	#pinsDrops(key: bigint): boolean {
-		if (this.#wire) return false;
-		const run = this.#state.drops.keysAt(key);
+		const run = this.#pinnable(key);
 		return run !== undefined && run.start > 0n && this.#cached.has(run.start - 1n);
+	}
+
+	// The run holding `key` that a cached group directly below it keeps; see `#pinsDrops`.
+	#pinnable(key: bigint): Run | undefined {
+		if (!this.#wire) return this.#state.drops.keysAt(key);
+		const run = this.#state.drops.at(key);
+		return run?.reason === "skip" ? run : undefined;
 	}
 
 	// Account `forgotten`, runs a reclaim took out of the drop set, in the arrivals as an evicted
@@ -3986,7 +3995,7 @@ export class Producer {
 			const held = this.#keys[keyIndex(this.#keys, key) - 1];
 			if (below && (held === undefined || below.start > held)) this.#forgetDepartedAbove(key);
 			// The run it kept above it may expire now.
-			const above = this.#state.drops.keysAt(key + 1n);
+			const above = this.#pinnable(key + 1n);
 			if (above?.start === key + 1n) this.#rearmDrops(above.start, above.end);
 		}
 		this.#unbound(entry, evicted);

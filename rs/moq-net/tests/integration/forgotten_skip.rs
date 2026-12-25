@@ -24,6 +24,13 @@ const INTERVAL: u64 = 500;
 const FIRST: u64 = 10_000;
 const WIDE: u64 = 11_000;
 
+/// The most SUBSCRIBEs one recovery costs upstream: one per run of keys relay 0 lacks, which a
+/// lite-07 range names whole. It keeps every skip between the groups it caches, so those runs are
+/// the history below its lowest group, however long, and at most one more where idle expiry is
+/// partway. Each pool sweep dates the five groups since the last, and until the next one evicts
+/// them all, a write's four-group scan reaches only that batch's lowest or its highest.
+const RECOVERY: usize = 2;
+
 /// The type byte of a lite Subscribe Stream.
 const SUBSCRIBE: u8 = 2;
 
@@ -131,7 +138,11 @@ async fn read_back(groups: u64) -> usize {
 
 #[kio::test]
 async fn an_ordered_reader_passes_a_skip_its_relay_forgot() {
-	let short = read_back(16).await;
-	let long = read_back(40).await;
-	assert_eq!(long, short, "recovery is asked by the run, never by the gap");
+	for groups in [16, 40] {
+		let asked = read_back(groups).await;
+		assert!(
+			asked <= RECOVERY,
+			"{groups} groups: recovery is asked by the run, never by the gap, yet cost {asked} requests"
+		);
+	}
 }

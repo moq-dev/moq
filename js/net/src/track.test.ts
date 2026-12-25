@@ -8104,6 +8104,70 @@ test("a local skip between held groups outlives its expiry", async () => {
 	}
 });
 
+// A received copy keeps the skip above each group it caches, so a reader of cached groups asks its
+// upstream for none of the gaps between them. The skip goes with the group below it, and a stale
+// drop, which a wider reader may overturn, never stays. Mirrors the Rust
+// `a_received_skip_between_held_groups_outlives_its_expiry`.
+test("a received skip between held groups outlives its expiry", async () => {
+	const clock = manual();
+	const pool = new Pool({ expiry: Duration.millis(10_000) });
+	const unpooled = new TrackProducer("test", {});
+	hooks.poolTrack(unpooled, pool);
+	const producer = unpooled.accept({ maxAge: null });
+	hooks.receiveTrack(producer);
+	hooks.proveTrack(producer);
+	const requests = producer.requests();
+	const fills: FillGroups[] = [];
+	void (async () => {
+		for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) fills.push(fill);
+	})();
+	const read = async () => {
+		const reader = producer.subscribe({ ranges: [{ start: 0n, end: 39n }] }).ordered();
+		const keys: bigint[] = [];
+		for (let item = reader.tryNextItem(); item; item = reader.tryNextItem()) {
+			if (item.kind === "gap") continue;
+			keys.push(item.group.start);
+			hooks.refreshGroup(item.group);
+			item.group.close();
+		}
+		await clock.advance(Duration.ZERO);
+		reader.close();
+		return keys;
+	};
+	const held = [0n, 10n, 20n, 30n];
+	const probe = producer.subscribe();
+	const skipped = () => [5n, 15n, 25n].filter((key) => hooks.holeEnd(probe, key, false) !== undefined);
+	try {
+		for (const key of held) {
+			const group = hooks.createEmpty(producer, key);
+			group.writeFrame({ payload: new Uint8Array(1), timestamp: Timestamp.unscaled(key) });
+			group.finish();
+			hooks.skipTrackGroups(producer, key + 1n, key + 10n);
+		}
+		hooks.dropTrackGroups(producer, 40n, 41n, staleHole(0));
+		expect(await read()).toEqual(held);
+		// Reading them again keeps the groups past their skips' expiry.
+		await clock.advance(Duration.millis(6_000));
+		expect(await read()).toEqual(held);
+		await clock.advance(Duration.millis(7_000));
+		pool.sweep();
+		expect(await read()).toEqual(held);
+		expect(fills).toEqual([]);
+		expect(skipped()).toEqual([5n, 15n, 25n]);
+		expect(hooks.givenUp(probe, 40n).error).toBeUndefined();
+
+		// Nobody reads the groups any more, so their skips go with them.
+		await clock.advance(Duration.millis(20_000));
+		pool.sweep();
+		pool.sweep();
+		expect(skipped()).toEqual([]);
+	} finally {
+		probe.close();
+		requests.close();
+		producer.close();
+	}
+});
+
 // A bounded read owes the keys its local floor keeps out until a skip accounts for them. One its
 // track forgot once the pool's idle window passed is unknown again, so the read asks a fill for it
 // rather than wait for good, and ends on the upstream's answer. Mirrors the Rust
