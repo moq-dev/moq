@@ -579,7 +579,7 @@ impl<S: ObjectStore> Consumer<S> {
 			let (index, end) = (track.index.clone(), track.end);
 			for (_, live) in track.copies() {
 				// A feed nothing was found for stands where it paused.
-				live.resume();
+				live.settle();
 				if let Some(end) = end {
 					live.end(end, &mut index.lock().unwrap())?;
 				}

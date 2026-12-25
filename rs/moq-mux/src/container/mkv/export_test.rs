@@ -12,7 +12,10 @@ use hang::catalog::{AudioCodec, VideoCodec};
 use webm_iterable::WebmIterator;
 use webm_iterable::matroska_spec::{Master, MatroskaSpec, SimpleBlock};
 
-use crate::container::test_util::{IDR, Live, PPS, SPS, raw_frame, video_frame};
+use std::time::Duration;
+
+use super::Export;
+use crate::container::test_util::{IDR, LateVideo, Live, Moving, PPS, SPS, marked_frame, raw_frame, video_frame};
 
 /// A drift budget no test timeline comes close to, so the exporter reads every group.
 ///
@@ -2359,4 +2362,202 @@ async fn every_audio_block_is_a_seek_point() {
 		assert_eq!(audio, [true; 6], "{fragment:?}");
 		assert_eq!(video, [true, false, false, false, false, false], "{fragment:?}");
 	}
+}
+
+/// Every media frame in `out` so far, as whether it is video and its time in ms.
+fn media_times(out: &[u8]) -> Vec<(bool, u64)> {
+	let mut start = 0;
+	let mut times = Vec::new();
+	for tag in WebmIterator::new(&mut Cursor::new(out), &[]) {
+		match tag.unwrap() {
+			MatroskaSpec::Timestamp(at) => start = at,
+			MatroskaSpec::SimpleBlock(data) => {
+				let block = SimpleBlock::try_from(&data).unwrap();
+				let video = block.read_frame_data().unwrap()[0].data != LateVideo::AUDIO;
+				times.push((video, start.checked_add_signed(block.timestamp.into()).unwrap()));
+			}
+			_ => {}
+		}
+	}
+	times
+}
+
+/// How many media frames `out`, cut from the middle of an export, holds.
+fn media_count(out: &[u8]) -> usize {
+	out.windows(LateVideo::AUDIO.len())
+		.filter(|part| *part == LateVideo::AUDIO)
+		.count()
+}
+
+type Exporter = Export<crate::catalog::Consumer>;
+
+/// What `export` writes of a [`LateVideo`] while `steps` of its video groups are let through, one
+/// step a second.
+async fn late_video(export: &mut Exporter, late: &LateVideo, steps: &[usize]) -> Vec<Vec<(bool, u64)>> {
+	let mut out = drain_ready(export).await;
+	let mut seen = vec![media_times(&out)];
+	for step in steps {
+		late.link.admit(*step);
+		out.extend(drain_ready(export).await);
+		seen.push(media_times(&out));
+	}
+	seen
+}
+
+/// Everything `export` writes within a second.
+async fn drain_ready(export: &mut Exporter) -> Vec<u8> {
+	let mut out = Vec::new();
+	let end = kio::clock::now().saturating_add(Duration::from_secs(1));
+	while let Ok(next) = kio::clock::timeout(end.saturating_duration_since(kio::clock::now()), export.next()).await {
+		match next.unwrap() {
+			Some(chunk) => out.extend_from_slice(&chunk),
+			None => break,
+		}
+	}
+	out
+}
+
+fn from_start() -> crate::container::Delay {
+	crate::container::Delay::default().with_max(None)
+}
+
+/// An export from the start waits for video on its way instead of running its audio ahead, and
+/// writes every frame of both in decode order.
+#[tokio::test(start_paused = true)]
+async fn from_the_start_audio_waits_for_late_video() {
+	let mut late = LateVideo::new().await;
+	late.catalog.finish().unwrap();
+	let mut export = Export::new(late.source(), late.catalog_stream().await).with_delay(from_start());
+	let seen = late_video(&mut export, &late, &[5, 1, 100]).await;
+	assert_eq!(seen[0], [], "the video has yet to arrive");
+	for (step, groups) in [(1, 5), (2, 6)] {
+		let last = seen[step].last().unwrap().1;
+		assert!(last <= groups * 1000, "{groups} s of video arrived, not {last} ms");
+		assert!(
+			last >= groups * 1000 - 100,
+			"{groups} s of video arrived, only {last} ms went out"
+		);
+	}
+	let all = seen.last().unwrap();
+	assert!(all.is_sorted_by_key(|(_, at)| *at), "out of decode order: {all:?}");
+	let count = |video| all.iter().filter(|(kind, _)| *kind == video).count() as u64;
+	assert_eq!(count(true), LateVideo::SECONDS * LateVideo::RATE);
+	assert_eq!(count(false), LateVideo::SECONDS * LateVideo::AUDIO_RATE);
+	assert!(export.next().await.unwrap().is_none(), "the recording ended");
+}
+
+/// Joining live without a delay never waits for the other track.
+#[tokio::test(start_paused = true)]
+async fn a_zero_delay_waits_for_no_other_track() {
+	let late = LateVideo::new().await;
+	let delay = crate::container::Delay::default()
+		.with_min(Duration::ZERO)
+		.with_max(Duration::ZERO);
+	let mut export = Export::new(late.source(), late.catalog_stream().await).with_delay(delay);
+	let seen = late_video(&mut export, &late, &[]).await;
+	assert!(!seen[0].is_empty(), "the audio went out alone");
+}
+
+/// Video that never arrives holds the audio back only until the audio fills the buffer, which then
+/// goes out as more is read.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_track_holds_no_more_than_the_buffer() {
+	let late = LateVideo::new().await;
+	let budget = 16 * 1024;
+	let mut export = Export::new(late.source(), late.catalog_stream().await)
+		.with_delay(from_start())
+		.with_max_bytes(budget);
+	let seen = late_video(&mut export, &late, &[]).await;
+	let (written, held) = (seen[0].len(), export.buffered());
+	assert!(written > 0, "the audio went out");
+	assert!(held * LateVideo::AUDIO.len() < budget, "{held} frames held");
+	assert_eq!(
+		(written + held) as u64,
+		LateVideo::SECONDS * LateVideo::AUDIO_RATE,
+		"none dropped"
+	);
+	assert!(seen[0].is_sorted());
+}
+
+/// A rendition the catalog disables holds nothing back, though its media never arrived.
+#[tokio::test(start_paused = true)]
+async fn a_disabled_track_holds_nothing_back() {
+	let mut late = LateVideo::new().await;
+	let mut export = Export::new(late.source(), late.catalog_stream().await).with_delay(from_start());
+	assert_eq!(late_video(&mut export, &late, &[]).await[0], []);
+	for config in late.catalog.modify(None).unwrap().video.renditions.values_mut() {
+		config.enabled = false;
+	}
+	let audio = media_count(&drain_ready(&mut export).await);
+	assert_eq!(audio as u64, LateVideo::SECONDS * LateVideo::AUDIO_RATE);
+}
+
+/// Live video gone quiet at its live edge, with frames sent or none ever, holds nothing back, read
+/// in-process or across a session.
+#[tokio::test(start_paused = true)]
+async fn an_idle_live_track_holds_nothing_back() {
+	for (sent, linked) in [(0, false), (0, true), (45, false), (45, true)] {
+		let mut moving = Moving::new();
+		let mut audio = moving.add_audio();
+		for index in 0..sent {
+			moving.a.write(marked_frame(index, 0xb1)).unwrap();
+		}
+		let (_link, source) = match linked {
+			true => {
+				let (link, source) = moving.linked().await;
+				(Some(link), source)
+			}
+			false => (None, moving.source().await),
+		};
+		let catalog = source.catalog::<()>(crate::catalog::CatalogFormat::Hang).await.unwrap();
+		let mut export = Export::new(source, catalog).with_delay(from_start());
+		drain_ready(&mut export).await;
+		for index in 0..20 {
+			audio
+				.write(raw_frame(1_500_000 + index * 100_000, LateVideo::AUDIO, true))
+				.unwrap();
+			let chunk = kio::clock::timeout(Duration::from_millis(1), export.next()).await;
+			assert!(
+				chunk.is_ok(),
+				"audio frame {index} waited on video that sent {sent}, linked: {linked}"
+			);
+			kio::clock::sleep(Duration::from_millis(100)).await;
+		}
+	}
+}
+
+/// Audio waits for the B-frames of its time their decode clock holds, whether sent as they play or
+/// in bursts further apart than a clock may hold them.
+#[tokio::test(start_paused = true)]
+async fn from_the_start_live_audio_waits_for_held_video() {
+	for sent in [(0, 1), (1000, 1), (0, 20), (1000, 20)] {
+		let (mut moving, mut audio) = Moving::reordering();
+		let mut export = Export::new(moving.source().await, moving.catalog_stream().await).with_delay(from_start());
+		let next = async || export.next().await.unwrap().unwrap();
+		let out = moving.send_reordered(&mut audio, sent, next).await;
+		let times = media_times(&out);
+		assert_eq!(times.len(), 80, "{sent:?}");
+		// Each picture decodes no later than the audio sent with it.
+		let mut ahead = 0;
+		for (video, _) in &times {
+			ahead += if *video { 1 } else { -1 };
+			assert!(ahead >= 0, "{sent:?}, audio passed video: {times:?}");
+		}
+	}
+}
+
+/// Late video splits no clusters: audio never runs further ahead than a block can reach, so each
+/// cluster still opens on its video's keyframe.
+#[tokio::test(start_paused = true)]
+async fn late_video_keeps_a_cluster_per_group() {
+	let mut late = LateVideo::new().await;
+	late.catalog.finish().unwrap();
+	let mut export = Export::new(late.source(), late.catalog_stream().await).with_delay(from_start());
+	let mut out = drain_ready(&mut export).await;
+	for _ in 0..4 {
+		late.link.admit(10);
+		out.extend(drain_ready(&mut export).await);
+	}
+	let starts: Vec<u64> = clusters(&out).iter().map(|(start, _)| *start).collect();
+	assert_eq!(starts, (0..LateVideo::SECONDS).map(|at| at * 1000).collect::<Vec<_>>());
 }

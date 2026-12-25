@@ -1029,6 +1029,11 @@ impl Subscriber {
 		route.poll_largest(seen, bounds, waiter)
 	}
 
+	/// The serving route's answer to the subscription; see [`track::Subscriber::poll_answered`].
+	pub(in super::super) fn poll_answered(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Position>>> {
+		self.reader().poll_answered(waiter)
+	}
+
 	/// The first group the logical track's declared end excludes whole, reached or not.
 	pub(in super::super) fn final_key(&self) -> Option<u64> {
 		let mut reader = self.reader();

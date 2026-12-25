@@ -513,10 +513,16 @@ enum EdgeSource {
 	/// A lite-07 copy: a SUBSCRIBE_START says where the live feed is, or that it holds nothing
 	/// (`answered`), once the copy recorded what it said.
 	Answer { answered: bool },
-	/// A lite copy before lite-07, whose answers say nothing of the edge: its first live group
-	/// does. A group starting writes no track state, so the first to start on a feed writes
+	/// A lite copy before lite-07, whose answers say nothing of the edge, or an archive's whose
+	/// feed has yet to read its store: its first live group does. A group starting writes no track state, so the first to start on a feed writes
 	/// `shown` to wake the readers waiting on the edge.
 	FirstGroup { shown: bool },
+	/// An archive copy waits for its store refresh to establish the edge.
+	#[cfg_attr(
+		not(feature = "_archive"),
+		expect(dead_code, reason = "constructed by the optional archive feature")
+	)]
+	Archive { shown: bool },
 }
 
 /// How far a track got toward a live [`Producer`]; each step replaces the last.

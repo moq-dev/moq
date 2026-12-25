@@ -876,6 +876,7 @@ export namespace Track {
 	}
 	export type Order = "ascending" | "descending";
 	export class Ordered {
+		answered(): Promise<Track.Position | undefined>;
 		close(abort?: Error): void;
 		get closed(): GetPromise<Error | null>;
 		finished(): Promise<Track.Position>;
@@ -964,6 +965,7 @@ export namespace Track {
 		live: Track.Live;
 	};
 	export class Subscriber {
+		answered(): Promise<Track.Position | undefined>;
 		close(abort?: Error): void;
 		get closed(): GetPromise<Error | null>;
 		finished(): Promise<Track.Position>;

@@ -43,7 +43,7 @@ use crate::codec::video::Reorder;
 use crate::container::consumer::Event;
 use crate::container::declared::{DeclaredClock, Floor};
 use crate::container::decode::{Bound, DecodeClock, MAX_REORDER_SPAN, Settle};
-use crate::container::{ExportSource, Frame};
+use crate::container::{ExportSource, Frame, merge};
 use moq_net::stats::Bill;
 
 /// How far behind the source an [auto delay](Export::with_auto_delay) runs past what the catalog
@@ -233,6 +233,8 @@ struct FlvTrack {
 	restart: u64,
 	/// The latest arrival read, or when the clock's timer found its longest-held frame overdue.
 	latest: kio::clock::Instant,
+	/// How long the frames its clock holds keep back a merge.
+	grace: merge::Grace,
 	/// Last authored video DTS, in FLV milliseconds.
 	last_dts: Option<u32>,
 	/// The config record the last sequence-header tag announced.
@@ -340,6 +342,32 @@ impl FlvTrack {
 		}
 	}
 
+	/// Whether the track, with no frame queued, may still queue one a merge should wait for: its
+	/// source has media on the way, or its clock holds a frame. Once the [`merge::Grace`] ends, the
+	/// frames an inferred clock holds are queued instead, so the other tracks never pass them.
+	fn owes(
+		&mut self,
+		key: (u8, usize),
+		shift: u32,
+		jitter: &mut crate::jitter::Buffer<(u8, usize), Tag>,
+		waiter: &kio::Waiter,
+	) -> crate::Result<bool> {
+		match &mut self.read {
+			Read::Live => {}
+			Read::Finished { trial: Some(trial) } => return Ok(!trial.source.caught_up(waiter)),
+			Read::Finished { trial: None } | Read::Lost | Read::Omitted => return Ok(false),
+		}
+		if !self.source.caught_up(waiter) {
+			return Ok(true);
+		}
+		let held = (self.declared.as_ref().and_then(|clock| clock.front())).or(self.clock.front());
+		if held.is_some_and(|(arrival, ..)| self.grace.runs(arrival.read, waiter)) {
+			return Ok(true);
+		}
+		self.infer(key, shift, true, jitter)?;
+		Ok(false)
+	}
+
 	/// Nothing more is read under this track's own rendition: it ended or failed.
 	fn finished(&self) -> bool {
 		!matches!(self.read, Read::Live)
@@ -423,7 +451,8 @@ impl FlvTrack {
 
 	/// Queue each frame the inferred clock settles, every one when `flush`. A DTS before the tag
 	/// clock's zero is written on the first tick free there, but goes out when it decodes: judged by
-	/// its tag, every frame after the first there would be late.
+	/// its tag, every frame after the first there would be late. A merge drops nothing as late, so it
+	/// orders those by their tags too.
 	fn infer(
 		&mut self,
 		key: (u8, usize),
@@ -434,7 +463,12 @@ impl FlvTrack {
 		loop {
 			let settle = match flush {
 				true => Settle::All,
-				false => (self.clock).settle(self.bound, self.latest, jitter.delay(), crate::jitter::MAX_BYTES),
+				false => (self.clock).settle(
+					self.bound,
+					self.latest,
+					merge::patience(jitter),
+					crate::jitter::MAX_BYTES,
+				),
 			};
 			let Some(((mut arrival, record, bill), dts)) = self.clock.pop(self.bound, settle) else {
 				return Ok(());
@@ -445,7 +479,10 @@ impl FlvTrack {
 			let floor = self.last_dts.map_or(0, |last| i128::from(last) + 1);
 			let dts = dts.div_euclid(90) + i128::from(shift);
 			let timestamp = u32::try_from(dts.max(floor)).map_err(|_| Error::TimestampRange)?;
-			let decode = if dts < 0 { dts } else { i128::from(timestamp) };
+			let decode = match dts < 0 && !jitter.merges() {
+				true => dts,
+				false => i128::from(timestamp),
+			};
 			self.queue(key, (arrival, record, bill), timestamp, decode, shift, jitter)?;
 		}
 	}
@@ -563,11 +600,15 @@ impl<S: Stream> Export<S> {
 	/// minutes. [`Delay::max`](crate::container::Delay::max) is how far back each per-track source
 	/// starts, and how late its group may fall before it is skipped. Zero for both (the default) releases each frame as soon as it is
 	/// read and drops none as late, but a stalled group is still skipped once a newer one is ready.
+	///
+	/// With neither, as `Delay::default().with_max(None)`, the export starts at the oldest group
+	/// held, skips nothing for staleness, and writes the media as fast as it arrives, merging the
+	/// tracks by decode time: a frame waits while another track still has earlier media on its way,
+	/// unless its own track fills the buffer first.
 	/// Whatever the delay, video that may reorder waits until its decode order settles.
-	#[expect(deprecated, reason = "the release delay until `Delivery` replaces `Delay` in 0.23.0")]
 	pub fn with_delay(mut self, delay: crate::container::Delay) -> Self {
 		self.auto = false;
-		self.jitter = self.jitter.resized(delay.min.unwrap_or_default());
+		self.jitter = merge::buffer(&self.jitter, delay);
 		self.delay = crate::container::Delay::default().with_max(delay.max);
 		self
 	}
@@ -638,6 +679,7 @@ impl<S: Stream> Export<S> {
 			return Poll::Pending;
 		}
 
+		self.merge(waiter)?;
 		if let Poll::Ready(ready) = self.jitter.poll_next(waiter) {
 			let ready = ready?;
 			let (kind, index) = ready.track;
@@ -668,6 +710,26 @@ impl<S: Stream> Export<S> {
 		}
 
 		Poll::Pending
+	}
+
+	/// Hold a merge back while a track with nothing queued owes a frame, reading the others on.
+	fn merge(&mut self, waiter: &kio::Waiter) -> crate::Result<()> {
+		while self.jitter.merges() {
+			let mut owed = false;
+			for (kind, tracks) in [(0, &mut self.video), (1, &mut self.audio)] {
+				for (index, track) in tracks.iter_mut().enumerate() {
+					let key = (kind, index);
+					if !self.jitter.holds(&key) && !self.disabled.contains(&track.name) {
+						owed |= track.owes(key, self.shift, &mut self.jitter, waiter)?;
+					}
+				}
+			}
+			if !self.jitter.hold_merge(owed) || !owed {
+				break;
+			}
+			self.fill(waiter)?;
+		}
+		Ok(())
 	}
 
 	/// The end of the stream, or the failure of the first track that wrote nothing of what it read.
@@ -713,6 +775,12 @@ impl<S: Stream> Export<S> {
 	#[cfg(test)]
 	pub(super) fn with_replay(mut self) -> Self {
 		self.jitter = self.jitter.replay();
+		self
+	}
+
+	#[cfg(test)]
+	pub(super) fn with_max_bytes(mut self, bytes: usize) -> Self {
+		self.jitter = self.jitter.with_max_bytes(bytes);
 		self
 	}
 
@@ -891,7 +959,11 @@ impl<S: Stream> Export<S> {
 				}
 				// A silent source reads no later arrival to settle what its clock holds, so its timer does.
 				if silent {
-					while let Poll::Ready(now) = track.clock.poll_overdue(track.bound, self.jitter.delay(), waiter) {
+					while let Poll::Ready(now) =
+						track
+							.clock
+							.poll_overdue(track.bound, merge::patience(&self.jitter), waiter)
+					{
 						track.latest = track.latest.max(now);
 						track.infer((kind, index), self.shift, false, &mut self.jitter)?;
 					}
@@ -1205,6 +1277,7 @@ impl<S: Stream> Export<S> {
 				bound: Bound::Ticks { floor: 0, lookahead: 0 },
 				restart: 0,
 				latest: kio::clock::Instant::ZERO,
+				grace: Default::default(),
 				last_dts: None,
 				announced: None,
 				alongside: Default::default(),
@@ -1262,6 +1335,7 @@ impl<S: Stream> Export<S> {
 				bound: Bound::Ticks { floor: 0, lookahead: 0 },
 				restart: 0,
 				latest: kio::clock::Instant::ZERO,
+				grace: Default::default(),
 				last_dts: None,
 				announced: None,
 				alongside: Default::default(),

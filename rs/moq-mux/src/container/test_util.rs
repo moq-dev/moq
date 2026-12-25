@@ -208,6 +208,84 @@ impl Moving {
 		source.catalog::<()>(crate::catalog::CatalogFormat::Hang).await.unwrap()
 	}
 
+	/// `live` as a viewer reads it across a session, which the [`Link`] keeps up.
+	pub(crate) async fn linked(&self) -> (Link, crate::Source) {
+		for route in &self.routes {
+			route.announce().unwrap();
+		}
+		let viewer = origin();
+		let link = Link::new(&self.origin, &viewer).await;
+		(link, crate::source::resolved(&viewer, "live").await)
+	}
+
+	/// Add an AAC rendition `audio` to `live`.
+	pub(crate) fn add_audio(&mut self) -> crate::container::Producer<crate::catalog::hang::Wire> {
+		let mut config = AudioConfig::new(hang::catalog::AAC { profile: 2 }, 44100, 2);
+		config.description = Some(Bytes::from_static(&[0x12, 0x10]));
+		config.container = Container::Legacy;
+		let mut catalog = self.catalog.modify(None).unwrap();
+		catalog.audio.renditions.insert("audio".into(), config);
+		let info = hang::container::track_info(hang::catalog::PRIORITY.audio);
+		let track = self.routes[0].broadcast().create_track("audio", info).unwrap();
+		crate::container::Producer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Audio))
+	}
+
+	/// A broadcast with audio whose video reorders two pictures deep, as only its SPS says, so an
+	/// inferred clock holds each frame until later ones settle it.
+	pub(crate) fn reordering() -> (Self, crate::container::Producer<crate::catalog::hang::Wire>) {
+		use crate::codec::h264::fixtures::{PPS, SPS_IPB};
+		let mut moving = Self::new();
+		let audio = moving.add_audio();
+		let mut catalog = moving.catalog.modify(None).unwrap();
+		let video = catalog.video.renditions.get_mut(Self::RENDITION).unwrap();
+		let avcc = crate::codec::h264::build_avcc(&[Bytes::from_static(SPS_IPB)], &[Bytes::from_static(PPS)]);
+		video.description = Some(avcc.unwrap());
+		video.reorder = None;
+		drop(catalog);
+		(moving, audio)
+	}
+
+	/// Everything `next` reads while [`Self::reordering`] sends both tracks from `start` ms on, in
+	/// bursts of `burst` pictures: one keyframe, then ten pyramids of four, each written as it
+	/// decodes with the audio of that time.
+	pub(crate) async fn send_reordered(
+		&mut self,
+		audio: &mut crate::container::Producer<crate::catalog::hang::Wire>,
+		(start, burst): (u64, u64),
+		mut next: impl AsyncFnMut() -> Bytes,
+	) -> Vec<u8> {
+		const STEP: u64 = 40;
+		let mut out = Vec::new();
+		for index in 0..41u64 {
+			let presented = match index {
+				0 => 0,
+				_ => (index - 1) / 4 * 4 + [4, 2, 1, 3][(index - 1) as usize % 4],
+			};
+			let mut frame = marked_frame(index, 0xb1);
+			frame.keyframe = index == 0;
+			frame.timestamp = moq_net::Timestamp::from_millis(start + presented * STEP).unwrap();
+			self.a.write(frame).unwrap();
+			// The clock decodes each picture two before the one its slot presents.
+			if let Some(index) = index.checked_sub(2) {
+				let at = (start + index * STEP) * 1000;
+				audio.write(raw_frame(at, LateVideo::AUDIO, true)).unwrap();
+			}
+			if index % burst != 0 {
+				continue;
+			}
+			// A burst comes long after a clock may hold the frames of the last one.
+			let pause = match burst == 1 && index < 40 {
+				true => std::time::Duration::from_millis(STEP),
+				false => std::time::Duration::from_secs(5),
+			};
+			let until = kio::clock::now().saturating_add(pause);
+			while let Ok(chunk) = kio::clock::timeout_at(until, next()).await {
+				out.extend_from_slice(&chunk);
+			}
+		}
+		out
+	}
+
 	/// Point the rendition at `track` in `broadcast` (`live` when `None`), described by `sps`.
 	pub(crate) fn point(&mut self, track: &str, broadcast: Option<&str>, sps: &'static [u8]) {
 		let config = Self::config(track, broadcast, sps);
@@ -234,6 +312,94 @@ impl Moving {
 		config.track = Some(track.to_string());
 		config.broadcast = broadcast.map(|rel| moq_net::path::Relative::new(rel).unwrap());
 		config
+	}
+}
+
+type Media = crate::container::Finished<crate::catalog::hang::Wire>;
+
+/// Forty seconds of a broadcast, its audio here at once and its video held on its way: each comes
+/// over a link of its own, and the video's accepts groups only as [`Link::admit`] allows. A video
+/// group and an audio group open each second.
+pub(crate) struct LateVideo {
+	pub(crate) catalog: crate::catalog::Producer,
+	pub(crate) link: Link,
+	source: crate::Source,
+	/// What keeps both broadcasts served.
+	_held: (Link, [moq_net::origin::Route; 2], [Media; 2]),
+}
+
+impl LateVideo {
+	pub(crate) const SECONDS: u64 = 40;
+	/// The video frames of each second.
+	pub(crate) const RATE: u64 = 30;
+	/// The audio frames of each second, each carrying [`Self::AUDIO`].
+	pub(crate) const AUDIO_RATE: u64 = 10;
+	pub(crate) const AUDIO: &[u8] = b"audio";
+
+	pub(crate) async fn new() -> Self {
+		// The live path hands a recorder every group, however old.
+		let info = |priority| hang::container::track_info(priority).with_max_age(None);
+		let [live, other, viewer] = [origin(), origin(), origin()];
+		let routes = [
+			live.route("live", moq_net::origin::RouteOptions::hidden()).unwrap(),
+			other.route("other", moq_net::origin::RouteOptions::hidden()).unwrap(),
+		];
+		let mut catalog =
+			crate::catalog::Producer::new(&mut routes[0].broadcast().clone(), crate::catalog::Config::default())
+				.unwrap();
+		{
+			let mut audio = AudioConfig::new(hang::catalog::AAC { profile: 2 }, 44100, 2);
+			audio.description = Some(Bytes::from_static(&[0x12, 0x10]));
+			audio.container = Container::Legacy;
+			let mut catalog = catalog.modify(None).unwrap();
+			catalog.audio.renditions.insert("audio".to_string(), audio);
+			let video = Moving::config("video", Some("other"), SPS);
+			catalog.video.renditions.insert("video".to_string(), video);
+		}
+		let track = |route: &moq_net::origin::Route, name, priority, kind| {
+			let track = route.broadcast().create_track(name, info(priority)).unwrap();
+			crate::container::Producer::new(track, crate::catalog::hang::Wire::legacy(kind))
+		};
+		use crate::container::Kind;
+		let mut audio = track(&routes[0], "audio", hang::catalog::PRIORITY.audio, Kind::Audio);
+		let mut video = track(&routes[1], "video", hang::catalog::PRIORITY.video, Kind::Video);
+		for index in 0..Self::SECONDS * Self::RATE {
+			video.write(marked_frame(index, 0xb1)).unwrap();
+		}
+		for index in 0..Self::SECONDS * Self::AUDIO_RATE {
+			let frame = raw_frame(
+				index * 1_000_000 / Self::AUDIO_RATE,
+				Self::AUDIO,
+				index.is_multiple_of(Self::AUDIO_RATE),
+			);
+			audio.write(frame).unwrap();
+		}
+		let finished = [audio.finish().unwrap(), video.finish().unwrap()];
+		for route in &routes {
+			route.announce().unwrap();
+		}
+		let audio_link = Link::new(&live, &viewer).await;
+		// SETUP and the Announce Stream take the first two uni streams.
+		let link = Link::held(&other, &viewer, 2).await;
+		let source = crate::source::resolved(&viewer, "live").await;
+		Box::leak(Box::new([live, other, viewer]));
+		Self {
+			catalog,
+			link,
+			source,
+			_held: (audio_link, routes, finished),
+		}
+	}
+
+	pub(crate) fn source(&self) -> crate::Source {
+		self.source.clone()
+	}
+
+	pub(crate) async fn catalog_stream(&self) -> crate::catalog::Consumer {
+		self.source
+			.catalog::<()>(crate::catalog::CatalogFormat::Hang)
+			.await
+			.unwrap()
 	}
 }
 
@@ -572,6 +738,13 @@ impl Link {
 			_sessions: sessions,
 			gate,
 		}
+	}
+
+	/// Accept `streams` more uni streams, the held ones first.
+	pub(crate) fn admit(&self, streams: usize) {
+		let mut gate = self.gate.0.lock().unwrap();
+		gate.0 = gate.0.saturating_add(streams);
+		gate.1.wake();
 	}
 
 	/// Accept every stream from now on, the held ones first.

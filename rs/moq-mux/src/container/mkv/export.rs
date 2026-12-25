@@ -13,6 +13,7 @@ use crate::catalog::Stream;
 use crate::container::Frame;
 use crate::container::consumer::Event;
 use crate::container::decode::{Bound, DecodeClock, MAX_REORDER_SPAN, Settle};
+use crate::container::merge;
 use crate::container::mkv::Error;
 use crate::container::name::{Name, Names};
 use crate::container::rotation::Rotation;
@@ -113,6 +114,8 @@ struct MkvTrack {
 	kind: TrackKind,
 	/// The TrackEntry the header declared.
 	entry: Option<MatroskaSpec>,
+	/// How long the frames its clock holds keep back a merge.
+	grace: merge::Grace,
 	/// The source replaced the one the header was built from, so its frames wait until it
 	/// can be checked against `entry`.
 	moved: bool,
@@ -150,6 +153,7 @@ impl MkvTrack {
 			track_number,
 			kind,
 			entry: None,
+			grace: Default::default(),
 			moved: false,
 		}
 	}
@@ -171,6 +175,32 @@ impl MkvTrack {
 		self.subscribed = kio::clock::now();
 		self.moved = true;
 		Ok(())
+	}
+
+	/// Whether the track, with no frame queued, may still queue one a merge should wait for: its
+	/// source has media on the way, or its clock holds a frame. Once the [`merge::Grace`] ends, the
+	/// frames an inferred clock holds are queued instead, so the other tracks never pass them.
+	fn owes(
+		&mut self,
+		name: &Name,
+		jitter: &mut crate::jitter::Buffer<Name, Frame>,
+		waiter: &kio::Waiter,
+	) -> Result<bool> {
+		if self.finished() {
+			return Ok(false);
+		}
+		if !self.source.caught_up(waiter) {
+			return Ok(true);
+		}
+		let declared = self.declared.as_ref().and_then(|clock| clock.front());
+		let held = declared.or(self.clock.front()).map(|arrival| arrival.read);
+		if held.is_some_and(|read| self.grace.runs(read, waiter)) {
+			return Ok(true);
+		}
+		if self.declared.is_none() {
+			self.release(name, jitter, true)?;
+		}
+		Ok(false)
 	}
 
 	/// Nothing more is read: the track ended or failed.
@@ -274,7 +304,7 @@ impl MkvTrack {
 				true => Settle::All,
 				false => self
 					.clock
-					.settle(bound, self.latest, jitter.delay(), crate::jitter::MAX_BYTES),
+					.settle(bound, self.latest, merge::patience(jitter), crate::jitter::MAX_BYTES),
 			};
 			let Some((mut arrival, dts)) = self.clock.pop(bound, settle) else {
 				break;
@@ -354,10 +384,14 @@ impl<S: Stream> Export<S> {
 	/// minutes. [`Delay::max`](crate::container::Delay::max) is how far back each per-track source
 	/// starts, and how late its group may fall before it is skipped. Zero for both (the default) releases each frame as soon as it is
 	/// read and drops none as late, but a stalled group is still skipped once a newer one is ready.
-	#[expect(deprecated, reason = "the release delay until `Delivery` replaces `Delay` in 0.23.0")]
+	///
+	/// With neither, as `Delay::default().with_max(None)`, the export starts at the oldest group
+	/// held, skips nothing for staleness, and writes the media as fast as it arrives, merging the
+	/// tracks by decode time: a frame waits while another track still has earlier media on its way,
+	/// unless its own track fills the buffer first.
 	pub fn with_delay(mut self, delay: crate::container::Delay) -> Self {
 		self.auto = false;
-		self.jitter = self.jitter.resized(delay.min.unwrap_or_default());
+		self.jitter = merge::buffer(&self.jitter, delay);
 		self.delay = crate::container::Delay::default().with_max(delay.max);
 		self
 	}
@@ -437,6 +471,7 @@ impl<S: Stream> Export<S> {
 			return Poll::Pending;
 		}
 
+		self.merge(waiter)?;
 		if let Poll::Ready(ready) = self.jitter.poll_next(waiter) {
 			let ready = ready?;
 			return Poll::Ready(self.feed_frame(&ready.track, ready.item).map(Some));
@@ -456,6 +491,23 @@ impl<S: Stream> Export<S> {
 		// A finished track keeps its place: the header declared it, and the catalog may still
 		// list it or move it to another track.
 		Poll::Pending
+	}
+
+	/// Hold a merge back while a track with nothing queued owes a frame, reading the others on.
+	fn merge(&mut self, waiter: &kio::Waiter) -> Result<()> {
+		while self.jitter.merges() {
+			let mut owed = false;
+			for (name, track) in &mut self.tracks {
+				if !self.jitter.holds(name) && !self.disabled.contains(&track.rendition) {
+					owed |= track.owes(name, &mut self.jitter, waiter)?;
+				}
+			}
+			if !self.jitter.hold_merge(owed) || !owed {
+				break;
+			}
+			self.fill(waiter)?;
+		}
+		Ok(())
 	}
 
 	/// The end of the stream, or the failure of the first track that wrote nothing of what it read.
@@ -500,6 +552,12 @@ impl<S: Stream> Export<S> {
 	#[cfg(test)]
 	pub(super) fn with_replay(mut self) -> Self {
 		self.jitter = self.jitter.replay();
+		self
+	}
+
+	#[cfg(test)]
+	pub(super) fn with_max_bytes(mut self, bytes: usize) -> Self {
+		self.jitter = self.jitter.with_max_bytes(bytes);
 		self
 	}
 
@@ -606,7 +664,8 @@ impl<S: Stream> Export<S> {
 					track.start_group(name, &mut self.jitter)?;
 				}
 				// A declared depth is checked even when nothing is scheduled by decode time.
-				if video && (track.declared.is_some() || !self.jitter.delay().is_zero()) {
+				let scheduled = !self.jitter.delay().is_zero() || self.jitter.merges();
+				if video && (track.declared.is_some() || scheduled) {
 					track.push(name, arrival, &mut self.jitter)?;
 				} else {
 					self.jitter.push(name.clone(), arrival)?;
@@ -617,7 +676,7 @@ impl<S: Stream> Export<S> {
 			}
 			// A silent source reads no later arrival to settle what its clock holds, so its timer does.
 			if let Some(bound) = track.reorder.filter(|_| silent) {
-				while let Poll::Ready(now) = track.clock.poll_overdue(bound, self.jitter.delay(), waiter) {
+				while let Poll::Ready(now) = track.clock.poll_overdue(bound, merge::patience(&self.jitter), waiter) {
 					track.latest = track.latest.max(now);
 					track.release(name, &mut self.jitter, false)?;
 				}

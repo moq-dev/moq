@@ -1787,3 +1787,36 @@ async fn truncated_resumed_group_skips_to_the_next_clean_group() {
 	);
 	assert_eq!(consumer.read_frame().await.unwrap().unwrap().timestamp, ts(2_000_000));
 }
+
+/// A reader has caught up once it read up to the publisher's largest, or nothing of that is to come.
+#[tokio::test(start_paused = true)]
+async fn caught_up_is_the_largest_read_or_lost() {
+	let track = track_producer();
+	let waiter = kio::Waiter::noop();
+	let mut reader = Consumer::new(track.subscribe(all()), Wire::legacy(Kind::Audio));
+	assert_eq!(drained(&mut reader), "");
+	assert!(reader.caught_up(&waiter), "no group yet");
+
+	let write = |group: &mut Lazy, at| {
+		let wire = Wire::legacy(Kind::Audio);
+		wire.write(&mut group.writer(), &[media(at, MEDIA)]).unwrap();
+	};
+	let mut open = Lazy::new(&track);
+	write(&mut open, 0);
+	assert!(!reader.caught_up(&waiter), "a frame unread");
+	drained(&mut reader);
+	assert!(reader.caught_up(&waiter), "an open group read to its live edge");
+	write(&mut open, 10_000);
+	assert!(!reader.caught_up(&waiter), "another frame of it");
+	drained(&mut reader);
+	open.finish().unwrap();
+	drained(&mut reader);
+	assert!(reader.caught_up(&waiter), "a finished group");
+
+	let mut lost = Lazy::new(&track);
+	write(&mut lost, 20_000);
+	assert!(!reader.caught_up(&waiter), "a group unread");
+	lost.abort();
+	drained(&mut reader);
+	assert!(reader.caught_up(&waiter), "a group that never will be");
+}

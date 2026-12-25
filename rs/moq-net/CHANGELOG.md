@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `stats::Session::tracks` and `stats::Session::track`: the tracks one session serves its peer, stream and datagram alike, each with its egress counts (`stats::TrackEntry`, `stats::TrackTraffic`), kept once `stats::Config::with_tracks(true)` opts in. Off by default, so sessions keep no per-track state, and published stats gain no per-track rows either way.
 - `Error::busy` reports a peer that closed the session for lack of capacity (`TOO_MANY_REQUESTS`). `Reconnect` now backs off and retries a first session closed that way instead of failing fast, and `reconnect::Verdict::Busy` does the same for a dial.
 - `Reconnect::with_expired` makes the error of a dial that ran out its deadline, so a caller can name what the dial had already tried.
+- `track::Subscriber::poll_answered` and `track::Ordered::poll_answered` wait for the publisher to answer the subscription, as `SUBSCRIBE_OK` does, with the track's largest location, or `None` for a live track with no group yet.
 - `meta::Ordered::poll_largest` reports the track's largest location, as `track::Ordered::poll_largest` does.
 
 ### Changed

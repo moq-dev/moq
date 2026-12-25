@@ -440,7 +440,10 @@ impl TrackState {
 		}
 		self.wake_landed(key);
 		matches!(self.data.upstream.feed, Feed::Answered { from } if key >= from)
-			|| self.data.upstream.edge == (EdgeSource::FirstGroup { shown: false })
+			|| matches!(
+				self.data.upstream.edge,
+				EdgeSource::FirstGroup { shown: false } | EdgeSource::Archive { shown: false }
+			)
 	}
 
 	/// Wake the reads a group landing at `key` succeeds.
@@ -465,7 +468,7 @@ impl TrackState {
 	/// Content at `key` became readable: an answer waiting on it now shows, and so does the
 	/// edge of a copy that learns it from its first group.
 	pub(in crate::model) fn shown(&mut self, key: u64) {
-		if let EdgeSource::FirstGroup { shown } = &mut self.data.upstream.edge {
+		if let EdgeSource::FirstGroup { shown } | EdgeSource::Archive { shown } = &mut self.data.upstream.edge {
 			*shown = true;
 		}
 		if let Feed::Answered { from } = self.data.upstream.feed

@@ -137,6 +137,7 @@ mod slow_joiner;
 mod source_errors;
 mod startup_rtts;
 mod stream_credit;
+mod subscribe_answered;
 mod subscribe_priority;
 mod subscribe_ranges;
 mod subscribe_tracks;

@@ -1091,6 +1091,8 @@ export interface ResumeSource {
 	 * or undefined once the logical track ends.
 	 */
 	largest(seen: Position | undefined): Promise<Position | undefined>;
+	/** The serving copy's answer to the subscription; see `Subscriber.answered`. */
+	answered(): Promise<Position | undefined>;
 	/** An independent subscriber to the serving copy. */
 	fork(options?: Subscription): Subscriber;
 	/** A fresh reader for a group still cached by one of this reader's copies. */
@@ -1651,8 +1653,8 @@ interface Hooks {
 	 */
 	placesAsUpstream: (subscriber: Subscriber) => boolean;
 	/**
-	 * Whether this hop knows where the live feed is: always on a track's own publisher, and on a
-	 * received copy once its upstream said so or the track ended; assigned by `track.ts`. A relay
+	 * Whether this hop knows where the live feed is: on a track's own publisher once it accepted the
+	 * track, and on a received copy once its upstream said so or the track ended; assigned by `track.ts`. A relay
 	 * answers a range following the live edge only then. Mirrors the Rust `poll_live`.
 	 */
 	knowsEdge: (subscriber: Subscriber) => boolean;

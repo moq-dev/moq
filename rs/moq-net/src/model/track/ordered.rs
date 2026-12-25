@@ -627,6 +627,13 @@ impl Ordered {
 		self.inner.poll_largest(waiter)
 	}
 
+	/// The publisher's answer to the subscription: the largest location, or `None` for a track with
+	/// no group yet; see [`Subscriber::poll_answered`].
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_answered(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Position>>> {
+		self.inner.poll_answered(waiter)
+	}
+
 	/// Whether the publisher declared every start in `groups` skipped, never to be produced
 	/// (see [`Requests::skip_groups`], which appending does between groups), so no group can
 	/// arrive there: true for an empty range. Unlike the gaps, this ignores the ranges. A copy

@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A served track no longer reads as empty while its newest stored group is still being read, so a player or export waits for it instead of moving on without it.
 - A completed archive's track recorded without an end ends cleanly just past its newest stored group again, rather than dropping there as 0.0.30 did, so a player plays out what is stored and then reports the end.
 - A track that recorded its end, in a finished archive whose newest objects can't be read, serves the rest, and a read past them ends with the store's error, instead of every reader ending with it before any group.
 

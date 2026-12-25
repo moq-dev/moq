@@ -1136,12 +1136,7 @@ class Reader implements ResumeSource {
 			for (;;) {
 				this.sync();
 				if (this.#closed || this.#serving() !== copy || this.#conclude()) return;
-				await new Promise<void>((resolve) => {
-					const dispose = this.changed(() => {
-						dispose();
-						resolve();
-					});
-				});
+				await this.#moved();
 			}
 		});
 		this.#changed.update((n) => n + 1);
@@ -3777,41 +3772,65 @@ class Reader implements ResumeSource {
 			this.sync();
 			const end = this.#learnEnd();
 			if (end) return end;
-			const serving = this.#serving();
-			const failed = serving?.sub.closed.peek();
-			// A copy that failed is only the end of the track if no front replaces it, and a
-			// refused replacement leaves the refusal as the answer.
-			if (serving && failed instanceof Error) {
-				if (this.#revert(serving, failed)) continue;
-				if (!sourceFailed(failed, serving.source)) throw failed;
-				if (this.route.refusal) throw this.route.refusal;
-				if (this.route.concluded || this.lost(serving, failed)) throw failed;
-				// An unread group can still turn a carried copy's failure into a resubscription.
-				if (
-					!serving.delivered &&
-					this.route.source === serving.source &&
-					!closing(failed) &&
-					!this.#strands(serving, failed)
-				) {
-					if (
-						unroutable(failed) ||
-						!serving.source.carried ||
-						hooks.peekGroup(serving.sub, false) === undefined
-					)
-						throw failed;
-				}
-			}
-			if (!serving && this.route.concluded) throw dropped();
+			if (this.#settleServing() === "reverted") continue;
 			const closed = this.#shell.closed.peek();
 			if (closed instanceof Error) throw closed;
 			if (closed !== undefined) throw new Error("track closed before its end was known");
-			await new Promise<void>((resolve) => {
-				const dispose = this.changed(() => {
-					dispose();
-					resolve();
-				});
-			});
+			await this.#moved();
 		}
+	}
+
+	async answered(): Promise<track.Position | undefined> {
+		for (;;) {
+			this.sync();
+			if (this.#ended) return this.#ended.largest;
+			if (this.#settleServing() === "reverted") continue;
+			const serving = this.#serving();
+			// A failed copy answers nothing while another may replace it.
+			if (serving && !(serving.sub.closed.peek() instanceof Error) && hooks.knowsEdge(serving.sub))
+				return hooks.peekLargest(serving.sub).largest;
+			const closed = this.#shell.closed.peek();
+			if (closed instanceof Error) throw closed;
+			if (closed !== undefined) throw new Error("track closed before it was answered");
+			await this.#moved();
+		}
+	}
+
+	// Throw what the serving copy failed with once no front replaces it, or what left none serving.
+	// "reverted" once an earlier copy serves in its place, and "open" otherwise.
+	#settleServing(): "reverted" | "open" {
+		const serving = this.#serving();
+		const failed = serving?.sub.closed.peek();
+		// A copy that failed is only the end of the track if no front replaces it, and a
+		// refused replacement leaves the refusal as the answer.
+		if (serving && failed instanceof Error) {
+			if (this.#revert(serving, failed)) return "reverted";
+			if (!sourceFailed(failed, serving.source)) throw failed;
+			if (this.route.refusal) throw this.route.refusal;
+			if (this.route.concluded || this.lost(serving, failed)) throw failed;
+			// An unread group can still turn a carried copy's failure into a resubscription.
+			if (
+				!serving.delivered &&
+				this.route.source === serving.source &&
+				!closing(failed) &&
+				!this.#strands(serving, failed)
+			) {
+				if (unroutable(failed) || !serving.source.carried || hooks.peekGroup(serving.sub, false) === undefined)
+					throw failed;
+			}
+		}
+		if (!serving && this.route.concluded) throw dropped();
+		return "open";
+	}
+
+	// Resolves once a copy or the route changed.
+	#moved(): Promise<void> {
+		return new Promise<void>((resolve) => {
+			const dispose = this.changed(() => {
+				dispose();
+				resolve();
+			});
+		});
 	}
 
 	watchError(fn: (error: Error) => void): Dispose {

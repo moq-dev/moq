@@ -2281,9 +2281,11 @@ impl Subscriber {
 			Inner::Plain(cursor) => cursor,
 			Inner::Resume(resume, _) => return resume.poll_live(waiter),
 		};
-		let res = cursor.state.poll(waiter, |state| match state.readable() {
-			true => Poll::Ready(state.largest()),
-			false => Poll::Pending,
+		let res = cursor.state.poll(waiter, |state| {
+			match state.readable() && (!state.awaits_archive_edge() || state.knows_edge()) {
+				true => Poll::Ready(state.largest()),
+				false => Poll::Pending,
+			}
 		});
 		match res {
 			Poll::Ready(Ok(largest)) => Poll::Ready(largest),
@@ -2554,6 +2556,35 @@ impl Subscriber {
 		}
 	}
 
+	/// Poll for the publisher's answer to the subscription: the track's largest location, or `None`
+	/// while it has no group yet, which [`Self::poll_largest`] waits out.
+	///
+	/// Ready at once on a local track. A received one is answered once its publisher says where the
+	/// live edge is, as `SUBSCRIBE_OK` does on moq-transport and `SUBSCRIBE_START` on moq-lite-07,
+	/// where only a range from [`Start::Oldest`] hears that the track is empty: any other hears with
+	/// its first group, as does every range on an older moq-lite, whose publishers never say. A
+	/// track that ends first counts as answered, and one refused or aborted fails with why.
+	///
+	/// Waits again while a new route is asked, so poll it again rather than keep an old answer. It
+	/// ignores any range this reader was narrowed to.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_answered(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Position>>> {
+		let cursor = match &mut self.inner {
+			Inner::Plain(cursor) => cursor,
+			Inner::Resume(resume, _) => return resume.poll_answered(waiter),
+		};
+		let answered = ready!(cursor.state.poll(waiter, |state| match state.outcome.cut_off() {
+			Some(err) => Poll::Ready(Err(err.clone())),
+			None if state.readable() && state.knows_edge() => Poll::Ready(Ok(())),
+			None => Poll::Pending,
+		}))
+		// The last producer left without answering.
+		.unwrap_or(Err(Error::Dropped));
+		answered?;
+		// Read once answered, since the answer records its largest first.
+		Poll::Ready(Ok(self.peek_largest()))
+	}
+
 	/// The newest group: fetched once [`Self::poll_largest`] names it, so one already evicted
 	/// is retrieved from upstream. `None` when the track ends before any group. Keep this
 	/// subscriber while reading the group, which carries no demand of its own: dropped, the
@@ -2580,7 +2611,6 @@ impl Subscriber {
 	/// The track's largest location known now, ignoring [`Self::with_range`], without waiting
 	/// or moving [`Self::poll_largest`] on: past what the cache holds once the source
 	/// reported a newer one.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn peek_largest(&mut self) -> Option<Position> {
 		let mut seen = None;
 		match &mut self.inner {

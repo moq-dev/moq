@@ -257,6 +257,8 @@ impl Live {
 		// Handled before the track is accepted, which would drop a fetch nothing handles. The store
 		// serves a fill from any frame of a stored group.
 		let requests = request.requests().partial_groups();
+		// Until the feed looks, the copy is empty whatever the store holds.
+		requests.await_edge();
 		let producer = request.accept(info);
 		Self {
 			payload,
@@ -350,8 +352,20 @@ impl Live {
 	/// What a refresh starting now does with the feed.
 	pub fn refresh(&mut self) -> Stage {
 		let stage = self.stage();
-		self.attempted |= stage != Stage::Idle;
+		match stage {
+			Stage::Idle => self.unsettle(),
+			Stage::Starting(_) | Stage::Following { .. } => self.attempted = true,
+		}
 		stage
+	}
+
+	/// Look for where to start again for the next reader, since the store may gain groups a feed
+	/// nobody needs is not fed. Until then the copy can't say it is empty.
+	fn unsettle(&mut self) {
+		if self.attempted && matches!(*self.reach.read(), Reach::Waiting) {
+			self.attempted = false;
+			self.requests.await_edge();
+		}
 	}
 
 	fn stage(&self) -> Stage {
@@ -389,6 +403,7 @@ impl Live {
 	/// Retention keeps the newest object whatever its age, so with it every group that object
 	/// starts is let go of: only a listing tells whether it still is the newest.
 	pub fn pause(&mut self, index: &Index) {
+		self.unsettle();
 		let next = self.reach.read().next();
 		let (Some(next), Some((_, newest))) = (next, &self.newest) else {
 			return;
@@ -410,13 +425,17 @@ impl Live {
 		}
 		self.fed = None;
 		self.attempted = false;
+		self.requests.await_edge();
 	}
 
-	/// Once the archive is listed again, settle a feed that found nothing to start over at where
-	/// it paused.
-	pub fn resume(&mut self) {
-		if self.attempted
-			&& let Ok(mut reach) = self.reach.write()
+	/// Once a refresh fed what it read, the copy knows its live edge, and a feed that found
+	/// nothing to start over at settles where it paused.
+	pub fn settle(&mut self) {
+		if !self.attempted {
+			return;
+		}
+		self.requests.settle_edge();
+		if let Ok(mut reach) = self.reach.write()
 			&& let Reach::Paused { last, .. } = *reach
 		{
 			*reach = Reach::Closed(last);

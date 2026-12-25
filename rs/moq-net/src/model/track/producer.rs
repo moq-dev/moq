@@ -1992,6 +1992,27 @@ impl Requests {
 		}
 	}
 
+	/// Say nothing of the live edge until a live group shows it, or [`Self::settle_edge`]: the store
+	/// may hold groups the feed has yet to read, so an empty cache does not mean an empty track.
+	/// Called before [`Request::accept`], no reader sees the track without it.
+	#[cfg(feature = "_archive")]
+	pub fn await_edge(&self) {
+		if let Ok(mut state) = Writer(&self.state, Some(self.generation)).modify() {
+			state.data.upstream.edge = EdgeSource::Archive { shown: false };
+		}
+	}
+
+	/// Say the feed read the newest group the store holds, or that it holds none, so what the cache
+	/// holds is the live edge again; see [`Self::await_edge`].
+	#[cfg(feature = "_archive")]
+	pub fn settle_edge(&self) {
+		if let Ok(mut state) = Writer(&self.state, Some(self.generation)).modify()
+			&& state.data.upstream.edge != EdgeSource::Cache
+		{
+			state.data.upstream.edge = EdgeSource::Cache;
+		}
+	}
+
 	/// Record that the publisher has no copy of `groups`, at any start: none will arrive now,
 	/// so a reader waiting on one moves past it as not found, a group still arriving in them
 	/// ends, the declared end does not wait for them, and a relay serving this track forwards

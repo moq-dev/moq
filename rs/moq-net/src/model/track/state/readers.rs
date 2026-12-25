@@ -34,7 +34,7 @@ impl TrackState {
 		match self.data.upstream.edge {
 			EdgeSource::Cache => true,
 			EdgeSource::Answer { answered } => answered || ended,
-			EdgeSource::FirstGroup { .. } => self.largest().is_some() || ended,
+			EdgeSource::FirstGroup { .. } | EdgeSource::Archive { .. } => self.largest().is_some() || ended,
 		}
 	}
 
@@ -727,5 +727,11 @@ impl TrackState {
 			}
 			None
 		})
+	}
+}
+
+impl TrackState {
+	pub(in crate::model::track) fn awaits_archive_edge(&self) -> bool {
+		matches!(self.data.upstream.edge, EdgeSource::Archive { shown: false })
 	}
 }

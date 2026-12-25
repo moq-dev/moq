@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `mkv::Export` and `flv::Export` given `Delay::default().with_max(None)` interleave their tracks in decode order when one arrives behind another, as video does behind audio over a relay, instead of writing each frame as it arrives. A track waits for the others up to a 32 MiB buffer.
 - A TS import or passthrough that loses a datagram within its two-second measurement keeps `mpegts.muxRate` at the source's constant rate, instead of recording it as variable (`0`).
 
 ## [0.22.4](https://github.com/moq-dev/moq/compare/moq-mux-v0.22.3...moq-mux-v0.22.4) - 2026-12-13

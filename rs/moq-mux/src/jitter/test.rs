@@ -2126,3 +2126,37 @@ async fn admission_bounds_a_backlog() {
 	}
 	assert!(honest >= 9_000, "the honest track still read in real time: {honest}");
 }
+
+/// A merge puts tracks in decode order however far apart they are read, across a restart and from
+/// before any instant the clock can name, reading on within the budget while it is held.
+#[kio::test]
+async fn a_merge_orders_tracks_read_far_apart() {
+	const BUDGET: usize = 10_000;
+	let mut buffer = Buffer::new(Duration::ZERO).with_max_bytes(BUDGET).merging();
+	let frame = |at, item| arrival(kio::clock::now(), at, item);
+	// Years on, so the other track starts before the clock itself did.
+	const LATE: u64 = 100_000_000_000;
+	assert!(buffer.hold_merge(true));
+	buffer.push(1, frame(LATE, LATE)).unwrap();
+	buffer.push(1, after(1, frame(LATE + 20, LATE + 20))).unwrap();
+	assert!(!full(&mut buffer, 1), "a held track reads on");
+	assert!(due(&mut buffer).is_empty(), "the other track owes an earlier frame");
+	for at in [0, 20, LATE + 10] {
+		buffer.push(2, frame(at, at)).unwrap();
+	}
+	assert!(buffer.hold_merge(false));
+	assert!(!buffer.hold_merge(false), "told of a change once");
+	assert!(full(&mut buffer, 1), "what is due goes out before more is read");
+	assert_eq!(due(&mut buffer), [0, 20, LATE, LATE + 10, LATE + 20]);
+
+	// Held for good, it lets the earliest go once a track fills its budget.
+	buffer.hold_merge(true);
+	let mut pushed = 0;
+	while !full(&mut buffer, 1) {
+		pushed += 1;
+		buffer.push(1, frame(LATE + 20 + pushed, pushed)).unwrap();
+	}
+	assert_eq!(due(&mut buffer), [1]);
+	assert!(!full(&mut buffer, 1));
+	assert_eq!(buffer.dropped() + buffer.trimmed(), 0);
+}

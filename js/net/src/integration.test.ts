@@ -525,6 +525,45 @@ test("integration: lite-07 serves sparse ranges and a live join", async () => {
 	}
 });
 
+// A subscriber hears its publisher's answer on a track with no group yet, which nothing else tells from
+// groups on their way. moq-lite says nothing of one before lite-07, nor to a live join on it, so its
+// first group answers there. Mirrors the Rust `subscribe_answered` tests.
+test.each([
+	[Lite.ALPN_07, "oldest", true],
+	[Lite.ALPN_07, "latest", false],
+	[Lite.ALPN_06, "oldest", false],
+	[Ietf.ALPN.DRAFT_18, "oldest", true],
+	[Ietf.ALPN.DRAFT_22, "oldest", true],
+	[Ietf.ALPN.DRAFT_23, "oldest", true],
+] as const)("integration: %s answers an empty track read from the %s group: %p", async (alpn, start, says) => {
+	const clock = manual();
+	const pair = createMockTransportPair(alpn);
+	const origin = new OriginProducer();
+	const [client, server] = await Promise.all([
+		connect(url, { transport: pair.client }),
+		accept(pair.server, url, { publish: origin.consume() }),
+	]);
+	const broadcast = publish(origin, Path.from("test"));
+	const producer = defined(broadcast.createTrack("audio", { timescale: Timescale.MILLI }));
+	const remote = wireOf(client).consume(Path.from("test"));
+	try {
+		const reader = remote.track("audio").subscribe({ ranges: [start === "oldest" ? {} : LATEST] });
+		const empty = reader.answered();
+		expect(await settlesWithin(empty, clock, Duration.secs(1))).toBe(says);
+		const group = hooks.appendNext(producer);
+		group.writeFrame({ payload: new Uint8Array(1), timestamp: Timestamp.fromMillis(0) });
+		group.finish();
+		expect((await reader.largest())?.group).toBe(0n);
+		expect((await empty)?.group).toBe(says ? undefined : 0n);
+		expect((await reader.answered())?.group).toBe(0n);
+	} finally {
+		remote.close();
+		broadcast.close();
+		client.abort();
+		server.abort();
+	}
+});
+
 // A publisher starts a live join at the latest group at its newest one, which may hold no frame yet and
 // so counts neither in the largest it reports nor where the copy resolves the start. The copy keeps
 // the publisher's start, so a reader waiting on each group in sequence starts there rather than

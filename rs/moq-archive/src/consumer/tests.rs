@@ -798,6 +798,64 @@ async fn a_track_that_cannot_start_ends_its_readers_alone() {
 	}
 }
 
+/// A track says it is empty only once the feed read the store, not while a stored group is still on
+/// its way: a slow store otherwise reads as a track with nothing to wait for.
+#[tokio::test(start_paused = true)]
+async fn an_unread_store_is_not_an_empty_track() {
+	let archive = Archive::new();
+	for track in ["slow", "empty"] {
+		archive.track(track, 0, true).await;
+	}
+	archive.object("slow", 0, vec![frames(true, 4, 0..2)]).await;
+	let gate = archive.store.inner().stall_gets("rec/slow/0000000000000000004-");
+
+	let (broadcast, _run) = serve(&archive.store).await;
+	let mut slow = subscribe(&broadcast, "slow").await;
+	let answer = timeout(5 * REFRESH, slow.answered()).await;
+	assert!(answer.is_err(), "its store has yet to answer: {answer:?}");
+	gate.add_permits(100);
+	let answer = timeout(5 * REFRESH, slow.answered()).await.expect("answered").unwrap();
+	assert_eq!(answer, Some(Position::new(4, 1)));
+
+	let mut empty = subscribe(&broadcast, "empty").await;
+	let answer = timeout(5 * REFRESH, empty.answered()).await.expect("answered").unwrap();
+	assert_eq!(answer, None);
+}
+
+/// An empty track nobody reads may gain a group no feed takes, so the next reader's answer waits
+/// for the store again, whether or not something else keeps the archive listed.
+#[tokio::test(start_paused = true)]
+async fn an_empty_track_is_read_again_for_its_next_reader() {
+	for followed in [true, false] {
+		let archive = Archive::new();
+		for track in ["read", "late"] {
+			archive.track(track, 0, true).await;
+		}
+		let (broadcast, _run) = serve(&archive.store).await;
+		let _read = match followed {
+			true => Some(subscribe(&broadcast, "read").await),
+			false => None,
+		};
+		// Held, so the copy that said it is empty is the one read again.
+		let track = broadcast.consume().track("late").unwrap();
+		let all = || Subscription::default().with_ranges([from(0).with_order(Order::Ascending)]);
+		let mut first = track.subscribe(all()).await.unwrap().ordered();
+		assert_eq!(first.answered().await.unwrap(), None, "followed {followed}");
+		drop(first);
+		sleep(5 * REFRESH).await;
+
+		archive.object("late", 0, vec![frames(true, 7, 0..1)]).await;
+		let gate = archive.store.inner().stall_gets("rec/late/0000000000000000007-");
+		let mut second = track.subscribe(all()).await.unwrap().ordered();
+		if !followed {
+			let answer = timeout(5 * REFRESH, second.answered()).await;
+			assert!(answer.is_err(), "its store has yet to answer: {answer:?}");
+		}
+		gate.add_permits(100);
+		assert_eq!(sequence(&mut second).await, Some(7), "followed {followed}");
+	}
+}
+
 /// A fetch past the newest group a growing archive stored waits for the recording to reach it
 /// rather than finding it not found. One the recording passes over, or ends before, is then not
 /// found.

@@ -66,6 +66,7 @@ moq ... export --video-name hd --audio off mkv > hd.mkv
 moq ... export ts --track video --track audio:lang=eng --track scte35 > feed.ts
 moq ... export mp4 --output recording.mp4
 moq ... export fmp4 --max-delay 500ms | ffplay -    # live view, instead of from the start
+moq ... export mkv --delay 500ms | ffplay -         # the same, paced by a release buffer
 moq repair mp4 recording.mp4
 ```
 
@@ -241,7 +242,7 @@ On `moq-lite-07` (the default), an explicit `import` or `transcode` publish outs
 - **`import --max-age`** (default `30s`): how long superseded groups stay fetchable for late joiners and HLS. Above `30s`, the publisher also caches them that long, memory permitting. Does not add playback latency.
 - **`import --linger`** (default `30s`): keeps a cleanly finished broadcast announced after EOF so late subscribers can drain the tail (`0s` closes immediately; Ctrl-C ends cleanly without lingering). A gateway lingers after a clean end such as an RTMP unpublish, SRT end, or WHIP `DELETE`; a dropped connection closes the broadcast at once. `import rtsp`, `import archive`, `import capture`, and `import raw --loop` take no linger.
 - **`export <fmp4|mp4|h264|h265> --max-delay`** (unset by default): joins live and skips groups that fall further behind than this, such as `500ms`. Without it, the export reads from the start: a whole recording, or a live broadcast from the oldest group still held, skipping only groups older than the publisher's `import --max-age`. It reads the tracks the latest catalog lists, so one replaced partway through a recording is left out, and one the publisher removes ends wherever the export had read to.
-- **`export <ts|flv|mkv|rtmp> --delay`** (default `1s` for `ts` and `500ms` for `flv`/`mkv`, each past the largest `delay + jitter` the source catalog declares; `500ms` for `rtmp`): release buffer behind source time so frames emit in decode order; `--delay 0` emits immediately without deadline drops. A `ts`/`flv`/`mkv` export fails if a track's frames all miss it.
+- **`export <ts|flv|mkv|rtmp> --delay`** (default `1s` for `ts`, past the largest `delay + jitter` the source catalog declares; `500ms` for `rtmp`; unset for `mkv`/`flv`): joins live and releases frames this far behind source time, in decode order; `--delay 0s` emits immediately without deadline drops. Without it, `mkv` and `flv` read from the start as `fmp4` does, as fast as the media arrives, with audio and video interleaved in decode order. A `ts`/`flv`/`mkv` export fails if a track's frames all miss the delay, so set it above the source's `delay + jitter`: for HLS segments, a segment's duration plus `500ms`.
 - **`export ts --follow <duration>` / `--stitch`**: waits up to `--follow` for a returning publisher, and with `--stitch` transitions onto a replacement publisher identity as a marked MPEG-TS program switch. A broadcast nested under one still live, such as a transcode under its source, can take 5 s longer to exit.
 
 ## Reports and feedback

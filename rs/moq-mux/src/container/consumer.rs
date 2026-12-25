@@ -251,8 +251,14 @@ pub struct Consumer<F: Container> {
 	// When the wire frame behind the last frame read landed in this node's cache.
 	arrived: Option<Instant>,
 
-	// The newest group the publisher's largest named so far.
-	largest: Option<u64>,
+	// The publisher's largest so far.
+	largest: Option<moq_net::track::Position>,
+
+	// The track ended, so no larger one follows.
+	largest_ended: bool,
+
+	// One past the highest group the ordered reader gave up.
+	passed: u64,
 
 	// The publisher's largest group as the start was decided: one at or below it was produced
 	// before the subscription, so dropping it unread skips the join's backlog.
@@ -715,6 +721,8 @@ impl<F: Container> Consumer<F> {
 			group: 0,
 			arrived: None,
 			largest: None,
+			largest_ended: false,
+			passed: 0,
 			joined: None,
 			backlog: None,
 		}
@@ -996,7 +1004,7 @@ impl<F: Container> Consumer<F> {
 					// largest names it before its stream lands.
 					self.poll_largest(waiter);
 					let back = self.pending.back().expect("a group has a frame").start;
-					let start = back.max(self.largest.unwrap_or(back));
+					let start = back.max(self.largest.map_or(back, |largest| largest.group));
 					self.join(waiter);
 					// Nothing has been read, so discarding what lies below the start is no gap.
 					self.discard(|group| group.start < start)?;
@@ -1314,7 +1322,7 @@ impl<F: Container> Consumer<F> {
 			return Poll::Ready(Ok(true));
 		};
 		let successor = self.pending.len() > 1;
-		if group > self.current || !(successor || self.largest.is_some_and(|largest| largest > group)) {
+		if group > self.current || !(successor || self.largest.is_some_and(|largest| largest.group > group)) {
 			return Poll::Ready(Ok(true));
 		}
 		let front = self.pending.front_mut().expect("just read");
@@ -1610,6 +1618,7 @@ impl<F: Container> Consumer<F> {
 				// the subscription. Its landing is the latest group's, so a gap reaching past the join
 				// may report one produced since, and folds nothing.
 				Some(moq_net::track::Item::Gap { range, landed, .. }) => {
+					self.passed = self.passed.max(range.end);
 					if self.joined.is_some_and(|joined| range.end.saturating_sub(1) <= joined) {
 						self.backlog = self.backlog.max(landed);
 					}
@@ -1663,8 +1672,12 @@ impl<F: Container> Consumer<F> {
 
 	// Take every largest the publisher reported since the last poll.
 	fn poll_largest(&mut self, waiter: &kio::Waiter) {
-		while let Poll::Ready(Some(largest)) = self.subscriber().poll_largest(waiter) {
-			self.largest = self.largest.max(Some(largest.group));
+		while let Poll::Ready(largest) = self.subscriber().poll_largest(waiter) {
+			if largest.is_none() {
+				self.largest_ended = true;
+				return;
+			}
+			self.largest = self.largest.max(largest);
 		}
 	}
 
@@ -1676,7 +1689,7 @@ impl<F: Container> Consumer<F> {
 			return;
 		}
 		self.poll_largest(waiter);
-		self.joined = self.largest;
+		self.joined = self.largest.map(|largest| largest.group);
 	}
 
 	// Drop the pending groups `pick` selects without delivering them. A drop must not hide what
@@ -1747,6 +1760,32 @@ impl<F: Container> Consumer<F> {
 			Reader::Reading(track) | Reader::Failed(track, _) => track.is_skipped(groups),
 			Reader::Ended | Reader::Lost => false,
 		}
+	}
+
+	/// Whether everything up to the publisher's largest was read or will never come, so a pending
+	/// read waits on media yet to be published rather than on its way here. The publisher says a
+	/// track has no group yet as it answers the subscription.
+	pub(crate) fn caught_up(&mut self, waiter: &kio::Waiter) -> bool {
+		if let Reader::Ended | Reader::Lost = self.reader {
+			return true;
+		}
+		self.poll_largest(waiter);
+		let Some(largest) = self.largest else {
+			// A read reports why a failed answer failed.
+			let empty = matches!(self.subscriber().poll_answered(waiter), Poll::Ready(Ok(None) | Err(_)));
+			return self.largest_ended || empty;
+		};
+		if self.next.is_some() {
+			return false;
+		}
+		if let Some(group) = self.pending.front()
+			&& group.start <= largest.group
+		{
+			// The largest group stays open at the live edge, so it is read up to the largest frame.
+			return group.start == largest.group && !group.ready() && group.group.index() > largest.frame;
+		}
+		let next = self.current.max(self.passed).max(self.min_group.unwrap_or(0));
+		next > largest.group || self.is_skipped(next..largest.group.saturating_add(1))
 	}
 
 	/// Set the [`Delay`], mid-stream or before the first read.

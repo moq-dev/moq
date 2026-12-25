@@ -20,7 +20,7 @@ import type { Consumer as GroupConsumer, Producer as GroupProducer } from "./gro
 import { Version as IetfVersion } from "./ietf/version.ts";
 import { type DropRun, hooks, NO_MAX_DELAY, sameHole, skipHole, staleHole } from "./internal.ts";
 import { GRACE, MAX_RUNS } from "./ledger.ts";
-import { frameText, textFrame } from "./mock.ts";
+import { frameText, settlesWithin, textFrame } from "./mock.ts";
 import { rescale, rescaleIn } from "./rescale.ts";
 import { everyRange, LATEST as LATEST_RANGE, superseding, topPolicy, withMax } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
@@ -7287,6 +7287,52 @@ test("track: one answer places every live join of a received copy", () => {
 	} finally {
 		producer.close();
 	}
+});
+
+// A subscriber hears the publisher's answer: at once on a local track, else once the upstream says where
+// the live edge is, though the track holds no group for `largest` to report. Mirrors the Rust
+// `answered_reports_an_empty_track`.
+test("track: answered reports an empty track", async () => {
+	const clock = manual();
+	const local = new TrackProducer("test", { timescale: Timescale.MILLI });
+	expect(await local.subscribe().answered()).toBeUndefined();
+	local.close();
+
+	const copy = receivedTrack({ timescale: Timescale.MILLI });
+	hooks.awaitEdge(copy);
+	const reader = copy.subscribe().ordered();
+	try {
+		const answer = reader.answered();
+		expect(await settlesWithin(answer, clock)).toBe(false);
+		hooks.answerEdge(copy);
+		expect(await answer).toBeUndefined();
+
+		// Asked again, it names the largest by then, whatever `largest` reported.
+		hooks.reportedLargest(copy, { group: 4n, frame: 2 }, false);
+		expect(await reader.largest()).toEqual({ group: 4n, frame: 2 });
+		expect(await reader.answered()).toEqual({ group: 4n, frame: 2 });
+	} finally {
+		copy.close();
+	}
+});
+
+// Mirrors the Rust `an_unanswered_track_ends_or_fails`.
+test("track: an unanswered track ends or fails", async () => {
+	const unanswered = () => {
+		const copy = receivedTrack({ timescale: Timescale.MILLI });
+		hooks.awaitEdge(copy);
+		return { copy, reader: copy.subscribe() };
+	};
+	const ended = unanswered();
+	const end = ended.reader.answered();
+	ended.copy.finish();
+	expect(await end).toBeUndefined();
+	ended.copy.close();
+
+	const failed = unanswered();
+	const failure = failed.reader.answered();
+	hooks.abortTrack(failed.copy, new StreamError(StreamCode.NotSupported));
+	await expect(failure).rejects.toBeInstanceOf(StreamError);
 });
 
 // A copy fed the latest group alone says nothing of the ones below it, so a join there starts at once

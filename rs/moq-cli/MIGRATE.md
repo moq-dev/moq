@@ -13,6 +13,17 @@ For a live view, such as piping into a player, pass the old default:
 moq export fmp4 --max-delay 500ms ...
 ```
 
+### `moq export mkv` and `flv` read from the start ([#13972](https://github.com/moq-dev/moq/pull/13972))
+
+Without `--delay`, they now write a whole recording, or a live broadcast from the oldest group still held, as fast as it arrives, instead of joining live and pacing the output.
+The previous default was sized from the catalog: `500ms` past the largest `delay + jitter` the source declares. For paced live output, pass a delay:
+
+```bash
+moq export mkv --delay 500ms ...
+```
+
+`--delay` is fixed, so it must exceed the source's declared `delay + jitter`. For a source sent in bursts, such as HLS segments, pass the segment duration plus `500ms`: a shorter delay fails once every frame of a track misses it.
+
 ## 0.22.7 -> 0.22.8
 
 ### Default builds fall back to software H.264 decoding ([#12637](https://github.com/moq-dev/moq/pull/12637))

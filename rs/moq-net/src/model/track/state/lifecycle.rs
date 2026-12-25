@@ -738,7 +738,7 @@ impl TrackState {
 		// The next feed's answer, or its first group, says afresh where the live feed is.
 		match &mut self.data.upstream.edge {
 			EdgeSource::Answer { answered } => *answered = false,
-			EdgeSource::FirstGroup { shown } => *shown = false,
+			EdgeSource::FirstGroup { shown } | EdgeSource::Archive { shown } => *shown = false,
 			EdgeSource::Cache => {}
 		}
 	}
@@ -887,7 +887,6 @@ impl TrackState {
 	}
 
 	/// The newest live group the cache holds, and the number of frames it has so far.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(in crate::model::track) fn newest(&self) -> Option<(u64, u64)> {
 		let (key, slot) = self.live(..).rev().find(|(_, slot)| slot.group.is_started())?;
 		Some((*key, slot.group.frame_count() as u64))
@@ -895,7 +894,6 @@ impl TrackState {
 
 	/// The largest position the cache holds: the newest live group's last frame (its head,
 	/// while it has none).
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(in crate::model::track) fn largest(&self) -> Option<Position> {
 		self.newest().map(|(group, frames)| Position {
 			group,

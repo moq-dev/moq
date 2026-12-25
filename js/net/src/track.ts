@@ -2625,7 +2625,7 @@ export class Producer {
 			for (const state of [producer.#state, ...producer.#sinks]) state.startChanged.update((rev) => rev + 1);
 		};
 		knowsEdge = (producer) =>
-			!producer.#copy ||
+			(!producer.#copy && producer.#state.info.peek() !== undefined) ||
 			producer.#wire?.edge === true ||
 			producer.#state.closed.peek() !== undefined ||
 			producer.#state.end.peek() !== undefined;
@@ -8925,6 +8925,37 @@ export class Subscriber {
 		}
 	}
 
+	/**
+	 * The publisher's answer to the subscription: the track's largest location, or `undefined` while
+	 * it has no group yet, which {@link largest} waits out.
+	 *
+	 * Resolves at once on a local track. A received one is answered once its publisher says where the
+	 * live edge is, as `SUBSCRIBE_OK` does on moq-transport and `SUBSCRIBE_START` on moq-lite-07,
+	 * where only a range from the oldest group hears that the track is empty: any other hears with
+	 * its first group, as does every range on an older moq-lite, whose publishers never say. A track
+	 * that ends first counts as answered, and one refused or aborted rejects with why.
+	 *
+	 * Asks the route serving now, so call it again rather than keep an old answer. It ignores the
+	 * bounds {@link largest} reports within. Mirrors the Rust `Subscriber::answered`.
+	 */
+	async answered(): Promise<Position | undefined> {
+		if (this.#resume) return this.#resume.answered();
+		for (;;) {
+			const closed = this.#released();
+			if (closed instanceof Error) throw closed;
+			const producer = this.#state.producer;
+			if (!producer || knowsEdge(producer)) return this.#state.largest.peek();
+			if (closed !== undefined) throw new Error("track closed before it was answered");
+			await Signal.race(
+				this.#state.startChanged,
+				this.#state.info,
+				this.#state.end,
+				this.#state.closed,
+				hooks.trackReleased(producer),
+			);
+		}
+	}
+
 	// Where delivery starts once `first` goes out first: the lowest group below it this read holds
 	// unread and serves, or no higher than `source`, where the source's feed starts, passing every
 	// group from there that was given up or is held and can't be served. Never above `first`. A
@@ -10917,6 +10948,11 @@ export class Ordered {
 	/** The largest location; see {@link Subscriber.largest}. */
 	largest(): Promise<Position | undefined> {
 		return this.#subscriber.largest();
+	}
+
+	/** The publisher's answer to the subscription; see {@link Subscriber.answered}. */
+	answered(): Promise<Position | undefined> {
+		return this.#subscriber.answered();
 	}
 
 	/** Resolve with the track's exclusive end once known; see {@link Subscriber.finished}. */

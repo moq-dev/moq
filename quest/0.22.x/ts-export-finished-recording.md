@@ -28,7 +28,7 @@ Three live-clock behaviors still run when `self.replay == true` and break a fini
   - In `Engine::queue` (`rs/moq-mux/src/jitter.rs:1958-2004`), when `self.replay == true` and `!self.delay.is_zero()`, nothing is live: a relay or object-store fetch stall past `deadline` (`deadline < arrival.arrived` or `deadline < arrival.read`) must NOT return `Push::Late`, drop media, wait for the next sync frame, or fail `Error::Lag`. Instead, shift `clock.anchor` forward by the stall overrun (at least `arrival.arrived.max(arrival.read) - deadline`, and never moving any deadline below `self.horizon`), shift any already-queued frames' deadlines on that generation by the same delta so all tracks stay in lockstep, and queue the frame at its shifted deadline so 1x pacing resumes cleanly with zero lost frames.
   - Guard `ts::Export::shed` (`rs/moq-mux/src/container/ts/export.rs:5296`) with `|| self.jitter.replaying()` and `ts::Release::shed` (`rs/moq-mux/src/container/ts/release.rs:592`) with `|| self.replay` so downstream or fetch stalls never shed recording frames during replay.
 - **Decode-order merge at `--delay 0s` in replay mode**:
-  - When `self.program.replay && self.program.delay.is_zero()`, hold release in `ts::Export` while any unfinished, non-disabled continuous track has no frame queued in `self.jitter` and is not `ExportSource::caught_up(waiter)` (reusing the helper added in [cli-export-mkv-flv-from-start](/quest/0.22.x/cli-export-mkv-flv-from-start.md), with the `MAX_BYTES` escape hatch), so audio does not race ahead of late-arriving video in arrival order.
+  - When `self.program.replay && self.program.delay.is_zero()`, hold release in `ts::Export` while any unfinished, non-disabled continuous track has no frame queued in `self.jitter` and is not `ExportSource::caught_up(waiter)` (reusing `jitter::Buffer::merging` and the hold the `mkv` and `flv` exports already use from `container/merge.rs`, with its `MAX_BYTES` escape hatch), so audio does not race ahead of late-arriving video in arrival order.
 - Make `Buffer::replay` / `set_replay` `pub(crate)` so `ts::Export` and `ts::Release` can enable replay mode per program (preserving `ts/export.rs:1099` and `ts/export.rs:1264` send-ahead alignment under `jitter.replaying()`).
 
 ### 2. Detect already-finished recordings, read from `Start::Oldest`, and pace SI revisions (`rs/moq-mux/src/container/source.rs`, `consumer.rs`, `ts/export.rs`, `ts/release.rs`)
@@ -74,10 +74,6 @@ For an already-finished recording, track subscriptions must read from `Start::Ol
 - Run `just ci`, `just api-diff --deny --changed=origin/main`, and `just test interop` (no wire or public API changes).
 
 Public API: none. Wire: none.
-
-## Required
-
-- [Read MKV and FLV exports from the start unless --delay is set](/quest/0.22.x/cli-export-mkv-flv-from-start.md) - ships the MKV and FLV half first, adds `ExportSource::caught_up`, and extends the shared CLI recording test harness
 
 ## Closes
 

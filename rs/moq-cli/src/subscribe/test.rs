@@ -282,7 +282,7 @@ fn numbered_track(
 }
 
 /// The frames `moq export <args>` writes of the broadcast at `path`.
-async fn exported(origin: &moq_net::origin::Producer, path: &str, args: &[&str]) -> Vec<u64> {
+async fn exported(origin: &moq_net::origin::Producer, path: &str, args: &[&str]) -> anyhow::Result<Vec<u64>> {
 	use crate::args::{Command, Invocation};
 
 	let dir = tempfile::tempdir().unwrap();
@@ -305,18 +305,21 @@ async fn exported(origin: &moq_net::origin::Producer, path: &str, args: &[&str])
 	let subscribe = Subscribe::new(moq_mux::Source::new(consumer, resolved), CatalogFormat::Hang, args);
 	let mut written = Vec::new();
 	match subscribe.args.format {
-		SubscribeFormat::Fmp4 => subscribe.write_fmp4(&mut written).await.unwrap(),
-		SubscribeFormat::H264 => subscribe.write_h264(&mut written).await.unwrap(),
+		SubscribeFormat::Fmp4 => subscribe.write_fmp4(&mut written).await?,
+		SubscribeFormat::Mkv => subscribe.write_mkv(&mut written).await?,
+		SubscribeFormat::Flv => subscribe.write_flv(&mut written).await?,
+		SubscribeFormat::H264 => subscribe.write_h264(&mut written).await?,
 		_ => {
-			subscribe.run().await.unwrap();
+			subscribe.run().await?;
 			written = std::fs::read(output).unwrap();
 		}
 	}
-	named(&written)
+	Ok(named(&written))
 }
 
 /// An export reads a whole recording however long its server has been up, although every group but
-/// the newest was superseded as the server opened the track. `--max-delay` still joins live.
+/// the newest was superseded as the server opened the track. `--max-delay` still joins live, as
+/// `--delay` does, which paces what it writes when above zero.
 #[tokio::test(start_paused = true)]
 async fn an_export_reads_a_recording_from_the_start() {
 	// Longer than the 30 s a media track is kept by default.
@@ -349,14 +352,38 @@ async fn an_export_reads_a_recording_from_the_start() {
 	let whole: Vec<u64> = (0..FRAMES).collect();
 	for uptime in [0, 1, 35, 3600] {
 		kio::clock::sleep(Duration::from_secs(uptime)).await;
-		for format in ["fmp4", "mp4", "h264"] {
-			let read = exported(&origin, "vod", &[format]).await;
+		for (format, live) in [
+			("fmp4", ["--max-delay", "500ms"]),
+			("mp4", ["--max-delay", "500ms"]),
+			("h264", ["--max-delay", "500ms"]),
+			("mkv", ["--delay", "0s"]),
+			("flv", ["--delay", "0s"]),
+		] {
+			let started = kio::clock::now();
+			let read = exported(&origin, "vod", &[format]).await.unwrap();
 			assert_eq!(read, whole, "{format}, {uptime} s later");
-			let live = exported(&origin, "vod", &[format, "--max-delay", "500ms"]).await;
+			assert!(
+				started.elapsed() < Duration::from_secs(5),
+				"{format} was paced: {:?}",
+				started.elapsed()
+			);
+			let live = exported(&origin, "vod", &[&[format][..], &live].concat())
+				.await
+				.unwrap();
 			assert_eq!(
 				live,
 				whole[whole.len() - GOP as usize..],
 				"{format} live, {uptime} s later"
+			);
+		}
+		// The last group was sent whole, so all of it but its last frame is older than the delay.
+		for format in ["mkv", "flv"] {
+			let err = exported(&origin, "vod", &[format, "--delay", "500ms"])
+				.await
+				.unwrap_err();
+			assert!(
+				matches!(err.downcast_ref(), Some(moq_mux::Error::EmptyTrack { .. })),
+				"{format} paced, {uptime} s later: {err}"
 			);
 		}
 	}
@@ -364,13 +391,20 @@ async fn an_export_reads_a_recording_from_the_start() {
 }
 
 /// An export of a live broadcast starts at the oldest group held and catches up to the live edge.
-/// `--max-delay` still joins at the live edge.
+/// `--max-delay` and `--delay` still join at the live edge.
 #[tokio::test(start_paused = true)]
 async fn an_export_records_a_live_broadcast_from_the_oldest_group() {
 	const JOINED: u64 = 10 * GOP;
 	const FRAMES: u64 = 15 * GOP;
 
-	for (args, start) in [(&["fmp4"][..], 0), (&["fmp4", "--max-delay", "500ms"], JOINED - GOP)] {
+	for (args, start) in [
+		(&["fmp4"][..], 0),
+		(&["fmp4", "--max-delay", "500ms"], JOINED - GOP),
+		(&["mkv"], 0),
+		(&["mkv", "--delay", "0s"], JOINED - GOP),
+		(&["flv"], 0),
+		(&["flv", "--delay", "0s"], JOINED - GOP),
+	] {
 		let origin = moq_tokio::origin::spawn();
 		let route = origin.route("live", moq_net::origin::RouteOptions::hidden()).unwrap();
 		let (mut catalog, mut media) = numbered_track(route.broadcast(), Some(hang::container::MAX_AGE));
@@ -390,7 +424,7 @@ async fn an_export_records_a_live_broadcast_from_the_oldest_group() {
 			media.finish().unwrap()
 		};
 		let (read, _media) = tokio::join!(exported(&origin, "live", args), rest);
-		assert_eq!(read, (start..FRAMES).collect::<Vec<_>>(), "{args:?}");
+		assert_eq!(read.unwrap(), (start..FRAMES).collect::<Vec<_>>(), "{args:?}");
 	}
 }
 

@@ -668,6 +668,17 @@ impl ExportSource {
 		}
 	}
 
+	/// Whether a pending read waits on media yet to be published, having read everything up to
+	/// the publisher's largest, or nothing is left to read. Wakes `waiter` once a `false` may
+	/// change.
+	pub(crate) fn caught_up(&mut self, waiter: &kio::Waiter) -> bool {
+		match &mut self.state {
+			SourceState::Requesting(_) => false,
+			SourceState::Active(active) => active.consumer.caught_up(waiter),
+			SourceState::Ended | SourceState::Lost => true,
+		}
+	}
+
 	/// Read normalized media or a clean group boundary.
 	pub fn poll_event(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<Event>>> {
 		loop {

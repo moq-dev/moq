@@ -1374,8 +1374,8 @@ pub struct ContainerSink {
 	/// The staleness budget (`--max-delay`) of a format without a release delay, or `None` to read
 	/// from the start.
 	pub max_delay: Option<Duration>,
-	/// How far behind the source `ts`, `flv` and `mkv` run (`--delay`), or `None` to size it from
-	/// the source.
+	/// How far behind the source `ts`, `flv` and `mkv` run (`--delay`). `None` sizes it from the
+	/// source for `ts`, and reads `flv` and `mkv` from the start unpaced.
 	pub delay: Option<Duration>,
 	/// How long to wait for the broadcast to come back (`ts` only).
 	pub follow: Duration,
@@ -1453,12 +1453,14 @@ impl Container {
 #[derive(usage_rs::Args, Clone)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 pub struct Buffered {
-	/// How long after its decode time each frame is written (e.g. `500ms`); frames a stall made
-	/// late are dropped, while a source that pauses past it re-anchors the output a delay behind
-	/// its frames after the pause. The same delay bounds source staleness. Zero writes each frame as soon as it is read and
+	/// Join live instead, writing each frame this long after its decode time (e.g. `500ms`); frames
+	/// a stall made late are dropped, while a source that pauses past it re-anchors the output a
+	/// delay behind its frames after the pause. The same delay bounds source staleness, and it must
+	/// exceed the `delay` and `jitter` the source's catalog declares: a source sent in bursts, such as
+	/// HLS segments, needs more than a segment. Zero writes each frame as soon as it is read and
 	/// drops none as late, but still skips a stalled group once a newer one is ready.
-	/// Omit it to wait as long as the source needs: 500ms past the largest `delay` and `jitter` its
-	/// catalog declares, so a source sent in bursts, such as HLS segments, goes out whole.
+	/// Omit it to read from the start unpaced: a whole recording, or a live broadcast from the oldest
+	/// group still held.
 	#[usage(long)]
 	pub delay: Option<moq_tokio::cli::Duration>,
 	/// An older spelling of the staleness setting.

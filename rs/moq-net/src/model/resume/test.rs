@@ -7348,6 +7348,37 @@ fn a_front_reader_answers_for_its_serving_copy() {
 	assert!(sub.places_as_upstream(&noop));
 }
 
+/// A front's reader hears the answer of the route serving it: none while a failed route may be
+/// replaced, then the replacement's.
+#[test]
+fn a_front_reader_hears_each_routes_answer() {
+	let noop = kio::Waiter::noop();
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let mut sub = history(&logical);
+	assert!(sub.poll_answered(&noop).is_pending(), "no copy serves");
+
+	let a = received_copy();
+	a.await_edge();
+	routes.serve(a.consume());
+	assert!(sub.poll_answered(&noop).is_pending(), "the route has not answered");
+	a.answer_edge();
+	assert!(matches!(sub.poll_answered(&noop), Poll::Ready(Ok(None))));
+
+	a.abort(Error::Transport("lost".into())).unwrap();
+	assert!(sub.poll_answered(&noop).is_pending(), "another route may take over");
+	let b = received_copy();
+	b.await_edge();
+	routes.serve(b.consume());
+	assert!(sub.poll_answered(&noop).is_pending(), "the new route has not answered");
+	b.report_largest(Position::group(3), false);
+	b.answer_edge();
+	assert!(matches!(
+		sub.poll_answered(&noop),
+		Poll::Ready(Ok(Some(Position { group: 3, frame: 0 })))
+	));
+}
+
 /// A placed live join with no `max` is asked as the join it is, placed where it was, never
 /// as a time start; one the copy's end leaves empty keeps none.
 #[test]

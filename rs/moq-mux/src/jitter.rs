@@ -84,6 +84,12 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 		resized
 	}
 
+	/// [`Engine::merging`], for a buffer with no replacement started.
+	pub fn merging(mut self) -> Self {
+		self.active = self.active.merging();
+		self
+	}
+
 	#[cfg(test)]
 	pub fn replay(mut self) -> Self {
 		self.active = self.active.replay();
@@ -691,7 +697,8 @@ pub(crate) enum Push {
 ///
 /// A zero delay holds nothing and drops nothing: each frame goes out as soon as it is
 /// read, ordered only among the frames read together, unless the caller holds it behind a
-/// track whose decode times are not yet known ([`Engine::hold_behind`]).
+/// track whose decode times are not yet known ([`Engine::hold_behind`]) or merges the tracks
+/// ([`Engine::merging`]).
 ///
 /// A caller reads a track only while it is not [`Buffer::full`], so a backlog stays in the
 /// source and goes out as it falls due, rather than being queued here whole first.
@@ -754,6 +761,20 @@ pub(crate) struct Engine<K, T> {
 	hold: Option<Hold<K>>,
 	/// The tracks an acquisition waits for past two delays, up to their span ([`Self::await_held`]).
 	awaited: Option<Hold<K>>,
+	/// Whether the tracks are merged by decode time alone ([`Self::merging`]).
+	merge: Merge,
+}
+
+/// Whether an [`Engine`] merges its tracks by decode time, however far apart they are read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Merge {
+	/// Frames go out on the clock, or as they are read without a delay.
+	Off,
+	/// The earliest frame queued goes out.
+	Flowing,
+	/// A track with nothing queued may still read an earlier frame, so none goes out while the
+	/// others read on within their budget.
+	Held,
 }
 
 /// Tracks whose next frames may decode before what the others queued after their last
@@ -1377,7 +1398,39 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			failed: None,
 			hold: None,
 			awaited: None,
+			merge: Merge::Off,
 		}
+	}
+
+	/// Merge the tracks by decode time without a delay, for media read faster or slower than it
+	/// plays: every frame shares one timeline, whenever it was read, and none is dropped. The
+	/// caller says when a track still owes an earlier frame ([`Self::hold_merge`]).
+	pub fn merging(mut self) -> Self {
+		debug_assert!(self.delay.is_zero(), "a merge runs on no clock");
+		self.merge = Merge::Flowing;
+		self
+	}
+
+	/// Whether the tracks are merged ([`Self::merging`]).
+	pub fn merges(&self) -> bool {
+		self.merge != Merge::Off
+	}
+
+	/// While merging, hold every frame back when a track with nothing queued may still read one
+	/// that decodes `earlier`, until a track fills its byte budget. Returns whether that changed,
+	/// after which [`Self::full`] answers anew: a held track reads on.
+	pub fn hold_merge(&mut self, earlier: bool) -> bool {
+		let merge = match (self.merge, earlier) {
+			(Merge::Off, _) => return false,
+			(_, true) => Merge::Held,
+			(_, false) => Merge::Flowing,
+		};
+		std::mem::replace(&mut self.merge, merge) != merge
+	}
+
+	/// Whether the merge keeps every frame back: held, with no track at its byte budget.
+	fn merge_held(&self) -> bool {
+		self.merge == Merge::Held && self.tracks.values().all(|track| track.bytes < self.max_bytes)
 	}
 
 	/// How long past its decode time each frame is held.
@@ -1631,6 +1684,10 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	/// regresses behind frames still acquiring ends that acquisition first ([`Self::push`]). Without
 	/// a delay nothing is held or late, so an unmarked step costs nothing there.
 	fn jumps(&self, key: &K, arrival: &Arrival<T>) -> bool {
+		// A merge has one timeline, on which a restart is only a later decode time.
+		if self.merges() {
+			return false;
+		}
 		let (Some(clock), Some(track)) = (self.clock, self.tracks.get(key)) else {
 			return false;
 		};
@@ -2365,6 +2422,10 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	fn deadline(&self, clock: &Clock, decode: Decode) -> Option<Instant> {
 		// Signed, since a frame can decode before the one that anchored the clock.
 		let since = decode.as_nanos() - clock.base.as_nanos();
+		// Nothing is due at any instant in a merge, whose media may start before any we can name.
+		if self.merges() {
+			return Some(clock.anchor);
+		}
 		offset(
 			clock.anchor,
 			since + (since as f64 * clock.drift) as i128 + self.delay.as_nanos() as i128,
@@ -2485,6 +2546,9 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			let front = self
 				.front_available(held)
 				.map(|(deadline, key)| (deadline, key.clone()));
+			if self.merge_held() {
+				return Poll::Pending;
+			}
 			if let Some((deadline, key)) = &front
 				&& (self.delay.is_zero() || now >= *deadline)
 			{
@@ -2756,6 +2820,10 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		// budget until the hold's span releases that front.
 		if self.front_held(stored, track) {
 			return acquiring + track.bytes >= self.max_bytes;
+		}
+		// So does a track whose merge is held, for the track it waits on.
+		if self.merge == Merge::Held {
+			return track.bytes >= self.max_bytes;
 		}
 		let now = kio::clock::now();
 		if self.delay.is_zero() || *first <= now || acquiring + track.bytes >= self.max_bytes {

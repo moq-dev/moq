@@ -2048,11 +2048,33 @@ impl Reader {
 	}
 
 	pub(super) fn poll_finished(&mut self, waiter: &kio::Waiter) -> Poll<Result<Position>> {
+		self.poll_copy(
+			waiter,
+			|reader| {
+				reader.learn_end(Some(waiter));
+				reader.declared
+			},
+			|sub| sub.poll_finished(waiter),
+		)
+	}
+
+	/// The serving route's answer to the subscription; see [`track::Subscriber::poll_answered`].
+	pub(super) fn poll_answered(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Position>>> {
+		self.poll_copy(waiter, |_| None, |sub| sub.poll_answered(waiter))
+	}
+
+	/// What `poll` reads of the serving copy, unless the reader `knows` it already. A failed copy
+	/// says nothing while the front may still replace it.
+	fn poll_copy<T>(
+		&mut self,
+		waiter: &kio::Waiter,
+		knows: impl Fn(&mut Self) -> Option<T>,
+		poll: impl Fn(&mut track::Subscriber) -> Poll<Result<T>>,
+	) -> Poll<Result<T>> {
 		loop {
 			self.sync(waiter);
-			self.learn_end(Some(waiter));
-			if let Some(end) = self.declared {
-				return Poll::Ready(Ok(end));
+			if let Some(known) = knows(self) {
+				return Poll::Ready(Ok(known));
 			}
 			let groups = self.groups;
 			let concluded = self.route.end();
@@ -2062,8 +2084,8 @@ impl Reader {
 			let serving = self.generation;
 			if let Some(copy) = self.copies.last_mut().filter(|copy| Some(copy.generation) == serving) {
 				match copy.poll_ready(groups, waiter) {
-					Poll::Ready(Ok(sub)) => match sub.poll_finished(waiter) {
-						Poll::Ready(Ok(fin)) => return Poll::Ready(Ok(fin)),
+					Poll::Ready(Ok(sub)) => match poll(sub) {
+						Poll::Ready(Ok(read)) => return Poll::Ready(Ok(read)),
 						// Only a delivery failure waits for the front to replace its copy.
 						Poll::Ready(Err(err)) if !err.retryable() || concluded.is_some() => {
 							return Poll::Ready(Err(err));

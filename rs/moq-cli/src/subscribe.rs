@@ -658,11 +658,11 @@ impl Subscribe {
 		match self.args.format {
 			SubscribeFormat::Fmp4 => self.write_fmp4(tokio::io::stdout()).await,
 			SubscribeFormat::Mp4 => self.run_mp4().await,
-			SubscribeFormat::Mkv => self.run_mkv().await,
+			SubscribeFormat::Mkv => self.write_mkv(tokio::io::stdout()).await,
 			SubscribeFormat::H264 => self.write_h264(tokio::io::stdout()).await,
 			SubscribeFormat::H265 => self.write_h265(tokio::io::stdout()).await,
 			SubscribeFormat::Ts => self.run_ts().await,
-			SubscribeFormat::Flv => self.run_flv().await,
+			SubscribeFormat::Flv => self.write_flv(tokio::io::stdout()).await,
 		}
 	}
 
@@ -749,19 +749,14 @@ impl Subscribe {
 		Ok(ended?)
 	}
 
-	async fn run_mkv(mut self) -> anyhow::Result<()> {
-		let mut stdout = tokio::io::stdout();
-
+	async fn write_mkv(mut self, mut stdout: impl tokio::io::AsyncWrite + Unpin) -> anyhow::Result<()> {
 		// Mkv writes EBML + an unknown-size Segment header, then each frame's block
 		// inside unknown-size Clusters. Avc3/Hev1 sources are transcoded to avc1/hvc1
 		// shape internally (synthesizing avcC/hvcC from inline parameter sets).
 		let stream = self.stream().await?;
 		let mut mkv = moq_mux::container::mkv::Export::new(self.source, stream)
+			.with_delay(buffered(self.args.delay))
 			.with_fragment_duration(self.args.fragment_duration);
-		mkv = match self.args.delay {
-			Some(delay) => mkv.with_delay(released(delay)),
-			None => mkv.with_auto_delay(),
-		};
 
 		while let Some(chunk) = mkv.next().await? {
 			stdout.write_all(&chunk).await?;
@@ -948,19 +943,13 @@ impl Subscribe {
 		replaced(end)
 	}
 
-	async fn run_flv(mut self) -> anyhow::Result<()> {
-		let mut stdout = tokio::io::stdout();
-
+	async fn write_flv(mut self, mut stdout: impl tokio::io::AsyncWrite + Unpin) -> anyhow::Result<()> {
 		// FLV emits the file header plus AVC/AAC sequence headers, then one tag per
 		// frame interleaved by timestamp. Avc3 sources are transcoded to avc1 shape
 		// internally (synthesizing avcC from inline parameter sets). Only H.264 video
 		// and AAC audio are supported; `fragment_duration` does not apply to FLV.
 		let stream = self.stream().await?;
-		let mut flv = moq_mux::container::flv::Export::new(self.source, stream);
-		flv = match self.args.delay {
-			Some(delay) => flv.with_delay(released(delay)),
-			None => flv.with_auto_delay(),
-		};
+		let mut flv = moq_mux::container::flv::Export::new(self.source, stream).with_delay(buffered(self.args.delay));
 
 		while let Some(chunk) = flv.next().await? {
 			stdout.write_all(&chunk).await?;
@@ -1054,10 +1043,15 @@ mod tests {
 	}
 }
 
+/// The delay of an `mkv` or `flv` export: `--delay` behind live, or from the start unpaced without it.
+fn buffered(delay: Option<Duration>) -> Delay {
+	delay.map_or(Delay::default().with_max(None), released)
+}
+
 /// The delay of an export that holds frames for `delay`, then releases them.
 #[expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
-fn released(delay: Duration) -> moq_mux::container::Delay {
-	moq_mux::container::Delay::default().with_min(delay).with_max(delay)
+fn released(delay: Duration) -> Delay {
+	Delay::default().with_min(delay).with_max(delay)
 }
 
 #[cfg(test)]

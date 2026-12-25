@@ -2321,6 +2321,41 @@ test("a front's reader places a live join from an answer its copy recorded befor
 	expect(drain(sub)).toEqual([4n, 3n]);
 });
 
+// A front's reader hears the answer of the route serving it: none while a failed route may be replaced,
+// then the replacement's. Mirrors the Rust `a_front_reader_hears_each_routes_answer`.
+test("a front reader hears each route's answer", async () => {
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const [ta, tb] = [copy(a), copy(b)];
+	for (const { producer } of [ta, tb]) {
+		hooks.receiveTrack(producer);
+		hooks.awaitEdge(producer);
+	}
+	const front = new Front();
+	const sub = front.consumer.track("seq").subscribe();
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	});
+	const first = sub.answered();
+	expect(await isPending(first)).toBe(true);
+	front.serve(a.consume());
+	await settle();
+	expect(await isPending(first)).toBe(true);
+	hooks.answerEdge(ta.producer);
+	expect(await first).toBeUndefined();
+
+	front.serve(b.consume());
+	await settle();
+	const second = sub.answered();
+	expect(await isPending(second)).toBe(true);
+	hooks.reportedLargest(tb.producer, { group: 3n, frame: 0 }, false);
+	hooks.answerEdge(tb.producer);
+	expect(await second).toEqual({ group: 3n, frame: 0 });
+});
+
 // Mirrors the Rust `Reader::exhausted`: the serving copy judges the window from its resume point,
 // and a group under it the local floor keeps out stays owed.
 test("a bounded read through routes ends once its window is read, across a route change", async () => {

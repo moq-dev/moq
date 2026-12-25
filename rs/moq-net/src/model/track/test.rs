@@ -1355,6 +1355,66 @@ fn an_idle_copy_forgets_its_answered_edge() {
 	assert!(reader.knows_edge(&noop));
 }
 
+/// A subscriber hears the publisher's answer: at once on a local track, else once the upstream says
+/// where the live edge is, though the track holds no group for [`Subscriber::poll_largest`] to report.
+#[test]
+fn answered_reports_an_empty_track() {
+	let noop = kio::Waiter::noop();
+	let local = track_producer("test", Info::default());
+	let mut reader = local.subscribe(replay());
+	assert!(matches!(reader.poll_answered(&noop), Poll::Ready(Ok(None))));
+
+	let mut copy = track_producer("test", Info::default());
+	copy.await_edge();
+	let mut reader = copy.subscribe(replay()).ordered();
+	let (flag, waiter) = Flag::waiter();
+	assert!(reader.poll_answered(&waiter).is_pending());
+	copy.set_live(None, None, Some(0)).unwrap();
+	copy.answer_edge();
+	assert!(flag.take(), "the answer wakes it");
+	assert!(matches!(reader.poll_answered(&noop), Poll::Ready(Ok(None))));
+	assert!(reader.poll_largest(&noop).is_pending(), "no group to report");
+
+	// Asked again, it names the largest by then, whatever `poll_largest` reported.
+	copy.report_largest(Position { group: 4, frame: 2 }, false);
+	assert!(reader.poll_largest(&noop).is_ready());
+	let answer = reader.poll_answered(&noop);
+	assert!(
+		matches!(answer, Poll::Ready(Ok(Some(Position { group: 4, frame: 2 })))),
+		"{answer:?}"
+	);
+}
+
+/// A track that ends unanswered counts as answered, and one that fails says why.
+#[test]
+fn an_unanswered_track_ends_or_fails() {
+	let noop = kio::Waiter::noop();
+	let unanswered = || {
+		let copy = track_producer("test", Info::default());
+		copy.await_edge();
+		let reader = copy.subscribe(replay());
+		(copy, reader)
+	};
+	let (copy, mut reader) = unanswered();
+	let _finished = copy.finish().unwrap();
+	assert!(matches!(reader.poll_answered(&noop), Poll::Ready(Ok(None))));
+
+	let (copy, mut reader) = unanswered();
+	let (flag, waiter) = Flag::waiter();
+	assert!(reader.poll_answered(&waiter).is_pending());
+	copy.abort(Error::Stream(StreamError::NotSupported)).unwrap();
+	assert!(flag.take(), "the abort wakes it");
+	let failed = reader.poll_answered(&noop);
+	assert!(
+		matches!(failed, Poll::Ready(Err(Error::Stream(StreamError::NotSupported)))),
+		"{failed:?}"
+	);
+
+	let (copy, mut reader) = unanswered();
+	drop(copy);
+	assert!(matches!(reader.poll_answered(&noop), Poll::Ready(Err(Error::Dropped))));
+}
+
 /// A copy from before lite-07 learns the edge from its first group's first frame, which
 /// wakes a reader parked on the edge while the group was a frameless header. The reader
 /// polls again inside each wake, so a wake that fires before the group counts as started
