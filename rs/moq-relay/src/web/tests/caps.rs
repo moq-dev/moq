@@ -3,15 +3,11 @@ use super::*;
 #[tokio::test]
 async fn capped_grant_requires_a_metered_connection() {
 	kio::clock::host_time();
-	let dir = TempDir::new().unwrap();
-	let (_, cert, _) = make_certs(&dir);
-	let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(cert).unwrap()).unwrap();
 	let mut config = Config::default();
 	config.http.listen = Some("127.0.0.1:0".parse().unwrap());
 	config.ws = true;
 	let (auth, mut admissions) = crate::auth::Auth::embedded("test");
-	let cluster = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
-	let web = Builder::new(auth, cluster, certificates, config)
+	let web = Builder::new(auth, spawn_cluster(), certificates(), config)
 		.build()
 		.bind()
 		.unwrap();

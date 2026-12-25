@@ -1346,20 +1346,10 @@ mod tests {
 	/// The state an acceptor built outside [`Web::serve`] hands a `tls://` session.
 	#[cfg(any(unix, windows))]
 	fn acceptor_state() -> Arc<WebState> {
-		let cluster = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
-		let cert = (|| -> std::result::Result<_, rcgen::Error> {
-			let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-			let mut params = rcgen::CertificateParams::new(vec!["localhost".into()])?;
-			params.serial_number = Some(1u64.into());
-			let cert = params.self_signed(&signing_key)?;
-			Ok(rcgen::CertifiedKey { cert, signing_key })
-		})()
-		.unwrap();
-		let certificates = moq_tokio::tls::Certificates::from_pem(cert.cert.pem().as_bytes()).unwrap();
 		Builder::new(
-			crate::auth::Auth::refuse("test"),
-			cluster,
-			certificates,
+			auth::Auth::refuse("test"),
+			spawn_cluster(),
+			certificates(),
 			Config::default(),
 		)
 		.build()
@@ -1370,167 +1360,75 @@ mod tests {
 	use tempfile::TempDir;
 	use tokio::io::{AsyncRead, AsyncWrite};
 
+	/// Every granted route's status: refused by auth, granted only publishing, and read. Each answer
+	/// is private and cannot be sniffed, and waits on nothing once the origin is synced. A refusal
+	/// counts under its reason and never as a request, and a group its track's max age has dropped is
+	/// gone, which is a 404 rather than a 500.
 	#[tokio::test(start_paused = true)]
-	async fn authenticated_http_responses_are_private_and_cannot_be_sniffed() {
-		let dir = TempDir::new().unwrap();
-		let (_, cert, _) = make_certs(&dir);
-		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(cert).unwrap()).unwrap();
-		let auth = crate::auth::Config {
-			public_subscribe: vec![moq_auth::Prefix::all()],
+	async fn http_routes_answer_by_grant_and_status() {
+		use crate::refusals::RefusalKind;
+		const PAYLOAD: &[u8] = b"<!doctype html><script>alert(1)</script>";
+		const BYTES: Option<&str> = Some("application/octet-stream");
+		const TEXT: Option<&str> = Some("text/plain; charset=utf-8");
+		type Row = (&'static str, StatusCode, Option<&'static str>);
+		const REFUSED: &[Row] = &[
+			("/fetch/room/video", StatusCode::UNAUTHORIZED, None),
+			("/announced/room", StatusCode::UNAUTHORIZED, None),
+		];
+		const READ: &[Row] = &[
+			("/fetch/room/video?group=0", StatusCode::OK, BYTES),
+			("/fetch/room/video", StatusCode::OK, BYTES),
+			("/fetch/room/video?group=1", StatusCode::NOT_FOUND, None),
+			("/fetch/room/video?group=invalid", StatusCode::BAD_REQUEST, None),
+			("/fetch/room/aged?group=0", StatusCode::NOT_FOUND, None),
+			("/fetch/missing/video", StatusCode::NOT_FOUND, None),
+			("/announced/room", StatusCode::OK, TEXT),
+			("/announced", StatusCode::OK, TEXT),
+		];
+		let publishers = crate::auth::Config {
+			public_publish: vec![moq_auth::Prefix::all()],
 			..Default::default()
 		}
 		.init("test", &moq_tokio::tls::Connect::default(), false)
 		.unwrap();
-		let cluster = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
-		let broadcast = cluster
-			.origin
-			.route("room", moq_net::origin::RouteOptions::default())
-			.unwrap();
-		let track = broadcast
-			.broadcast()
-			.create_track(
-				"video",
-				moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI),
-			)
-			.unwrap();
-		const PAYLOAD: &[u8] = b"<!doctype html><script>alert(1)</script>";
-		let group = track
-			.append_group(Frame::new(
-				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				PAYLOAD,
-			))
-			.unwrap();
-		group.finish().unwrap();
-		let mut refused = Builder::new(
-			auth::Auth::refuse("test"),
-			cluster.clone(),
-			certificates.clone(),
-			Config::default(),
-		)
-		.build()
-		.routes();
-		for path in ["/fetch/room/video", "/announced/room"] {
-			let mut request = http::Request::builder().uri(path).body(Body::empty()).unwrap();
-			request
-				.extensions_mut()
-				.insert(ConnectInfo("127.0.0.1:1234".parse::<net::SocketAddr>().unwrap()));
-			let response = refused.call(request).await.unwrap();
-			assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-			assert_eq!(response.headers()[http::header::CACHE_CONTROL], "private, no-store");
-			assert_eq!(response.headers()[http::header::X_CONTENT_TYPE_OPTIONS], "nosniff");
-		}
-		let web = Builder::new(auth, cluster, certificates, Config::default()).build();
-		let mut routes = web.routes();
-		for (path, expected, content_type) in [
-			(
-				"/fetch/room/video?group=0",
-				StatusCode::OK,
-				Some("application/octet-stream"),
-			),
-			("/fetch/room/video?group=1", StatusCode::NOT_FOUND, None),
-			("/fetch/room/video?group=invalid", StatusCode::BAD_REQUEST, None),
-			("/announced/room", StatusCode::OK, Some("text/plain; charset=utf-8")),
-			("/announced", StatusCode::OK, Some("text/plain; charset=utf-8")),
+		for (auth, refused, rows) in [
+			(auth::Auth::refuse("test"), Some(RefusalKind::Refused), REFUSED),
+			(publishers, Some(RefusalKind::Forbidden), REFUSED),
+			(readers(), None, READ),
 		] {
-			let mut request = http::Request::builder().uri(path).body(Body::empty()).unwrap();
-			request
-				.extensions_mut()
-				.insert(ConnectInfo("127.0.0.1:1234".parse::<net::SocketAddr>().unwrap()));
-			let response = routes.call(request).await.unwrap();
-			assert_eq!(response.status(), expected, "{path}");
-			assert_eq!(
-				response.headers().get(http::header::CACHE_CONTROL).unwrap(),
-				"private, no-store",
-				"{path}"
-			);
-			assert_eq!(
-				response.headers().get(http::header::X_CONTENT_TYPE_OPTIONS).unwrap(),
-				"nosniff",
-				"{path}"
-			);
-			if let Some(content_type) = content_type {
-				assert_eq!(
-					response.headers().get(http::header::CONTENT_TYPE).unwrap(),
-					content_type,
-					"{path}"
-				);
+			let mut cluster = spawn_cluster();
+			cluster.stats = moq_net::stats::Registry::new(Default::default());
+			let (room, _video) = publish(&cluster, PAYLOAD);
+			// Group 0 can only present until group 1 starts at 1s, a full second behind the 2s
+			// edge: past the 500ms max age, so it is no longer served.
+			let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
+			let info = info.with_max_age(std::time::Duration::from_millis(500));
+			let aged = room.broadcast().create_track("aged", info).unwrap();
+			for millis in [0, 1000, 2000] {
+				let at = moq_net::Timestamp::from_millis(millis).unwrap();
+				aged.append_group(Frame::new(at, PAYLOAD)).unwrap().finish().unwrap();
 			}
-			if path == "/fetch/room/video?group=0" {
-				assert_eq!(
-					axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap(),
-					PAYLOAD
-				);
+			let web = Builder::new(auth, cluster, certificates(), Config::default()).build();
+			let now = kio::clock::now();
+			for (uri, expected, content_type) in rows {
+				let response = read(&web, uri).await;
+				let headers = response.headers();
+				assert_eq!(response.status(), *expected, "{uri}");
+				assert_eq!(headers[http::header::CACHE_CONTROL], "private, no-store", "{uri}");
+				assert_eq!(headers[http::header::X_CONTENT_TYPE_OPTIONS], "nosniff", "{uri}");
+				if let Some(content_type) = content_type {
+					assert_eq!(headers[http::header::CONTENT_TYPE], content_type, "{uri}");
+				}
+				if *content_type == BYTES {
+					assert_eq!(body(response).await, PAYLOAD, "{uri}");
+				}
 			}
-		}
-	}
-
-	#[tokio::test(start_paused = true)]
-	async fn http_refusals_count_at_both_endpoints() {
-		use crate::refusals::RefusalKind;
-		let dir = TempDir::new().unwrap();
-		let (_, cert, _) = make_certs(&dir);
-		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(cert).unwrap()).unwrap();
-		for fetch in [false, true] {
-			for publish_only in [false, true] {
-				let auth = if publish_only {
-					crate::auth::Config {
-						public_publish: vec![moq_auth::Prefix::all()],
-						..Default::default()
-					}
-					.init("test", &moq_tokio::tls::Connect::default(), false)
-					.unwrap()
-				} else {
-					auth::Auth::refuse("test")
-				};
-				let cluster = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
-				let web = Builder::new(auth, cluster, certificates.clone(), Config::default()).build();
-				let state = web.state;
-				let remote = ConnectInfo("127.0.0.1:1234".parse().unwrap());
-				let status = if fetch {
-					serve_fetch(
-						Path("room/video".to_owned()),
-						Query(FetchParams {
-							auth: AuthQuery { jwt: None },
-							group: FetchGroup::Latest,
-						}),
-						None,
-						None,
-						remote,
-						"/fetch/room/video".parse().unwrap(),
-						http::HeaderMap::new(),
-						State(state.clone()),
-					)
-					.await
-					.map(|_| ())
-					.into_response()
-					.status()
-				} else {
-					serve_announced(
-						Some(Path("room".to_owned())),
-						Query(AuthQuery { jwt: None }),
-						None,
-						None,
-						remote,
-						"/announced/room".parse().unwrap(),
-						http::HeaderMap::new(),
-						State(state.clone()),
-					)
-					.await
-					.map(|_| ())
-					.into_response()
-					.status()
-				};
-				assert_eq!(status, StatusCode::UNAUTHORIZED);
-				let reason = if publish_only {
-					RefusalKind::Forbidden
-				} else {
-					RefusalKind::Refused
-				};
-				assert_eq!(
-					state.cluster.shared.refusals.count(reason),
-					1,
-					"fetch={fetch}, publish_only={publish_only}"
-				);
+			assert_eq!(kio::clock::now(), now, "a synced origin answers at once");
+			if let Some(reason) = refused {
+				assert_eq!(web.state.cluster.shared.refusals.count(reason), rows.len() as u64);
+				let sessions = web.state.cluster.stats.snapshot().sessions();
+				let requests: u64 = sessions.iter().map(|(_, presence)| presence.requests).sum();
+				assert_eq!(requests, 0, "a refused read is not an admitted request");
 			}
 		}
 	}
@@ -1538,9 +1436,6 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn http_refusals_keep_the_deciders_root_and_tier() {
 		use moq_net::stats::{Registry, Report};
-		let dir = TempDir::new().unwrap();
-		let (_, cert, _) = make_certs(&dir);
-		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(cert).unwrap()).unwrap();
 		let (auth, mut admissions) = auth::Auth::embedded("test");
 		let decider = tokio::spawn(crate::task::boxed(async move {
 			for _ in 0..2 {
@@ -1552,38 +1447,12 @@ mod tests {
 			}
 		}));
 		let registry = Registry::new(Default::default());
-		let mut cluster = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
+		let mut cluster = spawn_cluster();
 		cluster.shared_mut().refusals = crate::refusals::Refusals::new(&registry);
-		let state = Builder::new(auth, cluster, certificates, Config::default())
-			.build()
-			.state;
-		let fetched = serve_fetch(
-			Path("room/video".to_owned()),
-			Query(FetchParams {
-				auth: AuthQuery { jwt: None },
-				group: FetchGroup::Latest,
-			}),
-			None,
-			None,
-			ConnectInfo("127.0.0.1:1234".parse().unwrap()),
-			"/fetch/room/video".parse().unwrap(),
-			http::HeaderMap::new(),
-			State(state.clone()),
-		)
-		.await;
-		assert!(fetched.is_err(), "fetch was admitted");
-		let announced = serve_announced(
-			Some(Path("room".to_owned())),
-			Query(AuthQuery { jwt: None }),
-			None,
-			None,
-			ConnectInfo("127.0.0.1:1234".parse().unwrap()),
-			"/announced/room".parse().unwrap(),
-			http::HeaderMap::new(),
-			State(state.clone()),
-		)
-		.await;
-		assert!(announced.is_err(), "announced was admitted");
+		let web = Builder::new(auth, cluster, certificates(), Config::default()).build();
+		for uri in ["/fetch/room/video", "/announced/room"] {
+			assert_eq!(read(&web, uri).await.status(), StatusCode::UNAUTHORIZED, "{uri}");
+		}
 		decider.await.unwrap();
 
 		let mut report = Report::default();
@@ -1599,9 +1468,6 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn http_fetch_meters_bytes_without_session_presence() {
 		use moq_net::stats::{Registry, Report, Tier};
-		let dir = TempDir::new().unwrap();
-		let (_, cert, _) = make_certs(&dir);
-		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(cert).unwrap()).unwrap();
 		let (auth, mut admissions) = auth::Auth::embedded("test");
 		let decider = tokio::spawn(crate::task::boxed(async move {
 			let mut leases = Vec::new();
@@ -1609,99 +1475,38 @@ mod tests {
 				let admission = admissions.next().await.unwrap();
 				assert_eq!(admission.request.transport, moq_auth::Transport::Http);
 				let mut grant = moq_auth::Grant::new(moq_auth::Prefixes::new(), moq_auth::Prefix::all());
-				grant.tier = Some(
-					admission
-						.request
-						.query
-						.as_deref()
-						.unwrap()
-						.strip_prefix("tier=")
-						.unwrap()
-						.to_owned(),
-				);
+				let query = admission.request.query.as_deref().unwrap();
+				grant.tier = Some(query.split_once("tier=").unwrap().1.to_owned());
 				let (producer, consumer) = moq_auth::lease::Producer::new(grant);
 				leases.push(producer);
 				admission.grant(consumer);
 			}
 			leases
 		}));
-		let mut cluster = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
+		let mut cluster = spawn_cluster();
 		cluster.stats = Registry::new(Default::default());
-		let broadcast = cluster
-			.origin
-			.route("room", moq_net::origin::RouteOptions::default())
-			.unwrap();
-		let track = broadcast
-			.broadcast()
-			.create_track(
-				"video",
-				moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI),
-			)
-			.unwrap();
-		let group = track
-			.append_group(Frame::new(
-				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				b"hello".as_ref(),
-			))
-			.unwrap();
-		group.finish().unwrap();
-		let state = Builder::new(auth, cluster, certificates, Config::default())
-			.build()
-			.state;
+		let _published = publish(&cluster, b"hello");
+		let web = Builder::new(auth, cluster, certificates(), Config::default()).build();
+		let served = || -> u64 {
+			let traffic = web.state.cluster.stats.snapshot().traffic();
+			traffic.iter().map(|(_, _, traffic)| traffic.bytes).sum()
+		};
 		for tier in ["first", "second"] {
-			for selector in [FetchGroup::Num(0), FetchGroup::Latest] {
-				let mut served = serve_fetch(
-					Path("room/video".into()),
-					Query(FetchParams {
-						auth: AuthQuery { jwt: None },
-						group: selector,
-					}),
-					None,
-					None,
-					ConnectInfo("127.0.0.1:1234".parse().unwrap()),
-					format!("/fetch/room/video?tier={tier}").parse().unwrap(),
-					http::HeaderMap::new(),
-					State(state.clone()),
-				)
-				.await
-				.unwrap();
-				assert_eq!(served.next().await.unwrap().unwrap(), "hello");
-				assert!(served.next().await.unwrap().is_none());
-				served.end("done");
+			for group in ["group=0&", ""] {
+				let response = read(&web, &format!("/fetch/room/video?{group}tier={tier}")).await;
+				assert_eq!(body(response).await, "hello");
 			}
-			let before = state.cluster.stats.snapshot();
-			serve_announced(
-				Some(Path("room".into())),
-				Query(AuthQuery { jwt: None }),
-				None,
-				None,
-				ConnectInfo("127.0.0.1:1234".parse().unwrap()),
-				format!("/announced/room?tier={tier}").parse().unwrap(),
-				http::HeaderMap::new(),
-				State(state.clone()),
-			)
-			.await
-			.unwrap();
-			assert_eq!(
-				before
-					.traffic()
-					.iter()
-					.map(|(_, _, traffic)| traffic.bytes)
-					.sum::<u64>(),
-				state
-					.cluster
-					.stats
-					.snapshot()
-					.traffic()
-					.iter()
-					.map(|(_, _, traffic)| traffic.bytes)
-					.sum::<u64>(),
-				"announced serves no media"
-			);
+			let before = served();
+			let announced = read(&web, &format!("/announced/room?tier={tier}")).await;
+			assert_eq!(announced.status(), StatusCode::OK);
+			assert_eq!(before, served(), "announced serves no media");
 		}
 		let _leases = decider.await.unwrap();
 		let mut report = Report::default();
-		state.cluster.stats.report(&mut report, moq_net::clock::Instant::now());
+		web.state
+			.cluster
+			.stats
+			.report(&mut report, moq_net::clock::Instant::now());
 		assert_eq!(report.traffic.len(), 2);
 		assert_eq!(report.sessions.len(), 2);
 		for label in ["first", "second"] {
@@ -1728,17 +1533,7 @@ mod tests {
 	}
 
 	fn fetch_state() -> Arc<WebState> {
-		let dir = TempDir::new().unwrap();
-		let (_, cert, _) = make_certs(&dir);
-		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(cert).unwrap()).unwrap();
-		let auth = crate::auth::Config {
-			public_subscribe: vec![moq_auth::Prefix::all()],
-			..Default::default()
-		}
-		.init("test", &moq_tokio::tls::Connect::default(), false)
-		.unwrap();
-		let cluster = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
-		Builder::new(auth, cluster, certificates, Config::default())
+		Builder::new(readers(), spawn_cluster(), certificates(), Config::default())
 			.build()
 			.state
 	}
@@ -1762,17 +1557,9 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn http_fetch_synced_miss_is_immediate() {
-		let state = fetch_state();
-		let now = kio::clock::now();
-		assert_eq!(fetch_room(state).await.status(), StatusCode::NOT_FOUND);
-		assert_eq!(kio::clock::now(), now);
-	}
-
-	#[tokio::test(start_paused = true)]
 	async fn http_fetch_waits_for_sync_before_ranking_announced_routes() {
 		let state = fetch_state();
-		let upstream = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
+		let upstream = spawn_cluster();
 		let (client, server) = link(upstream.origin.consume(), state.cluster.origin.clone()).await;
 		let mut pending = std::pin::pin!(fetch_room(state.clone()));
 		assert!(futures::poll!(&mut pending).is_pending());
@@ -1809,7 +1596,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn http_fetch_missing_waits_for_upstream_sync() {
 		let state = fetch_state();
-		let upstream = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
+		let upstream = spawn_cluster();
 		let (client, server) = link(upstream.origin.consume(), state.cluster.origin.clone()).await;
 		let mut fetch = std::pin::pin!(fetch_room(state.clone()));
 		assert!(futures::poll!(&mut fetch).is_pending());
@@ -1822,70 +1609,12 @@ mod tests {
 		server.abort();
 	}
 
-	/// A group the track's max age has dropped is gone, which is a 404 rather than a 500.
-	#[tokio::test(start_paused = true)]
-	async fn http_fetch_of_an_expired_group_is_not_found() {
-		let state = fetch_state();
-		let broadcast = state
-			.cluster
-			.origin
-			.route("room", moq_net::origin::RouteOptions::default())
-			.unwrap();
-		let track = broadcast
-			.broadcast()
-			.create_track(
-				"video",
-				moq_net::track::Info::default()
-					.with_timescale(moq_net::Timescale::MILLI)
-					.with_max_age(std::time::Duration::from_millis(500)),
-			)
-			.unwrap();
-		// Group 0 can only present until group 1 starts at 1s, a full second behind the 2s
-		// edge: past the 500ms max age, so it is no longer served.
-		for millis in [0, 1000, 2000] {
-			let group = track
-				.append_group(Frame::new(
-					moq_net::Timestamp::from_millis(millis).unwrap(),
-					b"frame".as_ref(),
-				))
-				.unwrap();
-			group.finish().unwrap();
-		}
-		let status = serve_fetch(
-			Path("room/video".into()),
-			Query(FetchParams {
-				auth: AuthQuery { jwt: None },
-				group: FetchGroup::Num(0),
-			}),
-			None,
-			None,
-			ConnectInfo("127.0.0.1:1234".parse().unwrap()),
-			"/fetch/room/video?group=0".parse().unwrap(),
-			http::HeaderMap::new(),
-			State(state),
-		)
-		.await
-		.map(|_| ())
-		.into_response()
-		.status();
-		assert_eq!(status, StatusCode::NOT_FOUND);
-	}
-
 	/// A cold HTTP `/fetch` through a peer's claim follows onto the job the claim starts instead
 	/// of failing `Unroutable` as 500, waking the worker once per path, and reports a missing
 	/// track on the job as 404 without retrying again.
 	#[tokio::test(start_paused = true)]
 	async fn http_fetch_follows_a_cold_claim_onto_its_job() {
-		let dir = TempDir::new().unwrap();
-		let (_, cert, _) = make_certs(&dir);
-		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(cert).unwrap()).unwrap();
-		let auth = crate::auth::Config {
-			public_subscribe: vec![moq_auth::Prefix::all()],
-			..Default::default()
-		}
-		.init("test", &moq_tokio::tls::Connect::default(), false)
-		.unwrap();
-		let cluster = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
+		let cluster = spawn_cluster();
 
 		// A remote worker publishing a prefix claim.
 		let (worker_origin, worker_driver) = moq_net::origin::Producer::new(Default::default());
@@ -1921,7 +1650,7 @@ mod tests {
 		// The worker reaches the relay through another relay. A reset skips each link's
 		// latency, so a refusal of the claim's read sent before the job's route would beat it
 		// here, and the single ask on `Reroute` would find the claim again.
-		let mid = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
+		let mid = spawn_cluster();
 		let first = link(worker_origin.consume(), mid.origin.clone()).await;
 		// Each relay answers discovery from its own table. The middle relay must
 		// know the claim before it answers the fetch relay's initial request.
@@ -1929,55 +1658,19 @@ mod tests {
 		assert_eq!(claims.next().await.unwrap().announce.prefix.as_str(), "job");
 		let links = [first, link(mid.origin.consume(), cluster.origin.clone()).await];
 
-		let state = Builder::new(auth, cluster, certificates, Config::default())
-			.build()
-			.state;
+		let web = Builder::new(readers(), cluster, certificates(), Config::default()).build();
 
 		// Cold fetch of a served job succeeds on the first try (both Latest and explicit group).
-		for (path, group, uri) in [
-			("job/p1/live", FetchGroup::Latest, "/fetch/job/p1/live"),
-			("job/p2/live", FetchGroup::Num(0), "/fetch/job/p2/live?group=0"),
-		] {
-			let response = serve_fetch(
-				Path(path.into()),
-				Query(FetchParams {
-					auth: AuthQuery { jwt: None },
-					group,
-				}),
-				None,
-				None,
-				ConnectInfo("127.0.0.1:1234".parse().unwrap()),
-				uri.parse().unwrap(),
-				http::HeaderMap::new(),
-				State(state.clone()),
-			)
-			.await
-			.expect("cold fetch follows the claim onto its job")
-			.into_response();
-			assert_eq!(response.status(), StatusCode::OK);
-			let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-			assert_eq!(&body[..], b"hello");
+		for uri in ["/fetch/job/p1/live", "/fetch/job/p2/live?group=0"] {
+			let response = read(&web, uri).await;
+			assert_eq!(response.status(), StatusCode::OK, "{uri}");
+			assert_eq!(body(response).await, "hello", "{uri}");
 		}
-
 		// Cold fetch of a missing track on the job reports 404 instead of 500 or retrying again.
-		let status = serve_fetch(
-			Path("job/p3/missing".into()),
-			Query(FetchParams {
-				auth: AuthQuery { jwt: None },
-				group: FetchGroup::Latest,
-			}),
-			None,
-			None,
-			ConnectInfo("127.0.0.1:1234".parse().unwrap()),
-			"/fetch/job/p3/missing".parse().unwrap(),
-			http::HeaderMap::new(),
-			State(state),
-		)
-		.await
-		.map(|_| ())
-		.into_response()
-		.status();
-		assert_eq!(status, StatusCode::NOT_FOUND);
+		assert_eq!(
+			read(&web, "/fetch/job/p3/missing").await.status(),
+			StatusCode::NOT_FOUND
+		);
 		assert_eq!(
 			*answered.lock().unwrap(),
 			vec!["job/p1", "job/p2", "job/p3"],
@@ -2026,67 +1719,88 @@ mod tests {
 		(client, server)
 	}
 
-	#[tokio::test(start_paused = true)]
-	async fn http_refused_subscribe_counts_no_request() {
+	/// A certificate handle for a web stack, which only reads it to publish fingerprints.
+	fn certificates() -> moq_tokio::tls::Certificates {
 		let dir = TempDir::new().unwrap();
 		let (_, cert, _) = make_certs(&dir);
-		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(cert).unwrap()).unwrap();
-		let (auth, mut admissions) = auth::Auth::embedded("test");
-		let decider = tokio::spawn(crate::task::boxed(async move {
-			let mut leases = Vec::new();
-			for _ in 0..2 {
-				let admission = admissions.next().await.unwrap();
-				// Publish-only: admitted by auth, but forbidden from reading.
-				let grant = moq_auth::Grant::new(moq_auth::Prefix::all(), moq_auth::Prefixes::new());
-				let (producer, consumer) = moq_auth::lease::Producer::new(grant);
-				leases.push(producer);
-				admission.grant(consumer);
+		moq_tokio::tls::Certificates::from_pem(&std::fs::read(cert).unwrap()).unwrap()
+	}
+
+	/// An auth admitting anonymous readers to everything.
+	fn readers() -> auth::Auth {
+		crate::auth::Config {
+			public_subscribe: vec![moq_auth::Prefix::all()],
+			..Default::default()
+		}
+		.init("test", &moq_tokio::tls::Connect::default(), false)
+		.unwrap()
+	}
+
+	fn spawn_cluster() -> cluster::Cluster {
+		cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap()
+	}
+
+	/// Publish `room`, whose `video` holds `payload` as group 0.
+	fn publish(
+		cluster: &cluster::Cluster,
+		payload: &'static [u8],
+	) -> (moq_net::origin::Route, moq_net::track::Producer) {
+		let room = cluster.origin.route("room", Default::default()).unwrap();
+		let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
+		let video = room.broadcast().create_track("video", info).unwrap();
+		let first = Frame::new(moq_net::Timestamp::from_millis(0).unwrap(), payload);
+		video.append_group(first).unwrap().finish().unwrap();
+		(room, video)
+	}
+
+	/// Read `uri` from `web`'s own routes, as a connection from loopback does.
+	async fn read(web: &Web, uri: &str) -> Response {
+		let mut request = http::Request::builder().uri(uri).body(Body::empty()).unwrap();
+		let remote: net::SocketAddr = "127.0.0.1:1234".parse().unwrap();
+		request.extensions_mut().insert(ConnectInfo(remote));
+		web.routes().call(request).await.unwrap()
+	}
+
+	async fn body(response: Response) -> bytes::Bytes {
+		axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap()
+	}
+
+	/// A TLS client config trusting only `ca`, so the handshake also proves which certificate
+	/// was served.
+	fn tls_client(cas: &[&PathBuf]) -> rustls::ClientConfig {
+		use rustls::pki_types::{CertificateDer, pem::PemObject};
+		let mut roots = rustls::RootCertStore::empty();
+		for ca in cas {
+			for cert in CertificateDer::pem_slice_iter(&std::fs::read(ca).unwrap()) {
+				roots.add(cert.unwrap()).unwrap();
 			}
-			leases
-		}));
-		let mut cluster = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
-		cluster.stats = moq_net::stats::Registry::new(Default::default());
-		let state = Builder::new(auth, cluster, certificates, Config::default())
-			.build()
-			.state;
-		let peer = || ConnectInfo("127.0.0.1:1234".parse().unwrap());
-		let fetched = serve_fetch(
-			Path("room/video".into()),
-			Query(FetchParams {
-				auth: AuthQuery { jwt: None },
-				group: FetchGroup::Latest,
-			}),
-			None,
-			None,
-			peer(),
-			"/fetch/room/video".parse().unwrap(),
-			http::HeaderMap::new(),
-			State(state.clone()),
-		)
-		.await;
-		assert!(fetched.is_err());
-		let announced = serve_announced(
-			Some(Path("room".into())),
-			Query(AuthQuery { jwt: None }),
-			None,
-			None,
-			peer(),
-			"/announced/room".parse().unwrap(),
-			http::HeaderMap::new(),
-			State(state.clone()),
-		)
-		.await;
-		assert!(announced.is_err());
-		let _leases = decider.await.unwrap();
-		let requests: u64 = state
-			.cluster
-			.stats
-			.snapshot()
-			.sessions()
-			.iter()
-			.map(|(_, presence)| presence.requests)
-			.sum();
-		assert_eq!(requests, 0, "a refused read is not an admitted request");
+		}
+		rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
+			.with_safe_default_protocol_versions()
+			.unwrap()
+			.with_root_certificates(roots)
+			.with_no_client_auth()
+	}
+
+	/// A TLS client for [`get_raw`], trusting only `ca`.
+	fn tls_connector(ca: &PathBuf) -> tokio_rustls::TlsConnector {
+		let mut config = tls_client(&[ca]);
+		// The listener advertises h2 first, and this speaks HTTP/1.1 by hand.
+		config.alpn_protocols = vec![b"http/1.1".to_vec()];
+		tokio_rustls::TlsConnector::from(Arc::new(config))
+	}
+
+	/// The whole response to `GET path` over `io`, by hand so the same request works over TLS and
+	/// plain TCP. `Connection: close` is what ends the read.
+	async fn get_raw<S: AsyncRead + AsyncWrite + Unpin>(mut io: S, path: &str) -> String {
+		use tokio::io::{AsyncReadExt, AsyncWriteExt};
+		let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+		io.write_all(request.as_bytes()).await.unwrap();
+		let mut response = String::new();
+		// An unclean TLS shutdown is an error even after a complete response, so the
+		// response decides whether the exchange worked, not the read.
+		let _ = io.read_to_string(&mut response).await;
+		response
 	}
 
 	fn make_certs(dir: &TempDir) -> (PathBuf, PathBuf, PathBuf) {
@@ -2186,17 +1900,7 @@ mod tests {
 		let managed = rustls::sign::CertifiedKey::from_der(chain, managed_key, &moq_tokio::crypto::provider()).unwrap();
 		let resolver: Arc<dyn rustls::server::ResolvesServerCert> = Arc::new(Managed(Arc::new(managed)));
 
-		let mut roots = rustls::RootCertStore::empty();
-		for ca in [&file_ca, &managed_ca] {
-			for cert in CertificateDer::pem_slice_iter(&std::fs::read(ca).unwrap()) {
-				roots.add(cert.unwrap()).unwrap();
-			}
-		}
-		let client = rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
-			.with_safe_default_protocol_versions()
-			.unwrap()
-			.with_root_certificates(roots)
-			.with_no_client_auth();
+		let client = tls_client(&[&file_ca, &managed_ca]);
 		let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
 		let served = async |config: Arc<rustls::ServerConfig>, name: &'static str| {
 			let (client, server) = tokio::io::duplex(16 * 1024);
@@ -2273,16 +1977,8 @@ mod tests {
 			"HTTP never offers the challenge ALPN"
 		);
 
-		let mut roots = rustls::RootCertStore::empty();
-		for cert in CertificateDer::pem_slice_iter(&std::fs::read(ca).unwrap()) {
-			roots.add(cert.unwrap()).unwrap();
-		}
 		// Both clients share one session store, as a browser-like client would.
-		let base = rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
-			.with_safe_default_protocol_versions()
-			.unwrap()
-			.with_root_certificates(roots)
-			.with_no_client_auth();
+		let base = tls_client(&[&ca]);
 		let client = |alpn: &[u8]| {
 			let mut config = base.clone();
 			config.alpn_protocols = vec![alpn.to_vec()];
@@ -2335,7 +2031,6 @@ mod tests {
 	async fn acme_tls_alpn01_needs_a_resolver() {
 		let dir = TempDir::new().unwrap();
 		let (_, cert, key) = make_certs(&dir);
-		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(&cert).unwrap()).unwrap();
 		let config = Config {
 			https: Https {
 				listen: Some("127.0.0.1:0".parse().unwrap()),
@@ -2346,8 +2041,13 @@ mod tests {
 			},
 			..Default::default()
 		};
-		let cluster = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
-		let web = Builder::new(crate::auth::Auth::refuse("test"), cluster, certificates, config).build();
+		let web = Builder::new(
+			crate::auth::Auth::refuse("test"),
+			spawn_cluster(),
+			certificates(),
+			config,
+		)
+		.build();
 		let err = web.bind().err().expect("refused").to_string();
 		assert!(err.contains("needs web::Https::resolver"), "{err}");
 	}
@@ -2417,52 +2117,6 @@ mod tests {
 		}
 	}
 
-	/// `GET /socket` over `io`, returning the body the handler produced.
-	///
-	/// Hand-rolled rather than reached through an HTTP client so the same request
-	/// works over TLS and plain TCP. `Connection: close` is what ends the read.
-	#[cfg(unix)]
-	async fn get_socket<S: AsyncRead + AsyncWrite + Unpin>(mut io: S) -> String {
-		use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-		io.write_all(b"GET /socket HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-			.await
-			.unwrap();
-
-		let mut response = String::new();
-		// An unclean TLS shutdown is an error even after a complete response, so the
-		// body decides whether the exchange worked, not the read.
-		let _ = io.read_to_string(&mut response).await;
-		response
-			.split_once("\r\n\r\n")
-			.unwrap_or_else(|| panic!("no HTTP response body in {response:?}"))
-			.1
-			.to_string()
-	}
-
-	/// A TLS client trusting only `ca`, so the handshake also proves the relay
-	/// served the certificate it was configured with.
-	#[cfg(unix)]
-	fn tls_connector(ca: &std::path::Path) -> tokio_rustls::TlsConnector {
-		use rustls::pki_types::{CertificateDer, pem::PemObject};
-
-		let pem = std::fs::read(ca).unwrap();
-		let mut roots = rustls::RootCertStore::empty();
-		for cert in CertificateDer::pem_slice_iter(&pem) {
-			roots.add(cert.unwrap()).unwrap();
-		}
-
-		let mut config = rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
-			.with_safe_default_protocol_versions()
-			.unwrap()
-			.with_root_certificates(roots)
-			.with_no_client_auth();
-		// The listener advertises h2 first, and this speaks HTTP/1.1 by hand.
-		config.alpn_protocols = vec![b"http/1.1".to_vec()];
-
-		tokio_rustls::TlsConnector::from(Arc::new(config))
-	}
-
 	/// [`Web::serve`] must install the capturing acceptor on every listener it opens.
 	///
 	/// A listener that skips it hands qmux a session with no descriptor, which stays on the
@@ -2481,17 +2135,8 @@ mod tests {
 
 		// The probed route is the test's own, so auth never runs; it just has to be
 		// configured with something for `Web` to build.
-		let auth_config = crate::auth::Config {
-			public_subscribe: vec![moq_auth::Prefix::all()],
-			..Default::default()
-		};
-		let auth = auth_config
-			.init("test", &moq_tokio::tls::Connect::default(), false)
-			.unwrap();
-		let cluster = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
-		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(&cert).unwrap()).unwrap();
 
-		let web = Builder::new(auth, cluster, certificates, config)
+		let web = Builder::new(readers(), spawn_cluster(), certificates(), config)
 			.build()
 			.bind()
 			.unwrap();
@@ -2506,20 +2151,14 @@ mod tests {
 			web.serve(Router::new().route("/socket", get(report_socket))),
 		));
 
-		assert_eq!(
-			get_socket(tokio::net::TcpStream::connect(http).await.unwrap()).await,
-			"captured",
-			"the HTTP listener must install the capturing acceptor"
-		);
+		let response = get_raw(tokio::net::TcpStream::connect(http).await.unwrap(), "/socket").await;
+		assert!(response.ends_with("captured"), "the HTTP listener: {response}");
 
 		let tcp = tokio::net::TcpStream::connect(https).await.unwrap();
 		let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
 		let tls = tls_connector(&ca).connect(name, tcp).await.expect("TLS handshake");
-		assert_eq!(
-			get_socket(tls).await,
-			"captured",
-			"the HTTPS listener must install the capturing acceptor"
-		);
+		let response = get_raw(tls, "/socket").await;
+		assert!(response.ends_with("captured"), "the HTTPS listener: {response}");
 
 		serving.abort();
 	}
@@ -2546,9 +2185,7 @@ mod tests {
 		config.https.key = vec![key];
 		config.ws = true;
 		let (auth, mut admissions) = crate::auth::Auth::embedded("test");
-		let cluster = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
-		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(&cert).unwrap()).unwrap();
-		let web = Builder::new(auth, cluster, certificates, config)
+		let web = Builder::new(auth, spawn_cluster(), certificates(), config)
 			.build()
 			.bind()
 			.unwrap();
@@ -2666,87 +2303,12 @@ mod tests {
 		running.await.unwrap().unwrap();
 	}
 
-	/// A `tls://` dial to the HTTPS port lands a MoQ session served with the listen
-	/// identity rather than `https.cert`, while the port keeps serving HTTPS.
+	/// A `tls://` dial to the HTTPS port lands a MoQ session served with the listen identity rather
+	/// than `https.cert`, under the listen client-certificate policy, as the `listen.tcp` `tls://`
+	/// listener does: a certificate the client roots did not issue is refused. The port keeps
+	/// serving HTTPS, which is never asked for one.
 	#[tokio::test]
 	async fn https_listener_serves_tls_qmux() {
-		use rustls::pki_types::{CertificateDer, pem::PemObject};
-		use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-		let dir = TempDir::new().unwrap();
-		let (ca, cert, key) = make_certs(&dir);
-		let mut config = crate::Config::default();
-		config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-		config.listen.tls.generate = vec!["localhost".into()];
-		config.web.https.listen = Some("127.0.0.1:0".parse().unwrap());
-		config.web.https.cert = vec![cert];
-		config.web.https.key = vec![key];
-		config.auth.public = vec![moq_auth::Prefix::all()];
-		let relay = crate::Relay::load(config).await.unwrap().with_signals(false);
-		let https = relay.web_addrs().https.unwrap();
-		let ready = relay.ready();
-		let trigger = relay.shutdown_trigger().clone();
-		let running = tokio::spawn(crate::task::boxed(relay.run()));
-		ready.wait().await.unwrap();
-
-		let url: url::Url = format!("tls://localhost:{}/room", https.port()).parse().unwrap();
-		let dial = |tls: moq_tokio::tls::Connect| {
-			let mut config = moq_tokio::connect::Config::default();
-			config.tls = tls;
-			let connection = config
-				.init(Default::default())
-				.unwrap()
-				.with_reconnect(false)
-				.connect(url.clone());
-			kio::clock::timeout(std::time::Duration::from_secs(10), connection)
-		};
-		let mut https_ca = moq_tokio::tls::Connect::default();
-		https_ca.root = vec![ca.clone()];
-		https_ca.system_roots = Some(false);
-		let refused = dial(https_ca).await.expect("the dial with the HTTPS CA timed out");
-		assert!(refused.is_err(), "tls:// was served with https.cert");
-		let mut insecure = moq_tokio::tls::Connect::default();
-		insecure.insecure = Some(true);
-		let _session = dial(insecure)
-			.await
-			.expect("the tls:// dial timed out")
-			.expect("tls:// did not land a MoQ session");
-
-		let mut roots = rustls::RootCertStore::empty();
-		for cert in CertificateDer::pem_slice_iter(&std::fs::read(&ca).unwrap()) {
-			roots.add(cert.unwrap()).unwrap();
-		}
-		let mut client = rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
-			.with_safe_default_protocol_versions()
-			.unwrap()
-			.with_root_certificates(roots)
-			.with_no_client_auth();
-		client.alpn_protocols = vec![b"http/1.1".to_vec()];
-		let tcp = tokio::net::TcpStream::connect(https).await.unwrap();
-		let mut client = tokio_rustls::TlsConnector::from(Arc::new(client))
-			.connect("localhost".try_into().unwrap(), tcp)
-			.await
-			.expect("HTTPS still serves https.cert");
-		client
-			.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-			.await
-			.unwrap();
-		let mut response = String::new();
-		let _ = client.read_to_string(&mut response).await;
-		assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-
-		trigger.start();
-		running.await.unwrap().unwrap();
-	}
-
-	/// `tls://` on the HTTPS port applies the listen client-certificate policy, as the
-	/// `listen.tcp` `tls://` listener does: a certificate the client roots did not issue is
-	/// refused, and one they did is accepted. HTTPS on the same port is never asked for one.
-	#[tokio::test]
-	async fn https_listener_verifies_tls_qmux_client_certificates() {
-		use rustls::pki_types::{CertificateDer, pem::PemObject};
-		use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
 		let dir = TempDir::new().unwrap();
 		let (ca, cert, key) = make_certs(&dir);
 		let (client_ca, client_cert, client_key) = make_named_certs(&dir, "client", "client.invalid");
@@ -2774,52 +2336,38 @@ mod tests {
 		ready.wait().await.unwrap();
 
 		let url: url::Url = format!("tls://localhost:{}/room", https.port()).parse().unwrap();
-		let dial = |cert: &PathBuf, key: &PathBuf| {
+		let dial = async |root: Option<&PathBuf>, cert: &PathBuf, key: &PathBuf| {
 			let mut config = moq_tokio::connect::Config::default();
-			config.tls.insecure = Some(true);
+			match root {
+				Some(root) => {
+					config.tls.root = vec![root.clone()];
+					config.tls.system_roots = Some(false);
+				}
+				None => config.tls.insecure = Some(true),
+			}
 			config.tls.cert = Some(cert.clone());
 			config.tls.key = Some(key.clone());
-			let connection = config
-				.init(Default::default())
-				.unwrap()
-				.with_reconnect(false)
-				.connect(url.clone());
-			async move {
-				kio::clock::timeout(std::time::Duration::from_secs(10), connection)
-					.await
-					.expect("the tls:// dial timed out")
-			}
+			let client = config.init(Default::default()).unwrap().with_reconnect(false);
+			kio::clock::timeout(std::time::Duration::from_secs(10), client.connect(url.clone()))
+				.await
+				.expect("the tls:// dial timed out")
 		};
-		// The server's own certificate chains to a CA the client roots do not hold.
-		assert!(
-			dial(&cert, &key).await.is_err(),
-			"tls:// accepted a certificate its client roots did not issue"
-		);
-		let _accepted = dial(&client_cert, &client_key)
+		let _session = dial(None, &client_cert, &client_key)
 			.await
 			.expect("tls:// refused a certificate its client roots issued");
+		assert!(
+			dial(Some(&ca), &client_cert, &client_key).await.is_err(),
+			"tls:// was served with https.cert"
+		);
+		// The server's own certificate chains to a CA the client roots do not hold.
+		assert!(
+			dial(None, &cert, &key).await.is_err(),
+			"tls:// accepted a certificate its client roots did not issue"
+		);
 
-		let mut roots = rustls::RootCertStore::empty();
-		for cert in CertificateDer::pem_slice_iter(&std::fs::read(&ca).unwrap()) {
-			roots.add(cert.unwrap()).unwrap();
-		}
-		let mut client = rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
-			.with_safe_default_protocol_versions()
-			.unwrap()
-			.with_root_certificates(roots)
-			.with_no_client_auth();
-		client.alpn_protocols = vec![b"http/1.1".to_vec()];
 		let tcp = tokio::net::TcpStream::connect(https).await.unwrap();
-		let mut client = tokio_rustls::TlsConnector::from(Arc::new(client))
-			.connect("localhost".try_into().unwrap(), tcp)
-			.await
-			.expect("HTTPS asked for a client certificate");
-		client
-			.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-			.await
-			.unwrap();
-		let mut response = String::new();
-		let _ = client.read_to_string(&mut response).await;
+		let client = tls_connector(&ca).connect("localhost".try_into().unwrap(), tcp).await;
+		let response = get_raw(client.expect("HTTPS serves https.cert, asking for none"), "/health").await;
 		assert!(response.starts_with("HTTP/1.1 200"), "{response}");
 
 		trigger.start();
@@ -2832,7 +2380,6 @@ mod tests {
 	/// is closed.
 	#[tokio::test]
 	async fn web_listeners_hand_rtmp_to_its_consumer() {
-		use rustls::pki_types::{CertificateDer, pem::PemObject};
 		use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 		trait Io: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
@@ -2840,16 +2387,8 @@ mod tests {
 
 		let dir = TempDir::new().unwrap();
 		let (ca, cert, key) = make_certs(&dir);
-		let mut roots = rustls::RootCertStore::empty();
-		for cert in CertificateDer::pem_slice_iter(&std::fs::read(&ca).unwrap()) {
-			roots.add(cert.unwrap()).unwrap();
-		}
 		let connector = |alpn: &[&[u8]]| {
-			let mut config = rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
-				.with_safe_default_protocol_versions()
-				.unwrap()
-				.with_root_certificates(roots.clone())
-				.with_no_client_auth();
+			let mut config = tls_client(&[&ca]);
 			config.alpn_protocols = alpn.iter().map(|alpn| alpn.to_vec()).collect();
 			tokio_rustls::TlsConnector::from(Arc::new(config))
 		};
@@ -2860,16 +2399,8 @@ mod tests {
 			config.https.listen = Some("127.0.0.1:0".parse().unwrap());
 			config.https.cert = vec![cert.clone()];
 			config.https.key = vec![key.clone()];
-			let auth = crate::auth::Config {
-				public_subscribe: vec![moq_auth::Prefix::all()],
-				..Default::default()
-			}
-			.init("test", &moq_tokio::tls::Connect::default(), false)
-			.unwrap();
-			let cluster = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
-			let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(&cert).unwrap()).unwrap();
 			// No idle deadline, so a stalled connection outlives serving below.
-			let mut web = Builder::new(auth, cluster, certificates, config)
+			let mut web = Builder::new(readers(), spawn_cluster(), certificates(), config)
 				.with_listen(&listen(None))
 				.unwrap()
 				.build()
@@ -2929,13 +2460,7 @@ mod tests {
 			(https, Some(&[b"http/1.1".as_slice()][..])),
 			(https, Some(&[][..])),
 		] {
-			let mut client = connect(addr, alpn).await;
-			client
-				.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-				.await
-				.unwrap();
-			let mut response = String::new();
-			let _ = client.read_to_string(&mut response).await;
+			let response = get_raw(connect(addr, alpn).await, "/health").await;
 			assert!(
 				response.starts_with("HTTP/1.1 200"),
 				"addr={addr} alpn={alpn:?}: {response}"
@@ -2965,19 +2490,9 @@ mod tests {
 	#[tokio::test]
 	async fn embedded_routes_receive_the_socket_address() {
 		use tokio::io::{AsyncReadExt, AsyncWriteExt};
-		let dir = TempDir::new().unwrap();
-		let (_, cert, _) = make_certs(&dir);
 		let mut config = Config::default();
 		config.http.listen = Some("127.0.0.1:0".parse().unwrap());
-		let auth = crate::auth::Config {
-			public_subscribe: vec![moq_auth::Prefix::all()],
-			..Default::default()
-		}
-		.init("test", &moq_tokio::tls::Connect::default(), false)
-		.unwrap();
-		let cluster = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
-		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(&cert).unwrap()).unwrap();
-		let web = Builder::new(auth, cluster, certificates, config)
+		let web = Builder::new(readers(), spawn_cluster(), certificates(), config)
 			.build()
 			.bind()
 			.unwrap();
@@ -3027,14 +2542,16 @@ mod tests {
 			}),
 			("web::Https::acme_tls_alpn01", |https| https.acme_tls_alpn01 = true),
 		];
-		let dir = TempDir::new().unwrap();
-		let (_, cert, _) = make_certs(&dir);
-		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(&cert).unwrap()).unwrap();
 		for (flag, set) in cases {
 			let mut config = Config::default();
 			set(&mut config.https);
-			let cluster = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
-			let web = Builder::new(crate::auth::Auth::refuse("test"), cluster, certificates.clone(), config).build();
+			let web = Builder::new(
+				crate::auth::Auth::refuse("test"),
+				spawn_cluster(),
+				certificates(),
+				config,
+			)
+			.build();
 			let err = match web.bind() {
 				Ok(_) => panic!("{flag} was ignored"),
 				Err(err) => err.to_string(),
@@ -3047,18 +2564,7 @@ mod tests {
 	/// which would panic adding it to the clock on every connection.
 	#[tokio::test]
 	async fn unreachable_timeout_waits_forever() {
-		let auth_config = crate::auth::Config {
-			public_subscribe: vec![moq_auth::Prefix::all()],
-			..Default::default()
-		};
-		let auth = auth_config
-			.init("test", &moq_tokio::tls::Connect::default(), false)
-			.unwrap();
-		let cluster = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
-		let dir = TempDir::new().unwrap();
-		let (_, cert, _) = make_certs(&dir);
-		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(&cert).unwrap()).unwrap();
-		let web = Builder::new(auth, cluster, certificates, Config::default())
+		let web = Builder::new(readers(), spawn_cluster(), certificates(), Config::default())
 			.with_listen(&listen(Some(std::time::Duration::MAX)))
 			.unwrap()
 			.build();
@@ -3076,18 +2582,7 @@ mod tests {
 		let timeout = std::time::Duration::from_millis(200);
 		let mut config = Config::default();
 		config.http.listen = Some("127.0.0.1:0".parse().unwrap());
-		let auth_config = crate::auth::Config {
-			public_subscribe: vec![moq_auth::Prefix::all()],
-			..Default::default()
-		};
-		let auth = auth_config
-			.init("test", &moq_tokio::tls::Connect::default(), false)
-			.unwrap();
-		let cluster = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
-		let dir = TempDir::new().unwrap();
-		let (_, cert, _) = make_certs(&dir);
-		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(&cert).unwrap()).unwrap();
-		let web = Builder::new(auth, cluster, certificates, config)
+		let web = Builder::new(readers(), spawn_cluster(), certificates(), config)
 			.with_listen(&listen(Some(timeout)))
 			.unwrap()
 			.build()
@@ -3123,11 +2618,7 @@ mod tests {
 		config.http.listen = Some("127.0.0.1:0".parse().unwrap());
 		// Held and never answered: the decider that never decides.
 		let (auth, _admissions) = crate::auth::Auth::embedded("test");
-		let cluster = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
-		let dir = TempDir::new().unwrap();
-		let (_, cert, _) = make_certs(&dir);
-		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(&cert).unwrap()).unwrap();
-		let web = Builder::new(auth, cluster, certificates, config)
+		let web = Builder::new(auth, spawn_cluster(), certificates(), config)
 			.with_listen(&listen(Some(timeout)))
 			.unwrap()
 			.build()
@@ -3166,11 +2657,7 @@ mod tests {
 		config.http.listen = Some("127.0.0.1:0".parse().unwrap());
 		let (auth, _admissions) = crate::auth::Auth::embedded("test");
 		let auth = auth.with_verifications(7);
-		let cluster = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
-		let dir = TempDir::new().unwrap();
-		let (_, cert, _) = make_certs(&dir);
-		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(&cert).unwrap()).unwrap();
-		let web = Builder::new(auth, cluster, certificates, config)
+		let web = Builder::new(auth, spawn_cluster(), certificates(), config)
 			.build()
 			.bind()
 			.unwrap();
@@ -3295,18 +2782,7 @@ mod tests {
 		let mut config = Config::default();
 		config.http.listen = Some("127.0.0.1:0".parse().unwrap());
 		config.ws = true;
-		let auth_config = crate::auth::Config {
-			public_subscribe: vec![moq_auth::Prefix::all()],
-			..Default::default()
-		};
-		let auth = auth_config
-			.init("test", &moq_tokio::tls::Connect::default(), false)
-			.unwrap();
-		let cluster = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
-		let dir = TempDir::new().unwrap();
-		let (_, cert, _) = make_certs(&dir);
-		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(&cert).unwrap()).unwrap();
-		let web = Builder::new(auth, cluster, certificates, config)
+		let web = Builder::new(readers(), spawn_cluster(), certificates(), config)
 			.with_listen(&listen(None))
 			.unwrap()
 			.build()

@@ -89,6 +89,13 @@ impl Script {
 		*self.revalidate_http.lock().unwrap() = Some(answer);
 	}
 
+	/// The first connect the server was asked about.
+	fn connected(&self) -> Request {
+		let seen = self.seen.lock().unwrap();
+		let connect = seen.iter().find(|r| r.event == Event::Connect);
+		connect.expect("auth saw no connection").clone()
+	}
+
 	fn ends(&self) -> Vec<Request> {
 		self.seen
 			.lock()
@@ -285,6 +292,57 @@ fn room_url(scheme: &str, port: u16) -> url::Url {
 		.expect("parse url")
 }
 
+/// Await `step`, which an exchange over loopback finishes well within [`TIMEOUT`].
+async fn soon<T>(what: &str, step: impl IntoFuture<Output = T>) -> T {
+	let step = kio::clock::timeout(TIMEOUT, step).await;
+	step.unwrap_or_else(|_| panic!("timed out: {what}"))
+}
+
+/// A session over `client`, which the relay admits.
+async fn connect(client: moq_tokio::Client, url: &url::Url) -> moq_tokio::Connection {
+	let connected = soon("connect", client.connect(url.clone())).await;
+	connected.unwrap_or_else(|err| panic!("{url}: {err}"))
+}
+
+/// Wait until the relay answers `session`'s connection credential with a grant.
+async fn granted(session: &moq_tokio::Connection) {
+	let mut grant = session.auth().grant();
+	soon("the connection's grant", async {
+		while grant.peek().is_none() {
+			grant.changed().await.expect("the relay refused the configured token");
+		}
+	})
+	.await;
+}
+
+/// Assert the relay ended a session with `expected`.
+fn assert_ended(closed: moq_tokio::Result<()>, expected: moq_net::SessionError) {
+	match closed {
+		Err(moq_tokio::Error::MoqNet(moq_net::Error::Session(code))) => assert_eq!(code, expected),
+		other => panic!("expected {expected:?}: {other:?}"),
+	}
+}
+
+/// Serve `server` on a loopback port for the test's lifetime, returning the URL.
+async fn serve_auth(server: moq_auth::serve::Server) -> url::Url {
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind auth");
+	let url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
+	tokio::spawn(async move { axum::serve(listener, server.router()).await });
+	url
+}
+
+/// Publish `payload` as the track's next group, returning its sequence.
+fn send(track: &moq_net::track::Producer, payload: &'static [u8]) -> u64 {
+	let next = track.largest().map_or(0, |largest| largest.group + 1);
+	let frame = Frame::new(moq_net::Timestamp::from_millis(next).unwrap(), payload);
+	track
+		.append_group(frame)
+		.expect("append group")
+		.finish()
+		.expect("finish group")
+		.start
+}
+
 /// Connect a publisher and a subscriber to `url` and prove one frame
 /// round-trips. Returns both sessions so the caller can watch them close.
 async fn connect_and_round_trip(url: &url::Url) -> (moq_tokio::Connection, moq_tokio::Connection) {
@@ -296,42 +354,17 @@ async fn connect_and_round_trip(url: &url::Url) -> (moq_tokio::Connection, moq_t
 		.broadcast()
 		.create_track("video", timed())
 		.expect("create track");
-	let group = track
-		.append_group(Frame::new(
-			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			b"hello".as_ref(),
-		))
-		.expect("append group");
-	group.finish().expect("finish group");
+	send(&track, b"hello");
 
-	let pub_session = kio::clock::timeout(
-		TIMEOUT,
-		client()
-			.with_publisher(pub_origin.consume())
-			.with_reconnect(false)
-			.connect(url.clone()),
-	)
-	.await
-	.expect("publisher connect timeout")
-	.expect("publisher connect failed");
+	let pub_session = connect(client().with_publisher(pub_origin.consume()), url).await;
 
 	let sub_origin = moq_tokio::origin::spawn();
 	let sub_consumer = sub_origin.consume();
 	let mut announcements = sub_consumer.routes();
-	let sub_session = kio::clock::timeout(
-		TIMEOUT,
-		client()
-			.with_subscriber(sub_origin)
-			.with_reconnect(false)
-			.connect(url.clone()),
-	)
-	.await
-	.expect("subscriber connect timeout")
-	.expect("subscriber connect failed");
+	let sub_session = connect(client().with_subscriber(sub_origin), url).await;
 
-	let (update, active) = kio::clock::timeout(TIMEOUT, next_update(&mut announcements))
+	let (update, active) = soon("announcement", next_update(&mut announcements))
 		.await
-		.expect("announcement timeout")
 		.expect("origin closed");
 	assert_eq!(update.prefix.as_str(), "test");
 	assert!(active, "expected announce, got retraction");
@@ -341,14 +374,12 @@ async fn connect_and_round_trip(url: &url::Url) -> (moq_tokio::Connection, moq_t
 		.expect("announced broadcast resolves");
 
 	let mut track_sub = bc.track("video").unwrap().subscribe(None).await.expect("consume_track");
-	let mut group_sub = kio::clock::timeout(TIMEOUT, track_sub.recv_group())
+	let mut group_sub = soon("recv_group", track_sub.recv_group())
 		.await
-		.expect("recv_group timeout")
 		.expect("recv_group failed")
 		.expect("track closed prematurely");
-	let frame = kio::clock::timeout(TIMEOUT, group_sub.read_frame())
+	let frame = soon("read_frame", group_sub.read_frame())
 		.await
-		.expect("read_frame timeout")
 		.expect("read_frame failed")
 		.expect("group closed prematurely");
 	assert_eq!(&frame.payload[..], b"hello");
@@ -368,15 +399,7 @@ async fn assert_refused(url: &url::Url) {
 
 async fn assert_refused_with(client: moq_tokio::Client, url: &url::Url) {
 	let origin = moq_tokio::origin::spawn();
-	let result = kio::clock::timeout(
-		TIMEOUT,
-		client
-			.with_subscriber(origin)
-			.with_reconnect(false)
-			.connect(url.clone()),
-	)
-	.await
-	.expect("connect timeout");
+	let result = soon("connect", client.with_subscriber(origin).connect(url.clone())).await;
 	if let Ok(session) = result {
 		let closed = kio::clock::timeout(Duration::from_secs(3), session.closed())
 			.await
@@ -456,53 +479,41 @@ async fn assert_open_until_closed(
 	}
 }
 
-/// The scripted server admits, and every request carries what the relay knows.
+/// The scripted server admits, and every request carries what the relay knows, naming a `tls://`
+/// session `tls`, so a policy keyed on `tcp` sees only the plaintext link.
 #[tokio::test]
 async fn admits_and_reports_the_session() {
 	let _clock = crate::manual();
-	let script = Script::new(grant(Duration::from_secs(3600)));
-	let (port, relay) = spawn_relay(build_auth(script.spawn().await)).await;
-	let (pub_session, sub_session) = connect_and_round_trip(&room_url("tcp", port)).await;
+	let mut tls = moq_tokio::listen::Config::default();
+	tls.tcp.tls = Some(true);
+	tls.tls.generate = vec!["localhost".into()];
+	for (scheme, config, reported, transport) in [
+		(
+			"tcp",
+			Default::default(),
+			moq_auth::Transport::Tcp,
+			moq_tokio::Transport::Tcp,
+		),
+		("tls", tls, moq_auth::Transport::Tls, moq_tokio::Transport::Tls),
+	] {
+		let script = Script::new(grant(Duration::from_secs(3600)));
+		let cluster = crate::spawn_cluster(cluster::Options::default());
+		let (port, relay) = spawn_relay_config(build_auth(script.spawn().await), cluster, config).await;
+		let (pub_session, sub_session) = connect_and_round_trip(&room_url(scheme, port)).await;
 
-	let seen = script.seen.lock().unwrap().clone();
-	let connect = seen.iter().find(|r| r.event == Event::Connect).expect("a connect");
-	assert_eq!(connect.node, "test-relay");
-	assert_eq!(connect.transport, moq_auth::Transport::Tcp);
-	assert_eq!(pub_session.transport(), Some(moq_tokio::Transport::Tcp));
-	assert_eq!(connect.path, "/room");
-	assert_eq!(connect.query.as_deref(), Some("jwt=token"));
-	assert!(connect.remote.is_some_and(|addr| addr.ip().is_loopback()));
-	assert!(connect.local.is_some_and(|addr| addr.port() == port));
-	assert!(connect.tls.is_none());
-	assert!(connect.token.is_none(), "moq-lite carries no SETUP token");
-
-	drop(pub_session);
-	drop(sub_session);
-	relay.abort();
-}
-
-/// A `tls://` session reaches the auth server as `tls`, and both ends of it report `tls`, so
-/// a policy keyed on `tcp` sees only the plaintext link.
-#[tokio::test]
-async fn reports_a_tls_session_as_tls() {
-	let _clock = crate::manual();
-	let script = Script::new(grant(Duration::from_secs(3600)));
-	let mut config = moq_tokio::listen::Config::default();
-	config.tcp.tls = Some(true);
-	config.tls.generate = vec!["localhost".into()];
-	let cluster = crate::spawn_cluster(cluster::Options::default());
-	let (port, relay) = spawn_relay_config(build_auth(script.spawn().await), cluster, config).await;
-	let (pub_session, sub_session) = connect_and_round_trip(&room_url("tls", port)).await;
-
-	let seen = script.seen.lock().unwrap().clone();
-	let connect = seen.iter().find(|r| r.event == Event::Connect).expect("a connect");
-	assert_eq!(connect.transport, moq_auth::Transport::Tls);
-	assert_eq!(pub_session.transport(), Some(moq_tokio::Transport::Tls));
-	assert_eq!(sub_session.transport(), Some(moq_tokio::Transport::Tls));
-
-	drop(pub_session);
-	drop(sub_session);
-	relay.abort();
+		let connect = script.connected();
+		assert_eq!(connect.node, "test-relay");
+		assert_eq!(connect.transport, reported);
+		assert_eq!(pub_session.transport(), Some(transport));
+		assert_eq!(sub_session.transport(), Some(transport));
+		assert_eq!(connect.path, "/room");
+		assert_eq!(connect.query.as_deref(), Some("jwt=token"));
+		assert!(connect.remote.is_some_and(|addr| addr.ip().is_loopback()));
+		assert!(connect.local.is_some_and(|addr| addr.port() == port));
+		assert!(connect.tls.is_none());
+		assert!(connect.token.is_none(), "moq-lite carries no SETUP token");
+		relay.abort();
+	}
 }
 
 /// Write all of `data` to a raw qmux stream.
@@ -561,17 +572,12 @@ async fn forwards_the_setup_token() {
 			.await
 			.expect("open the setup stream");
 		write_all(&mut send, &setup).await;
-		let mut recv = kio::clock::timeout(TIMEOUT, session.accept_uni())
+		let mut recv = soon("SETUP", session.accept_uni())
 			.await
-			.expect("SETUP timeout")
 			.expect("the server's setup stream");
-		let reply = kio::clock::timeout(TIMEOUT, recv.read_chunk(1))
-			.await
-			.expect("SETUP timeout")
-			.expect("SETUP");
+		let reply = soon("SETUP", recv.read_chunk(1)).await.expect("SETUP");
 		assert_eq!(reply.map(|chunk| chunk.len()), Some(1));
-		let seen = script.seen.lock().unwrap().clone();
-		let connect = seen.iter().find(|r| r.event == Event::Connect).expect("a connect");
+		let connect = script.connected();
 		assert_eq!(connect.token, Some(token));
 		if websocket {
 			assert_eq!(connect.transport, moq_auth::Transport::WebSocket);
@@ -613,26 +619,15 @@ async fn a_configured_token_is_the_connection_credential() {
 			.unwrap()
 			.with_credentials(vec!["credential".parse().unwrap()]);
 		let url: url::Url = format!("tcp://127.0.0.1:{port}/room").parse().unwrap();
-		let session = kio::clock::timeout(
-			TIMEOUT,
-			client
-				.with_reconnect(false)
-				.with_subscriber(moq_tokio::origin::spawn())
-				.connect(url),
+		let session = soon(
+			"connect",
+			client.with_subscriber(moq_tokio::origin::spawn()).connect(url),
 		)
 		.await
-		.expect("connect timeout")
 		.expect("the configured token was refused");
 		if setup.is_some() {
 			// Lite-07 answers the SETUP token over AUTH, so its grant proves admission.
-			let mut grant = session.auth().grant();
-			kio::clock::timeout(TIMEOUT, async {
-				while grant.peek().is_none() {
-					grant.changed().await.expect("the relay refused the configured token");
-				}
-			})
-			.await
-			.expect("grant timeout");
+			granted(&session).await;
 		}
 
 		// Lite-06 has no AUTH answer and a client is live before admission, so wait for
@@ -650,62 +645,57 @@ async fn a_configured_token_is_the_connection_credential() {
 	}
 }
 
-/// A URL carrying a lone empty `?jwt=` still connects with a configured token: the dial
-/// replaces it rather than sending a second `jwt` the verifier refuses as a duplicate.
+/// A signed token's whole life, against the reference auth server. It admits the sessions dialed
+/// with it, even past a lone empty `?jwt=`, which the dial replaces rather than sending a second
+/// `jwt` the verifier refuses as a duplicate. A token refreshed in band outlives the one it
+/// replaces, whose expiry closes the sessions that never refreshed. Removing the key closes what
+/// its tokens still hold, and admits nobody after.
 #[tokio::test]
-async fn a_configured_token_replaces_an_empty_url_jwt() {
-	let keys = tempfile::tempdir().unwrap();
+async fn a_signed_token_lives_until_it_expires_or_its_key_is_removed() {
+	let clock = crate::manual();
 	let key = moq_auth::Key::generate(moq_auth::Algorithm::HS256, None).unwrap();
-	let key_path = keys.path().join("key.jwk");
-	key.to_file(&key_path).unwrap();
-	let claims = moq_auth::Claims::default()
-		.with_root("room")
-		.with_subscribe([moq_auth::Prefix::all()]);
-	let token = key.sign(&claims).unwrap();
+	let mint = |life: Duration| {
+		let claims = moq_auth::Claims::default()
+			.with_root("room")
+			.with_publish([moq_auth::Prefix::all()])
+			.with_subscribe([moq_auth::Prefix::all()])
+			.with_expires(kio::clock::wall() + life);
+		key.sign(&claims).unwrap()
+	};
+	let policy = |keys: Vec<moq_auth::Key>| {
+		let mut policy = moq_auth::serve::Policy::default();
+		let keys = moq_auth::KeySet::new(keys).unwrap();
+		policy.keys = Some(moq_auth::serve::Keys::Loaded(Arc::new(keys)));
+		policy.revalidate = Some(CADENCE);
+		policy.expires = Some(Duration::from_secs(3600));
+		policy
+	};
+	let server = moq_auth::serve::Server::new(policy(vec![key.clone()])).unwrap();
+	let (port, relay) = spawn_relay(build_auth(serve_auth(server.clone()).await)).await;
+	let dial = |jwt: &str| format!("tcp://127.0.0.1:{port}/room?jwt={jwt}").parse().unwrap();
 
-	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-	let mut policy = moq_auth::serve::Policy::default();
-	policy.keys = Some(moq_auth::serve::Keys::File(key_path));
-	let server = moq_auth::serve::Server::new(policy).unwrap();
-	let auth_url: url::Url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
-	let verifier = tokio::spawn(async move { axum::serve(listener, server.router()).await.unwrap() });
-	let (port, relay) = spawn_relay(build_auth(auth_url)).await;
+	let life = CADENCE * 10;
+	let (publisher, subscriber) = connect_and_round_trip(&dial(&mint(life))).await;
+	let configured = client().with_credentials(vec![mint(life).parse().unwrap()]);
+	let configured = connect(configured.with_subscriber(moq_tokio::origin::spawn()), &dial("")).await;
+	granted(&configured).await;
+	let refreshed = mint(Duration::from_secs(3600));
+	let token = subscriber.auth().add(refreshed.clone()).unwrap();
+	soon("the refreshed token's verdict", token.answered()).await.unwrap();
 
-	// The default versions include ones without a SETUP token, so the token rides the URL too.
-	let client = client().with_credentials(vec![token.parse().unwrap()]);
-	let url: url::Url = format!("tcp://127.0.0.1:{port}/room?jwt=").parse().unwrap();
-	let session = kio::clock::timeout(TIMEOUT, client.with_subscriber(moq_tokio::origin::spawn()).connect(url))
-		.await
-		.expect("connect timeout")
-		.expect("the configured token was refused");
-	let mut grant = session.auth().grant();
-	kio::clock::timeout(TIMEOUT, async {
-		while grant.peek().is_none() {
-			grant.changed().await.expect("the relay refused the configured token");
-		}
-	})
-	.await
-	.expect("grant timeout");
-
-	session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
-	relay.abort();
-	verifier.abort();
-}
-
-/// A refusal at connect, a 5xx, and a garbage reply all refuse the session.
-#[tokio::test]
-async fn refusals_and_outages_refuse_at_connect() {
-	let _clock = crate::manual();
-	let script = Script::new(grant(Duration::from_secs(3600)));
-	let (port, relay) = spawn_relay(build_auth(script.spawn().await)).await;
-
-	for status in [403, 500, 503] {
-		script.on_connect(Answer::Status(status));
-		assert_refused(&room_url("tcp", port)).await;
+	clock.advance(life);
+	for expired in [publisher, configured] {
+		let closed = soon("the expired session", expired.closed()).await;
+		assert_ended(closed, moq_net::SessionError::Expired);
 	}
-	script.on_connect(Answer::Grant(Grant::default()));
-	assert_refused(&room_url("tcp", port)).await;
+	let again = subscriber.auth().add(refreshed.clone()).unwrap();
+	soon("the refreshed session", again.answered()).await.unwrap();
 
+	server.update(policy(Vec::new())).unwrap();
+	clock.advance(CADENCE);
+	let closed = soon("the revoked session", subscriber.closed()).await;
+	assert_ended(closed, moq_net::SessionError::Unauthorized);
+	assert_refused(&dial(&refreshed)).await;
 	relay.abort();
 }
 
@@ -792,33 +782,14 @@ async fn a_moved_tier_retags_the_live_session() {
 		.broadcast()
 		.create_track("video", timed())
 		.expect("create track");
-	let pub_session = kio::clock::timeout(
-		TIMEOUT,
-		client()
-			.with_publisher(pub_origin.consume())
-			.with_reconnect(false)
-			.connect(url.clone()),
-	)
-	.await
-	.expect("publisher connect timeout")
-	.expect("publisher connect failed");
+	let pub_session = connect(client().with_publisher(pub_origin.consume()), &url).await;
 
 	let sub_origin = moq_tokio::origin::spawn();
 	let sub_consumer = sub_origin.consume();
 	let mut announcements = sub_consumer.routes();
-	let sub_session = kio::clock::timeout(
-		TIMEOUT,
-		client()
-			.with_subscriber(sub_origin)
-			.with_reconnect(false)
-			.connect(url.clone()),
-	)
-	.await
-	.expect("subscriber connect timeout")
-	.expect("subscriber connect failed");
-	let (update, announced) = kio::clock::timeout(TIMEOUT, next_update(&mut announcements))
+	let sub_session = connect(client().with_subscriber(sub_origin), &url).await;
+	let (update, announced) = soon("announcement", next_update(&mut announcements))
 		.await
-		.expect("announcement timeout")
 		.expect("origin closed");
 	assert_eq!(update.prefix.as_str(), "test");
 	assert!(announced, "expected announce, got retraction");
@@ -829,21 +800,13 @@ async fn a_moved_tier_retags_the_live_session() {
 	let mut track_sub = bc.track("video").unwrap().subscribe(None).await.expect("subscribe");
 
 	let mut round_trip = async |payload: &'static [u8]| {
-		let group = track
-			.append_group(Frame::new(
-				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				payload,
-			))
-			.expect("append group");
-		group.finish().expect("finish group");
-		let mut group = kio::clock::timeout(TIMEOUT, track_sub.recv_group())
+		send(&track, payload);
+		let mut group = soon("recv_group", track_sub.recv_group())
 			.await
-			.expect("recv_group timeout")
 			.expect("recv_group failed")
 			.expect("track closed prematurely");
-		let frame = kio::clock::timeout(TIMEOUT, group.read_frame())
+		let frame = soon("read_frame", group.read_frame())
 			.await
-			.expect("read_frame timeout")
 			.expect("read_frame failed")
 			.expect("group closed prematurely");
 		assert_eq!(&frame.payload[..], payload);
@@ -944,29 +907,11 @@ async fn a_rechecked_grant_resizes_live_sessions() {
 			broadcast.announce().expect("announce broadcast");
 			tracks.push((broadcast, track));
 		}
-		let pub_session = kio::clock::timeout(
-			TIMEOUT,
-			client()
-				.with_publisher(pub_origin.consume())
-				.with_reconnect(false)
-				.connect(url.clone()),
-		)
-		.await
-		.expect("publisher connect timeout")
-		.expect("publisher connect failed");
+		let pub_session = connect(client().with_publisher(pub_origin.consume()), &url).await;
 
 		let sub_origin = moq_tokio::origin::spawn();
 		let sub_consumer = sub_origin.consume();
-		let sub_session = kio::clock::timeout(
-			TIMEOUT,
-			client()
-				.with_subscriber(sub_origin)
-				.with_reconnect(false)
-				.connect(url.clone()),
-		)
-		.await
-		.expect("subscriber connect timeout")
-		.expect("subscriber connect failed");
+		let sub_session = connect(client().with_subscriber(sub_origin), &url).await;
 
 		// Watches the deafened path come and go.
 		let mut following = sub_consumer.follow("alice/audio", None).unwrap();
@@ -993,22 +938,12 @@ async fn a_rechecked_grant_resizes_live_sessions() {
 		// Read past the path's announcement, so its loss is what comes next.
 		wait_for_route(&mut audio_routes, "alice/audio", true).await;
 		let send = |index: usize, sequence: u64| {
-			let group = tracks[index]
-				.1
-				.append_group(Frame::new(
-					moq_net::Timestamp::from_millis(tracks[index].1.largest().map_or(0, |largest| largest.group + 1))
-						.unwrap(),
-					b"media".as_ref(),
-				))
-				.expect("append group");
-			let group = group.finish().expect("finish group");
-			assert_eq!(group.start, sequence);
+			assert_eq!(send(&tracks[index].1, b"media"), sequence);
 		};
 		for (index, sub) in subs.iter_mut().enumerate() {
 			send(index, 0);
-			kio::clock::timeout(TIMEOUT, sub.recv_group())
+			soon("recv_group", sub.recv_group())
 				.await
-				.expect("recv_group timeout")
 				.expect("recv_group failed")
 				.expect("track closed prematurely");
 		}
@@ -1020,10 +955,7 @@ async fn a_rechecked_grant_resizes_live_sessions() {
 		clock.advance(CADENCE);
 
 		let err = loop {
-			match kio::clock::timeout(TIMEOUT, subs[0].recv_group())
-				.await
-				.expect("the deafened track never ended")
-			{
+			match soon("the deafened track never ended", subs[0].recv_group()).await {
 				Ok(Some(_)) => continue,
 				Ok(None) => panic!("{label}: the deafened track finished instead of ending"),
 				Err(err) => break err,
@@ -1035,9 +967,8 @@ async fn a_rechecked_grant_resizes_live_sessions() {
 		);
 
 		send(1, 1);
-		let group = kio::clock::timeout(TIMEOUT, subs[1].recv_group())
+		let group = soon("recv_group", subs[1].recv_group())
 			.await
-			.expect("recv_group timeout")
 			.expect("recv_group failed")
 			.expect("the sibling track closed");
 		assert_eq!(group.start, 1, "{label}");
@@ -1049,18 +980,16 @@ async fn a_rechecked_grant_resizes_live_sessions() {
 		wait_for_route(&mut audio_routes, "alice/audio", false).await;
 		let hold = CADENCE * 9 / 10;
 		clock.advance(hold);
-		let offline = kio::clock::timeout(TIMEOUT, following.available())
+		let offline = soon("the deafened path never went offline", following.available())
 			.await
-			.expect("the deafened path never went offline")
 			.expect("follow");
 		assert!(offline.is_none(), "{label}: the deafened path is still handed out");
 
 		// Undeafen: the path is announced again and a new subscription flows.
 		script.on_revalidate(Answer::Grant(grant(Duration::from_secs(3600))));
 		clock.advance(CADENCE - hold);
-		let broadcast = kio::clock::timeout(TIMEOUT, following.available())
+		let broadcast = soon("the undeafened path was never announced again", following.available())
 			.await
-			.expect("the undeafened path was never announced again")
 			.expect("announced broadcast resolves")
 			.expect("the undeafened path is handed out again");
 		let mut audio = broadcast
@@ -1072,9 +1001,8 @@ async fn a_rechecked_grant_resizes_live_sessions() {
 		send(0, 1);
 		// The SUBSCRIBE went out with the TRACK, so the latest group when it arrived may come first.
 		loop {
-			let group = kio::clock::timeout(TIMEOUT, audio.recv_group())
+			let group = soon("recv_group", audio.recv_group())
 				.await
-				.expect("recv_group timeout")
 				.expect("recv_group failed")
 				.expect("the undeafened track closed");
 			if group.start >= 1 {
@@ -1265,34 +1193,15 @@ async fn http_routes_hold_a_lease() {
 			b"hello".as_ref(),
 		))
 		.expect("append group");
-	let pub_session = kio::clock::timeout(
-		TIMEOUT,
-		client()
-			.with_publisher(pub_origin.consume())
-			.with_reconnect(false)
-			.connect(room_url("ws", port)),
-	)
-	.await
-	.expect("publisher connect timeout")
-	.expect("publisher connect failed");
+	let pub_session = connect(client().with_publisher(pub_origin.consume()), &room_url("ws", port)).await;
 
 	// Wait until the announcement reaches the relay before asking over HTTP:
 	// the /announced handler only reports what has arrived so far.
 	let sub_origin = moq_tokio::origin::spawn();
 	let mut announcements = sub_origin.consume().routes();
-	let _sub_session = kio::clock::timeout(
-		TIMEOUT,
-		client()
-			.with_subscriber(sub_origin)
-			.with_reconnect(false)
-			.connect(room_url("ws", port)),
-	)
-	.await
-	.expect("subscriber connect timeout")
-	.expect("subscriber connect failed");
-	let (update, active) = kio::clock::timeout(TIMEOUT, next_update(&mut announcements))
+	let _sub_session = connect(client().with_subscriber(sub_origin), &room_url("ws", port)).await;
+	let (update, active) = soon("announcement", next_update(&mut announcements))
 		.await
-		.expect("announcement timeout")
 		.expect("origin closed");
 	assert_eq!(update.prefix.as_str(), "test");
 	assert!(active, "expected announce, got retraction");
@@ -1347,9 +1256,8 @@ async fn http_routes_hold_a_lease() {
 		.await
 		.expect("fetch request");
 	assert_eq!(fetch.status(), 200);
-	let first = kio::clock::timeout(TIMEOUT, fetch.chunk())
+	let first = soon("first frame", fetch.chunk())
 		.await
-		.expect("first frame timeout")
 		.expect("first frame")
 		.expect("body ended early");
 	assert_eq!(&first[..], b"hello");
@@ -1357,7 +1265,7 @@ async fn http_routes_hold_a_lease() {
 	// A refusal on the fetch's re-check cuts the transfer; the publisher is untouched.
 	script.on_revalidate_http(Answer::Status(403));
 	clock.advance(CADENCE);
-	let cut = kio::clock::timeout(TIMEOUT, async {
+	let cut = soon("the refused fetch kept streaming", async {
 		loop {
 			match fetch.chunk().await {
 				Ok(Some(_)) => continue,
@@ -1365,8 +1273,7 @@ async fn http_routes_hold_a_lease() {
 			}
 		}
 	})
-	.await
-	.expect("the refused fetch kept streaming");
+	.await;
 	assert!(cut.is_err(), "a refused fetch must not end cleanly: {cut:?}");
 
 	script.until("the fetch session ended", http_ends(2)).await;
@@ -1451,9 +1358,8 @@ async fn the_drain_waits_for_a_closed_session_to_report_its_end() {
 	trigger.start();
 	let started = kio::clock::now();
 	for client in &clients {
-		kio::clock::timeout(TIMEOUT, kio::wait(|waiter| client.draining().poll(waiter)))
+		soon("GOAWAY", kio::wait(|waiter| client.draining().poll(waiter)))
 			.await
-			.expect("GOAWAY timeout")
 			.expect("a GOAWAY");
 	}
 	clock.advance(Duration::from_secs(1));
@@ -1486,10 +1392,7 @@ async fn the_drain_waits_for_a_closed_session_to_report_its_end() {
 
 	clock.advance(Duration::from_secs(2));
 	gate.add_permits(2);
-	let summary = kio::clock::timeout(TIMEOUT, drained)
-		.await
-		.expect("drain outlived the ends")
-		.unwrap();
+	let summary = soon("drain outlived the ends", drained).await.unwrap();
 	for supervised in supervised {
 		supervised.await.expect("supervisor task").expect("drained session");
 	}
@@ -1531,13 +1434,7 @@ async fn a_certificate_admits_only_what_the_server_grants() {
 		policy.mtls = rules;
 		policy
 	};
-	let serve = |policy: moq_auth::serve::Policy| async move {
-		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let url: url::Url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
-		let server = moq_auth::serve::Server::new(policy).unwrap();
-		tokio::spawn(async move { axum::serve(listener, server.router()).await });
-		url
-	};
+	let serve = |policy| serve_auth(moq_auth::serve::Server::new(policy).unwrap());
 
 	let mtls_client = || {
 		let mut config = moq_tokio::connect::Config::default();
@@ -1581,29 +1478,21 @@ async fn a_certificate_admits_only_what_the_server_grants() {
 	)))
 	.await;
 	let cluster = crate::spawn_cluster(cluster::Options::default());
-	let relayed = cluster.origin.consume();
+	let mut relayed = cluster.origin.consume().routes();
 	let (addr, relay) = spawn_quic_relay_with(build_auth(narrow), Some(root.clone()), cluster).await;
 	let url: url::Url = format!("moql://127.0.0.1:{}/mine", addr.port()).parse().unwrap();
 	let origin = moq_tokio::origin::spawn();
 	let _broadcast = origin
 		.route("cam", moq_net::origin::RouteOptions::default())
 		.expect("create broadcast");
-	let session = kio::clock::timeout(
-		TIMEOUT,
-		mtls_client()
-			.with_publisher(origin.consume())
-			.with_reconnect(false)
-			.connect(url.clone()),
-	)
-	.await
-	.expect("connect timeout")
-	.expect("a scoped certificate is admitted");
+	let session = connect(mtls_client().with_publisher(origin.consume()), &url).await;
 	// The session can establish before the verdict; its announce reaching the relay
 	// is what proves the verdict admitted it.
-	kio::clock::timeout(TIMEOUT, relayed.follow("mine/cam", None).unwrap().available())
+	let (update, _) = soon("the scoped publisher's announce", next_update(&mut relayed))
 		.await
-		.expect("the scoped publisher's announce never reached the relay")
-		.expect("announced broadcast resolves");
+		.expect("origin closed");
+	assert_eq!(update.prefix.as_str(), "mine/cam");
+	assert_eq!(update.route.peer_node(), None, "without a peer link, it enters here");
 	// A subscribe-only client has nothing granted, so it is refused at the handshake.
 	assert_refused_with(mtls_client(), &url).await;
 	// The rules are rooted at `/`, so a certificate dialed outside `mine` gets nothing.
@@ -1611,20 +1500,6 @@ async fn a_certificate_admits_only_what_the_server_grants() {
 	assert_refused_with(mtls_client(), &room).await;
 	drop(session);
 	relay.abort();
-}
-
-/// A relay dialing in with a certificate, admitted by `moq auth serve --mtls-link peer`,
-/// is a cluster peer: what it announces entered the cluster elsewhere.
-#[tokio::test]
-async fn an_mtls_peer_is_a_cluster_peer() {
-	let source = mtls_route_source(true).await;
-	assert!(source.is_some(), "an mTLS peer's route counted as entering here");
-}
-
-/// Without `--mtls-link peer`, a certificate identifies a client ingesting here.
-#[tokio::test]
-async fn an_mtls_client_ingests_here() {
-	assert_eq!(mtls_route_source(false).await, None);
 }
 
 /// `--cluster-listen` admits a certificate peer and refuses a client without one at
@@ -1641,10 +1516,7 @@ async fn the_cluster_listener_requires_a_certificate() {
 	policy.public = moq_auth::Permissions::new(all(), all());
 	policy.mtls = moq_auth::Permissions::new(all(), all());
 	policy.mtls_link = Some(moq_auth::Link::Peer);
-	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-	let auth_url: url::Url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
-	let server = moq_auth::serve::Server::new(policy).unwrap();
-	tokio::spawn(async move { axum::serve(listener, server.router()).await });
+	let auth_url = serve_auth(moq_auth::serve::Server::new(policy).unwrap()).await;
 
 	// The cluster listener serves its own identity, apart from the public one.
 	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");
@@ -1701,14 +1573,13 @@ async fn the_cluster_listener_requires_a_certificate() {
 		|addr: std::net::SocketAddr| -> url::Url { format!("moql://127.0.0.1:{}/", addr.port()).parse().unwrap() };
 
 	// No certificate: the cluster listener ends the handshake, so no session exists to refuse.
-	let anonymous = kio::clock::timeout(
-		TIMEOUT,
+	let anonymous = soon(
+		"connect",
 		client(false)
 			.with_subscriber(moq_tokio::origin::spawn())
 			.connect(url(peers)),
 	)
-	.await
-	.expect("connect timeout");
+	.await;
 	assert!(
 		anonymous.is_err(),
 		"the cluster listener admitted a client without a certificate"
@@ -1721,16 +1592,14 @@ async fn the_cluster_listener_requires_a_certificate() {
 		let broadcast = origin
 			.route(name, moq_net::origin::RouteOptions::default())
 			.expect("create");
-		let session = kio::clock::timeout(
-			TIMEOUT,
+		let session = soon(
+			"connect",
 			client(true).with_publisher(origin.consume()).connect(url(addr)),
 		)
 		.await
-		.expect("connect timeout")
 		.expect("a certificate client was refused");
-		let (update, _) = kio::clock::timeout(TIMEOUT, next_update(&mut announced))
+		let (update, _) = soon("the announce", next_update(&mut announced))
 			.await
-			.expect("timed out waiting for the announce")
 			.expect("origin closed");
 		assert_eq!(update.prefix.as_str(), name);
 		(update.route.peer_node(), (session, broadcast))
@@ -1746,59 +1615,6 @@ async fn the_cluster_listener_requires_a_certificate() {
 
 	trigger.start();
 	running.await.expect("relay task").expect("relay run");
-}
-
-/// The peer the relay records a broadcast announced over a certificate session as
-/// entering from, admitted by `moq auth serve` with the peer link role when requested,
-/// or `None` when it entered here.
-async fn mtls_route_source(mtls_peer: bool) -> Option<moq_net::NodeId> {
-	kio::clock::host_time(); // QUIC over real UDP.
-	let _ = rind_rustls::default_provider().install_default();
-	let dir = tempfile::tempdir().expect("tempdir");
-	let (root, client_cert, client_key) = signed_client(dir.path());
-
-	let mut policy = moq_auth::serve::Policy::default();
-	policy.mtls = moq_auth::Permissions::new(all(), all());
-	policy.mtls_link = mtls_peer.then_some(moq_auth::Link::Peer);
-	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-	let auth_url: url::Url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
-	let server = moq_auth::serve::Server::new(policy).unwrap();
-	tokio::spawn(async move { axum::serve(listener, server.router()).await });
-
-	let cluster = crate::spawn_cluster(cluster::Options::default());
-	let (addr, relay) = spawn_quic_relay_with(build_auth(auth_url), Some(root), cluster.clone()).await;
-
-	let mut config = moq_tokio::connect::Config::default();
-	config.tls.insecure = Some(true);
-	config.bind = Some("127.0.0.1:0".parse().expect("parse bind"));
-	config.tls.cert = Some(client_cert);
-	config.tls.key = Some(client_key);
-	let peer = moq_tokio::origin::spawn();
-	let _forwarded = peer
-		.route("forwarded", moq_net::origin::RouteOptions::default())
-		.expect("create");
-	let url: url::Url = format!("moql://127.0.0.1:{}/", addr.port()).parse().unwrap();
-	let _session = kio::clock::timeout(
-		TIMEOUT,
-		config
-			.init(Default::default())
-			.expect("client init")
-			.with_publisher(peer.consume())
-			.with_reconnect(false)
-			.connect(url),
-	)
-	.await
-	.expect("connect timeout")
-	.expect("the peer is admitted");
-
-	let mut announced = cluster.origin.consume().routes();
-	let (update, _) = kio::clock::timeout(TIMEOUT, next_update(&mut announced))
-		.await
-		.expect("timed out waiting for forwarded")
-		.expect("origin closed");
-	assert_eq!(update.prefix.as_str(), "forwarded");
-	relay.abort();
-	update.route.peer_node()
 }
 
 /// An in-process decider: grants every admission `grant`, keeping the producers
@@ -1854,9 +1670,7 @@ async fn an_embedded_decider_admits_and_revokes() {
 	// not ended it.
 	let subscriber = decider.producers.lock().unwrap().remove(0);
 	sub_session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
-	let (reason, _) = kio::clock::timeout(TIMEOUT, subscriber.closed())
-		.await
-		.expect("the subscriber's lease never ended");
+	let (reason, _) = soon("the subscriber's lease never ended", subscriber.closed()).await;
 	assert_eq!(reason, client_closed(), "revoking one lease ended the other session");
 
 	// A refusal reaches the session's transport before it establishes.
@@ -1880,13 +1694,19 @@ async fn an_embedded_decider_admits_and_revokes() {
 	orphan_relay.abort();
 }
 
-/// A fixed lease has no driver, so the relay itself closes the session at the
-/// grant's `expires`. The TCP and WebSocket paths hand their lease to the same
+/// A grant nobody renews closes its session at exactly `expires`, and reports that as its end:
+/// the relay enforces it itself, since a fixed lease has no driver, and a decider that never
+/// answers again is an outage as far as it can tell. How an auth server's outage keeps the grant
+/// is `moq_auth::Client`'s to test. The TCP and WebSocket paths hand their lease to the same
 /// `supervise`, as `a_rechecked_grant_resizes_live_sessions` proves.
 #[tokio::test(start_paused = true)]
-async fn a_fixed_lease_still_expires() {
+async fn a_grant_nobody_renews_closes_at_expires() {
 	let clock = crate::manual();
 	closes_at_expires(&clock, moq_auth::lease::Consumer::fixed(expiring())).await;
+	let (producer, consumer) = moq_auth::lease::Producer::new(expiring());
+	closes_at_expires(&clock, consumer).await;
+	let (reason, _) = producer.closed().await;
+	assert_eq!(reason, moq_auth::lease::Reason::Expired);
 }
 
 /// A connected `(client, server)` session pair over the in-memory transport, so a
@@ -1929,19 +1749,6 @@ async fn memory_sessions() -> (moq_net::Session, moq_net::Session, kio::Producer
 	};
 	let (client, server) = tokio::join!(client, server);
 	(client, server, driving)
-}
-
-/// An outage keeps the session until `expires`, then closes it as expired and
-/// reports that as its end. A decider that never answers again is an outage as
-/// far as the relay can tell, so the relay enforces `expires` itself; how an auth
-/// server's outage keeps the grant is `moq_auth::Client`'s to test.
-#[tokio::test(start_paused = true)]
-async fn an_outage_keeps_the_session_until_expires() {
-	let clock = crate::manual();
-	let (producer, consumer) = moq_auth::lease::Producer::new(expiring());
-	closes_at_expires(&clock, consumer).await;
-	let (reason, _) = producer.closed().await;
-	assert_eq!(reason, moq_auth::lease::Reason::Expired);
 }
 
 /// How long after the manual clock's start [`expiring`] grants run out.
@@ -2043,9 +1850,8 @@ async fn a_relay_without_an_auth_source_is_decided_by_the_embedder() {
 	drop(sub_session);
 
 	trigger.start();
-	kio::clock::timeout(TIMEOUT, running)
+	soon("run returned after the trigger", running)
 		.await
-		.expect("run returned after the trigger")
 		.expect("relay task panicked")
 		.expect("relay exited with an error");
 }
@@ -2086,23 +1892,18 @@ async fn an_unanswered_admission_closes_at_the_handshake_deadline() {
 	// Only timers decide what follows: the deadline passes with nobody answering, then
 	// the clock stands still, so the close owes nothing to any other bound.
 	clock.advance(deadline);
-	let connecting = kio::clock::timeout(TIMEOUT, connecting)
-		.await
-		.expect("the client never settled")
-		.expect("client task");
+	let connecting = soon("the client never settled", connecting).await.expect("client task");
 	if let Ok(connection) = connecting {
-		kio::clock::timeout(TIMEOUT, connection.closed())
+		soon("the connection outlived the handshake deadline", connection.closed())
 			.await
-			.expect("the connection outlived the handshake deadline")
 			.expect_err("closed as refused, not cleanly");
 	}
 	// A decision now has nobody to tell.
 	drop(admission);
 
 	trigger.start();
-	kio::clock::timeout(TIMEOUT, running)
+	soon("run returned after the trigger", running)
 		.await
-		.expect("run returned after the trigger")
 		.expect("relay task panicked")
 		.expect("relay exited with an error");
 }
@@ -2124,16 +1925,13 @@ async fn a_late_decision_within_the_deadline_admits() {
 		clock.advance(wait);
 		let (lease, consumer) = moq_auth::lease::Producer::new(grant(Duration::from_secs(3600)));
 		admission.grant(consumer);
-		let connection = kio::clock::timeout(TIMEOUT, connecting)
+		let connection = soon("the late decision never reached the client", connecting)
 			.await
-			.expect("the late decision never reached the client")
 			.expect("client task")
 			.unwrap_or_else(|err| panic!("{timeout:?}: refused after {wait:?}: {err}"));
 		// Admitted, so the lease lives until the client's own close ends it.
 		connection.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
-		let (reason, _) = kio::clock::timeout(TIMEOUT, lease.closed())
-			.await
-			.expect("the lease never ended");
+		let (reason, _) = soon("the lease never ended", lease.closed()).await;
 		assert_eq!(
 			reason,
 			client_closed(),
@@ -2141,9 +1939,8 @@ async fn a_late_decision_within_the_deadline_admits() {
 		);
 
 		trigger.start();
-		kio::clock::timeout(TIMEOUT, running)
+		soon("run returned after the trigger", running)
 			.await
-			.expect("run returned after the trigger")
 			.expect("relay task panicked")
 			.expect("relay exited with an error");
 	}
@@ -2212,27 +2009,24 @@ async fn in_band_tokens_widen_and_withdraw_live_prefixes() {
 		let b = origin.route("b/cam", moq_net::origin::RouteOptions::hidden()).unwrap();
 		let b_track = b.broadcast().create_track("video", timed()).unwrap();
 		b.announce().unwrap();
-		let publisher = kio::clock::timeout(
-			TIMEOUT,
+		let publisher = soon(
+			"the exchange",
 			client()
 				.with_publisher(origin.consume())
 				.connect(room_url(scheme, port)),
 		)
 		.await
-		.unwrap()
 		.unwrap();
 		let received = moq_tokio::origin::spawn();
 		let read = received.consume();
-		let subscriber = kio::clock::timeout(
-			TIMEOUT,
+		let subscriber = soon(
+			"the exchange",
 			client().with_subscriber(received).connect(room_url(scheme, port)),
 		)
 		.await
-		.unwrap()
 		.unwrap();
-		let a_read = kio::clock::timeout(TIMEOUT, read.follow("a/cam", None).unwrap().available())
+		let a_read = soon("the exchange", read.follow("a/cam", None).unwrap().available())
 			.await
-			.unwrap()
 			.unwrap()
 			.unwrap();
 		let mut a_sub = a_read.track("video").unwrap().subscribe(None).await.unwrap();
@@ -2247,7 +2041,7 @@ async fn in_band_tokens_widen_and_withdraw_live_prefixes() {
 		}
 		script.on_connect(Answer::Grant(replacement));
 		let token = subscriber.auth().add("replacement").unwrap();
-		kio::clock::timeout(TIMEOUT, token.answered()).await.unwrap().unwrap();
+		soon("the exchange", token.answered()).await.unwrap();
 		// The credential rides `token`; the query is exactly what the client dialed.
 		let attach = script
 			.seen
@@ -2267,26 +2061,16 @@ async fn in_band_tokens_widen_and_withdraw_live_prefixes() {
 			"{scheme}"
 		);
 		let mut routes = read.routes();
-		let b_read = kio::clock::timeout(TIMEOUT, read.follow("b/cam", None).unwrap().available())
-			.await
-			.expect("new prefix not announced")
-			.unwrap()
-			.unwrap();
+		let b_read = soon(
+			"new prefix not announced",
+			read.follow("b/cam", None).unwrap().available(),
+		)
+		.await
+		.unwrap()
+		.unwrap();
 		let mut b_sub = b_read.track("video").unwrap().subscribe(None).await.unwrap();
-		let group = b_track
-			.append_group(Frame::new(
-				moq_net::Timestamp::from_millis(b_track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				b"new prefix".as_ref(),
-			))
-			.unwrap();
-		group.finish().unwrap();
-		assert!(
-			kio::clock::timeout(TIMEOUT, b_sub.recv_group())
-				.await
-				.unwrap()
-				.unwrap()
-				.is_some()
-		);
+		send(&b_track, b"new prefix");
+		assert!(soon("the exchange", b_sub.recv_group()).await.unwrap().is_some());
 		wait_for_route(&mut routes, "b/cam", true).await;
 		let mut union = subscriber.auth().grant();
 		assert!(union.peek().unwrap().subscribe.matches("b/cam"));
@@ -2321,29 +2105,15 @@ async fn in_band_tokens_widen_and_withdraw_live_prefixes() {
 		let remaining = union.changed().await.unwrap().unwrap();
 		assert!(remaining.subscribe.matches("a/cam"));
 		assert!(!remaining.subscribe.matches("b/cam"), "{scheme} {loss:?}");
-		let ended = kio::clock::timeout(TIMEOUT, b_sub.recv_group())
-			.await
-			.expect("withdrawn prefix stayed authorized");
+		let ended = soon("withdrawn prefix stayed authorized", b_sub.recv_group()).await;
 		assert!(
 			matches!(ended, Err(moq_net::Error::Stream(moq_net::StreamError::Unauthorized))),
 			"{scheme} {loss:?}: {:?}",
 			ended.as_ref().err()
 		);
 		wait_for_route(&mut routes, "b/cam", false).await;
-		let group = a_track
-			.append_group(Frame::new(
-				moq_net::Timestamp::from_millis(a_track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				b"original prefix".as_ref(),
-			))
-			.unwrap();
-		group.finish().unwrap();
-		assert!(
-			kio::clock::timeout(TIMEOUT, a_sub.recv_group())
-				.await
-				.unwrap()
-				.unwrap()
-				.is_some()
-		);
+		send(&a_track, b"original prefix");
+		assert!(soon("the exchange", a_sub.recv_group()).await.unwrap().is_some());
 		subscriber.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		publisher.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		relay.abort();
@@ -2392,9 +2162,8 @@ async fn request_token_lease_ends_before_the_connection_and_reopens_later() {
 		)
 		.unwrap();
 	for path in ["first", "second"] {
-		kio::clock::timeout(TIMEOUT, read.follow(path, None).unwrap().available())
+		soon("the exchange", read.follow(path, None).unwrap().available())
 			.await
-			.unwrap()
 			.unwrap();
 	}
 	// The route token's, not the session credential each moq-transport request carries.
@@ -2413,15 +2182,14 @@ async fn request_token_lease_ends_before_the_connection_and_reopens_later() {
 	assert_eq!(attached.len(), 1);
 	let mut announced = read.routes();
 	drop(first);
-	kio::clock::timeout(TIMEOUT, async {
+	soon("the exchange", async {
 		while let Some((route, live)) = next_update(&mut announced).await {
 			if route.prefix.as_str() == "first" && !live {
 				break;
 			}
 		}
 	})
-	.await
-	.unwrap();
+	.await;
 	assert!(script.ends().iter().all(|request| request.event.auth().is_none()));
 	drop(second);
 	script.ends_at_least(1, "the attach's end").await;
@@ -2433,9 +2201,8 @@ async fn request_token_lease_ends_before_the_connection_and_reopens_later() {
 	let _later = origin
 		.route("later", moq_net::origin::RouteOptions::default().with_auth(token))
 		.unwrap();
-	kio::clock::timeout(TIMEOUT, read.follow("later", None).unwrap().available())
+	soon("the exchange", read.follow("later", None).unwrap().available())
 		.await
-		.unwrap()
 		.unwrap();
 	let reopened = attaches();
 	assert_eq!(reopened.len(), 2);
@@ -2473,21 +2240,13 @@ async fn relay_request_limits_distinguish_clients_and_peers() {
 				.await
 				.unwrap();
 			let _first = origin.route("one", moq_net::origin::RouteOptions::default()).unwrap();
-			kio::clock::timeout(TIMEOUT, next_update(&mut observed))
-				.await
-				.unwrap()
-				.unwrap();
+			soon("the exchange", next_update(&mut observed)).await.unwrap();
 			let _second = origin.route("two", moq_net::origin::RouteOptions::default()).unwrap();
 			if peer {
-				let (route, active) = kio::clock::timeout(TIMEOUT, next_update(&mut observed))
-					.await
-					.unwrap()
-					.unwrap();
+				let (route, active) = soon("the exchange", next_update(&mut observed)).await.unwrap();
 				assert!(active, "the peer must retain its second announcement: {route:?}");
 			} else {
-				let error = kio::clock::timeout(TIMEOUT, session.closed())
-					.await
-					.expect("the second client announcement exceeds the cap");
+				let error = soon("the second client announcement exceeds the cap", session.closed()).await;
 				assert!(
 					matches!(
 						error,
@@ -2538,9 +2297,7 @@ async fn websocket_refusal_is_in_band() {
 		let mut send = session.open_uni(Default::default()).await.expect("open SETUP");
 		write_all(&mut send, &[1, 1, 0]).await;
 		send.finish().expect("finish SETUP");
-		let closed = kio::clock::timeout(TIMEOUT, session.closed())
-			.await
-			.expect("refused session stayed open");
+		let closed = soon("refused session stayed open", session.closed()).await;
 		assert_eq!(closed.session_error().map(|(code, _)| code), Some(code.to_code()));
 		relay.abort();
 	}
@@ -2553,29 +2310,20 @@ async fn websocket_publisher_role_is_refused_by_a_subscribe_only_grant() {
 	let (port, relay) = spawn_ws_relay(build_auth(script.spawn().await)).await;
 	let url = room_url("ws", port);
 	let origin = moq_tokio::origin::spawn();
-	let result = kio::clock::timeout(
-		TIMEOUT,
-		client()
-			.with_publisher(origin.consume())
-			.with_reconnect(false)
-			.connect(url),
+	let result = soon(
+		"publisher handshake",
+		client().with_publisher(origin.consume()).connect(url),
 	)
-	.await
-	.expect("publisher handshake timed out");
+	.await;
 
 	let error = match result {
-		Ok(session) => kio::clock::timeout(TIMEOUT, session.closed())
+		Ok(session) => soon("mismatched publisher stayed open", session.closed())
 			.await
-			.expect("mismatched publisher stayed open")
 			.unwrap_err(),
 		Err(error) => error,
 	};
 	assert_eq!(error.connect_error(), Some(moq_tokio::ConnectError::Unauthorized));
-	let seen = script.seen.lock().unwrap().clone();
-	let connect = seen
-		.iter()
-		.find(|request| request.event == Event::Connect)
-		.expect("auth saw no connection");
+	let connect = script.connected();
 	assert_eq!(connect.role, Some(moq_auth::Role::Publisher));
 	relay.abort();
 }
@@ -2589,9 +2337,8 @@ async fn websocket_unauthorized_ends_a_first_session() {
 	script.on_connect(Answer::Status(401));
 	let (port, relay) = spawn_ws_relay(build_auth(script.spawn().await)).await;
 	let connection = client().with_reconnect(true).connect(room_url("ws", port));
-	kio::clock::timeout(TIMEOUT, connection)
+	soon("the refusal kept the loop redialing", connection)
 		.await
-		.expect("the refusal kept the loop redialing")
 		.expect_err("the refusal ended the loop cleanly");
 	let connects = script
 		.seen

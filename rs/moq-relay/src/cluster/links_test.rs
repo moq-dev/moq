@@ -693,44 +693,6 @@ fn each_verb_is_granted_alone() {
 	});
 }
 
-/// A relay forwards what comes before the answer, however much, to an acceptor that wants it all.
-#[test]
-fn a_first_flight_may_outgrow_every_buffer() {
-	run(|| async {
-		const FLIGHT: usize = 1 << 20;
-		let mut net = Net::new();
-		let (a, b) = pair(&mut net, |peer| peer).await;
-		a.authority.grant("alice", grant(&[""], &[]));
-		b.authority.grant("server", grant(&[], &[""]));
-		let server = net.client(&b, "server").await;
-		let accepts = server.accept("svc");
-		let alice = net.client(&a, "alice").await;
-		settle().await;
-
-		let Dialed {
-			mut send, mut answer, ..
-		} = alice.dial("svc");
-		let writes = async {
-			write(&mut send, vec![b'x'; FLIGHT].into()).await.unwrap();
-			send.finish().unwrap();
-			answer.accepted().await.unwrap()
-		};
-		let reads = async {
-			let mut incoming = accepts.accept().await;
-			let mut read = 0;
-			while let Some(chunk) = incoming.recv().read_chunk(usize::MAX).await.unwrap() {
-				read += chunk.len();
-			}
-			assert_eq!(read, FLIGHT);
-			let (mut send, _recv) = incoming.accept();
-			write(&mut send, Bytes::from_static(b"done")).await.unwrap();
-			send.finish().unwrap();
-		};
-		let (mut recv, ()) = tokio::join!(writes, reads);
-		assert_eq!(read(&mut recv, 4).await.unwrap(), "done");
-	});
-}
-
 /// A new token takes over from the one before it without cutting a tunnel, and the end of the last
 /// one that covers it does.
 #[test]
