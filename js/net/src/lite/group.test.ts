@@ -411,3 +411,17 @@ test("a lite-07 frame numbered past the safe integer range is refused", async ()
 	expect(err).toBeInstanceOf(ProtocolViolation);
 	expect(producer.consume().frameCount).toBe(Number.MAX_SAFE_INTEGER);
 });
+
+// Mirrors the Rust `Group::MAX_SIZE` test.
+test("a GROUP header is capped at three of the longest varints", async () => {
+	const decode = (body: Uint8Array) => {
+		const wire = concat([encodeVarint(body.byteLength, Version.DRAFT_07), body]);
+		return Group.decode(new Reader(undefined, wire, Version.DRAFT_07), Version.DRAFT_07);
+	};
+	// Each field spelled as a 9-byte varint, its lead byte all ones.
+	const field = [0xff, 0, 0, 0, 0, 0, 0, 0, 5];
+	const longest = await decode(new Uint8Array([...field, ...field, ...field]));
+	expect([longest.subscribe, longest.key, longest.frameStart]).toEqual([5n, 5n, 5]);
+	// Refused at the length prefix, before the body is read.
+	await expect(decode(new Uint8Array(28))).rejects.toThrow("message too large: 28 bytes (max 27)");
+});

@@ -729,20 +729,8 @@ interface ListingView {
 // that could serve it from above too (`covering`), or only those at or above it (`exact`).
 type Reach = "beneath" | "both" | "above";
 
-// Why no broadcast may be published at `path`, undefined when one may. Navigation belongs to
-// relative references, resolved before publication, and a control character would let a name
-// forge lines in logs and listings. `\p{Cc}` is exactly Rust's `char::is_control`.
-function unpublishable(path: Path.Valid): string | undefined {
-	if (path.includes("*")) return "path contains a `*`";
-	if (/\p{Cc}/u.test(path)) return "broadcast path contains a control character";
-	if (Path.parts(path).some((segment) => segment === "." || segment === "..")) {
-		return "broadcast path contains a navigation segment";
-	}
-	return undefined;
-}
-
 function publishPath(path: Path.Valid): void {
-	const reason = unpublishable(path);
+	const reason = Path.unpublishable(path);
 	if (reason !== undefined) throw new Error(reason);
 }
 
@@ -2377,7 +2365,7 @@ export class Producer implements Table {
 			// would end discovery for the whole session.
 			accepts: (prefix) => {
 				const path = Path.tryJoin(this.#scope.root, prefix);
-				if (path === undefined || unpublishable(path) !== undefined) return false;
+				if (path === undefined || Path.unpublishable(path) !== undefined) return false;
 				// The wire still counts escaped `/`s, which `receive` checks when it encodes the path.
 				return Path.check(path) === undefined && this.#scope.overlaps(path);
 			},
@@ -4008,7 +3996,7 @@ export class Consumer implements Reader {
 		signal?.throwIfAborted();
 		// Nothing can be published at such a path, so a peer's request for one is refused here
 		// rather than handed to a claim whose answer would throw.
-		if (unpublishable(path) !== undefined) throw unroutable();
+		if (Path.unpublishable(path) !== undefined) throw unroutable();
 		const cancelled = new Once<true>();
 		let release: Dispose | undefined;
 		const abort = () => {

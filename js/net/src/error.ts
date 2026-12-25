@@ -311,7 +311,9 @@ export class TimestampMismatch extends Stream {
 }
 
 /**
- * The requested broadcast or track is not served here.
+ * The requested broadcast, track, or group is not served here.
+ *
+ * Raised locally by a request nothing answers, and decoded from a moq-lite peer's `NOT_FOUND` reset.
  *
  * @public
  */
@@ -605,6 +607,7 @@ export function fromTransport(err: unknown, options?: TransportErrorOptions): Er
 	if (code === StreamCode.FrameTooLarge) return new FrameTooLarge({ cause: err });
 	if (code === StreamCode.GroupTooLarge) return new GroupTooLarge({ cause: err });
 	if (code === StreamCode.TimestampMismatch) return new TimestampMismatch({ cause: err });
+	if (code === StreamCode.NotFound) return new NotFound("reset by the peer", { cause: err });
 	return new Stream(code, { cause: err });
 }
 

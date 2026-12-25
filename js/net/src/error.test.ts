@@ -450,6 +450,11 @@ test("toStreamCode and fromTransport agree on what a code means", () => {
 	expect(fromTransport(toTransport(StreamCode.GroupTooLarge, "overflow"))).toBeInstanceOf(GroupTooLarge);
 	expect(new GroupTooLarge()).toBeInstanceOf(StreamError);
 	expect(fromTransport(toTransport(StreamCode.TimestampMismatch, "mismatch"))).toBeInstanceOf(TimestampMismatch);
+	const missing = toTransport(StreamCode.NotFound, "missing");
+	expect(fromTransport(missing)).toBeInstanceOf(NotFound);
+	expect(fromTransport(missing).cause).toBe(missing);
+	// The drafts do not assign 0x33, so there it is no NotFound.
+	expect(fromTransport(missing, { version: Version.DRAFT_22 })).not.toBeInstanceOf(NotFound);
 
 	// The values the four codes were sent from before they were assigned stay reserved:
 	// a peer still emitting one is not read as anything.

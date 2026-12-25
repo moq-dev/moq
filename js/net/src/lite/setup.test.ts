@@ -222,6 +222,38 @@ test("SETUP rejects a path with malformed UTF-8", async () => {
 	await expect(decodeParam(PARAM_PATH, new Uint8Array([0xc3, 0x28]))).rejects.toThrow();
 });
 
+// Mirrors the Rust `setup_request_target_syntax`.
+test("SETUP path decodes only an RFC 3986 request target", async () => {
+	const decode = (path: string) => decodeParam(PARAM_PATH, new TextEncoder().encode(path), Version.DRAFT_07);
+	for (const valid of [
+		"",
+		"?a",
+		"?a:b",
+		"/room:1",
+		"/a:b@c/!$&'()*+,;=~%20?x=/??%af",
+		"room",
+		"room/a:b",
+		"room/live?auth=a",
+	]) {
+		expect((await decode(valid)).path).toBe(valid);
+	}
+	for (const invalid of [
+		"/#frag",
+		"/a b",
+		"/%fa%",
+		"/%aZ",
+		"/a?x=[",
+		"/é",
+		"https://host",
+		"room:1",
+		"/a\\b",
+		"a\nb",
+		"/a\n",
+	]) {
+		await expect(decode(invalid)).rejects.toThrow(ProtocolViolation);
+	}
+});
+
 test("SETUP encode stops at the 65,535-byte receive limit", async () => {
 	// Count, id, and a 4-byte length varint precede the path.
 	const atLimit = 65_535 - 6;

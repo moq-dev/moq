@@ -13,6 +13,13 @@ import * as Message from "./message.ts";
 import { DataType } from "./stream.ts";
 import { hasFrameBounds, type Version } from "./version.ts";
 
+/**
+ * The largest GROUP body: its three fields, each at the longest (9-byte) varint, so a header still
+ * arriving holds few bytes. Versions before lite-07 carry fewer or shorter fields. Mirrors the
+ * Rust `Group::MAX_SIZE`.
+ */
+const MAX_GROUP_SIZE = 3 * 9;
+
 export class Group {
 	subscribe: bigint;
 	key: bigint;
@@ -68,11 +75,7 @@ export class Group {
 	}
 
 	static async decode(r: Reader, version: Version): Promise<Group> {
-		return Message.decode(r, (r) => Group.#decode(r, version));
-	}
-
-	static async decodeMaybe(r: Reader, version: Version): Promise<Group | undefined> {
-		return Message.decodeMaybe(r, (r) => Group.#decode(r, version));
+		return Message.decode(r, (r) => Group.#decode(r, version), MAX_GROUP_SIZE);
 	}
 }
 

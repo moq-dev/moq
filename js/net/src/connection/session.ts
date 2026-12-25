@@ -81,6 +81,9 @@ export interface Session {
 	 * need moq-lite-07 or newer and fail on moq-transport. Direct requests name only the
 	 * path, so use one that stays bound to the same publisher identity throughout the read.
 	 *
+	 * Throws for a path that cannot name a broadcast: one with a `*`, a `.` or `..` segment, or a
+	 * control character, or one longer or deeper than the wire allows.
+	 *
 	 * Every session `connect` and `accept` open has it. It is optional only so implementations of
 	 * this interface written against 0.22.x still compile; it becomes required at the next breaking
 	 * release.

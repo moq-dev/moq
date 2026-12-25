@@ -961,9 +961,12 @@ export class LiveRanges {
 		}
 		// Retuned before the adds, so a retune names a range live before this edit.
 		const retuned: [bigint, WireRange][] = [];
+		// Hashed, so a full message of retunes costs each one once, not one per earlier one.
+		const seen = new Set<bigint>();
 		for (const [id, retune] of update.retune ?? []) {
 			// Each range once: one retuned twice in an edit says nothing a single one doesn't.
-			if (retuned.some(([tuned]) => tuned === id)) throw new ProtocolViolation(`range id retuned twice: ${id}`);
+			if (seen.has(id)) throw new ProtocolViolation(`range id retuned twice: ${id}`);
+			seen.add(id);
 			const range = this.#live.get(id);
 			if (range === undefined) throw new ProtocolViolation(`no live range to retune: ${id}`);
 			const live = range.start?.live;

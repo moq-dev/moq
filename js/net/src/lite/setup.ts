@@ -53,6 +53,21 @@ async function checkNode(value: Uint8Array, version: Version): Promise<void> {
 	if (relay === 0n || marked || !(await r.done())) throw new Error("setup Node ID is malformed");
 }
 
+/**
+ * Decode an RFC 3986 `path-abempty [ "?" query ]`: pchar, `/`, `?`, and `%HH`. Mirrors the Rust
+ * `request_target`.
+ */
+function requestTarget(bytes: Uint8Array): string {
+	const target = decodeUtf8(bytes);
+	// TEMPORARY MIGRATION: until the next relay bump, accept released Unix clients'
+	// relative ?path=room targets (path-noscheme excludes ':' in the first segment).
+	if (/^[^/?]*:/.test(target)) throw new ProtocolViolation("setup path has a scheme");
+	if (/[^A-Za-z0-9\-._~!$&'()*+,;=:@/?%]|%(?![0-9A-Fa-f]{2})/.test(target)) {
+		throw new ProtocolViolation("setup path is not a request target");
+	}
+	return target;
+}
+
 /** SETUP only carries negotiation parameters, so it gets a far smaller cap than other messages. */
 const MAX_SETUP_SIZE = 0xffff;
 
@@ -328,7 +343,7 @@ export class Setup {
 		// An empty path is valid and means the same as omitting the parameter, so a
 		// client that wants the root doesn't have to special-case it.
 		const pathBytes = params.getBytes(PARAM_PATH);
-		const path = pathBytes === undefined ? undefined : decodeUtf8(pathBytes);
+		const path = pathBytes === undefined ? undefined : requestTarget(pathBytes);
 
 		const roleCode = await params.getVarint(PARAM_ROLE, version);
 		const role = roleCode === undefined ? Role.Both : roleFromCode(roleCode);
