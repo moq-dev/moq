@@ -190,6 +190,25 @@ const TAG_HEADER_LEN: usize = 11;
 mod tests {
 	use super::*;
 
+	/// An AVC sequence header whose PPS alone passes what a track may keep ends the publish, rather
+	/// than being dropped like a malformed one, which would leave a session without video.
+	#[tokio::test(start_paused = true)]
+	async fn an_oversized_sequence_header_ends_the_import() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut importer = moq_mux::container::flv::Import::new(broadcast, catalog.reserve());
+		importer.decode(&file_header()).unwrap();
+
+		import(&mut importer, TAG_VIDEO, 0, &[0x17, 0, 0, 0, 0]).expect("a malformed header is dropped");
+		let mut header = vec![
+			0x17, 0, 0, 0, 0, 1, 0x42, 0xc0, 0x1f, 0xff, 0xe1, 0, 4, 0x67, 0x42, 0xc0, 0x1f,
+		];
+		header.extend_from_slice(&[1, 0xff, 0xff, 0x68]);
+		header.resize(header.len() + 0xfffe, 0xff);
+		let err = import(&mut importer, TAG_VIDEO, 0, &header).unwrap_err();
+		assert!(err.to_string().contains("bytes of parameter sets"), "{err}");
+	}
+
 	#[test]
 	fn tag_reader_splits_header_and_tags() {
 		let mut reader = TagReader::new();

@@ -124,3 +124,18 @@ async fn pids_do_not_follow_the_order_renditions_were_listed() {
 	let pid = |name| export.program.tracks[export.program.names.get(name).unwrap()].pid;
 	assert_eq!((pid("a"), pid("b")), (FIRST_ES_PID, FIRST_ES_PID + 1));
 }
+
+/// Every frame read under an avcC shares one parse of it.
+#[tokio::test(start_paused = true)]
+async fn a_codec_config_is_parsed_once() {
+	let (mut export, _keep) = super::super::export_test::export_declared(0, &[&[0, 40]]).await;
+	export.next().await.unwrap().unwrap();
+	let video = export.program.names.get("video").unwrap().clone();
+	let track = export.program.tracks.get_mut(&video).unwrap();
+	let read = track.record.clone().expect("a frame was read");
+	let next = track.record(StreamType::H264).unwrap().unwrap();
+	assert!(
+		Arc::ptr_eq(&read, &next),
+		"the next frame parsed the codec config again"
+	);
+}

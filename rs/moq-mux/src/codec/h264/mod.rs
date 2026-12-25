@@ -390,6 +390,7 @@ impl Avcc {
 /// and any bytes after the PPS array must form a whole High-profile extension.
 fn decode_avcc(avcc: &[u8]) -> Result<mp4_atom::Avcc> {
 	use mp4_atom::Atom;
+	InBandCodec::H264.check_record(avcc)?;
 	mp4_atom::Avcc::decode_body(&mut &avcc[..]).map_err(|err| match err {
 		mp4_atom::Error::UnknownVersion(version) => Error::AvccVersion(version),
 		_ => Error::AvccTruncated,

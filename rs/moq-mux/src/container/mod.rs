@@ -28,6 +28,8 @@ mod join;
 mod lang;
 mod name;
 mod producer;
+#[cfg(test)]
+mod record_test;
 mod source;
 #[cfg(test)]
 pub(crate) mod test_util;

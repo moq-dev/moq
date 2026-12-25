@@ -11,7 +11,8 @@ use crate::catalog::hang::Wire as HangWire;
 use crate::codec::av1;
 use crate::container::Frame;
 use crate::container::source::{
-	VideoTransform, build_video_transform, catalog_dimensions, codec_dimensions, in_band_dimensions,
+	VideoTransform, build_video_transform, catalog_dimensions, check_record, frame_dimensions, in_band_dimensions,
+	record_dimensions,
 };
 
 use super::export::{
@@ -68,12 +69,14 @@ pub struct Muxer {
 impl Muxer {
 	/// A muxer for a video rendition described by `config`.
 	pub fn video(config: &VideoConfig) -> crate::Result<Self> {
+		check_record(config)?;
 		let container = config.try_into()?;
 		let framerate = super::usable_video_framerate(config).unwrap_or(30.0);
 		let description = config.description.as_ref().filter(|b| !b.is_empty()).cloned();
 		let mut config = config.clone();
 		if catalog_dimensions(&config).is_none()
-			&& let Some((width, height)) = codec_dimensions(&config.codec, description.as_deref(), &[])?
+			&& let Some(record) = description.as_deref()
+			&& let Some((width, height)) = record_dimensions(&config.codec, record)?
 		{
 			config.coded_width = Some(width);
 			config.coded_height = Some(height);
@@ -301,12 +304,12 @@ impl Muxer {
 					&& self.description.as_ref() != Some(d)
 				{
 					self.description = Some(d.clone());
+					self.resolve_video_dimensions(None)?;
 				}
-				self.resolve_video_dimensions(&frame.payload)?;
 				let Some(payload) = payload else { continue };
 				frame.payload = payload;
 			} else {
-				self.resolve_video_dimensions(&frame.payload)?;
+				self.resolve_video_dimensions(Some(&frame.payload))?;
 			}
 			self.latest = Some(
 				self.latest
@@ -348,17 +351,30 @@ impl Muxer {
 				self.description.clone()
 			}
 		};
-		codec_dimensions(&config.codec, description.as_deref(), payload)
+		let size = match &description {
+			Some(record) => record_dimensions(&config.codec, record)?,
+			None => None,
+		};
+		match size {
+			Some(size) => Ok(Some(size)),
+			None => frame_dimensions(&config.codec, payload),
+		}
 	}
 
-	fn resolve_video_dimensions(&mut self, payload: &[u8]) -> crate::Result<()> {
+	/// Read the picture size off `frame`, or without one off a new record, unless one is known.
+	fn resolve_video_dimensions(&mut self, frame: Option<&[u8]>) -> crate::Result<()> {
 		let Kind::Video(config) = &mut self.kind else {
 			return Ok(());
 		};
 		if catalog_dimensions(config).is_some() {
 			return Ok(());
 		}
-		if let Some((width, height)) = codec_dimensions(&config.codec, self.description.as_deref(), payload)? {
+		let size = match (frame, &self.description) {
+			(Some(frame), _) => frame_dimensions(&config.codec, frame)?,
+			(None, Some(record)) => record_dimensions(&config.codec, record)?,
+			(None, None) => None,
+		};
+		if let Some((width, height)) = size {
 			config.coded_width = Some(width);
 			config.coded_height = Some(height);
 		}

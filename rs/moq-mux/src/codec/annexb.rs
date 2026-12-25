@@ -96,7 +96,7 @@ pub enum Error {
 	#[error("parameter set NAL type {0} has no readable id")]
 	ParameterSetId(u8),
 
-	/// The parameter sets a track would keep cost this many bytes, more than any real stream needs.
+	/// The parameter sets a track would keep cost at least this many bytes, more than any real stream needs.
 	#[error("{0} bytes of parameter sets with their overhead, over the {MAX_PARAMETER_SET_BYTES} a track may keep")]
 	ParameterSetsTooLarge(usize),
 }
@@ -253,10 +253,7 @@ pub(crate) fn adopt_parameter_sets<'a>(
 			.map(|(_, nal)| nal.len() + PARAMETER_SET_OVERHEAD)
 			.sum::<usize>()
 	});
-	let bytes = bytes.sum();
-	if bytes > MAX_PARAMETER_SET_BYTES {
-		return Err(Error::ParameterSetsTooLarge(bytes));
-	}
+	check_parameter_sets(bytes.sum())?;
 
 	let mut changed = false;
 	for (retained, mut sets) in types {
@@ -274,6 +271,15 @@ pub(crate) fn adopt_parameter_sets<'a>(
 		retained.append(&mut sets);
 	}
 	Ok(changed)
+}
+
+/// Refuse parameter sets that take `bytes`, each with its [`PARAMETER_SET_OVERHEAD`], past
+/// [`MAX_PARAMETER_SET_BYTES`].
+fn check_parameter_sets(bytes: usize) -> Result<()> {
+	match bytes > MAX_PARAMETER_SET_BYTES {
+		true => Err(Error::ParameterSetsTooLarge(bytes)),
+		false => Ok(()),
+	}
 }
 
 /// The layers `sets` holds any for, as a bitmask: `nuh_layer_id` has six bits.
@@ -357,6 +363,54 @@ impl InBandCodec {
 			}
 		}
 		adopt_parameter_sets(retained.iter_mut().map(|retained| &mut **retained).zip(sets))
+	}
+
+	/// Refuse an avcC or hvcC whose NAL units pass [`MAX_PARAMETER_SET_BYTES`], as sets a track
+	/// carries in band are: an export repeats them on its keyframes just the same.
+	///
+	/// So is one longer than that, whatever follows its sets. Reads only the lengths, up to the
+	/// limit. A malformed record counts up to the damage, which is left to its parser to report.
+	pub(crate) fn check_record(self, record: &[u8]) -> Result<()> {
+		check_parameter_sets(record.len())?;
+		let mut bytes = 0;
+		let _ = self.record_lengths(record, |len| {
+			bytes += len + PARAMETER_SET_OVERHEAD;
+			(bytes <= MAX_PARAMETER_SET_BYTES).then_some(())
+		});
+		check_parameter_sets(bytes)
+	}
+
+	/// Tell `each` the length of every NAL unit in an avcC or hvcC (ISO/IEC 14496-15 5.3.3.1.2 and
+	/// 8.3.3.1.2), until it returns `None` or the record ends early.
+	fn record_lengths(self, mut record: &[u8], mut each: impl FnMut(usize) -> Option<()>) -> Option<()> {
+		let buf = &mut record;
+		let mut nals = |buf: &mut &[u8], count: usize| {
+			for _ in 0..count {
+				let len = buf.split_off(..2)?;
+				let len = usize::from(u16::from_be_bytes([len[0], len[1]]));
+				buf.split_off(..len)?;
+				each(len)?;
+			}
+			Some(())
+		};
+		match self {
+			// SPS, PPS, then a High profile's SPS extensions, each behind a count.
+			Self::H264 => {
+				for (skip, mask) in [(5, 0x1f), (0, 0xff), (3, 0xff)] {
+					buf.split_off(..skip)?;
+					let count = buf.split_off_first()? & mask;
+					nals(buf, count.into())?;
+				}
+			}
+			Self::H265 => {
+				buf.split_off(..22)?;
+				for _ in 0..*buf.split_off_first()? {
+					let array = buf.split_off(..3)?;
+					nals(buf, u16::from_be_bytes([array[1], array[2]]).into())?;
+				}
+			}
+		}
+		Some(())
 	}
 
 	fn delimiter(self) -> u8 {
@@ -624,7 +678,7 @@ pub fn find_start_code(b: &[u8]) -> Option<(usize, usize)> {
 }
 
 #[cfg(test)]
-mod test;
+pub(crate) mod test;
 
 #[cfg(test)]
 mod tests {

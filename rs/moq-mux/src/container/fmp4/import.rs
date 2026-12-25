@@ -2318,19 +2318,25 @@ mod tests {
 		(import, ids)
 	}
 
-	/// A codec config that fits a `moov` can still be more than a catalog carries.
+	/// Codec configs that fit a `moov` can still be more than a catalog carries.
 	#[test]
-	fn a_codec_config_over_the_catalog_limit_is_refused() {
+	fn codec_configs_over_the_catalog_limit_are_refused() {
 		use mp4_atom::Decode;
 		let mut data = include_bytes!("test_data/bbb.mp4").as_slice();
 		mp4_atom::Ftyp::decode(&mut data).unwrap();
 		let mut moov = Moov::decode(&mut data).unwrap();
-		for trak in &mut moov.trak {
-			for codec in &mut trak.mdia.minf.stbl.stsd.codecs {
-				if let mp4_atom::Codec::Avc1(avc1) = codec {
-					avc1.avcc.picture_parameter_sets = vec![vec![0x68; 60_000]; 9];
-				}
+		moov.trak.retain(|trak| trak.mdia.hdlr.handler.as_ref() == b"vide");
+		for codec in &mut moov.trak[0].mdia.minf.stbl.stsd.codecs {
+			if let mp4_atom::Codec::Avc1(avc1) = codec {
+				avc1.avcc.picture_parameter_sets = vec![vec![0x68; 60_000]];
 			}
+		}
+		// Each track keeps no more than it may, but nine are over 1 MiB as hex.
+		let id = moov.trak[0].tkhd.track_id;
+		for copy in 1..9 {
+			let mut trak = moov.trak[0].clone();
+			trak.tkhd.track_id = id + 100 * copy;
+			moov.trak.push(trak);
 		}
 		let err = importer().init(moov).unwrap_err();
 		assert!(

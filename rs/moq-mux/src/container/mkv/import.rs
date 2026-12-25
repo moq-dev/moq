@@ -15,6 +15,7 @@ use super::hvcc::HvccFilter;
 use crate::container::fmp4::MAX_HELD_BYTES;
 use crate::container::producer::Streamed;
 use crate::container::rotation::{Rotation, Shared};
+use crate::container::source::check_record;
 
 /// Default Matroska TimestampScale: 1 ms (in nanoseconds).
 const DEFAULT_TIMESTAMP_SCALE_NS: u64 = 1_000_000;
@@ -1741,6 +1742,7 @@ fn build_h265_config(codec_private: Option<&Bytes>) -> Result<VideoConfig> {
 		constraint_flags: hvcc.general_constraint_indicator_flags,
 	});
 	config.description = Some(description.freeze());
+	check_record(&config)?;
 	crate::codec::h265::apply_hvcc_sps(&hvcc, &mut config)?;
 	Ok(config)
 }
@@ -2279,13 +2281,38 @@ mod tests {
 
 	/// A TrackEntry of HEVC video whose CodecPrivate is `hvcc`.
 	fn hevc_entry(hvcc: &[u8]) -> Vec<u8> {
+		private_entry(b"V_MPEGH/ISO/HEVC", hvcc)
+	}
+
+	/// A TrackEntry of video with this CodecID and CodecPrivate.
+	fn private_entry(codec_id: &[u8], private: &[u8]) -> Vec<u8> {
 		let entry = [
-			track_fields(1, b"V_MPEGH/ISO/HEVC"),
-			header(&[0x63, 0xa2], hvcc.len() as u64),
-			hvcc.to_vec(),
+			track_fields(1, codec_id),
+			header(&[0x63, 0xa2], private.len() as u64),
+			private.to_vec(),
 		]
 		.concat();
 		fields_ending_in(entry, 0)
+	}
+
+	/// No export takes a larger record, so none is published.
+	#[test]
+	fn a_record_over_the_parameter_set_limit_is_refused() {
+		use crate::codec::annexb::{InBandCodec, test::records};
+		use crate::container::record_test::assert_too_large;
+		let _clock = crate::clock::mock();
+		for (codec, fits, over) in records() {
+			let codec_id = match codec {
+				InBandCodec::H264 => &b"V_MPEG4/ISO/AVC"[..],
+				InBandCodec::H265 => b"V_MPEGH/ISO/HEVC",
+			};
+			let take = |record: &[u8]| {
+				let (mut import, _catalog, _consumer) = import();
+				import.decode(&private_entry(codec_id, record))
+			};
+			take(&fits).unwrap();
+			assert_too_large(take(&over));
+		}
 	}
 
 	#[test]

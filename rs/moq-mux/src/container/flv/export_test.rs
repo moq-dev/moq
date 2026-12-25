@@ -2798,3 +2798,28 @@ async fn a_gated_backlog_is_judged_on_when_each_frame_landed() {
 		assert!(tag.windows(7).any(|part| part == b"backlog"));
 	}
 }
+
+/// A frame waiting to go out counts the config record it was read under against the track's byte
+/// budget.
+#[tokio::test(start_paused = true)]
+async fn waiting_frames_are_charged_their_config_records() {
+	use crate::container::record_test::{LARGE_SPS, changing_records};
+	for reorder in [Some(0), None] {
+		let live = changing_records(reorder);
+		let mut export = open_export(live.source().await).await.with_delay(
+			crate::container::Delay::default()
+				.with_min(Duration::from_secs(1))
+				.with_max(Duration::from_secs(1)),
+		);
+		let mut most = 0;
+		while let std::task::Poll::Ready(chunk) = export.poll_next(&kio::Waiter::noop()) {
+			chunk.unwrap().unwrap();
+			most = most.max(export.buffered());
+		}
+		most = most.max(export.buffered());
+		let held = most * LARGE_SPS;
+		let budget = crate::jitter::MAX_BYTES;
+		assert!(held <= budget + LARGE_SPS, "{reorder:?}: {held} bytes held");
+		assert!(held >= budget / 2, "{reorder:?}: {held} bytes held");
+	}
+}

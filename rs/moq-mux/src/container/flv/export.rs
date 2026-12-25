@@ -737,7 +737,7 @@ impl<S: Stream> Export<S> {
 					if !self.header_emitted && track.pending.is_some() {
 						break;
 					}
-					let (arrival, bill) = if let Some(pending) = track.pending.take() {
+					let (mut arrival, bill) = if let Some(pending) = track.pending.take() {
 						// Held for the header, it kept a track that ended meanwhile from being continued.
 						finished |= track.finished();
 						pending
@@ -837,6 +837,8 @@ impl<S: Stream> Export<S> {
 					}
 					let key = (kind, index);
 					let record = track.config_record()?;
+					// The frame holds the record while it waits, so the record counts against the budget too.
+					arrival.bytes += record.as_ref().map_or(0, Bytes::len);
 					track.latest = track.latest.max(arrival.arrived);
 					if arrival.restart != track.restart {
 						track.infer(key, self.shift, true, &mut self.jitter)?;
