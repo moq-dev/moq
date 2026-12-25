@@ -13,61 +13,22 @@ use tokio::process::{Child, ChildStdout};
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// Five seconds of HEVC and Opus at a constant 400 kb/s.
 const CLIP: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data/bbb5s_cbr.ts");
-/// Bytes fed every [`PACE`], which keeps [`CLIP`] near real time.
-const CHUNK: usize = 188 * 40;
-const PACE: Duration = Duration::from_millis(150);
-/// Past the two seconds of PCR a live TS catalog waits for, so the broadcast is up by then.
+/// Past the two seconds of PCR a live TS catalog waits for.
 const HALF: usize = CLIP.len() / 2;
 
-/// Feed `clip` to `write` at about real time, never catching up in a burst.
-async fn feed(clip: &[u8], mut write: impl AsyncFnMut(&[u8])) {
-	let mut pace = kio::clock::interval(PACE);
-	pace.set_missed_tick_behavior(kio::clock::MissedTickBehavior::Delay);
-	for chunk in clip.chunks(CHUNK) {
-		pace.tick().await;
-		write(chunk).await;
-	}
-}
-
-struct Relay {
-	url: String,
-	fingerprint: String,
-}
-
-async fn relay() -> Relay {
-	kio::clock::host_time(); // real sockets and processes
-	moq_tokio::crypto::install_default();
-	let fixture = moq_relay::test_relay().await.expect("test relay");
-	let ready = fixture.relay.ready();
-	tokio::spawn(fixture.relay.run());
-	ready.wait().await.expect("relay ready");
-	Relay {
-		url: fixture.url.to_string(),
-		fingerprint: fixture.fingerprint,
-	}
-}
+use super::Relay;
 
 fn moq(relay: &Relay, broadcast: &str, args: &[&str]) -> tokio::process::Command {
 	let mut command = super::moq();
-	// The guards on the host clock are for tests, not the binaries they run.
-	command.env_remove("KIO_DENY_HOST_TIMERS");
-	command.env_remove("KIO_DENY_HOST_WALL");
-	// A `MOQ_*` variable in the developer's shell must not reconfigure the child.
-	for (name, _) in std::env::vars_os() {
-		if name.to_string_lossy().starts_with("MOQ_") {
-			command.env_remove(name);
-		}
-	}
 	command
-		.args(["--connect", &relay.url, "--connect-tls-fingerprint", &relay.fingerprint])
+		.args(relay.connect())
 		.args(["--broadcast", broadcast])
-		.args(args)
-		.kill_on_drop(true);
+		.args(args);
 	command
 }
 
 /// Start `moq export <sink>` on `broadcast`, reading the JSON lines it prints.
-fn sink(relay: &Relay, broadcast: &str, sink: &str) -> (Child, Lines<BufReader<ChildStdout>>) {
+fn spawn_sink(relay: &Relay, broadcast: &str, sink: &str) -> (Child, Lines<BufReader<ChildStdout>>) {
 	let mut child = moq(relay, broadcast, &["export", sink])
 		.stdout(Stdio::piped())
 		.spawn()
@@ -152,31 +113,38 @@ fn assert_advancing(first: &ts::stats::Snapshot, last: &ts::stats::Snapshot) {
 /// counter at zero on a clean clip.
 #[tokio::test]
 async fn import_reports_count_what_each_rendition_wrote() {
-	let relay = relay().await;
+	let relay = Relay::start(moq_relay::test_config()).await;
 	let (expected, health) = written(CLIP);
 	assert_eq!(expected.len(), 2, "the clip carries video and audio: {expected:?}");
 	assert_clean(&health);
 
-	let mut import = moq(&relay, "demo", &["import", "--report", "--linger", "2s", "ts"])
+	let mut import = moq(&relay, "demo", &["import", "--report", "--linger", "500ms", "ts"])
 		.stdin(Stdio::piped())
 		.spawn()
 		.expect("spawn the import");
 	let mut stdin = import.stdin.take().expect("stdin");
-	let (mut sink, mut lines) = sink(&relay, "demo", "report");
+	let (mut sink, mut lines) = spawn_sink(&relay, "demo", "report");
+	let (mut health_sink, mut grades) = spawn_sink(&relay, "demo", "health");
 
-	// Half the clip, then a report before the rest: the import reports while it runs, and a
-	// stalled input keeps reporting until the sink has joined.
-	feed(&CLIP[..HALF], async |chunk| {
-		stdin.write_all(chunk).await.expect("write stdin")
-	})
-	.await;
+	// Hold stdin open until both sinks have seen a full sampling interval.
+	// MPEG-TS counters are sampled on the first read after each interval.
+	stdin.write_all(&CLIP[..HALF]).await.unwrap();
 	let mut reports: Vec<hang::stats::Snapshot<ts::stats::Report>> =
 		vec![next(&mut lines).await.expect("a report mid-import")];
-	feed(&CLIP[HALF..], async |chunk| {
-		stdin.write_all(chunk).await.expect("write stdin")
-	})
-	.await;
+	let first = next::<serde_json::Value>(&mut grades).await.expect("first grade");
+	assert_eq!(first["role"], "publisher");
+	assert!(first.get("interval").is_none(), "no previous report");
+	let second = next::<serde_json::Value>(&mut grades).await.expect("second grade");
+	assert_eq!(second["role"], "publisher");
+	assert!(second.get("interval").is_some(), "expected a diff");
+	let tail = HALF + 188 * 40;
+	stdin.write_all(&CLIP[HALF..tail]).await.unwrap();
+	while reports.last().unwrap().ext.mpegts.is_none() {
+		reports.push(next(&mut lines).await.expect("mid-import TS counters"));
+	}
+	stdin.write_all(&CLIP[tail..]).await.unwrap();
 	drop(stdin);
+	assert!(wait(&mut health_sink).await.success());
 	while let Some(report) = next(&mut lines).await {
 		reports.push(report);
 	}
@@ -217,7 +185,7 @@ async fn import_reports_count_what_each_rendition_wrote() {
 /// counts.
 #[tokio::test]
 async fn a_late_sink_reads_the_final_report() {
-	let relay = relay().await;
+	let relay = Relay::start(moq_relay::test_config()).await;
 	let (expected, health) = written(CLIP);
 
 	// The test owns the publisher until it reads the report. Start one deadline before
@@ -245,43 +213,13 @@ async fn a_late_sink_reads_the_final_report() {
 	});
 	ended.await.expect("the import never reached the end of its input");
 
-	let (mut sink, mut lines) = sink(&relay, "demo", "report");
+	let (mut sink, mut lines) = spawn_sink(&relay, "demo", "report");
 	let report: hang::stats::Snapshot<ts::stats::Report> = kio::clock::timeout_at(deadline, next(&mut lines))
 		.await
 		.expect("the sink did not read the report during the linger")
 		.expect("the final report");
 	assert_eq!(report.renditions, expected);
 	assert_eq!(report.ext.mpegts.as_ref().map(units), Some(units(&health)));
-	sink.kill().await.unwrap();
-	import.kill().await.unwrap();
-}
-
-/// `export health` grades the reports an import writes, each against the one before it.
-#[tokio::test]
-async fn export_health_grades_each_report_against_the_last() {
-	let relay = relay().await;
-	let mut import = moq(&relay, "demo", &["import", "--report", "--linger", "2s", "ts"])
-		.stdin(Stdio::piped())
-		.spawn()
-		.expect("spawn the import");
-	let mut stdin = import.stdin.take().expect("stdin");
-	let (mut sink, mut lines) = sink(&relay, "demo", "health");
-	feed(CLIP, async |chunk| stdin.write_all(chunk).await.expect("write stdin")).await;
-
-	let mut health = Vec::new();
-	while health.len() < 2 {
-		health.push(next::<serde_json::Value>(&mut lines).await.expect("two graded reports"));
-	}
-	drop(stdin);
-	assert!(health.iter().all(|health| health["role"] == "publisher"));
-	assert!(
-		health[0].get("interval").is_none(),
-		"the first report has nothing to diff against"
-	);
-	assert!(
-		health[1].get("interval").is_some(),
-		"the next spans the time between reports"
-	);
 	sink.kill().await.unwrap();
 	import.kill().await.unwrap();
 }

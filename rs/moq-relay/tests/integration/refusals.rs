@@ -16,7 +16,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// nothing listens over TCP, so it cannot reach admission and count a second time.
 pub(crate) fn config(dir: &std::path::Path, ws: bool) -> Config {
 	let (cert, key) = certificate(dir);
-	let mut config = Config::default();
+	let mut config = crate::relay_config();
 	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.listen.tls.cert = vec![cert];
 	config.listen.tls.key = vec![key];
@@ -139,34 +139,16 @@ async fn admission_refusals_are_counted_by_reason() {
 	relay.stop().await;
 }
 
-/// A `/.cluster` dial at a relay without LAN discovery is `lan`, decided before
-/// any auth.
-#[tokio::test]
-async fn lan_refusals_are_counted() {
-	let dir = tempfile::tempdir().expect("tempdir");
-	let mut config = config(dir.path(), false);
-	config.auth.public = vec![moq_auth::Prefix::all()];
-	let relay = start(config).await;
-
-	assert_refused(
-		format!("https://{}/.cluster/not-a-proof", relay.quic).parse().unwrap(),
-		false,
-	)
-	.await;
-	assert_eq!(relay.refused("membership").await, 1);
-	assert_eq!(relay.refused("refused").await, 0);
-	relay.stop().await;
-}
-
 /// The LAN proof rides in the dialed path. Even a rejected proof must stay
 /// private when the empty label's subscribers see the membership refusal.
 #[tokio::test]
-async fn membership_outcome_keeps_the_proof_private() {
+async fn membership_and_peer_closes_are_counted_separately() {
 	let dir = tempfile::tempdir().unwrap();
 	let mut config = config(dir.path(), false);
 	config.auth.public = vec![moq_auth::Prefix::all()];
 	config.stats.mode = Some(moq_relay::stats::Mode::Full);
 	config.stats.node = Some("test".into());
+	config.stats.interval = Some(Duration::from_millis(50).into());
 	let relay = start(config).await;
 	let broadcast = relay
 		.origin
@@ -179,6 +161,8 @@ async fn membership_outcome_keeps_the_proof_private() {
 	let mut outcomes = broadcast.track("outcomes.json").unwrap().subscribe(None).await.unwrap();
 	let url = format!("https://{}/.cluster/private-proof", relay.quic);
 	assert_refused(url.parse().unwrap(), false).await;
+	assert_eq!(relay.refused("membership").await, 1);
+	assert_eq!(relay.refused("refused").await, 0);
 	let frame = kio::clock::timeout(TIMEOUT, async {
 		let mut group = outcomes.recv_group().await.unwrap().unwrap();
 		group.read_frame().await.unwrap().unwrap()
@@ -198,6 +182,38 @@ async fn membership_outcome_keeps_the_proof_private() {
 	assert_eq!(reason, moq_net::stats::RefusalKind::Membership);
 	assert_eq!(endpoint.path, "/.cluster");
 	assert_eq!(endpoint.transport, "webtransport");
+
+	// Typed peer closes over the same listener feed failure stats.
+	let consumer = moq_stats::Consumer::new(broadcast);
+	let mut totals = consumer.totals().unwrap();
+	for (index, error) in [
+		moq_net::Error::Stream(moq_net::StreamError::Cancel),
+		moq_net::Error::Stream(moq_net::StreamError::App(42)),
+	]
+	.into_iter()
+	.enumerate()
+	{
+		let connection = client()
+			.with_reconnect(false)
+			.connect(format!("https://{}/", relay.quic).parse::<url::Url>().unwrap());
+		let session = connection.await.unwrap();
+		session.abort(error);
+		kio::clock::timeout(TIMEOUT, async {
+			loop {
+				let frame = totals.next().await.unwrap().unwrap();
+				if let Some(total) = frame.get("")
+					&& total.sessions.sessions_ended > index as u64
+				{
+					assert_eq!(total.sessions.sessions_failed.application, index as u64);
+					assert_eq!(total.sessions.sessions_failed.idle_timeout, 0);
+					assert_eq!(total.sessions.sessions_failed.transport, 0);
+					break;
+				}
+			}
+		})
+		.await
+		.expect("peer close reaches the session stats");
+	}
 	relay.stop().await;
 }
 
@@ -330,58 +346,6 @@ async fn refused_only_stats_depth_one_has_root_totals_and_shared_embedder_metric
 	relay.stop().await;
 }
 
-/// Typed peer closes flow through the actual QUIC listener into failure stats.
-#[tokio::test]
-async fn peer_zero_close_is_clean_and_application_close_counts_once() {
-	let dir = tempfile::tempdir().unwrap();
-	let mut config = config(dir.path(), false);
-	config.auth.public = vec![moq_auth::Prefix::all()];
-	config.stats.mode = Some(moq_relay::stats::Mode::Full);
-	config.stats.node = Some("test".into());
-	// Totals publish on this interval, which each wait below would otherwise sit out.
-	config.stats.interval = Some(Duration::from_millis(50).into());
-	let relay = start(config).await;
-	let broadcast = relay
-		.origin
-		.follow(".stats/node/test", None)
-		.unwrap()
-		.available()
-		.await
-		.unwrap()
-		.unwrap();
-	let consumer = moq_stats::Consumer::new(broadcast);
-	let mut totals = consumer.totals().unwrap();
-	for (index, error) in [
-		moq_net::Error::Stream(moq_net::StreamError::Cancel),
-		moq_net::Error::Stream(moq_net::StreamError::App(42)),
-	]
-	.into_iter()
-	.enumerate()
-	{
-		let connection = client()
-			.with_reconnect(false)
-			.connect(format!("https://{}/", relay.quic).parse::<url::Url>().unwrap());
-		let session = connection.await.unwrap();
-		session.abort(error);
-		kio::clock::timeout(TIMEOUT, async {
-			loop {
-				let frame = totals.next().await.unwrap().unwrap();
-				if let Some(total) = frame.get("")
-					&& total.sessions.sessions_ended > index as u64
-				{
-					assert_eq!(total.sessions.sessions_failed.application, index as u64);
-					assert_eq!(total.sessions.sessions_failed.idle_timeout, 0);
-					assert_eq!(total.sessions.sessions_failed.transport, 0);
-					break;
-				}
-			}
-		})
-		.await
-		.expect("peer close reaches the session stats");
-	}
-	relay.stop().await;
-}
-
 #[tokio::test]
 async fn explicit_auth_server_refusal_counts_once() {
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -506,6 +470,9 @@ async fn expired_verified_tokens_count_under_the_token_root_and_auth_tier() {
 		let mut config = config(dir.path(), false);
 		config.auth.url = Some(auth_url.parse().unwrap());
 		config.stats.mode = Some(moq_relay::stats::Mode::Full);
+		// Only the first tick should fire. The next report would prune the
+		// closed session before we can inspect its label and tier below.
+		config.stats.interval = Some(Duration::from_secs(3600).into());
 		let relay = start(config).await;
 		assert_refused(
 			format!("https://{}/attacker/path?jwt={token}", relay.quic)
@@ -531,37 +498,9 @@ async fn expired_verified_tokens_count_under_the_token_root_and_auth_tier() {
 	}
 }
 
-/// Dial a bare WebTransport session so the peer can send a forbidden SETUP Path.
-async fn web_peer(addr: SocketAddr, alpn: &str) -> moq_tokio::quic::web::Session {
-	use moq_tokio::quic::{driver, web};
-
-	let mut tls = moq_tokio::tls::Connect::default();
-	tls.insecure = Some(true);
-	let mut tls = tls.build().unwrap();
-	tls.alpn_protocols = vec![b"h3".to_vec()];
-	let endpoint =
-		driver::endpoint::Endpoint::new(Default::default(), std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
-	let conn = endpoint
-		.connect(
-			&driver::client::Config::new(std::sync::Arc::new(tls)),
-			addr,
-			"localhost",
-		)
-		.unwrap()
-		.await
-		.unwrap();
-	let request = moq_tokio::quic::web::ConnectRequest::new(
-		format!("https://{addr}/room?jwt=url-token")
-			.parse::<url::Url>()
-			.unwrap(),
-	)
-	.with_protocol(alpn);
-	web::Session::connect(conn, request).await.unwrap()
-}
-
 /// Presence is forbidden even when Path is empty or matches the HTTP request.
 async fn uri_setup_paths(io_uring: bool) {
-	use moq_tokio::quic::web::Error;
+	use moq_tokio::quic::{driver, web};
 
 	moq_tokio::crypto::install_default();
 	let versions: Vec<moq_net::Version> = [
@@ -589,56 +528,76 @@ async fn uri_setup_paths(io_uring: bool) {
 	let ready = relay.ready();
 	let running = tokio::spawn(relay.run());
 	ready.wait().await.expect("relay ready");
-	for version in versions {
-		for path in [
-			Some(""),
-			Some("/room?jwt=url-token"),
-			Some("/admin?jwt=setup-token"),
-			None,
-		] {
-			let peer = kio::clock::timeout(TIMEOUT, web_peer(addr, version.alpn()))
-				.await
-				.unwrap();
-			// Minimal SETUP: lite has a parameter count and varint size; IETF has
-			// delta-encoded option IDs and a u16 size. All values here fit one byte.
-			let mut params = if version.is_lite() {
-				vec![u8::from(path.is_some())]
-			} else {
-				Vec::new()
-			};
-			if let Some(path) = path {
-				params.extend_from_slice(&[if version.is_lite() { 2 } else { 1 }, path.len() as u8]);
-				params.extend_from_slice(path.as_bytes());
-			}
-			let mut bytes = if version.is_lite() {
-				vec![1, params.len() as u8]
-			} else {
-				vec![0xaf, 0, 0, params.len() as u8]
-			};
-			bytes.extend(params);
-			let mut setup = peer.open_uni(Default::default()).await.unwrap();
-			setup.write_all(&bytes[..]).await.unwrap();
-			if version.is_lite() {
-				drop(setup.finish());
-			}
-			if path.is_some() {
-				let error = kio::clock::timeout(TIMEOUT, async {
-					tokio::select! {
-						error = peer.closed() => error,
-						_ = admissions.next() => panic!("{version} admitted SETUP Path {path:?}"),
-					}
-				})
-				.await
-				.expect("forbidden SETUP Path must close the session");
-				assert!(matches!(error, Error::Closed(3, _)), "{version}, {path:?}: {error:?}");
-			} else {
-				let admission = kio::clock::timeout(TIMEOUT, admissions.next()).await.unwrap().unwrap();
-				assert_eq!(admission.request.path, "/room", "{version}");
-				assert_eq!(admission.request.query.as_deref(), Some("jwt=url-token"), "{version}");
-				// A valid request reached authorization; no session needs to start.
-				drop(admission);
-			}
+	let mut tls = moq_tokio::tls::Connect::default();
+	tls.insecure = Some(true);
+	let mut tls = tls.build().unwrap();
+	tls.alpn_protocols = vec![b"h3".to_vec()];
+	let endpoint =
+		driver::endpoint::Endpoint::new(Default::default(), std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap();
+	let client = driver::client::Config::new(std::sync::Arc::new(tls));
+	let url = format!("https://{addr}/room?jwt=url-token")
+		.parse::<url::Url>()
+		.unwrap();
+	let setup = async |version: moq_net::Version, path: Option<&str>| {
+		let peer = kio::clock::timeout(TIMEOUT, async {
+			let conn = endpoint.connect(&client, addr, "localhost").unwrap().await.unwrap();
+			let request = web::ConnectRequest::new(url.clone()).with_protocol(version.alpn());
+			web::Session::connect(conn, request).await.unwrap()
+		})
+		.await
+		.unwrap();
+		// Minimal SETUP: lite has a parameter count and varint size; IETF has
+		// delta-encoded option IDs and a u16 size. All values here fit one byte.
+		let mut params = if version.is_lite() {
+			vec![u8::from(path.is_some())]
+		} else {
+			Vec::new()
+		};
+		if let Some(path) = path {
+			params.extend_from_slice(&[if version.is_lite() { 2 } else { 1 }, path.len() as u8]);
+			params.extend_from_slice(path.as_bytes());
 		}
+		let mut bytes = if version.is_lite() {
+			vec![1, params.len() as u8]
+		} else {
+			vec![0xaf, 0, 0, params.len() as u8]
+		};
+		bytes.extend(params);
+		let mut setup = peer.open_uni(Default::default()).await.unwrap();
+		setup.write_all(&bytes[..]).await.unwrap();
+		let stream = if version.is_lite() {
+			drop(setup.finish());
+			None
+		} else {
+			Some(setup)
+		};
+		(peer, stream)
+	};
+
+	// Independent forbidden paths can wait for their closes together. Admit
+	// the positive control only after every negative case has closed.
+	for version in versions {
+		let rejected = ["", "/room?jwt=url-token", "/admin?jwt=setup-token"].map(async |path| {
+			let (peer, _stream) = setup(version, Some(path)).await;
+			let error = peer.closed().await;
+			assert!(
+				matches!(error, web::Error::Closed(3, _)),
+				"{version}, {path:?}: {error:?}"
+			);
+		});
+		kio::clock::timeout(TIMEOUT, async {
+			tokio::select! {
+				_ = admissions.next() => panic!("{version} admitted a forbidden SETUP Path"),
+				_ = futures::future::join_all(rejected) => {}
+			}
+		})
+		.await
+		.expect("forbidden SETUP Path must close the session");
+
+		let (_peer, _stream) = setup(version, None).await;
+		let admission = kio::clock::timeout(TIMEOUT, admissions.next()).await.unwrap().unwrap();
+		assert_eq!(admission.request.path, "/room", "{version}");
+		assert_eq!(admission.request.query.as_deref(), Some("jwt=url-token"), "{version}");
 	}
 	trigger.start();
 	kio::clock::timeout(TIMEOUT, running).await.unwrap().unwrap().unwrap();
@@ -652,13 +611,9 @@ async fn tokio_refuses_uri_setup_paths() {
 #[cfg(uring)]
 #[tokio::test]
 async fn uring_refuses_uri_setup_paths() {
-	match moq_uring::Worker::new(Default::default()) {
-		Ok(_) => (),
-		Err(moq_uring::Error::Unsupported(reason)) if std::env::var_os("CI_STRICT").is_none() => {
-			eprintln!("skipping io_uring SETUP Path test: {reason}");
-			return;
-		}
-		Err(error) => panic!("io_uring worker setup failed: {error}"),
+	if !crate::runtime_uring::supported() {
+		return;
 	}
+
 	uri_setup_paths(true).await;
 }

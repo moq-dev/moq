@@ -1,7 +1,7 @@
 //! Transport wire counters across the shared-runtime and io_uring listener boundary.
 
 use moq_net::stats::{Presence, Registry, Tier};
-use moq_relay::{Config, Relay};
+use moq_relay::Relay;
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -19,28 +19,9 @@ async fn wire_sources(io_uring: bool, mode: Option<moq_relay::stats::Mode>) {
 	kio::clock::host_time(); // a real relay on real sockets
 	// Process-wide: another test in this binary may have installed it first.
 	moq_tokio::crypto::install_default();
-	let dir = tempfile::tempdir().unwrap();
-	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-	let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
-		.map(|mut params| {
-			params.serial_number = Some(1u64.into());
-			params
-		})
-		.unwrap()
-		.self_signed(&key)
-		.unwrap();
-	let cert_path = dir.path().join("cert.pem");
-	let key_path = dir.path().join("key.pem");
-	std::fs::write(&cert_path, cert.pem()).unwrap();
-	std::fs::write(
-		&key_path,
-		pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
-	)
-	.unwrap();
-	let mut config = Config::default();
+	let mut config = crate::relay_config();
 	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.cert = vec![cert_path];
-	config.listen.tls.key = vec![key_path];
+	config.listen.tls.generate = vec!["localhost".into()];
 	// Plain TCP and a WebSocket upgrade, the byte streams qmux counts through the kernel.
 	config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.web.http.listen = Some("127.0.0.1:0".parse().unwrap());
@@ -73,6 +54,7 @@ async fn wire_sources(io_uring: bool, mode: Option<moq_relay::stats::Mode>) {
 	// which would arm a periodic sampler. Snapshot reads the source directly.
 	// Only Linux's TCP_INFO counts bytes; elsewhere a byte stream's session contributes zero.
 	let streams: &[&str] = if cfg!(target_os = "linux") { &["tcp", "ws"] } else { &[] };
+	let http = reqwest::Client::new();
 	for scheme in ["moql", "https"].iter().chain(streams) {
 		let mut client = moq_tokio::connect::Config::default();
 		client.tls.insecure = Some(true);
@@ -106,7 +88,9 @@ async fn wire_sources(io_uring: bool, mode: Option<moq_relay::stats::Mode>) {
 		})
 		.await
 		.expect("admitted session has direct wire counters");
-		let body = reqwest::get(&metrics)
+		let body = http
+			.get(&metrics)
+			.send()
 			.await
 			.unwrap()
 			.error_for_status()
@@ -161,30 +145,19 @@ async fn wire_sources(io_uring: bool, mode: Option<moq_relay::stats::Mode>) {
 
 #[tokio::test]
 async fn native_sessions_supply_direct_wire_counters() {
-	wire_sources(false, Some(moq_relay::stats::Mode::Full)).await;
-}
-
-#[tokio::test]
-async fn aggregate_sessions_supply_direct_wire_counters() {
-	wire_sources(false, Some(moq_relay::stats::Mode::Aggregate)).await;
-}
-
-/// An internal listener with an untouched `[stats]` collects aggregate totals.
-#[tokio::test]
-async fn internal_listen_defaults_to_aggregate_counters() {
-	wire_sources(false, None).await;
+	use moq_relay::stats::Mode;
+	// An untouched mode on the internal listener resolves to aggregate.
+	for mode in [Some(Mode::Full), Some(Mode::Aggregate), None] {
+		wire_sources(false, mode).await;
+	}
 }
 
 #[cfg(uring)]
 #[tokio::test]
 async fn uring_sessions_supply_direct_wire_counters() {
-	match moq_uring::Worker::new(Default::default()) {
-		Ok(_) => (),
-		Err(moq_uring::Error::Unsupported(reason)) if std::env::var_os("CI_STRICT").is_none() => {
-			eprintln!("skipping io_uring wire stats test: {reason}");
-			return;
-		}
-		Err(error) => panic!("io_uring worker setup failed: {error}"),
+	if !crate::runtime_uring::supported() {
+		return;
 	}
+
 	wire_sources(true, Some(moq_relay::stats::Mode::Full)).await;
 }

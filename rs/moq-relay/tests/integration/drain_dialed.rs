@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use moq_net::origin::{Cost, RouteKind};
 use moq_net::stats::{Registry, Routes, Withdrawal};
-use moq_relay::{Config, Relay, shutdown};
+use moq_relay::{Relay, shutdown};
 
 use crate::timed;
 
@@ -37,7 +37,7 @@ impl Node {
 	/// A relay `name` draining over `drain`, dialing each port in `peers` as a cluster
 	/// peer and admitting every session as one.
 	async fn start(name: &str, peers: &[u16], drain: Duration) -> Self {
-		let mut config = Config::default();
+		let mut config = crate::relay_config();
 		config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
 		config.listen.tls.generate = vec!["localhost".into()];
 		config.drain_timeout = Some(drain.into());
@@ -298,7 +298,7 @@ async fn a_draining_relay_closes_its_dialed_links_once_nothing_reads_them() {
 /// forced like any session that never left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dialed_link_still_read_at_the_deadline_is_forced() {
-	const DRAIN: Duration = Duration::from_secs(2);
+	const DRAIN: Duration = Duration::from_millis(100);
 	let mesh = Mesh::start(DRAIN).await;
 
 	let started = kio::clock::now();
@@ -356,18 +356,25 @@ async fn a_dialed_link_announces_until_the_relays_publishers_leave() {
 
 	let started = kio::clock::now();
 	l.trigger.start();
-	// Long past an idle link's close, were the publisher not held to.
-	let withdrawn = kio::clock::timeout(Duration::from_secs(2), async {
+	// Both neighbours have heard GOAWAY. A new announcement must still cross
+	// L's idle links, without a withdrawal of p before it.
+	tokio::join!(a.drains("p"), c.drains("p"));
+	let _marker = l.publish("after-drain");
+	kio::clock::timeout(TIMEOUT, async {
 		loop {
 			let event = routes.next().await.expect("origin open");
 			let gone = matches!(event.kind, RouteKind::End | RouteKind::Offline);
-			if gone && event.announce.prefix.as_str() == "p" {
-				return;
+			assert!(
+				!(gone && event.announce.prefix.as_str() == "p"),
+				"A lost p under its publisher"
+			);
+			if !gone && event.announce.prefix.as_str() == "after-drain" {
+				break;
 			}
 		}
 	})
-	.await;
-	assert!(withdrawn.is_err(), "A lost p while its publisher was still on L");
+	.await
+	.expect("A never heard the post-GOAWAY announcement");
 	assert!(!l.running.is_finished(), "L exited under a publisher");
 
 	publisher.close().await.expect("publisher closes");
@@ -408,18 +415,19 @@ async fn stats_end_with_the_accepted_sessions(a: &Node, l: Node, drain: Duration
 
 	let started = kio::clock::now();
 	l.trigger.start();
-	let early = kio::clock::timeout(Duration::from_millis(500), totals.next()).await;
-	assert!(early.is_err(), "the stats moved under a publisher: {early:?}");
+	a.drains("p").await;
+	assert!(
+		futures::FutureExt::now_or_never(totals.next()).is_none(),
+		"stats moved under a publisher"
+	);
 
 	match crashes {
 		true => publisher.abort(moq_net::Error::Session(moq_net::SessionError::Internal)),
 		false => publisher.close().await.expect("publisher closes"),
 	}
 	let last = kio::clock::timeout(TIMEOUT, async {
-		let mut last = None;
-		while let Some(frame) = totals.next().await.expect("the read failed") {
-			last = Some(frame);
-		}
+		let last = totals.next().await.expect("the read failed");
+		assert!(totals.next().await.unwrap().is_none(), "more than one final frame");
 		last
 	})
 	.await

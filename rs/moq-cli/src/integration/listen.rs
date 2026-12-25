@@ -22,14 +22,6 @@ async fn listen(stage: &str, flags: &[&str]) -> Listening {
 	let directory = tempfile::tempdir().unwrap();
 	let socket = directory.path().join("moq.sock");
 	let mut command = super::moq();
-	// The guards on the host clock are for tests, not the binaries they run.
-	command.env_remove("KIO_DENY_HOST_TIMERS");
-	command.env_remove("KIO_DENY_HOST_WALL");
-	for (name, _) in std::env::vars_os() {
-		if name.to_string_lossy().starts_with("MOQ_") {
-			command.env_remove(name);
-		}
-	}
 	let mut child = command
 		.args([
 			"--listen-unix-bind",
@@ -45,7 +37,6 @@ async fn listen(stage: &str, flags: &[&str]) -> Listening {
 		.stdin(Stdio::piped())
 		.stdout(Stdio::null())
 		.stderr(Stdio::piped())
-		.kill_on_drop(true)
 		.spawn()
 		.unwrap();
 	let stdin = child.stdin.take().unwrap();
@@ -146,8 +137,8 @@ async fn listening_export_drains_publishers_on_sigterm() {
 /// accepted peer is still draining; the stage must not cut that peer off.
 #[tokio::test]
 async fn an_export_stage_ending_during_drain_waits_for_every_session() {
-	let window = Duration::from_secs(3);
-	let listening = listen("export", &["--drain-timeout", "3s"]).await;
+	let window = Duration::from_millis(250);
+	let listening = listen("export", &["--drain-timeout", &format!("{}ms", window.as_millis())]).await;
 	moq_tokio::crypto::install_default();
 	let origin = moq_tokio::origin::spawn();
 	let source = origin
@@ -200,8 +191,6 @@ async fn the_log_names_the_bound_certificate_endpoint() {
 	kio::clock::host_time(); // real sockets and processes
 	moq_tokio::crypto::install_default();
 	let mut command = super::moq();
-	command.env_remove("KIO_DENY_HOST_TIMERS");
-	command.env_remove("KIO_DENY_HOST_WALL");
 	let mut child = command
 		.args(["--listen", "127.0.0.1:0", "--listen-tls-generate", "localhost"])
 		.args(["--auth-public", "", "--broadcast", "demo.hang", "import", "ts"])
@@ -209,7 +198,6 @@ async fn the_log_names_the_bound_certificate_endpoint() {
 		.stdin(Stdio::piped())
 		.stdout(Stdio::null())
 		.stderr(Stdio::piped())
-		.kill_on_drop(true)
 		.spawn()
 		.unwrap();
 	let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();

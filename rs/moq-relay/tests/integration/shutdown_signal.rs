@@ -32,11 +32,9 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use moq_relay::{Config, Relay, auth};
+use moq_relay::{Config, Relay};
 
-/// Long enough that "exited immediately" and "waited out the window" cannot be
-/// confused, short enough to keep the test quick: a session that never leaves
-/// keeps `Relay::run` up this long.
+/// The drain clock moves only when the test advances it.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Held by every test that raises a signal, so one test's signal cannot drain (or,
@@ -64,7 +62,6 @@ fn run_test<F: std::future::Future<Output = ()> + 'static>(test: fn() -> F) {
 
 #[test]
 fn sigint_drains_sessions_before_exiting() {
-	kio::clock::host_time(); // a real relay on real sockets
 	let _sigint = SIGINT.lock().unwrap_or_else(|e| e.into_inner());
 	run_test(sigint_drains_sessions_before_exiting_inner);
 }
@@ -104,7 +101,6 @@ fn a_failed_startup_leaves_the_signals_alone() {
 /// drains on its own trigger.
 #[test]
 fn an_embedder_owns_the_signals() {
-	kio::clock::host_time(); // a real relay on real sockets
 	const CHILD: &str = "MOQ_RELAY_EMBEDDER_SIGNALS_CHILD";
 	if std::env::var_os(CHILD).is_some() {
 		run_test(a_relay_without_signals_leaves_sigint_alone_inner);
@@ -126,7 +122,6 @@ fn an_embedder_owns_the_signals() {
 
 #[test]
 fn a_session_arriving_mid_drain_gets_what_is_left() {
-	kio::clock::host_time(); // a real relay on real sockets
 	run_test(a_session_arriving_mid_drain_gets_what_is_left_inner);
 }
 
@@ -146,6 +141,7 @@ fn a_reconnecting_client_rides_out_a_restart() {
 }
 
 async fn sigint_drains_sessions_before_exiting_inner() {
+	let clock = crate::manual();
 	let _ = rind_rustls::default_provider().install_default();
 
 	// Install tokio's SIGINT handler before anything raises one: the default
@@ -156,6 +152,7 @@ async fn sigint_drains_sessions_before_exiting_inner() {
 
 	let relay = Relay::load(relay_config()).await.expect("load relay");
 	let port = relay.tcp_addr().expect("TCP listener bound").port();
+	let mut shutdown = relay.shutdown().clone();
 	let run = tokio::spawn(relay.run());
 	let client = client(Vec::new());
 
@@ -163,9 +160,8 @@ async fn sigint_drains_sessions_before_exiting_inner() {
 	let draining = connection.draining().expect("connected");
 	// The one-shot client leaves on the GOAWAY; this peer is what keeps the drain
 	// open for its whole window.
-	let _straggler = straggler(port).await;
+	let _straggler = straggler(port, &mut shutdown).await;
 
-	let signalled = kio::clock::now();
 	// SAFETY: `raise` is async-signal-safe, and SIGINT's disposition is tokio's
 	// handler, registered above.
 	assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0, "failed to raise SIGINT");
@@ -174,24 +170,10 @@ async fn sigint_drains_sessions_before_exiting_inner() {
 		.await
 		.expect("no GOAWAY within 5s of SIGINT")
 		.expect("session closed without a GOAWAY");
-	// Empty URI: the relay is restarting, not moving. The window itself is the
-	// sender's own timer here (only moq-transport puts it on the wire),
-	// so it is the elapsed time below that proves it was honored.
+	// Empty URI: the relay is restarting on the same address.
 	assert_eq!(goaway.uri(), "", "expected a reconnect-to-me GOAWAY");
 
-	// It exits on its own, cleanly, and not before the window has passed: the point
-	// of the drain is the time it buys, not the notice. This is what the old ctrl-C
-	// race broke.
-	kio::clock::timeout(Duration::from_secs(15), run)
-		.await
-		.expect("relay never exited after the drain window")
-		.expect("relay task panicked")
-		.expect("relay exited with an error");
-	assert!(
-		signalled.elapsed() >= DRAIN_TIMEOUT,
-		"relay exited after {:?}, short of the {DRAIN_TIMEOUT:?} drain window",
-		signalled.elapsed()
-	);
+	drive_to_deadline(&clock, shutdown, run).await;
 }
 
 async fn a_signal_right_after_ready_drains_inner() {
@@ -258,10 +240,11 @@ async fn a_relay_without_signals_leaves_sigint_alone_inner() {
 		.await
 		.expect("load relay")
 		.with_signals(false);
+	let mut shutdown = relay.shutdown().clone();
 	let port = relay.tcp_addr().expect("TCP listener bound").port();
 	let _run = tokio::spawn(relay.run());
 	let _connection = connect(&client(Vec::new()), port).await;
-	let _straggler = straggler(port).await;
+	let _straggler = straggler(port, &mut shutdown).await;
 
 	// SAFETY: raise has no memory-safety preconditions. With the default action
 	// this never returns.
@@ -270,12 +253,14 @@ async fn a_relay_without_signals_leaves_sigint_alone_inner() {
 }
 
 async fn an_embedder_drains_on_its_trigger_inner() {
+	let clock = crate::manual();
 	let _ = rind_rustls::default_provider().install_default();
 
 	let relay = Relay::load(relay_config())
 		.await
 		.expect("load relay")
 		.with_signals(false);
+	let mut shutdown = relay.shutdown().clone();
 	let port = relay.tcp_addr().expect("TCP listener bound").port();
 	let trigger = relay.shutdown_trigger().clone();
 	let run = tokio::spawn(relay.run());
@@ -283,10 +268,9 @@ async fn an_embedder_drains_on_its_trigger_inner() {
 
 	let connection = connect(&client, port).await;
 	let draining = connection.draining().expect("connected");
-	let _straggler = straggler(port).await;
+	let _straggler = straggler(port, &mut shutdown).await;
 
 	// The embedder decides when.
-	let started = kio::clock::now();
 	trigger.start();
 	let goaway = kio::clock::timeout(Duration::from_secs(5), kio::wait(|waiter| draining.poll(waiter)))
 		.await
@@ -294,25 +278,32 @@ async fn an_embedder_drains_on_its_trigger_inner() {
 		.expect("session closed without a GOAWAY");
 	assert_eq!(goaway.uri(), "", "expected a reconnect-to-me GOAWAY");
 
-	kio::clock::timeout(Duration::from_secs(15), run)
-		.await
-		.expect("relay never exited after the drain window")
-		.expect("relay task panicked")
-		.expect("relay exited with an error");
-	assert!(
-		started.elapsed() >= DRAIN_TIMEOUT,
-		"relay exited after {:?}, short of the {DRAIN_TIMEOUT:?} drain window",
-		started.elapsed()
-	);
+	drive_to_deadline(&clock, shutdown, run).await;
+}
+
+/// The straggler must hold the relay for the full window. Measure the
+/// relay's own drain, even if it returned before the clock advanced.
+async fn drive_to_deadline(
+	clock: &kio::clock::Installed,
+	shutdown: moq_relay::shutdown::Observer,
+	run: tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+	clock.advance(DRAIN_TIMEOUT).unwrap();
+	run.await.unwrap().expect("relay exited with an error");
+	let drained = shutdown.drained().await;
+	assert_eq!(drained.elapsed, DRAIN_TIMEOUT);
+	assert!(drained.forced > 0, "straggler left on its own");
 }
 
 async fn a_session_arriving_mid_drain_gets_what_is_left_inner() {
+	let clock = crate::manual();
 	let _ = rind_rustls::default_provider().install_default();
 
 	let relay = Relay::load(relay_config())
 		.await
 		.expect("load relay")
 		.with_signals(false);
+	let mut shutdown = relay.shutdown().clone();
 	let port = relay.tcp_addr().expect("TCP listener bound").port();
 	let trigger = relay.shutdown_trigger().clone();
 	let run = tokio::spawn(relay.run());
@@ -323,24 +314,16 @@ async fn a_session_arriving_mid_drain_gets_what_is_left_inner() {
 	let established = connect(&client, port).await;
 	let draining = established.draining().expect("connected");
 	// Keeps the relay up for the arrival below once `established` leaves.
-	let _straggler = straggler(port).await;
+	let _straggler = straggler(port, &mut shutdown).await;
 	trigger.start();
-	let deadline = kio::clock::now().saturating_add(DRAIN_TIMEOUT);
 	let goaway = kio::clock::timeout(Duration::from_secs(5), kio::wait(|waiter| draining.poll(waiter)))
 		.await
 		.expect("no GOAWAY within 5s of the trigger")
 		.expect("session closed without a GOAWAY");
 	assert_eq!(goaway.uri(), "", "expected a reconnect-to-me GOAWAY");
-	let timeout = goaway.timeout().expect("the GOAWAY carries its deadline");
-	assert!(
-		timeout > DRAIN_TIMEOUT / 2 && timeout <= DRAIN_TIMEOUT,
-		"an established session gets the whole window, got {timeout:?}"
-	);
+	assert_eq!(goaway.timeout(), Some(DRAIN_TIMEOUT));
 
-	// A straggler dialing mid-drain (a cached DNS resolve) is still admitted,
-	// then told to leave at once.
-	kio::clock::sleep(DRAIN_TIMEOUT / 2).await;
-	let dialed = kio::clock::now();
+	clock.advance(DRAIN_TIMEOUT / 2).unwrap();
 	// Reconnecting, so the GOAWAY that lands with the relay's acceptance leaves the drained
 	// session readable as the predecessor, where a one-shot loop ends on it.
 	let arrival = connect(&client.clone().with_reconnect(true), port).await;
@@ -351,20 +334,9 @@ async fn a_session_arriving_mid_drain_gets_what_is_left_inner() {
 		.expect("arrival closed without a GOAWAY");
 	assert_eq!(goaway.uri(), "", "expected a reconnect-to-me GOAWAY");
 
-	// Only what is left of the window, not a fresh one that would outlive the
-	// relay. The wire rounds up to whole milliseconds.
-	let left = deadline.saturating_duration_since(dialed) + Duration::from_millis(1);
-	let timeout = goaway.timeout().expect("the GOAWAY carries its deadline");
-	assert!(
-		timeout <= left,
-		"an arrival mid-drain got {timeout:?}, past the {left:?} left of the window"
-	);
-
-	kio::clock::timeout(Duration::from_secs(15), run)
-		.await
-		.expect("relay never exited after the drain window")
-		.expect("relay task panicked")
-		.expect("relay exited with an error");
+	assert_eq!(goaway.timeout(), Some(DRAIN_TIMEOUT / 2));
+	clock.advance(DRAIN_TIMEOUT / 2).unwrap();
+	run.await.unwrap().expect("relay exited with an error");
 }
 
 async fn a_drain_ends_once_every_session_leaves_inner() {
@@ -376,6 +348,7 @@ async fn a_drain_ends_once_every_session_leaves_inner() {
 	config.internal.listen = Some("127.0.0.1:0".parse().expect("parse addr"));
 	config.web.http.listen = Some("127.0.0.1:0".parse().expect("parse addr"));
 	let relay = Relay::load(config).await.expect("load relay").with_signals(false);
+	let mut shutdown = relay.shutdown().clone();
 	let port = relay.tcp_addr().expect("TCP listener bound").port();
 	let internal = relay.internal().addr().expect("internal listener bound").port();
 	let web = relay.web_addrs().http.expect("web listener bound").port();
@@ -383,7 +356,7 @@ async fn a_drain_ends_once_every_session_leaves_inner() {
 	let run = tokio::spawn(relay.run());
 
 	let left = connect(&client(Vec::new()), port).await;
-	let straggler = straggler(port).await;
+	let straggler = straggler(port, &mut shutdown).await;
 	let mut probes = Vec::new();
 	for port in [web, internal] {
 		let mut probe = Probe::connect(port).await;
@@ -599,8 +572,15 @@ fn client(version: Vec<moq_net::Version>) -> moq_tokio::Client {
 
 /// A session that stays until the drain deadline closes it: moq-lite-03 has no
 /// GOAWAY message, so the relay drains it without the peer ever knowing.
-async fn straggler(port: u16) -> moq_tokio::Connection {
-	connect(&client(vec!["moq-lite-03".parse().expect("parse version")]), port).await
+async fn straggler(port: u16, shutdown: &mut moq_relay::shutdown::Observer) -> moq_tokio::Connecting {
+	// Lite-03 has no acceptance message. Wait for the relay to count this
+	// session alongside the established one instead of the client's timer.
+	let url: url::Url = format!("tcp://127.0.0.1:{port}/").parse().unwrap();
+	let connecting = client(vec!["moq-lite-03".parse().unwrap()]).connect(url);
+	while shutdown.tally().open < 2 {
+		shutdown.changed().await;
+	}
+	connecting
 }
 
 /// A session to the relay on `port`.
@@ -613,12 +593,9 @@ async fn connect(client: &moq_tokio::Client, port: u16) -> moq_tokio::Connection
 /// short drain window, to hand [`Relay::load`].
 fn relay_config() -> Config {
 	// Fully public auth: any no-JWT stream client gets the whole root.
-	let mut auth = auth::Config::default();
-	auth.public = vec![moq_auth::Prefix::all()];
-
-	let mut config = Config::default();
+	let mut config = crate::relay_config();
 	config.listen.tcp.bind = Some("127.0.0.1:0".parse().expect("parse addr"));
-	config.auth = auth;
+	config.auth.public = vec![moq_auth::Prefix::all()];
 	config.drain_timeout = Some((DRAIN_TIMEOUT).into());
 	config
 }

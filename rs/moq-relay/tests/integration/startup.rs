@@ -1,4 +1,4 @@
-//! What the `moq-relay` binary prints as it starts, or refuses to.
+//! Relay startup, from the CLI through listener binding.
 
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
@@ -61,9 +61,10 @@ fn internal_listener_warns_off_loopback() {
 #[test]
 fn grouped_help() {
 	let help = |flag| {
-		let output = relay().arg(flag).output().unwrap();
-		assert!(output.status.success());
-		String::from_utf8(output.stdout).unwrap()
+		let moq_relay::Parsed::Answer(help) = moq_relay::Config::parse_and_merge(["moq-relay", flag]).unwrap() else {
+			panic!("expected help for {flag}");
+		};
+		help
 	};
 	let full = help("--help");
 	let mut lines = full.lines();
@@ -109,9 +110,8 @@ fn config_errors_name_the_file() {
 		if exists {
 			std::fs::write(&path, "[broken").unwrap();
 		}
-		let output = relay().arg(&path).output().unwrap();
-		assert!(!output.status.success());
-		let error = String::from_utf8(output.stderr).unwrap();
+		let error = moq_relay::Config::parse_and_merge(["moq-relay", path.to_str().unwrap()]).expect_err("bad config");
+		let error = format!("{error:#}");
 		assert!(error.contains(path.to_str().unwrap()), "{error}");
 	}
 }
@@ -160,6 +160,12 @@ async fn occupied_addresses() {
 		}
 		let err = load(&args).await.err().expect("busy port");
 		assert!(format!("{err:#}").contains(&addr), "{flag}: {err:#}");
+		// Embedders see which listener failed before the relay can report ready.
+		match flag {
+			"--listen-tcp-bind" => assert!(err.to_string().contains("failed to bind listeners"), "{err:#}"),
+			"--internal-listen" => assert!(err.to_string().contains("failed to bind internal listener"), "{err:#}"),
+			_ => {}
+		}
 	}
 }
 
@@ -172,7 +178,7 @@ async fn missing_identity_names_flags() {
 }
 
 #[tokio::test]
-async fn inherit_pairs_only() {
+async fn tls_settings_inherit_only_complete_pairs() {
 	let dir = tempfile::tempdir().unwrap();
 	let (cert, key) = crate::certificate(dir.path());
 	let mut args = vec![
@@ -202,12 +208,7 @@ async fn inherit_pairs_only() {
 	assert_eq!(config.web.https.key, config.listen.tls.key);
 	assert_eq!(config.cluster.listen.cert, config.listen.tls.cert);
 	assert_eq!(config.cluster.listen.key, config.listen.tls.key);
-}
 
-#[tokio::test]
-async fn no_partial_overrides() {
-	let dir = tempfile::tempdir().unwrap();
-	let (cert, key) = crate::certificate(dir.path());
 	for (listen, prefix) in [
 		("--web-https-listen", "--web-https"),
 		("--cluster-listen", "--cluster-listen"),

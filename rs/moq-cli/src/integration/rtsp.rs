@@ -40,15 +40,6 @@ impl Drop for Log {
 /// Start `moq import rtsp`, publishing `camera` from `rtsp` to the relay at `url`.
 fn import(url: &str, fingerprint: &str, rtsp: &str, log: &Log) -> Child {
 	let mut command = super::moq();
-	// The guards on the host clock are for tests, not the binaries they run.
-	command.env_remove("KIO_DENY_HOST_TIMERS");
-	command.env_remove("KIO_DENY_HOST_WALL");
-	// A `MOQ_*` variable in the developer's shell must not reconfigure the child.
-	for (name, _) in std::env::vars_os() {
-		if name.to_string_lossy().starts_with("MOQ_") {
-			command.env_remove(name);
-		}
-	}
 	command
 		.args([
 			"--connect",
@@ -66,7 +57,6 @@ fn import(url: &str, fingerprint: &str, rtsp: &str, log: &Log) -> Child {
 		.env("RUST_LOG", "info,moq_net::lite::publisher=debug")
 		.env("NO_COLOR", "1")
 		.stderr(Stdio::from(log.0.reopen().expect("open the importer's stderr")))
-		.kill_on_drop(true)
 		.spawn()
 		.expect("spawn moq")
 }

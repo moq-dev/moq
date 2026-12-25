@@ -21,7 +21,7 @@ pub(crate) const BARE_IDLE: Duration = Duration::from_secs(300);
 
 pub(crate) fn config(dir: &std::path::Path) -> Config {
 	let (cert, key) = certificate(dir);
-	let mut config = Config::default();
+	let mut config = crate::relay_config();
 	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.listen.tls.cert = vec![cert];
 	config.listen.tls.key = vec![key];

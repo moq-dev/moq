@@ -109,7 +109,7 @@ async fn each_listener_reports_its_certificates() {
 	let https = Pair::new(dir.path(), "https", 2032);
 	let cluster = Pair::new(dir.path(), "cluster", 2033);
 
-	let mut config = Config::default();
+	let mut config = crate::relay_config();
 	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.listen.tls.cert = quic.iter().map(|pair| pair.cert.clone()).collect();
 	config.listen.tls.key = quic.iter().map(|pair| pair.key.clone()).collect();
@@ -158,9 +158,13 @@ async fn a_stream_only_relay_reports_only_the_tls_it_serves() {
 	kio::clock::host_time(); // Real sockets.
 	let dir = tempfile::tempdir().expect("tempdir");
 	let pair = Pair::new(dir.path(), "tcp", 2030);
-	let mut config = Config::default();
+	let mut config = crate::relay_config();
 	config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
-	assert_eq!(scrape(&load(config.clone()).await).await, []);
+	config.runtime.workers = moq_relay::runtime::Workers::Auto;
+	config.auth.public = vec![moq_auth::Prefix::all()];
+	let plain = load(config.clone()).await;
+	assert_eq!(plain.quic_addr(), None, "auto workers must not open a QUIC port");
+	assert_eq!(scrape(&plain).await, []);
 
 	config.listen.tcp.tls = Some(true);
 	config.listen.tls.cert = vec![pair.cert.clone()];

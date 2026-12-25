@@ -128,19 +128,9 @@ const SHORT_IDLE: [&str; 4] = ["--quic-idle-timeout", "2s", "--quic-ping-interva
 
 fn moq(relay: &Relay, args: &[&str]) -> tokio::process::Command {
 	let mut command = super::moq();
-	// The guards on the host clock are for tests, not the binaries they run.
-	command.env_remove("KIO_DENY_HOST_TIMERS");
-	command.env_remove("KIO_DENY_HOST_WALL");
-	// A `MOQ_*` variable in the developer's shell must not reconfigure the child.
-	for (name, _) in std::env::vars_os() {
-		if name.to_string_lossy().starts_with("MOQ_") {
-			command.env_remove(name);
-		}
-	}
 	command
 		.args(["--connect", &relay.url, "--connect-tls-insecure", "--broadcast", "demo"])
-		.args(args)
-		.kill_on_drop(true);
+		.args(args);
 	command
 }
 
@@ -1278,12 +1268,7 @@ async fn repair_refuses_a_locked_recording() {
 
 /// Run `moq repair mp4` on the file.
 async fn moq_repair(path: &std::path::Path) -> std::process::Output {
-	let output = super::moq()
-		.env_remove("KIO_DENY_HOST_TIMERS")
-		.env_remove("KIO_DENY_HOST_WALL")
-		.args(["repair", "mp4"])
-		.arg(path)
-		.output();
+	let output = super::moq().args(["repair", "mp4"]).arg(path).output();
 	kio::clock::timeout(TIMEOUT, output)
 		.await
 		.expect("repair never exited")

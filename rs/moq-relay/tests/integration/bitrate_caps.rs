@@ -223,7 +223,7 @@ async fn held_to_its_caps(dial: &Dial, admissions: &mut Admissions, hosts: [std:
 async fn qmux(scheme: &'static str) {
 	kio::clock::host_time();
 	moq_tokio::crypto::install_default();
-	let mut config = moq_relay::Config::default();
+	let mut config = crate::relay_config();
 	config.listen.tls.generate = vec!["localhost".into()];
 	let addr = Some("127.0.0.1:0".parse().unwrap());
 	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
@@ -435,16 +435,12 @@ mod uring {
 	/// Real sockets have no simulated hosts to name.
 	const HOST: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 
-	async fn relay() -> Option<(Relay, u16, tempfile::TempDir)> {
+	#[tokio::test]
+	async fn admission_opens_the_window_and_enforces_caps() {
 		kio::clock::host_time(); // a real relay on real sockets, paced in real time
 		let _ = rind_rustls::default_provider().install_default();
-		match moq_uring::Worker::new(Default::default()) {
-			Ok(_) => {}
-			Err(moq_uring::Error::Unsupported(reason)) if std::env::var_os("CI_STRICT").is_none() => {
-				eprintln!("skipping io_uring relay test: {reason}");
-				return None;
-			}
-			Err(err) => panic!("io_uring worker setup failed: {err}"),
+		if !crate::runtime_uring::supported() {
+			return;
 		}
 		let dir = tempfile::tempdir().expect("tempdir");
 		let mut config: Config = crate::peer_limits::config(dir.path());
@@ -452,45 +448,15 @@ mod uring {
 		config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(1).unwrap());
 		config.runtime.pin = false;
 		config.runtime.io_uring = true;
-		let relay = Relay::load(config).await.expect("load relay").with_signals(false);
+		let mut relay = Relay::load(config).await.expect("load relay").with_signals(false);
 		let port = relay.quic_addr().expect("workers bound an address").port();
-		Some((relay, port, dir))
-	}
-
-	/// A capped session takes at least as long as its cap allows.
-	#[tokio::test]
-	async fn session_is_held_to_its_caps() {
-		let Some((mut relay, port, _dir)) = relay().await else {
-			return;
-		};
 		let mut admissions = relay.admissions().expect("embedded auth");
 		let running = tokio::spawn(relay.run());
-		for elapsed in super::held_to_its_caps(
-			&Dial::Real(format!("https://localhost:{port}/room").parse().unwrap()),
-			&mut admissions,
-			[HOST; 2],
-		)
-		.await
-		{
+		let dial = Dial::Real(format!("https://localhost:{port}/room").parse().unwrap());
+		super::window_opens_once_admitted(&dial, &mut admissions, HOST).await;
+		for elapsed in super::held_to_its_caps(&dial, &mut admissions, [HOST; 2]).await {
 			assert!(elapsed >= LEAST, "{FRAME} bytes took only {elapsed:?}");
 		}
-		running.abort();
-		let _ = running.await;
-	}
-
-	#[tokio::test]
-	async fn window_opens_once_admitted() {
-		let Some((mut relay, port, _dir)) = relay().await else {
-			return;
-		};
-		let mut admissions = relay.admissions().expect("embedded auth");
-		let running = tokio::spawn(relay.run());
-		super::window_opens_once_admitted(
-			&Dial::Real(format!("https://localhost:{port}/room").parse().unwrap()),
-			&mut admissions,
-			HOST,
-		)
-		.await;
 		running.abort();
 		let _ = running.await;
 	}

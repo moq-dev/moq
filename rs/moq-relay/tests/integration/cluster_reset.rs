@@ -6,7 +6,7 @@
 
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
-use moq_relay::{Config, Relay};
+use moq_relay::Relay;
 use moq_tokio::quic::driver;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 
@@ -59,7 +59,7 @@ impl Fixture {
 			.enable_all()
 			.build()
 			.expect("relay runtime");
-		let mut config = Config::default();
+		let mut config = crate::relay_config();
 		// The runtime then owns every socket, so dropping it is the crash.
 		config.runtime.workers = moq_relay::runtime::Workers::Shared;
 		config.listen.bind = Some(public.to_string().parse().unwrap());
@@ -116,6 +116,12 @@ fn restart(
 			.expect("connect")
 			.await
 			.expect("handshake");
+		// connect() returns when the client sends Finished. Don't crash the
+		// relay with a handshake flight still in progress on the client.
+		while link.stats().frame_rx.handshake_done == 0 {
+			assert!(link.close_reason().is_none(), "link closed before confirmation");
+			tokio::task::yield_now().await;
+		}
 		(endpoint, link)
 	});
 

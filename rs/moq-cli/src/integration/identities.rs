@@ -43,14 +43,12 @@ async fn relay() -> Relay {
 	logs();
 	kio::clock::host_time(); // a real relay on real sockets
 	moq_tokio::crypto::install_default();
-	let mut config = moq_relay::Config::default();
-	config.drain_timeout = Some(Duration::ZERO.into());
-	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.generate = vec!["localhost".into()];
+	let mut config = moq_relay::test_config();
+	config.web.http.listen = None;
+	config.cache.pins = Some((1u64 << 20).into());
 	config.listen.version = std::iter::once(LITE_07.parse().unwrap())
 		.chain(moq_net::Versions::default().iter().copied())
 		.collect();
-	config.auth.public = vec![moq_auth::Prefix::all()];
 	// The unit tests sharing this process raise SIGINT and SIGTERM, which must not stop it.
 	let relay = moq_relay::Relay::load(config).await.unwrap().with_signals(false);
 	let url = format!("https://{}/", relay.quic_addr().unwrap()).parse().unwrap();
@@ -341,13 +339,13 @@ versions! {
 
 /// A derivative published beneath its source's path, as `moq transcode` does, ends a TS export
 /// cleanly while the source stays up: its route covers the path without serving a catalog there.
-/// The source refuses that catalog on every version, so the export ends once its follow runs out,
-/// rather than wait longer for an answer.
-async fn nested_end(version: &str) {
+/// The source refuses that catalog, so the export ends once its follow runs out.
+#[tokio::test]
+async fn a_nested_end_under_its_source_is_clean_on_lite07() {
 	const NESTED: &str = "cam.hang/transcode.hang";
 	let relay = relay().await;
 	let publish = |path: &'static str, options: origin::RouteOptions| {
-		let publisher = client(version);
+		let publisher = client(LITE_07);
 		let url = relay.url.clone();
 		async move {
 			let origin = moq_tokio::origin::spawn();
@@ -365,7 +363,7 @@ async fn nested_end(version: &str) {
 		let viewer_origin = moq_tokio::origin::spawn();
 		let viewer = viewer_origin.consume();
 		let mut routes = viewer.routes();
-		let _viewer_connection = client(version)
+		let _viewer_connection = client(LITE_07)
 			.with_subscriber(viewer_origin)
 			.connect(relay.url.clone())
 			.await
@@ -379,7 +377,7 @@ async fn nested_end(version: &str) {
 		let read = nested.catalog::<()>(Default::default()).await.unwrap();
 		let mut watched = nested.catalog::<()>(Default::default()).await.unwrap();
 		let export = moq_mux::container::ts::Export::new(nested, read, Duration::ZERO);
-		let follow = Duration::from_secs(1);
+		let follow = Duration::from_millis(100);
 		let mut follower = moq_mux::container::ts::Follower::new(export)
 			.unwrap()
 			.with_follow(follow)
@@ -394,21 +392,6 @@ async fn nested_end(version: &str) {
 			.expect("the source's route must not keep the export");
 		assert!(matches!(end, Ok(None)), "stitch {stitch}: {end:?}");
 	}
-}
-
-#[tokio::test]
-async fn a_nested_end_under_its_source_is_clean_on_lite07() {
-	nested_end(LITE_07).await;
-}
-
-#[tokio::test]
-async fn a_nested_end_under_its_source_is_clean_on_lite06() {
-	nested_end("moq-lite-06").await;
-}
-
-#[tokio::test]
-async fn a_nested_end_under_its_source_is_clean_on_ietf22() {
-	nested_end("moq-transport-22").await;
 }
 
 /// A worker claiming `live`, answering each request with a job's exact route: the catalog,

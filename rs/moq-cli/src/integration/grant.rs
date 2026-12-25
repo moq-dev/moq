@@ -14,60 +14,35 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 const CLIP: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data/bbb5s_cbr.ts")
 	.split_at(188 * 771)
 	.0;
-/// Bytes fed every [`PACE`], which keeps [`CLIP`] near real time.
-const CHUNK: usize = 188 * 40;
-const PACE: Duration = Duration::from_millis(150);
 /// The part of [`CLIP`] that has its catalog and the start of the first of its two video groups.
 const HEAD: usize = 188 * 120;
 
-struct Relay {
-	url: String,
-	fingerprint: String,
-}
+use super::Relay;
 
 /// A relay whose sessions may read anything but publish only beneath `room`.
 async fn relay() -> Relay {
-	kio::clock::host_time(); // real sockets and processes
-	moq_tokio::crypto::install_default();
 	let mut config = moq_relay::test_config();
 	config.auth.public.clear();
 	config.auth.public_subscribe = vec![moq_auth::Prefix::all()];
 	config.auth.public_publish = vec!["room".parse().unwrap()];
-	let fixture = moq_relay::TestRelay::start(config).await.unwrap();
-	let ready = fixture.relay.ready();
-	tokio::spawn(fixture.relay.run());
-	ready.wait().await.unwrap();
-	Relay {
-		url: fixture.url.to_string(),
-		fingerprint: fixture.fingerprint,
-	}
+	Relay::start(config).await
 }
 
 /// `moq` with piped logs, free of this test process's own environment.
 fn clean() -> Command {
 	let mut command = super::moq();
-	// The guards on the host clock are for tests, not the binaries they run.
-	command.env_remove("KIO_DENY_HOST_TIMERS");
-	command.env_remove("KIO_DENY_HOST_WALL");
-	// A `MOQ_*` variable in the developer's shell must not reconfigure the child.
-	for (name, _) in std::env::vars_os() {
-		if name.to_string_lossy().starts_with("MOQ_") {
-			command.env_remove(name);
-		}
-	}
 	command
 		.env("NO_COLOR", "1")
 		.stdin(Stdio::piped())
 		.stdout(Stdio::null())
-		.stderr(Stdio::piped())
-		.kill_on_drop(true);
+		.stderr(Stdio::piped());
 	command
 }
 
 fn moq(relay: &Relay, broadcast: &str, args: &[&str]) -> Command {
 	let mut command = clean();
 	command
-		.args(["--connect", &relay.url, "--connect-tls-fingerprint", &relay.fingerprint])
+		.args(relay.connect())
 		.args(["--broadcast", broadcast])
 		.args(args);
 	command
@@ -94,48 +69,15 @@ async fn assert_refused(child: Child, broadcast: &str) {
 	assert!(errors.lines().any(|line| line == verdict), "{errors}");
 }
 
-/// Import [`CLIP`] into `broadcast` at about real time, then end its input. Only [`HEAD`] is fed
-/// until `joined`.
-async fn import(
-	relay: &Relay,
-	broadcast: &str,
-	flags: &[&str],
-	joined: impl Future<Output = ()> + Send + 'static,
-) -> Child {
-	let args = [&["import"], flags, &["ts"]].concat();
-	let mut child = moq(relay, broadcast, &args).spawn().unwrap();
-	let mut stdin = child.stdin.take().unwrap();
-	tokio::spawn(async move {
-		let (head, rest) = CLIP.split_at(HEAD);
-		if stdin.write_all(head).await.is_err() {
-			return;
-		}
-		joined.await;
-		let mut pace = kio::clock::interval(PACE);
-		for chunk in rest.chunks(CHUNK) {
-			pace.tick().await;
-			if stdin.write_all(chunk).await.is_err() {
-				return;
-			}
-		}
-	});
-	child
-}
-
-/// The exit does not wait for the input to end: the test holds stdin open throughout.
+/// Check both sides of one relay's publish grant. A denied import must fail
+/// with stdin still open as well as when a file has already ended.
 #[tokio::test]
-async fn an_import_outside_the_grant_fails_naming_its_broadcast() {
+async fn imports_enforce_the_publish_grant() {
 	let relay = relay().await;
 	let mut child = moq(&relay, "denied.hang", &["import", "ts"]).spawn().unwrap();
 	let _stdin = child.stdin.take().unwrap();
 	assert_refused(child, "denied.hang").await;
-}
 
-/// The default linger outlasts the wait for the grant, so an input that has already ended
-/// still fails instead of exiting as if it had been published.
-#[tokio::test]
-async fn a_short_import_outside_the_grant_fails_naming_its_broadcast() {
-	let relay = relay().await;
 	// A file already holds its end, where writing a pipe would race the child's exit.
 	let mut input = tempfile::tempfile().unwrap();
 	input.write_all(CLIP).unwrap();
@@ -145,13 +87,12 @@ async fn a_short_import_outside_the_grant_fails_naming_its_broadcast() {
 		.spawn()
 		.unwrap();
 	assert_refused(child, "denied.hang").await;
-}
 
-/// The grant check never finishes by itself, and must not hold a finished import open.
-#[tokio::test]
-async fn an_import_inside_the_grant_exits_cleanly_at_eof() {
-	let relay = relay().await;
-	let child = import(&relay, "room/live.hang", &["--linger", "0s"], std::future::ready(())).await;
+	// The grant check must not hold a finished, authorized import open.
+	let mut child = moq(&relay, "room/live.hang", &["import", "--linger", "0s", "ts"])
+		.spawn()
+		.unwrap();
+	child.stdin.take().unwrap().write_all(CLIP).await.unwrap();
 	let (status, errors) = exited(child).await;
 	assert!(status.success(), "moq exited with {status}: {errors}");
 	assert!(!errors.contains("outside our"), "{errors}");
@@ -187,9 +128,8 @@ async fn warned(lines: &mut Lines<BufReader<ChildStderr>>) {
 /// A viewer whose catalog solicits feedback at `viewers`, outside its grant, warns and still
 /// reads the broadcast to its end. Most of [`CLIP`] is published after that warning, so a viewer
 /// that starts late still joins during the first group.
-async fn echo_warns(args: &[&str]) -> Vec<u8> {
-	let relay = relay().await;
-	let mut viewer = moq(&relay, "room/live.hang", args)
+async fn echo_warns(relay: &Relay, args: &[&str], joined: tokio::sync::oneshot::Sender<()>) -> Vec<u8> {
+	let mut viewer = moq(relay, "room/live.hang", args)
 		.stdout(Stdio::piped())
 		.spawn()
 		.unwrap();
@@ -200,14 +140,8 @@ async fn echo_warns(args: &[&str]) -> Vec<u8> {
 		stdout.read_to_end(&mut output).await.unwrap();
 		output
 	});
-	let (join, joined) = tokio::sync::oneshot::channel::<()>();
-	let publisher = import(&relay, "room/live.hang", &["--echo-path", "../viewers"], async {
-		let _ = joined.await;
-	})
-	.await;
-
 	warned(&mut stderr).await;
-	let _ = join.send(());
+	joined.send(()).unwrap();
 	let mut rest = String::new();
 	let status = kio::clock::timeout(TIMEOUT, async {
 		while let Some(line) = stderr.next_line().await.unwrap() {
@@ -219,23 +153,48 @@ async fn echo_warns(args: &[&str]) -> Vec<u8> {
 	.await
 	.expect("the viewer never reached the end of the broadcast");
 	assert!(status.success(), "the viewer exited with {status}: {rest}");
-	drop(publisher);
 	output.await.unwrap()
 }
 
 #[tokio::test]
-async fn an_export_whose_echo_is_outside_the_grant_warns_and_keeps_exporting() {
-	let output = echo_warns(&["export", "--echo", "alice", "ts"]).await;
-	// Most of the clip, though little of it was published before the warning.
-	assert!(output.len() > CLIP.len() / 2, "exported only {} bytes", output.len());
-}
-
-#[tokio::test]
-async fn a_play_whose_echo_is_outside_the_grant_warns_and_keeps_playing() {
+async fn export_and_play_warn_about_feedback_and_keep_reading() {
+	let relay = relay().await;
 	let directory = tempfile::tempdir().unwrap();
 	let wav = directory.path().join("out.wav");
-	let args = ["play", "--echo", "alice", "--video", "off", "--output-audio"];
-	echo_warns(&[args.as_slice(), &[wav.to_str().unwrap()]].concat()).await;
+	let (export, exported) = tokio::sync::oneshot::channel();
+	let (play, played) = tokio::sync::oneshot::channel();
+	let mut publisher = moq(&relay, "room/live.hang", &["import", "--echo-path", "../viewers", "ts"])
+		.spawn()
+		.unwrap();
+	let mut stdin = publisher.stdin.take().unwrap();
+	let publish = async move {
+		stdin.write_all(&CLIP[..HEAD]).await.unwrap();
+		exported.await.unwrap();
+		played.await.unwrap();
+		// Playback skips late audio when a burst races past its live edge.
+		// Feed 40 TS packets per 150 ms at the clip's 400 kb/s.
+		let mut pace = kio::clock::interval(Duration::from_millis(150));
+		pace.set_missed_tick_behavior(kio::clock::MissedTickBehavior::Delay);
+		for chunk in CLIP[HEAD..].chunks(188 * 40) {
+			pace.tick().await;
+			stdin.write_all(chunk).await.unwrap();
+		}
+	};
+	let args = [
+		"play",
+		"--echo",
+		"alice",
+		"--video",
+		"off",
+		"--output-audio",
+		wav.to_str().unwrap(),
+	];
+	let (output, _, ()) = tokio::join!(
+		echo_warns(&relay, &["export", "--echo", "alice", "ts"], export),
+		echo_warns(&relay, &args, play),
+		publish,
+	);
+	assert!(output.len() > CLIP.len() / 2, "exported only {} bytes", output.len());
 	// 48 kHz 16-bit stereo: more than a second of it.
 	let len = std::fs::metadata(&wav).unwrap().len();
 	assert!(len > 48_000 * 4, "played only {len} bytes");

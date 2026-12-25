@@ -83,6 +83,15 @@ mod wire_stats;
 #[cfg(all(feature = "test-support", target_os = "linux", target_env = "gnu"))]
 kio::clock::sim::replayable!();
 
+/// Keep small loopback fixtures independent of host memory and cgroup pressure.
+/// Fixed pin sizing also avoids probing system memory at every startup.
+fn relay_config() -> moq_relay::Config {
+	let mut config = moq_relay::Config::default();
+	config.cache.headroom = Some(moq_relay::Size::NONE);
+	config.cache.pins = Some((1u64 << 20).into());
+	config
+}
+
 /// A certificate handle for a web stack, which only reads it to publish fingerprints.
 fn certificates() -> moq_tokio::tls::Certificates {
 	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");

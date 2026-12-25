@@ -11,18 +11,18 @@ use std::time::Duration;
 
 use moq_relay::{Config, Relay, runtime::Workers};
 
-use crate::{certificate, client, next_update, timed};
+use crate::{client, next_update, timed};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const SUBSCRIBERS: usize = 4;
 
-/// A relay config serving QUIC on the default runtime.
-fn config(cert: &std::path::Path, key: &std::path::Path) -> Config {
-	let mut config = Config::default();
+/// Use one generated identity per listener without a certificate watcher.
+fn config(workers: Workers) -> Config {
+	let mut config = crate::relay_config();
 	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.listen.tls.cert = vec![cert.to_path_buf()];
-	config.listen.tls.key = vec![key.to_path_buf()];
+	config.listen.tls.generate = vec!["localhost".into()];
 	config.auth.public = vec![moq_auth::Prefix::all()];
+	config.runtime.workers = workers;
 	config
 }
 
@@ -40,15 +40,23 @@ async fn connect(client: moq_tokio::Client, url: url::Url) -> moq_tokio::Connect
 /// probably not on: the frame has to travel through the shared origin to reach
 /// them. That crossing is the part of the mode that could deadlock or drop, and
 /// it is what this asserts, whichever way the placement lands.
+#[tokio::test]
+async fn workers_share_one_origin() {
+	moq_tokio::crypto::install_default();
+	for workers in [
+		Workers::default(),
+		Workers::Count(std::num::NonZeroU16::new(4).unwrap()),
+		Workers::Auto,
+	] {
+		serve_and_share_one_origin(workers).await;
+	}
+}
+
 async fn serve_and_share_one_origin(workers: Workers) {
-	let _ = rind_rustls::default_provider().install_default();
-
-	let dir = tempfile::tempdir().expect("tempdir");
-	let (cert, key) = certificate(dir.path());
-	let mut config = config(&cert, &key);
-	config.runtime.workers = workers;
-
-	let relay = Relay::load(config).await.expect("load relay").with_signals(false);
+	let relay = Relay::load(config(workers))
+		.await
+		.expect("load relay")
+		.with_signals(false);
 	let port = relay.quic_addr().expect("workers bound an address").port();
 
 	// The owner keeps the worker group; aborting this task is what joins them.
@@ -126,31 +134,13 @@ async fn serve_and_share_one_origin(workers: Workers) {
 	let _ = running.await;
 }
 
-#[tokio::test]
-async fn auto_workers_serve_quic_and_share_one_origin() {
-	serve_and_share_one_origin(Workers::Auto).await;
-}
-
-#[tokio::test]
-async fn counted_workers_serve_quic_and_share_one_origin() {
-	serve_and_share_one_origin(Workers::Count(std::num::NonZeroU16::new(4).unwrap())).await;
-}
-
-#[tokio::test]
-async fn the_default_shared_runtime_serves_quic_and_shares_one_origin() {
-	serve_and_share_one_origin(Workers::default()).await;
-}
-
 /// A QUIC-LB server ID takes the connection ID bytes that steer packets to a worker, so
 /// an `auto` relay serves it from the shared runtime. An explicit count is refused.
 #[tokio::test]
 async fn an_auto_quic_lb_relay_uses_the_shared_runtime() {
 	let _ = rind_rustls::default_provider().install_default();
-	let dir = tempfile::tempdir().expect("tempdir");
-	let (cert, key) = certificate(dir.path());
-	let mut config = config(&cert, &key);
+	let mut config = config(Workers::Auto);
 	config.listen.lb.id = Some("ab".parse().unwrap());
-	config.runtime.workers = Workers::Auto;
 
 	let mut counted = config.clone();
 	counted.runtime.workers = Workers::Count(std::num::NonZeroU16::MIN);
@@ -163,16 +153,4 @@ async fn an_auto_quic_lb_relay_uses_the_shared_runtime() {
 	let _session = connect(client().with_subscriber(moq_tokio::origin::spawn()), url).await;
 	running.abort();
 	let _ = running.await;
-}
-
-/// An `auto` relay with only a stream listener opens no QUIC port.
-#[tokio::test]
-async fn a_stream_only_relay_opens_no_quic_port() {
-	let _ = rind_rustls::default_provider().install_default();
-	let mut config = Config::default();
-	config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
-	config.runtime.workers = Workers::Auto;
-	config.auth.public = vec![moq_auth::Prefix::all()];
-	let relay = Relay::load(config).await.expect("load relay");
-	assert_eq!(relay.quic_addr(), None);
 }

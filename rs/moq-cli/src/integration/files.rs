@@ -17,27 +17,18 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 const WIDTH: u32 = 128;
 const HEIGHT: u32 = 72;
 const FPS: u32 = 30;
-/// Two seconds of each.
-const FRAMES: u64 = 60;
-const SAMPLES: u64 = 2 * wav::SAMPLE_RATE as u64;
+/// Two seconds of each, so playback has a sustained tone after startup.
+const FRAMES: u64 = 2 * FPS as u64;
+const SAMPLES: u64 = FRAMES * wav::SAMPLE_RATE as u64 / FPS as u64;
 
 /// A `moq` with none of the test harness's or the developer's settings.
 fn moq(log: &str) -> tokio::process::Command {
 	let mut command = super::moq();
-	// The guards on the host clock are for tests, not the binaries they run.
-	command.env_remove("KIO_DENY_HOST_TIMERS");
-	command.env_remove("KIO_DENY_HOST_WALL");
-	for (name, _) in std::env::vars_os() {
-		if name.to_string_lossy().starts_with("MOQ_") {
-			command.env_remove(name);
-		}
-	}
 	command
 		.env("RUST_LOG", log)
 		.stdin(Stdio::null())
 		.stdout(Stdio::null())
-		.stderr(Stdio::piped())
-		.kill_on_drop(true);
+		.stderr(Stdio::piped());
 	command
 }
 
@@ -155,6 +146,11 @@ async fn round_trip(
 		.unwrap();
 	let played = stderr(&mut player);
 	exits("the player", player, played).await;
+	// The player samples the connected transport when it writes the final
+	// manifest. Only now can the listening publisher leave its linger.
+	let pid = publisher.id().expect("publisher still serving") as libc::pid_t;
+	// SAFETY: our child has not been reaped, so its PID cannot have been reused.
+	assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
 	let published = exits("the publisher", publisher, published).await;
 	// openh264 or kodecs-h264, depending on which software encoder feature is enabled. The log may
 	// be colored, so match the line's words rather than its field syntax.
@@ -235,10 +231,10 @@ async fn round_trip(
 	assert_eq!(manifest["audio"]["sample_rate"], wav::SAMPLE_RATE, "{manifest}");
 }
 
-/// The raw import flags both publishers share: start once watched, and stay up briefly after EOF
-/// for the player to drain.
+/// Start once watched and serve the finished files through the player's time budget.
 fn raw(video: &Path, audio: &Path) -> Vec<std::ffi::OsString> {
-	let mut args: Vec<std::ffi::OsString> = ["--broadcast", "demo", "import", "--linger", "2s", "raw"]
+	let linger = format!("{}s", TIMEOUT.as_secs());
+	let mut args: Vec<std::ffi::OsString> = ["--broadcast", "demo", "import", "--linger", &linger, "raw"]
 		.map(Into::into)
 		.into();
 	args.extend(["--software", "--demand", "--video-file"].map(Into::into));
@@ -248,9 +244,10 @@ fn raw(video: &Path, audio: &Path) -> Vec<std::ffi::OsString> {
 	args
 }
 
-/// The player dials the publisher's own listener.
+/// Give each path its own demand-driven import so one player cannot start
+/// the files before the other has joined.
 #[tokio::test]
-async fn files_play_back_from_a_listening_publisher() {
+async fn files_play_back_directly_and_through_a_relay() {
 	let directory = tempfile::tempdir().unwrap();
 	let (video, audio) = inputs(directory.path());
 	let socket = directory.path().join("moq.sock");
@@ -283,26 +280,13 @@ async fn files_play_back_from_a_listening_publisher() {
 		lines.read_to_string(&mut log).await.unwrap();
 		log
 	});
-	let connection = [format!("--connect=unix://{}", socket.display())];
-	round_trip(directory.path(), publisher, published, &connection, "unix").await;
-}
+	let direct = [format!("--connect=unix://{}", socket.display())];
+	let local = round_trip(directory.path(), publisher, published, &direct, "unix");
 
-/// The player subscribes through a relay the publisher announced to.
-#[tokio::test]
-async fn files_play_back_through_a_relay() {
-	moq_tokio::crypto::install_default();
-	let fixture = moq_relay::test_relay().await.expect("test relay");
-	let ready = fixture.relay.ready();
-	tokio::spawn(fixture.relay.run());
-	ready.wait().await.expect("relay ready");
-
-	let directory = tempfile::tempdir().unwrap();
-	let (video, audio) = inputs(directory.path());
-	let connection = [
-		format!("--connect={}", fixture.url),
-		format!("--connect-tls-fingerprint={}", fixture.fingerprint),
-	];
+	let connection = super::Relay::start(moq_relay::test_config()).await.connect();
+	let relayed = tempfile::tempdir().unwrap();
 	let mut publisher = moq("info").args(&connection).args(raw(&video, &audio)).spawn().unwrap();
 	let published = stderr(&mut publisher);
-	round_trip(directory.path(), publisher, published, &connection, "webtransport").await;
+	let remote = round_trip(relayed.path(), publisher, published, &connection, "webtransport");
+	tokio::join!(local, remote);
 }

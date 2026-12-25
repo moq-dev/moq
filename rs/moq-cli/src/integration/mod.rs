@@ -16,6 +16,35 @@ mod report;
 mod rtsp;
 mod stack;
 
+/// The arguments for dialing a running test relay from a subprocess.
+struct Relay {
+	url: String,
+	fingerprint: String,
+}
+
+impl Relay {
+	async fn start(mut config: moq_relay::Config) -> Self {
+		kio::clock::host_time(); // real sockets and processes
+		moq_tokio::crypto::install_default();
+		config.cache.pins = Some((1u64 << 20).into());
+		let fixture = moq_relay::TestRelay::start(config).await.unwrap();
+		let ready = fixture.relay.ready();
+		tokio::spawn(fixture.relay.run());
+		ready.wait().await.expect("relay ready");
+		Self {
+			url: fixture.url.to_string(),
+			fingerprint: fixture.fingerprint,
+		}
+	}
+
+	fn connect(&self) -> [String; 2] {
+		[
+			format!("--connect={}", self.url),
+			format!("--connect-tls-fingerprint={}", self.fingerprint),
+		]
+	}
+}
+
 /// Set on a child process to run this test binary as `moq` rather than the test harness.
 const EXEC: &str = "RUN_AS_MOQ_CLI";
 
@@ -27,7 +56,15 @@ fn exe() -> std::path::PathBuf {
 /// A `moq` invocation: this test binary, told by [`EXEC`] to run the CLI's `main`.
 fn moq() -> tokio::process::Command {
 	let mut command = tokio::process::Command::new(exe());
-	command.env(EXEC, "1");
+	command.env(EXEC, "1").kill_on_drop(true);
+	// Neither the harness's clock guards nor local CLI settings belong to the child.
+	command.env_remove("KIO_DENY_HOST_TIMERS");
+	command.env_remove("KIO_DENY_HOST_WALL");
+	for (name, _) in std::env::vars_os() {
+		if name.to_string_lossy().starts_with("MOQ_") {
+			command.env_remove(name);
+		}
+	}
 	command
 }
 
