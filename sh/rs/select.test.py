@@ -79,6 +79,10 @@ def test_calls(calls, kuic_many=False):
 
 
 class SelectTest(unittest.TestCase):
+    # A Rust-only diff skips this suite. A test that such a diff can break, because it
+    # expects something of what the sources under rs/ read, name, or declare, also gets a
+    # line in sh/gh/check.txt, which runs on every diff.
+
     def test_the_workspace_never_resolves_libfuzzer(self):
         # libFuzzer needs nightly and sanitizer flags, so the harness lives in fuzz/'s own
         # workspace and every `--workspace` build here stays on stable.
@@ -906,7 +910,7 @@ class SelectTest(unittest.TestCase):
         # A library that reads its own tests/ still reaches its dependents: moq-auth's `_fuzz` feature compiles this in.
         self.assertIn("moq-cli", self.selected_crates("rs/moq-auth/tests/corpus.json"))
 
-    def test_a_proof_or_doc_selects_only_its_readers(self):
+    def test_an_unread_proof_or_doc_selects_nothing(self):
         # Nothing builds or reads these, the shape of moq-dev/moq#10253.
         for path in (
             "rs/moq-net/verify/resume/ResumeReader.tla",
@@ -928,6 +932,8 @@ class SelectTest(unittest.TestCase):
                 ["bash", "sh/rs/select.sh", "cross", changed.name], cwd=ROOT, env=env, text=True
             )
         self.assertEqual(report, "rs: no crates affected; skipping.\n")
+
+    def test_a_proof_or_doc_selects_only_its_readers(self):
         # A proof beside a source leaves the source's selection alone.
         source = "rs/moq-stats/src/lib.rs"
         self.assertEqual(
