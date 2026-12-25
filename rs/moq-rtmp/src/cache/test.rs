@@ -264,12 +264,13 @@ async fn malformed_bodies_are_neither() {
 }
 
 /// The bytes OBS sends for a second video track, whose multitrack type is not the audio one.
-#[test]
-fn video_and_audio_number_multitrack_apart() {
+#[tokio::test(start_paused = true)]
+async fn video_and_audio_number_multitrack_apart() {
 	let obs = |first| video([&[first, 0x00][..], b"avc1", &[1], &avcc(0x1f)].concat());
 	assert_eq!(class(&obs(0x96)), Class::Header);
-	// An MPEG-2 TS sequence start.
-	assert_eq!(class(&obs(0x95)), Class::Other);
+	Mux::new().push(&obs(0x96)).unwrap();
+	// An MPEG-2 TS sequence start, whose FourCC the framing byte displaces.
+	assert_malformed(obs(0x95));
 	let mut audio = obs(0x95);
 	audio.kind = MessageKind::Audio;
 	assert_eq!(class(&audio), Class::Header);
@@ -469,15 +470,7 @@ impl Mux {
 			MessageKind::Video => flv::TAG_VIDEO,
 			MessageKind::Data => flv::TAG_SCRIPT,
 		};
-		let mut body = message.data.to_vec();
-		// moq-mux numbers video multitrack as audio does: https://github.com/moq-dev/moq/issues/13974
-		if message.kind == MessageKind::Video && body[0] & 0x8f == 0x80 | VIDEO_MULTI {
-			body[0] -= VIDEO_MULTI - AUDIO_MULTI;
-			if body.get(1).is_some_and(|framing| framing & 0x0f == VIDEO_MULTI) {
-				body[1] -= VIDEO_MULTI - AUDIO_MULTI;
-			}
-		}
-		self.importer.decode(&flv::tag(tag, message.timestamp, &body))
+		self.importer.decode(&flv::tag(tag, message.timestamp, &message.data))
 	}
 
 	/// The codec and configuration of every published track.

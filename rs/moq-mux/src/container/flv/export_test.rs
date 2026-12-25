@@ -656,9 +656,18 @@ async fn export_multitrack_roundtrips_all_renditions() {
 
 	assert_eq!(&exported[0..3], b"FLV");
 
-	// Every video media tag uses the multitrack framing (packet type 5, OneTrack),
-	// and both track ids show up.
+	// Every video tag is a keyframe or sequence start in multitrack framing: `VideoPacketType` 6,
+	// not audio's 5. Literal, so a wrong constant can't agree with itself.
 	let tags = parse_tags(&exported);
+	for tag in &tags {
+		match tag.tag_type {
+			super::TAG_VIDEO => assert_eq!(tag.body[0], 0x96),
+			super::TAG_AUDIO => assert_eq!(tag.body[0], 0x95),
+			_ => {}
+		}
+	}
+
+	// Both track ids show up.
 	let mut video_track_ids: Vec<u8> = tags
 		.iter()
 		.filter(|t| {

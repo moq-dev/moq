@@ -3186,9 +3186,9 @@ mod tests {
 	#[tokio::test]
 	async fn play_multitrack_to_capable_client() {
 		kio::clock::host_time(); // real TCP sockets
-		// Enhanced-RTMP multitrack framing constants, matching moq-mux's FLV muxer.
+		// Enhanced-RTMP multitrack framing constants, from the E-RTMP v2 spec.
 		const EX: u8 = 0x80;
-		const MULTITRACK: u8 = 5;
+		const MULTITRACK: u8 = 6;
 		const SEQUENCE_START: u8 = 0;
 		const CODED_FRAMES: u8 = 1;
 		const MANY_TRACKS: u8 = 1;
@@ -3261,7 +3261,7 @@ mod tests {
 			"expected multitrack video messages, got {}",
 			video.len()
 		);
-		// Every video message uses the multitrack framing (packet type 5) over avc1.
+		// Every video message uses the multitrack framing (packet type 6) over avc1.
 		for data in &video {
 			assert_eq!(data[0] & 0x0f, MULTITRACK, "video message should be multitrack-framed");
 			assert_eq!(&data[2..6], b"avc1");

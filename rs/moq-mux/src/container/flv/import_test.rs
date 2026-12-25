@@ -432,6 +432,55 @@ async fn import_multitrack_video_many_tracks() {
 	assert_eq!(descriptions, want, "each track keeps its own avcC");
 }
 
+/// Feed enhanced video tag bodies to a fresh importer, returning the outcome of the first
+/// failure and how many video renditions were published.
+fn import_video_bodies(bodies: &[Vec<u8>]) -> (crate::Result<()>, usize) {
+	let mut out = flv_header(0x01);
+	for body in bodies {
+		write_tag(&mut out, super::TAG_VIDEO, 0, body);
+	}
+	let mut producer = moq_net::broadcast::Info::new().produce();
+	let catalog = crate::catalog::Producer::new(&mut producer, crate::catalog::Config::default()).unwrap();
+	let mut importer = Import::new(producer, catalog.reserve());
+	let result = importer.decode(&bytes::BytesMut::from(out.as_slice()));
+	let renditions = catalog.snapshot().video.renditions.len();
+	(result, renditions)
+}
+
+/// The literal bytes OBS sends for a second video track: `VideoPacketType` 6 is multitrack, and
+/// 5 is `MPEG2TSSequenceStart`, though 5 is multitrack for audio.
+#[tokio::test(start_paused = true)]
+async fn import_multitrack_video_is_packet_type_6() {
+	let session = |first: u8| {
+		[
+			[&[first, 0x00][..], b"avc1", &[1], &avcc()].concat(),
+			[
+				&[first, 0x01][..],
+				b"avc1",
+				&[1, 0, 0, 0, 0, 0, 0, 5, 0x65, 0x88, 0x84, 0x21, 0x00],
+			]
+			.concat(),
+		]
+	};
+	let (result, renditions) = import_video_bodies(&session(0x96));
+	result.unwrap();
+	assert_eq!(renditions, 1);
+
+	// Read as a single track, whose FourCC the framing byte then displaces.
+	let (result, renditions) = import_video_bodies(&session(0x95));
+	assert!(
+		matches!(result, Err(crate::Error::UnknownFormat(_))),
+		"type 5 parsed as multitrack: {result:?}"
+	);
+	assert_eq!(renditions, 0);
+
+	// A real MPEG-2 TS sequence start is well formed but unsupported, so it is skipped.
+	let ts = [&[0x95][..], b"hvc1", &[0x00, 0x01, 0x02]].concat();
+	let (result, renditions) = import_video_bodies(&[ts]);
+	result.unwrap();
+	assert_eq!(renditions, 0);
+}
+
 /// A `ManyTracksManyCodecs` tag carries a FourCC per track; both are demuxed.
 #[tokio::test(start_paused = true)]
 async fn import_multitrack_video_many_codecs() {
@@ -1027,14 +1076,14 @@ fn script_metadata_drops_warn_once() {
 fn unsupported_codecs_fail_at_the_public_importer_boundary() {
 	let _clock = crate::clock::mock();
 	let mut cases = vec![(super::TAG_VIDEO, vec![0x12, 0]), (super::TAG_AUDIO, vec![0xb0, 0])];
-	for (tag, packets) in [
-		(super::TAG_VIDEO, &[0, 1, 2, 3, 4][..]),
-		(super::TAG_AUDIO, &[0, 1, 2, 4][..]),
+	for (tag, multitrack, packets) in [
+		(super::TAG_VIDEO, 0x96, &[0, 1, 2, 3, 4][..]),
+		(super::TAG_AUDIO, 0x95, &[0, 1, 2, 4][..]),
 	] {
 		for packet in packets {
 			cases.push((tag, vec![0x90 | packet, b'n', b'o', b'p', b'e']));
 			// OneTrack enhanced framing carries the same codec after its framing byte.
-			cases.push((tag, vec![0x95, *packet, b'n', b'o', b'p', b'e', 0]));
+			cases.push((tag, vec![multitrack, *packet, b'n', b'o', b'p', b'e', 0]));
 		}
 	}
 
