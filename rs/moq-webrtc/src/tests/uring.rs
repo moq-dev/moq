@@ -33,8 +33,7 @@ async fn a_whep_viewer_plays_a_publisher_on_its_own_port() {
 	tokio::spawn(relay.relay.run());
 
 	let origin = moq_tokio::origin::spawn();
-	let (_route, mut bridge, _catalog) = publish_opus(&origin, moq_net::Identity::random());
-	let mut live = Live::new(&mut *bridge);
+	let mut source = Source::new(&origin);
 	let mut client = moq_tokio::connect::Config::default();
 	client.tls.insecure = Some(true);
 	client.websocket.enabled = Some(false);
@@ -51,16 +50,9 @@ async fn a_whep_viewer_plays_a_publisher_on_its_own_port() {
 	let published = kio::clock::timeout(TIMEOUT, published.available()).await;
 	assert!(published.expect("the publisher never arrived").unwrap().is_some());
 
-	let (url, http, mut sessions) = serve_whep_on(server, &served).await;
-	let (viewer, mut played) = live.until(OPUS_PACKET, raw_view(url)).await;
-	let session = kio::clock::timeout(TIMEOUT, sessions.recv())
-		.await
-		.expect("WHEP negotiation timed out")
-		.unwrap();
-	assert_eq!(live.play(OPUS_PACKET, &mut played).await, OPUS_PACKET);
-
-	session.abort();
-	let _ = session.await;
-	viewer.abort();
-	http.abort();
+	let mut gateway = Gateway::on(server, &served, None).await;
+	let joining = RawView::new(gateway.url("whep/source"));
+	let mut viewer = source.until(OPUS_PACKET, joining).await;
+	let _session = gateway.session().await;
+	source.play(OPUS_PACKET, &mut viewer).await;
 }

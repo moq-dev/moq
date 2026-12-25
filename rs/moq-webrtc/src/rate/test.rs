@@ -15,79 +15,71 @@ fn steering_never_exceeds_the_cap() {
 	}
 }
 
+/// Media passes up to the cap plus its burst, which idle time never banks more than once.
 #[test]
-fn media_under_the_cap_passes() {
-	let t0 = Instant::ZERO;
-	let mut meter = Meter::new(Some(cap()), t0);
-	// 500 bytes every half second is exactly the cap, for a minute.
-	for i in 0..120 {
-		assert!(
-			meter
-				.charge(500, t0.saturating_add(Duration::from_millis(500 * i)))
-				.is_ok(),
-			"{i}"
-		);
+fn a_meter_refuses_media_past_its_cap() {
+	enum Step {
+		Set(Option<Cap>),
+		Pass(u64),
+		Refuse(u64),
+	}
+	use Step::{Pass, Refuse, Set};
+
+	let capped = Some(cap());
+	let lower = Some(Cap::new(Rate::from_kbps(4)));
+	for (case, steps) in [
+		(
+			"the burst at once, then the cap",
+			vec![(0, Set(capped)), (0, Pass(1000)), (1000, Pass(1000)), (1000, Refuse(1))],
+		),
+		(
+			"idle",
+			vec![(0, Set(capped)), (3_600_000, Pass(1000)), (3_600_000, Refuse(1))],
+		),
+		("uncapped", vec![(0, Set(None)), (0, Pass(u64::MAX))]),
+		(
+			"lowered",
+			vec![(0, Set(capped)), (0, Set(lower)), (0, Pass(500)), (0, Refuse(1))],
+		),
+		(
+			"capped later",
+			vec![
+				(0, Set(None)),
+				(0, Pass(u64::MAX)),
+				(1000, Set(capped)),
+				(1000, Pass(1000)),
+				(1000, Refuse(1)),
+			],
+		),
+	] {
+		let (_, Set(mut limit)) = steps[0] else { unreachable!() };
+		let mut meter = Meter::new(limit, Instant::ZERO);
+		for (n, (ms, step)) in steps.into_iter().enumerate().skip(1) {
+			let now = Instant::ZERO.saturating_add(Duration::from_millis(ms));
+			match step {
+				Set(cap) => {
+					limit = cap;
+					meter.set(cap, now);
+				}
+				Pass(bytes) => assert_eq!(meter.charge(bytes, now), Ok(()), "{case}: step {n}"),
+				Refuse(bytes) => assert_eq!(meter.charge(bytes, now), Err(limit.unwrap()), "{case}: step {n}"),
+			}
+		}
 	}
 }
 
-#[test]
-fn media_past_the_cap_plus_burst_is_refused() {
-	let t0 = Instant::ZERO;
-	let mut meter = Meter::new(Some(cap()), t0);
-	// The whole burst at once is allowed.
-	assert!(meter.charge(1000, t0).is_ok());
-	// A second later, one more second of the cap is allowed, but no more.
-	assert!(meter.charge(1000, t0.saturating_add(Duration::from_secs(1))).is_ok());
-	assert_eq!(meter.charge(1, t0.saturating_add(Duration::from_secs(1))), Err(cap()));
-}
-
+/// A sustained rate passes at the cap for good, and past it until the overshoot spends the burst.
 #[test]
 fn a_sustained_overshoot_is_refused_once_the_burst_is_spent() {
-	let t0 = Instant::ZERO;
-	let mut meter = Meter::new(Some(cap()), t0);
-	// 10% over the cap: 550 bytes every half second spends 50 bytes of burst per tick.
-	let refused = (1..100).find(|i| {
-		meter
-			.charge(550, t0.saturating_add(Duration::from_millis(500 * i)))
-			.is_err()
-	});
-	assert_eq!(refused, Some(11));
-}
-
-#[test]
-fn idle_time_banks_no_more_than_the_burst() {
-	let t0 = Instant::ZERO;
-	let mut meter = Meter::new(Some(cap()), t0);
-	let later = t0.saturating_add(Duration::from_secs(3600));
-	assert!(meter.charge(1000, later).is_ok());
-	assert!(meter.charge(1, later).is_err());
-}
-
-#[test]
-fn an_uncapped_meter_passes_everything() {
-	let t0 = Instant::ZERO;
-	let mut meter = Meter::new(None, t0);
-	assert!(meter.charge(u64::MAX, t0).is_ok());
-}
-
-#[test]
-fn a_lowered_cap_clamps_the_banked_burst() {
-	let t0 = Instant::ZERO;
-	let mut meter = Meter::new(Some(cap()), t0);
-	let lower = Cap::new(Rate::from_kbps(4));
-	meter.set(Some(lower), t0);
-	assert!(meter.charge(500, t0).is_ok());
-	assert_eq!(meter.charge(1, t0), Err(lower));
-}
-
-#[test]
-fn capping_an_uncapped_session_grants_a_full_burst() {
-	let t0 = Instant::ZERO;
-	let mut meter = Meter::new(None, t0);
-	assert!(meter.charge(u64::MAX, t0).is_ok());
-	meter.set(Some(cap()), t0.saturating_add(Duration::from_secs(1)));
-	assert!(meter.charge(1000, t0.saturating_add(Duration::from_secs(1))).is_ok());
-	assert!(meter.charge(1, t0.saturating_add(Duration::from_secs(1))).is_err());
+	// 500 bytes every half second is exactly the cap; 550 spends 50 bytes of burst per tick.
+	for (bytes, refused) in [(500, None), (550, Some(11))] {
+		let mut meter = Meter::new(Some(cap()), Instant::ZERO);
+		let first = (1..120).find(|i| {
+			let now = Instant::ZERO.saturating_add(Duration::from_millis(500 * i));
+			meter.charge(bytes, now).is_err()
+		});
+		assert_eq!(first, refused, "{bytes} bytes");
+	}
 }
 
 #[tokio::test(start_paused = true)]

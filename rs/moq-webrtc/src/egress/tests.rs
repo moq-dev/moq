@@ -1,5 +1,9 @@
 mod live;
 
+use super::*;
+use hang::catalog::{AudioConfig, H264, VideoCodec, VideoConfig};
+use moq_net::path::Relative;
+
 /// Build an origin producer, spawning its driver on the ambient runtime.
 fn produce_origin() -> moq_net::origin::Producer {
 	let (producer, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
@@ -13,43 +17,56 @@ fn produce_origin() -> moq_net::origin::Producer {
 	producer
 }
 
-use super::*;
-use hang::catalog::{AudioConfig, H264, VideoCodec, VideoConfig};
-use moq_net::path::Relative;
+/// The source of a catalog, at `a/pub`, whose references may not climb past the root.
+fn source() -> moq_mux::Source {
+	let origin = produce_origin();
+	let route = (origin.route("a/pub", moq_net::origin::RouteOptions::hidden())).unwrap();
+	moq_mux::Source::new(origin.consume(), route.broadcast().consume())
+}
+
+fn h264(level: u8) -> VideoConfig {
+	VideoConfig::new(H264 {
+		profile: 0x42,
+		constraints: 0,
+		level,
+		in_band: false,
+	})
+}
+
+fn opus(bitrate: u64) -> AudioConfig {
+	let mut config = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
+	config.bitrate = Some(bitrate);
+	config
+}
+
+fn format(codec: Codec, pt: u8) -> Format {
+	Format {
+		codec,
+		pt: Pt::new_with_value(pt),
+		clock_rate: match codec.is_audio() {
+			true => Frequency::FORTY_EIGHT_KHZ,
+			false => Frequency::NINETY_KHZ,
+		},
+	}
+}
 
 #[test]
 fn catalog_codecs_ignores_codecs_available_only_via_escaping_references() {
-	let origin = produce_origin();
-	let source = moq_mux::Source::new(
-		origin.consume(),
-		origin
-			.route("a/pub", moq_net::origin::RouteOptions::hidden())
-			.unwrap()
-			.broadcast()
-			.consume(),
-	);
 	let mut catalog = Catalog::default();
-
-	let mut escaped_audio = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
+	let mut escaped_audio = opus(32_000);
 	escaped_audio.broadcast = Some(Relative::new("../../source").unwrap());
 	catalog.audio.renditions.insert("opus".to_string(), escaped_audio);
-
-	let mut escaped_video = VideoConfig::new(H264 {
-		profile: 0x42,
-		constraints: 0,
-		level: 0x1e,
-		in_band: false,
-	});
-	escaped_video.broadcast = Some(Relative::new("../../source").unwrap());
-	catalog.video.renditions.insert("h264".to_string(), escaped_video);
-
-	let mut valid_video = VideoConfig::new(VideoCodec::VP8);
-	valid_video.broadcast = Some(Relative::new("./source").unwrap());
-	catalog.video.renditions.insert("vp8".to_string(), valid_video);
+	for (name, mut config, broadcast) in [
+		("h264", h264(0x1e), "../../source"),
+		("vp8", VideoConfig::new(VideoCodec::VP8), "./source"),
+	] {
+		config.broadcast = Some(Relative::new(broadcast).unwrap());
+		catalog.video.renditions.insert(name.to_string(), config);
+	}
 
 	let egress = EgressSource {
 		timelines: watch::Sender::new(HashMap::new()),
-		source,
+		source: source(),
 		catalog: watch::channel(catalog).1,
 		catalog_end: None,
 		writes_tx: None,
@@ -59,186 +76,166 @@ fn catalog_codecs_ignores_codecs_available_only_via_escaping_references() {
 	assert_eq!(egress.catalog_codecs(), vec![Codec::Vp8]);
 }
 
+/// A line serves the best enabled rendition the peer negotiated and the source can reach, in that
+/// codec's payload type, whatever the renditions are named and whichever codec the peer offers first.
 #[test]
-fn picks_the_best_video_rendition_whatever_its_name() {
-	let origin = produce_origin();
-	let source = moq_mux::Source::new(
-		origin.consume(),
-		origin
-			.route("a/pub", moq_net::origin::RouteOptions::hidden())
-			.unwrap()
-			.broadcast()
-			.consume(),
-	);
-	let mut catalog = Catalog::default();
+fn picks_the_best_rendition_the_peer_takes() {
+	let source = source();
 
-	let rendition = |height: u32| {
-		let mut config = VideoConfig::new(H264 {
-			profile: 0x42,
-			constraints: 0,
-			level: 0x1e,
-			in_band: false,
-		});
-		config.coded_width = Some(height * 16 / 9);
-		config.coded_height = Some(height);
-		config
-	};
-	// Name order would pick the lowest rendition.
-	catalog.video.renditions.insert("a".to_string(), rendition(360));
-	catalog.video.renditions.insert("b".to_string(), rendition(1080));
-	catalog.video.renditions.insert("c".to_string(), rendition(720));
-	catalog
-		.video
-		.renditions
-		.insert("d".to_string(), VideoConfig::new(VideoCodec::VP8));
-
-	let h264 = [format(Codec::H264, 102)];
-	let vp8 = [format(Codec::Vp8, 96)];
-	assert_eq!(picked(&source, &catalog, &h264), Some(("b", 102)));
-	assert_eq!(picked(&source, &catalog, &vp8), Some(("d", 96)));
-	assert_eq!(picked(&source, &catalog, &[format(Codec::Av1, 45)]), None);
-
-	// A disabled rendition is never picked, so the next best serves instead, and a codec
-	// with nothing enabled serves nothing.
-	catalog.video.renditions.get_mut("b").unwrap().enabled = false;
-	assert_eq!(picked(&source, &catalog, &h264), Some(("c", 102)));
-	catalog.video.renditions.get_mut("d").unwrap().enabled = false;
-	assert_eq!(picked(&source, &catalog, &vp8), None);
-}
-
-#[test]
-fn picks_the_preferred_codec_whatever_the_peer_offers_first() {
-	let origin = produce_origin();
-	let source = moq_mux::Source::new(
-		origin.consume(),
-		origin
-			.route("a/pub", moq_net::origin::RouteOptions::hidden())
-			.unwrap()
-			.broadcast()
-			.consume(),
-	);
-	let mut catalog = Catalog::default();
+	// Name order would pick the lowest H.264 rendition.
+	let mut ladder = Catalog::default();
+	for (name, height) in [("a", 360), ("b", 1080), ("c", 720)] {
+		let mut config = h264(0x1e);
+		(config.coded_width, config.coded_height) = (Some(height * 16 / 9), Some(height));
+		ladder.video.renditions.insert(name.to_string(), config);
+	}
+	let vp8 = VideoConfig::new(VideoCodec::VP8);
+	ladder.video.renditions.insert("d".to_string(), vp8);
 
 	// An H.265 source beside its own H.264 compatibility transcode, which has the higher bitrate.
-	let mut h265 = VideoConfig::new("hvc1.1.6.L93.B0".parse::<VideoCodec>().unwrap());
-	h265.coded_width = Some(1280);
-	h265.coded_height = Some(720);
-	h265.bitrate = Some(2_000_000);
-	catalog.video.renditions.insert("source".to_string(), h265);
-	let mut h264 = VideoConfig::new(H264 {
-		profile: 0x42,
-		constraints: 0,
-		level: 0x1f,
-		in_band: false,
-	});
-	h264.coded_width = Some(1280);
-	h264.coded_height = Some(720);
-	h264.bitrate = Some(4_000_000);
-	h264.preference = -1;
-	catalog.video.renditions.insert("fallback".to_string(), h264);
+	let mut transcode = Catalog::default();
+	let h265 = VideoConfig::new("hvc1.1.6.L93.B0".parse::<VideoCodec>().unwrap());
+	for (name, mut config, bitrate, preference) in
+		[("source", h265, 2_000_000, 0), ("fallback", h264(0x1f), 4_000_000, -1)]
+	{
+		(config.coded_width, config.coded_height) = (Some(1280), Some(720));
+		(config.bitrate, config.preference) = (Some(bitrate), preference);
+		transcode.video.renditions.insert(name.to_string(), config);
+	}
 
-	// The peer offers the fallback's codec first, yet negotiated the source's too.
-	let both = [format(Codec::H264, 102), format(Codec::H265, 49)];
-	assert_eq!(picked(&source, &catalog, &both), Some(("source", 49)));
+	// Name order would pick the weakest Opus. The louder AAC is not Opus, and the loudest Opus is
+	// out of the source's reach.
+	let mut audio = Catalog::default();
+	let mut aac = AudioConfig::new(hang::catalog::AAC { profile: 2 }, 48_000, 2);
+	aac.bitrate = Some(256_000);
+	let mut escaped = opus(512_000);
+	escaped.broadcast = Some(Relative::new("../../source").unwrap());
+	for (name, config) in [("a", opus(32_000)), ("b", aac), ("c", opus(128_000)), ("d", escaped)] {
+		audio.audio.renditions.insert(name.to_string(), config);
+	}
 
-	// A peer without the source's codec gets the fallback.
-	assert_eq!(
-		picked(&source, &catalog, &[format(Codec::H264, 102)]),
-		Some(("fallback", 102))
-	);
-}
-
-fn format(codec: Codec, pt: u8) -> Format {
-	Format {
-		codec,
-		pt: Pt::new_with_value(pt),
-		clock_rate: Frequency::NINETY_KHZ,
+	let (h264, h265) = (format(Codec::H264, 102), format(Codec::H265, 49));
+	let (vp8, av1, opus) = (format(Codec::Vp8, 96), format(Codec::Av1, 45), format(Codec::Opus, 111));
+	let cases = [
+		(&ladder, "", &[h264][..], Some(("b", 102))),
+		(&ladder, "", &[vp8], Some(("d", 96))),
+		(&ladder, "", &[av1], None),
+		(&ladder, "b", &[h264], Some(("c", 102))),
+		(&ladder, "d", &[vp8], None),
+		(&transcode, "", &[h264, h265], Some(("source", 49))),
+		(&transcode, "", &[h264], Some(("fallback", 102))),
+		(&audio, "", &[opus], Some(("c", 111))),
+		(&audio, "c", &[opus], Some(("a", 111))),
+	];
+	for (n, (catalog, disabled, formats, expected)) in cases.into_iter().enumerate() {
+		let mut catalog = catalog.clone();
+		if let Some(config) = catalog.video.renditions.get_mut(disabled) {
+			config.enabled = false;
+		}
+		if let Some(config) = catalog.audio.renditions.get_mut(disabled) {
+			config.enabled = false;
+		}
+		let candidates = candidates(&source, &catalog, formats);
+		let picked = candidates.first().map(|best| (best.rendition.name(), *best.format.pt));
+		assert_eq!(picked, expected, "case {n}");
 	}
 }
 
-/// The video rendition and payload type a line negotiating `formats` serves.
-fn picked<'a>(source: &moq_mux::Source, catalog: &'a Catalog, formats: &[Format]) -> Option<(&'a str, u8)> {
-	let best = candidates(source, catalog, formats).into_iter().next()?;
-	let (name, _) = catalog.video.renditions.get_key_value(best.rendition.name())?;
-	Some((name.as_str(), *best.format.pt))
+type Media = moq_mux::container::Producer<moq_mux::catalog::hang::Wire>;
+
+/// A video line for the broadcast `live`.
+struct Line {
+	origin: moq_net::origin::Producer,
+	live: moq_net::origin::Route,
+	catalog: moq_mux::catalog::Producer,
+	registry: moq_net::stats::Registry,
+	egress: EgressSource,
+	writes: Writes,
 }
 
-#[test]
-fn picks_the_best_opus_rendition_whatever_its_name() {
-	let origin = produce_origin();
-	let source = moq_mux::Source::new(
-		origin.consume(),
-		origin
-			.route("a/pub", moq_net::origin::RouteOptions::hidden())
-			.unwrap()
-			.broadcast()
-			.consume(),
-	);
-	let mut catalog = Catalog::default();
-	let best = |catalog: &Catalog| {
-		candidates(&source, catalog, &[format(Codec::Opus, 111)])[0]
-			.rendition
-			.name()
-			.to_owned()
-	};
+impl Line {
+	/// A line negotiating `formats` for `renditions`, and the track of each.
+	async fn new<const N: usize>(
+		renditions: [(&'static str, VideoConfig); N],
+		formats: Vec<Format>,
+	) -> (Self, [Media; N]) {
+		let origin = produce_origin();
+		let live = origin.route("live", Default::default()).unwrap();
+		let mut catalog = moq_mux::catalog::Producer::new(&mut live.broadcast().clone(), Default::default()).unwrap();
+		let tracks = renditions.map(|(name, mut config)| {
+			let media = media(&live, true, config.track.as_deref().unwrap_or(name));
+			config.container = hang::catalog::Container::Legacy;
+			let mut catalog = catalog.modify(None).unwrap();
+			catalog.video.renditions.insert(name.to_string(), config);
+			media
+		});
 
-	let opus = |bitrate: Option<u64>| {
-		let mut config = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
-		config.bitrate = bitrate;
-		config
-	};
-	// Name order would pick the weakest Opus. The louder AAC is not Opus.
-	catalog.audio.renditions.insert("a".to_string(), opus(Some(32_000)));
-	let mut louder = AudioConfig::new(hang::catalog::AAC { profile: 2 }, 48_000, 2);
-	louder.bitrate = Some(256_000);
-	catalog.audio.renditions.insert("b".to_string(), louder);
-	catalog.audio.renditions.insert("c".to_string(), opus(Some(128_000)));
+		let registry = moq_net::stats::Registry::new(moq_net::stats::Config::new());
+		let session = (registry.tier(moq_net::stats::Tier::default()))
+			.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("viewer")));
+		let consumer = origin.consume().with_stats(session);
+		let resolved = consumer.request("live", None).await.unwrap();
+		let mut egress = (EgressSource::new(moq_mux::Source::new(consumer, resolved)).await).unwrap();
+		let writes = egress.take_writes();
+		egress.on_track(Mid::from("0"), formats).unwrap();
+		let line = Self {
+			origin,
+			live,
+			catalog,
+			registry,
+			egress,
+			writes,
+		};
+		(line, tracks)
+	}
 
-	assert_eq!(best(&catalog), "c");
+	/// A line that played the first frame of a `high` VP8 rendition, or of a `low` one while
+	/// `high` is disabled.
+	async fn pair(enabled: bool) -> (Self, Media, Media) {
+		let mut top = vp8(1080);
+		top.enabled = enabled;
+		let renditions = [("high", top), ("low", vp8(360))];
+		let (mut line, [mut high, mut low]) = Self::new(renditions, vec![format(Codec::Vp8, 96)]).await;
+		high.write(frame(0, b"high-0", true)).unwrap();
+		low.write(frame(0, b"low-0", true)).unwrap();
+		line.plays(if enabled { b"high-0" } else { b"low-0" }).await;
+		(line, high, low)
+	}
 
-	// A higher-bitrate Opus this source cannot reach loses to the best one it can.
-	let mut escaped = opus(Some(512_000));
-	escaped.broadcast = Some(Relative::new("../../source").unwrap());
-	catalog.audio.renditions.insert("d".to_string(), escaped);
-	assert_eq!(best(&catalog), "c");
+	/// Enable or disable `name`, which writes nothing by itself.
+	async fn enable(&mut self, name: &str, enabled: bool) {
+		self.set_enabled(name, enabled);
+		self.idle().await;
+	}
 
-	// A disabled Opus rendition is never picked.
-	catalog.audio.renditions.get_mut("c").unwrap().enabled = false;
-	assert_eq!(best(&catalog), "a");
+	fn set_enabled(&mut self, name: &str, enabled: bool) {
+		let mut catalog = self.catalog.modify(None).unwrap();
+		catalog.video.renditions.get_mut(name).unwrap().enabled = enabled;
+	}
+
+	/// Require `payload` next.
+	async fn plays(&mut self, payload: &'static [u8]) {
+		assert_eq!(written(&mut self.writes).await, payload);
+	}
+
+	async fn idle(&mut self) {
+		idle(&mut self.writes).await;
+	}
+
+	/// The payload bytes counted so far.
+	fn billed(&self) -> u64 {
+		(self.registry.snapshot().traffic().into_iter())
+			.map(|(_, _, traffic)| traffic.bytes)
+			.sum()
+	}
 }
 
-/// A live VP8 rendition `name` of `height` lines, registered in `catalog`.
-fn vp8(
-	broadcast: &mut moq_net::broadcast::Producer,
-	catalog: &mut moq_mux::catalog::Producer,
-	name: &str,
-	height: u32,
-) -> moq_mux::container::Producer<moq_mux::catalog::hang::Wire> {
+/// A VP8 rendition of `height` lines.
+fn vp8(height: u32) -> VideoConfig {
 	let mut config = VideoConfig::new(VideoCodec::VP8);
 	config.coded_width = Some(height * 16 / 9);
 	config.coded_height = Some(height);
-	video(broadcast, catalog, name, config)
-}
-
-/// A live video rendition `name` with `config`, registered in `catalog`.
-fn video(
-	broadcast: &mut moq_net::broadcast::Producer,
-	catalog: &mut moq_mux::catalog::Producer,
-	name: &str,
-	mut config: VideoConfig,
-) -> moq_mux::container::Producer<moq_mux::catalog::hang::Wire> {
-	config.container = hang::catalog::Container::Legacy;
-	catalog
-		.modify(None)
-		.unwrap()
-		.video
-		.renditions
-		.insert(name.to_string(), config);
-	let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
-	moq_mux::container::Producer::new(
-		broadcast.create_track(name, info).unwrap(),
-		moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
-	)
+	config
 }
 
 fn frame(millis: u64, payload: &'static [u8], keyframe: bool) -> moq_mux::container::Frame {
@@ -249,16 +246,20 @@ fn frame(millis: u64, payload: &'static [u8], keyframe: bool) -> moq_mux::contai
 	.with_keyframe(keyframe)
 }
 
-/// The payload of the next write, required without another frame arriving, counted as
-/// an uncapped session counts what str0m takes.
-async fn written(writes: &mut Writes) -> Bytes {
+/// The next write, required without another frame arriving, counted as an uncapped session
+/// counts what str0m takes.
+async fn next_write(writes: &mut Writes) -> WriteRequest {
 	let request = kio::clock::timeout(Duration::from_millis(10), writes.recv(true))
 		.await
 		.expect("a frame is written")
 		.expect("the pump is alive");
 	let (bill, bytes) = &request.charge;
 	bill.deliver(*bytes);
-	request.payload
+	request
+}
+
+async fn written(writes: &mut Writes) -> Bytes {
+	next_write(writes).await.payload
 }
 
 /// Nothing is written without another frame arriving.
@@ -277,52 +278,25 @@ async fn idle(writes: &mut Writes) {
 /// the stale group a new subscription starts on.
 #[tokio::test(start_paused = true)]
 async fn a_media_line_follows_the_catalog() {
-	let origin = produce_origin();
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-	let mut high = vp8(&mut broadcast, &mut catalog, "high", 1080);
-	let mut low = vp8(&mut broadcast, &mut catalog, "low", 360);
-	let set_enabled = |catalog: &mut moq_mux::catalog::Producer, name: &str, enabled: bool| {
-		catalog
-			.modify(None)
-			.unwrap()
-			.video
-			.renditions
-			.get_mut(name)
-			.unwrap()
-			.enabled = enabled;
-	};
-
-	let mut egress = EgressSource::new(moq_mux::Source::new(origin.consume(), broadcast.consume()))
-		.await
-		.unwrap();
-	let mut writes = egress.take_writes();
-	egress.on_track(Mid::from("0"), vec![format(Codec::Vp8, 96)]).unwrap();
-
-	high.write(frame(0, b"high-0", true)).unwrap();
-	low.write(frame(0, b"low-0", true)).unwrap();
-	assert_eq!(written(&mut writes).await.as_ref(), b"high-0");
+	let (mut line, mut high, mut low) = Line::pair(true).await;
 
 	// The top rendition is disabled: the line moves to the low one at its next keyframe.
-	set_enabled(&mut catalog, "high", false);
-	idle(&mut writes).await;
+	line.enable("high", false).await;
 	low.write(frame(100, b"low-1", true)).unwrap();
-	assert_eq!(written(&mut writes).await.as_ref(), b"low-1");
+	line.plays(b"low-1").await;
 	low.write(frame(133, b"low-2", false)).unwrap();
-	assert_eq!(written(&mut writes).await.as_ref(), b"low-2");
+	line.plays(b"low-2").await;
 
 	// Nothing enabled serves nothing, even when a disabled rendition still sends.
-	set_enabled(&mut catalog, "low", false);
-	idle(&mut writes).await;
+	line.enable("low", false).await;
 	low.write(frame(166, b"low-3", false)).unwrap();
-	idle(&mut writes).await;
+	line.idle().await;
 
 	// The top rendition re-enables. Its stale group is skipped, and the line takes it
 	// back at its first fresh keyframe.
-	set_enabled(&mut catalog, "high", true);
-	idle(&mut writes).await;
+	line.enable("high", true).await;
 	high.write(frame(200, b"high-1", true)).unwrap();
-	assert_eq!(written(&mut writes).await.as_ref(), b"high-1");
+	line.plays(b"high-1").await;
 }
 
 /// A rendition the catalog moves to another track, in its broadcast or a sibling one, keeps
@@ -330,416 +304,212 @@ async fn a_media_line_follows_the_catalog() {
 /// playhead and serves nothing more of the track it left, even while that one still sends.
 #[tokio::test(start_paused = true)]
 async fn a_moved_rendition_follows_its_new_track() {
-	let origin = produce_origin();
-	let live = origin.route("live", moq_net::origin::RouteOptions::default()).unwrap();
-	let other = origin.route("other", moq_net::origin::RouteOptions::default()).unwrap();
-	let mut catalog =
-		moq_mux::catalog::Producer::new(&mut live.broadcast().clone(), moq_mux::catalog::Config::default()).unwrap();
-	let track = |broadcast: &mut moq_net::broadcast::Producer, name: &str| {
-		let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
-		moq_mux::container::Producer::new(
-			broadcast.create_track(name, info).unwrap(),
-			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
-		)
-	};
-	let mut a = track(&mut live.broadcast().clone(), "a");
-	let mut b = track(&mut live.broadcast().clone(), "b");
-	let mut sibling = track(&mut other.broadcast().clone(), "a");
-	let point = |catalog: &mut moq_mux::catalog::Producer, track: &str, broadcast: Option<&str>| {
+	let at = |track: &str, broadcast: Option<&str>| {
 		let mut config = VideoConfig::new(VideoCodec::VP8);
 		config.container = hang::catalog::Container::Legacy;
 		config.track = Some(track.to_string());
 		config.broadcast = broadcast.map(|rel| Relative::new(rel).unwrap());
-		catalog
-			.modify(None)
-			.unwrap()
-			.video
-			.renditions
-			.insert("main".to_string(), config);
+		config
 	};
-	point(&mut catalog, "a", None);
-
-	let broadcast = origin.consume().request("live", None).await.unwrap();
-	let mut egress = EgressSource::new(moq_mux::Source::new(origin.consume(), broadcast))
-		.await
-		.unwrap();
-	let mut writes = egress.take_writes();
-	egress.on_track(Mid::from("0"), vec![format(Codec::Vp8, 96)]).unwrap();
+	let (mut line, [mut a]) = Line::new([("main", at("a", None))], vec![format(Codec::Vp8, 96)]).await;
+	let mut b = media(&line.live, true, "b");
+	let other = line.origin.route("other", Default::default()).unwrap();
+	let mut sibling = media(&other, true, "a");
+	let point = |line: &mut Line, config| {
+		let mut catalog = line.catalog.modify(None).unwrap();
+		catalog.video.renditions.insert("main".to_string(), config);
+	};
 
 	a.write(frame(0, b"a-0", true)).unwrap();
-	assert_eq!(written(&mut writes).await.as_ref(), b"a-0");
+	line.plays(b"a-0").await;
 
 	// Moved within the broadcast: the old track is paced to the new one until its keyframe.
-	point(&mut catalog, "b", None);
-	idle(&mut writes).await;
+	point(&mut line, at("b", None));
+	line.idle().await;
 	a.write(frame(33, b"a-1", false)).unwrap();
-	idle(&mut writes).await;
+	line.idle().await;
 	b.write(frame(66, b"b-2", true)).unwrap();
-	assert_eq!(written(&mut writes).await.as_ref(), b"a-1");
-	assert_eq!(written(&mut writes).await.as_ref(), b"b-2");
+	line.plays(b"a-1").await;
+	line.plays(b"b-2").await;
 	a.write(frame(100, b"a-3", false)).unwrap();
-	idle(&mut writes).await;
+	line.idle().await;
 
 	// Moved to a sibling broadcast.
-	point(&mut catalog, "a", Some("other"));
-	idle(&mut writes).await;
+	point(&mut line, at("a", Some("other")));
+	line.idle().await;
 	sibling.write(frame(100, b"sibling-3", true)).unwrap();
-	assert_eq!(written(&mut writes).await.as_ref(), b"sibling-3");
+	line.plays(b"sibling-3").await;
 	a.write(frame(133, b"a-4", false)).unwrap();
 	b.write(frame(133, b"b-4", false)).unwrap();
-	idle(&mut writes).await;
+	line.idle().await;
 	sibling.write(frame(133, b"sibling-4", false)).unwrap();
-	assert_eq!(written(&mut writes).await.as_ref(), b"sibling-4");
+	line.plays(b"sibling-4").await;
 }
 
 /// A line that negotiated both codecs serves the preferred rendition in its payload type,
 /// and switches payload type when it falls back.
 #[tokio::test(start_paused = true)]
 async fn a_fallback_switches_the_payload_type() {
-	let origin = produce_origin();
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-	let mut preferred = video(
-		&mut broadcast,
-		&mut catalog,
-		"source",
-		VideoConfig::new("vp09.00.10.08".parse::<VideoCodec>().unwrap()),
-	);
-	let mut config = VideoConfig::new(VideoCodec::VP8);
-	config.preference = -1;
-	let mut fallback = video(&mut broadcast, &mut catalog, "fallback", config);
-
-	let mut egress = EgressSource::new(moq_mux::Source::new(origin.consume(), broadcast.consume()))
-		.await
-		.unwrap();
-	let mut writes = egress.take_writes();
-	egress
-		.on_track(Mid::from("0"), vec![format(Codec::Vp8, 96), format(Codec::Vp9, 98)])
-		.unwrap();
-
-	let next = async |writes: &mut Writes| {
-		let write = kio::clock::timeout(Duration::from_millis(10), writes.recv(true))
-			.await
-			.expect("a frame is written")
-			.expect("the pump is alive");
-		(write.payload, *write.pt)
-	};
+	let preferred = VideoConfig::new("vp09.00.10.08".parse::<VideoCodec>().unwrap());
+	let mut fallback = VideoConfig::new(VideoCodec::VP8);
+	fallback.preference = -1;
+	let renditions = [("source", preferred), ("fallback", fallback)];
+	let formats = vec![format(Codec::Vp8, 96), format(Codec::Vp9, 98)];
+	let (mut line, [mut preferred, mut fallback]) = Line::new(renditions, formats).await;
 
 	preferred.write(frame(0, b"vp9-0", true)).unwrap();
 	fallback.write(frame(0, b"vp8-0", true)).unwrap();
-	assert_eq!(next(&mut writes).await, (Bytes::from_static(b"vp9-0"), 98));
+	let write = next_write(&mut line.writes).await;
+	assert_eq!((write.payload.as_ref(), *write.pt), (&b"vp9-0"[..], 98));
 
-	catalog
-		.modify(None)
-		.unwrap()
-		.video
-		.renditions
-		.get_mut("source")
-		.unwrap()
-		.enabled = false;
-	idle(&mut writes).await;
+	line.enable("source", false).await;
 	fallback.write(frame(100, b"vp8-1", true)).unwrap();
-	assert_eq!(next(&mut writes).await, (Bytes::from_static(b"vp8-1"), 96));
+	let write = next_write(&mut line.writes).await;
+	assert_eq!((write.payload.as_ref(), *write.pt), (&b"vp8-1"[..], 96));
 }
 
 /// A switch wins a keyframe time it shares with the current rendition, even when the
 /// current one keeps sending and delivers that time first. What it drops counts nothing.
 #[tokio::test(start_paused = true)]
 async fn a_switch_takes_a_shared_keyframe() {
-	let origin = produce_origin();
-	let route = origin.route("live", Default::default()).unwrap();
-	let mut broadcast = route.broadcast().clone();
-	let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-	let mut high = vp8(&mut broadcast, &mut catalog, "high", 1080);
-	let mut low = vp8(&mut broadcast, &mut catalog, "low", 360);
-	let set_enabled = |catalog: &mut moq_mux::catalog::Producer, enabled: bool| {
-		catalog
-			.modify(None)
-			.unwrap()
-			.video
-			.renditions
-			.get_mut("high")
-			.unwrap()
-			.enabled = enabled;
-	};
-	set_enabled(&mut catalog, false);
-
-	let registry = moq_net::stats::Registry::new(moq_net::stats::Config::new());
-	let session = (registry.tier(moq_net::stats::Tier::default()))
-		.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("viewer")));
-	let consumer = origin.consume().with_stats(session);
-	let resolved = consumer.request("live", None).await.unwrap();
-	let billed = || -> u64 {
-		(registry.snapshot().traffic().into_iter())
-			.map(|(_, _, traffic)| traffic.bytes)
-			.sum()
-	};
-	let mut egress = EgressSource::new(moq_mux::Source::new(consumer, resolved))
-		.await
-		.unwrap();
-	let mut writes = egress.take_writes();
-	egress.on_track(Mid::from("0"), vec![format(Codec::Vp8, 96)]).unwrap();
-
-	high.write(frame(0, b"high-0", true)).unwrap();
-	low.write(frame(0, b"low-0", true)).unwrap();
-	assert_eq!(written(&mut writes).await.as_ref(), b"low-0");
-
-	set_enabled(&mut catalog, true);
-	idle(&mut writes).await;
+	let (mut line, mut high, mut low) = Line::pair(false).await;
+	line.enable("high", true).await;
 
 	// The current rendition is paced to the new one while the switch is pending.
 	low.write(frame(33, b"low-1", false)).unwrap();
-	idle(&mut writes).await;
+	line.idle().await;
 	high.write(frame(33, b"high-1", false)).unwrap();
-	assert_eq!(written(&mut writes).await.as_ref(), b"low-1");
+	line.plays(b"low-1").await;
 
 	// Both rungs open a group at 66 and the low one arrives first: the high one still wins,
 	// and the low one's frame, read and dropped, counts nothing.
-	let before = billed();
+	let before = line.billed();
 	low.write(frame(66, b"low-2", true)).unwrap();
-	idle(&mut writes).await;
+	line.idle().await;
 	high.write(frame(66, b"high-2", true)).unwrap();
-	assert_eq!(written(&mut writes).await.as_ref(), b"high-2");
-	assert_eq!(billed() - before, b"high-2".len() as u64);
+	line.plays(b"high-2").await;
+	assert_eq!(line.billed() - before, b"high-2".len() as u64);
 	low.write(frame(100, b"low-3", false)).unwrap();
 	high.write(frame(100, b"high-3", false)).unwrap();
-	assert_eq!(written(&mut writes).await.as_ref(), b"high-3");
-	idle(&mut writes).await;
+	line.plays(b"high-3").await;
+	line.idle().await;
 }
 
 /// A switch to a rendition whose frames arrive several frames behind the current one's
 /// still takes over at its first keyframe.
 #[tokio::test(start_paused = true)]
 async fn a_switch_waits_for_a_lagging_rendition() {
-	let origin = produce_origin();
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-	let mut high = vp8(&mut broadcast, &mut catalog, "high", 1080);
-	let mut low = vp8(&mut broadcast, &mut catalog, "low", 360);
-	let set_enabled = |catalog: &mut moq_mux::catalog::Producer, enabled: bool| {
-		catalog
-			.modify(None)
-			.unwrap()
-			.video
-			.renditions
-			.get_mut("high")
-			.unwrap()
-			.enabled = enabled;
-	};
-	set_enabled(&mut catalog, false);
-
-	let mut egress = EgressSource::new(moq_mux::Source::new(origin.consume(), broadcast.consume()))
-		.await
-		.unwrap();
-	let mut writes = egress.take_writes();
-	egress.on_track(Mid::from("0"), vec![format(Codec::Vp8, 96)]).unwrap();
-
-	high.write(frame(0, b"high-0", true)).unwrap();
-	low.write(frame(0, b"low-0", true)).unwrap();
-	assert_eq!(written(&mut writes).await.as_ref(), b"low-0");
-
-	set_enabled(&mut catalog, true);
-	idle(&mut writes).await;
+	let (mut line, mut high, mut low) = Line::pair(false).await;
+	line.enable("high", true).await;
 
 	// The low rendition runs three frames ahead, through the next keyframe.
 	low.write(frame(33, b"low-1", false)).unwrap();
 	low.write(frame(66, b"low-2", false)).unwrap();
 	low.write(frame(100, b"low-3", true)).unwrap();
 	low.write(frame(133, b"low-4", false)).unwrap();
-	idle(&mut writes).await;
+	line.idle().await;
 
 	// Each low frame plays once the high rendition reaches its time.
 	high.write(frame(33, b"high-1", false)).unwrap();
-	assert_eq!(written(&mut writes).await.as_ref(), b"low-1");
-	idle(&mut writes).await;
+	line.plays(b"low-1").await;
+	line.idle().await;
 	high.write(frame(66, b"high-2", false)).unwrap();
-	assert_eq!(written(&mut writes).await.as_ref(), b"low-2");
-	idle(&mut writes).await;
+	line.plays(b"low-2").await;
+	line.idle().await;
 
 	// The high rendition's keyframe is still past the playhead, so it takes over.
 	high.write(frame(100, b"high-3", true)).unwrap();
-	assert_eq!(written(&mut writes).await.as_ref(), b"high-3");
+	line.plays(b"high-3").await;
 	high.write(frame(133, b"high-4", false)).unwrap();
-	assert_eq!(written(&mut writes).await.as_ref(), b"high-4");
+	line.plays(b"high-4").await;
 	low.write(frame(166, b"low-5", false)).unwrap();
-	idle(&mut writes).await;
+	line.idle().await;
 }
 
 /// A switch to a rendition that stalls holds the line back by at most
 /// [`MAX_SWITCH_LAG_US`] rather than freezing it.
 #[tokio::test(start_paused = true)]
 async fn a_stalled_switch_bounds_the_lag() {
-	let origin = produce_origin();
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-	let mut high = vp8(&mut broadcast, &mut catalog, "high", 1080);
-	let mut low = vp8(&mut broadcast, &mut catalog, "low", 360);
-	let set_enabled = |catalog: &mut moq_mux::catalog::Producer, enabled: bool| {
-		catalog
-			.modify(None)
-			.unwrap()
-			.video
-			.renditions
-			.get_mut("high")
-			.unwrap()
-			.enabled = enabled;
-	};
-	set_enabled(&mut catalog, false);
-
-	let mut egress = EgressSource::new(moq_mux::Source::new(origin.consume(), broadcast.consume()))
-		.await
-		.unwrap();
-	let mut writes = egress.take_writes();
-	egress.on_track(Mid::from("0"), vec![format(Codec::Vp8, 96)]).unwrap();
-
-	high.write(frame(0, b"high-0", true)).unwrap();
-	low.write(frame(0, b"low-0", true)).unwrap();
-	assert_eq!(written(&mut writes).await.as_ref(), b"low-0");
+	let (mut line, _high, mut low) = Line::pair(false).await;
 
 	// The high rendition never sends again.
-	set_enabled(&mut catalog, true);
-	idle(&mut writes).await;
+	line.enable("high", true).await;
 	low.write(frame(100, b"low-1", false)).unwrap();
 	low.write(frame(600, b"low-2", false)).unwrap();
-	idle(&mut writes).await;
+	line.idle().await;
 
 	// Past the bound, the oldest held frame plays, one per frame the low rendition sends.
 	low.write(frame(700, b"low-3", false)).unwrap();
-	assert_eq!(written(&mut writes).await.as_ref(), b"low-1");
-	idle(&mut writes).await;
+	line.plays(b"low-1").await;
+	line.idle().await;
 	low.write(frame(1200, b"low-4", false)).unwrap();
-	assert_eq!(written(&mut writes).await.as_ref(), b"low-2");
-	idle(&mut writes).await;
+	line.plays(b"low-2").await;
+	line.idle().await;
 
 	// Abandoning the switch plays everything held.
-	set_enabled(&mut catalog, false);
-	assert_eq!(written(&mut writes).await.as_ref(), b"low-3");
-	assert_eq!(written(&mut writes).await.as_ref(), b"low-4");
-	idle(&mut writes).await;
+	line.set_enabled("high", false);
+	line.plays(b"low-3").await;
+	line.plays(b"low-4").await;
+	line.idle().await;
 }
 
 /// A frame held for a pending switch is dropped once nothing is enabled, so it neither
 /// plays nor moves the playhead.
 #[tokio::test(start_paused = true)]
 async fn nothing_enabled_drops_a_held_frame() {
-	let origin = produce_origin();
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-	let mut high = vp8(&mut broadcast, &mut catalog, "high", 1080);
-	let mut low = vp8(&mut broadcast, &mut catalog, "low", 360);
-	let set_enabled = |catalog: &mut moq_mux::catalog::Producer, name: &str, enabled: bool| {
-		catalog
-			.modify(None)
-			.unwrap()
-			.video
-			.renditions
-			.get_mut(name)
-			.unwrap()
-			.enabled = enabled;
-	};
-	set_enabled(&mut catalog, "high", false);
-
-	let mut egress = EgressSource::new(moq_mux::Source::new(origin.consume(), broadcast.consume()))
-		.await
-		.unwrap();
-	let mut writes = egress.take_writes();
-	egress.on_track(Mid::from("0"), vec![format(Codec::Vp8, 96)]).unwrap();
-
-	high.write(frame(0, b"high-0", true)).unwrap();
-	low.write(frame(0, b"low-0", true)).unwrap();
-	assert_eq!(written(&mut writes).await.as_ref(), b"low-0");
+	let (mut line, mut high, mut low) = Line::pair(false).await;
 
 	// A switch is pending, so the low rendition's next frame is held.
-	set_enabled(&mut catalog, "high", true);
-	idle(&mut writes).await;
+	line.enable("high", true).await;
 	low.write(frame(33, b"low-1", true)).unwrap();
-	idle(&mut writes).await;
+	line.idle().await;
 
-	{
-		let mut modify = catalog.modify(None).unwrap();
-		for config in modify.video.renditions.values_mut() {
-			config.enabled = false;
-		}
+	for config in line.catalog.modify(None).unwrap().video.renditions.values_mut() {
+		config.enabled = false;
 	}
-	idle(&mut writes).await;
+	line.idle().await;
 
 	// The held time was never played, so a rendition re-enabling can open there.
-	set_enabled(&mut catalog, "high", true);
-	idle(&mut writes).await;
+	line.enable("high", true).await;
 	high.write(frame(33, b"high-1", true)).unwrap();
-	assert_eq!(written(&mut writes).await.as_ref(), b"high-1");
+	line.plays(b"high-1").await;
 }
 
 /// A better rendition whose subscription never resolves doesn't stall the line, nor
 /// stop it following the catalog.
 #[tokio::test(start_paused = true)]
 async fn a_pending_subscription_keeps_the_line_serving() {
-	let origin = produce_origin();
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-	let mut low = vp8(&mut broadcast, &mut catalog, "low", 360);
-
-	let mut egress = EgressSource::new(moq_mux::Source::new(origin.consume(), broadcast.consume()))
-		.await
-		.unwrap();
-	let mut writes = egress.take_writes();
-	egress.on_track(Mid::from("0"), vec![format(Codec::Vp8, 96)]).unwrap();
+	let (mut line, [mut low]) = Line::new([("low", vp8(360))], vec![format(Codec::Vp8, 96)]).await;
 	low.write(frame(0, b"low-0", true)).unwrap();
-	assert_eq!(written(&mut writes).await.as_ref(), b"low-0");
+	line.plays(b"low-0").await;
 
 	// The better rendition lives in a broadcast whose request is never answered.
-	let _handler = origin
-		.claim("missing", moq_net::origin::RouteOptions::default())
-		.unwrap();
-	let mut config = VideoConfig::new(VideoCodec::VP8);
+	let _handler = line.origin.claim("missing", Default::default()).unwrap();
+	let mut config = vp8(1080);
 	config.container = hang::catalog::Container::Legacy;
-	config.coded_width = Some(1920);
-	config.coded_height = Some(1080);
 	config.broadcast = Some(Relative::new("./missing").unwrap());
-	catalog
-		.modify(None)
-		.unwrap()
-		.video
-		.renditions
-		.insert("high".to_string(), config);
-	idle(&mut writes).await;
+	(line.catalog.modify(None).unwrap().video.renditions).insert("high".to_string(), config);
+	line.idle().await;
 	low.write(frame(33, b"low-1", false)).unwrap();
-	assert_eq!(written(&mut writes).await.as_ref(), b"low-1");
+	line.plays(b"low-1").await;
 
-	catalog
-		.modify(None)
-		.unwrap()
-		.video
-		.renditions
-		.get_mut("high")
-		.unwrap()
-		.enabled = false;
-	idle(&mut writes).await;
+	line.enable("high", false).await;
 	low.write(frame(66, b"low-2", false)).unwrap();
-	assert_eq!(written(&mut writes).await.as_ref(), b"low-2");
+	line.plays(b"low-2").await;
 }
 
 /// A line whose rendition references a broadcast nothing announces ends with the catalog, so it
 /// never holds the peer's session open, but waits for the broadcast until then.
 #[tokio::test(start_paused = true)]
 async fn an_unannounced_reference_ends_with_the_catalog() {
-	let origin = produce_origin();
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 	let mut config = VideoConfig::new(VideoCodec::VP8);
 	config.broadcast = Some(Relative::new("source").unwrap());
-	let _video = video(&mut broadcast, &mut catalog, "remote", config);
+	let (mut line, _tracks) = Line::new([("remote", config)], vec![format(Codec::Vp8, 96)]).await;
+	line.idle().await;
 
-	let mut egress = EgressSource::new(moq_mux::Source::new(origin.consume(), broadcast.consume()))
-		.await
-		.unwrap();
-	let mut writes = egress.take_writes();
-	egress.on_track(Mid::from("0"), vec![format(Codec::Vp8, 96)]).unwrap();
-	idle(&mut writes).await;
-
-	catalog.finish().unwrap();
-	egress.end();
-	let end = kio::clock::timeout(Duration::from_secs(1), writes.recv(true))
+	line.catalog.finish().unwrap();
+	line.egress.end();
+	let end = kio::clock::timeout(Duration::from_secs(1), line.writes.recv(true))
 		.await
 		.expect("the line outlived its catalog");
 	assert!(end.is_none());
@@ -748,20 +518,11 @@ async fn an_unannounced_reference_ends_with_the_catalog() {
 /// An idle line ends with its session rather than holding its subscription.
 #[tokio::test(start_paused = true)]
 async fn a_closed_session_ends_an_idle_line() {
-	let origin = produce_origin();
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-	let mut low = vp8(&mut broadcast, &mut catalog, "low", 360);
-
-	let mut egress = EgressSource::new(moq_mux::Source::new(origin.consume(), broadcast.consume()))
-		.await
-		.unwrap();
-	let mut writes = egress.take_writes();
-	egress.on_track(Mid::from("0"), vec![format(Codec::Vp8, 96)]).unwrap();
+	let (mut line, [mut low]) = Line::new([("low", vp8(360))], vec![format(Codec::Vp8, 96)]).await;
 	low.write(frame(0, b"low-0", true)).unwrap();
-	assert_eq!(written(&mut writes).await.as_ref(), b"low-0");
+	line.plays(b"low-0").await;
 
-	drop(writes);
+	drop(line.writes);
 	let mut demand = low.demand();
 	let unwanted = async {
 		while demand.wanted_changed().await? {}
@@ -773,53 +534,25 @@ async fn a_closed_session_ends_an_idle_line() {
 		.unwrap();
 }
 
+/// Each step maps a media time dequeued at a wallclock to the wallclock it was live, in ms.
 #[test]
-fn egress_clock_ignores_cross_track_dequeue_jitter() {
-	let mut clock = EgressClock::default();
+fn egress_clock_maps_media_time_whatever_the_dequeue_jitter() {
 	let t0 = Instant::now();
-
-	assert_eq!(clock.wallclock(MediaTime::from_millis(1_000), t0), t0);
-	assert_eq!(
-		clock.wallclock(
-			MediaTime::from_millis(1_100),
-			t0.saturating_add(Duration::from_millis(100))
-		),
-		t0.saturating_add(Duration::from_millis(100))
-	);
-
-	// Two tracks dequeue the same presentation time 50 ms apart. Their
-	// sender-report wallclocks must still agree.
-	let audio = clock.wallclock(
-		MediaTime::from_millis(1_200),
-		t0.saturating_add(Duration::from_millis(250)),
-	);
-	let video = clock.wallclock(
-		MediaTime::from_millis(1_200),
-		t0.saturating_add(Duration::from_millis(300)),
-	);
-	assert_eq!(audio, t0.saturating_add(Duration::from_millis(200)));
-	assert_eq!(video, audio);
-}
-
-#[test]
-fn egress_clock_moves_epoch_earlier_for_catch_up_bursts() {
-	let mut clock = EgressClock::default();
-	let t0 = Instant::now();
-
-	assert_eq!(clock.wallclock(MediaTime::from_millis(1_000), t0), t0);
-	// The next 100 ms of media was already buffered and arrives immediately.
-	// Re-anchor it at now instead of handing str0m a future wallclock.
-	assert_eq!(clock.wallclock(MediaTime::from_millis(1_100), t0), t0);
-
-	// Once the live edge is known, another track uses the same mapping even
-	// when its frames dequeue later.
-	assert_eq!(
-		clock.wallclock(
-			MediaTime::from_millis(1_100),
-			t0.saturating_add(Duration::from_millis(50))
-		),
-		t0
-	);
+	for steps in [
+		// Two tracks dequeue the same presentation time 50 ms apart. Their sender-report
+		// wallclocks must still agree.
+		[(1_000, 0, 0), (1_100, 100, 100), (1_200, 250, 200), (1_200, 300, 200)].as_slice(),
+		// 100 ms of buffered media arrives at once. It re-anchors at now instead of handing str0m
+		// a future wallclock, and another track uses the same mapping even when it dequeues later.
+		&[(1_000, 0, 0), (1_100, 0, 0), (1_100, 50, 0)],
+	] {
+		let mut clock = EgressClock::default();
+		for &(media, now, live) in steps {
+			let at = |ms| t0.saturating_add(Duration::from_millis(ms));
+			let mapped = clock.wallclock(MediaTime::from_millis(media), at(now));
+			assert_eq!(mapped, at(live), "media {media} at {now} of {steps:?}");
+		}
+	}
 }
 
 /// What str0m takes before the peer connects waits there, and goes nowhere if the peer
@@ -870,62 +603,36 @@ async fn a_write_before_the_peer_connects_counts_nothing() {
 	assert_eq!(billed, 0);
 }
 
+/// A sibling broadcast that restarts on another clock, while its catalog's broadcast stays, plays
+/// on right after what already played, whether it went offline first or not.
 #[tokio::test(start_paused = true)]
-async fn sibling_takeover() {
-	replace_sibling(false, false, 11000).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn sibling_returns_after_going_offline() {
-	replace_sibling(true, false, 11000).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn sibling_restarts_below_the_playhead() {
-	replace_sibling(false, false, 0).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn sibling_audio_arrives_first_but_video_sets_the_offset() {
-	replace_sibling(false, true, 0).await;
+async fn a_restarted_sibling_plays_on() {
+	// The old publisher went offline first, the line plays audio too, which arrives first though
+	// video sets the offset, and where the new publisher's clock starts.
+	for (offline, audio, start) in [
+		(false, false, 11_000),
+		(true, false, 11_000),
+		(false, false, 0),
+		(false, true, 0),
+	] {
+		replace_sibling(offline, audio, start).await;
+	}
 }
 
 async fn replace_sibling(offline: bool, audio: bool, start: u64) {
-	use moq_mux::container::Kind;
 	let origin = produce_origin();
 	let live = origin.route("live", Default::default()).unwrap();
-	let publish = || {
-		origin
-			.route(
-				"other",
-				moq_net::origin::RouteOptions::default().with_identity(moq_net::Identity::random(), 0),
-			)
-			.unwrap()
-	};
-	let track = |broadcast: &moq_net::broadcast::Producer, name: &str, kind| {
-		let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
-		moq_mux::container::Producer::new(
-			broadcast.clone().create_track(name, info).unwrap(),
-			moq_mux::catalog::hang::Wire::legacy(kind),
-		)
-	};
 	let mut catalog = moq_mux::catalog::Producer::new(&mut live.broadcast().clone(), Default::default()).unwrap();
-	{
-		let mut snapshot = catalog.modify(None).unwrap();
-		let mut video = VideoConfig::new(VideoCodec::VP8);
-		video.container = hang::catalog::Container::Legacy;
-		video.broadcast = Some(Relative::new("other").unwrap());
-		snapshot.video.renditions.insert("v".into(), video);
-		if audio {
-			let mut opus = AudioConfig::new(AudioCodec::Opus, 48000, 2);
-			opus.container = hang::catalog::Container::Legacy;
-			opus.broadcast = Some(Relative::new("other").unwrap());
-			snapshot.audio.renditions.insert("a".into(), opus);
-		}
+	rank_rendition(&mut catalog, true, "other", 1);
+	if audio {
+		let mut config = opus(1);
+		config.container = hang::catalog::Container::Legacy;
+		config.broadcast = Some(Relative::new("other").unwrap());
+		(catalog.modify(None).unwrap().audio.renditions).insert("sound".into(), config);
 	}
-	let old = publish();
-	let mut video = track(old.broadcast(), "v", Kind::Video);
-	let mut sound = track(old.broadcast(), "a", Kind::Audio);
+	let old = announce(&origin, "other");
+	let mut video = media(&old, true, "media");
+	let mut sound = media(&old, false, "sound");
 	let broadcast = origin.consume().request("live", None).await.unwrap();
 	let mut egress = EgressSource::new(moq_mux::Source::new(origin.consume(), broadcast))
 		.await
@@ -933,15 +640,7 @@ async fn replace_sibling(offline: bool, audio: bool, start: u64) {
 	let mut writes = egress.take_writes();
 	egress.on_track(Mid::from("0"), vec![format(Codec::Vp8, 96)]).unwrap();
 	if audio {
-		egress
-			.on_track(
-				Mid::from("1"),
-				vec![Format {
-					clock_rate: Frequency::FORTY_EIGHT_KHZ,
-					..format(Codec::Opus, 111)
-				}],
-			)
-			.unwrap();
+		egress.on_track(Mid::from("1"), vec![format(Codec::Opus, 111)]).unwrap();
 		sound.write(frame(9000, b"old audio", true)).unwrap();
 		assert_eq!(written(&mut writes).await.as_ref(), b"old audio");
 	}
@@ -953,9 +652,9 @@ async fn replace_sibling(offline: bool, audio: bool, start: u64) {
 		drop((old, video, sound));
 		idle(&mut writes).await;
 	}
-	let new = publish();
-	let mut replacement = track(new.broadcast(), "v", Kind::Video);
-	let mut opus = track(new.broadcast(), "a", Kind::Audio);
+	let new = announce(&origin, "other");
+	let mut replacement = media(&new, true, "media");
+	let mut opus = media(&new, false, "sound");
 	if audio {
 		opus.write(frame(start, b"audio", true)).unwrap();
 		idle(&mut writes).await;
@@ -990,7 +689,7 @@ async fn replace_sibling(offline: bool, audio: bool, start: u64) {
 				.unwrap()
 				.video
 				.renditions
-				.get_mut("v")
+				.get_mut("other")
 				.unwrap()
 				.enabled = enabled;
 			idle(&mut writes).await;
@@ -1014,7 +713,7 @@ struct Ranked {
 /// A rendition's announced broadcast and its track.
 struct Rung {
 	route: moq_net::origin::Route,
-	media: moq_mux::container::Producer<moq_mux::catalog::hang::Wire>,
+	media: Media,
 }
 
 impl Rung {
@@ -1062,10 +761,7 @@ impl Ranked {
 	fn line(&mut self, mid: &str, video: bool) {
 		let format = match video {
 			true => format(Codec::Vp8, 96),
-			false => Format {
-				clock_rate: Frequency::FORTY_EIGHT_KHZ,
-				..format(Codec::Opus, 111)
-			},
+			false => format(Codec::Opus, 111),
 		};
 		self.egress.on_track(Mid::from(mid), vec![format]).unwrap();
 	}
@@ -1112,11 +808,7 @@ fn announce(origin: &moq_net::origin::Producer, name: &str) -> moq_net::origin::
 	origin.route(name, options).unwrap()
 }
 
-fn media(
-	route: &moq_net::origin::Route,
-	video: bool,
-	name: &str,
-) -> moq_mux::container::Producer<moq_mux::catalog::hang::Wire> {
+fn media(route: &moq_net::origin::Route, video: bool, name: &str) -> Media {
 	let kind = match video {
 		true => moq_mux::container::Kind::Video,
 		false => moq_mux::container::Kind::Audio,

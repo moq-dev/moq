@@ -84,3 +84,6 @@ mod tests;
 
 #[cfg(test)]
 mod pacing_test;
+
+#[cfg(test)]
+mod peer;

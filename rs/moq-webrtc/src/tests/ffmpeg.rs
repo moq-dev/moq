@@ -7,7 +7,8 @@ use super::*;
 #[tokio::test]
 async fn ffmpeg_publishes_over_whip() {
 	kio::clock::host_time(); // real sockets and a real process
-	let (address, http, _sessions, origin) = serve_whip(None).await;
+	let origin = moq_tokio::origin::spawn();
+	let gateway = Gateway::new(&origin).await;
 
 	let mut ffmpeg = tokio::process::Command::new("ffmpeg")
 		.args(["-hide_banner", "-loglevel", "error", "-nostdin"])
@@ -16,7 +17,7 @@ async fn ffmpeg_publishes_over_whip() {
 		.args(["-c:v", "libx264", "-profile:v", "baseline", "-pix_fmt", "yuv420p"])
 		.args(["-tune", "zerolatency", "-bf", "0", "-g", "15"])
 		.args(["-c:a", "libopus", "-ar", "48000", "-ac", "2", "-f", "whip"])
-		.arg(format!("http://{address}/whip/ingested"))
+		.arg(gateway.url("whip/ingested").as_str())
 		.kill_on_drop(true)
 		.spawn()
 		.expect("spawn ffmpeg");
@@ -55,5 +56,4 @@ async fn ffmpeg_publishes_over_whip() {
 	assert!(!audio.played().await.expect("the audio track ended").is_empty());
 
 	ffmpeg.start_kill().unwrap();
-	http.abort();
 }

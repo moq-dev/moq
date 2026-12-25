@@ -4,11 +4,8 @@ use super::*;
 /// port: ICE, DTLS, and RTP all cross the listener's socket.
 #[tokio::test]
 async fn a_whep_viewer_plays_through_a_shared_quic_port() {
-	kio::clock::host_time(); // real sockets
 	moq_crypto::provider::install_default();
-	let origin = moq_tokio::origin::spawn();
-	let (_route, mut bridge, _catalog) = publish_opus(&origin, moq_net::Identity::random());
-	let mut live = Live::new(&mut *bridge);
+	let (origin, mut source) = live();
 
 	let mut quic = moq_tokio::server::Config::default();
 	quic.listen.bind = Some("[::]:0".parse().unwrap());
@@ -23,18 +20,9 @@ async fn a_whep_viewer_plays_through_a_shared_quic_port() {
 	let server = Server::feed(demux.webrtc(), config).unwrap();
 	assert_eq!(server.local_addr().port(), port);
 
-	let (url, http, mut sessions) = serve_whep_on(server, &origin).await;
-	let (viewer, mut played) = raw_view(url).await;
-	let session = kio::clock::timeout(TIMEOUT, sessions.recv())
-		.await
-		.expect("WHEP negotiation timed out")
-		.unwrap();
-	assert_eq!(live.play(OPUS_PACKET, &mut played).await, OPUS_PACKET);
+	let mut gateway = Gateway::on(server, &origin, None).await;
+	let mut viewer = RawView::new(gateway.url("whep/source")).await;
+	let _session = gateway.session().await;
+	source.play(OPUS_PACKET, &mut viewer).await;
 	assert_eq!(demux.counters().get(moq_tokio::quic::demux::Discard::Unclaimed), 0);
-
-	session.abort();
-	let _ = session.await;
-	viewer.abort();
-	http.abort();
-	drop(listener);
 }

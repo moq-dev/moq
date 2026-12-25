@@ -15,6 +15,8 @@
 //! this module: inbound sources are unmapped by [`canonical`], since ICE pairs
 //! candidates by address family, and outbound destinations are mapped back.
 
+use std::sync::LazyLock;
+
 mod agent;
 mod answer;
 mod sources;
@@ -24,11 +26,18 @@ mod wire;
 #[cfg(feature = "test-support")]
 pub(crate) use wire::Receive;
 
+/// Keeps suppression from outliving its scope: tracing decides once whether anything wants a
+/// callsite, and asks only the current dispatcher while no second one is registered, so one first
+/// reached under suppression would never log for the sessions that want it.
+static SECOND: LazyLock<tracing::Dispatch> =
+	LazyLock::new(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+
 /// str0m 0.26 debug-logs raw events with their entire plaintext payload before
 /// returning them. Scope suppression to the synchronous poll, including the
 /// second poll used to pair an encrypted transmit with its raw event.
 pub(crate) fn poll_output(rtc: &mut str0m::Rtc, raw_packets: bool) -> Result<str0m::Output, str0m::RtcError> {
 	if raw_packets {
+		LazyLock::force(&SECOND);
 		tracing::dispatcher::with_default(&tracing::Dispatch::none(), || rtc.poll_output())
 	} else {
 		rtc.poll_output()
