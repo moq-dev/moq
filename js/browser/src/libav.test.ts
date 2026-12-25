@@ -35,6 +35,43 @@ function power(samples: Float32Array, frequency: number): number {
 	return prev * prev + prev2 * prev2 - coeff * prev * prev2;
 }
 
+// 20 ms.
+const TONE_FRAME = SAMPLE_RATE / 50;
+
+// Encode 200 ms of 440 Hz left and 880 Hz right with the installed AudioEncoder.
+async function encodeTones(config: AudioEncoderConfig): Promise<EncodedAudioChunk[]> {
+	const chunks: EncodedAudioChunk[] = [];
+	let failure: Error | undefined;
+	const encoder = new AudioEncoder({
+		output: (chunk) => chunks.push(chunk),
+		error: (error) => {
+			failure = error;
+		},
+	});
+	encoder.configure(config);
+	for (let start = 0; start < SAMPLE_RATE / 5; start += TONE_FRAME) {
+		const data = new Float32Array(TONE_FRAME * 2);
+		for (let i = 0; i < TONE_FRAME; i++) {
+			data[i] = 0.5 * Math.sin((2 * Math.PI * 440 * (start + i)) / SAMPLE_RATE);
+			data[TONE_FRAME + i] = 0.5 * Math.sin((2 * Math.PI * 880 * (start + i)) / SAMPLE_RATE);
+		}
+		const input = new AudioData({
+			format: "f32-planar",
+			sampleRate: SAMPLE_RATE,
+			numberOfChannels: 2,
+			numberOfFrames: TONE_FRAME,
+			timestamp: (start * 1_000_000) / SAMPLE_RATE,
+			data,
+		});
+		encoder.encode(input);
+		input.close();
+	}
+	await encoder.flush();
+	expect(failure).toBeUndefined();
+	encoder.close();
+	return chunks;
+}
+
 test("the fallback decodes AAC without a native AudioDecoder", async () => {
 	// The premise: Bun ships no WebCodecs, so this runs entirely on the libav fallback.
 	expect(globalThis.AudioDecoder).toBeUndefined();
@@ -174,35 +211,7 @@ test("the fallback decodes Opus with an OpusHead description", async () => {
 	expect(await polyfill()).toBe(true);
 
 	const config = { codec: "opus", sampleRate: SAMPLE_RATE, numberOfChannels: 2 };
-	const chunks: EncodedAudioChunk[] = [];
-	const encoder = new AudioEncoder({
-		output: (chunk) => chunks.push(chunk),
-		error: (error) => {
-			throw error;
-		},
-	});
-	encoder.configure(config);
-	// 200 ms of 440 Hz left and 880 Hz right, in 20 ms frames.
-	const frame = SAMPLE_RATE / 50;
-	for (let start = 0; start < SAMPLE_RATE / 5; start += frame) {
-		const data = new Float32Array(frame * 2);
-		for (let i = 0; i < frame; i++) {
-			data[i] = 0.5 * Math.sin((2 * Math.PI * 440 * (start + i)) / SAMPLE_RATE);
-			data[frame + i] = 0.5 * Math.sin((2 * Math.PI * 880 * (start + i)) / SAMPLE_RATE);
-		}
-		const input = new AudioData({
-			format: "f32-planar",
-			sampleRate: SAMPLE_RATE,
-			numberOfChannels: 2,
-			numberOfFrames: frame,
-			timestamp: (start * 1_000_000) / SAMPLE_RATE,
-			data,
-		});
-		encoder.encode(input);
-		input.close();
-	}
-	await encoder.flush();
-	encoder.close();
+	const chunks = await encodeTones(config);
 
 	// RFC 7845's OpusHead: version 1, two channels, no pre-skip (as a viewer configures it), 48 kHz,
 	// no gain, channel mapping family 0.
@@ -244,7 +253,46 @@ test("the fallback decodes Opus with an OpusHead description", async () => {
 		}
 		return out;
 	});
-	expect(left.length).toBe(chunks.length * frame);
+	expect(left.length).toBe(chunks.length * TONE_FRAME);
 	expect(power(left, 440)).toBeGreaterThan(100 * power(left, 880));
 	expect(power(right, 880)).toBeGreaterThan(100 * power(right, 440));
+});
+
+// `application` and `signal` are in the WebCodecs spec but missing from lib.dom.d.ts.
+interface OpusConfig extends OpusEncoderConfig {
+	application?: string;
+	signal?: string;
+}
+
+// After the AAC test, which needs Bun's globals free of any WebCodecs.
+test("the fallback encodes Opus for the requested application", async () => {
+	expect(await polyfill()).toBe(true);
+
+	const config = (opus: OpusConfig): AudioEncoderConfig => ({
+		codec: "opus",
+		sampleRate: SAMPLE_RATE,
+		numberOfChannels: 2,
+		// Where libopus picks speech modes for "voip" but not "audio"; far from here they agree.
+		bitrate: 40_000,
+		opus,
+	});
+	// The mode is in each packet's TOC byte (RFC 6716, section 3.1): 16 and up is CELT only, and
+	// below that is SILK or hybrid, libopus's speech modes.
+	const speech = async (opus: OpusConfig) => {
+		expect((await AudioEncoder.isConfigSupported(config(opus))).supported).toBe(true);
+		const modes = (await encodeTones(config(opus))).map((chunk) => {
+			const packet = new Uint8Array(chunk.byteLength);
+			chunk.copyTo(packet);
+			return packet[0] >> 3 < 16;
+		});
+		expect(modes.length).toBeGreaterThan(0);
+		return modes;
+	};
+
+	// @moq/publish's voice and music presets: the ignored `signal` must not refuse the config.
+	expect(await speech({ application: "voip", signal: "voice" })).not.toContain(false);
+	expect(await speech({ application: "audio", signal: "music" })).not.toContain(true);
+	expect(await speech({ application: "lowdelay" })).not.toContain(true);
+
+	expect((await AudioEncoder.isConfigSupported(config({ application: "bogus" }))).supported).toBe(false);
 });
