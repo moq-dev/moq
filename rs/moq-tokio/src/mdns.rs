@@ -56,6 +56,12 @@ const MAX_UNPROVEN: usize = 256;
 /// process that would have meshed fine.
 const ANNOUNCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How many equal windows [`ANNOUNCE_TIMEOUT`] is split into.
+///
+/// Each window starts when the previous one is seen to end, so a stopped or
+/// suspended process loses one window rather than the whole timeout.
+const ANNOUNCE_WINDOWS: u32 = 10;
+
 /// The TXT key carrying the listener certificate's hex SHA-256 fingerprint.
 const TXT_FINGERPRINT: &str = "fp";
 
@@ -718,44 +724,50 @@ fn addr_url(addr: SocketAddr) -> Option<Url> {
 /// mDNS (a down VPN adapter, a container bridge with multicast off), and
 /// refusing to start over one of those would be wrong; an error only decides the
 /// outcome if *nothing* announces.
+///
+/// The daemon's thread stops whenever this process does, so time spent paused is
+/// not evidence of silence: only [`ANNOUNCE_WINDOWS`] separate waits are.
 async fn announced(monitor: &mdns_sd::Receiver<mdns_sd::DaemonEvent>) -> Result<()> {
-	let deadline = kio::clock::now().saturating_add(ANNOUNCE_TIMEOUT);
 	// Kept so a total failure reports why rather than just "timed out".
 	let mut failure = None;
 
-	loop {
-		let event = match kio::clock::timeout_at(deadline, monitor.recv_async()).await {
-			Ok(Ok(event)) => event,
-			// The daemon died, or nothing announced in time. Either way the mesh is
-			// not live, which is exactly what the caller is gating on.
-			Ok(Err(_)) | Err(_) => {
-				return Err(Error(match failure {
-					Some(err) => ErrorKind::Interface(err),
-					None => ErrorKind::NoInterface(ANNOUNCE_TIMEOUT),
-				}));
-			}
-		};
+	'gate: for _ in 0..ANNOUNCE_WINDOWS {
+		let deadline = kio::clock::now().saturating_add(ANNOUNCE_TIMEOUT / ANNOUNCE_WINDOWS);
 
-		match event {
-			mdns_sd::DaemonEvent::Announce(service, intf) => {
-				tracing::debug!(%service, %intf, "announced on an interface");
-				return Ok(());
+		while let Ok(event) = kio::clock::timeout_at(deadline, monitor.recv_async()).await {
+			match event {
+				Ok(mdns_sd::DaemonEvent::Announce(service, intf)) => {
+					tracing::debug!(%service, %intf, "announced on an interface");
+					return Ok(());
+				}
+				// Not fatal on its own: another interface may still work. Keep the
+				// first one, since it's the likeliest explanation if none does.
+				Ok(mdns_sd::DaemonEvent::Error(err)) => {
+					tracing::warn!(%err, "an interface could not join the LAN mesh");
+					failure.get_or_insert(err);
+				}
+				Ok(_) => {}
+				// The daemon died, so no later window can hear from it.
+				Err(_) => break 'gate,
 			}
-			// Not fatal on its own: another interface may still work. Keep the
-			// first one, since it's the likeliest explanation if none does.
-			mdns_sd::DaemonEvent::Error(err) => {
-				tracing::warn!(%err, "an interface could not join the LAN mesh");
-				failure.get_or_insert(err);
-			}
-			_ => continue,
 		}
 	}
+
+	// The daemon died, or nothing announced in time. Either way the mesh is not
+	// live, which is exactly what the caller is gating on.
+	Err(Error(match failure {
+		Some(err) => ErrorKind::Interface(err),
+		None => ErrorKind::NoInterface(ANNOUNCE_TIMEOUT),
+	}))
 }
 
 /// The instance portion of a DNS-SD fullname like `<instance>._moq._udp.local.`.
 fn instance_id(fullname: &str) -> Option<&str> {
 	fullname.strip_suffix(SERVICE_TYPE)?.strip_suffix('.')
 }
+
+#[cfg(test)]
+mod gate_test;
 
 #[cfg(test)]
 mod tests {
@@ -1180,54 +1192,6 @@ mod tests {
 		kio::clock::timeout(std::time::Duration::from_secs(30), wait)
 			.await
 			.unwrap_or_else(|_| panic!("timed out discovering {fingerprint}"))
-	}
-
-	/// One working interface is enough, even when others failed first.
-	///
-	/// The daemon reports per-interface failures as it goes, and a host routinely
-	/// has interfaces that cannot carry mDNS (a down VPN adapter, a container
-	/// bridge with multicast off). Treating the first error as fatal would refuse
-	/// to start a process whose real NIC was fine.
-	#[tokio::test(start_paused = true)]
-	async fn announce_on_any_interface_is_enough() {
-		let (tx, rx) = flume::unbounded();
-		tx.send(mdns_sd::DaemonEvent::Error(mdns_sd::Error::Msg("eth1 is down".into())))
-			.expect("send");
-		tx.send(mdns_sd::DaemonEvent::Announce(
-			SERVICE_TYPE.to_string(),
-			"eth0".to_string(),
-		))
-		.expect("send");
-
-		announced(&rx).await.expect("one usable interface is enough");
-	}
-
-	/// The whole point of the gate: when nothing announces, advertising fails
-	/// rather than reporting a mesh that is permanently isolated.
-	///
-	/// `ServiceDaemon::new` cannot catch this. It returns before the daemon thread
-	/// opens any socket, so a blocked or unpermitted multicast surfaces only here.
-	#[tokio::test(start_paused = true)]
-	async fn no_usable_interface_fails_the_gate() {
-		// Every interface reported a failure, and none ever announced.
-		let (tx, rx) = flume::unbounded();
-		tx.send(mdns_sd::DaemonEvent::Error(mdns_sd::Error::Msg(
-			"multicast not permitted".into(),
-		)))
-		.expect("send");
-		let err = announced(&rx).await.expect_err("no interface announced");
-		// The per-interface cause, not just "timed out".
-		assert!(format!("{err:#}").contains("no network interface"), "{err}");
-		assert!(
-			std::error::Error::source(&err).is_some(),
-			"the interface failure must be kept as the cause"
-		);
-
-		// And silence is a failure too, not an indefinite wait.
-		let (tx, rx) = flume::unbounded::<mdns_sd::DaemonEvent>();
-		let err = announced(&rx).await.expect_err("silence must not hang");
-		assert!(format!("{err}").contains("within"), "{err}");
-		drop(tx);
 	}
 
 	async fn daemon_probe() -> (Daemon, mdns_sd::Receiver<mdns_sd::DaemonEvent>) {
