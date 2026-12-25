@@ -2,7 +2,7 @@
 
 use super::*;
 
-type Media = moq_mux::container::Producer<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>;
+type Media = moq_mux::container::Rendition<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>;
 
 /// A request for `uri`, with a `Range` header when given.
 async fn get(app: &axum::Router, uri: &str, range: Option<&str>) -> axum::http::Response<axum::body::Body> {

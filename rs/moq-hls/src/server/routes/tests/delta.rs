@@ -135,7 +135,7 @@ struct Live {
 	_origin: moq_net::origin::Producer,
 	_broadcast: moq_net::origin::Route,
 	catalog: moq_mux::catalog::Producer,
-	media: moq_mux::container::Producer<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>,
+	media: moq_mux::container::Rendition<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>,
 	app: axum::Router,
 	large: bool,
 }

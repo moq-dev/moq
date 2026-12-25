@@ -12,7 +12,7 @@ use super::FrameHeader;
 /// [`catalog::Reserved`](crate::catalog::Reserved) it reserves its rendition from.
 pub struct Import {
 	// The track being produced.
-	track: crate::container::Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig>,
+	track: crate::container::Rendition<crate::catalog::hang::Wire, hang::catalog::VideoConfig>,
 
 	catalog: crate::codec::video::Catalog,
 }
@@ -103,7 +103,7 @@ impl Import {
 	/// A finish that fails drops the track instead, so it can't be retried.
 	pub fn finish(
 		self,
-	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::VideoConfig>> {
+	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire>> {
 		self.track.finish()
 	}
 

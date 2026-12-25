@@ -131,9 +131,9 @@ pub struct Publisher {
 	/// The catalog.
 	pub catalog: moq_mux::catalog::Producer,
 	/// The media track, until [`Self::finish`].
-	pub media: Option<moq_mux::container::Producer<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>>,
+	pub media: Option<moq_mux::container::Rendition<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>>,
 	/// The media track once [`Self::finish`] ended it.
-	pub finished: Option<moq_mux::container::Finished<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>>,
+	pub finished: Option<moq_mux::container::Finished<moq_mux::catalog::hang::Wire>>,
 }
 
 impl Publisher {

@@ -16,7 +16,7 @@ use crate::import::track::Written;
 /// [`cut`](Self::cut)s. The [`import::Track`](crate::import::Track) facade
 /// cuts once a group holds 100 ms.
 pub struct Import {
-	track: crate::container::Producer<crate::catalog::hang::Wire, hang::catalog::AudioConfig>,
+	track: crate::container::Rendition<crate::catalog::hang::Wire, hang::catalog::AudioConfig>,
 	/// The STREAMINFO sample rate, which times each frame's block of samples.
 	sample_rate: u32,
 }
@@ -54,7 +54,7 @@ impl Import {
 	/// A finish that fails drops the track instead, so it can't be retried.
 	pub fn finish(
 		self,
-	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::AudioConfig>> {
+	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire>> {
 		self.track.finish()
 	}
 

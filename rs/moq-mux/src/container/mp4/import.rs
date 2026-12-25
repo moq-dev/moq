@@ -300,10 +300,10 @@ const AUDIO_GROUP_FRAMES: u32 = 8;
 
 enum Media {
 	Video(
-		crate::container::Producer<crate::catalog::hang::Wire, VideoConfig>,
+		crate::container::Rendition<crate::catalog::hang::Wire, VideoConfig>,
 		Option<Box<Captioned>>,
 	),
-	Audio(crate::container::Producer<crate::catalog::hang::Wire, AudioConfig>),
+	Audio(crate::container::Rendition<crate::catalog::hang::Wire, AudioConfig>),
 }
 
 impl Media {

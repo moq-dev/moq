@@ -27,7 +27,7 @@ use crate::container::Frame;
 /// frames a [`Split`](super::Split) produced via [`decode`](Self::decode). The
 /// catalog rendition fills in lazily once the config is known.
 pub struct Import {
-	track: crate::container::Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig>,
+	track: crate::container::Rendition<crate::catalog::hang::Wire, hang::catalog::VideoConfig>,
 	catalog: crate::codec::video::Catalog,
 	last_seq: Option<Bytes>,
 	/// A sequence header only a [`dropped`](Self::dropped) keyframe carried, which the next
@@ -173,7 +173,7 @@ impl Import {
 	/// A finish that fails drops the track instead, so it can't be retried.
 	pub fn finish(
 		self,
-	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::VideoConfig>> {
+	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire>> {
 		self.track.finish()
 	}
 

@@ -198,7 +198,7 @@ impl Recording {
 	}
 }
 
-type Mux = moq_mux::container::Producer<moq_mux::container::legacy::Wire, hang::catalog::AudioConfig>;
+type Mux = moq_mux::container::Rendition<moq_mux::container::legacy::Wire, hang::catalog::AudioConfig>;
 
 /// Where a producer publishes: its mux producer, until a publish fails after the codec advanced
 /// past its packet.
@@ -242,7 +242,7 @@ struct Terminal {
 /// A published track and its catalog rendition, waiting for [`encode`](Self::encode) to spend it
 /// on an encoder.
 struct Reserved {
-	track: moq_mux::container::Producer<moq_mux::container::legacy::Wire, hang::catalog::AudioConfig>,
+	track: moq_mux::container::Rendition<moq_mux::container::legacy::Wire, hang::catalog::AudioConfig>,
 }
 
 impl Reserved {
@@ -1065,7 +1065,7 @@ impl Producer {
 	/// where their group ends. They join the open group, since a subscriber with no delay budget
 	/// drops an unfinished group once a newer one arrives; with none open they start their own.
 	fn publish_terminal(
-		track: &mut moq_mux::container::Producer<moq_mux::container::legacy::Wire, hang::catalog::AudioConfig>,
+		track: &mut moq_mux::container::Rendition<moq_mux::container::legacy::Wire, hang::catalog::AudioConfig>,
 		recording: &Recording,
 		terminal: Terminal,
 	) -> Result<Timestamp, Error> {
@@ -1275,7 +1275,7 @@ impl Producer {
 /// ```
 #[must_use = "dropping it releases the track and its catalog rendition"]
 pub struct Finished {
-	track: moq_mux::container::Finished<moq_mux::container::legacy::Wire, hang::catalog::AudioConfig>,
+	track: moq_mux::container::Finished<moq_mux::container::legacy::Wire>,
 }
 
 impl Finished {

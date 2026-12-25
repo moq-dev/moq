@@ -396,7 +396,7 @@ impl PublishDecoder {
 /// A [`PublishDecoder`] whose tracks finished, holding them so they stay servable.
 #[expect(dead_code, reason = "some variants are only held so their tracks stay servable")]
 enum FinishedDecoder {
-	H264(Box<moq_mux::container::Finished<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>>),
+	H264(Box<moq_mux::container::Finished<moq_mux::catalog::hang::Wire>>),
 	Fmp4(Box<fmp4::Finished>),
 	Mp4(Box<mp4::Finished>),
 	Ts(Box<ts::republish::Finished>),

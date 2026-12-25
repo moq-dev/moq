@@ -200,8 +200,8 @@ struct Record {
 }
 
 enum Media {
-	Video(crate::container::Producer<crate::catalog::hang::Wire, VideoConfig>),
-	Audio(crate::container::Producer<crate::catalog::hang::Wire, AudioConfig>),
+	Video(crate::container::Rendition<crate::catalog::hang::Wire, VideoConfig>),
+	Audio(crate::container::Rendition<crate::catalog::hang::Wire, AudioConfig>),
 }
 
 impl Media {

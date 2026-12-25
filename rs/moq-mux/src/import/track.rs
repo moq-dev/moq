@@ -847,8 +847,8 @@ pub struct Finished {
 
 /// The finished track a [`Finished`] holds, by the catalog section its rendition is in.
 enum FinishedKind {
-	Video(crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::VideoConfig>),
-	Audio(crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::AudioConfig>),
+	Video(crate::container::Finished<crate::catalog::hang::Wire>),
+	Audio(crate::container::Finished<crate::catalog::hang::Wire>),
 }
 
 impl Finished {

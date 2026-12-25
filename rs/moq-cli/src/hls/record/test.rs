@@ -1,6 +1,6 @@
 use super::*;
 
-type Video = moq_mux::container::Producer<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>;
+type Video = moq_mux::container::Rendition<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>;
 
 /// A broadcast publishing VP8 renditions with aligned two-second GOPs.
 struct Publisher {
@@ -8,7 +8,7 @@ struct Publisher {
 	broadcast: moq_net::origin::Route,
 	catalog: moq_mux::catalog::Producer,
 	video: Vec<Video>,
-	finished: Vec<moq_mux::container::Finished<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>>,
+	finished: Vec<moq_mux::container::Finished<moq_mux::catalog::hang::Wire>>,
 }
 
 impl Publisher {

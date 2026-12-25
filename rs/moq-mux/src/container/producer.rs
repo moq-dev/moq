@@ -79,8 +79,26 @@ pub(super) fn finish_group(
 	Ok(end)
 }
 
+/// Where a [`Producer`] is in its track.
+#[expect(
+	clippy::large_enum_variant,
+	reason = "a track spends its life open; boxing the group would allocate for each, one per audio frame"
+)]
+enum Phase {
+	/// No group is open, so the next frame has to be a keyframe.
+	Idle,
+	/// A keyframe was dropped with no group open, or the open group was lost, so the frames decoding
+	/// from it are dropped too, until a keyframe opens a group.
+	Skipping,
+	/// A keyframe opened a group.
+	Open(Open),
+	/// [`Producer::fail`] gave the track up: it can no longer be finished, and stays open only until
+	/// this producer drops.
+	Failed,
+}
+
 /// A group a keyframe opened, which the track creates with the container's first frame.
-struct Open {
+pub(super) struct Open {
 	/// The group on the track, `None` until its first frame is written.
 	created: Option<moq_net::group::Producer>,
 	/// The group's key, which a later keyframe has to pass to open another, even while the group
@@ -89,6 +107,60 @@ struct Open {
 	/// The group the keyframe opening this one closed, while buffering keeps this one from the
 	/// track and so its start unknown.
 	previous: Option<Closing>,
+	/// Frames waiting for the next flush.
+	buffer: Vec<Frame>,
+	/// The latest keyframe written, whose leading pictures are the frames after it presenting
+	/// before it.
+	keyframe: moq_net::Timestamp,
+	/// A leading picture of [`keyframe`](Self::keyframe) was dropped, so its later leading pictures
+	/// are dropped too: they may reference it, and pictures presenting after the keyframe never
+	/// reference a leading picture.
+	tainted: bool,
+	/// The source and published timestamps of the keyframe that opened this group, when its start
+	/// moved it past a span. A frame at that source timestamp, such as the picture parameter sets
+	/// precede, is published with it.
+	moved: Option<(moq_net::Timestamp, moq_net::Timestamp)>,
+	/// The newest frame of every group before this one: every frame of this one presents after it.
+	ceiling: Option<moq_net::Timestamp>,
+	/// The newest source timestamp, which a source end must reach.
+	source_end: Option<moq_net::Timestamp>,
+	/// The furthest presentation point written, i.e. `max(timestamp + duration)`: the basis for
+	/// estimating the group end when the caller does not pass a bound.
+	end: Option<moq_net::Timestamp>,
+	/// Duration of the frame that last raised [`end`](Self::end), if it had one. Distinguishes
+	/// an exclusive presentation point from a max timestamp that still needs an estimate.
+	last_duration: Option<moq_net::Timestamp>,
+	/// Previous source and published decode timestamps.
+	previous_timestamp: Option<(moq_net::Timestamp, moq_net::Timestamp)>,
+	/// The previous frame's presentation timestamp, which a reordered frame presents below.
+	presented: Option<moq_net::Timestamp>,
+	/// A presentation endpoint cannot bound the decode-order tail after reordering.
+	reordered: bool,
+}
+
+impl Open {
+	/// Note a keyframe that continues this group, whose leading pictures are judged afresh.
+	fn continues(&mut self, keyframe: moq_net::Timestamp) {
+		self.keyframe = keyframe;
+		self.tainted = false;
+	}
+
+	/// The presentation span of the buffered frames, zero for fewer than two.
+	///
+	/// Taken across the buffer rather than first to last: frames within a track are in *decode*
+	/// order, and B-frames have non-monotonic PTS, so `last - first` can shrink as a B-frame lands
+	/// between two earlier-PTS frames.
+	fn buffered_span(&self) -> std::time::Duration {
+		let mut timestamps = self
+			.buffer
+			.iter()
+			.filter_map(|frame| std::time::Duration::try_from(frame.timestamp).ok());
+		let Some(first) = timestamps.next() else {
+			return std::time::Duration::ZERO;
+		};
+		let (min, max) = timestamps.fold((first, first), |(min, max), ts| (min.min(ts), max.max(ts)));
+		max - min
+	}
 }
 
 /// A producer for media tracks that manages group boundaries.
@@ -125,80 +197,38 @@ struct Open {
 /// - `finish()` is called.
 ///
 /// This is useful for CMAF where multiple samples should be packed into one moof+mdat.
-pub struct Producer<C: Container, R = ()> {
-	/// The catalog rendition this media producer owns, when it was created through a catalog.
-	/// Dropped before the track, so a handler asked for the track again finds the name free.
-	rendition: Option<Box<dyn Rendition<R>>>,
-	inner: moq_net::track::Producer,
-	/// Whether [`Self::fail`] gave the track up: it can no longer be finished, and stays open
-	/// only until this producer drops.
-	failed: bool,
+pub struct Producer<C: Container> {
+	pub(super) inner: moq_net::track::Producer,
 	container: C,
-	group: Option<Open>,
-	buffer: Vec<Frame>,
+	phase: Phase,
 
-	buffer_duration: std::time::Duration,
+	pub(super) buffer_duration: std::time::Duration,
 
 	/// This track's place in the broadcast's join interval, for a video or audio track a catalog
 	/// minted: it reports the longest group measured.
-	member: Option<crate::catalog::interval::Member>,
-
-	/// The furthest presentation point written, i.e. `max(timestamp + duration)`: the basis for
-	/// estimating the group end when the caller does not pass a bound.
-	end: Option<moq_net::Timestamp>,
+	pub(super) member: Option<crate::catalog::interval::Member>,
 
 	/// Exclusive presentation end of finished groups, where a payload with no timestamp of its
 	/// own lands. Not a floor: a group may start below it.
 	live_edge: Option<moq_net::Timestamp>,
 	/// The latest frame timestamp written, which a discontinuity marker must pass: a frame
 	/// without a duration reaches only its own timestamp, so the live edge can sit right on it.
-	newest: Option<moq_net::Timestamp>,
+	pub(super) newest: Option<moq_net::Timestamp>,
 	/// The End of the latest group that ended whole, in the track's timescale. Its span runs to
 	/// there, so no later group starts below it, a discontinuity marker included.
-	ended: Option<moq_net::Timestamp>,
-	/// The source and published timestamps of the keyframe that opened the open group, when its
-	/// start moved it past a span. A frame at that source timestamp, such as the picture parameter
-	/// sets precede, is published with it.
-	moved: Option<(moq_net::Timestamp, moq_net::Timestamp)>,
-	/// The newest source timestamp in the open group, which a source end must reach.
-	source_end: Option<moq_net::Timestamp>,
+	pub(super) ended: Option<moq_net::Timestamp>,
 
 	/// The source timestamp of the keyframe that opened the latest group. The next group may not
 	/// start below it.
 	start: Option<moq_net::Timestamp>,
 	/// The start of the group before the latest one. A frame below it is a restart, not a splice.
 	floor: Option<moq_net::Timestamp>,
-	/// The newest frame of every group before the latest one: every frame of the latest group
-	/// presents after it.
-	ceiling: Option<moq_net::Timestamp>,
-	/// A keyframe was dropped with no group open, so the frames decoding from it are dropped too,
-	/// until a keyframe opens a group.
-	skipping: bool,
-	/// The latest keyframe written, whose leading pictures are the frames after it presenting
-	/// before it.
-	keyframe: Option<moq_net::Timestamp>,
-	/// A leading picture of [`keyframe`](Self::keyframe) was dropped, so its later leading pictures
-	/// are dropped too: they may reference it, and pictures presenting after the keyframe never
-	/// reference a leading picture.
-	tainted: bool,
-
-	/// Duration of the frame that last raised [`end`](Self::end), if it had one. Distinguishes
-	/// an exclusive presentation point from a max timestamp that still needs an estimate.
-	last_duration: Option<moq_net::Timestamp>,
-
-	/// Previous source and published decode timestamps within the group, and the cadence observed
-	/// within this epoch.
-	previous_timestamp: Option<(moq_net::Timestamp, moq_net::Timestamp)>,
-	/// The previous frame's presentation timestamp within the group, which a reordered frame
-	/// presents below.
-	presented: Option<moq_net::Timestamp>,
+	/// The frame cadence observed since the last discontinuity.
 	cadence: Option<moq_net::Timestamp>,
-	/// A presentation endpoint cannot bound the decode-order tail after reordering.
-	reordered: bool,
 
 	/// Measures bitrate, reorder, batch, and explicit encoder flush observations for the catalog.
 	/// A caller without a published rendition simply never reads the estimate.
-	estimator: crate::catalog::Estimator,
+	pub(super) estimator: crate::catalog::Estimator,
 	/// Frames at or before this are history caught up behind the live edge; see [`Self::history`].
 	history: Option<moq_net::Timestamp>,
 
@@ -236,7 +266,8 @@ pub(crate) struct Streamed {
 	reason = "nearly every frame is written; boxing the writer would allocate for each"
 )]
 enum Payload {
-	Written(moq_net::frame::Producer),
+	/// With the group it is written into, which [`Producer::commit`] hands back.
+	Written(moq_net::frame::Producer, Open),
 	/// The producer dropped the frame (see [`Producer::write`]); this many bytes are still to come.
 	Dropped(usize),
 	/// The cache took the frame's group back mid-frame; this many bytes are still to come.
@@ -253,13 +284,13 @@ impl Streamed {
 	/// Append payload bytes, readable by subscribers at once.
 	pub fn write(&mut self, chunk: &[u8]) -> crate::Result<()> {
 		// Before the write, so a lost frame stops buffering bytes nobody can read.
-		if let Payload::Written(writer) = &self.payload
+		if let Payload::Written(writer, _) = &self.payload
 			&& lost(writer)
 		{
 			self.payload = Payload::Lost(writer.remaining());
 		}
 		match &mut self.payload {
-			Payload::Written(writer) => writer.write(chunk)?,
+			Payload::Written(writer, _) => writer.write(chunk)?,
 			Payload::Dropped(remaining) | Payload::Lost(remaining) => {
 				*remaining = remaining.checked_sub(chunk.len()).ok_or(moq_net::Error::WrongSize)?;
 			}
@@ -270,20 +301,20 @@ impl Streamed {
 	/// Payload bytes still to write.
 	pub fn remaining(&self) -> usize {
 		match &self.payload {
-			Payload::Written(writer) => writer.remaining(),
+			Payload::Written(writer, _) => writer.remaining(),
 			Payload::Dropped(remaining) | Payload::Lost(remaining) => *remaining,
 		}
 	}
 
 	/// Give up the frame and its group; see [`moq_net::group::Producer::abort`].
 	pub fn abort(self) {
-		if let Payload::Written(writer) = self.payload {
+		if let Payload::Written(writer, _) = self.payload {
 			writer.abort();
 		}
 	}
 }
 
-impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Wire, R> {
+impl Producer<crate::catalog::hang::Wire> {
 	/// Open a `frame` of `size` payload bytes, written through the returned [`Streamed`] as they
 	/// arrive, for a source that learns a frame's size before its bytes. The frame's own payload
 	/// is ignored.
@@ -329,9 +360,10 @@ impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Wire, R> {
 		// [`hang::container::Frame::write_to`] stamps it. A decode-order container's transport
 		// is its timing, so a frame below the group's latest is refused, before the group is
 		// taken so the frames already written still finish.
-		let latest = (self.group.as_ref())
-			.and_then(|open| open.created.as_ref())
-			.and_then(|group| group.latest());
+		let latest = match &self.phase {
+			Phase::Open(open) => open.created.as_ref().and_then(|group| group.latest()),
+			_ => None,
+		};
 		let transport = match latest {
 			Some(latest) if timestamp < latest => match self.container.decode_order() {
 				true => return Err(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch).into()),
@@ -341,7 +373,7 @@ impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Wire, R> {
 		};
 		let prefix = (self.container.prefix(frame.timestamp)?)
 			.ok_or_else(|| crate::Error::UnsupportedContainer("a streamed frame".into()))?;
-		let open = self.group.take().expect("prepare opens a group");
+		let mut open = self.take_open().expect("prepare opens a group");
 		let total = prefix
 			.len()
 			.checked_add(size)
@@ -351,13 +383,13 @@ impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Wire, R> {
 			size: total as u64,
 		};
 		// The group's first frame creates it on the track.
-		let mut writer = match open.created {
+		let mut writer = match open.created.take() {
 			Some(group) => group.create_frame(info)?,
 			None => self.inner.append_frame(info)?,
 		};
 		writer.write(prefix)?;
 		Ok(Streamed {
-			payload: Payload::Written(writer),
+			payload: Payload::Written(writer, open),
 			source,
 			presentation,
 			timestamp,
@@ -371,8 +403,8 @@ impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Wire, R> {
 	/// back to the track. A frame whose group the cache took back is counted as skipped, with those
 	/// after it until a keyframe opens the next group.
 	pub(crate) fn commit(&mut self, frame: Streamed) -> crate::Result<()> {
-		let writer = match frame.payload {
-			Payload::Written(writer) => writer,
+		let (writer, mut open) = match frame.payload {
+			Payload::Written(writer, open) => (writer, open),
 			Payload::Dropped(0) => return Ok(()),
 			Payload::Lost(0) => return self.lose(frame.source),
 			Payload::Dropped(_) | Payload::Lost(_) => return Err(moq_net::Error::WrongSize.into()),
@@ -384,11 +416,9 @@ impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Wire, R> {
 		let Ok(group) = writer.finish() else {
 			return self.lose(frame.source);
 		};
-		self.group = Some(Open {
-			key: group.start,
-			created: Some(group),
-			previous: None,
-		});
+		open.key = group.start;
+		open.created = Some(group);
+		self.phase = Phase::Open(open);
 		// Only once the frame is in, so a refused one leaves the group's order as it was.
 		self.present(frame.presentation, frame.source);
 		self.written(
@@ -408,83 +438,9 @@ impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Wire, R> {
 		tracing::debug!(?timestamp, "the cache dropped the group being written");
 		// The frame took the group with it, so this only ends the group's measurements.
 		self.cut_unended()?;
-		self.skipping = true;
+		self.phase = Phase::Skipping;
 		self.report_skipped(1);
 		Ok(())
-	}
-}
-
-trait Rendition<R>: Send + Sync {
-	fn name(&self) -> &str;
-	fn timestamp(&self, hint: Option<moq_net::Timestamp>) -> crate::Result<moq_net::Timestamp>;
-	fn set(&mut self, config: R) -> crate::Result<()>;
-	fn config(&self) -> crate::Result<R>;
-	fn replace(&mut self, config: R) -> crate::Result<()>;
-	fn replace_on_drop(&mut self, config: R) -> crate::Result<()>;
-	fn supply_bitrate(&mut self, bitrate: u64) -> crate::Result<()>;
-	fn raise_jitter(&mut self, jitter: std::time::Duration) -> crate::Result<()>;
-	fn measuring(&self) -> bool;
-	fn measure(&mut self, measurement: crate::catalog::tracks::Measurement);
-	fn fresh(
-		&self,
-		container: crate::catalog::hang::Wire,
-		info: moq_net::track::Info,
-		interval: Option<std::time::Duration>,
-	) -> crate::Result<Producer<crate::catalog::hang::Wire, R>>;
-}
-
-impl<E, R> Rendition<R> for crate::catalog::tracks::Rendition<E, R>
-where
-	E: crate::catalog::hang::CatalogExt,
-	R: crate::catalog::RenditionConfig<E>,
-{
-	fn name(&self) -> &str {
-		self.name()
-	}
-
-	fn fresh(
-		&self,
-		container: crate::catalog::hang::Wire,
-		info: moq_net::track::Info,
-		interval: Option<std::time::Duration>,
-	) -> crate::Result<Producer<crate::catalog::hang::Wire, R>> {
-		self.fresh(container, info, interval)
-	}
-
-	fn timestamp(&self, hint: Option<moq_net::Timestamp>) -> crate::Result<moq_net::Timestamp> {
-		self.timestamp(hint)
-	}
-
-	fn set(&mut self, config: R) -> crate::Result<()> {
-		self.set(config)
-	}
-
-	fn config(&self) -> crate::Result<R> {
-		self.config()
-	}
-
-	fn replace(&mut self, config: R) -> crate::Result<()> {
-		self.replace(config)
-	}
-
-	fn replace_on_drop(&mut self, config: R) -> crate::Result<()> {
-		self.replace_on_drop(config)
-	}
-
-	fn supply_bitrate(&mut self, bitrate: u64) -> crate::Result<()> {
-		self.supply_bitrate(bitrate)
-	}
-
-	fn raise_jitter(&mut self, jitter: std::time::Duration) -> crate::Result<()> {
-		self.raise_jitter(jitter)
-	}
-
-	fn measuring(&self) -> bool {
-		self.measuring()
-	}
-
-	fn measure(&mut self, measurement: crate::catalog::tracks::Measurement) {
-		self.measure(measurement)
 	}
 }
 
@@ -498,85 +454,67 @@ impl<C: Container> Producer<C> {
 		Self {
 			inner: track,
 			container,
-			group: None,
-			buffer: Vec::new(),
+			phase: Phase::Idle,
 			buffer_duration: std::time::Duration::ZERO,
 			member: None,
-			end: None,
 			live_edge: None,
 			newest: None,
 			ended: None,
-			moved: None,
-			source_end: None,
 			start: None,
 			floor: None,
-			ceiling: None,
-			skipping: false,
-			keyframe: None,
-			tainted: false,
-			last_duration: None,
-			previous_timestamp: None,
-			presented: None,
 			cadence: None,
-			reordered: false,
 			estimator: crate::catalog::Estimator::new(),
 			history: None,
 			bandwidth: None,
-			rendition: None,
 			sent: None,
-			failed: false,
+		}
+	}
+
+	/// Take the open group out, leaving none open.
+	fn take_open(&mut self) -> Option<Open> {
+		match std::mem::replace(&mut self.phase, Phase::Idle) {
+			Phase::Open(open) => Some(open),
+			phase => {
+				self.phase = phase;
+				None
+			}
+		}
+	}
+
+	/// Settle a buffered group's end and record it once the group's successor is known.
+	fn finish_closing(&mut self, Closing { group, end }: Closing, start: Option<u64>) -> crate::Result<()> {
+		if let Some(end) = finish_group(group, Some(end), start)? {
+			self.ended = Some(end);
+		}
+		Ok(())
+	}
+
+	/// Give up the track after a failure, for an owner that keeps this producer: buffered frames
+	/// are discarded and the open group ends short, but one a keyframe closed while buffering was
+	/// whole, so it ends at its own End. The track itself ends when this producer drops.
+	pub(crate) fn fail(&mut self) {
+		if let Phase::Open(Open {
+			previous: Some(previous),
+			..
+		}) = std::mem::replace(&mut self.phase, Phase::Failed)
+		{
+			let _ = self.finish_closing(previous, None);
 		}
 	}
 }
 
-impl<C: Container, R: Clone + Send + 'static> Producer<C, R>
+impl<C: Container> Drop for Producer<C> {
+	fn drop(&mut self) {
+		self.fail();
+	}
+}
+
+impl<C: Container> Producer<C>
 where
 	crate::Error: From<C::Error>,
 {
-	pub(crate) fn with_rendition<E>(
-		track: moq_net::track::Producer,
-		container: C,
-		rendition: crate::catalog::tracks::Rendition<E, R>,
-	) -> Self
-	where
-		E: crate::catalog::hang::CatalogExt,
-		R: crate::catalog::RenditionConfig<E>,
-	{
-		Self {
-			inner: track,
-			container,
-			group: None,
-			buffer: Vec::new(),
-			buffer_duration: std::time::Duration::ZERO,
-			member: None,
-			end: None,
-			live_edge: None,
-			newest: None,
-			ended: None,
-			moved: None,
-			source_end: None,
-			start: None,
-			floor: None,
-			ceiling: None,
-			skipping: false,
-			keyframe: None,
-			tainted: false,
-			last_duration: None,
-			previous_timestamp: None,
-			presented: None,
-			cadence: None,
-			reordered: false,
-			estimator: rendition.estimator(),
-			history: None,
-			bandwidth: None,
-			rendition: Some(Box::new(rendition)),
-			sent: None,
-			failed: false,
-		}
-	}
-
-	/// Report the longest group measured so far into the broadcast's join interval, and every
-	/// estimate into an initial catalog waiting for them, or not again once the track `ended`.
+	/// Report the longest group measured so far into the broadcast's join interval, or not again once
+	/// the track `ended`.
 	fn report(&mut self, ended: bool) {
 		if let Some(member) = self.member.as_mut() {
 			member.report(self.estimator.interval());
@@ -587,213 +525,18 @@ where
 				self.member = None;
 			}
 		}
-		self.measure(ended);
 	}
 
-	/// Report every estimate, and how much media they cover, into an initial catalog waiting for them.
-	fn measure(&mut self, ended: bool) {
-		if let Some(rendition) = self.rendition.as_mut().filter(|rendition| rendition.measuring()) {
-			rendition.measure(self.estimator.measurement(ended));
-		}
-	}
-
-	/// Advertise at least `jitter`, which the container says its frames arrive late by.
-	pub(crate) fn raise_jitter(&mut self, jitter: std::time::Duration) -> crate::Result<()> {
-		let rendition = self.rendition.as_mut().ok_or(crate::Error::NotPublished)?;
-		rendition.raise_jitter(jitter)
-	}
-
-	/// The config the catalog holds for this track, once one is published.
-	pub(crate) fn config(&self) -> crate::Result<R> {
-		self.rendition.as_ref().ok_or(crate::Error::NotPublished)?.config()
-	}
-
-	/// The catalog key owned by this producer.
+	/// The track's name.
 	pub fn name(&self) -> &str {
-		self.rendition
-			.as_ref()
-			.map_or(self.inner.name(), |rendition| rendition.name())
+		self.inner.name()
 	}
 
 	/// A watch-only handle to this track's subscriber demand.
 	pub fn demand(&self) -> moq_net::track::Demand {
 		self.inner.demand()
 	}
-}
 
-impl<C: Container, R: crate::catalog::Published> Producer<C, R>
-where
-	crate::Error: From<C::Error>,
-{
-	/// Publish or replace this track's catalog config.
-	///
-	/// Unset jitter and delay keep their published floor; explicitly lowering either is refused.
-	/// If an identity field changes, this returns [`crate::Error::IdentityChanged`]. Use
-	/// [`Self::reconfigure`] to rotate to a fresh track in that case.
-	pub fn set(&mut self, config: R) -> crate::Result<()> {
-		self.rendition.as_mut().ok_or(crate::Error::NotPublished)?.set(config)
-	}
-
-	/// Advertise `bitrate` as the rendition's maximum, such as an encoder's retuned target. Every
-	/// other published field stays as it is.
-	#[deprecated(note = "set `bitrate` through `modify()` and commit the guard")]
-	pub fn set_bitrate(&mut self, bitrate: u64) -> crate::Result<()> {
-		self.rendition
-			.as_mut()
-			.ok_or(crate::Error::NotPublished)?
-			.supply_bitrate(bitrate)
-	}
-
-	/// Modify the published catalog config.
-	///
-	/// Jitter and delay may not drop below the published value: subscribers sized their buffers for
-	/// it.
-	pub fn modify(&mut self) -> crate::Result<Guard<'_, R>> {
-		let rendition = self.rendition.as_mut().ok_or(crate::Error::NotPublished)?;
-		let config = rendition.config()?;
-		Ok(Guard {
-			rendition: rendition.as_mut(),
-			config: Some(config),
-			unwinding: std::thread::panicking(),
-		})
-	}
-
-	/// Resolve a timestamp on the broadcast's shared clock: `hint`, or the clock's reading now.
-	///
-	/// A reading comes from the clock rather than media, so one landing inside the newest group
-	/// (or on its start) is moved past its latest frame and declared end so a keyframe still opens
-	/// a fresh group.
-	pub fn timestamp(&self, hint: Option<moq_net::Timestamp>) -> crate::Result<moq_net::Timestamp> {
-		let rendition = self.rendition.as_ref().ok_or(crate::Error::NotPublished)?;
-		match hint {
-			Some(pts) => rendition.timestamp(Some(pts)),
-			None => Ok(crate::start::next_after(&self.inner, rendition.timestamp(None)?, self.newest, self.ended)?.1),
-		}
-	}
-}
-
-impl Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig> {
-	/// Publish a decoder change under a fresh raw track name.
-	///
-	/// Identity-preserving changes are published in place, like [`Self::set`]. When an identity
-	/// field changes, the current track is finished and a numbered successor is created with the
-	/// same measured group interval and buffering configuration.
-	pub fn reconfigure(&mut self, config: hang::catalog::VideoConfig) -> crate::Result<()> {
-		let rendition = self.rendition.as_ref().ok_or(crate::Error::NotPublished)?;
-		let previous = match rendition.config() {
-			Ok(previous) => previous,
-			Err(crate::Error::NotPublished) => return self.set(config),
-			Err(err) => return Err(err),
-		};
-		if previous.same_identity(&config) {
-			return self.set(config);
-		}
-		let container = crate::catalog::hang::Wire::try_from(&config)?;
-		let interval = self.member.as_ref().and_then(|member| member.interval());
-		let mut next = rendition.fresh(container, self.inner.info().clone(), interval)?;
-		next.buffer_duration = self.buffer_duration;
-		next.set(config)?;
-		self.finish_in_place()?;
-		*self = next;
-		Ok(())
-	}
-}
-
-impl Producer<crate::catalog::hang::Wire, hang::catalog::AudioConfig> {
-	/// Publish a decoder change under a fresh raw track name.
-	///
-	/// Identity-preserving changes are published in place, like [`Self::set`]. When an identity
-	/// field changes, the current track is finished and a numbered successor is created with the
-	/// same measured group interval and buffering configuration.
-	pub fn reconfigure(&mut self, config: hang::catalog::AudioConfig) -> crate::Result<()> {
-		let rendition = self.rendition.as_ref().ok_or(crate::Error::NotPublished)?;
-		let previous = match rendition.config() {
-			Ok(previous) => previous,
-			Err(crate::Error::NotPublished) => return self.set(config),
-			Err(err) => return Err(err),
-		};
-		if previous.same_identity(&config) {
-			return self.set(config);
-		}
-		let container = crate::catalog::hang::Wire::try_from(&config)?;
-		let interval = self.member.as_ref().and_then(|member| member.interval());
-		let mut next = rendition.fresh(container, self.inner.info().clone(), interval)?;
-		next.buffer_duration = self.buffer_duration;
-		next.set(config)?;
-		self.finish_in_place()?;
-		*self = next;
-		Ok(())
-	}
-}
-
-/// A published rendition config edited in place.
-///
-/// Dropping it publishes the edit as a dropped [`catalog::Guard`](crate::catalog::Guard) does: a
-/// failed publish drops the catalog tracks, and a panic while it is held publishes nothing. Call
-/// [`commit`](Self::commit) to get the error instead.
-pub struct Guard<'a, R> {
-	rendition: &'a mut dyn Rendition<R>,
-	config: Option<R>,
-	/// Whether the guard opened during an unwind, whose edit is whole and publishes as usual.
-	unwinding: bool,
-}
-
-impl<R> Guard<'_, R> {
-	/// Publish the edited config and return any error.
-	pub fn commit(mut self) -> crate::Result<()> {
-		let config = self.config.take().expect("config is present until commit");
-		self.rendition.replace(config)
-	}
-}
-
-impl<R> std::ops::Deref for Guard<'_, R> {
-	type Target = R;
-
-	fn deref(&self) -> &Self::Target {
-		self.config.as_ref().expect("config is present until commit")
-	}
-}
-
-impl<R> std::ops::DerefMut for Guard<'_, R> {
-	fn deref_mut(&mut self) -> &mut Self::Target {
-		self.config.as_mut().expect("config is present until commit")
-	}
-}
-
-impl<C: Container, R> Drop for Producer<C, R> {
-	/// A group a keyframe closed while buffering is whole, so it ends at its own End rather than
-	/// dropping with the unfinished one after it.
-	fn drop(&mut self) {
-		if let Some(Open {
-			previous: Some(Closing { group, end }),
-			..
-		}) = self.group.take()
-		{
-			let _ = group.finish_at(end.value());
-		}
-	}
-}
-
-impl<R> Drop for Guard<'_, R> {
-	fn drop(&mut self) {
-		let Some(config) = self.config.take() else {
-			return;
-		};
-		// A panic that began while the guard was held may have torn the edit: discard it, as the
-		// catalog's own guard does.
-		if std::thread::panicking() && !self.unwinding {
-			return;
-		}
-		if let Err(err) = self.rendition.replace_on_drop(config) {
-			tracing::error!(%err, "refused a modified rendition on guard drop");
-		}
-	}
-}
-
-impl<C: Container, R: Clone + Send + 'static> Producer<C, R>
-where
-	crate::Error: From<C::Error>,
-{
 	#[cfg(test)]
 	fn bandwidth_ceiling(&self) -> Option<moq_net::bandwidth::Rate> {
 		self.bandwidth.as_ref().and_then(|claim| claim.ceiling())
@@ -834,7 +577,7 @@ where
 	/// frame of each group a keyframe: `write(Frame { keyframe: producer.needs_keyframe(), .. })`, so
 	/// grouping follows the caller's `cut` boundaries rather than opening a group per frame.
 	pub fn needs_keyframe(&self) -> bool {
-		self.group.is_none()
+		!matches!(self.phase, Phase::Open(_))
 	}
 
 	/// Whether the container reads [`Frame::decode`]; the others drop it.
@@ -856,6 +599,12 @@ where
 	/// since a CMAF fragment may start that group below the keyframe.
 	pub fn with_buffer(mut self, duration: std::time::Duration) -> Self {
 		self.buffer_duration = duration;
+		self
+	}
+
+	/// Measure through `estimator`, whose `delay` is judged against its catalog's other renditions.
+	pub(crate) fn with_estimator(mut self, estimator: crate::catalog::Estimator) -> Self {
+		self.estimator = estimator;
 		self
 	}
 
@@ -995,9 +744,11 @@ where
 		};
 		self.place(&mut frame, source, timestamp)?;
 
+		let Phase::Open(open) = &mut self.phase else {
+			unreachable!("prepare opens a group");
+		};
 		// Buffer or write the frame.
 		if self.buffer_duration.is_zero() {
-			let open = self.group.as_mut().unwrap();
 			let (duration, bytes) = (frame.duration, frame.payload.len());
 			let keyframe = frame.keyframe;
 			if let Err(err) = self
@@ -1006,7 +757,7 @@ where
 			{
 				// A refused first frame leaves no group, so the next write has to open one.
 				if open.created.is_none() {
-					self.group = None;
+					self.phase = Phase::Idle;
 				}
 				return Err(err.into());
 			}
@@ -1020,18 +771,21 @@ where
 			// Buffered frames count toward the rates on the way in instead. The flush that eventually
 			// writes them takes the track down with it when it fails, so there is nothing to unwind.
 			// Their place in the write order waits for that flush, which is when the transport has them.
+			let (duration, bytes) = (frame.duration, frame.payload.len());
+			open.buffer.push(frame);
+			let full = open.buffered_span() >= self.buffer_duration;
 			self.present(presentation, source);
-			self.estimator.rate(presentation, frame.payload.len());
-			self.observe_end(source, timestamp, frame.duration);
-			self.buffer.push(frame);
+			self.estimator.rate(presentation, bytes);
+			self.observe_end(source, timestamp, duration);
 
 			// Flush if the buffered span has reached the buffer duration.
-			if self.buffered_span() >= self.buffer_duration {
-				self.flush_buffer(None)?;
+			if full {
+				let mut open = self.take_open().expect("just buffered into it");
+				let flushed = self.flush(&mut open, None);
+				self.phase = Phase::Open(open);
+				flushed?;
 			}
 		}
-		// The group may outlast the wait, which is bounded by the media written rather than cut.
-		self.measure(false);
 
 		Ok(())
 	}
@@ -1050,8 +804,11 @@ where
 		// A frame sharing the moved keyframe's source timestamp goes with it, as the picture after
 		// its parameter sets does.
 		let source = timestamp;
-		let timestamp = match self.moved {
-			Some((moved, at)) if self.group.is_some() && timestamp == moved => at,
+		let timestamp = match self.phase {
+			Phase::Open(Open {
+				moved: Some((moved, at)),
+				..
+			}) if timestamp == moved => at,
 			_ => timestamp,
 		};
 		let floor = match keyframe {
@@ -1072,15 +829,18 @@ where
 			&& let Some(newest) = self.newest
 			&& !timestamp_lt(newest, timestamp)
 		{
-			return match self.group {
-				Some(_) if !decoded || !timestamp_before(timestamp, newest) => Ok(self.continue_keyframe(timestamp)),
+			return match &mut self.phase {
+				Phase::Open(open) if !decoded || !timestamp_before(timestamp, newest) => {
+					open.continues(timestamp);
+					Ok(Some(timestamp))
+				}
 				_ => self.skip(timestamp),
 			};
 		}
 		// A group's decode times never decrease, so a frame decoding below the newest closes the
 		// open group, and it and the frames after it are dropped until a keyframe past the newest.
 		if decoded
-			&& self.group.is_some()
+			&& matches!(self.phase, Phase::Open(_))
 			&& let Some(newest) = self.newest
 			&& timestamp_before(timestamp, newest)
 		{
@@ -1097,19 +857,20 @@ where
 		// before anything changes.
 		let mut timestamp = timestamp;
 		if keyframe {
-			match self.group {
-				Some(Open { key: open, .. }) => {
+			match &mut self.phase {
+				Phase::Open(open) => {
 					// Distinct media times can round down to the same transport tick.
 					let key = crate::start::opens(&self.inner, timestamp)?;
 					let latest = self
 						.newest
 						.map(|last| crate::start::key(&self.inner, last))
 						.transpose()?;
-					if key.is_none_or(|key| key <= open || Some(key) <= latest) {
-						return Ok(self.continue_keyframe(timestamp));
+					if key.is_none_or(|key| key <= open.key || Some(key) <= latest) {
+						open.continues(timestamp);
+						return Ok(Some(timestamp));
 					}
 				}
-				None => {
+				_ => {
 					let (_, at) = crate::start::resume(&self.inner, timestamp, self.newest, self.ended)?;
 					if at != timestamp {
 						tracing::debug!(?timestamp, ?at, "a keyframe starts past the group before it");
@@ -1119,44 +880,50 @@ where
 			}
 		}
 
-		// Start a new group if needed; the first frame of a group must be a keyframe.
-		if keyframe || self.group.is_none() {
-			if !keyframe {
-				if self.skipping {
-					return Ok(self.drop_frame(timestamp));
-				}
-				// No group yet and this delta can't anchor one. The caller (e.g. a
-				// mid-stream join) decides whether to skip until the first keyframe.
-				return Err(super::MissingKeyframe.into());
-			}
+		if keyframe {
 			let key = crate::start::key(&self.inner, timestamp)?;
 			// The keyframe cuts the previous group, its timestamp the boundary where that group's
 			// content ends.
 			let previous = self.close_at(Some(timestamp), true)?;
-			self.floor = self.start;
-			self.ceiling = self.newest;
-			self.skipping = false;
 			// Measured from the source, so a moved start never adds up across groups.
-			self.start = Some(source);
-			self.moved = (timestamp != source).then_some((source, timestamp));
-			self.source_end = None;
+			self.floor = self.start.replace(source);
 			// Created on the track, keyed by its first frame, once the container writes that.
-			self.group = Some(Open {
+			self.phase = Phase::Open(Open {
 				created: None,
 				key,
 				previous,
+				buffer: Vec::new(),
+				keyframe: timestamp,
+				tainted: false,
+				moved: (timestamp != source).then_some((source, timestamp)),
+				ceiling: self.newest,
+				source_end: None,
+				end: None,
+				last_duration: None,
+				previous_timestamp: None,
+				presented: None,
+				reordered: false,
 			});
-			self.keyframe = Some(timestamp);
-			self.tainted = false;
-		} else if self.ceiling.is_some_and(|ceiling| !timestamp_lt(ceiling, timestamp)) {
+			return Ok(Some(timestamp));
+		}
+
+		match &mut self.phase {
+			// No group yet and this delta can't anchor one. The caller (e.g. a mid-stream join)
+			// decides whether to skip until the first keyframe.
+			Phase::Idle | Phase::Failed => return Err(super::MissingKeyframe.into()),
+			Phase::Skipping => return Ok(self.drop_frame(timestamp)),
 			// A frame presenting with the groups before its own, such as a leading picture after a
 			// splice, is dropped: it references pictures from before the splice, or shows new
 			// content while the old still plays.
-			self.tainted = true;
-			return Ok(self.drop_frame(timestamp));
-		} else if self.tainted && self.keyframe.is_some_and(|keyframe| timestamp_lt(timestamp, keyframe)) {
+			Phase::Open(open) if open.ceiling.is_some_and(|ceiling| !timestamp_lt(ceiling, timestamp)) => {
+				open.tainted = true;
+				return Ok(self.drop_frame(timestamp));
+			}
 			// A later leading picture of the same keyframe may reference the dropped one.
-			return Ok(self.drop_frame(timestamp));
+			Phase::Open(open) if open.tainted && timestamp_lt(timestamp, open.keyframe) => {
+				return Ok(self.drop_frame(timestamp));
+			}
+			Phase::Open(_) => {}
 		}
 
 		Ok(Some(timestamp))
@@ -1170,8 +937,10 @@ where
 	/// Note a frame's presentation time, marking the group reordered when it presents below its
 	/// predecessor, and the reorder delay it needs.
 	fn present(&mut self, presentation: moq_net::Timestamp, decode: moq_net::Timestamp) {
-		self.reordered |= self.presented.is_some_and(|previous| presentation < previous);
-		self.presented = Some(presentation);
+		if let Phase::Open(open) = &mut self.phase {
+			open.reordered |= open.presented.is_some_and(|previous| presentation < previous);
+			open.presented = Some(presentation);
+		}
 		if let Ok(delay) = presentation.checked_sub(decode)
 			&& let Ok(delay) = std::time::Duration::try_from(delay)
 			&& !delay.is_zero()
@@ -1183,18 +952,11 @@ where
 	/// Close the open group without an end and drop `timestamp`'s frame and those decoding from it,
 	/// until a keyframe opens a group.
 	fn skip(&mut self, timestamp: moq_net::Timestamp) -> crate::Result<Option<moq_net::Timestamp>> {
-		if self.group.is_some() {
+		if matches!(self.phase, Phase::Open(_)) {
 			self.cut_unended()?;
 		}
-		self.skipping = true;
+		self.phase = Phase::Skipping;
 		Ok(self.drop_frame(timestamp))
-	}
-
-	/// Note a keyframe that continues the open group, whose leading pictures are judged afresh.
-	fn continue_keyframe(&mut self, timestamp: moq_net::Timestamp) -> Option<moq_net::Timestamp> {
-		self.keyframe = Some(timestamp);
-		self.tainted = false;
-		Some(timestamp)
 	}
 
 	/// Count a frame that presents with the groups before it as skipped rather than writing it,
@@ -1296,11 +1058,14 @@ where
 		let (Some(end), Some(newest)) = (end, self.newest) else {
 			return Ok(end);
 		};
-		if self.group.is_none() || key(end) >= key(newest) {
+		let Phase::Open(open) = &self.phase else {
+			return Ok(Some(end));
+		};
+		if key(end) >= key(newest) {
 			return Ok(Some(end));
 		}
-		match self.moved {
-			Some((source, at)) if key(at) == key(newest) && key(end) >= key(self.source_end.unwrap_or(source)) => {
+		match open.moved {
+			Some((source, at)) if key(at) == key(newest) && key(end) >= key(open.source_end.unwrap_or(source)) => {
 				Ok(Some(at))
 			}
 			_ => Err(super::InvalidEnd.into()),
@@ -1325,79 +1090,61 @@ where
 		// Before the flush, which can fail: an unbounded cut leaves the measurement open to fold
 		// into the next group anyway.
 		self.estimator.cut(measured);
-		let end = bound;
 		self.claim();
 
-		// The group's own state ends with it, whether or not closing it succeeds.
-		let reordered = std::mem::take(&mut self.reordered);
-		// Where this group's content stops: the last sample's end, else the
-		// caller's bound, else the furthest point we wrote.
-		let reached = match (sample_end.or(end), self.end.take()) {
-			(Some(bound), Some(written)) => Some(super::later(written, bound)),
-			(bound, written) => bound.or(written),
-		};
-		self.last_duration = None;
-		self.previous_timestamp = None;
-		self.presented = None;
-
-		let tail_end = sample_end.filter(|_| !reordered);
-		// Media ends whole where its last frame does, when known. A data track's
-		// items have no cadence to estimate that from.
-		let estimated = tail_end.filter(|_| self.container.kind() != Kind::Data);
-		let closing = match self.close_group(whole.or(end).or(estimated), tail_end, reached, next) {
-			Ok(closing) => closing,
-			Err(err) => {
-				// A group that fails to close fails with the cause, rather than staying open for the
-				// next write to continue. The one before it was whole.
-				self.buffer.clear();
-				drop(self.take_group());
-				return Err(err);
-			}
+		let closing = match self.take_open() {
+			// The group is gone from here whether or not closing it succeeds, so one that fails to
+			// close fails with the cause rather than staying open for the next write to continue.
+			Some(open) => self.close_open(open, bound, sample_end, whole, next)?,
+			None => None,
 		};
 		self.report(false);
 		Ok(closing)
 	}
 
-	/// Take the open group, for the caller to give up, and finish the whole one waiting on it
-	/// at its own End.
-	fn take_group(&mut self) -> Option<moq_net::group::Producer> {
-		let Open { created, previous, .. } = self.group.take()?;
-		if let Some(previous) = previous {
-			let _ = self.finish_closing(previous, None);
-		}
-		created
-	}
-
-	/// Flush the buffer into the open group and finish it, raising the live edge to `reached`. With
-	/// a `bound`, the group ends whole there rather than only closing. While buffering, a group a
-	/// keyframe closes for the `next` one is returned for that one to finish once its own start is
-	/// known (see [`Open::previous`]).
-	fn close_group(
+	/// [`close`](Self::close) `open`: flush its buffer and finish it, raising the live edge to
+	/// what it reached. With an end known, it ends whole there rather than only closing. While
+	/// buffering, a group a keyframe closes for the `next` one is returned for that one to finish
+	/// once its own start is known (see [`Open::previous`]).
+	fn close_open(
 		&mut self,
+		mut open: Open,
 		bound: Option<moq_net::Timestamp>,
-		tail_end: Option<moq_net::Timestamp>,
-		reached: Option<moq_net::Timestamp>,
+		sample_end: Option<moq_net::Timestamp>,
+		whole: Option<moq_net::Timestamp>,
 		next: bool,
 	) -> crate::Result<Option<Closing>> {
-		self.flush_buffer(tail_end)?;
-		// A group whose first frame was never written holds nothing to end.
-		if let Some(Open { created: Some(_), .. }) = &self.group {
-			let open = self.group.as_mut().unwrap();
-			self.container
-				.finish_group(&mut Writer::new(&self.inner, &mut open.created), tail_end)?;
-		}
-		let Some(Open { created, previous, .. }) = self.group.take() else {
-			return Ok(None);
+		// Where this group's content stops: the last sample's end, else the
+		// caller's bound, else the furthest point we wrote.
+		let reached = match (sample_end.or(bound), open.end) {
+			(Some(bound), Some(written)) => Some(super::later(written, bound)),
+			(bound, written) => bound.or(written),
 		};
-		// The flush that created the group settled the one before, unless nothing created it.
-		if let Some(previous) = previous {
-			self.finish_closing(previous, None)?;
+		let tail_end = sample_end.filter(|_| !open.reordered);
+		// Media ends whole where its last frame does, when known. A data track's
+		// items have no cadence to estimate that from.
+		let estimated = tail_end.filter(|_| self.container.kind() != Kind::Data);
+		let end = whole.or(bound).or(estimated);
+
+		let mut written = self.flush(&mut open, tail_end);
+		// A group whose first frame was never written holds nothing to end.
+		if written.is_ok() && open.created.is_some() {
+			let mut writer = Writer::new(&self.inner, &mut open.created);
+			written = self.container.finish_group(&mut writer, tail_end).map_err(Into::into);
 		}
-		let Some(group) = created else {
+		// The flush that created the group settled the one before, unless nothing created it. That one
+		// was whole, whatever became of this one.
+		let settled = match open.previous.take() {
+			Some(previous) => self.finish_closing(previous, None),
+			None => Ok(()),
+		};
+		written.and(settled)?;
+
+		let Some(group) = open.created else {
 			return Ok(None);
 		};
 		let mut closing = None;
-		match bound.and_then(|bound| crate::start::end(&self.inner, group.start, bound)) {
+		match end.and_then(|end| crate::start::end(&self.inner, group.start, end)) {
 			Some(end) if next && !self.buffer_duration.is_zero() => closing = Some(Closing { group, end }),
 			Some(end) => {
 				group.finish_at(end.value())?;
@@ -1418,28 +1165,6 @@ where
 		Ok(closing)
 	}
 
-	/// Finish the group waiting on the open one once the track created the open one.
-	fn settle(&mut self) -> crate::Result<()> {
-		let Some(open) = self.group.as_mut() else {
-			return Ok(());
-		};
-		let Some(start) = open.created.as_ref().map(|group| group.start) else {
-			return Ok(());
-		};
-		match open.previous.take() {
-			Some(previous) => self.finish_closing(previous, Some(start)),
-			None => Ok(()),
-		}
-	}
-
-	/// Settle a buffered group's end and record it once the group's successor is known.
-	fn finish_closing(&mut self, Closing { group, end }: Closing, start: Option<u64>) -> crate::Result<()> {
-		if let Some(end) = finish_group(group, Some(end), start)? {
-			self.ended = Some(end);
-		}
-		Ok(())
-	}
-
 	fn raise_live_edge(&mut self, timestamp: moq_net::Timestamp) {
 		if self.live_edge.is_none_or(|edge| !timestamp_lt(timestamp, edge)) {
 			self.live_edge = Some(timestamp);
@@ -1455,21 +1180,24 @@ where
 		at: moq_net::Timestamp,
 		duration: Option<moq_net::Timestamp>,
 	) {
+		// At full precision, so the group's floor is its highest frame as `finish_at` sees it.
+		self.newest = Some(self.newest.map_or(at, |newest| super::later(newest, at)));
+		let Phase::Open(open) = &mut self.phase else {
+			return;
+		};
 		// Either order stepping back is a reorder: a frame after a keyframe a group start moved can
 		// publish below it, so the source's order alone misses it.
-		self.reordered |= self
+		open.reordered |= open
 			.previous_timestamp
 			.is_some_and(|(previous, published)| timestamp < previous || timestamp_before(at, published));
-		if let Some((previous, _)) = self.previous_timestamp
+		if let Some((previous, _)) = open.previous_timestamp
 			&& let Ok(delta) = timestamp.checked_sub(previous)
 			&& !delta.is_zero()
 		{
 			self.cadence = Some(delta);
 		}
-		self.previous_timestamp = Some((timestamp, at));
-		self.source_end = Some(self.source_end.map_or(timestamp, |end| super::later(end, timestamp)));
-		// At full precision, so the group's floor is its highest frame as `finish_at` sees it.
-		self.newest = Some(self.newest.map_or(at, |newest| super::later(newest, at)));
+		open.previous_timestamp = Some((timestamp, at));
+		open.source_end = Some(open.source_end.map_or(timestamp, |end| super::later(end, timestamp)));
 
 		// Timestamp and duration can be at different scales, so add them in micros; the
 		// sub-microsecond rounding that costs is far below a segment boundary.
@@ -1486,17 +1214,20 @@ where
 		if duration.is_some() {
 			self.estimator.reach(end);
 		}
-		if self.end.is_none_or(|prev| end >= prev) {
-			self.end = Some(end);
-			self.last_duration = duration.filter(|duration| !duration.is_zero());
+		if open.end.is_none_or(|prev| end >= prev) {
+			open.end = Some(end);
+			open.last_duration = duration.filter(|duration| !duration.is_zero());
 		}
 	}
 
 	/// Exclusive group end from a known duration or the observed sample cadence, never below the
 	/// newest frame, which a sum rounded to the microsecond can fall under on a finer track.
 	fn estimated_end(&self) -> Option<moq_net::Timestamp> {
-		let last = self.end?;
-		let end = match self.last_duration {
+		let Phase::Open(open) = &self.phase else {
+			return None;
+		};
+		let last = open.end?;
+		let end = match open.last_duration {
 			Some(_) => last,
 			None => add_micros(last, self.cadence?)?,
 		};
@@ -1536,9 +1267,20 @@ where
 	/// than one estimated frame later (a capture that reopens at once), and a guessed end past
 	/// it would read as a rewind to every consumer.
 	pub fn discontinuity(&mut self) -> crate::Result<()> {
+		let marker = self.break_off()?;
+		self.mark(marker)
+	}
+
+	/// Close the open group for a [`discontinuity`](Self::discontinuity), returning where its marker
+	/// goes, or `None` when nothing was written to break.
+	pub(super) fn break_off(&mut self) -> crate::Result<Option<moq_net::Timestamp>> {
 		// The live edge once the open group closes, which raises it to the furthest point written.
-		let edge = match (&self.group, self.end) {
-			(Some(_), Some(end)) if self.live_edge.is_none_or(|edge| !timestamp_lt(end, edge)) => Some(end),
+		let edge = match self.phase {
+			Phase::Open(Open { end: Some(end), .. })
+				if self.live_edge.is_none_or(|edge| !timestamp_lt(end, edge)) =>
+			{
+				Some(end)
+			}
 			_ => self.live_edge,
 		};
 		// The marker starts one unit of the track's timescale before the live edge, so media
@@ -1552,6 +1294,11 @@ where
 			}
 		};
 		self.close(None, None, None, marker, false)?;
+		Ok(marker)
+	}
+
+	/// Publish the marker group [`break_off`](Self::break_off) placed.
+	pub(super) fn mark(&mut self, marker: Option<moq_net::Timestamp>) -> crate::Result<()> {
 		// Nothing is measured across the break: the frames still open on this side have no end, and
 		// the gap to the far side is not a frame duration.
 		self.estimator.discontinuity();
@@ -1584,24 +1331,7 @@ where
 		Ok(())
 	}
 
-	/// The presentation span of the buffered frames, zero for fewer than two.
-	///
-	/// Taken across the buffer rather than first to last: frames within a track are in *decode*
-	/// order, and B-frames have non-monotonic PTS, so `last - first` can shrink as a B-frame lands
-	/// between two earlier-PTS frames.
-	fn buffered_span(&self) -> std::time::Duration {
-		let mut timestamps = self
-			.buffer
-			.iter()
-			.filter_map(|frame| std::time::Duration::try_from(frame.timestamp).ok());
-		let Some(first) = timestamps.next() else {
-			return std::time::Duration::ZERO;
-		};
-		let (min, max) = timestamps.fold((first, first), |(min, max), ts| (min.min(ts), max.max(ts)));
-		max - min
-	}
-
-	/// Flush any buffered frames into the current group without closing it.
+	/// Flush any buffered frames into `open` without closing it.
 	///
 	/// Backfills the per-sample duration the source didn't provide. A CMAF fragment
 	/// reconstructs each sample's DTS by accumulating durations, so every non-final
@@ -1616,18 +1346,18 @@ where
 	/// stays exact in native ticks; a micros round-trip would quantize scales like
 	/// 90 kHz (3003 ticks is not a whole number of micros) and fMP4 would refuse
 	/// the inexact `trun` conversion.
-	fn flush_buffer(&mut self, next: Option<moq_net::Timestamp>) -> crate::Result<()> {
-		if self.buffer.is_empty() {
+	fn flush(&mut self, open: &mut Open, next: Option<moq_net::Timestamp>) -> crate::Result<()> {
+		if open.buffer.is_empty() {
 			return Ok(());
 		}
 
-		for i in 0..self.buffer.len() {
-			if self.buffer[i].duration.is_some() {
+		for i in 0..open.buffer.len() {
+			if open.buffer[i].duration.is_some() {
 				continue;
 			}
 			// A sample lasts until the next one decodes.
-			let decode = self.buffer[i].decode.unwrap_or(self.buffer[i].timestamp);
-			let boundary = (self.buffer.get(i + 1))
+			let decode = open.buffer[i].decode.unwrap_or(open.buffer[i].timestamp);
+			let boundary = (open.buffer.get(i + 1))
 				.map(|f| f.decode.unwrap_or(f.timestamp))
 				.or(next);
 			if let Some(boundary) = boundary
@@ -1635,31 +1365,26 @@ where
 				&& let Ok(boundary) = boundary.convert(scale)
 				&& let Ok(duration) = boundary.checked_sub(decode)
 			{
-				self.buffer[i].duration = Some(duration);
+				open.buffer[i].duration = Some(duration);
 			}
 		}
 
-		let open = match &mut self.group {
-			Some(open) => open,
-			None => return Ok(()),
-		};
-
 		self.container
-			.write(&mut Writer::new(&self.inner, &mut open.created), &self.buffer)?;
-		self.settle()?;
+			.write(&mut Writer::new(&self.inner, &mut open.created), &open.buffer)?;
+		// The track holds this group now, so the one before it knows where it starts.
+		if let Some(start) = open.created.as_ref().map(|group| group.start)
+			&& let Some(previous) = open.previous.take()
+		{
+			self.finish_closing(previous, Some(start))?;
+		}
 		// The batch reaches the transport at once, so its earliest frame is as late as the span to its
 		// latest. That is jitter, not delay: the latest frame isn't late at all.
-		let span = self.buffered_span();
-		self.estimator.burst(span);
+		self.estimator.burst(open.buffered_span());
 		// Counted only once written: an abort discards the buffer, and those frames were never sent.
-		let mut buffer = std::mem::take(&mut self.buffer);
-		for frame in &buffer {
+		for frame in open.buffer.drain(..) {
 			self.order(frame.timestamp);
 			self.count(frame.payload.len(), frame.keyframe);
 		}
-		buffer.clear();
-		self.buffer = buffer;
-
 		Ok(())
 	}
 
@@ -1667,14 +1392,26 @@ where
 	/// the [`Finished`] track.
 	///
 	/// A finish that fails drops the track instead, so it can't be retried.
-	pub fn finish(mut self) -> crate::Result<Finished<C, R>> {
+	pub fn finish(mut self) -> crate::Result<Finished<C>> {
 		self.finish_in_place()?;
-		Ok(Finished { producer: self })
+		Ok(Finished {
+			entry: None,
+			producer: self,
+		})
 	}
 
 	/// Flush and finish the track, for an owner that keeps this producer. A track that cannot
 	/// close its last group is [given up](Self::fail) instead.
 	pub(crate) fn finish_in_place(&mut self) -> crate::Result<()> {
+		self.finish_track()?;
+		// A finished track may be kept around, but its media stops holding the other tracks back.
+		self.estimator.discontinuity();
+		Ok(())
+	}
+
+	/// [`finish_in_place`](Self::finish_in_place), leaving the estimator for the catalog to read once
+	/// more.
+	pub(super) fn finish_track(&mut self) -> crate::Result<()> {
 		self.check_failed()?;
 		if let Err(cause) = self.cut(None) {
 			// A track that cannot close its last group must not read as complete.
@@ -1684,35 +1421,25 @@ where
 		// The producer keeps its own clone, whose appends the end refuses.
 		drop(self.inner.clone().finish()?);
 		self.report(true);
-		// A finished track may be kept around, but its media stops holding the other tracks back.
-		self.estimator.discontinuity();
 		Ok(())
 	}
 
-	/// [`finish`](Self::finish) the track unless it already ended, for an owner about to drop it.
-	pub(crate) fn end(&mut self) -> crate::Result<()> {
-		if self.failed || self.inner.finished().is_some() || self.inner.is_closed() {
-			return Ok(());
-		}
-		self.finish_in_place()
+	/// Whether the track already ended, or was [given up](Self::fail).
+	pub(super) fn over(&self) -> bool {
+		self.failed() || self.inner.finished().is_some() || self.inner.is_closed()
+	}
+
+	/// Whether [`Self::fail`] gave the track up.
+	pub(super) fn failed(&self) -> bool {
+		matches!(self.phase, Phase::Failed)
 	}
 
 	/// Refuse a write once [`Self::fail`] gave the track up.
 	fn check_failed(&self) -> crate::Result<()> {
-		match self.failed {
+		match self.failed() {
 			true => Err(moq_net::Error::Closed.into()),
 			false => Ok(()),
 		}
-	}
-
-	/// Give up the track after a failure, for an owner that keeps this producer: buffered frames
-	/// are discarded, the open group ends short, and the rendition leaves the catalog, since the
-	/// track can no longer be finished. The track itself ends when this producer drops.
-	pub(crate) fn fail(&mut self) {
-		self.failed = true;
-		self.buffer.clear();
-		drop(self.take_group());
-		self.rendition = None;
 	}
 
 	/// Create a consumer for this track.
@@ -1733,17 +1460,22 @@ where
 /// # }
 /// ```
 #[must_use = "dropping it releases the track and its catalog rendition"]
-pub struct Finished<C: Container, R = ()> {
-	producer: Producer<C, R>,
+pub struct Finished<C: Container> {
+	/// The catalog entry of a finished [`Rendition`](super::Rendition), held until this drops.
+	/// Dropped before the track, so a handler asked for the track again finds the name free.
+	pub(super) entry: Option<Box<dyn super::rendition::Named>>,
+	pub(super) producer: Producer<C>,
 }
 
-impl<C: Container, R: Clone + Send + 'static> Finished<C, R>
+impl<C: Container> Finished<C>
 where
 	crate::Error: From<C::Error>,
 {
-	/// The catalog key owned by this track; see [`Producer::name`].
+	/// The catalog key owned by this track, or the track's name without one.
 	pub fn name(&self) -> &str {
-		self.producer.name()
+		self.entry
+			.as_ref()
+			.map_or(self.producer.inner.name(), |entry| entry.name())
 	}
 
 	/// A watch-only handle to this track's subscriber demand.
@@ -1768,7 +1500,7 @@ where
 	}
 }
 
-impl<C: Container, R> std::ops::Deref for Producer<C, R> {
+impl<C: Container> std::ops::Deref for Producer<C> {
 	type Target = moq_net::track::Producer;
 
 	fn deref(&self) -> &Self::Target {
@@ -2034,7 +1766,7 @@ mod tests {
 		}
 	}
 
-	type Rendition = Producer<Wire, hang::catalog::VideoConfig>;
+	type Rendition = crate::container::Rendition<Wire, hang::catalog::VideoConfig>;
 
 	/// Video renditions sharing one catalog, each opened with a keyframe at 0.
 	fn renditions(names: &[&str]) -> (moq_net::broadcast::Producer, crate::catalog::Producer, Vec<Rendition>) {

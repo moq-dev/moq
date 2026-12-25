@@ -7,8 +7,8 @@ use super::hang::{Catalog, Wire};
 use super::{Config, Consumer, Producer, Stream};
 use crate::container::{Frame, Kind};
 
-type Video = crate::container::Producer<Wire, VideoConfig>;
-type Audio = crate::container::Producer<Wire, AudioConfig>;
+type Video = crate::container::Rendition<Wire, VideoConfig>;
+type Audio = crate::container::Rendition<Wire, AudioConfig>;
 
 /// Longer than any track here takes to measure.
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -63,7 +63,7 @@ fn vp8() -> VideoConfig {
 }
 
 /// Write `frames` of 25 fps video in groups of ten, from frame `start`, 1000 bytes each.
-fn write<R: Clone + Send + 'static>(track: &mut crate::container::Producer<Wire, R>, frames: std::ops::Range<u64>) {
+fn write<R: Clone + Send + 'static>(track: &mut crate::container::Rendition<Wire, R>, frames: std::ops::Range<u64>) {
 	for frame in frames {
 		track
 			.write(Frame {

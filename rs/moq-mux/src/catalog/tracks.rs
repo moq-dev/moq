@@ -17,7 +17,7 @@ use super::hang::{Catalog, CatalogExt};
 /// ```
 /// # use std::collections::BTreeMap;
 /// # use hang::catalog::{JsonConfig, Mode};
-/// # use moq_mux::catalog::{Estimate, Published, RenditionConfig};
+/// # use moq_mux::catalog::{Estimate, RenditionConfig};
 /// # use moq_mux::catalog::hang::Catalog;
 /// # use serde::{Deserialize, Serialize};
 /// #[derive(Serialize, Deserialize, Clone, Default)]
@@ -37,8 +37,6 @@ use super::hang::{Catalog, CatalogExt};
 ///         &mut self.config
 ///     }
 /// }
-///
-/// impl Published for Mavlink {}
 ///
 /// impl RenditionConfig<Ext> for Mavlink {
 ///     fn insert(self, catalog: &mut Catalog<Ext>, name: &str) {
@@ -87,7 +85,7 @@ use super::hang::{Catalog, CatalogExt};
 ///
 /// [`Reserved::track`] and [`Producer::track`](super::Producer::track) enroll the track in the
 /// broadcast timeline. Its estimate fields are static: what the config declares is published as is.
-pub trait RenditionConfig<E: CatalogExt>: Published {
+pub trait RenditionConfig<E: CatalogExt>: Clone + Send + 'static {
 	/// Formerly whether writes updated this config's estimate fields. Writes no longer do, so this is
 	/// never read, and an override returning `true` changes nothing.
 	///
@@ -119,21 +117,6 @@ pub trait RenditionConfig<E: CatalogExt>: Published {
 	/// Replace the config's [`Estimate`] fields. Defaults to discarding them.
 	fn set_estimate(&mut self, _estimate: Estimate) {}
 }
-
-/// A config type a catalog rendition publishes: the half of [`RenditionConfig`] that doesn't name
-/// the catalog extension.
-///
-/// It gates the [`container::Producer`](crate::container::Producer) methods that edit a published
-/// rendition, so a producer built without one (`Producer<C, ()>`) has none of them. Implement it
-/// (no methods) beside [`RenditionConfig`].
-pub trait Published: Clone + Send + 'static {}
-
-impl Published for hang::catalog::JsonConfig {}
-impl Published for hang::catalog::BinaryConfig {}
-impl Published for hang::catalog::VideoConfig {}
-impl Published for hang::catalog::AudioConfig {}
-impl Published for hang::catalog::TextConfig {}
-impl Published for hang::catalog::ThumbnailConfig {}
 
 impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::ThumbnailConfig {
 	fn insert(self, catalog: &mut Catalog<E>, name: &str) {
@@ -520,7 +503,7 @@ impl<E: CatalogExt> Reserved<E> {
 		track: moq_net::track::Producer,
 		container: C,
 		config: impl Into<Option<hang::catalog::VideoConfig>>,
-	) -> crate::Result<crate::container::Producer<C, hang::catalog::VideoConfig>>
+	) -> crate::Result<crate::container::Rendition<C, hang::catalog::VideoConfig>>
 	where
 		crate::Error: From<C::Error>,
 	{
@@ -533,7 +516,7 @@ impl<E: CatalogExt> Reserved<E> {
 		track: moq_net::track::Producer,
 		container: C,
 		config: impl Into<Option<hang::catalog::AudioConfig>>,
-	) -> crate::Result<crate::container::Producer<C, hang::catalog::AudioConfig>>
+	) -> crate::Result<crate::container::Rendition<C, hang::catalog::AudioConfig>>
 	where
 		crate::Error: From<C::Error>,
 	{
@@ -546,7 +529,7 @@ impl<E: CatalogExt> Reserved<E> {
 		track: moq_net::track::Producer,
 		container: C,
 		config: impl Into<Option<hang::catalog::TextConfig>>,
-	) -> crate::Result<crate::container::Producer<C, hang::catalog::TextConfig>>
+	) -> crate::Result<crate::container::Rendition<C, hang::catalog::TextConfig>>
 	where
 		crate::Error: From<C::Error>,
 	{
@@ -559,7 +542,7 @@ impl<E: CatalogExt> Reserved<E> {
 		track: moq_net::track::Producer,
 		container: C,
 		config: impl Into<Option<R>>,
-	) -> crate::Result<crate::container::Producer<C, R>>
+	) -> crate::Result<crate::container::Rendition<C, R>>
 	where
 		C: crate::container::Container,
 		R: RenditionConfig<E>,
@@ -673,7 +656,7 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 		container: super::hang::Wire,
 		info: moq_net::track::Info,
 		interval: Option<std::time::Duration>,
-	) -> crate::Result<crate::container::Producer<super::hang::Wire, C>> {
+	) -> crate::Result<crate::container::Rendition<super::hang::Wire, C>> {
 		let track = self.catalog.fresh_track(&self.name, info);
 		let rendition = Self::owned(
 			self.catalog.clone(),
@@ -1358,7 +1341,6 @@ mod tests {
 			bitrate: Option<u64>,
 		}
 
-		impl super::Published for Telemetry {}
 		impl RenditionConfig<TelemetryExt> for Telemetry {
 			// A legacy override still compiles and changes nothing: writes keep the declared
 			// estimates ([`writes_keep_a_custom_tracks_declared_estimates`]).
@@ -1406,7 +1388,6 @@ mod tests {
 			wrote: bool,
 		}
 
-		impl super::Published for Exploding {}
 		impl RenditionConfig<TelemetryExt> for Exploding {
 			fn insert(self, catalog: &mut Catalog<TelemetryExt>, name: &str) {
 				if self.wrote {
@@ -1453,7 +1434,6 @@ mod tests {
 		#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
 		struct Stubborn;
 
-		impl super::Published for Stubborn {}
 		impl RenditionConfig<TelemetryExt> for Stubborn {
 			fn insert(self, catalog: &mut Catalog<TelemetryExt>, name: &str) {
 				catalog.ext.stubborn.insert(name.to_string(), self);
@@ -1511,7 +1491,6 @@ mod tests {
 		#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
 		struct Solo;
 
-		impl super::Published for Solo {}
 		impl RenditionConfig<TelemetryExt> for Solo {
 			fn insert(self, catalog: &mut Catalog<TelemetryExt>, name: &str) {
 				catalog.ext.solo.insert(name.to_string(), self);

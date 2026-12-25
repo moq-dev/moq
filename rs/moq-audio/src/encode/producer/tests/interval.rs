@@ -6,7 +6,7 @@ use super::*;
 fn hinted_video(
 	broadcast: &mut moq_net::broadcast::Producer,
 	catalog: &moq_mux::catalog::Producer,
-) -> moq_mux::container::Producer<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig> {
+) -> moq_mux::container::Rendition<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig> {
 	let track = broadcast
 		.create_track("video", catalog.track_info(hang::catalog::PRIORITY.video))
 		.unwrap();

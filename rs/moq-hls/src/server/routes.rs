@@ -1002,7 +1002,7 @@ mod tests {
 		moq_mux::catalog::Producer,
 		(),
 		moq_net::track::Producer,
-		moq_mux::container::Producer<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>,
+		moq_mux::container::Rendition<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>,
 	) {
 		let catalog = moq_mux::catalog::Producer::new(broadcast, hls_config()).unwrap();
 		let reserved = catalog.reserve();
@@ -1019,7 +1019,7 @@ mod tests {
 	}
 
 	fn write_three_gops(
-		media: &mut moq_mux::container::Producer<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>,
+		media: &mut moq_mux::container::Rendition<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>,
 	) {
 		media.write(vp8_frame(0, true)).unwrap();
 		media.write(vp8_frame(1_000_000, false)).unwrap();

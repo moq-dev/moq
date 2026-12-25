@@ -161,7 +161,7 @@ pub(crate) fn every(_: &[u8]) -> Carriage {
 /// caller cuts it. The audio is never decoded; the catalog carries the codec,
 /// sample rate and channel count read from the frame header.
 pub(crate) struct Import {
-	track: crate::container::Producer<crate::catalog::hang::Wire, hang::catalog::AudioConfig>,
+	track: crate::container::Rendition<crate::catalog::hang::Wire, hang::catalog::AudioConfig>,
 }
 
 impl Import {
@@ -197,7 +197,7 @@ impl Import {
 	/// A finish that fails drops the track instead, so it can't be retried.
 	pub fn finish(
 		self,
-	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::AudioConfig>> {
+	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire>> {
 		self.track.finish()
 	}
 

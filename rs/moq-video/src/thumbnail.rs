@@ -182,7 +182,7 @@ impl Options {
 /// Feed each rendition with [`Self::update`] and drive [`Self::refresh`] alongside capture.
 /// Share an [`Arc<Frame>`] across renditions. The surface must support [`crate::Surface::to_rgba`].
 pub struct Producer {
-	track: container::Producer<raw::Wire, ThumbnailConfig>,
+	track: container::Rendition<raw::Wire, ThumbnailConfig>,
 	encoder: Encoder,
 	timing: Timing,
 	rotation: Rotation,
@@ -376,7 +376,7 @@ impl Worker {
 /// Keeps a finished thumbnail track and its catalog entry published until dropped.
 #[must_use]
 pub struct Finished {
-	track: container::Finished<raw::Wire, ThumbnailConfig>,
+	track: container::Finished<raw::Wire>,
 }
 
 impl Finished {

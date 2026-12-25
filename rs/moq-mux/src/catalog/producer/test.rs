@@ -125,7 +125,7 @@ fn frame(timestamp: Timestamp, size: usize, keyframe: bool) -> Frame {
 	}
 }
 
-type Media<R> = crate::container::Producer<Wire, R>;
+type Media<R> = crate::container::Rendition<Wire, R>;
 
 /// A media track reserved under `catalog` with `interval` as its hint: video0 or audio0.
 fn hinted<R: super::super::RenditionConfig<()>>(
@@ -1369,7 +1369,7 @@ fn a_broadcast_written_from_two_clock_contexts_never_rewinds() {
 	});
 
 	// One keyframe group, and one catalog change, so one hang catalog group.
-	let write = |catalog: &mut Producer, video: &mut crate::container::Producer<_, VideoConfig>, n: u64| {
+	let write = |catalog: &mut Producer, video: &mut crate::container::Rendition<_, VideoConfig>, n: u64| {
 		let timestamp = catalog.timestamp(None).unwrap();
 		video.write(frame(timestamp, 8, true)).unwrap();
 		catalog

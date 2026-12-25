@@ -221,7 +221,7 @@ struct Annexb {
 struct Imported {
 	_broadcast: moq_net::broadcast::Producer,
 	catalog: moq_mux::catalog::Producer,
-	_track: moq_mux::container::Finished<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>,
+	_track: moq_mux::container::Finished<moq_mux::catalog::hang::Wire>,
 }
 
 impl Annexb {

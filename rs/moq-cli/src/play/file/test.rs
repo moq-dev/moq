@@ -207,7 +207,7 @@ struct Published {
 	origin: moq_net::origin::Producer,
 	route: moq_net::origin::Route,
 	catalog: moq_mux::catalog::Producer,
-	video: moq_mux::container::Producer<Wire, VideoConfig>,
+	video: moq_mux::container::Rendition<Wire, VideoConfig>,
 }
 
 impl Published {

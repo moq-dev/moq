@@ -6,7 +6,7 @@ use hang::catalog::{AudioCodec, AudioConfig, JsonConfig, Mode, TextConfig, TextF
 
 use crate::container::Kind;
 
-type Video = crate::container::Producer<super::hang::Wire, VideoConfig>;
+type Video = crate::container::Rendition<super::hang::Wire, VideoConfig>;
 
 fn producer() -> (moq_net::broadcast::Producer, super::Producer) {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();

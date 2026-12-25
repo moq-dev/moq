@@ -168,7 +168,7 @@ pub(crate) fn fill_display_aspect(config: &mut hang::catalog::VideoConfig, aspec
 	}
 }
 
-type Track = crate::container::Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig>;
+type Track = crate::container::Rendition<crate::catalog::hang::Wire, hang::catalog::VideoConfig>;
 
 /// The reordering a video sequence header declares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

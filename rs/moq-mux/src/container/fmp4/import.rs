@@ -176,9 +176,9 @@ enum Output<E: crate::catalog::hang::CatalogExt> {
 	/// One CMAF frame per fragment.
 	Passthrough(Box<Passthrough<E>>),
 	/// One Legacy frame per sample.
-	Video(crate::container::Producer<crate::catalog::hang::Wire, VideoConfig>),
+	Video(crate::container::Rendition<crate::catalog::hang::Wire, VideoConfig>),
 	/// One Legacy frame per sample.
-	Audio(crate::container::Producer<crate::catalog::hang::Wire, AudioConfig>),
+	Audio(crate::container::Rendition<crate::catalog::hang::Wire, AudioConfig>),
 }
 
 /// A track republishing its source fragments whole, writing groups by hand.

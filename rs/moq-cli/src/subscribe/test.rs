@@ -257,7 +257,7 @@ fn named(bytes: &[u8]) -> Vec<u64> {
 		.collect()
 }
 
-type Media = moq_mux::container::Producer<moq_mux::catalog::hang::Wire, VideoConfig>;
+type Media = moq_mux::container::Rendition<moq_mux::catalog::hang::Wire, VideoConfig>;
 
 /// A broadcast of one H.264 track, whose groups are kept for `max_age`.
 fn numbered_track(

@@ -15,7 +15,7 @@ use crate::import::track::Written;
 /// [`import::Track`](crate::import::Track) facade cuts once a group (one QUIC stream) holds 100 ms,
 /// as [`Join`](crate::container::Join) says. Opus' packet loss concealment handles drops.
 pub struct Import {
-	track: crate::container::Producer<crate::catalog::hang::Wire, hang::catalog::AudioConfig>,
+	track: crate::container::Rendition<crate::catalog::hang::Wire, hang::catalog::AudioConfig>,
 }
 
 impl Import {
@@ -53,7 +53,7 @@ impl Import {
 	/// A finish that fails drops the track instead, so it can't be retried.
 	pub fn finish(
 		self,
-	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::AudioConfig>> {
+	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire>> {
 		self.track.finish()
 	}
 

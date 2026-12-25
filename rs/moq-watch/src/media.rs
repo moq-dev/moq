@@ -2213,7 +2213,7 @@ mod tests {
 		broadcast: &moq_net::broadcast::Producer,
 		catalog: &catalog::Producer,
 		name: &str,
-	) -> moq_mux::container::Producer<Wire, AudioConfig> {
+	) -> moq_mux::container::Rendition<Wire, AudioConfig> {
 		let track = broadcast
 			.create_track(name, hang::container::track_info(hang::catalog::PRIORITY.audio))
 			.unwrap();
@@ -2637,7 +2637,7 @@ mod tests {
 	) -> (
 		moq_net::origin::Route,
 		catalog::Producer,
-		moq_mux::container::Producer<Wire, AudioConfig>,
+		moq_mux::container::Rendition<Wire, AudioConfig>,
 	) {
 		let route = origin.route("room", moq_net::origin::RouteOptions::hidden()).unwrap();
 		let catalog = catalog::Producer::new(&mut route.broadcast().clone(), Default::default()).unwrap();
@@ -2652,7 +2652,7 @@ mod tests {
 	) -> (
 		moq_net::origin::Route,
 		catalog::Producer,
-		moq_mux::container::Producer<Wire, AudioConfig>,
+		moq_mux::container::Rendition<Wire, AudioConfig>,
 	) {
 		let request = kio::clock::timeout(Duration::from_secs(5), claim.requested())
 			.await
@@ -2667,7 +2667,7 @@ mod tests {
 	}
 
 	/// Write `count` packets of `sample` in real time, its timeline starting at 0.
-	async fn write(audio: &mut moq_mux::container::Producer<Wire, AudioConfig>, count: u64, sample: f32) {
+	async fn write(audio: &mut moq_mux::container::Rendition<Wire, AudioConfig>, count: u64, sample: f32) {
 		for index in 0..count {
 			audio.write(packet(index, sample)).unwrap();
 			kio::clock::sleep(PACKET_DURATION).await;

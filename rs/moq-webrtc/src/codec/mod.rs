@@ -68,7 +68,7 @@ pub(crate) trait DeferredImport: Send + Sized {
 	fn discontinuity(&mut self) -> moq_mux::Result<()>;
 
 	/// Finish the active media track.
-	fn finish(self) -> moq_mux::Result<moq_mux::container::Finished<moq_mux::catalog::hang::Wire, VideoConfig>>;
+	fn finish(self) -> moq_mux::Result<moq_mux::container::Finished<moq_mux::catalog::hang::Wire>>;
 }
 
 impl DeferredImport for moq_mux::codec::vp8::Import {
@@ -80,7 +80,7 @@ impl DeferredImport for moq_mux::codec::vp8::Import {
 		moq_mux::codec::vp8::Import::decode(self, frame, Some(pts))
 	}
 
-	fn finish(self) -> moq_mux::Result<moq_mux::container::Finished<moq_mux::catalog::hang::Wire, VideoConfig>> {
+	fn finish(self) -> moq_mux::Result<moq_mux::container::Finished<moq_mux::catalog::hang::Wire>> {
 		moq_mux::codec::vp8::Import::finish(self)
 	}
 
@@ -98,7 +98,7 @@ impl DeferredImport for moq_mux::codec::vp9::Import {
 		moq_mux::codec::vp9::Import::decode(self, frame, Some(pts))
 	}
 
-	fn finish(self) -> moq_mux::Result<moq_mux::container::Finished<moq_mux::catalog::hang::Wire, VideoConfig>> {
+	fn finish(self) -> moq_mux::Result<moq_mux::container::Finished<moq_mux::catalog::hang::Wire>> {
 		moq_mux::codec::vp9::Import::finish(self)
 	}
 

@@ -127,7 +127,7 @@ enum VideoStream {
 
 /// An AV1 or VP9 track plus the config it was built from.
 struct PlainVideo {
-	track: crate::container::Producer<crate::catalog::hang::Wire, VideoConfig>,
+	track: crate::container::Rendition<crate::catalog::hang::Wire, VideoConfig>,
 	config: VideoConfig,
 }
 
@@ -198,7 +198,7 @@ impl VideoStream {
 
 /// The demuxed audio track plus its current catalog config.
 struct AudioStream {
-	track: crate::container::Producer<crate::catalog::hang::Wire, AudioConfig>,
+	track: crate::container::Rendition<crate::catalog::hang::Wire, AudioConfig>,
 	config: AudioConfig,
 	/// Where the open group closes.
 	join: crate::container::Join,

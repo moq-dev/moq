@@ -38,9 +38,9 @@ fn audio() -> Schedule {
 }
 
 fn write<R: Clone + Send + 'static>(
-	mut producer: moq_mux::container::Producer<Wire, R>,
+	mut producer: moq_mux::container::Rendition<Wire, R>,
 	schedule: Schedule,
-) -> anyhow::Result<moq_mux::container::Finished<Wire, R>> {
+) -> anyhow::Result<moq_mux::container::Finished<Wire>> {
 	for (index, part) in schedule.into_iter().enumerate() {
 		if index > 0 {
 			producer.discontinuity()?;

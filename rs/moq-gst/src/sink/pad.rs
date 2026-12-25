@@ -101,7 +101,7 @@ pub(super) struct Closed {
 	/// A finished audio or video track, which no longer has a [`Sink`].
 	_media: Option<import::track::Finished>,
 	/// A finished text track, which no longer has a [`Sink`].
-	_text: Option<moq_mux::container::Finished<moq_mux::catalog::hang::Wire, hang::catalog::TextConfig>>,
+	_text: Option<moq_mux::container::Finished<moq_mux::catalog::hang::Wire>>,
 	/// The catalog `_track` published in, kept open until the owner drops.
 	_catalog: Option<moq_mux::catalog::Producer>,
 }
@@ -184,7 +184,7 @@ impl<'a> ProducerOptions<'a> {
 /// would inflate every consumer's playback buffer by an arbitrary amount. Each cue is written and
 /// cut immediately, so the absent field says what is true: flushed as produced.
 struct Text {
-	producer: moq_mux::container::Producer<moq_mux::catalog::hang::Wire, hang::catalog::TextConfig>,
+	producer: moq_mux::container::Rendition<moq_mux::catalog::hang::Wire, hang::catalog::TextConfig>,
 }
 
 impl Text {

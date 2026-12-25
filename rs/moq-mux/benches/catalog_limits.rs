@@ -46,7 +46,7 @@ static PAUSED: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 		.unwrap()
 });
 
-type Audio = moq_mux::container::Producer<Wire, AudioConfig>;
+type Audio = moq_mux::container::Rendition<Wire, AudioConfig>;
 
 struct Published {
 	case: Case,
@@ -54,7 +54,7 @@ struct Published {
 	stream: Option<moq_mux::catalog::Consumer>,
 	catalog: moq_mux::catalog::Producer,
 	tracks: Vec<Audio>,
-	ended: Vec<moq_mux::container::Finished<Wire, AudioConfig>>,
+	ended: Vec<moq_mux::container::Finished<Wire>>,
 	_route: moq_net::origin::Route,
 	_origin: moq_net::origin::Producer,
 	driver: tokio::task::JoinHandle<moq_net::Error>,

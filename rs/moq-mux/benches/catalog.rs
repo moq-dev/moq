@@ -247,7 +247,7 @@ const ORDERED: [usize; 3] = [1, 16, 64];
 /// Frames each track writes per iteration.
 const FRAMES: u64 = 100;
 
-type VideoTrack = moq_mux::container::Producer<Wire, hang::catalog::VideoConfig>;
+type VideoTrack = moq_mux::container::Rendition<Wire, hang::catalog::VideoConfig>;
 
 fn ordered(
 	tracks: usize,

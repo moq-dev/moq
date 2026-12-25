@@ -236,7 +236,7 @@ impl Publisher {
 /// ```
 #[must_use = "dropping it releases the track and its catalog rendition"]
 pub struct Finished {
-	track: moq_mux::container::Finished<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>,
+	track: moq_mux::container::Finished<moq_mux::catalog::hang::Wire>,
 }
 
 impl Finished {

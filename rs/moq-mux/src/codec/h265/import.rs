@@ -36,7 +36,7 @@ pub struct Import {
 	/// The NALU length size for the hvc1 shape, whose codec config is out-of-band (hvcC), so
 	/// frame payloads are length-prefixed rather than Annex-B. `None` for Annex-B.
 	length_size: Option<usize>,
-	track: crate::container::Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig>,
+	track: crate::container::Rendition<crate::catalog::hang::Wire, hang::catalog::VideoConfig>,
 	catalog: crate::codec::video::Catalog,
 	last_sps: Option<Bytes>,
 	/// The hvcC's config, held until the first keyframe says whether the stream also repeats its
@@ -152,7 +152,7 @@ impl Import {
 	/// instead, so it can't be retried.
 	pub fn finish(
 		mut self,
-	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::VideoConfig>> {
+	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire>> {
 		self.publish_pending()?;
 		self.track.finish()
 	}

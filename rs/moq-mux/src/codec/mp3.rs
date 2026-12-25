@@ -133,7 +133,7 @@ pub(crate) fn frame_len(data: &[u8]) -> Option<usize> {
 /// [`import::Track`](crate::import::Track) facade cuts once a group holds 100 ms. MP3 carries its
 /// config in band, so the rendition has no out-of-band description.
 pub struct Import {
-	track: crate::container::Producer<crate::catalog::hang::Wire, hang::catalog::AudioConfig>,
+	track: crate::container::Rendition<crate::catalog::hang::Wire, hang::catalog::AudioConfig>,
 }
 
 impl Import {
@@ -168,7 +168,7 @@ impl Import {
 	/// A finish that fails drops the track instead, so it can't be retried.
 	pub fn finish(
 		self,
-	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::AudioConfig>> {
+	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire>> {
 		self.track.finish()
 	}
 

@@ -37,7 +37,7 @@ fn video(
 	name: &str,
 	height: u32,
 	bitrate: Option<u64>,
-) -> moq_mux::container::Producer<Wire, VideoConfig> {
+) -> moq_mux::container::Rendition<Wire, VideoConfig> {
 	let track = route
 		.broadcast()
 		.create_track(name, hang::container::track_info(hang::catalog::PRIORITY.video))
@@ -52,7 +52,7 @@ fn video(
 fn audio(
 	route: &moq_net::origin::Route,
 	catalog: &catalog::Producer,
-) -> moq_mux::container::Producer<Wire, AudioConfig> {
+) -> moq_mux::container::Rendition<Wire, AudioConfig> {
 	let track = route
 		.broadcast()
 		.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
@@ -132,8 +132,8 @@ async fn until(player: &mut Player, mut done: impl FnMut(&Player) -> bool) {
 
 /// Write pictures to every rendition in `video` and packets to `audio` in real time, from 0.
 async fn stream(
-	mut video: Vec<moq_mux::container::Producer<Wire, VideoConfig>>,
-	mut audio: Option<moq_mux::container::Producer<Wire, AudioConfig>>,
+	mut video: Vec<moq_mux::container::Rendition<Wire, VideoConfig>>,
+	mut audio: Option<moq_mux::container::Rendition<Wire, AudioConfig>>,
 	length: Duration,
 ) {
 	let start = Instant::now();

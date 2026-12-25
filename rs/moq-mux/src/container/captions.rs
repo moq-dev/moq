@@ -46,7 +46,7 @@ struct Unit {
 	triples: Vec<Triple>,
 }
 
-type Track = crate::container::Producer<Wire, hang::catalog::TextConfig>;
+type Track = crate::container::Rendition<Wire, hang::catalog::TextConfig>;
 
 /// Publishes the track for a channel.
 type Open = Box<dyn Fn(usize) -> crate::Result<Track> + Send + Sync>;

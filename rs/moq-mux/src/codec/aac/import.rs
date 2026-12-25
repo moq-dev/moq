@@ -12,7 +12,7 @@ use crate::import::track::Written;
 /// QUIC stream) holds 100 ms, as [`Join`](crate::container::Join) says. The codec's packet loss
 /// concealment handles drops.
 pub struct Import {
-	track: crate::container::Producer<crate::catalog::hang::Wire, hang::catalog::AudioConfig>,
+	track: crate::container::Rendition<crate::catalog::hang::Wire, hang::catalog::AudioConfig>,
 	/// How long each access unit plays, from the AudioSpecificConfig, or `None` for an object type
 	/// coding frames of another length.
 	frame: Option<moq_net::Timestamp>,
@@ -61,7 +61,7 @@ impl Import {
 	/// A finish that fails drops the track instead, so it can't be retried.
 	pub fn finish(
 		self,
-	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::AudioConfig>> {
+	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire>> {
 		self.track.finish()
 	}
 

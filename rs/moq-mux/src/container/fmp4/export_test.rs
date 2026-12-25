@@ -3285,7 +3285,7 @@ async fn the_start_follows_the_min_delay_apart_from_the_skip_budget() {
 		for i in 0..30u64 {
 			live.track.write(video_frame(i * 33_000, i % 3 == 0)).unwrap();
 		}
-		live.track.end().unwrap();
+		live.track.finish_in_place().unwrap();
 
 		let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
 			.with_delay(
@@ -3737,7 +3737,7 @@ async fn check_group_start(mut live: Live, frame: impl Fn(u64, bool) -> crate::c
 	for (us, key) in [(0, true), (20_000, false), (20_001, true), (1_000_000, true)] {
 		live.track.write(frame(us, key)).unwrap();
 	}
-	live.track.end().unwrap();
+	live.track.finish_in_place().unwrap();
 	let mut export = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
 		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
 	let init = chunk_now(&mut export).await.init().unwrap();

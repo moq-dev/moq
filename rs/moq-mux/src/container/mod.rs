@@ -28,6 +28,7 @@ mod join;
 mod lang;
 mod name;
 mod producer;
+mod rendition;
 #[cfg(test)]
 mod record_test;
 mod source;
@@ -55,7 +56,8 @@ pub use consumer::{Consumer, DELAY_MAX, Delay, Playout};
 pub use group::GroupConsumer;
 pub(crate) use input::Input;
 pub use join::Join;
-pub use producer::{Finished, Guard, Producer};
+pub use producer::{Finished, Producer};
+pub use rendition::{Guard, Reconfigurable, Rendition};
 pub(crate) use source::{ExportSource, Resume};
 pub use writer::Writer;
 
@@ -63,7 +65,7 @@ pub use writer::Writer;
 // would cost these their `Sync` for nothing.
 const _: () = {
 	const fn assert_sync<T: Sync>() {}
-	assert_sync::<Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig>>();
+	assert_sync::<Rendition<crate::catalog::hang::Wire, hang::catalog::VideoConfig>>();
 	assert_sync::<fmp4::Import>();
 	assert_sync::<mkv::Import>();
 	assert_sync::<flv::Import>();

@@ -1223,7 +1223,7 @@ impl<E: CatalogExt> Producer<E> {
 		track: moq_net::track::Producer,
 		container: C,
 		config: impl Into<Option<hang::catalog::VideoConfig>>,
-	) -> crate::Result<crate::container::Producer<C, hang::catalog::VideoConfig>>
+	) -> crate::Result<crate::container::Rendition<C, hang::catalog::VideoConfig>>
 	where
 		crate::Error: From<C::Error>,
 	{
@@ -1236,7 +1236,7 @@ impl<E: CatalogExt> Producer<E> {
 		track: moq_net::track::Producer,
 		container: C,
 		config: impl Into<Option<hang::catalog::AudioConfig>>,
-	) -> crate::Result<crate::container::Producer<C, hang::catalog::AudioConfig>>
+	) -> crate::Result<crate::container::Rendition<C, hang::catalog::AudioConfig>>
 	where
 		crate::Error: From<C::Error>,
 	{
@@ -1249,7 +1249,7 @@ impl<E: CatalogExt> Producer<E> {
 		track: moq_net::track::Producer,
 		container: C,
 		config: impl Into<Option<hang::catalog::TextConfig>>,
-	) -> crate::Result<crate::container::Producer<C, hang::catalog::TextConfig>>
+	) -> crate::Result<crate::container::Rendition<C, hang::catalog::TextConfig>>
 	where
 		crate::Error: From<C::Error>,
 	{
@@ -1262,7 +1262,7 @@ impl<E: CatalogExt> Producer<E> {
 		track: moq_net::track::Producer,
 		container: C,
 		config: impl Into<Option<R>>,
-	) -> crate::Result<crate::container::Producer<C, R>>
+	) -> crate::Result<crate::container::Rendition<C, R>>
 	where
 		C: crate::container::Container,
 		R: super::RenditionConfig<E>,
@@ -1396,7 +1396,7 @@ impl<E: CatalogExt> Producer<E> {
 		rendition: super::Rendition<E, R>,
 		config: Option<R>,
 		interval: Option<std::time::Duration>,
-	) -> crate::Result<crate::container::Producer<C, R>>
+	) -> crate::Result<crate::container::Rendition<C, R>>
 	where
 		C: crate::container::Container,
 		R: super::RenditionConfig<E>,
@@ -1412,10 +1412,11 @@ impl<E: CatalogExt> Producer<E> {
 			|| role == std::any::TypeId::of::<hang::catalog::AudioConfig>())
 		.then(|| self.join(interval));
 		let sent = self.counters(rendition.name());
-		let mut producer = crate::container::Producer::with_rendition(track, container, rendition)
+		let producer = crate::container::Producer::new(track, container)
 			.with_member(member)
 			.with_bandwidth(self.bandwidth.clone())
 			.with_sent(sent);
+		let mut producer = crate::container::Rendition::new(producer, rendition);
 		if let Some(config) = config {
 			producer.set(config)?;
 		}

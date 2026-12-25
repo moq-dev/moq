@@ -60,4 +60,4 @@ pub use stream::Stream;
 pub(crate) use timebase::Offset;
 pub use timebase::Timebase;
 pub(crate) use tracks::{AudioTrack, Rendition, VideoTrack};
-pub use tracks::{Published, RenditionConfig, Reserved, VideoHint};
+pub use tracks::{RenditionConfig, Reserved, VideoHint};
