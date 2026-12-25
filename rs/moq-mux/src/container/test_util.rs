@@ -742,6 +742,14 @@ impl Lazy {
 		}
 	}
 
+	/// The group `group`, whose first frame landed on `track` some other way.
+	pub(crate) fn landed(track: &moq_net::track::Producer, group: moq_net::group::Producer) -> Self {
+		Self {
+			group: Some(group),
+			..Self::new(track)
+		}
+	}
+
 	/// Where a container writes this group's frames.
 	pub(crate) fn writer(&mut self) -> crate::container::Writer<'_> {
 		crate::container::Writer::creating(&self.track, &mut self.group, self.requests.as_ref())

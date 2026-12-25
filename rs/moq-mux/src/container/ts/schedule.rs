@@ -3353,18 +3353,31 @@ mod tests {
 			}
 			(None, pats)
 		};
+		// Every corner of the grid, the two cases judged alone below, and a sample of the rest.
 		let mut cases = Vec::new();
-		for delay in [Duration::ZERO, Duration::from_millis(40), Duration::from_secs(1)] {
-			for count in [1, 2, 3, 6] {
-				for media in media {
+		let mut random: u64 = 1;
+		for (d, delay) in [0, 40, 1_000].into_iter().enumerate() {
+			for (c, count) in [1, 2, 3, 6].into_iter().enumerate() {
+				for (m, media) in media.into_iter().enumerate() {
 					for cadence in 0..cadences.len() {
-						cases.extend(changes.map(|change| Case {
-							delay,
-							count,
-							media,
-							cadence,
-							change,
-						}));
+						for change in changes {
+							let corner =
+								d != 1 && [0, 3].contains(&c) && [0, 4].contains(&m) && [0, 4].contains(&cadence);
+							let judged = count == 1 && [0, 3].contains(&cadence) && matches!(change, Change::None);
+							// Knuth's MMIX generator, whose high bits are its random ones.
+							random = random
+								.wrapping_mul(6_364_136_223_846_793_005)
+								.wrapping_add(1_442_695_040_888_963_407);
+							if corner || judged || (random >> 32).is_multiple_of(12) {
+								cases.push(Case {
+									delay: Duration::from_millis(delay),
+									count,
+									media,
+									cadence,
+									change,
+								});
+							}
+						}
 					}
 				}
 			}

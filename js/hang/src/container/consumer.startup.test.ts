@@ -153,7 +153,7 @@ test.each([false, true])("Consumer still waits for a gap after media (playhead r
 
 // A group superseded before anything of it was read may expire on its way, so it is held until all of it
 // is here, whether its successor is held or only named as the largest. Pairs Rust's
-// `a_superseded_first_group_is_read_whole_or_not_at_all`.
+// `a_join_starts_within_its_budget`.
 for (const held of [true, false]) {
 	for (const evicted of [true, false]) {
 		test(`a superseded first group is read whole or not at all (successor held: ${held}, evicted: ${evicted})`, async () => {
@@ -180,7 +180,7 @@ for (const held of [true, false]) {
 	}
 }
 
-// Pairs Rust's `a_stated_min_waits_for_its_covering_group`.
+// Pairs Rust's `a_join_reaches_back_by_its_min_delay_and_warmup`.
 for (const max of [Duration.secs(10), null]) {
 	test(`a group older than the min waits for the one covering it (max: ${max?.asMillis()})`, async () => {
 		const { track, results, flush } = setup({ min: Duration.millis(150), max });

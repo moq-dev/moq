@@ -63,7 +63,7 @@ for (const count of [1, 16, 256]) {
 	});
 }
 
-// Pairs `rs/moq-mux`'s `a_buffered_backlog_starts_within_the_budget`: a backlog that lands whole before
+// Pairs `rs/moq-mux`'s `a_join_starts_within_its_budget`: a backlog that lands whole before
 // the first read starts at the first group whose first frame is within the budget of the newest one.
 // Five one-second groups of ten frames and a one-frame sixth at 5 s, with a 1.5 s budget, start at the
 // 4 s group, whether the sixth is open or finished.
@@ -107,7 +107,7 @@ for (const open of [true, false]) {
 // The start waits on the next group's first frame, which may land within the budget, rather than
 // dropping that group. Here the fifth group (4 s) arrived with its frames still in flight, so the start
 // keeps the fourth and plays on into the fifth. Rust's
-// `a_backlog_start_waits_on_a_successor_without_frames` pairs this case.
+// `a_join_starts_within_its_budget` pairs this case.
 test("a backlog start waits on a successor without frames", async () => {
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
 	const track = new Track.Producer("backlog", { timescale: Time.Timescale.MICRO, maxAge: null });
@@ -269,7 +269,7 @@ test("a blocking group ages out past an unstamped successor", async () => {
 	}
 });
 
-// The scenario of Rust's `a_late_tail_within_the_lag_plays_whole_and_one_late_past_the_max_is_given_up_at_it`,
+// The scenario of Rust's `a_hole_in_a_received_copy_waits_the_max_delay`,
 // which gives up on the wall-clock bound, checked here on the media-time bound: a layer 400 ms behind with a max of its lag plus 100 ms, 100 ms frames, and the next group starting
 // during an outage and landing first. A tail recovered within the lag plays whole, since the newest
 // content is then less than the lag past where the next group starts. A tail lost past the max is

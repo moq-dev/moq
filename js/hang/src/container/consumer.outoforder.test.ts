@@ -149,7 +149,7 @@ test("a head group still downloading is not truncated", async () => {
 
 // A gap between two ranges is never read, so the reader walks over it at once rather than waiting a
 // budget, or forever on an open track, for groups it never gets. Mirrors Rust's
-// `an_excluded_gap_between_ranges_does_not_stall`.
+// `groups_are_read_in_order`.
 test("an excluded gap between ranges does not stall", async () => {
 	const track = new Track.Producer("test", {
 		timescale: Time.Timescale.MILLI,

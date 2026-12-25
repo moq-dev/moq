@@ -13,10 +13,11 @@ struct Reached {
 	handoff: u64,
 }
 
-struct Random(u64);
+/// A seeded generator, so a failure replays.
+pub(super) struct Random(pub(super) u64);
 
 impl Random {
-	fn below(&mut self, end: u64) -> u64 {
+	pub(super) fn below(&mut self, end: u64) -> u64 {
 		self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
 		(self.0 >> 33) % end
 	}
