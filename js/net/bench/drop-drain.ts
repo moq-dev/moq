@@ -54,10 +54,9 @@ function measure(count: number, mode: "plain" | "ordered" | "nested" | "relay") 
 	return elapsed;
 }
 
-const max = Number(process.env.DROP_DRAIN_MAX ?? 16384);
 console.log("runs,plain_ms,ordered_front_ms,nested_ms,relay_ms");
-for (const n of [16, 64, 256, 1024, 4096, 16384]) {
-	if (n > max) break;
+// A track keeps 1,024 skip runs (MAX_FINAL_RUNS in track.ts), so a longer burst loses its oldest gaps.
+for (const n of [16, 64, 256, 1024]) {
 	const times = (["plain", "ordered", "nested", "relay"] as const).map((mode) => measure(n, mode).toFixed(2));
 	console.log([n, ...times].join(","));
 }
