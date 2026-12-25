@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A playlist of a recording made before the export joined lists the whole configured window, instead of its last 30 seconds.
+- A playlist whose rendition is removed soon after its track was replaced lists the replaced track's last segment before `EXT-X-ENDLIST`, instead of ending without it.
 
 ## [0.22.4](https://github.com/moq-dev/moq/compare/moq-hls-v0.22.3...moq-hls-v0.22.4) - 2026-12-13
 

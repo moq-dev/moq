@@ -4274,7 +4274,13 @@ impl WatchMedia {
 					self.mark_caught_up(last);
 				}
 			}
-			if poll_retired(&self.claim, waiter).is_ready() {
+			// The playlist still lists the predecessor's segments, so retiring ends it only once the
+			// predecessor has listed its last. Until then only dropping the rendition ends the watch.
+			let done = match self.step {
+				Step::Start | Step::Previous(_) => self.claim.poll_closed(waiter),
+				_ => poll_retired(&self.claim, waiter),
+			};
+			if done.is_ready() {
 				return Poll::Ready(Ok(WatchEnd::Ended));
 			}
 			let follow = self.follow.as_mut().expect("taken on the first poll");

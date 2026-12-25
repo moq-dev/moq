@@ -1093,3 +1093,32 @@ async fn unended_track_proven_solely_by_skip_groups_lists_complete_segments() {
 		assert_eq!(a, b, "segment {seg} bytes must match");
 	}
 }
+
+/// A replaced track's last group outlives the rendition, so the playlist must not end before listing
+/// its segment: a player stops reloading at `EXT-X-ENDLIST`.
+#[tokio::test(start_paused = true)]
+async fn a_removed_replacement_ends_after_its_predecessors_last_segment() {
+	let mut edge = Edge::new();
+	write_group(&mut edge.track, &[0, 500, 1_000, 1_500], Some(2_000));
+	let mut open = edge.track.append_group(legacy_vp8(2_000, true)).unwrap();
+	open.write_frame(legacy_vp8(3_000, false)).unwrap();
+	edge.wait_playlist(".0.m4s").await;
+
+	let _next = edge._broadcast.broadcast().create_track("next", timed()).unwrap();
+	let replace = |catalog: &mut moq_mux::catalog::hang::Catalog| {
+		catalog.video.renditions.get_mut("video0").unwrap().track = Some("next".into());
+	};
+	edge.catalog.mutate(replace, None).unwrap();
+	kio::clock::sleep(Duration::from_millis(200)).await;
+	edge.catalog
+		.mutate(|catalog| catalog.video.renditions.clear(), None)
+		.unwrap();
+	edge.catalog.finish().unwrap();
+	kio::clock::sleep(Duration::from_millis(200)).await;
+	let playlist = edge.playlist().await;
+	assert!(!playlist.contains("#EXT-X-ENDLIST"), "{playlist}");
+
+	drop(open.finish_at(4_000).unwrap());
+	let playlist = edge.wait_playlist("#EXT-X-ENDLIST").await;
+	assert!(playlist.contains(".1.m4s\n#EXT-X-ENDLIST\n"), "{playlist}");
+}

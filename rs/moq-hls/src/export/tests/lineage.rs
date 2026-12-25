@@ -217,3 +217,51 @@ async fn a_replaced_replacement_still_lists_its_predecessors_segments() {
 	assert_eq!(numbers(&replaced.snapshot()), listed);
 	assert_eq!(numbers(&test.rendition("video0").snapshot()), listed);
 }
+
+// Replacements piling up behind a predecessor's stuck group each go with the update that replaced
+// them, watch included. The one the catalog then removes ends only after the predecessor's last
+// segment, whether or not its watch had started by then.
+#[tokio::test(start_paused = true)]
+async fn a_retired_replacement_waits_for_its_predecessor_alone() {
+	for started in [true, false] {
+		let mut test = Groups::with(&["video0"], &[]);
+		let mut media = test.publish("video0");
+		media.gop(0);
+		let group = media.open(2_000);
+		test.listed("video0", 0).await;
+		kio::clock::sleep(Duration::from_millis(10)).await;
+
+		let first = test.rendition("video0");
+		let mut replaced = Vec::new();
+		let mut holds = Vec::new();
+		for index in 0..20 {
+			test.catalog.video.renditions.get_mut("video0").unwrap().track = Some(format!("next{index}"));
+			test.sync();
+			if started || index < 19 {
+				kio::clock::sleep(Duration::from_millis(10)).await;
+				holds.push(Arc::strong_count(&first));
+			}
+			replaced.push(Arc::downgrade(&test.rendition("video0")));
+		}
+		let held = replaced.iter().filter(|identity| identity.strong_count() > 0).count();
+		assert_eq!(held, 1, "started {started}: only the newest is left");
+		assert!(
+			holds.iter().all(|count| *count == holds[0]),
+			"started {started}: replaced watches still wait on the predecessor: {holds:?}"
+		);
+
+		let last = test.rendition("video0");
+		test.catalog.video.renditions.clear();
+		test.sync();
+		kio::clock::sleep(Duration::from_millis(100)).await;
+		let snapshot = last.snapshot();
+		assert_eq!(numbers(&snapshot), [0], "started {started}");
+		assert!(!snapshot.finished, "started {started}: segment 1 is still to come");
+
+		group.finish_at(4_000).unwrap();
+		kio::clock::sleep(Duration::from_millis(100)).await;
+		let snapshot = last.snapshot();
+		assert_eq!(numbers(&snapshot), [0, 1], "started {started}");
+		assert!(snapshot.finished, "started {started}: nothing is left to list");
+	}
+}
