@@ -35,6 +35,7 @@ mod subscription_end_integrity;
 mod tokens;
 mod track_stats;
 mod unannounce;
+mod websocket_upgrade;
 mod worker;
 
 /// Wait until some subscriber wants the track.

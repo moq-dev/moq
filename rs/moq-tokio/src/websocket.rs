@@ -8,6 +8,44 @@
 //! over make-before-break like a GOAWAY migration. Servers accept it on a separate TCP
 //! port via [`Listener`], or pass an HTTP server's upgraded socket to [`accept`], run the
 //! returned [`Driver`], and admit the request [`Setup::read`] returns.
+//!
+//! # Testing the move back to QUIC
+//!
+//! The first probe waits up to 10 seconds. A test over real sockets skips that wait with
+//! `kio::clock::Manual` (`kio`'s `manual` feature):
+//!
+//! ```no_run
+//! # use std::time::Duration;
+//! # async fn test() {
+//! // Before any endpoint, on a current-thread runtime such as `#[tokio::test]`.
+//! let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+//!
+//! // The fallback's head start would never pass on the still clock.
+//! let mut config = moq_tokio::connect::Config::default();
+//! config.websocket.delay = Some(Duration::ZERO.into());
+//!
+//! // Connect with only the WebSocket listener up, so the client falls back to it, then
+//! // start the QUIC server on the same port number and make the first probe due.
+//! clock.advance(Duration::from_secs(10)).unwrap();
+//!
+//! // From here QUIC's pacing and loss timers need the clock to follow the host's.
+//! tokio::spawn(async move {
+//!     loop {
+//!         tokio::time::sleep(Duration::from_millis(1)).await;
+//!         clock.advance(Duration::from_millis(1)).unwrap();
+//!     }
+//! });
+//!
+//! // Then wait on `Monitor::lifecycle_changed` for `Transport::WebTransport`.
+//! # }
+//! ```
+//!
+//! - Make the 10 second jump once, before the QUIC session exists: it would reach that
+//!   session's idle timeout.
+//! - Bound the test with `tokio::time::timeout`, which runs on the host's clock.
+//!   `kio::clock::timeout` runs on the manual one.
+//! - On a multi-thread runtime, also enable this crate's `test-support` feature in
+//!   dev-dependencies. Otherwise QUIC runs on an I/O thread that reads the host's clock.
 
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock, Mutex};
