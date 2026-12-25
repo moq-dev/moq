@@ -43,10 +43,11 @@ jobs:
       id-token: write
 
   # The merge queue's gate over every package, catching what a diff-scoped
-  # queue run let into main. It reads the Rust cache without writing it, the
-  # setup in which this build fits a hosted runner's disk; a cold read-write
-  # build ran out of space. It runs on x86-64, which `main`'s arm64 queue never
-  # builds. The runner VM's boot and image tests run in runner-vm.yml.
+  # queue run let into main. It reads the Rust cache without writing it and
+  # removes the runner's preinstalled SDKs, the setup in which this build fits a
+  # hosted runner's disk; without either it ran out of space. It runs on x86-64,
+  # which `main`'s arm64 queue never builds. The runner VM's boot and image tests
+  # run in runner-vm.yml.
   gate:
     name: Gate
     runs-on: ubuntu-24.04
@@ -60,6 +61,11 @@ jobs:
           persist-credentials: false
           # Full history for the dispatcher's base comparison.
           fetch-depth: 0
+      # About 25 GB the gate never uses, since its tools come from the dev shell.
+      - name: Remove preinstalled SDKs
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup /usr/share/swift
+          df -h /
       - uses: ./.github/actions/nix
       - name: Rust cache
         uses: ./.github/actions/rust-cache
