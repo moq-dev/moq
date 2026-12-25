@@ -960,6 +960,12 @@ impl LossBasedBweV2 {
             return lost_bytes / total_bytes;
         }
 
+        if min_loss_rate == max_loss_rate {
+            // Upstream subtracts here too: with one loss rate throughout, the min and the max
+            // are the same observation, and subtracting it twice can go negative.
+            return lost_bytes / total_bytes;
+        }
+
         if total_bytes == max_bytes_received + min_bytes_received {
             // It could happen if the observation window was 2.
             return lost_bytes / total_bytes;

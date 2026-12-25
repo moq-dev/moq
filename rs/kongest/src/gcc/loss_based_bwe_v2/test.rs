@@ -283,6 +283,56 @@ fn a_lone_loss_spike_is_ignored() {
     }
 }
 
+/// The observations with the least and the most loss are left out of the average, which falls back
+/// to all of them where every rate is the same and so neither stands out.
+#[test]
+fn equal_loss_rates_average_to_themselves() {
+    // Each observation as (packets, lost), all sent at one rate
+    type Observations = &'static [(usize, usize)];
+    let cases: &[(&str, Observations, i64)] = &[
+        ("one", &[(40, 20)], 222),
+        (
+            "equal, the first largest",
+            &[(40, 20), (2, 1), (2, 1), (2, 1)],
+            222,
+        ),
+        (
+            "equal, the last largest",
+            &[(2, 1), (2, 1), (2, 1), (40, 20)],
+            222,
+        ),
+        ("equal in size", &[(2, 1), (2, 1), (2, 1), (2, 1)], 222),
+        ("none lost", &[(40, 0), (2, 0), (2, 0), (2, 0)], 1000),
+        ("all lost", &[(40, 40), (2, 2), (2, 2), (2, 2)], 105),
+        (
+            "extremes left out",
+            &[(40, 40), (2, 1), (2, 1), (40, 0)],
+            222,
+        ),
+        // Only the first of the tied observations is left out, so newer ones weigh in
+        ("tied for least", &[(40, 20), (2, 1), (2, 1), (2, 2)], 222),
+        ("tied for most", &[(2, 0), (40, 20), (2, 1), (2, 1)], 222),
+        ("both tied", &[(40, 0), (40, 40), (2, 0), (2, 2)], 210),
+    ];
+    for (case, observations, expected) in cases {
+        let config = LossBasedBweV2Config {
+            min_num_observations: 1,
+            candidate_factors: vec![1.0],
+            acked_rate_candidate: false,
+            ..Default::default()
+        };
+        let mut flow = Flow::unfed(config, kbps(1000));
+        for &(count, lost) in *observations {
+            let span = STEP * count as i64 / 2;
+            let packets = feedback(flow.now, span, count, lost);
+            flow.now += span;
+            flow.update(&packets);
+        }
+        let cap = flow.bwe.get_instant_upper_bound().min(kbps(1000));
+        assert_eq!(cap.kbps(), *expected, "{case}");
+    }
+}
+
 /// Light loss leaves the estimate free to grow only where configured to prefer bandwidth over it.
 #[test]
 fn light_loss_weighs_against_bandwidth() {
