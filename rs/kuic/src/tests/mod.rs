@@ -71,6 +71,7 @@ mod set_congestion;
 mod sim;
 mod token;
 mod unacked;
+mod unprotected;
 mod waits;
 
 #[test]
@@ -219,11 +220,16 @@ fn version_negotiate_client() {
 		true,
 	)
 	.unwrap();
+	// The server echoes the first Initial's destination connection ID as its source
+	let config = client::Config {
+		initial_dst_cid_provider: Arc::new(|| ConnectionId::new(&[0; 8])),
+		..one_path_client_config()
+	};
 	let (_, mut client_ch) = client
 		.connect(
 			Instant::now(),
 			Dial {
-				config: &one_path_client_config(),
+				config: &config,
 				remote: server_addr,
 				server_name: "localhost",
 			},
@@ -239,7 +245,7 @@ fn version_negotiate_client() {
 			ecn: None,
 			// Version negotiation packet for reserved version, with empty DCID
 			data: hex!(
-				"80 00000000 00 04 00000000
+				"80 00000000 00 08 0000000000000000
                  0a1a2a3a"
 			)[..]
 				.into(),

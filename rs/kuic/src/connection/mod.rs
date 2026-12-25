@@ -3234,13 +3234,11 @@ impl<R: Route> Conn<R> {
 				conn.reset_path_idle(now, R::id(path));
 			}
 		}
-		if packet.is_some() || self.is_handshaking() {
-			self.reset_idle_timeout(now, space_id);
-			self.permit_idle_reset = true;
-		}
 		let Some(packet) = packet else {
 			return;
 		};
+		self.reset_idle_timeout(now, space_id);
+		self.permit_idle_reset = true;
 		// ECN counts are kept per packet number space (RFC 9000 section 13.4.1), which a Retry or
 		// Version Negotiation packet has none of, and, unprotected, could come from anyone
 		self.paths[path].receiving_ecn |= ecn.is_some();
@@ -3880,12 +3878,21 @@ impl<R: Route> Conn<R> {
 
 		let handshaking = self.state.is_handshake();
 		let was_closed = self.state.is_closed();
-		if was_closed && self.state.is_draining() {
-			// The connection reads nothing more, but the peer's reset ends the draining period early
-			if stateless_reset {
-				self.drain();
+		if was_closed {
+			if self.state.is_draining() {
+				// The connection reads nothing more, but the peer's reset ends the draining period early
+				if stateless_reset {
+					self.drain();
+				}
+				return Step::Next;
 			}
-			return Step::Next;
+			// A closed connection reads and answers only protected packets (RFC 9000 section 10.2.1):
+			// a Retry or a Version Negotiation packet carries no frames, its payload least of all a
+			// peer's CONNECTION_CLOSE
+			if !stateless_reset && packet.as_ref().is_some_and(|packet| !packet.header.is_protected()) {
+				trace!("discarding unprotected packet on a closed connection");
+				return Step::Next;
+			}
 		}
 
 		let decrypted = match packet {
@@ -4271,8 +4278,11 @@ impl<R: Route> Conn<R> {
 
 		match packet.header {
 			Header::Retry { src_cid: rem_cid, .. } => {
+				// Only servers send one, and nothing shows it came from the client, so it is discarded
+				// as inconsistent with the connection's state (RFC 9000 section 5.2)
 				if self.side.is_server() {
-					return Err(TransportError::PROTOCOL_VIOLATION("client sent Retry").into());
+					trace!("discarding Retry sent to a server");
+					return Ok(());
 				}
 
 				if processed_server_packet
@@ -4297,6 +4307,10 @@ impl<R: Route> Conn<R> {
 
 				trace!("retrying with CID {}", rem_cid);
 				let client_hello = state.client_hello.take().unwrap();
+				// The server answered, which restarts the handshake's timeout, and so does the
+				// Initial that answers it (RFC 9000 section 10.1). A connection takes one Retry.
+				self.reset_idle_timeout(now, SpaceId::Initial);
+				self.permit_idle_reset = true;
 				self.retry_src_cid = Some(rem_cid);
 				self.cids[R::ZERO].remote_mut().update_initial_cid(rem_cid);
 				self.rem_handshake_cid = rem_cid;
@@ -4445,9 +4459,15 @@ impl<R: Route> Conn<R> {
 				}
 				Ok(())
 			}
-			Header::VersionNegotiate { .. } => {
+			Header::VersionNegotiate { src_cid, .. } => {
 				// RFC 9000 6.2: discard once any other packet was processed
 				if processed_server_packet {
+					return Ok(());
+				}
+				// It answers our first Initial, whose destination connection ID it echoes as its
+				// source (RFC 9000 section 17.2.1)
+				if src_cid != self.initial_dst_cid {
+					trace!("discarding Version Negotiation packet with mismatched source CID");
 					return Ok(());
 				}
 				let supported = packet.payload.chunks(4).any(|x| match <[u8; 4]>::try_from(x) {
@@ -7348,7 +7368,7 @@ mod tests {
 	}
 
 	#[test]
-	fn unnumbered_packets_do_not_extend_established_idle() {
+	fn unnumbered_packets_do_not_extend_idle() {
 		let config = client_config();
 		let mut endpoint = Endpoint::new(endpoint::Config::default(), true).unwrap();
 		let now = Instant::ZERO;
@@ -7365,7 +7385,6 @@ mod tests {
 		let conn = conn.one();
 		let later = Duration::from_secs(1);
 
-		// During the handshake an unnumbered packet still counts as progress.
 		let handshake_deadline = conn.timers.get(Timer::Idle);
 		let now = now.saturating_add(later);
 		conn.on_packet_authenticated(
@@ -7376,7 +7395,7 @@ mod tests {
 			None,
 			false,
 		);
-		assert!(conn.timers.get(Timer::Idle) > handshake_deadline);
+		assert_eq!(conn.timers.get(Timer::Idle), handshake_deadline);
 
 		conn.state.establish();
 		conn.idle_timeout = Some(Duration::from_secs(10));
