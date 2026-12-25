@@ -10,6 +10,8 @@ Boundaries and non-goals: Rust proofs only (no hand-written `js/net` formalizati
 
 Decided 2026-12-22 (maintainer, [moq-dev/moq#12660](https://github.com/moq-dev/moq/pull/12660#issuecomment-7933918780) and 0.22 release audit): ✅ split the former `moq-net-resume-failover` quest into three smaller quests, one per TLA+ spec, retiring each spec only after its `klaw` replacement on the real Rust state covers the same cases (rejected: keeping all three specs in one `[L]` quest). Also closed `failover-one-track-spike` ([moq-dev/moq#13050](https://github.com/moq-dev/moq/pull/13050)) on 2026-12-22: the existing `Front` + `resume` engine stays, so prove it directly without waiting on a replacement spike.
 
+Decided 2026-12-24 (maintainer, `/quest-plan` agent-DX audit): ✅ closed [moq-dev/moq#12930](https://github.com/moq-dev/moq/issues/12930) (whose prototype [moq-dev/moq#13050](https://github.com/moq-dev/moq/pull/13050) / [moq-dev/moq#13065](https://github.com/moq-dev/moq/pull/13065) regressed 1-reader fronts) and promoted this quest from `0.24/formal-invariants/` to `0.22.0` alongside [sim-metamorphic-cache](/quest/0.22.0/sim-metamorphic-cache.md) and [js-net-oracle-case-replay](/quest/0.22.0/js-net-oracle-case-replay.md) (rejected: running a second replacement spike; leaving in `0.24`).
+
 Carried forward from the prior epic decisions (2026-11-28, 2026-12-01, 2026-12-07, 2026-12-12):
 - Run safety checks on `klaw` and liveness/fairness checks on `klaw::live` in `cargo nextest`; fix small non-breaking root causes inline and file reproducible fix quests for larger counterexamples.
 - Assert a reachability witness for each invariant and liveness property so checks cannot pass vacuously.

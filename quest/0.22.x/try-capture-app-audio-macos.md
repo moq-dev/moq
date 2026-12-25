@@ -60,7 +60,6 @@ Public API: none. Wire: none.
 
 ## Waiting
 
-- moq-dev/moq: https://github.com/moq-dev/moq/pull/13381 to merge (ships `--app-audio` and `capture::Source::App` on macOS). Check via `gh pr view -R moq-dev/moq 13381 --json state,mergedAt`.
 - Maintainer (action): grant Screen Recording permission to the terminal on `mini` (or run the four checks on a permitted Mac) and confirm whether to promote per-app audio. Verify by checking off the maintainer's confirmation here and deleting this quest (or filing a bug if silent-open or browser helper audio fails).
 
 ## Closes

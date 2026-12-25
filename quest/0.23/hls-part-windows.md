@@ -66,7 +66,7 @@ Public API: additive `moq_hls::export::Resource::Part`, which an embedder that a
 
 ## Related
 
-- [Keep LL-HLS predecessor parts across rendition replacements](/quest/0.22.x/hls-ll-hls-replacement-parts.md) - fixes the same replacement behavior in the current part index; fixed part windows must also keep a predecessor's open windows listed
+- [Keep LL-HLS predecessor parts across rendition replacements](/quest/0.22.0/hls-ll-hls-replacement-parts.md) - fixes the same replacement behavior in the current part index; fixed part windows must also keep a predecessor's open windows listed
 - [VOD and range HLS playlists over an archive](/quest/0.22.x/hls-archive-vod.md) - its marker probe by frame size becomes the pause rule above
 - [Delete MPEG-DASH MPD export from moq-hls](/quest/0.23/delete-hls-dash.md) - edits the same exporter
 - [Keep HLS playlists linear in the catalog](/quest/0.24/hls-master-size.md) - counts part URLs too

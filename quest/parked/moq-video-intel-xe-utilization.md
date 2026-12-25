@@ -37,7 +37,6 @@ Public API: none (`Monitor::snapshot` already exposes `Device::utilization`). Wi
 
 ## Waiting
 
-- moq-dev/moq: https://github.com/moq-dev/moq/pull/13388 to merge (ships `moq_video::gpu::Monitor` and `gpu/i915.rs`). Check via `gh pr view -R moq-dev/moq 13388 --json state,mergedAt`.
 - Maintainer (PC): provide a Linux host running the Intel `xe` DRM driver (with GuC >= 1.14.1 and `CAP_PERFMON` or root) to verify `just rs gpu`. Check by running `ls -d /sys/bus/event_source/devices/xe_*` on the host.
 
 ## Closes

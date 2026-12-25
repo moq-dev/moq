@@ -10,6 +10,8 @@ Non-goals: changing non-low-latency playlist continuity, replacing the part inde
 
 Culprit: [#13757](https://github.com/moq-dev/moq/pull/13757) (low-latency HLS part index).
 
+Decided 2026-12-24 (maintainer, `/quest-plan` agent-DX audit): ✅ promoted from `0.22.x` to `0.22.0` alongside [split-hls-rendition](/quest/0.22.0/split-hls-rendition.md) now that the sibling LL-HLS continuity bugs (`#13767`, `#13769`–`#13772`) have merged in [moq-dev/moq#13779](https://github.com/moq-dev/moq/pull/13779) and [moq-dev/moq#13780](https://github.com/moq-dev/moq/pull/13780) (rejected: leaving in `0.22.x`).
+
 ### Problem
 
 When a rendition is replaced (new track or config under the same playlist URI) on a server with `low_latency: true`, the replacement starts with an empty `parts::Index`, causing already-listed parts of the predecessor to disappear (violating RFC 8216bis sections 6.2.1 and 6.2.2):
@@ -35,7 +37,7 @@ When a rendition is replaced (new track or config under the same playlist URI) o
 - Add paused-clock tests beside `rs/moq-hls/src/server/routes/tests/continuity.rs` with `low_latency: true` covering both cases from [#13768](https://github.com/moq-dev/moq/issues/13768):
   - **Open segment across replacement**: segment 1 is open with parts and a preload hint, the rendition is replaced by a new track (including an inline-codec replacement such as `avc3` whose own init is not yet built), and both the listed parts/preload hint stay intact and a blocking reload (`_HLS_msn=1&_HLS_part=2`) resolves promptly as frames arrive on the old track before it closes.
   - **Evicted completed segment across replacement**: a recent listed segment's group is evicted while upstream refill is held pending, the rendition is replaced, and the evicted segment keeps its listed parts immediately alongside the newer segments.
-- Verify the sibling LL-HLS continuity fix PR covering `#13767`, `#13769`, `#13770`, and `#13771` (which lands first with small overlap in `parts.rs` and `rendition.rs`, not a hard blocker).
+- Confirm compatibility with the already-merged LL-HLS continuity fixes in [moq-dev/moq#13779](https://github.com/moq-dev/moq/pull/13779) and [moq-dev/moq#13780](https://github.com/moq-dev/moq/pull/13780) (`PartTarget`, `parts.rs` relabel fallback, `open.broken`).
 - Run `just ci` and `just rs hls-conformance`.
 
 Public API: none. Wire: none.
@@ -46,6 +48,7 @@ Public API: none. Wire: none.
 
 ## Related
 
+- [Split moq-hls export/rendition.rs into domain submodules](/quest/0.22.0/split-hls-rendition.md) - zero-behavior-change decomposition of `rs/moq-hls/src/export/rendition.rs`
 - [List HLS parts as fixed time windows, cut on request](/quest/0.23/hls-part-windows.md) - removes the part index (settling evicted-segment lookups), and must also keep a predecessor's open segment windows listed across replacements
 - [Keep removed live HLS segments servable for a grace period](/quest/0.22.0/hls-segment-removal-grace.md) - also touches `Rendition::lineage` retention in `rs/moq-hls/src/export/rendition.rs`
 - [Read catalog history on every live HLS export](/quest/0.22.x/hls-live-config-history.md) - overlaps in `rs/moq-hls/src/export/rendition.rs` around live rendition startup and predecessor handovers

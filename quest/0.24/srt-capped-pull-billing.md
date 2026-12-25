@@ -15,9 +15,9 @@ Decided 2026-12-22 (maintainer, 0.22 release audit): ✅ reject the 2026-12-22 A
 
 Public API: none (re-evaluate after `kodecs-mpegts`). Wire: none.
 
-## Waiting
+## Required
 
-- moq-dev/moq: [moq-dev/moq#13093](https://github.com/moq-dev/moq/pull/13093) merges to `main` (edits `rs/moq-mux/src/container/ts/export.rs`; check with `gh pr view 13093 -R moq-dev/moq --json state`)
+- [Adopt kodecs-mpegts in moq-mux](/quest/0.24/kodecs-mpegts.md) - settles the `moq-mux` TS exporter boundary before billing is wired
 
 ## Closes
 
