@@ -38,7 +38,7 @@ to the runner's Compose file, which the harness applies when `docker` is
 Podman: no interface names, no memlock limit, and no SELinux labels on the
 bind mounts.
 
-Nightly runs one job per peer (`.github/workflows/quic-interop.yml`), and a
+Nightly runs one job per peer and role (`.github/workflows/quic-interop.yml`), and a
 branch that changes kuic can run the same workflow by hand:
 `gh workflow run quic-interop.yml --ref <branch>`. A failed
 cell keeps the runner's logs, pcaps, TLS key logs, and kuic's own log in
