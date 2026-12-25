@@ -1,39 +1,47 @@
-# [M] Browser Acoustic Echo Cancellation via wasm32 Sonora AEC3 AudioWorklet
+# [M] Browser Acoustic Echo Cancellation via wasm32 kodecs-aec AudioWorklet
 
 ## Goal
 
-`@moq/publish` and `@moq/watch` provide deterministic, cross-browser Acoustic Echo Cancellation (AEC3, noise suppression, and AGC2) without relying on `RTCPeerConnection` by running `rs/moq-audio`'s pure-Rust Sonora `aec::Processor` inside a browser `AudioWorklet` compiled with standard Rust `wasm32-unknown-unknown` / `wasm-bindgen` tooling (`+simd128`), wired directly to a public played-audio PCM output tap on `@moq/watch`'s `Emitter`, alongside an opt-in browser system-AEC mode (`echoCancellation: "all"`). Verified in Chromium, Firefox, and Safari with a synthetic room-impulse-response (RIR) double-talk test enforcing ERLE and false-barge-in floors. Non-goals: using `rust2-wasm`, parking on `kixel-ai/rattle2`'s WasmGC spike, shipping a standalone `@moq/aec` npm package, or blocking non-AEC Voice AI benchmarks on this quest.
+`@moq/publish` provides deterministic, cross-browser `"builtin"` Acoustic Echo Cancellation (AEC3, noise suppression, and AGC2) without relying on `RTCPeerConnection` by running `moq-dev/kodecs`'s native-Rattle `kodecs-aec` inside a browser `AudioWorklet` (`wasm32` `+simd128`), consuming the cross-context played-audio reference tap from [`browser-audio-tap-and-system-aec.md`](/quest/0.24/browser-audio-tap-and-system-aec.md) with drift-tolerant delay estimation. Verified in Chromium, Firefox, and Safari with a synthetic room-impulse-response (RIR) double-talk test enforcing ERLE and false-barge-in floors. Non-goals: shipping a throwaway `sonora` `wasm-bindgen` bridge, sharing one `AudioContext` between playback and capture, shipping browser Opus in-band FEC, adding browser Opus PLC before [`replace-libav-with-kodecs-wasm.md`](/quest/0.24/replace-libav-with-kodecs-wasm.md) lands, shipping a standalone `@moq/aec` npm package, or blocking non-AEC Voice AI benchmarks on this quest.
 
 ## Plan
 
-Decided 2026-12-25 (maintainer, `/quest-import` of [moq-dev/moq#13782](https://github.com/moq-dev/moq/issues/13782), superseding the 2026-12-18 `rust2` Phase 2 plan): ✅ retarget browser Wasm Sonora AEC3 onto standard Rust `wasm32-unknown-unknown` / `wasm-bindgen` tooling with opt-in `echoCancellation: "all"`, keeping the exact same Sonora AEC3 engine across native Rust, `moq-ffi` mobile bindings, and browsers without waiting on `rattle2` (rejected: parking behind `kixel-ai/rattle2`'s WasmGC spike [`quest/m14/mir2wasmgc-spike.md`](https://github.com/kixel-ai/rattle2/blob/main/quest/m14/mir2wasmgc-spike.md); dropping `browser-wasm-aec`; standalone `@moq/aec` npm package).
+Decided 2026-12-25 (maintainer, `/quest-import` of [moq-dev/moq#14139](https://github.com/moq-dev/moq/issues/14139), superseding the earlier `sonora` `wasm-bindgen` plan following [moq-dev/bench#182](https://github.com/moq-dev/bench/pull/182)):
 
-Decided 2026-12-24 (maintainer, `/quest-import` of [moq-dev/moq#13805](https://github.com/moq-dev/moq/issues/13805)): ✅ fold the public played-audio PCM output tap requirement from `#13805` into this quest (alongside splitting voice turn-end flush into `Audio.Encoder.flush()` (done), folding Node/Bun headless audio into [`/quest/0.23/agent/js.md`](/quest/0.23/agent/js.md), and dropping codec backend name stats because WebCodecs does not expose which implementation ran), anchored post-gain on `@moq/watch`'s `Emitter` (after its volume/mute/fade `GainNode` at `js/watch/src/audio/emitter.ts:74-80`, complementing pre-gain `player.audio.out.root` at `js/watch/src/audio/decoder.ts:77-80`) with an audio-thread worklet path and a main-thread `Fanout`-style API matching `#11884` layered on top (rejected: keeping `@moq/publish`/`@moq/watch` browser-only without Node/Bun support in the agent quest, or creating a standalone headless audio package).
+1. ✅ **Retarget browser WASM AEC onto `kodecs-aec`** ([moq-dev/kodecs#582](https://github.com/moq-dev/kodecs/issues/582)) instead of building a throwaway `sonora` `wasm-bindgen` wrapper. Split the unblocked played-audio PCM tap (`@moq/watch`) and `echoCancellation: "all"` system-AEC mode (`@moq/publish`) into [`browser-audio-tap-and-system-aec.md`](/quest/0.24/browser-audio-tap-and-system-aec.md) so `## Waiting` here blocks only the `kodecs-aec` integration.
+2. ✅ **Resolve the `AudioContext` conflict with [`browser-shared-audio-mixer.md`](/quest/0.24/browser-shared-audio-mixer.md)**: playback and capture never share an `AudioContext` because capture needs its own `sampleRate` and `sinkId: { type: "none" }` (`js/publish/src/audio/capture.ts:408-431`) and Chromium desktop captures via `MediaStreamTrackProcessor` (`js/publish/src/audio/capture.ts:244-250, 313-405`). Consume the post-gain played-audio reference bridged over a lock-free `SharedArrayBuffer` ring when `crossOriginIsolated` is true (with a pooled transferable `MessageChannel` fallback when it is not), and run drift-tolerant delay estimation because playback and capture run on independent clocks.
+3. ✅ **Drop browser Opus in-band FEC and hold browser Opus PLC**: 100 ms reliable groups (`Container.JOIN` in `js/hang/src/container/track.ts:29`) lose whole groups rather than single packets, so in-band FEC rarely helps, and `@moq/watch` already marks holes (`js/watch/src/audio/ring-buffer.ts:273-278`) and fades around them (`js/watch/src/audio/renderer.ts:68-74`). Hold browser Opus PLC until [`replace-libav-with-kodecs-wasm.md`](/quest/0.24/replace-libav-with-kodecs-wasm.md) lands `kodecs-opus` WASM.
 
 Implementation steps:
 
-- **Compile `moq-audio::aec::Processor` via standard Rust `wasm32-unknown-unknown` + `wasm-bindgen`:**
-  - Build a thin `wasm32-unknown-unknown` / `wasm-bindgen` bridge (using `moq-audio` with default pure-Rust features, no `cpal`/`tokio` device dependencies, and `+simd128` + `wasm-opt`) exposing `moq_audio::aec::{Config, Processor, Stats, Stream}` with zero per-quantum heap allocations inside `AudioWorkletGlobalScope`.
-  - Initialize the Wasm module synchronously inside `AudioWorkletGlobalScope` (passing a compiled `WebAssembly.Module` or raw bytes from the main thread and avoiding `TextDecoder`/`fetch`/DOM globals unavailable in worklets), and bundle it cleanly inside `@moq/publish`.
-- **Public PCM output tap, far-end reference & capture worklet integration (`@moq/watch` + `@moq/publish`):**
-  - Expose an opt-in public post-gain played-audio PCM tap on `@moq/watch`'s `Emitter` (tapped after `Emitter`'s volume/mute/fade `GainNode` at `js/watch/src/audio/emitter.ts:74-80` so it reflects what the speaker actually plays, complementing pre-gain `player.audio.out.root` at `js/watch/src/audio/decoder.ts:77-80`). Provide a two-tier surface:
-    1. **Audio-thread path:** a shared `AudioContext` / worklet-side tap node or bus that delivers post-gain 10 ms 48 kHz render-reference frames plus per-quantum render timing and `missing`-sample metadata directly on the audio thread in lockstep with playback, serving both `@moq/publish`'s Sonora AEC3 worklet (sharing the `AudioContext` instead of posting PCM over the main thread) and audio-thread test harnesses (`test/audio-quality`'s `tap-worklet.ts`, `test/interop`'s `gap-worklet.js`, and `moq-dev/bench`'s `adapters/voice-moq-js/page.js:175-188`), allowing the private `Symbol.for("@moq/watch/rendered")` hook (`js/watch/src/audio/render-worklet.ts:7`) to be retired.
-    2. **Main-thread API:** a `Fanout`-style played-PCM frames output (matching `#11884`'s owned video frames pattern) layered on top of the audio-thread tap for page code and non-worklet callers.
-  - Wire the Sonora AEC3 worklet into `@moq/publish`'s audio capture pipeline, with an explicit behavior-oriented config enum choosing between `"builtin"` (Sonora AEC3, default when paired with a far-end tap), `"system"` (`getUserMedia` `echoCancellation: "all"`), and `"off"` (headsets/benchmarks), avoiding target-coupled names like `"wasm"`.
-  - Surface live `aec::Stats` (ERLE, delay estimate) through reactive `@moq/signals` outputs matching `js/AGENTS.md`.
+- **Integrate `kodecs-aec` WASM inside `@moq/publish`'s capture/AEC worklet:**
+  - Load `kodecs-aec` (`wasm32` `+simd128`) synchronously inside `AudioWorkletGlobalScope` (passing a compiled `WebAssembly.Module` or raw bytes from the main thread, zero per-quantum heap allocations, and no `TextDecoder`/`fetch`/DOM globals), bundled cleanly inside `@moq/publish`.
+  - Feed the bridged far-end reference ring from [`browser-audio-tap-and-system-aec.md`](/quest/0.24/browser-audio-tap-and-system-aec.md) and near-end capture (whether from `capture-worklet.ts` or Chromium's `MediaStreamTrackProcessor` path in `js/publish/src/audio/capture.ts:244-250, 313-405`) into `kodecs-aec` with drift-tolerant delay estimation across the independent playback and capture clocks.
+  - Enable `"builtin"` (default when paired with a far-end tap) on `@moq/publish`'s AEC config enum and surface live AEC stats (ERLE, delay estimate) through reactive `@moq/signals` outputs matching `js/AGENTS.md`.
 - **Synthetic-RIR double-talk verification:**
   - Add an automated browser test (Chromium, Firefox, WebKit) that convolves `@moq/watch`'s far-end speech output through a deterministic room impulse response + speaker-to-mic delay, mixes it with near-end user speech, feeds it into `@moq/publish`, and asserts ERLE gain and near-zero false barge-in triggers.
-  - Ensure `moq-dev/bench` `m2`'s RIR-AEC adapter row ([moq-dev/bench#8](https://github.com/moq-dev/bench/issues/8), [moq-dev/bench#9](https://github.com/moq-dev/bench/issues/9)) can toggle and verify both raw browser baseline and Wasm Sonora AEC3.
+  - Ensure `moq-dev/bench` `m2`'s RIR-AEC adapter row ([moq-dev/bench#8](https://github.com/moq-dev/bench/issues/8), [moq-dev/bench#9](https://github.com/moq-dev/bench/issues/9)) can toggle and verify both raw browser baseline and Wasm `kodecs-aec`.
 
-Public API: additive AEC configuration/stats on `@moq/publish` and public played-audio PCM output tap on `@moq/watch`. Wire: none.
+Public API: additive `"builtin"` AEC mode and reactive AEC stats on `@moq/publish`. Wire: none.
+
+## Waiting
+
+- moq-dev/kodecs: [moq-dev/kodecs#582](https://github.com/moq-dev/kodecs/issues/582) (native-Rattle `kodecs-aec` providing AEC3, NS, AGC2, and soft-knee limiter for `wasm32`) lands and is consumable in `@moq/publish`.
+
+## Required
+
+- [Share one playback AudioContext, mixer AudioWorklet, and lock-free audio ring](/quest/0.24/browser-shared-audio-mixer.md) - supplies the shared playback mixer reference-tap hook (SAB ring / `MessageChannel` fallback)
+- [Public played-audio PCM output tap and system AEC mode](/quest/0.24/browser-audio-tap-and-system-aec.md) - exposes the public post-gain reference tap and `@moq/publish` AEC config surface
 
 ## Closes
 
-- [#13805](https://github.com/moq-dev/moq/issues/13805)
+- [#14139](https://github.com/moq-dev/moq/issues/14139)
 
 ## Related
 
-- [Implement the @moq/agent TypeScript package](/quest/0.23/agent/js.md) - sibling split from `#13805` (Node/Bun headless audio support)
-- [Expose zero-copy GPU surfaces and moq-audio AEC/bus in moq-ffi](/quest/0.24/mobile-sdk/ffi-surfaces-and-aec.md) - native/mobile FFI exposure of the same Sonora AEC3 engine
+- [Replace @moq/libav with pure-Rust kodecs-opus and kodecs-aac WASM](/quest/0.24/replace-libav-with-kodecs-wasm.md) - prerequisite before revisiting browser Opus PLC
+- [Lookahead limiter on native playback mixer](/quest/0.22.x/playback-mixer-limiter.md) - native playback mixer limiter split from `#14139`
+- [Expose zero-copy GPU surfaces and moq-audio AEC/bus in moq-ffi](/quest/0.24/mobile-sdk/ffi-surfaces-and-aec.md) - native/mobile FFI exposure of the AEC engine
 - [moq-dev/bench#8](https://github.com/moq-dev/bench/issues/8) - `m2` RIR-AEC benchmark grader
 - [moq-dev/bench#9](https://github.com/moq-dev/bench/issues/9) - `m2` browser MoQ Voice AI adapter
+- [moq-dev/bench#182](https://github.com/moq-dev/bench/pull/182) - rejected `sonora` `wasm-bindgen` stopgap in favor of `kodecs-aec`

@@ -22,6 +22,8 @@ Decided 2026-12-25 (maintainer, `/quest-plan` runtime 10x perf): ✅ use a share
 1. **Page-singleton refcounted playback `AudioContext` & multi-track mixer `AudioWorkletNode` (`@moq/watch`)**:
    - Store the refcounted playback `AudioContext` singleton on `globalThis[Symbol.for("@moq/watch/audio-context")]` (matching `js/browser/src/libav.ts:12`, so multiple bundled copies share one instance) and keep it scoped strictly to `@moq/watch` playback; close it cleanly when the last playback consumer releases it.
    - Mix all active `Audio.Decoder` tracks inside one `AudioWorkletNode` with per-track linear gain/mute ramps inside the worklet (used by `Emitter` by default, eliminating *N* `AudioWorkletNode`s and *N* `GainNode`s).
+   - Add a transparent soft-knee master limiter on the shared mixer output stage before `AudioContext.destination`: `<moq-watch>` rejects `volume > 1` (`js/watch/src/element.ts:48-50, 679-683`), but summing multiple concurrent peers can still exceed full scale, and [moq-dev/hang.live#253](https://github.com/moq-dev/hang.live/issues/253) tracks >100% per-peer gain.
+   - Expose a post-limiter, post-gain reference-tap hook on the mixer worklet that streams played PCM into a lock-free `SharedArrayBuffer` ring when `crossOriginIsolated` is true (with a pooled transferable `MessageChannel` fallback when it is not) so [`browser-wasm-aec.md`](/quest/0.24/browser-wasm-aec.md) can feed `@moq/publish`'s capture/AEC worklet without sharing the playback `AudioContext`.
    - Keep `Audio.Decoder.out.context` pointing to the shared playback singleton. Only materialize a dedicated per-stream output/tap `AudioNode` (e.g. multi-output channel tap or dedicated node) when an external subscriber observes `out.root` (preserving custom per-stream Web Audio visualizers/graphs with zero cost when unused).
 2. **Optional lock-free `SharedArrayBuffer` ring + batched transferable `MessageChannel` fallback**:
    - When `globalThis.crossOriginIsolated && typeof SharedArrayBuffer === "function"`, back each track's PCM queue and playhead/clock/telemetry counters with a pre-allocated `SharedArrayBuffer` ring (written via `Atomics.store`/`Atomics.load`, zero `postMessage` and zero per-frame `Float32Array` GC). Compatible with future worker-driven decoders writing directly into the SAB while the single main-thread mixer worklet reads it.
@@ -33,3 +35,10 @@ Decided 2026-12-25 (maintainer, `/quest-plan` runtime 10x perf): ✅ use a share
 4. **Verify**: Extend `bench/browser` (`just bench-browser`) with a 16-participant audio fanout + capture scenario measuring audio thread count, IPC messages/sec, GC/heap allocations, and underruns both with and without `crossOriginIsolated`, plus `just check`.
 
 Public API: additive/backwards-compatible (`Audio.Decoder.out.context` returns the shared playback singleton; `out.root` remains available lazily). Wire: none.
+
+## Related
+
+- [#14139](https://github.com/moq-dev/moq/issues/14139) - reference-tap hook for independent-context AEC and browser master soft-knee limiter
+- [Browser Acoustic Echo Cancellation via wasm32 kodecs-aec AudioWorklet](/quest/0.24/browser-wasm-aec.md) - consumes the post-limiter reference tap over SAB ring / `MessageChannel`
+- [Lookahead limiter on native playback mixer](/quest/0.22.x/playback-mixer-limiter.md) - native playback mixer counterpart
+- [moq-dev/hang.live#253](https://github.com/moq-dev/hang.live/issues/253) - per-peer >100% gain boost in hang.live

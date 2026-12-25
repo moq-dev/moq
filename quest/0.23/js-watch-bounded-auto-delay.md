@@ -39,15 +39,21 @@ Decided 2026-12-24 (maintainer, `/quest-import` of
   by optional `min` and `max` (and `{}` equivalent to `"auto"`).
 - Validate bounds loudly when invalid (`min > max`, `min > DELAY_MAX`, or
   `max > DELAY_MAX`) rather than silently swapping or clamping invalid inputs.
-- In `Sync.#runDelay` (`js/watch/src/sync.ts:770-806`):
+- In `Sync.#runDelay` (`js/watch/src/sync.ts:772-809`):
   - Recognize both `"auto"` and the `{ min?, max? }` object form as automatic
     mode (passing `auto = !dvr && isAuto` to `this.#clock.setDelay(...)`).
   - Leave each track's estimator (`js/hang/src/container/jitter.ts`) untouched;
-    apply bounds once on the **final shared delay** after folding all tracks'
+    `Sync.#runDelay` takes the largest target across all tracks and applies
+    bounds once on the **final shared delay** after folding all tracks'
     `parts.network`, `parts.extra`, and inter-track `offset`:
     - Floor at `min` when set (`delay = delay.max(min)`).
     - Cap at `max` (clamped by `DELAY_MAX`) when set
       (`delay = delay.min(cap)` and `network = network.min(cap)`).
+  - **Conferencing A/V delay decoupling (folded from [#14141](https://github.com/moq-dev/moq/issues/14141))**:
+    because `Sync.#runDelay` takes the largest target across tracks, setting
+    `{ max }` caps the shared playout delay even when video stalls or requests
+    a larger target, keeping audio delay within `max` while late video skips
+    past the capped schedule without needing a separate per-track delay mode.
   - **Precedence when `max` is below publisher-advertised jitter**: `max` wins
     over the estimator's target, publisher-advertised catalog `jitter`, catalog
     `delay`, and inferred inter-track offset. `out.delay` is capped at `max`
@@ -83,6 +89,9 @@ Decided 2026-12-24 (maintainer, `/quest-import` of
   - `{ max }` below measured jitter and publisher-advertised catalog `jitter`
     caps `sync.out.delay` at `max` while preserving `sync.out.maxDelay` as
     `capped_delay + lookahead` (both with zero and nonzero `lookahead`).
+  - Stalled/lagging video track beside healthy audio with `{ max }` set keeps
+    audio playout delay within `max` while late video skips past the capped
+    schedule.
   - `{ min, max }` clamps on both sides; invalid `min > max` or bounds above
     `DELAY_MAX` throw.
 - Add audio decoder tests in `js/watch/src/audio/decoder.test.ts` verifying
@@ -97,3 +106,8 @@ Public API: breaking widening of `@moq/watch` `Delay` (and `<moq-watch>` `delay`
 ## Closes
 
 - [#13803](https://github.com/moq-dev/moq/issues/13803)
+
+## Related
+
+- [#14141](https://github.com/moq-dev/moq/issues/14141) - conferencing A/V delay decoupling folded into `{ max }` bound
+- [Follow bandwidth grants by default in Opus encoders](/quest/0.22.x/adaptive-opus-bitrate.md) - sibling quest closing `#14141`
