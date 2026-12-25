@@ -71,7 +71,7 @@ impl Live {
 		let (catalog, _, _track, mut media) =
 			publish_video(&mut broadcast.broadcast().clone(), video_config(), timed());
 		frames(&mut media, 0, 2_800);
-		let server = Server::new(origin.consume(), Default::default());
+		let server = Server::new(origin.consume(), low_latency());
 		let app = server.router();
 		wait_listed(&app, &format!("/live/@{AT}/video/video0/media.m3u8"), ".0.m4s").await;
 		let tag = server

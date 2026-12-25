@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `server::Config::low_latency` serves live media playlists as Low-Latency HLS: parts, blocking reloads, delta updates and rendition reports. It is off by default, so playlists stay classic HLS and ignore `_HLS_*` directives. Turning it on fetches recent segments to index their parts, and a cache in front must key playlists by the full query.
+
 ### Changed
 
 - Rendering a master playlist, following rendition changes, and waiting on `include`s cost less for a catalog with many renditions or includes. The playlists are unchanged.

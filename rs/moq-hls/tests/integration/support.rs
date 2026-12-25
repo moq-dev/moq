@@ -90,6 +90,11 @@ impl Pair {
 		Server::new(self.subscriber.consume(), Default::default())
 	}
 
+	/// [`server`](Self::server), opted into Low-Latency HLS.
+	pub fn low_latency(&self) -> Server {
+		Server::new(self.subscriber.consume(), low_latency(Default::default()))
+	}
+
 	/// Everything the publisher's session served so far.
 	pub fn served(&self) -> moq_net::stats::Traffic {
 		let mut total = moq_net::stats::Traffic::default();
@@ -103,6 +108,13 @@ impl Pair {
 	pub fn disconnect(&mut self) {
 		drop(self.server.take().expect("connected"));
 	}
+}
+
+/// A server running `export` that opted into Low-Latency HLS.
+pub fn low_latency(export: moq_hls::export::Config) -> moq_hls::server::Config {
+	let mut config = moq_hls::server::Config::from(export);
+	config.low_latency = true;
+	config
 }
 
 fn origin(config: moq_net::origin::Config) -> moq_net::origin::Producer {

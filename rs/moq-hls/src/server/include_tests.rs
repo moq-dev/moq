@@ -8,7 +8,7 @@ use moq_mux::catalog::hang::Catalog;
 use moq_net::{Identity, Timestamp, track};
 use tower::ServiceExt;
 
-use super::{READY_TIMEOUT, Server};
+use super::{Config, READY_TIMEOUT, Server};
 use crate::export::{Kind, Route, include::Lookup};
 
 struct Published {
@@ -646,7 +646,13 @@ async fn an_ended_include_does_not_wait_forever_for_its_last_cut() {
 	let (root_url, child_url) = (crate::export::token(&root), crate::export::token(&child));
 	let _parent = publish(&origin, "room/live", &root, &parent_catalog());
 	let include = publish(&origin, "room/ladder", &child, &catalog());
-	let server = Server::new(origin.consume(), Default::default());
+	let server = Server::new(
+		origin.consume(),
+		Config {
+			low_latency: true,
+			..Default::default()
+		},
+	);
 	let prefix = format!("@{root_url}/include/rung%2Fa/video/same/@{child_url}");
 	master(&server, &prefix, true).await;
 	frames(&include.video, 0);
@@ -684,7 +690,13 @@ async fn listing_is_catalog_only_and_requests_own_the_lazy_media_lifetime() {
 	let mut child_catalog = catalog();
 	child_catalog.audio.renditions.get_mut("sound").unwrap().track = Some("audio".into());
 	let include = publish(&origin, "room/ladder", &child, &child_catalog);
-	let server = Server::new(origin.consume(), Default::default());
+	let server = Server::new(
+		origin.consume(),
+		Config {
+			low_latency: true,
+			..Default::default()
+		},
+	);
 	let prefix = format!("@{root_url}/include/rung%2Fa");
 	let listed = master(&server, &prefix, true).await;
 	assert!(listed.contains(&format!("@{root_url}/video/same/media.m3u8?jwt=viewer")));

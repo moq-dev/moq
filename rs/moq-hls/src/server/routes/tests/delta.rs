@@ -149,7 +149,11 @@ impl Live {
 			window: WINDOW,
 			..Default::default()
 		};
-		let app = Server::new(origin.consume(), export.into()).router();
+		let config = crate::server::Config {
+			export,
+			..low_latency()
+		};
+		let app = Server::new(origin.consume(), config).router();
 		Self {
 			_origin: origin,
 			_broadcast: broadcast,

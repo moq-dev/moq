@@ -47,7 +47,7 @@ If `AudioDecoder` is missing, the player loads `@moq/libav` for Opus and AAC.
 Without `VideoDecoder`, serve [classic HLS](/bin/hls) with `moq export hls`,
 or build a native app with the [Swift SDK](/lib/swift/) on iOS 16+.
 The exporter needs a declared join interval and player-compatible codecs.
-It serves classic and low-latency HLS playlists.
+It serves classic HLS playlists, or low-latency ones with `--low-latency`.
 
 **WebRTC** ships in major desktop and mobile browsers, including Safari.
 On smart TVs and consoles, check the specific model for WebRTC or the APIs

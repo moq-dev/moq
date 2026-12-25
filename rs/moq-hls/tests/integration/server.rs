@@ -189,6 +189,86 @@ fn avc_frame(second: u64) -> moq_mux::container::Frame {
 	.with_keyframe(key)
 }
 
+/// A live playlist is classic HLS by default: it reads no media, lists no Low-Latency tag, and
+/// ignores a player's reload directives, however malformed. Opting in brings all of them back.
+#[tokio::test(start_paused = true)]
+async fn a_live_playlist_is_classic_unless_low_latency() {
+	const TAGS: [&str; 6] = [
+		"#EXT-X-PART:",
+		"#EXT-X-PART-INF:",
+		"#EXT-X-PRELOAD-HINT:",
+		"#EXT-X-SERVER-CONTROL:",
+		"#EXT-X-RENDITION-REPORT:",
+		"#EXT-X-SKIP:",
+	];
+	for opted in [false, true] {
+		let pair = Pair::connect().await;
+		// Listed from metadata alone, unlike an inline codec, whose every group is read for its init.
+		let mut publisher = Publisher::with_video(&pair.publisher, "live", Default::default(), avc::avc1());
+		let track = publisher.route.broadcast().create_track("video1", timed()).unwrap();
+		let mut sibling = publisher
+			.catalog
+			.reserve()
+			.video(
+				track,
+				moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
+				avc::avc1(),
+			)
+			.unwrap();
+		// Enough whole segments that a delta update would skip some.
+		for second in 0..67 {
+			publisher.media.as_mut().unwrap().write(avc_frame(second)).unwrap();
+			sibling.write(avc_frame(second)).unwrap();
+		}
+		let mut export = moq_hls::export::Config::default();
+		export.window = Duration::from_secs(64);
+		let mut config = moq_hls::server::Config::from(export);
+		config.low_latency = opted;
+		let app = moq_hls::Server::new(pair.subscriber.consume(), config).router();
+		let media = media_uri(&app, "live").await;
+		// The manifest lists the grid without reading a segment.
+		listed(&app, "/live/manifest.mpd", "<S t=\"60000\"").await;
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		let before = pair.served();
+
+		let plain = get(&app, &format!("{media}?jwt=viewer")).await;
+		// Index the sibling too, so a report has a part to name.
+		get(&app, &media.replace(TRACK, "video1")).await;
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		let after = pair.served();
+		assert_eq!(plain.status(), StatusCode::OK);
+		let read = after.subscriptions_started + after.fetches - before.subscriptions_started - before.fetches;
+		assert_eq!(
+			read > 0,
+			opted,
+			"low latency {opted}: the playlists read media {read} times"
+		);
+
+		let skip = get(&app, &format!("{media}?jwt=viewer&_HLS_skip=YES")).await;
+		let skip = String::from_utf8(skip.into_body().to_vec()).unwrap();
+		let plain = String::from_utf8(plain.into_body().to_vec()).unwrap();
+		if opted {
+			for tag in TAGS {
+				assert!(skip.contains(tag), "{tag} is missing: {skip}");
+			}
+			continue;
+		}
+		assert!(plain.contains("#EXT-X-VERSION:6\n"), "{plain}");
+		assert_eq!(numbers(&plain.replace("?jwt=viewer", "")), (0..16).collect::<Vec<_>>());
+		for tag in TAGS {
+			assert!(!plain.contains(tag), "{tag} is listed: {plain}");
+		}
+		assert_eq!(skip, plain);
+		for directives in ["_HLS_msn=16&_HLS_part=0", "_HLS_msn=99", "_HLS_part=bad"] {
+			let start = kio::clock::now();
+			let reload = get(&app, &format!("{media}?jwt=viewer&{directives}")).await;
+			assert_eq!(start.elapsed(), Duration::ZERO, "{directives} was held");
+			assert_eq!(reload.status(), StatusCode::OK, "{directives}");
+			assert_eq!(reload.body(), plain.as_bytes(), "{directives}");
+		}
+	}
+}
+
 /// The LL-HLS index warms the last three target durations (24 s). Keep one
 /// older segment cold and explicitly request one the index also reads.
 struct Tail {
@@ -201,7 +281,7 @@ impl Tail {
 	fn router(pair: &Pair) -> axum::Router {
 		let mut config = moq_hls::export::Config::default();
 		config.window = Duration::from_secs(28);
-		moq_hls::Server::new(pair.subscriber.consume(), config.into()).router()
+		moq_hls::Server::new(pair.subscriber.consume(), low_latency(config)).router()
 	}
 
 	async fn load(app: &axum::Router, media: &str) -> Self {

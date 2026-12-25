@@ -37,7 +37,19 @@ struct Ladder {
 	runtime: tokio::runtime::Runtime,
 }
 
-fn ladder(case: Case) -> Ladder {
+/// Viewers of a server that opted into Low-Latency HLS.
+fn low_latency(case: Case) -> Ladder {
+	let mut config = moq_hls::server::Config::default();
+	config.low_latency = true;
+	ladder(case, config)
+}
+
+/// Viewers of a server's default classic playlists.
+fn plain(case: Case) -> Ladder {
+	ladder(case, Default::default())
+}
+
+fn ladder(case: Case, config: moq_hls::server::Config) -> Ladder {
 	let runtime = tokio::runtime::Builder::new_current_thread()
 		.enable_all()
 		.start_paused(true)
@@ -83,7 +95,7 @@ fn ladder(case: Case) -> Ladder {
 	let mut publisher =
 		moq_json::snapshot::Producer::new(track, moq_json::snapshot::Config::default().with_deltas(false));
 	publisher.update(&catalog, Timestamp::ZERO).unwrap();
-	let server = Server::new(origin.consume(), Default::default());
+	let server = Server::new(origin.consume(), config);
 	for route in &routes {
 		assert_eq!(
 			runtime.block_on(server.respond(route, Request::default())).status(),
@@ -190,12 +202,12 @@ impl Ladder {
 	}
 }
 
-#[bench(args=cases(),setup=ladder)]
+#[bench(args=cases(),setup=low_latency)]
 fn held(ladder: &Ladder) {
 	ladder.run(true)
 }
 
-#[bench(args=cases(),setup=ladder)]
+#[bench(args=cases(),setup=plain)]
 fn classic(ladder: &Ladder) {
 	ladder.run(false)
 }

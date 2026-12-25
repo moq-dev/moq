@@ -85,7 +85,7 @@ async fn segments_match_their_manifests() {
 	let (_publication, mut catalog, mut import) = publish(&pair);
 	let mut config = moq_hls::export::Config::default();
 	config.window = WINDOW;
-	let server = Server::new(pair.subscriber.consume(), config.into());
+	let server = Server::new(pair.subscriber.consume(), low_latency(config));
 	let app = server.router();
 	let mut seen = Seen::default();
 
@@ -1031,7 +1031,7 @@ async fn live_parts_and_blocking_reload() {
 	write(&mut publisher, 0..=4200);
 	let mut export = moq_hls::export::Config::default();
 	export.window = Duration::from_secs(40);
-	let app = Server::new(origin.consume(), export.into()).router();
+	let app = Server::new(origin.consume(), low_latency(export)).router();
 	let uri = media_uri(&app, "live").await;
 	let response = get(&app, &uri).await;
 	let body = std::str::from_utf8(response.body()).unwrap();
@@ -1170,7 +1170,7 @@ async fn covered_gap_keeps_open_parts_numbered() {
 	for (second, keyframe) in [(0, true), (1, false), (2, false), (3, true), (4, false), (5, false)] {
 		write(&mut publisher, second, keyframe);
 	}
-	let app = Server::new(origin.consume(), Default::default()).router();
+	let app = Server::new(origin.consume(), low_latency(Default::default())).router();
 	let uri = media_uri(&app, "live").await;
 	let first = get(&app, &uri).await;
 	assert_eq!(first.status(), StatusCode::OK);

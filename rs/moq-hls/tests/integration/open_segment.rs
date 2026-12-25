@@ -154,7 +154,7 @@ async fn stays_timely(rtt: u64, length: u64) {
 	let rtt = Duration::from_millis(rtt);
 	let pair = Pair::distant(rtt).await;
 	let audio = Audio::new(&pair);
-	let app = pair.server().router();
+	let app = pair.low_latency().router();
 	let start = kio::clock::now();
 	let player = tokio::spawn(watch(app.clone(), start, SEGMENTS - 1));
 	let streamer = tokio::spawn(stream(app));
@@ -246,7 +246,7 @@ async fn rides_out(odd: Odd) {
 	let audio = Audio::new(&pair);
 	// Held, so a missing group may still land.
 	let requests = audio.track.requests();
-	let app = pair.server().router();
+	let app = pair.low_latency().router();
 	let start = kio::clock::now();
 	let player = tokio::spawn(watch(app.clone(), start, 3));
 
@@ -324,7 +324,7 @@ async fn a_dropped_group_does_not_hold_later_segments() {
 #[tokio::test(start_paused = true)]
 async fn a_takeover_ends_the_open_subscription() {
 	let pair = Pair::distant(Duration::from_millis(50)).await;
-	let server = pair.server();
+	let server = pair.low_latency();
 	let app = server.router();
 	let old = Audio::new(&pair);
 	let start = kio::clock::now();

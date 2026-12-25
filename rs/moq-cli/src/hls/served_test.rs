@@ -73,7 +73,7 @@ async fn only_the_named_broadcast_is_served() {
 	];
 	let _others = others.map(|name| publish(&origin, name, None));
 	let name = moq_net::Path::from_static("room/event");
-	let server = server(&origin.consume(), &name, Default::default()).unwrap();
+	let server = server(&origin.consume(), &name, Default::default(), false).unwrap();
 
 	let (status, master) = get(&server, "/room/event/master.m3u8").await;
 	assert_eq!(status, StatusCode::OK, "{master}");
@@ -100,8 +100,27 @@ async fn references_stay_within_the_session_root() {
 	let session = relay.scope("tenant", &moq_net::Prefixes::all()).unwrap();
 	let _event = publish(&session, "event", Some("../other/source"));
 	let name = moq_net::Path::from_static("event");
-	let server = server(&session.consume(), &name, Default::default()).unwrap();
+	let server = server(&session.consume(), &name, Default::default(), false).unwrap();
 
 	let (status, body) = get(&server, "/event/master.m3u8").await;
 	assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+/// Playlists are classic HLS unless `--low-latency` opts in.
+#[tokio::test(start_paused = true)]
+async fn low_latency_is_opt_in() {
+	let origin = moq_tokio::origin::spawn();
+	let _live = publish(&origin, "live", None);
+	let name = moq_net::Path::from_static("live");
+	for low_latency in [false, true] {
+		let server = server(&origin.consume(), &name, Default::default(), low_latency).unwrap();
+		let (status, master) = get(&server, "/live/master.m3u8").await;
+		assert_eq!(status, StatusCode::OK, "{master}");
+		let media = (master.lines())
+			.find(|line| line.ends_with("/media.m3u8"))
+			.expect("a variant");
+		let (status, playlist) = get(&server, &format!("/live/{media}")).await;
+		assert_eq!(status, StatusCode::OK, "{playlist}");
+		assert_eq!(playlist.contains("#EXT-X-PART-INF:"), low_latency, "{playlist}");
+	}
 }

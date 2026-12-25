@@ -113,7 +113,7 @@ impl Edge {
 				None,
 			)
 			.unwrap();
-		let server = Server::new(origin.consume(), Default::default());
+		let server = Server::new(origin.consume(), low_latency());
 		let app = server.router();
 		Self {
 			_origin: origin,

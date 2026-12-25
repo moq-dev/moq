@@ -81,7 +81,7 @@ async fn end_before_catalog_eof() {
 async fn the_final_playlist_keeps_its_last_parts() {
 	let pair = Pair::connect().await;
 	let mut publisher = Publisher::new(&pair.publisher, "live", Default::default());
-	let server = pair.server();
+	let server = pair.low_latency();
 	let app = server.router();
 
 	publisher.write(0, 15, 1);

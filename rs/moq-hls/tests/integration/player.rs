@@ -1,5 +1,5 @@
-//! Play live broadcasts through hls.js: the conformance ladder on a link between the two video
-//! rates, and a ladder cut on the segment grid at low latency on an unshaped link.
+//! Play live broadcasts through hls.js: the conformance ladder as classic HLS on a link between the
+//! two video rates, and a ladder cut on the segment grid at low latency on an unshaped link.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -165,7 +165,7 @@ async fn low_latency() {
 
 	let pair = Pair::connect().await;
 	let (_publication, mut catalog, mut import) = conformance::publish(&pair);
-	let server = pair.server();
+	let server = pair.low_latency();
 	let mut chunks = ts.chunks((4_000_000 / 8 / CHUNKS_PER_SECOND).next_multiple_of(188));
 	for chunk in chunks.by_ref().take(SEED * CHUNKS_PER_SECOND) {
 		import.decode(chunk).unwrap();

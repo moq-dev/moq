@@ -132,6 +132,13 @@ pub struct Config {
 	/// pointing back at `../source`, without serving those by request. A catalog then reaches any
 	/// broadcast in this scope, so grant no more than its viewers may see.
 	pub references: Option<moq_net::origin::Consumer>,
+	/// Serve live media playlists as Low-Latency HLS: parts, blocking reloads, delta updates and
+	/// rendition reports. Off by default, which serves classic HLS and ignores a player's
+	/// `_HLS_*` directives.
+	///
+	/// Requesting a playlist then fetches its recent segments to index their parts. A cache in
+	/// front must key playlists by the full query, as every reload carries its own directives.
+	pub low_latency: bool,
 }
 
 impl std::fmt::Debug for Config {
@@ -141,6 +148,7 @@ impl std::fmt::Debug for Config {
 			.field("export", &self.export)
 			.field("named", &self.named)
 			.field("references", &references)
+			.field("low_latency", &self.low_latency)
 			.finish()
 	}
 }

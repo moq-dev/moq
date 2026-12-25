@@ -60,6 +60,11 @@ pub struct ExportArgs {
 	#[usage(long, default = "16s")]
 	pub window: moq_tokio::cli::Duration,
 
+	/// Serve live playlists as Low-Latency HLS instead of classic HLS. Fetches recent segments to
+	/// index their parts, and needs any CDN in front to key playlists by the full query.
+	#[usage(long)]
+	pub low_latency: bool,
+
 	/// Browser CORS policy for the HLS listener.
 	#[usage(flatten)]
 	pub cors: crate::web::Cors,
@@ -295,7 +300,7 @@ pub async fn export(
 	config.catalog_format = catalog;
 	// Serving and recording share one server, which follows the publisher identities: a recording
 	// ends at what its identity listed once another takes the broadcast over.
-	let server = server(&origin, &path, config)?;
+	let server = server(&origin, &path, config, args.low_latency)?;
 
 	let tls = args.tls.into_config()?;
 	let listen = match (args.listen, &args.output) {
@@ -312,6 +317,10 @@ pub async fn export(
 			anyhow::ensure!(
 				args.cors.origin.is_empty(),
 				"`--cors-origin` only applies to `export hls --hls-listen`"
+			);
+			anyhow::ensure!(
+				!args.low_latency,
+				"`--low-latency` only applies to `export hls --hls-listen`"
 			);
 			None
 		}
@@ -352,12 +361,14 @@ fn server(
 	origin: &moq_net::origin::Consumer,
 	name: &moq_net::Path,
 	export: moq_hls::export::Config,
+	low_latency: bool,
 ) -> anyhow::Result<moq_hls::Server> {
 	let served = origin
 		.scope_exact("", std::slice::from_ref(name))
 		.with_context(|| format!("failed to scope origin to broadcast `{name}`"))?;
 	let mut config = moq_hls::server::Config::from(export);
 	config.references = Some(origin.clone());
+	config.low_latency = low_latency;
 	Ok(moq_hls::Server::new(served, config))
 }
 
@@ -501,6 +512,7 @@ pub(crate) mod test {
 			legacy_listen: None,
 			tls: Tls::default(),
 			window: std::time::Duration::from_secs(16).into(),
+			low_latency: false,
 			cors: Default::default(),
 		};
 		let origin = moq_tokio::origin::spawn();
@@ -568,6 +580,7 @@ pub(crate) mod test {
 			legacy_listen: None,
 			tls: Tls::default(),
 			window: std::time::Duration::from_secs(16).into(),
+			low_latency: false,
 			cors: Default::default(),
 		};
 		let format = Some(moq_mux::catalog::CatalogFormat::Msf);

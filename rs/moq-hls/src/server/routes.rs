@@ -224,6 +224,9 @@ async fn media(server: &Server, at: At<'_>, query: Option<&str>) -> Response {
 		Ok(found) => found,
 		Err(refusal) => return refusal.response(),
 	};
+	if !server.inner.config.low_latency {
+		return visit.answer(classic(&rendition, query).await);
+	}
 	let directives = if rendition.ended() {
 		None
 	} else {
@@ -313,8 +316,7 @@ async fn media(server: &Server, at: At<'_>, query: Option<&str>) -> Response {
 				}
 				m3u8((body, sources))
 			}
-			Ok(None) if rendition.is_minted() => refuse(Unserved::Minted),
-			Ok(None) => refused(StatusCode::NOT_FOUND, NOT_PLAYABLE),
+			Ok(None) => not_playable(&rendition),
 			Err(err) => server_error(err),
 		};
 		visit.answer(demanded(response, demand))
@@ -327,6 +329,34 @@ async fn media(server: &Server, at: At<'_>, query: Option<&str>) -> Response {
 			.unwrap_or_else(|_| refused(StatusCode::SERVICE_UNAVAILABLE, "blocking reload timed out"))
 	} else {
 		serve.await
+	}
+}
+
+/// A classic HLS media playlist, which indexes no parts and ignores `_HLS_*` directives.
+async fn classic(rendition: &Arc<Rendition>, query: Option<&str>) -> Response {
+	let demand = rendition.demand();
+	let child = child_query(query);
+	let playlist = rendition.playlist_with_sources(child.as_deref());
+	let loaded = if rendition.is_lazy() {
+		// Unbounded on purpose: this request's demand starts an on-demand encode, whose first
+		// segment can take longer than `READY_TIMEOUT`. The wait ends with the client's connection.
+		playlist.await
+	} else {
+		kio::clock::timeout(READY_TIMEOUT, playlist).await.unwrap_or(Ok(None))
+	};
+	let response = match loaded {
+		Ok(Some(playlist)) => m3u8(playlist),
+		Ok(None) => not_playable(rendition),
+		Err(err) => server_error(err),
+	};
+	demanded(response, demand)
+}
+
+/// The refusal of a media playlist with nothing to render.
+fn not_playable(rendition: &Rendition) -> Response {
+	match rendition.is_minted() {
+		true => refuse(Unserved::Minted),
+		false => refused(StatusCode::NOT_FOUND, NOT_PLAYABLE),
 	}
 }
 
@@ -800,6 +830,14 @@ mod tests {
 
 	const TIMEOUT: Duration = Duration::from_secs(10);
 
+	/// A server that opted into Low-Latency HLS.
+	fn low_latency() -> crate::server::Config {
+		crate::server::Config {
+			low_latency: true,
+			..Default::default()
+		}
+	}
+
 	/// The identity each test's catalog broadcast announces.
 	const RUN: &str = "01920000-0000-7000-8000-000000000000";
 	/// The URL token of the named [`RUN`]: the first 64 bits of SHA-256 over `0x00 || RUN`.
@@ -933,7 +971,7 @@ mod tests {
 			publish_video(&mut broadcast.broadcast().clone(), video_config(), timed());
 		media.write(vp8_frame(0, true)).unwrap();
 
-		let app = Server::new(origin.consume(), Default::default()).router();
+		let app = Server::new(origin.consume(), low_latency()).router();
 		let playlist = format!("/live/@{AT}/video/video0/media.m3u8");
 		let request = tokio::spawn(async move { oneshot(app, &playlist).await });
 		kio::clock::sleep(READY_TIMEOUT.saturating_mul(2)).await;

@@ -1255,7 +1255,7 @@ pub enum ExportSink {
 	H264(Container),
 	/// H.265 Annex-B elementary stream to stdout.
 	H265(Container),
-	/// Serve HLS / LL-HLS and DASH over HTTP.
+	/// Serve HLS (LL-HLS with `--low-latency`) and DASH over HTTP.
 	Hls(crate::hls::ExportArgs),
 	/// RTMP: push to a remote (`--connect`) or serve plays (`--listen`).
 	Rtmp(crate::rtmp::ExportArgs),
@@ -2475,6 +2475,21 @@ mod tests {
 			};
 			assert!(matches!(export.sink, ExportSink::Hls(_)));
 			assert_eq!(export.catalog_format.map(CatalogFormat::from), Some(format), "{flag}");
+		}
+	}
+
+	/// `export hls` serves classic HLS unless `--low-latency` opts in.
+	#[test]
+	fn export_hls_low_latency_is_opt_in() {
+		for (flags, expected) in [(["hls"].as_slice(), false), (&["hls", "--low-latency"], true)] {
+			let cli = export(flags).unwrap();
+			let Command::Export(export) = &cli.stages[0] else {
+				panic!("an export stage");
+			};
+			let ExportSink::Hls(args) = &export.sink else {
+				panic!("an HLS sink");
+			};
+			assert_eq!(args.low_latency, expected, "{flags:?}");
 		}
 	}
 
