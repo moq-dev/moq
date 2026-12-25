@@ -21,6 +21,7 @@ import { type Delay, STRETCH } from "./sync.ts";
 import { type Indicators, observeIndicators } from "./ui/indicators.ts";
 import * as playhead from "./video/playhead.ts";
 import { waitFor } from "./wait-for.test-util.ts";
+import { stubGlobals } from "./webcodecs.test-util.ts";
 
 // Skip only the Vite URL loader. The node runs the actual processor.
 mock.module("./audio/render-worklet.ts?worklet", () => ({ default: async () => "blob:render" }));
@@ -336,6 +337,46 @@ test.each(["marker", "warmup"])("DVR starts across a sparse opening with %s", as
 	expect(device.refresh()?.timestamp).toBe(5 * GOP * 1000);
 	expect(player.video.out.ended.peek()).toBe(true);
 	expect(player.audio.out.ended.peek()).toBe(true);
+});
+
+test("DVR video plays to the end when the browser refuses an AudioContext", async () => {
+	const { scope, clock, advance } = fixture();
+	clock.jump(Duration.secs(1));
+	const device = scope.use(browser(undefined));
+	const refused = new DOMException("no audio device", "NotSupportedError");
+	scope.use(
+		stubGlobals({
+			AudioContext: class {
+				constructor() {
+					throw refused;
+				}
+			},
+		}),
+	);
+	const origin = new Origin.Producer();
+	scope.defer(() => origin.close());
+	const recording = publish(origin, 1);
+	scope.defer(() => recording.close());
+	for (let at = GOP; at < 2 * GOP; at += PACKET) recording.write(at, true, at % FRAME === 0);
+	recording.finish();
+	const player = new Player({
+		origin,
+		name: NAME,
+		catalogFormat: "hang",
+		mode: "dvr",
+		delay: Duration.millis(100),
+		lookahead: Duration.millis(400),
+		video: { canvas: device.canvas, visible: "always", backend: "2d" },
+	});
+	scope.defer(() => player.close());
+	for (let i = 0; i * QUANTUM_MS < GOP + 200; i++) {
+		device.refresh();
+		await advance(Duration.millis(QUANTUM_MS));
+	}
+	expect(player.audio.out.error.peek()).toBe(refused);
+	expect(device.refresh()?.timestamp).toBe((2 * GOP - FRAME) * 1000);
+	expect(player.video.out.ended.peek()).toBe(true);
+	expect(player.broadcast.out.status.peek()).toBe("offline");
 });
 
 test("paused DVR keeps the first audible packet across a mute with delayed decoder output", async () => {

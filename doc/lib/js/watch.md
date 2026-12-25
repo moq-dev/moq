@@ -53,7 +53,7 @@ Browsers block audible autoplay until the viewer interacts with the page. Unmute
 
 ## Decoder errors
 
-A failed video decoder restarts at the next keyframe. If it fails again, automatic quality moves to another rendition, while a pinned one (`target.name`) stays selected. Once nothing is left to try, `el.video.out.error` is set and `<moq-watch-ui>` shows a Retry button. An audio decoder error is final until another source or rendition is selected.
+A failed video decoder restarts at the next keyframe. If it fails again, automatic quality moves to another rendition, while a pinned one (`target.name`) stays selected. Once nothing is left to try, `el.video.out.error` is set and `<moq-watch-ui>` shows a Retry button. An audio decoder error is final until another source or rendition is selected. `el.audio.out.error` also reports an `AudioContext` or worklet that failed to load, until the audio graph is rebuilt, such as by disabling and re-enabling the player.
 
 ## Feedback
 

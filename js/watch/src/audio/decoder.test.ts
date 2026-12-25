@@ -10,6 +10,7 @@ import { hooks } from "../../../net/src/internal.ts";
 import type { Broadcast } from "../broadcast.ts";
 import { defined } from "../defined.test-util.ts";
 import { DELAY_MAX, type Delay, STRETCH, Sync, Track } from "../sync.ts";
+import { observeIndicators } from "../ui/indicators.ts";
 import { Decoder as VideoDecoder } from "../video/decoder.ts";
 import { Source as VideoSource } from "../video/source.ts";
 import { waitFor } from "../wait-for.test-util.ts";
@@ -41,6 +42,8 @@ let outputLatency = 0;
 // Whether the browser lets a context start. A `resume()` before then stays pending, as Chrome's does.
 let autoplay = true;
 let moduleLoaded: Promise<void> = Promise.resolve();
+// Thrown by the next worklet node built, as Web Audio does for a processor name nobody registered.
+let workletThrows: Error | undefined;
 
 class FakeContext extends EventTarget {
 	state: AudioContextState = autoplay ? "running" : "suspended";
@@ -115,6 +118,7 @@ class FakeWorklet {
 		start() {},
 	});
 	constructor(context: FakeContext) {
+		if (workletThrows) throw workletThrows;
 		this.context = context;
 		worklets.push(this);
 	}
@@ -218,6 +222,7 @@ beforeEach(() => {
 	autoplay = true;
 	worklets = [];
 	moduleLoaded = Promise.resolve();
+	workletThrows = undefined;
 	class Codec {
 		static async isConfigSupported(config: AudioDecoderConfig) {
 			return { supported: await audioSupport(config), config };
@@ -426,6 +431,7 @@ async function play(initial: Delay, buffered = false, cmaf = false, maxAge = Con
 	};
 
 	return {
+		decoder,
 		delay,
 		lookahead,
 		stretch,
@@ -2114,6 +2120,163 @@ describe("fatal decoder errors", () => {
 	});
 });
 
+// Loading the graph can fail on a CSP, a stale deploy, or the audio thread itself.
+describe("an audio graph that fails to load", () => {
+	const failure = new DOMException("worklet unavailable", "AbortError");
+	// Each holds the graph loading until the returned function fails it.
+	const faults = {
+		"a rejected module": () => {
+			const module = Promise.withResolvers<void>();
+			moduleLoaded = module.promise;
+			return () => module.reject(failure);
+		},
+		"a throwing node": () => {
+			const module = Promise.withResolvers<void>();
+			moduleLoaded = module.promise;
+			workletThrows = failure;
+			return () => module.resolve();
+		},
+	};
+
+	for (const [fault, load] of Object.entries(faults)) {
+		it(`reports ${fault} until the graph is rebuilt`, async () => {
+			const fail = load();
+			const close = spyOn(Moq.Track.Subscriber.prototype, "close");
+			const playback = await play(Duration.millis(100));
+			const signals = new Effect();
+			try {
+				const { decoder } = playback;
+				const indicators = observeIndicators(signals, {
+					video: {
+						source: {
+							out: {
+								catalog: new Signal(undefined),
+								config: new Signal(undefined),
+								error: new Signal(undefined),
+							},
+						},
+						out: { stalled: new Signal(false), error: new Signal(undefined) },
+					},
+					audio: decoder,
+					broadcast: { out: { status: new Signal("live"), error: new Signal(undefined) } },
+					connection: {
+						url: new Signal(new URL("https://relay.test")),
+						status: new Signal("connected"),
+						error: new Signal(undefined),
+					},
+					controls: { paused: new Signal(false), delay: playback.delay },
+				} as unknown as Parameters<typeof observeIndicators>[1]);
+				await waitFor(indicators, (value) => value?.buffering === true);
+				expect(playback.stalled()).toBe(true);
+				const closed = close.mock.calls.length;
+
+				fail();
+				await waitFor(playback.error, (value) => value === failure);
+				await waitFor(playback.stallSignal, (value) => !value);
+				await waitFor(indicators, (value) => value?.buffering === false);
+				await waitFor(
+					() => close.mock.calls.length,
+					(count) => count > closed,
+				);
+				// A dead graph is no stall, and nothing is downloaded for it.
+				expect(playback.stats()?.stalls ?? 0).toBe(0);
+				expect(decoder.out.jitter?.peek()).toBeUndefined();
+
+				moduleLoaded = Promise.resolve();
+				workletThrows = undefined;
+				playback.enabled.set(false);
+				await waitFor(playback.error, (value) => value === undefined);
+				await waitFor(playback.stallSignal, Boolean);
+				playback.enabled.set(true);
+				await waitFor(playback.reading, Boolean);
+				const played = await playback.play();
+				await waitFor(playback.inserted, (value) => value.length >= played.length);
+				expect(playback.error.peek()).toBeUndefined();
+				expect(playback.stats()?.stalls ?? 0).toBe(0);
+			} finally {
+				signals.close();
+				playback.close();
+				close.mockRestore();
+			}
+		});
+
+		for (const mode of ["live", "dvr"] as const) {
+			it(`releases ${mode === "dvr" ? "DVR" : "lookahead"} video from ${fault}`, async () => {
+				const fail = load();
+				const sync = new Sync({
+					mode,
+					delay: Duration.millis(100),
+					lookahead: Duration.millis(mode === "dvr" ? 0 : 1000),
+				});
+				const video = sync.track({
+					target: new Signal(Duration.millis(100)),
+					startup: new Signal({ start: Duration.ZERO, end: Duration.millis(100) }),
+				});
+				const source = new Source({
+					broadcast: {
+						in: {
+							enabled: new Signal(true),
+							name: new Signal(Moq.Path.from("watched")),
+							sync: new Signal(undefined),
+						},
+						out: {
+							active: new Signal(undefined),
+							catalog: new Signal({
+								audio: {
+									renditions: {
+										audio: Catalog.AudioConfigSchema.parse({
+											codec: "opus",
+											container: { kind: "legacy" },
+											sampleRate: 48_000,
+											numberOfChannels: 2,
+										}),
+									},
+								},
+							}),
+						},
+						relativeBroadcast: () => undefined,
+						origin: new Signal(undefined),
+						snapshot: new Signal(undefined),
+					} as unknown as Broadcast,
+				});
+				const decoder = new Decoder({ source, sync });
+				try {
+					await waitFor(source.out.config, Boolean);
+					await waitFor(() => contexts.length, Boolean);
+					video.received(Duration.ZERO);
+					await clock.advance(Duration.secs(1));
+					// Audio could still fill, so video waits for it.
+					expect(sync.playing.peek()).toBe(false);
+
+					fail();
+					await waitFor(decoder.out.error, (value) => value === failure);
+					await waitFor(sync.playing, Boolean);
+				} finally {
+					decoder.close();
+					source.close();
+					video.close();
+					sync.close();
+				}
+			});
+		}
+
+		it(`ignores ${fault} once the graph is torn down`, async () => {
+			const fail = load();
+			const playback = await play(Duration.millis(100));
+			try {
+				playback.enabled.set(false);
+				await waitFor(playback.context, (value) => value === undefined);
+				fail();
+				await yieldNow();
+				expect(playback.error.peek()).toBeUndefined();
+				expect(playback.stalled()).toBe(true);
+			} finally {
+				playback.close();
+			}
+		});
+	}
+});
+
 // A manual clock installed at `ms`, so arrivals are stamped only as fast as a test advances it.
 function manualAt(ms: number) {
 	clock.jump(Duration.millis(ms));
@@ -2538,6 +2701,24 @@ it("keeps audio's opening buffered while an enabled video track fills", async ()
 		expect(ring.ring?.timestamp).toBe((opening ?? 0) + 20_000);
 	} finally {
 		remove.close();
+		playback.close();
+	}
+});
+
+it("releases buffered video when audio fails to decode before it starts", async () => {
+	const playback = await play(Duration.millis(100), true);
+	const video = playback.sync.track({
+		target: new Signal(Duration.millis(100)),
+		startup: new Signal({ start: Duration.ZERO, end: Duration.millis(100) }),
+	});
+	try {
+		video.received(Duration.ZERO);
+		await clock.advance(Duration.ZERO);
+		expect(playback.sync.playing.peek()).toBe(false);
+		codecErrors[0](new DOMException("bad audio", "EncodingError"));
+		await waitFor(playback.sync.playing, Boolean);
+	} finally {
+		video.close();
 		playback.close();
 	}
 });

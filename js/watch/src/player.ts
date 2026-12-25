@@ -284,7 +284,9 @@ export class Player {
 
 		// Claim only for the media being downloaded, so a hidden or muted player asks for less.
 		const audioBitrate = this.#signals.computed((effect) =>
-			effect.get(this.#audioEnabled) ? (effect.get(audioSource.out.config)?.bitrate ?? 0) : 0,
+			effect.get(this.#audioEnabled) && !effect.get(this.audio.out.error)
+				? (effect.get(audioSource.out.config)?.bitrate ?? 0)
+				: 0,
 		);
 		const max = this.#signals.computed((effect) => {
 			const video = effect.get(this.#videoEnabled);
@@ -332,12 +334,13 @@ export class Player {
 		});
 
 		// A finished broadcast stays live while the media being played has some of it left, so it reads
-		// offline only once playback reached the end. Media not downloading has nothing to play.
+		// offline only once playback reached the end. Media not downloading, or audio that failed, has nothing to play.
 		this.#signals.run((effect) => {
 			const video = effect.get(this.#videoEnabled) && effect.get(videoSource.out.config) !== undefined;
 			const audio =
 				effect.get(this.#audioEnabled) &&
 				!effect.get(this.sync.out.instant) &&
+				!effect.get(this.audio.out.error) &&
 				effect.get(audioSource.out.config) !== undefined;
 			const tail = hasTail(
 				video && !effect.get(this.video.out.ended),

@@ -68,7 +68,10 @@ export type DecoderProps = Inputs<DecoderInput> & {
 
 /** Signals the decoder derives. */
 export type DecoderOutput = {
-	/** Fatal decode failure, cleared when another source is selected. */
+	/**
+	 * Why audio cannot play: a fatal decode failure, cleared when another source is selected, or an audio
+	 * graph that failed to load, cleared when it is rebuilt.
+	 */
 	error: Getter<Error | undefined>;
 	/** The AudioContext playback renders through, once created. */
 	context: Getter<AudioContext | undefined>;
@@ -213,8 +216,13 @@ export class Decoder {
 	// Audio's hold on the clock: its target, startup span, and arrivals.
 	readonly #track: Track;
 
+	// The rendition's fatal decode failure, which lasts until another source is selected.
+	readonly #undecodable = new Signal<Error | undefined>(undefined);
+	// Why the audio graph failed to load, which lasts until #runWorklet builds another.
+	readonly #unrenderable = new Signal<Error | undefined>(undefined);
+
 	readonly #out = {
-		error: new Signal<Error | undefined>(undefined),
+		error: new Derived([this.#unrenderable, this.#undecodable], (graph, decode) => graph ?? decode),
 		context: new Signal<AudioContext | undefined>(undefined),
 		root: new Signal<AudioNode | undefined>(undefined),
 		sampleRate: new Signal<number | undefined>(undefined),
@@ -332,6 +340,8 @@ export class Decoder {
 			if (!effect.get(this.in.enabled)) return undefined;
 			if (effect.get(this.source.pending)) return null;
 			if (!effect.get(this.source.out.config)) return undefined;
+			// Audio that failed never fills, so nothing else waits for it.
+			if (effect.get(this.#out.error)) return undefined;
 			// A rendition the publisher finished grows no further, so its span is ready however short, and
 			// one that finished without audio has nothing to start.
 			const finish = effect.get(this.#finish);
@@ -375,7 +385,7 @@ export class Decoder {
 		this.#idle = this.#signals.computed((effect) => {
 			if (effect.get(this.source.out.config) !== undefined) return false;
 			const ring = effect.get(this.#ring);
-			return effect.get(this.#out.stalled) || (!!ring && effect.get(ring.silent));
+			return !ring || effect.get(this.#out.stalled) || effect.get(ring.silent);
 		});
 
 		this.#signals.run(this.#runSubscribeMaxDelay.bind(this));
@@ -503,18 +513,24 @@ export class Decoder {
 
 		const buffered = effect.get(this.sync.out.buffered);
 
-		// Render at the device rate. Opus can decode at 48 kHz even when advertised at 24 kHz.
-		const context = new AudioContext({ latencyHint: "interactive" });
-		const sampleRate = context.sampleRate;
-		effect.set(this.#out.sampleRate, sampleRate);
-		const state = () => this.#suspended.set(context.state !== "running");
-		effect.event(context, "statechange", state);
-		state();
-		effect.set(this.#out.context, context);
+		effect.cleanup(() => this.#unrenderable.set(undefined));
+		effect.run((inner) => {
+			// Nothing is buffering for a graph that cannot play it.
+			if (inner.get(this.#unrenderable)) inner.set(this.#out.stalled, false, true);
+		});
 
-		effect.cleanup(() => context.close());
+		spawnFatal(effect, this.#unrenderable, async () => {
+			// Render at the device rate. Opus can decode at 48 kHz even when advertised at 24 kHz.
+			const context = new AudioContext({ latencyHint: "interactive" });
+			const sampleRate = context.sampleRate;
+			effect.set(this.#out.sampleRate, sampleRate);
+			const state = () => this.#suspended.set(context.state !== "running");
+			effect.event(context, "statechange", state);
+			state();
+			effect.set(this.#out.context, context);
 
-		effect.spawn(async () => {
+			effect.cleanup(() => context.close());
+
 			// Register the AudioWorklet processor, racing the load against teardown. If teardown wins,
 			// `loaded` is undefined and we bail before constructing the node: the module registration was
 			// abandoned, so building against its name would throw. Gate on the race result, not
@@ -673,7 +689,9 @@ export class Decoder {
 		const order = mediaOrder(effect.get(this.sync.out.buffered));
 		const dvr = effect.get(this.sync.mode) === "dvr";
 		const origin = dvr ? effect.get(this.sync.origin).id : undefined;
-		const running = effect.get(this.in.enabled) && !effect.get(this.sync.out.instant);
+		// Without a graph to play it, nothing is worth downloading until the next one loads.
+		const running =
+			effect.get(this.in.enabled) && !effect.get(this.sync.out.instant) && !effect.get(this.#unrenderable);
 		const broadcast = effect.get(this.source.in.broadcast);
 		const track = effect.get(this.source.out.track);
 		const playback = effect.get(this.#identity);
@@ -684,7 +702,7 @@ export class Decoder {
 
 		// A failed attempt closes its own effects. Watch for its error here so the
 		// selection can observe a correction even when the source stays the same.
-		effect.get(this.#out.error);
+		effect.get(this.#undecodable);
 		const phase = this.#phase.peek();
 		const active =
 			broadcast && track && playback && (running || phase.kind === "failed")
@@ -702,7 +720,7 @@ export class Decoder {
 				failureMoved(phase.failure, { broadcast: selected, media: active?.closed, track, identity: key })
 			) {
 				this.#phase.set({ kind: "stopped" });
-				this.#out.error.set(undefined);
+				this.#undecodable.set(undefined);
 			}
 		}
 
@@ -775,7 +793,7 @@ export class Decoder {
 				this.#stopActive();
 				return;
 			}
-			this.#out.error.set(error);
+			this.#undecodable.set(error);
 			this.#pending.set(undefined);
 			run.close();
 			this.#retire({
@@ -1508,13 +1526,13 @@ export class Decoder {
 	}
 }
 
-// Run `task` for one decode attempt. A setup, read, or decode failure that is not the attempt's
-// cancellation fails its source through `failure`, which latches it and tears the attempt down.
 // How far before where it plays a join reads, so the codec converges first.
 function warmup(config: { warmup?: number }): Duration {
 	return Duration.millis(config.warmup ?? 0).min(DELAY_MAX);
 }
 
+// Run `task` for one decode attempt or audio graph, reporting through `failure` any error that is not
+// `effect`'s own cancellation.
 function spawnFatal(effect: Effect, failure: Signal<Error | undefined>, task: () => Promise<void>): void {
 	effect.spawn(async () => {
 		try {
@@ -1526,13 +1544,13 @@ function spawnFatal(effect: Effect, failure: Signal<Error | undefined>, task: ()
 	});
 }
 
-// Released reads are timestamp ordered and remain owned by the decode loop while it waits. Count
-// their actual duration, not the distance to the next packet, which could include missing audio.
 // How long a frame plays: its packet's own duration, else the codec's frame, else nothing.
 function readDuration(frame: Container.Frame, config: DecoderConfig): Duration {
 	return packetDuration(config.codec, frame) ?? frameDuration(config) ?? Duration.ZERO;
 }
 
+// Released reads are timestamp ordered and remain owned by the decode loop while it waits. Count
+// their actual duration, not the distance to the next packet, which could include missing audio.
 function queuedRanges(reads: FrameRead[], config: DecoderConfig): Container.BufferedRanges {
 	const ranges: Container.BufferedRanges = [];
 	for (const { frame } of reads) {
