@@ -12,7 +12,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).parent
@@ -129,6 +128,12 @@ if __name__ == "__main__":
     args = parser.parse_args()
     # Diagnostics quote Unicode, which a Windows pipe's locale encoding refuses.
     sys.stdout.reconfigure(encoding="utf-8")
-    Path(".tmp").mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=".tmp") as directory:
-        sys.exit(check(args.language, Path(directory).resolve().relative_to(Path.cwd())))
+    tmp = Path(".tmp/rs-snippets")
+    tmp.mkdir(parents=True, exist_ok=True)
+    # Keep Cargo's manifest and target paths stable while replacing only the
+    # generated examples from the previous language run.
+    for path in tmp.glob("sample*.rs"):
+        path.unlink()
+    for path in tmp.glob("sample*.ts"):
+        path.unlink()
+    sys.exit(check(args.language, tmp))

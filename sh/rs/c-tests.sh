@@ -35,8 +35,15 @@ if ! command -v "$cc" >/dev/null; then
 fi
 
 if [ -n "$syntax" ]; then
-    # `cargo check` runs build.rs, which writes the header, without codegen.
-    log=$(cargo check --locked -p libmoq --message-format=json)
+    # Reuse the header from an existing libmoq build so syntax checking never
+    # starts a second Cargo compilation. The preceding Rust check owns the
+    # build that creates this OUT_DIR.
+    target_dir=$(cargo metadata --locked --format-version 1 --no-deps | jq --binary -r .target_directory)
+    include=$(find "$target_dir" -path '*/build/libmoq-*/out/include/moq.h' -type f -print -quit 2>/dev/null | xargs -r dirname)
+    if [ -z "$include" ]; then
+        echo "libmoq's generated moq.h is missing. Run the libmoq check/build first." >&2
+        exit 1
+    fi
 else
     cargo build --locked -p libmoq --features openh264
     # Ask cargo where it put the staticlib and the header rather than assuming
@@ -52,12 +59,14 @@ else
     fi
     profile=$(dirname "$lib")
 fi
-# rs/libmoq/build.rs writes the header into its OUT_DIR.
-out_dir=$(jq --binary -r 'select(.reason == "build-script-executed") | select(.package_id | test("/libmoq#")) | .out_dir' <<<"$log" | tail -1)
-include="$out_dir/include"
-if [ -z "$out_dir" ] || [ ! -f "$include/moq.h" ]; then
-    echo "cargo reported no generated moq.h for libmoq" >&2
-    exit 1
+if [ -z "$syntax" ]; then
+    # rs/libmoq/build.rs writes the header into its OUT_DIR.
+    out_dir=$(jq --binary -r 'select(.reason == "build-script-executed") | select(.package_id | test("/libmoq#")) | .out_dir' <<<"$log" | tail -1)
+    include="$out_dir/include"
+    if [ -z "$out_dir" ] || [ ! -f "$include/moq.h" ]; then
+        echo "cargo reported no generated moq.h for libmoq" >&2
+        exit 1
+    fi
 fi
 
 # Same list nix/overlay.nix (moq.pc), CMakeLists.txt, and test/interop/interop.sh read:

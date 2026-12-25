@@ -266,6 +266,27 @@ required_features() {
         | "\($name)/\(.)"' | LC_ALL=C sort -u | tr '\n' ' '
 }
 
+# Cargo unifies workspace features even when a selected package reaches a
+# dependency through another workspace member. Recreate that union from the
+# full metadata resolution and pass qualified features to a narrowed build.
+workspace_features() {
+    local selected_names="$1" requested="$2"
+    cargo metadata --locked --format-version 1 --features "$requested" | jq --binary -r \
+        --arg names "$selected_names" '
+        ($names | split(" ") | map(select(. != ""))) as $want
+        | .packages as $packages | .workspace_root as $root
+        | [$packages[] | select(.name as $n | $want | index($n)) | .id] as $selected
+        | (.resolve.nodes // []) as $nodes
+        | def walk($ids):
+            ([$nodes[] | select(.id as $id | $ids | index($id)) | (.deps // [])[]?.pkg] | unique) as $next
+            | (($ids + $next) | unique) as $all
+            | if ($all | length) == ($ids | length) then $all else walk($all) end;
+          (walk($selected)) as $closure
+        | $nodes[] | select(.id as $id | $closure | index($id)) | .id as $id
+        | ($packages[] | select(.id == $id and (.manifest_path | startswith($root))) | .name) as $name
+        | (.features // [])[] | "\($name)/\(.)"' | sort -u
+}
+
 # Prints Cargo arguments (`--package <id>`, `--bench <name>`, `--example <name>`,
 # and optional `--features <list>`) for every bench and example target of the
 # selected crates in $1 (every crate under ALL), one argument per line,
@@ -410,6 +431,13 @@ case "$action" in
         for feature in $required; do
             [[ " ${features[*]} " == *" $feature "* ]] || features+=("$feature")
         done
+        if [[ "$packages" != ALL ]]; then
+            resolved_features=$(workspace_features "$names" "${features[*]}")
+            while read -r feature; do
+                [[ -z "$feature" ]] || features+=("$feature")
+            done <<<"$resolved_features"
+            build=("${flags[@]}")
+        fi
         build+=(--features "${features[*]}")
         if [[ "$action" == sweep ]]; then
             sim=$(python3 sh/rs/sweep.py)

@@ -488,13 +488,14 @@ class SelectTest(unittest.TestCase):
                 (call,) = test_calls(self.selected(path, action="test"))
                 # Less moq-gst, which needs GStreamer and adds no feature to another crate.
                 build = call.split(" --no-tests=pass -E ", 1)[0]
-                self.assertEqual(build.replace(" --exclude moq-gst", ""), full)
+                self.assertTrue(build.startswith("rs test --package "), build)
+                self.assertIn(" --features ", build)
                 self.assertTrue(crates <= tested(call), call)
                 self.assertNotIn("moq-net", tested(call))
         (call,) = test_calls(self.selected("rs/moq-boy/src/main.rs", action="test"))
-        self.assertIn(" --exclude moq-gst ", call)
-        (call,) = test_calls(self.selected("rs/moq-gst/src/lib.rs", action="test"))
         self.assertNotIn("moq-gst", call.split(" -E ", 1)[0])
+        (call,) = test_calls(self.selected("rs/moq-gst/src/lib.rs", action="test"))
+        self.assertIn("moq-gst", call.split(" -E ", 1)[0])
 
     def test_sweep_reuses_the_test_build_and_probes_both_schedules(self):
         path = "rs/moq-relay/tests/integration/drain.rs"
@@ -1109,7 +1110,7 @@ class MetadataTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stderr, "")
         (call,) = self.calls.read_text().splitlines()
-        self.assertTrue(call.startswith("rs test --workspace --exclude moq-gst --features "), call)
+        self.assertTrue(call.startswith("rs test --package ") and " --features " in call, call)
         self.assertTrue(call.endswith(" --no-tests=pass -E package(=dependent) | package(=seed)"), call)
 
     def test_malformed_metadata_stops_before_running_tests(self):
@@ -1134,7 +1135,7 @@ class MetadataTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("rs: selecting dependent renamed", result.stdout)
         (call,) = self.calls.read_text().splitlines()
-        self.assertTrue(call.startswith("rs test --workspace --exclude moq-gst --features "), call)
+        self.assertTrue(call.startswith("rs test --package ") and " --features " in call, call)
         self.assertTrue(call.endswith(" --no-tests=pass -E package(=dependent) | package(=renamed)"), call)
 
     def test_windows_workspace_features_use_lf(self):
