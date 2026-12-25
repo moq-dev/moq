@@ -159,6 +159,10 @@ let remote = tokio::select! {
 let published = publish.open().await?;
 ```
 
+A sink added to a live publish has missed its codec configuration. Pass every message to a
+`HeaderCache`, then at the next `Message::is_video_keyframe` send the sink the cache's `snapshot`
+ahead of that keyframe.
+
 ## CLI
 
 A command-line interface is provided by the [`moq-cli`](../moq-cli) binary, on

@@ -628,6 +628,21 @@ impl Message {
 		Self { kind, data, timestamp }
 	}
 
+	/// Whether this is a coded video keyframe (H.264 or any enhanced-RTMP codec), on any of its tracks.
+	pub fn is_video_keyframe(&self) -> bool {
+		self.kind == MessageKind::Video && matches!(flv::Packet::video(&self.data), Some(flv::Packet::Keyframe))
+	}
+
+	/// Whether this is an audio or video sequence header, the codec configuration sent ahead of the media.
+	pub fn is_sequence_header(&self) -> bool {
+		let packet = match self.kind {
+			MessageKind::Audio => flv::Packet::audio(&self.data),
+			MessageKind::Video => flv::Packet::video(&self.data),
+			MessageKind::Data => None,
+		};
+		matches!(packet, Some(flv::Packet::SequenceHeader(_)))
+	}
+
 	/// What a publishing client sent, or `None` for its unpublish.
 	pub(crate) fn received(message: server::Message) -> Option<Self> {
 		let (kind, data, timestamp) = match message {

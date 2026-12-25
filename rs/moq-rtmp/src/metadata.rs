@@ -39,17 +39,26 @@ impl Rates {
 	}
 }
 
-/// Read a data message's `onMetaData`, with or without the `@setDataFrame` a publisher leads with, or
-/// `None` for any other script data and one stating no rate.
-pub(crate) fn parse(data: &[u8]) -> Option<Rates> {
+/// Read what follows the name of a data message's `onMetaData`, with or without the `@setDataFrame`
+/// a publisher leads with, or `None` for any other script data.
+fn on_metadata(data: &[u8]) -> Option<Values<'_>> {
 	let mut values = Values::decode(data).ok()?;
 	let mut name = values.next()?.get_string()?;
 	if name == "@setDataFrame" {
 		name = values.next()?.get_string()?;
 	}
-	if name != "onMetaData" {
-		return None;
-	}
+	(name == "onMetaData").then_some(values)
+}
+
+/// Whether a data message is an `onMetaData`, whatever it states.
+pub(crate) fn is_on_metadata(data: &[u8]) -> bool {
+	on_metadata(data).is_some()
+}
+
+/// Read the rates of a data message's `onMetaData`, or `None` for any other script data and one
+/// stating no rate.
+pub(crate) fn parse(data: &[u8]) -> Option<Rates> {
+	let mut values = on_metadata(data)?;
 	let (mut framerate, mut video, mut audio) = (None, None, None);
 	for (name, value) in values.next()?.get_object_properties()? {
 		let rate = match name {

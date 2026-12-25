@@ -67,6 +67,7 @@
 
 use std::time::Duration;
 
+mod cache;
 mod dial;
 mod error;
 mod flv;
@@ -86,6 +87,7 @@ fn released(delay: Duration) -> moq_mux::container::Delay {
 	moq_mux::container::Delay::default().with_min(delay).with_max(delay)
 }
 
+pub use cache::HeaderCache;
 pub use dial::{Client, Connect, Forward, Message, MessageKind, Pull, Push};
 pub use error::{Error, Result};
 pub use receive::Receive;
