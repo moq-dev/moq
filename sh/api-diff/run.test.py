@@ -1,6 +1,9 @@
-"""Run sh/api-diff/run.sh's Rust diff offline, on a workspace whose dependency has a newer release."""
+"""Run sh/api-diff/run.sh's Rust diff offline, on a workspace whose dependency has a newer release,
+and its handling of several backends at once.
+"""
 
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
@@ -10,6 +13,9 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+SPEC = importlib.util.spec_from_file_location("isolated", ROOT / "sh/api-diff/isolated.py")
+isolated = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(isolated)
 # `dep` 1.0.0 is not unwind safe and 1.1.0 is, as tokio 1.54 and 1.55 were.
 DEP = {
     "1.0.0": "pub struct Inner(std::cell::UnsafeCell<u8>);\n",
@@ -53,15 +59,17 @@ SIBLINGS = {
 }
 # Answers the crates.io index from the releases `Rust.release` wrote.
 CURL = """#!/usr/bin/env bash
+outs=() names=()
 while (($#)); do
     case "$1" in
-        -o) out=$2 && shift ;;
-        https:*)
-            if cp "index/${1##*/}" "$out" 2>/dev/null; then status=200; else status=404; fi
-            echo "$status $out"
-            ;;
+        -o) outs+=("$2") && shift ;;
+        https:*) names+=("${1##*/}") ;;
     esac
     shift
+done
+for ((i = ${#names[@]} - 1; i >= 0; i--)); do
+    if cp "index/${names[i]}" "${outs[i]}" 2>/dev/null; then status=200; else status=404; fi
+    echo "${INDEX_STATUS:-$status} ${outs[i]}"
 done
 """
 
@@ -241,14 +249,14 @@ class Rust(unittest.TestCase):
     def test_a_dependent_leaks_no_private_feature(self):
         self.add_hooked()
         # The second run reads the baselines the first one cached.
-        for baselines in ("cold", "cached"):
+        for baselines, released in (("cold", "baseline"), ("cached", "cached")):
             with self.subTest(baselines=baselines):
                 report = self.run_in("sh/api-diff/run.sh", "--deny", "rust")
                 for name in HOOKED:
                     self.assertIn(f"| {name} | 0.1.0 | unchanged |", report)
-                for side in ("doc", "api-diff-baseline/doc"):
-                    self.assertEqual(self.functions(f"{side}/base.json"), [])
-                    self.assertEqual(self.functions(f"{side}/user.json"), ["extra"])
+                for side in ("current", released):
+                    self.assertEqual(self.functions(f"api-diff-docs/{side}/base.json"), [])
+                    self.assertEqual(self.functions(f"api-diff-docs/{side}/user.json"), ["extra"])
 
     def test_a_sibling_holds_a_feature_made_private(self):
         self.add_hooked("^0.1.0")
@@ -262,9 +270,9 @@ class Rust(unittest.TestCase):
     def test_a_sibling_holds_its_private_features(self):
         self.add_siblings()
         self.deny("unchanged")
-        for side in ("doc", "api-diff-baseline/doc"):
+        for side in ("api-diff-docs/current", "api-diff-docs/baseline"):
             self.assertEqual(self.functions(f"{side}/store.json"), [])
-            self.assertEqual(self.functions(f"{side}/siblings/store.json"), ["chained", "web"])
+            self.assertEqual(self.functions(f"{side}.siblings/store.json"), ["chained", "web"])
         # Both are held to the baselines the first run cached, and the hooks no sibling turns on are not.
         self.store("pub fn private()", "pub fn renamed_private()")
         self.store("pub fn fuzz()", "pub fn renamed_fuzz()")
@@ -323,6 +331,129 @@ class Rust(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("pub fn broken(", done.stderr)
         self.assertNotIn("Public API diff", done.stdout)
+
+    def test_an_index_failure_fails_the_run(self):
+        self.lock("1.1.0")
+        done = subprocess.run(
+            ["sh/api-diff/run.sh", "rust"],
+            cwd=self.repo,
+            env={**self.env, "INDEX_STATUS": "503"},
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("crates.io index returned 503 for plain", done.stderr)
+        self.assertNotIn("Public API diff", done.stdout)
+
+    def test_an_unchanged_baseline_package_stays(self):
+        self.lock("1.1.0")
+        packages = [self.repo / "target/api-diff-baseline" / name for name in ("shared", "crate-hidden")]
+
+        def run():
+            # Without the cached JSON, each run resolves and documents the release again.
+            shutil.rmtree(self.repo.parent / "cache", ignore_errors=True)
+            self.run_in("sh/api-diff/run.sh", "rust")
+            files = [package / file for package in packages for file in ("Cargo.toml", "Cargo.lock")]
+            return [(file.stat().st_mtime_ns, file.stat().st_ino) for file in files]
+
+        first = run()
+        self.assertEqual(run(), first)
+        # Another lockfile resolves the release's dependencies again.
+        self.lock("1.0.0")
+        run()
+        for package in packages:
+            self.assertIn('version = "1.0.0"', (package / "Cargo.lock").read_text())
+
+
+class Backends(unittest.TestCase):
+    """run.sh with each backend's own script replaced, so only how they run together is tested."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.repo = Path(temp.name)
+        shutil.copytree(ROOT / "sh/api-diff", self.repo / "sh/api-diff", ignore=shutil.ignore_patterns("__pycache__"))
+        write(self.repo / "sh/jq.sh", (ROOT / "sh/jq.sh").read_text())
+        self.fake("floors.py", "print('floor\\tbase\\tunchanged')\n")
+        git = ["git", "-c", "user.name=test", "-c", "user.email=test@example.com"]
+        subprocess.run([*git, "init", "-q"], cwd=self.repo, check=True)
+        subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "base"], cwd=self.repo, check=True)
+
+    def fake(self, script, text):
+        write(self.repo / "sh/api-diff" / script, text)
+
+    def start(self):
+        env = {k: v for k, v in os.environ.items() if k != "GITHUB_STEP_SUMMARY"}
+        return subprocess.Popen(
+            ["sh/api-diff/run.sh", "ffi", "floors"],
+            cwd=self.repo,
+            env={**env, "API_DIFF_BASE": "HEAD"},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    def hang(self, then=""):
+        """An FFI backend that starts a child holding a FIFO open and never ends on its own."""
+        os.mkfifo(self.repo / "held")
+        self.fake("ffi.sh", "#!/usr/bin/env bash\nsleep 600 >held &\nwait\n")
+        # The reader sees the end once nothing holds the writing side.
+        self.fake("floors.py", f"open('held').close()\n{then}")
+
+    def held(self):
+        return os.open(self.repo / "held", os.O_RDONLY)
+
+    def test_the_report_keeps_the_backends_order(self):
+        # The FFI backend waits for the floors one, so it finishes last.
+        os.mkfifo(self.repo / "turn")
+        surfaces = 'mkdir -p "$1"/{baseline,current}\necho a | tee "$1"/{baseline,current}/x >/dev/null\n'
+        self.fake(
+            "ffi.sh",
+            f"#!/usr/bin/env bash\nset -e\nread -r _ <turn\n{surfaces}printf 'x\\t1\\tx\\n' >\"$1/surfaces.tsv\"\n",
+        )
+        self.fake("floors.py", "print('floor\\tbase\\tunchanged', flush=True)\nopen('turn', 'w').write('go\\n')\n")
+        run = self.start()
+        report, log = run.communicate()
+        self.assertEqual(run.returncode, 0, log)
+        self.assertLess(report.index("| x | 1 | unchanged |"), report.index("| floor | base | unchanged |"))
+
+    def test_a_failure_stops_the_other_backends(self):
+        self.hang("raise SystemExit('no floors')\n")
+        run = self.start()
+        report, log = run.communicate()
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("floors: no floors", log)
+        self.assertIn("api-diff: floors failed", log)
+        self.assertEqual(report, "")
+
+    def test_an_interrupt_stops_every_backend(self):
+        self.hang("import time\ntime.sleep(600)\n")
+        run = self.start()
+        reader = self.held()
+        self.addCleanup(os.close, reader)
+        run.terminate()
+        # Both pipes and the FIFO end only once every process holding them is gone.
+        run.communicate()
+        self.assertEqual(run.returncode, 143)
+        self.assertEqual(os.read(reader, 1), b"")
+
+
+class LongestFirst(unittest.TestCase):
+    def test_jobs_start_by_how_much_they_build_on(self):
+        edges = {"net": [], "mux": ["net"], "relay": ["mux"], "leaf": []}
+        packages = [
+            {
+                "name": name,
+                "targets": [{"name": f"my-{name}"}],
+                # A dev-dependency on its dependent, as a crate's tests may have, is no cycle.
+                "dependencies": [{"name": d, "kind": None} for d in below] + [{"name": "relay", "kind": "dev"}],
+            }
+            for name, below in edges.items()
+        ]
+        jobs = [["my_net"], ["my_leaf my_relay"], ["renamed"], ["my_mux"]]
+        self.assertEqual(
+            isolated.longest_first(jobs, packages), [["my_leaf my_relay"], ["my_mux"], ["my_net"], ["renamed"]]
+        )
 
 
 if __name__ == "__main__":

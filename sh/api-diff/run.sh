@@ -93,14 +93,10 @@ require_base() {
 }
 
 summary=$out/summary.md
-details=$out/details.md
-printf '| Surface | Baseline | Result |\n| --- | --- | --- |\n' >"$summary"
-: >"$details"
-
-# Record one surface's row, and its diff when it changed.
+# Record one surface's row, and its diff when it changed, in the running backend's `$rows` and `$details`.
 row() {
     local surface=$1 baseline=$2 result=$3 body=${4:-} lang=${5:-diff}
-    printf '| %s | %s | %s |\n' "$surface" "$baseline" "$result" >>"$summary"
+    printf '| %s | %s | %s |\n' "$surface" "$baseline" "$result" >>"$rows"
     [[ -n "$body" ]] || return 0
     printf '\n### %s\n\n%s%s\n%s\n%s\n' "$surface" '````' "$lang" "$body" '````' >>"$details"
 }
@@ -141,9 +137,11 @@ compare() {
 # crate to "no breaking change" whatever its version says, since the versions
 # are bumped only after a cut.
 #
-# Both sides are documented as rustdoc JSON in one build each, sharing their
+# Both sides are documented as rustdoc JSON in one command each, sharing their
 # dependencies: cargo-semver-checks would otherwise build each crate, baseline
 # and current, in a workspace of its own and compile the dependencies again.
+# sh/api-diff/isolated.py runs every command in a target directory of its own, so none waits
+# on another or on the FFI backend's builds in `target/`.
 #
 # Both sides resolve third-party packages to the versions in Cargo.lock wherever the release
 # allows them, so a dependency's own release never reads as a change to a crate built on it.
@@ -160,19 +158,19 @@ compare() {
 # and dropping one is a break. Its first diff keeps them off, so a public item moved behind one
 # still reads as removed.
 rust() {
-    local name lib id path version features status log target private public dir result source view body
+    local name lib id path version features status log private public dir result source view body
     local feature siblings enabled held tag label
     local crates=() libs=() versions=() ids=() current=() baseline=() relocated=() logs=()
-    local labels=() tags=() docs=() baseline_docs=()
+    local current_libs=() baseline_libs=()
+    local labels=() tags=()
     local -A statuses=() releases=() sibling_features=() missing=()
     local -A released=() isolated=() isolated_released=() sources=() source_ids=() source_features=() documented=()
-    local manifest=$out/rust/baseline/Cargo.toml
-    mkdir -p "$out/rust/baseline/src"
-    : >"$out/rust/baseline/src/lib.rs"
-    # Its own workspace, so the repository's does not claim it.
-    printf '[package]\nname = "api-diff-baseline"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n[workspace]\n\n[dependencies]\n' >"$manifest"
-    # Cargo keeps a lockfile's versions where they satisfy the manifest and drops the rest.
-    cp Cargo.lock "$out/rust/baseline/Cargo.lock"
+    # The rustdoc JSON of each side, and the lanes that write it.
+    local docs=$root/target/api-diff-docs lanes=$root/target/api-diff-lanes
+    local manifest=$root/target/api-diff-baseline/shared/Cargo.toml dependencies=
+    mkdir -p "$out/rust"
+    rm -rf "$docs"
+    mkdir -p "$docs/cached"
 
     # Each metadata query is captured before it is read, since a process
     # substitution's failure would not stop the run and would leave crates unchecked.
@@ -191,12 +189,12 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
     local workspace flags rustdoc_version script_hash cache key copy staged
     local i keys=() baseline_json=() hits=0 misses=0
     workspace=$(cargo metadata --locked --no-deps --format-version 1)
-    target=$(jq --binary -r .target_directory <<<"$workspace")
+    printf '%s\n' "$workspace" >"$out/rust/workspace.json"
     flags="-Z unstable-options --output-format json"
     rustdoc_version=$(rustdoc -Vv)
     script_hash=$(git hash-object sh/api-diff/run.sh sh/api-diff/isolated.py sh/api-diff/siblings.py)
     cache=${XDG_CACHE_HOME:-$HOME/.cache}/moq-api-diff/rust
-    mkdir -p "$cache" "$root/target/api-diff-baseline/cached"
+    mkdir -p "$cache"
     find "$cache" -maxdepth 1 -type f -mtime +30 -delete
 
     snapshot=$(python3 sh/api-diff/locked.py)
@@ -283,7 +281,7 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
             features=$(jq --binary -cs --arg v "$version" --argjson private "$private" --argjson public "$public" '.[] | select(.vers == $v)
                 | (.features // {}) + (.features2 // {}) | keys
                 | map(select(. as $f | ($private | index(["_" + $f]) | not) or ($public | index([$f]))))' "$out/rust/$name.index")
-            printf '%s = { version = "=%s", features = %s }\n' "$name" "$version" "$features" >>"$manifest"
+            dependencies+="$name = { version = \"=$version\", features = $features }"$'\n'
         elif [[ -n "$cut" ]]; then
             features='[]'
         else
@@ -306,6 +304,7 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
                     isolated_released[$i]=$(jq --binary -c 'map(select(startswith("_") | not))' <<<"$features")
                 else
                     current+=(-p "$id")
+                    current_libs+=("${lib//-/_}")
                 fi
                 labels+=("$name")
             fi
@@ -315,7 +314,7 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
                 key=$(printf '%s\n' "$rustdoc_version" "$flags" "$script_hash" "$cut" "$name" "$version" \
                     "$features" "${isolated_released[$i]:-}" "${locked[$name]}" | git hash-object --stdin)
                 keys[i]=$cache/$key.json
-                copy=$root/target/api-diff-baseline/cached/$name$tag.json
+                copy=$docs/cached/$name$tag.json
                 if cp "${keys[i]}" "$copy" 2>/dev/null; then
                     touch -c "${keys[i]}"
                     baseline_json[i]=$copy
@@ -326,8 +325,6 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
             fi
             crates+=("$name")
             tags+=("$tag")
-            docs+=("$target/doc${tag:+/siblings}")
-            baseline_docs+=("$root/target/api-diff-baseline/doc${tag:+/siblings}")
             libs+=("$lib")
             versions+=("$version")
             ids+=("$id")
@@ -340,6 +337,7 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
     fi
     if ((misses)); then
         local metadata
+        baseline_package "${manifest%/*}" Cargo.lock "$dependencies"
         metadata=$(cargo metadata --manifest-path "$manifest" --format-version 1)
         packages=$(jq --binary -r --arg cut "$cut" '.packages[] | select(.source != null) |
             "\(.name) \(.version) \([.targets[] | select(.kind | index("lib") or index("rlib") or ($cut != "" and index("proc-macro"))) | .name][0] // "-")"' <<<"$metadata")
@@ -358,6 +356,8 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
         else
             if [[ ! -v "isolated[$i]" ]]; then
                 baseline+=(-p "${crates[$i]}@${versions[$i]}")
+                lib=${released["${crates[$i]} ${versions[$i]}"]}
+                baseline_libs+=("${lib//-/_}")
             fi
             continue
         fi
@@ -369,86 +369,91 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
         fi
     done
 
-    export RUSTC_BOOTSTRAP=1 RUSTDOCFLAGS="$flags"
+    # Each job line is the libraries, the directory for their JSON, and the arguments (isolated.py).
+    local jobs=()
     # Without a `-p`, Cargo would document every default member.
     if ((${#current[@]})); then
-        cargo doc --locked --no-deps --all-features "${current[@]}"
+        jobs+=("${current_libs[*]}"$'\t'"$docs/current"$'\t'"$(tabbed --locked --no-deps --all-features "${current[@]}")")
     fi
     if ((${#baseline[@]})); then
-        CARGO_TARGET_DIR=$root/target/api-diff-baseline cargo doc --manifest-path "$manifest" --no-deps "${baseline[@]}"
+        jobs+=("${baseline_libs[*]}"$'\t'"$docs/baseline"$'\t'"$(tabbed --manifest-path "$manifest" --no-deps "${baseline[@]}")")
     fi
-    local jobs=()
     for i in "${!isolated[@]}"; do
+        tag=${tags[$i]}
         # Unset above when the release has no library.
         [[ -n ${crates[$i]:-} ]] || continue
-        jobs+=("${libs[$i]//-/_}"$'\t'"${docs[$i]}"$'\t'--locked$'\t'--no-deps$'\t'"--features=${isolated[$i]}"$'\t'-p$'\t'"${ids[$i]}")
+        jobs+=("${libs[$i]//-/_}"$'\t'"$docs/current$tag"$'\t'"$(tabbed --locked --no-deps "--features=${isolated[$i]}" -p "${ids[$i]}")")
         [[ -n "${versions[$i]}" && ! -v "baseline_json[i]" ]] || continue
-        dir=$out/rust/baseline-${crates[$i]}${tags[$i]}
-        mkdir -p "$dir/src"
-        : >"$dir/src/lib.rs"
-        printf '[package]\nname = "api-diff-baseline"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n[workspace]\n\n[dependencies]\n%s = { version = "=%s", features = %s }\n' \
-            "${crates[$i]}" "${versions[$i]}" "${isolated_released[$i]}" >"$dir/Cargo.toml"
-        # The same resolved versions, without unifying private features from dependents.
-        cp "$out/rust/baseline/Cargo.lock" "$dir/Cargo.lock"
+        dir=$root/target/api-diff-baseline/crate-${crates[$i]}$tag
+        # The versions the shared baseline resolved, without unifying private features from dependents.
+        baseline_package "$dir" "${manifest%/*}/Cargo.lock" \
+            "${crates[$i]} = { version = \"=${versions[$i]}\", features = ${isolated_released[$i]} }"
         lib=${released["${crates[$i]} ${versions[$i]}"]}
-        jobs+=("${lib//-/_}"$'\t'"${baseline_docs[$i]}"$'\t'--manifest-path$'\t'"$dir/Cargo.toml"$'\t'--no-deps$'\t'-p$'\t'"${crates[$i]}@${versions[$i]}")
+        jobs+=("${lib//-/_}"$'\t'"$docs/baseline$tag"$'\t'"$(tabbed --manifest-path "$dir/Cargo.toml" --no-deps -p "${crates[$i]}@${versions[$i]}")")
     done
     if ((${#jobs[@]})); then
-        printf '%s\n' "${jobs[@]}" | python3 sh/api-diff/isolated.py "$root/target/api-diff-lanes"
+        printf '%s\n' "${jobs[@]}" |
+            RUSTC_BOOTSTRAP=1 RUSTDOCFLAGS="$flags" python3 sh/api-diff/isolated.py "$lanes" "$out/rust/workspace.json"
     fi
-    unset RUSTC_BOOTSTRAP RUSTDOCFLAGS
 
+    # Every check at once, up to the CPUs; the rows below keep the crates' order.
+    local cpus
+    cpus=$(getconf _NPROCESSORS_ONLN)
     for i in "${!crates[@]}"; do
+        [[ -n "${versions[$i]}" ]] || continue
         name=${crates[$i]}
-        label=${labels[$i]}
         tag=${tags[$i]}
-        if [[ -z "${versions[$i]}" ]]; then
-            rust_row "$label" "absent at $cut" new "${docs[$i]}/${libs[$i]//-/_}.json" ""
-            continue
-        fi
         if [[ ! -v "baseline_json[i]" ]]; then
             lib=${released["$name ${versions[$i]}"]}
-            baseline_json[i]=${baseline_docs[$i]}/${lib//-/_}.json
+            baseline_json[i]=$docs/baseline$tag/${lib//-/_}.json
             staged=$(mktemp "$cache/.staged.XXXXXX")
             cp "${baseline_json[i]}" "$staged"
             mv "$staged" "${keys[i]}"
         fi
+        while (($(jobs -rp | wc -l) >= cpus)); do
+            wait -n || true
+        done
+        semver_check "$name" "${baseline_json[i]}" "$docs/current$tag/${libs[$i]//-/_}.json" "$out/rust/$name$tag" &
+    done
+    wait
+
+    for i in "${!crates[@]}"; do
+        name=${crates[$i]}
+        tag=${tags[$i]}
+        new=$docs/current$tag/${libs[$i]//-/_}.json
+        if [[ -z "${versions[$i]}" ]]; then
+            rust_row "${labels[$i]}" "absent at $cut" new "$new" ""
+            continue
+        fi
         old=${baseline_json[i]}
-        new=${docs[$i]}/${libs[$i]//-/_}.json
         log=$out/rust/$name$tag.log
-        status=0
-        cargo semver-checks check-release --color never --release-type minor -p "$name" \
-            --baseline-rustdoc "$old" --current-rustdoc "$new" >"$log" 2>&1 || status=$?
+        status=$(<"$out/rust/$name$tag.status")
         case "$status" in
-            0) rust_row "$label" "${versions[$i]}" unchanged "$new" "$old" ;;
+            0) rust_row "${labels[$i]}" "${versions[$i]}" unchanged "$new" "$old" ;;
             100)
                 # cargo-semver-checks sees one crate's rustdoc JSON, where an item moved to another
                 # crate and re-exported at its old path reads as removed: settled below.
-                if sources[$i]=$(python3 sh/api-diff/reexports.py sources "${docs[$i]}/${libs[$i]//-/_}.json" "$log"); then
-                    # Kept aside, since documenting it as a source below overwrites it.
-                    cp "$new" "$out/rust/$name$tag.json"
+                if sources[$i]=$(python3 sh/api-diff/reexports.py sources "$new" "$log"); then
                     relocated+=("$i")
                 else
-                    rust_row "$label" "${versions[$i]}" break "$new" "$old" "$(semver_body "$log")"
+                    rust_row "${labels[$i]}" "${versions[$i]}" break "$new" "$old" "$(semver_body "$log")"
                 fi
                 ;;
             *)
                 cat "$log" >&2
-                echo "cargo semver-checks failed on $label with exit code $status" >&2
+                echo "cargo semver-checks failed on ${labels[$i]} with exit code $status" >&2
                 exit 1
                 ;;
         esac
     done
 
     # Each moved item against its released definition, through a view of the crate it moved to
-    # that re-exports it at its old path. After every crate's own check, since documenting a
-    # source with its public features alone overwrites its JSON from the shared build.
+    # that re-exports it at its old path.
     for i in "${relocated[@]}"; do
         name=${crates[$i]}
-        label=${labels[$i]}
         tag=${tags[$i]}
         old=${baseline_json[i]}
-        new=$out/rust/$name$tag.json
+        new=$docs/current$tag/${libs[$i]//-/_}.json
         result=re-exported
         logs=("$out/rust/$name$tag.log")
         for source in ${sources[$i]}; do
@@ -458,9 +463,10 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
                 continue
             fi
             if [[ ! -v "documented[$source$tag]" ]]; then
-                RUSTC_BOOTSTRAP=1 RUSTDOCFLAGS="-Z unstable-options --output-format json" \
+                # In a lane, whose documentation has been copied out by now.
+                CARGO_TARGET_DIR=$lanes/0 RUSTC_BOOTSTRAP=1 RUSTDOCFLAGS="$flags" \
                     cargo doc --locked --no-deps "${source_features[$source$tag]}" -p "${source_ids[$source]}"
-                cp "$target/doc/$source.json" "$out/rust/source-$source$tag.json"
+                cp "$lanes/0/doc/$source.json" "$out/rust/source-$source$tag.json"
                 documented[$source$tag]=1
             fi
             view=$out/rust/$name$tag-in-$source
@@ -469,10 +475,8 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
                 result="break"
                 continue
             fi
-            status=0
-            cargo semver-checks check-release --color never --release-type minor -p "$name" \
-                --baseline-rustdoc "$old" \
-                --current-rustdoc "$view.json" >"$view.log" 2>&1 || status=$?
+            semver_check "$name" "$old" "$view.json" "$view"
+            status=$(<"$view.status")
             case "$status" in
                 0) ;;
                 100)
@@ -481,7 +485,7 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
                     ;;
                 *)
                     cat "$view.log" >&2
-                    echo "cargo semver-checks failed on $label's items in $source with exit code $status" >&2
+                    echo "cargo semver-checks failed on ${labels[$i]}'s items in $source with exit code $status" >&2
                     exit 1
                     ;;
             esac
@@ -489,8 +493,42 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
         # The logs fail the items a verified move settled, so only a break shows them.
         body=
         [[ "$result" != break ]] || body=$(semver_body "${logs[@]}")
-        rust_row "$label" "${versions[$i]}" "$result" "$new" "$old" "$body"
+        rust_row "${labels[$i]}" "${versions[$i]}" "$result" "$new" "$old" "$body"
     done
+}
+
+# The arguments as the tab-separated fields of an isolated.py job.
+tabbed() {
+    local IFS=$'\t'
+    printf '%s' "$*"
+}
+
+# Write the package in $1 that depends on the releases in $3, resolved from the lockfile $2. One
+# written from the same inputs stays as Cargo left it, so the next run resolves and rebuilds nothing.
+baseline_package() {
+    local dir=$1 lock=$2 manifest
+    # Its own workspace, so the repository's does not claim it.
+    manifest=$'[package]\nname = "api-diff-baseline"\nversion = "0.0.0"\nedition = "2024"\npublish = false\n\n[workspace]\n\n[dependencies]\n'$3
+    # Cargo rewrites Cargo.lock, so seed.lock keeps what it started from. Written last, it also
+    # marks the package whole.
+    if cmp -s "$lock" "$dir/seed.lock" && cmp -s "$dir/Cargo.toml" <(printf '%s\n' "$manifest"); then
+        return
+    fi
+    rm -f "$dir/seed.lock"
+    mkdir -p "$dir/src"
+    : >"$dir/src/lib.rs"
+    printf '%s\n' "$manifest" >"$dir/Cargo.toml"
+    # Cargo keeps a lockfile's versions where they satisfy the manifest and drops the rest.
+    cp "$lock" "$dir/Cargo.lock"
+    cp "$lock" "$dir/seed.lock"
+}
+
+# Check a crate's current JSON ($3) against its baseline's ($2), into $4.log and $4.status.
+semver_check() {
+    local status=0
+    cargo semver-checks check-release --color never --release-type minor -p "$1" \
+        --baseline-rustdoc "$2" --current-rustdoc "$3" >"$4.log" 2>&1 || status=$?
+    echo "$status" >"$4.status"
 }
 
 # Keep semver-checks authoritative for breaks, even when a crate also gained items.
@@ -616,9 +654,45 @@ floors() {
     done <<<"$moved"
 }
 
+# The backends share no output, so they run at once, each in a process group of its own: one that
+# fails, or an interrupt, stops the others with everything they started.
+declare -A running=()
+stop() {
+    local pid
+    for pid in "${!running[@]}"; do
+        kill -- "-$pid" 2>/dev/null || true
+    done
+    wait
+}
+trap stop EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+set -m
 for backend in "${backends[@]}"; do
-    echo "api-diff: $backend" >&2
-    "$backend"
+    rows=$out/$backend.rows.md
+    details=$out/$backend.details.md
+    : >"$rows"
+    : >"$details"
+    ("$backend" 2>&1 | sed -u "s/^/$backend: /" >&2) &
+    running[$!]=$backend
+done
+set +m
+while ((${#running[@]})); do
+    status=0
+    wait -n -p finished "${!running[@]}" || status=$?
+    backend=${running[$finished]}
+    unset "running[$finished]"
+    if ((status)); then
+        echo "api-diff: $backend failed" >&2
+        exit "$status"
+    fi
+done
+trap - EXIT INT TERM
+
+# In the backends' order, whichever finished first.
+printf '| Surface | Baseline | Result |\n| --- | --- | --- |\n' >"$summary"
+for backend in "${backends[@]}"; do
+    cat "$out/$backend.rows.md" >>"$summary"
 done
 
 {
@@ -635,10 +709,9 @@ done
     fi
     echo
     cat "$summary"
-    if [[ -s "$details" ]]; then
-        echo
-        echo "## Changes"
-        cat "$details"
+    changes=$(for backend in "${backends[@]}"; do cat "$out/$backend.details.md"; done)
+    if [[ -n "$changes" ]]; then
+        printf '\n## Changes\n%s\n' "$changes"
     fi
 } >"$out/report.md"
 cat "$out/report.md"
