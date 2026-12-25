@@ -653,7 +653,7 @@ async function replay({
 			const pcm = device.quantum();
 			if (!pcm) return;
 			record(audible, samples(at), pcm);
-			if (pcm[0] !== 0) heard.push({ at: at + output.latency, timestamp: mediaOf(pcm[0]) });
+			if (pcm[0] !== 0) heard.push({ at: at + output.latency + (output.base ?? 0), timestamp: mediaOf(pcm[0]) });
 		}),
 		...(output.change ? [output.change] : []).map(async ({ at, latency }) => {
 			await until(at);
@@ -1022,16 +1022,16 @@ const ENGINES = [
 ] as const;
 
 for (const [engine, stamped] of ENGINES) {
-	test.each(BLUETOOTH)(
-		`${engine}: a cold unmute onto a %i ms Bluetooth output never freezes the picture`,
-		async (latency) => {
+	test.each(BLUETOOTH.flatMap((latency) => [0, 10].map((base) => [latency, base])))(
+		`${engine}: a cold unmute onto a %i ms Bluetooth output, %i ms a callback, never freezes the picture`,
+		async (latency, base) => {
 			const unmute = START + 2 * GOP;
 			const row = await replay({
 				duration: 8 * GOP,
 				delay: "auto",
 				unmute,
 				// The headset sleeps while nothing plays.
-				output: { latency: 0, stamped, change: { at: unmute, latency } },
+				output: { latency: 0, stamped, base, change: { at: unmute, latency } },
 			});
 			if (!row) return;
 			const metrics = video({ ...row, from: OPENED });

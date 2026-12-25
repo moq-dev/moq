@@ -213,6 +213,14 @@ export class Decoder {
 		buffered: new Signal<Container.BufferedRanges>([]),
 	};
 	readonly #delay = new Signal<TrackDelay | undefined>(undefined);
+
+	/**
+	 * How long before its turn to release each picture, for the display to show it on time. Zero
+	 * unless a renderer sets it.
+	 *
+	 * @internal Written by the built-in renderer.
+	 */
+	readonly lead = new Signal<Duration>(Duration.ZERO);
 	/** The derived outputs, read-only. */
 	readonly out: Readonlys<DecoderOutput> = this.#out;
 
@@ -294,6 +302,7 @@ export class Decoder {
 		});
 		this.#clock = this.sync.track({
 			target: this.#delay,
+			lead: this.lead,
 			startup,
 			active: () => {
 				const active = this.#active.peek();

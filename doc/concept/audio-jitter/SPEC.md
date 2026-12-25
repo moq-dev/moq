@@ -635,6 +635,17 @@ and speaker. The output latency is the most the device reported over the last
 A fixed browser delay is still taken literally, and a fixed native delay is
 raised to the output latency, as [Fixed targets](#fixed-targets) describes.
 
+## At the screen
+
+A picture takes time to show too. The compositor takes a drawn one at the next
+refresh, half an interval away on average, and the display shows it a refresh
+later. The browser measures the refresh interval from animation callbacks while
+the page is visible and releases each picture one and a half intervals before
+its turn. In auto that **display lead** adds to the video track's target, and so
+costs nothing when audio already holds more. `instant` ignores it, and the
+playhead and audio never move for it. A page without animation callbacks, or a
+decoder without a canvas, leads by nothing.
+
 ## Rise, fall, startup, and the ceiling
 
 The **target** has no separate rise or fall limiter. Subscriptions, buffer
@@ -643,9 +654,9 @@ its full lead even when video has been playing closer to live.
 
 In automatic playback, both native and browser video slow to 90% speed to
 absorb a rise of up to 500 ms. On a cold Bluetooth join the picture briefly
-leads the new audio while it builds up that delay. Once audio is sounding,
-video takes any increase in device latency immediately because the ring
-renders further ahead. The remaining rise can ease only within the ring's
+leads the new audio while it builds up that delay. Once audio has reached the
+speaker, video takes any increase in device latency immediately because the
+ring renders further ahead. The remaining rise can ease only within the ring's
 stretch bound (including lookahead unless stretch is zero), up to 500 ms.
 A second rise starts from the delay already reached.
 

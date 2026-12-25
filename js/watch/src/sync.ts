@@ -163,6 +163,8 @@ export type Span = { start: Duration; end: Duration; lead?: Duration; complete?:
 export type TrackProps = {
 	/** The track's "auto" playout target, unset until it has one. */
 	target: Getter<TrackTarget | undefined>;
+	/** How long its output takes to show a frame once released, so {@link Track.wait} releases it that early. */
+	lead?: Getter<Duration>;
 	/** Whether this track is audio and currently has an established output. @internal */
 	sounding?: () => boolean;
 	/** For buffered startup: undefined is inactive, null is selected but has no playable span yet. */
@@ -526,7 +528,8 @@ export class Clock {
 
 			// NOTE: This function runs in parallel for each frame.
 			const at = wall();
-			const remaining = reference + timestamp.asMillis() - at;
+			const lead = part?.props.lead?.peek().asMillis() ?? 0;
+			const remaining = reference + timestamp.asMillis() - lead - at;
 			// The playhead eases at 1 - CAP onto a higher delay or 1 + CAP onto a lower one, then runs at
 			// real time. A rise is due on whichever line reaches this frame first and a fall on whichever
 			// reaches it last, even across the bend.
@@ -567,6 +570,7 @@ export class Clock {
 				this.phase.changed(wake),
 				this.paused.changed(wake),
 				...(part ? [part.epoch.changed(wake)] : []),
+				...(part?.props.lead ? [part.props.lead.changed(wake)] : []),
 			];
 			if (signal) {
 				signal.addEventListener("abort", wake, { once: true });
@@ -616,7 +620,8 @@ export class Track {
 	}
 
 	/**
-	 * Sleep until it's time to render this frame, then resolve whether to present it.
+	 * Sleep until it's time to render this frame, the track's lead before its turn, then resolve whether to
+	 * present it.
 	 *
 	 * `true` presents the frame now. `false` drops it: it was unanchored, a skip passed over it, a
 	 * reset ended its timeline, or `close()` or `signal` released the wait.
@@ -793,7 +798,9 @@ export class Sync {
 					part.anchor > reference
 						? Math.max(0, minimum - reference)
 						: 0;
-				delay = delay.max(parts.network.add(parts.extra.max(Duration.millis(offset))));
+				// A track released early has that much less time to arrive.
+				const lead = props.lead ? effect.get(props.lead) : Duration.ZERO;
+				delay = delay.max(parts.network.add(parts.extra.max(Duration.millis(offset))).add(lead));
 				network = network.max(parts.network).min(DELAY_MAX);
 				if (parts.output) output = output.max(parts.output);
 			}

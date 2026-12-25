@@ -359,7 +359,7 @@ export class Decoder {
 		});
 		this.#track = this.sync.track({
 			target: playout,
-			sounding: () => this.#ring.peek()?.stalled.peek() === false,
+			sounding: () => this.#ring.peek()?.sounding === true,
 			startup,
 			active: () => {
 				const phase = this.#phase.peek();

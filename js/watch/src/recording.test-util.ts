@@ -217,10 +217,13 @@ export function record(origin: Origin.Producer, options: RecordOptions = {}) {
 export async function watch(clock: ReturnType<typeof manual>, device: ReturnType<typeof browser>, duration: number) {
 	const pictures: { at: number; timestamp: number; publisher: number }[] = [];
 	const audible: number[] = [];
+	let drawn = device.refresh();
 	for (let i = 0; i * QUANTUM_MS < duration; i++) {
 		const at = i * QUANTUM_MS;
 		if (device.quantum()?.some((sample) => sample !== 0)) audible.push(at);
-		const picture = device.refresh();
+		// A display shows what was drawn by one refresh at the next, which the player leads by.
+		const picture = drawn;
+		drawn = device.refresh();
 		if (picture && pictures.at(-1)?.timestamp !== picture.timestamp / 1000)
 			pictures.push({ at, timestamp: picture.timestamp / 1000, publisher: picture.publisher });
 		await clock.advance(Duration.millis(QUANTUM_MS));

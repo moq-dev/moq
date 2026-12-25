@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
-import { Duration, type Installed, wall } from "@moq/clock";
+import { Duration, type Installed, wall, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Moq from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
@@ -895,5 +895,269 @@ test("a page stalled past a suspend takes the jump where the audio thread woke",
 		// The suspend left the media timeline an hour ahead, and the next Manual clock has the same
 		// origin, so it would continue it: a read on the host clock's own origin starts a new one.
 		MediaClock.now();
+	}
+});
+
+// Chromium's track processor, handing over the blocks a test pushes.
+function installTrackProcessor() {
+	const processors: { options: { maxBufferSize?: number }; push: (data: AudioData) => void; end: () => void }[] = [];
+	const previous = Object.getOwnPropertyDescriptor(globalThis, "MediaStreamTrackProcessor");
+	class Processor {
+		readable: ReadableStream<AudioData>;
+		constructor(options: { maxBufferSize?: number }) {
+			let controller!: ReadableStreamDefaultController<AudioData>;
+			this.readable = new ReadableStream({
+				start(c) {
+					controller = c;
+				},
+			});
+			processors.push({
+				options,
+				push: (data) => controller.enqueue(data),
+				end: () => controller.close(),
+			});
+		}
+	}
+	Object.defineProperty(globalThis, "MediaStreamTrackProcessor", {
+		configurable: true,
+		writable: true,
+		value: Processor,
+	});
+	return {
+		processors,
+		[Symbol.dispose]() {
+			if (previous) Object.defineProperty(globalThis, "MediaStreamTrackProcessor", previous);
+			else Reflect.deleteProperty(globalThis, "MediaStreamTrackProcessor");
+		},
+	};
+}
+
+// Captures through a fake processor, collecting each frame's span in microseconds.
+async function processed(props: { sampleRate?: number; channelCount?: number } = {}) {
+	const capture = new Capture({ enabled: true, source: new Signal(fakeSource()) as never, ...props });
+	await settle();
+	const effect = new Effect();
+	const reader = capture.out.frames.peek()?.subscribe(effect).getReader();
+	if (!reader) throw new Error("no capture frames");
+	const frames: { start: number; end: number; channels: number }[] = [];
+	void (async () => {
+		for (;;) {
+			const { value } = await reader.read();
+			if (!value) return;
+			const start = value.timestamp.asMicros();
+			const rate = capture.out.format.peek()?.sampleRate ?? Number.NaN;
+			const end = start + (value.channels[0].length / rate) * 1_000_000;
+			frames.push({ start, end, channels: value.channels.length });
+		}
+	})();
+	return {
+		capture,
+		frames,
+		gaps: () =>
+			frames
+				.slice(1)
+				.map((frame, i) => frame.start - frames[i].end)
+				.filter((gap) => Math.abs(gap) > 1),
+		async close() {
+			effect.close();
+			capture.close();
+			await settle();
+			// As above: leave the next Manual clock a fresh media timeline.
+			MediaClock.now();
+		},
+	};
+}
+
+// A 10 ms block stamped `timestamp` milliseconds from whatever origin the track counts from.
+function block(timestamp: number, { sampleRate = 48_000, channels = 1 } = {}): AudioData {
+	const numberOfFrames = sampleRate / 100;
+	return new FakeAudioData({
+		format: "f32-planar",
+		sampleRate,
+		numberOfChannels: channels,
+		numberOfFrames,
+		timestamp: timestamp * 1_000,
+		data: new Float32Array(numberOfFrames).fill(0.5),
+	});
+}
+
+const BLOCK = Duration.millis(10);
+
+test("a track processor stamps each block when it arrived, before any gesture", async () => {
+	using webaudio = installGatedWebAudio();
+	using chromium = installTrackProcessor();
+	const run = await processed();
+	try {
+		const arrivals: number[] = [];
+		for (let i = 0; i < 300; i++) {
+			arrivals.push(MediaClock.now().asMicros());
+			chromium.processors[0].push(block(90_000 + i * 10));
+			await settle();
+			clock.jump(BLOCK);
+		}
+		expect(run.frames).toHaveLength(300);
+		expect(run.gaps()).toEqual([]);
+		// The resampler holds its 12 sample lookahead back, so each frame starts that much earlier.
+		for (const [i, { start }] of run.frames.entries()) {
+			if (i > 0) expect(Math.abs(start - (arrivals[i] - (12 / 48_000) * 1_000_000))).toBeLessThan(1);
+		}
+		// The graph waits for its gesture and builds no worklet, yet its head is there to tap.
+		expect(webaudio.contexts[0].state).toBe("suspended");
+		expect(webaudio.worklets).toHaveLength(0);
+		expect<unknown>(run.capture.out.root.peek()).toBe(webaudio.roots[0]);
+		expect(run.capture.blocked.peek()).toBeUndefined();
+		expect(run.capture.out.format.peek()).toEqual({ sampleRate: 48_000, channelCount: 1 });
+	} finally {
+		await run.close();
+	}
+	expect(run.capture.out.root.peek()).toBeUndefined();
+	expect(run.capture.out.format.peek()).toBeUndefined();
+	expect(run.capture.out.frames.peek()).toBeUndefined();
+});
+
+test("a track processor's backlog keeps its timeline through a stalled page", async () => {
+	using _webaudio = installGatedWebAudio();
+	using chromium = installTrackProcessor();
+	const run = await processed();
+	try {
+		const [processor] = chromium.processors;
+		let i = 0;
+		const live = async (count: number) => {
+			for (const end = i + count; i < end; i++) {
+				processor.push(block(i * 10));
+				await settle();
+				clock.jump(BLOCK);
+			}
+		};
+		await live(500);
+		// The page stalls five seconds, then reads everything the processor held.
+		clock.jump(Duration.secs(5));
+		for (const end = i + 500; i < end; i++) {
+			processor.push(block(i * 10));
+			await settle();
+		}
+		await live(1);
+		// The backlog drains over several host tasks.
+		for (let task = 0; task < 60; task++) await yieldNow();
+		await live(499);
+		expect(processor.options.maxBufferSize).toBeGreaterThanOrEqual(500);
+		expect(run.frames).toHaveLength(1_500);
+		expect(run.gaps()).toEqual([]);
+		expect(Math.abs((run.frames.at(-1)?.end ?? 0) - MediaClock.now().asMicros())).toBeLessThan(1_000);
+	} finally {
+		await run.close();
+	}
+});
+
+test("a track processor's backlog drains in one burst without losing a block", async () => {
+	using _webaudio = installGatedWebAudio();
+	using chromium = installTrackProcessor();
+	const run = await processed();
+	try {
+		const [processor] = chromium.processors;
+		const drained = async () => {
+			for (let i = 0; i < 60; i++) {
+				await yieldNow();
+				clock.jump(Duration.millis(1));
+			}
+		};
+		// The page is busy as the track opens, and later for five seconds.
+		const origin = MediaClock.now().asMicros();
+		clock.jump(Duration.millis(200));
+		for (let i = 0; i <= 20; i++) processor.push(block(i * 10));
+		await drained();
+		expect(run.frames).toHaveLength(21);
+		expect(Math.abs(run.frames[0].start - origin)).toBeLessThan(1_000);
+
+		clock.jump(Duration.millis(5_000 - 60));
+		for (let i = 21; i <= 520; i++) processor.push(block(i * 10));
+		await drained();
+		expect(run.frames).toHaveLength(521);
+		expect(run.gaps()).toEqual([]);
+	} finally {
+		await run.close();
+	}
+});
+
+test("a track processor that delivers nothing still reports a format", async () => {
+	using _webaudio = installGatedWebAudio();
+	using chromium = installTrackProcessor();
+	const run = await processed();
+	try {
+		expect(run.capture.out.format.peek()).toBeUndefined();
+		clock.jump(Duration.secs(1));
+		await settle();
+		expect(run.capture.out.format.peek()).toEqual({ sampleRate: 48_000, channelCount: 1 });
+		chromium.processors[0].push(block(0, { channels: 2 }));
+		await settle();
+		clock.jump(BLOCK);
+		await settle();
+		expect(run.capture.out.format.peek()).toEqual({ sampleRate: 48_000, channelCount: 2 });
+	} finally {
+		await run.close();
+	}
+});
+
+// A page-fed track, such as a voice agent's, delivers nothing between utterances.
+test("a track processor's timeline jumps a sleep or a pause at once", async () => {
+	using _webaudio = installGatedWebAudio();
+	for (const idle of ["sleep", "pause", "uncounted pause"] as const) {
+		using chromium = installTrackProcessor();
+		const run = await processed();
+		try {
+			const [processor] = chromium.processors;
+			// Some pages count samples, so their timestamps stand still through a pause.
+			let samples = 0;
+			const stamp = () => (idle === "uncounted pause" ? samples++ * 10 : MediaClock.now().asMillis());
+			const live = async () => {
+				for (let i = 0; i < 200; i++) {
+					processor.push(block(stamp()));
+					await settle();
+					clock.jump(BLOCK);
+				}
+			};
+			await live();
+			if (idle === "sleep") clock.suspend(Duration.secs(4));
+			else clock.jump(Duration.secs(4));
+			await live();
+			const gaps = run.gaps();
+			expect(gaps).toHaveLength(1);
+			expect(Math.abs(gaps[0] - 4_000_000)).toBeLessThan(1_000);
+			// The gap lands on the first block after it, not a window later.
+			expect(run.frames[200].start - run.frames[199].end).toBe(gaps[0]);
+		} finally {
+			await run.close();
+		}
+	}
+});
+
+test("a track processor converts the rate and layout, live, on one timeline", async () => {
+	using _webaudio = installGatedWebAudio();
+	using chromium = installTrackProcessor();
+	const run = await processed();
+	try {
+		const [processor] = chromium.processors;
+		let i = 0;
+		const live = async (options: { sampleRate?: number; channels?: number }) => {
+			for (const end = i + 100; i < end; i++) {
+				processor.push(block(i * 10, options));
+				await settle();
+				clock.jump(BLOCK);
+			}
+			return run.capture.out.format.peek();
+		};
+		// Opus has no 44.1 kHz, which a Bluetooth microphone reports.
+		expect(await live({ sampleRate: 44_100, channels: 2 })).toEqual({ sampleRate: 48_000, channelCount: 2 });
+		run.capture.channelCount.set(1);
+		expect(await live({ sampleRate: 44_100, channels: 2 })).toEqual({ sampleRate: 48_000, channelCount: 1 });
+		run.capture.sampleRate.set(24_000);
+		expect(await live({ sampleRate: 48_000, channels: 1 })).toEqual({ sampleRate: 24_000, channelCount: 1 });
+		expect(chromium.processors).toHaveLength(1);
+
+		// Each new format's filter opens on the old one's end, so only its lookahead can overlap.
+		for (const gap of run.gaps()) expect(Math.abs(gap)).toBeLessThan(1_000);
+		expect(Math.abs((run.frames.at(-1)?.end ?? 0) - MediaClock.now().asMicros())).toBeLessThan(5_000);
+	} finally {
+		await run.close();
 	}
 });

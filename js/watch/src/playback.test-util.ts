@@ -15,6 +15,8 @@ export type Output = {
 	latency: number;
 	/** Whether `getOutputTimestamp()` trails by that latency, as Chrome's does and Safari's does not. */
 	stamped: boolean;
+	/** The render callback before that latency, in ms, which the context reports from the start. */
+	base?: number;
 };
 let output: Output = { latency: 0, stamped: true };
 
@@ -30,14 +32,19 @@ class FakeContext extends EventTarget {
 	state: AudioContextState = "running";
 	readonly destination = {};
 	currentTime = 0;
-	readonly baseLatency = 0;
+	get baseLatency() {
+		return (output.base ?? 0) / 1000;
+	}
 	get outputLatency() {
 		return output.latency / 1000;
 	}
 	readonly sampleRate = RATE;
 	readonly audioWorklet = { addModule: async () => {} };
 	getOutputTimestamp() {
-		const contextTime = Math.max(0, this.currentTime - (output.stamped ? this.outputLatency : 0));
+		const contextTime = Math.max(
+			0,
+			this.currentTime - (output.stamped ? this.baseLatency + this.outputLatency : 0),
+		);
 		return { contextTime, performanceTime: now().since(Instant.ZERO).asMillis() };
 	}
 	async suspend() {

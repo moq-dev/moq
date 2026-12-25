@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { yieldNow } from "@moq/clock";
+import { Duration, yieldNow } from "@moq/clock";
 import type * as Catalog from "@moq/hang/catalog";
 import { Signal } from "@moq/signals";
 import { waitFor } from "../wait-for.test-util.ts";
@@ -39,6 +39,8 @@ describe("Renderer", () => {
 		} as unknown as VideoFrame;
 		const catalog = new Signal<Catalog.Video | undefined>({ renditions: {}, rotation: 0 });
 		const decoder = {
+			in: { enabled: new Signal(false) },
+			lead: new Signal(Duration.ZERO),
 			out: {
 				display: new Signal({ width: 640, height: 360 }),
 				frame: new Signal<VideoFrame | undefined>(frame),
@@ -96,6 +98,8 @@ describe("Renderer", () => {
 		// No IntersectionObserver exists here: an offscreen canvas must never ask for one.
 		const canvas = new globals.OffscreenCanvas() as unknown as OffscreenCanvas;
 		const decoder = {
+			in: { enabled: new Signal(false) },
+			lead: new Signal(Duration.ZERO),
 			out: {
 				display: new Signal(undefined),
 				frame: new Signal<VideoFrame | undefined>(undefined),
@@ -131,6 +135,8 @@ describe("Renderer", () => {
 		expect(typeof document).toBe("undefined");
 
 		const decoder = {
+			in: { enabled: new Signal(false) },
+			lead: new Signal(Duration.ZERO),
 			out: {
 				display: new Signal(undefined),
 				frame: new Signal<VideoFrame | undefined>(undefined),

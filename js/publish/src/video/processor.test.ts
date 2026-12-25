@@ -61,6 +61,11 @@ class FakeWorker {
 		this.#frames += 1;
 	}
 
+	// Move the later arrivals by `ms`.
+	shift(ms: number): void {
+		this.#at += ms;
+	}
+
 	terminate(): void {
 		this.terminated = true;
 	}
@@ -194,6 +199,36 @@ test("falls back to arrival time when the source clock is stuck", async () => {
 	expect((second.value?.timestamp ?? 0) - (first.value?.timestamp ?? 0)).toBe(10_000);
 	expect((third.value?.timestamp ?? 0) - (second.value?.timestamp ?? 0)).toBe(10_000);
 
+	await reader.cancel();
+});
+
+test("a late first frame does not hold the rest late", async () => {
+	supported = true;
+	advance = 33_000;
+	arrivalStep = 33;
+	spawned.length = 0;
+	const reader = TrackProcessor(new FakeTrack() as unknown as Parameters<typeof TrackProcessor>[0]).getReader();
+	const stamps: number[] = [];
+	const origin = MediaClock.now().asMicros();
+	for (let i = 0; i < 5; i++) {
+		// The first frame waited 20 ms for the page, and only the first.
+		if (i === 1) spawned[0].shift(-20);
+		const { value } = await reader.read();
+		stamps.push((value?.timestamp ?? Number.NaN) - origin);
+	}
+	expect(stamps).toEqual([0, 33_000, 46_000, 79_000, 112_000]);
+	await reader.cancel();
+});
+
+test("frames fed ahead of time keep their spacing", async () => {
+	supported = true;
+	advance = 33_000;
+	arrivalStep = 1;
+	spawned.length = 0;
+	const reader = TrackProcessor(new FakeTrack() as unknown as Parameters<typeof TrackProcessor>[0]).getReader();
+	const stamps: number[] = [];
+	for (let i = 0; i < 4; i++) stamps.push((await reader.read()).value?.timestamp ?? Number.NaN);
+	expect(stamps.map((stamp) => stamp - stamps[0])).toEqual([0, 33_000, 66_000, 99_000]);
 	await reader.cancel();
 });
 

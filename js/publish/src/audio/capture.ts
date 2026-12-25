@@ -1,5 +1,5 @@
 import * as Browser from "@moq/browser";
-import { Duration, now, wall } from "@moq/clock";
+import { Duration, now, sleep, wall, yieldNow } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import { type Computed, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { Distributor, type Fanout } from "@moq/video";
@@ -8,7 +8,8 @@ import * as MediaClock from "../media-clock.ts";
 import { follow } from "../media-timeline.ts";
 // A blob: URL, or a hosted file when assets() is set; see vite-plugin-worklet.
 import CaptureWorklet from "./capture-worklet.ts?worklet";
-import { Stamper } from "./drift.ts";
+import { type Arrival, Delivery } from "./delivery.ts";
+import { RESYNC, Stamper } from "./drift.ts";
 import { isSampleSource, normalizeSource, type SampleSource, type Source, type SourceConfig } from "./types.ts";
 
 /** A chunk of planar PCM, timestamped against the shared wall clock. */
@@ -27,6 +28,40 @@ export interface WorkletFrame {
 	rendered: number;
 }
 
+// A block as a track processor delivered it.
+interface Block extends Arrival {
+	/** The rate it was captured at, in Hz. */
+	from: number;
+	planes: Float32Array[];
+	/** When it was read, in microseconds on the media clock. */
+	arrived: number;
+}
+
+// The track's own blocks, where the page can read them. A processor may take only video.
+function processor(track: SourceConfig["track"]): ReadableStream<AudioData> | undefined {
+	if (!("MediaStreamTrackProcessor" in globalThis)) return undefined;
+	try {
+		return new MediaStreamTrackProcessor({ track, maxBufferSize: BACKLOG }).readable;
+	} catch {
+		return undefined;
+	}
+}
+
+// Whether the track has another block ready behind the ones it just gave.
+async function more(next: Promise<{ done: boolean }>): Promise<boolean> {
+	const timer = new AbortController();
+	const ready = next.then(({ done }) => !done);
+	const idle = sleep(SOON, { signal: timer.signal }).then(
+		() => false,
+		() => false,
+	);
+	try {
+		return await Promise.race([ready, idle]);
+	} finally {
+		timer.abort();
+	}
+}
+
 /** The PCM format frames actually arrive in, which is not always the one we asked for. */
 export interface Format {
 	/** The rate the frames were captured or decoded at, in Hz. */
@@ -36,9 +71,20 @@ export interface Format {
 	channelCount: number;
 }
 
-// How many capture quanta a rendition may fall behind before it starts losing the oldest. A worklet
-// pushes on the audio thread and can't be told to wait. Roughly 85ms at 48kHz.
+// How many capture quanta a rendition may fall behind before it starts losing the oldest. A device
+// can't be told to wait. Roughly 85ms of a worklet's quanta at 48kHz, or 320ms of a processor's blocks.
 const QUEUE = 32;
+
+// How many blocks a track processor holds for a stalled page before it loses the oldest: 10 seconds of
+// Chromium's 10 ms blocks.
+const BACKLOG = 1_000;
+
+// How soon the next block follows one that waited in the same backlog: half of Chromium's 10 ms block.
+const SOON = Duration.millis(5);
+
+// How long a track may deliver nothing before its settings stand in for the format of its first block,
+// so a muted microphone doesn't hold back the broadcast.
+const IDLE = Duration.secs(1);
 
 // How far apart two quanta's render times may be, in milliseconds, before the audio thread was
 // asleep between them. Half the media clock's suspend threshold, and far past any render callback.
@@ -85,7 +131,8 @@ export type CaptureOutput = {
 	/**
 	 * The head of the Web Audio graph, when there is one, so callers can tap the raw capture.
 	 * On Windows and desktop Linux, its context renders to no device where the browser supports
-	 * `sinkId`, so nothing connected to its destination is heard there. Undefined for decoded samples, which never touch Web Audio.
+	 * `sinkId`, so nothing connected to its destination is heard there. Its context may still wait for
+	 * the page's first gesture while frames already flow. Undefined for decoded samples, which never touch Web Audio.
 	 */
 	root: Getter<AudioNode | undefined>;
 };
@@ -93,10 +140,11 @@ export type CaptureOutput = {
 /**
  * Pumps PCM off an audio {@link Source} onto a stream the encoder reads.
  *
- * Absorbs the difference between the two kinds of source. A capture track is sampled through a Web
- * Audio graph and an AudioWorklet; decoded samples already carry their container's timestamps, so
- * they only need converting to planar buffers. Routing those through a realtime graph would
- * resample and restamp them, which is the whole thing publishing a file has to avoid.
+ * Absorbs the difference between the two kinds of source. A capture track is read through a
+ * MediaStreamTrackProcessor where the page has one, else sampled through a Web Audio graph and an
+ * AudioWorklet; decoded samples already carry their container's timestamps, so they only need
+ * converting to planar buffers. Routing those through a realtime graph would resample and restamp
+ * them, which is the whole thing publishing a file has to avoid.
  */
 export class Capture {
 	/** The wired inputs, read-only. */
@@ -183,7 +231,7 @@ export class Capture {
 	#runSamples(source: SampleSource, effect: Effect): void {
 		const { sampleRate, channelCount } = source;
 
-		const fanout = new Distributor(source.samples.pipeThrough(planar()), { queue: QUEUE });
+		const fanout = new Distributor(source.samples.pipeThrough(split()), { queue: QUEUE });
 		effect.cleanup(() => fanout.close());
 
 		effect.set(this.#out.format, { sampleRate, channelCount }, undefined);
@@ -209,6 +257,15 @@ export class Capture {
 			{ queue: QUEUE },
 		);
 		effect.cleanup(() => frames.close());
+
+		// Chromium's Web Audio input holds a track in a queue whose depth differs every run and which
+		// nothing reports, so the worklet can't tell how late its samples are (4 to 60 ms measured). The
+		// processor delivers them directly.
+		const blocks = processor(source.track);
+		if (blocks) {
+			this.#runProcessor(source, blocks, effect, frames, output);
+			return;
+		}
 
 		let active: { rate: number; graph: Effect } | undefined;
 		let last: { end: number; channels: Float32Array[] } | undefined;
@@ -287,12 +344,109 @@ export class Capture {
 		});
 	}
 
-	#graph(
+	// Read the track's own blocks, keeping a graph only for `out.root`. No gesture gates them.
+	#runProcessor(
 		source: SourceConfig,
-		sampleRate: number,
+		blocks: ReadableStream<AudioData>,
 		effect: Effect,
-		listen: (run: Effect, root: AudioNode, worklet: AudioWorkletNode, rate: number) => void,
+		frames: Fanout<AudioFrame>,
+		output: ReadableStreamDefaultController<AudioFrame>,
 	): void {
+		const { track } = source;
+		const reader = blocks.getReader();
+		effect.cleanup(() => void reader.cancel());
+
+		effect.run((scope) => {
+			const rate = scope.get(this.sampleRate) ?? pickCaptureRate(track.getSettings().sampleRate);
+			scope.set(this.#out.root, this.#context(source, rate, scope).root, undefined);
+		});
+		effect.set(this.#out.frames, frames, undefined);
+		effect.cleanup(() => this.#out.format.set(undefined));
+
+		let heard = false;
+		effect.run((scope) => {
+			const settings = track.getSettings();
+			const sampleRate = scope.get(this.sampleRate) ?? pickCaptureRate(settings.sampleRate);
+			const requested = scope.get(this.channelCount) ?? requestedChannelCount(track);
+			const channelCount = requested ?? settings.channelCount ?? 1;
+			scope.timer(() => {
+				if (!heard) this.#out.format.set({ sampleRate, channelCount });
+			}, IDLE);
+		});
+
+		effect.spawn(async () => {
+			const delivery = new Delivery();
+			let stamper: { from: number; to: number; channelCount: number; stamper: Stamper } | undefined;
+			// Where the last block's capture ended, and the time since that no block covers.
+			let captured: number | undefined;
+			let skipped = 0;
+			// Where the stamped audio ends.
+			let end: number | undefined;
+
+			// A block is stamped when it arrived, as a camera's frame is, less how long the page left it
+			// waiting.
+			const publish = ({ from, planes, arrived }: Block, late: number) => {
+				const numberOfFrames = planes[0].length;
+				const start = arrived - late;
+
+				// No samples come while the host sleeps or a page-fed track pauses, so the timeline jumps
+				// the gap rather than stamping what follows it in the past.
+				if (captured !== undefined && start - captured > RESYNC) skipped += start - captured;
+				captured = start + (numberOfFrames / from) * 1_000_000;
+
+				const requested = this.channelCount.peek() ?? requestedChannelCount(track);
+				const channels = requested === undefined ? planes : Browser.remix(planes, requested);
+				const channelCount = channels.length;
+				const to = this.sampleRate.peek() ?? pickCaptureRate(from);
+
+				// A new format continues the old one's sample clock.
+				let anchor = start;
+				if (stamper?.from !== from || stamper.to !== to || stamper.channelCount !== channelCount) {
+					stamper = { from, to, channelCount, stamper: new Stamper(from, to) };
+					if (end !== undefined && start - end <= RESYNC) anchor = end;
+				}
+				const frame = stamper.stamper.push(channels, anchor, skipped);
+				if (!frame) return;
+				heard = true;
+				end = frame.timestamp.asMicros() + (frame.channels[0].length / to) * 1_000_000;
+				this.#out.format.set({ sampleRate: to, channelCount });
+				if ((output.desiredSize ?? 0) > 0) output.enqueue(frame);
+			};
+
+			// Blocks held until the backlog they may belong to ends.
+			let held: Block[] = [];
+			for (;;) {
+				const next = reader.read();
+				if (held.length > 0) {
+					if (held.length >= BACKLOG || !(await more(next))) {
+						const late = delivery.settle(held);
+						for (const [i, block] of held.entries()) {
+							// Let the renditions drain their queues.
+							if (i > 0 && i % (QUEUE / 2) === 0) await yieldNow();
+							if (effect.abort.aborted) break;
+							publish(block, late[i]);
+						}
+						held = [];
+					}
+				}
+
+				const { value: data } = await next;
+				if (!data) return;
+				if (effect.abort.aborted) return data.close();
+				const { sampleRate: from, timestamp } = data;
+				const planes = planar(data);
+				if (!planes[0]?.length) continue;
+
+				const at = now();
+				const block = { at, timestamp, from, planes, arrived: MediaClock.capture(at).asMicros() };
+				if (held.length > 0 || delivery.doubts(block)) held.push(block);
+				else publish(block, delivery.late(block));
+			}
+		});
+	}
+
+	// The context at `sampleRate` with the track as its head, and whether it runs yet.
+	#context(source: SourceConfig, sampleRate: number, effect: Effect) {
 		// The worklet delivers samples one render callback at a time, and a device's callback can be long:
 		// Chromium on PipeWire renders 2048 samples (43 ms) per callback even at "interactive", so 60 ms
 		// frames left 36-94 ms apart. Nothing here is audible, so where it keeps real time, render to no
@@ -312,17 +466,27 @@ export class Capture {
 		// load. A context built then starts suspended and renders nothing until one arrives.
 		const running = Browser.Gesture.unlock(effect, context);
 
+		const root = new MediaStreamAudioSourceNode(context, {
+			mediaStream: new MediaStream([source.track]),
+		});
+		effect.cleanup(() => root.disconnect());
+		return { context, root, running };
+	}
+
+	#graph(
+		source: SourceConfig,
+		sampleRate: number,
+		effect: Effect,
+		listen: (run: Effect, root: AudioNode, worklet: AudioWorkletNode, rate: number) => void,
+	): void {
+		const { context, root, running } = this.#context(source, sampleRate, effect);
+
 		// A context starts suspended even after a gesture, until it resumes a moment later; only one
 		// still waiting on the page's first gesture may wait indefinitely.
 		effect.run((inner) => {
 			const waiting = !inner.get(running) && !navigator.userActivation?.hasBeenActive;
 			inner.set(this.#waiting, waiting, false);
 		});
-
-		const root = new MediaStreamAudioSourceNode(context, {
-			mediaStream: new MediaStream([source.track]),
-		});
-		effect.cleanup(() => root.disconnect());
 
 		const loaded = new Signal(false);
 
@@ -388,21 +552,26 @@ function silent(channels: Float32Array[]): boolean {
 
 // Split each AudioData into one planar float buffer per channel, converting the sample format when
 // the decoder hands us something else.
-function planar(): TransformStream<AudioData, AudioFrame> {
+function split(): TransformStream<AudioData, AudioFrame> {
 	return new TransformStream<AudioData, AudioFrame>({
 		transform(data, controller) {
-			const channels: Float32Array[] = [];
-
-			for (let index = 0; index < data.numberOfChannels; index++) {
-				const plane = new Float32Array(data.numberOfFrames);
-				data.copyTo(plane, { planeIndex: index, format: "f32-planar" });
-				channels.push(plane);
-			}
-
-			controller.enqueue({ timestamp: Duration.micros(data.timestamp), channels });
-			data.close();
+			const timestamp = Duration.micros(data.timestamp);
+			controller.enqueue({ timestamp, channels: planar(data) });
 		},
 	});
+}
+
+// Take an AudioData's samples as one float buffer per channel, closing it.
+function planar(data: AudioData): Float32Array[] {
+	try {
+		return Array.from({ length: data.numberOfChannels }, (_, planeIndex) => {
+			const plane = new Float32Array(data.numberOfFrames);
+			data.copyTo(plane, { planeIndex, format: "f32-planar" });
+			return plane;
+		});
+	} finally {
+		data.close();
+	}
 }
 
 // Whether a context rendering to no device keeps real time on this platform. Chromium on macOS runs

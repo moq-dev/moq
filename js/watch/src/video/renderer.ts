@@ -2,6 +2,7 @@ import { Duration } from "@moq/clock";
 import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys, readonlys, Signal } from "@moq/signals";
 import * as Video from "@moq/video";
 import type { Decoder } from "./decoder.ts";
+import { measureLead } from "./refresh.ts";
 
 // Fraction of the canvas that must intersect the viewport before it counts as visible.
 const INTERSECTION_THRESHOLD = 0.01;
@@ -109,6 +110,26 @@ export class Renderer {
 		});
 
 		this.#signals.run(this.#runVisible.bind(this));
+		this.#signals.run(this.#runLead.bind(this));
+		this.#signals.cleanup(() => this.decoder.lead.set(Duration.ZERO));
+	}
+
+	// Tell the decoder how long a picture takes to show once drawn, so it releases each one that early
+	// and it shows with its sound.
+	#runLead(effect: Effect): void {
+		if (!effect.get(this.in.canvas)) {
+			this.decoder.lead.set(Duration.ZERO);
+			return;
+		}
+		if (!effect.get(this.decoder.in.enabled)) return;
+
+		// A hidden page throttles its callbacks, so keep the last measurement until it shows again.
+		const page = typeof document === "undefined" ? undefined : document;
+		const hidden = new Signal(page?.hidden ?? false);
+		if (page) effect.event(page, "visibilitychange", () => hidden.set(page.hidden));
+		effect.run((inner) => {
+			if (!inner.get(hidden)) measureLead(inner, this.decoder.lead);
+		});
 	}
 
 	// Track whether the canvas should currently download per the configured distance and tab focus.

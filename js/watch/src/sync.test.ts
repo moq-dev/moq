@@ -464,9 +464,62 @@ describe("wait", () => {
 		}
 	});
 
+	it("releases a track's frames early by its lead, leaving the playhead and other tracks alone", async () => {
+		const lead = new Signal(Duration.ZERO);
+		const sync = new Sync({ delay: Duration.millis(100) });
+		const video = sync.track({ target: new Signal<Duration | undefined>(undefined), lead });
+		const audio = sync.track({ target: new Signal<Duration | undefined>(undefined) });
+		try {
+			const start = nowMs();
+			video.received(Duration.millis(start));
+			await clock.advance(Duration.ZERO);
+			const shown: Record<string, number> = {};
+			const wait = (name: string, track: typeof video, ms: number) =>
+				void track.wait(Duration.millis(start + ms)).then(() => {
+					shown[name] = nowMs() - start;
+				});
+			wait("video", video, 100);
+			wait("audio", audio, 100);
+			// A change reaches the frames already parked.
+			lead.set(Duration.millis(25));
+			for (let i = 0; i < 250; i++) await clock.advance(Duration.millis(1));
+			expect(shown).toEqual({ video: 175, audio: 200 });
+			expect(sync.now()?.asMillis()).toBe(start + 150);
+			expect(sync.position()).toBe(start + 150);
+			expect(sync.out.delay.peek()).toEqual(Duration.millis(100));
+		} finally {
+			video.close();
+			audio.close();
+			sync.close();
+		}
+	});
+
+	it("holds an auto delay deep enough for a track's lead, and no deeper", async () => {
+		const lead = new Signal(Duration.ZERO);
+		const sync = new Sync({ delay: "auto" });
+		const audioTarget = new Signal<Duration | undefined>(undefined);
+		const video = sync.track({ target: new Signal(Duration.millis(40)), lead });
+		const audio = sync.track({ target: audioTarget });
+		try {
+			await clock.advance(Duration.ZERO);
+			expect(sync.out.delay.peek()).toEqual(Duration.millis(40));
+			lead.set(Duration.millis(25));
+			await clock.advance(Duration.ZERO);
+			expect(sync.out.delay.peek()).toEqual(Duration.millis(65));
+			audioTarget.set(Duration.millis(80));
+			await clock.advance(Duration.ZERO);
+			expect(sync.out.delay.peek()).toEqual(Duration.millis(80));
+		} finally {
+			video.close();
+			audio.close();
+			sync.close();
+		}
+	});
+
 	it("presents at once when constructed instant, before effects flush", async () => {
 		const sync = new Sync({ delay: "instant" });
-		const video = sync.track({ target: new Signal<Duration | undefined>(undefined) });
+		const lead = new Signal(Duration.millis(25));
+		const video = sync.track({ target: new Signal<Duration | undefined>(undefined), lead });
 		video.received(Duration.millis(nowMs()));
 		expect(await video.wait(Duration.millis(nowMs() + 10_000))).toBe(true);
 		sync.close();

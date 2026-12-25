@@ -890,6 +890,41 @@ describe("AudioBuffer steering", () => {
 		}
 	});
 
+	// Video steps with a slower device only for audio already at the speaker.
+	it("sounds once what it rendered has crossed the output", () => {
+		const { buffer, state, context } = fake(300);
+		try {
+			context.baseLatency = 0.01;
+			context.currentTime = 1;
+			state(ms(0), true, 0, 1);
+			expect(buffer.sounding).toBe(false);
+			// The device first reports its latency along with the first audio, or a callback later.
+			state(ms(0), false, 0, 1);
+			expect(buffer.sounding).toBe(false);
+			context.outputLatency = 0.2;
+			context.currentTime = 1.2;
+			expect(buffer.sounding).toBe(false);
+			context.currentTime = 1.22;
+			expect(buffer.sounding).toBe(true);
+			// Moving established audio to a slower device never silences it.
+			context.currentTime = 5;
+			context.outputLatency = 0.3;
+			state(ms(4000), false, 0, 5);
+			expect(buffer.sounding).toBe(true);
+			// Nothing from before a stall or a flush counts.
+			state(ms(4000), true, 0, 5);
+			expect(buffer.sounding).toBe(false);
+			state(ms(4000), false, 0, 5);
+			context.currentTime = 6;
+			expect(buffer.sounding).toBe(true);
+			buffer.reset();
+			state(ms(4000), false, 0, 6);
+			expect(buffer.sounding).toBe(false);
+		} finally {
+			buffer.close();
+		}
+	});
+
 	// Startup holds only what the ring must from the first message, before any state report.
 	it("holds the delay less the output latency the context reports at construction", () => {
 		const sent: Message[] = [];

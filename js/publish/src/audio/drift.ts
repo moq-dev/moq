@@ -30,7 +30,7 @@ const MAX_ADJUST = 2e-3;
 // in the timestamps. Ahead by more, the audio already stamped claims time not yet captured, so input
 // is dropped until the stamps catch up. Ahead by more in only part of a window is a misreading,
 // such as the wall clock stepping while a quantum was in flight, and the window is ignored.
-const RESYNC = 100_000;
+export const RESYNC = 100_000;
 
 /** What {@link Drift.observe} asks of the capture. */
 export type Steer =
@@ -108,7 +108,8 @@ function clamp(value: number, bound: number): number {
  * {@link Drift} loop so the count keeps pace with when each quantum was captured.
  */
 export class Stamper {
-	readonly #rate: number;
+	readonly #from: number;
+	readonly #to: number;
 	readonly #drift = new Drift();
 	#resampler?: { channels: number; resampler: Resampler };
 
@@ -121,8 +122,10 @@ export class Stamper {
 	// The media clock's suspend jumps already added to the anchor.
 	#jumped = 0;
 
-	constructor(sampleRate: number) {
-		this.#rate = sampleRate;
+	/** Stamps quanta captured at `from` Hz, converting them to `to` Hz in the same pass. */
+	constructor(from: number, to: number = from) {
+		this.#from = from;
+		this.#to = to;
 	}
 
 	/**
@@ -140,7 +143,7 @@ export class Stamper {
 		// The channel count moved (Safari reports what it likes): the filter's state is for the old
 		// layout, so start over on a new timeline.
 		if (this.#resampler?.channels !== channels.length) {
-			const resampler = new Resampler({ from: this.#rate, to: this.#rate, channels: channels.length });
+			const resampler = new Resampler({ from: this.#from, to: this.#to, channels: channels.length });
 			this.#resampler = { channels: channels.length, resampler };
 			this.#anchor = undefined;
 			this.#drift.restart();
@@ -152,13 +155,13 @@ export class Stamper {
 		const pending = resampler.pending;
 		if (this.#anchor !== undefined) {
 			const pts = this.#at(this.#stamped + pending);
-			const steer = this.#drift.observe(captured, pts, (samples / this.#rate) * 1_000_000);
+			const steer = this.#drift.observe(captured, pts, (samples / this.#from) * 1_000_000);
 			if (steer.kind === "drop") return undefined;
 			if (steer.kind === "ratio") resampler.adjust(steer.ratio);
 			if (steer.kind === "resync") this.#anchor = undefined;
 		}
 		if (this.#anchor === undefined) {
-			this.#anchor = Math.max(captured - (pending / this.#rate) * 1_000_000, this.#end);
+			this.#anchor = Math.max(captured - (pending / this.#to) * 1_000_000, this.#end);
 			this.#stamped = 0;
 		}
 
@@ -172,6 +175,6 @@ export class Stamper {
 
 	// The timestamp of the `n`th sample since the anchor, in microseconds.
 	#at(n: number): number {
-		return (this.#anchor ?? 0) + (n / this.#rate) * 1_000_000;
+		return (this.#anchor ?? 0) + (n / this.#to) * 1_000_000;
 	}
 }

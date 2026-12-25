@@ -43,20 +43,25 @@ export async function workerSupported(): Promise<boolean> {
 	return probe.supported;
 }
 
-// Maps capture timestamps onto the media clock so audio and video share one epoch. The first frame
-// pins the two clocks together; everything after it keeps its spacing, plus however far the media
-// clock has slewed off the installed clock since, which the source's timestamps also run on.
+// How long after the first frame a prompter one may still move the anchor, in source microseconds.
+const STARTUP = 1_000_000;
+
+// Maps capture timestamps onto the media clock so audio and video share one epoch. The promptest frame
+// of the first second pins the two clocks together; the rest keep their spacing, plus however far the media clock has
+// slewed off the installed clock since, which the source's timestamps also run on.
 class Epoch {
 	// The source timestamp we anchored on, and the installed clock at that moment in microseconds.
 	#base?: number;
 	#zero = 0;
 
+	// The last frame's stamp, source timestamp, and arrival on the installed clock.
+	#last?: { stamp: number; source: number; instant: number };
+
 	// Whether the source clock is stuck, decided on the second frame.
 	#stuck?: boolean;
 
-	// `at` is when the frame arrived on the installed clock. For the first frame it has to be
-	// measured as close to capture as possible: whatever delay sits between capture and the anchor
-	// becomes a permanent audio/video offset.
+	// `at` is when the frame arrived on the installed clock, measured as close to capture as possible:
+	// whatever delay sits between capture and the anchor becomes an audio/video offset.
 	stamp(frame: VideoFrame, at: Instant): VideoFrame {
 		const instant = at.since(Instant.ZERO).asMicros();
 		const arrived = MediaClock.capture(at).asMicros();
@@ -71,6 +76,15 @@ class Epoch {
 			this.#stuck = frame.timestamp === this.#base;
 		}
 
+		// No camera's frame arrives before it was captured, so one ahead of its stamp shows the page was
+		// busy when it read the anchor. A page can feed frames ahead of time, though: those come faster
+		// than they play, and keep their spacing.
+		const last = this.#last;
+		if (last && arrived > last.stamp && frame.timestamp - this.#base < STARTUP) {
+			const paced = instant - last.instant >= (frame.timestamp - last.source) / 2;
+			if (paced) this.#zero = Math.min(this.#zero, instant - (frame.timestamp - this.#base));
+		}
+
 		// A stuck source leaves arrival time as the only clock we have, which is what the <video>
 		// fallback uses anyway.
 		// Whole microseconds, like the integer a VideoFrame stores: the float error in the clock
@@ -80,6 +94,7 @@ class Epoch {
 			this.#stuck ? arrived : frame.timestamp - this.#base + this.#zero + (arrived - instant),
 		);
 
+		this.#last = { stamp: timestamp, source: frame.timestamp, instant };
 		const stamped = new VideoFrame(frame, { timestamp });
 		frame.close();
 		return stamped;

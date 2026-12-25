@@ -330,6 +330,9 @@ export class AudioBuffer {
 	/** Whether the ring is stalled (waiting to fill). */
 	readonly stalled: Getter<boolean> = this.#stalled;
 
+	// The context time the worklet first reported rendering at since it last stalled, in seconds.
+	#started?: number;
+
 	readonly #underruns = new Signal<number>(0);
 	/** How many times the ring has run dry mid-playback, cumulative. */
 	readonly underruns: Getter<number> = this.#underruns;
@@ -440,6 +443,8 @@ export class AudioBuffer {
 				this.#observeLead(heard);
 				this.#timestamp.set(this.#heardAt(data, heard));
 				this.#stalled.set(data.stalled);
+				if (data.stalled) this.#started = undefined;
+				else if (data.epoch === this.#epoch) this.#started ??= data.time;
 				this.#underruns.set(data.underruns);
 				this.#skips.set(data.skips);
 				this.#trimmed.set(Duration.millis(data.trimmed));
@@ -474,6 +479,12 @@ export class AudioBuffer {
 			latency: (this.#backpressure.floor / this.rate) * 1000,
 			bound: this.#bound.asMillis(),
 		};
+	}
+
+	/** Whether audio reached the speaker since the ring last stalled, not only the output's queue. */
+	get sounding(): boolean {
+		const heard = this.#sounding();
+		return this.#started !== undefined && heard !== undefined && heard >= this.#started;
 	}
 
 	// The context time sounding now, in seconds, or undefined before the output has played anything.
@@ -673,7 +684,10 @@ export class AudioBuffer {
 	}
 
 	#reset(next: boolean): void {
-		if (!next) this.#tail = undefined;
+		if (!next) {
+			this.#tail = undefined;
+			this.#started = undefined;
+		}
 		this.#epoch++;
 		const msg: Reset = {
 			type: "reset",
