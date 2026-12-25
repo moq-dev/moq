@@ -416,6 +416,7 @@ impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Wire, R> {
 
 trait Rendition<R>: Send + Sync {
 	fn name(&self) -> &str;
+	fn mark(&mut self, change: crate::catalog::Change);
 	fn timestamp(&self, hint: Option<moq_net::Timestamp>) -> crate::Result<moq_net::Timestamp>;
 	fn set(&mut self, config: R) -> crate::Result<()>;
 	fn config(&self) -> crate::Result<R>;
@@ -438,6 +439,10 @@ where
 {
 	fn name(&self) -> &str {
 		self.name()
+	}
+
+	fn mark(&mut self, change: crate::catalog::Change) {
+		self.mark(change)
 	}
 
 	fn fresh_track(&self, info: moq_net::track::Info) -> moq_net::track::Producer {
@@ -603,6 +608,13 @@ where
 	fn measure(&mut self, ended: bool) {
 		if let Some(rendition) = self.rendition.as_mut().filter(|rendition| rendition.measuring()) {
 			rendition.measure(self.estimator.measurement(ended));
+		}
+	}
+
+	/// Note the frame at `at` as the next one, so a config set before writing it takes effect there.
+	pub(crate) fn starting(&mut self, at: moq_net::Timestamp) {
+		if let Some(rendition) = &mut self.rendition {
+			rendition.mark(crate::catalog::Change::From(at));
 		}
 	}
 
@@ -1053,6 +1065,7 @@ where
 			self.present(presentation, source);
 			self.estimator.rate(presentation, frame.payload.len());
 			self.observe_end(source, timestamp, frame.duration);
+			self.mark(presentation, timestamp);
 			self.buffer.push(frame);
 
 			// Flush if the buffered span has reached the buffer duration.
@@ -1252,6 +1265,15 @@ where
 		self.order(presentation);
 		self.count(bytes, keyframe);
 		self.observe_end(source, at, duration);
+		self.mark(presentation, at);
+	}
+
+	/// Tell the rendition of a frame taken, so a later catalog change lands past it however fast the
+	/// media is written.
+	fn mark(&mut self, presentation: moq_net::Timestamp, at: moq_net::Timestamp) {
+		if let Some(rendition) = &mut self.rendition {
+			rendition.mark(crate::catalog::Change::Past(super::later(presentation, at)));
+		}
 	}
 
 	/// Place a written frame in the write order, unless it is history; see [`Self::history`].

@@ -199,6 +199,11 @@ impl Import {
 		self.catalog.set_enabled(&mut self.track, enabled)
 	}
 
+	/// Note the next frame's timestamp so a catalog edit before writing it takes effect there.
+	pub(crate) fn starting(&mut self, at: moq_net::Timestamp) {
+		self.track.starting(at);
+	}
+
 	/// Report frames the encoder feeding this track skipped. See
 	/// [`Producer::report_skipped`](crate::container::Producer::report_skipped).
 	pub fn report_skipped(&self, frames: u64) {
@@ -252,6 +257,7 @@ impl Import {
 		if !frame.keyframe {
 			return Ok(());
 		}
+		self.track.starting(frame.timestamp);
 		let seq = find_sequence_header(&frame.payload);
 		// A new sequence header starts a coded sequence whose HDR metadata replaces the last
 		// one's. It goes first, so a keyframe that also configures publishes once.

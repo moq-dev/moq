@@ -60,6 +60,19 @@ impl<E: CatalogExt> Consumer<E> {
 		let mut subscribing = Subscribing::new(broadcast, format);
 		kio::wait(|waiter| subscribing.poll_ok(waiter)).await
 	}
+
+	/// Subscribe to the catalog track advertised by `format` from its oldest snapshot, yielding
+	/// every one in order rather than only the newest.
+	///
+	/// For an export without a max delay, which applies each snapshot as its media reaches it.
+	#[cfg(feature = "async")]
+	pub async fn history(
+		broadcast: &moq_net::broadcast::Consumer,
+		format: CatalogFormat,
+	) -> Result<Self, crate::Error> {
+		let mut subscribing = Subscribing::history(broadcast, format);
+		kio::wait(|waiter| subscribing.poll_ok(waiter)).await
+	}
 }
 
 /// A catalog subscription awaiting its track: [`Consumer::new`] for a caller that polls.
@@ -67,11 +80,23 @@ pub struct Subscribing<E: CatalogExt> {
 	pending: Pending<E>,
 }
 
+/// Which snapshots a catalog subscription reads.
+#[derive(Clone, Copy)]
+enum Reads {
+	/// The newest alone, each superseding the last.
+	Newest,
+	/// Every one, from the oldest.
+	History,
+}
+
 enum Pending<E: CatalogExt> {
 	/// The hang consumer subscribes itself and resolves on that subscription, so a refused
 	/// catalog fails here as it does for MSF.
 	Hang(Box<super::hang::Consumer<E>>),
-	Msf(moq_net::track::Subscribing),
+	Msf {
+		subscribing: moq_net::track::Subscribing,
+		reads: Reads,
+	},
 	Failed(crate::Error),
 	/// Resolved: the consumer was handed out.
 	Done,
@@ -80,8 +105,18 @@ enum Pending<E: CatalogExt> {
 impl<E: CatalogExt> Subscribing<E> {
 	/// Subscribe to the catalog track advertised by `format`.
 	pub fn new(broadcast: &moq_net::broadcast::Consumer, format: CatalogFormat) -> Self {
+		Self::open(broadcast, format, Reads::Newest)
+	}
+
+	/// Subscribe to the catalog track advertised by `format` from its oldest snapshot; see
+	/// [`Consumer::history`].
+	pub fn history(broadcast: &moq_net::broadcast::Consumer, format: CatalogFormat) -> Self {
+		Self::open(broadcast, format, Reads::History)
+	}
+
+	fn open(broadcast: &moq_net::broadcast::Consumer, format: CatalogFormat, reads: Reads) -> Self {
 		match broadcast.track(format.track()) {
-			Ok(track) => Self::track(track, format),
+			Ok(track) => Self::track(track, format, reads),
 			Err(err) => Self {
 				pending: Pending::Failed(err.into()),
 			},
@@ -89,10 +124,20 @@ impl<E: CatalogExt> Subscribing<E> {
 	}
 
 	/// Subscribe to `track`, the catalog track `format` names.
-	fn track(track: moq_net::track::Consumer, format: CatalogFormat) -> Self {
-		let pending = match format {
-			CatalogFormat::Hang => Pending::Hang(Box::new(super::hang::Consumer::new(track))),
-			CatalogFormat::Msf => Pending::Msf(track.subscribe(None).into_inner()),
+	fn track(track: moq_net::track::Consumer, format: CatalogFormat, reads: Reads) -> Self {
+		let pending = match (format, reads) {
+			(CatalogFormat::Hang, Reads::Newest) => Pending::Hang(Box::new(super::hang::Consumer::new(track))),
+			(CatalogFormat::Hang, Reads::History) => Pending::Hang(Box::new(super::hang::Consumer::history(track))),
+			(CatalogFormat::Msf, reads) => {
+				let subscription = match reads {
+					Reads::Newest => None,
+					Reads::History => Some(super::msf::history_subscription()),
+				};
+				Pending::Msf {
+					subscribing: track.subscribe(subscription).into_inner(),
+					reads,
+				}
+			}
 		};
 		Self { pending }
 	}
@@ -103,10 +148,13 @@ impl<E: CatalogExt> Subscribing<E> {
 	pub fn poll_ok(&mut self, waiter: &kio::Waiter) -> Poll<Result<Consumer<E>, crate::Error>> {
 		match &mut self.pending {
 			Pending::Hang(consumer) => ready!(consumer.poll_info(waiter))?,
-			Pending::Msf(subscribing) => {
+			Pending::Msf { subscribing, reads } => {
 				let track = ready!(subscribing.poll_ok(waiter))?;
+				let inner = State::Msf(match reads {
+					Reads::Newest => super::msf::Consumer::new(track),
+					Reads::History => super::msf::Consumer::history(track),
+				});
 				self.pending = Pending::Done;
-				let inner = State::Msf(super::msf::Consumer::new(track));
 				return Poll::Ready(Ok(Consumer { inner }));
 			}
 			Pending::Failed(err) => return Poll::Ready(Err(err.clone())),
@@ -138,6 +186,13 @@ impl<E: CatalogExt> Consumer<E> {
 			inner: State::Hang(super::hang::Consumer::new(track)),
 		}
 	}
+
+	/// Read `track` as a hang catalog from its oldest snapshot, as [`Self::hang`] otherwise does.
+	pub fn hang_history(track: moq_net::track::Consumer) -> Self {
+		Self {
+			inner: State::Hang(super::hang::Consumer::history(track)),
+		}
+	}
 }
 
 impl<E: CatalogExt> Stream for Consumer<E> {
@@ -155,57 +210,15 @@ impl<E: CatalogExt> Stream for Consumer<E> {
 		}
 		next
 	}
+
+	fn poll_caught_up(&mut self, waiter: &kio::Waiter) -> Poll<()> {
+		match &mut self.inner {
+			State::Hang(consumer) => consumer.poll_caught_up(waiter),
+			State::Msf(consumer) => consumer.poll_caught_up(waiter),
+			State::Closed(_) => Poll::Ready(()),
+		}
+	}
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[tokio::test(start_paused = true)]
-	async fn eof_releases_each_catalog_subscription() {
-		for format in [CatalogFormat::Hang, CatalogFormat::Msf] {
-			let name = match format {
-				CatalogFormat::Hang => hang::Catalog::DEFAULT_NAME,
-				CatalogFormat::Msf => moq_msf::DEFAULT_NAME,
-			};
-			let broadcast = moq_net::broadcast::Info::new().produce();
-			let track = broadcast
-				.create_track(name, hang::Catalog::default_track_info())
-				.unwrap();
-			let mut consumer = Consumer::<()>::new(&broadcast.consume(), format).await.unwrap();
-			assert!(track.subscription().is_some(), "{format:?}: subscribed");
-			drop(track.clone().finish().unwrap());
-			assert!(consumer.next().await.unwrap().is_none());
-			assert!(
-				track.subscription().is_none(),
-				"{format:?}: EOF must release its subscriber"
-			);
-			assert_eq!(consumer.format(), format);
-			assert!(consumer.next().await.unwrap().is_none());
-		}
-	}
-	/// Either encoding yields a snapshot at the timestamp the producer stamped it with.
-	#[tokio::test(start_paused = true)]
-	async fn each_format_yields_the_publish_timestamp() {
-		for format in [CatalogFormat::Hang, CatalogFormat::Msf] {
-			let mut broadcast = moq_net::broadcast::Info::new().produce();
-			let mut producer = super::super::Producer::<()>::new(&mut broadcast, Default::default()).unwrap();
-			let mut consumer = Consumer::<()>::new(&broadcast.consume(), format).await.unwrap();
-
-			let at = moq_net::Timestamp::from_millis(60_000).unwrap();
-			producer
-				.mutate(
-					|catalog| {
-						let config = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
-						catalog.audio.renditions.insert("a".to_string(), config);
-					},
-					at,
-				)
-				.unwrap();
-
-			let next = consumer.next().await.unwrap().expect("a snapshot");
-			assert_eq!(next.at, at, "{format:?}");
-			assert!(next.value.audio.renditions.contains_key("a"), "{format:?}");
-		}
-	}
-}
+mod test;

@@ -521,6 +521,8 @@ struct ExportCatalog {
 	explicit_audio: bool,
 	explicit_video: bool,
 	started: bool,
+	/// Why every snapshot so far listed nothing to write, unless a later one already published does.
+	rejected: Option<moq_mux::Error>,
 }
 
 impl Stream for ExportCatalog {
@@ -530,22 +532,46 @@ impl Stream for ExportCatalog {
 		&mut self,
 		waiter: &kio::Waiter,
 	) -> std::task::Poll<moq_mux::Result<Option<moq_json::Timed<hang::Catalog>>>> {
-		use hang::catalog::{AudioCodec, Container, VideoCodec};
-		use moq_mux::container::{fmp4, mkv};
 		use std::task::{Poll, ready};
 
-		let Some(mut snapshot) = ready!(self.inner.poll_next(waiter))? else {
-			return Poll::Ready(Ok(None));
-		};
+		loop {
+			let next = self.inner.poll_next(waiter)?;
+			if !matches!(next, Poll::Ready(Some(_)))
+				&& self.rejected.is_some()
+				&& self.inner.poll_caught_up(waiter).is_ready()
+				&& let Some(err) = self.rejected.take()
+			{
+				return Poll::Ready(Err(err));
+			}
+			let Some(mut snapshot) = ready!(next) else {
+				return Poll::Ready(Ok(None));
+			};
+			if self.supported(&mut snapshot.value)? {
+				return Poll::Ready(Ok(Some(snapshot)));
+			}
+		}
+	}
+
+	fn poll_caught_up(&mut self, waiter: &kio::Waiter) -> std::task::Poll<()> {
+		self.inner.poll_caught_up(waiter)
+	}
+}
+
+impl ExportCatalog {
+	/// Drop the renditions the format can't carry from `catalog`, and say whether to export it: not
+	/// while that leaves nothing any snapshot has listed, which [`Self::rejected`] keeps the reason for.
+	fn supported(&mut self, catalog: &mut hang::Catalog) -> moq_mux::Result<bool> {
+		use hang::catalog::{AudioCodec, Container, VideoCodec};
+		use moq_mux::container::{fmp4, mkv};
+
 		let mkv = match self.format {
 			SubscribeFormat::Mkv => true,
 			SubscribeFormat::Mp4 | SubscribeFormat::Fmp4 => false,
-			_ => return Poll::Ready(Ok(Some(snapshot))),
+			_ => return Ok(true),
 		};
 
 		// MP4 copies a CMAF track's existing sample entry without synthesizing one.
 		let passthrough = |container: &Container| !mkv && matches!(container, Container::Cmaf { .. });
-		let catalog = &mut snapshot.value;
 		let mut rejected = None;
 		for (_, config) in catalog.audio.renditions.extract_if(.., |_, config| {
 			!(passthrough(&config.container)
@@ -558,7 +584,7 @@ impl Stream for ExportCatalog {
 				fmp4::Error::UnsupportedSynthesis(format!("audio codec {:?}", config.codec)).into()
 			};
 			if self.explicit_audio {
-				return Poll::Ready(Err(err));
+				return Err(err);
 			}
 			rejected = Some(err);
 		}
@@ -578,19 +604,19 @@ impl Stream for ExportCatalog {
 				fmp4::Error::UnsupportedSynthesis(format!("video codec {:?}", config.codec)).into()
 			};
 			if self.explicit_video {
-				return Poll::Ready(Err(err));
+				return Err(err);
 			}
 			rejected = Some(err);
 		}
 		// An empty update can retire tracks that are still draining.
 		if !catalog.audio.renditions.is_empty() || !catalog.video.renditions.is_empty() {
 			self.started = true;
-		} else if !self.started
-			&& let Some(err) = rejected
-		{
-			return Poll::Ready(Err(err));
+			self.rejected = None;
+		} else if !self.started && rejected.is_some() {
+			self.rejected = rejected;
+			return Ok(false);
 		}
-		Poll::Ready(Ok(Some(snapshot)))
+		Ok(true)
 	}
 }
 
@@ -632,9 +658,23 @@ impl Subscribe {
 		self
 	}
 
+	/// Whether the export writes every track the catalog listed, from the start, rather than joining
+	/// live.
+	fn replays(&self) -> bool {
+		match self.args.format {
+			SubscribeFormat::Fmp4 | SubscribeFormat::Mp4 | SubscribeFormat::H264 | SubscribeFormat::H265 => {
+				self.args.max_delay.is_none()
+			}
+			SubscribeFormat::Mkv | SubscribeFormat::Ts | SubscribeFormat::Flv => false,
+		}
+	}
+
 	/// Open the catalog, then drop the probe it joined.
 	async fn open<E: catalog::hang::CatalogExt>(&mut self) -> moq_mux::Result<catalog::Consumer<E>> {
-		let catalog = self.source.catalog(self.catalog).await?;
+		let catalog = match self.replays() {
+			true => self.source.catalog_history(self.catalog).await?,
+			false => self.source.catalog(self.catalog).await?,
+		};
 		self.probe = None;
 		Ok(catalog)
 	}
@@ -650,6 +690,7 @@ impl Subscribe {
 			explicit_audio: select.audio_name.is_some() || select.audio_codec.is_some(),
 			explicit_video: select.video_name.is_some() || select.video_codec.is_some(),
 			started: false,
+			rejected: None,
 		})
 	}
 

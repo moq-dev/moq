@@ -3009,3 +3009,27 @@ fn video_tracks_must_share_one_rotation() {
 	assert_eq!(catalog.video.rotation, Some(180.0));
 	assert_eq!(import([None, Some(0.0)]).unwrap().video.rotation, None);
 }
+
+/// A track that ended is removed from the catalog at its own media time, however fast the file was
+/// read.
+#[tokio::test(start_paused = true)]
+async fn a_removal_is_stamped_at_its_media_time() {
+	let mut data = MkvBuilder::new()
+		.header("webm")
+		.segment_start()
+		.info(1_000_000)
+		.tracks(vec![track_entry_audio_flac(1, 48_000, 2)]);
+	for second in 0..60 {
+		data = data.cluster(second * 1_000, || vec![simple_block(1, 0, true, b"flac")]);
+	}
+	let data = data.segment_end().build();
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut import = super::Import::new(broadcast, catalog.reserve());
+	import.decode(&data).unwrap();
+	drop(import.finish().unwrap());
+
+	let snapshots = crate::container::test_util::snapshots(&consumer).await;
+	assert_eq!(snapshots.last(), Some(&(59_001, 0)), "{snapshots:?}");
+}

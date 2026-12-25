@@ -317,6 +317,22 @@ impl Source {
 		Ok(catalog)
 	}
 
+	/// Subscribe to this broadcast's catalog from its oldest snapshot, yielding every one in order.
+	///
+	/// Hand it to an export without a max delay, which writes each track for as long as the catalog
+	/// listed it. Otherwise as [`Self::catalog`].
+	#[cfg(feature = "async")]
+	pub async fn catalog_history<E: crate::catalog::hang::CatalogExt>(
+		&self,
+		format: crate::catalog::CatalogFormat,
+	) -> crate::Result<crate::catalog::Consumer<E>> {
+		let (_, catalog) = self
+			.request_catalog()
+			.open(move |broadcast| Ok(crate::catalog::Subscribing::<E>::history(broadcast, format)))
+			.await?;
+		Ok(catalog)
+	}
+
 	/// The catalog broadcast, as a binding.
 	pub(crate) fn request_catalog(&self) -> Binding {
 		self.request_path(&self.path)

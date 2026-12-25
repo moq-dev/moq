@@ -1801,3 +1801,65 @@ async fn a_sequence_header_over_the_parameter_set_limit_refuses_later_input() {
 		}
 	}
 }
+
+/// A codec change in a file read faster than it plays takes effect in the catalog at its own media
+/// time, so an export from the start writes both sides of it whole.
+#[tokio::test(start_paused = true)]
+async fn a_codec_change_is_stamped_at_its_media_time() {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = Import::new(broadcast, catalog.reserve());
+	let mut data = flv_header(0x04);
+	for (start, asc) in [(0, ASC), (10_000, ASC_48K)] {
+		let mut header = vec![super::AAC_AUDIO_TAG_HEADER, super::AAC_SEQUENCE_HEADER];
+		header.extend_from_slice(&asc);
+		write_tag(&mut data, super::TAG_AUDIO, start, &header);
+		for index in 0..100 {
+			let frame = [super::AAC_AUDIO_TAG_HEADER, super::AAC_RAW, 0xde, 0xad];
+			write_tag(&mut data, super::TAG_AUDIO, start + index * 100, &frame);
+		}
+	}
+	// A video track that only joins at the end.
+	let mut header = vec![0x17, super::AVC_SEQUENCE_HEADER, 0, 0, 0];
+	let sps = bytes::Bytes::from_static(crate::codec::h264::fixtures::SPS_ANAMORPHIC);
+	let pps = bytes::Bytes::from_static(crate::container::test_util::PPS);
+	header.extend_from_slice(&crate::codec::h264::build_avcc(&[sps], &[pps]).unwrap());
+	write_tag(&mut data, super::TAG_VIDEO, 20_000, &header);
+	let mut frame = vec![0x17, super::AVC_NALU, 0, 0, 0];
+	frame.extend_from_slice(&[0, 0, 0, 2, 0x65, 0x88]);
+	write_tag(&mut data, super::TAG_VIDEO, 20_000, &frame);
+	importer.decode(&data).unwrap();
+	let _finished = importer.finish().unwrap();
+	catalog.finish().unwrap();
+
+	let snapshots = crate::container::test_util::snapshots(&consumer).await;
+	let changes: Vec<_> = snapshots.iter().filter(|(at, _)| *at > 1_000).collect();
+	assert_eq!(changes, [&(9_901, 0), &(10_000, 1), &(20_000, 2)], "{snapshots:?}");
+	let mut exported = crate::container::test_util::exported(&consumer).await;
+	exported.sort();
+	assert_eq!(exported, [1, 100, 100]);
+}
+
+/// A mid-stream sequence header stamped at 0 on a stream that began at a large timestamp leaves the
+/// start unset instead of refusing the import.
+#[tokio::test(start_paused = true)]
+async fn a_zero_stamped_mid_stream_sequence_header_does_not_refuse_import() {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let mut catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = Import::new(broadcast, catalog.reserve());
+	let mut data = flv_header(0x04);
+	let mut header = vec![super::AAC_AUDIO_TAG_HEADER, super::AAC_SEQUENCE_HEADER];
+	header.extend_from_slice(&ASC);
+	write_tag(&mut data, super::TAG_AUDIO, 5_000_000, &header);
+	let frame = [super::AAC_AUDIO_TAG_HEADER, super::AAC_RAW, 0xde, 0xad];
+	write_tag(&mut data, super::TAG_AUDIO, 5_000_000, &frame);
+	let mut next = vec![super::AAC_AUDIO_TAG_HEADER, super::AAC_SEQUENCE_HEADER];
+	next.extend_from_slice(&ASC_48K);
+	write_tag(&mut data, super::TAG_AUDIO, 0, &next);
+	write_tag(&mut data, super::TAG_AUDIO, 5_001_000, &frame);
+	importer.decode(&data).unwrap();
+	let _finished = importer.finish().unwrap();
+	catalog.finish().unwrap();
+	assert_eq!(catalog.snapshot().audio.renditions.len(), 1);
+}

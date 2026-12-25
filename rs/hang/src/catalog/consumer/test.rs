@@ -234,3 +234,34 @@ async fn a_group_is_read_no_further_than_its_snapshot() {
 		assert_eq!(second.sync.interval, Some(std::time::Duration::from_secs(4)));
 	}
 }
+
+/// History yields every snapshot in order, and catches up past one it can't read.
+#[tokio::test]
+async fn history_reads_every_snapshot_and_catches_up() {
+	let broadcast = moq_net::broadcast::Info::new().produce();
+	let track = broadcast
+		.create_track(Catalog::DEFAULT_NAME, Catalog::default_track_info())
+		.unwrap();
+	let write = |ms, json: &'static str| track.append_group(frame(ms, json)).unwrap().finish().unwrap();
+	for ms in 1..4u64 {
+		write(ms, "{}");
+	}
+
+	let mut consumer = Consumer::<()>::history(broadcast.consume().track(Catalog::DEFAULT_NAME).unwrap());
+	let caught_up = |consumer: &mut Consumer| consumer.poll_caught_up(&kio::Waiter::noop()).is_ready();
+	for ms in 1..4u64 {
+		assert!(!caught_up(&mut consumer), "{ms} is still to be read");
+		let next = consumer.next().await.unwrap().unwrap();
+		assert_eq!(next.at.as_millis().unwrap(), u128::from(ms));
+	}
+	assert!(caught_up(&mut consumer));
+
+	write(4, "{");
+	assert!(!caught_up(&mut consumer), "the newest group is unread");
+	assert!(consumer.poll_next(&kio::Waiter::noop()).is_pending());
+	assert!(caught_up(&mut consumer), "it held no snapshot");
+
+	drop(track.finish().unwrap());
+	assert!(consumer.next().await.unwrap().is_none());
+	assert!(caught_up(&mut consumer), "the track ended");
+}

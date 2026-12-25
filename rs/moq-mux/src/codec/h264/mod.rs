@@ -624,6 +624,9 @@ fn process_nal(
 	}
 }
 
+#[cfg(test)]
+mod import_test;
+
 /// Real SPS NAL units from 64x64, 25 fps x264 encodes (High profile, 50 Hz VUI tick), for
 /// tests that need a VUI with a bitstream restriction.
 #[cfg(test)]

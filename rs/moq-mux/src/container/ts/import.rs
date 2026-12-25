@@ -447,8 +447,14 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	}
 
 	/// A reservation for one of this program's streams, which the program's timebase shifts.
+	///
+	/// One added mid-stream starts where the program is, unless its first frame says otherwise.
 	fn reserve(&self) -> crate::catalog::Reserved<E> {
-		self.catalog.reserve()
+		let reserved = self.catalog.reserve();
+		match self.last_pts {
+			Some(at) => reserved.starting(at),
+			None => reserved,
+		}
 	}
 
 	/// The video hint for a decoded rendition: this importer's container, nothing else.
@@ -920,7 +926,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// Record the program-level descriptors as the PMT revises them; export re-emits them
 		// verbatim, including the original CUEI.
 		if self.supports_mpegts && self.program_info != pmt.program_info {
-			if let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit()?.ext) {
+			if let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit_aside()?.ext) {
 				mpegts.program_descriptors = pmt.program_info.clone();
 			}
 			self.program_info = pmt.program_info.clone();
@@ -1158,13 +1164,25 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			Some(StreamType::Mpeg2PacketizedData) if registered(descriptors, b"Opus") => {
 				match opus_config(descriptors) {
 					Ok(config) => {
-						let track = self
-							.broadcast
-							.unique_track(".opus", self.catalog.track_info(hang::catalog::PRIORITY.audio));
 						let mut config: hang::catalog::AudioConfig = config.into();
 						rendition.apply(&mut config);
+						let phase = match self.last_pts {
+							// Added mid-stream: wait for its first PES so the listing is stamped at
+							// the audio's own PTS rather than video's ahead of it.
+							Some(_) => OpusPhase::Pending {
+								broadcast: self.broadcast.clone(),
+								config,
+								reserved: self.reserve(),
+							},
+							None => {
+								let track = self
+									.broadcast
+									.unique_track(".opus", self.catalog.track_info(hang::catalog::PRIORITY.audio));
+								OpusPhase::Live(opus::Import::new(track, self.reserve(), config)?)
+							}
+						};
 						Stream::Opus(Box::new(OpusStream {
-							import: opus::Import::new(track, self.reserve(), config)?,
+							phase,
 							declared: false,
 							last: None,
 							group: AudioGroup::default(),
@@ -1583,7 +1601,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// Configuring lazy audio releases its own reservation inside write. Keep the first
 		// snapshot gated until record_media_track adds the PID and language alongside it.
 		let _record = (self.supports_mpegts
-			&& matches!(stream, Stream::Aac(_) | Stream::Legacy(_))
+			&& matches!(stream, Stream::Aac(_) | Stream::Opus(_) | Stream::Legacy(_))
 			&& !self.recorded_media.contains_key(&pid))
 		.then(|| self.catalog.reserve());
 		if let Stream::Opus(opus) = stream
@@ -1828,7 +1846,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// only when a window sets a new high, ever more rarely.
 	fn record_mux_rate(&mut self) -> Result<()> {
 		let rate = self.mux_rate.published();
-		if let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit()?.ext) {
+		if let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit_aside()?.ext) {
 			mpegts.mux_rate = rate;
 		}
 		Ok(())
@@ -1848,9 +1866,10 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			return Ok(());
 		}
 		let descriptors = self.es_descriptors.get(&pid.as_u16()).cloned().unwrap_or_default();
-		if let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit()?.ext) {
+		let previous = self.recorded_media.get(&pid).cloned();
+		if let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit_aside()?.ext) {
 			// A format change moved the PID to a new track, whose entry replaces the ended one's.
-			if let Some(previous) = self.recorded_media.get(&pid) {
+			if let Some(previous) = &previous {
 				mpegts.tracks.remove(previous);
 			}
 			let entry = mpegts
@@ -1867,7 +1886,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// Remove the metadata recorded separately for a decoded track. Verbatim streams own theirs.
 	fn remove_media_track(&mut self, pid: Pid) -> Result<()> {
 		if let Some(name) = self.recorded_media.remove(&pid)
-			&& let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit()?.ext)
+			&& let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit_aside()?.ext)
 		{
 			mpegts.tracks.remove(&name);
 		}
@@ -1931,7 +1950,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		if !self.supports_mpegts {
 			return Ok(());
 		}
-		if let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit()?.ext) {
+		if let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit_aside()?.ext) {
 			let program = mpegts.program.get_or_insert_with(Default::default);
 			program.transport_stream_id = transport_stream_id;
 			program.program_number = entry.program_number;
@@ -2403,7 +2422,7 @@ fn register_verbatim<E: crate::catalog::hang::CatalogExt>(
 	// published first would be stranded.
 	let media = catalog.media_raw(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data))?;
 
-	let mut guard = catalog.edit()?;
+	let mut guard = catalog.edit_aside()?;
 	let Some(mpegts) = mpegts_mut(&mut guard.ext) else {
 		// supports_mpegts was true when sampled at construction; None here means the
 		// catalog dropped the section since.
@@ -2422,7 +2441,7 @@ fn unregister_verbatim<E: crate::catalog::hang::CatalogExt>(
 	name: &str,
 ) {
 	// A closed catalog has nothing left to unregister from.
-	let Ok(mut catalog) = catalog.edit() else {
+	let Ok(mut catalog) = catalog.edit_aside() else {
 		return;
 	};
 	if let Some(mpegts) = mpegts_mut(&mut catalog.ext) {
@@ -3413,7 +3432,7 @@ enum Stream<E: crate::catalog::hang::CatalogExt = ()> {
 		captions: Box<crate::container::captions::Captions>,
 	},
 	Aac(Box<FramedStream<E, Aac>>),
-	Opus(Box<OpusStream>),
+	Opus(Box<OpusStream<E>>),
 	Legacy(Box<FramedStream<E, Legacy>>),
 	/// A codec we don't decode, carried as whole PES (MPEG-1/2 video, LATM AAC, private PES, ...).
 	PesPacket(Box<PesPacketStream<E>>),
@@ -3700,7 +3719,7 @@ impl<E: crate::catalog::hang::CatalogExt> Stream<E> {
 			Stream::H264 { import, .. } => Some(import.track().name().to_string()),
 			Stream::H265 { import, .. } => Some(import.track().name().to_string()),
 			Stream::Aac(stream) => stream.import.as_ref().map(|i| i.name().to_string()),
-			Stream::Opus(stream) => Some(stream.import.name().to_string()),
+			Stream::Opus(stream) => stream.name().map(str::to_owned),
 			Stream::Legacy(stream) => stream.import.as_ref().map(|i| i.name().to_string()),
 			Stream::PesPacket(_) | Stream::Clock | Stream::Ignored => None,
 		}
@@ -4646,7 +4665,10 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 					// and carries the catalog's declared media max age onto the track. A track
 					// after a format change reserves anew on the same timebase.
 					let track = |suffix: &'static str| {
-						let reserved = self.reserved.take().unwrap_or_else(|| self.catalog.reserve());
+						let mut reserved = self.reserved.take().unwrap_or_else(|| self.catalog.reserve());
+						if let Some(at) = pts {
+							reserved = reserved.starting(at);
+						}
 						let info = reserved.track_info(hang::catalog::PRIORITY.audio);
 						(self.broadcast.unique_track(suffix, info), reserved)
 					};
@@ -4796,10 +4818,11 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 }
 
 /// One Opus elementary stream. The channels come from the PMT descriptors and the rate
-/// is always 48 kHz, so (unlike AAC) the importer is built up front. A PES carries one or
+/// is always 48 kHz, so the initial PMT builds the importer up front; one added mid-stream
+/// waits for its first PES to stamp the listing at the audio's own PTS. A PES carries one or
 /// more Opus packets, each prefixed by the Opus-in-TS control header.
-struct OpusStream {
-	import: opus::Import,
+struct OpusStream<E: CatalogExt> {
+	phase: OpusPhase<E>,
 	/// Whether the first PES had its chance to declare the burst.
 	declared: bool,
 	/// The PTS of the last packet `import` published: see [`forward`].
@@ -4807,7 +4830,30 @@ struct OpusStream {
 	group: AudioGroup,
 }
 
-impl OpusStream {
+#[expect(
+	clippy::large_enum_variant,
+	reason = "OpusStream is already boxed inside Stream::Opus"
+)]
+enum OpusPhase<E: CatalogExt> {
+	/// Added mid-stream; waits for its first PES to stamp the listing at its own PTS.
+	Pending {
+		broadcast: moq_net::broadcast::Producer,
+		config: hang::catalog::AudioConfig,
+		reserved: crate::catalog::Reserved<E>,
+	},
+	Live(opus::Import),
+	/// Finished or failed to open.
+	Ended,
+}
+
+impl<E: CatalogExt> OpusStream<E> {
+	fn name(&self) -> Option<&str> {
+		match &self.phase {
+			OpusPhase::Live(import) => Some(import.name()),
+			OpusPhase::Pending { .. } | OpusPhase::Ended => None,
+		}
+	}
+
 	/// Declare the packets the first PES holds as the track's burst, as [`burst`] does for
 	/// self-framed audio, if the catalog is still `unpublished`. The descriptors list the track
 	/// before any PES, and that catalog is never held back for one.
@@ -4815,6 +4861,9 @@ impl OpusStream {
 		if std::mem::replace(&mut self.declared, true) || !unpublished {
 			return Ok(());
 		}
+		let OpusPhase::Live(import) = &mut self.phase else {
+			return Ok(());
+		};
 		let packets = opus_packets(data)?;
 		if packets.len() > 1 {
 			let samples: u64 = packets
@@ -4822,8 +4871,7 @@ impl OpusStream {
 				.filter_map(opus::packet_samples)
 				.map(u64::from)
 				.sum();
-			self.import
-				.raise_jitter(Duration::from_nanos(samples * 1_000_000_000 / 48_000))?;
+			import.raise_jitter(Duration::from_nanos(samples * 1_000_000_000 / 48_000))?;
 		}
 		Ok(())
 	}
@@ -4832,6 +4880,32 @@ impl OpusStream {
 		let base = on_clock(pending.pts, pending.offset)?;
 
 		let packets = opus_packets(&pending.data)?;
+		if packets.is_empty() {
+			return Ok(0);
+		}
+		let import = match &mut self.phase {
+			OpusPhase::Live(import) => import,
+			OpusPhase::Pending { .. } => {
+				let OpusPhase::Pending {
+					broadcast,
+					config,
+					mut reserved,
+				} = std::mem::replace(&mut self.phase, OpusPhase::Ended)
+				else {
+					unreachable!()
+				};
+				if let Some(at) = base {
+					reserved = reserved.starting(at);
+				}
+				let track = broadcast.unique_track(".opus", reserved.track_info(hang::catalog::PRIORITY.audio));
+				self.phase = OpusPhase::Live(opus::Import::new(track, reserved, config)?);
+				let OpusPhase::Live(import) = &mut self.phase else {
+					unreachable!()
+				};
+				import
+			}
+			OpusPhase::Ended => return Ok(0),
+		};
 		let mut published = 0;
 		// 48 kHz samples elapsed since this PES's PTS, advancing each packet after the first.
 		let mut elapsed: u64 = 0;
@@ -4846,27 +4920,29 @@ impl OpusStream {
 			if pts.is_none()
 				&& let Some(end) = self.group.take()
 			{
-				self.import.cut(Some(end))?;
+				import.cut(Some(end))?;
 			}
-			self.import.decode(packet, pts)?;
+			import.decode(packet, pts)?;
 			published += 1;
 			match pts.zip(advance_pts(base, elapsed, 48_000)?) {
 				Some((start, end)) => self.group.extend(start, end),
-				None => self.import.cut(None)?,
+				None => import.cut(None)?,
 			}
 		}
 		// Grouped as `FramedStream::write` does. A failed decode ends the import, so there is no open
 		// group to close on that path.
 		if let Some(end) = self.group.fill() {
-			self.import.cut(Some(end))?;
+			import.cut(Some(end))?;
 		}
 		Ok(published)
 	}
 
 	/// Close the open group where its last packet stops.
 	fn close_group(&mut self) -> Result<()> {
-		if let Some(end) = self.group.take() {
-			self.import.cut(Some(end))?;
+		if let Some(end) = self.group.take()
+			&& let OpusPhase::Live(import) = &mut self.phase
+		{
+			import.cut(Some(end))?;
 		}
 		Ok(())
 	}
@@ -4874,8 +4950,8 @@ impl OpusStream {
 	fn discontinuity(&mut self, published: bool) -> Result<()> {
 		// The open group ends where its last packet does, not where the next clock picks up.
 		self.close_group()?;
-		if published {
-			self.import.discontinuity()?;
+		if published && let OpusPhase::Live(import) = &mut self.phase {
+			import.discontinuity()?;
 		}
 		Ok(())
 	}
@@ -4883,7 +4959,12 @@ impl OpusStream {
 	fn finish(&mut self) -> Result<()> {
 		// The last group ends where its last packet does, rather than at an end estimated from cadence.
 		self.close_group()?;
-		Ok(self.import.finish_in_place()?)
+		match &mut self.phase {
+			OpusPhase::Live(import) => import.finish_in_place()?,
+			OpusPhase::Pending { .. } => self.phase = OpusPhase::Ended,
+			OpusPhase::Ended => {}
+		}
+		Ok(())
 	}
 }
 

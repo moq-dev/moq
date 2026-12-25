@@ -1435,7 +1435,7 @@ impl ContainerSink {
 pub struct Container {
 	/// Join live instead, skipping a group once it falls this far behind the live edge (e.g. `500ms`,
 	/// `1s`). Omit it to read from the start: a whole recording, or a live broadcast from the oldest
-	/// group still held. Either way it reads the tracks the latest catalog lists.
+	/// group still held, writing each track up to where the catalog stopped listing it.
 	#[usage(long)]
 	pub max_delay: Option<moq_tokio::cli::Duration>,
 

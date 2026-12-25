@@ -1469,6 +1469,9 @@ fn sample_table(stsd: &mp4_atom::Stsd, track: &Written, timeline: &Timeline, shi
 }
 
 #[cfg(test)]
+mod history_test;
+
+#[cfg(test)]
 mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn received_metadata_is_bounded() {
@@ -1688,7 +1691,7 @@ mod tests {
 		assert_eq!(finish.mdat, expected.mdat, "cut at {cut}");
 	}
 
-	fn atoms(file: &[u8]) -> Vec<mp4_atom::Any> {
+	pub(super) fn atoms(file: &[u8]) -> Vec<mp4_atom::Any> {
 		let mut cursor = std::io::Cursor::new(file);
 		let mut atoms = Vec::new();
 		while let Some(atom) = mp4_atom::Any::decode_maybe(&mut cursor).expect("decode file") {
@@ -1701,7 +1704,7 @@ mod tests {
 		atoms.iter().map(|atom| atom.kind().to_string()).collect()
 	}
 
-	fn moov(atoms: Vec<mp4_atom::Any>) -> mp4_atom::Moov {
+	pub(super) fn moov(atoms: Vec<mp4_atom::Any>) -> mp4_atom::Moov {
 		atoms
 			.into_iter()
 			.find_map(|atom| match atom {
@@ -1719,7 +1722,7 @@ mod tests {
 	}
 
 	/// Each sample's bytes, found through the sample tables alone.
-	fn samples<'a>(file: &'a [u8], trak: &mp4_atom::Trak) -> Vec<&'a [u8]> {
+	pub(super) fn samples<'a>(file: &'a [u8], trak: &mp4_atom::Trak) -> Vec<&'a [u8]> {
 		let stbl = &trak.mdia.minf.stbl;
 		let sizes: Vec<u32> = match &stbl.stsz.samples {
 			mp4_atom::StszSamples::Identical { count, size } => vec![*size; *count as usize],

@@ -1532,7 +1532,7 @@ impl<F: Container> Consumer<F> {
 	}
 
 	// The subscription, which only an error ending the reader drops.
-	fn subscriber(&mut self) -> &mut moq_net::track::Ordered {
+	pub(super) fn subscriber(&mut self) -> &mut moq_net::track::Ordered {
 		match &mut self.reader {
 			Reader::Reading(track) | Reader::Failed(track, _) => track,
 			Reader::Ended | Reader::Lost => unreachable!("read only until an error ends the reader"),
@@ -1770,10 +1770,14 @@ impl<F: Container> Consumer<F> {
 			return true;
 		}
 		self.poll_largest(waiter);
-		let Some(largest) = self.largest else {
-			// A read reports why a failed answer failed.
-			let empty = matches!(self.subscriber().poll_answered(waiter), Poll::Ready(Ok(None) | Err(_)));
-			return self.largest_ended || empty;
+		let largest = match self.largest {
+			Some(largest) => largest,
+			None => match self.subscriber().poll_answered(waiter) {
+				Poll::Ready(Ok(Some(largest))) => largest,
+				// A read reports why a failed answer failed.
+				Poll::Ready(Ok(None) | Err(_)) => return true,
+				Poll::Pending => return self.largest_ended,
+			},
 		};
 		if self.next.is_some() {
 			return false;

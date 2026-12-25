@@ -14,7 +14,7 @@ use bytes::Bytes;
 
 mod auto;
 pub(crate) mod captions;
-mod consumer;
+pub(crate) mod consumer;
 mod declared;
 pub use declared::ReorderError;
 pub(crate) mod decode;

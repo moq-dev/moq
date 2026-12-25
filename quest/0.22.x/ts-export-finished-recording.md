@@ -81,6 +81,6 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Replay catalog history in unbounded fMP4, MP4, H.264, and H.265 exports](/quest/0.22.x/mux-export-catalog-history.md) - catalog history replay for unbounded container exports
+- [moq-dev/moq#14019](https://github.com/moq-dev/moq/pull/14019) - catalog history replay for unbounded fMP4, MP4, H.264, and H.265 exports
 - [Adopt kodecs-mpegts in moq-mux](/quest/0.24/kodecs-mpegts.md) - future pure-TS engine extraction (leaves MoQ `Export`/`Release` adapters in `moq-mux`)
 - [moq-dev/moq#13631](https://github.com/moq-dev/moq/pull/13631) - precedent making `fmp4`, `mp4`, `h264`, and `h265` read from the start unless `--max-delay` is set

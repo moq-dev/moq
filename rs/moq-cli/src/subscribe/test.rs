@@ -309,6 +309,7 @@ async fn exported(origin: &moq_net::origin::Producer, path: &str, args: &[&str])
 		SubscribeFormat::Mkv => subscribe.write_mkv(&mut written).await?,
 		SubscribeFormat::Flv => subscribe.write_flv(&mut written).await?,
 		SubscribeFormat::H264 => subscribe.write_h264(&mut written).await?,
+		SubscribeFormat::H265 => subscribe.write_h265(&mut written).await?,
 		_ => {
 			subscribe.run().await?;
 			written = std::fs::read(output).unwrap();
@@ -473,5 +474,92 @@ async fn an_export_asks_for_the_catalog_once() {
 			.map(|(_, _, traffic)| traffic.subscriptions_started)
 			.sum();
 		assert_eq!(subscriptions, 1, "{argv:?}");
+	}
+}
+
+/// Without a max delay an export writes every track the catalog listed, each up to where it was
+/// replaced or removed. With one it joins what the catalog lists last.
+#[tokio::test(start_paused = true)]
+async fn an_export_follows_the_catalog_through_a_recording() {
+	for removed in [false, true] {
+		follow_the_catalog(removed).await;
+	}
+}
+
+async fn follow_the_catalog(removed: bool) {
+	const SWAP: u64 = 3 * GOP;
+	const REMOVED: u64 = 6 * GOP;
+	const FRAMES: u64 = 8 * GOP;
+
+	let origin = moq_tokio::origin::spawn();
+	let route = origin.route("vod", moq_net::origin::RouteOptions::hidden()).unwrap();
+	let mut catalog = catalog::Producer::<()>::new(&mut route.broadcast().clone(), Default::default()).unwrap();
+	let mut kept = Vec::new();
+	let codecs: [(&str, hang::catalog::VideoCodec); 2] = [
+		(
+			"h264",
+			H264 {
+				profile: 0x42,
+				constraints: 0xc0,
+				level: 0x1f,
+				in_band: true,
+			}
+			.into(),
+		),
+		("h265", "hev1.1.6.L93.B0".parse().unwrap()),
+	];
+	// Each codec's first track, then the one that replaces it, whose frames number on from `FRAMES`.
+	// Both go on past where the catalog drops them.
+	for (codec, _) in &codecs {
+		for (index, base) in [("0", 0), ("1", FRAMES)] {
+			let info = hang::container::track_info(hang::catalog::PRIORITY.video);
+			let track = (route.broadcast())
+				.create_track(format!("{codec}/{index}"), info)
+				.unwrap();
+			let wire = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
+			let mut media = moq_mux::container::Producer::new(track, wire);
+			for index in 0..FRAMES {
+				let named = numbered(base + index);
+				let timestamp = numbered(index).timestamp;
+				let frame = moq_mux::container::Frame::new(timestamp, named.payload).with_keyframe(named.keyframe);
+				media.write(frame).unwrap();
+			}
+			kept.push(media.finish().unwrap());
+		}
+	}
+	let snapshots = [(0, Some("0")), (SWAP, Some("1")), (REMOVED, None)];
+	for (frame, index) in snapshots.into_iter().take(if removed { 3 } else { 2 }) {
+		let edit = |catalog: &mut Catalog| {
+			catalog.video.renditions.clear();
+			for (name, codec) in &codecs {
+				let Some(index) = index else { continue };
+				let mut config = VideoConfig::new(codec.clone());
+				(config.coded_width, config.coded_height) = (Some(320), Some(240));
+				config.framerate = Some(2.0);
+				config.track = Some(format!("{name}/{index}"));
+				catalog.video.renditions.insert(name.to_string(), config);
+			}
+		};
+		catalog.mutate(edit, numbered(frame).timestamp).unwrap();
+	}
+	catalog.finish().unwrap();
+	route.announce().unwrap();
+
+	let end = if removed { REMOVED } else { FRAMES };
+	let whole: Vec<u64> = (0..SWAP).chain(FRAMES + SWAP..FRAMES + end).collect();
+	// The two containers take one video rendition, the best ranked.
+	for format in ["fmp4", "mp4", "h264", "h265"] {
+		let export = async |args: &[&str]| {
+			let mut read = exported(&origin, "vod", args).await.unwrap();
+			read.sort();
+			read
+		};
+		assert_eq!(export(&[format]).await, whole, "{format}, {removed}");
+		// The last catalog of the other recording lists nothing to join.
+		if !removed {
+			let newest = &whole[whole.len() - GOP as usize..];
+			let live = export(&[format, "--max-delay", "500ms"]).await;
+			assert_eq!(live, newest, "{format} live");
+		}
 	}
 }

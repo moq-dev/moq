@@ -17,7 +17,7 @@ pub(super) const MAX_BYTES: usize = 1024 * 1024;
 
 /// The most video, audio, text, and thumbnail renditions a catalog may list, since every reader
 /// refuses more.
-pub(super) const MAX_RENDITIONS: usize = 256;
+pub(crate) const MAX_RENDITIONS: usize = 256;
 
 /// Everything a catalog producer shares with its clones, under one lock.
 ///
@@ -1068,6 +1068,29 @@ impl<E: CatalogExt> Producer<E> {
 		})
 	}
 
+	/// [`edit`](Self::edit), published at `change` rather than now: media read faster or slower than
+	/// it plays changes at its own times. The initial snapshot still goes out now.
+	pub(crate) fn edit_at(&mut self, change: Option<Change>) -> crate::Result<Guard<'_, E>> {
+		let mut guard = self.edit()?;
+		guard.stamp = change.map_or(Stamp::Unstamped, Stamp::Media);
+		Ok(guard)
+	}
+
+	/// [`edit_at`](Self::edit_at) `change`, but no later than now, for an edit that leaves the media
+	/// as it was described: faster media would otherwise push the catalog past the tracks it lists next, and
+	/// slower media would leave it behind them.
+	pub(crate) fn edit_by(&mut self, change: Option<Change>) -> crate::Result<Guard<'_, E>> {
+		let mut guard = self.edit()?;
+		guard.stamp = change.map_or(Stamp::Unstamped, Stamp::By);
+		Ok(guard)
+	}
+
+	/// [`edit`](Self::edit), published right after the last catalog, for an edit no track starts, ends,
+	/// or changes with: a stamp ahead of the media would push back the tracks that media lists next.
+	pub(crate) fn edit_aside(&mut self) -> crate::Result<Guard<'_, E>> {
+		self.edit_by(Some(Change::From(moq_net::Timestamp::ZERO)))
+	}
+
 	/// Declare the rotation an imported file's video has in clockwise degrees, or `None` for upright
 	/// video, which clears only a rotation an earlier file declared.
 	pub(crate) fn import_rotation(&mut self, rotation: Option<f64>) -> crate::Result<()> {
@@ -1490,7 +1513,7 @@ impl<E: CatalogExt> Producer<E> {
 			interval,
 			Box::new(move |interval| {
 				let mut catalog = catalog.clone();
-				let Ok(mut guard) = catalog.edit() else {
+				let Ok(mut guard) = catalog.edit_aside() else {
 					return;
 				};
 				// The publisher's own declaration, seeded or written through `modify`, stands.
@@ -1676,6 +1699,10 @@ enum Undo<E> {
 enum Stamp {
 	/// Stamped on publishing.
 	Unstamped,
+	/// At this media change, or a unit past the last catalog when that passed it.
+	Media(Change),
+	/// At this media change or now, whichever is earlier, or a unit past the last catalog.
+	By(Change),
 	/// At the caller's timestamp, checked before the edit.
 	Checked(moq_net::Timestamp),
 }
@@ -1685,7 +1712,28 @@ impl Stamp {
 	fn at(&self) -> Option<moq_net::Timestamp> {
 		match self {
 			Self::Checked(at) => Some(*at),
-			Self::Unstamped => None,
+			Self::Unstamped | Self::Media(_) | Self::By(_) => None,
+		}
+	}
+}
+
+/// Where on the media timeline a track's change takes effect.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Change {
+	/// From this frame on, the first the change covers.
+	From(moq_net::Timestamp),
+	/// Past this frame, the last before the change.
+	Past(moq_net::Timestamp),
+}
+
+impl Change {
+	/// The change `next` or this one, whichever is later.
+	pub(crate) fn later(self, next: Self) -> Self {
+		let (Self::From(at) | Self::Past(at)) = self;
+		let (Self::From(other) | Self::Past(other)) = next;
+		match crate::container::time(other) < crate::container::time(at) {
+			true => self,
+			false => next,
 		}
 	}
 }
@@ -1893,6 +1941,22 @@ impl<E: CatalogExt> Guard<'_, E> {
 				*staged = at;
 				return Ok(());
 			}
+		} else if let Stamp::Media(change) | Stamp::By(change) = self.stamp {
+			let now = match self.stamp {
+				Stamp::By(_) => Some(self.state.clock.now()),
+				_ => None,
+			};
+			let tracks = self.state.outputs.open()?;
+			at = Some(match change {
+				Change::From(at) | Change::Past(at)
+					if let Some(now) = now
+						&& crate::container::time(now) < crate::container::time(at) =>
+				{
+					tracks.next(now, None)?
+				}
+				Change::From(at) => tracks.next(at, None)?,
+				Change::Past(at) => tracks.next(at, Some(at))?,
+			});
 		}
 		self.state.emit(at)
 	}

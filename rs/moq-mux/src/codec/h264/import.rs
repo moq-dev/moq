@@ -205,6 +205,11 @@ impl Import {
 		Ok(())
 	}
 
+	/// Note the next frame's timestamp so a catalog edit before writing it takes effect there.
+	pub(crate) fn starting(&mut self, at: moq_net::Timestamp) {
+		self.track.starting(at);
+	}
+
 	/// Report frames the encoder feeding this track skipped. See
 	/// [`Producer::report_skipped`](crate::container::Producer::report_skipped).
 	pub fn report_skipped(&self, frames: u64) {
@@ -290,6 +295,7 @@ impl Import {
 		if !frame.keyframe {
 			return Ok(());
 		}
+		self.track.starting(frame.timestamp);
 		let hdr = crate::codec::color::access_unit(&frame.payload, self.length_size, 1, |h| h & 0x1f == NAL_TYPE_SEI);
 		// avc1 config arrives out-of-band via initialize(); avc3 carries the SPS inline.
 		let sps = self.length_size.is_none().then(|| find_sps(&frame.payload)).flatten();

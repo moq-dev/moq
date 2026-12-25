@@ -37,6 +37,10 @@ impl<S: Stream> Stream for Select<S> {
 			timed
 		})))
 	}
+
+	fn poll_caught_up(&mut self, waiter: &kio::Waiter) -> Poll<()> {
+		self.inner.poll_caught_up(waiter)
+	}
 }
 
 #[cfg(test)]

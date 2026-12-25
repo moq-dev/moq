@@ -33,6 +33,15 @@ pub trait Stream: Send + 'static {
 	#[expect(clippy::type_complexity, reason = "the same shape every catalog consumer returns")]
 	fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<moq_json::Timed<Catalog<Self::Ext>>>>>;
 
+	/// Wait until every snapshot already published was yielded, so the next one is still to come, or
+	/// the stream ended. Drive it beside [`Self::poll_next`], which alone moves the stream on.
+	///
+	/// Ready at once by default, for a stream that doesn't replay history.
+	fn poll_caught_up(&mut self, waiter: &kio::Waiter) -> Poll<()> {
+		let _ = waiter;
+		Poll::Ready(())
+	}
+
 	/// Wait for the next snapshot.
 	#[cfg(feature = "async")]
 	fn next(
@@ -60,5 +69,9 @@ impl<S: Stream + ?Sized> Stream for Box<S> {
 
 	fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<moq_json::Timed<Catalog<Self::Ext>>>>> {
 		(**self).poll_next(waiter)
+	}
+
+	fn poll_caught_up(&mut self, waiter: &kio::Waiter) -> Poll<()> {
+		(**self).poll_caught_up(waiter)
 	}
 }

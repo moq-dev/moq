@@ -20,6 +20,14 @@ use crate::catalog::msf::Error;
 pub struct Consumer<E: CatalogExt = ()> {
 	track: moq_net::track::Ordered,
 	group: Option<moq_net::group::Consumer>,
+	/// Whether the reader holds each update until its timestamp, so it reads every one in order.
+	holds: bool,
+	/// The newest group handed out or given up on.
+	passed: Option<u64>,
+	/// The newest group the track reported, cached since each report comes once.
+	largest: Option<u64>,
+	/// The track reports no newer group: it ended.
+	ended: bool,
 	_ext: PhantomData<E>,
 	mpeg2ts: Vec<moq_msf::Track>,
 }
@@ -29,9 +37,23 @@ impl<E: CatalogExt> Consumer<E> {
 	///
 	/// The track is expected to carry MSF catalog payloads (track name [`moq_msf::DEFAULT_NAME`]).
 	pub fn new(track: moq_net::track::Subscriber) -> Self {
+		Self::read(track, false)
+	}
+
+	/// Read every update `track` holds, oldest first, then each new one. Subscribe it with
+	/// [`history_subscription`].
+	pub(crate) fn history(track: moq_net::track::Subscriber) -> Self {
+		Self::read(track, true)
+	}
+
+	fn read(track: moq_net::track::Subscriber, holds: bool) -> Self {
 		Self {
 			track: track.ordered(),
 			group: None,
+			holds,
+			passed: None,
+			largest: None,
+			ended: false,
 			_ext: PhantomData,
 			mpeg2ts: Vec::new(),
 		}
@@ -46,12 +68,18 @@ impl<E: CatalogExt> Consumer<E> {
 	/// updates.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<moq_json::Timed<Catalog<E>>>>> {
+		if self.holds {
+			return self.poll_next_held(waiter);
+		}
 		// Drain pending groups, keeping only the newest. Remember whether the track is done
 		// so we can distinguish "more groups may arrive" from "no more groups, ever".
 		let track_finished = loop {
 			// Only the newest catalog matters, so a group given up on changes nothing.
 			match self.track.poll_next_group(waiter)? {
-				Poll::Ready(Some(group)) => self.group = Some(group),
+				Poll::Ready(Some(group)) => {
+					self.passed = self.passed.max(Some(group.start));
+					self.group = Some(group);
+				}
 				Poll::Ready(None) => break true,
 				Poll::Pending => break false,
 			}
@@ -61,9 +89,8 @@ impl<E: CatalogExt> Consumer<E> {
 			match ready!(group.poll_read_frame(waiter)?) {
 				Some(frame) => {
 					self.group = None;
-					let (catalog, mpeg2ts) = decode(&frame.payload, &self.track.broadcast().path)?;
-					self.mpeg2ts = mpeg2ts;
-					return Poll::Ready(Ok(Some(moq_json::Timed::new(catalog, frame.timestamp))));
+					let msf = parse(&frame.payload)?;
+					return Poll::Ready(Ok(Some(self.convert(msf, frame.timestamp)?)));
 				}
 				None => self.group = None,
 			}
@@ -75,6 +102,78 @@ impl<E: CatalogExt> Consumer<E> {
 			Poll::Pending
 		}
 	}
+
+	/// The next group's update. One that fails or isn't an MSF catalog is passed over with a
+	/// warning, leaving the update before it in force.
+	fn poll_next_held(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<moq_json::Timed<Catalog<E>>>>> {
+		loop {
+			let Some(group) = &mut self.group else {
+				match ready!(self.track.poll_next_item(waiter)?) {
+					Some(moq_net::track::Item::Group(group)) => {
+						self.passed = self.passed.max(Some(group.start));
+						self.group = Some(group);
+					}
+					Some(moq_net::track::Item::Gap { range, .. }) => {
+						self.passed = self.passed.max(range.end.checked_sub(1));
+					}
+					// An item this version does not know is not a group to read.
+					Some(_) => {}
+					None => return Poll::Ready(Ok(None)),
+				}
+				continue;
+			};
+			let start = group.start;
+			let read = ready!(group.poll_read_frame(waiter));
+			self.group = None;
+			let refused = match read {
+				Ok(Some(frame)) => match parse(&frame.payload) {
+					Ok(msf) => return Poll::Ready(Ok(Some(self.convert(msf, frame.timestamp)?))),
+					Err(err) => err,
+				},
+				Ok(None) => continue,
+				Err(err) => err.into(),
+			};
+			tracing::warn!(group = start, error = %refused, "catalog refused; waiting for a newer one");
+		}
+	}
+
+	fn convert(&mut self, msf: moq_msf::Catalog<E>, at: moq_net::Timestamp) -> Result<moq_json::Timed<Catalog<E>>> {
+		let (catalog, mpeg2ts) = convert(msf, &self.track.broadcast().path)?;
+		self.mpeg2ts = mpeg2ts;
+		Ok(moq_json::Timed::new(catalog, at))
+	}
+
+	/// Wait until every update the track is known to hold was read, or the track ended.
+	pub(crate) fn poll_caught_up(&mut self, waiter: &kio::Waiter) -> Poll<()> {
+		while !self.ended {
+			match self.track.poll_largest(waiter) {
+				Poll::Ready(Some(largest)) => self.largest = Some(largest.group),
+				Poll::Ready(None) => self.ended = true,
+				Poll::Pending => break,
+			}
+		}
+		let passed = match self.largest {
+			Some(largest) => {
+				// Groups the publisher declared skipped are read past without a word.
+				let next = self.passed.map_or(0, |passed| passed.saturating_add(1));
+				next > largest || self.track.is_skipped(next..largest.saturating_add(1))
+			}
+			None => self.ended,
+		};
+		// A group handed out but not read yet wakes the read parked on it.
+		match passed && self.group.is_none() {
+			true => Poll::Ready(()),
+			false => Poll::Pending,
+		}
+	}
+}
+
+/// A subscription reading every update of a catalog track in order, for [`Consumer::history`].
+pub(crate) fn history_subscription() -> moq_net::track::Subscription {
+	let range = moq_net::track::Range::ALL
+		.with_order(moq_net::track::Order::Ascending)
+		.with_priority(hang::catalog::PRIORITY.catalog);
+	moq_net::track::Subscription::default().with_ranges([range])
 }
 
 impl<E: CatalogExt> From<moq_net::track::Subscriber> for Consumer<E> {
@@ -86,14 +185,22 @@ impl<E: CatalogExt> From<moq_net::track::Subscriber> for Consumer<E> {
 /// Decode one MSF catalog served by the broadcast at `base`, beside the MPEG-TS tracks a hang
 /// catalog can't carry.
 pub(crate) fn decode<E: CatalogExt>(json: &[u8], base: &moq_net::Path) -> Result<(Catalog<E>, Vec<moq_msf::Track>)> {
+	convert(parse(json)?, base)
+}
+
+fn parse<E: CatalogExt>(json: &[u8]) -> Result<moq_msf::Catalog<E>> {
 	let json = std::str::from_utf8(json).map_err(|_| Error::InvalidUtf8)?;
-	let mut msf = match moq_msf::Catalog::<E>::from_str(json) {
-		Ok(msf) => msf,
-		Err(err) => {
-			tracing::warn!(error = %err, "failed to parse MSF catalog frame");
-			return Err(Error::ParseFrame.into());
-		}
-	};
+	moq_msf::Catalog::from_str(json).map_err(|err| {
+		tracing::warn!(error = %err, "failed to parse MSF catalog frame");
+		Error::ParseFrame.into()
+	})
+}
+
+/// Convert a parsed MSF catalog, splitting off its MPEG-TS tracks.
+fn convert<E: CatalogExt>(
+	mut msf: moq_msf::Catalog<E>,
+	base: &moq_net::Path,
+) -> Result<(Catalog<E>, Vec<moq_msf::Track>)> {
 	let (mpeg2ts, tracks) = msf
 		.tracks
 		.into_iter()

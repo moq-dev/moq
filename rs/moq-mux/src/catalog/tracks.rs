@@ -1,9 +1,9 @@
 use std::marker::PhantomData;
 use std::time::Duration;
 
-use super::Estimate;
 use super::Producer;
 use super::hang::{Catalog, CatalogExt};
+use super::{Change, Estimate};
 use hang::catalog::Reference;
 
 /// A catalog config that can be published as a named rendition.
@@ -482,6 +482,8 @@ pub(super) fn check_identity<E: CatalogExt>(previous: &Catalog<E>, next: &Catalo
 pub struct Reserved<E: CatalogExt = ()> {
 	catalog: Producer<E>,
 	interval: Option<std::time::Duration>,
+	/// The first frame of the tracks reserved here, when known.
+	starts: Option<moq_net::Timestamp>,
 	role: Role,
 }
 
@@ -510,7 +512,14 @@ impl<E: CatalogExt> Reserved<E> {
 			},
 			catalog,
 			interval: None,
+			starts: None,
 		}
+	}
+
+	/// Publish the tracks reserved here as starting at `at`, their first frame, rather than now.
+	pub(crate) fn starting(mut self, at: moq_net::Timestamp) -> Self {
+		self.starts = Some(at);
+		self
 	}
 
 	/// The rendition's own hold on the gate, released once its config is published.
@@ -623,7 +632,9 @@ impl<E: CatalogExt> Reserved<E> {
 
 impl<E: CatalogExt> Clone for Reserved<E> {
 	fn clone(&self) -> Self {
-		Self::new(self.catalog.clone()).with_interval(self.interval)
+		let mut reserved = Self::new(self.catalog.clone()).with_interval(self.interval);
+		reserved.starts = self.starts;
+		reserved
 	}
 }
 
@@ -668,6 +679,9 @@ pub(crate) struct Rendition<E: CatalogExt, C: RenditionConfig<E>> {
 	wait: Wait,
 	/// What that measurement supplied, kept across reconfiguration.
 	measured: Estimate,
+	/// Where the track's media is, which its next catalog change takes effect at: `None` until the
+	/// first frame is known.
+	change: Option<Change>,
 	/// The physical track name, once a config declares one or a reconfigure moves it.
 	track: Option<String>,
 	_config: PhantomData<fn() -> C>,
@@ -683,6 +697,39 @@ enum Wait {
 	/// It was measured, or declared its rates, but another rendition wasn't, so its media still counts
 	/// toward the timeout, past what it had written `from` when that started.
 	Counting { from: Duration },
+}
+
+/// What an edit of a rendition's catalog entry does.
+#[derive(Clone, Copy)]
+enum Edit {
+	/// Only its [`Estimate`] fields move.
+	Estimated,
+	/// The rendition is disabled.
+	Disabled,
+	/// The rendition is enabled again.
+	Resumed,
+	/// It is listed, or its media is described differently from here on.
+	Changed,
+}
+
+impl Edit {
+	/// Edit `catalog` when this takes effect, the track's own media being at `change`.
+	fn open<E: CatalogExt>(
+		self,
+		catalog: &mut Producer<E>,
+		change: Option<Change>,
+	) -> crate::Result<super::Guard<'_, E>> {
+		match self {
+			// What the track wrote ends where it paused; a resuming keyframe names where it picks
+			// back up, otherwise it resumes now.
+			Self::Resumed => match change {
+				Some(Change::From(at)) => catalog.edit_at(Some(Change::From(at))),
+				_ => catalog.edit(),
+			},
+			Self::Changed | Self::Disabled => catalog.edit_at(change),
+			Self::Estimated => catalog.edit_by(change),
+		}
+	}
 }
 
 /// What a track measured so far.
@@ -709,7 +756,7 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 	pub(crate) fn move_track(&mut self, config: C) -> crate::Result<()> {
 		let track = config.declared_track().map(str::to_owned);
 		let measurable = Self::measurable(&config.estimate());
-		let mut guard = self.catalog.edit()?;
+		let mut guard = self.catalog.edit_at(self.change)?;
 		// Replacing its own entry returns the outgoing config, for a failed publish to put back.
 		let previous = guard.write(&self.name, config, Some(&self.name))?;
 		if Self::timed() {
@@ -733,7 +780,22 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 	}
 
 	fn new(reserved: Reserved<E>, name: String) -> crate::Result<Self> {
-		Self::owned(reserved.producer(), Some(reserved), name, None)
+		let change = reserved.starts.map(Change::From);
+		let mut rendition = Self::owned(reserved.producer(), Some(reserved), name, None)?;
+		rendition.change = change;
+		Ok(rendition)
+	}
+
+	/// Note where the track's media is: its next catalog change takes effect there.
+	pub(crate) fn mark(&mut self, change: Change) {
+		self.change = Some(match (self.change, change) {
+			// Listed only once its frames say how, it still starts at the first of them.
+			(None, Change::Past(at)) if !self.present => Change::From(at),
+			// Where the track said it starts, over a guess such as where its program is.
+			(_, Change::From(_)) if !self.present => change,
+			(Some(first), Change::Past(_)) if !self.present => first,
+			(last, change) => last.map_or(change, |last| last.later(change)),
+		});
 	}
 
 	pub(super) fn live(catalog: Producer<E>, name: String) -> crate::Result<Self> {
@@ -758,6 +820,7 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 			replaces,
 			wait: Wait::Off,
 			measured: Estimate::default(),
+			change: None,
 			track: None,
 			_config: PhantomData,
 		})
@@ -804,8 +867,12 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 			Self::check_decrease(&published, &estimate)?;
 		}
 		config.set_estimate(estimate);
+		let edit = match listing {
+			true => Edit::Changed,
+			false => self.edit(&config)?,
+		};
 		{
-			let mut guard = self.catalog.edit()?;
+			let mut guard = edit.open(&mut self.catalog, self.change)?;
 			let replaced = guard.write(&self.name, config, self.replaces.as_deref())?;
 			self.present = true;
 			guard.list::<C>(&self.name);
@@ -817,6 +884,11 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 		self.replaces = None;
 		self.gate = None;
 		self.track = track;
+		if matches!(edit, Edit::Disabled | Edit::Resumed)
+			&& let Some(Change::From(at)) = self.change
+		{
+			self.change = Some(Change::Past(at));
+		}
 		Ok(())
 	}
 
@@ -959,9 +1031,43 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 			config.set_track(track.clone());
 		}
 		Self::check_decrease(&self.config()?.estimate(), &config.estimate())?;
-		let mut guard = self.catalog.edit()?;
+		let edit = self.edit(&config)?;
+		let mut guard = edit.open(&mut self.catalog, self.change)?;
 		guard.write(&self.name, config, None)?;
+		if matches!(edit, Edit::Disabled | Edit::Resumed)
+			&& let Some(Change::From(at)) = self.change
+		{
+			self.change = Some(Change::Past(at));
+		}
 		Ok(guard)
+	}
+
+	/// What replacing the published config with `next` does.
+	fn edit(&self, next: &C) -> crate::Result<Edit> {
+		let published = self.config()?;
+		let edit = Self::compare::<hang::catalog::VideoConfig>(&published, next, |config| config.enabled)
+			.or_else(|| Self::compare::<hang::catalog::AudioConfig>(&published, next, |config| config.enabled));
+		// No export writes the other kinds, whose change has no media to line up with.
+		Ok(edit.unwrap_or(Edit::Estimated))
+	}
+
+	/// How `next` differs from `published`, or `None` when they aren't of type `T`.
+	fn compare<T>(published: &C, next: &C, enabled: impl Fn(&T) -> bool) -> Option<Edit>
+	where
+		T: RenditionConfig<E> + PartialEq,
+	{
+		let bare = |config: &C| {
+			let mut config = (config as &dyn std::any::Any).downcast_ref::<T>()?.clone();
+			config.set_estimate(Estimate::default());
+			Some(config)
+		};
+		let (published, next) = (bare(published)?, bare(next)?);
+		Some(match published == next {
+			true => Edit::Estimated,
+			false if enabled(&next) && !enabled(&published) => Edit::Resumed,
+			false if !enabled(&next) && enabled(&published) => Edit::Disabled,
+			false => Edit::Changed,
+		})
 	}
 }
 
@@ -981,7 +1087,7 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Drop for Rendition<E, C> {
 		// The entry and the name it holds are released together under one lock. Removing mutates the
 		// catalog, so the guard publishes it (immediately if live, else it accumulates until the gate
 		// opens). A closed catalog has nothing left to release from.
-		if let Ok(mut catalog) = self.catalog.edit() {
+		if let Ok(mut catalog) = self.catalog.edit_at(self.change) {
 			catalog.release::<C>(&self.name, self.present);
 			if self.wait == Wait::Measuring {
 				catalog.measured();

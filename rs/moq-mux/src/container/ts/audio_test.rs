@@ -728,3 +728,101 @@ fn opus_declares_its_burst_before_the_catalog_goes_out() {
 		assert_eq!(opus.jitter, expected);
 	}
 }
+
+/// Streams a PMT adds and drops take effect in the catalog at their own media times, however fast the
+/// file is read.
+#[tokio::test(start_paused = true)]
+async fn pmt_changes_are_stamped_at_their_media_time() {
+	const ADDED: u16 = AUDIO_PID + 1;
+	let aac = adts_frame(&[&[0x30; 8]], false);
+	let mut mux = program(&[(0x0f, AUDIO_PID, b"")]);
+	for index in 0..60 {
+		pes(&mut mux, AUDIO_PID, 90_000 * (index + 1), &aac.repeat(3));
+	}
+	let both: &[(u8, u16, &[u8])] = &[(0x0f, AUDIO_PID, b""), (0x81, ADDED, b"")];
+	mux.pmt_at(1, PMT_PID, 1, AUDIO_PID, both, 0);
+	for index in 60..90 {
+		pes(&mut mux, AUDIO_PID, 90_000 * (index + 1), &aac.repeat(3));
+		pes(&mut mux, ADDED, 90_000 * (index + 1), &ac3_frame(1).repeat(3));
+	}
+	mux.pmt_at(2, PMT_PID, 1, ADDED, &[(0x81, ADDED, b"")], 0);
+	for index in 90..100 {
+		pes(&mut mux, ADDED, 90_000 * (index + 1), &ac3_frame(1).repeat(3));
+	}
+	let Imported { consumer, .. } = &import(&mux.bytes());
+
+	let snapshots = crate::container::test_util::snapshots(consumer).await;
+	let listed: Vec<_> = (snapshots.chunk_by(|a, b| a.1 == b.1)).map(|same| same[0]).collect();
+	let [(_, 1), (added, 2), (removed, 1)] = listed[..] else {
+		panic!("{snapshots:?}");
+	};
+	assert_eq!(added, 61_000, "{snapshots:?}");
+	// The last frame of its last PES, a packet or two past its PTS.
+	assert!((90_000..90_100).contains(&removed), "{snapshots:?}");
+}
+
+/// Audio a PMT adds is listed from its first frame, a little behind the program as it is, however late
+/// the stream arrives and whatever private data comes with it.
+#[tokio::test(start_paused = true)]
+async fn a_late_pmt_lists_audio_from_its_first_frame() {
+	const CUES: u16 = AUDIO_PID + 1;
+	const ADDED: u16 = AUDIO_PID + 2;
+	let aac = adts_frame(&[&[0x30; 8]], false);
+	let mut mux = program(&[(0x0f, AUDIO_PID, b"")]);
+	for second in 1..=4 {
+		pes(&mut mux, AUDIO_PID, 90_000 * second, &aac.repeat(3));
+	}
+	let Imported {
+		consumer, mut import, ..
+	} = {
+		let first = mux.bytes();
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = broadcast.consume();
+		let config = crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<Ext>::default());
+		let catalog = crate::catalog::Producer::new(&mut broadcast, config).unwrap();
+		let mut import = super::Import::new(broadcast, catalog.reserve());
+		import.decode_at(&first, None).unwrap();
+		Imported {
+			consumer,
+			catalog,
+			import,
+		}
+	};
+	tokio::time::advance(std::time::Duration::from_secs(20)).await;
+	let read = mux.bytes().len();
+	let streams: &[(u8, u16, &[u8])] = &[(0x0f, AUDIO_PID, b""), (0x86, CUES, b""), (0x81, ADDED, b"")];
+	mux.pmt_at(1, PMT_PID, 1, AUDIO_PID, streams, 0);
+	pes(&mut mux, ADDED, 90_000 * 4 - 4_500, &ac3_frame(1).repeat(3));
+	for second in 5..=6 {
+		pes(&mut mux, AUDIO_PID, 90_000 * second, &aac.repeat(3));
+		pes(&mut mux, ADDED, 90_000 * second - 4_500, &ac3_frame(1).repeat(3));
+	}
+	import.decode_at(&mux.bytes()[read..], None).unwrap();
+	import.finish_in_place().unwrap();
+
+	let snapshots = crate::container::test_util::snapshots(&consumer).await;
+	let added = snapshots.iter().find(|(_, listed)| *listed == 2);
+	assert_eq!(added, Some(&(3_950, 2)), "{snapshots:?}");
+}
+
+/// Opus audio added mid-stream by a PMT waits for its first PES so it is listed at its own PTS
+/// rather than the program's later video/audio PTS.
+#[tokio::test(start_paused = true)]
+async fn a_late_pmt_lists_opus_from_its_first_frame() {
+	const ADDED: u16 = AUDIO_PID + 1;
+	let aac = adts_frame(&[&[0x30; 8]], false);
+	let descriptors = [0x05, 4, b'O', b'p', b'u', b's', 0x7f, 2, 0x80, 0x02];
+	let packet = [0x7f, 0xe0, 3, 0xf8, 0xff, 0xfe];
+	let mut mux = program(&[(0x0f, AUDIO_PID, b"")]);
+	for second in 1..=4 {
+		pes(&mut mux, AUDIO_PID, 90_000 * second + 72_000, &aac.repeat(3));
+	}
+	let streams: &[(u8, u16, &[u8])] = &[(0x0f, AUDIO_PID, b""), (0x06, ADDED, &descriptors)];
+	mux.pmt_at(1, PMT_PID, 1, AUDIO_PID, streams, 0);
+	pes(&mut mux, ADDED, 90_000 * 4 + 9_000, &packet);
+	let Imported { consumer, .. } = &import(&mux.bytes());
+
+	let snapshots = crate::container::test_util::snapshots(consumer).await;
+	let added = snapshots.iter().find(|(_, listed)| *listed == 2);
+	assert_eq!(added, Some(&(4_100, 2)), "{snapshots:?}");
+}

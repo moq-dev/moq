@@ -10,7 +10,7 @@ mod consumer;
 
 #[cfg(test)]
 pub(crate) use consumer::from_msf;
-pub(crate) use consumer::{Consumer, decode};
+pub(crate) use consumer::{Consumer, decode, history_subscription};
 
 /// Whether an MSF `namespace` names the catalog's own broadcast at `base`.
 ///

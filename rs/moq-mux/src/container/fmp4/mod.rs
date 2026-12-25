@@ -83,6 +83,8 @@ pub(crate) const MAX_TRACKS: usize = 256;
 #[cfg(test)]
 mod export_test;
 #[cfg(test)]
+mod history_test;
+#[cfg(test)]
 pub(super) mod import_test;
 
 use std::time::Duration;
@@ -1325,7 +1327,7 @@ pub(crate) fn fixtures() -> Vec<Fixture> {
 }
 
 #[cfg(test)]
-fn first_traf(fragment: &Bytes) -> mp4_atom::Traf {
+pub(crate) fn first_traf(fragment: &Bytes) -> mp4_atom::Traf {
 	use mp4_atom::DecodeMaybe;
 
 	let mut cursor = std::io::Cursor::new(fragment.as_ref());

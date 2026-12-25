@@ -914,7 +914,7 @@ impl<E: crate::catalog::hang::CatalogExt> Capture<E> {
 		}
 
 		if self.entries.values().any(|e| e.advertised != e.populated) {
-			let mut guard = self.catalog.edit()?;
+			let mut guard = self.catalog.edit_aside()?;
 			let Some(mpegts) = (self.mpegts)(&mut guard.ext) else {
 				bail!("catalog extension no longer carries an mpegts section");
 			};
@@ -958,7 +958,7 @@ impl<E: crate::catalog::hang::CatalogExt> Capture<E> {
 			return;
 		}
 		// A closed catalog has nothing left to unadvertise from.
-		let Ok(mut guard) = self.catalog.edit() else {
+		let Ok(mut guard) = self.catalog.edit_aside() else {
 			return;
 		};
 		let Some(mpegts) = (self.mpegts)(&mut guard.ext) else {

@@ -22,7 +22,44 @@ pub struct Consumer<E = ()> {
 	base: Path,
 	// Whether the reader holds each update until its timestamp, so it reads every one in order.
 	holds: bool,
+	edge: Edge,
 	_ext: std::marker::PhantomData<E>,
+}
+
+/// How far the reader is through the groups its track holds.
+#[derive(Default)]
+struct Edge {
+	/// The newest group handed out or given up on.
+	passed: Option<u64>,
+	/// The newest group the track reported, cached since each report comes once.
+	largest: Option<u64>,
+	/// The track reports no newer group: it ended.
+	ended: bool,
+}
+
+impl Edge {
+	/// Ready once no group up to the track's largest is left to hand out.
+	fn poll(&mut self, track: &mut moq_net::track::Ordered, waiter: &kio::Waiter) -> Poll<()> {
+		while !self.ended {
+			match track.poll_largest(waiter) {
+				Poll::Ready(Some(largest)) => self.largest = Some(largest.group),
+				Poll::Ready(None) => self.ended = true,
+				Poll::Pending => break,
+			}
+		}
+		let passed = match self.largest {
+			Some(largest) => {
+				// Groups the publisher declared skipped are read past without a word.
+				let next = self.passed.map_or(0, |passed| passed.saturating_add(1));
+				next > largest || track.is_skipped(next..largest.saturating_add(1))
+			}
+			None => self.ended,
+		};
+		match passed {
+			true => Poll::Ready(()),
+			false => Poll::Pending,
+		}
+	}
 }
 
 /// The consumer's own subscription, resolved by the first read.
@@ -44,8 +81,26 @@ impl Track {
 		Poll::Ready(Ok(track))
 	}
 
-	fn poll_next_group(&mut self, waiter: &kio::Waiter) -> Poll<moq_net::Result<Option<moq_net::group::Consumer>>> {
-		ready!(self.poll_ordered(waiter))?.poll_next_group(waiter)
+	/// The next group, noting it and every gap below it as passed.
+	fn poll_next_group(
+		&mut self,
+		edge: &mut Edge,
+		waiter: &kio::Waiter,
+	) -> Poll<moq_net::Result<Option<moq_net::group::Consumer>>> {
+		use moq_net::track::Item;
+		let track = ready!(self.poll_ordered(waiter))?;
+		loop {
+			match ready!(track.poll_next_item(waiter))? {
+				Some(Item::Group(group)) => {
+					edge.passed = edge.passed.max(Some(group.start));
+					return Poll::Ready(Ok(Some(group)));
+				}
+				Some(Item::Gap { range, .. }) => edge.passed = edge.passed.max(range.end.checked_sub(1)),
+				// An item this version does not know is not a group to read.
+				Some(_) => {}
+				None => return Poll::Ready(Ok(None)),
+			}
+		}
 	}
 }
 
@@ -58,14 +113,26 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 	/// every update in order that it may still need: an update stays deliverable until it falls
 	/// `delay` behind the live edge.
 	pub fn new(track: moq_net::track::Consumer, delay: std::time::Duration) -> Self {
+		let start = moq_net::track::Start::Live {
+			min: None,
+			max: Some(delay),
+		};
+		Self::subscribe(track, start.into(), !delay.is_zero())
+	}
+
+	/// Read every update a catalog track holds, oldest first, then each new one.
+	///
+	/// For a reader of recorded media, which applies each update once its media reaches the update's
+	/// timestamp. [`Self::poll_caught_up`] tells the updates already published from later ones.
+	pub fn history(track: moq_net::track::Consumer) -> Self {
+		let range = moq_net::track::Range::ALL.with_order(moq_net::track::Order::Ascending);
+		Self::subscribe(track, range, true)
+	}
+
+	fn subscribe(track: moq_net::track::Consumer, range: moq_net::track::Range, holds: bool) -> Self {
 		let base = track.broadcast().path.clone();
-		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-			moq_net::track::Start::Live {
-				min: None,
-				max: Some(delay),
-			},
-		)
-		.with_priority(crate::catalog::PRIORITY.catalog)]);
+		let range = range.with_priority(crate::catalog::PRIORITY.catalog);
+		let subscription = moq_net::track::Subscription::default().with_ranges([range]);
 		let mut track = Track::Subscribing(track.subscribe(subscription).into_inner());
 		// Join now when the track already resolves, as an in-process one does, so the publisher sees
 		// the reader before its first read. An error stays for that read to report.
@@ -79,7 +146,8 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 			group: None,
 			decoder: moq_json::snapshot::Decoder::new(Default::default()),
 			base,
-			holds: !delay.is_zero(),
+			holds,
+			edge: Edge::default(),
 			_ext: std::marker::PhantomData,
 		}
 	}
@@ -119,6 +187,26 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 		Poll::Ready(Ok(Some(moq_json::Timed::new(catalog, at))))
 	}
 
+	/// Wait until every update the track is known to hold was read, so the next one is still to be
+	/// published, or the track ended.
+	///
+	/// Drive it beside [`Self::poll_next`], which alone moves the reader on. An update that can't be
+	/// read counts once `poll_next` passes over it. A track that is live but holds no update yet has
+	/// not caught up.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_caught_up(&mut self, waiter: &kio::Waiter) -> Poll<()> {
+		// The failed subscription ends the reader, as its next read says.
+		let Ok(track) = ready!(self.track.poll_ordered(waiter)) else {
+			return Poll::Ready(());
+		};
+		ready!(self.edge.poll(track, waiter));
+		match self.group {
+			// Handed out but not read yet, which the read parked on it wakes for.
+			Some(_) => Poll::Pending,
+			None => Poll::Ready(()),
+		}
+	}
+
 	/// The next group's snapshot, or the newest one's for a reader that doesn't hold them.
 	///
 	/// A catalog group is one snapshot, so the group is let go once that is read. A group that fails,
@@ -128,12 +216,12 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 		loop {
 			if !self.holds {
 				// Jump to the newest group; a newer one supersedes the rest.
-				while let Poll::Ready(Some(group)) = self.track.poll_next_group(waiter)? {
+				while let Poll::Ready(Some(group)) = self.track.poll_next_group(&mut self.edge, waiter)? {
 					self.group = Some(group);
 				}
 			}
 			let Some(group) = &mut self.group else {
-				let Some(group) = ready!(self.track.poll_next_group(waiter)?) else {
+				let Some(group) = ready!(self.track.poll_next_group(&mut self.edge, waiter)?) else {
 					return Poll::Ready(Ok(None));
 				};
 				self.group = Some(group);

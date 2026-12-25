@@ -121,6 +121,14 @@ impl<E: crate::catalog::hang::CatalogExt> Rendition<E> {
 		}
 	}
 
+	/// Note where the track's media is; see [`crate::catalog::Change`].
+	fn mark(&mut self, change: crate::catalog::Change) {
+		match self {
+			Self::Video(rendition) => rendition.mark(change),
+			Self::Audio(rendition) => rendition.mark(change),
+		}
+	}
+
 	/// Take what the track measured toward an initial catalog waiting for it.
 	fn measure(&mut self, estimator: &Estimator, ended: bool) {
 		match self {
@@ -1776,6 +1784,7 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 			plan.newest
 				.map_or(latest, |newest| crate::container::later(newest, latest)),
 		);
+		self.rendition.mark(crate::catalog::Change::Past(latest));
 		Ok(Some(land))
 	}
 

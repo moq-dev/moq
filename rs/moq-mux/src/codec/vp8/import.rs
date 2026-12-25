@@ -75,11 +75,14 @@ impl Import {
 		}
 
 		let header = FrameHeader::parse(frame.as_ref())?;
+		let pts = self.track.timestamp(pts)?;
+		if header.keyframe {
+			self.track.starting(pts);
+		}
 		if let Some((width, height)) = header.dimensions {
 			self.init(width, height)?;
 		}
 
-		let pts = self.track.timestamp(pts)?;
 		self.track.write(Frame {
 			timestamp: pts,
 			decode: None,

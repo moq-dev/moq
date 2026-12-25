@@ -681,6 +681,9 @@ macro_rules! publish {
 			$import.dropped(frame)?;
 		}
 		if resumed {
+			if let Some(frame) = frames.first() {
+				$import.starting(frame.timestamp);
+			}
 			$import.set_enabled(true)?;
 		}
 		$import.decode(frames)
@@ -2136,5 +2139,53 @@ mod tests {
 		assert!(frame.keyframe, "the resumed group opens on a keyframe");
 		// The dropped sequence header goes out with it, after its temporal delimiter.
 		assert_eq!(frame.payload.as_ref(), with_header.as_slice());
+	}
+
+	/// Resuming a `TrackStream` stamps the catalog at the resuming keyframe's PTS rather than the
+	/// later wall clock when its access unit closes, so an unbounded export keeps the resumed GOP.
+	#[tokio::test(start_paused = true)]
+	async fn track_stream_resume_is_stamped_at_its_keyframe() {
+		let (_, keyframe) = av1_init_and_keyframe();
+		let (broadcast, mut catalog) = new_broadcast();
+		let consumer = broadcast.consume();
+		let request = broadcast.reserve_track("video").unwrap();
+		let mut import = TrackStream::video(
+			request,
+			catalog.reserve(),
+			VideoInit::new(StreamFormat::Av01, Vec::new()),
+		)
+		.unwrap();
+
+		import.decode(&keyframe).unwrap();
+		kio::clock::sleep(Duration::from_millis(50)).await;
+		import.decode(&keyframe).unwrap();
+		import.set_enabled(false).unwrap();
+		kio::clock::sleep(Duration::from_millis(500)).await;
+		import.set_enabled(true).unwrap();
+		// This keyframe's timestamp is captured here; the next call completes it 50 ms later.
+		import.decode(&keyframe).unwrap();
+		let expected = catalog.clock().now().as_millis().unwrap() as u64;
+		kio::clock::sleep(Duration::from_millis(50)).await;
+		import.decode(&keyframe).unwrap();
+		let _finished = import.finish().unwrap();
+		catalog.finish().unwrap();
+
+		let mut history = crate::catalog::Consumer::<()>::history(&consumer, crate::catalog::CatalogFormat::Hang)
+			.await
+			.unwrap();
+		let mut enabled = Vec::new();
+		while let Some(next) = crate::catalog::Stream::next(&mut history).await.unwrap() {
+			if let Some(video) = next.value.video.renditions.get("video") {
+				enabled.push((next.at.as_millis().unwrap() as u64, video.enabled));
+			}
+		}
+		enabled.dedup_by_key(|(_, on)| *on);
+		let [(_, true), (_, false), (resumed, true)] = enabled[..] else {
+			panic!("{enabled:?}");
+		};
+		assert!(
+			resumed <= expected,
+			"stamped at {resumed} ms, past keyframe {expected} ms: {enabled:?}"
+		);
 	}
 }

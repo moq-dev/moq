@@ -968,3 +968,147 @@ impl std::ops::DerefMut for Lazy {
 		self.group.as_mut().expect("a group is created by its first frame")
 	}
 }
+
+/// A broadcast whose catalog changes at chosen media times, to export from the start. Its frames each
+/// end in a mark byte, so an export shows which track each came from: video at 10 fps with a keyframe
+/// each second, audio in 20 ms packets grouped by 100 ms.
+pub(crate) struct Recording {
+	pub(crate) catalog: crate::catalog::Producer,
+	pub(crate) origin: moq_net::origin::Producer,
+	route: moq_net::origin::Route,
+}
+
+pub(crate) type Track = crate::container::Producer<crate::catalog::hang::Wire>;
+
+impl Recording {
+	pub(crate) fn new() -> Self {
+		let origin = crate::source::produce_origin();
+		let route = origin.route("live", Default::default()).unwrap();
+		let catalog = crate::catalog::Producer::new(&mut route.broadcast().clone(), Default::default()).unwrap();
+		Self { catalog, origin, route }
+	}
+
+	/// Publish the catalog `edit` leaves, from `ms` on.
+	pub(crate) fn at(&mut self, ms: u64, edit: impl FnOnce(&mut hang::Catalog)) {
+		self.catalog.mutate(edit, Self::ms(ms)).unwrap();
+	}
+
+	fn ms(ms: u64) -> Timestamp {
+		Timestamp::from_millis(ms).unwrap()
+	}
+
+	fn track(&self, name: &str, kind: crate::container::Kind, priority: i8) -> Track {
+		let track = (self.route.broadcast())
+			.create_track(name, hang::container::track_info(priority))
+			.unwrap();
+		Track::new(track, crate::catalog::hang::Wire::legacy(kind))
+	}
+
+	pub(crate) fn video(&self, name: &str) -> Track {
+		self.track(name, crate::container::Kind::Video, hang::catalog::PRIORITY.video)
+	}
+
+	pub(crate) fn audio(&self, name: &str) -> Track {
+		self.track(name, crate::container::Kind::Audio, hang::catalog::PRIORITY.audio)
+	}
+
+	/// Write video frames `ms` to `track`.
+	pub(crate) fn film(track: &mut Track, ms: std::ops::Range<u64>, mark: u8) {
+		for at in ms.step_by(100) {
+			let keyframe = at.is_multiple_of(1_000);
+			let nal = [if keyframe { 0x65 } else { 0x41 }, 0x88, mark, mark, mark, mark];
+			let mut payload = BytesMut::new();
+			payload.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+			payload.extend_from_slice(&nal);
+			let frame = crate::container::Frame::new(Self::ms(at), payload.freeze()).with_keyframe(keyframe);
+			track.write(frame).unwrap();
+		}
+	}
+
+	/// Write audio packets `ms` to `track`.
+	pub(crate) fn speak(track: &mut Track, ms: std::ops::Range<u64>, mark: u8) {
+		for at in ms.step_by(20) {
+			// The first byte is an Opus TOC: one 20 ms frame.
+			let frame = crate::container::Frame::new(Self::ms(at), Bytes::copy_from_slice(&[0x08, mark, mark]))
+				.with_keyframe(at.is_multiple_of(100));
+			if at.is_multiple_of(100) && !track.needs_keyframe() {
+				track.cut(Some(Self::ms(at))).unwrap();
+			}
+			track.write(frame).unwrap();
+		}
+	}
+
+	/// The entry of a video rendition reading `track`, described by `sps`.
+	pub(crate) fn video_config(track: &str, sps: &'static [u8]) -> VideoConfig {
+		let mut config = Moving::config(track, None, sps);
+		config.framerate = Some(10.0);
+		config
+	}
+
+	/// The entry of an audio rendition reading `track`.
+	pub(crate) fn audio_config(track: &str) -> AudioConfig {
+		let mut config = AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
+		config.container = Container::Legacy;
+		config.track = Some(track.to_string());
+		config
+	}
+
+	pub(crate) async fn source(&self) -> crate::Source {
+		crate::source::resolved(&self.origin, "live").await
+	}
+
+	pub(crate) async fn history(&self) -> crate::catalog::Consumer {
+		(self.source().await)
+			.catalog_history::<()>(crate::catalog::CatalogFormat::Hang)
+			.await
+			.unwrap()
+	}
+}
+
+/// Consecutive samples of one mark, as `(mark, first, end)` in milliseconds.
+pub(crate) fn runs(samples: impl IntoIterator<Item = (u8, u64, u64)>) -> Vec<(u8, u64, u64)> {
+	let mut runs: Vec<(u8, u64, u64)> = Vec::new();
+	for (mark, start, end) in samples {
+		match runs.last_mut() {
+			Some(last) if last.0 == mark && last.2 == start => last.2 = end,
+			_ => runs.push((mark, start, end)),
+		}
+	}
+	runs
+}
+
+/// When each catalog snapshot `broadcast` published takes effect, in milliseconds, and how many
+/// renditions it lists.
+pub(crate) async fn snapshots(broadcast: &moq_net::broadcast::Consumer) -> Vec<(u64, usize)> {
+	use crate::catalog::Stream;
+	let mut catalog = crate::catalog::Consumer::<()>::history(broadcast, crate::catalog::CatalogFormat::Hang)
+		.await
+		.unwrap();
+	let mut snapshots = Vec::new();
+	while let std::task::Poll::Ready(next) = catalog.poll_next(&kio::Waiter::noop()) {
+		let Some(next) = next.unwrap() else { break };
+		let listed = next.value.video.renditions.len() + next.value.audio.renditions.len();
+		snapshots.push((next.at.as_millis().unwrap() as u64, listed));
+	}
+	snapshots
+}
+
+/// The samples an fMP4 export of `broadcast` from the start writes for each track, by track id.
+pub(crate) async fn exported(broadcast: &moq_net::broadcast::Consumer) -> Vec<usize> {
+	let source = crate::source::announced(broadcast).await;
+	let catalog = source
+		.catalog_history::<()>(crate::catalog::CatalogFormat::Hang)
+		.await
+		.unwrap();
+	let mut export = crate::container::fmp4::Export::new(source, catalog)
+		.with_delay(crate::container::Delay::default().with_max(None));
+	let mut tracks = std::collections::BTreeMap::new();
+	while let Ok(next) = kio::clock::timeout(std::time::Duration::from_millis(1), export.next_chunk()).await {
+		let Some(chunk) = next.unwrap() else { break };
+		let Some(fragment) = chunk.fragment() else { continue };
+		let traf = crate::container::fmp4::first_traf(&fragment.data);
+		*tracks.entry(traf.tfhd.track_id).or_default() +=
+			traf.trun.iter().map(|trun| trun.samples.len()).sum::<usize>();
+	}
+	tracks.into_values().collect()
+}

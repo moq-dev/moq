@@ -1,0 +1,732 @@
+//! Tests for an fMP4 export that replays the catalog's history.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use bytes::Bytes;
+use mp4_atom::DecodeMaybe;
+
+use super::{Error, Export};
+use crate::container::Delay;
+use crate::container::test_util::{Moving, Recording, SPS, Track, runs};
+
+/// The runs of samples each track holds, by track id: see [`runs`].
+type Tracks = BTreeMap<u32, Vec<(u8, u64, u64)>>;
+
+const V: u8 = 0xa1;
+const W: u8 = 0xb1;
+const A: u8 = 0xc1;
+const B: u8 = 0xd1;
+
+/// Everything `export` writes without waiting for more input: the init and the fragments.
+struct Written {
+	init: Bytes,
+	fragments: Vec<Bytes>,
+}
+
+impl Written {
+	async fn read(export: &mut Export<crate::catalog::Consumer>) -> Self {
+		let mut written = Self {
+			init: Bytes::new(),
+			fragments: Vec::new(),
+		};
+		assert!(written.extend(export).await.is_ok(), "the export failed");
+		written
+	}
+
+	/// Read on, returning the error the export failed with.
+	async fn extend(&mut self, export: &mut Export<crate::catalog::Consumer>) -> Result<(), crate::Error> {
+		while let Ok(next) = kio::clock::timeout(Duration::from_millis(1), export.next_chunk()).await {
+			match next? {
+				Some(super::Chunk::Init(init)) => self.init = init,
+				Some(super::Chunk::Fragment(fragment)) => self.fragments.push(fragment.data),
+				None => break,
+			}
+		}
+		Ok(())
+	}
+
+	/// The handler and timescale of every track the init declares, by id.
+	fn declared(&self) -> BTreeMap<u32, (String, u64)> {
+		let mut cursor = std::io::Cursor::new(self.init.as_ref());
+		let mut declared = BTreeMap::new();
+		while let Some(atom) = mp4_atom::Any::decode_maybe(&mut cursor).unwrap() {
+			let mp4_atom::Any::Moov(moov) = atom else { continue };
+			for trak in &moov.trak {
+				let handler = trak.mdia.hdlr.handler.to_string();
+				declared.insert(trak.tkhd.track_id, (handler, trak.mdia.mdhd.timescale.into()));
+			}
+		}
+		declared
+	}
+
+	fn tracks(&self) -> Tracks {
+		let declared = self.declared();
+		let mut samples: BTreeMap<u32, Vec<(u8, u64, u64)>> = BTreeMap::new();
+		for fragment in &self.fragments {
+			let id = super::first_traf(fragment).tfhd.track_id;
+			let (handler, timescale) = &declared[&id];
+			let kind = match handler.as_str() {
+				"vide" => super::Kind::Video,
+				_ => super::Kind::Audio,
+			};
+			let track = super::Track::new(moq_net::Timescale::new(*timescale).unwrap(), kind);
+			for frame in super::decode(fragment.clone(), None, track).unwrap() {
+				let millis = |time: moq_net::Timestamp| (time.as_micros().unwrap() as u64 + 500) / 1_000;
+				let start = millis(frame.timestamp);
+				let end = start + millis(frame.duration.expect("a sample duration"));
+				samples
+					.entry(id)
+					.or_default()
+					.push((*frame.payload.last().unwrap(), start, end));
+			}
+		}
+		samples.into_iter().map(|(id, samples)| (id, runs(samples))).collect()
+	}
+}
+
+/// Export `recording` from the start.
+async fn export(recording: &Recording) -> Export<crate::catalog::Consumer> {
+	Export::new(recording.source().await, recording.history().await).with_delay(Delay::default().with_max(None))
+}
+
+fn finish<const N: usize>(tracks: [Track; N]) -> [impl Sized; N] {
+	tracks.map(|track| track.finish().unwrap())
+}
+
+/// A track removed partway is written up to there: audio to the packet, video through its open GOP,
+/// each with its last sample's whole duration. The other goes on to the end.
+#[tokio::test(start_paused = true)]
+async fn a_removed_track_is_written_up_to_its_removal() {
+	for (removed, video_end, audio_end) in [("a", 5_000, 2_500), ("v", 3_000, 5_000)] {
+		let mut recording = Recording::new();
+		let (mut video, mut audio) = (recording.video("v"), recording.audio("a"));
+		recording.at(0, |catalog| {
+			let video = Recording::video_config("v", SPS);
+			catalog.video.renditions.insert("v".into(), video);
+			let audio = Recording::audio_config("a");
+			catalog.audio.renditions.insert("a".into(), audio);
+		});
+		// Both tracks go on past the removal, unlisted.
+		Recording::film(&mut video, 0..5_000, V);
+		Recording::speak(&mut audio, 0..5_000, A);
+		recording.at(2_500, |catalog| {
+			catalog.video.renditions.remove(removed);
+			catalog.audio.renditions.remove(removed);
+		});
+		let _tracks = finish([video, audio]);
+		recording.catalog.finish().unwrap();
+
+		let written = Written::read(&mut export(&recording).await).await;
+		assert_eq!(
+			written.tracks(),
+			Tracks::from([(1, vec![(V, 0, video_end)]), (2, vec![(A, 0, audio_end)])]),
+			"without {removed}"
+		);
+	}
+}
+
+/// A rendition replaced partway is written up to the swap and its replacement from there, under one
+/// declared track, whether it keeps its name or not. A GOP open at the swap is finished first.
+#[tokio::test(start_paused = true)]
+async fn a_replaced_track_goes_on_with_its_replacement() {
+	for name in ["v", "w"] {
+		for (swap, first) in [(3_000, 0), (3_000, 3_000), (2_500, 0), (2_001, 0)] {
+			let mut recording = Recording::new();
+			let (mut old, mut new) = (recording.video("old"), recording.video("new"));
+			recording.at(0, |catalog| {
+				let config = Recording::video_config("old", SPS);
+				catalog.video.renditions.insert("v".into(), config);
+			});
+			Recording::film(&mut old, 0..3_000, V);
+			Recording::film(&mut new, first..6_000, W);
+			recording.at(swap, |catalog| {
+				catalog.video.renditions.clear();
+				let config = Recording::video_config("new", SPS);
+				catalog.video.renditions.insert(name.into(), config);
+			});
+			let _tracks = finish([old, new]);
+			recording.catalog.finish().unwrap();
+
+			let written = Written::read(&mut export(&recording).await).await;
+			assert_eq!(
+				written.tracks(),
+				Tracks::from([(1, vec![(V, 0, 3_000), (W, 3_000, 6_000)])]),
+				"to {name} at {swap}, whose track starts at {first}"
+			);
+		}
+	}
+}
+
+/// A track the catalog adds partway is declared up front and written from there, not from its own
+/// start.
+#[tokio::test(start_paused = true)]
+async fn a_track_added_in_history_is_declared_up_front() {
+	let mut recording = Recording::new();
+	let (mut video, mut audio) = (recording.video("v"), recording.audio("a"));
+	recording.at(0, |catalog| {
+		let config = Recording::video_config("v", SPS);
+		catalog.video.renditions.insert("v".into(), config);
+	});
+	Recording::film(&mut video, 0..4_000, V);
+	Recording::speak(&mut audio, 0..4_000, A);
+	recording.at(2_000, |catalog| {
+		let config = Recording::audio_config("a");
+		catalog.audio.renditions.insert("a".into(), config);
+	});
+	let _tracks = finish([video, audio]);
+	recording.catalog.finish().unwrap();
+
+	let written = Written::read(&mut export(&recording).await).await;
+	assert_eq!(
+		written.tracks(),
+		Tracks::from([(1, vec![(V, 0, 4_000)]), (2, vec![(A, 2_000, 4_000)])])
+	);
+}
+
+/// A track that joins a live export after its init went out still fails it.
+#[tokio::test(start_paused = true)]
+async fn a_track_added_live_after_the_init_fails() {
+	let mut recording = Recording::new();
+	let (mut video, mut audio) = (recording.video("v"), recording.audio("a"));
+	recording.at(0, |catalog| {
+		let config = Recording::video_config("v", SPS);
+		catalog.video.renditions.insert("v".into(), config);
+	});
+	Recording::film(&mut video, 0..2_000, V);
+	let mut export = export(&recording).await;
+	let mut written = Written::read(&mut export).await;
+	assert_eq!(written.declared().len(), 1);
+
+	recording.at(2_000, |catalog| {
+		let config = Recording::audio_config("a");
+		catalog.audio.renditions.insert("a".into(), config);
+	});
+	Recording::film(&mut video, 2_000..4_000, V);
+	Recording::speak(&mut audio, 2_000..4_000, A);
+	let err = written.extend(&mut export).await.unwrap_err();
+	assert!(matches!(&err, crate::Error::Cmaf(Error::TrackAdded(..))), "{err:?}");
+	assert_eq!(written.tracks(), Tracks::from([(1, vec![(V, 0, 1_000)])]));
+}
+
+/// A rendition replaced by one with another sample entry goes on under a track of its own, from the
+/// first group the old one didn't reach even when the catalog changes a little late.
+#[tokio::test(start_paused = true)]
+async fn an_incompatible_replacement_in_history_is_declared_apart() {
+	for name in ["v", "w"] {
+		for swap in [2_000, 2_008] {
+			let mut recording = Recording::new();
+			let (mut old, mut new) = (recording.video("v/0"), recording.video("v/1"));
+			recording.at(0, |catalog| {
+				let config = Recording::video_config("v/0", SPS);
+				catalog.video.renditions.insert("v".into(), config);
+			});
+			Recording::film(&mut old, 0..2_000, V);
+			Recording::film(&mut new, 2_000..4_000, W);
+			recording.at(swap, |catalog| {
+				catalog.video.renditions.clear();
+				let config = Recording::video_config("v/1", Moving::MAIN_SPS);
+				catalog.video.renditions.insert(name.into(), config);
+			});
+			let _tracks = finish([old, new]);
+			recording.catalog.finish().unwrap();
+
+			let written = Written::read(&mut export(&recording).await).await;
+			assert_eq!(
+				written.tracks(),
+				Tracks::from([(1, vec![(V, 0, 2_000)]), (2, vec![(W, 2_000, 4_000)])]),
+				"to {name} at {swap}"
+			);
+		}
+	}
+}
+
+/// Video doesn't run past the removal of audio into the snapshot after it.
+#[tokio::test(start_paused = true)]
+async fn each_snapshot_applies_in_turn() {
+	let mut recording = Recording::new();
+	let (mut old, mut new) = (recording.video("v"), recording.video("w"));
+	let mut audio = recording.audio("a");
+	recording.at(0, |catalog| {
+		let video = Recording::video_config("v", SPS);
+		catalog.video.renditions.insert("v".into(), video);
+		let audio = Recording::audio_config("a");
+		catalog.audio.renditions.insert("a".into(), audio);
+	});
+	Recording::film(&mut old, 0..6_000, V);
+	Recording::film(&mut new, 0..6_000, W);
+	Recording::speak(&mut audio, 0..6_000, A);
+	recording.at(2_000, |catalog| {
+		catalog.audio.renditions.clear();
+	});
+	recording.at(4_000, |catalog| {
+		catalog.video.renditions.clear();
+		let config = Recording::video_config("w", SPS);
+		catalog.video.renditions.insert("w".into(), config);
+	});
+	let _tracks = finish([old, new, audio]);
+	recording.catalog.finish().unwrap();
+
+	let written = Written::read(&mut export(&recording).await).await;
+	assert_eq!(
+		written.tracks(),
+		Tracks::from([(1, vec![(V, 0, 4_000), (W, 4_000, 6_000)]), (2, vec![(A, 0, 2_000)])])
+	);
+}
+
+/// What a track published while disabled isn't written.
+#[tokio::test(start_paused = true)]
+async fn a_disabled_interval_is_left_out() {
+	let mut recording = Recording::new();
+	let (mut video, mut audio) = (recording.video("v"), recording.audio("a"));
+	recording.at(0, |catalog| {
+		let video = Recording::video_config("v", SPS);
+		catalog.video.renditions.insert("v".into(), video);
+		let audio = Recording::audio_config("a");
+		catalog.audio.renditions.insert("a".into(), audio);
+	});
+	Recording::film(&mut video, 0..6_000, V);
+	Recording::speak(&mut audio, 0..6_000, A);
+	for (ms, enabled) in [(2_000, false), (4_000, true)] {
+		recording.at(ms, |catalog| {
+			catalog.video.renditions.get_mut("v").unwrap().enabled = enabled;
+			catalog.audio.renditions.get_mut("a").unwrap().enabled = enabled;
+		});
+	}
+	let _tracks = finish([video, audio]);
+	recording.catalog.finish().unwrap();
+
+	let written = Written::read(&mut export(&recording).await).await;
+	assert_eq!(
+		written.tracks(),
+		Tracks::from([
+			(1, vec![(V, 0, 2_000), (V, 4_000, 6_000)]),
+			(2, vec![(A, 0, 2_000), (A, 4_000, 6_000)])
+		])
+	);
+}
+
+/// A live track disabled where it stops, and left open, holds up neither the others nor its return,
+/// and one that has published nothing for a while doesn't hold up a change to another.
+#[tokio::test(start_paused = true)]
+async fn an_idle_track_stalls_no_change() {
+	let mut recording = Recording::new();
+	let (mut video, mut audio) = (recording.video("v"), recording.audio("a"));
+	recording.at(0, |catalog| {
+		let video = Recording::video_config("v", SPS);
+		catalog.video.renditions.insert("v".into(), video);
+		let audio = Recording::audio_config("a");
+		catalog.audio.renditions.insert("a".into(), audio);
+	});
+	Recording::film(&mut video, 0..2_000, V);
+	Recording::speak(&mut audio, 0..2_000, A);
+	let mut export = export(&recording).await;
+	let mut written = Written::read(&mut export).await;
+
+	// Audio stops, its track left open.
+	audio
+		.cut(Some(moq_net::Timestamp::from_millis(2_000).unwrap()))
+		.unwrap();
+	let enable = |recording: &mut Recording, ms, enabled| {
+		recording.at(ms, |catalog| {
+			catalog.audio.renditions.get_mut("a").unwrap().enabled = enabled;
+		});
+	};
+	enable(&mut recording, 2_010, false);
+	Recording::film(&mut video, 2_000..4_000, V);
+	written.extend(&mut export).await.unwrap();
+	assert_eq!(
+		written.tracks(),
+		Tracks::from([(1, vec![(V, 0, 3_000)]), (2, vec![(A, 0, 2_000)])]),
+		"video goes on, its last GOP still open"
+	);
+
+	// Video pauses while audio returns and leaves again.
+	enable(&mut recording, 4_000, true);
+	Recording::speak(&mut audio, 4_000..5_000, B);
+	enable(&mut recording, 4_500, false);
+	written.extend(&mut export).await.unwrap();
+	assert_eq!(
+		written.tracks()[&2],
+		vec![(A, 0, 2_000), (B, 4_000, 4_500)],
+		"audio follows the catalog without a video frame"
+	);
+}
+
+/// A max delay applies each update as it arrives, however the catalog was read.
+#[tokio::test(start_paused = true)]
+async fn a_max_delay_applies_updates_on_arrival() {
+	let mut recording = Recording::new();
+	let (mut old, mut new) = (recording.video("v"), recording.video("w"));
+	for (ms, name) in [(0, "v"), (2_000, "w")] {
+		recording.at(ms, |catalog| {
+			catalog.video.renditions.clear();
+			let config = Recording::video_config(name, SPS);
+			catalog.video.renditions.insert(name.into(), config);
+		});
+	}
+	Recording::film(&mut old, 0..2_000, V);
+	Recording::film(&mut new, 0..4_000, W);
+	let _tracks = finish([old, new]);
+	recording.catalog.finish().unwrap();
+
+	let mut export = export(&recording)
+		.await
+		.with_delay(Delay::default().with_max(Duration::from_secs(30)));
+	let written = Written::read(&mut export).await;
+	let marks: Vec<u8> = (written.tracks().values().flatten()).map(|(mark, ..)| *mark).collect();
+	assert_eq!(marks, [W], "only the newest catalog is read");
+}
+
+/// Importing a file faster than it plays removes its tracks at their own media times.
+#[tokio::test(start_paused = true)]
+async fn an_imported_track_is_removed_at_its_media_time() {
+	let mut recording = Recording::new();
+	let mut video = recording.video("v");
+	recording.at(0, |catalog| {
+		let config = Recording::video_config("v", SPS);
+		catalog.video.renditions.insert("v".into(), config);
+	});
+	Recording::film(&mut video, 0..60_000, V);
+	let _video = video.finish().unwrap();
+	recording.catalog.finish().unwrap();
+	let written = Written::read(&mut export(&recording).await).await;
+
+	for passthrough in [false, true] {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = broadcast.consume();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut import = super::Import::new(broadcast, catalog.reserve()).with_cmaf(passthrough);
+		import.decode(&written.init).unwrap();
+		for fragment in &written.fragments {
+			import.decode(fragment).unwrap();
+		}
+		drop(import.finish().unwrap());
+		let snapshots = crate::container::test_util::snapshots(&consumer).await;
+		assert_eq!(snapshots.last(), Some(&(59_901, 0)), "{passthrough}: {snapshots:?}");
+	}
+}
+
+/// A track added partway whose keyframe doesn't say how to declare it fails the export, as one
+/// listed from the start does. One that held nothing by the time it was removed doesn't.
+#[tokio::test(start_paused = true)]
+async fn an_undescribed_track_in_history_fails() {
+	for held in [true, false] {
+		let mut recording = Recording::new();
+		let (mut video, mut vague) = (recording.video("v"), recording.video("w"));
+		recording.at(0, |catalog| {
+			let config = Recording::video_config("v", SPS);
+			catalog.video.renditions.insert("v".into(), config);
+		});
+		recording.at(1_000, |catalog| {
+			let mut config = Recording::video_config("w", SPS);
+			// Read as Annex-B, its keyframes carry no parameter sets to say how large they are.
+			(config.description, config.coded_width, config.coded_height) = (None, None, None);
+			catalog.video.renditions.insert("w".into(), config);
+		});
+		recording.at(2_000, |catalog| {
+			catalog.video.renditions.remove("w");
+		});
+		Recording::film(&mut video, 0..3_000, V);
+		if held {
+			let at = moq_net::Timestamp::from_millis(1_000).unwrap();
+			let frame = crate::container::Frame::new(at, Bytes::from_static(&[0, 0, 0, 1, 0x65, 0x88, W]));
+			vague.write(frame.with_keyframe(true)).unwrap();
+		}
+		let _tracks = finish([video, vague]);
+		recording.catalog.finish().unwrap();
+
+		let mut export = export(&recording).await;
+		if held {
+			let err = export.next().await.unwrap_err();
+			assert!(
+				matches!(&err, crate::Error::Cmaf(Error::TrackUndescribed(names)) if names == &["w"]),
+				"{err:?}"
+			);
+		} else {
+			let written = Written::read(&mut export).await;
+			assert_eq!(written.tracks(), Tracks::from([(1, vec![(V, 0, 3_000)])]));
+		}
+	}
+}
+
+/// A catalog update that lands before a track's first keyframe doesn't keep that keyframe from saying
+/// how to declare the track, whether or not the update touches it.
+#[tokio::test(start_paused = true)]
+async fn an_update_ahead_of_the_first_keyframe_waits_for_it() {
+	for bitrate in [None, Some(1_000_000)] {
+		let mut recording = Recording::new();
+		let (mut video, mut audio) = (recording.video("v"), recording.audio("a"));
+		let config = |bitrate| {
+			let mut config = Recording::video_config("v", SPS);
+			// Annex-B whose size only the keyframe's parameter sets say.
+			(config.description, config.coded_width, config.coded_height) = (None, None, None);
+			config.bitrate = bitrate;
+			config
+		};
+		recording.at(0, |catalog| {
+			catalog.video.renditions.insert("v".into(), config(None));
+		});
+		recording.at(50, |catalog| {
+			catalog.video.renditions.insert("v".into(), config(bitrate));
+			let audio = Recording::audio_config("a");
+			catalog.audio.renditions.insert("a".into(), audio);
+		});
+		for index in 0..10 {
+			let sps = crate::codec::h264::fixtures::SPS_ANAMORPHIC;
+			let frame = crate::container::test_util::sps_frame(sps, 100_000 + index * 100_000, index == 0);
+			video.write(frame).unwrap();
+		}
+		Recording::speak(&mut audio, 100..1_100, A);
+		let _tracks = finish([video, audio]);
+		recording.catalog.finish().unwrap();
+
+		let written = Written::read(&mut export(&recording).await).await;
+		let samples = |id: u32| {
+			written.tracks()[&id]
+				.iter()
+				.map(|(_, start, end)| end - start)
+				.sum::<u64>()
+		};
+		assert_eq!((samples(1), samples(2)), (1_000, 1_000), "{bitrate:?}");
+	}
+}
+
+/// A replacement for a track that ended early starts with the group the change falls in, not with
+/// what it published while the catalog still listed the other.
+#[tokio::test(start_paused = true)]
+async fn a_replacement_of_an_ended_track_starts_where_it_was_listed() {
+	for (name, finished) in [("v", true), ("w", true), ("v", false), ("w", false)] {
+		for (written_to, from) in [(2_000, 4_000), (0, 5_000)] {
+			let mut recording = Recording::new();
+			let (mut old, mut new) = (recording.video("old"), recording.video("new"));
+			recording.at(0, |catalog| {
+				let config = Recording::video_config("old", SPS);
+				catalog.video.renditions.insert("v".into(), config);
+			});
+			Recording::film(&mut old, 0..written_to, V);
+			Recording::film(&mut new, 0..7_000, W);
+			recording.at(4_200, |catalog| {
+				catalog.video.renditions.clear();
+				let config = Recording::video_config("new", SPS);
+				catalog.video.renditions.insert(name.into(), config);
+			});
+			let _old = old.finish().unwrap();
+			let _new = match finished {
+				true => (Some(new.finish().unwrap()), None),
+				false => (None, Some(new)),
+			};
+			recording.catalog.finish().unwrap();
+
+			let written = Written::read(&mut export(&recording).await).await;
+			let starts: Vec<_> = (written.tracks().into_values().flatten())
+				.map(|(mark, start, _)| (mark, start))
+				.collect();
+			let expected = [(V, 0), (W, from)];
+			let expected = &expected[usize::from(written_to == 0)..];
+			assert_eq!(starts, expected, "to {name} after {written_to}, finished: {finished}");
+		}
+	}
+}
+
+/// Audio replaced in the middle of a group goes on with the packet the old track was cut at.
+#[tokio::test(start_paused = true)]
+async fn replaced_audio_loses_no_packet() {
+	let mut recording = Recording::new();
+	let (mut old, mut new) = (recording.audio("a"), recording.audio("b"));
+	Recording::speak(&mut old, 0..4_000, A);
+	Recording::speak(&mut new, 0..4_000, B);
+	recording.at(0, |catalog| {
+		let config = Recording::audio_config("a");
+		catalog.audio.renditions.insert("a".into(), config);
+	});
+	recording.at(2_040, |catalog| {
+		catalog.audio.renditions.clear();
+		let mut config = Recording::audio_config("b");
+		config.channel_count = 1;
+		catalog.audio.renditions.insert("b".into(), config);
+	});
+	let _tracks = finish([old, new]);
+	recording.catalog.finish().unwrap();
+
+	let written = Written::read(&mut export(&recording).await).await;
+	assert_eq!(
+		written.tracks(),
+		Tracks::from([(1, vec![(A, 0, 2_040)]), (2, vec![(B, 2_040, 4_000)])])
+	);
+}
+
+/// A rendition that moves goes on from where its own track got, not where one leaving beside it did.
+#[tokio::test(start_paused = true)]
+async fn a_move_ignores_how_far_another_track_got() {
+	let mut recording = Recording::new();
+	let (mut old, mut new) = (recording.video("v/0"), recording.video("v/1"));
+	let mut other = recording.video("x");
+	recording.at(0, |catalog| {
+		for (name, track) in [("v", "v/0"), ("x", "x")] {
+			let config = Recording::video_config(track, SPS);
+			catalog.video.renditions.insert(name.into(), config);
+		}
+	});
+	Recording::film(&mut old, 0..2_000, V);
+	Recording::film(&mut other, 0..4_000, A);
+	Recording::film(&mut new, 0..4_000, W);
+	recording.at(2_500, |catalog| {
+		catalog.video.renditions.clear();
+		let config = Recording::video_config("v/1", Moving::MAIN_SPS);
+		catalog.video.renditions.insert("v".into(), config);
+	});
+	let _tracks = finish([old, new, other]);
+	recording.catalog.finish().unwrap();
+
+	let written = Written::read(&mut export(&recording).await).await;
+	assert_eq!(
+		written.tracks(),
+		Tracks::from([
+			(1, vec![(V, 0, 2_000)]),
+			(2, vec![(A, 0, 3_000)]),
+			(3, vec![(W, 2_000, 4_000)])
+		])
+	);
+}
+
+/// A live track disabled where it stops doesn't hold up the one still playing while another, still
+/// listed, is silent.
+#[tokio::test(start_paused = true)]
+async fn a_silent_track_holds_up_no_other() {
+	let mut recording = Recording::new();
+	let (mut camera, mut screen) = (recording.video("camera"), recording.video("screen"));
+	let mut audio = recording.audio("a");
+	recording.at(0, |catalog| {
+		for name in ["camera", "screen"] {
+			let config = Recording::video_config(name, SPS);
+			catalog.video.renditions.insert(name.into(), config);
+		}
+		let config = Recording::audio_config("a");
+		catalog.audio.renditions.insert("a".into(), config);
+	});
+	Recording::film(&mut camera, 0..2_000, V);
+	Recording::film(&mut screen, 0..2_000, W);
+	Recording::speak(&mut audio, 0..1_000, A);
+	let mut export = export(&recording).await;
+	let mut written = Written::read(&mut export).await;
+
+	for track in [&mut camera, &mut audio] {
+		track
+			.cut(Some(moq_net::Timestamp::from_millis(2_000).unwrap()))
+			.unwrap();
+	}
+	recording.at(2_010, |catalog| {
+		catalog.video.renditions.get_mut("camera").unwrap().enabled = false;
+	});
+	Recording::film(&mut screen, 2_000..5_000, W);
+	written.extend(&mut export).await.unwrap();
+	let screen = written.tracks().into_values().find(|runs| runs[0].0 == W);
+	assert_eq!(screen, Some(vec![(W, 0, 4_000)]), "its last GOP is still open");
+}
+
+/// A rendition with nothing to write until the catalog changes it is written from its first frame.
+#[tokio::test(start_paused = true)]
+async fn a_track_described_by_a_later_update_is_written() {
+	let mut recording = Recording::new();
+	let (mut video, mut audio) = (recording.video("v"), recording.audio("a"));
+	recording.at(0, |catalog| {
+		let config = Recording::audio_config("a");
+		catalog.audio.renditions.insert("a".into(), config);
+	});
+	for (ms, framerate) in [(500, 10.0), (600, 20.0)] {
+		recording.at(ms, |catalog| {
+			let mut config = Recording::video_config("v", SPS);
+			(config.description, config.coded_width, config.coded_height) = (None, None, None);
+			config.framerate = Some(framerate);
+			catalog.video.renditions.insert("v".into(), config);
+		});
+	}
+	for index in 0..10 {
+		let sps = crate::codec::h264::fixtures::SPS_ANAMORPHIC;
+		let frame = crate::container::test_util::sps_frame(sps, 1_000_000 + index * 100_000, index == 0);
+		video.write(frame).unwrap();
+	}
+	Recording::speak(&mut audio, 0..2_000, A);
+	let _tracks = finish([video, audio]);
+	recording.catalog.finish().unwrap();
+
+	let written = Written::read(&mut export(&recording).await).await;
+	assert_eq!(written.declared().len(), 2);
+	let tracks = written.tracks();
+	let video = tracks.values().find(|runs| runs[0].0 != A).expect("the video track");
+	assert_eq!((video[0].1, video.last().unwrap().2), (1_000, 2_000));
+}
+
+/// The same goes for one that goes on under a track already declared, its own or a replaced one's.
+#[tokio::test(start_paused = true)]
+async fn a_track_described_by_a_later_update_continues_another() {
+	for first in ["x", "v"] {
+		continues_another(first).await;
+	}
+}
+
+async fn continues_another(first: &str) {
+	let sps = crate::codec::h264::fixtures::SPS_ANAMORPHIC;
+	let config = |track, framerate| {
+		let mut config = Recording::video_config(track, sps);
+		(config.description, config.coded_width, config.coded_height) = (None, None, None);
+		config.framerate = Some(framerate);
+		config
+	};
+	let mut recording = Recording::new();
+	let (mut old, mut new) = (recording.video("x"), recording.video("v"));
+	recording.at(0, |catalog| {
+		catalog.video.renditions.insert(first.into(), config("x", 10.0));
+	});
+	for (ms, framerate) in [(500, 10.0), (600, 20.0)] {
+		recording.at(ms, |catalog| {
+			catalog.video.renditions.clear();
+			catalog.video.renditions.insert("v".into(), config("v", framerate));
+		});
+	}
+	for index in 0..10u64 {
+		let frame = |start| crate::container::test_util::sps_frame(sps, start + index * 100_000, index == 0);
+		if index < 5 {
+			old.write(frame(0)).unwrap();
+		}
+		new.write(frame(1_000_000)).unwrap();
+	}
+	let _tracks = finish([old, new]);
+	recording.catalog.finish().unwrap();
+
+	let written = Written::read(&mut export(&recording).await).await;
+	let tracks = written.tracks();
+	let video: Vec<_> = tracks.values().flatten().collect();
+	assert_eq!(video.last().expect("the video track").2, 2_000, "{first}: {tracks:?}");
+}
+
+/// An undescribed track that ends empty while a later catalog update keeps it and adds audio still
+/// lets that update apply and write the audio.
+#[tokio::test(start_paused = true)]
+async fn an_empty_undescribed_track_does_not_drop_a_later_track() {
+	let mut recording = Recording::new();
+	let video = recording.video("v");
+	let mut audio = recording.audio("a");
+	let empty_video = || {
+		let mut config = Recording::video_config("v", SPS);
+		(config.description, config.coded_width, config.coded_height) = (None, None, None);
+		config
+	};
+	recording.at(0, |catalog| {
+		catalog.video.renditions.insert("v".into(), empty_video());
+	});
+	recording.at(2_000, |catalog| {
+		catalog.video.renditions.insert("v".into(), empty_video());
+		catalog
+			.audio
+			.renditions
+			.insert("a".into(), Recording::audio_config("a"));
+	});
+	Recording::speak(&mut audio, 2_000..4_000, A);
+	let _tracks = finish([video, audio]);
+	recording.catalog.finish().unwrap();
+
+	let written = Written::read(&mut export(&recording).await).await;
+	assert_eq!(written.tracks(), Tracks::from([(2, vec![(A, 2_000, 4_000)])]));
+}
