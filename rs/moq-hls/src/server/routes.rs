@@ -38,15 +38,7 @@ const NOT_PLAYABLE: &str = "rendition not playable";
 const NOT_RECORDED: &str = "nothing recorded in range";
 
 fn child_query(query: Option<&str>) -> Option<String> {
-	let query = query?;
-	let kept: Vec<_> = query
-		.split('&')
-		.filter(|field| {
-			let name = field.split_once('=').map_or(*field, |(name, _)| name);
-			!matches!(name, "_HLS_msn" | "_HLS_part" | "_HLS_skip")
-		})
-		.collect();
-	(!kept.is_empty()).then(|| kept.join("&"))
+	without(query?, &["_HLS_msn", "_HLS_part", "_HLS_skip"])
 }
 
 fn query_value<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
@@ -56,16 +48,15 @@ fn query_value<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
 	})
 }
 
-/// The range of a recording a media playlist request asks for, and the query its child URLs carry,
-/// or `None` for the live playlist.
-fn recorded(query: Option<&str>) -> Result<Option<(Recorded, Option<String>)>, Response> {
+/// The recording a playlist request asks for, or `None` for the live playlist.
+fn recorded(query: Option<&str>) -> Result<Option<Recorded>, Response> {
 	let time = |name| {
 		(query_value(query, name))
 			.map(|value| {
 				seconds(value).ok_or_else(|| {
 					refused(
 						StatusCode::BAD_REQUEST,
-						"start and end are media times in decimal seconds",
+						"start, end and align are media times in decimal seconds",
 					)
 				})
 			})
@@ -79,17 +70,29 @@ fn recorded(query: Option<&str>) -> Result<Option<(Recorded, Option<String>)>, R
 	if end.is_some_and(|end| end <= start) {
 		return Err(refused(StatusCode::BAD_REQUEST, "end must be after start"));
 	}
-	let child: Vec<_> = (query.into_iter().flat_map(|query| query.split('&')))
-		.filter(|field| !matches!(field.split_once('=').map_or(*field, |(name, _)| name), "start" | "end"))
-		.collect();
-	let child = child_query(Some(&child.join("&"))).filter(|query| !query.is_empty());
-	Ok(Some((
-		(Bound::Included(start), end.map_or(Bound::Unbounded, Bound::Excluded)),
-		child,
-	)))
+	Ok(Some(Recorded {
+		range: (Bound::Included(start), end.map_or(Bound::Unbounded, Bound::Excluded)),
+		align: time("align")?,
+		child: child_query(query).and_then(|query| without(&query, &["start", "end", "align"])),
+	}))
 }
 
-type Recorded = (Bound<Duration>, Bound<Duration>);
+/// What a playlist request asks for of a recording.
+struct Recorded {
+	range: (Bound<Duration>, Bound<Duration>),
+	/// Where the variants of the master that listed it start together.
+	align: Option<Duration>,
+	/// The query the URLs of its segments and inits carry.
+	child: Option<String>,
+}
+
+/// `query` without the fields `names`.
+fn without(query: &str, names: &[&str]) -> Option<String> {
+	let kept: Vec<_> = (query.split('&'))
+		.filter(|field| !names.contains(&field.split_once('=').map_or(*field, |(name, _)| name)))
+		.collect();
+	(!kept.is_empty()).then(|| kept.join("&"))
+}
 
 /// Parse decimal seconds such as `12.5`, to the nanosecond.
 fn seconds(value: &str) -> Option<Duration> {
@@ -102,6 +105,12 @@ fn seconds(value: &str) -> Option<Duration> {
 		whole.parse().ok()?,
 		format!("{fraction:0<9}").parse().ok()?,
 	))
+}
+
+/// `time` as [`seconds`] parses it.
+fn decimal(time: Duration) -> String {
+	let text = format!("{}.{:09}", time.as_secs(), time.subsec_nanos());
+	text.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 /// A blocking reload holds a rendition from the first lookup through the response.
@@ -195,8 +204,10 @@ impl Server {
 	///
 	/// A media playlist asked for with `start` or `end`, media times in decimal seconds, lists that
 	/// range of the recording (see [`Rendition::vod`]) rather than the live window: `start=0` for
-	/// all of it. A master carries both to its media playlists. A malformed or empty range, or
-	/// one no playlist can serve, answers 400, and one holding no complete segment 404.
+	/// all of it. A master carries both to its media playlists, along with the `align` they start
+	/// together at (see [`Playlist::with_align`](crate::export::vod::Playlist::with_align)) once the
+	/// recording holds all of the range. A malformed or empty range, or one no playlist can serve,
+	/// answers 400, and one holding no complete segment 404.
 	///
 	/// A segment still open streams its parts as they are cut, and a [`Range`](super::Range) of
 	/// it waits for the parts holding those bytes (see [`Rendition::parts`]). A segment cut short
@@ -236,19 +247,26 @@ async fn master(server: &Server, broadcast: &str, query: Option<&str>, live: boo
 
 async fn master_of(broadcaster: &Broadcaster, query: Option<&str>) -> Response {
 	let recorded = match recorded(query) {
-		Ok(range) => range.is_some(),
+		Ok(recorded) => recorded,
 		Err(response) => return response,
 	};
-	if recorded {
+	let mut child = child_query(query);
+	if let Some(recorded) = &recorded {
 		let _ = kio::clock::timeout(READY_TIMEOUT, broadcaster.recorded()).await;
+		// Players line variants up by where their playlists start, so each has to know where the
+		// others do. Those of a recording that still grows are reloaded, so their numbers do.
+		let start = kio::clock::timeout(READY_TIMEOUT, broadcaster.vod_start(recorded.range)).await;
+		child = child.and_then(|query| without(&query, &["align"]));
+		if let (Ok(Some(start)), Some(query)) = (start, &mut child) {
+			query.push_str(&format!("&align={}", decimal(start)));
+		}
 	} else {
 		broadcaster.start_watching();
 		// A master listing no variant is unplayable: wait for one that can start, else answer
 		// unavailable.
 		let _ = kio::clock::timeout(READY_TIMEOUT, broadcaster.advertised()).await;
 	}
-	let child = child_query(query);
-	let (video, audio, sources) = broadcaster.variants(child.as_deref(), recorded);
+	let (video, audio, sources) = broadcaster.variants(child.as_deref(), recorded.is_some());
 	if video.is_empty() && audio.is_empty() {
 		return refused(StatusCode::NOT_FOUND, NO_RENDITIONS);
 	}
@@ -284,15 +302,19 @@ async fn manifest_of(broadcaster: &Broadcaster, query: Option<&str>) -> Response
 	}
 }
 
-/// A playlist over what a rendition recorded in `range`.
-async fn vod(server: &Server, at: At<'_>, range: Recorded, query: Option<&str>) -> Response {
+/// A playlist over what a rendition recorded.
+async fn vod(server: &Server, at: At<'_>, recorded: Recorded) -> Response {
 	// The visit holds the path followed until the response is ready.
 	let (visit, rendition) = match rendition_found(server, at, Found::Rendition).await {
 		Ok(found) => found,
 		Err(refusal) => return refusal.response(),
 	};
 	let demand = rendition.demand();
-	let response = match rendition.vod(range).render_with_sources(query).await {
+	let mut playlist = rendition.vod(recorded.range);
+	if let Some(align) = recorded.align {
+		playlist = playlist.with_align(align);
+	}
+	let response = match playlist.render_with_sources(recorded.child.as_deref()).await {
 		Ok(Some(playlist)) => m3u8(playlist),
 		Ok(None) if rendition.is_minted() => refuse(Unserved::Minted),
 		Ok(None) => refused(StatusCode::NOT_FOUND, NOT_RECORDED),
@@ -308,7 +330,7 @@ async fn vod(server: &Server, at: At<'_>, range: Recorded, query: Option<&str>) 
 async fn media(server: &Server, at: At<'_>, query: Option<&str>) -> Response {
 	match recorded(query) {
 		Ok(None) => {}
-		Ok(Some((range, child))) => return vod(server, at, range, child.as_deref()).await,
+		Ok(Some(recorded)) => return vod(server, at, recorded).await,
 		Err(response) => return response,
 	}
 	// The visit holds the path followed until the response is ready.

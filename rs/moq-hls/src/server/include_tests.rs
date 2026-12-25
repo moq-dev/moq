@@ -1461,3 +1461,40 @@ async fn an_idle_include_releases_a_replaced_replacement() {
 	kio::clock::sleep(Duration::from_secs(30)).await;
 	while demand.wanted_changed().await.unwrap() {}
 }
+
+/// An included broadcast that starts later than the root starts its recorded playlists where the
+/// root does, with gaps up to its first media.
+#[tokio::test(start_paused = true)]
+async fn a_late_include_starts_with_the_root() {
+	let origin = moq_tokio::origin::spawn();
+	let parent = publish(&origin, "room/live", &Identity::random(), &parent_catalog());
+	let child = publish(&origin, "room/ladder", &Identity::random(), &catalog());
+	for (published, first, count) in [(&parent, 0, 15), (&child, 10, 5)] {
+		for track in [&published.video, &published.audio] {
+			for sequence in (first..first + count).step_by(3) {
+				frames(track, sequence);
+			}
+			drop(track.clone().finish().unwrap());
+		}
+	}
+	let server = Server::new(origin.consume(), Default::default());
+	let (status, master) = request(&server, "/room/live/master.m3u8?start=0").await;
+	assert_eq!(status, StatusCode::OK);
+	let mut included = 0;
+	for uri in master.split(['\n', '"']).filter(|uri| uri.contains("/media.m3u8?")) {
+		assert!(uri.ends_with("?start=0&align=0"), "{master}");
+		let (status, body) = request(&server, &format!("/room/live/{uri}")).await;
+		assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+		assert!(body.ends_with("#EXT-X-ENDLIST\n"), "{body}");
+		let gaps = body.matches("#EXT-X-GAP\n#EXTINF:2.00000,\n").count();
+		let expected = if uri.contains("/include/") { 10 } else { 0 };
+		included += u64::from(expected > 0);
+		assert_eq!(gaps, expected, "{uri}: {body}");
+		assert_eq!(body.matches("#EXT-X-GAP").count(), expected, "{uri}: {body}");
+		assert!(body.contains("#EXT-X-MEDIA-SEQUENCE:0\n"), "{body}");
+		let map = body.find("#EXT-X-MAP").unwrap();
+		assert!(body.rfind("#EXT-X-GAP").is_none_or(|gap| gap < map), "{body}");
+		assert!(!body.contains("#EXT-X-DISCONTINUITY"), "{body}");
+	}
+	assert!(included > 0, "{master}");
+}

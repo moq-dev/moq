@@ -658,6 +658,32 @@ impl Broadcaster {
 		Ok(())
 	}
 
+	/// Where the media playlists of `range` of the recording start together, for
+	/// [`vod::Playlist::with_align`]: where the earliest segment of it any rendition recorded starts,
+	/// included ones too. `None` when none of them holds any of it, or one may still record more, so
+	/// players reload its playlist.
+	///
+	/// It reads the frame headers of each rendition around the first segment and the last, and no
+	/// media unless the rendition recorded a single group that declares no end. Bounding the wait is
+	/// the caller's policy.
+	pub async fn vod_start(&self, range: impl std::ops::RangeBounds<Duration>) -> Option<Duration> {
+		let mut listed: Vec<_> = self.listed(true).collect();
+		if let Some(include) = &self.include {
+			let included = include.playlists(&self.token, None, true).into_iter();
+			listed.extend(included.map(|(rendition, ..)| rendition));
+		}
+		let mut start = vod::Start::new(&listed, range);
+		kio::wait(|waiter| start.poll(waiter)).await
+	}
+
+	/// The own renditions the master lists, or those a range of the recording may hold.
+	fn listed(&self, recorded: bool) -> impl Iterator<Item = Arc<Rendition>> {
+		self.renditions.snapshot().into_iter().filter(move |rendition| {
+			// One disabled by now may have been enabled when it was recorded.
+			(rendition.is_enabled() || recorded) && (rendition.is_advertised() || recorded && rendition.is_recorded())
+		})
+	}
+
 	/// Render the multivariant (master) playlist from the current renditions.
 	///
 	/// `query` is an optional query string (without the leading `?`, e.g. `jwt=<token>`)
@@ -694,12 +720,7 @@ impl Broadcaster {
 		let mut sources = Sources([Source::new(self.broadcast.info())].into());
 		let mut video = Vec::new();
 		let mut audio = Vec::new();
-		for rendition in self.renditions.snapshot() {
-			let listed = rendition.is_advertised() || recorded && rendition.is_recorded();
-			// One disabled by now may have been enabled when it was recorded.
-			if !(rendition.is_enabled() || recorded) || !listed {
-				continue;
-			}
+		for rendition in self.listed(recorded) {
 			rendition.add_sources(&mut sources);
 			match rendition.kind {
 				Kind::Video => video.push(master::VideoVariant {

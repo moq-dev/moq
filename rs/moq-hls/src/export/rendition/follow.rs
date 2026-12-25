@@ -640,6 +640,32 @@ pub(super) fn row(
 	row
 }
 
+/// Where the `EXTINF` of a slot spanning `start` to `end` runs once the media before it is credited
+/// through `covered`, and its own `content` past its end, up to `target` seconds in all.
+///
+/// A GOP can cross a line before we know whether the next group will leave that slot empty. Credit
+/// the media now, then count only uncovered time in later slots. Otherwise hls.js extends `EXTINF`
+/// to the decoded end and counts the gap again.
+pub(super) fn credit(
+	segment: Duration,
+	target: u64,
+	(start, end): (moq_net::Timestamp, moq_net::Timestamp),
+	content: Option<grid::ContentEnd>,
+	covered: &mut Option<moq_net::Timestamp>,
+) -> (moq_net::Timestamp, moq_net::Timestamp) {
+	let start = covered.take().filter(|at| *at > start).unwrap_or(start);
+	let mut end = if end < start { start } else { end };
+	if let Some(grid::ContentEnd::Declared(at)) = content
+		&& at > end
+		&& super::super::span(at) - super::super::span(end) > segment / grid::SLACK
+		&& super::super::span(at) - super::super::span(start) <= Duration::from_secs(target)
+	{
+		end = at;
+	}
+	*covered = Some(end);
+	(start, end)
+}
+
 /// The row listing `slot`, extended over the slots its media covers up to `target` seconds. It
 /// continues the row before it.
 pub(super) fn timed_row(
@@ -679,20 +705,8 @@ pub(super) fn timed_row(
 		grid::Slot::Gap { segment, pts, end } => (segment, Default::default(), pts, pts, end, None),
 		grid::Slot::Reset => unreachable!("a reset lists no row"),
 	};
-	// A GOP can cross a line before we know whether the next group will leave that
-	// slot empty. Credit the media now, then count only uncovered time in later slots.
-	// Otherwise hls.js extends EXTINF to the decoded end and counts the gap again.
-	let pts = covered.take().filter(|at| *at > pts).unwrap_or(pts);
+	let (pts, end) = credit(rendition.segment, target, (pts, end), content, covered);
 	let start = super::super::span(pts);
-	let mut end = if end < pts { pts } else { end };
-	if let Some(grid::ContentEnd::Declared(at)) = content
-		&& at > end
-		&& super::super::span(at) - super::super::span(end) > rendition.segment / grid::SLACK
-		&& super::super::span(at) - start <= Duration::from_secs(target)
-	{
-		end = at;
-	}
-	*covered = Some(end);
 	let end = super::super::span(end);
 	let duration = end - start;
 	// A replacement track can repeat an entire slot already played on its predecessor.

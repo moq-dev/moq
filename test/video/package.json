@@ -5,7 +5,9 @@
 	"scripts": {
 		"check": "bun check --no-script",
 		"hls": "bun ./hls.browser.ts",
+		"ladders": "bun ./ladders.browser.ts",
 		"ll-hls": "bun ./ll-hls.browser.ts",
+		"long-gops": "bun ./long-gops.browser.ts",
 		"vod": "bun ./vod.browser.ts"
 	},
 	"dependencies": {

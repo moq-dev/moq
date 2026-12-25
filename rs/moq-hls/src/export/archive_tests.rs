@@ -154,6 +154,11 @@ impl Recording {
 
 	/// Record as [`Self::with_catalog`] does, with objects cut as `config` says.
 	async fn with_config(source: hang::Catalog, config: moq_archive::producer::Config) -> Self {
+		Self::stamped(source, Timestamp::ZERO, config).await
+	}
+
+	/// Record as [`Self::with_config`] does, the catalog stamped `at`.
+	async fn stamped(source: hang::Catalog, at: Timestamp, config: moq_archive::producer::Config) -> Self {
 		let counting = Counting::default();
 		let store = Store::new(counting.clone(), "rec");
 		let broadcast = moq_net::broadcast::Info::new().produce();
@@ -163,7 +168,7 @@ impl Recording {
 		let mut json = moq_json::snapshot::Config::default();
 		json.deltas = false;
 		let mut catalog = moq_json::snapshot::Producer::new(track, json);
-		catalog.update(&source, Timestamp::ZERO).unwrap();
+		catalog.update(&source, at).unwrap();
 
 		let mut sources = HashMap::new();
 		for name in ["360p", "1080p", "audio"] {

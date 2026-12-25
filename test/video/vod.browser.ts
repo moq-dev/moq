@@ -39,9 +39,9 @@ try {
 				if (data.fatal) done.reject(new Error(data.details));
 			});
 			hls.on(Hls.Events.LEVEL_LOADED, (_, { details: { type, fragments } }) => {
-				// A slot the previous segment covers is a gap of no length.
-				const gaps = fragments.filter((frag) => frag.gap && frag.duration > 0);
-				details.push({ type, gaps: gaps.map((frag) => Number(frag.sn)) });
+				// By the segment number their URLs carry, which skips the ones a long GOP covers.
+				const gaps = fragments.filter((frag) => frag.gap);
+				details.push({ type, gaps: gaps.map((frag) => Number(frag.relurl?.match(/\.(\d+)\.m4s/)?.[1])) });
 			});
 			video.onerror = () => done.reject(new Error(video.error?.message ?? "media error"));
 			video.onended = () => done.resolve();

@@ -22,7 +22,7 @@ use moq_net::{Timescale, Timestamp, track};
 use super::super::playlist::{Segment, Snapshot};
 use super::super::{Sources, grid, segments};
 use super::config::{Config, target_duration};
-use super::follow::timed_row;
+use super::follow::{credit, timed_row};
 use super::init::{Init, InitRead};
 use super::read::{First, GroupTrack, Reach, first_frame};
 use super::watch::Probe;
@@ -57,6 +57,8 @@ const AHEAD: usize = 16;
 pub struct Playlist {
 	rendition: Arc<Rendition>,
 	span: Span,
+	/// Where the master's playlists start together, in nanoseconds.
+	align: Option<u128>,
 }
 
 /// A span of media time in nanoseconds.
@@ -81,6 +83,12 @@ impl Span {
 			},
 		}
 	}
+
+	/// Whether it overlaps a segment from `pts` to `end`, one of no length at its start included.
+	fn holds(&self, pts: Timestamp, end: Duration) -> bool {
+		let (start, stop) = (super::super::nanos(pts), end.as_nanos());
+		self.end.is_none_or(|end| start < end) && (stop > self.start || start >= self.start)
+	}
 }
 
 impl Rendition {
@@ -91,11 +99,28 @@ impl Rendition {
 		Playlist {
 			rendition: self.clone(),
 			span: Span::new(range),
+			align: None,
 		}
 	}
 }
 
 impl Playlist {
+	/// List it for a master whose variants start together at `start`, the
+	/// [`vod_start`](crate::export::Broadcaster::vod_start) of the range: counted from 0, each group
+	/// for as long as it lasts, with nothing for the segments it runs over, and gaps from `start` to
+	/// the first segment recorded if that is at least a segment later.
+	///
+	/// A player lines the variants of a VOD master up by where each playlist starts, so one that
+	/// starts late, as a rendition added mid-recording does, has to say so. One holding the start of
+	/// the range isn't late, though another's segment there starts earlier.
+	///
+	/// Only a complete playlist is listed so. Without this it keeps a number for every segment, as
+	/// a live one does, since a player that reloaded it until it completed must find the same ones.
+	pub fn with_align(mut self, start: Duration) -> Self {
+		self.align = Some(start.as_nanos());
+		self
+	}
+
 	/// Render the playlist, or `None` when the range holds no recorded segment.
 	///
 	/// It reads the range afresh and ends with what was published when it started. Once the track
@@ -104,9 +129,11 @@ impl Playlist {
 	/// segment's. Until then it lists the segments complete so far, like a live playlist, or none
 	/// once a track has published nothing for five seconds.
 	///
-	/// Media a finished recording can't read is listed as gaps, as is media between two served
-	/// configs that was recorded under one HLS can't serve. A segment still open, or whose
-	/// first groups can't be proven known, is left out. Each config the catalog declared over the
+	/// A segment number a long group runs over is listed as a gap, of no length if the group fits what
+	/// a live segment may last, unless the playlist is [aligned](Self::with_align). Media a finished
+	/// recording can't read is listed as gaps, as is media between two served configs that was
+	/// recorded under one HLS can't serve. A segment still open, or whose first groups can't be proven
+	/// known, is left out. Each config the catalog declared over the
 	/// range, and each picture size its keyframes did, maps its own init behind a discontinuity.
 	///
 	/// Fails with [`RangeTooLong`](Error::RangeTooLong) when the range holds more than one playlist
@@ -122,7 +149,78 @@ impl Playlist {
 			return Ok(None);
 		}
 		let mut render = Render::Scanning(Box::new(Scan::new(&self.rendition, Want::Span(self.span))));
-		kio::wait(|waiter| render.poll(&self.rendition, waiter, query)).await
+		kio::wait(|waiter| render.poll(self, waiter, query)).await
+	}
+}
+
+/// Finds where the playlists of a range start together; see [`Broadcaster::vod_start`].
+///
+/// [`Broadcaster::vod_start`]: crate::export::Broadcaster::vod_start
+pub(crate) struct Start {
+	span: Span,
+	scans: Vec<Scan>,
+	/// The earliest start found so far, in nanoseconds.
+	first: Option<u128>,
+	/// Some rendition may still record more of the range.
+	growing: bool,
+}
+
+impl Start {
+	pub(crate) fn new(renditions: &[Arc<Rendition>], range: impl RangeBounds<Duration>) -> Self {
+		let span = Span::new(range);
+		let empty = span.end.is_some_and(|end| end <= span.start);
+		let served = renditions.iter().filter(|rendition| !empty && !rendition.is_minted());
+		Self {
+			span,
+			scans: served
+				.map(|rendition| Scan::new(rendition, Want::First(span)))
+				.collect(),
+			first: None,
+			growing: false,
+		}
+	}
+
+	/// The start, once every rendition said where its playlist starts, or `None` when none has any
+	/// or one may still grow.
+	pub(crate) fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Option<Duration>> {
+		let Self {
+			span,
+			scans,
+			first,
+			growing,
+		} = self;
+		scans.retain_mut(|scan| {
+			loop {
+				let listing = match scan.poll(waiter) {
+					Poll::Pending => return true,
+					Poll::Ready(Ok(listing)) => listing,
+					// Its own playlist says so.
+					Poll::Ready(Err(err)) => {
+						tracing::debug!(rendition = scan.root.name, %err, "aligning a master without a rendition");
+						return false;
+					}
+				};
+				let found = listing.entries.iter().find(|entry| !entry.is_covered());
+				if let (Want::First(_), Some(entry)) = (scan.want, found) {
+					let start = super::super::nanos(entry.row.pts);
+					*first = Some(first.map_or(start, |first| first.min(start)));
+					// Whether more may come is judged at the other end.
+					let last = scan.edge.unwrap_or(start);
+					let start = span.end.map_or(last, |end| end.min(last)).max(span.start);
+					*scan = Scan::new(&scan.root, Want::Last(Span { start, end: span.end }));
+					continue;
+				}
+				*growing |= !listing.complete;
+				return false;
+			}
+		});
+		if *growing {
+			return Poll::Ready(None);
+		}
+		match scans.is_empty() {
+			true => Poll::Ready(first.map(|first| super::super::span(super::super::timestamp(first)))),
+			false => Poll::Pending,
+		}
 	}
 }
 
@@ -144,7 +242,7 @@ enum Render {
 impl Render {
 	fn poll(
 		&mut self,
-		rendition: &Rendition,
+		playlist: &Playlist,
 		waiter: &kio::Waiter,
 		query: Option<&str>,
 	) -> Poll<Result<Option<(String, Sources)>>> {
@@ -152,13 +250,9 @@ impl Render {
 			match self {
 				Self::Scanning(scan) => {
 					let mut listing = ready!(scan.poll(waiter))?;
-					// hls.js loads the last entry even when it has no duration.
-					while listing
-						.entries
-						.last()
-						.is_some_and(|entry| entry.row.stop && entry.row.duration.is_zero())
-					{
-						listing.entries.pop();
+					match playlist.align {
+						Some(align) if listing.complete => listing.align(playlist, align)?,
+						_ => listing.reload(playlist.span),
 					}
 					if listing.entries.is_empty() {
 						*self = Self::Done;
@@ -190,7 +284,7 @@ impl Render {
 								loading.insert((at, LoadInit::new(&listing.configs[entry.config], entry)?))
 							}
 							None => {
-								let rendered = listing.render(rendition, maps, query);
+								let rendered = listing.render(&playlist.rendition, maps, query);
 								*self = Self::Done;
 								return Poll::Ready(Ok(Some(rendered)));
 							}
@@ -352,18 +446,23 @@ impl Rendition {
 enum Want {
 	/// Every segment overlapping a span, by its first group alone.
 	Span(Span),
+	/// The segments of a span through the first one listed in a complete playlist, placed without
+	/// reading their media.
+	First(Span),
+	/// The segments of a span placed as for [`First`](Self::First), for whether more may come.
+	Last(Span),
 	/// The segments numbered from the first through the second, with every group.
 	Slots(u64, u64),
 }
 
 impl Want {
-	fn holds(&self, row: &segments::Row) -> bool {
+	/// Whether it lists `row`, or would with its `live` timing.
+	fn holds(&self, row: &segments::Row, live: (Timestamp, Timestamp)) -> bool {
 		match self {
 			Self::Slots(first, last) => (first..=last).contains(&&row.segment),
-			Self::Span(span) => {
-				let (start, stop) = (super::super::nanos(row.pts), row.end.as_nanos());
-				span.end.is_none_or(|end| start < end) && (stop > span.start || start >= span.start)
-			}
+			// How the playlist lists them decides.
+			Self::Span(span) => span.holds(row.pts, row.end) || span.holds(live.0, super::super::span(live.1)),
+			Self::First(span) | Self::Last(span) => span.holds(row.pts, row.end),
 		}
 	}
 }
@@ -375,6 +474,16 @@ struct Entry {
 	config: usize,
 	/// Where its first group starts, in nanoseconds.
 	first: u128,
+	/// Where its `EXTINF` runs while more may be recorded; see [`Listing::reload`].
+	live: (Timestamp, Timestamp),
+}
+
+impl Entry {
+	/// Whether media listed before it plays through its whole slot. A slot missing its media lasts
+	/// at least from where that media ends to the next segment.
+	fn is_covered(&self) -> bool {
+		self.row.stop && self.row.duration.is_zero()
+	}
 }
 
 /// What a [`Scan`] found.
@@ -383,9 +492,77 @@ struct Listing {
 	configs: Vec<Arc<Rendition>>,
 	/// No later media can change it: the track ended, or the recording is past the range.
 	complete: bool,
+	/// See [`Playlist::with_align`].
+	aligned: bool,
 }
 
 impl Listing {
+	/// List it as [`Playlist::with_align`] says.
+	fn align(&mut self, playlist: &Playlist, align: u128) -> Result<()> {
+		self.aligned = true;
+		let span = playlist.span;
+		(self.entries).retain(|entry| !entry.is_covered() && span.holds(entry.row.pts, entry.row.end));
+		let Some(first) = self.entries.first() else {
+			return Ok(());
+		};
+		let rendition = &playlist.rendition;
+		let length = rendition.segment.as_nanos().max(1);
+		let until = super::super::nanos(first.row.pts);
+		// Players allow variants to start within a segment of each other.
+		if until < align.max(playlist.span.start).saturating_add(length) {
+			return Ok(());
+		}
+		let padding = usize::try_from((until - align) / length + 1).unwrap_or(usize::MAX);
+		if self.entries.len().saturating_add(padding) > MAX_SEGMENTS {
+			return Err(Error::RangeTooLong);
+		}
+		// Each gap ends at a segment's line, unless that leaves either side under half as long: hls.js
+		// hangs on a gap shorter than the tolerance it looks segments up with.
+		let lines = (align / length + 1..u128::from(first.row.segment)).map(|segment| segment * length);
+		let lines = lines.filter(|line| line - align >= length / 2 && until.saturating_sub(*line) >= length / 2);
+		let starts: Vec<_> = std::iter::once(align).chain(lines).collect();
+		let config = first.config;
+		let mut gaps = Vec::with_capacity(starts.len() + self.entries.len());
+		for (at, start) in starts.iter().enumerate() {
+			let end = starts.get(at + 1).copied().unwrap_or(until);
+			let [pts, end] = [*start, end].map(super::super::timestamp);
+			let segment = u64::try_from(start / length).unwrap_or(u64::MAX);
+			let slot = grid::Slot::Gap { segment, pts, end };
+			gaps.push(Entry {
+				row: timed_row(rendition, u64::MAX, &rendition.tag, slot, &mut None),
+				config,
+				first: *start,
+				live: (pts, end),
+			});
+		}
+		gaps.append(&mut self.entries);
+		self.entries = gaps;
+		Ok(())
+	}
+
+	/// List it as a playlist players may have reloaded, or will. Its target duration may not change,
+	/// so no group runs past it, and every slot stays listed: neither the store pruning the oldest nor
+	/// the range completing may renumber the rest.
+	fn reload(&mut self, span: Span) {
+		for Entry { row, live, .. } in &mut self.entries {
+			let (pts, end) = (live.0, super::super::span(live.1));
+			row.media = if row.stop { pts } else { row.media };
+			row.pts = pts;
+			row.end = end;
+			row.duration = end.saturating_sub(super::super::span(pts));
+			// The media before it already covers it.
+			row.stop |= row.duration.is_zero();
+		}
+		(self.entries).retain(|entry| span.holds(entry.row.pts, entry.row.end));
+		// hls.js loads the last entry even when it has no duration, and media before the range covers
+		// the first ones that have none.
+		while self.entries.last().is_some_and(Entry::is_covered) {
+			self.entries.pop();
+		}
+		let covered = self.entries.iter().take_while(|entry| entry.is_covered()).count();
+		self.entries.drain(..covered);
+	}
+
 	/// Render the playlist mapping the init files `maps` names from each entry on.
 	fn render(&self, rendition: &Rendition, maps: &[(usize, String)], query: Option<&str>) -> (String, Sources) {
 		let mut sources = Sources::default();
@@ -424,7 +601,10 @@ impl Listing {
 				// A later segment may still be as long as a live one.
 				false => longest.max(target_duration(rendition.segment)),
 			},
-			media_sequence: self.entries.first().map_or(0, |entry| entry.row.segment),
+			media_sequence: match self.aligned {
+				true => 0,
+				false => self.entries.first().map_or(0, |entry| entry.row.segment),
+			},
 			discontinuity_sequence: 0,
 			segments,
 			finished: self.complete,
@@ -508,6 +688,8 @@ impl Sizes {
 /// A segment waiting for its keyframes' picture sizes.
 struct Queued {
 	row: segments::Row,
+	/// See [`Entry::live`].
+	live: (Timestamp, Timestamp),
 	config: usize,
 	held: Vec<Placed>,
 	unread: usize,
@@ -538,12 +720,15 @@ struct Scan {
 	/// A whole segment was seen, or groups before the first one read are known to exist. Until
 	/// then nothing lists, as another server may know of earlier groups in the slot.
 	started: bool,
-	/// How far the last row's media runs.
+	/// How far the last row's media runs, listed complete and as live.
 	covered: Option<Timestamp>,
+	covered_live: Option<Timestamp>,
 	/// How far the groups of the runs before this one reach, in nanoseconds.
 	reached: u128,
 	/// The last segment wanted is closed.
 	satisfied: bool,
+	/// Where the newest group the track published starts, in nanoseconds.
+	edge: Option<u128>,
 
 	/// Segments waiting for picture sizes, the first being the `listed`th.
 	queued: VecDeque<Queued>,
@@ -656,8 +841,10 @@ impl Scan {
 			missed: false,
 			started: false,
 			covered: None,
+			covered_live: None,
 			reached: 0,
 			satisfied: false,
+			edge: None,
 			queued: VecDeque::new(),
 			listed: 0,
 			unread: VecDeque::new(),
@@ -671,17 +858,18 @@ impl Scan {
 	/// The segment to read from, or `None` to read from the oldest group.
 	fn anchor(&self) -> Option<u128> {
 		let first = match self.want {
-			Want::Span(span) => span.start / self.length,
-			Want::Slots(first, _) => u128::from(first),
+			Want::Span(span) | Want::First(span) => (span.start / self.length).saturating_sub(u128::from(LEAD)),
+			// Its first segments may be listed wrong, which says nothing of whether more follow.
+			Want::Last(span) => span.start / self.length,
+			Want::Slots(first, _) => u128::from(first.saturating_sub(LEAD)),
 		};
-		let first = first.saturating_sub(u128::from(LEAD));
 		(first > 0).then(|| first.saturating_mul(self.length))
 	}
 
 	/// Where the groups closing the last segment wanted should be found, or `None` to read all.
 	fn target(&self) -> Option<u128> {
 		let after = match self.want {
-			Want::Span(span) => span.end?.div_ceil(self.length),
+			Want::Span(span) | Want::First(span) | Want::Last(span) => span.end?.div_ceil(self.length),
 			Want::Slots(_, last) => u128::from(last) + 1,
 		};
 		Some((after + 2).saturating_mul(self.length))
@@ -692,6 +880,9 @@ impl Scan {
 		loop {
 			ready!(self.budget.poll_yield(waiter));
 			let ready = self.poll_sizes(waiter)?;
+			if matches!(self.want, Want::First(_)) && self.entries.iter().any(|entry| !entry.is_covered()) {
+				self.ended = Some(false);
+			}
 			if let Some(complete) = self.ended {
 				if !self.queued.is_empty() {
 					return Poll::Pending;
@@ -700,6 +891,7 @@ impl Scan {
 					entries: std::mem::take(&mut self.entries),
 					configs: std::mem::take(&mut self.configs),
 					complete,
+					aligned: false,
 				}));
 			}
 			ready!(ready);
@@ -923,6 +1115,16 @@ impl Scan {
 		self.close(slots)
 	}
 
+	/// Where the last of `groups` ends when only the next group placed says, if none may be missing
+	/// between them.
+	fn successor(&self, groups: &grid::Groups) -> Option<Timestamp> {
+		let last = groups.last()?;
+		let at = self.placed.binary_search_by_key(&last, |placed| placed.ordinal).ok()?;
+		let (last, next) = (&self.placed[at], self.placed.get(at + 1)?);
+		// Two tracks' keys can't say whether anything is missing between them.
+		(!last.after && Arc::ptr_eq(&last.source, &next.source)).then_some(next.media)
+	}
+
 	/// Take the slots the grid completed.
 	fn close(&mut self, mut slots: Vec<grid::Slot>) -> Result<()> {
 		for at in 1..slots.len() {
@@ -951,7 +1153,7 @@ impl Scan {
 		Ok(())
 	}
 
-	fn close_slot(&mut self, slot: grid::Slot) -> Result<()> {
+	fn close_slot(&mut self, mut slot: grid::Slot) -> Result<()> {
 		let (segment, pts, end) = match &slot {
 			grid::Slot::Media {
 				segment, start, end, ..
@@ -959,18 +1161,27 @@ impl Scan {
 			grid::Slot::Gap { segment, pts, end } => (*segment, *pts, *end),
 			// A key never falls below the one before it, nor a run before the last.
 			grid::Slot::Reset => {
-				self.covered = None;
+				(self.covered, self.covered_live) = (None, None);
 				return Ok(());
 			}
 		};
 		self.satisfied |= match self.want {
-			Want::Span(span) => span.end.is_some_and(|wanted| super::super::nanos(end) >= wanted),
+			Want::Span(span) | Want::First(span) | Want::Last(span) => {
+				span.end.is_some_and(|wanted| super::super::nanos(end) >= wanted)
+			}
 			Want::Slots(_, last) => segment >= last,
 		};
-		let mut held = match &slot {
-			grid::Slot::Media { groups, .. } => self.take(groups),
-			_ => Vec::new(),
-		};
+		let mut held = Vec::new();
+		let mut declared = None;
+		if let grid::Slot::Media { groups, content, .. } = &mut slot {
+			declared = Some(*content);
+			if let grid::ContentEnd::Inferred(_) = content
+				&& let Some(at) = self.successor(groups)
+			{
+				*content = grid::ContentEnd::Declared(at);
+			}
+			held = self.take(groups);
+		}
 		// As live: a segment whose first groups may be missing never lists as media, and nothing
 		// lists before the first whole one.
 		let slot = match slot {
@@ -990,12 +1201,15 @@ impl Scan {
 			None => self.config_at(super::super::nanos(pts)),
 		};
 		let rendition = &self.configs[config];
-		let target = target_duration(rendition.segment);
-		let row = timed_row(rendition, target, &rendition.tag, slot, &mut self.covered);
+		let (length, target) = (rendition.segment, target_duration(rendition.segment));
+		// A recorded group plays for as long as it lasts, which a live playlist can't promise.
+		let row = timed_row(rendition, u64::MAX, &rendition.tag, slot, &mut self.covered);
+		let declared = declared.filter(|_| !row.stop);
+		let live = credit(length, target, (pts, end), declared, &mut self.covered_live);
 		if row.stop {
 			held.clear();
 		}
-		if !self.want.holds(&row) {
+		if !self.want.holds(&row, live) {
 			return Ok(());
 		}
 		if self.entries.len() + self.queued.len() >= MAX_SEGMENTS {
@@ -1019,6 +1233,7 @@ impl Scan {
 		}
 		self.queued.push_back(Queued {
 			row,
+			live,
 			config,
 			held,
 			unread,
@@ -1111,7 +1326,11 @@ impl Scan {
 	/// List a segment, split where its groups change config.
 	fn list(&mut self, queued: Queued) -> Result<()> {
 		let Queued {
-			mut row, config, held, ..
+			mut row,
+			live,
+			config,
+			held,
+			..
 		} = queued;
 		if held.is_empty() || held.iter().any(|placed| matches!(placed.size, Size::Lost)) {
 			let first = super::super::nanos(row.pts);
@@ -1119,7 +1338,12 @@ impl Scan {
 			row.complete = false;
 			row.content = None;
 			row.groups = Default::default();
-			self.entries.push(Entry { row, config, first });
+			self.entries.push(Entry {
+				row,
+				config,
+				first,
+				live,
+			});
 			return Ok(());
 		}
 		let mut configs = Vec::with_capacity(held.len());
@@ -1165,10 +1389,15 @@ impl Scan {
 				part_row.tag = segments::cut(&part_row.tag, last, part_row.end).into();
 			}
 			part_row.groups = match self.want {
-				Want::Span(_) => grid::Groups::one(first.key),
+				Want::Span(_) | Want::First(_) | Want::Last(_) => grid::Groups::one(first.key),
 				Want::Slots(..) => grid::Groups::list(groups.iter().map(|placed| placed.key)),
 			};
-			if split && !self.want.holds(&part_row) {
+			let live = {
+				let start = if part[0] == 0 { live.0 } else { part_row.pts };
+				let end = next.map_or(live.1, |next| if next.place > start { next.place } else { start });
+				(start, end)
+			};
+			if split && !self.want.holds(&part_row, live) {
 				continue;
 			}
 			// The media before it already covers a part of no duration.
@@ -1180,6 +1409,7 @@ impl Scan {
 				row: part_row,
 				config,
 				first: super::super::nanos(first.place),
+				live,
 			});
 		}
 		Ok(())
@@ -1226,10 +1456,14 @@ impl Run {
 	fn new(scan: &Scan, era: usize, config: usize) -> Result<Self> {
 		let lead = scan.configs[config].clone();
 		let binding = lead.authorize()?;
-		let headers = index::Headers::for_container(match &lead.config {
-			Config::Video(config) => &config.container,
-			Config::Audio(config) => &config.container,
-		});
+		let headers = match scan.want {
+			// A key and its first header place a group to its segment whatever contains its media.
+			Want::First(_) | Want::Last(_) => Some(index::Headers::Raw),
+			_ => index::Headers::for_container(match &lead.config {
+				Config::Video(config) => &config.container,
+				Config::Audio(config) => &config.container,
+			}),
+		};
 		Ok(Self {
 			era,
 			lead,
@@ -1310,6 +1544,7 @@ impl Run {
 			Step::Largest => {
 				let live = self.live.as_mut().expect("subscribed above");
 				self.edge = ready!(live.poll_largest(waiter)).map(|largest| largest.group);
+				scan.edge = self.edge.map(|edge| time(edge, self.scale));
 				// A start past everything published would wait for the publisher.
 				if let (Some(edge), Some(at)) = (self.edge, &mut self.at) {
 					*at = time(edge, self.scale).min(*at);
@@ -1582,7 +1817,9 @@ impl Run {
 				}
 				let resizes = scan.configs[scan.config_in(self, super::super::nanos(place))].resizes();
 				let size = match &group {
-					index::Group::Headers(..) if resizes => Size::Unread,
+					index::Group::Headers(..) if resizes && !matches!(scan.want, Want::First(_) | Want::Last(_)) => {
+						Size::Unread
+					}
 					index::Group::Payload(..) if resizes => {
 						scan.count_probes(1)?;
 						Size::Known(size)
@@ -1661,6 +1898,10 @@ impl Run {
 			Ended::Lost(None) => {}
 		}
 		if scan.next_run(self).is_some() {
+			return Poll::Ready(Ok(Ran::Over));
+		}
+		// That it ended is all there is to know.
+		if matches!(scan.want, Want::Last(_)) {
 			return Poll::Ready(Ok(Ran::Over));
 		}
 		// As live, a declared end times the last sample, else its payload does.

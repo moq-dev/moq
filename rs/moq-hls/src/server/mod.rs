@@ -29,7 +29,7 @@
 //! catalog is forgotten with its last request.
 //! `?start=` and `?end=` on `media.m3u8`, media times in decimal seconds, ask for that range of the
 //! recording as a VOD playlist, `start=0` for all of it. A master playlist carries both to its
-//! media playlists.
+//! media playlists, and `align`, where they start together, once the recording holds the range.
 //!
 //! A refused request answers a short plain-text reason, such as `publisher identity not live`
 //! for a URL whose identity no longer serves, on which a player reloads the master.

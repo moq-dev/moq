@@ -15,7 +15,7 @@ pub(super) struct Listed {
 	pub(super) discontinuity: bool,
 }
 
-/// The segments `body` lists, each numbered by its URI.
+/// The segments `body` lists, each numbered by its URI. Those of an aligned playlist count from 0.
 pub(super) fn listed(body: &str) -> Vec<Listed> {
 	let mut listed = Vec::new();
 	let (mut map, mut duration, mut gap, mut discontinuity) = (None, 0.0, false, false);
@@ -46,7 +46,8 @@ pub(super) fn listed(body: &str) -> Vec<Listed> {
 		}
 	}
 	let first: Option<u64> = tag(body, "MEDIA-SEQUENCE").and_then(|first| first.parse().ok());
-	assert_eq!(first, listed.first().map(|segment: &Listed| segment.number), "{body}");
+	let number = listed.first().map(|segment: &Listed| segment.number);
+	assert!(first == number || first == Some(0) && complete(body), "{body}");
 	listed
 }
 
@@ -256,8 +257,27 @@ async fn a_range_downloads_its_own_tables() {
 
 /// Every range of `name` lists the segments of the whole recording it overlaps, each the same.
 async fn ranges_agree(replay: &Replay, name: &str) {
-	let whole = listed(&replay.vod(name, ..).await.unwrap());
-	let mut at = 2_000 * whole[0].number;
+	for aligned in [false, true] {
+		ranges_agree_when(replay, name, aligned).await;
+	}
+}
+
+async fn ranges_agree_when(replay: &Replay, name: &str, aligned: bool) {
+	let kind = if name == "audio" { Kind::Audio } else { Kind::Video };
+	let rendition = replay.rendition(kind, name);
+	let first = listed(&replay.vod(name, ..).await.unwrap())[0].number;
+	let mut at = 2_000 * first;
+	let earliest = Duration::from_millis(at);
+	let render = async |start: Duration, vod: crate::export::vod::Playlist| {
+		// Later than that it pads nothing.
+		let vod = if aligned {
+			vod.with_align(start.max(earliest))
+		} else {
+			vod
+		};
+		vod.render(None).await.unwrap()
+	};
+	let whole = listed(&render(earliest, rendition.vod(..)).await.unwrap());
 	let spans: Vec<_> = (whole.iter())
 		.map(|segment| {
 			let start = at;
@@ -272,9 +292,8 @@ async fn ranges_agree(replay: &Replay, name: &str) {
 				.filter(|(_, (from, to))| *from < end && *to > start)
 				.map(|(segment, _)| segment.clone())
 				.collect();
-			let body = replay
-				.vod(name, Duration::from_millis(start)..Duration::from_millis(end))
-				.await;
+			let [start, end] = [start, end].map(Duration::from_millis);
+			let body = render(start, rendition.vod(start..end)).await;
 			let mut ranged = body.as_deref().map(listed).unwrap_or_default();
 			for (ranged, whole) in ranged.iter_mut().zip(&expected) {
 				// The init is named by the first group a playlist reads under it, and its first
@@ -284,7 +303,7 @@ async fn ranges_agree(replay: &Replay, name: &str) {
 			if let (Some(ranged), Some(whole)) = (ranged.first_mut(), expected.first()) {
 				ranged.discontinuity = whole.discontinuity;
 			}
-			assert_eq!(ranged, expected, "{name} {start}..{end}");
+			assert_eq!(ranged, expected, "{name} {start:?}..{end:?}");
 			if let Some(body) = body {
 				assert!(complete(&body), "{body}");
 			}
@@ -833,7 +852,7 @@ async fn a_server_answers_ranges() {
 	let media = (master.lines())
 		.find(|line| line.contains("video/360p/media.m3u8"))
 		.unwrap();
-	assert!(media.ends_with("?jwt=x&start=4.5&end=9"), "{master}");
+	assert!(media.ends_with("?jwt=x&start=4.5&end=9&align=4"), "{master}");
 	let media = format!("/rec/{media}");
 
 	let (status, body) = get(&app, &media).await;
@@ -939,7 +958,12 @@ async fn a_cold_server_reads_recorded_resources_without_live_watchers() {
 	let master = text(master);
 	assert_eq!(status, StatusCode::OK, "{master}");
 	let reads = counting.media();
-	assert!(reads.is_empty(), "recorded master read media: {reads:?}");
+	assert!(
+		reads.iter().all(|(_, range)| range.end <= TABLE_READ),
+		"recorded master read media: {reads:?}"
+	);
+	// Each variant's first object, and the newest, which says where the track ends.
+	assert_eq!(reads.len(), 3 * 2, "it read past where the variants start: {reads:?}");
 	let media = master
 		.lines()
 		.find(|line| line.contains("video/360p/media.m3u8"))
@@ -1164,4 +1188,323 @@ async fn a_catalog_of_includes_recalls_nothing() {
 	let app = crate::Server::new(replay.origin.consume(), Default::default()).router();
 	let (status, master) = get(&app, "/rec/master.m3u8").await;
 	assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{master:?}");
+}
+
+/// `count` groups of 360p from `from`, each lasting `length`, all in milliseconds. Only `ended` ones
+/// declare a GROUP_END.
+fn gops(recording: &mut Recording, from: u64, count: u64, length: u64, ended: bool) {
+	for group in 0..count {
+		let start = (from + group * length) * 1_000;
+		let end = start + length * 1_000;
+		let half = start + length * 500;
+		recording.add_ended("360p", &[(&[start, half], ended.then_some(end))]);
+	}
+}
+
+/// In an aligned playlist a group longer than the segments it runs over is one segment for as long as
+/// it lasts, and the numbers it runs over aren't listed. Nothing a player would take for missing
+/// media is left.
+#[tokio::test(start_paused = true)]
+async fn long_groups_list_no_gaps() {
+	for (length, ended) in [(3_000, true), (5_000, true), (9_500, true), (3_500, false)] {
+		let mut recording = Recording::new().await;
+		gops(&mut recording, 0, 10, length, ended);
+		recording.add_ended("audio", &[(&[0], Some(length * 10_000))]);
+		drop(recording.sources.remove("360p").unwrap().media.finish().unwrap());
+
+		// Another server each time, which rendered no playlist, serves every segment.
+		let check = async |rendition: &Arc<Rendition>, cold: &Arc<Rendition>| {
+			let vod = rendition.vod(..).with_align(Duration::ZERO);
+			let body = vod.render(None).await.unwrap().unwrap();
+			assert!(complete(&body), "{body}");
+			assert_eq!(tag(&body, "MEDIA-SEQUENCE"), Some("0"), "{body}");
+			let whole = listed(&body);
+			assert!(
+				whole.iter().all(|segment| !segment.gap && segment.duration > 0.0),
+				"{body}"
+			);
+			let span: f64 = whole.iter().map(|segment| segment.duration).sum();
+			assert_eq!(span, length as f64 / 100.0, "{length}: {body}");
+			// Each group holds the first line at or past its start.
+			let starts: Vec<_> = (0..10).map(|group| (group * length).div_ceil(2_000)).collect();
+			let numbers: Vec<_> = whole.iter().map(|segment| segment.number).collect();
+			assert_eq!(numbers, starts, "{length}: {body}");
+			let longest = whole.iter().map(|segment| segment.duration).fold(0.0, f64::max);
+			assert_eq!(
+				tag(&body, "TARGETDURATION"),
+				Some(&*longest.ceil().to_string()),
+				"{body}"
+			);
+			for segment in &whole {
+				play(cold, segment).await;
+			}
+		};
+		let published = [source(&recording).await, source(&recording).await];
+		let [warm, cold] = published
+			.each_ref()
+			.map(|server| server.rendition(Kind::Video, "360p").unwrap());
+		check(&warm, &cold).await;
+		let store = recording.finish().await;
+		if ended {
+			let replay = Replay::open(&store, CACHE).await;
+			let cold = Replay::open(&store, CACHE).await;
+			let [warm, cold] = [&replay, &cold].map(|replay| replay.rendition(Kind::Video, "360p"));
+			check(&warm, &cold).await;
+			ranges_agree(&replay, "360p").await;
+		}
+	}
+}
+
+/// Groups of an archive that stores no skips may be missing after one that declares no end, so what
+/// it leaves of its slots stays a gap.
+#[tokio::test(start_paused = true)]
+async fn an_archived_group_without_an_end_may_miss_media() {
+	let mut recording = Recording::new().await;
+	gops(&mut recording, 0, 4, 3_500, false);
+	let store = recording.finish().await;
+	let replay = Replay::open(&store, CACHE).await;
+	let rendition = replay.rendition(Kind::Video, "360p");
+	let vod = rendition.vod(..).with_align(Duration::ZERO);
+	let body = vod.render(None).await.unwrap().unwrap();
+	let whole = listed(&body);
+	assert!(whole.iter().any(|segment| segment.gap), "{body}");
+	assert!(whole.iter().all(|segment| segment.duration > 0.0), "{body}");
+}
+
+/// Delete the media objects of `name` holding only groups that start before `before`, as the
+/// store's retention does.
+async fn prune(recording: &Recording, name: &str, before: Duration) {
+	let store = &recording.counting;
+	let prefix = format!("rec/{name}/");
+	let objects: Vec<_> = futures::TryStreamExt::try_collect(store.list(None)).await.unwrap();
+	let objects = objects.into_iter().map(|object: ObjectMeta| object.location);
+	let mut objects: Vec<_> = objects
+		.filter(|path| path.as_ref().starts_with(&prefix) && is_media(path.as_ref()))
+		.filter_map(|path| {
+			let start = path.as_ref()[prefix.len()..].split('-').next()?.parse::<u64>().ok()?;
+			Some((start, path))
+		})
+		.collect();
+	objects.sort();
+	for pair in objects.windows(2) {
+		if Duration::from_micros(pair[1].0) <= before {
+			object_store::ObjectStoreExt::delete(store, &pair[0].1).await.unwrap();
+		}
+	}
+}
+
+/// The sequence number of each segment of a playlist players reload never changes, though the store
+/// prunes its oldest ones between reloads and long groups cover some.
+#[tokio::test(start_paused = true)]
+async fn reloads_keep_their_numbers_while_the_store_prunes() {
+	let config = moq_archive::producer::Config::default().with_duration(Duration::from_secs(3));
+	let mut recording = Recording::with_config(catalog(), config).await;
+	let mut first = 0;
+	for reload in 1..6 {
+		gops(&mut recording, (reload - 1) * 30_000, 10, 3_000, true);
+		recording.stored().await;
+		prune(&recording, "360p", Duration::from_secs(reload * 30 - 24)).await;
+		// Another server each time, which read nothing before.
+		let replay = Replay::serve(&recording.store, CACHE, Config::default()).await;
+		replay.broadcaster.ready().await;
+		// Aligning one changes nothing: its numbers line it up.
+		let playlist = replay.rendition(Kind::Video, "360p").vod(..).with_align(Duration::ZERO);
+		let body = playlist.render(None).await.unwrap().unwrap();
+		assert!(!complete(&body), "{body}");
+		let whole = listed(&body);
+		let expected: Vec<_> = (0..whole.len() as u64).map(|at| whole[0].number + at).collect();
+		let numbers: Vec<_> = whole.iter().map(|segment| segment.number).collect();
+		assert_eq!(numbers, expected, "every number is listed: {body}");
+		assert!(
+			whole[0].number >= first && (reload == 1 || whole[0].number > 0),
+			"{body}"
+		);
+		first = whole[0].number;
+	}
+}
+
+/// The media playlists a recorded master lists, by rendition, each asked for by its own URL.
+#[cfg(feature = "server")]
+async fn aligned(app: &axum::Router, query: &str) -> HashMap<String, (axum::http::StatusCode, String)> {
+	let (status, master) = get(app, &format!("/rec/master.m3u8?{query}")).await;
+	assert_eq!(status, axum::http::StatusCode::OK);
+	let master = String::from_utf8(master.to_vec()).unwrap();
+	let mut playlists = HashMap::new();
+	for name in ["360p", "1080p", "audio"] {
+		let uri = (master.split(['\n', '"'])).find(|uri| uri.contains(&format!("/{name}/media.m3u8?")));
+		let Some(uri) = uri else { continue };
+		let (status, body) = get(app, &format!("/rec/{uri}")).await;
+		playlists.insert(name.to_string(), (status, String::from_utf8(body.to_vec()).unwrap()));
+	}
+	playlists
+}
+
+/// Every variant of a recorded master starts where the earliest one does, whatever delayed the
+/// others, with gaps no init maps up to their first media.
+#[cfg(feature = "server")]
+#[tokio::test(start_paused = true)]
+async fn variants_start_together() {
+	enum Delay {
+		/// The catalog lists the rendition partway through.
+		Added,
+		/// Its oldest object can't be read.
+		Damaged,
+		/// As above, with the catalog stamped after the first keyframe.
+		Stamped,
+	}
+	for delay in [Delay::Added, Delay::Damaged, Delay::Stamped] {
+		let config = moq_archive::producer::Config::default().with_duration(Duration::from_secs(8));
+		let mut initial = avc_catalog();
+		if matches!(delay, Delay::Added) {
+			initial.video.renditions.remove("360p");
+		}
+		let at = Timestamp::from_secs(if matches!(delay, Delay::Stamped) { 2 } else { 0 }).unwrap();
+		let mut recording = Recording::stamped(initial, at, config).await;
+		let first = match delay {
+			Delay::Added => 10,
+			_ => 4,
+		};
+		if matches!(delay, Delay::Added) {
+			let at = Timestamp::from_secs(first * 2).unwrap();
+			recording.catalog.update(&avc_catalog(), at).unwrap();
+		}
+		for segment in 0..20 {
+			let start = segment * 2_000;
+			group(&recording.sources["1080p"].media, start, 2_000, &idr());
+			if segment >= first || !matches!(delay, Delay::Added) {
+				group(&recording.sources["360p"].media, start, 2_000, &idr());
+			}
+			recording.add_ended("audio", &[(&[start * 1_000], Some((start + 2_000) * 1_000))]);
+		}
+		let counting = recording.counting.clone();
+		let store = recording.finish().await;
+		if !matches!(delay, Delay::Added) {
+			counting.fail(&[format!("rec/360p/{:019}-", 0)]);
+		}
+		let replay = Served::open(&store, CACHE).await;
+		let app = crate::Server::new(replay.origin.consume(), Default::default()).router();
+		for (query, from) in [("start=0", 0), ("start=3", 1), ("start=3&end=31", 1)] {
+			let playlists = aligned(&app, query).await;
+			assert_eq!(playlists.len(), 3);
+			for (name, (status, body)) in &playlists {
+				assert_eq!(*status, axum::http::StatusCode::OK, "{name}: {body}");
+				assert!(complete(body), "{body}");
+				let whole = listed(body);
+				let first = if name == "360p" { first } else { 0 };
+				let expected: Vec<_> = (from..from + whole.len() as u64).map(|n| (n, n < first)).collect();
+				assert_eq!(numbers(&whole), expected, "{name}: {body}");
+				assert_eq!(tag(body, "MEDIA-SEQUENCE"), Some("0"), "{name}: {body}");
+				assert!(whole.iter().all(|segment| segment.duration == 2.0), "{body}");
+				assert!(!body.contains("#EXT-X-DISCONTINUITY"), "{body}");
+				assert!(
+					whole.iter().all(|segment| segment.map.is_none() == segment.gap),
+					"{body}"
+				);
+			}
+		}
+		// Asked for alone it starts at its own first segment.
+		let replay = Replay::open(&store, CACHE).await;
+		let body = replay.vod("360p", ..).await.unwrap();
+		assert_eq!(numbers(&listed(&body))[0], (first, false), "{body}");
+		// None of it is in this range, which is no reason to list only gaps.
+		let playlists = aligned(&app, "start=0&end=8").await;
+		if let Some((status, body)) = playlists.get("360p") {
+			assert_eq!(*status, axum::http::StatusCode::NOT_FOUND, "{body}");
+		}
+	}
+}
+
+/// What the store pruned long ago pads nothing, though the catalog it keeps is as old as the
+/// broadcast.
+#[cfg(feature = "server")]
+#[tokio::test(start_paused = true)]
+async fn a_pruned_recording_starts_at_what_is_left() {
+	let mut recording = Recording::with_catalog(avc_catalog()).await;
+	const LEFT: u64 = 23 * 3_600;
+	for segment in 0..20 {
+		let start = LEFT * 1_000 + segment * 2_000;
+		for name in ["360p", "1080p"] {
+			group(&recording.sources[name].media, start, 2_000, &idr());
+		}
+		recording.add_ended("audio", &[(&[start * 1_000], Some((start + 2_000) * 1_000))]);
+	}
+	let store = recording.finish().await;
+	let replay = Served::open(&store, CACHE).await;
+	let app = crate::Server::new(replay.origin.consume(), Default::default()).router();
+	for (status, body) in aligned(&app, "start=0").await.into_values() {
+		assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+		let expected: Vec<_> = (LEFT / 2..LEFT / 2 + 20).map(|n| (n, false)).collect();
+		assert_eq!(numbers(&listed(&body)), expected, "{body}");
+	}
+}
+
+/// Gaps count toward what a playlist may list.
+#[tokio::test(start_paused = true)]
+async fn alignment_past_the_limits_is_refused() {
+	let mut recording = Recording::with_catalog(avc_catalog()).await;
+	// Four days on.
+	const START: u64 = 4 * 86_400;
+	let video = &recording.sources["360p"].media;
+	group(video, START * 1_000, 1_000, &idr());
+	group(video, START * 1_000 + 2_000, 2_000, &idr());
+	for source in recording.sources.values_mut() {
+		drop(source.media.clone().finish().unwrap());
+	}
+
+	let broadcaster = source(&recording).await;
+	assert_eq!(broadcaster.vod_start(..).await, Some(Duration::from_secs(START)));
+	let vod = broadcaster.rendition(Kind::Video, "360p").unwrap().vod(..);
+	let refused = vod.clone().with_align(Duration::ZERO).render(None).await.unwrap_err();
+	assert!(matches!(refused, crate::Error::RangeTooLong), "{refused}");
+	assert!(refused.is_range_refused());
+	let body = vod.with_align(Duration::from_secs(START - 4)).render(None).await;
+	let body = body.unwrap().unwrap();
+	let first = START / 2;
+	let expected = [(first - 2, true), (first - 1, true), (first, false), (first + 1, false)];
+	assert_eq!(numbers(&listed(&body)), expected, "{body}");
+}
+
+/// A player that followed a range until it completed finds each segment under the number it had,
+/// though long groups run over some and a rendition starts late: only a master that finds the range
+/// complete aligns its playlists.
+#[cfg(feature = "server")]
+#[tokio::test(start_paused = true)]
+async fn a_range_completes_under_the_numbers_it_grew_by() {
+	let mut recording = Recording::new().await;
+	gops(&mut recording, 0, 10, 3_000, true);
+	for start in (6..15).map(|n| n * 2_000_000) {
+		recording.add_ended("1080p", &[(&[start, start + 1_000_000], Some(start + 2_000_000))]);
+	}
+	for start in (0..15).map(|n| n * 2_000_000) {
+		recording.add_ended("audio", &[(&[start], Some(start + 2_000_000))]);
+	}
+	recording.stored().await;
+
+	let entries = |body: &str| -> Vec<_> {
+		let first: usize = tag(body, "MEDIA-SEQUENCE").unwrap().parse().unwrap();
+		let segments = listed(body).into_iter().enumerate();
+		segments.map(|(at, segment)| (first + at, segment.uri)).collect()
+	};
+	let growing = Replay::open(&recording.store, CACHE).await;
+	assert_eq!(growing.broadcaster.vod_start(..).await, None);
+	let app = crate::Server::new(growing.served.origin.consume(), Default::default()).router();
+	let (_, master) = get(&app, "/rec/master.m3u8?start=6").await;
+	let master = String::from_utf8(master.to_vec()).unwrap();
+	assert!(master.contains("?start=6"), "{master}");
+	assert!(!master.contains("align="), "{master}");
+	let mut grown = HashMap::new();
+	for name in ["360p", "1080p"] {
+		let body = growing.vod(name, secs(6.0)..).await.unwrap();
+		assert!(!complete(&body), "{body}");
+		grown.insert(name, entries(&body));
+	}
+
+	let store = recording.finish().await;
+	let finished = Replay::open(&store, CACHE).await;
+	for (name, grown) in grown {
+		let body = finished.vod(name, secs(6.0)..).await.unwrap();
+		assert!(complete(&body), "{body}");
+		assert_eq!(entries(&body)[..grown.len()], grown, "{body}");
+	}
+	assert_eq!(finished.broadcaster.vod_start(secs(6.0)..).await, Some(secs(6.0)));
 }
