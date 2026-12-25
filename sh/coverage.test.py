@@ -53,6 +53,10 @@ for arg in sys.argv:
             target = self.bin / name
             target.write_text(stub)
             target.chmod(0o755)
+        # install.py asks Nix what @moq/libav builds from, and this fixture has no flake.
+        nix = self.bin / "nix"
+        nix.write_text("#!/bin/sh\necho /nix/store/fixture.drv\n")
+        nix.chmod(0o755)
         self.calls = self.root / "calls"
         self.env = dict(
             os.environ,

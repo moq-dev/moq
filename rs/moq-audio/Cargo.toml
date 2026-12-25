@@ -175,9 +175,11 @@ objc2-screen-capture-kit = { workspace = true, features = ["SCStream", "SCSharea
 # The `capture` feature adds WASAPI process loopback for system and
 # per-application audio, which cpal does not expose. `windows-core` is named
 # directly only because the `implement` macro expands to paths in it.
+# Both stay on wgpu-hal's version, which moq-video and cpal also share, so a build
+# compiles one copy; raise them together once wgpu upgrades.
 [target.'cfg(target_os="windows")'.dependencies]
-windows = { version = "0.101", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_LibraryLoader"] }
-windows-core = { version = "0.101", optional = true }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_LibraryLoader"] }
+windows-core = { version = "0.62", optional = true }
 
 [dev-dependencies]
 kio = { path = "../kio", features = ["sim"] }

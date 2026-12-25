@@ -4,7 +4,7 @@
 
 The two wide `moq-net` stale-recovery `klaw` searches (`rs/moq-net/src/model/resume/test/stale_model.rs:869,876`) and the three `moq-tokio` handover `klaw` liveness searches (`rs/moq-tokio/src/connection/handover.rs:396,401,431`) finish comfortably under `.config/nextest.toml`'s ~9 s honest-test ceiling (and never time out under loaded runs) with every explored state and property preserved.
 
-Non-goals: raising `.config/nextest.toml`'s 60 s kill limit; pruning states or weakening liveness/safety properties in a way that could miss bugs; duplicating `[profile.dev.package.klaw] opt-level = 3` (already planned in [dev-profile-windows-and-js-install](/quest/0.22.0/dev-velocity/dev-profile-windows-and-js-install.md)); changing public APIs or wire behavior.
+Non-goals: raising `.config/nextest.toml`'s 60 s kill limit; pruning states or weakening liveness/safety properties in a way that could miss bugs; duplicating `[profile.dev.package.klaw] opt-level = 3` (already in the root `Cargo.toml`); changing public APIs or wire behavior.
 
 ## Plan
 
@@ -32,6 +32,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Optimize hot test deps, align moq-audio to windows 0.62, narrow js install key](/quest/0.22.0/dev-velocity/dev-profile-windows-and-js-install.md) - adds `[profile.dev.package.klaw] opt-level = 3`
 - [Speed up exhaustive kixel-net and moq-net model searches](/quest/0.22.0/test-flakes-9/exhaustive-model-search-speed.md) - sibling `klaw` search speedup quest
 - [kixel-ai/klaw#61](https://github.com/kixel-ai/klaw/issues/61) - upstream de-genericization of `Wide` visited tables

@@ -4,6 +4,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -53,6 +54,9 @@ else:
     (r / 'bun.lock').write_text('after')
 """)
             bun.chmod(0o755)
+            nix = bin_dir / "nix"
+            nix.write_text("#!/bin/sh\necho /nix/store/fixture.drv\n")
+            nix.chmod(0o755)
             os.mkfifo(root / "continue")
             env = {**os.environ, "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"]}
             recipe = subprocess.Popen(
@@ -85,6 +89,70 @@ else:
             # Frozen readers reuse the post-update fingerprint as well.
             subprocess.run(["just", "--justfile", "test/justfile", "media"], cwd=root, env=env, check=True)
             self.assertEqual((root / "calls").read_text(), "install\n")
+
+    def test_fingerprint(self):
+        """Only a flake edit that changes what @moq/libav builds from reinstalls."""
+        (ROOT / ".tmp").mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=ROOT / ".tmp") as directory:
+            root = Path(directory)
+            for name in ("sh/js", "js/libav", "nix", "bin"):
+                (root / name).mkdir(parents=True)
+            shutil.copy(ROOT / "sh/js/install.py", root / "sh/js/install.py")
+            (root / ".gitignore").write_text(".tmp/\nnode_modules/\nbin/\ncalls\nevals\nbun-version\ndist/\n")
+            (root / "package.json").write_text('{"workspaces": []}')
+            (root / "bun.lock").write_text("lock")
+            (root / "flake.nix").write_text("rust = 1\n")
+            (root / "flake.lock").write_text("emscripten = 1\nquest = 1\n")
+            (root / "nix/overlay.nix").write_text("overlay")
+            (root / "js/libav/package.nix").write_text("package")
+            (root / "js/libav/build.ts").write_text("build")
+            (root / "bun-version").write_text("1")
+            bun = root / "bin/bun"
+            bun.write_text("""#!/bin/sh
+if [ "$1" = --version ]; then exec cat bun-version; fi
+echo install >> calls
+mkdir -p node_modules js/libav/dist
+touch js/libav/dist/libav-opus-aac-af.mjs
+""")
+            # Like the real derivation, names only the toolchain and package it builds from.
+            nix = root / "bin/nix"
+            nix.write_text("""#!/bin/sh
+[ "$*" = "eval --raw .#moq-libav.drvPath" ] || exit 1
+echo eval >> evals
+echo "/nix/store/$( (grep emscripten flake.lock; cat js/libav/package.nix) | cksum | cut -d' ' -f1).drv"
+""")
+            bun.chmod(0o755)
+            nix.chmod(0o755)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            env = {**os.environ, "PATH": str(root / "bin") + os.pathsep + os.environ["PATH"]}
+
+            def count(name):
+                path = root / name
+                return len(path.read_text().splitlines()) if path.exists() else 0
+
+            def run():
+                """Run install.py, returning how many installs and evaluations it caused."""
+                before = count("calls"), count("evals")
+                subprocess.run([sys.executable, "sh/js/install.py", "frozen"], cwd=root, env=env, check=True)
+                return count("calls") - before[0], count("evals") - before[1]
+
+            self.assertEqual(run(), (1, 1))
+            self.assertEqual(run(), (0, 0))
+
+            for name, text, expected in (
+                ("flake.nix", "rust = 2\n", (0, 1)),
+                ("flake.lock", "emscripten = 1\nquest = 2\n", (0, 1)),
+                ("nix/overlay.nix", "changed", (0, 0)),
+                ("flake.lock", "emscripten = 2\nquest = 2\n", (1, 1)),
+                ("js/libav/package.nix", "changed", (1, 1)),
+                ("js/libav/build.ts", "changed", (1, 1)),
+                ("bun.lock", "changed", (1, 0)),
+                ("bun-version", "2", (1, 0)),
+            ):
+                with self.subTest(name=name, text=text):
+                    (root / name).write_text(text)
+                    self.assertEqual(run(), expected)
+                    self.assertEqual(run(), (0, 0))
 
 
 if __name__ == "__main__":

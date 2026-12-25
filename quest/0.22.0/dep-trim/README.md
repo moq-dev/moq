@@ -9,7 +9,6 @@ formats, or runtime behavior.
 
 Non-goals: adding new dependencies to replace hand-rolled code; breaking semver or
 wire compatibility; duplicating work already tracked in `/quest/0.23/wgpu-31.md`,
-`/quest/0.22.0/dev-velocity/dev-profile-windows-and-js-install.md`,
 `/quest/0.24/cade/libretro.md`, `/quest/0.24/kodecs-*.md`,
 `/quest/0.24/js-bun-build-dts.md`, or `/quest/0.24/audit-deps.md`.
 

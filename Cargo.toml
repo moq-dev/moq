@@ -318,6 +318,44 @@ opt-level = 3
 [profile.dev.package.zlib-rs]
 opt-level = 3
 
+# Same for the AAC and AC-3 codecs, whose hostile-input tests decode thousands of
+# access units: two of `oxideav_aac::test`'s took 13 seconds unoptimized, under 2 optimized.
+[profile.dev.package.oxideav-aac]
+opt-level = 3
+
+[profile.dev.package.oxideav-ac3]
+opt-level = 3
+
+[profile.dev.package.oxideav-core]
+opt-level = 3
+
+# Same for rind, whose ciphers and hashes run on every packet of every session test.
+[profile.dev.package.rind]
+opt-level = 3
+
+# Same for the video codecs, scaler, and color converter, which loop over every pixel or
+# bitstream byte.
+[profile.dev.package.kodecs-h264]
+opt-level = 3
+
+[profile.dev.package.kodecs-h265]
+opt-level = 3
+
+[profile.dev.package.fast_image_resize]
+opt-level = 3
+
+[profile.dev.package.yuv]
+opt-level = 3
+
+# Same for klaw, whose liveness check searches the whole state graph for cycles. Its
+# generic exploration is compiled into the calling crate, so this leaves that unoptimized.
+[profile.dev.package.klaw]
+opt-level = 3
+
+# Same for siphasher, which hashes every state a model visits.
+[profile.dev.package.siphasher]
+opt-level = 3
+
 # Keep all release entry points on the same compact native profile.
 # nix/crates.nix restates this profile for the Nix packages; change both.
 [profile.release]

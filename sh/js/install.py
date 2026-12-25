@@ -13,10 +13,41 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def tracked(*pathspecs):
+    command = ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", *pathspecs]
+    return set(filter(None, subprocess.check_output(command, cwd=ROOT).split(b"\0")))
+
+
+def add_files(digest, names):
+    for name in sorted(names):
+        digest.update(name)
+        path = ROOT / name.decode()
+        digest.update(path.read_bytes() if path.exists() else b"missing")
+
+
+def libav_source():
+    """What js/libav/build.ts installs: the Nix derivation, or npm's tarball without Nix."""
+    if shutil.which("nix") is None:
+        return "npm"
+    # The derivation names every input it builds from, so an unrelated flake edit keeps it.
+    # Evaluating takes a second, so remember the answer for the files that decide it.
+    digest = hashlib.sha256()
+    add_files(digest, tracked("flake.nix", "flake.lock", "js/libav"))
+    memo = ROOT / ".tmp/libav-derivation"
+    key = digest.hexdigest()
+    if memo.exists():
+        known, derivation = memo.read_text().split()
+        if known == key:
+            return derivation
+    derivation = subprocess.check_output(["nix", "eval", "--raw", ".#moq-libav.drvPath"], cwd=ROOT, text=True).strip()
+    memo.write_text(f"{key} {derivation}")
+    return derivation
+
+
 def fingerprint():
     digest = hashlib.sha256(subprocess.check_output(["bun", "--version"]))
-    digest.update(str(shutil.which("nix") is not None).encode())
     # Include the postinstall build inputs as well as dependency manifests.
+    digest.update(libav_source().encode())
     manifest = json.loads((ROOT / "package.json").read_text())
     manifests = {b"package.json"}
     for workspace in manifest["workspaces"]:
@@ -24,32 +55,7 @@ def fingerprint():
         # Exact workspace paths still contribute when their manifest was deleted.
         for directory in matches or [ROOT / workspace]:
             manifests.add(str((directory / "package.json").relative_to(ROOT)).encode())
-    paths = subprocess.check_output(
-        [
-            "git",
-            "ls-files",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "-z",
-            "--",
-            "bun.lock",
-            "flake.nix",
-            "flake.lock",
-            "nix/overlay.nix",
-            "js/libav",
-            "patches",
-        ],
-        cwd=ROOT,
-    ).split(b"\0")
-    paths = set(paths) | manifests
-    for name in sorted(filter(None, paths)):
-        digest.update(name)
-        path = ROOT / name.decode()
-        if path.exists():
-            digest.update(path.read_bytes())
-        else:
-            digest.update(b"missing")
+    add_files(digest, tracked("bun.lock", "js/libav", "patches") | manifests)
     return digest.hexdigest()
 
 
