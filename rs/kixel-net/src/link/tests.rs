@@ -2,6 +2,8 @@
 
 use std::task::Poll;
 
+mod stats;
+
 use super::*;
 use crate::{
 	Path,
@@ -126,6 +128,11 @@ impl Victim {
 	fn new(setup: wire::Setup, edit: impl FnOnce(Config) -> Config) -> Self {
 		let (peer, session) = memory::pair(Default::default());
 		once(&peer, wire::stream::SETUP, &setup);
+		Self::over(peer, session, edit)
+	}
+
+	/// The link over `session`, whose peer sent its SETUP.
+	fn over(peer: memory::Session, session: memory::Session, edit: impl FnOnce(Config) -> Config) -> Self {
 		let now = Instant::now();
 		let router = Node::origin(node(1), true, kio::clock::Deadlines::new(now));
 		let config = Config::new()

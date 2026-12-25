@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
-use super::{Error, Limits, rooted::Rooted, violation};
+use super::{Error, Limits, error::Fault, rooted::Rooted};
 use crate::{
 	Identity, Path, Prefixes,
 	route::{
@@ -27,12 +27,12 @@ pub(super) struct Usage {
 }
 
 impl Usage {
-	fn take(&mut self, limits: &Limits, bytes: usize) -> Result<(), Error> {
+	fn take(&mut self, limits: &Limits, bytes: usize) -> Result<(), Fault> {
 		self.claims += 1;
 		self.bytes += bytes;
 		match self.claims <= limits.claims && self.bytes <= limits.claim_bytes {
 			true => Ok(()),
-			false => Err(Error::TooMany("claims")),
+			false => Err(Fault::Route(route::Close::Other, Error::TooMany("claims"))),
 		}
 	}
 
@@ -198,16 +198,32 @@ impl Heard {
 		limits: &Limits,
 		usage: &mut Usage,
 		out: &mut Vec<Route>,
-	) -> Result<(), Error> {
-		if !self.answered && !matches!(msg, Route::Ok) {
-			return Err(violation("a claim or route before the first CLAIM_OK"));
+	) -> Result<(), Fault> {
+		let routes = matches!(
+			msg,
+			Route::Floor { .. } | Route::Offer(_) | Route::OfferEnd { .. } | Route::Dead { .. }
+		);
+		if routes && !self.routing {
+			return Err(Fault::role("a route from a peer that exchanges none"));
 		}
 		let batched = matches!(
 			msg,
 			Route::Start { .. } | Route::Update { .. } | Route::End { .. } | Route::Floor { .. }
 		);
 		if !self.batch.is_empty() && !batched {
-			return Err(violation("a message inside a batch of claims"));
+			return Err(Fault::malformed("a message inside a batch of claims"));
+		}
+		// It counts as received even when it is refused for coming before the first CLAIM_OK.
+		if matches!(msg, Route::Dead { .. }) {
+			stream.dead(true);
+		}
+		if !self.answered && !matches!(msg, Route::Ok) {
+			return Err(match msg {
+				Route::Start { .. } | Route::Offer(_) | Route::Dead { .. } => {
+					Fault::unasked("a claim or route before the first CLAIM_OK")
+				}
+				_ => Fault::malformed("a message before the first CLAIM_OK"),
+			});
 		}
 		match msg {
 			Route::Ok => {
@@ -217,20 +233,17 @@ impl Heard {
 			}
 			Route::Synced { prefix } => {
 				let asked = (self.asked.get_mut(&prefix)).filter(|asked| !asked.synced);
-				let asked = asked.ok_or(violation("SYNCED for no such prefix"))?;
+				let asked = asked.ok_or(Fault::malformed("SYNCED for no such prefix"))?;
 				asked.synced = true;
 				stream.recv(Msg::Synced(asked.path.clone()))
 			}
 			Route::Start { path, identity, claim } => self.start(stream, (path, identity), claim, limits, usage),
 			Route::Update { id, claim } => self.update(stream, id, claim),
 			Route::End { id, lost } => self.end(stream, id, lost, usage),
-			// The router refuses these from a peer that exchanges no routes, and this side from
-			// one it asked for nothing.
-			_ if !self.routing => Err(violation("a route from a peer that exchanges none")),
 			Route::Floor { route, revision } => self.floor(stream, route, revision),
 			Route::Offer(offer) => {
 				let Some(origin) = offer.path.first().map(|hop| hop.node) else {
-					return Err(violation("a route of no hops"));
+					return Err(Fault::malformed("a route of no hops"));
 				};
 				if !self.named.contains_key(&origin) {
 					usage.take(limits, 0)?;
@@ -248,7 +261,7 @@ impl Heard {
 				stream.recv(Msg::Route { origin, offer })
 			}
 			Route::OfferEnd { id } => {
-				let route = (self.routes.remove(&id)).ok_or(violation("ROUTE_END for no such route"))?;
+				let route = (self.routes.remove(&id)).ok_or(Fault::malformed("ROUTE_END for no such route"))?;
 				self.named.remove(&route.origin);
 				usage.release(0);
 				route.claims.values().for_each(|id| self.forget(*id, usage));
@@ -258,12 +271,12 @@ impl Heard {
 				})
 			}
 			Route::Dead { hop, far } => stream.recv(Msg::Dead { hop, far }),
-			Route::Request { .. } => Err(violation("a CLAIM_REQUEST inside a batch of claims")),
+			Route::Request { .. } => Err(Fault::malformed("a CLAIM_REQUEST inside a batch of claims")),
 		}
 	}
 
 	/// What the peer may claim changed: file what it now covers, and take back the rest.
-	pub fn permit(&mut self, stream: &Rooted, allowed: Prefixes) -> Result<(), Error> {
+	pub fn permit(&mut self, stream: &Rooted, allowed: Prefixes) -> Result<(), Fault> {
 		if self.routing || self.allowed == allowed {
 			return Ok(());
 		}
@@ -311,8 +324,8 @@ impl Heard {
 	}
 
 	/// CLAIM_OK: the unanswered edit takes effect here. Both sides drop what it removes.
-	fn ok(&mut self, stream: &Rooted, usage: &mut Usage) -> Result<(), Error> {
-		let editing = (self.editing.take()).ok_or(violation("CLAIM_OK answers no CLAIM_REQUEST"))?;
+	fn ok(&mut self, stream: &Rooted, usage: &mut Usage) -> Result<(), Fault> {
+		let editing = (self.editing.take()).ok_or(Fault::malformed("CLAIM_OK answers no CLAIM_REQUEST"))?;
 		self.answered = true;
 		for id in editing.remove {
 			let Some(asked) = self.asked.remove(&id) else { continue };
@@ -340,7 +353,7 @@ impl Heard {
 		mut claim: Claim,
 		limits: &Limits,
 		usage: &mut Usage,
-	) -> Result<(), Error> {
+	) -> Result<(), Fault> {
 		let id = self.next_claim;
 		self.next_claim += 1;
 		usage.take(limits, broadcast.0.len() + broadcast.1.as_str().len())?;
@@ -369,11 +382,11 @@ impl Heard {
 			(removing.filter_map(|id| self.asked.get(id))).any(|asked| route::within(path, &asked.path))
 		};
 		if !route::heads(path).any(asked) && !removing() {
-			return Err(violation("a claim outside every requested prefix"));
+			return Err(Fault::unasked("a claim outside every requested prefix"));
 		}
 		let identities = self.by_broadcast.entry(path.clone()).or_default();
 		if identities.insert(identity.clone(), id).is_some() {
-			return Err(violation("two live claims of one path and Identity"));
+			return Err(Fault::malformed("two live claims of one path and Identity"));
 		}
 		claim.priority = claim.priority.min(self.priority);
 		let filed = self.allowed.matches(path.as_str()) && stream.takes(path);
@@ -381,7 +394,7 @@ impl Heard {
 			let changes = vec![(broadcast.clone(), Change::Live(claim.clone()))];
 			stream.recv(Msg::Announce { changes })?;
 		} else {
-			stream.refuse();
+			stream.refuse(path);
 		}
 		let held = Held {
 			broadcast,
@@ -392,10 +405,10 @@ impl Heard {
 		Ok(())
 	}
 
-	fn update(&mut self, stream: &Rooted, id: u64, mut claim: Claim) -> Result<(), Error> {
-		let held = (self.claims.get_mut(&id)).ok_or(violation("CLAIM_UPDATE for no such claim"))?;
+	fn update(&mut self, stream: &Rooted, id: u64, mut claim: Claim) -> Result<(), Fault> {
+		let held = (self.claims.get_mut(&id)).ok_or(Fault::malformed("CLAIM_UPDATE for no such claim"))?;
 		if claim.item.above > held.broadcast.0.parts().count() as u64 {
-			return Err(violation("a claim above the root"));
+			return Err(Fault::malformed("a claim above the root"));
 		}
 		if self.routing {
 			held.claim = claim.clone();
@@ -416,12 +429,12 @@ impl Heard {
 		stream.recv(Msg::Announce { changes })
 	}
 
-	fn end(&mut self, stream: &Rooted, id: u64, lost: bool, usage: &mut Usage) -> Result<(), Error> {
+	fn end(&mut self, stream: &Rooted, id: u64, lost: bool, usage: &mut Usage) -> Result<(), Fault> {
 		let change = match lost {
 			true => Change::Lost,
 			false => Change::Ended,
 		};
-		let held = (self.claims.get(&id)).ok_or(violation("CLAIM_END for no such claim"))?;
+		let held = (self.claims.get(&id)).ok_or(Fault::malformed("CLAIM_END for no such claim"))?;
 		let (broadcast, filed) = (held.broadcast.clone(), held.filed);
 		self.forget(id, usage);
 		if !self.routing {
@@ -446,8 +459,8 @@ impl Heard {
 	}
 
 	/// CLAIM_FLOOR: the batch is all of the route's, and brings its claims to `revision`.
-	fn floor(&mut self, stream: &Rooted, id: u64, revision: route::Rev) -> Result<(), Error> {
-		let route = (self.routes.get_mut(&id)).ok_or(violation("CLAIM_FLOOR for no such route"))?;
+	fn floor(&mut self, stream: &Rooted, id: u64, revision: route::Rev) -> Result<(), Fault> {
+		let route = (self.routes.get_mut(&id)).ok_or(Fault::malformed("CLAIM_FLOOR for no such route"))?;
 		let mut changes = Vec::new();
 		let mut named = BTreeSet::new();
 		for (claim, pending) in std::mem::take(&mut self.batch) {
@@ -458,7 +471,7 @@ impl Heard {
 				false => owner == Some(&claim),
 			};
 			if !valid || !named.insert(pending.broadcast.clone()) {
-				return Err(violation("a batch of claims its route does not hold"));
+				return Err(Fault::malformed("a batch of claims its route does not hold"));
 			}
 			match &pending.change {
 				Change::Live(_) => _ = route.claims.insert(pending.broadcast.clone(), claim),

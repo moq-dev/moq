@@ -6,7 +6,7 @@ use std::{
 	task::{Poll, ready},
 };
 
-use super::{Attach, Error, Takes, violation};
+use super::{Attach, Error, Takes, error::Fault, violation};
 use crate::{
 	Path,
 	path::Error as PathError,
@@ -77,7 +77,7 @@ pub(super) struct Rooted {
 
 impl Rooted {
 	/// The peer's view of `stream`, as `attach` says.
-	pub fn new(stream: Arc<node::Stream>, attach: &Attach) -> Result<Self, Error> {
+	pub fn new(stream: Arc<node::Stream>, attach: &Attach) -> Result<Self, route::Error> {
 		let root = attach.root.clone();
 		// One that holds the root covers all the peer sees.
 		let inside = |path: &Path| match root.strip_prefix(path) {
@@ -121,10 +121,25 @@ impl Rooted {
 		(self.root.join(path)).is_ok_and(|path| self.takes.as_ref().is_none_or(|takes| takes(&path)))
 	}
 
-	/// Count a claim the peer made that is not filed.
-	pub fn refuse(&self) {
+	/// Count a claim the peer made at `path` that is not filed.
+	pub fn refuse(&self, path: &Path) {
+		let Some(stats) = &self.stats else { return };
+		match self.root.join(path) {
+			Ok(_) => stats.refuse_scoped(1),
+			Err(_) => stats.refuse_path(1),
+		}
+	}
+
+	/// Count a claim the peer is told at `path`, until what this returns drops.
+	pub fn announce(&self, path: &Path) -> Option<Box<dyn Send + Sync>> {
+		let stats = self.stats.as_ref()?;
+		stats.announce(&self.root.join(path).ok()?)
+	}
+
+	/// Count a [`Dead`](crate::wire::Route::Dead) sent to the peer, or `received` from it.
+	pub fn dead(&self, received: bool) {
 		if let Some(stats) = &self.stats {
-			stats.refuse_scoped(1);
+			stats.withdrawal_dead(received);
 		}
 	}
 
@@ -162,18 +177,18 @@ impl Rooted {
 	}
 
 	/// Take in what the peer sent. The node refuses only what the draft forbids.
-	pub fn recv(&self, msg: Msg) -> Result<(), Error> {
+	pub fn recv(&self, msg: Msg) -> Result<(), Fault> {
 		let msg = self.enter(msg).map_err(too_deep)?;
 		self.main.stream.recv(msg).map_err(refused)
 	}
 
 	/// Edit what the peer asks for, by what is [read](Self::reads) for it.
-	pub fn ask(&mut self, edit: Edit) -> Result<(), Error> {
+	pub fn ask(&mut self, edit: Edit) -> Result<(), Fault> {
 		self.edit(edit, |stream, edit| stream.recv(Msg::Ask(edit)))
 	}
 
 	/// See [`node::Stream::reshape`].
-	pub fn reshape(&mut self, edit: Edit) -> Result<(), Error> {
+	pub fn reshape(&mut self, edit: Edit) -> Result<(), Fault> {
 		self.edit(edit, node::Stream::reshape)
 	}
 
@@ -181,7 +196,7 @@ impl Rooted {
 		&mut self,
 		mut edit: Edit,
 		send: impl Fn(&node::Stream, Edit) -> Result<(), route::Error>,
-	) -> Result<(), Error> {
+	) -> Result<(), Fault> {
 		for mount in &mut self.mounts {
 			let take = |reads: &mut Vec<Path>| -> Vec<Path> {
 				let (mine, rest) = std::mem::take(reads)
@@ -372,10 +387,11 @@ pub(super) fn join<'a>(root: &Path, paths: impl IntoIterator<Item = &'a Path>) -
 		.collect()
 }
 
-fn too_deep(_: PathError) -> Error {
-	violation("a path too long below the root")
+fn too_deep(_: PathError) -> Fault {
+	Fault::malformed("a path too long below the root")
 }
 
-fn refused(err: route::Error) -> Error {
-	violation(format!("the route layer refused a message: {err}"))
+fn refused(err: route::Error) -> Fault {
+	let reason = violation(format!("the route layer refused a message: {err}"));
+	Fault::Route(err.into(), reason)
 }

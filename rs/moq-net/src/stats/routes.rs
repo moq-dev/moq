@@ -1,4 +1,4 @@
-//! What a label's moq-lite-07 sessions did on the route layer.
+//! What a label's sessions did on the route layer, over `moq-lite-07` or a `kixel-00-wip` link.
 
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -140,7 +140,8 @@ kinds!(
 	}
 );
 
-/// What a label's moq-lite-07 sessions did on the route layer, cumulative.
+/// What a label's sessions did on the route layer, over `moq-lite-07` or a `kixel-00-wip` link,
+/// cumulative.
 ///
 /// Each count lands on the label of the session whose peer caused it, never per
 /// broadcast or per node, so its size stays flat as a mesh grows.

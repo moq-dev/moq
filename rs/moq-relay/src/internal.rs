@@ -879,7 +879,7 @@ impl Scrape {
 		Ok(())
 	}
 
-	/// The per-tier route-layer counters of lite-07 sessions.
+	/// The per-tier route-layer counters of `moq-lite-07` sessions and `kixel-00-wip` links.
 	fn encode_routes(
 		&self,
 		encoder: &mut DescriptorEncoder,

@@ -126,10 +126,11 @@
 //!   from the same counters. Loss lands on the label and tier current when QUIC declares it,
 //!   so after a retag it need not be part of that row's `wire_tx`; summed over a node and a
 //!   window longer than a retag, lost bytes over `wire_tx` is the loss rate.
-//! * `routes` ([`Presence`], [`Routes`]): what the label's lite-07 sessions did on
-//!   the route layer: route changes their peers caused and the broadcasts each
-//!   rewrote into the origin, DEAD and DRAIN withdrawals sent and received, refusals
-//!   by reason, and sessions closed for their route layer by kind.
+//! * `routes` ([`Presence`], [`Routes`]): what the label's sessions did on the route
+//!   layer, over `moq-lite-07` or a `kixel-00-wip` link: route changes
+//!   their peers caused and the broadcasts each rewrote into the origin, DEAD and DRAIN
+//!   withdrawals sent and received, refusals by reason, and sessions closed for their
+//!   route layer by kind.
 //! * `announces_peak` / `subscriptions_peak` / `tracks_peak` ([`Presence`]): the most
 //!   announcements, subscriptions, or listed tracks any one session under the label held
 //!   at once, to compare against what bounds them. A peak never
@@ -809,7 +810,7 @@ pub struct Presence {
 	/// Cumulative microseconds connections had data ready to send held back by the pacer.
 	#[serde(skip_serializing_if = "is_zero")]
 	pub pacing_blocked_us: u64,
-	/// What the label's lite-07 sessions did on the route layer.
+	/// What the label's sessions did on the route layer, over `moq-lite-07` or a `kixel-00-wip` link.
 	// Most labels never route, so an all-zero readout stays off the wire; readers default it.
 	#[serde(skip_serializing_if = "Routes::is_zero")]
 	pub routes: Routes,
@@ -2583,7 +2584,6 @@ impl Session {
 	}
 
 	/// Count a withdrawal sent to the peer, or `received` from it.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn withdrawal(&self, kind: Withdrawal, received: bool) {
 		self.routes(|routes| match received {
 			true => routes.received.add(kind, 1),
@@ -2592,7 +2592,6 @@ impl Session {
 	}
 
 	/// Count the session closing for its route layer.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn route_closed(&self, kind: RouteClose) {
 		self.routes(|routes| routes.closed.add(kind, 1));
 	}
@@ -3878,6 +3877,27 @@ impl Drop for Announce {
 }
 
 impl kixel_net::route::Stats for Session {
+	fn announce(&self, path: &Path) -> Option<Box<dyn Send + Sync>> {
+		let guard = self.egress(path.clone()).announce();
+		// One that counts nowhere has no end to wait for.
+		guard
+			.counters
+			.is_some()
+			.then(|| Box::new(guard) as Box<dyn Send + Sync>)
+	}
+
+	fn withdrawal_dead(&self, received: bool) {
+		self.withdrawal(Withdrawal::Dead, received);
+	}
+
+	fn route_closed(&self, reason: kixel_net::route::Close) {
+		Session::route_closed(self, crate::route::close(reason));
+	}
+
+	fn refuse_path(&self, count: u64) {
+		self.refuse_routes(RouteRefusal::Path, count);
+	}
+
 	fn refuse_looped(&self, count: u64) {
 		self.refuse_routes(RouteRefusal::Looped, count);
 	}

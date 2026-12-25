@@ -514,7 +514,11 @@ impl<S: Session> Core<S> {
 		let planes = &mut self.planes;
 		let _ = self.headings.poll_each(waiter, |_, heading| {
 			let Some((mut reader, header)) = heading else { return };
-			let taken = header.and_then(|header| {
+			// The first failure ends the link, so nothing after it counts.
+			if failed.is_err() {
+				return;
+			}
+			failed = header.and_then(|header| {
 				match header.and_then(|header| Some((planes.get_mut(&header.service)?, header.routing))) {
 					Some((plane, routing)) => plane.accept(reader, routing),
 					None => {
@@ -523,9 +527,6 @@ impl<S: Session> Core<S> {
 					}
 				}
 			});
-			if failed.is_ok() {
-				failed = taken;
-			}
 		});
 		failed
 	}

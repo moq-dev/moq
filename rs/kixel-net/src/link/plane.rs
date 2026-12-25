@@ -10,6 +10,7 @@ use super::{
 	Error, Limits, Peer, Reader, ResetCode, Writer,
 	answer::Answer,
 	driver,
+	error::Fault,
 	heard::{Heard, Usage},
 	rooted::{self, Rooted},
 	service::{Lane, Plane as Shown, Service},
@@ -21,7 +22,7 @@ use crate::{
 	auth::Grant,
 	clock::{Deadline, Deadlines},
 	goaway::GoingAway,
-	route::{NodeName, node, relay},
+	route::{self, NodeName, node, relay},
 	transport::poll::Session,
 	wire::{self, Header, Route},
 };
@@ -149,7 +150,23 @@ impl<S: Session> Plane<S> {
 		}
 		match self.reader.replace((reader, routing)) {
 			None => Ok(()),
-			Some(_) => Err(violation("a second Route Stream for one service")),
+			Some(_) => {
+				let fault = Fault::malformed("a second Route Stream for one service");
+				Err(self.count(fault))
+			}
+		}
+	}
+
+	/// Why the link ends, counted if the route layer ends it.
+	fn count(&self, fault: Fault) -> Error {
+		match fault {
+			Fault::Route(reason, err) => {
+				if let Some(stats) = &self.lane.attach.stats {
+					stats.route_closed(reason);
+				}
+				err
+			}
+			Fault::Link(err) => err,
 		}
 	}
 
@@ -166,7 +183,12 @@ impl<S: Session> Plane<S> {
 		self.lane.end();
 	}
 
+	/// An error ends the link, so it is counted once.
 	pub fn poll(&mut self, link: &Context<'_, S>, usage: &mut Usage, waiter: &kio::Waiter) -> Result<(), Error> {
+		self.run(link, usage, waiter).map_err(|fault| self.count(fault))
+	}
+
+	fn run(&mut self, link: &Context<'_, S>, usage: &mut Usage, waiter: &kio::Waiter) -> Result<(), Fault> {
 		if matches!(self.phase, Phase::Off) {
 			return Ok(());
 		}
@@ -176,7 +198,7 @@ impl<S: Session> Plane<S> {
 			return Ok(());
 		}
 		if let (Some((_, true)), Some(Peer { node: None, .. })) = (&self.reader, link.peer) {
-			return Err(violation("routes from a peer that names no node"));
+			return Err(Fault::role("routes from a peer that names no node"));
 		}
 		if matches!(self.phase, Phase::Deciding) {
 			// One that never forwards has nothing to wait for, so its claims are asked for in
@@ -200,7 +222,7 @@ impl<S: Session> Plane<S> {
 		{
 			// A grant may have narrowed since this end offered.
 			if *routing && !link.rights.whole(service) {
-				return Err(Error::Unauthorized);
+				return Err(Error::Unauthorized.into());
 			}
 			let peer = link.peer.and_then(|peer| peer.node).filter(|_| *routing);
 			self.phase = self.start(link, peer.map(NodeName::new))?;
@@ -251,20 +273,21 @@ impl<S: Session> Plane<S> {
 	}
 
 	/// The peer no longer reads this end's stream.
-	fn stopped(&mut self, ended: Ended, usage: &mut Usage) -> Result<(), Error> {
+	fn stopped(&mut self, ended: Ended, usage: &mut Usage) -> Result<(), Fault> {
 		match ended {
 			// Ahead of the SETUP that says so.
 			Ended::Reset(ResetCode::NOT_SUPPORTED) => {
 				self.off(usage);
 				Ok(())
 			}
-			Ended::Reset(_) => Err(violation("a Route Stream was stopped")),
-			Ended::Failed(err) => Err(err),
+			// Not counted, as a moq-lite-07 session's is not.
+			Ended::Reset(_) => Err(violation("a Route Stream was stopped").into()),
+			Ended::Failed(err) => Err(err.into()),
 		}
 	}
 
 	/// File the link with the service's router, exchanging routes with `peer`.
-	fn start(&self, link: &Context<'_, S>, peer: Option<NodeName>) -> Result<Phase, Error> {
+	fn start(&self, link: &Context<'_, S>, peer: Option<NodeName>) -> Result<Phase, Fault> {
 		let attach = &self.lane.attach;
 		let service = self.lane.service;
 		let role = match peer {
@@ -344,7 +367,7 @@ impl Running {
 		mut reader: Option<&mut (Reader<S>, bool)>,
 		usage: &mut Usage,
 		waiter: &kio::Waiter,
-	) -> Result<Option<Over>, Error> {
+	) -> Result<Option<Over>, Fault> {
 		if !self.peer_left && link.going_away.poll(waiter).is_ready() {
 			self.peer_left = true;
 			self.stream.goaway();
@@ -367,7 +390,7 @@ impl Running {
 		}
 		if self.rights != *link.rights {
 			if self.routing && !link.rights.whole(service) {
-				return Err(Error::Unauthorized);
+				return Err(Error::Unauthorized.into());
 			}
 			self.rights = link.rights.clone();
 			self.heard
@@ -414,7 +437,7 @@ impl Running {
 		link: &Context<'_, S>,
 		writer: &mut Writer<S>,
 		waiter: &kio::Waiter,
-	) -> Result<Sent, Error> {
+	) -> Result<Sent, Fault> {
 		loop {
 			if self.budget.poll_yield(waiter).is_pending() {
 				return Ok(Sent::Yielded);
@@ -435,7 +458,10 @@ impl Running {
 						.unwrap_or_else(|| (Deadline::after(link.clock, patience), written));
 					let (deadline, _) = self.stall.insert(stall);
 					return match deadline.poll(waiter) {
-						Poll::Ready(()) => Err(Error::Timeout("a Route Stream stalled")),
+						Poll::Ready(()) => Err(Fault::Route(
+							route::Close::Stalled,
+							Error::Timeout("a Route Stream stalled"),
+						)),
 						Poll::Pending => Ok(Sent::Waiting),
 					};
 				}
@@ -461,15 +487,22 @@ impl Running {
 		reader: &mut Reader<S>,
 		usage: &mut Usage,
 		waiter: &kio::Waiter,
-	) -> Result<Poll<Option<Over>>, Error> {
+	) -> Result<Poll<Option<Over>>, Fault> {
 		let mut read = false;
 		for _ in 0..32 {
 			let msg = match reader.poll_message::<Route>(waiter) {
 				Poll::Ready(Recv::Message(msg)) => msg,
 				Poll::Ready(Recv::Finished) => return Ok(Poll::Ready(Some(Over::Finished))),
-				Poll::Ready(Recv::Ended(Ended::Failed(err))) => return Err(err),
-				Poll::Ready(Recv::Ended(Ended::Reset(_))) => return Err(violation("a Route Stream was reset")),
-				Poll::Ready(Recv::Malformed(err)) => return Err(violation(err.to_string())),
+				Poll::Ready(Recv::Ended(Ended::Failed(err))) => return Err(err.into()),
+				Poll::Ready(Recv::Ended(Ended::Reset(_))) => {
+					let reason = "a Route Stream was reset";
+					// The transport's close may reset the stream before the link hears of it.
+					return Err(match link.session.poll_closed(waiter) {
+						Poll::Ready(_) => violation(reason).into(),
+						Poll::Pending => Fault::malformed(reason),
+					});
+				}
+				Poll::Ready(Recv::Malformed(err)) => return Err(Fault::malformed(err.to_string())),
 				Poll::Pending => {
 					return Ok(match read {
 						true => Poll::Ready(None),

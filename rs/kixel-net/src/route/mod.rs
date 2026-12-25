@@ -25,8 +25,31 @@ pub use node::Node;
 pub use prefix::{ancestors, below, below_except, heads, within, within_any, within_set};
 pub use relay::{NodeName, Router};
 
-/// Per-session routing metrics observer supplied to [`node::Stream::with_stats`].
+/// Per-session routing metrics observer supplied to [`node::Stream::with_stats`], which reports
+/// refused loops and route changes. A link reports the rest.
 pub trait Stats: Send + Sync {
+	/// Record a claim the peer is told at the absolute `path`, until the returned guard drops.
+	fn announce(&self, path: &Path) -> Option<Box<dyn Send + Sync>> {
+		let _ = path;
+		None
+	}
+
+	/// Record a notice that a session between two relays closed, sent to the peer or `received`
+	/// from it.
+	fn withdrawal_dead(&self, received: bool) {
+		let _ = received;
+	}
+
+	/// Record the session closing for its route layer.
+	fn route_closed(&self, reason: Close) {
+		let _ = reason;
+	}
+
+	/// Record `count` claims refused for naming a path this node cannot hold.
+	fn refuse_path(&self, count: u64) {
+		let _ = count;
+	}
+
 	/// Record `count` route offers refused due to loops.
 	fn refuse_looped(&self, count: u64);
 
@@ -194,4 +217,32 @@ pub enum Error {
 	/// A message arrived that the neighbor's role cannot send.
 	#[error("a message the neighbor's role never sends")]
 	Role,
+}
+
+/// Why a session closed for its route layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Close {
+	/// The peer stopped reading its route stream.
+	Stalled,
+	/// The peer sent what the rule never builds, or broke its route stream.
+	Malformed,
+	/// The peer sent what its role never sends.
+	Role,
+	/// The peer's stream fell out of step: a claim outside what was asked, or under a route it
+	/// never offered.
+	Unasked,
+	/// Any other reason, such as the peer claiming past the session's cap.
+	Other,
+}
+
+impl From<Error> for Close {
+	fn from(err: Error) -> Self {
+		match err {
+			Error::Malformed | Error::Nested | Error::UnknownPrefix => Self::Malformed,
+			Error::Role | Error::Partial => Self::Role,
+			Error::Unasked | Error::Unrouted => Self::Unasked,
+			Error::ZeroCost | Error::UnknownNeighbor | Error::Duplicate => Self::Other,
+		}
+	}
 }

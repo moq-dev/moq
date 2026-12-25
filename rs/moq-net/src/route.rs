@@ -7,14 +7,15 @@
 
 pub(crate) use kixel_net::route::*;
 
-/// How a session this error closes counts in its stats.
-pub(crate) fn close(err: Error) -> crate::stats::RouteClose {
+/// How a session closed for `reason`, such as a refused input, counts in its stats.
+pub(crate) fn close(reason: impl Into<Close>) -> crate::stats::RouteClose {
 	use crate::stats::RouteClose;
-	match err {
-		Error::Malformed | Error::Nested | Error::UnknownPrefix => RouteClose::Malformed,
-		Error::Role | Error::Partial => RouteClose::Role,
-		Error::Unasked | Error::Unrouted => RouteClose::Unasked,
-		Error::ZeroCost | Error::UnknownNeighbor | Error::Duplicate => RouteClose::Other,
+	match reason.into() {
+		Close::Stalled => RouteClose::Stalled,
+		Close::Malformed => RouteClose::Malformed,
+		Close::Role => RouteClose::Role,
+		Close::Unasked => RouteClose::Unasked,
+		_ => RouteClose::Other,
 	}
 }
 

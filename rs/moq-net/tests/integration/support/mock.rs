@@ -333,6 +333,8 @@ pub struct MockSendStream {
 	/// other stream.
 	losses: Option<usize>,
 	side_losses: Arc<AtomicUsize>,
+	/// What to say ahead of the session's next write (see [`MockSession::interject`]).
+	interjected: Interjected,
 	/// Finished or reset.
 	done: bool,
 	/// Finished, so the FIN is acknowledged when [`Self::ack`] says so.
@@ -343,6 +345,17 @@ pub struct MockSendStream {
 }
 
 impl MockSendStream {
+	/// What to say ahead of the write at hand, once, on a stream already under way.
+	fn interjected(&self) -> Option<Vec<u8>> {
+		let mut interjected = self.interjected.lock().unwrap();
+		let (kind, _) = interjected.as_ref()?;
+		let first = *self.log.as_ref()?.lock().unwrap().first()?;
+		(lite_kind(&self.session, first) == *kind)
+			.then(|| interjected.take())
+			.flatten()
+			.map(|(_, bytes)| bytes)
+	}
+
 	/// Log the first byte, then stamp each accepted write with its arrival.
 	fn wrote(
 		&mut self,
@@ -418,6 +431,15 @@ impl poll::SendStream for MockSendStream {
 		}
 		let room = ready!(self.pipe.poll_admit(waiter, &self.line));
 		let buf = &buf[..buf.len().min(room)];
+		if let Some(mut bytes) = self.interjected() {
+			let more = bytes.len();
+			bytes.extend_from_slice(buf);
+			let written = ready!(self.inner.poll_write(waiter, &bytes))?;
+			assert_eq!(written, bytes.len(), "the stream takes what is interjected whole");
+			// Arrives as one, and the session counts only what it wrote.
+			let _ = self.wrote(bytes.first().copied(), Poll::Ready(Ok(written)));
+			return Poll::Ready(Ok(written - more));
+		}
 		let written = self.inner.poll_write(waiter, buf);
 		if let (Some(log), Poll::Ready(Ok(size))) = (&self.log, &written) {
 			log.lock().unwrap().extend_from_slice(&buf[..*size]);
@@ -530,6 +552,9 @@ fn lite_kind(session: &memory::Session, first: u8) -> u8 {
 		_ => first,
 	}
 }
+
+/// The kind of uni stream to say something on, and what.
+type Interjected = Arc<Mutex<Option<(u8, Vec<u8>)>>>;
 
 /// How many more streams of each group a side cuts short, by group start.
 type Cuts = Arc<Mutex<BTreeMap<u64, usize>>>;
@@ -746,6 +771,8 @@ struct Side {
 	withhold_close: AtomicBool,
 	/// Whether this side closed the transport.
 	closed_here: AtomicBool,
+	/// See [`MockSession::interject`].
+	interjected: Interjected,
 }
 
 /// The connection statistics a [`MockSession`] reports. Unavailable by default.
@@ -795,6 +822,7 @@ impl MockSession {
 			cut: false,
 			losses: None,
 			side_losses: self.side.losses.clone(),
+			interjected: self.side.interjected.clone(),
 			done: false,
 			finished: false,
 			ack: false,
@@ -1315,6 +1343,12 @@ impl MockSession {
 		self.writes(&self.side.uni_writes.lock().unwrap(), kind)
 	}
 
+	/// Say `bytes` on the uni stream of `kind` this side has open, ahead of what its session next
+	/// writes there, as a peer that breaks the protocol.
+	pub fn interject(&self, kind: u8, bytes: &[u8]) {
+		*self.side.interjected.lock().unwrap() = Some((kind, bytes.to_vec()));
+	}
+
 	/// Log what each side writes on each bidi stream this one opens from now on (see
 	/// [`Self::bidi_writes`] and [`Self::bidi_replies`]).
 	pub fn record_bidi_writes(&self) {
@@ -1422,6 +1456,7 @@ pub fn create_mock_session_pair(config: memory::Config) -> (MockSession, MockSes
 			probe: Default::default(),
 			withhold_close: Default::default(),
 			closed_here: Default::default(),
+			interjected: Default::default(),
 		}),
 	};
 

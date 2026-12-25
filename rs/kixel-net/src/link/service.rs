@@ -121,7 +121,7 @@ pub struct Attach {
 	/// answering the same. One it refuses serves nobody and is told to nobody. A peer that exchanges
 	/// routes is not asked about: its claims come whole.
 	pub takes: Option<Arc<Takes>>,
-	/// Counts the route changes the peer causes.
+	/// Counts what the route layer does for the peer, and refuses of it.
 	pub stats: Option<Arc<dyn route::Stats>>,
 }
 
@@ -263,7 +263,7 @@ impl Attach {
 		self.routes && !self.local && whole
 	}
 
-	/// Count the route changes the peer causes on `stats`.
+	/// Count what the route layer does for the peer, and refuses of it, on `stats`.
 	pub fn with_stats(mut self, stats: Arc<dyn route::Stats>) -> Self {
 		self.stats = Some(stats);
 		self

@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use super::{Error, rooted::Rooted, violation};
+use super::{error::Fault, rooted::Rooted};
 use crate::{
 	Identity, Path,
 	route::{
@@ -42,16 +42,22 @@ struct Editing {
 	unsynced: BTreeMap<u64, usize>,
 }
 
-/// A claim the node told, and its Claim ID while the peer holds it.
+/// A claim the peer holds, counted until it drops.
+struct Announced {
+	id: u64,
+	_guard: Option<Box<dyn Send + Sync>>,
+}
+
+/// A claim the node told, and what the peer holds of it.
 struct Told {
 	claim: Claim,
-	id: Option<u64>,
+	sent: Option<Announced>,
 }
 
 /// A route the peer holds.
 struct Sent {
 	id: u64,
-	claims: HashMap<Broadcast, u64>,
+	claims: HashMap<Broadcast, Announced>,
 }
 
 pub(super) struct Answer {
@@ -95,14 +101,15 @@ impl Answer {
 	}
 
 	/// CLAIM_REQUEST: the peer edits what it asks for.
-	pub fn request(&mut self, stream: &mut Rooted, remove: Vec<u64>, add: Vec<(Path, bool)>) -> Result<(), Error> {
+	pub fn request(&mut self, stream: &mut Rooted, remove: Vec<u64>, add: Vec<(Path, bool)>) -> Result<(), Fault> {
 		let unanswered = (self.editing.as_ref()).is_some_and(|editing| editing.removed.is_some());
 		if unanswered || self.request.is_some() {
-			return Err(violation("a CLAIM_REQUEST before the last was answered"));
+			return Err(Fault::malformed("a CLAIM_REQUEST before the last was answered"));
 		}
 		let mut removed = Vec::new();
 		for id in remove {
-			let prefix = (self.prefixes.remove(&id)).ok_or(violation("a CLAIM_REQUEST removes no such prefix"))?;
+			let prefix =
+				(self.prefixes.remove(&id)).ok_or(Fault::malformed("a CLAIM_REQUEST removes no such prefix"))?;
 			self.by_path.remove(&prefix.path);
 			self.size -= prefix_size(&prefix.path);
 			removed.push(prefix);
@@ -111,7 +118,7 @@ impl Answer {
 		for (path, hidden) in add {
 			let above = route::heads(&path).any(|head| self.by_path.contains_key(head));
 			if above || route::below(&self.by_path, &path).next().is_some() {
-				return Err(violation("one requested prefix inside another"));
+				return Err(Fault::malformed("one requested prefix inside another"));
 			}
 			self.size += prefix_size(&path);
 			let id = self.next_prefix;
@@ -128,7 +135,7 @@ impl Answer {
 			added.push(id);
 		}
 		if self.prefixes.len() > MAX_PREFIXES || self.size > MAX_PREFIX_BYTES {
-			return Err(violation("too many requested prefixes"));
+			return Err(Fault::malformed("too many requested prefixes"));
 		}
 		self.request = Some(Request {
 			remove: removed,
@@ -138,7 +145,7 @@ impl Answer {
 	}
 
 	/// What the peer may be told of changed.
-	pub fn permit(&mut self, stream: &mut Rooted, regions: BTreeSet<Path>, out: &mut Vec<Route>) -> Result<(), Error> {
+	pub fn permit(&mut self, stream: &mut Rooted, regions: BTreeSet<Path>, out: &mut Vec<Route>) -> Result<(), Fault> {
 		if self.routing || self.regions == regions {
 			return Ok(());
 		}
@@ -151,20 +158,23 @@ impl Answer {
 			.collect();
 		let (stay, go): (Vec<_>, Vec<_>) = all.into_iter().partition(|(path, _)| self.shows(path));
 		for (path, identity) in go.into_iter().chain(stay) {
-			self.sync(&path, &identity, false, out);
+			self.sync(stream, &path, &identity, false, out);
 		}
 		self.pump(stream)
 	}
 
 	/// Take in what the node says next.
-	pub fn output(&mut self, stream: &mut Rooted, msg: Msg, out: &mut Vec<Route>) -> Result<(), Error> {
+	pub fn output(&mut self, stream: &mut Rooted, msg: Msg, out: &mut Vec<Route>) -> Result<(), Fault> {
 		match msg {
 			Msg::Route { origin, offer } => self.route(origin, offer, out),
-			Msg::Claims { origin, changes, floor } => self.claims(origin, changes, floor, out),
-			Msg::Dead { hop, far } => out.push(Route::Dead { hop, far }),
+			Msg::Claims { origin, changes, floor } => self.claims(stream, origin, changes, floor, out),
+			Msg::Dead { hop, far } => {
+				stream.dead(false);
+				out.push(Route::Dead { hop, far });
+			}
 			Msg::Announce { changes } => {
 				for ((path, identity), change) in changes {
-					self.announce(path, identity, change, out);
+					self.announce(stream, path, identity, change, out);
 				}
 			}
 			Msg::Edited => {
@@ -202,7 +212,7 @@ impl Answer {
 
 	/// Ask the node for the next edit, unless it is still putting one into effect. A grant
 	/// change goes before a request, so the CLAIM_OK of the request follows what it shows.
-	fn pump(&mut self, stream: &mut Rooted) -> Result<(), Error> {
+	fn pump(&mut self, stream: &mut Rooted) -> Result<(), Fault> {
 		if self.editing.is_some() {
 			return Ok(());
 		}
@@ -306,13 +316,13 @@ impl Answer {
 		}
 	}
 
-	fn announce(&mut self, path: Path, identity: Identity, change: Change, out: &mut Vec<Route>) {
+	fn announce(&mut self, stream: &Rooted, path: Path, identity: Identity, change: Change, out: &mut Vec<Route>) {
 		match change {
 			Change::Live(claim) => {
 				let told = self.told.entry(path.clone()).or_default();
-				let id = told.get(&identity).and_then(|told| told.id);
-				told.insert(identity.clone(), Told { claim, id });
-				self.sync(&path, &identity, true, out);
+				let sent = told.remove(&identity).and_then(|told| told.sent);
+				told.insert(identity.clone(), Told { claim, sent });
+				self.sync(stream, &path, &identity, true, out);
 			}
 			change => {
 				let Some(told) = self.told.get_mut(&path) else { return };
@@ -320,9 +330,9 @@ impl Answer {
 				if told.is_empty() {
 					self.told.remove(&path);
 				}
-				if let Some(id) = gone.and_then(|gone| gone.id) {
+				if let Some(sent) = gone.and_then(|gone| gone.sent) {
 					out.push(Route::End {
-						id,
+						id: sent.id,
 						lost: change == Change::Lost,
 					});
 				}
@@ -331,14 +341,17 @@ impl Answer {
 	}
 
 	/// Bring what the peer holds of a told claim in line with what it may be told.
-	fn sync(&mut self, path: &Path, identity: &Identity, changed: bool, out: &mut Vec<Route>) {
+	fn sync(&mut self, stream: &Rooted, path: &Path, identity: &Identity, changed: bool, out: &mut Vec<Route>) {
 		let shows = self.shows(path);
 		let Some(told) = self.told.get_mut(path).and_then(|told| told.get_mut(identity)) else {
 			return;
 		};
-		match (told.id, shows) {
+		match (&told.sent, shows) {
 			(None, true) => {
-				told.id = Some(self.next_claim);
+				told.sent = Some(Announced {
+					id: self.next_claim,
+					_guard: stream.announce(path),
+				});
 				self.next_claim += 1;
 				out.push(Route::Start {
 					path: path.clone(),
@@ -346,14 +359,17 @@ impl Answer {
 					claim: told.claim.clone(),
 				});
 			}
-			(Some(id), true) if changed => out.push(Route::Update {
-				id,
+			(Some(sent), true) if changed => out.push(Route::Update {
+				id: sent.id,
 				claim: told.claim.clone(),
 			}),
-			(Some(id), false) => {
-				told.id = None;
+			(Some(sent), false) => {
 				// Its publisher never ended it.
-				out.push(Route::End { id, lost: true });
+				out.push(Route::End {
+					id: sent.id,
+					lost: true,
+				});
+				told.sent = None;
 			}
 			_ => {}
 		}
@@ -380,6 +396,7 @@ impl Answer {
 
 	fn claims(
 		&mut self,
+		stream: &Rooted,
 		origin: NodeName,
 		changes: Vec<(Broadcast, Change)>,
 		revision: route::Rev,
@@ -389,13 +406,17 @@ impl Answer {
 			return;
 		};
 		for (broadcast, change) in changes {
-			let id = sent.claims.get(&broadcast).copied();
+			let id = sent.claims.get(&broadcast).map(|held| held.id);
 			match (id, change) {
 				(Some(id), Change::Live(claim)) => out.push(Route::Update { id, claim }),
 				(None, Change::Live(claim)) => {
 					let (path, identity) = broadcast.clone();
+					let held = Announced {
+						id: self.next_claim,
+						_guard: stream.announce(&path),
+					};
 					out.push(Route::Start { path, identity, claim });
-					sent.claims.insert(broadcast, self.next_claim);
+					sent.claims.insert(broadcast, held);
 					self.next_claim += 1;
 				}
 				(Some(id), change) => {

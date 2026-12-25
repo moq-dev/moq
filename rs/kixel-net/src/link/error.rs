@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use crate::{auth, goaway, transport};
+use crate::{auth, goaway, route, transport};
 
 /// Why a link closed, as its transport's session close carries it.
 ///
@@ -123,6 +123,44 @@ impl Error {
 
 pub(super) fn violation(reason: impl Into<Cow<'static, str>>) -> Error {
 	Error::Protocol(reason.into())
+}
+
+/// Why a Route Stream ends its link.
+#[derive(Debug)]
+pub(super) enum Fault {
+	/// The peer's doing on the route layer, which the service's stats count.
+	Route(route::Close, Error),
+	/// Anything else, such as the transport, a grant, or this end.
+	Link(Error),
+}
+
+impl Fault {
+	/// The peer sent what no peer may.
+	pub fn malformed(reason: impl Into<Cow<'static, str>>) -> Self {
+		Self::Route(route::Close::Malformed, violation(reason))
+	}
+
+	/// The peer sent what its role never sends.
+	pub fn role(reason: &'static str) -> Self {
+		Self::Route(route::Close::Role, violation(reason))
+	}
+
+	/// The peer sent what it was not asked for.
+	pub fn unasked(reason: &'static str) -> Self {
+		Self::Route(route::Close::Unasked, violation(reason))
+	}
+}
+
+impl From<Error> for Fault {
+	fn from(err: Error) -> Self {
+		Self::Link(err)
+	}
+}
+
+impl From<route::Error> for Fault {
+	fn from(err: route::Error) -> Self {
+		Self::Route(err.into(), err.into())
+	}
 }
 
 /// Why a credential earns nothing, or no longer does.
