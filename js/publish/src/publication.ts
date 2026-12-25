@@ -44,8 +44,8 @@ export class Slot<Config = unknown> {
 		pending.track.close();
 	}
 
-	/** The coded-size ceiling of the largest accepted probe (video). */
-	ceiling?: { width: number; height: number };
+	/** The largest accepted probe (video): its coded size, and the pixel alignment `encoder` needs once known. */
+	ceiling?: { width: number; height: number; encoder: string; align?: number };
 
 	/** The largest bitrate and frame rate advertised, since the catalog may only raise them. */
 	bitrate = 0;

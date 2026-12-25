@@ -10,6 +10,17 @@ export function hardwareReliable(): boolean {
 	return !Browser.Hacks.isSafari && (firefoxVersion === undefined || Number(firefoxVersion) >= 143);
 }
 
+/**
+ * The multiple each encoded side is rounded down to: even for 4:2:0 chroma, or 16 on Android Chromium.
+ * Its hardware encoders may crop any other size to a multiple of 16 while still reporting it supported.
+ */
+export function pixelAlignment(): number {
+	const { userAgent, maxTouchPoints } = navigator;
+	// Android's desktop site mode, the default on large tablets, claims desktop Linux but keeps its touchscreen.
+	const android = /android/i.test(userAgent) || (/x11; linux/i.test(userAgent) && maxTouchPoints > 0);
+	return android && /chrome\//i.test(userAgent) ? 16 : 2;
+}
+
 // Only the panel's fixed 720p30 samples are reusable. Publishing probes the actual rendition.
 const cache = new Map<string, Promise<boolean | undefined>>();
 

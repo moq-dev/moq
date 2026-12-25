@@ -59,6 +59,10 @@ class FakeVideoEncoder {
 	// Whether a new bitrate costs a keyframe, as in Firefox but not Chrome.
 	static rekeys = true;
 
+	// The coded size the encoder reports for a configured one, smaller when it crops. Unreported by default.
+	static coded: (config: VideoEncoderConfig) => { codedWidth: number; codedHeight: number } | undefined = () =>
+		undefined;
+
 	// How many bytes the live encoder outputs per frame, as soon as it takes one. Undefined outputs none.
 	static size: number | undefined;
 
@@ -187,7 +191,9 @@ class FakeVideoEncoder {
 			byteLength: data.byteLength + padding,
 			copyTo: (dest: Uint8Array) => dest.set(data),
 		};
-		const metadata = type === "key" && codec ? { decoderConfig: { codec, description } } : {};
+		const config = this.configs.at(-1);
+		const coded = config && FakeVideoEncoder.coded(config);
+		const metadata = type === "key" && codec ? { decoderConfig: { codec, description, ...coded } } : {};
 		this.#output(chunk as never, metadata as never);
 	}
 
@@ -222,6 +228,7 @@ function installFakeVideoEncoder() {
 			FakeVideoEncoder.lengthPrefixed = () => undefined;
 			FakeVideoEncoder.quantizer = "refused";
 			FakeVideoEncoder.rekeys = true;
+			FakeVideoEncoder.coded = () => undefined;
 			FakeVideoEncoder.size = undefined;
 			FakeVideoEncoder.delay = () => Number.POSITIVE_INFINITY;
 			if (original) {
@@ -925,7 +932,7 @@ test("every published config fits a probe for its own codec", async () => {
 		capture.out.display.set({ width: 1920, height: 1080 });
 		estimate.set(4_000_000);
 		await settle();
-		expect(encoder.out.resolved.peek()).toMatchObject({ width: 1920, height: 1072 });
+		expect(encoder.out.resolved.peek()).toMatchObject({ width: 1920, height: 1080 });
 
 		expect(violations).toEqual([]);
 	} finally {
@@ -1021,6 +1028,154 @@ test("an encoder that reorders frames is skipped for the next codec", async () =
 		warn.mockRestore();
 	}
 });
+
+// A camera or screen of `width`x`height`.
+function sizedCapture(width: number, height: number) {
+	return {
+		in: { source: new Signal({ getSettings: () => ({ frameRate: 30 }), getConstraints: () => ({}) }) },
+		out: { display: new Signal({ width, height }) },
+	};
+}
+
+for (const [from, config, to] of [
+	[[1920, 1080], {}, [1920, 1080]],
+	[[1280, 720], { maxScale: 0.25 }, [640, 360]],
+	[[1920, 1080], { maxScale: 0.25 }, [960, 540]],
+	[[1080, 1920], { maxPixels: 720 * 1280 }, [720, 1280]],
+	// The square root's float error must not cost a step.
+	[[1920, 1080], { maxPixels: 1664 * 936 }, [1664, 936]],
+	[[1281, 721], {}, [1280, 720]],
+	// Exactly scaled, padding to macroblocks would exceed H.264 level 4.0.
+	[[2560, 1600], { maxPixels: 1920 * 1080 }, [1808, 1130]],
+] as [[number, number], Config, [number, number]][]) {
+	test(`${from.join("x")} with ${JSON.stringify(config)} encodes at ${to.join("x")}`, async () => {
+		using _videoEncoder = installFakeVideoEncoder();
+		const encoder = new Encoder("video", { capture: sizedCapture(...from) as never, config });
+		try {
+			await settle();
+			const [width, height] = to;
+			expect(encoder.out.resolved.peek()).toMatchObject({ width, height });
+			expect(encoder.out.catalog.peek()).toMatchObject({ codedWidth: width, codedHeight: height });
+		} finally {
+			encoder.close();
+		}
+	});
+}
+
+test("a size that rounds to nothing is refused", async () => {
+	using _videoEncoder = installFakeVideoEncoder();
+	const error = spyOn(console, "error").mockImplementation(() => {});
+	const encoder = new Encoder("video", { capture: sizedCapture(1920, 1080) as never, config: { maxPixels: 4 } });
+	try {
+		await settle();
+		expect(encoder.out.error.peek()?.message).toContain("too small");
+		expect(encoder.settled.peek()).toBe(true);
+		expect(encoder.out.catalog.peek()).toBeUndefined();
+
+		encoder.config.set({});
+		await settle();
+		expect(encoder.out.error.peek()).toBeUndefined();
+		expect(encoder.out.resolved.peek()).toMatchObject({ width: 1920, height: 1080 });
+	} finally {
+		encoder.close();
+		error.mockRestore();
+	}
+});
+
+for (const [name, userAgent, touch, full, scaled] of [
+	["Android Chromium", "Mozilla/5.0 (Linux; Android 16) Chrome/151.0.0.0 Mobile Safari/537.36", 5, 1072, 352],
+	["Android desktop site mode", "Mozilla/5.0 (X11; Linux x86_64) Chrome/151.0.0.0 Safari/537.36", 5, 1072, 352],
+	["desktop Linux Chromium", "Mozilla/5.0 (X11; Linux x86_64) Chrome/151.0.0.0 Safari/537.36", 0, 1080, 360],
+	["Android Firefox", "Mozilla/5.0 (Android 16; Mobile; rv:157.0) Gecko/157.0 Firefox/157.0", 5, 1080, 360],
+] as const) {
+	test(`${name} encodes 1080p at ${full} rows`, async () => {
+		using _videoEncoder = installFakeVideoEncoder();
+		const original = Object.getOwnPropertyDescriptor(navigator, "userAgent");
+		Object.defineProperty(navigator, "userAgent", { configurable: true, value: userAgent });
+		Object.defineProperty(navigator, "maxTouchPoints", { configurable: true, value: touch });
+		FakeVideoEncoder.delay = () => 0;
+		const capture = sizedCapture(1920, 1080);
+		const encoder = new Encoder("video", { capture: capture as never });
+		try {
+			await settle();
+			expect(encoder.out.resolved.peek()).toMatchObject({ width: 1920, height: full });
+			capture.out.display.set({ width: 640, height: 360 });
+			await settle();
+			expect(encoder.out.resolved.peek()).toMatchObject({ width: 640, height: scaled });
+		} finally {
+			encoder.close();
+			Reflect.deleteProperty(navigator, "maxTouchPoints");
+			if (original) Object.defineProperty(navigator, "userAgent", original);
+			else Reflect.deleteProperty(navigator, "userAgent");
+		}
+	});
+}
+
+// An encoder that needs multiples of 16 may refuse the config, fail the encode, or silently crop.
+for (const [failure, first] of [
+	["refuses", 1080],
+	["fails", 1080],
+	["crops", 1080],
+	// A first size that is a multiple of 16 doesn't show the need until a resize.
+	["refuses", 1072],
+	["fails", 1072],
+	["crops", 1072],
+] as const) {
+	test(`an encoder that ${failure} other sizes gets multiples of 16 from 1920x${first}`, async () => {
+		using _videoEncoder = installFakeVideoEncoder();
+		const unaligned = ({ width, height }: { width: number; height: number }) => width % 16 > 0 || height % 16 > 0;
+		const flush = FakeVideoEncoder.prototype.flush;
+		const mocks = [spyOn(console, "warn").mockImplementation(() => {})] as { mockRestore(): void }[];
+		if (failure === "refuses") {
+			mocks.push(
+				spyOn(FakeVideoEncoder, "isConfigSupported").mockImplementation(async (config) => ({
+					supported: config.codec.startsWith("avc1") && !unaligned(config),
+				})),
+			);
+		} else if (failure === "fails") {
+			mocks.push(
+				spyOn(FakeVideoEncoder.prototype, "flush").mockImplementation(async function (this: FakeVideoEncoder) {
+					if (this.configs.some(unaligned)) throw new Error("encoding error");
+					return flush.call(this);
+				}),
+			);
+		} else {
+			FakeVideoEncoder.coded = ({ width, height }) => ({
+				codedWidth: width - (width % 16),
+				codedHeight: height - (height % 16),
+			});
+		}
+		const capture = sizedCapture(1920, first);
+		const encoder = new Encoder("video", { capture: capture as never });
+		const live: string[] = [];
+		const unsubscribe = encoder.out.resolved.subscribe((config) => {
+			if (config && unaligned(config)) live.push(`${config.width}x${config.height}`);
+		});
+		try {
+			await settle();
+			expect(encoder.out.resolved.peek()).toMatchObject({ width: 1920, height: 1072 });
+			const before = encoder.out.catalog.peek();
+			expect(before).toMatchObject({ codedWidth: 1920, codedHeight: 1072 });
+
+			// Resizing in band keeps the alignment, though the re-probed ceiling is a multiple of 16 itself.
+			capture.out.display.set({ width: 640, height: 360 });
+			await settle();
+			expect(encoder.out.resolved.peek()).toMatchObject({ width: 640, height: 352 });
+			expect(encoder.out.catalog.peek()).toEqual(before);
+
+			capture.out.display.set({ width: 1920, height: 1080 });
+			await settle();
+			expect(encoder.out.resolved.peek()).toMatchObject({ width: 1920, height: 1072 });
+			expect(encoder.out.catalog.peek()).toEqual(before);
+			// The live encoder never saw a size it can't take, even while that was being tested.
+			expect(live).toEqual([]);
+		} finally {
+			unsubscribe();
+			encoder.close();
+			for (const mock of mocks) mock.mockRestore();
+		}
+	});
+}
 
 // Run `fn` as Firefox 157, whose encoders only work in software here, with H.264 and VP8 available.
 async function asFirefox(fn: () => Promise<void>): Promise<void> {
@@ -1347,7 +1502,7 @@ test("screen encoders default to logical pixels without scaling an already reduc
 		expect(encoder.out.resolved.peek()).toMatchObject({ width: 5120, height: 2880 });
 		encoder.config.set({ maxPixels: 1920 * 1080 });
 		await settle();
-		expect(encoder.out.resolved.peek()).toMatchObject({ width: 1920, height: 1072 });
+		expect(encoder.out.resolved.peek()).toMatchObject({ width: 1920, height: 1080 });
 	} finally {
 		encoder.close();
 	}
@@ -1395,7 +1550,7 @@ test("frame sources retain their dimensions and nominal frame rate", async () =>
 	const encoder = new Encoder("video", { enabled: true, capture: capture as never });
 	try {
 		await settle();
-		expect(encoder.out.resolved.peek()).toMatchObject({ width: 1920, height: 1072, framerate: 24 });
+		expect(encoder.out.resolved.peek()).toMatchObject({ width: 1920, height: 1080, framerate: 24 });
 	} finally {
 		encoder.close();
 		await frames.cancel();
@@ -2810,7 +2965,7 @@ test("a shrinking capture resizes in band below the advertised ceiling", async (
 
 		capture.out.display.set({ width: 640, height: 360 });
 		await settle();
-		expect(encoder.out.resolved.peek()).toMatchObject({ width: 640, height: 352 });
+		expect(encoder.out.resolved.peek()).toMatchObject({ width: 640, height: 360 });
 		expect(encoder.out.catalog.peek()).toEqual(before);
 		await send(200);
 		await send(300);
@@ -2832,7 +2987,7 @@ test("a shrinking capture resizes in band below the advertised ceiling", async (
 		// Outgrowing the ceiling advertises a larger one.
 		capture.out.display.set({ width: 1920, height: 1080 });
 		await settle();
-		expect(encoder.out.catalog.peek()).toMatchObject({ codedWidth: 1920, codedHeight: 1072 });
+		expect(encoder.out.catalog.peek()).toMatchObject({ codedWidth: 1920, codedHeight: 1080 });
 	} finally {
 		encoder.close();
 		fanout.close();
@@ -2942,7 +3097,7 @@ test("each slot keeps its own ceiling and maxima", async () => {
 		encoder.config.set({ frameRate: 30 });
 		capture.out.display.set({ width: 1280, height: 720 });
 		await settle();
-		expect(encoder.out.catalog.peek()).toMatchObject({ codedWidth: 1920, codedHeight: 1072, framerate: 60 });
+		expect(encoder.out.catalog.peek()).toMatchObject({ codedWidth: 1920, codedHeight: 1080, framerate: 60 });
 		const bitrate = encoder.out.catalog.peek()?.bitrate ?? 0;
 
 		broadcast.set(fake());
@@ -2958,7 +3113,7 @@ test("each slot keeps its own ceiling and maxima", async () => {
 		await settle();
 		expect(encoder.out.catalog.peek()).toMatchObject({
 			codedWidth: 1920,
-			codedHeight: 1072,
+			codedHeight: 1080,
 			framerate: 60,
 			bitrate,
 		});
@@ -3025,7 +3180,7 @@ test("an unsupported ceiling growth keeps the accepted ceiling", async () => {
 		await settle();
 		expect(warn).toHaveBeenCalled();
 		expect(encoder.out.catalog.peek()).toEqual(before);
-		expect(encoder.out.resolved.peek()).toMatchObject({ width: 1280, height: 704 });
+		expect(encoder.out.resolved.peek()).toMatchObject({ width: 1280, height: 720 });
 
 		capture.out.display.set({ width: 1280, height: 720 });
 		await settle();
@@ -3064,7 +3219,7 @@ test("an unsupported ceiling growth while disabled keeps the accepted ceiling", 
 		enabled.set(true);
 		await settle();
 		expect(encoder.out.catalog.peek()).toEqual(before);
-		expect(encoder.out.resolved.peek()).toMatchObject({ width: 1280, height: 704 });
+		expect(encoder.out.resolved.peek()).toMatchObject({ width: 1280, height: 720 });
 	} finally {
 		encoder.close();
 		probe.mockRestore();
@@ -3091,7 +3246,7 @@ test("an unsupported codec fails even after a refused ceiling growth", async () 
 		await settle();
 		capture.out.display.set({ width: 1920, height: 1080 });
 		await settle();
-		expect(encoder.out.resolved.peek()).toMatchObject({ width: 1280, height: 704 });
+		expect(encoder.out.resolved.peek()).toMatchObject({ width: 1280, height: 720 });
 
 		encoder.config.set({ codec: "av01" });
 		await settle();

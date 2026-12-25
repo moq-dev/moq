@@ -17,7 +17,7 @@ import {
 import type { Broadcast } from "../broadcast.ts";
 import { Slot } from "../publication.ts";
 import type { Rendition } from "../rendition.ts";
-import { hardwareReliable } from "../support/video.ts";
+import { hardwareReliable, pixelAlignment } from "../support/video.ts";
 import type { Capture } from "./capture.ts";
 import { H264, type Probe, probeConfig, probeEncoder } from "./probe.ts";
 import { Bucket, type EncodeOptions, Quantizer, type Scale, WINDOW } from "./quantizer.ts";
@@ -252,6 +252,9 @@ export class Encoder {
 	// A keyframe asked for by {@link cut} and not yet encoded.
 	#cut = false;
 
+	// Whether the current size isn't a multiple of 16.
+	#uneven: Computed<boolean>;
+
 	/** @internal Whether `out.error` is set, so no frames are coming until a retry or an input changes. */
 	readonly failed: Computed<boolean>;
 
@@ -305,6 +308,10 @@ export class Encoder {
 				maxBitrate: user.maxBitrate,
 			};
 		});
+		this.#uneven = this.#signals.computed((effect) => {
+			const size = effect.get(this.#dimensions);
+			return size !== undefined && (size.width % 16 !== 0 || size.height % 16 !== 0);
+		});
 		this.failed = this.#signals.computed((effect) => effect.get(this.#out.error) !== undefined);
 		this.settled = this.#signals.computed(
 			(effect) => effect.get(this.#out.catalog) !== undefined || !!effect.get(this.failed),
@@ -316,6 +323,7 @@ export class Encoder {
 			this.#runCatalog,
 			this.#runCodec,
 			this.#runResolved,
+			this.#runAlignment,
 			this.#runDimensions,
 			this.#runCeiling,
 		]) {
@@ -857,9 +865,9 @@ export class Encoder {
 		effect.spawn(async () => {
 			const { slot } = dimensions;
 			try {
-				let detected: Probe;
+				let detected: Aligned;
 				try {
-					const result = await this.#bestCodec(dimensions, target, effect);
+					const result = await this.#bestCodec(dimensions, slot.ceiling, target, effect);
 					if (!result) return;
 					detected = result;
 				} catch (err) {
@@ -879,7 +887,7 @@ export class Encoder {
 						`video ${dimensions.width}x${dimensions.height} unsupported, keeping ${accepted.width}x${accepted.height}:`,
 						err,
 					);
-					const result = await this.#bestCodec(accepted, target, effect);
+					const result = await this.#bestCodec(accepted, accepted, target, effect);
 					if (!result) return;
 					detected = result;
 				}
@@ -887,7 +895,7 @@ export class Encoder {
 
 				// Only an accepted probe commits a ceiling, so a size the hardware refuses never sticks.
 				const { width, height } = detected.config;
-				slot.ceiling = { width, height };
+				slot.ceiling = { width, height, encoder: encoderKey(detected.config), align: detected.align };
 				this.#codec.set({ ...detected, slot });
 			} catch (err) {
 				// A newer probe reports its own outcome.
@@ -918,7 +926,7 @@ export class Encoder {
 
 		// A capture that outgrew the probe encodes scaled down to fit until the re-probe at the new
 		// ceiling lands, so the live config never exceeds what the catalog advertises.
-		const { width, height } = fit(dimensions, detected.config);
+		const { width, height } = fit(dimensions, detected.config, detected.align ?? 16);
 
 		// The reservation's ceiling is what we can ever send at this size, not the grant: a grant that
 		// followed our own output would hand the room away on a still picture and not have it back when
@@ -941,6 +949,32 @@ export class Encoder {
 
 		const config = { ...detected.config, width, height, bitrate };
 		effect.set(this.#live, { config, rate, detected });
+	}
+
+	// A ceiling that is a multiple of 16 doesn't show whether its encoder takes other sizes, so the first
+	// resize to one tests that before the live encoder relies on it, encoding a multiple of 16 meanwhile.
+	#runAlignment(effect: Effect): void {
+		const detected = effect.get(this.#codec);
+		if (!detected || detected.align !== undefined || !effect.get(this.#uneven)) return;
+
+		const superseded = effect.abort;
+		effect.spawn(async () => {
+			// Any uneven size will do, so a resize never restarts the test.
+			const { width, height } = detected.config;
+			const config = probeConfig({ ...detected.config, width: width - 2, height: height - 2 });
+			let align = 16;
+			try {
+				const support = await effect.race([VideoEncoder.isConfigSupported(config)]);
+				const probed = support?.supported ? await probeEncoder(config, effect) : undefined;
+				if (probed && "reported" in probed) align = 2;
+			} catch (err) {
+				if (!superseded.aborted) console.warn("moq-publish: encoder needs multiples of 16:", err);
+			}
+			if (superseded.aborted) return;
+
+			if (detected.slot.ceiling) detected.slot.ceiling.align = align;
+			this.#codec.set({ ...detected, align });
+		});
 	}
 
 	#runDimensions(effect: Effect): void {
@@ -978,12 +1012,15 @@ export class Encoder {
 
 		const ratio = Math.min(Math.sqrt(maxPixels / sourcePixels), 1);
 
-		// Make sure width/height is a power of 16
-		// TODO should this be on a per-codec basis?
-		const width = 16 * Math.floor((display.width * ratio) / 16);
-		const height = 16 * Math.floor((display.height * ratio) / 16);
-
-		effect.set(this.#dimensions, { width, height });
+		const align = pixelAlignment();
+		let size = scaleAligned(display, ratio, align);
+		// Padding to whole macroblocks can push a picture of about 1080p, such as a 16:10 screen, past the
+		// H.264 level we ask for. Shrink it to whole macroblocks on one side rather than lose the codec.
+		const macroblocks = Math.ceil(size.width / 16) * Math.ceil(size.height / 16);
+		if (macroblocks > H264_MACROBLOCKS && (size.width * size.height) / 256 <= H264_MACROBLOCKS) {
+			size = fit(display, scaleAligned(size, 1, 16), align);
+		}
+		effect.set(this.#dimensions, size);
 	}
 
 	// The ceiling to probe: each side's largest of this slot's accepted ceiling and the current size.
@@ -1002,12 +1039,35 @@ export class Encoder {
 		});
 	}
 
-	// Try to determine the best config for the given settings.
+	// The best config for the given settings, cropped to multiples of 16 when no codec takes the exact
+	// size. `accepted` is the slot's last accepted probe, whose alignment holds for the same encoder.
 	async #bestCodec(
-		dimensions: { width: number; height: number },
+		dimensions: Size,
+		accepted: Slot["ceiling"],
 		target: Target,
 		effect: Effect,
-	): Promise<Probe | undefined> {
+	): Promise<Aligned | undefined> {
+		const { width, height } = dimensions;
+		const exact = width % 16 === 0 && height % 16 === 0;
+		try {
+			const probe = await this.#probeCodecs(dimensions, target, effect);
+			if (!probe) return;
+			let align: number | undefined = pixelAlignment();
+			// A multiple of 16 says nothing about other sizes, so keep what the same encoder showed before.
+			if (exact && align !== 16) {
+				align = accepted?.encoder === encoderKey(probe.config) ? accepted.align : undefined;
+			}
+			return { ...probe, align };
+		} catch (err) {
+			if (effect.abort.aborted || exact || width < 16 || height < 16) throw err;
+			console.warn(`moq-publish: ${width}x${height} unsupported, trying multiples of 16:`, err);
+			const probe = await this.#probeCodecs(scaleAligned(dimensions, 1, 16), target, effect);
+			return probe && { ...probe, align: 16 };
+		}
+	}
+
+	// Probe each codec in order of preference at exactly `dimensions`.
+	async #probeCodecs(dimensions: Size, target: Target, effect: Effect): Promise<Probe | undefined> {
 		// A list of codecs to try, in order of preference. Only full RFC 6381 strings: Chrome, Firefox,
 		// and Safari all refuse a bare `avc1` or `vp09`, and native players can't decode without the profile.
 		const HARDWARE_CODECS = [
@@ -1137,8 +1197,16 @@ type Target = {
 	maxBitrate?: number;
 };
 
+// A probe and the multiple its encoder needs each side to be, undefined until a size shows it.
+type Aligned = Probe & { align?: number };
+
+// Identifies the encoder a config runs.
+function encoderKey(config: VideoEncoderConfig): string {
+	return `${config.codec} ${config.hardwareAcceleration}`;
+}
+
 // A probe and the slot it ran for; another slot starts its own ceiling.
-type Detected = Probe & { slot: Slot<Catalog.VideoConfig> };
+type Detected = Aligned & { slot: Slot<Catalog.VideoConfig> };
 
 // The most this rendition ever sends with `codec`, before a bandwidth grant caps it: the cap a typical
 // encoder sets for the picture ({@link Catalog.Video.typicalBitrate}, which moq-video and watchers
@@ -1157,11 +1225,28 @@ function ceiling(codec: string, dimensions: { width: number; height: number }, t
 	return capped;
 }
 
-// Scale `size` down to fit within `ceiling`, keeping its aspect ratio and the multiple of 16.
-function fit(size: { width: number; height: number }, ceiling: { width: number; height: number }) {
-	const ratio = Math.min(ceiling.width / size.width, ceiling.height / size.height);
-	if (ratio >= 1) return size;
-	return { width: 16 * Math.floor((size.width * ratio) / 16), height: 16 * Math.floor((size.height * ratio) / 16) };
+// The largest picture H.264 level 4.0 allows (`MaxFS` in Table A-1), the highest level in `H264`.
+const H264_MACROBLOCKS = 8192;
+
+type Size = { width: number; height: number };
+
+// Scale `size` by `ratio`, rounding each side down to a multiple of `align`.
+function scaleAligned(size: Size, ratio: number, align: number): Size {
+	// The slack absorbs float error in `ratio`, which would otherwise drop a whole step from an exact size.
+	const side = (pixels: number) => align * Math.floor((pixels * ratio) / align + 1e-6);
+	const width = side(size.width);
+	const height = side(size.height);
+	if (width === 0 || height === 0) {
+		throw new Error(`video too small to encode: ${size.width}x${size.height} scaled by ${ratio}`);
+	}
+	return { width, height };
+}
+
+// Align `size`, scaled down to fit within `ceiling` when it doesn't, keeping its aspect ratio.
+function fit(size: Size, ceiling: Size, align: number): Size {
+	const aligned = scaleAligned(size, 1, align);
+	if (aligned.width <= ceiling.width && aligned.height <= ceiling.height) return aligned;
+	return scaleAligned(size, Math.min(ceiling.width / size.width, ceiling.height / size.height), align);
 }
 
 // One black I420 picture the size of `config`, in limited range like most encoders expect.

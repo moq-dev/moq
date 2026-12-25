@@ -55,6 +55,7 @@ const LOOKAHEAD_FRAMES = 15;
 //   length-prefixed NAL units with an hvcC description, which no subscriber can decode. A
 //   description means length-prefixed output (per the AVC and HEVC WebCodecs registrations), which
 //   also catches a four-byte length that happens to read as a start code, such as `00 00 01 2c`.
+// - Output smaller than configured, from an encoder that crops to its own alignment.
 export async function probeEncoder(
 	config: Probe["config"],
 	effect: Effect,
@@ -66,6 +67,7 @@ export async function probeEncoder(
 	if (scale) config = { ...config, bitrateMode: "quantizer" };
 
 	let reported: string | undefined;
+	let cropped: string | undefined;
 	let reordered = false;
 	let last: number | undefined;
 	let first: Uint8Array | undefined;
@@ -77,10 +79,13 @@ export async function probeEncoder(
 	const encoder = new VideoEncoder({
 		output: (chunk, metadata) => {
 			wake?.();
-			reported ??= metadata?.decoderConfig?.codec;
+			const decoder = metadata?.decoderConfig;
+			reported ??= decoder?.codec;
+			const { codedWidth = config.width, codedHeight = config.height } = decoder ?? {};
+			if (codedWidth < config.width || codedHeight < config.height) cropped = `${codedWidth}x${codedHeight}`;
 			if (last !== undefined && chunk.timestamp <= last) reordered = true;
 			last = chunk.timestamp;
-			if (metadata?.decoderConfig?.description) described = true;
+			if (decoder?.description) described = true;
 			if (chunk.timestamp === retuned) retunes = chunk.type === "delta";
 			if (!first) {
 				first = new Uint8Array(chunk.byteLength);
@@ -143,6 +148,7 @@ export async function probeEncoder(
 	}
 
 	if (!reported) throw new Error(`${config.codec} encoder reported no codec string`);
+	if (cropped) return { refused: `its encoder crops ${config.width}x${config.height} to ${cropped}` };
 	if (reordered) return { refused: "its encoder reorders frames despite realtime latency" };
 	if (requestsAnnexB(config.codec) && (described || !(first && startsWithStartCode(first)))) {
 		return { refused: "its encoder ignored the requested Annex B format" };
