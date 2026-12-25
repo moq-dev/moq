@@ -1158,7 +1158,7 @@ pub(super) fn client_crypto_with_alpn(protocols: Vec<Vec<u8>>) -> rustls::Client
 	client_crypto_inner(None, Some(protocols))
 }
 
-fn client_crypto_inner(
+pub(super) fn client_crypto_inner(
 	certs: Option<Vec<CertificateDer<'static>>>,
 	alpn: Option<Vec<Vec<u8>>>,
 ) -> rustls::ClientConfig {

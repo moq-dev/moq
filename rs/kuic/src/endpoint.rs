@@ -1713,8 +1713,13 @@ impl ConnectionIndex {
 		if conn.side.is_server() {
 			self.remove_initial(conn.init_cid);
 		}
-		self.incoming_connection_remotes.remove(&conn.addresses);
-		self.outgoing_connection_remotes.remove(&conn.addresses.remote);
+		// Without connection IDs, a later connection to the same address may hold these by now
+		if self.incoming_connection_remotes.get(&conn.addresses) == Some(&ch) {
+			self.incoming_connection_remotes.remove(&conn.addresses);
+		}
+		if self.outgoing_connection_remotes.get(&conn.addresses.remote) == Some(&ch) {
+			self.outgoing_connection_remotes.remove(&conn.addresses.remote);
+		}
 		self.remove_path(ch, PathId::ZERO, &conn.zero);
 	}
 

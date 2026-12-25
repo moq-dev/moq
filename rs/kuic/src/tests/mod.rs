@@ -854,9 +854,23 @@ fn overtake(pair: &mut Pair, client_ch: ConnectionHandle, bursts: &[usize]) {
 ///
 /// Returns false once neither endpoint has anything scheduled.
 fn step_losing_server_datagrams(pair: &mut Pair, lose: impl Fn(&[u8]) -> bool) -> bool {
+	step_losing_datagrams(pair, |from, datagram| from == Side::Server && lose(datagram))
+}
+
+/// Like [`Pair::step`], but the datagrams that `lose` selects never leave the side it is told sent
+/// them, asked once for each in the order they leave
+///
+/// Returns false once neither endpoint has anything scheduled.
+fn step_losing_datagrams(pair: &mut Pair, mut lose: impl FnMut(Side, &[u8]) -> bool) -> bool {
+	pair.client.drive(pair.time, pair.server.addr);
+	pair.client
+		.outbound
+		.retain(|(_, datagram)| !lose(Side::Client, datagram));
 	pair.drive_client();
 	pair.server.drive(pair.time, pair.client.addr);
-	pair.server.outbound.retain(|(_, datagram)| !lose(datagram));
+	pair.server
+		.outbound
+		.retain(|(_, datagram)| !lose(Side::Server, datagram));
 	pair.drive_server();
 
 	match min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()) {
@@ -1851,4 +1865,141 @@ fn migration_mtu_probes_respect_anti_amplification_limit() {
 	assert!(path_responses(&mut pair) > path_responses_before);
 	assert!(server_stats(&mut pair).path.sent_plpmtud_probes > before.path.sent_plpmtud_probes);
 	assert_eq!(usize::from(pair.server_conn_mut(server_ch).path_mtu()), DEFAULT_MTU);
+}
+
+/// Handshake packets the client cannot open yet fill the server's congestion window once its
+/// ServerHello is lost, and only the Handshake space has anything in flight to time out. Its probe
+/// timeout must still send the ServerHello again, or the handshake never finishes
+/// (<https://github.com/moq-dev/moq/issues/13902>).
+#[test]
+fn lost_server_hello_goes_again_past_a_full_window() {
+	let _guard = subscribe();
+	entropy::reseed(0);
+	// A server flight of about 4,000 bytes, and a ClientHello of about 1,500
+	let (cert, key) = cert_with_names(376);
+	let alpn = |len: usize| (0..len).map(|x| format!("protocol-{x:04}").into_bytes()).collect();
+	let client_crypto = client_crypto_inner(Some(vec![cert.clone()]), Some(alpn(90)));
+	let mut server_crypto = server_crypto_with_cert(cert, key);
+	server_crypto.alpn_protocols = alpn(1);
+
+	let mut pair = Pair::new(
+		endpoint::Config::default(),
+		server::Config::new(Arc::new(server_crypto)),
+	);
+	pair.latency = Duration::from_millis(10);
+	let client_ch = pair.begin_connect(client::Config::new(Arc::new(client_crypto)));
+
+	let mut sent = 0;
+	while !is_connected(pair.client_conn_mut(client_ch)) {
+		assert_eq!(pair.client_conn_mut(client_ch).error(), None);
+		assert!(step_losing_datagrams(&mut pair, |from, datagram| {
+			// The three that carry the ServerHello, counting what both sides send
+			let lost = [3, 7, 15].contains(&sent);
+			sent += 1;
+			if lost {
+				let initial = datagram[0] & 0b1011_0000 == packet::LONG_HEADER_FORM;
+				assert!(from == Side::Server && initial && datagram.len() >= usize::from(INITIAL_MTU));
+			}
+			lost
+		}));
+	}
+	assert!(sent > 15, "a scheduled loss never happened");
+}
+
+/// An endpoint without connection IDs of its own, which serves and dials
+fn endpoint_without_cids() -> Endpoint {
+	// Multipath refuses zero-length CIDs
+	let mut server = dialing_server_config();
+	one_path(&mut server.transport);
+	Endpoint::new(
+		endpoint::Config {
+			server: Some(server),
+			cid_generator: Some(Arc::new(|| Box::new(RandomConnectionIdGenerator::new(0)))),
+			..Default::default()
+		},
+		true,
+	)
+	.unwrap()
+}
+
+/// Steps the pair until the client's connection `ch` drained
+fn drive_client_drained(pair: &mut Pair, ch: ConnectionHandle) {
+	while !pair.client.lifecycle.contains(&(ch, Lifecycle::Drained)) {
+		pair.step();
+		pair.time = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup())
+			.expect("the close timer is armed")
+			.max(pair.time);
+	}
+}
+
+/// Asserts a PING from the server's `server_ch` still reaches the client's `client_ch`
+fn assert_client_hears(pair: &mut Pair, client_ch: ConnectionHandle, server_ch: ConnectionHandle) {
+	let before = pair.client_conn_mut(client_ch).stats().frame_rx.ping;
+	pair.server_conn_mut(server_ch).ping();
+	pair.drive();
+	assert_eq!(pair.client_conn_mut(client_ch).stats().frame_rx.ping, before + 1);
+}
+
+/// A connection without connection IDs that ends leaves the route a redial of the same address
+/// took over while it drained (<https://github.com/moq-dev/moq/issues/13967>).
+#[test]
+fn drained_connection_keeps_the_route_of_its_redial() {
+	let _guard = subscribe();
+	let server = Endpoint::new(
+		endpoint::Config {
+			server: Some(server_config()),
+			..Default::default()
+		},
+		true,
+	)
+	.unwrap();
+	let mut pair = Pair::new_from_endpoint(endpoint_without_cids(), server);
+	let (first, _) = pair.connect_with(one_path_client_config());
+	let now = pair.time;
+	pair.client_conn_mut(first)
+		.close(now, VarInt::from_u32(0), String::new());
+	pair.drive_client();
+	assert!(!pair.client.lifecycle.contains(&(first, Lifecycle::Drained)));
+
+	let second = pair.begin_connect(one_path_client_config());
+	drive_client_drained(&mut pair, first);
+	pair.drive();
+	let server_ch = pair.server.assert_accept();
+	pair.finish_connect(second, server_ch);
+	assert_client_hears(&mut pair, second, server_ch);
+}
+
+/// An incoming connection without connection IDs that ends leaves the route of the outgoing one
+/// to the same peer (<https://github.com/moq-dev/moq/issues/13967>).
+#[test]
+fn drained_incoming_connection_keeps_the_route_of_an_outgoing_one() {
+	let _guard = subscribe();
+	let server = Endpoint::new(
+		endpoint::Config {
+			server: Some(dialing_server_config()),
+			..Default::default()
+		},
+		true,
+	)
+	.unwrap();
+	let mut pair = Pair::new_from_endpoint(endpoint_without_cids(), server);
+	let (outgoing, server_ch) = pair.connect_with(one_path_client_config());
+
+	let config = one_path_client_config();
+	let dial = Dial {
+		config: &config,
+		remote: pair.client.addr,
+		server_name: "localhost",
+	};
+	let (dialed, conn) = pair.server.connect(pair.time, dial).unwrap();
+	pair.server.connections.insert(dialed, conn);
+	pair.drive();
+	let incoming = pair.client.assert_accept();
+	assert_established(pair.client_conn_mut(incoming));
+
+	let now = pair.time;
+	pair.client_conn_mut(incoming)
+		.close(now, VarInt::from_u32(0), String::new());
+	drive_client_drained(&mut pair, incoming);
+	assert_client_hears(&mut pair, outgoing, server_ch);
 }

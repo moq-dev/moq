@@ -2847,6 +2847,16 @@ impl<R: Route> Conn<R> {
 			// ServerHello and a Handshake flight apart, and has none left when one is lost again.
 			self.requeue_crypto(SpaceId::Initial);
 			self.requeue_crypto(SpaceId::Handshake);
+			// Initial CRYPTO already declared lost leaves that space nothing in flight to time out,
+			// and Handshake packets the peer cannot open yet can fill the window ahead of it, so
+			// one of the probes must be its own. Discarding the Initial keys emptied its queue.
+			if space == SpaceId::Handshake
+				&& !self.spaces[SpaceId::Initial].pending.crypto.is_empty()
+				&& let Some((initial, handshake)) = self.paths[path].spaces.handshake_mut()
+			{
+				initial.loss_probes = initial.loss_probes.saturating_add(1);
+				handshake.loss_probes -= count - 1;
+			}
 		}
 		let p = &mut self.paths[path];
 		p.probe_when_heard = space == SpaceId::Data
