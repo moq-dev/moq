@@ -246,13 +246,118 @@ async fn the_send_estimate_follows_the_serving_session() {
 	assert_eq!(connection.transport(), Some(crate::Transport::WebSocket));
 }
 
+use std::hash::{Hash, Hasher};
+
 use klaw::{Disabled, Explore, Fair, Machine, Property};
 use moq_net::reconnect::model::{Event, Model, Write};
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(PartialEq, Eq)]
 struct Connection {
 	policy: Model,
 	state: State<usize, (), usize>,
+}
+
+impl Clone for Connection {
+	fn clone(&self) -> Self {
+		Self {
+			policy: self.policy.clone(),
+			state: self.state.clone(),
+		}
+	}
+
+	/// In place, as a search copies a state for each step it takes from it.
+	fn clone_from(&mut self, source: &Self) {
+		let Self { policy, state } = source;
+		self.policy.clone_from(policy);
+		self.state.clone_from(state);
+	}
+}
+
+/// A search hashes every state it generates, one small field at a time, and klaw's hasher is
+/// compiled unoptimized into this crate (kixel-ai/klaw#83). So collect the fields and digest them
+/// once, in a dependency that is optimized.
+impl Hash for Connection {
+	fn hash<H: Hasher>(&self, state: &mut H) {
+		let Self { policy, state: driver } = self;
+		let mut fields = Fields::default();
+		policy.hash(&mut fields);
+		driver.hash(&mut fields);
+		state.write(fields.digest().as_ref());
+	}
+}
+
+/// What a value hashes, in order: each integer as a byte, or as [`Fields::WIDE`] and a word when
+/// it does not fit one. No two sequences of integers collect alike.
+struct Fields {
+	bytes: [u8; Self::MAX],
+	len: usize,
+	words: [[u8; 8]; Self::MAX_WIDE],
+	wide: usize,
+}
+
+impl Default for Fields {
+	fn default() -> Self {
+		Self {
+			bytes: [0; Self::MAX],
+			len: 0,
+			words: [[0; 8]; Self::MAX_WIDE],
+			wide: 0,
+		}
+	}
+}
+
+impl Fields {
+	// Past any state here; one that outgrows them panics.
+	const MAX: usize = 256;
+	const MAX_WIDE: usize = 32;
+	const WIDE: u8 = u8::MAX;
+
+	fn digest(&self) -> rind::digest::Digest {
+		let mut digest = rind::digest::Context::new(&rind::digest::SHA256);
+		digest.update(&self.bytes[..self.len]);
+		// The bytes say how many words follow, so only one split of the two fits any length.
+		digest.update(self.words[..self.wide].as_flattened());
+		digest.finish()
+	}
+}
+
+impl Hasher for Fields {
+	fn write(&mut self, bytes: &[u8]) {
+		for &byte in bytes {
+			self.write_u8(byte);
+		}
+	}
+
+	fn write_u8(&mut self, value: u8) {
+		self.write_u64(value.into());
+	}
+
+	fn write_u16(&mut self, value: u16) {
+		self.write_u64(value.into());
+	}
+
+	fn write_u32(&mut self, value: u32) {
+		self.write_u64(value.into());
+	}
+
+	fn write_u64(&mut self, value: u64) {
+		self.bytes[self.len] = if value < Self::WIDE as u64 {
+			value as u8
+		} else {
+			self.words[self.wide] = value.to_le_bytes();
+			self.wide += 1;
+			Self::WIDE
+		};
+		self.len += 1;
+	}
+
+	fn write_usize(&mut self, value: usize) {
+		self.write_u64(value as u64);
+	}
+
+	fn finish(&self) -> u64 {
+		unreachable!("only collects")
+	}
 }
 
 impl std::fmt::Debug for Connection {

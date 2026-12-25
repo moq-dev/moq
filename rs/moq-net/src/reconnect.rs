@@ -479,7 +479,7 @@ enum Step<A, E, H> {
 /// The policy owns all ordering, including polls that emit more than one action.
 /// S is a watched session, P a pending signature, D the credentials previewed
 /// for a probe. The environment supplies their observations and consumes effects.
-#[cfg_attr(feature = "test-support", derive(Clone, PartialEq, Eq, Hash))]
+#[cfg_attr(feature = "test-support", derive(Clone, PartialEq, Eq))]
 struct Core<A, E, S, P, D, C> {
 	io: C,
 	retry_from_startup: bool,

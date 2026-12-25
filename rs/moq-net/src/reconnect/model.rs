@@ -7,6 +7,8 @@
 //! jitter, redirect-loop scoring and multi-address walks separately.
 
 use super::*;
+use std::hash::{Hash, Hasher};
+use std::sync::LazyLock;
 
 const A: &str = "https://relay.test/a";
 /// The other destination allowed by the same-host policy.
@@ -105,11 +107,12 @@ enum Life {
 enum Notice {
 	#[default]
 	Waiting,
-	Received(&'static str),
+	/// A GOAWAY naming this one of [`ENDPOINTS`].
+	Received(usize),
 	Handled,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 struct Link {
 	life: Life,
 	silent: bool,
@@ -119,6 +122,32 @@ struct Link {
 	synced: bool,
 	/// Closed for lack of capacity.
 	busy: bool,
+}
+
+/// As one word, as a search hashes both links of every state it generates.
+impl Hash for Link {
+	fn hash<H: Hasher>(&self, state: &mut H) {
+		let Self {
+			life,
+			silent,
+			accepted,
+			notice,
+			idle,
+			synced,
+			busy,
+		} = *self;
+		let notice = match notice {
+			Notice::Waiting => 0,
+			Notice::Handled => 1,
+			Notice::Received(uri) => 2 + uri,
+		};
+		let flags = usize::from(silent)
+			| usize::from(accepted) << 1
+			| usize::from(idle) << 2
+			| usize::from(synced) << 3
+			| usize::from(busy) << 4;
+		state.write_usize(flags | (life as usize) << 5 | notice << 8);
+	}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
@@ -135,14 +164,14 @@ impl From<Failure> for Failed {
 	}
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
 	Fixed,
 	Dials,
 	Direct,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct World {
 	links: [Link; SESSIONS],
 	mode: Mode,
@@ -165,7 +194,7 @@ impl Sessions<usize> for World {
 	fn goaway(&self, id: &usize, _: &kio::Waiter) -> Poll<crate::Result<goaway::Goaway>> {
 		let link = self.links[*id];
 		match link.notice {
-			Notice::Received(uri) => Poll::Ready(Ok(goaway::Goaway::redirect(uri))),
+			Notice::Received(uri) => Poll::Ready(Ok(goaway::Goaway::redirect(ENDPOINTS[uri]))),
 			_ if link.life == Life::PeerClosed => Poll::Ready(Err(Error::Closed)),
 			_ => Poll::Pending,
 		}
@@ -205,12 +234,51 @@ impl Sessions<usize> for World {
 // The pending question owns its answer, so abandoning it cannot sign a later dial.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Signature {
-	target: &'static str,
+	target: Address,
 	answer: Option<bool>,
 }
 
-impl Signer<Url, Failed, Signature, bool> for World {
-	fn urls(&self) -> Option<&Urls<Url>> {
+/// An address the policy may dial. A search clones and hashes one per state, which as a [`Url`]
+/// costs more than the step that made it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Address {
+	A,
+	B,
+}
+
+impl Address {
+	fn name(self) -> &'static str {
+		match self {
+			Self::A => A,
+			Self::B => B,
+		}
+	}
+}
+
+impl Target for Address {
+	fn url(&self) -> &Url {
+		static URLS: LazyLock<[Url; 2]> =
+			LazyLock::new(|| [Address::A, Address::B].map(|at| at.name().parse().unwrap()));
+		&URLS[*self as usize]
+	}
+	fn fixed(&self) -> bool {
+		false
+	}
+}
+
+impl From<Url> for Address {
+	fn from(url: Url) -> Self {
+		match url.as_str() {
+			A => Self::A,
+			B => Self::B,
+			#[expect(clippy::panic, reason = "the model must never dial a refused address")]
+			_ => panic!("dial to a refused address"),
+		}
+	}
+}
+
+impl Signer<Address, Failed, Signature, bool> for World {
+	fn urls(&self) -> Option<&Urls<Address>> {
 		(self.mode != Mode::Direct).then_some(&Urls::TARGET)
 	}
 	fn probe_jitter(delay: Duration) -> Duration {
@@ -225,22 +293,22 @@ impl Signer<Url, Failed, Signature, bool> for World {
 	fn request(&mut self, url: &Url, _: Option<&Failed>) -> Option<Signature> {
 		assert!(!self.closed);
 		(self.mode == Mode::Dials).then(|| Signature {
-			target: endpoint(url),
+			target: Address::from(url.clone()),
 			answer: None,
 		})
 	}
 	fn answer(&mut self, pending: &Signature, _: &kio::Waiter) -> Poll<Result<Vec<auth::Token>, Failed>> {
 		match pending.answer {
-			Some(true) => Poll::Ready(Ok(vec![pending.target.parse().unwrap()])),
+			Some(true) => Poll::Ready(Ok(vec![pending.target.name().parse().unwrap()])),
 			Some(false) => Poll::Ready(Err(Failed)),
 			None => Poll::Pending,
 		}
 	}
-	fn attempt(&mut self, target: Url, signed: Option<Vec<auth::Token>>) -> (Attempt<Url>, Option<bool>) {
+	fn attempt(&mut self, target: Address, signed: Option<Vec<auth::Token>>) -> (Attempt<Address>, Option<bool>) {
 		let dials = self.mode == Mode::Dials;
 		assert_eq!(signed.is_some(), dials, "unsigned attempt");
 		if let Some(tokens) = signed {
-			assert_eq!(tokens[0].as_str(), target.as_str(), "stale signature");
+			assert_eq!(tokens[0].as_str(), target.name(), "stale signature");
 		}
 		(
 			Attempt {
@@ -264,18 +332,9 @@ impl Signer<Url, Failed, Signature, bool> for World {
 	}
 }
 
-fn endpoint(url: &Url) -> &'static str {
-	match url.as_str() {
-		A => A,
-		B => B,
-		#[expect(clippy::panic, reason = "the model must never dial a refused address")]
-		_ => panic!("dial to a refused address"),
-	}
-}
+type Policy = Core<Address, Failed, usize, Signature, bool, World>;
 
-type Policy = Core<Url, Failed, usize, Signature, bool, World>;
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Flight {
 	Idle,
 	Dial,
@@ -283,17 +342,132 @@ enum Flight {
 }
 
 /// A reconnect policy with deterministic session and signing handles.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(PartialEq, Eq)]
 pub struct Model {
 	core: Policy,
 	// The driver owns these jobs until it sees Abandon or completes them.
 	flight: Flight,
 	// Independent record of the destination assigned by the peer.
-	target: &'static str,
+	target: Address,
 	/// The peer ended the latest walk for lack of capacity before any session was established.
 	busy: bool,
 	reported: bool,
 	misdial: bool,
+}
+
+impl Clone for Model {
+	fn clone(&self) -> Self {
+		Self {
+			core: self.core.clone(),
+			..*self
+		}
+	}
+
+	/// In place, as a search copies a state for each step it takes from it.
+	fn clone_from(&mut self, source: &Self) {
+		let Self {
+			core,
+			flight,
+			target,
+			busy,
+			reported,
+			misdial,
+		} = source;
+		(self.flight, self.target) = (*flight, *target);
+		(self.busy, self.reported, self.misdial) = (*busy, *reported, *misdial);
+		let Core {
+			io,
+			retry_from_startup,
+			config,
+			targets,
+			configured,
+			failure,
+			retry,
+			redirects,
+			phase,
+			walk,
+			established,
+			requested,
+			predecessor,
+			queue,
+		} = core;
+		let to = &mut self.core;
+		to.io = *io;
+		to.config = *config;
+		(to.retry_from_startup, to.established, to.requested) = (*retry_from_startup, *established, *requested);
+		(to.failure, to.walk) = (*failure, *walk);
+		to.targets.clone_from(targets);
+		to.configured.clone_from(configured);
+		to.retry.clone_from(retry);
+		to.redirects.clone_from(redirects);
+		to.predecessor.clone_from(predecessor);
+		match (&mut to.phase, phase) {
+			(Phase::Live(to), Phase::Live(live)) => Live::clone_from(to, live),
+			(to, phase) => *to = phase.clone(),
+		}
+		// Most states have nothing queued.
+		if !(to.queue.is_empty() && queue.is_empty()) {
+			to.queue.clone_from(queue);
+		}
+	}
+}
+
+/// The flags as one word, and no configuration, which nothing changes after [`Model::begin`]: a
+/// search hashes every state it generates. Naming every field keeps a new one from being missed.
+impl Hash for Model {
+	fn hash<H: Hasher>(&self, state: &mut H) {
+		let Self {
+			core,
+			flight,
+			target,
+			busy,
+			reported,
+			misdial,
+		} = self;
+		let Core {
+			io,
+			retry_from_startup,
+			config: _,
+			targets,
+			configured,
+			failure,
+			retry,
+			redirects,
+			phase,
+			walk,
+			established,
+			requested,
+			predecessor,
+			queue,
+		} = core;
+		let World {
+			links,
+			mode,
+			closed,
+			committed,
+		} = io;
+		let flags = usize::from(*reported)
+			| usize::from(*misdial) << 1
+			| usize::from(*retry_from_startup) << 2
+			| usize::from(*established) << 3
+			| usize::from(*requested) << 4
+			| usize::from(*closed) << 5
+			| usize::from(*committed) << 6
+			| usize::from(*busy) << 7;
+		state.write_usize(flags | (*flight as usize) << 8 | (*target as usize) << 10 | (*mode as usize) << 11);
+		for link in links {
+			link.hash(state);
+		}
+		targets.hash(state);
+		configured.hash(state);
+		failure.hash(state);
+		retry.hash(state);
+		redirects.hash(state);
+		phase.hash(state);
+		walk.hash(state);
+		predecessor.hash(state);
+		queue.hash(state);
+	}
 }
 
 impl Model {
@@ -322,12 +496,12 @@ impl Model {
 			closed: false,
 			committed: false,
 		};
-		let mut core = Core::new(config, vec![A.parse().unwrap()], now(), io).unwrap();
+		let mut core = Core::new(config, vec![Address::A], now(), io).unwrap();
 		core.retry_from_startup = core.io.mode == Mode::Direct;
 		Self {
 			core,
 			flight: Flight::Idle,
-			target: A,
+			target: Address::A,
 			busy: false,
 			reported: false,
 			misdial: false,
@@ -571,7 +745,7 @@ impl Model {
 			}
 			Event::Failed => {
 				self.flight = Flight::Idle;
-				self.target = A;
+				self.target = Address::A;
 				core.failed(now(), Failed, Verdict::Retry);
 				return self.poll();
 			}
@@ -588,7 +762,10 @@ impl Model {
 				self.flight = if promoted { Flight::Dial } else { Flight::Idle };
 				return self.poll();
 			}
-			Event::Goaway(id, uri) => core.io.links[id].notice = Notice::Received(uri),
+			Event::Goaway(id, uri) => {
+				let uri = ENDPOINTS.iter().position(|named| *named == uri).unwrap();
+				core.io.links[id].notice = Notice::Received(uri);
+			}
 			Event::Close(id) => core.io.links[id].life = Life::PeerClosed,
 			#[cfg(feature = "_model")]
 			Event::CloseBusy(id) => {
@@ -665,9 +842,12 @@ impl Model {
 				if pred != Some(p.session) {
 					assert!(live.is_some_and(|(_, since)| since < now()), "DirectHandoff");
 				}
-			} else if matches!(uri, A | B) {
-				self.target = uri;
-				self.misdial |= endpoint(&core.targets[0]) != uri;
+			} else if let Some(target) = [Address::A, Address::B]
+				.into_iter()
+				.find(|at| at.name() == ENDPOINTS[uri])
+			{
+				self.target = target;
+				self.misdial |= core.targets[0] != target;
 			}
 			core.io.links[p.session].notice = Notice::Handled;
 		}
@@ -692,13 +872,13 @@ impl Model {
 		assert_eq!(committed, matches!(step, Step::Dial(_)));
 		match step {
 			Step::Dial(dial) => {
-				self.misdial |= endpoint(dial.target()) != self.target;
+				self.misdial |= *dial.target() != self.target;
 				assert!(self.flight == Flight::Idle);
 				self.flight = Flight::Dial;
 				None
 			}
 			Step::Probe(attempt) => {
-				self.misdial |= endpoint(attempt.target()) != self.target;
+				self.misdial |= *attempt.target() != self.target;
 				assert!(self.flight == Flight::Idle);
 				self.flight = Flight::Probe;
 				None
@@ -706,7 +886,7 @@ impl Model {
 			Step::Abandon => {
 				assert!(self.flight != Flight::Idle);
 				if self.flight == Flight::Dial && matches!(core.phase, Phase::Backoff { .. }) {
-					self.target = A;
+					self.target = Address::A;
 				}
 				self.flight = Flight::Idle;
 				None
@@ -749,7 +929,7 @@ impl Model {
 				}
 				Change::Retrying(_) => {
 					if core.configured.is_none() {
-						self.target = A;
+						self.target = Address::A;
 					}
 					Write::Retrying
 				}
@@ -774,7 +954,7 @@ impl Model {
 		}
 		if core.io.mode == Mode::Direct {
 			if matches!(core.phase, Phase::Done)
-				|| core.targets[0].as_str() != A
+				|| core.targets[0] != Address::A
 				|| live.is_some_and(|l| l.probe.is_some())
 			{
 				return Err("DirectPeer");

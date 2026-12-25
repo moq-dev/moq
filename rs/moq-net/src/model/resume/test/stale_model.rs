@@ -24,7 +24,9 @@ use super::*;
 use crate::model::cache;
 use klaw::{Disabled, Explore, Machine};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::result::Result;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A reader's, or a live join's, budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -213,6 +215,24 @@ struct Stale {
 	broken: Option<&'static str>,
 }
 
+/// How many threads replay a wide reader's search. klaw's own want 128 states a level each
+/// (kixel-ai/klaw#88), which suits steps far cheaper than these. `.config/nextest.toml` reserves
+/// as many.
+const THREADS: usize = 4;
+
+type Replayed = Result<(Seen, Option<&'static str>), Disabled>;
+
+thread_local! {
+	/// The states the search has queued, whose steps are yet to be replayed: a level of it at most.
+	static QUEUED: RefCell<Vec<Stale>> = const { RefCell::new(Vec::new()) };
+	/// The histories one step past those, replayed before the search takes them.
+	static AHEAD: RefCell<HashMap<Vec<Op>, Replayed>> = RefCell::default();
+}
+
+fn replay(reader: Budget, first: u64, fault: Fault, events: &[Op]) -> Replayed {
+	kio::clock::sim::run_seeded(0, async { World::new(reader, first, fault).run(events) })
+}
+
 impl Stale {
 	fn new(reader: Budget, first: u64, fault: Fault) -> Self {
 		let mut stale = Self {
@@ -228,11 +248,51 @@ impl Stale {
 	}
 
 	fn replay(&mut self) -> Result<(), Disabled> {
-		let (seen, broken) = kio::clock::sim::run_seeded(0, async {
-			World::new(self.reader, self.first, self.fault).run(&self.events)
-		})?;
+		let ahead = AHEAD.with_borrow_mut(|ahead| ahead.remove(&self.events));
+		let (seen, broken) = match ahead {
+			Some(replayed) => replayed?,
+			None => replay(self.reader, self.first, self.fault, &self.events)?,
+		};
 		(self.seen, self.broken) = (seen, broken);
 		Ok(())
+	}
+
+	/// The other searches are short.
+	fn threaded(&self) -> bool {
+		self.reader == Budget::Wide && self.fault == Fault::None
+	}
+
+	/// Replay every step out of the states queued on [`THREADS`], for [`replay`](Self::replay) to
+	/// take.
+	fn replay_queued() {
+		let mut histories = Vec::new();
+		let mut steps = Vec::new();
+		for state in QUEUED.take() {
+			state.enabled(&mut steps);
+			histories.extend(steps.drain(..).map(|step| {
+				let mut next = state.clone();
+				next.events.push(step);
+				next
+			}));
+		}
+		let next = AtomicUsize::new(0);
+		let work = || {
+			std::iter::from_fn(|| histories.get(next.fetch_add(1, Ordering::Relaxed)))
+				.map(|state| {
+					let replayed = replay(state.reader, state.first, state.fault, &state.events);
+					(state.events.clone(), replayed)
+				})
+				.collect::<Vec<_>>()
+		};
+		std::thread::scope(|scope| {
+			let others: Vec<_> = (1..THREADS).map(|_| scope.spawn(work)).collect();
+			AHEAD.with_borrow_mut(|ahead| {
+				ahead.extend(work());
+				for other in others {
+					ahead.extend(other.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
+				}
+			});
+		});
 	}
 }
 
@@ -359,11 +419,10 @@ impl World {
 			}
 		};
 		world.read();
-		world.observe();
 		world
 	}
 
-	fn run(mut self, events: &[Op]) -> Result<(Seen, Option<&'static str>), Disabled> {
+	fn run(mut self, events: &[Op]) -> Replayed {
 		for &event in events {
 			self.seen.saw = Saw::default();
 			self.apply(event)?;
@@ -374,7 +433,6 @@ impl World {
 			if event == Op::Finish && self.seen.ended != Some(Ended::Whole) {
 				self.broken = Some("WholeGroupIsRead");
 			}
-			self.observe();
 		}
 		self.observe();
 		Ok((self.seen, self.broken))
@@ -690,12 +748,16 @@ impl Machine for Stale {
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {
+		// The search checks each new state once, as it queues it.
+		if self.threaded() {
+			QUEUED.with_borrow_mut(|queued| queued.push(self.clone()));
+		}
 		self.broken.map_or(Ok(()), Err)
 	}
 }
 
-impl Explore for Stale {
-	fn events(&self, out: &mut Vec<Op>) {
+impl Stale {
+	fn enabled(&self, out: &mut Vec<Op>) {
 		let seen = &self.seen;
 		if seen.ended.is_some() {
 			return;
@@ -768,6 +830,16 @@ impl Explore for Stale {
 			if !seen.due && !seen.headless {
 				out.push(Op::Finish);
 			}
+		}
+	}
+}
+
+impl Explore for Stale {
+	fn events(&self, out: &mut Vec<Op>) {
+		self.enabled(out);
+		// Nothing is left ahead once the search reaches its next level.
+		if self.threaded() && !out.is_empty() && AHEAD.with_borrow(HashMap::is_empty) {
+			Self::replay_queued();
 		}
 	}
 
@@ -847,13 +919,14 @@ fn search(reader: Budget, first: u64) {
 		]),
 	}
 	let unmet = RefCell::new(goals);
-	klaw::checker(Stale::new(reader, first, Fault::None))
+	let stats = klaw::checker(Stale::new(reader, first, Fault::None))
 		.canonical(|stale: &Stale| {
 			unmet.borrow_mut().retain(|(_, met)| !met(stale));
 			key(stale)
 		})
 		.check()
 		.unwrap_or_else(|err| panic!("{err}"));
+	eprintln!("{stats:?}");
 	let unmet: Vec<_> = unmet.into_inner().into_iter().map(|(name, _)| name).collect();
 	assert!(unmet.is_empty(), "never reached {unmet:?}");
 }
