@@ -181,7 +181,7 @@ test("supports omitted start, live start, and range options from Track.Range", a
 	all.close();
 
 	const live = new Consumer(broadcast.consume().track("thumbnail"), {
-		start: { live: { min: Duration.millis(2500), max: Duration.secs(10) } },
+		start: { live: { min: null, max: Duration.secs(10) } },
 		priority: -5,
 	});
 	expect((await live.next())?.payload).toEqual(bytes("1000"));

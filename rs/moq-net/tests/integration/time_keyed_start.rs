@@ -173,10 +173,7 @@ async fn warmed_first_item(readers: Readers, early: bool) -> String {
 		let remote = holder_at.consume().follow("agent", None).unwrap().available().await;
 		let remote = remote.unwrap().expect("the broadcast resolves");
 		stage.set("the holder reading the group");
-		let join = Range::from(Start::Live {
-			min: Some(Duration::from_secs(30)),
-			max: None,
-		});
+		let join = Range::from(Start::Live { min: None, max: None });
 		let join = Subscription::default().with_ranges([join.with_order(Order::Ascending)]);
 		let mut holder = remote.track("text").unwrap().subscribe(join).await.unwrap();
 		if !early {

@@ -1792,12 +1792,8 @@ mod read_tests {
 		let format = || moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio);
 		let consumer = moq_mux::container::Consumer::new(
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(std::time::Duration::ZERO),
-						max: Some(std::time::Duration::ZERO),
-					},
-				)]),
+				moq_net::track::Subscription::default()
+					.with_ranges([moq_net::track::Range::from(moq_net::track::Start::LATEST)]),
 			),
 			format(),
 		);

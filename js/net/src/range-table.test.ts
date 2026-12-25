@@ -64,7 +64,7 @@ const path = Path.from("room");
 // The origin's identity, which both routes of a switch carry, so the front resumes across them.
 const IDENTITY = Identity.parse("01900000-0000-7000-8000-000000000001");
 
-// Each live join under no max, so only its lag decides what it gets, and history otherwise.
+// Each live join under its max age in milliseconds, 0 for the latest group alone.
 function subscription(ask: Ask): Subscription {
 	const ranges: Range[] = (ask.ranges ?? [{}]).map((range) => ({
 		start:
@@ -72,7 +72,7 @@ function subscription(ask: Ask): Subscription {
 				? undefined
 				: typeof range.start === "number"
 					? BigInt(range.start)
-					: { live: { min: Duration.millis(range.start.live), max: null } },
+					: { live: { min: null, max: Duration.millis(range.start.live) } },
 		end: range.end === undefined ? undefined : BigInt(range.end),
 	}));
 	return everyRange({ ranges }, { order: "ascending" });
@@ -337,6 +337,8 @@ async function run(c: Case, mode: Mode): Promise<boolean> {
 				a.close();
 				if (live) origin.writeTail(c, live);
 				await got.read(clock, reader, want);
+				// A reader that ended may have read everything before the front noticed the first route go.
+				await clock.advance(Duration.millis(500));
 
 				const late = defined(request.active.peek()).track("data").subscribe(subscription(c.read));
 				cleanup.push(() => late.close());
@@ -419,31 +421,40 @@ async function chainOf(clock: Manual, origin: ReturnType<typeof source>, copy: A
 	return { warmCopy, remote };
 }
 
+// The table's groups, 0 to 9 s.
+function plain(): Case {
+	return defined(
+		table.cases.find((c) => c.name === "a time range delivers the groups containing its start and its end"),
+	);
+}
+
 // Each range is answered on its own, through every hop: a cold relay behind a warm one serves a
 // time range its upstream placed from cache, over the wire, while a live join in the same
-// subscription still waits on the warm relay's held upstream. The join's groups follow once it is
-// placed. Mirrors the Rust `chain_serves_a_placed_range_before_its_join`.
+// subscription, reaching past the history the warm relay asked for, still waits on that relay's held
+// upstream. The join's groups follow once it is placed. Mirrors the Rust `chain_serves_a_placed_range_before_its_join`.
 test("range table chain: a placed range is served before its join", async () => {
-	const c = defined(table.cases.find((c) => c.name === "a time range and a live join in one subscription"));
+	const c = plain();
 	const clock = manual();
 	const origin = source();
 	const got = new Got();
 	const cleanup: (() => void)[] = [() => got.close()];
 	try {
 		origin.write(c);
-		const { warmCopy, remote } = await chainOf(clock, origin, c.copy ?? [], cleanup);
+		const held = { start: 1000, end: 2000 };
+		const { warmCopy, remote } = await chainOf(clock, origin, [{ ranges: [held] }], cleanup);
 
 		// Everything the origin sends the warm relay waits, so the join it asks for there stays
 		// unplaced, while the relay answers the TRACK from the copy it holds.
 		warmCopy.server.hold();
-		const reader = remote.track("data").subscribe(subscription(c.read));
+		const read = subscription({ ranges: [held, { start: { live: 3_600_000 } }] });
+		const reader = remote.track("data").subscribe(read);
 		cleanup.push(() => reader.close());
 		await got.read(clock, reader, 0);
 		expect(got.starts(), "the time range waited on the join").toEqual([1000n, 2000n]);
 
 		warmCopy.server.release();
-		await got.read(clock, reader, c.deliver.length);
-		expect(await got.delivered(clock)).toEqual(c.deliver);
+		await got.read(clock, reader, table.groups.length);
+		expect(await got.delivered(clock)).toEqual(table.groups);
 	} finally {
 		for (const close of cleanup.reverse()) close();
 		origin.close();
@@ -456,7 +467,7 @@ test("range table chain: a placed range is served before its join", async () => 
 // the reader holds no group for an older one. Mirrors the Rust
 // `chain_serves_a_placed_range_before_older_history`.
 test("range table chain: a placed range is served before older history", async () => {
-	const c = defined(table.cases.find((c) => c.name === "a time range and a live join in one subscription"));
+	const c = plain();
 	const clock = manual();
 	const origin = source();
 	const got = new Got();

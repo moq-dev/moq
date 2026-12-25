@@ -11,8 +11,8 @@ use super::*;
 /// [`Subscription::ranges`], set via [`Self::update`], are both a **request to the publisher**
 /// and **this subscriber's read filter**. The publisher sees the union across every live
 /// subscriber, but each subscriber reads only the groups its own ranges cover, resolved where
-/// it is served: a live join placed by its [`Start::Live`] lag behind the latest group (or at
-/// the first to arrive, before any exists), again whenever the ranges are replaced.
+/// it is served: a live join at the latest group, or back as far as its [`Start::Live`] max age
+/// reaches (or at the first to arrive, before any exists), again whenever the ranges are replaced.
 ///
 /// A group outside them is held rather than skipped past, so widening them later makes it
 /// available again. Within them, a live join's `max` decides what it still delivers, measured
@@ -201,17 +201,17 @@ impl Republish {
 		let Some(published) = self.published.upgrade() else {
 			return;
 		};
-		let (ranges, since, revision) = {
+		let (ranges, placed, revision) = {
 			let current = preferences.read();
-			let since = since_of(&current, current.ranges().map(|(key, _)| key));
-			(current.ranges().collect::<Vec<_>>(), since, current.revision)
+			let placed = placed_of(&current, current.ranges().map(|(key, _)| key));
+			(current.ranges().collect::<Vec<_>>(), placed, current.revision)
 		};
 		if published.read().revision >= revision {
 			return;
 		}
 		let state = self.state.read();
-		let since = |key: u64| since.get(&key).copied().unwrap_or_default();
-		let window = Window::keyed_since(ranges, since, state.latest_live(), &*state);
+		let placed = |key: u64| placed.get(&key).copied();
+		let window = Window::keyed_placed(ranges, placed, state.latest_live(), &*state);
 		drop(state);
 		let runs = Servable::of(&window, &Arc::default());
 		if let Ok(mut current) = published.write()
@@ -722,7 +722,7 @@ impl Subscriber {
 		let upstream = &state.data.upstream;
 		let named = cursor.filter.window.named();
 		let asks = match upstream.start {
-			FeedStart::Resolved(_) => !upstream.fills_from_start,
+			FeedStart::Resolved { .. } => !upstream.fills_from_start,
 			start => start.key().is_none_or(|start| {
 				start <= groups.start || !upstream.fills_from_start && named.is_some_and(|named| named < start)
 			}),
@@ -1388,9 +1388,6 @@ impl Subscriber {
 			}
 			let window = &cursor.filter.window;
 			let _ = cursor.state.poll(waiter, |state| {
-				if window.is_reaching() {
-					state.watch_join(waiter);
-				}
 				state.watch_places(window.asks(), waiter);
 				Poll::<()>::Pending
 			});
@@ -1459,9 +1456,6 @@ impl Subscriber {
 					match cursor.state.poll(waiter, |state| match scan(state) {
 						true => Poll::Ready(()),
 						false => {
-							if window.is_reaching() {
-								state.watch_join(waiter);
-							}
 							state.watch_places(window.asks(), waiter);
 							Poll::Pending
 						}
@@ -1583,8 +1577,8 @@ impl Subscriber {
 	/// Pending too while a time start waits on the groups held to place it, since where its
 	/// range starts is unknown until then, unless the floor sits at or past that time, as a
 	/// pre-lite-07 wire's start does: the group containing it is out of range then. Likewise
-	/// while a live join waits on its upstream's answer or a group starting to place it: a
-	/// start answered before then names none for it, for good.
+	/// while a live join waits on its upstream's answer to place it: a start answered before
+	/// then names none for it, for good.
 	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "session-only"))]
 	pub(crate) fn poll_start(&mut self, waiter: &kio::Waiter) -> Poll<Option<u64>> {
 		self.poll_start_from(true, waiter)
@@ -1613,15 +1607,12 @@ impl Subscriber {
 		};
 		if unplaced(&cursor.filter) {
 			// Registered before syncing again, so a change placing it after this wakes it, such
-			// as the upstream's answer to the range asked, a live group starting, or a group
-			// placing a time. A closed track places it at once, since nothing more can arrive.
+			// as the upstream's answer to the range asked, or a group placing a time. A closed
+			// track places it at once, since nothing more can arrive.
 			let window = &cursor.filter.window;
 			let closed = cursor
 				.state
 				.poll(waiter, |state| {
-					if window.is_reaching() {
-						state.watch_join(waiter);
-					}
 					state.watch_places(window.asks(), waiter);
 					Poll::<()>::Pending
 				})
@@ -1700,21 +1691,13 @@ impl Subscriber {
 	pub(crate) fn knows_edge(&mut self, waiter: &kio::Waiter) -> bool {
 		match &mut self.inner {
 			Inner::Plain(cursor) => {
-				let known = |state: &TrackState| {
-					let ended = state.outcome.is_final() || state.declared().is_some();
-					match state.data.upstream.edge {
-						EdgeSource::Cache => true,
-						EdgeSource::Answer { answered } => answered || ended,
-						EdgeSource::FirstGroup { .. } => state.largest().is_some() || ended,
-					}
-				};
-				let polled = cursor.state.poll(waiter, |state| match known(state) {
+				let polled = cursor.state.poll(waiter, |state| match state.knows_edge() {
 					true => Poll::Ready(()),
 					false => Poll::Pending,
 				});
 				match polled {
 					Poll::Ready(Ok(())) => true,
-					Poll::Ready(Err(state)) => known(&state),
+					Poll::Ready(Err(state)) => state.knows_edge(),
 					Poll::Pending => false,
 				}
 			}
@@ -2225,19 +2208,14 @@ impl Subscriber {
 		}
 	}
 
-	/// The ranges of `subscription` resolved against this track's cache now, by index: a live
-	/// join added now takes no answer recorded before.
+	/// The ranges of `subscription` resolved against this track's cache now, by index.
 	pub(in super::super) fn resolve_ranges(&self, subscription: &Subscription) -> Vec<Option<Resolved>> {
 		match &self.inner {
 			Inner::Plain(cursor) => {
-				let tick = demand::join_tick();
 				let state = cursor.state.read();
 				let ranges = (0..).zip(subscription.ranges.iter().copied());
-				let joining = |key| match subscription.placed.get(&key) {
-					Some(group) => Joining::At(*group),
-					None => Joining::Since(tick),
-				};
-				Window::keyed_since(ranges, joining, state.latest_live(), &*state).resolved()
+				let placed = |key| subscription.placed.get(&key).copied();
+				Window::keyed_placed(ranges, placed, state.latest_live(), &*state).resolved()
 			}
 			Inner::Resume(..) => Vec::new(),
 		}
@@ -2436,25 +2414,14 @@ impl Subscriber {
 	/// Replace this subscriber's delivery preferences.
 	///
 	/// Stored verbatim; the publisher's max age window is applied to the aggregate, not
-	/// here (see [`Producer::subscription`]). Replaced ranges resolve again here, a live
-	/// join placed behind the latest group now, and widening them offers
-	/// the cached groups they newly cover, even ones that arrived before the groups
+	/// here (see [`Producer::subscription`]). Replaced ranges resolve again here, and widening
+	/// them offers the cached groups they newly cover, even ones that arrived before the groups
 	/// already read. A group read stays read while the ranges hold it; ranges replaced off it
 	/// may forget it, so ranges holding it again may hand it out again, as a new subscription
 	/// would. Returns [`Error::Closed`] if the track already ended; the update is meaningless
 	/// at that point and can usually be ignored.
 	pub fn update(&mut self, subscription: Subscription) -> Result<()> {
-		self.update_stamped(subscription, [])
-	}
-
-	/// [`Self::update`], each live join keyed in `since` noted as added at its tick before the
-	/// window places it: see [`Preferences::stamp`].
-	pub(in super::super) fn update_stamped(
-		&mut self,
-		subscription: Subscription,
-		since: impl IntoIterator<Item = (u64, u64)>,
-	) -> Result<()> {
-		self.replace(subscription, since, true)
+		self.replace(subscription, true)
 	}
 
 	/// [`Self::update`] for a subscription restated whole, as a SUBSCRIBE_UPDATE before
@@ -2463,25 +2430,10 @@ impl Subscriber {
 	/// handed out or reported stays settled.
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn restate(&mut self, subscription: Subscription) -> Result<()> {
-		self.replace(subscription, [], false)
+		self.replace(subscription, false)
 	}
 
-	/// [`Self::restate`], each live join keyed in `since` noted as added at its tick before the
-	/// window places it: see [`Preferences::stamp`].
-	pub(in super::super) fn restate_stamped(
-		&mut self,
-		subscription: Subscription,
-		since: impl IntoIterator<Item = (u64, u64)>,
-	) -> Result<()> {
-		self.replace(subscription, since, false)
-	}
-
-	pub(super) fn replace(
-		&mut self,
-		subscription: Subscription,
-		since: impl IntoIterator<Item = (u64, u64)>,
-		retune: bool,
-	) -> Result<()> {
+	fn replace(&mut self, subscription: Subscription, retune: bool) -> Result<()> {
 		let channel = match &self.inner {
 			Inner::Plain(cursor) => &cursor.subscription,
 			Inner::Resume(resume, _) => resume.subscription(),
@@ -2490,7 +2442,6 @@ impl Subscriber {
 			true => channel.update(subscription)?,
 			false => channel.restate(subscription)?,
 		}
-		channel.stamp(since)?;
 		self.joined();
 		match &mut self.inner {
 			Inner::Plain(cursor) => {
@@ -2537,22 +2488,11 @@ impl Subscriber {
 	/// [`Self::update`] last gave, are keyed by position.
 	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn edit(&mut self, edit: Edit) -> Result<()> {
-		self.edit_stamped(edit, [])
-	}
-
-	/// [`Self::edit`], each live join keyed in `since` noted as added at its tick before the
-	/// window places it: see [`Preferences::stamp`].
-	pub(in super::super) fn edit_stamped(
-		&mut self,
-		edit: Edit,
-		since: impl IntoIterator<Item = (u64, u64)>,
-	) -> Result<()> {
 		let channel = match &self.inner {
 			Inner::Plain(cursor) => &cursor.subscription,
 			Inner::Resume(resume, _) => resume.subscription(),
 		};
 		channel.edit(edit)?;
-		channel.stamp(since)?;
 		self.joined();
 		match &mut self.inner {
 			Inner::Plain(cursor) => {

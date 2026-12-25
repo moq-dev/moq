@@ -38,9 +38,9 @@ impl Machine for Fold {
 				Err("MissingDemand")
 			};
 		};
-		let window = Window::keyed_since(
+		let window = Window::keyed_placed(
 			(0..).zip(combined.ranges),
-			|id| combined.placed.get(&id).copied().map(Joining::At).unwrap_or_default(),
+			|id| combined.placed.get(&id).copied(),
 			Some(2),
 			&Unheld,
 		);
@@ -102,10 +102,7 @@ impl Explore for Fold {
 						None,
 					));
 					for max in [Some(Duration::ZERO), Some(Duration::from_secs(1)), None] {
-						let start = Start::Live {
-							min: Some(Duration::ZERO),
-							max,
-						};
+						let start = Start::live(max);
 						out.push((Range { start, ..range }, Some(key)));
 					}
 				}

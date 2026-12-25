@@ -17,7 +17,7 @@ Decided 2026-12-24 (maintainer, deliberate exception to the 2026-12-23 `js/net` 
 - Add a deterministic manual-clock exact-RTT test suite in `js/net` (e.g., `js/net/src/startup_rtts.test.ts`) mirroring `rs/moq-net/tests/integration/startup_rtts.rs` (added in [#11530](https://github.com/moq-dev/moq/pull/11530) and extended in [#13238](https://github.com/moq-dev/moq/pull/13238)) over `MockTransport`:
   - **`lite-07` first flight (`lite07_asks_in_the_first_flight`)**: the client's first `ANNOUNCE_REQUEST` goes out before the server's `SETUP` or `AUTH_OK` can arrive (`< 1` RTT).
   - **IETF `SUBSCRIBE` in 1 RTT (`ietf_subscribe_takes_one_round_trip`)**: for `moq-transport-18`, `-20`, `-22`, and `-23`, `SUBSCRIBE` completes within 1 RTT even while the server's `SETUP` is still in flight.
-  - **Direct cold connect and warm relay join (`lite07_warm_join_through_a_relay`)**: assert exact `connected`, `discovered`, `catalog`, and `media` RTT counts matching `rs/moq-net/tests/integration/startup_rtts.rs` on current `main` (note: once [drop-lite-07-min-age.md](/quest/0.22.0/drop-lite-07-min-age.md) lands, warm relay joins drop from `RTT * 4 + UPLINK * 2` to 0 uplink RTTs, so match current `main`'s exact Rust numbers). Include a direct cold-connect call-startup case mirroring [#13597](https://github.com/moq-dev/moq/issues/13597)'s `cold-connect-200` path (connect, announce/discover, catalog, audio subscribe -> first frame).
+  - **Direct cold connect and warm relay join (`lite07_warm_join_through_a_relay`)**: assert exact `connected`, `discovered`, `catalog`, and `media` RTT counts matching `rs/moq-net/tests/integration/startup_rtts.rs` on current `main` (note: [#13632](https://github.com/moq-dev/moq/pull/13632) dropped warm relay joins from `RTT * 4 + UPLINK * 2` to 0 uplink RTTs). Include a direct cold-connect call-startup case mirroring [#13597](https://github.com/moq-dev/moq/issues/13597)'s `cold-connect-200` path (connect, announce/discover, catalog, audio subscribe -> first frame).
 - Run the new tests before changing code and record the exact RTT breakdown ("Explain the number") showing where `js/net` spends extra round trips relative to `rs/moq-net`.
 
 ### 2. Isolate and eliminate `js/net`'s extra startup round trips
@@ -46,6 +46,6 @@ Public API: none (behavior-only fix). Wire: none.
 ## Related
 
 - [moq-dev/web-transport#706](https://github.com/moq-dev/web-transport/issues/706) - upstream `@moq/web-transport` `Server` subprotocol selection (transport-layer portion of direct-row delay; out of scope here)
-- [Stop using Min Age on moq-lite-07 and delete relay join-placement state](/quest/0.22.0/drop-lite-07-min-age.md) - removes warm relay live-join uplink RTTs on both Rust and JS
+- [Stop using Min Age on moq-lite-07 and delete relay join-placement state](https://github.com/moq-dev/moq/pull/13632) - removed warm relay live-join uplink RTTs on both Rust and JS
 - [Answer lite-07 ANNOUNCE_REQUEST before auth verdict](/quest/0.23/lite-answer-before-auth-verdict.md) - `0.23` wire-level server optimization separate from matching Rust's `0.22.0` RTTs
 - [Retire hand-written JS protocol port](/quest/0.23/rust2-wasm/retire-js-protocol-port.md) - `0.23` cutover; this `0.22.0` fix is an explicit exception due to measured cold-connect speech loss

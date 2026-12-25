@@ -267,7 +267,7 @@ impl<'a> Reader<'a> {
 	/// still wait out a full queue for [`DRAIN`]. A group cut by a dead session starts over on the next.
 	async fn live(&self, track: &moq_net::track::Consumer, publication: Publication) -> Result<(), moq_net::Error> {
 		let join = Range::from(Start::Live {
-			min: Some(Duration::ZERO),
+			min: None,
 			max: Some(BUDGET),
 		});
 		let mut groups = track.subscribe(Subscription::default().with_ranges([join])).await?;

@@ -329,7 +329,7 @@ describe("Truck control", () => {
 		while (!broadcast) broadcast = await request.active.changed();
 		const track = broadcast.track("control");
 		const reader = track
-			.subscribe({ ranges: [{ start: { live: { min: HEARTBEAT, max: HEARTBEAT } }, order: "ascending" }] })
+			.subscribe({ ranges: [{ start: { live: { min: null, max: HEARTBEAT } }, order: "ascending" }] })
 			.ordered();
 		const read = async () => {
 			const frame = await reader.readFrame();

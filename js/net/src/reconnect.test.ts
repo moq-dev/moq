@@ -79,7 +79,7 @@ class Call implements Disposable {
 		const reader = defined(call.#following.active.peek())
 			.track("audio")
 			// Skips nothing, so every frame written is read.
-			.subscribe({ ranges: [{ start: { live: { min: Duration.ZERO, max: null } } }] })
+			.subscribe({ ranges: [{ start: { live: { min: null, max: null } } }] })
 			.ordered();
 		void (async () => {
 			for (;;) {

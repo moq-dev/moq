@@ -17,10 +17,7 @@ impl Shed {
 		track.await_edge();
 		track.request_start(Some(0)).unwrap();
 		let live = |max: Option<u64>| lite::Range {
-			start: Some(lite::Anchor::Live {
-				min: Some(Duration::ZERO),
-				max: max.map(Duration::from_millis),
-			}),
+			start: Some(lite::Anchor::live(max.map(Duration::from_millis))),
 			..lite::Range::OPEN
 		};
 		let (mut run, mut writer, log) = lite07_run_ranges(&track, &[live(asked)]);
@@ -60,13 +57,16 @@ impl Shed {
 			lite::SubscribeResponse::Drop(drop) if drop.groups == (1..2) => Some(None),
 			_ => None,
 		});
+		// A narrowing retune may tighten the verdict; with none it names exactly what was asked.
+		let narrowest = asked.into_iter().chain(self.retuned.iter().flatten().copied()).min();
+		let narrowed = narrowest.map(Duration::from_millis);
 		match (asked, drop.expect("missing verdict")) {
-			(None, None) => {}
-			// A narrowing retune may tighten the verdict; with none it names exactly what was asked.
-			(Some(limit), Some(named)) if self.retuned.iter().flatten().any(|&max| max < limit) => {
-				assert!(named <= Duration::from_millis(limit), "{self:?}: {answered:?}")
+			// With no finite max age left to name, the group is dropped under none.
+			(_, None) if self.retuned.last().unwrap_or(&asked).is_none() => {}
+			(Some(limit), Some(named)) if narrowest == Some(limit) => {
+				assert_eq!(Some(named), narrowed, "{self:?}: {answered:?}")
 			}
-			(Some(limit), Some(named)) => assert_eq!(named, Duration::from_millis(limit), "{self:?}: {answered:?}"),
+			(_, Some(named)) if narrowed.is_some_and(|narrowest| named <= narrowest) => {}
 			_ => panic!("wrong verdict for {self:?}: {answered:?}"),
 		}
 	}

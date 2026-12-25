@@ -307,7 +307,7 @@ function serve(origin: Producer, source: BroadcastProducer, cost: bigint): () =>
 /** Two routes of one identity, the cheaper serving, each with its copy of the track. */
 async function routes(
 	standby: boolean,
-	prefs: track.Subscription = { ranges: [{ start: { live: { min: Duration.ZERO, max: null } } }] },
+	prefs: track.Subscription = { ranges: [{ start: { live: { min: null, max: null } } }] },
 ) {
 	const clock = manual();
 	const origin = new Producer({ standby });
@@ -509,7 +509,7 @@ test.each(["", "room"])(
 		await clock.advance(Duration.ZERO);
 		const sub = defined(request.active.peek())
 			.track("video")
-			.subscribe({ ranges: [{ start: { live: { min: Duration.ZERO, max: null } } }] });
+			.subscribe({ ranges: [{ start: { live: { min: null, max: null } } }] });
 		cleanups.push(() => sub.close());
 		await clock.advance(Duration.millis(10));
 		expect({ at, asked: asked.length }).toEqual({ at, asked: 1 });

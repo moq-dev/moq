@@ -5,8 +5,9 @@
 //! Group 6000 is retracted, and the newest, 7000, declares no end. It also lists an untimed,
 //! compressed track `spare` and a datagram track `clock`. The subscriber checks, in order, on one session: the TRACKS listing, a time
 //! range, a multi-range subscription, a group fetch, a range across the retracted group, the
-//! latest group, a live join two seconds behind the live edge, a SUBSCRIBE_UPDATE widening it,
-//! a refresh, the listing's removals, and the track's declared end.
+//! latest group, a bounded live join reaching back by its max age, a live join following the live
+//! edge, a SUBSCRIBE_UPDATE widening it, a refresh, the listing's removals, and the track's
+//! declared end.
 //!
 //! The subscriber prints `live`, `tracks`, and `end` on stdout for the harness to pass to the
 //! publisher's stdin, and the harness adds `clean end` once the subscriber's read is clean.
@@ -333,24 +334,29 @@ async fn subscribe(client: moq_tokio::Client, url: url::Url, path: &str) -> anyh
 	drop(latest);
 	eprintln!("lite07 step=latest ok");
 
-	// A live join two seconds behind the live edge (7750): the group containing 5750, then on.
-	let live = range(
-		Start::Live {
-			min: Some(Duration::from_secs(2)),
-			max: None,
-		},
-		None,
-		2,
-		Order::Descending,
-	);
+	// A live join whose max age reaches past every group, however long the earlier steps took.
+	let reaching = Start::Live {
+		min: None,
+		max: Some(Duration::from_secs(3600)),
+	};
+	let seen = drain(
+		remote
+			.subscribe(subscription([range(reaching, Some(LATEST), 0, Order::Ascending)]))
+			.await?,
+	)
+	.await?;
+	ensure!(seen == BTreeSet::from(HISTORY), "max age read {seen:?}");
+	eprintln!("lite07 step=age ok");
+
+	// A live join follows the live edge.
+	let live = range(Start::LATEST, None, 2, Order::Descending);
 	let mut track = remote.subscribe(subscription([live])).await?;
-	let mut seen = BTreeSet::new();
-	while seen.len() < 2 {
-		let mut group = track.recv_group().await?.context("live join ended")?;
-		let start = read(&mut group).await?;
-		ensure!(start == 5000 || start == 7000, "live join delivered group {start}");
-		ensure!(seen.insert(start), "group {start} delivered twice");
-	}
+	let mut group = track.recv_group().await?.context("live join ended")?;
+	ensure!(
+		read(&mut group).await? == LATEST,
+		"live join delivered group {}",
+		group.start
+	);
 	println!("live");
 	let mut group = track.recv_group().await?.context("live join ended")?;
 	ensure!(read(&mut group).await? == LIVE, "live join missed group {LIVE}");
@@ -405,7 +411,7 @@ async fn subscribe(client: moq_tokio::Client, url: url::Url, path: &str) -> anyh
 	);
 	eprintln!("lite07 step=unlisted ok");
 
-	eprintln!("lite07 clean tracks,time,ranges,fetch,skip,latest,live,update,refresh,listing,end,unlisted");
+	eprintln!("lite07 clean tracks,time,ranges,fetch,skip,latest,age,live,update,refresh,listing,end,unlisted");
 	session.close().await?;
 	Ok(())
 }

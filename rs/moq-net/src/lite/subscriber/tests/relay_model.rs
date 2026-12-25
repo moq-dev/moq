@@ -57,8 +57,7 @@ impl Relay {
 		group.finish().unwrap();
 		let mut readers: [Option<track::Subscriber>; 3] = Default::default();
 		let mut budgets = [Some(Duration::from_millis(100)), Some(Duration::from_secs(1)), None];
-		let lag = Some(Duration::from_secs(10));
-		let sub = |max| Subscription::default().with_ranges([track::Range::from(track::Start::Live { min: lag, max })]);
+		let sub = |max| Subscription::default().with_ranges([track::Range::from(track::Start::live(max))]);
 		let mut arrived = None;
 		let mut waiting: [Option<track::Ordered>; 3] = Default::default();
 		let mut stale = [false; 3];
@@ -108,7 +107,10 @@ impl Relay {
 			}
 			assert_eq!(tail.read().covers(0..1), arrived.is_some());
 			let Some(feed) = arrived else { continue };
-			copy.answer_join(0, lag, None, Some(0), Duration::MAX);
+			copy.report_oldest(Some(crate::track::Oldest {
+				group: 0,
+				through: None,
+			}));
 			for (i, max) in budgets.into_iter().enumerate() {
 				let Some(mut reader) = readers[i].take() else { continue };
 				// A recovered group is held, so no reader joining after it is judged stale.

@@ -1827,7 +1827,7 @@ impl Misses {
 		// the live edge or the floor the copy asked for leaves older groups as history only a
 		// reader naming them asked for.
 		let unasked = state.data.upstream.fills_from_start
-			|| !matches!(state.data.upstream.start, super::FeedStart::Resolved(_))
+			|| !matches!(state.data.upstream.start, super::FeedStart::Resolved { .. })
 				&& state.data.upstream.anchors.received()
 				&& named.is_none_or(|named| named >= start);
 		if unasked && start > 0 {
@@ -1997,7 +1997,7 @@ impl Misses {
 		let first = judged_to.saturating_add(1).max(low);
 		let start = state.data.upstream.start.key().unwrap_or(0);
 		let unasked = state.data.upstream.fills_from_start
-			|| !matches!(state.data.upstream.start, super::FeedStart::Resolved(_))
+			|| !matches!(state.data.upstream.start, super::FeedStart::Resolved { .. })
 				&& state.data.upstream.anchors.received()
 				&& named.is_none_or(|named| named >= start);
 		if unasked && start > 0 && first < start {
@@ -3164,7 +3164,7 @@ impl TrackState {
 	pub(super) fn fills_below(&self, named: Option<u64>) -> Option<u64> {
 		let upstream = &self.data.upstream;
 		let start = match upstream.start {
-			super::FeedStart::Resolved(start) => start,
+			super::FeedStart::Resolved { start, .. } => start,
 			super::FeedStart::Declared(start) if named.is_some_and(|named| named < start) => start,
 			_ => return None,
 		};
@@ -3354,9 +3354,11 @@ impl TrackState {
 			}
 		}
 		// The upstream accounted for a received stale run, so the feed brings none of it unless
-		// a new upstream subscription supersedes the run.
+		// a new upstream subscription supersedes the run. Where only the feed's re-offer reaches
+		// what a budget left out, a wider reader's budget has the upstream send it again.
+		let reoffered = self.data.upstream.fills_from_start && !fetch;
 		for (run, given) in self.data.drops.map.overlapping(&hole) {
-			if given.stale_budget().is_some() {
+			if given.stale_budget().is_some() && !reoffered {
 				let run = run.start.max(hole.start)..run.end.min(hole.end);
 				rest.remove(run.clone());
 				out.never.insert(run);

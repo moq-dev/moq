@@ -156,9 +156,10 @@ impl Slot {
 						let read = async {
 							if self.media() {
 								// Replaying the full delay budget at each rejoin would dominate latency and throughput.
+								let [video, audio] = [broadcast.track("video")?, broadcast.track("audio")?];
 								tokio::try_join!(
-									drain_track(broadcast.track("video")?, Duration::ZERO, config.max_delay(), &stats),
-									drain_track(broadcast.track("audio")?, Duration::ZERO, config.max_delay(), &stats)
+									drain_track(from_latest(&video, track::Order::Descending), &stats),
+									drain_track(from_latest(&audio, track::Order::Descending), &stats)
 								)?;
 							} else {
 								lossless(broadcast.track("chat")?, &mut sequence).await?;
@@ -203,18 +204,20 @@ async fn bursts(chat: track::Producer, burst: u64, published: &Published) -> any
 	}
 }
 
+/// Every group from the latest on, without replaying those retained before it.
+async fn from_latest(source: &track::Consumer, order: track::Order) -> anyhow::Result<track::Ordered> {
+	let asking = |start| track::Subscription::default().with_ranges([track::Range::from(start).with_order(order)]);
+	let mut reader = source.subscribe(asking(track::Start::LATEST)).await?.ordered();
+	if let Some(latest) = reader.largest().await {
+		reader.update(asking(track::Start::Time(latest.group)))?;
+	}
+	Ok(reader)
+}
+
 async fn lossless(source: track::Consumer, sequence: &mut Sequence<'_>) -> anyhow::Result<()> {
 	let stats = sequence.stats;
 	let _active = Gauge::inc(&stats.subscriptions);
-	let range = track::Range::from(track::Start::Live {
-		min: Some(Duration::ZERO),
-		max: None,
-	})
-	.with_order(track::Order::Ascending);
-	let mut reader = source
-		.subscribe(track::Subscription::default().with_ranges([range]))
-		.await?
-		.ordered();
+	let mut reader = from_latest(&source, track::Order::Ascending).await?;
 
 	let mut established = None;
 	while let Some(item) = reader.next_item().await? {

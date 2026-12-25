@@ -2587,7 +2587,7 @@ async fn audio_block_duration_overrides_the_default() {
 /// A subscription to a track's whole history, from its first group.
 fn replay() -> moq_net::track::Subscription {
 	moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(moq_net::track::Start::Live {
-		min: Some(std::time::Duration::from_secs(3600)),
+		min: None,
 		max: Some(std::time::Duration::from_secs(3600)),
 	})
 	.with_order(moq_net::track::Order::Ascending)])

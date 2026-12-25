@@ -434,11 +434,7 @@ async fn place_time(ask: Ask) {
 
 	// A live reader keeps the copy up without asking for history, which would fill the evicted
 	// groups back in. The copy expires all but the newest group.
-	let mut first = history(track::Range::from(track::Start::Live {
-		min: Some(Duration::ZERO),
-		max: None,
-	}))
-	.await;
+	let mut first = history(track::Range::from(track::Start::Live { min: None, max: None })).await;
 	support::harness::subscribed(&track).await;
 	let mut written: Vec<_> = (0..5).map(|n| write(n * 5)).collect();
 	for _ in 0..5 {

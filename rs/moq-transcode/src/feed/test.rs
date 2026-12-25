@@ -87,6 +87,44 @@ async fn a_cold_start_keeps_a_whole_cached_gop_for_a_slow_rung() {
 	assert_eq!(read_group(&mut slow).await, (0, 60, true), "the slow rung lost the GOP");
 }
 
+/// A cold start decodes from the latest group, however recent the cached ones below it, and
+/// keeps every later one until a budget from the live edge no longer reaches below the join.
+#[tokio::test(start_paused = true)]
+async fn a_cold_start_never_decodes_below_its_join() {
+	let source = moq_net::broadcast::Info::default().produce();
+	let track = source
+		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
+		.unwrap();
+	let group = |first: u64| {
+		let group = media_group(&track, Open::Append, frames(first, 2));
+		group.finish_at((first + 2) * FRAME).unwrap();
+	};
+	let asked = || track.subscription().expect("the feed's subscription").ranges.to_vec();
+	// Each a fraction of the budget behind the next.
+	for first in [0, 2, 4] {
+		group(first);
+	}
+	let feed = feed(&source);
+	let mut listener = feed.listen();
+	assert_eq!(read_group(&mut listener).await, (4 * FRAME, 2, true));
+	assert_eq!(asked(), asking(Start::Time(4 * FRAME)).ranges.to_vec());
+
+	group(6);
+	assert_eq!(read_group(&mut listener).await, (6 * FRAME, 2, true));
+	assert_eq!(asked(), asking(Start::Time(4 * FRAME)).ranges.to_vec());
+
+	tokio::time::advance(SUPERSEDED).await;
+	for first in [8, 10] {
+		group(first);
+		assert_eq!(read_group(&mut listener).await, (first * FRAME, 2, true));
+		let budgeted = Start::Live {
+			min: None,
+			max: Some(SUPERSEDED),
+		};
+		assert_eq!(asked(), asking(budgeted).ranges.to_vec());
+	}
+}
+
 /// What the feed says around a source's groups, its frames left out.
 #[derive(Debug, PartialEq)]
 enum Seen {

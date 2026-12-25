@@ -39,9 +39,9 @@ import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { Front } from "./resume.ts";
 import { Reader, Stream } from "./stream.ts";
-import { everyRange, topPolicy, withMax } from "./subscription.test-util.ts";
+import { everyRange, LATEST, topPolicy, withMax } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
-import type { Position, Producer as TrackProducer } from "./track.ts";
+import type { Position, Subscription, Producer as TrackProducer } from "./track.ts";
 import { unwanted } from "./util/demand.ts";
 import { MAX_FRAME_BYTES, SEGMENT_BYTES } from "./util/limits.ts";
 import { withTimeout } from "./util/timeout.ts";
@@ -275,10 +275,10 @@ test.each([Ietf.ALPN.DRAFT_22])("integration: %s carries no subscriber max age",
 	const remote = wireOf(client).consume(Path.from("test"));
 	const subscriber = remote
 		.track("video")
-		.subscribe({ ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.millis(250) } } }] });
+		.subscribe({ ranges: [{ start: { live: { min: null, max: Duration.millis(250) } } }] });
 	const producer = await accepted;
-	// A live join whose groups only the publisher's max age expires.
-	expect(producer.subscription.peek()?.ranges).toEqual([{ start: { live: { min: Duration.ZERO, max: null } } }]);
+	// A live join at the latest group, whatever the reader's max age: the wire has none to carry.
+	expect(producer.subscription.peek()?.ranges).toEqual([LATEST]);
 
 	subscriber.close();
 	remote.close();
@@ -493,28 +493,28 @@ test("integration: lite-07 serves sparse ranges and a live join", async () => {
 
 	const broadcast = publish(origin, Path.from("test"));
 	const producer = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
-	for (let key = 0; key < 10; key++) hooks.appendNext(producer).finish();
+	for (let key = 0; key < 10; key++) {
+		const group = hooks.appendNext(producer);
+		group.writeFrame({ payload: new Uint8Array(1), timestamp: Timestamp.fromMillis(key) });
+		group.finish();
+	}
 
 	const remote = wireOf(client).consume(Path.from("test"));
 	try {
 		const reader = remote
 			.track("video")
-			.subscribe(
-				withMax({
-					// The join starts 2 ms behind the newest group, which starts at 9 ms.
-					delay: { max: null },
-					order: "ascending",
-					ranges: [
-						{ start: 1n, end: 2n },
-						{ start: { live: { min: Duration.millis(2), max: Duration.ZERO } }, end: 8n },
-					],
-				}),
-			)
+			.subscribe({
+				ranges: [
+					{ start: 1n, end: 2n, order: "ascending" },
+					// The newest group starts at 9 ms, and 7 superseded 6 two milliseconds before it.
+					{ start: { live: { min: null, max: Duration.millis(2) } }, end: 8n, order: "ascending" },
+				],
+			})
 			.ordered();
 		// Covering the ranges ends the subscription upstream, and the read with its window.
 		const got: bigint[] = [];
-		for (let i = 0; i < 4; i++) got.push((await reader.nextGroup())?.start ?? -1n);
-		expect(got).toEqual([1n, 2n, 7n, 8n]);
+		for (let i = 0; i < 5; i++) got.push((await reader.nextGroup())?.start ?? -1n);
+		expect(got).toEqual([1n, 2n, 6n, 7n, 8n]);
 		expect(await reader.nextGroup()).toBeUndefined();
 		reader.close();
 	} finally {
@@ -525,7 +525,7 @@ test("integration: lite-07 serves sparse ranges and a live join", async () => {
 	}
 });
 
-// A publisher starts a zero Min Age live join at its newest group, which may hold no frame yet and
+// A publisher starts a live join at the latest group at its newest one, which may hold no frame yet and
 // so counts neither in the largest it reports nor where the copy resolves the start. The copy keeps
 // the publisher's start, so a reader waiting on each group in sequence starts there rather than
 // waiting below it for groups that never arrive. Mirrors the Rust
@@ -550,10 +550,7 @@ test("integration: lite-07 starts an ordered read at a live join over a frameles
 	const newest = hooks.appendNext(producer);
 
 	const remote = wireOf(client).consume(Path.from("test"));
-	const subscription = withMax({
-		delay: { max: null },
-		ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.ZERO } } }],
-	});
+	const subscription: Subscription = { ranges: [LATEST] };
 	const reader = remote.track("video").subscribe(subscription).ordered();
 	const sibling = remote.track("video").subscribe(subscription);
 	try {
@@ -590,10 +587,7 @@ test("integration: lite-07 joins a late live join at the live edge", async () =>
 	hooks.appendNext(producer).finish();
 
 	const remote = wireOf(client).consume(Path.from("test"));
-	const subscription = withMax({
-		delay: { max: null },
-		ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.ZERO } } }],
-	});
+	const subscription: Subscription = { ranges: [LATEST] };
 	const first = remote.track("video").subscribe(subscription);
 	let late: ReturnType<typeof first.ordered> | undefined;
 	try {

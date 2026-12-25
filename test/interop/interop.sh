@@ -2768,7 +2768,7 @@ run_lite07_pair() {
     local pub="$1" sub="$2" pid subscriber_pid started=$SECONDS from line step why=""
     local name="lite07-$1-$2" broadcast="lite07-$1-$2-$$-$RANDOM"
     local commands="$LOGS/lite07-commands" steps="$LOGS/lite07-steps"
-    local wire=moq-lite-07 want='lite07 clean tracks,time,ranges,fetch,skip,latest,live,update,refresh,listing,end,unlisted'
+    local wire=moq-lite-07 want='lite07 clean tracks,time,ranges,fetch,skip,latest,age,live,update,refresh,listing,end,unlisted'
     local cell=(case=lite07 publisher="$pub" subscriber="$sub" version="$wire" log="$LOGS/$name-sub.log")
     if is_broken "$pub" || is_broken "$sub"; then
         echo "  FAIL  lite07 $pub -> $sub (client unavailable)"

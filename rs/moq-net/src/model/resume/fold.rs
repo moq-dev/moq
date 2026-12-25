@@ -94,11 +94,9 @@ pub(super) struct Mirrored {
 	/// Each non-empty range's staleness budget, counted, so [`Self::widest`] reads it without
 	/// a walk.
 	budgets: BTreeMap<Duration, usize>,
-	/// How each live join range is placed in the reader's own preferences: at the group it was
-	/// already placed at, which each copy is asked to place it at too, or from the join tick it
-	/// was added at, which each copy asked for it places it from: an answer the copy recorded
-	/// since then.
-	pub(super) joining: BTreeMap<u64, Joining>,
+	/// The group each range in the reader's own preferences was already placed at, which each
+	/// copy is asked to place it at too.
+	pub(super) placed: BTreeMap<u64, u64>,
 }
 
 impl Mirrored {
@@ -107,15 +105,15 @@ impl Mirrored {
 		&self.ranges
 	}
 
-	pub(super) fn insert(&mut self, key: u64, range: track::Range, joining: Joining) {
+	pub(super) fn insert(&mut self, key: u64, range: track::Range, placed: Option<u64>) {
 		self.retune(key, range);
-		match (range.join(), joining) {
-			(Some(_), _) | (_, Joining::At(_)) => _ = self.joining.insert(key, joining),
-			(None, Joining::Since(_)) => _ = self.joining.remove(&key),
+		match placed {
+			Some(group) => _ = self.placed.insert(key, group),
+			None => _ = self.placed.remove(&key),
 		}
 	}
 
-	/// Replace the range keyed `key` with `range`, which keeps how it joins.
+	/// Replace the range keyed `key` with `range`, which keeps where it was placed.
 	pub(super) fn retune(&mut self, key: u64, range: track::Range) {
 		if let Some(old) = self.ranges.insert(key, range) {
 			self.uncount(&old);
@@ -130,7 +128,7 @@ impl Mirrored {
 		if let Some(old) = self.ranges.remove(&key) {
 			self.uncount(&old);
 		}
-		self.joining.remove(&key);
+		self.placed.remove(&key);
 	}
 
 	/// Drop every range.
@@ -139,7 +137,7 @@ impl Mirrored {
 		self.policies.clear();
 		self.budgets.clear();
 		// Only bounds memory: every read of an entry goes by a key of `ranges`.
-		self.joining.clear();
+		self.placed.clear();
 	}
 
 	fn uncount(&mut self, range: &track::Range) {
@@ -149,21 +147,9 @@ impl Mirrored {
 		}
 	}
 
-	/// The join tick each live join not yet placed was added at, by key: see
-	/// [`track::Preferences::stamp`].
-	pub(super) fn stamps(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-		self.joining.iter().filter_map(|(key, joining)| match joining {
-			Joining::Since(since) => Some((*key, *since)),
-			Joining::At(_) => None,
-		})
-	}
-
 	/// The group the range keyed `key` was already placed at, if it was.
 	pub(super) fn placed(&self, key: u64) -> Option<u64> {
-		match self.joining.get(&key)? {
-			Joining::At(group) => Some(*group),
-			Joining::Since(_) => None,
-		}
+		self.placed.get(&key).copied()
 	}
 
 	/// The range keyed `key` as a copy asked from `floor` through the exclusive `end` asks for
@@ -204,7 +190,6 @@ impl Mirrored {
 			placed: BTreeMap::new(),
 			cap: None,
 			asks: Vec::new(),
-			joins: Vec::new(),
 		}
 	}
 
@@ -287,7 +272,7 @@ impl Mirrored {
 			..Default::default()
 		};
 		for (key, range) in (0..).zip(&subscription.ranges) {
-			mirrored.insert(key, *range, Joining::default());
+			mirrored.insert(key, *range, None);
 		}
 		mirrored
 	}
@@ -309,8 +294,7 @@ pub(super) fn widens(old: Option<&Cover>, new: Option<&Cover>, span: &std::ops::
 /// A window over the reader's ranges, each under its key, a live join already placed there.
 pub(super) fn mirrored_window(reader: &Mirrored) -> Window {
 	let ranges = reader.ranges.iter().map(|(key, range)| (*key, *range));
-	let joining = |key| reader.joining.get(&key).copied().unwrap_or_default();
-	Window::keyed_since(ranges, joining, None, &Unheld)
+	Window::keyed_placed(ranges, |key| reader.placed(key), None, &Unheld)
 }
 
 fn count<T: Ord>(counts: &mut BTreeMap<T, usize>, value: T) {

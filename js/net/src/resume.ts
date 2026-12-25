@@ -106,13 +106,11 @@ import {
 	type Budget,
 	EMPTY,
 	isEmpty,
-	type Joining,
-	liveMillis,
+	isLive,
 	policyOf,
 	type Resolved,
 	rangesPolicy,
 	rangeTime,
-	SINCE_ZERO,
 	sameSpans,
 	UNHELD,
 	Window,
@@ -1077,7 +1075,6 @@ class Reader implements ResumeSource {
 			(key) => this.#superseded(copy, key) || this.#shell.superseded(key),
 			this.#shell.skipped,
 		);
-		this.#stamp(copy);
 		source.retain();
 		this.#readWhole(copy);
 		this.#markFetch(copy);
@@ -1216,12 +1213,9 @@ class Reader implements ResumeSource {
 	 */
 	#fresh(ranges: readonly track.Range[]): Resolution {
 		const placed = this.#shell.subscription.peek()?.placed;
-		const joining = (key: bigint): Joining => {
-			const at = placed?.get(Number(key));
-			return at === undefined ? SINCE_ZERO : { at };
-		};
 		const keyed = ranges.map((range, index) => [BigInt(index), range] as const);
-		return { from: ranges, placed, window: Window.keyed(keyed, undefined, UNHELD, joining) };
+		const at = (key: bigint) => placed?.get(Number(key));
+		return { from: ranges, placed, window: Window.keyed(keyed, undefined, UNHELD, at) };
 	}
 
 	/**
@@ -1267,7 +1261,7 @@ class Reader implements ResumeSource {
 			if (!at) {
 				// A range the copy left unresolved keeps its time start or live join, which only a copy
 				// can place.
-				const unplaced = (rangeTime(range) ?? 0n) > 0n || liveMillis(range) !== undefined;
+				const unplaced = (rangeTime(range) ?? 0n) > 0n || isLive(range);
 				// Placed as it is: nothing of it waits on a copy.
 				if (!unplaced || isEmpty(range)) placed.push([key, range]);
 				continue;
@@ -1421,7 +1415,6 @@ class Reader implements ResumeSource {
 			// the old one. Mirrors the Rust `Copy::ask_whole`.
 			if (this.#shell.retuned()) copy.sub.update(wire);
 			else hooks.restateSubscriber(copy.sub, wire);
-			this.#stamp(copy);
 		} else {
 			// Its ranges stay as resolved when it closed, but the groups it still holds are picked in
 			// the reader's Group Order: each takes the reader's policy, which keeps where it resolved.
@@ -1439,16 +1432,6 @@ class Reader implements ResumeSource {
 			}
 			if (add.length > 0) hooks.editSubscriber(copy.sub, { retire: [], add, placed });
 		}
-	}
-
-	/**
-	 * Note each live join `copy` is asked for as the reader added it, so an answer the copy recorded
-	 * since places it, even one recorded before this subscription. The copy keys its ranges by
-	 * position, as the reader's are ordered. Mirrors the Rust `Copy::stamp`.
-	 */
-	#stamp(copy: Copy): void {
-		const since = this.#shell.since().map((tick, index) => [BigInt(index), tick] as const);
-		hooks.stampSubscriber(copy.sub, since);
 	}
 
 	/**

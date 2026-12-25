@@ -30,7 +30,7 @@ Add failing regression tests before changing production code (no dependency on u
   - Scenario of [#13531](https://github.com/moq-dev/moq/issues/13531) in `rs/moq-net/src/model/track/test.rs` and `rs/moq-net/src/model/resume/test.rs`: on a track with a finite `max_age` bound and a resumed feed setting `live_floor`, a finite reader whose budget reaches or exceeds `max_age` (either initially or via an intermediate finite widening) skips cached groups below `live_floor` and later widens `Max Delay` to unlimited (`Duration::MAX`). Assert those floor-skipped groups reopen and are delivered (matching a fresh unlimited reader) when not past `max_age`, while groups skipped for `Stale::MaxAge` or drift at the `max_age` bound stay final and widening only to a larger finite budget does not reopen floor-skipped groups.
 - **JS integration and unit tests (`js/net/src/lite/widened_max_age.test.ts`, `js/net/src/track.test.ts`)**:
   - Mirror the deterministic warm-relay and direct/resume `Subscriber` tests in TypeScript, confirming widening `Max Delay` after `#forgetPastBudget` reopens the folded `old` run and delivers group `1000`.
-  - Cover [#13620](https://github.com/moq-dev/moq/issues/13620) (found during [#13611](https://github.com/moq-dev/moq/pull/13611)): a wider second viewer joins and the track finishes just after it joins, confirming it receives every group its max age covers. Retest [#13620](https://github.com/moq-dev/moq/issues/13620) after [#13632](https://github.com/moq-dev/moq/pull/13632) (`drop-lite-07-min-age.md`) lands; if it still fails with a root cause distinct from folded `SUBSCRIBE_OLD` runs, split it out into a separate issue/PR rather than overloading this fix.
+  - Cover [#13620](https://github.com/moq-dev/moq/issues/13620) (found during [#13611](https://github.com/moq-dev/moq/pull/13611)): a wider second viewer joins and the track finishes just after it joins, confirming it receives every group its max age covers. Retest [#13620](https://github.com/moq-dev/moq/issues/13620) now that [#13632](https://github.com/moq-dev/moq/pull/13632) landed; if it still fails with a root cause distinct from folded `SUBSCRIBE_OLD` runs, split it out into a separate issue/PR rather than overloading this fix.
 
 ### 2. Preserve folded `Hole::Old` runs and floor-skipped groups in `Record::skipped` (`rs/moq-net`)
 
@@ -59,10 +59,6 @@ Add failing regression tests before changing production code (no dependency on u
 - Run `just check`, `just api-diff --deny`, and `just test interop --all`.
 
 Public API: none (behavior-only bug fix). Wire: none.
-
-## Required
-
-- [Stop using Min Age on moq-lite-07 and delete relay join-placement state](/quest/0.22.0/drop-lite-07-min-age.md) - removes per-`Min Age` relay join-placement state in `cursor.rs`, `resume/`, and `js/net` before changing live-join fold reopening
 
 ## Closes
 

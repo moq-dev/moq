@@ -13,11 +13,10 @@ struct Keys {
 	/// Every key below this was dropped, so a time below it is placed before every
 	/// group even while none is held.
 	dropped: u64,
-	/// Where a live join with a nonzero lag starts, `None` for nowhere yet.
-	join: Option<Join>,
-	/// The tick of the newest join answer, on a copy that places a live join only from
-	/// its upstream's answer: `join` counts only for a join waiting since before it.
-	answered: Option<u64>,
+	/// How far back a live join reaches, `None` for every group held.
+	reach: Option<Reach>,
+	/// Whether an upstream has yet to say which group is the latest.
+	awaits_latest: bool,
 }
 
 impl Keys {
@@ -57,15 +56,12 @@ impl Holdings for Keys {
 		self.held.range(from..).next().copied()
 	}
 
-	fn join(&self, _: Option<Duration>, _: Option<u64>, _: Duration, since: u64) -> Join {
-		match self.answered {
-			Some(tick) if tick <= since => Join::Unknown,
-			_ => self.join.unwrap_or(Join::Unknown),
-		}
+	fn reach(&self, _end: Option<u64>) -> Reach {
+		self.reach.unwrap_or(Reach::Held(None))
 	}
 
-	fn answers_joins(&self) -> bool {
-		self.answered.is_some()
+	fn awaits_latest(&self, _end: Option<u64>) -> bool {
+		self.awaits_latest
 	}
 
 	fn complete(&self) -> bool {
@@ -98,22 +94,12 @@ impl Holdings for Blind<'_> {
 		self.0.next_start(from)
 	}
 
-	fn join(&self, min: Option<Duration>, end: Option<u64>, budget: Duration, since: u64) -> Join {
-		self.0.join(min, end, budget, since)
+	fn reach(&self, end: Option<u64>) -> Reach {
+		self.0.reach(end)
 	}
 
-	fn answers_joins(&self) -> bool {
-		self.0.answers_joins()
-	}
-
-	fn answered_join(
-		&self,
-		min: Option<Duration>,
-		end: Option<u64>,
-		budget: Duration,
-		since: u64,
-	) -> Option<Option<u64>> {
-		self.0.answered_join(min, end, budget, since)
+	fn awaits_latest(&self, end: Option<u64>) -> bool {
+		self.0.awaits_latest(end)
 	}
 
 	fn complete(&self) -> bool {
@@ -150,19 +136,22 @@ proptest::proptest! {
 		ranges in proptest::collection::vec((0u8..10, 0u64..40, proptest::option::of(0u64..48)), 1..12),
 		ops in proptest::collection::vec((0u8..6, 0u64..48), 0..24),
 		looks_up: bool,
-		join in proptest::option::of(0u64..48),
+		reach in proptest::option::of(0u64..48),
 	) {
-		// Mostly time starts, with some reaching back and some live joins of a small lag or none.
+		// Mostly time starts, with some reaching back and some live joins, a few at the latest group.
 		let to_range = |(kind, start, end): (u8, u64, Option<u64>)| match kind {
 			0 => range(None, end),
-			1 => live((start % 4 < 3).then(|| Duration::from_millis(start % 4)), end),
+			1 => live(Duration::from_millis(start % 4), end),
 			_ => range(time(start), end),
 		};
 		let ranges: Vec<Range> = ranges.into_iter().map(to_range).collect();
 		let mut next_key = ranges.len() as u64;
 		let mut keys = Keys {
 			looks_up,
-			join: join.map(Join::Time),
+			reach: reach.map(|oldest| match oldest {
+				40.. => Reach::Unknown,
+				oldest => Reach::Upstream(oldest),
+			}),
 			..Keys::default()
 		};
 		let mut fast = Window::new(&ranges, None, &keys);
@@ -186,7 +175,11 @@ proptest::proptest! {
 					fast.found(time, answer, &keys);
 					full.found(time, answer, &Blind(&keys));
 				}
-				3 => keys.complete = true,
+				3 => {
+					keys.complete = true;
+					// Nothing more says how far back a join still waiting reaches.
+					keys.reach = keys.reach.filter(|reach| *reach != Reach::Unknown);
+				}
 				// Retire one range and add a time start, placed against what is held now.
 				4 => {
 					let added = [(next_key, range(time(value), None))];
@@ -250,13 +243,10 @@ fn range(start: Option<u64>, end: impl Into<Option<u64>>) -> Range {
 	}
 }
 
-/// A live join `min` behind the live edge, or with no lag limit for `None`.
-fn live(min: impl Into<Option<Duration>>, end: impl Into<Option<u64>>) -> Range {
+/// A live join under `max`, or no limit for `None`.
+fn live(max: impl Into<Option<Duration>>, end: impl Into<Option<u64>>) -> Range {
 	Range {
-		start: Start::Live {
-			min: min.into(),
-			max: None,
-		},
+		start: Start::live(max.into()),
 		end: end.into(),
 		..Default::default()
 	}
@@ -338,10 +328,10 @@ fn time_anchors_name_groups_by_their_starts() {
 	assert_eq!(window.missable(0).next(), Some(5..=u64::MAX), "nothing below its time");
 }
 
-/// A range with no start reaches back to the oldest group, and a live join with no lag
+/// A range with no start reaches back to the oldest group, and a live join with no max age
 /// starts at the latest group, waiting for a first group when there is none.
 #[test]
-fn a_live_join_with_no_lag_starts_at_the_latest_group() {
+fn a_live_join_with_no_max_age_starts_at_the_latest_group() {
 	let keys = Keys::new([0, 33, 66, 99]);
 	let oldest = Window::new(&[Range::ALL], Some(99), &keys);
 	assert_eq!(covered(&oldest, [0, 33, 66, 99]), vec![0, 33, 66, 99]);
@@ -363,90 +353,77 @@ fn a_live_join_with_no_lag_starts_at_the_latest_group() {
 	assert!(window.is_settled());
 }
 
-/// A live join with a lag starts where the holdings measure it: a time resolves as a
-/// time start, history lookup included, and a group starts there. Until they measure it
-/// the join reads nothing.
+/// Any other live join reaches back over every group held, whatever its max age, which alone
+/// gives them up; the deprecated `min` says nothing.
 #[test]
-fn a_live_join_starts_where_the_holdings_place_it() {
-	let join = [live(Duration::from_millis(40), None)];
-	let mut keys = Keys::new([0, 33, 66, 99]);
-	keys.join = Some(Join::Time(59));
-	let window = Window::new(&join, Some(99), &keys);
-	assert_eq!(
-		window.resolved(),
-		[Some(Resolved {
-			start: 33,
-			end: None,
-			floored: true
-		})]
-	);
-	keys.join = Some(Join::Group(66));
-	let window = Window::new(&join, Some(99), &keys);
-	assert_eq!(covered(&window, [0, 33, 66, 99]), vec![66, 99]);
-
-	// A time the groups held can't place is looked up, as a time start is.
-	keys.looks_up = true;
-	keys.join = Some(Join::Time(20));
-	keys.held.remove(&0);
-	let window = Window::new(&join, Some(99), &keys);
-	assert_eq!(window.lookups().collect::<Vec<_>>(), [(20, 0)]);
-
-	keys.looks_up = false;
-	keys.join = None;
-	let mut window = Window::new(&join, Some(99), &keys);
-	assert!(window.is_reaching() && !window.contains(99) && window.resolved() == [None]);
-	assert!(!window.settle(Some(99), &keys), "still nothing to measure it by");
-	keys.join = Some(Join::Group(66));
-	assert!(window.settle(Some(99), &keys));
-	assert!(!window.is_reaching());
-	assert_eq!(window.start(), Some(66));
+fn a_live_join_reaches_back_whatever_its_max_age() {
+	let keys = Keys::new([33, 66, 99]);
+	for min in [None, Some(Duration::ZERO), Some(Duration::from_millis(40))] {
+		for max in [None, Some(Duration::from_millis(40))] {
+			let window = Window::new(&[Start::Live { min, max }.into()], Some(99), &keys);
+			assert_eq!(covered(&window, [0, 33, 66, 99]), vec![0, 33, 66, 99]);
+			assert_eq!(
+				(window.start(), window.budget().at(33)),
+				(None, super::super::budget(max))
+			);
+		}
+		let max = Some(Duration::ZERO);
+		let latest = Window::new(&[Start::Live { min, max }.into()], Some(99), &keys);
+		assert_eq!(covered(&latest, [0, 33, 66, 99]), vec![99]);
+	}
 }
 
-/// On a copy that places a live join only from its upstream's answer, a join reads none
-/// of the groups held, whatever its lag, and takes only an answer recorded after it began
-/// waiting: an answer for an earlier reader proves nothing about the live edge now.
+/// On a copy whose upstream says how far back it reaches, a live join starts at the oldest
+/// group it named, reading nothing until it does.
 #[test]
-fn a_copy_places_a_live_join_only_from_a_fresh_answer() {
-	let mut keys = Keys::new([0, 33, 66, 99]);
-	keys.join = Some(Join::Group(33));
-	for min in [Duration::ZERO, Duration::from_millis(40)] {
-		keys.answered = Some(3);
-		let mut window = Window::keyed_since([(0, live(min, None))], |_| Joining::Since(3), Some(99), &keys);
-		assert!(
-			window.is_reaching() && !window.contains(99),
-			"an answer from before it waited"
-		);
-		assert_eq!(
-			window.joins().collect::<Vec<_>>(),
-			[(Some(min), None, Duration::MAX, 3)]
-		);
-		// One through the reserved last group asks and waits as an unbounded one, as the wire
-		// carries it.
-		let through = Window::keyed_since([(0, live(min, time(u64::MAX)))], |_| Joining::Since(3), Some(99), &keys);
-		assert_eq!(
-			through.joins().collect::<Vec<_>>(),
-			[(Some(min), None, Duration::MAX, 3)]
-		);
+fn a_copy_reaches_back_as_far_as_its_upstream() {
+	let mut keys = Keys::new([66, 99]);
+	keys.reach = Some(Reach::Unknown);
+	let mut window = Window::new(&[live(Duration::from_millis(40), None)], Some(99), &keys);
+	assert!(window.is_reaching() && !window.contains(99) && window.resolved() == [None]);
+	assert!(!window.settle(Some(99), &keys), "still nothing says");
+	// The latest group alone needs no answer once the copy knows which it is.
+	let latest = Window::new(&[live(Duration::ZERO, None)], Some(99), &keys);
+	assert_eq!(latest.start(), Some(99));
 
-		// A newer answer places it, at exactly the group upstream answered.
-		keys.answered = Some(4);
-		assert!(window.settle(Some(99), &keys));
-		assert_eq!(covered(&window, [0, 33, 66, 99]), vec![33, 66, 99]);
-		assert_eq!(window.joins().count(), 0);
-	}
+	keys.reach = Some(Reach::Upstream(33));
+	assert!(window.settle(Some(99), &keys));
+	assert!(!window.is_reaching());
+	assert_eq!(window.start(), Some(33));
 
-	// An answer of nothing places a join with an end past it, and keeps one without waiting.
-	keys.answered = Some(3);
-	keys.join = Some(Join::Empty);
-	let join = |end| [(0, live(Duration::from_millis(40), end))];
-	let mut bounded = Window::keyed_since(join(time(50)), |_| Joining::Since(3), Some(99), &keys);
-	let mut open = Window::keyed_since(join(None), |_| Joining::Since(3), Some(99), &keys);
-	keys.answered = Some(4);
-	assert!(bounded.settle(Some(99), &keys));
-	assert_eq!(covered(&bounded, [0, 33, 66, 99]), Vec::<u64>::new());
-	assert!(bounded.is_settled());
-	assert!(!open.settle(Some(99), &keys));
-	assert!(open.is_reaching());
+	// Which group that is may be unknown too: a group held is no reason to join at it.
+	keys.awaits_latest = true;
+	let mut latest = Window::new(&[live(Duration::ZERO, None)], Some(99), &keys);
+	assert!(latest.is_reaching() && !latest.contains(99));
+	keys.awaits_latest = false;
+	assert!(latest.settle(Some(99), &keys));
+	assert_eq!(latest.start(), Some(99));
+}
+
+/// A live join keeps where it started under another max age, except that one at the latest
+/// group alone starts over once it widens, reaching the groups below.
+#[test]
+fn a_join_at_the_latest_group_reaches_back_once_it_widens() {
+	let second = Duration::from_secs(1);
+	let keys = Keys::new([0, 33, 66]);
+	let mut window = Window::new(&[live(Duration::ZERO, None)], Some(66), &keys);
+	let keys = Keys::new([0, 33, 66, 99]);
+	window.edit([0], &[(0, live(second, None))], Some(99), &keys);
+	assert_eq!(covered(&window, [0, 33, 66, 99]), vec![0, 33, 66, 99]);
+
+	// Narrowed again it stays, its max age alone giving up the rest, as does a policy change.
+	window.edit([0], &[(0, live(Duration::ZERO, None))], Some(99), &keys);
+	assert_eq!(covered(&window, [0, 33, 66, 99]), vec![0, 33, 66, 99]);
+	assert_eq!(window.budget().widest(), Duration::ZERO);
+
+	let mut latest = Window::new(&[live(Duration::ZERO, None)], Some(66), &keys);
+	latest.edit(
+		[0],
+		&[(0, live(Duration::ZERO, None).with_priority(3))],
+		Some(99),
+		&keys,
+	);
+	assert_eq!(latest.start(), Some(66));
 }
 
 /// A live join already placed starts at that group on any hop, asking nothing and waiting
@@ -454,37 +431,30 @@ fn a_copy_places_a_live_join_only_from_a_fresh_answer() {
 #[test]
 fn a_placed_join_starts_where_it_was_placed() {
 	let mut keys = Keys::new([0, 33, 66, 99]);
-	keys.join = Some(Join::Group(66));
-	keys.answered = Some(3);
+	keys.reach = Some(Reach::Unknown);
+	keys.awaits_latest = true;
 	let max = Duration::from_secs(2);
-	let join = Range::from(Start::Live {
-		min: Some(Duration::from_millis(40)),
-		max: Some(max),
-	});
-	let placed = |_| Joining::At(33);
+	let join = live(max, None);
+	let placed = |_| Some(33);
 	for window in [
-		Window::keyed_since([(0, join)], placed, Some(99), &keys),
-		Window::keyed_since([(0, join)], placed, Some(99), &Blind(&keys)),
-		Window::keyed_since([(0, join)], placed, None, &Unheld),
+		Window::keyed_placed([(0, join)], placed, Some(99), &keys),
+		Window::keyed_placed([(0, join)], placed, Some(99), &Blind(&keys)),
+		Window::keyed_placed([(0, join)], placed, None, &Unheld),
 	] {
 		assert!(window.is_settled(), "{window:?}");
-		assert_eq!(window.joins().count(), 0);
 		assert_eq!(window.start(), Some(33));
 		let budget = window.budget();
 		assert_eq!((budget.at(66), budget.widest()), (max, max));
 	}
-	let window = Window::keyed_since([(0, join)], placed, Some(99), &keys);
+	let window = Window::keyed_placed([(0, join)], placed, Some(99), &keys);
 	assert_eq!(covered(&window, [0, 33, 66, 99]), vec![33, 66, 99]);
 
-	// Placed elsewhere by an edit, it moves there; retuned in place, it stays.
-	let mut window = Window::keyed_since([(0, join)], placed, Some(99), &keys);
-	window.edit_since([0], &[(0, join)], |_| Joining::At(66), Some(99), &keys);
+	// Placed elsewhere by an edit, it moves there; retuned in place, it stays, even from the
+	// latest group alone.
+	let mut window = Window::keyed_placed([(0, join)], placed, Some(99), &keys);
+	window.edit_placed([0], &[(0, live(Duration::ZERO, None))], |_| Some(66), Some(99), &keys);
 	assert_eq!(window.start(), Some(66));
-	let wider = Range::from(Start::Live {
-		min: Some(Duration::from_millis(40)),
-		max: None,
-	});
-	window.edit_since([0], &[(0, wider)], |_| Joining::At(66), Some(99), &keys);
+	window.edit_placed([0], &[(0, live(None, None))], |_| Some(66), Some(99), &keys);
 	assert_eq!((window.start(), window.budget().at(66)), (Some(66), Duration::MAX));
 }
 
@@ -494,31 +464,23 @@ fn a_placed_join_starts_where_it_was_placed() {
 #[test]
 fn a_group_takes_the_widest_budget_covering_it() {
 	let keys = Keys {
-		answered: Some(0),
+		reach: Some(Reach::Unknown),
 		..Keys::new(0..100)
 	};
 	let (narrow, reach) = (Duration::from_millis(100), Duration::from_millis(500));
-	let join = |min, max, end| Range {
-		start: Start::Live {
-			min: Some(Duration::from_millis(min)),
-			max,
-		},
-		end,
-		..Default::default()
-	};
 	let ranges: BTreeMap<u64, Range> = [
-		(0, join(40, Some(narrow), None)),
-		(1, join(20, None, Some(59))),
+		(0, live(narrow, None)),
+		(1, live(None, 59)),
 		(2, range(time(80), time(89))),
-		(3, join(60, Some(reach), Some(20))),
+		(3, live(reach, 20)),
 	]
 	.into();
 	let placed = |key| match key {
-		0 => Joining::At(10),
-		1 => Joining::At(50),
-		_ => Joining::default(),
+		0 => Some(10),
+		1 => Some(50),
+		_ => None,
 	};
-	let window = Window::keyed_since(ranges.clone(), placed, Some(99), &keys);
+	let window = Window::keyed_placed(ranges.clone(), placed, Some(99), &keys);
 	assert!(window.is_reaching());
 	for budget in [window.budget(), window.budget_of(&ranges)] {
 		assert_eq!(
@@ -548,19 +510,16 @@ fn a_group_takes_the_widest_budget_covering_it() {
 fn a_group_none_covers_takes_the_widest_budget() {
 	let keys = Keys::new(0..10);
 	let max = Duration::from_millis(30);
-	// Placed at the latest group, 9.
-	let join = Range::from(Start::Live {
-		min: Some(Duration::ZERO),
-		max: Some(max),
-	});
+	let join = live(max, None);
 	let history = range(time(3), time(3));
 	for (ranges, rest) in [
 		(vec![history], Duration::MAX),
 		(vec![history, join], Duration::MAX),
 		(vec![join], max),
 	] {
-		let window = Window::new(&ranges, Some(9), &keys);
 		let keyed: BTreeMap<u64, Range> = (0..).zip(ranges.iter().copied()).collect();
+		let placed = |key: u64| (keyed[&key] == join).then_some(9);
+		let window = Window::keyed_placed(keyed.clone(), placed, Some(9), &keys);
 		for budget in [window.budget(), window.budget_of(&keyed)] {
 			assert!(window.is_settled() && !window.contains(1), "{window:?}");
 			assert_eq!((budget.at(1), budget.widest()), (rest, rest), "{ranges:?}");
@@ -579,10 +538,7 @@ fn a_pending_history_range_keeps_what_it_may_cover() {
 		..Default::default()
 	};
 	let max = Duration::from_secs(1);
-	let join = Range::from(Start::Live {
-		min: Some(Duration::ZERO),
-		max: Some(max),
-	});
+	let join = live(max, None);
 	let window = Window::new(&[history, join], None, &Unheld);
 	assert!(window.is_pending());
 	let ranges: BTreeMap<u64, Range> = [(0, history), (1, join)].into();
@@ -601,14 +557,10 @@ fn a_pending_history_range_keeps_what_it_may_cover() {
 fn a_pending_history_lookup_keeps_what_it_may_answer() {
 	let keys = Keys {
 		looks_up: true,
-		join: Some(Join::Group(4000)),
 		..Keys::new([4000, 9000])
 	};
 	let max = Duration::from_millis(100);
-	let join = Range::from(Start::Live {
-		min: Some(Duration::from_secs(5)),
-		max: Some(max),
-	});
+	let join = live(max, None);
 	let history = range(time(8500), time(8800));
 	let ranges: BTreeMap<u64, Range> = [(0, join), (1, history)].into();
 	let mut window = Window::keyed(ranges.clone(), Some(9000), &keys);

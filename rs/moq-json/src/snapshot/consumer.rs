@@ -27,7 +27,7 @@ pub struct Config {
 	pub priority: i8,
 
 	/// The reader's playout delay behind the live edge: the subscription's
-	/// [`Start::Live`](moq_net::track::Start::Live) join, as both its `min` and its `max`.
+	/// [`Start::Live`](moq_net::track::Start::Live) join's `max`.
 	///
 	/// Zero (the default) skips a snapshot the moment a newer one arrives. A reader that holds each
 	/// snapshot until media reaches its timestamp sets its delay, so a superseded snapshot it may
@@ -38,9 +38,9 @@ pub struct Config {
 /// A live join window for a snapshot reader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Delay {
-	/// How far behind the live edge to join.
+	/// Deprecated and ignored: [`Self::max`] alone decides how far back the reader joins.
 	pub min: std::time::Duration,
-	/// How long superseded groups remain deliverable.
+	/// How long superseded groups remain deliverable, and so how far behind the live edge to join.
 	pub max: std::time::Duration,
 }
 
@@ -53,7 +53,7 @@ const MAX_REJOINS: u32 = 8;
 impl Delay {
 	fn subscription(self, priority: i8) -> moq_net::track::Subscription {
 		let start = moq_net::track::Start::Live {
-			min: Some(self.min),
+			min: None,
 			max: Some(self.max),
 		};
 		moq_net::track::Subscription::default()
@@ -418,7 +418,7 @@ mod subscription {
 		assert_eq!(
 			subscription.ranges,
 			[moq_net::track::Range::from(moq_net::track::Start::Live {
-				min: Some(delay),
+				min: None,
 				max: Some(delay),
 			})]
 		);
@@ -441,7 +441,7 @@ mod subscription {
 		assert_eq!(
 			track.subscription().expect("the consumer subscribed").ranges,
 			[moq_net::track::Range::from(moq_net::track::Start::Live {
-				min: Some(std::time::Duration::from_millis(100)),
+				min: None,
 				max: Some(std::time::Duration::from_millis(100)),
 			})
 			.with_priority(5)]
@@ -455,7 +455,7 @@ mod subscription {
 		assert_eq!(
 			track.subscription().expect("the consumer retuned").ranges,
 			[moq_net::track::Range::from(moq_net::track::Start::Live {
-				min: Some(std::time::Duration::from_millis(250)),
+				min: None,
 				max: Some(std::time::Duration::from_millis(1000)),
 			})
 			.with_priority(5)]
@@ -469,7 +469,7 @@ mod subscription {
 		assert_eq!(
 			track.subscription().expect("the consumer retuned").ranges,
 			[moq_net::track::Range::from(moq_net::track::Start::Live {
-				min: Some(std::time::Duration::from_millis(25)),
+				min: None,
 				max: Some(std::time::Duration::from_millis(75)),
 			})
 			.with_priority(5)]

@@ -1057,7 +1057,7 @@ mod tests {
 			// keeping each group that long.
 			let delay = Duration::from_millis(500);
 			let join = moq_net::track::Start::Live {
-				min: Some(delay),
+				min: None,
 				max: Some(delay),
 			};
 			let mut reader = track

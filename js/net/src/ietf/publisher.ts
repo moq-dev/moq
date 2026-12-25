@@ -57,9 +57,9 @@ import { nextChange } from "../util/change.ts";
 import type { Count } from "../util/count.ts";
 import { Deadline, REQUEST_TIMEOUT_MS } from "../util/deadline.ts";
 import { GivenUp } from "../util/given_up.ts";
-import { max, saturatingSub } from "../util/key.ts";
+import { max, min, saturatingSub } from "../util/key.ts";
 import { TimeoutError, withTimeout } from "../util/timeout.ts";
-import { latestAt, type Policy, rangesPolicy, withPolicy } from "../window.ts";
+import { latestAt, liveStart, type Policy, rangesPolicy, withPolicy } from "../window.ts";
 import { type Advertised, type Advertisements, type FetchOptions, sameIdentity, wireOf } from "../wire.ts";
 import * as Cluster from "./cluster.ts";
 import { encodeDatagram } from "./datagram.ts";
@@ -594,7 +594,7 @@ export class Publisher {
 			return hooks.parked(
 				hooks.consumeIn(
 					source.track(msg.trackName),
-					atPolicy(fixed.start ? serveRequest(fixed) : LIVE_JOIN, {
+					atPolicy(fixed.start ? serveRequest(fixed).request : joinRequest("latest"), {
 						priority: fromWire(msg.subscriberPriority),
 						order: msg.groupOrder,
 					}),
@@ -928,11 +928,26 @@ export class Publisher {
 			// sink regardless. An absent start joins at the latest group, which is what
 			// moq-lite means by joining a live track. The range's end is the inclusive last
 			// group; the model's `endGroup` is exclusive.
-			track.update(atPolicy(serveRequest(range, msg.filter, edge), { priority, order }));
+			const asked = serveRequest(range, msg.filter, edge);
+			track.update(atPolicy(asked.request, { priority, order }));
+			// The live join it asks for, undefined once an absolute filter names its start.
+			let join = asked.join;
 			const startGroup = range.start ? range.start.group : hooks.latestKey(track);
 			if (startGroup !== undefined) track.withRange({ ...rangeGroups(range), start: { included: startGroup } });
 			// The live cursor's lowest group, which a fill-only update never lowers.
 			let floor = startGroup ?? 0n;
+			// Keep a live join where the track placed it; see `LiveJoin`. Mirrors the Rust
+			// `TrackServe::keep_joined`.
+			const keepJoined = () => {
+				if (join !== "latest") return;
+				const [resolved] = hooks.servingResolvedKeys(track, [0n]);
+				if (!resolved) return;
+				// The latest group may be one its upstream only reported, still on its way.
+				const reported = hooks.peekLargest(track).largest?.group ?? 0n;
+				join = max(resolved.start, min(floor, reported));
+				const held = track.subscription.peek() ?? { ranges: [] };
+				track.update(atPolicy({ ...held, ...joinRequest(join) }, rangesPolicy(held.ranges ?? [])));
+			};
 
 			// A fill reads the group cache through its own consumer, independent of the
 			// subscription's cursor. Forked from this subscriber rather than resolved through
@@ -1126,11 +1141,11 @@ export class Publisher {
 							range.end = tail.end;
 							bounds.set(requested, true);
 							// Only a new filter moves the request: the edge an old one resolved against has moved.
-							if (params.subscriptionFilter !== undefined)
-								track.update({
-									...track.subscription.peek(),
-									...serveRequest(range, msg.filter, snapshot),
-								});
+							if (params.subscriptionFilter !== undefined) {
+								const asked = serveRequest(range, msg.filter, snapshot, join);
+								join = asked.join;
+								track.update({ ...track.subscription.peek(), ...asked.request });
+							}
 							// Below its floor the live cursor already passed every group or never owned it,
 							// so lowering it for a fill-only update would hand those groups out a second time.
 							let start = range.start ? range.start.group : 0n;
@@ -1211,7 +1226,7 @@ export class Publisher {
 			// a reopened group the cursor never handed out is still the cursor's to serve.
 			const serving = (async () => {
 				for (;;) {
-					const group = await servingGroup(track);
+					const group = await servingGroup(track, keepJoined);
 					if (group) {
 						const slice = groupSlice(range, group.start);
 						if (joined?.group === group.start && joined.object > slice.skip) {
@@ -3153,9 +3168,13 @@ export function trackProperties(info: Info, wanted: boolean): Properties.Propert
 	};
 }
 
-/** Read within a fixed filter, ending at its cap once the track itself finishes. */
-async function servingGroup(track: TrackSubscriber): Promise<group.Consumer | undefined> {
+/**
+ * Read within a fixed filter, ending at its cap once the track itself finishes. `keepJoined` runs
+ * before each read, so none is judged as past a join still at the latest group alone.
+ */
+async function servingGroup(track: TrackSubscriber, keepJoined: () => void): Promise<group.Consumer | undefined> {
 	for (;;) {
+		keepJoined();
 		const recv = hooks.tryRecvGroup(track, false);
 		if (recv.kind === "group") return recv.group;
 		if (recv.kind === "error") throw recv.error;
@@ -3173,14 +3192,20 @@ async function servingGroup(track: TrackSubscriber): Promise<group.Consumer | un
 }
 
 /**
- * A live join with no lag, as a SUBSCRIBE without an absolute start asks: a range from the oldest
- * group would have a relay's route replay everything it retains, and SUBSCRIBE_OK then name the
- * oldest group replayed so far as Largest. No group of it expires short of the publisher's max
- * age, since moq-transport's SUBSCRIBE carries none. Mirrors the Rust `live_join`.
+ * How a SUBSCRIBE without an absolute start joins the live feed: at the latest group while no group
+ * places it, then at the group it joined at.
+ *
+ * It asks for the latest group: a range reaching back would have a relay's route replay everything
+ * it retains, and SUBSCRIBE_OK then name the oldest group replayed so far as Largest. Once the track
+ * places it, it asks for every group from there on: moq-transport's SUBSCRIBE carries no max age, so
+ * none expires short of the publisher's. Mirrors the Rust `LiveJoin`.
  */
-const LIVE_JOIN: Pick<Subscription, "ranges"> = {
-	ranges: [{ start: { live: { min: Duration.ZERO, max: null } } }],
-};
+type LiveJoin = "latest" | bigint;
+
+/** What to ask for `join` alone. */
+function joinRequest(join: LiveJoin): Pick<Subscription, "ranges"> {
+	return { ranges: [{ start: join === "latest" ? liveStart(0) : join }] };
+}
 
 // `subscription` with every range at `policy`: moq-transport carries one priority and group order
 // for a whole subscription.
@@ -3189,14 +3214,19 @@ function atPolicy(subscription: Subscription, policy: Policy): Subscription {
 }
 
 /**
- * What to ask for a {@link ServeRange} resolved from `filter` against `edge`. A filter other
- * than an absolute one starting at the latest group or past it stays a {@link LIVE_JOIN}, which
- * the serve's cursor trims to the range: a time start there would also have the route replay
- * what it retains. On a track with no group yet it asks from the oldest group, since nothing is
- * retained, and a live join would start at whichever group lands first. Mirrors the Rust
- * `ServeRange::request`.
+ * What to ask for a {@link ServeRange} resolved from `filter` against `edge`, and the live join
+ * among it, if any. A filter other than an absolute one starting at the latest group or past it
+ * stays a {@link LiveJoin}, where `joined` already is, which the serve's cursor trims to the range:
+ * a time start there would also have the route replay what it retains. On a track with no group yet
+ * it asks from the oldest group, since nothing is retained, and a live join would start at whichever
+ * group lands first. Mirrors the Rust `ServeRange::request`.
  */
-function serveRequest(range: ServeRange, filter?: Filter.Filter, edge?: LiveEdge): Pick<Subscription, "ranges"> {
+function serveRequest(
+	range: ServeRange,
+	filter?: Filter.Filter,
+	edge?: LiveEdge,
+	joined: LiveJoin = "latest",
+): { request: Pick<Subscription, "ranges">; join?: LiveJoin } {
 	const latest = edge?.latest;
 	const live =
 		filter !== undefined &&
@@ -3204,12 +3234,12 @@ function serveRequest(range: ServeRange, filter?: Filter.Filter, edge?: LiveEdge
 		range.end === undefined &&
 		latest !== undefined &&
 		(range.start === undefined || range.start.group >= latest);
-	if (live) return LIVE_JOIN;
+	if (live) return { request: joinRequest(joined), join: joined };
 	// From time zero rather than with no start: replacing a live join's range with an equal one
 	// would leave it where it already resolved.
 	const out: Range = { start: range.start?.group ?? 0n };
 	if (range.end) out.end = range.end.group;
-	return { ranges: [out] };
+	return { request: { ranges: [out] } };
 }
 
 function rangeGroups(range: ServeRange): Groups {

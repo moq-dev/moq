@@ -4113,15 +4113,14 @@ fn wire_ranges(subscription: &Subscription, ranged: bool) -> Option<Vec<lite::Ra
 			continue;
 		}
 		// One from the oldest group goes upstream with no start, for the max age to place there,
-		// and a live join as itself, for the upstream to place behind its own live edge, or
-		// where it was already placed.
+		// and a live join as itself, for the upstream to place, or where it was already placed.
 		let start = match (range.start, subscription.placed.get(&index)) {
 			(track::Start::Live { max, .. }, Some(group)) => Some(lite::Anchor::Joined {
 				at: resumed(*group),
 				max,
 			}),
 			(track::Start::Oldest, _) => None,
-			(track::Start::Live { min, max }, None) => Some(lite::Anchor::Live { min, max }),
+			(track::Start::Live { max, .. }, None) => Some(lite::Anchor::live(max)),
 			// Exact group placement (Position) or pre-lite-07 wire (which has no Time anchor).
 			(track::Start::Time(_), Some(group)) => Some(lite::Anchor::Absolute(resumed(*group))),
 			(track::Start::Time(time), None) if !ranged => Some(lite::Anchor::Absolute(resumed(time))),
@@ -4154,8 +4153,8 @@ fn wire_ranges(subscription: &Subscription, ranged: bool) -> Option<Vec<lite::Ra
 /// It starts at the lowest start. A subscription with only ranges without a start asks with
 /// none, which a pre-06 publisher reads as the latest group and a lite-06 one as no floor,
 /// under the widest max age among them, the one `Subscriber Max Age` the wire carries: a
-/// live join with no lag limit (see [`track::Start::within`]), or none while a
-/// range from the oldest group asks for history. One mixing the two asks from group 0,
+/// live join (see [`track::Start::live`]), or none while a range from the oldest group asks for
+/// history. One mixing the two asks from group 0,
 /// history, since no single start covers both: the latest group may sit below the start.
 ///
 /// It ends at a group's end, never at a Position: a publisher without ranges caps its cursor
@@ -4172,7 +4171,7 @@ fn wire_span(mut subscription: Subscription) -> Subscription {
 	let mut span = subscription.with_start(start);
 	for range in &mut span.ranges {
 		if let (track::Start::Oldest, Some(max)) = (range.start, max) {
-			range.start = track::Start::within(max);
+			range.start = track::Start::live(Some(max));
 		}
 	}
 	span
@@ -4208,10 +4207,9 @@ struct SubStream {
 	/// SUBSCRIBE carried.
 	fill_ids: std::collections::BTreeSet<u64>,
 	/// The Range IDs of the probes: a range of its own from each time start the copy's readers
-	/// wait on (see [`Subscription::asks`]), asking only where the publisher starts it, and
-	/// one for each live join they wait on that no unanswered range asks (see
-	/// [`Subscription::joins`]). Like a fill's, it says nothing of where the live feed is. Held
-	/// until SUBSCRIBE_START even once retired, as [`Self::fill_ids`] is.
+	/// wait on (see [`Subscription::asks`]), asking only where the publisher starts it. Like a
+	/// fill's, it says nothing of where the live feed is. Held until SUBSCRIBE_START even once
+	/// retired, as [`Self::fill_ids`] is.
 	probe_ids: std::collections::BTreeSet<u64>,
 	/// The groups the ranges ask for fills.
 	fill_groups: rangemap::RangeSet<u64>,
@@ -4223,6 +4221,8 @@ struct SubStream {
 	/// start sits elsewhere the request-tracked floor stands instead, and demand
 	/// returning here makes the declaration valid again.
 	requested: Option<u64>,
+	/// See [`Request::reopened`].
+	reopened: bool,
 	/// The groups received for this subscription, shared with its [`TrackEntry`].
 	tail: kio::Producer<Tail>,
 	/// The first group the publisher serves, once SUBSCRIBE_START says: `Some(None)` when it
@@ -4240,13 +4240,8 @@ struct SubStream {
 	/// Where each live range's SUBSCRIBE_START says its delivery starts, by
 	/// Range ID, `None` for one with nothing to deliver.
 	starts: std::collections::BTreeMap<u64, Option<u64>>,
-	/// The tick the copy recorded each live join range's answer at, by Range ID (see
-	/// [`track::Producer::answer_join`]): one with none is still unanswered.
-	join_ticks: std::collections::BTreeMap<u64, u64>,
-	/// The narrowest max age each live join range was asked under up to its answer, or each
-	/// placed one ever, by Range ID, beside the one it asks now: a relay answering it starts no lower
-	/// than the groups its own copy's max age bound expired, a bound that max may have set, so the
-	/// answer places only readers within it.
+	/// The narrowest max age each live join range was asked under before the one it asks now, by
+	/// Range ID: an update never reopens a group the publisher dropped under it.
 	join_budgets: std::collections::BTreeMap<u64, Duration>,
 	/// What [`Self::declare`] last declared on the copy, so an unchanged one is not declared
 	/// again: each declaration restarts the grace of the gaps above it.
@@ -4315,9 +4310,8 @@ impl SubStream {
 
 	/// Tell the copy where the publisher started each live range: one asked from a group, or
 	/// from the oldest group as time 0, which a reader's time start there resolves to when the
-	/// copy can't place it among its groups; and one asked as a live join, whose answer alone
-	/// places that join for the copy's readers, whatever max age each asks.
-	/// Lite-07 only, where each range's start is reported.
+	/// copy can't place it among its groups; and [`Self::oldest`]. Lite-07 only, where each
+	/// range's start is reported.
 	fn report_starts(&mut self, serving: &track::Producer) {
 		if !self.live.reports_starts() {
 			return;
@@ -4340,18 +4334,8 @@ impl SubStream {
 					at.group
 				}
 				None => 0,
-				Some(lite::Anchor::Live { min, max }) => {
-					// Recorded once, as it arrives: a reader that began waiting since takes only a
-					// newer answer.
-					if let std::collections::btree_map::Entry::Vacant(entry) = self.join_ticks.entry(id) {
-						let asked = self.join_budgets.get(&id).copied().unwrap_or(Duration::MAX);
-						let budget = asked.min(crate::track::budget(max));
-						// Kept with it, so a retune wider after it lands still finds the answer narrower.
-						self.join_budgets.insert(id, budget);
-						entry.insert(serving.answer_join(id, min, through(range.end), start, budget));
-					}
-					continue;
-				}
+				// It says which groups the publisher holds behind the live edge, not where a time is.
+				Some(lite::Anchor::Live { .. }) => continue,
 				// Position (Absolute) matches the exact group only, never proving time containment.
 				Some(lite::Anchor::Absolute(_)) => continue,
 			};
@@ -4371,8 +4355,50 @@ impl SubStream {
 			}
 		}
 		serving.time_starts(times);
-		let live = &self.live;
-		serving.retain_joins(|id, min, end| live.get(id).is_some_and(|range| wire_join(range) == Some((min, end))));
+		serving.report_oldest(self.oldest());
+	}
+
+	/// The oldest group the publisher said it holds, answering the live ranges that reach back
+	/// to it, whatever max age each asks: where every live join of the copy's readers starts.
+	/// `None` while no live range reaches back, or none is answered. Lite-07 only.
+	///
+	/// One [reopened](Request::reopened) from its newest group names none below it, so its
+	/// readers fill from group 0 on, whose publisher says which it holds.
+	fn oldest(&self) -> Option<track::Oldest> {
+		let every = |(id, range): (u64, &lite::Range)| {
+			range.end.is_none() && matches!(range.start, Some(lite::Anchor::Time(_))) && self.starts.contains_key(&id)
+		};
+		if self.reopened && self.live.iter().any(every) {
+			return Some(track::Oldest {
+				group: 0,
+				through: None,
+			});
+		}
+		(self.live.iter())
+			.filter(|(_, range)| matches!(range.start, None | Some(lite::Anchor::Live { latest: false, .. })))
+			.filter_map(|(id, range)| {
+				let through = through(range.end);
+				// Holding nothing through its end, the publisher's oldest group is past it.
+				let group = (*self.starts.get(&id)?).or_else(|| through?.checked_add(1))?;
+				Some(track::Oldest { group, through })
+			})
+			.reduce(|a, b| track::Oldest {
+				group: a.group.min(b.group),
+				through: a.through.zip(b.through).map(|(a, b)| a.max(b)),
+			})
+	}
+
+	/// How far the demand's live ranges the publisher answered follow the live edge. `None` while none
+	/// does: bounded history alone says nothing of the groups published since. Lite-07 only.
+	fn latest(&self) -> Option<track::Latest> {
+		(self.live.iter())
+			.filter(|(id, range)| range.follows_live() && self.feeds(*id) && self.starts.contains_key(id))
+			.map(|(_, range)| track::Latest {
+				through: through(range.end),
+			})
+			.reduce(|a, b| track::Latest {
+				through: a.through.zip(b.through).map(|(a, b)| a.max(b)),
+			})
 	}
 
 	/// Declare on the copy where the live feed starts, by [`Self::feed_start`], so a reader
@@ -4553,45 +4579,49 @@ impl SubStream {
 			return;
 		}
 		let wanted: std::collections::HashSet<_> = ranges.iter().copied().collect();
-		let mut covered = std::collections::HashSet::new();
+		// Where each range still wanted starts, as it goes out afresh.
+		let mut covered = std::collections::HashMap::new();
 		for (id, range) in self.live.iter() {
-			if let Some(lite::Anchor::Live { max, .. }) = range.start
-				&& range.end.is_none()
+			let Some(lite::Anchor::Live { max, .. }) = range.start else {
+				continue;
+			};
+			let asked = lite::Range {
+				start: Some(lite::Anchor::live(max)),
+				..*range
+			};
+			if range.end.is_none()
 				&& self.feeds(id)
-				&& wanted.contains(range)
+				&& wanted.contains(&asked)
 				&& let Some(&Some(group)) = self.starts.get(&id)
-				&& self
-					.join_budgets
-					.get(&id)
-					.is_none_or(|asked| *asked >= track::budget(max))
+				&& (self.join_budgets.get(&id)).is_none_or(|narrowest| *narrowest >= track::budget(max))
 			{
-				covered.insert(lite::Range {
-					start: Some(lite::Anchor::Joined {
-						at: Position::group(group),
-						max,
-					}),
-					..*range
-				});
+				covered.insert(asked, group);
 			}
 		}
-		ranges.retain(|range| !covered.contains(&lite::Range { end: None, ..*range }));
+		ranges.retain(|range| {
+			let Some(lite::Anchor::Joined { at, max }) = range.start else {
+				return true;
+			};
+			let live = lite::Range {
+				start: Some(lite::Anchor::live(max)),
+				end: None,
+				..*range
+			};
+			at.frame != 0 || covered.get(&live).is_none_or(|start| *start > at.group)
+		});
 	}
 
 	/// Edit the live ranges into `ranges`, the demand's then `probes` probes, then the last
 	/// `fills` of which are the held fills', forgetting the starts of those retired. A fill or
 	/// probe asking for what a demand range does still takes a range of its own, so each Range
 	/// ID stays the demand's, a probe, or a fill's. A live join asked under another max age
-	/// alone is retuned in place, keeping its answer, and an unanswered one remembers the
-	/// narrowest it was asked under. Returns the edit, and whether it changed the demand's or
-	/// the fills' ranges.
-	///
-	/// `reasked` retires each of those live probes and adds it afresh: a live join answered
-	/// before a reader began waiting on it.
+	/// alone is retuned in place, keeping its answer, unless it asked only the latest group and
+	/// now reaches further back. Returns the edit, and whether it changed the demand's or the
+	/// fills' ranges.
 	fn edit(
 		&mut self,
 		ranges: &[lite::Range],
 		(probes, fills): (usize, usize),
-		reasked: &std::collections::BTreeSet<u64>,
 	) -> Result<(lite::RangeEdit, bool), Error> {
 		let before: Vec<_> = self
 			.live
@@ -4605,37 +4635,26 @@ impl SubStream {
 			index if index < demand + probes => Kind::Probe,
 			_ => Kind::Fill,
 		};
-		// Keyed by kind, and whether it is a range to ask afresh, which nothing wanted matches.
-		let keyed: Vec<_> = ranges
-			.iter()
-			.enumerate()
-			.map(|(index, range)| ((kind(index), false), *range))
+		let keyed: Vec<_> = (ranges.iter().enumerate())
+			.map(|(index, range)| (kind(index), *range))
 			.collect();
-		let stale = reasked;
 		let (fill_ids, probe_ids) = (&self.fill_ids, &self.probe_ids);
 		let kind_of = |id: u64| match (fill_ids.contains(&id), probe_ids.contains(&id)) {
 			(true, _) => Kind::Fill,
 			(_, true) => Kind::Probe,
 			_ => Kind::Demand,
 		};
-		// Before a retune moves it: the publisher may answer under the max age asked until then.
+		// Before a retune moves it: the publisher may answer, or drop a group, under the max age
+		// asked until then.
 		for (id, range) in self.live.iter() {
-			let unanswered = match range.start {
-				Some(lite::Anchor::Live { max, .. }) if !self.join_ticks.contains_key(&id) => Some(max),
-				// Every max a placed join was ever asked under, answered or not: a retune keeps its
-				// answer, which proves history only if none was finite.
-				Some(lite::Anchor::Joined { max, .. }) => Some(max),
-				_ => None,
-			};
-			if let Some(max) = unanswered {
+			if let Some(lite::Anchor::Live { max, .. } | lite::Anchor::Joined { max, .. }) = range.start {
 				let asked = self.join_budgets.entry(id).or_insert(Duration::MAX);
 				*asked = (*asked).min(crate::track::budget(max));
 			}
 		}
-		let (edit, added) = self.live.edit_keyed(&keyed, |id| (kind_of(id), stale.contains(&id)))?;
+		let (edit, added) = self.live.edit_keyed(&keyed, kind_of)?;
 		let live = &self.live;
 		self.starts.retain(|id, _| live.get(*id).is_some());
-		self.join_ticks.retain(|id, _| live.get(*id).is_some());
 		self.join_budgets.retain(|id, _| live.get(*id).is_some());
 		if self.started.is_some() {
 			self.fill_ids.retain(|id| live.get(*id).is_some());
@@ -4644,7 +4663,7 @@ impl SubStream {
 		if cap_of(&self.live) != self.stale_cap {
 			self.stale_cap = None;
 		}
-		for (id, (kind, _)) in added {
+		for (id, kind) in added {
 			match kind {
 				Kind::Fill => _ = self.fill_ids.insert(id),
 				Kind::Probe => _ = self.probe_ids.insert(id),
@@ -4666,31 +4685,9 @@ fn starts_past(range: &lite::Range, start: u64) -> bool {
 	match range.start {
 		Some(lite::Anchor::Absolute(at) | lite::Anchor::Joined { at, .. }) => at.group >= start,
 		Some(lite::Anchor::Time(time)) => time >= start,
-		Some(lite::Anchor::Live { min, .. }) => min == Some(Duration::ZERO),
+		Some(lite::Anchor::Live { latest, .. }) => latest,
 		None => false,
 	}
-}
-
-/// The probes to ask for `asks` and `joins` beside the demand's `ranges` (see [`probes`] and
-/// [`join_probes`]), and the live probes to ask afresh. A time start's and a join's in turn,
-/// then whichever kind is left, so a flood of either leaves the other its share of what fits.
-fn wanted_probes(
-	active: Option<&SubStream>,
-	asks: &[u64],
-	joins: &[track::JoinAsk],
-	ranges: &[lite::Range],
-) -> (Vec<lite::Range>, std::collections::BTreeSet<u64>) {
-	let times = probes(asks, ranges);
-	let (joined, reasked) = join_probes(active, joins, ranges);
-	let mut wanted = Vec::with_capacity(times.len() + joined.len());
-	let (mut times, mut joined) = (times.into_iter(), joined.into_iter());
-	loop {
-		match (times.next(), joined.next()) {
-			(None, None) => break,
-			(time, join) => wanted.extend(time.into_iter().chain(join)),
-		}
-	}
-	(wanted, reasked)
 }
 
 /// The probes to ask for `asks`, each a time start the copy's readers wait on, beside the
@@ -4709,113 +4706,6 @@ fn probes(asks: &[u64], ranges: &[lite::Range]) -> Vec<lite::Range> {
 		.filter(|time| !answered.contains(time))
 		.map(|&time| probe(time))
 		.collect()
-}
-
-/// The probes to ask for `joins`, each a live join the copy's readers wait on, beside the
-/// demand's `ranges` on `active`, and the live probes to ask afresh: one answered before a
-/// reader began waiting.
-///
-/// A live range asking the join answers it when it is still unanswered, or was answered after
-/// every waiting reader began, under a max age as wide as theirs. So does a demand range asking
-/// it that this edit adds, which its answer comes after. A probe answering it stays until its
-/// readers stop waiting, so its answer outlives their placing, and asks the widest max age they
-/// wait with, retuned in place as that moves.
-fn join_probes(
-	active: Option<&SubStream>,
-	joins: &[track::JoinAsk],
-	ranges: &[lite::Range],
-) -> (Vec<lite::Range>, std::collections::BTreeSet<u64>) {
-	let mut probes = Vec::new();
-	let mut reasked = std::collections::BTreeSet::new();
-	for join in joins {
-		let key = Some((join.min, join.end));
-		// Each live range asking the join, with whether it is a probe and whether it answers:
-		// answered after every waiting reader began, or still to answer, under a max age as wide
-		// as theirs, now and before any retune since: the publisher may answer under the max asked
-		// until then.
-		let answers = |id: u64| {
-			let Some(active) = active else {
-				return false;
-			};
-			let asked = active.join_budgets.get(&id).copied().unwrap_or(Duration::MAX);
-			let now = match active.live.get(id).and_then(|range| range.start) {
-				Some(lite::Anchor::Live { max, .. }) => crate::track::budget(max),
-				_ => Duration::ZERO,
-			};
-			let wide = asked.min(now) >= join.budget;
-			match active.join_ticks.get(&id) {
-				Some(tick) => *tick > join.since && wide,
-				None => !active.starts.contains_key(&id) && wide,
-			}
-		};
-		let live: Vec<(u64, bool)> = active
-			.into_iter()
-			.flat_map(|active| {
-				(active.live.iter())
-					.filter(|(id, range)| wire_join(range) == key && !active.fill_ids.contains(id))
-					.map(|(id, _)| (id, active.probe_ids.contains(&id)))
-			})
-			.collect();
-		// A demand range answers only while this edit keeps it: one the going-out ranges no longer
-		// ask, hidden by a wider range or collapsed into another, is retired with its answer.
-		let kept = ranges.iter().any(|range| wire_join(range) == key);
-		let demand_answers = kept && live.iter().any(|&(id, probe)| !probe && answers(id));
-		let added = kept && !live.iter().any(|&(_, probe)| !probe);
-		if demand_answers || added {
-			continue;
-		}
-		let probing: Vec<u64> = live.iter().filter(|(_, probe)| *probe).map(|(id, _)| *id).collect();
-		if !probing.iter().any(|&id| answers(id)) {
-			reasked.extend(probing);
-		}
-		probes.push(join_probe(join));
-	}
-	(probes, reasked)
-}
-
-/// The live probes in `reasked` whose join a fresh probe among `probes` still asks, so each is
-/// retired and asked afresh; the rest stay, as no probe that fit replaces them. Matched by the
-/// join each asks, not the whole range: the fresh probe asks the max its readers now wait
-/// with, which may differ from the one the live probe was answered under.
-fn fitted_reasks(
-	active: Option<&SubStream>,
-	reasked: std::collections::BTreeSet<u64>,
-	probes: &[lite::Range],
-) -> std::collections::BTreeSet<u64> {
-	if reasked.is_empty() {
-		return reasked;
-	}
-	let kept: std::collections::HashSet<_> = probes.iter().filter_map(wire_join).collect();
-	(reasked.into_iter())
-		.filter(|id| {
-			(active.and_then(|active| active.live.get(*id)))
-				.and_then(wire_join)
-				.is_some_and(|join| kept.contains(&join))
-		})
-		.collect()
-}
-
-/// The range a copy asks its upstream to place the live join `join` with: the join itself,
-/// under the widest max age its readers wait with, so readers waiting on it share it, as a
-/// demand range asking it goes out (see [`wire_ranges`]).
-fn join_probe(join: &track::JoinAsk) -> lite::Range {
-	lite::Range {
-		start: Some(lite::Anchor::Live {
-			min: join.min,
-			max: join.max(),
-		}),
-		end: join.end.map(lite::Anchor::Time),
-		..lite::Range::OPEN
-	}
-}
-
-/// The live join a wire range asks, as its lag and inclusive end (see [`through`]), `None`
-/// for one that isn't a live join. Where it lands doesn't depend on its max age.
-fn wire_join(range: &lite::Range) -> Option<(Option<Duration>, Option<u64>)> {
-	match range.start {
-		Some(lite::Anchor::Live { min, .. }) => Some((min, through(range.end))),
-		_ => None,
-	}
 }
 
 /// Why a lite-07 subscription whose tail lost the proof for what it owes gives its track back:
@@ -5364,13 +5254,13 @@ impl TrackServe {
 					Sub::Active(active) => active.live.next(),
 					Sub::None => 0,
 				};
+				let reopened = request.as_ref().is_some_and(|request| request.reopened);
 				let (demand, demand_ranges, max_age) = match request {
 					Some(request) => (Some(request.subscription), request.ranges, request.max_age),
 					None => (None, Vec::new(), None),
 				};
 				let asks = demand.as_ref().map_or(&[][..], |demand| &demand.asks[..]);
-				let joins = demand.as_ref().map_or(&[][..], |demand| &demand.joins[..]);
-				let count = demand_ranges.len() + asks.len() + joins.len() + fills.groups.iter().count();
+				let count = demand_ranges.len() + asks.len() + fills.groups.iter().count();
 				let fields = self.subscribe_fields(demand.as_ref().unwrap_or(&FillAsk::subscription()));
 				let budget = fit::Budget::new(self.subscriber.version, fields, next, count);
 				let (mut demand_ranges, groups) = fit::fit(demand_ranges, &fills.groups, &range_fills.avoid(), budget)?;
@@ -5378,22 +5268,17 @@ impl TrackServe {
 				range_fills.retire_skipped(&groups);
 				// The probes the readers' asks need, as many as fit beside the rest: those left out
 				// go once an answer lets the readers waiting on others go.
-				let active = match &*sub {
-					Sub::Active(active) => Some(active),
-					Sub::None => None,
-				};
-				if let Some(active) = active {
+				if let Sub::Active(active) = &*sub {
 					active.coalesce_joins(&mut demand_ranges);
 				}
-				let (probes, reasked) = wanted_probes(active, asks, joins, &demand_ranges);
+				let probes = probes(asks, &demand_ranges);
 				// A probe asks on behalf of the demand's readers, at what the demand asks as a whole.
 				let policy = demand.as_ref().map(Subscription::policy).unwrap_or_default();
 				let probes = probes.into_iter().map(|probe| probe.with_policy(policy)).collect();
 				let fill_ranges: Vec<_> = range_fills.ask.wire(&groups).collect();
 				let probes = budget.fit_after(demand_ranges.iter().chain(&fill_ranges), probes);
-				let reasked = fitted_reasks(active, reasked, &probes);
 				(
-					demand.map(|demand| (demand, demand_ranges, probes, reasked, max_age)),
+					demand.map(|demand| (demand, demand_ranges, probes, max_age, reopened)),
 					groups,
 				)
 			}
@@ -5403,8 +5288,9 @@ impl TrackServe {
 						subscription,
 						ranges,
 						max_age,
+						reopened,
 					} = request;
-					(subscription, ranges, Vec::new(), Default::default(), max_age)
+					(subscription, ranges, Vec::new(), max_age, reopened)
 				}),
 				Default::default(),
 			),
@@ -5416,7 +5302,7 @@ impl TrackServe {
 		// What goes on the wire: the demand's ranges, then the fills', each at its own priority
 		// and order, under the demand's other parameters. The demand alone sets the floor.
 		let request = match request {
-			Some((demand, demand_ranges, probes, reasked, max_age)) => {
+			Some((demand, demand_ranges, probes, max_age, reopened)) => {
 				let mut ranges = demand_ranges.clone();
 				ranges.extend(probes.iter().copied());
 				ranges.extend(fills.wire(&groups));
@@ -5426,8 +5312,8 @@ impl TrackServe {
 					demand: Some(demand),
 					demand_ranges,
 					probes: probes.len(),
-					reasked,
 					max_age,
+					reopened,
 				})
 			}
 			None if fills.is_empty() => None,
@@ -5436,9 +5322,9 @@ impl TrackServe {
 				demand: None,
 				demand_ranges: Vec::new(),
 				probes: 0,
-				reasked: Default::default(),
 				ranges: fills.wire(&groups).collect(),
 				max_age: None,
+				reopened: false,
 			}),
 		};
 
@@ -5457,9 +5343,9 @@ impl TrackServe {
 							demand,
 							demand_ranges,
 							probes,
-							reasked,
 							ranges,
 							max_age,
+							reopened: _,
 						} = wire;
 						// Downstream preferences changed: forward them upstream as a
 						// SUBSCRIBE_UPDATE (Lite03+ only; older peers can't carry one).
@@ -5483,9 +5369,11 @@ impl TrackServe {
 						// two: each gap they reach waits a fresh grace, which only delays giving up
 						// on one still owed.
 						let fills = ranges.len() - demand_ranges.len() - probes;
-						let (edit, changed) = active.edit(&ranges, (probes, fills), &reasked)?;
+						let (edit, changed) = active.edit(&ranges, (probes, fills))?;
 						// Before the update reaches the wire, as the SUBSCRIBE did.
 						producer.judge_under(narrowest(&active.live));
+						producer.report_oldest(active.oldest());
+						producer.report_latest(active.latest());
 						let widened = (changed && demand.is_some())
 							.then(|| subscription.start().or(active.started.flatten()).unwrap_or(0)..u64::MAX);
 						if let Ok(mut tail) = active.tail.write() {
@@ -5522,8 +5410,7 @@ impl TrackServe {
 							} else if start_moved {
 								let _ = producer.start_at(active.start);
 							}
-							// One restating what is live tells the publisher nothing, as when a join's
-							// tick moves while its probe is still unanswered: joins coalesce.
+							// One restating what is live tells the publisher nothing.
 							if edit != live || terms != (active.priority, active.order, active.max_delay) {
 								if let Some(cap) = subscription.cap.filter(|cap| cap.frame != 0)
 									&& let Some(entry) = self.subscriber.subscribes.lock().get_mut(&active.id)
@@ -5647,6 +5534,7 @@ impl TrackServe {
 			subscription,
 			ranges,
 			max_age,
+			reopened: newest.is_some(),
 		})
 	}
 
@@ -5684,9 +5572,9 @@ impl TrackServe {
 			demand,
 			demand_ranges,
 			probes,
-			reasked: _,
 			ranges,
 			max_age,
+			reopened,
 		} = wire;
 		// One asking only for fills is no live feed, so it leaves the floor alone.
 		if demand.is_some() {
@@ -5700,6 +5588,7 @@ impl TrackServe {
 			subscription,
 			ranges,
 			max_age,
+			reopened,
 		};
 		let mut establish = self.register(
 			request,
@@ -5759,6 +5648,7 @@ impl TrackServe {
 			subscription,
 			ranges,
 			max_age,
+			reopened,
 		} = request;
 		let id = self.subscriber.next_id.fetch_add(1, atomic::Ordering::Relaxed);
 
@@ -5804,6 +5694,7 @@ impl TrackServe {
 			subscription,
 			ranges,
 			max_age,
+			reopened,
 			tail,
 			parked: false,
 			fin: false,
@@ -5873,11 +5764,11 @@ struct Wire {
 	demand_ranges: Vec<lite::Range>,
 	/// How many probes follow the demand's ranges.
 	probes: usize,
-	/// The live probes to ask afresh; see [`SubStream::probes`].
-	reasked: std::collections::BTreeSet<u64>,
 	ranges: Vec<lite::Range>,
 	/// See [`Request::max_age`].
 	max_age: Option<Duration>,
+	/// See [`Request::reopened`].
+	reopened: bool,
 }
 
 /// A demand as a SUBSCRIBE carries it.
@@ -5888,6 +5779,9 @@ struct Request {
 	/// The `Subscriber Max Age` a wire before lite-07 carries: the demand's widest live
 	/// join's max, read before its span narrows.
 	max_age: Option<Duration>,
+	/// Whether it asks for every group from the newest an idle copy cached alone, as its
+	/// readers fill what the copy lacks below.
+	reopened: bool,
 }
 
 /// Opens the upstream SUBSCRIBE control stream: send the request, then (pre
@@ -5920,6 +5814,8 @@ struct Establish {
 	ranges: Vec<lite::Range>,
 	/// See [`Request::max_age`].
 	max_age: Option<Duration>,
+	/// See [`Request::reopened`].
+	reopened: bool,
 	tail: kio::Producer<Tail>,
 	/// Its group streams stay parked once it is active; see [`SubStream::parked`].
 	parked: bool,
@@ -6034,13 +5930,13 @@ impl Establish {
 			priority: policy.priority,
 			order: policy.order,
 			requested: self.subscription.start(),
+			reopened: self.reopened,
 			tail: self.tail.clone(),
 			started: None,
 			went_live: false,
 			finishing: None,
 			parked: self.parked,
 			starts: Default::default(),
-			join_ticks: Default::default(),
 			join_budgets: Default::default(),
 			declared: None,
 			end: None,
@@ -7375,9 +7271,6 @@ impl ServeLoop {
 			serving.anchored();
 			// Lite-07 names every start, so the copy waits for its wire rather than a grace.
 			serving.proven();
-			// Its ranges carry each live join and answer where each starts, which alone places
-			// a reader's.
-			serving.answers_joins();
 		} else {
 			serving.edge_from_groups();
 			// The wire's publisher starts a time at the first group at or after it, so its
@@ -7613,6 +7506,7 @@ impl ServeLoop {
 		// copy's own readers too, once what it said is recorded above: they would read an edge
 		// known before then as an empty track.
 		if largest != lite::Edge::Unknown {
+			self.serving.report_latest(active.latest());
 			self.serving.answer_edge();
 		}
 		// Only a live fill's or probe's Range ID matters from here.
@@ -7716,8 +7610,15 @@ impl ServeLoop {
 				// moved back restores it); elsewhere the
 				// request-tracked floor stands rather than a guess.
 				if active.start == active.requested && active.demand.is_some() {
-					let _ = match (serve.subscriber.version.resolves_start(), served) {
-						(true, Some(served)) => self.serving.start_resolved(served),
+					let _ = match (serve.subscriber.version.resolves_start(), served, active.drop_budget) {
+						// It names none of the groups below that the max age left out, so a reader
+						// within it would wait on them.
+						(true, Some(served), Some(budget)) => self.serving.start_limited(
+							served,
+							active.requested.unwrap_or(0)..served,
+							&track::Hole::stale(budget).capped(active.stale_cap),
+						),
+						(true, Some(served), None) => self.serving.start_resolved(served),
 						_ => self.serving.start_at(served),
 					};
 				}

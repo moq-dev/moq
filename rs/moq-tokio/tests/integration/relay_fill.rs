@@ -26,9 +26,6 @@ const GROUPS: u64 = 5;
 /// A group is as old as the start of the one after it, so this reaches groups 3 and up.
 const NARROW: Duration = Duration::from_millis(500);
 
-/// A live join's lag past every group, the largest every implementation carries losslessly.
-const REACH: Duration = Duration::from_millis((1 << 53) - 1);
-
 /// A WebSocket listener that accepts the relay's sessions in turn, each with the origin
 /// `origin` hands it: served to the relay, or fed from it.
 async fn listen(
@@ -273,10 +270,9 @@ async fn relay() -> anyhow::Result<()> {
 		anyhow::Ok(())
 	};
 
-	// The relay's copy starts where the publisher's budget put it. A join reaching back past every
-	// group takes each still within the budget, as a wire before lite-07 asks with its one max age.
+	// The relay's copy starts where the publisher's budget put it.
 	let narrow = Subscription::default().with_ranges([Range::from(Start::Live {
-		min: Some(REACH),
+		min: None,
 		max: Some(NARROW),
 	})]);
 	let mut first = relay.subscribe(narrow).await?;
@@ -479,9 +475,12 @@ fn table_subscription(ask: &serde_json::Value) -> Subscription {
 	let start = |range: &serde_json::Value| match range.get("start") {
 		None => Start::Oldest,
 		Some(start) => match start.get("live") {
-			Some(live) => Start::Live {
-				min: Some(Duration::from_millis(live.as_u64().expect("a lag"))),
-				max: None,
+			Some(live) => match live.as_u64().expect("a max age") {
+				0 => Start::LATEST,
+				max => Start::Live {
+					min: None,
+					max: Some(Duration::from_millis(max)),
+				},
 			},
 			None => Start::Time(start.as_u64().expect("a time")),
 		},

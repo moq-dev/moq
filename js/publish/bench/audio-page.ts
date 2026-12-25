@@ -131,7 +131,7 @@ async function measure(tracks: number, seconds: number, onDemand: boolean) {
 					ranges: [
 						{
 							start: {
-								live: { min: Duration.millis(seconds * 1000), max: Duration.millis(seconds * 1000) },
+								live: { min: null, max: Duration.millis(seconds * 1000) },
 							},
 						},
 					],

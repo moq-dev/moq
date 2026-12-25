@@ -21,7 +21,7 @@ import {
 import { Consumer as GroupConsumer, type Producer as GroupProducer } from "../group.ts";
 import { randomHop } from "../hop.ts";
 import * as Identity from "../identity.ts";
-import { hooks, NO_MAX_DELAY, staleHole } from "../internal.ts";
+import { hooks, staleHole } from "../internal.ts";
 import { createMockTransportPair, type MockTransport, settlesWithin, textFrame } from "../mock.ts";
 import { lines } from "../open.ts";
 import { Producer as OriginProducer } from "../origin.ts";
@@ -29,7 +29,7 @@ import * as Path from "../path.ts";
 import { sendOrder } from "../priority.ts";
 import { Front } from "../resume.ts";
 import { Reader, Readers, Stream, Writer, writeBudget } from "../stream.ts";
-import { topPolicy, withMax } from "../subscription.test-util.ts";
+import { LATEST, topPolicy, withMax } from "../subscription.test-util.ts";
 import { Timescale, Timestamp } from "../time.ts";
 import { RESERVED } from "../util/key.ts";
 import { wireOf } from "../wire.ts";
@@ -41,6 +41,7 @@ import { DataType } from "./stream.ts";
 import {
 	decodeSubscribeResponse,
 	decodeSubscribeResponseMaybe,
+	liveAnchor,
 	Subscribe,
 	type SubscribeEnd,
 	type SubscribeResponse,
@@ -90,10 +91,9 @@ function restate(version: Version, id = 0n) {
 	return hasRanges(version) ? { remove: [id] } : {};
 }
 
-// A lite-07 live join reaching back past every group, so it takes every group still within `max`
-// milliseconds of the live edge.
+// A lite-07 live join, which takes every group still within `max` milliseconds of the live edge.
 function within(max: number): WireRange {
-	return { start: { live: { min: Number.MAX_SAFE_INTEGER, max } } };
+	return { start: liveAnchor(max) };
 }
 
 test.each([Version.DRAFT_01, Version.DRAFT_03, Version.DRAFT_06])(
@@ -703,8 +703,8 @@ async function servedSubscription(
 		// Make the track a copy received from upstream before the SUBSCRIBE arrives, whose own feed
 		// starts at `start`, or whose upstream START is still pending without one.
 		received?: { start?: bigint };
-		// Have that copy place each live join where its upstream answers it, as a lite-07 one does.
-		answersJoins?: boolean;
+		// Have that copy learn from its upstream which group is the oldest, as a lite-07 one does.
+		awaitsEdge?: boolean;
 		// Leave the track unresolved until `accept`, as an on-demand track the SUBSCRIBE beats.
 		pending?: boolean;
 		// The `Subscriber Max Age` as decoded, in place of the scheduling tests' wide one.
@@ -755,7 +755,7 @@ async function servedSubscription(
 	};
 	let track = options.pending ? undefined : defined(broadcast.createTrack("video", info));
 	if (options.received && track) hooks.receiveTrack(track);
-	if (options.answersJoins && track) hooks.answersJoins(track);
+	if (options.awaitsEdge && track) hooks.awaitEdge(track);
 	for (const key of options.prefill ?? []) {
 		if (!track) throw new Error("a pending track holds nothing to prefill");
 		const group = hooks.createEmpty(track, key);
@@ -961,28 +961,31 @@ test("lite-07 SUBSCRIBE_START names each resolved range start", async () => {
 		prefill: [0n, 1n, 2n, 3n, 4n],
 		maxAge: Duration.millis(3_600_000),
 		ranges: [
-			// A live join 1 ms behind the newest frame, at 4 ms.
-			{ start: { live: { min: 1, max: null } } },
+			// At the latest group, at 4 ms.
+			{ start: liveAnchor(0) },
 			// Group 1 starts at 1 ms.
 			{ start: { time: 1n }, end: { absolute: 2n } },
 			// Empty, so it starts nowhere.
 			{ start: { absolute: 3n }, end: { absolute: 3n } },
-			// Empty only once its join resolves to group 3.
-			{ start: { live: { min: 1, max: null } }, end: { absolute: 2n } },
+			// Empty only once its join resolves to group 4.
+			{ start: liveAnchor(0), end: { absolute: 2n } },
+			// Back to the oldest group, though its max age expired it.
+			{ start: liveAnchor(1) },
 		],
 	});
 	try {
 		// Each range answered on its own, in Range ID order.
 		const starts: [bigint, bigint | undefined][] = [];
-		while (starts.length < 4) {
+		while (starts.length < 5) {
 			const resp = await decodeSubscribeResponse(sub.client.reader, version);
 			if ("start" in resp) starts.push([resp.start.id, resp.start.start]);
 		}
 		expect(starts).toEqual([
-			[0n, 3n],
+			[0n, 4n],
 			[1n, 1n],
 			[2n, undefined],
 			[3n, undefined],
+			[4n, 0n],
 		]);
 	} finally {
 		await sub.close();
@@ -1070,15 +1073,12 @@ test("lite-07 SUBSCRIBE_START reports an added range's start, which later update
 		const start = await next();
 		expect([start.id, start.start]).toEqual([0n, 0n]);
 
-		// A live join 2 ms behind the newest frame, at group 2, which takes Range ID 1.
-		await replayUpdate({ priority: 0, ranges: [{ start: { live: { min: 2, max: null } } }] }).encode(
-			sub.client.writer,
-			version,
-		);
+		// A live join at the latest group, at 4 ms, which takes Range ID 1.
+		await replayUpdate({ priority: 0, ranges: [{ start: liveAnchor(0) }] }).encode(sub.client.writer, version);
 		const started = await next();
-		expect([started.id, started.start]).toEqual([1n, 2n]);
+		expect([started.id, started.start]).toEqual([1n, 4n]);
 
-		// Newer groups arrive, and another update leaves the range live: it still starts at 2. The
+		// Newer groups arrive, and another update leaves the range live: it still starts at 4. The
 		// added range starts at time 9, which the live group 7 contains.
 		for (const key of [5n, 6n, 7n]) sub.serve(key);
 		await replayUpdate({ priority: 0, ranges: [{ start: { time: 9n } }] }).encode(sub.client.writer, version);
@@ -1087,8 +1087,8 @@ test("lite-07 SUBSCRIBE_START reports an added range's start, which later update
 		// The join stays a live join, placed by its Range ID: pinned to a time start, its groups would
 		// turn from live ones that expire past its max into history.
 		const ranges = sub.track.subscription.peek()?.ranges ?? [];
-		expect(ranges).toContainEqual({ start: { live: { min: Duration.millis(2), max: null } } });
-		expect(ranges.some((range) => range.start === 2n)).toBe(false);
+		expect(ranges).toContainEqual(LATEST);
+		expect(ranges.some((range) => range.start === 4n)).toBe(false);
 	} finally {
 		await sub.close();
 	}
@@ -1368,7 +1368,7 @@ test("lite-07 answers a bounded window that resolves empty and FINs in reply", a
 			prefill: [0n, 1n, 2n, 3n, 4n, 5n],
 			maxAge: Duration.millis(3_600_000),
 			// A live join at the latest group, past its end.
-			ranges: [{ start: { live: { min: 0, max: null } }, end: { absolute: 3n } }],
+			ranges: [{ start: liveAnchor(0), end: { absolute: 3n } }],
 		});
 		try {
 			const resp = await decodeSubscribeResponse(sub.client.reader, version);
@@ -1843,53 +1843,6 @@ test("lite draft-07: an edit moves the in-flight groups it covers", async () => 
 	}
 });
 
-test("lite draft-07: a frame places a measured join", async () => {
-	using clock = manual();
-	const sub = await servedSubscription({
-		version: Version.DRAFT_07,
-		received: {},
-		reported: 4000n,
-		ranges: [
-			{ start: { time: 0n }, priority: 2 },
-			{ start: { live: { min: 1000, max: 10_000 } }, priority: 7 },
-		],
-	});
-	const frame = (ms: number) => textFrame("x", Timestamp.fromMillis(ms));
-	const older = sub.track.appendGroup(frame(0));
-	const reader = sub.track.subscribe({ ranges: [{ start: { live: { min: Duration.millis(1000), max: null } } }] });
-	try {
-		expect(await sub.servedHeader()).toBe(0n);
-		const newest = sub.track.appendGroup(frame(2000));
-		expect(await sub.servedHeader()).toBe(2000n);
-		let read: bigint | undefined;
-		const pending = reader.recvGroup().then((group) => {
-			read = group?.start;
-			group?.close();
-		});
-		await clock.advance(Duration.ZERO);
-		const stream = sub.quic.sendStreams.uni[0];
-		expect(stream.sendOrder).toBe(sendOrder({ priority: 7, position: 1 }));
-		expect(read).toBeUndefined();
-		newest.writeFrame(frame(3000));
-		await clock.advance(Duration.ZERO);
-		expect([stream.sendOrder, read]).toEqual([sendOrder({ priority: 2 }), 2000n]);
-		await pending;
-		let woke = false;
-		const dispose = hooks.groupChanged(reader, () => {
-			woke = true;
-		});
-		newest.writeFrame(frame(3100));
-		await clock.advance(Duration.ZERO);
-		dispose();
-		expect(woke).toBe(false);
-		newest.finish();
-	} finally {
-		reader.close();
-		older.finish();
-		await sub.close();
-	}
-});
-
 // A live join waiting on its upstream's answer covers a history group in flight; once the upstream
 // places it past that group, the group falls to the history range's priority with no update.
 // Mirrors the Rust `lite07_a_placed_join_reranks_in_flight_history_without_an_edit`.
@@ -1898,7 +1851,7 @@ test("lite draft-07: a placed join re-ranks in-flight history without an edit", 
 	const sub = await servedSubscription({
 		version: Version.DRAFT_07,
 		received: {},
-		answersJoins: true,
+		awaitsEdge: true,
 		ranges: [
 			{ start: { time: 0n }, priority: 2 },
 			{ ...within(10_000), priority: 7 },
@@ -1911,7 +1864,7 @@ test("lite draft-07: a placed join re-ranks in-flight history without an edit", 
 		const stream = sub.quic.sendStreams.uni[0];
 		expect(stream.sendOrder).toBe(sendOrder({ priority: 7 }));
 
-		hooks.answerJoin(sub.track, 0n, Number.MAX_SAFE_INTEGER, undefined, 5n, 10_000);
+		hooks.reportOldest(sub.track, { group: 5n });
 		await clock.advance(Duration.ZERO);
 		expect(stream.sendOrder).toBe(sendOrder({ priority: 2 }));
 	} finally {
@@ -1928,7 +1881,7 @@ test("lite draft-07: a routed placed join re-ranks in-flight history without an 
 		version: Version.DRAFT_07,
 		routed: true,
 		received: {},
-		answersJoins: true,
+		awaitsEdge: true,
 		ranges: [
 			{ start: { time: 0n }, priority: 2 },
 			{ ...within(10_000), priority: 7 },
@@ -1941,11 +1894,48 @@ test("lite draft-07: a routed placed join re-ranks in-flight history without an 
 		const stream = sub.quic.sendStreams.uni[0];
 		expect(stream.sendOrder).toBe(sendOrder({ priority: 7 }));
 
-		hooks.answerJoin(sub.track, 0n, Number.MAX_SAFE_INTEGER, undefined, 5n, 10_000);
+		hooks.reportOldest(sub.track, { group: 5n });
 		await clock.advance(Duration.ZERO);
 		expect(stream.sendOrder).toBe(sendOrder({ priority: 2 }));
 	} finally {
 		group.finish();
+		await sub.close();
+	}
+});
+
+// TEMPORARY MIGRATION, delete with `keepsLater`: a deployed 0.22.0..0.22.4 peer sends a `Min Age` of 0
+// beside a wider `Max Age` to join at the latest group and keep every later one within that max. It
+// gets nothing from before the group it joined at, asks its track for none of it, and a retune moves
+// it nowhere. Mirrors the Rust `lite07_a_min_age_of_zero_keeps_the_groups_since_it_joined`.
+test.each([null, 60_000])("lite-07: a 0.22 join with Min Age 0 and Max Age %s keeps later groups", async (max) => {
+	const version = Version.DRAFT_07;
+	const range: WireRange = { start: { live: { latest: true, max } } };
+	const sub = await servedSubscription({ version, prefill: [0n, 1n, 2n], ranges: [range] });
+	const asked = () => sub.track.subscription.peek();
+	try {
+		const start = await decodeSubscribeResponse(sub.client.reader, version);
+		if (!("start" in start)) throw new Error("expected SUBSCRIBE_START");
+		expect(start.start.start).toBe(2n);
+		expect(await sub.servedSequence()).toBe(2n);
+		const wider = max === null ? null : Duration.millis(max);
+		expect(asked()?.ranges).toEqual([{ start: { live: { min: null, max: wider } } }]);
+		expect(asked()?.placed).toEqual(new Map([[0, 2n]]));
+
+		// Every later group goes out, though a newer one supersedes each at once.
+		for (const key of [3n, 4n, 5n]) sub.serve(key);
+		const served = [await sub.servedSequence(), await sub.servedSequence(), await sub.servedSequence()];
+		expect(served.sort()).toEqual([3n, 4n, 5n]);
+
+		await new SubscribeUpdate({
+			priority: 0,
+			ranges: [],
+			retune: [[0n, { priority: 3, order: "descending", max: 90_000 }]],
+		}).encode(sub.client.writer, version);
+		while (asked()?.ranges?.[0]?.priority !== 3) await sub.track.subscription.changed();
+		expect(asked()?.placed).toEqual(new Map([[0, 2n]]));
+		sub.serve(6n);
+		expect(await sub.servedSequence()).toBe(6n);
+	} finally {
 		await sub.close();
 	}
 });
@@ -1984,7 +1974,7 @@ test("lite draft-07: a retune keeps a time range where it resolved", async () =>
 test("lite draft-07: a retune to no max lifts a live join's limit", async () => {
 	const sub = await servedSubscription({
 		version: Version.DRAFT_07,
-		ranges: [{ start: { live: { min: 0, max: 100 } } }],
+		ranges: [within(100)],
 	});
 	try {
 		const before = sub.track.subscription.peek();
@@ -2044,7 +2034,7 @@ test("lite-07 sends a declared skip below a served group as SUBSCRIBE_SKIP", asy
 test("lite-07 names the skip below a live join placed at the track's first group", async () => {
 	const sub = await servedSubscription({
 		version: Version.DRAFT_07,
-		ranges: [{ start: { live: { min: 0, max: null } } }],
+		ranges: [{ start: liveAnchor(0) }],
 	});
 	try {
 		const group = hooks.appendEmpty(sub.track, Timestamp.fromMillis(5));
@@ -2065,15 +2055,16 @@ test("lite-07 names the skip below a live join placed at the track's first group
 // Mirrors the Rust `lite07_a_skip_below_the_first_group_learned_after_the_join_is_named` and
 // `lite07_a_late_skip_short_of_key_zero_stays_untold`.
 test("lite-07 names a skip below the track's first group learned after the join", async () => {
-	const cases: [boolean, bigint, [string, bigint, bigint][]][] = [
-		[false, 0n, [["skip", 0n, 5n]]],
-		[true, 0n, [["skip", 0n, 5n]]],
-		[false, 1n, []],
+	const cases: [WireRange, boolean, bigint, [string, bigint, bigint][]][] = [
+		[within(1000), false, 0n, [["skip", 0n, 5n]]],
+		[within(1000), true, 0n, [["skip", 0n, 5n]]],
+		[within(0), false, 0n, [["skip", 0n, 5n]]],
+		[within(0), false, 1n, []],
 	];
-	for (const [routed, from, expected] of cases) {
+	for (const [range, routed, from, expected] of cases) {
 		const sub = await servedSubscription({
 			version: Version.DRAFT_07,
-			ranges: [{ start: { live: { min: 0, max: null } } }],
+			ranges: [range],
 			routed,
 		});
 		try {
@@ -2763,7 +2754,7 @@ test("lite draft-07: an edge answered just before the loop parks answers its ran
 			return known;
 		};
 		// Wakes the parked loop with nothing for this subscription.
-		hooks.answerJoin(sub.track, 0n, 1_000, undefined, 0n, NO_MAX_DELAY);
+		hooks.reportOldest(sub.track, { group: 0n });
 		for (let i = 0; i < 10; i++) await flush();
 		if (!answered || !("start" in answered)) throw new Error("expected SUBSCRIBE_START");
 		expect(answered.start.id).toBe(0n);
@@ -3125,7 +3116,7 @@ const heldOldCases = [
 for (const resolved of [true, false]) {
 	test.each(heldOldCases)(`lite-07: held OLD %s (resolved ${resolved})`, async (max, nextMax, verdict) => {
 		const version = Version.DRAFT_07;
-		const sub = await servedSubscription({ version, ranges: [{ start: { live: { min: 0, max } } }] });
+		const sub = await servedSubscription({ version, ranges: [{ start: liveAnchor(max) }] });
 		try {
 			hooks.receiveTrack(sub.track);
 			// Resolved, the drop waits for the first START, which the unknown edge holds back; unresolved,

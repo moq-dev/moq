@@ -715,8 +715,7 @@ pub(super) struct Cursor {
 	/// [`Self::state`] for [`Self::poll_finished`], which a publisher re-polls on every
 	/// wake: one the track has not changed since skips the lock. Made on the first poll.
 	pub(super) finished: Option<Box<kio::Watch<TrackState>>>,
-	/// The time starts and live joins this cursor's window waits on that it counts in the
-	/// demand's asks.
+	/// The time starts this cursor's window waits on that it counts in the demand's asks.
 	pub(super) asked: Asked,
 }
 
@@ -734,10 +733,9 @@ pub(super) struct KeptOut {
 	pub(super) misses: miss::Misses,
 }
 
-/// The time starts and live joins a [`Cursor`] on a received lite-07 copy counts in its
-/// track's demand as waiting, each under the budget it waits with (see
-/// [`Subscription::asks`] and [`Subscription::joins`]): the session asks its upstream with a
-/// range of its own for each, and they leave as the cursor does.
+/// The time starts a [`Cursor`] on a received lite-07 copy counts in its track's demand as
+/// waiting (see [`Subscription::asks`]): the session asks its upstream with a range of its own
+/// for each, and they leave as the cursor does.
 #[derive(Default)]
 pub(super) struct Asked {
 	/// The demand counting them, once one is counted.
@@ -746,33 +744,24 @@ pub(super) struct Asked {
 	/// The demand's refusals when each of `times` was first counted, so only a refusal since
 	/// fails it.
 	pub(super) since: BTreeMap<u64, u64>,
-	pub(super) joins: Vec<JoinAsk>,
 }
 
 impl Asked {
-	/// Count `times` and `joins` instead of those counted now, each once however many of the
-	/// window's ranges wait on it: the demand counts readers, so a count added once is taken
-	/// once.
-	pub(super) fn set(
-		&mut self,
-		mut times: Vec<u64>,
-		mut joins: Vec<JoinAsk>,
-		subscriptions: impl FnOnce() -> SubscriptionsLock,
-	) {
+	/// Count `times` instead of those counted now, each once however many of the window's
+	/// ranges wait on it: the demand counts readers, so a count added once is taken once.
+	pub(super) fn set(&mut self, mut times: Vec<u64>, subscriptions: impl FnOnce() -> SubscriptionsLock) {
 		// Sorted, so taking duplicates out and diffing against what is counted stay linear past
 		// the sort: a copy's readers can wait on thousands of time starts, re-asked on every sync.
 		times.sort_unstable();
 		times.dedup();
-		joins.sort_unstable();
-		joins.dedup();
-		if times == self.times && joins == self.joins {
+		if times == self.times {
 			return;
 		}
 		let subscriptions = self.subscriptions.get_or_insert_with(subscriptions);
 		let wakes: Vec<kio::WaiterList> = {
 			let mut subs = subscriptions.lock();
 			/// Each ask `new` adds (`true`) or `old` lost (`false`), both sorted without duplicates.
-			fn changes<T: Copy + Ord>(old: &[T], new: &[T]) -> Vec<(T, bool)> {
+			fn changes(old: &[u64], new: &[u64]) -> Vec<(u64, bool)> {
 				let (mut old, mut new) = (old.iter().peekable(), new.iter().peekable());
 				let mut changes = Vec::new();
 				loop {
@@ -799,7 +788,7 @@ impl Asked {
 			}
 			let refusals = subs.refusals();
 			let since = &mut self.since;
-			let times = changes(&self.times, &times).into_iter().map(|(time, waits)| {
+			let changed = changes(&self.times, &times).into_iter().map(|(time, waits)| {
 				let at = match waits {
 					true => {
 						since.insert(time, refusals);
@@ -809,13 +798,9 @@ impl Asked {
 				};
 				subs.ask(time, at, waits)
 			});
-			let times: Vec<_> = times.collect();
-			let joins = changes(&self.joins, &joins)
-				.into_iter()
-				.map(|(join, waits)| subs.join(join, waits));
-			times.into_iter().chain(joins).collect()
+			changed.collect()
 		};
-		(self.times, self.joins) = (times, joins);
+		self.times = times;
 		for mut wakes in wakes {
 			wakes.wake();
 		}
@@ -838,7 +823,7 @@ impl Asked {
 				.collect()
 		};
 		if times.len() < self.times.len() {
-			self.set(times, self.joins.clone(), || subscriptions);
+			self.set(times, || subscriptions);
 		}
 	}
 
@@ -854,9 +839,7 @@ impl Asked {
 
 impl Drop for Asked {
 	fn drop(&mut self) {
-		self.set(Vec::new(), Vec::new(), || {
-			unreachable!("nothing counted without a demand")
-		});
+		self.set(Vec::new(), || unreachable!("nothing counted without a demand"));
 	}
 }
 
@@ -1329,10 +1312,11 @@ pub(super) enum Change {
 	All(Vec<(u64, Range)>),
 }
 
-/// The join tick each live join range in `prefs` keyed `keys` was added at: see
-/// [`demand::Prefs::since`].
-pub(super) fn since_of(prefs: &demand::Prefs, keys: impl IntoIterator<Item = u64>) -> BTreeMap<u64, Joining> {
-	keys.into_iter().map(|key| (key, prefs.joining(key))).collect()
+/// The group each range in `prefs` keyed `keys` was already placed at, by key.
+pub(super) fn placed_of(prefs: &demand::Prefs, keys: impl IntoIterator<Item = u64>) -> BTreeMap<u64, u64> {
+	(keys.into_iter())
+		.filter_map(|key| Some((key, prefs.placed(key)?)))
+		.collect()
 }
 
 /// The capacity, in keys, a reader keeps in [`Filter::arrived`] between arrival walks.
@@ -1396,9 +1380,9 @@ impl Cursor {
 		subscription: Preferences,
 		counted: Option<admits::Counted>,
 	) -> Self {
-		// The ranges floor the cursor, raised for a live join by its lag, and the budget
-		// picks where above it to start, timed or not: delivery skips the cached groups it
-		// already judges stale, on whichever clock convicts them.
+		// The ranges floor the cursor, and the budget picks where above it to start, timed or
+		// not: delivery skips the cached groups it already judges stale, on whichever clock
+		// convicts them.
 		if subscription.read().joins_live() {
 			TrackState::ask(state.read(), Ask::Join);
 		}
@@ -1406,10 +1390,9 @@ impl Cursor {
 			let preferences = subscription.read();
 			let ranges_revision = preferences.revision;
 			let state = state.read();
-			let since = since_of(&preferences, preferences.ranges().map(|(key, _)| key));
-			let window = Window::keyed_since(
+			let window = Window::keyed_placed(
 				preferences.ranges(),
-				|key| since.get(&key).copied().unwrap_or_default(),
+				|key| preferences.placed(key),
 				state.latest_live(),
 				&*state,
 			);
@@ -1489,12 +1472,6 @@ impl Cursor {
 		// What the group read walks, which this poll may move outside that read.
 		let walks = (self.filter.revision, self.fill_view());
 		self.sync();
-		// The drop scan below parks on the track alone, which a join's answer leaves unwritten.
-		// Registered before syncing again, so an answer landing meanwhile is not missed.
-		if self.filter.window.is_reaching() {
-			self.state.read().watch_join(waiter);
-			self.sync();
-		}
 		if self.drops.is_none() {
 			self.drops = Some(Forwarding::default());
 			if let Some(misses) = &self.misses {
@@ -1669,7 +1646,7 @@ impl Cursor {
 	}
 
 	/// Bring [`Self::window`] up to date: the ranges the subscriber changed resolved, placing
-	/// live joins behind the latest group then, and settled as the groups it waits on arrive,
+	/// live joins by the latest group then, and settled as the groups it waits on arrive,
 	/// and count the time starts it still waits on in the demand's asks. Returns whether the
 	/// window moved.
 	pub(super) fn sync(&mut self) -> bool {
@@ -1690,17 +1667,15 @@ impl Cursor {
 		moved
 	}
 
-	/// Count the time starts and live joins the window waits on in the demand's asks, on a
-	/// received lite-07 copy, whose session asks its upstream to place each (see [`Asked`]).
+	/// Count the time starts the window waits on in the demand's asks, on a received lite-07
+	/// copy, whose session asks its upstream to place each (see [`Asked`]).
 	pub(super) fn ask(&mut self) {
 		let window = &self.filter.window;
 		let mut times = window.asks().peekable();
-		let mut joins = window.joins().peekable();
 		if times.peek().is_none()
-			&& joins.peek().is_none()
+			&& !window.is_reaching()
 			&& !self.filter.awaits_tail.load(Ordering::Relaxed)
 			&& self.asked.times.is_empty()
-			&& self.asked.joins.is_empty()
 		{
 			return;
 		}
@@ -1712,26 +1687,15 @@ impl Cursor {
 			true => times.chain(state.tail_asks_of(window)).collect(),
 			false => Vec::new(),
 		};
-		let bound = state.demand_bound();
-		let joins = match Holdings::answers_joins(&*state) {
-			true => (joins.map(|(min, end, budget, since)| JoinAsk {
-				min,
-				end,
-				budget: clamp_max_delay(budget, bound),
-				since,
-			}))
-			.collect(),
-			false => Vec::new(),
-		};
 		let subscriptions = state.subscriptions.clone();
 		// Released first, so the two locks never nest.
 		drop(state);
-		self.asked.set(times, joins.clone(), || subscriptions.clone());
+		self.asked.set(times, || subscriptions.clone());
 		// The upstream refused to place one: the reads fail with its error, as a refused
 		// lookup's do, and a later reader asks again.
 		if let Some(err) = self.asked.refused() {
 			(self.filter.refused, self.filter.stale) = (Some(err), true);
-			self.asked.set(Vec::new(), joins, || subscriptions);
+			self.asked.set(Vec::new(), || subscriptions);
 		}
 	}
 
@@ -1745,8 +1709,8 @@ impl Cursor {
 					false => match preferences.changes(self.filter.resolved) {
 						demand::Changes::Keys(keys) => Some(keys),
 						demand::Changes::Overflowed => {
-							let (ranges, joining) = self.filter.window.ranges();
-							Some(preferences.differ(ranges, joining))
+							let (ranges, placed) = self.filter.window.ranges();
+							Some(preferences.differ(ranges, placed))
 						}
 						demand::Changes::Restated => None,
 					},
@@ -1760,7 +1724,7 @@ impl Cursor {
 					Change::All(ranges) => ranges.iter().map(|(key, _)| *key).collect(),
 				};
 				self.filter.fetch = preferences.fetches();
-				(preferences.revision, change, since_of(&preferences, keys))
+				(preferences.revision, change, placed_of(&preferences, keys))
 			})
 		};
 		// A settled window has nothing to read from the track, whose lock every subscriber
@@ -1771,8 +1735,8 @@ impl Cursor {
 		let state = self.state.read();
 		let holdings = &*state;
 		let moved = match changed {
-			Some((revision, change, since)) => {
-				let since = |key: u64| since.get(&key).copied().unwrap_or_default();
+			Some((revision, change, placed)) => {
+				let placed = |key: u64| placed.get(&key).copied();
 				self.filter.resolved = revision;
 				match change {
 					Change::Edit(changes) => {
@@ -1780,10 +1744,10 @@ impl Cursor {
 							.iter()
 							.filter_map(|(key, range)| Some((*key, (*range)?)))
 							.collect();
-						self.filter.window.edit_since(
+						self.filter.window.edit_placed(
 							changes.iter().map(|(key, _)| *key),
 							&added,
-							since,
+							placed,
 							state.latest_live(),
 							holdings,
 						);
@@ -1793,7 +1757,12 @@ impl Cursor {
 						});
 					}
 					Change::All(ranges) => {
-						(self.filter.window).replace(Window::keyed_since(ranges, since, state.latest_live(), holdings));
+						(self.filter.window).replace(Window::keyed_placed(
+							ranges,
+							placed,
+							state.latest_live(),
+							holdings,
+						));
 						self.filter.lookups.clear();
 					}
 				}
@@ -1804,9 +1773,9 @@ impl Cursor {
 			None if self.filter.window.is_settled() => false,
 			// The live feed had no group when the ranges resolved, so the newest one then was
 			// the first to arrive, or the newest once it went live, however many have arrived
-			// or left since. A live join not yet started reaches back by its lag.
+			// or left since.
 			None if self.filter.window.is_pending() => self.filter.window.settle(state.first_live(), holdings),
-			// A live join waiting on a group to measure the live edge by has not started either.
+			// A live join waiting on its upstream has not started either.
 			None => self.filter.window.settle(state.latest_live(), holdings),
 		};
 		drop(state);
@@ -2547,9 +2516,6 @@ impl Cursor {
 			if res.is_pending() {
 				// The end can settle with no write: when the grace for a missing group passes.
 				state.watch_tail(waiter);
-				if self.filter.window.is_reaching() {
-					state.watch_join(waiter);
-				}
 				state.watch_places(self.filter.window.asks(), waiter);
 			}
 			res

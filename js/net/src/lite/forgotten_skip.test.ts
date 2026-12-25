@@ -13,8 +13,9 @@ import { hooks } from "../internal.ts";
 import { createMockTransportPair } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
-import { withMax } from "../subscription.test-util.ts";
+import { LATEST, withMax } from "../subscription.test-util.ts";
 import { Timescale, Timestamp } from "../time.ts";
+import type { Subscription } from "../track.ts";
 import { ALPN_07 } from "./version.ts";
 
 const manual = useManualClock();
@@ -28,11 +29,8 @@ const INTERVAL = 3_000;
 const FIRST = 60_000;
 const WIDE = FIRST + 2 * INTERVAL;
 
-// Both relays follow the live edge under a budget that folds the history behind it.
-const LIVE = withMax({
-	ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.ZERO } } }],
-	delay: { max: Duration.millis(500) },
-});
+// Both relays follow the live edge, which folds the history behind it.
+const LIVE: Subscription = { ranges: [LATEST] };
 const HISTORY = withMax({ ranges: [{ start: BigInt(WIDE) }], delay: { max: null }, order: "ascending" });
 
 test.each([

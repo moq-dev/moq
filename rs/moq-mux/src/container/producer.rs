@@ -1803,7 +1803,7 @@ mod tests {
 	fn replay() -> moq_net::track::Subscription {
 		moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 			moq_net::track::Start::Live {
-				min: Some(RECORDING_MAX_DELAY),
+				min: None,
 				max: Some(RECORDING_MAX_DELAY),
 			},
 		)
@@ -2513,7 +2513,7 @@ mod tests {
 			track.subscribe(
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 					moq_net::track::Start::Live {
-						min: Some(discontinuity_max_age),
+						min: None,
 						max: Some(discontinuity_max_age),
 					},
 				)]),

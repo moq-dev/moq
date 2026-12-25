@@ -13,7 +13,7 @@ import * as Identity from "./identity.ts";
 import type { Session as IetfSession } from "./ietf/session.ts";
 import { Subscriber as IetfSubscriber } from "./ietf/subscriber.ts";
 import { Version as IetfVersion } from "./ietf/version.ts";
-import { type DropRun, type Hole, hooks, NO_MAX_DELAY, staleHole } from "./internal.ts";
+import { type DropRun, type Hole, hooks, staleHole } from "./internal.ts";
 import type { Lister } from "./listing.ts";
 import { Version } from "./lite/version.ts";
 import { textFrame } from "./mock.ts";
@@ -22,7 +22,7 @@ import * as Path from "./path.ts";
 import { receiveFrame, sendPayload } from "./payload.ts";
 import { Front, routeFailed } from "./resume.ts";
 import { Reader } from "./stream.ts";
-import { everyRange, topPolicy, withMax } from "./subscription.test-util.ts";
+import { everyRange, LATEST, topPolicy, withMax } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import type * as track from "./track.ts";
 import { unwanted } from "./util/demand.ts";
@@ -153,11 +153,11 @@ async function expectOld(read: Promise<unknown>) {
 }
 
 /**
- * A live join at the newest group, or the first to arrive, whose groups go stale `max` behind the
- * live edge: what a reader subscribing before any group asks to follow the track from there.
+ * A live join of every group within `max` of the live edge: what a reader subscribing before any
+ * group asks to follow the track from there.
  */
 function joining(max: Duration | null): track.Subscription {
-	return { ranges: [{ start: { live: { min: Duration.ZERO, max } } }] };
+	return { ranges: [{ start: { live: { min: null, max } } }] };
 }
 
 /** Every group sequence readable without waiting. */
@@ -849,9 +849,7 @@ test.each([false, true])(
 				fills.push(fill);
 		})();
 		front.serve(handles[0]);
-		const sub = front.consumer
-			.track("seq")
-			.subscribe({ ranges: [{ start: { live: { min: Duration.secs(30), max: null } } }] });
+		const sub = front.consumer.track("seq").subscribe({ ranges: [{ start: { live: { min: null, max: null } } }] });
 		const early = other ? tb.producer.subscribe({ ranges: [{ start: 0n, end: 10n }] }) : undefined;
 		defer(() => {
 			early?.close();
@@ -894,9 +892,7 @@ test("a backfill through an inner front that ended cleanly lets the read close",
 	const [ta, tb] = sources.map(timedCopy);
 	for (const t of [ta, tb]) hooks.receiveTrack(t.producer);
 	front.serve(handles[0]);
-	const sub = front.consumer
-		.track("seq")
-		.subscribe({ ranges: [{ start: { live: { min: Duration.secs(30), max: null } } }] });
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{ start: { live: { min: null, max: null } } }] });
 	defer(() => {
 		sub.close();
 		front.consumer.close();
@@ -940,9 +936,7 @@ test("a backfill through an inner front that ended cleanly keeps its unread grou
 	const [ta, tb] = sources.map(timedCopy);
 	for (const t of [ta, tb]) hooks.receiveTrack(t.producer);
 	front.serve(handles[0]);
-	const sub = front.consumer
-		.track("seq")
-		.subscribe({ ranges: [{ start: { live: { min: Duration.secs(30), max: null } } }] });
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{ start: { live: { min: null, max: null } } }] });
 	defer(() => {
 		sub.close();
 		front.consumer.close();
@@ -2251,12 +2245,7 @@ test("a routed reader serves its live join as the serving copy resolves it", asy
 	for (let key = 0n; key < 5n; key++) ta.write(key);
 	const front = new Front();
 	front.serve(a.consume());
-	const sub = front.consumer.track("seq").subscribe(
-		withMax({
-			delay: { max: null },
-			ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.ZERO } }, end: 5n }],
-		}),
-	);
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{ ...LATEST, end: 5n }] });
 	defer(() => {
 		sub.close();
 		front.consumer.close();
@@ -2297,42 +2286,36 @@ test("a switch asks a placed live join with its max", async () => {
 
 	front.serve(b.consume());
 	await settle();
-	// The copy's aggregate, where a placed join's lag places nothing.
 	const asked = hooks.requested(next.producer).peek();
-	expect(asked?.ranges).toEqual([{ start: { live: { min: Duration.ZERO, max: hour } } }]);
+	expect(asked?.ranges).toEqual([{ start: { live: { min: null, max: hour } } }]);
 	// At the group the reader was in, as Rust's: JS asks it whole, with no frame to resume at.
 	expect(asked?.placed).toEqual(new Map([[0, 66n]]));
 });
 
 // A front's reader subscribes to a copy only once a route serves it, which may be after the copy's
-// upstream answered the reader's live join. The copy takes the tick the reader added its range at,
-// not its own later one, so it places the join from that answer rather than asking again. Mirrors
-// the Rust fix behind `Copy::stamp`.
+// upstream answered an earlier live join: the copy keeps that answer, so it places the reader without
+// asking again.
 test("a front's reader places a live join from an answer its copy recorded before subscribing", async () => {
 	const a = new BroadcastProducer();
 	const ta = copy(a);
 	hooks.receiveTrack(ta.producer);
-	hooks.answersJoins(ta.producer);
+	hooks.awaitEdge(ta.producer);
 	for (let key = 0n; key < 5n; key++) ta.write(key);
 	const front = new Front();
-	const sub = front.consumer.track("seq").subscribe(
-		withMax({
-			delay: { max: null },
-			ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.ZERO } } }],
-		}),
-	);
+	const sub = front.consumer
+		.track("seq")
+		.subscribe({ ranges: [{ start: { live: { min: null, max: Duration.secs(10) } } }] });
 	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
 	});
-	// The copy's upstream answered the join after the reader added it, before any copy asked.
-	hooks.answerJoin(ta.producer, 0n, 0, undefined, 3n, NO_MAX_DELAY);
+	hooks.reportOldest(ta.producer, { group: 3n });
+	hooks.answerEdge(ta.producer);
 	front.serve(a.consume());
 	await settle();
 	await settle();
 	expect(drain(sub)).toEqual([4n, 3n]);
-	expect(hooks.requested(ta.producer).joins()).toEqual([]);
 });
 
 // Mirrors the Rust `Reader::exhausted`: the serving copy judges the window from its resume point,

@@ -1159,7 +1159,7 @@ mod tests {
 			track.subscribe(
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(30)),
+						min: None,
 						max: Some(Duration::from_secs(30)),
 					},
 				)]),
@@ -1380,7 +1380,7 @@ mod tests {
 			let mut import = Track::audio(request, catalog.reserve(), AudioInit::new(format, init)).unwrap();
 			let replay = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 				moq_net::track::Start::Live {
-					min: Some(Duration::from_secs(30)),
+					min: None,
 					max: Some(Duration::from_secs(30)),
 				},
 			)]);
@@ -1956,7 +1956,7 @@ mod tests {
 		// Delay-tolerant, so the first group is still delivered once the second exists.
 		let replay = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 			moq_net::track::Start::Live {
-				min: Some(Duration::from_secs(30)),
+				min: None,
 				max: Some(Duration::from_secs(30)),
 			},
 		)]);
@@ -2058,7 +2058,7 @@ mod tests {
 			.subscribe(
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(30)),
+						min: None,
 						max: Some(Duration::from_secs(30)),
 					},
 				)]),

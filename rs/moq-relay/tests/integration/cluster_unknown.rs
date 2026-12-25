@@ -173,7 +173,7 @@ async fn read_first_frame(relay: &cluster::Cluster, auth: &auth::Auth) -> Result
 	// selected group's frame is still crossing the redundant mesh.
 	let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 		moq_net::track::Start::Live {
-			min: Some(Duration::ZERO),
+			min: None,
 			max: Some(Duration::from_secs(1)),
 		},
 	)]);

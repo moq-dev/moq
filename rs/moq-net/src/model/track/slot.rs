@@ -344,160 +344,24 @@ impl Holdings for TrackState {
 			&& !(self.data.upstream.anchors == Anchors::Wire && self.data.fills.read().has_handlers())
 	}
 
-	/// In media time, from the newest frame held, or the newest group still served when it
-	/// starts later, never a group given up, as a time the window resolves like any range start;
-	/// on a scale-less track, by arrival on this hop's clock, as expiry measures it.
-	///
-	/// A received lite-07 copy places it only where its upstream answered a range asking the
-	/// same join (see [`Self::answered_join`]): the live edge is the upstream's, which no group held
-	/// here measures, and a start past groups a narrower `max` expired would skip groups this
-	/// reader still wants. Otherwise it waits on its upstream, which its session asks with a range
-	/// of its own, until the copy completes: a session settles a lite-07 copy's tail only once
-	/// every range it asked is answered. Another copy whose wire reports where its ranges start,
-	/// or a lite-07 copy once complete, places it only where the groups it holds prove, and waits
-	/// otherwise, until its end is declared and settled: then the join resolves as a time start.
-	///
-	/// An idle copy waits as [`Self::latest_live`] does: what an ended feed left measures no
-	/// live edge, and the groups it missed since leave a hole the next feed may not fill.
-	fn join(&self, min: Option<Duration>, end: Option<u64>, budget: Duration, since: u64) -> Join {
-		// Once the copy completes, nothing more is answered: it places as the groups held
-		// measure it, unless an answer already named a group (see `Window::place_range`).
-		if self.joins_answered() {
-			return match self.join_answer(min, end, budget, since) {
-				Some(answer) => answer.start.map_or(Join::Empty, Join::Group),
-				None => Join::Unknown,
-			};
-		}
-		if !self.readable() {
-			return Join::Unknown;
-		}
-		let oldest = || self.walked(..).next().map(|(&key, _)| Join::Group(key));
-		let Some(info) = self.info.as_ref() else {
-			return Join::Unknown;
-		};
-		let wire = self.data.upstream.anchors == Anchors::Wire;
-		// Nothing more arrives, so the read ends as the groups held stand, as the arrival walk
-		// ends it: every group below the end arrived, even one still filling.
-		let ended = self.outcome.is_final() || self.is_complete();
-		let Some(scale) = info.timescale else {
-			let aged = min.and_then(|min| self.walked(..).rev().find(|(_, slot)| self.aged(slot.arrived, min)));
-			return match aged {
-				Some((&key, _)) => Join::Group(key),
-				// This copy's arrivals don't reach back that far yet, but its upstream's may. One with
-				// no lag limit, which no arrival ever reaches, waits only on an upstream that answers
-				// joins, whose answer may still land until the read ends.
-				None if wire && (min.is_some() || (self.data.upstream.answers_joins && !ended)) => Join::Unknown,
-				// It reaches back past every arrival, so it starts where a time start from 0
-				// does, taking a lower group that arrives late as the oldest group would. On a copy
-				// that asks upstream for any lower group the copy lacks, as on a timed track.
-				None => Join::Time(0),
-			};
-		};
-		// The newest group's newest frame, held, expired in place by an ended track's sweep, or
-		// let go of by the cache: its publisher reached it. An older group's later frames don't
-		// move it, held or not.
-		// Held or released alike, down to the first that presents a frame: a group with none,
-		// still cached or not, measures nothing, as `live_edge` skips it.
-		let expired = self
-			.data
-			.lookup
-			.iter()
-			.rev()
-			.filter(|(_, slot)| slot.succeeds() && slot.group.is_started())
-			.find_map(|(&key, slot)| Some((key, slot.group.latest().or_else(|| self.started_at(slot))?)));
-		let newest = self
-			.live_edge(&Servable::ALL)
-			.map(|edge| (edge.key, edge.timestamp))
-			.into_iter()
-			.chain(expired)
-			.chain(self.data.eviction.departed_edge)
-			.reduce(|held, gone| if gone > held { gone } else { held })
-			.and_then(|(_, edge)| edge.convert(scale).ok())
-			.map(Timestamp::value);
-		// Rounded up to whole ticks, so the start is never newer than the lag allows; one past
-		// every timestamp, or with no lag limit, reaches back to the oldest group.
-		let back = min.map_or(u64::MAX, |min| {
-			u64::try_from(
-				min.as_nanos()
-					.saturating_mul(u128::from(scale.as_u64()))
-					.div_ceil(1_000_000_000),
-			)
-			.unwrap_or(u64::MAX)
-		});
-		if self.data.upstream.anchors == Anchors::Refused || self.data.upstream.starts_at_keys {
-			// Keys that aren't times: by when each group's first frame presented. No group
-			// presents before time 0, so a join reaching back that far starts as the oldest group
-			// does, taking a lower group that arrives late rather than starting at the oldest group
-			// this hop happens to hold. One with no lag limit needs no frame to measure it by, so
-			// groups whose frames are still on their way place it all the same.
-			let target = match newest {
-				_ if min.is_none() => 0,
-				Some(newest) => newest.saturating_sub(back),
-				// No frame measures the edge yet, and the read ends before one must: it starts at
-				// the oldest group held.
-				None if ended => 0,
-				None => return Join::Unknown,
-			};
-			if target == 0 {
-				return Join::Oldest;
+	/// A lite-07 copy holds only the groups its feed brought, so its upstream says which is the
+	/// oldest, and it reaches back over what it holds only once nothing more can say.
+	fn reach(&self, end: Option<u64>) -> Reach {
+		match self.data.upstream.oldest {
+			Some(oldest) if oldest.covers(end) => Reach::Upstream(oldest.group),
+			_ if self.awaits_oldest() => Reach::Unknown,
+			// Groups keyed by sequence say nothing of when one still to come below those held presents.
+			_ if self.timescale().is_some()
+				&& (self.data.upstream.anchors == Anchors::Refused || self.data.upstream.starts_at_keys) =>
+			{
+				Reach::Held(None)
 			}
-			let started = |slot: &Slot| {
-				self.started_at(slot)
-					.and_then(|start| start.convert(scale).ok())
-					.is_some_and(|start| start.value() <= target)
-			};
-			let key = self.walked(..).rev().find(|(_, slot)| started(slot));
-			return key
-				.map(|(&key, _)| Join::Group(key))
-				.or_else(oldest)
-				.unwrap_or(Join::Unknown);
-		}
-		// Keys are group starts, so the newest group held starts no later than the edge, and
-		// on a copy so does the newest group its upstream answered with: one still filling in
-		// older groups measures from where its upstream's feed is, not from them.
-		let held = self.walked(..).next_back().map(|(&key, _)| key);
-		let answered = match self.data.upstream.feed {
-			Feed::Live { edge, .. } if wire => edge,
-			_ => None,
-		};
-		let Some(edge) = newest.max(held).max(answered) else {
-			return Join::Unknown;
-		};
-		let target = edge.saturating_sub(back);
-		// No group starts before time 0, so a join reaching back that far starts where a time
-		// start from 0 does, whatever a copy holds.
-		if target == 0 || !wire || self.containing_received(target) != Containing::Unknown {
-			return Join::Time(self.past_departures(target));
-		}
-		// Groups never overlap in time, so one held starting by the target with a frame at or
-		// past it contains it: every later group starts after that frame.
-		let holder = self.walked(..=target).next_back();
-		let through = |slot: &Slot| slot.group.latest().and_then(|latest| latest.convert(scale).ok());
-		match holder {
-			Some((&key, slot)) if through(slot).is_some_and(|through| through.value() >= target) => Join::Group(key),
-			// Once every group below the declared end arrived or was given up, the edge is final
-			// and no more groups will prove it: a time start asks upstream.
-			_ if ended => Join::Time(target),
-			_ => Join::Unknown,
+			_ => Reach::Held(Some(self.past_departures())),
 		}
 	}
 
-	fn answers_joins(&self) -> bool {
-		self.joins_answered()
-	}
-
-	fn awaits_tail(&self) -> bool {
-		self.tail_asks().next().is_some()
-	}
-
-	fn answered_join(
-		&self,
-		min: Option<Duration>,
-		end: Option<u64>,
-		budget: Duration,
-		since: u64,
-	) -> Option<Option<u64>> {
-		Some(self.join_answer(min, end, budget, since)?.start)
+	fn awaits_latest(&self, end: Option<u64>) -> bool {
+		self.awaits_latest(end) || self.tail_asks().next().is_some()
 	}
 
 	fn never_produced(&self, keys: ops::Range<u64>) -> bool {

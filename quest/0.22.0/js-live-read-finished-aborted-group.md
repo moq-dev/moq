@@ -19,7 +19,7 @@ Boundaries and non-goals: keep `phase = "additive"` (`just api-diff --deny` pass
 
 ### 2. Fix live-join placement and completion in `js/net`
 
-- After [drop-lite-07-min-age.md](/quest/0.22.0/drop-lite-07-min-age.md) removes per-`Min Age` relay join-placement state, fix live-join placement and end-of-track resolution in `js/net/src/track.ts` and `js/net/src/window.ts` (plus `js/net/src/resume.ts` if route-switch readers share the hang) so an aborted group on a finished track never leaves a live reader waiting for a live edge or group that can no longer arrive.
+- Now that [#13632](https://github.com/moq-dev/moq/pull/13632) removed the per-`Min Age` relay join-placement state, fix live-join placement and end-of-track resolution in `js/net/src/track.ts` and `js/net/src/window.ts` (plus `js/net/src/resume.ts` if route-switch readers share the hang) so an aborted group on a finished track never leaves a live reader waiting for a live edge or group that can no longer arrive.
 - Cross-check the behavior against `rs/moq-net` so Rust and JS live reads agree on finished tracks with aborted groups.
 
 ### 3. Verification
@@ -28,10 +28,6 @@ Boundaries and non-goals: keep `phase = "additive"` (`just api-diff --deny` pass
 - Run `just check` (and `just test interop --all` if wire/session handling changes).
 
 Public API: none (behavior-only bug fix). Wire: none.
-
-## Required
-
-- [Stop using Min Age on moq-lite-07 and delete relay join-placement state](/quest/0.22.0/drop-lite-07-min-age.md) - removes per-`Min Age` relay join-placement state in `js/net/src/window.ts` and `js/net/src/track.ts` before changing live-join completion on finished tracks
 
 ## Closes
 

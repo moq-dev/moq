@@ -490,9 +490,10 @@ test("through a lite-06 upstream, a group reported dropped as it lands reaches a
 	chained.write(7000);
 	expect(groupsOf(await drain(clock, first))).toEqual([]);
 
-	// Widening alone recovers group 7, before another reader joins.
+	// Widening alone takes back group 7 and every group below the start that the budget expired, before
+	// another reader joins.
 	first.update(withMax({ delay: { max: Duration.millis(60_000) }, ranges: [{}] }));
-	expect(groupsOf(await drain(clock, first))).toEqual([7000n]);
+	expect(groupsOf(await drain(clock, first))).toEqual([0n, 1000n, 2000n, 3000n, 4000n, 7000n]);
 	const second = chained.remote
 		.track("video")
 		.subscribe(withMax({ delay: { max: Duration.millis(60_000) }, ranges: [{}] }));
@@ -537,10 +538,12 @@ test("a lite-06 upstream leaves history open when a wider lite-07 reader joins",
 	const wide = chained.remote
 		.track("video")
 		.subscribe(withMax({ delay: { max: Duration.millis(6500) }, ranges: [{}] }));
-	expect(groupsOf(await drain(clock, wide))).toEqual(expect.arrayContaining([6000n, 7000n, 8000n, 9000n]));
+	const reached = [2000n, 3000n, 4000n, 5000n, 6000n, 7000n, 8000n, 9000n];
+	expect(groupsOf(await drain(clock, wide))).toEqual(reached);
 	expect(wire.main("up")).toEqual([]);
-	// The re-offered groups are stale for the narrow reader.
-	expect(groupsOf(await drain(clock, narrow))).toEqual([]);
+	// A lite-06 copy carries no timescale and ages a group by when it arrived, so the narrow reader is
+	// offered the groups re-sent just now too.
+	expect(groupsOf(await drain(clock, narrow))).toEqual([2000n, 3000n, 4000n, 5000n]);
 
 	chained.track.finish();
 	narrow.close();
@@ -725,3 +728,36 @@ test("through a lite-06 upstream, a warm relay serves every widened newcomer wha
 	for (const reader of [narrow, ...newcomers]) reader.close();
 	await chained.close();
 });
+
+// A lite-06 upstream starts at the oldest group its max age leaves and names none below it, so a relay
+// reports its viewers a lower start. A viewer reading in order still waits on nothing below the first
+// group it wants, whether the publisher left those out as stale or never held them. Mirrors the Rust
+// `an_ordered_viewer_behind_a_lite_06_upstream_waits_on_nothing_below_its_first_group`.
+test.each([
+	[0, 3500, 5],
+	[0, 7500, 1],
+	[4, 3500, 5],
+	[4, 7500, 4],
+])(
+	"through a lite-06 upstream, an ordered viewer of a track held from group %i waits on nothing below its first group within %i ms",
+	async (held, budget, first) => {
+		using clock = manual();
+		// One group per tick, so no key between two of them is owed.
+		const chained = await chain(Version.DRAFT_06, Version.DRAFT_07, Timescale.SECOND);
+		for (let key = held; key < 10; key++) chained.write(key * 1000);
+		const viewer = chained.remote
+			.track("video")
+			.subscribe(withMax({ delay: { max: Duration.millis(budget) }, order: "ascending" }))
+			.ordered();
+		const joined = clock.now();
+		for (let key = first; key < 10; key++) {
+			const group = viewer.nextGroup();
+			await clock.drive(group);
+			expect((await group)?.start).toBe(BigInt(key));
+		}
+		// Nothing waited out a grace for a group nobody sends.
+		expect(clock.now().since(joined).lt(Duration.millis(500))).toBe(true);
+		viewer.close();
+		await chained.close();
+	},
+);

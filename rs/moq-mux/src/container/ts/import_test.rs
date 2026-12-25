@@ -248,7 +248,7 @@ async fn import_opus_frames() {
 		.subscribe(
 			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 				moq_net::track::Start::Live {
-					min: Some(RECORDING_MAX_AGE),
+					min: None,
 					max: Some(RECORDING_MAX_AGE),
 				},
 			)]),
@@ -518,7 +518,7 @@ async fn survives_midstream_join() {
 		.subscribe(
 			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 				moq_net::track::Start::Live {
-					min: Some(RECORDING_MAX_AGE),
+					min: None,
 					max: Some(RECORDING_MAX_AGE),
 				},
 			)]),
@@ -577,7 +577,7 @@ async fn kyrion_dirtystart_extracts_real_cues() {
 		.subscribe(
 			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 				moq_net::track::Start::Live {
-					min: Some(RECORDING_MAX_AGE),
+					min: None,
 					max: Some(RECORDING_MAX_AGE),
 				},
 			)]),
@@ -1019,7 +1019,7 @@ async fn partial_finish_drops_cut_unbounded_video_pes() {
 			.subscribe(
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 					moq_net::track::Start::Live {
-						min: Some(RECORDING_MAX_AGE),
+						min: None,
 						max: Some(RECORDING_MAX_AGE),
 					},
 				)]),

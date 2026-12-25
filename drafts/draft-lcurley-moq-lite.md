@@ -803,7 +803,7 @@ Anchor {
   Anchor Type (i),
   [Timestamp (i)],
   [Frame (i)],
-  [Min Age opt(i)],
+  [Min Age opt(i)],       ; deprecated
   [Max Age opt(i)],
 }
 ~~~
@@ -820,13 +820,15 @@ A Range whose `Start` is strictly past its `End`, or whose `Start` equals an exc
 - `0x0` **None**: no fields. As `Start`, oldest held Group; as `End`, unbounded (live edge).
 - `0x1` **Time**: `Timestamp (i)`. Names the Group whose span holds `Timestamp` (if in a gap past a finished Group's `End`, `Start` lands at the next Group and `End` stops at the finished Group).
 - `0x2` **Position**: `Timestamp (i), Frame (i)`. Names only the Group starting exactly at `Timestamp`, never an earlier Group whose span holds it. As `Start`, delivery starts at frame `Frame` of that Group (`0` = its beginning); as `End`, it stops before `(Timestamp, Frame)`, so `Frame = 0` excludes that Group and every later one.
-- `0x3` **Live** (`Start` only; as `End` -> `PROTOCOL_VIOLATION`): `Min Age opt(i), Max Age opt(i)`. Joins at the Group containing `live_edge - Min Age` (in ms, or arrival age if scale-less; absent = from oldest; `0 ms`, wire `1`, = latest Group). `Max Age` (ms; absent = unlimited; `0 ms`, wire `1`, = latest only) expires Groups during delivery ({{expiration}}) and never moves the join's start: Groups from there it already expired are named in `SUBSCRIBE_OLD`, so a wider `Max Age` reaches them again.
+- `0x3` **Live** (`Start` only; as `End` -> `PROTOCOL_VIOLATION`): `Min Age opt(i), Max Age opt(i)`. Joins at the latest Group when `Max Age` is `0 ms` (wire `1`), otherwise at the oldest held Group. `Max Age` (ms; absent = unlimited) expires Groups during delivery ({{expiration}}) and never moves the join's start: Groups from there it already expired are named in `SUBSCRIBE_OLD`, so a wider `Max Age` reaches them again. A Range that joined at the latest Group stays there when retuned, so a subscriber replaces it to reach back.
+  `Min Age` is deprecated. A subscriber MUST send `0 ms` when `Max Age` is `0 ms` and absent otherwise. A publisher ignores it, but MAY start a `Min Age` of `0 ms` beside any other `Max Age` at the latest Group, as earlier implementations of this version expect.
 - `0x4` **Joined** (`Start` only; as `End` -> `PROTOCOL_VIOLATION`): `Timestamp (i), Frame (i), Max Age opt(i)`. Pre-placed live join starting at `(Timestamp, Frame)` (`Frame = 0` = whole Group) with staleness budget `Max Age`, used when resuming a live join on a new subscription.
 
 #### Anchor Resolution & Relay Caching Rules
 A Range resolves once (updates keeping it live never re-resolve it).
 - **History (`None`, `Time`, `Position`)**: `Start` is an absolute floor (never delivers older Groups; never expires for staleness; a floor past latest waits). A relay resolves a `Time` Start locally only when provably matching origin (at the highest held Group `<= time` once all intervening starts are accounted for, or at that Group's `End` once it is whole and `time >= End`, so the Range starts at the next Group; or from a previously answered Range Start for that time, excluding `Max Age`-limited Joined answers); otherwise it asks upstream. A relay never resolves a `None` Start from what it holds: it starts it where its upstream answered the relay's own `None` Start.
-- **Live**: a relay places a `Live` Start only from an upstream Range Start answered *after* the downstream Range was added with matching `Min Age`, `End`, and upstream `Max Age >= downstream Max Age`, since a relay starts a join no lower than the Groups its own copy's `Max Age` expired (or locally as a `Time` Start once the Track ended and all Groups below end settled, or when upstream lacks `Live` Anchors).
+- **Live**: a relay places a `Live` Start from the Groups it holds only while its upstream answered a Range that follows the live edge to no lower an `End`, which for a `Max Age` above `0 ms` is a `Live` Range that joined at the oldest Group. Otherwise it asks upstream, unless the Track ended with every Group below its end settled or the upstream lacks `Live` Anchors.
+  A relay SHOULD merge downstream joins sharing a `Subscriber Priority`, `Group Order`, and `End` into one upstream Range carrying their widest `Max Age`.
 - **Position `End`**: reaching a Position `End` closes the Group Stream with `FIN` and no `GROUP_END`, since it delivered a slice (a Group that finishes at or before `Frame` ends with `GROUP_END` + `FIN` as usual).
 
 ### SUBSCRIBE_UPDATE {#subscribe-update}
@@ -1166,6 +1168,7 @@ This document has no IANA actions.
 - Replaced group datagrams with separate datagram Tracks (`0x9`: `DATAGRAMS`/`UPDATE`/`INFO`) and typed Track Datagrams (`Type = 0x0`) keyed solely by `Timestamp`.
 - Reworked `FRAME` framing: `Payload Length` (`len + 1`, `0` = `GROUP_END`), unsigned non-decreasing `Timestamp Delta` (omitted on frame 0 and scale-less Tracks; transport timestamp is presentation or decode order per payload format, removing relay timestamp raising), and optional `Inflated Size`.
 - Bound timestamp age for incomplete Groups and gaps by the lowest known frame timestamp in any higher Group.
+- Deprecated the `Live` Anchor's `Min Age`: `Max Age` alone places a live join, and `Min Age` is `0 ms` only beside a `Max Age` of `0 ms`. `moq-lite-08` removes the field.
 - Added arrival-age expiration (sole metric when scale-less), kept live-join `Max Age` from moving the join start, and reset expired Group Streams with `OLD` even after unacknowledged `GROUP_END`.
 - Allowed Announce Stream reset code `0` on transports that cannot distinguish stream reset from session close (e.g., WebTransport).
 

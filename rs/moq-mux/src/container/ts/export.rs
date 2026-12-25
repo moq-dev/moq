@@ -1818,7 +1818,7 @@ impl SiTrack {
 					Ok(track) => SiState::Subscribing(track.subscribe(self.source.subscription(
 						moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 							moq_net::track::Start::Live {
-								min: Some(self.max_age),
+								min: None,
 								max: Some(self.max_age),
 							},
 						)]),

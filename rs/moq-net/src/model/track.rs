@@ -25,10 +25,8 @@ use crate::ledger::{self, Ledger};
 use super::subscription;
 pub(crate) use super::subscription::Policy;
 pub(crate) use super::subscription::Resolved;
-use super::subscription::{
-	Accounted, Budget, Containing, Cover, Found, Holdings, Join, Joining, Unplaced, Window, minus,
-};
-pub(crate) use super::subscription::{JoinAsk, live_millis};
+pub(crate) use super::subscription::live_millis;
+use super::subscription::{Accounted, Budget, Containing, Cover, Found, Holdings, Reach, Unplaced, Window, minus};
 pub use super::subscription::{Order, Position, Range, Start, Subscription};
 #[cfg(feature = "async")]
 pub(crate) use super::subscription::{budget, max_of};
@@ -52,12 +50,6 @@ pub(super) use demand::Changes;
 pub(crate) use demand::Edit;
 pub(super) use demand::Preferences;
 use demand::{Seat, SubscriptionsLock};
-
-/// Move the process-wide join tick, as another track's answer to a live join does.
-#[cfg(all(test, feature = "async"))]
-pub(crate) fn answer_elsewhere() {
-	demand::answered();
-}
 
 mod admits;
 pub(super) use admits::{Admits, Front};
@@ -777,7 +769,12 @@ enum FeedStart {
 	/// The first group the live feed serves, which its publisher resolved from its
 	/// subscriber's budget (a lite-06+ SUBSCRIBE_START): it may sit above history a reader
 	/// can still fill.
-	Resolved(u64),
+	Resolved {
+		start: u64,
+		/// Whether the subscription asked under a max age, so its publisher may still hold the
+		/// groups below the start that it left out as stale.
+		limited: bool,
+	},
 }
 
 impl FeedStart {
@@ -786,7 +783,7 @@ impl FeedStart {
 		match self {
 			Self::Unknown => None,
 			Self::Pending(floor) => floor,
-			Self::Declared(start) | Self::Resolved(start) => Some(start),
+			Self::Declared(start) | Self::Resolved { start, .. } => Some(start),
 		}
 	}
 }
@@ -877,20 +874,6 @@ pub(crate) enum SourceStart {
 	Named(u64),
 	/// Nowhere: the range lies inside the span of a group it holds whole.
 	Empty,
-}
-
-/// How a received lite-07 copy's publisher answered one range asking a live join.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct JoinAnswer {
-	/// The group the join starts at, `None` for nothing to deliver.
-	start: Option<u64>,
-	/// The narrowest `max` the range was asked under before its answer, as a budget: a relay
-	/// answering it starts no lower than the groups its own copy's max age bound expired, a bound
-	/// that `max` may have set, so the start holds only for a reader within it.
-	budget: Duration,
-	/// When it was recorded, by the join tick (see [`demand::Prefs::since`]): a reader that
-	/// began waiting later takes only a newer answer, since the live edge moved on.
-	tick: u64,
 }
 
 /// How a received copy's publisher answered the ranges asked from one time.
@@ -1139,13 +1122,15 @@ use production::Production;
 use proven::Basis;
 use proven::Proven;
 use upstream::Upstream;
+#[cfg_attr(not(any(feature = "async", test)), expect(unused_imports, reason = "async-only"))]
+pub(crate) use upstream::{Latest, Oldest};
 
 pub use consumer::{Consumer, Fetching, Resolving, Subscribing};
 pub(crate) use consumer::{FetchOptions, Opening};
 pub(crate) use cursor::Rank;
 use cursor::{
 	Admitted, Cursor, DropCursor, Edge, Filter, LiveWalk, PresentationEdge, Published, Servable, Walk, WholeEdge,
-	since_of,
+	placed_of,
 };
 pub(super) use cursor::{FoldTerms, Live, Pick, Ranking, Reservation, Scan};
 #[cfg(test)]

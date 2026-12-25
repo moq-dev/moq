@@ -5,14 +5,7 @@ use super::*;
 /// beside a range from the oldest group, widens the span to group zero.
 #[test]
 fn a_live_join_keeps_its_bounds_for_a_range_it_already_delivers() {
-	let live = |min: Option<Duration>, start: u64| {
-		let first = match min {
-			Some(min) => track::Range::from(track::Start::Live {
-				min: Some(min),
-				max: Some(std::time::Duration::ZERO),
-			}),
-			None => track::Range::ALL,
-		};
+	let beside = |first: track::Range, start: u64| {
 		track::Subscription::default().with_ranges([
 			first,
 			track::Range {
@@ -22,13 +15,14 @@ fn a_live_join_keeps_its_bounds_for_a_range_it_already_delivers() {
 			},
 		])
 	};
+	let live = track::Range::from(track::Start::LATEST);
 	let joined = Some(10);
-	assert_eq!(wire_bounds(&live(Some(Duration::ZERO), 10), joined), (None, None));
-	assert_eq!(wire_bounds(&live(Some(Duration::ZERO), 19), joined), (None, None));
-	assert_eq!(wire_bounds(&live(Some(Duration::ZERO), 9), joined), (Some(0), None));
-	assert_eq!(wire_bounds(&live(Some(Duration::ZERO), 19), None), (Some(0), None));
+	assert_eq!(wire_bounds(&beside(live, 10), joined), (None, None));
+	assert_eq!(wire_bounds(&beside(live, 19), joined), (None, None));
+	assert_eq!(wire_bounds(&beside(live, 9), joined), (Some(0), None));
+	assert_eq!(wire_bounds(&beside(live, 19), None), (Some(0), None));
 	// A range from the oldest group is history, which reaches back to group zero.
-	assert_eq!(wire_bounds(&live(None, 19), joined), (Some(0), None));
+	assert_eq!(wire_bounds(&beside(track::Range::ALL, 19), joined), (Some(0), None));
 }
 
 /// A range from the oldest group, history, asks from group zero, alone or beside a live
@@ -57,7 +51,7 @@ fn an_oldest_range_asks_from_group_zero() {
 	assert_eq!(wire_bounds(&asking(&bounded), None), (Some(0), Some(5)));
 	// A live join alone asks from the live edge, whatever its max.
 	let patient = track::Range::from(track::Start::Live {
-		min: Some(Duration::ZERO),
+		min: None,
 		max: Some(Duration::from_secs(10)),
 	});
 	for subscription in [asking(&[live]), asking(&[patient])] {

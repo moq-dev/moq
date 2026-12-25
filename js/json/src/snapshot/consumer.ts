@@ -33,7 +33,7 @@ const MAX_REJOINS = 8;
  * When something else already owns the track, use the {@link Decoder} directly.
  *
  * A snapshot is superseded the moment a newer one exists, so by default the consumer subscribes
- * itself as a live join at a zero lag and max, and keeps that subscription to itself: a group is skipped once a
+ * itself as a live join at a zero max, and keeps that subscription to itself: a group is skipped once a
  * newer one arrives, and a lower group the subscription still owes never holds up a newer one.
  * The `delay` option keeps superseded groups for a reader that applies each snapshot at
  * its timestamp.
@@ -45,7 +45,8 @@ export class Consumer<T> {
 	#track: Moq.Track.Ordered;
 	#decoder: Decoder<T>;
 	#priority: number;
-	#delay: Consumer.Delay;
+	// How long superseded groups remain deliverable.
+	#delay: Duration;
 	#snapshotOnly: boolean;
 	#check?: (frame: Uint8Array) => void;
 
@@ -66,24 +67,26 @@ export class Consumer<T> {
 		this.#snapshotOnly = config.snapshotOnly ?? false;
 		this.#check = config.check;
 		const delay = config.delay ?? Duration.ZERO;
-		this.#delay = { min: delay, max: delay };
+		this.#delay = delay;
 		this.#source = config.track;
 		this.#subscriber = this.#subscribe();
 		this.#track = this.#subscriber.ordered();
 		this.#decoder = new Decoder(config);
 	}
 
+	#subscription(): Moq.Track.Subscription {
+		return { ranges: [{ start: { live: { min: null, max: this.#delay } }, priority: this.#priority }] };
+	}
+
 	#subscribe(): Moq.Track.Subscriber {
-		return this.#source.subscribe({ ranges: [{ start: { live: this.#delay }, priority: this.#priority }] });
+		return this.#source.subscribe(this.#subscription());
 	}
 
 	/** Update the live join window used to retain superseded snapshots. */
 	setDelay(delay: Consumer.Delay): void {
 		if (this.#closed) return;
-		this.#delay = delay;
-		this.#track.update({
-			ranges: [{ start: { live: delay }, priority: this.#priority }],
-		});
+		this.#delay = delay.max;
+		this.#track.update(this.#subscription());
 	}
 
 	/**
@@ -323,9 +326,9 @@ export class Consumer<T> {
 export namespace Consumer {
 	/** The live join window for a snapshot reader. */
 	export type Delay = {
-		/** How far behind the live edge to join. */
+		/** Deprecated and ignored: `max` alone decides how far back the reader joins. */
 		min: Duration;
-		/** How long superseded groups remain deliverable. */
+		/** How long superseded groups remain deliverable, and so how far behind the live edge to join. */
 		max: Duration;
 	};
 
@@ -341,11 +344,10 @@ export namespace Consumer {
 		/** Delivery priority of the consumer's subscription, higher first; defaults to 0. */
 		priority?: number;
 		/**
-		 * The reader's playout delay behind the live edge: the subscription's live join, as both its
-		 * `min` and its `max`; defaults to zero, which skips a snapshot the moment a newer one arrives. A
-		 * reader that holds each snapshot until media reaches its timestamp sets its delay, so a
-		 * superseded snapshot it may still need stays deliverable that long and `next()`
-		 * yields it.
+		 * The reader's playout delay behind the live edge: the subscription's live join's `max`;
+		 * defaults to zero, which skips a snapshot the moment a newer one arrives. A reader that holds each
+		 * snapshot until media reaches its timestamp sets its delay, so a superseded snapshot it may still
+		 * need stays deliverable that long and `next()` yields it.
 		 */
 		delay?: Duration;
 		/** Read each group's snapshot and nothing after it. Defaults to `false`. @internal */

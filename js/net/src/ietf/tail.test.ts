@@ -8,7 +8,8 @@ import { GRACE } from "../ledger.ts";
 import { createMockTransportPair, frameText } from "../mock.ts";
 import * as Path from "../path.ts";
 import { Reader, Stream } from "../stream.ts";
-import { withMax } from "../subscription.test-util.ts";
+import { LATEST } from "../subscription.test-util.ts";
+import type { Subscription } from "../track.ts";
 import { type GroupFlags, Group as GroupMessage } from "./object.ts";
 import { PublishDone } from "./publish.ts";
 import { NativeSession } from "./session.ts";
@@ -57,20 +58,15 @@ function groupStream(subscriber: Subscriber, groupId: bigint, flags = FLAGS) {
 	};
 }
 
+/** Every group within a minute of the live edge. */
+const RECENT: Subscription = { ranges: [{ start: { live: { min: null, max: Duration.secs(60) } } }] };
+
 /** A subscriber with one track subscribed and answered; the test plays the publisher. */
-async function subscribed(largest?: bigint) {
+async function subscribed(largest?: bigint, subscription = RECENT) {
 	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const session = new NativeSession(pair.server, VERSION, true);
 	const subscriber = new Subscriber({ session });
-	const reader = subscriber
-		.consume(Path.from("room"))
-		.track("video")
-		.subscribe(
-			withMax({
-				ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.ZERO } } }],
-				delay: { max: Duration.millis(60_000) },
-			}),
-		);
+	const reader = subscriber.consume(Path.from("room")).track("video").subscribe(subscription);
 
 	const peer = await Stream.accept(pair.client, VERSION);
 	if (!peer) throw new Error("the subscriber never opened a subscribe stream");
@@ -263,10 +259,13 @@ test("a compact stream starting at object 5 is subgroup 5, refused without a gro
 	expect((await reader.recvGroup())?.start).toBe(6n);
 });
 
-// A live join starts at the publisher's Largest, and QUIC does not order streams, so the
-// groups from there up to END_OF_TRACK are owed even when a higher one lands first.
+// A join at the latest group starts at the publisher's Largest, and QUIC does not order streams, so
+// a reader that then asks for every group from there on is owed them up to END_OF_TRACK, even when a
+// higher one lands first.
 test("a reader holds for groups from SUBSCRIBE_OK's Largest that land after a higher one", async () => {
-	const { subscriber, reader, done } = await subscribed(3n);
+	const { subscriber, reader, done } = await subscribed(3n, { ranges: [LATEST] });
+	expect(await reader.largest()).toMatchObject({ group: 3n });
+	reader.update({ ranges: [{ start: 3n }] });
 	const high = groupStream(subscriber, 5n);
 	high.write(object("5.0"));
 	high.finish();

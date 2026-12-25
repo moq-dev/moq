@@ -83,6 +83,7 @@ import {
 	encodeSubscribeResponse,
 	givenUp,
 	groupPolicy,
+	keepsLater,
 	LiveRanges,
 	legacyStart,
 	placedAt,
@@ -629,6 +630,8 @@ class Requested {
 	// The exclusive groups the ranges end before, and how many have no such end.
 	#ends = new Counts<bigint>();
 	#unbounded = 0;
+	// See `held`.
+	#held: number | undefined;
 
 	/** The ranges a SUBSCRIBE carried, by position. */
 	constructor(ranges: readonly WireRange[]) {
@@ -660,6 +663,26 @@ class Requested {
 			if (typeof max === "number" && max < NO_MAX_DELAY) narrowest = Math.min(narrowest ?? max, max);
 		}
 		return narrowest;
+	}
+
+	/**
+	 * The narrowest max age in milliseconds asked since every drop given up was last read, undefined
+	 * for no limit. A drop is held for delivery to resolve or for the first SUBSCRIBE_START, and read
+	 * only once the live join it falls to is placed, so an unjudged `OLD` names no wider: a widening
+	 * meanwhile never judged it. Mirrors the Rust `Ranges::held_narrowest`.
+	 */
+	get held(): number | undefined {
+		return this.#held;
+	}
+
+	/** Take `maxAge`, by default the {@link narrowest} asked now, into {@link held}. */
+	hold(maxAge: number | undefined = this.narrowest()): void {
+		this.#held = narrower(this.#held, maxAge);
+	}
+
+	/** Every drop so far was read, so what bound them caps no later one. */
+	release(): void {
+		this.#held = undefined;
 	}
 
 	/** Hold `range` as Range ID `id`, replacing any it held. */
@@ -1577,6 +1600,31 @@ export class Publisher {
 			const unpinned = new Unpinned();
 			if (hasRanges(this.version))
 				for (const [id, range] of asked.entries()) unpinned.insert(BigInt(id), due(range, false));
+			// The Range IDs of the live joins still to keep where they start; see `keepsLater`.
+			const joining = new Set<bigint>();
+			for (const [id, range] of asked.entries()) if (keepsLater(range)) joining.add(BigInt(id));
+			// Keep each at the latest group from there on, under its own max, once the model places it:
+			// asked under that max to begin with, it would reach back past the group it joined at.
+			// Mirrors the Rust `TrackRun::keep_joined`.
+			const keepJoined = () => {
+				if (joining.size === 0) return;
+				const ids = [...joining];
+				const add: [bigint, track.Range][] = [];
+				const placed = new Map<bigint, bigint>();
+				const resolution = hooks.servingResolvedKeys(track, ids);
+				for (const [index, id] of ids.entries()) {
+					const range = requested.get(id);
+					const at = resolution[index]?.start;
+					const live = range?.start?.live;
+					if (!live || at === undefined) continue;
+					const kept = { ...range, start: { joined: { absolute: at, frame: 0, max: live.max } } };
+					joining.delete(id);
+					requested.insert(id, kept);
+					placed.set(id, at);
+					add.push([id, requestedRange(kept)]);
+				}
+				if (add.length > 0) hooks.editSubscriber(track, { retire: [...placed.keys()], add, placed });
+			};
 			// Each live range due once the latest group reached where it may resolve, with its start and
 			// end replaced by the groups they resolved to: a range resolves once, so an update that
 			// leaves it live never places a live join again against a newer live edge, nor looks a time
@@ -1639,6 +1687,7 @@ export class Publisher {
 					// Range ID. A retune changes only a range's policy and a live join's max: it keeps the
 					// range as it resolved, pinned in this same edit or before, so a time start is never
 					// looked up again. Mirrors the Rust `TrackRun::edit`.
+					requested.hold();
 					for (const id of retired) unpinned.remove(id);
 					const pinned = new Map(pinDue());
 					const tuned: [bigint, WireRange][] = [];
@@ -1649,8 +1698,15 @@ export class Publisher {
 						tuned.push([id, retunedRange(current, asked)]);
 					}
 					const replaced = [...pinned, ...tuned];
-					for (const id of retired) requested.remove(id);
-					for (const [id, range] of [...replaced, ...added]) requested.insert(id, range);
+					for (const id of retired) {
+						requested.remove(id);
+						joining.delete(id);
+					}
+					for (const [id, range] of [...replaced, ...added]) {
+						requested.insert(id, range);
+						if (keepsLater(range)) joining.add(id);
+						else joining.delete(id);
+					}
 					for (const [id, range] of added) unpinned.insert(id, due(range, false));
 					for (const id of retired) positions.delete(id);
 					for (const [id, range] of added) if (framed(range)) positions.add(id);
@@ -1698,6 +1754,7 @@ export class Publisher {
 				bounds,
 				initial: BigInt(asked.length),
 				requested,
+				keepJoined,
 				maxAge: info.maxAge?.asMillis(),
 				carried: legacy && { consumer: legacy, sent },
 			});
@@ -1904,6 +1961,8 @@ export class Publisher {
 			initial: bigint;
 			// Live ranges currently requested on this subscription.
 			requested: Requested;
+			// Keep each live join the peer asked to from where it is placed; see `keepsLater`.
+			keepJoined: () => void;
 			// The track's Publisher Max Age in milliseconds, undefined for none: no subscriber
 			// budget reaches past it.
 			maxAge?: number;
@@ -2048,13 +2107,12 @@ export class Publisher {
 			}
 		}
 		// Lite-07: the narrowest Max Age as each outcome was given up before the first START. A held
-		// OLD keeps it even once queued behind the START write; any other unjudged OLD is capped by it
-		// only until the held drops go out (`pendingNarrowest`), as the Rust `Ranges::held_narrowest`.
+		// OLD keeps it even once queued behind the START write; any other unjudged OLD is capped by
+		// `Requested.held` alone.
 		let heldNarrowest: number | undefined;
-		let pendingNarrowest: number | undefined;
 		const holdMaxAge = (maxAge: number | undefined) => {
 			heldNarrowest = narrower(heldNarrowest, maxAge);
-			pendingNarrowest = narrower(pendingNarrowest, maxAge);
+			requested.hold(maxAge);
 		};
 		// Use the budget when the outcome is accepted (`asked`, if captured earlier), before a control
 		// update can retune it. Every outcome held before the first START contributes to its shared minimum.
@@ -2063,7 +2121,7 @@ export class Publisher {
 			const held = answer.kind === "unresolved" || answer.kind === "withheld";
 			const unjudged = hole.reason === "old" && hole.maxAge === undefined;
 			if (!held && !unjudged) return hole;
-			const maxAge = asked ? asked.maxAge : requested.narrowest();
+			const maxAge = asked ? asked.maxAge : narrower(requested.narrowest(), requested.held);
 			if (held) holdMaxAge(maxAge);
 			if (!unjudged) return hole;
 			if (maxAge === undefined) return dropHole();
@@ -2091,7 +2149,6 @@ export class Publisher {
 				const msg = holeMessage(low, high, hole);
 				if (!(await controls.response(encodeSubscribeResponse(stream, msg, this.version)))) return false;
 			}
-			pendingNarrowest = undefined;
 			return true;
 		};
 		// Send `[start, end)` given up as `hole`, or hold it until a lite-07 subscription's first
@@ -2212,10 +2269,7 @@ export class Publisher {
 			// for it, which a subscriber reads only once a range has started.
 			if (!(await reportStarted(false))) return false;
 			const resolved = answerFrom(answer);
-			if (resolved !== undefined && !(await nameSkipped(resolved, skipped))) return false;
-			// Sent now unless still withheld for the first START, which releases them then.
-			if (answer.kind !== "withheld" || answer.held.length === 0) pendingNarrowest = undefined;
-			return true;
+			return resolved === undefined || nameSkipped(resolved, skipped);
 		};
 
 		// Name the runs in `skipped`, given up before delivery resolved at `start`, as they would have
@@ -2444,11 +2498,11 @@ export class Publisher {
 			answer = { kind: "answered", from: 0n };
 		};
 
-		// An unjudged OLD names the narrowest live budget, capped while drops are held. A held OLD had a
+		// An unjudged OLD names the narrowest live budget, capped by `Requested.held`. A held OLD had a
 		// finite Max Age when queued and shares the pre-START minimum. Mirrors the Rust `TrackRun::hole`.
 		const holeMessage = (start: bigint, end: bigint, hole: QueuedHole): SubscribeResponse => {
 			if (hole.reason !== "held-old")
-				return givenUp(start, end, hole, narrower(requested.narrowest(), pendingNarrowest), this.version);
+				return givenUp(start, end, hole, narrower(requested.narrowest(), requested.held), this.version);
 			return givenUp(start, end, { reason: "old" }, narrower(heldNarrowest, requested.narrowest()), this.version);
 		};
 
@@ -2881,10 +2935,13 @@ export class Publisher {
 					continue;
 				}
 				joined.length = 0;
+				// So that none of the groups read is judged by its max as the latest group alone.
+				serving.keepJoined();
 				if (answer.kind === "waiting") answer.first = undefined;
 				const recv = held
 					? ({ kind: "group", group: held.group } as const)
 					: hooks.tryRecvGroup(track, emitRange);
+				if (answer.kind === "answered" && recv.kind !== "drop" && recv.kind !== "group") requested.release();
 				switch (recv.kind) {
 					case "error":
 						throw recv.error;

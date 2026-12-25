@@ -226,7 +226,7 @@ mod clock {
 				.subscribe(
 					moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 						moq_net::track::Start::Live {
-							min: Some(RETAIN),
+							min: None,
 							max: Some(RETAIN),
 						},
 					)]),
@@ -1029,7 +1029,7 @@ mod publish {
 				.subscribe(
 					moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 						moq_net::track::Start::Live {
-							min: Some(Duration::from_secs(5)),
+							min: None,
 							max: Some(Duration::from_secs(5)),
 						},
 					)
@@ -1584,7 +1584,7 @@ mod publish {
 			.subscribe(
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(60)),
+						min: None,
 						max: Some(Duration::from_secs(60)),
 					},
 				)
@@ -2027,7 +2027,7 @@ mod publish {
 			.subscribe(
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(600)),
+						min: None,
 						max: Some(Duration::from_secs(600)),
 					},
 				)]),

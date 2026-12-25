@@ -81,10 +81,11 @@ impl Kind {
 /// would deliver only the newest group of a burst.
 const FEED_MAX_DELAY: Duration = Duration::from_secs(30);
 
-/// Join `reach` behind the live edge, giving up on a group `max` behind it.
-fn feed(reach: Duration, max: Duration) -> moq_net::track::Subscription {
+/// Join with every group within `max` of the live edge, giving up on one further behind. Narrowing
+/// `max` later keeps where it joined.
+fn feed(max: Duration) -> moq_net::track::Subscription {
 	let range = moq_net::track::Range::from(moq_net::track::Start::Live {
-		min: Some(reach),
+		min: None,
 		max: Some(max),
 	})
 	.with_order(moq_net::track::Order::Ascending);
@@ -2219,7 +2220,7 @@ impl Rendition {
 		waiter: &kio::Waiter,
 	) -> Poll<Option<moq_net::track::Subscribing>> {
 		let track = std::task::ready!(self.media.poll_track(binding, waiter));
-		let feed = feed(FEED_MAX_DELAY, FEED_MAX_DELAY);
+		let feed = feed(FEED_MAX_DELAY);
 		Poll::Ready(track.map(|(_, track)| track.subscribe(feed).into_inner()))
 	}
 
@@ -3553,6 +3554,9 @@ struct WatchMedia {
 	held: Option<(Arc<Media>, Arc<moq_mux::Binding>)>,
 	groups: Option<index::Reader>,
 	source: Option<GroupTrack>,
+	/// How far behind the live edge the watcher joins, in the track's timescale, `None` for an
+	/// untimed track.
+	reach: Option<u64>,
 	largest: Option<u64>,
 	reset: Option<u64>,
 	caught_up: Option<u64>,
@@ -4219,6 +4223,7 @@ impl WatchMedia {
 			held: None,
 			groups: None,
 			source: None,
+			reach: None,
 			largest: None,
 			reset: None,
 			caught_up: None,
@@ -4242,7 +4247,7 @@ impl WatchMedia {
 				// long as a burst may take, not the whole window. A track that already ended refuses the
 				// update and has nothing left to wait for.
 				if let Some(groups) = self.groups.as_mut() {
-					let _ = groups.update(feed(rendition.reach(), FEED_MAX_DELAY));
+					let _ = groups.update(feed(FEED_MAX_DELAY));
 				}
 			}
 		}
@@ -4342,6 +4347,9 @@ impl WatchMedia {
 						track: track.clone().unmetered(),
 						timed: info.timescale.is_some(),
 					});
+					let reach = rendition.reach().as_nanos();
+					self.reach = (info.timescale)
+						.and_then(|scale| u64::try_from(reach * u128::from(scale.as_u64()) / 1_000_000_000).ok());
 					// The binding is settled once here and retained for the watch. A later lookup
 					// could silently bind a replacement publisher under the old catalog URL.
 					follow.tag = rendition.segment_tag(broadcast.info().identity.as_ref());
@@ -4500,6 +4508,11 @@ impl WatchMedia {
 							// is reported once it is too late to place.
 							if let Some(last) = follow.last_group {
 								rem.start = rem.start.max(last.saturating_add(1));
+							}
+							// The playlist starts after what the join left out of its reach, rather
+							// than missing it.
+							if let Some((largest, reach)) = self.largest.zip(self.reach) {
+								rem.start = rem.start.max(largest.saturating_sub(reach));
 							}
 							if rem.is_empty() || groups.is_skipped(rem.clone()) {
 								continue;
@@ -5493,7 +5506,7 @@ mod tests {
 			.consume()
 			.meta("audio")
 			.unwrap()
-			.subscribe(feed(FEED_MAX_DELAY, FEED_MAX_DELAY))
+			.subscribe(feed(FEED_MAX_DELAY))
 			.await
 			.unwrap()
 			.ordered();
@@ -6028,7 +6041,7 @@ mod tests {
 				.consume()
 				.meta("audio")
 				.unwrap()
-				.subscribe(feed(FEED_MAX_DELAY, FEED_MAX_DELAY))
+				.subscribe(feed(FEED_MAX_DELAY))
 				.await
 				.unwrap()
 				.ordered();

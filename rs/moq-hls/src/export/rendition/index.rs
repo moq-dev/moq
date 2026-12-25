@@ -68,8 +68,7 @@ impl Opening {
 		track: track::Consumer,
 		info: track::Info,
 	) -> moq_net::Result<Self> {
-		let reach = rendition.reach();
-		let subscription = feed(reach, reach);
+		let subscription = feed(rendition.reach());
 		let track = track.unmetered();
 		if info.timescale.is_some()
 			&& let Some(format) = Headers::for_rendition(rendition)

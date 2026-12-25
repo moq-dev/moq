@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 
 use hang::catalog::VideoConfig;
 use moq_mux::container::Container as _;
-use moq_net::track::Position;
+use moq_net::track::{Order, Position, Range, Start, Subscription};
 use tokio::sync::broadcast;
 
 use crate::{Error, decoded};
@@ -384,6 +384,56 @@ impl Groups {
 			Self::Continuous(reader) => reader.is_skipped(range),
 		}
 	}
+
+	fn update(&mut self, start: Start) -> moq_net::Result<()> {
+		match self {
+			Self::Independent(reader) => reader.update(asking(start)),
+			Self::Continuous(reader) => reader.update(asking(start)),
+		}
+	}
+}
+
+/// Every group from `start` on, ascending, since [`decode`] finishes one group before it reads
+/// the next.
+fn asking(start: Start) -> Subscription {
+	Subscription::default().with_ranges([Range::from(start).with_order(Order::Ascending)])
+}
+
+/// How the feed joins at the source's latest group and keeps each later one for [`SUPERSEDED`]:
+/// every rung mirrors each source group as a whole, so a tail dropped because the next group
+/// began costs viewers the entire output group.
+enum Join {
+	/// Asking for the latest group alone.
+	Latest,
+	/// Asking for every group from the one joined, since a budget already reaches back past it
+	/// to groups that a cold start would have to decode before the live edge.
+	Pinned(kio::clock::Instant),
+	/// Asking for every group within [`SUPERSEDED`], which no longer reaches past the join.
+	Budgeted,
+}
+
+impl Join {
+	/// Move the ranges along as `group` is read.
+	fn read(&mut self, group: u64, reader: &mut Groups) -> moq_net::Result<()> {
+		let now = kio::clock::now();
+		match self {
+			Self::Latest => {
+				reader.update(Start::Time(group))?;
+				*self = Self::Pinned(now);
+			}
+			// A group is stale once its successor has been here for the budget, and everything
+			// below the join was superseded by the time it was read.
+			Self::Pinned(joined) if now.saturating_duration_since(*joined) >= SUPERSEDED => {
+				reader.update(Start::Live {
+					min: None,
+					max: Some(SUPERSEDED),
+				})?;
+				*self = Self::Budgeted;
+			}
+			Self::Pinned(_) | Self::Budgeted => {}
+		}
+		Ok(())
+	}
 }
 
 /// Subscribe to the source and decode group for group into the channel.
@@ -391,18 +441,12 @@ async fn decode<S: Source>(inner: &Inner<S>, sender: &broadcast::Sender<Item<S::
 	let container = inner.config.wire()?;
 	let mut session = Session::Open(inner.config.open(&inner.decoder).await?);
 
-	// Starts at the live edge, and keeps a superseded group for [`SUPERSEDED`]:
-	// every rung mirrors each source group as a whole, so a tail dropped because the
-	// next group began costs viewers the entire output group.
-	// Ascending, since this loop finishes one group before it reads the next.
-	let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-		moq_net::track::Start::Live {
-			min: Some(std::time::Duration::ZERO),
-			max: Some(SUPERSEDED),
-		},
-	)
-	.with_order(moq_net::track::Order::Ascending)]);
-	let subscriber = inner.broadcast.track(&inner.name)?.subscribe(subscription).await?;
+	let mut join = Join::Latest;
+	let subscriber = inner
+		.broadcast
+		.track(&inner.name)?
+		.subscribe(asking(Start::LATEST))
+		.await?;
 	let mut subscriber = if S::CONTINUOUS {
 		Groups::Continuous(Box::new(subscriber.ordered()))
 	} else {
@@ -410,7 +454,7 @@ async fn decode<S: Source>(inner: &Inner<S>, sender: &broadcast::Sender<Item<S::
 	};
 
 	let mut skips = Skips::default();
-	let mut join = None;
+	let mut joined = None;
 	// A skip recording wakes this read, so one landing while the source pauses is named then.
 	// Asked after the read registers, so a skip recorded just before that is seen here instead.
 	while let Some(mut group) = kio::wait(|waiter| {
@@ -423,9 +467,10 @@ async fn decode<S: Source>(inner: &Inner<S>, sender: &broadcast::Sender<Item<S::
 	})
 	.await?
 	{
+		join.read(group.start, &mut subscriber)?;
 		// Freeze the source's live edge once. A relay may still be sending the
 		// cached prefix, even across groups, when our first group becomes readable.
-		let edge = *join.get_or_insert_with(|| {
+		let edge = *joined.get_or_insert_with(|| {
 			let local = Position::new(group.start, group.frame_count().saturating_sub(1) as u64);
 			let waiter = &kio::Waiter::noop();
 			let largest = match &mut subscriber {

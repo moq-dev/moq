@@ -61,7 +61,7 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 		let base = track.broadcast().path.clone();
 		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 			moq_net::track::Start::Live {
-				min: Some(delay),
+				min: None,
 				max: Some(delay),
 			},
 		)

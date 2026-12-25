@@ -379,17 +379,17 @@ impl Reader {
 				// once they were replaced whole.
 				let keys = match sub.changes(revision) {
 					track::Changes::Keys(keys) => Some(keys),
-					track::Changes::Overflowed => Some(sub.differ(mirrored.ranges(), &mirrored.joining)),
+					track::Changes::Overflowed => Some(sub.differ(mirrored.ranges(), &mirrored.placed)),
 					track::Changes::Restated => None,
 				};
 				let ranges = match keys {
 					Some(keys) => Ok(keys
 						.into_iter()
-						.map(|key| (key, sub.range(key).map(|range| (range, sub.joining(key)))))
+						.map(|key| (key, sub.range(key).map(|range| (range, sub.placed(key)))))
 						.collect::<Vec<_>>()),
 					None => Err(sub
 						.ranges()
-						.map(|(key, range)| (key, (range, sub.joining(key))))
+						.map(|(key, range)| (key, (range, sub.placed(key))))
 						.collect::<BTreeMap<_, _>>()),
 				};
 				changed = Some((scalars, Some(ranges), sub.revision));
@@ -423,7 +423,7 @@ impl Reader {
 					});
 					for (key, range) in &edited {
 						match range {
-							Some((range, since)) => self.mirrored.insert(*key, *range, *since),
+							Some((range, placed)) => self.mirrored.insert(*key, *range, *placed),
 							None => self.mirrored.remove(*key),
 						}
 					}
@@ -431,11 +431,11 @@ impl Reader {
 						.iter()
 						.filter_map(|(key, range)| Some((*key, (*range)?.0)))
 						.collect();
-					let joining = &self.mirrored.joining;
-					self.window.edit_since(
+					let mirrored = &self.mirrored;
+					self.window.edit_placed(
 						edited.iter().map(|(key, _)| *key),
 						&added,
-						|key| joining.get(&key).copied().unwrap_or_default(),
+						|key| mirrored.placed(key),
 						None,
 						&Unheld,
 					);
@@ -468,8 +468,8 @@ impl Reader {
 				Some(Err(ranges)) => {
 					let mirrored = &mut self.mirrored;
 					mirrored.clear();
-					for (key, (range, since)) in ranges {
-						mirrored.insert(key, range, since);
+					for (key, (range, placed)) in ranges {
+						mirrored.insert(key, range, placed);
 					}
 					self.window.replace(mirrored_window(&self.mirrored));
 					// The serving copy's resume point may cut off groups the new ranges cover,

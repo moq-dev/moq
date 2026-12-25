@@ -12,7 +12,8 @@ import {
 	withPolicy as atPolicy,
 	EMPTY,
 	isEmpty,
-	liveMillis,
+	isLive,
+	liveStart,
 	rangeBudget,
 	policyOf as rangePolicy,
 	rangeTime,
@@ -163,13 +164,26 @@ export interface WireJoined {
 }
 
 /**
- * A live join on the wire: its lag `min` behind the live edge, `null` for no lag limit, and the
- * `max` its groups expire past, `null` for no limit beyond the publisher's, both in whole
- * milliseconds.
+ * A live join on the wire, reaching back past every group, whose groups expire once they fall `max`
+ * whole milliseconds behind the live edge, `null` for no limit beyond the publisher's.
  */
 export interface WireLive {
-	min: number | null;
+	/**
+	 * Whether it joined at the latest group instead, which a retune widening `max` never moves: the
+	 * wire's `Min Age` of 0 ms, sent beside a `max` of 0 alone (see {@link liveAnchor}). Any other
+	 * `Min Age` is ignored.
+	 */
+	latest: boolean;
 	max: number | null;
+}
+
+/**
+ * A live join whose groups expire once they fall `max` milliseconds behind the live edge, at the
+ * latest group when no other is within it, so a deployed 0.22 peer serves that group alone. Mirrors
+ * the Rust `lite::Anchor::live`.
+ */
+export function liveAnchor(max: number | null): { live: WireLive } {
+	return { live: { latest: max === 0, max } };
 }
 
 /**
@@ -280,20 +294,19 @@ export interface Retune extends Policy {
 }
 
 /**
- * The wire form of model `ranges`: the same times, a time being a group start, and live joins by lag
- * and max, or, `placed` already at a group by index, as `joined` there (see {@link WireJoined}).
+ * The wire form of model `ranges`: the same times, a time being a group start, and live joins by
+ * max, or, `placed` already at a group by index, as `joined` there (see {@link WireJoined}).
  */
 export function toWireRanges(ranges: readonly Range[], placed?: ReadonlyMap<number, bigint>): WireRange[] {
 	return ranges.map((range, index) => {
 		const out: WireRange = withPolicy({}, rangePolicy(range));
 		const time = rangeTime(range);
-		const min = liveMillis(range);
 		const group = placed?.get(index);
 		if (time !== undefined) out.start = group === undefined ? { time } : { absolute: group, frame: 0 };
-		else if (min !== undefined) {
+		else if (isLive(range)) {
 			const budget = rangeBudget(range);
 			const max = budget < NO_MAX_DELAY ? budget : null;
-			out.start = group === undefined ? { live: { min, max } } : { joined: { absolute: group, frame: 0, max } };
+			out.start = group === undefined ? liveAnchor(max) : { joined: { absolute: group, frame: 0, max } };
 		}
 		if (range.end !== undefined) out.end = { time: range.end };
 		return out;
@@ -304,9 +317,10 @@ export function toWireRanges(ranges: readonly Range[], placed?: ReadonlyMap<numb
  * The lite-07 Anchor Type and values of a range's start or `end`: None (0), Time (1), Position (2),
  * Live (3), or Joined (4). Both time ends are inclusive, so an absolute end, exclusive, goes out as
  * the time just before it; one at group 0 holds nothing a time can say. An end or start partway
- * through a group is a Position: its start, then the frame. A live join goes out as its lag then
- * its max in milliseconds plus one, 0 for no limit, and only as a start; one already placed as its
- * group's start, the frame, which may be 0, then its max as a live join carries it.
+ * through a group is a Position: its start, then the frame. A live join goes out as its min age, zero
+ * at the latest group and none otherwise, then its max age, each in milliseconds plus one, 0 for
+ * none, and only as a start; one already placed as its group's start, the frame, which may be 0, then
+ * its max as a live join carries it.
  */
 function wireAnchor(anchor: WireAnchor | undefined, end: boolean): [number, ...bigint[]] {
 	if (anchor?.joined !== undefined) {
@@ -318,13 +332,11 @@ function wireAnchor(anchor: WireAnchor | undefined, end: boolean): [number, ...b
 	}
 	if (anchor?.live !== undefined) {
 		if (end) throw new Error("a range ends only at a group");
-		const { min, max } = anchor.live;
-		for (const limit of [min, max]) {
-			if (limit !== null && (!Number.isSafeInteger(limit) || limit < 0))
-				throw new RangeError("duration exceeds safe milliseconds");
-		}
-		// Each plus one, so zero says no limit.
-		return [3, min === null ? 0n : BigInt(min) + 1n, max === null ? 0n : BigInt(max) + 1n];
+		const { latest, max } = anchor.live;
+		if (max !== null && (!Number.isSafeInteger(max) || max < 0))
+			throw new RangeError("duration exceeds safe milliseconds");
+		// Each plus one, so zero says none.
+		return [3, latest ? 1n : 0n, max === null ? 0n : BigInt(max) + 1n];
 	}
 	if (anchor?.absolute !== undefined) {
 		return [2, anchor.absolute, BigInt(anchor.frame ?? 0)];
@@ -408,7 +420,7 @@ export function requestedRanges(
 	const range: Range = {};
 	const max = legacyMax(legacy);
 	// One max age bounds a named start too: a live join placed there (see {@link requestedPlaced}).
-	if (msg.startGroup !== undefined && max !== undefined) range.start = { live: { min: ClockDuration.ZERO, max } };
+	if (msg.startGroup !== undefined && max !== undefined) range.start = { live: { min: null, max } };
 	else if (msg.startGroup !== undefined) range.start = msg.startGroup;
 	else if (legacy !== undefined) range.start = legacy;
 	if (msg.endGroup !== undefined) range.end = msg.endGroup;
@@ -428,8 +440,7 @@ export function requestedRanges(
  */
 export function legacyStart(version: Version, maxDelay: number | null): Start | undefined {
 	if (hasRanges(version) || maxDelay === null) return undefined;
-	// A join with no lag limit takes every group still within its max. Mirrors the Rust `Start::within`.
-	return { live: { min: null, max: ClockDuration.millis(maxDelay) } };
+	return liveStart(maxDelay);
 }
 
 /** The max age a pre-07 `legacy` start carries, undefined when it carries none. */
@@ -463,6 +474,19 @@ export function placedAt(range: WireRange): bigint | undefined {
 	return range.start?.joined?.absolute ?? range.start?.absolute;
 }
 
+/**
+ * Whether a lite-07 live join starts at the latest group yet keeps the later ones too, within its
+ * max: its {@link requestedRange} is the latest group alone, which the publisher widens to that max
+ * once it is placed.
+ *
+ * TEMPORARY MIGRATION: only a deployed 0.22.0..0.22.4 peer asks this, with a `Min Age` of 0 and a
+ * wider `Max Age`. On the next bump after 0.23, delete it with {@link WireLive.latest}.
+ */
+export function keepsLater(range: WireRange): boolean {
+	const live = range.start?.live;
+	return live?.latest === true && live.max !== 0 && !isEmpty(requestedRange(range));
+}
+
 /** The model range one lite-07 range asks for; see {@link requestedRanges}. */
 export function requestedRange(range: WireRange): Range {
 	const policy = policyOf(range);
@@ -475,12 +499,10 @@ export function requestedRange(range: WireRange): Range {
 	const out: Range = {};
 	const live = range.start?.live;
 	const joined = range.start?.joined;
-	const maxOf = (max: number | null) => (max === null || max >= NO_MAX_DELAY ? null : ClockDuration.millis(max));
-	if (live !== undefined)
-		out.start = { live: { min: live.min === null ? null : ClockDuration.millis(live.min), max: maxOf(live.max) } };
-	// Placed already, so its lag places nothing: it starts where it was placed (see
-	// {@link requestedPlaced}) and expires as a live join under its max.
-	else if (joined !== undefined) out.start = { live: { min: ClockDuration.ZERO, max: maxOf(joined.max) } };
+	// One that keeps the groups past the latest it joins at waits there first (see {@link keepsLater}).
+	if (live !== undefined) out.start = liveStart(live.latest ? 0 : (live.max ?? NO_MAX_DELAY));
+	// One placed already starts where it was (see {@link requestedPlaced}), and expires under its max.
+	else if (joined !== undefined) out.start = liveStart(joined.max ?? NO_MAX_DELAY);
 	else if (range.start) out.start = start ?? range.start.time;
 	// An absolute end is exclusive; every model end includes its group.
 	if (range.end) out.end = end === undefined ? range.end.time : end - 1n;
@@ -489,8 +511,8 @@ export function requestedRange(range: WireRange): Range {
 
 /**
  * Decode one lite-07 range end, `undefined` for none: a time, inclusive as an end, a position
- * partway through a group, never at frame 0, which a time says, a live join's lag then max in
- * milliseconds, a start only, or one already placed, its group's start, a frame that may be 0, then
+ * partway through a group, never at frame 0, which a time says, a live join's deprecated min age, read
+ * only as whether it is zero, then its max in milliseconds, a start only, or one already placed, its group's start, a frame that may be 0, then
  * its max, a start only too. Any other Anchor Type is a protocol violation.
  */
 async function decodeAnchor(r: Reader, end: boolean): Promise<WireAnchor | undefined> {
@@ -509,7 +531,7 @@ async function decodeAnchor(r: Reader, end: boolean): Promise<WireAnchor | undef
 			if (end) throw new ProtocolViolation("a range ends at a live join");
 			return {
 				live: {
-					min: (await Duration.decodeOptional(r)) ?? null,
+					latest: (await Duration.decodeOptional(r)) === 0,
 					max: (await Duration.decodeOptional(r)) ?? null,
 				},
 			};
@@ -824,7 +846,7 @@ function anchorsKey(range: WireRange): string {
 	const anchor = (anchor: WireAnchor | undefined) => {
 		if (anchor?.absolute !== undefined) return `a${anchor.absolute}.${anchor.frame ?? 0}`;
 		if (anchor?.time !== undefined) return `t${anchor.time}`;
-		if (anchor?.live !== undefined) return `l${anchor.live.min}/${anchor.live.max ?? "-"}`;
+		if (anchor?.live !== undefined) return `l${anchor.live.latest}/${anchor.live.max ?? "-"}`;
 		if (anchor?.joined !== undefined)
 			return `j${anchor.joined.absolute}.${anchor.joined.frame}/${anchor.joined.max ?? "-"}`;
 		return "-";
@@ -952,7 +974,7 @@ export class LiveRanges {
 			// One already placed stays where it was placed.
 			let tuned: WireRange = range;
 			if (joined) tuned = { ...range, start: { joined: { ...joined, max: retune.max } } };
-			else if (live) tuned = { ...range, start: { live: { min: live.min, max: retune.max } } };
+			else if (live) tuned = { ...range, start: { live: { latest: live.latest, max: retune.max } } };
 			tuned = withPolicy(tuned, retune);
 			this.#replace(id, tuned);
 			retuned.push([id, tuned]);
@@ -980,16 +1002,15 @@ export class LiveRanges {
 	 * `ranges` are the demand's, then `kinds.probes` probes, then `kinds.fills` asking for fills,
 	 * and `kinds.kindOf` names what each live one asks for: a probe or a fill asking for what a
 	 * demand range does still takes a range of its own, so each Range ID stays one kind's.
-	 * `fillIds` and `probeIds` are the Range IDs the added ones of each took. The live ranges in
-	 * `renew` are retired and added again even when wanted, so the publisher resolves them afresh.
-	 * A range wanted again under another policy, or a live join under another max, as the same
-	 * kind, is retuned in place, keeping its Range ID and so where it was placed. Mirrors the Rust
-	 * `SubStream::edit`.
+	 * `fillIds` and `probeIds` are the Range IDs the added ones of each took. A range wanted again
+	 * under another policy, or a live join under another max, as the same kind, is retuned in place,
+	 * keeping its Range ID and so where it was placed. A live join at the latest group alone stays
+	 * there whatever its max, so one that widens is replaced: its publisher never moves a start back
+	 * for the groups it now reaches. Mirrors the Rust `SubStream::edit`.
 	 */
 	edit(
 		ranges: readonly WireRange[],
 		kinds: { probes?: number; fills?: number; kindOf?: (id: bigint) => RangeKind } = {},
-		renew: ReadonlySet<bigint> = new Set(),
 	): {
 		remove: bigint[];
 		add: WireRange[];
@@ -1014,7 +1035,10 @@ export class LiveRanges {
 		const kindAt = (index: number): RangeKind =>
 			index < demand ? "demand" : index < demand + probes ? "probe" : "fill";
 		const key = (range: WireRange, kind: RangeKind) => `${kind[0]}${rangeKey(range)}`;
-		// Each live range keeps at most one wanted copy, so duplicates edit like any other.
+		// Each live range keeps at most one wanted copy, so duplicates edit like any other. One that
+		// narrowed to the latest group alone already serves what a join there asks.
+		const asks = (range: WireRange): WireRange =>
+			range.start?.live ? { ...range, start: liveAnchor(range.start.live.max) } : range;
 		const wanted = new Map<string, number>();
 		ranges.forEach((range, index) => {
 			const k = key(range, kindAt(index));
@@ -1024,9 +1048,9 @@ export class LiveRanges {
 		// The bytes the live ranges take once the edit applies.
 		let size = this.#size;
 		for (const [id, range] of this.#live) {
-			const k = key(range, kindOf(id));
+			const k = key(asks(range), kindOf(id));
 			const count = wanted.get(k) ?? 0;
-			if (count > 0 && !renew.has(id)) {
+			if (count > 0) {
 				wanted.set(k, count - 1);
 			} else {
 				remove.push(id);
@@ -1045,12 +1069,12 @@ export class LiveRanges {
 			adding.push([range, kind]);
 		});
 		// A range wanted again under another policy, or a live join under another max, its placement
-		// kept: one being renewed is placed afresh. Added ranges are indexed by kind, start, and end,
-		// where a live join's start is its lag, one placed its placement, and any other as is, so
-		// each retire finds its match without scanning them all.
+		// kept. Added ranges are indexed by kind, start, and end, where a live join's start is whether it
+		// is at the latest group, one placed its placement, and any other as is, so each retire finds its
+		// match without scanning them all.
 		const startKey = (anchor: WireAnchor | undefined) =>
 			anchor?.live !== undefined
-				? `l${anchor.live.min}`
+				? `l${anchor.live.latest}`
 				: anchor?.joined !== undefined
 					? `j${anchor.joined.absolute}.${anchor.joined.frame}`
 					: `o${anchorsKey({ start: anchor })}`;
@@ -1066,13 +1090,19 @@ export class LiveRanges {
 		const taken = new Set<number>();
 		const retuned: [bigint, WireRange][] = [];
 		const kept = remove.filter((id) => {
-			if (renew.has(id)) return true;
 			const range = this.#live.get(id);
 			if (!range) return true;
 			const queue = byKey.get(retuneKey(range, kindOf(id)));
-			const index = queue?.shift();
+			const live = range.start?.live;
+			// One reaching back retunes to the latest group too, which it then narrows to in place.
+			const narrowed = live && !live.latest ? { ...range, start: liveAnchor(0) } : undefined;
+			const other = narrowed && byKey.get(retuneKey(narrowed, kindOf(id)));
+			const first = other?.length && !(queue?.length && queue[0] < other[0]) ? other : queue;
+			const index = first?.shift();
 			if (index === undefined) return true;
-			retuned.push([id, adding[index][0]]);
+			const next = adding[index][0];
+			const start = live && { live: { latest: live.latest, max: next.start?.live?.max ?? null } };
+			retuned.push([id, start ? { ...next, start } : next]);
 			taken.add(index);
 			return false;
 		});

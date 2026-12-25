@@ -8,7 +8,6 @@ import { GrantView, Tally } from "../auth_tally.ts";
 import { Viewers } from "../bandwidth.ts";
 import { useManualClock } from "../clock.test-util.ts";
 import type { Probe as ProbeStats } from "../connection/stats.ts";
-import { answered } from "../demand.ts";
 import {
 	error,
 	fromTransport,
@@ -33,7 +32,7 @@ import { Front } from "../resume.ts";
 import { concat, Reader, Writer } from "../stream.ts";
 import { everyRange, withMax } from "../subscription.test-util.ts";
 import { Timestamp } from "../time.ts";
-import { type Producer, Producer as TrackProducer } from "../track.ts";
+import type { Producer } from "../track.ts";
 import { fakeTransport } from "../transport.test-util.ts";
 import { RESERVED } from "../util/key.ts";
 import { LIMITS, type Limits, SEGMENT_BYTES } from "../util/limits.ts";
@@ -50,7 +49,6 @@ import {
 	ownClaim,
 } from "./announce.ts";
 import { closeViolation } from "./error.ts";
-import * as Fit from "./fit.ts";
 import { Group } from "./group.ts";
 import { Probe } from "./probe.ts";
 import { ProbeLevel, Setup } from "./setup.ts";
@@ -68,8 +66,9 @@ import {
 	SubscribeSkip,
 	SubscribeStart,
 	SubscribeUpdate,
+	type WireRange,
 } from "./subscribe.ts";
-import { fittedReasks, joinProbes, Minted, Subscriber, wantedProbes } from "./subscriber.ts";
+import { Minted, oldest, Subscriber } from "./subscriber.ts";
 import { Track, TrackInfo } from "./track.ts";
 import { hasLengthFirst, hasRanges, hasTrackStream, Version, versionName } from "./version.ts";
 
@@ -83,99 +82,48 @@ function answer(version: Version, start: bigint | undefined, id = 0n, largest: E
 	return new SubscribeStart({ id, start, largest: hasRanges(version) ? largest : "unknown" });
 }
 
-// A probe answered before its reader began waiting again, under a narrower max than the reader now
-// waits with, is asked afresh even though its fresh probe asks another max: a retune would keep the
-// old answer, which places no reader that began after it. Mirrors the Rust
-// `a_probe_answered_before_a_restate_is_asked_afresh`.
-test("a reasked probe is renewed whatever max its fresh probe asks", () => {
-	const join = (max: number) => ({ start: { live: { min: 1000, max } } });
-	const live = new LiveRanges(Version.DRAFT_07, [join(120), join(120)]);
-	expect(fittedReasks([1n], live, [join(300)])).toEqual(new Set([1n]));
-	// A fresh probe for another join renews nothing.
-	expect(fittedReasks([1n], live, [{ start: { live: { min: 2000, max: 300 } } }])).toEqual(new Set());
-});
+/** A lite-07 live range asking every group within `max` milliseconds, or every group for `null`. */
+const live = (max: number | null): WireRange => ({ start: { live: { latest: max === 0, max } } });
 
-// A live demand range retuned wider before its answer may still be answered under the max it was
-// asked with until then, which places no reader waiting with the wider one, so the join goes out on
-// a probe of its own. Mirrors the Rust `a_join_range_retuned_wider_before_its_answer_is_probed`.
-test("a join range retuned wider before its answer is probed", () => {
-	const join = { min: 1000, end: undefined, budget: 300, since: 0 };
-	const demand = { start: { live: { min: 1000, max: 300 } } };
-	const entry = {
-		live: new LiveRanges(Version.DRAFT_07, [demand]),
-		// Asked at 120 ms, then retuned to the reader's 300 ms, still unanswered.
-		joinBudgets: new Map([[0n, 120]]),
-		joinTicks: new Map(),
-		starts: new Map(),
-		fillIds: new Set(),
-		probeIds: new Set(),
-	} as unknown as Parameters<typeof joinProbes>[0];
-	expect(joinProbes(entry, [join], [demand])).toEqual({ probes: [demand], reasked: [] });
-});
+// The oldest group the upstream says it holds places every live join, so the copy hears it from any
+// answered live range reaching back, whatever its max age, and from none asking the latest group
+// alone, a bounded history, or nothing answered yet. Mirrors the Rust
+// `the_oldest_group_is_what_a_live_range_reaching_back_starts_at`.
+test("the oldest group is what a live range reaching back starts at", () => {
+	const at = (ranges: WireRange[], starts: [bigint, bigint | undefined][]) =>
+		oldest({ live: new LiveRanges(Version.DRAFT_07, ranges), starts: new Map(starts) });
+	expect(at([live(0)], [[0n, 9n]])).toBeUndefined();
+	expect(at([{ start: { time: 3n } }], [[0n, 3n]])).toBeUndefined();
+	expect(at([live(0), live(5000)], [[0n, 9n]])).toBeUndefined();
+	expect(
+		at(
+			[live(0), live(5000)],
+			[
+				[0n, 9n],
+				[1n, 4n],
+			],
+		),
+	).toEqual({ group: 4n, through: undefined });
+	expect(at([live(null)], [[0n, 2n]])).toEqual({ group: 2n, through: undefined });
+	expect(at([{}], [[0n, 0n]])).toEqual({ group: 0n, through: undefined });
+	// An open one says nothing until a group lands.
+	expect(at([live(5000)], [[0n, undefined]])).toBeUndefined();
 
-// A wider probe and a narrower demand range asking one live join, both answered in one burst, each
-// keep their answer: the narrower one processed last places no reader waiting with the wider max,
-// which only the probe's answer does, while `joinProbes` already counts the probe answered and asks no
-// fresh one. The burst is recorded as `#reportStarts` records it, in Range ID order. Mirrors the Rust
-// `a_narrower_answer_in_the_same_burst_keeps_the_wider_probes`.
-test("a narrower answer in the same burst keeps the wider probe's", () => {
-	const asked = (max: number) => ({ start: { live: { min: 0, max } } });
-	const [wide, narrow] = [asked(100), asked(0)];
-	const producer = new TrackProducer("video", { maxAge: null });
-	hooks.receiveTrack(producer);
-	hooks.answersJoins(producer);
-	try {
-		const reader = producer.subscribe({
-			ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.millis(100) } } }],
-		});
-		const [{ since }] = hooks.requested(producer).joins();
-		// The widened probe goes first, then the demand range asking the join under 0 ms.
-		const entry = {
-			live: new LiveRanges(Version.DRAFT_07, [wide, narrow]),
-			joinBudgets: new Map<bigint, number>(),
-			joinTicks: new Map<bigint, number>(),
-			starts: new Map([
-				[0n, 10n],
-				[1n, 20n],
-			]),
-			fillIds: new Set(),
-			probeIds: new Set([0n]),
-		};
-		for (const [id, at] of entry.starts) {
-			const budget = id === 0n ? 100 : 0;
-			entry.joinBudgets.set(id, budget);
-			entry.joinTicks.set(id, hooks.answerJoin(producer, id, 0, undefined, at, budget));
-		}
-		const join = { min: 0, end: undefined, budget: 100, since };
-		const probes = joinProbes(entry as unknown as Parameters<typeof joinProbes>[0], [join], [narrow]);
-		// The probe counts as answered, so none is asked afresh.
-		expect(probes.reasked).toEqual([]);
-		// Placed by the probe's answer.
-		expect(hooks.servingResolved(reader).map((range) => range?.start)).toEqual([10n]);
-		reader.close();
-	} finally {
-		producer.close();
-	}
-});
-
-// A flood of time starts the copy's readers wait on leaves room for a live join's probe, so a reader
-// joining live is not held behind history readers, nor they behind joins. Mirrors the Rust
-// `time_probes_leave_room_for_a_join`.
-test("time probes leave room for a join", () => {
-	const asks = Array.from({ length: 10_000 }, (_, n) => BigInt(n));
-	const join = { min: 1000, end: undefined, budget: 300, since: 0 };
-	const entry = {
-		live: new LiveRanges(Version.DRAFT_07, []),
-		joinBudgets: new Map(),
-		joinTicks: new Map(),
-		starts: new Map(),
-		fillIds: new Set(),
-		probeIds: new Set(),
-	} as unknown as Parameters<typeof wantedProbes>[0];
-	const { probes } = wantedProbes(entry, asks, [join], []);
-	const fitted = Fit.fitAfter(Fit.budget(0, 0n, probes.length), [], probes);
-	expect(fitted.length).toBeLessThan(asks.length);
-	expect(fitted).toContainEqual({ start: { live: { min: 1000, max: 300 } } });
+	// A bounded range says so of the readers it covers, beside an open one still unanswered.
+	const bounded: WireRange = { ...live(5000), end: { time: 7n } };
+	expect(at([bounded, live(5000)], [[0n, 4n]])).toEqual({ group: 4n, through: 7n });
+	// Holding nothing through its end, the oldest group is past it.
+	expect(at([bounded, live(5000)], [[0n, undefined]])).toEqual({ group: 8n, through: 7n });
+	// The open one answers every reader.
+	expect(
+		at(
+			[bounded, live(5000)],
+			[
+				[0n, undefined],
+				[1n, 5n],
+			],
+		),
+	).toEqual({ group: 5n, through: undefined });
 });
 
 test("closing the subscriber suppresses probe stream warnings", async () => {
@@ -1840,7 +1788,7 @@ test("lite-07: each range carries its own policy, retuned alone", async () => {
 	const version = Version.DRAFT_07;
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
-	const live = { start: { live: { min: Duration.ZERO, max: Duration.ZERO } }, priority: 7 } as const;
+	const live = { start: { live: { min: null, max: Duration.ZERO } }, priority: 7 } as const;
 	const history = { start: 0n, end: 9n, priority: -2, order: "ascending" } as const;
 	const track = subscriber
 		.consume(Path.from("room"))
@@ -4350,38 +4298,46 @@ test("a range added past the feed start keeps it declared", async () => {
 	}
 });
 
-// A live join answered under the max it was first asked with, before the update retuning it wider
-// went out, places no reader waiting with the wider max, so that join goes out on a probe of its
-// own. Mirrors the Rust `a_join_answered_before_its_retune_is_probed`.
-test("a join answered before its retune goes out is probed", async () => {
+// A live range asking the latest group alone is never widened in place: the answer it holds names
+// nothing older, and a 0.22.x publisher pins the range there, so reaching back takes a Range of its
+// own. One already reaching back is retuned, keeping its answer. Mirrors the Rust
+// `a_latest_range_widened_is_asked_afresh`.
+test("a latest range widened is asked afresh", async () => {
 	const version = Version.DRAFT_07;
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
 	const broadcast = subscriber.consume(Path.from("room"));
-	const asked = (max: Duration) => ({ ranges: [{ start: { live: { min: Duration.ZERO, max } } }] });
-	const track = broadcast.track("video").subscribe(asked(Duration.ZERO));
+	const within = (max: number) => ({ ranges: [{ start: { live: { min: null, max: Duration.millis(max) } } }] });
+	const track = broadcast.track("video").subscribe(within(0));
 	try {
 		await opened(0);
 		await answerTrackInfo(streams[0], version);
 		const request = await opened(1);
 		const sent = new Reader(request.outbound, undefined, version);
 		expect(await sent.u53()).toBe(StreamId.Subscribe);
-		await Subscribe.decode(sent, version);
+		expect((await Subscribe.decode(sent, version)).ranges).toEqual([live(0)]);
 		await request.reading;
-		// The reader waits on its join and widens its max, and the answer to the first max lands
-		// before the retune goes out.
-		const reading = track.recvGroup().catch(() => undefined);
-		track.update(asked(Duration.millis(100)));
-		await respond(request, version, [
-			{ start: answer(version, 20n, 0n, { position: { group: 20n, frame: 1 }, ended: false }) },
-		]);
-		const retune = await SubscribeUpdate.decode(sent, version);
-		expect(retune.retune).toEqual([[0n, { priority: 0, order: "descending", max: 100 }]]);
-		// Without the probe nothing more goes out, and the reader waits on its join for good.
-		const probe = await SubscribeUpdate.decode(sent, version);
-		expect(probe.ranges).toEqual([{ start: { live: { min: 0, max: 100 } } }]);
-		track.close();
-		await reading;
+		const largest: Edge = { position: { group: 20n, frame: 1 }, ended: false };
+		await respond(request, version, [{ start: answer(version, 20n, 0n, largest) }]);
+		await drainReactions();
+		const start = () => hooks.servingResolved(track)[0]?.start;
+		expect(start()).toBe(20n);
+
+		track.update(within(100));
+		const widened = await SubscribeUpdate.decode(sent, version);
+		expect([widened.remove, widened.ranges, widened.retune]).toEqual([[0n], [live(100)], []]);
+		// The latest group is not the oldest.
+		expect(start()).toBeUndefined();
+		await respond(request, version, [{ start: answer(version, 18n, 1n, largest) }]);
+		await drainReactions();
+		expect(start()).toBe(18n);
+
+		track.update(within(500));
+		const retuned = await SubscribeUpdate.decode(sent, version);
+		expect([retuned.remove, retuned.ranges]).toEqual([[], []]);
+		expect(retuned.retune).toEqual([[1n, { priority: 0, order: "descending", max: 500 }]]);
+		// Its answer names every group held.
+		expect(start()).toBe(18n);
 	} finally {
 		track.close();
 		broadcast.close();
@@ -4411,7 +4367,7 @@ for (const [max, retuned] of [
 			timeStarts(producer, starts);
 		};
 		const asked = (max: Duration | null) => ({
-			ranges: [{ start: { live: { min: Duration.ZERO, max } } }],
+			ranges: [{ start: { live: { min: null, max } } }],
 			placed: new Map([[0, 10n]]),
 		});
 		const track = broadcast.track("video").subscribe(asked(retuned ? Duration.ZERO : max));
@@ -6123,16 +6079,18 @@ test.each([
 	subscriber.close();
 });
 
-// Readers joining while the probe for their live join is unanswered send no update, though each
-// joins after another track's answer moved the join tick: the pending probe answers them all.
-// Mirrors the Rust `refresh_joins_coalesce_upstream`.
-test("a lite-07 copy coalesces joins its unanswered probe already asks", async () => {
+// Readers joining a copy whose live range already covers their max age send nothing upstream, before
+// its answer or after: the one answer places them all, whatever each max age. One wider than any
+// before it retunes that range, once.
+test("a lite-07 copy asks upstream once for every live join its range covers", async () => {
 	const version = Version.DRAFT_07;
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
 	const broadcast = subscriber.consume(Path.from("room"));
-	const join = { ranges: [{ start: { live: { min: Duration.millis(500), max: Duration.secs(2) } } }] };
-	const readers = [broadcast.track("video").subscribe(join)];
+	const join = (max: number) =>
+		broadcast.track("video").subscribe({ ranges: [{ start: { live: { min: null, max: Duration.millis(max) } } }] });
+	const readers = [join(2000)];
+	const starts = () => readers.map((reader) => hooks.servingResolved(reader)[0]?.start);
 	try {
 		await opened(0);
 		await answerTrackInfo(streams[0], version);
@@ -6140,14 +6098,67 @@ test("a lite-07 copy coalesces joins its unanswered probe already asks", async (
 		await request.reading;
 		await drainReactions();
 		const established = request.written.length;
-		for (let i = 0; i < 4; i++) {
-			answered();
-			readers.push(broadcast.track("video").subscribe(join));
-			await drainReactions();
-		}
+		readers.push(join(2000), join(500));
+		await drainReactions();
+		expect(starts()).toEqual([undefined, undefined, undefined]);
+		const largest: Edge = { position: { group: 20n, frame: 1 }, ended: false };
+		await respond(request, version, [{ start: answer(version, 18n, 0n, largest) }]);
+		readers.push(join(2000), join(1000), join(0));
+		await drainReactions();
+		expect(starts()).toEqual([18n, 18n, 18n, 18n, 18n, 20n]);
 		expect(request.written.length).toBe(established);
+
+		readers.push(join(5000), join(5000));
+		while (request.written.length === established) await drainReactions();
+		const update = await SubscribeUpdate.decode(
+			new Reader(undefined, new Uint8Array(Buffer.concat(request.written.slice(established))), version),
+			version,
+		);
+		expect([update.remove, update.ranges]).toEqual([[], []]);
+		expect(update.retune).toEqual([[0n, { priority: 0, order: "descending", max: 5000 }]]);
+		expect(request.written.length).toBe(established + 1);
+		expect(starts().slice(-2)).toEqual([18n, 18n]);
 	} finally {
 		for (const reader of readers) reader.close();
+		broadcast.close();
+		subscriber.close();
+	}
+});
+
+// A live join widened before the track's first group starts on the one answer to the range it retuned
+// in place, asking nothing more. Mirrors the Rust
+// `lite07_a_join_retuned_before_the_first_group_starts_on_its_answer`.
+test("a lite-07 join retuned before the first group starts on its answer", async () => {
+	const version = Version.DRAFT_07;
+	const { quic, streams, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	const broadcast = subscriber.consume(Path.from("room"));
+	const within = (max: number) => ({ ranges: [{ start: { live: { min: null, max: Duration.millis(max) } } }] });
+	const track = broadcast.track("audio").subscribe(within(10_000));
+	try {
+		await opened(0);
+		await answerTrackInfo(streams[0], version);
+		const request = await opened(1);
+		const sent = new Reader(request.outbound, undefined, version);
+		expect(await sent.u53()).toBe(StreamId.Subscribe);
+		expect((await Subscribe.decode(sent, version)).ranges).toEqual([live(10_000)]);
+		await request.reading;
+
+		track.update(within(10_140));
+		const update = await SubscribeUpdate.decode(sent, version);
+		expect([update.remove, update.ranges]).toEqual([[], []]);
+		expect(update.retune).toEqual([[0n, { priority: 0, order: "descending", max: 10_140 }]]);
+		await drainReactions();
+		const written = request.written.length;
+		expect(hooks.servingResolved(track)[0]).toBeUndefined();
+
+		const largest: Edge = { position: { group: 20n, frame: 0 }, ended: false };
+		await respond(request, version, [{ start: answer(version, 20n, 0n, largest) }]);
+		await drainReactions();
+		expect(hooks.servingResolved(track)[0]?.start).toBe(20n);
+		expect(request.written.length).toBe(written);
+	} finally {
+		track.close();
 		broadcast.close();
 		subscriber.close();
 	}

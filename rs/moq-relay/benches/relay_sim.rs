@@ -244,12 +244,18 @@ fn bufferbloat(bytes_per_second: u64, depth: Duration) -> Bottleneck {
 	Bottleneck::new(bytes_per_second, buffer, false)
 }
 
-/// A live join at the latest group, whose groups go stale `max` behind the live edge.
+/// Every group within `max` of the live edge.
 fn live(max: Option<Duration>) -> Subscription {
-	Subscription::default().with_ranges([Range::from(Start::Live {
-		min: Some(Duration::ZERO),
-		max,
-	})])
+	Subscription::default().with_ranges([Range::from(Start::Live { min: None, max })])
+}
+
+/// Every group of `track` from its latest on.
+async fn from_latest(track: track::Consumer) -> track::Subscriber {
+	let mut reader = track.subscribe(None).await.expect("subscribe");
+	let latest = reader.largest().await.expect("the latest group");
+	let from = Subscription::default().with_ranges([Range::from(Start::Time(latest.group))]);
+	reader.update(from).expect("open");
+	reader
 }
 
 /// A millisecond track that keeps every group.
@@ -805,12 +811,7 @@ mod failover {
 			let (remote, gone_group, first, resumed) = (&remote, &gone_group, &first, &resumed);
 			async move {
 				let broadcast = request(remote, &format!("live{}", index / TRACKS)).await;
-				let mut track = broadcast
-					.track(&format!("t{}", index % TRACKS))
-					.unwrap()
-					.subscribe(live(None))
-					.await
-					.expect("subscribe");
+				let mut track = from_latest(broadcast.track(&format!("t{}", index % TRACKS)).unwrap()).await;
 				// When each group first arrived whole.
 				let mut arrivals = BTreeMap::new();
 				let mut after_cut = 0;
@@ -1360,7 +1361,7 @@ mod listed {
 			(session, remote, reader.expect("subscribe"))
 		};
 		// The relay's copy starts at this viewer's join, past the history.
-		let (_edge, _edge_origin, mut edge) = watch(1, live(None)).await;
+		let (_edge, _edge_origin, mut edge) = watch(1, Subscription::default()).await;
 		let joined = edge.recv_group().await.expect("live").expect("the newest group");
 		assert_eq!(joined.start, history * interval);
 		if case.ask == Ask::Ended {
@@ -1374,11 +1375,7 @@ mod listed {
 				let start = index * 2 * interval;
 				Range::from(Start::Time(start)).with_end(start)
 			}
-			Ask::Joins => Range::from(Start::Live {
-				min: Some(Duration::ZERO),
-				max: Some(Duration::from_millis(1_000 + index)),
-			})
-			.with_end((history + LIVE + 1 + index) * interval),
+			Ask::Joins => Range::from(Start::LATEST).with_end((history + LIVE + 1 + index) * interval),
 		});
 		let (_viewer, _viewer_origin, viewer) = watch(2, Subscription::default().with_ranges(ranges)).await;
 

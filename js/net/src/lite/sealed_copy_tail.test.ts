@@ -138,7 +138,7 @@ async function sealed(clock: Manual, end: (track: Producer) => void) {
 
 /** Join `remote` live under `max`. */
 function live(remote: BroadcastConsumer, max: Duration | null): Subscriber {
-	return remote.track("video").subscribe({ ranges: [{ start: { live: { min: max, max } }, order: "ascending" }] });
+	return remote.track("video").subscribe({ ranges: [{ start: { live: { min: null, max } }, order: "ascending" }] });
 }
 
 /** The groups a viewer joining `remote` live under `max` reads to the end, with the largest it was told of. */

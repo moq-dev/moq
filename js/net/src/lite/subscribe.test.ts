@@ -18,6 +18,7 @@ import {
 	inclusiveGroupEnd,
 	LiveRanges,
 	legacyStart,
+	liveAnchor,
 	type Policy,
 	positionFrames,
 	positionStops,
@@ -278,10 +279,17 @@ test("a lite-07 list decodes its time anchors and starts with none", async () =>
 
 	// An update may add no range, retiring some or none.
 	expect((await update([0])).ranges).toEqual([]);
-	// Type 3 is a live join's lag then its max, each plus one, 0 for none, which only a start may carry.
-	expect((await update([1, ...P, 3, 8, 0, 0])).ranges).toEqual([{ start: { live: { min: 7, max: null } } }]);
-	expect((await update([1, ...P, 3, 8, 5, 0])).ranges).toEqual([{ start: { live: { min: 7, max: 4 } } }]);
-	expect((await update([1, ...P, 3, 0, 5, 0])).ranges).toEqual([{ start: { live: { min: null, max: 4 } } }]);
+	// Type 3 is a live join's deprecated min age then its max, each plus one, 0 for none, which only a
+	// start may carry. A deployed 0.22 peer may send any min age, of which only 0 ms says anything.
+	for (const [min, latest] of [
+		[0, false],
+		[1, true],
+		[2, false],
+		[8, false],
+	] as const) {
+		expect((await update([1, ...P, 3, min, 0, 0])).ranges).toEqual([{ start: { live: { latest, max: null } } }]);
+		expect((await update([1, ...P, 3, min, 5, 0])).ranges).toEqual([{ start: { live: { latest, max: 4 } } }]);
+	}
 	await expect(update([1, ...P, 0, 3, 7, 0])).rejects.toThrow(ProtocolViolation);
 	// Type 4 is a placed join's group, a frame that may be 0, then its max as type 3 carries it,
 	// which only a start may carry either.
@@ -317,9 +325,9 @@ test("a joined start round-trips on lite-07", async () => {
 		expect((await Subscribe.decode(new Reader(undefined, subscribe, version), version)).ranges).toEqual([range]);
 	}
 	// The model rounds its max up to whole milliseconds, as a live start's.
-	const join: Range = { start: { live: { min: Duration.millis(40), max: Duration.micros(1500) } } };
+	const join: Range = { start: { live: { min: null, max: Duration.micros(1500) } } };
 	expect(toWireRanges([join, join], new Map([[1, 9n]]))).toEqual([
-		{ start: { live: { min: 40, max: 2 } } },
+		{ start: liveAnchor(2) },
 		{ start: { joined: { absolute: 9n, frame: 0, max: 2 } } },
 	]);
 
@@ -334,12 +342,12 @@ test("a joined start round-trips on lite-07", async () => {
 	).rejects.toThrow();
 });
 
-// A placed join decodes as a live join with no lag, placed at its group, its frame a Position's.
+// A placed join decodes as a live join under its max, placed at its group, its frame a Position's.
 // Mirrors the Rust `a_joined_start_is_a_placed_live_join`.
 test("a joined start is a placed live join", () => {
 	const joined = (frame: number): WireRange[] => [{ start: { joined: { absolute: 5n, frame, max: 1_000 } } }];
 	expect(requestedRanges({ startFrame: 0, ranges: joined(3) })).toEqual([
-		{ start: { live: { min: Duration.ZERO, max: Duration.secs(1) } } },
+		{ start: { live: { min: null, max: Duration.secs(1) } } },
 	]);
 	expect(requestedPlaced({ startFrame: 0, ranges: joined(3) })).toEqual(new Map([[0, 5n]]));
 	expect(rangeBounds(joined(3)[0])).toEqual([5n, undefined]);
@@ -866,30 +874,39 @@ test.each([Version.DRAFT_03, Version.DRAFT_05, Version.DRAFT_06])(
 	},
 );
 
-// Lite-07 carries a live join's lag as a start Anchor in whole milliseconds, on SUBSCRIBE and
-// SUBSCRIBE_UPDATE alike, and an end refuses it. An older wire carries it as no start. Mirrors the
-// Rust `a_live_start_roundtrips_only_on_lite07`.
+// Lite-07 still carries a live join's deprecated `Min Age` beside its `Max Age`, on SUBSCRIBE and
+// SUBSCRIBE_UPDATE alike: 0 ms beside a `Max Age` of 0 ms alone, and absent otherwise. An end refuses
+// a live join, and an older wire carries it as no start. Mirrors the Rust
+// `a_live_start_roundtrips_only_on_lite07`.
 test("a live start round-trips only on lite-07", async () => {
 	const version = Version.DRAFT_07;
-	for (const min of [0, 250, Number.MAX_SAFE_INTEGER]) {
-		const ranges: WireRange[] = [{ start: { live: { min, max: null } }, end: { time: 9n } }];
+	for (const [max, wire] of [
+		[null, [3, 0, 0]],
+		[0, [3, 1, 1]],
+		[60, [3, 0, 61]],
+	] as const) {
+		const ranges: WireRange[] = [{ start: liveAnchor(max), end: { time: 9n } }];
 		const props = { id: 1n, broadcast: Path.from("room"), track: "video", priority: 3, ranges };
 		const subscribe = await encodeMessage(version, new Subscribe(props));
 		expect((await Subscribe.decode(new Reader(undefined, subscribe, version), version)).ranges).toEqual(ranges);
 		const update = await encodeMessage(version, new SubscribeUpdate({ priority: 3, ranges }));
 		expect((await SubscribeUpdate.decode(new Reader(undefined, update, version), version)).ranges).toEqual(ranges);
+		// The type, min age, and max age, then the end's type and time, an empty retune list, and `Meta`.
+		expect(`${update}`).toContain(`,${wire},1,9,`);
 	}
-	// The model rounds a lag up to whole milliseconds, as the wire carries it.
-	expect(toWireRanges(rangesOf([{ start: { live: { min: Duration.micros(1500), max: Duration.ZERO } } }]))).toEqual([
-		{ start: { live: { min: 2, max: 0 } } },
-	]);
-	expect(requestedRanges({ startFrame: 0, ranges: [{ start: { live: { min: 250, max: null } } }] })).toEqual([
-		{ start: { live: { min: Duration.millis(250), max: null } } },
+	// The model's own min age says nothing of what goes out.
+	for (const min of [null, Duration.ZERO, Duration.micros(1500)]) {
+		expect(toWireRanges(rangesOf([{ start: { live: { min, max: Duration.millis(5) } } }]))).toEqual([
+			{ start: { live: { latest: false, max: 5 } } },
+		]);
+	}
+	expect(requestedRanges({ startFrame: 0, ranges: [{ start: liveAnchor(null) }] })).toEqual([
+		{ start: { live: { min: null, max: null } } },
 	]);
 
 	// No start on a wire without the Anchor, which carries only the span.
 	const legacy = Version.DRAFT_06;
-	const span = wireSpan([{ start: { live: { min: Duration.millis(250), max: Duration.ZERO } } }]);
+	const span = wireSpan([{ start: { live: { min: null, max: Duration.ZERO } } }]);
 	expect(span).toEqual({ start: undefined, end: undefined });
 	const props = { id: 1n, broadcast: Path.from("room"), track: "video", priority: 3, startGroup: span.start };
 	const old = await Subscribe.decode(
@@ -900,17 +917,14 @@ test("a live start round-trips only on lite-07", async () => {
 
 	// A live end is refused both ways.
 	await expect(
-		encodeMessage(
-			version,
-			new SubscribeUpdate({ priority: 3, ranges: [{ end: { live: { min: 250, max: null } } as never }] }),
-		),
+		encodeMessage(version, new SubscribeUpdate({ priority: 3, ranges: [{ end: liveAnchor(null) as never }] })),
 	).rejects.toThrow();
-	// A range ending at time 250 has the shape of one starting live 250 ms back, but for the Anchor
-	// Types: turn its end's Time (1) into Live (3).
+	// A range ending at time 250 differs from one starting live first in its Anchor Types: turn its
+	// end's Time (1) into Live (3).
 	const timed = await encodeMessage(version, new SubscribeUpdate({ priority: 3, ranges: [{ end: { time: 250n } }] }));
 	const live = await encodeMessage(
 		version,
-		new SubscribeUpdate({ priority: 3, ranges: [{ start: { live: { min: 250, max: null } } }] }),
+		new SubscribeUpdate({ priority: 3, ranges: [{ start: liveAnchor(null) }] }),
 	);
 	const at = timed.findIndex((byte, index) => byte === 0 && live[index] === 3);
 	expect(timed[at + 1]).toBe(1);
@@ -931,26 +945,21 @@ test("lite-07 preserves finite max ages through forwarding and retuning", async 
 	const sent = new LiveRanges(version, []);
 	const received = new LiveRanges(version, []);
 	for (const max of maxAges) {
-		const join = { start: { live: { min: Duration.ZERO, max: max === null ? null : Duration.millis(max) } } };
+		const join = { start: { live: { min: null, max: max === null ? null : Duration.millis(max) } } };
 		const model = rangesOf([join, join]);
 		const ranges = toWireRanges(model, placed);
-		expect(ranges).toEqual([
-			{ start: { live: { min: 0, max } } },
-			{ start: { joined: { absolute: 5n, frame: 0, max } } },
-		]);
+		expect(ranges).toEqual([{ start: liveAnchor(max) }, { start: { joined: { absolute: 5n, frame: 0, max } } }]);
 		const msg = new Subscribe({ id: 1n, broadcast: Path.from("room"), track: "video", priority: 0, ranges });
 		const got = await Subscribe.decode(new Reader(undefined, await encodeMessage(version, msg), version), version);
-		expect(requestedRanges(got)).toEqual(model);
+		expect(requestedRanges(got).map(rangeBudget)).toEqual(model.map(rangeBudget));
 		expect(requestedPlaced(got)).toEqual(placed);
 
 		const edit = sent.edit(ranges);
 		const update = new SubscribeUpdate({ priority: 0, remove: edit.remove, ranges: edit.add, retune: edit.retune });
 		const reader = new Reader(undefined, await encodeMessage(version, update), version);
 		received.apply(await SubscribeUpdate.decode(reader, version));
-		expect(received.entries()).toEqual([
-			[0n, ranges[0]],
-			[1n, ranges[1]],
-		]);
+		expect(received.entries()).toEqual(sent.entries());
+		expect(received.ranges().map(({ start }) => (start?.live ?? start?.joined)?.max)).toEqual([max, max]);
 	}
 });
 
@@ -1101,8 +1110,8 @@ test("lite-07 updates edit only the changed ranges", async () => {
 	const c = { start: { time: 9_000n } };
 	const sent = new LiveRanges(version, [a, b]);
 	const live = new LiveRanges(version, [a, b]);
-	const step = async (ranges: WireRange[], remove: bigint[], add: WireRange[], renew?: Set<bigint>) => {
-		const edit = sent.edit(ranges, {}, renew);
+	const step = async (ranges: WireRange[], remove: bigint[], add: WireRange[]) => {
+		const edit = sent.edit(ranges);
 		expect(edit).toEqual({ remove, add, retune: [], fillIds: [], probeIds: [] });
 		const update = new SubscribeUpdate({ priority: 0, remove: edit.remove, ranges: edit.add });
 		const got = await SubscribeUpdate.decode(
@@ -1117,9 +1126,6 @@ test("lite-07 updates edit only the changed ranges", async () => {
 	await step([c, c, a], [], [c]);
 	await step([b], [0n, 2n, 3n], [b]);
 	expect(live.entries()).toEqual([[4n, b]]);
-	// One renewed is retired and added again though still wanted, so the publisher resolves it afresh.
-	await step([b], [4n], [b], new Set([4n]));
-	expect(live.entries()).toEqual([[5n, b]]);
 
 	// An id never assigned or already retired, or nothing left live, is refused.
 	const refused = (remove: bigint[], ranges: WireRange[]) =>
@@ -1130,36 +1136,38 @@ test("lite-07 updates edit only the changed ranges", async () => {
 });
 
 // An update retunes a live join wanted under another max alone in place, keeping its Range ID and
-// so where it was placed; anything else about it changing replaces it. The publisher refuses a
-// retune naming no live join, or one twice. Mirrors the Rust `lite07_retunes_a_live_join_in_place`.
+// so where it was placed; anything else about it changing replaces it, as does widening one that
+// joined at the latest group alone. The publisher refuses a retune naming no live join, or one
+// twice. Mirrors the Rust `lite07_retunes_a_live_join_in_place`.
 test("lite-07 retunes a live join in place", async () => {
 	const version = Version.DRAFT_07;
-	const live = (min: number, max: number | null): WireRange => ({ start: { live: { min, max } } });
+	const live = (max: number | null): WireRange => ({ start: liveAnchor(max) });
 	const time: WireRange = { start: { time: 5n } };
-	const sent = new LiveRanges(version, [live(100, 500), time]);
-	const side = new LiveRanges(version, [live(100, 500), time]);
+	const sent = new LiveRanges(version, [live(500), time]);
+	const side = new LiveRanges(version, [live(500), time]);
 
-	const edit = sent.edit([live(100, 2000), time]);
+	const edit = sent.edit([live(2000), time]);
 	expect(edit).toEqual({ remove: [], add: [], retune: [[0n, max(2000)]], fillIds: [], probeIds: [] });
 	const update = new SubscribeUpdate({ priority: 0, remove: edit.remove, ranges: edit.add, retune: edit.retune });
 	const got = await SubscribeUpdate.decode(
 		new Reader(undefined, await encodeMessage(version, update), version),
 		version,
 	);
-	expect(side.apply(got)).toEqual({ retired: [], added: [], retuned: [[0n, live(100, 2000)]] });
+	expect(side.apply(got)).toEqual({ retired: [], added: [], retuned: [[0n, live(2000)]] });
 	expect(side.entries()).toEqual(sent.entries());
 
-	// Another lag is another join, placed afresh.
-	const lag = sent.edit([live(200, 2000), time]);
-	expect(lag).toEqual({ remove: [0n], add: [live(200, 2000)], retune: [], fillIds: [], probeIds: [] });
-	side.apply(new SubscribeUpdate({ priority: 0, remove: lag.remove, ranges: lag.add }));
+	// Another end is another join, placed afresh.
+	const ended: WireRange = { ...live(2000), end: { time: 9n } };
+	const moved = sent.edit([ended, time]);
+	expect(moved).toEqual({ remove: [0n], add: [ended], retune: [], fillIds: [], probeIds: [] });
+	side.apply(new SubscribeUpdate({ priority: 0, remove: moved.remove, ranges: moved.add }));
 
 	const retune = (ranges: LiveRanges, retune: [bigint, Retune][]) =>
 		ranges.apply(new SubscribeUpdate({ priority: 0, remove: [], ranges: [], retune }));
 	// Fresh copies of what `side` holds, since a refused edit ends the session: 0 retired, 1 a time
 	// start, 2 a live join.
 	const held = () => {
-		const ranges = new LiveRanges(version, [live(100, 500), time, live(200, 2000)]);
+		const ranges = new LiveRanges(version, [live(500), time, ended]);
 		ranges.apply(new SubscribeUpdate({ priority: 0, remove: [0n], ranges: [] }));
 		return ranges;
 	};
@@ -1176,7 +1184,23 @@ test("lite-07 retunes a live join in place", async () => {
 			[2n, max(null)],
 		]),
 	).toThrow(ProtocolViolation);
-	expect(retune(side, [[2n, max(null)]]).retuned).toEqual([[2n, live(200, null)]]);
+	expect(retune(side, [[2n, max(null)]]).retuned).toEqual([[2n, { ...live(null), end: { time: 9n } }]]);
+});
+
+// A live join that asked for the latest group alone is replaced once it widens, since a deployed 0.22
+// publisher keeps it at the group it joined at, with no `Min Age` this time. One narrowed to that
+// group alone is retuned, and widens in place again, as its start never moved. Mirrors the Rust
+// `lite07_replaces_a_latest_join_that_widens`.
+test("lite-07 replaces a latest join that widens", () => {
+	const live = (max: number): WireRange => ({ start: liveAnchor(max) });
+	const none = { remove: [], add: [], retune: [], fillIds: [], probeIds: [] };
+	const sent = new LiveRanges(Version.DRAFT_07, [live(0)]);
+	expect(sent.edit([live(5000)])).toEqual({ ...none, remove: [0n], add: [live(5000)] });
+	for (const to of [0, 5000]) {
+		expect(sent.edit([live(to)])).toEqual({ ...none, retune: [[1n, max(to)]] });
+		// Asked already.
+		expect(sent.edit([live(to)])).toEqual(none);
+	}
 });
 
 // A placed join retunes its max age in place like a live one, kept where it was placed; one placed
@@ -1202,7 +1226,7 @@ test("lite-07 retunes a placed join in place", () => {
 	});
 });
 
-// A live start's max rides beside its lag, in milliseconds plus one, rounded up, 0 for no limit.
+// A live start's max rides in milliseconds plus one, rounded up, 0 for no limit.
 // Mirrors the Rust `a_live_starts_max_age_roundtrips_on_lite07`.
 test("a live start's max round-trips on lite-07", async () => {
 	const version = Version.DRAFT_07;
@@ -1212,14 +1236,18 @@ test("a live start's max round-trips on lite-07", async () => {
 		[Duration.millis(250), 250],
 		[Duration.micros(1500), 2],
 	] as const) {
-		const ranges = toWireRanges(rangesOf([{ start: { live: { min: Duration.millis(100), max } } }]));
-		expect(ranges).toEqual([{ start: { live: { min: 100, max: wire } } }]);
+		const ranges = toWireRanges(rangesOf([{ start: { live: { min: null, max } } }]));
+		expect(ranges).toEqual([{ start: liveAnchor(wire) }]);
 		const props = { id: 1n, broadcast: Path.from("room"), track: "video", priority: 3, ranges };
 		const subscribe = await encodeMessage(version, new Subscribe(props));
 		const got = await Subscribe.decode(new Reader(undefined, subscribe, version), version);
 		expect(got.ranges).toEqual(ranges);
 		expect(requestedRanges(got)).toEqual([
-			{ start: { live: { min: Duration.millis(100), max: wire === null ? null : Duration.millis(wire) } } },
+			{
+				start: {
+					live: { min: wire === 0 ? Duration.ZERO : null, max: wire === null ? null : Duration.millis(wire) },
+				},
+			},
 		]);
 	}
 });

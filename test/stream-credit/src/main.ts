@@ -45,7 +45,7 @@ window.subscribe = async (plan) => {
 				{
 					start: {
 						live: {
-							min: Moq.Clock.Duration.millis(track.budget),
+							min: null,
 							max: Moq.Clock.Duration.millis(track.budget),
 						},
 					},

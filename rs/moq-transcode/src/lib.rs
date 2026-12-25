@@ -1901,37 +1901,25 @@ mod tests {
 		let _viewer = subscribe(&consumer, "video/120p").await;
 		let mut source_demand = source._track.demand();
 		while !source_demand.wanted_changed().await.unwrap() {}
-		// What the hop upstream acts on: a superseded group is still worth
-		// delivering, so its tail is not given up just because the next one began,
-		// but the publisher's history is not: a cold start begins at the live edge.
-		let asked = source._track.subscription().expect("the feed's subscription");
-		let [
-			moq_net::track::Range {
-				start: moq_net::track::Start::Live { min, max },
-				end: None,
-				..
-			},
-		] = asked.ranges[..]
-		else {
-			panic!("the feed asks one live join: {:?}", asked.ranges);
+		// What the hop upstream acts on: a cold start begins at the live edge, never in the
+		// publisher's history.
+		let asks = |start: moq_net::track::Start| {
+			let asked = source._track.subscription().expect("the feed's subscription");
+			assert_eq!(
+				asked.ranges.iter().map(|range| range.start).collect::<Vec<_>>(),
+				[start]
+			);
 		};
-		assert_eq!(
-			min,
-			Some(std::time::Duration::ZERO),
-			"a cold start begins at the live edge"
-		);
-		assert_ne!(
-			max,
-			Some(std::time::Duration::ZERO),
-			"the feed gives up every superseded group"
-		);
-		assert!(max.is_some(), "the feed asks for its publisher's history");
+		asks(moq_net::track::Start::LATEST);
 
 		// The live path opens output group 0 on the source's first frame.
 		let lost = media_group(&source._track, Open::Append, frames(0, 2));
 		let rung = consumer.track("video/120p").unwrap();
 		let mut edge = rung.clone();
 		while edge.largest().await.map(|position| (position.group, position.frame)) != Some((0, 1)) {}
+		// A superseded group is still worth delivering, so its tail is not given up just
+		// because the next one began.
+		asks(moq_net::track::Start::Time(0));
 
 		// The group is lost before its end. The rung aborts its copy right away
 		// rather than at a next group that may never come, and never finishes it

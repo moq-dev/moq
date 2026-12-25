@@ -346,7 +346,7 @@ async function publishers(standby: boolean, alternate = false) {
 		if (active === reading) return;
 		reading = active;
 		sub?.close();
-		sub = active?.track("video").subscribe({ ranges: [{ start: { live: { min: Duration.ZERO, max: BUDGET } } }] });
+		sub = active?.track("video").subscribe({ ranges: [{ start: { live: { min: null, max: BUDGET } } }] });
 	};
 	cleanups.push(() => sub?.close());
 	const unsubscribe = following.active.subscribe(follow);
@@ -583,7 +583,7 @@ class Follower {
 		if (!active || this.#paused || this.#reads === "none") return;
 		for (const name of this.#tracks) {
 			const subscription: track.Subscription = {
-				ranges: [{ start: { live: { min: Duration.ZERO, max: this.#max } } }],
+				ranges: [{ start: { live: { min: null, max: this.#max } } }],
 			};
 			if (this.#reads === "meta") this.#subs.push(active.meta(name).subscribe(subscription));
 			else {
@@ -601,7 +601,7 @@ class Follower {
 
 	/** Ask `max` of every payload subscription from here on, as a reader editing its budget does. */
 	narrow(max: Duration): void {
-		for (const sub of this.#payload) sub.update({ ranges: [{ start: { live: { min: Duration.ZERO, max } } }] });
+		for (const sub of this.#payload) sub.update({ ranges: [{ start: { live: { min: null, max } } }] });
 	}
 
 	/** Stop reading, still following. */

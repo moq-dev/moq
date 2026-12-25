@@ -94,7 +94,6 @@ impl Copy {
 		track.received();
 		track.anchored();
 		track.proven();
-		track.answers_joins();
 		// The SUBSCRIBE_START answering a history range: delivery starts at the oldest key.
 		track.start_resolved(0).unwrap();
 		let requests = track.requests();

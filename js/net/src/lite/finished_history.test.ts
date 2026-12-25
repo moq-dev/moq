@@ -125,14 +125,11 @@ async function publish({ sessions, finished, lost, cached = 1, lookup }: Publish
 }
 
 /** The groups a live join gets: to a finished track's end, or until a live one has no more. */
-async function read(
-	clock: Manual,
-	{ min, max, ...options }: Publish & { min: Duration | null; max: Duration | null },
-): Promise<bigint[]> {
+async function read(clock: Manual, { max, ...options }: Publish & { max: Duration | null }): Promise<bigint[]> {
 	const { remote, close } = await publish(options);
 	const reader = remote
 		.track("video")
-		.subscribe({ ranges: [{ start: { live: { min, max } }, order: "ascending" }] })
+		.subscribe({ ranges: [{ start: { live: { min: null, max } }, order: "ascending" }] })
 		.ordered();
 	const groups: bigint[] = [];
 	try {
@@ -154,18 +151,16 @@ const LONG = Duration.millis(30_000);
 
 for (const sessions of [0, 1, 2]) {
 	for (const finished of [true, false]) {
-		for (const [min, max, expected] of [
-			[LONG, LONG, GROUPS],
-			[null, LONG, GROUPS],
-			[LONG, null, GROUPS],
-			[null, null, GROUPS],
+		for (const [max, expected] of [
+			[LONG, GROUPS],
+			[null, GROUPS],
 			// 5 s behind the newest group lies in the one starting at 8 s.
-			[Duration.millis(5_000), LONG, GROUPS.slice(4)],
-			[Duration.ZERO, LONG, GROUPS.slice(7)],
+			[Duration.millis(5_000), GROUPS.slice(4)],
+			[Duration.ZERO, GROUPS.slice(7)],
 		] as const) {
-			const name = `min ${min?.asMillis() ?? "any"}, max ${max?.asMillis() ?? "any"}`;
+			const name = `max ${max?.asMillis() ?? "any"}`;
 			test(`a live join over ${sessions} sessions reads a ${finished ? "finished" : "live"} track's history: ${name}`, async () => {
-				expect(await read(manual(), { sessions, finished, min, max })).toEqual([...expected]);
+				expect(await read(manual(), { sessions, finished, max })).toEqual([...expected]);
 			});
 		}
 	}
@@ -253,7 +248,7 @@ for (const sessions of [0, 1, 2]) {
 	// A group the publisher lost is passed over, not waited for.
 	for (const lost of [GROUPS[0], GROUPS[3]]) {
 		test(`a live join over ${sessions} sessions ends past lost group ${lost}`, async () => {
-			const groups = await read(manual(), { sessions, finished: true, lost, min: LONG, max: LONG });
+			const groups = await read(manual(), { sessions, finished: true, lost, max: LONG });
 			expect(groups).toEqual(GROUPS.filter((group) => group !== lost));
 		});
 	}

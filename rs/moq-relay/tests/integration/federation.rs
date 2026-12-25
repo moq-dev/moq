@@ -145,7 +145,7 @@ impl Reader {
 			.expect("the first change is a broadcast");
 		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 			moq_net::track::Start::Live {
-				min: Some(Duration::from_secs(1)),
+				min: None,
 				max: Some(Duration::from_secs(1)),
 			},
 		)]);

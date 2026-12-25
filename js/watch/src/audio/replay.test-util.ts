@@ -273,10 +273,9 @@ export async function* replay(trace: Arrival[], options: Options): AsyncGenerato
 		// It passes every recorded group through as history: the recorder's relay already applied the
 		// wire's max delay, so only the consumer's decisions are made again.
 		const subscriber = track.subscribe({ ranges: [{}] });
-		// The ordered reader's live join places at the first group recorded, as the track has no info to
-		// measure a lag by; its max is how long it waits for a hole, retuned below.
+		// The ordered reader's live join, whose max is how long it waits for a hole, retuned below.
 		const reading = (max: Duration | null): Track.Subscription => ({
-			ranges: [{ start: { live: { min: Duration.ZERO, max } } }],
+			ranges: [{ start: { live: { min: null, max } } }],
 		});
 		const ordered = track.subscribe(reading(null)).ordered();
 		const consumer = new Container.Consumer(subscriber, {

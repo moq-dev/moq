@@ -540,8 +540,8 @@ impl Delay {
 	}
 }
 
-/// The playout delay `subscription` states: the furthest back any of its ranges joins live, or
-/// `None` when none does. A join with no lag limit states none.
+/// The playout delay `subscription` states: the largest deprecated `min` of its live joins, or
+/// `None` when none has one. The publisher ignores it, so only where the reader starts follows it.
 fn stated(subscription: &moq_net::track::Subscription) -> Option<std::time::Duration> {
 	subscription
 		.ranges
@@ -2417,7 +2417,7 @@ mod tests {
 		}
 	}
 
-	/// A live join placed `min` behind the live edge on the wire, which no [`Delay`] states.
+	/// A live join stating a deprecated `min`, which no [`Delay`] does: only the reader starts by it.
 	fn joined(min: Duration) -> moq_net::track::Subscription {
 		moq_net::track::Subscription::from(moq_net::track::Range::from(moq_net::track::Start::Live {
 			min: Some(min),
@@ -6595,8 +6595,8 @@ mod tests {
 		assert_eq!(micros, vec![0, 1_000_000]);
 	}
 
-	/// A live join names its floor once resolved: delivery starts at the group containing the
-	/// live edge minus its lag, rather than at whichever group arrives first.
+	/// A live join reaches back by its max age, while the reader starts at the group covering the
+	/// live edge less the min the join states.
 	#[tokio::test]
 	async fn startup_at_a_live_join() {
 		tokio::time::pause();
@@ -6605,7 +6605,7 @@ mod tests {
 			write_group(&mut track, &[ts(sequence * 100_000)]);
 		}
 		let consumer_track = track.subscribe(joined(Duration::from_millis(200)));
-		assert_eq!(consumer_track.floor(), Some(700_000));
+		assert_eq!(consumer_track.floor(), Some(0));
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
 		let _track = track.finish().unwrap();
 

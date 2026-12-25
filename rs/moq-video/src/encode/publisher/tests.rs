@@ -103,7 +103,7 @@ async fn idle_capture_publishes_a_discontinuity_before_resume() {
 	let consumer = track.subscribe(
 		moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 			moq_net::track::Start::Live {
-				min: Some(replay),
+				min: None,
 				max: Some(replay),
 			},
 		)]),

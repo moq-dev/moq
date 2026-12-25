@@ -66,17 +66,11 @@ impl Preset {
 	fn range(self) -> lite::Range {
 		match self {
 			Self::Back => lite::Range {
-				start: Some(lite::Anchor::Live {
-					min: None,
-					max: Some(Duration::from_millis(1500)),
-				}),
+				start: Some(lite::Anchor::live(Some(Duration::from_millis(1500)))),
 				..lite::Range::OPEN
 			},
 			Self::Edge => lite::Range {
-				start: Some(lite::Anchor::Live {
-					min: Some(Duration::ZERO),
-					max: Some(Duration::from_millis(500)),
-				}),
+				start: Some(lite::Anchor::live(Some(Duration::from_millis(500)))),
 				priority: 1,
 				order: Order::Ascending,
 				..lite::Range::OPEN

@@ -1487,7 +1487,7 @@ fn an_unpressed_fold_steps_over_open_misses_whole() {
 /// final reports settled, and leaves reported stale runs untouched when not withdrawable.
 #[test]
 fn rejudge_splits_multi_range_budgets_and_respects_withdrawable() {
-	use crate::model::subscription::{Joining, Range, Start, Unheld, Window};
+	use crate::model::subscription::{Range, Start, Unheld, Window};
 	use std::collections::BTreeMap;
 
 	let narrow = Duration::from_secs(1);
@@ -1518,10 +1518,10 @@ fn rejudge_splits_multi_range_budgets_and_respects_withdrawable() {
 	]
 	.into();
 	let placed = |key| match key {
-		0 => Joining::At(0),
-		_ => Joining::At(5),
+		0 => Some(0),
+		_ => Some(5),
 	};
-	let budget = Window::keyed_since(ranges, placed, Some(9), &Unheld).budget();
+	let budget = Window::keyed_placed(ranges, placed, Some(9), &Unheld).budget();
 
 	let mut record = Record::default();
 	record.tell(0..1, Report::Final);

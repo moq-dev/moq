@@ -2448,7 +2448,7 @@ async fn export_scte35_roundtrip() {
 		.subscribe(
 			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 				moq_net::track::Start::Live {
-					min: Some(RECORDING_MAX_AGE),
+					min: None,
 					max: Some(RECORDING_MAX_AGE),
 				},
 			)]),
@@ -2668,7 +2668,7 @@ async fn export_pes_packet_roundtrip() {
 		.subscribe(
 			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 				moq_net::track::Start::Live {
-					min: Some(RECORDING_MAX_AGE),
+					min: None,
 					max: Some(RECORDING_MAX_AGE),
 				},
 			)]),
@@ -2830,7 +2830,7 @@ async fn programs_without_video_roundtrip_opaque_tracks() {
 				.subscribe(
 					moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 						moq_net::track::Start::Live {
-							min: Some(RECORDING_MAX_AGE),
+							min: None,
 							max: Some(RECORDING_MAX_AGE),
 						},
 					)]),
@@ -2881,7 +2881,7 @@ async fn read_frames(consumer: &moq_net::broadcast::Consumer, name: &str, kind: 
 		.subscribe(
 			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 				moq_net::track::Start::Live {
-					min: Some(RECORDING_MAX_AGE),
+					min: None,
 					max: Some(RECORDING_MAX_AGE),
 				},
 			)]),
@@ -3705,7 +3705,7 @@ async fn read_cues(consumer: &moq_net::broadcast::Consumer, name: &str) -> Vec<(
 		.subscribe(
 			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 				moq_net::track::Start::Live {
-					min: Some(RECORDING_MAX_AGE),
+					min: None,
 					max: Some(RECORDING_MAX_AGE),
 				},
 			)]),

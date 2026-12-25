@@ -237,7 +237,7 @@ fn pcm(start: u64, frames: usize) -> Frame {
 }
 
 async fn live(split: bool) -> Vec<(u64, Bytes)> {
-	let (input, _catalog, track) = source();
+	let (input, _catalog, mut track) = source();
 	let mut output = Output::new(input.consume(), config());
 	let mut demand = track.demand();
 	let rung = output.track().await;
@@ -249,6 +249,14 @@ async fn live(split: bool) -> Vec<(u64, Bytes)> {
 		.ordered();
 	assert!(demand.wanted_changed().await.unwrap());
 	let mut group = track.append_group(pcm(0, 480)).unwrap();
+	// The feed joins at the latest group, then keeps every one from there.
+	let joined = [track::Start::Time(0)];
+	while track
+		.subscription_changed()
+		.await
+		.unwrap()
+		.is_none_or(|asked| !asked.ranges.iter().map(|range| range.start).eq(joined))
+	{}
 	for i in 1..6 {
 		let start = i * 10_000;
 		if split {

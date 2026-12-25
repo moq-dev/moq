@@ -18,7 +18,7 @@ Boundaries and non-goals: keep `phase = "additive"` (`just api-diff --deny` pass
 
 ### 1. Reproduce with failing tests first
 
-- Remove the `known` marker (`{ "mode": "switch", "lang": "js" }`, added by [drop-lite-07-min-age.md](/quest/0.22.0/drop-lite-07-min-age.md)) from `"a live join under a wider max age than the copy's asks upstream for the groups it dropped"` in `rs/moq-net/tests/range-table.json` and confirm `bun test src/range-table.test.ts` fails in `js/net` before the fix.
+- Remove the `known` marker (`{ "mode": "switch", "lang": "js" }`, added by [#13632](https://github.com/moq-dev/moq/pull/13632)) from `"a live join under a wider max age than the copy's asks upstream for the groups it dropped"` in `rs/moq-net/tests/range-table.json` and confirm `bun test src/range-table.test.ts` fails in `js/net` before the fix.
 - Add failing unit tests in `rs/moq-net/src/model/track/test.rs` and `js/net/src/track.test.ts` for `#13702` showing that on a time-keyed timed track (`!starts_at_keys`, `start == key`), evicting or aborting-and-replacing groups `10000` and `20000` below `1000000` / `1020000` and refetching them (both via `Placement::Publish` received/local copies and via a local history refill / `Placement::Backfill` / `createFetched`) currently leaves `0` and `10000` falsely fresh for a 100 s live reader, and that refetching an aborted visible newest group loses its `live_edge`.
 - Add failing unit and integration tests in `rs/moq-net` and `js/net` (plus a shared case in `rs/moq-net/tests/range-table.json` where applicable, and dedicated cross-language cold-copy tests for two concurrent ascending readers) for `#13703`: a cold `moq-lite-07` copy of groups `0, 1000, 2000, 3000, 4000` ms with no publisher max age and two ascending live readers (`max = 1500 ms` and `max = None`):
   - When groups end at the next start (`finish_at(start + 1000)`) or have no `GROUP_END` (`finish()`, where group `2000`'s successor `3000` gives `reach(2000) = 3000` and `4000 - 3000 = 1000 ms < 1500 ms`), arriving in a burst or one stream at a time oldest-first (matching `shared_recovery_lands_one_group_at_a_time` in `rs/moq-net/tests/integration/widened_max_age.rs`), the finite reader receives `[2000, 3000, 4000]` and the history reader receives `[0, 1000, 2000, 3000, 4000]`.
@@ -63,10 +63,6 @@ Boundaries and non-goals: keep `phase = "additive"` (`just api-diff --deny` pass
 - Run `just check`, `just api-diff --deny`, and `just test interop --all`.
 
 Public API: none (behavior-only bug fix). Wire: none.
-
-## Required
-
-- [Stop using Min Age on moq-lite-07 and delete relay join-placement state](/quest/0.22.0/drop-lite-07-min-age.md) - lands the `Max Age`-only live-join model and the `known` range-table marker referenced by [#13702](https://github.com/moq-dev/moq/issues/13702) (draft PR [#13632](https://github.com/moq-dev/moq/pull/13632))
 
 ## Closes
 

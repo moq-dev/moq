@@ -90,7 +90,7 @@ for (const protocol of protocols) {
 						// Lite-07 carries the budget on a live join reaching back to the oldest group, and
 						// earlier lite one subscription-wide max age.
 						...(protocol.version === Lite.DRAFT_07
-							? { ranges: [{ start: { live: { min: Number.MAX_SAFE_INTEGER, max: budget } } }] }
+							? { ranges: [{ start: { live: { latest: false, max: budget } } }] }
 							: { maxDelay: budget }),
 					}),
 					server,

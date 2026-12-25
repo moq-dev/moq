@@ -644,7 +644,7 @@ impl Aged {
 				// Ascending, so the first read is the held group under the finished ones.
 				let mut sub = track.subscribe(
 					track::Subscription::default().with_ranges([track::Range::from(track::Start::Live {
-						min: Some(AGED_BUDGET),
+						min: None,
 						max: Some(AGED_BUDGET),
 					})
 					.with_order(track::Order::Ascending)]),
@@ -1220,7 +1220,7 @@ mod track_subscriber_preferences {
 
 	fn extreme() -> track::Subscription {
 		track::Subscription::default().with_ranges([track::Range::from(track::Start::Live {
-			min: Some(Duration::from_secs(10)),
+			min: None,
 			max: Some(Duration::from_secs(10)),
 		})
 		.with_priority(i8::MAX)])
@@ -1503,7 +1503,7 @@ fn track_parked_read(parked: usize, iterations: Iterations) -> Duration {
 	);
 	let mut sub = track.subscribe(track::Subscription::default().with_ranges([track::Range::from(
 		track::Start::Live {
-			min: Some(max_delay),
+			min: None,
 			max: Some(max_delay),
 		},
 	)]));
@@ -1586,7 +1586,7 @@ impl Sparse {
 		let track = broadcast.create_track("bench", info.clone()).unwrap();
 		let sub = track.subscribe(track::Subscription::default().with_ranges([track::Range::from(
 			track::Start::Live {
-				min: Some(Duration::from_secs(3600)),
+				min: None,
 				max: Some(Duration::from_secs(3600)),
 			},
 		)]));
@@ -1743,7 +1743,7 @@ impl Idle {
 		for _ in 0..readers {
 			let reader = track.subscribe(track::Subscription::default().with_ranges([track::Range::from(
 				track::Start::Live {
-					min: Some(AGED_BUDGET),
+					min: None,
 					max: Some(AGED_BUDGET),
 				},
 			)]));
@@ -1818,7 +1818,7 @@ impl Expiring {
 			.sub
 			.update(
 				track::Subscription::default().with_ranges([track::Range::from(track::Start::Live {
-					min: Some(Duration::from_millis(gaps)),
+					min: None,
 					max: Some(Duration::from_millis(gaps)),
 				})]),
 			)
@@ -1878,7 +1878,7 @@ impl GapFlush {
 		let track = broadcast.create_track("bench", timed()).unwrap();
 		let mut sub = track.subscribe(track::Subscription::default().with_ranges([track::Range::from(
 			track::Start::Live {
-				min: Some(Duration::from_secs(3600)),
+				min: None,
 				max: Some(Duration::from_secs(3600)),
 			},
 		)]));
@@ -2025,7 +2025,7 @@ impl BudgetWidening {
 		let broadcast = broadcast::Info::default().produce();
 		let track = broadcast.create_track("bench", timed()).unwrap();
 		let narrow = track::Subscription::default().with_ranges([track::Range::from(track::Start::Live {
-			min: Some(Self::NARROW),
+			min: None,
 			max: Some(Self::NARROW),
 		})]);
 		let mut reader = track.subscribe(narrow.clone());
@@ -2063,7 +2063,7 @@ impl BudgetWidening {
 
 	fn widen(&mut self) {
 		let wide = track::Subscription::default().with_ranges([track::Range::from(track::Start::Live {
-			min: Some(AGED_BUDGET),
+			min: None,
 			max: Some(AGED_BUDGET),
 		})]);
 		self.reader.update(wide).unwrap();

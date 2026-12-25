@@ -15,7 +15,7 @@ import * as Lite from "./lite/index.ts";
 import { createMockTransportPair, settlesWithin } from "./mock.ts";
 import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
-import { everyRange, topPolicy, withMax } from "./subscription.test-util.ts";
+import { everyRange, LATEST, topPolicy, withMax } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import {
 	type FillGroups,
@@ -389,9 +389,7 @@ test("fill: a group a lowered floor asks the feed for is not asked of a fill", a
 	const broadcast = new BroadcastProducer();
 	const track = defined(broadcast.createTrack("video", { maxAge: null }));
 	hooks.receiveTrack(track);
-	const live = track.subscribe(
-		withMax({ ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.ZERO } } }], delay: { max: null } }),
-	);
+	const live = track.subscribe({ ranges: [LATEST] });
 	hooks.startTrack(track, { start: 1n });
 	hooks.receiveGroup(track, { start: 1n, offset: 0 }).finish();
 	expect((await live.recvGroup())?.start).toBe(1n);
@@ -1161,9 +1159,7 @@ test("fill: a filled group stays wanted only while a reader will still read it",
 	const { broadcast, track } = resumed(5n);
 	const requests = track.requests();
 	// A live reader already passed every group below the edge.
-	const live = track.subscribe(
-		withMax({ ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.ZERO } } }], delay: { max: null } }),
-	);
+	const live = track.subscribe({ ranges: [LATEST] });
 	expect((await live.ordered().nextGroup())?.start).toBe(5n);
 
 	const reader = track.subscribe(history);
@@ -2098,7 +2094,7 @@ for (const { max, first, live } of [
 		const reader = track.subscribe(
 			everyRange(
 				{
-					ranges: [{ start: { live: { min: Duration.secs(1), max } } }, { start: 5n, end: 7n }],
+					ranges: [{ start: { live: { min: null, max } } }, { start: 5n, end: 7n }],
 				},
 				{ order: "ascending" },
 			),

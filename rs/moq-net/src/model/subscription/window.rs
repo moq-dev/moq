@@ -83,41 +83,19 @@ pub(in crate::model) trait Holdings {
 	/// to the oldest group rather than wait.
 	fn complete(&self) -> bool;
 
-	/// Where a live join holding a nonzero `min` behind the live edge, ending at `end`, starts
-	/// for a range whose groups go stale past `budget`; see [`Join`]. Only an upstream's answer
-	/// recorded after join tick `since`, when the join's range was added, under a budget at
-	/// least as wide, counts.
-	fn join(&self, min: Option<Duration>, end: Option<u64>, budget: Duration, since: u64) -> Join {
-		let _ = (min, end, budget, since);
-		Join::Unknown
+	/// How far back a live join ending at `end` reaches here, its `max` then giving up the
+	/// groups it expires.
+	fn reach(&self, end: Option<u64>) -> Reach {
+		let _ = end;
+		Reach::Held(None)
 	}
 
-	/// Whether this hop places a live join only where its upstream's answer to that join
-	/// does, never from the groups it holds: a copy holding only part of the track.
-	fn answers_joins(&self) -> bool {
+	/// Whether an upstream has yet to say which group is the latest for a live join ending at
+	/// `end`: no answer so far follows the live edge that far, or the track ended with its final
+	/// group unknown here.
+	fn awaits_latest(&self, end: Option<u64>) -> bool {
+		let _ = end;
 		false
-	}
-
-	/// Whether this hop's track ended with its final group still unknown here, which an upstream
-	/// can name: a live join no answer placed waits for it, whatever groups are held.
-	fn awaits_tail(&self) -> bool {
-		false
-	}
-
-	/// The upstream's answer to the live join `min` through `end`, for a reader within `budget`
-	/// whose range was added at join tick `since`: the group it starts at, or `None` for nothing
-	/// to deliver. It stands once the end is declared too, when [`Self::answers_joins`] no
-	/// longer holds: a copy holds only the groups from where its feed started, so they can't
-	/// measure a join behind them.
-	fn answered_join(
-		&self,
-		min: Option<Duration>,
-		end: Option<u64>,
-		budget: Duration,
-		since: u64,
-	) -> Option<Option<u64>> {
-		let _ = (min, end, budget, since);
-		None
 	}
 
 	/// Whether the producer declared every key in `keys` skipped, so no group starts there
@@ -127,21 +105,15 @@ pub(in crate::model) trait Holdings {
 	}
 }
 
-/// Where a live join starts, as [`Holdings::join`] finds it.
+/// How far back a live join reaches, as [`Holdings::reach`] finds it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::model) enum Join {
-	/// The group containing this time, the live edge less the lag, resolved as a range
-	/// starting there is, history lookup included.
-	Time(u64),
-	/// The group starting here, which this hop measured by arrival, or its upstream answered.
-	Group(u64),
-	/// Past every group, so it starts as a range from the oldest group does, naming no group:
-	/// a lower one arriving late is still taken, and none below the groups held is owed.
-	Oldest,
-	/// Nothing to deliver, as the upstream answered a bounded join.
-	Empty,
-	/// Nothing measures it yet: a copy waits for its upstream to answer, and any hop for a
-	/// group to measure the live edge by.
+pub(in crate::model) enum Reach {
+	/// To the oldest group this hop holds: from this key, below which its cache let go of every
+	/// group, or as a range from the oldest group does where keys say nothing of that.
+	Held(Option<u64>),
+	/// To the group starting here, the oldest an upstream said it holds.
+	Upstream(u64),
+	/// Its upstream has yet to say.
 	Unknown,
 }
 
@@ -428,23 +400,6 @@ impl VariedBudget {
 	}
 }
 
-/// How a received copy places a live join's range.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::model) enum Joining {
-	/// From an upstream answer recorded at or after this join tick, the live edge having moved
-	/// since any earlier one. See [`Holdings::join`].
-	Since(u64),
-	/// At this group, where it was already placed: see
-	/// [`Subscription::placed`](super::Subscription::placed).
-	At(u64),
-}
-
-impl Default for Joining {
-	fn default() -> Self {
-		Self::Since(0)
-	}
-}
-
 /// Ranges sharing a delivery order and priority. History has no freshness
 /// limit. For finite budgets, decompose each interval into aligned power-of-two
 /// blocks: at most two per size, and only one of each size can contain a key.
@@ -527,8 +482,7 @@ pub(in crate::model) struct Window {
 	ranks_as: BTreeMap<u64, Duration>,
 	/// Each non-empty range placed, by key.
 	spans: crate::util::ById<Span>,
-	/// The ranges waiting on a first group, by key: a live join with nothing to reach back
-	/// from. Everything is in range meanwhile.
+	/// The live joins waiting on a first group, by key. Everything is in range meanwhile.
 	pending: BTreeSet<u64>,
 	/// The spans still looking up their time start (see [`Self::found`]), which read nothing
 	/// meanwhile: by the time looked up, then key, so a probe finds them without visiting
@@ -540,12 +494,12 @@ pub(in crate::model) struct Window {
 	waiting: BTreeSet<(u64, u64)>,
 	/// The [`Unplaced::mark`] every waiting span was last tried under.
 	waited: Option<u64>,
-	/// The ranges of a live join whose start waits on the groups held to measure the live
-	/// edge, or on an upstream's answer, which read nothing meanwhile: a group held is no
-	/// reason to start at it.
+	/// The live joins waiting on an upstream to say where they start, by key, which read nothing
+	/// meanwhile: a group held is no reason to start at it.
 	reaching: BTreeSet<u64>,
-	/// How each live join's range is placed, by key.
-	joining: BTreeMap<u64, Joining>,
+	/// The group each range already placed was placed at, by key: see
+	/// [`Subscription::placed`](super::Subscription::placed).
+	placed: BTreeMap<u64, u64>,
 	/// The groups the spans cover, shared with what reads them.
 	groups: Cover,
 	/// The part of `groups` a miss may ask for: see [`Self::missable`].
@@ -572,12 +526,8 @@ pub(in crate::model) struct Window {
 /// One non-empty range, resolved.
 #[derive(Clone, Debug)]
 struct Span {
-	/// The time it starts from: its range's start, or where a live join's lag reached it back
-	/// to. `None` reaches back to the oldest group.
+	/// The time it starts from, `None` when its range names none.
 	anchor: Option<u64>,
-	/// Whether the start is a time the track's history may be asked to place, rather than a
-	/// group this hop already measured.
-	asks: bool,
 	start: u64,
 	/// The exclusive end, `None` past every group.
 	end: Option<u64>,
@@ -612,8 +562,7 @@ struct Looking {
 }
 
 impl Window {
-	/// Resolve `ranges`, keyed by position, `latest` being the latest group: a live join
-	/// reaches back by its lag from the live edge.
+	/// Resolve `ranges`, keyed by position, `latest` being the latest group.
 	#[cfg(test)]
 	pub fn new(ranges: &[Range], latest: Option<u64>, holdings: &impl Holdings) -> Self {
 		Self::keyed((0..).zip(ranges.iter().copied()), latest, holdings)
@@ -626,23 +575,20 @@ impl Window {
 		latest: Option<u64>,
 		holdings: &impl Holdings,
 	) -> Self {
-		Self::keyed_since(ranges, |_| Joining::default(), latest, holdings)
+		Self::keyed_placed(ranges, |_| None, latest, holdings)
 	}
 
-	/// [`Self::keyed`], each live join's range placed as `joining` of its key says.
-	pub fn keyed_since(
+	/// [`Self::keyed`], each range starting at the group `placed` of its key gives, if any.
+	pub fn keyed_placed(
 		ranges: impl IntoIterator<Item = (u64, Range)>,
-		joining: impl Fn(u64) -> Joining,
+		placed: impl Fn(u64) -> Option<u64>,
 		latest: Option<u64>,
 		holdings: &impl Holdings,
 	) -> Self {
 		let ranges: BTreeMap<u64, Range> = ranges.into_iter().collect();
-		let joining = (ranges.iter())
-			.filter(|(_, range)| range.join().is_some() || matches!(range.start, Start::Time(_)))
-			.filter_map(|(&key, range)| {
-				let join = joining(key);
-				(range.join().is_some() || matches!(join, Joining::At(_))).then_some((key, join))
-			})
+		let placed = (ranges.iter())
+			.filter(|(_, range)| range.start != Start::Oldest)
+			.filter_map(|(&key, _)| Some((key, placed(key)?)))
 			.collect();
 		let mut window = Self {
 			ranges: BTreeMap::new(),
@@ -658,7 +604,7 @@ impl Window {
 			waiting: BTreeSet::new(),
 			waited: None,
 			reaching: BTreeSet::new(),
-			joining,
+			placed,
 			groups: Cover::default(),
 			missable: Cover::default(),
 			covered: None,
@@ -679,8 +625,8 @@ impl Window {
 	/// Retire the ranges keyed `retired`, then resolve `added`, leaving every other range
 	/// where it resolved. A key added again replaces its range, but a live join added again
 	/// with only its `max` or policy changed keeps where it started, as does any other range
-	/// with only its policy changed. Costs the ranges edited, never the
-	/// rest.
+	/// with only its policy changed. One at the latest group alone that widens is replaced: it
+	/// now reaches the groups below. Costs the ranges edited, never the rest.
 	pub fn edit(
 		&mut self,
 		retired: impl IntoIterator<Item = u64>,
@@ -688,33 +634,29 @@ impl Window {
 		latest: Option<u64>,
 		holdings: &impl Holdings,
 	) {
-		self.edit_since(retired, added, |_| Joining::default(), latest, holdings);
+		self.edit_placed(retired, added, |_| None, latest, holdings);
 	}
 
-	/// [`Self::edit`], each live join's range placed as `joining` of its key says. One already
-	/// held is retuned only when it is placed as it was.
-	pub fn edit_since(
+	/// [`Self::edit`], each range starting at the group `placed` of its key gives, if any. One
+	/// already held is retuned only when it is placed as it was.
+	pub fn edit_placed(
 		&mut self,
 		retired: impl IntoIterator<Item = u64>,
 		added: &[(u64, Range)],
-		joining: impl Fn(u64) -> Joining,
+		placed: impl Fn(u64) -> Option<u64>,
 		latest: Option<u64>,
 		holdings: &impl Holdings,
 	) {
-		let placed = |joining: Joining| match joining {
-			Joining::At(group) => Some(group),
-			Joining::Since(_) => None,
-		};
-		// A live join keeps where it started whatever its `max`, and any range whose policy
-		// alone moved keeps where it resolved.
 		let retuned: BTreeSet<u64> = (added.iter())
 			.filter(|(key, range)| {
-				let old = self.ranges.get(key);
-				let kept = match range.join() {
-					Some(join) => old.and_then(Range::join) == Some(join),
-					None => old.is_some_and(|old| old != range && old.with_policy(range.policy()) == *range),
+				let at = placed(*key);
+				let kept = |old: &Range| match range.is_live() {
+					// Placed already, or reaching at least as far back as it now does.
+					true => at.is_some() || !old.is_latest() || range.is_latest(),
+					false => old != range,
 				};
-				kept && self.joining.get(key).copied().and_then(placed) == placed(joining(*key))
+				(self.ranges.get(key)).is_some_and(|old| old.retunes(range) && kept(old))
+					&& self.placed.get(key).copied() == at
 			})
 			.map(|(key, _)| *key)
 			.collect();
@@ -751,11 +693,10 @@ impl Window {
 				changed.insert(key);
 			}
 			self.count_budget(&range);
-			if range.join().is_some() || matches!(range.start, Start::Time(_)) {
-				let join = joining(key);
-				if range.join().is_some() || matches!(join, Joining::At(_)) {
-					self.joining.insert(key, join);
-				}
+			if range.start != Start::Oldest
+				&& let Some(group) = placed(key)
+			{
+				self.placed.insert(key, group);
 			}
 			if !range.is_empty() {
 				self.place_range(key, latest, holdings);
@@ -767,7 +708,7 @@ impl Window {
 	/// Count a live join's budget among [`Self::budgets`], or a history range among
 	/// [`Self::histories`].
 	fn count_budget(&mut self, range: &Range) {
-		if range.join().is_some() {
+		if range.is_live() {
 			*self.budgets.entry(range.budget()).or_default() += 1;
 		} else if !range.is_empty() {
 			self.histories += 1;
@@ -776,7 +717,7 @@ impl Window {
 
 	/// Take back what [`Self::count_budget`] counted.
 	fn uncount_budget(&mut self, range: &Range) {
-		if range.join().is_none() {
+		if !range.is_live() {
 			if !range.is_empty() {
 				self.histories -= 1;
 			}
@@ -1018,7 +959,7 @@ impl Window {
 		self.ranges.remove(&key);
 		self.pending.remove(&key);
 		self.reaching.remove(&key);
-		self.joining.remove(&key);
+		self.placed.remove(&key);
 	}
 
 	/// Remove the old placement before replacing its range or policy.
@@ -1051,22 +992,7 @@ impl Window {
 			.filter_map(move |&(time, _)| (last.replace(time) != Some(time)).then_some(time))
 	}
 
-	/// The live joins still waiting on an answer, with their lag, end, budget, and the join
-	/// tick each was added at: what a received copy asks its upstream to place.
-	pub fn joins(&self) -> impl Iterator<Item = (Option<Duration>, Option<u64>, Duration, u64)> + '_ {
-		self.reaching.iter().filter_map(|key| {
-			let range = self.ranges.get(key)?;
-			let since = match self.joining.get(key) {
-				Some(Joining::Since(since)) => *since,
-				_ => 0,
-			};
-			let (min, end) = range.join()?;
-			Some((min, join_end(end), range.budget(), since))
-		})
-	}
-
-	/// Whether a live join's reach back waits on a group held starting, to measure the live
-	/// edge by.
+	/// Whether a live join waits on an upstream to say where it starts.
 	pub fn is_reaching(&self) -> bool {
 		!self.reaching.is_empty()
 	}
@@ -1175,14 +1101,13 @@ impl Window {
 		self.uncount(key, &span);
 		(span.start, span.floored) = (start, floored);
 		span.resolution = unresolved(time, start, floored, holdings)
-			.filter(|_| span.asks)
 			.map_or(Resolution::Placed, |floor| Resolution::Looking(Looking { time, floor }));
 		self.count(key, span);
 	}
 
-	/// The ranges by key, and how each live join among them is placed, as given.
-	pub fn ranges(&self) -> (&BTreeMap<u64, Range>, &BTreeMap<u64, Joining>) {
-		(&self.ranges, &self.joining)
+	/// The ranges by key, and the group each already placed was placed at, as given.
+	pub fn ranges(&self) -> (&BTreeMap<u64, Range>, &BTreeMap<u64, u64>) {
+		(&self.ranges, &self.placed)
 	}
 
 	/// Whether group `key` is in range. Everything is while a live join waits on a first group.
@@ -1517,7 +1442,6 @@ impl Window {
 
 	/// Resolve every range again from scratch.
 	fn place(&mut self, latest: Option<u64>, holdings: &impl Holdings) {
-		// A live join still waiting keeps the answers it may take.
 		self.changed = None;
 		self.reaching.clear();
 		self.spans = Default::default();
@@ -1551,92 +1475,16 @@ impl Window {
 		let budget = range.budget();
 		// Every end includes its group.
 		let end = range.end.and_then(|end| end.checked_add(1));
-		let (anchor, asks) = match range.start {
-			// Exact group placement (lite-07 Position): never falls back to an earlier group.
-			Start::Time(_) if let Some(Joining::At(group)) = self.joining.get(&key) => (Some(*group), false),
-			Start::Time(time) => (Some(time), true),
-			// The oldest group held.
-			Start::Oldest => (None, false),
-			// Placed already, where an earlier copy resolved it: its lag places nothing.
-			Start::Live { .. } if let Some(Joining::At(group)) = self.joining.get(&key) => (Some(*group), false),
-			// A hop whose copies place the join waits on them, as one with no group yet does.
-			Start::Live { .. } if holdings.defers() => {
-				self.pending.insert(key);
-				self.provisional(key, 1);
-				return;
-			}
-			// Placed already, where a copy resolved it: one left with no start reached back.
-			Start::Live { .. } if !holdings.resolves() => (None, false),
-			// Only its upstream's answer places it, whatever this hop holds: read none of the
-			// groups held until it does.
-			Start::Live { min, .. } if holdings.answers_joins() => {
-				let since = match self.joining.get(&key) {
-					Some(Joining::Since(since)) => *since,
-					_ => 0,
-				};
-				// Nothing to deliver: a start past its end holds nothing.
-				let past = range.end.and_then(|last| last.checked_add(1));
-				match (holdings.join(min, join_end(range.end), budget, since), past) {
-					(Join::Group(group) | Join::Time(group), _) | (Join::Empty, Some(group)) => (Some(group), false),
-					(Join::Oldest, _) => (None, false),
-					(Join::Empty | Join::Unknown, _) => {
-						self.reaching.insert(key);
-						self.provisional(key, 1);
-						return;
-					}
-				}
-			}
-			Start::Live { min, max } => {
-				let since = match self.joining.get(&key) {
-					Some(Joining::Since(since)) => *since,
-					_ => 0,
-				};
-				let until = join_end(range.end);
-				// Its upstream's answer places it, whatever the groups held measure: nothing to
-				// deliver starts it past its end, while an unbounded one measures.
-				let answered = match holdings.answered_join(min, until, budget, since) {
-					Some(Some(group)) => Some(group),
-					Some(None) => range.end.and_then(|last| last.checked_add(1)),
-					None => None,
-				};
-				match (answered, latest) {
-					(Some(group), _) => (Some(group), false),
-					// The newest group held is not the track's last: read none of them until its
-					// upstream says which is, unless every group is wanted whatever it is.
-					(None, _) if (min.is_some() || max.is_some()) && holdings.awaits_tail() => {
-						self.reaching.insert(key);
-						self.provisional(key, 1);
-						return;
-					}
-					// Nothing to measure the live edge by yet: wait for the first group, reading
-					// everything meanwhile.
-					(None, None) => {
-						self.pending.insert(key);
-						self.provisional(key, 1);
-						return;
-					}
-					// The latest group holds the live edge. One made before any group then starts at
-					// the first, which was the latest when it was placed.
-					(None, Some(latest)) if min == Some(Duration::ZERO) => (Some(latest), false),
-					(None, Some(_)) => match holdings.join(min, until, budget, since) {
-						Join::Time(time) => (Some(time), true),
-						Join::Group(group) => (Some(group), false),
-						Join::Oldest => (None, false),
-						// Nothing to measure the live edge by yet: read none of the groups held until
-						// it resolves.
-						Join::Empty | Join::Unknown => {
-							self.reaching.insert(key);
-							self.provisional(key, 1);
-							return;
-						}
-					},
-				}
-			}
-		};
-		// A group a join measured starts there; a time is placed among the groups held.
-		let placed = match (anchor, asks) {
-			(Some(group), false) => Placed::At(group, true),
-			_ => start(anchor, latest, budget, holdings),
+		let group = self.placed.get(&key).copied();
+		// Placed already where an earlier copy resolved it, or at an exact group (lite-07
+		// Position): never an earlier group.
+		let anchor = range.time().filter(|_| group.is_none());
+		let placed = match (group, range.start) {
+			(Some(group), _) => Placed::At(group, true),
+			// Nothing sits below group 0, so the oldest start needs no latest group.
+			(None, Start::Oldest) => Placed::At(0, false),
+			(None, Start::Time(time)) => start(time, latest, budget, holdings),
+			(None, Start::Live { .. }) => live(&range, latest, holdings),
 		};
 		let (start, floored) = match placed {
 			Placed::At(start, floored) => (start, floored),
@@ -1645,27 +1493,30 @@ impl Window {
 				self.provisional(key, 1);
 				return;
 			}
+			Placed::Reaching => {
+				self.reaching.insert(key);
+				self.provisional(key, 1);
+				return;
+			}
 			// With a history handler the lookup alone places the start, even on an empty track.
 			Placed::Waiting => {
 				let resolution = anchor
-					.filter(|_| asks && holdings.looks_up())
+					.filter(|_| holdings.looks_up())
 					.map_or(Resolution::Waiting, |time| {
 						Resolution::Looking(Looking { time, floor: 0 })
 					});
-				self.count(key, Span::new(anchor, asks, 0, end, false, budget, resolution));
+				self.count(key, Span::new(anchor, 0, end, false, budget, resolution));
 				return;
 			}
 		};
-		// A time start the groups held can't place reads nothing until its lookup answers. A
-		// group a join measured is held, or an upstream reported it, so it looks nothing up.
+		// A time start the groups held can't place reads nothing until its lookup answers.
 		let resolution = anchor
-			.filter(|_| asks)
 			.and_then(|time| unresolved(time, start, floored, holdings).map(|floor| Looking { time, floor }))
 			.map_or(Resolution::Placed, Resolution::Looking);
-		self.count(key, Span::new(anchor, asks, start, end, floored, budget, resolution));
+		self.count(key, Span::new(anchor, start, end, floored, budget, resolution));
 	}
 
-	/// Whether a time start or a join's reach back waits on the groups held to place it.
+	/// Whether a time start waits on the groups held, or a live join on an upstream, to place it.
 	fn unplaced(&self) -> bool {
 		!self.waiting.is_empty() || !self.reaching.is_empty()
 	}
@@ -1760,7 +1611,6 @@ impl Span {
 
 	fn new(
 		anchor: Option<u64>,
-		asks: bool,
 		start: u64,
 		end: Option<u64>,
 		floored: bool,
@@ -1769,7 +1619,6 @@ impl Span {
 	) -> Self {
 		Self {
 			anchor,
-			asks,
 			start,
 			end,
 			floored,
@@ -1858,20 +1707,48 @@ enum Placed {
 	Waiting,
 	/// Waiting on a latest group, reading everything meanwhile.
 	Pending,
+	/// A live join waiting on an upstream, reading nothing meanwhile.
+	Reaching,
 }
 
-fn start(anchor: Option<u64>, latest: Option<u64>, budget: Duration, holdings: &impl Holdings) -> Placed {
+/// Where the live join `range` starts: at the latest group when that alone is within its `max`,
+/// and otherwise as far back as the track reaches, `max` giving up the groups it expires.
+fn live(range: &Range, latest: Option<u64>, holdings: &impl Holdings) -> Placed {
+	// A hop whose copies place the join waits on them, as one with no group yet does.
+	if holdings.defers() {
+		return Placed::Pending;
+	}
+	// Placed already, where a copy resolved it: one left with no start reached back.
+	if !holdings.resolves() {
+		return Placed::At(0, false);
+	}
+	// The latest group holds the live edge. A join made before any group starts at the first,
+	// which was the latest when it was placed.
+	let reach = match range.is_latest() {
+		true => Reach::Held(latest),
+		false => holdings.reach(range.end),
+	};
+	match reach {
+		Reach::Upstream(oldest) => Placed::At(oldest, true),
+		// Nothing says yet which group the rest are judged against, unless every one is wanted.
+		_ if range.budget() < Duration::MAX && holdings.awaits_latest(range.end) => Placed::Reaching,
+		Reach::Unknown => Placed::Reaching,
+		Reach::Held(_) if latest.is_none() => Placed::Pending,
+		Reach::Held(oldest) => Placed::At(oldest.unwrap_or(0), oldest.is_some()),
+	}
+}
+
+/// Where a range starting at `time` starts.
+fn start(time: u64, latest: Option<u64>, budget: Duration, holdings: &impl Holdings) -> Placed {
 	// No group has the reserved key, so a range from it that no group held reaches holds none.
 	let oldest = |time| match time {
 		u64::MAX => Placed::At(time, true),
 		_ => Placed::At(0, false),
 	};
-	match anchor {
-		// Nothing sits below group 0, so the oldest start needs no latest group.
-		None => Placed::At(0, false),
+	match time {
 		// No group starts before 0, so time 0 names group 0 whatever is held.
-		Some(0) => Placed::At(0, true),
-		Some(time) => match holdings.containing(time, budget) {
+		0 => Placed::At(0, true),
+		time => match holdings.containing(time, budget) {
 			Containing::At(start) => Placed::At(start, true),
 			// The group holding it is older than any held, so reach back to the oldest.
 			Containing::Before => oldest(time),
@@ -1909,12 +1786,6 @@ fn unresolved(time: u64, start: u64, floored: bool, holdings: &impl Holdings) ->
 	let after = holdings.next_start(next)?;
 	let gap = next..after.min(time.saturating_add(1));
 	(!holdings.never_produced(gap)).then_some(next)
-}
-
-/// The end a live join is asked and answered under. One through the reserved group
-/// `u64::MAX` reaches every group, so the wire carries it unbounded and its answer comes back so.
-fn join_end(end: Option<u64>) -> Option<u64> {
-	end.filter(|end| end.checked_add(1).is_some())
 }
 
 #[cfg(test)]

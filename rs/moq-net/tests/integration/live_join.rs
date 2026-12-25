@@ -1,9 +1,9 @@
 #![cfg(feature = "async")]
 
-//! A live join starts its lag behind the live edge, through relays that hold nothing yet, and
-//! through a relay copy that holds less than it reaches back for: the copy asks its upstream
-//! for each join and starts it exactly where the answer says. A range with no start reads from
-//! the oldest group instead.
+//! A live join reaches back to the oldest group its max age still delivers, through relays that
+//! hold nothing yet, and through a relay copy that holds less than it reaches back for: the copy
+//! asks its upstream, whose one answer places every such join. One with a max age of zero starts
+//! at the latest group instead, and a range with no start reads from the oldest.
 
 use crate::support::EveryRange;
 use moq_net::frame::Frame;
@@ -31,10 +31,10 @@ fn append(source: &track::Producer, start: u64) {
 	group.finish().unwrap();
 }
 
-/// A viewer joining through two relays that hold nothing gets the four groups behind the
-/// live group its 2 s lag asks for, oldest first, then plays on to live with no gap.
+/// A viewer joining through two relays that hold nothing gets the groups its 2 s max age still
+/// delivers, oldest first, then plays on to live with no gap.
 #[kio::test]
-async fn a_cold_relay_chain_reaches_back_by_the_lag() {
+async fn a_cold_relay_chain_reaches_back_by_the_max_age() {
 	let version: Version = "moq-lite-07".parse().unwrap();
 	let publisher = origin(1);
 	let edge = origin(2);
@@ -54,7 +54,7 @@ async fn a_cold_relay_chain_reaches_back_by_the_lag() {
 	}
 	broadcast.announce().unwrap();
 
-	let joining = joining(Some(Duration::from_secs(2)));
+	let joining = joining(Some(REACH));
 	kio::clock::timeout(TIMEOUT, async {
 		let remote = viewer.consume().follow("live", None).unwrap().available().await;
 		let remote = remote.unwrap().expect("the broadcast resolves");
@@ -131,13 +131,9 @@ impl Chain {
 			.ordered()
 	}
 
-	/// Wait until the publisher is asked for a live join `min` behind the live edge.
-	async fn asked(&self, min: Duration) {
-		let join = track::Range::from(track::Start::Live {
-			min: Some(min),
-			max: Some(MAX),
-		})
-		.with_order(track::Order::Ascending);
+	/// Wait until the publisher is asked for a live join under `max`.
+	async fn asked(&self, max: Duration) {
+		let join = live(max).with_order(track::Order::Ascending);
 		let mut source = self.source.clone();
 		while source
 			.subscription()
@@ -148,20 +144,24 @@ impl Chain {
 	}
 }
 
-/// The max age of every live join here, long past the track, so nothing goes stale.
-const MAX: Duration = Duration::from_secs(30);
+/// The max age of a join reaching back: over the last five groups of a [`Chain`].
+const REACH: Duration = Duration::from_secs(2);
 
-/// A live join `min` behind the live edge, or a range from the oldest group for `None`.
-fn joining(min: Option<Duration>) -> track::Subscription {
-	let start = match min {
-		Some(min) => track::Start::Live {
-			min: Some(min),
-			max: Some(MAX),
+/// A live join under `max`, at the latest group for zero.
+fn live(max: Duration) -> track::Range {
+	track::Range::from(match max {
+		Duration::ZERO => track::Start::LATEST,
+		max => track::Start::Live {
+			min: None,
+			max: Some(max),
 		},
-		None => track::Start::Oldest,
-	};
+	})
+}
+
+/// [`live`] under `max`, or a range from the oldest group for `None`.
+fn joining(max: Option<Duration>) -> track::Subscription {
 	track::Subscription::default()
-		.with_ranges([track::Range::from(start)])
+		.with_ranges([max.map_or(track::Range::ALL, live)])
 		.ordered(track::Order::Ascending)
 }
 
@@ -171,9 +171,9 @@ async fn first(reader: &mut track::Ordered) -> u64 {
 }
 
 /// A live join reaching past what a relay copy holds reads the same groups from the copy as
-/// from the origin: the copy, live since a reader joining with no lag, holds only the newest
-/// group, so it asks the publisher for the join with the larger lag and waits for its answer
-/// instead of starting at what it happens to hold.
+/// from the origin: the copy, live since a reader joining at the latest group, holds only that
+/// one, so it asks the publisher for the join reaching back and waits for its answer instead of
+/// starting at what it happens to hold.
 #[kio::test]
 async fn a_join_past_what_a_relay_copy_holds_reads_as_the_origin_does() {
 	let chain = Chain::new().await;
@@ -186,11 +186,11 @@ async fn a_join_past_what_a_relay_copy_holds_reads_as_the_origin_does() {
 		);
 		chain.asked(Duration::ZERO).await;
 
-		let mut relayed = chain.relay(joining(Some(Duration::from_secs(2)))).await;
-		chain.asked(Duration::from_secs(2)).await;
+		let mut relayed = chain.relay(joining(Some(REACH))).await;
+		chain.asked(REACH).await;
 		let relayed = first(&mut relayed).await;
 
-		let mut direct = chain.origin(joining(Some(Duration::from_secs(2)))).await;
+		let mut direct = chain.origin(joining(Some(REACH))).await;
 		let direct = first(&mut direct).await;
 		assert_eq!(relayed, direct, "the copy starts the join where the origin does");
 		assert_eq!(direct, 3000, "2 s behind the live edge at 5 s");
@@ -199,9 +199,9 @@ async fn a_join_past_what_a_relay_copy_holds_reads_as_the_origin_does() {
 	.expect("both joins read their start");
 }
 
-/// An oldest reader, a range with no start, and a live reader joining with no lag on one relay
-/// each get their own start, whichever subscribes first: the oldest group
-/// held and the latest one. The live reader doesn't cut the oldest reader's backlog off.
+/// An oldest reader, a range with no start, and a live reader joining at the latest group on
+/// one relay each get their own start, whichever subscribes first: the oldest group held and
+/// the latest one. The live reader doesn't cut the oldest reader's backlog off.
 #[kio::test]
 async fn an_oldest_and_a_live_reader_on_one_relay_each_get_their_own_start() {
 	for oldest_first in [true, false] {
@@ -239,13 +239,7 @@ async fn an_oldest_and_a_live_reader_on_one_relay_each_get_their_own_start() {
 #[kio::test]
 async fn a_join_ending_before_its_start_ends_empty_through_a_relay() {
 	let chain = Chain::new().await;
-	let bounded = || {
-		joining(None).with_ranges([track::Range::from(track::Start::Live {
-			min: Some(Duration::from_secs(1)),
-			max: Some(MAX),
-		})
-		.with_end(1000)])
-	};
+	let bounded = || joining(None).with_ranges([track::Range::from(track::Start::LATEST).with_end(1000)]);
 	kio::clock::timeout(TIMEOUT, async {
 		let mut direct = chain.origin(bounded()).await;
 		assert!(
@@ -255,20 +249,20 @@ async fn a_join_ending_before_its_start_ends_empty_through_a_relay() {
 		let mut relayed = chain.relay(bounded()).await;
 		assert!(relayed.next_group().await.unwrap().is_none(), "nor does the copy");
 
-		// That empty answer places no reader whose range reaches past its end: one unbounded,
-		// with the same lag, joins where the origin does.
-		let mut open = chain.relay(joining(Some(Duration::from_secs(1)))).await;
-		assert_eq!(first(&mut open).await, 4000, "1 s behind the live edge at 5 s");
+		// That empty answer places no reader whose range reaches past its end: one unbounded
+		// joins where the origin does.
+		let mut open = chain.relay(joining(Some(Duration::ZERO))).await;
+		assert_eq!(first(&mut open).await, 5000, "the latest group");
 		drop(relayed);
 	})
 	.await
 	.expect("both bounded joins end");
 }
 
-/// A live join on a relay copy reopened while idle reaches back by its lag, as at the origin:
+/// A live join on a relay copy reopened while idle reaches back by its max age, as at the origin:
 /// reopening asks the publisher for the join, not just the newest group the copy kept.
 #[kio::test]
-async fn a_join_on_an_idle_copy_reaches_back_by_its_lag() {
+async fn a_join_on_an_idle_copy_reaches_back_by_its_max_age() {
 	let chain = Chain::new().await;
 	kio::clock::timeout(TIMEOUT, async {
 		let mut live = chain.relay(joining(Some(Duration::ZERO))).await;
@@ -279,42 +273,54 @@ async fn a_join_on_an_idle_copy_reaches_back_by_its_lag() {
 		while source.subscription().is_some() {
 			source.subscription_changed().await.unwrap();
 		}
-		let mut relayed = chain.relay(joining(Some(Duration::from_secs(2)))).await;
+		let mut relayed = chain.relay(joining(Some(REACH))).await;
 		assert_eq!(first(&mut relayed).await, 3000, "2 s behind the live edge at 5 s");
 	})
 	.await
 	.expect("the join read its start");
 }
 
-/// A live join on a relay copy reopened while idle reaches back by its lag when it opens
-/// together with an oldest reader, on a track that writes nothing more: the oldest reader's
-/// range covers the join's in the aggregate, which must not reopen the copy from just the
-/// newest group it kept.
+/// A live join on a relay copy reopened while idle reaches back by its max age beside an
+/// oldest reader, opening it together or joining later, on a track that writes nothing more:
+/// the oldest reader's range covers the join's in the aggregate and reopens the copy from just
+/// the newest group it kept, so both fill the history below.
 #[kio::test]
 async fn a_join_on_an_idle_copy_opened_with_an_oldest_reader_reaches_back() {
-	let chain = Chain::new().await;
-	kio::clock::timeout(TIMEOUT, async {
-		let mut live = chain.relay(joining(Some(Duration::ZERO))).await;
-		assert_eq!(first(&mut live).await, 5000);
-		drop(live);
-		let mut source = chain.source.clone();
-		while source.subscription().is_some() {
-			source.subscription_changed().await.unwrap();
-		}
-		// Both subscribe before the session reads the demand, so one SUBSCRIBE opens for both.
-		let remote = chain.relay.consume().follow("live", None).unwrap().available().await;
-		let remote = remote.unwrap().expect("the broadcast resolves");
-		let track = remote.track("video").unwrap();
-		let (oldest, joined) = futures::join!(
-			track.subscribe(joining(None)),
-			track.subscribe(joining(Some(Duration::from_secs(2))))
-		);
-		let (mut oldest, mut joined) = (oldest.unwrap().ordered(), joined.unwrap().ordered());
-		assert_eq!(first(&mut joined).await, 3000, "2 s behind the live edge at 5 s");
-		assert_eq!(first(&mut oldest).await, 0, "the oldest reader reads from the oldest");
-	})
-	.await
-	.expect("both readers read their start");
+	for together in [true, false] {
+		let chain = Chain::new().await;
+		kio::clock::timeout(TIMEOUT, async {
+			let mut live = chain.relay(joining(Some(Duration::ZERO))).await;
+			assert_eq!(first(&mut live).await, 5000);
+			drop(live);
+			let mut source = chain.source.clone();
+			while source.subscription().is_some() {
+				source.subscription_changed().await.unwrap();
+			}
+			let (mut oldest, mut joined) = match together {
+				// Both subscribe before the session reads the demand, so one SUBSCRIBE opens for both.
+				true => {
+					let remote = chain.relay.consume().follow("live", None).unwrap().available().await;
+					let remote = remote.unwrap().expect("the broadcast resolves");
+					let track = remote.track("video").unwrap();
+					let (oldest, joined) =
+						futures::join!(track.subscribe(joining(None)), track.subscribe(joining(Some(REACH))));
+					(oldest.unwrap().ordered(), joined.unwrap().ordered())
+				}
+				false => {
+					let mut oldest = chain.relay(joining(None)).await;
+					assert_eq!(first(&mut oldest).await, 0);
+					(
+						chain.relay(joining(None)).await,
+						chain.relay(joining(Some(REACH))).await,
+					)
+				}
+			};
+			assert_eq!(first(&mut joined).await, 3000, "2 s behind the live edge at 5 s");
+			assert_eq!(first(&mut oldest).await, 0, "the oldest reader reads from the oldest");
+		})
+		.await
+		.unwrap_or_else(|_| panic!("together {together}: both readers read their start"));
+	}
 }
 
 /// A live join on a relay copy that went idle measures the live edge from its publisher's
@@ -336,7 +342,7 @@ async fn a_join_on_an_idle_copy_waits_for_the_live_edge() {
 		for start in (5500..=8000).step_by(500) {
 			append(&chain.source, start);
 		}
-		let mut relayed = chain.relay(joining(Some(Duration::from_secs(2)))).await;
+		let mut relayed = chain.relay(joining(Some(REACH))).await;
 		for start in (6000..=8000).step_by(500) {
 			assert_eq!(first(&mut relayed).await, start, "2 s behind the live edge at 8 s");
 		}
@@ -345,8 +351,44 @@ async fn a_join_on_an_idle_copy_waits_for_the_live_edge() {
 	.expect("the join read on to live");
 }
 
-/// moq-transport states no lag, so a relay serving its live SUBSCRIBE asks the route for a
-/// live join with none: the publisher replays nothing it retains, and the viewer starts at the
+/// A relay copy whose last live reader left while another still holds a bounded range keeps its
+/// upstream subscription, but no longer follows the live edge: the next live join measures from
+/// where its publisher says the edge is now, not from the newest group held.
+#[kio::test]
+async fn a_join_on_a_copy_that_stopped_following_the_edge_waits_for_it() {
+	for (max, want) in [(Duration::ZERO, 8000), (REACH, 6000)] {
+		let chain = Chain::new().await;
+		kio::clock::timeout(TIMEOUT, async {
+			let bounded = track::Subscription::default()
+				.with_ranges([track::Range::from(track::Start::Time(1000)).with_end(1000)]);
+			let mut history = chain.relay(bounded).await;
+			assert_eq!(first(&mut history).await, 1000);
+			let mut live = chain.relay(joining(Some(max))).await;
+			while first(&mut live).await != 5000 {}
+			drop(live);
+			let mut source = chain.source.clone();
+			while source.subscription().is_some_and(|asked| follows(&asked)) {
+				source.subscription_changed().await.unwrap();
+			}
+			for start in (5500..=8000).step_by(500) {
+				append(&chain.source, start);
+			}
+			let mut late = chain.relay(joining(Some(max))).await;
+			assert_eq!(first(&mut late).await, want, "max {max:?}");
+			drop(history);
+		})
+		.await
+		.expect("the join read its start");
+	}
+}
+
+/// Whether any range of `subscription` follows the live edge.
+fn follows(subscription: &track::Subscription) -> bool {
+	subscription.ranges.iter().any(|range| range.end.is_none())
+}
+
+/// moq-transport joins at the latest group, so a relay serving its live SUBSCRIBE asks the route
+/// for just that: the publisher replays nothing it retains, and the viewer starts at the
 /// live group.
 #[kio::test]
 async fn a_moq_transport_live_join_asks_the_route_for_no_backlog() {
@@ -378,7 +420,7 @@ async fn a_moq_transport_live_join_asks_the_route_for_no_backlog() {
 		// Asked as a live join, which the publisher pins where it started: nothing below it.
 		let joined = |ranges: &[track::Range]| {
 			ranges.iter().all(|range| match range.start {
-				track::Start::Live { min, .. } => min == Some(Duration::ZERO),
+				track::Start::Live { max, .. } => max == Some(Duration::ZERO),
 				track::Start::Time(start) => start >= 5000,
 				_ => false,
 			})
@@ -432,11 +474,7 @@ async fn a_live_join_reopening_an_idle_copy_stays_a_live_join() {
 		let asked = source.subscription().expect("the relay subscribes again");
 		assert_eq!(
 			asked.ranges,
-			[track::Range::from(track::Start::Live {
-				min: Some(Duration::ZERO),
-				max: Some(MAX)
-			})
-			.with_order(track::Order::Ascending)]
+			[track::Range::from(track::Start::LATEST).with_order(track::Order::Ascending)]
 		);
 	})
 	.await
@@ -445,8 +483,7 @@ async fn a_live_join_reopening_an_idle_copy_stays_a_live_join() {
 
 /// A live reader whose join a relay copy asked, but the publisher hasn't answered yet, is still
 /// placed when an oldest reader joins meanwhile: the oldest reader's range hides the live one, so
-/// the update retires it with its answer, and the copy asks for the join on its own instead (the
-/// subscriber's `a_retired_unanswered_join_range_is_asked_again` pins that ask).
+/// the update retires it with its answer, and the answer to the oldest range places both.
 #[kio::test]
 async fn a_join_asked_but_unanswered_is_placed_when_an_oldest_reader_hides_it() {
 	let version: Version = "moq-lite-07".parse().unwrap();
@@ -465,13 +502,8 @@ async fn a_join_asked_but_unanswered_is_placed_when_an_oldest_reader_hides_it() 
 		let remote = relay.consume().follow("live", None).unwrap().available().await;
 		let remote = remote.unwrap().expect("the broadcast resolves");
 		let track = remote.track("video").unwrap();
-		let lag = Duration::from_secs(1);
-		let mut live = track.subscribe(joining(Some(lag))).await.unwrap().ordered();
-		let join = track::Range::from(track::Start::Live {
-			min: Some(lag),
-			max: Some(MAX),
-		})
-		.with_order(track::Order::Ascending);
+		let mut joined = track.subscribe(joining(Some(REACH))).await.unwrap().ordered();
+		let join = live(REACH).with_order(track::Order::Ascending);
 		let mut asked = source.clone();
 		while asked
 			.subscription()
@@ -489,11 +521,11 @@ async fn a_join_asked_but_unanswered_is_placed_when_an_oldest_reader_hides_it() 
 		}) {
 			asked.subscription_changed().await.unwrap();
 		}
-		for start in (0..=2000).step_by(500) {
+		for start in (0..=5000).step_by(500) {
 			append(&source, start);
 		}
 		assert_eq!(first(&mut oldest).await, 0, "the oldest reader reads from the oldest");
-		assert_eq!(first(&mut live).await, 1000, "1 s behind the live edge at 2 s");
+		assert_eq!(first(&mut joined).await, 3000, "2 s behind the live edge at 5 s");
 	})
 	.await
 	.expect("both readers read their start");

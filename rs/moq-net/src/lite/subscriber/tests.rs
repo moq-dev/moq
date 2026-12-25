@@ -129,6 +129,7 @@ async fn feed_sub(tail: &kio::Producer<Tail>) -> Sub {
 		start: None,
 		priority: 0,
 		requested: None,
+		reopened: false,
 		live: lite::LiveRanges::new(Version::Lite04, &[lite::Range::OPEN]),
 		demand: Some(Subscription::default()),
 		fill_ids: Default::default(),
@@ -140,7 +141,6 @@ async fn feed_sub(tail: &kio::Producer<Tail>) -> Sub {
 		finishing: None,
 		parked: false,
 		starts: Default::default(),
-		join_ticks: Default::default(),
 		join_budgets: Default::default(),
 		declared: None,
 		end: None,
@@ -275,10 +275,7 @@ async fn a_range_added_past_the_feed_start_keeps_it_declared() {
 	assert_eq!(active.feed_start(), Some((Some(10), false)));
 
 	let latest = lite::Range {
-		start: Some(lite::Anchor::Live {
-			min: Some(Duration::ZERO),
-			max: Some(Duration::ZERO),
-		}),
+		start: Some(lite::Anchor::live(Some(Duration::ZERO))),
 		end: None,
 		..lite::Range::OPEN
 	};
@@ -469,104 +466,6 @@ async fn only_an_unbounded_placed_join_answers_for_history() {
 	}
 }
 
-/// A live join answered under the max it was first asked with, before the update retuning
-/// it wider goes out, places no reader waiting with the wider max, so that join goes out on
-/// a probe of its own. Mirrors the JS `a join answered before its retune goes out is probed`.
-#[kio::test]
-async fn a_join_answered_before_its_retune_is_probed() {
-	let tail = kio::Producer::new(Tail::default());
-	let Sub::Active(mut active) = feed_sub(&tail).await else {
-		unreachable!("feed_sub is active")
-	};
-	let asked = |max: Duration| lite::Range {
-		start: Some(lite::Anchor::Live {
-			min: Some(Duration::ZERO),
-			max: Some(max),
-		}),
-		end: None,
-		..lite::Range::OPEN
-	};
-	active.live = lite::LiveRanges::new(Version::Lite07, &[asked(Duration::ZERO)]);
-	active.starts = [(0, Some(20))].into();
-	let info = track::Info::default().with_timescale(None).with_max_age(None);
-	let serving = track::Producer::new(Arc::new(crate::broadcast::Info::default()), "video", info);
-	serving.received();
-	serving.anchored();
-	active.report_starts(&serving);
-
-	// The retune goes out after the answer to the first max.
-	let wider = asked(Duration::from_millis(100));
-	active.live = lite::LiveRanges::new(Version::Lite07, &[wider]);
-	let join = track::JoinAsk {
-		min: Some(Duration::ZERO),
-		end: None,
-		budget: Duration::from_millis(100),
-		since: 0,
-	};
-	let (probes, _) = join_probes(Some(&active), &[join], &[wider]);
-	assert_eq!(
-		probes,
-		[join_probe(&join)],
-		"an answer under 0 ms places no reader at 100 ms"
-	);
-}
-
-/// A wider probe and a narrower demand range asking one live join, both answered in one
-/// burst, each keep their answer: the narrower one processed last places no reader waiting
-/// with the wider max, which only the probe's answer does, while `join_probes` already
-/// counts the probe answered and asks no fresh one. Mirrors the JS
-/// `a narrower answer in the same burst keeps the wider probe's`.
-#[kio::test]
-async fn a_narrower_answer_in_the_same_burst_keeps_the_wider_probes() {
-	let tail = kio::Producer::new(Tail::default());
-	let Sub::Active(mut active) = feed_sub(&tail).await else {
-		unreachable!("feed_sub is active")
-	};
-	let asked = |max: Duration| lite::Range {
-		start: Some(lite::Anchor::Live {
-			min: Some(Duration::ZERO),
-			max: Some(max),
-		}),
-		end: None,
-		..lite::Range::OPEN
-	};
-	let (wide, narrow) = (asked(Duration::from_millis(100)), asked(Duration::ZERO));
-	// The widened probe goes first, then the demand range asking the join under 0 ms.
-	active.live = lite::LiveRanges::new(Version::Lite07, &[wide, narrow]);
-	active.probe_ids = [0].into();
-	let info = track::Info::default().with_timescale(None).with_max_age(None);
-	let serving = track::Producer::new(Arc::new(crate::broadcast::Info::default()), "video", info);
-	serving.received();
-	serving.anchored();
-	serving.answers_joins();
-	let mut reader = serving.subscribe(
-		Subscription::default().with_ranges([track::Range::from(track::Start::Live {
-			min: Some(Duration::ZERO),
-			max: Some(Duration::from_millis(100)),
-		})]),
-	);
-	let since = serving.subscription().unwrap_or_default().joins[0].since;
-	active.starts = [(0, Some(10)), (1, Some(20))].into();
-	active.report_starts(&serving);
-
-	let join = track::JoinAsk {
-		min: Some(Duration::ZERO),
-		end: None,
-		budget: Duration::from_millis(100),
-		since,
-	};
-	let (_, reasked) = join_probes(Some(&active), &[join], &[narrow]);
-	assert!(
-		reasked.is_empty(),
-		"the probe counts as answered, so none is asked afresh"
-	);
-	assert_eq!(
-		reader.resolved_range(0).map(|resolved| resolved.start),
-		Some(10),
-		"placed by the probe's answer"
-	);
-}
-
 /// QUIC does not order streams, so group 2's header can reach the relay before group 1's.
 /// A fetch held for group 1 keeps waiting through the grace and is served when it lands.
 #[kio::test]
@@ -650,6 +549,7 @@ async fn a_lowered_floor_restarts_a_held_fetch_gap() {
 			start: Some(floor),
 			priority: 0,
 			requested: Some(floor),
+			reopened: false,
 			live: lite::LiveRanges::new(Version::Lite04, &[lite::Range::span(Some(floor), 0, None, None)]),
 			demand: Some(Subscription::default()),
 			fill_ids: Default::default(),
@@ -661,7 +561,6 @@ async fn a_lowered_floor_restarts_a_held_fetch_gap() {
 			finishing: None,
 			parked: false,
 			starts: Default::default(),
-			join_ticks: Default::default(),
 			join_budgets: Default::default(),
 			declared: None,
 			end: None,
@@ -1091,222 +990,108 @@ async fn benchmark_feed_fetch_wakes() {
 	}
 }
 
-/// A live demand range still unanswered answers the join it asks only while the edit going
-/// out keeps it. One a wider range hides, or a collapse merges away, is retired with its
-/// answer, so the join is asked by a probe of its own rather than left with no ask in flight.
+/// The oldest group the upstream says it holds places every live join, so the copy hears it
+/// from any answered live range reaching back, whatever its max age, and from none asking the
+/// latest group alone, a bounded history, or nothing answered yet. Mirrors the JS
+/// `the oldest group is what a live range reaching back starts at`.
 #[kio::test]
-async fn a_retired_unanswered_join_range_is_asked_again() {
-	let session = crate::lite::test_transport::ScriptedSession::new(Vec::new());
-	let stream = Stream::open(&crate::driver::Transport::new(session.clone()), VERSION)
-		.await
-		.unwrap();
-	let join = track::JoinAsk {
-		min: Some(Duration::from_secs(1)),
-		end: None,
-		budget: Duration::from_secs(30),
-		since: 0,
+async fn the_oldest_group_is_what_a_live_range_reaching_back_starts_at() {
+	let tail = kio::Producer::new(Tail::default());
+	let Sub::Active(mut active) = feed_sub(&tail).await else {
+		unreachable!("feed_sub is active")
 	};
-	let probe = join_probe(&join);
-	let sub = SubStream {
-		answers: Default::default(),
-		order: crate::track::Order::Ascending,
-		stream,
-		id: 0,
-		max_delay: None,
-		drop_budget: None,
-		stale_cap: None,
-		start: None,
-		priority: 0,
-		requested: None,
-		live: lite::LiveRanges::new(VERSION, &[probe]),
-		demand: Some(Subscription::default()),
-		fill_ids: Default::default(),
-		probe_ids: Default::default(),
-		fill_groups: Default::default(),
-		tail: Default::default(),
-		started: None,
-		went_live: false,
-		finishing: None,
-		parked: false,
-		starts: Default::default(),
-		join_ticks: Default::default(),
-		join_budgets: Default::default(),
-		declared: None,
-		end: None,
-		wanted: None,
-		held: None,
-		fed_dirty: true,
-		unanswered: None,
-		_working: crate::session::Work::default().start(),
+	let live = |max| lite::Range {
+		start: Some(lite::Anchor::live(max)),
+		..lite::Range::OPEN
 	};
+	let latest = live(Some(Duration::ZERO));
+	let wide = live(Some(Duration::from_secs(5)));
+	for (ranges, starts, oldest) in [
+		(vec![latest], vec![(0, Some(9))], None),
+		(
+			vec![lite::Range::span(Some(3), 0, None, None)],
+			vec![(0, Some(3))],
+			None,
+		),
+		(vec![latest, wide], vec![(0, Some(9))], None),
+		(vec![latest, wide], vec![(0, Some(9)), (1, Some(4))], Some(4)),
+		(vec![live(None)], vec![(0, Some(2))], Some(2)),
+		(vec![lite::Range::OPEN], vec![(0, Some(0))], Some(0)),
+		// An open one says nothing until a group lands.
+		(vec![wide], vec![(0, None)], None),
+	] {
+		active.live = lite::LiveRanges::new(Version::Lite07, &ranges);
+		active.starts = starts.into_iter().collect();
+		let oldest = oldest.map(|group| track::Oldest { group, through: None });
+		assert_eq!(active.oldest(), oldest, "{ranges:?} starting at {:?}", active.starts);
+	}
 
-	// Kept, the unanswered demand range still answers the join.
-	let (probes, _) = join_probes(Some(&sub), &[join], &[probe]);
-	assert_eq!(probes, [], "the kept demand range answers the join");
-
-	// Hidden by an oldest range, it is retired, so the join is asked by a probe.
-	let (probes, _) = join_probes(
-		Some(&sub),
-		&[join],
-		&[lite::Range {
-			start: None,
-			end: None,
-			..lite::Range::OPEN
-		}],
-	);
-	assert_eq!(probes, [probe], "the retired demand range answers nothing");
+	// A bounded range says so of the readers it covers, beside an open one still unanswered.
+	let bounded = lite::Range {
+		end: Some(lite::Anchor::Time(7)),
+		..wide
+	};
+	active.live = lite::LiveRanges::new(Version::Lite07, &[bounded, wide]);
+	// Holding nothing through its end, the oldest group is past it.
+	for (start, group) in [(Some(4), 4), (None, 8)] {
+		active.starts = [(0, start)].into();
+		let through = Some(7);
+		assert_eq!(active.oldest(), Some(track::Oldest { group, through }));
+	}
+	active.starts.insert(1, Some(5));
+	let oldest = track::Oldest {
+		group: 5,
+		through: None,
+	};
+	assert_eq!(active.oldest(), Some(oldest), "the open one answers every reader");
 }
 
-/// A probe answered before its reader began waiting again, under a narrower max than the
-/// reader now waits with, is retired and asked afresh, not retuned in place: a retune keeps
-/// the old answer, which places no reader that began after it, so the reader would wait on
-/// it for good. A lite-06 viewer restating its max as its playout delay settles does this.
+/// A live range asking the latest group alone is never widened in place: the answer it holds
+/// names nothing older, so reaching back takes a Range of its own, and the oldest group is
+/// unknown until that is answered. One already reaching back is retuned, keeping its answer.
 #[kio::test]
-async fn a_probe_answered_before_a_restate_is_asked_afresh() {
-	let session = crate::lite::test_transport::ScriptedSession::new(Vec::new());
-	let stream = Stream::open(&crate::driver::Transport::new(session.clone()), Version::Lite07)
-		.await
-		.unwrap();
-	let join = |budget, since| track::JoinAsk {
-		min: Some(Duration::from_secs(1)),
-		end: None,
-		budget,
-		since,
+async fn a_latest_range_widened_is_asked_afresh() {
+	let tail = kio::Producer::new(Tail::default());
+	let Sub::Active(mut active) = feed_sub(&tail).await else {
+		unreachable!("feed_sub is active")
 	};
-	let narrow = join(Duration::from_millis(120), 12);
-	// The demand range, then the probe asked for the reader at 120 ms, each answered.
-	let demand = join_probe(&narrow);
-	let mut sub = SubStream {
-		answers: Default::default(),
-		order: crate::track::Order::Ascending,
-		stream,
-		id: 0,
-		max_delay: None,
-		drop_budget: None,
-		stale_cap: None,
-		start: None,
-		priority: 0,
-		requested: None,
-		live: lite::LiveRanges::new(Version::Lite07, &[demand, join_probe(&narrow)]),
-		demand: Some(Subscription::default()),
-		fill_ids: Default::default(),
-		probe_ids: [1].into(),
-		fill_groups: Default::default(),
-		tail: Default::default(),
-		started: None,
-		went_live: false,
-		finishing: None,
-		parked: false,
-		starts: [(0, Some(4000)), (1, Some(4000))].into(),
-		join_ticks: [(0, 13), (1, 14)].into(),
-		join_budgets: [(0, Duration::ZERO), (1, Duration::from_millis(120))].into(),
-		declared: None,
-		end: None,
-		wanted: None,
-		held: None,
-		fed_dirty: true,
-		unanswered: None,
-		_working: crate::session::Work::default().start(),
+	let live = |max| lite::Range {
+		start: Some(lite::Anchor::live(max)),
+		..lite::Range::OPEN
 	};
+	let latest = live(Some(Duration::ZERO));
+	let [narrow, wide] = [1, 5].map(|secs| live(Some(Duration::from_secs(secs))));
+	active.live = lite::LiveRanges::new(Version::Lite07, &[latest]);
+	active.starts = [(0, Some(9))].into();
 
-	// The reader restated at 300 ms after both answers landed.
-	let wide = join(Duration::from_millis(300), 15);
-	let ranges = [join_probe(&wide)];
-	let (probes, reasked) = join_probes(Some(&sub), &[wide], &ranges);
-	assert_eq!(probes, [join_probe(&wide)], "neither answer places the restated reader");
-	let reasked = fitted_reasks(Some(&sub), reasked, &probes);
-	assert_eq!(reasked, [1].into(), "the fresh probe asks the same join");
-
-	let wanted: Vec<_> = ranges.iter().chain(&probes).copied().collect();
-	let (edit, _) = sub.edit(&wanted, (probes.len(), 0), &reasked).unwrap();
-	let lite::RangeEdit::Edit { remove, add, retune } = edit else {
-		panic!("lite-07 edits its ranges");
-	};
-	assert_eq!(remove, [1], "the stale probe is retired");
-	assert_eq!(add, [join_probe(&wide)], "and asked afresh");
+	let (edit, changed) = active.edit(&[narrow], (0, 0)).unwrap();
+	assert!(changed);
 	assert_eq!(
-		retune,
-		[(0, lite::Retune::max(Some(Duration::from_millis(300))))],
-		"the demand range is retuned"
+		edit,
+		lite::RangeEdit::Edit {
+			remove: vec![0],
+			add: vec![narrow],
+			retune: Vec::new(),
+		}
 	);
-}
+	assert_eq!(active.oldest(), None, "the latest group is not the oldest");
 
-/// A live demand range retuned wider before its answer may still be answered under the max
-/// it was asked with until then, which places no reader waiting with the wider one. So it
-/// answers that reader's join only once nothing narrower was asked of it, and the join goes
-/// out on a probe of its own meanwhile.
-#[kio::test]
-async fn a_join_range_retuned_wider_before_its_answer_is_probed() {
-	let session = crate::lite::test_transport::ScriptedSession::new(Vec::new());
-	let stream = Stream::open(&crate::driver::Transport::new(session.clone()), Version::Lite07)
-		.await
-		.unwrap();
-	let join = track::JoinAsk {
-		min: Some(Duration::from_secs(1)),
-		end: None,
-		budget: Duration::from_millis(300),
-		since: 0,
-	};
-	// Asked at 120 ms, then retuned to the reader's 300 ms, still unanswered.
-	let demand = join_probe(&join);
-	let sub = SubStream {
-		answers: Default::default(),
-		order: crate::track::Order::Ascending,
-		stream,
-		id: 0,
-		max_delay: None,
-		drop_budget: None,
-		stale_cap: None,
-		start: None,
-		priority: 0,
-		requested: None,
-		live: lite::LiveRanges::new(Version::Lite07, &[demand]),
-		demand: Some(Subscription::default()),
-		fill_ids: Default::default(),
-		probe_ids: Default::default(),
-		fill_groups: Default::default(),
-		tail: Default::default(),
-		started: None,
-		went_live: false,
-		finishing: None,
-		parked: false,
-		starts: Default::default(),
-		join_ticks: Default::default(),
-		join_budgets: [(0, Duration::from_millis(120))].into(),
-		declared: None,
-		end: None,
-		wanted: None,
-		held: None,
-		fed_dirty: true,
-		unanswered: None,
-		_working: crate::session::Work::default().start(),
-	};
-
-	let (probes, reasked) = join_probes(Some(&sub), &[join], &[demand]);
+	active.starts.insert(1, Some(4));
+	let (edit, changed) = active.edit(&[wide], (0, 0)).unwrap();
+	assert!(!changed);
 	assert_eq!(
-		probes,
-		[join_probe(&join)],
-		"an answer under 120 ms places no reader at 300 ms"
+		edit,
+		lite::RangeEdit::Edit {
+			remove: Vec::new(),
+			add: Vec::new(),
+			retune: vec![(1, lite::Retune::max(Some(Duration::from_secs(5))))],
+		}
 	);
-	assert!(reasked.is_empty());
-}
-
-/// A flood of time starts the copy's readers wait on leaves room for a live join's probe, so
-/// a reader joining live is not held behind history readers, nor they behind joins.
-#[test]
-fn time_probes_leave_room_for_a_join() {
-	let asks: Vec<u64> = (0..10_000).collect();
-	let join = track::JoinAsk {
-		min: Some(Duration::from_secs(1)),
-		end: None,
-		budget: Duration::from_millis(300),
-		since: 0,
+	let oldest = track::Oldest {
+		group: 4,
+		through: None,
 	};
-	let (wanted, _) = wanted_probes(None, &asks, &[join], &[]);
-	let budget = fit::Budget::new(Version::Lite07, 0, 0, wanted.len());
-	let fitted = budget.fit_after(std::iter::empty(), wanted);
-	assert!(fitted.len() < asks.len(), "not every time start fits");
-	assert!(fitted.contains(&join_probe(&join)), "the join is starved");
+	assert_eq!(active.oldest(), Some(oldest), "its answer names every group held");
 }
 
 /// The owed groups start at the floor the demand last asked for, which an update can raise
@@ -1333,6 +1118,7 @@ async fn the_owed_floor_follows_the_demand() {
 		start: Some(2),
 		priority: 0,
 		requested: Some(2),
+		reopened: false,
 		live: lite::LiveRanges::new(VERSION, &[lite::Range::span(Some(2), 0, None, None)]),
 		demand: Some(Subscription::default()),
 		fill_ids: Default::default(),
@@ -1344,7 +1130,6 @@ async fn the_owed_floor_follows_the_demand() {
 		finishing: None,
 		parked: false,
 		starts: Default::default(),
-		join_ticks: Default::default(),
 		join_budgets: Default::default(),
 		declared: None,
 		end: Some(lite::SubscribeEnd { group: 10 }),
@@ -1363,7 +1148,7 @@ async fn the_owed_floor_follows_the_demand() {
 	// An update moves the floor and the ranges together, as `begin_subscription` does.
 	let update = |sub: &mut SubStream, start: Option<u64>, ranges: Vec<lite::Range>| {
 		sub.start = start;
-		sub.edit(&ranges, (0, 0), &Default::default()).unwrap();
+		sub.edit(&ranges, (0, 0)).unwrap();
 	};
 	sub.started = Some(None);
 	update(&mut sub, Some(1), vec![lite::Range::span(Some(1), 0, None, None)]);
@@ -1380,7 +1165,6 @@ async fn the_owed_floor_follows_the_demand() {
 			lite::Range::span(Some(6), 0, None, None),
 		],
 		(0, 0),
-		&Default::default(),
 	)
 	.unwrap();
 	assert_eq!(
@@ -1458,6 +1242,7 @@ async fn a_lite07_fill_is_known_by_its_range_id() {
 		start: Some(4),
 		priority: 0,
 		requested: Some(4),
+		reopened: false,
 		live: lite::LiveRanges::new(Version::Lite07, &[demand]),
 		demand: Some(Subscription::default()),
 		fill_ids: Default::default(),
@@ -1469,7 +1254,6 @@ async fn a_lite07_fill_is_known_by_its_range_id() {
 		finishing: None,
 		parked: false,
 		starts: [(0, Some(4))].into(),
-		join_ticks: Default::default(),
 		join_budgets: Default::default(),
 		declared: None,
 		end: None,
@@ -1482,18 +1266,18 @@ async fn a_lite07_fill_is_known_by_its_range_id() {
 	assert_eq!(sub.fill_range(0), None, "the demand's range is no fill");
 
 	// The same bounds again, as a fill.
-	sub.edit(&[demand, demand], (0, 1), &Default::default()).unwrap();
+	sub.edit(&[demand, demand], (0, 1)).unwrap();
 	assert_eq!(sub.fill_range(0), None, "the demand keeps its range");
 	assert_eq!(sub.fill_range(1), Some(4..8), "the copy the edit added is the fill");
 
 	// Another fill joins, and the first keeps its Range ID.
 	let other = groups(10..12);
-	sub.edit(&[demand, demand, other], (0, 2), &Default::default()).unwrap();
+	sub.edit(&[demand, demand, other], (0, 2)).unwrap();
 	assert_eq!(sub.fill_ids.iter().copied().collect::<Vec<_>>(), [1, 2]);
 
 	// The demand moves away while the fill stays: the fill keeps Range ID 1.
 	let moved = lite::Range::span(Some(20), 0, None, None);
-	sub.edit(&[moved, demand, other], (0, 2), &Default::default()).unwrap();
+	sub.edit(&[moved, demand, other], (0, 2)).unwrap();
 	assert_eq!(sub.fill_ids.iter().copied().collect::<Vec<_>>(), [1, 2]);
 	assert_eq!(sub.fill_range(1), Some(4..8));
 	assert_eq!(sub.fill_range(3), None, "the demand's new range is no fill");
@@ -1501,11 +1285,11 @@ async fn a_lite07_fill_is_known_by_its_range_id() {
 	// Before SUBSCRIBE_START, a fill an update retires keeps its Range ID, since the start
 	// still names it, and it must not count as the demand's.
 	sub.started = None;
-	sub.edit(&[moved, demand], (0, 1), &Default::default()).unwrap();
+	sub.edit(&[moved, demand], (0, 1)).unwrap();
 	assert_eq!(sub.fill_range(2), None, "retired");
 	assert!(sub.fill_ids.contains(&2), "still a fill's");
 	sub.started = Some(Some(4));
-	sub.edit(&[moved, demand], (0, 1), &Default::default()).unwrap();
+	sub.edit(&[moved, demand], (0, 1)).unwrap();
 	assert!(!sub.fill_ids.contains(&2), "forgotten once started");
 }
 
@@ -1533,6 +1317,7 @@ async fn a_lite07_added_range_is_owed_from_its_reported_start() {
 		start: Some(4),
 		priority: 0,
 		requested: Some(4),
+		reopened: false,
 		live: lite::LiveRanges::new(Version::Lite07, &[first]),
 		demand: Some(Subscription::default()),
 		fill_ids: Default::default(),
@@ -1544,7 +1329,6 @@ async fn a_lite07_added_range_is_owed_from_its_reported_start() {
 		finishing: None,
 		parked: false,
 		starts: [(0, Some(4))].into(),
-		join_ticks: Default::default(),
 		join_budgets: Default::default(),
 		declared: None,
 		end: Some(lite::SubscribeEnd { group: 10 }),
@@ -1558,14 +1342,11 @@ async fn a_lite07_added_range_is_owed_from_its_reported_start() {
 
 	// A live join, which only the publisher can place.
 	let back = lite::Range {
-		start: Some(lite::Anchor::Live {
-			min: Some(Duration::ZERO),
-			max: None,
-		}),
+		start: Some(lite::Anchor::live(None)),
 		end: None,
 		..lite::Range::OPEN
 	};
-	let (edit, changed) = sub.edit(&[first, back], (0, 0), &Default::default()).unwrap();
+	let (edit, changed) = sub.edit(&[first, back], (0, 0)).unwrap();
 	assert!(changed);
 	assert_eq!(
 		edit,
@@ -1580,22 +1361,9 @@ async fn a_lite07_added_range_is_owed_from_its_reported_start() {
 	assert_eq!(sub.owed(None), Some(vec![4..10, 1..10]));
 
 	// Retiring the first range forgets its start.
-	sub.edit(&[back], (0, 0), &Default::default()).unwrap();
+	sub.edit(&[back], (0, 0)).unwrap();
 	assert_eq!(sub.starts.keys().copied().collect::<Vec<_>>(), [1]);
 	assert_eq!(sub.owed(Some(8)), Some(vec![1..8]));
-
-	// A join asked afresh is placed again, as a range of its own.
-	let (edit, changed) = sub.edit(&[back], (0, 0), &[1].into()).unwrap();
-	assert!(changed);
-	assert_eq!(
-		edit,
-		lite::RangeEdit::Edit {
-			remove: vec![1],
-			add: vec![back],
-			retune: Vec::new(),
-		}
-	);
-	assert!(sub.starts.is_empty(), "the new range waits on its own start");
 }
 
 /// A peer opening streams at once gets a budget of them accepted per poll, leaving the
@@ -3581,6 +3349,7 @@ async fn serving_at(
 		start: None,
 		priority: 0,
 		requested: None,
+		reopened: false,
 		live: lite::LiveRanges::new(version, &[lite::Range::OPEN]),
 		demand: Some(Subscription::default()),
 		fill_ids: Default::default(),
@@ -3592,7 +3361,6 @@ async fn serving_at(
 		finishing: None,
 		parked: false,
 		starts: Default::default(),
-		join_ticks: Default::default(),
 		join_budgets: Default::default(),
 		declared: None,
 		end: None,
@@ -4186,7 +3954,6 @@ async fn a_one_shot_fill_records_old_under_the_smaller_max_age() {
 		);
 		copy.received();
 		copy.anchored();
-		copy.answers_joins();
 		copy.set_fed(track::Fed::none());
 		let dynamic = copy.requests();
 		let fetch = copy.consume().fetch_group(4, None);
@@ -4196,16 +3963,14 @@ async fn a_one_shot_fill_records_old_under_the_smaller_max_age() {
 		assert!(kio::Task::poll(&mut run, &waiter).is_ready());
 		assert!(matches!(fetch.await, Err(Error::Stream(crate::StreamError::Old))));
 
-		let lag = Some(Duration::from_secs(10));
 		let reader = |max| {
-			let reader = copy.subscribe(track::Subscription::default().with_ranges([track::Range::from(
-				track::Start::Live {
-					min: lag,
-					max: Some(max),
-				},
-			)]));
-			copy.answer_join(0, lag, None, Some(4), Duration::MAX);
-			reader
+			copy.report_oldest(Some(crate::track::Oldest {
+				group: 4,
+				through: None,
+			}));
+			copy.subscribe(
+				track::Subscription::default().with_ranges([track::Range::from(track::Start::live(Some(max)))]),
+			)
 		};
 		let judged = bound.map_or(age, |bound| bound.min(age));
 		assert_eq!(
@@ -4737,15 +4502,14 @@ async fn an_update_reopens_no_stale_drop() {
 	let (serve, mut serving, tail, _broadcast) = lite07_serving(budget).await;
 	// A live join under the budget, which the upstream placed at group 0: a stale drop
 	// under that budget ends what it reads.
-	let lag = Some(Duration::from_secs(10));
-	let mut reader =
-		serving.serving.subscribe(
-			crate::track::Subscription::default().with_ranges([crate::track::Range::from(crate::track::Start::Live {
-				min: lag,
-				max: Some(budget),
-			})]),
-		);
-	serving.serving.answer_join(0, lag, None, Some(0), Duration::MAX);
+	let mut reader = serving.serving.subscribe(
+		crate::track::Subscription::default()
+			.with_ranges([crate::track::Range::from(crate::track::Start::live(Some(budget)))]),
+	);
+	serving.serving.report_oldest(Some(crate::track::Oldest {
+		group: 0,
+		through: None,
+	}));
 	let waiter = kio::Waiter::noop();
 	let old = |groups: std::ops::Range<u64>, max_age: Duration| {
 		lite::SubscribeResponse::Old(lite::SubscribeOld { groups, max_age })
@@ -4765,10 +4529,7 @@ async fn an_update_reopens_no_stale_drop() {
 		};
 		// A live join under a wider max age replaces the range.
 		let wider = lite::Range {
-			start: Some(lite::Anchor::Live {
-				min: Some(Duration::ZERO),
-				max: Some(Duration::from_secs(5)),
-			}),
+			start: Some(lite::Anchor::live(Some(Duration::from_secs(5)))),
 			end: None,
 			..lite::Range::OPEN
 		};
@@ -4795,12 +4556,8 @@ async fn a_stale_drop_carries_the_cap_it_was_asked_under() {
 	let version = Version::Lite07;
 	let budget = Duration::from_millis(500);
 	let (serve, mut serving, _tail, _broadcast) = lite07_serving(budget).await;
-	let lag = Some(Duration::from_secs(10));
 	let live = lite::Range {
-		start: Some(lite::Anchor::Live {
-			min: lag,
-			max: Some(budget),
-		}),
+		start: Some(lite::Anchor::live(Some(budget))),
 		end: Some(lite::Anchor::Time(3)),
 		..lite::Range::OPEN
 	};
@@ -4814,14 +4571,14 @@ async fn a_stale_drop_carries_the_cap_it_was_asked_under() {
 	let mut capped = serving
 		.serving
 		.subscribe(crate::track::Subscription::default().with_ranges([crate::track::Range {
-			start: crate::track::Start::Live {
-				min: lag,
-				max: Some(budget),
-			},
+			start: crate::track::Start::live(Some(budget)),
 			end: Some(3),
 			..Default::default()
 		}]));
-	serving.serving.answer_join(0, lag, Some(3), Some(0), Duration::MAX);
+	serving.serving.report_oldest(Some(crate::track::Oldest {
+		group: 0,
+		through: None,
+	}));
 	let old = lite::SubscribeResponse::Old(lite::SubscribeOld {
 		groups: 1..3,
 		max_age: budget,
@@ -5086,18 +4843,14 @@ async fn a_fill_recovery_answers_a_group_the_subscription_drops() {
 		for (partial_first, abandoned) in [(false, false), (true, false), (true, true)] {
 			let budget = Duration::from_millis(500);
 			let (serve, mut serving, tail, _broadcast) = serving_at(version, budget).await;
-			let lag = Some(Duration::from_secs(10));
-			let mut reader = serving
-				.serving
-				.subscribe(
-					crate::track::Subscription::default().with_ranges([crate::track::Range::from(
-						crate::track::Start::Live {
-							min: lag,
-							max: Some(budget),
-						},
-					)]),
-				);
-			serving.serving.answer_join(0, lag, None, Some(0), Duration::MAX);
+			let mut reader = serving.serving.subscribe(
+				crate::track::Subscription::default()
+					.with_ranges([crate::track::Range::from(crate::track::Start::live(Some(budget)))]),
+			);
+			serving.serving.report_oldest(Some(crate::track::Oldest {
+				group: 0,
+				through: None,
+			}));
 			let _requests = serving.serving.requests();
 			let mut partial = partial_first.then(|| {
 				serving.serving.consume().fetch_group(
@@ -5138,15 +4891,14 @@ async fn a_fill_recovery_answers_a_group_the_subscription_drops() {
 async fn a_late_drop_leaves_a_recovery_miss_retryable() {
 	for version in [Version::Lite05, Version::Lite06] {
 		let (serve, mut serving, _tail, _broadcast) = serving_at(version, Duration::from_millis(500)).await;
-		let lag = Some(Duration::from_secs(10));
-		let mut reader =
-			serving.serving.subscribe(
-				Subscription::default().with_ranges([track::Range::from(track::Start::Live {
-					min: lag,
-					max: Some(Duration::from_millis(500)),
-				})]),
-			);
-		serving.serving.answer_join(0, lag, None, Some(0), Duration::MAX);
+		let mut reader = serving.serving.subscribe(
+			Subscription::default()
+				.with_ranges([track::Range::from(track::Start::live(Some(Duration::from_millis(500))))]),
+		);
+		serving.serving.report_oldest(Some(crate::track::Oldest {
+			group: 0,
+			through: None,
+		}));
 		let requests = serving.serving.requests();
 		for attempt in 1..=2 {
 			let fetch = serving.serving.consume().fetch_group(1, None);
@@ -6475,6 +6227,7 @@ async fn an_idle_cancel_owes_the_group_no_parked_stream_took() {
 		start: None,
 		priority: 0,
 		requested: None,
+		reopened: false,
 		live: lite::LiveRanges::new(version, &[lite::Range::OPEN]),
 		demand: Some(Subscription::default()),
 		fill_ids: Default::default(),
@@ -6486,7 +6239,6 @@ async fn an_idle_cancel_owes_the_group_no_parked_stream_took() {
 		finishing: None,
 		parked: false,
 		starts: Default::default(),
-		join_ticks: Default::default(),
 		join_budgets: Default::default(),
 		declared: None,
 		end: None,
@@ -7451,9 +7203,9 @@ async fn a_narrower_limit_resets_a_subscribe_still_opening() {
 		demand: Some(Subscription::default()),
 		demand_ranges: vec![lite::Range::OPEN],
 		probes: 0,
-		reasked: Default::default(),
 		ranges: vec![lite::Range::OPEN],
 		max_age: None,
+		reopened: false,
 	};
 	let establish = serve.prepare_establish(&mut serving.serving, wire, &Default::default());
 	serving.mode = ServeMode::Establish(Box::new(establish));
@@ -7636,9 +7388,9 @@ async fn identical_demand_after_setup_cancellation_is_not_already_served() {
 		demand: Some(Subscription::default()),
 		demand_ranges: vec![lite::Range::OPEN],
 		probes: 0,
-		reasked: Default::default(),
 		ranges: vec![lite::Range::OPEN],
 		max_age: None,
+		reopened: false,
 	};
 	let reader = serving.serving.subscribe(None);
 	serving.serving.seen_subscription(Some(Subscription::default()));
@@ -7712,9 +7464,9 @@ async fn a_requester_owns_setup_until_attachment_or_cancellation() {
 			demand: Some(Subscription::default()),
 			demand_ranges: vec![lite::Range::OPEN],
 			probes: 0,
-			reasked: Default::default(),
 			ranges: vec![lite::Range::OPEN],
 			max_age: None,
+			reopened: false,
 		};
 		let establish = serve.prepare_establish(&mut serving.serving, wire, &Default::default());
 		serving.mode = ServeMode::Establish(Box::new(establish));
@@ -8695,10 +8447,7 @@ fn wire_ranges_name_whole_groups() {
 	assert_eq!(
 		wire_ranges(&Subscription::default(), true),
 		Some(vec![lite::Range {
-			start: Some(lite::Anchor::Live {
-				min: Some(Duration::ZERO),
-				max: Some(Duration::ZERO)
-			}),
+			start: Some(lite::Anchor::live(Some(Duration::ZERO))),
 			end: None,
 			..lite::Range::OPEN
 		}])
@@ -8711,10 +8460,7 @@ fn wire_ranges_name_whole_groups() {
 #[test]
 fn a_placed_join_goes_out_joined() {
 	let max = Some(Duration::from_secs(2));
-	let join = track::Range::from(crate::track::Start::Live {
-		min: Some(Duration::from_millis(40)),
-		max,
-	});
+	let join = track::Range::from(crate::track::Start::live(max));
 	let mut placed = Subscription {
 		ranges: vec![join, join],
 		placed: [(1, 5)].into(),
@@ -8729,10 +8475,7 @@ fn a_placed_join_goes_out_joined() {
 		..lite::Range::OPEN
 	};
 	let live = lite::Range {
-		start: Some(lite::Anchor::Live {
-			min: Some(Duration::from_millis(40)),
-			max,
-		}),
+		start: Some(lite::Anchor::live(max)),
 		end: None,
 		..lite::Range::OPEN
 	};
@@ -8945,12 +8688,10 @@ async fn refresh_joins_coalesce_upstream() {
 		assert!(serving.poll(&h.serve, &kio::Waiter::noop()).is_pending());
 	};
 
-	// The deltas outweigh the first frame, so every join asks for group 1. Each joins
-	// after another track's answer, so the joins differ in the tick they wait past.
+	// The deltas outweigh the first frame, so every join asks for group 1.
 	arrive(&serving, 0);
 	let mut joins = Vec::new();
 	for _ in 0..8 {
-		crate::model::track::answer_elsewhere();
 		joins.push(track.subscribe(None).await.unwrap());
 		assert!(serving.poll(&h.serve, &kio::Waiter::noop()).is_pending());
 	}
@@ -8961,15 +8702,13 @@ async fn refresh_joins_coalesce_upstream() {
 	arrive(&serving, 1);
 	joins.push(track.subscribe(None).await.unwrap());
 	assert!(serving.poll(&h.serve, &kio::Waiter::noop()).is_pending());
-	// The join's range goes out first, restating the request already sent.
-	assert_eq!(wanted(&h), [1, 1], "a join's refresh waits on its answer");
-	answer(&mut serving, 1);
-	assert_eq!(wanted(&h), [1, 1, 2], "the requested group re-arms the next request");
+	// The range the first joins were answered for places this one, so it waits on nothing.
+	assert_eq!(wanted(&h), [1, 2], "the requested group re-arms the next request");
 
 	// A parameter change restates the pending wanted group rather than clearing it.
 	let _urgent = track.subscribe(Subscription::default().prioritized(9)).await.unwrap();
 	assert!(serving.poll(&h.serve, &kio::Waiter::noop()).is_pending());
-	assert_eq!(wanted(&h), [1, 1, 2, 2], "every update restates the wanted group");
+	assert_eq!(wanted(&h), [1, 2, 2], "every update restates the wanted group");
 }
 
 /// A refresh asked before the upstream edge is known stays unsent: no SUBSCRIBE_UPDATE can

@@ -726,6 +726,29 @@ export interface SkipRunCursor {
 	pop(): Run | undefined;
 }
 
+/**
+ * The oldest group a lite-07 upstream said it holds, answering its live ranges that reach back.
+ * Mirrors the Rust `Oldest`.
+ */
+export interface Oldest {
+	group: bigint;
+	/**
+	 * The last time those ranges reach, undefined while one follows the live edge. A reader past it
+	 * waits for an answer of its own, which names the edge its groups are judged against.
+	 */
+	through?: bigint;
+}
+
+/**
+ * How far the live ranges a lite-07 upstream answered bring what is published next, so the latest
+ * group a copy knows of is the publisher's: one fed bounded history alone stops hearing of it. Mirrors
+ * the Rust `Latest`.
+ */
+export interface Latest {
+	/** The last time those ranges reach, undefined while one never ends. */
+	through?: bigint;
+}
+
 /** What a resumed reader's {@link ResumeSource} sees of the subscriber it serves. */
 export interface ResumeShell {
 	/** Whether a containing front judged this arrival stale on another copy. */
@@ -736,11 +759,6 @@ export interface ResumeShell {
 	reoffer(budget: () => Budget): boolean;
 	/** The reader's own preferences, mirrored into every copy it subscribes. */
 	readonly subscription: Getter<Subscription | undefined>;
-	/**
-	 * The join tick each of the reader's ranges was added at, in order, 0 for one that doesn't join
-	 * live: each copy it asks takes an answer recorded since (see `hooks.stampSubscriber`).
-	 */
-	since(): readonly number[];
 	/**
 	 * Whether the reader's ranges last changed by a retune alone, each live join kept where it joined
 	 * under another max: each copy then retunes its own in place, and otherwise is asked whole,
@@ -1441,8 +1459,9 @@ interface Hooks {
 	 * `track.ts`. A null `start` resolves an empty range; without `start`, the SUBSCRIBE still
 	 * waits on its START, as the Rust `request_start`. Only after {@link receiveTrack}: the start
 	 * is that subscription's, and ends with it. `resolved` marks a start the publisher placed
-	 * itself, as the Rust `start_resolved`: every older group stays fillable. `restated` marks a
-	 * start its publisher has since placed afresh, as {@link restateTrack} does.
+	 * itself, as the Rust `start_resolved`: every older group stays fillable. `limited` marks one
+	 * asked under a max age, below which a wider reader may find more, as the Rust `start_limited`.
+	 * `restated` marks a start its publisher has since placed afresh, as {@link restateTrack} does.
 	 * A wire with per-range STARTs also supplies the spans its demand ranges can deliver.
 	 */
 	startTrack: (
@@ -1451,6 +1470,7 @@ interface Hooks {
 			start?: bigint | null;
 			requested?: bigint;
 			resolved?: boolean;
+			limited?: boolean;
 			restated?: boolean;
 			feed?: readonly Run[];
 		},
@@ -1475,11 +1495,12 @@ interface Hooks {
 	 */
 	startsAtKeys: (producer: Producer) => void;
 	/**
-	 * Have a received copy's readers place a live join only where its upstream answered a range
-	 * asking it (see `answerJoin`), for a wire whose ranges carry each join and report where each
-	 * starts. Mirrors the Rust `track::Producer::answers_joins`; assigned by `track.ts`.
+	 * Have a lite-07 copy learn from its upstream alone where the live feed is, by
+	 * {@link answerEdge}, which group is the latest, by {@link reportLatest}, and which is the oldest, by
+	 * {@link reportOldest}: a reader's live join waits for whichever it needs. Mirrors the Rust `track::Producer::await_edge`; assigned by
+	 * `track.ts`.
 	 */
-	answersJoins: (producer: Producer) => void;
+	awaitEdge: (producer: Producer) => void;
 	/**
 	 * Record where the upstream publisher started each of a lite-07 copy's live history ranges, as
 	 * `[time, start]` by the time each asked from (0 for the oldest group), `start` undefined for one
@@ -1491,30 +1512,19 @@ interface Hooks {
 	 */
 	timeStarts: (producer: Producer, starts: Iterable<readonly [bigint, bigint | undefined]>) => void;
 	/**
-	 * Record how the upstream publisher answered the range `id` of a lite-07 copy asking the live join
-	 * `min` milliseconds behind the live edge through the time `end`: at group `start`, or undefined
-	 * for nothing to deliver, asked under at most `budget` milliseconds ({@link NO_MAX_DELAY} for no
-	 * limit). It replaces that range's earlier answer, and places every reader of that join that began
-	 * waiting before now, within the budget. Returns the tick it was recorded at. Mirrors the Rust
-	 * `track::Producer::answer_join`; assigned by `track.ts`.
+	 * Record the oldest group the upstream publisher said it holds, as it answered a live range of a
+	 * lite-07 copy reaching back past every group: where a reader's live join starts. Undefined while
+	 * no live range that was answered does, so one waits. Mirrors the Rust
+	 * `track::Producer::report_oldest`; assigned by `track.ts`.
 	 */
-	answerJoin: (
-		producer: Producer,
-		id: bigint,
-		min: number | null,
-		end: bigint | undefined,
-		start: bigint | undefined,
-		budget: number,
-	) => number;
+	reportOldest: (producer: Producer, oldest: Oldest | undefined) => void;
 	/**
-	 * Forget the answers of the ranges `keep` rejects, by Range ID and the live join each answered: no
-	 * live range asks that join under that ID any more, so its answer is no subscriber's to judge.
-	 * Mirrors the Rust `track::Producer::retain_joins`; assigned by `track.ts`.
+	 * Record how far the live ranges of a lite-07 copy that its upstream answered follow the live edge,
+	 * once the largest each named is recorded: a reader's live join they cover starts at the latest group
+	 * the copy knows of. Undefined while none does, so one waits. Mirrors the Rust
+	 * `track::Producer::report_latest`; assigned by `track.ts`.
 	 */
-	retainJoins: (
-		producer: Producer,
-		keep: (id: bigint, min: number | null, end: bigint | undefined) => boolean,
-	) => void;
+	reportLatest: (producer: Producer, latest: Latest | undefined) => void;
 	/** Mint a track {@link Request}; assigned by `track.ts`. */
 	makeRequest: (options: TrackRequestOptions) => Request;
 	/** Detach cancellation and assign a queued request to its handler. */
@@ -1759,12 +1769,6 @@ interface Hooks {
 	 * settled. Mirrors the Rust `Subscriber::restate`. Assigned by `track.ts`.
 	 */
 	restateSubscriber: (subscriber: Subscriber, subscription: Subscription) => void;
-	/**
-	 * Note each of a subscriber's live join ranges keyed in `since` as added at its tick instead: a
-	 * front's reader stamps each copy it asks with the tick it added the range at, so an answer the
-	 * copy recorded since places it. Mirrors the Rust `Preferences::stamp`. Assigned by `track.ts`.
-	 */
-	stampSubscriber: (subscriber: Subscriber, since: Iterable<readonly [bigint, number]>) => void;
 	/**
 	 * A subscriber's preferences, whose scalars and revision read without materializing every
 	 * range as {@link Subscriber.subscription} does. Assigned by `track.ts`.

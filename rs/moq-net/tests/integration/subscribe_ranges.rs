@@ -45,10 +45,7 @@ fn write_group(track: &moq_net::track::Producer, key: u64) {
 
 /// A live join at the latest group.
 fn live() -> Subscription {
-	Subscription::default().with_ranges([Range::from(Start::Live {
-		min: Some(Duration::ZERO),
-		max: Some(std::time::Duration::ZERO),
-	})])
+	Subscription::default().with_ranges([Range::from(Start::LATEST)])
 }
 
 /// The next group's key, or `None` once the track ends or nothing arrives in time.
@@ -234,14 +231,7 @@ async fn a_live_viewer_asks_lite07_upstream_for_the_live_edge() {
 			.expect("no subscriber appeared")
 			.unwrap();
 		let asked = track.subscription().expect("the publisher holds the demand").ranges;
-		assert_eq!(
-			asked,
-			[Range::from(Start::Live {
-				min: Some(Duration::ZERO),
-				max: Some(std::time::Duration::ZERO)
-			})],
-			"relay={relay}: a live join"
-		);
+		assert_eq!(asked, [Range::from(Start::LATEST)], "relay={relay}: a live join");
 		drop((track, sessions, relay_origin, subscriber, broadcast, publisher));
 	}
 }
@@ -352,27 +342,15 @@ async fn initial_mixed_ranges_keep_the_absolute_history() {
 				let fixture = range_fixture_version(version, relay).await;
 				let mut _finished = None;
 				if finished {
-					// Warmed at the live edge only: an unbounded `with_max` would read from the oldest.
-					let live_only = Subscription::default()
-						.with_ranges([Range::from(Start::Live {
-							min: Some(Duration::ZERO),
-							max: None,
-						})])
-						.with_max(None);
+					// Warmed at the live edge only.
+					let live_only = Subscription::default().with_ranges([Range::from(Start::LATEST)]);
 					let mut warm = subscribe(&fixture.remote, live_only).await;
 					assert_eq!(next(&mut warm).await, Some(5));
 					_finished = Some(fixture.track.clone().finish().unwrap());
 					assert_eq!(next(&mut warm).await, None);
 				}
-				let subscription = Subscription::default()
-					.with_ranges([
-						support::keys(1..2),
-						Range::from(Start::Live {
-							min: Some(Duration::ZERO),
-							max: None,
-						}),
-					])
-					.with_max(None);
+				let subscription =
+					Subscription::default().with_ranges([support::keys(1..2), Range::from(Start::LATEST)]);
 				let mut reader = subscribe(&fixture.remote, subscription).await;
 				let mut got = Vec::new();
 				for _ in 0..2 {
@@ -700,12 +678,9 @@ async fn draft22_cold_widening_finishes_the_largest_group() {
 			// groups too.
 			let narrowed = match start {
 				0 => support::keys(future..),
-				// The copy holds a group, so its live SUBSCRIBE still covers the narrowing, and
-				// the publisher serves that as a live join.
-				1 => Range::from(Start::Live {
-					min: Some(Duration::ZERO),
-					max: None,
-				}),
+				// The copy holds group 0, so its live SUBSCRIBE still covers the narrowing, and
+				// the publisher serves that as a live join, kept at the group it joined at.
+				1 => support::keys(0..),
 				// The last widening asked from group 1. This narrowing asks from group 3, past
 				// every group written, and a time start there resolves to the newest group,
 				// which covers that time until a later one starts: still from group 1.
@@ -904,13 +879,7 @@ async fn holes_through_a_relay(version: &str, budget: Option<Duration>) {
 			&fixture.remote,
 			Subscription::default()
 				.with_max(budget)
-				.with_ranges([
-					keys(0..8),
-					Range::from(Start::Live {
-						min: Some(Duration::ZERO),
-						max: Some(std::time::Duration::ZERO),
-					}),
-				])
+				.with_ranges([keys(0..8), Range::from(Start::LATEST)])
 				.ordered(order),
 		)
 		.await;

@@ -402,7 +402,7 @@ async fn audio_groups_carry_one_hundred_milliseconds() {
 			.subscribe(
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(1)),
+						min: None,
 						max: Some(Duration::from_secs(1)),
 					},
 				)
@@ -804,7 +804,7 @@ async fn an_opaque_pad_ignores_the_media_container_and_publishes_raw_bytes() {
 		.subscribe(
 			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 				moq_net::track::Start::Live {
-					min: Some(std::time::Duration::from_secs(1)),
+					min: None,
 					max: Some(std::time::Duration::from_secs(1)),
 				},
 			)]),

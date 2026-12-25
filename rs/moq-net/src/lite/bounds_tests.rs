@@ -48,7 +48,7 @@ impl Add {
 		match self {
 			Self::Open => vec![Range::OPEN],
 			Self::Live => vec![Range {
-				start: Some(Anchor::Live { min: None, max: None }),
+				start: Some(Anchor::live(None)),
 				..Range::OPEN
 			}],
 		}

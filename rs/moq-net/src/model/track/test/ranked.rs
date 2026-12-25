@@ -4,7 +4,7 @@ use super::*;
 
 /// A live join newest first, stale after a second, over the whole history oldest first.
 fn live_over_history(producer: &Producer) -> Subscriber {
-	let live = Range::from(Start::within(Duration::from_secs(1))).with_priority(9);
+	let live = Range::from(Start::live(Some(Duration::from_secs(1)))).with_priority(9);
 	let history = Range::ALL.with_priority(1).with_order(Order::Ascending);
 	producer.subscribe(Subscription::default().with_ranges([live, history]))
 }

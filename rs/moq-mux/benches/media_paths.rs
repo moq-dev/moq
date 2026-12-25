@@ -119,7 +119,7 @@ impl Target {
 fn read(broadcast: &moq_net::broadcast::Producer, name: &str) -> Vec<(bool, moq_net::frame::Frame)> {
 	RUNTIME.block_on(async {
 		let range = moq_net::track::Range::from(moq_net::track::Start::Live {
-			min: Some(RECORDING),
+			min: None,
 			max: Some(RECORDING),
 		});
 		let mut track = broadcast

@@ -229,6 +229,37 @@ test("a bucket reader refuses a bucket no track name could carry", () => {
 	origin.close();
 });
 
+// Mirrors the Rust `outcomes_start_at_the_latest_group_and_skip_none_after`.
+test("outcomes start at the latest group and skip none after", async () => {
+	onTestFinished(new Manual().install().close);
+	const origin = new Origin.Producer();
+	const broadcast = origin.route(Path.from(".stats/node/a")).broadcast;
+	const track = defined(
+		broadcast.createTrack("acme/outcomes.json", { timescale: Time.Timescale.MILLI, maxAge: null }),
+	);
+	const publish = (at: number) => {
+		const payload = new Json.Stream.Encoder().encode({ type: "refused", at, reason: "forbidden", endpoint: null });
+		track.appendGroup({ timestamp: Time.Timestamp.fromMillis(at), payload }).finish();
+	};
+	for (const retained of [0, 1000, 2000]) publish(retained);
+	const reader = new Consumer(broadcast.consume()).outcomes("acme");
+	expect(await reader.next()).toMatchObject({ at: 2000 });
+	const later = [3000, 4000, 5000, 60_000];
+	for (const at of later) publish(at);
+	for (const at of later) expect(await reader.next()).toMatchObject({ at });
+	const pending = reader.next();
+	reader.close();
+	expect(await pending).toBeUndefined();
+
+	// Closed before the track names a group.
+	const empty = new Consumer(broadcast.consume()).outcomes("empty");
+	defined(broadcast.createTrack("empty/outcomes.json"));
+	const waiting = empty.next();
+	empty.close();
+	expect(await waiting).toBeUndefined();
+	origin.close();
+});
+
 test("outcomes preserve distinct records across groups", async () => {
 	onTestFinished(new Manual().install().close);
 	const origin = new Origin.Producer();

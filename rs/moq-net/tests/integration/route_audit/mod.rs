@@ -15,7 +15,6 @@ mod domains;
 mod failures;
 mod ingest;
 
-use crate::WithMax as _;
 use crate::path_routes::{DEBOUNCE, HOLD, cut, land, lite07};
 use crate::route_change::{produce_origin, timed};
 use crate::support;
@@ -359,16 +358,20 @@ impl Reader {
 				// From the live edge, and never skipping a group however late. Oldest first, so a
 				// backlog held across a failure reads in key order, as the report counts it.
 				let prefs = track::Subscription::default()
-					.with_ranges([track::Range::from(track::Start::Live {
-						min: Some(Duration::ZERO),
-						max: None,
-					})])
-					.with_max(Duration::from_secs(60))
+					.with_ranges([track::Range::from(track::Start::LATEST)])
 					.ordered(track::Order::Ascending);
 				let Ok(mut sub) = broadcast.track(TRACK).unwrap().subscribe(prefs).await else {
 					continue;
 				};
+				let mut joined = false;
 				while let Ok(Some(mut group)) = sub.recv_group().await {
+					if !std::mem::replace(&mut joined, true) {
+						let from = track::Range::from(track::Start::Time(group.start));
+						let pinned = track::Subscription::default().with_ranges([from]);
+						if sub.update(pinned.ordered(track::Order::Ascending)).is_err() {
+							break;
+						}
+					}
 					while let Ok(Some(frame)) = group.read_frame().await {
 						let text = String::from_utf8(frame.payload.to_vec()).unwrap();
 						let [tag, key, micros] = text.splitn(3, ':').collect::<Vec<_>>()[..] else {

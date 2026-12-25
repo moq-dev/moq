@@ -246,3 +246,41 @@ async fn bucket_drains_active_run_before_switch_and_listing_error() {
 	));
 	assert!(bucket.next().await.unwrap().is_none());
 }
+
+/// An outcome reader starts at the latest group, never those published before it, and then keeps
+/// every later one however far it falls behind.
+#[tokio::test(start_paused = true)]
+async fn outcomes_start_at_the_latest_group_and_skip_none_after() {
+	let broadcast = moq_net::broadcast::Info::new().produce();
+	let track = broadcast
+		.create_track("acme/outcomes.json", timed().with_max_age(None))
+		.unwrap();
+	let publish = |at: u64| {
+		let record = serde_json::json!({"type": "refused", "at": at, "reason": "forbidden", "endpoint": null});
+		let payload = moq_json::stream::Encoder::new(Default::default())
+			.encode(&record)
+			.unwrap();
+		let group = track
+			.append_group(Frame::new(Timestamp::from_millis(at).unwrap(), payload))
+			.unwrap();
+		group.finish().unwrap();
+	};
+	let at = |record| match record {
+		Some(crate::Outcome::Refused { at, .. }) => at,
+		record => panic!("expected a refusal: {record:?}"),
+	};
+	for retained in [0, 1000, 2000] {
+		publish(retained);
+	}
+	let mut reader = Consumer::new(broadcast.consume())
+		.outcomes(Path::from_static("acme"))
+		.unwrap();
+	assert_eq!(at(reader.next().await.unwrap()), 2000);
+	let later = [3000, 4000, 5000, 60_000];
+	for key in later {
+		publish(key);
+	}
+	for key in later {
+		assert_eq!(at(reader.next().await.unwrap()), key);
+	}
+}

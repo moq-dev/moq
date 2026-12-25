@@ -1101,12 +1101,9 @@ async fn a_live_filter_joins_at_a_reported_group_still_in_flight() {
 					// The report names no Object ID, and the held group is no longer the largest.
 					assert_eq!(subscribe_ok(&h.log, version).largest, None, "{case}");
 					let asked = h.track.subscription().expect("subscribed").ranges;
-					let live = track::Start::Live {
-						min: Some(Duration::ZERO),
-						max: None,
-					};
+					let live = [track::Start::LATEST, track::Start::Time(9)];
 					assert!(
-						asked.iter().all(|range| range.start == live),
+						asked.iter().all(|range| live.contains(&range.start)),
 						"{case}: asked upstream for {asked:?}"
 					);
 
@@ -1222,12 +1219,8 @@ async fn a_live_filter_before_the_upstream_answers_stays_live() {
 				}
 				assert_eq!(subscribe_ok(&h.log, version).largest, None, "{case}");
 				let asked = h.track.subscription().expect("subscribed").ranges;
-				let live = track::Start::Live {
-					min: Some(Duration::ZERO),
-					max: None,
-				};
 				assert!(
-					asked.iter().all(|range| range.start == live),
+					asked.iter().all(|range| range.start == track::Start::LATEST),
 					"{case}: asked upstream for {asked:?}"
 				);
 			}

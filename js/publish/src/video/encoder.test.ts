@@ -14,7 +14,7 @@ import { type Config, Encoder } from "./encoder.ts";
 
 // A live join reaching `ms` back, whose groups stay wanted that long.
 const within = (ms: number): Moq.Track.Subscription => ({
-	ranges: [{ start: { live: { min: Duration.millis(ms), max: Duration.millis(ms) } } }],
+	ranges: [{ start: { live: { min: null, max: Duration.millis(ms) } } }],
 });
 
 // A probe chunk's bytes: an Annex B start code, which the probe requires of H.264 and HEVC.

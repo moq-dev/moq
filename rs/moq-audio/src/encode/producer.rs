@@ -1291,21 +1291,17 @@ impl Finished {
 }
 
 /// How far back a subscription wants retained audio replayed. A live join
-/// ([`Start::Live`](moq_net::track::Start::Live) with no end) starts its lag behind the live edge,
-/// which a player states as its playout delay plus the codec's warmup, bounded by the join's own
-/// max, so when every range is one the furthest of those bounds it. A join with no lag limit, as
-/// every join before moq-lite-07 is, starts from the oldest group but drops anything older than its
-/// max, so its max alone bounds it. Any other range is history, such as one from the oldest group
-/// (as moq-transport carries every join), which wants everything kept, as does a join bounded by
-/// neither: `None` leaves the retention.
+/// ([`Start::Live`](moq_net::track::Start::Live) with no end) reaches its max age behind the live
+/// edge, so when every range is one the furthest of those bounds it. Any other range is history,
+/// such as one from the oldest group (as moq-transport carries every join), which wants everything
+/// kept, as does a join with no max age: `None` leaves the retention.
 #[cfg(any(feature = "capture", test))]
 fn replay_budget(subscription: &moq_net::track::Subscription) -> Option<std::time::Duration> {
 	let joins: Option<Vec<std::time::Duration>> = subscription
 		.ranges
 		.iter()
 		.map(|range| match (range.start, range.end) {
-			// Unbounded by both, it wants everything kept.
-			(moq_net::track::Start::Live { min, max }, None) => min.into_iter().chain(max).min(),
+			(moq_net::track::Start::Live { max, .. }, None) => max,
 			_ => None,
 		})
 		.collect();
@@ -1645,7 +1641,7 @@ mod tests {
 			.subscribe(
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(1)),
+						min: None,
 						max: Some(Duration::from_secs(1)),
 					},
 				)]),
@@ -1772,46 +1768,23 @@ mod tests {
 
 	/// Replayed groups reach the track as fresh arrivals, so only the encoder can tell they are old:
 	/// a live viewer rejoining after seconds idle would otherwise receive all of them first. A live
-	/// join states how far back it plays as its lag, which bounds the replay however far its max
-	/// reaches, and its max bounds the replay however far its lag reaches, as with a join a wire
-	/// before lite-07 makes of its one max age.
+	/// join's max age bounds the replay, whatever its deprecated `min` states.
 	#[tokio::test(start_paused = true)]
 	async fn demand_replays_only_the_history_its_live_join_wants() {
-		let budget = Duration::from_millis(130);
-		let long = Duration::from_secs(10);
-		for (min, max) in [(budget, long), (long, budget)] {
+		let max = Some(Duration::from_millis(130));
+		for min in [None, Some(Duration::ZERO), Some(Duration::from_secs(10))] {
 			replays_from(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(min),
-						max: Some(max),
-					},
-				)]),
+				moq_net::track::Subscription::default()
+					.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Live { min, max })]),
 				143,
 			)
 			.await;
 		}
 	}
 
-	/// A join with no lag limit, as one before moq-lite-07 is, starts from the oldest group but drops
-	/// anything older than its max, so its max alone bounds the replay.
+	/// A join with no max age drops nothing, so it replays the whole retention.
 	#[tokio::test(start_paused = true)]
-	async fn a_join_with_no_lag_limit_replays_its_max() {
-		replays_from(
-			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-				moq_net::track::Start::Live {
-					min: None,
-					max: Some(Duration::from_millis(130)),
-				},
-			)]),
-			143,
-		)
-		.await;
-	}
-
-	/// A join bounded by neither lag nor max drops nothing, so it replays the whole retention.
-	#[tokio::test(start_paused = true)]
-	async fn a_join_bounded_by_neither_replays_the_whole_retention() {
+	async fn a_join_with_no_max_age_replays_the_whole_retention() {
 		replays_from(
 			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 				moq_net::track::Start::Live { min: None, max: None },
@@ -1922,7 +1895,7 @@ mod tests {
 			.subscribe(
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(60)),
+						min: None,
 						max: Some(Duration::from_secs(60)),
 					},
 				)]),
@@ -1972,7 +1945,7 @@ mod tests {
 			.subscribe(
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(60)),
+						min: None,
 						max: Some(Duration::from_secs(60)),
 					},
 				)]),
@@ -2069,7 +2042,7 @@ mod tests {
 			.subscribe(
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(60)),
+						min: None,
 						max: Some(Duration::from_secs(60)),
 					},
 				)]),
@@ -2442,7 +2415,7 @@ mod tests {
 					.subscribe(
 						moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 							moq_net::track::Start::Live {
-								min: Some(Duration::from_secs(60)),
+								min: None,
 								max: Some(Duration::from_secs(60)),
 							},
 						)]),
@@ -2511,7 +2484,7 @@ mod tests {
 					.subscribe(
 						moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 							moq_net::track::Start::Live {
-								min: Some(Duration::from_secs(60)),
+								min: None,
 								max: Some(Duration::from_secs(60)),
 							},
 						)]),
@@ -2589,7 +2562,7 @@ mod tests {
 				.subscribe(
 					moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 						moq_net::track::Start::Live {
-							min: Some(Duration::from_secs(1)),
+							min: None,
 							max: Some(Duration::from_secs(1)),
 						},
 					)]),
@@ -2804,7 +2777,7 @@ mod tests {
 			.subscribe(
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(60)),
+						min: None,
 						max: Some(Duration::from_secs(60)),
 					},
 				)]),
@@ -2942,7 +2915,7 @@ mod tests {
 			.subscribe(
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(60)),
+						min: None,
 						max: Some(Duration::from_secs(60)),
 					},
 				)]),
@@ -3106,7 +3079,7 @@ mod tests {
 				.subscribe(
 					moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 						moq_net::track::Start::Live {
-							min: Some(Duration::from_secs(1)),
+							min: None,
 							max: Some(Duration::from_secs(1)),
 						},
 					)]),
@@ -3155,7 +3128,7 @@ mod tests {
 				.subscribe(
 					moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 						moq_net::track::Start::Live {
-							min: Some(Duration::from_secs(1)),
+							min: None,
 							max: Some(Duration::from_secs(1)),
 						},
 					)]),
@@ -3276,7 +3249,7 @@ mod tests {
 				.subscribe(
 					moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 						moq_net::track::Start::Live {
-							min: Some(Duration::from_secs(1)),
+							min: None,
 							max: Some(Duration::from_secs(1)),
 						},
 					)]),
@@ -3338,7 +3311,7 @@ mod tests {
 				.subscribe(
 					moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 						moq_net::track::Start::Live {
-							min: Some(Duration::from_secs(1)),
+							min: None,
 							max: Some(Duration::from_secs(1)),
 						},
 					)]),
@@ -3430,7 +3403,7 @@ mod tests {
 			.subscribe(
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(1)),
+						min: None,
 						max: Some(Duration::from_secs(1)),
 					},
 				)]),
@@ -3487,7 +3460,7 @@ mod tests {
 			.subscribe(
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(1)),
+						min: None,
 						max: Some(Duration::from_secs(1)),
 					},
 				)]),
@@ -3562,7 +3535,7 @@ mod tests {
 			.subscribe(
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(1)),
+						min: None,
 						max: Some(Duration::from_secs(1)),
 					},
 				)]),

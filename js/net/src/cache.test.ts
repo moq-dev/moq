@@ -5,7 +5,7 @@ import * as cache from "./cache.ts";
 import { defined } from "./defined.test-util.ts";
 import { Skipped, StreamCode } from "./error.ts";
 import { dropHole, hooks, staleHole } from "./internal.ts";
-import { withMax } from "./subscription.test-util.ts";
+import { superseding, withMax } from "./subscription.test-util.ts";
 import { Timestamp } from "./time.ts";
 import { Producer as TrackProducer } from "./track.ts";
 
@@ -89,7 +89,7 @@ test("the sweep expires idle groups across tracks without a write", async () => 
 
 // Every run a fresh reader of `producer` is told was given up: what the track still holds.
 function dropsHeld(producer: TrackProducer, max: Duration | null = null): bigint[] {
-	const reader = producer.subscribe(withMax({ delay: { max } }));
+	const reader = producer.subscribe(max === Duration.ZERO ? superseding() : withMax({ delay: { max } }));
 	const held: bigint[] = [];
 	for (let run = hooks.tryDrop(reader); run; run = hooks.tryDrop(reader)) held.push(run.start);
 	reader.close();
@@ -873,7 +873,7 @@ for (const [when, elapsed] of [
 			hooks.proveTrack(producer);
 			hooks.startTrack(producer, { start: 0n, resolved: true });
 			const requests = producer.requests();
-			const narrow = producer.subscribe(withMax({ delay: { max: Duration.ZERO } }));
+			const narrow = producer.subscribe(superseding());
 			hooks.dropTrackGroups(producer, 0n, 1n, staleHole(0));
 			hooks.createEmpty(producer, 1n).finish();
 			expect(hooks.tryDrop(narrow)).toMatchObject({ start: 0n, end: 1n, reason: "old" });

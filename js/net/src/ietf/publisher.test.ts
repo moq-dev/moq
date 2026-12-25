@@ -27,11 +27,10 @@ import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { Front } from "../resume.ts";
 import { Cursor, Reader, Stream, Writer } from "../stream.ts";
-import { topPolicy } from "../subscription.test-util.ts";
+import { LATEST, topPolicy } from "../subscription.test-util.ts";
 import { Timescale, Timestamp } from "../time.ts";
 import type { Producer as TrackProducer } from "../track.ts";
 import { unwanted } from "../util/demand.ts";
-import { liveMillis } from "../window.ts";
 import { wireOf } from "../wire.ts";
 import type * as Cluster from "./cluster.ts";
 import { ObjectDatagram } from "./datagram.ts";
@@ -627,11 +626,11 @@ test("a SUBSCRIBE withdrawn during setup releases its demand on every draft", as
 	}
 });
 
-// moq-transport states no Min Age, so a live SUBSCRIBE asks its track for a live join with none,
-// before and after the edge resolves: the oldest or a time start would have an on-demand
-// publisher, or a relay's route, replay what it retains. Mirrors the Rust
+// moq-transport joins at the latest group, so a live SUBSCRIBE asks its track for just that, then from
+// where it was placed: the oldest group, or a time start before the edge resolves, would have an
+// on-demand publisher, or a relay's route, replay what it retains. Mirrors the Rust
 // `a_moq_transport_live_join_asks_the_route_for_no_backlog`.
-test("a live SUBSCRIBE asks its track for a live join with no Min Age", async () => {
+test("a live SUBSCRIBE asks its track for no backlog", async () => {
 	for (const version of IETF_VERSIONS) {
 		const fx = fixture(version);
 		const client = await Stream.open(fx.pair.client, { version });
@@ -658,19 +657,15 @@ test("a live SUBSCRIBE asks its track for a live join with no Min Age", async ()
 			}),
 			server,
 		);
-		const asked = (track: TrackProducer) => {
-			const subscription = track.subscription.peek();
-			const range = subscription?.ranges?.[0];
-			return { count: subscription?.ranges?.length, live: range && liveMillis(range), end: range?.end };
-		};
-		const live = { count: 1, live: 0, end: undefined };
 		try {
 			const track = await accepted;
-			expect(asked(track)).toEqual(live);
+			expect(track.subscription.peek()?.ranges).toEqual([{ ...LATEST, priority: -1 }]);
 			expect(await client.reader.u53()).toBe(SubscribeOk.id);
 			const ok = await SubscribeOk.decode(client.reader, version);
 			expect(ok.largest?.groupId).toBe(1n);
-			expect(asked(track)).toEqual(live);
+			for (let i = 0; i < 100 && typeof track.subscription.peek()?.ranges?.[0]?.start === "object"; i++)
+				await yieldNow();
+			expect(track.subscription.peek()?.ranges).toEqual([{ start: 1n, priority: -1 }]);
 		} finally {
 			client.close();
 			fx.close();

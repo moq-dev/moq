@@ -20,7 +20,7 @@ import { createMockTransportPair } from "../mock.ts";
 import { lines } from "../open.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
-import { everyRange, topPolicy, withMax } from "../subscription.test-util.ts";
+import { everyRange, LATEST, topPolicy, withMax } from "../subscription.test-util.ts";
 import { Timescale, Timestamp } from "../time.ts";
 import type { FillGroups, Producer, Subscriber, Subscription } from "../track.ts";
 import { wireOf } from "../wire.ts";
@@ -148,10 +148,10 @@ test("copy fill: lite-07 fills below a start resolved from the budget, as far as
 	}
 });
 
-// A live join `ms` behind the newest frame, read in order.
+// A live join of every group within `ms` of the newest frame, read in order.
 function joining(ms: number): Subscription {
 	return everyRange(
-		{ ranges: [{ start: { live: { min: Duration.millis(ms), max: null } } }] },
+		{ ranges: [{ start: { live: { min: null, max: Duration.millis(ms) } } }] },
 		{ order: "ascending" },
 	);
 }
@@ -177,11 +177,11 @@ test("copy fill: lite-07 starts an oldest reader and a live join on one copy whe
 	const peer = await peers(Lite.ALPN_07, true);
 	try {
 		populateTimed(peer.track);
-		const live = peer.remote.track("video").subscribe(joining(1500));
 		const oldest = peer.remote.track("video").subscribe(WIDE);
-		// 1.5 s behind the newest frame at 4 s is 2.5 s, which the group from 2 s holds.
-		expect(sorted(await take(live, 3))).toEqual(timed(2_000n));
 		expect(sorted(await take(oldest, 5))).toEqual(timed(0n));
+		// 1.5 s behind the newest frame at 4 s is 2.5 s, which the group from 2 s holds.
+		const live = peer.remote.track("video").subscribe(joining(1500));
+		expect(sorted(await take(live, 3))).toEqual(timed(2_000n));
 		const origin = peer.track.subscribe(joining(1500));
 		expect(sorted(await take(origin, 3))).toEqual(timed(2_000n));
 		live.close();
@@ -193,7 +193,7 @@ test("copy fill: lite-07 starts an oldest reader and a live join on one copy whe
 });
 
 // A live join reaching back past what the copy holds can't be proven from its groups, so the copy
-// asks its upstream with a range of that lag, and the reader starts where the origin does.
+// asks its upstream with a range of that max age, and the reader starts where the origin does.
 test("copy fill: lite-07 asks upstream for a live join reaching back past what the copy holds", async () => {
 	const peer = await peers(Lite.ALPN_07, true);
 	try {
@@ -208,7 +208,7 @@ test("copy fill: lite-07 asks upstream for a live join reaching back past what t
 		expect(sorted(await take(far, 4))).toEqual(timed(1_000n));
 		const asked = peer.track.subscription.peek()?.ranges ?? [];
 		expect(
-			asked.some((range) => typeof range.start === "object" && range.start.live.min?.asMillis() === 2500),
+			asked.some((range) => typeof range.start === "object" && range.start.live.max?.asMillis() === 2500),
 		).toBe(true);
 		const origin = peer.track.subscribe(joining(2500));
 		expect(sorted(await take(origin, 4))).toEqual(timed(1_000n));
@@ -227,19 +227,16 @@ test("copy fill: lite-07 ends a live join answered empty", async () => {
 	const peer = await peers(Lite.ALPN_07, true);
 	try {
 		populateTimed(peer.track);
-		// 1 s behind the newest frame at 4 s is 3 s, past the range's end at 1 s.
-		const bounded = (): Subscription => ({
-			...joining(1000),
-			ranges: [{ start: { live: { min: Duration.millis(1000), max: null } }, end: 1_000n }],
-		});
+		// The latest group starts at 4 s, past the range's end at 1 s.
+		const bounded = (): Subscription => ({ ranges: [{ ...LATEST, end: 1_000n }] });
 		const origin = peer.track.subscribe(bounded());
 		expect(sorted(await take(origin, 1))).toEqual([]);
 		const relayed = peer.remote.track("video").subscribe(bounded());
 		expect(sorted(await take(relayed, 1))).toEqual([]);
-		// That empty answer places no reader whose range reaches past its end: one unbounded, with the
-		// same Min Age, joins where the origin does.
-		const open = peer.remote.track("video").subscribe(joining(1000));
-		expect(sorted(await take(open, 2))).toEqual(timed(3_000n));
+		// That empty answer places no reader whose range reaches past its end: one unbounded joins where
+		// the origin does.
+		const open = peer.remote.track("video").subscribe({ ranges: [LATEST] });
+		expect(sorted(await take(open, 1))).toEqual(timed(4_000n));
 		origin.close();
 		relayed.close();
 		open.close();
@@ -470,9 +467,7 @@ test("copy fill: a filled group stops downloading once every reader left or pass
 	try {
 		// A live reader keeps the copy up, and has read past group 0 before it lands. It never
 		// reads again, so the copy it still buffers is all that is left of it.
-		const reader = remote
-			.track("video")
-			.subscribe({ ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.ZERO } } }] });
+		const reader = remote.track("video").subscribe({ ranges: [LATEST] });
 		expect((await reader.ordered().nextGroup())?.start).toBe(1n);
 		const history = remote
 			.track("video")
@@ -538,9 +533,7 @@ test("copy fill: a filled group nobody holds any more stops downloading", async 
 	const remote = wireOf(client).consume(Path.from("room"));
 	try {
 		// A live reader keeps the copy up. It reads in order, so it lets go of what it passes.
-		const reader = remote
-			.track("video")
-			.subscribe({ ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.ZERO } } }] });
+		const reader = remote.track("video").subscribe({ ranges: [LATEST] });
 		const live = reader.ordered();
 		expect((await live.nextGroup())?.start).toBe(1n);
 		const history = remote
@@ -610,9 +603,7 @@ test("copy fill: a group reset to make room ends", async () => {
 	})();
 	const remote = wireOf(client).consume(Path.from("room"));
 	try {
-		const reader = remote
-			.track("video")
-			.subscribe({ ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.ZERO } } }] });
+		const reader = remote.track("video").subscribe({ ranges: [LATEST] });
 		const live = await reader.ordered().nextGroup();
 		expect(live?.start).toBe(2n);
 		expect(dec.decode((await live?.readFrame())?.payload)).toBe("live 2");

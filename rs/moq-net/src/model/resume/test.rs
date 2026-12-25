@@ -691,13 +691,8 @@ fn a_switch_asks_a_placed_live_join_with_its_max() {
 
 	let next = received_copy();
 	routes.serve(next.consume());
-	// The copy's aggregate, where a placed join's lag places nothing.
 	let asked = next.subscription().unwrap();
-	let placed = track::Start::Live {
-		min: Some(Duration::ZERO),
-		max: Some(HOUR),
-	};
-	assert_eq!(asked.ranges, [track::Range::from(placed)]);
+	assert_eq!(asked.ranges, [track::Range::from(track::Start::live(Some(HOUR)))]);
 	assert_eq!(asked.placed, [(0, 66)].into());
 	assert_eq!(asked.start(), Some(66));
 	assert_eq!(asked.max_age(), Some(HOUR));
@@ -4607,10 +4602,7 @@ fn a_history_range_added_beside_an_unbounded_one_keeps_its_backfill() {
 	let a = received_copy();
 	routes.serve(a.consume());
 	let join = Subscription::default().with_ranges([track::Range {
-		start: crate::track::Start::Live {
-			min: Some(Duration::from_secs(30)),
-			max: None,
-		},
+		start: crate::track::Start::LATEST,
 		end: None,
 		order: track::Order::Ascending,
 		..Default::default()
@@ -7038,19 +7030,16 @@ fn the_fronts_subscription_keeps_where_a_live_join_resolved() {
 		write(&a, sequence);
 	}
 	routes.serve(a.consume());
-	// A live join `back` behind the newest frame, a range of its own for each.
-	let join = |back| track::Start::Live {
-		min: Some(Duration::from_millis(back)),
-		max: None,
-	};
-	let ranges = |back| {
+	// A live join, a range of its own for each end.
+	let join = track::Start::live(None);
+	let ranges = |past: u64| {
 		Subscription::default().with_ranges([track::Range {
-			start: join(back),
-			end: Some(1_000_000 + back),
+			start: join,
+			end: Some(1_000_000 + past),
 			..Default::default()
 		}])
 	};
-	let preferences = track::Preferences::from(ranges(5));
+	let preferences = track::Preferences::from(ranges(0));
 	let mut sub = routes.consume().subscribe(preferences.clone(), None);
 	let mut record = Record::default();
 	let Poll::Ready(Ok(Some(candidate))) = sub.poll_peek_group(
@@ -7070,19 +7059,19 @@ fn the_fronts_subscription_keeps_where_a_live_join_resolved() {
 		let asked = routes.subscription(Subscription::default(), 1);
 		(asked.ranges[0].start, asked.placed.get(&0).copied())
 	};
-	// Resolved at 5, raised to 20, the largest group held, which the copy drains to.
-	assert_eq!(start(), (join(5), Some(20)));
+	// Resolved at 0, raised to 20, the largest group held, which the copy drains to.
+	assert_eq!(start(), (join, Some(20)));
 
 	// Changed, but not yet mirrored into the copies.
-	preferences.update(ranges(0)).unwrap();
-	assert_eq!(start(), (join(0), Some(20)));
+	preferences.update(ranges(1)).unwrap();
+	assert_eq!(start(), (join, Some(20)));
 
 	sub.mirror().sync();
 	let (b, _requests) = pending_copy();
 	routes.serve(b.consume());
-	assert_eq!(start(), (join(0), Some(20)));
-	preferences.update(ranges(3)).unwrap();
-	assert_eq!(start(), (join(3), None), "left for the copy to place");
+	assert_eq!(start(), (join, Some(20)));
+	preferences.update(ranges(2)).unwrap();
+	assert_eq!(start(), (join, None), "left for the copy to place");
 }
 
 /// A serving copy whose route failed places none of the ranges the reader changed since its
@@ -7096,20 +7085,16 @@ fn the_fronts_subscription_leaves_changed_ranges_past_a_failed_copy() {
 		write(&a, sequence);
 	}
 	routes.serve(a.consume());
-	let join = |back| track::Start::Live {
-		min: Some(Duration::from_millis(back)),
-		max: None,
-	};
-	let ranges = |back| {
+	let ranges = |past: u64| {
 		Subscription::default()
 			.with_ranges([track::Range {
-				start: join(back),
-				end: Some(1_000_000 + back),
+				start: track::Start::LATEST,
+				end: Some(1_000_000 + past),
 				..Default::default()
 			}])
 			.ordered(track::Order::Ascending)
 	};
-	let preferences = track::Preferences::from(ranges(5));
+	let preferences = track::Preferences::from(ranges(0));
 	let mut sub = routes.consume().subscribe(preferences.clone(), None);
 	let mut record = Record::default();
 	let Poll::Ready(Ok(Some(candidate))) = sub.poll_peek_group(
@@ -7121,18 +7106,18 @@ fn the_fronts_subscription_leaves_changed_ranges_past_a_failed_copy() {
 	) else {
 		panic!("a group to reserve")
 	};
-	assert_eq!(sub.take(candidate).unwrap().start, 5);
+	assert_eq!(sub.take(candidate).unwrap().start, 10);
 	let start = || {
 		let asked = routes.subscription(Subscription::default(), 1);
 		(asked.ranges[0].start, asked.placed.get(&0).copied())
 	};
-	assert_eq!(start(), (join(5), Some(10)));
+	assert_eq!(start(), (track::Start::LATEST, Some(10)));
 
 	a.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
 		.unwrap();
 	// Changed, but not yet mirrored into the copies.
-	preferences.update(ranges(3)).unwrap();
-	assert_eq!(start(), (join(3), None), "left for the next copy to place");
+	preferences.update(ranges(1)).unwrap();
+	assert_eq!(start(), (track::Start::LATEST, None), "left for the next copy to place");
 }
 
 /// The demand on a new copy starts a time range at the group the serving copy resolves it
@@ -7222,8 +7207,8 @@ fn the_fronts_subscription_starts_a_time_range_where_the_serving_copy_resolves_i
 }
 
 /// A live join the reader placed stays where it was placed after more edits than the
-/// change log holds, whether they leave the other ranges as they were or not: placing it
-/// afresh against the copy's cache now would pass over groups the reader still owes.
+/// change log holds, whether they leave the other ranges as they were or not, rather than
+/// moving to the copy's latest group now.
 #[test]
 fn a_placed_live_join_keeps_its_place_once_the_change_log_overflows() {
 	// Holds no group this test writes, so it changes only the ranges.
@@ -7240,10 +7225,7 @@ fn a_placed_live_join_keeps_its_place_once_the_change_log_overflows() {
 		}
 		routes.serve(a.consume());
 		let join = track::Range {
-			start: track::Start::Live {
-				min: Some(Duration::from_millis(5)),
-				max: None,
-			},
+			start: track::Start::LATEST,
 			end: Some(1_000_000),
 			..Default::default()
 		};
@@ -7266,7 +7248,7 @@ fn a_placed_live_join_keeps_its_place_once_the_change_log_overflows() {
 			};
 			sub.take(candidate).unwrap().start
 		};
-		assert_eq!(next(&mut sub), 5);
+		assert_eq!((next(&mut sub), sub.floor()), (10, Some(10)));
 		for sequence in 11..=20 {
 			write(&a, sequence);
 		}
@@ -7290,7 +7272,7 @@ fn a_placed_live_join_keeps_its_place_once_the_change_log_overflows() {
 			};
 			preferences.edit(add).unwrap();
 		}
-		assert_eq!(next(&mut sub), 6, "{left:?}: still placed at 5");
+		assert_eq!((next(&mut sub), sub.floor()), (20, Some(10)), "{left:?}");
 	}
 }
 
@@ -8651,24 +8633,16 @@ fn the_floor_outlives_the_first_copy() {
 	routes.serve(a.consume());
 	write(&a, 4);
 	write(&a, 5);
-	// One behind the newest frame, at 5.
-	let subscription = Subscription::default()
-		.with_ranges([track::Range::from(track::Start::Live {
-			min: Some(Duration::from_millis(1)),
-			max: Some(std::time::Duration::ZERO),
-		})])
-		.with_max(Duration::from_secs(10));
+	let subscription = Subscription::default().with_ranges([track::Range::from(track::Start::LATEST)]);
 	let mut sub = logical
 		.consume()
 		.subscribe(subscription)
 		.now_or_never()
 		.unwrap()
 		.unwrap();
-	let mut read = drain(&mut sub, false);
-	read.sort();
-	assert_eq!(read, [4, 5]);
-	assert_eq!(sub.floor(), Some(4));
-	assert_eq!(sub.next_in_range(0), Some(4));
+	assert_eq!(drain(&mut sub, false), [5]);
+	assert_eq!(sub.floor(), Some(5));
+	assert_eq!(sub.next_in_range(0), Some(5));
 
 	let b = copy();
 	routes.serve(b.consume());
@@ -8678,8 +8652,8 @@ fn the_floor_outlives_the_first_copy() {
 	let reader = readers[0].upgrade().unwrap();
 	assert_eq!(reader.lock().unwrap().copies.len(), 1, "the first copy was let go");
 	drop(readers);
-	assert_eq!(sub.floor(), Some(4));
-	assert_eq!(sub.next_in_range(0), Some(4));
+	assert_eq!(sub.floor(), Some(5));
+	assert_eq!(sub.next_in_range(0), Some(5));
 }
 
 #[test]
@@ -8921,7 +8895,7 @@ async fn a_skip_starting_a_gap_the_local_floor_keeps_out_ends_the_read() {
 	// A live join reaching back to the oldest group, so the reader's budget bounds how long
 	// a replaced copy is waited on.
 	let subscription = Subscription::default().with_ranges([track::Range {
-		start: track::Start::within(HOUR),
+		start: track::Start::live(Some(HOUR)),
 		end: Some(4),
 		..Default::default()
 	}]);
@@ -8964,7 +8938,7 @@ async fn a_skip_split_between_a_replaced_and_the_serving_copy_ends_the_read() {
 	// A live join reaching back to the oldest group, so the reader's budget bounds how long
 	// a replaced copy is waited on.
 	let subscription = Subscription::default().with_ranges([track::Range {
-		start: track::Start::within(HOUR),
+		start: track::Start::live(Some(HOUR)),
 		end: Some(5),
 		..Default::default()
 	}]);
@@ -9716,7 +9690,7 @@ async fn a_kept_out_key_above_a_finished_backfill_is_asked_from_itself() {
 	// A live join reaching back to the oldest group, so the reader's budget bounds how long
 	// a backfill is waited on.
 	let subscription = Subscription::default().with_ranges([track::Range {
-		start: track::Start::within(HOUR),
+		start: track::Start::live(Some(HOUR)),
 		end: Some(9),
 		..Default::default()
 	}]);
@@ -10071,7 +10045,7 @@ async fn a_late_skip_on_a_kept_copy_wakes_the_read() {
 	// A live join reaching back to the oldest group, so the reader's budget bounds how long
 	// a replaced copy is waited on.
 	let subscription = Subscription::default().with_ranges([track::Range {
-		start: track::Start::within(HOUR),
+		start: track::Start::live(Some(HOUR)),
 		end: Some(6),
 		..Default::default()
 	}]);
@@ -11106,13 +11080,8 @@ fn a_closed_front_ends_a_read_holding_a_group_its_join_never_placed() {
 	};
 	assert_eq!(next(&mut ordered).as_deref(), Some("group 0"));
 	assert_eq!(next(&mut ordered).as_deref(), Some("gap 1..2"));
-	let join = track::Range::from(crate::track::Start::Live {
-		min: Some(Duration::from_secs(60)),
-		max: None,
-	});
-	ordered
-		.update(Subscription::default().with_ranges([join]).with_max(None))
-		.unwrap();
+	let join = track::Range::from(crate::track::Start::LATEST);
+	ordered.update(Subscription::default().with_ranges([join])).unwrap();
 	logical.finish();
 	assert!(matches!(
 		ordered.poll_next_item(&kio::Waiter::noop()),
@@ -11297,7 +11266,7 @@ fn mirrored_tallies_match_a_walk() {
 				let new = range(&mut rng);
 				mirrored.retune(key, old.with_policy(new.policy()));
 			}
-			_ => mirrored.insert(key, range(&mut rng), Joining::default()),
+			_ => mirrored.insert(key, range(&mut rng), None),
 		}
 		let ranges = mirrored.ranges().values();
 		assert_eq!(

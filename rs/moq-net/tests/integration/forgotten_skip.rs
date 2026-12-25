@@ -86,10 +86,7 @@ async fn read_back(groups: u64) -> usize {
 	append(&source, FIRST);
 
 	// Both relays follow the live edge throughout.
-	let live = Range::from(Start::Live {
-		min: Some(Duration::ZERO),
-		max: Some(Duration::ZERO),
-	});
+	let live = Range::from(Start::LATEST);
 	let _feed0 = subscribe(&relay0, live).await;
 	let mut newest = FIRST;
 	let mut beat = async || {

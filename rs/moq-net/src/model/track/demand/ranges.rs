@@ -8,9 +8,8 @@
 //! do over starts. A treap keeps each subtree's sum and lowest running sum, so a change
 //! touches two boundaries and asks one range-minimum question, whatever else the audience
 //! holds. Ranges with no time start can't be placed on that line and are counted by value
-//! instead: live joins by lag and end under the largest `max` among them, since where a join
-//! lands doesn't depend on it, and ranges from the oldest group under the furthest end, which
-//! takes in the rest.
+//! instead: live joins by end under the largest `max` among them, whose groups take in the
+//! rest's, and ranges from the oldest group under the furthest end, which does too.
 //!
 //! Across policies a range is dropped only once ranges at policies
 //! [covering](Policy::covers) its own cover its span. Check only the larger of
@@ -96,11 +95,11 @@ impl Ranges {
 			Some(Shape::Oldest(end)) => {
 				above.any(|(_, (_, class))| class.open > 0 || class.oldest.range(end..).next().is_some())
 			}
-			Some(Shape::Join(join, budget)) => above.any(|(_, (_, class))| {
+			Some(Shape::Live(end, budget)) => above.any(|(_, (_, class))| {
 				class.open > 0
 					|| class
-						.joins
-						.get(&join)
+						.live
+						.get(&end)
 						.is_some_and(|budgets| budgets.range(budget..).next().is_some())
 			}),
 			Some(Shape::Time(start, end)) => {
@@ -142,8 +141,8 @@ struct Above {
 	runs: BTreeMap<u64, Option<u64>>,
 	/// The furthest end of a range from the oldest group.
 	oldest: Option<u64>,
-	/// Live joins by lag and end, under the widest budget.
-	joins: BTreeMap<(Option<Duration>, Option<u64>), Duration>,
+	/// Live joins by end, under the widest budget.
+	live: BTreeMap<Option<u64>, Duration>,
 }
 
 impl Above {
@@ -158,7 +157,7 @@ impl Above {
 				None => true,
 				Some(run) => end.is_some_and(|end| end <= *run),
 			}),
-			Shape::Join(join, budget) => self.joins.get(&join).is_some_and(|widest| *widest >= budget),
+			Shape::Live(end, budget) => self.live.get(&end).is_some_and(|widest| *widest >= budget),
 			Shape::Oldest(end) => self.oldest.is_some_and(|furthest| furthest >= end),
 		}
 	}
@@ -170,8 +169,8 @@ impl Above {
 				Shape::Empty => {}
 				Shape::Open => self.all = true,
 				Shape::Time(start, end) => self.span(start, end),
-				Shape::Join(join, budget) => {
-					let widest = self.joins.entry(join).or_default();
+				Shape::Live(end, budget) => {
+					let widest = self.live.entry(end).or_default();
 					*widest = (*widest).max(budget);
 				}
 				Shape::Oldest(end) => self.oldest = self.oldest.max(Some(end)),
@@ -212,8 +211,8 @@ struct Class {
 	time: Coverage,
 	/// Ranges from the oldest group with an end, by end: the furthest takes in the rest.
 	oldest: BTreeMap<u64, usize>,
-	/// Live joins by lag and end, each with the budgets its holders ask under.
-	joins: BTreeMap<(Option<Duration>, Option<u64>), BTreeMap<Duration, usize>>,
+	/// Live joins by end, each with the budgets its holders ask under.
+	live: BTreeMap<Option<u64>, BTreeMap<Duration, usize>>,
 	/// The last union read, until a change moves it.
 	union: OnceCell<Vec<Range>>,
 }
@@ -224,8 +223,8 @@ enum Shape {
 	Open,
 	/// A range with a time start, as the exclusive span of starts it covers.
 	Time(u64, Option<u64>),
-	/// A live join, by lag and end, and its budget.
-	Join((Option<Duration>, Option<u64>), Duration),
+	/// A live join, by its end, and its budget.
+	Live(Option<u64>, Duration),
 	/// A range from the oldest group, by its end.
 	Oldest(u64),
 }
@@ -238,7 +237,7 @@ impl Shape {
 			(Start::Time(start), None) => Self::Time(start, None),
 			// An end at the last start covers every group, as an open one does.
 			(Start::Time(start), Some(end)) => Self::Time(start, end.checked_add(1)),
-			(Start::Live { min, .. }, end) => Self::Join((min, end), range.budget()),
+			(Start::Live { .. }, end) => Self::Live(end, range.budget()),
 			(Start::Oldest, Some(end)) => Self::Oldest(end),
 		}
 	}
@@ -268,8 +267,8 @@ impl Class {
 				self.time.add(start, end, 1);
 				uncovered && !hidden
 			}
-			Shape::Join(join, budget) => {
-				let budgets = self.joins.entry(join).or_default();
+			Shape::Live(end, budget) => {
+				let budgets = self.live.entry(end).or_default();
 				let widest = budgets.last_key_value().map(|(widest, _)| *widest);
 				add(budgets, budget);
 				widest.is_none_or(|widest| budget > widest) && !hidden
@@ -300,13 +299,13 @@ impl Class {
 				self.time.add(start, end, -1);
 				!hidden(self) && self.time.min(start, end) == 0
 			}
-			Shape::Join(join, budget) => {
-				let budgets = self.joins.get_mut(&join).expect("registered join");
+			Shape::Live(end, budget) => {
+				let budgets = self.live.get_mut(&end).expect("a registered live join");
 				let widest = budgets.last_key_value().map(|(widest, _)| *widest);
 				remove(budgets, budget);
 				let moved = budgets.last_key_value().map(|(widest, _)| *widest) != widest;
 				if budgets.is_empty() {
-					self.joins.remove(&join);
+					self.live.remove(&end);
 				}
 				moved && !hidden(self)
 			}
@@ -349,13 +348,10 @@ impl Class {
 			end: Some(end),
 			..Range::ALL
 		}));
-		union.extend(self.joins.iter().filter_map(|(&(min, end), budgets)| {
+		union.extend(self.live.iter().filter_map(|(&end, budgets)| {
 			let budget = *budgets.last_key_value()?.0;
 			Some(Range {
-				start: Start::Live {
-					min,
-					max: max_of(budget),
-				},
+				start: Start::live(max_of(budget)),
 				end,
 				..Range::ALL
 			})

@@ -141,8 +141,8 @@ async fn warmed(seed: u64, stage: &std::cell::Cell<&'static str>) -> String {
 		.connect(url(&b));
 
 	let join = Range::from(Start::Live {
-		min: Some(Duration::from_secs(30)),
-		max: None,
+		min: None,
+		max: Some(Duration::from_secs(30)),
 	});
 	let join = Subscription::default().with_ranges([join.with_order(Order::Ascending)]);
 	stage.set("the holder's broadcast resolving");
@@ -363,7 +363,7 @@ async fn deliver(network: &Network, publish: &Relay, subscribe: &Relay) -> Vec<u
 			.subscribe(
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 					moq_net::track::Start::Live {
-						min: Some(TIMEOUT),
+						min: None,
 						max: Some(TIMEOUT),
 					},
 				)]),
@@ -593,7 +593,7 @@ async fn bulk(tracks: usize, chunk: usize, read: usize, window: Option<u64>) {
 				.subscribe(
 					moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 						moq_net::track::Start::Live {
-							min: Some(Duration::from_secs(600)),
+							min: None,
 							max: Some(Duration::from_secs(600)),
 						},
 					)]),

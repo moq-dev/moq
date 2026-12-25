@@ -219,7 +219,7 @@ impl Viewer {
 async fn read(origin: origin::Consumer, groups: Arc<AtomicU64>, subscribed: Arc<AtomicU64>, ended: Arc<AtomicBool>) {
 	let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 		moq_net::track::Start::Live {
-			min: Some(Duration::from_secs(1)),
+			min: None,
 			max: Some(Duration::from_secs(1)),
 		},
 	)]);

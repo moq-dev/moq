@@ -196,7 +196,7 @@ async fn an_adopted_stale_verdict_is_asked_again_only_where_it_stops_settling() 
 /// adopted verdict again though no group's own budget grew.
 #[kio::test]
 async fn an_adopted_stale_verdict_is_asked_again_once_the_budget_varies() {
-	use super::super::super::subscription::{Joining, Unheld, Window};
+	use super::super::super::subscription::{Unheld, Window};
 	use crate::track::{Range, Start};
 
 	let broadcast = crate::broadcast::Info::default().produce();
@@ -248,8 +248,8 @@ async fn an_adopted_stale_verdict_is_asked_again_once_the_budget_varies() {
 		})
 	};
 	let ranges = [(0, join(budget)), (1, join(budget * 2))];
-	let placed = |key| Joining::At(if key == 0 { 1 } else { 4 });
-	let varied = Window::keyed_since(ranges, placed, None, &Unheld).budget();
+	let placed = |key| Some(if key == 0 { 1 } else { 4 });
+	let varied = Window::keyed_placed(ranges, placed, None, &Unheld).budget();
 	assert!(!varied.is_uniform() && varied.at(1) == budget && varied.widest() == budget * 2);
 	let varied = drift(varied);
 	let run: RangeSet<u64> = std::iter::once(1..3).collect();
@@ -1230,7 +1230,7 @@ fn a_hand_out_judges_only_the_stretches_it_moved() {
 /// one run or several, under one budget or several.
 #[test]
 fn expiring_by_successor_matches_each_key_judged_alone() {
-	use super::super::super::subscription::{Cover, Joining, Unheld, Window};
+	use super::super::super::subscription::{Cover, Unheld, Window};
 	use crate::Timestamp;
 	use crate::track::{Range, Start};
 
@@ -1278,8 +1278,8 @@ fn expiring_by_successor_matches_each_key_judged_alone() {
 					ranges.push((2, history));
 				}
 				let placed = [next(KEYS), next(KEYS)];
-				let joining = |key: u64| Joining::At(placed[key as usize]);
-				Window::keyed_since(ranges, joining, None, &Unheld).budget()
+				let joining = |key: u64| Some(placed[key as usize]);
+				Window::keyed_placed(ranges, joining, None, &Unheld).budget()
 			}
 		};
 		let runs = |count: u64| -> Vec<_> {

@@ -410,7 +410,7 @@ async fn read(origin: &moq_net::origin::Producer) -> Vec<u64> {
 		// A budget spanning the run, so recovery has to deliver every group, however late.
 		.subscribe(
 			track::Subscription::default().with_ranges([track::Range::from(track::Start::Live {
-				min: Some(TIMEOUT),
+				min: None,
 				max: Some(TIMEOUT),
 			})]),
 		)

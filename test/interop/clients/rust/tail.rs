@@ -294,11 +294,11 @@ async fn main() -> anyhow::Result<()> {
 				return Ok(());
 			}
 			if late {
-				// Join the latest group as a player does, group 0, whose head predates the
+				// Join the live edge as a player does, at group 0, whose head predates the
 				// subscription.
 				let options = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 					moq_net::track::Start::Live {
-						min: Some(Duration::ZERO),
+						min: None,
 						max: Some(Duration::from_secs(5)),
 					},
 				)]);

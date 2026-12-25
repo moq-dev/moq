@@ -237,7 +237,7 @@ test("next skips every superseded group, whatever budget another reader asks for
 	producer.finish();
 
 	for (const max of [Duration.ZERO, Duration.millis(500), Duration.millis(30_000), null]) {
-		const other = track.subscribe({ ranges: [{ start: { live: { min: Duration.ZERO, max } } }] });
+		const other = track.subscribe({ ranges: [{ start: { live: { min: null, max } } }] });
 		expect(await drain(track)).toEqual([{ n: 3 }]);
 		other.close();
 	}
@@ -248,17 +248,17 @@ test("updates a snapshot consumer's live delay window", () => {
 	const consumer = new Consumer<Value>({ track, delay: Duration.millis(100), priority: 3 });
 	const range = () => track.subscription.peek()?.ranges?.[0];
 	expect(range()).toEqual({
-		start: { live: { min: Duration.millis(100), max: Duration.millis(100) } },
+		start: { live: { min: null, max: Duration.millis(100) } },
 		priority: 3,
 	});
 	consumer.setDelay({ min: Duration.millis(250), max: Duration.millis(1_000) });
 	expect(range()).toEqual({
-		start: { live: { min: Duration.millis(250), max: Duration.millis(1_000) } },
+		start: { live: { min: null, max: Duration.millis(1_000) } },
 		priority: 3,
 	});
 	consumer.setDelay({ min: Duration.millis(25), max: Duration.millis(75) });
 	expect(range()).toEqual({
-		start: { live: { min: Duration.millis(25), max: Duration.millis(75) } },
+		start: { live: { min: null, max: Duration.millis(75) } },
 		priority: 3,
 	});
 	consumer.close();
@@ -273,7 +273,7 @@ test("reads skip a group the subscription still owes", async () => {
 		for (const max of [Duration.ZERO, Duration.millis(1_000), null]) {
 			const track = new Track.Producer("test", { maxAge: null });
 			hooks.receiveTrack(track);
-			const other = track.subscribe({ ranges: [{ start: { live: { min: Duration.ZERO, max } } }] });
+			const other = track.subscribe({ ranges: [{ start: { live: { min: null, max } } }] });
 			const latest = new Consumer<Value>({ track });
 			const next = new Consumer<Value>({ track });
 			const put = (sequence: bigint) => {

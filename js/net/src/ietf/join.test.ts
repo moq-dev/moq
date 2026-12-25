@@ -645,7 +645,7 @@ for (const version of VERSIONS) {
 		group.writeFrame(textFrame("", Timestamp.fromMillis(10)));
 		group.finishAt(10n);
 		const video = remote.track("video").subscribe({
-			ranges: [{ start: { live: { min: Duration.ZERO, max: null } } }],
+			ranges: [{ start: { live: { min: null, max: null } } }],
 		});
 		const received = await video.recvGroup();
 		expect(await frames(received)).toEqual(["v0", "v1", ""]);

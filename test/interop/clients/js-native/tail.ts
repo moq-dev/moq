@@ -292,12 +292,10 @@ try {
 				}
 				console.error("fetch clean group=1 frames=3 bytes=196608");
 			} else {
-				// `late` joins the latest group as a player does: group 0, whose
+				// `late` joins the live edge as a player does: group 0, whose
 				// head predates the subscription.
 				const track = broadcast.track("tail").subscribe({
-					ranges: [
-						late ? { start: { live: { min: Duration.ZERO, max: Duration.millis(5000) } } } : { start: 0n },
-					],
+					ranges: [late ? { start: { live: { min: null, max: Duration.millis(5000) } } } : { start: 0n }],
 				});
 				if (compress)
 					assert.equal((await track.info()).compression, version === "moq-lite-07" ? "deflate" : "none");

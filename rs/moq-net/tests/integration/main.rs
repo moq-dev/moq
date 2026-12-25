@@ -80,13 +80,14 @@ mod late_tail_reader;
 mod lazy_discovery;
 mod leave_routes;
 mod link_path;
+mod live_join;
 mod local_view;
 mod logs;
 mod lost_proof;
 mod max_age_cache;
 mod mesh_sweep;
 mod mesh_withdraw;
-mod min_age_join;
+
 mod model;
 mod mount;
 mod multi_cdn;
@@ -167,8 +168,7 @@ mod zero_copy;
 #[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 pub(crate) trait WithMax {
 	/// A range from the oldest or the latest group takes every group still within `max`, or
-	/// every group for `None`; another live join keeps its lag and takes
-	/// `max`; a time start stays history.
+	/// every group for `None`; another live join takes `max`; a time start stays history.
 	fn with_max(self, max: impl Into<Option<std::time::Duration>>) -> Self;
 }
 
@@ -178,7 +178,6 @@ impl WithMax for moq_net::track::Subscription {
 		let max = max.into();
 		for range in &mut self.ranges {
 			range.start = match range.start {
-				// No lag limit takes every group still within `max`.
 				Start::Oldest | Start::LATEST => match max {
 					Some(max) => Start::Live {
 						min: None,
@@ -186,7 +185,7 @@ impl WithMax for moq_net::track::Subscription {
 					},
 					None => Start::Oldest,
 				},
-				Start::Live { min, .. } => Start::Live { min, max },
+				Start::Live { .. } => Start::Live { min: None, max },
 				start => start,
 			};
 		}

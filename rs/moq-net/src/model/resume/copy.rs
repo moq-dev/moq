@@ -179,9 +179,6 @@ impl Copy {
 		if !reader.ranges().keys().copied().eq(0..reader.ranges().len() as u64) {
 			let _ = pending.preferences().rekey(reader.ranges().keys().copied());
 		}
-		// Each live join as the reader added it, so an answer the copy recorded since places
-		// it, even one recorded before this subscription.
-		let _ = pending.preferences().stamp(reader.stamps());
 		Sub::Pending(Box::new(pending))
 	}
 
@@ -246,21 +243,11 @@ impl Copy {
 		let mut wire = reader.wire(self.floor, self.end(), &self.resolved);
 		wire.resume = self.resume;
 		wire.cap = self.cap;
-		// Each live join as the reader added it, keyed by position as replaced, noted before the
-		// copy's window places it: rekeying below carries it to the reader's own keys.
-		let since = (0..)
-			.zip(reader.ranges().keys())
-			.filter_map(|(position, key)| match reader.joining.get(key)? {
-				Joining::Since(since) => Some((position, *since)),
-				Joining::At(_) => None,
-			});
 		// Restated, as the reader's ranges were: a live join whose `max` alone changed is
 		// placed afresh rather than retuned where the copy placed the old one.
 		let _ = match &mut self.sub {
-			Sub::Pending(pending) => {
-				(pending.preferences().restate(wire)).and_then(|_| pending.preferences().stamp(since))
-			}
-			Sub::Ready(sub) => sub.restate_stamped(wire, since),
+			Sub::Pending(pending) => pending.preferences().restate(wire),
+			Sub::Ready(sub) => sub.restate(wire),
 		};
 		// Keyed by position as replaced: the reader's own keys from then on.
 		let keyed = self
@@ -380,15 +367,9 @@ impl Copy {
 			placed,
 			feed: reader.feed,
 		};
-		// Each live join as the reader added it, noted before the copy's window places it, so
-		// an answer the copy recorded since places it.
-		let since = reader.stamps();
 		let _ = match &mut self.sub {
-			Sub::Pending(pending) => pending
-				.preferences()
-				.edit(edit)
-				.and_then(|_| pending.preferences().stamp(since)),
-			Sub::Ready(sub) => sub.edit_stamped(edit, since),
+			Sub::Pending(pending) => pending.preferences().edit(edit),
+			Sub::Ready(sub) => sub.edit(edit),
 		};
 	}
 

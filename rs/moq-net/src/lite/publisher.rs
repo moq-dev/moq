@@ -3932,6 +3932,12 @@ struct Bounds {
 	/// Lite-07: the group each live join already placed starts at, by its index in `ranges`
 	/// (see [`lite::Anchor::Joined`]).
 	placed: std::collections::BTreeMap<u64, u64>,
+	/// The max age of each live join that starts at the latest group yet keeps the later ones
+	/// too, by its index in `ranges`, which holds it as [`Start::LATEST`] until it is placed; see
+	/// [`TrackRun::keep_joined`].
+	///
+	/// [`Start::LATEST`]: crate::track::Start::LATEST
+	joining: std::collections::BTreeMap<u64, Option<Duration>>,
 	/// Each range ending partway through a group, by its index in `ranges`, with that group
 	/// and the frame it stops before. [`Frames::stops`] keeps those no other range covers.
 	stops: std::collections::BTreeMap<u64, (u64, u64)>,
@@ -3952,11 +3958,11 @@ impl Bounds {
 	/// partway through a group as an absolute one.
 	///
 	/// A `legacy` wire (one without ranges) carries only absolute anchors, and its range with
-	/// no start takes the start [`Self::legacy`] gives.
+	/// no start takes the one [`Self::legacy`] gives.
 	///
 	/// A range placed at the [`RESERVED`] key is empty, and one stopping partway through it stops
 	/// before it.
-	fn new(ranges: &[lite::Range], legacy: Option<crate::track::Start>) -> Self {
+	fn new(ranges: &[lite::Range], legacy: Option<lite::Anchor>) -> Self {
 		use crate::track::{Range, Start};
 
 		let mut bounds = Self {
@@ -3964,6 +3970,7 @@ impl Bounds {
 			frames: Frames::default(),
 			positions: Default::default(),
 			placed: Default::default(),
+			joining: Default::default(),
 			stops: Default::default(),
 			open: Default::default(),
 		};
@@ -3985,24 +3992,24 @@ impl Bounds {
 			// Before lite-07, one max age bounds the whole subscription, a named start included:
 			// that start is a live join placed there, as lite-07 says with a Joined anchor.
 			let legacy_max = match legacy {
-				Some(Start::Live { max: Some(max), .. }) => Some(max),
+				Some(lite::Anchor::Live { max: Some(max), .. }) => Some(max),
 				_ => None,
 			};
-			let start = match range.start {
-				None => legacy.unwrap_or(Start::Oldest),
-				Some(lite::Anchor::Absolute(_)) if legacy_max.is_some() => Start::Live {
-					min: Some(Duration::ZERO),
-					max: legacy_max,
-				},
+			let mut joining = None;
+			let start = match range.start.or(legacy) {
+				None => Start::Oldest,
+				Some(lite::Anchor::Absolute(_)) if legacy_max.is_some() => Start::live(legacy_max),
 				Some(lite::Anchor::Absolute(position)) => Start::Time(position.group),
 				Some(lite::Anchor::Time(time)) => Start::Time(time),
-				Some(lite::Anchor::Live { min, max }) => Start::Live { min, max },
-				// Placed already, so its lag places nothing: it starts where it was placed and
-				// expires as a live join under its max age.
-				Some(lite::Anchor::Joined { max, .. }) => Start::Live {
-					min: Some(Duration::ZERO),
-					max,
-				},
+				// Lite01/02, and TEMPORARY MIGRATION: a deployed 0.22.0..0.22.4 lite-07 peer, whose
+				// `Min Age` of 0 asks no group from before it joined. On the next bump after 0.23,
+				// delete the lite-07 case, with `lite::Anchor::Live::latest`.
+				Some(lite::Anchor::Live { latest: true, max }) if max != Some(Duration::ZERO) => {
+					joining = Some(max);
+					Start::LATEST
+				}
+				// One placed already starts where it was, and expires under its max age.
+				Some(lite::Anchor::Live { max, .. } | lite::Anchor::Joined { max, .. }) => Start::live(max),
 			};
 			let position = match range.start {
 				Some(lite::Anchor::Absolute(start) | lite::Anchor::Joined { at: start, .. }) if start.frame != 0 => {
@@ -4065,6 +4072,9 @@ impl Bounds {
 			if let Some(group) = joined {
 				bounds.placed.insert(bounds.ranges.len() as u64, group);
 			}
+			if let Some(max) = joining {
+				bounds.joining.insert(bounds.ranges.len() as u64, max);
+			}
 			if let Some(stop) = stop {
 				bounds.stops.insert(bounds.ranges.len() as u64, stop);
 			}
@@ -4076,30 +4086,26 @@ impl Bounds {
 	}
 
 	/// The start a range with none takes on a `version` before lite-07, where one
-	/// `Subscriber Max Age` bounds the whole subscription; `None` on lite-07, which carries
-	/// one on each live start instead.
+	/// `Subscriber Max Age` bounds the whole subscription, `None` for the oldest group, as on
+	/// lite-07, which carries one on each live start instead.
 	///
-	/// Lite01/02 carry no max age, so theirs joins live with no lag, and its groups expire only
-	/// at the publisher's max age: a range from the oldest group would have a relay's route
+	/// Lite01/02 carry no max age, so theirs joins at the latest group, and its groups expire
+	/// only at the publisher's max age: a range from the oldest group would have a relay's route
 	/// replay everything it retains. Later wires take every group still within their max age, or
 	/// every group with none. Lite-06 resolves it there. On lite03-05 an absent start is the
 	/// latest group, which [`TrackRun::start`] places as the floor once the source's feed says
 	/// where it starts, so a group arriving ahead of an older one doesn't drop it, as a live
 	/// join placed at the first arrival would. A named start with a max age is a live join
 	/// placed there; without one, a history floor bounded by the publisher's max age.
-	fn legacy(version: Version, max_delay: Option<Duration>) -> Option<crate::track::Start> {
-		use crate::track::Start;
-		if version.has_ranges() {
-			return None;
-		}
-		Some(match (version, max_delay) {
-			(Version::Lite01 | Version::Lite02, _) => Start::Live {
-				min: Some(Duration::ZERO),
+	fn legacy(version: Version, max_delay: Option<Duration>) -> Option<lite::Anchor> {
+		match version {
+			Version::Lite01 | Version::Lite02 => Some(lite::Anchor::Live {
+				latest: true,
 				max: None,
-			},
-			(_, Some(max)) => Start::within(max),
-			(_, None) => Start::Oldest,
-		})
+			}),
+			_ if version.has_ranges() => None,
+			_ => max_delay.map(|max| lite::Anchor::live(Some(max))),
+		}
 	}
 
 	/// Whether a subscription to these ranges over `version` is answered once they are
@@ -4733,9 +4739,10 @@ struct Ranges {
 	delivery: Delivery,
 	/// The end sweep owes history below live delivery, clipped to the active window.
 	earliest: Option<u64>,
-	/// The narrowest max age the subscription asked as each drop it holds was given up, for
-	/// delivery to resolve or for the first SUBSCRIBE_START, `Duration::MAX` with none held. An
-	/// unjudged `OLD` among them names no wider, since a widening since never judged it.
+	/// The narrowest max age the subscription asked since every drop given up was last read,
+	/// `Duration::MAX` once they are. A drop is held for delivery to resolve or for the first
+	/// SUBSCRIBE_START, and read only once the live join it falls to is placed, so an unjudged
+	/// `OLD` names no wider: a widening meanwhile never judged it.
 	held_narrowest: Duration,
 }
 
@@ -4930,6 +4937,8 @@ struct TrackRun {
 	/// The requested ranges in the model's whole groups, by Range ID, and what the read
 	/// cursor needs of them, kept current per edit.
 	requested: Requested,
+	/// The live joins still to keep where they start, by Range ID: see [`Bounds::joining`].
+	joining: std::collections::BTreeMap<u64, Option<Duration>>,
 	// A SUBSCRIBE_UPDATE this track cannot serve, such as a time anchor on a track the
 	// peer was told is untimed, which ends the subscription.
 	refused: Option<Error>,
@@ -5209,6 +5218,7 @@ impl TrackRun {
 			peer_fin: false,
 			bounded,
 			requested,
+			joining: bounds.joining,
 			frames: bounds.frames,
 			positions: bounds.positions,
 			stops: bounds.stops,
@@ -5281,6 +5291,10 @@ impl TrackRun {
 			retuned,
 		} = &upd.ranges
 		{
+			let asked = self.steerings.budgets.first_key_value().map(|(budget, _)| *budget);
+			if let (Some(asked), Some(ranges)) = (asked, self.answer.ranges()) {
+				ranges.held_narrowest = ranges.held_narrowest.min(asked);
+			}
 			for id in retired {
 				self.steerings.remove(*id);
 			}
@@ -5588,6 +5602,7 @@ impl TrackRun {
 	) -> Option<Vec<u64>> {
 		let (mut positions, mut stopping) = (Vec::new(), Vec::new());
 		let mut placed = std::collections::BTreeMap::new();
+		let mut joining = Vec::new();
 		let mut open = BTreeSet::new();
 		let hollow = &self.requested.hollow;
 		let mut feed = retired.iter().filter(|id| hollow.contains(id)).count() < hollow.len();
@@ -5598,6 +5613,7 @@ impl TrackRun {
 				positions.extend(bounds.positions.values().map(|position| (id, *position)));
 				stopping.extend(bounds.stops.values().map(|stop| (id, *stop)));
 				placed.extend(bounds.placed.values().map(|group| (id, *group)));
+				joining.extend(bounds.joining.values().map(|max| (id, *max)));
 				if range.end.is_none() {
 					open.insert(id);
 				}
@@ -5613,7 +5629,8 @@ impl TrackRun {
 		// resolved, pinned in this same edit or before, so a time start is never looked up again.
 		let retuned: Vec<(u64, crate::track::Range)> = (retuned.into_iter())
 			.filter_map(|(id, range)| {
-				let asked = Bounds::new(std::slice::from_ref(&range), None).ranges[0];
+				let bounds = Bounds::new(std::slice::from_ref(&range), None);
+				let asked = bounds.ranges[0];
 				let mut range = pins.remove(&id).or_else(|| self.requested.ranges.get(&id).copied())?;
 				range.priority = asked.priority;
 				range.order = asked.order;
@@ -5621,6 +5638,13 @@ impl TrackRun {
 					(&mut range.start, asked.start)
 				{
 					*max = retuned;
+				}
+				// One kept where it joined takes its new max there, and any other once it is.
+				if let Some(&max) = bounds.joining.get(&0) {
+					match self.requested.placed.contains_key(&id) {
+						true => range.start = crate::track::Start::live(max),
+						false => joining.push((id, max)),
+					}
 				}
 				Some((id, range))
 			})
@@ -5650,6 +5674,10 @@ impl TrackRun {
 			self.refused = Some(err);
 			return None;
 		}
+		for id in retired.iter().chain(retuned.iter().map(|(id, _)| id)) {
+			self.joining.remove(id);
+		}
+		self.joining.extend(joining);
 		for id in &retired {
 			self.requested.remove(*id);
 			self.spanned_pending.remove(id);
@@ -5692,6 +5720,40 @@ impl TrackRun {
 			self.ctx.outcomes.set_stops(&self.frames.stops);
 		}
 		moved.then_some(named)
+	}
+
+	/// Keep each live join in [`Self::joining`] at the latest group from there on, under its own
+	/// max age, once the model places it: asked under that max to begin with, it would reach back
+	/// past the group it joined at.
+	fn keep_joined(&mut self) {
+		let ids: Vec<u64> = self.joining.keys().copied().collect();
+		let mut edit = crate::track::Edit {
+			feed: !self.requested.hollow.is_empty(),
+			..Default::default()
+		};
+		for (id, resolved) in ids.iter().zip(self.track.resolved_keys(ids.iter().copied())) {
+			let (Some(resolved), Some(range)) = (resolved, self.requested.ranges.get(id)) else {
+				continue;
+			};
+			let start = crate::track::Start::live(self.joining[id]);
+			edit.retire.push(*id);
+			edit.add.push((*id, crate::track::Range { start, ..*range }));
+			edit.placed.insert(*id, resolved.start);
+		}
+		if edit.retire.is_empty() {
+			return;
+		}
+		if let Err(err) = self.track.edit(edit.clone()) {
+			self.refused = Some(err);
+			return;
+		}
+		for (id, range) in edit.add {
+			self.joining.remove(&id);
+			let open = self.requested.open.contains(&id);
+			(self.requested).insert(id, range, edit.placed.get(&id).copied(), open);
+			self.spanned_pending.insert(id);
+		}
+		self.recover(edit.retire);
 	}
 
 	/// Recheck unresolved joins once per edit or placement. Only changed placements and named
@@ -5790,7 +5852,7 @@ impl TrackRun {
 	}
 
 	/// Before lite-07: restate every range, as an update there does. Returns whether it applied.
-	fn replace_ranges(&mut self, ranges: Vec<(u64, lite::Range)>, legacy: Option<crate::track::Start>) -> bool {
+	fn replace_ranges(&mut self, ranges: Vec<(u64, lite::Range)>, legacy: Option<lite::Anchor>) -> bool {
 		let (ids, ranges): (Vec<u64>, Vec<lite::Range>) = ranges.into_iter().unzip();
 		let bounds = Bounds::new(&ranges, legacy);
 		let model = bounds.groups();
@@ -5806,6 +5868,9 @@ impl TrackRun {
 			.collect();
 		self.stops = (bounds.stops.iter())
 			.map(|(index, stop)| (ids[*index as usize], *stop))
+			.collect();
+		self.joining = (bounds.joining.iter())
+			.map(|(index, max)| (ids[*index as usize], *max))
 			.collect();
 		self.requested = bounds.requested(ids);
 		self.spanned_pending = self.requested.placed.keys().copied().collect();
@@ -6090,6 +6155,10 @@ impl TrackRun {
 		waiter: &kio::Waiter,
 	) -> Poll<Result<ControlFlow<()>, Error>> {
 		self.waited_on_children = false;
+		// Before any group is read, so none is judged by its max as the latest group alone.
+		if !self.joining.is_empty() {
+			self.keep_joined();
+		}
 		// A range placed since the groups in flight were ranked moves them at once, not on the
 		// next edit: a live join waiting on its upstream's answer covered every group up to its
 		// end meanwhile, and a stream backpressure stretches would keep its urgent rank.
@@ -6511,11 +6580,18 @@ impl TrackRun {
 		let mut taken = false;
 		for _ in 0..QUIET_RUNS {
 			// The live edge is judged once a step; the rest are what that judgement gave up.
-			let polled = match probe && !taken {
+			let judged = probe && !taken;
+			let polled = match judged {
 				true => self.track.poll_drop(waiter),
 				false => self.track.poll_queued_drop(waiter),
 			};
 			let Poll::Ready((mut range, hole)) = polled else {
+				// Every drop so far went out, so what bound them caps no later one.
+				if let Answer::Ranges(ranges) = &mut self.answer
+					&& judged && matches!(ranges.delivery, Delivery::Answered { .. })
+				{
+					ranges.held_narrowest = Duration::MAX;
+				}
 				return Ok(false);
 			};
 			taken = true;
@@ -6769,7 +6845,6 @@ impl TrackRun {
 		for (groups, hole) in held {
 			writer.buffer(&self.hole(groups, &hole))?;
 		}
-		self.release_held();
 		Ok(())
 	}
 
@@ -7146,23 +7221,7 @@ impl TrackRun {
 		self.report_started(false, writer, &kio::Waiter::noop())?;
 		let from = self.answer.from().expect("resolved above");
 		self.name_skipped(from, skipped, writer)?;
-		// Sent now unless still withheld for the first START, which releases them then.
-		let withheld = self
-			.answer
-			.ranges()
-			.is_some_and(|ranges| matches!(&ranges.delivery, Delivery::Withheld { held, .. } if !held.is_empty()));
-		if !withheld {
-			self.release_held();
-		}
 		Ok(())
-	}
-
-	/// The held drops went out, so the bound they were held under caps no later one: it is
-	/// below `Duration::MAX` only while some drop is held.
-	fn release_held(&mut self) {
-		if let Some(ranges) = self.answer.ranges() {
-			ranges.held_narrowest = Duration::MAX;
-		}
 	}
 
 	/// Name the runs in `skipped`, given up before delivery resolved at `start`, as they would
@@ -7571,17 +7630,14 @@ impl UpdateBench {
 			..lite::Range::OPEN
 		};
 		let join = lite::Range {
-			start: Some(lite::Anchor::Live {
-				min: None,
-				max: Some(Duration::from_secs(10)),
-			}),
+			start: Some(lite::Anchor::live(Some(Duration::from_secs(10)))),
 			priority: 7,
 			..lite::Range::OPEN
 		};
 		let mut this = Self::with_wire(vec![history, join], true, |copy| {
 			copy.received();
 			copy.anchored();
-			copy.answers_joins();
+			copy.await_edge();
 		});
 		this.arrive();
 		assert!(!this.run.unplaced.is_empty(), "the join waits on its upstream");

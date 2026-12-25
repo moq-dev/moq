@@ -16,8 +16,11 @@ import {
 	type Found,
 	type Holdings,
 	isEmpty,
-	type Join,
+	isLatest,
+	isLive,
 	joinsLive,
+	liveStart,
+	type Reach,
 	type Run,
 	rangeKey,
 	rangesEnd,
@@ -46,9 +49,9 @@ const range = (start: bigint | undefined, end?: bigint): Range => {
 const groups = (start: bigint, end?: bigint): Range =>
 	range(time(start), end === undefined ? undefined : time(end - 1n));
 
-/** A live join `ms` behind the live edge, or with no lag limit for null, through `end` or onward for undefined. */
+/** A live join under a max of `ms`, or no limit for null, through `end` or onward for undefined. */
 const live = (ms: number | null, end?: bigint): Range => {
-	const out: Range = { start: { live: { min: ms === null ? null : Duration.millis(ms), max: Duration.ZERO } } };
+	const out: Range = { start: liveStart(ms ?? NO_MAX_DELAY) };
 	if (end !== undefined) out.end = end;
 	return out;
 };
@@ -57,8 +60,8 @@ const ascending = (a: bigint, b: bigint) => (a < b ? -1 : a > b ? 1 : 0);
 
 /**
  * The group starts a hop holds, the key runs its producer skipped, whether a handler serves its
- * history, where the dropped prefix ends, which places a time below it before every group, and
- * where a live join by its lag starts.
+ * history, where the dropped prefix ends, which places a time below it before every group, and how
+ * far back a live join reaches.
  */
 class Keys implements Holdings {
 	held: Set<bigint>;
@@ -66,9 +69,10 @@ class Keys implements Holdings {
 	done = false;
 	looks = false;
 	dropped = 0n;
-	joins?: (min: Duration | null, end: bigint | undefined, budget: number, since: number) => Join | undefined;
-	// The tick of the upstream's answer to every live join, which alone places one when set.
-	answered?: number;
+	// Undefined for every group held.
+	back?: Reach;
+	// Whether an upstream has yet to say which group is the latest.
+	awaits = false;
 
 	constructor(held: Iterable<bigint> = []) {
 		this.held = new Set(held);
@@ -97,13 +101,12 @@ class Keys implements Holdings {
 		return this.#sorted().find((key) => key >= from);
 	}
 
-	join(min: Duration | null, end: bigint | undefined, budget: number, since: number): Join | undefined {
-		if (this.answered !== undefined && this.answered <= since) return undefined;
-		return this.joins?.(min, end, budget, since);
+	reach(): Reach {
+		return this.back ?? { held: "oldest" };
 	}
 
-	answersJoins(): boolean {
-		return this.answered !== undefined;
+	awaitsLatest(): boolean {
+		return this.awaits;
 	}
 
 	complete(): boolean {
@@ -190,90 +193,82 @@ describe("Window", () => {
 		expect(window.missable(0n)[0]).toEqual({ start: 5n, end: UNBOUNDED });
 	});
 
-	test("a range with no start reaches back to the oldest group, and a live join by its lag", () => {
+	// Mirrors the Rust `a_live_join_with_no_max_age_starts_at_the_latest_group`.
+	test("a live join with no max age starts at the latest group", () => {
 		const held = new Keys([0n, 33n, 66n, 99n]);
-		held.joins = (min) => ({ time: 99n - BigInt(min?.asMillis() ?? 99) });
 		// The oldest group, naming no floor, needing no latest group.
-		let window = new Window([{}], undefined, held);
-		expect([window.floor(), window.start(), window.settled]).toEqual([0n, undefined, true]);
-		// A live join: a time start at the live edge minus its lag, zero being the latest group.
-		window = new Window([live(0)], 99n, held);
+		const oldest = new Window([{}], undefined, held);
+		expect([oldest.floor(), oldest.start(), oldest.settled]).toEqual([0n, undefined, true]);
+		const window = new Window([live(0)], 99n, held);
 		expect([covered(window, held.held), window.start()]).toEqual([[99n], 99n]);
-		window = new Window([live(40)], 99n, held);
-		expect([covered(window, held.held), window.start()]).toEqual([[33n, 66n, 99n], 33n]);
 	});
 
-	test("a live join looks its time start up, unlike a join to a group", () => {
-		const held = new Keys([4000n, 9000n]);
-		held.looks = true;
-		held.joins = (min) => ({ time: 9000n - BigInt(min?.asMillis() ?? 9000) });
-		const window = new Window([live(500)], 9000n, held);
-		expect(window.lookups()).toEqual([{ time: 8500n, floor: 4001n }]);
-		expect(window.found(8500n, { kind: "group", group: 8000n }, held)).toBe(true);
-		expect(window.resolved()).toEqual([{ start: 8000n, end: undefined, floored: true }]);
-
-		held.joins = () => ({ group: 4000n });
-		const group = new Window([live(500)], 9000n, held);
-		expect([group.lookups(), group.resolved()]).toEqual([[], [{ start: 4000n, end: undefined, floored: true }]]);
-	});
-
-	test("a live join waits on a first group, then on the holdings", () => {
-		const held = new Keys();
-		let edge: bigint | undefined;
-		held.joins = () => (edge === undefined ? undefined : { group: edge });
-		const window = new Window([live(1)], undefined, held);
-		// Before any group: everything is in range.
-		expect([window.pending, window.contains(3n), window.floor()]).toEqual([true, true, undefined]);
-		expect(window.settle(undefined, held)).toBe(false);
-		// Groups held that can't tell where it starts: nothing is in range.
-		held.held.add(5n);
-		expect(window.settle(5n, held)).toBe(true);
-		expect([window.pending, window.settled, window.contains(5n), window.start()]).toEqual([
-			false,
-			false,
-			false,
-			undefined,
-		]);
-		expect(window.unsettled()).toEqual(new Set([0n]));
-		edge = 5n;
-		expect(window.settle(5n, held)).toBe(true);
-		expect(covered(window, keys(0n, 8n))).toEqual([5n, 6n, 7n]);
-		expect(window.settled).toBe(true);
-		// Resolved once: a later group never moves it.
-		held.held.add(9n);
-		edge = 9n;
-		expect(window.settle(9n, held)).toBe(false);
-		expect(window.start()).toBe(5n);
-	});
-
-	// Mirrors the Rust `a_copy_places_a_live_join_only_from_a_fresh_answer`.
-	test("a copy places a live join only from an answer recorded after its range was added", () => {
-		const held = new Keys([0n, 33n, 66n, 99n]);
-		held.joins = () => ({ group: 33n });
-		for (const lag of [0, 40]) {
-			held.answered = 3;
-			const window = Window.keyed([[0n, live(lag)]], 99n, held, () => ({ since: 3 }));
-			expect([window.settled, window.contains(99n)]).toEqual([false, false]);
-			expect(window.joins()).toEqual([[lag, undefined, 0, 3]]);
-
-			// A newer answer places it, at exactly the group upstream answered.
-			held.answered = 4;
-			expect(window.settle(99n, held)).toBe(true);
-			expect(covered(window, held.held)).toEqual([33n, 66n, 99n]);
-			expect(window.joins()).toEqual([]);
+	// Any other live join reaches back over every group held, whatever its max, which alone gives them
+	// up; the deprecated `min` says nothing. Mirrors the Rust
+	// `a_live_join_reaches_back_whatever_its_max_age`.
+	test("a live join reaches back whatever its max age", () => {
+		const held = new Keys([33n, 66n, 99n]);
+		for (const min of [null, Duration.ZERO, Duration.millis(40)]) {
+			for (const max of [null, Duration.millis(40)]) {
+				const window = new Window([{ start: { live: { min, max } } }], 99n, held);
+				expect(covered(window, [0n, 33n, 66n, 99n])).toEqual([0n, 33n, 66n, 99n]);
+				expect([window.start(), window.budget().at(33n)]).toEqual([
+					undefined,
+					max === null ? NO_MAX_DELAY : 40,
+				]);
+			}
+			const latest = new Window([{ start: { live: { min, max: Duration.ZERO } } }], 99n, held);
+			expect(covered(latest, [0n, 33n, 66n, 99n])).toEqual([99n]);
 		}
+	});
 
-		// An answer of nothing places a join with an end past it, and keeps one without waiting.
-		held.answered = 3;
-		held.joins = () => "empty";
-		const bounded = Window.keyed([[0n, live(40, 50n)]], 99n, held, () => ({ since: 3 }));
-		const open = Window.keyed([[0n, live(40)]], 99n, held, () => ({ since: 3 }));
-		held.answered = 4;
-		expect(bounded.settle(99n, held)).toBe(true);
-		expect(covered(bounded, held.held)).toEqual([]);
-		expect(bounded.settled).toBe(true);
-		expect(open.settle(99n, held)).toBe(false);
-		expect(open.joins()).toEqual([[40, undefined, 0, 3]]);
+	// On a copy whose upstream says how far back it reaches, a live join starts at the oldest group it
+	// named, reading nothing until it does. Mirrors the Rust `a_copy_reaches_back_as_far_as_its_upstream`.
+	test("a copy reaches back as far as its upstream", () => {
+		const held = new Keys([66n, 99n]);
+		held.back = "unknown";
+		const window = new Window([live(40)], 99n, held);
+		expect([window.reaching, window.contains(99n), window.resolved()]).toEqual([true, false, [undefined]]);
+		expect(window.unsettled()).toEqual(new Set([0n]));
+		expect(window.settle(99n, held)).toBe(false);
+		// The latest group alone needs no answer once the copy knows which it is.
+		expect(new Window([live(0)], 99n, held).start()).toBe(99n);
+
+		held.back = { upstream: 33n };
+		expect(window.settle(99n, held)).toBe(true);
+		expect([window.reaching, window.start()]).toEqual([false, 33n]);
+		// Resolved once: a later answer never moves it.
+		held.back = { upstream: 0n };
+		expect(window.settle(99n, held)).toBe(false);
+		expect(window.start()).toBe(33n);
+
+		// Which group that is may be unknown too: a group held is no reason to join at it.
+		held.awaits = true;
+		const latest = new Window([live(0)], 99n, held);
+		expect([latest.reaching, latest.contains(99n)]).toEqual([true, false]);
+		held.awaits = false;
+		expect(latest.settle(99n, held)).toBe(true);
+		expect(latest.start()).toBe(99n);
+	});
+
+	// A live join keeps where it started under another max, except that one at the latest group alone
+	// starts over once it widens, reaching the groups below. Mirrors the Rust
+	// `a_join_at_the_latest_group_reaches_back_once_it_widens`.
+	test("a join at the latest group reaches back once it widens", () => {
+		const held = new Keys([0n, 33n, 66n]);
+		const all = [0n, 33n, 66n, 99n];
+		const window = new Window([live(0)], 66n, held);
+		const latest = new Window([live(0)], 66n, held);
+		held.held.add(99n);
+		window.edit([0n], [[0n, live(1000)]], 99n, held);
+		expect(covered(window, all)).toEqual(all);
+
+		// Narrowed again it stays, its max alone giving up the rest, as does a policy change.
+		window.edit([0n], [[0n, live(0)]], 99n, held);
+		expect(covered(window, all)).toEqual(all);
+		expect(window.budget().widest()).toBe(0);
+		latest.edit([0n], [[0n, { ...live(0), priority: 3 }]], 99n, held);
+		expect(latest.start()).toBe(66n);
 	});
 
 	// A live join already placed starts at that group on any hop, asking nothing and waiting on
@@ -281,29 +276,27 @@ describe("Window", () => {
 	// `a_placed_join_starts_where_it_was_placed`.
 	test("a placed join starts where it was placed", () => {
 		const held = new Keys([0n, 33n, 66n, 99n]);
-		held.joins = () => ({ group: 66n });
-		held.answered = 3;
-		const max = Duration.secs(2);
-		const join: Range = { start: { live: { min: Duration.millis(40), max } } };
-		const placed = () => ({ at: 33n });
+		held.back = "unknown";
+		held.awaits = true;
+		const join = live(2000);
+		const placed = () => 33n;
 		for (const window of [
 			Window.keyed([[0n, join]], 99n, held, placed),
 			Window.keyed([[0n, join]], undefined, UNHELD, placed),
 		]) {
 			expect(window.settled).toBe(true);
-			expect(window.joins()).toEqual([]);
 			expect(window.start()).toBe(33n);
 			const budget = window.budget();
 			expect([budget.at(66n), budget.widest()]).toEqual([2000, 2000]);
 		}
 		expect(covered(Window.keyed([[0n, join]], 99n, held, placed), held.held)).toEqual([33n, 66n, 99n]);
 
-		// Placed elsewhere by an edit, it moves there; retuned in place, it stays.
+		// Placed elsewhere by an edit, it moves there; retuned in place, it stays, even from the latest
+		// group alone.
 		const window = Window.keyed([[0n, join]], 99n, held, placed);
-		window.edit([0n], [[0n, join]], 99n, held, () => ({ at: 66n }));
+		window.edit([0n], [[0n, live(0)]], 99n, held, () => 66n);
 		expect(window.start()).toBe(66n);
-		const wider: Range = { start: { live: { min: Duration.millis(40), max: null } } };
-		window.edit([0n], [[0n, wider]], 99n, held, () => ({ at: 66n }));
+		window.edit([0n], [[0n, live(null)]], 99n, held, () => 66n);
 		expect([window.start(), window.budget().at(66n)]).toEqual([66n, NO_MAX_DELAY]);
 	});
 
@@ -312,18 +305,14 @@ describe("Window", () => {
 	// may cover any group up to its end. Mirrors the Rust `a_group_takes_the_widest_budget_covering_it`.
 	test("a group takes the widest budget covering it", () => {
 		const held = new Keys(keys(0n, 100n));
-		held.answered = 0;
-		const join = (min: number, max: Duration | null, end?: bigint): Range => ({
-			start: { live: { min: Duration.millis(min), max } },
-			...(end === undefined ? {} : { end }),
-		});
+		held.back = "unknown";
 		const ranges = new Map<bigint, Range>([
-			[0n, join(40, Duration.millis(100))],
-			[1n, join(20, null, 59n)],
+			[0n, live(100)],
+			[1n, live(null, 59n)],
 			[2n, range(80n, 89n)],
-			[3n, join(60, Duration.millis(500), 20n)],
+			[3n, live(500, 20n)],
 		]);
-		const placed = (key: bigint) => (key === 0n ? { at: 10n } : key === 1n ? { at: 50n } : { since: 0 });
+		const placed = (key: bigint) => (key === 0n ? 10n : key === 1n ? 50n : undefined);
 		const window = Window.keyed(ranges, 99n, held, placed);
 		expect(window.reaching).toBe(true);
 		for (const budget of [window.budget(), window.budgetOf(ranges)]) {
@@ -347,17 +336,17 @@ describe("Window", () => {
 	// Mirrors the Rust `a_group_none_covers_takes_the_widest_budget`.
 	test("a group none covers takes the widest budget", () => {
 		const held = new Keys(keys(0n, 10n));
-		// Placed at the latest group, 9.
-		const join: Range = { start: { live: { min: Duration.ZERO, max: Duration.millis(30) } } };
+		const join = live(30);
 		const history = range(3n, 3n);
 		for (const [ranges, rest] of [
 			[[history], NO_MAX_DELAY],
 			[[history, join], NO_MAX_DELAY],
 			[[join], 30],
 		] as const) {
-			const window = new Window(ranges, 9n, held);
-			expect([window.settled, window.contains(1n)]).toEqual([true, false]);
 			const keyed = new Map(ranges.map((range, i) => [BigInt(i), range] as const));
+			// Placed at the latest group, 9.
+			const window = Window.keyed(keyed, 9n, held, (key) => (keyed.get(key) === join ? 9n : undefined));
+			expect([window.settled, window.contains(1n)]).toEqual([true, false]);
 			for (const budget of [window.budget(), window.budgetOf(keyed)]) {
 				expect([budget.at(1n), budget.widest()]).toEqual([rest, rest]);
 			}
@@ -369,7 +358,7 @@ describe("Window", () => {
 	// `a_pending_history_range_keeps_what_it_may_cover`.
 	test("a pending history range keeps what it may cover", () => {
 		const history = range(5001n, 8999n);
-		const join: Range = { start: { live: { min: Duration.ZERO, max: Duration.secs(1) } } };
+		const join = live(1000);
 		const window = new Window([history, join], undefined, UNHELD);
 		expect(window.pending).toBe(true);
 		for (const budget of [
@@ -396,8 +385,7 @@ describe("Window", () => {
 	test("a pending history lookup keeps what it may answer", () => {
 		const held = new Keys([4000n, 9000n]);
 		held.looks = true;
-		held.joins = () => ({ group: 4000n });
-		const join: Range = { start: { live: { min: Duration.secs(5), max: Duration.millis(100) } } };
+		const join = live(100);
 		const history = range(time(8500n), time(8800n));
 		const ranges = new Map<bigint, Range>([
 			[0n, join],
@@ -422,9 +410,8 @@ describe("Window", () => {
 		]);
 	});
 
-	test("a zero lag starts a live join at the latest group, once there is one", () => {
+	test("a live join with no max age waits for a first group", () => {
 		const held = new Keys(keys(0n, 8n));
-		held.joins = () => ({ group: 2n });
 		const window = new Window([live(0)], undefined, held);
 		expect(window.pending).toBe(true);
 		expect(window.settle(7n, held)).toBe(true);
@@ -444,15 +431,13 @@ describe("Window", () => {
 
 	test("the named start is the lowest unless one reaches back", () => {
 		const held = new Keys(keys(0n, 10n));
-		held.joins = () => ({ group: 9n });
 		const start = (ranges: Range[], latest: bigint | undefined) => new Window(ranges, latest, held).start();
 		expect(start([groups(4n), live(0)], 9n)).toBe(4n);
-		held.joins = () => ({ group: 2n });
-		expect(start([groups(4n), live(1)], 2n)).toBe(2n);
+		held.back = { upstream: 2n };
+		expect(start([groups(4n), live(1)], 9n)).toBe(2n);
 		// Time 0 names group 0 whatever is held.
 		expect(start([groups(0n)], undefined)).toBe(0n);
 		// Waiting on a first group.
-		held.joins = () => undefined;
 		expect(start([groups(4n), live(0)], undefined)).toBeUndefined();
 		// The oldest group names no start.
 		expect(new Window([groups(4n), {}], 9n, held).start()).toBeUndefined();
@@ -641,24 +626,17 @@ describe("Window", () => {
 	});
 
 	test("live joins resolve where the holdings start them", () => {
-		const joining: Holdings = {
-			...CONTIGUOUS,
-			join: (min) => {
-				const back = BigInt(min?.asMillis() ?? 7);
-				return { time: back < 7n ? 7n - back : 0n };
-			},
-		};
+		const joining: Holdings = { ...CONTIGUOUS, reach: () => ({ upstream: 3n }) };
 		const floor = (ranges: Range[], latest: bigint | undefined) => new Window(ranges, latest, joining).floor();
 
 		expect(floor([live(0)], 7n)).toBe(7n);
-		expect(floor([live(3)], 7n)).toBe(4n);
-		// A lag past the start clamps.
-		expect(floor([live(30)], 7n)).toBe(0n);
+		expect(floor([live(30)], 7n)).toBe(3n);
+		expect(floor([live(null)], 7n)).toBe(3n);
 
 		expect(new Window([{}], undefined, CONTIGUOUS).floor()).toBe(0n);
 
 		// The lowest range wins.
-		expect(floor([groups(4n), live(4)], 3n)).toBe(3n);
+		expect(floor([groups(4n), live(4)], 7n)).toBe(3n);
 		expect(floor([groups(4n), live(0)], 9n)).toBe(4n);
 
 		// Nothing asked for floors nowhere, and an empty range asks for nothing.
@@ -718,23 +696,20 @@ describe("ranges", () => {
 		// The oldest start covers everything.
 		expect(union([groups(2n, 5n), {}, range(undefined, time(3n))])).toEqual([{}]);
 
-		// A live join reaches back to no history, so time ranges stay beside it, joins last, each lag
-		// and end a range of its own.
+		// A live join's max gives up groups, so time ranges stay beside it, joins last, each end a range
+		// of its own.
 		expect(union([live(2), groups(4n), live(2), live(2, 3n)])).toEqual([groups(4n), live(2), live(2, 3n)]);
 		// A range from the oldest group with an end is kept as it is, beside the time ranges.
 		expect(union([groups(4n), range(undefined, time(3n))])).toEqual([range(undefined, time(3n)), groups(4n)]);
 
-		// Joins of one lag land on the same group whatever their max, so they merge under the widest,
-		// and no limit is the widest of all. Mirrors the Rust `combined_ranges_are_the_union`.
-		const join = (max: Duration | null, end?: bigint): Range => {
-			const out: Range = { start: { live: { min: Duration.millis(2), max } } };
-			if (end !== undefined) out.end = end;
-			return out;
-		};
-		expect(union([join(Duration.millis(5)), live(2)])).toEqual([join(Duration.millis(5))]);
-		expect(union([join(Duration.millis(5)), join(null)])).toEqual([join(null)]);
-		// A join's end keeps it apart from an open one of the same lag.
-		expect(union([join(Duration.millis(5), 9n), live(2)])).toEqual([live(2), join(Duration.millis(5), 9n)]);
+		// Joins of one end merge under the widest max, and no limit is the widest of all, whatever their
+		// deprecated `min`. Mirrors the Rust `combined_ranges_are_the_union`.
+		expect(union([live(5), live(0)])).toEqual([live(5)]);
+		expect(union([live(5), live(null)])).toEqual([live(null)]);
+		const lagging: Range = { start: { live: { min: Duration.millis(2), max: Duration.millis(5) } } };
+		expect(union([lagging, live(2)])).toEqual([live(5)]);
+		// A join's end keeps it apart from an open one.
+		expect(union([live(5, 9n), live(2)])).toEqual([live(2), live(5, 9n)]);
 
 		// Empty ranges ask for nothing.
 		expect(union([groups(5n, 5n)])).toEqual([]);
@@ -792,12 +767,7 @@ describe("ranges", () => {
 	// max, and history, are asked from where they resolved. Mirrors the Rust
 	// `a_resolved_live_join_is_asked_placed_with_its_max`.
 	test("a resolved live join is asked placed with its max", () => {
-		const max = Duration.secs(2);
-		const join = (max: Duration | null, end?: bigint): Range => {
-			const out: Range = { start: { live: { min: Duration.millis(2), max } } };
-			if (end !== undefined) out.end = end;
-			return out;
-		};
+		const [join, max] = [live, 2000];
 		const at = (start: bigint, end?: bigint) => [{ start, end, floored: true }];
 		const placed = (group?: bigint) => new Map(group === undefined ? [] : [[0, group]]);
 		// Placed at the floor it is raised to, still the join it was.
@@ -845,17 +815,17 @@ describe("ranges", () => {
 		expect(joinsLive([live(0, 2n)])).toBe(false);
 	});
 
-	test("a lag is checked and rounded up to whole milliseconds", () => {
+	test("a live join's max is checked and rounded up to whole milliseconds", () => {
 		expect(rangesOf([live(5)])).toEqual([live(5)]);
 		expect(() => rangesOf([{ start: { live: 5 as unknown as Live } }])).toThrow(TypeError);
 		expect(() => rangesOf([{ start: { live: Duration.millis(5) as unknown as Live } }])).toThrow(TypeError);
-		const sub = { start: { live: { min: Duration.micros(1500), max: Duration.ZERO } } };
+		const sub = { start: { live: { min: null, max: Duration.micros(1500) } } };
 		expect(rangeKey(sub)).toBe(rangeKey(live(2)));
 	});
 
-	test("a lag from another copy of @moq/clock is accepted like one from this copy", async () => {
+	test("a duration from another copy of @moq/clock is accepted like one from this copy", async () => {
 		const Other = await otherClock();
-		const sub = { start: { live: { min: Other.Duration.micros(1500), max: Other.Duration.ZERO } } };
+		const sub = { start: { live: { min: null, max: Other.Duration.micros(1500) } } };
 		expect(rangesOf([sub])).toEqual(rangesOf([live(2)]));
 	});
 });
@@ -881,7 +851,7 @@ function blind(keys: Keys): Holdings {
 		complete: () => keys.complete(),
 		containing: (at) => keys.containing(at),
 		nextStart: (from) => keys.nextStart(from),
-		join: (min, end, budget, since) => keys.join(min, end, budget, since),
+		reach: () => keys.reach(),
 	};
 }
 
@@ -901,24 +871,18 @@ test("window: settling by steps matches trying every start and rebuilding from t
 		state: [window.settled, window.pending],
 	});
 	for (let round = 0; round < 3000; round++) {
-		// A range with no start is a live join by one lag, or the oldest group when none is drawn.
-		const lag = random(3) === 0 ? undefined : random(10);
+		// A range with no start is a live join under one max, or the oldest group when none is drawn.
+		const max = random(3) === 0 ? undefined : random(3);
 		const ranges = Array.from({ length: 1 + random(11) }, () => {
 			const start = random(5) === 0 ? undefined : time(BigInt(random(40)));
 			const end = random(3) === 0 ? undefined : time(BigInt(random(48)));
-			return start === undefined && lag !== undefined ? live(lag, end) : range(start, end);
+			return start === undefined && max !== undefined ? live(max, end) : range(start, end);
 		});
 		const keys = new Keys();
 		keys.looks = random(2) === 0;
-		// A live join starts by the newest group held, as a time start or at a group.
-		const byTime = random(2) === 0;
-		keys.joins = (min) => {
-			const newest = [...keys.held].sort(ascending).at(-1);
-			if (newest === undefined) return undefined;
-			const back = min === null ? undefined : BigInt(min.asMillis());
-			const at = back !== undefined && newest > back ? newest - back : 0n;
-			return byTime ? { time: at } : { group: newest };
-		};
+		// How far back a live join reaches: every group held, or as an upstream says, now or later.
+		const back = [undefined, "unknown", { upstream: BigInt(random(40)) }] as const;
+		keys.back = back[random(3)];
 		const fast = new Window(ranges, undefined, keys);
 		const full = new Window(ranges, undefined, blind(keys));
 		for (let step = random(24); step > 0; step--) {
@@ -938,8 +902,11 @@ test("window: settling by steps matches trying every start and rebuilding from t
 							: { kind: "unanswered" };
 				fast.found(lookup.time, answer, keys);
 				full.found(lookup.time, answer, blind(keys));
-			} else if (op === 3) keys.done = true;
-			else if (op === 4) keys.held.delete(keys.nextStart(0n) ?? 0n);
+			} else if (op === 3) {
+				keys.done = true;
+				// Nothing more says how far back a join still waiting reaches.
+				if (keys.back === "unknown") keys.back = undefined;
+			} else if (op === 4) keys.held.delete(keys.nextStart(0n) ?? 0n);
 			const latest = [...keys.held].sort(ascending).at(-1);
 			fast.settle(latest, keys);
 			full.settle(latest, blind(keys));
@@ -966,9 +933,9 @@ test("window: an edit by key matches building the edited ranges afresh", () => {
 		const end = random(3) === 0 ? undefined : time(BigInt(random(48)));
 		if (kind === 0) return range(undefined, end);
 		if (kind === 1) {
-			// One in eleven with no lag limit.
-			const lag = random(11);
-			return live(lag === 10 ? null : lag, end);
+			// One in eleven with no limit.
+			const max = random(11);
+			return live(max === 10 ? null : max, end);
 		}
 		return range(time(BigInt(random(40))), end);
 	};
@@ -986,11 +953,7 @@ test("window: an edit by key matches building the edited ranges afresh", () => {
 		const keys = new Keys(Array.from({ length: random(8) }, () => BigInt(random(48))));
 		keys.looks = random(2) === 0;
 		const latest = [...keys.held].sort(ascending).at(-1);
-		keys.joins = (age) => {
-			const back = age === null ? undefined : BigInt(age.asMillis());
-			if (latest === undefined) return undefined;
-			return { time: back !== undefined && latest > back ? latest - back : 0n };
-		};
+		if (random(2) === 0) keys.back = { upstream: BigInt(random(40)) };
 		const held = new Map<bigint, Range>();
 		let next = 0n;
 		for (let count = random(8); count > 0; count--) held.set(next++, any());
@@ -999,7 +962,13 @@ test("window: an edit by key matches building the edited ranges afresh", () => {
 			const retire: bigint[] = [];
 			const add: [bigint, Range][] = [];
 			for (const key of held.keys()) if (random(4) === 0) retire.push(key);
-			for (const key of held.keys()) if (random(6) === 0) add.push([key, any()]);
+			// A live join kept through a retune stays where it started, which a fresh build at the latest
+			// group alone would not, so none narrows to it.
+			for (const [key, was] of held) {
+				if (random(6) !== 0) continue;
+				const next = any();
+				if (!isLatest(next) || !isLive(was)) add.push([key, next]);
+			}
 			for (let count = random(3); count > 0; count--) add.push([next++, any()]);
 			const readded = new Set(add.map(([key]) => key));
 			for (const key of retire) if (!readded.has(key)) held.delete(key);
@@ -1013,10 +982,10 @@ test("window: an edit by key matches building the edited ranges afresh", () => {
 test("Budget.equals compares varied budgets structurally across fresh rebuilds", () => {
 	const ranges = new Map<bigint, Range>([
 		[0n, groups(0n, 5n)],
-		[1n, { start: { live: { min: null, max: Duration.secs(1) } } }],
+		[1n, live(1000)],
 	]);
 	const keys = new Keys([0n, 5n]);
-	keys.joins = () => ({ group: 5n });
+	keys.back = { upstream: 5n };
 	const window = Window.keyed(ranges, 5n, keys);
 	const first = window.budgetOf(ranges);
 	const second = window.budgetOf(ranges);
@@ -1024,7 +993,7 @@ test("Budget.equals compares varied budgets structurally across fresh rebuilds",
 	expect(first.clamped(2_000).equals(second.clamped(2_000))).toBe(true);
 	const wider = new Map<bigint, Range>([
 		[0n, groups(0n, 6n)],
-		[1n, { start: { live: { min: null, max: Duration.secs(1) } } }],
+		[1n, live(1000)],
 	]);
 	const moved = Window.keyed(wider, 5n, keys).budgetOf(wider);
 	expect(first.equals(moved)).toBe(false);

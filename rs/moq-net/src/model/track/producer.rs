@@ -887,7 +887,27 @@ impl Producer {
 	/// fillable, and a fill that finds none ends empty.
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn start_resolved(&mut self, key: u64) -> Result<()> {
-		self.modify()?.set_start(FeedStart::Resolved(key));
+		self.modify()?.set_start(FeedStart::Resolved {
+			start: key,
+			limited: false,
+		});
+		Ok(())
+	}
+
+	/// [`Self::start_resolved`] a start asked under a max age, on a wire that names none of the
+	/// `stale` groups it left out below `key`: given up as `hole` says for a reader within that
+	/// max age, while a wider one may still be brought them.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn start_limited(&mut self, key: u64, stale: ops::Range<u64>, hole: &Hole) -> Result<()> {
+		let mut state = self.modify()?;
+		state.set_start(FeedStart::Resolved {
+			start: key,
+			limited: true,
+		});
+		if !stale.is_empty() {
+			// A stale verdict ends no copy still arriving.
+			Writer::give_up_held(&mut state, stale, hole, false);
+		}
 		Ok(())
 	}
 
@@ -924,16 +944,6 @@ impl Producer {
 	pub(crate) fn anchored(&self) {
 		if let Ok(mut state) = self.modify() {
 			state.data.upstream.anchors = Anchors::Wire;
-			state.data.upstream.placing += 1;
-		}
-	}
-
-	/// Have this received copy's readers place a live join only where its upstream answered a
-	/// range asking it, for a wire whose ranges carry each join and report where each starts.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
-	pub(crate) fn answers_joins(&self) {
-		if let Ok(mut state) = self.modify() {
-			state.data.upstream.answers_joins = true;
 			state.data.upstream.placing += 1;
 		}
 	}
@@ -1028,42 +1038,32 @@ impl Producer {
 		}
 	}
 
-	/// Record how the upstream publisher answered the range `id` of this lite-07 copy asking
-	/// the live join `min` behind the live edge through `end`: at group `start`, or `None` for
-	/// nothing to deliver, asked under at most `budget`. It replaces that range's earlier
-	/// answer, and places every reader of that join that began waiting before now, within the
-	/// budget, waking only the readers whose join still waits. Returns the tick it was recorded at.
+	/// Record the oldest group the upstream publisher said it holds, as it answered a live range
+	/// of this lite-07 copy reaching back past every group: where a reader's live join starts.
+	/// `None` while no live range that was answered does, so one waits.
 	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
-	pub(crate) fn answer_join(
-		&self,
-		id: u64,
-		min: Option<Duration>,
-		end: Option<u64>,
-		start: Option<u64>,
-		budget: Duration,
-	) -> u64 {
-		// Ticked first: a range added once the tick moved takes no answer recorded at it, and
-		// asks again.
-		let tick = demand::answered();
-		// Read, never written: writing the track wakes every reader of it.
-		let state = self.state.read();
-		if state.is_closed() {
-			return tick;
+	pub(crate) fn report_oldest(&self, oldest: Option<super::Oldest>) {
+		// Unchanged wakes nobody: every write wakes the readers.
+		if self.state.read().data.upstream.oldest == oldest {
+			return;
 		}
-		let answers = state.data.upstream.join_answers.clone();
-		drop(state);
-		let mut waiting = answers.lock().record(id, min, end, JoinAnswer { start, budget, tick });
-		waiting.wake();
-		tick
+		if let Ok(mut state) = self.modify() {
+			state.data.upstream.oldest = oldest;
+		}
 	}
 
-	/// Forget the answers of the ranges `keep` rejects, by Range ID and the live join each
-	/// answered: no live range asks that join under that ID any more, so its answer is no
-	/// subscriber's to judge. Wakes nobody.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
-	pub(crate) fn retain_joins(&self, keep: impl Fn(u64, Option<Duration>, Option<u64>) -> bool) {
-		let answers = self.state.read().data.upstream.join_answers.clone();
-		answers.lock().retain(keep);
+	/// Record how far the live ranges of this lite-07 copy that its upstream answered follow the
+	/// live edge, once the largest each named is recorded: a reader's live join they cover starts at
+	/// the latest group this copy knows of. `None` while none does, so one waits.
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn report_latest(&self, latest: Option<super::Latest>) {
+		// Unchanged wakes nobody: every write wakes the readers.
+		if self.state.read().data.upstream.latest == latest {
+			return;
+		}
+		if let Ok(mut state) = self.modify() {
+			state.data.upstream.latest = latest;
+		}
 	}
 
 	/// Have this received copy's readers start a time anchor at the group starting there,
@@ -2454,9 +2454,6 @@ pub(super) fn clamp_combined(combined: Option<Subscription>, bound: Option<Durat
 			*max = Some(bound);
 		}
 	}
-	for join in &mut combined.joins {
-		join.budget = join.budget.min(bound);
-	}
 	Some(combined)
 }
 
@@ -3347,7 +3344,7 @@ impl RankedBench {
 	pub(crate) fn new(backlog: u64) -> Self {
 		use crate::{Timestamp, frame::Frame};
 		let producer = Producer::new(Arc::new(crate::broadcast::Info::default()), "bench", Info::timed());
-		let live = Range::from(Start::within(Duration::from_secs(1))).with_priority(9);
+		let live = Range::from(Start::live(Some(Duration::from_secs(1)))).with_priority(9);
 		let history = Range::ALL.with_priority(1).with_order(Order::Ascending);
 		let subscriber = producer.subscribe(Subscription::default().with_ranges([live, history]));
 		for key in 0..backlog {

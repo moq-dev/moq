@@ -526,23 +526,19 @@ fn spawn_drain(
 /// `max_delay` is the player's staleness budget: the ordered read waits that long for a
 /// group still in flight before it gives the group up and moves on.
 async fn drain(broadcast: broadcast::Consumer, max_delay: Duration, stats: &Stats) -> anyhow::Result<()> {
-	drain_track(broadcast.track(TRACK)?, max_delay, max_delay, stats).await
-}
-
-async fn drain_track(
-	source: track::Consumer,
-	join_lag: Duration,
-	max_delay: Duration,
-	stats: &Stats,
-) -> anyhow::Result<()> {
-	let _gauge = Gauge::inc(&stats.subscriptions);
-
+	let source = broadcast.track(TRACK)?;
 	let subscription = track::Subscription::default().with_ranges([track::Range::from(track::Start::Live {
-		min: Some(join_lag),
+		min: None,
 		max: Some(max_delay),
 	})]);
+	drain_track(async { Ok(source.subscribe(subscription).await?.ordered()) }, stats).await
+}
+
+async fn drain_track(join: impl Future<Output = anyhow::Result<track::Ordered>>, stats: &Stats) -> anyhow::Result<()> {
+	let _gauge = Gauge::inc(&stats.subscriptions);
+
 	let mut arrivals = Arrivals::new();
-	let mut track = source.subscribe(subscription).await?.ordered();
+	let mut track = join.await?;
 	let mut sequence = Sequence::new(stats);
 	let mut learned_shape = false;
 	let mut established = None;

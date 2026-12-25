@@ -858,16 +858,12 @@ fn max_delay_is_carried_only_before_lite07() {
 	assert_eq!(roundtrip(&msg, Version::Lite03).max_delay, Some(ms(250)));
 }
 
-/// A live start's max age rides beside its lag, in milliseconds plus one, rounded up, 0 for
-/// no limit.
+/// A live start's max age rides in milliseconds plus one, rounded up, 0 for no limit.
 #[test]
 fn a_live_starts_max_age_roundtrips_on_lite07() {
 	let ms = std::time::Duration::from_millis;
 	let live = |max| Range {
-		start: Some(Anchor::Live {
-			min: Some(ms(100)),
-			max,
-		}),
+		start: Some(Anchor::live(max)),
 		end: None,
 		..Range::OPEN
 	};
@@ -977,17 +973,15 @@ fn lite07_retunes_a_placed_join_in_place() {
 }
 
 /// An update retunes a live join wanted under another max age alone in place, keeping its
-/// Range ID and so where it was placed; anything else about it changing replaces it. The
-/// publisher refuses a retune naming no live join, or one twice.
+/// Range ID and so where it was placed; anything else about it changing replaces it, as does
+/// widening one that joined at the latest group alone. The publisher refuses a retune naming no
+/// live join, or one twice.
 #[test]
 fn lite07_retunes_a_live_join_in_place() {
 	let ms = std::time::Duration::from_millis;
 	let version = Version::Lite07;
-	let live = |min, max| Range {
-		start: Some(Anchor::Live {
-			min: Some(ms(min)),
-			max,
-		}),
+	let live = |max| Range {
+		start: Some(Anchor::live(Some(ms(max)))),
 		end: None,
 		..Range::OPEN
 	};
@@ -996,10 +990,10 @@ fn lite07_retunes_a_live_join_in_place() {
 		end: None,
 		..Range::OPEN
 	};
-	let mut sent = LiveRanges::new(version, &[live(100, Some(ms(500))), time]);
-	let mut live_side = LiveRanges::new(version, &[live(100, Some(ms(500))), time]);
+	let mut sent = LiveRanges::new(version, &[live(500), time]);
+	let mut live_side = LiveRanges::new(version, &[live(500), time]);
 
-	let edit = sent.edit(&[live(100, Some(ms(2000))), time]).unwrap();
+	let edit = sent.edit(&[live(2000), time]).unwrap();
 	assert_eq!(
 		edit,
 		RangeEdit::Edit {
@@ -1022,18 +1016,22 @@ fn lite07_retunes_a_live_join_in_place() {
 		Applied::Edit {
 			retired: vec![],
 			added: vec![],
-			retuned: vec![(0, live(100, Some(ms(2000))))],
+			retuned: vec![(0, live(2000))],
 		}
 	);
 	assert_eq!(live_side.numbered(), sent.numbered());
 
-	// Another lag is another join, placed afresh.
-	let edit = sent.edit(&[live(200, Some(ms(2000))), time]).unwrap();
+	// Another end is another join, placed afresh.
+	let ended = Range {
+		end: Some(Anchor::Time(9)),
+		..live(2000)
+	};
+	let edit = sent.edit(&[ended, time]).unwrap();
 	assert_eq!(
 		edit,
 		RangeEdit::Edit {
 			remove: vec![0],
-			add: vec![live(200, Some(ms(2000)))],
+			add: vec![ended],
 			retune: vec![],
 		}
 	);
@@ -1067,52 +1065,89 @@ fn lite07_retunes_a_live_join_in_place() {
 	assert!(live_side.apply(retune(vec![(2, max(None))])).is_ok());
 }
 
-/// Lite-07 carries a live join's lag as a start Anchor in whole milliseconds, rounded up,
-/// or none for no lag limit, on SUBSCRIBE and SUBSCRIBE_UPDATE alike; an end refuses it.
-/// An older wire carries it as no start.
+/// A live join that asked for the latest group alone is replaced once it widens, since a
+/// deployed 0.22 publisher keeps it at the group it joined at, with no `Min Age` this time. One
+/// narrowed to that group alone is retuned, and widens in place again, as its start never moved.
+#[test]
+fn lite07_replaces_a_latest_join_that_widens() {
+	let ms = |millis| Some(std::time::Duration::from_millis(millis));
+	let live = |max| Range {
+		start: Some(Anchor::live(max)),
+		..Range::OPEN
+	};
+	let mut sent = LiveRanges::new(Version::Lite07, &[live(ms(0))]);
+	let edit = sent.edit(&[live(ms(5000))]).unwrap();
+	assert_eq!(
+		edit,
+		RangeEdit::Edit {
+			remove: vec![0],
+			add: vec![live(ms(5000))],
+			retune: vec![],
+		}
+	);
+
+	for max in [ms(0), ms(5000)] {
+		let edit = sent.edit(&[live(max)]).unwrap();
+		assert_eq!(
+			edit,
+			RangeEdit::Edit {
+				remove: vec![],
+				add: vec![],
+				retune: vec![(1, Retune::max(max))],
+			}
+		);
+		assert_eq!(sent.edit(&[live(max)]).unwrap(), sent.unchanged(), "asked already");
+	}
+}
+
+/// Lite-07 still carries a live join's deprecated `Min Age` beside its `Max Age`, on SUBSCRIBE
+/// and SUBSCRIBE_UPDATE alike: 0 ms beside a `Max Age` of 0 ms alone, and absent otherwise. Any
+/// other one received is ignored. An end refuses a live join, and an older wire carries it as no
+/// start.
 #[test]
 fn a_live_start_roundtrips_only_on_lite07() {
 	let ms = |millis| Some(std::time::Duration::from_millis(millis));
-	let live = |min| Range {
-		start: Some(Anchor::Live { min, max: None }),
+	let live = |max| Range {
+		start: Some(Anchor::live(max)),
 		end: Some(Anchor::Time(9)),
 		..Range::OPEN
 	};
-	for (min, wire) in [
-		(ms(0), ms(0)),
-		(ms(250), ms(250)),
-		(Some(std::time::Duration::from_micros(1500)), ms(2)),
-		(None, None),
-	] {
+	for (max, min_age, max_age) in [(None, 0, 0), (ms(0), 1, 1), (ms(250), 0, 251)] {
+		let wire = wire_anchor(Some(Anchor::live(max)), false).unwrap();
+		assert_eq!(wire, (3, [Some(min_age), Some(max_age), None]), "{max:?}");
+
 		let mut msg = subscribe_sample();
-		msg.ranges = vec![live(min)];
-		assert_eq!(roundtrip(&msg, Version::Lite07).ranges, vec![live(wire)]);
+		msg.ranges = vec![live(max)];
+		assert_eq!(roundtrip(&msg, Version::Lite07).ranges, msg.ranges);
 
 		let update = SubscribeUpdate {
 			wanted_group: None,
 			priority: 0,
 			max_delay: Some(std::time::Duration::ZERO),
-			ranges: LiveRanges::new(Version::Lite07, &[]).edit(&[live(min)]).unwrap(),
+			ranges: LiveRanges::new(Version::Lite07, &[]).edit(&[live(max)]).unwrap(),
 			order: crate::track::Order::Descending,
 		};
 		let buf = update.encode_bytes(Version::Lite07).unwrap();
 		let got = crate::coding::decode_buf(&mut buf.as_ref(), Version::Lite07, |r, v| SubscribeUpdate::decode(r, v))
 			.unwrap();
-		assert!(matches!(got.ranges, RangeEdit::Edit { add, .. } if add == [live(wire)]));
+		assert!(matches!(got.ranges, RangeEdit::Edit { add, .. } if add == [live(max)]));
 	}
 
-	// The lag rides plus one, so zero says no lag limit, as the max age beside it does.
-	let anchor = |min| wire_anchor(Some(Anchor::Live { min, max: None }), false).unwrap();
-	assert_eq!(anchor(ms(250)), (3, [Some(251), Some(0), None]));
-	assert_eq!(anchor(None), (3, [Some(0), Some(0), None]));
+	// What a deployed 0.22 peer may send: only a `Min Age` of 0 ms says anything.
+	for (min_age, latest) in [(0, false), (1, true), (2, false), (251, false)] {
+		let mut buf = Vec::new();
+		let mut w = Encoder::new(&mut buf, Version::Lite07.into());
+		for value in [3, min_age, 501] {
+			w.varint(value).unwrap();
+		}
+		let got = decode_anchor(&mut Decoder::new(&buf, Version::Lite07.into()), false).unwrap();
+		assert_eq!(got, Some(Anchor::Live { latest, max: ms(500) }), "{min_age}");
+	}
 
 	// No start on a wire without the Anchor.
 	let mut msg = subscribe_sample();
 	msg.ranges = vec![Range {
-		start: Some(Anchor::Live {
-			min: ms(250),
-			max: None,
-		}),
+		start: Some(Anchor::live(None)),
 		end: None,
 		..Range::OPEN
 	}];
@@ -1121,10 +1156,7 @@ fn a_live_start_roundtrips_only_on_lite07() {
 	// A live end is refused both ways.
 	msg.ranges = vec![Range {
 		start: None,
-		end: Some(Anchor::Live {
-			min: ms(250),
-			max: None,
-		}),
+		end: Some(Anchor::live(None)),
 		..Range::OPEN
 	}];
 	assert!(msg.encode_bytes(Version::Lite07).is_err());
@@ -1276,10 +1308,7 @@ fn live_max_age_boundaries() {
 			);
 		}
 		msg.ranges = [
-			Anchor::Live {
-				min: Some(Duration::ZERO),
-				max,
-			},
+			Anchor::live(max),
 			Anchor::Joined {
 				at: Position::group(5),
 				max,
@@ -1302,6 +1331,7 @@ fn live_max_age_boundaries() {
 		let buf = update.encode_bytes(version).unwrap();
 		let got = crate::coding::decode_buf(&mut buf.as_ref(), version, |r, v| SubscribeUpdate::decode(r, v)).unwrap();
 		received.apply(got.ranges).unwrap();
-		assert_eq!(received.numbered(), [(0, msg.ranges[0]), (1, msg.ranges[1])]);
+		assert_eq!(received.numbered(), sent.numbered());
+		assert!((received.numbered().iter()).all(|(_, range)| range.max() == Some(max)));
 	}
 }

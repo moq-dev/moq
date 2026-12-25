@@ -11,7 +11,6 @@ import type { Probe as ProbeStats } from "../connection/stats.ts";
 import { BroadcastCache } from "../consume.ts";
 import type * as datagram from "../datagram.ts";
 import * as DatagramStream from "../datagram_stream.ts";
-import type { JoinAsk } from "../demand.ts";
 import { samePlaced } from "../demand.ts";
 import {
 	closeError,
@@ -36,8 +35,10 @@ import {
 	hiddenBelow,
 	hooks,
 	insertRun,
+	type Latest,
 	LegacyDrop,
 	NO_MAX_DELAY,
+	type Oldest,
 	type Run,
 	runGaps,
 	staleHole,
@@ -283,14 +284,10 @@ interface SubscribeEntry {
 	starts: Map<bigint, bigint | undefined>;
 	// The greatest intervening group known for each unanswered Time start, by Range ID.
 	timeFloors?: Map<bigint, bigint>;
-	// The tick the copy recorded each live join range's answer at, by Range ID (see
-	// `hooks.answerJoin`): one with none is still unanswered.
-	joinTicks: Map<bigint, number>;
 	// Bumped on each SUBSCRIBE_START, so a refresh held for a join's answer goes out once it lands.
 	startsChanged: Signal<number>;
-	// The narrowest max in milliseconds asked for each Range ID through its answer, or ever
-	// for a placed range. That max may have bounded the relay's own copy, so its answer
-	// places only readers within it.
+	// The narrowest max in milliseconds each placed live join range was ever asked under, by Range ID:
+	// an update never reopens a group the publisher dropped under it.
 	joinBudgets: Map<bigint, number>;
 	// The first group the ranges last sent ask for, which a lite-07 declaration answers.
 	floor?: bigint;
@@ -451,9 +448,6 @@ function sameList<T>(a: readonly T[], b: readonly T[], same: (x: T, y: T) => boo
 }
 
 const sameRun = (x: Run, y: Run) => x.start === y.start && x.end === y.end;
-
-const sameJoin = (x: JoinAsk, y: JoinAsk) =>
-	x.min === y.min && x.end === y.end && x.budget === y.budget && x.since === y.since;
 
 /** Subscribe to the peer and own its receive-side protocol tasks.
  * @internal
@@ -2090,9 +2084,8 @@ export class Subscriber {
 		});
 		// A new upstream subscription: stale runs an earlier one reported were judged under other terms.
 		hooks.supersedeStale(producer);
-		// A wire whose ranges carry each live join answers where each starts, which alone places a
-		// reader's.
-		if (hasRanges(this.version)) hooks.answersJoins(producer);
+		// Lite-07 says where the live feed is, and which group is the oldest, as it answers each range.
+		if (hasRanges(this.version)) hooks.awaitEdge(producer);
 		if (!hasRanges(this.version)) {
 			hooks.dropAnchors(producer);
 			// A wire without ranges starts a time anchor at the first group at or after it, so its
@@ -2142,7 +2135,6 @@ export class Subscriber {
 			live,
 			starts: new Map(),
 			startsChanged: new Signal(0),
-			joinTicks: new Map(),
 			joinBudgets: new Map(),
 			sent: 0,
 			stream: { kind: "setup" },
@@ -2775,7 +2767,6 @@ export class Subscriber {
 			live,
 			starts: new Map(),
 			startsChanged: new Signal(0),
-			joinTicks: new Map(),
 			joinBudgets: new Map(),
 			sent: 0,
 			// Its responses are read here, which owns this stream's end.
@@ -3167,11 +3158,23 @@ export class Subscriber {
 					entry.start = start ?? null;
 					// A tail waits for SUBSCRIBE_START to say where delivery starts.
 					entry.tail.touch();
+					// It names none of the groups below that the max age left out, so a reader within it
+					// would wait on them, while a wider one may still be brought them. Mirrors the Rust
+					// `Producer::start_limited`.
+					const limited = resolvesStart(this.version) && entry.dropBudget !== undefined;
 					hooks.startTrack(entry.track, {
 						start: entry.start,
 						requested: entry.requested,
+						limited,
 						restated: entry.restated,
 					});
+					if (limited && start !== undefined)
+						hooks.dropTrackGroups(
+							entry.track,
+							entry.requested ?? 0n,
+							start,
+							staleHole(entry.dropBudget as number, entry.staleCap),
+						);
 					// The groups the SUBSCRIBE asked for below it are not waited for, whatever the
 					// demand asks later. One that still arrives is delivered.
 					if (entry.requested !== undefined && start !== undefined)
@@ -3246,8 +3249,8 @@ export class Subscriber {
 	#started(entry: SubscribeEntry, msg: SubscribeStart): void {
 		const { id, start, largest } = msg;
 		const range = entry.live.get(id);
-		const follows = range !== undefined && (range.start?.live !== undefined || range.end === undefined);
-		if (!entry.live.assigned(id) || entry.starts.has(id) || (largest === "unknown" && follows))
+		const unknown = largest === "unknown" && range !== undefined && followsLive(range);
+		if (!entry.live.assigned(id) || entry.starts.has(id) || unknown)
 			throw new ProtocolViolation(`unexpected SUBSCRIBE_START: ${id}`);
 		// Recorded whole, so a relay answers its own readers that the group ended.
 		if (typeof largest === "object") hooks.reportedLargest(entry.track, largest.position, largest.ended);
@@ -3450,11 +3453,9 @@ export class Subscriber {
 		let sentFills: Run[] = [];
 		let sentFillOrder: track.Order | undefined;
 		let sentPriority = msg.priority;
-		// The time starts and live joins the readers waited on as the last update went out.
+		// The time starts the readers waited on as the last update went out.
 		let sentAsks: bigint[] = [];
-		let sentJoins: JoinAsk[] = [];
-		// The terms the publisher last heard; an update restating them tells it nothing, as when a
-		// join's tick moves while its probe is still unanswered.
+		// The terms the publisher last heard; an update restating them tells it nothing.
 		let live = new SubscribeUpdate({
 			priority: msg.priority,
 			order: msg.order,
@@ -3488,9 +3489,8 @@ export class Subscriber {
 			// cached group before the fresh one. Mirrors the Rust serve loop. Until the update below
 			// marks where those joins end, it counts as due.
 			let refresh = held !== undefined && joining(entry, held.before) ? undefined : newer;
-			// Lite-07 asks upstream to place each time start and live join the readers wait on.
+			// Lite-07 asks upstream to place each time start the readers wait on.
 			const asks = hasRanges(this.version) ? hooks.requested(track).asks() : [];
-			const joins = hasRanges(this.version) ? hooks.requested(track).joins() : [];
 			// Lite-07 asks the held fills' groups through the same subscription, each at the fills' own
 			// priority and order; a wire before it carries one policy, the demand's or the more urgent
 			// fills'.
@@ -3511,7 +3511,6 @@ export class Subscriber {
 					sameList(fillGroups, sentFills, sameRun) &&
 					(fillGroups.length === 0 || fills?.order === sentFillOrder) &&
 					sameList(asks, sentAsks) &&
-					sameList(joins, sentJoins, sameJoin) &&
 					this.#sameSubscription(current, lastSent))
 			) {
 				// Each wake releases the quiet signals too, including when termination wins.
@@ -3552,11 +3551,7 @@ export class Subscriber {
 					maxDelay: maxAge(ranges),
 				});
 				if (entry.stream.kind !== "reading") return;
-				const budget = Fit.budget(
-					fields,
-					entry.live.next(),
-					demanded.length + asks.length + joins.length + fillGroups.length,
-				);
+				const budget = Fit.budget(fields, entry.live.next(), demanded.length + asks.length + fillGroups.length);
 				const fitted = Fit.fit(demanded, fillGroups, entry.fills?.avoid() ?? [], budget);
 				// A fill's range starting past its run speaks only while that run is asked whole.
 				entry.fills?.retireSkipped(fitted.fills);
@@ -3566,36 +3561,28 @@ export class Subscriber {
 				const fillRanges: WireRange[] = fitted.fills.map((run) =>
 					withPolicy({ start: { absolute: run.start }, end: { absolute: run.end } }, fillPolicy),
 				);
-				// The probes the readers' asks and joins need, as many as fit beside the rest: those left
-				// out go once an answer lets the readers waiting on others go.
-				const wanted = wantedProbes(entry, asks, joins, fitted.ranges);
-				// A probe asks on behalf of the demand's readers, at what the demand asks as a whole.
-				const asked = wanted.probes.map((probe) => withPolicy(probe, demandPolicy));
+				// The probes the readers' asks need, as many as fit beside the rest: those left out go
+				// once an answer lets the readers waiting on others go. Each asks on behalf of the
+				// demand's readers, at what the demand asks as a whole.
+				const asked = probes(asks, fitted.ranges).map((probe) => withPolicy(probe, demandPolicy));
 				const probed = Fit.fitAfter(budget, [...fitted.ranges, ...fillRanges], asked);
-				// A live probe asked afresh is retired and added again, which the publisher answers anew.
-				const renew = fittedReasks(wanted.reasked, entry.live, probed);
 				// The demand's ranges, then the probes, then the fills'.
 				const kindOf = (id: bigint): RangeKind =>
 					entry.fillIds.has(id) ? "fill" : entry.probeIds.has(id) ? "probe" : "demand";
-				// Before a retune moves it: the publisher may answer under the max asked until then.
+				// Before a retune moves it: the publisher may drop a group under the max asked until then.
 				for (const [id, range] of entry.live.entries()) {
-					const live = range.start?.live;
 					const joined = range.start?.joined;
-					// Every max a placed join was ever asked under, answered or not: a retune keeps its
-					// answer, which proves history only if none was finite.
-					const recorded = live !== undefined ? !entry.joinTicks.has(id) : joined !== undefined;
-					if (!recorded) continue;
-					const max = (live ?? joined)?.max ?? null;
-					entry.joinBudgets.set(id, Math.min(entry.joinBudgets.get(id) ?? NO_MAX_DELAY, wireBudget(max)));
+					if (joined === undefined) continue;
+					const asked = entry.joinBudgets.get(id) ?? NO_MAX_DELAY;
+					entry.joinBudgets.set(id, Math.min(asked, wireBudget(joined.max)));
 				}
-				const edited = entry.live.edit(
-					[...fitted.ranges, ...probed, ...fillRanges],
-					{ probes: probed.length, fills: fillRanges.length, kindOf },
-					renew,
-				);
+				const edited = entry.live.edit([...fitted.ranges, ...probed, ...fillRanges], {
+					probes: probed.length,
+					fills: fillRanges.length,
+					kindOf,
+				});
 				edit = edited;
 				for (const id of entry.starts.keys()) if (!entry.live.get(id)) entry.starts.delete(id);
-				for (const id of entry.joinTicks.keys()) if (!entry.live.get(id)) entry.joinTicks.delete(id);
 				for (const id of entry.joinBudgets.keys()) if (!entry.live.get(id)) entry.joinBudgets.delete(id);
 				// Before the update reaches the wire, as the SUBSCRIBE did.
 				hooks.judgeUnder(entry.track, narrowest(entry.live));
@@ -3677,32 +3664,23 @@ export class Subscriber {
 			sentFillOrder = fills?.order;
 			sentPriority = priority;
 			sentAsks = asks;
-			sentJoins = joins;
 		}
 	}
 
 	#reportStarts(entry: SubscribeEntry): void {
-		// Where the publisher started each live range asked from a group's start, a placed join's
-		// with no max age, or from the oldest group as time 0, which a reader's time start there resolves to when the copy can't place it
-		// among its groups; and one asked as a live join, whose answer alone places that join for the
-		// copy's readers within the max it was asked under. Mirrors the Rust `SubStream::report_starts`.
+		// Where the publisher started each live range asked from a group's start, a placed join's with no
+		// max age, or from the oldest group as time 0, which a reader's time start there resolves to
+		// when the copy can't place it among its groups; and the oldest group it holds and how far it
+		// follows the live edge, where a reader's live join starts. Mirrors the Rust
+		// `SubStream::report_starts`.
 		const times: [bigint, bigint | undefined][] = [];
 		for (const id of entry.live.ids()) {
 			const range = entry.live.get(id);
 			if (range === undefined || !entry.starts.has(id)) continue;
 			// Undefined for a range with no group to deliver.
 			const at = entry.starts.get(id);
-			if (range.start?.live !== undefined) {
-				// Recorded once, as it arrives: a reader that began waiting since takes only a newer answer.
-				if (!entry.joinTicks.has(id)) {
-					const { min, max } = range.start.live;
-					const budget = Math.min(entry.joinBudgets.get(id) ?? NO_MAX_DELAY, wireBudget(max));
-					// Kept with it, so a retune wider after it lands still finds the answer narrower.
-					entry.joinBudgets.set(id, budget);
-					entry.joinTicks.set(id, hooks.answerJoin(entry.track, id, min, through(range.end), at, budget));
-				}
-				continue;
-			}
+			// It says which groups the publisher holds behind the live edge, not where a time is.
+			if (range.start?.live !== undefined) continue;
 			// A max age, now or under a retune since, may start a placed join past groups the publisher
 			// still holds, as stale for it alone, so its answer proves nothing of history. Its readers
 			// are placed already.
@@ -3719,10 +3697,8 @@ export class Subscriber {
 			if (at !== undefined || reaches(range.end, asked)) times.push([asked, at]);
 		}
 		hooks.timeStarts(entry.track, times);
-		hooks.retainJoins(entry.track, (id, min, end) => {
-			const range = entry.live.get(id);
-			return range !== undefined && wireJoin(range) === joinKey(min, end);
-		});
+		hooks.reportOldest(entry.track, oldest(entry));
+		hooks.reportLatest(entry.track, latest(entry));
 	}
 
 	// Declare where a lite-07 feed starts: the lowest start the live ranges report, or the
@@ -4493,27 +4469,48 @@ class ConsumeBroadcast extends broadcast.Consumer {
 }
 
 /**
- * The probes to ask for `asks` and `joins` beside the demand's `ranges` (see `probes` and
- * `joinProbes`), and the live probes to ask afresh. A time start's and a join's in turn, then
- * whichever kind is left, so a flood of either leaves the other its share of what fits. Mirrors the
- * Rust `wanted_probes`.
+ * The oldest group the publisher said it holds, answering the live ranges that reach back to it,
+ * whatever max age each asks: where every live join of the copy's readers starts. Undefined while no
+ * live range reaches back, or none is answered. Lite-07 only. Mirrors the Rust `SubStream::oldest`.
  *
  * @internal
  */
-export function wantedProbes(
-	entry: SubscribeEntry,
-	asks: readonly bigint[],
-	joins: readonly JoinAsk[],
-	ranges: readonly WireRange[],
-): { probes: WireRange[]; reasked: bigint[] } {
-	const times = probes(asks, ranges);
-	const joined = joinProbes(entry, joins, ranges);
-	const wanted: WireRange[] = [];
-	for (let i = 0; i < Math.max(times.length, joined.probes.length); i++) {
-		if (i < times.length) wanted.push(times[i]);
-		if (i < joined.probes.length) wanted.push(joined.probes[i]);
+export function oldest(entry: Pick<SubscribeEntry, "live" | "starts">): Oldest | undefined {
+	let all: Oldest | undefined;
+	for (const [id, range] of entry.live.entries()) {
+		const { start } = range;
+		if ((start !== undefined && start.live?.latest !== false) || !entry.starts.has(id)) continue;
+		const end = through(range.end);
+		// Holding nothing through its end, the publisher's oldest group is past it.
+		const group = entry.starts.get(id) ?? (end === undefined ? undefined : end + 1n);
+		if (group === undefined) continue;
+		if (all === undefined) all = { group, through: end };
+		else {
+			all.group = min(all.group, group);
+			all.through = all.through === undefined || end === undefined ? undefined : max(all.through, end);
+		}
 	}
-	return { probes: wanted, reasked: joined.reasked };
+	return all;
+}
+
+// How far the demand's live ranges the publisher answered follow the live edge. Undefined while none
+// does: bounded history alone says nothing of the groups published since. Lite-07 only. Mirrors the Rust
+// `SubStream::latest`.
+function latest(entry: SubscribeEntry): Latest | undefined {
+	let all: Latest | undefined;
+	for (const [id, range] of entry.live.entries()) {
+		if (!followsLive(range) || entry.fillIds.has(id) || entry.probeIds.has(id) || !entry.starts.has(id)) continue;
+		const end = through(range.end);
+		if (all === undefined) all = { through: end };
+		else all.through = all.through === undefined || end === undefined ? undefined : max(all.through, end);
+	}
+	return all;
+}
+
+// Whether `range` follows the live edge, starting at it or never ending, so its SUBSCRIBE_START always
+// carries a Largest. Mirrors the Rust `Range::follows_live`.
+function followsLive(range: WireRange): boolean {
+	return range.start?.live !== undefined || range.end === undefined;
 }
 
 // The probes to ask for `asks`, each a time start the copy's readers wait on, beside the demand's
@@ -4526,79 +4523,6 @@ function probes(asks: readonly bigint[], ranges: readonly WireRange[]): WireRang
 		if (time !== undefined) answered.add(time);
 	}
 	return asks.filter((time) => !answered.has(time)).map(probe);
-}
-
-// The probes to ask for `joins`, each a live join the copy's readers wait on, beside the demand's
-// `ranges`, and the live probes to ask afresh: one answered before a reader began waiting.
-//
-// A live range asking the join answers it when it is still unanswered under a max as wide as the
-// waiting readers', or was answered after every waiting reader began under one. The max asked
-// may have bounded the answering relay's copy. A demand range added by this edit also qualifies
-// because its answer comes after the edit. A probe stays until its readers stop waiting, so its
-// answer outlives their placing, and asks the widest max they wait with, retuned in place as that
-// moves. Mirrors the Rust `join_probes`.
-/** @internal */
-export function joinProbes(
-	entry: SubscribeEntry,
-	joins: readonly JoinAsk[],
-	ranges: readonly WireRange[],
-): { probes: WireRange[]; reasked: bigint[] } {
-	const out: WireRange[] = [];
-	const reasked: bigint[] = [];
-	for (const join of joins) {
-		const key = joinKey(join.min, join.end);
-		const answers = (id: bigint) => {
-			const asked = entry.joinBudgets.get(id) ?? NO_MAX_DELAY;
-			const live = entry.live.get(id)?.start?.live;
-			const now = live === undefined ? 0 : wireBudget(live.max);
-			// The publisher may answer under the max asked before a retune since.
-			const wide = Math.min(asked, now) >= join.budget;
-			const tick = entry.joinTicks.get(id);
-			if (tick === undefined) return !entry.starts.has(id) && wide;
-			return tick > join.since && wide;
-		};
-		// Each live range asking the join, with whether it is a probe.
-		const live: [bigint, boolean][] = [];
-		for (const [id, held] of entry.live.entries())
-			if (!entry.fillIds.has(id) && wireJoin(held) === key) live.push([id, entry.probeIds.has(id)]);
-		// A demand range answers only while this edit keeps it: one the going-out ranges no longer
-		// ask, hidden by a wider range or collapsed into another, is retired with its answer.
-		const kept = ranges.some((held) => wireJoin(held) === key);
-		const demandAnswers = kept && live.some(([id, probe]) => !probe && answers(id));
-		const added = kept && !live.some(([, probe]) => !probe);
-		if (demandAnswers || added) continue;
-		const probing = live.filter(([, probe]) => probe).map(([id]) => id);
-		if (!probing.some(answers)) reasked.push(...probing);
-		out.push(joinProbe(join));
-	}
-	return { probes: out, reasked };
-}
-
-// The range a copy asks its upstream to place the live join `join` with: the join itself, under the
-// widest max its readers wait with, so readers waiting on it share it, as a demand range asking it
-// goes out (see `toWireRanges`). Mirrors the Rust `join_probe`.
-function joinProbe(join: JoinAsk): WireRange {
-	const live = { min: join.min, max: join.budget < NO_MAX_DELAY ? join.budget : null };
-	return join.end === undefined ? { start: { live } } : { start: { live }, end: { time: join.end } };
-}
-
-/**
- * The live probes in `reasked` whose join a fresh probe among `probes` still asks, so each is
- * retired and asked afresh; the rest stay, as no probe that fit replaces them. Matched by the join
- * each asks, not the whole range: the fresh probe asks the max its readers now wait with, which may
- * differ from the one the live probe was answered under. Mirrors the Rust `fitted_reasks`.
- *
- * @internal
- */
-export function fittedReasks(reasked: Iterable<bigint>, live: LiveRanges, probes: readonly WireRange[]): Set<bigint> {
-	const kept = new Set(probes.map(wireJoin).filter((join) => join !== undefined));
-	const renew = new Set<bigint>();
-	for (const id of reasked) {
-		const range = live.get(id);
-		const join = range === undefined ? undefined : wireJoin(range);
-		if (join !== undefined && kept.has(join)) renew.add(id);
-	}
-	return renew;
 }
 
 // The narrowest max in milliseconds among the live joins of `live`, {@link NO_MAX_DELAY} for none:
@@ -4616,19 +4540,6 @@ function narrowest(live: LiveRanges): number {
 // A wire live start's max in milliseconds as a budget: {@link NO_MAX_DELAY} for none.
 function wireBudget(max: number | null): number {
 	return max ?? NO_MAX_DELAY;
-}
-
-// The live join `min` milliseconds behind the live edge (null for no lag limit) through the time
-// `end`, as one key.
-function joinKey(min: number | null, end: bigint | undefined): string {
-	return `${min}:${end ?? ""}`;
-}
-
-// The live join a wire range asks, as its lag and inclusive end (see `through`), undefined for one
-// that isn't a live join: where it lands doesn't depend on its max. Mirrors the Rust `wire_join`.
-function wireJoin(range: WireRange): string | undefined {
-	const live = range.start?.live;
-	return live === undefined ? undefined : joinKey(live.min, through(range.end));
 }
 
 // The exclusive group end past every range among `live`, undefined when one follows the live edge
@@ -4685,7 +4596,7 @@ function startsPast(range: WireRange, start: bigint): boolean {
 	if (from?.time !== undefined) return from.time >= start;
 	if (from?.absolute !== undefined) return from.absolute >= start;
 	if (from?.joined !== undefined) return from.joined.absolute >= start;
-	return from?.live?.min === 0;
+	return from?.live?.latest === true;
 }
 
 // Whether a lite-07 range with no group to deliver says its publisher held none at or before its

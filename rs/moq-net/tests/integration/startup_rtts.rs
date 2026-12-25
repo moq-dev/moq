@@ -171,11 +171,9 @@ async fn join(relay: &origin::Producer, version: Version) -> Viewer {
 }
 
 /// A viewer joining a broadcast its relay already carries for another viewer pays an exact
-/// number of round trips, counted apart on its own link and on the relay's uplink.
-///
-/// Discovery is served from the relay's table. Each subscribe also crosses the uplink once,
-/// even though the relay holds the live group: moq-lite places a live join only from an
-/// upstream answer given after the join was added.
+/// number of round trips on its own link, and none on the relay's uplink: the relay serves
+/// discovery from its table, and places the viewer's live joins by what its upstream already
+/// answered the first viewer's.
 #[kio::test]
 async fn lite07_warm_join_through_a_relay() {
 	const UPLINK: Duration = Duration::from_millis(30);
@@ -211,10 +209,62 @@ async fn lite07_warm_join_through_a_relay() {
 		Startup {
 			connected: RTT,
 			discovered: RTT * 2,
-			catalog: RTT * 3 + UPLINK,
-			media: RTT * 4 + UPLINK * 2,
+			catalog: RTT * 3,
+			media: RTT * 4,
 		}
 	);
 }
 
-over_a_link!(lite07_asks_in_the_first_flight, lite07_warm_join_through_a_relay,);
+/// A viewer waiting for a track's first group plays it the moment it crosses the link, though its
+/// max age moved while it waited: the publisher's one answer places the retuned join.
+#[kio::test]
+async fn lite07_a_join_retuned_before_the_first_group_starts_on_its_answer() {
+	let publisher = spawn_origin();
+	let route = publisher.route("live", origin::RouteOptions::hidden()).unwrap();
+	let info = track::Info::default()
+		.with_timescale(moq_net::Timescale::MILLI)
+		.with_max_age(Duration::from_secs(30));
+	let audio = route.broadcast().create_track("audio", info).unwrap();
+	route.announce().unwrap();
+
+	let viewer = spawn_origin();
+	let mut options = MockConnectOptions::new("moq-lite-07".parse().unwrap());
+	options.server_publish = Some(publisher.consume());
+	options.client_subscribe = Some(viewer.clone());
+	options.latency = RTT / 2;
+	let _pair = connect_mock(options).await;
+	let within = |millis| {
+		track::Subscription::default().with_ranges([track::Range::from(track::Start::Live {
+			min: None,
+			max: Some(Duration::from_millis(millis)),
+		})])
+	};
+	kio::clock::timeout(TIMEOUT, async {
+		let mut follow = viewer.consume().follow("live", None).unwrap();
+		let broadcast = follow.available().await.unwrap().expect("the broadcast is live");
+		let mut reader = broadcast
+			.track("audio")
+			.unwrap()
+			.subscribe(within(10_000))
+			.await
+			.unwrap();
+		kio::clock::sleep(RTT * 2).await;
+		reader.update(within(10_140)).unwrap();
+		kio::clock::sleep(RTT * 10).await;
+
+		let published = kio::clock::now();
+		let _live = audio.append_next(b"first".to_vec()).unwrap();
+		let mut group = reader.recv_group().await.unwrap().expect("a live track");
+		let frame = group.read_frame().await.unwrap().expect("a group with a frame");
+		assert_eq!(frame.payload.as_ref(), b"first");
+		assert_eq!(kio::clock::now() - published, RTT / 2);
+	})
+	.await
+	.expect("startup stalled");
+}
+
+over_a_link!(
+	lite07_asks_in_the_first_flight,
+	lite07_warm_join_through_a_relay,
+	lite07_a_join_retuned_before_the_first_group_starts_on_its_answer,
+);

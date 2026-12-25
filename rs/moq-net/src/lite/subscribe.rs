@@ -90,12 +90,15 @@ pub enum Anchor {
 	/// The group containing this time in the track's timescale (the highest start at or
 	/// below it), included as an end. Lite07+ only.
 	Time(u64),
-	/// The group containing the live edge minus `min` (`None` for no lag limit, reaching back
-	/// past every group), whose groups expire once they fall `max` behind the live edge (`None`
-	/// for no limit beyond the publisher's). Both are carried in whole milliseconds, rounded up.
-	/// A start only, lite07+ only: an older wire carries it as no start.
+	/// A live join reaching back past every group, whose groups expire once they fall `max`
+	/// behind the live edge (`None` for no limit beyond the publisher's), carried in whole
+	/// milliseconds, rounded up. A start only, lite07+ only: an older wire carries it as no
+	/// start.
 	Live {
-		min: Option<std::time::Duration>,
+		/// Whether it joined at the latest group instead, which a retune widening `max` never
+		/// moves: the wire's `Min Age` of 0 ms, sent beside a `max` of 0 alone (see
+		/// [`Self::live`]). Any other `Min Age` is ignored.
+		latest: bool,
 		max: Option<std::time::Duration>,
 	},
 	/// A live join already placed at this position, whose groups expire once they fall `max`
@@ -106,6 +109,17 @@ pub enum Anchor {
 		at: crate::track::Position,
 		max: Option<std::time::Duration>,
 	},
+}
+
+impl Anchor {
+	/// A live join whose groups expire once they fall `max` behind the live edge, at the latest
+	/// group when no other is within it, so a deployed 0.22 peer serves that group alone.
+	pub(crate) fn live(max: Option<std::time::Duration>) -> Self {
+		Self::Live {
+			latest: max == Some(std::time::Duration::ZERO),
+			max,
+		}
+	}
 }
 
 /// A span of a track, as the wire carries it.
@@ -156,15 +170,19 @@ impl Range {
 		}
 	}
 
-	/// Whether `other` asks for the same span, whatever its policy and live join's max age:
-	/// the edit a SUBSCRIBE_UPDATE retunes in place rather than placing afresh.
-	fn retunes(&self, other: &Self) -> bool {
+	/// This live range as a SUBSCRIBE_UPDATE retunes it in place to read as `other`, whatever
+	/// its policy and live join's max age, or `None` when it has to be placed afresh. A live
+	/// join at the latest group alone stays there whatever its max age, so one that widens is
+	/// replaced: its publisher never moves a start back for the groups it now reaches.
+	fn retuned(&self, other: &Self) -> Option<Self> {
 		let start = match (self.start, other.start) {
-			(Some(Anchor::Live { min, .. }), Some(Anchor::Live { min: other, .. })) => min == other,
-			(Some(Anchor::Joined { at, .. }), Some(Anchor::Joined { at: other, .. })) => at == other,
-			(start, other) => start == other,
+			(Some(Anchor::Live { latest: true, .. }), Some(Anchor::Live { latest: false, .. })) => return None,
+			(Some(Anchor::Live { latest, .. }), Some(Anchor::Live { max, .. })) => Some(Anchor::Live { latest, max }),
+			(Some(Anchor::Joined { at, .. }), next @ Some(Anchor::Joined { at: other, .. })) if at == other => next,
+			(start, other) if start == other => start,
+			_ => return None,
 		};
-		start && self.end == other.end
+		(self.end == other.end).then_some(Self { start, ..*other })
 	}
 
 	/// This range's live join max age, `None` for one that is not a live join.
@@ -490,8 +508,9 @@ pub(super) fn range_size(range: &Range, form: Form) -> Option<usize> {
 /// Decode one lite-07 range end: its type, then the fields that type carries. Type 0 is no
 /// anchor, a start the max age places and the live edge as an end. Type 1 is a presentation
 /// time (containment lookup, inclusive as an end). Type 2 is a position (exact group match,
-/// exclusive as an end), whose frame may be 0. Type 3, a live join's lag then its max age,
-/// each in milliseconds plus one with zero for no limit, is a start only, so `end` refuses it.
+/// exclusive as an end), whose frame may be 0. Type 3, a live join's deprecated min age, read
+/// only as whether it is zero, then its max age, each in milliseconds plus one with zero for no
+/// limit, is a start only, so `end` refuses it.
 /// So is type 4, a live join already placed: its group's start, a frame that may be 0, then
 /// its max age as type 3 carries it.
 fn decode_anchor(r: &mut Decoder<'_>, end: bool) -> Result<Option<Anchor>, DecodeError> {
@@ -504,7 +523,7 @@ fn decode_anchor(r: &mut Decoder<'_>, end: bool) -> Result<Option<Anchor>, Decod
 			Some(Anchor::Absolute(crate::track::Position { group, frame }))
 		}
 		3 if !end => Some(Anchor::Live {
-			min: r.varint_opt()?.map(std::time::Duration::from_millis),
+			latest: r.varint_opt()? == Some(0),
 			max: r.varint_opt()?.map(std::time::Duration::from_millis),
 		}),
 		4 if !end => Some(Anchor::Joined {
@@ -523,8 +542,9 @@ fn decode_anchor(r: &mut Decoder<'_>, end: bool) -> Result<Option<Anchor>, Decod
 /// An absolute position always goes out as type 2 (its group's start then its frame, which
 /// may be 0): a start from that exact group/frame, an exclusive end just before it. A time
 /// anchor goes out as type 1 (containment lookup, inclusive as an end). A live join goes out
-/// as its lag then its max age, each in milliseconds rounded up, plus one so zero says no
-/// limit, and one already placed as its position then its max age, each only as a start.
+/// as its min age, zero at the latest group and none otherwise, then its max age, each in
+/// milliseconds rounded up, plus one so zero says no limit, and one already placed as its
+/// position then its max age, each only as a start.
 fn wire_anchor(anchor: Option<Anchor>, end: bool) -> Result<(u64, [Option<u64>; 3]), EncodeError> {
 	let millis = wire_millis;
 	Ok(match anchor {
@@ -532,7 +552,7 @@ fn wire_anchor(anchor: Option<Anchor>, end: bool) -> Result<(u64, [Option<u64>; 
 		Some(Anchor::Time(time)) => (1, [Some(time), None, None]),
 		Some(Anchor::Absolute(position)) => (2, [Some(position.group), Some(position.frame), None]),
 		Some(Anchor::Live { .. } | Anchor::Joined { .. }) if end => return Err(EncodeError::InvalidState),
-		Some(Anchor::Live { min, max }) => (3, [Some(millis(min)), Some(millis(max)), None]),
+		Some(Anchor::Live { latest, max }) => (3, [Some(u64::from(latest)), Some(millis(max)), None]),
 		Some(Anchor::Joined { at, max }) => (4, [Some(at.group), Some(at.frame), Some(millis(max))]),
 	})
 }
@@ -1313,14 +1333,22 @@ impl LiveRanges {
 			}
 			return Ok((RangeEdit::Replace(ranges), Vec::new()));
 		}
-		// Each live range keeps at most one wanted copy, so duplicates edit like any other.
+		// Each live range keeps at most one wanted copy, so duplicates edit like any other. One
+		// that narrowed to the latest group alone already serves what a join there asks.
 		let mut wanted = std::collections::HashMap::<(K, Range), usize>::new();
 		for wanted_range in ranges {
 			*wanted.entry(*wanted_range).or_default() += 1;
 		}
+		let asks = |range: &Range| match range.start {
+			Some(Anchor::Live { max, .. }) => Range {
+				start: Some(Anchor::live(max)),
+				..*range
+			},
+			_ => *range,
+		};
 		let mut remove = Vec::new();
 		for (&id, range) in self.live.iter() {
-			match wanted.get_mut(&(key_of(id), *range)) {
+			match wanted.get_mut(&(key_of(id), asks(range))) {
 				Some(count) if *count > 0 => *count -= 1,
 				_ => remove.push(id),
 			}
@@ -1342,11 +1370,14 @@ impl LiveRanges {
 		remove.retain(|&id| {
 			let key = key_of(id);
 			let live = self.live[&id];
-			let found = (added.iter()).position(|(wanted_key, range)| *wanted_key == key && live.retunes(range));
-			let Some(index) = found else {
+			let found = (added.iter().enumerate()).find_map(|(index, (wanted_key, range))| {
+				let range = live.retuned(range).filter(|_| *wanted_key == key)?;
+				Some((index, range))
+			});
+			let Some((index, range)) = found else {
 				return true;
 			};
-			let (_, range) = added.remove(index);
+			added.remove(index);
 			let max = range.max().flatten();
 			retune.push((
 				id,

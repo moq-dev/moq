@@ -9,7 +9,15 @@
 import { type Run, runsFrom } from "../internal.ts";
 import { max } from "../util/key.ts";
 import { MAX_MESSAGE_SIZE } from "./message.ts";
-import { type Policy, rangeSize, subscriptionPolicy, varintSize, type WireRange, withPolicy } from "./subscribe.ts";
+import {
+	liveAnchor,
+	type Policy,
+	rangeSize,
+	subscriptionPolicy,
+	varintSize,
+	type WireRange,
+	withPolicy,
+} from "./subscribe.ts";
 
 /**
  * The most a SUBSCRIBE_UPDATE's fields besides its ranges take, size prefix included: nine
@@ -293,8 +301,8 @@ function bySpan(a: Span, b: Span): number {
 /**
  * One range per kind of start covering every range of that kind, from the earliest start to the
  * latest end. A time or absolute start is a span, so only ranges with no start and live joins are
- * left: those with no start all start at the same group, and the join reaching furthest back,
- * under the widest max, delivers what each of the others does. Each takes the most urgent policy
+ * left: those with no start all start at the same group, and the join under the widest max
+ * delivers what each of the others does. Each takes the most urgent policy
  * among those it covers. Mirrors the Rust `collapse`.
  */
 function collapse(ranges: readonly WireRange[]): WireRange[] {
@@ -311,11 +319,9 @@ function collapse(ranges: readonly WireRange[]): WireRange[] {
 		}
 		kinds[index] = withPolicy(kinds[index], subscriptionPolicy([kinds[index], range]));
 		const cover = kinds[index];
-		// The join reaching furthest back, none past one with no lag limit, under the widest max,
-		// delivers what each of the others does.
+		// The join under the widest max delivers what each of the others does.
 		const held = cover.start?.live;
-		if (held !== undefined && live !== undefined)
-			cover.start = { live: { min: widest(held.min, live.min), max: widest(held.max, live.max) } };
+		if (held !== undefined && live !== undefined) cover.start = liveAnchor(widest(held.max, live.max));
 		// The join placed earliest, under the widest max.
 		const placed = cover.start?.joined;
 		if (placed !== undefined && joined !== undefined) {

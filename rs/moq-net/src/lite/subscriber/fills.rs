@@ -860,6 +860,7 @@ impl Recovery {
 			subscription,
 			ranges,
 			max_age: None,
+			reopened: false,
 		};
 		let mut establish = serve.register(request, Some(copy));
 		establish.fin = one_shot;

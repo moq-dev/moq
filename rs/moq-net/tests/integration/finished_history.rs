@@ -155,23 +155,25 @@ impl Published {
 #[kio::test]
 async fn a_live_join_reads_the_history_its_publisher_serves() {
 	let secs = |secs| Some(Duration::from_secs(secs));
-	for (min, max, expected) in [
-		(secs(30), secs(30), &GROUPS[..]),
-		(None, secs(30), &GROUPS[..]),
-		(secs(30), None, &GROUPS[..]),
-		(None, None, &GROUPS[..]),
+	for (max, expected) in [
+		(secs(30), &GROUPS[..]),
+		(None, &GROUPS[..]),
 		// 5 s behind the newest group lies in the one starting at 8 s.
-		(secs(5), secs(30), &GROUPS[4..]),
-		(secs(0), secs(30), &GROUPS[7..]),
+		(secs(5), &GROUPS[4..]),
+		(secs(0), &GROUPS[7..]),
 	] {
 		for order in [Order::Ascending, Order::Descending] {
-			let range = Range::from(Start::Live { min, max }).with_order(order);
+			let start = match max {
+				Some(Duration::ZERO) => Start::LATEST,
+				max => Start::Live { min: None, max },
+			};
+			let range = Range::from(start).with_order(order);
 			for finished in [true, false] {
 				for sessions in 0..=3 {
 					let groups = Published::new(sessions, finished, 1, None).await.read(range).await;
 					assert_eq!(
 						groups, expected,
-						"{sessions} sessions, finished {finished}, min {min:?}, max {max:?}, {order:?}"
+						"{sessions} sessions, finished {finished}, max {max:?}, {order:?}"
 					);
 				}
 			}
@@ -183,7 +185,7 @@ async fn a_live_join_reads_the_history_its_publisher_serves() {
 #[kio::test]
 async fn a_live_join_ends_past_a_lost_group() {
 	let max = Some(Duration::from_secs(30));
-	let range = Range::from(Start::Live { min: max, max }).with_order(Order::Ascending);
+	let range = Range::from(Start::Live { min: None, max }).with_order(Order::Ascending);
 	for lost in [GROUPS[0], GROUPS[3]] {
 		let expected: Vec<u64> = GROUPS.into_iter().filter(|group| *group != lost).collect();
 		for sessions in 0..=3 {

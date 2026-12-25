@@ -242,7 +242,7 @@ impl Shape {
 	fn subscription(&self) -> Option<track::Subscription> {
 		(self.burst > 1).then(|| {
 			track::Subscription::default().with_ranges([track::Range::from(track::Start::Live {
-				min: Some(Duration::from_secs(30)),
+				min: None,
 				max: Some(Duration::from_secs(30)),
 			})])
 		})
@@ -1345,7 +1345,7 @@ pub(crate) fn group_opening(case: GroupOpenCase) -> Running<GroupOpen> {
 			let subscription = match case.timeline {
 				Timeline::Live { groups } => Some(track::Subscription::from(
 					track::Range::from(track::Start::Live {
-						min: Some(Duration::ZERO),
+						min: None,
 						max: Some(Duration::from_secs(groups as u64)),
 					})
 					.with_order(track::Order::Ascending),

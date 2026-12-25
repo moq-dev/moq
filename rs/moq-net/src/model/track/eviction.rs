@@ -37,9 +37,6 @@ pub(super) struct Eviction {
 	/// cached group instead, and so may find it fresh where it was stale. That needs a reader
 	/// with several ranges plus a group evicted, fetched back, and evicted again between them.
 	pub(super) departed: BTreeMap<u64, Departed>,
-	/// The newest live group the cache let go of, by key, and its newest frame: the live edge a
-	/// join measures stays where its publisher reached once the cache lets the newest group go.
-	pub(super) departed_edge: Option<(u64, Timestamp)>,
 	/// The highest group the cache let go of while it held it whole: it ended, so it stays in the
 	/// history reached (see [`TrackState::reached_end`]).
 	pub(super) departed_whole: Option<u64>,

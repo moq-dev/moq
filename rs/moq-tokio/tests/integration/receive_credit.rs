@@ -1547,7 +1547,7 @@ async fn join(bits_per_second: u64, stream_window: u64) -> Joined {
 	// Groups in flight fall behind the live edge, so a zero budget would skip them.
 	let subscription = || {
 		Subscription::default().with_ranges([moq_net::track::Range::from(moq_net::track::Start::Live {
-			min: Some(Duration::from_secs(60)),
+			min: None,
 			max: Some(Duration::from_secs(60)),
 		})])
 	};

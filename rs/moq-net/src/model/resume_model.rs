@@ -458,7 +458,7 @@ fn subscription(budget: Budget, range: Option<(u64, u64)>) -> track::Subscriptio
 	let range = match (range, budget) {
 		(Some((start, end)), _) => track::Range::groups(start..end),
 		(None, Budget::Hour) => track::Range::ALL,
-		(None, Budget::Short) => track::Range::from(track::Start::within(SHORT)),
+		(None, Budget::Short) => track::Range::from(track::Start::live(Some(SHORT))),
 	};
 	track::Subscription::default().with_ranges([range])
 }

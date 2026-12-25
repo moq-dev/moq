@@ -2323,7 +2323,7 @@ pub(crate) mod tests {
 			.subscribe(
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 					moq_net::track::Start::Live {
-						min: Some(RECORDING_MAX_AGE),
+						min: None,
 						max: Some(RECORDING_MAX_AGE),
 					},
 				)
@@ -2496,7 +2496,7 @@ pub(crate) mod tests {
 	fn passthrough_history(age: Duration) -> moq_net::track::Subscription {
 		moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 			moq_net::track::Start::Live {
-				min: Some(age),
+				min: None,
 				max: Some(age),
 			},
 		)])
@@ -3014,7 +3014,7 @@ pub(crate) mod tests {
 			.subscribe(
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 					moq_net::track::Start::Live {
-						min: Some(RECORDING_MAX_AGE),
+						min: None,
 						max: Some(RECORDING_MAX_AGE),
 					},
 				)]),
@@ -3284,7 +3284,7 @@ pub(crate) mod tests {
 				.subscribe(
 					moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 						moq_net::track::Start::Live {
-							min: Some(RECORDING_MAX_AGE),
+							min: None,
 							max: Some(RECORDING_MAX_AGE),
 						},
 					)]),

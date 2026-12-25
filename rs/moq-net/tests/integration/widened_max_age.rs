@@ -67,7 +67,12 @@ impl Chain {
 	}
 
 	async fn empty(version: &str, relay: bool) -> Self {
-		let version: Version = version.parse().unwrap();
+		Self::wired([version; 2], relay).await
+	}
+
+	/// Each hop's wire, publisher first.
+	async fn wired(versions: [&str; 2], relay: bool) -> Self {
+		let [version, downstream]: [Version; 2] = versions.map(|version| version.parse().unwrap());
 		let publisher = origin(1);
 		let relay = relay.then(|| origin(2));
 		let viewer = origin(3);
@@ -79,7 +84,7 @@ impl Chain {
 		options.server_gate = Some(source_gate.consume());
 		links.push(connect_mock(options).await);
 		if let Some(relay) = &relay {
-			links.push(peer(version, relay, &viewer).await);
+			links.push(peer(downstream, relay, &viewer).await);
 		}
 		let broadcast = publisher
 			.route("live", moq_net::origin::RouteOptions::hidden())
@@ -96,7 +101,11 @@ impl Chain {
 	}
 
 	fn populate(&self) {
-		for key in 0..GROUPS {
+		self.append(0..GROUPS);
+	}
+
+	fn append(&self, keys: std::ops::Range<u64>) {
+		for key in keys {
 			let group = self
 				.source
 				.append_group(Frame::new(Timestamp::new(key, Timescale::SECOND).unwrap(), &b"x"[..]))
@@ -317,13 +326,21 @@ async fn shared_recovery_lands_one_group_at_a_time() {
 
 #[kio::test]
 async fn a_warm_relay_serves_a_wider_newcomer_what_a_cold_one_would() {
-	for &version in VERSIONS {
-		let cold = Chain::new(version, true).await;
+	// Groups land on a lite-07 copy at their media time and on a lite-06 one as they arrive.
+	let mixed = ["moq-lite-06", VERSION];
+	for versions in VERSIONS.iter().map(|&version| [version; 2]).chain([mixed]) {
+		let version = versions.join(" then ");
+		let chain = async || {
+			let chain = Chain::wired(versions, true).await;
+			chain.populate();
+			chain
+		};
+		let cold = chain().await;
 		let mut wide = kio::clock::timeout(TIMEOUT, cold.subscribe(WIDE)).await.unwrap();
 		let want = kio::clock::timeout(TIMEOUT, received(&mut wide)).await.unwrap();
 		assert_eq!(want, (2..GROUPS).collect(), "{version}: cold");
 
-		let warm = Chain::new(version, true).await;
+		let warm = chain().await;
 		let mut narrow = kio::clock::timeout(TIMEOUT, warm.subscribe(NARROW)).await.unwrap();
 		let first = kio::clock::timeout(TIMEOUT, received(&mut narrow)).await.unwrap();
 		assert_eq!(
@@ -341,7 +358,7 @@ async fn a_warm_relay_serves_a_wider_newcomer_what_a_cold_one_would() {
 		// re-offered groups stale and takes none of them. A lite-06 copy carries none and ages a
 		// group by when it arrived, which was just now.
 		let late = kio::clock::timeout(TIMEOUT, received(&mut narrow)).await.unwrap();
-		let expected = match version {
+		let expected = match versions[0] {
 			VERSION => BTreeSet::new(),
 			_ => (2..6).collect(),
 		};
@@ -351,6 +368,38 @@ async fn a_warm_relay_serves_a_wider_newcomer_what_a_cold_one_would() {
 		let mut after = kio::clock::timeout(TIMEOUT, warm.subscribe(WIDE)).await.unwrap();
 		let got = kio::clock::timeout(TIMEOUT, received(&mut after)).await.unwrap();
 		assert_eq!(got, want, "{version}: a later newcomer");
+	}
+}
+
+/// A lite-06 upstream starts at the oldest group its max age leaves and names none below it, so a
+/// relay reports its viewers a lower start. A viewer reading in order still waits on nothing below
+/// the first group it wants, whether the publisher left those out as stale or never held them.
+#[kio::test]
+async fn an_ordered_viewer_behind_a_lite_06_upstream_waits_on_nothing_below_its_first_group() {
+	for (held, budget, want) in [
+		(0..GROUPS, NARROW, 6),
+		(0..GROUPS, WIDE, 2),
+		(4..GROUPS, NARROW, 6),
+		(4..GROUPS, WIDE, 4),
+	] {
+		let case = format!("{held:?} under {budget:?}");
+		let chain = Chain::wired(["moq-lite-06", VERSION], true).await;
+		chain.append(held);
+		let ordered = Range::ALL.with_order(track::Order::Ascending);
+		let joining = Subscription::default().with_ranges([ordered]).with_max(budget);
+		let joined = moq_net::clock::Instant::now();
+		let mut reader = chain.read(joining).await.ordered();
+		for want in want..GROUPS {
+			let group = kio::clock::timeout(TIMEOUT, reader.next_group())
+				.await
+				.expect("a group");
+			assert_eq!(group.unwrap().expect("the track is live").start, want, "{case}");
+		}
+		assert_eq!(
+			joined.elapsed(),
+			Duration::ZERO,
+			"{case}: waited on a group nobody sends"
+		);
 	}
 }
 
@@ -570,18 +619,13 @@ async fn a_legacy_viewer_beating_a_relay_copy_joins_at_the_live_edge() {
 				settle().await;
 			}
 			let mut reader = kio::clock::timeout(TIMEOUT, subscribing).await.unwrap().unwrap();
-			let asked = source.subscription().expect("the relay subscribed").ranges;
-			let live = asked.iter().all(|range| {
-				let Start::Live { min, .. } = range.start else {
-					return false;
-				};
-				budgeted || min == Some(Duration::ZERO)
-			});
+			// The groups the relay pulled. A viewer with a max age has it reach that far back too.
+			let pulled = upstream.server_transport.held_unis();
 			upstream.server_transport.release_unis();
 			let got = kio::clock::timeout(TIMEOUT, received(&mut reader)).await.unwrap();
-			if !live || got != BTreeSet::from([GROUPS - 1]) {
+			if (!budgeted && pulled != 1) || got != BTreeSet::from([GROUPS - 1]) {
 				failures.push(format!(
-					"{legacy} answered={answered}: received {got:?}, the relay asked for {asked:?}"
+					"{legacy} answered={answered}: received {got:?}, the relay pulled {pulled} groups"
 				));
 			}
 		}

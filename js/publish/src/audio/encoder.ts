@@ -1572,21 +1572,18 @@ export function resolve(captured: Format, selected: Codec): Resolved {
 	};
 }
 
-// How far back a subscription wants retained audio replayed. A live join starts its lag behind the
-// live edge, which a player states as its playout delay plus the codec's warmup, and never reaches
-// past its own max, so the largest of those bounds it. A join with no lag limit, as every join before
-// lite-07 is, starts from the oldest group but drops anything older than its max, so its max alone
-// bounds it. Any other range, one with an end included, is history, which wants the whole retention,
-// as does a join bounded by neither. Without a subscription nothing is replayed, so none is needed.
+// How far back a subscription wants retained audio replayed. A live join reaches its max age behind
+// the live edge, so the largest of those bounds it. Any other range, one with an end included, is
+// history, which wants the whole retention, as does a join with no max age. Without a subscription
+// nothing is replayed, so none is needed.
 function replayBudget(subscription: Moq.Track.Subscription | undefined): Duration | undefined {
 	if (!subscription) return undefined;
 	let reach: Duration | undefined;
 	for (const range of subscription.ranges ?? [{}]) {
 		if (typeof range.start !== "object" || range.end !== undefined) return undefined;
-		const { min, max = Duration.ZERO } = range.start.live;
-		const join = max === null ? min : min === null ? max : min.min(max);
-		if (join === null) return undefined;
-		reach = reach === undefined ? join : reach.max(join);
+		const { max = Duration.ZERO } = range.start.live;
+		if (max === null) return undefined;
+		reach = reach === undefined ? max : reach.max(max);
 	}
 	return reach;
 }

@@ -103,7 +103,7 @@ async fn import_onto(
 		.subscribe(
 			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 				moq_net::track::Start::Live {
-					min: Some(RECORDING_MAX_DELAY),
+					min: None,
 					max: Some(RECORDING_MAX_DELAY),
 				},
 			)]),

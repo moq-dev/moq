@@ -253,21 +253,23 @@ async function subscribe() {
 			}
 			console.error("lite07 step=latest ok");
 
-			// A live join two seconds behind the live edge (7750): the group containing 5750, then on.
+			// A live join whose max age reaches past every group, however long the earlier steps took.
+			const reaching = { live: { min: null, max: Duration.secs(3600) } };
+			seen = await drain(
+				remote.subscribe({ ranges: [{ start: reaching, end: LATEST, priority: 0, order: "ascending" }] }),
+			);
+			assert.deepEqual(seen, HISTORY, "max age");
+			console.error("lite07 step=age ok");
+
+			// A live join follows the live edge.
 			const live: Moq.Track.Range = {
-				start: { live: { min: Duration.millis(2000), max: null } },
+				start: { live: { min: null, max: Duration.ZERO } },
 				priority: 2,
 				order: "descending",
 			};
 			const track = remote.subscribe({ ranges: [live] });
 			try {
-				const joined = new Set<bigint>();
-				while (joined.size < 2) {
-					const start = await next(track, "live join ended");
-					assert(start === 5000n || start === 7000n, `live join delivered group ${start}`);
-					assert(!joined.has(start), `group ${start} delivered twice`);
-					joined.add(start);
-				}
+				assert.equal(await next(track, "live join ended"), LATEST, "live join");
 				process.stdout.write("live\n");
 				assert.equal(await next(track, "live join ended"), LIVE, `live join missed group ${LIVE}`);
 				console.error("lite07 step=live ok");
@@ -309,7 +311,7 @@ async function subscribe() {
 	} finally {
 		request.close();
 	}
-	console.error("lite07 clean tracks,time,ranges,fetch,skip,latest,live,update,refresh,listing,end,unlisted");
+	console.error("lite07 clean tracks,time,ranges,fetch,skip,latest,age,live,update,refresh,listing,end,unlisted");
 }
 
 try {

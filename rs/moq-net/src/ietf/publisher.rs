@@ -2569,7 +2569,7 @@ impl SubscribeTrack {
 			}
 			.apply(&mut subscription),
 			// Every other filter starts at the live edge, which resolves below.
-			None => live_join(&mut subscription),
+			None => LiveJoin::Latest.apply(&mut subscription),
 		}
 
 		// Subscribe before resolving the filter: on a routed broadcast the live edge only
@@ -2619,7 +2619,7 @@ impl SubscribeTrack {
 			range.start = Some(next);
 		}
 		let knows_edge = subscribed.knows_edge(&kio::Waiter::noop());
-		range.request(&mut subscription, msg.filter, edge, knows_edge);
+		let join = range.request(&mut subscription, msg.filter, edge, knows_edge, None);
 		let _ = subscribed.update(subscription);
 		// Serve the track while reading updates; only abrupt closure cancels on draft-22. A
 		// fill or joining FETCH ranks in the same subscription as the group it carries.
@@ -2633,6 +2633,7 @@ impl SubscribeTrack {
 		.compression(flate)
 		.ranked(publisher.priority.clone());
 		serve.filter = msg.filter;
+		serve.join = join;
 		// A fixed start is no join, so its NEW_GROUP_REQUEST asks as an update's would.
 		if fixed.start.is_some()
 			&& let Some(value) = msg.new_group
@@ -7225,6 +7226,8 @@ struct TrackServe {
 	requested: ServeRange,
 	/// The live cursor's lowest group, which only a widening filter lowers.
 	floor: u64,
+	/// The live join it asks for, `None` once an absolute filter names its start.
+	join: Option<LiveJoin>,
 	filled: Option<Filled>,
 	/// Active group streams also observe narrowing, even while waiting for another frame.
 	bounds: kio::Producer<ServeRange>,
@@ -7328,12 +7331,13 @@ impl TrackServe {
 			datagram_track: None,
 			compression: false,
 			session,
-			track,
 			request_id,
 			version,
 			range,
 			requested: range,
 			floor,
+			join: None,
+			track,
 			filled: None,
 			bounds: kio::Producer::new(range),
 			filter: Filter::Unfiltered,
@@ -7405,7 +7409,7 @@ impl TrackServe {
 		// Only a new filter moves the request: the edge an old one resolved against has moved.
 		if update.filter.is_some() {
 			let knows_edge = self.track.knows_edge(&kio::Waiter::noop());
-			range.request(&mut subscription, self.filter, edge, knows_edge);
+			self.join = range.request(&mut subscription, self.filter, edge, knows_edge, self.join);
 		}
 		self.track.update(subscription)?;
 		let fill = update.fill.map(|fill| fill_range(fill, self.filter, edge));
@@ -7505,6 +7509,23 @@ impl TrackServe {
 			ranking: self.ranking.clone(),
 			opened: self.opened.clone(),
 		}))
+	}
+
+	/// Keep a live join where the track placed it; see [`LiveJoin`].
+	fn keep_joined(&mut self) -> Result<(), Error> {
+		if self.join != Some(LiveJoin::Latest) {
+			return Ok(());
+		}
+		let Some(resolved) = self.track.resolved_keys([0]).pop().flatten() else {
+			return Ok(());
+		};
+		// The latest group may be one its upstream only reported, still on its way.
+		let reported = self.track.peek_largest().map_or(0, |largest| largest.group);
+		let join = LiveJoin::At(resolved.start.max(self.floor.min(reported)));
+		self.join = Some(join);
+		let mut subscription = self.track.subscription();
+		join.apply(&mut subscription);
+		self.track.update(subscription)
 	}
 
 	/// Move the subscriber priority, for the group streams already open as well as later ones.
@@ -7743,6 +7764,7 @@ impl TrackServe {
 					self.children.push(opening);
 				}
 			}
+			self.keep_joined()?;
 			match self.track.poll_recv_group(waiter) {
 				Poll::Ready(Ok(Some(group))) => {
 					let key = group.start;
@@ -9849,29 +9871,40 @@ impl ServeRange {
 	}
 
 	/// Ask for this range, resolved from `filter` against `edge`. A filter other than an
-	/// absolute one starting at the latest group or past it stays a [`live_join`], which the
-	/// serve's floor trims to the range: a time start there would also have the route replay
+	/// absolute one starting at the latest group or past it stays a [`LiveJoin`], where `joined`
+	/// already is, which the serve's floor trims to the range: a time start there would also have the route replay
 	/// what it retains. On a track with no group yet it asks from the oldest group, since
 	/// nothing is retained, and a live join would start at whichever group lands first. Only one
 	/// that `knows_edge` is such a track: until its upstream says where the live edge is, a cold
 	/// copy looks the same, and stays a live join for the upstream to place.
-	fn request(&self, subscription: &mut Subscription, filter: Filter, edge: LiveEdge, knows_edge: bool) {
+	/// Returns that join.
+	fn request(
+		&self,
+		subscription: &mut Subscription,
+		filter: Filter,
+		edge: LiveEdge,
+		knows_edge: bool,
+		joined: Option<LiveJoin>,
+	) -> Option<LiveJoin> {
 		let live = !matches!(filter, Filter::Absolute { .. })
 			&& self.end.is_none()
 			&& match edge.latest {
 				Some(latest) => self.start.is_none_or(|start| start.group >= latest),
 				None => !knows_edge,
 			};
-		match live {
-			true => live_join(subscription),
-			// From time zero rather than with no start: replacing a live join's range with an
-			// equal one would leave it where it already resolved.
-			false => ServeRange {
-				start: self.start.or(Some(Location { group: 0, object: 0 })),
-				..*self
-			}
-			.apply(subscription),
+		if live {
+			let join = joined.unwrap_or(LiveJoin::Latest);
+			join.apply(subscription);
+			return Some(join);
 		}
+		// From time zero rather than with no start: replacing a live join's range with an
+		// equal one would leave it where it already resolved.
+		ServeRange {
+			start: self.start.or(Some(Location { group: 0, object: 0 })),
+			..*self
+		}
+		.apply(subscription);
+		None
 	}
 
 	/// Bound `subscription` to the whole groups this range touches: a model subscription
@@ -9883,17 +9916,30 @@ impl ServeRange {
 	}
 }
 
-/// Ask for a live join with no lag, as a SUBSCRIBE without an absolute start does: a range
-/// from the oldest group would have a relay's route replay everything it retains, and
-/// SUBSCRIBE_OK then name the oldest group replayed so far as Largest. No group of it
-/// expires short of the publisher's max age, since this draft's SUBSCRIBE carries none.
-fn live_join(subscription: &mut Subscription) {
-	let policy = subscription.policy();
-	let join = track::Range::from(track::Start::Live {
-		min: Some(Duration::ZERO),
-		max: None,
-	});
-	*subscription = std::mem::take(subscription).with_ranges([join.with_policy(policy)]);
+/// How a SUBSCRIBE without an absolute start joins the live feed.
+///
+/// It asks for the latest group: a range reaching back would have a relay's route replay
+/// everything it retains, and SUBSCRIBE_OK then name the oldest group replayed so far as
+/// Largest. Once the track places it, it asks for every group from there on: this draft's
+/// SUBSCRIBE carries no max age, so none expires short of the publisher's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiveJoin {
+	/// No group places it yet.
+	Latest,
+	/// It joined at this group.
+	At(u64),
+}
+
+impl LiveJoin {
+	/// Ask for this join alone, at the policy `subscription` has.
+	fn apply(self, subscription: &mut Subscription) {
+		let start = match self {
+			Self::Latest => track::Start::LATEST,
+			Self::At(group) => track::Start::Time(group),
+		};
+		let join = track::Range::from(start).with_policy(subscription.policy());
+		*subscription = std::mem::take(subscription).with_ranges([join]);
+	}
 }
 
 /// The slice of one group a subscription's [`ServeRange`] selects.

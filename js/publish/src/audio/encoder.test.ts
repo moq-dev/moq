@@ -35,7 +35,7 @@ const Audio = await import("./index.ts");
 
 // A live join reaching `ms` back, whose groups stay wanted that long.
 const within = (ms: number): Moq.Track.Subscription => ({
-	ranges: [{ start: { live: { min: Duration.millis(ms), max: Duration.millis(ms) } } }],
+	ranges: [{ start: { live: { min: null, max: Duration.millis(ms) } } }],
 });
 
 const captured: Format = { sampleRate: 48_000, channelCount: 2 };
@@ -2319,17 +2319,10 @@ test("default audio replays the last second after three seconds without a subscr
 
 // Replayed groups reach the track as fresh arrivals, so only the encoder can tell they are old: a
 // live viewer rejoining after seconds idle would otherwise wade through all of them first. A live
-// join states how far back it plays as its lag, which bounds the replay however far its max reaches,
-// and a lag past its max, or no lag limit at all (as a join before lite-07 has), is bounded by the max.
-const live = (min: number, max: number) => [
-	{ start: { live: { min: Duration.millis(min), max: Duration.millis(max) } } },
-];
-for (const [name, subscription] of [
-	["a live join's lag", { ranges: live(130, 10_000) }],
-	["a live join's max when that is shorter than its lag", { ranges: live(10_000, 130) }],
-	["a join with no lag limit's max", { ranges: [{ start: { live: { min: null, max: Duration.millis(130) } } }] }],
-] as [string, Moq.Track.Subscription][]) {
-	test(`demand replays only the retained audio ${name} still wants`, async () => {
+// join's max age bounds the replay, whatever its deprecated `min` states.
+for (const min of [null, Duration.ZERO, Duration.secs(10)]) {
+	const subscription = { ranges: [{ start: { live: { min, max: Duration.millis(130) } } }] };
+	test(`demand replays only the retained audio a live join of min ${min?.asMillis()} still wants`, async () => {
 		using _webcodecs = installFakeWebCodecs();
 		const broadcast = new Broadcast({ origin: new Moq.Origin.Producer(), name: Moq.Path.from("rejoin.hang") });
 		const feed = new Feed();
@@ -2365,13 +2358,13 @@ for (const [name, subscription] of [
 }
 
 // A range with an end asks for history up to it, so it gets the whole retention whatever its max, as
-// Rust's twin does, and a join bounded by neither lag nor max drops nothing.
+// Rust's twin does, and a join with no max drops nothing.
 for (const [name, subscription] of [
 	[
 		"a join with an end",
 		{ ranges: [{ start: { live: { min: null, max: Duration.millis(2_000) } }, end: 150n * 20_000n }] },
 	],
-	["a join bounded by neither lag nor max", { ranges: [{ start: { live: { min: null, max: null } } }] }],
+	["a join with no max", { ranges: [{ start: { live: { min: null, max: null } } }] }],
 ] as [string, Moq.Track.Subscription][]) {
 	test(`${name} replays the whole retention`, async () => {
 		using _webcodecs = installFakeWebCodecs();

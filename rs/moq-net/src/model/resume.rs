@@ -69,7 +69,7 @@ use super::idle::{Idle, Walk};
 use super::record::{Pending, Record, Report};
 use super::skips::Skips;
 use super::subscription::{
-	Accounted, Budget, Containing, Cover, Holdings, Joining, Position, Resolved, Subscription, Unheld, Window,
+	Accounted, Budget, Containing, Cover, Holdings, Position, Resolved, Subscription, Unheld, Window,
 };
 use super::track::Failure;
 use crate::ledger;
@@ -757,7 +757,7 @@ impl Consumer {
 			let mut mirrored = Mirrored::default();
 			mirrored.history = prefs.history;
 			for (key, range) in prefs.ranges() {
-				mirrored.insert(key, range, prefs.joining(key));
+				mirrored.insert(key, range, prefs.placed(key));
 			}
 			(mirrored, prefs.revision)
 		};

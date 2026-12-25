@@ -59,7 +59,7 @@ fn counted_demand_matches_a_full_fold() {
 		// Some live joins already placed, as a route switch asks them.
 		let mut placed = BTreeMap::new();
 		for (index, range) in (0..).zip(&ranges) {
-			if range.join().is_some() && rng.random_bool(0.5) {
+			if range.is_live() && rng.random_bool(0.5) {
 				placed.insert(index, rng.random_range(0..8));
 			}
 		}
@@ -75,7 +75,6 @@ fn counted_demand_matches_a_full_fold() {
 				.random_bool(0.5)
 				.then(|| Position::new(rng.random_range(0..8), rng.random_range(1..4))),
 			asks: Vec::new(),
-			joins: Vec::new(),
 		};
 		match (&mut slots[index], rng.random_range(0..3)) {
 			(slot @ None, _) => *slot = Some((producer.subscribe(next.clone()), next)),

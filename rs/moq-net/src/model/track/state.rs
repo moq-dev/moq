@@ -147,33 +147,35 @@ impl TrackState {
 		self.data.fills.lock().release();
 	}
 
-	/// The upstream's answer to the live join `min` through `end`, recorded after join tick
-	/// `since` under a budget at least as wide as the reader's `budget`, capped by the cache
-	/// ceiling as the copy's own ask is.
-	pub(super) fn join_answer(
-		&self,
-		min: Option<Duration>,
-		end: Option<u64>,
-		budget: Duration,
-		since: u64,
-	) -> Option<JoinAnswer> {
-		// Judged as asked: the copy asks a join capped by its cache ceiling, so a reader wanting
-		// more is still placed by an answer to that cap. Nothing wider is ever asked.
-		let budget = clamp_max_delay(budget, self.demand_bound());
-		(self.data.upstream.join_answers.lock()).newest(min, end, budget, since)
-	}
-
-	/// Whether only its upstream's answer places a reader's live join here: a lite-07 copy
-	/// whose session may still ask, until its end is reached with its tail settled. A publisher
-	/// may answer a range as late as the track's end, so an end alone leaves the join to its
+	/// Whether only its upstream says which group is the oldest here: a lite-07 copy whose
+	/// session may still ask, until its end is reached with its tail settled. A publisher may
+	/// answer a range as late as the track's end, so an end alone leaves a live join to its
 	/// answer, and a read waits on it for exactly as long as it cannot end.
-	pub(super) fn joins_answered(&self) -> bool {
-		self.data.upstream.answers_joins
+	pub(super) fn awaits_oldest(&self) -> bool {
+		matches!(self.data.upstream.edge, EdgeSource::Answer { .. })
 			&& match &self.outcome {
 				Outcome::Open => true,
 				Outcome::Ending(_) => !self.is_complete(),
 				Outcome::Sealed(_) | Outcome::Dropped { .. } | Outcome::Aborted { .. } => false,
 			}
+	}
+
+	/// Whether a live join ending at `end` waits for this lite-07 copy's upstream to say which group
+	/// is the latest: nothing it answered so far follows the live edge that far.
+	pub(super) fn awaits_latest(&self, end: Option<u64>) -> bool {
+		matches!(self.data.upstream.edge, EdgeSource::Answer { .. })
+			&& !(self.outcome.is_final() || self.declared().is_some())
+			&& !self.data.upstream.latest.is_some_and(|latest| latest.covers(end))
+	}
+
+	/// Whether this copy's source said where the live feed is; see [`Subscriber::knows_edge`].
+	pub(super) fn knows_edge(&self) -> bool {
+		let ended = self.outcome.is_final() || self.declared().is_some();
+		match self.data.upstream.edge {
+			EdgeSource::Cache => true,
+			EdgeSource::Answer { answered } => answered || ended,
+			EdgeSource::FirstGroup { .. } => self.largest().is_some() || ended,
+		}
 	}
 
 	/// A wire copy can place a time from a held span and publisher skips, or an upstream
@@ -628,11 +630,6 @@ impl TrackState {
 				self.cache.group_loosened(key);
 			}
 			return;
-		}
-		if let Some(latest) = slot.group.latest()
-			&& self.data.eviction.departed_edge.is_none_or(|edge| (key, latest) > edge)
-		{
-			self.data.eviction.departed_edge = Some((key, latest));
 		}
 		let below = self
 			.data
@@ -1973,29 +1970,6 @@ impl TrackState {
 		}
 	}
 
-	/// Wake `waiter` on what may place a live join besides a change to the track.
-	///
-	/// On a copy whose upstream answers joins, that is the next answer, which wakes nobody else.
-	/// It may land between the reader judging the answers and registering here, so the reader
-	/// syncs its window again before parking.
-	///
-	/// Otherwise the newest started live group's writes are the track's edge signal. A newer group
-	/// arriving or starting switches the watch, without any forwarding work on frame writes.
-	pub(super) fn watch_join(&self, waiter: &kio::Waiter) {
-		// Still watched once the end is declared: an answer places a join even then.
-		if self.data.upstream.answers_joins {
-			self.data.upstream.join_answers.lock().watch(waiter);
-		}
-		let mut measuring = !self.joins_answered() && self.timescale().is_some();
-		for (_, slot) in self.walked(..).rev() {
-			if slot.group.poll_started(waiter).is_ready() && measuring && slot.group.latest().is_some() {
-				// While open, every write wakes a poll on the group's state.
-				let _ = slot.group.poll_closed(waiter);
-				measuring = false;
-			}
-		}
-	}
-
 	/// Wake `waiter` once the largest group starts, which changes only the group; see
 	/// [`Self::tail_asks`].
 	pub(super) fn watch_final_start(&self, waiter: &kio::Waiter) {
@@ -2375,22 +2349,27 @@ impl TrackState {
 	/// publisher reports it: past the groups held there and after that the budget expired, as
 	/// delivery starts at the first group it serves.
 	///
-	/// A copy whose upstream answers joins reports the answer that placed it, given under a max
-	/// at least as wide: its upstream judged the groups, and those owed from there may not have
-	/// arrived yet. Any other copy starts no lower than where its upstream said its feed starts,
-	/// that wire's answer for the whole subscription. It skips a stale group only once every key
-	/// below it is given up for the reader, since a group still on its way there may be fresh, and
-	/// so does a publisher whose handlers serve the history its cache lacks.
+	/// A copy whose upstream still says where its groups are reports the placement as it is: the
+	/// groups owed from there may not have arrived yet. One from before lite-07 starts no lower
+	/// than where its upstream said its feed starts, that wire's answer for the whole
+	/// subscription, unless it asked under a max age, below which more may be held, as below a
+	/// lite-07 feed, which may start at the latest group.
+	/// It skips a stale group only once every key below it is given up for the reader, since a
+	/// group still on its way there may be fresh, and so does a publisher whose handlers serve
+	/// the history its cache lacks.
 	pub(super) fn join_start(&self, placed: u64, budget: Duration) -> u64 {
-		if self.joins_answered() {
+		if self.awaits_oldest() {
 			return placed;
 		}
 		let clamped = clamp_max_delay(budget, self.max_age_bound());
 		let edge = self.drift_edge(&Servable::ALL);
 		let received = self.data.upstream.anchors.received();
 		let owed = received || self.fills_fetches();
+		let answered = matches!(self.data.upstream.edge, EdgeSource::Answer { .. });
 		let mut from = match self.data.upstream.start {
-			FeedStart::Declared(start) | FeedStart::Resolved(start) if received => placed.max(start),
+			FeedStart::Declared(start) | FeedStart::Resolved { start, limited: false } if received && !answered => {
+				placed.max(start)
+			}
 			_ => placed,
 		};
 		for (&key, _) in self.walked(from..) {
@@ -2410,11 +2389,11 @@ impl TrackState {
 	/// a key this copy has not accounted for does not stop it, since a group arriving there
 	/// later is not yet owed.
 	///
-	/// A copy whose upstream answers joins defers to that answer, as [`Self::join_start`] does:
-	/// groups owed from there may not have arrived yet. `cap` is the reader's exclusive end, the
+	/// A copy whose upstream still says where its groups are keeps the placement, as
+	/// [`Self::join_start`] does. `cap` is the reader's exclusive end, the
 	/// edge its drift is judged against.
 	pub(super) fn fresh_start(&self, placed: u64, budget: Duration, cap: Option<u64>) -> u64 {
-		if self.joins_answered() {
+		if self.awaits_oldest() {
 			return placed;
 		}
 		let edge = self.drift_edge(&Servable::ALL.below(cap));
@@ -2428,21 +2407,18 @@ impl TrackState {
 		from
 	}
 
-	/// Where a bounded live join placed at `target` starts after groups evicted before it.
-	/// A publisher answering the join never holds those groups (see [`Self::join_start`]), so a
-	/// direct reader starts at the first group this copy holds after them, regardless of freshness.
-	pub(super) fn past_departures(&self, target: u64) -> u64 {
-		// The cache let go of the last group starting by `target`, which then contains it.
-		let Some((&gone, _)) = self.data.eviction.departed.range(..=target).next_back() else {
-			return target;
-		};
-		if self.walked(gone..=target).next().is_some() {
-			return target;
+	/// Where a live join reaching back to the oldest group held starts: past the groups the cache
+	/// let go of below it, which it would only report as gone, or at 0 while a lower one may
+	/// still arrive or a handler, a received copy's session included, serves the history the
+	/// cache lacks.
+	pub(super) fn past_departures(&self) -> u64 {
+		if self.data.fills.read().has_handlers() {
+			return 0;
 		}
-		let Some((&first, _)) = self.walked(target..).next() else {
-			return target;
-		};
+		let first = self.walked(..).next().map(|(&key, _)| key);
 		first
+			.filter(|first| self.data.eviction.departed.range(..first).next().is_some())
+			.unwrap_or(0)
 	}
 
 	/// The first drop of `run` this track holds that settles a reader within `budget` reading
@@ -4979,6 +4955,9 @@ impl TrackState {
 	/// stale, so readers get nothing from it until the route answers again.
 	pub(super) fn set_idle(&mut self) {
 		self.data.ingest.stop();
+		// The next feed says again how far back it reaches, and that it follows the live edge.
+		self.data.upstream.oldest = None;
+		self.data.upstream.latest = None;
 		let newest = self
 			.data
 			.lookup
@@ -5125,7 +5104,6 @@ impl TrackState {
 			.get_mut()
 			.unwrap_or_else(PoisonError::into_inner)
 			.clear();
-		self.data.eviction.departed_edge = None;
 		self.data.eviction.departed_whole = None;
 		Err(err)
 	}

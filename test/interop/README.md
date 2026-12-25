@@ -87,8 +87,8 @@ out before the latest join reads it, beside an untimed compressed track and a da
 The subscriber checks, in order: the TRACKS listing and every listed info field; a `Time` range
 naming the groups containing both ends; two ranges of their own priority and order; one group
 fetched by its exact start; a bounded range across the retracted group, which ends only once
-`SUBSCRIBE_SKIP` accounts for it; the latest group; a live join two seconds behind the live
-edge; a `SUBSCRIBE_UPDATE` retuning it and adding a history range; an explicit refresh, which
+`SUBSCRIBE_SKIP` accounts for it; the latest group; a bounded live join reaching back by its
+max age; a live join following the live edge; a `SUBSCRIBE_UPDATE` retuning it and adding a history range; an explicit refresh, which
 the publisher answers with a new group; the listing's removal and finishes; and the declared
 end. Every frame's timestamp and payload is checked. The subscriber's `live`, `tracks`, and
 `end` lines step the publisher, so no step races a timer. See

@@ -113,10 +113,9 @@ function replay(track: Track.Producer): Track.Subscriber {
 // feed would, so its ordered read waits `max` for each hole before giving it up.
 function owed(track: Track.Producer, max: number, from: bigint): Track.Subscriber {
 	track.requests();
-	// A join at the live edge places on the first group written, with no track info to measure a lag
-	// by; unaccepted, the track has no media time, so a hole expires by when the groups past it landed.
+	// Unaccepted, the track has no media time, so a hole expires by when the groups past it landed.
 	const subscriber = track.subscribe({
-		ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.millis(max) } } }],
+		ranges: [{ start: { live: { min: null, max: Duration.millis(max) } } }],
 	});
 	subscriber.withRange({ start: { included: from } });
 	return subscriber;
