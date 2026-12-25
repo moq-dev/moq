@@ -35,15 +35,11 @@ if ! command -v "$cc" >/dev/null; then
 fi
 
 if [ -n "$syntax" ]; then
-    # Reuse the header from an existing libmoq build so syntax checking never
-    # starts a second Cargo compilation. The preceding Rust check owns the
-    # build that creates this OUT_DIR.
-    target_dir=$(cargo metadata --locked --format-version 1 --no-deps | jq --binary -r .target_directory)
-    include=$(find "$target_dir" -path '*/build/libmoq-*/out/include/moq.h' -type f -print -quit 2>/dev/null | xargs -r dirname)
-    if [ -z "$include" ]; then
-        echo "libmoq's generated moq.h is missing. Run the libmoq check/build first." >&2
-        exit 1
-    fi
+    # Ask Cargo for the exact current build-script output. The build is a cache
+    # hit after the preceding Rust check, and avoids selecting a stale OUT_DIR.
+    log=$(cargo build --locked -p libmoq --message-format=json)
+    out_dir=$(jq --binary -r 'select(.reason == "build-script-executed") | select(.package_id | test("/libmoq#")) | .out_dir' <<<"$log" | tail -1)
+    include="$out_dir/include"
 else
     cargo build --locked -p libmoq --features openh264
     # Ask cargo where it put the staticlib and the header rather than assuming

@@ -266,9 +266,8 @@ required_features() {
         | "\($name)/\(.)"' | LC_ALL=C sort -u | tr '\n' ' '
 }
 
-# Cargo unifies workspace features even when a selected package reaches a
-# dependency through another workspace member. Recreate that union from the
-# full metadata resolution and pass qualified features to a narrowed build.
+# Cargo rejects feature flags for packages outside a narrowed selection. Keep
+# the full-build feature list only where the selected package owns the feature.
 workspace_features() {
     local selected_names="$1" requested="$2"
     cargo metadata --locked --format-version 1 --features "$requested" | jq --binary -r \
@@ -277,14 +276,9 @@ workspace_features() {
         | .packages as $packages | .workspace_root as $root
         | [$packages[] | select(.name as $n | $want | index($n)) | .id] as $selected
         | (.resolve.nodes // []) as $nodes
-        | def walk($ids):
-            ([$nodes[] | select(.id as $id | $ids | index($id)) | (.deps // [])[]?.pkg] | unique) as $next
-            | (($ids + $next) | unique) as $all
-            | if ($all | length) == ($ids | length) then $all else walk($all) end;
-          (walk($selected)) as $closure
-        | $nodes[] | select(.id as $id | $closure | index($id)) | .id as $id
+        | $nodes[] | .id as $id
         | ($packages[] | select(.id == $id and (.manifest_path | startswith($root))) | .name) as $name
-        | (.features // [])[] | "\($name)/\(.)"' | sort -u
+        | select($want | index($name)) | (.features // [])[] | "\($name)/\(.)"' | sort -u
 }
 
 # Prints Cargo arguments (`--package <id>`, `--bench <name>`, `--example <name>`,

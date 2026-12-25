@@ -128,12 +128,11 @@ if __name__ == "__main__":
     args = parser.parse_args()
     # Diagnostics quote Unicode, which a Windows pipe's locale encoding refuses.
     sys.stdout.reconfigure(encoding="utf-8")
-    tmp = Path(".tmp/rs-snippets")
+    tmp = Path(f".tmp/{args.language}-snippets")
     tmp.mkdir(parents=True, exist_ok=True)
     # Keep Cargo's manifest and target paths stable while replacing only the
     # generated examples from the previous language run.
-    for path in tmp.glob("sample*.rs"):
-        path.unlink()
-    for path in tmp.glob("sample*.ts"):
+    suffix = ".rs" if args.language == "rust" else ".ts"
+    for path in tmp.glob(f"sample*{suffix}"):
         path.unlink()
     sys.exit(check(args.language, tmp))
