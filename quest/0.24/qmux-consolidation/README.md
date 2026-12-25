@@ -15,8 +15,8 @@ Decided 2026-11-26 (maintainer, `/quest-plan` of the QMux audit):
 
 Superseded 2026-11-28 (maintainer, `/quest-plan` on finding and proving implicit invariants): ✅ use pure `kio::model` state machines instead of new TLA+ models for `verify.md`, retiring Rust TLA+ models across `rs/` (rejected: adding new standalone TLA+ specs).
 
-Joins `m4` (behind the release cut) because consolidation and formal proofs are internal architecture and verification work with no blocking release consumer. Split into three independently completable quests: sans-IO core unification (`core.md`), shared async handles (`handles.md`), and `klaw` plus Rust-to-JS conformance verification (`verify.md`).
+Superseded 2026-12-24 (maintainer, `/quest-plan` clean-room architecture): ✅ deleted `handles.md`; the shared session/stream/WebTransport/driver consolidation now lives in [the unified sans-IO kuic transport spike](/quest/0.24/quic-sansio-driver.md), leaving `core.md` and `verify.md` in this epic.
 
 ## Related
 
-- [A runtime-free QUIC driver](/quest/0.24/quic-sansio-driver.md) - builds on the shared handle layer later
+- [Spike: unified sans-IO QUIC, HTTP/3 WebTransport, and QMux engine in kuic](/quest/0.24/quic-sansio-driver.md) - supersedes former `handles.md` and builds directly on `core.md`

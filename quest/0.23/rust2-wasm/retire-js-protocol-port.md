@@ -36,7 +36,3 @@ Public API: `@moq/net`, `@moq/hang`, `@moq/json`, `@moq/msf`, `@moq/auth`, and `
 ## Closes
 
 - [#12466](https://github.com/moq-dev/moq/issues/12466)
-
-## Related
-
-- [Drop lite-01 through lite-04 in js/net](/quest/0.23/js-drop-legacy-lite.md) - superseded once hand-written `js/net` retires

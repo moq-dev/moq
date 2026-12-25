@@ -4,7 +4,7 @@
 
 In `phase = "breaking"` (`0.23`), finish removing `Min Age` and `min`-delay from the wire and public API, and rename the subscriber's live-join `Max Age` (`Subscriber Max Age`) field to **`Max Delay`** so it is never conflated with the publisher's static track retention (`Publisher Max Age` / `Max Age`): delete `[Min Age opt(i)]` and rename subscriber `Max Age` -> `Max Delay` on `moq-lite-08-wip` (`drafts/draft-lcurley-moq-lite.md`, `rs/moq-net`, `js/net` if still present before [retire-js-protocol-port](/quest/0.23/rust2-wasm/retire-js-protocol-port.md), and docs) while keeping `Group Order (8)` (`Ascending` / `Descending`) and `Max Delay opt(i)`, delete the deprecated `min` field from `Start::Live { max }`, replace `Delay` (`min`/`max`) with `Delivery { max_delay: Option<Duration>, order: Order }` across `moq-mux`, `js/hang`, `moq-ffi`, `libmoq`, and every language binding (deleting all ad-hoc `Delay -> Order` guessing), and remove `decode::Start::{Oldest, Latest}` across `moq-audio`, `moq-video`, and bindings (closing [#10792](https://github.com/moq-dev/moq/issues/10792)), keeping playout latency purely inside `@moq/watch`, `moq-watch`, decoder output configs, and MKV/FLV `jitter::Buffer`.
 
-Boundaries and non-goals: keep `Group Order (8)` (`Ascending` / `Descending`) on the wire and `Order` in the public API; keep the publisher's static track retention field named `Publisher Max Age` / `Max Age` (`TRACK_INFO` `Publisher Max Age`, `track::Info.max_age`); do not add a 1-bit `Latest` anchor; keep the temporary 2-varint `moq-lite-07` wire codec shim and local-only inbound `min = 0` publisher shim (from [#13632](https://github.com/moq-dev/moq/pull/13632)) so `0.22` and `0.23` relays interoperate side-by-side during rollouts (marked for deletion on the next bump after `0.23`). The per-`Min Age` relay join-placement deletion and caller migration happen earlier in [#13632](https://github.com/moq-dev/moq/pull/13632).
+Boundaries and non-goals: keep `Group Order (8)` (`Ascending` / `Descending`) on the wire and `Order` in the public API; keep the publisher's static track retention field named `Publisher Max Age` / `Max Age` (`TRACK_INFO` `Publisher Max Age`, `track::Info.max_age`); do not add a 1-bit `Latest` anchor; retain the 2-varint `moq-lite-07` wire codec and its local-only inbound `min = 0` publisher handling (from [#13632](https://github.com/moq-dev/moq/pull/13632)) permanently because `moq-lite-07` is a published wire version (`AGENTS.md`). The per-`Min Age` relay join-placement deletion and caller migration happen earlier in [#13632](https://github.com/moq-dev/moq/pull/13632).
 
 ## Plan
 
@@ -26,7 +26,7 @@ Update `drafts/draft-lcurley-moq-lite.md` and `doc/concept/moq-lite.md`:
   - `Max Delay > 0`: latest group plus every older group within `Max Delay` of the live edge.
   - `Max Delay` absent (wire `0`): unbounded history / no subscriber expiration (bounded only by `Publisher Max Age`).
 - Keep `Group Order (8)` (`0x0` = descending, `0x1` = ascending) in `SUBSCRIBE` `Range` and `SUBSCRIBE_UPDATE` `Retune`.
-- Document the 2-varint `moq-lite-07` `Min Age` / `Max Age` layout as a temporary `0.22` -> `0.23` migration shim for deletion on the next bump after `0.23`.
+- Keep the 2-varint `moq-lite-07` `Min Age` / `Max Age` layout permanently in the codec and draft compatibility notes (limiting the 1-varint `Max Delay` layout to `moq-lite-08-wip` and newer; do not mark `moq-lite-07` framing for deletion).
 
 ### 2. Wire and `moq-net` / `js/net` API (`Start::Live { max }`)
 
@@ -37,7 +37,7 @@ Update Rust, JS (if hand-written `js/net` and `js/hang` are still present before
   - Keep `pub enum Order` (`Ascending`, `Descending`), `Range::order`, `Range::with_order`, and `Fill::order`.
 - **`rs/moq-net/src/lite/subscribe.rs` and `rs/moq-net/src/lite/version.rs`**:
   - Remove `min` from `lite::Anchor::Live { max }`, omit `Min Age` on `moq-lite-08-wip`, and rename subscriber wire codec fields/docs from `max_age` / `Max Age` to `max_delay` / `Max Delay` (including `SubscribeOld::max_delay`), keeping `Publisher Max Age` (`TRACK_INFO`) unchanged.
-  - Keep the clearly marked temporary `moq-lite-07` codec shim and local-only `lite/publisher` inbound `min = 0` shim (from [#13632](https://github.com/moq-dev/moq/pull/13632), marked for deletion on the next bump after `0.23`): encode `Min Age = 0 ms` (wire `1`) when `max == Some(Duration::ZERO)` and absent (`0`) otherwise; handle inbound `min = 0, max != 0` locally in `lite/publisher` and discard `min > 0` / `min = None`.
+  - Retain the 2-varint `moq-lite-07` wire codec and local-only `lite/publisher` inbound `min = 0` handling (from [#13632](https://github.com/moq-dev/moq/pull/13632)) permanently so published `moq-lite-07` clients and relays (`0.22.0`+ peers included) never break: encode `Min Age = 0 ms` (wire `1`) when `max == Some(Duration::ZERO)` and absent (`0`) otherwise; handle inbound `min = 0, max != 0` locally in `lite/publisher` and discard `min > 0` / `min = None`. Do not mark either for deletion.
 - **`js/net/src/track.ts` and `js/net/src/lite/subscribe.ts`** (if still present):
   - Change `export interface Live { max?: Duration | null }` (drop `min`), rename internal subscriber wire fields/docs (`SubscribeOld.maxDelay`, comments) from `Max Age` / `Subscriber Max Age` to `Max Delay` while keeping `Info.maxAge` (`Publisher Max Age`) unchanged, mirror the `moq-lite-08-wip` / `moq-lite-07` codec shim, keep `Order` / `Range.order` / `Fill.order`, and update `js/net/api/index.api.md`.
 
@@ -65,7 +65,7 @@ Update Rust, JS (if hand-written `js/net` and `js/hang` are still present before
 - Mark PR title with `!` and list every removed/changed API and migration step under `## Impact` (leaving `MIGRATE.md` edits to the release cut).
 - Run `just check`, `just drafts check`, `just test interop --all`, and `just test wire-compat`.
 
-Public API: breaking removal of `Start::Live.min`, replacement of `Delay` with `Delivery { max_delay, order }`, and removal of `decode::Start` across Rust, JS, and bindings (keeping `Order` / `Range.order` / `Fill.order` and `Info.max_age`). Wire: removes `Min Age` from `Anchor::Live` and renames subscriber `Max Age` (`Subscriber Max Age`) to `Max Delay` on `moq-lite-08-wip` (`drafts/draft-lcurley-moq-lite.md`, keeping `Publisher Max Age` unchanged), keeps `Group Order (8)`, and keeps a temporary `moq-lite-07` codec shim.
+Public API: breaking removal of `Start::Live.min`, replacement of `Delay` with `Delivery { max_delay, order }`, and removal of `decode::Start` across Rust, JS, and bindings (keeping `Order` / `Range.order` / `Fill.order` and `Info.max_age`). Wire: removes `Min Age` from `Anchor::Live` and renames subscriber `Max Age` (`Subscriber Max Age`) to `Max Delay` on `moq-lite-08-wip` (`drafts/draft-lcurley-moq-lite.md`, keeping `Publisher Max Age` unchanged), keeps `Group Order (8)`, and retains the 2-varint `moq-lite-07` codec permanently.
 
 ## Required
 

@@ -25,4 +25,3 @@ Decided 2026-12-17 (maintainer, `kixel-ai/rust2` `quest/m0/web/README.md` and [m
 ## Related
 
 - [#12466](https://github.com/moq-dev/moq/issues/12466) - tracking issue for `rust2-wasm` browser cutover and JS protocol port retirement
-- [Drop lite-01 through lite-04 in js/net](/quest/0.23/js-drop-legacy-lite.md) - legacy hand-written `js/net` cleanup superseded once `js/net` retires

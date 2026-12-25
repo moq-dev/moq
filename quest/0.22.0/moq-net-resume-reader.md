@@ -41,4 +41,5 @@ Public API: none. Wire: none.
 
 ## Related
 
+- [Writer-side single-TrackLog failover and lock-free SPMC fanout](/quest/0.24/relay-fast-path/spmc-fanout.md) - deletes `resume::Reader` and proves writer-side `TrackLog` failover directly with `klaw`; if it lands first, retire this quest and `ResumeReader.tla` with it
 - [Prove moq-net multi-hop failover and source-closure ordering with klaw and retire FailoverChain.tla](/quest/0.24/formal-invariants/moq-net-failover-chain.md) - sibling quest retiring `FailoverChain.tla`

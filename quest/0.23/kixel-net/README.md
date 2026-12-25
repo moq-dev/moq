@@ -2,7 +2,7 @@
 
 ## Goal
 
-Complete the `kixel-net` and `kixel-00-wip` transition for `0.23` on top of the 0.22.x additive Rust MVP: ship `@kixel/net` (`js/kixel-net`, edge/claims-only mode) and `@moq/net` over `@kixel/net` with full Rust<->JS interop, add `Service::Datagram` forwarding and U2 equal-cost `Service::Stream` load balancing, strip relay routing out of `moq-lite-08-wip` and flip `moq-relay`'s `[kixel]` default to on (with `moq-lite-07` fallback as a one-release migration shim), remove first-party `moq-cluster`, delete `drafts/draft-lcurley-moq-socket.md`, and update `doc/`. Non-goals for this epic: migrating `kixel.ai`'s private trust, daemon, or apps; building warm-copy multicast routing; or adding `kixel-net` bindings to `moq-ffi`.
+Complete the `kixel-net` and `kixel-00-wip` transition for `0.23` on top of the 0.22.x additive Rust MVP: ship `@kixel/net` (`js/kixel-net`, edge/claims-only mode) and `@moq/net` over `@kixel/net` with full Rust<->JS interop, add `Service::Datagram` forwarding and U2 equal-cost `Service::Stream` load balancing, strip relay routing out of `moq-lite-08-wip` and flip `moq-relay`'s `[kixel]` default to on (retaining `moq-lite-07` fallback permanently per `AGENTS.md`), remove first-party `moq-cluster`, delete `drafts/draft-lcurley-moq-socket.md`, and update `doc/`. Non-goals for this epic: migrating `kixel.ai`'s private trust, daemon, or apps; building warm-copy multicast routing; or adding `kixel-net` bindings to `moq-ffi`.
 
 ## Plan
 

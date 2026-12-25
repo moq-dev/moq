@@ -1,57 +1,46 @@
-# [L] A runtime-free QUIC driver
+# [L] Spike: unified sans-IO QUIC, HTTP/3 WebTransport, and QMux engine in kuic
 
 ## Goal
 
-A caller with its own event loop and UDP socket runs moq sessions over kuic, with no
-runtime in the library. The driver owns kuic's endpoint, its connections, and TLS. The
-caller hands it each datagram it receives, sends each one the driver returns, and polls it
-on each wake and at the deadline the poll returns. Its connections implement moq-net's
-`transport::poll::Session`, so moq-net's `Client::connect` and `Server::accept` take them.
-No tokio or io_uring is in its dependency tree.
+Implement and evaluate as a spike moving the shared sans-IO QUIC endpoint/connection driver, HTTP/3 WebTransport framing, and QMux session layer directly into `rs/kuic` (feature-gated `webtransport` / `qmux` modules, with zero `tokio`, `io-uring`, or `moq-net` dependencies inside `kuic`) beneath thin `moq-tokio` and `moq-uring` OS socket shells, eliminating the duplicated `quic/{driver,web}` stacks across `moq-tokio` and `moq-uring` while keeping their public APIs intact and enabling runtime-free callers and unboxed concrete relay egress. After implementation, evaluate before/after LoC, compile times, `bench-runtime` / `bench-relay` CPU and latency, and API/code clarity to decide whether it is a clear net improvement before landing.
 
-The first consumer is [kixel-ai/rust2](https://github.com/kixel-ai/rust2)'s exporter,
-whose C, C++, and Kotlin bindings drive it from their own loops
-([sessions on sans-IO QUIC](https://github.com/kixel-ai/rust2/blob/main/quest/m3/session-quic.md),
-which rust2 keeps in its deferred milestone).
+Non-goals: breaking `moq-tokio` or `moq-uring` public APIs (consumed by `moq.pro`, `kixel.ai`, `studio`, `obs`, `code`, `rust2`, and `swole`); changing QUIC, HTTP/3, WebTransport, or QMux wire formats; forcing callers off Tokio; landing without a post-implementation improvement verdict.
 
 ## Plan
 
-Moved to m4 2026-11-12 (maintainer, /quest-audit): its only consumer is deferred in rust2.
+Decided 2026-10-28 (maintainer, from [kixel-ai/rust2#215](https://github.com/kixel-ai/rust2/pull/215)):
 
-Decided with the maintainer on 2026-10-28, from
-[kixel-ai/rust2#215](https://github.com/kixel-ai/rust2/pull/215):
+- **Pull, like `moq-net`'s `Driver`s**: the caller feeds received datagrams with source addresses, polls with its `kio::Waiter` on wakes, after datagrams, and at the returned deadline, and drains outgoing datagrams (extending cleanly to caller-owned TX pool buffers / GSO batches for [quic-engine](/quest/0.24/relay-fast-path/quic-engine.md)).
 
-- **The waits and driver poll forms have landed.**
-  Once kuic owns its waits, a driver is I/O, timers, and a lock. This one is the
-  timers and the lock, with the caller doing the I/O. Built earlier, it would carry the
-  waiter tables that waits deletes.
-- **Pull, like moq-net's `Driver`s.** The caller passes in each received datagram with its
-  source address. It polls with its `kio::Waiter` on each wake, after each datagram, and
-  at the deadline the poll returns, then drains outgoing datagrams, each with its
-  destination, until none is left. The driver makes no calls back into the caller, and
-  hands out owned bytes, since a binding can't lend a mutable buffer across a C ABI. A
-  transmit into a caller's buffer, such as a GSO batch, can follow on
-  [slab-pooled zero-copy kuic](/quest/0.24/relay-fast-path/quic-engine.md).
+Decided 2026-11-07 (maintainer, `/quest-plan` API shape audit): ✅ this driver is the one shared core, not a third copy: `moq-tokio`'s `quic::driver` and `moq-uring`'s `quic` become thin I/O loops around it so endpoint, connection table, and timer logic exist once (rejected: a third driver mirroring the other two).
 
-Open, for whoever starts it:
+Decided 2026-12-24 (maintainer, `/quest-plan` clean-room architecture): ✅ expand this quest to own the unified sans-IO QUIC endpoint driver + HTTP/3 WebTransport + QMux engine directly inside **`rs/kuic`** (feature-gated `webtransport` / `qmux` modules), superseding `quest/0.24/qmux-consolidation/handles.md` (deleted), and run it as a **spike** whose post-implementation evaluation decides keep vs. drop (rejected: creating a separate `rs/moq-transport` crate; keeping HTTP/3 WebTransport duplicated across `moq-tokio` and `moq-uring`; keeping `qmux-consolidation/handles.md` as a separate async handle refactor).
 
-- Where it lives: a module in kuic, which doesn't depend on moq-net today, or a crate
-  of its own.
-- Whether it ships with WebTransport over HTTP/3, sharing
-  the drivers' `quic::web` API (moq-tokio's is public only under
-  `test-support` since [moq-dev/moq#8957](https://github.com/moq-dev/moq/pull/8957)), or with raw
-  QUIC's moq ALPN first.
-- How it builds its TLS configs (identity, roots, fingerprint pinning) without
-  moq-tokio's `tls` module.
+### Spike scope & evaluation
 
-Decided 2026-11-07 (maintainer, /quest-plan from the API shape audit):
-this driver is the one shared core, not a third copy. moq-tokio's
-`quic::driver` and moq-uring's `quic` become I/O loops around it, so the
-endpoint, connection table, and timer logic exist once. Not chosen: a third
-driver that mirrors the other two. Mirror the two drivers' names and
-signatures where they still differ. Test it against
-moq-tokio's server over loopback on simulated time. Bound a hostile peer's cost as the
-other drivers do.
+1. **Unified core in `rs/kuic`**:
+   - Build on [qmux-consolidation/core](/quest/0.24/qmux-consolidation/core.md)'s shared QUIC/QMux connection state machines.
+   - Own the sans-IO endpoint, connection table, timer wheel, and stream/session poll contracts directly in `rs/kuic`.
+   - Move the duplicated HTTP/3 WebTransport session/stream framing (`rs/moq-tokio/src/quic/web/` and `rs/moq-uring/src/quic/web/`) into a single feature-gated `kuic::web` (or `webtransport`) sans-IO module so both QUIC and WebTransport exist once.
+   - Keep TLS config building via `moq-crypto` (already a `kuic` dependency) without pulling `moq-tokio`'s `tls` module into `kuic`.
+   - Preserve hostile-peer resource bounds (including `moq-tokio`'s per-connection datagram bound so control events always get through).
+2. **Runtime-free `transport::poll::Session` adapter & thin OS socket shells**:
+   - Because `transport::poll::Session` already lives in `kixel-net` (which depends only on `kio`, with zero `tokio`, `io-uring`, or `moq-net` dependencies), provide the runtime-free `kixel_net::transport::poll::Session` adapter directly on `rs/kuic`'s driver behind an opt-in feature (`transport` / `kixel-net`) so callers with their own event loops (such as `kixel-ai/rust2`'s exporter) can hand `kuic` driver connections straight to `moq-net` / `moq-wire` `Client::connect` and `Server::accept` with no `tokio` or `io-uring` in their dependency tree.
+   - Rewire `rs/moq-tokio/src/quic/` and `rs/moq-uring/src/quic/` as thin runtime/socket I/O loops around `kuic`'s driver, WebTransport module, and `poll::Session` adapter without adding a `moq-net` dependency to `kuic`.
+   - Verify whether putting the concrete transport core in `rs/kuic` cleanly unblocks concrete unboxed egress in [unboxed-egress](/quest/0.24/relay-fast-path/unboxed-egress.md) without Cargo cycles.
+3. **Post-implementation evaluation (keep/drop verdict)**:
+   - Verify runtime-free callers end-to-end: test the sans-IO `kuic` driver (raw QUIC and WebTransport) implementing `kixel_net::transport::poll::Session` against `moq-tokio`'s server over loopback on simulated time with no `tokio` or `io-uring` in the driver crate's dependency tree.
+   - Measure net LoC deleted across `moq-tokio`, `moq-uring`, and `qmux`, warm incremental rebuild scope, `just bench-runtime`, and `just bench-profile instructions` (`chat`, `fanout`, `video` on `io-uring-workers` and `tokio-workers`).
+   - Land only if the unified `kuic` core demonstrates a clear net improvement in simplicity/duplication while meeting the runtime-free `poll::Session` contract without regressing `moq-uring` or `moq-tokio` performance; otherwise record findings and drop/adjust.
 
-Public API: a new driver, its endpoint and connection types, and their `poll::Session`
-impl.
+Public API: additive in `rs/kuic` (feature-gated driver, WebTransport, and `kixel_net::transport::poll::Session` adapter modules); no breaking changes to `moq-tokio` or `moq-uring`. Wire: none.
+
+## Required
+
+- [Unify QMux and kuic sans-IO connection state machines](/quest/0.24/qmux-consolidation/core.md) - establishes the shared QUIC/QMux connection state machine contract inside `kuic`
+
+## Related
+
+- [Pre-encoded wire group buffers and concrete unboxed relay egress](/quest/0.24/relay-fast-path/unboxed-egress.md) - consumes the concrete `kuic` transport core for unboxed relay egress
+- [Slab-pooled zero-copy kuic, concrete AEAD, and worker-fused TX](/quest/0.24/relay-fast-path/quic-engine.md) - pairs with caller-owned TX buffers on the unified driver
+- [Batch cross-connection UDP sends via sendmmsg in kuic-sock and moq-tokio](/quest/0.24/tokio-sendmmsg-batch.md) - uses `moq-tokio`'s single-loop pass over this driver

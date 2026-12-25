@@ -25,9 +25,10 @@ Public API: none (internal workspace hooks between `moq-net`/`moq-wire`, `moq-to
 
 ## Required
 
-- [Lock-free SPMC fanout ring and live-edge fast path](/quest/0.24/relay-fast-path/spmc-fanout.md) - feeds complete live groups directly into the concrete egress path
+- [Writer-side single-TrackLog failover and lock-free SPMC fanout](/quest/0.24/relay-fast-path/spmc-fanout.md) - feeds complete live groups directly into the concrete egress path
 
 ## Related
 
+- [Unified sans-IO QUIC, HTTP/3 WebTransport, and QMux engine in kuic](/quest/0.24/quic-sansio-driver.md) - puts the shared sans-IO transport core in `rs/kuic` below `moq-tokio`/`moq-uring`, enabling concrete egress without driver duplication or Cargo cycles
 - [Move wire protocols and sessions out of moq-net into moq-wire](/quest/0.23/moq-wire-crate.md) - keeps wire encoding and the per-group encoded-bytes cache out of `moq-net`'s data model
 - [Stream transports](/quest/0.24/stream-transports/README.md) - complementary `qmux` / `io_uring` TCP and WebSocket work

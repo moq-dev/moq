@@ -26,11 +26,10 @@ Decided 2026-11-28 (maintainer, `/quest-plan` 100x faster):
 
 Execution order:
 
-1. Spike validates the lock-free SPMC fanout ring + live-edge fast path on `chat`, `fanout`, and `video-heavy` across 1, 4, and 16 workers (comparing against `main` and the replica spike baseline from [moq-dev/moq#7533](https://github.com/moq-dev/moq/pull/7533)) and decides which remaining overlapping `0.24/perf/` quests retire.
-2. [SPMC fanout](/quest/0.24/relay-fast-path/spmc-fanout.md) lands the lock-free fanout ring and live-edge fast path with `klaw` verification of deopt/promotion invariants.
-3. [Unboxed egress](/quest/0.24/relay-fast-path/unboxed-egress.md) lands pre-encoded wire group buffers, concrete `UringQuic`/`TokioQuic`/`qmux` egress, and one-shot complete-group push.
-4. [Slab-pooled zero-copy kuic](/quest/0.24/relay-fast-path/quic-engine.md) collapses the QUIC, crypto, and `io_uring` driver layer (independent of steps 2 and 3).
-5. Once all children merge, this epic's closing PR runs the full end-to-end paired comparison (`just bench-profile instructions` + `just bench-runtime` + `just bench-relay` across `chat`, `fanout`, `video`, and `video-heavy` at 1, 4, and 16 workers), retires any remaining superseded quests in [0.24/perf](/quest/0.24/perf/README.md), and records whether userspace crossed the <10k instr/frame threshold that unlocks [AF_XDP QUIC](/quest/parked/quic-af-xdp.md).
+1. [Spike: writer-side single-TrackLog failover and lock-free SPMC fanout](/quest/0.24/relay-fast-path/spmc-fanout.md) implements and evaluates as a spike direct-write single-`TrackLog` failover + lock-free fanout (measuring **1-reader front cost**, eliminating `#13050`'s double-hop feeder overhead, alongside multi-reader `chat`/`fanout`/`video-heavy` across 1, 4, and 16 workers), deciding after implementation whether it is a net improvement before landing with `klaw` verification and deleting `resume::Reader` (superseding `relay-track-lock.md`).
+2. [Unboxed egress](/quest/0.24/relay-fast-path/unboxed-egress.md) lands pre-encoded wire group buffers, concrete `UringQuic`/`TokioQuic`/`qmux` egress (building on [the unified sans-IO transport core in `kuic`](/quest/0.24/quic-sansio-driver.md)), and one-shot complete-group push.
+3. [Slab-pooled zero-copy kuic](/quest/0.24/relay-fast-path/quic-engine.md) collapses the QUIC, crypto, and `io_uring` driver layer (independent of steps 1 and 2).
+4. Once all children merge, this epic's closing PR runs the full end-to-end paired comparison (`just bench-profile instructions` + `just bench-runtime` + `just bench-relay` across `chat`, `fanout`, `video`, and `video-heavy` at 1, 4, and 16 workers), retires any remaining superseded quests in [0.24/perf](/quest/0.24/perf/README.md), and records whether userspace crossed the <10k instr/frame threshold that unlocks [AF_XDP QUIC](/quest/parked/quic-af-xdp.md).
 
 ## Related
 

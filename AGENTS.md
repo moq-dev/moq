@@ -29,7 +29,7 @@ The API is the most important thing to get right: a bad shape costs a breaking c
 # Development
 
 - PRs target `main` (breaking API changes allowed). `release` is what ships; touch it only to cut a release or backport a fix/benchmark (`RELEASE.md`).
-- Wire changes stay backwards compatible with *published* drafts/versions; unpublished `-wip` versions change freely. The newest and previous relay releases must interoperate side-by-side during rollouts (clearly mark temporary migration shims for deletion next bump).
+- Never break or drop *published* wire versions (across relays and clients alike); unpublished `-wip` versions change freely. The newest and previous relay releases must interoperate side-by-side during rollouts (clearly mark temporary non-wire migration shims for deletion next bump).
 - Ask before planning or building work a large live-media platform wouldn't use (robotics, AI agents, P2P, or app-level services): that belongs in `kixel-ai/kixel.ai`. `kixel-net` (the shared transport/routing/tunnel foundation) is explicitly in scope here.
 - `just check` and `just fix` cover only what the branch changed.
 

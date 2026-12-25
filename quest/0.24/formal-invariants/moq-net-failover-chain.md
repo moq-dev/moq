@@ -32,5 +32,6 @@ Public API: none. Wire: none.
 
 ## Related
 
+- [Writer-side single-TrackLog failover and lock-free SPMC fanout](/quest/0.24/relay-fast-path/spmc-fanout.md) - replaces per-viewer `resume::Reader` with writer-side `TrackLog` failover; retarget this multi-hop `klaw` check onto `TrackLog` if that quest lands first
 - [A route's forwarding and advertising decide reachability in one place](/quest/0.24/route-forward-states.md) - extends this failover machine with disappearing claims and returning routes
 - [Prove moq-net resume reader invariants with klaw and retire ResumeReader.tla](/quest/0.22.0/moq-net-resume-reader.md) - sibling quest retiring `ResumeReader.tla`
