@@ -105,7 +105,10 @@ impl Split {
 		// The init is complete, so its final NAL ends with it.
 		self.end_tail(pts)?;
 		frames.append(&mut self.pending);
-		if InBandCodec::H265.adopt_init(data, &mut [&mut self.vps, &mut self.sps, &mut self.pps])? {
+		if InBandCodec::H265
+			.adopt_init(data, &mut [&mut self.vps, &mut self.sps, &mut self.pps])
+			.inspect_err(|_| self.current = Au::default())?
+		{
 			self.revision += 1;
 		}
 		Ok(frames)
@@ -254,7 +257,10 @@ impl Split {
 					&mut self.current.sps_seen,
 					&mut self.current.pps_seen,
 				],
-			)? {
+			)
+			// A refused picture is dropped, or the next call would emit it.
+			.inspect_err(|_| self.current = Au::default())?
+			{
 				self.revision += 1;
 			}
 		}

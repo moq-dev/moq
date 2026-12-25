@@ -95,6 +95,10 @@ pub enum Error {
 	/// A parameter set NAL of this type ends before the id it defines.
 	#[error("parameter set NAL type {0} has no readable id")]
 	ParameterSetId(u8),
+
+	/// The parameter sets a track would keep cost this many bytes, more than any real stream needs.
+	#[error("{0} bytes of parameter sets with their overhead, over the {MAX_PARAMETER_SET_BYTES} a track may keep")]
+	ParameterSetsTooLarge(usize),
 }
 
 /// A result using this module's error type.
@@ -215,22 +219,61 @@ pub fn build_prefix<'a, I: IntoIterator<Item = &'a Bytes>>(nals: I) -> Bytes {
 /// layer's never replaces the base layer's.
 pub(crate) type ParameterSets = BTreeMap<(u8, u32), Bytes>;
 
-/// Adopt the parameter sets of one type that an access unit or init defined: each layer it
-/// defined any for replaces that layer's retained sets, dropping ids the new configuration no
-/// longer uses, while every other layer keeps its own. An empty `sets` changes nothing.
+/// The most bytes of parameter sets a track keeps, over every type, layer and id, each set costing
+/// [`PARAMETER_SET_OVERHEAD`] too: a keyframe or config record repeats them all.
 ///
-/// Returns whether the retained sets changed. Only the replaced layers are compared, so this
-/// reads no more bytes than `sets` holds.
-pub(crate) fn adopt_parameter_sets(retained: &mut ParameterSets, mut sets: ParameterSets) -> bool {
-	let defined = layers(&sets);
-	let changed = retained
-		.iter()
-		.filter(|&(&(layer, _), _)| defined & 1 << layer != 0)
-		.ne(sets.iter());
-	retained.retain(|&(layer, _), _| defined & 1 << layer == 0);
-	// Appending to an emptied map moves `sets` in rather than inserting each set.
-	retained.append(&mut sets);
-	changed
+/// Neither codec bounds the total. H.264 has the most ids in one layer, 32 SPS and 256 PPS (ITU-T
+/// H.264 7.4.2.1.1 and 7.4.2.2), and this fits every one at 163 bytes, where an encoder's set takes
+/// tens. It also fits 15 sets of 4096 bytes, past which FFmpeg calls one "likely oversized"
+/// (`libavcodec/h264_ps.c`, n7.1).
+const MAX_PARAMETER_SET_BYTES: usize = 64 * 1024;
+
+/// What keeping a set costs beyond its bytes, about its map entry and allocation, so the
+/// limit covers their number too.
+const PARAMETER_SET_OVERHEAD: usize = 64;
+
+/// Adopt the parameter sets that an access unit or init defined, given as each type's retained
+/// sets and its new ones: each layer it defined any for replaces that layer's retained sets of the
+/// type, dropping ids the new configuration no longer uses, while every other layer keeps its own.
+/// An empty type changes nothing.
+///
+/// Returns whether the retained sets changed, or an error, changing nothing, when they would pass
+/// [`MAX_PARAMETER_SET_BYTES`]. A set is copied when adopted, so it never keeps its frame alive.
+pub(crate) fn adopt_parameter_sets<'a>(
+	types: impl IntoIterator<Item = (&'a mut ParameterSets, ParameterSets)>,
+) -> Result<bool> {
+	let types: Vec<_> = types.into_iter().collect();
+	if types.iter().all(|(_, sets)| sets.is_empty()) {
+		return Ok(false);
+	}
+	let bytes = types.iter().map(|(retained, sets)| {
+		let defined = layers(sets);
+		let kept = retained.iter().filter(|&(&(layer, _), _)| defined & 1 << layer == 0);
+		kept.chain(sets)
+			.map(|(_, nal)| nal.len() + PARAMETER_SET_OVERHEAD)
+			.sum::<usize>()
+	});
+	let bytes = bytes.sum();
+	if bytes > MAX_PARAMETER_SET_BYTES {
+		return Err(Error::ParameterSetsTooLarge(bytes));
+	}
+
+	let mut changed = false;
+	for (retained, mut sets) in types {
+		let defined = layers(&sets);
+		let replaced = retained.iter().filter(|&(&(layer, _), _)| defined & 1 << layer != 0);
+		if replaced.eq(&sets) {
+			continue;
+		}
+		changed = true;
+		for nal in sets.values_mut() {
+			*nal = Bytes::copy_from_slice(nal);
+		}
+		retained.retain(|&(layer, _), _| defined & 1 << layer == 0);
+		// Appending to an emptied map moves `sets` in rather than inserting each set.
+		retained.append(&mut sets);
+	}
+	Ok(changed)
 }
 
 /// The layers `sets` holds any for, as a bitmask: `nuh_layer_id` has six bits.
@@ -313,11 +356,7 @@ impl InBandCodec {
 				self.insert_parameter_set(&mut sets[index], &nal)?;
 			}
 		}
-		let mut changed = false;
-		for (retained, set) in retained.iter_mut().zip(sets) {
-			changed |= adopt_parameter_sets(retained, set);
-		}
-		Ok(changed)
+		adopt_parameter_sets(retained.iter_mut().map(|retained| &mut **retained).zip(sets))
 	}
 
 	fn delimiter(self) -> u8 {
@@ -389,9 +428,7 @@ impl InBand {
 				codec.insert_parameter_set(&mut sets[index], nal)?;
 			}
 		}
-		for (active, set) in self.active.iter_mut().zip(sets) {
-			adopt_parameter_sets(active, set);
-		}
+		adopt_parameter_sets(self.active.iter_mut().zip(sets))?;
 		if !nals.iter().any(|nal| codec.is_vcl(nal)) {
 			return Ok(None);
 		}
@@ -453,11 +490,13 @@ pub(crate) fn reconcile_keyframe_params(
 	retained: &mut [&mut ParameterSets],
 	seen: &mut [&mut ParameterSets],
 ) -> Result<bool> {
-	let mut missing = false;
-	let mut changed = false;
-	for (retained, seen) in retained.iter_mut().zip(seen.iter_mut()) {
-		missing |= layers(retained) & !layers(seen) != 0;
-		changed |= adopt_parameter_sets(retained, std::mem::take(*seen));
+	let missing =
+		std::iter::zip(retained.iter(), seen.iter()).any(|(retained, seen)| layers(retained) & !layers(seen) != 0);
+	let changed = adopt_parameter_sets(
+		std::iter::zip(retained.iter_mut(), seen.iter_mut())
+			.map(|(retained, seen)| (&mut **retained, std::mem::take(*seen))),
+	)?;
+	for (retained, seen) in std::iter::zip(retained.iter(), seen.iter_mut()) {
 		seen.clone_from(retained);
 	}
 	if !missing {
@@ -583,6 +622,9 @@ pub fn find_start_code(b: &[u8]) -> Option<(usize, usize)> {
 		Some((core, 3))
 	}
 }
+
+#[cfg(test)]
+mod test;
 
 #[cfg(test)]
 mod tests {
