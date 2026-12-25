@@ -889,11 +889,7 @@ impl PresentToken {
 							ready!(budget.poll_yield(waiter));
 						}
 						super::AuthReply::Error(refused) => {
-							// Session codes are u32 everywhere else, so a wider one is malformed.
-							let Ok(code) = u32::try_from(refused.code) else {
-								return self.violation();
-							};
-							let err = match crate::SessionError::from_code(code) {
+							let err = match crate::SessionError::from_code(refused.code) {
 								crate::SessionError::Unsupported => Error::Stream(crate::StreamError::NotSupported),
 								code => {
 									self.handle.refused(self.id, refused.undecided());

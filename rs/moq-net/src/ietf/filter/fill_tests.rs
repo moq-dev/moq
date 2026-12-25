@@ -243,3 +243,42 @@ fn skips_allowed_parameters_it_ignores() {
 	let fill = crate::coding::decode_buf(&mut bytes, NEW, Fill::param_decode).expect("decode");
 	assert_eq!(fill.filter, Some(Filter::Relative(2)));
 }
+
+/// Only the Range Filters may appear more than once in a scope.
+#[test]
+fn rejects_a_repeated_parameter() {
+	for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
+		// A zero-length or type 0x00 Location Filter spells the whole track, except on draft-18.
+		let filter: &[u8] = match version {
+			Version::Draft18 => &[1, 2],
+			_ => &[0],
+		};
+		for (key, value, repeats) in [
+			(0x0A, [5].as_slice(), false),
+			(0x20, &[5], false),
+			(0x21, filter, false),
+			(0x22, &[1], false),
+			(0x25, &[1, 0], true),
+			(0x26, &[1, 0], true),
+			(0x27, &[1, 0], true),
+			(0x28, &[1, 0], true),
+		] {
+			let decode = |count: u8| {
+				let mut body = vec![count];
+				for i in 0..count {
+					body.push(if i == 0 { key } else { 0 });
+					body.extend_from_slice(value);
+				}
+				if !Fill::counted(version) {
+					body.insert(0, body.len() as u8);
+				}
+				Fill::param_decode(&mut Decoder::new(&body, version.into()), version)
+			};
+			decode(1).unwrap_or_else(|err| panic!("{version} {key:#x}: {err}"));
+			match repeats {
+				true => assert!(decode(2).unwrap().range_filters, "{version} {key:#x}"),
+				false => assert!(matches!(decode(2), Err(DecodeError::Duplicate)), "{version} {key:#x}"),
+			}
+		}
+	}
+}

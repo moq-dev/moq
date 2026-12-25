@@ -427,11 +427,14 @@ impl Fill {
 			};
 			prev = key;
 
+			// Ids only ascend, so a repeat is a zero delta. Only a Range Filter may repeat.
+			let range = (0x25..=0x28).contains(&key);
+			if i > 0 && delta == 0 && !range {
+				return Err(DecodeError::Duplicate);
+			}
+
 			// Its framing depends on the draft, so the filter reads itself.
 			if key == Self::LOCATION_FILTER {
-				if filter.is_some() {
-					return Err(DecodeError::Duplicate);
-				}
 				filter = Some(Filter::param_decode(buf, version)?);
 				continue;
 			}
@@ -442,7 +445,7 @@ impl Fill {
 
 			// A Range Filter changes which objects the fill may contain, so its presence
 			// is recorded even though its value is not interpreted.
-			range_filters |= (0x25..=0x28).contains(&key);
+			range_filters |= range;
 
 			// Parameters whose values are not retained still have to be consumed.
 			match framing {
@@ -454,12 +457,7 @@ impl Fill {
 				}
 				Framing::Byte => {
 					if key == 0x22 {
-						if group_order
-							.replace(super::GroupOrder::param_decode(buf, version)?)
-							.is_some()
-						{
-							return Err(DecodeError::Duplicate);
-						}
+						group_order = Some(super::GroupOrder::param_decode(buf, version)?);
 					} else {
 						buf.u8()?;
 					}

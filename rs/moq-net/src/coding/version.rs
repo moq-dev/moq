@@ -38,6 +38,9 @@ impl fmt::Debug for Version {
 	}
 }
 
+/// The most versions a list may hold, the same as `MAX_VERSIONS` in `js/net/src/lite/compat.ts`.
+const MAX_VERSIONS: usize = 128;
+
 /// A list of versions in preferred order.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
@@ -47,6 +50,9 @@ impl<'a, V: Copy> Decode<'a, V> for Versions {
 	/// Decode the version list.
 	fn decode(r: &mut Decoder<'a>, version: V) -> Result<Self, DecodeError> {
 		let count = r.varint()?;
+		if count > MAX_VERSIONS as u64 {
+			return Err(DecodeError::TooMany);
+		}
 		let mut vs = Vec::new();
 
 		for _ in 0..count {
@@ -61,6 +67,9 @@ impl<'a, V: Copy> Decode<'a, V> for Versions {
 impl<V: Copy> Encode<V> for Versions {
 	/// Encode the version list.
 	fn encode(&self, w: &mut Encoder<'_>, version: V) -> Result<(), EncodeError> {
+		if self.0.len() > MAX_VERSIONS {
+			return Err(EncodeError::TooLarge);
+		}
 		w.varint(self.0.len() as u64)?;
 
 		for v in &self.0 {

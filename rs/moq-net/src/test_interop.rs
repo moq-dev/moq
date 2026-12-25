@@ -524,7 +524,7 @@ fn lite_auth_unsupported_interop() {
 		expires: None,
 	});
 	let refused = lite::AuthReply::Error(lite::AuthError {
-		code: crate::lite::error::to_session_code(&crate::SessionError::Unsupported).into(),
+		code: crate::lite::error::to_session_code(&crate::SessionError::Unsupported),
 		reason: "unsupported".into(),
 	});
 	let mut bytes = Vec::new();

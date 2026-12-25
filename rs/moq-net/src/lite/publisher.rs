@@ -774,7 +774,7 @@ impl AuthServe {
 				expires: grant.expires.map(|at| at.saturating_duration_since(kio::clock::wall())),
 			}),
 			crate::auth::Reply::Refuse { code, reason } => lite::AuthReply::Error(lite::AuthError {
-				code: crate::lite::error::to_session_code(&code).into(),
+				code: crate::lite::error::to_session_code(&code),
 				reason,
 			}),
 		};
@@ -782,7 +782,7 @@ impl AuthServe {
 		if let Err(err) = stream.writer.buffer(&msg) {
 			tracing::debug!(%err, "auth reply cannot be encoded; refusing the token");
 			stream.writer.buffer(&lite::AuthReply::Error(lite::AuthError {
-				code: crate::lite::error::to_session_code(&crate::SessionError::Unsupported).into(),
+				code: crate::lite::error::to_session_code(&crate::SessionError::Unsupported),
 				reason: Error::Stream(StreamError::NotSupported).to_string(),
 			}))?;
 			return Ok(false);

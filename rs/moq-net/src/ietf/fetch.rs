@@ -498,8 +498,8 @@ pub enum FetchObject {
 	},
 
 	/// An End of Range marker: every Location between the prior Object and this one,
-	/// inclusive, does not exist (`0x8C`), is unknown (`0x10C`), or timed out (`0x20C`).
-	/// Draft-23 adds Gone (`0x40C`).
+	/// inclusive, does not exist (`0x8C`), is unknown (`0x10C`), or timed out (`0x20C`,
+	/// from draft-20). Draft-23 adds Gone (`0x40C`).
 	///
 	/// Through draft-22 the two fields are the Location itself. Draft-23 (section 11.4.2.1)
 	/// encodes them against the prior Object or indicator, as deltas.
@@ -521,16 +521,16 @@ pub enum FetchObject {
 }
 
 impl FetchObject {
-	/// The Serialization Flags values that mark an End of Range instead of an Object.
-	const END_OF_RANGE: &'static [u64] = &[Self::END_OF_NON_EXISTENT_RANGE, Self::END_OF_UNKNOWN_RANGE, 0x20C];
-
 	/// End of Non-Existent Range: the Locations it closes were never produced.
 	pub(super) const END_OF_NON_EXISTENT_RANGE: u64 = 0x8C;
 
 	/// End of Unknown Range: whether the Locations it closes were produced is not known here.
 	pub(super) const END_OF_UNKNOWN_RANGE: u64 = 0x10C;
 
-	/// End of Gone Range, which draft-23 adds to [`Self::END_OF_RANGE`].
+	/// End of Timed-Out Range, from draft-20 on: the FILL_TIMEOUT ran out before they arrived.
+	const END_OF_TIMED_OUT_RANGE: u64 = 0x20C;
+
+	/// End of Gone Range, from draft-23 on.
 	const END_OF_GONE_RANGE: u64 = 0x40C;
 
 	/// The Serialization Flags value for End of Group, from draft-23 on.
@@ -538,6 +538,16 @@ impl FetchObject {
 
 	/// The Serialization Flags value for End of Track, from draft-23 on.
 	const END_OF_TRACK: u64 = 0x81;
+
+	/// Whether `flags` is an End of Range marker the draft defines, instead of an Object.
+	fn is_end_of_range(flags: u64, version: Version) -> bool {
+		match flags {
+			Self::END_OF_NON_EXISTENT_RANGE | Self::END_OF_UNKNOWN_RANGE => true,
+			Self::END_OF_TIMED_OUT_RANGE => !matches!(version, Version::Draft18),
+			Self::END_OF_GONE_RANGE => Self::has_group_end(version),
+			_ => false,
+		}
+	}
 
 	/// Whether the draft has the End of Group, End of Track and End of Gone Range indicators
 	/// (draft-23 section 11.4.1). Earlier drafts refuse them like any other unnamed value.
@@ -560,8 +570,7 @@ impl Encode<Version> for FetchObject {
 	fn encode(&self, w: &mut Encoder<'_>, version: Version) -> Result<(), EncodeError> {
 		match self {
 			Self::EndOfRange { reason, group, object } => {
-				let gone = *reason == Self::END_OF_GONE_RANGE && Self::has_group_end(version);
-				if !gone && !Self::END_OF_RANGE.contains(reason) {
+				if !Self::is_end_of_range(*reason, version) {
 					return Err(EncodeError::InvalidState);
 				}
 				w.varint(*reason)?;
@@ -630,17 +639,16 @@ impl<'a> Decode<'a, Version> for FetchObject {
 	fn decode(buf: &mut Decoder<'a>, version: Version) -> Result<Self, DecodeError> {
 		let flags = buf.varint()?;
 
-		// Anything at or above 128 is a named value rather than a set of flags. Through
-		// draft-22 only the three End of Range markers are defined; draft-23 adds a fourth
-		// and the two that end a Group or the Track.
+		// Anything at or above 128 is a named value rather than a set of flags. Each
+		// draft defines its own End of Range markers, and draft-23 adds the two that end a
+		// Group or the Track.
 		if flags >= 0x80 {
-			let named = Self::has_group_end(version);
-			if named && (flags == Self::END_OF_GROUP || flags == Self::END_OF_TRACK) {
+			if Self::has_group_end(version) && (flags == Self::END_OF_GROUP || flags == Self::END_OF_TRACK) {
 				return Ok(Self::EndOfGroup {
 					track: flags == Self::END_OF_TRACK,
 				});
 			}
-			if !Self::END_OF_RANGE.contains(&flags) && !(named && flags == Self::END_OF_GONE_RANGE) {
+			if !Self::is_end_of_range(flags, version) {
 				return Err(DecodeError::InvalidValue);
 			}
 			return Ok(Self::EndOfRange {

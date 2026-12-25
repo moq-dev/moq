@@ -44,7 +44,7 @@ impl Session {
 	/// The peer refuses or revokes the token presented as `id`, as the driver reports it.
 	fn refuse(&self, id: u64, code: SessionError) {
 		let reply = crate::lite::AuthError {
-			code: crate::lite::error::to_session_code(&code).into(),
+			code: crate::lite::error::to_session_code(&code),
 			reason: String::new(),
 		};
 		let err = Error::Session(code);

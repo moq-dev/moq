@@ -131,6 +131,30 @@ fn auth_error_round_trips() {
 	assert_eq!(round_trip(&msg), msg);
 }
 
+/// The code is a session error code, so one past `u32` is malformed however it is spelled.
+#[test]
+fn auth_error_code_fits_u32() {
+	let decode = |code: u64| {
+		let mut buf = Vec::new();
+		let mut w = Encoder::new(&mut buf, Version::Lite07.into());
+		w.varint(AUTH_ERROR).unwrap();
+		let prefix = w.prefix_varint();
+		w.varint(code).unwrap();
+		w.string("no").unwrap();
+		w.fill(prefix).unwrap();
+		AuthReply::decode(&mut Decoder::new(&buf, Version::Lite07.into()), Version::Lite07)
+	};
+	let widest = AuthReply::Error(AuthError {
+		code: u32::MAX,
+		reason: "no".to_string(),
+	});
+	assert_eq!(decode(u32::MAX.into()).unwrap(), widest);
+	assert_eq!(round_trip(&widest), widest);
+	for code in [u64::from(u32::MAX) + 1, u64::from(u32::MAX) + 2, u64::MAX] {
+		assert!(matches!(decode(code), Err(DecodeError::InvalidValue)), "{code:#x}");
+	}
+}
+
 /// A lapsed grant still reads as an expiry, never as "never".
 #[test]
 fn zero_expiry_rounds_up() {
@@ -191,7 +215,7 @@ fn older_versions_have_no_auth() {
 /// `js/net/src/lite/auth.test.ts`.
 #[test]
 fn only_three_codes_leave_a_token_undecided() {
-	for code in (0..0x100).chain([u64::from(u32::MAX), u64::MAX]) {
+	for code in (0..0x100).chain([u32::MAX]) {
 		let reply = AuthError {
 			code,
 			reason: String::new(),

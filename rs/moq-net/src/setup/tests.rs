@@ -146,3 +146,33 @@ fn encode_enforces_the_setup_limit() {
 		Err(EncodeError::TooLarge)
 	));
 }
+
+/// A CLIENT_SETUP offers at most 128 versions, however small its body, and we never send more.
+#[test]
+fn client_setup_caps_its_versions() {
+	let version = Version::lite(crate::lite::Version::Lite02);
+	let decode = |count: usize| {
+		let mut body = Vec::new();
+		let mut w = Encoder::new(&mut body, version.into());
+		w.varint(count as u64).unwrap();
+		for _ in 0..count {
+			w.varint(1).unwrap();
+		}
+		w.varint(0).unwrap();
+		let mut wire = vec![CLIENT_SETUP];
+		wire.extend_from_slice(&(body.len() as u16).to_be_bytes());
+		wire.extend_from_slice(&body);
+		Client::decode(&mut Decoder::new(&wire, version.into()), version)
+	};
+	let encode = |count: usize| {
+		Client {
+			versions: vec![coding::Version(1); count].into(),
+			parameters: Bytes::from_static(&[0]),
+		}
+		.encode_bytes(version)
+	};
+	assert_eq!(decode(128).unwrap().versions.len(), 128);
+	assert!(encode(128).is_ok());
+	assert!(matches!(decode(129), Err(DecodeError::TooMany)));
+	assert!(matches!(encode(129), Err(EncodeError::TooLarge)));
+}

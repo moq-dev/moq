@@ -25,7 +25,3 @@ Steps:
    - Wire into `rs/xtask/src/jobs.rs` (`just rs lint`) and `sh/js/workspace.py` (`just js check`), add unit tests `sh/protocol-registry.test.py`, register the test in `quest.toml` and `sh/gh/test.txt`, and verify with `python3 sh/quest-tasks.test.py` and `just ci`.
 
 Public API: none. Wire: none.
-
-## Required
-
-- [Fix Rust wire validation gaps in moq-net and moq-mux LOC](/quest/0.22.0/rs-wire-validation-parity.md) - aligns Rust `CLIENT_SETUP` 128-version cap before asserting it
