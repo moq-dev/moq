@@ -2433,7 +2433,6 @@ impl Subscriber {
 	/// lite-07 restates it: every range is placed afresh, a live join whose `max` alone
 	/// changed included, since that wire names no range to retune. What this reader already
 	/// handed out or reported stays settled.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn restate(&mut self, subscription: Subscription) -> Result<()> {
 		self.replace(subscription, false)
 	}
@@ -2491,7 +2490,6 @@ impl Subscriber {
 	///
 	/// The keys are the caller's. The ranges the subscription started with, or that
 	/// [`Self::update`] last gave, are keyed by position.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn edit(&mut self, edit: Edit) -> Result<()> {
 		let channel = match &self.inner {
 			Inner::Plain(cursor) => &cursor.subscription,

@@ -1041,7 +1041,7 @@ impl Producer {
 	/// Record the oldest group the upstream publisher said it holds, as it answered a live range
 	/// of this lite-07 copy reaching back past every group: where a reader's live join starts.
 	/// `None` while no live range that was answered does, so one waits.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn report_oldest(&self, oldest: Option<super::Oldest>) {
 		// Unchanged wakes nobody: every write wakes the readers.
 		if self.state.read().data.upstream.oldest == oldest {
@@ -1055,7 +1055,7 @@ impl Producer {
 	/// Record how far the live ranges of this lite-07 copy that its upstream answered follow the
 	/// live edge, once the largest each named is recorded: a reader's live join they cover starts at
 	/// the latest group this copy knows of. `None` while none does, so one waits.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn report_latest(&self, latest: Option<super::Latest>) {
 		// Unchanged wakes nobody: every write wakes the readers.
 		if self.state.read().data.upstream.latest == latest {

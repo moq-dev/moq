@@ -1,10 +1,9 @@
 //! Incremental demand, separate from the track's cached content.
+#[cfg(any(feature = "async", test))]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
 	collections::{BTreeMap, BTreeSet, VecDeque},
-	sync::{
-		Arc,
-		atomic::{AtomicU64, Ordering},
-	},
+	sync::Arc,
 	task::Poll,
 	time::Duration,
 };

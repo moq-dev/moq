@@ -1122,7 +1122,6 @@ use production::Production;
 use proven::Basis;
 use proven::Proven;
 use upstream::Upstream;
-#[cfg_attr(not(any(feature = "async", test)), expect(unused_imports, reason = "async-only"))]
 pub(crate) use upstream::{Latest, Oldest};
 
 pub use consumer::{Consumer, Fetching, Resolving, Subscribing};
