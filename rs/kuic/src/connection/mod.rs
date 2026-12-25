@@ -3245,12 +3245,7 @@ impl<R: Route> Conn<R> {
 		// Version Negotiation packet has none of, and, unprotected, could come from anyone
 		self.paths[path].receiving_ecn |= ecn.is_some();
 		if let Some(x) = ecn {
-			let space = &mut self.paths[path].spaces[space_id];
-			space.ecn_counters += x;
-
-			if x.is_ce() {
-				space.pending_acks.set_immediate_ack_required();
-			}
+			self.paths[path].spaces[space_id].ecn_counters += x;
 		}
 		if self.side.is_server() && self.spaces[SpaceId::Initial].crypto.is_some() && space_id == SpaceId::Handshake {
 			// A server stops sending and processing Initial packets when it receives its first Handshake packet.
@@ -4140,7 +4135,11 @@ impl<R: Route> Conn<R> {
 			};
 			self.on_packet_authenticated(time, path, packet.header.space(), ecn, number, spin);
 		}
+		let marked = ecn.is_some_and(EcnCodepoint::is_ce) && packet.header.space() == SpaceId::Data;
 		let result = self.process_decrypted_packet(time, path, remote, local_ip, number, packet);
+		if marked {
+			self.on_ce_mark(path);
+		}
 		// Only a protected packet is the peer's word: anyone on the path can send a Retry or a
 		// Version Negotiation packet. One from another address, such as a probe of a new path,
 		// says nothing of the active one.
@@ -4149,6 +4148,20 @@ impl<R: Route> Conn<R> {
 			self.paths[path].on_heard(now, silent);
 		}
 		result
+	}
+
+	/// Report a CE mark on a 1-RTT packet of `path` at once, but only while a packet that asked for
+	/// an ACK waits for one: no ACK answers a packet that asked for none (RFC 9000 section 13.2.1)
+	///
+	/// The handshake's spaces acknowledge every packet that asks at once, marked or not. Out of
+	/// line, as marks are rare.
+	#[cold]
+	#[inline(never)]
+	fn on_ce_mark(&mut self, path: R::Path) {
+		let acks = &mut self.paths[path].spaces[SpaceId::Data].pending_acks;
+		if acks.heard_since_sent() {
+			acks.set_immediate_ack_required();
+		}
 	}
 
 	/// Apply the state transitions that follow processing a packet

@@ -6106,6 +6106,29 @@ fn out_of_order_ack_eliciting_packet_triggers_ack() {
 	);
 }
 
+/// A packet that asks for no ACK draws none, marked CE or not (RFC 9000 section 13.2.1), so an
+/// exchange over a path that marks both directions ends with the ACK of its last PING
+#[test]
+fn ack_only_packet_with_ce_bit_draws_no_ack() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = settled_pair(Pair::default());
+	pair.congestion_experienced = true;
+	pair.sent = Some(Vec::new());
+	let received = pair.client_conn_mut(client_ch).ecn_counters(SpaceId::Data).ce;
+
+	pair.client_conn_mut(client_ch).ping();
+	pair.drive_client();
+	assert!(!pair.drive_bounded(), "the ends never went idle");
+
+	assert_eq!(pair.sent.as_ref().unwrap().len(), 2, "the PING and its ACK");
+	// The mark still counts, for the next ACK to report
+	assert_eq!(
+		pair.client_conn_mut(client_ch).ecn_counters(SpaceId::Data).ce,
+		received + 1
+	);
+	assert_eq!(pair.server_conn_mut(server_ch).error(), None);
+}
+
 #[test]
 fn single_ack_eliciting_packet_with_ce_bit_triggers_immediate_ack() {
 	let _guard = subscribe();
