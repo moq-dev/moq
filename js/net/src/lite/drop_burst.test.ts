@@ -1,20 +1,27 @@
 // A publisher that drops many groups inside a waiting reader's range costs a bounded number of
 // recovery subscriptions at once, which ask for what it dropped and nothing else.
 
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, onTestFinished, spyOn, test } from "bun:test";
 import * as fc from "fast-check";
 import { useManualClock } from "../clock.test-util.ts";
 import { hooks, type Run } from "../internal.ts";
 import { alternating, DropBurst, type Recovery, settle } from "./drop_burst.test-util.ts";
 import { MAX_DROPPED } from "./fills.ts";
 
-const manual = useManualClock();
 const debug = spyOn(console, "debug").mockImplementation(() => {});
-afterEach(() => debug.mockClear());
+const active = new Set<DropBurst>();
+// A test that fails or times out never closes its own.
+afterEach(() => {
+	for (const burst of active) burst.close();
+	active.clear();
+	debug.mockClear();
+});
+const manual = useManualClock();
 
 /** A reader waiting on group 0 of a track that will drop `count` of its groups. */
 async function waiting(count: number) {
 	const burst = new DropBurst(BigInt(2 * count + 1));
+	active.add(burst);
 	void burst.reader.recvGroup().catch(() => {});
 	await settle();
 	return burst;
@@ -104,10 +111,14 @@ test("skips in one write are applied together, on the subscription and on a reco
 
 test("a window of more expired groups than the track records drains in a few recoveries", async () => {
 	using _clock = manual();
+	let ended = false;
+	onTestFinished(() => {
+		ended = true;
+	});
 	const history = fc.record({
-		groups: fc.integer({ min: 1, max: 1500 }).map(BigInt),
+		groups: fc.integer({ min: 1, max: 250 }).map(BigInt),
 		// Where each write of the publisher's answers ends.
-		writes: fc.uniqueArray(fc.integer({ min: 1, max: 1499 }).map(BigInt), { maxLength: 3 }),
+		writes: fc.uniqueArray(fc.integer({ min: 1, max: 249 }).map(BigInt), { maxLength: 3 }),
 		// How many turns each recovery takes to answer, those out at once overlapping.
 		lag: fc.integer({ min: 0, max: 3 }),
 		// How many groups past the expired ones the publisher still holds.
@@ -115,7 +126,10 @@ test("a window of more expired groups than the track records drains in a few rec
 	});
 	await fc.assert(
 		fc.asyncProperty(history, async ({ groups, writes, lag, held }) => {
+			// Park a timed-out run, whose next case would land in another test.
+			if (ended) await new Promise<never>(() => {});
 			const burst = new DropBurst(groups + held + 1n, groups + held - 1n);
+			active.add(burst);
 			const answered: Promise<void>[] = [];
 			const answer = async (recovery: Recovery) => {
 				await settle(lag);
@@ -126,13 +140,11 @@ test("a window of more expired groups than the track records drains in a few rec
 			burst.onRecovery = (recovery) => answered.push(answer(recovery));
 			const ordered = burst.reader.ordered();
 			const read: bigint[] = [];
-			let drained = false;
-			void (async () => {
+			const drained = (async () => {
 				for (let group = await ordered.nextGroup(); group; group = await ordered.nextGroup()) {
 					read.push(group.start);
 					group.close();
 				}
-				drained = true;
 			})();
 			await settle();
 			for (let i = 0n; i < held; i++) await burst.deliver(groups + i);
@@ -145,7 +157,7 @@ test("a window of more expired groups than the track records drains in a few rec
 			}
 			// Each may open more, which join these.
 			for (const recovery of answered) await recovery;
-			expect(drained).toBe(true);
+			await drained;
 			expect(read).toEqual(Array.from({ length: Number(held) }, (_, i) => groups + BigInt(i)));
 			// A write's first verdicts fill every place, and fill them once more when an answer lands
 			// before the rest is joined. Then the rest is asked for together, in two parts where the

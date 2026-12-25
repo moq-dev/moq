@@ -7,7 +7,8 @@ import { Origin } from "@moq/net";
 import { accept } from "../../net/src/connection/accept.ts";
 import { connect } from "../../net/src/connection/connect.ts";
 import * as Lite from "../../net/src/lite/index.ts";
-import { type Bottleneck, createMockTransportPair, manual } from "../../net/src/mock.ts";
+import { type Bottleneck, createMockTransportPair } from "../../net/src/mock.ts";
+import { fixture } from "./fixture.test-util.ts";
 import { browser } from "./playback.test-util.ts";
 import { FRAME, GOP, NAME, record, watch } from "./recording.test-util.ts";
 
@@ -25,10 +26,12 @@ const OBSERVE = 1600;
 
 /** The pictures a player joining `joined` ms into a group shows over `duration` ms. */
 async function play(joined: number, delay: Duration, bottleneck: Bottleneck, duration: number) {
-	using clock = manual();
-	using device = browser(undefined);
+	const { scope, clock } = fixture();
+	const device = scope.use(browser(undefined));
 	const origin = new Origin.Producer();
+	scope.defer(() => origin.close());
 	const recording = record(origin, { size: SIZE, audioGroup: 20 });
+	scope.defer(() => recording.close());
 	recording.session(0, 0);
 	const start = HISTORY + joined;
 	let written = 0;
@@ -41,10 +44,10 @@ async function play(joined: number, delay: Duration, bottleneck: Bottleneck, dur
 		await clock.advance(Duration.millis(FRAME));
 	}
 	// The media goes on while the player watches.
-	let live = true;
-	const publishing = (async () => {
-		while (live) {
+	void (async () => {
+		for (;;) {
 			await sleep(Duration.millis(FRAME));
+			if (scope.disposed) return;
 			write(written + FRAME);
 		}
 	})();
@@ -52,10 +55,12 @@ async function play(joined: number, delay: Duration, bottleneck: Bottleneck, dur
 	// Both ways through a relay, a 60 ms round trip a hop.
 	const pair = createMockTransportPair(Lite.ALPN_07, { latency: Duration.millis(60), bottleneck });
 	const viewer = new Origin.Producer();
+	scope.defer(() => viewer.close());
 	const sessions = Promise.all([
 		connect({ url: URL_, transport: pair.client, consume: viewer }),
 		accept({ url: URL_, transport: pair.server, publish: origin.consume() }),
 	]);
+	scope.defer(() => void sessions.then((ended) => ended.forEach((session) => void session.close())));
 	const player = new Player({
 		origin: viewer,
 		name: NAME,
@@ -63,20 +68,9 @@ async function play(joined: number, delay: Duration, bottleneck: Bottleneck, dur
 		video: { canvas: device.canvas, visible: "always", backend: "2d" },
 		audio: {},
 	});
-	try {
-		const { pictures } = await watch(clock, device, duration);
-		return pictures.map(({ timestamp }) => timestamp);
-	} finally {
-		live = false;
-		player.close();
-		const ended = (await sessions).map((session) => session.close());
-		await clock.advance(Duration.millis(FRAME));
-		await Promise.all([publishing, ...ended]);
-		viewer.close();
-		recording.close();
-		origin.close();
-		await clock.advance(Duration.ZERO);
-	}
+	scope.defer(() => player.close());
+	const { pictures } = await watch(clock, device, duration);
+	return pictures.map(({ timestamp }) => timestamp);
 }
 
 for (const delay of [200, 500]) {

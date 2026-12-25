@@ -4,8 +4,8 @@ import * as Catalog from "@moq/hang/catalog";
 import { Origin, Track } from "@moq/net";
 import { Signal } from "@moq/signals";
 import { parseText, VTTCue } from "media-captions";
-import { manual } from "../../net/src/mock.ts";
 import { defined } from "./defined.test-util.ts";
+import { fixture } from "./fixture.test-util.ts";
 import { browser, DECODE, PACKET, QUANTUM_MS } from "./playback.test-util.ts";
 import { FRAME, frames, GOP, NAME, type RecordOptions, record, watch } from "./recording.test-util.ts";
 
@@ -50,7 +50,7 @@ type Recording = ReturnType<typeof record>;
 async function play(
 	build: (recording: Recording) => void,
 	run: (ctx: {
-		clock: ReturnType<typeof manual>;
+		clock: ReturnType<typeof fixture>["clock"];
 		device: ReturnType<typeof browser>;
 		player: InstanceType<typeof Player>;
 		paused: Signal<boolean>;
@@ -59,9 +59,9 @@ async function play(
 	}) => Promise<void>,
 	options: Options = {},
 ) {
-	using clock = manual();
+	const { scope, clock } = fixture();
 	clock.jump(Duration.secs(1));
-	using device = browser(undefined);
+	const device = scope.use(browser(undefined));
 	Object.assign(globalThis.document, { createElement: element });
 	if (options.reorder) {
 		const Codec = globalThis.VideoDecoder;
@@ -106,7 +106,9 @@ async function play(
 		};
 	}
 	const origin = new Origin.Producer();
+	scope.defer(() => origin.close());
 	const recording = record(origin, options);
+	scope.defer(() => recording.close());
 	build(recording);
 	if (!options.growing) recording.finish();
 	const paused = new Signal(false);
@@ -122,14 +124,8 @@ async function play(
 		audio: { muted: !!options.muted },
 		text: options.captions ? { target: "cc", container: document.createElement("div") } : undefined,
 	});
-	try {
-		await run({ clock, device, player, paused, visible, mode });
-	} finally {
-		player.close();
-		recording.close();
-		origin.close();
-		await clock.advance(Duration.ZERO);
-	}
+	scope.defer(() => player.close());
+	await run({ clock, device, player, paused, visible, mode });
 }
 
 test("seeking plays audio and video from the target at real time", async () => {

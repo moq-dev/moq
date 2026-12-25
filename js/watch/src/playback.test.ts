@@ -10,11 +10,12 @@ import { video } from "../../../test/audio-quality/clients/js/src/video.ts";
 import recorded from "../../../test/audio-quality/traces/relay-mic-stall.json";
 import { Reload } from "../../net/src/connection/reload.ts";
 import { ALPN_07 } from "../../net/src/lite/version.ts";
-import { createMockTransportPair, type MockTransport, manual } from "../../net/src/mock.ts";
+import { createMockTransportPair, type MockTransport } from "../../net/src/mock.ts";
 import { wireOf } from "../../net/src/wire.ts";
 import { QUANTUM } from "./audio/replay.test-util.ts";
 import { defined } from "./defined.test-util.ts";
 import { Echo } from "./echo.ts";
+import { fixture } from "./fixture.test-util.ts";
 import { browser, DECODE, mediaOf, type Output, PACKET, QUANTUM_MS, RATE } from "./playback.test-util.ts";
 import { type Delay, STRETCH } from "./sync.ts";
 import { type Indicators, observeIndicators } from "./ui/indicators.ts";
@@ -124,43 +125,29 @@ function publish(
 	};
 }
 
-// A test's clock and resources, released the moment it ends. Bun starts the next test while a timed-out
-// one is still suspended, so its own `using` and `finally` would run too late.
-function fixture() {
-	const scope = new DisposableStack();
-	const clock = manual();
-	let pending: Promise<unknown> | undefined;
-	onTestFinished(async () => {
-		using _installed = clock;
-		scope.dispose();
-		// Let the in-flight advance finish before draining close notifications.
-		await pending;
-		await clock.advance(Duration.ZERO);
-	});
-	/** Await `work`, never resuming a test that has ended: its next step would land in another test. */
-	async function during<T>(work: Promise<T>): Promise<T> {
-		pending = Promise.allSettled([work]);
-		await pending;
-		if (scope.disposed) await new Promise<never>(() => {});
-		return work;
-	}
-	return { scope, clock, during, advance: (duration: Duration) => during(clock.advance(duration)) };
-}
-
 test("a view-only token withholds Echo without redialing or dropping video", async () => {
-	using clock = manual();
+	const { scope, clock, during } = fixture();
 	clock.jump(Duration.secs(1));
 	const url = new URL("https://relay.example/");
 	const relay = new Origin.Producer();
+	scope.defer(() => relay.close());
 	const viewer = new Origin.Producer();
+	scope.defer(() => viewer.close());
 	const publication = publish(relay, 0, { echo: "viewers" });
+	scope.defer(() => publication.close());
 	const auth = new Auth.Handle();
 	const credential = auth.add("view-only");
 	const link = createMockTransportPair(ALPN_07);
-	const [server, client] = await Promise.all([
-		Connection.accept({ transport: link.server, url, publish: relay.consume(), consume: relay }),
-		Connection.connect({ transport: link.client, url, consume: viewer, publish: viewer.consume(), auth }),
-	]);
+	const [server, client] = await during(
+		Promise.all([
+			Connection.accept({ transport: link.server, url, publish: relay.consume(), consume: relay }),
+			Connection.connect({ transport: link.client, url, consume: viewer, publish: viewer.consume(), auth }),
+		]),
+	);
+	scope.defer(() => {
+		client.abort();
+		server.abort();
+	});
 	const requests = server.auth.requests();
 	const grant = { publish: new Path.Prefixes(), subscribe: new Path.Prefixes([Path.Prefix.parse("")]) };
 	void (async () => {
@@ -170,8 +157,8 @@ test("a view-only token withholds Echo without redialing or dropping video", asy
 			request.accept(grant);
 		}
 	})();
-	await credential.answered;
-	using device = browser(undefined);
+	await during(credential.answered);
+	const device = scope.use(browser(undefined));
 	const player = new Player({
 		origin: viewer,
 		name: NAME,
@@ -179,10 +166,12 @@ test("a view-only token withholds Echo without redialing or dropping video", asy
 		delay: Duration.millis(FRAME),
 		video: { canvas: device.canvas, visible: "always", backend: "2d" },
 	});
+	scope.defer(() => player.close());
 	const echo = new Echo({ broadcast: player.broadcast, origin: viewer, name: "alice", sources: [] });
+	scope.defer(() => echo.close());
 	const echoes = new Set<string>();
 	const listing = relay.announced();
-	const watch = (async () => {
+	void (async () => {
 		for (;;) {
 			const event = await listing.next();
 			if (!event) return;
@@ -190,29 +179,16 @@ test("a view-only token withholds Echo without redialing or dropping video", asy
 			else echoes.add(event.prefix);
 		}
 	})();
-	try {
-		await waitFor(player.broadcast.out.catalog, (catalog) => catalog !== undefined);
-		for (let timestamp = 1000; timestamp < 1200; timestamp += FRAME) {
-			publication.write(timestamp, true, true);
-		}
-		for (let i = 0; i < 20 && (player.video.out.stats.peek()?.frames ?? 0) < 5; i++)
-			await clock.advance(Duration.millis(FRAME));
-		expect(player.video.out.stats.peek()?.frames).toBe(5);
-		for (let i = 0; i < 5; i++) await yieldNow();
-		expect([...echoes].filter((path) => path.endsWith("/alice.echo"))).toEqual([]);
-		expect(client.closed.peek()).toBeUndefined();
-	} finally {
-		echo.close();
-		player.close();
-		publication.close();
-		client.abort();
-		server.abort();
-		viewer.close();
-		relay.close();
-		await watch;
-		// What the sessions had queued settles on this clock, not the next test's.
-		await clock.advance(Duration.ZERO);
+	await during(waitFor(player.broadcast.out.catalog, (catalog) => catalog !== undefined));
+	for (let timestamp = 1000; timestamp < 1200; timestamp += FRAME) {
+		publication.write(timestamp, true, true);
 	}
+	for (let i = 0; i < 20 && (player.video.out.stats.peek()?.frames ?? 0) < 5; i++)
+		await clock.advance(Duration.millis(FRAME));
+	expect(player.video.out.stats.peek()?.frames).toBe(5);
+	for (let i = 0; i < 5; i++) await during(yieldNow());
+	expect([...echoes].filter((path) => path.endsWith("/alice.echo"))).toEqual([]);
+	expect(client.closed.peek()).toBeUndefined();
 });
 
 for (const kind of ["sealed", "growing", "local"]) {
