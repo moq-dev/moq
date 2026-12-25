@@ -968,13 +968,24 @@ impl Stream {
 		self.queue.lock().mute();
 	}
 
-	/// The peer finished its stream: it is leaving, so everything it gave goes, and it is
-	/// sent nothing more.
+	/// The peer left: everything it gave goes, and it is sent nothing more.
 	pub fn finished(&self) {
 		let mut state = self.node.lock();
 		let now = self.now(&state);
 		state.router.clock(now);
 		state.close(self.key, self.tag);
+		state.note(Some(self.key));
+		state.flush(&self.node);
+	}
+
+	/// The peer finished its stream while the session stays open: everything it gave goes,
+	/// and what it asked for is still answered.
+	pub fn retract(&self) {
+		let mut state = self.node.lock();
+		let now = self.now(&state);
+		state.router.clock(now);
+		state.router.retract(self.key);
+		state.unserve(self.key);
 		state.note(Some(self.key));
 		state.flush(&self.node);
 	}
@@ -1061,9 +1072,15 @@ impl State {
 		}
 		self.router.disconnect(key);
 		if let Some(queue) = self.queues.get(&key) {
-			let mut outbox = queue.lock();
-			outbox.mute();
-			outbox.serve.clear();
+			queue.lock().mute();
+		}
+		self.unserve(key);
+	}
+
+	/// The session `key` serves nothing more, but what it left an orphan for stays.
+	fn unserve(&mut self, key: Key) {
+		if let Some(queue) = self.queues.get(&key) {
+			queue.lock().serve.clear();
 		}
 		for broadcast in self.serving.remove(&key).unwrap_or_default() {
 			let Some(slots) = self.lanes.get_mut(&broadcast) else {

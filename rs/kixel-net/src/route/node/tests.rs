@@ -1385,6 +1385,52 @@ fn independent_watches_share_split_horizon() {
 	assert!(told(&reopened).is_empty());
 }
 
+/// A peer that finishes what it says loses what it gave, orphans aside, and is still told what
+/// it asked for on the same key: never its own claims, and moved with a later grant change.
+#[test]
+fn a_finished_peer_is_still_answered() {
+	let (node, _) = node();
+	let peer = publisher(&node, 1);
+	let add = vec![Path::empty()];
+	peer.recv(Msg::Ask(Edit {
+		remove: Vec::new(),
+		add,
+	}))
+	.unwrap();
+	let other = publisher(&node, 2);
+	let reader = viewer(&node, 3);
+	announce(&other, &cast("theirs"), live(1));
+	announce(&peer, &cast("kept"), live(1));
+	announce(&peer, &cast("gone"), live(1));
+	assert_eq!(told(&peer), [("theirs".into(), true)]);
+	assert_eq!(told(&reader).len(), 3);
+	assert_eq!(confirm(&peer), 2);
+	announce(&peer, &cast("unserved"), live(1));
+
+	let how = Arc::new(AtomicU8::new(Left::HELD));
+	peer.orphan(node.me(), &cast("kept"), Box::new(Left(how.clone())));
+	peer.retract();
+	assert!(serves(&peer).is_empty(), "it serves nothing more");
+	assert!(told(&peer).is_empty(), "nothing it holds changed");
+	let changes = vec![(cast("gone"), live(2))];
+	assert!(peer.recv(Msg::Announce { changes }).is_err());
+
+	// Another session takes over what it left behind, which it is now told of.
+	announce(&other, &cast("kept"), live(1));
+	confirm(&other);
+	assert_eq!(how.load(Ordering::Relaxed), Left::MOVED);
+	announce(&other, &cast("later"), live(1));
+	assert_eq!(told(&peer), [("kept".into(), true), ("later".into(), true)]);
+
+	// A narrowed grant ends what it no longer shows.
+	peer.reshape(Edit {
+		remove: vec![Path::empty()],
+		add: vec![Path::new("later").unwrap()],
+	})
+	.unwrap();
+	assert_eq!(told(&peer), [("kept".into(), false), ("theirs".into(), false)]);
+}
+
 /// Where claims are filed for the reshape differential: the prefixes it moves between, the
 /// boundaries between them, a hidden path, and subtrees both sides of a move keep.
 const RESHAPED: &[&str] = &[

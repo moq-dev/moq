@@ -1775,6 +1775,36 @@ fn a_second_session_keeps_the_route() {
 	}
 }
 
+/// A relay that finishes what it says while its session stays open loses its routes mesh-wide,
+/// and is still told the others', new ones included, until the session closes.
+#[test]
+fn a_finished_neighbour_is_still_answered() {
+	// 1 finishes toward 2, which 3 reaches 1 through.
+	let mut mesh = Mesh::new(&[1, 2, 3]);
+	mesh.link(1, 2, 1);
+	mesh.link(2, 3, 1);
+	mesh.claim(1);
+	mesh.claim(3);
+	assert!(mesh.routes(3, 1) && mesh.routes(1, 3));
+
+	mesh.0.get_mut(&2).unwrap().retract(11);
+	mesh.settle();
+	assert!(!mesh.routes(2, 1) && !mesh.routes(3, 1), "what it said goes");
+	assert!(mesh.routes(1, 3), "what it was told stays");
+	let router = mesh.0.get_mut(&2).unwrap();
+	assert_eq!(router.recv(11, unit_route(1, 1, false)), Err(Error::Unasked));
+	assert_eq!(router.recv(11, Msg::Edited), Err(Error::Unasked));
+
+	mesh.claim(2);
+	assert!(mesh.routes(1, 2), "a later route still reaches it");
+	mesh.close(2, 3, 1);
+	assert!(!mesh.routes(1, 3), "and so does a later end");
+	mesh.close(1, 2, 1);
+	assert!(!mesh.routes(1, 2));
+	mesh.link(1, 2, 2);
+	assert!(mesh.routes(1, 2) && mesh.routes(2, 1), "a new session starts afresh");
+}
+
 /// A claim a scoped neighbour tells unavailable stays, and a request naming this node
 /// fails closed meanwhile. Lost, it waits only what is left of the debounce from when
 /// the reader first showed it unavailable, so a domain past a grant lets it go about

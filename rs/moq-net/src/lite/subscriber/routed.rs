@@ -597,7 +597,8 @@ impl Routed {
 		});
 	}
 
-	/// The peer finished its stream: it is leaving, and answers nothing more.
+	/// The peer finished its stream: what it gave goes, and it answers nothing more. What it
+	/// asked for is still answered.
 	pub(in crate::lite) fn finish(&mut self) {
 		if !self.finished {
 			// Leaving, it may never deliver what this session replaced another for.
@@ -605,7 +606,7 @@ impl Routed {
 		}
 		self.finished = true;
 		self.orphan();
-		self.stream.finished();
+		self.stream.retract();
 	}
 
 	/// Leave what the session served in the origin, serving nothing, until another

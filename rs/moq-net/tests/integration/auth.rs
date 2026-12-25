@@ -3037,26 +3037,19 @@ async fn lite_07_a_peer_close_releases_a_waiting_publication_unjudged() {
 	.expect("timed out");
 }
 
-/// A peer that finished its Announce Stream did nothing wrong, so a grant that narrows or widens
-/// while it drains leaves the session be.
+/// A peer that finished its Announce Stream is still answered, whether or not the server publishes
+/// from the origin it receives into: a grant that narrows or widens leaves the session be and
+/// applies, and a later broadcast is announced.
 #[kio::test]
-async fn lite_07_a_grant_change_after_the_peer_finished_announcing_keeps_the_session() {
+async fn lite_07_a_peer_that_finished_announcing_is_still_answered() {
 	let origin = produce_origin(1);
-	let _pair = regrant_after_the_peer_finished_announcing(origin.clone(), origin).await;
-}
-
-/// Publishing from an origin apart from the one it receives into, the server still answers a peer
-/// that finished its Announce Stream, so it still ends what a narrowed grant hides.
-#[kio::test]
-async fn lite_07_a_grant_change_after_the_peer_finished_announcing_still_applies() {
-	let pair = regrant_after_the_peer_finished_announcing(produce_origin(1), produce_origin(3)).await;
-	assert_eq!(sent(&pair.server_transport, ANNOUNCE_END), 1, "b/x ended");
-	assert_eq!(sent(&pair.server_transport, ANNOUNCE_START), 3, "b/x came back");
+	regrant_after_the_peer_finished_announcing(origin.clone(), origin).await;
+	regrant_after_the_peer_finished_announcing(produce_origin(1), produce_origin(3)).await;
 }
 
 /// Narrow then widen what the server, publishing `publish` and receiving into `subscribe`, may
 /// tell a client that finished its Announce Stream and keeps the session open.
-async fn regrant_after_the_peer_finished_announcing(publish: origin::Producer, subscribe: origin::Producer) -> Pair {
+async fn regrant_after_the_peer_finished_announcing(publish: origin::Producer, subscribe: origin::Producer) {
 	within(async {
 		let held = ["a/x", "b/x"].map(|path| {
 			let route = publish.route(path, origin::RouteOptions::hidden()).unwrap();
@@ -3070,7 +3063,7 @@ async fn regrant_after_the_peer_finished_announcing(publish: origin::Producer, s
 			version: Some(LITE_07),
 			client_publish: Some(client_origin.clone()),
 			client_subscribe: Some(client_origin.clone()),
-			server_publish: Some(publish),
+			server_publish: Some(publish.clone()),
 			server_subscribe: Some(subscribe.clone()),
 			..Default::default()
 		})
@@ -3091,9 +3084,21 @@ async fn regrant_after_the_peer_finished_announcing(publish: origin::Producer, s
 			kio::clock::sleep(Duration::from_millis(10)).await;
 			assert_eq!(pair.server_transport.close_reason(), None, "granted {subscribe:?}");
 			assert_eq!(pair.client_transport.close_reason(), None, "granted {subscribe:?}");
+			// The two first sent, then `b/x` again once it is back.
+			assert_eq!(sent(&pair.server_transport, ANNOUNCE_END), 1, "granted {subscribe:?}");
+			let starts = 1 + subscribe.len();
+			assert_eq!(
+				sent(&pair.server_transport, ANNOUNCE_START),
+				starts,
+				"granted {subscribe:?}"
+			);
 		}
-		drop((held, closing));
-		pair
+
+		let late = publish.route("a/y", origin::RouteOptions::hidden()).unwrap();
+		late.announce().unwrap();
+		wait_announced(&client_origin.consume(), "a/y", true).await;
+		assert_eq!(sent(&pair.server_transport, ANNOUNCE_START), 4, "a/y");
+		drop((held, late, closing));
 	})
 	.await
 	.expect("timed out")

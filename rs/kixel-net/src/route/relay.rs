@@ -1740,14 +1740,17 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 	/// The session to `peer` closed: everything learned or sent on it goes, and a routing
 	/// neighbour's session is named to the neighbours this node sent a route through it.
 	pub fn disconnect(&mut self, peer: N) {
-		let Some(gone) = self.peers.remove(&peer) else {
+		let Some(gone) = self.peers.get_mut(&peer) else {
 			return;
 		};
+		let sent = std::mem::take(&mut gone.sent);
+		let asks = std::mem::take(&mut gone.asks);
+		let routing = gone.routing().is_some();
 		self.routing.remove(&peer);
 		self.fresh.remove(&peer);
 		// Nothing still unsent goes to a session that closed.
 		self.out.retain(|(to, _)| *to != peer);
-		for (origin, offer) in &gone.sent {
+		for (origin, offer) in &sent {
 			self.unsend(peer, *origin, offer.as_ref());
 			if let Some(peers) = self.sent_to.get_mut(origin) {
 				peers.remove(&peer);
@@ -1756,20 +1759,52 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				}
 			}
 		}
-		let mut touched = BTreeSet::new();
-		for &origin in &gone.offers {
-			self.unhear(origin, peer);
-			touched.insert(origin);
-		}
 		self.stands.remove(&peer);
 		self.recounted.remove(&peer);
-		if gone.routing().is_none() {
-			for prefix in &gone.asks {
+		if !routing {
+			for prefix in &asks {
 				self.unask(prefix, peer);
 			}
 		}
-		let lost: Vec<_> = gone
-			.broadcasts()
+		// Asking for nothing, it is told nothing of what goes with it.
+		self.unlearn(peer);
+		self.peers.remove(&peer);
+		self.done();
+	}
+
+	/// `peer` finished what it says while its session stays open: everything learned on it
+	/// goes, as [`Self::disconnect`] ends it, and anything more it says but an edit of what
+	/// it asks for is refused. What it asked for is still answered.
+	pub(super) fn retract(&mut self, peer: N) {
+		let Some(state) = self.peers.get_mut(&peer) else {
+			return;
+		};
+		// It answers no edit any more, so it is asked for nothing.
+		state.answering = false;
+		state.asking.clear();
+		state.asked.clear();
+		state.projected.clear();
+		self.unlearn(peer);
+		self.done();
+	}
+
+	/// Everything learned from `peer` goes, and a routing neighbour's session is named to
+	/// the neighbours this node sent a route through it.
+	fn unlearn(&mut self, peer: N) {
+		let Some(state) = self.peers.get_mut(&peer) else {
+			return;
+		};
+		let session = state.session;
+		let far = state.routing();
+		let broadcasts: Vec<_> = state.broadcasts().collect();
+		state.given.clear();
+		let offers = std::mem::take(&mut state.offers);
+		let mut touched = BTreeSet::new();
+		for &origin in &offers {
+			self.unhear(origin, peer);
+			touched.insert(origin);
+		}
+		let lost: Vec<_> = (broadcasts.into_iter())
 			.map(|broadcast| {
 				self.ungive(&broadcast, peer);
 				(broadcast, Change::Lost)
@@ -1781,25 +1816,21 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		// A floor covers every session of its pair at or below it, so a session closing while
 		// an older one to the same relay lives is never named: its floor would cover the
 		// older, live one, and every route still crossing it. Its routes go by replacement.
-		if let Role::Routing(far) = gone.port.role {
+		if let Some(far) = far {
 			let older = (self.peers.values())
-				.any(|peer| peer.session < gone.session && peer.routing().is_some_and(|id| id.relay == far.relay));
+				.any(|peer| peer.session < session && peer.routing().is_some_and(|id| id.relay == far.relay));
 			if !older {
-				let hop = Hop {
-					node: self.me,
-					session: gone.session,
-				};
+				let hop = Hop { node: self.me, session };
 				self.closed(hop, far, None, &mut touched);
 			}
 		}
 		self.forget();
-		for &origin in &gone.offers {
+		for &origin in &offers {
 			self.unheard(origin);
 		}
 		for origin in touched {
 			self.reselect(origin);
 		}
-		self.done();
 	}
 
 	/// `peer` sent GOAWAY: every route and claim it gave over this session ranks as draining.

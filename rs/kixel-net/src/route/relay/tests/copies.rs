@@ -224,7 +224,17 @@ impl World {
 				self.draining.insert(who);
 			}
 			Step::Reopen(who) => {
+				// Finishing what it says takes the same with it as closing.
+				let mut finished = self.router.clone();
+				finished.retract(who);
 				self.router.disconnect(who);
+				let left = |router: &Router<usize, u64, Run>| {
+					(
+						(router.withdrawn.clone(), router.copies.clone(), router.sources.clone()),
+						(router.shown().clone(), router.gone.clone(), router.own()),
+					)
+				};
+				assert_eq!(left(&finished), left(&self.router));
 				self.claims.retain(|(at, _), _| *at != who);
 				self.draining.remove(&who);
 				match self.cast.clients.contains(&who) {

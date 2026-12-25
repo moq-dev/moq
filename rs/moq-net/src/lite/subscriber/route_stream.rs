@@ -571,15 +571,10 @@ impl Running {
 						return Err(err);
 					}
 				}
-				// The peer is leaving: what it sent ended, and it asks for nothing more.
+				// What the peer sent ended, while what it asked for is still answered.
 				Poll::Ready(Recv::Ended) => {
 					self.finished = true;
 					self.routed.finish();
-					// Reading another node, the answer keeps a key of its own, which still
-					// follows the grant.
-					if self.streams.len() == 1 {
-						self.answer.finish();
-					}
 					return Ok(true);
 				}
 				// The Announce Stream lives as long as the session. Its reset loses routes,

@@ -373,8 +373,6 @@ pub(in crate::lite) struct Answer {
 	regrants: usize,
 	/// The session is leaving: nothing more is sent.
 	withdrawn: bool,
-	/// The session's key closed with the peer's stream, so it reads nothing more.
-	finished: bool,
 	/// The peer was sent a route or a claim, which only this stream can end.
 	announced: bool,
 	/// Why the last error closes the session, when the route layer said.
@@ -437,7 +435,6 @@ impl Answer {
 			told: Told::default(),
 			limited,
 			withdrawn: false,
-			finished: false,
 			announced: false,
 			cause: None,
 		}
@@ -691,7 +688,7 @@ impl Answer {
 			let changed = route::Moved::scopes(self.origin.root(), &visible);
 			self.stale.extend(self.told.reached(&changed));
 			self.shown.apply(&visible);
-			if !self.routing && !self.finished {
+			if !self.routing {
 				self.renarrow(&delta)?;
 			}
 		}
@@ -824,12 +821,6 @@ impl Answer {
 	/// a finished stream ends, so a draining close need not wait for it.
 	pub(in crate::lite) fn announced(&self) -> bool {
 		self.announced
-	}
-
-	/// The peer finished its stream, which closed the session's key on the node: a grant change
-	/// reads nothing more through it, though it still filters what is left to send.
-	pub(in crate::lite) fn finish(&mut self) {
-		self.finished = true;
 	}
 
 	/// The session is leaving: let go of the node, so nothing more is queued. Finishing
