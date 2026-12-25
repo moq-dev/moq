@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On moq-transport, a publisher refusing to widen a subscription no longer fails every reader of the track: the session subscribes again with the combined range, and sends that publisher no more range updates.
 - A reader through an origin of a finished track whose publisher can't serve some of its history ends with that error, instead of waiting for another route.
 
 ## [0.22.3](https://github.com/moq-dev/moq/compare/moq-net-v0.22.2...moq-net-v0.22.3) - 2026-12-13

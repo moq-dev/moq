@@ -259,6 +259,10 @@ struct State {
 	// a session ending ends them too.
 	lingering: HashMap<u64, track::Producer>,
 	next_lingering: u64,
+
+	// The peer refused a REQUEST_UPDATE changing a subscription's range, which ended the
+	// subscription, so none is sent again: a wider range takes a new SUBSCRIBE.
+	refuses_ranges: bool,
 }
 
 impl State {
@@ -3710,9 +3714,10 @@ impl Drop for RunSubscribe {
 			}
 			RunStep::Subscribe(once) => {
 				let target = match std::mem::replace(&mut once.step, OnceStep::Done) {
-					OnceStep::Adopt { target, .. } | OnceStep::Open { target, .. } | OnceStep::Write { target, .. } => {
-						target
-					}
+					OnceStep::Adopt { target, .. }
+					| OnceStep::Replace { target, .. }
+					| OnceStep::Open { target, .. }
+					| OnceStep::Write { target, .. } => target,
 					_ => return,
 				};
 				let Target::Request(request) = target else { return };
@@ -3887,6 +3892,9 @@ enum ServeEnd {
 	Invalid(Error),
 	/// An update failed to go out.
 	Failed(Error),
+	/// The peer refuses range updates, and the readers want more than the subscription
+	/// covers: it gives way to a new SUBSCRIBE.
+	Reopen,
 }
 
 /// Subscribes upstream for a target, until the subscription ends: `Some` once nobody
@@ -3917,10 +3925,14 @@ struct Plan {
 }
 
 impl Plan {
-	/// What `target` asks for.
-	fn new(target: &Target, version: Version) -> Self {
+	/// What `target` asks for. A live join leaves the history beside it to a range update,
+	/// so a peer that `refuses_ranges` is asked for both at once.
+	fn new(target: &Target, version: Version, refuses_ranges: bool) -> Self {
 		let subscription = target.subscription();
-		let start = subscription.as_ref().and_then(wire_start);
+		let start = subscription.as_ref().and_then(|subscription| match refuses_ranges {
+			true => wire_bounds(subscription, None).0,
+			false => wire_start(subscription),
+		});
 		let join = subscribe_join(start, subscription.as_ref().and_then(|s| s.end()), version);
 		Self {
 			live: !matches!(join.filter, Filter::Absolute { .. }),
@@ -3973,6 +3985,9 @@ enum OnceStep {
 		target: Target,
 		handoff: kio::Shared<tracks::Handoff>,
 	},
+	/// Cancelling a listed track's paused subscription, which the peer would refuse to resume
+	/// with another range, before opening a fresh one: draft-18 allows one per track.
+	Replace { target: Target, cancelling: Cancelling },
 	/// Opening a fresh request stream.
 	Open {
 		target: Target,
@@ -4090,6 +4105,8 @@ struct Established {
 	joined: Option<u64>,
 	/// REQUEST_UPDATEs sent and not yet answered.
 	unanswered: u64,
+	/// Whether the last REQUEST_UPDATE sent changed the range.
+	updated_range: bool,
 	/// The revision of the session credential it last carried, if it carried one.
 	credential: Option<u64>,
 	demand: track::Demand,
@@ -4106,7 +4123,7 @@ impl SubscribeOnce {
 		target: Target,
 		gate: &crate::auth::Gate,
 	) -> Self {
-		let plan = Plan::new(&target, this.version);
+		let plan = Plan::new(&target, this.version, this.state.lock().refuses_ranges);
 		let key = (broadcast_path.clone(), track_name.into());
 		// A listed track's paused subscription is already this track's upstream copy, so
 		// resume it rather than open a second one.
@@ -4140,6 +4157,16 @@ impl SubscribeOnce {
 			let flow = match std::mem::replace(&mut self.step, OnceStep::Done) {
 				OnceStep::Adopt { target, handoff } => {
 					self.adopt(waiter, this, broadcast_path, track_name, group_fetches, target, handoff)
+				}
+				OnceStep::Replace { target, mut cancelling } => {
+					let _ = group_fetches.poll(waiter);
+					match cancelling.poll(waiter) {
+						Poll::Ready(()) => Flow::Next(OnceStep::Open {
+							target,
+							open: Default::default(),
+						}),
+						Poll::Pending => Flow::Wait(OnceStep::Replace { target, cancelling }),
+					}
 				}
 				OnceStep::Open { target, open } => {
 					self.open(waiter, this, broadcast_path, track_name, group_fetches, target, open)
@@ -4273,6 +4300,18 @@ impl SubscribeOnce {
 			Err(Abandon::Unused)
 		};
 		match adopt {
+			Ok(Some(upstream)) if this.state.lock().refuses_ranges => {
+				this.remove_subscribe(upstream.request_id);
+				this.entry_ended(
+					&self.key,
+					upstream.request_id,
+					Err(Error::Stream(crate::StreamError::Cancel)),
+				);
+				Flow::Next(OnceStep::Replace {
+					target,
+					cancelling: Subscriber::cancelling(upstream.stream),
+				})
+			}
 			Ok(Some(upstream)) => {
 				this.adopted(&self.key, upstream.request_id);
 				let tracks::Upstream {
@@ -4895,6 +4934,7 @@ impl SubscribeOnce {
 			wanted_bounds: sent_bounds,
 			joined,
 			unanswered: 0,
+			updated_range: false,
 			credential: sent.credential,
 			demand: track.demand(),
 			subscribed: track
@@ -5003,6 +5043,15 @@ impl SubscribeOnce {
 			},
 		);
 		if let Poll::Ready(res) = done {
+			// Only the update was refused, so the copy outlives the subscription it ended.
+			let refused = live.updated_range
+				&& live.unanswered > 0
+				&& (res.as_ref()).is_ok_and(|done| done.status_code == ietf::PublishDoneStatus::UpdateFailed.code());
+			if refused {
+				this.state.lock().refuses_ranges = true;
+				return Poll::Ready(ServeEnd::Reopen);
+			}
+			let res = res.and_then(|done| done.end(this.version).map(|()| done));
 			return Poll::Ready(ServeEnd::Done(res));
 		}
 		// One REQUEST_UPDATE in flight at a time, which any MAX_REQUEST_UPDATES
@@ -5018,6 +5067,10 @@ impl SubscribeOnce {
 		});
 		let bounds = live.wanted_bounds;
 		let sent_bounds = live.sent_bounds;
+		let refuses_ranges = this.state.lock().refuses_ranges;
+		if refuses_ranges && !live.covered() {
+			return Poll::Ready(ServeEnd::Reopen);
+		}
 		let widened = match (bounds.0, sent_bounds.0) {
 			(None, Some(_)) => true,
 			(Some(start), Some(prior)) => start < prior,
@@ -5027,7 +5080,8 @@ impl SubscribeOnce {
 			(Some(end), Some(prior)) => end > prior,
 			_ => false,
 		};
-		let ranges = if bounds != sent_bounds {
+		// A narrower range a peer refuses to update to only delivers more than it asks.
+		let ranges = if bounds != sent_bounds && !refuses_ranges {
 			// Widen from the requested group bounds, not a fresh Next Object edge:
 			// that would cut the unread tail of a group already in flight.
 			let mut join = Join {
@@ -5167,7 +5221,16 @@ impl SubscribeOnce {
 					live.requested = Some(value);
 				}
 				live.unanswered += 1;
+				live.updated_range = changed_range;
 				Served::Continue
+			}
+			ServeEnd::Reopen => {
+				tracing::debug!(broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name, "peer refuses range updates, subscribing again");
+				// The copy lingers, and subscribes again at once for the readers it kept.
+				Served::Ended(Ending::Cancelled {
+					err: Error::Stream(crate::StreamError::Cancel),
+					revoked: false,
+				})
 			}
 			ServeEnd::Failed(err) => {
 				tracing::debug!(%err, "failed to update the subscription");
@@ -5349,6 +5412,20 @@ impl SubscribeOnce {
 }
 
 impl Established {
+	/// Whether the range upstream was asked for delivers all the readers want.
+	fn covered(&self) -> bool {
+		let (start, end) = self.wanted_bounds;
+		let (sent_start, sent_end) = self.sent_bounds;
+		let starts = match (start, sent_start) {
+			(None, None) => true,
+			// The live edge, which a start at or below it reaches.
+			(None, Some(sent)) => sent <= largest_group(&self.track, self.largest).unwrap_or(0),
+			(Some(start), None) => self.joined.is_some_and(|joined| start >= joined),
+			(Some(start), Some(sent)) => start >= sent,
+		};
+		starts && sent_end.is_none_or(|sent| end.is_some_and(|end| end <= sent))
+	}
+
 	/// Drive the joining FETCH until it is done with.
 	fn poll_joining(&mut self, waiter: &kio::Waiter) {
 		if let Some(fetching) = self.fetching.as_mut()
@@ -5636,9 +5713,8 @@ impl Subscriber {
 	}
 }
 
-/// Reads the PUBLISH_DONE that ends an Established subscription, as the end it reports
-/// and, for a clean end, its Stream Count, and on the way the answers to the
-/// REQUEST_UPDATEs counted in `unanswered`. Any other message is unexpected.
+/// Reads the PUBLISH_DONE that ends an Established subscription, and on the way the answers
+/// to the REQUEST_UPDATEs counted in `unanswered`. Any other message is unexpected.
 ///
 /// The publisher must send it before its FIN (draft-22 section 6.4.2.2), so a FIN
 /// without one is a failed request, not a clean end.
@@ -5664,7 +5740,6 @@ impl ReadPublishDone {
 			if type_id == ietf::PublishDone::ID {
 				let msg = body.message::<ietf::PublishDone>(version)?.into_owned();
 				tracing::debug!(message = ?msg, "received publish done");
-				msg.end(version)?;
 				return Poll::Ready(Ok(msg));
 			}
 			let answer =
