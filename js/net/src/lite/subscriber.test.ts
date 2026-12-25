@@ -4138,9 +4138,10 @@ test("a widened range's SUBSCRIBE_START resolves the feed's start", async () => 
 		// The widened range retires Range ID 0 and takes the next one.
 		expect(update.remove).toEqual([0n]);
 		expect(update.ranges).toHaveLength(1);
-		await respond(request, version, [{ start: answer(version, 1n, 1n) }]);
+		// Nothing the reader names lies under it, which a fill would be asked for at once.
+		await respond(request, version, [{ start: answer(version, 0n, 1n) }]);
 		await drainReactions();
-		expect(hooks.sourceStart(track)).toBe(1n);
+		expect(hooks.sourceStart(track)).toBe(0n);
 	} finally {
 		track.close();
 		broadcast.close();

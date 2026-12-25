@@ -1361,6 +1361,10 @@ let openAround: (producer: Producer, key: bigint) => Getter<unknown> | undefined
 let wholeAt: (producer: Producer, key: bigint) => bigint | undefined;
 // The runs of `[start, end)` outside every cached whole group's span; assigned in its static block.
 let outsideSpans: (producer: Producer, start: bigint, end: bigint) => Run[];
+// The lowest key the producer's live feed ever accounted for; assigned in its static block.
+let lowestArrival: (producer: Producer) => bigint | undefined;
+// The runs of `[start, end)` the producer's live feed accounted for; assigned in its static block.
+let arrivedIn: (producer: Producer, start: bigint, end: bigint) => Run[];
 // The first time the held group at `key` can't place, undefined once it finished, and 0 with none
 // held. Mirrors the Rust `Slot::unplaced_from`; assigned in its static block.
 let unplacedFromAt: (producer: Producer, key: bigint) => bigint | undefined;
@@ -2684,6 +2688,8 @@ export class Producer {
 			return group && group.closed.peek() === undefined ? group.closed : undefined;
 		};
 		outsideSpans = (producer, start, end) => producer.#outsideSpans(start, end);
+		lowestArrival = (producer) => producer.#arrivals.lowest();
+		arrivedIn = (producer, start, end) => producer.#arrivals.accounted(start, end);
 		timeAnchors = (producer) => ({
 			atKeys: producer.#startsAtKeys,
 			starts: producer.#timeStarts,
@@ -7548,12 +7554,48 @@ export class Subscriber {
 
 	// One past the history a fill may answer for this reader: its received edge, raised past the
 	// newest group an IETF source reported and past a drop the track's own publisher made above its
-	// newest group. Only fills judge from it: a reader's exhaustion (see #accounts) still waits on
+	// newest group. The feed never lands a group below the start its publisher declared, so a read
+	// that ends asks for those without waiting for one above them, which a quiet track may never send.
+	// Only fills judge from it: a reader's exhaustion (see #accounts) still waits on
 	// the keys below that drop while nobody answers them. Mirrors the Rust `newest` bound of
 	// `Misses::judge`.
 	#fillHorizon(producer: Producer): bigint {
 		const edge = max(this.#state.received.peek(), (fillEdge(producer) ?? -1n) + 1n);
-		return max(edge, ownDroppedEdge(producer) ?? edge);
+		const quiet = this.#window.end() === undefined ? undefined : this.#fillsBelow(producer);
+		return max(max(edge, quiet ?? edge), ownDroppedEdge(producer) ?? edge);
+	}
+
+	// The start below which only a fill delivers to this received copy, where this reader asks one:
+	// the one its publisher declared. Mirrors the Rust `TrackState::fills_below`.
+	#fillsBelow(producer: Producer): bigint | undefined {
+		if (fillFloor(producer, this.#window.start()) !== undefined) return undefined;
+		const feed = vouchedFeed(producer);
+		return typeof feed === "bigint" ? feed : undefined;
+	}
+
+	// Whether this received copy has yet to ask a fill for a key of `[start, end)` it would ask for: a
+	// fill asks only for holes below the horizon, so until a group lands above them it says nothing of
+	// these. The first to land, a drop, or the track's end wakes the read. Mirrors that part of the
+	// Rust `Subscriber::owes`.
+	#yetToAsk(start: bigint, end: bigint): boolean {
+		const producer = this.#state.producer;
+		if (!producer || !receivedCopy(producer) || this.#state.closed.peek() !== undefined) return false;
+		const floor = fillFloor(producer, this.#window.start());
+		const drops = this.#state.drops;
+		const runs = this.#window.missable(
+			max(max(start, floor ?? 0n), this.#fillHorizon(producer)),
+			min(end, this.#finalKey() ?? end),
+		);
+		return firstOpen(runs, (key) => holeEnd(drops, key, true)) !== undefined;
+	}
+
+	// Whether an ordered read here waits on a time start below `end`, which is not placed yet, so no
+	// group it covers is asked of a fill. Mirrors the Rust `Cursor::awaits_time`.
+	#awaitsTime(end: bigint, drift: Drift): boolean {
+		const producer = this.#state.producer;
+		// A local copy's publisher places nothing more until it writes, which owes this reader nothing.
+		if (!producer || !receivedCopy(producer) || this.#settle()) return false;
+		return this.#waitTimeStart(max(this.#cursor.peek().start, this.#nextKey), end, drift);
 	}
 
 	// Take what changed since the last probe as unjudged again: every key once the terms it
@@ -8582,7 +8624,13 @@ export class Subscriber {
 			if (!subscriber.#state.info.peek()) {
 				return start < end && subscriber.closed.peek() === undefined && !subscriber.#settle();
 			}
-			return subscriber.#waitOwed(start, end, subscriber.#drift());
+			if (start >= end) return false;
+			const drift = subscriber.#drift();
+			return (
+				subscriber.#awaitsTime(end, drift) ||
+				subscriber.#waitOwed(start, end, drift) ||
+				subscriber.#yetToAsk(start, end)
+			);
 		};
 		hooks.provenTrack = (subscriber) => {
 			if (subscriber.#resume) return subscriber.#resume.proven();
@@ -8625,6 +8673,21 @@ export class Subscriber {
 			const stop = subscriber.closed.subscribe(check);
 			check(subscriber.closed.peek());
 			return stop;
+		};
+		hooks.firstArrived = (subscriber) => {
+			if (subscriber.#resume) return subscriber.#resume.firstArrived();
+			const producer = subscriber.#state.producer;
+			return producer && lowestArrival(producer);
+		};
+		hooks.arrivedIn = (subscriber, start, end) => {
+			if (subscriber.#resume) return subscriber.#resume.arrivedIn(start, end);
+			const producer = subscriber.#state.producer;
+			return producer ? arrivedIn(producer, start, end) : [];
+		};
+		hooks.outsideSpans = (subscriber, start, end) => {
+			if (subscriber.#resume) return subscriber.#resume.outsideSpans(start, end);
+			const producer = subscriber.#state.producer;
+			return producer ? outsideSpans(producer, start, end) : [{ start, end }];
 		};
 		hooks.latestKey = (subscriber) => (subscriber.#resume ? subscriber.#resume.latest() : subscriber.#state.latest);
 		hooks.arrived = (subscriber) => (subscriber.#resume ? 0 : subscriber.#state.arrived);
@@ -10292,7 +10355,11 @@ export class Subscriber {
 			const settled = givenUp(drops, own, run.start, run.end, (drop) =>
 				settles(drop, drift.budget, coverage),
 			).filter((drop) => settles({ ...drop, start: max(drop.start, run.start) }, drift.budget, coverage));
-			for (const passed of runGaps(settled, run.start, run.end)) {
+			// No group starts inside a whole one, so none was owed there.
+			const lost = runGaps(settled, run.start, run.end).flatMap((gap) =>
+				outsideSpans(producer, gap.start, gap.end),
+			);
+			for (const passed of lost) {
 				for (const [part, budget] of drift.budget.runs(passed.start, passed.end)) {
 					this.#giveUp(part, staleHole(budget));
 				}

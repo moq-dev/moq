@@ -1047,6 +1047,12 @@ export interface ResumeSource {
 	mayLand(land: Land): boolean;
 	/** Whether an ordered read of a copy this reader keeps waits for a group in `[start, end)`; see `hooks.owes`. */
 	owes(start: bigint, end: bigint): boolean;
+	/** The lowest group any copy, held or let go, ever received; see `hooks.firstArrived`. */
+	firstArrived(): bigint | undefined;
+	/** The runs of `[start, end)` a copy received, held or let go; see `hooks.arrivedIn`. */
+	arrivedIn(start: bigint, end: bigint): Run[];
+	/** The runs of `[start, end)` outside every group a copy holds whole; see `hooks.outsideSpans`. */
+	outsideSpans(start: bigint, end: bigint): Run[];
 	/** Whether the serving route's copy names every start on its wire; see `hooks.provenTrack`. */
 	proven(): boolean;
 	/** Where the run of keys from `key` the serving copy says no group arrives at ends; see `hooks.holeEnd`. */
@@ -1607,6 +1613,21 @@ interface Hooks {
 	proveTrack: (producer: Producer) => void;
 	/** Whether {@link proveTrack} marked the copy a subscriber reads, or its serving route's; assigned by `track.ts`. */
 	provenTrack: (subscriber: Subscriber) => boolean;
+	/**
+	 * The lowest key the live feed accounted for on the subscriber's copy, whether or not it still
+	 * holds the group: one cut off or evicted since counts; assigned by `track.ts`.
+	 */
+	firstArrived: (subscriber: Subscriber) => bigint | undefined;
+	/**
+	 * The runs of `[start, end)` the live feed accounted for on the subscriber's copy, whether or not
+	 * it still holds the groups; assigned by `track.ts`.
+	 */
+	arrivedIn: (subscriber: Subscriber, start: bigint, end: bigint) => Run[];
+	/**
+	 * The runs of `[start, end)` outside the span of every group the subscriber's copy holds whole,
+	 * where one may still start; assigned by `track.ts`.
+	 */
+	outsideSpans: (subscriber: Subscriber, start: bigint, end: bigint) => Run[];
 	/** Snapshot the latest group key for wire positioning; assigned by `track.ts`. */
 	latestKey: (subscriber: Subscriber) => bigint | undefined;
 	/** How many groups arrived on the subscriber's copy so far; assigned by `track.ts`. */

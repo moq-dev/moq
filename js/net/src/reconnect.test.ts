@@ -25,14 +25,17 @@ const CALLER = Path.from("caller.hang");
 /** Let `clock` run for `n` one-way trips. */
 const trips = (clock: Manual, n: number) => clock.advance(Duration.millis(LATENCY.asMillis() * n));
 
-/** A session carrying `caller`'s broadcasts to `server`, after `settle` trips. */
-async function dial(clock: Manual, caller: OriginProducer, server: OriginProducer, settle = 5) {
+/** What runs the clock while a session connects: so many trips, or what else happens meanwhile. */
+type Settle = number | (() => Promise<void>);
+
+/** A session carrying `caller`'s broadcasts to `server`, after `settle`. */
+async function dial(clock: Manual, caller: OriginProducer, server: OriginProducer, settle: Settle = 5) {
 	const pair = createMockTransportPair(Lite.ALPN_07, { latency: LATENCY });
 	const sessions = Promise.all([
 		connect({ url, transport: pair.client, publish: caller.consume() }),
 		accept({ transport: pair.server, url, consume: server }),
 	]);
-	await trips(clock, settle);
+	await (typeof settle === "number" ? trips(clock, settle) : settle());
 	const [client, remote] = await sessions;
 	return {
 		/** Deliver nothing more either way without closing, as when the caller's address changes. */
@@ -40,6 +43,10 @@ async function dial(clock: Manual, caller: OriginProducer, server: OriginProduce
 			pair.client.hold();
 			pair.server.hold();
 		},
+		/** Stall the group streams written from here on. */
+		stall: () => pair.client.holdUnis(),
+		/** Deliver the newest stalled group, ahead of the older ones. */
+		overtake: () => pair.client.releaseNewestUni(),
 		/** Time out. */
 		die: () => {
 			client.abort();
@@ -62,6 +69,9 @@ class Call implements Disposable {
 	readonly #sessions: Session[] = [];
 	#written = 0;
 	group?: GroupProducer;
+	/** The frames {@link follow} read. */
+	readonly heard = new Set<number>();
+	#over = false;
 	/** The frames read, then how the read ended. */
 	readonly log: string[] = [];
 
@@ -92,7 +102,36 @@ class Call implements Disposable {
 		return call;
 	}
 
-	async dial(settle = 5): Promise<Session> {
+	/**
+	 * Read the track in order as a voice agent does, giving up on a missing group past `max` and
+	 * joining within it again whenever the read ends, into `heard`.
+	 */
+	async follow(max: Duration): Promise<void> {
+		for (;;) {
+			let broadcast = this.#following.active.peek();
+			while (!broadcast) {
+				await this.#following.active.changed();
+				broadcast = this.#following.active.peek();
+			}
+			const reader = broadcast
+				.track("audio")
+				.subscribe({ ranges: [{ start: { live: { min: null, max } }, order: "ascending" }] })
+				.ordered();
+			try {
+				for (let item = await reader.nextItem(); item; item = await reader.nextItem()) {
+					if (item.kind === "gap") continue;
+					for (let frame = await item.group.readFrame(); frame; frame = await item.group.readFrame())
+						this.heard.add(Number(frameText(frame)));
+				}
+				return;
+			} catch {
+				if (this.#over) return;
+			}
+			await broadcast.closed;
+		}
+	}
+
+	async dial(settle?: Settle): Promise<Session> {
 		const session = await dial(this.clock, this.#caller, this.#server, settle);
 		this.#sessions.push(session);
 		return session;
@@ -117,7 +156,13 @@ class Call implements Disposable {
 		this.#route.broadcast.close();
 	}
 
+	/** How many frames were written. */
+	get written(): number {
+		return this.#written;
+	}
+
 	[Symbol.dispose](): void {
+		this.#over = true;
 		for (const session of this.#sessions) session.die();
 		this.#following.close();
 		this.#server.close();
@@ -260,3 +305,39 @@ test("a group left open ends from the next session when the one that finished th
 	await trips(clock, 20);
 	expect(call.log).toEqual(frames(7, "end"));
 });
+
+// A caller speaks a frame every 20 ms and its address changes mid-call: the session goes silent with
+// a group still in flight that a later one overtook, and it dials again. An agent waiting 750 ms
+// hears every frame, whether the old session dies before the new one serves, after it, or never.
+for (const dies of ["before", "after", "never"] as const) {
+	for (const away of [100, 400]) {
+		test(`a rebind mid-call loses no speech (away=${away} dies=${dies})`, async () => {
+			const clock = manual();
+			using call = await Call.start(clock);
+			void call.follow(Duration.millis(750));
+			const speak = async (ms: number) => {
+				for (let at = 0; at < ms; at += 20) {
+					call.write();
+					await clock.advance(Duration.millis(20));
+				}
+			};
+			await speak(500);
+			// The group before last is still on its way as the last one arrives whole.
+			call.session.stall();
+			await speak(200);
+			call.session.overtake();
+			await trips(clock, 2);
+			call.session.silence();
+			await speak(away);
+			if (dies === "before") call.session.die();
+			await call.dial(() => speak(300));
+			if (dies === "after") call.session.die();
+			await speak(1000);
+			await clock.advance(Duration.millis(1000));
+			const missed = Array.from({ length: call.written }, (_, frame) => frame).filter(
+				(frame) => !call.heard.has(frame),
+			);
+			expect(missed).toEqual([]);
+		});
+	}
+}

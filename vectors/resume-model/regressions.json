@@ -3434,5 +3434,267 @@
 			],
 			"finish": false
 		}
+	},
+	{
+		"name": "Aged groups below a replaced route's newest are gaps",
+		"note": "An older route hands out a group past the budget of the ones below it, while the route serving the reader has yet to judge them: an ordered read reports those as gaps rather than pass them silently.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": true,
+						"budget": "short",
+						"drops": false
+					}
+				},
+				{
+					"kind": "giveUp",
+					"identity": 0,
+					"slot": 0,
+					"group": 8
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 0,
+					"frames": 1
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Bounds cleared after a gap",
+		"note": "Bounds cleared after an ordered read returned a gap within them: the read never goes back below that gap, and the groups past it still come.",
+		"case": {
+			"ops": [
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 2
+				},
+				{
+					"kind": "join",
+					"reader": 2,
+					"spec": {
+						"ordered": true,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "giveUp",
+					"identity": 1,
+					"slot": 2,
+					"group": 4
+				},
+				{
+					"kind": "bounds",
+					"reader": 2,
+					"range": [4, 5]
+				},
+				{
+					"kind": "bounds",
+					"reader": 2
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 0,
+					"frames": 1
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "A backfill opened by a widened range",
+		"note": "An ordered read ran out of its bounded range as the route changed, then its range opened: the group it passed is a gap.",
+		"case": {
+			"ops": [
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 1
+				},
+				{
+					"kind": "join",
+					"reader": 1,
+					"spec": {
+						"ordered": true,
+						"budget": "short",
+						"range": [0, 1],
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 1,
+					"slot": 1,
+					"group": 5,
+					"frames": 1
+				},
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 0
+				},
+				{
+					"kind": "down",
+					"identity": 1,
+					"slot": 1
+				},
+				{
+					"kind": "ranges",
+					"reader": 1
+				},
+				{
+					"kind": "close",
+					"identity": 0,
+					"slot": 0,
+					"down": false
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "A group only the replaced route received ages out",
+		"note": "The only route that received a group is replaced, and the group ages out before the reader gets to it: a hand-out from the new route reports it as a gap.",
+		"case": {
+			"ops": [
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "join",
+					"reader": 1,
+					"spec": {
+						"ordered": true,
+						"budget": "short",
+						"drops": false
+					}
+				},
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "short",
+						"range": [0, 1],
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 1,
+					"group": 1,
+					"frames": 1
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 2
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 2,
+					"group": 2,
+					"frames": 1
+				},
+				{
+					"kind": "advance",
+					"ms": 3
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 1
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "A group below cleared bounds ages out across routes",
+		"note": "A group outside the reader's bounds then ages out as the routes change and the bounds clear: passing it is a gap.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": true,
+						"budget": "short",
+						"drops": false
+					}
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 2,
+					"frames": 1
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 1,
+					"group": 0,
+					"frames": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 4,
+					"frames": 1
+				},
+				{
+					"kind": "bounds",
+					"reader": 0,
+					"range": [3, 4]
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 2
+				},
+				{
+					"kind": "bounds",
+					"reader": 0
+				},
+				{
+					"kind": "advance",
+					"ms": 3
+				}
+			],
+			"finish": false
+		}
 	}
 ]

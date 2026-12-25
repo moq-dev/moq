@@ -886,15 +886,12 @@ impl Model {
 							format!("group {key} handed out twice: {:?}", reader.handed),
 						));
 					}
-					if reader.spec.ordered && reader.handed.last().is_some_and(|last| *last >= key) {
-						return Err(fail(
-							index,
-							format!("group {key} out of order after {:?}", reader.handed),
-						));
-					}
-					// A gap is a group the reader will not return.
-					if matches!(reader.cursor, Some(Cursor::Ordered(_))) && reader.dropped.contains(&key) {
-						return Err(fail(index, format!("group {key} handed out after its gap")));
+					// Late arrivals can add gaps below an earlier gap, but never groups.
+					if reader.spec.ordered
+						&& let Some(last) = reader.handed.last().max(reader.dropped.last())
+						&& key <= *last
+					{
+						return Err(fail(index, format!("group {key} out of order after {:?}", reader.seen)));
 					}
 					// Only an arrival cursor says where its range resolved.
 					let resolved = match reader.cursor.as_mut().unwrap() {

@@ -166,3 +166,18 @@ test("a proven ledger forgets its lowest run past MAX_RUNS without folding", () 
 	tail.account(0n, 2n);
 	expect(tail.lost([{ start: 0n, end: 4n }])).toBe(false);
 });
+
+test("accounted names the runs within a span", () => {
+	const ledger = new Ledger({ proven: true });
+	ledger.account(1n, 4n, at(0));
+	ledger.account(6n, 9n, at(0));
+	expect(ledger.accounted(0n, 10n)).toEqual([
+		{ start: 1n, end: 4n },
+		{ start: 6n, end: 9n },
+	]);
+	expect(ledger.accounted(2n, 7n)).toEqual([
+		{ start: 2n, end: 4n },
+		{ start: 6n, end: 7n },
+	]);
+	expect(ledger.accounted(4n, 6n)).toEqual([]);
+});

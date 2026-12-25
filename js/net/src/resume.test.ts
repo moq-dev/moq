@@ -1,8 +1,9 @@
+import { heapStats } from "bun:jsc";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
-import { race, Signal } from "@moq/signals";
+import { type Dispose, race, Signal } from "@moq/signals";
 import { Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
-import { DEFAULT_EXPIRY } from "./cache.ts";
+import { DEFAULT_EXPIRY, Pool } from "./cache.ts";
 import { useManualClock } from "./clock.test-util.ts";
 import { defined } from "./defined.test-util.ts";
 import { Dropped, NotFound, SessionCode, SessionError, StreamCode, StreamError, toStreamCode } from "./error.ts";
@@ -27,6 +28,8 @@ import { Timescale, Timestamp } from "./time.ts";
 import type * as track from "./track.ts";
 import { unwanted } from "./util/demand.ts";
 import { GivenUp } from "./util/given_up.ts";
+import { max, min } from "./util/key.ts";
+import { placedAsTimes, wireHeld, wireSpan } from "./window.ts";
 import { type FetchOptions, overrideBroadcastWire, wireOf } from "./wire.ts";
 
 const INFO: track.Info = {
@@ -5435,7 +5438,7 @@ test("an ordered resumed reader owes no window group its copy declares skipped",
 });
 
 // A failed copy receives nothing more, so a window group under its cursor is no reason to hold it:
-// it hands out what it holds and its failure is judged.
+// once no route is left to bring it, it hands out what it holds and its failure is judged.
 test("an ordered resumed reader does not hold a failed copy for a group it can no longer receive", async () => {
 	const front = new Front();
 	const a = new BroadcastProducer();
@@ -5471,6 +5474,10 @@ test("an ordered resumed reader does not hold a failed copy for a group it can n
 	front.serve(b.consume());
 	await settle();
 	hooks.abortTrack(tb.producer, new StreamError(StreamCode.SessionClosed));
+	await settle();
+	// Another route may still bring them, until none is left.
+	expect(ordered.tryNextGroup()).toBeUndefined();
+	front.conclude();
 	await settle();
 	expect(ordered.tryNextGroup()?.start).toBe(120n);
 });
@@ -11462,3 +11469,592 @@ test("lite payload forwarding continues a streamed frame across routes", async (
 	sub.close();
 	close();
 });
+
+/** What the ordered reader hands out without waiting, as `group K`, `gap A..B`, or its error. */
+function drainItems(ordered: track.Ordered): string[] {
+	const items: string[] = [];
+	for (;;) {
+		let item: track.Item | undefined;
+		try {
+			item = ordered.tryNextItem();
+		} catch (err) {
+			items.push(`error ${err instanceof Error ? err.message : err}`);
+			return items;
+		}
+		if (!item) return items;
+		if (item.kind === "group") {
+			items.push(`group ${item.group.start}`);
+			item.group.close();
+		} else items.push(`gap ${item.start}..${item.end}`);
+	}
+}
+
+/** A route's session went away. */
+const sessionClosed = () => new StreamError(StreamCode.SessionClosed);
+
+/** A front, and routes to serve through it whose copies are received, closed with the test. */
+function routes() {
+	const { clock } = manual();
+	const front = new Front();
+	defer(() => front.consumer.close());
+	return {
+		clock,
+		front,
+		/**
+		 * A route's copy, served once `serve` is called; `handled` queues the fills it is asked for. Its
+		 * wire reports no range's start unless `anchored`. Mirrors the Rust `received_copy`.
+		 */
+		route(handled = false, anchored = false) {
+			const source = new BroadcastProducer();
+			const { producer, write } = copy(source);
+			hooks.receiveTrack(producer);
+			if (!anchored) hooks.dropAnchors(producer);
+			const fills: FillGroups[] = [];
+			if (handled) {
+				const requests = producer.requests();
+				void (async () => {
+					for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill())
+						fills.push(fill);
+				})();
+				defer(() => requests.close());
+			}
+			defer(() => source.close());
+			let declared: Dispose | undefined;
+			defer(() => declared?.());
+			return {
+				producer,
+				write,
+				fills,
+				serve: (through = front) => through.serve(source.consume()),
+				/** Say where the feed starts, for whatever floor the demand asks, as its session does. */
+				declare(served: { start?: bigint; resolved?: boolean }) {
+					const requested = hooks.requested(producer);
+					const say = () => {
+						const { ranges, placed } = wireHeld(requested.peek() ?? {});
+						const { start } = wireSpan(placedAsTimes(ranges, placed));
+						hooks.startTrack(producer, { ...served, requested: start });
+						declared = requested.changed(say);
+					};
+					declared?.();
+					say();
+				},
+			};
+		},
+		/** An ordered reader of the whole track whose groups wait up to `max`, or forever. */
+		read(max?: Duration) {
+			const ordered = front.consumer
+				.track("seq")
+				.subscribe(max ? withMax({ delay: { max }, ranges: [{}] }) : { ranges: [{}] })
+				.ordered();
+			defer(() => ordered.close());
+			return ordered;
+		},
+	};
+}
+
+/** Answer each of `fills` still open with group `key` where it covers it. */
+function answer(fills: FillGroups[], key: bigint): boolean {
+	const fill = fills.find((fill) => fill.start <= key && key < fill.end);
+	const group = fill?.accept(key);
+	if (!group) return false;
+	group.writeFrame({ payload: enc.encode(`${key}.0`), timestamp: Timestamp.unscaled(key) });
+	group.finish();
+	return true;
+}
+
+/**
+ * An ordered reader of a route that dies once it delivered group 0, part of 1 if `cut`, and all of
+ * 2, having read 0. Mirrors the Rust `died_above_a_lost_group`.
+ */
+async function diedAboveALostGroup(fx: ReturnType<typeof routes>, max: Duration | undefined, cut: boolean) {
+	const a = fx.route();
+	a.serve();
+	const ordered = fx.read(max);
+	a.write(0n);
+	await settle();
+	expect(drainItems(ordered)).toEqual(["group 0"]);
+	if (cut) a.write(1n, 1, false);
+	a.write(2n);
+	hooks.abortTrack(a.producer, sessionClosed());
+	return ordered;
+}
+
+// A dead session leaves a whole group above one it cut short or never sent: the lower one is the next
+// route's to deliver, so the whole one waits for it, whether or not the reader looks between the
+// routes. Mirrors the Rust `a_dead_route_hands_out_nothing_above_what_it_lost`.
+for (const cut of [true, false]) {
+	for (const looks of [true, false]) {
+		test(`a dead route hands out nothing above what it lost (cut=${cut} looks=${looks})`, async () => {
+			const fx = routes();
+			const ordered = await diedAboveALostGroup(fx, undefined, cut);
+			if (looks) expect(drainItems(ordered)).toEqual([]);
+			const b = fx.route();
+			for (const key of [1n, 2n, 3n]) b.write(key);
+			b.serve();
+			await settle();
+			expect(drainItems(ordered)).toEqual(["group 1", "group 2", "group 3"]);
+		});
+	}
+}
+
+// No route replaces a dead one within the reader's budget: the group it lost is a gap below the one
+// held back for it. Mirrors the Rust `a_dead_route_the_budget_gives_up_on_leaves_a_gap`.
+for (const cut of [false, true]) {
+	test(`a dead route the budget gives up on leaves a gap (cut=${cut})`, async () => {
+		const fx = routes();
+		const ordered = await diedAboveALostGroup(fx, Duration.millis(100), cut);
+		expect(drainItems(ordered)).toEqual([]);
+		const next = ordered.nextItem();
+		expect(await isPending(next)).toBe(true);
+		await fx.clock.advance(Duration.millis(200));
+		expect(await next).toMatchObject({ kind: "gap", start: 1n, end: 2n });
+		expect(drainItems(ordered)).toEqual(["group 2"]);
+	});
+}
+
+// The route replacing a dead one never answers for the group it lost, and the budget runs out: that
+// is a gap too. Mirrors the Rust `a_backfill_the_budget_gives_up_on_leaves_a_gap`.
+for (const looked of [false, true]) {
+	test(`a backfill the budget gives up on leaves a gap (looked=${looked})`, async () => {
+		const fx = routes();
+		const ordered = await diedAboveALostGroup(fx, Duration.millis(100), true);
+		const b = fx.route(true);
+		b.declare({ start: 2n, resolved: true });
+		b.serve();
+		await settle();
+		if (looked) expect(drainItems(ordered)).toEqual([]);
+		b.write(2n);
+		await settle();
+		expect(drainItems(ordered)).toEqual([]);
+		const next = ordered.nextItem();
+		expect(await isPending(next)).toBe(true);
+		await fx.clock.advance(Duration.millis(400));
+		expect(await next).toMatchObject({ kind: "gap", start: 1n, end: 2n });
+		expect(drainItems(ordered)).toEqual(["group 2"]);
+	});
+}
+
+// With no route left, a group the last one lost is a gap below what it still held. Mirrors the Rust
+// `the_last_routes_lost_group_is_a_gap`.
+for (const cut of [false, true]) {
+	for (const looks of [false, true]) {
+		test(`the last route's lost group is a gap (cut=${cut} looks=${looks})`, async () => {
+			const fx = routes();
+			const ordered = await diedAboveALostGroup(fx, undefined, cut);
+			if (looks) expect(drainItems(ordered)).toEqual([]);
+			fx.front.conclude();
+			await settle();
+			const items = drainItems(ordered);
+			expect(items.slice(0, -1)).toEqual(["gap 1..2", "group 2"]);
+			expect(items.at(-1)).toStartWith("error");
+		});
+	}
+}
+
+// A whole group reaches the next one, so no key between them is lost with the route that dies, nor
+// waited for, whichever copy the reader still holds. Mirrors the Rust
+// `a_whole_groups_span_is_no_gap_once_its_route_dies`.
+for (const then of ["between", "ended", "replaced", "looked"] as const) {
+	test(`a whole group's span is no gap once its route dies (${then})`, async () => {
+		const fx = routes();
+		const whole = (producer: track.Producer, key: bigint) => {
+			const group = hooks.createEmpty(producer, key);
+			group.writeFrame({ payload: enc.encode(`${key}`), timestamp: Timestamp.unscaled(key) });
+			group.finishAt(key + 10n);
+		};
+		const a = fx.route();
+		a.serve();
+		const ordered = fx.read();
+		whole(a.producer, 0n);
+		await settle();
+		expect(drainItems(ordered)).toEqual(["group 0"]);
+		const replaced = then === "replaced" || then === "looked";
+		if (replaced) a.write(10n, 1, false);
+		else whole(a.producer, 10n);
+		hooks.abortTrack(a.producer, sessionClosed());
+		if (then === "between") {
+			expect(drainItems(ordered)).toEqual(["group 10"]);
+			return;
+		}
+		if (then === "ended") {
+			fx.front.conclude();
+			await settle();
+			expect(drainItems(ordered).slice(0, -1)).toEqual(["group 10"]);
+			return;
+		}
+		expect(drainItems(ordered)).toEqual([]);
+		const b = fx.route(true);
+		b.declare({ start: 10n, resolved: true });
+		b.serve();
+		await settle();
+		if (then === "looked") {
+			for (let i = 0; i < 3; i++) {
+				expect(drainItems(ordered)).toEqual([]);
+				await settle();
+			}
+		}
+		whole(b.producer, 10n);
+		await settle();
+		expect(drainItems(ordered)).toEqual(["group 10"]);
+		await settle();
+		expect(b.fills.map((fill) => [fill.start, fill.end])).toEqual([]);
+	});
+}
+
+// A route dies before anything was handed out, holding one whole group. A lower one may have been in
+// flight unseen, which only the next route can say, so the whole one waits for it. Mirrors the Rust
+// `a_first_group_waits_for_the_next_route_to_rule_out_a_lower_one`.
+test("a first group waits for the next route to rule out a lower one", async () => {
+	const fx = routes();
+	const a = fx.route();
+	a.serve();
+	const ordered = fx.read();
+	a.write(6n);
+	await settle();
+	hooks.abortTrack(a.producer, sessionClosed());
+	expect(drainItems(ordered)).toEqual([]);
+	const b = fx.route();
+	b.serve();
+	hooks.skipTrackGroups(b.producer, 0n, 5n);
+	b.write(5n);
+	b.write(6n);
+	await settle();
+	expect(drainItems(ordered)).toEqual(["group 5", "group 6"]);
+});
+
+// The last route dies before anything was handed out. The track may just start at the lowest group it
+// sent, so nothing below that is a gap, while one cut short is. Mirrors the Rust
+// `a_first_group_is_a_gap_only_once_it_arrived`.
+for (const cut of [false, true]) {
+	test(`a first group is a gap only once it arrived (cut=${cut})`, async () => {
+		const fx = routes();
+		const a = fx.route();
+		a.serve();
+		const ordered = fx.read();
+		if (cut) a.write(5n, 1, false);
+		a.write(6n);
+		hooks.abortTrack(a.producer, sessionClosed());
+		fx.front.conclude();
+		await settle();
+		expect(drainItems(ordered).slice(0, -1)).toEqual(cut ? ["gap 5..6", "group 6"] : ["group 6"]);
+	});
+}
+
+// A route dies having cut short every group it sent, and the reader, handed nothing yet, lets its copy
+// go. The next route has none of the first group, and says so as the group above lands: the first is a
+// gap, however the route puts it. Mirrors the Rust `a_first_group_lost_with_its_copy_is_a_gap`.
+for (const dropped of [false, true]) {
+	test(`a first group lost with its copy is a gap (dropped=${dropped})`, async () => {
+		const fx = routes();
+		const a = fx.route();
+		a.serve();
+		const ordered = fx.read();
+		for (const key of [5n, 6n]) a.write(key, 1, false);
+		await settle();
+		hooks.abortTrack(a.producer, sessionClosed());
+		const b = fx.route(true);
+		hooks.startsAtKeys(b.producer);
+		b.declare({ start: 6n, resolved: true });
+		b.serve();
+		for (let i = 0; i < 3; i++) {
+			await settle();
+			expect(drainItems(ordered)).toEqual([]);
+		}
+		expect(b.fills.length).toBeGreaterThan(0);
+		for (const fill of b.fills) {
+			if (dropped) fill.dropGroups(5n, 6n);
+			fill.close();
+		}
+		b.write(6n);
+		await settle();
+		expect(drainItems(ordered)).toEqual(["gap 5..6", "group 6"]);
+	});
+}
+
+// The replacing route said at most where its feed starts, having sent no group: it has yet to say what
+// became of the ones below, so the whole one waits. Mirrors the Rust
+// `a_route_yet_to_send_a_group_owes_what_the_dead_one_lost`.
+for (const said of ["nothing", "asked", "start"] as const) {
+	test(`a route yet to send a group owes what the dead one lost (said=${said})`, async () => {
+		const fx = routes();
+		const ordered = await diedAboveALostGroup(fx, undefined, true);
+		const b = fx.route(true);
+		if (said === "asked") b.declare({});
+		if (said === "start") b.declare({ start: 2n, resolved: true });
+		b.serve();
+		for (let i = 0; i < 3; i++) {
+			await settle();
+			expect(drainItems(ordered)).toEqual([]);
+		}
+		b.declare({ start: 2n, resolved: true });
+		b.write(1n);
+		b.write(2n);
+		await settle();
+		expect(drainItems(ordered)).toEqual(["group 1", "group 2"]);
+	});
+}
+
+// The replacing route gives the lost group up, so the reader waits no more: it reports the gap and
+// hands out the whole one above, whether the group had arrived cut short, whether the reader read
+// between the routes, and whether the route says so itself or refuses the backfill. Mirrors the Rust
+// `a_group_the_next_route_gives_up_is_a_gap_below_what_it_held_back`.
+for (const cut of [false, true]) {
+	for (const between of [false, true]) {
+		for (const refused of [false, true]) {
+			test(`a group the next route gives up is a gap below what it held back (cut=${cut} between=${between} refused=${refused})`, async () => {
+				const fx = routes();
+				const ordered = await diedAboveALostGroup(fx, undefined, cut);
+				if (between) expect(drainItems(ordered)).toEqual([]);
+				const b = fx.route(true);
+				b.declare({ start: 2n, resolved: true });
+				b.serve();
+				await settle();
+				if (refused) b.write(2n);
+				else hooks.dropTrackGroups(b.producer, 1n, 2n, { reason: "drop" });
+				const items: string[] = [];
+				for (let i = 0; i < 4; i++) {
+					await settle();
+					items.push(...drainItems(ordered));
+					for (const fill of b.fills.splice(0)) {
+						fill.dropGroups(max(fill.start, 1n), 2n);
+						fill.close();
+					}
+				}
+				expect(items).toEqual(["gap 1..2", "group 2"]);
+			});
+		}
+	}
+}
+
+// The replacing route says its feed starts past the lost group and then sends nothing: the reader asks
+// for that group all the same, so the whole one above waits only for the answer. Mirrors the Rust
+// `a_quiet_route_is_asked_for_what_the_dead_one_lost`: each wire places where the backfill starts with
+// no group held, and says where its feed does, in its own way.
+for (const refused of [false, true]) {
+	for (const [answers, declared] of [
+		[true, false],
+		[false, true],
+		[false, false],
+	]) {
+		test(`a quiet route is asked for what the dead one lost (refused=${refused} answers=${answers} declared=${declared})`, async () => {
+			const fx = routes();
+			const ordered = await diedAboveALostGroup(fx, undefined, true);
+			const b = fx.route(true, true);
+			if (answers) hooks.timeStarts(b.producer, [[1n, 1n]]);
+			else hooks.startsAtKeys(b.producer);
+			b.declare(declared ? { start: 3n } : { start: 3n, resolved: true });
+			b.serve();
+			// Its session answers what the parked read asks, which alone looks again.
+			const next = ordered.nextItem();
+			await settle();
+			const fill = defined(b.fills.find((fill) => fill.start <= 1n && 1n < fill.end));
+			if (refused) fill.dropGroups(1n, 2n);
+			else expect(answer([fill], 1n)).toBe(true);
+			fill.close();
+			const item = defined(await next);
+			if (refused) expect(item).toMatchObject({ kind: "gap", start: 1n, end: 2n });
+			else expect(item).toMatchObject({ kind: "group", group: { start: 1n } });
+			await settle();
+			expect(drainItems(ordered)).toEqual(["group 2"]);
+		});
+	}
+}
+
+// The replacing route gives a lost group up while there is nothing to hand out yet, and the reader
+// polls: the gap still goes out before the next group does. Mirrors the Rust
+// `a_gap_given_up_before_the_next_group_outlives_its_copy`.
+for (const cut of [false, true]) {
+	for (const refused of [false, true]) {
+		for (const above of [false, true]) {
+			test(`a gap given up before the next group outlives its copy (cut=${cut} refused=${refused} above=${above})`, async () => {
+				const fx = routes();
+				const a = fx.route();
+				a.serve();
+				const ordered = fx.read();
+				a.write(0n);
+				await settle();
+				expect(drainItems(ordered)).toEqual(["group 0"]);
+				if (cut) a.write(1n, 1, false);
+				if (above) a.write(2n, 1, false);
+				hooks.abortTrack(a.producer, sessionClosed());
+				const b = fx.route(true);
+				b.declare({ start: 2n, resolved: true });
+				b.serve();
+				await settle();
+				if (!refused) hooks.dropTrackGroups(b.producer, 1n, 2n, { reason: "drop" });
+				const items: string[] = [];
+				const turn = async () => {
+					await settle();
+					items.push(...drainItems(ordered));
+					for (const fill of b.fills.splice(0)) {
+						if (fill.end > 1n) fill.dropGroups(max(fill.start, 1n), min(fill.end, 2n));
+						fill.close();
+					}
+				};
+				for (let i = 0; i < 3; i++) await turn();
+				b.write(2n);
+				for (let i = 0; i < 3; i++) await turn();
+				expect(items).toEqual(["gap 1..2", "group 2"]);
+			});
+		}
+	}
+}
+
+// A standby answers what it was asked with fills, while it still owes one about a key below them: they
+// wait for it, however often the reader looks. Mirrors the Rust
+// `a_filled_group_waits_for_the_answer_below_it`.
+test("a filled group waits for the answer below it", async () => {
+	const fx = routes();
+	const a = fx.route();
+	a.serve();
+	const ordered = fx.read();
+	a.write(0n);
+	await settle();
+	expect(drainItems(ordered)).toEqual(["group 0"]);
+	a.write(5n, 1, false);
+	hooks.skipTrackGroups(a.producer, 1n, 2n);
+	hooks.skipTrackGroups(a.producer, 3n, 4n);
+	hooks.abortTrack(a.producer, sessionClosed());
+	const b = fx.route(true);
+	b.declare({ start: 5n, resolved: true });
+	b.serve();
+	await settle();
+	b.write(5n);
+	for (let i = 0; i < 2; i++) {
+		await settle();
+		expect(drainItems(ordered)).toEqual([]);
+	}
+	await settle();
+	expect(answer(b.fills, 4n)).toBe(true);
+	for (let i = 0; i < 3; i++) {
+		await settle();
+		expect(drainItems(ordered)).toEqual([]);
+	}
+	expect(answer(b.fills, 2n)).toBe(true);
+	await settle();
+	expect(drainItems(ordered)).toEqual(["group 2", "group 4", "group 5"]);
+});
+
+// A group lands above the one a fill still owes, and the cache lets it go before the reader gets there:
+// once the fill answers, it is handed out or reported as a gap, whether or not the reader looked while
+// it was held. Mirrors the Rust `a_group_evicted_above_a_waiting_reader_is_accounted_for`.
+for (const looked of [false, true]) {
+	for (const whole of [false, true]) {
+		test(`a group evicted above a waiting reader is accounted for (looked=${looked} whole=${whole})`, async () => {
+			const fx = routes();
+			const a = fx.route();
+			a.serve();
+			const ordered = fx.read();
+			a.write(0n);
+			await settle();
+			expect(drainItems(ordered)).toEqual(["group 0"]);
+			a.write(1n, 1, false);
+			a.write(2n, 1, false);
+			hooks.abortTrack(a.producer, sessionClosed());
+			const b = fx.route(true);
+			b.declare({ start: 2n, resolved: true });
+			b.serve();
+			await settle();
+			const lost = b.write(2n, 1, whole);
+			b.write(3n);
+			await settle();
+			const items: string[] = [];
+			if (looked) items.push(...drainItems(ordered));
+			hooks.abortGroup(lost, new StreamError(StreamCode.Evicted));
+			b.write(1n);
+			for (let i = 0; i < 4; i++) {
+				await settle();
+				items.push(...drainItems(ordered));
+				for (const fill of b.fills.splice(0)) {
+					fill.dropGroups(fill.start, fill.end);
+					fill.close();
+				}
+			}
+			expect(["group 2", "gap 2..3"]).toContain(items[1]);
+			expect([items[0], items[2]]).toEqual(["group 1", "group 3"]);
+		});
+	}
+}
+
+// A front holds a group back behind one its route's fill still owes: a front reading that one as a
+// copy waits for both, though a route replacing it offers one above. Mirrors the Rust
+// `a_front_owes_a_group_it_holds_behind_a_fill`.
+test("a front owes a group it holds behind a fill", async () => {
+	const fx = routes();
+	const outer = new Front();
+	defer(() => outer.consumer.close());
+	const a = fx.route();
+	a.serve();
+	outer.serve(fx.front.consumer);
+	const ordered = outer.consumer
+		.track("seq")
+		.subscribe({ ranges: [{}] })
+		.ordered();
+	defer(() => ordered.close());
+	a.write(0n);
+	await settle();
+	expect(drainItems(ordered)).toEqual(["group 0"]);
+	const [, lost] = [1n, 2n, 3n].map((key) => a.write(key, 1, key !== 2n));
+	hooks.abortGroup(defined(lost), new StreamError(StreamCode.Evicted));
+	const b = fx.route(true);
+	b.declare({ start: 3n, resolved: true });
+	b.write(3n);
+	b.serve();
+	for (const expected of [["group 1"], []]) {
+		await settle();
+		expect(drainItems(ordered)).toEqual(expected);
+	}
+	const c = fx.route();
+	c.declare({ start: 4n, resolved: true });
+	c.serve(outer);
+	c.write(4n);
+	for (let i = 0; i < 3; i++) {
+		await settle();
+		expect(drainItems(ordered)).toEqual([]);
+	}
+	const fill = defined(b.fills.find((fill) => fill.start <= 2n && 2n < fill.end));
+	fill.dropGroups(2n, 3n);
+	const items: string[] = [];
+	for (let i = 0; i < 4; i++) {
+		await settle();
+		items.push(...drainItems(ordered));
+	}
+	expect(items).toEqual(["gap 2..3", "group 3", "group 4"]);
+});
+
+// An ordered reader waiting below a missing group holds no more than its cache does, however many
+// groups land above it, whether it reads the track or a front. Mirrors the Rust
+// `a_reader_waiting_at_a_gap_stays_bounded`.
+for (const resumed of [false, true]) {
+	test(`a reader waiting at a gap stays bounded (resumed=${resumed})`, async () => {
+		const WARM = 256n;
+		const fx = routes();
+		const { producer, serve } = fx.route(true);
+		hooks.poolTrack(producer, new Pool({ expiry: Duration.millis(100) }));
+		serve();
+		// Up to the missing group, so the reader asks for nothing the cache lets go above it.
+		const upTo: track.Subscription = { ranges: [{ end: 1n }] };
+		const ordered = (resumed ? fx.front.consumer.track("seq") : producer).subscribe(upTo).ordered();
+		defer(() => ordered.close());
+		const payload = new Uint8Array(64);
+		const feed = async (from: bigint, to: bigint) => {
+			const items: string[] = [];
+			for (let key = from; key < to; key++) {
+				const group = hooks.createEmpty(producer, key);
+				group.writeFrame({ payload, timestamp: Timestamp.unscaled(key) });
+				group.finish();
+				await fx.clock.advance(Duration.millis(10));
+				items.push(...drainItems(ordered));
+			}
+			Bun.gc(true);
+			return { items, objects: heapStats().objectCount };
+		};
+		expect((await feed(0n, 1n)).items).toEqual(["group 0"]);
+		// Far past the cache's expiry before measuring, so everything it bounds is at its size.
+		const warm = await feed(2n, WARM);
+		const later = await feed(WARM, 5n * WARM);
+		expect([...warm.items, ...later.items]).toEqual([]);
+		// Under one object for each group that landed since, so none is kept.
+		expect(later.objects - warm.objects).toBeLessThan(Number(4n * WARM));
+	});
+}
