@@ -174,6 +174,7 @@ async fn a_clock_step_republishes_under_a_new_identity() {
 			follow: Duration::from_secs(30),
 			stitch: true,
 			passthrough: false,
+			..Default::default()
 		};
 		let consumer = origin.consume();
 		let egress = tokio::spawn(async move {

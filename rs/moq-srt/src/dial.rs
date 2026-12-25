@@ -24,6 +24,7 @@ use kodecs_srt::{Dial, MediaDirection, StreamId};
 
 use crate::server::{options, serve_publish, serve_subscribe};
 use crate::srt::Connection;
+use crate::ts::Join;
 use crate::{Config, Encryption, Export, Import, Result};
 
 /// An SRT caller that can publish a MoQ broadcast or pull a remote stream.
@@ -70,10 +71,13 @@ impl Client {
 	}
 
 	/// Push the [`Export`]'s broadcast out to the remote as MPEG-TS until the broadcast ends.
+	///
+	/// Unlike [`Played::serve`](crate::Played::serve), this also pushes a broadcast that already
+	/// finished, while its publisher still serves it.
 	pub async fn publish(&self, export: Export<'_>) -> Result<()> {
 		let encryption = export.encryption()?;
 		let socket = self.call(Mode::Publish, encryption.as_ref()).await?;
-		serve_subscribe(socket, self.addr, export).await
+		serve_subscribe(socket, self.addr, export, Join::Any).await
 	}
 
 	/// Pull a remote MPEG-TS stream into the [`Import`]'s broadcast, published as its ingest

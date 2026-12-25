@@ -355,6 +355,12 @@ fn simulate(
 	})
 }
 
+/// The audio frames of `frames` a player waiting for the broadcast hears: each is its own group,
+/// and the play joins at the second, whose arrival shows the broadcast is live.
+fn heard(frames: u64) -> u64 {
+	frames - 1
+}
+
 /// Payloads whole and in order, as [`Demux`] checks.
 fn demux(played: &Played, size: impl Fn(u64) -> usize) -> Demux {
 	let mut demux = Demux::default();
@@ -385,7 +391,7 @@ fn a_capped_pull_skips_whole_groups() {
 		let groups = demux.groups(FRAMES);
 		assert_eq!(groups[0], 0, "the frame larger than the burst never arrived");
 		assert!((3..8).contains(&groups.len()), "{groups:?}");
-		assert_eq!(demux.audio as u64, FRAMES, "audio went missing");
+		assert_eq!(demux.audio as u64, heard(FRAMES), "audio went missing");
 		let uncapped = self::demux(&simulate(FRAMES, size, mux_rate, None), size);
 		assert!(demux.clock == uncapped.clock, "a PCR went missing at {mux_rate:?}");
 		assert_eq!(
@@ -506,7 +512,7 @@ fn a_capped_pull_on_the_quic_port_delays_no_other() {
 	);
 	let demux = demux(&played, size);
 	assert_eq!(demux.groups(FRAMES), [0, 1]);
-	assert_eq!(demux.audio as u64, FRAMES);
+	assert_eq!(demux.audio as u64, heard(FRAMES));
 }
 
 /// A capped passthrough multiplex stays under its cap, whole TS packets counted, and what goes
@@ -536,6 +542,7 @@ async fn a_capped_passthrough_drops_packets_and_rewrites_none() {
 	let start = Instant::now();
 	let export = forward(
 		export,
+		Join::Live,
 		LATENCY,
 		SRT_PAYLOAD,
 		Credit::default(),

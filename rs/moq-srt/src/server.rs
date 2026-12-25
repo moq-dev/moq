@@ -41,6 +41,7 @@ use tokio::sync::watch;
 use crate::health::Health;
 use crate::rate::{self, Credit, Meter};
 use crate::srt::{Connection, Incoming, Listener};
+use crate::ts::Join;
 use crate::{Encryption, ImportMode, Passphrase, Program, Refused, Result};
 
 /// Why an SRT publish or subscribe was refused.
@@ -661,7 +662,10 @@ impl Played {
 	/// The export's encryption is checked against the completed handshake.
 	///
 	/// Waits for the broadcast to be announced (so a caller may connect before the
-	/// publisher), cancelling cleanly if the caller disconnects first. This future
+	/// publisher), cancelling cleanly if the caller disconnects first. A broadcast that
+	/// already finished, which its publisher keeps up for a [linger](moq_mux::Ingest::linger),
+	/// counts as absent: the caller waits for the next live one rather than replaying its end.
+	/// One that finishes while it plays still drains. This future
 	/// resolves when playback ends, so callers usually run it on its own task.
 	pub async fn serve(self, export: Export<'_>) -> Result<()> {
 		if export.encryption.is_some() || export.passphrase.is_some() {
@@ -679,7 +683,7 @@ impl Played {
 		} = self;
 		let send_latency = socket.negotiated().peer_latency();
 		tracing::info!(%peer, path = %export.broadcast, ?send_latency, encrypted, "SRT play accepted");
-		serve_subscribe(socket, peer, export).await
+		serve_subscribe(socket, peer, export, Join::Live).await
 	}
 }
 
@@ -922,7 +926,12 @@ async fn ingest(socket: &mut Connection, import: Import<'_>) -> Result<crate::ts
 }
 
 /// Watch the caller throughout lookup, follow and every potentially backpressured send.
-pub(crate) async fn serve_subscribe(socket: Connection, peer: SocketAddr, export: Export<'_>) -> Result<()> {
+pub(crate) async fn serve_subscribe(
+	socket: Connection,
+	peer: SocketAddr,
+	export: Export<'_>,
+	join: Join,
+) -> Result<()> {
 	let latency = socket.negotiated().peer_latency();
 	let health = Health::new(peer, export.broadcast.clone(), MediaDirection::Send, latency);
 	let statistics = socket.statistics();
@@ -933,13 +942,14 @@ pub(crate) async fn serve_subscribe(socket: Connection, peer: SocketAddr, export
 		statistics,
 		export.wire.clone(),
 		health,
-		forward(export, latency, max_payload, credit, sender, closed),
+		forward(export, join, latency, max_payload, credit, sender, closed),
 	)
 	.await
 }
 
 async fn forward(
 	export: Export<'_>,
+	join: Join,
 	latency: Duration,
 	max_payload: usize,
 	credit: Credit,
@@ -951,6 +961,7 @@ async fn forward(
 		follow: export.follow,
 		stitch: export.stitch,
 		passthrough: export.passthrough,
+		join,
 	};
 	if let Some(limit) = export.rate {
 		credit.cap(limit, Instant::now());

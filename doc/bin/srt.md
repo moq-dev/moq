@@ -28,6 +28,8 @@ moq --connect https://relay.example.com/anon --broadcast event.hang \
 
 - `export srt` uses the larger of `--latency` (default `500ms`) and the receiver's requested latency for its release delay (remuxing requires at least `1s`).
 - Each SRT ingest connection publishes under a fresh [identity](/concept/moq-lite#publisher-identities), replacing a stale connection cleanly. Use `--follow` and `--stitch` on `export srt` to follow publisher returns or replacements on the same connection.
+- `export srt --listen` treats a broadcast that already finished as absent: a player that joins or reconnects during its `import --linger` stays connected without media until a live publisher takes the path. A player already watching gets the rest of it. `export srt --connect` still pushes finished broadcasts.
+- An `export srt --listen` player starts once the broadcast produces a new group, up to one group (usually a keyframe interval) after it joins.
 - An encoder that shuts its connection down finishes the broadcast; one that goes silent aborts it after SRT's 5 s idle timeout.
 
 ## Link health

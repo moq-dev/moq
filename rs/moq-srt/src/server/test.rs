@@ -796,6 +796,7 @@ async fn a_publisher_marker_keeps_an_srt_receiver_playing() {
 	let (tx, mut rx) = tokio::sync::mpsc::channel(1);
 	let delivery = forward(
 		export,
+		Join::Any,
 		LATENCY,
 		SRT_PAYLOAD,
 		Credit::default(),
@@ -896,6 +897,27 @@ impl Identity {
 		}
 	}
 
+	/// Publish a frame every 100ms from `offset` microseconds until `receiver` gets a payload,
+	/// returning when it was sent, the payload, and the next frame's offset. A listener play
+	/// joins only once it sees new groups arrive.
+	async fn play(&mut self, receiver: &mut Connection, mut offset: u64) -> (Instant, Bytes, u64) {
+		let publish = async {
+			loop {
+				self.write(1, offset);
+				offset += 100_000;
+				kio::clock::sleep(Duration::from_millis(100)).await;
+			}
+		};
+		let received = tokio::select! {
+			() = publish => unreachable!(),
+			received = kio::clock::timeout(Duration::from_secs(10), receiver.recv()) => received,
+		};
+		let (sent, payload) = received
+			.expect("the first payload never arrived")
+			.expect("the SRT egress closed early");
+		(sent, payload, offset)
+	}
+
 	/// End the broadcast cleanly.
 	fn finish(mut self) {
 		let _finished = self.audio.finish().unwrap();
@@ -920,9 +942,8 @@ async fn export_uses_the_negotiated_send_latency() {
 		let mut receiver = caller.await.unwrap();
 		assert_eq!(receiver.negotiated().latency(), REQUESTED);
 		let start = kio::clock::now();
-		source.write(1, 0);
 		// The SRT timestamp excludes the receiver's own TSBPD wait.
-		let (sent, _) = receiver.recv().await.expect("egress closed before sending");
+		let (sent, ..) = source.play(&mut receiver, 0).await;
 		let delay = sent.saturating_duration_since(start);
 		assert!(delay >= REQUESTED, "first payload sent after {delay:?}");
 	};
@@ -1000,12 +1021,8 @@ async fn a_stitched_replacement_keeps_the_srt_connection() {
 	let mut old = Identity::publish(&origin, "old.aac");
 	let (mut receiver, egress) = egress(&origin, Duration::from_secs(10), true).await;
 
-	old.write(30, 600_000_000);
-	let first = kio::clock::timeout(Duration::from_secs(10), receiver.recv())
-		.await
-		.expect("the first payload never arrived")
-		.expect("the SRT egress closed early");
-	assert_eq!(pat_versions(&first.1), [0], "the old program opens the connection");
+	let (_, first, _) = old.play(&mut receiver, 600_000_000).await;
+	assert_eq!(pat_versions(&first), [0], "the old program opens the connection");
 
 	// The replacement starts its own timeline over while the old identity stays up.
 	let mut new = Identity::publish(&origin, "new.aac");
@@ -1036,11 +1053,7 @@ async fn an_unreplaced_end_closes_the_srt_stream_once_the_follow_ends() {
 	let mut live = Identity::publish(&origin, "a.aac");
 	let (mut receiver, egress) = egress(&origin, FOLLOW, false).await;
 
-	live.write(5, 0);
-	kio::clock::timeout(Duration::from_secs(10), receiver.recv())
-		.await
-		.expect("the first payload never arrived")
-		.expect("the SRT egress closed early");
+	live.play(&mut receiver, 0).await;
 	let ended = kio::clock::now();
 	live.finish();
 
@@ -1063,11 +1076,7 @@ async fn a_caller_hanging_up_during_the_follow_ends_the_egress() {
 	let mut live = Identity::publish(&origin, "a.aac");
 	let (mut receiver, egress) = egress(&origin, Duration::from_secs(600), false).await;
 
-	live.write(5, 0);
-	kio::clock::timeout(Duration::from_secs(10), receiver.recv())
-		.await
-		.expect("the first payload never arrived")
-		.expect("the SRT egress closed early");
+	live.play(&mut receiver, 0).await;
 	live.finish();
 	// Take everything the broadcast sent, so the egress is following when the caller goes.
 	while let Ok(Some(_)) = kio::clock::timeout(Duration::from_secs(2), receiver.recv()).await {}
@@ -1560,8 +1569,8 @@ async fn link(from: &origin::Producer, to: &origin::Producer) -> (moq_net::Sessi
 
 const CLIP: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data/bbb5s_cbr.ts");
 
-/// Both callers omit their stream ID. The first three packets establish the tables,
-/// then the first video packet marks a random access point and carries the first PCR.
+/// Both callers omit their stream ID. The player joins at a group start and gets every packet
+/// from there to the encoder's end, tail included.
 #[test]
 fn passthrough_over_srt_and_a_relay_is_verbatim() {
 	sim::run_seeded(1, async {
@@ -1619,22 +1628,32 @@ fn passthrough_over_srt_and_a_relay_is_verbatim() {
 			let mut encoder = crate::srt::call(&caller(4), dial(encoder, None, None), options(latency).unwrap())
 				.await
 				.unwrap();
-			let mut clip = CLIP[..48 * 188].to_vec();
-			clip[4 * 188 + 3] |= 0x80; // Scrambled video payload.
-			for chunk in clip.chunks(SRT_PAYLOAD) {
-				encoder
-					.send(Instant::now(), Bytes::copy_from_slice(chunk))
-					.await
-					.unwrap();
-			}
-			drop(encoder);
-			let mut received = Vec::new();
-			while let Some((_, bytes)) = player.recv().await {
-				assert!(bytes.len() <= SRT_PAYLOAD && bytes.len().is_multiple_of(188));
-				received.extend_from_slice(&bytes);
-			}
-			assert_eq!(received.len(), clip.len() - 3 * 188);
-			assert_eq!(received, &clip[3 * 188..]);
+			let mut clip = CLIP.to_vec();
+			let last = clip.len() - 188;
+			clip[last + 3] |= 0x80; // Scrambled payload.
+			// The player joins while the encoder is live, this 400 kbit/s capture carrying 25 TS
+			// packets per 94 ms.
+			let encode = async {
+				for run in clip.chunks(25 * 188) {
+					for chunk in run.chunks(SRT_PAYLOAD) {
+						let chunk = Bytes::copy_from_slice(chunk);
+						encoder.send(Instant::now(), chunk).await.unwrap();
+					}
+					kio::clock::sleep(Duration::from_millis(94)).await;
+				}
+				drop(encoder);
+			};
+			let play = async {
+				let mut received = Vec::new();
+				while let Some((_, bytes)) = player.recv().await {
+					assert!(bytes.len() <= SRT_PAYLOAD && bytes.len().is_multiple_of(188));
+					received.extend_from_slice(&bytes);
+				}
+				received
+			};
+			let ((), received) = tokio::join!(encode, play);
+			assert!(received.len() > clip.len() / 4, "only {} bytes", received.len());
+			assert!(clip.ends_with(&received), "the packets changed");
 		};
 		kio::clock::timeout(Duration::from_secs(10), async {
 			tokio::select! {
@@ -1644,6 +1663,79 @@ fn passthrough_over_srt_and_a_relay_is_verbatim() {
 		})
 		.await
 		.expect("SRT loopback stalled");
+	});
+}
+
+/// While a finished ingest lingers, a listener play of it stays connected without a payload, and
+/// hanging up ends it cleanly, while a dial-out still pushes what finished.
+#[test]
+fn a_finished_ingest_plays_only_over_a_dial_out() {
+	const LINGER: Duration = Duration::from_secs(30);
+	sim::run_seeded(1, async {
+		let network = kuic::sim::udp::Network::new(1);
+		let host = |last: u8, port: u16| crate::sim::Host {
+			network: network.clone(),
+			bind: (std::net::Ipv4Addr::new(10, 0, 0, last), port).into(),
+		};
+		let config = |sim| Config {
+			latency: DEFAULT_LATENCY,
+			sim: Some(sim),
+		};
+		let (source, driver) = origin::Producer::new(origin::Config::default());
+		drop(sim::spawn(moq_net::clock::run(driver)));
+		let name = moq_net::Path::from_static("live");
+		let mut publisher =
+			crate::ts::Publisher::new(&source, "live", Default::default(), ImportMode::Passthrough).unwrap();
+		let clip = &CLIP[..48 * 188]; // One group.
+		publisher.feed(Bytes::from_static(clip), None).unwrap();
+		drop(sim::spawn(publisher.finish(LINGER).unwrap().wait()));
+		let consumer = source.consume();
+		let mut export = Export::new(&consumer, name.clone());
+		export.passthrough = true;
+
+		// Dial out to a listener.
+		let listening = host(1, 9000);
+		let addr = listening.bind;
+		let mut remote = Server::bind(addr, config(listening)).await.unwrap();
+		let client = crate::Client::new(addr, "live", config(host(2, 0))).unwrap();
+		let receive = async {
+			let publish = remote.accept_publish(&name).await.unwrap();
+			let mut socket = publish.0.request.accept(None).await.unwrap().unwrap();
+			let mut received = Vec::new();
+			while let Some((_, payload)) = socket.recv().await {
+				received.extend_from_slice(&payload);
+			}
+			received
+		};
+		let (pushed, received) =
+			kio::clock::timeout(LINGER / 2, async { tokio::join!(client.publish(export), receive) })
+				.await
+				.expect("the dial-out never ended");
+		pushed.unwrap();
+		assert_eq!(received, &clip[3 * 188..]);
+
+		// Play it from a listener, past the linger.
+		let listening = host(3, 9000);
+		let addr = listening.bind;
+		let mut output = Server::bind(addr, config(listening)).await.unwrap();
+		let serve = async {
+			let play = output.accept_play(&name).await.unwrap();
+			let mut export = Export::new(&consumer, name.clone());
+			export.passthrough = true;
+			play.accept(export).await
+		};
+		let play = async {
+			let network = crate::srt::Network::new(Some(host(4, 0)));
+			let mut player = crate::srt::call(&network, dial(addr, None, None), options(DEFAULT_LATENCY).unwrap())
+				.await
+				.unwrap();
+			let waited = kio::clock::timeout(LINGER * 2, player.recv()).await;
+			assert!(waited.is_err(), "the player got {waited:?}");
+		};
+		let (served, ()) = kio::clock::timeout(LINGER * 3, async { tokio::join!(serve, play) })
+			.await
+			.expect("the play outlived its caller");
+		served.unwrap();
 	});
 }
 
@@ -1663,6 +1755,7 @@ async fn a_disconnect_interrupts_a_blocked_send() {
 	let (close, closed) = tokio::sync::oneshot::channel();
 	let delivery = forward(
 		export,
+		Join::Any,
 		Duration::from_millis(300),
 		SRT_PAYLOAD,
 		Credit::default(),

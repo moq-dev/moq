@@ -11,6 +11,8 @@ use moq_net::origin;
 
 use crate::Result;
 
+mod join;
+
 /// Which programs of a multi-program MPEG-TS an ingest publishes.
 ///
 /// Without one, a semantic ingest whose PAT lists more than one program fails with
@@ -298,6 +300,18 @@ pub(crate) struct Options {
 	pub follow: Duration,
 	/// Follow another identity replacing the broadcast, as a full program switch.
 	pub stitch: bool,
+	/// Which broadcast to start on.
+	pub join: Join,
+}
+
+/// Which broadcast an egress starts on. One it already plays drains to its end either way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Join {
+	/// Whichever serves the path, one that already finished included.
+	#[default]
+	Any,
+	/// One still producing media, waiting past any that finished.
+	Live,
 }
 
 /// Follow the path across publisher changes in either output mode.
@@ -319,24 +333,30 @@ impl Options {
 impl Subscriber {
 	/// Returns `Ok(None)` if the broadcast can never be served (path outside the
 	/// consumer's scope, or the origin closed). Otherwise waits for the broadcast
-	/// to be announced, so a caller may connect before the publisher does.
+	/// to be announced, so a caller may connect before the publisher does, and with
+	/// [`Join::Live`] for one still producing media.
 	pub(crate) async fn new(origin: &origin::Consumer, path: &str, options: Options) -> Result<Option<Self>> {
 		let Ok(mut following) = origin.follow(path, None) else {
 			return Ok(None);
 		};
 
 		// Join the broadcast once announced. The export resolves any referenced sibling
-		// broadcast (the catalog `broadcast` field) through the same origin.
-		let broadcast = match following.available().await {
-			Ok(Some(broadcast)) => broadcast,
-			// The first change is always an identity.
-			Ok(None) => return Ok(None),
-			Err(moq_net::Error::Closed) => return Ok(None),
-			Err(err) => return Err(err.into()),
+		// broadcast (the catalog `broadcast` field) through the same origin. The first identity
+		// followed may be a cold claim's, which the catalog follows onto its job; the follower
+		// governs every change after that.
+		let (source, _probe) = match options.join {
+			Join::Any => match following.available().await {
+				Ok(Some(broadcast)) => (moq_mux::Source::new(origin.clone(), broadcast), None),
+				// The first change is always an identity.
+				Ok(None) => return Ok(None),
+				Err(moq_net::Error::Closed) => return Ok(None),
+				Err(err) => return Err(err.into()),
+			},
+			Join::Live => match join::live(origin, &mut following, options.passthrough).await? {
+				Some(live) => (live.source, Some(live.probe)),
+				None => return Ok(None),
+			},
 		};
-		// The first identity followed may be a cold claim's, which the catalog follows onto its
-		// job; the follower governs every change after that.
-		let source = moq_mux::Source::new(origin.clone(), broadcast);
 		let format = moq_mux::catalog::CatalogFormat::Hang;
 		Ok(Some(if options.passthrough {
 			let release = ts::Release::new(source, format, options.latency).await?;
