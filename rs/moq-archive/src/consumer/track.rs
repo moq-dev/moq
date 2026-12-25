@@ -6,7 +6,7 @@ use std::task::Poll;
 
 use futures::future::{self, Either};
 use moq_net::track::{FillGroups, Position};
-use moq_net::{Timescale, Timestamp, group, track};
+use moq_net::{Timescale, Timestamp, frame, group, track};
 use object_store::ObjectStore;
 
 use super::Shared;
@@ -27,6 +27,9 @@ pub(super) struct Live {
 	timescale: Option<Timescale>,
 	/// The newest group, kept open since a later object may continue it.
 	open: Option<Open>,
+	/// The groups that take no more frames, but whose payload was never downloaded: the newest
+	/// one, and any older one a reader took before a newer one replaced it.
+	unread: Vec<Pending>,
 	/// The start and table of the object holding the newest group fed, which bounds the next hole
 	/// from below.
 	newest: Option<(Start, Arc<Table>)>,
@@ -46,8 +49,9 @@ pub(super) enum Stage {
 	/// Start it at the newest stored group, unless that is older than the newest one fed before
 	/// it paused.
 	Starting(Option<u64>),
-	/// Feed it every new object.
-	Following,
+	/// Feed it every new object, or its table alone while `lazy`: nobody has read the newest group
+	/// yet, so nobody takes what follows it.
+	Following { lazy: bool },
 }
 
 /// How far a live feed got.
@@ -55,6 +59,7 @@ pub(super) enum Stage {
 pub(super) enum Reach {
 	#[default]
 	Waiting,
+	/// The newest group, whose stored frames a fill can replay, downloaded for the feed or not.
 	Open(u64, kio::Consumer<Progress>),
 	Closed(u64),
 	/// Nobody read the archive for a while, so the copies of the groups `from` on, through
@@ -133,18 +138,111 @@ struct Open {
 enum Feed {
 	/// Its frame 0, which creates the group, has yet to be read.
 	Unopened,
+	/// Created from its stored headers, and downloaded once a reader takes it.
+	Pending(Pending, kio::Producer<Progress>),
 	Open(group::Producer, kio::Producer<Progress>),
 	/// Refused, its head pruned or its stored timestamps unusable, so the rest of it is skipped.
 	Refused,
 }
 
-impl Feed {
-	fn take(&mut self) -> Option<(group::Producer, kio::Producer<Progress>)> {
-		match std::mem::replace(self, Self::Refused) {
-			Self::Open(group, progress) => Some((group, progress)),
-			Self::Unopened | Self::Refused => None,
-		}
+/// A group readers can find, but whose payload is not downloaded until one takes it.
+struct Pending {
+	sequence: u64,
+	/// Its frame 0 with no payload yet, which holds the group's writer, until a download fails.
+	/// Fills then serve it, up to the frames recorded here.
+	frame: Option<frame::Producer>,
+	demand: group::Demand,
+	/// The newest timestamp recorded, which the next may not be below.
+	latest: Timestamp,
+	/// Each object holding it and its entry there, together every frame of it fed so far. The
+	/// index may already hold a continuation the feed has yet to see.
+	objects: Vec<(Object, usize)>,
+	/// Once it takes no more frames, its stored end.
+	end: Option<u64>,
+}
+
+/// What came of downloading a [`Pending`] group.
+enum Loaded {
+	Written(group::Producer),
+	/// The store failed for now, so its readers did, or the cache let go of it.
+	Failed(Pending),
+	/// The store pruned it, or what it holds is no group.
+	Lost,
+}
+
+impl Pending {
+	/// Create the group from its first frame's stored header.
+	fn new(sequence: u64, first: frame::Info, requests: &track::Requests) -> Result<Self> {
+		let latest = first.timestamp;
+		let frame = requests.create_frame(first)?;
+		Ok(Self {
+			sequence,
+			demand: frame.group().demand(),
+			frame: Some(frame),
+			latest,
+			objects: Vec::new(),
+			end: None,
+		})
 	}
+
+	/// Write what was `read` of it, or fail its readers.
+	fn load(
+		mut self,
+		read: Result<Option<Load>>,
+		timescale: Option<Timescale>,
+		requests: &track::Requests,
+	) -> Result<Loaded> {
+		let sequence = self.sequence;
+		// The cache let go of it meanwhile, which says nothing of what is stored.
+		if self.demand.poll_closed(&kio::Waiter::noop()).is_ready() {
+			self.frame = None;
+			return Ok(Loaded::Failed(self));
+		}
+		match read {
+			Ok(Some(load)) => match self.write(&load.objects, timescale) {
+				Ok(group) => return Ok(Loaded::Written(group)),
+				Err(err) => tracing::warn!(sequence, %err, "archived group is malformed"),
+			},
+			Ok(None) => drop(self),
+			Err(err) => {
+				tracing::warn!(sequence, %err, "archived group can't be read");
+				self.frame = None;
+				return Ok(Loaded::Failed(self));
+			}
+		}
+		requests.drop_groups(sequence..sequence + 1)?;
+		Ok(Loaded::Lost)
+	}
+
+	/// Whether a reader waits on it, watching for one.
+	fn poll_wanted(&mut self, waiter: &kio::Waiter) -> bool {
+		while let Poll::Ready(Ok(_)) = self.demand.poll_wanted_changed(waiter) {}
+		self.demand.wanted()
+	}
+
+	/// Write every frame recorded, whose payloads `objects` hold, returning the writer for more.
+	fn write(self, objects: &[(Object, usize)], timescale: Option<Timescale>) -> Result<group::Producer> {
+		let mut frames = objects
+			.iter()
+			.flat_map(|(object, position)| object.frames(*position, true));
+		let mut first = self.frame.ok_or(moq_net::Error::Dropped)?;
+		if let Some(payload) = frames.next().and_then(|frame| frame.payload) {
+			first.write(payload)?;
+		}
+		let mut group = first.finish()?;
+		for frame in frames {
+			let timestamp = timestamp(frame.timestamp, timescale, self.sequence)?;
+			write(&mut group, frame, timestamp)?;
+		}
+		Ok(group)
+	}
+}
+
+/// The stored payload of a group a reader took before it was downloaded.
+pub(super) struct Load {
+	pub sequence: u64,
+	/// The objects holding it, and its entry in each.
+	pub objects: Vec<(Object, usize)>,
 }
 
 pub(super) enum Update {
@@ -166,6 +264,7 @@ impl Live {
 			requests,
 			timescale,
 			open: None,
+			unread: Vec::new(),
 			newest: None,
 			fed: None,
 			reach: kio::Producer::new(Reach::default()),
@@ -178,11 +277,74 @@ impl Live {
 		&self.requests
 	}
 
-	/// Whether a reader needs the feed started from what is already listed, watching for one.
+	/// Whether a reader needs the feed started from what is already listed, or the payload of a
+	/// group it holds, watching for one.
 	pub fn poll_wanted(&mut self, waiter: &kio::Waiter) -> bool {
 		while let Poll::Ready(Ok(_)) = self.producer.poll_subscription_changed(waiter) {}
 		while let Poll::Ready(Ok(_)) = self.reach.poll_wanted_changed(waiter, self.reach.wanted()) {}
-		!self.attempted && matches!(self.stage(), Stage::Starting(_))
+		let mut taken = false;
+		for pending in self.pending() {
+			taken |= pending.poll_wanted(waiter);
+		}
+		taken || (!self.attempted && matches!(self.stage(), Stage::Starting(_)))
+	}
+
+	/// The groups whose payload was never downloaded.
+	fn pending(&mut self) -> impl Iterator<Item = &mut Pending> {
+		let open = self.open.as_mut().and_then(|open| match &mut open.feed {
+			Feed::Pending(pending, _) => Some(pending),
+			Feed::Unopened | Feed::Open(..) | Feed::Refused => None,
+		});
+		self.unread.iter_mut().chain(open)
+	}
+
+	/// What to download for the readers of groups that weren't yet.
+	pub fn loads(&mut self) -> Vec<Load> {
+		self.pending()
+			.filter(|pending| pending.demand.wanted())
+			.map(|pending| Load {
+				sequence: pending.sequence,
+				objects: pending.objects.clone(),
+			})
+			.collect()
+	}
+
+	/// Write group `sequence` from `read`, what [`Self::loads`] asked for it downloaded: `None` once
+	/// the store pruned any of it. Nothing may be pushed between the two.
+	///
+	/// A group the store fails to serve fails the readers it has, and the next one asks a fill for
+	/// it.
+	pub fn load(&mut self, sequence: u64, read: Result<Option<Load>>) -> Result<()> {
+		let requests = &self.requests;
+		if let Some(open) = &mut self.open
+			&& open.sequence == sequence
+		{
+			open.feed = match std::mem::replace(&mut open.feed, Feed::Refused) {
+				Feed::Pending(pending, progress) => match pending.load(read, self.timescale, requests)? {
+					Loaded::Written(group) => Feed::Open(group, progress),
+					Loaded::Failed(pending) => Feed::Pending(pending, progress),
+					Loaded::Lost => Feed::Refused,
+				},
+				feed => feed,
+			};
+			self.reached(sequence);
+			return Ok(());
+		}
+		let Some(position) = self.unread.iter().position(|pending| pending.sequence == sequence) else {
+			return Ok(());
+		};
+		let pending = self.unread.remove(position);
+		let end = pending.end;
+		match pending.load(read, self.timescale, requests)? {
+			Loaded::Written(group) => {
+				if let Err(err) = finish(group, end) {
+					tracing::warn!(sequence, %err, "archived group is malformed");
+				}
+			}
+			Loaded::Failed(pending) => self.unread.insert(position, pending),
+			Loaded::Lost => {}
+		}
+		Ok(())
 	}
 
 	/// What a refresh starting now does with the feed.
@@ -194,7 +356,13 @@ impl Live {
 
 	fn stage(&self) -> Stage {
 		let paused = match *self.reach.read() {
-			Reach::Open(..) | Reach::Closed(_) => return Stage::Following,
+			Reach::Open(newest, _) | Reach::Closed(newest) => {
+				let lazy = match &self.open {
+					Some(open) => matches!(open.feed, Feed::Pending(..)),
+					None => self.unread.last().is_some_and(|pending| pending.sequence == newest),
+				};
+				return Stage::Following { lazy };
+			}
 			Reach::Ended => return Stage::Idle,
 			Reach::Waiting => None,
 			Reach::Paused { last, .. } => Some(last),
@@ -236,6 +404,7 @@ impl Live {
 		}
 		// Dropping its writer gives the open group up.
 		self.open = None;
+		self.unread.clear();
 		if let Ok(mut reach) = self.reach.write() {
 			*reach = Reach::Paused { from, last };
 		}
@@ -262,6 +431,8 @@ impl Live {
 	/// Feed `objects`' entries from sequence `from` on, in order, answering the holes between
 	/// them by the skips the objects and the track's skip-only records, which `index` holds.
 	pub fn push(&mut self, objects: &[Update], from: u64, index: &mut Index) -> Result<()> {
+		// A reader woken by a new group looks only once all of it that is stored is declared.
+		let _hold = kio::hold();
 		self.check_continuation(index)?;
 		// A newly listed successor lifts the exemption on the former newest object.
 		if index.retention.is_some()
@@ -279,7 +450,7 @@ impl Live {
 		let mut next = self.reach.read().next();
 		let starting = next.is_none();
 		let mut last = None;
-		for update in objects {
+		for (at, update) in objects.iter().enumerate() {
 			let object = match update {
 				// A read that found an object gone relisted the track, so a feed may start past what the
 				// next listing names as new.
@@ -329,7 +500,7 @@ impl Live {
 				{
 					self.lost(entry.sequence)?;
 				}
-				self.entry(object, position)?;
+				self.entry(&objects[at..], object, position)?;
 				if let Some(at) = deadline {
 					self.requests.expire_at(entry.sequence, at);
 				}
@@ -337,19 +508,24 @@ impl Live {
 			}
 			self.check_continuation(index)?;
 		}
-		if let Some(next) = next
-			&& let Ok(mut reach) = self.reach.write()
-		{
+		if let Some(next) = next {
+			self.reached(next - 1);
+		}
+		Ok(())
+	}
+
+	/// Publish that the feed got to group `newest`.
+	fn reached(&self, newest: u64) {
+		if let Ok(mut reach) = self.reach.write() {
 			*reach = match &self.open {
 				Some(Open {
 					sequence,
-					feed: Feed::Open(_, progress),
+					feed: Feed::Open(_, progress) | Feed::Pending(_, progress),
 					..
 				}) => Reach::Open(*sequence, progress.consume()),
-				_ => Reach::Closed(next - 1),
+				_ => Reach::Closed(newest),
 			};
 		}
-		Ok(())
 	}
 
 	/// A fill can discover and lose a continuation before the live cursor
@@ -366,15 +542,15 @@ impl Live {
 	fn lost(&mut self, sequence: u64) -> Result<()> {
 		if let Some(open) = &mut self.open
 			&& open.sequence == sequence
-			&& let Some((group, _)) = open.feed.take()
+			&& let Feed::Open(..) | Feed::Pending(..) = std::mem::replace(&mut open.feed, Feed::Refused)
 		{
-			drop(group);
 			self.requests.drop_groups(sequence..sequence + 1)?;
 		}
 		Ok(())
 	}
 
-	fn entry(&mut self, object: &Object, position: usize) -> Result<()> {
+	/// Feed `object`'s entry at `position`. `rest` is every object left to feed, from it on.
+	fn entry(&mut self, rest: &[Update], object: &Object, position: usize) -> Result<()> {
 		let entry = &object.table.entries[position];
 		let (sequence, first) = (entry.sequence, object.table.first(position));
 		if self.open.as_ref().is_some_and(|open| open.sequence != sequence) {
@@ -413,7 +589,15 @@ impl Live {
 				})
 			}
 		};
-		for frame in object.frames(position, self.payload) {
+		// A payload not downloaded with the table waits for a reader, and with it the whole group,
+		// which is written in order.
+		let whole = match open.feed {
+			Feed::Unopened => self.payload && holds(rest, position),
+			Feed::Open(..) => self.payload,
+			Feed::Pending(..) | Feed::Refused => false,
+		};
+		let mut created = false;
+		for frame in object.frames(position, whole) {
 			open.next += 1;
 			let timestamp = match open.feed {
 				Feed::Refused => continue,
@@ -428,7 +612,17 @@ impl Live {
 					drop()?;
 					open.feed = Feed::Refused;
 				}
+				Feed::Unopened if self.payload && !whole => {
+					let first = frame::Info {
+						size: frame.size,
+						timestamp,
+					};
+					let pending = Pending::new(sequence, first, requests)?;
+					created = true;
+					open.feed = Feed::Pending(pending, kio::Producer::new(Progress::Open(0)));
+				}
 				Feed::Unopened => {
+					created = true;
 					let group = match frame.payload {
 						Some(payload) => requests.create_group(moq_net::frame::Frame::new(timestamp, payload))?,
 						None => requests.create_header(moq_net::frame::Info {
@@ -441,29 +635,57 @@ impl Live {
 				Feed::Open(group, _) if decreases(timestamp, group.latest()) => {
 					tracing::warn!(sequence, "archived group's timestamps decrease, refusing it");
 					// Given up for now: a reader still owed it asks a fill, which refuses it.
-					let _ = open.feed.take();
+					open.feed = Feed::Refused;
+					created = false;
+				}
+				Feed::Pending(pending, _) if decreases(timestamp, Some(pending.latest)) => {
+					tracing::warn!(sequence, "archived group's timestamps decrease, refusing it");
+					open.feed = Feed::Refused;
+					created = false;
 				}
 				Feed::Open(group, _) => write(group, frame, timestamp)?,
+				Feed::Pending(pending, _) => pending.latest = timestamp,
 			}
+		}
+		if let Feed::Pending(pending, _) = &mut open.feed {
+			pending.objects.push((object.only(position), position));
+			requests.store_group(sequence, pending.latest, entry.end);
 		}
 		if let Some(end) = entry.end {
 			self.close(Some(end))?;
-		} else if let Feed::Open(_, progress) = &open.feed
+		} else if let Feed::Open(_, progress) | Feed::Pending(_, progress) = &open.feed
 			&& let Ok(mut progress) = progress.write()
 		{
 			*progress = Progress::Open(open.next);
 		}
+		// Given up only once a newer group holds the live edge. A later reader asks a fill for it.
+		if created {
+			self.unread
+				.retain(|pending| pending.sequence == sequence || pending.demand.wanted());
+		}
 		Ok(())
 	}
 
+	/// End the newest group, which takes no more frames. One nobody read yet still waits for a
+	/// reader.
 	fn close(&mut self, end: Option<u64>) -> Result<()> {
-		if let Some(mut open) = self.open.take()
-			&& let Some((group, progress)) = open.feed.take()
-		{
-			finish(group, end)?;
-			if let Ok(mut progress) = progress.write() {
-				*progress = Progress::Closed { frames: open.next, end };
+		let Some(open) = self.open.take() else {
+			return Ok(());
+		};
+		let progress = match open.feed {
+			Feed::Open(group, progress) => {
+				finish(group, end)?;
+				progress
 			}
+			Feed::Pending(mut pending, progress) => {
+				pending.end = end;
+				self.unread.push(pending);
+				progress
+			}
+			Feed::Unopened | Feed::Refused => return Ok(()),
+		};
+		if let Ok(mut progress) = progress.write() {
+			*progress = Progress::Closed { frames: open.next, end };
 		}
 		Ok(())
 	}
@@ -518,6 +740,20 @@ impl Live {
 		}
 		Ok(())
 	}
+}
+
+/// Whether every payload of the group in the first of `objects`' entry at `position` was downloaded,
+/// in it and in each object after it that continues the group.
+fn holds(objects: &[Update], position: usize) -> bool {
+	let Some((Update::Media(first), rest)) = objects.split_first() else {
+		return false;
+	};
+	let sequence = first.table.entries[position].sequence;
+	let continued = rest.iter().map_while(|update| match update {
+		Update::Media(object) if object.table.entries.first()?.sequence == sequence => Some(object),
+		_ => None,
+	});
+	first.holds(position) && continued.into_iter().all(|object| object.holds(0))
 }
 
 /// How the keys of a hole, a run the archive holds no group for, read.

@@ -1962,6 +1962,23 @@ impl Requests {
 		}
 	}
 
+	/// Say the store holds the open group at `key` through a frame at `latest`, in the track's
+	/// timescale, and to its `end` once stored whole, before those frames are read from it: the live
+	/// edge stands at `latest`, and a time past `end` starts at the next group. The group stays
+	/// open, and must still be written so far and finish at the same end.
+	#[cfg(feature = "_archive")]
+	pub fn store_group(&self, key: u64, latest: Timestamp, end: Option<u64>) {
+		// A read woken may poll inline, which takes the track lock.
+		let _hold = kio::hold();
+		if let Ok(mut state) = Writer(&self.state, Some(self.generation)).modify()
+			&& let Some(slot) = state.data.lookup.get_mut(&key)
+		{
+			slot.stored = Some(slot::Stored { latest, end });
+			state.cache.record_change(key);
+			state.cache.wakes().wake_all();
+		}
+	}
+
 	/// Say the store holds groups up to `end`, though the live feed produces none past its newest:
 	/// readers ask fills for the keys between as history, and an end declared at `end` settles.
 	#[cfg(feature = "_archive")]

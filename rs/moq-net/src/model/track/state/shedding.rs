@@ -99,7 +99,7 @@ impl TrackState {
 		}
 		let slot = self.take_slot(key).expect("a cached group");
 		self.depart(key, &slot);
-		if let Some(end) = slot.end()
+		if let Some(end) = slot.finished_end()
 			&& let Some(from) = key.checked_add(1)
 			&& end > from
 		{

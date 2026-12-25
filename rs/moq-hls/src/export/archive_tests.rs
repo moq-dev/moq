@@ -899,8 +899,7 @@ async fn playlists_download_no_media_and_segments_only_their_own() {
 	// Six groups of two seconds, four to an object.
 	assert_eq!(indexed.len(), 4, "one read per object: {indexed:?}");
 
-	// The first segment read of a rendition also downloads its newest group, once.
-	for (name, segment, groups) in [("360p", 1, 2), ("360p", 2, 1), ("360p", 5, 0), ("1080p", 5, 1)] {
+	for (name, segment) in [("360p", 1), ("360p", 2), ("360p", 5), ("1080p", 5)] {
 		let rendition = replay.rendition(Kind::Video, name);
 		assert_eq!(rendition.probes.load(std::sync::atomic::Ordering::Relaxed), 0);
 		let media = rendition.listed_segment(segment).await.unwrap().unwrap();
@@ -913,7 +912,7 @@ async fn playlists_download_no_media_and_segments_only_their_own() {
 			"{downloads:?}"
 		);
 		let bytes: u64 = downloads.iter().map(|(_, range)| range.end - range.start).sum();
-		assert_eq!(bytes, groups * size, "exactly the groups read: {downloads:?}");
+		assert_eq!(bytes, size, "exactly the group read: {downloads:?}");
 	}
 
 	// Every segment is served, whatever order a player asks in, the first ones included.

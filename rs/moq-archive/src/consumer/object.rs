@@ -74,14 +74,31 @@ pub(super) struct Object {
 }
 
 impl Object {
-	/// The frames of the entry at `position`, with the payloads [`read`] fetched if `payload`.
+	/// Whether the payloads of the entry at `position` were read, or there are none to read.
+	pub fn holds(&self, position: usize) -> bool {
+		self.payloads.contains_key(&position) || self.table.entries[position].payload.is_empty()
+	}
+
+	/// The frames of the entry at `position`, with the payloads [`read`] fetched if `payload`,
+	/// which takes that it [`holds`](Self::holds) them.
 	pub fn frames(&self, position: usize, payload: bool) -> impl Iterator<Item = Frame> + '_ {
-		let mut payload = payload.then(|| self.payloads[&position].clone());
+		let mut payload = payload.then(|| self.payloads.get(&position).cloned().unwrap_or_default());
 		self.table.entries[position].frames.iter().map(move |header| Frame {
 			timestamp: header.timestamp,
 			size: header.size,
 			payload: payload.as_mut().map(|payload| payload.split_to(header.size as usize)),
 		})
+	}
+
+	/// This object with no payload but that of the entry at `position`, if it was read.
+	pub fn only(&self, position: usize) -> Self {
+		let payload = self.payloads.get(&position).cloned();
+		Self {
+			start: self.start,
+			path: self.path.clone(),
+			table: self.table.clone(),
+			payloads: payload.map(|payload| (position, payload)).into_iter().collect(),
+		}
 	}
 
 	/// Drop the entries of the groups numbered `below` and later.
@@ -204,6 +221,19 @@ async fn open_indexed<S: ObjectStore>(
 	})
 }
 
+/// Take into `object` the payloads the cache holds of its groups from `from` on, without a GET.
+pub(super) fn cached<S>(shared: &Shared<S>, object: &mut Object, from: u64) {
+	let table = object.table.clone();
+	let first = table.entries.partition_point(|entry| entry.sequence < from);
+	for (position, entry) in table.entries.iter().enumerate().skip(first) {
+		if !object.holds(position)
+			&& let Some(Cached::Group(payload)) = shared.cache.get(&Key::Group(object.path.clone(), entry.sequence))
+		{
+			object.payloads.insert(position, payload);
+		}
+	}
+}
+
 /// Fetch into `object` the payloads of the entries `wanted`, from the cache or GETs of just the
 /// bytes missing. A GET goes on for the cache through the neighbouring groups `near` says are read
 /// too. `None` once the object is gone.
@@ -221,6 +251,20 @@ pub(super) async fn read<S: ObjectStore>(
 	let read = read_indexed(shared, &mut object, wanted, near).await;
 	let read = settle(shared, index, &object.path, start, read).await?;
 	Ok(read.map(|()| object))
+}
+
+/// [`read`] the payload of the entry at `position` for a reader that already took its group, which
+/// may finish it past the retention window. `None` once the store no longer holds the object.
+pub(super) async fn read_taken<S: ObjectStore>(
+	shared: &Shared<S>,
+	index: &Mutex<Index>,
+	mut object: Object,
+	position: usize,
+) -> Result<Option<Object>> {
+	match read_indexed(shared, &mut object, position..position + 1, |_| false).await {
+		Ok(()) => Ok(Some(object)),
+		Err(err) => settle(shared, index, &object.path, object.start, Err(err)).await,
+	}
 }
 
 async fn read_indexed<S: ObjectStore>(

@@ -222,7 +222,7 @@ impl TrackState {
 			Some(PresentationEdge {
 				key: slot.group.start,
 				stamp: slot.stamp,
-				timestamp: slot.group.latest().unwrap_or(timestamp),
+				timestamp: slot.latest().unwrap_or(timestamp),
 			})
 		})
 	}

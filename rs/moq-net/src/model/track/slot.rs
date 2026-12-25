@@ -12,6 +12,10 @@ pub(super) struct Slot {
 	#[cfg(feature = "_archive")]
 	pub(super) expires: Option<kio::clock::Wall>,
 
+	// What the archive's table says of the group, before its payload was read here.
+	#[cfg(feature = "_archive")]
+	pub(super) stored: Option<Stored>,
+
 	// Incarnation stamp, echoed by this slot's arrival entry (if any). A re-served
 	// key (an aborted group re-created by the publisher or re-fetched as
 	// backfill) gets a fresh stamp, so a historical arrival entry can't resolve to
@@ -34,6 +38,16 @@ pub(super) struct Slot {
 	// place while it lasts; `group` stays the slot, still written by the feed,
 	// so an abandoned fetch leaves the group servable rather than gone. Boxed: rare.
 	pub(super) head: Option<Box<group::Handle>>,
+}
+
+/// What an archive stores of an open group, ahead of the frames written here.
+#[cfg(feature = "_archive")]
+#[derive(Clone, Copy)]
+pub(super) struct Stored {
+	/// The newest frame's timestamp.
+	pub(super) latest: Timestamp,
+	/// Where the group ends, once stored whole.
+	pub(super) end: Option<u64>,
 }
 
 impl Slot {
@@ -86,9 +100,29 @@ impl Slot {
 		(!self.visible && self.is_aborted()) || self.serving().is_settled()
 	}
 
+	/// Where the group's span ends: [`Self::finished_end`], or where an archive says it will. No
+	/// other group starts before it, though this copy may not hold the group whole.
+	pub(super) fn end(&self) -> Option<u64> {
+		let end = self.finished_end();
+		#[cfg(feature = "_archive")]
+		let end = end.or(self.stored.and_then(|stored| stored.end));
+		end
+	}
+
+	/// The live group's newest timestamp, or that of the newest frame an archive says it stores.
+	pub(super) fn latest(&self) -> Option<Timestamp> {
+		let latest = self.group.latest();
+		#[cfg(feature = "_archive")]
+		let latest = match self.stored {
+			Some(stored) if latest.is_none_or(|latest| latest < stored.latest) => Some(stored.latest),
+			_ => latest,
+		};
+		latest
+	}
+
 	/// Where the group ends whole, as any copy that finished it says: a fetched head can
 	/// finish it while the live copy is still open or aborted.
-	pub(super) fn end(&self) -> Option<u64> {
+	pub(super) fn finished_end(&self) -> Option<u64> {
 		self.copies().find_map(group::Handle::end)
 	}
 

@@ -166,16 +166,15 @@ async fn metadata_follows_a_growing_archive() {
 }
 
 /// A fetch downloads its object's table and its own group, then a neighbour only that group. The
-/// first read of a track adds its newest group, once.
+/// first read of a track adds the table of its newest group, once.
 #[tokio::test(start_paused = true)]
 async fn a_fetch_downloads_only_its_group() {
 	let groups = (0..4).map(|sequence| heavy(sequence, &[60_000, 500])).collect();
 	let archive = archive([groups, vec![heavy(4, &[60_000])]]).await;
 	let (second, fourth) = (payload(&archive, 0, 1).await, payload(&archive, 0, 3).await);
-	let newest = payload(&archive, 4, 4).await;
 	let (broadcast, _run) = serve(&archive.store).await;
 	assert_eq!(fetch(&broadcast, "video", 1000).await.unwrap().len(), 2);
-	assert_eq!(media(&archive), [0..PREFIX, newest, 0..PREFIX, second]);
+	assert_eq!(media(&archive), [0..PREFIX, 0..PREFIX, second]);
 	assert_eq!(fetch(&broadcast, "video", 3000).await.unwrap().len(), 2);
 	assert_eq!(media(&archive), [fourth]);
 }
@@ -188,7 +187,6 @@ async fn a_history_read_downloads_neighbours_together() {
 	let archive = archive([object(0), object(4), object(8)]).await;
 	let (first, second) = (payload(&archive, 0, 0).await, payload(&archive, 0, 1).await);
 	let (third, fourth) = (payload(&archive, 0, 2).await, payload(&archive, 0, 3).await);
-	let newest = payload(&archive, 8, 11).await;
 	let size = payload(&archive, 4, 7).await.end;
 	let (broadcast, _run) = serve(&archive.store).await;
 	let range = from(2000).with_end(7999);
@@ -205,9 +203,8 @@ async fn a_history_read_downloads_neighbours_together() {
 		third,
 		fourth,
 		0..size,
-		// The newest group, which places everything below it as history.
+		// The table of the newest group, which places everything below it as history.
 		0..PREFIX,
-		newest,
 	];
 	expected.sort_by_key(|read| (read.start, read.end));
 	assert_eq!(reads, expected);
@@ -227,12 +224,428 @@ async fn a_live_read_downloads_from_the_newest_group_on() {
 	let newest = payload(&archive, 0, 1).await;
 	let (broadcast, _run) = serve(&archive.store).await;
 	let mut reader = follow(&broadcast, "video").await;
-	assert_eq!(sequence(&mut reader).await, Some(1000));
+	let mut live = group(&mut reader).await.unwrap();
+	assert_eq!((live.start, count(&mut live).await.unwrap()), (1000, 1));
 	assert_eq!(media(&archive), [0..PREFIX, newest]);
 	archive.object_v3("video", vec![heavy(2, &[60_000])], vec![]).await;
 	let size = payload(&archive, 2, 2).await.end;
 	assert_eq!(sequence(&mut reader).await, Some(2000));
 	assert_eq!(media(&archive).as_slice(), std::slice::from_ref(&(0..size)));
+}
+
+/// The key of the object starting at frame `frame` of the group `sequence` seconds in.
+fn key(sequence: u64, frame: u64) -> String {
+	let group = sequence * 1000;
+	layout::Start { group, frame }.name().unwrap()
+}
+
+/// Frames `frames` of an unended group `sequence` seconds in, 30 kB each.
+fn piece(sequence: u64, frames: Range<usize>) -> Entry {
+	let mut entry = heavy(sequence, &vec![30_000; frames.end]);
+	entry.end = None;
+	entry.frames.drain(..frames.start);
+	entry
+}
+
+/// How many frames the rest of `group` holds, once it ends.
+async fn count(group: &mut moq_net::group::Consumer) -> moq_net::Result<usize> {
+	let mut frames = 0;
+	let mut next = None;
+	while let Some(frame) = timeout(10 * REFRESH, group.read_frame())
+		.await
+		.expect("the group ends")?
+	{
+		assert_eq!(frame.payload[..], vec![(group.start / 1000) as u8; frame.payload.len()]);
+		let timestamp = frame.timestamp.value();
+		assert_eq!(timestamp, next.unwrap_or(timestamp));
+		next = Some(timestamp + 1);
+		frames += 1;
+	}
+	Ok(frames)
+}
+
+/// Take group `sequence` seconds in without reading it, which keeps the archive followed.
+async fn take(broadcast: &broadcast::Producer, sequence: u64) -> moq_net::group::Consumer {
+	let track = broadcast.consume().track("video").unwrap();
+	let fetch = track.fetch_group(sequence * 1000, None);
+	timeout(10 * REFRESH, fetch)
+		.await
+		.expect("the fetch is answered")
+		.unwrap()
+}
+
+/// The newest group of a finished archive is downloaded for its first reader alone, however late
+/// and whether it recorded its end.
+#[tokio::test(start_paused = true)]
+async fn a_finished_newest_group_waits_for_its_reader() {
+	for (ended, follows) in [(true, false), (true, true), (false, false), (false, true)] {
+		let mut last = heavy(1, &[60_000, 500]);
+		last.end = last.end.filter(|_| ended);
+		let archive = archive([vec![heavy(0, &[60_000])], vec![last]]).await;
+		let newest = payload(&archive, 1, 1).await;
+		if ended {
+			let end = At { group: 2000, frame: 0 };
+			archive.end("video", End::Finish(end)).await;
+		}
+		archive.complete().await;
+		let (broadcast, _run) = serve(&archive.store).await;
+		// Kept, so that nothing asks for the track anew.
+		let track = broadcast.consume().track("video").unwrap();
+		assert_eq!(fetch(&broadcast, "video", 0).await.unwrap().len(), 1);
+		sleep(3 * REFRESH).await;
+		assert!(!media(&archive).contains(&newest));
+		if follows {
+			let mut reader = subscribe(&broadcast, "video").await;
+			for (start, frames) in [(0, 1), (1000, 2)] {
+				let mut group = group(&mut reader).await.unwrap();
+				assert_eq!((group.start, count(&mut group).await.unwrap()), (start, frames));
+			}
+			assert!(group(&mut reader).await.is_none());
+		} else {
+			assert_eq!(fetch(&broadcast, "video", 1000).await.unwrap().len(), 2);
+		}
+		assert_eq!(media(&archive).as_slice(), std::slice::from_ref(&newest));
+		drop(track);
+	}
+}
+
+/// While only history is read, a growing archive costs the table of each object it gains, and the
+/// groups a newer one replaced unread are still served from the store.
+#[tokio::test(start_paused = true)]
+async fn a_growing_archive_downloads_tables_until_its_newest_group_is_read() {
+	let archive = archive([vec![heavy(0, &[60_000])], vec![piece(1, 0..2)]]).await;
+	let (broadcast, _run) = serve(&archive.store).await;
+	let mut held = take(&broadcast, 0).await;
+	media(&archive);
+
+	archive.object("video", 2, vec![piece(1, 2..4)]).await;
+	sleep(3 * REFRESH).await;
+	assert_eq!(
+		media(&archive).as_slice(),
+		std::slice::from_ref(&(0..PREFIX)),
+		"a continuation"
+	);
+	archive.object_v3("video", vec![heavy(2, &[60_000])], vec![]).await;
+	sleep(3 * REFRESH).await;
+	assert_eq!(
+		media(&archive).as_slice(),
+		std::slice::from_ref(&(0..PREFIX)),
+		"a newer group"
+	);
+	let mut last = heavy(4, &[60_000]);
+	last.end = None;
+	archive
+		.object_v3("video", vec![heavy(3, &[60_000]), last], vec![])
+		.await;
+	sleep(3 * REFRESH).await;
+	assert_eq!(
+		media(&archive).as_slice(),
+		std::slice::from_ref(&(0..PREFIX)),
+		"newer groups at once"
+	);
+
+	assert_eq!(count(&mut take(&broadcast, 1).await).await.unwrap(), 4);
+	assert_eq!(count(&mut take(&broadcast, 3).await).await.unwrap(), 1);
+	assert_eq!(read_range(&broadcast, "video", from(2000).with_end(2000)).await, [2000]);
+	media(&archive);
+
+	// Its first reader takes the newest group, and with it everything after, each in one GET.
+	let mut newest = take(&broadcast, 4).await;
+	assert!(newest.read_frame().await.unwrap().is_some());
+	assert_eq!(media(&archive).len(), 1);
+	archive.object("video", 1, vec![piece(4, 1..2)]).await;
+	archive.object_v3("video", vec![heavy(5, &[60_000])], vec![]).await;
+	assert_eq!(count(&mut newest).await.unwrap(), 1);
+	let reads = media(&archive);
+	assert!(
+		reads.len() == 2 && reads.iter().all(|read| read.start == 0 && read.end > PREFIX),
+		"{reads:?}"
+	);
+	assert_eq!(count(&mut held).await.unwrap(), 1);
+}
+
+/// A reader taking the newest group while a refresh reads a continuation or a newer group gets
+/// every frame once.
+#[tokio::test(start_paused = true)]
+async fn a_newest_group_taken_during_a_refresh_is_read_whole() {
+	for continues in [true, false] {
+		let archive = archive([vec![heavy(0, &[60_000])], vec![piece(1, 0..2)]]).await;
+		let (broadcast, _run) = serve(&archive.store).await;
+		let _held = take(&broadcast, 0).await;
+		let (sequence, frame) = if continues { (1, 2) } else { (2, 0) };
+		let gate = archive.store.inner().stall_gets(&key(sequence, frame));
+		match continues {
+			true => archive.object("video", 2, vec![piece(1, 2..4)]).await,
+			false => archive.object_v3("video", vec![heavy(2, &[60_000])], vec![]).await,
+		}
+		sleep(3 * REFRESH).await;
+		let mut newest = take(&broadcast, 1).await;
+		sleep(REFRESH).await;
+		gate.add_permits(100);
+		if continues {
+			sleep(3 * REFRESH).await;
+			archive.object_v3("video", vec![heavy(2, &[60_000])], vec![]).await;
+		}
+		assert_eq!(count(&mut newest).await.unwrap(), if continues { 4 } else { 2 });
+		assert_eq!(fetch(&broadcast, "video", 2000).await.unwrap().len(), 1);
+	}
+}
+
+/// A newest group split across a small object, which its table brings along, and a large one is
+/// written once both are there.
+#[tokio::test(start_paused = true)]
+async fn a_newest_group_partly_at_hand_is_read_whole() {
+	let archive = archive([vec![heavy(0, &[60_000]), heavy(1, &[10])]]).await;
+	let mut head = heavy(2, &[10]);
+	head.end = None;
+	archive.object("video", 0, vec![head]).await;
+	let mut tail = heavy(2, &[1, 60_000]);
+	tail.frames.drain(..1);
+	archive.object("video", 1, vec![tail]).await;
+	let (broadcast, _run) = serve(&archive.store).await;
+	assert_eq!(fetch(&broadcast, "video", 0).await.unwrap().len(), 1);
+	let reads = media(&archive);
+	let large = reads.iter().filter(|read| read.end > PREFIX);
+	assert_eq!(large.count(), 1, "{reads:?}");
+	assert_eq!(count(&mut take(&broadcast, 2).await).await.unwrap(), 2);
+}
+
+/// A newest group that can't be served, its head pruned or its first frame off its key, is passed
+/// over from its table alone, at the start and while followed.
+#[tokio::test(start_paused = true)]
+async fn an_unservable_newest_group_is_passed_over() {
+	for pruned in [true, false] {
+		let refused = |sequence: u64| match pruned {
+			true => (1, vec![piece(sequence, 1..3)]),
+			false => {
+				let mut entry = piece(sequence, 0..2);
+				entry.sequence -= 1;
+				(0, vec![entry])
+			}
+		};
+		let archive = archive([vec![heavy(0, &[60_000])]]).await;
+		let (frame, entries) = refused(1);
+		archive.object("video", frame, entries).await;
+		let (broadcast, _run) = serve(&archive.store).await;
+		let mut held = take(&broadcast, 0).await;
+		archive.object_v3("video", vec![heavy(2, &[60_000])], vec![]).await;
+		sleep(3 * REFRESH).await;
+		archive.object_v3("video", vec![heavy(3, &[60_000])], vec![]).await;
+		sleep(3 * REFRESH).await;
+		let (frame, entries) = refused(4);
+		archive.object("video", frame, entries).await;
+		sleep(3 * REFRESH).await;
+		archive.object_v3("video", vec![heavy(5, &[60_000])], vec![]).await;
+		assert_eq!(count(&mut take(&broadcast, 5).await).await.unwrap(), 1);
+		assert_eq!(count(&mut held).await.unwrap(), 1);
+	}
+
+	// Following tables alone, as nobody took the group before it.
+	let archive = archive([vec![heavy(0, &[60_000])], vec![heavy(1, &[60_000])]]).await;
+	let (broadcast, run) = serve(&archive.store).await;
+	let _held = take(&broadcast, 0).await;
+	archive
+		.object("video", 1, vec![piece(2, 1..3), heavy(3, &[60_000])])
+		.await;
+	assert_eq!(count(&mut take(&broadcast, 3).await).await.unwrap(), 1);
+	assert!(!run.is_finished());
+}
+
+/// A time past the end of the newest group starts at the next one, whether or not anybody read the
+/// newest, and without downloading it.
+#[tokio::test(start_paused = true)]
+async fn a_time_past_the_newest_group_never_reads_it() {
+	for (finished, history) in [(true, true), (true, false), (false, true), (false, false)] {
+		let mut last = heavy(1, &[60_000]);
+		last.end = Some(1250);
+		let archive = archive([vec![heavy(0, &[60_000])], vec![last]]).await;
+		let newest = payload(&archive, 1, 1).await;
+		if finished {
+			archive.complete().await;
+		}
+		let (broadcast, _run) = serve(&archive.store).await;
+		if history {
+			assert_eq!(fetch(&broadcast, "video", 0).await.unwrap().len(), 1);
+		}
+		for read in [false, true] {
+			let context = format!("finished {finished}, history {history}, read {read}");
+			let range = from(1500).with_end(1900);
+			assert_eq!(
+				read_range(&broadcast, "video", range).await,
+				Vec::<u64>::new(),
+				"{context}"
+			);
+			if read {
+				break;
+			}
+			assert!(!media(&archive).contains(&newest), "{context}");
+			assert_eq!(fetch(&broadcast, "video", 1000).await.unwrap().len(), 1);
+		}
+		if !finished {
+			archive.object_v3("video", vec![heavy(2, &[60_000])], vec![]).await;
+			assert_eq!(read_range(&broadcast, "video", from(1500)).await, [2000]);
+		}
+	}
+}
+
+/// A live join within an age budget starts at the newest group, which holds more than the budget,
+/// rather than in the history below it.
+#[tokio::test(start_paused = true)]
+async fn a_budgeted_live_join_starts_at_the_newest_group() {
+	let long = |sequence: u64, frames: Range<u64>, end: bool| Entry {
+		sequence: sequence * 1000,
+		end: end.then_some((sequence + 9) * 1000),
+		frames: frames
+			.map(|index| Frame {
+				timestamp: Some((sequence + index) * 1000),
+				payload: vec![sequence as u8; 30_000].into(),
+			})
+			.collect(),
+	};
+	for (finished, ended, split) in [
+		(true, true, false),
+		(false, true, false),
+		(false, false, false),
+		(false, false, true),
+	] {
+		let archive = archive([vec![long(0, 0..9, true)], vec![long(10, 0..9, true)]]).await;
+		let cut = if split { 4 } else { 9 };
+		archive.object("video", 0, vec![long(20, 0..cut, ended)]).await;
+		if split {
+			archive.object("video", cut, vec![long(20, cut..9, ended)]).await;
+		}
+		if finished {
+			archive.complete().await;
+		}
+		archive.store.inner().downloads();
+		let (broadcast, _run) = serve(&archive.store).await;
+		let track = broadcast.consume().track("video").unwrap();
+		let max = Some(Duration::from_secs(2));
+		let live = track::Range::from(track::Start::Live { min: None, max }).with_order(Order::Ascending);
+		let subscription = Subscription::default().with_ranges([live]);
+		let mut reader = track.subscribe(subscription).await.unwrap().ordered();
+		let context = format!("finished {finished}, ended {ended}, split {split}");
+		assert_eq!(sequence(&mut reader).await, Some(20_000), "{context}");
+		let reads = archive.store.inner().downloads();
+		assert!(
+			(reads.iter()).all(|(path, read)| path.contains("20000") || read.end <= PREFIX),
+			"{context}: {reads:?}"
+		);
+	}
+}
+
+/// A reader that took the newest group finishes it though a newer one, found before it was
+/// downloaded, put it past the retention window.
+#[tokio::test(start_paused = true)]
+async fn a_taken_newest_group_outlives_retention() {
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let archive = archive([vec![heavy(1, &[60_000])]]).await;
+	let window = Duration::from_secs(600);
+	clock.advance(2 * window).unwrap();
+	let broadcast = broadcast::Info::new().produce();
+	let config = Config::default().with_retention(window);
+	let consumer = Consumer::open(archive.store.clone(), broadcast.clone(), config);
+	let mut run = Box::pin(consumer.await.unwrap().run());
+	let track = broadcast.consume().track("video").unwrap();
+	let mut reader = Box::pin(async { track.subscribe(None).await.unwrap().ordered() });
+	let mut reader = loop {
+		assert!(futures::poll!(&mut run).is_pending());
+		if let Poll::Ready(reader) = futures::poll!(&mut reader) {
+			break reader;
+		}
+	};
+	// The group is pending before its reader takes it, once a refresh already lists its successor.
+	for _ in 0..100 {
+		assert!(futures::poll!(&mut run).is_pending());
+	}
+	let gate = archive.store.inner().stall_gets(&key(2, 0));
+	archive.object_v3("video", vec![heavy(2, &[60_000])], vec![]).await;
+	clock.advance(2 * REFRESH).unwrap();
+	for _ in 0..100 {
+		assert!(futures::poll!(&mut run).is_pending());
+	}
+	let mut taken = reader.next_group().await.unwrap().unwrap();
+	assert_eq!(taken.start, 1000);
+	gate.add_permits(100);
+	let read = async {
+		let mut frames = 0;
+		while taken.read_frame().await.unwrap().is_some() {
+			frames += 1;
+		}
+		frames
+	};
+	let mut read = Box::pin(read);
+	let frames = loop {
+		assert!(futures::poll!(&mut run).is_pending());
+		if let Poll::Ready(frames) = futures::poll!(&mut read) {
+			break frames;
+		}
+		tokio::task::yield_now().await;
+	};
+	assert_eq!(frames, 1);
+}
+
+/// The store pruning the newest group before anyone reads it costs only that group.
+#[tokio::test(start_paused = true)]
+async fn a_newest_group_pruned_before_its_reader_drops_alone() {
+	for finished in [true, false] {
+		let mut last = heavy(1, &[60_000]);
+		last.end = last.end.filter(|_| finished);
+		let archive = archive([vec![heavy(0, &[60_000])], vec![last]]).await;
+		if finished {
+			archive.complete().await;
+		}
+		let (broadcast, _run) = serve(&archive.store).await;
+		let mut held = take(&broadcast, 0).await;
+		archive.prune("video", 1000).await;
+		let mut newest = take(&broadcast, 1).await;
+		assert!(count(&mut newest).await.is_err());
+		not_found(fetch(&broadcast, "video", 1000).await);
+		assert_eq!(count(&mut held).await.unwrap(), 1);
+		if !finished {
+			archive.object_v3("video", vec![heavy(2, &[60_000])], vec![]).await;
+			assert_eq!(fetch(&broadcast, "video", 2000).await.unwrap().len(), 1);
+		}
+	}
+}
+
+/// A store failing to serve the newest group fails its readers alone, and once it recovers the
+/// group reads whole and its time still resolves to it.
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_newest_group_is_asked_again() {
+	for (finished, ended) in [(true, true), (true, false), (false, true), (false, false)] {
+		let mut last = heavy(1, &[60_000]);
+		last.end = last.end.filter(|_| ended);
+		let archive = archive([vec![heavy(0, &[60_000])], vec![last]]).await;
+		if finished {
+			archive.complete().await;
+		}
+		let (broadcast, run) = serve(&archive.store).await;
+		let mut history = subscribe(&broadcast, "video").await;
+		let mut held = group(&mut history).await.unwrap();
+		archive.store.inner().fail_gets(&key(1, 0));
+		assert!(count(&mut take(&broadcast, 1).await).await.is_err());
+		assert!(fetch(&broadcast, "video", 1000).await.is_err());
+		assert!(!run.is_finished());
+		archive.store.inner().heal_gets();
+		assert_eq!(count(&mut held).await.unwrap(), 1);
+		if !finished && !ended {
+			// Still open, so it only ends whole once a newer group follows it.
+			archive.object("video", 1, vec![piece(1, 1..2)]).await;
+			archive.object_v3("video", vec![heavy(2, &[60_000])], vec![]).await;
+			sleep(3 * REFRESH).await;
+		}
+		let frames = if finished || ended { 1 } else { 2 };
+		let mut newest = group(&mut history).await.unwrap();
+		assert_eq!((newest.start, count(&mut newest).await.unwrap()), (1000, frames));
+		let range = from(1500).with_end(1500);
+		assert_eq!(
+			read_range(&broadcast, "video", range).await,
+			[1000],
+			"finished {finished}"
+		);
+		assert_eq!(fetch(&broadcast, "video", 1000).await.unwrap().len(), frames);
+	}
 }
 
 /// A skip-only record stored after the last media object replays as a skip to metadata readers,

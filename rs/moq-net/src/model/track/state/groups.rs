@@ -352,6 +352,8 @@ impl TrackState {
 				arrived: now,
 				#[cfg(feature = "_archive")]
 				expires: None,
+				#[cfg(feature = "_archive")]
+				stored: None,
 				head: None,
 			},
 		);

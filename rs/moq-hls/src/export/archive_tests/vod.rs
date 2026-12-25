@@ -224,12 +224,11 @@ async fn a_range_downloads_its_own_tables() {
 	);
 	assert_eq!(media.len(), 3, "{media:?}");
 
-	// The first segment read of a rendition also downloads its newest group, once.
-	for (segment, groups) in [(0, 2), (1, 1)] {
+	for segment in [0, 1] {
 		let (_, body) = play(&rendition, &ranged[segment]).await;
 		assert_eq!(&body[4..8], b"moof");
 		let media = counting.media();
-		assert_eq!(bytes(&media), groups * size, "exactly the groups read: {media:?}");
+		assert_eq!(bytes(&media), size, "exactly the group read: {media:?}");
 	}
 	let (_, segment) = play(&rendition, &ranged[1]).await;
 

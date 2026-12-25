@@ -14208,6 +14208,44 @@ fn storing_through_wakes_a_queued_fetch_unlocked() {
 	);
 }
 
+/// The live edge and a time past an open group's end stand where an archive says it stores them,
+/// while the group itself reads as open until it finishes there.
+#[kio::test]
+#[cfg(all(feature = "async", feature = "_archive"))]
+async fn a_stored_group_places_times_before_it_is_written() {
+	let producer = track_producer("test", Info::timed());
+	let requests = producer.requests();
+	let at = |millis| Timestamp::from_millis(millis).unwrap();
+	let info = frame::Info {
+		size: 1,
+		timestamp: at(1000),
+	};
+	let mut open = requests.create_frame(info).unwrap();
+	requests.store_group(1000, at(1200), Some(1250));
+	let from = |start| {
+		let range = Range::from(Start::Time(start)).with_order(Order::Ascending);
+		let consumer = producer.consume();
+		async move {
+			let subscription = Subscription::default().with_ranges([range]);
+			consumer.subscribe(subscription).await.unwrap().ordered()
+		}
+	};
+	let edge = producer.state.read().live_edge(&Servable::ALL).unwrap();
+	assert_eq!(edge.timestamp, at(1200));
+	let (mut inside, mut past) = (from(1249).await, from(1250).await);
+	let held = inside.next_group().await.unwrap().unwrap();
+	assert_eq!((held.start, held.end()), (1000, None));
+	assert!(past.next_group().now_or_never().is_none());
+
+	open.write(b"a".as_slice()).unwrap();
+	open.finish().unwrap().finish_at(1250).unwrap();
+	assert_eq!(held.end(), Some(1250));
+	assert!(past.next_group().now_or_never().is_none());
+	let next = producer.append_group(frame::Frame::new(at(2000), "b")).unwrap();
+	assert_eq!(past.next_group().await.unwrap().unwrap().start, 2000);
+	drop(next);
+}
+
 /// A finished track's handler stops too once its last producer drops, so a fill loop over a
 /// finished track exits rather than outliving it.
 #[kio::test]
