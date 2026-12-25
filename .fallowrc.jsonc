@@ -65,16 +65,23 @@
 	],
 	"rules": {
 		// fallow only warns on these by default.
-		"unused-dev-dependencies": "error",
-		"unused-optional-dependencies": "error",
-		"stale-suppressions": "error",
-		"unlisted-binaries": "error",
+		"unused-dev-dependency": "error",
+		"unused-optional-dependency": "error",
+		"stale-suppression": "error",
+		"unlisted-binary": "error",
+		"dynamic-segment-name-conflict": "error",
+		"misconfigured-dependency-override": "error",
+		"route-collision": "error",
+		"unresolved-catalog-reference": "error",
+		"unresolved-import": "error",
+		"unused-class-member": "error",
+		"unused-enum-member": "error",
 		// `export * as Track from "./track.ts"` namespaces reuse short names on purpose,
 		// and error.ts aliases its classes for the modules that would shadow them.
-		"duplicate-exports": "off",
-		"duplicate-export-aliases": "off",
+		"duplicate-export": "off",
+		"duplicate-export-alias": "off",
 		// Not dead code; a type-aware run reports it alongside.
-		"private-type-leaks": "off"
+		"private-type-leak": "off"
 	},
 	// Resolves members through types, which the syntactic pass misses when an instance
 	// flows through a property or a return value.

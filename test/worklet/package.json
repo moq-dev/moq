@@ -7,8 +7,8 @@
 		"@moq/common": "workspace:*",
 		"esbuild": "0.28.2",
 		"playwright": "1.64.1",
-		"vite": "8.4.5",
-		"webpack": "5.114.2",
+		"vite": "8.4.6",
+		"webpack": "5.114.3",
 		"webpack-cli": "7.3.3"
 	}
 }

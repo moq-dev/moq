@@ -14,8 +14,8 @@
 		"@moq/web-transport": "^0.2.0",
 		"concurrently": "^10.1.0",
 		"esbuild": "^0.28.1",
-		"fallow": "3.59.1",
-		"fallow-type-aware": "3.59.1"
+		"fallow": "4.0.0",
+		"fallow-type-aware": "4.0.0"
 	},
 	"//overrides": "Drop these when upstream stops pinning vulnerable build dependencies.",
 	"overrides": {
