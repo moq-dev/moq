@@ -111,7 +111,7 @@ impl<O: Output> Media<O> {
 
 					// Another identity's timeline is its own, so nothing of the old one carries over.
 					drop(playing.take());
-					self.presentation = self.presentation.reset(self.config.fixed_delay().unwrap_or_default());
+					self.presentation = self.presentation.reset(self.config.min_delay());
 					self.playhead = self.playhead.clone().reset();
 					self.video.lock().unwrap().clear();
 					self.drained.notify_one();
@@ -348,8 +348,8 @@ impl<O: Output> Media<O> {
 									frames: self.video.clone(),
 									changed: self.drained.clone(),
 									output: self.output.clone(),
-									max_delay: self.config.fixed_delay().unwrap_or_default().saturating_add(self.config.lookahead),
-									min_delay: self.config.fixed_delay().unwrap_or_default(),
+									max_delay: self.config.min_delay().saturating_add(self.config.lookahead),
+									min_delay: self.config.min_delay(),
 									delay: held,
 								};
 								let (stop, mut stopped) = tokio::sync::oneshot::channel();
@@ -473,7 +473,7 @@ impl<O: Output> Media<O> {
 									speaker: speaker.clone().expect("opened above"),
 									presentation: self.presentation.clone(),
 									playhead: self.playhead.clone(),
-									latency: self.config.fixed_delay().unwrap_or_default(),
+									latency: self.config.min_delay(),
 									changed: self.drained.clone(),
 									output: self.output.clone(),
 									stretch: self.config.stretch,
@@ -921,7 +921,10 @@ impl<O: Output> Media<O> {
 				{
 					target.continue_from(&outgoing.lock());
 				}
-				let initial = target.playout(config.delay);
+				let initial = target
+					.playout(config.delay)
+					.max(self.config.min_delay())
+					.min(self.config.max_bound().unwrap_or(Duration::MAX));
 				let reach = initial.saturating_add(self.config.lookahead);
 				let delay = moq_mux::container::Delay {
 					// Where the join starts, not the playout target: a cold one reaches back by the
@@ -1014,7 +1017,7 @@ impl<O: Output> Media<O> {
 					crate::audio::Output::Speaker(_) => moq_audio::playout::MIN_LATENCY,
 				};
 				decode.delay = moq_audio::decode::Delay {
-					min: Some(self.config.fixed_delay().unwrap_or_default()),
+					min: Some(self.config.min_delay()),
 					max: Some(self.config.max_delay().max(floor)),
 				};
 				decode.estimate = self.config.fixed_delay().is_none();
@@ -1378,7 +1381,7 @@ impl Demand {
 		// Capped at the deepest delay a sink holds, so a hostile catalog cannot make
 		// playback retain media without bound.
 		let delay = delay
-			.filter(|_| config.fixed_delay().is_none())
+			.filter(|_| config.is_auto())
 			.map(|delay| delay.min(moq_mux::container::DELAY_MAX));
 		self.delay.send_if_modified(|held| {
 			let raised = delay > *held;

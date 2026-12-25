@@ -82,6 +82,15 @@ pub struct Args {
 	#[usage(long, default = "auto")]
 	pub delay: Delay,
 
+	/// Minimum automatic playback delay. Requires `--delay auto` and must be at most 10s.
+	#[usage(long, value_name = "DURATION")]
+	pub delay_min: Option<moq_tokio::cli::Duration>,
+
+	/// Maximum automatic playback delay. Requires `--delay auto` and must be at most 10s.
+	/// A cap can skip media that arrives too late for the configured schedule.
+	#[usage(long, value_name = "DURATION")]
+	pub delay_max: Option<moq_tokio::cli::Duration>,
+
 	/// How far audio may trail the clock before it skips onto it, or `0` to turn the time stretch off.
 	///
 	/// After a stall, audio slows down and falls behind the clock rather than dropping what
@@ -198,7 +207,10 @@ impl Args {
 	) -> moq_watch::Config {
 		let mut config = moq_watch::Config::new(audio);
 		config.delay = match self.delay {
-			Delay::Auto => moq_watch::Delay::Auto,
+			Delay::Auto => moq_watch::Delay::Auto {
+				min: self.delay_min.map(Into::into),
+				max: self.delay_max.map(Into::into),
+			},
 			Delay::Fixed(delay) => moq_watch::Delay::Fixed(delay),
 		};
 		config.stretch = self.stretch.into();
@@ -280,6 +292,20 @@ impl Args {
 		anyhow::ensure!(
 			self.fixed_delay().is_none_or(|delay| delay <= DELAY_MAX),
 			"--delay must be at most {DELAY_MAX:?}; it is the depth the speaker buffers"
+		);
+		anyhow::ensure!(
+			matches!(self.delay, Delay::Auto) || (self.delay_min.is_none() && self.delay_max.is_none()),
+			"--delay-min and --delay-max require --delay auto"
+		);
+		let min = self.delay_min.map(Duration::from);
+		let max = self.delay_max.map(Duration::from);
+		anyhow::ensure!(
+			min.is_none_or(|min| min <= DELAY_MAX) && max.is_none_or(|max| max <= DELAY_MAX),
+			"--delay-min and --delay-max must be at most {DELAY_MAX:?}"
+		);
+		anyhow::ensure!(
+			min.zip(max).is_none_or(|(min, max)| min <= max),
+			"--delay-min must not exceed --delay-max"
 		);
 		Ok(())
 	}

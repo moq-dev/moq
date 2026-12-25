@@ -70,6 +70,23 @@ fn only_the_inferred_delay_is_capped() {
 	assert_eq!(reader.delay(), DELAY_MAX + DELAY);
 }
 
+#[test]
+fn bounds_floor_and_cap_the_shared_delay_and_survive_reset() {
+	let floor = Duration::from_millis(200);
+	let cap = Duration::from_millis(300);
+	let clock = Producer::new(Duration::ZERO).with_bounds(Some(floor), Some(cap));
+	let reader = clock.consume();
+	assert_eq!(reader.delay(), floor);
+	let track = clock.track(Kind::Audio);
+	track.set_delay(Delay {
+		network: Duration::from_secs(1),
+		extra: Duration::ZERO,
+	});
+	assert_eq!(reader.delay(), cap);
+	let clock = clock.reset(Duration::ZERO);
+	assert_eq!(clock.consume().delay(), floor);
+}
+
 fn ms(millis: u64) -> Timestamp {
 	Timestamp::from_millis(millis).unwrap()
 }

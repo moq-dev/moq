@@ -727,6 +727,18 @@ fn a_fixed_delay_sets_the_staleness_budget() {
 		config.stretch = Duration::from_millis(stretch);
 		assert_eq!(config.max_delay(), Duration::from_millis(expected), "{stretch}");
 	}
+	config.delay = Delay::Auto {
+		min: None,
+		max: Some(Duration::from_millis(500)),
+	};
+	config.lookahead = Duration::from_secs(30);
+	assert_eq!(config.max_delay(), Duration::from_secs(30) + Duration::from_millis(500));
+	config.delay = Delay::Auto {
+		min: Some(Duration::from_secs(5)),
+		max: None,
+	};
+	config.lookahead = Duration::ZERO;
+	assert_eq!(config.max_delay(), Duration::from_secs(5) + config.stretch);
 }
 
 /// A config no player can play with is refused before anything opens.
@@ -739,6 +751,18 @@ fn an_unplayable_config_is_refused() {
 		..pulled()
 	};
 	assert!(matches!(start(late), Err(Error::Config(_))));
+	for delay in [
+		Delay::Auto {
+			min: Some(Duration::from_millis(500)),
+			max: Some(Duration::from_millis(100)),
+		},
+		Delay::Auto {
+			min: Some(moq_mux::container::DELAY_MAX + Duration::from_millis(1)),
+			max: None,
+		},
+	] {
+		assert!(matches!(start(Config { delay, ..pulled() }), Err(Error::Config(_))));
+	}
 	let blind = Config {
 		select: moq_mux::select::Broadcast::default(),
 		..pulled()
@@ -768,7 +792,7 @@ async fn lookahead_plays_through_a_blackout() {
 	let (route, catalog) = publish(&origin);
 	let mut speech = audio(&route, &catalog);
 	let mut settings = config(Duration::ZERO);
-	settings.delay = Delay::Auto;
+	settings.delay = Delay::Auto { min: None, max: None };
 	settings.lookahead = Duration::from_secs(30);
 	let player = play(&origin, settings);
 	let mut pcm = player.pcm().unwrap();
@@ -853,7 +877,10 @@ async fn join_burst(delay: Delay, lookahead: Duration) -> (Vec<u64>, moq_net::tr
 /// A buffered player that joins a burst already arriving plays it from its opening.
 #[tokio::test(start_paused = true)]
 async fn lookahead_joins_a_burst_at_its_start() {
-	for delay in [Delay::Auto, Delay::Fixed(Duration::from_millis(100))] {
+	for delay in [
+		Delay::Auto { min: None, max: None },
+		Delay::Fixed(Duration::from_millis(100)),
+	] {
 		let (heard, _) = join_burst(delay, Duration::from_secs(30)).await;
 		assert_eq!(heard, (0..400).collect::<Vec<_>>(), "{delay:?}");
 	}
@@ -862,7 +889,10 @@ async fn lookahead_joins_a_burst_at_its_start() {
 /// Without lookahead a player joins at the live edge, skipping the backlog.
 #[tokio::test(start_paused = true)]
 async fn no_lookahead_joins_a_burst_live() {
-	for delay in [Delay::Auto, Delay::Fixed(Duration::from_millis(100))] {
+	for delay in [
+		Delay::Auto { min: None, max: None },
+		Delay::Fixed(Duration::from_millis(100)),
+	] {
 		let (heard, joined) = join_burst(delay, Duration::ZERO).await;
 		// The clock skips a backlog either way, so check that none was asked for.
 		assert!(!reaches_back(&joined, 49 * 20_000), "{delay:?}: {joined:?}");
@@ -975,7 +1005,10 @@ async fn lookahead_resumes_at_the_live_edge() {
 #[tokio::test(start_paused = true)]
 async fn lookahead_joins_both_halves_at_the_start() {
 	const PICTURES: u64 = 100;
-	for delay in [Delay::Auto, Delay::Fixed(Duration::from_millis(100))] {
+	for delay in [
+		Delay::Auto { min: None, max: None },
+		Delay::Fixed(Duration::from_millis(100)),
+	] {
 		let origin = moq_tokio::origin::spawn();
 		let (route, catalog) = publish(&origin);
 		let mut rendition = video(&route, &catalog, "video", 360, None);
@@ -1265,12 +1298,12 @@ async fn clean_link(config: Config, count: u64, every: Duration) -> (Vec<(u64, D
 /// How long a mix block is, which is all a pulled read adds to where its audio sounds.
 const BLOCK: Duration = Duration::from_millis(10);
 
-/// `Delay::Auto` over a clean link adds the estimator's target and nothing else: its 40 ms cold
+/// `Delay::Auto { min: None, max: None }` over a clean link adds the estimator's target and nothing else: its 40 ms cold
 /// start, then the 20 ms bucket it settles on, each plus one packet.
 #[tokio::test(start_paused = true)]
 async fn auto_adds_only_the_measured_target() {
 	let mut settings = config(Duration::ZERO);
-	settings.delay = Delay::Auto;
+	settings.delay = Delay::Auto { min: None, max: None };
 	let (heard, read) = clean_link(settings, 500, PACKET_DURATION).await;
 	assert_eq!(heard[0], (0, Duration::from_millis(60)));
 	assert!(heard.len() >= 495, "{} packets", heard.len());
@@ -1280,12 +1313,46 @@ async fn auto_adds_only_the_measured_target() {
 	assert!(read <= BLOCK, "read {read:?} late");
 }
 
+/// An automatic minimum keeps a clean stream buffered at least that far behind its arrivals.
+#[tokio::test(start_paused = true)]
+async fn auto_minimum_holds_a_clean_link() {
+	let mut settings = config(Duration::ZERO);
+	settings.delay = Delay::Auto {
+		min: Some(Duration::from_millis(100)),
+		max: None,
+	};
+	let (heard, _) = clean_link(settings, 120, PACKET_DURATION).await;
+	assert!(heard.len() >= 100, "{} packets", heard.len());
+	for &(index, behind) in &heard[heard.len() / 2..] {
+		assert!(
+			behind >= Duration::from_millis(100),
+			"packet {index} was only {behind:?} behind"
+		);
+	}
+}
+
+/// An automatic maximum keeps a clean stream from growing beyond its configured schedule.
+#[tokio::test(start_paused = true)]
+async fn auto_maximum_caps_a_clean_link() {
+	let max = Duration::from_millis(50);
+	let mut settings = config(Duration::ZERO);
+	settings.delay = Delay::Auto {
+		min: None,
+		max: Some(max),
+	};
+	let (heard, _) = clean_link(settings, 120, PACKET_DURATION).await;
+	assert!(heard.len() >= 100, "{} packets", heard.len());
+	for &(index, behind) in &heard[heard.len() / 2..] {
+		assert!(behind <= max + PACKET_DURATION, "packet {index} was {behind:?} behind");
+	}
+}
+
 /// A reply synthesized six times faster than real time starts at the cold-start target, since no
 /// interval has measured the path when it does.
 #[tokio::test(start_paused = true)]
 async fn a_buffered_burst_starts_at_the_cold_start_target() {
 	let mut settings = config(Duration::ZERO);
-	settings.delay = Delay::Auto;
+	settings.delay = Delay::Auto { min: None, max: None };
 	settings.lookahead = Duration::from_secs(30);
 	let (heard, read) = clean_link(settings, 400, PACKET_DURATION / 6).await;
 	assert_eq!(heard[0], (0, Duration::from_millis(60)));

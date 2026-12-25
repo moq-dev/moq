@@ -85,7 +85,7 @@ fn the_flags_configure_the_player() {
 	assert!(config.select.has_audio());
 
 	let config = parse(&[]).config(moq_video::Output::Cpu, pcm(), None);
-	assert_eq!(config.delay, moq_watch::Delay::Auto);
+	assert_eq!(config.delay, moq_watch::Delay::Auto { min: None, max: None });
 	assert_eq!(config.stretch, moq_audio::playout::DEFAULT_STRETCH);
 	assert_eq!(config.lookahead, moq_watch::Config::new(pcm()).lookahead);
 	assert!(config.select.has_video());
@@ -151,6 +151,25 @@ fn the_delay_defaults_to_the_estimate() {
 	assert_eq!(Delay::Fixed(Duration::from_millis(250)).to_string(), "250ms");
 }
 
+#[test]
+fn automatic_delay_bounds_reach_the_player() {
+	let config = parse(&["--delay-min", "100ms", "--delay-max", "500ms"]).config(
+		moq_video::Output::Cpu,
+		moq_watch::audio::Output::Pcm(Default::default()),
+		None,
+	);
+	assert_eq!(
+		config.delay,
+		moq_watch::Delay::Auto {
+			min: Some(Duration::from_millis(100)),
+			max: Some(Duration::from_millis(500)),
+		}
+	);
+	parse(&["--delay-min", "100ms", "--delay-max", "500ms"])
+		.validate()
+		.unwrap();
+}
+
 /// The playout budget has one spelling because it always controls both
 /// presentation delay and media staleness.
 #[test]
@@ -169,6 +188,13 @@ fn the_delay_is_bounded_by_the_speakers_ring() {
 	assert!(err.contains("--delay must be at most"), "{err}");
 	parse(&["--delay", "10s"]).validate().unwrap();
 	parse(&["--delay", "auto"]).validate().unwrap();
+	for flags in [
+		["--delay", "500ms", "--delay-min", "100ms"].as_slice(),
+		["--delay-min", "500ms", "--delay-max", "100ms"].as_slice(),
+		["--delay-min", "11s"].as_slice(),
+	] {
+		assert!(parse(flags).validate().is_err(), "{flags:?}");
+	}
 }
 
 /// The suffix picks the format, and the flag overrides it.

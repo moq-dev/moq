@@ -289,6 +289,7 @@ impl<O: Output> Playout<O> {
 		let sample_rate = consumer.sample_rate();
 		let layout = consumer.layout();
 		let channels = layout.channels();
+		let clock_cap = presentation.max_bound();
 		let mut stream = Stream {
 			sample_rate,
 			layout,
@@ -360,10 +361,16 @@ impl<O: Output> Playout<O> {
 		// the cushion is silence the sink must hold, and a write ahead of its due
 		// time leads it by the device's latency too.
 		let lead = |delay: Duration, device: Option<Duration>| {
-			latency.max(audible(delay, device).min(reach(device)).max(MIN_LATENCY))
+			latency.max(
+				clock_cap
+					.map_or(audible(delay, device), |max| audible(delay, device).min(max))
+					.min(reach(device))
+					.max(MIN_LATENCY),
+			)
 		};
 
 		let schedule = presentation.consume();
+		let bound_delay = |delay: Duration| clock_cap.map_or(delay, |max| delay.min(max));
 		// The consumer decodes a packet once the sink has room for it. Its playhead is
 		// where the shared clock says the last write sounds, rather than what the sink
 		// is sounding: audio follows that clock, so a raised delay holds media encoded
@@ -404,7 +411,14 @@ impl<O: Output> Playout<O> {
 				.ok()
 				.and_then(|end| presentation.due(end))
 			{
-				Some(at) => sink.due(at),
+				Some(at) => {
+					// An explicit automatic cap can be below the device latency. Shift the
+					// schedule by that constant hardware shortfall, while retaining any
+					// additional lateness for skip and catch-up accounting.
+					let hardware = sink.output_latency().unwrap_or(MIN_LATENCY);
+					let offset = clock_cap.map_or(Duration::ZERO, |_| hardware.saturating_sub(schedule.delay()));
+					sink.due(at.saturating_add(offset))
+				}
 				None => Ok(()),
 			}
 		};
@@ -462,7 +476,7 @@ impl<O: Output> Playout<O> {
 				// Until the first frame publishes the audio target the shared
 				// clock can still be zero. Keep the entire live join on both cursors.
 				let delay = if estimate {
-					seen.max(consumer.delay()).max(latency)
+					bound_delay(seen.max(consumer.delay()).max(latency))
 				} else {
 					seen
 				};
@@ -606,7 +620,7 @@ impl<O: Output> Playout<O> {
 						_ => Duration::ZERO,
 					},
 					item,
-					delay: consumer.delay(),
+					delay: bound_delay(consumer.delay()),
 					queued: consumer.arrival().unwrap_or_else(Instant::now),
 				});
 				if ended {

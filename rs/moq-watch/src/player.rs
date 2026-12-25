@@ -23,15 +23,25 @@ const REACH: Duration = Duration::from_secs(2);
 const UTTERANCES: usize = 256;
 
 /// How far playback trails the live edge.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Delay {
 	/// Follow the larger of the audio and video arrival estimates, so bursty media gets a
 	/// buffer deep enough to play through its bursts.
-	#[default]
-	Auto,
+	Auto {
+		/// The final shared delay never falls below this value.
+		min: Option<Duration>,
+		/// The final shared delay never exceeds this value. Late media can be skipped.
+		max: Option<Duration>,
+	},
 	/// Held at exactly this, which is also video's staleness budget.
 	Fixed(Duration),
+}
+
+impl Default for Delay {
+	fn default() -> Self {
+		Self::Auto { min: None, max: None }
+	}
 }
 
 /// How a [`Player`] plays.
@@ -73,7 +83,7 @@ impl Config {
 	/// and a speaker are read differently, so the caller says which it reads.
 	pub fn new(audio: audio::Output) -> Self {
 		Self {
-			delay: Delay::Auto,
+			delay: Delay::Auto { min: None, max: None },
 			stretch: moq_audio::playout::DEFAULT_STRETCH,
 			lookahead: Duration::ZERO,
 			catalog: None,
@@ -94,17 +104,38 @@ impl Config {
 	/// The fixed playout delay, or `None` to estimate it.
 	pub(crate) fn fixed_delay(&self) -> Option<Duration> {
 		match self.delay {
-			Delay::Auto => None,
+			Delay::Auto { .. } => None,
 			Delay::Fixed(delay) => Some(delay),
 		}
 	}
 
-	/// How long a stalled audio group is waited on before it is skipped: the arrival estimator's
-	/// [`REACH`] under `auto`, or the configured delay plus stretch under a fixed delay,
-	/// extended to cover buffered playback.
+	pub(crate) fn is_auto(&self) -> bool {
+		matches!(self.delay, Delay::Auto { .. })
+	}
+
+	pub(crate) fn min_delay(&self) -> Duration {
+		match self.delay {
+			Delay::Auto { min, .. } => min.unwrap_or_default(),
+			Delay::Fixed(delay) => delay,
+		}
+	}
+
+	pub(crate) fn max_bound(&self) -> Option<Duration> {
+		match self.delay {
+			Delay::Auto { max, .. } => max,
+			Delay::Fixed(delay) => Some(delay),
+		}
+	}
+
+	/// How long a stalled audio group is waited on before it is skipped. An
+	/// automatic maximum uses that cap plus stretch or lookahead, while an
+	/// unbounded automatic delay uses [`REACH`] and its configured minimum.
 	pub(crate) fn max_delay(&self) -> Duration {
 		match self.delay {
-			Delay::Auto => REACH.max(self.lookahead),
+			Delay::Auto { min, max: None } => REACH
+				.max(self.lookahead)
+				.max(min.unwrap_or_default().saturating_add(self.stretch.max(self.lookahead))),
+			Delay::Auto { max: Some(max), .. } => max.saturating_add(self.stretch.max(self.lookahead)),
 			Delay::Fixed(delay) => delay.saturating_add(self.stretch.max(self.lookahead)),
 		}
 	}
@@ -124,6 +155,14 @@ impl Config {
 			return Err(Error::Config(format!(
 				"the delay must be at most {max:?}; it is the depth the speaker buffers"
 			)));
+		}
+		if let Delay::Auto { min, max: bound } = self.delay {
+			if min.is_some_and(|min| min > max) || bound.is_some_and(|bound| bound > max) {
+				return Err(Error::Config(format!("automatic delay bounds must be at most {max:?}")));
+			}
+			if min.zip(bound).is_some_and(|(min, bound)| min > bound) {
+				return Err(Error::Config("automatic delay minimum must not exceed maximum".into()));
+			}
 		}
 		if !self.select.has_video() && !self.select.has_audio() {
 			return Err(Error::Config("the selection leaves out both video and audio".into()));
@@ -465,8 +504,14 @@ impl Player {
 			mixed: mixed.clone(),
 			volume: volume.clone(),
 		};
-		let presentation =
-			moq_mux::sync::Producer::new(config.fixed_delay().unwrap_or_default()).with_lookahead(config.lookahead);
+		let (min, max) = match config.delay {
+			Delay::Auto { min, max } => (min, max),
+			Delay::Fixed(_) => (None, None),
+		};
+		let initial = config.fixed_delay().or(min).unwrap_or_default();
+		let presentation = moq_mux::sync::Producer::new(initial)
+			.with_lookahead(config.lookahead)
+			.with_bounds(min, max);
 		let playhead = Playhead::default();
 		let video = Arc::new(Mutex::new(VecDeque::new()));
 		let drained = Arc::new(tokio::sync::Notify::new());

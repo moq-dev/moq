@@ -94,10 +94,6 @@ Decided 2026-12-24 (maintainer, `/quest-import` of
 
 Public API: breaking widening of `@moq/watch` `Delay` (and `<moq-watch>` `delay` property / `delay-min` & `delay-max` attributes) in `0.23`. Wire: none.
 
-## Required
-
-- [Bounded automatic playback delay in Rust and CLI](/quest/0.22.x/watch-bounded-auto-delay.md) - delivers the Rust and CLI halves so `#13803` closes only after all three surfaces land
-
 ## Closes
 
 - [#13803](https://github.com/moq-dev/moq/issues/13803)

@@ -15,7 +15,8 @@
 //!
 //! Playback trails the reference by the largest target a live track holds
 //! ([`Track::set_delay`]), or by the delay passed to [`Producer::new`] while
-//! none holds one. Give a [`Consumer`] to a presenter: [`Consumer::present_video`]
+//! none holds one, then applies [`Producer::with_bounds`] with its maximum taking
+//! precedence. Give a [`Consumer`] to a presenter: [`Consumer::present_video`]
 //! selects the newest due picture without waiting, so a canvas can repeat its
 //! previous picture. A presenter that sleeps until its next picture is due
 //! reads the [`VideoSchedule`] it sleeps on and wakes when
@@ -63,9 +64,9 @@ struct Clock {
 }
 
 impl Clock {
-	fn new(delay: Duration) -> Self {
+	fn new(delay: Duration, min: Option<Duration>, max: Option<Duration>) -> Self {
 		Self {
-			state: Mutex::new(State::new(delay)),
+			state: Mutex::new(State::new(delay, min, max)),
 			changed: Default::default(),
 		}
 	}
@@ -243,6 +244,10 @@ struct Window {
 struct State {
 	/// How far behind the reference playback runs while no track holds a target.
 	delay: Duration,
+	/// Optional lower bound for the shared delay.
+	min: Option<Duration>,
+	/// Optional upper bound for the shared delay and network estimate.
+	max: Option<Duration>,
 	/// Each live track's hold, by its [`Id`].
 	parts: HashMap<Id, Part>,
 	/// The [`Id`] the next track takes.
@@ -254,9 +259,11 @@ struct State {
 }
 
 impl State {
-	fn new(delay: Duration) -> Self {
+	fn new(delay: Duration, min: Option<Duration>, max: Option<Duration>) -> Self {
 		Self {
 			delay,
+			min,
+			max,
 			parts: HashMap::new(),
 			next: 0,
 			left: None,
@@ -276,7 +283,8 @@ impl State {
 	/// How far behind the reference playback runs.
 	fn delay(&self) -> Duration {
 		let reference = self.reference();
-		self.parts
+		let delay = self
+			.parts
 			.values()
 			.filter_map(|part| {
 				let delay = part.delay?;
@@ -297,15 +305,19 @@ impl State {
 				Some(explicit.max(inferred))
 			})
 			.max()
-			.unwrap_or(self.delay)
+			.unwrap_or(self.delay);
+		let delay = self.min.map_or(delay, |min| delay.max(min));
+		self.max.map_or(delay, |max| delay.min(max))
 	}
 
 	fn network(&self) -> Duration {
-		self.parts
+		let network = self
+			.parts
 			.values()
 			.filter_map(|part| part.delay.map(|delay| delay.network))
 			.max()
-			.unwrap_or(self.delay)
+			.unwrap_or(self.delay);
+		self.max.map_or(network, |max| network.min(max))
 	}
 
 	/// Hold a place for a new track, returning its [`Id`].
@@ -580,9 +592,9 @@ impl Track {
 
 	/// Ask playback to trail the reference by at least `delay`, reporting
 	/// whether that moved the schedule. Playback holds the largest target any
-	/// live track asks for. An observed inter-track offset can raise that
-	/// target up to [`crate::container::DELAY_MAX`]. Hold a fixed target on
-	/// a separate track without arrivals.
+	/// live track asks for before applying the producer bounds. An observed
+	/// inter-track offset can raise that target up to [`crate::container::DELAY_MAX`].
+	/// Hold a fixed target on a separate track without arrivals.
 	pub fn set_delay(&self, delay: Delay) -> bool {
 		self.update_delay(delay, None)
 	}
@@ -669,7 +681,7 @@ pub struct Consumer {
 impl Producer {
 	/// Create a broadcast clock that trails the reference by `delay` while no track holds a target.
 	pub fn new(delay: Duration) -> Self {
-		let clock = Arc::new(Clock::new(delay));
+		let clock = Arc::new(Clock::new(delay, None, None));
 		Self {
 			lookahead: Duration::ZERO,
 			clock: clock.clone(),
@@ -685,9 +697,32 @@ impl Producer {
 		self
 	}
 
+	/// Clamp the shared playout delay to optional bounds. The maximum wins when
+	/// the bounds conflict and also overrides a track's larger target.
+	#[must_use]
+	pub fn with_bounds(self, min: Option<Duration>, max: Option<Duration>) -> Self {
+		{
+			let mut state = self.clock.state.lock().unwrap();
+			let before = state.delay();
+			state.min = min;
+			state.max = max;
+			let after = state.delay();
+			if before != after {
+				drop(state);
+				self.clock.wake();
+			}
+		}
+		self
+	}
+
 	/// How far tracks may arrive early. Defaults to zero for live playback.
 	pub fn lookahead(&self) -> Duration {
 		self.lookahead
+	}
+
+	/// The optional maximum shared delay, if configured with [`Self::with_bounds`].
+	pub fn max_bound(&self) -> Option<Duration> {
+		self.clock.state.lock().unwrap().max
 	}
 
 	/// Replace this producer with a new broadcast clock and switch readers to it.
@@ -695,7 +730,11 @@ impl Producer {
 	/// Previous clones and tracks retain their old broadcast's clock.
 	#[must_use = "use the returned producer for the replacement broadcast"]
 	pub fn reset(self, delay: Duration) -> Self {
-		let clock = Arc::new(Clock::new(delay));
+		let (min, max) = {
+			let state = self.clock.state.lock().unwrap();
+			(state.min, state.max)
+		};
+		let clock = Arc::new(Clock::new(delay, min, max));
 		// Wake the clock readers followed, which is not this handle's own when a
 		// stale clone resets, and only after the swap so they find the new one.
 		let replaced = std::mem::replace(&mut *self.current.lock().unwrap(), clock.clone());

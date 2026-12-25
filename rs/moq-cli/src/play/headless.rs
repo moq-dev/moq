@@ -105,6 +105,8 @@ mod tests {
 			vaapi_device: None,
 			v4l2_decoder: None,
 			delay: super::super::args::Delay::Auto,
+			delay_min: None,
+			delay_max: None,
 			stretch: std::time::Duration::from_millis(200).into(),
 			lookahead: std::time::Duration::ZERO.into(),
 			select: crate::subscribe::SelectArgs {
@@ -137,6 +139,8 @@ mod tests {
 			vaapi_device: None,
 			v4l2_decoder: None,
 			delay: super::super::args::Delay::Auto,
+			delay_min: None,
+			delay_max: None,
 			stretch: std::time::Duration::from_millis(200).into(),
 			lookahead: std::time::Duration::ZERO.into(),
 			select: crate::subscribe::SelectArgs {
@@ -172,6 +176,8 @@ mod tests {
 			vaapi_device: None,
 			v4l2_decoder: None,
 			delay: super::super::args::Delay::Auto,
+			delay_min: None,
+			delay_max: None,
 			stretch: std::time::Duration::from_millis(200).into(),
 			lookahead: std::time::Duration::ZERO.into(),
 			select: crate::subscribe::SelectArgs {
