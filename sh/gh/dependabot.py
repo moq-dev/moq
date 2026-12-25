@@ -176,7 +176,7 @@ def handoff_message(pr_number: str, pr_head: str, pr_url: str, workflow_paths: t
     joined = ", ".join(workflow_paths)
     return (
         f"Writer handoff required: PR #{pr_number} ({pr_head}) edits workflow files ({joined}); "
-        "moq-bot lacks workflows permission, so automatic landing is skipped. "
+        "this job's token omits workflows permission, so automatic landing is skipped. "
         f"After review, a maintainer can run: quest merge {pr_url} --land {pr_head}"
     )
 

@@ -68,6 +68,9 @@ jobs:
           # Only what release-plz needs: push the release branch and tags, and open the PR.
           permission-contents: write
           permission-pull-requests: write
+          # GitHub refuses to create a ref whose workflow files differ from the default
+          # branch's without this, and `release` usually lags `main`'s.
+          permission-workflows: write
 
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
