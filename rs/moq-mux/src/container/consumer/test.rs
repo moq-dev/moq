@@ -35,10 +35,7 @@ fn media(micros: u64, payload: Bytes) -> Frame {
 
 /// The subscription a consumer still reads.
 fn subscribed<F: ContainerTrait>(consumer: &Consumer<F>) -> &moq_net::track::Ordered {
-	match &consumer.reader {
-		Reader::Reading(track) | Reader::Failed(track, _) => track,
-		Reader::Ended | Reader::Lost => panic!("the reader ended"),
-	}
+	&consumer.phase.feed().expect("the reader ended").track
 }
 
 fn starts<F: ContainerTrait>(consumer: &Consumer<F>) -> Start {
@@ -119,7 +116,7 @@ struct Setup {
 	/// What happens before the subscription.
 	before: String,
 	subscription: Subscription,
-	playout: Option<Playout>,
+	delivery: Option<Delivery>,
 	delay: Option<Delay>,
 	/// The consumer's own max delay, with the transport handing over every group, so that only the
 	/// consumer skips. Both enforce one budget normally, which saves bandwidth.
@@ -138,7 +135,7 @@ fn local(kind: Kind, subscription: impl Into<Subscription>) -> Setup {
 		received: false,
 		before: String::new(),
 		subscription: subscription.into(),
-		playout: None,
+		delivery: None,
 		delay: None,
 		skips: None,
 		max_buffer: None,
@@ -179,12 +176,14 @@ impl Setup {
 		}
 	}
 
-	/// Read as a [`Playout`] of `delay` and `warmup` ms does.
+	/// Read as a [`Delivery`] of `delay` and `warmup` ms does.
 	fn playing(self, delay: Delay, warmup: u64) -> Self {
-		let playout = Playout::new(delay, ms(warmup));
+		let delivery = Delivery::from(delay)
+			.with_warmup(ms(warmup))
+			.with_ranges(self.subscription.ranges);
 		Self {
-			subscription: playout.subscription(self.subscription),
-			playout: Some(playout),
+			subscription: delivery.subscription(),
+			delivery: Some(delivery),
 			..self
 		}
 	}
@@ -206,8 +205,8 @@ impl Setup {
 	fn consumer(&self, track: moq_net::track::Subscriber) -> Consumer<Wire> {
 		let wire = self.wire();
 		let control = track.control();
-		let mut consumer = match self.playout {
-			Some(playout) => playout.consumer(track, wire),
+		let mut consumer = match &self.delivery {
+			Some(delivery) => delivery.consumer(track, wire),
 			None => Consumer::new(track, wire),
 		};
 		if let Some(delay) = self.delay {
@@ -1254,7 +1253,7 @@ async fn a_gap_reaching_past_the_join_folds_no_backlog() {
 		let mut rig = Rig::new(&setup, "f0.15").await;
 		assert_eq!(rig.run("f0.15 r").await, ["0.15"]);
 		// Where the publisher stood as the subscription began.
-		rig.reader().joined = Some(joined);
+		rig.reader().feed().joined = Some(joined);
 		let start = kio::clock::now();
 		// The groups at 20 and 40 ms wait unread until their successors landed a budget ago.
 		rig.run("f20 ~10 f40 f60 ~2001 f80").await;
@@ -1302,7 +1301,7 @@ async fn the_join_is_the_largest_at_the_answer() {
 		reader.read().await.unwrap(),
 		Some(Read::Frame { group: 0, .. })
 	));
-	assert_eq!(reader.joined, Some(0));
+	assert_eq!(reader.joined(), Some(0));
 
 	let newest = Setup {
 		newest: true,
@@ -1343,8 +1342,8 @@ fn a_subscription_states_no_min() {
 	] {
 		let delay = delay(min, max);
 		assert_eq!(delay.subscription(all()).ranges[0].start, plain, "{delay:?}");
-		let playout = Playout::new(delay, ms(warmup));
-		assert_eq!(playout.subscription(all()).ranges[0].start, played, "{playout:?}");
+		let delivery = Delivery::from(delay).with_warmup(ms(warmup));
+		assert_eq!(delivery.subscription().ranges[0].start, played, "{delivery:?}");
 	}
 }
 
@@ -1355,9 +1354,9 @@ async fn a_playout_skips_at_its_max_delay_alone() {
 	let consumer = |delay, warmup, max_age| {
 		let info = hang::container::track_info(hang::catalog::PRIORITY.audio).with_max_age(ms(max_age));
 		let track = moq_net::broadcast::Info::new().produce().create_track("test", info);
-		let playout = Playout::new(delay, warmup);
-		let subscriber = track.unwrap().subscribe(playout.subscription(all()));
-		playout.consumer(subscriber, Wire::legacy(Kind::Data))
+		let delivery = Delivery::from(delay).with_warmup(warmup);
+		let subscriber = track.unwrap().subscribe(delivery.subscription());
+		delivery.consumer(subscriber, Wire::legacy(Kind::Data))
 	};
 	let live = |max| Start::Live {
 		min: None,

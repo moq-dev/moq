@@ -52,7 +52,7 @@ pub mod raw;
 pub(crate) mod rotation;
 pub mod ts;
 
-pub use consumer::{Consumer, DELAY_MAX, Delay, Playout};
+pub use consumer::{Consumer, DELAY_MAX, Delay, Delivery, Subscribing};
 pub use group::GroupConsumer;
 pub(crate) use input::Input;
 pub use join::Join;

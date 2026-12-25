@@ -661,6 +661,23 @@ impl Binding {
 		self.open(move |broadcast| Ok(broadcast.track(&name)?.subscribe(subscription.clone()).into_inner()))
 	}
 
+	/// Subscribe to media track `name` of the bound broadcast and decode it as `format`, both at
+	/// `delivery`, as [`container::Consumer::subscribe`](crate::container::Consumer::subscribe) does
+	/// but opened through [`open`](Self::open).
+	pub fn media<F: crate::container::Container + Clone + Send + 'static>(
+		&self,
+		name: &str,
+		format: F,
+		delivery: impl Into<crate::container::Delivery>,
+	) -> kio::Pending<Open<crate::container::Subscribing<F>>> {
+		let name = name.to_string();
+		let delivery = delivery.into();
+		self.open(move |broadcast| {
+			let track = broadcast.track(&name)?;
+			Ok(crate::container::Consumer::subscribe(&track, format.clone(), delivery.clone()).into_inner())
+		})
+	}
+
 	/// Ready once the bound broadcast closes for good, or never resolved.
 	///
 	/// A provisional pin closing asks the origin for its path again, as a cold claim's broadcast

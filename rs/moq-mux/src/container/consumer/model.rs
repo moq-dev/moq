@@ -1,7 +1,7 @@
 //! Interleave publisher streams with reads. Drain each replay to Pending or EOF
 //! to catch stalls even at prefixes where no further read is scheduled.
 //! Separate the order, hole, expiry and startup cases to bound the search.
-use crate::container::{Container, Delay, Frame, Kind, Playout, Read, Writer};
+use crate::container::{Container, Delay, Delivery, Frame, Kind, Read, Writer};
 use moq_net::{Timestamp, frame, track};
 use std::{task::Poll, time::Duration};
 
@@ -188,9 +188,10 @@ impl klaw::History for Case {
 				_ => (0, 500, 0),
 			};
 			let ms = Duration::from_millis;
-			let playout = Playout::new(Delay::default().with_min(ms(min)).with_max(ms(max)), ms(warmup));
+			let delay = Delay::default().with_min(ms(min)).with_max(ms(max));
+			let delivery = Delivery::from(delay).with_warmup(ms(warmup));
 			// Keep all groups available to the mux even when its own startup budget is small.
-			let mut reader = playout.consumer(track.subscribe(track::Subscription::from(track::Range::ALL)), Video);
+			let mut reader = delivery.consumer(track.subscribe(track::Subscription::from(track::Range::ALL)), Video);
 			let requests = track.requests();
 			requests.skip_groups(1..if matches!(self, Self::Hole) { 50 } else { 100 });
 			if matches!(self, Self::Hole) {
