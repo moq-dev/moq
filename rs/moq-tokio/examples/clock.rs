@@ -91,7 +91,7 @@ async fn main() -> anyhow::Result<()> {
 			// before the close below runs), so the broadcast is always closed.
 			let result = tokio::select! {
 				res = reconnect.closed() => res.map_err(Into::into),
-				_ = clock.run() => Ok(()),
+				res = clock.run() => res,
 			};
 
 			// End the broadcast on exit.
@@ -135,7 +135,7 @@ async fn main() -> anyhow::Result<()> {
 					},
 					res = reconnect.closed() => return Ok(res?),
 					// Drops the previous subscriber on each new announce.
-					Some(res) = async { Some(clock.take()?.run().await) } => res.context("clock error")?,
+					Some(res) = async { Some(clock.take()?.run(|time| println!("{time}")).await) } => res.context("clock error")?,
 				}
 			}
 		}
@@ -198,45 +198,26 @@ impl Publisher {
 
 		loop {
 			// A group starts at its first frame, the minute's base, in the track's milliseconds.
-			let segment = self
+			let mut group = self
 				.track
 				.append_group(Frame::new(Timestamp::from_millis(millis(now)?)?, format_minute(now)))?;
 
-			tokio::spawn(async move {
-				if let Err(err) = Self::send_segment(segment, now).await {
-					tracing::warn!("failed to send minute: {:?}", err);
-				}
-			});
+			let end = next_minute(now);
+			while now < end {
+				let seconds = format!("{:02}", now.as_secs() % 60);
+				group.write_frame(Frame::new(Timestamp::from_millis(millis(now)?)?, seconds))?;
 
-			let next = next_minute(now);
-			kio::clock::sleep(next - now).await;
+				let next = next_second(now);
+				kio::clock::sleep(next - now).await;
 
-			now = next; // just assume we didn't undersleep
-		}
-	}
-
-	async fn send_segment(mut segment: group::Producer, mut now: Duration) -> anyhow::Result<()> {
-		// The next minute's group starts on the minute, so this one ends there.
-		let end = next_minute(now);
-
-		loop {
-			let seconds = format!("{:02}", now.as_secs() % 60);
-			segment.write_frame(Frame::new(Timestamp::from_millis(millis(now)?)?, seconds))?;
-
-			kio::clock::sleep(next_second(now) - now).await;
-
-			// Get the current time again to check if we overslept
-			let actual = unix_now();
-			if next_minute(actual) != end {
-				break;
+				// Read the time again in case we overslept, but never publish a second twice.
+				now = unix_now().max(next);
 			}
 
-			now = actual;
+			// End the group where the next one starts, and before starting it: a live subscriber
+			// gives up on a group still open once a newer one exists.
+			group.finish_at(millis(now)?)?;
 		}
-
-		segment.finish_at(millis(end)?)?;
-
-		Ok(())
 	}
 }
 
@@ -249,22 +230,118 @@ impl Subscriber {
 		Self { track }
 	}
 
-	async fn run(mut self) -> anyhow::Result<()> {
-		while let Some(mut group) = self.track.recv_group().await? {
-			let base = group
-				.read_frame()
-				.await
-				.context("failed to get first object")?
-				.context("empty group")?;
-
-			let base = String::from_utf8_lossy(&base.payload);
-
-			while let Some(object) = group.read_frame().await? {
-				let str = String::from_utf8_lossy(&object.payload);
-				println!("{base}{str}");
+	/// Pass each time to `show` until the track ends.
+	async fn run(mut self, mut show: impl FnMut(&str)) -> anyhow::Result<()> {
+		while let Some(group) = self.track.recv_group().await? {
+			// A group can fail alone, such as when a newer one supersedes it before its end
+			// arrives. `recv_group` reports the track's own end or error.
+			if let Err(err) = Self::read_group(group, &mut show).await {
+				tracing::warn!(?err, "failed to read minute");
 			}
 		}
 
 		Ok(())
+	}
+
+	async fn read_group(mut group: group::Consumer, show: &mut impl FnMut(&str)) -> anyhow::Result<()> {
+		let base = group
+			.read_frame()
+			.await
+			.context("failed to get first object")?
+			.context("empty group")?;
+
+		let base = String::from_utf8_lossy(&base.payload);
+
+		while let Some(object) = group.read_frame().await? {
+			let seconds = String::from_utf8_lossy(&object.payload);
+			show(&format!("{base}{seconds}"));
+		}
+
+		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod test {
+	use super::*;
+	use futures::FutureExt;
+	use kio::clock::sim;
+
+	/// 2026-12-25 15:49:58 UTC, two seconds before a rollover.
+	const START: Duration = Duration::from_secs(1_798_213_798);
+
+	fn create_track() -> (origin::Route, track::Producer) {
+		let route = moq_tokio::origin::spawn()
+			.route("clock", origin::RouteOptions::hidden())
+			.unwrap();
+		let info = track::Info::default().with_timescale(Timescale::MILLI);
+		let track = route.broadcast().create_track("seconds", info).unwrap();
+		(route, track)
+	}
+
+	/// Each minute has already ended cleanly when the next one starts.
+	#[test]
+	fn publisher_finishes_each_minute_before_the_next() {
+		sim::run(async {
+			sim::step_wall(Wall::from_unix_secs(START.as_secs()));
+			let (_route, track) = create_track();
+			let mut subscriber = track.subscribe(None);
+
+			let read = async {
+				let mut minute = subscriber.recv_group().await.unwrap().unwrap();
+				subscriber.recv_group().await.unwrap().unwrap();
+
+				let mut frames = Vec::new();
+				while let Some(frame) = minute
+					.read_frame()
+					.now_or_never()
+					.expect("the minute is still open")
+					.unwrap()
+				{
+					frames.push(frame.payload);
+				}
+				assert_eq!(frames, ["2026-12-25 15:49:", "58", "59"]);
+			};
+
+			tokio::select! {
+				res = Publisher::new(track).run() => panic!("the publisher exited: {res:?}"),
+				_ = read => {}
+			}
+		});
+	}
+
+	/// A minute superseded while still open costs the subscriber that minute's tail, not the track.
+	#[test]
+	fn subscriber_survives_a_superseded_minute() {
+		sim::run(async {
+			sim::step_wall(Wall::from_unix_secs(START.as_secs()));
+			let (_route, track) = create_track();
+			let subscriber = Subscriber::new(track.subscribe(None));
+
+			let publish = async {
+				let base = Timestamp::from_millis(millis(START).unwrap()).unwrap();
+				let mut stale = track.append_group(Frame::new(base, format_minute(START))).unwrap();
+				stale.write_frame(Frame::new(base, "58")).unwrap();
+				kio::clock::sleep(SECOND * 2).await;
+
+				// Rolls over without ending the old minute, whose end then never arrives in time.
+				let publisher = Publisher::new(track);
+				tokio::select! {
+					res = publisher.run() => panic!("the publisher exited: {res:?}"),
+					_ = kio::clock::sleep(SECOND * 3 / 2) => {}
+				}
+				drop(stale);
+			};
+
+			let mut times = Vec::new();
+			tokio::select! {
+				res = subscriber.run(|time| times.push(time.to_string())) => panic!("the subscriber exited: {res:?}"),
+				_ = publish => {}
+			}
+			assert_eq!(
+				times,
+				["2026-12-25 15:49:58", "2026-12-25 15:50:00", "2026-12-25 15:50:01"]
+			);
+		});
 	}
 }

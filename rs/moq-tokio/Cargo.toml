@@ -146,6 +146,11 @@ toml = { workspace = true }
 tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 
+# Its tests cross a minute rollover on the simulator.
+[[example]]
+name = "clock"
+test = true
+
 # Stream fanout through the driver on localhost, swept over streams per connection.
 [[bench]]
 name = "fanout"
