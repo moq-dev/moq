@@ -18,7 +18,7 @@
 //! Without it, the sans-IO router, poll traits, and core types compile without a
 //! native runtime.
 //!
-//! The private `_kixel` feature adds the `link` and `stream` modules, which run the unpublished
+//! The private `_kixel` feature adds the `link`, `stream`, and `datagram` modules, which run the unpublished
 //! `kixel-00-wip` protocol. They are exempt from semver outside the moq crates: any release may break other users of them.
 
 #![warn(missing_docs)]
@@ -26,6 +26,11 @@
 
 pub mod auth;
 pub mod clock;
+#[cfg(feature = "_kixel")]
+pub mod datagram;
+#[cfg(not(feature = "_kixel"))]
+#[expect(dead_code, unused_imports, reason = "only `_kixel` exposes it")]
+mod datagram;
 mod few;
 #[cfg(any(test, feature = "_fuzz"))]
 pub mod fuzz;

@@ -50,6 +50,39 @@ pub enum Role {
 	Mesh,
 }
 
+impl Role {
+	/// What the peer dials, once its grant is known to cover the path: the next hop's to route,
+	/// below `root`.
+	pub(crate) fn admit(&self, root: &Path, header: wire::Dial) -> Result<Dial, RefuseCode> {
+		let said = header.metadata.map_err(|_| RefuseCode::INVALID_METADATA)?;
+		let metadata = match (self, said) {
+			(Self::Relay(_), Some(_)) => return Err(RefuseCode::UNAUTHORIZED),
+			(Self::Relay(lookup), None) => lookup(&header.path).ok_or(RefuseCode::UNAUTHORIZED)?,
+			(Self::Client | Self::Mesh, said) => said.unwrap_or_default(),
+		};
+		Ok(Dial {
+			path: root.join(&header.path).map_err(|_| RefuseCode::UNROUTABLE)?,
+			identity: header.identity,
+			node: header.node,
+			protocol: header.protocol,
+			metadata,
+		})
+	}
+
+	/// What the peer is sent for `dial`, whose path is `path` in the peer's own paths. `None` when
+	/// the link may not carry it: a client passes on nobody else's.
+	pub(crate) fn header(&self, path: Path, dial: &Dial, own: bool) -> Option<wire::Dial> {
+		let client = matches!(self, Self::Client);
+		(own || !client).then(|| wire::Dial {
+			path,
+			identity: dial.identity.clone(),
+			node: dial.node,
+			protocol: dial.protocol.clone(),
+			metadata: Ok((!client).then(|| dial.metadata.clone())),
+		})
+	}
+}
+
 impl std::fmt::Debug for Role {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.write_str(match self {
@@ -453,20 +486,20 @@ struct Leg<S: Session> {
 }
 
 /// What this relay logs of a tunnel, once however many links it crosses here.
-struct Trace {
+pub(crate) struct Trace {
 	dial: Dial,
 	opened: bool,
 }
 
 impl Trace {
-	fn new(dial: &Dial) -> Self {
+	pub fn new(dial: &Dial) -> Self {
 		Self {
 			dial: dial.clone(),
 			opened: false,
 		}
 	}
 
-	fn open(&mut self) {
+	pub fn open(&mut self) {
 		self.opened = true;
 		let Dial {
 			path,
@@ -630,39 +663,16 @@ impl<S: Session> Leg<S> {
 		if !self.cover(Covered::Dial(header.path.clone())) {
 			return Err(RefuseCode::UNAUTHORIZED);
 		}
-		let said = header.metadata.map_err(|_| RefuseCode::INVALID_METADATA)?;
-		let metadata = match (&self.shared.config.role, said) {
-			(Role::Relay(_), Some(_)) => return Err(RefuseCode::UNAUTHORIZED),
-			(Role::Relay(lookup), None) => lookup(&header.path).ok_or(RefuseCode::UNAUTHORIZED)?,
-			(Role::Client | Role::Mesh, said) => said.unwrap_or_default(),
-		};
-		let path = (self.shared.exit.root.join(&header.path)).map_err(|_| RefuseCode::UNROUTABLE)?;
-		Ok(Dial {
-			path,
-			identity: header.identity,
-			node: header.node,
-			protocol: header.protocol,
-			metadata,
-		})
+		self.shared.config.role.admit(&self.shared.exit.root, header)
 	}
 
 	/// The DIAL the peer is sent for `dial`, unless the link may not carry it.
 	fn header(&mut self, dial: &Dial, own: bool) -> Option<Bytes> {
-		let client = matches!(self.shared.config.role, Role::Client);
-		if client && !own {
-			return None;
-		}
 		let path = dial.path.strip_prefix(&self.shared.exit.root)?;
-		if !self.cover(Covered::Accept(path.clone())) {
+		let header = self.shared.config.role.header(path.clone(), dial, own)?;
+		if !self.cover(Covered::Accept(path)) {
 			return None;
 		}
-		let header = wire::Dial {
-			path,
-			identity: dial.identity.clone(),
-			node: dial.node,
-			protocol: dial.protocol.clone(),
-			metadata: Ok((!client).then(|| dial.metadata.clone())),
-		};
 		let mut out = wire::Encoder::default();
 		out.varint(Service::Stream.id());
 		out.bytes(&header.to_vec().ok()?);

@@ -21,7 +21,7 @@ use crate::{
 	tls::PeerIdentity,
 };
 use kixel_net::{
-	Prefixes,
+	Prefixes, datagram,
 	link::{Attach, CloseCode, Control, Service},
 	stream::{self, Switch},
 	transport::{Address, poll},
@@ -66,8 +66,11 @@ impl Config {
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct Services {
-	/// 1:1 byte-stream tunnels, or `None` for MoQ alone.
+	/// 1:1 byte-stream tunnels, or `None` for none.
 	pub tunnels: Option<Tunnels>,
+	/// 1:1 datagram flows, or `None` for none. A link whose transport carries no datagrams goes
+	/// without.
+	pub datagrams: Option<Datagrams>,
 }
 
 impl Services {
@@ -75,6 +78,26 @@ impl Services {
 	pub fn with_tunnels(mut self, tunnels: Tunnels) -> Self {
 		self.tunnels = Some(tunnels);
 		self
+	}
+
+	/// Carry `datagrams` too, whose peer may dial and accept wherever that of any
+	/// [`tunnels`](Self::tunnels) may: a grant does not tell the two apart, so one link refuses to
+	/// start with both unless they say the same.
+	pub fn with_datagrams(mut self, datagrams: Datagrams) -> Self {
+		self.datagrams = Some(datagrams);
+		self
+	}
+
+	/// Where the peer may dial and accept, for either service.
+	fn rights(&self) -> Result<Option<(&Prefixes, &Prefixes)>, stream::Error> {
+		let tunnels = self.tunnels.as_ref().map(|tunnels| (&tunnels.dial, &tunnels.accept));
+		let datagrams = (self.datagrams.as_ref()).map(|datagrams| (&datagrams.dial, &datagrams.accept));
+		match (tunnels, datagrams) {
+			(Some(tunnels), Some(datagrams)) if tunnels != datagrams => Err(stream::Error::Invalid(
+				"tunnels and datagrams that let the peer dial or accept at different paths",
+			)),
+			(tunnels, datagrams) => Ok(tunnels.or(datagrams)),
+		}
 	}
 
 	/// What a peer that may send `connection` bytes in all may send on each bidirectional stream
@@ -96,9 +119,15 @@ impl Services {
 		}
 		if let Some(tunnels) = &self.tunnels {
 			config = tunnels.attach(config);
+		}
+		let datagrams = (self.datagrams.as_ref()).filter(|_| poll::Session::max_datagram_size(&session) > 0);
+		if let Some(datagrams) = datagrams {
+			config = datagrams.attach(config);
+		}
+		if let Some((dial, accept)) = self.rights()? {
 			let grant = config.grant.get_or_insert_default();
-			grant.dial = tunnels.dial.clone();
-			grant.accept = tunnels.accept.clone();
+			grant.dial = dial.clone();
+			grant.accept = accept.clone();
 		}
 
 		let _runtime = crate::runtime::enter();
@@ -107,11 +136,15 @@ impl Services {
 		// All of it is there before the peer is heard, whose claims are dialed through at once.
 		let tunnels = self.tunnels.as_ref().map(|tunnels| tunnels.start(&link, now));
 		let tunnels = tunnels.transpose()?;
+		let datagrams = datagrams.map(|datagrams| datagrams.start(&link)).transpose()?;
 		let (moq, moq_driver) = service.start(&link, now)?;
 		run(driver, None);
 		crate::client::drive(moq_driver);
 		if let Some(tunnels) = tunnels {
-			carry(tunnels, link.control());
+			carry(tunnels.run(), link.control());
+		}
+		if let Some(datagrams) = datagrams {
+			carry(datagrams.run(), link.control());
 		}
 		Ok(moq)
 	}
@@ -181,11 +214,73 @@ impl Tunnels {
 	}
 }
 
-/// Run a link's tunnels in the background until it closes, which a panic does.
-fn carry(tunnels: stream::Driver<Session>, link: Control) {
+/// The 1:1 datagram flows a link carries, by the [`kixel_net::datagram`] service.
+///
+/// Only a transport that carries datagrams takes them: [`attach`](Self::attach) them to no other.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Datagrams {
+	/// Connects them to every other this end carries, dials, or accepts.
+	pub switch: datagram::Switch,
+	/// How the link shares what it knows, over the [`switch`](Self::switch)'s own node.
+	pub attach: Attach,
+	/// What the two ends are to each other, and how much one flow may hold.
+	pub config: datagram::Config,
+	/// Where the peer of a link this end dials may dial, below its [root](Attach::with_root).
+	pub dial: Prefixes,
+	/// Where the peer of a link this end dials may accept, as for [`dial`](Self::dial).
+	pub accept: Prefixes,
+}
+
+impl Datagrams {
+	/// Carry them through `switch` as `config` says, letting the peer dial and accept nowhere.
+	pub fn new(switch: datagram::Switch, config: datagram::Config) -> Self {
+		Self {
+			attach: Attach::new(switch.node().clone()),
+			switch,
+			config,
+			dial: Prefixes::default(),
+			accept: Prefixes::default(),
+		}
+	}
+
+	/// Replace how the link shares what it knows, which must be over the switch's own node.
+	pub fn with_attach(mut self, attach: Attach) -> Self {
+		self.attach = attach;
+		self
+	}
+
+	/// Let the peer of a link this end dials dial flows at or below `prefixes`.
+	pub fn with_dial(mut self, prefixes: impl Into<Prefixes>) -> Self {
+		self.dial = prefixes.into();
+		self
+	}
+
+	/// Let the peer of a link this end dials accept flows at or below `prefixes`.
+	pub fn with_accept(mut self, prefixes: impl Into<Prefixes>) -> Self {
+		self.accept = prefixes.into();
+		self
+	}
+
+	/// Have a link that runs as `config` says carry them too, once [started](Self::start).
+	pub fn attach(&self, config: kixel_net::link::Config) -> kixel_net::link::Config {
+		config.with_service(Service::Datagram, self.attach.clone())
+	}
+
+	/// Carry them over `link`, whose config they were [attached](Self::attach) to, while the driver
+	/// runs.
+	pub fn start<S: poll::Session>(&self, link: &kixel_net::link::Link<S>) -> crate::Result<datagram::Driver<S>> {
+		let service = (link.service(Service::Datagram)).ok_or(kixel_net::link::Error::NotSupported)?;
+		let (_, driver) = self.switch.attach(&service, self.config.clone())?;
+		Ok(driver)
+	}
+}
+
+/// Run a service of a link in the background until the link closes, which a panic does.
+fn carry(service: impl Future<Output = ()> + Send + 'static, link: Control) {
 	crate::runtime::Spawner::current().spawn(
 		async move {
-			if crate::panic::isolate(tunnels.run()).await.is_none() {
+			if crate::panic::isolate(service).await.is_none() {
 				link.close(CloseCode::INTERNAL_ERROR, "panicked");
 			}
 		}

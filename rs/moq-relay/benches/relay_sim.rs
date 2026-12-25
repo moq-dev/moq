@@ -25,6 +25,9 @@
 //! - `tunnel_bulk`: bulk tunnels sharing one bufferbloated link with an interactive one, half of
 //!   them unread until the rest are done, swept over the tunnels and the bytes in each. Every
 //!   byte must arrive.
+//! - `flow_load`: datagram flows across two relays to a client behind a bufferbloated link, beside
+//!   an interactive tunnel, swept over the flows and the share of the link they offer. Half of it
+//!   must arrive whole; twice it records what is lost, and what is left for the tunnel.
 //!
 //! Beside swole's compute and memory measures, each call records the shared
 //! [`simulation::Outcomes`] and its own counters. A call returns the relays' clusters, so
@@ -1415,11 +1418,12 @@ mod listed {
 }
 
 mod tunnels {
-	//! 1:1 byte streams between clients of a chain of relays.
+	//! 1:1 byte streams and datagrams between clients of a chain of relays.
 
 	use super::*;
 	use bytes::Bytes;
 	use kixel_net::{
+		datagram,
 		link::{Attach, Service},
 		stream::{self, Acceptor, Claim, Dial, Port, RecvStream, SendStream, Switch},
 		transport::poll::{RecvStream as _, SendStream as _},
@@ -1432,10 +1436,12 @@ mod tunnels {
 		Fixture { case, tls: identity() }
 	}
 
-	/// A client that opens and accepts tunnels.
+	/// A client that opens and accepts tunnels and flows.
 	struct End {
 		switch: Switch,
 		port: Port,
+		flows: datagram::Switch,
+		flow_port: datagram::Port,
 		_link: moq_tokio::link::Link,
 		_client: moq_tokio::Client,
 	}
@@ -1492,9 +1498,12 @@ mod tunnels {
 			let dialed = client.link(relay.url(), Default::default()).await.expect("dial");
 			let (switch, timers) = Switch::new(None, kio::clock::now());
 			drop(kio::clock::sim::spawn(async move { match timers.run().await {} }));
+			let (flows, timers) = datagram::Switch::new(None, kio::clock::now());
+			drop(kio::clock::sim::spawn(async move { match timers.run().await {} }));
 			let config = kixel_net::link::Config::new()
 				.with_grant(moq_net::auth::Grant::tunnel())
-				.with_service(Service::Stream, Attach::new(switch.node().clone()));
+				.with_service(Service::Stream, Attach::new(switch.node().clone()))
+				.with_service(Service::Datagram, Attach::new(flows.node().clone()));
 			let link = dialed.start(config).expect("link");
 			let service = link.service(Service::Stream).expect("attached above");
 			let config = stream::Config::new(stream::Role::Client);
@@ -1502,10 +1511,16 @@ mod tunnels {
 				.attach(&service, config, kio::clock::now())
 				.expect("this switch's link");
 			drop(kio::clock::sim::spawn(driver.run()));
+			let service = link.service(Service::Datagram).expect("attached above");
+			let config = datagram::Config::new(stream::Role::Client);
+			let (flow_port, driver) = flows.attach(&service, config).expect("this switch's link");
+			drop(kio::clock::sim::spawn(driver.run()));
 			link.peer().await.expect("admitted");
 			Self {
 				switch,
 				port,
+				flows,
+				flow_port,
 				_link: link,
 				_client: client,
 			}
@@ -1765,6 +1780,143 @@ mod tunnels {
 				GOODPUT.add((sent * 100.0 / (RATE as f64 * took.as_secs_f64())) as u64);
 				Outcomes {
 					delivery,
+					..Default::default()
+				}
+			})
+			.await;
+			(outcomes, relays.into_iter().map(|relay| relay.cluster).collect())
+		})
+	}
+
+	#[derive(Clone, Copy)]
+	struct Load {
+		seed: u64,
+		flows: u64,
+		/// What they offer, of what the slow link carries.
+		percent: u64,
+	}
+
+	impl fmt::Display for Load {
+		fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+			write!(f, "{}flows-{}percent-seed{}", self.flows, self.percent, self.seed)
+		}
+	}
+
+	fn loads() -> Vec<Load> {
+		let seed = seed();
+		[1, 8, 64]
+			.into_iter()
+			.flat_map(|flows| [50, 200].map(|percent| Load { seed, flows, percent }))
+			.collect()
+	}
+
+	/// What each datagram holds: its number, then filler.
+	const PAYLOAD: usize = 1000;
+	/// How long the flows send.
+	const SENDING: Duration = Duration::from_secs(5);
+
+	/// Two relays, and a client of the second that accepts flows over a slow link while it echoes a
+	/// tunnel.
+	///
+	/// Records each datagram's way across as `delivery_*`, `lost_percent` of those sent,
+	/// `goodput_percent` of the link while they were, the interactive tunnel's `ping_max_us`, and the
+	/// longest another flow took to open and end meanwhile, `turnover_max_us`.
+	#[swole::bench(args = loads(), setup = fixture)]
+	fn flow_load(Fixture { case, tls }: Fixture<Load>) -> Vec<cluster::Cluster> {
+		static LOST: Counter = Counter::new("lost_percent");
+		static GOODPUT: Counter = Counter::new("goodput_percent");
+		static PING_MAX: Counter = Counter::new("ping_max_us");
+		static TURNOVER_MAX: Counter = Counter::new("turnover_max_us");
+		run(case.seed, async move |udp| {
+			let network = Network::from_udp(udp);
+			let relays = chain(&network, &tls, 2).await;
+			let outcomes = within("flow_load", async {
+				let near = End::new(&network, &tls, &relays[0], 0, None).await;
+				let slow = bufferbloat(RATE, Duration::from_secs(1));
+				let far = End::new(&network, &tls, &relays[1], 1, Some(slow)).await;
+				echo(far.accept("ping"));
+				let claim = Claim::new(moq_net::Path::new("flow").unwrap());
+				let acceptor = far.flows.accept(claim).expect("not accepted yet");
+				kio::clock::sleep(SETTLE).await;
+
+				let (mut ping, mut answer) = near.dial("ping");
+				let mut pong = answer.accepted().await.expect("accepted");
+				let mut flows = Vec::new();
+				for flow in 0..case.flows {
+					let path = moq_net::Path::new(&format!("flow/{flow}")).unwrap();
+					let mut dialing = near.flow_port.dial(Dial::new(path)).expect("dial");
+					let far = acceptor.accept().await.accept();
+					flows.push((dialing.accepted().await.expect("accepted"), far));
+				}
+
+				let start = kio::clock::now();
+				let interval =
+					Duration::from_nanos(PAYLOAD as u64 * case.flows * 100 * 1_000_000_000 / (RATE * case.percent));
+				let count = (SENDING.as_nanos() / interval.as_nanos()) as u32;
+				let sent_at = |n: u32| start.saturating_add(interval * n);
+				let pings = async {
+					let mut longest = Duration::ZERO;
+					while kio::clock::now() - start < SENDING {
+						let sent = kio::clock::now();
+						write(&mut ping, Bytes::from_static(&[9; PING.1])).await;
+						read(&mut pong, PING.1, 9).await;
+						longest = longest.max(kio::clock::now() - sent);
+						kio::clock::sleep_until(sent.saturating_add(PING.0)).await;
+					}
+					longest
+				};
+				let turnovers = async {
+					let mut longest = Duration::ZERO;
+					while kio::clock::now() - start < SENDING {
+						let opened = kio::clock::now();
+						let path = moq_net::Path::new("flow/brief").unwrap();
+						let mut dialing = near.flow_port.dial(Dial::new(path)).expect("dial");
+						let far = acceptor.accept().await.accept();
+						drop(dialing.accepted().await.expect("accepted"));
+						assert_eq!(far.recv().await.expect("a clean end"), None);
+						longest = longest.max(kio::clock::now() - opened);
+						kio::clock::sleep(PING.0).await;
+					}
+					longest
+				};
+				let crossings = futures::future::join_all(flows.into_iter().map(|(near, far)| async move {
+					let sends = async move {
+						for n in 0..count {
+							kio::clock::sleep_until(sent_at(n)).await;
+							let mut payload = vec![0; PAYLOAD];
+							payload[..4].copy_from_slice(&n.to_be_bytes());
+							near.send(payload).expect("open");
+						}
+						// What is on its way arrives before the flow ends.
+						kio::clock::sleep(SETTLE * 2).await;
+					};
+					let reads = async move {
+						let mut delivery = Vec::new();
+						while let Some(payload) = far.recv().await.expect("open") {
+							assert_eq!(payload.len(), PAYLOAD);
+							let n = u32::from_be_bytes(payload[..4].try_into().unwrap());
+							delivery.push((n, kio::clock::now()));
+						}
+						delivery
+					};
+					futures::join!(sends, reads).1
+				}));
+				let (longest, turnover, crossed) = futures::join!(pings, turnovers, crossings);
+
+				let arrived: Vec<_> = crossed.into_iter().flatten().collect();
+				let during = arrived.iter().filter(|(_, at)| *at - start <= SENDING).count();
+				let sent = u64::from(count) * case.flows;
+				let lost = 100 - arrived.len() as u64 * 100 / sent;
+				let goodput = (during * PAYLOAD) as f64 * 100.0 / (RATE as f64 * SENDING.as_secs_f64());
+				LOST.add(lost);
+				GOODPUT.add(goodput as u64);
+				PING_MAX.add(longest.as_micros() as u64);
+				TURNOVER_MAX.add(turnover.as_micros() as u64);
+				if case.percent < 100 {
+					assert_eq!(arrived.len() as u64, sent, "lost some of what the link has room for");
+				}
+				Outcomes {
+					delivery: arrived.into_iter().map(|(n, at)| at - sent_at(n)).collect(),
 					..Default::default()
 				}
 			})

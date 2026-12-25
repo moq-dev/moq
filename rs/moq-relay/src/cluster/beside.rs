@@ -8,6 +8,7 @@
 //! relays take them.
 
 use futures::{FutureExt as _, future::BoxFuture};
+use kixel_net::transport::poll;
 use moq_net::clock::Instant;
 use tokio::net::UnixStream;
 use tracing::Instrument as _;
@@ -53,7 +54,8 @@ impl Cluster {
 		// both speak; an opt-in draft is never offered.
 		let granted = PeerScope::default().granted(moq_auth::Link::Peer)?;
 		let tunnels = self.shared.tunnels.as_ref();
-		let tunnels = tunnels.and_then(|tunnels| tunnels.dialed(&granted).tunnels);
+		let services = tunnels.map(|tunnels| tunnels.dialed(&granted)).unwrap_or_default();
+		let (tunnels, datagrams) = (services.tunnels, services.datagrams);
 		let versions: Vec<moq_net::Version> = moq_net::Versions::default()
 			.iter()
 			.filter(|version| version.is_lite())
@@ -93,7 +95,7 @@ impl Cluster {
 		let session = async {
 			let handshake = match tunnels {
 				Some(tunnels) if transport.protocol() == Some(kixel_net::ALPN) => {
-					link.kixel(beside, transport, tunnels).boxed()
+					link.kixel(beside, transport, tunnels, datagrams).boxed()
 				}
 				_ => link.session(beside, transport, versions).boxed(),
 			};
@@ -150,19 +152,24 @@ impl PeerLink {
 	}
 
 	/// A MoQ session with the relay `beside` this one, sharing a kixel link over `transport`
-	/// with `tunnels`.
+	/// with `tunnels` and `datagrams`.
 	async fn kixel(
 		&self,
 		beside: Beside,
 		transport: qmux::Session,
 		tunnels: moq_tokio::link::Tunnels,
+		datagrams: Option<moq_tokio::link::Datagrams>,
 	) -> anyhow::Result<Running> {
 		let moq = moq_net::link::Service::new()
 			.with_publisher(self.publisher.clone())
 			.with_subscriber(self.subscriber.clone())
 			.with_limits(self.limits)
 			.with_stats(self.stats.clone());
+		let datagrams = datagrams.filter(|_| poll::Session::max_datagram_size(&transport) > 0);
 		let mut config = tunnels.attach(moq.config()?);
+		if let Some(datagrams) = &datagrams {
+			config = datagrams.attach(config);
+		}
 		let grant = config.grant.get_or_insert_default();
 		grant.dial = tunnels.dial.clone();
 		grant.accept = tunnels.accept.clone();
@@ -176,9 +183,15 @@ impl PeerLink {
 		};
 		// Both are there before the peer is heard, whose claims are used at once.
 		let tunnels = tunnels.start(&link, Instant::now())?;
+		let datagrams = datagrams.map(|datagrams| datagrams.start(&link)).transpose()?;
 		let (session, moq) = moq.start(&link, Instant::now())?;
 		let running = async move {
-			tokio::join!(driver.run(), tunnels.run(), moq_net::clock::run(moq));
+			let datagrams = async {
+				if let Some(datagrams) = datagrams {
+					datagrams.run().await;
+				}
+			};
+			tokio::join!(driver.run(), tunnels.run(), datagrams, moq_net::clock::run(moq));
 		};
 		Ok((session.into(), running.boxed()))
 	}

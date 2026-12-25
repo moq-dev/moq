@@ -20,7 +20,7 @@ Decided 2026-12-25 (maintainer): ✅ add an additive defaulted `poll_datagram_re
 
 ### 2. Apply backpressure and round-robin scheduling in Kixel datagram flows
 
-- Update the Kixel datagram driver (introduced by [kixel-unicast-datagram.md](/quest/0.22.x/kixel-unicast-datagram.md)) to await `poll_datagram_ready` before pulling the next datagram from active flows, serving flows round-robin so datagrams wait in each flow's own bounded buffer and a saturated bulk flow drops only its own oldest packets without inflating latency or causing drops on quiet/interactive flows.
+- Update the Kixel datagram driver (introduced by kixel-unicast-datagram.md) to await `poll_datagram_ready` before pulling the next datagram from active flows, serving flows round-robin so datagrams wait in each flow's own bounded buffer and a saturated bulk flow drops only its own oldest packets without inflating latency or causing drops on quiet/interactive flows.
 - Preserve existing `send_datagram` non-blocking semantics for MoQ datagram tracks and callers that do not poll readiness.
 
 ### 3. Tests, benchmarks, and verification
@@ -30,10 +30,6 @@ Decided 2026-12-25 (maintainer): ✅ add an additive defaulted `poll_datagram_re
 - Run `just check`, `just api-diff --deny --changed=origin/main`, and `just test interop --all`.
 
 Public API: additive defaulted `kixel_net::transport::poll::Session::poll_datagram_ready` (re-exported via `moq_net::transport::poll::Session`) and public `kuic::connection::Datagrams::send_buffer_space`. Wire: none.
-
-## Required
-
-- [Add Service::Datagram unicast forwarding to kixel-net and opt-in moq-relay](/quest/0.22.x/kixel-unicast-datagram.md) - introduces the Kixel datagram flow driver and per-flow buffers this quest hooks into
 
 ## Closes
 

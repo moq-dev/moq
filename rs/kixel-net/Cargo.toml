@@ -26,7 +26,7 @@ async = ["kio/async", "kio/runtime"]
 # Exposes test/fuzz helpers backed by kio's simulated clock. Off by default.
 _fuzz = ["_kixel", "async", "kio/sim"]
 
-# The `link` and `stream` modules and `ALPN`, over the unpublished `kixel-00-wip` wire. Exempt
+# The `link`, `stream`, and `datagram` modules and `ALPN`, over the unpublished `kixel-00-wip` wire. Exempt
 # from semver for outside users, but a change must keep released moq crates building, which find
 # this one by a caret range. Off by default and left out of docs.rs.
 _kixel = []

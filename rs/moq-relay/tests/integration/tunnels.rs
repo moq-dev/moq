@@ -1,4 +1,4 @@
-//! 1:1 tunnels through a whole relay, on every listener that takes MoQ sessions.
+//! 1:1 tunnels and datagram flows through a whole relay, on every listener that takes MoQ sessions.
 //!
 //! What a relay does with them is `cluster::links_test`'s to check, on simulated hosts. This
 //! is that each real transport, io_uring workers included, takes a link beside its MoQ sessions,
@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use kixel_net::{
-	Path,
+	Path, datagram,
 	link::{Attach, CloseCode, Config as LinkConfig, Credential, Service},
 	stream::{self, Acceptor, Claim, Dial, Dialed, Metadata, Port, Role, Switch},
 	transport::poll::{RecvStream as _, SendStream as _},
@@ -95,6 +95,8 @@ pub(crate) struct End {
 	link: moq_tokio::link::Link,
 	pub(crate) switch: Switch,
 	port: Port,
+	flows: datagram::Switch,
+	flow_port: datagram::Port,
 	/// What the relay says it runs.
 	relay: Option<String>,
 }
@@ -111,21 +113,29 @@ impl End {
 		let dialed = dialed.unwrap_or_else(|err| panic!("{url}: {err}"));
 		let (switch, timers) = Switch::new(None, kio::clock::now());
 		tokio::spawn(timers.run());
+		let (flows, timers) = datagram::Switch::new(None, kio::clock::now());
+		tokio::spawn(timers.run());
 		let config = LinkConfig::new()
 			.with_grant(kixel_net::auth::Grant::tunnel())
 			.with_credential(Credential::new("a token").unwrap())
 			.with_implementation("app/1 lib/2")
-			.with_service(Service::Stream, Attach::new(switch.node().clone()));
+			.with_service(Service::Stream, Attach::new(switch.node().clone()))
+			.with_service(Service::Datagram, Attach::new(flows.node().clone()));
 		let link = dialed.start(config).unwrap();
 		let service = link.service(Service::Stream).unwrap();
 		let config = stream::Config::new(Role::Client);
 		let (port, driver) = switch.attach(&service, config, kio::clock::now()).unwrap();
+		tokio::spawn(driver.run());
+		let service = link.service(Service::Datagram).unwrap();
+		let (flow_port, driver) = flows.attach(&service, datagram::Config::new(Role::Client)).unwrap();
 		tokio::spawn(driver.run());
 		let peer = within(link.peer()).await.unwrap_or_else(|err| panic!("{url}: {err}"));
 		Self {
 			link,
 			switch,
 			port,
+			flows,
+			flow_port,
 			relay: peer.implementation,
 		}
 	}
@@ -167,6 +177,39 @@ async fn echo(near: &End, accepts: &Acceptor, text: &'static [u8]) -> Metadata {
 		assert_eq!(heard, text);
 	};
 	within(async { tokio::join!(there, here) }).await.0
+}
+
+/// Open a flow from `near` to whoever accepts there, and pass a datagram each way.
+async fn exchange(near: &End, accepts: &datagram::Acceptor) {
+	let path = accepts.claim().prefix.clone();
+	within(async {
+		let (near, far) = loop {
+			let mut dialing = near.flow_port.dial(Dial::new(path.clone())).unwrap();
+			// As in `reached`, the claim may have yet to.
+			tokio::select! {
+				incoming = accepts.accept() => {
+					let far = incoming.accept();
+					break (dialing.accepted().await.unwrap(), far);
+				}
+				Err(_) = dialing.accepted() => tokio::task::yield_now().await,
+			}
+		};
+		for (from, to) in [(&near, &far), (&far, &near)] {
+			let payload = vec![7; from.max_datagram_size().min(1000)];
+			// Any one may be lost.
+			let mut again = kio::clock::interval(Duration::from_millis(50));
+			loop {
+				tokio::select! {
+					heard = to.recv() => {
+						assert_eq!(heard.unwrap().unwrap(), payload);
+						break;
+					}
+					_ = again.tick() => from.send(payload.clone()).unwrap(),
+				}
+			}
+		}
+	})
+	.await;
 }
 
 /// A claim reaches the relay a moment after the end that made it returns, and nothing says when.
@@ -222,6 +265,8 @@ async fn every_transport(set: impl FnOnce(&mut Config)) {
 	const BULK: &[u8] = &[7; 300 << 10];
 	for (to, far) in &ends {
 		let accepts = far.accept(&to.to_string());
+		let flows = Claim::new(Path::new(&to.to_string()).unwrap());
+		let flows = far.flows.accept(flows).unwrap();
 		for (from, near) in &ends {
 			if from == to {
 				continue;
@@ -229,6 +274,7 @@ async fn every_transport(set: impl FnOnce(&mut Config)) {
 			reached(near, &accepts).await;
 			let said = echo(near, &accepts, BULK).await;
 			assert_eq!(said.get("path"), Some(format!("/{from}").as_str()));
+			exchange(near, &flows).await;
 		}
 	}
 

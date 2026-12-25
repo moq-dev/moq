@@ -89,7 +89,7 @@ A service owns a range of stream types and datagram contexts, and is numbered by
 |:----------------|:-----------------------|:-------|
 | `0x00`–`0x0F`   | Link control ({{streams}}) |    |
 | `0x10`          | Stream: byte streams dialed by path ({{tunnels}}) | `0x10` |
-| `0x11`          | Datagram: datagram flows dialed by path | `0x11` |
+| `0x11`          | Datagram: datagram flows dialed by path ({{flows}}) | `0x11` |
 | `0x12`–`0x1F`   | Reserved for unicast services |  |
 | `0x20`–`0x2F`   | MoQ: Tracks, hop by hop ({{moq}}) | `0x20` |
 | `0x30`–`0x3F`   | MoQ Push: Tracks pushed to one listener | `0x30` |
@@ -98,7 +98,7 @@ What follows the type of a service's stream, and the context of its datagram, is
 An endpoint MUST NOT open a stream or send a datagram for a service absent from the peer's `SETUP` once it has received it; one already open is reset with `NOT_SUPPORTED`.
 
 Services share what the link can carry.
-An endpoint SHOULD schedule all of a link's tunnels together as one subscription of `Subscriber Priority` and `Publisher Priority` 128 beside those of the MoQ service ({{moql}} "Prioritization"), so that a bulk tunnel never starves a broadcast.
+An endpoint SHOULD schedule all of a link's tunnels together as one subscription of `Subscriber Priority` and `Publisher Priority` 128 beside those of the MoQ service ({{moql}} "Prioritization"), so that a bulk tunnel never starves a broadcast, and all of its flows as another.
 
 ## Error Codes {#error-codes}
 Session and stream codes are those of {{moql}}, with a credential in place of an auth token.
@@ -121,9 +121,9 @@ The link itself uses:
 |:-----|:-----|:------------|
 | `0x0` | `INTERNAL_ERROR` | The resetting endpoint failed. |
 | `0x1` | `CANCELLED` | The resetting endpoint no longer wants the stream. |
-| `0x3` | `SESSION_CLOSED` | The link is closing, or one a tunnel crosses did. |
+| `0x3` | `SESSION_CLOSED` | The link is closing, or one a tunnel or flow crosses did. |
 | `0x30` | `NOT_SUPPORTED` | An unknown stream type, or a service the endpoint does not run. |
-| `0x3B` | `UNAUTHORIZED` | A grant that covered the tunnel no longer does. |
+| `0x3B` | `UNAUTHORIZED` | A grant that covered the tunnel or flow no longer does. |
 
 
 # Credentials and Grants {#credentials}
@@ -301,6 +301,48 @@ Once the peer closed the link, an endpoint that still delivers what arrived ({{d
 A change to what a node says in `Metadata` affects later tunnels only.
 
 
+# Datagram Flows {#flows}
+The Datagram service carries datagrams both ways between two endpoints, across any number of routing nodes.
+Each may be lost, reordered, or duplicated, and no node sends one again; what many receivers want belongs on a MoQ datagram Track.
+
+The endpoint that dials opens a bidirectional stream of type `0x11` and sends one `DIAL_DATAGRAM` ({{dial-datagram-message}}), and the other answers with one `ACCEPT` or `REFUSE`.
+{{dial-routing}}, {{refusals}}, {{metadata}}, and {{tunnel-grants}} apply to a flow as to a tunnel, by the claims of the Datagram service, except for what they say of bytes.
+
+The flow lives as long as its stream, which carries nothing more; anything else on it is a `PROTOCOL_VIOLATION`.
+A FIN from either endpoint ends the flow, and the other answers with a FIN.
+A reset or `STOP_SENDING` ends both directions with its code.
+A node forwards either end, and closing a link resets every flow over it with `SESSION_CLOSED` at once.
+
+## Flow Datagrams {#flow-datagrams}
+~~~
+Flow Datagram {
+  Context (i) = 0x11,
+  Flow ID (i),
+  Payload (..),           ; may be empty
+}
+~~~
+
+The endpoint that opens a flow picks its `Flow ID`, even from the client of the connection and odd from the server, and MUST NOT use one twice on a link.
+One with the wrong parity, or of a flow still open, is a `PROTOCOL_VIOLATION`.
+It means nothing on another link: a node replaces it and forwards the `Payload` unchanged.
+
+A dialer MUST NOT send datagrams before it receives `ACCEPT`.
+A receiver drops one for a flow it does not know, and SHOULD hold those that overtake an `ACCEPT`.
+
+A node MUST bound the datagrams it holds for each flow, SHOULD drop the oldest past that, and never holds back a sender.
+
+An endpoint SHOULD send what opens a flow ahead of the datagrams of others, and a FIN behind those already sent on the flow but ahead of any sent later, so that neither waits on a link that is always behind.
+A receiver of a FIN SHOULD first deliver the datagrams of the flow that have arrived.
+
+## Maximum Datagram Size {#flow-size}
+`DIAL_DATAGRAM` and `ACCEPT` each carry the largest `Payload` that reaches the sender's end of the flow, as far as the sender knows.
+An endpoint of the flow with no limit of its own sends 65,535.
+The receiver lowers it to the largest `Payload` it can send on the link itself, and a node forwards the result, so each end learns what fits every link on the way.
+
+It is a hint, taken as the flow opens.
+An endpoint MAY send more, as when a link's path MTU has grown, and a node drops what does not fit the next link.
+
+
 # MoQ {#moq}
 The MoQ service carries the Tracks of {{moql}} from node to node, each of which can cache them and fan them out.
 
@@ -366,9 +408,9 @@ The sender closes the link with `GOAWAY_TIMEOUT` once `Timeout` passes.
 # Messages
 
 ## Encoding {#encoding}
-Every message begins with `Message Length (i)`, preceded by `Type (i)` on Route Streams and in answers on Auth Streams and tunnels.
+Every message begins with `Message Length (i)`, preceded by `Type (i)` on Route Streams and in answers on Auth Streams, tunnels, and flows.
 `Message Length` counts the bytes after itself and MUST NOT exceed 65,535.
-Except in the `Metadata` of a `DIAL` ({{metadata}}), a message whose fields do not take exactly its length, a field past its limit, a count larger than its message could hold, an unlisted value, or a control stream that ends inside a message is a `PROTOCOL_VIOLATION`.
+Except in the `Metadata` of a `DIAL` or `DIAL_DATAGRAM` ({{metadata}}), a message whose fields do not take exactly its length, a field past its limit, a count larger than its message could hold, an unlisted value, or a control stream that ends inside a message is a `PROTOCOL_VIOLATION`.
 
 ## SETUP {#setup}
 ~~~
@@ -597,6 +639,25 @@ REFUSE Message {
 `Protocol` names what the two ends speak inside the tunnel, such as `http/1.1`, and is empty when the dialer does not say.
 A node forwards it unchanged, known or not.
 
+### DIAL_DATAGRAM {#dial-datagram-message}
+~~~
+DIAL_DATAGRAM Message {
+  Message Length (i),
+  Flow ID (i),
+  Max Datagram Size (i),  ; at most 65,535
+  Path (s),               ; from here on as in DIAL
+  ...
+}
+
+ACCEPT Message {
+  Type (i) = 0x0,
+  Message Length (i),
+  Max Datagram Size (i),  ; at most 65,535
+}
+~~~
+`ACCEPT` has this form on a stream of type `0x11`, and `REFUSE` is the same on both.
+`Protocol` names what the datagrams carry, such as `udp` or `ip`.
+
 ## MoQ Messages {#moq-messages}
 ~~~
 SUBSCRIBE_PATH Message {
@@ -656,8 +717,8 @@ The considerations of {{moql}} apply, and the transport provides confidentiality
 
 - **Credentials**: a bearer credential in `SETUP` is sent before the peer's own arrives, so a client sends one only to a server the transport authenticated. One that signs the host, the path, and the server's certificate ({{credentials}}) is of no use on another connection.
 - **Trust**: routes describe the whole tree, so a node exchanges them only with a peer trusted for all of it. A partly trusted peer gets an edge's claims within its grant.
-- **Tunnels**: `Path`, `Protocol`, `Metadata`, and the answer are the word of the nodes on the way, not of the far end. A node given a `Dial` grant and trusted to forward for others can name anyone as the dialer within it, so an endpoint grants `Dial` only to a node whose word it takes. Empty `Metadata` means the dialer is unknown, never that it is trusted. Endpoints that need more authenticate each other inside the tunnel once it is accepted, naming the target other than by `Path`, which changes on the way.
-- **Services**: rights to media, tunnels, and pushes are separate, so a viewer's grant never lets it dial, be dialed, or push, and a grant to push never lets it claim a path.
+- **Tunnels and flows**: `Path`, `Protocol`, `Metadata`, and the answer are the word of the nodes on the way, not of the far end. A node given a `Dial` grant and trusted to forward for others can name anyone as the dialer within it, so an endpoint grants `Dial` only to a node whose word it takes. Empty `Metadata` means the dialer is unknown, never that it is trusted. Endpoints that need more authenticate each other inside it once it is accepted, naming the target other than by `Path`, which changes on the way.
+- **Services**: rights to media, to tunnels and flows, and to pushes are separate, so a viewer's grant never lets it dial, be dialed, or push, and a grant to push never lets it claim a path.
 - **Resources**: an endpoint bounds the streams it holds before a grant ({{first-flight}}), the credentials a peer presents, and the claims and routes it keeps, and closes a link that exceeds them with `TOO_MANY_REQUESTS`. It SHOULD close one whose peer leaves a Route Stream unread for 10 seconds with `CONTROL_MESSAGE_TIMEOUT`.
 - **Redirects**: a client validates a `GOAWAY` URI against local policy before it dials it.
 
@@ -676,6 +737,7 @@ This document has no IANA actions.
 
 - Initial version.
 - Added tunnels: `DIAL`, `ACCEPT`, and `REFUSE` on the Stream service.
+- Added datagram flows: `DIAL_DATAGRAM` and Flow Datagrams on the Datagram service.
 - Added MoQ: the Tracks of {{moql}} from stream type `0x20` up, `SUBSCRIBE_PATH` and `DATAGRAMS_PATH`, typed answers on Datagrams Streams, and the object state of Tracks published over {{moqt}}.
 - Added the Implementation parameter to `SETUP`.
 - Let a node spread tunnels over claims that tie, and try another when one has `NO_CAPACITY`.

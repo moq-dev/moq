@@ -433,7 +433,9 @@ impl<S: Session> Attached<S> {
 			session: self.alive.session.clone(),
 			state: self.alive.control.state.clone(),
 			lane: self.lane.clone(),
+			lanes: self.alive.lanes.clone(),
 			tag: self.alive.tag,
+			dialed: self.alive.dialed,
 		}
 	}
 
@@ -707,7 +709,9 @@ pub(crate) struct Weak<S: Session> {
 	session: Arc<S>,
 	state: kio::Shared<super::State>,
 	lane: Arc<Lane<S>>,
+	lanes: super::Lanes<S>,
 	tag: u64,
+	dialed: bool,
 }
 
 impl<S: Session> Weak<S> {
@@ -720,9 +724,36 @@ impl<S: Session> Weak<S> {
 		self.tag
 	}
 
+	/// Whether this end is the client, which dialed the link.
+	pub fn dialed(&self) -> bool {
+		self.dialed
+	}
+
 	/// The next stream the peer opened, or `None` once the service is over.
 	pub fn poll_accept_bi(&self, waiter: &kio::Waiter) -> Poll<Option<poll::BiStreams<S>>> {
 		(self.lane.bi.poll_pop(waiter)).map(|stream| stream.ok().map(|(_, (send, recv))| (send, past_type(recv))))
+	}
+
+	/// The next datagram the peer sent the service, past its context.
+	pub fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Bytes> {
+		match ready!(self.lane.datagrams.poll_pop(waiter)) {
+			Ok((_, mut payload)) => {
+				payload.advance(leading(&payload));
+				Poll::Ready(payload)
+			}
+			// The streams say when the service is over.
+			Err(_) => Poll::Pending,
+		}
+	}
+
+	/// As [`Self::poll_recv_datagram`], counting those the link's driver has yet to hand on.
+	pub fn poll_arrived_datagram(&self, waiter: &kio::Waiter) -> Poll<Bytes> {
+		if let Poll::Ready(payload) = self.poll_recv_datagram(waiter) {
+			return Poll::Ready(payload);
+		}
+		// The streams say when the session is over.
+		let _ = datagrams(&*self.session, &self.lanes, waiter);
+		self.poll_recv_datagram(waiter)
 	}
 
 	/// Whether the peer closed the link cleanly, so what it sent before is still worth reading.

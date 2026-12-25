@@ -13,21 +13,32 @@ fn parse(toml: &str, flags: &[&str]) -> anyhow::Result<Config> {
 /// A flag overrides the file, which overrides the defaults, and metadata comes from the file.
 #[test]
 fn settings_merge() {
-	if !test_env::Env::without(&["MOQ_KIXEL", "MOQ_KIXEL_CLIENT_TUNNELS", "MOQ_KIXEL_PEER_BUFFER"]).isolate() {
+	if !test_env::Env::without(&[
+		"MOQ_KIXEL",
+		"MOQ_KIXEL_CLIENT_TUNNELS",
+		"MOQ_KIXEL_CLIENT_FLOWS",
+		"MOQ_KIXEL_PEER_BUFFER",
+	])
+	.isolate()
+	{
 		return;
 	}
 	let config = parse("", &[]).unwrap();
 	assert!(!config.enabled);
 	assert_eq!((config.client.tunnels, config.peer.tunnels), (128, 1024));
+	assert_eq!((config.client.flows, config.peer.flows), (128, 1024));
 	assert!(config.listen(1 << 20, NonZeroU64::MIN).unwrap().is_none());
 
 	let file = "[kixel]\nenabled = true\nmetadata = { user = \"relay\" }\n\
-		[kixel.client]\ntunnels = 5\n[kixel.peer]\nbuffer = \"1KiB\"\n";
+		[kixel.client]\ntunnels = 5\nflows = 6\n[kixel.peer]\nbuffer = \"1KiB\"\n";
 	let config = parse(file, &["--kixel-client-tunnels", "7"]).unwrap();
 	assert!(config.enabled);
 	let resolved = config.resolve().unwrap();
-	assert_eq!((resolved.client.tunnels, resolved.client.buffer), (7, 64 << 10));
-	assert_eq!((resolved.peer.tunnels, resolved.peer.buffer), (1024, 1 << 10));
+	let (client, peer) = (resolved.client, resolved.peer);
+	assert_eq!((client.tunnels.tunnels, client.tunnels.buffer), (7, 64 << 10));
+	assert_eq!((client.flows.flows, client.flows.buffer), (6, 64 << 10));
+	assert_eq!((peer.tunnels.tunnels, peer.tunnels.buffer), (1024, 1 << 10));
+	assert_eq!((peer.flows.flows, peer.flows.buffer), (1024, 1 << 10));
 	assert_eq!(resolved.metadata.get("user"), Some("relay"));
 
 	assert!(parse("", &["--kixel"]).unwrap().enabled);
@@ -68,7 +79,7 @@ fn a_link_drains_for_as_long_as_the_relay() {
 		.unwrap()
 		.unwrap();
 	for limits in [tunnels.resolved.client, tunnels.resolved.peer] {
-		assert_eq!(limits.drain_timeout, grace);
+		assert_eq!(limits.tunnels.drain_timeout, grace);
 	}
 }
 
@@ -105,9 +116,11 @@ fn a_link_is_confined_as_its_grant_says() {
 			grant.dial = moq_net::Prefixes::all();
 			grant.link = link;
 			let lease = auth::Lease::new(path, moq_auth::lease::Consumer::fixed(grant)).unwrap();
-			let attach = tunnels.admitted(&lease).attach;
-			let got = (attach.root.as_str(), attach.local, attach.upstream);
-			assert_eq!(got, (root, local, upstream), "{link:?} at {path}");
+			let carried = tunnels.admitted(&lease);
+			for attach in [carried.tunnels.attach, carried.datagrams.attach] {
+				let got = (attach.root.as_str(), attach.local, attach.upstream);
+				assert_eq!(got, (root, local, upstream), "{link:?} at {path}");
+			}
 		}
 	}
 }

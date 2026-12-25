@@ -4,6 +4,7 @@
 mod support;
 
 mod balancing;
+mod datagrams;
 mod grants;
 mod routing;
 mod strict;

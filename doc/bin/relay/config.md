@@ -166,7 +166,7 @@ See [Clustering](/bin/relay/cluster).
 
 ## \[kixel]
 
-Experimental connections over the draft `kixel-00-wip` protocol, each carrying a peer's MoQ session and its 1:1 byte-stream tunnels. The protocol changes between releases, so upgrade both ends together. Off by default:
+Experimental connections over the draft `kixel-00-wip` protocol, each carrying a peer's MoQ session and its 1:1 byte-stream tunnels and datagram flows. The protocol changes between releases, so upgrade both ends together. Off by default:
 
 ```toml
 [kixel]
@@ -175,10 +175,12 @@ metadata = { service = "ops" }       # What this relay says of itself on tunnels
 
 [kixel.client]
 tunnels = 128                        # Most tunnels each client connection may have open at once of those it dialed, and as many it accepted. One more is refused.
-buffer = "64KiB"                     # Bytes held per tunnel each way while the next hop is slow.
+flows = 128                          # The same, for datagram flows.
+buffer = "64KiB"                     # Bytes held per tunnel or flow each way while the next hop is slow. Past it a tunnel waits, and a flow loses its oldest datagrams. The transport's own send queue, shared by the link's flows, comes on top.
 
 [kixel.peer]
 tunnels = 1024                       # The same, for each connection to another relay.
+flows = 1024
 buffer = "64KiB"
 ```
 

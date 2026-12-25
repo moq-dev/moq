@@ -12,6 +12,7 @@ use kio::clock::sim;
 use kixel_net::{
 	Path, Prefix, Prefixes,
 	auth::Grant,
+	datagram,
 	link::{self, Attach, CloseCode, Presented, ResetCode, Service, Verdict},
 	stream::{
 		self, Acceptor, Claim, Dial, Dialed, Error, Incoming, Metadata, Port, RecvStream, RefuseCode, Role, SendStream,
@@ -299,22 +300,30 @@ impl Net {
 
 		let (switch, timers) = Switch::new(None, kio::clock::now());
 		sim::spawn(async move { match timers.run().await {} });
+		let (flows, timers) = datagram::Switch::new(None, kio::clock::now());
+		sim::spawn(async move { match timers.run().await {} });
 		let mut config = link::Config::new()
 			.with_grant(Grant::tunnel())
-			.with_service(Service::Stream, Attach::new(switch.node().clone()));
+			.with_service(Service::Stream, Attach::new(switch.node().clone()))
+			.with_service(Service::Datagram, Attach::new(flows.node().clone()));
 		if !token.is_empty() {
 			config = config.with_credential(link::Credential::new(token.to_owned()).unwrap());
 		}
 		let link = dialed.start(config).unwrap();
 		let service = link.service(Service::Stream).unwrap();
 		let (port, driver) = switch
-			.attach(&service, stream::Config::new(role), kio::clock::now())
+			.attach(&service, stream::Config::new(role.clone()), kio::clock::now())
 			.unwrap();
+		sim::spawn(driver.run());
+		let service = link.service(Service::Datagram).unwrap();
+		let (flow_port, driver) = flows.attach(&service, datagram::Config::new(role)).unwrap();
 		sim::spawn(driver.run());
 		End {
 			link,
 			switch,
 			port,
+			flows,
+			flow_port,
 			_client: client,
 		}
 	}
@@ -447,6 +456,8 @@ struct End {
 	link: moq_tokio::link::Link,
 	switch: Switch,
 	port: Port,
+	flows: datagram::Switch,
+	flow_port: datagram::Port,
 	_client: moq_tokio::Client,
 }
 
@@ -1341,6 +1352,124 @@ fn a_lost_link_is_dialed_again() {
 		b.authority.grant("relay", linked(grant(&[""], &[""])));
 		kio::clock::sleep(SETTLE * 6).await;
 		Tunnel::open(&alice, "svc", &accepts).await;
+	});
+}
+
+/// A flow `near` dials at `at` to `acceptor`: the dialer's end, then the acceptor's.
+async fn flow(near: &End, at: &str, acceptor: &datagram::Acceptor) -> (datagram::Flow, datagram::Flow) {
+	let mut dialing = near.flow_port.dial(dial(at)).unwrap();
+	let far = acceptor.accept().await.accept();
+	let flow = (dialing.accepted().await.unwrap(), far);
+	flow_crosses(&flow).await;
+	flow
+}
+
+/// Nothing here loses a packet, so every datagram arrives.
+async fn flow_crosses((near, far): &(datagram::Flow, datagram::Flow)) {
+	for (from, to) in [(near, far), (far, near)] {
+		let payload = vec![7; from.max_datagram_size()];
+		from.send(payload.clone()).unwrap();
+		assert_eq!(to.recv().await.unwrap().unwrap(), payload);
+	}
+}
+
+async fn flow_refused(near: &End, at: &str) -> RefuseCode {
+	match near.flow_port.dial(dial(at)).unwrap().accepted().await {
+		Err(Error::Refused(code)) => code,
+		other => panic!("{other:?}"),
+	}
+}
+
+/// Flows cross relays under the same grants as tunnels, by claims of their own: what a grant says
+/// of MoQ opens none, one that no longer covers a flow cuts it, and each client has room for so
+/// many.
+#[test]
+fn datagram_flows_cross_relays_under_their_grants() {
+	run(|| async {
+		let mut net = Net::new();
+		let b = net.relay(vec![]).await;
+		b.authority.grant("relay", linked(grant(&[""], &[""])));
+		let a = net
+			.relay_with(vec![b.peer("relay")], |options| options.kixel.client.flows = 2)
+			.await;
+		a.authority.grant("alice", named(grant(&["svc"], &[]), "alice"));
+		let everything = moq_auth::Grant::new(Prefixes::all(), Prefixes::all());
+		for relay in [&a, &b] {
+			relay.authority.grant("viewer", everything.clone());
+		}
+		b.authority.grant("server", grant(&[], &["svc"]));
+		let server = net.client(&b, "server").await;
+		let publisher = net.client(&b, "viewer").await;
+		let alice = net.client(&a, "alice").await;
+		let viewer = net.client(&a, "viewer").await;
+		let accepts = server.flows.accept(Claim::new(path("svc"))).unwrap();
+		let _ungranted = publisher.flows.accept(Claim::new(path("svc/media"))).unwrap();
+		let _tunnels = server.accept("svc/tunnel");
+		settle().await;
+
+		assert_eq!(flow_refused(&viewer, "svc").await, RefuseCode::UNAUTHORIZED);
+		// The claim nobody granted is not taken, and that of a tunnel is not a flow's.
+		for at in ["svc/media", "svc/tunnel"] {
+			let mut dialing = alice.flow_port.dial(dial(at)).unwrap();
+			let incoming = accepts.accept().await;
+			assert_eq!(*incoming.metadata(), who("alice"));
+			incoming.refuse(RefuseCode::REFUSED);
+			dialing.accepted().await.unwrap_err();
+		}
+
+		let first = flow(&alice, "svc/1", &accepts).await;
+		let second = flow(&alice, "svc/2", &accepts).await;
+		assert_eq!(flow_refused(&alice, "svc/3").await, RefuseCode::NO_CAPACITY);
+		// Tunnels have room of their own.
+		assert_eq!(alice.refused("svc/3").await, RefuseCode::UNROUTABLE);
+
+		let cut = Err(Error::Reset(ResetCode::UNAUTHORIZED));
+		a.authority.grant("alice", grant(&["svc/2"], &[]));
+		assert_eq!((first.0.recv().await, first.1.recv().await), (cut.clone(), cut.clone()));
+		assert_eq!(flow_refused(&alice, "svc/1").await, RefuseCode::UNAUTHORIZED);
+		flow_crosses(&second).await;
+		b.authority.grant("server", grant(&[], &["other"]));
+		assert_eq!((second.0.recv().await, second.1.recv().await), (cut.clone(), cut));
+	});
+}
+
+/// What an end sent before it was done with a flow reaches the other, across relays, though the end
+/// shares a packet with it, or they wait in line for seconds.
+#[test]
+fn the_last_datagrams_of_a_flow_come_before_its_end() {
+	run(|| async {
+		let mut net = Net::new();
+		let b = net.relay(vec![]).await;
+		b.authority.grant("relay", linked(grant(&[""], &[""])));
+		b.authority.grant("server", grant(&[], &["svc"]));
+		let a = net.relay(vec![b.peer("relay")]).await;
+		a.authority.grant("client", grant(&["svc"], &[]));
+		// Room for all of the longest burst below, which takes over 2 s to cross.
+		net.impair(&a, &b, |path| {
+			path.link.bottleneck = Some(moq_tokio::quic::driver::sim::Bottleneck::timed(
+				25_000,
+				Duration::from_secs(4),
+			));
+		});
+		let server = net.client(&b, "server").await;
+		let client = net.client(&a, "client").await;
+		let accepts = server.flows.accept(Claim::new(path("svc"))).unwrap();
+		settle().await;
+
+		for (count, size) in [(1, 1), (100, 1), (60, 1000)] {
+			let (near, far) = flow(&client, "svc/a", &accepts).await;
+			let (idle, other) = flow(&client, "svc/b", &accepts).await;
+			for (from, to) in [(near, far), (other, idle)] {
+				for n in 0..count {
+					from.send(vec![n; size]).unwrap();
+				}
+				drop(from);
+				for n in 0..count {
+					assert_eq!(to.recv().await, Ok(Some(vec![n; size].into())), "{count} of {size}");
+				}
+				assert_eq!(to.recv().await, Ok(None));
+			}
+		}
 	});
 }
 

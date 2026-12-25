@@ -339,8 +339,8 @@ impl Incoming for Linking {
 	}
 
 	async fn drive(driver: Self::Driver) -> anyhow::Result<()> {
-		let Running { moq, tunnels } = driver;
-		tokio::join!(moq_net::clock::run(moq), tunnels.run());
+		let (moq, rest) = driver.split();
+		tokio::join!(moq_net::clock::run(moq), rest);
 		Ok(())
 	}
 }

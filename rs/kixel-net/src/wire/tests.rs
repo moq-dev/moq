@@ -480,6 +480,29 @@ fn dials_refuse_nonsense() {
 	assert_eq!(long.to_vec(), Err(EncodeError));
 }
 
+#[test]
+fn datagram_dial_layout() {
+	let datagram = DialDatagram {
+		flow: 300,
+		max: 1200,
+		dial: dial(),
+	};
+	let body = [0x81, 0x2c, 0x84, 0xb0, 3, b'a', b'/', b'b', 0, 0, 0, 0, 0];
+	golden(datagram, &untyped(&body));
+	golden(DatagramVerdict::Accept(3), &typed(0, &[3]));
+	golden(DatagramVerdict::Accept(MAX_DATAGRAM), &typed(0, &[0xc0, 0xff, 0xff]));
+	golden(DatagramVerdict::Refuse(RefuseCode::NO_CAPACITY), &typed(1, &[3]));
+
+	// A size past what any transport carries, one missing, and one with more after it.
+	let long: &[u8] = &[0, 0xc1, 0, 0, 0, 0, 0, 0, 0, 0];
+	for body in [long, &[0], &[]] {
+		assert!(decode::<DialDatagram>(&untyped(body)).is_err(), "{body:?}");
+	}
+	for (typ, body) in [(0, &long[1..4]), (0, &[]), (0, &[3, 0]), (1, &[]), (2, &[3])] {
+		assert!(decode::<DatagramVerdict>(&typed(typ, body)).is_err(), "{typ} {body:?}");
+	}
+}
+
 /// Metadata that breaks a rule spoils its own dial, which still decodes, and never the link.
 #[test]
 fn bad_metadata_spoils_one_dial() {

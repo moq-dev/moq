@@ -1,13 +1,34 @@
-//! MoQ sessions run over links, beside tunnels.
+//! MoQ sessions run over links, beside tunnels and datagram flows.
 
 use super::*;
-use crate::link::{Services, Tunnels};
+use crate::link::{Datagrams, Services, Tunnels};
+use kixel_net::datagram;
 
-/// A client whose sessions run over links, with tunnels of its own beside them.
-fn linking(switch: &Switch) -> Client {
-	let tunnels = Tunnels::new(switch.clone(), stream::Config::new(Role::Client))
-		.with_accept(Grant::tunnel().accept)
-		.with_dial(Grant::tunnel().dial);
+/// What one end routes beside MoQ.
+struct Switches {
+	tunnels: Switch,
+	flows: datagram::Switch,
+}
+
+impl Switches {
+	fn new() -> Self {
+		let (tunnels, timers) = Switch::new(None, kio::clock::now());
+		crate::runtime::spawn(timers.run());
+		let (flows, timers) = datagram::Switch::new(None, kio::clock::now());
+		crate::runtime::spawn(timers.run());
+		Self { tunnels, flows }
+	}
+}
+
+/// A client whose sessions run over links, with tunnels and flows of its own beside them.
+fn linking(switches: &Switches) -> Client {
+	let Grant { dial, accept, .. } = Grant::tunnel();
+	let tunnels = Tunnels::new(switches.tunnels.clone(), stream::Config::new(Role::Client))
+		.with_accept(accept.clone())
+		.with_dial(dial.clone());
+	let datagrams = Datagrams::new(switches.flows.clone(), datagram::Config::new(Role::Client))
+		.with_accept(accept)
+		.with_dial(dial);
 	// Older versions have the URL carry the token too.
 	let mut config = crate::connect::Config {
 		version: vec!["moq-lite-07".parse().unwrap()],
@@ -15,33 +36,31 @@ fn linking(switch: &Switch) -> Client {
 	};
 	config.tls.insecure = Some(true);
 	let client = config.init(Default::default()).unwrap().with_reconnect(false);
-	client.with_link(Services::default().with_tunnels(tunnels))
+	client.with_link(Services::default().with_tunnels(tunnels).with_datagrams(datagrams))
 }
 
-fn switch() -> Switch {
-	let (switch, timers) = Switch::new(None, kio::clock::now());
-	crate::runtime::spawn(timers.run());
-	switch
-}
-
-/// Take a client's link, running MoQ into `origin` and tunnels through `switch` over it.
-fn admit(request: super::super::Request, origin: moq_net::origin::Producer, switch: &Switch) -> moq_net::Session {
+/// Take a client's link, running MoQ into `origin` and the rest through `switches` over it.
+fn admit(request: super::super::Request, origin: moq_net::origin::Producer, switches: &Switches) -> moq_net::Session {
 	let service = moq_net::link::Service::new().with_subscriber(origin);
 	let role = Role::Relay(Arc::new(|_| Some(Metadata::default())));
-	let tunnels = Tunnels::new(switch.clone(), stream::Config::new(role));
-	let config = tunnels.attach(service.config().unwrap()).with_grant(Grant::all());
+	let tunnels = Tunnels::new(switches.tunnels.clone(), stream::Config::new(role.clone()));
+	let datagrams = Datagrams::new(switches.flows.clone(), datagram::Config::new(role));
+	let config = datagrams
+		.attach(tunnels.attach(service.config().unwrap()))
+		.with_grant(Grant::all());
 	let link = request.ok(config).unwrap();
 	let now = kio::clock::now();
 	crate::runtime::spawn(tunnels.start(&link, now).unwrap().run());
+	crate::runtime::spawn(datagrams.start(&link).unwrap().run());
 	let (session, driver) = service.start(&link, now).unwrap();
 	crate::client::drive(driver);
 	session
 }
 
-/// One dial brings up a link that carries the broadcasts of one end and the tunnels of both, on
-/// every transport, with what the server is told to admit it by.
+/// One dial brings up a link that carries the broadcasts of one end and the tunnels and flows of
+/// both, on every transport, with what the server is told to admit it by.
 #[tokio::test]
-async fn a_session_shares_its_link_with_tunnels() {
+async fn a_session_shares_its_link_with_tunnels_and_flows() {
 	kio::clock::host_time(); // real sockets
 	let server = everywhere(Some(Config::default())).await;
 	let mut peers = serve(server.listener);
@@ -50,8 +69,10 @@ async fn a_session_shares_its_link_with_tunnels() {
 	for (transport, url) in server.urls.into_iter().chain([(Transport::Tls, tls_url)]) {
 		let (published, heard) = (crate::origin::spawn(), crate::origin::spawn());
 		let _broadcast = published.route("cam", Default::default()).unwrap();
-		let (near, far) = (switch(), switch());
-		let accepts = near.accept(Claim::new(Path::new("svc").unwrap())).unwrap();
+		let (near, far) = (Switches::new(), Switches::new());
+		let claim = Claim::new(Path::new("svc").unwrap());
+		let accepts = near.tunnels.accept(claim.clone()).unwrap();
+		let flows = near.flows.accept(claim).unwrap();
 		let client = linking(&near)
 			.with_publisher(&published)
 			.with_credentials(vec!["secret".parse().unwrap()]);
@@ -82,9 +103,16 @@ async fn a_session_shares_its_link_with_tunnels() {
 			"{transport}: {event:?}"
 		);
 		// The server finds its way to what the client accepts, over the same link.
-		let mut dialed = within(far.dial(&dial("svc/echo"))).await.unwrap();
+		let mut dialed = within(far.tunnels.dial(&dial("svc/echo"))).await.unwrap();
 		let (_send, _recv) = within(accepts.accept()).await.accept();
 		within(dialed.answer.accepted()).await.unwrap();
+		let mut dialed = within(far.flows.dial(&dial("svc/echo"))).await.unwrap();
+		let flow = within(flows.accept()).await.accept();
+		assert!(
+			within(dialed.accepted()).await.unwrap().max_datagram_size() > 0,
+			"{transport}"
+		);
+		assert!(flow.max_datagram_size() > 0, "{transport}");
 
 		drop(connection);
 		within(session.closed()).await;
@@ -102,7 +130,7 @@ async fn a_peer_without_links_gets_the_session_alone() {
 		let (published, heard) = (crate::origin::spawn(), crate::origin::spawn());
 		let _broadcast = published.route("cam", Default::default()).unwrap();
 		let mut announced = heard.consume().announced();
-		let connecting = linking(&switch()).with_publisher(&published).connect(url);
+		let connecting = linking(&Switches::new()).with_publisher(&published).connect(url);
 		let server::Peer::Moq(request) = within(peers.recv()).await.unwrap() else {
 			panic!("{transport}: a link");
 		};
@@ -129,4 +157,20 @@ async fn a_client_offers_no_links_by_default() {
 		let connection = within(connecting.into_future()).await.unwrap();
 		assert_eq!(connection.transport(), Some(transport));
 	}
+}
+
+/// One grant covers tunnels and flows alike, so a link that would give each its own is refused.
+#[tokio::test]
+async fn tunnels_and_flows_share_their_rights() {
+	let switches = Switches::new();
+	let dial = Grant::tunnel().dial;
+	let tunnels = Tunnels::new(switches.tunnels.clone(), stream::Config::new(Role::Client)).with_dial(dial.clone());
+	let datagrams = Datagrams::new(switches.flows.clone(), datagram::Config::new(Role::Client));
+	let both = Services::default()
+		.with_tunnels(tunnels)
+		.with_datagrams(datagrams.clone());
+	assert!(matches!(both.rights(), Err(stream::Error::Invalid(_))));
+	let both = both.with_datagrams(datagrams.with_dial(dial.clone()));
+	assert_eq!(both.rights().unwrap(), Some((&dial, &Default::default())));
+	assert_eq!(Services::default().rights().unwrap(), None);
 }

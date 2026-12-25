@@ -91,6 +91,78 @@ fn decode_metadata(mut body: Decoder<'_>) -> Result<Option<Metadata>, InvalidMet
 	Metadata::new(entries).map(Some)
 }
 
+/// What a datagram flow opens with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DialDatagram {
+	/// What names the flow in its datagrams, over this link alone.
+	pub flow: u64,
+	/// The largest payload the sender delivers to its end of the flow.
+	pub max: usize,
+	pub dial: Dial,
+}
+
+/// The largest [`DialDatagram::max`]: no transport carries a payload past it.
+pub(crate) const MAX_DATAGRAM: usize = 65_535;
+
+fn decode_max(body: &mut Decoder<'_>) -> Result<usize, DecodeError> {
+	match body.varint()? {
+		max if max <= MAX_DATAGRAM as u64 => Ok(max as usize),
+		_ => Err(DecodeError::Invalid("a datagram size past 65535 bytes")),
+	}
+}
+
+impl Message for DialDatagram {
+	const TYPED: bool = false;
+
+	fn decode(typ: u64, mut body: Decoder<'_>) -> Result<Self, DecodeError> {
+		Ok(Self {
+			flow: body.varint()?,
+			max: decode_max(&mut body)?,
+			dial: Dial::decode(typ, body)?,
+		})
+	}
+
+	fn encode(&self, body: &mut Encoder) -> Result<u64, EncodeError> {
+		body.varint(self.flow);
+		body.varint(self.max as u64);
+		self.dial.encode(body)
+	}
+}
+
+/// The answer to a [`DialDatagram`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DatagramVerdict {
+	/// The largest payload the sender delivers to its end of the flow.
+	Accept(usize),
+	Refuse(RefuseCode),
+}
+
+impl Message for DatagramVerdict {
+	const TYPED: bool = true;
+
+	fn decode(typ: u64, mut body: Decoder<'_>) -> Result<Self, DecodeError> {
+		if typ != ACCEPT {
+			return Ok(match Verdict::decode(typ, body)? {
+				Verdict::Refuse(code) => Self::Refuse(code),
+				Verdict::Accept => return Err(DecodeError::Invalid("an ACCEPT of another type")),
+			});
+		}
+		let max = decode_max(&mut body)?;
+		body.finish()?;
+		Ok(Self::Accept(max))
+	}
+
+	fn encode(&self, body: &mut Encoder) -> Result<u64, EncodeError> {
+		match self {
+			Self::Accept(max) => {
+				body.varint(*max as u64);
+				Ok(ACCEPT)
+			}
+			Self::Refuse(code) => Verdict::Refuse(*code).encode(body),
+		}
+	}
+}
+
 /// The answer to a [`Dial`], ahead of the first byte the other way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {

@@ -39,10 +39,12 @@ mod metadata;
 mod pipe;
 mod switch;
 
+pub(crate) use driver::Trace;
 pub use driver::{Config, Driver, Limits, Lookup, Role};
 pub use metadata::{InvalidMetadata, Metadata};
 pub use pipe::{Chunks, RecvStream, SendStream};
 pub use switch::{Acceptor, Answer, Claim, Dial, Dialed, Incoming, Port, Switch, Timers};
+pub(crate) use switch::{Awaited, BACKLOG, Judge, Load, Loads, Verdict, answer};
 
 #[cfg(doc)]
 use crate::link::Service;

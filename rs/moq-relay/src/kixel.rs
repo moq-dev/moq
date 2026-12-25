@@ -1,19 +1,19 @@
-//! 1:1 byte-stream tunnels between the relay's clients, over the `kixel-00-wip` protocol.
+//! 1:1 byte-stream tunnels and datagram flows between the relay's clients, over the `kixel-00-wip` protocol.
 //!
 //! Off by default. Once [enabled](Config::enabled), the relay offers kixel links ahead of every MoQ
 //! version, on its listeners and to its cluster peers. A link carries its peer's MoQ session and
-//! its tunnels at once, and a peer that takes none still gets the session. A grant's `dial` and
-//! `accept` say who may open a tunnel where, and `publish` and `subscribe` grant none.
+//! its tunnels and flows at once, and a peer that takes none still gets the session. A grant's
+//! `dial` and `accept` say who may open either where, and `publish` and `subscribe` grant none.
 //!
 //! The bytes, the protocol a dial names, and what is said of the dialer pass through as sent:
-//! nothing is framed, cached, or read here. See [`kixel_net::stream`].
+//! nothing is framed, cached, or read here. See [`kixel_net::stream`] and [`kixel_net::datagram`].
 
 use std::{collections::BTreeMap, convert::Infallible, num::NonZeroU64, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use kixel_net::{
-	NodeId, Path,
-	link::{self, Attach},
+	NodeId, Path, datagram,
+	link::{self, Attach, Service},
 	stream::{self, Acceptor, Claim, Dial, Dialed, Error, Role, Switch},
 	transport::poll::Boxable,
 };
@@ -28,7 +28,7 @@ use crate::{Size, auth, cluster::Scoped, connection::Session};
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Config {
-	/// Carry 1:1 byte-stream tunnels, over kixel links on every listener and to every cluster
+	/// Carry 1:1 byte-stream tunnels and datagram flows, over kixel links on every listener and to every cluster
 	/// peer, which carry MoQ sessions too. Off by default: the protocol is a draft that changes
 	/// between releases. Boolean flag: pass `--kixel` (or `=true` / `=false`).
 	#[usage(
@@ -56,7 +56,7 @@ pub struct Config {
 	pub peer: Peer,
 }
 
-/// Limits on the tunnels of one client.
+/// Limits on the tunnels and flows of one client.
 #[derive(usage_rs::Args, Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
@@ -70,8 +70,19 @@ pub struct Client {
 		setting = "kixel.client.tunnels"
 	)]
 	pub tunnels: usize,
-	/// Bytes the relay holds for one tunnel each way while the next hop takes no more, e.g.
-	/// "64KiB". Past it, flow control holds the sender back.
+	/// Maximum datagram flows a client may have open at once of those it dialed, and as many of
+	/// those it accepted. One past either is refused for want of room; the connection stays.
+	#[usage(
+		long = "kixel-client-flows",
+		env = "MOQ_KIXEL_CLIENT_FLOWS",
+		default = "128",
+		setting = "kixel.client.flows"
+	)]
+	pub flows: usize,
+	/// Bytes the relay holds for one tunnel or flow each way while the next hop takes no more, e.g.
+	/// "64KiB". Past it, flow control holds a tunnel's sender back, and a flow loses its oldest
+	/// datagrams. What the link's transport took to send is beside this: every flow of the link
+	/// shares that queue.
 	#[usage(
 		long = "kixel-client-buffer",
 		env = "MOQ_KIXEL_CLIENT_BUFFER",
@@ -85,12 +96,13 @@ impl Default for Client {
 	fn default() -> Self {
 		Self {
 			tunnels: 128,
+			flows: 128,
 			buffer: Size::from(64 << 10),
 		}
 	}
 }
 
-/// Limits on the tunnels over one connection to another relay.
+/// Limits on the tunnels and flows over one connection to another relay.
 #[derive(usage_rs::Args, Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
@@ -105,8 +117,20 @@ pub struct Peer {
 		setting = "kixel.peer.tunnels"
 	)]
 	pub tunnels: usize,
-	/// Bytes the relay holds for one tunnel each way while the next hop takes no more, e.g.
-	/// "64KiB". Past it, flow control holds the sender back.
+	/// Maximum datagram flows the other relay may have open here at once, whoever dialed them, and
+	/// as many open there from here. One past either is refused for want of room; the connection
+	/// stays.
+	#[usage(
+		long = "kixel-peer-flows",
+		env = "MOQ_KIXEL_PEER_FLOWS",
+		default = "1024",
+		setting = "kixel.peer.flows"
+	)]
+	pub flows: usize,
+	/// Bytes the relay holds for one tunnel or flow each way while the next hop takes no more, e.g.
+	/// "64KiB". Past it, flow control holds a tunnel's sender back, and a flow loses its oldest
+	/// datagrams. What the link's transport took to send is beside this: every flow of the link
+	/// shares that queue.
 	#[usage(
 		long = "kixel-peer-buffer",
 		env = "MOQ_KIXEL_PEER_BUFFER",
@@ -120,18 +144,30 @@ impl Default for Peer {
 	fn default() -> Self {
 		Self {
 			tunnels: 1024,
+			flows: 1024,
 			buffer: Size::from(64 << 10),
 		}
 	}
 }
 
-fn limits(tunnels: usize, buffer: Size, section: &str) -> anyhow::Result<stream::Limits> {
+/// What one connection's tunnels and flows may make the relay hold.
+#[derive(Clone, Copy)]
+struct Limits {
+	tunnels: stream::Limits,
+	flows: datagram::Limits,
+}
+
+fn limits(tunnels: usize, flows: usize, buffer: Size, section: &str) -> anyhow::Result<Limits> {
 	let bytes = (buffer.resolve()?)
 		.filter(|bytes| *bytes > 0)
 		.with_context(|| format!("{section}.buffer = {buffer} is refused: write a size above zero"))?;
-	let mut limits = stream::Limits::default();
-	limits.tunnels = tunnels;
-	limits.buffer = usize::try_from(bytes).with_context(|| format!("{section}.buffer is too large"))?;
+	let buffer = usize::try_from(bytes).with_context(|| format!("{section}.buffer is too large"))?;
+	let mut limits = Limits {
+		tunnels: Default::default(),
+		flows: Default::default(),
+	};
+	(limits.tunnels.tunnels, limits.tunnels.buffer) = (tunnels, buffer);
+	(limits.flows.flows, limits.flows.buffer) = (flows, buffer);
 	Ok(limits)
 }
 
@@ -147,8 +183,13 @@ impl Config {
 
 	fn resolve(&self) -> anyhow::Result<Resolved> {
 		Ok(Resolved {
-			client: limits(self.client.tunnels, self.client.buffer, "kixel.client")?,
-			peer: limits(self.peer.tunnels, self.peer.buffer, "kixel.peer")?,
+			client: limits(
+				self.client.tunnels,
+				self.client.flows,
+				self.client.buffer,
+				"kixel.client",
+			)?,
+			peer: limits(self.peer.tunnels, self.peer.flows, self.peer.buffer, "kixel.peer")?,
 			metadata: stream::Metadata::new(self.metadata.clone()).context("invalid [kixel.metadata]")?,
 		})
 	}
@@ -164,8 +205,8 @@ impl Config {
 
 #[derive(Clone)]
 struct Resolved {
-	client: stream::Limits,
-	peer: stream::Limits,
+	client: Limits,
+	peer: Limits,
 	metadata: stream::Metadata,
 }
 
@@ -174,17 +215,18 @@ impl Resolved {
 	/// It sets each connection up before it learns which of the two it is.
 	fn listen(&self, client: u64, peer: NonZeroU64) -> moq_tokio::link::Config {
 		let client = NonZeroU64::new(client).unwrap_or(NonZeroU64::MIN);
-		let window = (self.client.initial_window(client)).min(self.peer.initial_window(peer));
+		let window = (self.client.tunnels.initial_window(client)).min(self.peer.tunnels.initial_window(peer));
 		moq_tokio::link::Config::default().with_initial_window(window)
 	}
 }
 
-/// Every tunnel a relay carries, and those it dials and accepts itself.
+/// Every tunnel and flow a relay carries, and the tunnels it dials and accepts itself.
 ///
 /// From [`Cluster::tunnels`](crate::cluster::Cluster::tunnels). Clones share it.
 #[derive(Clone)]
 pub struct Tunnels {
 	switch: Switch,
+	flows: datagram::Switch,
 	resolved: Arc<Resolved>,
 	/// What this relay names itself on the links it accepts. `None` names its core alone.
 	implementation: Option<Arc<str>>,
@@ -213,12 +255,15 @@ impl Tunnels {
 			return Ok(None);
 		}
 		let mut resolved = config.resolve()?;
-		resolved.client.drain_timeout = drain_timeout;
-		resolved.peer.drain_timeout = drain_timeout;
-		let (switch, timers) = Switch::new(Some(node), kio::clock::now());
+		resolved.client.tunnels.drain_timeout = drain_timeout;
+		resolved.peer.tunnels.drain_timeout = drain_timeout;
+		let now = kio::clock::now();
+		let (switch, timers) = Switch::new(Some(node), now);
+		let (flows, flow_timers) = datagram::Switch::new(Some(node), now);
 		let (alive, gone) = oneshot::channel();
 		let tunnels = Self {
 			switch,
+			flows,
 			resolved: Arc::new(resolved),
 			implementation: implementation.map(Arc::from),
 			_alive: Arc::new(alive),
@@ -227,6 +272,7 @@ impl Tunnels {
 			tokio::select! {
 				_ = gone => {}
 				never = timers.run() => match never {},
+				never = flow_timers.run() => match never {},
 			}
 		};
 		Ok(Some((tunnels, routing)))
@@ -248,9 +294,9 @@ impl Tunnels {
 		self.switch.dial(&dial).await
 	}
 
-	/// How the link of an admitted peer carries tunnels: the lease's word is taken for who a
+	/// How the link of an admitted peer carries tunnels and flows: the lease's word is taken for who a
 	/// client is, and another relay's for whom it passes on.
-	fn admitted(&self, lease: &auth::Lease) -> moq_tokio::link::Tunnels {
+	fn admitted(&self, lease: &auth::Lease) -> Carried {
 		let granted = lease.granted();
 		let (role, limits) = match granted.link {
 			Some(_) => (Role::Mesh, self.resolved.peer),
@@ -263,19 +309,18 @@ impl Tunnels {
 		self.scoped(granted, role, limits)
 	}
 
-	/// What a link to a cluster peer this relay dials carries beside its MoQ session: nothing where
-	/// the peer may neither dial nor accept.
+	/// What a link to another relay that this one trusts carries beside its MoQ session: nothing
+	/// where the peer may neither dial nor accept.
 	pub(crate) fn dialed(&self, granted: &auth::Granted) -> moq_tokio::link::Services {
 		let services = moq_tokio::link::Services::default();
 		if !granted.tunnels() {
 			return services;
 		}
-		let tunnels = self.scoped(granted, Role::Mesh, self.resolved.peer);
-		services.with_tunnels(
-			tunnels
-				.with_dial(granted.dial.clone())
-				.with_accept(granted.accept.clone()),
-		)
+		let Carried { tunnels, datagrams } = self.scoped(granted, Role::Mesh, self.resolved.peer);
+		let (dial, accept) = (&granted.dial, &granted.accept);
+		services
+			.with_tunnels(tunnels.with_dial(dial.clone()).with_accept(accept.clone()))
+			.with_datagrams(datagrams.with_dial(dial.clone()).with_accept(accept.clone()))
 	}
 
 	/// How a listener takes links; see [`Resolved::listen`].
@@ -283,16 +328,30 @@ impl Tunnels {
 		self.resolved.listen(client, peer)
 	}
 
-	fn scoped(&self, granted: &auth::Granted, role: Role, limits: stream::Limits) -> moq_tokio::link::Tunnels {
+	fn scoped(&self, granted: &auth::Granted, role: Role, limits: Limits) -> Carried {
 		// A hidden prefix is only kept from readers who list what is there. Whoever dials names it.
-		let attach = Attach::new(self.switch.node().clone())
-			.with_root(granted.root.clone())
-			.with_local(granted.link.is_none())
-			.with_upstream(granted.link == Some(moq_auth::Link::Upstream))
-			.with_hidden(true);
-		let config = stream::Config::new(role).with_limits(limits);
-		moq_tokio::link::Tunnels::new(self.switch.clone(), config).with_attach(attach)
+		let attach = |node: &kixel_net::route::Node| {
+			Attach::new(node.clone())
+				.with_root(granted.root.clone())
+				.with_local(granted.link.is_none())
+				.with_upstream(granted.link == Some(moq_auth::Link::Upstream))
+				.with_hidden(true)
+		};
+		let tunnels = stream::Config::new(role.clone()).with_limits(limits.tunnels);
+		let flows = datagram::Config::new(role).with_limits(limits.flows);
+		Carried {
+			tunnels: moq_tokio::link::Tunnels::new(self.switch.clone(), tunnels)
+				.with_attach(attach(self.switch.node())),
+			datagrams: moq_tokio::link::Datagrams::new(self.flows.clone(), flows)
+				.with_attach(attach(self.flows.node())),
+		}
 	}
+}
+
+/// What one admitted peer's link carries beside its MoQ session.
+struct Carried {
+	tunnels: moq_tokio::link::Tunnels,
+	datagrams: moq_tokio::link::Datagrams,
 }
 
 /// What the auth server says of whoever may dial `path`, or `None` once nobody here may.
@@ -304,16 +363,37 @@ fn said(metadata: &auth::Metadata, path: &Path) -> Option<stream::Metadata> {
 		.ok()
 }
 
-/// What an admitted peer's link carries: its MoQ session, and its tunnels.
+/// What an admitted peer's link carries: its MoQ session, its tunnels, and its flows.
 pub(crate) struct Terms {
 	moq: moq_net::link::Service,
-	tunnels: moq_tokio::link::Tunnels,
+	carried: Carried,
 }
 
 /// Runs what a link carries, beside the link's own driver.
 pub(crate) struct Running<S: Boxable> {
-	pub moq: moq_net::Driver,
-	pub tunnels: stream::Driver<S>,
+	moq: moq_net::Driver,
+	tunnels: stream::Driver<S>,
+	datagrams: Option<datagram::Driver<S>>,
+}
+
+impl<S: Boxable> Running<S> {
+	/// The driver of the MoQ session, and what runs the rest.
+	pub fn split(self) -> (moq_net::Driver, impl Future<Output = ()>) {
+		let Self {
+			moq,
+			tunnels,
+			datagrams,
+		} = self;
+		let datagrams = async move {
+			if let Some(datagrams) = datagrams {
+				datagrams.run().await;
+			}
+		};
+		let rest = async move {
+			tokio::join!(tunnels.run(), datagrams);
+		};
+		(moq, rest)
+	}
 }
 
 impl Terms {
@@ -340,14 +420,18 @@ impl Terms {
 		if let Some(implementation) = &tunnels.implementation {
 			moq = moq.with_implementation(&**implementation);
 		}
-		let tunnels = tunnels.admitted(&lease);
-		Ok((Self { moq, tunnels }, lease))
+		let carried = tunnels.admitted(&lease);
+		Ok((Self { moq, carried }, lease))
 	}
 
 	/// How the link of a peer that says `peer` of itself runs, granting it nothing until `lease`
 	/// does. Another relay chose this one, so it knows what the link costs, and how its routes rank.
 	pub fn config(&self, lease: &auth::Lease, peer: &link::Peer) -> anyhow::Result<link::Config> {
-		let mut config = self.tunnels.attach(self.moq.config()?).with_cost(peer.cost);
+		let mut config = self.carried.tunnels.attach(self.moq.config()?).with_cost(peer.cost);
+		// A peer runs them only over a transport that carries datagrams.
+		if peer.services.contains(&Service::Datagram) {
+			config = self.carried.datagrams.attach(config);
+		}
 		config.grant = None;
 		if lease.granted().link.is_some() {
 			config.priority = peer.priority;
@@ -355,7 +439,7 @@ impl Terms {
 		Ok(config)
 	}
 
-	/// Run both over `link`, started by [`Self::config`], where `lease` says from here. The link
+	/// Run all of it over `link`, started by [`Self::config`], where `lease` says from here. The link
 	/// closes when the lease no longer holds.
 	pub fn start<S: Boxable>(
 		self,
@@ -363,7 +447,11 @@ impl Terms {
 		lease: auth::Lease,
 	) -> anyhow::Result<(Session, auth::Lease, Running<S>)> {
 		let now = kio::clock::now();
-		let tunnels = self.tunnels.start(link, now)?;
+		let tunnels = self.carried.tunnels.start(link, now)?;
+		let datagrams = match link.service(Service::Datagram) {
+			Some(_) => Some(self.carried.datagrams.start(link)?),
+			None => None,
+		};
 		let (session, moq) = self.moq.start(link, now)?;
 		let control = link.control();
 		let lease = (lease.preparing(
@@ -372,7 +460,12 @@ impl Terms {
 			None,
 		))
 		.inspect_err(|err| control.close(auth::code(&err.into()), &err.to_string()))?;
-		Ok((session.into(), lease, Running { moq, tunnels }))
+		let running = Running {
+			moq,
+			tunnels,
+			datagrams,
+		};
+		Ok((session.into(), lease, running))
 	}
 }
 

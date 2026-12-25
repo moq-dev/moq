@@ -237,7 +237,10 @@ says; it records each as delivery. `tunnel_bulk` sends bulk tunnels (1, 8, 64) o
 through two relays to a client behind a 4 MB/s link with a second of queue, half of them
 unread until the rest are done, beside an interactive tunnel, and fails unless every byte
 arrives; it records the interactive round trips as delivery and the bulk's share of the link
-as `goodput_percent`. Each case runs one
+as `goodput_percent`. `flow_load` sends 1000-byte datagrams on flows (1, 8, 64) offering half
+or twice what that link carries, beside the same tunnel, and fails if half loses any; it
+records each datagram as delivery, with `lost_percent`, `goodput_percent`, the tunnel's
+`ping_max_us`, and the longest another flow took to open and end meanwhile, `turnover_max_us`. Each case runs one
 seed, `KIO_SIM_SEED` or the first default, since queueing alone draws nothing from it, and
 returns the relays' state, so `retained_bytes` reads what they hold once the run ends. It runs
 weekly in its own leg on x86-64, timing its head alone, since a paired run of calls this long

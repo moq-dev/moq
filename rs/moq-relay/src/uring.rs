@@ -1111,13 +1111,14 @@ impl crate::incoming::Incoming for Linking {
 		let (link, driver) = request.ok(config, kio::clock::now())?;
 		connected.run(Running(driver));
 		let (session, lease, running) = terms.start(&link, lease)?;
-		connected.run(running.moq);
-		let tunnels = async move {
-			if moq_tokio::panic::isolate(running.tunnels.run()).await.is_none() {
+		let (moq, rest) = running.split();
+		connected.run(moq);
+		let rest = async move {
+			if moq_tokio::panic::isolate(rest).await.is_none() {
 				link.close(kixel_net::link::CloseCode::INTERNAL_ERROR, "panicked");
 			}
 		};
-		connected.handle.spawn(tunnels.in_current_span());
+		connected.handle.spawn(rest.in_current_span());
 		Ok((session, lease, ()))
 	}
 

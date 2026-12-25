@@ -80,7 +80,7 @@ impl Dial {
 		self
 	}
 
-	fn check(&self) -> Result<(), Error> {
+	pub(crate) fn check(&self) -> Result<(), Error> {
 		match self.protocol.len() <= wire::MAX_PROTOCOL {
 			true => Ok(()),
 			false => Err(Error::Invalid("a protocol past 256 bytes")),
@@ -90,15 +90,22 @@ impl Dial {
 
 /// How a dial went.
 #[derive(Clone, Copy, Debug)]
-pub(super) enum Verdict {
+pub(crate) enum Verdict {
 	Accepted,
 	Refused(RefuseCode),
 	/// The way to the acceptor was lost first.
 	Lost(ResetCode),
 }
 
+/// The two ends of a dial's answer, which is `unsaid` if the first drops without one.
+pub(crate) fn answer(unsaid: Verdict) -> (Judge, Awaited) {
+	let verdict = kio::Shared::new(None);
+	let awaited = Awaited(verdict.clone());
+	(Judge { verdict, unsaid }, awaited)
+}
+
 /// Answers a dial, once.
-pub(super) struct Judge {
+pub(crate) struct Judge {
 	verdict: kio::Shared<Option<Verdict>>,
 	/// What dropping it answers.
 	unsaid: Verdict,
@@ -121,7 +128,7 @@ impl Drop for Judge {
 
 /// What a [`Judge`] answers.
 #[derive(Clone)]
-pub(super) struct Awaited(kio::Shared<Option<Verdict>>);
+pub(crate) struct Awaited(kio::Shared<Option<Verdict>>);
 
 impl Awaited {
 	pub fn poll(&self, waiter: &kio::Waiter) -> Poll<Verdict> {
@@ -293,9 +300,9 @@ impl Retry {
 	}
 }
 
-/// How many tunnels this switch has on their way to each end, by which it spreads them.
+/// How many tunnels, or flows, a switch has on their way to each end, by which it spreads them.
 #[derive(Clone)]
-struct Loads(Arc<Mutex<Counts>>);
+pub(crate) struct Loads(Arc<Mutex<Counts>>);
 
 struct Counts {
 	/// Those awaiting an answer included. It holds only ends that have some.
@@ -304,7 +311,7 @@ struct Counts {
 }
 
 impl Loads {
-	fn new(seed: u64) -> Self {
+	pub fn new(seed: u64) -> Self {
 		Self(Arc::new(Mutex::new(Counts {
 			ends: HashMap::new(),
 			rng: SmallRng::seed_from_u64(seed),
@@ -316,7 +323,7 @@ impl Loads {
 	}
 
 	/// Count one more to `identity`.
-	fn enter(&self, identity: &Identity) -> Load {
+	pub fn enter(&self, identity: &Identity) -> Load {
 		(self.lock().ends.entry(identity.clone()))
 			.and_modify(|count| *count = count.saturating_add(1))
 			.or_insert(NonZeroUsize::MIN);
@@ -329,7 +336,7 @@ impl Loads {
 	/// Which of `ends` a dial goes to, unless there is none: of two at random, the one with fewer
 	/// tunnels. So the less loaded are preferred, and yet relays that know only their own tunnels
 	/// do not all pick the same end.
-	fn pick(&self, ends: &[Toward]) -> Option<usize> {
+	pub fn pick(&self, ends: &[Toward]) -> Option<usize> {
 		if ends.len() < 2 {
 			return (!ends.is_empty()).then_some(0);
 		}
@@ -343,7 +350,7 @@ impl Loads {
 
 /// Counts a tunnel among [`Loads`] until its last clone drops, one for each way.
 #[derive(Clone)]
-pub(super) struct Load(#[expect(dead_code, reason = "held for its drop")] Arc<Loaded>);
+pub(crate) struct Load(#[expect(dead_code, reason = "held for its drop")] Arc<Loaded>);
 
 struct Loaded {
 	loads: Loads,
@@ -450,7 +457,7 @@ impl Claim {
 /// The most tunnels an [`Acceptor`] holds that nobody took, far past what an end that accepts
 /// falls behind by. A dialer that hangs up may dial again at once, so [`Limits::tunnels`] does not
 /// bound them.
-const BACKLOG: usize = 1024;
+pub(crate) const BACKLOG: usize = 1024;
 
 /// A prefix accepted here. Dropping it withdraws the claim, and refuses the tunnels nobody took.
 ///
@@ -551,11 +558,7 @@ impl Switch {
 		let clock = Deadlines::new(now);
 		let name = NodeName::new(node.unwrap_or_else(NodeId::random));
 		let node = Node::new(name, node.is_some(), clock.clone());
-		let timers = Timers {
-			node: node.clone(),
-			clock: clock.clone(),
-			armed: None,
-		};
+		let timers = Timers::new(&node, &clock);
 		let table = Arc::default();
 		// A simulated run replays it.
 		let loads = Loads::new(kio::clock::rng().random());
@@ -782,15 +785,11 @@ struct Route {
 fn open(dial: Dial, own: bool, buffer: usize) -> (Placed, Call) {
 	let (send, up) = pipe(buffer);
 	let (down, recv) = pipe(buffer);
-	let verdict = kio::Shared::new(None);
-	let awaited = Awaited(verdict.clone());
+	let (judge, awaited) = answer(Verdict::Lost(ResetCode::SESSION_CLOSED));
 	let call = Call {
 		dial,
 		own,
-		judge: Judge {
-			verdict,
-			unsaid: Verdict::Lost(ResetCode::SESSION_CLOSED),
-		},
+		judge,
 		recv: up,
 		send: down,
 		retry: None,
@@ -898,6 +897,14 @@ impl std::fmt::Debug for Timers {
 }
 
 impl Timers {
+	pub(crate) fn new(node: &Node, clock: &Deadlines) -> Self {
+		Self {
+			node: node.clone(),
+			clock: clock.clone(),
+			armed: None,
+		}
+	}
+
 	/// Fire what is due at `now`, and return when to poll next.
 	pub fn poll(&mut self, now: Instant, waiter: &kio::Waiter) -> Option<Instant> {
 		self.clock.advance(now);
