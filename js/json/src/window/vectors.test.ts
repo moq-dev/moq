@@ -9,7 +9,8 @@ const vectors = (await Bun.file(url).json()) as Array<{
 	name: string;
 	first: boolean;
 	frame: string;
-	events: Event<unknown>[];
+	/** Absent when both implementations must refuse the frame. */
+	events?: Event<unknown>[];
 }>;
 
 const frames = new Map(vectors.map((v) => [v.name, v.frame]));
@@ -53,7 +54,7 @@ test("the encoder emits the shared bounded checkpoint bytes", () => {
 });
 
 for (const vector of vectors) {
-	test(`vector decodes: ${vector.name}`, () => {
+	test(`vector ${vector.events ? "decodes" : "is refused"}: ${vector.name}`, () => {
 		const decoder = new Decoder<unknown>();
 		const group = decoder.group();
 		// Every group opens with a header, so position the decoder before a bare op.
@@ -62,7 +63,12 @@ for (const vector of vectors) {
 			while (decoder.next());
 		}
 
-		group.decode(new TextEncoder().encode(vector.frame));
+		const decode = () => group.decode(new TextEncoder().encode(vector.frame));
+		if (!vector.events) {
+			expect(decode).toThrow();
+			return;
+		}
+		decode();
 		const events: Event<unknown>[] = [];
 		for (let event = decoder.next(); event; event = decoder.next()) events.push(event);
 		expect(events).toEqual(vector.events);

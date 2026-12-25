@@ -28,6 +28,7 @@ export namespace Snapshot {
 	export namespace Consumer {
 		export type Config<T> = Pick<Snapshot.Config<T>, "schema"> & {
 			delay?: Duration;
+			maxSize?: number;
 			priority?: number;
 			track: Pick<Track.Consumer, "subscribe">;
 		};
@@ -46,7 +47,9 @@ export namespace Snapshot {
 		setDelay(delay: Snapshot.Consumer.Delay): void;
 	}
 	export class Decoder<T> {
-		constructor(config?: Pick<Snapshot.Config<T>, "schema">);
+		constructor(config?: Pick<Snapshot.Config<T>, "schema"> & {
+			maxSize?: number;
+		});
 		decode(): T | undefined;
 		delta(payload: Uint8Array): void;
 		snapshot(payload: Uint8Array): void;

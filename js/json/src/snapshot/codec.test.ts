@@ -1,5 +1,6 @@
 import { beforeEach, expect, onTestFinished, test } from "bun:test";
 import { Manual } from "@moq/clock/test";
+import { Errors as NetError } from "@moq/net";
 import * as z from "zod/mini";
 import { DuplicateKey, MissingSnapshot } from "../error.ts";
 import { key, resetKeys } from "../key.test-util.ts";
@@ -395,4 +396,42 @@ test("a schema-decoded value shares nothing with the decoder", () => {
 	decoder.snapshot(new TextEncoder().encode('{"a":{"b":1}}'));
 	(decoder.decode()?.a as Doc).b = 2;
 	expect(decoder.decode()).toEqual({ a: { b: 1 } });
+});
+
+test("deltas cannot grow the value past maxSize", () => {
+	const bytes = (text: string) => new TextEncoder().encode(text);
+	const decoder = new Decoder<Doc>({ maxSize: 13 });
+	decoder.snapshot(bytes('{"a":1}'));
+	decoder.delta(bytes('{"b":2}')); // exactly 13 bytes
+	expect(decoder.decode()).toEqual({ a: 1, b: 2 });
+	decoder.delta(bytes('{"a":null}')); // a deletion frees budget
+	decoder.delta(bytes('{"c":3}'));
+	expect(() => decoder.delta(bytes('{"d":4}'))).toThrow(NetError.FrameTooLarge);
+	expect(decoder.value).toBeUndefined();
+	expect(() => decoder.delta(bytes("{}"))).toThrow(MissingSnapshot);
+	// A fresh group recovers.
+	decoder.snapshot(bytes("{}"));
+	expect(decoder.decode()).toEqual({});
+});
+
+test("maxSize refuses a frame before parsing it", () => {
+	const bytes = (text: string) => new TextEncoder().encode(text);
+	const decoder = new Decoder<Doc>({ maxSize: 2 });
+	expect(() => decoder.snapshot(bytes("not json"))).toThrow(NetError.FrameTooLarge);
+	decoder.snapshot(bytes("{}"));
+	expect(() => decoder.delta(bytes("not json"))).toThrow(NetError.FrameTooLarge);
+	expect(decoder.value).toBeUndefined();
+});
+
+test("maxSize counts UTF-8 bytes of the value, not UTF-16 units", () => {
+	const bytes = (text: string) => new TextEncoder().encode(text);
+	const patch = bytes('{"b":"\u20ac"}');
+	// `{"a":1,"b":"\u20ac"}` is 15 units and 17 bytes.
+	const fits = new Decoder({ maxSize: 17 });
+	fits.snapshot(bytes('{"a":1}'));
+	fits.delta(patch);
+	expect(fits.decode()).toEqual({ a: 1, b: "\u20ac" });
+	const refused = new Decoder({ maxSize: 16 });
+	refused.snapshot(bytes('{"a":1}'));
+	expect(() => refused.delta(patch)).toThrow(NetError.FrameTooLarge);
 });

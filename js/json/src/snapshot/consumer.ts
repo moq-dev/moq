@@ -22,7 +22,7 @@ const MAX_REJOINS = 8;
  * and {@link latest} skips to the newest state, for a caller that only wants the current value.
  * What {@link latest} skips is gone, so a later {@link next} resumes after it. Overlapping reads
  * take turns in call order.
- * A frame that fails to decode (malformed JSON, a repeated key, a delta that cannot apply) costs
+ * A frame that fails to decode (malformed JSON, a repeated key, a delta that cannot apply, a value past `maxSize`) costs
  * only its group: the consumer logs a warning, drops the rest of that group, and resyncs from the
  * next group's snapshot.
  * A newest group whose delivery fails is read again by joining the track again, so the reader does
@@ -341,6 +341,15 @@ export namespace Consumer {
 		 * subscription.
 		 */
 		track: Pick<Moq.Track.Consumer, "subscribe">;
+		/**
+		 * Maximum bytes in a frame or the compact JSON of the reconstructed value.
+		 *
+		 * Unset, only the transport's own frame limit applies, so a group of deltas can grow the value
+		 * without bound. Set it when the publisher isn't trusted, at the cost of re-measuring the value
+		 * after every delta. A {@link Consumer} skips a group that exceeds it, like any frame that fails
+		 * to decode, logging a warning.
+		 */
+		maxSize?: number;
 		/** Delivery priority of the consumer's subscription, higher first; defaults to 0. */
 		priority?: number;
 		/**

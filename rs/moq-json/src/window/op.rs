@@ -1,6 +1,6 @@
 //! The group header and wire ops, shared by the encoder and decoder.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// The first frame in every group, naming the retained window and a decodable suffix.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -8,11 +8,20 @@ use serde::{Deserialize, Serialize};
 pub(super) struct Header<T> {
 	/// Absolute index of the oldest retained record.
 	pub offset: u64,
-	/// Absolute index of `records[0]`; omitted when it equals `offset`.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	/// Absolute index of `records[0]`; omitted, never `null`, when it equals `offset`.
+	#[serde(
+		default,
+		deserialize_with = "deserialize_present",
+		skip_serializing_if = "Option::is_none"
+	)]
 	pub start: Option<u64>,
 	/// A suffix of the retained records, oldest first.
 	pub records: Vec<T>,
+}
+
+/// Deserialize a field that may be omitted but not `null`, which `Option` alone would accept.
+fn deserialize_present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+	u64::deserialize(deserializer).map(Some)
 }
 
 /// An incremental frame after the group header.
@@ -39,7 +48,8 @@ mod test {
 		name: String,
 		first: bool,
 		frame: String,
-		events: Vec<Value>,
+		/// Absent when both implementations must refuse the frame.
+		events: Option<Vec<Value>>,
 	}
 
 	/// The exact frame bytes and decoded events, shared with the TypeScript suite.
@@ -51,6 +61,21 @@ mod test {
 		let vectors: Vec<Vector> = serde_json::from_str(include_str!("../../tests/window-vectors.json")).unwrap();
 
 		for vector in vectors {
+			let mut decoder = super::super::Decoder::<Value>::new(Default::default());
+			let mut group = decoder.group();
+			if !vector.first {
+				group
+					.decode(br#"{"offset":0,"records":[{"n":0},{"n":1},{"n":2}]}"#)
+					.unwrap();
+				while group.next_event().is_some() {}
+			}
+			let decoded = group.decode(vector.frame.as_bytes());
+			let Some(expected) = vector.events else {
+				assert!(decoded.is_err(), "{} must be refused", vector.name);
+				continue;
+			};
+			decoded.unwrap_or_else(|err| panic!("{}: {err}", vector.name));
+
 			let encoded = match vector.first {
 				true => {
 					let header: Header<Value> =
@@ -65,15 +90,6 @@ mod test {
 			};
 			assert_eq!(encoded, vector.frame, "{}", vector.name);
 
-			let mut decoder = super::super::Decoder::<Value>::new(Default::default());
-			let mut group = decoder.group();
-			if !vector.first {
-				group
-					.decode(br#"{"offset":0,"records":[{"n":0},{"n":1},{"n":2}]}"#)
-					.unwrap();
-				while group.next_event().is_some() {}
-			}
-			group.decode(vector.frame.as_bytes()).unwrap();
 			let events: Vec<_> = std::iter::from_fn(|| group.next_event())
 				.map(|event| {
 					use super::super::Event;
@@ -84,7 +100,7 @@ mod test {
 					}
 				})
 				.collect();
-			assert_eq!(events, vector.events, "{}", vector.name);
+			assert_eq!(events, expected, "{}", vector.name);
 		}
 	}
 

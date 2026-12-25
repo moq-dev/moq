@@ -928,6 +928,31 @@ test("snapshot consumer resyncs from the next group after a frame that fails to 
 	}
 });
 
+test("snapshot consumer skips a group whose deltas grow past maxSize", async () => {
+	const encode = (text: string) => new TextEncoder().encode(text);
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MILLI, maxAge: null });
+	// A held subscription, so `next()` reads the first group instead of skipping to the newest.
+	const consumer = new Consumer<Value>({ track, delay: Duration.millis(30_000), maxSize: 13 });
+	const warn = spyOn(console, "warn").mockImplementation(() => {});
+	try {
+		let ms = 0;
+		for (const frames of [['{"a":1}', '{"b":2}', '{"c":3}', '{"a":4}'], ['{"a":5}']]) {
+			const [first, ...rest] = frames.map((text) => ({
+				payload: encode(text),
+				timestamp: Time.Timestamp.fromMillis(++ms),
+			}));
+			const group = track.appendGroup(first);
+			for (const frame of rest) group.writeFrame(frame);
+			group.finish();
+		}
+		track.finish();
+		expect(await drain(consumer)).toEqual([{ a: 1 }, { a: 1, b: 2 }, { a: 5 }]);
+		expect(warn).toHaveBeenCalledTimes(1);
+	} finally {
+		warn.mockRestore();
+	}
+});
+
 test("a value that fails the schema rejects the read", async () => {
 	const track = new Track.Producer("test", { timescale: Time.Timescale.MILLI });
 	const consumer = new Consumer({ track, schema: z.object({ n: z.number() }) });

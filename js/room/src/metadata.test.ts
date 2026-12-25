@@ -161,6 +161,79 @@ test("a value that does not match its schema ends that track's subscription only
 	}
 });
 
+test("deltas cannot grow a participant's metadata without bound", async () => {
+	onTestFinished(new Manual().install().close);
+	const net = new Net.Broadcast.Producer();
+	const catalog = new Signal<ExtendedCatalog | undefined>({ hang: { user: { track: TRACK.user } } });
+	const active = new Signal<Net.Broadcast.Consumer | undefined>(net.consume());
+	const track = defined(net.createTrack(TRACK.user, { timescale: Net.Time.Timescale.MILLI }));
+	const warn = spyOn(console, "warn").mockImplementation(() => {});
+	const consumed = consume({ out: { catalog, active } } as unknown as Watch.Broadcast);
+	let ms = 0;
+	const frame = (value: unknown) => ({
+		payload: new TextEncoder().encode(JSON.stringify(value)),
+		timestamp: Net.Time.Timestamp.fromMillis(++ms),
+	});
+	try {
+		// Each frame is small, and only their sum passes the 64 KiB budget.
+		const group = track.appendGroup(frame({ name: "Alice" }));
+		for (let i = 0; i < 3; i++) group.writeFrame(frame({ [`pad${i}`]: "x".repeat(20 * 1024) }));
+		group.writeFrame(frame({ name: "Bob" }));
+		await flush();
+		expect(consumed.user.name.peek()).toBe("Bob");
+		expect(warn).not.toHaveBeenCalled();
+
+		group.writeFrame(frame({ name: "Mallory", pad3: "x".repeat(20 * 1024) }));
+		group.writeFrame(frame({ name: "Mallory" }));
+		await flush();
+		expect(consumed.user.name.peek()).toBe("Bob");
+		expect(warn).toHaveBeenCalledTimes(1);
+
+		// Only that group is lost: the next snapshot is read.
+		track.appendGroup(frame({ name: "Carol" })).finish();
+		await flush();
+		expect(consumed.user.name.peek()).toBe("Carol");
+	} finally {
+		consumed.close();
+		warn.mockRestore();
+		net.close();
+	}
+});
+
+test("metadata past the size limit is not published, and the next value that fits is", async () => {
+	onTestFinished(new Manual().install().close);
+	const net = new Net.Broadcast.Producer();
+	const catalog = new Signal<ExtendedCatalog>({});
+	const active = new Signal(net);
+	const user = userFields({ name: "Alice" });
+	const error = spyOn(console, "error").mockImplementation(() => {});
+	const served = serve({ out: { active }, catalog } as unknown as Publish.Broadcast, {
+		user,
+		preview: new Signal<Preview>({}),
+	});
+	const consumed = consume({ out: { catalog, active: new Signal(net.consume()) } } as unknown as Watch.Broadcast);
+	try {
+		await flush();
+		expect(consumed.user.name.peek()).toBe("Alice");
+
+		user.avatar.set(`data:,${"x".repeat(64 * 1024)}`);
+		await flush();
+		expect(error).toHaveBeenCalledTimes(1);
+		expect(consumed.user.avatar.peek()).toBeUndefined();
+
+		user.avatar.set("https://example.com/alice.png");
+		user.name.set("Bob");
+		await flush();
+		expect(consumed.user.avatar.peek()).toBe("https://example.com/alice.png");
+		expect(consumed.user.name.peek()).toBe("Bob");
+	} finally {
+		consumed.close();
+		served.close();
+		error.mockRestore();
+		net.close();
+	}
+});
+
 test("an unrelated catalog update keeps the metadata subscriptions", async () => {
 	onTestFinished(new Manual().install().close);
 	const net = new Net.Broadcast.Producer();

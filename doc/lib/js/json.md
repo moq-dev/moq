@@ -26,4 +26,4 @@ for await (const { value, at } of consumer) {
 }
 ```
 
-Pass `delay` to `Snapshot.Consumer` if you align state updates with delayed media playout. Rust twin: [`moq-json`](/lib/rs/moq-json).
+Pass `delay` to `Snapshot.Consumer` if you align state updates with delayed media playout. Set `maxSize` when the publisher is untrusted: small deltas can otherwise grow the value without bound, and a group past it is skipped. Rust twin: [`moq-json`](/lib/rs/moq-json).

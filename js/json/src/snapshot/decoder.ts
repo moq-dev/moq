@@ -1,7 +1,10 @@
+import { Errors as NetError } from "@moq/net";
 import { merge } from "../diff.ts";
 import { MissingSnapshot } from "../error.ts";
 import { parse } from "../parse.ts";
 import type { Config } from "./encoder.ts";
+
+const utf8 = new TextEncoder();
 
 /**
  * Reconstructs a JSON value from the snapshot and delta frames of a group.
@@ -17,21 +20,30 @@ import type { Config } from "./encoder.ts";
  */
 export class Decoder<T> {
 	#schema?: Config<T>["schema"];
+	#maxSize?: number;
 	// The reconstructed value, `undefined` until the first snapshot.
 	#current?: unknown;
 
-	constructor(config: Pick<Config<T>, "schema"> = {}) {
+	constructor(
+		config: Pick<Config<T>, "schema"> & {
+			/** Maximum bytes in a frame or the compact JSON of the reconstructed value; unset, neither is limited. */
+			maxSize?: number;
+		} = {},
+	) {
 		this.#schema = config.schema;
+		this.#maxSize = config.maxSize;
 	}
 
 	/**
 	 * Apply a group's first frame: a full snapshot that replaces the current value.
 	 *
-	 * Call this at every group boundary, not only the first. A refused snapshot clears the value.
+	 * Call this at every group boundary, not only the first. A refused snapshot clears the value,
+	 * including one past `maxSize`, which throws `FrameTooLarge`.
 	 */
 	snapshot(payload: Uint8Array): void {
 		this.#current = undefined;
-		this.#current = parse(payload);
+		this.#checkFrame(payload);
+		this.#current = this.#checkValue(parse(payload));
 	}
 
 	/**
@@ -39,12 +51,27 @@ export class Decoder<T> {
 	 *
 	 * Throws when no snapshot has been applied yet, since a patch has nothing to apply to. A failed
 	 * snapshot or delta clears the value, so later deltas fail until the next snapshot.
+	 * A patch or a result past `maxSize` throws `FrameTooLarge`.
 	 */
 	delta(payload: Uint8Array): void {
 		const current = this.#current;
 		if (current === undefined) throw new MissingSnapshot();
 		this.#current = undefined;
-		this.#current = merge(current, parse(payload));
+		this.#checkFrame(payload);
+		this.#current = this.#checkValue(merge(current, parse(payload)));
+	}
+
+	// Refuse an oversized frame before spending anything on parsing it.
+	#checkFrame(payload: Uint8Array): void {
+		if (this.#maxSize !== undefined && payload.byteLength > this.#maxSize) throw new NetError.FrameTooLarge();
+	}
+
+	// Refuse a value whose compact JSON is past the budget, so small patches can't grow it without bound.
+	#checkValue(value: unknown): unknown {
+		if (this.#maxSize !== undefined && utf8.encode(JSON.stringify(value)).byteLength > this.#maxSize) {
+			throw new NetError.FrameTooLarge();
+		}
+		return value;
 	}
 
 	/**
