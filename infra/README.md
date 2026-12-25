@@ -234,11 +234,12 @@ build closure from `nix develop --profile`, uploading only missing paths, plus
 builds outside the dev shell. Both Linux runners also publish the pinned
 `.#swole` benchmark runner for Instructions and Weekly.
 
-On every push to `main` that changes their inputs, `cache.yml` publishes
-`moq-relay`, `moq`, `moq-boy` and `moq-shaper` on x86_64 and aarch64 Linux. Each runner finishes its active
-upload while newer pushes replace only its pending job. Smoke's Nix lane uses
-`just gh cache-rev` to pin the newest push whose x86_64 job succeeded, even if
-the ARM job failed or is still running. Each package builds one derivation per
+At 06:00 UTC each day, or on a manual dispatch on `main`, `cache.yml`
+publishes `moq-relay`, `moq`, `moq-boy` and `moq-shaper` on x86_64 and
+aarch64 Linux. Each runner finishes its active upload while newer runs wait.
+Smoke's Nix lane uses `just gh cache-rev` to pin the newest scheduled or
+manually dispatched run whose x86_64 job succeeded, even if the ARM job failed
+or is still running. Each package builds one derivation per
 crate (`nix/crates.nix`). Publishing `.#<package>.deps` first lets later builds
 reuse unchanged crates even if the package build fails.
 
@@ -254,8 +255,8 @@ paths before their dependents expire, so `flake.nix` sets `fallback = true`.
 
 `cache-warm.yml` keeps one active and one pending run per runner. A push that
 skips the dev-shell matrix leaves its objects to expire 7 to 14 days after the
-last refresh. The next input change or manual dispatch republishes them. The same
-holds for `cache.yml` and the closure Smoke pins.
+last refresh. The next input change or manual dispatch republishes them.
+`cache.yml` refreshes the closure Smoke pins daily.
 
 Both buckets live in Backblaze B2's `us-east-005` region. They are private:
 the Worker signs each read (SigV4) with the bucket's read-only key, so nobody
@@ -392,7 +393,7 @@ To rotate the key, run `keygen` again and add the new public key next to the
 old one in `flake.nix`. Drop the old key once nothing signed with it matters:
 never for released ones unless they are re-signed, and for CI paths only after
 emptying `nix-ci-moq-dev`, since the refresh keeps the newest cached commit's
-paths, with their old signatures, indefinitely. The next Cache push refills it.
+paths, with their old signatures, indefinitely. The next scheduled or manually dispatched Cache run refills it.
 
 ## Bootstrapping the Maven repository
 

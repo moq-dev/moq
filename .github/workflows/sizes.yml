@@ -2,9 +2,9 @@ name: Shipping sizes
 
 on:
   # Only the protected main branch supplies code and artifacts. A manual run
-  # measures the latest non-cancelled Nightly on main at its original revision.
+  # measures the latest non-cancelled Weekly release on main at its original revision.
   workflow_run: # zizmor: ignore[dangerous-triggers]
-    workflows: [Nightly]
+    workflows: [Weekly release]
     branches: [main]
     types: [completed]
   workflow_dispatch:
@@ -31,7 +31,7 @@ jobs:
       run: ${{ steps.build.outputs.run }}
       revision: ${{ steps.build.outputs.revision }}
     steps:
-      - name: Identify the Nightly build
+      - name: Identify the Weekly release build
         id: build
         env:
           GH_TOKEN: ${{ github.token }}
@@ -39,7 +39,7 @@ jobs:
           REVISION: ${{ github.event.workflow_run.head_sha }}
         run: |
           if [[ -z "$RUN_ID" ]]; then
-            build=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow nightly.yml --branch main --status completed \
+            build=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow weekly-release.yml --branch main --status completed \
               --json databaseId,headSha,conclusion --jq 'map(select(.conclusion != "cancelled"))[0]')
             RUN_ID=$(jq -er '.databaseId' <<<"$build")
             REVISION=$(jq -er '.headSha' <<<"$build")
@@ -53,7 +53,7 @@ jobs:
             ["Release Py FFI", "Release FFI", "libmoq", "Release C", "moq-relay", "moq-cli"] - $built | join(", ")
           ' <<<"$jobs")
           if [[ -n "$missing" ]]; then
-            echo "::notice::Skipping sizes because Nightly did not complete $missing"
+            echo "::notice::Skipping sizes because Weekly release did not complete $missing"
             exit 0
           fi
           echo "run=$RUN_ID" >> "$GITHUB_OUTPUT"

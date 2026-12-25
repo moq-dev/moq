@@ -84,7 +84,7 @@ jobs:
       github.event.workflow_run.event != 'pull_request_target' &&
       !(github.event.workflow_run.name == 'Shipping sizes' && github.event.workflow_run.event == 'workflow_dispatch') &&
       (github.event.workflow_run.event == 'schedule' ||
-      !contains(fromJSON('["GStreamer CI image", "Instructions", "Interop", "Nightly", "Nightly signal", "Weekly", "Weekly release", "Smoke", "Smoke toolchain update", "TS", "Video"]'), github.event.workflow_run.name))
+      !contains(fromJSON('["Cache", "GStreamer CI image", "Instructions", "Interop", "Nightly", "Nightly signal", "Weekly", "Weekly release", "Smoke", "Smoke toolchain update", "TS", "Video"]'), github.event.workflow_run.name))
     runs-on: ubuntu-latest
     # The webhook lives in the `alert` Environment, which admits only `main`,
     # where workflow_run runs. It is not a release credential, so it stays out
