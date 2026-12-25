@@ -164,3 +164,76 @@ async fn finish_flushes_pending_outcomes() {
 	}
 	assert_eq!(refused, 100);
 }
+
+#[derive(Debug)]
+struct SeenObservation {
+	is_final: bool,
+	traffic: usize,
+	sessions: usize,
+	closed_sessions: usize,
+}
+
+fn observer(seen: std::sync::Arc<std::sync::Mutex<Vec<SeenObservation>>>) -> Observer {
+	Observer::new(move |observation| {
+		seen.lock().unwrap().push(SeenObservation {
+			is_final: observation.is_final,
+			traffic: observation.report.traffic.len(),
+			sessions: observation.report.sessions.len(),
+			closed_sessions: observation.report.sessions.iter().filter(|entry| entry.closed).count(),
+		});
+	})
+}
+
+/// Every scheduled drain invokes the observer, and finishing invokes one final drain that can
+/// contain rows pruned by that readout.
+#[tokio::test(start_paused = true)]
+async fn observer_sees_periodic_and_final_pruned_reports() {
+	let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+	let origin = produce_origin();
+	let (producer, publisher) = Producer::new(
+		Config::new(origin)
+			.with_interval(std::time::Duration::from_secs(1))
+			.with_observer(observer(seen.clone())),
+	)
+	.unwrap();
+	let publisher = tokio::spawn(publisher.run());
+	let session = producer
+		.registry()
+		.tier(Tier::default())
+		.session(moq_net::stats::SessionInfo::new(Path::from_static("observer")));
+	drive_tick().await;
+	{
+		let observed = seen.lock().unwrap();
+		let periodic = observed
+			.iter()
+			.find(|observation| !observation.is_final)
+			.expect("periodic observation");
+		assert!(periodic.sessions > 0);
+		assert_eq!(periodic.traffic, 0);
+	}
+
+	drop(session);
+	producer.finish();
+	publisher.await.unwrap();
+	let seen = seen.lock().unwrap();
+	let final_observation = seen.last().expect("final observation");
+	assert!(final_observation.is_final);
+	assert!(
+		final_observation.closed_sessions > 0,
+		"final drain prunes the dropped session"
+	);
+}
+
+/// Dropping the last producer clone closes the publisher at the next tick, without a final
+/// observer readout because no explicit finish requested one.
+#[tokio::test(start_paused = true)]
+async fn observer_has_no_final_report_when_producer_drops() {
+	let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+	let origin = produce_origin();
+	let (producer, publisher) = Producer::new(Config::new(origin).with_observer(observer(seen.clone()))).unwrap();
+	let publisher = tokio::spawn(publisher.run());
+	drive_tick().await;
+	drop(producer);
+	publisher.await.unwrap();
+	assert!(seen.lock().unwrap().iter().all(|observation| !observation.is_final));
+}

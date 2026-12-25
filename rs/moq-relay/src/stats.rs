@@ -50,6 +50,11 @@ pub struct Config {
 	#[serde(skip)]
 	pub registry: moq_net::stats::Config,
 
+	/// Observe each drained stats report synchronously. Requires `mode = "full"`.
+	#[usage(skip)]
+	#[serde(skip)]
+	pub observer: Option<moq_stats::produce::Observer>,
+
 	/// Select off, aggregate (internal /metrics only), or full (also publish stats).
 	/// Defaults to full when stats-enabled is true, else aggregate when internal-listen
 	/// is set, so /metrics counts traffic, and off otherwise. Only mode=off opts out.
@@ -145,6 +150,7 @@ impl Default for Config {
 	fn default() -> Self {
 		Self {
 			registry: Default::default(),
+			observer: None,
 			mode: None,
 			enabled: false,
 			prefix: ".stats".into(),
@@ -189,6 +195,10 @@ impl Config {
 	/// Run by both `Config::resolve` and [`Cluster::new`](crate::cluster::Cluster::new),
 	/// which embedders call directly.
 	pub(crate) fn check(&self, cluster: &crate::cluster::Config) -> anyhow::Result<Option<crate::cluster::StatsPaths>> {
+		anyhow::ensure!(
+			self.observer.is_none() || self.mode() == Mode::Full,
+			"stats.observer requires stats.mode=full"
+		);
 		if self.mode() != Mode::Off {
 			self.prefix()?;
 		}
@@ -237,6 +247,10 @@ impl Config {
 		self,
 		origin: origin::Producer,
 	) -> anyhow::Result<(moq_stats::Producer, Option<moq_stats::Publisher>)> {
+		anyhow::ensure!(
+			self.observer.is_none() || self.mode() == Mode::Full,
+			"stats.observer requires stats.mode=full"
+		);
 		if self.mode() == Mode::Off {
 			return Ok((moq_stats::Producer::disabled(), None));
 		}
@@ -264,6 +278,7 @@ impl Config {
 		let depth = self.depth;
 		let linger = self.linger();
 		let roots = self.roots;
+		let observer = self.observer;
 		tracing::info!(%prefix, ?interval, node = ?node, depth, ?linger, roots, "stats publishing enabled");
 		let mut config = moq_stats::produce::Config::new(origin)
 			.with_registry(self.registry)
@@ -271,6 +286,9 @@ impl Config {
 			.with_node(node)
 			.with_depth(depth)
 			.with_roots(roots);
+		if let Some(observer) = observer {
+			config = config.with_observer(observer);
+		}
 		if let Some(interval) = interval {
 			config = config.with_interval(interval);
 		}

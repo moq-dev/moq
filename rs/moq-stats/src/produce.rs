@@ -1,6 +1,7 @@
 //! The publishing half: drain a [`Registry`] on an interval into stats tracks.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use std::task::{Poll, ready};
@@ -89,6 +90,11 @@ pub struct Config {
 	/// root returning after that is a new broadcast. The registry also stops counting
 	/// `<prefix>` under each session's own root, where a relay mounts the view.
 	pub roots: bool,
+	/// Observe each drained report synchronously, before its frames are serialized.
+	/// A final observation is delivered only when [`Producer::finish`] is called after
+	/// the publisher starts. Dropping the producer, finishing before its first poll,
+	/// origin refusal, and release failures do not produce a final observation.
+	pub observer: Option<Observer>,
 }
 
 /// Prints every setting but the origin handle, which carries no `Debug` of its own.
@@ -102,6 +108,7 @@ impl std::fmt::Debug for Config {
 			.field("depth", &self.depth)
 			.field("linger", &self.linger)
 			.field("roots", &self.roots)
+			.field("observer", &self.observer)
 			.finish_non_exhaustive()
 	}
 }
@@ -119,6 +126,7 @@ impl Config {
 			depth: 0,
 			linger: DEFAULT_LINGER,
 			roots: false,
+			observer: None,
 		}
 	}
 
@@ -164,6 +172,48 @@ impl Config {
 	pub fn with_roots(mut self, roots: bool) -> Self {
 		self.roots = roots;
 		self
+	}
+
+	/// Observe each drained report synchronously before it is published.
+	pub fn with_observer(mut self, observer: Observer) -> Self {
+		self.observer = Some(observer);
+		self
+	}
+}
+
+/// One report drained by [`Producer`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Observation<'a> {
+	/// The report drained from the registry.
+	pub report: &'a Report,
+	/// The instant used to drain the registry and timestamp this observation.
+	pub at: moq_net::clock::Instant,
+	/// Whether this is the final shutdown drain.
+	pub is_final: bool,
+}
+
+/// A synchronous callback invoked after each registry drain.
+#[derive(Clone)]
+pub struct Observer(Arc<dyn for<'a> Fn(&'a Observation<'a>) + Send + Sync>);
+
+impl std::panic::UnwindSafe for Observer {}
+impl std::panic::RefUnwindSafe for Observer {}
+
+impl std::fmt::Debug for Observer {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_tuple("Observer").field(&"<callback>").finish()
+	}
+}
+
+impl Observer {
+	/// Build an observer from a synchronous callback.
+	pub fn new(callback: impl for<'a> Fn(&'a Observation<'a>) + Send + Sync + 'static) -> Self {
+		Self(Arc::new(callback))
+	}
+
+	fn call(&self, observation: &Observation<'_>) {
+		(self.0)(observation);
 	}
 }
 
@@ -213,6 +263,7 @@ impl Producer {
 			depth,
 			linger,
 			roots,
+			observer,
 		} = config;
 		// An empty node is indistinguishable from "no node set"; collapse it so
 		// downstream code only sees a single representation. We do this here
@@ -236,6 +287,7 @@ impl Producer {
 			linger,
 			interval,
 			roots,
+			observer,
 			hold: None,
 		};
 		let publisher = Publisher(Run::Idle(Box::new(task), finished.consume(), tracing::Span::current()));
@@ -408,15 +460,16 @@ impl Running {
 				true
 			});
 			if finished {
-				self.drain.collect();
-				self.drain.publish_final(kio::clock::now());
+				let at = kio::clock::now();
+				self.drain.collect_at(at, true);
+				self.drain.publish_final(at);
 				return Poll::Ready(());
 			}
 			let scheduled = ready!(tick);
 			if self.finished.is_closed() {
 				return Poll::Ready(());
 			}
-			self.drain.collect();
+			self.drain.collect_at(kio::clock::now(), false);
 			self.drain.publish(scheduled);
 		}
 	}
@@ -432,6 +485,7 @@ struct Task {
 	linger: Duration,
 	interval: Duration,
 	roots: bool,
+	observer: Option<Observer>,
 	/// Every broadcast stays unannounced until this closes. `None` once it has, or if never held.
 	hold: Option<kio::Consumer<()>>,
 }
@@ -537,10 +591,20 @@ impl Drain {
 
 	/// Drain the registry and sort each entry into its pending frames,
 	/// creating bucket tracks on first sight.
+	#[cfg(any(test, feature = "bench"))]
 	fn collect(&mut self) {
-		self.task
-			.registry
-			.report(&mut self.report, moq_net::clock::Instant::now());
+		self.collect_at(kio::clock::now(), false);
+	}
+
+	fn collect_at(&mut self, at: Instant, is_final: bool) {
+		self.task.registry.report(&mut self.report, at);
+		if let Some(observer) = &self.task.observer {
+			observer.call(&Observation {
+				report: &self.report,
+				at,
+				is_final,
+			});
+		}
 		self.tick += 1;
 		self.node.collect(&self.report, self.tick, self.task.depth);
 		if self.task.roots {
@@ -2365,6 +2429,7 @@ mod tests {
 				// Hundreds of drains, each an interval apart, stay inside the relays' cache.
 				interval: Duration::from_millis(10),
 				roots: false,
+				observer: None,
 				hold: None,
 			})
 			.unwrap();
@@ -2924,6 +2989,7 @@ mod tests {
 			linger: DEFAULT_LINGER,
 			interval,
 			roots: false,
+			observer: None,
 			hold: None,
 		})
 		.unwrap();
@@ -3724,6 +3790,7 @@ mod tests {
 			linger: DEFAULT_LINGER,
 			interval: Duration::from_secs(1),
 			roots: false,
+			observer: None,
 			hold: None,
 		})
 		.expect("drain");
@@ -4030,6 +4097,7 @@ mod tests {
 			linger: DEFAULT_LINGER,
 			interval: Duration::from_secs(1),
 			roots: false,
+			observer: None,
 			hold: None,
 		})
 		.expect("drain");
@@ -4267,6 +4335,7 @@ mod tests {
 					linger: DEFAULT_LINGER,
 					interval: Duration::from_secs(1),
 					roots: false,
+					observer: None,
 					hold: None,
 				})
 				.expect("drain");
@@ -4374,6 +4443,7 @@ mod tests {
 			linger: Duration::from_secs(10),
 			interval: Duration::from_secs(1),
 			roots: false,
+			observer: None,
 			hold: None,
 		})
 		.unwrap();
@@ -4552,6 +4622,7 @@ mod tests {
 			linger: Duration::ZERO,
 			interval: Duration::from_secs(1),
 			roots: false,
+			observer: None,
 			hold: None,
 		})
 		.unwrap();

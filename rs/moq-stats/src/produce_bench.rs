@@ -43,6 +43,7 @@ impl Driver {
 			linger: Duration::from_secs(300),
 			interval: Duration::from_secs(1),
 			roots: false,
+			observer: None,
 			hold: None,
 		};
 		Some(Self {

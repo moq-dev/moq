@@ -472,6 +472,7 @@ impl Config {
 struct Programmatic {
 	cluster_shutdown: Option<crate::shutdown::Observer>,
 	stats_registry: moq_net::stats::Config,
+	stats_observer: Option<moq_stats::produce::Observer>,
 	listen_provider: Option<moq_tokio::crypto::Provider>,
 	connect_provider: Option<moq_tokio::crypto::Provider>,
 	https_provider: Option<moq_tokio::crypto::Provider>,
@@ -501,6 +502,7 @@ impl Programmatic {
 		Self {
 			cluster_shutdown: config.cluster_shutdown.clone(),
 			stats_registry: config.stats.registry.clone(),
+			stats_observer: config.stats.observer.clone(),
 			listen_provider: config.listen.tls.provider.clone(),
 			connect_provider: config.connect.tls.provider.clone(),
 			https_provider: config.web.https.provider.clone(),
@@ -530,6 +532,7 @@ impl Programmatic {
 	fn restore(self, config: &mut Config) {
 		config.cluster_shutdown = self.cluster_shutdown;
 		config.stats.registry = self.stats_registry;
+		config.stats.observer = self.stats_observer;
 		config.listen.tls.provider = self.listen_provider;
 		config.connect.tls.provider = self.connect_provider;
 		config.web.https.provider = self.https_provider;
@@ -1952,6 +1955,7 @@ max_streams = 64
 		let mut config = parsed.config;
 		config.listen.implementation = Some("listener/1".into());
 		config.stats.registry.tracks = true;
+		config.stats.observer = Some(moq_stats::produce::Observer::new(|_| {}));
 		config.connect.implementation = Some("dialer/2".into());
 		config.connect.backoff.healthy = Some(std::time::Duration::from_secs(7).into());
 		config.quic.congestion_control = Some(moq_tokio::quic::CongestionControl::Custom(custom.clone()));
@@ -1975,6 +1979,7 @@ max_streams = 64
 		assert_eq!(kept.cluster.max_hops, Some(7), "the file was merged");
 		assert_eq!(kept.listen.implementation.as_deref(), Some("listener/1"));
 		assert!(kept.stats.registry.tracks);
+		assert!(kept.stats.observer.is_some(), "the observer survives a TOML merge");
 		assert_eq!(kept.connect.implementation.as_deref(), Some("dialer/2"));
 		assert_eq!(
 			kept.connect.backoff.healthy,
@@ -1993,6 +1998,30 @@ max_streams = 64
 			config.quic.congestion_control,
 			Some(moq_tokio::quic::CongestionControl::Cubic)
 		);
+	}
+
+	#[test]
+	fn stats_observer_requires_full_mode() {
+		for mode in [crate::stats::Mode::Off, crate::stats::Mode::Aggregate] {
+			let config = crate::stats::Config {
+				mode: Some(mode),
+				observer: Some(moq_stats::produce::Observer::new(|_| {})),
+				..Default::default()
+			};
+			let error = config.check(&Default::default()).expect_err("unsupported mode");
+			assert!(error.to_string().contains("stats.observer"), "{error}");
+
+			let config = crate::stats::Config {
+				mode: Some(mode),
+				observer: Some(moq_stats::produce::Observer::new(|_| {})),
+				..Default::default()
+			};
+			let error = config
+				.build(moq_tokio::origin::spawn())
+				.err()
+				.expect("unsupported mode");
+			assert!(error.to_string().contains("stats.observer"), "{error}");
+		}
 	}
 
 	/// One source a merged setting is read from, and what it must end up as.
