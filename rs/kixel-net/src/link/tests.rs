@@ -78,6 +78,8 @@ fn granting(grant: Grant) -> wire::AuthReply {
 		subscribe: grant.subscribe,
 		dial: grant.dial,
 		accept: grant.accept,
+		push: grant.push,
+		listen: grant.listen,
 		expires: None,
 	}
 }

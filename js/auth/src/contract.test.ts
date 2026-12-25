@@ -267,6 +267,14 @@ test("a tunnel-only grant is useful, spelled as the Rust crate writes it", () =>
 	}
 });
 
+test("a push-only grant is useful, spelled as the Rust crate writes it", () => {
+	for (const grant of [{ push: ["inbox"] }, { listen: [""] }, { push: ["a"], listen: ["b"] }] satisfies Grant[]) {
+		expect(GrantSchema.parse(grant)).toEqual(grant);
+	}
+	// An older relay refuses even an empty verb, so parsing drops it.
+	expect(GrantSchema.parse({ publish: ["a"], push: [], listen: [] })).toEqual({ publish: ["a/**"] });
+});
+
 test("grant metadata passes through as given, and a refusal never echoes it", () => {
 	const metadata = JSON.parse('{"user":"alice","__proto__":"kept"}');
 	expect(JSON.stringify(GrantSchema.parse({ publish: [""], metadata }))).toBe(

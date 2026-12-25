@@ -50,9 +50,9 @@ fn edges_exchange_claims() {
 #[test]
 fn claims_stay_within_their_service() {
 	let mut world = World::new();
-	let services = [Service::Stream, Service::Datagram, Service::Moq];
-	let [near, far] = [[1, 2, 3], [4, 5, 6]].map(|ids| ids.map(|id| world.node(id, false)));
-	let config = |nodes: &[Node; 3]| {
+	let services = Service::ALL;
+	let [near, far] = [[1, 2, 3, 4], [5, 6, 7, 8]].map(|ids| ids.map(|id| world.node(id, false)));
+	let config = |nodes: &[Node; 4]| {
 		services
 			.iter()
 			.zip(nodes)
@@ -63,35 +63,62 @@ fn claims_stay_within_their_service() {
 	let pair = world.link(config(&near), |_| config(&far));
 	claim(&near[0], "tunnel");
 	claim(&near[2], "show");
+	claim(&near[3], "inbox");
 	world.settle();
 	let seen = services.map(|service| serve(&pair.server.service(service).unwrap()));
-	assert_eq!(seen, [vec![live("tunnel", 1)], vec![], vec![live("show", 1)]]);
+	assert_eq!(
+		seen,
+		[
+			vec![live("tunnel", 1)],
+			vec![],
+			vec![live("show", 1)],
+			vec![live("inbox", 1)]
+		]
+	);
 }
 
 /// Each service reads its own part of a grant: a tunnel needs `accept` to be claimed and `dial`
-/// to be heard of, MoQ `publish` and `subscribe`.
+/// to be heard of, MoQ `publish` and `subscribe`, and pushed MoQ `listen` and `push`.
 #[test]
 fn a_grant_covers_one_service_alone() {
-	let mut world = World::new();
-	let [stream, moq] = [1, 2].map(|id| world.node(id, false));
-	let [far_stream, far_moq] = [3, 4].map(|id| world.node(id, false));
-	let client = on(Service::Stream, &stream).with_service(Service::Moq, Attach::new(moq.clone()));
-	for node in [&stream, &moq] {
-		claim(node, "mine");
+	let all = || prefix("");
+	// What the client is granted, which services take its claims, and which tell it of others'.
+	let none = Grant::default;
+	let cases: [(Grant, &[Service], &[Service]); 6] = [
+		(none().with_publish(all()), &[Service::Moq], &[]),
+		(none().with_subscribe(all()), &[], &[Service::Moq]),
+		(none().with_accept(all()), &[Service::Stream, Service::Datagram], &[]),
+		(none().with_dial(all()), &[], &[Service::Stream, Service::Datagram]),
+		(none().with_listen(all()), &[Service::MoqPush], &[]),
+		(none().with_push(all()), &[], &[Service::MoqPush]),
+	];
+	for (grant, claims, hears) in cases {
+		let mut world = World::new();
+		let mut run = |id: u64, at: &str| {
+			(Service::ALL.into_iter().zip(id..)).fold(
+				Config::new().with_grant(Grant::all()),
+				|config, (service, id)| {
+					let node = world.node(id, false);
+					claim(&node, at);
+					config.with_service(service, Attach::new(node))
+				},
+			)
+		};
+		let (client, server) = (run(1, "mine"), run(11, "theirs"));
+		let pair = world.link(client, |_| server.with_grant(grant.clone()));
+		for service in Service::ALL {
+			let seen = [&pair.server, &pair.client].map(|link| serve(&link.service(service).unwrap()));
+			let shown = |services: &[Service], at: &str| match services.contains(&service) {
+				true => vec![live(at, 1)],
+				false => vec![],
+			};
+			assert_eq!(
+				seen,
+				[shown(claims, "mine"), shown(hears, "theirs")],
+				"{service:?} under {grant:?}"
+			);
+		}
 	}
-	for node in [&far_stream, &far_moq] {
-		claim(node, "theirs");
-	}
-	let pair = world.link(client, |_| {
-		on(Service::Stream, &far_stream)
-			.with_service(Service::Moq, Attach::new(far_moq.clone()))
-			.with_grant(Grant::default().with_accept(prefix("")).with_subscribe(prefix("")))
-	});
-	let seen = |link: &kixel_net::link::Link<_>| {
-		[Service::Stream, Service::Moq].map(|service| serve(&link.service(service).unwrap()))
-	};
-	assert_eq!(seen(&pair.server), [vec![live("mine", 1)], vec![]]);
-	assert_eq!(seen(&pair.client), [vec![], vec![live("theirs", 1)]]);
 }
 
 /// Granting more brings claims it covers, and granting less takes back the rest at once, for

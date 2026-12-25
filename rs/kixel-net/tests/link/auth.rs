@@ -41,6 +41,27 @@ fn both_ends_present_and_grant() {
 	assert_eq!(pair.client.issued(), granted);
 }
 
+/// Each verb crosses the wire as itself, whichever others come with it.
+#[test]
+fn a_grant_keeps_each_verb_over_the_wire() {
+	let push = Grant::default().with_push(prefix("p"));
+	let listen = Grant::default().with_listen(prefix("l"));
+	let every = Grant::default()
+		.with_publish(prefix("a"))
+		.with_subscribe(prefix("b"))
+		.with_dial(prefix("c"))
+		.with_accept(prefix("d"))
+		.with_push(prefix("e"))
+		.with_listen(prefix("f"));
+	let mut world = World::new();
+	let pair = world.link(Config::new(), |_| Config::new().with_grant(Grant::default()));
+	for grant in [push, listen, every, Grant::all()] {
+		pair.server.grant(grant.clone());
+		world.settle();
+		assert_eq!(pair.client.granted(), grant);
+	}
+}
+
 /// The path the client dials reaches the server before it answers, and shows no token in a log.
 #[test]
 fn a_server_hears_the_path() {

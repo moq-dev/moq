@@ -46,11 +46,25 @@ A grant can also set `dial` and `accept`, prefix lists for opening and accepting
 
 They take effect on a relay that has [tunnels](/bin/relay/cluster#tunnels) enabled, on `kixel-00-wip` connections. Any other carries none, so there they change nothing.
 
-- `publish`, `subscribe`, `dial`, and `accept` never imply each other. Tunnel rights alone admit a session, unless its `SETUP` declares a publisher or subscriber role.
+- No verb implies another. Tunnel rights alone admit a session, unless its `SETUP` declares a publisher or subscriber role.
 - `dial` and `accept` take bare prefixes (`svc`, not `svc/**`) and no bitrate cap.
 - Relays up to 0.22.4 do not know these fields: 0.22 releases refuse a grant naming one, and older ones ignore it. Send them only when the request's `relay` names a release that has them.
 - Taking a path away on `revalidate` cuts the tunnels open on it, unless another credential of the connection still covers them, so renewing a token cuts none.
 - Only your own auth server or an embedded decider can grant these, not JWT claims, key scopes, `moq auth serve`, or `--auth-public`.
+
+### Push rights
+
+`push` and `listen` are prefix lists for sending tracks to one listener and for receiving them. A pusher claims no path, so it can be untrusted:
+
+```json
+{ "push": ["inbox"], "listen": ["alice/inbox"] }
+```
+
+No relay carries pushes yet, so for now they change nothing, and a grant that names only these is refused.
+
+- They take bare prefixes and no bitrate cap, and no verb implies another.
+- Unlike tunnel rights, JWT claims, key scopes, and `moq auth serve` policies can hold them: `moq auth sign --push inbox`.
+- Relays up to 0.22.6 do not know these fields: 0.22 releases refuse a grant naming one, and `moq auth serve` does not check. Sign tokens with them only once your relays, auth servers, and other verifiers are newer.
 
 ### Connection metadata
 
@@ -100,7 +114,7 @@ moq auth verify --key public.jwk --in alice.jwt
 moq auth serve --key public.jwk   # or --key-dir /etc/moq/keys/ or --key-set keys.jwks
 ```
 
-Pass the token via `--connect-token <token>` (or `tokens: [token]` in JS / bindings) so it rides `SETUP`, or via `?jwt=<token>` in the URL. While a client also offers versions before `moq-lite-07` (the default), the first token goes in the URL query too, where a proxy can log it. Offer only `moq-lite-07` to avoid that, such as with `--connect-version moq-lite-07`. To limit what a leaked signing key can mint, scope it at generation with `--publish` or `--subscribe`, such as `moq auth generate --root rooms/123 --publish '' --subscribe ''`. `--root` alone scopes nothing.
+Pass the token via `--connect-token <token>` (or `tokens: [token]` in JS / bindings) so it rides `SETUP`, or via `?jwt=<token>` in the URL. While a client also offers versions before `moq-lite-07` (the default), the first token goes in the URL query too, where a proxy can log it. Offer only `moq-lite-07` to avoid that, such as with `--connect-version moq-lite-07`. To limit what a leaked signing key can mint, scope it at generation with `--publish`, `--subscribe`, `--push`, or `--listen`, such as `moq auth generate --root rooms/123 --publish '' --subscribe ''`. `--root` alone scopes nothing.
 
 A broadcast outside the publish grant is withheld while the session stays up. On `moq-lite-07` (the default), where a client learns its grant, it also logs an error naming the broadcast, `moq import` and `moq transcode` exit non-zero for an uncovered explicit publish, and optional `--echo` feedback logs a warning and keeps `moq play` or `moq export` running.
 

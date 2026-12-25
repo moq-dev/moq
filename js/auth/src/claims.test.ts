@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { Claims, ClaimsFieldsSchema, ClaimsSchema, type Permissions, ScopeSchema } from "./claims.ts";
+import { Claims, ClaimsFieldsSchema, ClaimsSchema, type Permissions, Scope, ScopeSchema } from "./claims.ts";
 import { GrantSchema } from "./contract.ts";
 import { encodeClaims, encodeGrants } from "./wire.ts";
 
@@ -16,7 +16,7 @@ function texts(permissions: Permissions) {
 
 test("claims granting nothing are rejected, matching Rust's useless-token rule", () => {
 	// An empty list grants nothing, so the Rust crate refuses to verify such a token
-	// ("no publish or subscribe allowed; token is useless"). Presence alone is not enough.
+	// ("token is useless"). Presence alone is not enough.
 	expect(() => ClaimsSchema.parse({ root: "demo", publish: [] })).toThrow();
 	expect(() => ClaimsSchema.parse({ root: "demo", publish: [], subscribe: [] })).toThrow();
 	expect(() => ClaimsSchema.parse({ root: "demo" })).toThrow();
@@ -78,10 +78,16 @@ test("every prefix list is bounded, legacy ones included", () => {
 			GrantSchema.safeParse({ publish: { path: [""], exclude_hidden: list } }),
 			GrantSchema.safeParse({ dial: list }),
 			GrantSchema.safeParse({ accept: list }),
+			...(["push", "listen"] as const).flatMap((role) => [
+				GrantSchema.safeParse({ [role]: list }),
+				ClaimsSchema.safeParse({ [role]: list }),
+				ClaimsFieldsSchema.safeParse({ [role]: list }),
+				ScopeSchema.safeParse({ [role]: list }),
+			]),
 		].map((result) => result.success);
 	};
-	expect(reads(1024)).toEqual(Array(10).fill(true));
-	expect(reads(1025)).toEqual(Array(10).fill(false));
+	expect(reads(1024)).toEqual(Array(18).fill(true));
+	expect(reads(1025)).toEqual(Array(18).fill(false));
 });
 
 test("claims refuse mixed encodings and wildcard legacy prefixes", () => {
@@ -245,4 +251,38 @@ test("a capped role keeps its cap in the role and never encodes as a prefix", ()
 test("a key scope bounds paths, never bitrate", () => {
 	expect(ScopeSchema.safeParse({ publish: { path: [""], rate: 8000 } }).success).toBe(false);
 	expect(ScopeSchema.safeParse({ publish: [""], subscribe: { path: [""], rate: 8000 } }).success).toBe(false);
+});
+
+const ROLES = ["publish", "subscribe", "push", "listen"] as const;
+
+// Mirrors `every_role_stands_alone` in the Rust crate.
+test("every role stands alone", () => {
+	for (const role of ROLES) {
+		const token = ClaimsSchema.parse({ root: "room", [role]: ["a/b"] });
+		expect(ClaimsSchema.parse(encodeClaims(token))).toEqual(token);
+		for (const [path, left] of [
+			["room", "a/b"],
+			["", "room/a/b"],
+			["room/a", "b"],
+			["room/a/b/c", ""],
+		] as const) {
+			const permissions = Claims.authorize(token, path);
+			const expected = Object.fromEntries(ROLES.map((other) => [other, other === role ? [left] : []]));
+			expect(Object.fromEntries(ROLES.map((other) => [other, permissions[other]?.toJSON()]))).toEqual(expected);
+		}
+		expect(() => Claims.authorize(token, "room/x")).toThrow(/grants no access/);
+
+		expect(Scope.allows(ScopeSchema.parse({ [role]: ["room/a"] }), token)).toBe(true);
+		expect(Scope.allows(ScopeSchema.parse({ [role]: ["room/b"] }), token)).toBe(false);
+		const others = Object.fromEntries(ROLES.filter((other) => other !== role).map((other) => [other, [""]]));
+		expect(Scope.allows(ScopeSchema.parse(others), token)).toBe(false);
+	}
+});
+
+test("push and listen are written bare, and never when empty", () => {
+	const claims = ClaimsSchema.parse({ root: "live", publish: ["a"], push: ["in"], listen: [""] });
+	expect(JSON.stringify(encodeClaims(claims))).toBe('{"root":"live","push":["in"],"listen":[""],"publish":["a/**"]}');
+	const empty = { publish: ["a"], push: [], listen: [] };
+	expect(encodeClaims(ClaimsSchema.parse(empty))).toEqual({ publish: ["a/**"] });
+	expect(ScopeSchema.parse(empty)).toEqual({ root: "", publish: ["a/**"] });
 });

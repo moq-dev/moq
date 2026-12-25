@@ -52,7 +52,7 @@ fn a_scope_covers_every_requested_prefix() {
 	let scope = Scope {
 		root: "project".into(),
 		publish: prefixes(&["live"]),
-		subscribe: Prefixes::new(),
+		..Default::default()
 	};
 	for (claims, allowed) in [
 		(claims("project", &["live/room", "live/cam"], &[]), true),
@@ -69,7 +69,7 @@ fn a_grant_of_nothing_is_useless() {
 	assert!(matches!(Scope::default().validate(), Err(crate::Error::UselessScope)));
 	let err = claims("room", &[], &[]).validate().unwrap_err().to_string();
 	assert!(
-		err.contains("no publish or subscribe allowed; token is useless"),
+		err.contains("no publish, subscribe, push, or listen allowed; token is useless"),
 		"{err}"
 	);
 	claims("room", &["a"], &[]).validate().unwrap();
@@ -142,6 +142,7 @@ fn grants_are_written_as_subtree_patterns() {
 			root: "demo".into(),
 			publish: prefixes(&["room"]),
 			subscribe: prefixes(subscribe),
+			..Default::default()
 		};
 		assert_eq!(serde_json::to_string(&scope).unwrap(), json);
 		assert_eq!(serde_json::from_str::<Scope>(json).unwrap(), scope);
@@ -183,6 +184,8 @@ fn ambiguous_grants_are_refused() {
 		(r#"{"publish":["a"],"get":["b"]}"#, ""),
 		(r#"{"put":[],"subscribe":["b"]}"#, ""),
 		(r#"{"put":["a"],"cluster":true}"#, ""),
+		(r#"{"put":["a"],"push":["b"]}"#, "legacy"),
+		(r#"{"get":["a"],"listen":["b"]}"#, "legacy"),
 		(r#"{"put":null,"publish":["a"]}"#, ""),
 		(r#"{"publish":null,"subscribe":["b"]}"#, ""),
 		// Any wildcard but a trailing subtree.
@@ -193,6 +196,11 @@ fn ambiguous_grants_are_refused() {
 		(r#"{"publish":["a/*/**"]}"#, "wildcard"),
 		(r#"{"publish":["/**"]}"#, "wildcard"),
 		(r#"{"subscribe":["*/chat"]}"#, "wildcard"),
+		// Roles no older release reads take not even that, nor a cap.
+		(r#"{"push":["a/**"]}"#, "wildcard"),
+		(r#"{"listen":["**"]}"#, "wildcard"),
+		(r#"{"push":{"path":["a"],"rate":1000}}"#, ""),
+		(r#"{"publish":["a"],"listen":null}"#, ""),
 		(r#"{"publish":["/a"]}"#, ""),
 		(r#"{"publish":["a/"]}"#, ""),
 		(r#"{"publish":["a//b"]}"#, ""),
@@ -214,5 +222,98 @@ fn ambiguous_grants_are_refused() {
 		long.as_str(),
 	] {
 		assert!(serde_json::from_str::<Claims>(json).is_err(), "{json}");
+	}
+}
+
+/// Sets one role of a token, a key scope, and the permissions a path leaves.
+type Role = (
+	fn(Claims, Prefixes) -> Claims,
+	fn(Scope, Prefixes) -> Scope,
+	fn(Permissions, Prefixes) -> Permissions,
+);
+
+const ROLES: [Role; 4] = [
+	(
+		|claims, at| claims.with_publish(at),
+		|scope, at| Scope { publish: at, ..scope },
+		|permissions, at| Permissions {
+			publish: at,
+			..permissions
+		},
+	),
+	(
+		|claims, at| claims.with_subscribe(at),
+		|scope, at| Scope { subscribe: at, ..scope },
+		|permissions, at| Permissions {
+			subscribe: at,
+			..permissions
+		},
+	),
+	(
+		|claims, at| claims.with_push(at),
+		|scope, at| scope.with_push(at),
+		|permissions, at| permissions.with_push(at),
+	),
+	(
+		|claims, at| claims.with_listen(at),
+		|scope, at| scope.with_listen(at),
+		|permissions, at| permissions.with_listen(at),
+	),
+];
+
+/// Each role alone makes a useful token and scope, authorizes as itself, survives the wire, and
+/// is allowed by a scope of the same role only.
+#[test]
+fn every_role_stands_alone() {
+	for (at, (claim, scope, permit)) in ROLES.into_iter().enumerate() {
+		let token = claim(Claims::default().with_root("room"), prefixes(&["a/b"]));
+		token.validate().unwrap();
+		let json = serde_json::to_string(&token).unwrap();
+		assert_eq!(serde_json::from_str::<Claims>(&json).unwrap(), token, "{json}");
+		for (path, left) in [("room", "a/b"), ("", "room/a/b"), ("room/a", "b"), ("room/a/b/c", "")] {
+			let expected = permit(Permissions::default(), prefixes(&[left]));
+			assert!(!expected.is_empty());
+			assert_eq!(token.authorize(path).unwrap(), expected, "{json} at {path:?}");
+		}
+		assert!(matches!(token.authorize("room/x"), Err(crate::Error::NoAccess(_))));
+
+		let own = scope(Scope::default(), prefixes(&["room/a"]));
+		own.validate().unwrap();
+		let json = serde_json::to_string(&own).unwrap();
+		assert_eq!(serde_json::from_str::<Scope>(&json).unwrap(), own, "{json}");
+		assert!(own.allows(&token));
+		assert!(!scope(Scope::default(), prefixes(&["room/b"])).allows(&token));
+		let others = ROLES.into_iter().enumerate().filter(|(other, _)| *other != at);
+		let others = others.fold(Scope::default(), |all, (_, (_, scope, _))| scope(all, Prefixes::all()));
+		assert!(!others.allows(&token), "{json}");
+	}
+}
+
+/// Roles no older release reads are written bare, after the ones it does.
+#[test]
+fn push_and_listen_are_written_bare() {
+	let token = claims("live", &["a"], &[])
+		.with_push(prefixes(&["in"]))
+		.with_listen(prefixes(&[""]));
+	let json = r#"{"root":"live","publish":["a/**"],"push":["in"],"listen":[""]}"#;
+	assert_eq!(serde_json::to_string(&token).unwrap(), json);
+	assert_eq!(serde_json::from_str::<Claims>(json).unwrap(), token);
+}
+
+/// Claims and scopes built in process hold each role to the limit a parsed one does.
+#[test]
+fn too_many_prefixes_are_refused() {
+	let list = |count: usize| -> Prefixes { (0..count).map(|i| format!("a{i}").parse().unwrap()).collect() };
+	for (claim, scope, _) in ROLES {
+		claim(Claims::default(), list(1024)).validate().unwrap();
+		scope(Scope::default(), list(1024)).validate().unwrap();
+		let refused = [
+			claim(Claims::default(), list(1025)).validate(),
+			scope(Scope::default(), list(1025)).validate(),
+		];
+		for result in refused {
+			let err = result.unwrap_err().to_string();
+			assert!(err.contains("more than 1024 prefixes"), "{err}");
+		}
 	}
 }

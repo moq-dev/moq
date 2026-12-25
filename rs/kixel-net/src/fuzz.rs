@@ -95,7 +95,9 @@ impl Input<'_> {
 				.with_publish(self.prefixes())
 				.with_subscribe(self.prefixes())
 				.with_dial(self.prefixes())
-				.with_accept(self.prefixes()),
+				.with_accept(self.prefixes())
+				.with_push(self.prefixes())
+				.with_listen(self.prefixes()),
 		}
 	}
 }
@@ -198,6 +200,8 @@ pub fn seeds() -> Vec<Seed> {
 				subscribe: Prefixes::default(),
 				dial: Prefixes::default(),
 				accept: Prefixes::default(),
+				push: Prefixes::default(),
+				listen: Prefixes::default(),
 				expires: Some(1000),
 			},
 		),
@@ -674,10 +678,10 @@ impl Peer {
 		}
 		let at = |input: &mut Input<'_>, len: usize| usize::from(input.u8()) % len.max(1);
 		match input.below(16) {
-			0 => self.open(u64::from(input.below(0x30))),
+			0 => self.open(u64::from(input.below(0x40))),
 			1 => {
 				self.open(wire::stream::ROUTE);
-				let header = [[0x20, 0x20, 0x10, 0x12][usize::from(input.below(4))], input.below(2)];
+				let header = [[0x20, 0x30, 0x10, 0x12][usize::from(input.below(4))], input.below(2)];
 				self.write(self.uni.len().wrapping_sub(1), &header);
 			}
 			2 => {
@@ -686,6 +690,8 @@ impl Peer {
 					subscribe: input.prefixes(),
 					dial: input.prefixes(),
 					accept: input.prefixes(),
+					push: input.prefixes(),
+					listen: input.prefixes(),
 					expires: input.flag().then(|| input.u8().into()),
 				};
 				self.reply(input, &reply);
@@ -697,6 +703,8 @@ impl Peer {
 					subscribe: all.subscribe,
 					dial: all.dial,
 					accept: all.accept,
+					push: all.push,
+					listen: all.listen,
 					expires: None,
 				};
 				self.reply(input, &reply);

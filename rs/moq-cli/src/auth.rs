@@ -39,6 +39,8 @@ impl Args {
 				root,
 				publish,
 				subscribe,
+				push,
+				listen,
 			} => {
 				let id = match id {
 					Some(id) => moq_auth::KeyId::decode(&id)?,
@@ -46,12 +48,16 @@ impl Args {
 				};
 
 				let mut key = moq_auth::Key::generate(algorithm, Some(id.clone()))?;
-				if !publish.is_empty() || !subscribe.is_empty() {
-					key = key.with_scope(moq_auth::Scope::new(
-						root,
-						publish.into_iter().collect::<moq_auth::Prefixes>(),
-						subscribe.into_iter().collect::<moq_auth::Prefixes>(),
-					))?;
+				if [&publish, &subscribe, &push, &listen]
+					.iter()
+					.any(|role| !role.is_empty())
+				{
+					let prefixes = |role: Vec<Prefix>| role.into_iter().collect::<moq_auth::Prefixes>();
+					key = key.with_scope(
+						moq_auth::Scope::new(root, prefixes(publish), prefixes(subscribe))
+							.with_push(prefixes(push))
+							.with_listen(prefixes(listen)),
+					)?;
 				}
 
 				// `-` is stdout, the default for the private key.
@@ -96,6 +102,8 @@ impl Args {
 				root,
 				publish,
 				subscribe,
+				push,
+				listen,
 				expires,
 				ttl,
 				unbounded,
@@ -117,6 +125,8 @@ impl Args {
 					.with_root(root)
 					.with_publish(publish)
 					.with_subscribe(subscribe)
+					.with_push(push)
+					.with_listen(listen)
 					.with_expires(expires)
 					.with_issued(issued.map(Into::into))
 					.with_id(id.as_deref().map(moq_auth::TokenId::decode).transpose()?);
@@ -224,7 +234,7 @@ enum Command {
 		#[usage(long, conflicts = "--public", value_hint = usage_rs::ValueHint::DirPath)]
 		public_dir: Option<PathBuf>,
 
-		/// Root path for the optional key scope. Only applied alongside --publish or --subscribe.
+		/// Root path for the optional key scope. Only applied alongside --publish, --subscribe, --push, or --listen.
 		#[usage(long, default = "")]
 		root: String,
 
@@ -235,6 +245,14 @@ enum Command {
 		/// Subscribe prefixes the key may grant (repeatable); each covers its path and everything beneath it, `""` everything.
 		#[usage(long)]
 		subscribe: Vec<Prefix>,
+
+		/// Push prefixes the key may grant (repeatable); each covers its path and everything beneath it, `""` everything.
+		#[usage(long)]
+		push: Vec<Prefix>,
+
+		/// Listen prefixes the key may grant (repeatable); each covers its path and everything beneath it, `""` everything.
+		#[usage(long)]
+		listen: Vec<Prefix>,
 	},
 
 	/// Sign a token, writing it to stdout.
@@ -254,6 +272,14 @@ enum Command {
 		/// Prefixes the user can subscribe to (repeatable); each covers its path and everything beneath it, `""` everything.
 		#[usage(long)]
 		subscribe: Vec<Prefix>,
+
+		/// Prefixes the user can push tracks to a listener at (repeatable); never implied by --publish.
+		#[usage(long)]
+		push: Vec<Prefix>,
+
+		/// Prefixes the user can listen for pushed tracks at (repeatable); never implied by --subscribe.
+		#[usage(long)]
+		listen: Vec<Prefix>,
 
 		/// Expiration time as a unix timestamp, instead of `--ttl` from now.
 		#[usage(long, conflicts("--ttl", "--unbounded"))]
@@ -1558,6 +1584,37 @@ link = "none"
 		])
 		.await
 		.unwrap();
+	}
+
+	/// `--push` or `--listen` alone scopes a key, which then signs exactly that role.
+	#[tokio::test(start_paused = true)]
+	async fn push_and_listen_scope_a_key_and_its_tokens() {
+		for role in ["--push", "--listen"] {
+			let dir = tempfile::tempdir().unwrap();
+			let path = dir.path().join("private.jwk");
+			let key = path.to_str().unwrap();
+			run(&["moq", "auth", "generate", "--out", key, "--root", "demo", role, "inbox"])
+				.await
+				.unwrap();
+			let inbox = || moq_auth::Prefixes::from("inbox".parse::<Prefix>().unwrap());
+			let scope = moq_auth::Scope::default();
+			let mut scope = match role {
+				"--push" => scope.with_push(inbox()),
+				_ => scope.with_listen(inbox()),
+			};
+			scope.root = "demo".into();
+			assert_eq!(moq_auth::Key::from_file(&path).unwrap().scope, Some(scope));
+
+			for (flag, signs) in [
+				(role, true),
+				("--publish", false),
+				("--subscribe", false),
+				(if role == "--push" { "--listen" } else { "--push" }, false),
+			] {
+				let signed = run(&["moq", "auth", "sign", "--key", key, "--root", "demo/inbox", flag, "a"]).await;
+				assert_eq!(signed.is_ok(), signs, "{flag} under {role}");
+			}
+		}
 	}
 
 	#[tokio::test]

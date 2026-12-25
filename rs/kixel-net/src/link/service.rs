@@ -38,11 +38,13 @@ pub enum Service {
 	Datagram,
 	/// Hop-by-hop MoQ.
 	Moq,
+	/// MoQ Tracks pushed to one listener, by path.
+	MoqPush,
 }
 
 impl Service {
 	/// Every service this version of the protocol defines.
-	pub const ALL: [Self; 3] = [Self::Stream, Self::Datagram, Self::Moq];
+	pub const ALL: [Self; 4] = [Self::Stream, Self::Datagram, Self::Moq, Self::MoqPush];
 
 	/// The number that names it on the wire: the first of its [`types`](Self::types).
 	pub const fn id(self) -> u64 {
@@ -60,6 +62,7 @@ impl Service {
 			Self::Stream => 0x10..=0x10,
 			Self::Datagram => 0x11..=0x11,
 			Self::Moq => 0x20..=0x2f,
+			Self::MoqPush => 0x30..=0x3f,
 		}
 	}
 
@@ -73,6 +76,7 @@ impl Service {
 		match self {
 			Self::Stream | Self::Datagram => &grant.accept,
 			Self::Moq => &grant.publish,
+			Self::MoqPush => &grant.listen,
 		}
 	}
 
@@ -81,6 +85,7 @@ impl Service {
 		match self {
 			Self::Stream | Self::Datagram => &grant.dial,
 			Self::Moq => &grant.subscribe,
+			Self::MoqPush => &grant.push,
 		}
 	}
 }

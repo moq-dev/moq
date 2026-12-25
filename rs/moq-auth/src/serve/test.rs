@@ -206,6 +206,51 @@ async fn a_token_is_its_own_grant() {
 	assert_eq!(grant.root, None);
 }
 
+/// Every way in grants `push` and `listen` at the dialed path, and neither implies another verb.
+#[tokio::test(start_paused = true)]
+async fn push_and_listen_reach_the_grant() {
+	let (dir, key) = key_dir();
+	let pushes = |push: &[&str], listen: &[&str]| {
+		Permissions::default()
+			.with_push(prefixes(push))
+			.with_listen(prefixes(listen))
+	};
+	let policy = Policy {
+		public: pushes(&["inbox"], &[]),
+		mtls: pushes(&["inbox"], &["inbox/shared"]),
+		certificates: certificates([(
+			"collector",
+			Rule {
+				push: Some(Prefixes::new()),
+				listen: Some(prefixes(&["inbox/own"])),
+				..Default::default()
+			},
+		)]),
+		..keyed(&dir)
+	};
+	let token = |claims: Claims| {
+		let jwt = key.sign(&claims.with_root("inbox")).unwrap();
+		with_token(request("/inbox"), &jwt)
+	};
+	for (request, push, listen) in [
+		(request("/inbox"), &[""][..], &[][..]),
+		(with_chain(request("/inbox"), "bob", &[]), &[""], &["shared"]),
+		(with_chain(request("/inbox"), "collector", &[]), &[], &["own"]),
+		(token(Claims::default().with_push(prefixes(&["a"]))), &["a"], &[]),
+		(token(Claims::default().with_listen(prefixes(&["b"]))), &[], &["b"]),
+	] {
+		let grant = policy.decide(&request).await.unwrap();
+		let mut expected = Grant::default();
+		(expected.push, expected.listen) = (prefixes(push), prefixes(listen));
+		assert_eq!(grant, expected);
+		grant.validate().unwrap();
+	}
+	assert!(matches!(
+		policy.decide(&request("/other")).await,
+		Err(Denial::NoAccess { .. })
+	));
+}
+
 /// The relay reads the challenge as an outage, and this server's log names the wrong secret.
 #[tokio::test]
 #[tracing_test::traced_test]
@@ -1099,7 +1144,7 @@ async fn expired_out_of_scope_claims_are_never_attributed() {
 		.with_scope(crate::Scope {
 			root: "tenant".into(),
 			publish: prefixes(&["allowed"]),
-			subscribe: Prefixes::new(),
+			..Default::default()
 		})
 		.unwrap();
 	scoped.to_file(dir.path().join("kid1.jwk")).unwrap();

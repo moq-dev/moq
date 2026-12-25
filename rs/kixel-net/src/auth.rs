@@ -6,9 +6,9 @@ use crate::Prefixes;
 ///
 /// The paths are relative to the session's root, the same paths the session
 /// announces and subscribes with. Each is a set of prefixes, each covering its whole
-/// subtree: the empty prefix grants everything. Every verb stands alone: `publish` and
-/// `subscribe` never imply `dial` or `accept`, nor the reverse. `Grant::default()` grants
-/// nothing; set the fields on it, or chain the `with_*` builders, to grant more.
+/// subtree: the empty prefix grants everything. Every verb stands alone and implies no other.
+/// `Grant::default()` grants nothing; set the fields on it, or chain the `with_*` builders, to
+/// grant more.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Grant {
@@ -22,6 +22,12 @@ pub struct Grant {
 	/// The paths this side may accept 1:1 tunnels at from the peer. A MoQ session neither
 	/// carries nor enforces it.
 	pub accept: Prefixes,
+	/// The paths this side may push tracks to through the peer, and hear who listens at. A MoQ
+	/// session neither carries nor enforces it.
+	pub push: Prefixes,
+	/// The paths this side may listen at for tracks pushed through the peer. A MoQ session neither
+	/// carries nor enforces it.
+	pub listen: Prefixes,
 	/// The wall-clock time the grant ends at, or `None` for never. Holding the grant does not
 	/// enforce it: whoever issued it revokes it at this time, unless the protocol carrying it
 	/// lapses it on its own (as a moq-transport route token's grant does).
@@ -36,11 +42,13 @@ impl Grant {
 			subscribe: Prefixes::all(),
 			dial: Prefixes::all(),
 			accept: Prefixes::all(),
+			push: Prefixes::all(),
+			listen: Prefixes::all(),
 			expires: None,
 		}
 	}
 
-	/// A grant to publish and subscribe on every path, with no tunnel rights, that never expires.
+	/// A grant to publish and subscribe on every path, with no tunnel or push rights, that never expires.
 	pub fn moq() -> Self {
 		Self::default()
 			.with_publish(Prefixes::all())
@@ -76,6 +84,18 @@ impl Grant {
 		self
 	}
 
+	/// Replace the paths this side may push tracks to.
+	pub fn with_push(mut self, prefixes: impl Into<Prefixes>) -> Self {
+		self.push = prefixes.into();
+		self
+	}
+
+	/// Replace the paths this side may listen at for pushed tracks.
+	pub fn with_listen(mut self, prefixes: impl Into<Prefixes>) -> Self {
+		self.listen = prefixes.into();
+		self
+	}
+
 	/// End the grant at `expires`; `None` lifts the expiry.
 	pub fn with_expires(mut self, expires: impl Into<Option<kio::clock::Wall>>) -> Self {
 		self.expires = expires.into();
@@ -89,12 +109,16 @@ impl Grant {
 		let mut subscribe = Vec::new();
 		let mut dial = Vec::new();
 		let mut accept = Vec::new();
+		let mut push = Vec::new();
+		let mut listen = Vec::new();
 		let mut expires = None;
 		for grant in grants {
 			publish.extend(grant.publish.iter().cloned());
 			subscribe.extend(grant.subscribe.iter().cloned());
 			dial.extend(grant.dial.iter().cloned());
 			accept.extend(grant.accept.iter().cloned());
+			push.extend(grant.push.iter().cloned());
+			listen.extend(grant.listen.iter().cloned());
 			expires = earliest(expires, grant.expires);
 		}
 		Self {
@@ -102,6 +126,8 @@ impl Grant {
 			subscribe: subscribe.into_iter().collect(),
 			dial: dial.into_iter().collect(),
 			accept: accept.into_iter().collect(),
+			push: push.into_iter().collect(),
+			listen: listen.into_iter().collect(),
 			expires,
 		}
 	}
@@ -113,6 +139,8 @@ impl Grant {
 			subscribe: self.subscribe.intersect(&other.subscribe),
 			dial: self.dial.intersect(&other.dial),
 			accept: self.accept.intersect(&other.accept),
+			push: self.push.intersect(&other.push),
+			listen: self.listen.intersect(&other.listen),
 			expires: earliest(self.expires, other.expires),
 		}
 	}

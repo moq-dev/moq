@@ -53,6 +53,8 @@ pub(crate) enum AuthReply {
 		subscribe: Prefixes,
 		dial: Prefixes,
 		accept: Prefixes,
+		push: Prefixes,
+		listen: Prefixes,
 		/// Milliseconds until it lapses.
 		expires: Option<u64>,
 	},
@@ -88,7 +90,9 @@ impl Message for AuthReply {
 	fn decode(typ: u64, mut body: Decoder<'_>) -> Result<Self, DecodeError> {
 		let reply = match typ {
 			OK => {
-				let [publish, subscribe, dial, accept] = [
+				let [publish, subscribe, dial, accept, push, listen] = [
+					decode_prefixes(&mut body)?,
+					decode_prefixes(&mut body)?,
 					decode_prefixes(&mut body)?,
 					decode_prefixes(&mut body)?,
 					decode_prefixes(&mut body)?,
@@ -104,6 +108,8 @@ impl Message for AuthReply {
 					subscribe,
 					dial,
 					accept,
+					push,
+					listen,
 					expires,
 				}
 			}
@@ -124,9 +130,11 @@ impl Message for AuthReply {
 				subscribe,
 				dial,
 				accept,
+				push,
+				listen,
 				expires,
 			} => {
-				for prefixes in [publish, subscribe, dial, accept] {
+				for prefixes in [publish, subscribe, dial, accept, push, listen] {
 					encode_prefixes(body, prefixes)?;
 				}
 				// One lapsing within the millisecond still lapses.

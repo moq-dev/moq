@@ -80,8 +80,8 @@ pub enum Error {
 	#[error(transparent)]
 	Key(#[from] KeyError),
 
-	/// The token grants neither publish nor subscribe.
-	#[error("no publish or subscribe allowed; token is useless")]
+	/// The token grants nothing under any role.
+	#[error("no publish, subscribe, push, or listen allowed; token is useless")]
 	UselessToken,
 
 	/// A root being minted into a token or key scope is not spelled as a path must be.
@@ -96,8 +96,8 @@ pub enum Error {
 	#[error("token grants no access to path {0:?}")]
 	NoAccess(String),
 
-	/// The key scope allows neither publish nor subscribe.
-	#[error("no publish or subscribe allowed; key scope is useless")]
+	/// The key scope allows nothing under any role.
+	#[error("no publish, subscribe, push, or listen allowed; key scope is useless")]
 	UselessScope,
 
 	/// The token claims more than the key's scope allows.

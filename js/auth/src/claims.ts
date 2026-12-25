@@ -1,6 +1,6 @@
 /**
- * The payload of a token: a root, plus the publish/subscribe prefixes granted beneath it
- * and an optional bitrate cap on each.
+ * The payload of a token: a root, plus the prefixes granted beneath it under each role, and an
+ * optional bitrate cap on `publish` and `subscribe`.
  *
  * @module
  */
@@ -12,6 +12,7 @@ import {
 	AccessSchema,
 	boundedList,
 	decodeGrants,
+	PrefixListSchema,
 	paths,
 	readPrefixes,
 	TokenIdSchema,
@@ -41,12 +42,16 @@ const LegacyListSchema = z.array(z.string()).check(boundedList);
  * @internal
  */
 export const ScopeWireSchema = z.strictObject({
-	/** The root that `publish` and `subscribe` are relative to. Defaults to the empty string. */
+	/** The root that every role is relative to. Defaults to the empty string. */
 	root: z._default(z.string(), ""),
 	/** Prefixes this key may grant to publishers, relative to `root`. */
 	publish: z.optional(WirePrefixListSchema),
 	/** Prefixes this key may grant to subscribers, relative to `root`. */
 	subscribe: z.optional(WirePrefixListSchema),
+	/** Prefixes this key may grant to those who push tracks to a listener, relative to `root`. */
+	push: z.optional(PrefixListSchema),
+	/** Prefixes this key may grant to those who listen for pushed tracks, relative to `root`. */
+	listen: z.optional(PrefixListSchema),
 	/** Legacy spelling of `publish`, read as the same prefixes. */
 	put: z.optional(LegacyListSchema),
 	/** Legacy spelling of `subscribe`, read as the same prefixes. */
@@ -66,13 +71,15 @@ export const ScopeWireSchema = z.strictObject({
  * TEMPORARY MIGRATION (see `wire.ts`): the parsed scope spells each prefix as the subtree pattern
  * a release before 0.22 reads, `foo/**` or `**`, as `GrantSchema` does. So a parsed key, and
  * `Key.public` and `KeySet.public` of any key, write a scope every verifier reads as the same
- * subtrees as the tokens the key signs. {@link Scope.allows} reads either spelling.
+ * subtrees as the tokens the key signs. {@link Scope.allows} reads either spelling. `push` and
+ * `listen` stay bare, and an empty one is dropped, since a verifier that predates them refuses the key.
  */
 export const ScopeSchema = z.pipe(
 	z.pipe(ScopeWireSchema, z.transform(decodeGrants)).check(
-		z.refine((data) => (data.publish?.length ?? 0) > 0 || (data.subscribe?.length ?? 0) > 0, {
-			message: "Either publish or subscribe must contain at least one prefix",
-		}),
+		z.refine(
+			(data) => [data.publish, data.subscribe, data.push, data.listen].some((role) => paths(role).length > 0),
+			{ message: "At least one of publish, subscribe, push, or listen must contain a prefix" },
+		),
 		z.superRefine((data, ctx) => {
 			try {
 				Path.validate(data.root);
@@ -95,12 +102,16 @@ export type Scope = z.output<typeof ScopeSchema>;
  */
 export const ClaimsFieldsSchema = z
 	.strictObject({
-		/** The root that `publish` and `subscribe` are relative to. Defaults to the empty string. */
+		/** The root that every role is relative to. Defaults to the empty string. */
 		root: z._default(z.string(), ""),
 		/** What the holder may publish, relative to `root`, optionally with a bitrate cap. */
 		publish: z.optional(AccessSchema),
 		/** What the holder may subscribe to, relative to `root`, optionally with a bitrate cap. */
 		subscribe: z.optional(AccessSchema),
+		/** Where the holder may push tracks to a listener, relative to `root`. Never implied by another role. */
+		push: z.optional(PrefixListSchema),
+		/** Where the holder may listen for pushed tracks, relative to `root`. Never implied by another role. */
+		listen: z.optional(PrefixListSchema),
 		/** When the token expires (`exp`), as a whole unix timestamp in seconds. */
 		expires: z.optional(UnixSecondsSchema),
 		/** When the token was issued (`iat`), as a whole unix timestamp in seconds. Informational. */
@@ -114,9 +125,10 @@ export const ClaimsFieldsSchema = z
 		// Emptiness, not just presence: `publish: []` grants nothing, and the Rust crate
 		// rejects such a token as useless. Checking `!== undefined` here would mint
 		// tokens that Rust then refuses to verify.
-		z.refine((data) => paths(data.publish).length > 0 || paths(data.subscribe).length > 0, {
-			message: "Either publish or subscribe must grant at least one prefix",
-		}),
+		z.refine(
+			(data) => [data.publish, data.subscribe, data.push, data.listen].some((role) => paths(role).length > 0),
+			{ message: "At least one of publish, subscribe, push, or listen must grant a prefix" },
+		),
 	);
 
 /**
@@ -124,8 +136,9 @@ export const ClaimsFieldsSchema = z
  *
  * A prefix covers itself and everything beneath it: `alice` is `alice` and its subtree, and
  * the empty prefix `""` is everything under the root. A member holding a `*` is refused,
- * at signing and at verification alike. A role may instead be an
- * {@link Access} with a cap, `{"path": [...], "rate": bps}`. The times and ID are written
+ * at signing and at verification alike. `publish` or `subscribe` may instead be an
+ * {@link Access} with a cap, `{"path": [...], "rate": bps}`. A release that predates `push`
+ * and `listen` refuses a token naming either. The times and ID are written
  * as the registered `exp`, `iat`, `nbf`, and `jti` claims.
  */
 export type Claims = z.output<typeof ClaimsSchema>;
@@ -156,12 +169,16 @@ const LegacyPrefixListSchema = z.union([z.string(), LegacyListSchema]);
  * @internal
  */
 export const ClaimsWireSchema = z.strictObject({
-	/** The root `publish` and `subscribe` are relative to; absent means the empty root. */
+	/** The root every role is relative to; absent means the empty root. */
 	root: z.optional(z.string()),
 	/** What the token may publish, relative to `root`. */
 	publish: z.optional(WireAccessSchema),
 	/** What the token may subscribe to, relative to `root`. */
 	subscribe: z.optional(WireAccessSchema),
+	/** Where the token may push tracks to a listener, relative to `root`, as bare prefixes. */
+	push: z.optional(PrefixListSchema),
+	/** Where the token may listen for pushed tracks, relative to `root`, as bare prefixes. */
+	listen: z.optional(PrefixListSchema),
 	/** When the token expires, in Unix seconds. */
 	exp: z.optional(UnixSecondsSchema),
 	/** When the token was issued, in Unix seconds. */
@@ -218,6 +235,10 @@ export interface Permissions {
 	subscribe: Prefixes;
 	/** Prefixes the holder may publish to, relative to the authorized path. */
 	publish: Prefixes;
+	/** Prefixes the holder may push tracks to, relative to the authorized path. {@link Claims.authorize} always sets it. */
+	push?: Prefixes;
+	/** Prefixes the holder may listen for pushed tracks at, relative to the authorized path. {@link Claims.authorize} always sets it. */
+	listen?: Prefixes;
 }
 
 /**
@@ -260,11 +281,13 @@ function authorize(claims: Claims, path: string): Permissions {
 		throw new Error(`path "${target}" does not overlap the token root "${root}"`);
 	}
 
-	const permissions: Permissions = {
+	const permissions = {
 		subscribe: scope(prefixes(paths(claims.subscribe))),
 		publish: scope(prefixes(paths(claims.publish))),
+		push: scope(prefixes(claims.push)),
+		listen: scope(prefixes(claims.listen)),
 	};
-	if (permissions.subscribe.size === 0 && permissions.publish.size === 0) {
+	if (Object.values(permissions).every((role) => role.size === 0)) {
 		throw new Error(`token grants no access to path "${target}"`);
 	}
 
@@ -294,7 +317,12 @@ function allows(scope: Scope, claims: Claims): boolean {
 		}
 	};
 
-	return covers(scope.publish, paths(claims.publish)) && covers(scope.subscribe, paths(claims.subscribe));
+	return (
+		covers(scope.publish, paths(claims.publish)) &&
+		covers(scope.subscribe, paths(claims.subscribe)) &&
+		covers(scope.push, claims.push) &&
+		covers(scope.listen, claims.listen)
+	);
 }
 
 /**

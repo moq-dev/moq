@@ -92,6 +92,7 @@ A service owns a range of stream types and datagram contexts, and is numbered by
 | `0x11`          | Datagram: datagram flows dialed by path | `0x11` |
 | `0x12`–`0x1F`   | Reserved for unicast services |  |
 | `0x20`–`0x2F`   | MoQ: Tracks, hop by hop ({{moq}}) | `0x20` |
+| `0x30`–`0x3F`   | MoQ Push: Tracks pushed to one listener | `0x30` |
 
 What follows the type of a service's stream, and the context of its datagram, is up to the service.
 An endpoint MUST NOT open a stream or send a datagram for a service absent from the peer's `SETUP` once it has received it; one already open is reset with `NOT_SUPPORTED`.
@@ -139,12 +140,13 @@ So that one can be tied to the connection it is for, an implementation SHOULD su
 On a binding with no request URI the server learns the path only from the client's `SETUP`, which only a credential that covers it vouches for.
 
 ## Grants {#grants}
-A grant is four sets of path prefixes, each matching whole segments, and the empty prefix matching everything:
+A grant is six sets of path prefixes, each matching whole segments, and the empty prefix matching everything:
 
 | Service          | To claim a path | To be told of claims and open streams for them |
 |:-----------------|:----------------|:------------|
 | MoQ              | `Publish`       | `Subscribe` |
 | Stream, Datagram | `Accept`        | `Dial`      |
+| MoQ Push         | `Listen`        | `Push`      |
 
 A right for one row MUST NOT be read as one for the other.
 An endpoint's scope is the union of the grants on its open Auth Streams.
@@ -423,6 +425,10 @@ AUTH_OK Message {
   Dial Prefix (s) ...,
   Accept Count (i),
   Accept Prefix (s) ...,
+  Push Count (i),
+  Push Prefix (s) ...,
+  Listen Count (i),
+  Listen Prefix (s) ...,
   Expires (i),            ; ms from now, 0 = never, at most 2^53-1
 }
 
@@ -647,7 +653,7 @@ The considerations of {{moql}} apply, and the transport provides confidentiality
 - **Credentials**: a bearer credential in `SETUP` is sent before the peer's own arrives, so a client sends one only to a server the transport authenticated. One that signs the host, the path, and the server's certificate ({{credentials}}) is of no use on another connection.
 - **Trust**: routes describe the whole tree, so a node exchanges them only with a peer trusted for all of it. A partly trusted peer gets an edge's claims within its grant.
 - **Tunnels**: `Path`, `Protocol`, `Metadata`, and the answer are the word of the nodes on the way, not of the far end. A node given a `Dial` grant and trusted to forward for others can name anyone as the dialer within it, so an endpoint grants `Dial` only to a node whose word it takes. Empty `Metadata` means the dialer is unknown, never that it is trusted. Endpoints that need more authenticate each other inside the tunnel once it is accepted, naming the target other than by `Path`, which changes on the way.
-- **Services**: rights to media and to tunnels are separate, so a viewer's grant never lets it dial or be dialed.
+- **Services**: rights to media, tunnels, and pushes are separate, so a viewer's grant never lets it dial, be dialed, or push, and a grant to push never lets it claim a path.
 - **Resources**: an endpoint bounds the streams it holds before a grant ({{first-flight}}), the credentials a peer presents, and the claims and routes it keeps, and closes a link that exceeds them with `TOO_MANY_REQUESTS`. It SHOULD close one whose peer leaves a Route Stream unread for 10 seconds with `CONTROL_MESSAGE_TIMEOUT`.
 - **Redirects**: a client validates a `GOAWAY` URI against local policy before it dials it.
 
@@ -668,6 +674,7 @@ This document has no IANA actions.
 - Added tunnels: `DIAL`, `ACCEPT`, and `REFUSE` on the Stream service.
 - Added MoQ: the Tracks of {{moql}} from stream type `0x20` up, `SUBSCRIBE_PATH` and `DATAGRAMS_PATH`, typed answers on Datagrams Streams, and the object state of Tracks published over {{moqt}}.
 - Added the Implementation parameter to `SETUP`.
+- Added the MoQ Push service number, and its `Push` and `Listen` grants to `AUTH_OK`.
 
 
 # Acknowledgments

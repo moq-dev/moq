@@ -21,7 +21,7 @@ use axum::routing::post;
 use axum::{Json, Router};
 use kio::clock::Instant;
 
-use crate::{Access, Event, Grant, Key, KeyId, KeySet, Link, Permissions, Request, Token};
+use crate::{Access, Event, Grant, Key, KeyId, KeySet, Link, Permissions, Prefixes, Request, Token};
 
 /// Where the signing keys a `jwt` is verified against come from.
 ///
@@ -132,6 +132,7 @@ impl From<RuleLink> for Option<Link> {
 /// What sessions presenting one certificate, or any certificate issued under it, are
 /// granted in place of the server-wide mTLS grant. Each field left `None` inherits
 /// the server-wide value; patterns that are set replace the shared ones, never add to them.
+/// To revoke a certificate, set every role to empty: one left `None` still grants the shared one.
 ///
 /// `#[non_exhaustive]`, so start from [`Rule::default`] and set the fields.
 #[serde_with::skip_serializing_none]
@@ -143,6 +144,10 @@ pub struct Rule {
 	pub publish: Option<Access>,
 	/// What it may subscribe to, rooted at `/`, with an optional bitrate cap.
 	pub subscribe: Option<Access>,
+	/// Where it may push tracks to a listener, rooted at `/`.
+	pub push: Option<Prefixes>,
+	/// Where it may listen for pushed tracks, rooted at `/`.
+	pub listen: Option<Prefixes>,
 	/// Its cluster-link role.
 	pub link: Option<RuleLink>,
 	/// The tier stamped on its grants.
@@ -420,7 +425,9 @@ impl Policy {
 			let subscribe = rule
 				.subscribe
 				.unwrap_or_else(|| Access::new(self.mtls.subscribe.clone()));
-			let rules = Permissions::new(publish.path, subscribe.path);
+			let rules = Permissions::new(publish.path, subscribe.path)
+				.with_push(rule.push.unwrap_or_else(|| self.mtls.push.clone()))
+				.with_listen(rule.listen.unwrap_or_else(|| self.mtls.listen.clone()));
 			if rules.is_empty() {
 				return Err(Denial::NoMtlsGrant);
 			}
@@ -437,6 +444,7 @@ impl Policy {
 
 		let mut grant = Grant::new(permissions.publish, permissions.subscribe);
 		(grant.publish.rate, grant.subscribe.rate) = rates;
+		(grant.push, grant.listen) = (permissions.push, permissions.listen);
 		grant.expires = match (expires, self.expires) {
 			(Some(expires), _) => Some(expires),
 			(None, Some(bound)) => Some(kio::clock::wall().checked_add(bound).ok_or(Denial::ExpiresOutOfRange)?),
@@ -504,6 +512,8 @@ fn authorize(rules: &Permissions, path: &str) -> Result<Permissions, Denial> {
 	let claims = crate::Claims {
 		publish: Access::new(rules.publish.clone()),
 		subscribe: Access::new(rules.subscribe.clone()),
+		push: rules.push.clone(),
+		listen: rules.listen.clone(),
 		..Default::default()
 	};
 	// An empty root overlaps every path, so the only refusal is reaching nothing.

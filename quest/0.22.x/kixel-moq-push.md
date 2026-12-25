@@ -41,10 +41,6 @@ Steps:
 
 Public API: `#[cfg(feature = "_kixel")]` `kixel_net::route::node::Node::poll_route`, additive `moq_net::link` push service APIs, additive `moq_tokio::link::Services::push`, and additive opt-in `[kixel]` push limits in `moq-relay` (zero changes to `moq_net::Version`, `ALPNS`, `moq-lite-07`, or default `moq-relay` behavior). Wire: `Service::MoqPush` (`0x30` `Publish Group`, `0x32` `PUBLISH` / `PUBLISH_OK` / `PUBLISH_REFUSE`, and `LISTEN(prefix)` on Route Stream `0x3`) on unpublished `kixel-00-wip`.
 
-## Required
-
-- [Add push and listen prefix grants across kixel-net, moq-auth, and @moq/auth](/quest/0.22.x/kixel-push-grants.md) - provides `push`/`listen` grants, `AUTH_OK` encoding, and `Service::MoqPush` registration
-
 ## Related
 
 - [Add N:1 anycast MoQ PUBLISH to moq-lite-08-wip, JS, and IETF moq-transport](/quest/0.23/moq-publish.md) - `0.23` follow-on adding `moq-lite-08-wip` edge framing, unified Rust/JS session APIs, `@kixel/net` JS support, and standard IETF `moq-transport` bridging

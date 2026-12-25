@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 /// The immutable ceiling on what a key may grant, embedded in its JWK.
 ///
-/// Prefixes in `publish` and `subscribe` are relative to `root`, matching token claim
+/// Prefixes under each role are relative to `root`, matching token claim
 /// semantics. A key signs a token only when every prefix the token grants lies at or
 /// beneath one the scope allows, in the same role; see [`allows`](Self::allows).
 ///
@@ -14,12 +14,13 @@ use serde::{Deserialize, Serialize};
 /// scopes existed keep working.
 ///
 /// Legacy `put`/`get` scopes load as the same prefixes; a scope is always written as
-/// `publish` and `subscribe`, spelled as [`Claims`] are.
+/// `publish` and `subscribe`, spelled as [`Claims`] are. `push` and `listen` are written
+/// bare, only when they name something: a verifier that predates them refuses the key.
 #[derive(Debug, Serialize, Deserialize, Default, Clone, PartialEq, Eq)]
 #[serde(try_from = "crate::wire::Object<crate::wire::Scope>", into = "crate::wire::Scope")]
 #[non_exhaustive]
 pub struct Scope {
-	/// The root for the publish/subscribe prefixes below.
+	/// The root the prefixes below are relative to.
 	pub root: String,
 
 	/// Prefixes this key may grant to publishers.
@@ -27,6 +28,12 @@ pub struct Scope {
 
 	/// Prefixes this key may grant to subscribers.
 	pub subscribe: Prefixes,
+
+	/// Prefixes this key may grant to those who push tracks to a listener.
+	pub push: Prefixes,
+
+	/// Prefixes this key may grant to those who listen for pushed tracks.
+	pub listen: Prefixes,
 }
 
 impl Scope {
@@ -36,19 +43,38 @@ impl Scope {
 			root: root.into(),
 			publish: publish.into(),
 			subscribe: subscribe.into(),
+			..Default::default()
 		}
 	}
 
-	/// Returns an error when the scope permits nothing, making the key unusable, or names
-	/// a malformed root. [`Key::with_scope`](crate::Key::with_scope) also refuses a root
+	/// Allow the key to grant pushing tracks beneath these prefixes, relative to the root.
+	pub fn with_push(mut self, prefixes: impl Into<Prefixes>) -> Self {
+		self.push = prefixes.into();
+		self
+	}
+
+	/// Allow the key to grant listening for pushed tracks beneath these prefixes, relative to
+	/// the root.
+	pub fn with_listen(mut self, prefixes: impl Into<Prefixes>) -> Self {
+		self.listen = prefixes.into();
+		self
+	}
+
+	/// Returns an error when the scope permits nothing, making the key unusable, lists more
+	/// than 1,024 prefixes in one role, or names a malformed root. [`Key::with_scope`](crate::Key::with_scope) also refuses a root
 	/// [`Key::sign`](crate::Key::sign) would.
 	pub fn validate(&self) -> crate::Result<()> {
 		path::validate(&self.root)?;
-		if self.publish.is_empty() && self.subscribe.is_empty() {
+		let roles = [
+			("publish", &self.publish),
+			("subscribe", &self.subscribe),
+			("push", &self.push),
+			("listen", &self.listen),
+		];
+		if roles.iter().all(|(_, prefixes)| prefixes.is_empty()) {
 			return Err(crate::Error::UselessScope);
 		}
-
-		Ok(())
+		bounded(roles)
 	}
 
 	/// Whether every prefix `claims` grants is covered by this scope, per role.
@@ -70,8 +96,20 @@ impl Scope {
 			}
 		};
 
-		covers(&self.publish, &claims.publish.path) && covers(&self.subscribe, &claims.subscribe.path)
+		covers(&self.publish, &claims.publish.path)
+			&& covers(&self.subscribe, &claims.subscribe.path)
+			&& covers(&self.push, &claims.push)
+			&& covers(&self.listen, &claims.listen)
 	}
+}
+
+/// Refuse a role of more prefixes than a reader takes. Parsing refuses these too, but one built
+/// in process is never parsed.
+fn bounded(roles: [(&str, &Prefixes); 4]) -> crate::Result<()> {
+	for (role, prefixes) in roles {
+		crate::wire::bounded(prefixes.len()).map_err(|err| crate::Error::Json(format!("{role}: {err}")))?;
+	}
+	Ok(())
 }
 
 /// The access a [`Claims`] grants at a specific path, with every prefix rebased so it
@@ -79,7 +117,7 @@ impl Scope {
 ///
 /// Produced by [`Claims::authorize`]. The empty prefix grants the path itself and
 /// everything beneath it. The reference server's policy holds its anonymous and mTLS
-/// rules as this pair too, authorized at `/`.
+/// rules as these too, authorized at `/`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Permissions {
@@ -88,24 +126,43 @@ pub struct Permissions {
 
 	/// Prefixes the holder may publish to, relative to the authorized path.
 	pub publish: Prefixes,
+
+	/// Prefixes the holder may push tracks to, relative to the authorized path.
+	pub push: Prefixes,
+
+	/// Prefixes the holder may listen for pushed tracks at, relative to the authorized path.
+	pub listen: Prefixes,
 }
 
 impl Permissions {
-	/// Access granted as these prefix sets.
+	/// Access granted as these prefix sets, with no right to push or listen.
 	pub fn new(publish: impl Into<Prefixes>, subscribe: impl Into<Prefixes>) -> Self {
 		Self {
 			publish: publish.into(),
 			subscribe: subscribe.into(),
+			..Default::default()
 		}
+	}
+
+	/// Grant pushing tracks to these prefixes.
+	pub fn with_push(mut self, prefixes: impl Into<Prefixes>) -> Self {
+		self.push = prefixes.into();
+		self
+	}
+
+	/// Grant listening for pushed tracks at these prefixes.
+	pub fn with_listen(mut self, prefixes: impl Into<Prefixes>) -> Self {
+		self.listen = prefixes.into();
+		self
 	}
 
 	/// Whether nothing is granted, which is a refusal.
 	pub fn is_empty(&self) -> bool {
-		self.publish.is_empty() && self.subscribe.is_empty()
+		self.publish.is_empty() && self.subscribe.is_empty() && self.push.is_empty() && self.listen.is_empty()
 	}
 }
 
-/// The payload of a token: a root, plus the publish/subscribe prefixes granted beneath it.
+/// The payload of a token: a root, plus the prefixes granted beneath it under each role.
 ///
 /// Build one from [`Default`] with the `with_*` setters, sign it with
 /// [`Key::sign`](crate::Key::sign), and scope it to a connection with
@@ -125,14 +182,15 @@ impl Permissions {
 /// other wildcard fails verification. Legacy `moq-token` claims are read too: each
 /// `put`/`get` entry is the same prefix. A capped role is written as
 /// `{"path": [...], "rate": bps}`, which every older verifier refuses rather than drop
-/// the cap. The registered `iss` and `sub` claims are read and ignored; any other field
+/// the cap. `push` and `listen` stay bare and take no cap, are written only when they name
+/// something, and fail verification on a release that predates them. The registered `iss` and `sub` claims are read and ignored; any other field
 /// fails verification, since it might narrow the grant, and a misspelled `root` would
 /// otherwise widen it.
 #[derive(Debug, Serialize, Deserialize, Default, Clone, PartialEq, Eq)]
 #[serde(try_from = "crate::wire::Object<crate::wire::Claims>", into = "crate::wire::Claims")]
 #[non_exhaustive]
 pub struct Claims {
-	/// The root for the publish/subscribe prefixes below.
+	/// The root the prefixes below are relative to.
 	/// It's mostly for compression and is optional, defaulting to the empty string.
 	pub root: String,
 
@@ -142,6 +200,14 @@ pub struct Claims {
 	/// What the holder may subscribe to, relative to the root. A cap bounds what it
 	/// receives from its subscriptions.
 	pub subscribe: Access,
+
+	/// Where the holder may push tracks to a listener, relative to the root. Never implied by
+	/// another role, nor implies one.
+	pub push: Prefixes,
+
+	/// Where the holder may listen for pushed tracks, relative to the root. Never implied by
+	/// another role, nor implies one.
+	pub listen: Prefixes,
 
 	/// The expiration time of the token as a unix timestamp (`exp`).
 	pub expires: Option<kio::clock::Wall>,
@@ -158,7 +224,7 @@ pub struct Claims {
 }
 
 impl Claims {
-	/// Set the root that the publish/subscribe prefixes are relative to.
+	/// Set the root that the prefixes are relative to.
 	pub fn with_root(mut self, root: impl Into<String>) -> Self {
 		self.root = root.into();
 		self
@@ -173,6 +239,18 @@ impl Claims {
 	/// Grant subscribe access to these prefixes, relative to the root, keeping any cap.
 	pub fn with_subscribe(mut self, prefixes: impl IntoIterator<Item = Prefix>) -> Self {
 		self.subscribe.path = prefixes.into_iter().collect();
+		self
+	}
+
+	/// Grant pushing tracks to a listener beneath these prefixes, relative to the root.
+	pub fn with_push(mut self, prefixes: impl IntoIterator<Item = Prefix>) -> Self {
+		self.push = prefixes.into_iter().collect();
+		self
+	}
+
+	/// Grant listening for pushed tracks beneath these prefixes, relative to the root.
+	pub fn with_listen(mut self, prefixes: impl IntoIterator<Item = Prefix>) -> Self {
+		self.listen = prefixes.into_iter().collect();
 		self
 	}
 
@@ -221,13 +299,19 @@ impl Claims {
 		self
 	}
 
-	/// Returns an error when the token grants nothing at all, making it useless.
+	/// Returns an error when the token grants nothing at all, making it useless, or lists more
+	/// than 1,024 prefixes in one role.
 	pub fn validate(&self) -> crate::Result<()> {
-		if self.publish.path.is_empty() && self.subscribe.path.is_empty() {
+		let roles = [
+			("publish", &self.publish.path),
+			("subscribe", &self.subscribe.path),
+			("push", &self.push),
+			("listen", &self.listen),
+		];
+		if roles.iter().all(|(_, prefixes)| prefixes.is_empty()) {
 			return Err(crate::Error::UselessToken);
 		}
-
-		Ok(())
+		bounded(roles)
 	}
 
 	/// The access these claims grant at `path`, rebased so each returned prefix is
@@ -276,9 +360,11 @@ impl Claims {
 		let permissions = Permissions {
 			subscribe: scope(&self.subscribe.path)?,
 			publish: scope(&self.publish.path)?,
+			push: scope(&self.push)?,
+			listen: scope(&self.listen)?,
 		};
 
-		if permissions.subscribe.is_empty() && permissions.publish.is_empty() {
+		if permissions.is_empty() {
 			return Err(crate::Error::NoAccess(path));
 		}
 

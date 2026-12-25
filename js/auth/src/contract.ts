@@ -17,6 +17,7 @@ import {
 	UnixSecondsSchema,
 	WireAccessSchema,
 	WirePublishSchema,
+	withoutEmpty,
 	writtenAccess,
 	writtenPublish,
 } from "./wire.ts";
@@ -304,6 +305,18 @@ const GrantWireSchema = z.strictObject({
 	dial: z.optional(PrefixListSchema),
 	/** Where the session may accept 1:1 tunnels, as prefixes relative to the root. Never implied by `publish` or `subscribe`. */
 	accept: z.optional(PrefixListSchema),
+	/**
+	 * Where the session may push tracks to a listener, as bare prefixes relative to the root. Never
+	 * implied by another verb, nor implies one: a pusher claims no path.
+	 *
+	 * No relay carries pushes yet, so a grant of `push` and `listen` alone is refused. A 0.22 relay
+	 * that predates them, as every release up to 0.22.6 does, refuses any grant that names one, and a
+	 * relay before 0.22 ignores them, so send them only when the request's `relay` names a release
+	 * that reads them.
+	 */
+	push: z.optional(PrefixListSchema),
+	/** Where the session may listen for pushed tracks, as bare prefixes relative to the root. Never implied by another verb. */
+	listen: z.optional(PrefixListSchema),
 	/** The path the prefixes are relative to, replacing the dialed one. Absent means the dialed path. */
 	root: z.optional(GrantPathSchema),
 	/** Subtrees read from elsewhere: each path, relative to the root, resolves at the absolute path it maps to. Read-only. */
@@ -369,7 +382,7 @@ const GrantWireSchema = z.strictObject({
  *
  * TEMPORARY MIGRATION: parsing spells each `publish` and `subscribe` prefix as the subtree
  * pattern a relay before 0.22 reads (`foo/**`, `**`), and reads one spelled that way back as its
- * prefix, while `dial` and `accept` stay bare and refuse it, so answer with
+ * prefix, while `dial`, `accept`, `push`, and `listen` stay bare and refuse it, so answer with
  * the parsed grant: such a relay reads a bare `foo` as the one path `foo`. Any other wildcard
  * is refused. Removed with `readPrefix` in `wire.ts` over the next two version migrations.
  *
@@ -380,7 +393,9 @@ export const GrantSchema = z.pipe(
 	GrantWireSchema.check(
 		z.refine(
 			(grant) =>
-				[grant.publish, grant.subscribe, grant.dial, grant.accept].some((role) => paths(role).length > 0),
+				[grant.publish, grant.subscribe, grant.dial, grant.accept, grant.push, grant.listen].some(
+					(role) => paths(role).length > 0,
+				),
 			{
 				message: "a grant must name something",
 			},
@@ -398,7 +413,7 @@ export const GrantSchema = z.pipe(
 export type Grant = z.infer<typeof GrantSchema>;
 
 /**
- * `grant` as the Rust crate writes it: without an empty `dial`, `accept`, or `metadata`, which a
+ * `grant` as the Rust crate writes it: without an empty `dial`, `accept`, `push`, `listen`, or `metadata`, which a
  * relay that predates them refuses, and TEMPORARY(0.22) with a legacy `peer: true` read as its link, and
  * `peer: true` beside any link.
  */
@@ -406,15 +421,14 @@ function spelled<
 	T extends {
 		dial?: string[];
 		accept?: string[];
+		push?: string[];
+		listen?: string[];
 		metadata?: Record<string, string>;
 		link?: Link;
 		peer?: boolean;
 	},
->({ link, peer, ...rest }: T): T {
-	const kept: Pick<T, "dial" | "accept" | "metadata"> = rest;
-	if (kept.dial?.length === 0) delete kept.dial;
-	if (kept.accept?.length === 0) delete kept.accept;
-	if (kept.metadata && Object.keys(kept.metadata).length === 0) delete kept.metadata;
+>(grant: T): T {
+	const { link, peer, ...rest } = withoutEmpty(grant, ["dial", "accept", "push", "listen", "metadata"]);
 	const read = link ?? (peer ? "peer" : undefined);
 	return (read === undefined ? rest : { ...rest, link: read, peer: true }) as T;
 }

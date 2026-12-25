@@ -83,7 +83,7 @@ fn corpus() -> Corpus {
 }
 
 /// The claims as the corpus writes them: patterns reduced, absent roles empty, a capped
-/// role as its wire object, and times and the token ID only when present.
+/// role as its wire object, and `push`, `listen`, times, and the token ID only when present.
 fn canonical(claims: &Claims) -> Value {
 	let seconds = |wall: Wall| wall.checked_duration_since(Wall::UNIX_EPOCH).unwrap().as_secs();
 	let mut out = json!({
@@ -91,6 +91,11 @@ fn canonical(claims: &Claims) -> Value {
 		"publish": claims.publish,
 		"subscribe": claims.subscribe,
 	});
+	for (field, prefixes) in [("push", &claims.push), ("listen", &claims.listen)] {
+		if !prefixes.is_empty() {
+			out[field] = json!(prefixes);
+		}
+	}
 	let fields = [
 		("exp", claims.expires.map(seconds)),
 		("iat", claims.issued.map(seconds)),
@@ -182,7 +187,7 @@ fn roots() {
 		let scope = crate::Scope {
 			root: case.root.clone(),
 			publish: all.clone(),
-			subscribe: Default::default(),
+			..Default::default()
 		};
 		let signed = key.sign(&claims).is_ok();
 		let scoped = key.clone().with_scope(scope).is_ok();

@@ -186,6 +186,7 @@ fn auth_layout() {
 		&[2, b'x', b'y'],
 	);
 	let a = Prefixes::from("a".parse::<Prefix>().unwrap());
+	let b = Prefixes::from("b".parse::<Prefix>().unwrap());
 	let everything = Prefixes::from("".parse::<Prefix>().unwrap());
 	golden(
 		AuthReply::Ok {
@@ -193,9 +194,11 @@ fn auth_layout() {
 			subscribe: Prefixes::default(),
 			dial: everything,
 			accept: Prefixes::default(),
+			push: b,
+			listen: Prefixes::default(),
 			expires: Some(1000),
 		},
-		&[0, 9, 1, 1, b'a', 0, 1, 0, 0, 0x83, 0xe8],
+		&[0, 13, 1, 1, b'a', 0, 1, 0, 0, 1, 1, b'b', 0, 0x83, 0xe8],
 	);
 	golden(
 		AuthReply::Error {
@@ -211,8 +214,8 @@ fn auth_replies_refuse_nonsense() {
 	// An unknown type, too many prefixes, a tail, an Expires past 2^53, and a code past 32 bits.
 	assert!(decode::<AuthReply>(&typed(2, &[])).is_err());
 	assert!(decode::<AuthReply>(&typed(0, &[9, 0])).is_err());
-	assert!(decode::<AuthReply>(&typed(0, &[0, 0, 0, 0, 0, 0])).is_err());
-	assert!(decode::<AuthReply>(&typed(0, &[0, 0, 0, 0, 0xff, 1, 0, 0, 0, 0, 0, 0, 0])).is_err());
+	assert!(decode::<AuthReply>(&typed(0, &[0, 0, 0, 0, 0, 0, 0, 0])).is_err());
+	assert!(decode::<AuthReply>(&typed(0, &[0, 0, 0, 0, 0, 0, 0xff, 1, 0, 0, 0, 0, 0, 0, 0])).is_err());
 	assert!(decode::<AuthReply>(&typed(1, &[0xf1, 0, 0, 0, 0, 0])).is_err());
 }
 
@@ -349,7 +352,9 @@ fn a_header_names_a_service() {
 	for (bytes, header) in [
 		([0x20, 1], Some((Service::Moq, true))),
 		([0x10, 0], Some((Service::Stream, false))),
+		([0x30, 1], Some((Service::MoqPush, true))),
 		([0x12, 0], None),
+		([0x31, 0], None),
 	] {
 		let header = header.map(|(service, routing)| Header { service, routing });
 		assert_eq!(Header::decode(&mut Decoder::new(&bytes)), Ok(header));
@@ -367,16 +372,19 @@ fn a_header_names_a_service() {
 fn a_grant_prefix_past_a_path_does_not_encode() {
 	let prefix = |len: usize| crate::Prefixes::from("a".repeat(len).parse::<crate::Prefix>().unwrap());
 	let reply = |len: usize, at: usize| {
-		let [publish, subscribe, dial, accept] = std::array::from_fn(|set| prefix(if set == at { len } else { 1 }));
+		let [publish, subscribe, dial, accept, push, listen] =
+			std::array::from_fn(|set| prefix(if set == at { len } else { 1 }));
 		AuthReply::Ok {
 			publish,
 			subscribe,
 			dial,
 			accept,
+			push,
+			listen,
 			expires: None,
 		}
 	};
-	for at in 0..4 {
+	for at in 0..6 {
 		assert!(reply(Path::MAX_BYTES, at).to_vec().is_ok());
 		assert!(reply(Path::MAX_BYTES + 1, at).to_vec().is_err());
 	}

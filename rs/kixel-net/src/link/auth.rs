@@ -397,6 +397,8 @@ impl<S: Session> Streams<S> {
 								subscribe,
 								dial,
 								accept,
+								push,
+								listen,
 								expires,
 							}) => {
 								let expires = expires
@@ -406,6 +408,8 @@ impl<S: Session> Streams<S> {
 									.with_subscribe(subscribe)
 									.with_dial(dial)
 									.with_accept(accept)
+									.with_push(push)
+									.with_listen(listen)
 									.with_expires(expires);
 								(Verdict::Granted(grant), false)
 							}
@@ -562,6 +566,8 @@ impl<S: Session> Deciding<S> {
 						subscribe: grant.subscribe.clone(),
 						dial: grant.dial.clone(),
 						accept: grant.accept.clone(),
+						push: grant.push.clone(),
+						listen: grant.listen.clone(),
 						expires: (grant.expires)
 							.map(|expires| u64::try_from(left(expires).as_millis()).unwrap_or(u64::MAX)),
 					}

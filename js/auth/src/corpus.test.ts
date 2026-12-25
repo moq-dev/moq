@@ -24,7 +24,7 @@ const corpus = (await Bun.file(new URL("../../../rs/moq-auth/tests/corpus.json",
 };
 
 // The claims as the corpus writes them: prefixes reduced, absent roles empty, a capped role
-// as its wire object, and times and the token ID only when present.
+// as its wire object, and `push`, `listen`, times, and the token ID only when present.
 function canonical(claims: Claims): unknown {
 	const role = (access: Access | undefined) =>
 		access === undefined || Array.isArray(access)
@@ -34,6 +34,8 @@ function canonical(claims: Claims): unknown {
 		root: claims.root,
 		publish: role(claims.publish),
 		subscribe: role(claims.subscribe),
+		...(claims.push?.length && { push: role(claims.push) }),
+		...(claims.listen?.length && { listen: role(claims.listen) }),
 		...(claims.expires !== undefined && { exp: claims.expires }),
 		...(claims.issued !== undefined && { iat: claims.issued }),
 		...(claims.notBefore !== undefined && { nbf: claims.notBefore }),

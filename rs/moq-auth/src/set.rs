@@ -179,8 +179,7 @@ mod tests {
 			subscribe: prefixes(&["test-sub"]).into(),
 			expires: Some(kio::clock::wall() + Duration::from_secs(3600)),
 			issued: Some(kio::clock::wall()),
-			not_before: None,
-			id: None,
+			..Default::default()
 		}
 	}
 

@@ -40,6 +40,14 @@
 			"k": "pLDMYsYrp6vZLQbefVzHXN6P4wc1ADTLn4L7xzi1Qm4",
 			"kid": "e396f70014db9fe9",
 			"scope": { "root": "project", "publish": ["live"], "subscribe": ["watch"] }
+		},
+		"push_scoped": {
+			"alg": "HS256",
+			"key_ops": ["verify", "sign"],
+			"kty": "oct",
+			"k": "pLDMYsYrp6vZLQbefVzHXN6P4wc1ADTLn4L7xzi1Qm4",
+			"kid": "push-scoped",
+			"scope": { "root": "project", "push": ["in"], "listen": ["out"] }
 		}
 	},
 	"tokens": [
@@ -281,6 +289,103 @@
 			"key": "hs256",
 			"payload": { "root": "a\\//b", "publish": [""] },
 			"claims": { "root": "a\\//b", "publish": [""], "subscribe": [] }
+		},
+		{
+			"name": "push_only",
+			"key": "hs256",
+			"payload": { "root": "demo", "push": ["inbox"] },
+			"claims": { "root": "demo", "publish": [], "subscribe": [], "push": ["inbox"] }
+		},
+		{
+			"name": "listen_only",
+			"key": "hs256",
+			"payload": { "listen": [""] },
+			"claims": { "root": "", "publish": [], "subscribe": [], "listen": [""] }
+		},
+		{
+			"name": "every_role",
+			"key": "hs256",
+			"payload": { "publish": ["a/**"], "subscribe": ["b"], "push": ["c"], "listen": ["d"] },
+			"claims": { "root": "", "publish": ["a"], "subscribe": ["b"], "push": ["c"], "listen": ["d"] }
+		},
+		{ "name": "empty_push_and_listen", "key": "hs256", "payload": { "push": [], "listen": [] }, "claims": null },
+		{
+			"name": "empty_push_beside_publish",
+			"key": "hs256",
+			"payload": { "publish": ["a"], "push": [] },
+			"claims": { "root": "", "publish": ["a"], "subscribe": [] }
+		},
+		{ "name": "null_push", "key": "hs256", "payload": { "publish": ["a"], "push": null }, "claims": null },
+		{ "name": "null_listen", "key": "hs256", "payload": { "publish": ["a"], "listen": null }, "claims": null },
+		{ "name": "push_subtree_pattern", "key": "hs256", "payload": { "push": ["a/**"] }, "claims": null },
+		{ "name": "listen_everything_pattern", "key": "hs256", "payload": { "listen": ["**"] }, "claims": null },
+		{ "name": "push_leading_slash", "key": "hs256", "payload": { "push": ["/a"] }, "claims": null },
+		{
+			"name": "capped_push",
+			"key": "hs256",
+			"payload": { "push": { "path": ["a"], "rate": 8000 } },
+			"claims": null
+		},
+		{
+			"name": "capped_listen",
+			"key": "hs256",
+			"payload": { "listen": { "path": ["a"], "rate": 8000 } },
+			"claims": null
+		},
+		{
+			"name": "legacy_put_beside_push",
+			"key": "hs256",
+			"payload": { "put": ["a"], "push": ["b"] },
+			"claims": null
+		},
+		{
+			"name": "legacy_get_beside_empty_listen",
+			"key": "hs256",
+			"payload": { "get": ["a"], "listen": [] },
+			"claims": null
+		},
+		{ "name": "dial_is_no_claim", "key": "hs256", "payload": { "push": ["a"], "dial": ["b"] }, "claims": null },
+		{
+			"name": "push_within_the_key_scope",
+			"key": "push_scoped",
+			"payload": { "root": "project/in", "push": ["a"] },
+			"claims": { "root": "project/in", "publish": [], "subscribe": [], "push": ["a"] }
+		},
+		{
+			"name": "listen_within_the_key_scope",
+			"key": "push_scoped",
+			"payload": { "root": "project", "listen": ["out/a"] },
+			"claims": { "root": "project", "publish": [], "subscribe": [], "listen": ["out/a"] }
+		},
+		{
+			"name": "push_outside_the_key_scope",
+			"key": "push_scoped",
+			"payload": { "root": "project", "push": ["out"] },
+			"claims": null
+		},
+		{
+			"name": "publish_under_a_push_scope",
+			"key": "push_scoped",
+			"payload": { "root": "project", "publish": ["in"] },
+			"claims": null
+		},
+		{
+			"name": "listen_under_a_push_scope",
+			"key": "push_scoped",
+			"payload": { "root": "project", "listen": ["in"] },
+			"claims": null
+		},
+		{
+			"name": "push_under_a_publish_scope",
+			"key": "scoped",
+			"payload": { "root": "project", "push": ["live"] },
+			"claims": null
+		},
+		{
+			"name": "listen_under_a_subscribe_scope",
+			"key": "scoped",
+			"payload": { "root": "project", "listen": ["watch"] },
+			"claims": null
 		}
 	],
 	"jwk": [
@@ -585,6 +690,106 @@
 		{
 			"name": "a_number_out_of_range",
 			"jwk": "{\"note\":1e400,\"kty\":\"oct\",\"alg\":\"HS256\",\"k\":\"jvS2B_SKkvhtObaiKg9n2vq_Iqdus-nVCVVYBWf0BQA\"}",
+			"valid": false
+		},
+		{
+			"name": "push_scope",
+			"jwk": {
+				"kty": "oct",
+				"alg": "HS256",
+				"k": "Fp8kipWUJeUFqeSqWym_tRC_tyI8z-QpqopIGrbrD68",
+				"scope": { "push": ["in"] }
+			},
+			"valid": true
+		},
+		{
+			"name": "listen_scope",
+			"jwk": {
+				"kty": "oct",
+				"alg": "HS256",
+				"k": "Fp8kipWUJeUFqeSqWym_tRC_tyI8z-QpqopIGrbrD68",
+				"scope": { "root": "demo", "listen": [""] }
+			},
+			"valid": true
+		},
+		{
+			"name": "scope_of_every_role",
+			"jwk": {
+				"kty": "oct",
+				"alg": "HS256",
+				"k": "Fp8kipWUJeUFqeSqWym_tRC_tyI8z-QpqopIGrbrD68",
+				"scope": { "publish": ["a/**"], "subscribe": ["b"], "push": ["c"], "listen": ["d"] }
+			},
+			"valid": true
+		},
+		{
+			"name": "scope_of_empty_push_and_listen",
+			"jwk": {
+				"kty": "oct",
+				"alg": "HS256",
+				"k": "Fp8kipWUJeUFqeSqWym_tRC_tyI8z-QpqopIGrbrD68",
+				"scope": { "push": [], "listen": [] }
+			},
+			"valid": false
+		},
+		{
+			"name": "scope_with_a_null_push",
+			"jwk": {
+				"kty": "oct",
+				"alg": "HS256",
+				"k": "Fp8kipWUJeUFqeSqWym_tRC_tyI8z-QpqopIGrbrD68",
+				"scope": { "publish": ["a"], "push": null }
+			},
+			"valid": false
+		},
+		{
+			"name": "scope_with_a_null_listen",
+			"jwk": {
+				"kty": "oct",
+				"alg": "HS256",
+				"k": "Fp8kipWUJeUFqeSqWym_tRC_tyI8z-QpqopIGrbrD68",
+				"scope": { "publish": ["a"], "listen": null }
+			},
+			"valid": false
+		},
+		{
+			"name": "scope_with_a_push_subtree_pattern",
+			"jwk": {
+				"kty": "oct",
+				"alg": "HS256",
+				"k": "Fp8kipWUJeUFqeSqWym_tRC_tyI8z-QpqopIGrbrD68",
+				"scope": { "push": ["a/**"] }
+			},
+			"valid": false
+		},
+		{
+			"name": "scope_with_a_listen_everything_pattern",
+			"jwk": {
+				"kty": "oct",
+				"alg": "HS256",
+				"k": "Fp8kipWUJeUFqeSqWym_tRC_tyI8z-QpqopIGrbrD68",
+				"scope": { "listen": ["**"] }
+			},
+			"valid": false
+		},
+		{
+			"name": "scope_with_a_capped_push",
+			"jwk": {
+				"kty": "oct",
+				"alg": "HS256",
+				"k": "Fp8kipWUJeUFqeSqWym_tRC_tyI8z-QpqopIGrbrD68",
+				"scope": { "push": { "path": ["a"], "rate": 8000 } }
+			},
+			"valid": false
+		},
+		{
+			"name": "legacy_scope_beside_push",
+			"jwk": {
+				"kty": "oct",
+				"alg": "HS256",
+				"k": "Fp8kipWUJeUFqeSqWym_tRC_tyI8z-QpqopIGrbrD68",
+				"scope": { "put": ["a"], "push": ["b"] }
+			},
 			"valid": false
 		}
 	],
@@ -1036,7 +1241,30 @@
 		{ "name": "metadata_null_value", "grant": { "subscribe": [""], "metadata": { "user": null } }, "valid": false },
 		{ "name": "metadata_null", "grant": { "subscribe": [""], "metadata": null }, "valid": false },
 		{ "name": "metadata_array", "grant": { "subscribe": [""], "metadata": [] }, "valid": false },
-		{ "name": "metadata_text", "grant": { "subscribe": [""], "metadata": "alice" }, "valid": false }
+		{ "name": "metadata_text", "grant": { "subscribe": [""], "metadata": "alice" }, "valid": false },
+		{ "name": "push_only", "grant": { "push": ["inbox"] }, "valid": true },
+		{ "name": "listen_only", "grant": { "listen": [""] }, "valid": true },
+		{
+			"name": "every_verb_and_push",
+			"grant": {
+				"publish": ["a"],
+				"subscribe": ["b"],
+				"dial": ["c"],
+				"accept": ["d"],
+				"push": ["e"],
+				"listen": ["f"]
+			},
+			"valid": true
+		},
+		{ "name": "empty_push_and_listen", "grant": { "push": [], "listen": [] }, "valid": false },
+		{ "name": "empty_push_beside_publish", "grant": { "publish": [""], "push": [] }, "valid": true },
+		{ "name": "null_push", "grant": { "publish": [""], "push": null }, "valid": false },
+		{ "name": "null_listen", "grant": { "publish": [""], "listen": null }, "valid": false },
+		{ "name": "push_subtree_pattern", "grant": { "push": ["a/**"] }, "valid": false },
+		{ "name": "listen_everything_pattern", "grant": { "listen": ["**"] }, "valid": false },
+		{ "name": "push_leading_slash", "grant": { "push": ["/a"] }, "valid": false },
+		{ "name": "capped_push", "grant": { "push": { "path": ["a"], "rate": 8000 } }, "valid": false },
+		{ "name": "capped_listen", "grant": { "listen": { "path": ["a"], "rate": 8000 } }, "valid": false }
 	],
 	"roots": [
 		{ "root": "", "signable": true },
@@ -1072,18 +1300,34 @@
 		{ "detail": "é", "valid": false }
 	],
 	"fields": {
-		"scope": ["get", "publish", "put", "root", "subscribe"],
-		"claims": ["exp", "get", "iat", "iss", "jti", "nbf", "publish", "put", "root", "sub", "subscribe"],
+		"scope": ["get", "listen", "publish", "push", "put", "root", "subscribe"],
+		"claims": [
+			"exp",
+			"get",
+			"iat",
+			"iss",
+			"jti",
+			"listen",
+			"nbf",
+			"publish",
+			"push",
+			"put",
+			"root",
+			"sub",
+			"subscribe"
+		],
 		"grant": [
 			"accept",
 			"dial",
 			"expires",
 			"label",
 			"link",
+			"listen",
 			"metadata",
 			"mounts",
 			"peer",
 			"publish",
+			"push",
 			"revalidate",
 			"root",
 			"subscribe",

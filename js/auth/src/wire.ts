@@ -4,7 +4,8 @@
  * Grants are written as `publish` and `subscribe` prefix lists. They were once named
  * `put` and `get`, which are still read as the same prefixes. A role with a bitrate cap is
  * written as an object, `{"path": [...], "rate": bps}`, which every older reader refuses
- * rather than drop the cap. Until the version migrations {@link readPrefix} names, a prefix
+ * rather than drop the cap. `push` and `listen` are bare prefix lists: no older reader knows
+ * them, and none takes a cap. Until the version migrations {@link readPrefix} names, a prefix
  * is written and read as the subtree pattern releases before 0.22 spell it. Must stay in
  * lockstep with `wire.rs` in the Rust `moq-auth` crate.
  *
@@ -208,13 +209,28 @@ export function writtenPublish(publish: WirePublish): WirePublish {
  * TEMPORARY MIGRATION (see {@link readPrefix}): a key scope with each prefix spelled as
  * {@link written} does, so a key's JWK reads as the same subtrees as the tokens it signs.
  */
-export function writtenScope<T extends { publish?: string[]; subscribe?: string[] }>(scope: T): T {
+export function writtenScope<
+	T extends { publish?: string[]; subscribe?: string[]; push?: string[]; listen?: string[] },
+>(scope: T): T {
 	const { publish, subscribe } = scope;
-	return {
-		...scope,
-		...(publish && { publish: written(publish) }),
-		...(subscribe && { subscribe: written(subscribe) }),
-	};
+	return withoutEmpty(
+		{
+			...scope,
+			...(publish && { publish: written(publish) }),
+			...(subscribe && { subscribe: written(subscribe) }),
+		},
+		["push", "listen"],
+	);
+}
+
+/** `value` without each of `fields` that is empty, for fields an older reader refuses even then. */
+export function withoutEmpty<T extends object>(value: T, fields: readonly (keyof T)[]): T {
+	const kept = { ...value };
+	for (const field of fields) {
+		const held = kept[field];
+		if (typeof held === "object" && held !== null && Object.keys(held).length === 0) delete kept[field];
+	}
+	return kept;
 }
 
 /** The prefixes `access` reaches, empty when the role is absent. */
@@ -229,6 +245,8 @@ type WireGrants = {
 	get?: string | string[];
 	publish?: Access;
 	subscribe?: Access;
+	push?: string[];
+	listen?: string[];
 };
 
 /**
@@ -246,8 +264,8 @@ export function decodeGrants<T extends WireGrants>(wire: T, ctx: { issues: unkno
 		ctx.issues.push({ code: "custom", message, input: wire });
 		return rest;
 	};
-	if (rest.publish !== undefined || rest.subscribe !== undefined) {
-		return fail("mixes the legacy put/get fields with publish/subscribe");
+	if ([rest.publish, rest.subscribe, rest.push, rest.listen].some((role) => role !== undefined)) {
+		return fail("mixes the legacy put/get fields with current ones");
 	}
 
 	const prefixes = (texts: string | string[] | undefined) =>
@@ -270,12 +288,12 @@ export function decodeGrants<T extends WireGrants>(wire: T, ctx: { issues: unkno
 
 /**
  * Omit a role that grants nothing and carries no cap, as both libraries write it, and spell the
- * rest as {@link writtenAccess} does.
+ * rest as {@link writtenAccess} does. `push` and `listen` stay bare.
  */
-export function encodeGrants<T extends { publish?: Access; subscribe?: Access }>(
+export function encodeGrants<T extends { publish?: Access; subscribe?: Access; push?: string[]; listen?: string[] }>(
 	grants: T,
 ): Omit<T, "publish" | "subscribe"> & { publish?: Access; subscribe?: Access } {
-	const { publish, subscribe, ...rest } = grants;
+	const { publish, subscribe, ...rest } = withoutEmpty(grants, ["push", "listen"]);
 	const kept = (access: Access | undefined) =>
 		access !== undefined && (!Array.isArray(access) || access.length > 0) ? writtenAccess(access) : undefined;
 	const pub = kept(publish);

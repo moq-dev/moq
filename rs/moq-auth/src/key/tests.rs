@@ -24,8 +24,7 @@ fn create_test_claims() -> Claims {
 		subscribe: prefixes(&["test-sub"]).into(),
 		expires: Some(kio::clock::wall() + Duration::from_secs(3600)),
 		issued: Some(kio::clock::wall()),
-		not_before: None,
-		id: None,
+		..Default::default()
 	}
 }
 
@@ -80,7 +79,7 @@ fn test_key_scope_enforced_when_signing_and_verifying() {
 		.with_scope(crate::Scope {
 			root: "test-path".into(),
 			publish: prefixes(&["allowed"]),
-			subscribe: prefixes(&[]),
+			..Default::default()
 		})
 		.unwrap();
 	let allowed = Claims {
@@ -114,7 +113,7 @@ async fn test_key_mints_only_strict_roots() {
 	let scope = |root: &str| crate::Scope {
 		root: root.into(),
 		publish: prefixes(&[""]),
-		subscribe: prefixes(&[]),
+		..Default::default()
 	};
 
 	for root in ["/room", "room/", "a//b", r"a\b"] {

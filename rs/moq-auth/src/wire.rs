@@ -4,6 +4,8 @@
 //! `put` and `get`, which are still read as the same prefixes, with their slashes
 //! normalized as they always were. One document never mixes the two encodings.
 //!
+//! `push` and `listen` are bare prefix lists: no older reader knows them, and none takes a cap.
+//!
 //! A role with a bitrate cap is written as an object, `{"path": [...], "rate": bps}`,
 //! which every older reader refuses rather than drop the cap.
 //!
@@ -47,6 +49,10 @@ pub(crate) struct Claims {
 	publish: Option<alias::Role>,
 	#[serde(deserialize_with = "present")]
 	subscribe: Option<alias::Role>,
+	#[serde(deserialize_with = "present")]
+	push: Option<Prefixes>,
+	#[serde(deserialize_with = "present")]
+	listen: Option<Prefixes>,
 	#[serde(with = "seconds", skip_serializing_if = "Option::is_none")]
 	exp: Option<kio::clock::Wall>,
 	#[serde(with = "seconds", skip_serializing_if = "Option::is_none")]
@@ -76,6 +82,8 @@ impl From<crate::Claims> for Claims {
 			get: None,
 			publish: written(claims.publish).map(alias::Role),
 			subscribe: written(claims.subscribe).map(alias::Role),
+			push: named(claims.push),
+			listen: named(claims.listen),
 			exp: claims.expires,
 			iat: claims.issued,
 			nbf: claims.not_before,
@@ -95,12 +103,15 @@ impl TryFrom<Claims> for crate::Claims {
 			get: wire.get.map(Legacy::into_vec),
 			publish: wire.publish.map(|role| role.0),
 			subscribe: wire.subscribe.map(|role| role.0),
+			pushes: wire.push.is_some() || wire.listen.is_some(),
 		};
 		let (publish, subscribe) = grants.decode()?;
 		Ok(Self {
 			root: wire.root,
 			publish,
 			subscribe,
+			push: wire.push.unwrap_or_default(),
+			listen: wire.listen.unwrap_or_default(),
 			expires: wire.exp,
 			issued: wire.iat,
 			not_before: wire.nbf,
@@ -125,6 +136,10 @@ pub(crate) struct Scope {
 	publish: Option<alias::List>,
 	#[serde(deserialize_with = "present")]
 	subscribe: Option<alias::List>,
+	#[serde(deserialize_with = "present")]
+	push: Option<Prefixes>,
+	#[serde(deserialize_with = "present")]
+	listen: Option<Prefixes>,
 }
 
 impl From<crate::Scope> for Scope {
@@ -136,6 +151,8 @@ impl From<crate::Scope> for Scope {
 			get: None,
 			publish: paths(scope.publish),
 			subscribe: paths(scope.subscribe),
+			push: named(scope.push),
+			listen: named(scope.listen),
 		}
 	}
 }
@@ -150,12 +167,15 @@ impl TryFrom<Scope> for crate::Scope {
 			get: wire.get,
 			publish: wire.publish.map(|list| Access::new(list.0)),
 			subscribe: wire.subscribe.map(|list| Access::new(list.0)),
+			pushes: wire.push.is_some() || wire.listen.is_some(),
 		};
 		let (publish, subscribe) = grants.decode()?;
 		Ok(Self {
 			root: wire.root,
 			publish: publish.path,
 			subscribe: subscribe.path,
+			push: wire.push.unwrap_or_default(),
+			listen: wire.listen.unwrap_or_default(),
 		})
 	}
 }
@@ -293,12 +313,19 @@ fn written(role: Access) -> Option<Access> {
 	(!role.is_unset()).then_some(role)
 }
 
+/// Bare prefixes as written: omitted when there are none, since an older reader refuses the field.
+fn named(prefixes: Prefixes) -> Option<Prefixes> {
+	(!prefixes.is_empty()).then_some(prefixes)
+}
+
 /// The grant fields shared by both documents, in whichever encoding they arrived.
 struct Grants {
 	put: Option<Vec<String>>,
 	get: Option<Vec<String>>,
 	publish: Option<Access>,
 	subscribe: Option<Access>,
+	/// Whether the document names `push` or `listen`, which no legacy one did.
+	pushes: bool,
 }
 
 impl Grants {
@@ -307,8 +334,8 @@ impl Grants {
 		if !legacy {
 			return Ok((self.publish.unwrap_or_default(), self.subscribe.unwrap_or_default()));
 		}
-		if self.publish.is_some() || self.subscribe.is_some() {
-			return Err("mixes the legacy put/get fields with publish/subscribe".to_string());
+		if self.publish.is_some() || self.subscribe.is_some() || self.pushes {
+			return Err("mixes the legacy put/get fields with current ones".to_string());
 		}
 
 		// A legacy prefix had its slashes trimmed and collapsed, as a broadcast path does.
@@ -341,6 +368,10 @@ pub(crate) struct Grant {
 	dial: Prefixes,
 	#[serde(skip_serializing_if = "Prefixes::is_empty")]
 	accept: Prefixes,
+	#[serde(skip_serializing_if = "Prefixes::is_empty")]
+	push: Prefixes,
+	#[serde(skip_serializing_if = "Prefixes::is_empty")]
+	listen: Prefixes,
 	#[serde(deserialize_with = "present")]
 	root: Option<String>,
 	#[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -370,6 +401,8 @@ impl From<crate::Grant> for Grant {
 			subscribe: alias::Role(grant.subscribe),
 			dial: grant.dial,
 			accept: grant.accept,
+			push: grant.push,
+			listen: grant.listen,
 			root: grant.root,
 			mounts: grant.mounts,
 			expires: grant.expires,
@@ -401,6 +434,8 @@ impl TryFrom<Grant> for crate::Grant {
 			subscribe: wire.subscribe.0,
 			dial: wire.dial,
 			accept: wire.accept,
+			push: wire.push,
+			listen: wire.listen,
 			root: wire.root,
 			mounts: wire.mounts,
 			expires: wire.expires,
@@ -684,10 +719,16 @@ pub(crate) mod alias {
 					.is_ok(),
 					serde_json::from_value::<crate::Grant>(serde_json::json!({"dial": list})).is_ok(),
 					serde_json::from_value::<crate::Grant>(serde_json::json!({"accept": list})).is_ok(),
+					serde_json::from_value::<crate::Grant>(serde_json::json!({"push": list})).is_ok(),
+					serde_json::from_value::<crate::Grant>(serde_json::json!({"listen": list})).is_ok(),
+					serde_json::from_value::<crate::Claims>(serde_json::json!({"push": list})).is_ok(),
+					serde_json::from_value::<crate::Claims>(serde_json::json!({"listen": list})).is_ok(),
+					serde_json::from_value::<crate::Scope>(serde_json::json!({"push": list})).is_ok(),
+					serde_json::from_value::<crate::Scope>(serde_json::json!({"listen": list})).is_ok(),
 				]
 			};
-			assert_eq!(reads(MAX_PREFIXES), [true; 9]);
-			assert_eq!(reads(MAX_PREFIXES + 1), [false; 9]);
+			assert_eq!(reads(MAX_PREFIXES), [true; 15]);
+			assert_eq!(reads(MAX_PREFIXES + 1), [false; 15]);
 
 			let key = crate::Key::generate(crate::Algorithm::HS256, None).unwrap();
 			let sign = |count: usize| {

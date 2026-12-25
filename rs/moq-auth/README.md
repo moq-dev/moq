@@ -16,8 +16,8 @@ beneath it, and the empty prefix is everything. A `Prefix` refuses a wildcard
 such as `foo/**` or `*`. Tokens, key scopes, and grants spell each prefix as the
 subtree pattern releases before 0.22 read, `foo/**` or `**`, and read that
 spelling back as the prefix; any other wildcard there is refused. A grant may also name
-where the session may `dial` and `accept` 1:1 tunnels;
-tunnel prefixes stay bare.
+where the session may `dial` and `accept` 1:1 tunnels, and grants, tokens, and
+key scopes where it may `push` tracks and `listen` for them; all four stay bare.
 
 ## Quick Usage (symmetric keys)
 

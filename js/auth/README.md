@@ -14,8 +14,8 @@ pattern releases before 0.22 read, `foo/**` or `**`, and read that spelling back
 its prefixes, or `{"path": [...], "rate": bps}` with a bitrate cap, read and
 written as it is. A grant's `publish` is a `Publish`, whose object form may also name
 `exclude_hidden` prefixes beneath which the session publishes no hidden path. A grant may
-also name where the session may `dial` and `accept` 1:1 tunnels.
-Tunnel prefixes stay bare (`svc`).
+also name where the session may `dial` and `accept` 1:1 tunnels, and grants, tokens,
+and key scopes where it may `push` tracks and `listen` for them. All four stay bare (`svc`).
 
 ## Installation
 

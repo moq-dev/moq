@@ -29,7 +29,7 @@ const MAX_METADATA_BYTES: usize = 4096;
 ///
 /// Each `publish` and `subscribe` prefix is written as the subtree pattern a relay before
 /// 0.22 reads (`alice/**`, `**`), and read back alike, as [`Claims`](crate::Claims) are.
-/// `dial` and `accept` stay bare, since no such relay reads them.
+/// `dial`, `accept`, `push`, and `listen` stay bare, since no such relay reads them.
 // Do not add routing cost, transport keep-alive or liveness tuning, or other non-auth controls to `Grant`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(try_from = "crate::wire::Object<crate::wire::Grant>", into = "crate::wire::Grant")]
@@ -55,6 +55,20 @@ pub struct Grant {
 	/// Where the session may accept 1:1 tunnels, relative to the root. Never implied by
 	/// `publish` or `subscribe`.
 	pub accept: Prefixes,
+
+	/// Where the session may push tracks to a listener, relative to the root, as bare prefixes.
+	/// Never implied by another verb, nor implies one: a pusher claims no path.
+	///
+	/// No relay carries pushes yet, so a grant of [`push`](Self::push) and
+	/// [`listen`](Self::listen) alone is refused. A 0.22 relay that predates them, as every
+	/// release up to 0.22.6 does, refuses any grant that names one, and a relay before 0.22
+	/// ignores them, so a server sends them only when
+	/// [`Request::relay`](crate::Request::relay) names a release that reads them.
+	pub push: Prefixes,
+
+	/// Where the session may listen for pushed tracks, relative to the root. Never implied by
+	/// another verb.
+	pub listen: Prefixes,
 
 	/// The path the patterns are relative to, replacing the dialed one. This is how a
 	/// server aliases a slug to a canonical id. Absent means the dialed path.
@@ -249,14 +263,21 @@ impl Grant {
 		start.checked_add(remaining)
 	}
 
-	/// Refuse a grant that admits nothing (no publish, subscribe, dial, or accept paths), asks
+	/// Refuse a grant that names no path under any verb, asks
 	/// to be revalidated without a bound or at no interval, lists more than 1,024 prefixes in
 	/// one field, names an invalid stats tier or label, holds malformed or too much metadata, names a root or mount a relay cannot
 	/// resolve, or has already expired.
 	pub fn validate(&self) -> crate::Result<()> {
-		if [&self.publish.path, &self.subscribe.path, &self.dial, &self.accept]
-			.into_iter()
-			.all(Prefixes::is_empty)
+		if [
+			&self.publish.path,
+			&self.subscribe.path,
+			&self.dial,
+			&self.accept,
+			&self.push,
+			&self.listen,
+		]
+		.into_iter()
+		.all(Prefixes::is_empty)
 		{
 			return Err(crate::Error::UselessGrant);
 		}
@@ -267,6 +288,8 @@ impl Grant {
 			("subscribe", &self.subscribe.path),
 			("dial", &self.dial),
 			("accept", &self.accept),
+			("push", &self.push),
+			("listen", &self.listen),
 		] {
 			crate::wire::bounded(prefixes.len())
 				.map_err(|err| crate::Error::InvalidGrant(format!("{field}: {err}")))?;
@@ -341,6 +364,8 @@ mod tests {
 			subscribe: Access::new(prefixes(&[""])),
 			dial: prefixes(&["svc"]),
 			accept: prefixes(&["alice/shell"]),
+			push: prefixes(&["inbox"]),
+			listen: prefixes(&["alice/inbox"]),
 			root: Some("pid/room".into()),
 			mounts: BTreeMap::new(),
 			expires: Some(Wall::UNIX_EPOCH + Duration::from_secs(4_102_444_800)),
@@ -362,6 +387,10 @@ mod tests {
 			dial.dial = list(count);
 			let mut accept = Grant::new(all.clone(), all.clone());
 			accept.accept = list(count);
+			let mut push = Grant::new(all.clone(), all.clone());
+			push.push = list(count);
+			let mut listen = Grant::new(all.clone(), all.clone());
+			listen.listen = list(count);
 			let mut hidden = Grant::new(all.clone(), all.clone());
 			hidden.publish.exclude_hidden = list(count);
 			[
@@ -369,6 +398,8 @@ mod tests {
 				Grant::new(all, list(count)),
 				dial,
 				accept,
+				push,
+				listen,
 				hidden,
 			]
 		};
@@ -420,7 +451,7 @@ mod tests {
 	fn serializes_to_the_cross_language_vector() {
 		assert_eq!(
 			serde_json::to_string(&full()).unwrap(),
-			r#"{"publish":{"path":["alice/**"],"rate":8000000,"exclude_hidden":["alice/robot/**"]},"subscribe":["**"],"dial":["svc"],"accept":["alice/shell"],"root":"pid/room","expires":4102444800,"revalidate":60,"tier":"websocket","label":"project/key/123","metadata":{"user":"alice"},"link":"upstream","peer":true}"#
+			r#"{"publish":{"path":["alice/**"],"rate":8000000,"exclude_hidden":["alice/robot/**"]},"subscribe":["**"],"dial":["svc"],"accept":["alice/shell"],"push":["inbox"],"listen":["alice/inbox"],"root":"pid/room","expires":4102444800,"revalidate":60,"tier":"websocket","label":"project/key/123","metadata":{"user":"alice"},"link":"upstream","peer":true}"#
 		);
 	}
 
@@ -532,6 +563,23 @@ mod tests {
 			r#"{"dial":{"path":["svc"],"rate":1000}}"#,
 		] {
 			assert!(serde_json::from_str::<Grant>(json).is_err(), "{json}");
+		}
+	}
+
+	/// A push-only grant round-trips, and says nothing of the verbs it leaves out.
+	#[test]
+	fn a_push_only_grant_is_useful() {
+		for (json, push, listen) in [
+			(r#"{"push":["inbox"]}"#, &["inbox"][..], &[][..]),
+			(r#"{"listen":[""]}"#, &[], &[""]),
+			(r#"{"push":["a"],"listen":["b"]}"#, &["a"], &["b"]),
+		] {
+			let grant: Grant = serde_json::from_str(json).unwrap();
+			let mut expected = Grant::default();
+			(expected.push, expected.listen) = (prefixes(push), prefixes(listen));
+			assert_eq!(grant, expected);
+			grant.validate().unwrap();
+			assert_eq!(serde_json::to_string(&grant).unwrap(), json);
 		}
 	}
 
