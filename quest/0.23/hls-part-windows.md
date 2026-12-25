@@ -21,6 +21,7 @@ Decided 2026-12-24 (maintainer, on [#13606](https://github.com/moq-dev/moq/pull/
 - List a closed window only if a frame time falls in it, and number parts by position in that list. A part runs to the start of the next one listed, so every frame is in exactly one part.
 - `DURATION` is the step. The segment's last window states what is left of `EXTINF`. `PART-TARGET` is 17/16 step.
 - The URL is `part/{generation}.{tag}.{segment}.{part}.m4s`. The preload hint names the next one, and answers 404 if the segment ends without it.
+- Across a rendition replacement, keep listing the predecessor's open segment windows and preload hint until that predecessor closes.
 - Answer a part whole, once a later frame or the segment's end closes it. Its groups and timestamps never change, so neither does its content. Bump `grid::RULES`.
 
 `moq_mux::container::fmp4::Parts` stays the only cutter and cuts at those times instead of adding up sample durations. A segment is its parts back to back, through the shared cut that exists today.
@@ -65,6 +66,7 @@ Public API: additive `moq_hls::export::Resource::Part`, which an embedder that a
 
 ## Related
 
+- [Keep LL-HLS predecessor parts across rendition replacements](/quest/0.22.x/hls-ll-hls-replacement-parts.md) - fixes the same replacement behavior in the current part index; fixed part windows must also keep a predecessor's open windows listed
 - [VOD and range HLS playlists over an archive](/quest/0.22.x/hls-archive-vod.md) - its marker probe by frame size becomes the pause rule above
 - [Delete MPEG-DASH MPD export from moq-hls](/quest/0.23/delete-hls-dash.md) - edits the same exporter
 - [Keep HLS playlists linear in the catalog](/quest/0.24/hls-master-size.md) - counts part URLs too
