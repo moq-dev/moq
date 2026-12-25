@@ -138,19 +138,12 @@ for target in $(printf '%s\n' "${benches[@]}" | sort -u); do
     cargo+=(--bench "$target")
 done
 
-base=""
 if [[ $command == compare ]]; then
     base=${1:-}
     if [[ -z $base || $base == -* ]]; then
         echo "instructions.sh: compare takes a base commit first; $usage" >&2
         exit 2
     fi
-elif [[ $command == inspect ]]; then
-    base=${2:-}
-fi
-# A base before the rename to `_fuzz` names the feature `fuzz` (see bench/legacy_fuzz.py).
-if [[ -n $base ]]; then
-    features_arg=$(python3 "$(dirname "${BASH_SOURCE[0]}")/../../bench/legacy_fuzz.py" "$base" "$features_arg")
 fi
 if [[ $command == inspect ]]; then
     exec "${bench[@]}" inspect "$@" -- "${cargo[@]}" --features "$features_arg"

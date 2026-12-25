@@ -354,14 +354,8 @@ run = "python3 bench/targets.test.py"
 [tests.tooling-kuic]
 tier = "pr"
 tags = ["tooling"]
-paths = ["bench/kuic.test.py", "bench/kuic.py", "bench/legacy_fuzz.py", "rs/kuic/Cargo.toml"]
+paths = ["bench/kuic.test.py", "bench/kuic.py"]
 run = "python3 bench/kuic.test.py"
-
-[tests.tooling-legacy-fuzz]
-tier = "pr"
-tags = ["tooling"]
-paths = ["bench/legacy_fuzz.test.py", "bench/legacy_fuzz.py"]
-run = "python3 bench/legacy_fuzz.test.py"
 
 [tests.tooling-bench-local]
 tier = "pr"

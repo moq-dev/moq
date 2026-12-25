@@ -506,9 +506,6 @@ js() {
         js_dirs[$name]=${manifest%/package.json}
         js_versions[$name]=-
     done
-    # Packages moved to another repository, which owns their API from then on.
-    # Temporary: delete each entry once the baseline no longer has the package.
-    local -A moved=(["@moq/obs"]=moq-dev/obs)
     # Captured first, since a process substitution's failure would not stop the run.
     manifests=$(git ls-tree -r --name-only "$base" -- js | grep -E '^js/[^/]+/package\.json$' || true)
     while read -r manifest; do
@@ -516,10 +513,6 @@ js() {
         entry=$(git show "$base:$manifest")
         jq --binary -e "$published" <<<"$entry" >/dev/null || continue
         name=$(jq --binary -r .name <<<"$entry")
-        if [[ -n "${moved[$name]:-}" ]]; then
-            echo "api-diff: $name moved to ${moved[$name]}; skipped" >&2
-            continue
-        fi
         js_versions[$name]=$(jq --binary -r .version <<<"$entry")
     done <<<"$manifests"
     # Sorted, since an associative array iterates in hash order and the report's rows should not shuffle.

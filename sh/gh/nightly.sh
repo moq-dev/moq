@@ -84,13 +84,7 @@ swole() {
         run "${bench[@]}" "${args[@]}"
         return
     fi
-    # A base before the rename to `_fuzz` names the feature `fuzz` (see bench/legacy_fuzz.py).
-    local paired=() previous=
-    for arg in "${args[@]}"; do
-        if [[ $previous == --features ]]; then arg=$(python3 "$(dirname "${BASH_SOURCE[0]}")/../../bench/legacy_fuzz.py" "$base" "$arg"); fi
-        paired+=("$arg") previous=$arg
-    done
-    "${bench[@]}" "$base" "${paired[@]}" && return
+    "${bench[@]}" "$base" "${args[@]}" && return
     echo "nightly: $label failed paired with $base; timing its head alone"
     if "${bench[@]}" "${args[@]}"; then
         echo "$base $label" >>"$out/unpaired"

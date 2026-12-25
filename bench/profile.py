@@ -14,8 +14,7 @@ from collections import Counter
 from pathlib import Path
 
 EVENT = "context-switches"
-# TEMPORARY: `moq-quic` is the Tokio workers' name before the kuic rename, for a paired base that predates it.
-WORKER = re.compile(r"(?:moq-uring|moq-quic|kuic)-[0-9]+")
+WORKER = re.compile(r"(?:moq-uring|kuic)-[0-9]+")
 # The relay's own runtime, moq-tokio's fallback, then the main thread, which polls the origin driver.
 # Blocking pool threads share the first name and may sleep, exit or run only runtime code in any
 # window, which says nothing about the capture.

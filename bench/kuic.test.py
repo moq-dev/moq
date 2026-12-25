@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 import json
-import tempfile
 import unittest
-from pathlib import Path
 from unittest import mock
 
 import kuic
@@ -44,19 +42,6 @@ class Names(unittest.TestCase):
 
     def test_target_from_swole_name(self):
         self.assertEqual(kuic.target(RECEIVE), "receive")
-
-
-class FuzzFeature(unittest.TestCase):
-    def test_each_tree_gets_its_own_spelling(self):
-        for features, spelling in (('_fuzz = ["sim"]', "_fuzz"), ('fuzz = ["sim"]', "fuzz")):
-            with tempfile.TemporaryDirectory() as directory:
-                manifest = Path(directory) / "rs" / "kuic" / "Cargo.toml"
-                manifest.parent.mkdir(parents=True)
-                manifest.write_text(f'[package]\nname = "kuic"\n\n[features]\nsim = []\n{features}\n')
-                self.assertEqual(kuic.fuzz_feature(Path(directory)), spelling)
-
-    def test_this_tree_uses_the_private_spelling(self):
-        self.assertEqual(kuic.fuzz_feature(Path(__file__).resolve().parent.parent), "_fuzz")
 
 
 class Bounds(unittest.TestCase):

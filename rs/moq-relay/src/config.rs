@@ -1639,10 +1639,7 @@ max_streams = 64
 					continue;
 				}
 				let result = Config::parse([std::ffi::OsString::from("moq-relay"), path.clone().into()]);
-				if path.file_name().unwrap() == "smoke-legacy.toml" {
-					let error = result.expect_err("the published legacy fixture must be refused");
-					assert!(error.to_string().contains("[server]"), "{}: {error}", path.display());
-				} else if path.file_name().unwrap() == "smoke-patterns.toml" {
+				if path.file_name().unwrap() == "smoke-patterns.toml" {
 					let error = result.expect_err("the published pattern fixture must be refused");
 					assert!(error.to_string().contains("wildcard"), "{}: {error}", path.display());
 				} else {
