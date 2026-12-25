@@ -11,6 +11,7 @@ From the 2026-12-15 security scan (ANT-2026-HMXVOCA9, APKECU5O, EY1NJA93, and th
 - One cut policy: cut once media time has passed `duration` and the object is large enough or has been open for `flush`, and always at a byte ceiling. Slow PUTs hold back reading. Keep the ceiling internal.
 - `superseded` and `retained_skips` keep a start or sequence instead of a full key, and rebuild the key when pruning.
 - Decided 2026-12-22 (maintainer): ✅ a track its store refuses ends alone, logged as an error and left without its end marker (rejected: ending the whole recording).
+- Decided 2026-12-25 (maintainer, `/quest-plan` resilience & observability audit): ✅ promote this quest from `0.24` to `0.22.x` (`Public API: none`) and keep transient storage retries/timeouts at the caller's `object_store` layer (`RetryConfig` / `ClientOptions::with_timeout`) rather than adding a second retry/async-uploader layer inside `moq-archive` that would conflict with slow PUTs holding back reading (rejected: leaving in `0.24`; adding explicit retry/uploader loops inside `moq-archive`).
 
 Storing compressed slices as received needs an object format version, so it isn't part of this. [#12885](https://github.com/moq-dev/moq/pull/12885) edits this crate. Public API: none.
 
