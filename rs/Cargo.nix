@@ -19688,10 +19688,6 @@ rec {
             packageId = "mpeg2ts";
           }
           {
-            name = "num_enum";
-            packageId = "num_enum";
-          }
-          {
             name = "roxmltree";
             packageId = "roxmltree";
           }
@@ -19886,10 +19882,6 @@ rec {
               "_kixel"
               "_wire"
             ];
-          }
-          {
-            name = "num_enum";
-            packageId = "num_enum";
           }
           {
             name = "rand";

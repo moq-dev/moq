@@ -2,9 +2,7 @@ use crate::coding::*;
 
 use super::Version;
 
-use num_enum::{IntoPrimitive, TryFromPrimitive};
-
-#[derive(Debug, PartialEq, Clone, Copy, IntoPrimitive, TryFromPrimitive)]
+#[derive(Debug, PartialEq, Clone, Copy)]
 #[repr(u64)]
 pub enum ControlType {
 	Session = 0,
@@ -18,6 +16,32 @@ pub enum ControlType {
 	Auth = 7,
 	Tracks = 8,
 	Datagrams = 9,
+}
+
+impl TryFrom<u64> for ControlType {
+	type Error = DecodeError;
+
+	fn try_from(value: u64) -> Result<Self, Self::Error> {
+		Ok(match value {
+			0 => Self::Session,
+			1 => Self::Announce,
+			2 => Self::Subscribe,
+			3 => Self::Fetch,
+			4 => Self::Probe,
+			5 => Self::Goaway,
+			6 => Self::Track,
+			7 => Self::Auth,
+			8 => Self::Tracks,
+			9 => Self::Datagrams,
+			_ => return Err(DecodeError::InvalidValue),
+		})
+	}
+}
+
+impl From<ControlType> for u64 {
+	fn from(kind: ControlType) -> Self {
+		kind as u64
+	}
 }
 
 impl ControlType {
@@ -40,7 +64,7 @@ impl Encode<Version> for ControlType {
 	}
 }
 
-#[derive(Debug, PartialEq, Clone, Copy, IntoPrimitive, TryFromPrimitive)]
+#[derive(Debug, PartialEq, Clone, Copy)]
 #[repr(u64)]
 pub enum DataType {
 	/// A group of frames (the only data stream on every version).
@@ -49,6 +73,25 @@ pub enum DataType {
 	Setup = 1,
 	/// The lite-07+ Announce Stream: everything an endpoint says about routing.
 	Announce = 3,
+}
+
+impl TryFrom<u64> for DataType {
+	type Error = DecodeError;
+
+	fn try_from(value: u64) -> Result<Self, Self::Error> {
+		Ok(match value {
+			0 => Self::Group,
+			1 => Self::Setup,
+			3 => Self::Announce,
+			_ => return Err(DecodeError::InvalidValue),
+		})
+	}
+}
+
+impl From<DataType> for u64 {
+	fn from(kind: DataType) -> Self {
+		kind as u64
+	}
 }
 
 impl DataType {
@@ -70,3 +113,6 @@ impl Encode<Version> for DataType {
 		Ok(())
 	}
 }
+
+#[cfg(test)]
+mod tests;

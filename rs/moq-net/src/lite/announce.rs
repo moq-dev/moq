@@ -1,5 +1,3 @@
-use num_enum::{IntoPrimitive, TryFromPrimitive};
-
 use crate::{
 	Hop, Hops, Identity, Path,
 	coding::*,
@@ -824,7 +822,7 @@ impl<'a> Message<'a> for AnnounceRequest {
 }
 
 /// Send by the publisher, used to determine the message that follows.
-#[derive(Clone, Copy, Debug, IntoPrimitive, TryFromPrimitive)]
+#[derive(Clone, Copy, Debug)]
 #[repr(u8)]
 enum AnnounceStatus {
 	Ended = 0,
@@ -835,11 +833,23 @@ enum AnnounceStatus {
 	Update = 2,
 }
 
+impl TryFrom<u8> for AnnounceStatus {
+	type Error = DecodeError;
+
+	fn try_from(value: u8) -> Result<Self, Self::Error> {
+		Ok(match value {
+			0 => Self::Ended,
+			1 => Self::Active,
+			2 => Self::Update,
+			_ => return Err(DecodeError::InvalidValue),
+		})
+	}
+}
+
 impl<'a> Decode<'a, Version> for AnnounceStatus {
 	fn decode(r: &mut Decoder<'a>, _: Version) -> Result<Self, DecodeError> {
 		r.control = Some(crate::stats::Message::Announce);
-		let status = r.u8()?;
-		status.try_into().map_err(|_| DecodeError::InvalidValue)
+		r.u8()?.try_into()
 	}
 }
 

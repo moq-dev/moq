@@ -419,3 +419,35 @@ fn test_param_repeat_allowed() {
 	assert_eq!(tokens, vec![token(0), token(1)], "{version}");
 	assert!(r.is_empty(), "{version}");
 }
+
+/// Every known option converts back to the key it was read from, as does an unknown one.
+#[test]
+fn setup_option_keys_round_trip() {
+	use crate::ietf::{active_count, cluster, flate, hidden, request_update, solicit};
+
+	for (key, kind) in [
+		(4, ParameterVarInt::MaxAuthTokenCacheSize),
+		(request_update::OPTION, ParameterVarInt::MaxRequestUpdates),
+		(cluster::HOP_ID, ParameterVarInt::HopId),
+		(cluster::RELAY_COST, ParameterVarInt::RelayCost),
+		(solicit::SOLICIT, ParameterVarInt::Solicit),
+		(hidden::HIDDEN, ParameterVarInt::Hidden),
+		(active_count::ACTIVE_COUNT, ParameterVarInt::ActiveCount),
+		(flate::OPTION, ParameterVarInt::Flate),
+		(0x20, ParameterVarInt::Unknown(0x20)),
+	] {
+		assert_eq!(ParameterVarInt::from(key), kind);
+		assert_eq!(u64::from(kind), key);
+	}
+
+	for (key, kind) in [
+		(1, ParameterBytes::Path),
+		(3, ParameterBytes::AuthorizationToken),
+		(5, ParameterBytes::Authority),
+		(7, ParameterBytes::Implementation),
+		(0x21, ParameterBytes::Unknown(0x21)),
+	] {
+		assert_eq!(ParameterBytes::from(key), kind);
+		assert_eq!(u64::from(kind), key);
+	}
+}

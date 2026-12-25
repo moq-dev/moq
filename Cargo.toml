@@ -186,7 +186,6 @@ moq-watch = { version = "0.0.1", path = "rs/moq-watch", default-features = false
 moq-webrtc = { version = "0.22.4", path = "rs/moq-webrtc" }
 mp4-atom = "0.18.0"
 nix = "0.32.0"
-num_enum = "0.7"
 objc2 = "0.6.4"
 objc2-av-foundation = "0.3.2"
 objc2-core-media = "0.3.2"

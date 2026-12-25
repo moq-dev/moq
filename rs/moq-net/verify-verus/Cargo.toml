@@ -28,7 +28,6 @@ flate2 = { version = "1.1", default-features = false, features = ["zlib-rs", "ru
 hashbrown = { version = "0.17.1", default-features = false, features = ["default-hasher"] }
 kio = { path = "../../kio", default-features = false, features = ["macros"] }
 kixel-net = { path = "../../kixel-net", default-features = false, features = ["_kixel", "_wire"] }
-num_enum = "0.7"
 rand = "0.10.1"
 rangemap = "1.8"
 serde = { version = "1", features = ["derive"] }
