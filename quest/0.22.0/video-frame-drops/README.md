@@ -29,7 +29,3 @@ a shipped encoder from silently dropping a frame it accepted.
 
 This README has no work of its own: the epic completes when its children
 land.
-
-## Closes
-
-- [#10105](https://github.com/moq-dev/moq/issues/10105)
