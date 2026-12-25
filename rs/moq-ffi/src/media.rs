@@ -2110,14 +2110,14 @@ impl MoqMediaTrackConsumer {
 		} else {
 			options.resolve()?
 		};
-		let playout = moq_mux::container::Playout::new(delay, warmup);
-		let subscription = playout.subscription(subscription);
+		let delivery = moq_mux::container::Delivery::from(delay)
+			.with_warmup(warmup)
+			.with_ranges(subscription.ranges);
 		// Through the binding, which follows a cold claim onto its job.
-		let track = broadcast
+		let consumer = broadcast
 			.driver
-			.watch(async { Ok(binding.subscribe(&name, subscription).await?.1) })
+			.watch(async { Ok(binding.media(&name, media, delivery).await?.1) })
 			.await?;
-		let consumer = playout.consumer(track, media);
 		Ok(Arc::new(MoqMediaTrackConsumer {
 			reads: Polled::new(consumer).supervised(broadcast.driver.clone()),
 		}))

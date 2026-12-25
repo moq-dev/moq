@@ -932,7 +932,6 @@ impl<O: Output> Media<O> {
 					}),
 					max: Some(reach),
 				};
-				let playout = moq_mux::container::Playout::new(delay, Duration::ZERO);
 				// The whole delay from the first request, so a cold join never states a
 				// zero minimum before the container's update. A live join: the default
 				// range has no start, so the stated minimum places it behind each hop's
@@ -943,15 +942,12 @@ impl<O: Output> Media<O> {
 				if !self.config.lookahead.is_zero() {
 					range.order = moq_net::track::Order::Ascending;
 				}
-				let (_, subscriber) = binding
-					.subscribe(
-						hang::catalog::Reference::track(&config, &name),
-						playout.subscription(moq_net::track::Subscription::default().with_ranges([range])),
-					)
+				// The playout delay is the target latency, and the max how late a group may be.
+				let delivery = moq_mux::container::Delivery::from(delay).with_ranges([range]);
+				let (_, mut track) = binding
+					.media(hang::catalog::Reference::track(&config, &name), format, delivery)
 					.await
 					.map_err(|err| Refusal::Failed(err.into()))?;
-				// The playout delay is the target latency, and the max how late a group may be.
-				let mut track = playout.consumer(subscriber, format);
 				// Ready only once the track answers with media, so a replacement swaps in with
 				// its picture on the way rather than freezing what plays while it waits. A stop
 				// marker or gap before any frame is no picture: nothing was read for it to end or

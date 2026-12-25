@@ -736,7 +736,14 @@ impl Consume {
 		// instead of assuming Legacy, otherwise CMAF/fMP4 sources (e.g. ffmpeg moqenc,
 		// browser @moq/publish) are misread as raw frames.
 		let container = moq_mux::catalog::hang::Wire::try_from(config)?;
-		let playout = moq_mux::container::Playout::new(delay, config.warmup());
+		// The publisher must retain the history the decoder needs too.
+		let mut range = moq_net::track::Range::ALL.with_priority(C::PRIORITY);
+		if ascending(delay) {
+			range.order = moq_net::track::Order::Ascending;
+		}
+		let delivery = moq_mux::container::Delivery::from(delay)
+			.with_warmup(config.warmup())
+			.with_ranges([range]);
 		// The rendition may live in a sibling broadcast, so resolve its reference rather than
 		// assuming the catalog's own broadcast serves the track.
 		let reference = config.broadcast().cloned();
@@ -751,21 +758,19 @@ impl Consume {
 			|mut close| async move {
 				driver
 					.watch(async move {
-						// The publisher must retain the history the decoder needs too.
-						let mut range = moq_net::track::Range::ALL.with_priority(C::PRIORITY);
-						if ascending(delay) {
-							range.order = moq_net::track::Order::Ascending;
-						}
-						let subscription = playout.subscription(range.into());
 						// Resolving a sibling broadcast can wait too, so the close races both steps.
 						let setup = async {
 							let binding = resolve(broadcast, origin, reference)?;
-							Self::subscribe_bound(&binding, &name, subscription).await
+							match binding.media(&name, container, delivery).await {
+								Ok((_, track)) => Ok(track),
+								// A lost track keeps its protocol code, as a direct subscription's did.
+								Err(moq_mux::Error::Moq(err)) => Err(Error::Moq(err)),
+								Err(err) => Err(err.into()),
+							}
 						};
 						let Some(track) = Self::until_closed(&mut close, setup).await? else {
 							return Ok(());
 						};
-						let track = playout.consumer(track, container);
 						Self::run_track(on_read, track, close).await
 					})
 					.await
@@ -844,21 +849,6 @@ impl Consume {
 		subscription: impl Into<Option<moq_net::track::Subscription>>,
 	) -> Result<moq_net::track::Subscriber, Error> {
 		Ok(broadcast.track(name)?.subscribe(subscription).await?)
-	}
-
-	/// [`subscribe`](Self::subscribe) through `binding`, which follows a cold on-demand claim
-	/// onto its job.
-	async fn subscribe_bound(
-		binding: &moq_mux::Binding,
-		name: &str,
-		subscription: impl Into<Option<moq_net::track::Subscription>>,
-	) -> Result<moq_net::track::Subscriber, Error> {
-		match binding.subscribe(name, subscription).await {
-			Ok((_, subscriber)) => Ok(subscriber),
-			// A lost track keeps its protocol code, as a direct subscription's did.
-			Err(moq_mux::Error::Moq(err)) => Err(Error::Moq(err)),
-			Err(err) => Err(err.into()),
-		}
 	}
 
 	/// Run a consumer's `setup`, or return `None` once `close` fires first.

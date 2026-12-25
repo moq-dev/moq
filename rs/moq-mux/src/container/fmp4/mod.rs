@@ -129,6 +129,7 @@ impl Kind {
 /// The parsed track is heap-allocated so that embedding `Wire`
 /// in other enums (e.g. [`catalog::hang::Wire`](crate::catalog::hang::Wire))
 /// doesn't bloat unrelated variants.
+#[derive(Clone)]
 pub struct Wire {
 	trak: Box<mp4_atom::Trak>,
 	defaults: sample::Defaults,

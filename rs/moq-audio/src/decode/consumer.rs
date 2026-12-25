@@ -449,31 +449,32 @@ impl Prepared<'_> {
 		// A live join reaches back by the playout delay, the estimate's cold start included (see
 		// `next`).
 		let stated = target.delay();
-		let playout = moq_mux::container::Playout::new(subscribed(&options, stated), warmup);
 		let name = hang::catalog::Reference::track(catalog, &name).to_owned();
 		let timing = options.estimate && (options.start == Start::Latest || options.delay.max.is_some());
-		let subscription = playout.subscription(
-			moq_net::track::Subscription::default()
-				.with_ranges([moq_net::track::Range::ALL.with_priority(options.priority)]),
-		);
-		let (_, (mut subscriber, timing)) = binding
+		// The start reaches the playout delay plus the warmup back, while the container skips at
+		// the max delay alone. The live edge is known only once the feed is live, so wait for it
+		// rather than read the backlog of a warm copy still waiting on its source; the wait ends with
+		// the track.
+		let delivery = moq_mux::container::Delivery::from(subscribed(&options, stated))
+			.with_warmup(warmup)
+			.with_ranges([moq_net::track::Range::ALL.with_priority(options.priority)])
+			.with_edge(options.start == Start::Latest);
+		// The catalog says how the track is framed, and it is not always the legacy
+		// wire: `moq import fmp4` publishes CMAF. Reading a moof+mdat fragment as a
+		// varint timestamp plus a payload decodes to garbage rather than failing.
+		let container = moq_mux::catalog::hang::Wire::try_from(catalog)?;
+		let wire = container.clone();
+		let (_, (track, timing)) = binding
 			.open(move |broadcast| {
 				let track = broadcast.track(&name)?;
-				Ok(super::observer::Open {
-					primary: track.subscribe(subscription.clone()).into_inner(),
-					timing: timing.then(|| track.unmetered().subscribe(subscription.clone()).into_inner()),
-				})
+				let primary = moq_mux::container::Consumer::subscribe(&track, wire.clone(), delivery.clone());
+				let timing = timing.then(|| (track.unmetered().subscribe(delivery.subscription())).into_inner());
+				Ok(super::observer::Open::new(primary.into_inner(), timing))
 			})
 			.await
 			.map_err(Error::from_mux)?;
-		// The live edge is known only once the feed is live, so wait for it rather than read the
-		// backlog of a warm copy still waiting on its source; the wait ends with the track.
-		if options.start == Start::Latest {
-			subscriber.largest().await;
-		}
-		let control = subscriber.control();
-		let track = subscriber;
-		let max_age = track.info().max_age;
+		let control = track.control();
+		let max_age = track.info().and_then(|info| info.max_age);
 		let max_delay = options
 			.delay
 			.max
@@ -489,19 +490,11 @@ impl Prepared<'_> {
 				"playout delay {delay:?} exceeds the track's max age of {max_age:?}"
 			)));
 		}
-		// The catalog says how the track is framed, and it is not always the legacy
-		// wire: `moq import fmp4` publishes CMAF. Reading a moof+mdat fragment as a
-		// varint timestamp plus a payload decodes to garbage rather than failing.
-		let container = moq_mux::catalog::hang::Wire::try_from(catalog)?;
-		// The start reaches the playout delay plus the warmup back, while the container skips at
-		// the max delay alone.
-		let track = playout.consumer(track, container);
-
 		Ok(Consumer {
 			timing: match timing {
 				Some(track) => Timing::Pending(Box::new(Observer::new(
 					track,
-					moq_mux::catalog::hang::Wire::try_from(catalog)?,
+					container,
 					options.delay.max.map(|max| max.saturating_add(warmup)),
 					options.start == Start::Latest,
 				))),
@@ -511,7 +504,7 @@ impl Prepared<'_> {
 			stated,
 			decoder,
 			track,
-			control: Some(control),
+			control,
 			resampler: None,
 			remix,
 			options,

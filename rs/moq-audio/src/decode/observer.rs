@@ -2,26 +2,52 @@
 use std::task::{Poll, ready};
 use std::time::Duration;
 
-use moq_mux::{catalog::hang::Wire, container::Container, estimate::Target};
+use moq_mux::{
+	catalog::hang::Wire,
+	container::{Consumer, Container, Subscribing},
+	estimate::Target,
+};
 use moq_net::track::Start;
 use moq_net::{group, track};
 
 /// Open both cursors before the broadcast can close or the binding can move.
 pub(super) struct Open {
-	pub primary: track::Subscribing,
-	pub timing: Option<track::Subscribing>,
+	primary: Primary,
+	timing: Option<track::Subscribing>,
+}
+
+/// The player's reader, held once open while the timing cursor still waits.
+enum Primary {
+	Subscribing(Subscribing<Wire>),
+	Open(Option<Box<Consumer<Wire>>>),
+}
+
+impl Open {
+	pub fn new(primary: Subscribing<Wire>, timing: Option<track::Subscribing>) -> Self {
+		Self {
+			primary: Primary::Subscribing(primary),
+			timing,
+		}
+	}
 }
 
 impl kio::Task for Open {
-	type Output = Result<(track::Subscriber, Option<track::Subscriber>), moq_net::Error>;
+	type Output = Result<(Consumer<Wire>, Option<track::Subscriber>), moq_net::Error>;
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Self::Output> {
-		let primary = ready!(self.primary.poll_ok(waiter))?;
+		if let Primary::Subscribing(primary) = &mut self.primary {
+			let primary = ready!(primary.poll_ok(waiter))?;
+			self.primary = Primary::Open(Some(Box::new(primary)));
+		}
 		let timing = match &self.timing {
 			Some(pending) => Some(ready!(pending.poll_ok(waiter))?),
 			None => None,
 		};
-		Poll::Ready(Ok((primary, timing)))
+		let Primary::Open(primary) = &mut self.primary else {
+			unreachable!("opened above");
+		};
+		let primary = primary.take().expect("polled after it answered");
+		Poll::Ready(Ok((*primary, timing)))
 	}
 }
 

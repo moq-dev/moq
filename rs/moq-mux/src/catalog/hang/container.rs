@@ -6,8 +6,10 @@ use crate::container::{Container, Frame, Kind, cts, fmp4, legacy, loc, raw};
 /// role with [`legacy`](Self::legacy), [`loc`](Self::loc), [`raw`](Self::raw), [`cts`](Self::cts),
 /// or [`cmaf`](Self::cmaf). Audio built from an [`AudioConfig`](hang::catalog::AudioConfig) whose
 /// codec states each packet's duration reads it; one built from a role alone reads none.
+#[derive(Clone)]
 pub struct Wire(Format);
 
+#[derive(Clone)]
 enum Format {
 	/// varint timestamp + raw codec bitstream. The original hang wire format.
 	Legacy(Kind, Option<legacy::Audio>),

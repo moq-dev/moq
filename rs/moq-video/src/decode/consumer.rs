@@ -436,18 +436,25 @@ impl Prepared<'_> {
 		let stated = options
 			.delay
 			.with_min((options.start == Start::Latest).then_some(delay));
-		let playout = moq_mux::container::Playout::new(stated, Duration::ZERO);
 		// The whole delay from the first request, as the container keeps it, so the publisher
 		// never sees a stated zero min before the container's update.
-		let subscription = playout.subscription(
-			moq_net::track::Subscription::default()
-				.with_ranges([moq_net::track::Range::ALL.with_priority(options.priority)]),
-		);
-		let (_, mut subscriber) = binding
-			.subscribe(hang::catalog::Reference::track(catalog, &name), subscription)
+		// The live edge is known only once the feed is live: a warm copy still waiting on its
+		// source reports nothing yet. Opening waits for it, or the track's end, as `Start::Latest`
+		// promises.
+		let delivery = moq_mux::container::Delivery::from(stated)
+			.with_ranges([moq_net::track::Range::ALL.with_priority(options.priority)])
+			.with_edge(options.start == Start::Latest);
+		// The catalog says how the track is framed, and it is not always the legacy
+		// wire: `moq import fmp4` publishes CMAF. Reading a moof+mdat fragment as a
+		// varint timestamp plus a payload decodes to garbage rather than failing.
+		let container = moq_mux::catalog::hang::Wire::try_from(catalog)?;
+		// On a cold network join the live edge's stream often lands first. The container starts
+		// at the group covering the live edge less the min delay, waiting for it.
+		let (_, track) = binding
+			.media(hang::catalog::Reference::track(catalog, &name), container, delivery)
 			.await
 			.map_err(Error::from_mux)?;
-		let max_age = subscriber.info().max_age;
+		let max_age = track.info().and_then(|info| info.max_age);
 		if let (Some(min), Some(age)) = (options.delay.min, max_age)
 			&& min > age
 		{
@@ -455,21 +462,7 @@ impl Prepared<'_> {
 				"playout delay {min:?} exceeds the track's max age of {age:?}"
 			)));
 		}
-		// The live edge is known only once the feed is live: a warm copy still waiting on its
-		// source reports nothing yet. Opening waits for it, or the track's end, as `Start::Latest`
-		// promises.
-		if options.start == Start::Latest {
-			subscriber.largest().await;
-		}
-		let control = subscriber.control();
-		let track = subscriber;
-		// The catalog says how the track is framed, and it is not always the legacy
-		// wire: `moq import fmp4` publishes CMAF. Reading a moof+mdat fragment as a
-		// varint timestamp plus a payload decodes to garbage rather than failing.
-		let container = moq_mux::catalog::hang::Wire::try_from(catalog)?;
-		// On a cold network join the live edge's stream often lands first. The container starts
-		// at the group covering the live edge less the min delay, waiting for it.
-		let track = playout.consumer(track, container);
+		let control = track.control();
 
 		let reader = Reader {
 			decoder,
@@ -487,7 +480,7 @@ impl Prepared<'_> {
 		let tuning = reader.tuning.clone();
 		Ok(Consumer {
 			name: reader.decoder.name().to_owned(),
-			control: Some(control),
+			control,
 			max_age,
 			slot: SyncWrapper::new(Slot::Idle(Box::new(reader))),
 			arrival: None,

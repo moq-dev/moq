@@ -120,20 +120,14 @@ async fn play(broadcast: moq_net::broadcast::Consumer) -> anyhow::Result<()> {
 	// Subscribe to the video track, joining the whole latency budget back and waiting as long for a
 	// missing group.
 	let latency = Duration::from_millis(500);
-	let track_consumer = broadcast
-		.track(hang::catalog::Reference::track(config, name))?
-		.subscribe(
-			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-				moq_net::track::Start::Live {
-					min: None,
-					max: Some(latency),
-				},
-			)
-			.with_priority(1)]),
-		)
-		.await?;
-	let mut ordered =
-		moq_mux::container::Consumer::new(track_consumer, moq_mux::catalog::hang::Wire::try_from(config)?);
+	let delivery = moq_mux::container::Delivery::from(moq_mux::container::Delay::default().with_max(latency))
+		.with_ranges([moq_net::track::Range::ALL.with_priority(1)]);
+	let mut ordered = moq_mux::container::Consumer::subscribe(
+		&broadcast.track(hang::catalog::Reference::track(config, name))?,
+		moq_mux::catalog::hang::Wire::try_from(config)?,
+		delivery,
+	)
+	.await?;
 
 	// Read frames in latency-bounded presentation order.
 	while let Some(read) = ordered.read().await? {

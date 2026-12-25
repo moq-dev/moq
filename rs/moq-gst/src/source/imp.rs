@@ -1729,31 +1729,6 @@ impl Reader {
 			return Exit::Done;
 		}
 
-		// Resolves once the publisher answers, with the track info or with an error (which is what
-		// ending a broadcast produces for a name nobody served). A publisher that answers neither
-		// leaves this waiting, so racing `cancel` keeps such a reader reapable, and holding the
-		// wait here keeps it off every other rendition.
-		// The catalog warmup reaches that much further back for a decoder to start clean. The
-		// pipeline's own latency is unknown here, so a missing group is waited for the max delay.
-		let playout =
-			moq_mux::container::Playout::new(moq_mux::container::Delay::default().with_max(max_delay), shape.warmup);
-		let subscriber = tokio::select! {
-			_ = cancel.changed() => return Exit::Done,
-			subscriber = async {
-				identity
-					.track(&shape.track)?
-					.subscribe(playout.subscription(moq_net::track::Range::ALL.into()))
-					.await
-			} => match subscriber {
-				Ok(subscriber) => subscriber,
-				// The identity went while subscribing: that is its end, not this rendition's.
-				Err(_) if identity.is_closed() => return Exit::Done,
-				Err(err) => {
-					gst::warning!(CAT, "track {name} failed to subscribe: {err:?}");
-					return Exit::Done;
-				}
-			}
-		};
 		let container = match moq_mux::catalog::hang::Wire::new(
 			&shape.container,
 			match kind {
@@ -1767,8 +1742,28 @@ impl Reader {
 				return Exit::Done;
 			}
 		};
-		let track = playout.consumer(subscriber, container);
-
+		// Resolves once the publisher answers, with the track info or with an error (which is what
+		// ending a broadcast produces for a name nobody served). A publisher that answers neither
+		// leaves this waiting, so racing `cancel` keeps such a reader reapable, and holding the
+		// wait here keeps it off every other rendition.
+		// The catalog warmup reaches that much further back for a decoder to start clean. The
+		// pipeline's own latency is unknown here, so a missing group is waited for the max delay.
+		let delivery = moq_mux::container::Delivery::from(moq_mux::container::Delay::default().with_max(max_delay))
+			.with_warmup(shape.warmup);
+		let track = tokio::select! {
+			_ = cancel.changed() => return Exit::Done,
+			track = async {
+				moq_mux::container::Consumer::subscribe(&identity.track(&shape.track)?, container, delivery).await
+			} => match track {
+				Ok(track) => track,
+				// The identity went while subscribing: that is its end, not this rendition's.
+				Err(_) if identity.is_closed() => return Exit::Done,
+				Err(err) => {
+					gst::warning!(CAT, "track {name} failed to subscribe: {err:?}");
+					return Exit::Done;
+				}
+			}
+		};
 		// Only a rendition that gets this far claims a pad id.
 		let play = Play {
 			element: element.clone(),

@@ -8,8 +8,8 @@ use kio::clock::{now, sleep, sleep_until, timeout};
 use moq_mux::Source;
 use moq_mux::catalog::{self, CatalogFormat, hang::Wire};
 use moq_mux::codec::h264;
-use moq_mux::container::{Delay, Frame, Kind, Playout, Read, flv, fmp4, mkv};
-use moq_net::{Version, broadcast, origin, track};
+use moq_mux::container::{Consumer, Delay, Frame, Kind, Read, flv, fmp4, mkv};
+use moq_net::{Version, broadcast, origin};
 
 use crate::support::harness::{MockConnectOptions, MockPair, connect_mock, spawn};
 
@@ -150,10 +150,9 @@ async fn watch(
 				_ => max,
 			};
 			#[expect(deprecated, reason = "`Delay::min` until `Delivery` replaces `Delay` in 0.23.0")]
-			let playout = Playout::new(delay.with_min(min), Duration::ZERO);
-			let subscription = playout.subscription(track::Range::ALL.into());
-			let track = broadcast.track("video").unwrap().subscribe(subscription).await.unwrap();
-			let mut reader = playout.consumer(track, Wire::legacy(Kind::Video));
+			let delay = delay.with_min(min);
+			let track = broadcast.track("video").unwrap();
+			let mut reader = (Consumer::subscribe(&track, Wire::legacy(Kind::Video), delay).await).unwrap();
 			while let Ok(read) = timeout(deadline.saturating_duration_since(now()), reader.read()).await {
 				if let Read::Frame { frame, .. } = read.unwrap().expect("a live broadcast") {
 					out.extend_from_slice(&frame.payload);
