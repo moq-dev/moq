@@ -22,7 +22,7 @@ Both credit models run in Rust. For receive credit, see [kuic's invariant checks
 Run the [send-credit checks](../src/transport/open/model.rs) with the async session driver enabled.
 
 ```sh
-quest gate nix develop --command just rs test -p moq-net --lib --features async -E 'test(transport::open) | test(serve_group_test)'
+quest gate just rs test -p moq-net --lib --features async -E 'test(transport::open) | test(serve_group_test)'
 ```
 
 The five `send_credit*` tests run the queue and cursor through exhaustive search and weakly
