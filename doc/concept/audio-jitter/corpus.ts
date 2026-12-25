@@ -230,19 +230,19 @@ const traces: Omit<Case, "target">[] = [
 	},
 	{
 		name: "join",
-		about: "The first 30 s of a real microphone's subscription through the public relay (`relay-mic-rtt40`). The relay delivers its backlog interleaved with the live edge, and the live frames produced meanwhile queue behind it, up to 760 ms late. Every interval holding a frame due before the backlog finished arriving measured the join, not the path, so it folds nothing: the target leaves the prior for the path's own 60 to 100 ms within seconds, instead of holding 780 ms for a 20 s half-life.",
+		about: "The first 30 s of a real microphone's subscription through the public relay (`relay-mic-rtt40`). The relay delivers its backlog interleaved with the live edge, and the live frames produced meanwhile queue behind it, up to 760 ms late. Every interval holding a frame due before the backlog finished arriving measured the join, not the path, so it folds nothing: the target moves from the cold start to the path's own 60 to 80 ms, instead of holding 780 ms for a 20 s half-life.",
 		frame: FRAME,
 		...recorded("relay-mic-rtt40", 30_000),
 	},
 	{
 		name: "skipped",
-		about: "The `join` recording as a container consumer reads it: from 0.9 s on, it closes every group arriving two or more below the newest unread, the join's stale backlog among them, and reports each one's arrival instead of observing it. The estimator never sees those frames are backlog, but the join still lasts until they arrived, so the target leaves the prior for the path's own as in `join`, instead of folding the live frames queued behind the backlog as a 300 ms stall. A group skipped once an interval has measured the path is an outage's, and leaves the join where it ended.",
+		about: "The `join` recording as a container consumer reads it: from 0.9 s on, it closes every group arriving two or more below the newest unread, the join's stale backlog among them, and reports each one's arrival instead of observing it. The estimator never sees those frames are backlog, but the join still lasts until they arrived, so the target moves from the cold start to the path's own as in `join`, instead of folding the live frames queued behind the backlog as a 300 ms stall. A group skipped once an interval has measured the path is an outage's, and leaves the join where it ended.",
 		frame: FRAME,
 		...skipping("relay-mic-rtt40", 30_000, 900, 30_000),
 	},
 	{
 		name: "idle",
-		about: "A 30 s gap in both clocks, as a suspended tab produces. The idle intervals relax the histogram back toward the prior rather than freezing it.",
+		about: "A 30 s gap in both clocks, as a suspended tab produces. The idle intervals relax the histogram toward the prior, above the cold start, rather than freezing it.",
 		frame: FRAME,
 		...gap(paced(1000, FRAME, 50), 500, 30_000),
 	},
@@ -323,7 +323,7 @@ const traces: Omit<Case, "target">[] = [
 	},
 	{
 		name: "straggler",
-		about: "Even audio with a single 300 ms stall 8 s in, once the prior is spent. One interval of evidence is not enough to move the target, so the stall costs that one refill instead of raising the target and then dropping it, which skips buffered audio.",
+		about: "Even audio with a single 300 ms stall 8 s in, once the cold start is spent. One interval of evidence is not enough to move the target, so the stall costs that one refill instead of raising the target and then dropping it, which skips buffered audio.",
 		frame: FRAME,
 		...(() => {
 			const trace = paced(1500, FRAME, 50);

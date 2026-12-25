@@ -1004,13 +1004,18 @@ impl<O: Output> Media<O> {
 					Join::Cold | Join::Continue if !self.config.lookahead.is_zero() => moq_audio::decode::Start::Oldest,
 					_ => moq_audio::decode::Start::Latest,
 				};
-				// Floored: the speaker holds at least `MIN_LATENCY` whatever was
+				// Floored for a speaker, which holds at least `MIN_LATENCY` whatever was
 				// asked for, so a smaller budget would skip a group the playhead could
 				// still have reached, and would size the hole fill below to a playhead
-				// that does not exist.
+				// that does not exist. The pulled mix has no such floor.
+				let floor = match &self.config.audio {
+					crate::audio::Output::Pcm(_) => Duration::ZERO,
+					#[cfg(feature = "speaker")]
+					crate::audio::Output::Speaker(_) => moq_audio::playout::MIN_LATENCY,
+				};
 				decode.delay = moq_audio::decode::Delay {
 					min: Some(self.config.fixed_delay().unwrap_or_default()),
-					max: Some(self.config.max_delay().max(moq_audio::playout::MIN_LATENCY)),
+					max: Some(self.config.max_delay().max(floor)),
 				};
 				decode.estimate = self.config.fixed_delay().is_none();
 				// The sink and the frame-duration math below both assume f32,

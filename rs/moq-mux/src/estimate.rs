@@ -91,6 +91,7 @@ impl Target {
 		};
 		next.histogram = old.histogram;
 		next.prior = old.prior;
+		next.cold = old.cold;
 		if old.origin.is_some() {
 			// Close the partial interval against the old join, including a stall
 			// the switch may itself have been triggered by.
@@ -199,7 +200,12 @@ fn millis(duration: Duration) -> f64 {
 	duration.as_nanos() as f64 / 1_000_000.0
 }
 
-/// The cold-start distribution, which is also what an idle receiver relaxes back to.
+/// The cold-start distribution: a fresh subscription bets on a clean path.
+fn seed(i: usize) -> f64 {
+	7.0 * 0.125f64.powi(i as i32 + 1)
+}
+
+/// What an idle receiver relaxes toward, deeper than [`seed`] since a silent path has shown it can stop.
 fn prior(i: usize) -> f64 {
 	0.5f64.powi(i as i32 + 1)
 }
@@ -408,8 +414,10 @@ struct Estimator {
 	pending: f64,
 
 	histogram: [f64; BUCKETS],
-	/// How much of the histogram is still the prior's rather than evidence.
+	/// How much of the histogram is still a guess, [`seed`] or [`prior`], rather than evidence.
 	prior: f64,
+	/// How much of `prior` is still [`seed`].
+	cold: f64,
 }
 
 impl Estimator {
@@ -433,8 +441,9 @@ impl Estimator {
 			late: f64::NEG_INFINITY,
 			stall: None,
 			pending: 0.0,
-			histogram: std::array::from_fn(prior),
+			histogram: std::array::from_fn(seed),
 			prior: 1.0,
+			cold: 1.0,
 		}
 	}
 
@@ -637,8 +646,9 @@ impl Estimator {
 	// Evidence decays by `FORGET` and the prior holds the rest, of which an observation
 	// takes up to `FRESH_MAX`, so the prior is replaced within seconds while no single
 	// interval outweighs the quantile's tail for long. Once the prior is gone this is
-	// `h = f*h + (1-f)*x`. An idle interval takes nothing, so its share returns to the
-	// prior and the estimate relaxes toward cold start at the same time constant.
+	// `h = f*h + (1-f)*x`. An idle interval takes nothing, so its share goes to `prior(i)`
+	// and the estimate relaxes toward it at the same time constant. An observation replaces
+	// `seed(i)` and `prior(i)` in proportion to what each holds.
 	fn fold(&mut self, bucket: Option<usize>) {
 		let rest = 1.0 - FORGET * (1.0 - self.prior);
 		let fresh = if bucket.is_some() {
@@ -647,15 +657,18 @@ impl Estimator {
 			0.0
 		};
 		let left = rest - fresh;
-		let seed = left - FORGET * self.prior;
+		let cold = FORGET * self.cold * left / rest;
+		let seeded = cold - FORGET * self.cold;
+		let idle = left - cold - FORGET * (self.prior - self.cold);
 
 		for (i, weight) in self.histogram.iter_mut().enumerate() {
-			*weight = FORGET * *weight + seed * prior(i);
+			*weight = FORGET * *weight + seeded * seed(i) + idle * prior(i);
 		}
 		if let Some(bucket) = bucket {
 			self.histogram[bucket] += fresh;
 		}
 		self.prior = left;
+		self.cold = cold;
 	}
 }
 

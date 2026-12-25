@@ -798,10 +798,9 @@ fn the_output_latency_holds_its_peak_for_the_window() {
 /// Where on a bus each packet of a live track starts sounding, played through a [`Mix`]
 /// whose channel trails its positions by at most `stretch`: the bus position of each
 /// change in what one mix heard, while the bus advances a block every 10 ms of the clock.
-async fn mixed(stretch: Duration) -> Vec<u64> {
+async fn mixed(delay: Duration, stretch: Duration) -> Vec<u64> {
 	const PACKETS: u64 = 50;
 	const BLOCK: usize = 480;
-	let delay = Duration::from_millis(200);
 	let broadcast = moq_net::broadcast::Info::new().produce();
 	let track = broadcast
 		.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
@@ -884,9 +883,12 @@ async fn mixed(stretch: Duration) -> Vec<u64> {
 /// one delay after the first arrived, then a packet's length apart.
 #[tokio::test(start_paused = true)]
 async fn a_mix_sounds_each_packet_when_it_is_due() {
-	let heard = mixed(Duration::ZERO).await;
-	let due: Vec<u64> = (0..50).map(|index| 48 * (200 + 20 * index)).collect();
-	assert_eq!(heard, due);
+	// Under `MIN_LATENCY` too: only a device floors a fixed delay.
+	for delay in [20, 200] {
+		let heard = mixed(Duration::from_millis(delay), Duration::ZERO).await;
+		let due: Vec<u64> = (0..50).map(|index| 48 * (delay + 20 * index)).collect();
+		assert_eq!(heard, due, "{delay} ms");
+	}
 }
 
 /// A channel that glides onto its positions sounds them as an exact one does while the clock
@@ -894,7 +896,7 @@ async fn a_mix_sounds_each_packet_when_it_is_due() {
 /// tail plays stretched.
 #[tokio::test(start_paused = true)]
 async fn a_stretched_mix_sounds_each_packet_when_it_is_due() {
-	let heard = mixed(Duration::from_millis(200)).await;
+	let heard = mixed(Duration::from_millis(200), Duration::from_millis(200)).await;
 	let due: Vec<u64> = (0..50).map(|index| 48 * (200 + 20 * index)).collect();
 	assert_eq!(heard[..due.len()], due);
 	let bridged = heard[due.len()..].last().map_or(0, |last| last - due[due.len() - 1]);

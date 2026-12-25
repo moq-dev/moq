@@ -1169,3 +1169,93 @@ async fn a_failed_move_taken_back_is_no_failure() {
 	until(&mut player, |player| player.status() == Status::Offline).await;
 	assert_eq!(player.failure(), None);
 }
+
+/// How far each packet of a clean link sounds behind its arrival, by position on the mix, and
+/// the longest a block took to be read past where its first sample sounds. Packets carry 20 ms
+/// each and arrive `every`.
+async fn clean_link(config: Config, count: u64, every: Duration) -> (Vec<(u64, Duration)>, Duration) {
+	let origin = moq_tokio::origin::spawn();
+	let (route, catalog) = publish(&origin);
+	let mut speech = audio(&route, &catalog);
+	let player = play(&origin, config);
+	let mut pcm = player.pcm().expect("pulled PCM");
+	// Long enough to subscribe, on a mocked clock.
+	kio::clock::sleep(Duration::from_millis(100)).await;
+	let first = Instant::now();
+	let writer = tokio::spawn(async move {
+		for index in 0..count {
+			kio::clock::sleep_until(first.saturating_add(every * index as u32)).await;
+			speech.write(packet(index)).unwrap();
+		}
+		speech
+	});
+
+	let mut heard = Vec::new();
+	let mut read = Duration::ZERO;
+	let mut last = None;
+	let length = (every.max(PACKET_DURATION) * count as u32).saturating_add(Duration::from_millis(500));
+	let end = first.saturating_add(length);
+	while Instant::now() < end {
+		let block = pcm.read().await.unwrap();
+		let sounds = |offset: usize| {
+			let position = (block.position + offset as u64) * 1_000_000 / u64::from(SAMPLE_RATE);
+			pcm.start().saturating_add(Duration::from_micros(position))
+		};
+		// Blocks mixed while subscribing were left queued.
+		if sounds(0) >= first {
+			read = read.max(Instant::now().saturating_duration_since(sounds(0)));
+		}
+		for (offset, &value) in block.data.iter().enumerate().filter(|(_, value)| **value != 0.0) {
+			let index = (value * 1024.0).round() as u64 - 1;
+			if last != Some(index) {
+				last = Some(index);
+				let arrived = first.saturating_add(every * index as u32);
+				heard.push((index, sounds(offset).saturating_duration_since(arrived)));
+			}
+		}
+	}
+	writer.await.unwrap();
+	(heard, read)
+}
+
+/// How long a mix block is, which is all a pulled read adds to where its audio sounds.
+const BLOCK: Duration = Duration::from_millis(10);
+
+/// `Delay::Auto` over a clean link adds the estimator's target and nothing else: its 40 ms cold
+/// start, then the 20 ms bucket it settles on, each plus one packet.
+#[tokio::test(start_paused = true)]
+async fn auto_adds_only_the_measured_target() {
+	let mut settings = config(Duration::ZERO);
+	settings.delay = Delay::Auto;
+	let (heard, read) = clean_link(settings, 500, PACKET_DURATION).await;
+	assert_eq!(heard[0], (0, Duration::from_millis(60)));
+	assert!(heard.len() >= 495, "{} packets", heard.len());
+	for &(index, behind) in &heard[heard.len() / 2..] {
+		assert_eq!(behind, Duration::from_millis(40), "packet {index}");
+	}
+	assert!(read <= BLOCK, "read {read:?} late");
+}
+
+/// A reply synthesized six times faster than real time starts at the cold-start target, since no
+/// interval has measured the path when it does.
+#[tokio::test(start_paused = true)]
+async fn a_buffered_burst_starts_at_the_cold_start_target() {
+	let mut settings = config(Duration::ZERO);
+	settings.delay = Delay::Auto;
+	settings.lookahead = Duration::from_secs(30);
+	let (heard, read) = clean_link(settings, 400, PACKET_DURATION / 6).await;
+	assert_eq!(heard[0], (0, Duration::from_millis(60)));
+	let packets: Vec<u64> = heard.iter().map(|&(index, _)| index).collect();
+	assert_eq!(packets, (0..400).collect::<Vec<_>>());
+	assert!(read <= BLOCK, "read {read:?} late");
+}
+
+/// Pulled PCM holds a fixed delay below the speaker's floor exactly.
+#[tokio::test(start_paused = true)]
+async fn a_short_fixed_delay_is_not_floored() {
+	let delay = Duration::from_millis(20);
+	let (heard, read) = clean_link(config(delay), 50, PACKET_DURATION).await;
+	let expected: Vec<_> = (0..50).map(|index| (index, delay)).collect();
+	assert_eq!(heard, expected);
+	assert!(read <= BLOCK, "read {read:?} late");
+}

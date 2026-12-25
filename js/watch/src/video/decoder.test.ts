@@ -1891,7 +1891,7 @@ it.each(["keyframe", "group"])("holds the picture when the cached %s arrives bef
 			await clock.advance(0);
 		}
 		const retained = defined(frame.peek());
-		expect(retained.timestamp).toBe(1_056_000);
+		expect(retained.timestamp).toBe(1_122_000);
 		playback.enabled.set(false);
 		await clock.advance(10);
 		expect(frame.peek()).toBe(retained);
@@ -1910,8 +1910,8 @@ it.each(["keyframe", "group"])("holds the picture when the cached %s arrives bef
 			await clock.advance(0);
 		}
 		// Hiding video dropped its delay, and the playhead eases toward that instead of jumping: 10 ms at
-		// 110% speed past the 1088 ms it paused at.
-		expect(frame.peek()?.timestamp).toBe(1_089_000);
+		// 110% speed past the 1148 ms it paused at.
+		expect(frame.peek()?.timestamp).toBe(1_155_000);
 		expect(presented.every((timestamp) => timestamp > retained.timestamp)).toBe(true);
 		expect(presented.every((timestamp, index) => index === 0 || timestamp > presented[index - 1])).toBe(true);
 	} finally {

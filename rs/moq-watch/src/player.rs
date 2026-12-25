@@ -40,8 +40,9 @@ pub enum Delay {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Config {
-	/// How far playback trails the live edge. The speaker holds at least
-	/// [`MIN_LATENCY`](moq_audio::playout::MIN_LATENCY) whatever this says.
+	/// How far playback trails the live edge. A speaker (`Output::Speaker`) holds at least
+	/// [`MIN_LATENCY`](moq_audio::playout::MIN_LATENCY) until its device reports a latency,
+	/// whatever this says; pulled PCM is held at exactly this.
 	pub delay: Delay,
 	/// How far audio may trail the clock before it skips onto it, or zero to turn the
 	/// time stretch off. After a stall audio slows down rather than dropping what

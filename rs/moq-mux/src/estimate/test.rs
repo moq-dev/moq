@@ -10,6 +10,7 @@ struct SwitchCase {
 	warm: u64,
 	joining: u64,
 	replacement: u64,
+	learned: u64,
 	expected: u64,
 }
 
@@ -38,7 +39,7 @@ fn switch_during_join_conforms_to_shared_corpus() {
 		replacement.observe(at((case.warm + case.joining + i) * case.every), media(i));
 	}
 	assert_eq!(replacement.delay(), Duration::from_millis(case.expected));
-	assert_eq!(joining.delay(), Duration::from_millis(case.expected));
+	assert_eq!(joining.delay(), Duration::from_millis(case.learned));
 }
 
 /// A newest-first replay lands the newer group first, so a backlog given up before
@@ -61,6 +62,17 @@ fn holds_a_backlog_skipped_before_the_first_observation_until_the_join_starts() 
 	});
 	assert_eq!(early, late);
 	assert_ne!(late, plain);
+}
+
+/// A gap says the path can stop, so it raises even a target still holding its cold start.
+#[test]
+fn a_gap_before_the_seed_is_spent_raises_the_target() {
+	let mut target = Target::new(Mode::Auto(Duration::ZERO), None);
+	assert_eq!(target.delay(), Duration::from_millis(40));
+	for ms in [0, 30_000, 30_500] {
+		target.observe(at(ms), Duration::from_millis(ms));
+	}
+	assert!(target.delay() > Duration::from_millis(40));
 }
 
 /// The #3517 regression, without the corpus: a stale frame then paced audio far
@@ -96,7 +108,7 @@ fn an_end_before_any_observation_is_ignored() {
 #[test]
 fn an_advertised_span_floors_rather_than_adds() {
 	let target = Target::new(Mode::Auto(Duration::ZERO), Some(Duration::from_millis(200)));
-	// The prior reads 100 ms, under the advertised 200 ms.
+	// The seed reads 40 ms, under the advertised 200 ms.
 	assert_eq!(target.delay(), Duration::from_millis(200));
 }
 

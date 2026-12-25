@@ -138,5 +138,4 @@ Public API: additive `moq_mux::sync::Producer::with_bounds`; `moq_watch::Delay::
 
 ## Related
 
-- [Remove unnecessary cold-start and fixed-floor playout latency for pulled Output::Pcm](/quest/0.22.0/pcm-playout-latency.md) - touches the same `moq-watch` playout delay setup and `Output::Pcm` floor; runs first in `0.22.0`
 - [Bounded automatic playback delay in @moq/watch](/quest/0.23/js-watch-bounded-auto-delay.md) - breaking JS `@moq/watch` counterpart that owns `## Closes` for `#13803`

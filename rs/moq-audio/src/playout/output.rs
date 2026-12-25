@@ -53,7 +53,7 @@ pub trait Output: Send + 'static {
 ///
 /// What a [`Playout`](super::Playout) needs of a stream. The defaults suit an
 /// output with no device of its own, such as a [`bus`](crate::bus) through
-/// [`Mix`](super::Mix).
+/// [`Mix`](super::Mix), which overrides only [`output_latency`](Self::output_latency).
 pub trait Sink: Send + 'static {
 	/// Queue interleaved `f32` samples behind what is already written, returning
 	/// how many sample frames it accepted. The rest were dropped to keep it live.
@@ -79,7 +79,9 @@ pub trait Sink: Send + 'static {
 	}
 
 	/// How long the device takes to sound what it reads, once it has reported it.
-	/// `None` by default: no device.
+	/// Until then, and by default, a fixed delay is floored at
+	/// [`MIN_LATENCY`](super::MIN_LATENCY). Report zero for an output with no device,
+	/// as [`Mix`](super::Mix) does.
 	fn output_latency(&self) -> Option<Duration> {
 		None
 	}

@@ -159,6 +159,11 @@ impl Sink for Channel {
 		bus::REACH - LEAD
 	}
 
+	/// Zero: a bus sounds each sample at its position, so no device floors the delay.
+	fn output_latency(&self) -> Option<Duration> {
+		Some(Duration::ZERO)
+	}
+
 	/// Wait for the bus to mix everything placed, since a channel taken out of
 	/// the bus takes what it still queues with it.
 	fn finish(self) -> impl Future<Output = ()> + Send {

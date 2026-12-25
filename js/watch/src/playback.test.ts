@@ -1095,7 +1095,8 @@ for (const [engine, stamped] of ENGINES) {
 
 test("a network rise under Bluetooth eases the picture and the speaker back together", async () => {
 	const rise = START + 2 * GOP;
-	const burst = 120;
+	// Within the cushion a clean path holds, so the speaker stretches through the rise, not run dry.
+	const burst = 80;
 	const row = await replay({
 		duration: 7 * GOP,
 		delay: "auto",

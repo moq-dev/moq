@@ -1487,7 +1487,8 @@ async fn video_arrivals_move_the_shared_clock() {
 	let clock = moq_mux::sync::Producer::new(Duration::ZERO);
 	let role = clock.track(moq_mux::container::Kind::Video);
 	let schedule = clock.consume();
-	assert_eq!(consumer.delay(), Duration::from_millis(100));
+	// One frame at the catalog rate, above the 40 ms cold start.
+	assert_eq!(consumer.delay(), Duration::from_millis(67));
 	// Ten seconds paced, then 400 ms flushes. Each access unit is 100 ms apart
 	// on the media timeline, regardless of the catalog's nominal frame rate.
 	for index in 0..200 {

@@ -2587,7 +2587,7 @@ pub(crate) mod tests {
 		.unwrap();
 		assert_eq!(
 			live_max(&track.subscription().unwrap()),
-			Some(Duration::from_millis(680))
+			Some(Duration::from_millis(620))
 		);
 
 		let mut stamps = Vec::new();
@@ -4923,8 +4923,8 @@ pub(crate) mod tests {
 			frame.data.len() / size_of::<f32>() < encoder.frame_size(),
 			"pre-skip is trimmed"
 		);
-		// The cold-start prior reads 100 ms, plus one 20 ms packet.
-		assert_eq!(consumer.delay(), std::time::Duration::from_millis(120));
+		// The cold start reads 40 ms, plus one 20 ms packet.
+		assert_eq!(consumer.delay(), std::time::Duration::from_millis(60));
 	}
 
 	#[kio::test]

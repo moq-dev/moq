@@ -169,12 +169,17 @@ backlog(arrival):                       # a backlog group skipped unread arrived
 end():                                  # a declared end precedes the next observation
     if not first observation: ended = true
 
-fold(bucket):                           # prior starts at 1
+fold(bucket):                           # histogram starts at SEED, prior and cold at 1
     rest = 1 - FORGET * (1 - prior)     # what the decayed evidence leaves
     fresh = min(FRESH_MAX, rest) if bucket else 0
-    histogram = FORGET * histogram + (rest - fresh - FORGET * prior) * PRIOR
+    left = rest - fresh
+    kept = FORGET * cold * left / rest  # an observation takes from SEED and PRIOR alike
+    seed = kept - FORGET * cold
+    idle = left - kept - FORGET * (prior - cold)
+    histogram = FORGET * histogram + seed * SEED + idle * PRIOR
     histogram[bucket] += fresh
-    prior = rest - fresh
+    prior = left
+    cold = kept
 
 target():
     measured = upper edge of the first bucket whose cumulative weight exceeds QUANTILE
@@ -318,7 +323,7 @@ A subscription opens with the backlog its relay holds, delivered faster than rea
 time and interleaved with the live edge, and the live frames produced meanwhile
 queue behind it. Measured, the backlog frames read late against the older backlog
 before them and the queued live frames late against the edge: 250 to 760 ms on
-the nightly and recorded joins. The cold start would fold that at `FRESH_MAX` and
+the nightly and recorded joins. A cold estimate would fold that at `FRESH_MAX` and
 hold the target, and video with it, there for a 20 s half-life after every
 join. The player never waits for any of it, since a join skips onto the clock.
 
@@ -337,7 +342,9 @@ the backlog before it can turn out to be due before `start`. Only backlog moves
 produced after the subscription began, and a publisher flushing seconds at once
 is measured from its first flush past the backlog. A first frame slower than the
 path after it is itself backlog, so most subscriptions skip their first interval,
-which leaves the prior 500 ms later.
+which leaves the cold start 500 ms later. A backlog delivered `S` times faster
+than real time is indistinguishable from a reply synthesized that fast until the
+live edge appears, so such a burst plays at the cold start until it ends.
 
 A group the consumer skips unread carries no timestamp to test, so the consumer
 tells backlog by its sequence instead: one at or below the publisher's largest
@@ -371,19 +378,26 @@ A delay at or beyond `BUCKETS * BUCKET` lands in the last bucket rather than
 being discarded. WebRTC discards it, which makes a genuine multi-second spread
 indistinguishable from none; the target is bounded by its own ceiling instead.
 
-The cold start is seeded with a decaying prior, `PRIOR[i] = 0.5^(i+1)`. Its
-95th percentile falls in bucket 4, so a receiver that has observed nothing at
-all targets **100 ms plus one frame**. That number is a consequence of the
-prior, not a chosen default.
+The cold start is `SEED[i] = 7 * 0.125^(i+1)`, whose 95th percentile falls in
+bucket 1, so a receiver that has observed nothing at all targets **40 ms plus
+one frame**. It bets on a clean path, because the bet is asymmetric: too deep a
+guess delays every short reply whole, while too shallow a one costs a jittery
+path its first late interval, which holds `FRESH_MAX`, twice the quantile's
+tail, and so raises the target to the lateness it saw as soon as it closes. The
+ratio is a power of two so every language computes `SEED` exactly.
 
-The histogram holds that prior at weight `prior`, starting at 1, plus
-evidence. Evidence always
-decays by `FORGET`, and whatever it leaves is the prior's, of which an
-observation takes up to `FRESH_MAX`. So early evidence overwrites the prior
-instead of being averaged into it: each of the first observations takes a
-tenth of the weight, the prior is spent within about a dozen of them, and the
-corpus's evenly paced trace converges in five seconds. From then on every
-observation takes `1 - FORGET`, which is the update above.
+NetEq's own seed, `PRIOR[i] = 0.5^(i+1)`, starts at 100 ms instead. It remains what
+an [idle interval](#idle-intervals) relaxes toward, since a path that went quiet
+unannounced has shown it can stop.
+
+The histogram holds a guess at weight `prior`, starting at 1, plus evidence.
+`cold` is how much of that guess is `SEED`; the rest is `PRIOR`. Evidence always
+decays by `FORGET`, and whatever it leaves is the guess's, of which an
+observation takes up to `FRESH_MAX`, from both parts in proportion. So early
+evidence overwrites the guess instead of being averaged into it: each of the
+first observations takes a tenth of the weight, the guess is spent within about a
+dozen of them, and the corpus's evenly paced trace converges in four seconds.
+From then on every observation takes `1 - FORGET`, which is the update above.
 
 The cap keeps one interval from raising the target only to drop it again.
 NetEq instead ramps the forget factor itself, `count / (count + 2)`, which
@@ -593,8 +607,8 @@ track's histogram, prior weight included, instead of starting over. In the
 browser, a track without its own same-path predecessor continues an
 active sibling's histogram on that path. Unmuting can therefore use what video
 has learned. The rendition's resolved broadcast path counts, including any
-override. Without a match the track starts from the prior.
-Restarting would drop the target to the cold-start 100 ms at the switch, then
+override. Without a match the track starts from `SEED`.
+Restarting would drop the target to the cold-start 40 ms at the switch, then
 raise it as the lateness is relearned, and the playout follows both moves. Only the
 reference window restarts, so the new track's frames are measured against its
 own fastest. Its opening backlog would read as seconds late against the old
@@ -713,7 +727,7 @@ estimator's business.
 
 ## Idle intervals
 
-An interval with no arrival in it still folds, seeded with the **prior** rather
+An interval with no arrival in it still folds, seeded with `PRIOR` rather
 than with an observed bucket:
 
 ```
@@ -723,10 +737,10 @@ histogram = forget * histogram + (1 - forget) * PRIOR
 This is the only honest answer to "does the wall-clock memory survive a pause".
 Skipping empty intervals freezes a stale estimate indefinitely. Decaying without
 seeding un-normalises the histogram and the quantile falls through to the
-ceiling. Seeding with the prior relaxes the estimate back toward cold start at
-the same time constant as everything else, which is what an evidence-free
-interval should do, and it raises the target rather than lowering it, so the
-error is on the safe side.
+ceiling. Seeding with `PRIOR` relaxes the estimate toward 100 ms at the same time
+constant as everything else, which is what an evidence-free interval should do.
+`SEED` would relax it toward 40 ms instead, lowering a jittery path's target on
+no evidence. `PRIOR` raises a clean path's, so the error is on the safe side.
 
 Idle intervals fold when the interval after them closes, before it, unless
 that interval is [stalled](#one-observation-per-stall), whose stall owns them.
@@ -744,7 +758,7 @@ all.
 
 A publisher that stops sending on purpose, such as a muted push-to-talk
 speaker or a talker who falls silent, marks the stop with a declared end. The silence after it says
-nothing about the path, so relaxing toward the prior would only make a
+nothing about the path, so relaxing toward `PRIOR` would only make a
 listener who sat through a long mute come back over-buffered. `end()` tells
 the estimator that a declared end lies between the previous observation and
 the next. The next measured observation then folds the pending interval as
@@ -752,7 +766,7 @@ usual and starts a fresh interval at its own arrival instead of folding the
 intervals in between. If it lands in the pending interval it is merged as
 usual, since there is nothing to skip. Either way the end is spent, so a
 later gap the publisher did not declare still relaxes the estimate. The
-reference history, the histogram, and the prior are untouched, and an end
+reference history, the histogram, and its weights are untouched, and an end
 before the first observation, or under a fixed target, does nothing.
 
 The receiver calls `end()` before observing the first frame from a group later
@@ -774,7 +788,8 @@ Supported or refused, not warned about and continued.
 
 The one exception is the [output latency](#at-the-speaker), which no delay can
 undercut. Natively, `moq play` raises a fixed delay below its device's output
-latency to that latency, since audio cannot sound sooner. The browser keeps the
+latency to that latency, since audio cannot sound sooner. PCM an application
+pulls has no device and keeps the delay as given. The browser also keeps the
 delay as given, so one shorter than the jitter plus the output latency
 underruns rather than letting audio trail video.
 
@@ -810,7 +825,8 @@ The exceptions are marked.
 | `FORGET` | 0.983 | NetEq's underrun forget factor. The widely repeated 0.97 is a transitional value, and 0.9993 is the *reorder* factor, which the #3517 branch uses by mistake |
 | `RESAMPLE` | 500 ms | NetEq's resample interval |
 | `FRESH_MAX` | 0.1 | Ours, twice the quantile's tail. NetEq ramps the forget factor from a start weight of 2 instead; see [the histogram](#the-histogram) |
-| `PRIOR[i]` | `0.5^(i+1)` | NetEq's histogram seed |
+| `SEED[i]` | `7 * 0.125^(i+1)` | Ours, a 40 ms cold start; see [the histogram](#the-histogram) |
+| `PRIOR[i]` | `0.5^(i+1)` | NetEq's histogram seed, here only the idle relaxation |
 | `IDLE_MAX` | 1024 intervals | Ours. A work bound with no effect on output |
 | `MAX_HISTORY` | 8192 arrivals | Ours. Bounds a rate the publisher chooses; see [Bounding the history](#bounding-the-history) |
 | Out-of-range delays | clamped, not dropped | Ours. See [the histogram](#the-histogram) |
@@ -845,7 +861,7 @@ directly, so neither is graded against the other.
   "frame": 20,
   "arrival": [0, 10, 30],
   "media": [0, 14500, 14520],
-  "target": [[0, 120], [26, 80]]
+  "target": [[0, 60], [251, 40]]
 }
 ```
 
@@ -862,19 +878,19 @@ index. Tolerance is 1e-6 ms, which the `f64` rules above make generous.
 
 | Case | Holds the implementation to |
 | --- | --- |
-| `paced` | An even sender converges to one bucket plus one frame, and replacing the prior gets it there in five seconds |
+| `paced` | An even sender converges to one bucket plus one frame, and replacing the cold start gets it there in four seconds |
 | `flush` | The measured term follows a flush span, and tracks it when the span doubles |
 | `advertised` | The advertised span floors the target instead of adding to it |
 | `buildup` | A queue filling at 2 ms per frame is measured against the fastest recent arrival |
 | `reorder` | A run delivered after a newer one is measured against the frames before it, so the target covers waiting for it |
 | `backlog` | A backlog delivered newest first behind the live edge is not measured, so its media span never reaches the target |
-| `join` | A recorded join whose backlog arrives interleaved with the live edge, and delays the live frames queued behind it, folds nothing, so the target leaves the prior for the path's own |
+| `join` | A recorded join whose backlog arrives interleaved with the live edge, and delays the live frames queued behind it, folds nothing, so the target moves from the cold start to the path's own |
 | `skipped` | The `join` recording with the stale backlog a consumer closes below its cursor reported rather than observed still folds nothing for the join, so the target follows `join`'s |
-| `idle` | A 30 s gap relaxes the histogram toward the prior |
+| `idle` | A 30 s gap relaxes the histogram toward `PRIOR`, above the cold start |
 | `silence` | A declared 60 s silence and a declared pause leave the target where it was, and a later undeclared gap still relaxes it |
 | `tunein` | A stale frame then the live edge 14.5 s later leaves the target near the frame duration. This is the #3517 regression |
 | `spike` | A recurring stall raises the target, and it decays once the stalls stop |
-| `straggler` | One late interval after the prior is spent leaves the target where it was |
+| `straggler` | One late interval after the cold start is spent leaves the target where it was |
 | `batches` | Back-to-back 1 s flushes delivered newest first chain their stalls, which still fold once per window of due time and raise the target |
 | `outage` | A one-off 1.5 s outage whose backlog arrives over several intervals is one stall and leaves the target where it was, while three more 3 s apart raise it |
 | `fixed` | An explicit delay ignores the arrivals entirely |

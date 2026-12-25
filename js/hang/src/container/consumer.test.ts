@@ -994,15 +994,15 @@ test("Consumer measures arrivals as they land", async () => {
 
 	try {
 		// Nothing observed yet: the cold-start estimate.
-		expect(consumer.spread.peek()).toEqual(Duration.millis(100));
+		expect(consumer.spread.peek()).toEqual(Duration.millis(40));
 
-		// Groups arriving exactly as fast as their media, across four resample intervals. Nothing is
+		// Groups arriving exactly as fast as their media, across nine resample intervals. Nothing is
 		// late, so the evidence pulls the estimate down from the cold start.
-		for (let i = 0; i < 5; i++) {
+		for (let i = 0; i < 10; i++) {
 			writeGroupWithLegacyFrames(track, BigInt(i), [i * 520_000]);
 			await clock.advance(Duration.millis(520));
 		}
-		expect(consumer.spread.peek().asMillis()).toBeLessThan(100);
+		expect(consumer.spread.peek().asMillis()).toBeLessThan(40);
 
 		// A replacement on the same path continues the estimate rather than restarting cold.
 		const replacement = new Consumer(next.subscribe(), {

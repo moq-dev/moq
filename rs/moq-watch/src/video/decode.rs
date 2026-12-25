@@ -906,7 +906,7 @@ pub(crate) mod tests {
 		settle().await;
 		assert_eq!(
 			media.presentation.due(moq_net::Timestamp::ZERO),
-			start.checked_add(Duration::from_millis(300)),
+			start.checked_add(Duration::from_millis(240)),
 			"audio plays in sync with the delayed video"
 		);
 
@@ -916,7 +916,7 @@ pub(crate) mod tests {
 		let clock = media.presentation.consume();
 		assert_eq!(
 			clock.delay(),
-			Duration::from_millis(400),
+			Duration::from_millis(340),
 			"a rising catalog delay moves the schedule"
 		);
 

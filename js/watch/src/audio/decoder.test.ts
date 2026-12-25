@@ -2304,7 +2304,7 @@ for (const same of [true, false]) {
 			expect(playback.sync.out.delay.peek().asMillis()).toBe(33);
 			playback.enabled.set(true);
 			await playback.run(20_100);
-			expect(playback.sync.out.delay.peek().asMillis()).toBe((same ? warm : 100) + 20 + 100);
+			expect(playback.sync.out.delay.peek().asMillis()).toBe((same ? warm : 40) + 20 + 100);
 		} finally {
 			video.close();
 			consumer.close();
