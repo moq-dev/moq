@@ -5,75 +5,84 @@
 //! profile print at start, and the counters at exit, which fails if the profile
 //! never acted.
 
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
+use std::{net::SocketAddr, path::PathBuf};
 
 use anyhow::Context;
-use clap::Parser;
-
-#[derive(Parser)]
-#[command(about)]
+use humantime::Duration;
+/// Command-line options for the shaper.
+#[derive(usage_rs::Args, Clone, Debug)]
+#[usage(unknown_flags = "error", args_override_self = false)]
 struct Args {
 	/// The address clients send to.
-	#[arg(long)]
+	#[usage(long)]
 	listen: SocketAddr,
 	/// The address every datagram is forwarded to.
-	#[arg(long)]
+	#[usage(long)]
 	target: SocketAddr,
 	/// Seeds every treatment decision; the profile's own, or random, when omitted.
-	#[arg(long)]
+	#[usage(long)]
 	seed: Option<u64>,
 	/// A built-in profile's name, or a profile TOML file, in place of the flags
 	/// that shape the path.
-	#[arg(
+	#[usage(
 		long,
-		conflicts_with_all = [
-			"delay", "jitter", "jitter_model", "loss", "reorder", "rate", "burst", "queue", "batch", "batch_window",
-			"shared",
-		],
+		conflicts(
+			"delay",
+			"jitter",
+			"jitter_model",
+			"loss",
+			"reorder",
+			"rate",
+			"burst",
+			"queue",
+			"batch",
+			"batch_window",
+			"shared"
+		)
 	)]
 	profile: Option<String>,
 	/// The base one-way delay, e.g. `20ms`.
-	#[arg(long, default_value = "0s", value_parser = humantime::parse_duration)]
+	#[usage(long, default = "0s")]
 	delay: Duration,
 	/// How far the delay varies: the most either way, or the sigma of a gaussian.
-	#[arg(long, default_value = "0s", value_parser = humantime::parse_duration)]
+	#[usage(long, default = "0s")]
 	jitter: Duration,
 	/// How the jitter is drawn; required once `--jitter` is nonzero.
-	#[arg(long, value_enum)]
+	#[usage(long, value_enum)]
 	jitter_model: Option<JitterModel>,
 	/// The probability that a datagram is dropped.
-	#[arg(long, default_value_t = 0.0)]
+	#[usage(long, default = "0.0")]
 	loss: f64,
 	/// The probability that a datagram skips the delay, overtaking those in flight.
-	#[arg(long, default_value_t = 0.0)]
+	#[usage(long, default = "0.0")]
 	reorder: f64,
 	/// A rate limit in bits per second.
-	#[arg(long)]
+	#[usage(long)]
 	rate: Option<u64>,
 	/// Bytes the rate limit lets out ahead of its rate after an idle spell.
-	#[arg(long, default_value_t = 1500, requires = "rate")]
+	#[usage(long, default = "1500", requires = "--rate")]
 	burst: u64,
 	/// The longest a datagram waits for the rate limit before it is dropped.
-	#[arg(long, default_value = "100ms", value_parser = humantime::parse_duration, requires = "rate")]
+	#[usage(long, default = "100ms", requires = "--rate")]
 	queue: Duration,
 	/// Hold datagrams until this many are waiting, then release them together.
-	#[arg(long, requires = "batch_window")]
+	#[usage(long, requires = "--batch-window")]
 	batch: Option<usize>,
 	/// The longest a batch waits to fill before it leaves anyway.
-	#[arg(long, value_parser = humantime::parse_duration, requires = "batch")]
+	#[usage(long, requires = "--batch")]
 	batch_window: Option<Duration>,
 	/// Every client shares one link each way, instead of each getting its own.
-	#[arg(long)]
+	#[usage(long)]
 	shared: bool,
 	/// Write the profile, seed and counters to this file as JSON at exit.
-	#[arg(long)]
+	#[usage(long, value_hint = usage_rs::ValueHint::FilePath)]
 	report: Option<PathBuf>,
 	/// Print the same JSON as one line on stdout this often.
-	#[arg(long, value_parser = humantime::parse_duration)]
+	#[usage(long)]
 	report_interval: Option<Duration>,
 }
 
-#[derive(Clone, Copy, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, usage_rs::ValueEnum)]
 enum JitterModel {
 	/// Uniform either way of the delay, per datagram, so datagrams can overtake each other.
 	Uniform,
@@ -81,9 +90,17 @@ enum JitterModel {
 	Gaussian,
 }
 
+/// The executable's parser, kept separate so tests can exercise the same contract.
+#[derive(usage_rs::Cli)]
+#[usage(name = "moq-shaper", about, unknown_flags = "error", args_override_self = false)]
+struct Cli {
+	#[usage(flatten)]
+	args: Args,
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-	let args = Args::parse();
+	let args = Cli::parse().args;
 	anyhow::ensure!(
 		args.report_interval.is_none_or(|period| !period.is_zero()),
 		"the report interval must be positive"
@@ -126,9 +143,10 @@ async fn main() -> anyhow::Result<()> {
 	};
 
 	// The first tick is a full period in, so a line reports traffic, not the start.
-	let mut interval = args
-		.report_interval
-		.map(|period| kio::clock::interval_at(kio::clock::now().saturating_add(period), period));
+	let mut interval = args.report_interval.map(|period| {
+		let period = std::time::Duration::from(period);
+		kio::clock::interval_at(kio::clock::now().saturating_add(period), period)
+	});
 	let shutdown = shutdown();
 	tokio::pin!(shutdown);
 	loop {
@@ -151,6 +169,9 @@ async fn main() -> anyhow::Result<()> {
 	Ok(())
 }
 
+#[cfg(test)]
+mod test;
+
 /// The setup the flags describe: one profile and one set of options, both ways.
 fn flags(args: &Args) -> anyhow::Result<moq_shaper::Setup> {
 	let model = args.jitter_model.map(|model| match model {
@@ -160,14 +181,14 @@ fn flags(args: &Args) -> anyhow::Result<moq_shaper::Setup> {
 	let jitter_model = moq_shaper::Jitter::named(model, !args.jitter.is_zero(), "--jitter-model")?;
 
 	let profile = moq_shaper::Profile {
-		delay: args.delay,
-		jitter: args.jitter,
+		delay: args.delay.into(),
+		jitter: args.jitter.into(),
 		loss: args.loss,
 		reorder: args.reorder,
 		rate: args.rate.map(|bits_per_second| moq_shaper::Rate {
 			bits_per_second,
 			burst: args.burst,
-			queue: args.queue,
+			queue: args.queue.into(),
 		}),
 	};
 	let config = moq_shaper::Config {
@@ -182,7 +203,10 @@ fn flags(args: &Args) -> anyhow::Result<moq_shaper::Setup> {
 		batch: args
 			.batch
 			.zip(args.batch_window)
-			.map(|(count, window)| moq_shaper::Batch { count, window }),
+			.map(|(count, window)| moq_shaper::Batch {
+				count,
+				window: window.into(),
+			}),
 		..Default::default()
 	};
 	Ok(moq_shaper::Setup {

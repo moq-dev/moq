@@ -45,7 +45,7 @@ check-test *args:
 # Everything `check` verifies besides clippy.
 [positional-arguments]
 lint *args:
-    sh/xtask jobs lint "$@"
+    sh/xtask jobs lint -- "$@"
 
 # Auto-fix clippy/format/shear/sort.
 [positional-arguments]

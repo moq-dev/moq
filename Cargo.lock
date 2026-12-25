@@ -4511,7 +4511,6 @@ name = "moq-shaper"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "clap",
  "humantime",
  "humantime-serde",
  "kio",
@@ -4524,6 +4523,7 @@ dependencies = [
  "str0m",
  "tokio",
  "toml 1.2.3+spec-1.1.0",
+ "usage-rs",
  "workspace-hack",
 ]
 
@@ -9995,12 +9995,12 @@ name = "xtask"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "clap",
  "libc",
  "serde",
  "serde_json",
  "tempfile",
  "toml 1.2.3+spec-1.1.0",
+ "usage-rs",
  "workspace-hack",
 ]
 

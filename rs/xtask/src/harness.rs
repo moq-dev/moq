@@ -13,7 +13,7 @@ use std::{
 	time::{Duration, Instant},
 };
 
-#[derive(clap::Subcommand)]
+#[derive(usage_rs::Subcommands)]
 pub(crate) enum Action {
 	Reserve(ports::Reservation),
 	Release {
@@ -44,21 +44,33 @@ pub(crate) enum Action {
 		path: std::path::PathBuf,
 		fd: i32,
 		pid: u32,
-		#[arg(required = true, trailing_var_arg = true)]
+		#[usage(required, trailing_var_arg, allow_hyphen_values)]
 		command: Vec<String>,
 	},
 	#[cfg(unix)]
 	Spawn {
 		program: String,
-		#[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+		#[usage(trailing_var_arg, allow_hyphen_values)]
 		args: Vec<String>,
 	},
 	#[cfg(unix)]
 	Stop {
 		pid: i32,
-		#[arg(long)]
+		#[usage(long)]
 		force: bool,
 	},
+}
+
+#[derive(usage_rs::Args)]
+pub(crate) struct Args {
+	#[usage(subcommand)]
+	pub(crate) action: Action,
+}
+
+impl Args {
+	pub(crate) fn run(self) -> Result<()> {
+		self.action.run()
+	}
 }
 
 fn listener(pid: u32, port: u16, udp: bool) -> Result<bool> {

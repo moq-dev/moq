@@ -20215,11 +20215,6 @@ rec {
             packageId = "anyhow";
           }
           {
-            name = "clap";
-            packageId = "clap";
-            features = [ "derive" ];
-          }
-          {
             name = "humantime";
             packageId = "humantime";
           }
@@ -20273,6 +20268,10 @@ rec {
           {
             name = "toml";
             packageId = "toml 1.2.3+spec-1.1.0";
+          }
+          {
+            name = "usage-rs";
+            packageId = "usage-rs";
           }
         ];
         devDependencies = [
@@ -64698,11 +64697,6 @@ rec {
             packageId = "anyhow";
           }
           {
-            name = "clap";
-            packageId = "clap";
-            features = [ "derive" ];
-          }
-          {
             name = "libc";
             packageId = "libc";
           }
@@ -64722,6 +64716,10 @@ rec {
           {
             name = "toml";
             packageId = "toml 1.2.3+spec-1.1.0";
+          }
+          {
+            name = "usage-rs";
+            packageId = "usage-rs";
           }
         ];
         devDependencies = [

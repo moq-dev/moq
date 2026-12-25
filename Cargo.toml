@@ -90,7 +90,6 @@ base64 = "0.23"
 bitstream-io = "4.10"
 block2 = "0.6.2"
 bytes = "1"
-clap = { version = "4", features = ["derive"] }
 # CUDA driver bindings for the NVENC/NVDEC path. dlopen'd at runtime
 # (`fallback-dynamic-loading`), so nothing links against libcuda at build time.
 cudarc = { version = "0.19", default-features = false, features = ["driver", "fallback-dynamic-loading", "cuda-12020"] }

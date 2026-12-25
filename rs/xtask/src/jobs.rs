@@ -2,17 +2,29 @@ use crate::run;
 use anyhow::{Context, Result, ensure};
 use std::{env, fs, process::Command, sync::Mutex, thread};
 
-#[derive(clap::Subcommand)]
+#[derive(usage_rs::Subcommands)]
 pub(crate) enum Pool {
 	Check,
 	Test {
-		#[arg(allow_hyphen_values = true)]
-		changed: String,
+		#[usage(trailing_var_arg, allow_hyphen_values)]
+		changed: Vec<String>,
 	},
 	Lint {
-		#[arg(allow_hyphen_values = true)]
+		#[usage(trailing_var_arg, allow_hyphen_values)]
 		args: Vec<String>,
 	},
+}
+
+#[derive(usage_rs::Args)]
+pub(crate) struct Args {
+	#[usage(subcommand)]
+	pub(crate) pool: Pool,
+}
+
+impl Args {
+	pub(crate) fn run(self) -> Result<()> {
+		self.pool.run()
+	}
 }
 
 impl Pool {
@@ -25,6 +37,8 @@ impl Pool {
 				let list = fs::read_to_string(if test { "sh/gh/test.txt" } else { "sh/gh/check.txt" })?;
 				let mut lines: Vec<_> = list.lines().collect();
 				if let Self::Test { changed } = self {
+					ensure!(changed.len() == 1, "jobs test takes exactly one changed-file list");
+					let changed = &changed[0];
 					limit = if let Some(value) = env::var("CHECK_TOOLING_JOBS").ok().filter(|s| !s.is_empty()) {
 						value.parse().context("CHECK_TOOLING_JOBS must be a positive integer")?
 					} else {

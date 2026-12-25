@@ -28,6 +28,17 @@ fn linear() {
 }
 
 #[test]
+fn rejects_privileged_port_requests() {
+	let dir = tempfile::tempdir().unwrap();
+	let mut reservation = request(dir.path());
+	reservation.base = 1023;
+	assert!(reservation.validate().is_err());
+	reservation.base = 4500;
+	reservation.wanted = Some(1023);
+	assert!(reservation.validate().is_err());
+}
+
+#[test]
 fn concurrent() {
 	let dir = tempfile::tempdir().unwrap();
 	let start = std::sync::Barrier::new(2);

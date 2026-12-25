@@ -71,7 +71,7 @@ check:
 # paths the merge gate's `tooling` module matched, those sh/gh/tooling-tests.py
 # picks. Nightly's full gate runs them all.
 test changed="--all":
-    sh/xtask jobs test {{ quote(changed) }}
+    sh/xtask jobs test -- {{ quote(changed) }}
 
 # Run comma-separated recipes in turn, each even when an earlier one fails: `just gh recipes "rs multicast, test drain"`.
 recipes list:
