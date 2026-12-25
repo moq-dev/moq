@@ -67,7 +67,3 @@ Decided 2026-12-07 (maintainer, `/quest-plan` and `/quest-advice` revision):
 `EXT-X-TARGETDURATION` stays twice the segment: segments are whole GOPs, so
 the GOP containing a grid line can stretch one by up to an interval, and
 metadata subscriptions change none of that.
-
-## Closes
-
-- [#10195](https://github.com/moq-dev/moq/issues/10195)

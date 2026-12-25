@@ -9,8 +9,8 @@ name: Dependabot
 # because this job never checks out or executes the pull request's code; it
 # reads the pull request files and runs Quest from main, never from its head.
 #
-# PRs that edit `.github/workflows/` cannot be enqueued by moq-bot (which
-# intentionally lacks `workflows` write permission). Those PRs are classified
+# PRs that edit `.github/workflows/` cannot be enqueued by this job, whose
+# token intentionally omits `workflows` write permission. They are classified
 # before minting any write token and exit cleanly with a writer-handoff notice
 # so a maintainer can run `quest merge <pr> --land <head>` after review.
 #

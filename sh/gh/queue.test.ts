@@ -582,7 +582,7 @@ assert.ok(classifyIndex >= 0 && tokenIndex > classifyIndex && enqueueIndex > tok
 const tokenStep = request.steps[tokenIndex];
 const enqueue = request.steps[enqueueIndex];
 assert.equal(tokenStep.if, "steps.classify.outputs.request_landing == 'true'");
-assert.equal(tokenStep.with["permission-workflows"], undefined, "moq-bot must not hold workflows permission");
+assert.equal(tokenStep.with["permission-workflows"], undefined, "landing token must omit workflows permission");
 assert.equal(enqueue.if, "steps.classify.outputs.request_landing == 'true'");
 // biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
 assert.equal(enqueue.env.PR_HEAD, "${{ github.event.pull_request.head.sha }}");
