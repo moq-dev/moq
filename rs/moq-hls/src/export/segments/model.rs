@@ -746,6 +746,7 @@ fn a_cut_that_loses_its_original_tag_is_caught() {
 		tag: listed.tag.clone(),
 		segment: listed.segment,
 		groups: listed.groups.clone(),
+		broken: listed.broken,
 	}));
 	identity(&live.state.read(), &id, true).unwrap();
 	listed.tag = super::cut(&id.tag, listed.groups.last(), listed.end).into();

@@ -1,6 +1,8 @@
 //! Differential continuity, sibling-tag, named-policy, and short-audio-part tests across the
 //! real exporter and HTTP serving paths.
 
+mod live_edge;
+
 use super::*;
 
 /// A request for `uri`, with an optional `Range` header.

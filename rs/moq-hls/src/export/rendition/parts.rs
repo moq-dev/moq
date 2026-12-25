@@ -117,12 +117,9 @@ impl Rendition {
 	/// pinning the rendition's advertised `PART-TARGET` before its first cut.
 	pub(crate) fn known_playlist_target(&self) -> Option<Duration> {
 		let estimate = Duration::from_secs_f64(self.part_step().as_secs_f64() / 0.9);
-		Some(
-			self.part_target
-				.get()
-				.copied()
-				.map_or(estimate, |target| target.max(estimate)),
-		)
+		let (PartTarget::AtLeast(target) | PartTarget::Fixed(target)) =
+			*self.part_target.lock().expect("part target lock poisoned");
+		Some(target.max(estimate))
 	}
 
 	pub(crate) fn last_part(&self) -> Option<(u64, usize)> {
@@ -230,7 +227,7 @@ impl Rendition {
 					let Some(current) = edge.filter(|at| at.0 == msn).map(|at| at.1) else {
 						return Poll::Pending;
 					};
-					let target = self.part_target.get().copied().unwrap_or_else(|| self.part_step());
+					let target = self.part_target().unwrap_or_else(|| self.part_step());
 					let future = (Duration::from_secs(self.target_duration).as_secs_f64() / target.as_secs_f64()).ceil()
 						as usize;
 					if n > current.saturating_add(future.max(1)) {
@@ -366,12 +363,25 @@ impl kio::Task for Watch {
 			next.open = Some(open.segment);
 		}
 		for key in wanted {
-			let previous = prior.cuts.get(&key).filter(|_| prior.resets == window.resets).cloned();
+			// A relabel changes no bytes, so a whole cut keeps its parts even once its media is gone.
+			// One still cutting starts over, as its reader is keyed by the old label.
+			let relabeled = || {
+				prior
+					.entry(&key.0, &key.1, key.2, key.3)
+					.filter(|entry| matches!(entry, Entry::Whole(_)))
+			};
+			let previous = prior
+				.cuts
+				.get(&key)
+				.or_else(relabeled)
+				.filter(|_| prior.resets == window.resets)
+				.cloned();
 			let entry = self.advance(&rendition, waiter, &key, previous);
 			if let Some(first) = entry.parts().first()
 				&& first.duration >= rendition.part_step()
 			{
-				let _ = rendition.part_target.set(first.duration);
+				let mut target = rendition.part_target.lock().expect("part target lock poisoned");
+				target.fix(first.duration);
 			}
 			next.cuts.insert(key, entry);
 		}

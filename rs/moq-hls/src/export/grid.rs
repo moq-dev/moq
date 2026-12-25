@@ -311,9 +311,10 @@ impl Grid {
 		self.open.as_ref().map(|open| (open.segment, &open.groups, open.whole))
 	}
 
-	/// The `EXTINF` start of the open segment, for deciding whether a predecessor already covered it.
+	/// Where the open segment's first group starts, for deciding whether a predecessor already
+	/// covered it. Its `EXTINF` can start earlier, at its line, but no media fills that time.
 	pub fn open_start(&self) -> Option<Timestamp> {
-		self.open.as_ref().map(|open| self.start(open.segment, open.pts))
+		self.open.as_ref().map(|open| open.pts)
 	}
 
 	/// The groups of the open segment so far.

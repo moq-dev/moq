@@ -114,6 +114,8 @@ pub(crate) struct Open {
 	pub segment: u64,
 	/// Its groups so far, by start.
 	pub groups: super::grid::Groups,
+	/// It will be listed starting a new discontinuity.
+	pub broken: bool,
 }
 
 /// What became of an [`Open`] segment, as [`Producer::poll_open`] finds it.

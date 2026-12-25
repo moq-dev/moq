@@ -497,17 +497,50 @@ fn target_duration(length: Duration) -> u64 {
 
 /// Round a decode step up to the next whole frame. Without a known frame cadence
 /// (including variable-duration audio packets), the first cut fixes the target.
-fn part_target(interval: Duration, rate: Option<f64>) -> Arc<std::sync::OnceLock<Duration>> {
-	let target = std::sync::OnceLock::new();
+fn part_target(interval: Duration, rate: Option<f64>) -> Arc<Mutex<PartTarget>> {
+	let mut target = PartTarget::AtLeast(Duration::ZERO);
 	if let Some(rate) = rate.filter(|r| r.is_finite() && *r > 0.) {
 		let step = grid::part_step(grid::segment_length(interval)).as_secs_f64();
 		let parts = (step * rate).ceil().max(1.0);
 		let duration_secs = ((parts + 1.0) / rate).min(parts / rate / 0.9);
 		if let Ok(duration) = Duration::try_from_secs_f64(duration_secs) {
-			let _ = target.set(duration);
+			target.fix(duration);
 		}
 	}
-	Arc::new(target)
+	Arc::new(Mutex::new(target))
+}
+
+/// The `EXT-X-PART-INF:PART-TARGET` of one playlist URI, which a replacement shares with its
+/// predecessor (see [`Rendition::after`]).
+#[derive(Clone, Copy)]
+enum PartTarget {
+	/// Nothing is cut or stated yet. A replacement declared at least this much for its own parts.
+	AtLeast(Duration),
+	/// Stated by the playlist, so it never changes.
+	Fixed(Duration),
+}
+
+impl PartTarget {
+	fn get(self) -> Option<Duration> {
+		match self {
+			Self::AtLeast(_) => None,
+			Self::Fixed(target) => Some(target),
+		}
+	}
+
+	/// Raise what a target not fixed yet will be at least.
+	fn raise(&mut self, declared: Duration) {
+		if let Self::AtLeast(floor) = self {
+			*floor = declared.max(*floor);
+		}
+	}
+
+	/// Fix the target to fit a part of `duration`, unless it is already fixed.
+	fn fix(&mut self, duration: Duration) {
+		if let Self::AtLeast(floor) = *self {
+			*self = Self::Fixed(floor.max(duration));
+		}
+	}
 }
 
 /// Refuse a container whose groups have no defined place on the segment grid.
@@ -538,7 +571,7 @@ pub(crate) struct Handoff {
 	next: u64,
 	/// Its `EXT-X-TARGETDURATION`, which a replacement serving the same playlist URI keeps.
 	target_duration: u64,
-	part_target: Arc<std::sync::OnceLock<Duration>>,
+	part_target: Arc<Mutex<PartTarget>>,
 	/// The retired identity, whose lineage the replacement takes (see [`Rendition::after`]).
 	retired: Arc<Rendition>,
 	/// It lists or still waits to list a segment, which the replacement keeps listing.
@@ -710,7 +743,7 @@ pub struct Rendition {
 	/// [`grid::segment_length`]).
 	segment: Duration,
 	/// Fixed `EXT-X-PART-INF:PART-TARGET` for this playlist URI.
-	part_target: Arc<std::sync::OnceLock<Duration>>,
+	part_target: Arc<Mutex<PartTarget>>,
 	/// The [tag](segments::tag) of the media track numbered on [`interval`](Self::interval)'s
 	/// grid and muxed under this config, in every segment URL.
 	tag: Arc<str>,
@@ -992,6 +1025,11 @@ impl Rendition {
 		grid::part_step(self.segment)
 	}
 
+	/// The part target the playlist states, once fixed.
+	fn part_target(&self) -> Option<Duration> {
+		self.part_target.lock().expect("part target lock poisoned").get()
+	}
+
 	/// The advertised bitrate in bits per second, for the master playlist `BANDWIDTH` attribute
 	/// and the DASH `bandwidth`: the catalog's bitrate, else for video what its coded size typically
 	/// costs ([`VideoConfig::expected_bitrate`]), else a per-kind default. An undeclared one never
@@ -1248,12 +1286,22 @@ impl Rendition {
 		};
 		// The playlist URI stays the same, so it keeps its target duration (RFC 8216 6.2.1).
 		self.target_duration = handoff.target_duration;
-		self.part_target = handoff.part_target.clone();
 		let start = handoff.next;
 		let mut lineage = handoff.retired.lineage_mut().take();
 		if handoff.lists {
 			lineage.push(handoff.retired.clone());
 		}
+		// It keeps its part target too, so the two share one. If it isn't fixed yet, what this
+		// catalog declares must fit, and so must the parts a predecessor still lists, whose length
+		// only its first cut tells.
+		if let Some(declared) = self.part_target() {
+			let mut shared = handoff.part_target.lock().expect("part target lock poisoned");
+			match lineage.is_empty() {
+				true => shared.fix(declared),
+				false => shared.raise(declared),
+			}
+		}
+		self.part_target = handoff.part_target.clone();
 		self.claim = kio::Producer::new(Claim {
 			start,
 			// A group still to be placed has no number yet, so it leaves `start` at zero.
@@ -2017,7 +2065,7 @@ impl Rendition {
 			})
 		});
 		#[cfg(feature = "server")]
-		let previous_tag = rows.last().map(|(_, row)| row.tag.clone());
+		let leads = rows.is_empty();
 		let segments = rows
 			.into_iter()
 			.map(|(map, s)| {
@@ -2060,9 +2108,7 @@ impl Rendition {
 					segment: open.segment,
 					tag: open.tag.to_string(),
 					map: None,
-					discontinuity: previous_tag
-						.as_ref()
-						.is_some_and(|previous| previous.as_ref() != open.tag.as_ref()),
+					discontinuity: !leads && open.broken,
 					parts: index.get(&generation, &open.tag, open.segment, &open.groups, false),
 				})
 		};
@@ -2073,7 +2119,7 @@ impl Rendition {
 			segments,
 			finished,
 			generation,
-			part_target: self.part_target.get().copied(),
+			part_target: self.part_target(),
 			hold_back: None,
 			#[cfg(feature = "server")]
 			open,
@@ -3995,11 +4041,7 @@ impl Follow {
 			return None;
 		}
 		if let (Some(covered), Some(start)) = (claim.covered, self.grid.open_start())
-			&& let Some(delta) = covered
-				.checked_sub(start)
-				.ok()
-				.and_then(|timestamp| Duration::try_from(timestamp).ok())
-			&& delta > rendition.segment / grid::SLACK
+			&& super::span(covered).saturating_sub(super::span(start)) > rendition.segment / grid::SLACK
 		{
 			return None;
 		}
@@ -4039,6 +4081,7 @@ impl Follow {
 			tag: self.tag.clone(),
 			segment,
 			groups,
+			broken: self.broken,
 		})
 	}
 
