@@ -131,7 +131,7 @@ export interface ConnectionProps {
  *
  * The loop reconnects for as long as a handle holds it, so an outage of any length recovers
  * on its own. A failure before a URL's first session is admitted, such as an auth rejection or an
- * unreachable relay, stops the loop and retires the shared connection so the next handle dials
+ * unreachable relay but not a `TooManyRequests` close, stops the loop and retires the shared connection so the next handle dials
  * fresh. {@link retry} dials again, as a browser page does once each time it comes back online or
  * into view; a new URL on this handle starts another key. A close after admission, `Expired` included, redials with
  * backoff, so renewed `tokens` recover. {@link closed} settles only when this handle is released.
@@ -181,7 +181,7 @@ export class Connection {
 	/**
 	 * The failure that stopped retrying the current URL, or undefined while the loop is live.
 	 *
-	 * Set on a failure before the URL's first session is admitted, when a private retry window expires, or when {@link versions} names
+	 * Set on a failure before the URL's first session is admitted (other than a `TooManyRequests` close), when a private retry window expires, or when {@link versions} names
 	 * one this build cannot offer. Cleared when the URL is cleared, the handle is disabled, a
 	 * new URL or version list starts another key, or {@link retry} dials again, which a browser page
 	 * coming back online or into view does once after a failed first connection.

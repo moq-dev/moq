@@ -6,7 +6,7 @@
  */
 
 import { Duration } from "@moq/clock";
-import { RefusedRedirect } from "../error.ts";
+import { busy, RefusedRedirect } from "../error.ts";
 import { type Endpoint, isLocal, parse, sameHost } from "./endpoint.ts";
 import type { Transport } from "./transport.ts";
 
@@ -146,8 +146,8 @@ function schemeTier(scheme: string): number {
 	}
 }
 
-/** Before the first successful session, even a dial failure is terminal. @internal */
-export function afterDial(established: boolean, redirectFailed: boolean) {
-	if (!established) return "stop";
+/** Before the first successful session, even a dial failure is terminal, unless the peer is busy. @internal */
+export function afterDial(established: boolean, redirectFailed: boolean, err: unknown) {
+	if (!established) return busy(err) ? "retry" : "stop";
 	return redirectFailed ? "fallback" : "retry";
 }

@@ -51,12 +51,16 @@ async fn close_by(session: moq_net::Session, deadline: kio::clock::Instant) -> R
 ///
 /// An address no backend of `client` can dial never works. A status the peer actually sent
 /// is its answer, not this address's, so unless it invites another attempt it settles the
-/// walk. An in-band code with no [`crate::ConnectError`], such as `EXPIRED_AUTH_TOKEN`, walks
+/// walk. A peer [out of capacity](moq_net::Error::busy) is retried even before the first
+/// session. An in-band code with no [`crate::ConnectError`], such as `EXPIRED_AUTH_TOKEN`, walks
 /// on like any other failure: settling it too would read the error's kind. Nothing else about
 /// the error's kind matters.
 fn verdict(client: &Client, url: &url::Url, err: &Error) -> Verdict {
 	if client.dialable(url).is_err() {
 		return Verdict::Unusable;
+	}
+	if err.busy() {
+		return Verdict::Busy;
 	}
 	match err
 		.status()
@@ -84,7 +88,7 @@ fn auth_error(err: &Error) -> moq_net::Error {
 /// the policy applies them. Until the peer has accepted a session's credential or drained a
 /// session with a GOAWAY (or, on moq-lite 03/04, which never answer the credential, a session
 /// stayed up past `healthy`), a failed dial or a closed session ends the connection instead
-/// of retrying.
+/// of retrying, unless the peer closed it for lack of capacity ([`moq_net::Error::busy`]).
 #[derive(Clone, Debug, usage_rs::Args, serde::Serialize, serde::Deserialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(default, deny_unknown_fields)]
@@ -1178,7 +1182,8 @@ impl std::fmt::Debug for Connection {
 /// before establishing it (the peer accepts its credential or drains it with a GOAWAY, or, on
 /// moq-lite 03/04, which never answer it, it stays up 1s), and is never retried, even with
 /// [`Credentials::Dials`](crate::client::Credentials::Dials): call [`Client::connect`] again. Only an established session
-/// reconnects.
+/// reconnects, except that a peer closing for lack of capacity ([`moq_net::Error::busy`]) is
+/// redialed on the backoff until it admits the session or [`Backoff::timeout`] runs out.
 ///
 /// Clones share the dial: dropping the last, or [`abort`](Self::abort), cancels it. The handles it exposes are the
 /// [`Connection`]'s own, so tracks can reserve bandwidth and a watcher can read progress while
@@ -3187,6 +3192,10 @@ mod tests {
 			Verdict::Retry
 		);
 		assert_eq!(verdict(Error::MoqNet(moq_net::Error::Expired)), Verdict::Retry);
+		assert_eq!(
+			verdict(Error::MoqNet(moq_net::SessionError::TooManyRequests.into())),
+			Verdict::Busy
+		);
 		assert_eq!(verdict(Error::NoBackend("none")), Verdict::Retry);
 		let unknown = url("moqz://localhost/");
 		{

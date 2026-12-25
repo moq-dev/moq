@@ -376,10 +376,8 @@ async fn explicit_auth_server_refusal_counts_once() {
 	server.await.unwrap();
 }
 
-/// `moq auth serve` at its cap: every transport reports the limit rather than a bad credential, and
-/// the refusals count apart.
-#[tokio::test]
-async fn a_session_limit_is_refused_as_too_many_requests() {
+/// `moq auth serve` admitting one session per address, at the returned URL while the tasks run.
+async fn one_session_auth() -> (url::Url, tokio::task::JoinSet<std::io::Result<()>>) {
 	// The auth server bounds its grants by the wall clock, over real sockets.
 	kio::clock::host_time();
 	let mut policy = moq_auth::serve::Policy::default();
@@ -392,10 +390,18 @@ async fn a_session_limit_is_refused_as_too_many_requests() {
 	let auth_url = format!("http://{}/", listener.local_addr().unwrap());
 	let mut tasks = tokio::task::JoinSet::new();
 	tasks.spawn(async move { axum::serve(listener, server.router()).await });
+	(auth_url.parse().unwrap(), tasks)
+}
+
+/// `moq auth serve` at its cap: every transport reports the limit rather than a bad credential, and
+/// the refusals count apart.
+#[tokio::test]
+async fn a_session_limit_is_refused_as_too_many_requests() {
+	let (auth_url, _tasks) = one_session_auth().await;
 
 	let dir = tempfile::tempdir().unwrap();
 	let mut config = config(dir.path(), true);
-	config.auth.url = Some(auth_url.parse().unwrap());
+	config.auth.url = Some(auth_url);
 	config.stats.mode = Some(moq_relay::stats::Mode::Full);
 	let relay = start(config).await;
 	let dial = async |url: String| {
@@ -442,6 +448,72 @@ async fn a_session_limit_is_refused_as_too_many_requests() {
 		.map(|(_, presence)| presence.sessions_refused.limit)
 		.sum();
 	assert_eq!(refused, 4);
+	relay.stop().await;
+}
+
+/// A first connect past the relay's session limit waits its turn on the backoff, then serves once
+/// the session holding the place leaves. A moq-lite-02 dial is refused during its own handshake.
+#[tokio::test]
+async fn a_first_connect_past_the_limit_retries_until_a_place_opens() {
+	let (auth_url, _tasks) = one_session_auth().await;
+
+	let dir = tempfile::tempdir().unwrap();
+	let mut config = config(dir.path(), false);
+	config.auth.url = Some(auth_url);
+	let relay = start(config).await;
+	let url: url::Url = format!("https://{}/room", relay.quic).parse().unwrap();
+
+	let mut refused = 0;
+	for version in ["moq-lite-02", "moq-lite-06", "moq-lite-07"] {
+		let holder = client().with_subscriber(moq_tokio::origin::spawn());
+		// The previous round's session may still hold the place.
+		let holder = kio::clock::timeout(TIMEOUT, holder.with_reconnect(true).connect(url.clone()))
+			.await
+			.expect("connect timeout")
+			.unwrap();
+		refused = refused.max(relay.refused("limit").await);
+
+		let mut config = moq_tokio::connect::Config::default();
+		config.version = vec![version.parse().unwrap()];
+		config.tls.insecure = Some(true);
+		config.websocket.enabled = Some(false);
+		config.bind = Some("127.0.0.1:0".parse().unwrap());
+		let waiting = config.init(Default::default()).unwrap();
+		let waiting = waiting.with_subscriber(moq_tokio::origin::spawn()).connect(url.clone());
+		let monitor = waiting.monitor();
+		let connecting = tokio::spawn(async move { waiting.await });
+		// Two refusals: the second proves a redial.
+		let (mut revision, mut offline) = (0, 0);
+		while offline < 2 {
+			let state = kio::clock::timeout(TIMEOUT, monitor.lifecycle_changed(revision))
+				.await
+				.expect("the refused client stopped redialing")
+				.unwrap();
+			revision = state.lifecycle_revision;
+			let moq_tokio::connection::Phase::Connecting { failure, .. } = state.phase else {
+				panic!("{version}: {:?}", state.phase)
+			};
+			let Some(failure) = failure else { continue };
+			assert!(
+				matches!(
+					failure,
+					moq_tokio::Error::MoqNet(moq_net::Error::Session(moq_net::SessionError::TooManyRequests))
+				),
+				"{version}: {failure:?}"
+			);
+			offline += 1;
+		}
+		assert!(relay.refused("limit").await >= refused + 2, "{version}");
+
+		drop(holder);
+		let admitted = kio::clock::timeout(TIMEOUT, connecting)
+			.await
+			.expect("no place opened")
+			.unwrap()
+			.unwrap();
+		drop(admitted);
+		refused = relay.refused("limit").await;
+	}
 	relay.stop().await;
 }
 

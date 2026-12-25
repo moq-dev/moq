@@ -523,6 +523,88 @@ test("a first session refused before its credential is accepted stops the URL, e
 	}
 });
 
+// `live` closes a session that connected; `setup` rejects the handshake itself, which a `moql`
+// dial finishes only once the server answers its SETUP.
+for (const phase of ["live", "setup"] as const) {
+	// A relay that closes each session with the next of `codes`, then accepts.
+	const closing = (codes: SessionCode[]) => {
+		const dials = new Signal(0);
+		stubTransport(function StubWebTransport(target: string | URL) {
+			const code = codes[dials.peek()];
+			dials.update((n) => n + 1);
+			if (code === undefined) {
+				const pair = createMockTransportPair(Lite.ALPN_06);
+				void accept(pair.server, new URL(target));
+				return pair.client;
+			}
+			const pair = createMockTransportPair(phase === "live" ? Lite.ALPN_06 : "");
+			void settle().then(() => pair.server.close({ closeCode: code, reason: "refused" }));
+			return pair.client;
+		});
+		return dials;
+	};
+	const busy = SessionCode.TooManyRequests;
+	const load = (timeout: Duration | null) =>
+		new Reload({
+			url: new URL("https://example.com/"),
+			websocket: { enabled: false },
+			backoff: { initial: Duration.millis(100), multiplier: 1, timeout },
+		});
+
+	test(`a first connect over capacity (${phase}) retries until a slot opens`, async () => {
+		using clock = manual();
+		const dials = closing([busy, busy, busy]);
+		const reload = load(null);
+		const statuses: string[] = [];
+		const unsubscribe = reload.status.subscribe((status) => statuses.push(status));
+		try {
+			const waited = await elapse(clock, () => dials.peek() === 4);
+			// Three jittered waits of 25 to 100 ms each.
+			expect(waited).toBeGreaterThanOrEqual(75);
+			await clock.drive(waitFor(reload.established, (established) => established !== undefined));
+			// No refused session read as connected.
+			const refused = statuses.slice(0, statuses.indexOf("connected"));
+			expect(refused.filter((status) => status === "connecting")).toHaveLength(4);
+			expect(reload.error.peek()).toBeUndefined();
+		} finally {
+			unsubscribe();
+			reload.close();
+		}
+	});
+
+	test(`a first connect that stays over capacity (${phase}) stops at the retry window`, async () => {
+		using clock = manual();
+		const dials = closing(Array(100).fill(busy));
+		const reload = load(Duration.millis(500));
+		try {
+			await elapse(clock, () => reload.error.peek() !== undefined);
+			expect((reload.error.peek() as SessionError).code).toBe(busy);
+			const stopped = dials.peek();
+			expect(stopped).toBeGreaterThan(1);
+			await clock.advance(Duration.millis(1000));
+			expect(dials.peek()).toBe(stopped);
+		} finally {
+			reload.close();
+		}
+	});
+
+	for (const name of ["Unauthorized", "MalformedAuthToken", "Expired"] as const) {
+		test(`a first connect refused with ${name} (${phase}) stops, even after one over capacity`, async () => {
+			using clock = manual();
+			const dials = closing([busy, SessionCode[name]]);
+			const reload = load(null);
+			try {
+				await elapse(clock, () => reload.error.peek() !== undefined);
+				expect((reload.error.peek() as SessionError).code).toBe(SessionCode[name]);
+				await clock.advance(Duration.millis(1000));
+				expect(dials.peek()).toBe(2);
+			} finally {
+				reload.close();
+			}
+		});
+	}
+}
+
 test("a first session dropped right after the peer accepted its credential redials", async () => {
 	using clock = manual();
 	const dials = new Signal(0);

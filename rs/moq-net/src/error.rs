@@ -524,6 +524,14 @@ impl Error {
 		}
 	}
 
+	/// Whether the peer closed the session only for lack of capacity
+	/// ([`SessionError::TooManyRequests`]), so the same dial may succeed once some frees up. A
+	/// reconnect policy backs off on it even before its first session. Mirrors `busy` in
+	/// `js/net/src/error.ts`.
+	pub fn busy(&self) -> bool {
+		matches!(self, Self::Session(SessionError::TooManyRequests))
+	}
+
 	/// Whether asking again may succeed, on this route or another.
 	pub(crate) fn retryable(&self) -> bool {
 		self.retry() != Retry::Never

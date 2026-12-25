@@ -72,7 +72,8 @@ class Client:
 
     Entering returns once the first session is established. It raises the first dial's
     error instead, such as ``moq.Error.Connect`` or a relay refusing the credential
-    (see ``moq.is_auth``), and never retries it: enter again to retry.
+    (see ``moq.is_auth``), and never retries it: enter again to retry. Only a relay out of
+    capacity (``TOO_MANY_REQUESTS``) is retried with backoff.
 
     Once established, the session reconnects with backoff when the transport drops, and
     broadcasts consumed through it ride out the gap. Pass ``once=True`` for a one-shot

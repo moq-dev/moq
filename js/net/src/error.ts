@@ -536,6 +536,17 @@ export function retry(err: unknown): Retry {
 }
 
 /**
+ * Whether the session closed only for lack of capacity, at the peer or at our own cap
+ * ({@link SessionCode | SessionCode.TooManyRequests}), so the same dial may succeed once some frees
+ * up. The reconnect loop backs off on it even before its first session. Mirrors the Rust `Error::busy`.
+ *
+ * @internal
+ */
+export function busy(err: unknown): boolean {
+	return err instanceof Session && err.code === SessionCode.TooManyRequests;
+}
+
+/**
  * A group was created at a start its track declared skipped.
  *
  * A skip says the start will never be produced, so it is final. See the group producer's

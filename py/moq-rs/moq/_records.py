@@ -343,8 +343,8 @@ def _track_info(info: TrackInfo | None) -> MoqTrackInfo | None:
 class Backoff:
     """Retry pacing for the automatic reconnect.
 
-    It paces only redials of an established session: the first connect raises its error
-    rather than retrying.
+    It paces redials of an established session, and of a first connect the relay closed with
+    ``TOO_MANY_REQUESTS``: any other first connect raises its error rather than retrying.
 
     The delay starts at ``initial``, multiplies by ``multiplier`` after each failed
     attempt, and caps at ``max``; ``max_unlimited=True`` lifts the cap instead. After

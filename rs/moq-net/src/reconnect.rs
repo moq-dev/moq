@@ -16,7 +16,9 @@
 //! version with an answer waits for it however long the session stays up. A failed walk,
 //! or a session closed before then, ends the policy
 //! with [`Action::Done`] carrying that error rather than retrying, so a setup mistake
-//! surfaces at once instead of looping. That covers a peer that refuses the session right
+//! surfaces at once instead of looping. Only a peer closing for lack of capacity
+//! ([`Error::busy`]) is retried under [`Backoff`] before then, establishing nothing. Failing
+//! fast covers a peer that refuses the session right
 //! after connecting, as a relay rejecting a token on moq-lite 03 or later does. A client
 //! started before its peer is reachable therefore exits, for its supervisor or app to
 //! restart. Once a session has been established, a later failure backs off and retries
@@ -73,7 +75,8 @@ const PROBE_MAX: Duration = Duration::from_secs(300);
 /// When to redial after a failure and when to give up.
 ///
 /// Retries start after the first established session unless enabled earlier
-/// with [`Reconnect::with_retry_from_startup`].
+/// with [`Reconnect::with_retry_from_startup`], or the peer closes for lack of capacity
+/// ([`Error::busy`]).
 ///
 /// A session is established once the peer accepts the connection credential or drains the
 /// session with a GOAWAY, or, on a version with no answer to the credential (moq-lite
@@ -255,6 +258,7 @@ impl Target for Url {
 /// and the peer's answer rather than the error's kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "test-support", derive(Hash))]
 pub enum Verdict {
 	/// This address failed; try the next, then back off and retry.
 	Retry,
@@ -264,6 +268,9 @@ pub enum Verdict {
 	/// The peer's answer for every address, such as an HTTP 404: stop the walk, then
 	/// back off and retry.
 	Settled,
+	/// The peer lacks the capacity for now ([`Error::busy`]): as [`Self::Retry`], but the walk
+	/// retries even before the first session.
+	Busy,
 }
 
 /// A failure the policy itself decides on.
@@ -487,10 +494,11 @@ struct Core<A, E, S, P, D, C> {
 	retry: Retry<E>,
 	redirects: Redirects,
 	phase: Phase<S, P, D>,
-	/// The latest failure of the walk under way that a retry may repair.
-	walk: Option<E>,
+	/// The latest failure of the walk under way that a retry may repair, with [`Verdict::Busy`]
+	/// once any address was busy, else [`Verdict::Retry`].
+	walk: Option<(E, Verdict)>,
 	/// Whether any session was established: [`Action::Established`] was reported for it. Until
-	/// then, a failed walk or a closed session ends the policy by default.
+	/// then, a failed walk or a closed session ends the policy by default, unless the peer was busy.
 	established: bool,
 	/// A [`handover`](Self::handover) waiting on the dial in flight to establish its session, or
 	/// on a predecessor still draining, so one successor is dialed at a time. A dial that starts
@@ -1403,7 +1411,13 @@ where
 			// the peer's other addresses, and a later transport failure would overwrite the
 			// real reason.
 			Verdict::Settled => return self.walk_failed(now, err, verdict),
-			Verdict::Retry => self.walk = Some(err.clone()),
+			Verdict::Retry | Verdict::Busy => {
+				let verdict = match self.walk {
+					Some((_, Verdict::Busy)) => Verdict::Busy,
+					_ => verdict,
+				};
+				self.walk = Some((err.clone(), verdict));
+			}
 			Verdict::Unusable => {}
 		}
 		tracing::debug!(peer = %ShownPeer(self.io.url(&self.targets[index])), %err, "address unreachable");
@@ -1415,7 +1429,7 @@ where
 
 		// One unusable target must not turn another target's transient failure terminal.
 		match self.walk.take() {
-			Some(transient) => self.walk_failed(now, transient, Verdict::Retry),
+			Some((transient, verdict)) => self.walk_failed(now, transient, verdict),
 			None => self.walk_failed(now, err, Verdict::Unusable),
 		}
 	}
@@ -1428,9 +1442,9 @@ where
 		self.walk = None;
 		// Otherwise a walk fails fast until a session was established: a peer that never
 		// accepted one is more likely misconfigured (an unknown host, an untrusted certificate,
-		// no version in common) than restarting, and only the caller can fix that.
-		// After that, every failure retries, whatever its kind.
-		if verdict == Verdict::Unusable || self.config.once || self.fail_fast() {
+		// no version in common) than restarting, and only the caller can fix that. A busy one
+		// is configured right and frees up. After that, every failure retries, whatever its kind.
+		if verdict == Verdict::Unusable || self.config.once || (self.fail_fast() && verdict != Verdict::Busy) {
 			return self.done(Err(err));
 		}
 		self.queue.push_back(Change::Retrying(err.clone()));
@@ -1619,6 +1633,7 @@ where
 
 	/// The live session closed with `err`.
 	fn closed(&mut self, now: Instant, err: Error, healthy: bool, url: Option<&Url>) {
+		let busy = err.busy();
 		let err = E::from(err);
 		self.failure = Some(err.clone());
 		// Connecting once, the session ending ends the policy with its close reason.
@@ -1628,9 +1643,9 @@ where
 		// Until a session was established, a close ends the policy as a failed walk does. It
 		// is how a peer refuses a session that is already live, such as a rejected credential
 		// on moq-lite 03 or later, closed before the peer's SETUP or AUTH_OK; redialing would
-		// offer the same credential forever. No error kind is read, and as for a refused dial,
-		// tokens replaced since change nothing.
-		if self.fail_fast() {
+		// offer the same credential forever. Only a busy peer, which judged no credential, is
+		// retried, and as for a refused dial, tokens replaced since change nothing.
+		if self.fail_fast() && !busy {
 			return self.done(Err(err));
 		}
 

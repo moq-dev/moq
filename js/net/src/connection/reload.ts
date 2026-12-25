@@ -4,7 +4,7 @@ import type * as Announce from "../announced.ts";
 import { Handle as AuthHandle } from "../auth.ts";
 import { ended, revision } from "../auth_session.ts";
 import { Allocator, reserved, Viewers } from "../bandwidth.ts";
-import { ConnectTimeout, error, reason } from "../error.ts";
+import { busy, ConnectTimeout, error, reason } from "../error.ts";
 import * as Path from "../path.ts";
 import { untilAborted } from "../util/abort.ts";
 import { Follow, Observed } from "../util/observed.ts";
@@ -85,7 +85,8 @@ type Signed = { tokens: readonly string[]; left: Duration | null } | Extract<Ans
  * {@link Backoff.healthy} establishes it too; a version with an answer waits for it however long
  * the session stays up. An attempt failing, or a session closing sooner, stops that
  * URL with its error. That covers a relay refusing a live session, as it does a rejected token
- * on moq-lite 03 or later. After that, every failure is retried,
+ * on moq-lite 03 or later. Only a relay closing with `TooManyRequests`, out of capacity rather
+ * than judging the credential, is retried before then. After that, every failure is retried,
  * including an attempt that outlives the connect `timeout`, until
  * {@link Backoff.timeout} runs out, whatever the error, an auth rejection included; only a
  * refused GOAWAY redirect stops the current URL sooner. A new URL or a disable/re-enable starts another sequence.
@@ -265,7 +266,7 @@ export type ReloadStatus = "connecting" | "connected" | "disconnected";
  *
  * The first attempt for a URL fails fast instead: until a session to it was established (see
  * {@link Backoff}), a failed attempt or a closed session sets {@link Reload.error}
- * rather than retrying, so a setup mistake such as an
+ * rather than retrying, unless the relay is out of capacity, so a setup mistake such as an
  * untrusted certificate or no version in common surfaces at once. A page opened before its
  * relay is reachable therefore stays disconnected until a new URL or a disable/re-enable,
  * {@link Dials} included.
@@ -441,7 +442,7 @@ export class Reload {
 
 	// The configured href a session's peer accepted the credential of or drained with a GOAWAY,
 	// or a moq-lite-03/04 session stayed up past the healthy bar for. Until it matches, a failed
-	// attempt or a closed session gives up rather than retrying. Kept across a page hide/show and a disable/re-enable, which
+	// attempt or a closed session gives up rather than retrying, unless the peer is busy. Kept across a page hide/show and a disable/re-enable, which
 	// resume a URL that worked.
 	#establishedHref: string | undefined;
 
@@ -865,8 +866,8 @@ export class Reload {
 					if (ended === null || ended instanceof Error) {
 						// Until a session was established, a close stops the URL as a failed attempt
 						// does: it is how a relay refuses a live session before accepting its credential.
-						// No error kind is read.
-						if (this.#establishedHref !== href) {
+						// Only a busy relay, which judged no credential, is retried.
+						if (this.#establishedHref !== href && !busy(ended)) {
 							console.warn(`connection closed, not retrying: ${ended ? reason(ended) : "no error"}`);
 							current = undefined;
 							this.#serve(undefined);
@@ -956,7 +957,7 @@ export class Reload {
 
 				// Attempts fail fast until a session was established: a URL whose peer never accepted
 				// one is more likely misconfigured than restarting, and only the app can fix that.
-				const action = afterDial(this.#establishedHref === href, redirectFailed);
+				const action = afterDial(this.#establishedHref === href, redirectFailed, err);
 				if (action === "stop") {
 					console.warn("connection failed, not retrying:", err);
 					this.#giveUp(error(err), "page");

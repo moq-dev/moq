@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { StreamError as QmuxStreamError } from "@moq/qmux";
 import {
+	busy,
 	controlTimeout,
 	Dropped,
 	FrameTooLarge,
@@ -115,6 +116,15 @@ test("retry separates a failed delivery from a verdict", () => {
 	]) {
 		expect([err.message, retry(err)]).toEqual([err.message, Retry.Same]);
 	}
+	// What a request asks of a busy peer's session is no different from any other close.
+	const over = new SessionError(SessionCode.TooManyRequests);
+	expect([retry(over), busy(over)]).toEqual([Retry.Same, true]);
+	for (const code of [SessionCode.Unauthorized, SessionCode.MalformedAuthToken, SessionCode.Expired]) {
+		expect(busy(new SessionError(code))).toBe(false);
+	}
+	// The stream registry reads 0x7 as something else.
+	expect(busy(new StreamError(0x7 as StreamCode))).toBe(false);
+	expect(busy(null)).toBe(false);
 	expect(retry(new StreamError(StreamCode.Unroutable))).toBe(Retry.Reroute);
 	for (const err of [
 		new NotFound("broadcast"),

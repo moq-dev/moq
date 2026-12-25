@@ -472,6 +472,17 @@ fn witnesses(mut start: Connection, restart: Restart, dials: bool) {
 	start.dial(dials);
 	assert_eq!(start.clone().walk(&[Failed]), [Write::Done]);
 	assert_eq!(start.clone().walk(&[Timeout, Poll, Poll]), [Write::Done]);
+	for (refusal, write) in [
+		(&[FailedBusy][..], Write::Retrying),
+		(&[CONNECT, CloseBusy(0), Poll], Write::Offline),
+	] {
+		let mut busy = start.clone();
+		assert_eq!(busy.walk(refusal), [write]);
+		busy.walk(&[Poll, Backoff]);
+		busy.dial(dials);
+		assert_eq!(busy.clone().walk(&[Failed]), [Write::Done]);
+		assert_eq!(busy.walk(&[CONNECT, Accept, Poll]), [Write::Established(0)]);
+	}
 	assert_eq!(start.clone().walk(&[CONNECT, Healthy, Close(0), Poll]), [Write::Done]);
 	assert_eq!(
 		start.clone().walk(&[CONNECT, Goaway(0, REFUSED), Poll, Poll]),

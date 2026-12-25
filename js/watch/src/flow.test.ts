@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import * as Catalog from "@moq/hang/catalog";
 import { explore } from "../../common/bfs.ts";
 import { afterDial } from "../../net/src/connection/goaway.ts";
+import { SessionCode, SessionError } from "../../net/src/error.ts";
 import { choose as audio } from "./audio/selection.ts";
 import { audioStalled, hasTail, status, videoBuffering, videoEnabled } from "./flow.ts";
 import { indicators } from "./ui/indicators.ts";
@@ -39,12 +40,13 @@ test("discovery, catalog updates and independently draining audio and video", ()
 			const synced = s.net === "synced";
 			if (s.net === "connecting") {
 				yield ["connect", { ...s, net: "connected" }];
-				for (const established of [false, true]) {
-					const action = afterDial(established, false);
-					yield [
-						established ? "redial fails" : "first dial refused",
-						{ ...s, net: action === "stop" ? "refused" : "retrying" },
-					];
+				for (const [label, established, err] of [
+					["first dial refused", false, relay],
+					["first dial over capacity", false, new SessionError(SessionCode.TooManyRequests)],
+					["redial fails", true, relay],
+				] as const) {
+					const action = afterDial(established, false, err);
+					yield [label, { ...s, net: action === "stop" ? "refused" : "retrying" }];
 				}
 			}
 			if (s.net === "retrying") yield ["redial", { ...s, net: "connecting" }];

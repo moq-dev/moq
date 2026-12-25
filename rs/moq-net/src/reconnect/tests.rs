@@ -33,6 +33,8 @@ enum Peer {
 	Serve,
 	/// Accept and keep serving, but never answer the connection credential.
 	Withhold,
+	/// Accept, then close the session with this code before answering the connection credential.
+	Refuse(crate::SessionError),
 	/// Fail the dial, judged as this.
 	Fail(Verdict),
 	/// Never answer.
@@ -205,12 +207,14 @@ async fn drive<A: Target>(
 		match peer {
 			Peer::Hang => {}
 			Peer::Fail(verdict) => machine.failed(kio::clock::now(), TestError::Dial, *verdict),
-			Peer::Close | Peer::Goaway(_) | Peer::Serve | Peer::Withhold => {
-				let (client, server, withheld) = handshake_with(version(), matches!(peer, Peer::Withhold)).await;
+			Peer::Close | Peer::Goaway(_) | Peer::Serve | Peer::Withhold | Peer::Refuse(_) => {
+				let withhold = matches!(peer, Peer::Withhold | Peer::Refuse(_));
+				let (client, server, withheld) = handshake_with(version(), withhold).await;
 				run.withheld.extend(withheld);
 				run.accepts.push((url, kio::clock::now()));
 				match peer {
 					Peer::Close => drop(server),
+					Peer::Refuse(code) => server.abort(code.clone().into()),
 					Peer::Goaway(uri) => {
 						let goaway = match uri.is_empty() {
 							true => goaway::Goaway::new(),
@@ -434,6 +438,122 @@ async fn a_first_session_closed_before_acceptance_fails_fast() {
 	);
 	assert_eq!(run.dials.len(), 1, "redialed after the refusal");
 	assert!(run.events.is_empty(), "retried: {:?}", run.events);
+}
+
+/// A first session closed for lack of capacity, unlike any other refusal, backs off and redials
+/// until the peer admits one, establishing nothing meanwhile.
+#[kio::test]
+async fn a_busy_first_session_retries_until_admitted() {
+	use crate::SessionError;
+	let peer = url("tcp://peer:1/");
+	let busy = Peer::Refuse(SessionError::TooManyRequests);
+	let mut machine = Reconnect::new(config(INITIAL, None), vec![peer.clone()], kio::clock::now()).unwrap();
+	let mut run = Run::default();
+	drive(&mut machine, &[(peer.clone(), busy.clone())], &mut run, |run| {
+		run.accepts.len() == 5
+	})
+	.await;
+	assert_paced(&run.accepts, INITIAL, MAX);
+	drive(&mut machine, &[(peer.clone(), Peer::Serve)], &mut run, |run| {
+		run.events.contains(&"established")
+	})
+	.await;
+	assert_eq!(
+		run.events,
+		["offline", "offline", "offline", "offline", "offline", "established"]
+	);
+
+	// A later refusal of any other kind still ends a policy that never established.
+	for code in [
+		SessionError::Unauthorized,
+		SessionError::MalformedAuthToken,
+		SessionError::Expired,
+	] {
+		let mut machine = Reconnect::new(config(INITIAL, None), vec![peer.clone()], kio::clock::now()).unwrap();
+		let mut run = Run::default();
+		drive(&mut machine, &[(peer.clone(), busy.clone())], &mut run, |run| {
+			!run.accepts.is_empty()
+		})
+		.await;
+		let ended = drive(
+			&mut machine,
+			&[(peer.clone(), Peer::Refuse(code.clone()))],
+			&mut run,
+			|_| false,
+		)
+		.await;
+		assert!(
+			matches!(&ended, Some(Err(TestError::Net(Error::Session(got)))) if *got == code),
+			"{ended:?}"
+		);
+		assert_eq!(run.dials.len(), 2, "redialed after {code:?}");
+	}
+}
+
+/// Connecting once and the retry window both still end a policy whose peer stays busy.
+#[kio::test]
+async fn a_busy_peer_is_bounded() {
+	let peer = url("tcp://peer:1/");
+	for (busy, expected) in [
+		(
+			Peer::Refuse(crate::SessionError::TooManyRequests),
+			Error::from(crate::SessionError::TooManyRequests).to_string(),
+		),
+		(Peer::Fail(Verdict::Busy), TestError::Dial.to_string()),
+	] {
+		let peers = [(peer.clone(), busy)];
+		let once = Config {
+			once: true,
+			..Default::default()
+		};
+		let mut machine = Reconnect::new(once, vec![peer.clone()], kio::clock::now()).unwrap();
+		let mut run = Run::default();
+		let err = (drive(&mut machine, &peers, &mut run, |_| false).await.unwrap()).unwrap_err();
+		assert_eq!((err.to_string(), run.dials.len()), (expected.clone(), 1));
+
+		let window = Duration::from_secs(1);
+		let started = kio::clock::now();
+		let mut machine = Reconnect::new(config(INITIAL, Some(window)), vec![peer.clone()], started).unwrap();
+		let mut run = Run::default();
+		let err = (drive(&mut machine, &peers, &mut run, |_| false).await.unwrap()).unwrap_err();
+		assert!(
+			matches!(&err, TestError::Policy(Failure::Exhausted { last: Some(last), .. }) if *last == expected),
+			"{err:?}"
+		);
+		assert!(run.dials.len() > 1);
+		assert_eq!(kio::clock::now() - started, window);
+	}
+}
+
+/// A busy address keeps a first walk worth repeating whichever address fails after it, but not
+/// past one whose answer settles the walk.
+#[kio::test]
+async fn a_busy_address_retries_the_first_walk() {
+	let targets = vec![url("tcp://a:1/"), url("tcp://b:1/")];
+	for (verdicts, retries) in [
+		([Verdict::Busy, Verdict::Retry], true),
+		([Verdict::Retry, Verdict::Busy], true),
+		([Verdict::Busy, Verdict::Unusable], true),
+		([Verdict::Busy, Verdict::Settled], false),
+	] {
+		let mut machine =
+			Reconnect::<_, TestError>::new(config(INITIAL, None), targets.clone(), kio::clock::now()).unwrap();
+		for verdict in verdicts {
+			assert!(matches!(next(&mut machine).await, Action::Dial(_)));
+			machine.failed(kio::clock::now(), TestError::Dial, verdict);
+		}
+		if !retries {
+			assert!(matches!(next(&mut machine).await, Action::Done(Err(_))), "{verdicts:?}");
+			continue;
+		}
+		assert!(matches!(next(&mut machine).await, Action::Retrying(_)), "{verdicts:?}");
+		// The next walk starts over: one that finds no busy address fails fast.
+		for _ in &targets {
+			assert!(matches!(next(&mut machine).await, Action::Dial(_)));
+			machine.failed(kio::clock::now(), TestError::Dial, Verdict::Retry);
+		}
+		assert!(matches!(next(&mut machine).await, Action::Done(Err(_))), "{verdicts:?}");
+	}
 }
 
 /// The peer accepting the connection credential establishes the policy however soon the

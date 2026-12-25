@@ -241,7 +241,7 @@ pub struct MoqWebSocketConfig {
 /// Until the peer has accepted a session's credential or drained a session with a GOAWAY
 /// (or, on moq-lite 03/04, which never answer it, a session stayed up 1s), a failed dial or a
 /// closed session, such as a refused credential, ends the connection with its error rather
-/// than retrying. The delay starts at `initial`, multiplies by `multiplier` after each
+/// than retrying, unless the relay closed it with `TOO_MANY_REQUESTS`. The delay starts at `initial`, multiplies by `multiplier` after each
 /// failed attempt, and caps at `max`.
 /// After `timeout` of consecutive failures the connection gives up for good; the window
 /// resets whenever a session stays up past 1s. Each null field uses moq-tokio's default:
@@ -706,7 +706,8 @@ impl MoqClient {
 	/// a session, or the peer closes the one it accepted before establishing it (accepting its
 	/// credential or draining it with a GOAWAY, or, on moq-lite 03/04, which never answer it,
 	/// staying up 1s), as a relay refusing a credential does. It is never retried, so an app
-	/// started before its relay is reachable calls this again.
+	/// started before its relay is reachable calls this again. Only a relay out of capacity
+	/// (`TOO_MANY_REQUESTS`) is redialed with backoff, unless [`MoqClientConfig::once`] is set.
 	///
 	/// Once established, the session reconnects with backoff when the transport drops (unless
 	/// [`MoqClientConfig::once`] is set), and broadcasts consumed through it ride out the gap.

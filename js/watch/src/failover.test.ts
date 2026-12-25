@@ -54,7 +54,7 @@ function* next(s: State): Generator<[string, State]> {
 			yield [`replacement ${r}`, { ...s, on: r, loop: "serving" }];
 	}
 	if (s.loop === "dialing" && !targets) {
-		const action = afterDial(true, !!s.pin);
+		const action = afterDial(true, !!s.pin, new Error("dial failed"));
 		yield [
 			"dial fails",
 			{ ...s, loop: action === "stop" ? "stopped" : "waiting", pin: action === "fallback" ? null : s.pin },

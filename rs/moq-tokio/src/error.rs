@@ -371,6 +371,11 @@ impl Error {
 		) || self.connect_error().is_some_and(|err| err.is_auth())
 	}
 
+	/// Whether the server closed the session only for lack of capacity; see [`moq_net::Error::busy`].
+	pub(crate) fn busy(&self) -> bool {
+		matches!(self, Self::MoqNet(err) if err.busy())
+	}
+
 	/// The HTTP status a server answered a connection attempt with, if it answered with one at all.
 	///
 	/// `None` covers everything else: a dial that never got a response, a QUIC handshake that

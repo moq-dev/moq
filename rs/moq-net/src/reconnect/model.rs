@@ -36,6 +36,9 @@ pub enum Event {
 	},
 	/// The dial failed transiently.
 	Failed,
+	/// The peer refused the first dial for lack of capacity.
+	#[cfg(feature = "_model")]
+	FailedBusy,
 	/// Report whether the primary transport was reachable.
 	Probed(bool),
 	/// Present or refuse the pending signature.
@@ -46,6 +49,9 @@ pub enum Event {
 	Goaway(usize, &'static str),
 	/// The named session ended.
 	Close(usize),
+	/// The peer closed the first session for lack of capacity.
+	#[cfg(feature = "_model")]
+	CloseBusy(usize),
 	/// The session closed while the GOAWAY watcher still reads pending.
 	CloseBeforeWatcher(usize),
 	/// The predecessor has no active requests.
@@ -111,6 +117,8 @@ struct Link {
 	notice: Notice,
 	idle: bool,
 	synced: bool,
+	/// Closed for lack of capacity.
+	busy: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
@@ -163,7 +171,9 @@ impl Sessions<usize> for World {
 		}
 	}
 	fn closed(&self, id: &usize, _: &kio::Waiter) -> Poll<Error> {
-		match self.links[*id].life {
+		let link = self.links[*id];
+		match link.life {
+			_ if link.busy => Poll::Ready(crate::SessionError::TooManyRequests.into()),
 			Life::PeerClosed | Life::WatcherPending => Poll::Ready(Error::Closed),
 			_ => Poll::Pending,
 		}
@@ -280,6 +290,8 @@ pub struct Model {
 	flight: Flight,
 	// Independent record of the destination assigned by the peer.
 	target: &'static str,
+	/// The peer ended the latest walk for lack of capacity before any session was established.
+	busy: bool,
 	reported: bool,
 	misdial: bool,
 }
@@ -316,6 +328,7 @@ impl Model {
 			core,
 			flight: Flight::Idle,
 			target: A,
+			busy: false,
 			reported: false,
 			misdial: false,
 		}
@@ -366,6 +379,11 @@ impl Model {
 		out.push(Event::Poll);
 		if self.flight == Flight::Dial {
 			out.push(Event::Failed);
+			// Direct peers retry every failure, and so does an established policy.
+			#[cfg(feature = "_model")]
+			if self.core.fail_fast() {
+				out.push(Event::FailedBusy);
+			}
 			for silent in [false, true] {
 				for fallback in [false, true] {
 					out.push(Event::Connected { silent, fallback });
@@ -390,6 +408,10 @@ impl Model {
 				if link.life == Life::Open {
 					if !live.stage.established() && !link.accepted && !link.silent {
 						out.push(Event::Accept);
+					}
+					#[cfg(feature = "_model")]
+					if self.core.fail_fast() {
+						out.push(Event::CloseBusy(live.session));
 					}
 					if live.since == now() && !matches!(live.stage, Stage::Observed(_)) {
 						out.push(Event::Healthy);
@@ -476,6 +498,7 @@ impl Model {
 	// All positive waits have the same single expiry event.
 	fn normalize(&mut self) {
 		let core = &mut self.core;
+		self.busy &= !core.established;
 		core.redirects.reset();
 		core.retry.last = None;
 		core.retry.delay = core.config.backoff.initial;
@@ -513,6 +536,7 @@ impl Model {
 				let link = &mut core.io.links[live.session];
 				link.silent = false;
 				link.accepted = false;
+				link.busy = false;
 				if matches!(live.stage, Stage::Handoff) {
 					link.notice = Notice::Handled;
 				}
@@ -551,6 +575,13 @@ impl Model {
 				core.failed(now(), Failed, Verdict::Retry);
 				return self.poll();
 			}
+			#[cfg(feature = "_model")]
+			Event::FailedBusy => {
+				self.flight = Flight::Idle;
+				self.busy = true;
+				core.failed(now(), Failed, Verdict::Busy);
+				return self.poll();
+			}
 			Event::Probed(success) => {
 				let promoted = core.probed(now(), if success { Ok(()) } else { Err(Failed) });
 				assert_eq!(std::mem::take(&mut core.io.committed), promoted);
@@ -559,6 +590,12 @@ impl Model {
 			}
 			Event::Goaway(id, uri) => core.io.links[id].notice = Notice::Received(uri),
 			Event::Close(id) => core.io.links[id].life = Life::PeerClosed,
+			#[cfg(feature = "_model")]
+			Event::CloseBusy(id) => {
+				self.busy = true;
+				core.io.links[id].life = Life::PeerClosed;
+				core.io.links[id].busy = true;
+			}
 			Event::CloseBeforeWatcher(id) => core.io.links[id].life = Life::WatcherPending,
 			Event::Idle => core.io.links[core.predecessor.as_ref().unwrap().session].idle = true,
 			#[cfg(feature = "_model")]
@@ -614,7 +651,10 @@ impl Model {
 		// A pending redirect on a draining fallback wins over a signature or dial
 		// on the next policy turn without a live session, if the peer survives it.
 		let follow = live.is_none() && core.queue.is_empty();
+		let waiting = matches!(core.phase, Phase::Backoff { .. });
 		let step = core.poll(now(), &kio::Waiter::noop());
+		// The next walk has yet to find anyone busy.
+		self.busy &= !waiting || matches!(core.phase, Phase::Backoff { .. });
 		if let Some(p) = &core.predecessor
 			&& (follow || pred != Some(p.session))
 			&& let Notice::Received(uri) = core.io.links[p.session].notice
@@ -739,8 +779,10 @@ impl Model {
 			{
 				return Err("DirectPeer");
 			}
-		} else if matches!(core.phase, Phase::Backoff { .. }) && !core.established {
+		} else if matches!(core.phase, Phase::Backoff { .. }) && !core.established && !self.busy {
 			return Err("FirstWalkFailsFast");
+		} else if matches!(core.phase, Phase::Done) && self.busy {
+			return Err("BusyRetries");
 		}
 		if core.established != self.reported {
 			return Err("EstablishedReported");

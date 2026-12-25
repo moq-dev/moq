@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A first connect the peer closes for lack of capacity (`TOO_MANY_REQUESTS`) retries under `Backoff` until it is admitted, instead of failing at once.
 - A WebTransport client that offers several protocols gets the server's most preferred one, as raw QUIC and WebSocket clients do, rather than the first of its own list the server knows.
 - WebSocket dials race the host's addresses and report each one that failed, as QUIC and TCP dials do. `connect.race` and `connect.resolution_delay` now apply to them.
 - Dedicated `tls://` listeners now report the negotiated ALPN in `Request::link().alpn`. Plain `tcp://` still reports `None`.

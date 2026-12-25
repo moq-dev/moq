@@ -375,8 +375,9 @@ typealias ConnectionState = uniffi.moq.MoqConnectionState
 /**
  * Retry pacing for the automatic reconnect: initial delay, multiplier, ceiling, and give-up window.
  * A null field keeps its default, zero means zero (retry at once, or give up at the first failure),
- * and `maxUnlimited` lifts the ceiling. It paces only redials of an established session: the first
- * connect throws its error rather than retrying.
+ * and `maxUnlimited` lifts the ceiling. It paces redials of an established session, and of a first
+ * connect the relay closed with `TOO_MANY_REQUESTS`: any other first connect throws its error
+ * rather than retrying.
  */
 typealias Backoff = uniffi.moq.MoqBackoff
 

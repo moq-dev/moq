@@ -218,6 +218,21 @@ fn retry_separates_delivery_from_verdicts() {
 	] {
 		assert_eq!(err.retry(), Retry::Same, "{err:?}");
 	}
+	// What a request asks of a busy peer's session is no different from any other close.
+	let busy = Error::Session(SessionError::TooManyRequests);
+	assert_eq!(busy.retry(), Retry::Same);
+	assert!(busy.busy());
+	for err in [
+		SessionError::Unauthorized.into(),
+		SessionError::MalformedAuthToken.into(),
+		SessionError::Expired.into(),
+		// This side's own cap, not the peer's.
+		Error::TooManyRequests,
+		// The stream registry reads 0x7 as something else.
+		Error::Stream(StreamError::Unknown(0x7)),
+	] {
+		assert!(!err.busy(), "{err:?}");
+	}
 	assert_eq!(Error::Stream(StreamError::Unroutable).retry(), Retry::Reroute);
 	for err in [
 		Error::Lagged,
