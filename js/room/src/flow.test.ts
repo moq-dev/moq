@@ -75,9 +75,11 @@ test("camera metadata takes priority and each chat window expires independently"
 	});
 });
 
+// One kind covers both: `aliases` and `confirm` see a single slot, and another kind only delays
+// the sync, so every joint trace projects onto one explored here. roster.test.ts covers routing
+// each announcement to its own kind.
 test("WatchingLiveAliases keeps the first path until that exact alias is withdrawn, across reconnects", () => {
-	const paths = ["camera", "camera.hang", "screen", "screen.hang"] as const;
-	type Kind = "camera" | "screen";
+	const paths = ["camera", "camera.hang"];
 	// `listed`: the paths the listing reports present. A disconnect owes a retraction of each,
 	// delivered before that path can be reported again, and the listing syncs once nothing is
 	// owed and the connection has reported everything published.
@@ -87,21 +89,18 @@ test("WatchingLiveAliases keeps the first path until that exact alias is withdra
 		owed: number;
 		connected: boolean;
 		synced: boolean;
-		camera: Alias<string>[];
-		screen: Alias<string>[];
+		slot: Alias<string>[];
 	};
-	const kindOf = (path: string): Kind => (path.startsWith("camera") ? "camera" : "screen");
-	const bitOf = (path: string) => 1 << (paths as readonly string[]).indexOf(path);
+	const bitOf = (path: string) => 1 << paths.indexOf(path);
 	explore<State>({
-		initial: [{ published: 0, listed: 0, owed: 0, connected: false, synced: false, camera: [], screen: [] }],
+		initial: [{ published: 0, listed: 0, owed: 0, connected: false, synced: false, slot: [] }],
 		*next(s) {
 			if (s.connected) yield ["disconnect", { ...s, connected: false, synced: false, owed: s.listed }];
 			else yield ["reconnect", { ...s, connected: true }];
 			if (s.connected && !s.synced && !s.owed && s.listed === s.published)
-				yield ["sync", { ...s, synced: true, camera: confirm(s.camera), screen: confirm(s.screen) }];
+				yield ["sync", { ...s, synced: true, slot: confirm(s.slot) }];
 			for (const path of paths) {
 				const bit = bitOf(path);
-				const kind = kindOf(path);
 				yield [`start/end ${path}`, { ...s, published: s.published ^ bit }];
 				const owed = !!(s.owed & bit);
 				if (!owed && !(s.connected && (s.published ^ s.listed) & bit)) continue;
@@ -112,36 +111,32 @@ test("WatchingLiveAliases keeps the first path until that exact alias is withdra
 						...s,
 						listed: s.listed ^ bit,
 						owed: s.owed & ~bit,
-						[kind]: aliases(s[kind], path, present, s.synced),
+						slot: aliases(s.slot, path, present, s.synced),
 					},
 				];
 			}
 		},
 		check(s, previous, action) {
-			for (const kind of ["camera", "screen"] as const) {
-				const before = previous?.[kind] ?? [];
-				const current = s[kind].map((a) => a.path);
-				const watching = current[0];
-				if (s.synced) {
-					const listed = paths.filter((p) => kindOf(p) === kind && s.listed & bitOf(p));
-					expect(new Set(current)).toEqual(new Set(listed));
-					for (const alias of s[kind]) expect(alias.state).toBe("live");
-				} else {
-					// Unsynced, an alias known before the listing lost sync stays, and one discovered
-					// since stays only while listed, so a churning peer retains nothing extra.
-					const known = before.filter((a) => a.state !== "fresh").map((a) => a.path);
-					for (const path of known) expect(current).toContain(path);
-					for (const alias of s[kind]) {
-						if (alias.state === "fresh") expect(s.listed & bitOf(alias.path)).not.toBe(0);
-						else expect(known).toContain(alias.path);
-					}
+			const before = previous?.slot ?? [];
+			const current = s.slot.map((a) => a.path);
+			const watching = current[0];
+			if (s.synced) {
+				expect(new Set(current)).toEqual(new Set(paths.filter((p) => s.listed & bitOf(p))));
+				for (const alias of s.slot) expect(alias.state).toBe("live");
+			} else {
+				// Unsynced, an alias known before the listing lost sync stays, and one discovered
+				// since stays only while listed, so a churning peer retains nothing extra.
+				const known = before.filter((a) => a.state !== "fresh").map((a) => a.path);
+				for (const path of known) expect(current).toContain(path);
+				for (const alias of s.slot) {
+					if (alias.state === "fresh") expect(s.listed & bitOf(alias.path)).not.toBe(0);
+					else expect(known).toContain(alias.path);
 				}
-				if (current.length) expect(current).toContain(watching);
-				if (current.includes(before[0]?.path)) expect(watching).toBe(before[0]?.path);
-				// An alias still published when the reconnect syncs keeps playing.
-				if (action === "sync" && before.length && s.published & bitOf(before[0].path))
-					expect(watching).toBe(before[0].path);
 			}
+			if (current.includes(before[0]?.path)) expect(watching).toBe(before[0]?.path);
+			// An alias still published when the reconnect syncs keeps playing.
+			if (action === "sync" && before.length && s.published & bitOf(before[0].path))
+				expect(watching).toBe(before[0].path);
 		},
 	});
 });
