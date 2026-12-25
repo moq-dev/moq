@@ -10,7 +10,7 @@ import { fromTransport, NotFound, SessionCode, StreamCode, StreamError } from ".
 import { randomHop } from "../hop.ts";
 import * as Identity from "../identity.ts";
 import { hooks } from "../internal.ts";
-import { createMockTransportPair } from "../mock.ts";
+import { createMockTransportPair, waitFor } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { Front } from "../resume.ts";
@@ -645,9 +645,8 @@ test("an identity-pinned front lists its serving route's tracks", async () => {
 	const announced = reader.wireRoutes();
 	expect(await announced.next()).toMatchObject({ prefix: Path.from("room"), kind: "start" });
 	const request = reader.request(Path.from("room"));
-	await settle();
-	const front = request.active.peek();
-	if (!front) throw new Error("expected the origin to route the broadcast");
+	// An unpinned request holds its answer until the session reports its initial routes synced.
+	const front = defined(await waitFor(request.active, (front) => front !== undefined));
 	const tracks = front.tracks();
 	// The front syncs with its source's listing, which syncs when the peer does.
 	expect(await next(tracks)).toBe("+a");

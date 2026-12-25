@@ -93,13 +93,13 @@ function withoutDiscovery(): () => number {
 
 afterEach(() => mock.restore());
 
-/** The table's route for `path`, cloned because a request only borrows; a request resolves synchronously. */
-async function routed(origin: OriginConsumer, path: Path.Valid): Promise<BroadcastConsumer | undefined> {
+/** The table's route for `path` once its sessions report their initial routes, cloned because a request only borrows. */
+async function routed(origin: OriginConsumer, path: Path.Valid): Promise<BroadcastConsumer> {
 	const request = origin.request(path);
-	await yieldNow();
+	const front = defined(await waitFor(request.active, (front) => front !== undefined));
 	// The handle is the request's logical front, which ends with the request, so the request
 	// stays open for the test.
-	return request.active.peek()?.clone();
+	return front.clone();
 }
 
 async function runPublishSubscribeFlow(protocol: string, versions?: string[]) {
@@ -2091,7 +2091,6 @@ async function runOriginFlow(protocol: string, versions?: string[]) {
 
 	// Consuming through the origin reaches the wire.
 	const remote = await routed(reader, Path.from("test"));
-	if (!remote) throw new Error("expected the origin to route the broadcast");
 	const track = remote.track("video").subscribe().ordered();
 	expect(await track.readFrame().then(frameText)).toBe("hello");
 
@@ -2140,8 +2139,7 @@ test("origin: remote entries retract when the session dies, local ones survive",
 
 	// The local publish is not the session's to take.
 	const local = await routed(reader, Path.from("mine"));
-	expect(local).toBeDefined();
-	local?.close();
+	local.close();
 
 	watching.close();
 	mine.close();
@@ -2180,7 +2178,6 @@ test("origin: one origin on both directions consumes locally and never echoes", 
 	defined(mine.createTrack("chat", { timescale: Timescale.MILLI }));
 	const reader = shared.consume();
 	const loopback = await routed(reader, Path.from("from-client"));
-	if (!loopback) throw new Error("expected a local route");
 	const track = loopback.track("chat").subscribe();
 	expect(track).toBeDefined();
 	track.close();
@@ -2634,7 +2631,6 @@ test("origin: overlapping sessions carrying one path fail over", async () => {
 	await clock.advance(Duration.millis(50));
 
 	const remote = await routed(reader, Path.from("redundant"));
-	if (!remote) throw new Error("route black-holed despite a live session");
 	const track = remote.track("chat").subscribe().ordered();
 	expect(await track.readFrame().then(frameText)).toBe("still here");
 
