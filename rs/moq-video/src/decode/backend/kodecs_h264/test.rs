@@ -271,3 +271,117 @@ fn a_catalog_depth_too_low_loses_only_late_pictures() {
 	assert_eq!(decoded.times, punctual);
 	assert_eq!(decoded.lost as usize, units.len() - punctual.len());
 }
+
+fn concat(units: &[AccessUnit]) -> Bytes {
+	units.iter().flat_map(|unit| unit.payload.iter().copied()).collect()
+}
+
+/// An access unit of many coded pictures yields its first, and decoding stops at the second.
+#[test]
+fn an_access_unit_yields_one_picture() {
+	let units = sequence();
+	let mut decoder = KodecsH264::new(None);
+	let frames = decoder.decode_all(concat(&units), at(0), true).unwrap();
+	assert_eq!(frames.len(), 1);
+	assert_eq!(frames[0].timestamp, at(0));
+	assert_eq!(decoder.lost(), 1, "decoding stopped at the second picture");
+
+	for (index, unit) in units.iter().enumerate() {
+		let timestamp = at(1 + index as u64);
+		let frames = decoder
+			.decode_all(unit.payload.clone(), timestamp, unit.keyframe)
+			.unwrap();
+		assert_eq!(frames.len(), 1);
+		assert_eq!(frames[0].timestamp, timestamp);
+	}
+	assert!(decoder.flush_all().unwrap().is_empty());
+	assert_eq!(decoder.lost(), 1);
+}
+
+/// Extra pictures held for reordering are dropped when they come out during a later access unit
+/// or the flush.
+#[test]
+fn an_access_unit_yields_one_picture_despite_reordering() {
+	let units = b_frames();
+	let whole = decode_with(None, &units);
+	assert_eq!((whole.times, whole.lost), (presentation(&units), 0));
+
+	let mut decoder = KodecsH264::new(None);
+	let mut frames = decoder.decode_all(concat(&units), at(0), true).unwrap();
+	assert_eq!(frames.len(), 1);
+	assert_eq!(decoder.lost(), 1, "decoding stopped at the second picture");
+
+	let later = |unit: &AccessUnit| Timestamp::from_micros(unit.timestamp.as_micros().unwrap() as u64 + 1000).unwrap();
+	for unit in &units {
+		frames.extend(
+			decoder
+				.decode_all(unit.payload.clone(), later(unit), unit.keyframe)
+				.unwrap(),
+		);
+	}
+	frames.extend(decoder.flush_all().unwrap());
+	let times: Vec<_> = frames
+		.iter()
+		.map(|frame| frame.timestamp.as_micros().unwrap())
+		.collect();
+	let mut want: Vec<_> = units.iter().map(|unit| later(unit).as_micros().unwrap()).collect();
+	want.push(0);
+	want.sort_unstable();
+	assert_eq!(times, want);
+	assert!(decoder.lost() > 1, "the held extras were dropped");
+}
+
+/// A slice NAL unit holding an IDR picture of one flat macroblock, for the parameter sets in
+/// [`redundant_slices_are_not_another_picture`].
+fn flat_idr(redundant: bool) -> Vec<u8> {
+	let bits = [
+		"1",                                 // first_mb_in_slice: 0
+		"0001000",                           // slice_type: 7, I
+		"1",                                 // pic_parameter_set_id: 0
+		"0000",                              // frame_num
+		"1",                                 // idr_pic_id: 0
+		if redundant { "010" } else { "1" }, // redundant_pic_cnt
+		"00",                                // no_output_of_prior_pics_flag, long_term_reference_flag
+		"1",                                 // slice_qp_delta: 0
+		"00100",                             // mb_type: 3, I_16x16 predicting DC, no AC or chroma coefficients
+		"1",                                 // intra_chroma_pred_mode: 0, DC
+		"1",                                 // mb_qp_delta: 0
+		"1",                                 // coeff_token: no DC coefficients
+		"1",                                 // rbsp_stop_one_bit
+	]
+	.concat();
+	let mut nal = vec![0, 0, 0, 1, 0x65];
+	nal.extend(
+		bits.as_bytes()
+			.chunks(8)
+			.map(|byte| (0..8).fold(0, |value, bit| value << 1 | u8::from(byte.get(bit) == Some(&b'1')))),
+	);
+	nal
+}
+
+/// Redundant slices also start at the first macroblock, but the decoder skips them.
+#[test]
+fn redundant_slices_are_not_another_picture() {
+	let units = sequence();
+	let mut input = units[0].payload.as_ref();
+	let nal = kodecs_h264::split_annex_b(&mut input, usize::MAX).unwrap().unwrap();
+	let mut sps = kodecs_h264::Sps::parse(nal, usize::MAX).unwrap();
+	(sps.id, sps.width_mbs, sps.height_mbs, sps.crop, sps.vui) = (0, 1, 1, None, None);
+	sps.log2_max_frame_num = 4;
+	sps.pic_order_cnt = kodecs_h264::PicOrderCnt::Decode;
+	let mut parameters = Vec::new();
+	sps.write(3, &mut parameters).unwrap();
+	// PPS 0: CAVLC, with redundant_pic_cnt_present_flag its only flag set.
+	parameters.extend_from_slice(b"\0\0\0\x01\x68\xce\x39\x80");
+	let payload: Bytes = [parameters, flat_idr(false), flat_idr(true), flat_idr(true)]
+		.concat()
+		.into();
+	let mut decoder = KodecsH264::new(None);
+	for time in [at(0), at(1)] {
+		let frames = decoder.decode_all(payload.clone(), time, true).unwrap();
+		assert_eq!(frames.len(), 1);
+		assert_eq!(frames[0].timestamp, time);
+	}
+	assert!(decoder.flush_all().unwrap().is_empty());
+	assert_eq!(decoder.lost(), 0);
+}

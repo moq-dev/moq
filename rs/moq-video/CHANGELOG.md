@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The `kodecs-h264` decoder returns at most one picture per access unit and stops decoding one once a second picture comes out of it, counting each extra that comes out as lost. It used to queue every picture, so a publisher could make a viewer hold hundreds of full-size pictures with one frame of a few kilobytes ([#14160](https://github.com/moq-dev/moq/issues/14160)).
 - `render::Renderer` refuses a CPU frame or output larger than the device's `max_texture_dimension_2d` with `Error::Unsupported`. wgpu used to panic, so a publisher could end a viewer's process with one oversized stream.
 - An encoder opened mid-stream, such as a transcode rung's for a new viewer or a fetched group, no longer shows as a quality jump at the group boundary on OpenH264, NVENC (H.264 and H.265), and AMD VA-API (H.264 and H.265). Its rate control used to size the opening keyframe blind, up to 16 VMAF points below a running encoder's. It now codes the first picture once and discards it before the opening keyframe, which adds 5 ms at 240p and 32 ms at 720p on an Arm server's OpenH264 and up to 7 ms on a GPU. Intel VA-API and the other backends open as before.
 - A portal capture of a virtual output on KDE, such as a headless KWin's, keeps the output's size. KWin resizes a virtual output to the size its consumer names, and the capture named 1920x1080.

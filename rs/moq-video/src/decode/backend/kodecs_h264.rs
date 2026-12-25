@@ -14,10 +14,16 @@ use crate::{Error, Frame, Size};
 
 pub(crate) const NAME: &str = "kodecs-h264";
 
+/// The most pictures an H.264 decoder holds for output: MaxDpbFrames (A.3.1).
+const MAX_HELD: usize = 16;
+
 pub(crate) struct KodecsH264 {
 	decoder: Decoder,
 	ready: VecDeque<Frame>,
 	submitted: Submitted,
+	/// The keys of the last [`MAX_HELD`] access units whose picture came out, oldest first. Any
+	/// more pictures the decoder still holds from one of them are dropped.
+	emitted: VecDeque<u64>,
 	/// Access units lost since the last picture came out, so a run of them logs
 	/// once. Kept across a flush, so the picture after it still logs the recovery.
 	missing: u64,
@@ -80,6 +86,7 @@ impl KodecsH264 {
 			decoder: Decoder::with_config(config),
 			ready: VecDeque::new(),
 			submitted: Submitted::new(Codec::H264),
+			emitted: VecDeque::with_capacity(MAX_HELD),
 			missing: 0,
 			lost: 0,
 			held: None,
@@ -107,13 +114,21 @@ impl KodecsH264 {
 		}
 	}
 
-	/// Queues every picture the decoder has ready, returning whether `current` is
-	/// among them.
-	fn collect(&mut self, current: Option<u64>) -> Result<bool, Error> {
-		let mut collected_current = false;
+	/// Queues the pictures the decoder has ready, only the first from each access unit, returning
+	/// how many came from `current`, dropped ones included.
+	fn collect(&mut self, current: Option<u64>) -> Result<usize, Error> {
+		let mut from_current = 0;
 		while let Some(picture) = self.decoder.next_picture() {
 			let tag = picture.tag();
-			collected_current |= Some(tag) == current;
+			from_current += usize::from(Some(tag) == current);
+			if self.emitted.contains(&tag) {
+				self.picture_lost("its access unit holds another picture");
+				continue;
+			}
+			if self.emitted.len() == MAX_HELD {
+				self.emitted.pop_front();
+			}
+			self.emitted.push_back(tag);
 			let timestamp = self.submitted.restore(tag)?;
 			let [y, u, v] = [picture.plane(0), picture.plane(1), picture.plane(2)];
 			let size = Size::new(y.width as u32, y.height as u32);
@@ -125,7 +140,7 @@ impl KodecsH264 {
 				self.missing = 0;
 			}
 		}
-		Ok(collected_current)
+		Ok(from_current)
 	}
 }
 
@@ -144,7 +159,15 @@ impl Backend for KodecsH264 {
 		let mut opened = false;
 		let mut refusal = None;
 		let mut unsupported = None;
+		let mut pictures = 0;
 		loop {
+			// An access unit codes one picture, so a second ends it before a few bytes each can
+			// queue any number of them. Counted as they come out, since a slice that opens a
+			// picture may be a redundant one the decoder skips.
+			pictures += self.collect(Some(tag))?;
+			if pictures > 1 {
+				break;
+			}
 			let nal = match kodecs_h264::split_annex_b(&mut input, usize::MAX) {
 				Ok(Some(nal)) => nal,
 				Ok(None) => break,
@@ -159,6 +182,8 @@ impl Backend for KodecsH264 {
 			// trailing bits. Even on error its tag may come back only at flush.
 			if slice && !slices {
 				self.submitted.remember(tag, timestamp, &access_unit, keyframe);
+				// The key is free again once its picture is out, so it may name a new access unit.
+				self.emitted.retain(|emitted| *emitted != tag);
 			}
 			slices |= slice;
 			// A slice starts with its first macroblock's address, where 0 codes as a
@@ -193,9 +218,9 @@ impl Backend for KodecsH264 {
 			// Damage after the slices costs no picture.
 		}
 
-		let emitted = self.collect(Some(tag))?;
+		pictures += self.collect(Some(tag))?;
 		// A delta of whole NAL units without a slice, such as SEI alone, never held a picture.
-		let lost = !emitted && (refusal.is_some() || (!slices && (keyframe || !parsed)));
+		let lost = pictures == 0 && (refusal.is_some() || (!slices && (keyframe || !parsed)));
 		if keyframe {
 			self.keyframe_lost = lost || unsupported.is_some();
 		}
@@ -233,6 +258,7 @@ impl Backend for KodecsH264 {
 		self.held = None;
 		self.start = None;
 		self.submitted.clear();
+		self.emitted.clear();
 		// Pictures the decoder dropped while reporting only the damage in a later one.
 		for _ in 0..self.submitted.undecoded() {
 			self.picture_lost("it never finished");
