@@ -3696,5 +3696,65 @@
 			],
 			"finish": false
 		}
+	},
+	{
+		"name": "Range moved around a route change",
+		"case": {
+			"ops": [
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 0
+				},
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": false,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 1
+				},
+				{
+					"kind": "write",
+					"identity": 1,
+					"slot": 1,
+					"frames": 1
+				},
+				{
+					"kind": "down",
+					"identity": 1,
+					"slot": 1
+				},
+				{
+					"kind": "ranges",
+					"reader": 0,
+					"range": [1, 2]
+				},
+				{
+					"kind": "up",
+					"identity": 1,
+					"slot": 1
+				},
+				{
+					"kind": "write",
+					"identity": 1,
+					"slot": 0,
+					"group": 1,
+					"frames": 2
+				},
+				{
+					"kind": "down",
+					"identity": 1,
+					"slot": 1
+				}
+			],
+			"finish": false
+		}
 	}
 ]

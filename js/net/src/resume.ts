@@ -604,8 +604,9 @@ interface Copy {
 	/** The reader's ranges {@link Copy.resolved} are for. */
 	from?: readonly track.Range[];
 	/**
-	 * Each of those ranges resolved, by index, so clamping never widens one: as the serving copy
-	 * had them when this one was subscribed, until this one resolves them itself.
+	 * Each of those ranges resolved, by index, so clamping never widens one: as the reader
+	 * had them when this one was subscribed or served again, or as this one resolved them itself.
+	 * Never as it resolved them capped, which would keep the old cap once it lifts.
 	 */
 	resolved?: (Resolved | undefined)[];
 	/** Replaced by a newer route. */
@@ -909,6 +910,8 @@ class Reader implements ResumeSource {
 		// The new copy starts at the boundary, so a lower group no replaced copy holds is asked of
 		// its route once a read says which; see #backfillGaps.
 		this.#resumed = true;
+		// Where the reader placed its ranges, before a cap below narrows what the copies say of it.
+		const resolved = this.#window().resolved();
 		// One subscription split at one boundary: the largest group any copy holds, never below one
 		// handed out. The new copy starts there, and each copy it replaces is capped there now, so
 		// it finishes the groups up to it and sends nothing newer.
@@ -957,6 +960,8 @@ class Reader implements ResumeSource {
 			if (boundary !== undefined) copy.floor = max(copy.floor ?? 0n, boundary);
 			copy.backfill = undefined;
 			copy.fills = undefined;
+			// The copy's own resolution ends at its old cap; the reader's does not.
+			copy.resolved = resolved;
 			this.#update(copy);
 			this.#bound(copy);
 			this.#copies.push(copy);
@@ -1072,6 +1077,11 @@ class Reader implements ResumeSource {
 	 */
 	#cap(copy: Copy, until: bigint): void {
 		if (copy.until === null || (copy.until !== undefined && copy.until <= until)) return;
+		// Its own resolution, which capping its end must not move: from here on the copy resolves the
+		// capped request, which says nothing of where the reader's range lies past the cap.
+		const own = hooks.servingResolved(copy.sub);
+		const kept = copy.resolved ?? [];
+		copy.resolved = own.map((at, index) => kept[index] ?? at);
 		copy.until = until;
 		this.#update(copy);
 		this.#bound(copy);
@@ -1144,20 +1154,13 @@ class Reader implements ResumeSource {
 	#wire(copy: Pick<Copy, "floor" | "until" | "from" | "resolved"> & { sub?: track.Subscriber }): track.Subscription {
 		const preferences = this.#shell.subscription.peek() ?? track.Subscription.default();
 		const ranges = preferences.ranges ?? [{}];
-		if (copy.sub && copy.from !== undefined && sameSpans(copy.from, ranges)) {
-			// A range keeps its first resolution: the copy re-resolves its clamped wire, so its own
-			// resolution of a capped or floored request would move the endpoints for good.
-			const own = hooks.servingResolved(copy.sub);
-			const kept = copy.resolved ?? [];
-			copy.resolved = ranges.map((_, index) => kept[index] ?? own[index]);
-		} else if (copy.sub) {
-			// Replaced ranges resolve against its cache now, as any subscriber's do.
+		if (copy.from === undefined || !sameSpans(copy.from, ranges)) {
 			copy.from = ranges;
-			copy.resolved = hooks.resolveRanges(copy.sub, { ...preferences, ranges });
-		} else if (copy.from === undefined || !sameSpans(copy.from, ranges)) {
-			// A new copy starts from where the reader's ranges resolved.
-			copy.from = ranges;
-			copy.resolved = this.#window().resolved();
+			// Replaced ranges resolve against its cache now, as any subscriber's do. A new copy starts
+			// from where the reader's ranges resolved.
+			copy.resolved = copy.sub
+				? hooks.resolveRanges(copy.sub, { ...preferences, ranges })
+				: this.#window().resolved();
 		}
 		// A live join placed already, here or where the reader's own request came from, is asked
 		// placed, so the copy starts it there and still expires it under its max.
@@ -1589,6 +1592,8 @@ class Reader implements ResumeSource {
 			widened.done = undefined;
 			widened.fills = true;
 			if (raised) widened.backfill = true;
+			// Its own resolution ends at its earlier cap; the reader's does not.
+			widened.resolved = this.#window().resolved();
 			this.#update(widened);
 			this.#bound(widened);
 			this.wake();
