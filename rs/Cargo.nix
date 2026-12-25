@@ -16539,7 +16539,7 @@ rec {
       };
       "libmoq" = rec {
         crateName = "libmoq";
-        version = "0.22.9";
+        version = "0.22.10";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -17868,7 +17868,7 @@ rec {
       };
       "moq-audio" = rec {
         crateName = "moq-audio";
-        version = "0.22.9";
+        version = "0.22.10";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -18656,7 +18656,7 @@ rec {
       };
       "moq-cli" = rec {
         crateName = "moq-cli";
-        version = "0.22.9";
+        version = "0.22.10";
         edition = "2024";
         crateBin = [
           {
@@ -19376,7 +19376,7 @@ rec {
       };
       "moq-ffi" = rec {
         crateName = "moq-ffi";
-        version = "0.22.9";
+        version = "0.22.10";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -19536,7 +19536,7 @@ rec {
       };
       "moq-gst" = rec {
         crateName = "moq-gst";
-        version = "0.22.9";
+        version = "0.22.10";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -19657,7 +19657,7 @@ rec {
       };
       "moq-hls" = rec {
         crateName = "moq-hls";
-        version = "0.22.9";
+        version = "0.22.10";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -20122,7 +20122,7 @@ rec {
       };
       "moq-mux" = rec {
         crateName = "moq-mux";
-        version = "0.22.9";
+        version = "0.22.10";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -20999,7 +20999,7 @@ rec {
       };
       "moq-rtmp" = rec {
         crateName = "moq-rtmp";
-        version = "0.22.9";
+        version = "0.22.10";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -21137,7 +21137,7 @@ rec {
       };
       "moq-rtsp" = rec {
         crateName = "moq-rtsp";
-        version = "0.0.10";
+        version = "0.0.11";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -21357,7 +21357,7 @@ rec {
       };
       "moq-srt" = rec {
         crateName = "moq-srt";
-        version = "0.22.9";
+        version = "0.22.10";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -21916,7 +21916,7 @@ rec {
       };
       "moq-transcode" = rec {
         crateName = "moq-transcode";
-        version = "0.22.9";
+        version = "0.22.10";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -22353,7 +22353,7 @@ rec {
       };
       "moq-video" = rec {
         crateName = "moq-video";
-        version = "0.22.9";
+        version = "0.22.10";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -22853,7 +22853,7 @@ rec {
       };
       "moq-webrtc" = rec {
         crateName = "moq-webrtc";
-        version = "0.22.9";
+        version = "0.22.10";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
