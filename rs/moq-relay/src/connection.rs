@@ -553,9 +553,7 @@ fn hold(
 	if let Some(registration) = &registration {
 		registration.established(&session, &lease);
 	}
-	if lease.granted().link.is_some() {
-		serving.accepted_link();
-	}
+	serving.admitted(&lease);
 	let mut lease = lease.authorizing(session.handle());
 	let stats = lease.stats.clone();
 	let mut shutdown = serving.shutdown.clone();

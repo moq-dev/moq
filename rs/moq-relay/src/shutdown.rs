@@ -12,11 +12,15 @@
 //! closes every established session left, then waits for those to finish their
 //! cleanup: the lease's `end`, reported to the decider.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use kio::clock::Instant;
+use moq_net::stats::Tier;
 use tokio::sync::watch;
 
+use crate::auth::{Lease, LiveTier};
 use crate::connection::Session;
 
 /// Fires a shutdown broadcast. Held by `Relay::run` for the OS
@@ -183,7 +187,9 @@ pub struct Observer {
 	changes: watch::Receiver<State>,
 	seen: Tally,
 	/// Only on the relay's peer observer. Links carry external publishers too.
-	external: Option<std::sync::Arc<Observer>>,
+	external: Option<Arc<Observer>>,
+	/// Accepted sessions in [`State::forced`], by grant tier. Beside `State`, which stays `Copy`.
+	forced_by_tier: Arc<Mutex<HashMap<Tier, usize>>>,
 	/// How long a drained session may keep running before it is force-closed.
 	pub drain_timeout: Duration,
 }
@@ -229,6 +235,7 @@ impl Observer {
 			changes,
 			seen: Tally::default(),
 			external: None,
+			forced_by_tier: Default::default(),
 			admission: Default::default(),
 			drain_timeout,
 		}
@@ -335,12 +342,13 @@ impl Observer {
 				false => Count::Uncounted,
 			},
 			role,
+			tier: None,
 			shutdown: self.clone(),
 		}
 	}
 
 	pub(crate) fn with_external(mut self, external: &Self) -> Self {
-		self.external = Some(std::sync::Arc::new(external.clone()));
+		self.external = Some(Arc::new(external.clone()));
 		self
 	}
 
@@ -444,20 +452,37 @@ impl Observer {
 		}
 	}
 
-	/// Count a session as draining until the returned guard drops, and as forced
-	/// if it is still open at `deadline`.
-	#[cfg(test)]
-	pub(crate) fn test_draining(&self, deadline: Instant) -> impl Drop + use<> {
-		self.draining(deadline, Role::Client)
+	/// How many accepted sessions the drain deadline force-closed, by the grant tier each held
+	/// when it was cut, so a re-check that moved a session's tier counts under the new one.
+	///
+	/// Final once [`drained`](Self::drained) resolves, when it adds up to [`Drained::forced`]
+	/// less the cluster links this relay dialed, which hold no grant. Accepted links are
+	/// included. A session with no known grant, as one drained by
+	/// [`drain_session`](Self::drain_session), counts under the default tier. A tier with no
+	/// forced session is absent.
+	pub fn forced_by_tier(&self) -> HashMap<Tier, usize> {
+		self.forced_by_tier
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.clone()
 	}
 
 	/// Count a session as draining until the returned guard drops, and as forced
 	/// if it is still open at `deadline`.
-	fn draining(&self, deadline: Instant, role: Role) -> Draining {
+	#[cfg(test)]
+	pub(crate) fn test_draining(&self, deadline: Instant) -> impl Drop + use<> {
+		self.draining(deadline, Role::Client, None)
+	}
+
+	/// Count a session as draining until the returned guard drops, and as forced
+	/// if it is still open at `deadline`, under the `tier` it holds by then.
+	fn draining(&self, deadline: Instant, role: Role, tier: Option<&LiveTier>) -> Draining {
 		self.state.send_modify(|state| state.draining += 1);
 		Draining {
 			state: self.state.clone(),
+			forced_by_tier: self.forced_by_tier.clone(),
 			role,
+			tier: tier.cloned(),
 			deadline,
 		}
 	}
@@ -478,10 +503,11 @@ impl Observer {
 	/// session accepted after the deadline) the GOAWAY's zero timeout closes the
 	/// session at once with `GoawayTimeout`, likely before the GOAWAY is written.
 	pub async fn drain_session(&self, session: &moq_net::Session) {
-		self.drain(&session.clone().into(), Counted::Now, Role::Client).await;
+		self.drain(&session.clone().into(), Counted::Now, Role::Client, None)
+			.await;
 	}
 
-	async fn drain(&self, session: &Session, counted: Counted, role: Role) {
+	async fn drain(&self, session: &Session, counted: Counted, role: Role, tier: Option<&LiveTier>) {
 		let now = Instant::now();
 		let shutdown = self.deadline();
 		let mut deadline = shutdown.unwrap_or(now.saturating_add(self.clients().drain_timeout));
@@ -489,8 +515,8 @@ impl Observer {
 		// Dropped when this returns or is cancelled (a WebSocket driver ending
 		// first), so the count holds whichever way the session goes.
 		let mut draining = match counted {
-			Counted::Now => Some(self.draining(deadline, role)),
-			Counted::OnceStarted if shutdown.is_some() => Some(self.draining(deadline, role)),
+			Counted::Now => Some(self.draining(deadline, role, tier)),
+			Counted::OnceStarted if shutdown.is_some() => Some(self.draining(deadline, role, tier)),
 			Counted::OnceStarted | Counted::Never => None,
 		};
 		let mut started = self.clone();
@@ -515,7 +541,7 @@ impl Observer {
 				// A final drain may give peers less time than a lease reconnect.
 				() = started.started(), if draining.is_none() && matches!(counted, Counted::OnceStarted) => {
 					deadline = deadline.min(started.deadline().expect("started"));
-					draining = Some(self.draining(deadline, role));
+					draining = Some(self.draining(deadline, role, tier));
 				}
 			}
 		}
@@ -534,7 +560,7 @@ impl Observer {
 	async fn drain_link(&self, link: moq_tokio::Connecting, counted: bool) {
 		let now = Instant::now();
 		let deadline = self.deadline().unwrap_or(now.saturating_add(self.drain_timeout));
-		let _draining = counted.then(|| self.draining(deadline, Role::DialedLink));
+		let _draining = counted.then(|| self.draining(deadline, Role::DialedLink, None));
 		let holder = link.clone();
 		let mut hold = Some(link.hold());
 		let drain = link.drain(deadline.saturating_duration_since(now));
@@ -624,6 +650,8 @@ pub struct Serving {
 	_active: Option<moq_tokio::server::Admitted>,
 	count: Count,
 	role: Role,
+	/// The tier of the session's grant, once [`admitted`](Self::admitted) names its lease.
+	tier: Option<LiveTier>,
 	pub(crate) shutdown: Observer,
 }
 
@@ -648,8 +676,12 @@ enum Count {
 }
 
 impl Serving {
-	pub(crate) fn accepted_link(&mut self) {
-		self.role = Role::AcceptedLink;
+	/// Count the session as what `lease` grants: a cluster link or a client, under its live tier.
+	pub(crate) fn admitted(&mut self, lease: &Lease) {
+		if lease.granted().link.is_some() {
+			self.role = Role::AcceptedLink;
+		}
+		self.tier = Some(lease.tier.clone());
 	}
 
 	pub(crate) async fn drain(&self, session: &Session) {
@@ -657,7 +689,9 @@ impl Serving {
 			Count::Uncounted => Counted::Never,
 			Count::Open | Count::Ending(_) => Counted::Now,
 		};
-		self.shutdown.drain(session, counted, self.role).await;
+		self.shutdown
+			.drain(session, counted, self.role, self.tier.as_ref())
+			.await;
 	}
 
 	/// Move `session` to a fresh one as a shutdown drains it, with a GOAWAY back to
@@ -670,7 +704,9 @@ impl Serving {
 			Count::Uncounted => Counted::Never,
 			Count::Open | Count::Ending(_) => Counted::OnceStarted,
 		};
-		self.shutdown.drain(session, counted, self.role).await;
+		self.shutdown
+			.drain(session, counted, self.role, self.tier.as_ref())
+			.await;
 	}
 
 	/// Drain a cluster link this relay dialed; see [`Observer::drain_link`].
@@ -686,7 +722,10 @@ impl Serving {
 			.deadline()
 			.unwrap_or_else(|| Instant::now().saturating_add(self.shutdown.drain_timeout));
 		let counted = matches!(self.count, Count::Open | Count::Ending(_));
-		(deadline, counted.then(|| self.shutdown.draining(deadline, self.role)))
+		(
+			deadline,
+			counted.then(|| self.shutdown.draining(deadline, self.role, self.tier.as_ref())),
+		)
 	}
 
 	/// Count the link once, even while a replacement is still handshaking
@@ -786,7 +825,10 @@ enum Counted {
 /// A session sent a GOAWAY; see [`Observer::draining`].
 struct Draining {
 	role: Role,
+	/// The session's live grant tier, or `None` with no known grant.
+	tier: Option<LiveTier>,
 	state: watch::Sender<State>,
+	forced_by_tier: Arc<Mutex<HashMap<Tier, usize>>>,
 	/// When the session counts as forced.
 	deadline: Instant,
 }
@@ -796,6 +838,12 @@ impl Drop for Draining {
 		// The force-close fires at `deadline`, so every session it closes is
 		// counted. A peer leaving in that sliver was still there at the deadline too.
 		let forced = Instant::now() >= self.deadline;
+		// Before the session leaves the tally, so the counts are final once the drain is over.
+		if forced && self.role != Role::DialedLink {
+			let tier = self.tier.as_ref().map(LiveTier::get).unwrap_or_default();
+			let mut tiers = self.forced_by_tier.lock().unwrap_or_else(PoisonError::into_inner);
+			*tiers.entry(tier).or_default() += 1;
+		}
 		self.state.send_modify(|state| {
 			state.draining -= 1;
 			if forced {
@@ -823,6 +871,9 @@ pub(crate) async fn raise(signal: libc::c_int) {
 
 #[cfg(test)]
 mod model;
+
+#[cfg(test)]
+mod tier_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1410,8 +1461,8 @@ mod tests {
 		trigger.start();
 		let deadline = shutdown.deadline().expect("started");
 
-		let left = shutdown.draining(deadline, Role::Client);
-		let straggler = shutdown.draining(deadline, Role::Client);
+		let left = shutdown.draining(deadline, Role::Client, None);
+		let straggler = shutdown.draining(deadline, Role::Client, None);
 		assert_eq!(shutdown.draining_count(), 2);
 
 		kio::clock::sleep(window / 2).await;

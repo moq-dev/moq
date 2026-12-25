@@ -412,6 +412,25 @@ impl Granted {
 	}
 }
 
+/// The tier of a session's grant as its latest re-check left it, for readers that outlive a
+/// borrow of the [`Lease`]. Unlike the session's stats context, it is kept with stats disabled.
+#[derive(Clone)]
+pub(crate) struct LiveTier(Arc<Mutex<Tier>>);
+
+impl LiveTier {
+	fn new(tier: Tier) -> Self {
+		Self(Arc::new(Mutex::new(tier)))
+	}
+
+	pub(crate) fn get(&self) -> Tier {
+		self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
+	}
+
+	fn set(&self, tier: Tier) {
+		*self.0.lock().unwrap_or_else(PoisonError::into_inner) = tier;
+	}
+}
+
 /// What admitted a session and keeps it admitted: the grant's lease and the
 /// scope it was reduced to.
 ///
@@ -436,6 +455,8 @@ pub struct Lease {
 	expires: Option<kio::clock::Instant>,
 	/// The session's stats context, moved to a re-checked tier.
 	pub(crate) stats: moq_net::stats::Session,
+	/// The tier `stats` was last moved to.
+	pub(crate) tier: LiveTier,
 	/// What holds the connection to its grant's caps, or `None` on a transport that
 	/// cannot, which refuses any capped grant.
 	pacer: Option<Pacer>,
@@ -506,6 +527,7 @@ impl Lease {
 		Ok(Self {
 			watch: Watch::Lease,
 			source: None,
+			tier: LiveTier::new(token.tier.clone()),
 			token,
 			metadata,
 			expires: grant.deadline(),
@@ -711,6 +733,7 @@ impl Lease {
 						if fresh.tier != self.token.tier || fresh.label != self.token.label {
 							tracing::info!(tier = %fresh.tier, label = %fresh.label, "stats tier or label changed");
 							self.stats.retag(fresh.tier.clone(), &fresh.label);
+							self.tier.set(fresh.tier.clone());
 							self.token.tier = fresh.tier;
 							self.token.label = fresh.label;
 						}

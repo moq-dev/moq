@@ -23,6 +23,8 @@ pub(super) struct Refresh {
 	/// What admission fixed, except `dial` and `accept`, the union of the live credentials'.
 	admitted: Granted,
 	stats: moq_net::stats::Session,
+	/// The connection credential's tier, shared with the lease.
+	tier: super::LiveTier,
 	role: Option<Role>,
 	credentials: Keyed<Credential>,
 	/// The entry in `credentials` for the connection's own credential, while it holds the
@@ -258,6 +260,7 @@ impl Refresh {
 			source: lease.source.take(),
 			admitted: lease.token.clone(),
 			stats: lease.stats.clone(),
+			tier: lease.tier.clone(),
 			role,
 			credentials: Keyed::default(),
 			connection: None,
@@ -694,7 +697,8 @@ impl Refresh {
 					let credential = self.credentials.get_mut(id).expect("observed credential");
 					credential.expires = grant.deadline();
 					if self.connection == Some(id) {
-						self.stats.retag(fresh.tier, &fresh.label);
+						self.stats.retag(fresh.tier.clone(), &fresh.label);
+						self.tier.set(fresh.tier);
 					}
 					let metadata = std::mem::take(&mut grant.metadata);
 					if *credential.metadata != metadata {
