@@ -3,7 +3,7 @@ use moq_net::Timestamp;
 use super::*;
 use crate::encode::Backend;
 use crate::render::export::Route;
-use crate::render::export::tests::{center, near};
+use crate::render::export::tests::{center, exports_the_configured_color, near};
 use crate::render::export::texture;
 
 #[test]
@@ -49,7 +49,7 @@ async fn dx12(software: bool) -> (wgpu::Device, wgpu::Queue) {
 #[tokio::test]
 async fn a_software_adapter_is_refused_at_setup() {
 	let (device, queue) = dx12(true).await;
-	let Err(err) = Exporter::open(&device, &queue, Size::new(64, 48), Route::Gpu) else {
+	let Err(err) = Exporter::open(&device, &queue, Size::new(64, 48), Route::Gpu, Color::BT601) else {
 		panic!("WARP exported shared textures");
 	};
 	assert!(err.to_string().contains("Direct3D11 video device"), "{err}");
@@ -62,7 +62,7 @@ async fn a_software_adapter_is_refused_at_setup() {
 async fn exports_an_nv12_texture() {
 	let (device, queue) = dx12(false).await;
 	let size = Size::new(64, 48);
-	let mut exporter = Exporter::open(&device, &queue, size, Route::Gpu).unwrap();
+	let mut exporter = Exporter::open(&device, &queue, size, Route::Gpu, Color::BT601).unwrap();
 
 	let red = texture(&device, &queue, size, [255, 0, 0, 255]);
 	let mut held: Vec<_> = (0..Exporter::DEPTH)
@@ -99,6 +99,13 @@ async fn exports_an_nv12_texture() {
 async fn media_foundation_encodes_the_export_in_place() {
 	let (device, queue) = dx12(false).await;
 	encode_export(device, queue, Backend::Auto).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a Media Foundation hardware H.264 encoder"]
+async fn exports_the_configured_color_to_media_foundation() {
+	let (device, queue) = dx12(false).await;
+	exports_the_configured_color(device, queue, "mediafoundation").await;
 }
 
 #[tokio::test]

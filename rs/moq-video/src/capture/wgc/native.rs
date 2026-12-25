@@ -432,7 +432,7 @@ impl Capture {
 				// keeping a WGC pool frame. It has the size the caller asked for,
 				// scaled on the GPU along with the conversion.
 				let native = opened.unwrap();
-				let texture = d3d11::Texture::capture(&self.device, &texture, native, scaled(config, native))?;
+				let texture = d3d11::Texture::capture(&self.device, &texture, native, scaled(config, native), None)?;
 				chan.push_native(Surface::Texture(texture), timestamp);
 				startup.delivered();
 			}

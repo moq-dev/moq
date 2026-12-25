@@ -2372,21 +2372,23 @@ pub mod d3d11 {
 		/// and the NV12 scaler does the rest, on both axes or not at all
 		/// ([`Plan::capture_stage`]). A driver
 		/// that refuses the NV12 pass gets one conversion straight to `scaled`.
-		/// Either way the frame has the color [`Color::infer`] gives its output
-		/// size.
+		/// Either way the frame is in `color`, or what [`Color::infer`] gives its
+		/// output size.
 		#[cfg(any(feature = "capture", feature = "render"))]
 		pub(crate) fn capture(
 			device: &ID3D11Device,
 			source: &ID3D11Texture2D,
 			size: Size,
 			scaled: Option<Size>,
+			color: Option<Color>,
 		) -> Result<Self, Error> {
 			// Validates the size the caller asked for, and evens it.
 			let direct = Plan::capture(size, scaled)?;
 			let target = direct.target;
 			// The color of the output size, not of the stage, so that a source
 			// does not change its color when its size crosses a halving.
-			let color = Color::infer(target);
+			let color = color.unwrap_or_else(|| Color::infer(target));
+			let direct = direct.with_color(color)?;
 			let stage = Plan::capture_stage(direct.picture, target);
 			if stage == target {
 				return Self::convert(device, source, size, direct, color);
@@ -3031,7 +3033,7 @@ pub mod d3d11 {
 					}
 				}
 				let source = upload_bgra(&device, size, &pixels);
-				let output = Texture::capture(&device, &source, size, None).expect("BGRA to NV12");
+				let output = Texture::capture(&device, &source, size, None, None).expect("BGRA to NV12");
 				let expected_size = Size::new(size.width & !1, size.height & !1);
 				let color = Color::infer(expected_size);
 				assert_eq!(Size::new(output.width, output.height), expected_size);
@@ -3076,7 +3078,7 @@ pub mod d3d11 {
 				Size::new(640, 1920),
 				Size::new(2000, 1500),
 			] {
-				let output = Texture::capture(&device, &source, size, Some(scaled)).expect("BGRA to NV12");
+				let output = Texture::capture(&device, &source, size, Some(scaled), None).expect("BGRA to NV12");
 				let expected = Size::new(scaled.width & !1, scaled.height & !1);
 				let color = Color::infer(expected);
 				assert_eq!(Size::new(output.width, output.height), expected);
@@ -3110,7 +3112,7 @@ pub mod d3d11 {
 				.unwrap();
 
 			let source = upload_bgra(&device, size, &[0, 0, 255, 255].repeat(size.pixels() as usize));
-			let output = Texture::capture(&device, &source, size, Some(target)).expect("one-pass fallback");
+			let output = Texture::capture(&device, &source, size, Some(target), None).expect("one-pass fallback");
 			assert_eq!(Size::new(output.width, output.height), target);
 			assert_red(&output.download_i420().unwrap(), color);
 			let staged = key(Plan::capture(size, Some(stage)).unwrap().with_color(color).unwrap());
@@ -3158,14 +3160,14 @@ pub mod d3d11 {
 			for size in [Size::new(640, 480), Size::new(1280, 720), Size::new(1920, 1080)] {
 				let pixels = [0, 0, 255, 255].repeat(size.pixels() as usize);
 				let source = upload_bgra(&device, size, &pixels);
-				Texture::capture(&device, &source, size, None)
+				Texture::capture(&device, &source, size, None, None)
 					.unwrap()
 					.download_i420()
 					.unwrap();
 				let start = std::time::Instant::now();
 				let mut output = None;
 				for _ in 0..32 {
-					output = Some(Texture::capture(&device, &source, size, None).unwrap());
+					output = Some(Texture::capture(&device, &source, size, None, None).unwrap());
 				}
 				let submitted = start.elapsed();
 				// Mapping the final result fences the preceding ordered GPU blits.
