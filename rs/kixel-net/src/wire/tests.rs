@@ -367,29 +367,6 @@ fn a_header_names_a_service() {
 	assert!(Header::decode(&mut Decoder::new(&[0x20, 2])).is_err());
 }
 
-/// AUTH_OK carries no prefix its reader would refuse, in any of its sets.
-#[test]
-fn a_grant_prefix_past_a_path_does_not_encode() {
-	let prefix = |len: usize| crate::Prefixes::from("a".repeat(len).parse::<crate::Prefix>().unwrap());
-	let reply = |len: usize, at: usize| {
-		let [publish, subscribe, dial, accept, push, listen] =
-			std::array::from_fn(|set| prefix(if set == at { len } else { 1 }));
-		AuthReply::Ok {
-			publish,
-			subscribe,
-			dial,
-			accept,
-			push,
-			listen,
-			expires: None,
-		}
-	};
-	for at in 0..6 {
-		assert!(reply(Path::MAX_BYTES, at).to_vec().is_ok());
-		assert!(reply(Path::MAX_BYTES + 1, at).to_vec().is_err());
-	}
-}
-
 /// `body` framed as a message without a type.
 fn untyped(body: &[u8]) -> Vec<u8> {
 	typed(0, body).split_off(1)

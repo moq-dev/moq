@@ -54,16 +54,6 @@ fn auth_ok_round_trips() {
 	}
 }
 
-#[test]
-fn auth_ok_refuses_oversized_prefix() {
-	let msg = AuthReply::Ok(AuthOk {
-		publish: prefixes(&[&format!("{}a", "é".repeat(crate::Path::MAX_BYTES / 2))]),
-		subscribe: prefixes(&[]),
-		expires: None,
-	});
-	assert!(encode(&msg, Version::Lite07).is_err());
-}
-
 /// The exact bytes, shared with `js/net/src/lite/auth.test.ts` so both encoders agree.
 #[test]
 fn auth_ok_golden() {

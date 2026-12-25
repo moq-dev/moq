@@ -234,9 +234,6 @@ test("AUTH_OK prefix length is limited in UTF-8 bytes", async () => {
 	expect(await decodeAuthReplyMaybe(r, version)).toBeInstanceOf(AuthOk);
 
 	const excessive = `${limit}a`;
-	const ok = new AuthOk(prefixes(excessive), prefixes());
-	await expect(roundTrip((w) => ok.encode(w, version))).rejects.toThrow("prefix too long");
-
 	const invalid = await roundTrip((w) =>
 		Message.encode(
 			w,

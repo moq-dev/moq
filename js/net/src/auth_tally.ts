@@ -166,14 +166,15 @@ class Counts {
 		if (!this.members.ceil(prefix)?.equals(prefix)) return;
 		this.members.delete(prefix);
 		flip(prefix);
-		let from = prefix;
-		for (;;) {
-			const child = this.#counts.ceil(from)?.prefix;
-			if (!child || !prefix.matches(child.text)) break;
+		let child = this.#counts.ceil(prefix)?.prefix;
+		while (child && prefix.matches(child.text)) {
 			this.members.insert(child);
 			flip(child);
-			// First possible sibling in segment order, skipping every hidden descendant.
-			from = Prefix.parse(`${child.text}\0`);
+			let next = this.#counts.higher(child)?.prefix;
+			// First possible sibling in segment order, skipping every hidden descendant. It fits a
+			// prefix since the longer descendant does.
+			if (next && child.matches(next.text)) next = this.#counts.ceil(Prefix.parse(`${child.text}\0`))?.prefix;
+			child = next;
 		}
 	}
 }

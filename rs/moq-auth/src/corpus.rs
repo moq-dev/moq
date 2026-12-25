@@ -20,7 +20,16 @@ struct Corpus {
 	grants: Vec<Case>,
 	roots: Vec<RootCase>,
 	details: Vec<DetailCase>,
+	limits: Limits,
 	fields: Fields,
+}
+
+/// The most bytes a token and a prefix may hold.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Limits {
+	token_bytes: usize,
+	prefix_bytes: usize,
 }
 
 /// The wire keys of each struct both languages parse, sorted.
@@ -209,6 +218,55 @@ fn details() {
 		assert_eq!(refusal.reason, crate::refusal::Reason::Forbidden);
 		assert_eq!(refusal.detail.is_some(), case.valid, "{:?}", case.detail);
 	}
+}
+
+#[kio::test]
+async fn limits() {
+	let corpus = corpus();
+	let Limits {
+		token_bytes,
+		prefix_bytes,
+	} = corpus.limits;
+	assert_eq!(crate::key::MAX_TOKEN_BYTES, token_bytes);
+	assert_eq!(moq_net::Path::MAX_BYTES, prefix_bytes);
+
+	let key: Key = serde_json::from_value(corpus.keys["hs256"].clone()).unwrap();
+	let set = KeySet::new([key.clone()]).unwrap();
+	// Refused by length before it is read, and one byte shorter for what it holds.
+	let refused = format!("longer than {token_bytes} bytes");
+	let long = "a".repeat(token_bytes + 1);
+	for (token, by_length) in [(&long[..], true), (&long[1..], false)] {
+		for verified in [key.verify(token), set.verify(token)] {
+			let err = verified.unwrap_err().to_string();
+			assert_eq!(err.contains(&refused), by_length, "{err}");
+		}
+	}
+
+	// The most prefixes every role may list fit, at a realistic length.
+	let list = |len: usize| -> crate::Prefixes {
+		let member = |i| {
+			format!("customer/project-{i}/room/{}", "x".repeat(len))
+				.parse()
+				.unwrap()
+		};
+		(0..1024).map(member).collect()
+	};
+	let claims = Claims {
+		publish: list(64).into(),
+		subscribe: list(64).into(),
+		push: list(64),
+		listen: list(64),
+		..Default::default()
+	};
+	let verified = set.verify(&key.sign(&claims).unwrap()).unwrap();
+	assert_eq!(verified.listen.len(), 1024);
+
+	// A token nothing would verify is never signed.
+	let claims = Claims::default().with_publish(list(1024));
+	assert!(key.sign(&claims).unwrap_err().to_string().contains(&refused));
+
+	assert!("a".repeat(prefix_bytes).parse::<crate::Prefix>().is_ok());
+	assert!("a".repeat(prefix_bytes + 1).parse::<crate::Prefix>().is_err());
 }
 
 /// Records the field names a derived `Deserialize` passes to `deserialize_struct`, then

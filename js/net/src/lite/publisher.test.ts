@@ -6003,13 +6003,13 @@ test("a lite-07 prefix wider than the grant is answered region by region", async
 	}
 });
 
-// A granted prefix too long to be a path holds no region: a claim above it is not presented
-// there, which the wire could not carry, and the session stays up.
-test("a lite-07 granted prefix too long for a path presents nothing", async () => {
+// A granted prefix no path can name, its escaped slashes passing the wire depth, holds no region:
+// a claim above it is not presented there, which the wire could not carry, and the session stays up.
+test("a lite-07 granted prefix no path can name presents nothing", async () => {
 	const origin = new OriginProducer();
-	const long = `a/${"x".repeat(Path.MAX_BYTES)}`;
+	const unnamed = `a/x${"\\/x".repeat(31)}`;
 	const grant = new Signal<Grant | undefined>({
-		publish: Path.Prefixes.parse([long, "c"]),
+		publish: Path.Prefixes.parse([unnamed, "c"]),
 		subscribe: new Path.Prefixes(),
 	});
 	const broadcasts = ["a", "c/y"].map((path) => publish(origin, Path.from(path)));

@@ -38,6 +38,19 @@ describe("Prefix", () => {
 		expect(code(() => Prefix.parse(Array(32).fill("a").join("/")))).toBe("ok");
 	});
 
+	test("bounds the UTF-8 bytes, parsed or rooted", () => {
+		for (const text of ["a".repeat(4096), "é".repeat(2048), "😀".repeat(1024), `${"€".repeat(1365)}a`]) {
+			expect(Prefix.parse(text).text).toBe(text);
+			expect(code(() => Prefix.parse(`${text}a`))).toBe("path");
+			expect(code(() => Prefix.parse("a").rooted(text))).toBe("path");
+			expect(Prefix.all().rooted(text).text).toBe(text);
+		}
+		// The separator counts too.
+		const half = Prefix.parse("é".repeat(1024));
+		expect(half.rooted("a".repeat(2047)).text.length).toBe(2047 + 1 + 1024);
+		expect(code(() => half.rooted("a".repeat(2048)))).toBe("path");
+	});
+
 	test("the empty prefix covers everything", () => {
 		const all = Prefix.parse("");
 		expect(all.equals(Prefix.all())).toBe(true);

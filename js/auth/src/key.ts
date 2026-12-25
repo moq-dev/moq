@@ -5,7 +5,7 @@ import { type Algorithm, AlgorithmSchema } from "./algorithm.ts";
 import { type Claims, ClaimsFieldsSchema, type ClaimsInput, ClaimsSchema, Scope, ScopeSchema } from "./claims.ts";
 import * as Json from "./json.ts";
 import * as Path from "./path.ts";
-import { encodeClaims, writtenScope } from "./wire.ts";
+import { boundToken, encodeClaims, writtenScope } from "./wire.ts";
 
 /**
  * A validated key identifier (kid). At most 128 alphanumeric, hyphen, or underscore characters.
@@ -237,6 +237,8 @@ async function sign(key: Key, claims: ClaimsInput): Promise<string> {
 			...(key.kid && { kid: key.kid }),
 		})
 		.sign(joseKey);
+	// Nothing verifies a longer one.
+	boundToken(jwt);
 
 	return jwt;
 }
@@ -244,6 +246,7 @@ async function sign(key: Key, claims: ClaimsInput): Promise<string> {
 /** Verify a token's signature and this crate's strict claims, expiry, not-before, and key scope. */
 async function verify(key: PublicKey | SymmetricKey, token: string): Promise<Claims> {
 	ensureOperationSupported(key, "verify");
+	boundToken(token);
 	const joseKey = await importJoseKey(key, "verify");
 	const { payload, protectedHeader } = await jose.compactVerify(token, joseKey, {
 		algorithms: [key.alg],

@@ -22,6 +22,8 @@ pub enum InvalidPrefix {
 	InvalidSegment(String),
 	/// More than [`Path::MAX_PARTS`] segments.
 	TooManySegments,
+	/// Longer than [`Path::MAX_BYTES`].
+	TooLong,
 }
 
 impl fmt::Display for InvalidPrefix {
@@ -49,6 +51,7 @@ impl fmt::Display for InvalidPrefix {
 			Self::EmptySegment => write!(f, "invalid prefix: empty path segment"),
 			Self::InvalidSegment(segment) => write!(f, "invalid prefix: invalid segment {segment:?}"),
 			Self::TooManySegments => write!(f, "invalid prefix: more than {} segments", Path::MAX_PARTS),
+			Self::TooLong => write!(f, "invalid prefix: more than {} bytes", Path::MAX_BYTES),
 		}
 	}
 }
@@ -59,7 +62,7 @@ impl std::error::Error for InvalidPrefix {}
 ///
 /// The empty prefix covers every path. A prefix is spelled like a path: `/`-separated
 /// segments, a `\` escaping the `\` or `/` after it, at most [`Path::MAX_PARTS`]
-/// segments, and no leading, trailing, or doubled `/`. It never holds a `*`: parsing one
+/// segments and [`Path::MAX_BYTES`] bytes, and no leading, trailing, or doubled `/`. It never holds a `*`: parsing one
 /// fails loudly with [`InvalidPrefix::Wildcard`], since a grant never names a wildcard.
 ///
 /// Ordered segment by segment, so a prefix sorts right before every path beneath it.
@@ -98,7 +101,7 @@ impl Prefix {
 
 	/// This prefix placed beneath the path `root`, normalized like a broadcast path (slashes
 	/// trimmed and collapsed). Fails when `root` holds a wildcard or a malformed escape, or
-	/// the result has too many segments.
+	/// the result has too many segments or bytes.
 	pub fn rooted(&self, root: &str) -> Result<Self, InvalidPrefix> {
 		let root: Prefix = normalize(root).parse()?;
 		match (root.is_empty(), self.is_empty()) {
@@ -107,6 +110,9 @@ impl Prefix {
 			(false, false) => {
 				if parts(&root.text).count() + parts(&self.text).count() > Path::MAX_PARTS {
 					return Err(InvalidPrefix::TooManySegments);
+				}
+				if root.text.len() + 1 + self.text.len() > Path::MAX_BYTES {
+					return Err(InvalidPrefix::TooLong);
 				}
 				Ok(Self {
 					text: format!("{}/{}", root.text, self.text),
@@ -194,6 +200,9 @@ impl FromStr for Prefix {
 	fn from_str(text: &str) -> Result<Self, InvalidPrefix> {
 		if text.contains('*') {
 			return Err(InvalidPrefix::Wildcard(text.to_string()));
+		}
+		if text.len() > Path::MAX_BYTES {
+			return Err(InvalidPrefix::TooLong);
 		}
 		// One past the limit is enough to refuse, without splitting a peer's megabytes of
 		// `a/a/...` first.

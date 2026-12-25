@@ -12,6 +12,7 @@ import * as z from "zod/mini";
 import type { Claims, ClaimsInput } from "./claims.ts";
 import * as Json from "./json.ts";
 import { Key, KeySchema, type PublicKey } from "./key.ts";
+import { boundToken } from "./wire.ts";
 
 /**
  * A JWK Set.
@@ -99,6 +100,7 @@ async function sign(set: KeySet, claims: ClaimsInput): Promise<string> {
  * A token without a `kid` is accepted only when the set holds exactly one key and that key has no `kid`.
  */
 async function verify(set: KeySet, token: string): Promise<Claims> {
+	boundToken(token);
 	let kid: string | undefined;
 	try {
 		kid = jose.decodeProtectedHeader(token).kid;

@@ -50,6 +50,20 @@ fn refuses_what_is_not_a_path() {
 }
 
 #[test]
+fn bounds_the_bytes_parsed_or_rooted() {
+	for text in ["a".repeat(Path::MAX_BYTES), "é".repeat(Path::MAX_BYTES / 2)] {
+		assert_eq!(prefix(&text).as_str(), text);
+		assert_eq!(format!("{text}a").parse::<Prefix>(), Err(InvalidPrefix::TooLong));
+		assert_eq!(prefix("a").rooted(&text), Err(InvalidPrefix::TooLong));
+		assert_eq!(Prefix::all().rooted(&text).unwrap().as_str(), text);
+	}
+	// The separator counts too.
+	let half = prefix(&"é".repeat(1024));
+	assert_eq!(half.rooted(&"a".repeat(2047)).unwrap().as_str().len(), Path::MAX_BYTES);
+	assert_eq!(half.rooted(&"a".repeat(2048)), Err(InvalidPrefix::TooLong));
+}
+
+#[test]
 fn covers_its_subtree_by_segment() {
 	let room = prefix("room");
 	assert!(room.matches("room"));

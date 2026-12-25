@@ -479,7 +479,7 @@ impl Policy {
 		let keys = self.keys.as_ref().ok_or(Denial::NoKeys)?;
 		// Every key source reads the header first, so a token that is not a JWT fails here
 		// whichever one is configured.
-		let header = jsonwebtoken::decode_header(jwt).map_err(|err| Denial::MalformedToken(err.to_string()))?;
+		let header = crate::key::header(jwt).map_err(|err| Denial::MalformedToken(err.to_string()))?;
 		let set = match keys {
 			Keys::File(path) => self.cache.load(path, Format::Key).await?,
 			Keys::Dir(dir) => {

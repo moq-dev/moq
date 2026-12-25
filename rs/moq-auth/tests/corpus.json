@@ -1299,6 +1299,7 @@
 		{ "detail": "quota/exceeded", "valid": false },
 		{ "detail": "é", "valid": false }
 	],
+	"limits": { "token_bytes": 1048576, "prefix_bytes": 4096 },
 	"fields": {
 		"scope": ["get", "listen", "publish", "push", "put", "root", "subscribe"],
 		"claims": [

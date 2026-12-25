@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use kixel_net::{
-	Prefixes,
+	Prefix, Prefixes,
 	auth::Grant,
 	clock::EPOCH,
 	link::{self, CloseCode, Config, Credential, Error, Limits, Refusal, Service, Verdict},
@@ -15,7 +15,7 @@ fn credential(text: &str) -> Credential {
 }
 
 fn prefix(path: &str) -> Prefixes {
-	Prefixes::from(path.parse::<kixel_net::Prefix>().unwrap())
+	Prefixes::from(path.parse::<Prefix>().unwrap())
 }
 
 /// Either end presents opaque bytes, and grants what it makes of the other's.
@@ -250,12 +250,15 @@ fn a_request_is_refused() {
 	));
 }
 
-/// A grant naming a prefix longer than any path is refused, rather than sent for the peer to
+/// A grant longer than any message is refused, rather than sent for the peer to
 /// close the link over.
 #[test]
 fn a_grant_too_long_to_send_is_refused() {
 	let mut world = World::new();
-	let long = prefix(&"a".repeat(kixel_net::Path::MAX_BYTES + 1));
+	// Each prefix fits a path, but no message holds them all.
+	let long: Prefixes = (0..20)
+		.map(|i| format!("{i}/{}", "a".repeat(4000)).parse::<Prefix>().unwrap())
+		.collect();
 	let pair = world.link(Config::new(), |_| {
 		Config::new().with_grant(Grant::default().with_dial(long))
 	});

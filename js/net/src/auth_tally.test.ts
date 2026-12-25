@@ -8,6 +8,8 @@ import { Prefix, Prefixes } from "./prefix.ts";
 
 // Nested, sibling, look-alike (`ab` beside `a`), and escaped (`b\/c` is one segment) prefixes.
 const TEXTS = ["", "a", "a/b", "a/b/c", "a/b!", "a/b\0", "a/c", "ab", "b", "b\\/c", "b\\/c/d", "b/c"];
+// The longest prefix there is, which nothing can extend.
+TEXTS.push(`a/${"b".repeat(4094)}`);
 const prefixes = fc.subarray(TEXTS).map((texts) => new Prefixes(texts.map((text) => Prefix.parse(text))));
 const expires = fc.option(
 	fc.integer({ min: 1, max: 4 }).map((secs) => Wall.UNIX_EPOCH.add(Duration.secs(secs))),

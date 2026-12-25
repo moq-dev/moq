@@ -62,16 +62,11 @@ pub(crate) enum AuthReply {
 	Error { code: u32, reason: String },
 }
 
-fn encode_prefixes(body: &mut Encoder, prefixes: &Prefixes) -> Result<(), EncodeError> {
+fn encode_prefixes(body: &mut Encoder, prefixes: &Prefixes) {
 	body.varint(prefixes.len() as u64);
 	for prefix in prefixes {
-		// A `Prefix` may be longer than any path it could match.
-		if prefix.as_str().len() > Path::MAX_BYTES {
-			return Err(EncodeError);
-		}
 		body.blob(prefix.as_str().as_bytes());
 	}
-	Ok(())
 }
 
 fn decode_prefixes(body: &mut Decoder<'_>) -> Result<Prefixes, DecodeError> {
@@ -135,7 +130,7 @@ impl Message for AuthReply {
 				expires,
 			} => {
 				for prefixes in [publish, subscribe, dial, accept, push, listen] {
-					encode_prefixes(body, prefixes)?;
+					encode_prefixes(body, prefixes);
 				}
 				// One lapsing within the millisecond still lapses.
 				body.varint(expires.map_or(0, |expires| expires.clamp(1, MAX_EXPIRES)));

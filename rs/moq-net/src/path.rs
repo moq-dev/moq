@@ -105,9 +105,6 @@ impl<V> Encode<V> for Prefixes {
 	fn encode(&self, w: &mut Encoder<'_>, _: V) -> Result<(), EncodeError> {
 		w.varint(self.len() as u64)?;
 		for prefix in self {
-			if prefix.as_str().len() > Path::MAX_BYTES {
-				return Err(EncodeError::BoundsExceeded);
-			}
 			w.string(prefix.as_str())?;
 		}
 		Ok(())
@@ -121,11 +118,8 @@ impl<'a, V> Decode<'a, V> for Prefixes {
 		// is what bounds how many prefixes actually fit.
 		let mut prefixes = Vec::new();
 		for _ in 0..count {
-			// A wildcard is refused like any other malformed prefix.
+			// A wildcard or an overlong prefix is refused like any other malformed one.
 			let text = r.str()?;
-			if text.len() > Path::MAX_BYTES {
-				return Err(DecodeError::InvalidValue);
-			}
 			let prefix = Prefix::try_from(text).map_err(|_| DecodeError::InvalidValue)?;
 			prefixes.push(prefix);
 		}

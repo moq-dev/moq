@@ -20,6 +20,18 @@ import type { Claims } from "./claims.ts";
 export const MAX_SEGMENTS = 32;
 
 /**
+ * The most bytes a token may hold: room for lists of 1,024 realistic prefixes, within the 2 MiB
+ * body an auth server reads. The shared corpus holds it to the Rust crate's.
+ */
+export const MAX_TOKEN_BYTES = 1024 * 1024;
+
+/** Throw on a token longer than {@link MAX_TOKEN_BYTES}, before any of it is decoded or hashed. */
+export function boundToken(token: string): void {
+	// A compact JWT is ASCII, so its length is its bytes; any other text fails to decode.
+	if (token.length > MAX_TOKEN_BYTES) throw new Error(`token is longer than ${MAX_TOKEN_BYTES} bytes`);
+}
+
+/**
  * Refuses a list of more than 1,024 prefixes, counted as listed. Placing a list beneath its root
  * copies the root into each member, so this bounds that copying. Mirrors `MAX_PREFIXES` in the
  * Rust crate's `wire.rs`.

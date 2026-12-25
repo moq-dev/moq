@@ -49,6 +49,11 @@ impl<K: Ord, V> Map<K, V> {
 		self.range_from(key).next().map(|(k, _)| k)
 	}
 
+	/// The first key strictly after `key`.
+	pub(super) fn after(&self, key: &K) -> Option<&K> {
+		self.range_from(key).map(|(k, _)| k).find(|k| *k != key)
+	}
+
 	pub(super) fn floor(&self, key: &K) -> Option<&K> {
 		self.rest
 			.range(..=key)

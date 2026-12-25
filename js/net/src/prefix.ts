@@ -73,6 +73,16 @@ const MAX_LISTED = 1024;
 // The most segments a prefix may have, matching the path limit on the wire.
 const MAX_SEGMENTS = 32;
 
+// The most UTF-8 bytes a prefix may have, matching the path limit on the wire.
+const MAX_BYTES = 4096;
+
+// Whether `text` is longer than `MAX_BYTES`. A UTF-16 unit is one to three UTF-8 bytes, so only a
+// length between the two bounds is worth encoding to count.
+function tooLong(text: string): boolean {
+	if (text.length * 3 <= MAX_BYTES) return false;
+	return text.length > MAX_BYTES || new TextEncoder().encode(text).byteLength > MAX_BYTES;
+}
+
 /** The non-empty segments of a path, normalized like a broadcast path. */
 function splitPath(path: string): string[] {
 	return parts(path).filter((part) => part !== "");
@@ -97,7 +107,7 @@ export namespace InvalidPrefix {
 	export type Code =
 		/** It holds a `*`: a grant is a prefix, never a wildcard. */
 		| "wildcard"
-		/** It is not a valid path: an empty segment, a bad escape, or too many segments. */
+		/** It is not a valid path: an empty segment, a bad escape, too many segments, or too many bytes. */
 		| "path";
 }
 
@@ -170,11 +180,12 @@ export class Prefix {
 
 	/**
 	 * Parse a grant member. Throws {@link InvalidPrefix}: `wildcard` for any `*`, and `path`
-	 * for a leading, trailing, or doubled `/`, a `\` that escapes neither `\` nor `/`, or more
-	 * than 32 segments.
+	 * for a leading, trailing, or doubled `/`, a `\` that escapes neither `\` nor `/`, more
+	 * than 32 segments, or more than 4096 UTF-8 bytes.
 	 */
 	static parse(text: string): Prefix {
 		if (text.includes("*")) throw wildcard(text);
+		if (tooLong(text)) throw new InvalidPrefix("path", `invalid prefix: more than ${MAX_BYTES} bytes`);
 		const invalid = (reason: string) =>
 			new InvalidPrefix("path", `invalid prefix ${JSON.stringify(text)}: ${reason}`);
 		// One past the limit is enough to refuse, without splitting a peer's megabytes of `a/a/...` first.
@@ -231,14 +242,16 @@ export class Prefix {
 	/**
 	 * This prefix placed beneath the path `root`, normalized like a broadcast path (slashes
 	 * trimmed and collapsed). Throws {@link InvalidPrefix} when `root` holds a wildcard or a
-	 * malformed escape, or the result has more than 32 segments.
+	 * malformed escape, or the result has more than 32 segments or 4096 UTF-8 bytes.
 	 */
 	rooted(root: string): Prefix {
 		const segments = [...Prefix.parse(splitPath(root).join("/")).segments, ...this.segments];
 		if (segments.length > MAX_SEGMENTS) {
 			throw new InvalidPrefix("path", `more than ${MAX_SEGMENTS} segments`);
 		}
-		return new Prefix(segments);
+		const prefix = new Prefix(segments);
+		if (tooLong(prefix.text)) throw new InvalidPrefix("path", `more than ${MAX_BYTES} bytes`);
+		return prefix;
 	}
 
 	/**

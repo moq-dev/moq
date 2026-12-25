@@ -4166,15 +4166,14 @@ test("a `*` is refused everywhere a path is named", async () => {
 		expect(() => Path.from("a".repeat(Path.MAX_BYTES + 1))).toThrow("bytes");
 		const rooted = origin.scope(Path.from("a".repeat(Path.MAX_BYTES - 1)), new Path.Prefixes([Path.Prefix.all()]));
 		expect(() => rooted.consume().announced(Path.from("b"))).toThrow("bytes");
-		// A grant the root pushes past them is left out of the listing's watch rather than asked about.
+		// Nor is a grant the root pushes past them.
+		expect(() => origin.scope(Path.from("a".repeat(Path.MAX_BYTES - 1)), Path.Prefixes.parse(["b"]))).toThrow(
+			"bytes",
+		);
+		// A grant ending in an escaped `/`, which a peer's decoder refuses, is left out of the listing's
+		// watch rather than asked about, while its siblings are watched.
 		const interests: string[] = [];
 		const unlisten = wireOf(origin).interests((prefix) => interests.push(prefix));
-		const granted = origin.scope(Path.from("a".repeat(Path.MAX_BYTES - 1)), Path.Prefixes.parse(["b"]));
-		granted.consume().announced().close();
-		await new Promise<void>((resolve) => setImmediate(resolve));
-		expect(interests.filter((prefix) => Path.check(prefix as Path.Valid) !== undefined)).toEqual([]);
-		// So is one ending in an escaped `/`, which a peer's decoder refuses, while its siblings are watched.
-		interests.length = 0;
 		const escaped = origin.scope(Path.empty(), Path.Prefixes.parse(["ok", "bad\\/"]));
 		escaped.consume().announced().close();
 		await new Promise<void>((resolve) => setImmediate(resolve));

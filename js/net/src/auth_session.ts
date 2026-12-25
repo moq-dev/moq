@@ -13,7 +13,6 @@ export async function encodePrefixes(w: Writer, prefixes: Path.Prefixes) {
 	await w.u53(prefixes.size);
 	for (const prefix of prefixes) {
 		const bytes = new TextEncoder().encode(prefix.text);
-		if (bytes.length > Path.MAX_BYTES) throw new Unsupported("AUTH_OK prefix too long");
 		await w.u53(bytes.length);
 		await w.write(bytes);
 	}

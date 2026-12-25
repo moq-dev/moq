@@ -261,16 +261,18 @@ impl Counts {
 				continue;
 			}
 			delta.removed(prefix.clone());
-			// Skip whole shadowed subtrees. Appending the lowest code point to the
-			// final segment gives the first possible sibling after that subtree.
-			let mut from = prefix.clone();
-			while let Some(child) = self.counts.at_or_after(&from) {
-				if !prefix.matches(child.as_str()) {
-					break;
-				}
+			let mut next = self.counts.at_or_after(prefix);
+			while let Some(child) = next.filter(|child| prefix.matches(child.as_str())) {
 				self.members.0.insert(child.clone(), ());
 				delta.added(child.clone());
-				from = Prefix::try_from(format!("{child}\0")).expect("extending a valid segment");
+				next = self.counts.after(child);
+				// Skip the whole shadowed subtree. Appending the lowest code point to the
+				// final segment gives the first possible sibling after it, which fits a
+				// prefix since the longer descendant does.
+				if next.is_some_and(|next| child.matches(next.as_str())) {
+					let sibling = Prefix::try_from(format!("{child}\0")).expect("shorter than a descendant");
+					next = self.counts.at_or_after(&sibling);
+				}
 			}
 		}
 		if delta.is_empty() {

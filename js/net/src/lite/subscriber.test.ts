@@ -733,7 +733,7 @@ test("a lite-07 region granted under a wider prefix syncs at the next answer", a
 	subscriber.close();
 });
 
-test("a lite-07 grant gaining a prefix too long for a path keeps every reader synced", async () => {
+test("a lite-07 grant gaining a prefix no path can name keeps every reader synced", async () => {
 	const v = Version.DRAFT_07;
 	const subscribe = (...paths: string[]): Grant => ({
 		publish: new Path.Prefixes(),
@@ -748,8 +748,8 @@ test("a lite-07 grant gaining a prefix too long for a path keeps every reader sy
 	await settle();
 	expect(everything.synced.peek()).toBe(true);
 
-	// A prefix no path can name covers nothing the peer could answer.
-	grant.set(subscribe("a", `b${"x".repeat(Path.MAX_BYTES)}`));
+	// Its escaped slashes count against the wire depth, so this covers nothing the peer could answer.
+	grant.set(subscribe("a", `b${"\\/x".repeat(32)}`));
 	await settle();
 	expect(everything.synced.peek()).toBe(true);
 

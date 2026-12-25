@@ -5,9 +5,14 @@ use crate::{Prefixes, auth::Grant};
 
 /// Prefixes drawn from a small tree, so grants nest, overlap, and repeat.
 fn prefixes() -> impl Strategy<Value = Prefixes> {
-	let prefix = prop::sample::select(vec![
+	let mut texts = [
 		"", "a", "a/b", "a/b/c", "a/b!", "a/b\0", "a/c", "b", "b/a", "c\\/d", "c",
-	]);
+	]
+	.map(String::from)
+	.to_vec();
+	// The longest prefix there is, which nothing can extend.
+	texts.push(format!("a/{}", "b".repeat(crate::Path::MAX_BYTES - 2)));
+	let prefix = prop::sample::select(texts);
 	prop::collection::vec(prefix, 0..4).prop_map(|texts| {
 		texts
 			.into_iter()

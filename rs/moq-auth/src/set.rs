@@ -144,7 +144,7 @@ impl KeySet {
 	}
 
 	pub(crate) fn key(&self, token: &str) -> crate::Result<Arc<Key>> {
-		let header = jsonwebtoken::decode_header(token)?;
+		let header = crate::key::header(token)?;
 		match header.kid {
 			Some(kid) => self
 				.find(kid.as_str())

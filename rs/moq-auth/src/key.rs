@@ -10,6 +10,27 @@ use std::str::FromStr;
 use std::sync::OnceLock;
 use std::{collections::HashSet, fmt, path::Path as StdPath};
 
+/// The most bytes a token may hold: room for lists of 1,024 realistic prefixes, within the 2 MiB
+/// body an auth server reads. The shared corpus holds it to `@moq/auth`'s.
+pub(crate) const MAX_TOKEN_BYTES: usize = 1024 * 1024;
+
+/// Refuse a token longer than [`MAX_TOKEN_BYTES`].
+fn bound_token(token: &str) -> crate::Result<()> {
+	match token.len() > MAX_TOKEN_BYTES {
+		true => Err(crate::Error::Jwt(format!(
+			"token is longer than {MAX_TOKEN_BYTES} bytes"
+		))),
+		false => Ok(()),
+	}
+}
+
+/// A token's header, unverified. Every read of a token starts here, so one that is too long is
+/// refused before any of it is decoded or hashed.
+pub(crate) fn header(token: &str) -> crate::Result<Header> {
+	bound_token(token)?;
+	Ok(jsonwebtoken::decode_header(token)?)
+}
+
 /// Cryptographic operations that a key can perform.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[serde(rename_all = "camelCase")]
@@ -630,7 +651,7 @@ impl Key {
 		if !self.operations.contains(&KeyOperation::Verify) {
 			return Err(KeyError::VerifyUnsupported.into());
 		}
-		let header = jsonwebtoken::decode_header(token)?;
+		let header = header(token)?;
 		match (self.kid.as_ref(), header.kid.as_deref()) {
 			(Some(expected), Some(actual)) if expected.encode() == actual => Ok(()),
 			(Some(_), None) => Err(KeyError::MissingKid.into()),
@@ -658,6 +679,8 @@ impl Key {
 		let mut header = Header::new(self.algorithm.jwt());
 		header.kid = self.kid.as_ref().map(|k| k.to_string());
 		let token = jsonwebtoken::encode(&header, &payload, encode)?;
+		// Nothing verifies a longer one.
+		bound_token(&token)?;
 		Ok(token)
 	}
 
