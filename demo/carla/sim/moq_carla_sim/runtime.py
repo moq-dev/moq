@@ -81,9 +81,13 @@ MAX_STAGE_MS = 60_000
 
 
 def latency_breakdown(timestamps: tuple[TimestampEntry, ...]) -> list[dict[str, Any]]:
-    """Per-stage deltas from the driver's media timestamps, in milliseconds."""
+    """How far each stage trails the one before it, in milliseconds.
+
+    Each timestamp is the media time of the newest frame to reach that stage, so
+    a later stage holds an older one.
+    """
     return [
-        {"label": f"{a.label}→{b.label}", "ms": int(min(max(b.ts - a.ts, 0), MAX_STAGE_MS))}
+        {"label": f"{a.label}→{b.label}", "ms": int(min(max(a.ts - b.ts, 0), MAX_STAGE_MS))}
         for a, b in zip(timestamps, timestamps[1:])
     ]
 

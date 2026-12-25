@@ -185,6 +185,9 @@ worker exits for systemd to restart.
 - **Bounded.** Each camera cycles a few slots; with none free it drops the
   picture before anything encodes it, and a worker that falls behind loses
   packets only up to the next keyframe.
+- **Logs to the simulator's stderr**, so its container log shows the bridge and
+  encoder. `RUST_LOG` on `just carla server` or in the service's `carla.env`
+  sets the filter (default `info`), such as `RUST_LOG=info,moq_video=debug`.
 - **Tested without CARLA.** A Vulkan stand-in for the plugin drives the
   bridge: `just carla bridge-gpu` runs it on an NVIDIA host, and
   `cargo run --manifest-path demo/carla/bridge/Cargo.toml --example standin -- <socket> truck1/front`

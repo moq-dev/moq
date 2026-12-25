@@ -43,6 +43,26 @@ class DemandPublisher:
         self.cuts += 1
 
 
+@pytest.mark.parametrize(
+    ("timestamps", "expected"),
+    [
+        ((1000, 900, 884), [100, 16]),
+        ((1000, 1000, 1000), [0, 0]),
+        # A stage ahead of the one before it, as across a track restart, trails by nothing.
+        ((40, 900, 884), [0, 16]),
+    ],
+)
+def test_latency_breakdown_measures_how_far_each_stage_trails(
+    timestamps: tuple[float, ...], expected: list[int]
+) -> None:
+    stages = tuple(map(TimestampEntry, ("received", "decoded", "rendered"), timestamps))
+
+    assert latency_breakdown(stages) == [
+        {"label": "received→decoded", "ms": expected[0]},
+        {"label": "decoded→rendered", "ms": expected[1]},
+    ]
+
+
 def test_latency_breakdown_survives_any_finite_timestamps() -> None:
     stages = (
         TimestampEntry(label="received", ts=-1e308),
@@ -50,7 +70,7 @@ def test_latency_breakdown_survives_any_finite_timestamps() -> None:
         TimestampEntry(label="rendered", ts=-1e308),
     )
 
-    assert [stage["ms"] for stage in latency_breakdown(stages)] == [MAX_STAGE_MS, 0]
+    assert [stage["ms"] for stage in latency_breakdown(stages)] == [0, MAX_STAGE_MS]
 
 
 def control_session() -> runtime.TruckSession:
@@ -80,7 +100,7 @@ def test_independent_watchdogs_ignore_legacy_stops_and_queued_traffic(monkeypatc
         monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
         session = control_session()
         published = session._status._producer.values
-        stages = (TimestampEntry("received", 10), TimestampEntry("decoded", 14))
+        stages = (TimestampEntry("received", 14), TimestampEntry("decoded", 10))
         forward = DriveState(-0.5, 0.75, 0, Gear.FORWARD)
         reverse = DriveState(0.5, 0.25, 0, Gear.REVERSE)
         session._handle(Command("drive", "a", "first", 1, forward, stages))

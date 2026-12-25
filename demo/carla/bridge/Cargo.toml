@@ -34,6 +34,8 @@ parking_lot = "0.13"
 # place the bridge waits on the GPU.
 pollster = "1.0"
 tracing = "0.1"
+# The C ABI's stderr log: the simulator loading this library has no subscriber.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # The stand-in producer: a native Vulkan renderer that hands the bridge

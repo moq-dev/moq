@@ -119,6 +119,12 @@ server CARLA_QUALITY_LEVEL=Low
 has '-quality-level=Low'
 server CARLA_QUALITY_LEVEL=Epic
 has '-quality-level=Epic'
+# The bridge's log filter reaches the container: podman reads the value of a
+# bare --env NAME from its own environment, and sets nothing when it is unset.
+server RUST_LOG=info,moq_video=debug
+grep -Fx -A1 -- '--env' "$tmp/podman.args" | grep -Fxq RUST_LOG
+grep -Fxq 'RUST_LOG=info,moq_video=debug' "$tmp/podman.args.env"
+
 for level in low Medium 'Low -extra'; do
     refused CARLA_QUALITY_LEVEL="$level"
     grep -Fq 'must be Low or Epic' "$tmp/server.err"

@@ -120,6 +120,8 @@ echo "carla: image $image (${digest:-not pulled yet})" >&2
 # manually started or orphaned simulator container instead of retrying forever on a
 # name collision; it never touches another container name.
 #
+# --env RUST_LOG: the bridge's log filter, passed through only when set here.
+#
 # The engine binary directly, not the image's CarlaUE4.sh: that wrapper runs
 # the binary without exec, leaving a shell as container PID 1 that ignores
 # SIGTERM, so a stop would sit through systemd's timeout and leave the
@@ -134,6 +136,7 @@ exec podman run --rm --replace --name "$name" \
     --device nvidia.com/gpu=all \
     --net=host \
     --userns=keep-id \
+    --env RUST_LOG \
     -v "$bridge_dir:$bridge_dir" \
     --entrypoint /workspace/CarlaUE4/Binaries/Linux/CarlaUE4-Linux-Shipping \
     "$image" \
