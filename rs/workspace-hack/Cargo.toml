@@ -38,7 +38,6 @@ clap = { version = "4", features = ["cargo", "derive"] }
 clap_builder = { version = "4", default-features = false, features = ["cargo", "color", "help", "std", "suggestions", "usage"] }
 const-oid = { version = "0.10", default-features = false, features = ["db"] }
 crc32fast = { version = "1" }
-crossbeam-utils = { version = "0.8" }
 crypto-common-6f8ce4dd05d13bba = { package = "crypto-common", version = "0.2", default-features = false, features = ["zeroize"] }
 crypto-common-c65f7effa3be6d31 = { package = "crypto-common", version = "0.1", default-features = false, features = ["std"] }
 der = { version = "0.8", default-features = false, features = ["derive", "flagset", "oid", "pem", "std"] }
@@ -75,7 +74,6 @@ num-traits = { version = "0.2", features = ["i128"] }
 once_cell = { version = "1" }
 percent-encoding = { version = "2" }
 pkcs8 = { version = "0.11", default-features = false, features = ["pem"] }
-portable-atomic = { version = "1" }
 proptest = { version = "1", default-features = false, features = ["handle-panics"] }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
@@ -129,7 +127,6 @@ clap = { version = "4", features = ["cargo", "derive"] }
 clap_builder = { version = "4", default-features = false, features = ["cargo", "color", "help", "std", "suggestions", "usage"] }
 const-oid = { version = "0.10", default-features = false, features = ["db"] }
 crc32fast = { version = "1" }
-crossbeam-utils = { version = "0.8" }
 crypto-common-6f8ce4dd05d13bba = { package = "crypto-common", version = "0.2", default-features = false, features = ["zeroize"] }
 crypto-common-c65f7effa3be6d31 = { package = "crypto-common", version = "0.1", default-features = false, features = ["std"] }
 der = { version = "0.8", default-features = false, features = ["derive", "flagset", "oid", "pem", "std"] }
@@ -168,7 +165,6 @@ num-traits = { version = "0.2", features = ["i128"] }
 once_cell = { version = "1" }
 percent-encoding = { version = "2" }
 pkcs8 = { version = "0.11", default-features = false, features = ["pem"] }
-portable-atomic = { version = "1" }
 proptest = { version = "1", default-features = false, features = ["handle-panics"] }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
@@ -277,8 +273,6 @@ zerocopy = { version = "0.8", default-features = false, features = ["derive", "s
 [target.aarch64-unknown-linux-gnu.dependencies]
 bitflags = { version = "2", default-features = false, features = ["std"] }
 bytemuck = { version = "1", default-features = false, features = ["aarch64_simd"] }
-event-listener = { version = "5" }
-event-listener-strategy = { version = "0.5" }
 futures-io = { version = "0.3" }
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
@@ -306,8 +300,6 @@ zerocopy = { version = "0.8", default-features = false, features = ["derive", "s
 [target.aarch64-unknown-linux-gnu.build-dependencies]
 bitflags = { version = "2", default-features = false, features = ["std"] }
 bytemuck = { version = "1", default-features = false, features = ["aarch64_simd"] }
-event-listener = { version = "5" }
-event-listener-strategy = { version = "0.5" }
 futures-io = { version = "0.3" }
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
@@ -370,8 +362,6 @@ zerocopy = { version = "0.8", default-features = false, features = ["derive", "s
 [target.x86_64-unknown-linux-gnu.dependencies]
 bitflags = { version = "2", default-features = false, features = ["std"] }
 bytemuck = { version = "1", default-features = false, features = ["aarch64_simd"] }
-event-listener = { version = "5" }
-event-listener-strategy = { version = "0.5" }
 futures-io = { version = "0.3" }
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
@@ -399,8 +389,6 @@ zerocopy = { version = "0.8", default-features = false, features = ["derive", "s
 [target.x86_64-unknown-linux-gnu.build-dependencies]
 bitflags = { version = "2", default-features = false, features = ["std"] }
 bytemuck = { version = "1", default-features = false, features = ["aarch64_simd"] }
-event-listener = { version = "5" }
-event-listener-strategy = { version = "0.5" }
 futures-io = { version = "0.3" }
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }

@@ -15,9 +15,8 @@ pub struct Config {
 	/// `upstream`, `priority`, `root`, `mounts`, `import`, and `export`, exactly as
 	/// `--cluster-connect` accepts, e.g.
 	/// `["https://a.pop.example/?cost=1", {"url": "https://b.pop.example/", "cost": 2}]`.
-	/// An http(s) URL is re-checked on a fixed cadence, with caching, conditional revalidation
-	/// (`ETag` / `Last-Modified`), and stale-if-error handled by the shared HTTP
-	/// cache client, so the response's `Cache-Control` controls how often a real
+	/// An http(s) URL is re-checked on a fixed cadence, with caching and conditional revalidation
+	/// (`ETag` / `Last-Modified`), so the response's `Cache-Control` controls how often a real
 	/// fetch hits the endpoint; a local path is watched via OS filesystem
 	/// notifications (with a periodic re-check fallback). This relay's own
 	/// `--cluster-node` value, when set, is sent as a `?node=` query param so the

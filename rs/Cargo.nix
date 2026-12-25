@@ -4823,33 +4823,6 @@ rec {
         ];
 
       };
-      "cobs" = rec {
-        crateName = "cobs";
-        version = "0.3.0";
-        edition = "2021";
-        sha256 = "18f0kxxa1fqb8pz2dxwssnhsrvhrs5j4p8xllgin5d7h36sn3a8g";
-        authors = [
-          "Allen Welkie <>"
-          "James Munns <james@onevariable.com>"
-        ];
-        dependencies = [
-          {
-            name = "thiserror";
-            packageId = "thiserror 2.0.24";
-            usesDefaultFeatures = false;
-          }
-        ];
-        features = {
-          "default" = [ "std" ];
-          "defmt" = [ "dep:defmt" ];
-          "serde" = [ "dep:serde" ];
-          "std" = [
-            "alloc"
-            "thiserror/std"
-          ];
-          "use_std" = [ "std" ];
-        };
-      };
       "codespan-reporting" = rec {
         crateName = "codespan-reporting";
         version = "0.13.1";
@@ -6057,28 +6030,6 @@ rec {
           "std"
         ];
       };
-      "crossbeam-channel" = rec {
-        crateName = "crossbeam-channel";
-        version = "0.5.17";
-        edition = "2021";
-        sha256 = "1wcy7y77hw7z5m140114iqxb90gsq062djd9zpkndisvgcrcrc4q";
-        libName = "crossbeam_channel";
-        dependencies = [
-          {
-            name = "crossbeam-utils";
-            packageId = "crossbeam-utils";
-            usesDefaultFeatures = false;
-          }
-        ];
-        features = {
-          "default" = [ "std" ];
-          "std" = [ "crossbeam-utils/std" ];
-        };
-        resolvedDefaultFeatures = [
-          "default"
-          "std"
-        ];
-      };
       "crossbeam-epoch" = rec {
         crateName = "crossbeam-epoch";
         version = "0.9.21";
@@ -6121,10 +6072,7 @@ rec {
           "default" = [ "std" ];
           "loom" = [ "dep:loom" ];
         };
-        resolvedDefaultFeatures = [
-          "default"
-          "std"
-        ];
+        resolvedDefaultFeatures = [ "std" ];
       };
       "crunchy" = rec {
         crateName = "crunchy";
@@ -7791,44 +7739,6 @@ rec {
           "std"
           "use_std"
         ];
-      };
-      "embedded-io 0.4.0" = rec {
-        crateName = "embedded-io";
-        version = "0.4.0";
-        edition = "2021";
-        sha256 = "1v9wrc5nsgaaady7i3ya394sik5251j0iq5rls7mrx7fv696h6pg";
-        libName = "embedded_io";
-        features = {
-          "defmt" = [ "dep:defmt" ];
-          "futures" = [
-            "std"
-            "async"
-            "dep:futures"
-          ];
-          "log" = [ "dep:log" ];
-          "std" = [
-            "alloc"
-            "futures?/std"
-          ];
-          "tokio" = [
-            "std"
-            "async"
-            "dep:tokio"
-          ];
-        };
-        resolvedDefaultFeatures = [ "alloc" ];
-      };
-      "embedded-io 0.6.1" = rec {
-        crateName = "embedded-io";
-        version = "0.6.1";
-        edition = "2021";
-        sha256 = "0v901xykajh3zffn6x4cnn4fhgfw3c8qpjwbsk6gai3gaccg3l7d";
-        libName = "embedded_io";
-        features = {
-          "defmt-03" = [ "dep:defmt-03" ];
-          "std" = [ "alloc" ];
-        };
-        resolvedDefaultFeatures = [ "alloc" ];
       };
       "endi" = rec {
         crateName = "endi";
@@ -11956,337 +11866,6 @@ rec {
           "full" = [ "channel" ];
         };
         resolvedDefaultFeatures = [ "default" ];
-      };
-      "http-cache" = rec {
-        crateName = "http-cache";
-        version = "1.0.0-alpha.10";
-        edition = "2024";
-        sha256 = "1nzpjddh08fq4inwgcixdx3s8aw4dlg60fnaq1gla1f3k1sj4wrz";
-        libName = "http_cache";
-        authors = [
-          "Christian Haynes <06chaynes@gmail.com>"
-          "Kat Marchán <kzm@zkat.tech>"
-        ];
-        dependencies = [
-          {
-            name = "bytes";
-            packageId = "bytes";
-          }
-          {
-            name = "http";
-            packageId = "http";
-          }
-          {
-            name = "http-body";
-            packageId = "http-body";
-          }
-          {
-            name = "http-cache-semantics";
-            packageId = "http-cache-semantics";
-          }
-          {
-            name = "httpdate";
-            packageId = "httpdate";
-          }
-          {
-            name = "log";
-            packageId = "log";
-          }
-          {
-            name = "moka";
-            packageId = "moka";
-            optional = true;
-            features = [ "future" ];
-          }
-          {
-            name = "pin-project-lite";
-            packageId = "pin-project-lite";
-          }
-          {
-            name = "postcard";
-            packageId = "postcard";
-            optional = true;
-            usesDefaultFeatures = false;
-            features = [ "alloc" ];
-          }
-          {
-            name = "serde";
-            packageId = "serde";
-            features = [ "derive" ];
-          }
-          {
-            name = "url";
-            packageId = "url";
-            optional = true;
-            features = [ "serde" ];
-          }
-        ];
-        devDependencies = [
-          {
-            name = "http-cache-semantics";
-            packageId = "http-cache-semantics";
-          }
-        ];
-        features = {
-          "bincode" = [ "dep:bincode" ];
-          "blake3" = [ "dep:blake3" ];
-          "cacache" = [ "dep:cacache" ];
-          "default" = [
-            "manager-redb"
-            "url-standard"
-          ];
-          "foyer" = [ "dep:foyer" ];
-          "futures-util" = [ "dep:futures-util" ];
-          "governor" = [ "dep:governor" ];
-          "http-types" = [ "dep:http-types" ];
-          "manager-cacache" = [
-            "cacache"
-            "postcard"
-            "tokio"
-          ];
-          "manager-cacache-bincode" = [
-            "cacache"
-            "bincode"
-            "tokio"
-          ];
-          "manager-foyer" = [
-            "foyer"
-            "postcard"
-            "tokio"
-          ];
-          "manager-moka" = [
-            "moka"
-            "postcard"
-          ];
-          "manager-moka-bincode" = [
-            "moka"
-            "bincode"
-          ];
-          "manager-redb" = [
-            "redb"
-            "postcard"
-          ];
-          "moka" = [ "dep:moka" ];
-          "postcard" = [ "dep:postcard" ];
-          "rand" = [ "dep:rand" ];
-          "rate-limiting" = [ "governor" ];
-          "redb" = [ "dep:redb" ];
-          "smol" = [ "dep:smol" ];
-          "streaming" = [
-            "redb"
-            "blake3"
-            "moka"
-            "postcard"
-            "tokio"
-            "futures-util"
-            "rand"
-            "dep:http-body-util"
-          ];
-          "tempfile" = [ "dep:tempfile" ];
-          "tokio" = [ "dep:tokio" ];
-          "url-ada" = [ "dep:ada-url" ];
-          "url-standard" = [ "dep:url" ];
-          "with-http-types" = [ "http-types" ];
-        };
-        resolvedDefaultFeatures = [
-          "manager-moka"
-          "moka"
-          "postcard"
-          "url-standard"
-        ];
-      };
-      "http-cache-reqwest" = rec {
-        crateName = "http-cache-reqwest";
-        version = "1.0.0-alpha.11";
-        edition = "2024";
-        sha256 = "11kx7wfa7kchhxzl7l4axm8qj00ms635knlqn1sa8rq3aygng36q";
-        libName = "http_cache_reqwest";
-        authors = [
-          "Christian Haynes <06chaynes@gmail.com>"
-          "Kat Marchán <kzm@zkat.tech>"
-        ];
-        dependencies = [
-          {
-            name = "anyhow";
-            packageId = "anyhow";
-          }
-          {
-            name = "async-trait";
-            packageId = "async-trait";
-            optional = true;
-          }
-          {
-            name = "bytes";
-            packageId = "bytes";
-          }
-          {
-            name = "http";
-            packageId = "http";
-          }
-          {
-            name = "http-body";
-            packageId = "http-body";
-          }
-          {
-            name = "http-body-util";
-            packageId = "http-body-util";
-          }
-          {
-            name = "http-cache";
-            packageId = "http-cache";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "http-cache-semantics";
-            packageId = "http-cache-semantics";
-          }
-          {
-            name = "reqwest";
-            packageId = "reqwest";
-            usesDefaultFeatures = false;
-            features = [ "stream" ];
-          }
-          {
-            name = "reqwest-middleware";
-            packageId = "reqwest-middleware";
-            optional = true;
-          }
-          {
-            name = "url";
-            packageId = "url";
-            features = [ "serde" ];
-          }
-        ];
-        devDependencies = [
-          {
-            name = "bytes";
-            packageId = "bytes";
-          }
-          {
-            name = "http-body";
-            packageId = "http-body";
-          }
-          {
-            name = "http-body-util";
-            packageId = "http-body-util";
-          }
-          {
-            name = "http-cache-semantics";
-            packageId = "http-cache-semantics";
-          }
-        ];
-        features = {
-          "default" = [
-            "manager-redb"
-            "url-standard"
-            "reqwest-middleware"
-          ];
-          "futures-util" = [ "dep:futures-util" ];
-          "http-headers-compat" = [ "http-cache/http-headers-compat" ];
-          "manager-cacache" = [ "http-cache/manager-cacache" ];
-          "manager-cacache-bincode" = [ "http-cache/manager-cacache-bincode" ];
-          "manager-foyer" = [ "http-cache/manager-foyer" ];
-          "manager-moka" = [ "http-cache/manager-moka" ];
-          "manager-moka-bincode" = [ "http-cache/manager-moka-bincode" ];
-          "manager-redb" = [ "http-cache/manager-redb" ];
-          "middlewest" = [ "dep:middlewest" ];
-          "rate-limiting" = [ "http-cache/rate-limiting" ];
-          "redirect" = [ "middlewest?/redirect" ];
-          "reqwest-middleware" = [
-            "dep:reqwest-middleware"
-            "dep:async-trait"
-          ];
-          "streaming" = [
-            "http-cache/streaming"
-            "reqwest/stream"
-            "futures-util"
-          ];
-          "url-ada" = [ "http-cache/url-ada" ];
-          "url-standard" = [ "http-cache/url-standard" ];
-        };
-        resolvedDefaultFeatures = [
-          "manager-moka"
-          "reqwest-middleware"
-          "url-standard"
-        ];
-      };
-      "http-cache-semantics" = rec {
-        crateName = "http-cache-semantics";
-        version = "3.0.0";
-        edition = "2024";
-        sha256 = "1rzgv42zzyckrdqfa2n95avhpdbmyz050mllq3109r51169vj0q6";
-        libName = "http_cache_semantics";
-        authors = [
-          "Kornel <kornel@geekhood.net>"
-          "Luna Graysen <luna.g@protonmail.com>"
-          "Douglas Greenshields <dgreenshields@gmail.com>"
-          "Kat Marchán <kzm@zkat.tech>"
-        ];
-        dependencies = [
-          {
-            name = "http";
-            packageId = "http";
-          }
-          {
-            name = "http-serde";
-            packageId = "http-serde";
-            optional = true;
-          }
-          {
-            name = "serde";
-            packageId = "serde";
-            optional = true;
-            features = [ "derive" ];
-          }
-          {
-            name = "time";
-            packageId = "time";
-            features = [
-              "parsing"
-              "formatting"
-            ];
-          }
-        ];
-        features = {
-          "default" = [ "serde" ];
-          "reqwest" = [ "dep:reqwest" ];
-          "serde" = [
-            "dep:serde"
-            "dep:http-serde"
-          ];
-        };
-        resolvedDefaultFeatures = [
-          "default"
-          "serde"
-        ];
-      };
-      "http-serde" = rec {
-        crateName = "http-serde";
-        version = "2.1.1";
-        edition = "2021";
-        sha256 = "1z97a3q05h7ndpbvi24ywkc4jikf86bfg4fhr2976xg3b62nq18g";
-        libName = "http_serde";
-        authors = [
-          "Kornel <kornel@geekhood.net>"
-        ];
-        dependencies = [
-          {
-            name = "http";
-            packageId = "http";
-          }
-          {
-            name = "serde";
-            packageId = "serde";
-          }
-        ];
-        devDependencies = [
-          {
-            name = "serde";
-            packageId = "serde";
-            features = [ "derive" ];
-          }
-        ];
-
       };
       "httparse" = rec {
         crateName = "httparse";
@@ -17116,80 +16695,6 @@ rec {
           "os-poll"
         ];
       };
-      "moka" = rec {
-        crateName = "moka";
-        version = "0.12.16";
-        edition = "2021";
-        sha256 = "1f8r7pb5l7qp0i6k8id419gcc9bh6xa5b1c4qprwm8b7fn7g34s2";
-        dependencies = [
-          {
-            name = "async-lock";
-            packageId = "async-lock";
-            optional = true;
-          }
-          {
-            name = "crossbeam-channel";
-            packageId = "crossbeam-channel";
-          }
-          {
-            name = "crossbeam-epoch";
-            packageId = "crossbeam-epoch";
-          }
-          {
-            name = "crossbeam-utils";
-            packageId = "crossbeam-utils";
-          }
-          {
-            name = "equivalent";
-            packageId = "equivalent";
-          }
-          {
-            name = "event-listener";
-            packageId = "event-listener";
-            optional = true;
-          }
-          {
-            name = "futures-util";
-            packageId = "futures-util";
-            optional = true;
-          }
-          {
-            name = "parking_lot";
-            packageId = "parking_lot 0.12.5";
-          }
-          {
-            name = "portable-atomic";
-            packageId = "portable-atomic";
-          }
-          {
-            name = "smallvec";
-            packageId = "smallvec";
-          }
-          {
-            name = "tagptr";
-            packageId = "tagptr";
-          }
-          {
-            name = "uuid";
-            packageId = "uuid";
-            features = [ "v4" ];
-          }
-        ];
-        features = {
-          "future" = [
-            "dep:async-lock"
-            "dep:event-listener"
-            "dep:futures-util"
-          ];
-          "logging" = [ "dep:log" ];
-          "quanta" = [ "dep:quanta" ];
-          "unstable-debug-counters" = [ "future" ];
-        };
-        resolvedDefaultFeatures = [
-          "default"
-          "future"
-        ];
-      };
       "moq-android-test" = rec {
         crateName = "moq-android-test";
         version = "0.0.0";
@@ -20147,16 +19652,6 @@ rec {
             packageId = "http-body";
           }
           {
-            name = "http-cache-reqwest";
-            packageId = "http-cache-reqwest";
-            usesDefaultFeatures = false;
-            features = [
-              "manager-moka"
-              "reqwest-middleware"
-              "url-standard"
-            ];
-          }
-          {
             name = "hyper";
             packageId = "hyper";
           }
@@ -20275,10 +19770,6 @@ rec {
             packageId = "reqwest";
             usesDefaultFeatures = false;
             features = [ "rustls-no-provider" ];
-          }
-          {
-            name = "reqwest-middleware";
-            packageId = "reqwest-middleware";
           }
           {
             name = "rind";
@@ -42812,70 +42303,6 @@ rec {
           "std"
         ];
       };
-      "postcard" = rec {
-        crateName = "postcard";
-        version = "1.1.3";
-        edition = "2021";
-        sha256 = "094srff139n7m8g5ssq36ag6s29ikf7fgpz660x2hkj5vnsw6r37";
-        authors = [
-          "James Munns <james@onevariable.com>"
-        ];
-        dependencies = [
-          {
-            name = "cobs";
-            packageId = "cobs";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "embedded-io";
-            packageId = "embedded-io 0.4.0";
-            rename = "embedded-io-04";
-            optional = true;
-          }
-          {
-            name = "embedded-io";
-            packageId = "embedded-io 0.6.1";
-            rename = "embedded-io-06";
-            optional = true;
-          }
-          {
-            name = "serde";
-            packageId = "serde";
-            usesDefaultFeatures = false;
-            features = [ "derive" ];
-          }
-        ];
-        features = {
-          "alloc" = [
-            "serde/alloc"
-            "embedded-io-04?/alloc"
-            "embedded-io-06?/alloc"
-          ];
-          "crc" = [ "dep:crc" ];
-          "default" = [ "heapless-cas" ];
-          "defmt" = [ "dep:defmt" ];
-          "embedded-io" = [ "dep:embedded-io-04" ];
-          "embedded-io-04" = [ "dep:embedded-io-04" ];
-          "embedded-io-06" = [ "dep:embedded-io-06" ];
-          "experimental-derive" = [ "postcard-derive" ];
-          "heapless" = [ "dep:heapless" ];
-          "heapless-cas" = [
-            "heapless"
-            "dep:heapless"
-            "heapless/cas"
-          ];
-          "nalgebra-v0_33" = [ "nalgebra_v0_33" ];
-          "nalgebra_v0_33" = [ "dep:nalgebra_v0_33" ];
-          "postcard-derive" = [ "dep:postcard-derive" ];
-          "use-crc" = [ "crc" ];
-          "use-defmt" = [ "defmt" ];
-          "use-std" = [
-            "serde/std"
-            "alloc"
-          ];
-        };
-        resolvedDefaultFeatures = [ "alloc" ];
-      };
       "potential_utf" = rec {
         crateName = "potential_utf";
         version = "0.1.6";
@@ -45918,69 +45345,6 @@ rec {
           "rustls-no-provider"
           "stream"
         ];
-      };
-      "reqwest-middleware" = rec {
-        crateName = "reqwest-middleware";
-        version = "0.5.2";
-        edition = "2018";
-        sha256 = "0n1v7kyyb94apv39cvbqiznjzlxffgflsbdd9lklzynghh9kzg07";
-        libName = "reqwest_middleware";
-        authors = [
-          "Rodrigo Gryzinski <rodrigo.gryzinski@truelayer.com>"
-        ];
-        dependencies = [
-          {
-            name = "anyhow";
-            packageId = "anyhow";
-          }
-          {
-            name = "async-trait";
-            packageId = "async-trait";
-          }
-          {
-            name = "http";
-            packageId = "http";
-          }
-          {
-            name = "reqwest";
-            packageId = "reqwest";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "thiserror";
-            packageId = "thiserror 2.0.24";
-          }
-          {
-            name = "tower-service";
-            packageId = "tower-service";
-          }
-        ];
-        devDependencies = [
-          {
-            name = "reqwest";
-            packageId = "reqwest";
-            features = [ "rustls" ];
-          }
-        ];
-        features = {
-          "charset" = [ "reqwest/charset" ];
-          "form" = [
-            "reqwest/form"
-            "dep:serde"
-          ];
-          "http2" = [ "reqwest/http2" ];
-          "json" = [
-            "reqwest/json"
-            "dep:serde"
-          ];
-          "multipart" = [ "reqwest/multipart" ];
-          "query" = [
-            "reqwest/query"
-            "dep:serde"
-          ];
-          "rustls" = [ "reqwest/rustls" ];
-          "stream" = [ "reqwest/stream" ];
-        };
       };
       "retina" = rec {
         crateName = "retina";
@@ -51123,16 +50487,6 @@ rec {
           "zip" = [ "system-deps-meta/zip" ];
         };
         resolvedDefaultFeatures = [ "default" ];
-      };
-      "tagptr" = rec {
-        crateName = "tagptr";
-        version = "0.2.0";
-        edition = "2018";
-        sha256 = "05r4mwvlsclx1ayj65hpzjv3dn4wpi8j4xm695vydccf9k7r683v";
-        authors = [
-          "Oliver Giersch"
-        ];
-
       };
       "target-lexicon" = rec {
         crateName = "target-lexicon";
@@ -62118,10 +61472,6 @@ rec {
             packageId = "crc32fast";
           }
           {
-            name = "crossbeam-utils";
-            packageId = "crossbeam-utils";
-          }
-          {
             name = "crypto-common";
             packageId = "crypto-common 0.1.7";
             rename = "crypto-common-c65f7effa3be6d31";
@@ -62191,26 +61541,6 @@ rec {
             name = "errno";
             packageId = "errno";
             target = { target, features }: (target.name == "aarch64-apple-darwin");
-          }
-          {
-            name = "event-listener";
-            packageId = "event-listener";
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-          }
-          {
-            name = "event-listener";
-            packageId = "event-listener";
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-          }
-          {
-            name = "event-listener-strategy";
-            packageId = "event-listener-strategy";
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-          }
-          {
-            name = "event-listener-strategy";
-            packageId = "event-listener-strategy";
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
           }
           {
             name = "fastrand";
@@ -62772,10 +62102,6 @@ rec {
             packageId = "pkcs8";
             usesDefaultFeatures = false;
             features = [ "pem" ];
-          }
-          {
-            name = "portable-atomic";
-            packageId = "portable-atomic";
           }
           {
             name = "proc-macro2";
@@ -63584,10 +62910,6 @@ rec {
             packageId = "crc32fast";
           }
           {
-            name = "crossbeam-utils";
-            packageId = "crossbeam-utils";
-          }
-          {
             name = "crypto-common";
             packageId = "crypto-common 0.1.7";
             rename = "crypto-common-c65f7effa3be6d31";
@@ -63675,26 +62997,6 @@ rec {
             name = "errno";
             packageId = "errno";
             target = { target, features }: (target.name == "aarch64-apple-darwin");
-          }
-          {
-            name = "event-listener";
-            packageId = "event-listener";
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-          }
-          {
-            name = "event-listener";
-            packageId = "event-listener";
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-          }
-          {
-            name = "event-listener-strategy";
-            packageId = "event-listener-strategy";
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-          }
-          {
-            name = "event-listener-strategy";
-            packageId = "event-listener-strategy";
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
           }
           {
             name = "fastrand";
@@ -64256,10 +63558,6 @@ rec {
             packageId = "pkcs8";
             usesDefaultFeatures = false;
             features = [ "pem" ];
-          }
-          {
-            name = "portable-atomic";
-            packageId = "portable-atomic";
           }
           {
             name = "proc-macro2";

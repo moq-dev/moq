@@ -14,7 +14,6 @@ use anyhow::Context;
 use futures::{FutureExt as _, StreamExt as _};
 use moq_net::origin;
 use moq_net::{Path, stats::Tier};
-use reqwest_middleware::ClientWithMiddleware;
 use std::num::NonZeroUsize;
 use std::task::Poll;
 
@@ -40,7 +39,7 @@ pub(crate) use key::PeerKey;
 pub(crate) const CLUSTER_PATH: &str = "/.cluster";
 
 /// How often the relay re-checks an http(s) `--cluster-api-url` endpoint. The
-/// HTTP cache middleware suppresses the actual network round-trip while the cached
+/// cache suppresses the actual network round-trip while the cached
 /// list is still fresh (per the response's `Cache-Control`), so this is the floor
 /// on responsiveness, not on origin load: a tighter `max-age` means more of these
 /// ticks turn into real conditional GETs.
@@ -1708,7 +1707,7 @@ struct Work {
 	token: ClusterToken,
 	/// Watches [`Self::token`]'s file, when one is set.
 	rotation: Option<moq_tokio::watch::Files>,
-	http: Option<ClientWithMiddleware>,
+	http: Option<crate::http_client::CachedClient>,
 	/// The live mDNS advertisement, bound by [`Cluster::start`].
 	discovery: Option<moq_tokio::mdns::Discovery>,
 }
@@ -3484,7 +3483,7 @@ impl Cluster {
 		source: String,
 		node: Option<String>,
 		commands: DialCommands,
-		http: Option<ClientWithMiddleware>,
+		http: Option<crate::http_client::CachedClient>,
 	) {
 		match Url::parse(&source) {
 			Ok(url) if matches!(url.scheme(), "http" | "https") => {
@@ -3501,13 +3500,16 @@ impl Cluster {
 	}
 
 	/// Poll an http(s) endpoint for the peer list on a fixed cadence
-	/// ([`CONNECT_API_POLL_INTERVAL`]). Freshness is the HTTP cache middleware's job:
-	/// while the cached list is still fresh, `send` is served from cache with no
-	/// network round-trip; once it's stale the middleware issues a conditional GET
-	/// (`ETag` / `Last-Modified`) and serves the cached body if revalidation fails.
+	/// ([`CONNECT_API_POLL_INTERVAL`]). Freshness and conditional revalidation are
+	/// handled by the single-URL cache owned by `http`.
 	/// Fails static: a failed fetch logs and keeps the current dials rather than
 	/// tearing the cluster down.
-	async fn run_connect_api_http(url: Url, node: Option<String>, commands: DialCommands, http: ClientWithMiddleware) {
+	async fn run_connect_api_http(
+		url: Url,
+		node: Option<String>,
+		commands: DialCommands,
+		http: crate::http_client::CachedClient,
+	) {
 		let mut tick = kio::clock::interval(CONNECT_API_POLL_INTERVAL);
 		// A slow fetch must not bank missed ticks into a catch-up burst; just resume
 		// the cadence from the next whole interval.
@@ -3603,19 +3605,15 @@ impl Cluster {
 		}
 	}
 
-	/// Fetch and parse the peer list. Caching, conditional revalidation, and
-	/// stale-if-error are handled by the HTTP cache middleware on `http`, so this
-	/// just issues the request and parses the (possibly cache-served) body.
-	async fn fetch_peer_list(http: &ClientWithMiddleware, url: Url) -> anyhow::Result<Vec<Peer>> {
-		let response = http.get(url).send().await.context("cluster.api.url request failed")?;
+	/// Fetch and parse the peer list from the cache-backed HTTP client.
+	async fn fetch_peer_list(http: &crate::http_client::CachedClient, url: Url) -> anyhow::Result<Vec<Peer>> {
+		let response = http.get(url).await?;
 		anyhow::ensure!(
-			response.status().is_success(),
+			response.status.is_success(),
 			"cluster.api.url returned {}",
-			response.status()
+			response.status
 		);
-		let body = response.text().await.context("failed to read cluster.api.url body")?;
-
-		serde_json::from_str(&body).context("cluster.api.url response is not a JSON array of peers")
+		serde_json::from_slice(&response.body).context("cluster.api.url response is not a JSON array of peers")
 	}
 
 	/// Queue a freshly fetched peer list for the dial map to reconcile: dial peers
