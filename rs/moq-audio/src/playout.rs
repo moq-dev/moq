@@ -299,7 +299,7 @@ impl<O: Output> Playout<O> {
 			stretch,
 			lookahead,
 		};
-		let mut sink = Reported::new(output.sink(stream.clone())?, report.clone());
+		let mut sink = Reported::new(output.sink(stream.clone())?, report.clone(), &observing);
 
 		// One sample across every channel, the unit a write has to stay aligned to.
 		let stride = channels as usize * size_of::<f32>();
@@ -738,7 +738,7 @@ impl<O: Output> Playout<O> {
 					// stop holding the clock and the playhead starts over.
 					role.reset();
 					observing.restarted();
-					sink = Reported::new(output.sink(stream.clone())?, report.clone());
+					sink = Reported::new(output.sink(stream.clone())?, report.clone(), &observing);
 					// An utterance still starts on the new sink, which places it one cushion out.
 					phase = match phase {
 						Phase::Resuming { declared } => Phase::Resuming { declared },
@@ -875,8 +875,8 @@ impl<O: Output> Playout<O> {
 					quiet -= frames as u64;
 				}
 				let accepted = sink.write(&frame.data)?;
-				sink.fold();
 				anchor(&mut sink, timing.end)?;
+				sink.fold();
 				let trimmed = length.saturating_sub(accepted) as u64;
 				if trimmed > 0 {
 					if let Some(report) = &report {
@@ -1192,37 +1192,81 @@ impl Drop for Reading {
 	}
 }
 
-/// A sink whose underruns reach its rendition's feedback: folded in after each write, on the
-/// report interval while it waits for media, and when it goes, however the track ends.
+/// A sink whose counters reach the playout's [`Observer`]s, and its underruns its rendition's
+/// feedback: folded in after each write, on the report interval while it waits for media, and
+/// when it goes, however the track ends.
 struct Reported<S: Sink> {
 	/// `None` only once [`into_inner`](Self::into_inner) took it.
 	sink: Option<S>,
 	report: Option<Arc<moq_mux::report::Received>>,
-	/// The sink's underruns as of the last fold.
-	underruns: u64,
+	observed: kio::Producer<Observation>,
+	/// The sink's counters as of the last fold.
+	last: Counts,
 }
 
-impl<S: Sink> Reported<S> {
-	fn new(sink: S, report: Option<Arc<moq_mux::report::Received>>) -> Self {
+/// A sink's running counters.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Counts {
+	underruns: u64,
+	skips: u64,
+	trimmed: Duration,
+	accelerated: Duration,
+}
+
+impl Counts {
+	fn of(sink: &impl Sink) -> Self {
 		Self {
-			sink: Some(sink),
-			report,
-			underruns: 0,
+			underruns: sink.underruns(),
+			skips: sink.skips(),
+			trimmed: sink.trimmed(),
+			accelerated: sink.accelerated(),
 		}
 	}
 
-	/// Add the underruns the sink counted since the last fold.
+	/// What was counted since `last`.
+	fn since(self, last: Self) -> Self {
+		Self {
+			underruns: self.underruns.saturating_sub(last.underruns),
+			skips: self.skips.saturating_sub(last.skips),
+			trimmed: self.trimmed.saturating_sub(last.trimmed),
+			accelerated: self.accelerated.saturating_sub(last.accelerated),
+		}
+	}
+}
+
+impl<S: Sink> Reported<S> {
+	fn new(sink: S, report: Option<Arc<moq_mux::report::Received>>, observing: &Observing) -> Self {
+		Self {
+			sink: Some(sink),
+			report,
+			observed: observing.state(),
+			last: Counts::default(),
+		}
+	}
+
+	/// Add what the sink counted since the last fold.
 	fn fold(&mut self) {
-		let (Some(report), Some(sink)) = (&self.report, &self.sink) else {
+		let Some(sink) = &self.sink else { return };
+		let now = Counts::of(sink);
+		let new = now.since(self.last);
+		// A write wakes every observer, so skip one that changes nothing.
+		if new == Counts::default() {
 			return;
-		};
-		let underruns = sink.underruns();
-		let mut delta = hang::echo::Rendition::default();
-		delta.underruns = underruns.saturating_sub(self.underruns);
-		if delta.underruns != 0 {
+		}
+		self.last = now;
+		if let Some(report) = &self.report
+			&& new.underruns != 0
+		{
+			let mut delta = hang::echo::Rendition::default();
+			delta.underruns = new.underruns;
 			report.add(&delta);
 		}
-		self.underruns = underruns;
+		if let Ok(mut observed) = self.observed.write() {
+			observed.underruns += new.underruns;
+			observed.skips += new.skips;
+			observed.trimmed += new.trimmed;
+			observed.accelerated += new.accelerated;
+		}
 	}
 
 	/// Fold what is left and hand the sink over.

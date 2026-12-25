@@ -16,9 +16,12 @@ use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use moq_mux::catalog::{CatalogFormat, Stream};
 use moq_mux::container::ts;
+use moq_net::bandwidth::Rate;
 use moq_tokio::connection::Monitor;
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
+
+use crate::inbound::Inbound;
 
 /// How often a report is written: about once a second, as the hang draft asks of a producer.
 pub(crate) const INTERVAL: Duration = Duration::from_secs(1);
@@ -55,7 +58,7 @@ fn transport(connection: Option<&Monitor>, direction: Direction) -> hang::stats:
 			Direction::Receive => None,
 		};
 		transport.rtt = stats.rtt;
-		transport.rate = rate.map(moq_net::bandwidth::Rate::as_bps);
+		transport.rate = rate.map(Rate::as_bps);
 		transport.lost_bytes = stats.bytes_lost;
 		transport.lost_packets = stats.packets_lost;
 		// The session is driven on this runtime's clock, which stamped the sample.
@@ -67,12 +70,33 @@ fn transport(connection: Option<&Monitor>, direction: Direction) -> hang::stats:
 	transport
 }
 
-/// Sample one MoQ connection for every catalog published by its gateway.
-pub async fn gateway(reports: moq_mux::report::Reports, monitor: Option<Monitor>) -> anyhow::Result<()> {
+/// What a publisher's media goes out over, for its reports to measure.
+#[derive(Clone, Default)]
+pub struct Uplink {
+	/// The dialed connection, which every transport measurement but the rate comes from.
+	pub connection: Option<Monitor>,
+	/// The listener's inbound sessions, when its encoders follow them.
+	pub(crate) inbound: Option<Inbound>,
+}
+
+impl Uplink {
+	/// The transport measurements now. The rate is the lowest estimate of any connection the
+	/// media crosses, as the encoders follow: a viewer's, when dialing and listening, can be
+	/// lower than the dialed connection's, which the rest describe.
+	pub(crate) fn transport(&self) -> hang::stats::Transport {
+		let mut transport = transport(self.connection.as_ref(), Direction::Send);
+		let inbound = self.inbound.as_ref().and_then(Inbound::lowest).map(Rate::as_bps);
+		transport.rate = transport.rate.into_iter().chain(inbound).min();
+		transport
+	}
+}
+
+/// Sample one MoQ uplink for every catalog published by its gateway.
+pub async fn gateway(reports: moq_mux::report::Reports, uplink: Uplink) -> anyhow::Result<()> {
 	let mut interval = kio::clock::interval(INTERVAL);
 	loop {
 		interval.tick().await;
-		reports.update(transport(monitor.as_ref(), Direction::Send));
+		reports.update(uplink.transport());
 	}
 }
 
@@ -92,10 +116,10 @@ impl Sections {
 }
 
 /// An import's stats track: what each of its tracks has written, from its catalog's counters,
-/// the connection's transport, and any MPEG-TS sections.
+/// the uplink's transport, and any MPEG-TS sections.
 pub struct Stats {
 	writer: moq_mux::report::Stats<ts::stats::Report>,
-	connection: Option<Monitor>,
+	uplink: Uplink,
 	sections: Sections,
 }
 
@@ -103,11 +127,11 @@ impl Stats {
 	pub fn new<E: moq_mux::catalog::hang::CatalogExt>(
 		broadcast: &mut moq_net::broadcast::Producer,
 		catalog: &moq_mux::catalog::Producer<E>,
-		connection: Option<Monitor>,
+		uplink: Uplink,
 	) -> anyhow::Result<Self> {
 		Ok(Self {
 			writer: moq_mux::report::Stats::new(broadcast, catalog)?,
-			connection,
+			uplink,
 			sections: Sections::default(),
 		})
 	}
@@ -120,18 +144,12 @@ impl Stats {
 		let mut interval = kio::clock::interval(INTERVAL);
 		loop {
 			interval.tick().await;
-			self.writer.update(
-				transport(self.connection.as_ref(), Direction::Send),
-				self.sections.get(),
-			);
+			self.writer.update(self.uplink.transport(), self.sections.get());
 		}
 	}
 
 	pub fn finish(&mut self) {
-		self.writer.finish(
-			transport(self.connection.as_ref(), Direction::Send),
-			self.sections.get(),
-		);
+		self.writer.finish(self.uplink.transport(), self.sections.get());
 	}
 }
 

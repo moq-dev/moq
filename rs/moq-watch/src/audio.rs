@@ -256,7 +256,7 @@ impl playout::Output for Mixer {
 
 	fn sink(&mut self, stream: playout::Stream) -> Result<Sink, Error> {
 		match self {
-			Self::Pcm(mix) => Ok(Sink::Pcm(mix.sink(stream)?)),
+			Self::Pcm(mix) => Ok(Sink::Pcm(Box::new(mix.sink(stream)?))),
 			#[cfg(feature = "speaker")]
 			Self::Device { engine, volume } => {
 				let sink = playout::Output::sink(engine, stream)?;
@@ -274,7 +274,7 @@ impl playout::Output for Mixer {
 
 /// One stream of a [`Mixer`].
 pub(crate) enum Sink {
-	Pcm(playout::Channel),
+	Pcm(Box<playout::Channel>),
 	#[cfg(feature = "speaker")]
 	Device {
 		sink: moq_audio::playback::Sink,
@@ -353,6 +353,30 @@ impl playout::Sink for Sink {
 			Self::Pcm(sink) => sink.underruns(),
 			#[cfg(feature = "speaker")]
 			Self::Device { sink, .. } => playout::Sink::underruns(sink),
+		}
+	}
+
+	fn skips(&self) -> u64 {
+		match self {
+			Self::Pcm(sink) => sink.skips(),
+			#[cfg(feature = "speaker")]
+			Self::Device { sink, .. } => playout::Sink::skips(sink),
+		}
+	}
+
+	fn trimmed(&self) -> Duration {
+		match self {
+			Self::Pcm(sink) => sink.trimmed(),
+			#[cfg(feature = "speaker")]
+			Self::Device { sink, .. } => playout::Sink::trimmed(sink),
+		}
+	}
+
+	fn accelerated(&self) -> Duration {
+		match self {
+			Self::Pcm(sink) => sink.accelerated(),
+			#[cfg(feature = "speaker")]
+			Self::Device { sink, .. } => playout::Sink::accelerated(sink),
 		}
 	}
 

@@ -743,6 +743,7 @@ async fn spawn_moq(
 
 	Ok(Attached {
 		bandwidth,
+		inbound,
 		origin,
 		client,
 		connection,
@@ -753,6 +754,8 @@ async fn spawn_moq(
 /// What [`spawn_moq`] attached to the MoQ network.
 struct Attached {
 	bandwidth: moq_net::bandwidth::Allocator,
+	/// The listener's inbound sessions, when it publishes to them.
+	inbound: Option<inbound::Inbound>,
 	origin: moq_net::origin::Producer,
 	/// The client that dialed `--connect`, to close its endpoint on exit.
 	client: Option<moq_tokio::Client>,
@@ -837,6 +840,7 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 	let result = boxed(|| async {
 		let Attached {
 			bandwidth,
+			inbound,
 			origin,
 			client: dialer,
 			connection: attached,
@@ -868,7 +872,10 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 			stages,
 			&origin,
 			&bandwidth,
-			connection.as_ref(),
+			Attachment {
+				connection: connection.as_ref(),
+				inbound,
+			},
 			&mut tasks,
 			&mut finishing,
 		)?;
@@ -889,6 +896,14 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 	result
 }
 
+/// The connections the stages' media crosses.
+struct Attachment<'a> {
+	/// The relay connection, when `--connect` dialed one.
+	connection: Option<&'a moq_tokio::Connecting>,
+	/// The listener's inbound sessions, when it publishes to them.
+	inbound: Option<inbound::Inbound>,
+}
+
 /// Start each stage's endpoint on the attached Origin, returning the stdin/capture pipelines.
 ///
 /// Keep setup synchronous so its temporaries stay out of the poll frames of the pipelines.
@@ -898,10 +913,14 @@ fn spawn_stages(
 	stages: Vec<Command>,
 	origin: &moq_net::origin::Producer,
 	bandwidth: &moq_net::bandwidth::Allocator,
-	connection: Option<&moq_tokio::Connecting>,
+	Attachment { connection, inbound }: Attachment,
 	tasks: &mut JoinSet<anyhow::Result<()>>,
 	finishing: &mut Finishing,
 ) -> anyhow::Result<Vec<Publish>> {
+	let uplink = report::Uplink {
+		connection: connection.map(moq_tokio::Connecting::monitor),
+		inbound,
+	};
 	let mut locals = Vec::new();
 	// stdin and stdout are one resource each, so two stages can't share them.
 	let mut stdin = None;
@@ -931,8 +950,7 @@ fn spawn_stages(
 					ingest.echo = echo.clone();
 					if report {
 						let reports = moq_mux::report::Reports::default();
-						let monitor = connection.map(moq_tokio::Connecting::monitor);
-						tasks.spawn(crate::report::gateway(reports.clone(), monitor));
+						tasks.spawn(crate::report::gateway(reports.clone(), uplink.clone()));
 						ingest.report = Some(reports);
 					}
 				}
@@ -942,7 +960,7 @@ fn spawn_stages(
 					// Before `run` declares a track, so the `stats` and `echo` sections ride the
 					// first catalog.
 					if report {
-						publish = publish.with_report(connection.map(moq_tokio::Connecting::monitor))?;
+						publish = publish.with_report(uplink.clone())?;
 					}
 					if let Some(echo) = echo {
 						publish = publish.with_echo(echo)?;

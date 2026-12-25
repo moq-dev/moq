@@ -91,9 +91,10 @@ Every default build can also play headless into files, with no `play` feature or
 
 ```bash
 moq ... play --output-video out.y4m --output-audio out.wav --metrics play.ndjson
+moq ... play --output-audio out.wav --output-audio-channels mono    # stereo by default
 ```
 
-Files are written at playout pace. A medium without a file is not played. `--metrics` logs a `frame` line per picture with its presentation time and decoded size, plus a final `manifest` of the renditions switched to, their codecs and decoders, and the transport used, enough to measure glass-to-glass latency and lip sync.
+Files are written at playout pace. A medium without a file is not played. `--metrics` logs a `frame` line per picture with its presentation time and decoded size, plus a final `manifest` of the renditions switched to, their codecs and decoders, the transport used, and the peer's `peer_implementation` when it names one, enough to measure glass-to-glass latency and lip sync. Every time is in microseconds: `wall` and `start` are Unix time, to compare across hosts, and `at` counts from the manifest's `start` on a monotonic clock, to measure pacing. The manifest's `audio` also totals what playout gave up: `underruns` that ran out of audio, `skips` that dropped `trimmed` of it, and how much `accelerated` playback removed to catch up. Silence filling a hole in the media can count in the last two.
 
 Playback switches renditions with bandwidth, but a Y4M file holds one size: the largest rendition the catalog lists at the first picture that bandwidth may switch to (the selection flags and catalog `preference` narrow it), including one the publisher has disabled for now. Pictures of any other size are stretched to it, even from another aspect ratio, so compare a `frame` line's `width` and `height` with the Y4M header to tell a native picture from a scaled one. Capture one rendition alone with `--video-name`.
 
@@ -122,7 +123,7 @@ moq ... import raw --video-file in.y4m --loop    # publish a clip forever
 moq ... import raw --video-file in.y4m --demand  # wait for a subscriber before pacing
 ```
 
-Y4M must be progressive 8-bit 4:2:0 at an even size, and WAV 48 kHz 16-bit PCM or 32-bit float, mono or stereo. Supports the same `--bitrate`, `--audio-bitrate`, `--codec`, `--rendition`, `--hardware`, and `--software` flags as `import capture`. Unlike a capture, where scaled renditions encode only while watched, every `--rendition` encodes from the start while the connection can fund it, so late viewers can fetch the recent past. With `--demand`, each one encodes only while watched.
+Y4M must be progressive 8-bit 4:2:0 at an even size, and WAV 48 kHz 16-bit PCM or 32-bit float, mono or stereo. `--audio-kind voice` tunes the audio for speech and sends nothing through its silences; the default `music` codes the whole file. Supports the same `--bitrate`, `--audio-bitrate`, `--codec`, `--rendition`, `--hardware`, and `--software` flags as `import capture`. Unlike a capture, where scaled renditions encode only while watched, every `--rendition` encodes from the start while the connection can fund it, so late viewers can fetch the recent past. With `--demand`, each one encodes only while watched.
 
 ## Transcode
 
@@ -245,7 +246,7 @@ On `moq-lite-07` (the default), an explicit `import` or `transcode` publish outs
 
 ## Reports and feedback
 
-Publish per-rendition stats and solicit viewer feedback over MoQ ([Stats](/concept/stats#media-reports)). With `--echo-path`, viewers need publish access under that path. `--echo-path`, `--echo`, and `export echo` are deprecated: 0.23.0 replaces `.echo` broadcasts with feedback over `LISTEN`/`PUBLISH`.
+Publish per-rendition stats and solicit viewer feedback over MoQ ([Stats](/concept/stats#media-reports)). A `--listen` publisher's `transport.rate` is the lowest send estimate among its viewers' sessions, and the relay connection's when it also dials one with `--connect`; the other transport fields describe only that connection. With `--echo-path`, viewers need publish access under that path. `--echo-path`, `--echo`, and `export echo` are deprecated: 0.23.0 replaces `.echo` broadcasts with feedback over `LISTEN`/`PUBLISH`.
 
 ```bash
 moq ... --broadcast event import --report --echo-path viewers ts < feed.ts

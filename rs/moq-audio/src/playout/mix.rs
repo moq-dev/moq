@@ -55,6 +55,7 @@ impl Output for Mix {
 			exact: stream.stretch.is_zero(),
 			pending: Vec::new(),
 			end: None,
+			cut: Cut::default(),
 		})
 	}
 }
@@ -77,6 +78,26 @@ pub struct Channel {
 	pending: Vec<u8>,
 	/// The bus position the last placed write ends at, at least.
 	end: Option<i128>,
+	cut: Cut,
+}
+
+/// What a [`Channel`] cut off its writes, ever.
+#[derive(Default)]
+struct Cut {
+	frames: u64,
+	/// Spells of cutting: consecutive writes that lost something count once.
+	spells: u64,
+	/// The last write lost something.
+	cutting: bool,
+}
+
+impl Cut {
+	/// Note a write placed, `frames` short of whole.
+	fn wrote(&mut self, frames: u64) {
+		self.spells += (frames > 0 && !self.cutting) as u64;
+		self.frames += frames;
+		self.cutting = frames > 0;
+	}
 }
 
 impl Channel {
@@ -102,8 +123,7 @@ impl Channel {
 
 impl Sink for Channel {
 	/// Queue samples, placed by the next [`due`](Sink::due). Counted as accepted:
-	/// what the bus cuts once they are placed is gone without a trace, as audio
-	/// a playback sink skips onto its clock is.
+	/// what the bus cuts once they are placed counts as [`trimmed`](Sink::trimmed).
 	fn write(&mut self, samples: &[u8]) -> Result<usize, Error> {
 		if !samples.len().is_multiple_of(self.stride) {
 			return Err(Error::Misaligned {
@@ -139,6 +159,7 @@ impl Sink for Channel {
 		let written = self
 			.channel
 			.write_within(from as u64, &pending[skip as usize * self.stride..])? as i128;
+		self.cut.wrote((length - written) as u64);
 		self.end = Some(match self.exact {
 			// Its head may have been cut instead, but never its tail.
 			true if written > 0 => from + length - skip,
@@ -159,6 +180,32 @@ impl Sink for Channel {
 		bus::REACH - LEAD
 	}
 
+	/// Spells the bus ran out of this channel's audio in, unless a silence was declared.
+	fn underruns(&self) -> u64 {
+		self.channel.counts().underruns
+	}
+
+	/// Jumps onto the clock past the stretch, and spells of writes the bus cut.
+	fn skips(&self) -> u64 {
+		self.channel.counts().skips + self.cut.spells
+	}
+
+	fn trimmed(&self) -> Duration {
+		self.duration(i128::from(self.channel.counts().trimmed) + i128::from(self.cut.frames))
+	}
+
+	fn accelerated(&self) -> Duration {
+		self.duration(self.channel.counts().accelerated.into())
+	}
+
+	fn silence(&mut self) {
+		self.channel.silence();
+	}
+
+	fn resume(&mut self) {
+		self.channel.resume();
+	}
+
 	/// Zero: a bus sounds each sample at its position, so no device floors the delay.
 	fn output_latency(&self) -> Option<Duration> {
 		Some(Duration::ZERO)
@@ -174,3 +221,6 @@ impl Sink for Channel {
 		}
 	}
 }
+
+#[cfg(test)]
+mod test;

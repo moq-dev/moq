@@ -203,3 +203,28 @@ fn terminal_output_needs_video() {
 		);
 	}
 }
+
+/// The channel flag shapes the PCM pulled for `--output-audio`, stereo by default, and is refused
+/// where it would do nothing.
+#[test]
+fn output_audio_channels_shape_the_file() {
+	let layout = |flags: &[&str]| {
+		let args = parse(&[&["--output-audio", "out.wav"], flags].concat());
+		args.validate().unwrap();
+		args.format().layout
+	};
+	assert_eq!(layout(&[]), moq_audio::Layout::Stereo);
+	assert_eq!(
+		layout(&["--output-audio-channels", "stereo"]),
+		moq_audio::Layout::Stereo
+	);
+	assert_eq!(layout(&["--output-audio-channels", "mono"]), moq_audio::Layout::Mono);
+
+	for flags in [
+		["--output-audio-channels", "mono"].as_slice(),
+		&["--output-audio-channels", "stereo", "--output-video", "out.y4m"],
+	] {
+		let err = parse(flags).validate().unwrap_err().to_string();
+		assert!(err.contains("needs --output-audio"), "{err}");
+	}
+}

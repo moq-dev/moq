@@ -1103,6 +1103,21 @@ impl Monitor {
 		self.state.read().lifecycle.live().map(|live| live.session.stats())
 	}
 
+	/// The implementation the serving session's peer advertised in its SETUP, such as
+	/// `moq-net-rs/0.3.10`: [`moq_net::Session::peer_implementation`] without the wait.
+	///
+	/// `None` while disconnected, before that SETUP arrives, or when the peer advertised none.
+	/// Peer-controlled: use it for logs and rollout counts, never to authorize.
+	pub fn peer_implementation(&self) -> Option<String> {
+		// Cloned out, so the state is not held while the session is polled.
+		let session = self.state.read().lifecycle.live()?.session.clone();
+		let mut peer = std::pin::pin!(session.peer_implementation());
+		match kio::Waiter::noop().poll_future(peer.as_mut()) {
+			Poll::Ready(implementation) => implementation,
+			Poll::Pending => None,
+		}
+	}
+
 	/// Why the loop is retrying: the error that ended the last session or failed the
 	/// latest dial, or `None` once a session connects.
 	///

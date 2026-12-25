@@ -121,13 +121,15 @@ async fn exits(what: &str, mut child: tokio::process::Child, output: tokio::task
 }
 
 /// Play back what `publisher` publishes, dialing with `connection`, and check what the player
-/// wrote. `transport` is the session transport the manifest should report.
+/// wrote. `transport` is the session transport the manifest should report, and `layout` the
+/// channels asked of the audio file.
 async fn round_trip(
 	directory: &Path,
 	publisher: tokio::process::Child,
 	published: tokio::task::JoinHandle<String>,
 	connection: &[String],
 	transport: &str,
+	layout: moq_audio::Layout,
 ) {
 	let (video, audio, metrics) = (
 		directory.join("out.y4m"),
@@ -140,6 +142,8 @@ async fn round_trip(
 		.arg(&video)
 		.arg("--output-audio")
 		.arg(&audio)
+		// Stereo is the default.
+		.args((layout == moq_audio::Layout::Mono).then_some("--output-audio-channels=mono"))
 		.arg("--metrics")
 		.arg(&metrics)
 		.spawn()
@@ -181,11 +185,11 @@ async fn round_trip(
 	assert!((1..=FRAMES).contains(&pictures), "{pictures} pictures");
 
 	let mut reader = wav::Reader::new(std::fs::File::open(&audio).unwrap()).unwrap();
-	assert_eq!(reader.header().layout, moq_audio::Layout::Stereo);
+	assert_eq!(reader.header().layout, layout);
 	let mut samples = 0u64;
 	let mut loudest = 0i16;
 	while let Some(block) = reader.next(4800).unwrap() {
-		samples += (block.len() / 4) as u64;
+		samples += (block.len() / reader.header().frame_len()) as u64;
 		for sample in block.as_chunks::<2>().0 {
 			loudest = loudest.max(i16::from_le_bytes(*sample).saturating_abs());
 		}
@@ -207,16 +211,27 @@ async fn round_trip(
 	let (manifest, frames) = lines.split_last().expect("no metrics");
 	assert_eq!(frames.len() as u64, pictures);
 	let mut last = None;
+	let mut presented = 0;
 	for (index, frame) in frames.iter().enumerate() {
 		assert_eq!(frame["type"], "frame");
 		assert_eq!(frame["index"], index as u64);
 		let pts = frame["pts"].as_u64().unwrap();
 		assert!(last.is_none_or(|last| pts > last), "PTS {pts} after {last:?}");
 		last = Some(pts);
+		let at = frame["at"].as_u64().unwrap();
+		assert!(at >= presented, "presented at {at} after {presented}");
+		presented = at;
 	}
 	assert_eq!(manifest["type"], "manifest", "{manifest}");
 	assert_eq!(manifest["transport"], transport, "{manifest}");
 	assert!(manifest["version"].is_string(), "{manifest}");
+	// A relay names itself ahead of the library.
+	assert!(
+		manifest["peer_implementation"]
+			.as_str()
+			.is_some_and(|peer| peer.ends_with(moq_net::IMPLEMENTATION)),
+		"{manifest}"
+	);
 	assert!(manifest["clock"].is_u64(), "{manifest}");
 	assert_eq!(manifest["video"]["frames"], pictures, "{manifest}");
 	assert!(
@@ -229,6 +244,10 @@ async fn round_trip(
 	assert!(manifest["audio"]["decoder"].is_string(), "{manifest}");
 	assert_eq!(manifest["audio"]["frames"], samples, "{manifest}");
 	assert_eq!(manifest["audio"]["sample_rate"], wav::SAMPLE_RATE, "{manifest}");
+	assert_eq!(manifest["audio"]["channels"], layout.channels(), "{manifest}");
+	for count in ["at", "skips", "trimmed", "underruns", "accelerated"] {
+		assert!(manifest["audio"][count].is_u64(), "no {count}: {manifest}");
+	}
 }
 
 /// Start once watched and serve the finished files through the player's time budget.
@@ -281,12 +300,26 @@ async fn files_play_back_directly_and_through_a_relay() {
 		log
 	});
 	let direct = [format!("--connect=unix://{}", socket.display())];
-	let local = round_trip(directory.path(), publisher, published, &direct, "unix");
+	let local = round_trip(
+		directory.path(),
+		publisher,
+		published,
+		&direct,
+		"unix",
+		moq_audio::Layout::Mono,
+	);
 
 	let connection = super::Relay::start(moq_relay::test_config()).await.connect();
 	let relayed = tempfile::tempdir().unwrap();
 	let mut publisher = moq("info").args(&connection).args(raw(&video, &audio)).spawn().unwrap();
 	let published = stderr(&mut publisher);
-	let remote = round_trip(relayed.path(), publisher, published, &connection, "webtransport");
+	let remote = round_trip(
+		relayed.path(),
+		publisher,
+		published,
+		&connection,
+		"webtransport",
+		moq_audio::Layout::Stereo,
+	);
 	tokio::join!(local, remote);
 }

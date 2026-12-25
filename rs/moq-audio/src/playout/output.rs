@@ -87,9 +87,28 @@ pub trait Sink: Send + 'static {
 	}
 
 	/// How many times the stream ran dry while still being written. Zero by
-	/// default: a stream without a device of its own never runs dry.
+	/// default: a stream that does not count them.
 	fn underruns(&self) -> u64 {
 		0
+	}
+
+	/// Spells of discarding audio [`write`](Self::write) accepted, each one jump
+	/// however much it spans. Zero by default, and for a
+	/// `playback::Engine`'s sinks, whose jumps its
+	/// `playback::Observer` counts.
+	fn skips(&self) -> u64 {
+		0
+	}
+
+	/// The accepted audio those [`skips`](Self::skips) discarded.
+	fn trimmed(&self) -> Duration {
+		Duration::ZERO
+	}
+
+	/// Audio the time stretch removed by playing faster. Zero by default: a stream
+	/// that never stretches.
+	fn accelerated(&self) -> Duration {
+		Duration::ZERO
 	}
 
 	/// The audio written so far is followed by a declared silence. Nothing by
@@ -170,6 +189,10 @@ mod device {
 
 		fn underruns(&self) -> u64 {
 			self.stats().underruns
+		}
+
+		fn accelerated(&self) -> Duration {
+			self.stats().accelerated
 		}
 
 		fn silence(&mut self) {

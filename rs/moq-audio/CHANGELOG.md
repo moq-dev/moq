@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `playout::Observation` counts `underruns` and `accelerated`, the audio time-stretching removed to catch up, and `playback::Stats` counts `accelerated` per sink. A `playout::Sink` reports what it drops and speeds up through `skips`, `trimmed`, and `accelerated`, which default to none.
+- A `playout::Mix` channel counts underruns, skips, and trims, which reach the observer and playout feedback as a device's do.
 - `decode` plays AAC-LC up to 7.1 and HE-AAC v1 and v2 signaled in the AudioSpecificConfig on every host through `oxideav-aac`, a pure-Rust codec, where no platform decoder opens them (Linux), instead of refusing them. HE-AAC decodes at its full output rate. Mono and stereo AAC-LC stays on symphonia, which still plays only the core of HE-AAC signaled in band alone.
 - `decode` plays AC-3 and E-AC-3 on every host through `oxideav-ac3`, a pure-Rust decoder, where no platform decoder opens them (Linux, Windows without a Dolby decoder), so `moq play` and `moq-transcode` take broadcast MPEG-TS and RTMP Dolby audio there. A catalog of one to six channels at a Dolby rate opens; each packet is one presentation period, whose program syncframe decodes and whose dependent substreams are skipped, and its speakers are mixed into the layout the catalog's channel count names, so a 3/0 program plays in a three-channel track. A packet that is not one intact period, or whose program syncframe fails its CRC or runs at another rate, is refused alone.
 - `playout::Config::default()` time-stretches by the new `playout::DEFAULT_STRETCH` (200 ms), as `moq play` and `@moq/watch` do. Set `stretch` to zero to play received audio unaltered.

@@ -226,6 +226,23 @@ pub struct CaptureArgs {
 	pub encode: EncodeArgs,
 }
 
+/// What an audio file carries, which tunes the encoder for it.
+#[derive(usage_rs::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AudioKind {
+	#[default]
+	Music,
+	Voice,
+}
+
+impl From<AudioKind> for moq_audio::encode::Kind {
+	fn from(kind: AudioKind) -> Self {
+		match kind {
+			AudioKind::Music => Self::Music,
+			AudioKind::Voice => Self::Voice,
+		}
+	}
+}
+
 /// Raw file import options: pace YUV4MPEG2 (`.y4m`) video and/or 48 kHz WAV (`.wav`)
 /// audio files into the native encoders in real time, with no capture device.
 #[derive(usage_rs::Args, Clone)]
@@ -237,9 +254,14 @@ pub struct RawArgs {
 	pub video_file: Option<std::path::PathBuf>,
 
 	/// Read audio from a 48 kHz mono or stereo WAV file (16-bit PCM or 32-bit float), paced in
-	/// real time and encoded as music.
+	/// real time and encoded as `--audio-kind` says.
 	#[usage(long, value_name = "WAV", value_hint = usage_rs::ValueHint::FilePath, extensions("wav"))]
 	pub audio_file: Option<std::path::PathBuf>,
+
+	/// What `--audio-file` carries, which tunes Opus for it: `music`, or `voice`, which codes
+	/// speech and stops sending through silence.
+	#[usage(long, value_enum, default = "music")]
+	pub audio_kind: AudioKind,
 
 	/// Start `--video-file` and `--audio-file` over at their end rather than finishing the
 	/// broadcast, publishing until stopped.
@@ -806,31 +828,28 @@ impl Publish {
 	}
 
 	/// Name a media report track in the catalog's `stats` section and write it beside the
-	/// decode loop: what each track has written, and the transport of `connection` when there
-	/// is one.
+	/// decode loop: what each track has written, and what `uplink` measures.
 	///
 	/// Call it before the importer declares its tracks, so the section rides the first catalog.
-	pub fn with_report(mut self, connection: Option<moq_tokio::connection::Monitor>) -> anyhow::Result<Self> {
+	pub fn with_report(mut self, uplink: crate::report::Uplink) -> anyhow::Result<Self> {
 		let report = match &self.source {
 			Source::Stream { decoder, catalog } => match (decoder, catalog, self.broadcast.as_mut()) {
 				(_, PublishCatalog::Media(catalog), Some(broadcast)) => {
-					crate::report::Stats::new(broadcast, catalog, connection)?
+					crate::report::Stats::new(broadcast, catalog, uplink)?
 				}
 				(_, PublishCatalog::Passthrough(catalog), Some(broadcast)) => {
-					crate::report::Stats::new(broadcast, catalog, connection)?
+					crate::report::Stats::new(broadcast, catalog, uplink)?
 				}
 				(PublishDecoder::Ts(republish), _, _) => {
-					self.sections.report = Some(connection.clone());
-					report(republish, connection)?
+					self.sections.report = Some(uplink.clone());
+					report(republish, uplink)?
 				}
 				_ => anyhow::bail!("`import ts --program all` builds a catalog per program"),
 			},
 			#[cfg(feature = "capture")]
-			Source::Capture { broadcast, catalog, .. } => {
-				crate::report::Stats::new(&mut broadcast.clone(), catalog, connection)?
-			}
+			Source::Capture { broadcast, catalog, .. } => crate::report::Stats::new(&mut broadcast.clone(), catalog, uplink)?,
 			Source::Files { broadcast, catalog, .. } => {
-				crate::report::Stats::new(&mut broadcast.clone(), catalog, connection)?
+				crate::report::Stats::new(&mut broadcast.clone(), catalog, uplink)?
 			}
 		};
 		self.report = Some(report);
@@ -1235,8 +1254,8 @@ struct Publication {
 /// The catalog sections a stdin TS import sets again on each identity it republishes.
 #[derive(Clone, Default)]
 struct Sections {
-	/// The connection `--report` measures, when the import reports.
-	report: Option<Option<moq_tokio::connection::Monitor>>,
+	/// What `--report` measures, when the import reports.
+	report: Option<crate::report::Uplink>,
 	#[expect(deprecated, reason = "serves the deprecated `.echo` APIs until 0.23.0 removes them")]
 	echo: Option<hang::catalog::Echo>,
 }
@@ -1254,17 +1273,14 @@ impl Sections {
 		}
 		self.report
 			.as_ref()
-			.map(|connection| report(republish, connection.clone()))
+			.map(|uplink| report(republish, uplink.clone()))
 			.transpose()
 	}
 }
 
 /// A `--report` track on the current identity of `republish`.
-fn report(
-	republish: &ts::Republish,
-	connection: Option<moq_tokio::connection::Monitor>,
-) -> anyhow::Result<crate::report::Stats> {
-	crate::report::Stats::new(&mut republish.broadcast().clone(), republish.catalog(), connection)
+fn report(republish: &ts::Republish, uplink: crate::report::Uplink) -> anyhow::Result<crate::report::Stats> {
+	crate::report::Stats::new(&mut republish.broadcast().clone(), republish.catalog(), uplink)
 }
 
 /// One publisher identity of a stdin import: the decoder filling its broadcast, and what

@@ -147,6 +147,7 @@ async fn a_listening_publisher_adapts_to_its_subscriber() {
 			"--broadcast",
 			"demo",
 			"import",
+			"--report",
 			"raw",
 			"--software",
 			"--bitrate",
@@ -235,6 +236,22 @@ async fn a_listening_publisher_adapts_to_its_subscriber() {
 	let mut track = broadcast.track(&name).unwrap().subscribe(None).await.unwrap();
 	let subscribed = Instant::now();
 
+	// The rate each of the publisher's reports carries.
+	let stats = catalog.stats.expect("--report names its track").track;
+	let stats = broadcast.track(&stats).unwrap();
+	let reported = tokio::spawn(async move {
+		let mut reports = moq_json::snapshot::Consumer::<hang::stats::Snapshot>::new(
+			stats,
+			moq_json::snapshot::consumer::Config::default(),
+		);
+		let mut rates = Vec::new();
+		// The publisher is killed rather than ended.
+		while let Ok(Some(report)) = reports.next().await {
+			rates.extend(report.value.transport.rate);
+		}
+		rates
+	});
+
 	// Every group read at once, so a stale group queued behind the bottleneck never holds up
 	// the newer ones the publisher sends first.
 	let (arrived, arrivals) = tokio::sync::mpsc::unbounded_channel();
@@ -291,6 +308,10 @@ async fn a_listening_publisher_adapts_to_its_subscriber() {
 	};
 	publisher.kill().await.unwrap();
 	let published = published.await.unwrap();
+	let reported = kio::clock::timeout(TIMEOUT, reported)
+		.await
+		.expect("the reports never ended")
+		.unwrap();
 
 	// What arrived each second, and what the publisher estimated and encoded at, for a failure.
 	let mut timeline = String::new();
@@ -315,5 +336,14 @@ async fn a_listening_publisher_adapts_to_its_subscriber() {
 	}
 	if let Err(failure) = adapted {
 		panic!("{failure}:\n{timeline}");
+	}
+	// With nothing dialed, a report's rate is one its subscriber's session estimated. The dip can
+	// pass between two reports, so they need not show it.
+	assert!(!reported.is_empty(), "no report carried a rate:\n{timeline}");
+	for rate in reported {
+		assert!(
+			published.contains(&format!("Rate({rate})")),
+			"reported {rate}, which no session estimated:\n{timeline}"
+		);
 	}
 }

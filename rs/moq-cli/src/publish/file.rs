@@ -292,9 +292,9 @@ impl Audio {
 		let mut options = moq_audio::encode::Options::default();
 		options.config =
 			moq_audio::encode::Config::from_input(moq_audio::encode::Codec::default(), &reader.header().input());
-		// Music, not voice: a voice encode stops sending through silence, which a test clip has
+		// Music by default: a voice encode stops sending through silence, which a test clip has
 		// on purpose.
-		options.config.kind = Some(moq_audio::encode::Kind::Music);
+		options.config.kind = Some(args.audio_kind.into());
 		options.config.bitrate = args
 			.encode
 			.audio_bitrate

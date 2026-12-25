@@ -30,6 +30,13 @@ struct Sessions {
 	rates: BTreeMap<u64, Option<Rate>>,
 }
 
+impl Sessions {
+	/// The lowest estimate any followed session has, or `None` while none has one.
+	fn lowest(&self) -> Option<Rate> {
+		self.rates.values().flatten().min().copied()
+	}
+}
+
 impl Inbound {
 	pub(crate) fn new() -> Self {
 		let estimate = bandwidth::Producer::new();
@@ -48,6 +55,12 @@ impl Inbound {
 	/// What the publisher's encoders reserve on, and each followed session adopts.
 	pub(crate) fn allocator(&self) -> bandwidth::Allocator {
 		self.allocator.clone()
+	}
+
+	/// The lowest estimate among the followed sessions now. Reading it requests nothing, so
+	/// it is `None` until an encoder's reservation has the sessions sample one.
+	pub(crate) fn lowest(&self) -> Option<Rate> {
+		self.shared.sessions.lock().unwrap().lowest()
 	}
 
 	/// Follow `session`'s send estimate until dropped, which forgets it.
@@ -139,13 +152,12 @@ impl Drop for Follower {
 }
 
 impl Shared {
-	/// Publish the lowest estimate any followed session has, or `None` while none has one.
+	/// Publish the [`lowest`](Sessions::lowest) estimate.
 	///
 	/// Called under the sessions lock, so concurrent updates publish in the order they land.
 	fn publish(&self, sessions: &Sessions) {
-		let lowest = sessions.rates.values().flatten().min().copied();
 		// Nothing closes the producer while `self` holds it.
-		let _ = self.estimate.set(lowest);
+		let _ = self.estimate.set(sessions.lowest());
 	}
 }
 

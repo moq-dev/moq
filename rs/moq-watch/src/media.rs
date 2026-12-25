@@ -18,7 +18,7 @@ use moq_mux::estimate::{Mode, Target};
 use moq_mux::sync::Producer as Presentation;
 
 use crate::Config;
-use crate::output::{Event, Output, Playing, Sink};
+use crate::output::{Event, Output, Played, Playing, Sink};
 use crate::playback::{Half, Join, Kind, Playback, Running, Switch, Track};
 use crate::select::{Bandwidth, Candidate as VideoCandidate, arrange, turned_away};
 use crate::timeline::Playhead;
@@ -1574,9 +1574,14 @@ impl<O: Output> AudioPlay<O> {
 						if let Some(at) = observed.playhead {
 							playhead.set(at);
 						}
-						let audio = observed.trimmed.saturating_sub(seen.trimmed);
-						if !audio.is_zero() {
-							output.send(Event::Trimmed { audio, skips: observed.skips - seen.skips });
+						let played = Played {
+							trimmed: observed.trimmed.saturating_sub(seen.trimmed),
+							skips: observed.skips - seen.skips,
+							underruns: observed.underruns - seen.underruns,
+							accelerated: observed.accelerated.saturating_sub(seen.accelerated),
+						};
+						if played != Played::default() {
+							output.send(Event::Played(played));
 						}
 						seen = observed;
 					}
@@ -2694,7 +2699,7 @@ mod tests {
 				Event::Wake
 				| Event::VideoReport(_)
 				| Event::Utterance(_)
-				| Event::Trimmed { .. }
+				| Event::Played(_)
 				| Event::Online(_)
 				| Event::Offline
 				| Event::Failure(_)

@@ -13,13 +13,14 @@ fn records_are_tagged() {
 		index: 2,
 		pts: 66_666,
 		wall: 1,
+		at: 5,
 		width: 320,
 		height: 180,
 	})
 	.unwrap();
 	assert_eq!(
 		frame,
-		serde_json::json!({"type": "frame", "index": 2, "pts": 66_666, "wall": 1, "width": 320, "height": 180})
+		serde_json::json!({"type": "frame", "index": 2, "pts": 66_666, "wall": 1, "at": 5, "width": 320, "height": 180})
 	);
 
 	let mut video = VideoManifest {
@@ -32,6 +33,8 @@ fn records_are_tagged() {
 	let manifest = Manifest {
 		moq: "1.0.0",
 		implementation: "moq-rs",
+		start: 7,
+		peer_implementation: Some("relay/2".into()),
 		video: Some(video),
 		..Default::default()
 	};
@@ -42,6 +45,8 @@ fn records_are_tagged() {
 			"type": "manifest",
 			"moq": "1.0.0",
 			"implementation": "moq-rs",
+			"start": 7,
+			"peer_implementation": "relay/2",
 			"video": {
 				"rendition": "video/sd",
 				"codec": "vp8",
@@ -178,7 +183,11 @@ fn pictures_are_scaled_to_the_file() {
 		let surface = moq_video::Surface::I420(moq_video::I420::new(size, data).unwrap());
 		let timestamp = moq_net::Timestamp::from_micros(index as u64).unwrap();
 		writers
-			.picture(moq_video::Frame::new(timestamp, surface), 0, header)
+			.picture(
+				moq_video::Frame::new(timestamp, surface),
+				Stamp { wall: 0, at: 0 },
+				header,
+			)
 			.unwrap();
 	}
 	writers.finish(Manifest::default()).unwrap();
@@ -283,6 +292,8 @@ async fn record_within(
 		video: Some(directory.path().join("out.y4m")),
 		audio: None,
 		metrics: Some(directory.path().join("out.ndjson")),
+		format: Default::default(),
+		start: kio::clock::Instant::now(),
 	};
 	let (video, metrics) = (outputs.video.clone().unwrap(), outputs.metrics.clone().unwrap());
 
@@ -321,6 +332,12 @@ async fn record_within(
 
 	let (frames, manifest) = lines(&metrics);
 	assert_eq!(manifest["video"]["frames"], frames.len() as u64, "{manifest}");
+	// Both clocks pace the pictures alike, from the start of playback.
+	let start = manifest["start"].as_u64().unwrap();
+	for frame in &frames {
+		let (wall, at) = (frame["wall"].as_u64().unwrap(), frame["at"].as_u64().unwrap());
+		assert!(wall.abs_diff(start + at) <= 1, "{frame} on a playback from {start}");
+	}
 	let last = (PICTURES - 1) * FRAME_DURATION.as_micros() as u64;
 	assert_eq!(
 		frames.last().expect("no pictures")["pts"],
@@ -521,4 +538,95 @@ async fn climb(held: Held) {
 		.map(|played| played["rendition"].as_str().unwrap())
 		.collect();
 	assert_eq!(played, ["low", "high"], "{}", recorded.manifest);
+}
+
+/// A mono file is pulled, written, and described as one channel, beside when it started and what a
+/// stall longer than the delay cost it.
+#[tokio::test(start_paused = true)]
+async fn a_mono_file_records_what_its_audio_gave_up() {
+	const PACKET: u64 = 960;
+	const PACKET_DURATION: Duration = Duration::from_millis(20);
+	let directory = tempfile::tempdir().unwrap();
+	let (audio, metrics) = (directory.path().join("out.wav"), directory.path().join("out.ndjson"));
+	let mut format = moq_watch::audio::Format::default();
+	format.layout = moq_audio::Layout::Mono;
+	let outputs = Outputs {
+		video: None,
+		audio: Some(audio.clone()),
+		metrics: Some(metrics.clone()),
+		format,
+		start: kio::clock::Instant::now(),
+	};
+	kio::clock::sleep(MOMENT).await;
+
+	let origin = moq_tokio::origin::spawn();
+	let mut config = moq_watch::Config::new(moq_watch::audio::Output::Pcm(format));
+	config.delay = moq_watch::Delay::Fixed(DELAY);
+	let select = config.select.clone();
+	let path = moq_net::Path::new("room").unwrap();
+	let (player, driver) = moq_watch::Player::test(origin.consume(), path, config).unwrap();
+	tokio::spawn(driver.run());
+
+	let publish = async {
+		let route = origin.route("room", moq_net::origin::RouteOptions::default()).unwrap();
+		let mut catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), Default::default()).unwrap();
+		let track = route
+			.broadcast()
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let codec = hang::catalog::AudioCodec::Pcm;
+		let config = hang::catalog::AudioConfig::new(codec, wav::SAMPLE_RATE, 1);
+		let mut audio = catalog
+			.audio(track, Wire::legacy(moq_mux::container::Kind::Audio), config)
+			.unwrap();
+		let start = kio::clock::Instant::now();
+		for index in 0..75 {
+			// A stall holds ten packets back, then delivers them at once.
+			let due = if (25..35).contains(&index) { 35 } else { index };
+			kio::clock::sleep_until(start.saturating_add(PACKET_DURATION * due as u32)).await;
+			let timestamp = moq_net::Timestamp::from_scale(index * PACKET, u64::from(wav::SAMPLE_RATE)).unwrap();
+			let payload = 0.25f32.to_le_bytes().repeat(PACKET as usize);
+			let packet = moq_mux::container::Frame::new(timestamp, bytes::Bytes::from(payload));
+			audio.write(packet.with_keyframe(true)).unwrap();
+		}
+		let _finished = audio.finish().unwrap();
+		catalog.finish().unwrap();
+		kio::clock::sleep(DELAY * 4).await;
+	};
+	let mut feedback = Feedback::new(None, Default::default());
+	let play = record(
+		player,
+		select,
+		outputs,
+		None,
+		&mut feedback,
+		tokio::task::JoinSet::new(),
+	);
+	tokio::select! {
+		biased;
+		(result, ()) = async { tokio::join!(play, publish) } => result.unwrap(),
+		// The file writer's thread holds the paused clock still, so it is advanced by hand.
+		() = async {
+			loop {
+				tokio::time::advance(Duration::from_millis(1)).await;
+				tokio::task::yield_now().await;
+			}
+		} => unreachable!("it advances until the player exits"),
+	}
+
+	let reader = wav::Reader::new(File::open(audio).unwrap()).unwrap();
+	assert_eq!(reader.header().layout, moq_audio::Layout::Mono);
+	let (_, manifest) = lines(&metrics);
+	let audio = &manifest["audio"];
+	assert_eq!(audio["channels"], 1, "{manifest}");
+	assert_eq!(audio["at"], MOMENT.as_micros() as u64, "{manifest}");
+	let start = manifest["start"].as_u64().unwrap() + MOMENT.as_micros() as u64;
+	assert!(
+		audio["start"].as_u64().unwrap().abs_diff(start) <= 1,
+		"both clocks agree: {manifest}"
+	);
+	assert_eq!(audio["underruns"], 1, "{manifest}");
+	assert!(audio["accelerated"].as_u64().unwrap() > 0, "{manifest}");
+	assert_eq!(audio["skips"], 0, "{manifest}");
+	assert_eq!(audio["trimmed"], 0, "{manifest}");
 }

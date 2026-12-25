@@ -204,11 +204,19 @@ pub struct Stats {
 	/// This player's slice of the connection's receive estimate, with
 	/// [`Config::viewers`] and while the connection has an estimate.
 	pub grant: Option<moq_net::bandwidth::Rate>,
-	/// Received audio discarded rather than played, to bound the delay: skipped onto
-	/// the clock, or refused by a full sink.
+	/// Received audio discarded rather than played, to bound the delay: refused by a
+	/// full sink or, with [`audio::Output::Pcm`], skipped onto the clock. A speaker's
+	/// own skips are counted by its engine's `moq_audio::playback::Observer`. Silence that
+	/// filled a hole in the media counts too.
 	pub trimmed: Duration,
 	/// The spells of skipping that discarded it, each one jump however much it spans.
 	pub skips: u64,
+	/// Times the audio ran dry while its track still played, other than for a declared
+	/// silence. Counted once audio is next written, or its track ends.
+	pub underruns: u64,
+	/// Audio the time stretch removed by playing faster to catch up with the clock, including
+	/// silence that filled a hole in the media.
+	pub accelerated: Duration,
 }
 
 /// What the player's handles read.
@@ -313,9 +321,11 @@ impl Shared {
 				// Nobody reading leaves the oldest ones, which is all a late reader wants anyway.
 				let _ = self.utterances.try_push(utterance);
 			}
-			Event::Trimmed { audio, skips } => self.update(|state| {
-				state.stats.trimmed += audio;
-				state.stats.skips += skips;
+			Event::Played(played) => self.update(|state| {
+				state.stats.trimmed += played.trimmed;
+				state.stats.skips += played.skips;
+				state.stats.underruns += played.underruns;
+				state.stats.accelerated += played.accelerated;
 			}),
 		}
 	}

@@ -228,6 +228,50 @@ async fn pictures_and_pcm_pull_in_sync() {
 	}
 }
 
+/// A stall longer than the delay runs pulled PCM dry once, and what arrives late after it is caught
+/// up with: sped through with the stretch, trimmed without. Smooth audio counts nothing.
+#[tokio::test(start_paused = true)]
+async fn a_stall_is_counted_in_the_stats() {
+	for stretch in [Duration::ZERO, Duration::from_millis(200)] {
+		let origin = moq_tokio::origin::spawn();
+		let (route, catalog) = publish(&origin);
+		let mut speech = audio(&route, &catalog);
+		let mut config = config(Duration::from_millis(100));
+		config.stretch = stretch;
+		let player = play(&origin, config);
+		let start = Instant::now();
+		let counts = || {
+			let stats = player.stats();
+			(stats.underruns, stats.skips, stats.trimmed, stats.accelerated)
+		};
+		for index in 0..150 {
+			let mut due = PACKET_DURATION * index as u32;
+			if (50..60).contains(&index) {
+				due = PACKET_DURATION * 60;
+			}
+			kio::clock::sleep_until(start.saturating_add(due)).await;
+			if index == 50 {
+				assert_eq!(counts(), (0, 0, Duration::ZERO, Duration::ZERO), "{stretch:?}");
+			}
+			speech.write(packet(index)).unwrap();
+		}
+		let (underruns, skips, trimmed, accelerated) = counts();
+		assert_eq!(underruns, 1, "{stretch:?}");
+		assert_eq!(
+			skips > 0,
+			!trimmed.is_zero(),
+			"{stretch:?}: {skips} skips of {trimmed:?}"
+		);
+		match stretch.is_zero() {
+			true => assert!(
+				!trimmed.is_zero() && accelerated.is_zero(),
+				"{trimmed:?} {accelerated:?}"
+			),
+			false => assert!(!accelerated.is_zero(), "{accelerated:?}"),
+		}
+	}
+}
+
 /// Audio published at another rate than the pulled mix's is decoded to the mix's rate.
 #[tokio::test(start_paused = true)]
 async fn pcm_at_another_rate_pulls_at_the_mix_rate() {

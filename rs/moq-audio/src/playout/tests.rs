@@ -69,20 +69,29 @@ fn the_default_config_stretches() {
 async fn a_sinks_underruns_reach_the_feedback_however_it_goes() {
 	let mut recorder = Recorder::default();
 	let report = Arc::new(moq_mux::report::Received::default());
-	let underruns = || report.stats().underruns;
+	let observing = Observing::default();
+	let underruns = || {
+		let observed = observing.observer().observation().underruns;
+		assert_eq!(
+			observed,
+			report.stats().underruns,
+			"the observer counts what the feedback does"
+		);
+		observed
+	};
 	let stream = Stream::new(SAMPLE_RATE, crate::Layout::Mono);
 
-	let mut sink = Reported::new(recorder.sink(stream.clone()).unwrap(), Some(report.clone()));
-	(*sink).underruns = 1;
+	let mut sink = Reported::new(recorder.sink(stream.clone()).unwrap(), Some(report.clone()), &observing);
+	sink.underruns = 1;
 	sink.fold();
 	sink.fold();
 	assert_eq!(underruns(), 1, "a fold adds only what is new");
-	(*sink).underruns = 3;
+	sink.underruns = 3;
 	drop(sink);
 	assert_eq!(underruns(), 3, "a dropped sink folds what it counted since");
 
-	let mut sink = Reported::new(recorder.sink(stream.clone()).unwrap(), Some(report.clone()));
-	(*sink).underruns = 2;
+	let mut sink = Reported::new(recorder.sink(stream.clone()).unwrap(), Some(report.clone()), &observing);
+	sink.underruns = 2;
 	let _sink = sink.into_inner();
 	assert_eq!(
 		underruns(),

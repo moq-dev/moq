@@ -56,3 +56,22 @@ fn reservations_divide_it() {
 		"{slice:?}"
 	);
 }
+
+/// A report carries the lowest session's estimate, and reading it asks no session to sample one.
+#[test]
+fn a_report_reads_it_without_demand() {
+	let inbound = Inbound::new();
+	let uplink = crate::report::Uplink {
+		connection: None,
+		inbound: Some(inbound.clone()),
+	};
+	let rate = || uplink.transport().rate;
+	assert_eq!(rate(), None);
+	let (fast, slow) = (follower(&inbound), follower(&inbound));
+	fast.set(Some(Rate::from_bps(8_000_000)));
+	slow.set(Some(Rate::from_bps(1_000_000)));
+	assert_eq!(rate(), Some(1_000_000));
+	drop(slow);
+	assert_eq!(rate(), Some(8_000_000));
+	assert!(!inbound.shared.estimate.demand().wanted(), "a report is no demand");
+}

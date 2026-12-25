@@ -12,6 +12,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use hang::catalog::{Orientation, VideoConfig};
@@ -36,6 +37,31 @@ fn wall_at(at: Instant) -> Wall {
 	}
 }
 
+/// `duration` in whole microseconds, the unit every `--metrics` time is in.
+fn micros(duration: Duration) -> u64 {
+	duration.as_micros() as u64
+}
+
+/// One instant on both clocks: the wall clock compares across hosts, while the monotonic one
+/// never jumps, so pacing and jitter are measured on it.
+#[derive(Clone, Copy)]
+struct Stamp {
+	/// Microseconds since the Unix epoch.
+	wall: u64,
+	/// Monotonic microseconds since playback started.
+	at: u64,
+}
+
+impl Stamp {
+	/// Now, on a playback that started at `start`.
+	fn now(start: Instant) -> Self {
+		Self {
+			wall: unix_micros(kio::clock::wall()),
+			at: micros(Instant::now().saturating_duration_since(start)),
+		}
+	}
+}
+
 /// One `--metrics` line.
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -48,6 +74,8 @@ enum Record {
 		pts: u64,
 		/// When it was presented, in microseconds since the Unix epoch.
 		wall: u64,
+		/// When it was presented, in monotonic microseconds since [`Manifest::start`].
+		at: u64,
 		/// The width it was decoded at. The file holds it scaled when its header differs.
 		width: u32,
 		/// The height it was decoded at.
@@ -63,11 +91,17 @@ struct Manifest {
 	moq: &'static str,
 	/// The MoQ implementation it speaks as.
 	implementation: &'static str,
+	/// When playback started, in microseconds since the Unix epoch: the zero of every
+	/// monotonic `at`.
+	start: u64,
 	/// The session the broadcast arrived over, when this process dialed one.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	transport: Option<&'static str>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	version: Option<String>,
+	/// The implementation that session's peer said it is, if it did.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	peer_implementation: Option<String>,
 	/// The wall-clock time of the broadcast's PTS zero, in microseconds since the Unix epoch,
 	/// when its catalog says: a picture's publisher wall time is this plus its PTS.
 	#[serde(skip_serializing_if = "Option::is_none")]
@@ -131,8 +165,20 @@ struct AudioManifest {
 	channels: u32,
 	/// When the file's first sample frame sounded, in microseconds since the Unix epoch.
 	start: u64,
+	/// When it sounded, in monotonic microseconds since [`Manifest::start`].
+	at: u64,
 	/// Sample frames written, silence included.
 	frames: u64,
+	/// Spells of discarding audio, each one jump however much it spans.
+	skips: u64,
+	/// The audio those skips discarded, in microseconds, including silence that filled a
+	/// hole in the media too late to play.
+	trimmed: u64,
+	/// Times the audio ran dry while its track still played, declared silences aside.
+	underruns: u64,
+	/// Audio the time stretch removed by playing faster, in microseconds, including silence
+	/// that filled a hole.
+	accelerated: u64,
 }
 
 fn create(path: &Path) -> anyhow::Result<BufWriter<File>> {
@@ -145,10 +191,10 @@ const QUEUE: usize = 256;
 
 /// What the presenting loop hands the writer thread.
 enum Queued {
-	/// A picture presented at `wall`, in microseconds since the Unix epoch.
+	/// A picture and when it was presented.
 	Picture {
 		frame: moq_video::Frame,
-		wall: u64,
+		stamp: Stamp,
 		/// The file's size and rate, the same for every picture.
 		header: y4m::Header,
 	},
@@ -174,7 +220,8 @@ struct AudioFile {
 	/// The next block's position, to pad a skip with silence.
 	next: u64,
 	/// When position 0 sounded.
-	start: Wall,
+	start: Stamp,
+	channels: u16,
 }
 
 pub(super) async fn run(
@@ -187,20 +234,24 @@ pub(super) async fn run(
 		video: start.args.output_video.clone(),
 		audio: start.args.output_audio.clone(),
 		metrics: start.args.metrics.clone(),
+		format: start.args.format(),
+		start: Instant::now(),
 	};
-	let format = moq_watch::audio::Format::default();
-	let config = start.config(moq_video::Output::Cpu, moq_watch::audio::Output::Pcm(format));
+	let config = start.config(moq_video::Output::Cpu, moq_watch::audio::Output::Pcm(outputs.format));
 	let select = config.select.clone();
 	let player = start.player(config)?;
 	record(player, select, outputs, monitor, feedback, network).await
 }
 
 /// The files to write, each `None` unless asked for.
-#[derive(Default)]
 struct Outputs {
 	video: Option<PathBuf>,
 	audio: Option<PathBuf>,
 	metrics: Option<PathBuf>,
+	/// The PCM the player mixes, which the audio file holds.
+	format: moq_watch::audio::Format,
+	/// When playback started, before the player did.
+	start: Instant,
 }
 
 /// Write what `player` plays of what `select` keeps to `outputs` until it ends, failing once
@@ -213,8 +264,13 @@ async fn record(
 	feedback: &mut Feedback,
 	mut network: tokio::task::JoinSet<anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
-	let Outputs { video, audio, metrics } = outputs;
-	let format = moq_watch::audio::Format::default();
+	let Outputs {
+		video,
+		audio,
+		metrics,
+		format,
+		start,
+	} = outputs;
 	let mut frames = video.is_some().then(|| player.frames());
 	let (mut pcm, audio) = match (&audio, player.pcm()) {
 		(Some(path), Some(pcm)) => {
@@ -222,7 +278,11 @@ async fn record(
 			let file = AudioFile {
 				writer: wav::Writer::new(create(path)?, channels)?,
 				next: 0,
-				start: wall_at(pcm.start()),
+				start: Stamp {
+					wall: unix_micros(wall_at(pcm.start())),
+					at: micros(pcm.start().saturating_duration_since(start)),
+				},
+				channels,
 			};
 			(Some(pcm), Some(file))
 		}
@@ -240,6 +300,7 @@ async fn record(
 	let mut manifest = Manifest {
 		moq: env!("CARGO_PKG_VERSION"),
 		implementation: moq_net::IMPLEMENTATION,
+		start: unix_micros(wall_at(start)),
 		..Default::default()
 	};
 	let mut presenting = Presenting {
@@ -253,6 +314,7 @@ async fn record(
 			rendition: None,
 		},
 		header: None,
+		start,
 	};
 	let result = presenting.run(&mut manifest, feedback, &mut network).await;
 
@@ -261,6 +323,7 @@ async fn record(
 	{
 		manifest.transport = Some(transport.as_str());
 		manifest.version = Some(version.to_string());
+		manifest.peer_implementation = monitor.peer_implementation();
 	}
 	// Ending the player ends its queues once they are read, so the files get everything it
 	// had decoded, even when it failed.
@@ -286,6 +349,8 @@ struct Presenting {
 	listing: Listing,
 	/// The Y4M header, decided by the first picture.
 	header: Option<y4m::Header>,
+	/// When playback started.
+	start: Instant,
 }
 
 /// What the publisher last listed, kept once it goes offline with pictures still queued.
@@ -384,6 +449,7 @@ impl Presenting {
 			writes,
 			listing,
 			header,
+			start,
 		} = self;
 		let player = player.as_mut().expect("playing");
 		let result = loop {
@@ -418,7 +484,7 @@ impl Presenting {
 				}
 				frame = async { frames.as_mut().expect("guarded").next().await }, if frames.is_some() => match frame {
 					Some(frame) => {
-						let wall = unix_micros(kio::clock::wall());
+						let stamp = Stamp::now(*start);
 						let header = match *header {
 							Some(header) => header,
 							None => {
@@ -431,7 +497,7 @@ impl Presenting {
 								}
 							}
 						};
-						if writes.send(Queued::Picture { frame, wall, header }).await.is_err() {
+						if writes.send(Queued::Picture { frame, stamp, header }).await.is_err() {
 							break Ok(());
 						}
 					}
@@ -465,12 +531,17 @@ impl Presenting {
 		drop(self.player.take());
 		if let Some(frames) = &mut self.frames {
 			while let Some(frame) = frames.next().await {
-				let wall = unix_micros(kio::clock::wall());
+				let stamp = Stamp::now(self.start);
 				let header = match self.header {
 					Some(header) => header,
 					None => *self.header.insert(self.listing.header(frame.size())?),
 				};
-				if self.writes.send(Queued::Picture { frame, wall, header }).await.is_err() {
+				if self
+					.writes
+					.send(Queued::Picture { frame, stamp, header })
+					.await
+					.is_err()
+				{
 					return Ok(());
 				}
 			}
@@ -516,6 +587,12 @@ async fn finishes(online: moq_watch::Online, format: moq_mux::catalog::CatalogFo
 /// Note what plays now in `manifest`, keeping what played before once nothing does.
 fn describe(manifest: &mut Manifest, player: &moq_watch::Player) {
 	let stats = player.stats();
+	if let Some(audio) = &mut manifest.audio {
+		audio.skips = stats.skips;
+		audio.trimmed = micros(stats.trimmed);
+		audio.underruns = stats.underruns;
+		audio.accelerated = micros(stats.accelerated);
+	}
 	let Some(catalog) = player.catalog() else {
 		return;
 	};
@@ -548,7 +625,7 @@ impl Writers {
 	fn run(mut self, mut queued: tokio::sync::mpsc::Receiver<Queued>) -> (Self, anyhow::Result<()>) {
 		while let Some(write) = queued.blocking_recv() {
 			let written = match write {
-				Queued::Picture { frame, wall, header } => self.picture(frame, wall, header),
+				Queued::Picture { frame, stamp, header } => self.picture(frame, stamp, header),
 				Queued::Block(block) => self.block(block),
 			};
 			if written.is_err() {
@@ -559,7 +636,7 @@ impl Writers {
 	}
 
 	/// Write a presented picture, scaled to the file's size, and its metrics line.
-	fn picture(&mut self, mut frame: moq_video::Frame, wall: u64, header: y4m::Header) -> anyhow::Result<()> {
+	fn picture(&mut self, mut frame: moq_video::Frame, stamp: Stamp, header: y4m::Header) -> anyhow::Result<()> {
 		let pts = frame.timestamp.as_micros().map_err(anyhow::Error::from)? as u64;
 		let decoded = frame.size();
 		if decoded != header.size {
@@ -579,7 +656,8 @@ impl Writers {
 		self.record(&Record::Frame {
 			index,
 			pts,
-			wall,
+			wall: stamp.wall,
+			at: stamp.at,
 			width: decoded.width,
 			height: decoded.height,
 		})
@@ -612,8 +690,9 @@ impl Writers {
 			let entry = manifest.audio.get_or_insert_default();
 			entry.frames = audio.writer.frames();
 			entry.sample_rate = wav::SAMPLE_RATE;
-			entry.start = unix_micros(audio.start);
-			entry.channels = moq_watch::audio::Format::default().layout.channels();
+			entry.start = audio.start.wall;
+			entry.at = audio.start.at;
+			entry.channels = audio.channels.into();
 			audio.writer.finish()?;
 		}
 		self.record(&Record::Manifest(Box::new(manifest)))?;

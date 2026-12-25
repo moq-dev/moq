@@ -43,13 +43,17 @@ pub(crate) enum Event {
 	Failed(crate::Error),
 	/// Audio resumed after a declared silence.
 	Utterance(moq_audio::playout::Utterance),
-	/// Received audio the player discarded rather than played to bound its
-	/// delay: skipped at the fast threshold, or refused by a full sink. `skips`
-	/// counts the spells it started, each one jump however many frames it spans.
-	Trimmed {
-		audio: std::time::Duration,
-		skips: u64,
-	},
+	/// What a playout counted since the last one.
+	Played(Played),
+}
+
+/// What the playouts gave up to stay live, added to the player's [`Stats`](crate::Stats).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Played {
+	pub trimmed: std::time::Duration,
+	pub skips: u64,
+	pub underruns: u64,
+	pub accelerated: std::time::Duration,
 }
 
 /// The presenter the media task wakes, the speaker it opens, and the decoders it opens.

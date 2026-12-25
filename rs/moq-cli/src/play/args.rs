@@ -50,6 +50,13 @@ pub enum Render {
 	Halfblock,
 }
 
+/// The channels `--output-audio` mixes to.
+#[derive(usage_rs::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Channels {
+	Mono,
+	Stereo,
+}
+
 /// Play one MoQ broadcast in a window, in a terminal, or through a speaker alone.
 #[derive(usage_rs::Args, Clone)]
 #[usage(unknown_flags = "error", args_override_self = false)]
@@ -110,10 +117,11 @@ pub struct Args {
 	/// silence. Audio only, so it needs `--video off`.
 	///
 	/// With `--output-video` or `--output-audio`, one `frame` line per picture written (its
-	/// index, PTS, presentation wall time, and the width and height it was decoded at, before
-	/// any scaling) and a final `manifest` line: the transport and version, the catalog's clock,
-	/// each medium's rendition, codec, decoder, and counts, and every video rendition
-	/// the player switched to.
+	/// index, PTS, presentation time on the wall clock and on a monotonic clock from the start
+	/// of playback, and the width and height it was decoded at, before any scaling) and a final
+	/// `manifest` line: the transport, version, and peer's implementation, the catalog's clock,
+	/// each medium's rendition, codec, decoder, and counts, every video rendition the player
+	/// switched to, and the audio skipped, sped up, and run dry.
 	#[usage(long, value_name = "PATH", value_hint = usage_rs::ValueHint::FilePath, extensions("ndjson"))]
 	pub metrics: Option<PathBuf>,
 
@@ -126,12 +134,16 @@ pub struct Args {
 	#[usage(long, value_name = "Y4M", value_hint = usage_rs::ValueHint::FilePath, extensions("y4m"))]
 	pub output_video: Option<PathBuf>,
 
-	/// Write the audio to this 48 kHz 16-bit stereo WAV file as it plays, instead of a speaker.
+	/// Write the audio to this 48 kHz 16-bit WAV file as it plays, instead of a speaker.
 	///
 	/// Needs no audio device. The file runs from the player's start, silence included, so its
 	/// timeline is the player's clock. Without it alongside `--output-video`, audio is not played.
 	#[usage(long, value_name = "WAV", value_hint = usage_rs::ValueHint::FilePath, extensions("wav"))]
 	pub output_audio: Option<PathBuf>,
+
+	/// The channels `--output-audio` mixes every rendition to: `stereo` unless set.
+	#[usage(long, value_enum)]
+	pub output_audio_channels: Option<Channels>,
 
 	/// The render node the decoder opens, such as `/dev/dri/renderD129`: VA-API
 	/// opens it, and NVDEC the NVIDIA GPU behind it. Defaults to the first that
@@ -164,6 +176,16 @@ impl Args {
 	/// Whether playback writes files rather than opening devices.
 	pub(crate) fn files(&self) -> bool {
 		self.output_video.is_some() || self.output_audio.is_some()
+	}
+
+	/// The PCM `--output-audio` pulls and writes.
+	pub(super) fn format(&self) -> moq_watch::audio::Format {
+		let mut format = moq_watch::audio::Format::default();
+		format.layout = match self.output_audio_channels {
+			Some(Channels::Mono) => moq_audio::Layout::Mono,
+			Some(Channels::Stereo) | None => moq_audio::Layout::Stereo,
+		};
+		format
 	}
 
 	/// The player these flags ask for, decoding video as `output` asks and playing audio to
@@ -243,6 +265,10 @@ impl Args {
 		anyhow::ensure!(
 			self.output_audio.is_none() || self.select.audio != Some(Mode::Off),
 			"--output-audio conflicts with --audio off"
+		);
+		anyhow::ensure!(
+			self.output_audio_channels.is_none() || self.output_audio.is_some(),
+			"--output-audio-channels needs --output-audio"
 		);
 
 		anyhow::ensure!(

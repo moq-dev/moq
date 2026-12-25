@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `moq play --output-audio-channels <mono|stereo>` sets the channels of the `--output-audio` file, stereo by default.
+- `moq play --metrics` records monotonic times (`at`) beside the wall ones, the peer's `peer_implementation`, and the file audio's `skips`, `trimmed`, `underruns`, and `accelerated`.
+- `moq import raw --audio-kind <music|voice>` picks how the audio is encoded, `music` by default.
+- A `--listen` publisher's `--report` carries the lowest send estimate among its viewers' sessions in `transport.rate`.
 - `moq play --lookahead <duration>` plays media published faster than real time, such as a text-to-speech burst, from its start at normal speed.
 - `moq export hls --low-latency` serves live playlists as Low-Latency HLS. Without it they stay classic HLS. A CDN in front must key playlists by the full query.
 - A `--listen` publisher's encoders follow the lowest send estimate among the sessions it publishes to, so they back off for a congested subscriber instead of encoding at a fixed rate.
