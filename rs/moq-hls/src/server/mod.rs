@@ -945,7 +945,7 @@ mod tests {
 		broadcaster
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn broadcaster_replaces_finished_cached_identity() {
 		let origin = produce_origin();
 		let server = Server::new(origin.consume(), Default::default());
@@ -971,7 +971,7 @@ mod tests {
 	/// Dropping the last server clone releases its broadcasters while their publisher stays
 	/// live, every time a server is replaced, but a broadcaster a response still holds keeps
 	/// serving.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn dropping_the_server_releases_its_broadcasters() {
 		let origin = produce_origin();
 		let producer = origin
@@ -1426,7 +1426,7 @@ mod tests {
 	/// A request that finds the listed identity closed before the follower does resolves the path
 	/// afresh, yet a replaced identity still open keeps its URLs: its identity names them, so the
 	/// fresh resolution of that same stream serves them on.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_closed_current_identity_keeps_the_open_ones() {
 		let origin = produce_origin();
 		let server = Server::new(origin.consume(), Default::default());
