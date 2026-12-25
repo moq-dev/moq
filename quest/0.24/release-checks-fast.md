@@ -38,6 +38,13 @@ Instructions runs a batch count up to the candidate's merge base with `main` onl
 
 Caching and dependency decoupling:
 
+- Platform suite fan-out and Rust test sharding (folded 2026-12-24 from [moq-dev/moq#13751](https://github.com/moq-dev/moq/issues/13751)): `.github/workflows/platform.yml` currently runs every suite strictly serially inside monolithic `Windows` and `macOS` jobs. In run [51640695924](https://github.com/moq-dev/moq/actions/runs/51640695924) (39m09s wall; ~97 job-hrs/30d combined across standalone `Platform` and `Nightly / platform`):
+  - `Windows` (39m04s / 2,344 s): `Rust compile` (670 s) -> `Rust tests` (1,020 s) -> `C` (344 s) -> `C++` (185 s).
+  - `macOS` (36m34s / 2,194 s): `Rust compile` (566 s) -> `Rust tests` (1,072 s) -> `Swift simulator check` (130 s) -> `Swift` (326 s).
+  - Shard `just rs windows-test` and `just rs macos-test` across 2 parallel runners via `cargo nextest --partition hash:1/2` and `2/2` (~17m -> ~8.5m).
+  - Split Windows `C` + `C++` and macOS `Swift` + `Swift simulator check` into separate parallel jobs instead of waiting behind Rust tests, and path-scope them on `release` pushes so unrelated changes skip them.
+  - **Windows cache-miss caveat** (`.github/workflows/platform.yml:99`): Windows currently misses most `mbx` cache lookups that macOS hits, so each new parallel Windows job may repeat the 9-11 min (670 s) Rust compile unless Windows `mbx` cache hits are fixed first or compiled artifacts are passed from a build job to the fanned-out test and C/C++ jobs.
+  - Update `sh/gh/queue.test.ts:606` (which currently asserts `Object.keys(platform.jobs).sort()` equals `["macos", "post", "windows"]`) and update `platform.yml`'s `post` job (`needs`, per-shard/per-suite JUnit artifact names replacing `junit-windows-${{ github.run_attempt }}` / `junit-macos-${{ github.run_attempt }}`, and report aggregation before `just gh ci-post`).
 - FFI consumer decoupling (folded 2026-12-02 from [moq-dev/moq#10257](https://github.com/moq-dev/moq/issues/10257), maintainer `/quest-import`): trace which artifacts each downstream FFI consumer actually downloads and restructure the workflows so consumers do not block on whole matrices or whole reusable workflows (`needs` cannot wait on one matrix leg or one job inside another workflow):
   - In `.github/workflows/release-ffi.yml`, split the `x86_64-unknown-linux-gnu` build into its own job so `bindings` waits only on that Linux job (~14 min instead of ~87 min for the Apple targets) when Linux is requested, while retaining the source-build fallback for Apple-only Swift dispatches that do not build Linux.
   - Decouple `release-c` and `release-cpp` from waiting on the entire `release-shared-ffi` reusable workflow **and** remove the whole-`native` matrix wait before `cpp-native` in `.github/workflows/release-shared-ffi.yml` (carry the per-target dependency end to end through native build, installed-consumer check, and C/C++ packaging so Linux C/C++ does not wait on iOS/macOS builds), keeping validation evidence attached to the artifacts.
@@ -58,6 +65,7 @@ Public API: none. Wire: none.
 
 - [#10164](https://github.com/moq-dev/moq/issues/10164)
 - [#10257](https://github.com/moq-dev/moq/issues/10257)
+- [#13751](https://github.com/moq-dev/moq/issues/13751)
 
 ## Related
 

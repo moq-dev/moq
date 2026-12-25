@@ -19,7 +19,7 @@ socket vectors use the single per-worker `CidGenerator` callback seam from
 metadata), fail loud if no generator is supplied, and turn `grease_quic_bit`
 off on `io_uring`. Combining externally bound sockets with `handoff.socket`,
 passing an empty worker vector or a mismatched explicit `Workers::Count`,
-passing a single QUIC socket when worker mode is enabled, or supplying a socket
+passing a single QUIC socket when worker mode is explicitly enabled (`Workers::Count` or `runtime.io_uring`), or supplying a socket
 for a listener that the effective config does not enable fails loud at load.
 Proven by integration tests passing pre-bound sockets across single-socket
 tokio, multi-worker tokio (including `Workers::Count` with a TCP bind and
@@ -106,11 +106,15 @@ mutually exclusive with `handoff.socket`: fail loud at load if both are set
       `io_uring` workers, where the supplied sockets supply the local address
       even when `listen.bind == None`).
     - **Single-socket QUIC** (`Role::Quic` with a single `UdpSocket`): enabled
-      when no QUIC workers are active (`runtime.workers == Workers::Shared` and
-      `!runtime.io_uring`) and `config.listen.serves_quic()` is true. Passing a
-      single QUIC socket when worker mode is enabled, or when no workers are
-      enabled and the relay is stream-only (`listen.bind == None` with a TCP or
-      Unix bind), fails loud.
+      when `!runtime.io_uring` and `runtime.workers` is `Workers::Shared` or
+      `Workers::Auto` (settling `Workers::Auto` to `Workers::Shared`, just as
+      `auto` already does for stream-only and QUIC-LB relays so Linux embedders
+      do not have to set `runtime.workers = "shared"` once
+      [default workers auto](/quest/0.23/relay-default-workers-auto.md) lands)
+      and `config.listen.serves_quic()` is true. Passing a single QUIC socket
+      when worker mode is explicitly enabled (`Workers::Count(_)` or
+      `runtime.io_uring`), or when the relay is stream-only
+      (`listen.bind == None` with a TCP or Unix bind), fails loud.
     - **Cluster QUIC** (`Role::Cluster`): enabled when
       `config.cluster.listen.server(&config.listen).is_some()`. TCP, Unix, web
       HTTP/HTTPS, and internal HTTP are enabled when their respective
@@ -119,7 +123,7 @@ mutually exclusive with `handoff.socket`: fail loud at load if both are set
   - Keep `runtime::Config::workers: Workers` unchanged (no public API or
     serde/CLI break). When a worker socket vector of length `N` is supplied:
     - Empty vector (`N == 0`) -> fail loud.
-    - `Workers::Shared` (the default) or `Workers::Auto` -> derive effective
+    - `Workers::Shared` or `Workers::Auto` -> derive effective
       worker count `N` from the vector before running runtime validation
       (including `io_uring`), so embedders can pass a worker socket vector
       without having to set `runtime.workers`.
@@ -136,10 +140,11 @@ mutually exclusive with `handoff.socket`: fail loud at load if both are set
   `serves_quic() == true`, plus `--cluster-listen` and `--web-https-listen`),
   multi-worker tokio (including `Workers::Count(2)` with a TCP bind and
   `listen.bind == None`), and Linux `io_uring` workers (with `listen.bind ==
-  None` alongside default `Workers::Shared` and `Workers::Auto`, exercising the
+  None` alongside `Workers::Shared` and `Workers::Auto`, exercising the
   per-worker `CidGenerator` callback with `shard == None`), plus refusal tests
   for `handoff.socket` conflict, explicit `Workers::Count` mismatch, empty
-  worker vector, single QUIC socket with worker mode enabled, missing
+  worker vector, single QUIC socket with explicit worker mode (`Workers::Count`
+  or `runtime.io_uring`), missing
   per-worker `CidGenerator`, and a socket supplied for a disabled listener
   (single QUIC socket on a stream-only relay without QUIC workers, and unset
   `cluster.listen.bind`).
@@ -147,3 +152,7 @@ mutually exclusive with `handoff.socket`: fail loud at load if both are set
 ## Required
 
 - [Composable CidGenerator](/quest/0.23/embedder-slots/cid-generator.md) - provides the single per-worker `CidGenerator` seam paired with externally bound worker sockets
+
+## Related
+
+- [Default moq-relay runtime.workers to auto on Linux](/quest/0.23/relay-default-workers-auto.md) - sibling `0.23` quest; unset/`auto` workers settle to `Shared` for a single external QUIC socket
