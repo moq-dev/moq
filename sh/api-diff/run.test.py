@@ -28,6 +28,12 @@ HOOKED = {
         '#[cfg(feature = "_private")]\npub fn private() {}\n',
     ),
 }
+# `facade` released `Item` itself, then moved it to `home` and re-exports it at its old path.
+ITEM = "pub struct Item {\n    pub kept: u8,\n    pub dropped: u8,\n}\n"
+MOVED = {
+    "home": ("", "", ITEM),
+    "facade": ('[dependencies]\nhome = { path = "../home", version = "0.1" }\n', ITEM, "pub use home::Item;\n"),
+}
 # Answers the crates.io index with each crate's one release.
 CURL = """#!/usr/bin/env bash
 while (($#)); do
@@ -126,6 +132,19 @@ class Rust(unittest.TestCase):
             '[[package]]\nname = "user"\nversion = "0.1.0"\ndependencies = ["base"]\n',
         )
 
+    def add_moved(self):
+        """Replace the workspace's crates with `home` and `facade`, and release both from before the move."""
+        for name, (manifest, released, source) in MOVED.items():
+            self.vendor(name, "0.1.0", package(name, "0.1.0"), released)
+            write(self.repo / name / "Cargo.toml", package(name, "0.1.0", manifest))
+            write(self.repo / name / "src/lib.rs", source)
+        write(self.repo / "Cargo.toml", f'[workspace]\nresolver = "2"\nmembers = {json.dumps(list(MOVED))}\n')
+        write(
+            self.repo / "Cargo.lock",
+            'version = 4\n\n[[package]]\nname = "facade"\nversion = "0.1.0"\ndependencies = ["home"]\n\n'
+            '[[package]]\nname = "home"\nversion = "0.1.0"\n',
+        )
+
     def functions(self, rustdoc):
         """The functions a rustdoc JSON file documents."""
         index = json.loads((self.repo / "target" / rustdoc).read_text())["index"]
@@ -156,6 +175,24 @@ class Rust(unittest.TestCase):
                 for side in ("doc", "api-diff-baseline/doc"):
                     self.assertEqual(self.functions(f"{side}/base.json"), [])
                     self.assertEqual(self.functions(f"{side}/user.json"), ["extra"])
+
+    def test_a_verified_reexport_reports_no_failure(self):
+        self.add_moved()
+        report = self.run_in("sh/api-diff/run.sh", "--deny", "rust")
+        self.assertIn("| facade | 0.1.0 | re-exported |", report)
+        self.assertNotIn("semver requires new major version", report)
+        self.assertNotIn("## Changes", report)
+
+    def test_a_broken_reexport_reports_its_failure(self):
+        self.add_moved()
+        write(self.repo / "home/src/lib.rs", ITEM.replace("    pub dropped: u8,\n", ""))
+        done = subprocess.run(
+            ["sh/api-diff/run.sh", "--deny", "rust"], cwd=self.repo, env=self.env, capture_output=True, text=True
+        )
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("| facade | 0.1.0 | break |", done.stdout)
+        self.assertIn("semver requires new major version", done.stdout)
+        self.assertIn("field dropped of struct Item", done.stdout)
 
     def test_a_failed_crate_fails_the_run(self):
         self.add_hooked()

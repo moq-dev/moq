@@ -155,7 +155,7 @@ compare() {
 # crate has made private as `_X`, and no longer defines publicly, is left off the baseline
 # too, so the hooks it gated don't read as removed.
 rust() {
-    local name lib id path index version features status log target private public dir result source view
+    local name lib id path index version features status log target private public dir result source view body
     local crates=() libs=() versions=() ids=() current=() baseline=() relocated=() logs=()
     local -A released=() isolated=() isolated_released=() sources=() source_ids=() source_features=() documented=()
     local manifest=$out/rust/baseline/Cargo.toml
@@ -426,8 +426,10 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
                     ;;
             esac
         done
-        rust_row "$name" "${versions[$i]}" "$result" "$target/doc/${libs[$i]//-/_}.json" \
-            "$old" "$(semver_body "${logs[@]}")"
+        # The logs fail the items a verified move settled, so only a break shows them.
+        body=
+        [[ "$result" != break ]] || body=$(semver_body "${logs[@]}")
+        rust_row "$name" "${versions[$i]}" "$result" "$target/doc/${libs[$i]//-/_}.json" "$old" "$body"
     done
 }
 
