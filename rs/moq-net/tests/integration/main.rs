@@ -33,6 +33,7 @@ mod cross_identity;
 mod datagram;
 mod drop_record;
 mod exact;
+mod expired_window;
 mod extensions;
 mod failover_chain;
 mod fetch_fanout;
