@@ -33,6 +33,11 @@ _fuzz = ["async", "kio/sim", "kixel-net/_fuzz"]
 # Object-store cache deadlines private to moq-archive.
 _archive = []
 
+# With async, the `link` module and `Session::link`, which run MoQ over the unpublished
+# `kixel-00-wip` wire. Exempt from semver for outside users, but a change must keep released
+# moq-tokio and moq-relay building. Off by default and left out of docs.rs.
+_kixel = []
+
 # The `loopback` module, the one definition of a loopback URL that moq-auth, moq-relay, and
 # moq-tokio share. Private to them. Off by default and left out of docs.rs.
 _loopback = []
@@ -65,7 +70,7 @@ flate2 = { workspace = true, features = ["zlib-rs", "runtime_detection"] }
 futures = { workspace = true, optional = true }
 hashbrown = { workspace = true, features = ["default-hasher"] }
 kio = { workspace = true, features = ["macros"] }
-kixel-net = { workspace = true, features = ["_wire"] }
+kixel-net = { workspace = true, features = ["_kixel", "_wire"] }
 num_enum = { workspace = true }
 rand = { workspace = true }
 rangemap = { workspace = true }
@@ -83,7 +88,7 @@ kixel-net = { path = "../kixel-net", default-features = false, features = ["test
 # The exhaustive model checker for the state-machine tests.
 klaw = { workspace = true }
 # This crate's own doors, for its integration tests and benches.
-moq-net = { path = ".", default-features = false, features = ["_relay", "test-support"] }
+moq-net = { path = ".", default-features = false, features = ["_kixel", "_relay", "test-support"] }
 proptest = { workspace = true }
 serde_json = { workspace = true }
 swole = { workspace = true }

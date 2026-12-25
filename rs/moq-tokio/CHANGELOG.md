@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `Client::link` reaches a server for a [`kixel_net::link`](https://docs.rs/kixel-net) (experimental `kixel-00-wip`), and `server::Config::link` takes them beside MoQ sessions, handed out by `Listener::accept_peer`, on QUIC, WebTransport, TCP, TLS, Unix sockets, and WebSocket. `Listener::accept` still returns MoQ sessions only, and turns links away.
+- `Client::link` reaches a server for a [`kixel_net::link`](https://docs.rs/kixel-net) (experimental `kixel-00-wip`), and `server::Config::link` takes them beside MoQ sessions, handed out by `Listener::accept_peer`, on QUIC, WebTransport, TCP, TLS, Unix sockets, and WebSocket. `Listener::accept` still returns MoQ sessions only, and turns links away. All of it needs the private `_kixel` feature and is exempt from semver: any release may change it.
 - `Client::with_link` runs a client's MoQ sessions over a link to every peer that takes one, beside the `link::Tunnels` its `link::Services` name. Any other peer gets the session alone.
 - `connection::Monitor::synced` resolves once a session serves and its peer has announced all it had at first, so whatever that connection replaces may go.
 - `quic::demux::WebRtc::local_addr` reports the shared port's address, so a WebRTC stack fed from it can advertise that port.

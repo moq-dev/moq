@@ -60,7 +60,7 @@ const PEER_RETRY: Duration = Duration::from_secs(10);
 /// object `token` behaves exactly like an inline `?jwt=` and is redacted the same
 /// way. `root`, `mounts`, `import`, and `export` scope the link as a grant scopes
 /// an accepted peer, from this relay's side. `dial` and `accept` name where the peer may
-/// dial and accept tunnels here, once [`crate::kixel`] is on. Unknown object fields are
+/// dial and accept tunnels here, once `--kixel` is on. Unknown object fields are
 /// rejected, as is an object that sets policy while its `url` still carries `?cost=` or `?jwt=`.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1438,7 +1438,12 @@ pub struct Options {
 	pub config: Config,
 
 	/// Tunnels between sessions, off by default.
+	#[cfg(feature = "_kixel")]
 	pub kixel: crate::kixel::Config,
+
+	/// The same field, private until `kixel-00-wip` graduates.
+	#[cfg(not(feature = "_kixel"))]
+	pub(crate) kixel: crate::kixel::Config,
 
 	/// Shared group pool. `None` resolves [`crate::cache::Config::default`], as the relay
 	/// binary runs: a governor targeting 10% of memory free, the standard idle window, a
@@ -2453,8 +2458,14 @@ impl Cluster {
 
 	/// The tunnels this relay carries, to dial and accept some of its own, or `None` unless
 	/// [`Options::kixel`] enables them.
+	#[cfg(feature = "_kixel")]
 	pub fn tunnels(&self) -> Option<&crate::kixel::Tunnels> {
 		self.shared.tunnels.as_ref()
+	}
+
+	/// Whether a listener takes links.
+	pub(crate) fn takes_links(&self) -> bool {
+		self.shared.tunnels.is_some()
 	}
 
 	/// How a listener whose clients may send `window` bytes takes links, if it does.

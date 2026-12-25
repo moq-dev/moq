@@ -74,11 +74,13 @@ impl TestRelay {
 /// How a listener whose clients may send `window` bytes takes tunnel links for `cluster`, as the
 /// relay's own listeners do. `None` unless [`Options::kixel`](crate::cluster::Options::kixel)
 /// enables them.
+#[cfg(feature = "_kixel")]
 pub fn links(cluster: &crate::cluster::Cluster, window: u64) -> Option<moq_tokio::link::Config> {
 	cluster.links(window)
 }
 
 /// Serve whatever a listener with [`links`] accepted, as the relay's own listeners do.
+#[cfg(feature = "_kixel")]
 pub fn accepted(
 	peer: moq_tokio::server::Peer,
 	cluster: crate::cluster::Cluster,

@@ -11,14 +11,15 @@
 //! - [`auth`]: prefix-scoped [`auth::Grant`] and [`auth::Token`] credentials.
 //! - [`goaway`]: graceful session drain signaling ([`goaway::Goaway`]).
 //! - [`route`]: sans-IO path-vector [`route::Router`] and per-origin [`route::Node`].
-//! - [`link`]: the [`ALPN`] protocol, multiplexing byte streams, datagrams, and MoQ over one connection.
-//! - [`stream`]: 1:1 byte-stream tunnels over a [`link`], dialed by path.
 //!
 //! ## Features
 //!
 //! The `async` feature, off by default, enables the async transport and kio helpers.
 //! Without it, the sans-IO router, poll traits, and core types compile without a
 //! native runtime.
+//!
+//! The private `_kixel` feature adds the `link` and `stream` modules, which run the unpublished
+//! `kixel-00-wip` protocol. They are exempt from semver outside the moq crates: any release may break other users of them.
 
 #![warn(missing_docs)]
 #![cfg_attr(not(feature = "unsafe"), forbid(unsafe_code))]
@@ -30,12 +31,20 @@ mod few;
 pub mod fuzz;
 pub mod goaway;
 pub mod identity;
+#[cfg(feature = "_kixel")]
 pub mod link;
+#[cfg(not(feature = "_kixel"))]
+#[expect(dead_code, unused_imports, reason = "only `_kixel` exposes it")]
+mod link;
 pub mod node;
 pub mod path;
 pub mod rate;
 pub mod route;
+#[cfg(feature = "_kixel")]
 pub mod stream;
+#[cfg(not(feature = "_kixel"))]
+#[expect(dead_code, unused_imports, reason = "only `_kixel` exposes it")]
+mod stream;
 pub mod transport;
 mod wire;
 
@@ -50,4 +59,5 @@ pub use rate::Rate;
 ///
 /// Over a WebSocket, qmux carries it as `qmux-01.kixel-00-wip`. It is a work in progress:
 /// both ends must run the same build.
+#[cfg(feature = "_kixel")]
 pub const ALPN: &str = "kixel-00-wip";

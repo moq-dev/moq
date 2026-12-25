@@ -11,7 +11,8 @@ and use safe storage in `kio`. The `async` feature is independent.
 `transport::poll::Session`: byte streams, datagrams, and MoQ share one connection, each with its
 own streams, grants, and claims. The dialing end calls `link::connect` and the accepting end
 `link::Accept`. Poll the `Driver` each returns to run the link. The wire is unpublished and
-changes freely until `kixel-00`.
+changes freely until `kixel-00`, so `link` and `stream` need the private `_kixel` feature and are
+exempt from semver outside the moq crates: any release may break other users of them.
 
 [`stream`](src/stream/mod.rs) carries 1:1 byte streams (tunnels) over those links. A `Switch` holds an end's
 or a relay's links: attach each one, then `dial` a path or `claim` a prefix and accept what is dialed beneath it.

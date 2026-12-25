@@ -886,7 +886,7 @@ pub struct Resolved {
 	/// Per-stream receive window in bytes, defaulting to [`DEFAULT_STREAM_RECEIVE_WINDOW`].
 	pub stream_receive_window: u64,
 	/// What a bidirectional stream may receive before anything reads it, in bytes, or `None` for all
-	/// of its window. No setting: whoever runs [`link`](crate::link)s sets it.
+	/// of its window. No setting: whoever runs links over the connection sets it.
 	pub initial_bidi_window: Option<std::num::NonZeroU64>,
 	/// Cap on outgoing data held until acknowledged, in bytes, defaulting to [`DEFAULT_SEND_WINDOW`].
 	pub send_window: u64,

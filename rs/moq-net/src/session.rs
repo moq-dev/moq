@@ -293,7 +293,8 @@ pub struct Session {
 	/// records before the reconnect loop reads it still answers the connection credential.
 	tokens: auth::Link,
 	credential: Option<auth::Credential>,
-	/// The Kixel link it runs on; see [`Self::link`].
+	/// The Kixel link it runs on.
+	#[cfg_attr(not(feature = "_kixel"), expect(dead_code, reason = "only `_kixel` exposes it"))]
 	link: Option<kixel_net::link::Control>,
 	/// The subscriptions and fetches the protocol tasks carry.
 	work: Work,
@@ -537,7 +538,7 @@ impl Session {
 	/// finish each live track or drop all its producer handles.
 	///
 	/// Both protocols withdraw this session's announcements and wait for their
-	/// delivery. Over a [link](crate::link), the peer lets go of them as the link closes instead.
+	/// delivery. Over a Kixel link, the peer lets go of them as the link closes instead.
 	pub async fn close(self) -> Result<(), Error> {
 		self.start_close();
 		// The drain outlives this handle, so dropping it cannot cut the drain short.
@@ -682,7 +683,7 @@ impl Session {
 	/// end to the initial set (moq-lite-03/04, and moq-transport without MoQ Active Count) never is
 	/// once it asked, nor is a session that failed or whose peer finished announcing first, so a
 	/// session it replaces lasts its whole handover. A session replacing another serves the same
-	/// routes once this is ready, so the old one can close. One over a [link](Self::link) is ready
+	/// routes once this is ready, so the old one can close. One over a Kixel link is ready
 	/// only once the peer sent every claim it held at first of the link's other services too.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_synced(&self, waiter: &kio::Waiter) -> Poll<()> {
@@ -800,6 +801,7 @@ impl Session {
 	///
 	/// The link's grants say what the peer may do, in place of [`auth`](Self::auth)'s. Closing
 	/// either closes both.
+	#[cfg(feature = "_kixel")]
 	pub fn link(&self) -> Option<&kixel_net::link::Control> {
 		self.link.as_ref()
 	}

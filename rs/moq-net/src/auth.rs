@@ -740,7 +740,7 @@ impl Handle {
 	}
 
 	/// Authorize the peer's connection credential for `grant` on every session of this
-	/// handle, in the session's own paths. A session over a [link](crate::link) is held to
+	/// handle, in the session's own paths. A session over a Kixel link is held to
 	/// what its link grants instead. Calling it again re-authorizes, narrower or
 	/// wider, replacing the last grant. The session's origin handles still bound it, so it
 	/// never grants more than they allow.

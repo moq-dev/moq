@@ -85,22 +85,27 @@ pub enum Error {
 	MoqNet(#[from] moq_net::Error),
 
 	/// A [`link`](crate::link) could not start, or its client never asked for one.
+	#[cfg(feature = "_kixel")]
 	#[error(transparent)]
 	Link(#[from] kixel_net::link::Error),
 
 	/// The client's origins cannot be served over a [`link`](crate::link).
+	#[cfg(feature = "_kixel")]
 	#[error(transparent)]
 	Service(moq_net::link::Error),
 
 	/// The tunnels of a [`link`](crate::link) could not start.
+	#[cfg(feature = "_kixel")]
 	#[error(transparent)]
 	Tunnels(#[from] kixel_net::stream::Error),
 
 	/// The peer connected for a [`link`](crate::link), where only a MoQ session is taken.
+	#[cfg(feature = "_kixel")]
 	#[error("the peer asked for a link rather than a MoQ session")]
 	UnexpectedLink,
 
 	/// The server dialed for a [`link`](crate::link) takes none.
+	#[cfg(feature = "_kixel")]
 	#[error("the server takes no links")]
 	NoLinks,
 
@@ -327,6 +332,7 @@ pub enum Error {
 	QmuxLimits(String),
 }
 
+#[cfg(feature = "_kixel")]
 impl From<moq_net::link::Error> for Error {
 	fn from(err: moq_net::link::Error) -> Self {
 		match err {

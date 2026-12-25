@@ -17,6 +17,7 @@ use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, http};
 use url::Url;
 
 use crate::cli::Duration as CliDuration;
+use crate::transport::LINKS;
 /// Errors specific to the WebSocket fallback backend.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -209,15 +210,19 @@ pub struct Setup {
 impl Setup {
 	/// Read SETUP by the accept deadline, leaving admission to the returned request.
 	///
-	/// Fails for an upgrade that negotiated a [`link`](crate::link), which [`Self::read_peer`]
-	/// takes.
+	/// Fails for an upgrade that negotiated anything but MoQ.
 	pub async fn read(self) -> crate::Result<crate::server::Request> {
-		self.read_peer().await?.moq().ok_or(crate::Error::UnexpectedLink)
+		self.peer().await?.moq()
 	}
 
 	/// Like [`Self::read`], for an HTTP server that takes links too, whose subprotocol is
 	/// `qmux-01.` and [`kixel_net::ALPN`].
+	#[cfg(feature = "_kixel")]
 	pub async fn read_peer(self) -> crate::Result<crate::server::Peer> {
+		self.peer().await
+	}
+
+	async fn peer(self) -> crate::Result<crate::server::Peer> {
 		crate::runtime::scope(crate::server::accept_websocket(
 			self.session,
 			self.options,
@@ -678,10 +683,10 @@ async fn upgrade<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, request: &ht
 /// moq-transport-18 and newer require qmux-01, as links do, so we never pair them with qmux-00.
 /// This mirrors the policy in `js/net`'s `connect.ts`. Every other ALPN returns
 /// `&[]`, meaning every draft qmux knows about.
-const QMUX01_ONLY_ALPNS: &[&str] = &["moqt-18", "moqt-20", "moqt-22", "moqt-23", kixel_net::ALPN];
+const QMUX01_ONLY_ALPNS: &[&str] = &["moqt-18", "moqt-20", "moqt-22", "moqt-23"];
 
 fn qmux_versions_for(alpn: &str) -> &'static [qmux::Version] {
-	if QMUX01_ONLY_ALPNS.contains(&alpn) {
+	if QMUX01_ONLY_ALPNS.contains(&alpn) || LINKS.contains(&alpn) {
 		&[qmux::Version::QMux01]
 	} else {
 		&[]
@@ -964,7 +969,7 @@ fn supported_subprotocols(alpns: &[&str]) -> Vec<String> {
 		);
 	}
 	// A bare QMux version leaves the protocol to MoQ's SETUP, which a link does not have.
-	if alpns.iter().any(|&alpn| alpn != kixel_net::ALPN) {
+	if alpns.iter().any(|alpn| !LINKS.contains(alpn)) {
 		protocols.extend(qmux::Version::ALL.iter().map(|version| version.alpn().to_string()));
 	}
 	protocols
@@ -1420,10 +1425,9 @@ mod tests {
 		]
 		.into_iter()
 		.map(|name| name.parse::<moq_net::Version>().unwrap().alpn())
-		.chain([kixel_net::ALPN])
 		.collect();
 		assert_eq!(QMUX01_ONLY_ALPNS, drafts);
-		for &alpn in QMUX01_ONLY_ALPNS {
+		for &alpn in QMUX01_ONLY_ALPNS.iter().chain(LINKS) {
 			assert_eq!(qmux_versions_for(alpn), &[qmux::Version::QMux01]);
 		}
 
@@ -1433,7 +1437,8 @@ mod tests {
 				assert!(qmux_versions_for(alpn).is_empty(), "{alpn} should not be pinned");
 			}
 		}
-		assert_eq!(supported_subprotocols(crate::link::ALPNS), ["qmux-01.kixel-00-wip"]);
+		assert_eq!(LINKS, [kixel_net::ALPN]);
+		assert_eq!(supported_subprotocols(LINKS), ["qmux-01.kixel-00-wip"]);
 	}
 }
 

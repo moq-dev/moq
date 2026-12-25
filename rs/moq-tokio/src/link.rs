@@ -193,9 +193,6 @@ fn carry(tunnels: stream::Driver<Session>, link: Control) {
 	);
 }
 
-/// The only application protocol a link's transport offers.
-pub(crate) const ALPNS: &[&str] = &[kixel_net::ALPN];
-
 /// A peer reached for a link, which has yet to start.
 ///
 /// Dropping it closes the connection.

@@ -40,7 +40,7 @@ pub(crate) async fn serve_ws(
 		.and_then(|Extension(admission)| admission.take())
 		.or_else(|| state.shutdown.admission.enter())
 		.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-	let links = state.cluster.tunnels().is_some();
+	let links = state.cluster.takes_links();
 	let protocol = negotiate_subprotocol(request.headers(), &versions, links)?;
 
 	let headers = request.headers();

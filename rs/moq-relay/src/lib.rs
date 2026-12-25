@@ -31,7 +31,11 @@ pub mod handoff;
 mod http_client;
 mod incoming;
 pub mod internal;
+#[cfg(feature = "_kixel")]
 pub mod kixel;
+#[cfg(not(feature = "_kixel"))]
+#[expect(dead_code, reason = "only `_kixel` exposes it")]
+mod kixel;
 pub mod limits;
 pub mod listener;
 mod nodes;

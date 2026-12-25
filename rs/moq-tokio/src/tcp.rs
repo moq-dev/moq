@@ -301,8 +301,7 @@ impl TlsAcceptor {
 	/// The listen timeout bounds the handshake from this call, and `active` keeps
 	/// the connection counted toward the drain.
 	///
-	/// Fails for a client that negotiated a [`link`](crate::link), which [`Self::accept_peer`]
-	/// takes.
+	/// Fails for a client that negotiated anything but MoQ.
 	pub async fn accept<T>(
 		&self,
 		stream: tokio_rustls::server::TlsStream<T>,
@@ -311,12 +310,23 @@ impl TlsAcceptor {
 	where
 		T: tokio::io::AsyncRead + tokio::io::AsyncWrite + AsRef<tokio::net::TcpStream> + Send + Unpin + 'static,
 	{
-		let peer = self.accept_peer(stream, active).await?;
-		peer.moq().ok_or(crate::Error::UnexpectedLink)
+		self.peer(stream, active).await?.moq()
 	}
 
 	/// Like [`Self::accept`], handing out links beside MoQ sessions.
+	#[cfg(feature = "_kixel")]
 	pub async fn accept_peer<T>(
+		&self,
+		stream: tokio_rustls::server::TlsStream<T>,
+		active: kuic_sock::admission::Admitted,
+	) -> crate::Result<crate::server::Peer>
+	where
+		T: tokio::io::AsyncRead + tokio::io::AsyncWrite + AsRef<tokio::net::TcpStream> + Send + Unpin + 'static,
+	{
+		self.peer(stream, active).await
+	}
+
+	async fn peer<T>(
 		&self,
 		stream: tokio_rustls::server::TlsStream<T>,
 		active: kuic_sock::admission::Admitted,

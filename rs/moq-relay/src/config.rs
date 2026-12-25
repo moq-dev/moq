@@ -64,9 +64,16 @@ pub struct Config {
 
 	/// Experimental `kixel-00-wip` connections, preferred to every MoQ version, each carrying a
 	/// peer's MoQ session and its 1:1 byte-stream tunnels. Off by default.
+	#[cfg(feature = "_kixel")]
 	#[usage(flatten, help_heading = "Kixel")]
 	#[serde(default)]
 	pub kixel: crate::kixel::Config,
+
+	/// The same field, private until `kixel-00-wip` graduates.
+	#[cfg(not(feature = "_kixel"))]
+	#[usage(flatten, help_heading = "Kixel")]
+	#[serde(default)]
+	pub(crate) kixel: crate::kixel::Config,
 
 	/// Request and transport limits grouped by client and cluster-peer role.
 	#[usage(flatten, help_heading = "Tuning")]

@@ -15586,6 +15586,12 @@ rec {
             ];
           }
           {
+            name = "kixel-net";
+            packageId = "kixel-net";
+            usesDefaultFeatures = false;
+            features = [ "_kixel" ];
+          }
+          {
             name = "klaw";
             packageId = "klaw";
           }
@@ -15600,6 +15606,7 @@ rec {
         ];
         features = {
           "_fuzz" = [
+            "_kixel"
             "async"
             "kio/sim"
           ];
@@ -15612,6 +15619,7 @@ rec {
         };
         resolvedDefaultFeatures = [
           "_fuzz"
+          "_kixel"
           "_wire"
           "async"
           "default"
@@ -18946,7 +18954,10 @@ rec {
             name = "moq-relay";
             packageId = "moq-relay";
             usesDefaultFeatures = false;
-            features = [ "test-support" ];
+            features = [
+              "_kixel"
+              "test-support"
+            ];
           }
           {
             name = "moq-rtsp";
@@ -20356,7 +20367,10 @@ rec {
             name = "kixel-net";
             packageId = "kixel-net";
             usesDefaultFeatures = false;
-            features = [ "_wire" ];
+            features = [
+              "_kixel"
+              "_wire"
+            ];
           }
           {
             name = "num_enum";
@@ -20423,6 +20437,7 @@ rec {
             packageId = "moq-net";
             usesDefaultFeatures = false;
             features = [
+              "_kixel"
               "_relay"
               "test-support"
             ];
@@ -20484,6 +20499,7 @@ rec {
         resolvedDefaultFeatures = [
           "_archive"
           "_fuzz"
+          "_kixel"
           "_loopback"
           "_model"
           "_relay"
@@ -20540,6 +20556,7 @@ rec {
             name = "moq-net";
             packageId = "moq-net";
             features = [
+              "_kixel"
               "_relay"
               "_fuzz"
               "test-support"
@@ -20662,7 +20679,10 @@ rec {
             name = "kixel-net";
             packageId = "kixel-net";
             usesDefaultFeatures = false;
-            features = [ "async" ];
+            features = [
+              "_kixel"
+              "async"
+            ];
           }
           {
             name = "kuic";
@@ -20690,7 +20710,10 @@ rec {
           {
             name = "moq-net";
             packageId = "moq-net";
-            features = [ "_loopback" ];
+            features = [
+              "_kixel"
+              "_loopback"
+            ];
           }
           {
             name = "moq-stats";
@@ -20705,6 +20728,7 @@ rec {
             packageId = "moq-tokio";
             usesDefaultFeatures = false;
             features = [
+              "_kixel"
               "_relay"
               "env-filter"
               "toml"
@@ -20890,6 +20914,11 @@ rec {
             ];
           }
           {
+            name = "moq-relay";
+            packageId = "moq-relay";
+            features = [ "_kixel" ];
+          }
+          {
             name = "moq-shaper";
             packageId = "moq-shaper";
             features = [ "test" ];
@@ -20984,6 +21013,7 @@ rec {
           ];
         };
         resolvedDefaultFeatures = [
+          "_kixel"
           "jemalloc"
           "test-support"
         ];
@@ -21734,6 +21764,7 @@ rec {
           {
             name = "kixel-net";
             packageId = "kixel-net";
+            optional = true;
             usesDefaultFeatures = false;
             features = [ "async" ];
           }
@@ -21944,7 +21975,10 @@ rec {
             name = "moq-tokio";
             packageId = "moq-tokio";
             usesDefaultFeatures = false;
-            features = [ "test-support" ];
+            features = [
+              "_kixel"
+              "test-support"
+            ];
           }
           {
             name = "pem";
@@ -22015,6 +22049,11 @@ rec {
           }
         ];
         features = {
+          "_kixel" = [
+            "dep:kixel-net"
+            "kixel-net/_kixel"
+            "moq-net/_kixel"
+          ];
           "_manual" = [ "kio/manual" ];
           "_relay" = [ "moq-net/_relay" ];
           "default" = [
@@ -22037,6 +22076,7 @@ rec {
           "watch" = [ "moq-crypto/watch" ];
         };
         resolvedDefaultFeatures = [
+          "_kixel"
           "_manual"
           "_plugin"
           "_relay"

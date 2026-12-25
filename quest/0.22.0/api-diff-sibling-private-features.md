@@ -18,8 +18,8 @@ Decided 2026-12-24 (`/quest-import` triage of [#13634](https://github.com/moq-de
 - `moq-auth` -> `moq-net` (`_loopback`, via default `client` feature)
 - `moq-cli` (published binary) -> `moq-net` (`_relay`)
 - `moq-gst` -> `moq-tokio` (`_plugin`)
-- `moq-net` -> `kixel-net` (`_wire`)
-- `moq-relay` -> `moq-net` (`_loopback`), `moq-stats` (`_relay`), `moq-tokio` (`_relay`)
+- `moq-net` -> `kixel-net` (`_kixel`, `_wire`)
+- `moq-relay` -> `kixel-net` (`_kixel`), `moq-net` (`_kixel`, `_loopback`), `moq-stats` (`_relay`), `moq-tokio` (`_kixel`, `_relay`)
 - `moq-tokio` -> `kuic` (`_quiesce`), `moq-net` (`_loopback`, `_web`)
 - `moq-uring` -> `kuic` (`_quiesce`, optional), `moq-net` (`_web`)
 

@@ -30,6 +30,11 @@ jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
 test-support = ["_manual", "kio/sim", "kuic/sim", "moq-net/test-support"]
 # Keep QUIC on the runtime that owns an installed clock, including in FFI tests.
 _manual = ["kio/manual"]
+# The `link` module, and what takes and dials links: `Client::link` and `with_link`,
+# `server::Config::link`, `server::Peer`, and each `accept_peer`. They run the unpublished
+# `kixel-00-wip` wire, so they are exempt from semver for outside users, but a change must
+# keep released moq-relay building. Off by default and left out of docs.rs.
+_kixel = ["dep:kixel-net", "kixel-net/_kixel", "moq-net/_kixel"]
 # The `ietf` field of `connect::Config` and `listen::Config`, which offers the lite-07 `ietf`
 # extension on moq-relay's own links, and `tls::allows_http_bootstrap`. Private and hidden from the docs.
 _relay = ["moq-net/_relay"]
@@ -58,7 +63,7 @@ httparse = { workspace = true }
 humantime = { workspace = true }
 humantime-serde = { workspace = true }
 kio = { workspace = true, features = ["async", "runtime"] }
-kixel-net = { workspace = true, features = ["async"] }
+kixel-net = { workspace = true, features = ["async"], optional = true }
 kongest = { workspace = true }
 # The QUIC state machine `quic::driver` drives, on the shared rustls provider.
 kuic = { workspace = true, features = ["_quiesce"] }
@@ -116,9 +121,9 @@ moq-net = { path = "../moq-net", default-features = false, features = ["_model"]
 # A bufferbloated path for the receive-credit tests and benchmark, and held acknowledgments
 # for the track stats test.
 moq-shaper = { path = "../moq-shaper", features = ["test"] }
-# The tests drive the QUIC driver directly and run sessions on the simulator. Only
-# `test-support`, so a test build keeps the features it was asked for.
-moq-tokio = { path = ".", default-features = false, features = ["test-support"] }
+# The tests drive the QUIC driver directly, run sessions on the simulator, and run links. Only
+# those, so a test build keeps the features it was asked for.
+moq-tokio = { path = ".", default-features = false, features = ["_kixel", "test-support"] }
 pem = { workspace = true }
 rcgen = { workspace = true, features = ["pem"] }
 # rustls without a provider, as another crate in the graph may build it, so the default test build covers an

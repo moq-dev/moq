@@ -141,8 +141,11 @@ mod goaway;
 pub(crate) use kixel_net::identity::wire as identity;
 mod ietf;
 mod ledger;
-#[cfg(feature = "async")]
+#[cfg(all(feature = "async", feature = "_kixel"))]
 pub mod link;
+#[cfg(all(feature = "async", not(feature = "_kixel")))]
+#[expect(dead_code, reason = "only `_kixel` exposes it")]
+mod link;
 mod lite;
 #[cfg(any(test, feature = "_loopback"))]
 pub mod loopback;

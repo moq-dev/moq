@@ -24,7 +24,12 @@ unsafe = ["kio/unsafe"]
 async = ["kio/async", "kio/runtime"]
 
 # Exposes test/fuzz helpers backed by kio's simulated clock. Off by default.
-_fuzz = ["async", "kio/sim"]
+_fuzz = ["_kixel", "async", "kio/sim"]
+
+# The `link` and `stream` modules and `ALPN`, over the unpublished `kixel-00-wip` wire. Exempt
+# from semver for outside users, but a change must keep released moq crates building, which find
+# this one by a caret range. Off by default and left out of docs.rs.
+_kixel = []
 
 # `identity::wire` constructors, private to MoQ wire sessions (moq-net). Off by default
 # and left out of docs.rs.
@@ -44,6 +49,8 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 kio = { path = "../kio", default-features = false, features = ["manual", "runtime", "sim"] }
+# This crate's own link, for its tests.
+kixel-net = { path = ".", default-features = false, features = ["_kixel"] }
 klaw = { workspace = true }
 serde_json = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }

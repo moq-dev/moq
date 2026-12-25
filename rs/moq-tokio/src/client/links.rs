@@ -36,7 +36,7 @@ async fn a_server_without_links_loses_the_race() {
 	config.tls.insecure = Some(true);
 	let client = config.init(Default::default()).unwrap();
 	let offer = Offer {
-		alpns: crate::link::ALPNS,
+		alpns: LINKS,
 		link: true,
 		initial_window: None,
 	};

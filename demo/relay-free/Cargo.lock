@@ -1664,7 +1664,6 @@ dependencies = [
  "humantime",
  "humantime-serde",
  "kio",
- "kixel-net",
  "kongest",
  "kuic",
  "kuic-sock",

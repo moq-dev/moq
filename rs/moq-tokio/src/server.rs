@@ -12,6 +12,12 @@ use crate::{Error, Transport};
 use moq_net::Session;
 use url::Url;
 
+mod peer;
+#[cfg(not(feature = "_kixel"))]
+pub(crate) use peer::Peer;
+#[cfg(feature = "_kixel")]
+pub use peer::Peer;
+
 pub use kuic_sock::admission::{Admission, Admitted};
 
 // Only the transports that finish their handshake in a spawned future need `.boxed()`;
@@ -236,6 +242,7 @@ pub struct Config {
 
 	/// Takes [`link`](crate::link)s beside MoQ sessions, on every listener. A client that offers
 	/// both protocols on one connection gets a link, which can carry its session.
+	#[cfg(feature = "_kixel")]
 	pub link: Option<crate::link::Config>,
 
 	/// A standalone WebSocket listener on a separate TCP port.
@@ -303,6 +310,7 @@ impl Config {
 			listen: self.listen.clone(),
 			tls: self.tls.clone(),
 			quic: self.quic.clone(),
+			#[cfg(feature = "_kixel")]
 			link: self.link,
 			websocket: None,
 			publisher: self.publisher.clone(),
@@ -353,6 +361,7 @@ impl Server {
 			admission,
 			listen: config,
 			quic,
+			#[cfg(feature = "_kixel")]
 			link,
 			tls,
 			websocket,
@@ -379,6 +388,7 @@ impl Server {
 
 		let versions = config.versions();
 		let protocols = Protocols {
+			#[cfg(feature = "_kixel")]
 			link: link.is_some(),
 			moq: versions.clone(),
 		};
@@ -389,9 +399,13 @@ impl Server {
 		quic.validate()?;
 		// The QUIC endpoint holds each connection's receive window back until admission, and
 		// a qmux session starts at it already.
-		let mut resolved = quic.resolve();
+		let resolved = quic.resolve();
 		let window = std::num::NonZeroU64::new(resolved.receive_window);
-		resolved.initial_bidi_window = link.and_then(|link| link.window(window));
+		#[cfg(feature = "_kixel")]
+		let resolved = crate::quic::Resolved {
+			initial_bidi_window: link.and_then(|link| link.window(window)),
+			..resolved
+		};
 
 		let build_quic = parts.quic() && config.serves_quic();
 		// A stream-only server would silently ignore what only QUIC reads. A caller
@@ -615,7 +629,7 @@ impl Server {
 		Ok(listener)
 	}
 
-	/// The body of [`Listener::accept_peer`]. Stream accept loops start here if
+	/// The body of [`Listener::accept`]. Stream accept loops start here if
 	/// [`Server::bind`] left them stopped; [`Server::listen`] already started them.
 	fn accept_next(&mut self) -> BoxFuture<'_, crate::Result<Peer>> {
 		Box::pin(async move {
@@ -815,17 +829,18 @@ impl Listener {
 	/// failure cannot arrive here. No process signal is watched: race this against
 	/// your own ctrl-C future and drop the listener if you want one to stop the loop.
 	///
-	/// A [`link`](crate::link) is turned away. With [`Config::link`] set, call
-	/// [`Self::accept_peer`] instead.
+	/// A connection that negotiated anything but MoQ is turned away.
 	pub async fn accept(&mut self) -> crate::Result<Request> {
 		loop {
-			if let Some(request) = self.accept_peer().await?.moq() {
+			let peer = crate::runtime::scope(self.server.accept_next()).await?;
+			if let Ok(request) = peer.moq() {
 				return Ok(request);
 			}
 		}
 	}
 
 	/// Like [`Self::accept`], handing out links beside MoQ sessions.
+	#[cfg(feature = "_kixel")]
 	pub async fn accept_peer(&mut self) -> crate::Result<Peer> {
 		crate::runtime::scope(self.server.accept_next()).await
 	}
@@ -954,6 +969,7 @@ where
 /// The application protocols a listener offers.
 #[derive(Clone, Default)]
 struct Protocols {
+	#[cfg(feature = "_kixel")]
 	link: bool,
 	moq: moq_net::Versions,
 }
@@ -961,8 +977,13 @@ struct Protocols {
 impl Protocols {
 	/// In preference order, which the listener's decides where a transport lets it.
 	fn alpns(&self) -> Vec<&'static str> {
-		let links = self.link.then_some(crate::link::ALPNS).into_iter().flatten().copied();
-		links.chain(self.moq.alpns()).collect()
+		let mut alpns = Vec::new();
+		#[cfg(feature = "_kixel")]
+		if self.link {
+			alpns.extend(crate::transport::LINKS);
+		}
+		alpns.extend(self.moq.alpns());
+		alpns
 	}
 
 	/// What stream (`tcp://`/`unix://`) listeners offer.
@@ -977,10 +998,9 @@ impl Protocols {
 		{
 			versions.push(lite05);
 		}
-		Self {
-			link: self.link,
-			moq: versions.into(),
-		}
+		let mut streams = self.clone();
+		streams.moq = versions.into();
+		streams
 	}
 }
 
@@ -1340,6 +1360,7 @@ pub(crate) struct Incoming {
 	/// the MoQ SETUP), when the backend supports it.
 	pub identity: Option<crate::tls::PeerIdentity>,
 	/// The certificate this side served, where the TLS policy says which.
+	#[cfg_attr(not(feature = "_kixel"), expect(dead_code, reason = "only a link reports it"))]
 	pub certificate: Option<rustls::pki_types::CertificateDer<'static>>,
 	/// When the whole accept must finish; see [`moq_net::Server::deadline`].
 	pub deadline: Option<kio::clock::Instant>,
@@ -1525,57 +1546,6 @@ pub struct QmuxPacer {
 	pub receive: moq_net::bandwidth::Limit,
 	/// Limit on outgoing bytes, including framing.
 	pub send: moq_net::bandwidth::Limit,
-}
-
-/// What a client connected for, from [`Listener::accept_peer`].
-#[expect(clippy::large_enum_variant, reason = "moved a few times, once per connection")]
-#[non_exhaustive]
-pub enum Peer {
-	/// A MoQ session.
-	Moq(Request),
-	/// A [`link`](crate::link), which only a server with [`Config::link`] is asked for.
-	Link(crate::link::Request),
-}
-
-impl Peer {
-	/// Read SETUP on `session` by the accept deadline, the one path every transport takes once
-	/// its connection is established, for whichever protocol it negotiated.
-	pub(crate) async fn accept<S>(
-		server: &moq_net::Server,
-		session: S,
-		under: Under,
-		incoming: Incoming,
-	) -> crate::Result<Self>
-	where
-		S: moq_net::transport::poll::Boxable + Into<crate::link::Session>,
-	{
-		if moq_net::transport::poll::Session::protocol(&session) == Some(kixel_net::ALPN) {
-			let request = crate::link::Request::accept(session.into(), under, server.receive_window(), incoming);
-			return Ok(Self::Link(request.await?));
-		}
-		Ok(Self::Moq(Request::accept(server, session, under, incoming).await?))
-	}
-
-	/// [`Self::accept`] a QMux session.
-	pub(crate) async fn accept_qmux(
-		server: &moq_net::Server,
-		session: qmux::Session,
-		incoming: Incoming,
-	) -> crate::Result<Self> {
-		let under = Under::Qmux(session.clone());
-		Self::accept(server, session, under, incoming).await
-	}
-
-	/// The MoQ session, turning away a link nobody asked to be handed.
-	pub(crate) fn moq(self) -> Option<Request> {
-		match self {
-			Self::Moq(request) => Some(request),
-			Self::Link(request) => {
-				tracing::debug!(?request, "refused a link where only MoQ is accepted");
-				None
-			}
-		}
-	}
 }
 
 /// An incoming MoQ session that can be accepted or rejected.

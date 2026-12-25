@@ -5,6 +5,7 @@
 //! accept side is [`crate::server`].
 
 use crate::failover::Record;
+use crate::transport::{Carries, LINKS};
 use crate::{Addrs, Connecting, Error, Restart};
 use rustls::pki_types::CertificateDer;
 use std::future::Future;
@@ -326,7 +327,7 @@ pub struct Client {
 	/// can't diverge between transports.
 	pub(crate) versions: moq_net::Versions,
 	/// What the links that sessions run over carry beside them, from [`Client::with_link`].
-	link: Option<crate::link::Services>,
+	link: Option<Services>,
 	/// What each new connection presents, from [`Client::with_credentials`].
 	pub(crate) credentials: Credentials,
 	/// The connect deadline, backoff, and GOAWAY handling each [`Connection`](crate::Connection) runs under.
@@ -476,6 +477,7 @@ impl Client {
 	///
 	/// Any other gets the session alone, by the newest version both ends speak. What the origins and
 	/// tokens given here allow holds over either.
+	#[cfg(feature = "_kixel")]
 	pub fn with_link(mut self, services: crate::link::Services) -> Self {
 		self.link = Some(services);
 		self
@@ -502,6 +504,7 @@ impl Client {
 	/// Tries `addrs` in order, each within the connect timeout, and keeps the first that answers.
 	/// One dial: nothing redials a link that closes, or takes it elsewhere when the peer leaves.
 	/// The tokens, origins, and statistics of [`Self::connect`] are MoQ's and have no part in it.
+	#[cfg(feature = "_kixel")]
 	pub async fn link(
 		&self,
 		addrs: impl Into<Addrs>,
@@ -509,7 +512,7 @@ impl Client {
 	) -> crate::Result<crate::link::Dialed> {
 		let addrs = addrs.into();
 		let offer = Offer {
-			alpns: crate::link::ALPNS,
+			alpns: LINKS,
 			link: true,
 			// QUIC and QMux are set up with the same.
 			initial_window: config.window(self.qmux.limits.receive_window),
@@ -531,6 +534,7 @@ impl Client {
 	}
 
 	/// Reach one address for a link within the connect timeout.
+	#[cfg(feature = "_kixel")]
 	async fn reach_link(&self, offer: Offer<'_>, addr: &crate::connect::Addr) -> crate::Result<crate::link::Dialed> {
 		self.dialable(addr.url())?;
 		let record = Record::default();
@@ -658,10 +662,9 @@ impl Client {
 		// Each compiled backend adds state to this dispatch future. Keep it off the
 		// caller's stack so all-feature builds remain safe on standard 2 MiB threads.
 		let dialed = Box::pin(self.connect_inner(&moq, addr, record)).await?;
-		let version = match dialed.session.link() {
-			Some(_) => kixel_net::ALPN.to_owned(),
-			None => dialed.session.version().to_string(),
-		};
+		let version = dialed.session.version().to_string();
+		#[cfg(feature = "_kixel")]
+		let version = dialed.session.link().map_or(version, |_| kixel_net::ALPN.to_owned());
 		tracing::info!(%version, transport = %dialed.info.transport, "connected");
 		Ok(dialed)
 	}
@@ -735,18 +738,21 @@ impl Client {
 
 	/// The application protocols a session can run over, a link's first.
 	fn alpns(&self) -> Vec<&'static str> {
-		let links = self.link.iter().flat_map(|_| crate::link::ALPNS.iter().copied());
+		let links = self.link.iter().flat_map(|_| LINKS.iter().copied());
 		links.chain(self.versions.alpns()).collect()
 	}
 
 	/// What a dial for a session offers, of the `alpns` it can run over.
 	fn offer<'a>(&self, alpns: &'a [&'a str]) -> Offer<'a> {
-		// QUIC and QMux are set up with the same receive window.
-		let window = |link: &crate::link::Services| link.window(self.qmux.limits.receive_window);
 		Offer {
 			alpns,
+			#[cfg(feature = "_kixel")]
 			link: false,
-			initial_window: self.link.as_ref().and_then(window),
+			// QUIC and QMux are set up with the same receive window.
+			#[cfg(feature = "_kixel")]
+			initial_window: (self.link.as_ref()).and_then(|link| link.window(self.qmux.limits.receive_window)),
+			#[cfg(not(feature = "_kixel"))]
+			initial_window: None,
 		}
 	}
 
@@ -980,6 +986,7 @@ struct Offer<'a> {
 	alpns: &'a [&'a str],
 	/// Only a [`link`](crate::link) will do, so the peer has to pick one of them. A MoQ session may
 	/// settle its version in its SETUP instead.
+	#[cfg(feature = "_kixel")]
 	link: bool,
 	/// What each bidirectional stream may receive before anything reads it.
 	initial_window: Option<std::num::NonZeroU64>,
@@ -989,11 +996,11 @@ impl Offer<'_> {
 	/// `reached`, unless the peer connected without a protocol it had to pick, as a WebTransport
 	/// or QMux server that knows none of them does.
 	fn taken<S: moq_net::transport::poll::Session>(&self, reached: Reached<S>) -> crate::Result<Reached<S>> {
-		let picked = reached.session.protocol();
-		match self.link && !picked.is_some_and(|picked| self.alpns.contains(&picked)) {
-			true => Err(Error::NoLinks),
-			false => Ok(reached),
+		#[cfg(feature = "_kixel")]
+		if self.link && !(reached.session.protocol()).is_some_and(|picked| self.alpns.contains(&picked)) {
+			return Err(Error::NoLinks);
 		}
+		Ok(reached)
 	}
 }
 
@@ -1003,6 +1010,7 @@ enum Carrier {
 	Qmux(qmux::Session),
 }
 
+#[cfg(feature = "_kixel")]
 impl From<Carrier> for crate::link::Session {
 	fn from(carrier: Carrier) -> Self {
 		match carrier {
@@ -1139,14 +1147,27 @@ fn race_error(quic: Error, websocket: Error) -> Error {
 	}
 }
 
+/// What the links that sessions run over carry beside them.
+#[cfg(feature = "_kixel")]
+type Services = crate::link::Services;
+/// Uninhabited without `_kixel`, rather than `cfg`-ing everything that passes it on.
+#[cfg(not(feature = "_kixel"))]
+#[derive(Clone)]
+enum Services {}
+
 async fn connect_session<S>(
-	link: Option<&crate::link::Services>,
+	#[cfg_attr(
+		not(feature = "_kixel"),
+		expect(unused_variables, reason = "nothing runs over a link")
+	)]
+	link: Option<&Services>,
 	client: &moq_net::Client,
 	transport: S,
 ) -> crate::Result<moq_net::Session>
 where
-	S: moq_net::transport::poll::Boxable + Into<crate::link::Session>,
+	S: Carries,
 {
+	#[cfg(feature = "_kixel")]
 	if let Some(link) = link
 		&& moq_net::transport::poll::Session::protocol(&transport) == Some(kixel_net::ALPN)
 	{
