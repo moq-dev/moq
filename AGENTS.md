@@ -31,6 +31,7 @@ The API is the most important thing to get right: a bad shape costs a breaking c
 - PRs target `main` (breaking API changes allowed). `release` is what ships; touch it only to cut a release or backport a fix/benchmark (`RELEASE.md`).
 - Never break or drop *published* wire versions (across relays and clients alike); unpublished `-wip` versions change freely. The newest and previous relay releases must interoperate side-by-side during rollouts (clearly mark temporary non-wire migration shims for deletion next bump).
 - Ask before planning or building work a large live-media platform wouldn't use (robotics, AI agents, P2P, or app-level services): that belongs in `kixel-ai/kixel.ai`. `kixel-net` (the shared transport/routing/tunnel foundation) is explicitly in scope here.
+- Prefer forking media protocols into `kodecs-*` crates in `moq-dev/kodecs` over relying on third-party crates.
 - `just check` and `just fix` cover only what the branch changed.
 - Run repo commands in the root flake's default dev shell, skipping `nix develop --command` when `$QUEST_DEV_SHELL` is this checkout's root and `flake.*`/`rust-toolchain.toml` haven't changed since the session shell started; still enter any other shell (`.#name`, `./test/smoke`) a command calls for.
 
