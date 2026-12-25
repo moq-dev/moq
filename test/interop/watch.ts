@@ -72,6 +72,10 @@ try {
 			if (i * QUANTUM_MS === GOP - FRAME && start < 6000) await arrived(start + GOP);
 			if (i % (FRAME / QUANTUM_MS) === 0) {
 				assert.equal(device.refresh()?.timestamp, (start + i * QUANTUM_MS) * 1000);
+			} else if (i % 3 === 0) {
+				// Refresh every 8 ms, as a 120 Hz display would: the player measures the refresh interval and
+				// draws 1.5 of them early, so refreshing once per picture would lead by more than a picture.
+				device.refresh();
 			}
 			const audio = device.quantum();
 			if (!i) assert(audio?.some((sample) => sample !== 0));

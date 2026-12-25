@@ -351,9 +351,12 @@ video:
 # limits over WebSocket, relay fills through a JavaScript relay, and receive credit recovery.
 js-peers:
     uv run --no-project python ../sh/js/install.py frozen
-    just rs test -p moq-archive --lib dvr_interop --run-ignored only
+    # Run both suites even when the first fails, so one failure never hides the other.
+    status=0; \
+    just rs test -p moq-archive --lib dvr_interop --run-ignored only || status=1; \
     bash ../sh/local.sh cargo nextest run --locked --no-fail-fast -p moq-tokio -p moq-uring --test integration --run-ignored only \
-        -E 'test(/^(max_age|datagram_tracks|stream_limits|relay_fill)::/) | test(/^receive_credit::javascript_/)'
+        -E 'test(/^(max_age|datagram_tracks|stream_limits|relay_fill)::/) | test(/^receive_credit::javascript_/)' || status=1; \
+    exit $status
 
 # Cross-language subscription termination over in-memory transports.
 bare-fin:
