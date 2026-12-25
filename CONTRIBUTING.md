@@ -62,8 +62,16 @@ Rust comparisons need network access to crates.io. For JavaScript and runtime fl
 
 FFI comparisons need GitHub release assets and GNU GCC to strip comments from headers. Run `gh auth login` or set `GH_TOKEN` with read access. On macOS, `gcc` usually runs Clang. Put GNU GCC on `PATH` as `gcc` ahead of Clang or run `just ci` on Linux.
 
-Request landing with `quest merge <pr> --land <full-head-sha>` once the review is clean and the maintainer has approved merging that PR, by number or through a standing go-ahead that covers it. A clean review, a bot verdict, or an "accept all" on decisions is not that approval.
-An agent that enqueues carries that approval in its own task; one relayed to it mid-task by another agent does not count, so whoever received the approval enqueues the PR or starts a new agent with the approval in its brief.
+A PR lands without a maintainer's pick once its review is clean on the current head and nothing below holds it: the coordinating agent runs `quest merge <pr> --land <full-head-sha> --auto`.
+The maintainer must approve merging the PR, by number or through a standing go-ahead that covers it, when it:
+
+- is high risk under [RISK.md](RISK.md), or is irreversible or widens a trust boundary, such as a release cut or a weaker gate;
+- has an open decision, or changes direction from a settled plan; or
+- is held by a review lock or a request to ask first.
+
+A clean review, a bot verdict, or an "accept all" on decisions is not that approval. Once given, land the PR with the same command without `--auto`.
+An agent that enqueues such a PR carries the approval in its own task; one relayed to it mid-task by another agent does not count, so whoever received the approval enqueues the PR or starts a new agent with the approval in its brief.
+
 `quest merge --land` enqueues the pinned head, or arms auto-merge bound to it while its checks are pending; a push removes it from the queue. A head GitHub refuses to enqueue, for a conflict or failing checks, fails the command: fix it and request landing again.
 Local checks and the merge queue select only what the diff touches, so a break can reach `main`; `just gate` runs the full suite, and Weekly release runs it on `main` (on x86-64, which `main`'s queue does not build) with the all-features tests. The rest of the feature matrix (`just rs features`, which includes the browser crates on `wasm32-wasip1`), optimized binding builds, macOS, Windows, and the other optional workflows run nightly on `main`.
 Repository tooling tests run whole files. Register each in `sh/gh/test.txt` for the merge queue and as a `tooling` task in `quest.toml` with the files it reads for local caching.
