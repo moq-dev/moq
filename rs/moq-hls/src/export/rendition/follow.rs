@@ -25,8 +25,11 @@ pub(super) struct Follow {
 	pub(super) probe: Option<Muxer>,
 	/// The next segment listed starts a new discontinuity.
 	pub(super) broken: bool,
-	/// The last group a predecessor on the same track read: only later ones are this identity's.
+	/// The last group a predecessor on the same track read, or that starts before the catalog switched
+	/// to this config: only later ones are this identity's.
 	pub(super) after: Option<u64>,
+	/// Another identity here lists the segments before its own.
+	pub(super) succeeds: bool,
 	pub(super) grid: grid::Grid,
 	/// The newest group, its first frame's pts, and what that frame reached, read again for its
 	/// content's end if the track ends after it, and the gap from the group before it.
@@ -72,6 +75,7 @@ impl Follow {
 			probe: None,
 			broken: false,
 			after: None,
+			succeeds: false,
 			grid: grid::Grid::new(rendition.segment, segments::MAX_SEGMENTS),
 			latest: None,
 			ending: None,
@@ -118,6 +122,10 @@ impl Follow {
 			}
 			First::Media(pts, media, reach, declared, scale) => {
 				let sequence = group.start();
+				// Media from before the catalog switched to this config has another picture size, which is
+				// no resize of this one. A predecessor's is compared, as resizes hand over to a successor.
+				let own = self.succeeds || self.after.is_none_or(|after| sequence > after);
+				let declared = declared.filter(|_| own);
 				if let Some((_, previous, _)) = &self.latest {
 					self.spacing = media
 						.checked_sub(*previous)

@@ -11,7 +11,7 @@ use super::fetch::{Fetch, Size};
 use super::follow::Follow;
 use super::init::LoadInit;
 use super::media::{Capture, FEED_MAX_DELAY, Handle, feed};
-use super::read::{GroupRead, GroupTrack, Reach, is_cache_miss, is_gone_publisher, is_unservable, net_errors};
+use super::read::{First, GroupRead, GroupTrack, Reach, is_cache_miss, is_gone_publisher, is_unservable, net_errors};
 use super::snapshot::broken;
 use super::watch::{Probe, Step, WatchMedia};
 use super::{MAX_SEGMENT_GROUPS, Rendition, index};
@@ -869,4 +869,42 @@ async fn a_long_lineage_drops_in_constant_stack() {
 		.unwrap()
 		.join()
 		.unwrap();
+}
+
+// Groups from before the catalog switched to this config declare the size it had then, which is no
+// resize for a successor to take over at. One after the switch still is.
+#[tokio::test(start_paused = true)]
+async fn media_from_before_a_switch_is_no_resize() {
+	let broadcast = moq_net::broadcast::Info::new().produce();
+	let source = moq_mux::Source::new(produce_origin().consume(), broadcast.consume());
+	let renditions = renditions::Producer::spawned(Duration::from_secs(30));
+	let mut config = VideoConfig::new(hang::catalog::VideoCodec::VP8);
+	(config.coded_width, config.coded_height) = (Some(320), Some(240));
+	let rendition =
+		Arc::new(Rendition::video("video".into(), &config, &source, interval(), None, renditions.fanout()).unwrap());
+	let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
+	let track = broadcast.create_track("video", info).unwrap();
+	let mut reader = track.consume().subscribe(feed(FEED_MAX_DELAY)).await.unwrap().ordered();
+
+	let mut follow = Follow::new(&rendition);
+	follow.after = Some(2_000);
+	for (start, width, resized) in [
+		(0, 640, None),
+		(2_000, 640, None),
+		(4_000, 320, Some(4_000)),
+		(6_000, 640, Some(6_000)),
+	] {
+		let at = moq_net::Timestamp::from_millis(start).unwrap();
+		let written = track.append_group(Frame::new(at, Bytes::from_static(&[0]))).unwrap();
+		drop(written.finish().unwrap());
+		let group = index::Group::Payload(reader.next_group().await.unwrap().unwrap());
+		let scale = Some(moq_net::Timescale::MILLI);
+		let first = First::Media(at, at, Reach::default(), Some((width, 240)), scale);
+		assert!(follow.first(&Arc::downgrade(&rendition), group, Some(first)).is_none());
+		assert_eq!(
+			rendition.claim().resized.map(|resize| resize.group),
+			resized,
+			"group {start}"
+		);
+	}
 }

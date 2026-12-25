@@ -3,12 +3,14 @@
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::task::{Poll, ready};
+use std::time::Duration;
 
 use super::follow::Follow;
 use super::lineage::{Claim, poll_retired};
 use super::media::{FEED_MAX_DELAY, Media, feed};
 use super::read::{First, GroupTrack, Reach, Span, first_frame};
-use super::{Rendition, index};
+use super::since::{Reached, Since};
+use super::{Rendition, index, vod};
 use crate::Result;
 
 /// Follows a rendition's media track into its window, numbering its groups on the grid, until the
@@ -46,6 +48,15 @@ pub(super) struct Recovery {
 	cursor: u64,
 }
 
+/// What a [`WatchMedia`] subscribes to.
+pub(super) struct Feed {
+	broadcast: moq_net::broadcast::Consumer,
+	track: moq_net::track::Consumer,
+	headers: Option<index::Headers>,
+	/// The track's timescale, `None` for an untimed track.
+	scale: Option<moq_net::Timescale>,
+}
+
 /// Where a [`WatchMedia`] is.
 pub(super) enum Step {
 	Start,
@@ -54,6 +65,10 @@ pub(super) enum Step {
 	Bind,
 	/// Waiting for the bound broadcast to serve the track.
 	Track,
+	/// Finding how far back this config reaches, so nothing older is listed under its init.
+	Since(Box<Since>, Feed),
+	/// Joining this far behind the live edge.
+	Join(Duration, Feed),
 	Subscribing(index::Opening),
 	/// Asking the bound publisher for a reader gap before deciding whether it is unsafe.
 	Recover(Box<Recovery>),
@@ -200,6 +215,7 @@ impl WatchMedia {
 				}
 				Step::Previous(previous) => {
 					ready!(previous.live.poll_closed(waiter));
+					follow.succeeds = true;
 					let (next, boundary, covered) = {
 						let claim = previous.claim();
 						(claim.next, claim.boundary, claim.covered)
@@ -252,14 +268,47 @@ impl WatchMedia {
 						track: track.clone().unmetered(),
 						timed: info.timescale.is_some(),
 					});
-					let reach = rendition.reach().as_nanos();
-					self.reach = (info.timescale)
-						.and_then(|scale| u64::try_from(reach * u128::from(scale.as_u64()) / 1_000_000_000).ok());
 					// The binding is settled once here and retained for the watch. A later lookup
 					// could silently bind a replacement publisher under the old catalog URL.
 					follow.tag = rendition.segment_tag(broadcast.info().identity.as_ref());
-					let headers = index::Headers::for_rendition(&rendition).filter(|_| info.timescale.is_some());
-					let opening = index::Opening::new(&broadcast, track, headers, feed(rendition.reach()))?;
+					let feed = Feed {
+						headers: index::Headers::for_rendition(&rendition).filter(|_| info.timescale.is_some()),
+						scale: info.timescale,
+						broadcast,
+						track,
+					};
+					// Only a timed track says which groups a switch at some time leaves behind.
+					let since = (info.timescale.is_some() && !follow.succeeds).then(|| Since::new(&rendition));
+					self.step = match since.flatten() {
+						Some(since) => Step::Since(Box::new(since), feed),
+						None => Step::Join(rendition.reach(), feed),
+					};
+				}
+				Step::Since(since, feed) => {
+					let Some(rendition) = self.rendition.upgrade() else {
+						return Poll::Ready(Ok(WatchEnd::Ended));
+					};
+					let reach = match ready!(since.poll(&rendition, waiter)) {
+						Reached::Whole => rendition.reach(),
+						Reached::From(since) => {
+							// The groups before it decode under another init.
+							follow.after = feed.scale.and_then(|scale| vod::key(since, scale).checked_sub(1));
+							rendition.reach()
+						}
+						Reached::Unknown => Duration::ZERO,
+					};
+					let Step::Since(_, feed) = std::mem::replace(&mut self.step, Step::Next) else {
+						unreachable!("finding how far back the config reaches");
+					};
+					self.step = Step::Join(reach, feed);
+				}
+				Step::Join(reach, joining) => {
+					let Some(rendition) = self.rendition.upgrade() else {
+						return Poll::Ready(Ok(WatchEnd::Ended));
+					};
+					self.reach = joining.scale.map(|scale| vod::key(reach.as_nanos(), scale));
+					let track = joining.track.clone();
+					let opening = index::Opening::new(&joining.broadcast, track, joining.headers, feed(*reach))?;
 					if matches!(opening, index::Opening::Payload(_)) {
 						follow.probe = rendition.muxer().ok();
 					}

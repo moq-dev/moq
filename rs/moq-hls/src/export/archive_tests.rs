@@ -25,6 +25,7 @@ use object_store::{
 
 use super::*;
 
+mod history;
 mod vod;
 
 /// The path and bytes of one GET.

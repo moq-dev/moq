@@ -315,14 +315,14 @@ impl Rendition {
 
 	/// The config `catalog` gives this rendition. One that leaves it out says nothing of the media
 	/// still published.
-	fn config_of(&self, catalog: &moq_mux::catalog::hang::Catalog) -> Option<Config> {
+	pub(super) fn config_of(&self, catalog: &moq_mux::catalog::hang::Catalog) -> Option<Config> {
 		match self.kind {
 			Kind::Video => catalog.video.renditions.get(&self.name).cloned().map(Config::Video),
 			Kind::Audio => catalog.audio.renditions.get(&self.name).cloned().map(Config::Audio),
 		}
 	}
 
-	fn matches(&self, config: &Config) -> bool {
+	pub(super) fn matches(&self, config: &Config) -> bool {
 		match config {
 			Config::Video(config) => self.matches_video(config),
 			Config::Audio(config) => self.matches_audio(config),
@@ -1203,7 +1203,7 @@ impl Scan {
 }
 
 /// The key of `track` at `nanos`, rounded down.
-fn key(nanos: u128, scale: Timescale) -> u64 {
+pub(super) fn key(nanos: u128, scale: Timescale) -> u64 {
 	let key = nanos.saturating_mul(u128::from(u64::from(scale))) / 1_000_000_000;
 	// The largest timestamp.
 	u64::try_from(key).unwrap_or(u64::MAX).min((1 << 61) - 1)

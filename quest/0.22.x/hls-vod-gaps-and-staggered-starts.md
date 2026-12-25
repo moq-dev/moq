@@ -80,4 +80,3 @@ Public API: additive VOD alignment helper on `Broadcaster` / `export::vod::Playl
 ## Related
 
 - [moq-dev/moq#13609](https://github.com/moq-dev/moq/pull/13609) - shipped `Rendition::vod`, `?start=`/`?end=` routing, `timed_row`, and the VOD `hls.js` browser test; both issues were reproduced there
-- [Read catalog history on every live HLS export](/quest/0.22.x/hls-live-config-history.md) - sibling `0.22.x` `moq-hls` quest also built on `#13609`

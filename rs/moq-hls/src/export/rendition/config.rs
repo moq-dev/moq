@@ -228,12 +228,16 @@ impl Rendition {
 	/// Whether this rendition follows `previous` onto the same media track: the same track name in
 	/// the same broadcast, whose group sequences continue across the two.
 	pub(super) fn continues(&self, previous: &Rendition) -> bool {
-		use hang::catalog::Reference;
-		let source = |rendition: &Rendition| match &rendition.config {
-			Config::Video(config) => config.broadcast().cloned(),
-			Config::Audio(config) => config.broadcast().cloned(),
+		self.reads(&previous.config)
+	}
+
+	/// Whether `config`, given to this rendition's name, names the media track this one reads.
+	pub(super) fn reads(&self, config: &Config) -> bool {
+		let media = |config: &Config| match config {
+			Config::Video(config) => (config.track(&self.name).to_string(), config.broadcast().cloned()),
+			Config::Audio(config) => (config.track(&self.name).to_string(), config.broadcast().cloned()),
 		};
-		self.track() == previous.track() && source(self) == source(previous)
+		media(&self.config) == media(config)
 	}
 
 	/// Whether a keyframe may change the picture size without a catalog update. Only avc1 and hvc1

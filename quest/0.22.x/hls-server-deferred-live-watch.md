@@ -64,5 +64,4 @@ Public API: none. Wire: none.
 
 - [Start live joins with finite max_age at live edge minus max_age over history handlers](/quest/0.22.0/live-join-history-cutoff.md) - prioritized ahead in `0.22.0`; bounds archive reads once live watchers do start
 - [Start a lazy HLS encoder only when a player fetches media](/quest/0.23/hls-lazy-demand.md) - `0.23` lazy encoder demand for included/transcoded rungs
-- [Read catalog history on every live HLS export](/quest/0.22.x/hls-live-config-history.md) - sibling `0.22.x` `moq-hls` quest
 - [Fix HLS VOD zero-length gap downgrades and staggered rendition starts](/quest/0.22.x/hls-vod-gaps-and-staggered-starts.md) - sibling `0.22.x` `moq-hls` quest

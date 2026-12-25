@@ -2,21 +2,21 @@
 
 use super::*;
 
-const CACHE: u64 = 64 * 1024 * 1024;
+pub(super) const CACHE: u64 = 64 * 1024 * 1024;
 
 /// One listed segment of a rendered playlist.
 #[derive(Clone, Debug, PartialEq)]
-struct Listed {
-	number: u64,
-	uri: String,
-	map: Option<String>,
-	duration: f64,
-	gap: bool,
-	discontinuity: bool,
+pub(super) struct Listed {
+	pub(super) number: u64,
+	pub(super) uri: String,
+	pub(super) map: Option<String>,
+	pub(super) duration: f64,
+	pub(super) gap: bool,
+	pub(super) discontinuity: bool,
 }
 
 /// The segments `body` lists, each numbered by its URI.
-fn listed(body: &str) -> Vec<Listed> {
+pub(super) fn listed(body: &str) -> Vec<Listed> {
 	let mut listed = Vec::new();
 	let (mut map, mut duration, mut gap, mut discontinuity) = (None, 0.0, false, false);
 	for line in body.lines() {
@@ -113,7 +113,7 @@ async fn play(rendition: &Arc<Rendition>, segment: &Listed) -> (Bytes, Bytes) {
 }
 
 /// A source of avc1 video, whose picture size only the catalog changes.
-fn avc_catalog() -> hang::Catalog {
+pub(super) fn avc_catalog() -> hang::Catalog {
 	let mut source = catalog();
 	for config in source.video.renditions.values_mut() {
 		*config = tests::avc::avc1();
@@ -379,7 +379,13 @@ async fn an_unended_recording_lists_whole_once_its_newest_object_reads() {
 
 /// Group `start` of `track`, in milliseconds: two frames, the first `head`, and its GROUP_END
 /// `length` later.
-fn group(track: &track::Producer, start: u64, length: u64, head: &[u8]) {
+pub(super) fn group(track: &track::Producer, start: u64, length: u64, head: &[u8]) {
+	let delta = [&[0, 0, 0, 100, 0x41][..], &[0x88; 99]].concat();
+	group_of(track, start, length, head, &delta);
+}
+
+/// As [`group`], whose second frame is `delta`.
+pub(super) fn group_of(track: &track::Producer, start: u64, length: u64, head: &[u8], delta: &[u8]) {
 	let frame = |millis: u64, payload: &[u8]| {
 		let timestamp = Timestamp::from_micros(millis * 1_000).unwrap();
 		let mut encoded = BytesMut::new();
@@ -390,13 +396,12 @@ fn group(track: &track::Producer, start: u64, length: u64, head: &[u8]) {
 		Frame::new(timestamp, encoded.freeze())
 	};
 	let mut group = track.append_group(frame(start, head)).unwrap();
-	let delta = [&[0, 0, 0, 100, 0x41][..], &[0x88; 99]].concat();
-	group.write_frame(frame(start + length / 2, &delta)).unwrap();
+	group.write_frame(frame(start + length / 2, delta)).unwrap();
 	drop(group.finish_at((start + length) * 1_000).unwrap());
 }
 
 /// An avc1 keyframe, whose picture size its config fixes.
-fn idr() -> Vec<u8> {
+pub(super) fn idr() -> Vec<u8> {
 	[&[0, 0, 0, 100, 0x65][..], &[0x88; 99]].concat()
 }
 
