@@ -43,7 +43,3 @@ Implementation:
    flags, run `cargo nextest run -p moq-shaper -p xtask`, and run `just ci`.
 
 Public API: none (both crates are `publish = false`). Wire: none.
-
-## Related
-
-- [Replace s3s and s3s-fs dev-dependencies in moq-archive with axum fake](/quest/0.22.0/dep-trim/archive-drop-s3s.md) - removes `s3s-test`'s transitive `clap` edge from `moq-archive` tests

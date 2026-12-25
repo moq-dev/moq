@@ -1,12 +1,14 @@
 //! The same recording on every backend, including the S3 HTTP adapter rather than a listing fake.
 
 use moq_net::frame::Frame;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
-use axum::body::Body;
-use axum::http::{Method, StatusCode, Uri};
-use axum::response::IntoResponse;
+use axum::extract::Query;
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
+use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures::TryStreamExt;
 use moq_net::{Timescale, Timestamp, broadcast, track};
@@ -14,7 +16,7 @@ use object_store::aws::{AmazonS3, AmazonS3Builder, S3ConditionalPut};
 use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 use object_store::path::Path;
-use s3s::service::S3ServiceBuilder;
+use percent_encoding::percent_decode_str;
 
 use super::*;
 
@@ -66,11 +68,16 @@ fn path<S: ObjectStore>(store: &Store<S>, track: &str, name: &str) -> Path {
 }
 
 /// Finish only once the recorder owns each track, so TRACKS cannot miss it.
+#[expect(clippy::disallowed_methods, reason = "the real backends progress on tokio time")]
 async fn finish(tracks: &mut [track::Producer]) {
-	for track in tracks {
-		while track.subscription_changed().await.unwrap().is_none() {}
-		drop(track.clone().finish().unwrap());
-	}
+	tokio::time::timeout(Duration::from_secs(10), async {
+		for track in tracks {
+			while track.subscription_changed().await.unwrap().is_none() {}
+			drop(track.clone().finish().unwrap());
+		}
+	})
+	.await
+	.expect("the producer subscribes to every track");
 }
 
 /// Wait until every one of `paths` is stored, without moving the archive clock. It lists, since
@@ -285,50 +292,128 @@ struct Request {
 	conditional: bool,
 }
 
-/// An S3 endpoint over a temporary directory, recording each request it serves. A `limited` one
-/// answers a create-only PUT with 501 Not Implemented and a missing key's GET or HEAD with 403
-/// Forbidden, as Backblaze B2 does under a key scoped to a prefix.
+/// The S3 behavior the adapter needs, over the bucket's objects by decoded key. Anything else is
+/// a 400, which the client reports at once rather than retrying.
+struct Bucket {
+	objects: Mutex<BTreeMap<String, Bytes>>,
+	limited: bool,
+}
+
+impl Bucket {
+	fn serve(&self, method: &Method, uri: &Uri, headers: &HeaderMap, body: Bytes) -> Response {
+		let unsupported = [header::RANGE, header::IF_MATCH, header::IF_MODIFIED_SINCE];
+		if unsupported.iter().any(|name| headers.contains_key(name)) {
+			return StatusCode::BAD_REQUEST.into_response();
+		}
+		let Some(path) = uri.path().strip_prefix("/archive") else {
+			return StatusCode::NOT_FOUND.into_response();
+		};
+		let key = percent_decode_str(path.trim_start_matches('/')).decode_utf8().unwrap();
+		match (method, key.as_ref(), uri.query()) {
+			(&Method::GET, "", Some(_)) => self.list(uri),
+			(_, "", _) | (_, _, Some(_)) => StatusCode::BAD_REQUEST.into_response(),
+			(&Method::PUT, key, None) => self.put(key, headers, body),
+			(&Method::GET | &Method::HEAD, key, None) => self.get(key),
+			_ => StatusCode::BAD_REQUEST.into_response(),
+		}
+	}
+
+	fn put(&self, key: &str, headers: &HeaderMap, body: Bytes) -> Response {
+		let create = headers.contains_key(header::IF_NONE_MATCH);
+		if create && self.limited {
+			return StatusCode::NOT_IMPLEMENTED.into_response();
+		}
+		let mut objects = self.objects.lock().unwrap();
+		if create && objects.contains_key(key) {
+			return StatusCode::PRECONDITION_FAILED.into_response();
+		}
+		let etag = etag(&body);
+		objects.insert(key.to_string(), body);
+		[(header::ETAG, etag)].into_response()
+	}
+
+	fn get(&self, key: &str) -> Response {
+		match self.objects.lock().unwrap().get(key) {
+			// axum sets Content-Length, and drops the body for a HEAD.
+			Some(body) => ([(header::ETAG, etag(body))], body.clone()).into_response(),
+			None if self.limited => StatusCode::FORBIDDEN.into_response(),
+			None => StatusCode::NOT_FOUND.into_response(),
+		}
+	}
+
+	fn list(&self, uri: &Uri) -> Response {
+		let Query(mut query) = Query::<HashMap<String, String>>::try_from_uri(uri).unwrap();
+		let version = query.remove("list-type");
+		let prefix = query.remove("prefix").unwrap_or_default();
+		let delimiter = query.remove("delimiter");
+		if version.as_deref() != Some("2") || !query.is_empty() {
+			return StatusCode::BAD_REQUEST.into_response();
+		}
+		let mut xml = String::from("<ListBucketResult>");
+		let mut directories = BTreeSet::new();
+		let objects = self.objects.lock().unwrap();
+		for (key, body) in objects.iter() {
+			let Some(name) = key.strip_prefix(&prefix) else {
+				continue;
+			};
+			if let Some((directory, _)) = delimiter.as_ref().and_then(|delimiter| name.split_once(delimiter)) {
+				directories.insert(directory);
+				continue;
+			}
+			let (size, etag) = (body.len(), etag(body));
+			write!(
+				xml,
+				"<Contents><Key>{key}</Key><Size>{size}</Size><ETag>{etag}</ETag>\
+				<LastModified>2026-01-01T00:00:00.000Z</LastModified></Contents>"
+			)
+			.unwrap();
+		}
+		for directory in directories {
+			let delimiter = delimiter.as_deref().unwrap_or_default();
+			write!(
+				xml,
+				"<CommonPrefixes><Prefix>{prefix}{directory}{delimiter}</Prefix></CommonPrefixes>"
+			)
+			.unwrap();
+		}
+		xml.push_str("</ListBucketResult>");
+		([(header::CONTENT_TYPE, "application/xml")], xml).into_response()
+	}
+}
+
+fn etag(body: &Bytes) -> String {
+	let mut hasher = DefaultHasher::new();
+	body.hash(&mut hasher);
+	format!("\"{:016x}\"", hasher.finish())
+}
+
+/// An in-memory S3 endpoint, recording each request it serves. A `limited` one answers a
+/// create-only PUT with 501 Not Implemented and a missing key's GET or HEAD with 403 Forbidden, as Backblaze B2 does under a key scoped to a prefix.
 struct Server {
 	store: Store<AmazonS3>,
 	requests: Arc<Mutex<Vec<Request>>>,
 	task: tokio::task::JoinHandle<()>,
-	_dir: tempfile::TempDir,
 }
 
 impl Server {
 	async fn new(limited: bool) -> Self {
 		// The S3 client is reqwest on rustls, which has no provider of its own.
 		moq_crypto::provider::install_default();
-		let dir = tempfile::tempdir().unwrap();
-		std::fs::create_dir(dir.path().join("archive")).unwrap();
-		let service = S3ServiceBuilder::new(s3s_fs::FileSystem::new(dir.path()).unwrap()).build();
+		let bucket = Arc::new(Bucket {
+			objects: Mutex::default(),
+			limited,
+		});
 		let requests = Arc::new(Mutex::new(Vec::new()));
 		let seen = requests.clone();
-		let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
-			let service = service.clone();
-			let seen = seen.clone();
-			async move {
-				let method = request.method().clone();
-				let conditional = request.headers().get("if-none-match").is_some_and(|value| value == "*");
-				seen.lock().unwrap().push(Request {
-					method: method.clone(),
-					uri: request.uri().clone(),
-					conditional,
-				});
-				if limited && method == Method::PUT && conditional {
-					return StatusCode::NOT_IMPLEMENTED.into_response();
-				}
-				let mut response = service
-					.call(request.map(s3s::Body::http_body_unsync))
-					.await
-					.unwrap()
-					.map(Body::new);
-				let read = method == Method::GET || method == Method::HEAD;
-				if limited && read && response.status() == StatusCode::NOT_FOUND {
-					*response.status_mut() = StatusCode::FORBIDDEN;
-				}
-				response
-			}
+		let app = axum::Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| {
+			let conditional = headers.get(header::IF_NONE_MATCH).is_some_and(|value| value == "*");
+			let response = bucket.serve(&method, &uri, &headers, body);
+			seen.lock().unwrap().push(Request {
+				method,
+				uri,
+				conditional,
+			});
+			std::future::ready(response)
 		});
 		let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
 			.await
@@ -348,7 +433,6 @@ impl Server {
 			store: Store::new(store, "rec"),
 			requests,
 			task,
-			_dir: dir,
 		}
 	}
 }
