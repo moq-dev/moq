@@ -32,7 +32,7 @@ Fix:
   3. Run `release()` to drop only **unfinished** open child handles (removing unfinished renditions from the catalog as today).
   4. Call `broadcast.catalog.finish()` while every finished track in `kept` and every caller-authored entry in `broadcast.video` / `broadcast.audio` is still listed.
   5. Drop `kept` after `broadcast.catalog.finish()` (`Rendition::drop` calls `self.catalog.edit()`, which sees the finished catalog and is a no-op), then run `broadcast.driver.check()`.
-- Leave mid-broadcast `json_snapshot_finish` / `json_stream_finish` removal behavior unchanged (`rs/libmoq/src/test.rs:10508`).
+- Leave mid-broadcast `json_snapshot_finish` / `json_stream_finish` removal behavior unchanged (`json_tracks_are_advertised_in_the_catalog` in `rs/libmoq/src/test.rs`).
 - Update `a_failed_catalog_retire_still_ends_children_unroutable` (`publish.rs:1829-1867`), which previously relied on caller-authored retirement during `Publish::close`, so it still verifies that a failed close ends open children as `Unroutable`.
 
 ### 2. Fix RTSP ingest clean shutdown order (`rs/moq-rtsp/src/lib.rs`, `rs/moq-rtsp/src/client.rs`, `rs/moq-cli/src/rtsp.rs`)

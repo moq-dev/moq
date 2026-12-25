@@ -16198,10 +16198,6 @@ rec {
             features = [ "openh264" ];
           }
           {
-            name = "test-env";
-            packageId = "test-env";
-          }
-          {
             name = "tokio";
             packageId = "tokio";
             features = [ "test-util" ];
