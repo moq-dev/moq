@@ -8,6 +8,7 @@
 
 use std::time::Duration;
 
+use anyhow::Context;
 use futures::FutureExt;
 use moq_net::cache;
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,7 @@ use crate::Size;
 
 mod budget;
 mod cgroup;
+mod host;
 #[cfg(target_os = "linux")]
 mod psi;
 
@@ -185,8 +187,14 @@ impl Config {
 		if let Some(headroom) = headroom {
 			let pressure = Pressure::arm()?;
 			tracing::info!(?capacity, headroom, ?pressure, "cache governor enabled");
-			let mut sys = system()?;
-			let memory = move || available(&mut sys);
+			let mut available = memory()?.available;
+			let memory = move || {
+				match memory() {
+					Ok(memory) => available = memory.available,
+					Err(err) => tracing::warn!(%err, "failed to sample memory; keeping the last sample"),
+				}
+				available
+			};
 			governed = Some(governor(memory, pool.downgrade(), capacity, headroom, pressure).boxed());
 		} else if let Some(capacity) = capacity {
 			tracing::info!(capacity, "cache capacity set");
@@ -222,53 +230,17 @@ impl Cache {
 /// Total memory this process can use: the tightest cgroup limit when confined (e.g. a
 /// container or a systemd unit's `MemoryMax=` or `MemoryHigh=`), otherwise physical memory.
 pub(crate) fn total_memory() -> anyhow::Result<u64> {
-	let mut sys = system()?;
-	sys.refresh_memory();
-	Ok(match cgroup_limit(&mut sys) {
-		Some(limit) => limit.total.min(sys.total_memory()),
-		None => sys.total_memory(),
+	Ok(memory()?.total)
+}
+
+/// Memory this process can use and could still take: the host's, or its cgroups' where they
+/// allow less.
+fn memory() -> anyhow::Result<cgroup::Limit> {
+	let host = host::memory().context("failed to read system memory")?;
+	Ok(match cgroup::lookup() {
+		Some(limit) => limit.min(host),
+		None => host,
 	})
-}
-
-/// The tightest memory limit on this process's own cgroup or its ancestors, such as a
-/// systemd unit's `MemoryMax=` or `MemoryHigh=`.
-///
-/// cgroup v2 is read directly ([`cgroup::lookup`]); sysinfo answers only when that finds no
-/// limit and `/proc/self/cgroup` lists a cgroup v1 `memory` controller. Not
-/// [`sysinfo::System::cgroup_limits`], which reads the cgroup root this process can see:
-/// that is the container's own only under a private cgroup namespace, so a service limited
-/// by its parent cgroup would be sized against the whole host.
-fn cgroup_limit(sys: &mut sysinfo::System) -> Option<cgroup::Limit> {
-	match cgroup::lookup() {
-		cgroup::Lookup::V2(limit) => return Some(limit),
-		cgroup::Lookup::None => return None,
-		cgroup::Lookup::V1Candidate => {}
-	}
-	let pid = sysinfo::get_current_pid().ok()?;
-	sys.refresh_processes_specifics(
-		sysinfo::ProcessesToUpdate::Some(&[pid]),
-		false,
-		sysinfo::ProcessRefreshKind::nothing(),
-	);
-	let limits = sys.process(pid)?.cgroup_limits()?;
-	Some(cgroup::Limit {
-		total: limits.total_memory,
-		available: limits.free_memory,
-	})
-}
-
-/// Memory this process could still take: its cgroups' room under `memory.max` and
-/// `memory.high`, unless the host as a whole has less.
-fn available(sys: &mut sysinfo::System) -> u64 {
-	sys.refresh_memory();
-	match cgroup_limit(sys) {
-		Some(limit) => limit.available.min(sys.available_memory()),
-		None => sys.available_memory(),
-	}
-}
-
-fn system() -> anyhow::Result<sysinfo::System> {
-	sysinfo::System::new().map_err(|err| anyhow::anyhow!("failed to read system memory: {err}"))
 }
 
 /// What wakes the headroom governor besides the pool's own growth, chosen once at
@@ -366,7 +338,7 @@ fn step(headroom: u64) -> u64 {
 /// thing that could use the budget does, with no guard to route through the
 /// relay's construction shapes. The pool's drop wakes it to return.
 ///
-/// `memory` samples the memory available to this process (see [`available`]).
+/// `memory` samples the memory available to this process (see [`self::memory`]).
 async fn governor(
 	mut memory: impl FnMut() -> u64 + Send,
 	pool: cache::PoolWeak,
