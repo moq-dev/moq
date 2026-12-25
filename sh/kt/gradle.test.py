@@ -100,12 +100,12 @@ class GradleTest(unittest.TestCase):
                     result = self.run_script(script, **override)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     calls = self.recorded()
-                    self.assertEqual(len(calls), 2 if script == "check" else 1)
+                    self.assertEqual(len(calls), 1)
                     self.assertTrue(all(Path(call["executable"]) == self.tools / "gradle" for call in calls))
                     self.assertIn(first[script], calls[0]["args"])
                     if script == "check":
                         self.assertTrue(all(call["runner_keys"] == [] for call in calls))
-                        self.assertIn(":moq:generatePomFileForJvmPublication", calls[1]["args"])
+                        self.assertIn(":moq:generatePomFileForJvmPublication", calls[0]["args"])
 
     def test_explicit_executable_is_preserved(self):
         for script in RUNNERS:

@@ -28,8 +28,9 @@
 			"**",
 			// Keep the project scanner out of build output and other checkouts.
 			"!!**/target",
-			// The scanner walks gitignored directories too, and sh/c/check.sh links a directory
-			// here to Cargo's target, so a concurrent rustdoc rewrite would fail the scan.
+			// The scanner walks gitignored directories too, and a checkout that ran an older
+			// sh/c/check.sh still holds a link to Cargo's target here, so a concurrent rustdoc
+			// rewrite would fail the scan.
 			"!!c/moq/build",
 			"!!**/.worktrees",
 			"!!**/.claude/worktrees",

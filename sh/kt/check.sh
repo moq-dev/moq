@@ -54,8 +54,8 @@ DOCS_DIR="$KT_DIR/moq/src/jvmAndAndroidTest/kotlin/dev/moq/docs"
     bash "$KT_DIR/../doc/lib/samples.sh" kotlin "$KT_DIR/../doc/lib/kt/index.md" "$KT_DIR/README.md"
 } >"$DOCS_DIR/Samples.kt"
 
-gradle -p "$KT_DIR" -Pmoqffi.version=0.0.0-dev :moq-ffi:jvmTest :moq:jvmTest
-
-# The sibling-project substitution must not leak its dev version into published POMs.
-gradle -p "$KT_DIR" :moq:generatePomFileForKotlinMultiplatformPublication :moq:generatePomFileForJvmPublication
+# One invocation, so the POMs come from the build that substitutes the sibling project at its dev
+# version, which check-poms.py proves they do not name.
+gradle -p "$KT_DIR" -Pmoqffi.version=0.0.0-dev :moq-ffi:jvmTest :moq:jvmTest \
+    :moq:generatePomFileForKotlinMultiplatformPublication :moq:generatePomFileForJvmPublication
 python3 "$SCRIPT_DIR/check-poms.py" "$KT_DIR/moq/build/publications"
