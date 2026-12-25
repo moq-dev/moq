@@ -300,18 +300,21 @@ fn a_mount_covers_its_root_or_one_claim() {
 	assert_eq!(told(&mut world, attach.with_excluded([path("a")])), []);
 }
 
-/// Two relays that hide anything from each other exchange claims alone.
+/// Two relays exchange claims alone where one is a client of the other or is shown less than all.
 #[test]
 fn a_view_exchanges_no_routes() {
 	for (edit, routes) in [
 		((|attach| attach) as fn(Attach) -> Attach, true),
 		(|attach| attach.with_excluded([path("x")]), false),
 		(|attach| attach.with_mount(Mount::new(path("x"), path("y"))), false),
+		(|attach| attach.with_root(path("a")), false),
+		(|attach| attach.with_view_local(true), false),
+		(|attach| attach.with_local(true), false),
 		(|attach| attach.with_routes(false), false),
 	] {
 		let mut world = World::new();
 		let [a, b] = [1, 2].map(|id| world.node(id, true));
-		claim(&a, "show");
+		claim(&a, "a/show");
 		let relay = |id, attach| {
 			(Config::new().with_node(node_id(id)))
 				.with_grant(Grant::all())

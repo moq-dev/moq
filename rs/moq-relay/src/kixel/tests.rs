@@ -86,6 +86,32 @@ fn a_tunnel_opens_with_its_share_of_the_connection() {
 	assert_eq!(window(0, 1), 1);
 }
 
+/// A link starts at its grant's root, and only another relay's is not local.
+#[test]
+fn a_link_is_confined_as_its_grant_says() {
+	let config = Config {
+		enabled: true,
+		..Default::default()
+	};
+	let node = NodeId::new(1).unwrap();
+	let (tunnels, _routing) = Tunnels::new(&config, node, Duration::ZERO, None).unwrap().unwrap();
+	for (link, local, upstream) in [
+		(Some(moq_auth::Link::Peer), false, false),
+		(Some(moq_auth::Link::Upstream), false, true),
+		(None, true, false),
+	] {
+		for (path, root) in [("/", ""), ("/room", "room")] {
+			let mut grant = moq_auth::Grant::new(moq_net::Prefixes::new(), moq_net::Prefixes::new());
+			grant.dial = moq_net::Prefixes::all();
+			grant.link = link;
+			let lease = auth::Lease::new(path, moq_auth::lease::Consumer::fixed(grant)).unwrap();
+			let attach = tunnels.admitted(&lease).attach;
+			let got = (attach.root.as_str(), attach.local, attach.upstream);
+			assert_eq!(got, (root, local, upstream), "{link:?} at {path}");
+		}
+	}
+}
+
 /// The most a grant may say of a connection is the most a dial may, so nothing an auth server says
 /// is lost on the way.
 #[test]

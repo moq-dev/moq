@@ -95,12 +95,13 @@ pub struct Attach {
 	/// ([`Node::poll_deadline`], [`Node::timeout`]).
 	pub node: Node,
 	/// Where in the router's tree the peer's paths start: it names every path from there down,
-	/// and its grants do too. Two ends exchange routes only where both start at the top, neither is
-	/// `local`, and neither hides anything from the other.
+	/// and its grants do too.
 	pub root: Path,
 	/// The link's mark: what is learned here is never told to another marked link.
 	pub upstream: bool,
-	/// Exchange routes with a peer that would, rather than claims alone.
+	/// Exchange routes with a peer that would, rather than claims alone. Routes tell of the whole
+	/// tree, so this does nothing on a link that is `local` or `view_local`, starts at a `root`
+	/// below the top, or has anything `excluded` or in `mounts`.
 	pub routes: bool,
 	/// The peer enters the network here, a client rather than a cluster peer, so it is offered no
 	/// routes and none of its own are taken.

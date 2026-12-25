@@ -80,6 +80,7 @@ mod late_lower_group;
 mod late_tail_reader;
 mod lazy_discovery;
 mod leave_routes;
+mod link_config;
 mod link_path;
 mod live_join;
 mod local_view;
