@@ -14,6 +14,8 @@ Decided 2026-12-22 (maintainer, `/quest-plan`):
 
 Updated 2026-12-24 (maintainer, `/quest-plan` for [moq-publish.md](/quest/0.23/moq-publish.md)): align with prefix-only `LISTEN(prefix)` (collectors accept `"feedback.json"` and refuse other tracks), dedicated `push`/`listen` grants (instead of `publish`/`subscribe`), and watching covering `LISTEN` claims (`CLAIM_START`/`CLAIM_END`) so viewers open unconditional `PUBLISH` only while listeners exist (removing paused/re-offered push registrations).
 
+Updated 2026-12-25 (maintainer, `/quest-plan` for [moq-publish.md](/quest/0.23/moq-publish.md)): align with N:1 anycast `LISTEN`/`PUBLISH`: one listener (or one anycast collector pool) owns each feedback `<prefix>` rather than passively fanning out to multiple independent listeners on the same prefix (so an adapting publisher in [feedback-bitrate-adaptation.md](/quest/0.23/feedback-bitrate-adaptation.md) owns `<prefix>` exclusively and must not share it with `moq export feedback`); deployments where a second consumer also wants feedback either read the publisher's aggregated `stats.json` or re-publish via 1:N `ANNOUNCE`/`SUBSCRIBE` / use a distinct prefix.
+
 ### 1. Wire specification and `hang` schemas (`drafts/draft-lcurley-moq-hang.md`, `rs/hang`, `js/hang`)
 
 - **`drafts/draft-lcurley-moq-hang.md`**: rename the optional root catalog section from `echo: { "path": string }` to `feedback: { "path": string }` (preserving root-containment path resolution rules and MSF omission). Specify that viewers answer solicitation by watching covering `LISTEN` claims and pushing `PUBLISH(<prefix>/<viewer>, "feedback.json")` with no `.echo` suffix, no `ANNOUNCE`, and no catalog, while collectors receive viewer feedback via `LISTEN(<prefix>)` (accepting `"feedback.json"`). Update compression, security, and changelog prose from `echo`/`.echo` to `feedback`.
@@ -60,7 +62,7 @@ Updated 2026-12-24 (maintainer, `/quest-plan` for [moq-publish.md](/quest/0.23/m
 - Mark the PR title with `!` and document every breaking API, catalog, and CLI migration under the PR's `## Impact` section for `MIGRATE.md` assembly at the `0.23` cut per [RELEASE.md](/RELEASE.md) (`sh/migrate.sh` forbids editing published `MIGRATE.md` files directly before the cut).
 - Add unit, multi-hop relay, and Rust<->JS interop tests covering:
   - Catalog `feedback: { path }` solicitation, root-containment rejection, and live path changes/removal.
-  - Viewer `PUBLISH(<prefix>/<viewer>, "feedback.json")` fan-out across a relay to one or more `LISTEN(<prefix>)` collectors (`moq export feedback` and JS listeners) with zero `ANNOUNCE` churn for viewer feedback.
+  - Viewer `PUBLISH(<prefix>/<viewer>, "feedback.json")` delivery across a relay to a `LISTEN(<prefix>)` collector or anycast pool (`moq export feedback` and JS listeners) with zero `ANNOUNCE` churn for viewer feedback.
   - Collector joins after viewers are already playing: viewers observe the `LISTEN(<prefix>)` claim and open `PUBLISH` to deliver snapshots without requiring a new catalog update.
   - Cross-implementation interop: JS `<moq-watch feedback="alice">` -> relay -> Rust `moq export feedback`, and Rust `moq play --feedback alice` / `moq export --feedback alice` -> relay -> JS `LISTEN` collector.
   - View-only token (no `push` grant on the feedback prefix) warns/withholds feedback without closing playback.
@@ -74,7 +76,7 @@ Public API (breaking): removes deprecated `0.22` `.echo` APIs and renames `echo`
 
 ## Required
 
-- [Add isolated N:M MoQ PUBLISH with prefix-only LISTEN routing and push/listen grants](/quest/0.23/moq-publish.md) - provides `LISTEN(prefix)` and `PUBLISH(broadcast, track)` push fan-out routing, `push`/`listen` grants, and Rust/JS APIs
+- [Add N:1 anycast MoQ PUBLISH to moq-lite-08-wip, JS, and IETF moq-transport](/quest/0.23/moq-publish.md) - provides N:1 anycast `LISTEN(prefix)` and `PUBLISH(broadcast, track)` routing, `push`/`listen` grants, and Rust/JS APIs
 
 ## Related
 

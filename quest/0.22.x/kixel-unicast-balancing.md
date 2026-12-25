@@ -7,7 +7,10 @@
 ## Plan
 
 Decided 2026-12-21 (maintainer, `/quest-plan` for [#12656](https://github.com/moq-dev/moq/issues/12656)):
-- ✅ Defer U2 equal-cost random/P2C tie-breaking and automatic relay-side rerouting on `NO_CAPACITY` to `0.23` rather than blocking the `0.22.x` unicast stream MVP, because `m1` Kixel actions are device-bound (single host per path) while pooled stateless actions scale across multiple hosts later (rejected: including U2 in the `0.22.x` tunnels).
+- ✅ Defer U2 equal-cost random/P2C tie-breaking and automatic relay-side rerouting on `NO_CAPACITY` out of the initial `Service::Stream` MVP PR so pooled stateless action hosts land cleanly as a follow-up (rejected: bundling U2 into the initial `Service::Stream` PR).
+
+Decided 2026-12-25 (maintainer):
+- ✅ Pull U2 equal-cost balancing and `NO_CAPACITY` rerouting into `0.22.x` (additive, zero wire change and zero breaking API) so 1:1 `Service::Stream` balancing ships alongside the `0.22.x` `kixel-00-wip` Rust MVP work (rejected: waiting for `0.23`).
 
 Steps:
 - Extend `rs/kixel-net`'s `Service::Stream` route selection to keep all minimum-cost eligible candidates for the longest-prefix match and select among equal-cost ties via random or power-of-two-choices (P2C, preferring lower in-flight stream count), keeping selection deterministic under seeded simulation tests.

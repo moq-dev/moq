@@ -1,27 +1,24 @@
-# [M] Add Service::Datagram unicast forwarding to kixel-net, @kixel/net, and moq-relay
+# [S] Add Service::Datagram unicast forwarding to @kixel/net in JS
 
 ## Goal
 
-`rs/kixel-net`, `js/kixel-net` (`@kixel/net`), and `rs/moq-relay` support native prefix-routed unreliable 1:1 datagram tunneling (`Service::Datagram`, stream type `0x11 DIAL_DATAGRAM`) over `kixel-00-wip` (hop-by-hop QUIC datagrams for UDP tunnels and VPN IP packets), gated by explicit `dial`/`accept` prefix grants and bounded by `[kixel]` datagram flow limits in `moq-relay`. Explicitly scoped as a 1:1 point-to-point tunnel/proxy primitive alongside `0x10 DIAL` (stream); unreliable workloads needing multi-consumer fan-out use MoQ datagram tracks instead.
+`js/kixel-net` (`@kixel/net`) supports edge `Service::Datagram` (`0x11 DIAL_DATAGRAM`) 1:1 datagram tunneling over `kixel-00-wip` matching the `0.22.x` Rust implementation ([kixel-unicast-datagram.md](/quest/0.22.x/kixel-unicast-datagram.md)), with full Rust<->JS interop passing across `moq-relay`.
 
 ## Plan
 
 Decided 2026-12-06 (maintainer, `/quest-plan` in [moq-dev/moq#10845](https://github.com/moq-dev/moq/pull/10845)):
 - ✅ Ship native unicast `datagram` forwarding in `kixel-net`, `@kixel/net`, and `moq-relay` in `0.23`, keeping `datagram` as the wire and API primitive name (reserving `kixel-udp` for higher-level UDP proxy layers) so routed datagrams also carry raw IP VPN packets (rejected: naming the wire primitive `kixel-udp`; deferring datagrams past `0.23`).
 
-Decided 2026-12-21 (maintainer, `/quest-plan` for [#12656](https://github.com/moq-dev/moq/issues/12656), with Neon advice):
-- ✅ Keep `Service::Datagram` in `0.23` while shipping `Service::Stream` in `0.22.x`, since Kixel `m1` actions need streams only and datagrams wait on tunnels/VPNs.
-- ✅ Use a dedicated stream type `0x11 DIAL_DATAGRAM` (control/flow-binding stream allocating `Flow ID` / context ID and max datagram size, with payloads on QUIC `DATAGRAM` frames), sharing the routing/metadata header struct with `0x10 DIAL` and carrying higher-level protocols (`udp`, `ip`, etc.) in `protocol` metadata (rejected: merging into `0x10` with a transport/IP-protocol enum).
+Decided 2026-12-25 (maintainer):
+- ✅ Split the additive Rust MVP (`rs/kixel-net`, `rs/moq-tokio`, opt-in `[kixel]` `rs/moq-relay`, and `drafts/draft-lcurley-kixel.md`) into [kixel-unicast-datagram.md](/quest/0.22.x/kixel-unicast-datagram.md), keeping `@kixel/net` JS edge datagram APIs and Rust<->JS interop here in `0.23`.
 
 Steps:
-- Specify `Service::Datagram` (`0x11 DIAL_DATAGRAM` flow-binding control stream allocating `Flow ID` / context ID and max datagram size with `ACCEPT`/`REFUSE(code)` verdicts, plus `[context_id, payload]` QUIC `DATAGRAM` framing in the `0x10..0x1F` tunnel namespace, sharing the routing/metadata header, metadata rules, and live grant narrowing rules from `0x10 DIAL`) in `drafts/draft-lcurley-kixel.md`, gated by explicit `dial` and `accept` prefix grants (never reusing `publish` or `subscribe`).
-- Implement `Service::Datagram` claim routing, send/recv, and hop-by-hop forwarding in `rs/kixel-net` with per-session flow bounds so datagram bursts never starve link control or MoQ traffic.
-- Implement edge `datagram` APIs in `js/kixel-net` (`@kixel/net`).
-- Wire `Service::Datagram` forwarding and configurable flow limits into `rs/moq-relay`'s `[kixel]` config under explicit `dial`/`accept` grants.
-- Add multi-hop integration tests (including negative auth tests proving `publish`/`subscribe`-only tokens are refused for `datagram`), Rust<->JS interop, and 2-hop datagram throughput/loss benchmarks under bufferbloat. Run `just check`, `just drafts check`, and `just test interop --all`.
+- Implement edge `Service::Datagram` (`0x11 DIAL_DATAGRAM` flow-binding control stream, `ACCEPT`/`REFUSE(code)` verdicts, and `[context = 0x11, flow_id, payload]` datagram framing) dial and accept APIs in `js/kixel-net` (`@kixel/net`), gated by `dial`/`accept` grants and respecting transport datagram availability (`drafts/draft-lcurley-kixel.md` forbids listing `Service::Datagram` over a transport without datagrams).
+- Add Rust<->JS interop tests exercising `Service::Datagram` dial/accept through `moq-relay`, negative auth tests proving `publish`/`subscribe`-only grants are refused, and live grant narrowing closure. Run `just check`, `just drafts check`, and `just test interop --all`.
 
-Public API: `kixel-net` and `@kixel/net` `Service::Datagram` APIs and `moq-relay` `[kixel]` datagram flow limits. Wire: `Service::Datagram` framing on `kixel-00-wip`.
+Public API: `@kixel/net` `Service::Datagram` APIs. Wire: JS implementation of `Service::Datagram` framing on `kixel-00-wip`.
 
 ## Required
 
+- [Add Service::Datagram unicast forwarding to kixel-net and opt-in moq-relay](/quest/0.22.x/kixel-unicast-datagram.md) - provides the `kixel-00-wip` wire spec, Rust `kixel-net` implementation, and `moq-relay` forwarding
 - [Implement @kixel/net and @moq/net over kixel-00-wip in JS](/quest/0.23/kixel-net/js-kixel-net.md) - provides `@kixel/net` for JS `datagram` parity
