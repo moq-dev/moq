@@ -271,6 +271,42 @@ fn a_claim_outside_what_was_asked_closes_the_link() {
 	assert!(victim.violated().contains("outside"));
 }
 
+/// A reader woken as a prefix syncs, even one that polls right there on another thread, is
+/// handed every claim the peer sent ahead of it.
+#[test]
+fn a_reader_woken_by_a_sync_is_served_first() {
+	/// Reads the service inside the wake, noting whether a claim was served once it is synced.
+	struct Reader {
+		near: Attached<memory::Session>,
+		served: std::sync::Mutex<Vec<bool>>,
+	}
+
+	impl std::task::Wake for Reader {
+		fn wake(self: Arc<Self>) {
+			let Poll::Ready(Ok(unsynced)) = self.near.poll_unsynced(&noop(), None) else {
+				panic!("the service runs");
+			};
+			if unsynced.is_empty() {
+				let served = self.near.poll_serve(&noop()).is_ready();
+				self.served.lock().unwrap().push(served);
+			}
+		}
+	}
+
+	let (mut victim, mut route) = Victim::edge(|config| config);
+	let reader = Arc::new(Reader {
+		near: victim.link.service(Service::Moq).unwrap(),
+		served: Default::default(),
+	});
+	let waiter = kio::Waiter::new(reader.clone().into());
+	let missing = [Path::empty()].into();
+	assert!(reader.near.poll_unsynced(&waiter, Some(&missing)).is_pending());
+	send(&mut route, &claim("a"));
+	send(&mut route, &Route::Synced { prefix: 0 });
+	victim.poll().unwrap();
+	assert_eq!(*reader.served.lock().unwrap(), [true]);
+}
+
 /// Each script breaks the rules between ends that exchange routes.
 #[test]
 fn routes_out_of_line_close_the_link() {

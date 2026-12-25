@@ -289,6 +289,29 @@ fn a_routed_claim_names_its_node() {
 	assert_eq!(node.poll_forward(2, Some(id(8)), &room, &waiter), Poll::Ready(None));
 }
 
+/// A prefix whose initial set arrived counts as synced only with every claim in it served, even
+/// for a reader polling between the messages and the flush that ends their burst. That reader
+/// leaves the burst whole for the other sessions.
+#[test]
+fn a_synced_prefix_has_its_claims_served() {
+	let (node, _clock) = node();
+	let stream = publisher(&node, 1);
+	let other = viewer(&node, 2);
+	told(&other);
+	let missing = BTreeSet::from([Path::empty()]);
+	assert_eq!(stream.unsynced(), missing);
+	let changes = vec![(cast("room"), live(0))];
+	stream.recv(Msg::Announce { changes }).unwrap();
+	stream.recv(Msg::Synced(Path::empty())).unwrap();
+	assert_eq!(stream.unsynced(), missing);
+	assert!(serves(&stream).is_empty());
+	assert!(told(&other).is_empty());
+	stream.flush();
+	assert_eq!(stream.unsynced(), BTreeSet::new());
+	assert_eq!(serves(&stream).len(), 1);
+	assert_eq!(told(&other), [("room".to_string(), true)]);
+}
+
 /// `relay`, a routing neighbour, offers the route to `far` at `cost`, or ends it.
 fn route(stream: &Stream, relay: u64, far: NodeName, cost: Option<Metric>) {
 	let offer = cost.map(|cost| Offer {

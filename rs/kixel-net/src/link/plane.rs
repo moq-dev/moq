@@ -107,6 +107,8 @@ struct Running {
 	syncing: Option<kio::Shared<bool>>,
 	/// See [`Lane::asks`].
 	asks: kio::Shared<u64>,
+	/// The peer answered since `asks` last counted.
+	answered: bool,
 	/// How many claims broader than one of its prefixes the peer is told, as charged to it.
 	presented: usize,
 	/// Messages for the peer the writer has yet to take.
@@ -326,6 +328,7 @@ impl<S: Session> Plane<S> {
 			heard: Heard::new(routing, allowed, priority, attach.hidden),
 			syncing: Some(self.lane.synced.clone()),
 			asks: self.lane.asks.clone(),
+			answered: false,
 			presented: 0,
 			out: Vec::new(),
 			stall: None,
@@ -415,6 +418,10 @@ impl Running {
 			let read = self.poll_recv(link, reader, usage, waiter);
 			// A burst reaches the node's other links as one change.
 			self.stream.flush();
+			// Only a flush takes a prefix out of what is unsynced.
+			if std::mem::take(&mut self.answered) {
+				*self.asks.lock() += 1;
+			}
 			if self.heard.synced()
 				&& let Some(synced) = self.syncing.take()
 			{
@@ -518,9 +525,7 @@ impl Running {
 				msg => {
 					let answers = matches!(msg, Route::Ok | Route::Synced { .. });
 					self.heard.recv(&self.rooted, msg, link.limits, usage, &mut self.out)?;
-					if answers {
-						*self.asks.lock() += 1;
-					}
+					self.answered |= answers;
 				}
 			}
 		}

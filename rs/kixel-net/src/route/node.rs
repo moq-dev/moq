@@ -297,6 +297,9 @@ struct State {
 	/// whose input first changed it.
 	rerouted: BTreeMap<NodeName, Option<Key>>,
 	redrawn: BTreeSet<Broadcast>,
+	/// The prefixes each session's peer synced since the last flush, which has yet to serve the
+	/// claims sent ahead of them.
+	synced: HashMap<Key, BTreeSet<Path>>,
 }
 
 /// The node every lite-07 session of one origin shares.
@@ -433,6 +436,7 @@ impl Node {
 				stats: HashMap::new(),
 				rerouted: BTreeMap::new(),
 				redrawn: BTreeSet::new(),
+				synced: HashMap::new(),
 			})),
 			timer: kio::Shared::new(None),
 			moved: kio::Shared::new(0),
@@ -857,7 +861,16 @@ impl Stream {
 		let mut state = self.node.lock();
 		let now = self.now(&state);
 		state.router.clock(now);
+		let synced = match &msg {
+			Msg::Synced(prefix) => Some(prefix.clone()),
+			_ => None,
+		};
 		let result = state.router.take(self.key, msg);
+		if result.is_ok()
+			&& let Some(prefix) = synced
+		{
+			state.synced.entry(self.key).or_default().insert(prefix);
+		}
 		self.filling(&state);
 		state.note(Some(self.key));
 		result
@@ -933,9 +946,14 @@ impl Stream {
 		self.node.lock().router.answered(self.key)
 	}
 
-	/// The prefixes this node asks the peer for whose initial set it has yet to send.
+	/// The prefixes this node asks the peer for whose initial set it has yet to send, or to have
+	/// served: a prefix leaves only at the [`Self::flush`] that queues its claims for
+	/// [`Self::poll_serve`].
 	pub(crate) fn unsynced(&self) -> BTreeSet<Path> {
-		self.node.lock().router.unsynced(self.key)
+		let state = self.node.lock();
+		let mut unsynced = state.router.unsynced(self.key);
+		unsynced.extend(state.synced.get(&self.key).into_iter().flatten().cloned());
+		unsynced
 	}
 
 	/// The peer sent GOAWAY: what it gave over this session ranks below everything else.
@@ -1173,6 +1191,7 @@ impl State {
 		for broadcast in staying.into_iter().chain(going) {
 			self.relane(&broadcast, ended.contains(&broadcast));
 		}
+		self.synced.clear();
 		if moved {
 			*node.moved.lock() += 1;
 		}
