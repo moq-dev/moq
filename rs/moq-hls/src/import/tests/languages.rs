@@ -12,14 +12,15 @@ async fn muxed_audio_comes_from_the_top_variant_only() {
 		let hls = discover(&format!("#EXTM3U\n{ladder}")).await;
 		assert_eq!(hls.video.len(), 2);
 		assert!(hls.video[0].playlist.path().ends_with("/high.m3u8"));
-		assert!(hls.video[0].select.has_audio());
+		assert!(hls.video[0].select.has_video() && hls.video[0].select.has_audio());
+		assert!(hls.audio.is_empty());
 		assert!(!hls.video[1].select.has_audio());
 	}
 }
 
 #[tokio::test(start_paused = true)]
 async fn mixed_group_publishes_each_source_once() {
-	let dir = tempfile::tempdir().unwrap();
+	let files = Files::new();
 	let master = format!(
 		r#"#EXTM3U
 #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="other",NAME="Ignored",URI="unused.m3u8"
@@ -32,9 +33,11 @@ async fn mixed_group_publishes_each_source_once() {
 	);
 	let (resource, playlist) = recording(4, false);
 	for path in ["high", "low", "es", "alt"] {
-		std::fs::write(dir.path().join(format!("{path}.m3u8")), &playlist).unwrap();
+		files.write(&format!("{path}.m3u8"), &playlist);
 	}
-	let (mut import, catalog) = write_import(dir.path(), &resource, &master);
+	files.write("media.mp4", resource);
+	files.write("master.m3u8", master);
+	let (mut import, catalog, _) = import(files.url("master.m3u8"), false);
 	import.init().await.unwrap();
 	assert!(import.audio[0].playlist.path().ends_with("/es.m3u8"));
 	let snapshot = catalog.snapshot();
@@ -90,7 +93,16 @@ async fn separate_group_omits_empty_metadata_and_drops_muxed_audio() {
 	))
 	.await;
 	assert_eq!(hls.audio.len(), 2);
-	assert!(hls.video.iter().all(|track| !track.select.has_audio()));
+	assert!(
+		hls.video
+			.iter()
+			.all(|track| track.select.has_video() && !track.select.has_audio())
+	);
+	assert!(
+		hls.audio
+			.iter()
+			.all(|track| track.select.has_audio() && !track.select.has_video())
+	);
 	assert_eq!(hls.audio[0].audio_lang.as_deref(), Some("de"));
 	assert_eq!(hls.audio[1].audio_lang, None);
 	assert_eq!(hls.audio[1].audio_label, None);

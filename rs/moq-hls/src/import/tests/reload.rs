@@ -1,7 +1,6 @@
 //! When a playlist is loaded again.
 
 use super::*;
-use tokio::net::TcpStream;
 
 /// How long a stuck wait on the real sockets may take, in host time.
 const WATCHDOG: Duration = Duration::from_secs(10);
@@ -57,9 +56,7 @@ async fn a_slow_origin_does_not_stretch_the_reload_interval() {
 		listener.accept().await.unwrap();
 	};
 
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let catalog = CatalogProducer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-	let mut import = Import::new(broadcast, catalog, Config::new(url)).unwrap();
+	let (mut import, ..) = import(url, false);
 	#[expect(
 		clippy::disallowed_methods,
 		reason = "the watchdog runs on tokio's host timer, beside the installed manual clock"

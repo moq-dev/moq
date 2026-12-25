@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use super::outbox::RAW;
 use super::*;
@@ -42,11 +42,7 @@ fn publisher(node: &Node, tag: u64) -> Stream {
 /// A neighbour that forwards nothing, is asked for nothing, and asks for everything.
 fn viewer(node: &Node, tag: u64) -> Stream {
 	let stream = node.connect(tag, port(Role::Scoped(Vec::new()))).unwrap();
-	let ask = Edit {
-		remove: Vec::new(),
-		add: vec![Path::empty()],
-	};
-	stream.recv(Msg::Ask(ask)).unwrap();
+	stream.recv(Msg::Ask(edit(&[], &[""]))).unwrap();
 	stream.flush();
 	stream
 }
@@ -56,15 +52,69 @@ fn cast(path: &str) -> Broadcast {
 }
 
 fn live(epoch: u64) -> Change {
-	Change::Live(Claim {
-		item: Attr { epoch, above: 0 },
+	claim(|claim| claim.item.epoch = epoch)
+}
+
+fn claim(edit: impl FnOnce(&mut Claim)) -> Change {
+	let mut claim = Claim {
+		item: Attr { epoch: 0, above: 0 },
 		cost: 0,
 		priority: i8::MAX,
 		draining: false,
 		unavailable: false,
 		chain: Vec::new(),
 		marked: false,
-	})
+	};
+	edit(&mut claim);
+	Change::Live(claim)
+}
+
+fn edit(remove: &[&str], add: &[&str]) -> Edit {
+	let [remove, add] = [remove, add].map(|paths| paths.iter().map(|path| Path::new(path).unwrap()).collect());
+	Edit { remove, add }
+}
+
+/// Forwarding neighbour `via`.
+fn relay(node: &Node, tag: u64, via: u64) -> Stream {
+	let stream = node.connect(tag, port(Role::Routing(id(via)))).unwrap();
+	stream.recv(Msg::Edited).unwrap();
+	stream
+}
+
+/// Neighbour `via`'s route to `far`.
+fn route(far: NodeName, via: u64, cost: u64) -> Msg {
+	let offer = Offer {
+		path: [
+			Hop { node: far, session: 0 },
+			Hop {
+				node: id(via),
+				session: 1,
+			},
+		]
+		.into(),
+		draining: false,
+		priority: i8::MAX,
+		cost,
+		marked: false,
+	};
+	Msg::Route {
+		origin: far,
+		offer: Some(offer),
+	}
+}
+
+/// What `far` claims of `room`.
+fn claims(far: NodeName, change: Change, floor: crate::route::Rev) -> Msg {
+	Msg::Claims {
+		origin: far,
+		changes: vec![(cast("room"), change)],
+		floor,
+	}
+}
+
+/// Where a request for `path` from session `from`, naming a node or none, goes now.
+fn follow(node: &Node, from: u64, named: Option<NodeName>, path: &str) -> Poll<Option<Via>> {
+	node.poll_forward(from, named, &cast(path), &kio::Waiter::noop())
 }
 
 /// `stream`'s peer announces `change` to `broadcast`.
@@ -74,9 +124,18 @@ fn announce(stream: &Stream, broadcast: &Broadcast, change: Change) {
 	stream.flush();
 }
 
+fn wire(stream: &Stream) -> Vec<Msg> {
+	std::iter::from_fn(|| stream.try_wire()).collect()
+}
+
 /// The claims queued for `stream`'s peer: each path, and whether it is live.
 fn told(stream: &Stream) -> Vec<(String, bool)> {
-	std::iter::from_fn(|| stream.try_wire())
+	shown(wire(stream))
+}
+
+/// The claims `sent` tells: each path, and whether it is live.
+fn shown(sent: Vec<Msg>) -> Vec<(String, bool)> {
+	(sent.into_iter())
 		.filter_map(|msg| match msg {
 			Msg::Announce { changes } => Some(changes),
 			_ => None,
@@ -138,6 +197,13 @@ impl Orphan for Left {
 	}
 }
 
+/// Leave `path` behind when `stream` closes, reporting how the node lets go of it.
+fn orphan(node: &Node, stream: &Stream, path: &str) -> Arc<AtomicU8> {
+	let left = Arc::new(AtomicU8::new(Left::HELD));
+	stream.orphan(node.me(), &cast(path), Box::new(Left(left.clone())));
+	left
+}
+
 /// A neighbour reading the local view is told the own claims that entered the origin
 /// here and the claims a local neighbour gives, never one that entered elsewhere, and
 /// loses an own claim refiled as remote.
@@ -149,11 +215,7 @@ fn a_local_view_is_told_only_what_entered_here() {
 		..port(Role::Scoped(Vec::new()))
 	};
 	let viewer = node.connect(1, reader).unwrap();
-	let ask = Edit {
-		remove: Vec::new(),
-		add: vec![Path::empty()],
-	};
-	viewer.recv(Msg::Ask(ask)).unwrap();
+	viewer.recv(Msg::Ask(edit(&[], &[""]))).unwrap();
 	viewer.flush();
 	let remote = Filing {
 		marked: false,
@@ -164,15 +226,11 @@ fn a_local_view_is_told_only_what_entered_here() {
 	// A peer's claims across a grant, and a client's.
 	let peer = publisher(&node, 2);
 	announce(&peer, &cast("peer"), live(0));
-	let client = node
-		.connect(
-			3,
-			Port {
-				local: true,
-				..port(Role::Scoped(vec![Path::empty()]))
-			},
-		)
-		.unwrap();
+	let local = Port {
+		local: true,
+		..port(Role::Scoped(vec![Path::empty()]))
+	};
+	let client = node.connect(3, local).unwrap();
 	client.recv(Msg::Edited).unwrap();
 	announce(&client, &cast("client"), live(0));
 	let mut seen = told(&viewer);
@@ -189,17 +247,7 @@ fn a_local_view_is_told_only_what_entered_here() {
 /// then newest serves it: the other is unserved once the first serves.
 #[test]
 fn only_the_closest_newest_copy_is_served() {
-	let attr = |epoch, above| {
-		Change::Live(Claim {
-			item: Attr { epoch, above },
-			cost: 0,
-			priority: i8::MAX,
-			draining: false,
-			unavailable: false,
-			marked: false,
-			chain: Vec::new(),
-		})
-	};
+	let attr = |epoch, above| claim(|claim| claim.item = Attr { epoch, above });
 	for (worse, better) in [(attr(1, 0), attr(2, 0)), (attr(0, 1), attr(0, 0))] {
 		let (node, _clock) = node();
 		let room = cast("room");
@@ -225,18 +273,9 @@ fn a_refused_claim_answers_the_request() {
 	let room = cast("room");
 	let publisher = publisher(&node, 1);
 	announce(&publisher, &room, live(0));
-	for serve in serves(&publisher) {
-		if let Output::Serve {
-			origin, path, identity, ..
-		} = serve
-		{
-			publisher.serving(origin, &(path, identity), false);
-		}
-	}
-	assert_eq!(
-		node.poll_forward(2, None, &room, &kio::Waiter::noop()),
-		Poll::Ready(None)
-	);
+	assert_eq!(serves(&publisher).len(), 1);
+	publisher.serving(node.me(), &room, false);
+	assert_eq!(follow(&node, 2, None, "room"), Poll::Ready(None));
 }
 
 /// A forwarding neighbour's claim is served naming the node that claims it, and a
@@ -244,33 +283,10 @@ fn a_refused_claim_answers_the_request() {
 #[test]
 fn a_routed_claim_names_its_node() {
 	let (node, _clock) = node();
-	let room = cast("room");
 	let far = id(9);
-	let relay = node.connect(1, port(Role::Routing(id(7)))).unwrap();
-	relay.recv(Msg::Edited).unwrap();
-	let offer = Offer {
-		path: [
-			Hop { node: far, session: 0 },
-			Hop {
-				node: id(7),
-				session: 4,
-			},
-		]
-		.into(),
-		draining: false,
-		priority: i8::MAX,
-		cost: 3,
-		marked: false,
-	};
-	let offer = Some(offer);
-	relay.recv(Msg::Route { origin: far, offer }).unwrap();
-	let changes = vec![(room.clone(), live(0))];
-	let claims = Msg::Claims {
-		origin: far,
-		changes,
-		floor: 1,
-	};
-	relay.recv(claims).unwrap();
+	let relay = relay(&node, 1, 7);
+	relay.recv(route(far, 7, 3)).unwrap();
+	relay.recv(claims(far, live(0), 1)).unwrap();
 	relay.flush();
 
 	let serves = serves(&relay);
@@ -280,13 +296,12 @@ fn a_routed_claim_names_its_node() {
 	assert_eq!((*origin, served.named), (far, Some(far)));
 	// The link's cost is added to the route's.
 	assert_eq!(served.cost, 4);
-	relay.serving(far, &room, true);
-	let waiter = kio::Waiter::noop();
+	relay.serving(far, &cast("room"), true);
 	assert_eq!(
-		node.poll_forward(2, Some(far), &room, &waiter),
+		follow(&node, 2, Some(far), "room"),
 		Poll::Ready(Some(Via::Route { node: far }))
 	);
-	assert_eq!(node.poll_forward(2, Some(id(8)), &room, &waiter), Poll::Ready(None));
+	assert_eq!(follow(&node, 2, Some(id(8)), "room"), Poll::Ready(None));
 }
 
 /// A prefix whose initial set arrived counts as synced only with every claim in it served, even
@@ -313,30 +328,19 @@ fn a_synced_prefix_has_its_claims_served() {
 }
 
 /// `relay`, a routing neighbour, offers the route to `far` at `cost`, or ends it.
-fn route(stream: &Stream, relay: u64, far: NodeName, cost: Option<Metric>) {
-	let offer = cost.map(|cost| Offer {
-		path: [
-			Hop { node: far, session: 0 },
-			Hop {
-				node: id(relay),
-				session: 1,
-			},
-		]
-		.into(),
-		draining: false,
-		priority: i8::MAX,
-		cost,
-		marked: false,
-	});
-	stream.recv(Msg::Route { origin: far, offer }).unwrap();
-	if cost.is_some() {
-		let changes = vec![(cast("room"), live(0))];
-		let claims = Msg::Claims {
-			origin: far,
-			changes,
-			floor: 1,
-		};
-		stream.recv(claims).unwrap();
+fn reroute(stream: &Stream, relay: u64, far: NodeName, cost: Option<Metric>) {
+	match cost {
+		Some(cost) => {
+			stream.recv(route(far, relay, cost)).unwrap();
+			stream.recv(claims(far, live(0), 1)).unwrap();
+		}
+		None => {
+			let gone = Msg::Route {
+				origin: far,
+				offer: None,
+			};
+			stream.recv(gone).unwrap();
+		}
 	}
 	stream.flush();
 }
@@ -356,19 +360,15 @@ fn turn(stream: &Stream) -> Option<(bool, u64)> {
 fn the_closest_way_moves_between_sessions_in_turns() {
 	let (node, _clock) = node();
 	let far = id(9);
-	let [a, b, c] = [7, 6, 5].map(|relay| {
-		let stream = node.connect(relay, port(Role::Routing(id(relay)))).unwrap();
-		stream.recv(Msg::Edited).unwrap();
-		stream
-	});
-	route(&a, 7, far, Some(5));
+	let [a, b, c] = [7, 6, 5].map(|tag| relay(&node, tag, tag));
+	reroute(&a, 7, far, Some(5));
 	let (primary, first) = turn(&a).unwrap();
 	assert!(primary && first > 0);
-	route(&b, 6, far, Some(4));
+	reroute(&b, 6, far, Some(4));
 	let (primary, second) = turn(&b).unwrap();
 	assert!(primary && second > first);
 	assert_eq!(turn(&a), Some((false, second)));
-	route(&c, 5, far, Some(3));
+	reroute(&c, 5, far, Some(3));
 	let (primary, third) = turn(&c).unwrap();
 	assert!(primary && third > second);
 	assert_eq!(turn(&b), Some((false, third)));
@@ -381,20 +381,16 @@ fn the_closest_way_moves_between_sessions_in_turns() {
 fn a_returning_closest_way_takes_a_new_turn() {
 	let (node, _clock) = node();
 	let far = id(9);
-	let [a, b] = [7, 6].map(|relay| {
-		let stream = node.connect(relay, port(Role::Routing(id(relay)))).unwrap();
-		stream.recv(Msg::Edited).unwrap();
-		stream
-	});
-	route(&a, 7, far, Some(3));
+	let [a, b] = [7, 6].map(|tag| relay(&node, tag, tag));
+	reroute(&a, 7, far, Some(3));
 	a.serving(far, &cast("room"), true);
 	let (_, first) = turn(&a).unwrap();
-	route(&b, 6, far, Some(4));
-	route(&a, 7, far, None);
+	reroute(&b, 6, far, Some(4));
+	reroute(&a, 7, far, None);
 	let (primary, stood_in) = turn(&b).unwrap();
 	assert!(primary && stood_in > first);
 
-	route(&a, 7, far, Some(3));
+	reroute(&a, 7, far, Some(3));
 	let (primary, returned) = turn(&a).expect("served again");
 	assert!(primary && returned > stood_in);
 	assert_eq!(turn(&b), Some((false, returned)));
@@ -406,70 +402,36 @@ fn a_returning_closest_way_takes_a_new_turn() {
 #[test]
 fn an_unavailable_routed_claim_takes_no_request() {
 	let (node, _clock) = node();
-	let room = cast("room");
 	let far = id(9);
-	let relay = node.connect(1, port(Role::Routing(id(7)))).unwrap();
-	relay.recv(Msg::Edited).unwrap();
-	let offer = Offer {
-		path: [
-			Hop { node: far, session: 0 },
-			Hop {
-				node: id(7),
-				session: 4,
-			},
-		]
-		.into(),
-		draining: false,
-		priority: i8::MAX,
-		cost: 3,
-		marked: false,
+	let relay = relay(&node, 1, 7);
+	relay.recv(route(far, 7, 3)).unwrap();
+	let tell = |cost, unavailable, floor| {
+		let change = claim(|claim| (claim.cost, claim.unavailable) = (cost, unavailable));
+		relay.recv(claims(far, change, floor)).unwrap();
 	};
-	relay
-		.recv(Msg::Route {
-			origin: far,
-			offer: Some(offer),
-		})
-		.unwrap();
-	let claims = |cost, unavailable, floor| Msg::Claims {
-		origin: far,
-		changes: vec![(
-			room.clone(),
-			Change::Live(Claim {
-				item: Attr { epoch: 0, above: 0 },
-				cost,
-				priority: i8::MAX,
-				draining: false,
-				unavailable,
-				marked: false,
-				chain: Vec::new(),
-			}),
-		)],
-		floor,
-	};
-	relay.recv(claims(0, false, 1)).unwrap();
+	tell(0, false, 1);
 	relay.flush();
 	assert_eq!(confirm(&relay), 1);
 
-	relay.recv(claims(0, true, 2)).unwrap();
+	tell(0, true, 2);
 	relay.flush();
-	let serves = serves(&relay);
-	let [Output::Serve { served, .. }] = serves.as_slice() else {
-		panic!("served unavailable: {serves:?}");
-	};
-	assert!(!served.available);
-	relay.recv(claims(5, true, 3)).unwrap();
+	let handed = serves(&relay);
+	assert!(
+		matches!(handed.as_slice(), [Output::Serve { served, .. }] if !served.available),
+		"served unavailable: {handed:?}"
+	);
+	tell(5, true, 3);
 	relay.flush();
-	assert!(self::serves(&relay).is_empty(), "already served unavailable");
-	let waiter = kio::Waiter::noop();
-	assert_eq!(node.poll_forward(2, Some(far), &room, &waiter), Poll::Ready(None));
+	assert!(serves(&relay).is_empty(), "already served unavailable");
+	assert_eq!(follow(&node, 2, Some(far), "room"), Poll::Ready(None));
 
 	// The router takes the claim back available at once, but a request goes by what the
 	// session serves, which only the flush brings in line.
-	relay.recv(claims(5, false, 4)).unwrap();
-	assert_eq!(node.poll_forward(2, Some(far), &room, &waiter), Poll::Ready(None));
+	tell(5, false, 4);
+	assert_eq!(follow(&node, 2, Some(far), "room"), Poll::Ready(None));
 	relay.flush();
 	assert_eq!(
-		node.poll_forward(2, Some(far), &room, &waiter),
+		follow(&node, 2, Some(far), "room"),
 		Poll::Ready(Some(Via::Route { node: far }))
 	);
 }
@@ -479,22 +441,20 @@ fn an_unavailable_routed_claim_takes_no_request() {
 #[test]
 fn releasing_orphans_keeps_the_open_sessions_claims() {
 	let (node, _clock) = node();
-	let (room, other) = (cast("room"), cast("other"));
 	let first = publisher(&node, 1);
 	let second = publisher(&node, 2);
 	let _viewer = viewer(&node, 3);
-	announce(&first, &room, live(0));
-	announce(&second, &other, live(0));
+	announce(&first, &cast("room"), live(0));
+	announce(&second, &cast("other"), live(0));
 	confirm(&first);
 	confirm(&second);
-	let left = Arc::new(AtomicU8::new(Left::HELD));
-	first.orphan(node.me(), &room, Box::new(Left(left.clone())));
+	let left = orphan(&node, &first, "room");
 	drop(first);
 
 	node.release_orphans();
 	assert_eq!(left.load(Ordering::SeqCst), Left::LOST);
 	assert_eq!(
-		node.poll_forward(3, None, &other, &kio::Waiter::noop()),
+		follow(&node, 3, None, "other"),
 		Poll::Ready(Some(Via::Route { node: node.me() }))
 	);
 }
@@ -504,44 +464,30 @@ fn releasing_orphans_keeps_the_open_sessions_claims() {
 /// old.
 #[test]
 fn a_claim_shown_again_is_a_new_showing() {
-	let lifecycle = |stream: &Stream| {
-		let serves = serves(stream);
-		let [
-			Output::Serve {
-				origin,
-				path,
-				identity,
-				served,
-			},
-		] = serves.as_slice()
-		else {
+	let (node, clock) = node();
+	// `tag` gives the claim and serves it: the session, and which showing that is.
+	let show = |tag| {
+		let stream = publisher(&node, tag);
+		announce(&stream, &cast("room"), live(0));
+		let serves = serves(&stream);
+		let [Output::Serve { origin, served, .. }] = serves.as_slice() else {
 			panic!("one claim to serve: {serves:?}");
 		};
-		stream.serving(*origin, &(path.clone(), identity.clone()), true);
-		served.lifecycle
+		stream.serving(*origin, &cast("room"), true);
+		(stream, served.lifecycle)
 	};
-	let (node, clock) = node();
-	let room = cast("room");
-	let first = publisher(&node, 1);
-	announce(&first, &room, live(0));
-	let shown = lifecycle(&first);
-	let left = Arc::new(AtomicU8::new(Left::HELD));
-	first.orphan(node.me(), &room, Box::new(Left(left.clone())));
+	let (first, shown) = show(1);
+	let left = orphan(&node, &first, "room");
 	drop(first);
 
-	let second = publisher(&node, 2);
-	announce(&second, &room, live(0));
-	assert_eq!(lifecycle(&second), shown, "taken over, not shown again");
+	let (second, again) = show(2);
+	assert_eq!(again, shown, "taken over, not shown again");
 	assert_eq!(left.load(Ordering::SeqCst), Left::MOVED);
-	let left = Arc::new(AtomicU8::new(Left::HELD));
-	second.orphan(node.me(), &room, Box::new(Left(left.clone())));
+	let left = orphan(&node, &second, "room");
 	drop(second);
 	expire(&node, &clock);
 	assert_eq!(left.load(Ordering::SeqCst), Left::LOST);
-
-	let third = publisher(&node, 3);
-	announce(&third, &room, live(0));
-	assert_ne!(lifecycle(&third), shown, "shown again after the node let go");
+	assert_ne!(show(3).1, shown, "shown again after the node let go");
 }
 
 /// A mount is a key of its own on the session: it is told what it asks for, never asks
@@ -553,23 +499,11 @@ fn a_mount_asks_on_its_own_key() {
 	node.own(Filing::default(), cast("b/y"), live(0));
 	let session = publisher(&node, 1);
 	let mount = session.mount().unwrap();
-	let ask = Edit {
-		remove: Vec::new(),
-		add: vec![Path::new("b").unwrap()],
-	};
-	mount.recv(Msg::Ask(ask)).unwrap();
+	mount.recv(Msg::Ask(edit(&[], &["b"]))).unwrap();
 	mount.flush();
-	let sent: Vec<Msg> = std::iter::from_fn(|| mount.try_wire()).collect();
+	let sent = wire(&mount);
 	assert!(!sent.iter().any(|msg| matches!(msg, Msg::Ask(_))), "{sent:?}");
-	let mounted: Vec<_> = (sent.into_iter())
-		.filter_map(|msg| match msg {
-			Msg::Announce { changes } => Some(changes),
-			_ => None,
-		})
-		.flatten()
-		.map(|((path, _), change)| (path.to_string(), matches!(change, Change::Live(_))))
-		.collect();
-	assert_eq!(mounted, [("b/y".to_string(), true)]);
+	assert_eq!(shown(sent), [("b/y".to_string(), true)]);
 	assert!(told(&session).is_empty());
 
 	drop(session);
@@ -593,13 +527,11 @@ fn a_muted_session_is_sent_nothing() {
 #[test]
 fn a_closed_session_leaves_the_others_requests_alone() {
 	let (node, _clock) = node();
-	let room = cast("room");
 	let publisher = publisher(&node, 1);
-	announce(&publisher, &room, live(0));
+	announce(&publisher, &cast("room"), live(0));
 	assert_eq!(confirm(&publisher), 1);
 	drop(viewer(&node, 2));
-	let waiter = kio::Waiter::noop();
-	assert_eq!(node.poll_forward(1, None, &room, &waiter), Poll::Ready(None));
+	assert_eq!(follow(&node, 1, None, "room"), Poll::Ready(None));
 }
 
 /// When one of two sessions serving a claim closes, the other keeps serving it as it
@@ -607,12 +539,11 @@ fn a_closed_session_leaves_the_others_requests_alone() {
 #[test]
 fn a_closed_session_leaves_the_others_slots_alone() {
 	let (node, _clock) = node();
-	let room = cast("room");
 	let first = publisher(&node, 1);
 	let second = publisher(&node, 2);
 	let _viewer = viewer(&node, 3);
-	announce(&first, &room, live(0));
-	announce(&second, &room, live(0));
+	announce(&first, &cast("room"), live(0));
+	announce(&second, &cast("room"), live(0));
 	confirm(&first);
 	confirm(&second);
 	drop(first);
@@ -623,7 +554,7 @@ fn a_closed_session_leaves_the_others_slots_alone() {
 		"the second session only takes over the export: {moved:?}"
 	);
 	assert_eq!(
-		node.poll_forward(3, None, &room, &kio::Waiter::noop()),
+		follow(&node, 3, None, "room"),
 		Poll::Ready(Some(Via::Route { node: node.me() }))
 	);
 }
@@ -682,58 +613,32 @@ fn a_request_waits_for_a_new_session_to_flush_into_lanes() {
 	let (node, _clock) = node();
 	let room = cast("room");
 	let far = id(9);
-	let route = |via: u64, cost| Msg::Route {
-		origin: far,
-		offer: Some(Offer {
-			path: [
-				Hop { node: far, session: 0 },
-				Hop {
-					node: id(via),
-					session: 1,
-				},
-			]
-			.into(),
-			draining: false,
-			priority: i8::MAX,
-			cost,
-			marked: false,
-		}),
-	};
-	let claims = Msg::Claims {
-		origin: far,
-		changes: vec![(room.clone(), live(0))],
-		floor: 1,
-	};
 	let viewer = viewer(&node, 5);
-	let slow = node.connect(1, port(Role::Routing(id(7)))).unwrap();
-	slow.recv(Msg::Edited).unwrap();
-	slow.recv(route(7, 5)).unwrap();
-	slow.recv(claims.clone()).unwrap();
+	let slow = relay(&node, 1, 7);
+	slow.recv(route(far, 7, 5)).unwrap();
+	slow.recv(claims(far, live(0), 1)).unwrap();
 	slow.flush();
 	assert_eq!(confirm(&slow), 1);
 	assert_eq!(told(&viewer), [("room".to_string(), true)]);
 
 	// A cheaper peer's messages land in the router before its flush updates `lanes`.
-	let fast = node.connect(2, port(Role::Routing(id(8)))).unwrap();
-	fast.recv(Msg::Edited).unwrap();
-	fast.recv(route(8, 1)).unwrap();
-	fast.recv(claims).unwrap();
+	let fast = relay(&node, 2, 8);
+	fast.recv(route(far, 8, 1)).unwrap();
+	fast.recv(claims(far, live(0), 1)).unwrap();
 	let (flag, waiter) = flag();
-	assert!(node.poll_forward(5, Some(far), &room, &waiter).is_pending());
-	assert!(node.poll_forward(5, None, &room, &waiter).is_pending());
-
+	for named in [Some(far), None] {
+		assert!(node.poll_forward(5, named, &room, &waiter).is_pending());
+	}
 	fast.flush();
 	assert!(flag.woken(), "flush updated lanes");
 	assert!(node.poll_forward(5, Some(far), &room, &waiter).is_pending());
 	assert_eq!(confirm(&fast), 1);
-	assert_eq!(
-		node.poll_forward(5, Some(far), &room, &waiter),
-		Poll::Ready(Some(Via::Route { node: far }))
-	);
-	assert_eq!(
-		node.poll_forward(5, None, &room, &waiter),
-		Poll::Ready(Some(Via::Route { node: far }))
-	);
+	for named in [Some(far), None] {
+		assert_eq!(
+			follow(&node, 5, named, "room"),
+			Poll::Ready(Some(Via::Route { node: far }))
+		);
+	}
 }
 
 /// A request from the only neighbour whose copy holds a claim fails once every route to the
@@ -745,50 +650,22 @@ fn a_request_from_the_only_holder_fails_once_only_its_route_is_left() {
 		let (node, _clock) = node();
 		let room = cast("room");
 		let far = id(9);
-		let route = |via: u64, cost| Msg::Route {
-			origin: far,
-			offer: Some(Offer {
-				path: [
-					Hop { node: far, session: 0 },
-					Hop {
-						node: id(via),
-						session: 1,
-					},
-				]
-				.into(),
-				draining: false,
-				priority: i8::MAX,
-				cost,
-				marked: false,
-			}),
-		};
-		let asker = node.connect(1, port(Role::Routing(id(7)))).unwrap();
-		asker.recv(Msg::Edited).unwrap();
-		asker.recv(route(7, asker_cost)).unwrap();
-		asker
-			.recv(Msg::Claims {
-				origin: far,
-				changes: vec![(room.clone(), live(0))],
-				floor: 1,
-			})
-			.unwrap();
+		let asker = relay(&node, 1, 7);
+		asker.recv(route(far, 7, asker_cost)).unwrap();
+		asker.recv(claims(far, live(0), 1)).unwrap();
 		asker.flush();
 		confirm(&asker);
-		assert_eq!(
-			node.poll_forward(1, Some(far), &room, &kio::Waiter::noop()),
-			Poll::Ready(None)
-		);
+		assert_eq!(follow(&node, 1, Some(far), "room"), Poll::Ready(None));
 
-		let reopened = node.connect(2, port(Role::Routing(id(8)))).unwrap();
-		reopened.recv(Msg::Edited).unwrap();
-		reopened.recv(route(8, reopened_cost)).unwrap();
+		let reopened = relay(&node, 2, 8);
+		reopened.recv(route(far, 8, reopened_cost)).unwrap();
 		reopened.flush();
 		let (flag, waiter) = flag();
 		assert!(node.poll_forward(1, Some(far), &room, &waiter).is_pending());
 
 		drop(reopened);
 		assert!(flag.woken(), "the other route went");
-		assert_eq!(node.poll_forward(1, Some(far), &room, &waiter), Poll::Ready(None));
+		assert_eq!(follow(&node, 1, Some(far), "room"), Poll::Ready(None));
 	}
 }
 
@@ -805,11 +682,8 @@ fn a_withdrawn_copy_waiting_on_another_session_still_ends() {
 	let second = publisher(&node, 2);
 
 	// Taken in together: the reader ends the claim and shows it again in one flush.
-	first
-		.recv(Msg::Announce {
-			changes: vec![(room.clone(), Change::Ended)],
-		})
-		.unwrap();
+	let changes = vec![(room.clone(), Change::Ended)];
+	first.recv(Msg::Announce { changes }).unwrap();
 	announce(&second, &room, live(0));
 	let handed = serves(&second);
 	assert!(matches!(handed.as_slice(), [Output::Serve { .. }]), "{handed:?}");
@@ -817,24 +691,18 @@ fn a_withdrawn_copy_waiting_on_another_session_still_ends() {
 
 	second.serving(node.me(), &room, true);
 	let unserved = serves(&first);
-	assert!(
-		matches!(
-			unserved.as_slice(),
-			[Output::Unserve {
-				gone: Gone::Withdrawn,
-				..
-			}]
-		),
-		"{unserved:?}"
-	);
+	let [Output::Unserve { gone, .. }] = unserved.as_slice() else {
+		panic!("{unserved:?}");
+	};
+	assert_eq!(*gone, Gone::Withdrawn);
 }
 
 #[test]
 fn stats_callbacks_run_outside_the_node_lock() {
 	struct Reentrant {
 		node: Node,
-		looped: std::sync::atomic::AtomicU64,
-		changed: std::sync::atomic::AtomicU64,
+		looped: AtomicU64,
+		changed: AtomicU64,
 	}
 
 	impl crate::route::Stats for Reentrant {
@@ -852,54 +720,19 @@ fn stats_callbacks_run_outside_the_node_lock() {
 	let (node, _clock) = node();
 	let stats = Arc::new(Reentrant {
 		node: node.clone(),
-		looped: std::sync::atomic::AtomicU64::new(0),
-		changed: std::sync::atomic::AtomicU64::new(0),
+		looped: AtomicU64::new(0),
+		changed: AtomicU64::new(0),
 	});
-	let relay = node
-		.connect(1, port(Role::Routing(id(7))))
-		.unwrap()
-		.with_stats(stats.clone());
-	relay.recv(Msg::Edited).unwrap();
-
+	let relay = relay(&node, 1, 7).with_stats(stats.clone());
 	// Valid route triggers `route_changed` during flush.
-	let far = id(9);
-	relay
-		.recv(Msg::Route {
-			origin: far,
-			offer: Some(Offer {
-				path: vec![
-					Hop { node: far, session: 0 },
-					Hop {
-						node: id(7),
-						session: 2,
-					},
-				]
-				.into(),
-				draining: false,
-				priority: i8::MAX,
-				cost: 2,
-				marked: false,
-			}),
-		})
-		.unwrap();
+	relay.recv(route(id(9), 7, 2)).unwrap();
 	relay.flush();
 	assert!(stats.changed.load(Ordering::Relaxed) >= 1);
 
 	// Looped claim chain mentioning `node.me().relay` triggers `refuse_looped` during `note`.
 	let scoped = publisher(&node, 2).with_stats(stats.clone());
-	announce(
-		&scoped,
-		&cast("looped"),
-		Change::Live(Claim {
-			item: Attr { epoch: 0, above: 0 },
-			cost: 0,
-			priority: i8::MAX,
-			draining: false,
-			unavailable: false,
-			chain: vec![node.me().relay],
-			marked: false,
-		}),
-	);
+	let looped = claim(|claim| claim.chain = vec![node.me().relay]);
+	announce(&scoped, &cast("looped"), looped);
 	assert!(stats.looped.load(Ordering::Relaxed) >= 1);
 }
 
@@ -907,7 +740,7 @@ fn stats_callbacks_run_outside_the_node_lock() {
 fn stats_observers_drop_outside_the_node_lock() {
 	struct Reentrant {
 		node: Node,
-		dropped: Arc<std::sync::atomic::AtomicU64>,
+		dropped: Arc<AtomicU64>,
 	}
 
 	impl crate::route::Stats for Reentrant {
@@ -923,7 +756,7 @@ fn stats_observers_drop_outside_the_node_lock() {
 	}
 
 	let (node, _clock) = node();
-	let dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
+	let dropped = Arc::new(AtomicU64::new(0));
 	let observer = || {
 		Arc::new(Reentrant {
 			node: node.clone(),
@@ -932,11 +765,7 @@ fn stats_observers_drop_outside_the_node_lock() {
 	};
 	// The stream holds the only reference, so replacing it and dropping the stream each
 	// drop an observer whose destructor locks the node.
-	let relay = node
-		.connect(1, port(Role::Routing(id(7))))
-		.unwrap()
-		.with_stats(observer())
-		.with_stats(observer());
+	let relay = relay(&node, 1, 7).with_stats(observer()).with_stats(observer());
 	assert_eq!(dropped.load(Ordering::Relaxed), 1);
 	drop(relay);
 	assert_eq!(dropped.load(Ordering::Relaxed), 2);
@@ -945,22 +774,28 @@ fn stats_observers_drop_outside_the_node_lock() {
 /// A routing neighbour asking for the whole tree, synced and ready to receive `Msg::Claims`.
 fn routing_peer(node: &Node, tag: u64, peer_id: u64) -> Stream {
 	let stream = node.connect(tag, port(Role::Routing(id(peer_id)))).unwrap();
-	let ask = Edit {
-		remove: Vec::new(),
-		add: vec![Path::empty()],
-	};
-	stream.recv(Msg::Ask(ask)).unwrap();
+	stream.recv(Msg::Ask(edit(&[], &[""]))).unwrap();
 	stream.flush();
 	// Drain initial Ask/Edited/Synced.
-	while stream.try_wire().is_some() {}
+	wire(&stream);
 	stream
 }
 
-/// Every `Msg::Claims` queued for a routing neighbour: `(origin, change_count, floor)`.
-fn claim_batches(stream: &Stream) -> Vec<(NodeName, usize, crate::route::Rev)> {
-	std::iter::from_fn(|| stream.try_wire())
+/// Every `Msg::Claims` queued for a routing neighbour: its origin, changes by path, and floor.
+fn claim_batches(stream: &Stream) -> Vec<(NodeName, BTreeMap<String, &'static str>, crate::route::Rev)> {
+	(wire(stream).into_iter())
 		.filter_map(|msg| match msg {
-			Msg::Claims { origin, changes, floor } => Some((origin, changes.len(), floor)),
+			Msg::Claims { origin, changes, floor } => {
+				let named = changes.into_iter().map(|((path, _), change)| {
+					let how = match change {
+						Change::Live(_) => "live",
+						Change::Lost => "lost",
+						Change::Ended => "ended",
+					};
+					(path.to_string(), how)
+				});
+				Some((origin, named.collect(), floor))
+			}
 			_ => None,
 		})
 		.collect()
@@ -973,44 +808,21 @@ fn own_batch_overlong_claim_only_affects_itself() {
 	let (node, _clock) = node();
 	let peer = routing_peer(&node, 1, 2);
 	let me = node.me();
+	node.own(Filing::default(), cast("bad"), live(0));
+	assert_eq!(claim_batches(&peer), [(me, [("bad".into(), "live")].into(), 1)]);
 
-	let bad = cast("bad");
-	let good = cast("good");
-	let never = cast("never");
-
-	node.own(Filing::default(), bad.clone(), live(0));
-	assert_eq!(claim_batches(&peer), vec![(me, 1, 1)]);
-
-	let overlong = Change::Live(Claim {
-		item: Attr { epoch: 0, above: 0 },
-		cost: 0,
-		priority: i8::MAX,
-		draining: false,
-		unavailable: false,
-		chain: (10..10 + crate::route::MAX_HOPS as u64)
-			.map(|n| Id::new(n).unwrap())
-			.collect(),
-		marked: false,
-	});
-	node.own_batch([
-		(Filing::default(), bad.clone(), overlong.clone()),
-		(Filing::default(), good.clone(), live(0)),
-		(Filing::default(), never, overlong),
-	]);
-
-	let msgs: Vec<_> = std::iter::from_fn(|| peer.try_wire())
-		.filter_map(|msg| match msg {
-			Msg::Claims { origin, changes, floor } => Some((origin, changes, floor)),
-			_ => None,
-		})
+	let chain: Vec<_> = (10..)
+		.take(crate::route::MAX_HOPS)
+		.map(|n| Id::new(n).unwrap())
 		.collect();
-	assert_eq!(msgs.len(), 1);
-	let (origin, changes, floor) = &msgs[0];
-	assert_eq!(*origin, me);
-	assert_eq!(*floor, 2);
-	assert_eq!(changes.len(), 2);
-	assert!(changes.iter().any(|(b, c)| *b == good && matches!(c, Change::Live(_))));
-	assert!(changes.iter().any(|(b, c)| *b == bad && *c == Change::Lost));
+	let overlong = claim(|claim| claim.chain = chain);
+	node.own_batch([
+		(Filing::default(), cast("bad"), overlong.clone()),
+		(Filing::default(), cast("good"), live(0)),
+		(Filing::default(), cast("never"), overlong),
+	]);
+	let changes = [("bad".into(), "lost"), ("good".into(), "live")];
+	assert_eq!(claim_batches(&peer), [(me, changes.into(), 2)]);
 }
 
 /// Ending a claim under `me` whose `withdraw` holds a stale copy queued under `me_marked`
@@ -1023,51 +835,35 @@ fn restate_batch_does_not_republish_copy_held_by_withdraw() {
 	let me = node.me();
 	let me_marked = NodeName { marked: true, ..me };
 	let [unmarked, marked] = [false, true].map(|marked| Filing { marked, remote: true });
-
-	let identity: Identity = "x".parse().unwrap();
-	let root: Broadcast = (Path::new("live").unwrap(), identity.clone());
-	let copy: Broadcast = (Path::new("live/sub").unwrap(), identity);
 	let claim = |above: u64, cost: u64| {
-		Change::Live(Claim {
-			item: Attr { epoch: 0, above },
-			cost,
-			priority: 0,
-			draining: false,
-			unavailable: false,
-			chain: vec![Id::new(50).unwrap()],
-			marked: false,
+		claim(|claim| {
+			claim.item.above = above;
+			claim.cost = cost;
+			claim.priority = 0;
+			claim.chain = vec![Id::new(50).unwrap()];
 		})
 	};
-
 	node.own_batch([
-		(unmarked, root.clone(), claim(0, 1)),
-		(marked, copy.clone(), claim(1, 1)),
+		(unmarked, cast("live"), claim(0, 1)),
+		(marked, cast("live/sub"), claim(1, 1)),
 	]);
-	let _ = claim_batches(&peer);
+	claim_batches(&peer);
 
-	// Ending `root` on `me` holds `copy` on `me_marked` via `withdraw`; the queued cost
-	// update for `copy` in the same batch must not resurrect it as `Live`.
+	// Ending the root on `me` holds the copy on `me_marked` via `withdraw`; the queued cost
+	// update for the copy in the same batch must not resurrect it as `Live`.
 	node.own_batch([
-		(unmarked, root.clone(), Change::Ended),
-		(marked, copy.clone(), claim(1, 5)),
+		(unmarked, cast("live"), Change::Ended),
+		(marked, cast("live/sub"), claim(1, 5)),
 	]);
-
-	let msgs: Vec<_> = std::iter::from_fn(|| peer.try_wire())
-		.filter_map(|msg| match msg {
-			Msg::Claims { origin, changes, .. } => Some((origin, changes)),
-			_ => None,
-		})
+	let batches: Vec<_> = (claim_batches(&peer).into_iter())
+		.map(|(origin, changes, _)| (origin, changes))
 		.collect();
-	assert_eq!(msgs.len(), 2);
-	assert_eq!(msgs[0].0, me);
-	assert!(msgs[0].1.iter().any(|(b, c)| *b == root && *c == Change::Ended));
-	assert_eq!(msgs[1].0, me_marked);
-	assert!(msgs[1].1.iter().any(|(b, c)| *b == copy && *c == Change::Ended));
-	assert!(
-		!msgs[1]
-			.1
-			.iter()
-			.any(|(b, c)| *b == copy && matches!(c, Change::Live(_)))
+	assert_eq!(
+		batches,
+		[
+			(me, [("live".into(), "ended")].into()),
+			(me_marked, [("live/sub".into(), "ended")].into()),
+		]
 	);
 }
 
@@ -1080,33 +876,21 @@ fn own_batch_opposite_direction_moves_preserve_arrival_before_departure() {
 	let peer = routing_peer(&node, 1, 2);
 	let me = node.me();
 	let me_marked = NodeName { marked: true, ..me };
-
-	let a = cast("a");
-	let b = cast("b");
-	node.own_batch([(Filing::default(), a.clone(), live(0)), (MARKED, b.clone(), live(0))]);
-	let _ = claim_batches(&peer);
-
-	node.own_batch([(MARKED, a.clone(), live(0)), (Filing::default(), b.clone(), live(0))]);
-
-	let msgs: Vec<_> = std::iter::from_fn(|| peer.try_wire())
-		.filter_map(|msg| match msg {
-			Msg::Claims { origin, changes, .. } => Some((origin, changes)),
-			_ => None,
-		})
+	let swap = |a, b| node.own_batch([(a, cast("a"), live(0)), (b, cast("b"), live(0))]);
+	swap(Filing::default(), MARKED);
+	claim_batches(&peer);
+	swap(MARKED, Filing::default());
+	let batches: Vec<_> = (claim_batches(&peer).into_iter())
+		.map(|(origin, changes, _)| (origin, changes))
 		.collect();
-	assert_eq!(msgs.len(), 3);
-	assert_eq!(msgs[0].0, me);
-	assert_eq!(msgs[0].1.len(), 1);
-	assert!(msgs[0].1.iter().any(|(x, c)| *x == b && matches!(c, Change::Live(_))));
-
-	assert_eq!(msgs[1].0, me_marked);
-	assert_eq!(msgs[1].1.len(), 2);
-	assert!(msgs[1].1.iter().any(|(x, c)| *x == a && matches!(c, Change::Live(_))));
-	assert!(msgs[1].1.iter().any(|(x, c)| *x == b && *c == Change::Lost));
-
-	assert_eq!(msgs[2].0, me);
-	assert_eq!(msgs[2].1.len(), 1);
-	assert!(msgs[2].1.iter().any(|(x, c)| *x == a && *c == Change::Lost));
+	assert_eq!(
+		batches,
+		[
+			(me, [("b".into(), "live")].into()),
+			(me_marked, [("a".into(), "live"), ("b".into(), "lost")].into()),
+			(me, [("a".into(), "lost")].into()),
+		]
+	);
 }
 
 /// A slow peer cannot replay both sides of every swap. It gets the final two
@@ -1242,6 +1026,21 @@ impl Mirror {
 	fn read_all(&mut self) {
 		self.read(usize::MAX);
 	}
+
+	/// Each copy it holds of `of`'s claims, under either identity, matches them.
+	fn assert_copies(&self, of: &Node) {
+		let me = of.me();
+		let state = of.lock();
+		for origin in [me, NodeName { marked: true, ..me }] {
+			let (_, claims) = state.router.own_as(origin);
+			let mut held = false;
+			for (_, _, copy) in self.router.copies().into_iter().filter(|(id, _, _)| *id == origin) {
+				assert_eq!(*copy, claims, "{origin:?}");
+				held = true;
+			}
+			assert!(claims.is_empty() || held, "{origin:?}: no copy");
+		}
+	}
 }
 
 /// Change a random handful of `names`, filed at random, as the origin's own claims.
@@ -1264,6 +1063,30 @@ fn churn(node: &Node, rng: &mut Rng, names: &[Broadcast], epoch: u64) {
 	node.own_batch(batch);
 }
 
+/// How many claims churn.
+const LIVE: usize = 40;
+
+/// The node's own claims churn while `mirror` reads nothing for a long while, then now and then a
+/// little, then the rest. At most `bound` messages are ever pending.
+fn unread_churn(node: &Node, mirror: &mut Mirror, seed: u64, bound: usize) {
+	mirror.read_all();
+	let names: Vec<Broadcast> = (0..LIVE).map(|i| cast(&format!("feed/{i}"))).collect();
+	let mut rng = Rng(seed);
+	for round in 0..2_000 {
+		churn(node, &mut rng, &names, round);
+		// Claims announced and withdrawn while unread are never sent.
+		let fleeting: Vec<_> = (0..4).map(|i| cast(&format!("fleeting/{round}/{i}"))).collect();
+		node.own_batch(fleeting.iter().map(|b| (Filing::default(), b.clone(), live(0))));
+		node.own_batch(fleeting.iter().map(|b| (Filing::default(), b.clone(), Change::Ended)));
+		let pending = mirror.stream.pending();
+		assert!(pending <= bound, "round {round}: {pending} pending");
+		if round >= 1_000 && rng.below(10) == 0 {
+			mirror.read(rng.below(4) as usize);
+		}
+	}
+	mirror.read_all();
+}
+
 /// A routing neighbour that stops reading while the origin's own claims churn, moving
 /// between its two identities, is left at most a delta as large as the table, and once it
 /// reads, it takes every message and ends with the origin's claims.
@@ -1271,40 +1094,9 @@ fn churn(node: &Node, rng: &mut Rng, names: &[Broadcast], epoch: u64) {
 fn unread_routing_churn_stays_bounded_and_converges() {
 	let (node, _clock) = node();
 	let mut mirror = Mirror::routing(&node, 1, 2);
-	mirror.read_all();
-	let me = node.me();
-	let me_marked = NodeName { marked: true, ..me };
-
-	const LIVE: usize = 40;
-	let names: Vec<Broadcast> = (0..LIVE).map(|i| cast(&format!("feed/{i}"))).collect();
-	let mut rng = Rng(7);
-	for round in 0..2_000 {
-		churn(&node, &mut rng, &names, round);
-		// Claims announced and withdrawn while unread are never sent.
-		let fleeting: Vec<_> = (0..4).map(|i| cast(&format!("fleeting/{round}/{i}"))).collect();
-		node.own_batch(fleeting.iter().map(|b| (Filing::default(), b.clone(), live(0))));
-		node.own_batch(fleeting.iter().map(|b| (Filing::default(), b.clone(), Change::Ended)));
-		// Each claim is pending at most once per identity, beside each identity's route.
-		let pending = mirror.stream.pending();
-		assert!(pending <= 2 * (LIVE + 1) + RAW, "round {round}: {pending} pending");
-		// It reads nothing for a long while, then now and then a little.
-		if round >= 1_000 && rng.below(10) == 0 {
-			mirror.read(rng.below(4) as usize);
-		}
-	}
-	mirror.read_all();
-	let state = node.lock();
-	for origin in [me, me_marked] {
-		let (_, claims) = state.router.own_as(origin);
-		let copies: Vec<_> = (mirror.router.copies().into_iter())
-			.filter(|(id, _, _)| *id == origin)
-			.map(|(_, _, items)| items.clone())
-			.collect();
-		assert!(!copies.is_empty(), "{origin:?}: no copy");
-		for copy in copies {
-			assert_eq!(copy, claims, "{origin:?}");
-		}
-	}
+	// Each claim is pending at most once per identity, beside each identity's route.
+	unread_churn(&node, &mut mirror, 7, 2 * (LIVE + 1) + RAW);
+	mirror.assert_copies(&node);
 }
 
 /// A scoped neighbour that stops reading while the origin's own claims churn is left at
@@ -1313,23 +1105,7 @@ fn unread_routing_churn_stays_bounded_and_converges() {
 fn unread_scoped_churn_stays_bounded_and_converges() {
 	let (node, _clock) = node();
 	let mut mirror = Mirror::scoped(&node, 1, 2);
-	mirror.read_all();
-
-	const LIVE: usize = 40;
-	let names: Vec<Broadcast> = (0..LIVE).map(|i| cast(&format!("feed/{i}"))).collect();
-	let mut rng = Rng(11);
-	for round in 0..2_000 {
-		churn(&node, &mut rng, &names, round);
-		let fleeting: Vec<_> = (0..4).map(|i| cast(&format!("fleeting/{round}/{i}"))).collect();
-		node.own_batch(fleeting.iter().map(|b| (Filing::default(), b.clone(), live(0))));
-		node.own_batch(fleeting.iter().map(|b| (Filing::default(), b.clone(), Change::Ended)));
-		let pending = mirror.stream.pending();
-		assert!(pending <= LIVE + RAW, "round {round}: {pending} pending");
-		if round >= 1_000 && rng.below(10) == 0 {
-			mirror.read(rng.below(4) as usize);
-		}
-	}
-	mirror.read_all();
+	unread_churn(&node, &mut mirror, 11, LIVE + RAW);
 	let state = node.lock();
 	let shown = |shown: &BTreeMap<(Identity, Path), crate::route::Shown<Attr>>| -> BTreeMap<_, _> {
 		(shown.iter())
@@ -1399,23 +1175,6 @@ fn unread_routing_neighbour_reconnect_churn_stays_bounded() {
 		(near, away)
 	};
 
-	// Each copy the neighbour holds of the far node's claims matches them.
-	let converged = |mirror: &Mirror| {
-		let far_id = far.me();
-		let state = far.lock();
-		for origin in [far_id, NodeName { marked: true, ..far_id }] {
-			let (_, claims) = state.router.own_as(origin);
-			let copies: Vec<_> = (mirror.router.copies().into_iter())
-				.filter(|(id, _, _)| *id == origin)
-				.map(|(_, _, items)| items.clone())
-				.collect();
-			assert!(claims.is_empty() || !copies.is_empty(), "{origin:?}: no copy");
-			for copy in copies {
-				assert_eq!(copy, claims, "{origin:?}");
-			}
-		}
-	};
-
 	const LIVE: usize = 20;
 	let names: Vec<Broadcast> = (0..LIVE).map(|i| cast(&format!("far/{i}"))).collect();
 	let mut rng = Rng(13);
@@ -1448,7 +1207,7 @@ fn unread_routing_neighbour_reconnect_churn_stays_bounded() {
 			150..300 => {}
 			_ if rng.below(3) == 0 => {
 				mirror.read_all();
-				converged(&mirror);
+				mirror.assert_copies(&far);
 			}
 			_ => {}
 		}
@@ -1461,7 +1220,7 @@ fn unread_routing_neighbour_reconnect_churn_stays_bounded() {
 		mirror.draining,
 		mirror.ended
 	);
-	converged(&mirror);
+	mirror.assert_copies(&far);
 }
 
 #[test]
@@ -1476,18 +1235,12 @@ fn independent_watches_share_split_horizon() {
 	assert!(told(&second).is_empty());
 	assert_eq!(told(&other), [("a".into(), true)]);
 	first.finished();
-	assert_eq!(
-		node.poll_forward(1, None, &cast("a"), &kio::Waiter::noop()),
-		Poll::Ready(None)
-	);
+	assert_eq!(follow(&node, 1, None, "a"), Poll::Ready(None));
 	drop(first);
 	announce(&sending, &cast("b"), live(2));
 	assert!(told(&second).is_empty());
 	assert_eq!(told(&other), [("b".into(), true)]);
-	assert_eq!(
-		node.poll_forward(1, None, &cast("b"), &kio::Waiter::noop()),
-		Poll::Ready(None)
-	);
+	assert_eq!(follow(&node, 1, None, "b"), Poll::Ready(None));
 	// Even when every watch on that session has closed, its retained claims
 	// must not be echoed as unavailable to a new watch on the same session.
 	drop(second);
@@ -1502,12 +1255,7 @@ fn independent_watches_share_split_horizon() {
 fn a_finished_peer_is_still_answered() {
 	let (node, _) = node();
 	let peer = publisher(&node, 1);
-	let add = vec![Path::empty()];
-	peer.recv(Msg::Ask(Edit {
-		remove: Vec::new(),
-		add,
-	}))
-	.unwrap();
+	peer.recv(Msg::Ask(edit(&[], &[""]))).unwrap();
 	let other = publisher(&node, 2);
 	let reader = viewer(&node, 3);
 	announce(&other, &cast("theirs"), live(1));
@@ -1518,8 +1266,7 @@ fn a_finished_peer_is_still_answered() {
 	assert_eq!(confirm(&peer), 2);
 	announce(&peer, &cast("unserved"), live(1));
 
-	let how = Arc::new(AtomicU8::new(Left::HELD));
-	peer.orphan(node.me(), &cast("kept"), Box::new(Left(how.clone())));
+	let left = orphan(&node, &peer, "kept");
 	peer.retract();
 	assert!(serves(&peer).is_empty(), "it serves nothing more");
 	assert!(told(&peer).is_empty(), "nothing it holds changed");
@@ -1529,16 +1276,12 @@ fn a_finished_peer_is_still_answered() {
 	// Another session takes over what it left behind, which it is now told of.
 	announce(&other, &cast("kept"), live(1));
 	confirm(&other);
-	assert_eq!(how.load(Ordering::Relaxed), Left::MOVED);
+	assert_eq!(left.load(Ordering::Relaxed), Left::MOVED);
 	announce(&other, &cast("later"), live(1));
 	assert_eq!(told(&peer), [("kept".into(), true), ("later".into(), true)]);
 
 	// A narrowed grant ends what it no longer shows.
-	peer.reshape(Edit {
-		remove: vec![Path::empty()],
-		add: vec![Path::new("later").unwrap()],
-	})
-	.unwrap();
+	peer.reshape(edit(&[""], &["later"])).unwrap();
 	assert_eq!(told(&peer), [("kept".into(), false), ("theirs".into(), false)]);
 }
 
@@ -1598,11 +1341,7 @@ fn an_ask_is_answered_under_constant_change() {
 		let (node, _) = node();
 		node.own_batch((0..40).map(|i| (Filing::default(), cast(&format!("a/{i}")), live(0))));
 		let reader = publisher(&node, 1);
-		let ask = Edit {
-			remove: Vec::new(),
-			add: vec![Path::empty()],
-		};
-		reader.recv(Msg::Ask(ask)).unwrap();
+		reader.recv(Msg::Ask(edit(&[], &[""]))).unwrap();
 		node.lock().queues[&reader.key].lock().step = Some(4);
 		let mut held = BTreeSet::new();
 		for read in 1.. {
@@ -1654,7 +1393,7 @@ fn claims_above_a_prefix_count_unread() {
 	};
 	reader.recv(Msg::Ask(ask)).unwrap();
 	reader.flush();
-	while reader.try_wire().is_some() {}
+	wire(&reader);
 	let (woken, waiter) = flag();
 	assert!(reader.poll_broader(0, &waiter).is_pending());
 	node.own(Filing::default(), cast("a"), live(0));
@@ -1803,13 +1542,9 @@ fn a_reshape_keeps_its_place_in_the_queue() {
 		let (node, _) = node();
 		let reader = viewer(&node, 1);
 		node.lock().queues[&reader.key].lock().eager = eager;
-		while reader.try_wire().is_some() {}
+		wire(&reader);
 		node.own(Filing::default(), cast("a/x"), live(0));
 		node.own(Filing::default(), cast("a/y"), live(0));
-		let edit = |remove: &[&str], add: &[&str]| Edit {
-			remove: remove.iter().map(|path| Path::new(path).unwrap()).collect(),
-			add: add.iter().map(|path| Path::new(path).unwrap()).collect(),
-		};
 		// The peer's edit, still unread, then a reshape of what it asks for, then another edit.
 		reader.recv(Msg::Ask(edit(&[""], &["a", "b"]))).unwrap();
 		node.own(Filing::default(), cast("b/y"), live(0));
@@ -1817,7 +1552,7 @@ fn a_reshape_keeps_its_place_in_the_queue() {
 		node.own(Filing::default(), cast("a/x/z"), live(0));
 		reader.recv(Msg::Ask(edit(&["b"], &[]))).unwrap();
 		reader.flush();
-		std::iter::from_fn(|| reader.try_wire())
+		(wire(&reader).into_iter())
 			.flat_map(|msg| match msg {
 				Msg::Announce { changes } => (changes.iter())
 					.map(|((path, _), change)| format!("{path} {}", matches!(change, Change::Live(_))))

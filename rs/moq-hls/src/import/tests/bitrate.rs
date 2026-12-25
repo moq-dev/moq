@@ -6,7 +6,7 @@ use super::*;
 #[tokio::test(start_paused = true)]
 async fn a_variant_bandwidth_declares_no_bitrate() {
 	for audio in [false, true] {
-		let dir = tempfile::tempdir().unwrap();
+		let files = Files::new();
 		let (group, attribute) = match audio {
 			true => (
 				"#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"English\",DEFAULT=YES,URI=\"aud.m3u8\"\n",
@@ -21,9 +21,11 @@ async fn a_variant_bandwidth_declares_no_bitrate() {
 		);
 		let (resource, playlist) = recording(4, false);
 		for path in ["high", "low", "aud"] {
-			std::fs::write(dir.path().join(format!("{path}.m3u8")), &playlist).unwrap();
+			files.write(&format!("{path}.m3u8"), &playlist);
 		}
-		let (mut import, catalog) = write_import(dir.path(), &resource, &master);
+		files.write("media.mp4", resource);
+		files.write("master.m3u8", master);
+		let (mut import, catalog, _) = import(files.url("master.m3u8"), false);
 		import.init().await.unwrap();
 		let snapshot = catalog.snapshot();
 		let bitrates: Vec<_> = snapshot.video.renditions.values().map(|video| video.bitrate).collect();

@@ -1,85 +1,14 @@
-//! One script on each router under comparison: the multicast epic's prototype and
-//! [`relay::Router`], the router that ships.
+//! One script on a mesh of [`relay::Router`]s.
 //!
-//! A [`Lab`] builds the same mesh on each, applies one change at a time, and
-//! delivers in rounds: every message queued when a round starts crosses its link
-//! in that round, so a round is one hop of delay. After each delivery it follows
-//! every relay's next hops, and after each round it counts the relays whose route
-//! does not lead to the publisher and those with no route while a path exists.
-//! `benchmark_route_rules` prints the table; the tests pin what it shows.
+//! A [`Lab`] builds a mesh, applies one change at a time, and delivers in rounds: every
+//! message queued when a round starts crosses its link in that round, so a round is one
+//! hop of delay.
 
 use std::collections::BTreeSet;
 
-use super::multi::{Broadcast, MultiSim, Tie, Tune};
+use super::multi::{self, Tie};
 use super::multicast::RelaySim;
 use super::*;
-
-/// A router under comparison: the multicast epic's prototype, or its production router.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Arm {
-	Multi(Tune),
-	/// [`relay::Router`]: the rule [`Self::KEPT`] measures, as it ships, its readers
-	/// showing a lost claim unavailable for this long before offline.
-	Relay(Duration),
-}
-
-impl Arm {
-	/// The epic's rule with what the bake-off found worth adding.
-	pub const TUNED: Self = Self::Multi(Tune {
-		floor: true,
-		batch: true,
-		claimed: false,
-		epoch: false,
-	});
-	/// [`Self::TUNED`], with no route to a node with nothing to announce and the floor kept per pair of relays: what the bake-off recommended
-	/// while a Node ID carried a Start. The router keys its floors by Relay ID alone.
-	pub const KEPT: Self = Self::Multi(Self::TUNE);
-	/// The prototype's settings under [`Self::KEPT`]: floor, epoch, batch, and claimed.
-	pub const TUNE: Tune = Tune {
-		floor: true,
-		batch: true,
-		claimed: true,
-		epoch: true,
-	};
-
-	/// The production router as it ships.
-	pub const RELAY: Self = Self::Relay(relay::debounce(HOP));
-
-	pub fn name(self) -> String {
-		let tune = match self {
-			Self::Multi(tune) => tune,
-			Self::Relay(debounce) if debounce.is_zero() => return "relay-undebounced".into(),
-			Self::Relay(_) => return "relay".into(),
-		};
-		let parts = [
-			(tune.floor, "+floor"),
-			(tune.batch, "+batch"),
-			(tune.claimed, "+claimed"),
-			(tune.epoch, "+epoch"),
-		];
-		(parts.into_iter().filter(|(on, _)| *on)).fold("multi".to_string(), |name, (_, part)| name + part)
-	}
-
-	fn net(self, nodes: usize) -> Box<dyn Net> {
-		match self {
-			Self::Multi(tune) => Box::new(MultiSim::new(tune, nodes)),
-			Self::Relay(debounce) => Box::new(RelaySim::new(nodes, debounce)),
-		}
-	}
-}
-
-/// What the routers retain, summed over every node.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Held {
-	/// Routes selected: one per forwarding node.
-	pub routes: usize,
-	/// Routes heard, one per neighbour offering one, selected or not.
-	pub offers: usize,
-	/// Claims, in every copy a node keeps.
-	pub claims: usize,
-	/// What waits on another node: dead hops.
-	pub pending: usize,
-}
 
 /// What readers were shown that the publishers never did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -90,25 +19,15 @@ pub(super) struct Faults {
 	pub revivals: usize,
 }
 
-/// The rules compared, in the report's order.
-pub(super) const COMPARED: [Arm; 2] = [Arm::KEPT, Arm::RELAY];
-
-/// A queue of messages from one node to another.
-pub(super) type Chan = (Node, Node);
-
-/// What a router sent and showed so far.
+/// What the routers sent and showed so far.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Sent {
 	/// Route messages of every kind.
 	pub msgs: usize,
-	/// Routes those messages name.
-	pub items: usize,
 	/// Claims sent, each once per session it crossed.
 	pub claims: usize,
 	/// Claims a reader saw go offline: its relay let go of their route.
 	pub offline: usize,
-	/// Claims a reader saw turn unavailable: its relay holds their route.
-	pub unavailable: usize,
 	/// Claims a reader saw start.
 	pub starts: usize,
 }
@@ -119,161 +38,43 @@ impl std::ops::Sub for Sent {
 	fn sub(self, was: Self) -> Self {
 		Self {
 			msgs: self.msgs - was.msgs,
-			items: self.items - was.items,
 			claims: self.claims - was.claims,
 			offline: self.offline - was.offline,
-			unavailable: self.unavailable - was.unavailable,
 			starts: self.starts - was.starts,
 		}
 	}
 }
 
-/// A simulated network either router runs in.
-pub(super) trait Net {
-	/// `node` passes on no route it learned, like a client.
-	fn client(&mut self, node: Node);
+impl RelaySim {
+	/// Configure a link between peers and open it.
 	fn join(&mut self, a: Node, b: Node, cost: Metric) {
 		self.link(a, b, cost, Tie::Peer);
 	}
-	/// Configure a link and open it.
-	fn link(&mut self, a: Node, b: Node, cost: Metric, tie: Tie);
-	/// `node` sends GOAWAY on every session.
-	fn goaway(&mut self, node: Node);
-	fn open(&mut self, a: Node, b: Node);
-	fn close(&mut self, a: Node, b: Node);
+
 	/// The process at `node` is gone: nothing more passes between it and `peer`,
 	/// either way, though `peer` has yet to notice.
-	fn mute(&mut self, node: Node, peer: Node);
-	/// `peer` notices its session to `node` closed. `node`, which is gone, does nothing.
-	fn sever(&mut self, node: Node, peer: Node);
-	/// `node` restarts with no sessions and no state.
-	fn reset(&mut self, node: Node);
-	fn publish(&mut self, node: Node, id: Id);
-	fn claim(&mut self, node: Node, claim: &str, live: bool);
-	/// The queues with something to deliver, and how much.
-	fn ready(&self) -> Vec<(Chan, usize)>;
-	fn step(&mut self, chan: Chan);
-	/// Send what the changes since the last round left batched, before the next
-	/// round delivers.
-	fn flush(&mut self) {}
-	/// One hop of delay passes. Whether a timer still runs.
-	fn tick(&mut self) -> bool {
-		false
-	}
-	/// The nodes a request from `from` for publisher `id` visits, and whether it
-	/// ended at the publisher: `None` with no route. A chain longer than the network
-	/// loops.
-	fn chase(&self, from: Node, id: Id) -> Option<(Vec<Node>, bool)>;
-	fn showing(&self, node: Node, id: Id, claim: &str) -> Option<bool>;
-	fn sent(&self) -> Sent;
-	fn held(&self) -> Held;
-	/// The session floors `nodes` keep, where the rule keeps any.
-	fn floors(&self, _nodes: &[Node]) -> usize {
-		0
-	}
-	fn faults(&self) -> Faults;
-}
-
-pub(super) fn tally(kinds: impl Iterator<Item = Kind>) -> (usize, usize, usize) {
-	let (mut offline, mut unavailable, mut starts) = (0, 0, 0);
-	for kind in kinds {
-		match kind {
-			Kind::Offline => offline += 1,
-			Kind::Unavailable => unavailable += 1,
-			Kind::Start => starts += 1,
-			_ => {}
-		}
-	}
-	(offline, unavailable, starts)
-}
-
-impl Net for MultiSim {
-	fn client(&mut self, node: Node) {
-		MultiSim::client(self, node);
-	}
-
-	fn link(&mut self, a: Node, b: Node, cost: Metric, tie: Tie) {
-		MultiSim::link(self, a, b, cost, tie);
-	}
-
-	fn goaway(&mut self, node: Node) {
-		MultiSim::goaway(self, node);
-	}
-
-	fn open(&mut self, a: Node, b: Node) {
-		MultiSim::open(self, a, b);
-	}
-
-	fn close(&mut self, a: Node, b: Node) {
-		MultiSim::close(self, a, b);
-	}
-
 	fn mute(&mut self, node: Node, peer: Node) {
 		self.hold(node, peer);
 		self.hold(peer, node);
 	}
 
-	fn sever(&mut self, node: Node, peer: Node) {
-		MultiSim::sever(self, node, peer);
+	/// Whether `node` shows `id`'s claim, and as available.
+	pub(super) fn showing(&self, node: Node, id: Id, claim: &str) -> Option<bool> {
+		let shown = self.router(node)?.shown().get(&(id, p(claim)))?;
+		Some(shown.available)
 	}
 
-	fn reset(&mut self, node: Node) {
-		MultiSim::reset(self, node);
-	}
-
-	fn publish(&mut self, node: Node, id: Id) {
-		MultiSim::publish(self, node, id);
-	}
-
-	fn claim(&mut self, node: Node, claim: &str, live: bool) {
-		MultiSim::claim(self, node, claim, live);
-	}
-
-	fn ready(&self) -> Vec<(Chan, usize)> {
-		MultiSim::ready(self)
-	}
-
-	fn step(&mut self, (from, to): Chan) {
-		self.deliver(from, to);
-	}
-
-	fn tick(&mut self) -> bool {
-		self.flush();
-		false
-	}
-
-	fn chase(&self, from: Node, id: Id) -> Option<(Vec<Node>, bool)> {
-		MultiSim::chase(self, from, &(id, p(&Mesh::claim(0))))
-	}
-
-	fn showing(&self, node: Node, id: Id, claim: &str) -> Option<bool> {
-		let broadcast: Broadcast = (id, p(claim));
-		self.router(node)?.shown(&broadcast)
-	}
-
-	fn sent(&self) -> Sent {
-		let (offline, unavailable, starts) = tally(self.events.iter().map(|event| event.kind));
+	fn tally(&self) -> Sent {
+		let count = |kind| self.events.iter().filter(|event| event.kind == kind).count();
 		Sent {
 			msgs: self.stats.route_msgs,
-			items: self.stats.route_items,
 			claims: self.stats.claim_items,
-			offline,
-			unavailable,
-			starts,
+			offline: count(Kind::Offline),
+			starts: count(Kind::Start),
 		}
 	}
 
-	fn held(&self) -> Held {
-		let kept = self.kept();
-		Held {
-			routes: kept.used,
-			offers: kept.routes,
-			claims: kept.items + kept.heard + kept.foreign,
-			pending: kept.pending,
-		}
-	}
-
-	fn faults(&self) -> Faults {
+	pub(super) fn faults(&self) -> Faults {
 		Faults {
 			false_ends: multi::false_ends(&self.events),
 			revivals: multi::revivals(&self.events),
@@ -295,8 +96,8 @@ pub(super) struct Mesh {
 }
 
 impl Mesh {
-	/// A deterministic cheapest-path tree, shared by every rule when choosing
-	/// which link or transit relay to fail. Ties use the next relay's number.
+	/// A deterministic cheapest-path tree, to choose which link or transit
+	/// relay to fail. Ties use the next relay's number.
 	pub fn tree(&self) -> Vec<Option<Node>> {
 		let home = self.homes[0];
 		let mut best = vec![None; self.relays];
@@ -398,22 +199,20 @@ enum Walk {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Cost {
 	pub sent: Sent,
-	/// Hops of delay until nothing was left to deliver.
-	pub rounds: usize,
-	/// Deliveries after which some relay's next hops led round a loop.
+	/// Deliveries after which some relay's next hops led round a loop, on a [`Lab`] that
+	/// [watches](Lab::watch) for them.
 	pub loops: usize,
-	/// Relays, summed over rounds, whose route did not lead to the publisher.
-	pub stale: usize,
-	/// Relays, summed over rounds, with no route while a path to the publisher existed.
-	pub dark: usize,
-	/// Hops of delay until every relay's route led to the publisher for good.
-	pub right: usize,
+	/// Hops of delay so far.
+	rounds: usize,
+	/// Hops of delay until every relay's requests reach the publisher for good, on a
+	/// [`Lab`] that watches.
+	reroute: usize,
 	/// Whether it settled at all.
 	pub settled: bool,
 }
 
 pub(super) struct Lab {
-	pub net: Box<dyn Net>,
+	pub net: RelaySim,
 	pub mesh: Mesh,
 	/// Open links, relay to relay and publisher to relay.
 	up: BTreeSet<(Node, Node)>,
@@ -421,13 +220,11 @@ pub(super) struct Lab {
 	linked: BTreeSet<(Node, Node)>,
 	down: BTreeSet<Node>,
 	order: XorShift,
-	/// The order a dying relay's neighbours notice in: its own, so every rule sees the
-	/// same failure whatever it sent before.
+	/// The order a dying relay's neighbours notice in.
 	notice: XorShift,
 	cost: Cost,
-	/// Look for loops once a round rather than after every delivery, on meshes too
-	/// large to walk that often.
-	pub coarse: bool,
+	/// Look for loops after every delivery.
+	pub watch: bool,
 }
 
 fn pair(a: Node, b: Node) -> (Node, Node) {
@@ -435,15 +232,15 @@ fn pair(a: Node, b: Node) -> (Node, Node) {
 }
 
 impl Lab {
-	/// Build `mesh` on `rule`'s router, with every publisher announcing, and let it settle.
-	pub fn new(arm: impl Into<Arm>, mesh: &Mesh) -> Self {
-		Self::with(arm.into().net(mesh.relays + mesh.homes.len()), mesh)
+	/// Build `mesh`, with every publisher announcing, and let it settle.
+	pub fn new(mesh: &Mesh) -> Self {
+		Self::with(relay::debounce(HOP), mesh)
 	}
 
-	/// Build `mesh` on `net`, with a node for every relay and publisher.
-	pub fn with(net: Box<dyn Net>, mesh: &Mesh) -> Self {
+	/// The same with readers that show a lost claim unavailable for `debounce`.
+	pub fn with(debounce: Duration, mesh: &Mesh) -> Self {
 		let mut lab = Self {
-			net,
+			net: RelaySim::new(mesh.relays + mesh.homes.len(), debounce),
 			mesh: mesh.clone(),
 			up: BTreeSet::new(),
 			linked: BTreeSet::new(),
@@ -451,7 +248,7 @@ impl Lab {
 			order: XorShift(0x5eed_0001),
 			notice: XorShift(0x5eed_0002),
 			cost: Cost::default(),
-			coarse: false,
+			watch: false,
 		};
 		for &(a, b, cost) in &mesh.links {
 			// A tie is keyed from the relay that marks the link.
@@ -538,7 +335,7 @@ impl Lab {
 	fn walk(&self, from: Node, index: usize) -> Option<Walk> {
 		let (origin, id) = self.mesh.publisher(index);
 		let nodes = self.mesh.relays + self.mesh.homes.len();
-		let (hops, here) = self.net.chase(from, id)?;
+		let (hops, here) = self.net.chase(from, id, &p(&Mesh::claim(0)))?;
 		let mut at = from;
 		for &next in &hops {
 			if !self.is_up(at, next) || self.down.contains(&next) {
@@ -559,31 +356,29 @@ impl Lab {
 			.any(|index| (0..self.mesh.relays).any(|relay| self.walk(relay, index) == Some(Walk::Loop)))
 	}
 
-	/// Relays whose next hops loop, whose route does not lead to its publisher, and
-	/// with no route where a path exists.
-	pub fn wrong(&self) -> (usize, usize, usize) {
-		let (mut loops, mut stale, mut dark) = (0, 0, 0);
-		for index in 0..self.mesh.homes.len() {
+	/// Whether some relay's requests miss a publisher it has a path to, or go to one it
+	/// has not.
+	fn misrouted(&self) -> bool {
+		(0..self.mesh.homes.len()).any(|index| {
 			let reach = self.reach(index);
-			for relay in (0..self.mesh.relays).filter(|relay| !self.down.contains(relay)) {
-				match self.walk(relay, index) {
-					Some(Walk::Reached) => {}
-					Some(Walk::Loop) => {
-						loops += 1;
-						stale += 1;
-					}
-					Some(Walk::Broken) => stale += 1,
-					None => dark += usize::from(reach.contains(&relay)),
-				}
-			}
+			(0..self.mesh.relays)
+				.filter(|relay| !self.down.contains(relay))
+				.any(|relay| match self.walk(relay, index) {
+					Some(walk) => walk != Walk::Reached,
+					None => reach.contains(&relay),
+				})
+		})
+	}
+
+	fn note(&mut self) {
+		if self.watch && self.misrouted() {
+			self.cost.reroute = self.cost.rounds + 1;
 		}
-		(loops, stale, dark)
 	}
 
 	/// Deliver everything queued now: one hop of delay. False if nothing was and no
 	/// timer runs.
 	pub fn round(&mut self) -> bool {
-		self.net.flush();
 		let mut ready = self.net.ready();
 		if ready.is_empty() && !self.net.tick() && self.net.ready().is_empty() {
 			return false;
@@ -593,10 +388,10 @@ impl Lab {
 		for i in (1..ready.len()).rev() {
 			ready.swap(i, self.order.next(i as u64 + 1) as usize);
 		}
-		for (chan, count) in ready {
+		for ((from, to), count) in ready {
 			for _ in 0..count {
-				self.net.step(chan);
-				self.cost.loops += usize::from(!self.coarse && self.looping());
+				self.net.deliver(from, to);
+				self.cost.loops += usize::from(self.watch && self.looping());
 			}
 		}
 		if !idle {
@@ -605,17 +400,6 @@ impl Lab {
 		self.cost.rounds += 1;
 		self.note();
 		true
-	}
-
-	/// Count the relays left wrong as the latest round ends.
-	fn note(&mut self) {
-		let (loops, stale, dark) = self.wrong();
-		self.cost.loops += usize::from(self.coarse && loops > 0);
-		self.cost.stale += stale;
-		self.cost.dark += dark;
-		if stale + dark > 0 {
-			self.cost.right = self.cost.rounds + 1;
-		}
 	}
 
 	/// Deliver in rounds until nothing is left. False if that never happens.
@@ -630,13 +414,13 @@ impl Lab {
 
 	/// Apply `change`, settle, and report what that cost.
 	pub fn measure(&mut self, change: &dyn Fn(&mut Self)) -> Cost {
-		let before = self.net.sent();
+		let before = self.net.tally();
 		self.cost = Cost::default();
 		change(self);
 		// What the change left wrong before any message moved.
 		self.note();
 		self.cost.settled = self.settle();
-		self.cost.sent = self.net.sent() - before;
+		self.cost.sent = self.net.tally() - before;
 		self.cost
 	}
 
@@ -680,10 +464,7 @@ impl Lab {
 	/// Let `rounds` hops of delay pass, delivering whatever is queued in each.
 	pub fn pass(&mut self, rounds: usize) {
 		for _ in 0..rounds {
-			if !self.round() {
-				self.cost.rounds += 1;
-				self.note();
-			}
+			self.round();
 		}
 	}
 
@@ -712,18 +493,6 @@ impl Lab {
 	/// Every node `node` has an open link to.
 	pub fn links_of(&self, node: Node) -> Vec<Node> {
 		self.peers(node)
-	}
-
-	/// The hops every relay's request crosses to each publisher, summed: what the
-	/// settled routes cost to use.
-	pub fn hops(&self) -> usize {
-		(0..self.mesh.homes.len())
-			.flat_map(|index| (0..self.mesh.relays).map(move |relay| (relay, index)))
-			// Only a walk that reaches its publisher over open links is in use.
-			.filter(|&(relay, index)| self.walk(relay, index) == Some(Walk::Reached))
-			.filter_map(|(relay, index)| self.net.chase(relay, self.mesh.publisher(index).1))
-			.map(|(hops, _)| hops.len())
-			.sum()
 	}
 
 	/// `relay` starts again with no state, and its links and publishers reconnect.
@@ -768,8 +537,8 @@ impl Lab {
 		if ready.is_empty() {
 			return false;
 		}
-		let (chan, _) = ready[pick.next(ready.len() as u64) as usize];
-		self.net.step(chan);
+		let ((from, to), _) = ready[pick.next(ready.len() as u64) as usize];
+		self.net.deliver(from, to);
 		true
 	}
 
@@ -819,7 +588,7 @@ impl Lab {
 	}
 }
 
-/// The changes the report measures, in the order a case applies them.
+/// The changes [`run`] makes, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Change {
 	/// A publisher joins and announces its claims.
@@ -848,37 +617,18 @@ pub(super) enum Change {
 	Withdraw,
 }
 
-impl Change {
-	pub fn as_str(self) -> &'static str {
-		match self {
-			Self::Arrive => "publisher_arrives",
-			Self::Detour => "link_down_detour",
-			Self::Shortcut => "link_up_shortcut",
-			Self::Cut => "link_down_cut",
-			Self::Mend => "link_up_mend",
-			Self::Transit => "transit_relay_dies",
-			Self::Restart => "relay_restarts",
-			Self::Home => "home_relay_dies",
-			Self::Leave => "publisher_leaves",
-			Self::Rejoin => "publisher_rejoins",
-			Self::Move => "publisher_moves",
-			Self::Withdraw => "claim_withdrawn",
-		}
-	}
-}
-
-/// Run every change on `mesh` under `rule`, each from a settled mesh, checking the
-/// mesh is right whenever it settles.
-pub(super) fn run(arm: impl Into<Arm>, mesh: &Mesh) -> Vec<(Change, Cost)> {
-	let rule: Arm = arm.into();
+/// Run every change on `mesh`, each from a settled mesh, checking the mesh is right
+/// whenever it settles.
+pub(super) fn run(mesh: &Mesh) -> Vec<(Change, Cost)> {
 	let mut out = Vec::new();
-	let mut lab = Lab::new(rule, mesh);
+	let mut lab = Lab::new(mesh);
+	lab.watch = true;
 	let tree = mesh.tree();
 	let mut apply = |lab: &mut Lab, change: Change, apply: &dyn Fn(&mut Lab)| {
 		let cost = lab.measure(apply);
-		assert!(cost.settled, "{}: {change:?} never settles on {mesh:?}", rule.name());
+		assert!(cost.settled, "{change:?} never settles on {mesh:?}");
 		if let Err(err) = lab.check() {
-			panic!("{}: after {change:?} on {mesh:?}: {err}", rule.name());
+			panic!("after {change:?} on {mesh:?}: {err}");
 		}
 		out.push((change, cost));
 	};
@@ -948,28 +698,13 @@ pub(super) fn run(arm: impl Into<Arm>, mesh: &Mesh) -> Vec<(Change, Cost)> {
 	out
 }
 
-/// What random churn showed, summed over its cases.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Churn {
-	pub steps: usize,
-	/// Steps after which some relay's next hops led round a loop.
-	pub loops: usize,
-	/// Relays, summed over steps, whose route did not lead to the publisher.
-	pub stale: usize,
-	/// Relays, summed over steps, with no route while a path to the publisher existed.
-	pub dark: usize,
-	pub sent: Sent,
-}
-
-/// The script behind `sweep_no_route_outgrows_a_loop_free_path`, on either router:
-/// random meshes of three to five relays where links flap, the publisher's most of
-/// all, relays restart, and every message is delivered in a random order. Each rule
-/// sees the same meshes and the same changes at the same steps. Once the churn
+/// Random meshes of three to five relays where links flap, the publisher's most of all,
+/// relays restart, and every message is delivered in a random order. Once the churn
 /// stops the mesh must settle and be right. With `two_homes` the publisher also
-/// joins a second relay, and its flaps pick either link.
-pub(super) fn churn(arm: impl Into<Arm>, cases: std::ops::Range<usize>, two_homes: bool) -> Churn {
-	let rule: Arm = arm.into();
-	let mut total = Churn::default();
+/// joins a second relay, and its flaps pick either link. Returns what the routers sent
+/// from each settled mesh to the next.
+pub(super) fn churn(cases: std::ops::Range<usize>, two_homes: bool) -> Sent {
+	let mut total = Sent::default();
 	for case in cases {
 		let mut script = XorShift(0x0bad_c0de + case as u64 * 0x9e37_79b9);
 		let mut pick = XorShift(0x5eed_0002 + case as u64);
@@ -989,7 +724,7 @@ pub(super) fn churn(arm: impl Into<Arm>, cases: std::ops::Range<usize>, two_home
 			homes: vec![script.next(relays as u64) as usize],
 			claims: 2,
 		};
-		let mut lab = Lab::new(rule, &mesh);
+		let mut lab = Lab::new(&mesh);
 		let (node, _) = mesh.publisher(0);
 		let mut homes = vec![mesh.homes[0]];
 		if two_homes {
@@ -997,8 +732,8 @@ pub(super) fn churn(arm: impl Into<Arm>, cases: std::ops::Range<usize>, two_home
 			lab.attach(node, homes[1]);
 			assert!(lab.settle());
 		}
-		let before = lab.net.sent();
-		for _ in 0..300 {
+		let before = lab.net.tally();
+		for step in 0..300 {
 			match script.next(40) {
 				0 | 1 => {
 					let (a, b) = match script.chance(60) {
@@ -1024,78 +759,31 @@ pub(super) fn churn(arm: impl Into<Arm>, cases: std::ops::Range<usize>, two_home
 				}
 			}
 			// A step is one delivery, so a hop of delay is several of them.
-			if total.steps % 8 == 7 {
+			if step % 8 == 7 {
 				lab.net.tick();
 			}
-			let (loops, stale, dark) = lab.wrong();
-			total.steps += 1;
-			total.loops += usize::from(loops > 0);
-			total.stale += stale;
-			total.dark += dark;
 		}
-		assert!(lab.settle(), "{}: case {case} never settles on {mesh:?}", rule.name());
+		assert!(lab.settle(), "case {case} never settles on {mesh:?}");
 		if let Err(err) = lab.check() {
-			panic!("{}: case {case} on {mesh:?}: {err}", rule.name());
+			panic!("case {case} on {mesh:?}: {err}");
 		}
-		let sent = lab.net.sent() - before;
-		total.sent = Sent {
-			msgs: total.sent.msgs + sent.msgs,
-			items: total.sent.items + sent.items,
-			claims: total.sent.claims + sent.claims,
-			offline: total.sent.offline + sent.offline,
-			unavailable: total.sent.unavailable + sent.unavailable,
-			starts: total.sent.starts + sent.starts,
-		};
+		let sent = lab.net.tally() - before;
+		total.msgs += sent.msgs;
+		total.claims += sent.claims;
+		total.offline += sent.offline;
+		total.starts += sent.starts;
 	}
 	total
-}
-
-/// Loops, stale routes, and messages under the same churn, per rule.
-#[test]
-#[ignore = "a benchmark; Nightly reports it"]
-fn benchmark_route_churn() {
-	// Nightly's report reads stdout and keeps the columns it has a unit for, so the
-	// message counts go there and the whole table to stderr. A claim sent is one
-	// message on the wire.
-	println!("rule,route_messages,claim_messages");
-	eprintln!("rule,steps,loops,stale,dark,msgs,items,claims,offline,unavailable");
-	for rule in COMPARED {
-		let churn = churn(rule, 0..400, false);
-		let (rule, steps, sent) = (rule.name(), churn.steps, churn.sent);
-		println!("{rule},{},{}", sent.msgs, sent.claims);
-		eprintln!(
-			"{rule},{steps},{},{},{},{},{},{},{},{}",
-			churn.loops, churn.stale, churn.dark, sent.msgs, sent.items, sent.claims, sent.offline, sent.unavailable,
-		);
-	}
-}
-
-/// The same churn with the publisher on two relays: what keeping its other link
-/// usable while one flaps costs, per rule.
-#[test]
-#[ignore = "a benchmark; Nightly reports it"]
-fn benchmark_route_churn_two_homes() {
-	println!("rule,homes,route_messages,claim_messages");
-	eprintln!("rule,steps,loops,stale,dark,msgs,items,claims,offline,unavailable");
-	for rule in COMPARED {
-		let churn = churn(rule, 0..400, true);
-		let (rule, steps, sent) = (rule.name(), churn.steps, churn.sent);
-		println!("{rule},2,{},{}", sent.msgs, sent.claims);
-		eprintln!(
-			"{rule},{steps},{},{},{},{},{},{},{},{}",
-			churn.loops, churn.stale, churn.dark, sent.msgs, sent.items, sent.claims, sent.offline, sent.unavailable,
-		);
-	}
 }
 
 /// Every change settles, and loops no request unless a relay died: its neighbours then
 /// route through each other until the news of every closed session is in. In a clique a
 /// path change carries no claim changes, and a detour takes no claim offline on either
-/// shape. Counts and recovery times are measurements in the benchmarks below.
+/// shape.
 #[test]
 fn path_changes_keep_claims() {
 	for (mesh, clique) in [(Mesh::clique(6, 1), true), (Mesh::ring(6), false)] {
-		let costs: BTreeMap<_, _> = run(Arm::RELAY, &mesh).into_iter().collect();
+		let costs: BTreeMap<_, _> = run(&mesh).into_iter().collect();
 		for (change, cost) in &costs {
 			assert!(cost.settled, "{change:?}");
 			assert!(*change == Change::Home || cost.loops == 0, "{change:?}");
@@ -1109,58 +797,44 @@ fn path_changes_keep_claims() {
 	}
 }
 
-/// Per change, mesh size, and rule, over fixed seeds: the mean of what converging cost.
+/// What random churn makes the routers send, with the publisher on one relay and on two.
 #[test]
 #[ignore = "a benchmark; Nightly reports it"]
-fn benchmark_route_rules() {
-	// As above: message counts to stdout for the report, which keeps the largest mesh
-	// alone, and the whole table to stderr.
-	println!("shape,relays,change,rule,route_messages,claim_messages,loop_messages,reroute_ms");
-	eprintln!("shape,relays,change,rule,msgs,items,claims,rounds,right,stale,dark,loops,offline,unavailable");
-	for relays in [3, 6, 12, 24] {
-		let mut rng = XorShift(0x6d6f_7100 + relays as u64);
-		let mut shapes = vec![
-			("ring", vec![Mesh::ring(relays)]),
-			("clique", vec![Mesh::clique(relays, 1)]),
-		];
-		shapes.push(("clique_8_publishers", vec![Mesh::clique(relays, 8)]));
-		shapes.push(("sparse", (0..16).map(|_| Mesh::sparse(relays, &mut rng)).collect()));
-		for (shape, meshes) in &shapes {
-			for rule in COMPARED {
-				let mut all: BTreeMap<Change, Vec<Cost>> = BTreeMap::new();
-				for mesh in meshes {
-					for (change, cost) in run(rule, mesh) {
-						all.entry(change).or_default().push(cost);
-					}
-				}
-				for (change, costs) in all {
-					let mean =
-						|field: fn(&Cost) -> usize| costs.iter().map(field).sum::<usize>() as f64 / costs.len() as f64;
-					let (change, rule) = (change.as_str(), rule.name());
-					if relays == 24 {
-						println!(
-							"{shape},{relays},{change},{rule},{:.1},{:.1},{:.1},{:.1}",
-							mean(|cost| cost.sent.msgs),
-							mean(|cost| cost.sent.claims),
-							mean(|cost| cost.loops),
-							mean(|cost| cost.right) * HOP.as_secs_f64() * 1000.0,
-						);
-					}
-					eprintln!(
-						"{shape},{relays},{change},{rule},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1}",
-						mean(|cost| cost.sent.msgs),
-						mean(|cost| cost.sent.items),
-						mean(|cost| cost.sent.claims),
-						mean(|cost| cost.rounds),
-						mean(|cost| cost.right),
-						mean(|cost| cost.stale),
-						mean(|cost| cost.dark),
-						mean(|cost| cost.loops),
-						mean(|cost| cost.sent.offline),
-						mean(|cost| cost.sent.unavailable),
-					);
-				}
-			}
+fn benchmark_route_churn() {
+	println!("homes,route_messages,claim_messages");
+	for (homes, two) in [(1, false), (2, true)] {
+		let sent = churn(0..400, two);
+		println!("{homes},{},{}", sent.msgs, sent.claims);
+	}
+}
+
+/// The mean cost of converging after each change, by mesh shape, over fixed seeds.
+#[test]
+#[ignore = "a benchmark; Nightly reports it"]
+fn benchmark_route_changes() {
+	const RELAYS: usize = 24;
+	let mut rng = XorShift(0x6d6f_7100 + RELAYS as u64);
+	let shapes = [
+		("ring", vec![Mesh::ring(RELAYS)]),
+		("clique", vec![Mesh::clique(RELAYS, 1)]),
+		("clique_8_publishers", vec![Mesh::clique(RELAYS, 8)]),
+		("sparse", (0..16).map(|_| Mesh::sparse(RELAYS, &mut rng)).collect()),
+	];
+	println!("shape,change,route_messages,claim_messages,loop_messages,reroute_ms");
+	for (shape, meshes) in &shapes {
+		let mut all: BTreeMap<Change, Vec<Cost>> = BTreeMap::new();
+		for (change, cost) in meshes.iter().flat_map(run) {
+			all.entry(change).or_default().push(cost);
+		}
+		for (change, costs) in all {
+			let mean = |field: fn(&Cost) -> usize| costs.iter().map(field).sum::<usize>() as f64 / costs.len() as f64;
+			println!(
+				"{shape},{change:?},{:.1},{:.1},{:.1},{:.1}",
+				mean(|cost| cost.sent.msgs),
+				mean(|cost| cost.sent.claims),
+				mean(|cost| cost.loops),
+				mean(|cost| cost.reroute) * HOP.as_secs_f64() * 1000.0,
+			);
 		}
 	}
 }

@@ -1,12 +1,9 @@
-//! The bake-off's meshes and failure schedules: every arm builds the same [`Mesh`],
-//! sees the same failure at the same instant, and is measured by the same [`Lab`]:
-//! messages, hops of delay until every relay's request reaches its publisher for good,
-//! the relay-rounds a reader went unfed meanwhile, loops among selected routes, and
-//! what readers were shown.
+//! Meshes and failure schedules: what each failure costs and shows a [`Lab`]'s readers
+//! once the mesh settles.
 
 use std::collections::BTreeSet;
 
-use super::compare::*;
+use super::lab::*;
 use super::multi::Tie;
 use super::*;
 
@@ -235,30 +232,6 @@ pub(super) enum Failure {
 	Leave,
 }
 
-impl Failure {
-	pub fn as_str(self) -> &'static str {
-		match self {
-			Self::Close => "link_closes",
-			Self::Reopen => "link_reopens",
-			Self::Flap => "link_flaps",
-			Self::Twin => "two_links_close_at_once",
-			Self::Partition => "partition",
-			Self::Heal => "partition_heals",
-			Self::Death => "transit_dies",
-			Self::Restart => "transit_restarts",
-			Self::SlowDeath => "transit_dies_slowly",
-			Self::HubDeath => "hub_dies_slowly",
-			Self::LoseOne => "two_homes_lose_one",
-			Self::LoseBoth => "two_homes_lose_both",
-			Self::Move => "publisher_moves",
-			Self::Goaway => "transit_goaway",
-			Self::Drained => "transit_drained",
-			Self::Home => "home_dies",
-			Self::Leave => "publisher_leaves",
-		}
-	}
-}
-
 /// What one failure cost and showed.
 #[derive(Clone, Debug)]
 pub(super) struct Row {
@@ -266,17 +239,9 @@ pub(super) struct Row {
 	pub faults: Faults,
 	/// Dead hops left once it settled.
 	pub pending: usize,
-	/// The hops every relay's request crosses once it settled, summed.
-	pub hops: usize,
 	/// Whether every relay with a path routed to its publisher once it settled.
 	pub right: Result<(), String>,
-	/// Per publisher and relay, the nodes its request visits once it settled, and
-	/// whether it reached the publisher.
-	pub answers: Vec<Vec<Option<Chased>>>,
 }
-
-/// The nodes a request visits, and whether it reached its publisher.
-pub(super) type Chased = (Vec<Node>, bool);
 
 fn observe(lab: &mut Lab, change: &dyn Fn(&mut Lab)) -> Row {
 	let before = lab.net.faults();
@@ -288,18 +253,11 @@ fn observe(lab: &mut Lab, change: &dyn Fn(&mut Lab)) -> Row {
 			false_ends: after.false_ends - before.false_ends,
 			revivals: after.revivals - before.revivals,
 		},
-		pending: lab.net.held().pending,
-		hops: lab.hops(),
+		pending: lab.net.kept().pending,
 		right: match cost.settled {
 			true => lab.check(),
 			false => Err("never settled".into()),
 		},
-		answers: (0..lab.mesh.homes.len())
-			.map(|index| {
-				let (_, id) = lab.mesh.publisher(index);
-				(0..lab.mesh.relays).map(|relay| lab.net.chase(relay, id)).collect()
-			})
-			.collect(),
 	}
 }
 
@@ -325,23 +283,19 @@ fn depths(tree: &[Option<Node>]) -> Vec<usize> {
 		.collect()
 }
 
-/// Run every failure on `mesh` under `arm`, each from a settled mesh.
-pub(super) fn fail(arm: Arm, mesh: &Mesh, coarse: bool) -> Vec<(Failure, Row)> {
-	fail_only(arm, mesh, coarse, None)
+/// Run every failure on `mesh`, each from a settled mesh.
+fn fail(mesh: &Mesh) -> Vec<(Failure, Row)> {
+	fail_only(relay::debounce(HOP), mesh, None)
 }
 
 /// Run only the requested subset of failures (or all when `only` is `None`), skipping
 /// unrelated scenario groups while keeping prerequisite steps (such as Goaway before Drained).
-pub(super) fn fail_only(arm: Arm, mesh: &Mesh, coarse: bool, only: Option<&[Failure]>) -> Vec<(Failure, Row)> {
+pub(super) fn fail_only(debounce: Duration, mesh: &Mesh, only: Option<&[Failure]>) -> Vec<(Failure, Row)> {
 	let want = |f: Failure| only.is_none_or(|set| set.contains(&f));
 	let want_any = |fs: &[Failure]| fs.iter().copied().any(want);
 	let tree = mesh.tree();
 	let depth = depths(&tree);
-	let fresh = || {
-		let mut lab = Lab::new(arm, mesh);
-		lab.coarse = coarse;
-		lab
-	};
+	let fresh = || Lab::with(debounce, mesh);
 	let mut out = Vec::new();
 	let (node, _) = mesh.publisher(0);
 	let home = mesh.homes[0];
@@ -487,16 +441,16 @@ pub(super) fn fail_only(arm: Arm, mesh: &Mesh, coarse: bool, only: Option<&[Fail
 	out
 }
 
-/// Every failure on every shape under `arm`: it settles, every relay with a path
+/// Every failure on every shape: it settles, every relay with a path
 /// routes to its publisher, no reader sees an end the publisher never made or a
 /// life it had seen end, and, the readers' debounce outlasting the hunting, a failure
 /// that brings nothing back never shows a reader a claim start again. On three meshes
 /// in a ring that includes the chain stopping a claim circling: once the publisher
 /// leaves, every relay lets go.
-pub(super) fn carries(arm: Arm, relays: usize) {
+pub(super) fn carries(relays: usize) {
 	for shape in shapes(relays, 2) {
-		for (failure, row) in fail(arm, &shape.mesh, relays > 16) {
-			let case = format!("{}: {} on {}", arm.name(), failure.as_str(), shape.name);
+		for (failure, row) in fail(&shape.mesh) {
+			let case = format!("{failure:?} on {}", shape.name);
 			assert_eq!(row.right, Ok(()), "{case}");
 			assert_eq!(row.faults, Faults::default(), "{case}");
 			assert_eq!(row.pending, 0, "{case}");
@@ -517,8 +471,8 @@ fn a_first_claim_starts_a_route() {
 	let (mut echoed, mut started) = (0, 0);
 	for shape in shapes(9, 2) {
 		let scoped = shape.mesh.ties.values().any(|tie| *tie == Tie::Scoped);
-		for (failure, row) in fail(Arm::RELAY, &shape.mesh, false) {
-			let case = format!("{} on {}", failure.as_str(), shape.name);
+		for (failure, row) in fail(&shape.mesh) {
+			let case = format!("{failure:?} on {}", shape.name);
 			match failure {
 				Failure::Leave | Failure::LoseOne | Failure::LoseBoth if scoped => echoed += row.cost.sent.msgs,
 				Failure::Leave | Failure::LoseOne | Failure::LoseBoth => {
@@ -538,17 +492,14 @@ fn a_first_claim_starts_a_route() {
 /// holds follow the relays that announce, not the relays.
 #[test]
 fn a_relay_with_no_claim_offers_no_route() {
-	let held = |arm: Arm, publishers: usize| {
-		let lab = Lab::new(arm, &tiers(3, 3, true, publishers));
-		lab.net.held()
-	};
 	for publishers in [1, 2, 9] {
-		// The prototype as tuned offers a route to every relay.
-		let all = held(Arm::TUNED, publishers);
-		let lean = held(Arm::RELAY, publishers);
-		assert!(
-			lean.offers * 15 <= all.offers * publishers.min(9) + all.offers,
-			"{publishers} publishers: {all:?} {lean:?}"
+		let mesh = tiers(3, 3, true, publishers);
+		let homes: BTreeSet<Node> = mesh.homes.iter().copied().collect();
+		// Each relay uses one route to every other relay that announces.
+		assert_eq!(
+			Lab::new(&mesh).net.kept().used,
+			homes.len() * (mesh.relays - 1),
+			"{publishers} publishers"
 		);
 	}
 }
@@ -559,7 +510,7 @@ fn a_relay_with_no_claim_offers_no_route() {
 #[test]
 fn a_failure_costs_the_same_with_more_publishers() {
 	let cost = |mesh: &Mesh| {
-		let rows = fail_only(Arm::RELAY, mesh, false, Some(&[Failure::Close, Failure::Partition]));
+		let rows = fail_only(relay::debounce(HOP), mesh, Some(&[Failure::Close, Failure::Partition]));
 		let of = |failure: Failure| {
 			rows.iter()
 				.find(|(found, _)| *found == failure)

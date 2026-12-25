@@ -23,15 +23,13 @@
 //! break: the old parent feeds until the new one's answer confirms. A relay never
 //! pulls through a neighbour that pulls through it.
 //!
-//! The route layer runs underneath, unchanged, under the bake-off's pick
-//! ([`super::compare::Arm::KEPT`]), its messages interleaved with these at random.
+//! The route layer runs underneath, unchanged, its messages interleaved with these at
+//! random.
 
 use std::{
 	cmp::Reverse,
 	collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque},
 };
-
-use super::compare::Arm as Rule;
 
 /// A rendezvous hash of a broadcast's path and a relay, which ranks its carriers. The
 /// basis is the one the measurements here were taken with.
@@ -549,7 +547,7 @@ impl WarmSim {
 		let nodes = relays + publishers;
 		Self {
 			arm,
-			net: MultiSim::new(Rule::TUNE, nodes),
+			net: MultiSim::new(nodes),
 			relays,
 			nodes,
 			endpoints: BTreeMap::new(),

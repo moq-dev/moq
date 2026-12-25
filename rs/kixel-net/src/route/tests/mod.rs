@@ -1,12 +1,12 @@
 //! The route layer's simulations: [`relay::Router`], the router that ships, and the
-//! prototype it was measured against, each wired one per node through ordered,
+//! prototype the warm routing simulator runs on, each wired one per node through ordered,
 //! holdable message queues, so a fixture can deliver messages out of step and replay
 //! them late. Each round of deliveries takes [`HOP`] on a mocked clock.
 
 mod algebra;
 mod anycast;
-mod bakeoff;
-mod compare;
+mod failures;
+mod lab;
 mod multi;
 mod multicast;
 mod multicast_cost;

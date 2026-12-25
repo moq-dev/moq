@@ -99,11 +99,9 @@
 //! whose cost a link would carry past the metric is never used, and a claim's cost
 //! saturates there.
 //!
-//! The rule is the bake-off's pick (moq-dev/moq#8880): `tests/multi.rs` with `floor`,
-//! `batch`, and `claimed`, which `tests/multicast.rs` compares it against. It
-//! leaves out the pick's `epoch`, which bounded the floors by ordering a relay's runs: a
-//! Relay ID names one run, and the heard routes bound the floors.
-//! `tests/multicast_search.rs` searches every delivery order on small meshes, and
+//! The rule is the pick of a bake-off (moq-dev/moq#8880). A Relay ID names one run, and
+//! the heard routes bound the floors. `tests/failures.rs` runs every failure on every
+//! shape of mesh, `tests/multicast_search.rs` searches every delivery order on small meshes, and
 //! `tests/multicast_cost.rs` sweeps what one event costs.
 
 use std::{
