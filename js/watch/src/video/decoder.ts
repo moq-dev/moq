@@ -1249,6 +1249,7 @@ class Rendition {
 				latest = next.group;
 				this.#prime(frame);
 				this.#queue.push({ kind: "frame", frame });
+				if (frame.keyframe) this.#skipTrailing();
 				this.#wakeDecode();
 				if (this.#refill || !this.sync.playing.peek()) await this.#waitForSpace(effect, frame.timestamp);
 			}
@@ -1279,7 +1280,8 @@ class Rendition {
 					await this.#waitDecode(effect.abort);
 				}
 				if (effect.abort.aborted) break;
-				// #onBreak() and #restart() can discard the queued timeline while waiting for headroom.
+				this.#skipTrailing();
+				// #onBreak(), #restart(), and #skipTrailing() can discard the queued timeline while waiting for headroom.
 				if (this.#queue[0] !== item) continue;
 				this.#queue.shift();
 				this.#wakeDrain();
@@ -1491,6 +1493,67 @@ class Rendition {
 		this.#wakeDrain();
 	}
 
+	// In live playback, when the queued head trails the playout clock past maxDelay, skip ahead to
+	// the newest queued keyframe at or before `now` (or the earliest queued keyframe after `now` if
+	// none is at or before `now`). Keeps `#queue` bounded while blocked on `MAX_DECODED` and avoids
+	// spending decode work on superseded GOPs without jumping past `now` or cutting mid-GOP.
+	#skipTrailing(): void {
+		if (this.#refill) return;
+		const now = this.sync.now();
+		if (now === undefined) return;
+
+		let headIndex = -1;
+		for (let i = 0; i < this.#queue.length; i++) {
+			const item = this.#queue[i];
+			if (item.kind === "finish") return;
+			if (item.kind === "frame") {
+				headIndex = i;
+				break;
+			}
+		}
+		if (headIndex < 0) return;
+
+		const head = this.#queue[headIndex];
+		if (head.kind !== "frame") return;
+		if (!now.saturatingSub(head.frame.timestamp).gt(this.sync.out.maxDelay.peek())) return;
+
+		let atOrBefore: { index: number; timestamp: Duration } | undefined;
+		let after: { index: number; timestamp: Duration } | undefined;
+		for (let i = headIndex; i < this.#queue.length; i++) {
+			const item = this.#queue[i];
+			if (item.kind === "finish") break;
+			if (item.kind !== "frame" || !item.frame.keyframe) continue;
+			const { timestamp } = item.frame;
+			if (timestamp.le(now)) {
+				if (atOrBefore === undefined || timestamp.ge(atOrBefore.timestamp)) {
+					atOrBefore = { index: i, timestamp };
+				}
+			} else if (after === undefined || timestamp.lt(after.timestamp)) {
+				after = { index: i, timestamp };
+			}
+		}
+
+		const target = (atOrBefore ?? after)?.index;
+		if (target === undefined || target <= headIndex) return;
+
+		const kept = this.#queue.splice(target);
+		this.#queue.length = 0;
+		this.#holed = true;
+		this.#recovery.gap();
+		this.#cut();
+		this.#clipBuffered(this.#submitted);
+		for (const item of kept) {
+			if (item.kind === "gap") {
+				this.#recovery.gap();
+				this.#cut();
+			} else if (item.kind === "frame") {
+				if (!this.#recovery.accept(item.frame)) continue;
+				this.#extend(item.frame.timestamp);
+			}
+			this.#queue.push(item);
+		}
+	}
+
 	// Re-prime at a keyframe after a timeline restart, or a hole that resumes at or below a picture already fed
 	// to the codec, dropping pictures still queued there: one could sit above the new keyframe and
 	// late-reject it. A delta may continue a group that a max-delay hole interrupted and still need its
@@ -1616,6 +1679,23 @@ class Rendition {
 				return current.with(i, { start: range.start.min(start), end: range.end.max(end) });
 			}
 			return [...current, { start, end }].sort((a, b) => a.start.cmp(b.start));
+		});
+	}
+
+	// Drop decoded ranges past `end` (the last timestamp submitted to the codec) when queued frames
+	// are skipped, so skipped spans are not reported as decoded.
+	#clipBuffered(end: Duration | undefined): void {
+		if (end === undefined) {
+			this.#buffered.set([]);
+			return;
+		}
+		this.#buffered.update((current) => {
+			const clipped: Container.BufferedRanges = [];
+			for (const range of current) {
+				if (range.start.ge(end)) continue;
+				clipped.push({ start: range.start, end: range.end.min(end) });
+			}
+			return clipped;
 		});
 	}
 

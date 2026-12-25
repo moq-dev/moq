@@ -198,6 +198,7 @@ function manualAt(ms: number) {
 	clock.jump(Duration.millis(ms));
 	return {
 		advance: (by: number) => clock.advance(Duration.millis(by)),
+		jump: (by: number) => clock.jump(Duration.millis(by)),
 		installed: { close() {} },
 		[Symbol.dispose]() {},
 	};
@@ -3140,6 +3141,473 @@ describe("live decode-ahead backpressure", () => {
 			);
 			// The 4 obsolete queued frames (80..140ms) were discarded; group 1's keyframe reset and decoded.
 			expect(playback.submitted).toEqual([0, 20_000, 40_000, 60_000, 0]);
+		} finally {
+			feeds.close();
+			playback.close();
+			clock.installed.close();
+		}
+	});
+
+	it("skips superseded live GOPs to the newest keyframe at or before now without resetting the codec", async () => {
+		const clock = manualAt(0);
+		const feeds = new Feeds();
+		// delay 500ms keeps the first 4 frames (0..150ms) parked until wall t=500ms.
+		const playback = await guardedPlayback("legacy", [], [], false, 0, { feeds, initial: Duration.millis(500) });
+		try {
+			// Deliver 6 frames of GOP 0 (0..250ms) at their real-time timestamps so reference stays 0.
+			for (let i = 0; i < 6; i++) {
+				if (i > 0) await clock.advance(50);
+				feeds.push(0, sample(0n, i * 50_000, i === 0));
+				await waitFor(
+					() => playback.decoder.out.stats.peek()?.frames,
+					(count) => count === i + 1,
+				);
+			}
+			// At t=250ms, sync.now() === 0; 0..150ms are parked (MAX_DECODED=4) and 200..250ms wait in #queue.
+			expect(playback.submitted).toEqual([0, 50_000, 100_000, 150_000]);
+
+			// Keep the codec blocked on its 4 parked frames while GOP 1 (300..350ms), GOP 2 (400..450ms),
+			// and GOP 3 (475..490ms) arrive at their real-time timestamps before t=500ms (still no skip
+			// while sync.now() === 0).
+			await clock.advance(50); // t=300ms
+			feeds.push(0, sample(1n, 300_000, true));
+			await clock.advance(50); // t=350ms
+			feeds.push(0, sample(1n, 350_000, false));
+			await clock.advance(50); // t=400ms
+			feeds.push(0, sample(2n, 400_000, true));
+			await clock.advance(50); // t=450ms
+			feeds.push(0, sample(2n, 450_000, false));
+			await clock.advance(25); // t=475ms
+			feeds.push(0, sample(3n, 475_000, true));
+			await clock.advance(15); // t=490ms
+			feeds.push(0, sample(3n, 490_000, false));
+			await waitFor(
+				() => playback.decoder.out.stats.peek()?.frames,
+				(count) => count === 12,
+			);
+			expect(playback.submitted).toEqual([0, 50_000, 100_000, 150_000]);
+
+			// Simulate a main-thread freeze: jump wall clock from t=490ms to t=1450ms (sync.now() === 950ms).
+			// Head 200ms trails by 750ms > 500ms maxDelay; skip before submit lands on GOP 3 (475ms),
+			// the newest queued keyframe <= 950ms, without submitting 200, 250, 300, 350, 400, or 450ms.
+			clock.jump(960);
+			await clock.advance(0);
+			await waitFor(
+				() => playback.submitted.includes(490_000),
+				(ok) => ok,
+			);
+			expect(playback.submitted).toEqual([0, 50_000, 100_000, 150_000, 475_000, 490_000]);
+			expect(playback.resets).toBe(0);
+
+			// Subsequent on-time live frames present normally without any decoder reset.
+			feeds.push(0, sample(4n, 1_450_000, true));
+			await clock.advance(500);
+			await waitFor(
+				() => playback.decoder.out.timestamp.peek()?.asMicros(),
+				(ts) => ts === 1_450_000,
+			);
+			expect(playback.resets).toBe(0);
+		} finally {
+			feeds.close();
+			playback.close();
+			clock.installed.close();
+		}
+	});
+
+	// Installs a VideoDecoder that stalls chunks in `decodeQueueSize` until drained by the test.
+	function installStalledCodec(pictures: Picture[], immediate = new Set<number>()) {
+		const PrevDecoder = globalThis.VideoDecoder;
+		const queued: Array<() => void> = [];
+		const submitted: number[] = [];
+		let resets = 0;
+		const listeners = new Set<() => void>();
+		class StalledCodec {
+			static isConfigSupported = PrevDecoder.isConfigSupported;
+			state = "unconfigured";
+			decodeQueueSize = 0;
+			readonly #callbacks: VideoDecoderInit;
+			constructor(callbacks: VideoDecoderInit) {
+				this.#callbacks = callbacks;
+			}
+			configure() {
+				this.state = "configured";
+			}
+			addEventListener(type: string, fn: () => void) {
+				if (type === "dequeue") listeners.add(fn);
+			}
+			removeEventListener(type: string, fn: () => void) {
+				if (type === "dequeue") listeners.delete(fn);
+			}
+			decode(chunk: EncodedVideoChunk) {
+				submitted.push(chunk.timestamp);
+				const ts = chunk.timestamp;
+				if (immediate.has(ts)) {
+					void this.#callbacks.output(new Picture(ts, pictures) as unknown as VideoFrame);
+					return;
+				}
+				this.decodeQueueSize++;
+				queued.push(() => {
+					this.decodeQueueSize--;
+					for (const fn of listeners) fn();
+					void this.#callbacks.output(new Picture(ts, pictures) as unknown as VideoFrame);
+				});
+			}
+			flush() {
+				return Promise.resolve();
+			}
+			reset() {
+				resets++;
+				queued.length = 0;
+				this.decodeQueueSize = 0;
+				this.state = "unconfigured";
+			}
+			close() {
+				this.state = "closed";
+			}
+		}
+		Object.defineProperty(globalThis, "VideoDecoder", { configurable: true, value: StalledCodec });
+		return {
+			submitted,
+			get resets() {
+				return resets;
+			},
+			async drain() {
+				while (queued.length > 0) {
+					queued.shift()?.();
+					await yieldNow();
+				}
+			},
+			restore() {
+				Object.defineProperty(globalThis, "VideoDecoder", { configurable: true, value: PrevDecoder });
+			},
+		};
+	}
+
+	it("bounds the live queue on keyframe enqueue while blocked at MAX_DECODED and reconciles buffered ranges", async () => {
+		const clock = manualAt(0);
+		const feeds = new Feeds();
+		const playback = await guardedPlayback("legacy", [], [], false, 0, { feeds, initial: Duration.millis(200) });
+		const codec = installStalledCodec(playback.pictures);
+		try {
+			playback.enabled.set(false);
+			await yieldNow();
+			playback.enabled.set(true);
+
+			// Deliver GOP 0 (0..250ms) at real-time timestamps so reference stays 0.
+			// Frames 0..150ms stall inside decodeQueueSize === MAX_DECODED (4); 200..250ms wait in #queue.
+			for (let i = 0; i < 6; i++) {
+				if (i > 0) await clock.advance(50);
+				feeds.push(1, sample(0n, i * 50_000, i === 0));
+				await waitFor(
+					() => playback.decoder.out.stats.peek()?.frames,
+					(count) => count === i + 1,
+				);
+			}
+			expect(codec.submitted).toEqual([0, 50_000, 100_000, 150_000]);
+
+			// Advance wall clock to t=1200ms (sync.now() === 1000ms) while the codec stays blocked at MAX_DECODED.
+			await clock.advance(950);
+			// Enqueue GOP 1 (400..450ms), GOP 2 (800..850ms), and GOP 3 (1200..1250ms) while still blocked.
+			feeds.push(
+				1,
+				sample(1n, 400_000, true),
+				sample(1n, 450_000, false),
+				sample(2n, 800_000, true),
+				sample(2n, 850_000, false),
+				sample(3n, 1_200_000, true),
+				sample(3n, 1_250_000, false),
+			);
+			await waitFor(
+				() => playback.decoder.out.stats.peek()?.frames,
+				(count) => count === 12,
+			);
+			await yieldNow();
+
+			// Buffered ranges must not report the skipped span (150ms..800ms) as decoded.
+			const ranges = playback.decoder.out.buffered.peek();
+			for (const range of ranges) {
+				expect(range.start.asMicros() <= 150_000 && range.end.asMicros() > 150_000).toBe(false);
+				expect(range.start.asMicros() < 800_000 && range.end.asMicros() >= 800_000).toBe(false);
+			}
+			expect(ranges.some((r) => r.start.asMicros() === 800_000 && r.end.asMicros() === 1_250_000)).toBe(true);
+
+			// Unblock the codec: only GOP 2 (800..850ms, newest keyframe <= 1000ms) and GOP 3 remain queued.
+			await codec.drain();
+			await waitFor(
+				() => codec.submitted.length,
+				(count) => count === 8,
+			);
+			expect(codec.submitted).toEqual([0, 50_000, 100_000, 150_000, 800_000, 850_000, 1_200_000, 1_250_000]);
+			expect(codec.resets).toBe(0);
+		} finally {
+			codec.restore();
+			feeds.close();
+			playback.close();
+			clock.installed.close();
+		}
+	});
+
+	it("lands on the newest keyframe at or before now, or the earliest after now, when lookahead queues future GOPs", async () => {
+		const clock = manualAt(0);
+		const feeds = new Feeds();
+		// delay 500ms + lookahead 1000ms => maxDelay 1500ms.
+		const playback = await guardedPlayback("legacy", [], [], false, 1000, { feeds, initial: Duration.millis(500) });
+		const codec = installStalledCodec(playback.pictures, new Set([0]));
+		try {
+			playback.enabled.set(false);
+			await yieldNow();
+			playback.enabled.set(true);
+
+			// Fill the 500ms startup floor: 0 emits and starts playback, 250..1000ms stall at MAX_DECODED (4),
+			// and 1250ms (delta) waits at the head of #queue.
+			for (let i = 0; i < 6; i++) feeds.push(1, sample(0n, i * 250_000, i === 0));
+			await waitFor(
+				() => playback.sync.now(),
+				(now) => now !== undefined,
+			);
+			await waitFor(
+				() => playback.decoder.out.stats.peek()?.frames,
+				(count) => count === 6,
+			);
+			expect(codec.submitted).toEqual([0, 250_000, 500_000, 750_000, 1_000_000]);
+
+			// Advance wall clock while the codec remains stalled, queueing both in-window GOPs (2000ms, 2500ms)
+			// and future GOPs (3200ms, 3400ms) within lookahead.
+			await clock.advance(1000); // sync.now() === 1000ms
+			feeds.push(1, sample(1n, 2_000_000, true), sample(1n, 2_250_000, false));
+			await clock.advance(1000); // sync.now() === 2000ms
+			feeds.push(
+				1,
+				sample(2n, 2_500_000, true),
+				sample(2n, 2_750_000, false),
+				sample(3n, 3_200_000, true),
+				sample(3n, 3_400_000, false),
+			);
+			await waitFor(
+				() => playback.decoder.out.stats.peek()?.frames,
+				(count) => count === 12,
+			);
+
+			// Advance to sync.now() === 2900ms: head 1250ms trails by 1650ms > 1500ms maxDelay.
+			// Unblock the codec: skip must land on 2500ms (newest keyframe <= 2900ms), NOT 3200ms (future).
+			await clock.advance(900);
+			await codec.drain();
+			await waitFor(
+				() => codec.submitted.includes(2_500_000),
+				(ok) => ok,
+			);
+			expect(codec.submitted).not.toContain(1_250_000);
+			expect(codec.submitted).not.toContain(2_000_000);
+			expect(codec.submitted).not.toContain(2_250_000);
+			expect(codec.submitted[5]).toBe(2_500_000);
+			expect(codec.resets).toBe(0);
+		} finally {
+			codec.restore();
+			feeds.close();
+			playback.close();
+			clock.installed.close();
+		}
+	});
+
+	it("falls back to the earliest queued keyframe after now when none is at or before now", async () => {
+		const clock = manualAt(0);
+		const feeds = new Feeds();
+		// delay 500ms + lookahead 1000ms => maxDelay 1500ms.
+		const playback = await guardedPlayback("legacy", [], [], false, 1000, { feeds, initial: Duration.millis(500) });
+		const codec = installStalledCodec(playback.pictures, new Set([0]));
+		try {
+			playback.enabled.set(false);
+			await yieldNow();
+			playback.enabled.set(true);
+
+			// Fill 500ms startup floor: 0 emits and starts playback, 250..1000ms stall at MAX_DECODED (4),
+			// and 1250ms (delta) waits at the head of #queue.
+			for (let i = 0; i < 6; i++) feeds.push(1, sample(0n, i * 250_000, i === 0));
+			await waitFor(
+				() => playback.sync.now(),
+				(now) => now !== undefined,
+			);
+			await waitFor(
+				() => playback.decoder.out.stats.peek()?.frames,
+				(count) => count === 6,
+			);
+			expect(codec.submitted).toEqual([0, 250_000, 500_000, 750_000, 1_000_000]);
+
+			// Advance to sync.now() === 2300ms while stalled, queue only future keyframes (3200ms, 3600ms)
+			// within lookahead, then advance to sync.now() === 2900ms (1250ms trails by 1650ms > 1500ms).
+			await clock.advance(2300);
+			feeds.push(
+				1,
+				sample(1n, 3_200_000, true),
+				sample(1n, 3_400_000, false),
+				sample(2n, 3_600_000, true),
+				sample(2n, 3_700_000, false),
+			);
+			await waitFor(
+				() => playback.decoder.out.stats.peek()?.frames,
+				(count) => count === 10,
+			);
+			await clock.advance(600);
+			await codec.drain();
+			await waitFor(
+				() => codec.submitted.includes(3_200_000),
+				(ok) => ok,
+			);
+			// No keyframe <= 2900ms exists in #queue, so skip lands on 3200ms (earliest after now), not 3600ms.
+			expect(codec.submitted).not.toContain(1_250_000);
+			expect(codec.submitted[5]).toBe(3_200_000);
+			expect(codec.resets).toBe(0);
+		} finally {
+			codec.restore();
+			feeds.close();
+			playback.close();
+			clock.installed.close();
+		}
+	});
+
+	it("does not skip within a single long GOP, within maxDelay, or in DVR mode", async () => {
+		// 1. Single long GOP with no later keyframe: keep decoding deltas.
+		{
+			const clock = manualAt(0);
+			const feeds = new Feeds();
+			const playback = await guardedPlayback("legacy", [], [], false, 0, {
+				feeds,
+				initial: Duration.millis(200),
+			});
+			try {
+				for (let i = 0; i < 8; i++) {
+					if (i > 0) await clock.advance(50);
+					feeds.push(0, sample(0n, i * 50_000, i === 0));
+					await waitFor(
+						() => playback.decoder.out.stats.peek()?.frames,
+						(count) => count === i + 1,
+					);
+				}
+				await clock.advance(1200);
+				await waitFor(
+					() => playback.submitted.length,
+					(count) => count === 8,
+				);
+				expect(playback.submitted).toEqual([0, 50_000, 100_000, 150_000, 200_000, 250_000, 300_000, 350_000]);
+			} finally {
+				feeds.close();
+				playback.close();
+				clock.installed.close();
+			}
+		}
+
+		// 2. Lag within maxDelay (delay 200ms + lookahead 600ms = 800ms): no skip.
+		{
+			const clock = manualAt(0);
+			const feeds = new Feeds();
+			const playback = await guardedPlayback("legacy", [], [], false, 600, {
+				feeds,
+				initial: Duration.millis(200),
+			});
+			try {
+				for (let i = 0; i < 5; i++) feeds.push(0, sample(0n, i * 100_000, i === 0));
+				await waitFor(
+					() => playback.sync.now(),
+					(now) => now !== undefined,
+				);
+				feeds.push(0, sample(1n, 600_000, true), sample(1n, 700_000, false));
+				await waitFor(
+					() => playback.decoder.out.stats.peek()?.frames,
+					(count) => count === 7,
+				);
+				// Advance so sync.now() === 1100ms; head 400ms trails by 700ms <= 800ms maxDelay.
+				await clock.advance(1300);
+				await waitFor(
+					() => playback.submitted.length,
+					(count) => count === 7,
+				);
+				expect(playback.submitted).toEqual([0, 100_000, 200_000, 300_000, 400_000, 600_000, 700_000]);
+			} finally {
+				feeds.close();
+				playback.close();
+				clock.installed.close();
+			}
+		}
+
+		// 3. DVR mode: never skip trailing GOPs.
+		{
+			const clock = manualAt(0);
+			const feeds = new Feeds();
+			const playback = await guardedPlayback("legacy", [], [], false, 0, {
+				feeds,
+				initial: Duration.millis(200),
+				mode: "dvr",
+			});
+			try {
+				for (let i = 0; i < 6; i++) feeds.push(0, sample(0n, i * 50_000, i === 0));
+				feeds.push(0, sample(1n, 1_000_000, true), sample(1n, 1_050_000, false));
+				await waitFor(
+					() => playback.sync.now(),
+					(now) => now !== undefined,
+				);
+				await clock.advance(2000);
+				await waitFor(
+					() => playback.submitted.length,
+					(count) => count === 8,
+				);
+				expect(playback.submitted).toEqual([
+					0, 50_000, 100_000, 150_000, 200_000, 250_000, 1_000_000, 1_050_000,
+				]);
+			} finally {
+				feeds.close();
+				playback.close();
+				clock.installed.close();
+			}
+		}
+	});
+
+	it("refuses open-GOP leading pictures after a skipped-to keyframe", async () => {
+		const clock = manualAt(0);
+		const feeds = new Feeds();
+		const playback = await guardedPlayback("legacy", [], [], false, 0, { feeds, initial: Duration.millis(500) });
+		try {
+			// Fill MAX_DECODED (4) parked frames (0..150ms) and queue GOP 0 tail at real-time timestamps.
+			for (let i = 0; i < 6; i++) {
+				if (i > 0) await clock.advance(50);
+				feeds.push(0, sample(0n, i * 50_000, i === 0));
+				await waitFor(
+					() => playback.decoder.out.stats.peek()?.frames,
+					(count) => count === i + 1,
+				);
+			}
+			// Queue GOP 1 (300..350ms) and open-GOP GOP 2 (400ms keyframe + 360ms/380ms leading B-frames + 450ms).
+			await clock.advance(50); // t=300ms
+			feeds.push(0, sample(1n, 300_000, true));
+			await clock.advance(50); // t=350ms
+			feeds.push(0, sample(1n, 350_000, false));
+			await clock.advance(50); // t=400ms
+			feeds.push(0, sample(2n, 400_000, true), sample(2n, 360_000, false), sample(2n, 380_000, false));
+			await clock.advance(50); // t=450ms
+			feeds.push(0, sample(2n, 450_000, false));
+			await waitFor(
+				() => playback.decoder.out.stats.peek()?.frames,
+				(count) => count === 12,
+			);
+			expect(playback.submitted).toEqual([0, 50_000, 100_000, 150_000]);
+
+			// Simulate a main-thread freeze to t=1350ms (sync.now() === 850ms): head 200ms trails by 650ms > 500ms.
+			// Skips to GOP 2 (400ms); queued leading pictures 360ms and 380ms must be refused.
+			clock.jump(900);
+			await clock.advance(0);
+			await waitFor(
+				() => playback.submitted.includes(450_000),
+				(ok) => ok,
+			);
+			expect(playback.submitted).toEqual([0, 50_000, 100_000, 150_000, 400_000, 450_000]);
+
+			// A late-arriving open-GOP leading picture for GOP 2 after the skip is also refused.
+			feeds.push(0, sample(2n, 390_000, false), sample(2n, 480_000, false));
+			await waitFor(
+				() => playback.submitted.includes(480_000),
+				(ok) => ok,
+			);
+			expect(playback.submitted).toEqual([0, 50_000, 100_000, 150_000, 400_000, 450_000, 480_000]);
+			expect(playback.resets).toBe(0);
 		} finally {
 			feeds.close();
 			playback.close();
