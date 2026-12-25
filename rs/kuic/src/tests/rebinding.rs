@@ -491,3 +491,167 @@ fn rebinding_with_little_credit_survives_a_lost_challenge_many() {
 		lost_challenge_with_little_credit(true, mtu_discovery);
 	}
 }
+
+/// Hand the server a packet of the client's with `payload`, sent from `from`, returning what the
+/// server sends
+fn hears(pair: &mut Pair, client_ch: ConnectionHandle, from: SocketAddr, payload: &[u8]) -> Vec<(Transmit, Bytes)> {
+	pair.time = pair.time.saturating_add(Duration::from_millis(1));
+	let now = pair.time;
+	let packet = pair
+		.client_conn_mut(client_ch)
+		.forge_packet(now, SpaceId::Data, payload);
+	pair.server.inbound.push_back((now, None, packet.as_slice().into()));
+	pair.server.drive(now, from);
+	pair.server.outbound.drain(..).collect()
+}
+
+/// The PATH_RESPONSE to `token`
+fn response(token: u64) -> Vec<u8> {
+	let mut response = vec![0x1b];
+	response.extend_from_slice(&token.to_be_bytes());
+	response
+}
+
+/// The tokens of the challenges in the datagrams of `sent` that went to `to`
+fn challenges(pair: &mut Pair, sent: &[(Transmit, Bytes)], to: SocketAddr) -> Vec<u64> {
+	let now = pair.time;
+	pair.client.capture_inbound_packets = true;
+	pair.client.captured_packets.clear();
+	for (transmit, datagram) in sent.iter().filter(|(transmit, _)| transmit.remote == to) {
+		pair.client.inbound.push_back((now, transmit.ecn, datagram[..].into()));
+	}
+	pair.client.receive_without_sending(now, pair.server.addr);
+	pair.client.capture_inbound_packets = false;
+	mem::take(&mut pair.client.captured_packets)
+		.into_iter()
+		.flat_map(|packet| frame::Iter::new(packet.into(), false).unwrap())
+		.filter_map(|frame| match frame {
+			Ok(Frame::PathChallenge(token)) => Some(token),
+			_ => None,
+		})
+		.collect()
+}
+
+/// How a server gets back to the address it last validated, whose full-size challenge was open
+/// when the client's next address took over
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Back {
+	/// The next address never answers
+	TimesOut,
+	/// The next address never answers, though the validated one answers the probe there
+	Probed,
+	/// The client is heard at the validated address again
+	Returns,
+}
+
+/// A client's address that only a short challenge validated is the last validated one once the
+/// client moves on, so the server goes back to it (RFC 9000 section 9.3.2) and sends the full-size
+/// challenge it still owes. The path is live again once that is `answered`, or once it times out,
+/// which leaves the path at the minimum MTU.
+fn resumes_full_size_challenge(many: bool, back: Back, answered: bool) {
+	let (mut pair, client_ch, server_ch) = connected(many, server_config());
+	pair.drive();
+	let mtu = pair.server_conn_mut(server_ch).path_mtu();
+	assert!(mtu > INITIAL_MTU);
+	let validated = rebind(&mut pair);
+	let next = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), pair.next_port());
+
+	// A bare PING affords only a short challenge
+	hears(&mut pair, client_ch, validated, &[0x01]);
+	let short = pair.server_conn_mut(server_ch).path_challenge_token(Id::ZERO).unwrap();
+	hears(&mut pair, client_ch, validated, &response(short));
+	let full = pair.server_conn_mut(server_ch).path_challenge_token(Id::ZERO).unwrap();
+	assert_ne!(full, short, "validated at full size at once");
+	let s = server_writes(&mut pair, server_ch, 5000);
+	let now = pair.time;
+	pair.server.drive(now, validated);
+	pair.server.outbound.clear();
+
+	// A challenge the server has yet to answer as the client moves on
+	let now = pair.time;
+	let challenge = pair
+		.client_conn_mut(client_ch)
+		.forge_packet(now, SpaceId::Data, &[0x1a, 1, 2, 3, 4, 5, 6, 7, 8]);
+	pair.server.inbound.push_back((now, None, challenge.as_slice().into()));
+	pair.server.receive_only(now, validated);
+	let responses = pair.server_conn_mut(server_ch).stats().frame_tx.path_response;
+
+	let sent = hears(&mut pair, client_ch, next, &[0x01]);
+	let server = pair.server_conn_mut(server_ch);
+	assert_eq!(server.remote_address(), next);
+	assert_eq!(server.stats().frame_tx.path_response, responses + 1);
+	if back == Back::Probed {
+		let probes = challenges(&mut pair, &sent, validated);
+		assert_eq!(probes.len(), 1);
+		hears(&mut pair, client_ch, validated, &response(probes[0]));
+		assert_eq!(pair.server_conn_mut(server_ch).remote_address(), next);
+	}
+
+	let sent = match back {
+		Back::Returns => hears(&mut pair, client_ch, validated, &[0x01]),
+		Back::TimesOut | Back::Probed => {
+			let deadline = pair.time.saturating_add(Duration::from_secs(5));
+			loop {
+				assert!(pair.time < deadline, "never fell back");
+				pair.time = pair.server.next_wakeup().unwrap().max(pair.time);
+				let now = pair.time;
+				pair.server.drive(now, next);
+				let sent: Vec<_> = pair.server.outbound.drain(..).collect();
+				if pair.server_conn_mut(server_ch).remote_address() != next {
+					break sent;
+				}
+			}
+		}
+	};
+	let server = pair.server_conn_mut(server_ch);
+	assert_eq!(server.remote_address(), validated, "{back:?}");
+	assert!(!server.has_prev_path());
+	assert_eq!(server.path_state(Id::ZERO), Some(path::State::Validating));
+	let resumed = server.path_challenge_token(Id::ZERO).expect("the check resumed");
+	assert_ne!(resumed, full);
+	let sent: Vec<_> = sent
+		.into_iter()
+		.filter(|(transmit, _)| transmit.remote == validated)
+		.collect();
+	assert!(sent[0].1.len() >= usize::from(INITIAL_MTU), "a short challenge");
+	assert_eq!(challenges(&mut pair, &sent[..1], validated), [resumed]);
+
+	if answered {
+		hears(&mut pair, client_ch, validated, &response(resumed));
+	} else {
+		let deadline = pair.time.saturating_add(Duration::from_secs(5));
+		while pair.server_conn_mut(server_ch).path_challenge_token(Id::ZERO).is_some() {
+			assert!(pair.time < deadline, "the check never timed out");
+			pair.time = pair.server.next_wakeup().unwrap().max(pair.time);
+			let now = pair.time;
+			pair.server.drive(now, validated);
+			pair.server.outbound.clear();
+		}
+	}
+	let server = pair.server_conn_mut(server_ch);
+	assert_eq!(server.remote_address(), validated);
+	assert_eq!(server.path_challenge_token(Id::ZERO), None);
+	assert_eq!(server.path_state(Id::ZERO), Some(path::State::Live));
+	assert_eq!(server.path_mtu(), if answered { mtu } else { INITIAL_MTU });
+
+	// What was in flight across the moves still arrives, and nothing stays charged to the path
+	pair.drive();
+	assert_eq!(client_reads(&mut pair, client_ch, s), 5000);
+	pair.drive();
+	let server = pair.server_conn_mut(server_ch);
+	assert_eq!(server.remote_address(), validated);
+	assert_eq!(server.in_flight_and_window().0, 0);
+	assert_matches!(server.error(), None);
+}
+
+#[test]
+fn falling_back_resumes_the_full_size_challenge() {
+	let _guard = subscribe();
+	for many in [false, true] {
+		for back in [Back::TimesOut, Back::Probed, Back::Returns] {
+			for answered in [true, false] {
+				resumes_full_size_challenge(many, back, answered);
+			}
+		}
+	}
+}

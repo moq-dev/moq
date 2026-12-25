@@ -5288,11 +5288,14 @@ impl<R: Route> Conn<R> {
 
 		// Don't clobber the original path if the previous one hasn't been validated yet. We haven't
 		// updated the remote CID yet, so this captures the one the previous 4-tuple used; a path
-		// the peer's connection IDs have not reached yet has none to fall back with.
-		if prev.challenge.is_none()
+		// the peer's connection IDs have not reached yet has none to fall back with. One a short
+		// challenge validated is the last validated address too (RFC 9000 §9.3.2), and still owes its
+		// full-size check, which the probe below does not stand in for.
+		if prev.validated
 			&& let Some(cid) = self.cids[path].remote.as_ref().map(CidQueue::active)
 		{
 			let first_packet = prev.first_packet;
+			prev.full_size_due = prev.challenge.is_some();
 			prev.challenge = Some(Challenge::new(self.rng.random()));
 			self.paths[path].prev = Some(Box::new((cid, prev, previous_local_ip)));
 			// What the one before it left (`finish_validation`)
@@ -5323,13 +5326,27 @@ impl<R: Route> Conn<R> {
 		}
 	}
 
-	/// Return to the path the peer left, abandoning the unvalidated ones it moved to
+	/// Return to the path the peer left, abandoning the ones it moved to, and resume the full-size
+	/// challenge the peer left open there, if any
 	fn fall_back(&mut self, now: Instant, path: R::Path, prev: PathData, previous_local_ip: Option<IpAddr>) {
+		let abandoned_ip = R::local(self, path);
 		let abandoned = self.replace_path(now, path, prev);
 		R::set_local_ip(self, path, previous_local_ip);
+		let window = self.validation_window(path);
 		let p = &mut self.paths[path];
-		p.data.challenge = None;
-		p.timers.stop(PathTimer::PathValidation);
+		// Even one a short challenge validated: what came from there was credited to it, so an answer
+		// still queued to it has none to go off the path with
+		p.responses.forget(abandoned.remote, abandoned_ip);
+		let full_size_due = mem::take(&mut p.data.full_size_due);
+		if full_size_due {
+			debug_assert!(p.data.validated, "only a validated address is kept");
+			trace!("resuming the full-size challenge");
+			p.data.challenge = Some(Challenge::new(self.rng.random()));
+			p.timers.set(PathTimer::PathValidation, now.saturating_add(window));
+		} else {
+			p.data.challenge = None;
+			p.timers.stop(PathTimer::PathValidation);
+		}
 
 		// No path counts what went out on the abandoned ones in flight, so loss detection would
 		// never find it lost: requeue it, as those addresses may never have reached the peer. A
@@ -5342,8 +5359,9 @@ impl<R: Route> Conn<R> {
 			conn.recount_unacked(R::id(path));
 		}
 		self.set_loss_detection_timer(now, path);
-		// The path's state reads from its 4-tuple, which went back to the one it left: live again
-		if let Some(conn) = R::many(self) {
+		// The path's state reads from its 4-tuple, which went back to the one it left: live again,
+		// or once the full-size challenge ends (`finish_validation`)
+		if !full_size_due && let Some(conn) = R::many(self) {
 			conn.report(R::id(path));
 			conn.on_path_up(now, R::id(path));
 		}
@@ -5392,10 +5410,9 @@ impl<R: Route> Conn<R> {
 		// one counts from what goes there. Falling back counts the old one's again.
 		p.route.on_moved();
 		self.ack_frequency.sync_controller(&mut p.data);
-		// What an address left unvalidated, or still challenged after a short challenge, sent
-		// counted toward its own anti-amplification limit, so the answers still queued to it have
-		// no credit left to go off the path with
-		if !old.validated || old.challenge.is_some() {
+		// What an address left unvalidated sent counted toward its own anti-amplification limit, so
+		// the answers still queued to it have no credit left to go off the path with
+		if !old.validated {
 			p.responses.forget(old.remote, old_ip);
 		}
 		// The endpoint matches a stateless reset by the address it comes from, which this one

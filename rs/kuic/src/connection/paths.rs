@@ -98,6 +98,9 @@ pub(super) struct PathData {
 	/// Initially equal to `use_stateless_retry` for servers, and becomes false again on every
 	/// migration. Always true for clients.
 	pub(super) validated: bool,
+	/// Set when a migration leaves this validated address before its full-size challenge was
+	/// answered, so a return here sends that challenge again (`Conn::fall_back`)
+	pub(super) full_size_due: bool,
 	/// Total size of all UDP datagrams sent on this path
 	pub(super) total_sent: u64,
 	/// Total size of all UDP datagrams received on this path
@@ -169,6 +172,7 @@ impl PathData {
 			delivery: congestion::Delivery::default(),
 			challenge: None,
 			validated: false,
+			full_size_due: false,
 			total_sent: 0,
 			total_recvd: 0,
 			mtud,
@@ -191,6 +195,7 @@ impl PathData {
 			delivery: prev.delivery.clone(),
 			challenge: None,
 			validated: false,
+			full_size_due: false,
 			total_sent: 0,
 			total_recvd: 0,
 			mtud: prev.mtud.fork(),
