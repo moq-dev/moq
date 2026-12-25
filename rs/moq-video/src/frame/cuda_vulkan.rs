@@ -32,12 +32,9 @@ impl Importer {
 			.spawn(move || {
 				while let Ok(job) = receiver.recv() {
 					let Reap::Synchronize(stream, completion, signal_queued) = job;
-					// A device loss returns an error here instead of stranding the
-					// producer. This is the dedicated completion worker, never the
-					// producer's render thread. A failed slot is released instead of
-					// being reused with an unsignalled Vulkan semaphore.
-					let reusable = signal_queued && stream.synchronize().is_ok();
-					completion.complete(reusable);
+					// This is the dedicated completion worker, never the producer's
+					// render thread.
+					complete(completion, signal_queued, || stream.synchronize().is_ok());
 				}
 			})
 			.map_err(|e| Error::codec(anyhow::anyhow!("start Vulkan/CUDA completion worker: {e}")))?;
@@ -93,6 +90,19 @@ impl Drop for Backend {
 
 enum Reap {
 	Synchronize(Arc<CudaStream>, Box<dyn vulkan::Complete>, bool),
+}
+
+/// Return a slot once `synchronize` has drained its stream and reported whether
+/// the device survived.
+///
+/// The wait on the producer's ready signal is queued even when the completion
+/// signal is not, so the stream drains either way: completing releases the
+/// imports and the producer's own Vulkan objects. A failed slot is released
+/// instead of being reused with an unsignalled Vulkan semaphore, so a device loss
+/// never strands the producer.
+fn complete(completion: Box<dyn vulkan::Complete>, signal_queued: bool, synchronize: impl FnOnce() -> bool) {
+	let synchronized = synchronize();
+	completion.complete(signal_queued && synchronized);
 }
 
 /// One imported image retained alongside its published producer frame.
@@ -357,3 +367,7 @@ fn timeline_signal(value: u64) -> sys::CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS {
 fn cuda(action: &'static str) -> impl FnOnce(cudarc::driver::result::DriverError) -> Error {
 	move |error| Error::codec(anyhow::anyhow!("{action}: {error:?}"))
 }
+
+#[cfg(test)]
+#[path = "cuda_vulkan_test.rs"]
+mod test;

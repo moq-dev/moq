@@ -121,8 +121,8 @@ async fn vulkan_cuda_convert_resize_encode() {
 	let sd = Size::new(160, 96);
 	let color = Color::BT709;
 	let producer = Producer::new(size).expect("no Vulkan NVIDIA device: this opt-in test needs one");
-	let converter = Converter::new(0, color, NonZeroUsize::new(3).unwrap()).expect("CUDA converter");
-	assert_eq!(converter.color(), color);
+	let kernel = ConvertKernel::load(&CudaContext::new(0).expect("CUDA device 0")).expect("conversion kernel");
+	let converter = Converter::new(&kernel, color, NonZeroUsize::new(3).unwrap()).expect("CUDA converter");
 
 	// Round one, RGBA: conversion, resize, and the pool bound.
 	let mut slot = producer.slot();
@@ -394,7 +394,8 @@ async fn vulkan_cuda_three_view_workload() {
 
 	// One live buffer per view plus one of slack, the sizing the `Converter`
 	// docs recommend: each SD session scales into its own input.
-	let converter = Converter::new(0, color, NonZeroUsize::new(VIEWS + 1).unwrap()).expect("CUDA converter");
+	let kernel = ConvertKernel::load(&CudaContext::new(0).expect("CUDA device 0")).expect("conversion kernel");
+	let converter = Converter::new(&kernel, color, NonZeroUsize::new(VIEWS + 1).unwrap()).expect("CUDA converter");
 
 	let mut views = Vec::new();
 	for _ in 0..VIEWS {
@@ -630,6 +631,84 @@ async fn vulkan_cuda_auto_external_encode() {
 				.expect("producer slot returned after both renditions");
 			capture += 1;
 		}
+	}
+}
+
+/// How many CUDA completion workers this process runs, one per open `Converter`.
+/// nextest gives each test its own process, so no other test's are counted.
+fn converters() -> usize {
+	std::fs::read_dir("/proc/self/task")
+		.unwrap()
+		.filter(|task| {
+			// The kernel keeps 15 bytes of "moq-video-vulkan-cuda". A thread that
+			// exited since the listing has no name left to read.
+			std::fs::read_to_string(task.as_ref().unwrap().path().join("comm"))
+				.is_ok_and(|name| name.trim_end() == "moq-video-vulka")
+		})
+		.count()
+}
+
+/// Only an encoder that converts an image itself opens a converter: not a probe,
+/// not CPU input, not a rendition reusing the conversion cached on the image, and
+/// not one given the converted frame.
+#[tokio::test]
+#[ignore = "requires a Linux NVIDIA GPU with Vulkan/CUDA external memory and NVENC; run just rs nvidia"]
+async fn vulkan_cuda_converter_opens_on_the_first_conversion() {
+	let size = Size::new(320, 192);
+	let color = Color::BT709;
+	let producer = Producer::new(size).expect("NVIDIA Vulkan device required by opted-in test");
+	let device = producer.contract().device;
+	let pixels = gradient(size, Format::Rgba8, 0);
+
+	let mut renditions = Vec::new();
+	for output in [size, Size::new(160, 96)] {
+		let mut config = crate::encode::Config::new(output.width, output.height, crate::FrameRate::new(30, 1).unwrap());
+		config.backend = crate::encode::Backend::Named("nvenc".into());
+		config.input = Some(device);
+		config.color = Some(color);
+		// The smaller rendition also takes the full-size converted frame.
+		config.resize = Some(crate::resize::Config::default());
+		config.probe().await.expect("probe NVENC");
+		let mut encoder = crate::encode::Encoder::new(&config).expect("open NVENC");
+		let cpu = Surface::I420(expected(size, 0, color, output));
+		let packets = encoder
+			.encode_all(&VideoFrame::new(moq_net::Timestamp::ZERO, cpu))
+			.expect("encode a CPU frame");
+		assert_eq!(packets.len(), 1);
+		renditions.push(encoder);
+	}
+	assert_eq!(converters(), 0, "a converter opened before any Vulkan image");
+
+	let mut slot = producer.slot();
+	for capture in 0..2u64 {
+		let ready = capture * 2 + 1;
+		slot.owner_mut()
+			.upload(&pixels, (capture > 0).then_some(ready - 1), ready);
+		// Slot contract: the upload submitted the release and signals this timeline.
+		let (image, completion) = slot.publish(Timeline::new(ready, ready + 1).unwrap()).unwrap();
+		let timestamp = moq_net::Timestamp::from_micros((capture + 1) * 33_333).unwrap();
+		let frame = VideoFrame::new(timestamp, Surface::Vulkan(image.clone()));
+		for encoder in &mut renditions {
+			assert_eq!(encoder.encode_all(&frame).expect("encode a Vulkan image").len(), 1);
+		}
+		let converted = image
+			.converted(color, || panic!("the first rendition cached its conversion"))
+			.unwrap();
+		drop((frame, image));
+
+		let timestamp = moq_net::Timestamp::from_micros((capture + 1) * 33_333 + 16_000).unwrap();
+		let packets = renditions[1]
+			.encode_all(&VideoFrame::new(timestamp, Surface::Cuda(converted)))
+			.expect("encode a converted frame");
+		assert_eq!(packets.len(), 1);
+
+		// The worker returned the slot, so it is running and named by now.
+		slot = completion.wait().await.expect("completion worker stopped");
+		assert_eq!(
+			converters(),
+			1,
+			"only the first rendition converts, at capture {capture}"
+		);
 	}
 }
 

@@ -129,6 +129,34 @@ fn qp_bounds(qp: Qp) -> String {
 /// high-motion clip to the cap, and bounded a periodic IDR near three frames.
 const VBV_FRAMES: u32 = 3;
 
+/// Live conversions one encoder may hold before refusing another frame.
+const CONVERSIONS: NonZeroUsize = NonZeroUsize::new(8).unwrap();
+
+/// External Vulkan input, declared by [`Config::input`].
+struct External {
+	/// The space the bitstream declares, so the one images are converted to.
+	color: Color,
+	/// Loaded at open, so a driver that cannot convert is refused while another
+	/// backend can still be chosen.
+	kernel: cuda::ConvertKernel,
+	/// Opened by the first image this encoder converts itself, since it holds a
+	/// worker thread and a pool: a probe sees no image, and a rendition
+	/// usually reuses the conversion another one cached on the image. Not shared
+	/// between encoders, whose captures would compete for its pool.
+	converter: Option<cuda::Converter>,
+}
+
+impl External {
+	/// The converter, opened the first time.
+	fn converter(&mut self) -> Result<&cuda::Converter, Error> {
+		let converter = match self.converter.take() {
+			Some(converter) => converter,
+			None => cuda::Converter::new(&self.kernel, self.color, CONVERSIONS)?,
+		};
+		Ok(self.converter.insert(converter))
+	}
+}
+
 pub(crate) struct Nvenc {
 	encoder: encode::Encoder,
 	/// What every frame is written into for encoding, created by the first one.
@@ -136,7 +164,8 @@ pub(crate) struct Nvenc {
 	applied: Applied,
 	cuda: Arc<CudaContext>,
 	size: crate::Size,
-	converter: Option<cuda::Converter>,
+	/// Absent when no device was declared, which refuses external images.
+	external: Option<External>,
 	/// Only CUDA input needs a resize capability check. Probes feed exact-size CPU frames.
 	scaler: cuda::Scaler,
 	ready: VecDeque<Encoded>,
@@ -206,9 +235,15 @@ impl Nvenc {
 				),
 			)
 			.with_frame_drops(FrameDrops::Never),
-			converter: config
+			external: config
 				.input
-				.map(|_| cuda::Converter::new(cuda.ordinal(), config.resolved_color(), NonZeroUsize::new(8).unwrap()))
+				.map(|_| {
+					Ok::<_, Error>(External {
+						color: config.resolved_color(),
+						kernel: cuda::ConvertKernel::load(&cuda)?,
+						converter: None,
+					})
+				})
 				.transpose()?,
 			scaler: cuda::Scaler::default(),
 			target: None,
@@ -227,13 +262,14 @@ impl Backend for Nvenc {
 		let converted;
 		let gpu = match &frame.surface {
 			Surface::Vulkan(image) => {
-				let converter = self.converter.as_ref().ok_or_else(|| {
+				let external = self.external.as_mut().ok_or_else(|| {
 					Error::Unsupported(format!(
 						"NVENC was not opened for external Vulkan {}",
 						image.image().device
 					))
 				})?;
-				converted = image.converted(converter.color(), || {
+				converted = image.converted(external.color, || {
+					let converter = external.converter()?;
 					// Read before reserving: an exhausted pool must still signal the
 					// producer's timeline, or the unread frame loses its slot.
 					converter.import(image)?;

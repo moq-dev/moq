@@ -618,6 +618,26 @@ impl Frame {
 /// JIT-compiled by the driver like the resize kernels.
 const CONVERT_PTX: &str = include_str!("rgba_to_nv12.ptx");
 
+/// The conversion kernel loaded on one device, which a driver that cannot
+/// compile PTX refuses.
+pub(crate) struct ConvertKernel {
+	ctx: Arc<CudaContext>,
+	function: CudaFunction,
+}
+
+impl ConvertKernel {
+	pub(crate) fn load(ctx: &Arc<CudaContext>) -> Result<Self, Error> {
+		let function = ctx
+			.load_module(cudarc::nvrtc::Ptx::from_src(CONVERT_PTX))
+			.and_then(|module| module.load_function("rgba_to_nv12"))
+			.map_err(|e| Error::Unsupported(format!("CUDA color conversion unavailable: {e:?}")))?;
+		Ok(Self {
+			ctx: ctx.clone(),
+			function,
+		})
+	}
+}
+
 /// Converts imported Vulkan images to NV12 [`Frame`]s on the GPU, from a
 /// bounded pool of device buffers.
 ///
@@ -655,28 +675,17 @@ impl std::fmt::Debug for Converter {
 }
 
 impl Converter {
-	/// Open CUDA device `ordinal`, load the conversion kernel, and size the
-	/// buffer pool. One live frame per captured frame in flight, plus slack, is
-	/// a reasonable `capacity`.
-	pub(crate) fn new(ordinal: usize, color: Color, capacity: NonZeroUsize) -> Result<Self, Error> {
-		let ctx = CudaContext::new(ordinal)
-			.map_err(|e| Error::Unsupported(format!("CUDA device {ordinal} is unavailable: {e:?}")))?;
-		let kernel = ctx
-			.load_module(cudarc::nvrtc::Ptx::from_src(CONVERT_PTX))
-			.and_then(|module| module.load_function("rgba_to_nv12"))
-			.map_err(|e| Error::Unsupported(format!("CUDA color conversion unavailable: {e:?}")))?;
+	/// Start the completion worker on `kernel`'s device and size the buffer pool.
+	/// One live frame per captured frame in flight, plus slack, is a reasonable
+	/// `capacity`.
+	pub(crate) fn new(kernel: &ConvertKernel, color: Color, capacity: NonZeroUsize) -> Result<Self, Error> {
 		Ok(Self {
-			importer: cuda_vulkan::Importer::new(ordinal)?,
-			pool: Arc::new(Pool::new(Device::new(&ctx), Some(capacity))),
-			ctx,
+			importer: cuda_vulkan::Importer::new(kernel.ctx.ordinal())?,
+			pool: Arc::new(Pool::new(Device::new(&kernel.ctx), Some(capacity))),
+			ctx: kernel.ctx.clone(),
 			color,
-			kernel,
+			kernel: kernel.function.clone(),
 		})
-	}
-
-	/// The color space every converted frame is in.
-	pub fn color(&self) -> Color {
-		self.color
 	}
 
 	/// Import `frame` as its reader, so dropping it returns the producer slot
