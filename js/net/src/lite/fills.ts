@@ -537,7 +537,7 @@ export class RangeFills {
 		let maxAge: number | null | undefined;
 		for (const fill of this.#held) {
 			if (fill.start >= run.end || fill.end <= run.start) continue;
-			const age = fill.maxAge;
+			const age = fill.maxDelay?.asMillis();
 			if (age === undefined) {
 				maxAge = null;
 				break;

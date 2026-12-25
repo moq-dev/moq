@@ -468,7 +468,7 @@ impl RangeFills {
 				.held
 				.iter()
 				.filter(|fill| fill.start().group < run.end && run.start < fill.end())
-				.map(|fill| fill.max_age().unwrap_or(std::time::Duration::MAX))
+				.map(|fill| fill.max_delay().unwrap_or(std::time::Duration::MAX))
 				.max()
 				.unwrap_or(std::time::Duration::MAX);
 			self.recovered.insert(run.clone());

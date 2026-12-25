@@ -827,6 +827,7 @@ export namespace Track {
 		readonly floor: bigint;
 		frameStart(key: bigint): number;
 		isWanted(key: bigint): boolean;
+		get maxDelay(): Duration | null;
 		get order(): Track.Order;
 		get priority(): number;
 		refuseGroups(start: bigint, end: bigint, error: Error): void;

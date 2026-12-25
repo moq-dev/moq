@@ -11,6 +11,7 @@
  *
  * @module
  */
+import { Duration } from "@moq/clock";
 import { type GetPromise, type Getter, Signal } from "@moq/signals";
 import type { Skipped, TimestampMismatch } from "./error.ts";
 import type { Info as FrameInfo, Producer as FrameProducer } from "./frame.ts";
@@ -975,16 +976,26 @@ export class FillGroups {
 		return this.#pending.askers.size > 0 ? "ascending" : "descending";
 	}
 
-	/** The widest live max age among readers waiting on this fill, or `undefined` for history.
-	 * @internal */
-	get maxAge(): number | undefined {
+	/**
+	 * The widest live max delay among the subscriptions waiting on this fill, or `null` for
+	 * history or unlimited live readers.
+	 *
+	 * - `null` means a waiting subscription includes a history or unlimited live range (including
+	 *   a multi-range subscription carrying a history range elsewhere, since the value is
+	 *   aggregated per subscription), or no reader remains.
+	 * - The value can widen while the fill is open as new readers join or update their ranges, so
+	 *   handlers should re-read it while serving groups.
+	 * - Handlers rejecting stale groups must call {@link refuseGroups}, never {@link dropGroups}
+	 *   (which marks the groups lost on the track and would hide them from later history readers).
+	 */
+	get maxDelay(): Duration | null {
 		let widest: number | undefined;
 		for (const asker of this.#pending.askers) {
 			const maxAge = asker.maxAge?.();
-			if (maxAge === undefined) return undefined;
+			if (maxAge === undefined) return null;
 			widest = Math.max(widest ?? 0, maxAge);
 		}
-		return widest;
+		return widest === undefined ? null : Duration.millis(widest);
 	}
 
 	/** Whether a reader still waits for group `key` from this fill. Once false, it stays false. */

@@ -2761,3 +2761,105 @@ for (const ending of ["grace", "late", "cached"] as const) {
 		broadcast.close();
 	});
 }
+
+test("fill: maxDelay exposes live budget on sparse tracks and refuseGroups preserves history", async () => {
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	const requests = track.requests();
+
+	requests.createGroup({ payload: enc.encode("0"), timestamp: Timestamp.fromMillis(0) }).finishAt(1_000n);
+
+	const live = track.subscribe({ ranges: [{ start: { live: { min: null, max: Duration.secs(3) } } }] }).ordered();
+	const first = defined(await live.nextItem());
+	expect(first).toMatchObject({ kind: "group", group: { start: 0n } });
+	if (first.kind === "group") first.group.close();
+
+	requests.createGroup({ payload: enc.encode("41"), timestamp: Timestamp.fromMillis(41_000) }).finishAt(42_000n);
+
+	expect(live.tryNextItem()).toBeUndefined();
+
+	const fill = defined(await requests.requestedFill());
+	expect([fill.start, fill.end]).toEqual([1_000n, 41_000n]);
+	expect(fill.maxDelay).toEqual(Duration.secs(3));
+
+	fill.refuseGroups(1_000n, 41_000n, new StreamError(StreamCode.Old));
+	fill.close();
+
+	expect(await live.nextItem()).toMatchObject({ kind: "gap", start: 1_000n, end: 41_000n });
+	const latest = defined(await live.nextItem());
+	expect(latest).toMatchObject({ kind: "group", group: { start: 41_000n } });
+	if (latest.kind === "group") latest.group.close();
+
+	// Refusing did not mark the groups lost, so a later history reader still asks for them.
+	const hist = track.subscribe({ ranges: [{ start: 1_000n, end: 40_999n }] }).ordered();
+	expect(hist.tryNextItem()).toBeUndefined();
+	const refill = defined(await requests.requestedFill());
+	expect([refill.start, refill.end]).toEqual([1_000n, 41_000n]);
+	expect(refill.maxDelay).toBeNull();
+
+	refill.close();
+	hist.close();
+	live.close();
+	requests.close();
+	broadcast.close();
+});
+
+test("fill: maxDelay widens to null when a history or unlimited live reader joins", async () => {
+	for (const wider of [{ start: 1_000n, end: 40_999n }, { start: { live: { min: null, max: null } } }] as const) {
+		const broadcast = new BroadcastProducer();
+		const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+		const requests = track.requests();
+
+		requests.createGroup({ payload: enc.encode("0"), timestamp: Timestamp.fromMillis(0) }).finishAt(1_000n);
+
+		const live = track.subscribe({ ranges: [{ start: { live: { min: null, max: Duration.secs(3) } } }] }).ordered();
+		const first = defined(await live.nextItem());
+		if (first.kind === "group") first.group.close();
+
+		requests.createGroup({ payload: enc.encode("41"), timestamp: Timestamp.fromMillis(41_000) }).finishAt(42_000n);
+		expect(live.tryNextItem()).toBeUndefined();
+
+		const fill = defined(await requests.requestedFill());
+		expect(fill.maxDelay).toEqual(Duration.secs(3));
+
+		const joiner = track.subscribe({ ranges: [wider] }).ordered();
+		for (let item = joiner.tryNextItem(); item; item = joiner.tryNextItem()) {
+			if (item.kind === "group") item.group.close();
+		}
+		expect(fill.maxDelay).toBeNull();
+
+		fill.close();
+		joiner.close();
+		live.close();
+		requests.close();
+		broadcast.close();
+	}
+});
+
+test("fill: maxDelay is conservatively null for a mixed history and live subscription", async () => {
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	const requests = track.requests();
+
+	requests.createGroup({ payload: enc.encode("0"), timestamp: Timestamp.fromMillis(0) }).finishAt(1_000n);
+
+	const mixed = track
+		.subscribe({
+			ranges: [{ start: 0n, end: 0n }, { start: { live: { min: null, max: Duration.secs(3) } } }],
+		})
+		.ordered();
+	const first = defined(await mixed.nextItem());
+	if (first.kind === "group") first.group.close();
+
+	requests.createGroup({ payload: enc.encode("41"), timestamp: Timestamp.fromMillis(41_000) }).finishAt(42_000n);
+	expect(mixed.tryNextItem()).toBeUndefined();
+
+	const fill = defined(await requests.requestedFill());
+	expect([fill.start, fill.end]).toEqual([1_000n, 41_000n]);
+	expect(fill.maxDelay).toBeNull();
+
+	fill.close();
+	mixed.close();
+	requests.close();
+	broadcast.close();
+});

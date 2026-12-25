@@ -1594,6 +1594,11 @@ impl Cursor {
 			Poll::Ready(Ok(range)) => Poll::Ready(range),
 			Poll::Ready(Err(_)) | Poll::Pending => Poll::Pending,
 		};
+		if next.is_ready() && !self.state.read().data.upstream.anchors.received() {
+			// Reporting a drop shrinks `record.untold`, which `find_unanswered` reads on an
+			// authored track: reopen a parked group read so it advances past the refused span.
+			idle::Idle::reopen(&mut self.idle);
+		}
 		if let Poll::Ready((ref gap, Hole::Skip)) = next
 			&& let Some(misses) = &mut self.misses
 			&& self.record.delivered.covers(gap.clone())

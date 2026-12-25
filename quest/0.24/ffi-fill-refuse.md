@@ -12,7 +12,7 @@ Tracked in [moq-dev/moq#10226](https://github.com/moq-dev/moq/issues/10226) (wit
 
 Decided 2026-12-25 (maintainer, `/quest-import` of [moq-dev/moq#13782](https://github.com/moq-dev/moq/issues/13782)): ✅ retire `quest/0.23/ffi-exporter.md` and rebase this quest onto UniFFI so useful FFI additions ship on the supported UniFFI stack instead of blocking on `kixel-ai/rattle2` `snek ffi` v2 (rejected: blocking every dependent FFI quest on `snek ffi` v2; keeping `rust2`'s `ffi-exporter`).
 
-Rust `FillGroups::refuse_groups` (`rs/moq-net/src/model/track/fill.rs`) already exists (and `FillGroups::max_delay` is added by [fill-groups-max-delay](/quest/0.22.x/fill-groups-max-delay.md)), while `MoqFill` (`rs/moq-ffi/src/producer.rs`) exposes only `accept` and `drop_groups` (and dropping an unanswered fill permanently drops owed groups).
+Rust `FillGroups::refuse_groups` and `FillGroups::max_delay` (`rs/moq-net/src/model/track/fill.rs`) already exist, while `MoqFill` (`rs/moq-ffi/src/producer.rs`) exposes only `accept` and `drop_groups` (and dropping an unanswered fill permanently drops owed groups).
 
 Steps:
 - Expose `refuse_groups` on `MoqFill` in `rs/moq-ffi` via UniFFI (accepting a typed stream error / `MoqStreamError` consistent with `moq-ffi`'s error conventions) and `max_delay` (returning an optional duration / `None` for history or unlimited live readers, matching `FillGroups::max_delay`).
@@ -24,7 +24,3 @@ Public API: additive `refuse_groups` and `max_delay` methods on `MoqFill` and al
 ## Closes
 
 - [#10226](https://github.com/moq-dev/moq/issues/10226)
-
-## Related
-
-- [Expose FillGroups max delay for on-demand fill handlers](/quest/0.22.x/fill-groups-max-delay.md) - exposes `FillGroups::max_delay` in Rust and JS; FFI support is folded here because `MoqFill` cannot refuse groups yet

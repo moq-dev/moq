@@ -216,8 +216,7 @@ impl Asks {
 		}
 	}
 
-	#[cfg(feature = "async")]
-	fn max_age(&self) -> Duration {
+	fn max_delay(&self) -> Duration {
 		self.max_ages
 			.last_key_value()
 			.map_or(Duration::MAX, |(max_age, _)| *max_age)
@@ -1567,10 +1566,19 @@ impl FillGroups {
 		self.inner.asks.read().order()
 	}
 
-	/// The widest live max age covering this fill, or unlimited for history.
-	#[cfg(feature = "async")]
-	pub(crate) fn max_age(&self) -> Option<Duration> {
-		super::super::subscription::max_of(self.inner.asks.read().max_age())
+	/// The widest live max delay among the subscriptions waiting on this fill, or `None` for
+	/// history or unlimited live readers.
+	///
+	/// - `None` means a waiting subscription includes a history or unlimited live range
+	///   (including a multi-range subscription carrying a history range elsewhere, since the value
+	///   is aggregated per subscription), or no reader remains.
+	/// - The value can widen while the fill is open as new readers join or update their ranges, so
+	///   handlers should re-read it while serving groups.
+	/// - Handlers rejecting stale groups must call [`Self::refuse_groups`], never
+	///   [`Self::drop_groups`] (which marks the groups lost on the track and would hide them from
+	///   later history readers).
+	pub fn max_delay(&self) -> Option<Duration> {
+		super::super::subscription::max_of(self.inner.asks.read().max_delay())
 	}
 
 	/// Insert group `key` into the track's cache, handing it to the readers waiting on
