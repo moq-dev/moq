@@ -3,6 +3,7 @@ import { Duration, Instant, yieldNow } from "@moq/clock";
 import { Producer as BroadcastProducer } from "./broadcast.ts";
 import { useManualClock } from "./clock.test-util.ts";
 import { defined } from "./defined.test-util.ts";
+import { StreamCode, StreamError } from "./error.ts";
 import type { Producer as GroupProducer } from "./group.ts";
 import { WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
@@ -440,6 +441,67 @@ test("a moved track stays while its new route delivers, and returns once that ro
 	closers.pricey();
 	await clock.advance(Duration.millis(100));
 	expect(await read()).toEqual(["6:6"]);
+});
+
+/**
+ * {@link routes} with the track moved off its stalled route onto the standby's, then a cheaper
+ * third route taking over, which answers the first request for the track with `err`.
+ */
+async function beaten(err: Error) {
+	const moved = await routes(true);
+	const { clock, origin, cheap, pricey, read } = moved;
+	cheap.write(0n);
+	pricey.write(0n);
+	await clock.advance(Duration.millis(100));
+	expect(await read()).toEqual(["0:0"]);
+	pricey.write(1n);
+	await clock.advance(Duration.millis(2_100));
+	expect(await read()).toEqual(["1:1"]);
+
+	const better = new BroadcastProducer();
+	cleanups.push(() => better.close());
+	const asked = wireOf(better).requested();
+	cleanups.push(serve(origin, better, 0n));
+	await clock.advance(Duration.ZERO);
+	defined(await asked).reject(err);
+	await clock.advance(Duration.millis(100));
+	// The copy it moved to keeps feeding it.
+	pricey.write(2n);
+	expect(await read()).toEqual(["2:2"]);
+	return { ...moved, better };
+}
+
+// Mirrors the Rust front's `a_refused_takeover_reports_once_its_alternate_refuses`.
+test("a refused takeover reports the refusal once the standby's route it left fails", async () => {
+	const refusal = new StreamError(StreamCode.NotSupported);
+	const { clock, pricey, sub } = await beaten(refusal);
+	expect(sub.closed.peek()).toBeUndefined();
+	hooks.abortTrack(pricey.track, new StreamError(StreamCode.Internal));
+	const ended = sub.recvGroup().then(
+		() => undefined,
+		(err: unknown) => err,
+	);
+	await clock.advance(Duration.secs(20));
+	expect(sub.closed.peek()).toBe(refusal);
+	expect(await ended).toBe(refusal);
+});
+
+// Mirrors the Rust front's `a_takeover_serving_on_retry_keeps_a_standby`.
+test("a takeover that lost the track once, then serves it, still yields to a standby", async () => {
+	const { clock, origin, better, pricey, read } = await beaten(new StreamError(StreamCode.Unroutable));
+	const track = defined(better.createTrack("video", { maxAge: null }));
+	// The table moves with the same route winning: it is asked again, and serves.
+	cleanups.push(serve(origin, new BroadcastProducer(), 50n));
+	await clock.advance(Duration.millis(100));
+	hooks.createEmpty(track, 3n).writeFrame({ payload: enc.encode("better"), timestamp: Timestamp.unscaled(3n) });
+	expect(await read()).toEqual(["3:better"]);
+
+	// It stalls while the standby's route delivers, which takes the track again once the standby
+	// gives up on the first stalled route.
+	pricey.write(3n);
+	pricey.write(4n);
+	await clock.advance(Duration.secs(20));
+	expect(await read()).toEqual(["4:4"]);
 });
 
 test("a stalled route still yields to its standby once the publisher's epoch moves", async () => {

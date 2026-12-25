@@ -8403,6 +8403,138 @@ async fn incompatible_successor_is_refused() {
 	}
 }
 
+/// Write group `start` of `track`, holding `payload` alone.
+#[cfg(feature = "async")]
+fn write_group(track: &track::Producer, start: u64, payload: &'static [u8]) {
+	let mut group = track.create_empty(crate::group::Info { start }).unwrap();
+	group.write_frame(Frame::new(group.key_time(), payload)).unwrap();
+	group.finish().unwrap();
+}
+
+/// Read the next group of `subscription` within `patience`, as its start and only frame.
+#[cfg(feature = "async")]
+async fn read_group(subscription: &mut track::Subscriber, patience: Duration) -> Result<(u64, Vec<u8>), Error> {
+	let mut group = kio::clock::timeout(patience, subscription.recv_group())
+		.await
+		.expect("the reader hangs")?
+		.expect("track ended early");
+	let frame = group.read_frame().await?.expect("frame");
+	Ok((group.start, frame.payload.to_vec()))
+}
+
+/// Announce a route of the shared identity at `cost` that serves every request from `source`,
+/// until the returned task is dropped.
+#[cfg(feature = "async")]
+fn serve_route(producer: &Producer, cost: u64, source: &broadcast::Producer) -> impl Sized + use<> {
+	let claim = producer
+		.forward("room", RouteInfo::new().with_identity(identity(), 0).with_cost(cost))
+		.unwrap();
+	let source = source.clone();
+	kio::clock::sim::spawn(async move {
+		while let Some(request) = claim.requested().await {
+			request.serve(&source);
+		}
+	})
+}
+
+/// A track that a standby moved off its stalled route and that a better route then takes over,
+/// answering the first request for it with `refuse`.
+#[cfg(feature = "async")]
+struct Beaten<R> {
+	producer: Producer,
+	subscription: track::Subscriber,
+	/// The copy of the route the standby moved the track to.
+	alternate: track::Producer,
+	/// What the better route is asked.
+	better: crate::broadcast::Requests,
+	_held: (broadcast::Consumer, track::Producer, Vec<broadcast::Producer>, Vec<R>),
+}
+
+#[cfg(feature = "async")]
+async fn beaten(refuse: crate::StreamError) -> Beaten<impl Sized> {
+	let producer = Config {
+		update_hold: Duration::ZERO,
+		standby: true,
+		..Config::from(origin(1))
+	}
+	.produce();
+	let (stalled, moved) = (broadcast::Info::new().produce(), broadcast::Info::new().produce());
+	let first = stalled.create_track("video", track::Info::timed()).unwrap();
+	let alternate = moved.create_track("video", track::Info::timed()).unwrap();
+	let mut routes = vec![serve_route(&producer, 5, &stalled), serve_route(&producer, 9, &moved)];
+	let resolved = producer.consume().request("room/alice", None).await.unwrap();
+	let mut subscription = resolved.track("video").unwrap().subscribe(None).await.unwrap();
+	for track in [&first, &alternate] {
+		write_group(track, 0, b"zero");
+	}
+	let patience = Duration::from_secs(5);
+	assert_eq!(read_group(&mut subscription, patience).await.unwrap().0, 0);
+	// The serving route stalls, and its standby moves the track.
+	kio::clock::sleep(Duration::from_millis(100)).await;
+	write_group(&alternate, 1, b"one");
+	assert_eq!(read_group(&mut subscription, patience).await.unwrap().0, 1);
+
+	let newcomer = broadcast::Info::new().produce();
+	let mut better = newcomer.requests();
+	routes.push(serve_route(&producer, 1, &newcomer));
+	kio::clock::timeout(patience, better.requested_track())
+		.await
+		.expect("the better route is asked")
+		.unwrap()
+		.reject(Error::Stream(refuse));
+	kio::clock::sleep(Duration::from_millis(100)).await;
+	// The copy it moved to keeps feeding it.
+	write_group(&alternate, 2, b"two");
+	assert_eq!(read_group(&mut subscription, patience).await.unwrap().0, 2);
+	Beaten {
+		producer,
+		subscription,
+		alternate,
+		better,
+		_held: (resolved, first, vec![stalled, moved, newcomer], routes),
+	}
+}
+
+/// A better route refuses the track, and the alternate it stays on then fails and refuses it too:
+/// the reader ends with the refusal rather than wait forever.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_refused_takeover_ends_the_reader_once_its_alternate_fails() {
+	let mut rig = beaten(crate::StreamError::NotSupported).await;
+	rig.alternate.abort(Error::Dropped).unwrap();
+	let ended = read_group(&mut rig.subscription, Duration::from_secs(20)).await;
+	assert!(
+		matches!(ended, Err(Error::Stream(crate::StreamError::NotSupported))),
+		"{ended:?}"
+	);
+}
+
+/// A better route loses the track once, then serves it when the table moves: when it stalls, its
+/// standby still moves the track.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_takeover_serving_on_retry_still_yields_to_a_standby() {
+	let mut rig = beaten(crate::StreamError::Unroutable).await;
+	// A costlier route coming moves the table, with the better one still winning.
+	let _other = serve_route(&rig.producer, 50, &broadcast::Info::new().produce());
+	let better = kio::clock::timeout(Duration::from_secs(1), rig.better.requested_track())
+		.await
+		.expect("the better route is asked again")
+		.unwrap()
+		.accept(track::Info::timed());
+	write_group(&better, 3, b"better");
+	let patience = Duration::from_secs(30);
+	assert_eq!(
+		read_group(&mut rig.subscription, patience).await.unwrap(),
+		(3, b"better".to_vec())
+	);
+	// It stalls while the alternate delivers.
+	kio::clock::sleep(Duration::from_millis(100)).await;
+	write_group(&rig.alternate, 3, b"better");
+	write_group(&rig.alternate, 4, b"four");
+	assert_eq!(read_group(&mut rig.subscription, patience).await.unwrap().0, 4);
+}
+
 /// Routes with one identity serve one broadcast: when the serving route dies, the
 /// subscription resumes through another with that identity, whatever its first hop,
 /// or with none at all.

@@ -509,6 +509,204 @@ fn a_detour_stops_watching_a_draining_serving_route() {
 	}
 }
 
+/// [`moved`], with route 3 beating both routes and asked for `video` as source 300, while the
+/// alternate's copy keeps feeding it.
+fn moved_then_beaten() -> Front {
+	let mut front = moved();
+	front.step(Event::Alternates {
+		routes: vec![remote(1), remote(2)],
+	});
+	front.step(Event::Selected {
+		best: Some(remote(3)),
+		serving_closing: false,
+		superseded: false,
+	});
+	let attached = front.step(Event::Resolved {
+		route: 3,
+		result: Ok(300),
+	});
+	assert!(
+		attached
+			.iter()
+			.any(|action| matches!(action, Action::Query { source: 300, .. })),
+		"{attached:?}"
+	);
+	let track = &front.tracks[&name("video")];
+	assert_eq!(track.draining, Some(200));
+	assert_eq!(track.detour, None);
+	front
+}
+
+/// A better route refusing a track returns it to the alternate copy it left, read again as that
+/// route's own: once that copy fails and its source refuses too, the track reports the refusal
+/// rather than wait on a copy that already ended.
+#[test]
+fn a_refused_takeover_reports_once_its_alternate_refuses() {
+	let mut front = moved_then_beaten();
+	front.step(Event::TrackInfo {
+		track: name("video"),
+		source: 300,
+		closing: false,
+		result: Err(Error::Stream(crate::StreamError::NotSupported).into()),
+	});
+	let track = &front.tracks[&name("video")];
+	assert_eq!(track.state, TrackState::Spliced { source: 200 });
+	assert_eq!(track.detour, Some(2));
+	assert_eq!(track.draining, None, "the copy it reads again drains no longer");
+
+	let failed = front.step(Event::TrackEnded {
+		track: name("video"),
+		source: 200,
+		closing: false,
+		result: Err(Error::Dropped),
+		delivered: true,
+	});
+	assert!(
+		failed
+			.iter()
+			.any(|action| matches!(action, Action::Query { source: 200, .. })),
+		"{failed:?}"
+	);
+	let refused = front.step(Event::TrackInfo {
+		track: name("video"),
+		source: 200,
+		closing: false,
+		result: Err(Error::Stream(crate::StreamError::NotFound).into()),
+	});
+	assert!(
+		refused.iter().any(|action| matches!(
+			action,
+			Action::Abort {
+				refusal: track::Refusal::Failed {
+					err: Error::Stream(crate::StreamError::NotSupported),
+					..
+				},
+				..
+			}
+		)),
+		"{refused:?}"
+	);
+}
+
+/// A better route that lost a track once, then serves it when asked again, reads it off the
+/// detour: the standby watches another route, which the track moves to once the better one stalls.
+#[test]
+fn a_takeover_serving_on_retry_keeps_a_standby() {
+	let mut front = moved_then_beaten();
+	front.step(Event::TrackInfo {
+		track: name("video"),
+		source: 300,
+		closing: false,
+		result: Err(Error::Stream(crate::StreamError::Unroutable).into()),
+	});
+	let track = &front.tracks[&name("video")];
+	assert_eq!(track.state, TrackState::Spliced { source: 200 });
+	assert_eq!(track.detour, Some(2));
+	assert_eq!(track.draining, None);
+
+	// The table moves: route 3 is asked again, the alternate's copy read until it answers.
+	let asked = front.step(Event::Selected {
+		best: Some(remote(3)),
+		serving_closing: false,
+		superseded: false,
+	});
+	assert!(
+		asked
+			.iter()
+			.any(|action| matches!(action, Action::Query { source: 300, .. })),
+		"{asked:?}"
+	);
+	let track = &front.tracks[&name("video")];
+	assert_eq!(track.detour, None);
+	assert_eq!(track.draining, Some(200));
+
+	let served = front.step(Event::TrackInfo {
+		track: name("video"),
+		source: 300,
+		closing: false,
+		result: Ok(info()),
+	});
+	assert!(
+		served
+			.iter()
+			.any(|action| matches!(action, Action::Splice { source: 300, .. })),
+		"{served:?}"
+	);
+	let (route, source) = front.tracks[&name("video")].watching.expect("a standby");
+	assert_eq!(
+		(route, source),
+		(2, Some(200)),
+		"the standby watches a route other than 3"
+	);
+
+	let lagged = front.step(Event::Lagged { track: name("video") });
+	assert!(
+		lagged
+			.iter()
+			.any(|action| matches!(action, Action::Query { source: 200, .. })),
+		"{lagged:?}"
+	);
+}
+
+/// The copy a track drains dying while the better route is asked again leaves nothing to read once
+/// that route loses the track again: it moves to an attached alternate rather than wait.
+#[test]
+fn a_track_stranded_without_a_copy_moves_to_an_alternate() {
+	let mut front = moved_then_beaten();
+	let unroutable = || Event::TrackInfo {
+		track: name("video"),
+		source: 300,
+		closing: false,
+		result: Err(Error::Stream(crate::StreamError::Unroutable).into()),
+	};
+	front.step(unroutable());
+	front.step(Event::Selected {
+		best: Some(remote(3)),
+		serving_closing: false,
+		superseded: false,
+	});
+	front.step(Event::TrackEnded {
+		track: name("video"),
+		source: 200,
+		closing: false,
+		result: Err(Error::Dropped),
+		delivered: true,
+	});
+	let track = &front.tracks[&name("video")];
+	assert_eq!(track.state, TrackState::Querying { source: 300 });
+	assert_eq!(track.draining, None);
+
+	let lost = front.step(unroutable());
+	assert!(
+		lost.iter()
+			.any(|action| matches!(action, Action::Query { source: 200, .. })),
+		"{lost:?}"
+	);
+	assert_eq!(front.tracks[&name("video")].detour, Some(2));
+	// That alternate refusing too leaves it waiting for the table to move.
+	let refused = front.step(Event::TrackInfo {
+		track: name("video"),
+		source: 200,
+		closing: false,
+		result: Err(Error::Stream(crate::StreamError::NotFound).into()),
+	});
+	assert!(
+		!refused.iter().any(|action| matches!(action, Action::Query { .. })),
+		"{refused:?}"
+	);
+	let asked = front.step(Event::Selected {
+		best: Some(remote(3)),
+		serving_closing: false,
+		superseded: false,
+	});
+	assert!(
+		asked
+			.iter()
+			.any(|action| matches!(action, Action::Query { source: 300, .. })),
+		"{asked:?}"
+	);
+}
+
 /// A content verdict from the alternate a track moved to ends the track, as from any copy.
 #[test]
 fn a_detour_ending_on_a_content_verdict_aborts_the_track() {
