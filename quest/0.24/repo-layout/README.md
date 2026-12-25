@@ -2,11 +2,11 @@
 
 ## Goal
 
-Streamline `moq`'s non-code surface (shared fixtures, test layout, bindings layout, script/justfile sprawl, and root hygiene) without churning `rs/` or `js/` crate paths or duplicating existing dev-loop, `quest.toml`, `rust2-ffi`, or `rust2-release` quests.
+Streamline `moq`'s non-code surface (shared fixtures, test layout, bindings layout, script/justfile sprawl, and root hygiene) without churning `rs/` or `js/` crate paths or duplicating existing dev-loop, `quest.toml`, or `rust2-release` quests.
 
 Once all children merge, verify [doc/setup/repository.md](/doc/setup/repository.md), [README.md](/README.md), [CONTRIBUTING.md](/CONTRIBUTING.md), and [AGENTS.md](/AGENTS.md) reflect the final `vectors/`, `sdk/`, `test/`, `rs/xtask`, and `justfile` layout with no stale path references.
 
-Non-goals: reorganizing `rs/` or `js/` crates into layer subdirectories; replacing `crate2nix` / `rs/Cargo.nix`; adopting `treefmt`; extracting `demo/carla`, `rs/moq-boy`/`demo/boy`, or `test/smoke/`; consolidating per-package `MIGRATE.md` files (kept for `release-rust2`); duplicating `quest-task-cache`, the layered devShells from [moq-dev/moq#11284](https://github.com/moq-dev/moq/pull/11284), `ffi-exporter`, `release-rust2`, `delete-dart`, `c-retire`, or `retire-infra-nix`.
+Non-goals: reorganizing `rs/` or `js/` crates into layer subdirectories; replacing `crate2nix` / `rs/Cargo.nix`; adopting `treefmt`; extracting `demo/carla`, `rs/moq-boy`/`demo/boy`, or `test/smoke/`; consolidating per-package `MIGRATE.md` files (kept for `release-rust2`); duplicating `quest-task-cache`, the layered devShells from [moq-dev/moq#11284](https://github.com/moq-dev/moq/pull/11284), `release-rust2`, `delete-dart`, `c-retire`, or `retire-infra-nix`.
 
 ## Plan
 
@@ -21,5 +21,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Move root pyproject.toml and uv.lock into sdk/py/](/quest/0.24/py-manifest-into-sdk.md) - follow-up after `ffi-exporter` drops maturin
+- [Move root pyproject.toml and uv.lock into sdk/py/](/quest/parked/py-manifest-into-sdk.md) - follow-up after `snek ffi` v2 drops maturin
 - [Move remaining infra/ workers and bucket configs to moq-dev/moq.dev](/quest/0.24/extract-infra-to-moq-dev.md) - moves `infra/` once `retire-infra-nix` lands

@@ -4,7 +4,7 @@
 
 `moq-net`'s logical track resume reader (`rs/moq-net/src/model/resume.rs`, `rs/moq-net/src/model/resume/{reader,copy,subscriber}.rs`, `rs/moq-net/src/model/skips.rs`, and `rs/moq-net/src/model/track/`) runs directly as a pure `klaw` check in `cargo nextest` covering every case and invariant of `ResumeReader.tla` plus persistent ordered reader delivery and `TrackState::let_go` cache release, every unverified implicit invariant on this path is extracted and proved or refuted with a counterexample fix/quest, and `rs/moq-net/verify/resume/` plus its Weekly/Nightly `resume` TLA+ matrix leg are deleted only once the `klaw` replacement passes.
 
-Boundaries and non-goals: Rust proofs only (no hand-written `js/net` formalization until [rust2-wasm](/quest/0.23/rust2-wasm/README.md)); no new TLA+ models; leave `FailoverChain.tla` and `.claude/skills/verify-failover/` untouched.
+Boundaries and non-goals: Rust proofs only (no hand-written `js/net` formalization; `js/net` relies on shared vectors and interop until a measured `rattle2` replacement exists); no new TLA+ models; leave `FailoverChain.tla` and `.claude/skills/verify-failover/` untouched.
 
 ## Plan
 

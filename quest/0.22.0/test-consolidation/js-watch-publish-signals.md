@@ -2,13 +2,13 @@
 
 ## Goal
 
-Cut ~25k LoC (~60% of the 42.2k test LoC across staying Phase-2 JS packages `js/watch`, `js/publish`, and `js/signals`) by replacing ~1,500 LoC of duplicated hand-rolled `Fake*` WebCodecs/WebAudio `globalThis` mocks and 355 spy/call-count assertions with one tiny shared test adapter (~150 LoC), real Playwright browser quirk tests, and 3 state-machine property tests.
+Cut ~25k LoC (~60% of the 42.2k test LoC across `js/watch`, `js/publish`, and `js/signals`) by replacing ~1,500 LoC of duplicated hand-rolled `Fake*` WebCodecs/WebAudio `globalThis` mocks and 355 spy/call-count assertions with one tiny shared test adapter (~150 LoC), real Playwright browser quirk tests, and 3 state-machine property tests.
 
-Non-goals: touching Phase-1 packages retiring under [rust2-wasm](/quest/0.23/rust2-wasm/README.md) (`js/{net,qmux,hang,json,msf,auth,stats}`), deleting `preview-transcode.ts` (owned by [delete-preview-transcode](/quest/0.23/delete-preview-transcode.md)), or changing public JS APIs.
+Non-goals: touching protocol packages (`js/{net,qmux,hang,json,msf,auth,stats}`; `js/net` test consolidation is tracked in [js-net-pre-cutover](/quest/0.22.0/test-consolidation/js-net-pre-cutover.md)), deleting `preview-transcode.ts` (owned by [delete-preview-transcode](/quest/0.23/delete-preview-transcode.md)), or changing public JS APIs.
 
 ## Plan
 
-Decided 2026-12-24 (maintainer, `/quest-plan`): ✅ prune staying Phase-2 JS packages (`js/watch`, `js/publish`, `js/signals`) alongside Rust consolidation rather than deferring to `rust2-wasm` Phase 2.
+Decided 2026-12-24 (maintainer, `/quest-plan`): ✅ prune `js/watch`, `js/publish`, and `js/signals` alongside Rust consolidation.
 
 Approach:
 

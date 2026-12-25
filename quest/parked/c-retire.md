@@ -40,6 +40,6 @@ replaces them.
 
 ## Required
 
-- [Generated C publication](/quest/0.24/c-publish.md) - the replacement is available and verified, and the smoke client checks it
-- [C consumers](/quest/0.23/c/consumers.md) - the interop client and `doc/lib/c` samples no longer call the hand-written ABI
+- [Generated C publication](/quest/parked/c-publish.md) - the replacement is available and verified, and the smoke client checks it
+- [C consumers](/quest/parked/c/consumers.md) - the interop client and `doc/lib/c` samples no longer call the hand-written ABI
 - [Cycle cut](/quest/0.24/cycle-cut.md) - stays held behind the cut that publishes `moq-c` until rollover leaves it in the next breaking milestone

@@ -20,11 +20,11 @@ hand-written API ships at the cut as `libmoq` 0.22, its final line, and
 unpublished until this quest. So this is the first `moq-c` anyone can
 install: it supersedes no published `moq-c`, and the published package it
 replaces for C users is `libmoq`, whose source stays until
-[c-retire](/quest/0.24/c-retire.md). Its version is the shared minor
+[c-retire](/quest/parked/c-retire.md). Its version is the shared minor
 of the cut that ships it (`sh/version.py`).
 
 The smoke client moves here rather than with
-[C consumers](/quest/0.23/c/consumers.md) because it checks a published archive,
+[C consumers](/quest/parked/c/consumers.md) because it checks a published archive,
 and the generated one publishes only after that quest (decided 2026-10-31).
 The move also takes the client from hand-written libmoq's `moq_origin_follow`
 onto the generated `request`/`follow` (the other four smoke clients already migrated).
@@ -32,4 +32,4 @@ onto the generated `request`/`follow` (the other four smoke clients already migr
 ## Required
 
 - [Cycle cut](/quest/0.24/cycle-cut.md) - the breaking cut publishes the generated `moq-c` before this proves it from the registry
-- [Generated C bindings](/quest/0.23/c/README.md) - package and consumers pass before publication
+- [Generated C bindings](/quest/parked/c/README.md) - package and consumers pass before publication

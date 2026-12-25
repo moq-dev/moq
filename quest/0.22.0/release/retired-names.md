@@ -31,7 +31,7 @@ doing nothing).
     stay up, so don't publish a stub over it.
   - `libmoq` is the name the hand-written C API ships under at 0.22, so it
     gets no pointer at this cut. Its pointer at `moq-c` comes when the generated package
-    publishes ([c-retire](/quest/0.24/c-retire.md)).
+    publishes ([c-retire](/quest/parked/c-retire.md)).
 - Deprecate with a message: `moq-room` and `moq-native`
   ([moq-dev/moq#8450](https://github.com/moq-dev/moq/pull/8450)),
   `moq-binary`, and `moq-boy` with `@moq/boy`, which

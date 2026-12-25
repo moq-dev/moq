@@ -10,7 +10,7 @@ Non-goals: paths hidden by a leading `.` and the `hidden` option on announcement
 
 Decided 2026-12-22 (maintainer): ✅ in `0.23`, every route starts hidden until `announce()` in every language (rejected: keeping the visible default and fixing only the samples). A separate Fix PR fixes the `0.22` samples first.
 
-- **Remove the option:** `RouteOptions::hidden()` in `moq-net`, `hidden` on `@moq/net`'s `RouteOptions`, `MoqRouteOptions.hidden`, and its copies in the Python, Go, Kotlin, and Swift wrappers. `rs/libmoq`'s `hidden` field goes too if [generated C](/quest/0.23/c/README.md) has not deleted the crate yet.
+- **Remove the option:** `RouteOptions::hidden()` in `moq-net`, `hidden` on `@moq/net`'s `RouteOptions`, `MoqRouteOptions.hidden`, and its copies in the Python, Go, Kotlin, and Swift wrappers. `rs/libmoq`'s `hidden` field goes too if [generated C](/quest/parked/c/README.md) has not deleted the crate yet.
 - **It covers everything that takes those options:** `origin.route`, `origin.claim`, and a claim's `request.route`. A claim and a job's route already have `announce()`. A job's requesters wait until its route announces or drops, so say so on `request.route`.
 - **Simplify moq-ffi:** `MoqRoute::options` and the `visible` flag exist only to attach the catalog before announcing. They go once every route starts hidden.
 - **Update every caller** (~1,300 constructor call sites in Rust alone, plus JS and every binding) that relied on the default to announce after its tracks and request handlers exist, not on the line after creating the route. Use an AST codemod (`ast-grep`) to find and update them. Convenience layers that create a route for the app, such as the CLI, GStreamer, and gateway publishers, keep announcing for it.

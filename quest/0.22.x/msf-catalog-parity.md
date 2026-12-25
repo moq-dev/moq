@@ -87,7 +87,6 @@ Public API: additive helper in `@moq/hang/cmaf` if exported (update `js/hang/api
 
 ## Related
 
-- [Retire the hand-written JS protocol port](/quest/0.23/rust2-wasm/retire-js-protocol-port.md) - later replaces hand-written `js/msf` with shared `.wasm`, keeping the shared parity fixture valuable across the migration
 - [Replay catalog history in unbounded fMP4, MP4, H.264, and H.265 exports](/quest/0.22.x/mux-export-catalog-history.md) - also edits `rs/moq-mux/src/catalog/msf/consumer.rs`
 - [Catalog finished tracks](/quest/0.23/catalog-finished-tracks.md) - also touches `rs/moq-mux` MSF catalog conversion
 - [Shared corpora live in each crate's fixtures/](/quest/parked/corpus-fixtures.md) - places shared corpora under `rs/moq-msf/fixtures/`

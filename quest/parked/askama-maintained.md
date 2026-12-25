@@ -12,9 +12,11 @@ generator dependency and remove RUSTSEC-2026-0374 from `deny.toml`;
 Check the upstream [TOML dependency](https://github.com/askama-rs/askama/blob/main/askama_derive/Cargo.toml)
 and crates.io releases. Main already uses toml, but 0.16.1 still uses
 basic-toml. Keep Askama's `config` feature: UniFFI needs `askama.toml` for
-its template syntax. Verify binding generation after the upgrade.
+its template syntax. Verify binding generation after the upgrade. `askama`
+remains in the lockfile through `uniffi_bindgen` while UniFFI stays supported
+(until `kixel-ai/rattle2` `snek ffi` v2 replaces it).
 
 ## Related
 
 - [Dependency audit](/quest/0.24/audit-deps.md) - recheck the rest of the dependency graph
-- [Switch to rust2's exporter](/quest/0.23/ffi-exporter.md) - askama reaches the lock only through `uniffi_bindgen`, which that switch deletes
+- [Migrate moq-ffi off UniFFI to rattle2 snek ffi v2](/quest/parked/snek-ffi-v2.md) - deletes `uniffi_bindgen`, which pulls `askama` into the lockfile

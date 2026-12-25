@@ -31,7 +31,7 @@ Measured in Nightly [46499174170](https://github.com/moq-dev/moq/actions/runs/46
 | `Gate` | `ubuntu-24.04` | 64 ([2026-12-24](https://github.com/moq-dev/moq/actions/runs/51600869660)) | task-cache hits for an unchanged tree; shard what misses |
 | `moq-cli / release / Build Windows zip` | `windows-latest` | 25 | the Windows PC, with `mbx` |
 | `libmoq / Build (aarch64-apple-darwin)` | `macos-latest` | 24 | `mbx` |
-| `Release FFI / Shared moq-ffi` (macOS, iOS, Windows) | hosted | 15 to 23 | `mbx`; the Python repeats wait for [ffi-exporter](/quest/0.23/ffi-exporter.md) |
+| `Release FFI / Shared moq-ffi` (macOS, iOS, Windows) | hosted | 15 to 23 | `mbx`; Python wheel repeats stay on `maturin`/UniFFI until `kixel-ai/rattle2` `snek ffi` v2 (`quest/m18/README.md`) replaces UniFFI |
 | `Release FFI / Release Dart FFI / x86_64-apple-darwin`, `x86_64-apple-ios` | `macos-latest` | 14, 21 | deleted by [drop x86_64 macOS](https://github.com/moq-dev/moq/pull/10302) |
 
 Instructions runs a batch count up to the candidate's merge base with `main` only when no batch has counted that far, usually a few landings ([the release count](/quest/0.24/release-count.md)); a toolchain or pin bump counts everything and takes longer. Record both times here.

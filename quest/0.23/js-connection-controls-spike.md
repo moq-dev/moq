@@ -11,7 +11,7 @@ Note: `latestFrame` is intentionally left untouched; `js/video/src/latest.ts` al
 
 Because this is an **API-shape spike**, build the full change in a draft PR, inspect the real before/after diff across `js/{watch,publish,room}` and workspace demos/tests, and pause for a maintainer keep/revise/drop verdict before merging (never auto-merge).
 
-Non-goals: rewriting protocol packages retired onto `rust2-wasm` by [retire-js-protocol-port](/quest/0.23/rust2-wasm/retire-js-protocol-port.md) (`js/{net,qmux,hang,json,msf,auth,stats}`), or overlapping [watch-direct-source-union](/quest/0.23/watch-direct-source-union.md) and [watch-playback-state](/quest/0.23/watch-playback-state/README.md).
+Non-goals: rewriting lower-level protocol packages (`js/{net,qmux,hang,json,msf,auth,stats}`), or overlapping [watch-direct-source-union](/quest/0.23/watch-direct-source-union.md) and [watch-playback-state](/quest/0.23/watch-playback-state/README.md).
 
 ## Plan
 
@@ -40,4 +40,3 @@ Public API: breaking in `@moq/watch`, `@moq/publish`, and `@moq/room` (spike in 
 - [watch-direct-source-union](/quest/0.23/watch-direct-source-union.md) - coordinates `Player`'s source union
 - [watch-playback-state](/quest/0.23/watch-playback-state/README.md) - sibling `0.23` `@moq/watch` state refactor
 - [js-022-additive-shims](/quest/0.23/js-022-additive-shims.md) - removes `0.22` JS shims in `0.23`
-- [Ship shared-.wasm crate family and retire the JS protocol port](/quest/0.23/rust2-wasm/retire-js-protocol-port.md) - confirms `@moq/watch`, `@moq/publish`, and `@moq/room` remain TypeScript

@@ -12,7 +12,7 @@ Decided 2026-12-22 (maintainer, `/quest-plan`): ✅ re-introduce sole-viewer pub
 
 ### 1. Passive cap composition and demand-gated receive estimates (`rs/moq-net`, `rs/moq-tokio`, `js/net`)
 
-- Re-introduce `Allocator::capped(&self, cap: &Self) -> Self` in `rs/moq-net/src/model/bandwidth.rs` (composing cleanly with static `Allocator::lowest`) and `Bandwidth.Allocator.capped(uplink, cap)` in `js/net/src/bandwidth.ts` (or inherit the Rust API directly if `js/net` has retired to `rust2-wasm`): a passive cap limits grants without counting as an extra network reader or suppressing uplink probing, and releasing an absent cap restores the reservation ceiling even when the uplink has no estimate.
+- Re-introduce `Allocator::capped(&self, cap: &Self) -> Self` in `rs/moq-net/src/model/bandwidth.rs` (composing cleanly with static `Allocator::lowest`) and `Bandwidth.Allocator.capped(uplink, cap)` in `js/net/src/bandwidth.ts`: a passive cap limits grants without counting as an extra network reader or suppressing uplink probing, and releasing an absent cap restores the reservation ceiling even when the uplink has no estimate.
 - Re-introduce `Connecting::recv_bandwidth_weak` and `Connection::recv_bandwidth_weak` in `rs/moq-tokio/src/connection.rs` plus `moq_mux::report::Writer::{wanted, demand}` in `rs/moq-mux/src/report.rs` so `moq play --feedback` holds a receive-bandwidth `PROBE` consumer only while a downstream listener wants its pushed `feedback.json` track. Container `export --feedback` continues to omit `recv_bandwidth` so an application-limited export cannot hold an encoder down.
 
 ### 2. Sole-viewer feedback bandwidth policy (`rs/moq-mux`, `js/publish`)

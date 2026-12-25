@@ -10,19 +10,11 @@ on moq-ffi through the generated C++.
 
 ## Plan
 
-Decided 2026-10-25 (maintainer): this line ships after the cut, once moq builds
-its bindings from [rust2's exporter](/quest/0.23/ffi-exporter.md) (amended
-2026-11-02, when moq chose the exporter over rust2's UniFFI fork). The hand-written crate ships at the cut
-instead, with the binding features moq-ffi gained in m1 and m2
-([moq-dev/moq#8060](https://github.com/moq-dev/moq/pull/8060)). Features moq-c
-never had, such as single-group fetch and group-level consumption, wait for this
-line. The C generator's GLib-style names, which fix
-the C name clash, come from rust2
-([kixel-ai/rust2#66](https://github.com/kixel-ai/rust2/pull/66)), not from a
-`kixelated/uniffi-bindgen-cpp` release, and reach moq with the switch.
+Decided 2026-12-25 (maintainer, `/quest-import` of [moq-dev/moq#13782](https://github.com/moq-dev/moq/issues/13782)): ✅ retire `quest/0.23/ffi-exporter.md`, rebase immediately useful UniFFI-compatible FFI quests onto UniFFI, and gate this generated C bindings epic and exporter-dependent C/coverage quests behind `kixel-ai/rattle2` `snek ffi` v2 (`quest/m18/README.md`) (rejected: blocking every dependent FFI quest on `snek ffi` v2; keeping `rust2`'s `ffi-exporter`). Until `snek ffi` v2 replaces UniFFI, `rs/libmoq` remains the shipping C API (bug fixes only).
 
-Decided earlier, still standing:
+Historical design decisions carried forward (superseding the earlier `rust2`'s exporter target):
 
+- The hand-written crate ships at 0.22 as `libmoq` with the binding features moq-ffi gained in m1 and m2 ([moq-dev/moq#8060](https://github.com/moq-dev/moq/pull/8060)). Features `libmoq` never had, such as single-group fetch and group-level consumption, wait for this generated C line once `snek ffi` v2 ships GLib-style C generation.
 - Async calls take a completion callback and user data and return a task;
   freeing the task cancels the call. Callbacks run on moq's dispatcher thread
   by default, or on the host's own loop through `moq_set_dispatcher` and
@@ -48,15 +40,14 @@ Decided earlier, still standing:
 The `moq-c` package (`c/moq`, `just c check`) builds the generated header and
 its probe in CI, so drift fails loud. moq-ffi's record
 `MoqAudioEncoderFinished` was renamed from `MoqAudioEncoderFinish` so moq's
-current generator emits the header;
-[the switch](/quest/0.23/ffi-exporter.md) reverts that rename. No `c-v*` tag ships
-before the cut.
+current UniFFI generator emits the header; the `snek ffi` v2 switch reverts
+that rename. No `c-v*` tag ships before the generated C cut.
 
 The line owns the pre-publication check: every `doc/lib/c` sample and the C
 interop client build and run against the built release archive.
-[Published archive proof](/quest/0.24/c-publish.md) repeats it after
-publication; [old-crate retirement](/quest/0.24/c-retire.md) follows.
+[Published archive proof](/quest/parked/c-publish.md) repeats it after
+publication; [old-crate retirement](/quest/parked/c-retire.md) follows.
 
 ## Required
 
-- [Switch to rust2's exporter](/quest/0.23/ffi-exporter.md) - the C ABI comes from rust2's exporter instead of a UniFFI generator
+- [Migrate moq-ffi off UniFFI to rattle2 snek ffi v2](/quest/parked/snek-ffi-v2.md) - ships the GLib-style C ABI and `bool cancelled` async callbacks that replace UniFFI's generator

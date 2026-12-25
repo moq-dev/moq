@@ -15,7 +15,7 @@ only the binding surface for the 0.22 additive phase and keep the Rust and relay
 opt-in (rejected: reverting all of #10314). A new field on the C struct changes
 its layout, and the UniFFI record field breaks callers that construct it
 positionally, so this waits for the API phase. `libmoq` is excluded:
-[0.22 is its final line](/quest/0.24/c-retire.md). Start from #10314's diff to those
+[0.22 is its final line](/quest/parked/c-retire.md). Start from #10314's diff to those
 files, with `standby` as an optional duration instead of its boolean.
 
 Decided 2026-12-07 (maintainer, `/quest-plan` backlog audit): ✅ cover Go, Kotlin,

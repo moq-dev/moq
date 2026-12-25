@@ -16,7 +16,7 @@ do:
   Python, Swift, Kotlin, C, and C++ docs say so.
 
 Non-goals: changing what the MP4 import publishes or refuses; adding the format to
-[`libmoq`](/quest/0.24/c-retire.md), whose final line is 0.22.
+[`libmoq`](/quest/parked/c-retire.md), whose final line is 0.22.
 
 ## Plan
 

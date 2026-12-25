@@ -72,4 +72,3 @@ Public API: none (behavior-only bug fix). Wire: none.
 - [PR #13555](https://github.com/moq-dev/moq/pull/13555) - added `js/net/src/reconnect.test.ts` and `rs/moq-net/tests/integration/silent_hangup.rs` and surfaced `#13556`
 - [PR #13741](https://github.com/moq-dev/moq/pull/13741) - currently open; updates `silent_hangup.rs` and `max: 0` skip semantics in `rs/moq-net` and `js/net`
 - [Deliver or report every owed group to JS ordered readers after a reconnect](/quest/0.22.0/js-net-ordered-reconnect-replay.md) - sibling `js/net` reconnect delivery quest
-- [Retire hand-written JS protocol port](/quest/0.23/rust2-wasm/retire-js-protocol-port.md) - `0.23` cutover; this `0.22.0` fix is an explicit exception due to measured reconnect frame loss

@@ -24,4 +24,3 @@ Public API: breaking field removals/type change in `moq-ffi` and all SDK wrapper
 ## Related
 
 - [Expose video playout delay estimation in moq-ffi and auto-append C/C++ implementation tokens](/quest/0.23/ffi-video-estimate-and-c-implementation-tokens.md) - sibling 0.23 FFI parity work
-- [Switch to rust2's exporter](/quest/0.23/ffi-exporter.md) - replaces UniFFI generator in 0.23

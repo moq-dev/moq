@@ -83,9 +83,9 @@ CI cost and latency.
   - **Settled**: rind's 1.6 MB of per-CPU kernels
     ([accepted](https://github.com/moq-dev/moq/pull/10028)).
   - **Owned elsewhere**: the CLI's media I/O
-    ([#12890](https://github.com/moq-dev/moq/issues/12890)), and js/net, which
-    retires with [rust2-wasm](/quest/0.23/rust2-wasm/README.md). Compare its
-    replacement against 763,343 raw and 209,515 Brotli bytes for net.
+    ([#12890](https://github.com/moq-dev/moq/issues/12890)). `js/net` stays
+    hand-written until a measured `kixel-ai/rattle2` replacement beats it
+    (keep 763,343 raw and 209,515 Brotli bytes as the baseline for net).
 
   For bundled JS compression, keep
   pako until [native decoding](/quest/parked/native-compression-adopt.md)

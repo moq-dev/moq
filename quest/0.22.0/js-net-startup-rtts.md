@@ -48,4 +48,3 @@ Public API: none (behavior-only fix). Wire: none.
 - [moq-dev/web-transport#706](https://github.com/moq-dev/web-transport/issues/706) - upstream `@moq/web-transport` `Server` subprotocol selection (transport-layer portion of direct-row delay; out of scope here)
 - [Stop using Min Age on moq-lite-07 and delete relay join-placement state](https://github.com/moq-dev/moq/pull/13632) - removed warm relay live-join uplink RTTs on both Rust and JS
 - [Answer lite-07 ANNOUNCE_REQUEST before auth verdict](/quest/0.23/lite-answer-before-auth-verdict.md) - `0.23` wire-level server optimization separate from matching Rust's `0.22.0` RTTs
-- [Retire hand-written JS protocol port](/quest/0.23/rust2-wasm/retire-js-protocol-port.md) - `0.23` cutover; this `0.22.0` fix is an explicit exception due to measured cold-connect speech loss

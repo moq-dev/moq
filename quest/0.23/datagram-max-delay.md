@@ -2,16 +2,16 @@
 
 ## Goal
 
-On `moq-lite-08-wip` (and `kixel-00-wip` MoQ links, which share its data-plane framing), `DATAGRAMS` and `DATAGRAMS_UPDATE` carry a `Max Delay` field (`opt(i)`, milliseconds) settable on `datagram::Consumer` in `rs/moq-net` and mirrored on `Datagram.Consumer` in `js/net` (if hand-written `js/net` is still present before [retire-js-protocol-port](/quest/0.23/rust2-wasm/retire-js-protocol-port.md)), publishers enforce that bound on queued datagrams through `DatagramSend`, and relays aggregate and ask upstream for the largest `Max Delay` their live consumers want.
+On `moq-lite-08-wip` (and `kixel-00-wip` MoQ links, which share its data-plane framing), `DATAGRAMS` and `DATAGRAMS_UPDATE` carry a `Max Delay` field (`opt(i)`, milliseconds) settable on `datagram::Consumer` in `rs/moq-net` and mirrored on `Datagram.Consumer` in `js/net`, publishers enforce that bound on queued datagrams through `DatagramSend`, and relays aggregate and ask upstream for the largest `Max Delay` their live consumers want.
 
-Boundaries and non-goals: leave `moq-lite-07` frozen without a `Max Delay` field (mixed `moq-lite-07` and `moq-lite-08-wip` consumers coexist through a relay); leave `moq-transport` unchanged; do not add new functions to `rs/libmoq` (frozen to bug fixes only per [c-retire](/quest/0.24/c-retire.md)); defer `moq-ffi` and Python/Go/Swift/Kotlin wrapper setters until a binding user needs them (updating `moq-ffi` and every wrapper together per `AGENTS.md` when requested); keep publisher track retention named `Publisher Max Age` / `Max Age` so subscriber `Max Delay` is never conflated with it.
+Boundaries and non-goals: leave `moq-lite-07` frozen without a `Max Delay` field (mixed `moq-lite-07` and `moq-lite-08-wip` consumers coexist through a relay); leave `moq-transport` unchanged; do not add new functions to `rs/libmoq` (frozen to bug fixes only per [c-retire](/quest/parked/c-retire.md)); defer `moq-ffi` and Python/Go/Swift/Kotlin wrapper setters until a binding user needs them (updating `moq-ffi` and every wrapper together per `AGENTS.md` when requested); keep publisher track retention named `Publisher Max Age` / `Max Age` so subscriber `Max Delay` is never conflated with it.
 
 ## Plan
 
 Decided 2026-12-24 (maintainer, `/quest-import` triage of [#13580](https://github.com/moq-dev/moq/issues/13580)):
 
 - ✅ Add **`Max Delay`** (`opt(i)`, milliseconds: `0` = absent/unlimited, `value + 1` = `value` ms) to `DATAGRAMS` and `DATAGRAMS_UPDATE` on `moq-lite-08-wip` (and `kixel-00-wip` MoQ links) in `drafts/draft-lcurley-moq-lite.md`, matching [remove-wire-min-age](/quest/0.23/remove-wire-min-age.md) (rejected: naming the field `Max Age`; modifying frozen `moq-lite-07`).
-- ✅ Expose `max_delay()` and `set_max_delay(Option<Duration>)` on `datagram::Consumer` (and aggregate `max_delay()` on `datagram::Producer` and `datagram::Request`) in `rs/moq-net`, mirroring `priority()` / `set_priority(i8)` at `rs/moq-net/src/model/datagram.rs:836-853`, and mirror `maxDelay` / `setMaxDelay` in `js/net` if still present (rejected: changing `broadcast.datagrams(...)` to take an options struct; adding `libmoq` or `moq-ffi` bindings in this quest).
+- ✅ Expose `max_delay()` and `set_max_delay(Option<Duration>)` on `datagram::Consumer` (and aggregate `max_delay()` on `datagram::Producer` and `datagram::Request`) in `rs/moq-net`, mirroring `priority()` / `set_priority(i8)` at `rs/moq-net/src/model/datagram.rs:836-853`, and mirror `maxDelay` / `setMaxDelay` in `js/net` (rejected: changing `broadcast.datagrams(...)` to take an options struct; adding `libmoq` or `moq-ffi` bindings in this quest).
 - ✅ Have relays aggregate and propagate the largest `Max Delay` requested by their live active consumers upstream (where `None` / unlimited is larger than any finite duration) and wire `DatagramServe` in `rs/moq-net/src/lite/publisher.rs:3281-3351` into `DatagramTerms` / `DatagramSend` (rejected: forwarding only the narrowest bound; leaving `DatagramServe` hardcoded to `None`).
 
 ### 1. Specification (`drafts/draft-lcurley-moq-lite.md` and `doc/concept/moq-lite.md`)
@@ -45,7 +45,7 @@ Decided 2026-12-24 (maintainer, `/quest-import` triage of [#13580](https://githu
   - Update `DatagramServe` (`rs/moq-net/src/lite/subscriber.rs:3644-4000`) to read the initial `Demand` from `request.demand()` in `DatagramState::Open`, send `max_delay` on `lite::Datagrams`, and in `DatagramState::Live` watch `producer.poll_demand(...)` to send `lite::DatagramsUpdate { priority, max_delay }` whenever the wire-visible demand changes.
   - On `moq-lite-07` (`!version.has_datagram_max_delay()`), compare only `priority` when deciding whether to send `DATAGRAMS_UPDATE` so `max_delay`-only changes never emit redundant wire updates.
 
-### 3. JavaScript (`js/net`, if still present before `retire-js-protocol-port`)
+### 3. JavaScript (`js/net`)
 
 - **Model (`js/net/src/datagram.ts`, `js/net/api/index.api.md`)**:
   - Add `get maxDelay(): Duration | null` (default `null`) and `setMaxDelay(value: Duration | null): void` on `Datagram.Consumer` (mirroring `priority` / `setPriority` at `js/net/src/datagram.ts:352-363`, validating non-null values with `Duration.is` and `wireMillis` from `js/net/src/internal.ts:81`, normalizing `Duration.ZERO` to `null` to match Rust, and preserving `maxDelay` across `clone()`).
@@ -66,7 +66,7 @@ Decided 2026-12-24 (maintainer, `/quest-import` triage of [#13580](https://githu
 - **Bufferbloat delivery check (`rs/moq-tokio/tests/integration/datagram_delivery.rs`)**: extend `benchmark_datagram_delivery` to run `moq-lite-08-wip` on `under_max_delay` and `over_max_delay` using `datagrams.set_max_delay(Some(MAX_DELAY))` directly (no dummy stream track subscription), confirming `p99` stays bounded on the 4 Mbit/s -> 2 Mbit/s bufferbloated link while the loopback viewer loses zero datagrams.
 - Run `just check`, `just drafts check`, and `just test interop --all`.
 
-Public API: additive `max_delay()` / `set_max_delay(Option<Duration>)` on `moq_net::datagram::Consumer` and `max_delay()` on `Producer` / `Request` (mirrored as `maxDelay` / `setMaxDelay` on `Datagram.Consumer` and `maxDelay` on `Producer` / `Request` in `@moq/net` if hand-written `js/net` is still present). Wire: adds `Max Delay opt(i)` to `DATAGRAMS` and `DATAGRAMS_UPDATE` on `moq-lite-08-wip` (`drafts/draft-lcurley-moq-lite.md`) and `kixel-00-wip` MoQ links, leaving `moq-lite-07` unchanged.
+Public API: additive `max_delay()` / `set_max_delay(Option<Duration>)` on `moq_net::datagram::Consumer` and `max_delay()` on `Producer` / `Request` (mirrored as `maxDelay` / `setMaxDelay` on `Datagram.Consumer` and `maxDelay` on `Producer` / `Request` in `@moq/net`). Wire: adds `Max Delay opt(i)` to `DATAGRAMS` and `DATAGRAMS_UPDATE` on `moq-lite-08-wip` (`drafts/draft-lcurley-moq-lite.md`) and `kixel-00-wip` MoQ links, leaving `moq-lite-07` unchanged.
 
 ## Required
 
@@ -80,5 +80,4 @@ Public API: additive `max_delay()` / `set_max_delay(Option<Duration>)` on `moq_n
 ## Related
 
 - [Remove wire Min Age, rename subscriber Max Age to Max Delay, and replace Delay with Delivery](/quest/0.23/remove-wire-min-age.md) - renames subscriber `Max Age` to `Max Delay` on `moq-lite-08-wip` `SUBSCRIBE` and `Anchor::Live`
-- [Ship shared-.wasm crate family and retire the JS protocol port](/quest/0.23/rust2-wasm/retire-js-protocol-port.md) - may retire hand-written `js/net` before this quest runs
-- [Retire the hand-written libmoq crate](/quest/0.24/c-retire.md) - freezes `libmoq` to bug fixes only
+- [Retire the hand-written libmoq crate](/quest/parked/c-retire.md) - freezes `libmoq` to bug fixes only

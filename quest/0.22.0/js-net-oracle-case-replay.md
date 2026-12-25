@@ -46,5 +46,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Ship shared-.wasm crate family and retire the JS protocol port](/quest/0.23/rust2-wasm/retire-js-protocol-port.md) - future `0.23` retirement of hand-written `js/net`; this replay protects `0.22.x` JS readers until then
 - [moq-dev/moq#13110](https://github.com/moq-dev/moq/pull/13110) - fixes lite-07 subscription proof-loss retry across `moq-net` and `@moq/net`
