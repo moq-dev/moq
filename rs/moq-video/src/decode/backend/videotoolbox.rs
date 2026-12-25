@@ -76,7 +76,7 @@ struct Split {
 
 impl Split {
 	/// `NalIterator` yields the parameter-set NALs as zero-copy `Bytes`
-	/// (sub-slices of `access_unit`), so they need no copy.
+	/// (sub-slices of `access_unit`), which [`VideoToolbox::remember`] copies to keep.
 	fn new(codec: Codec, access_unit: Bytes) -> Result<Self, Error> {
 		let mut split = Self {
 			avcc: Vec::with_capacity(access_unit.len()),
@@ -254,16 +254,13 @@ impl VideoToolbox {
 		}
 	}
 
-	/// Keep the parameter sets an access unit carries, replacing earlier ones.
+	/// Keep the parameter sets an access unit carries, replacing earlier ones. Each is copied, so a
+	/// kept set never holds its access unit.
 	fn remember(&mut self, vps: Option<Bytes>, sps: Option<Bytes>, pps: Option<Bytes>) {
-		if let Some(vps) = vps {
-			self.vps = Some(vps);
-		}
-		if let Some(sps) = sps {
-			self.sps = Some(sps);
-		}
-		if let Some(pps) = pps {
-			self.pps = Some(pps);
+		for (kept, nal) in [(&mut self.vps, vps), (&mut self.sps, sps), (&mut self.pps, pps)] {
+			if let Some(nal) = nal {
+				*kept = Some(Bytes::copy_from_slice(&nal));
+			}
 		}
 	}
 
