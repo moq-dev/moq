@@ -74,5 +74,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [/quest/0.22.0/dev-velocity/rs-cross-platform-and-ios.md](/quest/0.22.0/dev-velocity/rs-cross-platform-and-ios.md) - also edits `sh/rs/select.sh`
 - [/quest/0.22.0/dev-velocity/shard-net-mux-tests.md](/quest/0.22.0/dev-velocity/shard-net-mux-tests.md) - reduces critical-path `lib (test)` compile inside `test rs`

@@ -31,8 +31,18 @@ targets=(aarch64-apple-darwin x86_64-pc-windows-msvc)
 # The dev shell's compiler plus those targets' std, pinned in flake.nix.
 # Root the toolchain so a store collection cannot delete it between runs.
 # mbx may have evicted the directory a `target` symlink points to, so create that.
-mkdir -p "$(readlink -m "${CARGO_TARGET_DIR:-$PWD/target}")"
-sysroot=$(nix build --out-link "${CARGO_TARGET_DIR:-$PWD/target}/nix-rust-cross" --print-out-paths .#rust-cross)
+target_root="${CARGO_TARGET_DIR:-$PWD/target}"
+mkdir -p "$(readlink -m "$target_root")"
+# Evaluating the flake takes seconds, so reuse the rooted toolchain while the
+# flake is unchanged. The stamp names the store path too, so it never vouches
+# for a link that another build replaced.
+sysroot_link="$target_root/nix-rust-cross"
+flake=$(git hash-object --no-filters flake.nix flake.lock)
+sysroot=$(readlink "$sysroot_link" || true)
+if [[ ! -x "$sysroot/bin/rustc" || "$(cat "$sysroot_link.stamp" 2>/dev/null)" != "$flake"$'\n'"$sysroot" ]]; then
+    sysroot=$(nix build --out-link "$sysroot_link" --print-out-paths .#rust-cross)
+    printf '%s\n' "$flake" "$sysroot" >"$sysroot_link.stamp"
+fi
 export PATH="$sysroot/bin:$PATH"
 # Put the Cargo shim `mbx setup` installs back in front, as the dev shell
 # does, so the build stays cached.
@@ -53,7 +63,7 @@ done
 
 # Keep cross artifacts in their own target dir inside target/ so the foreign
 # sysroot never thrashes host build fingerprints.
-target_dir="${CARGO_TARGET_DIR:-$PWD/target}/cross"
+target_dir="$target_root/cross"
 
 # mbx shares a proc macro's action across Cargo homes. Without path trimming,
 # rebuilding just that macro changes its rustc hash and leaves cached target
@@ -63,7 +73,7 @@ export RUSTUP_HOME="$sysroot"
 export CARGO_UNSTABLE_TRIM_PATHS=true CARGO_PROFILE_DEV_BUILD_OVERRIDE_TRIM_PATHS=all
 # Only Cargo needs unstable options. Keep rustc and build scripts on stable.
 export RUSTC_BOOTSTRAP=1
-clippy=(cargo clippy --config 'env.RUSTC_BOOTSTRAP.value="-1"' --config env.RUSTC_BOOTSTRAP.force=true --locked --target-dir "$target_dir")
+clippy=(cargo clippy --config 'env.RUSTC_BOOTSTRAP.value="-1"' --config env.RUSTC_BOOTSTRAP.force=true --locked)
 
 if [[ "${1:-}" == --wasm ]]; then
     shift
@@ -84,14 +94,11 @@ if [[ "${1:-}" == --wasm ]]; then
                 echo "$package ($mode) pulls browser bindings or native I/O on wasm32-wasip1" >&2
                 exit 1
             fi
-            "${clippy[@]}" "${args[@]}" --lib -- -D warnings
+            "${clippy[@]}" --target-dir "$target_dir" "${args[@]}" --lib -- -D warnings
         done
     done
     exit 0
 fi
-
-# Both targets in one build share its host build scripts and proc macros.
-"${clippy[@]}" "${targets[@]/#/--target=}" --bins --examples "$@" -- -D warnings
 
 # A selection without `--package` is the whole workspace.
 ios=true
@@ -105,6 +112,28 @@ for arg; do
         */rs/moq-video#*) ios=true ;;
     esac
 done
+
+# The iOS lint runs beside the others, in its own target dir since Cargo locks
+# one for a whole build. Its output waits in a file so the two never interleave.
 if [[ "$ios" == true ]]; then
-    "${clippy[@]}" --target=aarch64-apple-ios --package moq-video --features capture --lib -- -D warnings
+    ios_log=$(mktemp)
+    "${clippy[@]}" --target-dir "$target_dir-ios" --target=aarch64-apple-ios --package moq-video --features capture --lib -- -D warnings >"$ios_log" 2>&1 &
+    ios_pid=$!
+    trap 'kill "$ios_pid" 2>/dev/null || true; rm -f "$ios_log"' EXIT
 fi
+
+# Both targets in one build share its host build scripts and proc macros.
+status=0
+"${clippy[@]}" --target-dir "$target_dir" "${targets[@]/#/--target=}" --bins --examples "$@" -- -D warnings || status=$?
+
+if [[ "$ios" == true ]]; then
+    ios_status=0
+    wait "$ios_pid" || ios_status=$?
+    trap 'rm -f "$ios_log"' EXIT
+    cat "$ios_log" >&2
+    if ((ios_status)); then
+        echo "cross-lint: the aarch64-apple-ios lint failed" >&2
+        status=$ios_status
+    fi
+fi
+exit "$status"

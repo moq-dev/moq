@@ -231,14 +231,16 @@ seeded() {
 }
 
 # The crates whose source or manifest names a platform: a cfg on the OS,
-# family, environment, vendor, or architecture, an OS-specific `std::os`
-# module, a build script reading the target, or a target-specific dependency.
+# family, environment, vendor, or architecture, an OS-specific module of `std`
+# or Tokio, a Unix socket, a system bindings crate, a build script reading the
+# target, or a target-specific dependency. An unguarded use counts too: that is
+# the error the cross lint is there to find.
 # Target pointer width and endianness are left out: the host and both cross
 # targets are 64-bit little-endian.
 platform_crates() {
     local files rc=0
     files=$(git grep --untracked -lE \
-        'target_(os|family|env|vendor|arch)([^a-z_]|$)|cfg(_attr)?!?\((.*[^a-z_:])?(unix|windows)([^a-z_]|$)|^[[:space:]]*(unix|windows)[[:space:]]*[,)]|std::os::|CARGO_CFG_TARGET_|^\[target\.([^.]*-|.*(unix|windows|target_))' \
+        'target_(os|family|env|vendor|arch)([^a-z_]|$)|cfg(_attr)?!?\((.*[^a-z_:])?(unix|windows)([^a-z_]|$)|^[[:space:]]*(unix|windows)[[:space:]]*[,)]|std::os::|CARGO_CFG_TARGET_|^\[target\.([^.]*-|.*(unix|windows|target_))|signal::(\{.*)?(unix|windows)|Unix(Stream|Listener|Datagram)|(^|[^[:alnum:]_])(libc|nix|rustix|windows_sys)::|^(\[.*dependencies\.)?(libc|nix|rustix|windows(-[a-z]+)*)([[:space:]]*=|[].])' \
         -- 'rs/*.rs' 'rs/*/Cargo.toml') || rc=$?
     ((rc <= 1)) || return "$rc"
     cut -d/ -f2 <<<"$files" | sort -u
@@ -247,7 +249,7 @@ platform_crates() {
 # The `package/feature` pairs named by `required-features` on the targets of
 # the crates in $1 (every crate under ALL). Cargo skips a target whose
 # required features are off without a word. $2 is `tests` for tested targets
-# (`.test`), or `all` for `--all-targets`.
+# (`.test`), `bins-examples` for `--bins --examples`, or `all` for `--all-targets`.
 required_features() {
     cargo metadata --locked --format-version 1 --no-deps | jq --binary -r --arg names "$1" --arg all "$packages" --arg which "$2" '
         ($names | split(" ") | map(select(. != ""))) as $want
@@ -258,6 +260,7 @@ required_features() {
         | select(
             $which == "all"
             or ($which == "tests" and .test)
+            or ($which == "bins-examples" and any(.kind[]; . == "bin" or . == "example"))
         )
         | (.["required-features"] // [])[]
         | "\($name)/\(.)"' | LC_ALL=C sort -u | tr '\n' ' '
@@ -445,10 +448,10 @@ case "$action" in
         just rs send-depth "${crates[@]}"
         ;;
     platform | cross)
-        # A local cross lint covers only the selected crates that name a
-        # platform, where a macOS- or Windows-only error can hide. `just ci`
-        # (CI_STRICT), which the merge queue runs, lints every selected crate.
-        if [[ "$action" == cross && -z "${CI_STRICT:-}" ]]; then
+        # The cross lint covers only the selected crates that name a platform,
+        # where a macOS- or Windows-only error can hide, and compiles the
+        # libraries they depend on. The nightly native lanes build the rest.
+        if [[ "$action" == cross ]]; then
             if [[ "$packages" == ALL ]]; then
                 packages=$(cargo metadata --locked --format-version 1 --no-deps | jq --binary -r '.packages[] | "--package \(.id)"' | tr '\n' ' ')
             fi
@@ -492,13 +495,13 @@ case "$action" in
         if wants moq-cli; then features+=(moq-cli/play moq-cli/capture moq-cli/pipewire moq-cli/pulseaudio); fi
         # Cargo skips a target whose required features are off, such as moq-boy's
         # binary without `openh264`, so turn those on for the selected crates,
-        # as the test build does. They also compile the library code behind
-        # them, which cross-lint.sh must reach even when only a test or bench
-        # needs the feature. moq-gst is never built here.
+        # as the test build does. cross-lint.sh builds no test or bench, so it
+        # leaves off the features only those need. moq-gst is never built here.
+        if [[ "$action" == cross ]]; then built=bins-examples; else built=all; fi
         building=$(tr ' ' '\n' <<<"$names" | grep -vx moq-gst | tr '\n' ' ' || true)
         required=$(
             set -e
-            required_features "$building" all
+            required_features "$building" "$built"
         )
         for feature in $required; do
             [[ "$feature" == moq-gst/* || " ${features[*]-} " == *" $feature "* ]] || features+=("$feature")

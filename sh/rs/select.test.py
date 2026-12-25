@@ -450,6 +450,7 @@ class SelectTest(unittest.TestCase):
                 LOCAL_SUPERVISED="1",
                 PATH=f"{scratch}:{os.environ['PATH']}",
                 BASH_ENV=os.devnull,
+                CARGO_TARGET_DIR=str(scratch / "target"),
                 CI_STRICT="1",
             )
 
@@ -463,6 +464,11 @@ class SelectTest(unittest.TestCase):
                 targets("sh/rs/select.sh", "cross", str(changed)),
                 {"aarch64-apple-darwin", "x86_64-pc-windows-msvc", "aarch64-apple-ios"},
             )
+            # The lint compiles no bench, so the features only benches need stay off.
+            features = re.search(r"--features (moq-cli.*?) --lib", calls.read_text()).group(1).split()
+            self.assertIn("moq-cli/play", features)
+            self.assertIn("moq-net/_fuzz", features)  # Its fuzz-seeds example needs it.
+            self.assertNotIn("moq-relay/test-support", features)
             self.assertEqual(targets("sh/rs/cross-lint.sh", "--wasm"), {"wasm32-wasip1"})
             for crate in ("qmux", "moq-stats", "moq-net", "hang", "moq-json", "moq-msf"):
                 self.assertIn(f"rs/{crate}/Cargo.toml", calls.read_text())
@@ -516,7 +522,7 @@ class SelectTest(unittest.TestCase):
         build = next(call for call in calls if call.startswith("rs check-test "))
         self.assertIn(build.replace("rs check-test ", "rs test --no-tests=pass ") + kuic, calls)
 
-    def test_a_local_cross_lint_keeps_the_crates_that_name_a_platform(self):
+    def test_the_cross_lint_keeps_the_crates_that_name_a_platform(self):
         def cross(strict):
             with tempfile.TemporaryDirectory() as directory:
                 scratch = Path(directory)
@@ -531,6 +537,7 @@ class SelectTest(unittest.TestCase):
                     LOCAL_SUPERVISED="1",
                     PATH=f"{scratch}:{os.environ['PATH']}",
                     BASH_ENV=os.devnull,
+                    CARGO_TARGET_DIR=str(scratch / "target"),
                     GITHUB_ACTIONS="false",
                     CI_STRICT="1" if strict else "",
                 )
@@ -544,10 +551,61 @@ class SelectTest(unittest.TestCase):
                 return re.search(r"^rs: cross-linting the crates that name a platform: (.*)$", result.stdout, re.M)
 
         # hang names no platform, while moq-mux (a dependent) has macOS tests.
-        kept = cross(strict=False).group(1).split()
-        self.assertIn("moq-mux", kept)
-        self.assertNotIn("hang", kept)
-        self.assertIsNone(cross(strict=True))
+        for strict in (False, True):
+            with self.subTest(strict=strict):
+                kept = cross(strict).group(1).split()
+                self.assertIn("moq-mux", kept)
+                self.assertNotIn("hang", kept)
+
+    def cross_lint(self, *args, runs=1, stamp_edit=None, fail=""):
+        """Runs cross-lint.sh with stub tools; returns its last result, the Cargo calls, and the Nix build count."""
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)
+            (scratch / "sysroot/bin").mkdir(parents=True)
+            (scratch / "target").mkdir()
+            calls, builds = scratch / "calls", scratch / "builds"
+            stubs = {
+                "nix": f'echo >>{builds}\nln -sfn {scratch}/sysroot "$3"\necho {scratch}/sysroot',
+                "mbx": "",
+                "sysroot/bin/rustc": "",
+                "sysroot/bin/cargo": f'echo "$*" >>{calls}\ncase "$*" in *--target={fail or "none"}*) exit 7 ;; esac',
+            }
+            for name, body in stubs.items():
+                (scratch / name).write_text(f"#!/bin/sh\n{body}\n")
+                (scratch / name).chmod(0o755)
+            env = dict(
+                os.environ,
+                PATH=f"{scratch}:{os.environ['PATH']}",
+                BASH_ENV=os.devnull,
+                CARGO_TARGET_DIR=str(scratch / "target"),
+            )
+            for run in range(runs):
+                if run and stamp_edit:
+                    stamp = scratch / "target/nix-rust-cross.stamp"
+                    stamp.write_text(stamp_edit(stamp.read_text()))
+                result = subprocess.run(
+                    ["bash", "sh/rs/cross-lint.sh", *args], cwd=ROOT, env=env, capture_output=True, text=True
+                )
+            return result, calls.read_text().splitlines(), len(builds.read_text().splitlines())
+
+    def test_the_cross_lint_reuses_its_toolchain_until_the_flake_changes(self):
+        args = ("--package", "moq-msf", "--lib")
+        self.assertEqual(self.cross_lint(*args, runs=2)[2], 1)
+        # Another flake's hash, and a link the stamp was not written for.
+        self.assertEqual(self.cross_lint(*args, runs=2, stamp_edit=lambda text: "x" + text[1:])[2], 2)
+        self.assertEqual(self.cross_lint(*args, runs=2, stamp_edit=lambda text: text.rstrip() + "-old\n")[2], 2)
+
+    def test_the_cross_lint_fails_when_either_build_does(self):
+        video = ("--package", "path+file:///x/rs/moq-video#0.1.0", "--lib")
+        result, calls, _ = self.cross_lint(*video)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Cargo locks a target dir for a whole build, so sharing one would serialize them.
+        self.assertEqual(len({re.search(r"--target-dir (\S+)", call).group(1) for call in calls}), 2, calls)
+        for target in ("aarch64-apple-ios", "aarch64-apple-darwin"):
+            with self.subTest(target=target):
+                result, calls, _ = self.cross_lint(*video, fail=target)
+                self.assertEqual(result.returncode, 7, result.stderr)
+                self.assertEqual(len(calls), 2, calls)
 
     def test_platform_crates_finds_each_platform_guard(self):
         script = (ROOT / "sh/rs/select.sh").read_text()
@@ -562,6 +620,10 @@ class SelectTest(unittest.TestCase):
             "build": ("build.rs", 'fn main() { std::env::var("CARGO_CFG_TARGET_OS").unwrap(); }\n'),
             "manifest": ("Cargo.toml", "[target.'cfg(unix)'.dependencies]\nlibc = \"1\"\n"),
             "triple": ("Cargo.toml", '[target.x86_64-pc-windows-msvc.dependencies]\nwindows = "1"\n'),
+            "libc": ("src/lib.rs", "fn f() {\n\tunsafe { libc::getpid() };\n}\n"),
+            "dependency": ("Cargo.toml", '[dependencies]\nnix = { version = "1" }\n'),
+            "signal": ("src/lib.rs", "use tokio::signal::unix::SignalKind;\n"),
+            "socket": ("src/lib.rs", "use tokio::net::{TcpStream, UnixStream};\n"),
             "plain": ("src/lib.rs", "// Credit windows in unix time.\n#[cfg(test)]\nmod tests {}\n"),
             "width": ("src/lib.rs", '#[cfg(target_pointer_width = "64")]\nfn f() {}\n'),
             "custom": ("Cargo.toml", "[target.'cfg(loom)'.dependencies]\nx = \"1\"\n"),
@@ -580,7 +642,7 @@ class SelectTest(unittest.TestCase):
                 capture_output=True,
                 text=True,
             ).stdout.split()
-        self.assertEqual(found, ["attr", "bare", "build", "macro", "manifest", "nested", "os", "split", "triple"])
+        self.assertEqual(found, sorted(crates.keys() - {"plain", "width", "custom"}))
 
     def test_has_lib_matches_a_selection_that_cargo_can_lint_as_a_library(self):
         script = (ROOT / "sh/rs/select.sh").read_text()

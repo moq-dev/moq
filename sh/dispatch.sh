@@ -184,12 +184,13 @@ module rs '^(vectors/|\.cargo/|fuzz/|doc/lib/c/|doc/lib/samples\.sh$|sh/local\.(
 # queue a minute each; Nightly's `just gate` catches that drift.
 module rs_snippets '^(doc/.*\.md$|rs/.*/README\.md$|doc/lib/snippets/|Cargo\.toml$|\.cargo/|rust-toolchain\.toml$)' \
     tools='cargo python3' compiles=check lane=rust memo
-# Clippy for macOS and Windows over rs's selection, so a platform-gated error
+# Clippy for macOS and Windows over the crates in rs's selection that name a
+# platform (sh/rs/select.sh), so a platform-gated error
 # fails in `just ci` and the merge queue rather than in the nightly native
 # lanes. Local `just check` skips it (strict); `just ci` (CI_STRICT) runs it,
 # after rs unless CHECK_PARALLEL_RUST gives it a lane of its own. The flake pins
 # its toolchain and the zig that compiles its build scripts' C, so a change
-# there lints the whole workspace (see sh/rs/select.sh). Nightly's Features
+# there lints every such crate (see sh/rs/select.sh). Nightly's Features
 # lints the browser crates for WASI (`just rs wasm`).
 module rs_cross "${scope[rs]%)}|flake\.(nix|lock)$)" \
     tools='cargo jq nix zig python3' compiles=check lane=rust parallel=rs_cross strict memo

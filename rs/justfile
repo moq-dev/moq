@@ -81,7 +81,7 @@ check-test-changed $LIST:
 
 # Clippy for macOS and Windows from this host, on the crates in a changed-file
 # list (or `--all`) plus their dependents; the gate runs it on every Rust diff.
-# Outside CI_STRICT it lints only those that name a platform (sh/rs/select.sh).
+# It lints only those that name a platform (sh/rs/select.sh).
 cross-lint-changed $LIST:
     sh/rs/select.sh cross "$LIST"
 
