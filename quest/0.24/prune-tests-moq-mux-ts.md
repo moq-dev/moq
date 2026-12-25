@@ -10,7 +10,9 @@ Non-goals: dropping MPEG-TS or any other container/gateway; changing `moq-mux` p
 
 Decided 2026-11-28 (maintainer, `/quest-plan` codebase pruning): ✅ keep all containers and gateways and prune MPEG-TS and `moq-mux` test bloat (rejected: dropping MPEG-TS, SRT, RTSP, MKV, or FLV/RTMP; keeping only fMP4).
 
-Amended 2026-12-07 (maintainer, `/quest-plan` on `kodecs-mpegts`): ✅ pure-TS unit tests (`schedule`, `health`, `psi`, `mux_rate`, `step`, `video`, `video_timing`, and non-MoQ parser/muxer unit tests) move to `kodecs-mpegts` and consolidate there ([moq-dev/kodecs#220](https://github.com/moq-dev/kodecs/issues/220)); this quest runs after [kodecs-mpegts](/quest/0.24/kodecs-mpegts.md) lands to prune the remaining MoQ-TS integration tests, non-TS container tests, and `test/ts/`.
+Amended 2026-12-07 (maintainer, `/quest-plan` on `kodecs-mpegts`): ✅ pure-TS unit tests (`schedule`, `health`, `psi`, `mux_rate`, `step`, `video`, `video_timing`, and non-MoQ parser/muxer unit tests) move to `kodecs-mpegts` and consolidate there ([moq-dev/kodecs#220](https://github.com/moq-dev/kodecs/issues/220)); this quest runs after [kodecs-mpegts](/quest/0.24/kodecs-mpegts.md) lands to prune the remaining MoQ-TS integration tests, any unextracted non-TS container tests, and `test/ts/`.
+
+Amended 2026-12-25 (maintainer, `/quest-plan` empirical test audit): ✅ `container/consumer.rs`, `jitter.rs`, `catalog/producer.rs`, and `ts/schedule.rs:3259` moved earlier into [moq-mux-core-and-schedule](/quest/0.22.0/test-consolidation/moq-mux-core-and-schedule.md); pure `fmp4`, `mkv`, `flv`, and `codec` tests follow `0.24/kodecs-{mp4,mkv,flv,parsers}` extractions rather than being pruned twice. Preserve the 30-day empirically proven `"good tests"`: `container/ts/recovery_test.rs` (`long_faults_hold_their_latency`, `a_congested_path_sheds_what_it_made_late` - 6 fedora bug sessions, 23 fails), `container/ts/release_test.rs` (`a_backlog_stays_in_the_source_until_due`), `container/ts/health.rs` (`a_flagged_break_without_a_pcr_remeasures_the_rate`), and `container/mp4::tests::apple_lists_the_chapters`.
 
 Baseline (2026-11-28, before `kodecs-mpegts` extraction):
 
@@ -29,3 +31,7 @@ Public API: none. Wire: none.
 ## Required
 
 - [Adopt kodecs-mpegts in moq-mux](/quest/0.24/kodecs-mpegts.md) - moves pure-TS unit tests out of `moq-mux` first
+
+## Related
+
+- [Consolidate MoQ-owned moq-mux tests (consumer, jitter, catalog) and ts/schedule Cartesian loop](/quest/0.22.0/test-consolidation/moq-mux-core-and-schedule.md) - handles MoQ-owned non-TS modules earlier in `0.22.0`

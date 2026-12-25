@@ -18,7 +18,11 @@ Approach:
    - Delete unit tests whose switching/eviction/skip/ordering invariants are already checked by `js/net/src/resume.model.test.ts` (1,165L) and `test/resume-model.sh`, keeping only distinct JS-specific edge cases not modeled there.
 3. **`js/net/src/connection/reload.test.ts`** (3,416 LoC, 62 tests, 41 mocks, 32 private/global patches):
    - Collapse into a concise behavioral reconnect/backoff/visibility suite (~600 LoC) with one scoped `WebTransport`/page-lifecycle stub.
-4. **Validation**: run `just ci` and `just test bare-fin`, reporting before/after `js/net` test LoC, test count, and `bun test` wall time in `## Validation`.
+4. **Parameterize production-constant runtime traps & apply 30-day empirical `"good tests"` guardrails** (measured baseline: `ietf/` + `resume.test.ts` + `reload.test.ts` are only 2.12 s of `js/net`'s 36.97 s test runtime):
+   - `js/net/src/flights.test.ts:19-512` (**2.72 s**, 7.3% of `js/net`): allocates and gzips 40-80 MiB of 1 MiB frames per test across 28 tests solely to cross the 32 MiB tail cap. Verify the 32 MiB constant once and parameterize a small test tail cap (e.g., 4 KiB) for the behavioral flight tests.
+   - `js/net/src/lite/proofs.test.ts:127-246` (**2.83 s**, 7.7% of `js/net`, also tracked for Bun 5 s timeouts in [js-simulated-time-bun-timeout](/quest/0.22.0/test-flakes-9/js-simulated-time-bun-timeout.md)): verify `MAX_PROVEN_RUNS` once in a pure ledger test and inject a small test cap on `Subscriber` for the 4 session recovery tests.
+   - **Empirical `"good tests"` guardrails (KEEP)**: in `js/net/src/ietf/`, preserve the `fetch fanout: a moq-transport history copy outlives its last counted reader mid-fill` test (caught real regressions in 2 Queue runs: [51629148594](https://github.com/moq-dev/moq/actions/runs/51629148594) and [50193450559](https://github.com/moq-dev/moq/actions/runs/50193450559)) and `an initial announcement write failure disposes its listener`. In `js/net/src/resume.test.ts` (caught bugs in 116 sessions across 4 hosts), delete only cases verified covered by `resume.model.test.ts`.
+5. **Validation**: run `just ci` and `just test bare-fin`, reporting before/after `js/net` test LoC, test count, and `bun test` wall time in `## Validation`.
 
 Public API: none. Wire: none.
 

@@ -25,6 +25,11 @@ Approach by crate:
    - **Keep** `consumer/tests.rs`'s `end() == None` replay tests (`consumer/tests.rs:409,463`, relied on by [group-finish-end](/quest/0.23/group-finish-end.md)) and any other tests referenced by [moq-dev/moq#13609](https://github.com/moq-dev/moq/pull/13609) or [archive-store-bench](/quest/0.24/archive-store-bench.md).
 5. **`rs/moq-stats`** (-3.5k LoC from 5,950L, 1.37× prod):
    - Consolidate `src/produce.rs:2135-4781` (2,647L/51 tests) and `src/aggregate.rs:1439-3465` (2,027L/47 tests) into **1 rollup/monotonicity/wire-snapshot property test**.
-6. **Validation**: run `just ci` and report per-crate before/after test LoC, test count, runtime, and coverage in `## Validation`.
+6. **30-day empirical `"good tests"` guardrails (KEEP invariants)**:
+   - `rs/moq-hls/src/export/mod.rs`: preserve `a_redeclared_interval_renumbers_nothing` (caught real regressions in 3 Queue runs: [51422171901](https://github.com/moq-dev/moq/actions/runs/51422171901), [51422918563](https://github.com/moq-dev/moq/actions/runs/51422918563), [51419431614](https://github.com/moq-dev/moq/actions/runs/51419431614)) and `a_source_without_a_bitrate_advertises_at_least_what_its_segments_needed`.
+   - `rs/kixel-net/src/route/{relay,node}/tests.rs`: preserve `a_reshape_*` and `a_named_request_outside_its_tier_*` invariants (caught bugs across 10+ `azure-arm`/`azure-x64` sessions).
+   - `rs/moq-stats/src/produce.rs`: preserve `root_views::*` unread-view linger, bounded-closed-row forgetting, and cache-free invariants (caught bugs in `desktop` sessions).
+   - `rs/moq-archive/src/consumer/tests.rs`: preserve `dvr_interop` and `rolling_retention_expires_a_pending_get`.
+7. **Validation**: run `just ci` and report per-crate before/after test LoC, test count, runtime, and coverage in `## Validation`.
 
 Public API: none. Wire: none.

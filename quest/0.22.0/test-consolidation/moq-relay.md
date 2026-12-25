@@ -20,7 +20,8 @@ Approach:
    - Delete token-parsing, key-format, and prefix-math re-tests already proved in `moq-auth` and `moq-net`.
    - Keep **1 end-to-end relay auth lifecycle behavioral test** (mint -> connect -> refresh -> revoke -> expire -> disconnect, on mocked time) plus distinct relay-specific policy rules.
 3. **Config & HTTP endpoint tables** (`src/config.rs:807-2553` `mod tests` 1,747L/49 tests, `src/web.rs:1332-3734` 2,403L/37 tests, `src/internal.rs` 1,161L/21 tests):
-   - Collapse individual TOML field tests into **1 declarative valid/invalid TOML config table test**, and collapse repetitive HTTP handler/metrics formatting tests into **1 HTTP route/status behavioral table test**.
+   - Collapse individual TOML field tests into **1 declarative valid/invalid TOML config table test** (retaining hidden deprecated-config refusal checks per [remove-deprecated-apis](/quest/0.23/remove-deprecated-apis.md)), and collapse repetitive HTTP handler/metrics formatting tests into **1 HTTP route/status behavioral table test**.
+   - **30-day empirical `"good tests"` guardrail (KEEP)**: preserve `web::tests::http_fetch_waits_for_sync_before_ranking_announced_routes` (`rs/moq-relay/src/web.rs:1773`, wait-for-sync HTTP fetch check that caught a real regression in `merge_group` Queue CI).
 4. **Validation**: run `just ci` and report before/after test LoC, test count, `moq-relay` test runtime, and coverage in `## Validation`.
 
 Public API: none. Wire: none.
