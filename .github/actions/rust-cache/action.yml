@@ -3,7 +3,7 @@ description: Install mbx and its Cargo shim, using the runner's remote cache on 
 
 inputs:
   write:
-    description: Whether a hosted run that Kixel Quest admits as a writer publishes its compilations. Nightly's Gate passes false, reading only, since a read-write build of every package overflows a hosted runner's disk.
+    description: Whether a hosted run that Kixel Quest admits as a writer publishes its compilations. Weekly release's Gate passes false, reading only, since a read-write build of every package overflows a hosted runner's disk.
     default: "true"
 
 runs:

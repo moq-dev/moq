@@ -397,6 +397,17 @@ route-bench:
 route-race:
     bash ../sh/local.sh bash route-race.sh
 
+# Sweep the route rules, route races and kuic's simulation from fresh seeds at a tenth of their full
+# cases. Nightly runs it; Weekly release runs each in full.
+seed-smoke:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source ../sh/checks.sh
+    run env MOQ_ROUTE_CASES=50 just test route-sweep
+    run env MOQ_RACE_ROUNDS=1000 just test route-race
+    run env MOQ_QUIC_CASES=410 just rs quic-sim
+    finish
+
 # Run fault schedules against a simulated cluster from a fresh replayable seed.
 fault-schedules:
     bash ../sh/local.sh bash fault-schedules.sh

@@ -36,7 +36,7 @@ for (const event of ["pull_request", "pull_request_target", "push", "schedule", 
 }
 
 test("cron workflows only alert on scheduled failures, or a job left queued on public-async", async () => {
-	const routed = ["Nightly", "Nightly signal", "Video"];
+	const routed = ["Nightly", "Nightly signal", "Video", "Weekly release"];
 	for await (const file of new Bun.Glob(".github/workflows/*.yml").scan()) {
 		const config = Bun.YAML.parse(await Bun.file(file).text());
 		if (!config.on?.schedule) continue;
@@ -196,19 +196,19 @@ test("a further failure on the same workflow and ref comments on its open issue"
 	expect(calls.some((call) => call.startsWith("issue create"))).toBe(false);
 });
 
-test("Nightly's Gate keeps one issue open while it fails, and closes it on a pass", async () => {
+test("Weekly release's Gate keeps one issue open while it fails, and closes it on a pass", async () => {
 	const gate = async (result: string, open: { number: number; title: string }[]) =>
 		(await runAlert("gate", "nightly-failure", { GATE_RESULT: result }, open)).filter(
 			(call) => !call.startsWith("api "),
 		);
-	const other = { number: 6, title: "Nightly's Gate is failing on main again" };
-	const ours = { number: 7, title: "Nightly's Gate is failing on main" };
+	const other = { number: 6, title: "Weekly release's Gate is failing on main again" };
+	const ours = { number: 7, title: "Weekly release's Gate is failing on main" };
 
 	// A job that times out reports `cancelled`.
 	for (const result of ["failure", "cancelled"]) {
 		const created = await gate(result, [other]);
 		expect(created[0]).toStartWith(
-			"issue create --repo moq-dev/moq --title Nightly's Gate is failing on main --label nightly-failure",
+			"issue create --repo moq-dev/moq --title Weekly release's Gate is failing on main --label nightly-failure",
 		);
 		expect(created.filter((call) => call.startsWith("issue "))).toHaveLength(1);
 		expect(created).toContain(`- [${result}](https://example.test/run)`);
@@ -222,9 +222,9 @@ test("Nightly's Gate keeps one issue open while it fails, and closes it on a pas
 	]);
 });
 
-test("Nightly reports Gate's result, passing or not, for scheduled runs alone", async () => {
-	const nightly = Bun.YAML.parse(await Bun.file(".github/workflows/nightly.yml").text());
-	const job = nightly.jobs["gate-issue"];
+test("Weekly release reports Gate's result, passing or not, for scheduled runs alone", async () => {
+	const weekly = Bun.YAML.parse(await Bun.file(".github/workflows/weekly-release.yml").text());
+	const job = weekly.jobs["gate-issue"];
 	expect(job.needs).toBe("gate");
 	// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
 	expect(job.if).toBe("${{ !cancelled() && github.event_name == 'schedule' }}");

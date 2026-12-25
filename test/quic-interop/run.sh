@@ -15,8 +15,8 @@ WORKSPACE=$(cd "$DIR/../.." && pwd)
 # shellcheck source-path=SCRIPTDIR source=../lib/harness.sh
 source "$DIR/../lib/harness.sh"
 
-# `kuic` among the peers is the self pair.
-peers="kuic,$(python3 -I "$DIR/matrix.py" peers)"
+# `--peers kuic` is the self pair, off by default.
+peers=$(python3 -I "$DIR/matrix.py" peers)
 cases=""
 roles="server,client"
 argv=("$@")

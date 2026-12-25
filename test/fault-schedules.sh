@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Nightly runs fresh schedules over each mesh; the printed settings replay a failing one.
+# Weekly runs fresh schedules over each mesh; the printed settings replay a failing one.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 

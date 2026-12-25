@@ -24,7 +24,19 @@ jobs:
       contents: read
       id-token: write
     with:
-      weekly: true
+      tier: weekly
+
+  quic-interop:
+    uses: ./.github/workflows/quic-interop.yml
+    permissions:
+      contents: read
+      id-token: write
+
+  oss-scanner:
+    uses: ./.github/workflows/oss-scanner.yml
+
+  kani:
+    uses: ./.github/workflows/suite-kani.yml
 
   reports:
     uses: ./.github/workflows/suite-weekly.yml

@@ -4,7 +4,7 @@
 # Usage:
 #   alert.sh discord          Post the current workflow_run failure to Discord.
 #   alert.sh issue            File a failed publishing run as a GitHub issue.
-#   alert.sh gate             Track Nightly's Gate in one GitHub issue, open while it fails.
+#   alert.sh gate             Track Weekly release's Gate in one GitHub issue, open while it fails.
 #   alert.sh check-coverage   Verify alert.yml watches every alertable workflow.
 #
 # Environment (discord):
@@ -118,7 +118,7 @@ issue() {
     gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --label "$ISSUE_LABEL" --body "$body"
 }
 
-# The merge queue builds `main` on arm64 only, so Nightly's Gate is the one check
+# The merge queue builds `main` on arm64 only, so Weekly release's Gate is the one check
 # that catches an x86-64 break there. The Discord post names just the run, which
 # any other suite can turn red, so Gate also gets an issue of its own: opened by
 # a failure, commented on by further ones, and closed by the next pass.
@@ -128,7 +128,7 @@ gate() {
     : "${RUN_URL:?RUN_URL is required}"
     : "${GATE_RESULT:?GATE_RESULT is required}"
 
-    local title="Nightly's Gate is failing on main"
+    local title="Weekly release's Gate is failing on main"
     local line="- [$GATE_RESULT]($RUN_URL)"
     local open
     open=$(open_issue "$GATE_LABEL" "$title")
@@ -148,7 +148,7 @@ gate() {
         "" \
         "$line" \
         "" \
-        "If it also fails on arm64, the queue's diff scope missed it. The next Nightly whose Gate passes closes this.")
+        "If it also fails on arm64, the queue's diff scope missed it. The next scheduled Weekly release whose Gate passes closes this.")
     gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --label "$GATE_LABEL" --body "$body"
 }
 

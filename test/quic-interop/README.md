@@ -4,8 +4,8 @@ Run `nix develop --command just test quic-interop` on Linux with Docker or
 Podman. It builds the `quic-interop` example of `moq-tokio`, an `hq-interop`
 (HTTP/0.9) file server and client on the same `quic::driver` production uses,
 packs it into the QUIC Interop Runner's endpoint image, and runs every
-runner case and measurement with kuic as the server against itself and each
-peer, then as the client against each peer.
+runner case and measurement with kuic as the server against each peer, then
+as the client.
 
 Narrow a local run to one pair and one case:
 
@@ -13,7 +13,7 @@ Narrow a local run to one pair and one case:
 just test quic-interop --peers quic-go --cases handshake --roles server
 ```
 
-`--peers kuic` is the self pair alone.
+`--peers kuic` runs kuic against itself, which the default leaves to kuic's own tests.
 
 [`cases.toml`](cases.toml) pins the runner commit, the simulator, and every
 peer image by digest, so a peer's release cannot change a result. While the
@@ -43,7 +43,7 @@ to the runner's Compose file, which the harness applies when `docker` is
 Podman: no interface names, no memlock limit, and no SELinux labels on the
 bind mounts.
 
-Nightly runs one job per peer and role (`.github/workflows/quic-interop.yml`), and a
+Weekly runs one job per peer and role (`.github/workflows/quic-interop.yml`), and a
 branch that changes kuic can run the same workflow by hand:
 `gh workflow run quic-interop.yml --ref <branch>`. A failed
 cell keeps the runner's logs, pcaps, TLS key logs, and kuic's own log in

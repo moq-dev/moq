@@ -1,0 +1,100 @@
+name: Weekly release
+
+# The release checks too slow for every night. A release cut requires a passing run
+# at its candidate SHA, beside Nightly's (see RELEASE.md), so signal-only suites
+# belong in weekly.yml instead.
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Saturday, clear of Sunday's Weekly.
+    - cron: "0 12 * * 6"
+
+concurrency:
+  group: weekly-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  features:
+    uses: ./.github/workflows/features.yml
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      shards: '["test"]'
+
+  tests:
+    uses: ./.github/workflows/suite-tests.yml
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      tier: weekly-release
+
+  # Refuses a public API break on main while the cycle is additive, and skips
+  # otherwise (see RELEASE.md's Releases).
+  api-diff:
+    uses: ./.github/workflows/api-diff.yml
+    permissions:
+      contents: read
+      id-token: write
+
+  # The merge queue's gate over every package, catching what a diff-scoped
+  # queue run let into main. It reads the Rust cache without writing it, the
+  # setup in which this build fits a hosted runner's disk; a cold read-write
+  # build ran out of space. It runs on x86-64, which `main`'s arm64 queue never
+  # builds. The runner VM's boot and image tests run in runner-vm.yml.
+  gate:
+    name: Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Full history for the dispatcher's base comparison.
+          fetch-depth: 0
+      - uses: ./.github/actions/nix
+      - name: Rust cache
+        uses: ./.github/actions/rust-cache
+        with:
+          write: false
+      - name: Install locked Quest
+        run: |
+          rev=$(jq -er '.nodes[.nodes.root.inputs.quest].locked.rev' flake.lock)
+          echo "Quest revision $rev"
+          nix build --out-link "$RUNNER_TEMP/quest" "github:kixel-ai/quest/$rev"
+          "$RUNNER_TEMP/quest/bin/quest" --version
+          echo "$RUNNER_TEMP/quest/bin" >> "$GITHUB_PATH"
+      - name: Check every package
+        # exec, so a cancel reaches the dispatcher (see queue-build.yml).
+        run: exec nix develop --command just gate
+
+  # Keeps an issue open while Gate fails, since Alert reports only the whole run.
+  gate-issue:
+    name: Gate issue
+    needs: gate
+    # Also after a failure or a timeout, but not for a branch's dispatch or a superseded run.
+    if: ${{ !cancelled() && github.event_name == 'schedule' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/just
+      - name: Update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GATE_RESULT: ${{ needs.gate.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: just gh alert gate

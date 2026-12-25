@@ -1,7 +1,7 @@
 name: OSS Scanner
 
 # Builds .oss-scanner/ with Anthropic's own tools/check, so the image the
-# scanner builds from main keeps working. Nightly, because a new native
+# scanner builds from main keeps working. Weekly, because a new native
 # dependency in any in-scope crate or a rule change upstream breaks it without
 # touching these files.
 #

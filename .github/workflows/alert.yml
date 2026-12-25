@@ -32,6 +32,7 @@ on:
       - NVIDIA
       - Shipping sizes
       - Weekly
+      - Weekly release
       - release-brew
       - Release C
       - Release Cpp
@@ -66,7 +67,7 @@ jobs:
     # A cancelled Release FFI tag or queued publisher means a dropped release.
     # Superseded dry runs report under Nightly, where cancellation is normal.
     # A cancelled scheduled run that routes jobs to `public-async` means one sat queued
-    # with no runner until the next night's run replaced it, hiding every other failure.
+    # with no runner until the next run replaced it, hiding every other failure.
     #
     # Cron suites alert only for schedules; publishing workflows also alert
     # when dispatched manually or chained after another release.
@@ -75,7 +76,7 @@ jobs:
       github.event.workflow_run.conclusion == 'timed_out' ||
       (github.event.workflow_run.conclusion == 'cancelled' &&
       github.event.workflow_run.event == 'schedule' &&
-      contains(fromJSON('["Nightly", "Nightly signal", "Video"]'), github.event.workflow_run.name)) ||
+      contains(fromJSON('["Nightly", "Nightly signal", "Video", "Weekly release"]'), github.event.workflow_run.name)) ||
       (github.event.workflow_run.conclusion == 'cancelled' &&
       (github.event.workflow_run.name != 'Release Swift Lib' || github.event.workflow_run.event != 'workflow_dispatch') &&
       contains(fromJSON('["apt-repo", "Release FFI", "Release Go", "Release Swift Lib", "Release Kotlin FFI", "Release Kotlin lib", "release-brew", "rpm-repo"]'), github.event.workflow_run.name))) &&
@@ -83,7 +84,7 @@ jobs:
       github.event.workflow_run.event != 'pull_request_target' &&
       !(github.event.workflow_run.name == 'Shipping sizes' && github.event.workflow_run.event == 'workflow_dispatch') &&
       (github.event.workflow_run.event == 'schedule' ||
-      !contains(fromJSON('["GStreamer CI image", "Instructions", "Interop", "Nightly", "Nightly signal", "Weekly", "Smoke", "Smoke toolchain update", "TS", "Video"]'), github.event.workflow_run.name))
+      !contains(fromJSON('["GStreamer CI image", "Instructions", "Interop", "Nightly", "Nightly signal", "Weekly", "Weekly release", "Smoke", "Smoke toolchain update", "TS", "Video"]'), github.event.workflow_run.name))
     runs-on: ubuntu-latest
     # The webhook lives in the `alert` Environment, which admits only `main`,
     # where workflow_run runs. It is not a release credential, so it stays out

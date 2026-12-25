@@ -513,7 +513,7 @@ class NightlyTest(unittest.TestCase):
         # Without the flake's substituter, the dev shell builds uncached tools from
         # source and outlasts short jobs: the benchmark site timed out before publishing.
         # A self-hosted runner VM's own Nix already names the cache, as Queue relies on.
-        for name in ("nightly", "suite-native", "suite-kani", "suite-tests", "suite-weekly", "sizes"):
+        for name in ("nightly", "weekly-release", "suite-native", "suite-kani", "suite-tests", "suite-weekly", "sizes"):
             workflow = (ROOT / f".github/workflows/{name}.yml").read_text()
             jobs = re.split(r"^  (?=[\w-]+:\n)", workflow.split("\njobs:\n", 1)[1], flags=re.M)
             for job in jobs:
@@ -521,7 +521,7 @@ class NightlyTest(unittest.TestCase):
                     self.assertIn("uses: ./.github/actions/nix", job, job.splitlines()[0])
 
     def test_kani_matrix_matches_the_recipe(self):
-        # A crate the recipe proves but the matrix omits never runs in Nightly; one the
+        # A crate the recipe proves but the matrix omits never runs in Weekly; one the
         # matrix names but the recipe lacks fails its job as unknown.
         workflow = (ROOT / ".github/workflows/suite-kani.yml").read_text()
         matrix = re.search(r"^ +crate: \[(.+)\]$", workflow, re.M)
@@ -536,7 +536,7 @@ class NightlyTest(unittest.TestCase):
         self.assertEqual(sorted(arms), sorted(recipe[1].split()))
 
     def test_every_tla_leg_path_exists(self):
-        # A leg naming a deleted config checks nothing and fails Nightly; an
+        # A leg naming a deleted config checks nothing and fails Weekly; an
         # exclusion naming one silently stops excluding.
         workflow = (ROOT / ".github/workflows/suite-weekly.yml").read_text()
         job = re.search(r"^  tla:\n(.*?)^  \S", workflow, re.M | re.S)

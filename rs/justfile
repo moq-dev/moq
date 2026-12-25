@@ -302,8 +302,8 @@ c-tests *args:
 # isolated: per-crate feature subsets that a workspace build would unify away, and the browser crates on WASI.
 # media: the media boundaries and their dependency absence contracts.
 # crates: no-default-features crate builds and moq-cli's capture tests.
-# lint: workspace all-features clippy and docs.
-# test: workspace all-features nextest, moq's only all-features test run.
+# doc: workspace all-features docs.
+# test: workspace all-features clippy and nextest from one build, moq's only all-features test run (Weekly release's).
 
 # Compile the full feature matrix, including isolated combinations and their tests, or only the named shards.
 [positional-arguments]
@@ -311,7 +311,7 @@ features *shards:
     #!/usr/bin/env bash
     set -euo pipefail
     source sh/checks.sh
-    all=(isolated media crates lint test)
+    all=(isolated media crates doc test)
     shards=("$@")
     ((${#shards[@]})) || shards=("${all[@]}")
     for shard in "${shards[@]}"; do
@@ -346,12 +346,12 @@ features *shards:
                 run bash sh/local.sh cargo check --locked --manifest-path rs/moq-auth/Cargo.toml --lib --all-features
                 run bash sh/local.sh cargo check --locked -p moq-hls -p moq-rtmp -p moq-webrtc --no-default-features --all-targets
                 ;;
-            lint)
-                run bash sh/local.sh cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+            doc)
                 run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked --workspace --all-features --no-deps
                 ;;
             test)
-                                run bash sh/rs/nextest.sh cargo nextest run --locked --workspace --all-targets --all-features
+                # Clippy as the compiler, like `just rs test`, so one build lints and tests.
+                run env CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER="$(command -v clippy-driver)" bash sh/rs/nextest.sh cargo nextest run --locked --workspace --all-targets --all-features
                 ;;
         esac
     done
@@ -522,7 +522,7 @@ play *args:
 doctest *args:
     bash sh/local.sh cargo test --locked --doc "$@"
 
-# Needs nightly with miri and rust-src; executes only in Nightly. See sh/rs/miri.sh
+# Needs nightly with miri and rust-src; executes only in Weekly. See sh/rs/miri.sh
 # for what runs and why it splits in two.
 
 # Run kio's and moq-net's hand-written in-memory unsafe under Miri.
@@ -544,8 +544,8 @@ tsan suite="all":
 # route algebra, and moq-net's Kani harnesses: the varint codecs, the
 # `Decoder` primitives, the lite size prefix and timestamp deltas, and the `varint` fuzz
 # body, each for every input up to its stated bound. Run it in `nix develop .#kani` (Linux
-# only), which pins Kani for Nightly too (nix/kani.nix); a proof that stops finishing in
-# minutes is narrowed, never given a longer timeout. Pass a crate to prove only it (Nightly
+# only), which pins Kani for Weekly too (nix/kani.nix); a proof that stops finishing in
+# minutes is narrowed, never given a longer timeout. Pass a crate to prove only it (Weekly
 # runs one matrix job per crate); a new crate registers here and in suite-kani.yml. It calls
 # `cargo-kani` because `cargo kani` prefers a rustup install in ~/.cargo/bin over the shell's.
 [positional-arguments]

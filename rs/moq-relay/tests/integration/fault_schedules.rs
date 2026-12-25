@@ -24,7 +24,7 @@
 //!
 //! Each case runs through [`Replay`](kio::clock::sim::Replay), so its seed replays it exactly,
 //! and a failure shrinks to its shortest schedule. The merge gate runs [`GATE`] fixed cases;
-//! `just test fault-schedules` sweeps fresh ones, as Nightly does. `MOQ_FAULT_SEED`,
+//! `just test fault-schedules` sweeps fresh ones, as Weekly does. `MOQ_FAULT_SEED`,
 //! `MOQ_FAULT_CASE` and `MOQ_FAULT_CASES` pick them, and the recipe takes one mesh by its protocol in
 //! `MOQ_FAULT_MESH`. Rerun the command a failure prints with
 //! `RUST_LOG=faults,moq_relay=debug` for its story.

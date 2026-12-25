@@ -73,12 +73,16 @@ check:
 test changed="--all":
     sh/xtask jobs test {{ quote(changed) }}
 
+# Run comma-separated recipes in turn, each even when an earlier one fails: `just gh recipes "rs multicast, test drain"`.
+recipes list:
+    bash sh/gh/recipes.sh {{ quote(list) }}
+
 # Release workflow helpers, e.g. `just gh release parse-version moq-cli`.
 [positional-arguments]
 release *args:
     sh/gh/release.sh "$@"
 
-# Post a failed run to Discord, file a failed publish or Nightly Gate as an issue, or check alert coverage.
+# Post a failed run to Discord, file a failed publish or Weekly release Gate as an issue, or check alert coverage.
 [positional-arguments]
 alert *args:
     sh/gh/alert.sh "$@"

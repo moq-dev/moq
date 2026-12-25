@@ -187,7 +187,7 @@ The job trades its GitHub OIDC token at `kixel.quest` for a short-lived key,
 so a hosted job grants `id-token: write` and this repository holds no cache
 key. Kixel Quest picks the mode: a push or schedule on protected `main` writes,
 and every other run reads, including a dispatch on any branch and every
-`release` run. A job that must not publish, such as Nightly's Gate, passes
+`release` run. A job that must not publish, such as Weekly release's Gate, passes
 `write: false`. The merge queue's self-hosted build uses its persistent local
 store and needs no key.
 

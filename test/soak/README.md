@@ -1,7 +1,7 @@
 # Relay soak
 
 Run `just test soak` on Linux 6.12+ with io_uring enabled. Pass `tokio` or
-`uring` to run one backend. Nightly runs both through its Tests matrix and
+`uring` to run one backend. Weekly runs both through its Tests matrix and
 attaches the run directory, including profiles and binaries, on failure. Set `HARNESS_KEEP=1`
 to retain a passing run locally.
 
@@ -48,4 +48,4 @@ from 10 to 100 samples in batches of ten.
 Pick the shortest window that passes all clean runs and flags each mutation
 by name at that length and every longer prefix tested for the same warm-up.
 Shorter windows can miss late jumps in live heap. Check the choice against
-independent runs before changing Nightly.
+independent runs before changing it.

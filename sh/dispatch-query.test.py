@@ -367,7 +367,7 @@ class QueryTests(unittest.TestCase):
         for path, checked in (
             ("demo/carla/bridge/src/main.rs", True),
             ("demo/justfile", True),
-            # Nightly's `just gate` checks the demos against rs/.
+            # Weekly release's `just gate` checks the demos against rs/.
             ("rs/dep/src/lib.rs", False),
             ("rs/dep/Cargo.toml", False),
             ("clippy.toml", True),

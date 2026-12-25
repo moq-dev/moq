@@ -28,7 +28,9 @@ Each run:
   `0.2.0` ([#13641](https://github.com/moq-dev/moq/issues/13641)), then run the
   additive readiness checks in
   [Releases](/RELEASE.md#releases) on the candidate: the API diff with
-  `--deny`, `just test wire-compat`, package dry-runs, draft checks,
+  `--deny`, passing Nightly, Weekly release, TS, and Video runs at the
+  candidate SHA (dispatch any that didn't run there; signal-only Weekly runs
+  never gate a cut), `just test wire-compat`, package dry-runs, draft checks,
   all-language interop, the smoke clients, and the kuic hardware comparison
   when the cut falls within `rs/kuic/AGENTS.md`'s measurement scope. Attach the
   report-only relay instructions comparison against `origin/release`

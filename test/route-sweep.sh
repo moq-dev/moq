@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Nightly sweeps fresh meshes; the printed settings regenerate a failing case, though
+# Weekly release sweeps fresh meshes, and Nightly a tenth as many; the printed settings regenerate a failing case, though
 # std hash order may still run it in another order.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
@@ -14,5 +14,5 @@ export CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLO
 just rs test --profile=sweep -p moq-net --release --features async --test integration -E 'test(/^mesh_sweep::seeded_meshes_hold_the_route_rules::/) | test(/^mesh_withdraw::random_meshes_retract_once::/)'
 MOQ_ROUTE_CASES="$heavy_cases" just rs test --profile=sweep -p moq-net --release --features async --test integration -E 'test(/^route_audit::failures::failures_at_one_instant::seeded$/) | test(/^catalog_churn::catalog_churn_lite_0[67]$/)'
 # Check prefix anycast on the same seed range, then the multicast failures at 32 relays and small-mesh delivery orders.
-# The route benchmarks run from route-bench.sh instead, in a Nightly job of their own.
+# The route benchmarks run from route-bench.sh instead, in a Weekly job of their own.
 just rs test --profile=sweep -p kixel-net --release --lib --run-ignored only -E 'test(/^route::tests::(anycast::sweep_|multicast::sweep_|multicast_search::)/)'

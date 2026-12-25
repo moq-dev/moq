@@ -181,7 +181,7 @@ module rs '^(vectors/|\.cargo/|fuzz/|doc/lib/c/|doc/lib/samples\.sh$|sh/local\.(
     tools='cargo jq cc python3' compiles='check fix' lane=rust fix memo
 # Compile the Rust guide and README fences against the local crates, sharing Cargo's target.
 # A crate change can break a fence too, but selecting every rs/ diff cost the
-# queue a minute each; Nightly's `just gate` catches that drift.
+# queue a minute each; Weekly release's `just gate` catches that drift.
 module rs_snippets '^(doc/.*\.md$|rs/.*/README\.md$|doc/lib/snippets/|Cargo\.toml$|\.cargo/|rust-toolchain\.toml$)' \
     tools='cargo python3' compiles=check lane=rust memo
 # Clippy for macOS and Windows over the crates in rs's selection that name a
@@ -267,8 +267,8 @@ module carla '^(demo/carla/sim/|demo/python/|demo/justfile$|py/moq-rs/)' \
 # The CARLA demo's GPU bridge and the relay-free producer, each a Cargo workspace
 # of its own that path-depends on rs/ crates. A crate change does not select
 # them: their builds share nothing with the workspace's and mbx cannot store
-# them, so each cost the queue over a minute on nearly every rs/ diff. Nightly's
-# `just gate` checks both against rs/.
+# them, so each cost the queue over a minute on nearly every rs/ diff. Weekly
+# release's `just gate` checks both against rs/.
 module carla_bridge '^(\.cargo/config\.toml$|Cargo\.toml$|clippy\.toml$|rust-toolchain\.toml$|demo/carla/bridge/|demo/justfile$)' \
     tools='cargo' compiles='check fix' lane=rust parallel=carla_bridge fix memo
 module relay_free_rust '^(\.cargo/config\.toml$|Cargo\.toml$|clippy\.toml$|rust-toolchain\.toml$|demo/justfile$|demo/relay-free/(Cargo\.(toml|lock)$|.*\.rs$|justfile$))' \
