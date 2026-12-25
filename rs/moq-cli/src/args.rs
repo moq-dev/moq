@@ -735,10 +735,10 @@ pub enum Command {
 	Import(Import),
 	/// Route media OUT OF MoQ to one sink.
 	Export(Export),
-	/// The released spelling of [`Self::Import`].
+	/// Older name for `import`.
 	#[usage(hide = true)]
 	Publish(Import),
-	/// The released spelling of [`Self::Export`].
+	/// Older name for `export`.
 	#[usage(hide = true)]
 	Subscribe(Export),
 	/// Follow the broadcasts announced on a relay as they start and end.
@@ -947,7 +947,7 @@ pub enum ImportSource {
 	Rtsp(crate::rtsp::ImportArgs),
 	/// WebRTC: WHEP client pulling a remote (`--connect`) or WHIP server accepting publishes (`--listen`).
 	Webrtc(crate::webrtc::Args),
-	/// The released spelling of [`Self::Webrtc`].
+	/// Older name for `webrtc`.
 	#[usage(hide = true)]
 	Rtc(crate::webrtc::Args),
 	/// Replay a recording from an object store, serving its groups on demand.
@@ -1250,7 +1250,7 @@ pub enum ExportSink {
 	Srt(crate::srt::ExportArgs),
 	/// WebRTC: WHIP client pushing to a remote (`--connect`) or WHEP server serving plays (`--listen`).
 	Webrtc(crate::webrtc::Args),
-	/// The released spelling of [`Self::Webrtc`].
+	/// Older name for `webrtc`.
 	#[usage(hide = true)]
 	Rtc(crate::webrtc::Args),
 	/// Record every broadcast announced under `--broadcast` into an object store.

@@ -1114,8 +1114,32 @@ fn help_and_version_render_their_page() {
 			_ => "Usage:",
 		};
 		assert!(page.contains(expected), "{line}: {page}");
-		// A released verb's page carries its own doc comment, link included.
-		assert_eq!(page.contains("[`"), line.starts_with("publish"), "{line}: {page}");
+	}
+}
+
+/// Help text comes from doc comments, whose links would print raw.
+#[test]
+fn help_has_no_doc_links() {
+	fn walk(cmd: &usage_rs::argv::spec::CommandMeta<'_>, line: &str, seen: &mut Vec<String>) {
+		for flag in ["-h", "--help"] {
+			let line = format!("{line} {flag}");
+			let err = parse(&line).err().unwrap_or_else(|| panic!("`{line}` parsed"));
+			assert_eq!(err.kind(), ParseErrorKind::DisplayHelp, "{line}");
+			let page = err.to_string();
+			assert!(page.contains("Usage:"), "{line}: {page}");
+			assert!(!page.contains("[`"), "{line}: {page}");
+		}
+		seen.push(line.trim_start().to_string());
+		for sub in cmd.subcommands {
+			walk(sub, &format!("{line} {}", sub.cmd.name), seen);
+		}
+	}
+
+	let mut seen = Vec::new();
+	walk(Cli::spec().root, "", &mut seen);
+	// The walk reaches the hidden older names, at both levels.
+	for line in ["publish", "subscribe", "import rtc", "export rtc"] {
+		assert!(seen.iter().any(|seen| seen == line), "{line} is missing from {seen:?}");
 	}
 }
 
