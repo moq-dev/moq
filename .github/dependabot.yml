@@ -25,7 +25,7 @@ updates:
       # keeps the mbx build cache shared with quest.
       - dependency-name: "nixpkgs"
       # The swole runner here and the harness crate in Cargo.lock must stay on
-      # one commit (nightly.test.py checks), and each entry bumps only its own
+      # one commit (sh/swole-pin.py), and each entry bumps only its own
       # lock, so both move together by hand.
       - dependency-name: "swole"
 

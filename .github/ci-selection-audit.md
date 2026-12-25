@@ -177,8 +177,7 @@ through: the passing head never ran them.
 
 Check now diffs a merge group from `origin/main`, the main commit its head is
 built on, so a head's run selects every entry it can merge, whichever grouping
-strategy the ruleset uses. `sh/gh/queue.test.ts` pins the workflow base, and
-`sh/dispatch-query.test.py` covers an unmerged entry ahead. The change costs
+strategy the ruleset uses. `sh/dispatch-query.test.py` covers an unmerged entry ahead. The change costs
 nothing at today's settings: of 487 attempts from October 22 23:33 UTC to the
 window end, with one entry built at a time, none started before the entry ahead
 had merged. With five entries built at once, October 10 through 20, 806 of 1,047

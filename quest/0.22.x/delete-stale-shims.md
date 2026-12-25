@@ -13,7 +13,7 @@ Decided 2026-12-24 (maintainer, `/quest-plan` codebase pruning): ✅ land the im
 Steps:
 
 1. Delete `test/smoke/smoke-legacy.toml` and remove its pre-0.15 relay-config fallback branch in `test/smoke/smoke.sh:732-742` (every channel ships `moq-relay >= 0.15`).
-2. Delete `bench/legacy_fuzz.py` and `bench/legacy_fuzz.test.py`, drop its callers in `sh/gh/nightly.sh:87` and `sh/rs/instructions.sh:151` (plus any remaining `legacy_fuzz` references), and drop the temporary `moq-quic` pre-`kuic` regex branches in `bench/profile.py:17-18` and `bench/runtime.py:12` (updating `bench/profile.test.py` if pinned).
+2. Delete `bench/legacy_fuzz.py` and `bench/legacy_fuzz.test.py`, drop its callers in `sh/gh/nightly.sh:87` and `sh/rs/instructions.sh:151` (plus any remaining `legacy_fuzz` references), and drop the temporary `moq-quic` pre-`kuic` regex branches in `bench/profile.py:17-18` and `bench/runtime.py:12`.
 3. Remove the temporary `@moq/obs` moved-package entry in `sh/api-diff/run.sh:507-520` (`origin/release` no longer carries `js/obs/package.json`).
 4. Run `just check` and `just api-diff --deny` to verify smoke, bench Python tests, and API diff stay green.
 

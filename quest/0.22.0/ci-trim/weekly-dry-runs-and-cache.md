@@ -32,4 +32,3 @@ Public API: none. Wire: none.
 
 - [Nightly batches scoped to what changed](/quest/0.24/nightly-batch.md) - tiers updated for weekly dry-runs/sizes and daily scheduled cache.yml
 - [Migrate Nix binary cache to nix.kixel.quest and retire infra/nix](/quest/0.24/retire-infra-nix.md) - also edits cache.yml
-- [Trim brittle YAML-mirroring and shell-stub tooling meta-tests](/quest/0.22.0/ci-trim/tooling-meta-tests.md) - deletes workflow snapshot tests touching cache.yml/nightly.yml

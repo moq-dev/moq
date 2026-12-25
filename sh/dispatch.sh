@@ -294,12 +294,12 @@ module gh '' \
     tools='actionlint zizmor bun python3 uv cargo jq' compiles=check
 # `just gh test`, the repository tooling tests, follow what they run and read,
 # including the selectors under sh/, the release-plz configuration, the nfpm
-# configs, the Cargo and Bun workspace manifests and lockfiles, the Nix
-# package definitions, and the flake that pins their tools. Local checks let
+# configs, the Cargo and Bun workspace manifests and lockfiles, and the flake
+# that pins their tools. Local checks let
 # Quest select and cache individual tests. The merge queue and host toolchains
 # keep the uncached xtask runner.
-module tooling '^(rs/xtask/|sdk/|quest\.toml$|sh/|fuzz/|js/common/coverage-symbols\.ts$|bench/|test/smoke/|test/interop/(staging\.test\.py|(interop|run|compat)\.sh|compat/container\.rs)$|test/lib/(harness|release)\.sh$|rs/moq-gst/smoke\.sh$|rs/libmoq/native-libs/|packaging/|\.github/|\.cargo/|\.config/hakari\.toml$|\.release-plz\.toml$|Cargo\.(toml|lock)$|rs/moq-ffi/build\.sh$|go/wrapper/|infra/maven/|infra/go/|nix/[^/]+\.nix$|rs/[^/]+/(Cargo\.toml|verify/.*\.cfg)$|js/[^/]+/(bench/|package\.json$)|package\.json$|bun\.lock$|flake\.(nix|lock)$)|(^|/)justfile$' \
-    tools='bun python3 uv cargo cc release-plz clippy-driver dpkg-deb nfpm rpm shellcheck shfmt' compiles=check flake=swole
+module tooling '^(rs/xtask/|quest\.toml$|sh/|js/common/coverage-symbols\.ts$|bench/|test/smoke/|test/interop/(staging\.test\.py|(interop|run|compat)\.sh|compat/container\.rs)$|test/lib/(harness|release)\.sh$|rs/moq-gst/smoke\.sh$|rs/libmoq/native-libs/|packaging/|nix/|\.github/workflows/(cache|release-(remeasure|winget))\.yml$|\.cargo/|\.config/hakari\.toml$|\.release-plz\.toml$|Cargo\.(toml|lock)$|go/wrapper/|infra/maven/|infra/go/|rs/[^/]+/Cargo\.toml$|js/[^/]+/package\.json$|package\.json$|bun\.lock$|flake\.(nix|lock)$)|(^|/)justfile$' \
+    tools='bun python3 uv cargo cc release-plz dpkg-deb nfpm rpm shellcheck shfmt' compiles=check
 # The drill mutations patch Rust source, so a Rust change can move the code
 # they target. Only nightly runs the drills; this catches a stale patch.
 module drill '^(rs/|test/drill/)'
@@ -463,8 +463,6 @@ fi
 tooling_list=--all
 if [[ -z "$all" ]]; then
     grep -E "${scope[tooling]}" "$selecting" >"$tooling_changed" || true
-    # A swole bump keeps flake.lock, whose swole pin a test checks.
-    ! reads_moved_input tooling || echo flake.lock >>"$tooling_changed"
     tooling_list=$tooling_changed
 fi
 

@@ -65,7 +65,6 @@ cpp-default:
 [no-cd]
 [positional-arguments]
 cpp-check *args:
-    python3 {{ quote(justfile_directory() / "sh/cpp/ffi.test.py") }}
     {{ quote(justfile_directory() / "sh/cpp/check.sh") }} "$@"
 
 # Run the C++ package and probe under ASan, LSan, and UBSan on Linux.

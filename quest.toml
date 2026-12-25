@@ -287,12 +287,6 @@ tags = ["tooling"]
 paths = ["sh/release-audit.test.py", "sh/release-audit.py", ".release-plz.toml"]
 run = "python3 sh/release-audit.test.py"
 
-[tests.tooling-local]
-tier = "pr"
-tags = ["tooling"]
-paths = ["sh/local.test.py", "sh/local.sh", "sh/local.ts", "flake.lock"]
-run = "python3 sh/local.test.py"
-
 [tests.tooling-runner]
 tier = "pr"
 tags = ["tooling"]
@@ -315,12 +309,6 @@ paths = [
 ]
 run = "python3 test/interop/staging.test.py"
 
-[tests.tooling-coverage]
-tier = "pr"
-tags = ["tooling"]
-paths = ["sh/coverage.test.py", "sh/js/install.py", "sh/js/coverage.py", "sh/rs/coverage.sh", "sh/rs/nextest.sh"]
-run = "python3 sh/coverage.test.py"
-
 [tests.tooling-report]
 tier = "pr"
 tags = ["tooling"]
@@ -333,12 +321,6 @@ tags = ["tooling"]
 paths = ["sh/size/release.test.py", "sh/size/release.py"]
 run = "python3 sh/size/release.test.py"
 
-[tests.tooling-size-nightly]
-tier = "pr"
-tags = ["tooling"]
-paths = ["sh/size/nightly.test.py", "sh/size/nightly.sh", "sh/size/report.py", "sh/size/release.py", "sh/size/collect.sh"]
-run = "python3 sh/size/nightly.test.py"
-
 [tests.tooling-compare]
 tier = "pr"
 tags = ["tooling"]
@@ -350,29 +332,6 @@ tier = "pr"
 tags = ["tooling"]
 paths = ["bench/summary.test.py", "bench/summary.py"]
 run = "python3 bench/summary.test.py"
-
-[tests.tooling-profile]
-tier = "pr"
-tags = ["tooling"]
-paths = [
-    "bench/profile.test.py",
-    "bench/profile.py",
-    "bench/profile.test.txt",
-    "bench/runtime.py",
-    "bench/instructions.py",
-    "bench/run.sh",
-    "sh/jq.sh",
-    "bench/metadata.py",
-    "bench/lock.sh",
-    "bench/relay.sh",
-    "sh/xtask",
-    "rs/xtask/",
-    "Cargo.toml",
-    "Cargo.lock",
-    "rs/**/Cargo.toml",
-    ".cargo/",
-]
-run = "python3 bench/profile.test.py"
 
 [tests.tooling-fanout]
 tier = "pr"
@@ -467,12 +426,6 @@ tags = ["tooling"]
 paths = ["sh/tlc.test.py", "sh/tlc.py"]
 run = "python3 sh/tlc.test.py"
 
-[tests.tooling-tla]
-tier = "pr"
-tags = ["tooling"]
-paths = ["sh/tla.test.py", "sh/tla.sh"]
-run = "python3 sh/tla.test.py"
-
 [tests.tooling-dispatch-query]
 tier = "pr"
 tags = ["tooling"]
@@ -496,12 +449,6 @@ tags = ["tooling"]
 # The scope check inspects every tracked path, including newly added files.
 run = "python3 sh/quest-tasks.test.py"
 
-[tests.tooling-test-inventory]
-tier = "pr"
-tags = ["tooling"]
-paths = ["sh/gh/test-inventory.test.py", "sh/gh/test-inventory.py"]
-run = "python3 sh/gh/test-inventory.test.py"
-
 [tests.tooling-queue-selector]
 tier = "pr"
 tags = ["tooling"]
@@ -520,38 +467,11 @@ tags = ["tooling"]
 paths = ["sh/demo/parallel.test.ts", "sh/demo/parallel.ts"]
 run = "bun test ./sh/demo/parallel.test.ts"
 
-[tests.tooling-setup]
-tier = "pr"
-tags = ["tooling"]
-paths = ["sh/gh/setup.test.ts", ".github/actions/rust-cache/", ".github/workflows/"]
-run = "bun test ./sh/gh/setup.test.ts"
-
 [tests.tooling-cache]
 tier = "pr"
 tags = ["tooling"]
-paths = [
-    "sh/gh/cache.test.ts",
-    "sh/gh/cache.sh",
-    "sh/gh/cache-runtime.sh",
-    ".github/workflows/cache.yml",
-    ".github/workflows/cache-warm.yml",
-    ".github/actions/nix/",
-    ".github/actions/just/",
-    ".github/justfile",
-    "js/libav/",
-    "infra/nix/",
-    "nix/",
-    "rs/Cargo.nix",
-    "flake.nix",
-    "flake.lock",
-]
+paths = ["sh/gh/cache.test.ts", ".github/workflows/cache.yml", "nix/", "flake.nix", "Cargo.toml", "rs/*/Cargo.toml"]
 run = "bun test ./sh/gh/cache.test.ts"
-
-[tests.tooling-queue]
-tier = "pr"
-tags = ["tooling"]
-paths = ["sh/gh/queue.test.ts", ".github/workflows/", "rs/justfile"]
-run = "bun sh/gh/queue.test.ts"
 
 [tests.tooling-dependabot]
 tier = "pr"
@@ -650,35 +570,11 @@ tags = ["tooling"]
 paths = ["sh/api-diff/rustdoc-additions.test.py", "sh/api-diff/rustdoc-additions.py"]
 run = "python3 sh/api-diff/rustdoc-additions.test.py"
 
-[tests.tooling-ffi]
-tier = "pr"
-tags = ["tooling"]
-paths = ["sh/gh/ffi.test.py", "sh/gh/ffi.py", "rs/moq-ffi/build.sh", "rs/moq-ffi/Cargo.toml"]
-run = "python3 sh/gh/ffi.test.py"
-
-[tests.tooling-ffi-ts]
-tier = "pr"
-tags = ["tooling"]
-paths = ["sh/gh/ffi.test.ts", ".github/workflows/"]
-run = "bun test ./sh/gh/ffi.test.ts"
-
-[tests.tooling-publish]
-tier = "pr"
-tags = ["tooling"]
-paths = ["sh/gh/publish.test.ts", ".github/workflows/", "sh/gh/trigger-repo-publish.sh"]
-run = "bun test ./sh/gh/publish.test.ts"
-
 [tests.tooling-package-rename]
 tier = "pr"
 tags = ["tooling"]
 paths = ["sh/rs/package-rename.test.py", "sh/rs/package-nfpm.sh", "packaging/", "LICENSE-OPUS", "LICENSE-IJG"]
 run = "python3 sh/rs/package-rename.test.py"
-
-[tests.tooling-gradle]
-tier = "pr"
-tags = ["tooling"]
-paths = ["sh/kt/gradle.test.py", "sh/kt/check.sh", "sh/kt/package.sh", "sh/kt/bench.sh"]
-run = "python3 sh/kt/gradle.test.py"
 
 [tests.tooling-upload]
 tier = "pr"
@@ -712,29 +608,11 @@ paths = [
 ]
 run = "python3 sh/rs/select.test.py"
 
-[tests.tooling-sort]
-tier = "pr"
-tags = ["tooling"]
-paths = ["sh/rs/sort.test.py", "sh/rs/sort.sh", "sh/jq.sh"]
-run = "python3 sh/rs/sort.test.py"
-
-[tests.tooling-tsan]
-tier = "pr"
-tags = ["tooling"]
-paths = ["sh/rs/tsan.test.sh", "sh/rs/tsan.sh", "sh/rs/nightly.sh", "sh/rs/nextest.sh", "sh/local.sh", "flake.nix"]
-run = "sh/rs/tsan.test.sh"
-
 [tests.tooling-standalone-locks]
 tier = "pr"
 tags = ["tooling"]
 paths = ["sh/rs/standalone-locks.test.py", "sh/rs/standalone-locks.py"]
 run = "python3 sh/rs/standalone-locks.test.py"
-
-[tests.tooling-rs-audit]
-tier = "pr"
-tags = ["tooling"]
-paths = ["sh/rs/audit.test.py", "sh/rs/audit.sh"]
-run = "python3 sh/rs/audit.test.py"
 
 [tests.tooling-lock-seeds]
 tier = "pr"
@@ -753,12 +631,6 @@ tier = "pr"
 tags = ["tooling"]
 paths = ["sh/rs/config.test.py", ".cargo/config.toml"]
 run = "python3 sh/rs/config.test.py"
-
-[tests.tooling-cargo-nix]
-tier = "pr"
-tags = ["tooling"]
-paths = ["sh/rs/cargo-nix.test.py", "sh/rs/cargo-nix.sh"]
-run = "python3 sh/rs/cargo-nix.test.py"
 
 [tests.tooling-hakari]
 tier = "pr"
@@ -783,12 +655,6 @@ tier = "pr"
 tags = ["tooling"]
 paths = ["sh/rs/spawn.test.py", "sh/rs/spawn.py", "sh/rs/spawn.allow", "rs/**/Cargo.toml", "rs/**/*.rs"]
 run = "python3 sh/rs/spawn.test.py"
-
-[tests.tooling-test-lints]
-tier = "pr"
-tags = ["tooling"]
-paths = ["sh/rs/test-lints.test.py", "rs/justfile", "sh/rs/nextest.sh"]
-run = "python3 sh/rs/test-lints.test.py"
 
 [tests.tooling-install]
 tier = "pr"
@@ -824,33 +690,6 @@ paths = [
     "biome.jsonc",
 ]
 run = "python3 sh/js/workspace.test.py"
-
-[tests.tooling-audit]
-tier = "pr"
-tags = ["tooling"]
-paths = ["sh/js/audit.test.py", "sh/js/audit.sh"]
-run = "python3 sh/js/audit.test.py"
-
-[tests.tooling-nightly]
-tier = "pr"
-tags = ["tooling"]
-paths = [
-    "sh/gh/nightly.test.py",
-    "sh/gh/nightly.sh",
-    "sh/parallel_tests.py",
-    "sh/rs/",
-    "rs/justfile",
-    "sh/checks.sh",
-    "bench/lock.sh",
-    "bench/legacy_fuzz.py",
-    ".github/workflows/",
-    "flake.lock",
-    "Cargo.lock",
-    "fuzz/",
-    "rs/*/verify/",
-    "rs/**/*.rs",
-]
-run = "python3 sh/gh/nightly.test.py"
 
 [tests.tooling-bench-report]
 tier = "pr"

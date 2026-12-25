@@ -18,7 +18,7 @@ Changes:
    - Drop default `paired: true` / `previous-nightly` scheduling in `.github/workflows/suite-weekly.yml` (retiring `sh/gh/previous-nightly.sh` if nothing else calls it), while preserving `BENCH_BASE=<ref>` and the existing `just gh nightly <group>` group names in `sh/gh/nightly.sh` (and optional explicit `inputs.bench-base`) so manual/backport pairing continues working. Update `RELEASE.md:23` to note that bench-only backport comparisons pair the uncounted groups with `BENCH_BASE=origin/release just gh nightly <group>` and compare the 45 deterministic single-threaded targets with `just rs instructions compare origin/release`, and update the stale "Nightly still times them all" comment in `sh/rs/instructions.sh:54`.
    - Update `sh/gh/test-inventory.py` / `sh/gh/test-inventory.allow` so targets covered solely by `sh/rs/instructions.sh` remain recognized.
 2. **Delete `drill-sensitivity`** (-27.5 m/wk + PR `module drill` friction):
-   - Delete `test/drill/sensitivity.sh`, `test/drill/mutations/*.patch` (14 files), the `drill-sensitivity` recipe in `test/justfile`, the `test drill-sensitivity` entry in `.github/workflows/suite-tests.yml` (line 207), `module drill` in `sh/dispatch.sh` (line 304) + its `check:drill` case (`:592`), and stale references in `rs/kuic/src/sim/rules.rs:4`, `test/drill/README.md`, and `sh/gh/queue.test.ts:628` (if still present).
+   - Delete `test/drill/sensitivity.sh`, `test/drill/mutations/*.patch` (14 files), the `drill-sensitivity` recipe in `test/justfile`, the `test drill-sensitivity` entry in `.github/workflows/suite-tests.yml` (line 207), `module drill` in `sh/dispatch.sh` (line 304) + its `check:drill` case (`:592`), and stale references in `rs/kuic/src/sim/rules.rs:4`, `test/drill/README.md`.
    - Keep `rs/moq-relay/tests/drills.rs`, `rs/kuic/src/sim/rules.rs` (including its inline `mod tests`), and `just test drill` intact.
 3. **Drop `lite-06` half of `test steady`** (~54 m/wk cut from 108.2 m/wk):
    - In `test/steady/run.sh` (and `.github/workflows/suite-tests.yml:211-213`), drop the legacy `lite-06` run (`wire-compat` covers `lite-06` wire compatibility) while keeping `SECONDS_RUN=900` and the `300 s` warm-up intact (`test/steady/README.md:92-94` shows the import heap still climbs during the first 10 minutes, making 300-900 s the shortest valid window for the 32 B/group bound).
@@ -29,4 +29,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [Nightly batches scoped to what changed](/quest/0.24/nightly-batch.md) - updated weekly list
-- [Trim brittle YAML-mirroring and shell-stub tooling meta-tests](/quest/0.22.0/ci-trim/tooling-meta-tests.md) - deletes `sh/gh/nightly.test.py` stub assertions

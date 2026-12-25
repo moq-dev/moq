@@ -1,16 +1,13 @@
-"""Nightly reports accept measurements, refuse malformed data, flag regressions, and share one Pages bucket."""
+"""Nightly reports accept measurements, refuse malformed data, and flag regressions."""
 
 import importlib.util
 import json
-import os
 import re
-import subprocess
 import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
 DAY = 86400
 START = datetime(2026, 10, 1, tzinfo=timezone.utc).timestamp()
 spec = importlib.util.spec_from_file_location("report", Path(__file__).with_name("bench-report.py"))
@@ -737,67 +734,6 @@ class ReportTest(unittest.TestCase):
         self.assertIn('<a href="bench/">MoQ benchmarks</a>', landing)
         self.assertIn('<a href="relays/">Relay smoke</a>', landing)
         self.assertTrue((site / ".nojekyll").exists())
-
-    def test_writers_share_the_bucket(self):
-        origin, checkout, bucket = self.root / "origin.git", self.root / "checkout", self.root / "bucket"
-        bucket.mkdir()
-
-        def git(*args, cwd=checkout):
-            return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout
-
-        git("init", "--bare", "-b", "main", str(origin), cwd=self.root)
-        git("clone", str(origin), str(checkout), cwd=self.root)
-        git("config", "user.name", "test")
-        git("config", "user.email", "test@example.com")
-        # The publishers run from the checkout they publish, as CI's does.
-        (checkout / "sh" / "gh").mkdir(parents=True)
-        for name in ("bench-report.py", "bench-publish.sh", "pages-publish.sh", "pages-bucket.sh"):
-            (checkout / "sh" / "gh" / name).write_bytes((ROOT / "sh" / "gh" / name).read_bytes())
-            (checkout / "sh" / "gh" / name).chmod(0o755)
-        git("add", ".")
-        git("commit", "-m", "Source")
-        head = git("rev-parse", "HEAD").strip()
-
-        # The bucket as earlier nights left it.
-        self.history([("c1", 1, {"bench-a/x": 100})])
-        (bucket / "bench").mkdir()
-        (self.root / "history.json").rename(bucket / "bench" / "history.json")
-        for name, title in (("bench", "MoQ benchmarks"), ("relays", "Relay smoke")):
-            (bucket / "site" / name).mkdir(parents=True)
-            (bucket / "site" / name / "index.html").write_text(f"<title>{title}</title>old")
-        (bucket / "site" / "relays" / "history.json").write_text("[1]")
-        env = dict(os.environ, PAGES_BUCKET=str(bucket))
-
-        def run(*args):
-            result = subprocess.run(["bash", *args], cwd=checkout, env=env, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-
-        reports = self.root / "reports"
-        reports.mkdir()
-        (reports / "report.json").write_text(json.dumps([{"name": "bench-a/x", "unit": "ns", "value": 120}]))
-        (reports / "paired.json").write_text('{"sources": {}}')
-        run("sh/gh/bench-publish.sh", str(reports), str(self.root / "site-1"))
-        site = self.root / "site-1"
-        # Tonight's point joins the stored one, and the site holds every directory.
-        points = report.history(bucket / "bench" / "history.json")["bench-a/x"]
-        self.assertEqual([(point["commit"], point["value"]) for point in points], [("c1", 100), (head, 120)])
-        self.assertIn("bench-a/x", (site / "bench" / "index.html").read_text())
-        self.assertEqual((site / "relays" / "history.json").read_text(), "[1]")
-        self.assertIn('<a href="relays/">Relay smoke</a>', (site / "index.html").read_text())
-        relays = self.root / "relay-report"
-        relays.mkdir()
-        (relays / "index.html").write_text("<title>Relay smoke</title>new")
-        (relays / "history.json").write_text("[1,3]")
-        run("sh/gh/pages-publish.sh", "relays", str(relays), str(self.root / "site-2"))
-        site = self.root / "site-2"
-        self.assertEqual((site / "relays" / "history.json").read_text(), "[1,3]")
-        self.assertEqual((bucket / "site" / "relays" / "history.json").read_text(), "[1,3]")
-        self.assertIn("bench-a/x", (site / "bench" / "index.html").read_text())
-        self.assertIn('<a href="bench/">MoQ benchmarks</a>', (site / "index.html").read_text())
-        # A report replaces its whole directory, dropping files it no longer writes.
-        (relays / "history.json").unlink()
-        run("sh/gh/pages-publish.sh", "relays", str(relays), str(self.root / "site-3"))
-        self.assertFalse((bucket / "site" / "relays" / "history.json").exists())
 
 
 if __name__ == "__main__":

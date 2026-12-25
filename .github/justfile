@@ -63,7 +63,7 @@ action-smoke:
     set -euo pipefail
     just --version
 
-# Lint GitHub Actions workflows, their security, their alert coverage, that every step runs a recipe, that every opt-in test has a caller, that every benchmark test Nightly filters on still exists in the Rust sources, and that the gate's Rust scope covers every file the Rust sources read outside rs/.
+# Lint GitHub Actions workflows, their security, their alert coverage, that every step runs a recipe, that every opt-in test has a caller, and that the gate's Rust scope covers every file the Rust sources read outside rs/.
 check:
     sh/xtask jobs check
 

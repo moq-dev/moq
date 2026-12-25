@@ -63,7 +63,7 @@ What moq has today, and what changes:
 - Decided 2026-12-01 (maintainer, `/quest-import` of [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)): ✅ moq adds no `RISK.md` `## Releases` section (rejected: listing `main` for Kixel Quest's legacy `kixel.quest release` check). Its only reader is that legacy check, which no ruleset requires and which would show red on the cut PR while any scheduled run is red; `release`'s queue picks candidates by target branch, covering cuts, release-plz PRs, and backports, and kixel-ai/quest's `release-check-target` deletes the section once every repository migrates.
 - Agent: a release-plz PR runs the release checks like any candidate, per moq's 2026-12-01 decision, with no bump-only fast path (kixel-ai/quest dropped its own on 2026-12-04).
 
-`sh/gh/ts-paths.py` and its `ts_paths` module went with `release-gate.yml` (the release checks run TS on every candidate; [nightly batch](/quest/0.24/nightly-batch.md) gives the TS suite's inputs that guard back). Add `release-checks.yml` assertions to `sh/gh/queue.test.ts`.
+`sh/gh/ts-paths.py` and its `ts_paths` module went with `release-gate.yml` (the release checks run TS on every candidate; [nightly batch](/quest/0.24/nightly-batch.md) gives the TS suite's inputs that guard back). Add `release-checks.yml`'s secret and permission invariants to `sh/gh/workflow-security.test.ts`.
 
 Decided 2026-12-03 (maintainer, /quest-run, [moq-dev/moq#10311](https://github.com/moq-dev/moq/pull/10311#issuecomment-7367153433)): ✅ moved from m0 to m3 and no longer a 0.22.0 cut blocker; it keeps its plan and waits on kixel-ai/quest as before (rejected: keeping it a cut gate without the `Release blockers / Quest` job).
 

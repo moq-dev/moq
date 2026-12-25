@@ -29,7 +29,7 @@ Reusable commits from closed [moq-dev/moq#12660](https://github.com/moq-dev/moq/
 
 Retirement checklist (only after the `klaw` check and its mutants/witnesses pass):
 - Delete `rs/moq-net/verify/resume/{ResumeReader.tla,ResumeReader.cfg,ThreeRoutes.cfg,Evict.cfg,Skip.cfg,SkipThree.cfg}`.
-- Remove the `resume` leg and the `:!rs/moq-net/verify/resume` exclusion from `rest` (if `rest` still exists) in `.github/workflows/suite-weekly.yml`, keeping `sh/gh/nightly.test.py`'s `test_every_tla_leg_path_exists` passing.
+- Remove the `resume` leg and the `:!rs/moq-net/verify/resume` exclusion from `rest` (if `rest` still exists) in `.github/workflows/suite-weekly.yml`, leaving no leg that names a deleted path.
 - Delete `.claude/skills/verify-resume/SKILL.md`, which covers only `ResumeReader`.
 - Update `rs/moq-net/verify/README.md` and `rs/moq-net/src/model/resume/test.rs` references from `ResumeReader.tla` to the new Rust `klaw` check.
 

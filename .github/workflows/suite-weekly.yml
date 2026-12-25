@@ -362,7 +362,6 @@ jobs:
         # takes every other config, so a new one is checked without
         # editing this list. A new leg goes last, since each leg's cache key
         # holds its index.
-        # sh/gh/nightly.test.py fails on a path that no longer exists.
         include:
           - name: resume
             paths: rs/moq-net/verify/resume

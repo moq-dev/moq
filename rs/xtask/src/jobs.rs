@@ -65,10 +65,6 @@ impl Pool {
 					let mut words = line.split_whitespace();
 					let mut command = Command::new(words.next().context("empty job")?);
 					command.args(words);
-					// Keep the fixture's startup deadline independent of Cargo target lock waits.
-					if line == "python3 bench/relay.test.py" {
-						command.env("BENCH_XTASK", env::current_exe()?);
-					}
 					jobs.push(command);
 				}
 			}

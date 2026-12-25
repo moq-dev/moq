@@ -26,7 +26,7 @@ Reusable commits from closed [moq-dev/moq#12660](https://github.com/moq-dev/moq/
 Retirement checklist (only after the `klaw` / `klaw::live` checks and their mutants/witnesses pass):
 - Delete `rs/moq-net/verify/failover/{FailoverChain.tla,FailoverChain.cfg,Leave.cfg,Deaths.cfg,Standby.cfg,Return.cfg,EndedRead.cfg,Mesh.cfg}` and `.claude/skills/verify-failover/SKILL.md`.
 - Update `rs/moq-net/verify/README.md` and `rs/moq-net/tests/integration/failover_chain.rs` references from `FailoverChain.tla` to the new Rust `klaw` check.
-- Also remove the now-empty `rest` leg from `.github/workflows/suite-weekly.yml` (keeping `warm`, and `resume` if still present) so `sh/tla.sh` and `sh/gh/nightly.test.py` never run an empty matrix leg.
+- Also remove the now-empty `rest` leg from `.github/workflows/suite-weekly.yml` (keeping `warm`, and `resume` if still present) so `sh/tla.sh` never runs an empty matrix leg.
 
 Public API: none. Wire: none.
 

@@ -6,7 +6,7 @@ Every job that https://github.com/moq-dev/moq/pull/13478 routed to the self-host
 
 ## Plan
 
-The routed jobs are the ones whose `runs-on` names `public-async`; `sh/gh/queue.test.ts` lists their workflow files. `TS validation` (`ts.yml`) and the Android emulator (`android.yml`) originally stayed hosted until their wall-clock deadlines were fixed, which [#13603](https://github.com/moq-dev/moq/pull/13603) and [#13593](https://github.com/moq-dev/moq/pull/13593) did.
+The routed jobs are the ones whose `runs-on` names `public-async`; `sh/gh/workflow-security.test.ts` holds each to `main`, no secret, and no write token. `TS validation` (`ts.yml`) and the Android emulator (`android.yml`) originally stayed hosted until their wall-clock deadlines were fixed, which [#13603](https://github.com/moq-dev/moq/pull/13603) and [#13593](https://github.com/moq-dev/moq/pull/13593) did.
 
 Decided 2026-12-24 (maintainer): ✅ only this tree, code its lock files pin, and moq's own releases run on `public-async`, because those runners share the merge queue's build cache. That keeps three jobs hosted: Smoke's `cloudflare`, `smoke-toolchain.yml`, and all of `interop.yml` until [#13594](https://github.com/moq-dev/moq/issues/13594) splits out its `wire-compat` step. The rest of `smoke.yml` stays hosted because it needs root or Docker.
 
@@ -19,7 +19,7 @@ For each routed job, read its first scheduled run on `main` since the PR landed 
 1. A job still queued means the `public-async` runner group's allowlist lacks its workflow file (kixel-ai/dotfiles `nixos/modules/ci-public-workflows.nix`).
 2. Compare a failure with the last hosted runs first: the IETF conformance JS FETCH cases ([#13578](https://github.com/moq-dev/moq/issues/13578)) were already red.
 3. Hosted durations before the move, in minutes: `rs tsan` core 16, relay 17, media 15; `c sanitize` 5; `cpp sanitize` 5; Android cross-build 4; C 6; C++ 5; IETF conformance 22; runner VM 3; Video 1.
-4. Route both `ts` (`TS validation`, `.github/workflows/ts.yml:22-24`) and `coverage` (`TS codecs, captures and SRT`, 12 minutes hosted, `.github/workflows/ts.yml:335-337`) with the same `runs-on` guard, and drop both hosted-until comments. First add `ts.yml` to `kixel-ai/dotfiles` `nixos/modules/ci-public-workflows.nix` and the live runner group, then add `ts.yml` to the lists in `alert.yml`, `sh/gh/alert.test.ts` and `sh/gh/queue.test.ts`. Leave `.github/workflows/android.yml:81` (`emulator`) on `ubuntu-24.04`.
+4. Route both `ts` (`TS validation`, `.github/workflows/ts.yml:22-24`) and `coverage` (`TS codecs, captures and SRT`, 12 minutes hosted, `.github/workflows/ts.yml:335-337`) with the same `runs-on` guard, and drop both hosted-until comments. First add `ts.yml` to `kixel-ai/dotfiles` `nixos/modules/ci-public-workflows.nix` and the live runner group, then add `ts.yml` to the lists in `alert.yml` and `sh/gh/alert.test.ts`. Leave `.github/workflows/android.yml:81` (`emulator`) on `ubuntu-24.04`.
 
 ## Scheduled
 
