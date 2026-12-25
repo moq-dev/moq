@@ -12,7 +12,7 @@ const condition = (run: { name: string; event: string; conclusion: string }) =>
 	evaluate({ event: { workflow_run: run } }, (values: string[], value: string) => values.includes(value), JSON.parse);
 
 for (const event of ["pull_request", "pull_request_target", "push", "schedule", "workflow_dispatch", "workflow_run"]) {
-	test(`Discord alert policy for ${event}`, () => {
+	test(`alert policy for ${event}`, () => {
 		for (const conclusion of ["failure", "timed_out", "success", "cancelled", "skipped"]) {
 			const publishers = [
 				"Release FFI",
@@ -52,13 +52,34 @@ test("cron workflows only alert on scheduled failures, or a job left queued on p
 	}
 });
 
-test("ordinary CI never subscribes to Discord alerts", () => {
+test("the receiver takes failed runs of main, and Discord the rest", () => {
+	const expression = workflow.jobs.alert.env.FORWARD.replace(/^\$\{\{|\}\}$/g, "");
+	const forwarded = new Function("github", `return (${expression});`);
+	const run = { head_branch: "main", conclusion: "failure", head_repository: { full_name: "moq-dev/moq" } };
+	for (const [change, expected] of [
+		[{}, true],
+		[{ conclusion: "timed_out" }, true],
+		[{ conclusion: "cancelled" }, false],
+		[{ head_branch: "release" }, false],
+		[{ head_branch: "moq-relay-v0.1.0" }, false],
+		[{ head_repository: { full_name: "fork/moq" } }, false],
+	] as const) {
+		const event = { workflow_run: { ...run, ...change } };
+		expect(forwarded({ event, repository: "moq-dev/moq" })).toBe(expected);
+	}
+	const discord = workflow.jobs.alert.steps.find((step: { name?: string }) => step.name === "Post to Discord");
+	// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
+	expect(discord.if).toBe("${{ env.FORWARD == 'false' }}");
+	expect(workflow.jobs.forward.if).toContain("needs.alert.outputs.forward == 'true'");
+});
+
+test("ordinary CI never subscribes to alerts", () => {
 	for (const name of ["Check", "Platform", "Quest", "Queue"]) {
 		expect(watched).not.toContain(name);
 	}
 });
 
-test("post-land NVIDIA alerts Discord on failure or timeout without filing release issues", () => {
+test("post-land NVIDIA alerts on failure or timeout without filing release issues", () => {
 	expect(watched).toContain("NVIDIA");
 	for (const conclusion of ["failure", "timed_out"]) {
 		expect(condition({ name: "NVIDIA", event: "push", conclusion })).toBe(true);

@@ -1,11 +1,16 @@
 name: Alert
 
-# Posts cron, release, deployment, and post-land main check failures (Action
-# smoke, NVIDIA) to the Discord #alerts channel, and files each failed
-# publishing run as a GitHub issue. Ordinary PR and queue CI stays on GitHub.
+# Reports cron, release, deployment, and post-land main check failures (Action
+# smoke, NVIDIA), and files each failed publishing run as a GitHub issue.
+# Ordinary PR and queue CI stays on GitHub.
 #
-# Needs a DISCORD_WEBHOOK secret in the `alert` Environment (Discord: Channel >
-# Integrations > Webhooks). Nothing else reads it.
+# A failed run of `main` goes to the maintainers' alert receiver (`forward`),
+# or to Discord when that does not take it. The rest, which the receiver does
+# not accept (tags, `release`, and cancelled runs), post to Discord here.
+#
+# `alert` needs a DISCORD_WEBHOOK secret in the `alert` Environment (Discord:
+# Channel > Integrations > Webhooks). `forward` reads the organization's
+# ALERT_TOKEN and DISCORD_WEBHOOK, as a called workflow has no Environment.
 
 on:
   # Reads only the run's metadata; it never checks out or runs the run's code.
@@ -90,6 +95,14 @@ jobs:
     # where workflow_run runs. It is not a release credential, so it stays out
     # of `publish`, which admits only release refs.
     environment: alert
+    # The receiver takes only failures of code landed on `main`.
+    env:
+      FORWARD: >-
+        ${{ github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.conclusion != 'cancelled' &&
+        github.event.workflow_run.head_repository.full_name == github.repository }}
+    outputs:
+      forward: ${{ env.FORWARD }}
     # File a failed publish as an issue (`just gh alert issue`). This job
     # reads only the run's metadata and never runs the run's code.
     permissions:
@@ -110,6 +123,7 @@ jobs:
       - uses: ./.github/actions/just
 
       - name: Post to Discord
+        if: ${{ env.FORWARD == 'false' }}
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
           RUN_NAME: ${{ github.event.workflow_run.name }}
@@ -133,3 +147,19 @@ jobs:
           RUN_EVENT: ${{ github.event.workflow_run.event }}
           RUN_REF: ${{ github.event.workflow_run.head_branch }}
         run: just gh alert issue
+
+  forward:
+    name: Forward
+    needs: alert
+    # `alert`'s condition decides what alerts. Forward even when filing the issue failed.
+    if: ${{ !cancelled() && needs.alert.outputs.forward == 'true' }}
+    uses: kixel-ai/quest/.github/workflows/ci-alert.yml@5ca6f8e2f526be3ce4ded60a8007f51839a92676 # v0.39.32
+    permissions:
+      actions: read
+      contents: read
+    with:
+      run_id: ${{ github.event.workflow_run.id }}
+      alert_url: https://alerts.kixel.quest/alerts
+    secrets:
+      ALERT_TOKEN: ${{ secrets.ALERT_TOKEN }}
+      DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}

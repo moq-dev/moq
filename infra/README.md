@@ -61,7 +61,7 @@ names the Environment, and a branch that is not on the list fails to start it.
 | --- | --- | --- |
 | `bot` | `main`, `release`, `moq-ffi-v*`, `moq-cli-v*`, `moq-relay-v*`, `moq-gst-v*` | The moq-bot key (`APP_CLIENT_ID`, `APP_PRIVATE_KEY`) alone |
 | `publish` | `release`, `libmoq-v*`, `moq-cli-v*`, `moq-ffi-v*`, `moq-gst-v*`, `moq-relay-v*` | Registry, signing, and deploy credentials, and the moq-bot key for jobs that also need one of those. crates.io's trusted publishers name it too |
-| `alert` | `main` | `DISCORD_WEBHOOK`, for `alert.yml`'s failure posts |
+| `alert` | `main` | `DISCORD_WEBHOOK`, for `alert.yml`'s posts about tags, `release`, and cancelled runs |
 | `cache-write` | `main`, binary release tags | The Nix cache write keys ([below](#bootstrapping-the-nix-cache)) |
 | `corpus` | `main` | The private corpus's read key ([below](#bootstrapping-the-video-corpus)) |
 | `npm` | `release` | Nothing; npm's trusted publisher names it |

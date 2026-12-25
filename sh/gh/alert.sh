@@ -85,7 +85,7 @@ open_issue() {
 # alone let one sit for days. File it as an issue, which triage picks up: one
 # per workflow and ref, so a further failure comments on the open one. The ref
 # is the tag for a tag push, or `main`/`release` for a publisher chained by
-# workflow_run or dispatched. Cron suites (`schedule`) get only the Discord post.
+# workflow_run or dispatched. Cron suites (`schedule`) get only the alert.
 issue() {
     : "${GH_TOKEN:?GH_TOKEN is required}"
     : "${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is required}"
@@ -119,7 +119,7 @@ issue() {
 }
 
 # The merge queue builds `main` on arm64 only, so Weekly release's Gate is the one check
-# that catches an x86-64 break there. The Discord post names just the run, which
+# that catches an x86-64 break there. The alert names just the run, which
 # any other suite can turn red, so Gate also gets an issue of its own: opened by
 # a failure, commented on by further ones, and closed by the next pass.
 gate() {
