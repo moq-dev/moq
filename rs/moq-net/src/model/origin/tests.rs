@@ -3023,6 +3023,50 @@ async fn a_standby_never_outranks_its_closest_way_mid_change() {
 	announced.assert_next_wait();
 }
 
+/// The closest way to one claim moves from session to session faster than they apply it: the
+/// one in use hears it was replaced before its successor hears it is the closest, while a
+/// dearer way replaced earlier has heard neither. A reader never moves onto the dearer way,
+/// nor back onto an equal one it left, and moves once onto the successor.
+#[kio::test]
+async fn a_replaced_closest_way_never_outranks_a_cheaper_one() {
+	let producer = origin(1).produce().with_link(Link::Peer);
+	let mut announced = producer.consume().routes();
+	let showing = crate::Identity::random();
+	let route = |peer: u64, primary, turn, cost| {
+		RouteInfo::new()
+			.with_identity(showing.clone(), 0)
+			.with_hops(hops(&[10]))
+			.with_node(Some(node_id(10)))
+			.with_peer_node(crate::NodeId::new(peer).unwrap())
+			.with_lane(Lane {
+				primary,
+				turn,
+				priority: Some(0),
+				lifecycle: 1,
+				..Lane::default()
+			})
+			.with_cost(cost)
+	};
+	// Filed first and so the oldest: nothing but its turn keeps it ahead of the equal one below.
+	let used = producer.forward("room", route(1, true, 3, 2)).unwrap();
+	let shown = announced.expect_next_active("room").await;
+	assert_eq!((shown.cost(), shown.peer_node()), (Cost::new(2), crate::NodeId::new(1)));
+	// Replaced at turn 2, and yet to hear.
+	let dearer = producer.forward("room", route(2, true, 1, 3)).unwrap();
+	// Replaced at turn 3, and has heard.
+	let _left = producer.forward("room", route(3, false, 3, 2)).unwrap();
+	announced.assert_next_wait();
+
+	used.update(route(1, false, 4, 2)).unwrap();
+	announced.assert_next_wait();
+
+	let _successor = producer.forward("room", route(4, true, 4, 2)).unwrap();
+	let shown = announced.expect_next_active("room").await;
+	assert_eq!((shown.cost(), shown.peer_node()), (Cost::new(2), crate::NodeId::new(4)));
+	dearer.update(route(2, false, 2, 3)).unwrap();
+	announced.assert_next_wait();
+}
+
 /// A draining route ranks below every other eligible one, even on a preferred link
 /// against a demoted one, whatever the costs say.
 #[kio::test]
@@ -10902,6 +10946,7 @@ fn ranked_entry(prefix: &Path, id: u64, seed: [u8; 8]) -> RouteEntry {
 		}),
 		lane: Lane {
 			primary: seed[4].is_multiple_of(2),
+			turn: u64::from(seed[4] / 4 % 3),
 			exported: (seed[4] / 2).is_multiple_of(2),
 			priority: None,
 			above: seed[5] % 3,
@@ -11080,6 +11125,7 @@ proptest::proptest! {
 				node,
 				lane: Lane {
 					primary: !(seed[5] / 4).is_multiple_of(3),
+					turn: u64::from(seed[6] / 10 % 3),
 					exported: !(seed[5] / 12).is_multiple_of(3),
 					priority: None,
 					above: seed[7] % 4,
@@ -12851,7 +12897,7 @@ proptest::proptest! {
 			if pick % 4 == 3 {
 				let root = &roots[usize::from(pick / 4 % 2)];
 				let front = table.root.find(root.parts()).and_then(|node| node.rooted.as_ref());
-				let leader = front.and_then(|rooted| rooted.ranked.first()).map(|((_, _, (_, _, Reverse(id))), _)| *id);
+				let leader = front.and_then(|rooted| rooted.ranked.first()).map(|((_, _, (.., Reverse(id))), _)| *id);
 				routes.retain(|(_, id)| Some(*id) == leader);
 				pick = if seed[0] % 2 == 0 { 0 } else { 1 };
 			}
@@ -12952,6 +12998,7 @@ fn a_request_resolves_as_a_scan_of_every_claim_would() {
 			let lane = Lane {
 				above: above as u8,
 				primary: next(2) == 0,
+				turn: next(3),
 				exported: next(2) == 0,
 				lifecycle: next(2),
 				priority: None,

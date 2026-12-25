@@ -655,6 +655,9 @@ impl RouteInfo {
 pub(crate) struct Lane {
 	/// The closest way across every claimant of the broadcast, which a reader here follows.
 	pub primary: bool,
+	/// When [`Self::primary`] last changed, 0 if it never did. A primary way older than another
+	/// way's turn was replaced, and its session has yet to apply that.
+	pub turn: u64,
 	/// The way the route layer sends its claimant's route on by, so the only one of that
 	/// claimant's ways a neighbour's readers reach through this node: one per claimant.
 	pub exported: bool,
@@ -677,6 +680,7 @@ impl Default for Lane {
 	fn default() -> Self {
 		Self {
 			primary: true,
+			turn: 0,
 			exported: true,
 			priority: None,
 			above: 0,

@@ -119,6 +119,11 @@ pub struct Served {
 	/// across every claimant, or each local giver of this node's own winning claim
 	/// ([`relay::Way::closest`]).
 	pub primary: bool,
+	/// When [`Self::primary`] last changed, 0 for a way that never was the closest. One change
+	/// moves it off a way and onto another at the same turn, but each session applies its own
+	/// half: a primary way older than any other way's turn was replaced, and its session has
+	/// yet to hear.
+	pub turn: u64,
 	/// The claimant's way this node sends on to its neighbours: one per claimant
 	/// ([`relay::Way::exported`]).
 	pub exported: bool,
@@ -263,6 +268,8 @@ struct State {
 	next_key: Key,
 	/// The next [`Served::lifecycle`].
 	next_lifecycle: u64,
+	/// The last [`Served::turn`].
+	last_turn: u64,
 	queues: HashMap<Key, kio::Shared<Outbox>>,
 	/// How many times the router's output went to the queues, so each tells one flush from
 	/// the next.
@@ -412,6 +419,7 @@ impl Node {
 				clock,
 				next_key: OWN.end,
 				next_lifecycle: 0,
+				last_turn: 0,
 				queues: HashMap::new(),
 				flushes: 0,
 				tags: HashMap::new(),
@@ -1200,6 +1208,7 @@ impl State {
 				self.next_lifecycle
 			}
 		};
+		let turning = self.last_turn + 1;
 		if shown {
 			for way in self.router.ways(broadcast) {
 				let (session, named) = match way.next {
@@ -1210,6 +1219,19 @@ impl State {
 				if OWN.contains(&session) {
 					continue;
 				}
+				let was = (self.lanes.get(broadcast)).and_then(|slots| slots.get(&(way.origin, session)));
+				let turn = match was {
+					// The closest way again after it left takes a new turn: another way was the
+					// closest meanwhile.
+					Some(slot) if slot.served.primary == way.closest && (!way.closest || slot.stay == Stay::Wanted) => {
+						slot.served.turn
+					}
+					None if !way.closest => 0,
+					_ => {
+						self.last_turn = turning;
+						turning
+					}
+				};
 				let served = Served {
 					attr: way.claim.item,
 					cost: way.claim.cost,
@@ -1217,6 +1239,7 @@ impl State {
 					draining: way.claim.draining,
 					available: true,
 					primary: way.closest,
+					turn,
 					exported: way.exported,
 					chain: way.claim.chain,
 					marked: way.claim.marked,

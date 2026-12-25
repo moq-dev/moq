@@ -289,6 +289,94 @@ fn a_routed_claim_names_its_node() {
 	assert_eq!(node.poll_forward(2, Some(id(8)), &room, &waiter), Poll::Ready(None));
 }
 
+/// `relay`, a routing neighbour, offers the route to `far` at `cost`, or ends it.
+fn route(stream: &Stream, relay: u64, far: NodeName, cost: Option<Metric>) {
+	let offer = cost.map(|cost| Offer {
+		path: [
+			Hop { node: far, session: 0 },
+			Hop {
+				node: id(relay),
+				session: 1,
+			},
+		]
+		.into(),
+		draining: false,
+		priority: i8::MAX,
+		cost,
+		marked: false,
+	});
+	stream.recv(Msg::Route { origin: far, offer }).unwrap();
+	if cost.is_some() {
+		let changes = vec![(cast("room"), live(0))];
+		let claims = Msg::Claims {
+			origin: far,
+			changes,
+			floor: 1,
+		};
+		stream.recv(claims).unwrap();
+	}
+	stream.flush();
+}
+
+/// Whether `stream` last heard it serves the closest way, and at what turn.
+fn turn(stream: &Stream) -> Option<(bool, u64)> {
+	(serves(stream).into_iter().rev()).find_map(|output| match output {
+		Output::Serve { served, .. } => Some((served.primary, served.turn)),
+		Output::Unserve { .. } => None,
+	})
+}
+
+/// Each time the closest way moves to another session, the way it leaves and the one it
+/// reaches are served at the same turn, newer than every turn before it, so a session yet to
+/// hear it was replaced reads as older than either.
+#[test]
+fn the_closest_way_moves_between_sessions_in_turns() {
+	let (node, _clock) = node();
+	let far = id(9);
+	let [a, b, c] = [7, 6, 5].map(|relay| {
+		let stream = node.connect(relay, port(Role::Routing(id(relay)))).unwrap();
+		stream.recv(Msg::Edited).unwrap();
+		stream
+	});
+	route(&a, 7, far, Some(5));
+	let (primary, first) = turn(&a).unwrap();
+	assert!(primary && first > 0);
+	route(&b, 6, far, Some(4));
+	let (primary, second) = turn(&b).unwrap();
+	assert!(primary && second > first);
+	assert_eq!(turn(&a), Some((false, second)));
+	route(&c, 5, far, Some(3));
+	let (primary, third) = turn(&c).unwrap();
+	assert!(primary && third > second);
+	assert_eq!(turn(&b), Some((false, third)));
+	assert_eq!(turn(&a), None, "a way that was not the closest hears nothing");
+}
+
+/// The closest way's route ends and returns before the session standing in confirms, so its
+/// slot never left: it takes a turn no older than the stand-in's all the same.
+#[test]
+fn a_returning_closest_way_takes_a_new_turn() {
+	let (node, _clock) = node();
+	let far = id(9);
+	let [a, b] = [7, 6].map(|relay| {
+		let stream = node.connect(relay, port(Role::Routing(id(relay)))).unwrap();
+		stream.recv(Msg::Edited).unwrap();
+		stream
+	});
+	route(&a, 7, far, Some(3));
+	a.serving(far, &cast("room"), true);
+	let (_, first) = turn(&a).unwrap();
+	route(&b, 6, far, Some(4));
+	route(&a, 7, far, None);
+	let (primary, stood_in) = turn(&b).unwrap();
+	assert!(primary && stood_in > first);
+
+	route(&a, 7, far, Some(3));
+	let (primary, returned) = turn(&a).expect("served again");
+	assert!(primary && returned > stood_in);
+	assert_eq!(turn(&b), Some((false, returned)));
+}
+
 /// A routed claim told unavailable while its route stays is served unavailable, once
 /// however often it changes, and a request naming its node goes nowhere until a flush
 /// serves it available again.

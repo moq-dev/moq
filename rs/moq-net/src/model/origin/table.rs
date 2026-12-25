@@ -615,9 +615,7 @@ impl Entries {
 	/// Live routes in [`Self::ranking`] order. An own-only cursor skips stacked peer claims.
 	fn ordered(&self, own: bool) -> impl Iterator<Item = &RouteEntry> {
 		let ranked = if own { &self.own_ranked } else { &self.ranked };
-		ranked
-			.iter()
-			.filter_map(|(_, _, (_, _, Reverse(id)))| self.by_id.get(id))
+		ranked.iter().filter_map(|(_, _, (.., Reverse(id)))| self.by_id.get(id))
 	}
 
 	/// The best visible route presenting this prefix, judged among routes filed here alone.
@@ -1619,7 +1617,7 @@ impl RouteTable {
 		let at = self.root.find(root.parts());
 		let rooted = at.and_then(|node| node.rooted.as_deref());
 		let front =
-			(rooted.into_iter().flat_map(|rooted| &rooted.ranked)).find_map(|((_, _, (_, _, Reverse(id))), depth)| {
+			(rooted.into_iter().flat_map(|rooted| &rooted.ranked)).find_map(|((_, _, (.., Reverse(id))), depth)| {
 				let entries = self.ancestors(root).nth(*depth)?;
 				let entry = entries.get(*id)?;
 				judge(entries, entry).then_some(entry)

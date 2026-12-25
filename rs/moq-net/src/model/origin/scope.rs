@@ -37,25 +37,40 @@ impl<'a> Epochs<'a> {
 /// never yield the path. The route layer keeps that way at least as available and as undrained
 /// as every other way to the showing, but each way changes as its own session applies it, so
 /// mid-change another way can look better and win the path for a moment: a detour to the
-/// dearer way and back, which a reader sees as two moves. Once the closest way leaves the
-/// candidates, as when its session closes, the others rank as usual. Built in linear time, like
-/// [`Epochs`], so ranking stays linear; a set with no other way allocates nothing.
-pub(super) struct Closest<'a>(HashSet<(u64, &'a Identity)>);
+/// dearer way and back, which a reader sees as two moves. A primary way older than another
+/// candidate's [`Lane::turn`] was replaced, so it holds nothing back: standing alone between
+/// one session's demotion and another's promotion, it would be such a detour itself. Once the
+/// closest way leaves the candidates, as when its session closes, the others rank as usual.
+/// Built in linear time, like [`Epochs`], so ranking stays linear; a set with no other way
+/// allocates nothing.
+pub(super) struct Closest<'a>(HashMap<(u64, &'a Identity), Newest>);
+
+/// The newest [`Lane::turn`] among a showing's candidates, and whether a primary way is at it.
+#[derive(Default)]
+struct Newest {
+	turn: u64,
+	primary: bool,
+}
 
 impl<'a> Closest<'a> {
 	pub(super) fn of(candidates: impl Iterator<Item = &'a RouteEntry> + Clone) -> Self {
-		match candidates
+		let mut showings: HashMap<_, Newest> = HashMap::new();
+		if candidates
 			.clone()
 			.any(|entry| entry.node.is_some() && !entry.lane.primary)
 		{
-			true => Self(
-				candidates
-					.filter(|entry| entry.node.is_some() && entry.lane.primary)
-					.map(|entry| (entry.lane.lifecycle, &entry.identity))
-					.collect(),
-			),
-			false => Self(HashSet::new()),
+			for entry in candidates.filter(|entry| entry.node.is_some()) {
+				let newest = showings.entry((entry.lane.lifecycle, &entry.identity)).or_default();
+				if entry.lane.turn > newest.turn {
+					*newest = Newest {
+						turn: entry.lane.turn,
+						primary: false,
+					};
+				}
+				newest.primary |= entry.lane.primary && entry.lane.turn == newest.turn;
+			}
 		}
+		Self(showings)
 	}
 
 	/// Whether `entry` is another way to a showing whose closest way is a candidate.
@@ -63,7 +78,7 @@ impl<'a> Closest<'a> {
 		!self.0.is_empty()
 			&& entry.node.is_some()
 			&& !entry.lane.primary
-			&& self.0.contains(&(entry.lane.lifecycle, &entry.identity))
+			&& (self.0.get(&(entry.lane.lifecycle, &entry.identity))).is_some_and(|newest| newest.primary)
 	}
 }
 
@@ -76,7 +91,9 @@ impl<'a> Closest<'a> {
 /// advertisement.
 ///
 /// A tie between two lite-07 claims goes by a rendezvous hash of the identity and `path`,
-/// then the node claiming it, as every node that knows the claim ranks it. Any other tie
+/// then the node claiming it, as every node that knows the claim ranks it. Between the ways to
+/// one claimant, the closest or the last that was ([`Lane::turn`]) goes first, so a reader
+/// between two changes stays where it is. Any other tie
 /// beneath `path` goes first by a hash of a named identity and `path`, which spreads a pool
 /// of identities at one prefix: each path picks its own winner, and a named identity reads
 /// alike on every node, so every node picks the same one. Then, between the routes of one
@@ -101,22 +118,24 @@ pub(super) fn route_order(path: &Path, entry: &RouteEntry) -> RouteOrder {
 			false => (identity_key(path.as_str(), &entry.identity), entry.since),
 		},
 	};
-	(route_rank(entry), tie, Reverse(entry.id))
+	let way = (Reverse(entry.lane.turn), !entry.lane.primary);
+	(route_rank(entry), tie, way, Reverse(entry.id))
 }
 
 /// The key [`route_order`] ranks an entry by: lower wins.
-pub(super) type RouteOrder = (RouteRank, (u64, u64), Reverse<u64>);
+pub(super) type RouteOrder = (RouteRank, (u64, u64), (Reverse<u64>, bool), Reverse<u64>);
 
 /// How good a route is, ties aside: lower wins. First a route that reaches its origin (see
 /// [`RouteInfo::available`]), then one that is not draining (see [`RouteInfo::draining`]), so
 /// a peer that sent a GOAWAY ranks below every live route yet above one held unavailable,
-/// which may serve nothing. Then the route layer's closest way to a broadcast ahead of its
-/// others ([`Lane::primary`]). Then the higher link [`Priority`], so metrics from different
+/// which may serve nothing. Then the higher link [`Priority`], so metrics from different
 /// operators are never compared. Then an identified chain (no 0) outranks an anonymous one
 /// regardless of cost, then the cheapest cost, then a broadcast published on this origin (it
 /// serves what is here, not a claim that has to ask), then the shortest hop chain. The
 /// availability, drain, priority and cost tiers are the draft's (Resolution), as the route
-/// layer ranks the claims of one filing ([`crate::route::relay::claim_order`]).
+/// layer ranks the claims of one filing ([`crate::route::relay::claim_order`]). Its closest way
+/// ([`Lane::primary`]) is no part of the rank: it is the best ranked once every session applied
+/// the change that chose it, and [`Closest`] holds the others back until then.
 pub(super) fn route_rank(entry: &RouteEntry) -> RouteRank {
 	// A lite-07 claim ranks as the one hop to its origin node: the rest of its hops are
 	// the moq-lite-06 chain it carries only for loop detection and translation.
@@ -127,14 +146,6 @@ pub(super) fn route_rank(entry: &RouteEntry) -> RouteRank {
 	(
 		!entry.available,
 		entry.draining,
-		// The route layer's closest way ahead of its others to the same broadcast. Below
-		// availability, since the route layer marks every way to a broadcast available or
-		// none: a live identity's other way outranks a dead one held unavailable while a
-		// route change moves its closest way to another session. Below the drain, since the
-		// route layer ranks a draining claim below every other, so its closest way drains
-		// only once every way does. Within one showing the closest way leads whatever its
-		// flags, while it is a candidate ([`Closest`]).
-		!entry.lane.primary,
 		Reverse(entry.link_priority()),
 		anonymous,
 		entry.cost,
@@ -144,7 +155,7 @@ pub(super) fn route_rank(entry: &RouteEntry) -> RouteRank {
 }
 
 /// The key [`route_rank`] ranks an entry by: lower wins.
-type RouteRank = (bool, bool, bool, Reverse<Priority>, bool, Cost, bool, usize);
+type RouteRank = (bool, bool, Reverse<Priority>, bool, Cost, bool, usize);
 
 /// The first non-anonymous (`id != 0`) hop in `hops`, matching `OwnClaims::apply`'s
 /// filtering of `Hop::UNKNOWN` when populating `claim.chain`.

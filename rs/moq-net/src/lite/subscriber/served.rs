@@ -176,6 +176,7 @@ impl Served {
 		}
 		let lane = crate::origin::Lane {
 			primary: served.primary,
+			turn: served.turn,
 			exported: served.exported,
 			priority: Some(served.priority),
 			// A receiver refuses a claim above its path by more than the path's segments.

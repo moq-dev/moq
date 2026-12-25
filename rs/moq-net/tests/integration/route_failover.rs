@@ -652,8 +652,9 @@ const PUBLISHERS: [usize; 5] = [5, 13, 22, 26, 32];
 /// deliver a longer path first, so setup may step in place onto cheaper paths. A route can
 /// also arrive before the claim behind it, so a reader first follows another neighbour
 /// already holding the claim, then moves onto the chosen route's next hop at the same cost
-/// once its claim lands: never back onto a next hop it left. With the links' estimated
-/// latency, this is
+/// once its claim lands. It never moves onto a dearer path while a cheaper one stands, nor
+/// back onto one it left: a next hop it left at a higher cost may since have found a cheaper
+/// path of its own, which is a new one. With the links' estimated latency, this is
 /// `mesh_withdraw::partial_mesh_withdraw_retracts_once`.
 #[kio::test]
 async fn live_mesh_withdraw_retracts_once_without_latency() {
@@ -679,12 +680,12 @@ async fn live_mesh_withdraw_retracts_once_without_latency() {
 					.is_some_and(|first| first.kind == Kind::Start && first.available),
 				"publisher {publisher}, relay {relay}: {seen:?}"
 			);
-			// Each update moves onto a cheaper path, or onto a next hop it never left at the
-			// same cost, available throughout.
+			// Each update moves onto a cheaper path, or at the same cost onto a next hop it
+			// never followed at that cost, available throughout.
 			assert!(
 				seen.windows(2).enumerate().all(|(i, pair)| {
 					let (was, now) = (pair[0], pair[1]);
-					let fresh = seen[..=i].iter().all(|earlier| earlier.peer != now.peer);
+					let fresh = (seen[..=i].iter()).all(|earlier| (earlier.peer, earlier.cost) != (now.peer, now.cost));
 					now.kind == Kind::Update
 						&& now.available && (now.cost < was.cost || (now.cost == was.cost && fresh))
 				}),
