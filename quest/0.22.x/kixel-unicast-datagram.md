@@ -26,4 +26,3 @@ Public API: `#[cfg(feature = "_kixel")]` `kixel-net` `Service::Datagram` APIs, a
 ## Related
 
 - [Add Service::Datagram unicast forwarding to @kixel/net in JS](/quest/0.23/kixel-net/unicast-datagram.md) - `0.23` JS `@kixel/net` counterpart and Rust<->JS interop
-- [Add U2 equal-cost Service::Stream balancing and NO_CAPACITY rerouting](/quest/0.22.x/kixel-unicast-balancing.md) - sibling `0.22.x` 1:1 unicast quest

@@ -117,6 +117,84 @@ fn a_finish_outlasts_what_follows() {
 	assert_eq!(send.poll_closed(&noop()), Poll::Ready(Ok(())));
 }
 
+/// Another reader starts over with every byte, however far the last one came, and the old one's
+/// stop is nothing to the writer.
+#[test]
+fn a_rewound_pipe_starts_over() {
+	let (mut send, mut old) = pipe(10);
+	let replay = send.replay();
+	assert_eq!(write(&mut send, b"0123"), Poll::Ready(Ok(4)));
+	assert_eq!(
+		old.poll_read_chunk(&noop(), 3),
+		Poll::Ready(Ok(Some(Bytes::from_static(b"012"))))
+	);
+	assert_eq!(write(&mut send, b"456789"), Poll::Ready(Ok(6)));
+	send.finish().unwrap();
+	old.stop(7);
+	for _ in 0..2 {
+		let mut again = replay.rewind().unwrap();
+		old.stop(8);
+		assert_eq!(
+			read(&mut again),
+			Poll::Ready(Ok(Some(Bytes::from_static(b"0123456789"))))
+		);
+		assert_eq!(read(&mut again), Poll::Ready(Ok(None)));
+		old = again;
+	}
+	drop(replay);
+	drop(old);
+	assert_eq!(send.poll_closed(&noop()), Poll::Ready(Ok(())));
+}
+
+/// What was read counts against the limit until the writer needs the room, and then it is gone.
+#[test]
+fn a_pipe_keeps_no_more_than_its_limit() {
+	let (mut send, mut recv) = pipe(10);
+	let replay = send.replay();
+	assert_eq!(write(&mut send, b"0123456"), Poll::Ready(Ok(7)));
+	assert!(read(&mut recv).is_ready());
+	assert_eq!(write(&mut send, b"789"), Poll::Ready(Ok(3)));
+	assert!(read(&mut recv).is_ready());
+	assert_eq!(
+		write(&mut send, b"abcdefghijk"),
+		Poll::Ready(Ok(10)),
+		"the limit holds nobody back"
+	);
+	assert!(replay.rewind().is_none());
+	assert_eq!(
+		read(&mut recv),
+		Poll::Ready(Ok(Some(Bytes::from_static(b"abcdefghij"))))
+	);
+
+	// One cut short is no use to anyone else.
+	let (mut send, _recv) = pipe(10);
+	let replay = send.replay();
+	assert_eq!(write(&mut send, b"0"), Poll::Ready(Ok(1)));
+	send.reset(1);
+	assert!(replay.rewind().is_none());
+}
+
+/// The writer hears that the reader stopped once no other can take its place.
+#[test]
+fn a_stop_waits_for_the_replay() {
+	let stopped = Poll::Ready(Err(Error::Stopped(ResetCode(7))));
+	let (mut send, mut recv) = pipe(10);
+	let replay = send.replay();
+	assert_eq!(write(&mut send, b"0"), Poll::Ready(Ok(1)));
+	recv.stop(7);
+	assert_eq!(write(&mut send, b"1"), Poll::Ready(Ok(1)));
+	drop(replay);
+	assert_eq!(write(&mut send, b"2"), stopped);
+
+	// Or once the writer needs the room.
+	let (mut send, mut recv) = pipe(2);
+	let _replay = send.replay();
+	assert_eq!(write(&mut send, b"0"), Poll::Ready(Ok(1)));
+	assert!(read(&mut recv).is_ready());
+	recv.stop(7);
+	assert_eq!(write(&mut send, b"12"), stopped);
+}
+
 /// A pipe's end that notes each window it is given.
 struct Shaped {
 	recv: RecvStream,

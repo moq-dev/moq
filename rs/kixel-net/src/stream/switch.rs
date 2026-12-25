@@ -2,14 +2,17 @@
 
 use std::{
 	collections::{BTreeMap, HashMap, btree_map, hash_map},
+	num::NonZeroUsize,
 	sync::{Arc, Mutex, MutexGuard},
 	task::{Poll, ready},
 };
 
+use rand::{RngExt as _, SeedableRng as _, rngs::SmallRng};
+
 use super::{
 	Config, Driver, Error, Metadata, RecvStream, RefuseCode, Role, SendStream,
 	driver::{self, Limits},
-	pipe::{Cutter, pipe},
+	pipe::{Cutter, Replay, pipe},
 };
 use crate::{
 	Identity, NodeId, Path,
@@ -19,7 +22,7 @@ use crate::{
 		Node, NodeName,
 		node::{Attr, Change, Filing, Leg, Toward},
 	},
-	transport::poll::Session,
+	transport::poll::{SendStream as _, Session},
 	wire,
 };
 
@@ -207,26 +210,171 @@ pub(super) struct Call {
 	pub judge: Judge,
 	pub recv: RecvStream,
 	pub send: SendStream,
+	/// Behind the streams, so that a reader's stop is only passed on once nobody else reads.
+	pub retry: Option<Box<Retry>>,
+}
+
+impl Call {
+	/// Turn the tunnel away with `code`, which the dialer hears unless another end is there to try.
+	pub fn refuse(self, code: RefuseCode) {
+		let Self { judge, send, retry, .. } = self;
+		refuse(code, judge, send, retry);
+	}
+
+	/// Turn the tunnel away because the link of `tag` may carry no more.
+	pub fn overflow(mut self, tag: u64) {
+		if let Some(retry) = &mut self.retry {
+			retry.full.push(tag);
+		}
+		self.refuse(RefuseCode::NO_CAPACITY);
+	}
+}
+
+/// Answer a dial with `code`, whose bytes back would be `send`'s, or hand it to another end.
+pub(super) fn refuse(code: RefuseCode, mut judge: Judge, send: SendStream, retry: Option<Box<Retry>>) {
+	match retry {
+		Some(retry) if code == RefuseCode::NO_CAPACITY => retry.next(judge, send),
+		_ => judge.settle(Verdict::Refused(code)),
+	}
+}
+
+/// The most ends one dial is offered to, however many claim its path as cheaply: past any pool that
+/// has room but a few full ends, and what one dial costs the network at most.
+const MAX_TRIES: usize = 16;
+
+/// Finds a dial another end when the one it went to has no room.
+///
+/// Only the switch that chose among several ends has one. It names its choice to the next hop, so
+/// no other switch on the way tries again.
+pub(super) struct Retry {
+	switch: Switch,
+	/// The link the dial came over.
+	from: Option<u64>,
+	/// As it came, before it was pinned to an end.
+	dial: Dial,
+	own: bool,
+	/// The ends that turned it away, and the one that has it.
+	tried: Vec<Identity>,
+	/// The links that may carry no more, by tag. None of the ends behind one is worth a try.
+	full: Vec<u64>,
+	replay: Replay,
+}
+
+impl Retry {
+	/// Hand the tunnel to an end not tried yet that ranks no worse, with every byte sent so far.
+	/// The dialer is told that there is no room if none is left, some of the bytes are gone, or
+	/// it hung up.
+	fn next(mut self: Box<Self>, mut judge: Judge, send: SendStream) {
+		let noop = kio::Waiter::noop();
+		let mut dial = self.dial.clone();
+		let way = (self.tried.len() < MAX_TRIES && send.poll_closed(&noop).is_pending()).then(|| {
+			self.switch
+				.poll_route(self.from, &mut dial, &self.tried, &self.full, &noop)
+		});
+		// It waits for no claim still on its way: it has its answer.
+		let Some(Poll::Ready(Some(Route { way, identity, .. }))) = way else {
+			return judge.settle(Verdict::Refused(RefuseCode::NO_CAPACITY));
+		};
+		let Some(recv) = self.replay.rewind() else {
+			return judge.settle(Verdict::Refused(RefuseCode::NO_CAPACITY));
+		};
+		let load = self.switch.loads.enter(&identity);
+		self.replay.set_load(load.clone());
+		send.set_load(load);
+		self.tried.push(identity);
+		way.place(Call {
+			dial,
+			own: self.own,
+			judge,
+			recv,
+			send,
+			retry: Some(self),
+		});
+	}
+}
+
+/// How many tunnels this switch has on their way to each end, by which it spreads them.
+#[derive(Clone)]
+struct Loads(Arc<Mutex<Counts>>);
+
+struct Counts {
+	/// Those awaiting an answer included. It holds only ends that have some.
+	ends: HashMap<Identity, NonZeroUsize>,
+	rng: SmallRng,
+}
+
+impl Loads {
+	fn new(seed: u64) -> Self {
+		Self(Arc::new(Mutex::new(Counts {
+			ends: HashMap::new(),
+			rng: SmallRng::seed_from_u64(seed),
+		})))
+	}
+
+	fn lock(&self) -> MutexGuard<'_, Counts> {
+		self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+	}
+
+	/// Count one more to `identity`.
+	fn enter(&self, identity: &Identity) -> Load {
+		(self.lock().ends.entry(identity.clone()))
+			.and_modify(|count| *count = count.saturating_add(1))
+			.or_insert(NonZeroUsize::MIN);
+		Load(Arc::new(Loaded {
+			loads: self.clone(),
+			identity: identity.clone(),
+		}))
+	}
+
+	/// Which of `ends` a dial goes to, unless there is none: of two at random, the one with fewer
+	/// tunnels. So the less loaded are preferred, and yet relays that know only their own tunnels
+	/// do not all pick the same end.
+	fn pick(&self, ends: &[Toward]) -> Option<usize> {
+		if ends.len() < 2 {
+			return (!ends.is_empty()).then_some(0);
+		}
+		let Counts { ends: counts, rng } = &mut *self.lock();
+		let first = rng.random_range(0..ends.len());
+		let second = (first + rng.random_range(1..ends.len())) % ends.len();
+		let load = |at: usize| counts.get(&ends[at].identity);
+		Some(if load(second) < load(first) { second } else { first })
+	}
+}
+
+/// Counts a tunnel among [`Loads`] until its last clone drops, one for each way.
+#[derive(Clone)]
+pub(super) struct Load(#[expect(dead_code, reason = "held for its drop")] Arc<Loaded>);
+
+struct Loaded {
+	loads: Loads,
+	identity: Identity,
+}
+
+impl Drop for Loaded {
+	fn drop(&mut self) {
+		let mut loads = self.loads.lock();
+		if let hash_map::Entry::Occupied(mut count) = loads.ends.entry(self.identity.clone()) {
+			match NonZeroUsize::new(count.get().get() - 1) {
+				Some(left) => _ = count.insert(left),
+				None => _ = count.remove(),
+			}
+		}
+	}
 }
 
 /// A tunnel someone dialed to a prefix accepted here. Dropping it refuses the tunnel.
 pub struct Incoming {
-	path: Path,
+	call: Call,
 	prefix: Path,
-	protocol: String,
-	metadata: Metadata,
-	judge: Judge,
-	recv: RecvStream,
-	send: SendStream,
 }
 
 impl std::fmt::Debug for Incoming {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("Incoming")
-			.field("path", &self.path)
+			.field("path", &self.call.dial.path)
 			.field("prefix", &self.prefix)
-			.field("protocol", &self.protocol)
-			.field("metadata", &self.metadata)
+			.field("protocol", &self.call.dial.protocol)
+			.field("metadata", &self.call.dial.metadata)
 			.finish_non_exhaustive()
 	}
 }
@@ -234,7 +382,7 @@ impl std::fmt::Debug for Incoming {
 impl Incoming {
 	/// The whole path dialed.
 	pub fn path(&self) -> &Path {
-		&self.path
+		&self.call.dial.path
 	}
 
 	/// The accepted prefix that covers it.
@@ -244,32 +392,32 @@ impl Incoming {
 
 	/// What the dialer speaks inside the tunnel. Empty when it did not say.
 	pub fn protocol(&self) -> &str {
-		&self.protocol
+		&self.call.dial.protocol
 	}
 
 	/// What the relays say of who dialed. Empty when none said.
 	pub fn metadata(&self) -> &Metadata {
-		&self.metadata
+		&self.call.dial.metadata
 	}
 
 	/// The dialer's bytes, which may be read but not acted on before the tunnel is accepted.
 	pub fn recv(&mut self) -> &mut RecvStream {
-		&mut self.recv
+		&mut self.call.recv
 	}
 
 	/// Take the tunnel.
 	pub fn accept(self) -> (SendStream, RecvStream) {
-		let Self {
+		let Call {
 			mut judge, recv, send, ..
-		} = self;
+		} = self.call;
 		judge.settle(Verdict::Accepted);
 		(send, recv)
 	}
 
-	/// Turn the tunnel away.
+	/// Turn the tunnel away. For want of [room](RefuseCode::NO_CAPACITY), it may go to another end
+	/// that claims the path, with the same bytes.
 	pub fn refuse(self, code: RefuseCode) {
-		let Self { mut judge, .. } = self;
-		judge.settle(Verdict::Refused(code));
+		self.call.refuse(code);
 	}
 }
 
@@ -387,6 +535,7 @@ pub struct Switch {
 	/// Moved on by its [`Timers`].
 	clock: Deadlines,
 	table: Arc<Mutex<Table>>,
+	loads: Loads,
 }
 
 impl std::fmt::Debug for Switch {
@@ -408,7 +557,23 @@ impl Switch {
 			armed: None,
 		};
 		let table = Arc::default();
-		(Self { node, clock, table }, timers)
+		// A simulated run replays it.
+		let loads = Loads::new(kio::clock::rng().random());
+		(
+			Self {
+				node,
+				clock,
+				table,
+				loads,
+			},
+			timers,
+		)
+	}
+
+	/// Spread dials as `seed` says, so that a fuzzer's input replays outside a simulated run.
+	#[cfg(any(test, feature = "_fuzz"))]
+	pub(crate) fn reseed(&self, seed: u64) {
+		self.loads.lock().rng = SmallRng::seed_from_u64(seed);
 	}
 
 	/// The router that every link must run [`Service::Stream`] over.
@@ -503,95 +668,163 @@ impl Switch {
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_dial(&self, dial: &Dial, waiter: &kio::Waiter) -> Poll<Result<Dialed, Error>> {
 		dial.check()?;
-		let mut dial = dial.clone();
-		let Some(way) = ready!(self.poll_route(None, &mut dial, waiter)) else {
-			return Poll::Ready(Err(Error::Refused(RefuseCode::UNROUTABLE)));
+		self.poll_place(None, dial, None, waiter).map(|placed| match placed {
+			Some(placed) => Ok(placed.into()),
+			None => Err(Error::Refused(RefuseCode::UNROUTABLE)),
+		})
+	}
+
+	/// Send `dial` on its way, that the link of `from` sent or this end did. Between the two are
+	/// `buffer` bytes each way, or as many as the way there says. `None` when nothing reaches a
+	/// claim of its path.
+	///
+	/// Of several ends that rank alike, each dial goes to one with few tunnels, and on to the next
+	/// while they have no room.
+	pub(super) fn poll_place(
+		&self,
+		from: Option<u64>,
+		dial: &Dial,
+		buffer: Option<usize>,
+		waiter: &kio::Waiter,
+	) -> Poll<Option<Placed>> {
+		let mut pinned = dial.clone();
+		let Some(route) = ready!(self.poll_route(from, &mut pinned, &[], &[], waiter)) else {
+			return Poll::Ready(None);
 		};
-		let buffer = match &way {
+		let Route { way, identity, others } = route;
+		let own = from.is_none();
+		let buffer = buffer.unwrap_or(match &way {
 			Way::Link(exit) => exit.buffer,
 			Way::Here(..) => Limits::default().buffer,
-		};
-		Poll::Ready(Ok(way.dial(dial, true, buffer).into()))
+		});
+		let (placed, mut call) = open(pinned, own, buffer);
+		let load = self.loads.enter(&identity);
+		placed.send.set_load(load.clone());
+		call.send.set_load(load);
+		call.retry = others.then(|| {
+			Box::new(Retry {
+				switch: self.clone(),
+				from,
+				dial: dial.clone(),
+				own,
+				tried: vec![identity],
+				full: Vec::new(),
+				replay: placed.send.replay(),
+			})
+		});
+		way.place(call);
+		Poll::Ready(Some(placed))
 	}
 
 	/// Where `dial` goes, that the link of `tag` sent or this end did, pinning it to the claim it
-	/// follows so every hop after agrees. `None` when nothing reaches one.
-	pub(super) fn poll_route(&self, tag: Option<u64>, dial: &mut Dial, waiter: &kio::Waiter) -> Poll<Option<Way>> {
-		let way = self
-			.node
-			.poll_route(tag, &dial.path, dial.node, dial.identity.as_ref(), waiter);
-		let Some(Toward { identity, leg }) = ready!(way) else {
-			return Poll::Ready(None);
-		};
+	/// follows so every hop after agrees. It goes to none of `tried`, over no link of `full`,
+	/// nor to an end that ranks below one of those. `None` when nothing reaches one.
+	fn poll_route(
+		&self,
+		tag: Option<u64>,
+		dial: &mut Dial,
+		tried: &[Identity],
+		full: &[u64],
+		waiter: &kio::Waiter,
+	) -> Poll<Option<Route>> {
+		let mut ends = ready!(
+			self.node
+				.poll_route(tag, &dial.path, dial.node, dial.identity.as_ref(), waiter)
+		);
+		ends.retain(|end| {
+			let blocked = match end.leg {
+				Leg::Here => false,
+				Leg::End { tag } | Leg::Onward { tag, .. } => full.contains(&tag),
+			};
+			!blocked && !tried.contains(&end.identity)
+		});
+		// A link may close before the node hears of it.
+		while let Some(at) = self.loads.pick(&ends) {
+			let Toward { identity, leg } = ends.swap_remove(at);
+			let Some(way) = self.way(&dial.path, &identity, leg) else {
+				continue;
+			};
+			dial.identity = Some(identity.clone());
+			dial.node = match leg {
+				Leg::Onward { node, .. } => Some(node),
+				Leg::Here | Leg::End { .. } => None,
+			};
+			let others = !ends.is_empty();
+			return Poll::Ready(Some(Route { way, identity, others }));
+		}
+		Poll::Ready(None)
+	}
+
+	/// The way `leg` leaves by, to the claim of `identity` that covers `path`.
+	fn way(&self, path: &Path, identity: &Identity, leg: Leg) -> Option<Way> {
 		let table = self.table();
-		let way = match leg {
-			Leg::Here => {
-				let prefixes = (0..=dial.path.parts().count())
-					.rev()
-					.filter_map(|depth| dial.path.head(depth));
-				(prefixes.into_iter()).find_map(|prefix| {
-					let queue = table.own.get(&prefix)?.get(&identity)?.clone();
-					Some(Way::Here(queue, prefix))
-				})
-			}
+		match leg {
+			Leg::Here => (0..=path.parts().count()).rev().find_map(|depth| {
+				let prefix = path.head(depth)?;
+				let queue = table.own.get(&prefix)?.get(identity)?.clone();
+				Some(Way::Here(queue, prefix))
+			}),
 			Leg::End { tag } | Leg::Onward { tag, .. } => table.links.get(&tag).cloned().map(Way::Link),
-		};
-		dial.identity = Some(identity);
-		dial.node = match leg {
-			Leg::Onward { node, .. } => Some(node),
-			Leg::Here | Leg::End { .. } => None,
-		};
-		Poll::Ready(way)
+		}
 	}
 }
 
+/// Where a dial goes.
+struct Route {
+	way: Way,
+	/// The end that is to answer.
+	identity: Identity,
+	/// Others would do as well.
+	others: bool,
+}
+
+/// Both sides of a tunnel for `dial`, with `buffer` bytes between the two each way.
+fn open(dial: Dial, own: bool, buffer: usize) -> (Placed, Call) {
+	let (send, up) = pipe(buffer);
+	let (down, recv) = pipe(buffer);
+	let verdict = kio::Shared::new(None);
+	let awaited = Awaited(verdict.clone());
+	let call = Call {
+		dial,
+		own,
+		judge: Judge {
+			verdict,
+			unsaid: Verdict::Lost(ResetCode::SESSION_CLOSED),
+		},
+		recv: up,
+		send: down,
+		retry: None,
+	};
+	(Placed { send, recv, awaited }, call)
+}
+
 /// Where a tunnel goes from here.
-pub(super) enum Way {
+enum Way {
 	Link(Exit),
 	/// The prefix that covers it, accepted here.
 	Here(kio::Queue<Incoming>, Path),
 }
 
 impl Way {
-	/// Hand `dial` over, with `buffer` bytes between the two each way.
-	pub fn dial(self, dial: Dial, own: bool, buffer: usize) -> Placed {
-		let (send, up) = pipe(buffer);
-		let (down, recv) = pipe(buffer);
-		let verdict = kio::Shared::new(None);
-		let awaited = Awaited(verdict.clone());
-		let judge = |unsaid| Judge { verdict, unsaid };
+	/// Hand `call` over.
+	fn place(self, mut call: Call) {
 		// A queue closed since drops what it is handed, which answers.
 		match self {
 			Self::Link(exit) => {
+				call.judge.unsaid = Verdict::Lost(ResetCode::SESSION_CLOSED);
 				// Counted first, so the link is never idle with one on its way.
 				*exit.work.0.lock() += 1;
-				let pushed = exit.calls.try_push(Call {
-					dial,
-					own,
-					judge: judge(Verdict::Lost(ResetCode::SESSION_CLOSED)),
-					recv: up,
-					send: down,
-				});
-				if pushed.is_err() {
+				if exit.calls.try_push(call).is_err() {
 					*exit.work.0.lock() -= 1;
 				}
 			}
 			Self::Here(queue, prefix) => {
-				let pushed = queue.try_push(Incoming {
-					path: dial.path,
-					prefix,
-					protocol: dial.protocol,
-					metadata: dial.metadata,
-					judge: judge(Verdict::Refused(RefuseCode::REFUSED)),
-					recv: up,
-					send: down,
-				});
-				if let Err(kio::PushError::Full(incoming)) = pushed {
+				call.judge.unsaid = Verdict::Refused(RefuseCode::REFUSED);
+				if let Err(kio::PushError::Full(incoming)) = queue.try_push(Incoming { call, prefix }) {
 					incoming.refuse(RefuseCode::NO_CAPACITY);
 				}
 			}
 		}
-		Placed { send, recv, awaited }
 	}
 }
 
@@ -620,7 +853,9 @@ impl Port {
 			return Err(Error::Invalid("metadata from a client, which the relay says for it"));
 		}
 		dial.path = (self.exit.root.join(&dial.path)).map_err(|_| Error::Invalid("a path too long below the root"))?;
-		Ok(Way::Link(self.exit.clone()).dial(dial, true, self.exit.buffer).into())
+		let (placed, call) = open(dial, true, self.exit.buffer);
+		Way::Link(self.exit.clone()).place(call);
+		Ok(placed.into())
 	}
 
 	/// Ready once the peer sent every claim it held as the link started, so a link this one

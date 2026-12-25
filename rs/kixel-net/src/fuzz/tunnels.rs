@@ -103,8 +103,17 @@ struct Tunnel {
 	sides: [Side; 2],
 	/// Who took it, or turned it away with a code.
 	taken: Option<Result<usize, RefuseCode>>,
+	/// Who had no room for it, so that it went on to another if there was one.
+	full: Vec<usize>,
 	/// Someone cut it, or something it needs was taken away.
 	disturbed: bool,
+}
+
+impl Tunnel {
+	/// Whether who had it last had no room, and the dialer has heard of no answer yet.
+	fn moves(&self) -> bool {
+		self.taken == Some(Err(RefuseCode::NO_CAPACITY)) && matches!(self.said, Said::Awaited(_))
+	}
 }
 
 /// One end of a link.
@@ -211,6 +220,8 @@ impl Network {
 	fn stir(&mut self) {
 		self.quiet = false;
 		(self.tunnels[self.landed..].iter_mut()).for_each(|tunnel| tunnel.reach = None);
+		// It may be on its way again.
+		(self.tunnels.iter_mut().filter(|tunnel| tunnel.moves())).for_each(|tunnel| tunnel.reach = None);
 	}
 
 	/// The links between `from` and `to` when every one of them is up.
@@ -307,6 +318,7 @@ impl Network {
 			arrived: false,
 			sides,
 			taken: None,
+			full: Vec::new(),
 			disturbed: false,
 		});
 	}
@@ -328,6 +340,14 @@ impl Network {
 						tunnel.from,
 						incoming.prefix(),
 					);
+				}
+				assert!(
+					!tunnel.full.contains(at),
+					"{} goes back to {at}, which had no room",
+					tunnel.path
+				);
+				if !tunnel.full.is_empty() {
+					assert_eq!(tunnel.taken.take(), Some(Err(RefuseCode::NO_CAPACITY)));
 				}
 				tunnel.arrived = true;
 				self.arrived.push((id, *at, incoming));
@@ -369,6 +389,12 @@ impl Network {
 			}
 			Some(code) => {
 				let code = RefuseCode(code.into());
+				if code == RefuseCode::NO_CAPACITY {
+					tunnel.full.push(at);
+					if !self.quiet {
+						tunnel.reach = None;
+					}
+				}
 				incoming.refuse(code);
 				Err(code)
 			}
@@ -414,7 +440,14 @@ impl Network {
 			7 | 8 => {
 				self.hear();
 				let (at, refusal) = (some(input, self.arrived.len()), input.below(8));
-				self.answer(at, (refusal == 0).then(|| input.u8()));
+				self.answer(
+					at,
+					match refusal {
+						0 => Some(input.u8()),
+						1 | 2 => Some(RefuseCode::NO_CAPACITY.0 as u8),
+						_ => None,
+					},
+				);
 			}
 			9..=11 => {
 				let (id, side, len) = (some(input, self.tunnels.len()), some(input, 2), some(input, 80));

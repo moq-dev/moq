@@ -241,6 +241,7 @@ A stream that finishes before its `DIAL` or answer is whole is a `PROTOCOL_VIOLA
 
 ## Routing a Tunnel {#dial-routing}
 A `DIAL` follows a claim for the Stream service that covers its `Path`: of those the `Identity` and `Node ID` allow, the ones of the longest prefix, and of those the one that ranks first as in {{claims}}.
+Where claims of several Identities tie on whether they drain, on priority, and on cost, a node MAY follow any of them, and SHOULD spread its tunnels over them.
 The claims those two exclude never count toward the longest prefix, so naming an `Identity` MAY reach a shorter one than the same `Path` alone.
 A node with no way to any claim that is left refuses with `UNROUTABLE` rather than try a shorter prefix.
 
@@ -255,6 +256,9 @@ An endpoint whose peer closed the link with `NO_ERROR` MAY first deliver the byt
 It cuts every tunnel at once when it closes the link itself or the link closes with any other code.
 
 An accepting endpoint MAY read bytes before it answers, but MUST NOT act on them until it sends `ACCEPT`: a dial that is refused MAY be tried elsewhere, with the same bytes.
+A node that chose among tied claims MAY answer `REFUSE` with `NO_CAPACITY` by sending the `DIAL` after another of them instead of forwarding the refusal, as long as it still holds every byte the dialer sent.
+It MUST NOT try one `Identity` twice for a tunnel, and SHOULD bound how many it tries.
+A `DIAL` that arrived with an `Identity` leaves nothing to choose, so only one node on the way tries again.
 A dialer that sends `STOP_SENDING` before the answer arrives hangs up, which ends both directions.
 A dialer that only resets still gets its answer.
 
@@ -674,6 +678,7 @@ This document has no IANA actions.
 - Added tunnels: `DIAL`, `ACCEPT`, and `REFUSE` on the Stream service.
 - Added MoQ: the Tracks of {{moql}} from stream type `0x20` up, `SUBSCRIBE_PATH` and `DATAGRAMS_PATH`, typed answers on Datagrams Streams, and the object state of Tracks published over {{moqt}}.
 - Added the Implementation parameter to `SETUP`.
+- Let a node spread tunnels over claims that tie, and try another when one has `NO_CAPACITY`.
 - Added the MoQ Push service number, and its `Push` and `Listen` grants to `AUTH_OK`.
 
 

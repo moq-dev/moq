@@ -3,6 +3,7 @@
 
 mod support;
 
+mod balancing;
 mod grants;
 mod routing;
 mod strict;

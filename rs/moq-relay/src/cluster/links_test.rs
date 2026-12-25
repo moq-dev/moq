@@ -1366,6 +1366,62 @@ fn a_client_past_its_limit_is_refused() {
 	});
 }
 
+/// Clients behind another relay that accept at one prefix share its tunnels, and one with no room
+/// hands a dial on to the other with the bytes it came with.
+#[test]
+fn clients_that_accept_alike_share_the_tunnels() {
+	run(|| async {
+		let mut net = Net::new();
+		let (a, b) = pair(&mut net, |peer| peer).await;
+		a.authority.grant("alice", grant(&["svc"], &[]));
+		b.authority.grant("server", grant(&[], &["svc"]));
+		let (one, two) = (net.client(&b, "server").await, net.client(&b, "server").await);
+		let (first, second) = (one.accept("svc"), two.accept("svc"));
+		let alice = net.client(&a, "alice").await;
+		settle().await;
+
+		// With as many on each, the next goes to either.
+		let mut held = Vec::new();
+		for _ in 0..4 {
+			let Dialed {
+				mut send, mut answer, ..
+			} = alice.dial("svc");
+			write(&mut send, Bytes::from_static(b"ping")).await.unwrap();
+			let (at, incoming) = kio::wait(|waiter| {
+				let polls = [&first, &second].map(|accepts| accepts.poll_accept(waiter));
+				(polls.into_iter().enumerate())
+					.find_map(|(at, poll)| match poll {
+						Poll::Ready(incoming) => Some(Poll::Ready((at, incoming))),
+						Poll::Pending => None,
+					})
+					.unwrap_or(Poll::Pending)
+			})
+			.await;
+			let mut full = incoming;
+			assert_eq!(read(full.recv(), 4).await.unwrap(), "ping");
+			full.refuse(RefuseCode::NO_CAPACITY);
+			let mut incoming = [&second, &first][at].accept().await;
+			assert_eq!(read(incoming.recv(), 4).await.unwrap(), "ping");
+			held.push((send, incoming.accept(), answer.accepted().await.unwrap()));
+		}
+
+		let dialed = alice.dial("svc");
+		let mut answer = dialed.answer;
+		for _ in 0..2 {
+			let incoming = kio::wait(|waiter| {
+				let polls = [&first, &second].map(|accepts| accepts.poll_accept(waiter));
+				(polls.into_iter()).find(Poll::is_ready).unwrap_or(Poll::Pending)
+			})
+			.await;
+			incoming.refuse(RefuseCode::NO_CAPACITY);
+		}
+		assert_eq!(
+			answer.accepted().await.unwrap_err(),
+			Error::Refused(RefuseCode::NO_CAPACITY)
+		);
+	});
+}
+
 /// A client that claims too much loses its own link, and the relays keep theirs.
 #[test]
 fn a_client_that_claims_too_much_ends_alone() {

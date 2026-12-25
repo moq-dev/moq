@@ -13,7 +13,7 @@ use bytes::{Buf, Bytes};
 use super::{
 	Metadata, RecvStream, RefuseCode, SendStream,
 	flow::{Flow, Pool, Window, code},
-	switch::{Awaited, Call, Dial, Exit, Judge, Switch, Verdict},
+	switch::{self, Awaited, Call, Dial, Exit, Judge, Retry, Switch, Verdict},
 };
 use crate::{
 	Path,
@@ -335,10 +335,10 @@ impl<S: Session> Driver<S> {
 	}
 
 	/// A tunnel leaves over the link.
-	fn place(&mut self, mut call: Call) {
+	fn place(&mut self, call: Call) {
 		self.open += 1;
 		if self.held.outbound >= self.shared.config.limits.tunnels {
-			call.judge.settle(Verdict::Refused(RefuseCode::NO_CAPACITY));
+			call.overflow(self.shared.link.tag());
 			return;
 		}
 		self.push(Some(Opener::Here), None, Stage::Opening(call));
@@ -513,6 +513,8 @@ enum Stage<S: Session> {
 		reader: Reader<S>,
 		judge: Judge,
 		send: SendStream,
+		/// Behind the streams, as in [`Call::retry`].
+		retry: Option<Box<Retry>>,
 	},
 	Open {
 		inward: Inward<S>,
@@ -583,6 +585,7 @@ impl<S: Session> Stage<S> {
 				mut reader,
 				mut judge,
 				mut send,
+				..
 			} => {
 				judge.settle(Verdict::Lost(code));
 				outward.cut(code);
@@ -709,9 +712,9 @@ impl<S: Session> Leg<S> {
 				Poll::Ready(Recv::Finished) => return Err("a tunnel without a DIAL".to_owned()),
 				Poll::Ready(Recv::Malformed(err)) => return Err(err.to_string()),
 			},
-			Stage::Routing(mut dial, send, mut recv) => {
-				let tag = self.shared.link.tag();
-				match self.shared.switch.poll_route(Some(tag), &mut dial, waiter) {
+			Stage::Routing(dial, send, mut recv) => {
+				let (tag, buffer) = (self.shared.link.tag(), self.shared.exit.buffer);
+				match (self.shared.switch).poll_place(Some(tag), &dial, Some(buffer), waiter) {
 					Poll::Pending => {
 						// What it sent ahead waits unread, which must not keep a stuck window stuck.
 						if self.window.is_some() {
@@ -727,9 +730,8 @@ impl<S: Session> Leg<S> {
 						Next::Wait(stage)
 					}
 					Poll::Ready(None) => Next::Go(Stage::refuse(send, recv, RefuseCode::UNROUTABLE)),
-					Poll::Ready(Some(way)) => {
+					Poll::Ready(Some(placed)) => {
 						self.trace = Some(Trace::new(&dial));
-						let placed = way.dial(dial, false, self.shared.exit.buffer);
 						Next::Go(Stage::Asked {
 							inward: Flow::new(recv, self.size(), placed.send, Bytes::new()),
 							awaited: placed.awaited,
@@ -819,6 +821,7 @@ impl<S: Session> Leg<S> {
 							reader: Reader::<S>::new(back),
 							judge: call.judge,
 							send: call.send,
+							retry: call.retry,
 						})
 					}
 				}
@@ -828,6 +831,7 @@ impl<S: Session> Leg<S> {
 				mut reader,
 				mut judge,
 				send,
+				retry,
 			} => {
 				let _ = outward.poll(waiter);
 				let Poll::Ready(answer) = reader.poll_message::<wire::Verdict>(waiter) else {
@@ -836,6 +840,7 @@ impl<S: Session> Leg<S> {
 						reader,
 						judge,
 						send,
+						retry,
 					};
 					if let Some(code) = stage.poll_hangup(waiter) {
 						stage.cut(code);
@@ -853,7 +858,7 @@ impl<S: Session> Leg<S> {
 						})
 					}
 					Recv::Message(wire::Verdict::Refuse(code)) => {
-						judge.settle(Verdict::Refused(code));
+						switch::refuse(code, judge, send, retry);
 						outward.cut(ResetCode::CANCELLED);
 						Next::Over
 					}

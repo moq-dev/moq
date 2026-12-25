@@ -9,6 +9,14 @@
 //! runs the service on one link, [`Switch::accept`] claims a prefix, and [`Port::dial`] or
 //! [`Switch::poll_dial`] opens a tunnel.
 //!
+//! # Pools
+//!
+//! Several ends may claim one prefix. Of those that rank alike, by whether they drain, by priority,
+//! and by cost, a dial goes to one of two at random, the one with fewer tunnels from that switch.
+//! While an end answers that it has [no room](RefuseCode::NO_CAPACITY), the switch that chose it
+//! tries the next, up to 16 in all. It stops once the dialer sent more than [`Limits::buffer`],
+//! since it could not start over. A dial that names an [`Identity`](Dial::identity) has one end.
+//!
 //! # Answers
 //!
 //! The dialer's bytes leave with the dial, so a round trip carries both a request and its reply.

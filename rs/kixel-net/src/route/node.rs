@@ -33,7 +33,7 @@ use outbox::Outbox;
 use super::{
 	Error, Id, Item, Kind, Metric,
 	prefix::ancestors,
-	relay::{self, Next, NodeName, Port, Role, Router},
+	relay::{self, Next, NodeName, Port, Rank, Role, Router},
 };
 
 /// One routing session, independent watch, or mount.
@@ -570,10 +570,11 @@ impl Node {
 	}
 
 	/// Where a request for `path` goes that the session `tag` names sent, or this node
-	/// itself: along the claim of the longest prefix covering it, and of those the one that
-	/// ranks best. `node` and `identity` narrow which claims those are.
+	/// itself: along a claim of the longest prefix covering it, and of those each that ranks as
+	/// well as the best, one per Identity and in their order. `node` and `identity` narrow which
+	/// claims those are.
 	///
-	/// `None` when nothing reaches one, even if a shorter prefix is claimed, or the way leads
+	/// Empty when nothing reaches one, even if a shorter prefix is claimed, or the way leads
 	/// back to the sender. Waits only while this node knows such a claim to be available and
 	/// no way to it yet, as when a route arrives before the claims behind it.
 	pub(crate) fn poll_route(
@@ -583,7 +584,7 @@ impl Node {
 		node: Option<NodeName>,
 		identity: Option<&Identity>,
 		waiter: &kio::Waiter,
-	) -> Poll<Option<Toward>> {
+	) -> Poll<Vec<Toward>> {
 		self.poll_moved(waiter, |state| state.toward(tag, path, node, identity))
 	}
 
@@ -1426,7 +1427,7 @@ impl State {
 		path: &Path,
 		named: Option<NodeName>,
 		identity: Option<&Identity>,
-	) -> Option<Option<Toward>> {
+	) -> Option<Vec<Toward>> {
 		let keys = tag.and_then(|tag| self.tags.get(&tag));
 		let asker = keys.and_then(BTreeSet::first).copied();
 		let ways: Vec<(Identity, Option<NodeName>)> = match identity {
@@ -1436,36 +1437,37 @@ impl State {
 				.collect(),
 		};
 		let mut waits = false;
-		let mut best = None;
+		let mut best: Option<Rank> = None;
+		let mut found = Vec::new();
 		for (identity, origin) in ways {
 			let broadcast = (path.clone(), identity);
 			let Some(way) = self.way(keys, origin, &broadcast) else {
 				waits = true;
 				continue;
 			};
-			let Some((way, order)) = way.and_then(|way| {
-				let order = self.router.order_of(way.origin, &way.claim)?;
-				Some((way, order))
+			let Some((way, rank)) = way.and_then(|way| {
+				let (rank, ..) = self.router.order_of(way.origin, &way.claim)?;
+				Some((way, rank))
 			}) else {
 				continue;
 			};
-			// Equals go to the lower Identity, so one path keeps its end.
-			if best.as_ref().is_none_or(|(best, _)| order < *best) {
-				best = Some((order, way));
+			let leg = match (OWN.contains(&way.session), self.router.tag(way.session)) {
+				(true, _) => Leg::Here,
+				(false, Some(tag)) if way.onward => Leg::Onward { tag, node: way.origin },
+				(false, Some(tag)) => Leg::End { tag },
+				// Every session but the origin's own has one.
+				(false, None) => continue,
+			};
+			if best.is_some_and(|best| rank > best) {
+				continue;
 			}
+			if best.replace(rank) != Some(rank) {
+				found.clear();
+			}
+			let (_, identity) = way.claim;
+			found.push(Toward { identity, leg });
 		}
-		let Some((_, way)) = best else {
-			return (!waits).then_some(None);
-		};
-		let leg = match (OWN.contains(&way.session), self.router.tag(way.session)) {
-			(true, _) => Leg::Here,
-			(false, Some(tag)) if way.onward => Leg::Onward { tag, node: way.origin },
-			(false, Some(tag)) => Leg::End { tag },
-			// Every session but the origin's own has one.
-			(false, None) => return Some(None),
-		};
-		let (_, identity) = way.claim;
-		Some(Some(Toward { identity, leg }))
+		(!found.is_empty() || !waits).then_some(found)
 	}
 
 	/// The way a request for `broadcast` from one of `keys` takes, or `None` to wait.

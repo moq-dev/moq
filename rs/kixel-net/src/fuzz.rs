@@ -376,6 +376,7 @@ impl World {
 	/// The switch of a relay, or of an end that forwards nothing.
 	fn switch(&mut self, relay: Option<NodeId>) -> Switch {
 		let (switch, mut timers) = Switch::new(relay, self.now);
+		switch.reseed(self.running.len() as u64);
 		self.run(Box::new(move |now, waiter| Ok(timers.poll(now, waiter))));
 		switch
 	}
