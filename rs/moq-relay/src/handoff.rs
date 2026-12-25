@@ -60,7 +60,7 @@ use serde::{Deserialize, Serialize};
 pub struct Config {
 	/// A Unix socket where this relay serves its sockets to the relay that replaces
 	/// it, and where it first looks for the relay it replaces. Unset disables handoff.
-	/// Refuses `runtime.workers = "shared"`, since the QUIC port is handed on as a reuseport group.
+	/// Needs `runtime.workers`, since the QUIC port is handed on as a reuseport group.
 	#[usage(
 		long = "handoff-socket",
 		name = "handoff-socket",

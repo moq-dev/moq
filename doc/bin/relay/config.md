@@ -92,13 +92,13 @@ Exceeding `announces` or `announce_bytes` closes the session with `TOO_MANY_REQU
 
 ## \[runtime]
 
-On Linux, QUIC runs on single-threaded `SO_REUSEPORT` workers by default, one per core, so each connection stays on one thread. `"shared"` handles connections on a shared worker pool instead. It is the default off Linux, for a relay with no QUIC listener, and with a `[listen.lb] id` (QUIC-LB), which refuses a worker count.
+By default, QUIC connections run on a shared worker pool. On Linux, they can instead run on single-threaded `SO_REUSEPORT` workers, so each connection stays on one thread. `"auto"` means `"shared"` for a relay with no QUIC listener or with a `[listen.lb] id` (QUIC-LB), which refuses a worker count.
 
 ```toml
 [runtime]
-workers = "auto"                     # "auto" (one per core, the default on Linux), an integer count, or "shared".
+workers = "shared"                   # "shared" (default), "auto" (one per core), or an integer count.
 pin = false                          # Pin each worker to a CPU core (enable only on dedicated relay hosts).
-io_uring = false                     # Experimental Linux 6.12+ io_uring workers.
+io_uring = false                     # Experimental Linux 6.12+ io_uring workers (needs workers set).
 ```
 
 ## \[web]
@@ -239,7 +239,7 @@ On SIGTERM or SIGINT, the relay sends `GOAWAY` to active clients and cluster lin
 
 ## \[handoff]
 
-Zero-downtime upgrades on Linux: a newly started relay connects to the socket, takes over all listening ports from the running relay, and serves new connections while the old relay drains its existing sessions. Until the old relay exits, the two link as cluster peers, so a client that ignores `GOAWAY` and stays on the old one still reaches the [cluster](/bin/relay/cluster), and the cluster still reaches it. An upgrade never waits on or fails for that link: without it, such as when the old relay predates it, such a client may lose the cluster. The link leaves out the old relay's own [stats](/concept/stats): the new one publishes the node's once the old one exits. Requires QUIC workers (the Linux default, tokio or `io_uring`, not `[runtime] workers = "shared"`) and the same OS user, and refuses to start alongside a dedicated `[cluster.listen]` port, which cannot be handed off: drain and restart that relay instead. See [Production upgrades](/setup/prod#upgrades) for the systemd drop-in.
+Zero-downtime upgrades on Linux: a newly started relay connects to the socket, takes over all listening ports from the running relay, and serves new connections while the old relay drains its existing sessions. Until the old relay exits, the two link as cluster peers, so a client that ignores `GOAWAY` and stays on the old one still reaches the [cluster](/bin/relay/cluster), and the cluster still reaches it. An upgrade never waits on or fails for that link: without it, such as when the old relay predates it, such a client may lose the cluster. The link leaves out the old relay's own [stats](/concept/stats): the new one publishes the node's once the old one exits. Requires `[runtime] workers` set to `"auto"` or a count (tokio or `io_uring`) and the same OS user, and refuses to start alongside a dedicated `[cluster.listen]` port, which cannot be handed off: drain and restart that relay instead. See [Production upgrades](/setup/prod#upgrades) for the systemd drop-in.
 
 ```toml
 [handoff]

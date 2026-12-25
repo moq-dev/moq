@@ -1,5 +1,5 @@
-//! The thread-per-core QUIC mode, end to end through a real relay, beside the shared
-//! runtime it replaces as the default.
+//! The thread-per-core QUIC mode, end to end through a real relay, beside the default
+//! shared runtime.
 //!
 //! Linux-only, because the mode is: every worker binds the listen address with
 //! `SO_REUSEPORT`, and no other platform load-balances a unicast UDP port
@@ -40,15 +40,13 @@ async fn connect(client: moq_tokio::Client, url: url::Url) -> moq_tokio::Connect
 /// probably not on: the frame has to travel through the shared origin to reach
 /// them. That crossing is the part of the mode that could deadlock or drop, and
 /// it is what this asserts, whichever way the placement lands.
-async fn serve_and_share_one_origin(workers: Option<Workers>) {
+async fn serve_and_share_one_origin(workers: Workers) {
 	let _ = rind_rustls::default_provider().install_default();
 
 	let dir = tempfile::tempdir().expect("tempdir");
 	let (cert, key) = certificate(dir.path());
 	let mut config = config(&cert, &key);
-	if let Some(workers) = workers {
-		config.runtime.workers = workers;
-	}
+	config.runtime.workers = workers;
 
 	let relay = Relay::load(config).await.expect("load relay").with_signals(false);
 	let port = relay.quic_addr().expect("workers bound an address").port();
@@ -129,29 +127,30 @@ async fn serve_and_share_one_origin(workers: Option<Workers>) {
 }
 
 #[tokio::test]
-async fn default_workers_serve_quic_and_share_one_origin() {
-	serve_and_share_one_origin(None).await;
+async fn auto_workers_serve_quic_and_share_one_origin() {
+	serve_and_share_one_origin(Workers::Auto).await;
 }
 
 #[tokio::test]
 async fn counted_workers_serve_quic_and_share_one_origin() {
-	serve_and_share_one_origin(Some(Workers::Count(std::num::NonZeroU16::new(4).unwrap()))).await;
+	serve_and_share_one_origin(Workers::Count(std::num::NonZeroU16::new(4).unwrap())).await;
 }
 
 #[tokio::test]
-async fn the_shared_runtime_serves_quic_and_shares_one_origin() {
-	serve_and_share_one_origin(Some(Workers::Shared)).await;
+async fn the_default_shared_runtime_serves_quic_and_shares_one_origin() {
+	serve_and_share_one_origin(Workers::default()).await;
 }
 
 /// A QUIC-LB server ID takes the connection ID bytes that steer packets to a worker, so
-/// a default relay serves it from the shared runtime. An explicit count is refused.
+/// an `auto` relay serves it from the shared runtime. An explicit count is refused.
 #[tokio::test]
-async fn a_quic_lb_relay_defaults_to_the_shared_runtime() {
+async fn an_auto_quic_lb_relay_uses_the_shared_runtime() {
 	let _ = rind_rustls::default_provider().install_default();
 	let dir = tempfile::tempdir().expect("tempdir");
 	let (cert, key) = certificate(dir.path());
 	let mut config = config(&cert, &key);
 	config.listen.lb.id = Some("ab".parse().unwrap());
+	config.runtime.workers = Workers::Auto;
 
 	let mut counted = config.clone();
 	counted.runtime.workers = Workers::Count(std::num::NonZeroU16::MIN);
@@ -166,12 +165,13 @@ async fn a_quic_lb_relay_defaults_to_the_shared_runtime() {
 	let _ = running.await;
 }
 
-/// A default relay with only a stream listener opens no QUIC port.
+/// An `auto` relay with only a stream listener opens no QUIC port.
 #[tokio::test]
 async fn a_stream_only_relay_opens_no_quic_port() {
 	let _ = rind_rustls::default_provider().install_default();
 	let mut config = Config::default();
 	config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.runtime.workers = Workers::Auto;
 	config.auth.public = vec![moq_auth::Prefix::all()];
 	let relay = Relay::load(config).await.expect("load relay");
 	assert_eq!(relay.quic_addr(), None);

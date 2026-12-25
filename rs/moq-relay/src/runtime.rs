@@ -1,8 +1,8 @@
 //! Flags for serving QUIC from per-core workers.
 //!
 //! The workers themselves are [`moq_tokio::worker`]; this is the operator-facing
-//! half, which is the only part specific to the relay. Linux defaults to one worker per core.
-//! Elsewhere a dedicated thread reads UDP and the shared worker pool runs connections.
+//! half, which is the only part specific to the relay. By default, a dedicated thread reads UDP
+//! and the shared worker pool runs connections.
 
 use std::{fmt, num::NonZeroU16, str::FromStr};
 
@@ -14,18 +14,21 @@ use serde::{Deserialize, Serialize};
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Config {
-	/// Serve QUIC from single-threaded workers, each with its own socket on the
-	/// listen address: `auto` for one per core (the default on Linux), a count, or
-	/// `shared` for the shared runtime (the default elsewhere).
+	/// Serve QUIC from single-threaded workers instead of the shared runtime, each
+	/// with its own socket on the listen address: `shared` (the default), `auto`
+	/// for one per core, or a count.
 	///
 	/// A connection is handled start to finish by one worker, which trades the
 	/// shared runtime's load balancing for no cross-thread traffic per packet.
 	/// Linux-only; every worker shares the relay's served identity and reloads.
 	/// `auto` means `shared` for a relay with no QUIC listener or with a QUIC-LB
 	/// server ID, which workers cannot serve.
-	#[usage(long = "runtime-workers", env = "MOQ_RUNTIME_WORKERS", setting = "runtime.workers")]
-	#[cfg_attr(target_os = "linux", usage(default = "auto"))]
-	#[cfg_attr(not(target_os = "linux"), usage(default = "shared"))]
+	#[usage(
+		long = "runtime-workers",
+		env = "MOQ_RUNTIME_WORKERS",
+		default = "shared",
+		setting = "runtime.workers"
+	)]
 	pub workers: Workers,
 
 	/// Pin each worker to a CPU core, defaulting to off.
@@ -46,9 +49,9 @@ pub struct Config {
 	/// with `UDP_GRO`, `UDP_SEGMENT` send), userspace timers, and a local task
 	/// set; sessions get every configured version (native raw QUIC and browser
 	/// WebTransport alike), and everything else (HTTP, WebSocket, cluster
-	/// dials, stats) stays on the shared runtime. Requires `listen` and
-	/// Linux 6.12+ on a 64-bit CPU io-uring has bindings for, and refuses to
-	/// start anywhere it cannot deliver.
+	/// dials, stats) stays on the shared runtime. Requires `listen`,
+	/// `runtime-workers`, and Linux 6.12+ on a 64-bit CPU io-uring has bindings
+	/// for, and refuses to start anywhere it cannot deliver.
 	#[usage(
 		long = "runtime-io-uring",
 		env = "MOQ_RUNTIME_IO_URING",
@@ -61,13 +64,12 @@ pub struct Config {
 /// Where the relay serves QUIC, as `runtime.workers` spells it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Workers {
-	/// One UDP receive thread and a shared worker pool for connections. The default off Linux.
-	#[cfg_attr(not(target_os = "linux"), default)]
+	/// One UDP receive thread and a shared worker pool for connections.
+	#[default]
 	Shared,
-	/// One worker per core this process may use, up to 256. The default on Linux.
+	/// One worker per core this process may use, up to 256.
 	/// A [`Relay`](crate::Relay) without QUIC, or with a QUIC-LB server ID, uses
 	/// [`Shared`](Self::Shared) instead.
-	#[cfg_attr(target_os = "linux", default)]
 	Auto,
 	/// This many workers.
 	Count(NonZeroU16),
@@ -151,12 +153,8 @@ mod tests {
 	#[test]
 	fn workers_spellings() {
 		let parse = |body: &str| toml::from_str::<Config>(body).map(|config| config.workers);
-		let default = match cfg!(target_os = "linux") {
-			true => Workers::Auto,
-			false => Workers::Shared,
-		};
-		assert_eq!(parse("").unwrap(), default);
-		assert_eq!(Config::default().workers, default);
+		assert_eq!(parse("").unwrap(), Workers::Shared);
+		assert_eq!(Config::default().workers, Workers::Shared);
 		assert_eq!(parse("workers = \"shared\"").unwrap(), Workers::Shared);
 		assert_eq!(parse("workers = \"auto\"").unwrap(), Workers::Auto);
 		assert_eq!(

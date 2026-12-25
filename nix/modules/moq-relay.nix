@@ -196,8 +196,8 @@ in
       default = false;
       description = ''
         Upgrade in place: a restart starts the new relay beside the old one, which
-        hands over its sockets and drains instead of cutting its sessions. Not
-        with MOQ_RUNTIME_WORKERS=shared.
+        hands over its sockets and drains instead of cutting its sessions. Serves
+        QUIC from one worker per core unless MOQ_RUNTIME_WORKERS says otherwise.
       '';
     };
 
@@ -359,6 +359,7 @@ in
       // lib.optionalAttrs cfg.handoff {
         MOQ_HANDOFF_SOCKET = "/run/moq-relay/handoff.sock";
         MOQ_HANDOFF_SUPERVISE = "true";
+        MOQ_RUNTIME_WORKERS = lib.mkDefault "auto";
       }
       // lib.optionalAttrs (cfg.tls.generate != [ ]) {
         # TLS configuration

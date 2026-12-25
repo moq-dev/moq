@@ -83,8 +83,8 @@ pub struct Config {
 	#[serde(default)]
 	pub log: moq_tokio::Log,
 
-	/// How QUIC work is laid out over threads: one worker per core on Linux, one receive
-	/// thread and a shared pool elsewhere.
+	/// How QUIC work is laid out over threads. One receive thread and a shared pool unless
+	/// `runtime.workers` is set.
 	#[usage(flatten, help_heading = "Tuning")]
 	#[serde(default)]
 	pub runtime: crate::runtime::Config,
@@ -1351,14 +1351,16 @@ max_streams = 64
 			config.resolve().unwrap_or_else(|err| panic!("{body}: {err}"));
 		};
 
+		refuse("[runtime]\npin = true\n", "runtime.pin requires QUIC workers");
 		refuse(
 			"[runtime]\nworkers = \"shared\"\npin = true\n",
 			"runtime.pin requires QUIC workers",
 		);
-		#[cfg(target_os = "linux")]
-		resolve("[runtime]\npin = true\n");
-		#[cfg(not(target_os = "linux"))]
-		refuse("[runtime]\npin = true\n", "runtime.pin requires QUIC workers");
+		resolve("[runtime]\nworkers = \"auto\"\npin = true\n");
+		refuse(
+			"[listen]\nbind = \"127.0.0.1:0\"\n[runtime]\nio_uring = true\n",
+			"runtime.io_uring requires QUIC workers",
+		);
 
 		for mode in ["off", "aggregate"] {
 			refuse(&format!("[stats]\nenabled = true\nmode = '{mode}'"), "--stats-enabled");
@@ -1466,7 +1468,8 @@ max_streams = 64
 				&format!("{quic}{shared}{handoff}"),
 				"handoff.socket requires QUIC workers",
 			);
-			resolve(&format!("{quic}{handoff}"));
+			refuse(&format!("{quic}{handoff}"), "handoff.socket requires QUIC workers");
+			resolve(&format!("{quic}[runtime]\nworkers = \"auto\"\n{handoff}"));
 			resolve(&format!("{quic}[runtime]\nworkers = 1\n{handoff}"));
 			// With no QUIC listener there is no group to hand on.
 			resolve(&format!("[listen.tcp]\nbind = \"127.0.0.1:0\"\n{handoff}"));
@@ -1509,9 +1512,10 @@ max_streams = 64
 		);
 	}
 
-	/// Unset workers settle on what this relay can serve; a count is never replaced.
+	/// Unset workers stay shared, `auto` settles on what this relay can serve, and a
+	/// count is never replaced.
 	#[test]
-	fn default_workers_settle_on_what_the_relay_serves() {
+	fn auto_workers_settle_on_what_the_relay_serves() {
 		use crate::runtime::Workers;
 
 		let workers = |body: &str| {
@@ -1522,30 +1526,29 @@ max_streams = 64
 				.runtime
 				.workers
 		};
+		let auto = "[runtime]\nworkers = \"auto\"\n";
 		let one = Workers::Count(std::num::NonZeroU16::MIN);
 		for quic in ["", "[listen]\nbind = \"127.0.0.1:0\"\n"] {
-			assert_eq!(workers(quic), Workers::default());
-			assert_eq!(
-				workers(&format!("{quic}[runtime]\nworkers = \"shared\"\n")),
-				Workers::Shared
-			);
+			assert_eq!(workers(quic), Workers::Shared);
+			assert_eq!(workers(&format!("{quic}{auto}")), Workers::Auto);
 		}
 		for unserved in [
 			"[listen.tcp]\nbind = \"127.0.0.1:0\"\n",
 			"[listen]\nbind = \"127.0.0.1:0\"\nlb.id = \"ab\"\n",
 		] {
 			assert_eq!(workers(unserved), Workers::Shared, "{unserved}");
+			assert_eq!(workers(&format!("{unserved}{auto}")), Workers::Shared, "{unserved}");
 			assert_eq!(
 				workers(&format!("{unserved}[runtime]\nworkers = 1\n")),
 				one,
 				"{unserved}"
 			);
 		}
-		// io_uring takes the default worker count, and is never quietly moved off it.
+		// io_uring takes `auto`, and is never quietly moved off it.
 		#[cfg(uring)]
 		{
-			let uring = "[listen]\nbind = \"127.0.0.1:0\"\n[runtime]\nio_uring = true\n";
-			assert_eq!(workers(uring), Workers::Auto);
+			let uring = format!("[listen]\nbind = \"127.0.0.1:0\"\n{auto}io_uring = true\n");
+			assert_eq!(workers(&uring), Workers::Auto);
 		}
 	}
 
