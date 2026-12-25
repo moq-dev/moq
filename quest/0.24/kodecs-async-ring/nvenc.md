@@ -35,6 +35,10 @@ Public API: none (`kodecs-nvenc` stays internal to `moq-video`; queue depth stay
 
 - moq-dev/kodecs: a published `kodecs-nvenc` release after `0.6.0` ships the settled async submit/receive ring API (upstream `quest/m2/hw-async-pipeline/nvenc.md`, reconciled with `kodecs-nvenc-api-spike`). Check: `quest/m2/hw-async-pipeline/nvenc.md` is gone from `moq-dev/kodecs`'s `main` and crates.io lists the release.
 
+## Closes
+
+- [#13809](https://github.com/moq-dev/moq/issues/13809)
+
 ## Related
 
-- [Adopt kodecs-vaapi async submit/receive rings in moq-video](/quest/0.24/kodecs-async-ring/vaapi.md) - parallel VA-API backend quest from [#13809](https://github.com/moq-dev/moq/issues/13809); whichever lands second deletes the empty group `README.md` and closes `#13809`
+- [Adopt kodecs-vaapi async submit/receive rings in moq-video](/quest/0.24/kodecs-async-ring/vaapi.md) - parallel VA-API backend quest from [#13809](https://github.com/moq-dev/moq/issues/13809); if this quest lands first, move `## Closes` there instead of closing the issue; whichever lands second closes it and deletes the empty group `README.md`

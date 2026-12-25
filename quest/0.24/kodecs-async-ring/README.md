@@ -10,10 +10,6 @@ Non-goals: adding a public queue-depth configuration API; buffering frames acros
 
 Decided 2026-12-24 (maintainer, `/quest-import` of [moq-dev/moq#13809](https://github.com/moq-dev/moq/issues/13809)): ✅ split into two parallel `[M]` quests (one for VA-API, one for NVENC/NVDEC, each waiting on its own published `kodecs` release), keeping queue depth at 1 and deferring any public queue-depth configuration API (rejected: adding public queue-depth configuration now; closing until `kodecs` ships).
 
-Whichever child quest lands second deletes this empty group README and closes [#13809](https://github.com/moq-dev/moq/issues/13809).
+The NVENC quest owns `## Closes` for [#13809](https://github.com/moq-dev/moq/issues/13809). If it lands first, its PR moves that section to the VA-API quest instead of closing the issue. Whichever lands second closes the issue and deletes this empty group README.
 
 Public API: none. Wire: none.
-
-## Related
-
-- [#13809](https://github.com/moq-dev/moq/issues/13809) - closed when whichever child lands second deletes this empty group README

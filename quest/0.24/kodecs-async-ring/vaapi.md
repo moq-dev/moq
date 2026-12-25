@@ -37,4 +37,4 @@ Public API: none (`kodecs-vaapi` stays internal to `moq-video`; queue depth stay
 
 ## Related
 
-- [Adopt kodecs-nvenc async submit/receive rings in moq-video](/quest/0.24/kodecs-async-ring/nvenc.md) - parallel NVIDIA backend quest from [#13809](https://github.com/moq-dev/moq/issues/13809); whichever lands second deletes the empty group `README.md` and closes `#13809`
+- [Adopt kodecs-nvenc async submit/receive rings in moq-video](/quest/0.24/kodecs-async-ring/nvenc.md) - parallel NVIDIA backend quest from [#13809](https://github.com/moq-dev/moq/issues/13809); it owns `## Closes` and moves it here if it lands first; whichever lands second closes the issue and deletes the empty group `README.md`
