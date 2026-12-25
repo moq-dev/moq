@@ -6,7 +6,7 @@ import * as Moq from "@moq/net";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { rotateDimensions } from "@moq/video";
 import { CatalogProducer, serveCatalog } from "./catalog.ts";
-import { type Identity, identity, type Listing, Publication, type Slot } from "./publication.ts";
+import { end, type Identity, identity, type Listing, Publication, type Slot } from "./publication.ts";
 import type { Kind, Rendition, RenditionInfo } from "./rendition.ts";
 import { makeRendition } from "./rendition-internal.ts";
 import { thumbnail } from "./video/thumbnail.ts";
@@ -637,8 +637,7 @@ export class Broadcast {
 					// cleanly on its last identity, so its subscribers follow the catalog. A producer
 					// still encoding it for them ends it instead.
 					if (entry.track !== entry.slot.outgoing) {
-						entry.track.finish();
-						entry.track.close();
+						void end(entry.track, entry.slot.drain?.(entry.track));
 					}
 					entry.track = undefined;
 				} else if (entry.track && entry.track.closed.peek() !== undefined) {

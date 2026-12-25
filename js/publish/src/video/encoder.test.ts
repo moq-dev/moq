@@ -3334,6 +3334,160 @@ test("ceiling growth updates the served track in place", async () => {
 	}
 });
 
+// Changing a video rendition's codec identity (either an explicit codec change or a resize whose
+// re-probe reports a different codec level string) drains the old encoder's open group whole onto
+// the old track instead of reconfiguring in place, while the restarted encoder begins on the new
+// track under the new identity.
+for (const trigger of ["explicit codec change", "resize changing codec level"] as const) {
+	for (const codec of ["holding a frame", "failing", "stuck"] as const) {
+		test(`${trigger} ends the old track's open group with its codec ${codec}`, async () => {
+			using recording = await installRecording();
+			const originalEncode = RecordingVideoEncoder.prototype.encode;
+			const originalConfigure = RecordingVideoEncoder.prototype.configure;
+			const originalFlush = RecordingVideoEncoder.prototype.flush;
+			const configs = new Map<RecordingVideoEncoder, VideoEncoderConfig[]>();
+			let live: RecordingVideoEncoder | undefined;
+			let held: (() => void) | undefined;
+
+			const support = spyOn(RecordingVideoEncoder, "isConfigSupported").mockImplementation(async (config) => ({
+				supported:
+					config.bitrateMode !== "quantizer" &&
+					(config.codec.startsWith("avc1") ||
+						(trigger === "explicit codec change" && config.codec === "vp8")),
+			}));
+			const configure = spyOn(RecordingVideoEncoder.prototype, "configure").mockImplementation(function (
+				this: RecordingVideoEncoder,
+				config: VideoEncoderConfig,
+			) {
+				const seen = configs.get(this) ?? [];
+				seen.push(config);
+				configs.set(this, seen);
+				originalConfigure.call(this, config);
+			});
+			const encode = spyOn(RecordingVideoEncoder.prototype, "encode").mockImplementation(function (
+				this: RecordingVideoEncoder,
+				frame: VideoFrame,
+				options?: VideoEncoderEncodeOptions,
+			) {
+				if (frame instanceof Frame) {
+					live ??= this;
+					if (this === live && frame.timestamp === 200_000) {
+						held = () => originalEncode.call(this, frame, options);
+						return;
+					}
+				}
+				originalEncode.call(this, frame, options);
+			});
+			const flush = spyOn(RecordingVideoEncoder.prototype, "flush").mockImplementation(async function (
+				this: RecordingVideoEncoder,
+			) {
+				if (this === live) {
+					if (codec === "failing") throw new Error("flush");
+					if (codec === "stuck") await new Promise(() => {});
+					held?.();
+					return;
+				}
+				if (trigger === "resize changing codec level") {
+					const config = configs.get(this)?.at(-1);
+					if (config) {
+						const reported = config.width > 640 ? "avc1.640028" : "avc1.64001f";
+						originalConfigure.call(this, { ...config, codec: reported });
+					}
+				}
+				await originalFlush.call(this);
+			});
+
+			const broadcast = new Broadcast({
+				origin: new Moq.Origin.Producer(),
+				name: Moq.Path.from("codec-change.hang"),
+				thumbnail: false,
+			});
+			const encoder = new Encoder("video", {
+				enabled: true,
+				capture: recording.capture as never,
+				broadcast,
+				config: trigger === "explicit codec change" ? { codec: "avc1" } : undefined,
+			});
+			let firstViewer: Moq.Track.Subscriber | undefined;
+			let secondViewer: Moq.Track.Subscriber | undefined;
+			try {
+				await settle();
+				const net = broadcast.out.active.peek();
+				if (!net) throw new Error("expected a network broadcast");
+				firstViewer = net.track("video").subscribe({ ranges: [{}] });
+				await settle();
+
+				await recording.send(0);
+				await recording.send(100);
+				await recording.send(200);
+				const group = await firstViewer.recvGroup();
+				if (!group) throw new Error("expected the open group");
+				if (!live) throw new Error("expected the live encoder");
+				expect(group.closed.peek()).toBeUndefined();
+
+				if (trigger === "explicit codec change") {
+					encoder.config.set({ codec: "vp8" });
+				} else {
+					recording.capture.out.display.set({ width: 1920, height: 1080 });
+				}
+				await settle();
+
+				const expectedCodec = trigger === "explicit codec change" ? "vp8" : "avc3.640028";
+				expect(encoder.out.catalog.peek()?.codec).toBe(expectedCodec);
+				const catalog = await readCatalog(broadcast);
+				expect(catalog?.video?.renditions.video).toMatchObject({
+					codec: expectedCodec,
+					track: "video/1",
+				});
+
+				// The old VideoEncoder was never reconfigured for the new codec identity.
+				const oldConfigs = configs.get(live) ?? [];
+				expect(oldConfigs.every((c) => c.codec.startsWith("avc1") && c.width <= 640)).toBe(true);
+
+				// The restarted encoder starts cleanly on the new track even if the old codec is stuck.
+				secondViewer = net.track("video/1").subscribe({ ranges: [{}] });
+				await settle();
+				await recording.send(300);
+				const nextGroup = await secondViewer.recvGroup();
+				if (!nextGroup) throw new Error("expected the new track's first group");
+				expect(nextGroup.start).toBe(300_000n);
+				const nextFrame = await nextGroup.readFrame();
+				expect(nextFrame && Moq.Varint.decode(nextFrame.payload)[0]).toBe(300_000);
+
+				if (codec === "stuck") {
+					expect(group.closed.peek()).toBeUndefined();
+					await clock.advance(Container.DELAY_MAX);
+					await settle();
+				}
+
+				if (codec === "holding a frame") {
+					for (let i = 0; i < 3; i++) {
+						const frame = await group.readFrame();
+						expect(frame && Moq.Varint.decode(frame.payload)[0]).toBe(i * 100_000);
+					}
+					expect(await group.readFrame()).toBeUndefined();
+					expect(group.end).toBe(300_000n);
+					expect(await firstViewer.recvGroup()).toBeUndefined();
+					expect(await firstViewer.finished()).toBeDefined();
+				} else {
+					expect(group.closed.peek()).toBeInstanceOf(Error);
+					expect(group.end).toBeUndefined();
+				}
+			} finally {
+				firstViewer?.close();
+				secondViewer?.close();
+				encoder.close();
+				broadcast.close();
+				support.mockRestore();
+				configure.mockRestore();
+				encode.mockRestore();
+				flush.mockRestore();
+				await settle();
+			}
+		});
+	}
+}
+
 test("device thumbnails sample only on a join or a due refresh", async () => {
 	using recording = await installRecording();
 	const original = Object.getOwnPropertyDescriptor(globalThis, "OffscreenCanvas");

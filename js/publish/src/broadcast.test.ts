@@ -1347,3 +1347,54 @@ test("a new network broadcast starts each rendition's slot over", async () => {
 
 	broadcast.close();
 });
+
+// Renaming a track for a new identity drains the old track via `slot.drain` before finishing and
+// closing it, bounded by `Container.DELAY_MAX`, while handing out the replacement track right away.
+test("a renamed track waits for slot.drain before closing", async () => {
+	const broadcast = new Broadcast({ origin: new Origin.Producer(), name: Path.from("drain-rename.hang") });
+	const video = broadcast.video("video");
+	video.config.set(videoConfig);
+	await settle();
+
+	const first = video.track.peek();
+	const slot = video.slot.peek();
+	if (!first || !slot) throw new Error("expected a served rendition");
+
+	const draining = Promise.withResolvers<void>();
+	const drained: Track.Producer[] = [];
+	slot.drain = (ending, taken) => {
+		if (ending !== first || taken) return;
+		drained.push(ending);
+		return draining.promise;
+	};
+
+	video.config.set({ ...videoConfig, codec: "vp8" });
+	await settle();
+
+	expect(drained).toEqual([first]);
+	expect(video.track.peek()?.name).toBe("video/1");
+	expect(first.closed.peek()).toBeUndefined();
+
+	draining.resolve();
+	await settle();
+	expect(first.closed.peek()).toBeNull();
+
+	// A stuck drain still retires the old track after `Container.DELAY_MAX`.
+	const second = video.track.peek();
+	if (!second) throw new Error("expected replacement track");
+	slot.drain = (ending, taken) => {
+		if (ending !== second || taken) return;
+		return new Promise(() => {});
+	};
+
+	video.config.set({ ...videoConfig, codec: "vp9" });
+	await settle();
+	expect(video.track.peek()?.name).toBe("video/2");
+	expect(second.closed.peek()).toBeUndefined();
+
+	await clock.advance(Container.DELAY_MAX);
+	await settle();
+	expect(second.closed.peek()).toBeNull();
+
+	broadcast.close();
+});

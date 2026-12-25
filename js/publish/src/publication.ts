@@ -269,8 +269,8 @@ async function bounded(drained: Promise<void>): Promise<boolean> {
 	return late;
 }
 
-// End `track` for good, once its producer ended its open group whole.
-async function end(track: Moq.Track.Producer, drained: Promise<void> | undefined): Promise<void> {
+/** @internal End `track` for good, once its producer ended its open group whole. */
+export async function end(track: Moq.Track.Producer, drained: Promise<void> | undefined): Promise<void> {
 	if (drained !== undefined) await bounded(drained);
 	retire(track);
 }

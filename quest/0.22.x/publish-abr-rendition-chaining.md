@@ -96,4 +96,3 @@ Public API: additive `Video.Rung`, `Video.Encoder.rung()`, optional `EncoderProp
 ## Related
 
 - [Adapt publisher encoder bitrate from LISTEN/PUBLISH feedback](/quest/0.23/feedback-bitrate-adaptation.md) - sole-viewer feedback bitrate adaptation (orthogonal to multi-viewer simulcast rung chaining)
-- [Drain old video track whole on codec identity change](/quest/0.22.0/publish-video-codec-change-drain.md) - also edits `js/publish/src/video/encoder.ts` and `js/publish/src/broadcast.ts`

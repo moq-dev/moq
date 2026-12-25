@@ -531,7 +531,11 @@ export class Encoder {
 			const live = effect.get(this.#live);
 			if (!live) return;
 			const scale = live.detected.scale;
-			return { config: scale ? { ...live.config, bitrate: undefined } : live.config, scale };
+			return {
+				config: scale ? { ...live.config, bitrate: undefined } : live.config,
+				scale,
+				reported: live.detected.reported,
+			};
 		});
 
 		effect.spawn(async () => {
@@ -575,6 +579,10 @@ export class Encoder {
 			// What the encoder was last configured with. The resolved config clears on disable, before
 			// the black keyframe below is encoded.
 			let configured: VideoEncoderConfig | undefined;
+			// The catalog codec string this encoder serves. A change moves the rendition to a fresh track,
+			// so this encoder stops reconfiguring and drains its last group whole on the old track instead.
+			let codec: string | undefined;
+			let retiring = false;
 			// Set when the size changed, so the next frame opens a group whose keyframe carries it.
 			let resized = false;
 			const configure = (config: VideoEncoderConfig) => {
@@ -588,7 +596,11 @@ export class Encoder {
 			effect.run((effect) => {
 				const current = effect.get(settings);
 				if (!current) return;
-				const { config, scale } = current;
+				const { config, scale, reported } = current;
+				if (retiring || (codec !== undefined && codec !== reported)) {
+					retiring = true;
+					return;
+				}
 
 				const bitrate = this.#live.peek()?.rate;
 				if (!scale && (bitrate === undefined || bitrate === 0)) {
@@ -602,6 +614,7 @@ export class Encoder {
 					this.#abort(error, track);
 					return;
 				}
+				codec = reported;
 				// A new size keeps the control, whose estimates follow the next few frames.
 				if (!scale) quantizer = undefined;
 				else if (quantizer?.scale.codec !== scale.codec || quantizer.scale.max !== scale.max) {
@@ -638,7 +651,7 @@ export class Encoder {
 
 						// Ours now: every path below has to close it.
 						try {
-							if (effect.abort.aborted) break;
+							if (effect.abort.aborted || retiring) break;
 							const live = this.#live.peek();
 							const bitrate = live?.rate ?? budget;
 							const granted = live !== undefined && bitrate < live.config.bitrate;
