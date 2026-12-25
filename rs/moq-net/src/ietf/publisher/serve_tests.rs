@@ -3713,7 +3713,11 @@ async fn a_historical_update_fill_keeps_the_live_bounds() {
 		}
 		h.track.finish_shared().unwrap();
 		serving.await.unwrap();
-		assert_eq!(occurrences(&h.log, b"history"), 0, "the historical fill is refused");
+		assert_eq!(
+			occurrences(&h.log, b"history"),
+			1,
+			"the fill serves the group it holds past the one it never did"
+		);
 		assert_eq!(occurrences(&h.log, b"excluded"), 0, "the live floor stays at group 4");
 		assert_eq!(
 			occurrences(&h.log, b"later-current"),
@@ -5383,15 +5387,25 @@ fn fetch_answer_tail(
 		"{version}: not a FETCH_OK"
 	);
 	let ok = ietf::FetchOk::decode(&mut buf, version).unwrap();
+	let (objects, tail) = fetch_entries(&mut buf, version, order);
+	(ok, objects, tail)
+}
+
+/// Decode a fetch stream from its type, as [`fetch_answer_tail`] does past the answer.
+fn fetch_entries(
+	buf: &mut Decoder<'_>,
+	version: Version,
+	order: GroupOrder,
+) -> (Vec<(u64, u64, String)>, Option<bool>) {
 	assert_eq!(buf.varint().unwrap(), FetchHeader::TYPE);
-	assert_eq!(FetchHeader::decode(&mut buf, version).unwrap().request_id, FETCH_ID);
+	assert_eq!(FetchHeader::decode(buf, version).unwrap().request_id, FETCH_ID);
 
 	let mut objects = Vec::new();
 	let mut prior: Option<(u64, u64)> = None;
 	let mut tail = None;
 	while !buf.is_empty() {
 		let (group, object) = {
-			let (group, object) = match ietf::FetchObject::decode(&mut buf, version).unwrap() {
+			let (group, object) = match ietf::FetchObject::decode(buf, version).unwrap() {
 				ietf::FetchObject::Object { group, object, .. } => (group, object),
 				ietf::FetchObject::EndOfGroup { track } => {
 					// End of Track ends the stream; End of Group only its group.
@@ -5434,7 +5448,7 @@ fn fetch_answer_tail(
 		objects.push((group, object, payload));
 		prior = Some((group, object));
 	}
-	(ok, objects, tail)
+	(objects, tail)
 }
 
 /// The `(group, object, payload)` a range of two-frame groups holds.
@@ -10007,4 +10021,85 @@ async fn lost_history_ends_a_subscription_once_its_groups_drain() {
 	);
 	assert_eq!(occurrences(&log, b"whole"), 1);
 	assert_eq!(log.resets(), Vec::<u32>::new());
+}
+
+/// A fill marks each group it lost and serves every one it holds, down to one that lost its
+/// last group or all of them. A standalone FETCH of the same range is still refused, since
+/// its requester can act on that.
+#[kio::test]
+async fn a_fill_marks_the_groups_it_lost() {
+	const UNKNOWN: &str = "end of range 0x10c";
+	for version in [Version::Draft20, Version::Draft22, Version::Draft23] {
+		// The keys lost of groups 0 to 3, whether the fill ends inside group 3, as at Largest
+		// Object, and the `(group, what)` each entry of the fill is then.
+		for (lost, capped, expected) in [
+			(
+				vec![1],
+				false,
+				vec![(0, "frame"), (1, UNKNOWN), (2, "frame"), (3, "frame")],
+			),
+			(
+				vec![1],
+				true,
+				vec![(0, "frame"), (1, UNKNOWN), (2, "frame"), (3, "frame")],
+			),
+			(
+				vec![0, 2],
+				false,
+				vec![(0, UNKNOWN), (1, "frame"), (2, UNKNOWN), (3, "frame")],
+			),
+			(vec![2, 3], false, vec![(0, "frame"), (1, "frame"), (3, UNKNOWN)]),
+			(
+				vec![3],
+				true,
+				vec![(0, "frame"), (1, "frame"), (2, "frame"), (3, UNKNOWN)],
+			),
+			(vec![0, 1, 2, 3], false, vec![(3, UNKNOWN)]),
+		] {
+			let name = format!("{version} lost={lost:?} capped={capped}");
+			let h = serve(version);
+			for key in 0..=3 {
+				let mut group = h.track.create_empty(group::Info { start: key }).unwrap();
+				group
+					.write_frame(Frame::new(group.key_time(), b"frame".as_slice()))
+					.unwrap();
+				match lost.contains(&key) {
+					true => group.abort(),
+					false => drop(group.finish().unwrap()),
+				}
+			}
+			let ranking = Ranking {
+				queue: h.publisher.priority.clone(),
+				group: None,
+				request_id: FETCH_ID,
+				priority: kio::Producer::new(PRIORITY).consume(),
+				publisher: 0,
+				order: Order::Descending,
+			};
+			let start = Location { group: 0, object: 0 };
+			let fill = FillServe::Range {
+				start,
+				last: 3,
+				until: capped.then_some(1),
+			};
+			h.publisher
+				.run_fill(fill, &ranking, h.track.consume(), &AtomicU64::new(0), FETCH_ID)
+				.await;
+			assert!(h.log.resets().is_empty(), "{name}: the fill was reset");
+			let wire = bytes::Bytes::from(h.log.writes.lock().unwrap().clone());
+			let entries = fetch_entries(&mut Decoder::new(&wire, version.into()), version, GroupOrder::Ascending).0;
+			let entries: Vec<_> = (entries.iter())
+				.map(|(group, _, what)| (*group, what.as_str()))
+				.collect();
+			assert_eq!(entries, expected, "{name}");
+
+			let last = Location { group: 3, object: 0 };
+			let wire = standalone_fetch(&h, start, last, GroupOrder::Ascending).await;
+			assert_eq!(
+				Decoder::new(&wire, version.into()).varint().unwrap(),
+				ietf::RequestError::ID,
+				"{name}: a range FETCH is refused"
+			);
+		}
+	}
 }

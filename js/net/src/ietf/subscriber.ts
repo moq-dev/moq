@@ -58,9 +58,11 @@ import * as Namespace from "./namespace.ts";
 import {
 	decodeFetchObject,
 	decodeObjectProperties,
+	EndOfRange,
 	EndOfTrackProperties,
 	Frame,
 	type Group as GroupMessage,
+	hasGroupEnd,
 	ObjectIdGap,
 	objectDeltaBias,
 	objectTime,
@@ -2405,7 +2407,14 @@ export class Subscriber {
 				}
 
 				if (object.kind === "endOfRange") {
-					throw new JoinUnsupported("a head with an End of Range cannot be stitched");
+					// Draft-23 spells a later entry's group against the prior one (section 11.4.2.1).
+					const group = !first && hasGroupEnd(version) ? join.key + object.group : object.group;
+					// A suffix never produced leaves the head whole, and nothing to follow in its group.
+					// Any other range leaves it with a hole. Mirrors the Rust `RunFill::end_range`.
+					if (first || ended || group !== join.key || object.reason !== EndOfRange.NonExistent)
+						throw new JoinUnsupported("the head is missing objects");
+					ended = true;
+					continue;
 				}
 				// A fill ends where its subscription starts, which then says where the group ends.
 				if (object.kind === "endOfGroup") {

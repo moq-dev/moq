@@ -314,7 +314,8 @@ impl PrepareFetch {
 			},
 			false => self.range,
 		};
-		let below = RangeSource::new(track, range.start.group..last, self.priority, self.compression)?;
+		let groups = range.start.group..last;
+		let below = RangeSource::new(track, groups, self.priority, self.compression, Missing::Refuse)?;
 		Ok((info, range, below, group))
 	}
 
@@ -895,11 +896,22 @@ fn tail_skipped(track: &track::Consumer, next: u64, end: u64) -> bool {
 			.is_some_and(|after| after - next <= track.skipped_below(after))
 }
 
+/// What a range does about a group that neither the cache nor any source can serve.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Missing {
+	/// Refuse the range: a FETCH answers with an error the requester can act on.
+	Refuse,
+	/// Serve the rest, with the group marked unknown on the stream: a subscription's fill has
+	/// no answer to refuse with, and its live cursor already passed the groups it covers.
+	Mark,
+}
+
 /// Where a range FETCH's groups below its last come from. Each is read only once the stream
 /// wrote the one before it, so a FETCH holds one group at a time however wide its range.
 enum RangeSource {
-	/// The cache held every group of the range when it was answered, each peeked as the
-	/// stream reaches it: an idle copy's history read waits on a resume this does not need.
+	/// The cache held every group of the range when it was answered, or nothing can fill the
+	/// ones it misses, each peeked as the stream reaches it: an idle copy's history read
+	/// waits on a resume this does not need.
 	Cached {
 		track: track::Consumer,
 		compression: bool,
@@ -911,12 +923,14 @@ enum RangeSource {
 
 impl RangeSource {
 	/// The source of the groups in `groups`, or `None` when there are none to read. A copy
-	/// with no source to fill a miss from answers only a range it holds whole.
+	/// with no source to fill a miss from answers a range it does not hold whole as `missing`
+	/// says.
 	fn new(
 		track: &track::Consumer,
 		groups: std::ops::Range<u64>,
 		priority: i8,
 		compression: bool,
+		missing: Missing,
 	) -> Result<Option<Self>, Error> {
 		if groups.is_empty() {
 			return Ok(None);
@@ -932,13 +946,15 @@ impl RangeSource {
 			}
 			next = key + 1;
 		}
-		if whole && groups.end - next <= track.skipped_below(groups.end) {
+		whole &= groups.end - next <= track.skipped_below(groups.end);
+		let sourced = track.has_range_source();
+		if whole || (!sourced && missing == Missing::Mark) {
 			return Ok(Some(Self::Cached {
 				track: track.clone(),
 				compression,
 			}));
 		}
-		if !track.has_range_source() {
+		if !sourced {
 			return Err(Error::Stream(StreamError::NotSupported));
 		}
 		let subscription = track::Subscription {
@@ -3162,13 +3178,18 @@ impl RunFill {
 			true => Ok(FindLast::whole(&self.track, last, priority, flate)),
 			false => FindLast::new(&self.track, asked, priority, flate, None),
 		};
-		let mut find: FindLast = match found_last {
-			Ok(find) => find,
-			Err(err) => return self.fail(writer, err),
-		};
-		let found = wait!(Fetch => find.poll(waiter, &self.track));
-		let (last, compressed): (u64, group::Consumer) = match found {
-			Ok((_, key, group)) => (key, group),
+		let mut find: Result<FindLast, Error> = found_last;
+		let found = wait!(Fetch => match find {
+			Ok(find) => find.poll(waiter, &self.track),
+			Err(err) => Poll::Ready(Err(err.clone())),
+		});
+		let (last, compressed): (u64, Option<group::Consumer>) = match found {
+			Ok((_, key, group)) => (key, Some(group)),
+			// Its last group is lost, which costs a wider fill only that group.
+			Err(err) if start.group < asked.end.group => {
+				tracing::debug!(%err, fill = %self.request_id, "fill is missing its last group");
+				(asked.end.group, None)
+			}
 			Err(err) => return self.fail(writer, err),
 		};
 		// Keys past the last group reached were never produced, so it is read whole.
@@ -3187,14 +3208,18 @@ impl RunFill {
 		// A whole group read to its end is known to end there (draft-23 section 3.2.2).
 		let tail = (ietf::FetchObject::has_group_end(publisher.version) && until.is_none())
 			.then_some(ietf::FetchObject::EndOfGroup { track: false });
-		let started =
-			FetchGroupWrite::new(compressed, last, slice, publisher.version, publisher_priority).and_then(|write| {
-				let below = RangeSource::new(&self.track, start.group..last, priority, flate)?;
+		let started = compressed
+			.map(|group| FetchGroupWrite::new(group, last, slice, publisher.version, publisher_priority))
+			.transpose()
+			.and_then(|write| {
+				let write = write.map(|write| write.ending(tail));
+				let groups = start.group..FetchRangeWrite::below_end(range, write.as_ref());
+				let below = RangeSource::new(&self.track, groups, priority, flate, Missing::Mark)?;
 				Ok(FetchRangeWrite::new(
 					&self.track,
 					range,
 					below,
-					write.ending(tail),
+					write,
 					publisher.version,
 					publisher_priority,
 				))
@@ -5570,7 +5595,7 @@ impl FetchOpen {
 			Ok(write) => write.ending(tail),
 			Err(err) => return self.reject(&err, &err.to_string()),
 		};
-		let write = FetchRangeWrite::new(&track, range, below, last, version, priority);
+		let write = FetchRangeWrite::new(&track, range, below, Some(last), version, priority);
 
 		// FETCH_OK through draft-22, never REQUEST_OK: section 5.2 allows exactly one FETCH_OK
 		// or REQUEST_ERROR in answer to a FETCH, and REQUEST_OK's own definition lists the
@@ -5896,8 +5921,8 @@ struct FetchRespond {
 
 /// Writes a range's groups in order on its one FETCH stream, reading each from its source
 /// only once the one before it is written, and the settled last group after them. Keys
-/// between two groups are marked with an End of Range: never produced when the track
-/// proves it, else unknown.
+/// between two groups, and at the end of a fill that lost its last, are marked with an End
+/// of Range: never produced when the track proves it, else unknown.
 struct FetchRangeWrite {
 	track: track::Consumer,
 	range: FetchRange,
@@ -5906,9 +5931,12 @@ struct FetchRangeWrite {
 	below: Option<RangeSource>,
 	/// The first key the stream has not accounted for.
 	next: u64,
-	/// The range's last group, written once every group below it is.
+	/// The first key `below` does not serve.
+	below_end: u64,
+	/// The range's last group, written once every group below it is. A fill that lost it has none.
 	last: Option<FetchGroupWrite>,
-	last_key: u64,
+	/// The first key past the range.
+	end: u64,
 	/// The group being written, or once the range is written, the last.
 	current: Option<FetchGroupWrite>,
 	/// The group of the stream's prior entry, which the next one's Group ID counts from.
@@ -5923,7 +5951,7 @@ impl FetchRangeWrite {
 		track: &track::Consumer,
 		range: FetchRange,
 		below: Option<RangeSource>,
-		last: FetchGroupWrite,
+		last: Option<FetchGroupWrite>,
 		version: Version,
 		priority: u8,
 	) -> Self {
@@ -5934,10 +5962,22 @@ impl FetchRangeWrite {
 			priority,
 			below,
 			next: range.start.group,
-			last_key: last.key,
-			last: Some(last),
+			below_end: Self::below_end(range, last.as_ref()),
+			end: range.end.group.saturating_add(1),
+			last,
 			current: None,
 			prior: None,
+		}
+	}
+
+	/// The first key of `range` its source does not serve: the settled `last` group, or without
+	/// one the end of the range, but never a group the range cuts short, which a source would
+	/// serve whole.
+	fn below_end(range: FetchRange, last: Option<&FetchGroupWrite>) -> u64 {
+		match last {
+			Some(last) => last.key,
+			None if range.end.object > 0 => range.end.group,
+			None => range.end.group.saturating_add(1),
 		}
 	}
 
@@ -5986,7 +6026,7 @@ impl FetchRangeWrite {
 		loop {
 			if let Some(write) = &mut self.current {
 				ready!(write.poll(waiter, stream))?;
-				if self.last.is_none() {
+				if self.next >= self.end {
 					return Poll::Ready(Ok(()));
 				}
 				// A group that wrote no object leaves the prior entry where it was.
@@ -6001,7 +6041,7 @@ impl FetchRangeWrite {
 					if stream.poll_closed(waiter).is_ready() {
 						return Poll::Ready(Err(Error::Stream(StreamError::Cancel)));
 					}
-					ready!(below.poll_next(waiter, self.next, self.last_key))?
+					ready!(below.poll_next(waiter, self.next, self.below_end))?
 				}
 				None => None,
 			};
@@ -6019,9 +6059,14 @@ impl FetchRangeWrite {
 				}
 				None => {
 					self.below = None;
-					self.mark(stream, self.last_key)?;
-					self.next = self.last_key + 1;
-					self.last.take().expect("the last group is written once")
+					let Some(last) = self.last.take() else {
+						self.mark(stream, self.end)?;
+						ready!(stream.poll_flush(waiter))?;
+						return Poll::Ready(Ok(()));
+					};
+					self.mark(stream, last.key)?;
+					self.next = self.end;
+					last
 				}
 			};
 			write.previous_group = self.prior;

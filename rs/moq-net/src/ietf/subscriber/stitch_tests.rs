@@ -3706,3 +3706,187 @@ async fn a_rejoin_gets_a_group_its_cancelled_join_left_behind() {
 		}
 	}
 }
+
+/// One entry of a scripted fill, by absolute Location.
+#[derive(Clone, Copy)]
+enum FillEntry {
+	Object(u64, u64),
+	/// An End of Range, its Locations never produced when the flag is set.
+	Range(u64, u64, bool),
+}
+
+/// Object ID through the end of a group, as our publisher spells an End of Range.
+const WHOLE: u64 = (1 << 62) - 1;
+
+fn fill_entries(version: Version, entries: &[FillEntry]) -> Vec<u8> {
+	let mut buf = Vec::new();
+	let mut prior: Option<(u64, u64)> = None;
+	// Nothing carries over from an End of Range, so the object after one spells every field.
+	let mut inherits = false;
+	for &entry in entries {
+		let w = &mut Encoder::new(&mut buf, version.into());
+		match entry {
+			FillEntry::Object(group, object) => {
+				let same = prior.is_some_and(|(prior, _)| prior == group);
+				ietf::FetchObject::Object {
+					subgroup: ietf::FetchSubgroup::Zero,
+					group: (!same).then(|| prior.map_or(group, |(prior, _)| group - prior - 1)),
+					object: (!same).then_some(object),
+					priority: (!inherits).then_some(128),
+					properties: None,
+				}
+				.encode(w, version)
+				.unwrap();
+				w.varint(1u64).unwrap();
+				buf.push(7);
+				prior = Some((group, object));
+				inherits = true;
+			}
+			FillEntry::Range(group, object, nonexistent) => {
+				let delta = prior.filter(|_| ietf::FetchObject::has_group_end(version));
+				let (wire_group, wire_object) = match delta {
+					Some((prior, id)) if prior == group => (0, object - id - 1),
+					Some((prior, _)) => (group - prior, object),
+					None => (group, object),
+				};
+				ietf::FetchObject::EndOfRange {
+					reason: match nonexistent {
+						true => ietf::FetchObject::END_OF_NON_EXISTENT_RANGE,
+						false => ietf::FetchObject::END_OF_UNKNOWN_RANGE,
+					},
+					group: wire_group,
+					object: wire_object,
+				}
+				.encode(w, version)
+				.unwrap();
+				prior = Some((group, object));
+				inherits = false;
+			}
+		}
+	}
+	buf
+}
+
+/// What a widening's fill of groups 0 to 4 left an ordered reader of them: each group it
+/// reads, and each run it is told is gone and why, which a skip never is. The fill's own result comes with it.
+async fn widened(version: Version, wire: Vec<u8>) -> (Result<Fill, Error>, Vec<String>) {
+	let mut run = GroupFetchRun::new(version, wire).await;
+	let mut fill = RunFill::new(version, None, true, 0..5);
+	let filled = kio::wait(|waiter| fill.poll(waiter, &mut run.stream, &mut run.track)).await;
+	let range = track::Range::from(track::Start::Time(0)).with_end(4);
+	let mut reader = run
+		.track
+		.subscribe(track::Subscription::default().with_ranges([range]))
+		.ordered();
+	let mut items = Vec::new();
+	while let Poll::Ready(Ok(Some(item))) = reader.poll_next_item(&kio::Waiter::noop()) {
+		items.push(match item {
+			track::Item::Group(group) => format!("{}", group.start),
+			track::Item::Gap { range, error, .. } => format!("{range:?} {error:?}"),
+		});
+	}
+	(filled, items)
+}
+
+const FILL_DRAFTS: [Version; 3] = [Version::Draft20, Version::Draft22, Version::Draft23];
+
+/// A fill's End of Range settles the groups it covers, and those after it still arrive.
+#[kio::test]
+async fn a_fill_reports_the_groups_an_end_of_range_covers() {
+	use FillEntry::{Object, Range};
+	for version in FILL_DRAFTS {
+		for (entries, expected) in [
+			// Between two groups, and before the first.
+			(
+				vec![
+					Object(0, 0),
+					Range(1, WHOLE, false),
+					Object(2, 0),
+					Object(3, 0),
+					Object(4, 0),
+				],
+				vec!["0", "1..2 Stream(NotFound)", "2", "3", "4"],
+			),
+			(
+				vec![Range(1, WHOLE, false), Object(2, 0), Object(3, 0), Object(4, 0)],
+				vec!["0..2 Stream(NotFound)", "2", "3", "4"],
+			),
+			// Of two runs side by side, a reader is told only of the unknown one.
+			(
+				vec![
+					Object(0, 0),
+					Range(1, WHOLE, true),
+					Range(2, WHOLE, false),
+					Object(3, 0),
+					Object(4, 0),
+				],
+				vec!["0", "2..3 Stream(NotFound)", "3", "4"],
+			),
+			// At the end, and over everything.
+			(
+				vec![Object(0, 0), Object(1, 0), Object(2, 0), Range(4, WHOLE, false)],
+				vec!["0", "1", "2", "3..5 Stream(NotFound)"],
+			),
+			(vec![Range(4, WHOLE, false)], vec!["0..5 Stream(NotFound)"]),
+			// Within a group, a suffix never produced keeps it.
+			(
+				vec![
+					Object(0, 0),
+					Range(0, WHOLE, true),
+					Object(1, 0),
+					Object(2, 0),
+					Object(3, 0),
+					Object(4, 0),
+				],
+				vec!["0", "1", "2", "3", "4"],
+			),
+			// One naming groups past those asked for reports only what was asked.
+			(
+				vec![Object(0, 0), Range(1 << 40, WHOLE, false)],
+				vec!["0", "1..5 Stream(NotFound)"],
+			),
+		] {
+			let (filled, items) = widened(version, fill_entries(version, &entries)).await;
+			assert!(filled.is_ok(), "{version}: {:?}", filled.err());
+			assert_eq!(items, expected, "{version}");
+		}
+	}
+}
+
+/// A group cut short by an unknown suffix is let go, and the ones after it still arrive.
+#[kio::test]
+async fn a_fill_drops_a_group_with_an_unknown_suffix() {
+	use FillEntry::{Object, Range};
+	for version in FILL_DRAFTS {
+		let entries = [
+			Object(0, 0),
+			Object(1, 0),
+			Range(1, WHOLE, false),
+			Object(2, 0),
+			Object(3, 0),
+			Object(4, 0),
+		];
+		let (filled, items) = widened(version, fill_entries(version, &entries)).await;
+		assert!(filled.is_ok(), "{version}: {:?}", filled.err());
+		assert!(!items.contains(&"1".to_owned()), "{version}: {items:?}");
+		for key in ["0", "2", "3", "4"] {
+			assert!(items.contains(&key.to_owned()), "{version}: {items:?}");
+		}
+	}
+}
+
+/// A fill that fails reports every group it had not brought, so none waits on it.
+#[kio::test]
+async fn a_failed_fill_reports_the_groups_it_owed() {
+	use FillEntry::Object;
+	for version in FILL_DRAFTS {
+		// The stream ends partway through an entry after group 2.
+		let mut wire = fill_entries(version, &[Object(0, 0), Object(2, 0)]);
+		wire.push(ietf::FetchObject::END_OF_UNKNOWN_RANGE.to_be_bytes()[7]);
+		let (filled, items) = widened(version, wire).await;
+		assert!(filled.is_err(), "{version}");
+		assert_eq!(items.first().map(String::as_str), Some("0"), "{version}: {items:?}");
+		assert!(items.iter().any(|item| item.starts_with("1..")), "{version}: {items:?}");
+		assert!(items.iter().any(|item| item.contains("..5 ")), "{version}: {items:?}");
+	}
+}

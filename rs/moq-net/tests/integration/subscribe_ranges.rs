@@ -286,7 +286,15 @@ async fn range_fixture_version(version: &str, relay: bool) -> RangeFixture {
 }
 
 async fn range_fixture_history(version: &str, relay: bool, history: u64) -> RangeFixture {
-	let publisher = produce_origin(1);
+	range_fixture_from(produce_origin(1), version, relay, history).await
+}
+
+async fn range_fixture_from(
+	publisher: moq_net::origin::Producer,
+	version: &str,
+	relay: bool,
+	history: u64,
+) -> RangeFixture {
 	let broadcast = publisher
 		.route("ranges", moq_net::origin::RouteOptions::hidden())
 		.unwrap();
@@ -1040,6 +1048,98 @@ async fn a_range_moved_past_its_end_leaves_history_alone() {
 			assert_eq!(got, [Some(4), Some(5)], "{version} relay={relay}");
 		}
 	}
+}
+
+/// How the publisher lost a group of its history.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Lost {
+	Aborted,
+	Evicted,
+}
+
+/// Widening a bounded range over history the publisher lost some of delivers every group it
+/// still holds, wherever in the range the lost one sits.
+#[kio::test]
+async fn widening_over_a_lost_group_delivers_the_rest() {
+	const LAST: u64 = 4;
+	let mut failures = Vec::new();
+	for version in TRANSPORT {
+		for relay in [false, true] {
+			for loss in [Lost::Aborted, Lost::Evicted] {
+				for (lost, first, wide) in [
+					// Inside the widened history.
+					(1, 3..5, 0..5),
+					// At its start.
+					(0, 3..5, 0..5),
+					// The newest group of a range ending below the track's.
+					(3, 1..3, 0..4),
+					// The newest group of the track.
+					(4, 2..4, 0..5),
+				] {
+					let name = format!("{version} relay={relay} {loss:?} {lost} of {wide:?}");
+					let pool = cache::Pool::new(cache::Config::default().with_expiry(cache::DEFAULT_EXPIRY));
+					let mut config = moq_net::origin::Config::new(std::num::NonZeroU64::new(1).unwrap());
+					config.pool = pool;
+					config.proxy = true;
+					let (publisher, driver) = moq_net::origin::Producer::new(config);
+					support::harness::spawn(driver);
+					let fixture = range_fixture_from(publisher, version, relay, 0).await;
+					// Gone before the read, or a miss would be asked of it rather than named.
+					let writer = fixture.track.requests();
+					let create = |key| {
+						writer
+							.create_group(Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice()))
+							.unwrap()
+					};
+					let group = create(lost);
+					let mut newest = None;
+					match loss {
+						Lost::Aborted => group.abort(),
+						// The cache never expires a track's newest group.
+						Lost::Evicted if lost == LAST => continue,
+						Lost::Evicted => {
+							group.finish().unwrap();
+							create(LAST).finish().unwrap();
+							newest = Some(LAST);
+							kio::clock::sleep(cache::DEFAULT_EXPIRY * 3).await;
+							assert!(!writer.has_group(lost), "{name}: still held");
+						}
+					}
+					for key in (0..=LAST).filter(|key| *key != lost && Some(*key) != newest) {
+						create(key).finish().unwrap();
+					}
+					drop(writer);
+
+					let bounded = |range| Subscription::default().with_ranges([keys(range)]).with_max(None);
+					let mut reader = subscribe(&fixture.remote, bounded(first.clone())).await;
+					let held =
+						|range: &std::ops::Range<u64>| range.clone().filter(|key| *key != lost).collect::<Vec<_>>();
+					let mut got = Vec::new();
+					for _ in held(&first) {
+						got.extend(next(&mut reader).await);
+					}
+					got.sort_unstable();
+					assert_eq!(got, held(&first), "{name}: before widening");
+
+					reader.update(bounded(wide.clone())).unwrap();
+					while got.len() < held(&wide).len() {
+						let Some(key) = next(&mut reader).await else { break };
+						got.push(key);
+					}
+					// The read ends once the lost group is accounted for, rather than waiting on it. The
+					// track's newest may yet be produced again, and draft-18 has no fill to say the
+					// last group asked for is lost.
+					let told = lost != LAST && (lost != wide.end - 1 || *version != "moq-transport-18");
+					let ended = matches!(kio::clock::timeout(TIMEOUT, reader.recv_group()).await, Ok(Ok(None)));
+					got.sort_unstable();
+					if got != held(&wide) || (told && !ended) {
+						failures.push(format!("{name}: {got:?} ended={ended}"));
+					}
+				}
+			}
+		}
+	}
+	assert!(failures.is_empty(), "{failures:#?}");
 }
 
 over_a_link!(

@@ -18,7 +18,15 @@ import * as track from "../track.ts";
 import { wireOf } from "../wire.ts";
 import { Fetch, FetchOk } from "./fetch.ts";
 import { Join } from "./join.ts";
-import { decodeFetchObject, FetchFrame, type GroupFlags, Group as GroupMessage } from "./object.ts";
+import {
+	decodeFetchObject,
+	EndOfRange,
+	FetchEndOfRange,
+	FetchFrame,
+	type GroupFlags,
+	Group as GroupMessage,
+	hasGroupEnd,
+} from "./object.ts";
 import type { MessageLocation } from "./parameters.ts";
 import { PublishDone, PublishDoneStatus } from "./publish.ts";
 import { RequestError } from "./request.ts";
@@ -538,6 +546,46 @@ for (const version of VERSIONS) {
 		const group = await consumer.ordered().nextGroup();
 		expect(group?.start).toBe(GROUP);
 		expect(await frames(group)).toEqual(["h0", "h1", "t2"]);
+	});
+
+	/** A fill's objects 0 and 1, then an End of Range through the rest of its group. */
+	const ranged = (requestId: bigint, reason: EndOfRange) =>
+		Writer.collect(version, async (w) => {
+			await w.u62(requestId);
+			for (const [object, payload] of ["h0", "h1"].entries())
+				await new FetchFrame({ payload: text(payload), priority: 0 }).encode(
+					w,
+					{ group: GROUP, object, first: object === 0 },
+					version,
+				);
+			const object = (1n << 62n) - 1n;
+			// Draft-23 counts it from the prior object: the same group, past object 1.
+			const at = hasGroupEnd(version) ? { group: 0n, object: object - 2n } : { group: GROUP, object };
+			await new FetchEndOfRange({ reason, ...at }).encode(w, version);
+		});
+
+	test(`${versionName(version)}: a fill whose suffix was never produced keeps its head`, async () => {
+		const { subscriber, consumer, subscribe, answer } = await subscribed(version);
+		await answer({ groupId: GROUP, objectId: 1n });
+		const bytes = await ranged(subscribe.requestId, EndOfRange.NonExistent);
+		await subscriber.handleFetch(new Reader(undefined, bytes, version));
+		await subscriber.handleGroup(...liveStream(GROUP, 2, ["t2"], version));
+
+		const group = await consumer.ordered().nextGroup();
+		expect(group?.start).toBe(GROUP);
+		expect(await frames(group)).toEqual(["h0", "h1", "t2"]);
+	});
+
+	test(`${versionName(version)}: a fill missing objects of its group joins at the next one`, async () => {
+		const { subscriber, consumer, subscribe, answer } = await subscribed(version);
+		await answer({ groupId: GROUP, objectId: 1n });
+		const bytes = await ranged(subscribe.requestId, EndOfRange.Unknown);
+		await subscriber.handleFetch(new Reader(undefined, bytes, version));
+		await subscriber.handleGroup(...liveStream(GROUP + 1n, 0, ["n0"], version));
+
+		const group = await consumer.ordered().nextGroup();
+		expect(group?.start).toBe(GROUP + 1n);
+		expect(await frames(group)).toEqual(["n0"]);
 	});
 
 	test(`${versionName(version)}: a fill that overtakes SUBSCRIBE_OK waits for it`, async () => {

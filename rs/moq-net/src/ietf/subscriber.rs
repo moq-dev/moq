@@ -1004,8 +1004,9 @@ struct TrackState {
 	// Track Properties. Default (untimed) until it arrives.
 	timing: Option<Timescale>,
 	fill_largest: Option<u64>,
-	// The exact sent update's fill floor; a snapshot below it opens no fill stream.
-	fill_start: Option<ietf::Location>,
+	// Where the exact sent update's fill starts, and its last group unless it runs to the
+	// answer's Largest Object. A snapshot below its start opens no fill stream.
+	fill_range: Option<(ietf::Location, Option<u64>)>,
 
 	// The joining FETCH or latest fill update's own request id, when one was sent.
 	fetch_id: Option<RequestId>,
@@ -1027,13 +1028,23 @@ impl TrackState {
 		{
 			self.fill_largest = largest.map(|largest| largest.group);
 			*fill = if largest.is_some_and(|largest| {
-				self.fill_start
-					.is_none_or(|start| (start.group, start.object) <= (largest.group, largest.object))
+				self.fill_range
+					.is_none_or(|(start, _)| (start.group, start.object) <= (largest.group, largest.object))
 			}) {
 				Fill::Serving(self.timing)
 			} else {
 				Fill::Done
 			};
+		}
+	}
+
+	/// The groups a widening's fill owes, empty for a join's, which only heads one group.
+	fn fill_groups(&self) -> std::ops::Range<u64> {
+		match (self.fill_range, self.fill_largest) {
+			(Some((start, end)), Some(largest)) => {
+				start.group..end.map_or(largest, |end| end.min(largest)).saturating_add(1)
+			}
+			_ => 0..0,
 		}
 	}
 
@@ -1054,7 +1065,7 @@ impl TrackState {
 			broadcast,
 			timing: None,
 			fill_largest: None,
-			fill_start: None,
+			fill_range: None,
 			fill,
 			fetch_id: None,
 			headless_through: None,
@@ -5160,8 +5171,9 @@ impl SubscribeOnce {
 			filling.cancel();
 			drop(filling);
 			held.fill = kio::Producer::new(Fill::Requested);
-			held.fill_start = match update.fill.and_then(|fill| fill.filter.or(update.filter)) {
-				Some(Filter::Absolute { start, .. }) => Some(start),
+			held.fill_range = match update.fill.and_then(|fill| fill.filter.or(update.filter)) {
+				Some(Filter::Absolute { start, end }) => Some((start, end.map(|end| end.group))),
+				Some(Filter::Unfiltered) => Some((ietf::Location { group: 0, object: 0 }, None)),
 				_ => None,
 			};
 			let previous = held.fetch_id.replace(update_id);
@@ -7183,7 +7195,7 @@ impl Subscriber {
 		multiple: bool,
 	) -> Result<Fill, Error> {
 		let timing = timescale;
-		let mut fill = RunFill::new(self.version, timing, multiple);
+		let mut fill = RunFill::new(self.version, timing, multiple, 0..0);
 		kio::wait(|waiter| fill.poll(waiter, stream, track)).await
 	}
 }
@@ -7286,13 +7298,14 @@ impl RecvFill {
 		let filling: Filling = Filling(fill.clone());
 		// A fill stream can overtake SUBSCRIBE_OK. The fill gate above is released only
 		// after that response commits track Info and installs the producer.
-		let installed = this
-			.state
-			.lock()
-			.subscribes
-			.get(&subscribe_id)
-			.map(|subscription| (subscription.producer.clone(), subscription.fill_largest));
-		let Some((Some(producer), fill_largest)) = installed else {
+		let installed = this.state.lock().subscribes.get(&subscribe_id).map(|subscription| {
+			(
+				subscription.producer.clone(),
+				subscription.fill_largest,
+				subscription.fill_groups(),
+			)
+		});
+		let Some((Some(producer), fill_largest, fill_groups)) = installed else {
 			// The guard cancels an unfinished head before the count lets the end go.
 			drop(filling);
 			drop(counted);
@@ -7306,7 +7319,7 @@ impl RecvFill {
 		// keeps this handler and its stream alive for as long as it cares to: aborting the
 		// track does not close a group producer, since those lifecycles are independent.
 		let serving: track::Producer = track.clone();
-		let run: RunFill = RunFill::new(this.version, timing, multiple);
+		let run: RunFill = RunFill::new(this.version, timing, multiple, fill_groups);
 		let res = wait!(Serve => match poll_gone(track, fill, waiter) {
 			Poll::Ready(err) => Poll::Ready(Err(err)),
 			Poll::Pending => run.poll(waiter, stream, serving),
@@ -7361,11 +7374,17 @@ impl RecvFill {
 ///
 /// Earlier groups finish at the next group's first object; the final group's head
 /// waits for its live tail. A Prior Object ID Gap accounts for every missing ID.
+///
+/// A widening's fill settles every group it was asked for: one it never brings, as an End of
+/// Range or the stream's end says, is reported to the track, so a reader owed it asks for it
+/// on its own rather than waiting on a subscription that already passed it.
 struct RunFill {
 	version: Version,
 	timing: Option<Timescale>,
 	/// Whether the stream may carry several groups, as a widening's fill does.
 	multiple: bool,
+	/// The groups the fill was asked for and has not brought or reported yet.
+	owed: std::ops::Range<u64>,
 	/// The group being written, the next Object ID it expects, and its producer.
 	head: Option<(u64, u64, crate::recv::Group)>,
 	prior_group: Option<u64>,
@@ -7375,6 +7394,8 @@ struct RunFill {
 	first: bool,
 	/// The prior entry was an End of Group, so the current group takes no more objects.
 	ended: bool,
+	/// The Object ID after the prior entry, when that was an End of Range.
+	marked: Option<u64>,
 	step: FillStep,
 }
 #[expect(
@@ -7386,7 +7407,7 @@ enum FillStep {
 	Header,
 	/// Yielding before taking in the object just read.
 	Yield(FetchedObject),
-	/// Yielding after an End of Group, so a run of them is paced like objects.
+	/// Yielding after an End of Group or End of Range, so a run of them is paced like objects.
 	Pace,
 	/// Reading past an object of a group the copy already owns.
 	Skip(SkipPayload, u64),
@@ -7395,17 +7416,19 @@ enum FillStep {
 }
 
 impl RunFill {
-	fn new(version: Version, timing: Option<Timescale>, multiple: bool) -> Self {
+	fn new(version: Version, timing: Option<Timescale>, multiple: bool, owed: std::ops::Range<u64>) -> Self {
 		Self {
 			version,
 			timing,
 			multiple,
+			owed,
 			head: None,
 			prior_group: None,
 			skipped: None,
 			budget: kio::coop::Budget::new(32),
 			first: true,
 			ended: false,
+			marked: None,
 			step: FillStep::Header,
 		}
 	}
@@ -7416,7 +7439,9 @@ impl RunFill {
 		stream: &mut Reader<crate::transport::boxed::RecvStream, Version>,
 		track: &mut track::Producer,
 	) -> Poll<Result<Fill, Error>> {
-		Poll::Ready(match ready!(self.poll_objects(waiter, stream, track)) {
+		let res = ready!(self.poll_objects(waiter, stream, track));
+		self.account(track, self.owed.end, false);
+		Poll::Ready(match res {
 			Ok(()) => Ok(match self.head.take() {
 				Some((key, next, producer)) => Fill::Ready {
 					key,
@@ -7461,9 +7486,14 @@ impl RunFill {
 							self.step = FillStep::Pace;
 							continue;
 						}
-						Some(Fetched::Range { .. }) => {
-							tracing::warn!("a fill with an End of Range cannot be stitched");
-							return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
+						Some(Fetched::Range {
+							nonexistent,
+							group,
+							object,
+						}) => {
+							self.end_range(track, nonexistent, group, object)?;
+							self.step = FillStep::Pace;
+							continue;
 						}
 						Some(Fetched::Object(object)) => object,
 					};
@@ -7502,6 +7532,60 @@ impl RunFill {
 		}
 	}
 
+	/// Report the groups still owed below `end`, which the fill will not bring: never
+	/// produced when `nonexistent`, else unknown.
+	fn account(&mut self, track: &track::Producer, end: u64, nonexistent: bool) {
+		let groups = self.owed.start..end.min(self.owed.end);
+		if groups.is_empty() {
+			return;
+		}
+		self.owed.start = groups.end;
+		match nonexistent {
+			// A group that arrived was produced after all, so it stays.
+			true => drop(track.skip_received(groups)),
+			false => track.drop_received(groups, Vec::new()),
+		}
+	}
+
+	/// Take an End of Range, its IDs as the wire spells them. One reaching into a later group
+	/// ends the current one and says what became of every group after it through its own. One
+	/// within the current group leaves nothing to follow there, so a suffix never produced
+	/// keeps the head and any other loses it.
+	fn end_range(&mut self, track: &track::Producer, nonexistent: bool, group: u64, object: u64) -> Result<(), Error> {
+		let next = self
+			.marked
+			.or(self.head.as_ref().map(|(_, next, _)| *next))
+			.or(self.skipped.map(|(_, next)| next))
+			.unwrap_or(0);
+		let (group, at) = resolve_range(self.version, self.prior_group, next, group, object)?;
+		let current = self.prior_group == Some(group);
+		if self.prior_group.is_some_and(|prior| group < prior)
+			|| (current && (at < next || std::mem::take(&mut self.ended)))
+		{
+			tracing::warn!(group, "a fill's End of Range is out of order");
+			return Err(Error::ProtocolViolation);
+		}
+		if !current {
+			// A joining FETCH answers one group, whose tail is still to come.
+			if !self.multiple {
+				return Err(Error::Stream(crate::StreamError::NotSupported));
+			}
+			if let Some((_, _, producer)) = self.head.take() {
+				finish_group(producer)?;
+			}
+			self.skipped = None;
+			self.account(track, group.saturating_add(1), nonexistent);
+		} else if !nonexistent && let Some((_, _, producer)) = self.head.take() {
+			let _ = producer.abort(Error::Stream(crate::StreamError::NotFound));
+		}
+		self.ended = false;
+		self.prior_group = Some(group);
+		self.marked = Some(at.checked_add(1).ok_or(Error::ProtocolViolation)?);
+		// Nothing carries over from the range, so the next object names its group.
+		self.first = true;
+		Ok(())
+	}
+
 	/// Take in one object's header, opening its group when it starts one, and say how its
 	/// payload is read.
 	fn take(&mut self, object: FetchedObject, track: &mut track::Producer) -> Result<FillStep, Error> {
@@ -7520,6 +7604,7 @@ impl RunFill {
 		if let Some(key) = group {
 			self.prior_group = Some(key);
 		}
+		self.marked = None;
 
 		// A datagram is never a stream track's, so a FETCH stream has no group to rebuild.
 		if object.datagram {
@@ -7570,6 +7655,8 @@ impl RunFill {
 			}
 			self.skipped = None;
 			let key = group.ok_or(Error::ProtocolViolation)?;
+			self.account(track, key, false);
+			self.owed.start = self.owed.start.max(key.saturating_add(1));
 			if !open_fill_group(track, &mut self.head, key)? {
 				// Widening a range can fill groups the copy already owns. Drain their
 				// objects without replacing their producer or cutting the rest of the fill.
@@ -8528,21 +8615,9 @@ impl GroupFetchObjects {
 	}
 
 	/// Take an End of Range, its IDs as the wire spells them: the Locations from the prior
-	/// entry through it are missing. Draft-23 spells them against the prior entry (section
-	/// 11.4.2.1); earlier drafts spell them whole.
+	/// entry through it are missing.
 	fn end_range(&mut self, writer: &mut RangeWriter, nonexistent: bool, group: u64, object: u64) -> Result<(), Error> {
-		let delta = ietf::FetchObject::has_group_end(self.version);
-		let (group, at) = match self.prior_group.filter(|_| delta) {
-			Some(prior) => {
-				let key = prior.checked_add(group).ok_or(Error::ProtocolViolation)?;
-				let at = match group {
-					0 => self.next.checked_add(object).ok_or(Error::ProtocolViolation)?,
-					_ => object,
-				};
-				(key, at)
-			}
-			None => (group, object),
-		};
+		let (group, at) = resolve_range(self.version, self.prior_group, self.next, group, object)?;
 		if std::mem::take(&mut self.ended) && writer.key() == Some(group) {
 			tracing::warn!("an End of Range continues a group past its End of Group");
 			return Err(Error::ProtocolViolation);
@@ -8933,6 +9008,29 @@ fn resolve_fetch_group(prior: Option<u64>, wire: Option<u64>) -> Result<Option<u
 		.checked_add(step)
 		.ok_or(Error::Stream(crate::StreamError::NotSupported))?;
 	Ok(Some(group))
+}
+
+/// The absolute Location of an End of Range. Draft-23 spells it against the prior entry
+/// (section 11.4.2.1), in group `prior` with Object ID `next` to follow; earlier drafts
+/// spell it whole, as does the first entry of any stream.
+fn resolve_range(
+	version: Version,
+	prior: Option<u64>,
+	next: u64,
+	group: u64,
+	object: u64,
+) -> Result<(u64, u64), Error> {
+	match prior.filter(|_| ietf::FetchObject::has_group_end(version)) {
+		Some(prior) => {
+			let key = prior.checked_add(group).ok_or(Error::ProtocolViolation)?;
+			let at = match group {
+				0 => next.checked_add(object).ok_or(Error::ProtocolViolation)?,
+				_ => object,
+			};
+			Ok((key, at))
+		}
+		None => Ok((group, object)),
+	}
 }
 
 /// Open the fill's group at `key` as the head, or return false when the copy already holds it.
