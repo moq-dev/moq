@@ -32,6 +32,10 @@ const OPUS_FRAME_DURATIONS = [2.5, 5, 10, 20, 40, 60];
 // encoder that never makes progress from retaining unbounded PCM and encoded chunks.
 const ENCODE_QUEUE = 32;
 const AAC_BITRATE_PER_CHANNEL = 64_000;
+// Chrome on Windows encodes AAC through Media Foundation, which accepts no less than 96 kbps at
+// 44.1 and 48 kHz. Below that, 96 kbps can exceed AAC-LC's limit of 6 bits per sample per channel.
+const AAC_BITRATE_MONO = 96_000;
+const AAC_BITRATE_MONO_MIN_RATE = 44_100;
 const AAC_FRAME_SAMPLES = 1024; // AAC-LC encodes a fixed 1024 samples per frame.
 // Long enough that a volume change doesn't click, short enough that a mute is silent almost at once.
 const FADE = Duration.millis(50);
@@ -63,7 +67,10 @@ export type AacConfig = {
 	/** Selects AAC. */
 	mime: "aac";
 
-	/** The target bitrate in bits per second, defaulting to 64 kbps per channel. */
+	/**
+	 * The target bitrate in bits per second, defaulting to 96 kbps for mono at 44.1 kHz and above,
+	 * and 64 kbps per channel otherwise.
+	 */
 	bitrate?: number;
 };
 
@@ -1640,6 +1647,11 @@ type Resolved = {
 	frameDuration?: Duration;
 };
 
+function defaultAacBitrate(sampleRate: number, channelCount: number): number {
+	if (channelCount === 1 && sampleRate >= AAC_BITRATE_MONO_MIN_RATE) return AAC_BITRATE_MONO;
+	return channelCount * AAC_BITRATE_PER_CHANNEL;
+}
+
 /**
  * Resolve a {@link Codec} against the captured PCM format, giving what the encoder will run with
  * and the catalog rendition published alongside it.
@@ -1663,7 +1675,7 @@ export function resolve(captured: Format, selected: Codec): Resolved {
 				codec: AAC_CODEC,
 				sampleRate,
 				numberOfChannels,
-				bitrate: Catalog.u53(codec.bitrate ?? captured.channelCount * AAC_BITRATE_PER_CHANNEL),
+				bitrate: Catalog.u53(codec.bitrate ?? defaultAacBitrate(rate, captured.channelCount)),
 				container: { kind: "legacy" } as const,
 				// Frames are raw (no ADTS header), so the decoder needs the AudioSpecificConfig to init.
 				description: Catalog.Hex.fromBytes(Catalog.Aac.audioSpecificConfig(rate, captured.channelCount)),

@@ -102,6 +102,22 @@ describe("resolve", () => {
 		expect(resolved.catalog.warmup).toBeUndefined();
 		expect(resolved.catalog.jitter).toBeUndefined();
 	});
+
+	// Chrome on Windows rejects AAC below 96 kbps at 44.1 and 48 kHz, while AAC-LC carries at most
+	// 6 bits per sample per channel: 72 kbps for mono at 12 kHz.
+	test.each([
+		[48_000, 1, 96_000],
+		[44_100, 1, 96_000],
+		[12_000, 1, 64_000],
+		[48_000, 2, 128_000],
+	])("defaults AAC at %d Hz with %d channel(s) to %d bps", (sampleRate, channelCount, bitrate) => {
+		expect(Number(resolve({ sampleRate, channelCount }, "aac").catalog.bitrate)).toBe(bitrate);
+	});
+
+	test("keeps an explicit AAC bitrate", () => {
+		const mono: Format = { sampleRate: 48_000, channelCount: 1 };
+		expect(Number(resolve(mono, { mime: "aac", bitrate: 64_000 }).catalog.bitrate)).toBe(64_000);
+	});
 });
 
 describe("toEncoderConfig", () => {
