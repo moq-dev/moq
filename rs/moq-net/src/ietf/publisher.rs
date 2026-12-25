@@ -197,7 +197,11 @@ impl FetchRange {
 
 /// A FETCH resolved against its track, with the group it ends with, none of it read.
 struct PreparedFetch {
+	/// Ends with the newest group it holds, which keys never produced may put short of the
+	/// end asked for.
 	range: FetchRange,
+	/// The end asked for.
+	requested: Location,
 	/// The track's info, which FETCH_OK describes and whose units stamp the objects.
 	info: track::Info,
 	/// The range's last group, settled: FETCH_OK says where the answer ends.
@@ -286,6 +290,7 @@ impl PrepareFetch {
 		})?;
 		Poll::Ready(Ok(PreparedFetch {
 			range,
+			requested: self.range.end,
 			info,
 			last: found.clone(),
 			below,
@@ -5476,6 +5481,7 @@ impl FetchOpen {
 		let version = self.publisher.version;
 		let PreparedFetch {
 			range,
+			requested,
 			info,
 			last: group,
 			below,
@@ -5528,8 +5534,12 @@ impl FetchOpen {
 				group: key,
 				object: stop,
 			}
-		} else {
+		} else if end_of_track {
 			range.end
+		} else {
+			// Draft-18 section 10.13: the end asked for, unless it is past published data. Keys
+			// never produced short of it are covered too, rather than left unanswered.
+			requested
 		};
 
 		// Draft-23 (section 3.2) names the Largest Object when the requested range reaches it,

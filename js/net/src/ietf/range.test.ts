@@ -524,6 +524,37 @@ for (const ietf of [undefined, Version.DRAFT_18]) {
 	});
 }
 
+// Object 0 names the whole group (draft-18 section 10.13), even short of the last one asked for.
+// Mirrors the Rust `a_draft18_answer_ending_at_a_whole_group_covers_it`.
+test("draft-18: an End Location at Object 0 covers its whole group", async () => {
+	const version = Version.DRAFT_18;
+	for (const end of [1n, 2n, 3n]) {
+		const fx = fixture(version);
+		const reader = fx.broadcast.track("video").subscribe(ranges(1n, 4n));
+		fx.readers.push(reader);
+		const ordered = reader.ordered();
+		const read = ordered.nextGroup();
+		await fx.status();
+		const { stream, request } = await fx.fetch();
+		await stream.writer.u53(FetchOk.idFor(version));
+		await new FetchOk({ endOfTrack: false, endLocation: { group: end, object: 0n } }).encode(
+			stream.writer,
+			version,
+		);
+		const keys = [1n, 2n, 3n].filter((key) => key <= end);
+		await fx.data(request.requestId, keys);
+		for (const key of keys) {
+			const group = key === 1n ? await read : await ordered.nextGroup();
+			if (!group) throw new Error(`missing group ${key}`);
+			expect(group.start).toBe(key);
+			expect(await payloads(group)).toEqual([`${key}a`, "", `${key}c`]);
+			group.close();
+		}
+		// The groups past it are given up, so the bounded read ends.
+		expect(await ordered.nextGroup()).toBeUndefined();
+	}
+});
+
 /** A draft-23 answer with no LARGEST_OBJECT, which covers the whole requested range. */
 async function answerRequested(stream: Stream) {
 	const version = Version.DRAFT_23;

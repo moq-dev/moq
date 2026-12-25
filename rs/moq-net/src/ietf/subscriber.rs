@@ -8199,30 +8199,29 @@ impl FetchRun {
 			Err(bad) => return self.bad_answer(req, bad),
 		};
 
-		// Before draft-22, Object 0 covers the whole named group. Legacy answers one
-		// group past it still pass the exclusive comparison below.
-		let whole_last = requested || (!self.draft20 && end.group == last && end.object == 0);
+		// Before draft-20, Object 0 covers the whole named group (draft-18 section 10.13), which
+		// may fall short of the last one asked for. Legacy answers one group past the last still
+		// pass the exclusive comparison below.
+		let whole = requested || (!self.draft20 && end.object == 0 && (run.start..=last).contains(&end.group));
 
 		// The publisher knows where the track ends, which a range FETCH downstream needs.
 		if ok.end_of_track {
-			let Some(final_key) = end.group.checked_add(u64::from(whole_last || end.object > 0)) else {
+			let Some(final_key) = end.group.checked_add(u64::from(whole || end.object > 0)) else {
 				return self.refuse(req, run, Error::ProtocolViolation);
 			};
 			self.fill.finish_track_at(final_key);
 		}
 
 		// Before draft-22, an empty answer opens no fetch stream at all.
-		if !whole_last && (end.group, end.object) <= (run.start, start) {
+		if !whole && (end.group, end.object) <= (run.start, start) {
 			return self.refuse(req, run, Error::Stream(crate::StreamError::NotFound));
 		}
 
 		// The groups the answer covers: whole up to the End Location's group, and that one up
-		// to its exclusive object bound. Before draft-22, an End Object of 0 covers nothing of
-		// a group short of the requested end, and one past the requested end covers it whole.
+		// to its exclusive object bound. An end past the last group asked for covers it whole.
 		let (covered, bound) = match end.object {
-			_ if whole_last => (last, None),
-			0 => ((end.group - 1).min(last), None),
-			_ if end.group > last => (last, None),
+			_ if requested || end.group > last => (last, None),
+			_ if whole => (end.group, None),
 			object => (end.group, Some(object)),
 		};
 		// A publisher may stop at the Largest Object, so the groups past it are not answered.

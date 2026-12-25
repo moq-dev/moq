@@ -1441,20 +1441,15 @@ export class Subscriber {
 			// Draft-23 has no End Location: the answer ends at its LARGEST_OBJECT, inclusive like
 			// draft-22's End Location, or without one at the end this FETCH asked for (section 3.2).
 			const requested = isDraft23(version) && ok.largest === undefined;
-			const whole = requested || (!isDraft20(version) && end.group === last && end.object === 0n);
+			// Before draft-20, Object 0 covers the whole named group (draft-18 section 10.13), which
+			// may fall short of the last one asked for.
+			const whole =
+				requested || (!isDraft20(version) && end.object === 0n && end.group >= start && end.group <= last);
 			if (isDraft20(version) && !requested && (end.group < start || end.group > last))
 				throw new ProtocolViolation("FETCH_OK's End Location is outside the requested range");
-			if (!whole && (end.group < start || (end.group === start && end.object === 0n && !isDraft20(version))))
-				throw new NotFound("empty FETCH");
-			const covered = whole
-				? last
-				: end.object === 0n && !isDraft20(version)
-					? min(end.group - 1n, last)
-					: min(end.group, last);
-			const bound =
-				whole || end.group > last || (end.object === 0n && !isDraft20(version))
-					? undefined
-					: end.object + (isDraft20(version) ? 1n : 0n);
+			if (!requested && end.group < start) throw new NotFound("empty FETCH");
+			const covered = requested ? last : min(end.group, last);
+			const bound = whole || end.group > last ? undefined : end.object + (isDraft20(version) ? 1n : 0n);
 			if (bound !== undefined && bound > BigInt(Number.MAX_SAFE_INTEGER))
 				throw new ProtocolViolation("FETCH_OK Object ID exceeds the model's safe range");
 			if (ok.endOfTrack)

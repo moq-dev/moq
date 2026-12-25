@@ -5656,23 +5656,38 @@ async fn a_range_fetch_waits_for_its_missing_newest_groups() {
 }
 
 /// Keys past the newest group declared never produced end the range at that group, even
-/// with no group after them yet.
+/// with no group after them yet. Before draft 20 the answer still covers the end asked for
+/// (draft-18 section 10.13), unless the track ended short of it.
 #[kio::test]
 async fn a_range_fetch_ends_before_a_trailing_skip() {
 	for version in FETCH_DRAFTS {
-		let mut h = serve(version);
-		publish_pairs(&mut h, 2, None);
-		h.track.skip_groups(2..4);
-		settle().await;
-		let buf = standalone_fetch(
-			&h,
-			Location { group: 0, object: 0 },
-			Location { group: 3, object: 0 },
-			GroupOrder::Ascending,
-		)
-		.await;
-		let (_, objects) = fetch_answer(buf, version);
-		assert_eq!(objects, pairs([0, 1]), "{version}");
+		for ended in [false, true] {
+			let mut h = serve(version);
+			publish_pairs(&mut h, 2, None);
+			match ended {
+				true => h.track.finish_shared().unwrap(),
+				false => h.track.skip_groups(2..4),
+			}
+			settle().await;
+			let buf = standalone_fetch(
+				&h,
+				Location { group: 0, object: 0 },
+				Location { group: 3, object: 0 },
+				GroupOrder::Ascending,
+			)
+			.await;
+			let (ok, objects) = fetch_answer(buf, version);
+			assert_eq!(objects, pairs([0, 1]), "{version} ended={ended}");
+			if names_its_end(version) {
+				let end = match (Filter::is_draft20(version), ended) {
+					(true, _) => end_location(version, 1, 1),
+					(false, true) => Location { group: 1, object: 0 },
+					(false, false) => Location { group: 3, object: 0 },
+				};
+				assert_eq!(ok.end_location, end, "{version} ended={ended}");
+				assert_eq!(ok.end_of_track, ended, "{version}");
+			}
+		}
 	}
 }
 
