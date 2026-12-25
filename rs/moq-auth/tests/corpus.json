@@ -739,6 +739,7 @@
 		{ "name": "negative_expires", "grant": { "publish": [""], "expires": -1 }, "valid": false },
 		{ "name": "fractional_expires", "grant": { "publish": [""], "expires": 4102444800.5 }, "valid": false },
 		{ "name": "expires_past_the_clock", "grant": { "publish": [""], "expires": 18446744074 }, "valid": false },
+		{ "name": "expired", "grant": { "publish": [""], "expires": 1 }, "valid": false },
 		{ "name": "revalidate_without_expires", "grant": { "publish": [""], "revalidate": 60 }, "valid": false },
 		{ "name": "grants_nothing", "grant": { "expires": 4102444800 }, "valid": false },
 		{ "name": "invalid_tier", "grant": { "publish": [""], "tier": "a b" }, "valid": false },

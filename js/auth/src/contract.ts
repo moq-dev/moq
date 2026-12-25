@@ -7,6 +7,7 @@
  * @module
  */
 
+import { wall } from "@moq/clock";
 import { Prefix, parts } from "@moq/net/prefix";
 import * as z from "zod/mini";
 import * as Path from "./path.ts";
@@ -360,7 +361,8 @@ const GrantWireSchema = z.strictObject({
  *
  * A 2xx carrying one of these admits; anything else refuses. A grant that names
  * nothing is a refusal too, and one that asks to be revalidated must say when it
- * expires, so an outage always has a bound the server chose.
+ * expires, so an outage always has a bound the server chose. One whose `expires` is not in the
+ * future is refused as well, so parsing reads the clock.
  *
  * The type is the wire shape, so a parsed grant is the JSON to answer with. A field this
  * schema does not know is refused, as the relay refuses it: a field added later may narrow
@@ -387,6 +389,9 @@ export const GrantSchema = z.pipe(
 		),
 		z.refine((grant) => grant.revalidate === undefined || grant.expires !== undefined, {
 			message: "a grant that asks to be revalidated must expire",
+		}),
+		z.refine((grant) => grant.expires === undefined || grant.expires > wall().asUnixMillis() / 1000, {
+			message: "a grant must not have expired",
 		}),
 		z.refine((grant) => grant.link === undefined || grant.peer !== false, {
 			message: "a grant that names a link must not say it is not a peer",

@@ -77,6 +77,7 @@ for (const [section, cases, parse] of sections) {
 	describe(section, () => {
 		for (const c of cases) {
 			test(c.name, () => {
+				onTestFinished(new Manual().install().close);
 				const run = () => parse(c.jwk ?? c.jwks ?? c.grant);
 				if (c.valid) run();
 				else expect(run).toThrow();

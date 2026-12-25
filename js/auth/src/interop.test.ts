@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, onTestFinished, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import { type Grant, GrantSchema, RequestSchema } from "./contract.ts";
 
 // The relay contract as the Rust moq-auth crate serializes it. Tokens, keys, and key
@@ -50,6 +51,7 @@ describe("Rust-serialized contract", () => {
 	});
 
 	test("a grant typed here is what a Rust relay reads", () => {
+		onTestFinished(new Manual().install().close);
 		const grant: Grant = {
 			publish: { path: ["alice"], rate: 8_000_000, exclude_hidden: ["alice/robot"] },
 			subscribe: [""],

@@ -1,4 +1,6 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
+import { Duration } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { Path } from "@moq/net";
 import { type Grant, GrantSchema, RefusalSchema, RequestSchema, TokenSchema } from "./contract.ts";
 
@@ -171,6 +173,7 @@ test("malformed transport values are refused", () => {
 });
 
 test("a grant round trips and is validated", () => {
+	onTestFinished(new Manual().install().close);
 	const grant = GrantSchema.parse({
 		publish: ["alice"],
 		subscribe: [""],
@@ -194,6 +197,16 @@ test("a grant round trips and is validated", () => {
 	expect(() => GrantSchema.parse({ publish: [""], expires: 4102444800.5 })).toThrow();
 	expect(() => GrantSchema.parse({ publish: ["a/**/b/**"] })).toThrow();
 	expect(() => GrantSchema.parse({ publish: [""], label: "project/*" })).toThrow(/invalid path/);
+});
+
+test("a grant is refused from the instant it expires", () => {
+	const clock = new Manual();
+	onTestFinished(clock.install().close);
+	const grant = { publish: [""], expires: Manual.WALL_START.asUnixMillis() / 1000 + 1 };
+	clock.jump(Duration.millis(999));
+	expect(GrantSchema.parse(grant).expires).toBe(grant.expires);
+	clock.jump(Duration.millis(1));
+	expect(() => GrantSchema.parse(grant)).toThrow(/expired/);
 });
 
 test("grant roots and both sides of a mount follow Path.from", () => {
