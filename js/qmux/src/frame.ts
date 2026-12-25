@@ -61,6 +61,12 @@ export function maxStreamPayload(_version: WireFormat, budget: bigint, id: Strea
 	return maxLengthPrefixedPayload(budget > fixed ? budget - fixed : 0n);
 }
 
+/** Largest payload whose length-prefixed DATAGRAM frame (type, length varint, payload) fits in
+ * `budget` bytes. `bigint` for the reason {@link maxStreamPayload} is. */
+export function maxDatagramPayload(budget: bigint): bigint {
+	return maxLengthPrefixedPayload(budget > 1n ? budget - 1n : 0n);
+}
+
 export interface Data {
 	type: "stream";
 	id: Stream.Id;
@@ -428,9 +434,9 @@ function encodeTransportParams(params: TransportParams): Uint8Array {
 
 /** Any failure inside the parameters, a bad varint included, is a TRANSPORT_PARAMETER_ERROR,
  *  as rs/qmux closes with. */
-function decodeTransportParams(buffer: Uint8Array): TransportParams {
+function decodeTransportParams(buffer: Uint8Array, records: boolean): TransportParams {
 	try {
-		return parseTransportParams(buffer);
+		return parseTransportParams(buffer, records);
 	} catch (err) {
 		throw new TransportError(
 			TransportCode.TRANSPORT_PARAMETER_ERROR,
@@ -439,7 +445,7 @@ function decodeTransportParams(buffer: Uint8Array): TransportParams {
 	}
 }
 
-function parseTransportParams(buffer: Uint8Array): TransportParams {
+function parseTransportParams(buffer: Uint8Array, records: boolean): TransportParams {
 	const params = { ...DEFAULT_TRANSPORT_PARAMS };
 	const seen = new Set<bigint>();
 	const cursor = new Cursor(buffer);
@@ -447,6 +453,9 @@ function parseTransportParams(buffer: Uint8Array): TransportParams {
 	while (cursor.remaining > 0) {
 		const id = cursor.varint();
 		const paramData = cursor.take(Number(cursor.varint()));
+
+		// Draft-00 has no records, so max_record_size is just another unknown parameter there.
+		if (id === MAX_RECORD_SIZE_ID && !records) continue;
 
 		// A repeated recognized parameter is a protocol error (mirrors Rust's
 		// DuplicateParam). Unknown IDs fall through and may repeat.
@@ -552,12 +561,12 @@ function parseTransportParams(buffer: Uint8Array): TransportParams {
 	return params;
 }
 
-export function decode(buffer: Uint8Array, _version: WireFormat): Any | null {
+export function decode(buffer: Uint8Array, version: WireFormat): Any | null {
 	if (buffer.length === 0) {
 		throw new TransportError(TransportCode.FRAME_ENCODING_ERROR, "Invalid frame: empty buffer");
 	}
 
-	return decodeQMux(buffer);
+	return decodeQMux(buffer, usesRecords(version));
 }
 
 /** A payload the session retains past the record it arrived in.
@@ -580,7 +589,7 @@ export function decodeRecord(buffer: Uint8Array): Any[] {
 	const frames: Any[] = [];
 	const cursor = new Cursor(buffer);
 	while (cursor.remaining > 0) {
-		const frame = decodeQMuxOne(cursor);
+		const frame = decodeQMuxOne(cursor, true);
 		if (frame !== null) {
 			frames.push(frame);
 			// The peer closed: whatever follows, malformed or not, must not hide why.
@@ -591,17 +600,17 @@ export function decodeRecord(buffer: Uint8Array): Any[] {
 }
 
 /** Decode a draft-00 message, which carries exactly one frame; a PADDING byte counts as one. */
-function decodeQMux(buffer: Uint8Array): Any | null {
+function decodeQMux(buffer: Uint8Array, records: boolean): Any | null {
 	const cursor = new Cursor(buffer);
-	const frame = decodeQMuxOne(cursor);
+	const frame = decodeQMuxOne(cursor, records);
 	if (cursor.remaining > 0) {
 		throw new TransportError(TransportCode.FRAME_ENCODING_ERROR, "draft-00 message carries more than one frame");
 	}
 	return frame;
 }
 
-/** Decode the next QMux frame, or null for PADDING. */
-function decodeQMuxOne(cursor: Cursor): Any | null {
+/** Decode the next QMux frame, or null for PADDING. `records` is whether the draft has records. */
+function decodeQMuxOne(cursor: Cursor, records: boolean): Any | null {
 	const frameType = cursor.varint();
 	const streamId = () => new Stream.Id(new VarInt(cursor.varint()));
 
@@ -678,7 +687,7 @@ function decodeQMuxOne(cursor: Cursor): Any | null {
 
 	// QX_TRANSPORT_PARAMETERS
 	if (frameType === 0x3f5153300d0a0d0an) {
-		const params = decodeTransportParams(cursor.take(Number(cursor.varint())));
+		const params = decodeTransportParams(cursor.take(Number(cursor.varint())), records);
 		return { type: "transport_parameters", params };
 	}
 

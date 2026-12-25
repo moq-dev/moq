@@ -341,6 +341,37 @@ fn rejects_prohibited_frames() {
 	}
 }
 
+/// RFC 9000 section 19.13: the peer can only be blocked on a stream it may send on
+#[test]
+fn stream_data_blocked_names_a_stream_the_peer_sends_on() {
+	let mut limited = config(Version::QMux02);
+	limited.limits.max_streams = std::num::NonZeroU64::new(4);
+	for (initiator, dir, index, expected) in [
+		(Side::Server, Dir::Uni, 0, Some(TransportErrorCode::STREAM_STATE_ERROR)),
+		(Side::Server, Dir::Bi, 0, None),
+		(Side::Server, Dir::Bi, 1, Some(TransportErrorCode::STREAM_STATE_ERROR)),
+		(Side::Client, Dir::Uni, 3, None),
+		(Side::Client, Dir::Uni, 4, Some(TransportErrorCode::STREAM_LIMIT_ERROR)),
+		(Side::Client, Dir::Bi, 3, None),
+		(Side::Client, Dir::Bi, 4, Some(TransportErrorCode::STREAM_LIMIT_ERROR)),
+	] {
+		let mut pair = Pair::new(limited.clone());
+		pair.server.streams().open(Dir::Uni, send::Options::default()).unwrap();
+		pair.server.streams().open(Dir::Bi, send::Options::default()).unwrap();
+
+		let id = StreamId::new(initiator, dir, index);
+		let mut frame = Vec::new();
+		frame.write_var(0x15);
+		frame.write(id);
+		frame.write_var(0);
+		pair.server.handle_record(frame.into(), pair.now);
+		match expected {
+			Some(code) => assert_eq!(transport_error(&mut pair.server).code, code, "{id:?}"),
+			None => assert!(!pair.server.is_closed(), "{id:?}"),
+		}
+	}
+}
+
 #[test]
 fn draft02_requires_params_first() {
 	let now = Instant::now();

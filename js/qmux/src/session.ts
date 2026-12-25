@@ -55,7 +55,8 @@ export interface Config {
 	receiveWindow?: number;
 	/** Receive window in bytes for every stream. */
 	streamReceiveWindow?: number;
-	/** Idle timeout, sent as whole milliseconds rounded up, or null to disable it; zero is refused. */
+	/** Idle timeout, sent as whole milliseconds rounded up, or null to disable it; zero is refused.
+	 *  Runs once the peer's transport parameters arrive; `handshakeTimeout` bounds the wait for them. */
 	idleTimeout?: Duration | null;
 	/** How long `ready` waits for the peer's transport parameters, or null to wait indefinitely;
 	 *  zero is refused. The session closes when it passes. */
@@ -63,7 +64,7 @@ export interface Config {
 	/** Maximum QMux Record size in bytes (draft-01). */
 	maxRecordSize?: number;
 	/** Largest DATAGRAM *frame* (RFC 9221: type + length + payload) we advertise
-	 *  willingness to receive; null disables datagrams. This is a frame size, not a
+	 *  willingness to receive; null disables datagrams in both directions. This is a frame size, not a
 	 *  payload size; `Session.datagrams.maxDatagramSize` reports the usable payload
 	 *  (this value less framing overhead). Keep it at or below `maxRecordSize`.
 	 *  Datagrams are a record-framed-draft feature (qmux-01+); this is ignored on
@@ -1082,12 +1083,8 @@ export class Session {
 		this.#connCredit = new Credit(0n, this.#creditStats);
 		this.#bidiStreamCredit = new Credit(0n);
 		this.#uniStreamCredit = new Credit(0n);
-		// Our own idle deadline applies until the peer's parameters arrive, counted from the
-		// open rather than construction, so a slow WebSocket open doesn't eat the window.
-		this.#lastRecvAt = now();
-		this.#startIdleTimer();
-		// The handshake deadline also covers qmux-00 and a disabled idle timeout, so
-		// a peer that never sends its parameters can't hold `ready` forever.
+		// Only the handshake deadline runs until the peer's parameters arrive and settle the
+		// idle timeout, so a peer that never sends them can't hold `ready` forever.
 		const handshake = this.#config.handshakeTimeout;
 		if (handshake !== null) {
 			timeout(handshake, this.ready).catch((err) => {
@@ -1261,20 +1258,19 @@ export class Session {
 		this.#uniStreamCredit.increaseMax(params.initialMaxStreamsUni);
 
 		// Resolve the datagram send limit. Datagrams are a QMux01-only feature, so
-		// they stay disabled on any other wire format. Otherwise whether we may
-		// *send* depends solely on the peer's willingness to receive (RFC 9221):
-		// 0 means unsupported.
-		if (usesRecords(this.#version) && params.maxDatagramFrameSize > 0n) {
+		// they stay disabled on any other wire format, where #startSession zeroed our
+		// own limit. Either side's 0 disables both directions, as in Rust's kuic: MoQ
+		// reads a zero `maxDatagramSize` as no datagrams either way.
+		if (this.#ourParams.maxDatagramFrameSize > 0n && params.maxDatagramFrameSize > 0n) {
 			// A datagram must fit in one record, so the frame is capped by the
 			// smaller of the peer's datagram-frame limit and its record size.
 			const cap =
 				// biome-ignore lint/complexity/useMathMinMax: bigint operands; Math.min/max throw on bigint.
 				params.maxRecordSize < params.maxDatagramFrameSize ? params.maxRecordSize : params.maxDatagramFrameSize;
-			// We encode the length-prefixed form (0x31): one type byte plus a length
-			// varint sized for `cap`. Subtracting it keeps the frame within the limit.
-			const overhead = BigInt(1 + VarInt.from(cap).size());
-			const payload = cap > overhead ? cap - overhead : 0n;
-			setMaxDatagramSize(this.#datagrams, Number(payload));
+			const payload = Frame.maxDatagramPayload(cap);
+			// Both limits are varints, so a peer can advertise more than `number` holds exactly.
+			const exact = payload <= BigInt(Number.MAX_SAFE_INTEGER);
+			setMaxDatagramSize(this.#datagrams, exact ? Number(payload) : Number.MAX_SAFE_INTEGER);
 		}
 
 		// Credit streams created before params arrived. Only qmux-02 requires the
@@ -1292,7 +1288,7 @@ export class Session {
 			stream.send.credit.increaseMax(sendLimit);
 		}
 
-		// The peer's limit may be shorter than ours, and probing starts now.
+		// The idle timeout is negotiated now, and probing starts.
 		this.#startIdleTimer();
 		this.#readyResolve();
 	}

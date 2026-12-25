@@ -32,8 +32,6 @@ afterEach(() => {
 // holds).
 class FakePeer {
 	static last: FakePeer | undefined;
-	/** Leave the next sockets connecting until the test calls {@link open}. */
-	static deferOpen = false;
 
 	readonly url: string;
 	readonly opened: Promise<{
@@ -51,7 +49,6 @@ class FakePeer {
 	#unblockWrites: (() => void) | undefined;
 	#pongResolve?: () => void;
 	#writable: WritableStream<Uint8Array>;
-	#open: () => void;
 
 	/** Take a turn of the event loop over each write, as draining a busy socket does. */
 	slow = false;
@@ -90,8 +87,7 @@ class FakePeer {
 		this.#writable = writable;
 		const opened = Promise.withResolvers<Awaited<FakePeer["opened"]>>();
 		this.opened = opened.promise;
-		this.#open = () => opened.resolve({ readable, writable, protocol, extensions: "" });
-		if (!FakePeer.deferOpen) this.#open();
+		opened.resolve({ readable, writable, protocol, extensions: "" });
 		const closed = Promise.withResolvers<{ closeCode?: number; reason?: string }>();
 		this.closed = closed.promise;
 		this.#closedResolve = closed.resolve;
@@ -127,10 +123,6 @@ class FakePeer {
 	}
 
 	// --- test controls ---
-	/** Finish connecting a socket created while {@link FakePeer.deferOpen} was set. */
-	open() {
-		this.#open();
-	}
 	/** Whether the session took the socket's writable, which it does as it starts. */
 	get started(): boolean {
 		return this.#writable.locked;
@@ -1784,39 +1776,43 @@ describe("Session integration (scripted peer)", () => {
 			}
 		});
 
-		test("a peer that never sends its parameters still idles out", async () => {
-			try {
-				const { session, peer } = connect({ idleTimeout: Duration.millis(1_500) });
-				await started(peer);
-				await waitFor(() => peer.has("transport_parameters"));
+		test("a peer that never sends its parameters fails at the handshake deadline, not the idle one", async () => {
+			const { session, peer } = connect({
+				idleTimeout: Duration.millis(1_500),
+				handshakeTimeout: Duration.secs(5),
+			});
+			await started(peer);
+			const closed = settleTo(session.closed);
 
-				await clock.advance(Duration.millis(2_000));
-				const err = await expectSessionFailure(session);
-				expect(err.message).toContain("idle timeout");
-				expect(peer.has("ping_request")).toBe(false);
-			} finally {
-			}
+			await clock.advance(Duration.millis(4_999));
+			await settle();
+			expect(peer.closeInfo).toBeUndefined();
+			await clock.advance(Duration.millis(1));
+			expect(((await closed) as Error).message).toContain("handshake timeout");
+			expect(peer.has("ping_request")).toBe(false);
 		});
 
-		test("the idle deadline starts when the socket opens", async () => {
-			// A WebSocket that takes longer to open than the idle timeout still gets the whole
-			// window to exchange parameters.
-			FakePeer.deferOpen = true;
-			try {
-				const { session, peer } = connect({ idleTimeout: Duration.millis(1_200) });
-				FakePeer.deferOpen = false;
-				await clock.advance(Duration.millis(2_000));
-				peer.open();
-				await started(peer);
+		test("the idle deadline starts when the peer's parameters arrive", async () => {
+			const { session, peer } = connect({ idleTimeout: Duration.millis(1_200) });
+			await started(peer);
+			await waitFor(() => peer.has("transport_parameters"));
+			// A handshake slower than the idle timeout.
+			await clock.advance(Duration.millis(3_000));
+			peer.blockWrites();
+			peer.send({ type: "transport_parameters", params: peerParams() });
+			await session.ready;
+			const closed = settleTo(session.closed);
 
-				await clock.advance(Duration.millis(1_199));
-				peer.send({ type: "transport_parameters", params: peerParams() });
-				await session.ready;
-				session.close();
-				expect(await session.closed).toEqual({ closeCode: 0, reason: "" });
-			} finally {
-				FakePeer.deferOpen = false;
-			}
+			let settled = false;
+			void closed.then(() => {
+				settled = true;
+			});
+			await clock.advance(Duration.millis(1_199));
+			await settle();
+			expect(settled).toBe(false);
+			await clock.advance(Duration.millis(1));
+			expect(((await closed) as Error).message).toContain("idle timeout");
+			peer.unblockWrites();
 		});
 
 		test("outbound frame activity resets the idle timeout", async () => {
@@ -2272,6 +2268,36 @@ describe("Session integration (scripted peer)", () => {
 
 		await waitFor(() => session.datagrams.maxDatagramSize > 0);
 		expect(session.datagrams.maxDatagramSize).toBe(1198);
+		session.close();
+	});
+
+	test("datagrams: maxDatagramSize is exact at varint widths and safe past 2^53", async () => {
+		for (const [maxDatagramFrameSize, expected] of [
+			[65n, 63],
+			[16_386n, 16_383],
+			[VarInt.MAX, Number.MAX_SAFE_INTEGER],
+		] as const) {
+			const { session, peer } = connect();
+			const params = peerParams({ maxDatagramFrameSize, maxRecordSize: VarInt.MAX });
+			peer.send({ type: "transport_parameters", params });
+			await session.ready;
+			expect(session.datagrams.maxDatagramSize).toBe(expected);
+			session.close();
+		}
+	});
+
+	test("datagrams: disabling them locally stops sending too", async () => {
+		const { session, peer } = connect({ maxDatagramFrameSize: null });
+		peer.send({ type: "transport_parameters", params: peerParams() });
+		await session.ready;
+		expect(session.datagrams.maxDatagramSize).toBe(0);
+
+		await waitFor(() => peer.has("transport_parameters"));
+		await settle();
+		await session.datagrams.writable.getWriter().write(new Uint8Array([1, 2, 3]));
+		peer.send({ type: "ping_request", sequence: 1n });
+		await waitFor(() => peer.has("ping_response"));
+		expect(peer.has("datagram")).toBe(false);
 		session.close();
 	});
 

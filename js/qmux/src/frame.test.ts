@@ -150,6 +150,32 @@ describe("QMux01 record framing", () => {
 		}
 	});
 
+	test("draft-00 ignores max_record_size as an unknown parameter", () => {
+		const id = VarInt.from(0x0571c59429cd0845n);
+		const message = (...values: number[][]) => {
+			const fields: number[] = [];
+			for (const value of values) {
+				const head = new Uint8Array(id.size());
+				id.write(head, 0);
+				fields.push(...head, value.length, ...value);
+			}
+			const type = VarInt.from(0x3f5153300d0a0d0an);
+			const wire = new Uint8Array(type.size() + 1 + fields.length);
+			wire[type.write(wire, 0)] = fields.length;
+			wire.set(fields, type.size() + 1);
+			return wire;
+		};
+
+		// Below the record drafts' minimum, repeated, and malformed.
+		for (const wire of [message([1]), message([1], [2]), message([1, 2]), message([])]) {
+			const decoded = Frame.decode(wire, "qmux-00") as Frame.TransportParameters;
+			expect(decoded.params.maxRecordSize).toBe(Frame.DEFAULT_MAX_RECORD_SIZE);
+		}
+		for (const wire of [message([1], [2]), message([1, 2]), message([])]) {
+			expect(() => Frame.decodeRecord(wire)).toThrow();
+		}
+	});
+
 	test("decodeTransportParams seeds maxRecordSize with the draft-01 default when the parameter is omitted", () => {
 		// Empty params buffer → all values default; maxRecordSize must be 16382, not 0.
 		const params: Frame.TransportParameters = {
@@ -483,5 +509,23 @@ describe("record decoding cost", () => {
 	test("a truncated length is still refused", () => {
 		const one = Frame.encode({ type: "stream", id, data: new Uint8Array(8), fin: false }, "qmux-01");
 		expect(() => Frame.decodeRecord(one.subarray(0, one.byteLength - 1))).toThrow("frame truncated");
+	});
+});
+
+describe("maxDatagramPayload", () => {
+	const encoded = (payload: bigint) => 1n + BigInt(VarInt.from(payload).size()) + payload;
+
+	test("is the largest payload whose frame fits, across every varint width", () => {
+		const budgets = [2n, 3n, 64n, 65n, 66n, 67n, 1200n, 1201n, 16385n, 16386n, 16387n, 16388n, 16389n];
+		for (const max of [1n << 30n, VarInt.MAX]) for (let i = -10n; i <= 0n; i++) budgets.push(max + i);
+		for (const budget of budgets) {
+			const payload = Frame.maxDatagramPayload(budget);
+			expect(encoded(payload)).toBeLessThanOrEqual(budget);
+			expect(encoded(payload + 1n)).toBeGreaterThan(budget);
+		}
+	});
+
+	test("a budget too small for a payload byte leaves none", () => {
+		for (const budget of [0n, 1n, 2n]) expect(Frame.maxDatagramPayload(budget)).toBe(0n);
 	});
 });

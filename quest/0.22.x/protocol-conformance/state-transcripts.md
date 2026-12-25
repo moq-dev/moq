@@ -29,4 +29,3 @@ Public API: none. Wire: none.
 
 - [Fix JS @moq/net IETF control validation, Mandatory Track Properties, and DoS caps](/quest/0.22.0/js-net-ietf-control-and-limits.md) - JS IETF Request ID and client `GOAWAY` checks must land first
 - [Fix JS @moq/net moq-lite validation, consumeBroadcast paths, and NotFound errors](/quest/0.22.0/js-net-lite-validation-and-errors.md) - JS `consumeBroadcast` validation and `fromTransport(NotFound)` must land first
-- [Fix Rust kuic::mux and JS @moq/qmux wire, datagram, and idle-timer parity](/quest/0.22.0/qmux-wire-and-timer-parity.md) - Rust `STREAM_DATA_BLOCKED` and JS bilateral datagram / pre-handshake idle timer fixes must land first

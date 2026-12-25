@@ -27,5 +27,4 @@ Public API: none. Wire: none.
 - [Fix JS @moq/net IETF control validation, Mandatory Track Properties, and DoS caps](/quest/0.22.0/js-net-ietf-control-and-limits.md) - JS IETF hostile vectors pass only after these fixes land
 - [Fix JS @moq/net moq-lite validation, consumeBroadcast paths, and NotFound errors](/quest/0.22.0/js-net-lite-validation-and-errors.md) - JS moq-lite hostile vectors pass only after these fixes land
 - [Fix Rust wire validation gaps in moq-net and moq-mux LOC](/quest/0.22.0/rs-wire-validation-parity.md) - Rust `AUTH_ERROR`, `CLIENT_SETUP`, `FILL_PARAMETERS`, `EndOfRange.TimedOut`, and LOC vectors pass only after these fixes land
-- [Fix Rust kuic::mux and JS @moq/qmux wire, datagram, and idle-timer parity](/quest/0.22.0/qmux-wire-and-timer-parity.md) - QMux `qmux-00` and `max_payload` vectors pass only after these fixes land
 - [Add maxSize budget to JS @moq/json snapshots and reject start: null in Rust windows](/quest/0.22.0/json-snapshot-max-size-and-window-null.md) - JSON snapshot `maxSize` vectors pass only after this lands

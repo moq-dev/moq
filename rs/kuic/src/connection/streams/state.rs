@@ -1685,7 +1685,7 @@ impl StreamsState {
 	}
 
 	/// Check for errors entailed by the peer's use of `id` as a send stream
-	fn validate_receive_id(&mut self, id: StreamId) -> Result<(), TransportError> {
+	pub(crate) fn validate_receive_id(&self, id: StreamId) -> Result<(), TransportError> {
 		if self.side == id.initiator() {
 			match id.dir() {
 				Dir::Uni => {

@@ -909,11 +909,7 @@ impl Connection {
 				trace!(offset, "peer is blocked at the connection level");
 			}
 			frame::Frame::StreamDataBlocked { id, offset } => {
-				if id.initiator() == self.side && id.dir() == Dir::Uni {
-					return Err(TransportError::STREAM_STATE_ERROR(
-						"STREAM_DATA_BLOCKED on send-only stream",
-					));
-				}
+				self.streams.validate_receive_id(id)?;
 				trace!(stream = %id, offset, "peer is blocked at the stream level");
 			}
 			frame::Frame::StreamsBlocked { dir, limit } => {
