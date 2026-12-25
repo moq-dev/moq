@@ -13,7 +13,7 @@ use crate::bandwidth::{MoqAllocator, MoqReservation};
 use crate::consumer::MoqBroadcastConsumer;
 use crate::demand::MoqTrackDemand;
 use crate::error::MoqError;
-use crate::ffi::Task;
+use crate::ffi::{Poisonable, Task};
 use crate::media::MoqTimestamp;
 
 /// Raw PCM sample format, mirroring WebCodecs `AudioData.format`.
@@ -404,7 +404,7 @@ impl MoqAudioEncoder {
 		Ok(self
 			.inner
 			.lock()
-			.unwrap()
+			.checked()?
 			.as_ref()
 			.ok_or(MoqError::Closed)?
 			.frame_size() as u64)
@@ -414,7 +414,7 @@ impl MoqAudioEncoder {
 	/// [`MoqMediaTrackProducer::audio`](crate::media::MoqMediaTrackProducer::audio):
 	/// an OpusHead or an AudioSpecificConfig.
 	pub fn track_init(&self) -> Result<crate::media::MoqAudioInit, MoqError> {
-		let guard = self.inner.lock().unwrap();
+		let guard = self.inner.lock().checked()?;
 		let encoder = guard.as_ref().ok_or(MoqError::Closed)?;
 		let format = match encoder.codec() {
 			moq_audio::encode::Codec::Opus => crate::media::MoqAudioFormat::opus(),
@@ -431,7 +431,7 @@ impl MoqAudioEncoder {
 
 	/// Retune the live encoder in bits per second.
 	pub async fn set_bitrate(&self, bitrate: u64) -> Result<(), MoqError> {
-		let mut guard = self.inner.lock().unwrap();
+		let mut guard = self.inner.lock().checked()?;
 		guard
 			.as_mut()
 			.ok_or(MoqError::Closed)?
@@ -441,14 +441,14 @@ impl MoqAudioEncoder {
 
 	/// Submit one codec-sized interleaved f32 PCM frame, whose packet `receive` returns.
 	pub async fn encode(&self, pcm: Vec<f32>) -> Result<(), MoqError> {
-		let mut guard = self.inner.lock().unwrap();
+		let mut guard = self.inner.lock().checked()?;
 		guard.as_mut().ok_or(MoqError::Closed)?.encode(&pcm)?;
 		Ok(())
 	}
 
 	/// Pop the oldest ready packet, or none while the codec holds the rest; call until none.
 	pub fn receive(&self) -> Result<Option<MoqAudioPacket>, MoqError> {
-		let mut guard = self.inner.lock().unwrap();
+		let mut guard = self.inner.lock().checked()?;
 		let packet = guard.as_mut().ok_or(MoqError::Closed)?.receive()?;
 		Ok(packet.map(|packet| MoqAudioPacket {
 			data: packet.payload.to_vec(),
@@ -463,14 +463,14 @@ impl MoqAudioEncoder {
 	/// 1024 from the software encoder, and primes again from the next frame. Media Foundation's
 	/// AAC, Opus, and PCM drop nothing. End a stream with `finish` instead.
 	pub async fn flush(&self) -> Result<(), MoqError> {
-		let mut guard = self.inner.lock().unwrap();
+		let mut guard = self.inner.lock().checked()?;
 		guard.as_mut().ok_or(MoqError::Closed)?.flush()?;
 		Ok(())
 	}
 
 	/// Drain the encoder, optionally padding one final partial frame.
 	pub async fn finish(&self, pcm: Vec<f32>) -> Result<MoqAudioEncoderFinished, MoqError> {
-		let encoder = self.inner.lock().unwrap().take().ok_or(MoqError::Closed)?;
+		let encoder = self.inner.lock().checked()?.take().ok_or(MoqError::Closed)?;
 		let finish = encoder.finish(&pcm)?;
 		Ok(MoqAudioEncoderFinished {
 			discard_padding: finish.discard_padding() as u64,
@@ -482,7 +482,7 @@ impl MoqAudioEncoder {
 	/// without waiting for a garbage collector. A call in flight finishes first. Later calls fail
 	/// with `Closed`; closing again is a no-op.
 	pub fn close(&self) {
-		let encoder = self.inner.lock().unwrap().take();
+		let encoder = self.inner.lock().recover().take();
 		drop(encoder);
 	}
 }
@@ -531,9 +531,9 @@ pub struct MoqAudioProducer {
 impl crate::producer::Child for MoqAudioProducer {
 	fn close(&self) {
 		let _guard = crate::ffi::runtime().enter();
-		let producer = self.inner.lock().unwrap().take();
+		let producer = self.inner.lock().recover().take();
 		if producer.is_some() {
-			self.reservation.lock().unwrap().take();
+			self.reservation.lock().recover().take();
 		}
 		drop(producer);
 	}
@@ -542,14 +542,14 @@ impl crate::producer::Child for MoqAudioProducer {
 impl Drop for MoqAudioProducer {
 	fn drop(&mut self) {
 		let _guard = crate::ffi::runtime().enter();
-		self.reservation.get_mut().unwrap().take();
-		drop(self.inner.get_mut().unwrap().take());
+		self.reservation.get_mut().recover().take();
+		drop(self.inner.get_mut().recover().take());
 	}
 }
 
 impl MoqAudioProducer {
 	fn track_demand(&self) -> Result<moq_net::track::Demand, MoqError> {
-		let guard = self.inner.lock().unwrap();
+		let guard = self.inner.lock().checked()?;
 		let producer = guard.as_ref().ok_or(MoqError::Closed)?;
 		Ok(producer.demand())
 	}
@@ -575,7 +575,7 @@ impl MoqAudioProducer {
 	/// the audio PTS instead of being compressed out by the running sample count.
 	pub fn reanchor(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::runtime().enter();
-		let mut guard = self.inner.lock().unwrap();
+		let mut guard = self.inner.lock().checked()?;
 		let producer = guard.as_mut().ok_or(MoqError::Closed)?;
 		producer.reanchor();
 		Ok(())
@@ -585,7 +585,7 @@ impl MoqAudioProducer {
 	pub fn write(&self, frame: MoqAudioFrame) -> Result<(), MoqError> {
 		let _guard = crate::ffi::runtime().enter();
 		let frame = moq_audio::Frame::try_from(frame)?;
-		let mut guard = self.inner.lock().unwrap();
+		let mut guard = self.inner.lock().checked()?;
 		let producer = guard.as_mut().ok_or(MoqError::Closed)?;
 		producer.write(&frame)?;
 		Ok(())
@@ -596,7 +596,7 @@ impl MoqAudioProducer {
 	/// handle keeps it, and [`finish`](Self::finish) releases it however many handles
 	/// remain, after which they read no rate.
 	pub fn reservation(&self) -> Option<Arc<MoqReservation>> {
-		let guard = self.reservation.lock().unwrap();
+		let guard = self.reservation.lock().recover();
 		Some(Arc::new(MoqReservation::borrowed(guard.as_ref()?)))
 	}
 
@@ -607,9 +607,10 @@ impl MoqAudioProducer {
 		let _guard = crate::ffi::runtime().enter();
 		// Held through the flush, so a racing broadcast close waits it out instead of
 		// missing a track that still publishes.
-		let mut inner = self.inner.lock().unwrap();
+		let mut inner = self.inner.lock().checked()?;
 		let producer = inner.take().ok_or(MoqError::Closed)?;
-		self.reservation.lock().unwrap().take();
+		// Recovered, not checked: the producer is already taken, so its claim goes with it.
+		self.reservation.lock().recover().take();
 		// A failed finish already ended the track with an error, so readers see the failure
 		// rather than `Dropped`, as a failed video drain does.
 		self.children.keep(producer.finish()?);

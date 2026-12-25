@@ -10191,6 +10191,31 @@ fn shutdown_waits_for_an_in_place_poll() {
 	shutdown.join().unwrap();
 }
 
+/// A panic under a broadcast's lock fails its later calls rather than panicking again, and a
+/// close still ends the broadcast and its tracks for readers.
+#[tokio::test]
+async fn a_poisoned_broadcast_reports_the_panic_and_still_closes() {
+	let broadcast = MoqBroadcastProducer::new().unwrap();
+	let track = broadcast.publish_track("data".into(), None).unwrap();
+	let consumer = broadcast.consume_inner().unwrap();
+
+	std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+		broadcast.with_state(|_| -> Result<(), MoqError> { panic!("injected panic under the lock") })
+	}))
+	.unwrap_err();
+
+	let refused = broadcast.publish_track("late".into(), None).map(|_| ());
+	assert!(matches!(refused, Err(MoqError::Task { .. })), "{refused:?}");
+
+	let closed = broadcast.close();
+	assert!(matches!(closed, Err(MoqError::Task { .. })), "{closed:?}");
+	kio::clock::timeout(TIMEOUT, consumer.closed())
+		.await
+		.expect("the broadcast outlived its close");
+	assert!(matches!(track.finish(), Err(MoqError::Closed)));
+	broadcast.close().expect("closing again is a no-op");
+}
+
 /// The broadcast's current catalog, read on the publish side.
 fn published_catalog(
 	broadcast: &MoqBroadcastProducer,

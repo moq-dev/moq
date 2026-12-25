@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use crate::demand::MoqTrackDemand;
 use crate::error::MoqError;
+use crate::ffi::Poisonable;
 
 /// Divides one connection's send estimate among the tracks sharing it.
 ///
@@ -79,7 +80,7 @@ impl MoqReservation {
 
 	/// The claim, or `None` once its owner released it or this handle was cancelled.
 	fn get(&self) -> Option<Arc<moq_net::bandwidth::Reservation>> {
-		match self.claim.lock().unwrap().as_ref()? {
+		match self.claim.lock().recover().as_ref()? {
 			Claim::Owned(inner) => Some(inner.clone()),
 			Claim::Borrowed(inner) => inner.upgrade(),
 		}
@@ -120,7 +121,7 @@ impl MoqReservation {
 	/// [`rate`](Self::rate) is `None`. Terminal.
 	pub fn cancel(&self) {
 		let _guard = crate::ffi::enter();
-		let claim = self.claim.lock().unwrap().take();
+		let claim = self.claim.lock().recover().take();
 		drop(claim);
 	}
 }
@@ -207,7 +208,7 @@ impl MoqViewer {
 		let _guard = crate::ffi::enter();
 		self.inner
 			.lock()
-			.unwrap()
+			.recover()
 			.as_ref()?
 			.rate()
 			.map(moq_net::bandwidth::Rate::as_bps)
@@ -222,7 +223,7 @@ impl MoqViewer {
 		let _guard = crate::ffi::enter();
 		self.inner
 			.lock()
-			.unwrap()
+			.checked()?
 			.as_ref()
 			.ok_or(MoqError::Cancelled)?
 			.update(moq_net::bandwidth::Rate::from_bps(max_bps))
@@ -233,7 +234,7 @@ impl MoqViewer {
 	/// receive estimate to the other viewers. Terminal.
 	pub fn cancel(&self) {
 		let _guard = crate::ffi::enter();
-		let viewer = self.inner.lock().unwrap().take();
+		let viewer = self.inner.lock().recover().take();
 		drop(viewer);
 	}
 }
@@ -299,7 +300,7 @@ impl MoqRateControl {
 
 	/// What the sender should currently be doing.
 	pub fn target(&self) -> MoqRateTarget {
-		self.inner.lock().unwrap().target().into()
+		self.inner.lock().recover().target().into()
 	}
 
 	/// Feed `reservation`'s current grant, returning the new target when it moved enough to
@@ -311,7 +312,7 @@ impl MoqRateControl {
 		let _guard = crate::ffi::enter();
 		// A released claim has no grant, which holds the target like a missing estimate.
 		let grant = reservation.get()?.consume();
-		let mut control = self.inner.lock().unwrap();
+		let mut control = self.inner.lock().recover();
 		control.set_probed(grant.probed());
 		control.update(grant.peek(), kio::clock::now()).map(Into::into)
 	}

@@ -1,4 +1,6 @@
 #![warn(missing_docs)]
+// A panic can abort the host: take a mutex through `ffi::Poisonable`.
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 #![cfg_attr(
 	test,
 	expect(
@@ -51,7 +53,11 @@ uniffi::setup_scaffolding!("moq");
 /// Call it from a host thread. A callback running on a runtime worker would wait on itself.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_ffi_shutdown() {
-	ffi::shutdown();
+	// `ffi::shutdown` contains and logs the panics it expects. This only keeps any other from
+	// aborting the host, so its payload is leaked: dropping one may panic again.
+	if let Err(payload) = std::panic::catch_unwind(ffi::shutdown) {
+		std::mem::forget(payload);
+	}
 }
 
 /// Whether the runtime workers have ever started, which [`moq_ffi_shutdown`] does not undo.

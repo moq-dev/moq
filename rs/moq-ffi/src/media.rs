@@ -10,7 +10,7 @@ use moq_mux::catalog::hang::Extra;
 use crate::consumer::{MoqBroadcastConsumer, MoqFetchGroupOptions, MoqGroupConsumer, MoqSubscription};
 use crate::demand::MoqTrackDemand;
 use crate::error::MoqError;
-use crate::ffi::Polled;
+use crate::ffi::{Poisonable, Polled};
 use crate::producer::{Child, Children, MoqBroadcastProducer, MoqTrackRequest};
 
 /// A width and height in pixels.
@@ -539,7 +539,7 @@ impl MoqMediaProducer {
 	fn video_priority(&self) -> Result<i8, MoqError> {
 		match self {
 			Self::Track { producer } => {
-				let guard = producer.inner.lock().unwrap();
+				let guard = producer.inner.lock().checked()?;
 				guard
 					.as_ref()
 					.ok_or(MoqError::Closed)?
@@ -551,7 +551,7 @@ impl MoqMediaProducer {
 			Self::Stream { producer } => Ok(producer
 				.inner
 				.lock()
-				.unwrap()
+				.checked()?
 				.as_ref()
 				.ok_or(MoqError::Closed)?
 				.priority),
@@ -590,7 +590,7 @@ impl MoqMediaTimebase {
 	/// `Closed`, and closing again is a no-op.
 	pub fn close(&self) {
 		if let Some(broadcast) = self.broadcast.upgrade()
-			&& let Some(state) = broadcast.state.lock().unwrap().open()
+			&& let Some(state) = broadcast.state.lock().recover().open()
 		{
 			state.timebases.remove(&(Arc::as_ptr(&self.key) as usize));
 		}
@@ -1166,7 +1166,7 @@ pub struct MoqMediaTrackStreamProducer {
 impl Child for MoqMediaContainerProducer {
 	fn close(&self) {
 		let _guard = crate::ffi::enter();
-		let container = self.inner.lock().unwrap().take();
+		let container = self.inner.lock().recover().take();
 		drop(container);
 	}
 }
@@ -1180,7 +1180,7 @@ impl Drop for MoqMediaContainerProducer {
 impl Child for MoqMediaTrackProducer {
 	fn close(&self) {
 		let _guard = crate::ffi::enter();
-		let media = self.inner.lock().unwrap().take();
+		let media = self.inner.lock().recover().take();
 		drop(media);
 	}
 }
@@ -1188,14 +1188,14 @@ impl Child for MoqMediaTrackProducer {
 impl Drop for MoqMediaTrackProducer {
 	fn drop(&mut self) {
 		let _guard = crate::ffi::enter();
-		drop(self.inner.get_mut().unwrap().take());
+		drop(self.inner.get_mut().recover().take());
 	}
 }
 
 impl Child for MoqMediaTrackStreamProducer {
 	fn close(&self) {
 		let _guard = crate::ffi::enter();
-		let media = self.inner.lock().unwrap().take();
+		let media = self.inner.lock().recover().take();
 		drop(media);
 	}
 }
@@ -1203,7 +1203,7 @@ impl Child for MoqMediaTrackStreamProducer {
 impl Drop for MoqMediaTrackStreamProducer {
 	fn drop(&mut self) {
 		let _guard = crate::ffi::enter();
-		drop(self.inner.get_mut().unwrap().take());
+		drop(self.inner.get_mut().recover().take());
 	}
 }
 
@@ -1363,7 +1363,7 @@ impl MoqMediaTrackProducer {
 	/// A frame that changes the decoder identity publishes under a new track name, so read this
 	/// again after [`write_frame`](Self::write_frame) rather than holding the first handle.
 	pub fn demand(&self) -> Result<Arc<MoqTrackDemand>, MoqError> {
-		let guard = self.inner.lock().unwrap();
+		let guard = self.inner.lock().checked()?;
 		Ok(MoqTrackDemand::new(
 			guard.as_ref().ok_or(MoqError::Closed)?.import.demand(),
 		))
@@ -1381,7 +1381,7 @@ impl MoqMediaTrackProducer {
 	/// payload and its caller-supplied timestamp, which must be scaled.
 	pub fn write_frame(&self, frame: MoqFrame) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		let mut guard = self.inner.lock().unwrap();
+		let mut guard = self.inner.lock().checked()?;
 		let media = guard.as_mut().ok_or(MoqError::Closed)?;
 
 		if frame.timestamp.scale.is_none() {
@@ -1406,7 +1406,7 @@ impl MoqMediaTrackProducer {
 	/// and video must resume on a keyframe.
 	pub fn discontinuity(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		let mut guard = self.inner.lock().unwrap();
+		let mut guard = self.inner.lock().checked()?;
 		let media = guard.as_mut().ok_or(MoqError::Closed)?;
 		media.import.discontinuity()?;
 		Ok(())
@@ -1422,7 +1422,7 @@ impl MoqMediaTrackProducer {
 	/// track refuses.
 	pub fn set_enabled(&self, enabled: bool) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		let mut guard = self.inner.lock().unwrap();
+		let mut guard = self.inner.lock().checked()?;
 		let media = guard.as_mut().ok_or(MoqError::Closed)?;
 		media.import.set_enabled(enabled).map_err(|err| MoqError::Codec {
 			reason: format!("set enabled failed: {err}"),
@@ -1436,7 +1436,7 @@ impl MoqMediaTrackProducer {
 	/// its keyframes, so this only closes one early, such as at a segment boundary.
 	pub fn cut(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		let mut guard = self.inner.lock().unwrap();
+		let mut guard = self.inner.lock().checked()?;
 		let media = guard.as_mut().ok_or(MoqError::Closed)?;
 		media.import.cut(None).map_err(|err| MoqError::Codec {
 			reason: format!("cut failed: {err}"),
@@ -1450,7 +1450,7 @@ impl MoqMediaTrackProducer {
 	/// failed finish drops the track unfinished instead.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		let mut guard = self.inner.lock().unwrap();
+		let mut guard = self.inner.lock().checked()?;
 		let media = guard.take().ok_or(MoqError::Closed)?;
 		// A failed finish already dropped the track unfinished.
 		let finished = media.import.finish().map_err(|err| MoqError::Codec {
@@ -1472,7 +1472,7 @@ impl MoqMediaContainerProducer {
 		self.driver.check()?;
 		let result = (|| {
 			let _guard = crate::ffi::enter();
-			let mut guard = self.inner.lock().unwrap();
+			let mut guard = self.inner.lock().checked()?;
 			let container = guard.as_mut().ok_or(MoqError::Closed)?;
 			container.import.decode(&payload).map_err(|err| MoqError::Codec {
 				reason: format!("decode failed: {err}"),
@@ -1493,7 +1493,7 @@ impl MoqMediaContainerProducer {
 		self.driver.check()?;
 		let result = (|| {
 			let _guard = crate::ffi::enter();
-			let mut guard = self.inner.lock().unwrap();
+			let mut guard = self.inner.lock().checked()?;
 			let container = guard.as_mut().ok_or(MoqError::Closed)?;
 			container.import.cut().map_err(|err| MoqError::Codec {
 				reason: format!("cut failed: {err}"),
@@ -1513,7 +1513,7 @@ impl MoqMediaContainerProducer {
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let result = (|| {
 			let _guard = crate::ffi::enter();
-			let mut guard = self.inner.lock().unwrap();
+			let mut guard = self.inner.lock().checked()?;
 			let container = guard.take().ok_or(MoqError::Closed)?;
 			let finished = container.import.finish().map_err(|err| MoqError::Codec {
 				reason: format!("finish failed: {err}"),
@@ -1536,7 +1536,7 @@ impl MoqMediaContainerProducer {
 impl MoqMediaTrackStreamProducer {
 	/// A watch-only handle to whether this track has subscribers.
 	pub fn demand(&self) -> Result<Arc<MoqTrackDemand>, MoqError> {
-		let guard = self.inner.lock().unwrap();
+		let guard = self.inner.lock().checked()?;
 		Ok(MoqTrackDemand::new(
 			guard.as_ref().ok_or(MoqError::Closed)?.import.demand(),
 		))
@@ -1553,7 +1553,7 @@ impl MoqMediaTrackStreamProducer {
 	/// chunks.
 	pub fn write(&self, payload: Vec<u8>) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		let mut guard = self.inner.lock().unwrap();
+		let mut guard = self.inner.lock().checked()?;
 		let media = guard.as_mut().ok_or(MoqError::Closed)?;
 		media.import.decode(&payload).map_err(|err| MoqError::Codec {
 			reason: format!("decode failed: {err}"),
@@ -1570,7 +1570,7 @@ impl MoqMediaTrackStreamProducer {
 	/// the next keyframe in the stream.
 	pub fn set_enabled(&self, enabled: bool) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		let mut guard = self.inner.lock().unwrap();
+		let mut guard = self.inner.lock().checked()?;
 		let media = guard.as_mut().ok_or(MoqError::Closed)?;
 		media.import.set_enabled(enabled).map_err(|err| MoqError::Codec {
 			reason: format!("set enabled failed: {err}"),
@@ -1584,7 +1584,7 @@ impl MoqMediaTrackStreamProducer {
 	/// failed finish drops the track unfinished instead.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		let mut guard = self.inner.lock().unwrap();
+		let mut guard = self.inner.lock().checked()?;
 		let media = guard.take().ok_or(MoqError::Closed)?;
 		// A failed finish already dropped the track unfinished.
 		let finished = media.import.finish().map_err(|err| MoqError::Codec {

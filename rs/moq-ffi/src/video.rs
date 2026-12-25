@@ -17,6 +17,7 @@ use crate::bandwidth::{MoqAllocator, MoqReservation};
 use crate::consumer::MoqBroadcastConsumer;
 use crate::demand::MoqTrackDemand;
 use crate::error::MoqError;
+use crate::ffi::{Poisonable, panic_error};
 use crate::media::MoqTimestamp;
 
 /// A CPU pixel layout: what [`MoqVideoProducer::write`] is fed, and what
@@ -329,7 +330,7 @@ impl MoqVideoEncoder {
 	/// Take the sink for one call: `Busy` while another call holds it, `Closed` once it
 	/// closed or a panic released it.
 	fn lease(&self) -> Result<SinkLease, MoqError> {
-		let mut phase = self.inner.lock().map_err(|_| panic_error())?;
+		let mut phase = self.inner.lock().checked()?;
 		match std::mem::replace(&mut *phase, SinkPhase::Busy) {
 			SinkPhase::Idle(sink) => Ok(SinkLease {
 				slot: self.inner.clone(),
@@ -368,7 +369,7 @@ impl std::ops::DerefMut for SinkLease {
 impl Drop for SinkLease {
 	fn drop(&mut self) {
 		let Some(sink) = self.sink.take() else { return };
-		let mut phase = self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		let mut phase = self.slot.lock().recover();
 		if matches!(*phase, SinkPhase::Busy) && !std::thread::panicking() {
 			*phase = SinkPhase::Idle(sink);
 		} else {
@@ -441,16 +442,12 @@ impl MoqVideoEncoder {
 	/// but without waiting for a garbage collector. A call in flight finishes, then releases it.
 	/// Later calls fail with `Closed`; closing again is a no-op.
 	pub fn close(&self) {
-		let mut phase = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		let mut phase = self.inner.lock().recover();
 		let released = std::mem::replace(&mut *phase, SinkPhase::Closed);
 		// Outside the lock: releasing the sink joins its codec thread.
 		drop(phase);
 		drop(released);
 	}
-}
-
-fn panic_error() -> MoqError {
-	crate::session::map_closed_error(moq_tokio::Error::Panic)
 }
 
 /// Run a codec call on the runtime's workers rather than in its caller's poll.
@@ -623,7 +620,7 @@ impl MoqVideoProducer {
 	/// Take the producer for one call: `Busy` while another call holds it, `Closed` once it
 	/// finished or its broadcast closed.
 	fn lease(&self) -> Result<ProducerLease, MoqError> {
-		let mut phase = self.phase.lock().map_err(|_| panic_error())?;
+		let mut phase = self.phase.lock().checked()?;
 		if self.stopped() {
 			return Err(MoqError::Closed);
 		}
@@ -654,7 +651,7 @@ impl MoqVideoProducer {
 
 	/// This rendition's place in a simulcast ladder, read through a call in flight.
 	fn rung(&self) -> Result<moq_video::encode::Rung, MoqError> {
-		match &*self.phase.lock().map_err(|_| panic_error())? {
+		match &*self.phase.lock().checked()? {
 			VideoPhase::Idle(producer) => Ok(producer.rung()),
 			VideoPhase::Busy { rung, .. } if !self.stopped() => Ok(rung.clone()),
 			VideoPhase::Busy { .. } | VideoPhase::Closed => Err(MoqError::Closed),
@@ -664,7 +661,7 @@ impl MoqVideoProducer {
 	/// The bitrate the encoder produces at, or 0 while disabled.
 	#[cfg(test)]
 	pub(crate) fn applied_bitrate(&self) -> u64 {
-		match &*self.phase.lock().unwrap() {
+		match &*self.phase.lock().recover() {
 			VideoPhase::Idle(producer) => producer.bitrate().map_or(0, moq_net::bandwidth::Rate::as_bps),
 			_ => panic!("read between calls"),
 		}
@@ -716,7 +713,7 @@ impl ProducerLease {
 impl Drop for ProducerLease {
 	fn drop(&mut self) {
 		let _guard = crate::ffi::enter();
-		let mut phase = self.phase.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		let mut phase = self.phase.lock().recover();
 		let released = std::mem::replace(&mut *phase, VideoPhase::Closed);
 		let Some(producer) = self.producer.take() else { return };
 		// The broadcast closed during the call, or a panic left the producer mid-call: release
@@ -735,7 +732,7 @@ impl Drop for ProducerLease {
 impl crate::producer::Child for VideoState {
 	fn close(&self) {
 		let _guard = crate::ffi::runtime().enter();
-		let mut phase = self.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		let mut phase = self.lock().recover();
 		// Under the lock a lease is handed back under, so a call either sees the stop when it
 		// hands the producer back, or already did and left it here to release.
 		let _ = self.stop.close();
@@ -758,7 +755,7 @@ impl crate::producer::Child for VideoState {
 impl Drop for MoqVideoProducer {
 	fn drop(&mut self) {
 		let _guard = crate::ffi::runtime().enter();
-		let mut phase = self.phase.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		let mut phase = self.phase.lock().recover();
 		// A call still in flight keeps the producer, still reachable by a broadcast close, and
 		// releases it on a runtime worker once it hands it back to a phase only it holds.
 		if matches!(*phase, VideoPhase::Busy { .. }) {
@@ -777,7 +774,7 @@ impl MoqVideoProducer {
 	/// A watch-only handle to whether this video track has subscribers.
 	/// Wait for demand before writing a finite clip, since unwatched writes are dropped.
 	pub fn demand(&self) -> Result<Arc<MoqTrackDemand>, MoqError> {
-		let demand = match &*self.phase.lock().map_err(|_| panic_error())? {
+		let demand = match &*self.phase.lock().checked()? {
 			VideoPhase::Idle(producer) => producer.demand(),
 			VideoPhase::Busy { demand, .. } if !self.stopped() => demand.clone(),
 			VideoPhase::Busy { .. } | VideoPhase::Closed => return Err(MoqError::Closed),
@@ -881,7 +878,7 @@ impl MoqVideoProducer {
 	/// instead, releasing the old claim, so read this again after [`write`](Self::write).
 	pub fn reservation(&self) -> Option<Arc<MoqReservation>> {
 		self.bandwidth.as_ref()?;
-		let phase = self.phase.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		let phase = self.phase.lock().recover();
 		let reservation = match &*phase {
 			VideoPhase::Idle(producer) => producer.reservation().clone(),
 			VideoPhase::Busy { reservation, .. } if !self.stopped() => reservation.upgrade()?,
@@ -1124,7 +1121,7 @@ impl MoqVideoDecodedFrame {
 	/// [`pixels`](Self::pixels) and [`surface`](Self::surface) calls fail with
 	/// [`MoqError::Closed`]. Closing again is a no-op.
 	pub fn close(&self) {
-		let frame = self.frame.lock().unwrap().take();
+		let frame = self.frame.lock().recover().take();
 		drop(frame);
 	}
 
@@ -1134,7 +1131,7 @@ impl MoqVideoDecodedFrame {
 	///
 	/// A retained surface is downloaded first.
 	pub fn pixels(&self, format: Arc<MoqVideoPixelFormat>) -> Result<Vec<u8>, MoqError> {
-		let frame = self.frame.lock().unwrap();
+		let frame = self.frame.lock().checked()?;
 		let surface = &frame.as_ref().ok_or(MoqError::Closed)?.surface;
 		match format.0 {
 			PixelFormat::I420 => surface.to_i420().map(|i420| i420.into_owned().into_data()),
@@ -1152,7 +1149,7 @@ impl MoqVideoDecodedFrame {
 	///
 	/// Only a [`surface`](MoqVideoDecoderOutput::surface) decode produces one.
 	pub fn surface(&self) -> Result<Option<MoqVideoSurface>, MoqError> {
-		let frame = self.frame.lock().unwrap();
+		let frame = self.frame.lock().checked()?;
 		Ok(match &frame.as_ref().ok_or(MoqError::Closed)?.surface {
 			moq_video::Surface::I420(_) => None,
 			#[cfg(any(target_os = "macos", target_os = "ios"))]

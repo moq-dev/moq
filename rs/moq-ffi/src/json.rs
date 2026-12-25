@@ -15,7 +15,7 @@ use serde_json::Value;
 use crate::consumer::{MoqBroadcastConsumer, MoqTrackConsumer};
 use crate::demand::MoqTrackDemand;
 use crate::error::MoqError;
-use crate::ffi::Polled;
+use crate::ffi::{Poisonable, Polled};
 use crate::join::Join;
 use crate::media::MoqTimestamp;
 use crate::producer::{Child, Children, MoqBroadcastProducer, MoqTrackProducer};
@@ -143,7 +143,11 @@ impl MoqJsonSnapshotProducer {
 				if alive.poll_closed(waiter).is_ready() {
 					return std::task::Poll::Ready(true);
 				}
-				match inner.lock().unwrap().as_ref() {
+				// Nothing safe to restate after a panic mid-edit, which the caller's next edit reports.
+				let Ok(guard) = inner.lock() else {
+					return std::task::Poll::Ready(true);
+				};
+				match guard.as_ref() {
 					Some(producer) => producer.poll_refresh(waiter).map(|res| res.is_err()),
 					None => std::task::Poll::Ready(true),
 				}
@@ -161,7 +165,7 @@ impl Child for MoqJsonSnapshotProducer {
 		let _guard = crate::ffi::enter();
 		// Taken out of the slot the refresh task shares, so its clone of the slot holds no
 		// producer, then released outside the lock.
-		let producer = self.inner.lock().unwrap().take();
+		let producer = self.inner.lock().recover().take();
 		let _ = self.alive.close();
 		drop(producer);
 	}
@@ -171,7 +175,7 @@ impl Drop for MoqJsonSnapshotProducer {
 	fn drop(&mut self) {
 		let _guard = crate::ffi::enter();
 		let _ = self.alive.close();
-		drop(self.inner.lock().unwrap().take());
+		drop(self.inner.lock().recover().take());
 	}
 }
 
@@ -231,7 +235,7 @@ impl MoqJsonSnapshotProducer {
 		let _guard = crate::ffi::enter();
 		let value: Value = serde_json::from_str(&value)?;
 		let timestamp = timestamp.try_into()?;
-		let mut guard = self.inner.lock().unwrap();
+		let mut guard = self.inner.lock().checked()?;
 		let producer = guard.as_mut().ok_or(MoqError::Closed)?;
 		producer.update(&value, timestamp)?;
 		Ok(())
@@ -239,7 +243,7 @@ impl MoqJsonSnapshotProducer {
 
 	/// A watch-only handle to whether this track has subscribers.
 	pub fn demand(&self) -> Result<Arc<MoqTrackDemand>, MoqError> {
-		let guard = self.inner.lock().unwrap();
+		let guard = self.inner.lock().checked()?;
 		Ok(MoqTrackDemand::new(guard.as_ref().ok_or(MoqError::Closed)?.demand()))
 	}
 
@@ -252,7 +256,7 @@ impl MoqJsonSnapshotProducer {
 	/// Finish the track, closing any open group.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		let producer = self.inner.lock().unwrap().take().ok_or(MoqError::Closed)?;
+		let producer = self.inner.lock().checked()?.take().ok_or(MoqError::Closed)?;
 		let _ = self.alive.close();
 		producer.finish()?;
 		Ok(())
@@ -433,7 +437,7 @@ pub struct MoqJsonStreamProducer {
 impl Child for MoqJsonStreamProducer {
 	fn close(&self) {
 		let _guard = crate::ffi::enter();
-		let producer = self.inner.lock().unwrap().take();
+		let producer = self.inner.lock().recover().take();
 		drop(producer);
 	}
 }
@@ -441,7 +445,7 @@ impl Child for MoqJsonStreamProducer {
 impl Drop for MoqJsonStreamProducer {
 	fn drop(&mut self) {
 		let _guard = crate::ffi::enter();
-		drop(self.inner.get_mut().unwrap().take());
+		drop(self.inner.get_mut().recover().take());
 	}
 }
 
@@ -478,7 +482,7 @@ impl MoqJsonStreamProducer {
 		let _guard = crate::ffi::enter();
 		let value: Value = serde_json::from_str(&value)?;
 		let timestamp = timestamp.try_into()?;
-		let mut guard = self.inner.lock().unwrap();
+		let mut guard = self.inner.lock().checked()?;
 		let producer = guard.as_mut().ok_or(MoqError::Closed)?;
 		producer.append(&value, timestamp)?;
 		Ok(())
@@ -486,7 +490,7 @@ impl MoqJsonStreamProducer {
 
 	/// A watch-only handle to whether this track has subscribers.
 	pub fn demand(&self) -> Result<Arc<MoqTrackDemand>, MoqError> {
-		let guard = self.inner.lock().unwrap();
+		let guard = self.inner.lock().checked()?;
 		Ok(MoqTrackDemand::new(guard.as_ref().ok_or(MoqError::Closed)?.demand()))
 	}
 
@@ -499,7 +503,7 @@ impl MoqJsonStreamProducer {
 	/// Finish the track, closing the group.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		let producer = self.inner.lock().unwrap().take().ok_or(MoqError::Closed)?;
+		let producer = self.inner.lock().checked()?.take().ok_or(MoqError::Closed)?;
 		producer.finish()?;
 		Ok(())
 	}
@@ -590,7 +594,11 @@ impl MoqJsonWindowProducer {
 				if alive.poll_closed(waiter).is_ready() {
 					return std::task::Poll::Ready(true);
 				}
-				match inner.lock().unwrap().as_ref() {
+				// Nothing safe to restate after a panic mid-edit, which the caller's next edit reports.
+				let Ok(guard) = inner.lock() else {
+					return std::task::Poll::Ready(true);
+				};
+				match guard.as_ref() {
 					Some(producer) => producer.poll_refresh(waiter).map(|res| res.is_err()),
 					None => std::task::Poll::Ready(true),
 				}
@@ -607,7 +615,7 @@ impl MoqJsonWindowProducer {
 		f: impl FnOnce(&mut moq_json::window::Producer<Value>) -> moq_json::Result<()>,
 	) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		let mut guard = self.inner.lock().unwrap();
+		let mut guard = self.inner.lock().checked()?;
 		Ok(f(guard.as_mut().ok_or(MoqError::Closed)?)?)
 	}
 }
@@ -617,7 +625,7 @@ impl Child for MoqJsonWindowProducer {
 		let _guard = crate::ffi::enter();
 		// Taken out of the slot the refresh task shares, so its clone of the slot holds no
 		// producer, then released outside the lock.
-		let producer = self.inner.lock().unwrap().take();
+		let producer = self.inner.lock().recover().take();
 		let _ = self.alive.close();
 		drop(producer);
 	}
@@ -627,7 +635,7 @@ impl Drop for MoqJsonWindowProducer {
 	fn drop(&mut self) {
 		let _guard = crate::ffi::enter();
 		let _ = self.alive.close();
-		drop(self.inner.lock().unwrap().take());
+		drop(self.inner.lock().recover().take());
 	}
 }
 
@@ -687,7 +695,7 @@ impl MoqJsonWindowProducer {
 
 	/// A watch-only handle to whether this track has subscribers.
 	pub fn demand(&self) -> Result<Arc<MoqTrackDemand>, MoqError> {
-		let guard = self.inner.lock().unwrap();
+		let guard = self.inner.lock().checked()?;
 		Ok(MoqTrackDemand::new(guard.as_ref().ok_or(MoqError::Closed)?.demand()))
 	}
 
@@ -702,7 +710,7 @@ impl MoqJsonWindowProducer {
 	/// The broadcast keeps the finished window until it ends, so a late subscriber still finds it.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		let producer = self.inner.lock().unwrap().take().ok_or(MoqError::Closed)?;
+		let producer = self.inner.lock().checked()?.take().ok_or(MoqError::Closed)?;
 		let _ = self.alive.close();
 		let finished = producer.finish()?;
 		if let Some(family) = &self.family {

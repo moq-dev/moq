@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::error::MoqError;
-use crate::ffi::{OneShot, Task};
+use crate::ffi::{OneShot, Poisonable, Task};
 use crate::origin::MoqOriginProducer;
 use crate::session::{MoqQuicConfig, MoqSession};
 
@@ -163,7 +163,7 @@ struct Rollback<'a>(&'a std::sync::Mutex<Phase>);
 impl Drop for Rollback<'_> {
 	fn drop(&mut self) {
 		// A drop may run while a panic unwinds, so a poisoned lock must not panic again.
-		let mut phase = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		let mut phase = self.0.lock().recover();
 		if matches!(*phase, Phase::Starting(_)) {
 			let Phase::Starting(listening) = std::mem::replace(&mut *phase, Phase::Cancelled(Default::default()))
 			else {
@@ -332,7 +332,7 @@ impl MoqServer {
 	/// Whether an `accept` is waiting on the queue.
 	#[cfg(test)]
 	pub(crate) fn accepting(&self) -> bool {
-		match &*self.phase.lock().unwrap() {
+		match &*self.phase.lock().recover() {
 			Phase::Starting(listening) | Phase::Listening(listening) => listening.queue.try_lock().is_err(),
 			Phase::Idle(_) | Phase::Cancelled(_) => false,
 		}
@@ -358,7 +358,7 @@ impl MoqServer {
 	/// which is useful when binding to an ephemeral port (`:0`).
 	pub async fn listen(&self) -> Result<String, MoqError> {
 		let started = {
-			let mut phase = self.phase.lock().unwrap();
+			let mut phase = self.phase.lock().checked()?;
 			match &mut *phase {
 				Phase::Idle(idle) => {
 					// A loop a dropped listen started may still hold the address.
@@ -387,7 +387,7 @@ impl MoqServer {
 		})
 		.await;
 		let after = {
-			let mut phase = self.phase.lock().unwrap();
+			let mut phase = self.phase.lock().checked()?;
 			match std::mem::replace(&mut *phase, Phase::Cancelled(Default::default())) {
 				Phase::Cancelled(driver) => {
 					*phase = Phase::Cancelled(driver.clone());
@@ -417,7 +417,7 @@ impl MoqServer {
 	/// `listen()` must be called first. Dropping the returned future aborts this
 	/// call alone and leaves the server listening.
 	pub async fn accept(&self) -> Result<Option<Arc<MoqRequest>>, MoqError> {
-		let listening = match &*self.phase.lock().unwrap() {
+		let listening = match &*self.phase.lock().checked()? {
 			Phase::Idle(_) => return Err(not_listening()),
 			Phase::Starting(listening) | Phase::Listening(listening) => {
 				Ok((listening.driver.clone(), listening.queue.clone()))
@@ -443,7 +443,7 @@ impl MoqServer {
 			})
 			.await;
 		// Read after the wait, so a parked accept holds no origin past a cancel.
-		let origins = match &*self.phase.lock().unwrap() {
+		let origins = match &*self.phase.lock().checked()? {
 			Phase::Cancelled(driver) => Err(driver.clone()),
 			Phase::Idle(idle) => Ok(idle.origins.clone()),
 			Phase::Starting(listening) | Phase::Listening(listening) => Ok(listening.origins.clone()),
@@ -467,7 +467,7 @@ impl MoqServer {
 	/// WebTransport's `serverCertificateHashes`. Returns an error if called
 	/// before `listen()`.
 	pub fn cert_fingerprints(&self) -> Result<Vec<String>, MoqError> {
-		match &*self.phase.lock().unwrap() {
+		match &*self.phase.lock().checked()? {
 			Phase::Idle(_) => Err(not_listening()),
 			Phase::Starting(listening) | Phase::Listening(listening) => {
 				listening.driver.check()?;
@@ -487,7 +487,7 @@ impl MoqServer {
 	/// `cert_fingerprints()` returns `Cancelled` afterwards.
 	pub fn cancel(&self) {
 		// Closed under the lock, so a concurrent `cancel` returns only once the socket is released.
-		let mut phase = self.phase.lock().unwrap();
+		let mut phase = self.phase.lock().recover();
 		let driver = match std::mem::replace(&mut *phase, Phase::Cancelled(Default::default())) {
 			Phase::Idle(mut idle) => idle.settle(),
 			Phase::Starting(listening) | Phase::Listening(listening) => listening.close(),

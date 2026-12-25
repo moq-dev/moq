@@ -14,6 +14,37 @@ pub(crate) fn duration(duration: std::time::Duration) -> std::time::Duration {
 	duration.min(std::time::Duration::from_nanos(i64::MAX as u64))
 }
 
+/// The error a call reports when a panic, its own or another call's, left it nothing to answer from.
+pub(crate) fn panic_error() -> MoqError {
+	crate::session::map_closed_error(moq_tokio::Error::Panic)
+}
+
+/// How this crate takes a [`std::sync::Mutex`] another call may have poisoned by panicking.
+///
+/// Never `unwrap`: a second panic can cross a boundary that aborts the host.
+pub(crate) trait Poisonable {
+	/// What the lock hands out: a guard, or `&mut T` from `get_mut`.
+	type Guard;
+
+	/// Refuse a poisoned value, for a call that can report it.
+	fn checked(self) -> Result<Self::Guard, MoqError>;
+
+	/// Take the value as the panic left it, for a call that cannot fail or must release it.
+	fn recover(self) -> Self::Guard;
+}
+
+impl<G> Poisonable for std::sync::LockResult<G> {
+	type Guard = G;
+
+	fn checked(self) -> Result<G, MoqError> {
+		self.map_err(|_| panic_error())
+	}
+
+	fn recover(self) -> G {
+		self.unwrap_or_else(std::sync::PoisonError::into_inner)
+	}
+}
+
 /// A worker runtime driving I/O, timers, and background work beside host-polled calls.
 static RUNTIME: std::sync::OnceLock<Runtime> = std::sync::OnceLock::new();
 
@@ -111,7 +142,7 @@ impl Runtime {
 			.thread_name("moq-ffi-worker")
 			.enable_all()
 			.build()
-			.unwrap();
+			.expect("failed to build runtime");
 		let handle = runtime.handle().clone();
 		// Before any task runs, so every read and timer lands on it.
 		#[cfg(any(test, feature = "testing"))]
@@ -181,25 +212,39 @@ pub(crate) fn shutdown() {
 impl Runtime {
 	fn shutdown(&self) {
 		let runtime = self;
-		let mut owner = runtime.thread.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		let mut owner = runtime.thread.lock().recover();
 		let Some(thread) = owner.take() else {
 			return;
 		};
 		// Before the thread stops, so no call awaited in place polls the runtime after it is gone.
-		let idling = runtime.idling.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		let idling = runtime.idling.lock().recover();
 		runtime.polls.fetch_or(STOPPED, Ordering::SeqCst);
 		drop(
 			runtime
 				.idle
 				.wait_while(idling, |_| runtime.polls.load(Ordering::SeqCst) != STOPPED)
-				.unwrap_or_else(std::sync::PoisonError::into_inner),
+				.recover(),
 		);
-		// Outside the lock: a waker may poll inline, which takes it.
-		let _ = runtime.stopped.close();
+		// Outside the lock: a waker may poll inline, which takes it. Contained, since a waker that
+		// panics must not skip the join: the host may unload this code once shutdown returns.
+		let closed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.stopped.close()));
 		let _ = thread.stop.send(());
-		thread.join.join().expect("runtime owner panicked");
+		let joined = thread.join.join();
 		// Retain the owner lock until the join completes, including concurrent shutdown calls.
 		drop(owner);
+		// Logged last, as a subscriber may panic too.
+		if let Err(payload) = closed {
+			tracing::error!(
+				panic = moq_tokio::panic::message(payload.as_ref()),
+				"waking a parked call panicked"
+			);
+		}
+		if let Err(payload) = joined {
+			tracing::error!(
+				panic = moq_tokio::panic::message(payload.as_ref()),
+				"runtime owner panicked"
+			);
+		}
 	}
 }
 
@@ -227,7 +272,7 @@ impl Drop for Polling {
 		if runtime.polls.fetch_sub(1, Ordering::SeqCst) == STOPPED + 1 {
 			// The last poll a waiting shutdown counts. Under the lock, so the wake cannot land
 			// between its check and its wait.
-			let _idling = runtime.idling.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+			let _idling = runtime.idling.lock().recover();
 			runtime.idle.notify_all();
 		}
 	}
@@ -855,7 +900,7 @@ impl<T> OneShot<T> {
 
 	fn lock(&self) -> std::sync::MutexGuard<'_, Answer<T>> {
 		// Nothing panics under this lock: every answer runs outside it.
-		self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+		self.0.lock().recover()
 	}
 
 	/// Read the pending request, or fail with why it can no longer be answered.
@@ -1243,6 +1288,96 @@ mod tests {
 			"a concurrent shutdown returned with a callback in flight"
 		);
 		runtime.shutdown();
+	}
+
+	/// A panicked owner thread is logged, not unwound into the host, and is joined first.
+	#[test]
+	fn shutdown_contains_a_panicked_owner() {
+		let runtime = Runtime::new(false);
+		let finished = Arc::new(AtomicBool::new(false));
+		let mut owner = runtime.thread.lock().unwrap();
+		let inner = owner.take().unwrap();
+		let (stop, stopped) = tokio::sync::oneshot::channel();
+		*owner = Some(Thread {
+			stop,
+			join: std::thread::spawn({
+				let finished = finished.clone();
+				move || {
+					stopped.blocking_recv().unwrap();
+					inner.stop.send(()).unwrap();
+					inner.join.join().unwrap();
+					finished.store(true, Ordering::SeqCst);
+					panic!("injected owner panic");
+				}
+			}),
+		});
+		drop(owner);
+
+		runtime.shutdown();
+		assert!(
+			finished.load(Ordering::SeqCst),
+			"shutdown returned before the owner ended"
+		);
+		runtime.shutdown();
+	}
+
+	/// A parked call whose waker panics must not leave the workers running after shutdown.
+	#[test]
+	fn shutdown_joins_the_owner_past_a_panicking_waker() {
+		struct Panics(AtomicBool);
+		impl std::task::Wake for Panics {
+			fn wake(self: Arc<Self>) {
+				self.wake_by_ref();
+			}
+			fn wake_by_ref(self: &Arc<Self>) {
+				self.0.store(true, Ordering::SeqCst);
+				panic!("injected waker panic");
+			}
+		}
+		struct Released(Arc<AtomicBool>);
+		impl Drop for Released {
+			fn drop(&mut self) {
+				self.0.store(true, Ordering::SeqCst);
+			}
+		}
+
+		let runtime = Runtime::new(false);
+		let released = Arc::new(AtomicBool::new(false));
+		let held = Released(released.clone());
+		let _child = runtime.background(async move {
+			let _held = held;
+			std::future::pending().await
+		});
+		let panics = Arc::new(Panics(AtomicBool::new(false)));
+		let waker = Waker::from(panics.clone());
+		let mut parked = Box::pin(kio::wait(|waiter| runtime.stopped.poll_closed(waiter)));
+		assert!(parked.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+
+		runtime.shutdown();
+		assert!(panics.0.load(Ordering::SeqCst), "the parked call was never woken");
+		assert!(
+			released.load(Ordering::SeqCst),
+			"shutdown returned with the runtime running"
+		);
+	}
+
+	#[test]
+	fn a_poisoned_mutex_is_refused_or_recovered() {
+		let mut mutex = std::sync::Mutex::new(1);
+		assert_eq!(*mutex.lock().checked().unwrap(), 1);
+
+		std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+			let mut value = mutex.lock().unwrap();
+			*value = 2;
+			panic!("injected panic under the lock");
+		}))
+		.unwrap_err();
+		assert!(mutex.is_poisoned());
+
+		assert!(matches!(mutex.lock().checked(), Err(MoqError::Task { .. })));
+		assert_eq!(*mutex.lock().recover(), 2);
+		assert!(matches!(mutex.get_mut().checked(), Err(MoqError::Task { .. })));
+		assert_eq!(*mutex.get_mut().recover(), 2);
 	}
 
 	/// A host continuation that blocks once woken from a root child, as one resumed inline by

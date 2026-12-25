@@ -9,7 +9,7 @@ use crate::auth::{MoqCredential, MoqGrantConsumer, MoqTokenWatch};
 use crate::bandwidth::MoqAllocator;
 use crate::consumer::MoqBroadcastConsumer;
 use crate::error::MoqError;
-use crate::ffi::Task;
+use crate::ffi::{Poisonable, Task};
 use crate::origin::{MoqOriginConsumer, MoqOriginProducer};
 
 /// Configuration for [`MoqClient::new`], mirroring moq-tokio's client config.
@@ -1087,7 +1087,7 @@ impl Drop for MoqSession {
 		// lingering CLOSE task, which panics if no reactor is in context. We can't leave this to the last `Session` clone's drop: clones
 		// live in the `closed` task and the connection state, released after
 		// this guard, off-runtime. Close-once dedup then makes those trailing drops no-ops.
-		if matches!(self.ending.get_mut().unwrap(), Ending::Open) {
+		if matches!(self.ending.get_mut().recover(), Ending::Open) {
 			self.teardown(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		}
 	}
@@ -1115,7 +1115,7 @@ impl MoqSession {
 			.await;
 		// The client loop can stop as soon as the drain starts. Serialize this read
 		// with publication so an existing waiter cannot miss the drain's result.
-		let shutdown = match &*self.ending.lock().unwrap() {
+		let shutdown = match &*self.ending.lock().checked()? {
 			Ending::Open | Ending::Cancelled { drain: false, .. } => return terminal,
 			// A driver panic still outranks the cancel, as it would a drain's result.
 			Ending::Cancelled { err, drain: true } => {
@@ -1177,7 +1177,7 @@ impl MoqSession {
 		let _guard = crate::ffi::enter();
 		// Code 0 is a clean close, which the session itself reports as `Session(Cancel)`: `Closed`.
 		let err: moq_net::Error = moq_net::SessionError::from_code(code).into();
-		let mut ending = self.ending.lock().unwrap();
+		let mut ending = self.ending.lock().recover();
 		match &mut *ending {
 			Ending::Open => {
 				*ending = Ending::Cancelled {
@@ -1208,7 +1208,7 @@ impl MoqSession {
 	/// A drain that takes longer than one second ends with a delivery timeout.
 	pub fn shutdown(&self) {
 		let _guard = crate::ffi::enter();
-		let mut ending = self.ending.lock().unwrap();
+		let mut ending = self.ending.lock().recover();
 		match &mut *ending {
 			Ending::Open => {}
 			Ending::Cancelled { drain, .. } => {

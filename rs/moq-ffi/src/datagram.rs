@@ -6,7 +6,7 @@ use std::task::{Poll, ready};
 
 use crate::consumer::MoqBroadcastConsumer;
 use crate::error::MoqError;
-use crate::ffi::{Background, OneShot, Polled};
+use crate::ffi::{Background, OneShot, Poisonable, Polled};
 use crate::media::MoqDatagram;
 use crate::producer::{Child, Children, MoqBroadcastProducer};
 
@@ -85,10 +85,10 @@ impl MoqBroadcastConsumer {
 				let mut open = binding
 					.open(move |broadcast| {
 						// Drop any prior in-flight consumer before opening on a replacement pin.
-						*current_consumer.lock().expect("datagram consumer poisoned") = None;
+						*current_consumer.lock().recover() = None;
 						let mut consumer = broadcast.datagrams(&track)?;
 						consumer.set_priority(current_priority.load(Ordering::Relaxed));
-						*current_consumer.lock().expect("datagram consumer poisoned") = Some(consumer);
+						*current_consumer.lock().recover() = Some(consumer);
 						Ok(DatagramOpening {
 							consumer: current_consumer.clone(),
 						})
@@ -241,7 +241,7 @@ struct DatagramOpening {
 impl Drop for DatagramOpening {
 	fn drop(&mut self) {
 		// Release the in-flight consumer immediately when the opener is cancelled or replaced.
-		*self.consumer.lock().expect("datagram consumer poisoned") = None;
+		*self.consumer.lock().recover() = None;
 	}
 }
 
@@ -249,7 +249,7 @@ impl kio::Task for DatagramOpening {
 	type Output = moq_net::Result<moq_net::datagram::Consumer>;
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Self::Output> {
-		let mut guard = self.consumer.lock().expect("datagram consumer poisoned");
+		let mut guard = self.consumer.lock().recover();
 		let result = ready!(guard.as_ref().expect("answers once").poll_info(waiter));
 		let consumer = guard.take().expect("answers once");
 		Poll::Ready(result.map(|_| consumer))
@@ -319,7 +319,7 @@ impl Datagrams {
 		match self {
 			Self::Opening { priority, current, .. } => {
 				priority.store(value, Ordering::Relaxed);
-				if let Some(consumer) = current.lock().expect("datagram consumer poisoned").as_mut() {
+				if let Some(consumer) = current.lock().recover().as_mut() {
 					consumer.set_priority(value);
 				}
 			}
