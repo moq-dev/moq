@@ -32,5 +32,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Speed up exhaustive kixel-net and moq-net model searches](/quest/0.22.0/test-flakes-9/exhaustive-model-search-speed.md) - sibling `klaw` search speedup quest
 - [kixel-ai/klaw#61](https://github.com/kixel-ai/klaw/issues/61) - upstream de-genericization of `Wide` visited tables

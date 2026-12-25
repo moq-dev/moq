@@ -6,6 +6,11 @@
 use super::*;
 use crate::lite::test_transport::{Close, ScriptedSession};
 use klaw::{Disabled, Explore, Fair, Machine, Property};
+use std::cell::Cell;
+
+thread_local! {
+	static WITNESSES: Cell<u8> = const { Cell::new(0) };
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Event {
@@ -239,6 +244,15 @@ impl Machine for Relay {
 		kio::clock::sim::run_seeded(0, self.replay());
 		Ok(())
 	}
+
+	fn invariant(&self) -> Result<(), &'static str> {
+		let mut witnesses = 0;
+		witnesses |= u8::from(self.stale == 1 && self.owed == 2 && self.asked);
+		witnesses |= u8::from(self.opened == 2) << 1;
+		witnesses |= u8::from(self.reused) << 2;
+		WITNESSES.with(|seen| seen.set(seen.get() | witnesses));
+		Ok(())
+	}
 }
 
 impl Explore for Relay {
@@ -299,18 +313,16 @@ impl Fair for Relay {
 #[test]
 #[cfg_attr(miri, ignore = "replays relay histories")]
 fn relay_settles_every_reader() {
-	let search = || klaw::checker(Relay::default());
-	search()
+	WITNESSES.with(|seen| seen.set(0));
+	let report = klaw::checker(Relay::default())
 		.live(&[Property::settles("Settled", |m: &Relay| m.owed == 0)])
 		.unwrap();
-	for (name, witness) in [
-		(
-			"shared",
-			(|m: &Relay| m.stale == 1 && m.owed == 2 && m.asked) as fn(&Relay) -> bool,
-		),
-		("asks again after a refusal", |m| m.opened == 2),
-		("reuses a recovered group", |m| m.reused),
+	eprintln!("relay: {:?}", report);
+	for (name, bit) in [
+		("shared", 1),
+		("asks again after a refusal", 2),
+		("reuses a recovered group", 4),
 	] {
-		assert!(search().find(|m, _| witness(m)).unwrap().is_some(), "{name}");
+		assert_ne!(WITNESSES.with(Cell::get) & bit, 0, "{name}");
 	}
 }

@@ -771,6 +771,11 @@ fn every_start_settles_once_behind_unacknowledged_fins() {
 		plain: false,
 		unacked: true,
 	});
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "replays thousands of histories")]
+fn every_start_settles_once_behind_unacknowledged_fins_over_plain_resets() {
 	check(Peer {
 		plain: true,
 		unacked: true,

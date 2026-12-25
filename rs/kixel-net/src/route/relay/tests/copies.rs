@@ -5,6 +5,7 @@
 //! claims.
 
 use klaw::{Disabled, Explore, Machine};
+use std::cell::Cell;
 
 use super::*;
 
@@ -15,6 +16,10 @@ const PUBLISHER: u64 = 9;
 const ROOM: &str = "room";
 /// A path beneath, where the claim of [`ROOM`] is presented or filed again.
 const SEAT: &str = "room/seat";
+
+thread_local! {
+	static HELD_WITNESS: Cell<bool> = const { Cell::new(false) };
+}
 
 type R = Router<usize, u64, Run>;
 
@@ -279,6 +284,10 @@ impl Machine for World {
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {
+		let held = |held| self.claims.iter().any(|(&(_, at), &is)| at == SEAT && is == held);
+		if held(true) && held(false) {
+			HELD_WITNESS.with(|witness| witness.set(true));
+		}
 		for path in [ROOM, SEAT] {
 			let mut stands = false;
 			for (&(who, at), &held) in &self.claims {
@@ -346,14 +355,9 @@ impl Explore for World {
 fn search(cast: Cast) {
 	let init = World::new(cast);
 	// A copy is held back beside whatever still stands, so the rules are not vacuous.
-	let held = klaw::checker(init.clone())
-		.find(|world, _| {
-			let held = |held| world.claims.iter().any(|(&(_, at), &is)| at == SEAT && is == held);
-			held(true) && held(false)
-		})
-		.unwrap();
-	assert!(held.is_some(), "{cast:?}");
+	HELD_WITNESS.with(|witness| witness.set(false));
 	let report = klaw::checker(init).check().unwrap();
+	assert!(HELD_WITNESS.with(Cell::get), "{cast:?}");
 	eprintln!("{cast:?}: {report:?}");
 }
 
