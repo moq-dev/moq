@@ -770,21 +770,17 @@ impl Delivery {
 /// The pollable state of a [`Consumer::subscribe`]; awaited via the [`kio::Pending`] wrapper.
 pub struct Subscribing<F: Container> {
 	delivery: Delivery,
-	state: Asking<F>,
+	/// `None` once answered, or refused.
+	asking: Option<Asking<F>>,
 }
 
 /// How far a [`Subscribing`] got.
-#[expect(
-	clippy::large_enum_variant,
-	reason = "short-lived, and every variant but the spent one holds a subscription"
-)]
+#[expect(clippy::large_enum_variant, reason = "one short-lived value per subscription")]
 enum Asking<F> {
 	/// Waiting for the publisher to answer.
 	Track(moq_net::track::Subscribing, F),
 	/// Waiting for the live edge ([`Delivery::edge`]).
 	Edge(moq_net::track::Subscriber, F),
-	/// Answered, or refused.
-	Spent,
 }
 
 impl<F: Container> Subscribing<F> {
@@ -792,26 +788,24 @@ impl<F: Container> Subscribing<F> {
 	///
 	/// Panics if polled again after it answered.
 	pub fn poll_ok(&mut self, waiter: &kio::Waiter) -> Poll<Result<Consumer<F>, moq_net::Error>> {
+		let mut asking = self.asking.take().expect("polled after it answered");
 		loop {
-			match &mut self.state {
-				Asking::Track(asking, _) => {
-					let answer = ready!(asking.poll_ok(waiter));
-					let Asking::Track(_, format) = std::mem::replace(&mut self.state, Asking::Spent) else {
-						unreachable!("just matched");
-					};
-					self.state = Asking::Edge(answer?, format);
-				}
-				Asking::Edge(track, _) => {
-					if self.delivery.edge {
-						ready!(track.poll_largest(waiter));
+			asking = match asking {
+				Asking::Track(track, format) => match track.poll_ok(waiter) {
+					Poll::Ready(answer) => Asking::Edge(answer?, format),
+					Poll::Pending => {
+						self.asking = Some(Asking::Track(track, format));
+						return Poll::Pending;
 					}
-					let Asking::Edge(track, format) = std::mem::replace(&mut self.state, Asking::Spent) else {
-						unreachable!("just matched");
-					};
+				},
+				Asking::Edge(mut track, format) => {
+					if self.delivery.edge && track.poll_largest(waiter).is_pending() {
+						self.asking = Some(Asking::Edge(track, format));
+						return Poll::Pending;
+					}
 					return Poll::Ready(Ok(self.delivery.consumer(track, format)));
 				}
-				Asking::Spent => panic!("polled after it answered"),
-			}
+			};
 		}
 	}
 }
@@ -951,7 +945,7 @@ impl<F: Container> Consumer<F> {
 		let asking = track.subscribe(delivery.subscription()).into_inner();
 		kio::Pending::new(Subscribing {
 			delivery,
-			state: Asking::Track(asking, format),
+			asking: Some(Asking::Track(asking, format)),
 		})
 	}
 

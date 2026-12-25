@@ -469,7 +469,11 @@ impl Prepared<'_> {
 				let track = broadcast.track(&name)?;
 				let primary = moq_mux::container::Consumer::subscribe(&track, wire.clone(), delivery.clone());
 				let timing = timing.then(|| (track.unmetered().subscribe(delivery.subscription())).into_inner());
-				Ok(super::observer::Open::new(primary.into_inner(), timing))
+				Ok(super::observer::Open {
+					primary: primary.into_inner(),
+					opened: None,
+					timing,
+				})
 			})
 			.await
 			.map_err(Error::from_mux)?;
