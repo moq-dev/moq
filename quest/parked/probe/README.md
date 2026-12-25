@@ -10,9 +10,10 @@ on one connection, their targets summed transparently, and through origin
 fan-out, each hop probing for itself. Our publishers and players set targets
 by default; an application can override or disable them.
 
-Non-goals: browser publisher padding probes and browser-publisher simulcast
-rendition resume (dropped 2026-12-07 when `probe-padding` and
-`probe-rung-disable-js` were deleted).
+Non-goals: browser publisher padding probes (dropped 2026-12-07 when
+`probe-padding` was deleted). Non-padding browser simulcast rendition chaining
+and recovery is tracked separately in
+[Chain browser video renditions for ABR step-down and recovery](/quest/0.22.x/publish-abr-rendition-chaining.md).
 
 ## Plan
 
@@ -98,3 +99,4 @@ This README's own work, once the children land:
 ## Related
 
 - [Realtime uplink congestion control](/quest/0.24/quic-realtime.md) - a delay-based alternative to BBR3 on native uplinks; it must implement native probing to ship (decided 2026-10-25)
+- [Chain browser video renditions for ABR step-down and recovery](/quest/0.22.x/publish-abr-rendition-chaining.md) - non-padding browser simulcast rung step-down and recovery
