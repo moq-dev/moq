@@ -932,6 +932,23 @@ mod tests {
 		Some((worker()?, clock))
 	}
 
+	/// A socket on a free loopback port, and its address.
+	fn socket(handle: &Handle, config: udp::Config) -> (udp::Socket, std::net::SocketAddr) {
+		let io = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+		let sock = handle.udp(io, config).expect("socket");
+		let addr = sock.local_addr().expect("addr");
+		(sock, addr)
+	}
+
+	/// Check out a send buffer that must be free, holding `len` bytes.
+	fn checkout(sock: &udp::Socket, len: usize) -> udp::TxBuf {
+		let Poll::Ready(Ok(mut tx)) = sock.poll_acquire(&kio::Waiter::noop()) else {
+			panic!("no tx buffer");
+		};
+		tx.resize(len, 7);
+		tx
+	}
+
 	/// Past on the host clock but ahead of the worker's last turn, so a park
 	/// for it times out at once.
 	fn due(worker: &Worker) -> Instant {
@@ -1074,18 +1091,12 @@ mod tests {
 	fn a_notified_turn_flushes_deferred_completions_without_sqes() {
 		let Some(mut worker) = worker() else { return };
 		let handle = worker.handle();
-		let sock = handle
-			.udp(
-				std::net::UdpSocket::bind("127.0.0.1:0").expect("bind"),
-				udp::Config::default(),
-			)
-			.expect("socket");
+		let (sock, addr) = socket(&handle, udp::Config::default());
 		let peer = std::net::UdpSocket::bind("127.0.0.1:0").expect("peer");
 		// Arm the receive before the peer sends, so completion happens outside
 		// the submit syscall and is deferred to a later GETEVENTS enter.
 		worker.shared.ring.borrow_mut().submit().expect("arm receive");
-		peer.send_to(b"deferred", sock.local_addr().expect("addr"))
-			.expect("send");
+		peer.send_to(b"deferred", addr).expect("send");
 		let deadline = worker.shared.clock.now().saturating_add(Duration::from_secs(5));
 		while !worker.shared.ring.borrow_mut().submission().taskrun() {
 			assert!(
@@ -1391,10 +1402,7 @@ mod tests {
 		let sock = handle.udp(bind(), udp::Config::default()).expect("socket");
 		let shared = sock.downgrade();
 		let to = sock.local_addr().expect("addr");
-		let Poll::Ready(Ok(mut tx)) = sock.poll_acquire(&kio::Waiter::noop()) else {
-			panic!("no tx buffer");
-		};
-		tx.resize(1200, 0);
+		let tx = checkout(&sock, 1200);
 		drop(worker);
 
 		// Every path a retained handle can reach fails instead of pending on
@@ -1548,10 +1556,7 @@ mod tests {
 			tx_buffer_len: 2048,
 			..Default::default()
 		};
-		let sock = handle
-			.udp(std::net::UdpSocket::bind("127.0.0.1:0").expect("bind"), config)
-			.expect("socket");
-		let to = sock.local_addr().expect("addr");
+		let (sock, to) = socket(&handle, config);
 
 		let mut held = Vec::new();
 		while let Poll::Ready(Ok(tx)) = sock.poll_acquire(&kio::Waiter::noop()) {
@@ -1641,9 +1646,7 @@ mod tests {
 			tx_buffer_len: 4096,
 			..Default::default()
 		};
-		let sock = handle
-			.udp(std::net::UdpSocket::bind("127.0.0.1:0").expect("bind"), config)
-			.expect("socket");
+		let (sock, _) = socket(&handle, config);
 
 		// Holding every buffer starves the pool, which grows past its initial
 		// floor rather than serializing the caller behind it, and stops at the
@@ -1666,14 +1669,8 @@ mod tests {
 			gso: false,
 			..Default::default()
 		};
-		let sock = handle
-			.udp(std::net::UdpSocket::bind("127.0.0.1:0").expect("bind"), config)
-			.expect("socket");
-		let to = sock.local_addr().expect("addr");
-		let Poll::Ready(Ok(mut tx)) = sock.poll_acquire(&kio::Waiter::noop()) else {
-			panic!("no tx buffer");
-		};
-		tx.resize(64 * 1024, 0);
+		let (sock, to) = socket(&handle, config);
+		let tx = checkout(&sock, 64 * 1024);
 		tx.send(udp::Transmit::new(to, 1000)).expect("send 66 datagrams");
 		drop(worker);
 	}
@@ -1689,14 +1686,8 @@ mod tests {
 			gso: false,
 			..Default::default()
 		};
-		let sock = handle
-			.udp(std::net::UdpSocket::bind("127.0.0.1:0").expect("bind"), config)
-			.expect("socket");
-		let to = sock.local_addr().expect("addr");
-		let Poll::Ready(Ok(mut tx)) = sock.poll_acquire(&kio::Waiter::noop()) else {
-			panic!("no tx buffer");
-		};
-		tx.resize(64 * 1024, 0);
+		let (sock, to) = socket(&handle, config);
+		let tx = checkout(&sock, 64 * 1024);
 		let err = tx
 			.send(udp::Transmit::new(to, 1))
 			.expect_err("65536 datagrams from one buffer");
@@ -1713,9 +1704,7 @@ mod tests {
 			tx_buffer_len: 2048,
 			..Default::default()
 		};
-		let sock = handle
-			.udp(std::net::UdpSocket::bind("127.0.0.1:0").expect("bind"), config)
-			.expect("socket");
+		let (sock, _) = socket(&handle, config);
 		let acquire = || {
 			let Poll::Ready(Ok(tx)) = sock.poll_acquire(&kio::Waiter::noop()) else {
 				panic!("no tx buffer");
@@ -1745,14 +1734,8 @@ mod tests {
 			tx_buffer_len: 2048,
 			..Default::default()
 		};
-		let sock = handle
-			.udp(std::net::UdpSocket::bind("127.0.0.1:0").expect("bind"), config)
-			.expect("socket");
-		let to = sock.local_addr().expect("addr");
-		let Poll::Ready(Ok(mut tx)) = sock.poll_acquire(&kio::Waiter::noop()) else {
-			panic!("no tx buffer");
-		};
-		tx.resize(4096, 0);
+		let (sock, to) = socket(&handle, config);
+		let tx = checkout(&sock, 4096);
 		let err = tx
 			.send(udp::Transmit::new(to, 1024))
 			.expect_err("4096 bytes from a 2048 byte buffer");
@@ -1764,17 +1747,8 @@ mod tests {
 	fn oversized_gso_segment_is_rejected() {
 		let Some(worker) = worker() else { return };
 		let handle = worker.handle();
-		let sock = handle
-			.udp(
-				std::net::UdpSocket::bind("127.0.0.1:0").expect("bind"),
-				udp::Config::default(),
-			)
-			.expect("socket");
-		let to = sock.local_addr().expect("addr");
-		let Poll::Ready(Ok(mut tx)) = sock.poll_acquire(&kio::Waiter::noop()) else {
-			panic!("no tx buffer");
-		};
-		tx.resize(60_000, 0);
+		let (sock, to) = socket(&handle, udp::Config::default());
+		let tx = checkout(&sock, 60_000);
 		// `UDP_SEGMENT` is a u16: without validation this would truncate to a
 		// one-byte stride instead of one segment.
 		let err = tx
@@ -1848,19 +1822,10 @@ mod tests {
 		};
 		let Some(mut worker) = worker_with(config) else { return };
 		let handle = worker.handle();
-		let sock = handle
-			.udp(
-				std::net::UdpSocket::bind("127.0.0.1:0").expect("bind"),
-				udp::Config::default(),
-			)
-			.expect("socket");
-		let to = sock.local_addr().expect("addr");
+		let (sock, to) = socket(&handle, udp::Config::default());
 
 		// One GSO train of four datagrams: one `sendmsg`, four packets.
-		let Poll::Ready(Ok(mut tx)) = sock.poll_acquire(&kio::Waiter::noop()) else {
-			panic!("no tx buffer");
-		};
-		tx.resize(4 * 1200, 7);
+		let tx = checkout(&sock, 4 * 1200);
 		tx.send(udp::Transmit::new(to, 1200)).expect("send");
 
 		// Drive the worker until the loopback delivers, parking on a timer each
@@ -1931,10 +1896,7 @@ mod tests {
 			.expect("socket");
 		let to = sock.local_addr().expect("addr");
 
-		let Poll::Ready(Ok(mut tx)) = sock.poll_acquire(&kio::Waiter::noop()) else {
-			panic!("no tx buffer");
-		};
-		tx.resize(1200, 0);
+		let tx = checkout(&sock, 1200);
 		// The pool is one buffer deep and that one is checked out.
 		assert!(sock.poll_acquire(&kio::Waiter::noop()).is_pending());
 		assert!(sock.poll_acquire(&kio::Waiter::noop()).is_pending());

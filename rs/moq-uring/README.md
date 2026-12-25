@@ -107,8 +107,11 @@ the connect side.
 
 ## Validation
 
-`tests/integration/echo.rs` runs an echo against a tokio QUIC peer over the worker:
-handshake, half a megabyte each way, and timers driven by kuic's timeout.
+`tests/integration/backends.rs` runs `moq-tokio`'s transport contract
+(`rs/moq-tokio/tests/contract`) over this crate's sessions: raw QUIC between two of
+this crate's endpoints, and WebTransport against a tokio peer in both directions. It
+covers streams, datagrams, credit, close codes, and a full moq-lite session, plus an
+HTTP/3 peer driven by hand.
 `tests/integration/session.rs` runs full moq-lite sessions through
 `quic::Endpoint` (including two clients demuxed on one server socket), and
 `tests/integration/endpoint.rs` covers the endpoint mechanics (dial+accept on one socket,
@@ -116,10 +119,7 @@ version negotiation, the dial-only refusal), `tests/integration/workers.rs` runs
 steered two-worker reuseport group serving one port across threads,
 `tests/integration/demux.rs` shares that port with WebRTC and SRT, whose own
 stacks run on a relay's workers in `moq-webrtc`'s and `moq-srt`'s tests, and
-`tests/integration/web.rs` is WebTransport interop against moq-tokio's: stream and
-datagram echo through the H3 framing,
-close codes through the capsule, and a full moq-lite session over
-WebTransport. All of them skip (loudly) below the kernel floor. CI runs them
+`tests/integration/web.rs` measures the WebTransport handshake's flights and what stalled headers cost. All of them skip (loudly) below the kernel floor. CI runs them
 on `ubuntu-24.04-arm`, whose kernel clears it, with `CI_STRICT=1` refusing a
 skip, in the nightly `rs uring` job.
 

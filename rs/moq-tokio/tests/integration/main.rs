@@ -7,7 +7,12 @@
 	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
 )]
 
+#[macro_use]
+#[path = "../contract/mod.rs"]
+mod contract;
+
 mod backend;
+mod backends;
 mod broadcast;
 mod close_code;
 mod congestion;
@@ -32,6 +37,7 @@ mod sim_client;
 mod stream_code;
 mod stream_limits;
 mod subscription_end_integrity;
+mod support;
 mod tokens;
 mod track_stats;
 mod unannounce;

@@ -6,27 +6,18 @@
 
 #![cfg(feature = "quic")]
 
-use crate::support::{self, within, worker};
+use crate::support::{dial_config, dialer, listen, server_config, socket, within, worker};
 
 use std::net::UdpSocket;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
-use moq_net::transport::poll::SendStream as _;
 use moq_uring::{quic, udp};
 
 const ALPN: &str = "moq-uring-test";
 const CLOSE_CODE: u32 = 42;
 const CLOSE_REASON: &str = "bye";
-
-fn server_config(certs: &support::Certs) -> quic::server::Config {
-	quic::server::Config::new(certs.server(&[ALPN]))
-}
-
-fn dial_config() -> quic::client::Config {
-	quic::client::Config::new(support::client_tls(&[ALPN]))
-}
 
 /// One socket carries dials and accepts at once: two endpoints dial each
 /// other, and each also accepts the other's dial. This is the relay cluster
@@ -36,17 +27,13 @@ fn dial_config() -> quic::client::Config {
 fn dial_and_accept_share_one_socket() {
 	let Some(mut worker) = worker("endpoint") else { return };
 	let handle = worker.handle();
-	let certs = support::certs().expect("certificates");
 
-	let mut dial = dial_config();
+	let mut dial = dial_config(ALPN);
 	dial.transport.address_discovery = kuic::transport::AddressDiscovery::Both;
 	let endpoint = |handle: &moq_uring::Handle| {
-		let mut server = server_config(&certs);
+		let mut server = server_config(ALPN);
 		server.transport.address_discovery = kuic::transport::AddressDiscovery::Both;
-		let sock = handle
-			.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
-			.expect("socket");
-		quic::Endpoint::new(quic::endpoint::Config::default().with_server(server), sock).expect("endpoint")
+		listen(handle, server)
 	};
 	let a = endpoint(&handle);
 	let b = endpoint(&handle);
@@ -84,126 +71,6 @@ fn dial_and_accept_share_one_socket() {
 		.expect("worker");
 }
 
-/// A session closes once its last clone and the last stream it handed out are
-/// gone, whatever background tasks still hold the connection.
-#[test]
-fn dropping_the_last_raw_session_closes_the_connection() {
-	dropped_raw_session_closes(false);
-}
-
-#[test]
-fn an_explicit_raw_close_survives_the_last_session_drop() {
-	dropped_raw_session_closes(true);
-}
-
-fn dropped_raw_session_closes(explicit: bool) {
-	let Some(mut worker) = worker("endpoint") else { return };
-	let handle = worker.handle();
-	let certs = support::certs().expect("certificates");
-	let socket = || {
-		handle
-			.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
-			.expect("socket")
-	};
-	let server = quic::Endpoint::new(
-		quic::endpoint::Config::default().with_server(server_config(&certs)),
-		socket(),
-	)
-	.expect("server endpoint");
-	let client = quic::Endpoint::new(quic::endpoint::Config::default(), socket()).expect("client endpoint");
-	worker
-		.block_on(async move {
-			let conn = client
-				.connect(&dial_config(), server.local_addr(), "localhost")
-				.await
-				.expect("dial");
-			let peer = server.accept().await.expect("accept");
-			let session = quic::web::Session::raw(conn);
-			let remaining = session.clone();
-			drop(session);
-			let mut send = kio::wait(|waiter| remaining.poll_open_uni(waiter, Default::default()))
-				.await
-				.expect("surviving clone opens a stream");
-			kio::wait(|waiter| send.poll_write(waiter, b"alive"))
-				.await
-				.expect("write");
-			let mut recv = peer.accept_uni().await.expect("accept stream");
-			let mut payload = [0; 5];
-			let read = recv.read(&mut &mut payload[..]).await.expect("read");
-			assert_eq!(read, Some(5));
-			assert_eq!(&payload, b"alive");
-			let code = if explicit {
-				remaining.close(CLOSE_CODE, CLOSE_REASON);
-				u64::from(CLOSE_CODE)
-			} else {
-				0
-			};
-			drop(remaining);
-			if !explicit {
-				// The stream outlives every session clone and keeps it open.
-				kio::wait(|waiter| send.poll_write(waiter, b"still"))
-					.await
-					.expect("the stream keeps the session open");
-				let read = recv.read(&mut &mut payload[..]).await.expect("read");
-				assert_eq!(read, Some(5));
-				assert_eq!(&payload, b"still");
-			}
-			drop(send);
-			let error = peer.closed().await;
-			assert!(
-				matches!(error, quic::Error::App { code: actual, .. } if actual == code),
-				"peer saw {error:?}"
-			);
-			drop(recv);
-		})
-		.expect("worker");
-}
-
-/// A raw connection closes with code 0 once its last handle and stream are
-/// gone, rather than leaving the peer to idle out.
-#[test]
-fn dropping_the_last_connection_handle_closes_it() {
-	let Some(mut worker) = worker("endpoint") else { return };
-	let handle = worker.handle();
-	let certs = support::certs().expect("certificates");
-	let socket = || {
-		handle
-			.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
-			.expect("socket")
-	};
-	let server = quic::Endpoint::new(
-		quic::endpoint::Config::default().with_server(server_config(&certs)),
-		socket(),
-	)
-	.expect("server endpoint");
-	let client = quic::Endpoint::new(quic::endpoint::Config::default(), socket()).expect("client endpoint");
-	worker
-		.block_on(async move {
-			let conn = client
-				.connect(&dial_config(), server.local_addr(), "localhost")
-				.await
-				.expect("dial");
-			let peer = server.accept().await.expect("accept");
-			let mut send = conn.open_uni(Default::default()).await.expect("open");
-			let clone = conn.clone();
-			drop(conn);
-			drop(clone);
-
-			// The stream outlives every connection handle and keeps it open.
-			send.write_all(&b"alive"[..])
-				.await
-				.expect("the stream keeps the connection open");
-			let mut recv = peer.accept_uni().await.expect("accept stream");
-			let mut payload = [0; 5];
-			recv.read_exact(&mut payload).await.expect("read");
-
-			drop(send);
-			let error = peer.closed().await;
-			assert!(matches!(error, quic::Error::App { code: 0, .. }), "peer saw {error:?}");
-		})
-		.expect("worker");
-}
-
 /// An endpoint left at its defaults bounds each accepted handshake by moq-net's
 /// server timeout, handing the rest of it to the layers on top, so a peer that
 /// trickles its handshake cannot hold a connection slot forever; an explicit
@@ -212,27 +79,17 @@ fn dropping_the_last_connection_handle_closes_it() {
 fn accepted_handshakes_have_a_deadline_by_default() {
 	let Some(mut worker) = worker("endpoint") else { return };
 	let handle = worker.handle();
-	let certs = support::certs().expect("certificates");
-	let socket = || {
-		handle
-			.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
-			.expect("socket")
-	};
-	let bounded = quic::Endpoint::new(
-		quic::endpoint::Config::default().with_server(server_config(&certs)),
-		socket(),
-	)
-	.expect("bounded endpoint");
-	let mut unbounded_config = quic::endpoint::Config::default().with_server(server_config(&certs));
+	let bounded = listen(&handle, server_config(ALPN));
+	let mut unbounded_config = quic::endpoint::Config::default().with_server(server_config(ALPN));
 	unbounded_config.handshake.timeout = None;
-	let unbounded = quic::Endpoint::new(unbounded_config, socket()).expect("unbounded endpoint");
-	let client = quic::Endpoint::new(quic::endpoint::Config::default(), socket()).expect("client endpoint");
+	let unbounded = quic::Endpoint::new(unbounded_config, socket(&handle)).expect("unbounded endpoint");
+	let client = dialer(&handle);
 	let timeout = moq_net::server::DEFAULT_TIMEOUT;
 	worker
 		.block_on(async move {
 			let before = kio::clock::now();
 			let _conn = client
-				.connect(&dial_config(), bounded.local_addr(), "localhost")
+				.connect(&dial_config(ALPN), bounded.local_addr(), "localhost")
 				.await
 				.expect("dial");
 			let accepted = bounded.accept().await.expect("accept");
@@ -244,7 +101,7 @@ fn accepted_handshakes_have_a_deadline_by_default() {
 			);
 
 			let _conn = client
-				.connect(&dial_config(), unbounded.local_addr(), "localhost")
+				.connect(&dial_config(ALPN), unbounded.local_addr(), "localhost")
 				.await
 				.expect("dial");
 			let accepted = unbounded.accept().await.expect("accept");
@@ -253,69 +110,39 @@ fn accepted_handshakes_have_a_deadline_by_default() {
 		.expect("worker");
 }
 
-/// A close reaches both ends carrying the code and reason it was given. The
-/// closer reads its own close back out of `poll_closed`, which is what moq's
-/// session machine waits on, and the peer reads the same one off the wire.
+/// An admission covers each accepted connection from its first packet until its transport closes,
+/// whatever handles survive, and once closed refuses more. Dials are not admissions.
 #[test]
-fn a_close_reaches_both_ends_with_its_code() {
+fn an_admission_ends_with_its_connection() {
+	use futures::FutureExt;
+
 	let Some(mut worker) = worker("endpoint") else { return };
 	let handle = worker.handle();
-	let admission = kuic_sock::admission::Admission::default();
+	let incoming = kuic_sock::admission::Admission::default();
 	let outgoing = kuic_sock::admission::Admission::default();
-	let certs = support::certs().expect("certificates");
-
-	let socket = |handle: &moq_uring::Handle| {
-		handle
-			.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
-			.expect("socket")
+	let endpoint = |mut config: quic::endpoint::Config, admission: &kuic_sock::admission::Admission| {
+		config.admission = admission.clone();
+		quic::Endpoint::new(config, socket(&handle)).expect("endpoint")
 	};
-	let mut incoming_config = quic::endpoint::Config::default().with_server(server_config(&certs));
-	incoming_config.admission = admission.clone();
-	let server = quic::Endpoint::new(incoming_config, socket(&handle)).expect("server endpoint");
-	let mut outgoing_config = quic::endpoint::Config::default();
-	outgoing_config.admission = outgoing.clone();
-	let client = quic::Endpoint::new(outgoing_config, socket(&handle)).expect("dial-only endpoint");
+	let server = endpoint(
+		quic::endpoint::Config::default().with_server(server_config(ALPN)),
+		&incoming,
+	);
+	let client = endpoint(Default::default(), &outgoing);
+	let config = dial_config(ALPN);
+	let dial = || client.connect(&config, server.local_addr(), "localhost");
+	let closes = |admission: &kuic_sock::admission::Admission| admission.close().now_or_never().is_some();
 
 	worker
-		.block_on(async move {
-			let mut dialed = client
-				.connect(&dial_config(), server.local_addr(), "localhost")
-				.await
-				.expect("dial");
-			let closes = |admission: &kuic_sock::admission::Admission| {
-				let mut future = std::pin::pin!(admission.close());
-				std::future::Future::poll(
-					future.as_mut(),
-					&mut std::task::Context::from_waker(std::task::Waker::noop()),
-				)
-				.is_ready()
-			};
-			assert!(!closes(&admission), "unclaimed incoming connection holds admission");
-			assert!(closes(&outgoing), "outbound dials are not admissions");
-			let mut accepted = server.accept().await.expect("accept");
-
+		.block_on(async {
+			let dialed = dial().await.expect("dial");
+			assert!(!closes(&incoming), "an unclaimed connection holds its admission");
+			assert!(closes(&outgoing), "a dial held an admission");
+			let accepted = server.accept().await.expect("accept");
 			dialed.close(CLOSE_CODE.into(), CLOSE_REASON);
-
-			for (end, conn) in [("closer", &mut dialed), ("peer", &mut accepted)] {
-				match conn.closed().await {
-					quic::Error::App { code, reason } => {
-						assert_eq!(code, u64::from(CLOSE_CODE), "{end} close code");
-						assert_eq!(reason, CLOSE_REASON, "{end} close reason");
-					}
-					other => panic!("{end} expected an application close, got {other:?}"),
-				}
-			}
-			assert!(
-				closes(&admission),
-				"closed transport releases admission even while handles survive"
-			);
-			assert!(
-				client
-					.connect(&dial_config(), server.local_addr(), "localhost")
-					.await
-					.is_err(),
-				"closed admission refuses a new connection at accept"
-			);
+			accepted.closed().await;
+			assert!(closes(&incoming), "a surviving handle held the admission");
+			assert!(dial().await.is_err(), "a closed admission let a connection in");
 		})
 		.expect("worker");
 }
@@ -326,20 +153,10 @@ fn a_close_reaches_both_ends_with_its_code() {
 fn unsupported_version_is_negotiated_only_by_servers() {
 	let Some(mut worker) = worker("endpoint") else { return };
 	let handle = worker.handle();
-	let certs = support::certs().expect("certificates");
 
-	let sock = handle
-		.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
-		.expect("socket");
-	let endpoint = quic::Endpoint::new(
-		quic::endpoint::Config::default().with_server(server_config(&certs)),
-		sock,
-	)
-	.expect("endpoint");
+	let endpoint = listen(&handle, server_config(ALPN));
 	let server = endpoint.local_addr();
-	let dial_only_sock = handle
-		.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
-		.expect("dial-only socket");
+	let dial_only_sock = socket(&handle);
 	let dial_only = quic::Endpoint::new(quic::endpoint::Config::default(), dial_only_sock).expect("dial-only endpoint");
 	let dial_only_addr = dial_only.local_addr();
 
@@ -437,58 +254,6 @@ fn unsupported_version_is_negotiated_only_by_servers() {
 	drop((endpoint, dial_only));
 }
 
-/// A peer's stop reaches the send half of the stream it accepted.
-///
-/// The stop can be processed before or after the application takes the
-/// stream, depending on how the driver's sweep interleaves with the accept,
-/// and `poll_closed` has to report it either way rather than waiting for an
-/// event that has already been and gone.
-#[test]
-fn a_peer_stop_reaches_the_accepted_stream() {
-	let Some(mut worker) = worker("endpoint") else { return };
-	let handle = worker.handle();
-	let certs = support::certs().expect("certificates");
-
-	let socket = |handle: &moq_uring::Handle| {
-		handle
-			.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
-			.expect("socket")
-	};
-	let server = quic::Endpoint::new(
-		quic::endpoint::Config::default().with_server(server_config(&certs)),
-		socket(&handle),
-	)
-	.expect("server endpoint");
-	let client = quic::Endpoint::new(quic::endpoint::Config::default(), socket(&handle)).expect("dial-only endpoint");
-
-	worker
-		.block_on(async move {
-			let dialed = client
-				.connect(&dial_config(), server.local_addr(), "localhost")
-				.await
-				.expect("dial");
-			let accepted = server.accept().await.expect("accept");
-
-			// Held, not dropped: dropping the send half would reset it, and
-			// the peer would then see a reset rather than the stop.
-			let (mut send, recv) = dialed.open_bi(Default::default()).await.expect("open_bi");
-			// One byte makes the stream readable before the stop arrives. Nothing
-			// is awaited between them, so both frames leave in the same flush.
-			send.write_all(&b"x"[..]).await.expect("write");
-			recv.stop(CLOSE_CODE.into());
-
-			let (send, _recv) = within(&handle, "the stopped stream to arrive", accepted.accept_bi())
-				.await
-				.expect("accept_bi");
-
-			match within(&handle, "the stop to be reported", send.closed()).await {
-				Ok(Some(code)) => assert_eq!(code, CLOSE_CODE.into(), "stop code"),
-				other => panic!("expected the peer's stop, got {other:?}"),
-			}
-		})
-		.expect("worker");
-}
-
 /// A read timeout, which the platform spells one of two ways.
 fn timed_out(err: &std::io::Error) -> bool {
 	matches!(
@@ -508,12 +273,10 @@ fn an_unanswered_dial_times_out() {
 
 	// A bound socket nobody reads: the Initial goes nowhere.
 	let hole = UdpSocket::bind("127.0.0.1:0").expect("bind");
-	let client_sock = handle
-		.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
-		.expect("client socket");
+	let client_sock = socket(&handle);
 	// The dial ends at the handshake timeout, not the idle timeout.
 	let hole_addr = hole.local_addr().expect("addr");
-	let mut dial = dial_config();
+	let mut dial = dial_config(ALPN);
 	dial.transport.handshake_timeout = Duration::from_secs(1);
 
 	let result = worker
@@ -531,10 +294,9 @@ fn an_unanswered_dial_times_out() {
 fn an_unroutable_dial_fails_alone() {
 	let Some(mut worker) = worker("endpoint") else { return };
 	let handle = worker.handle();
-	let certs = support::certs().expect("certificates");
 
 	let server = quic::Endpoint::new(
-		quic::endpoint::Config::default().with_server(server_config(&certs)),
+		quic::endpoint::Config::default().with_server(server_config(ALPN)),
 		handle
 			.udp(UdpSocket::bind("[::1]:0").expect("bind"), udp::Config::default())
 			.expect("server socket"),
@@ -563,7 +325,7 @@ fn an_unroutable_dial_fails_alone() {
 			match within(
 				&handle,
 				"the unroutable dial to fail",
-				client.connect(&dial_config(), unroutable, "localhost"),
+				client.connect(&dial_config(ALPN), unroutable, "localhost"),
 			)
 			.await
 			{
@@ -574,7 +336,7 @@ fn an_unroutable_dial_fails_alone() {
 			let dialed = within(
 				&handle,
 				"a dial on the same socket",
-				client.connect(&dial_config(), server.local_addr(), "localhost"),
+				client.connect(&dial_config(ALPN), server.local_addr(), "localhost"),
 			)
 			.await;
 			dialed.expect("the socket outlives one unroutable destination");
@@ -589,12 +351,9 @@ fn an_unroutable_dial_fails_alone() {
 fn the_backlog_bounds_pending_handshakes() {
 	let Some(mut worker) = worker("endpoint") else { return };
 	let handle = worker.handle();
-	let certs = support::certs().expect("certificates");
 
-	let sock = handle
-		.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
-		.expect("socket");
-	let mut config = quic::endpoint::Config::default().with_server(server_config(&certs));
+	let sock = socket(&handle);
+	let mut config = quic::endpoint::Config::default().with_server(server_config(ALPN));
 	config.backlog = 0;
 	let endpoint = quic::Endpoint::new(config, sock).expect("endpoint");
 	let server = endpoint.local_addr();
@@ -607,11 +366,9 @@ fn the_backlog_bounds_pending_handshakes() {
 		}
 	});
 
-	let client_sock = handle
-		.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
-		.expect("client socket");
+	let client_sock = socket(&handle);
 	// The server never answers, so the dial ends at the handshake timeout.
-	let mut dial = dial_config();
+	let mut dial = dial_config(ALPN);
 	dial.transport.handshake_timeout = Duration::from_secs(1);
 
 	let result = worker
@@ -627,29 +384,22 @@ fn the_backlog_bounds_pending_handshakes() {
 fn the_backlog_bounds_queued_connections() {
 	let Some(mut worker) = worker("endpoint") else { return };
 	let handle = worker.handle();
-	let certs = support::certs().expect("certificates");
 
-	let sock = handle
-		.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
-		.expect("socket");
-	let mut config = quic::endpoint::Config::default().with_server(server_config(&certs));
+	let sock = socket(&handle);
+	let mut config = quic::endpoint::Config::default().with_server(server_config(ALPN));
 	config.backlog = 1;
 	let endpoint = quic::Endpoint::new(config, sock).expect("endpoint");
 	let server = endpoint.local_addr();
 
-	let first_sock = handle
-		.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
-		.expect("first client socket");
+	let first_sock = socket(&handle);
 	let first = worker
-		.block_on(async { quic::client::connect(first_sock, &dial_config(), server, "localhost").await })
+		.block_on(async { quic::client::connect(first_sock, &dial_config(ALPN), server, "localhost").await })
 		.expect("worker")
 		.expect("first connection");
 
-	let second_sock = handle
-		.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
-		.expect("second client socket");
+	let second_sock = socket(&handle);
 	// The server never answers, so the dial ends at the handshake timeout.
-	let mut second_config = dial_config();
+	let mut second_config = dial_config(ALPN);
 	second_config.transport.handshake_timeout = Duration::from_secs(1);
 	let second = worker
 		.block_on(async { quic::client::connect(second_sock, &second_config, server, "localhost").await })
@@ -738,27 +488,22 @@ impl Middlebox {
 fn a_full_backlog_asks_for_a_retry() {
 	let Some(mut worker) = worker("endpoint") else { return };
 	let handle = worker.handle();
-	let certs = support::certs().expect("certificates");
 
-	let sock = handle
-		.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
-		.expect("socket");
-	let mut config = quic::endpoint::Config::default().with_server(server_config(&certs));
+	let sock = socket(&handle);
+	let mut config = quic::endpoint::Config::default().with_server(server_config(ALPN));
 	config.backlog = 1;
 	let endpoint = quic::Endpoint::new(config, sock).expect("endpoint");
 	let server = endpoint.local_addr();
 
 	let dial = |path: &Middlebox, config: quic::client::Config| {
-		let sock = handle
-			.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
-			.expect("client socket");
+		let sock = socket(&handle);
 		let addr = path.addr;
 		async move { quic::client::connect(sock, &config, addr, "localhost").await }
 	};
 	// A handshake the server admits and then never hears the end of.
 	let stall = async || {
 		let path = Middlebox::new(server, Replies::Retry);
-		let dialing = dial(&path, dial_config());
+		let dialing = dial(&path, dial_config(ALPN));
 		handle.spawn(async move {
 			let _ = dialing.await;
 		});
@@ -773,21 +518,21 @@ fn a_full_backlog_asks_for_a_retry() {
 		.block_on(async {
 			// Under the bound, a client connects without a Retry and leaves the backlog.
 			let path = Middlebox::new(server, Replies::All);
-			let first = dial(&path, dial_config()).await.expect("first connection");
+			let first = dial(&path, dial_config(ALPN)).await.expect("first connection");
 			let first = (first, endpoint.accept().await.expect("first accepted"));
 			assert_eq!(path.retries(), 0, "a Retry was sent under the bound");
 
 			// With the unvalidated budget full, a client connects through a Retry.
 			assert_eq!(stall().await, 0, "the first stalled handshake is unvalidated");
 			let path = Middlebox::new(server, Replies::All);
-			let second = dial(&path, dial_config()).await.expect("connection after a Retry");
+			let second = dial(&path, dial_config(ALPN)).await.expect("connection after a Retry");
 			let second = (second, endpoint.accept().await.expect("second accepted"));
 			assert!(path.retries() > 0, "admitted without proving its address");
 
 			// With both full, a client that proves its address is still dropped.
 			assert!(stall().await > 0, "the second stalled handshake is validated");
 			let mut path = Middlebox::new(server, Replies::All);
-			let mut config = dial_config();
+			let mut config = dial_config(ALPN);
 			config.transport.handshake_timeout = Duration::from_secs(1);
 			assert!(dial(&path, config).await.is_err(), "both budgets are full");
 			assert!(path.retries() > 0, "an unproven client is still asked for its address");
@@ -806,26 +551,20 @@ fn a_full_backlog_asks_for_a_retry() {
 fn connections_share_one_tx_buffer_fairly() {
 	let Some(mut worker) = worker("endpoint") else { return };
 	let handle = worker.handle();
-	let certs = support::certs().expect("certificates");
 
 	let mut udp_config = udp::Config::default();
 	udp_config.tx_buffers_max = 1;
 	let sock = handle
 		.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp_config)
 		.expect("socket");
-	let endpoint = quic::Endpoint::new(
-		quic::endpoint::Config::default().with_server(server_config(&certs)),
-		sock,
-	)
-	.expect("endpoint");
+	let endpoint = quic::Endpoint::new(quic::endpoint::Config::default().with_server(server_config(ALPN)), sock)
+		.expect("endpoint");
 	let server = endpoint.local_addr();
 
 	worker
 		.block_on(async {
-			let first_sock = handle
-				.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
-				.expect("first client socket");
-			let first_client = quic::client::connect(first_sock, &dial_config(), server, "localhost")
+			let first_sock = socket(&handle);
+			let first_client = quic::client::connect(first_sock, &dial_config(ALPN), server, "localhost")
 				.await
 				.expect("first connection");
 			let first_server = endpoint.accept().await.expect("first accepted connection");
@@ -890,10 +629,8 @@ fn connections_share_one_tx_buffer_fairly() {
 			})
 			.await;
 
-			let second_sock = handle
-				.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
-				.expect("second client socket");
-			let mut second_config = dial_config();
+			let second_sock = socket(&handle);
+			let mut second_config = dial_config(ALPN);
 			second_config.transport.idle_timeout = Some(Duration::from_millis(500));
 			let started = kio::clock::now();
 			let second = quic::client::connect(second_sock, &second_config, server, "localhost").await;
@@ -916,9 +653,7 @@ fn accept_needs_a_server_config() {
 	let Some(mut worker) = worker("endpoint") else { return };
 	let handle = worker.handle();
 
-	let sock = handle
-		.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
-		.expect("socket");
+	let sock = socket(&handle);
 	let endpoint = quic::Endpoint::new(quic::endpoint::Config::default(), sock).expect("endpoint");
 
 	let result = worker.block_on(async move { endpoint.accept().await }).expect("worker");
@@ -931,22 +666,12 @@ fn accept_needs_a_server_config() {
 fn cancelling_a_dial_releases_its_connection() {
 	let Some(mut worker) = worker("endpoint") else { return };
 	let handle = worker.handle();
-	let certs = support::certs().expect("certificates");
-	let socket = |handle: &moq_uring::Handle| {
-		handle
-			.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
-			.expect("socket")
-	};
-	let server = quic::Endpoint::new(
-		quic::endpoint::Config::default().with_server(server_config(&certs)),
-		socket(&handle),
-	)
-	.expect("server endpoint");
-	let client = quic::Endpoint::new(quic::endpoint::Config::default(), socket(&handle)).expect("client endpoint");
+	let server = listen(&handle, server_config(ALPN));
+	let client = dialer(&handle);
 
 	worker
 		.block_on(async {
-			let mut config = dial_config();
+			let mut config = dial_config(ALPN);
 			config.transport.idle_timeout = Some(Duration::from_secs(30));
 			let mut dial = Box::pin(client.connect(&config, server.local_addr(), "localhost"));
 			std::future::poll_fn(|cx| {
@@ -973,7 +698,7 @@ fn cancelling_a_dial_releases_its_connection() {
 			let dialed = within(
 				&handle,
 				"sibling dial",
-				client.connect(&dial_config(), server.local_addr(), "localhost"),
+				client.connect(&dial_config(ALPN), server.local_addr(), "localhost"),
 			)
 			.await
 			.expect("sibling dial");

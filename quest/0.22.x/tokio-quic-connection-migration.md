@@ -55,7 +55,7 @@ Before designing or exposing any new public API:
      client's existing congestion/RTT state intact (which
      `local_address_changed` does, without sending `PATH_CHALLENGE`) is
      acceptable. Note that `remote_address_follows_migration`
-     (`rs/moq-tokio/src/quic/driver/tests.rs:1453`) already covers `rebind`
+     (`rs/moq-tokio/src/quic/driver/tests.rs`) already covers `rebind`
      between loopback ports.
 - If the default wildcard socket already migrates cleanly for all real
   scenarios (meaning the failure was solely `voice-moq-native` binding a

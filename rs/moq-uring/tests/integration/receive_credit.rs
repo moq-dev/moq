@@ -12,25 +12,18 @@
 
 #![cfg(feature = "quic")]
 
-use crate::support::{self, within, worker};
-use moq_net::frame::Frame;
-
-use std::net::UdpSocket;
+use crate::support::{self, listen, within, worker};
 
 use bytes::Bytes;
 use moq_net::{
-	Timestamp, frame, origin,
+	origin,
 	track::{Range, Subscription},
 };
-use moq_uring::{quic, udp};
+use moq_uring::quic;
 
 const ALPN: &str = "moq-lite-06";
 /// The subscriber's connection receive window.
 const WINDOW: usize = 256 * 1024;
-
-fn timed() -> moq_net::track::Info {
-	moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
-}
 
 /// The next frame's payload.
 async fn next_frame(handle: &moq_uring::Handle, sub: &mut moq_net::track::Subscriber) -> Bytes {
@@ -43,164 +36,6 @@ async fn next_frame(handle: &moq_uring::Handle, sub: &mut moq_net::track::Subscr
 		.expect("frame")
 		.expect("group ended")
 		.payload
-}
-
-/// Two partial frames that together exceed the window: the lower-priority one is
-/// stopped, and the higher-priority one completes on the credit it returns.
-#[test]
-fn partial_frame_gives_way() {
-	let Some(mut worker) = worker("receive credit") else {
-		return;
-	};
-	let handle = worker.handle();
-
-	// The model and its origins, driven on a tokio thread as in `session.rs`.
-	let (pub_origin, pub_driver) = origin::Producer::new(origin::Config::default());
-	let (sub_origin, sub_driver) = origin::Producer::new(origin::Config::default());
-	let origins = std::thread::spawn(move || {
-		let rt = tokio::runtime::Builder::new_current_thread()
-			.enable_time()
-			.build()
-			.expect("tokio runtime");
-		rt.block_on(async move {
-			tokio::join!(moq_net::clock::run(pub_driver), moq_net::clock::run(sub_driver));
-		});
-	});
-
-	let broadcast = pub_origin
-		.route("room", moq_net::origin::RouteOptions::default())
-		.expect("create broadcast");
-	let low = broadcast.broadcast().create_track("low", timed()).expect("low track");
-	let high = broadcast.broadcast().create_track("high", timed()).expect("high track");
-
-	let certs = support::certs().expect("certificates");
-	let server_config = quic::server::Config::new(certs.server(&[ALPN]));
-	let socket = |handle: &moq_uring::Handle| {
-		handle
-			.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
-			.expect("socket")
-	};
-	let server_sock = socket(&handle);
-	let server_addr = server_sock.local_addr().expect("server addr");
-	let mut dial = quic::client::Config::new(support::client_tls(&[ALPN]));
-	dial.transport.limits.receive_window = std::num::NonZeroU64::new(WINDOW as u64);
-	let client_sock = socket(&handle);
-
-	let server_handle = handle.clone();
-	handle.spawn(async move {
-		let conn = quic::server::accept(server_sock, &server_config)
-			.await
-			.expect("quic accept");
-		let (session, driver) = moq_net::Server::new()
-			.with_publisher(&pub_origin)
-			.accept(
-				moq_net::clock::Instant::now(),
-				moq_uring::transport::Local::new(quic::web::Session::raw(conn)),
-			)
-			.await
-			.expect("accept");
-		let _ = server_handle.run(driver).await;
-		session.closed().await;
-	});
-
-	let sub = sub_origin.clone();
-	worker
-		.block_on(async move {
-			let conn = quic::client::connect(client_sock, &dial, server_addr, "localhost")
-				.await
-				.expect("quic connect");
-			let (session, driver) = moq_net::Client::new()
-				.with_subscriber(sub.clone())
-				.connect(
-					moq_net::clock::Instant::now(),
-					moq_uring::transport::Local::new(quic::web::Session::raw(conn)),
-				)
-				.await
-				.expect("connect");
-			let task_handle = handle.clone();
-			handle.spawn(async move {
-				let _ = task_handle.run(driver).await;
-			});
-
-			let consumer = sub.consume();
-			let remote = within(
-				&handle,
-				"the broadcast",
-				consumer.follow("room", None).unwrap().available(),
-			)
-			.await
-			.expect("broadcast resolves")
-			.expect("the first change is an identity");
-			let subscribe = |name: &str, priority: i8| {
-				let track = remote.track(name).expect("track");
-				async move {
-					track
-						.subscribe(Subscription::default().with_ranges([Range::default().with_priority(priority)]))
-						.await
-						.expect("subscribe")
-				}
-			};
-			let mut low_sub = within(&handle, "the low subscription", subscribe("low", 1)).await;
-			let mut high_sub = within(&handle, "the high subscription", subscribe("high", 100)).await;
-
-			// Three quarters of the window, held by a frame that never finishes.
-			let timestamp = Timestamp::from_millis(low.largest().map_or(0, |largest| largest.group + 1)).unwrap();
-			let mut low_frame = low
-				.append_frame(frame::Info {
-					size: WINDOW as u64,
-					timestamp,
-				})
-				.expect("low frame");
-			low_frame.write(vec![1u8; WINDOW * 3 / 4]).expect("partial payload");
-
-			// Wait until the subscriber holds all of it, so nothing else got there first.
-			let mut partial = within(&handle, "the low group", low_sub.recv_group())
-				.await
-				.expect("group")
-				.expect("track ended");
-			let mut partial = within(&handle, "the low frame header", partial.next_frame())
-				.await
-				.expect("frame")
-				.expect("group ended");
-			let mut seen = 0;
-			while seen < WINDOW * 3 / 4 {
-				seen += within(&handle, "the partial payload", partial.read_chunk())
-					.await
-					.expect("chunk")
-					.expect("frame ended")
-					.len();
-			}
-
-			// Half the window, which only fits once the low frame lets go.
-			let payload = Bytes::from(vec![2u8; WINDOW / 2]);
-			let high_group = high
-				.append_group(Frame::new(
-					moq_net::Timestamp::from_millis(high.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-					payload.clone(),
-				))
-				.expect("high group");
-			high_group.finish().expect("finish high");
-			assert_eq!(next_frame(&handle, &mut high_sub).await, payload);
-
-			// The session survives, and the low track keeps delivering what fits.
-			drop(low_frame);
-			let group = low
-				.append_group(Frame::new(
-					moq_net::Timestamp::from_millis(low.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-					&b"after"[..],
-				))
-				.expect("after group");
-			group.finish().expect("finish after");
-			assert_eq!(next_frame(&handle, &mut low_sub).await, &b"after"[..]);
-
-			session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
-		})
-		.expect("worker");
-
-	drop(worker);
-	drop(broadcast);
-	drop(sub_origin);
-	origins.join().expect("origin drivers");
 }
 
 /// A Bun publisher (`test/receive-credit/sender.ts`) dials a WebTransport endpoint whose
@@ -230,10 +65,7 @@ fn javascript_partial_frame_gives_way() {
 	let certs = support::certs().expect("certificates");
 	let mut server = quic::server::Config::new(certs.server(&["h3"]));
 	server.transport.limits.receive_window = std::num::NonZeroU64::new(WINDOW as u64);
-	let sock = handle
-		.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
-		.expect("socket");
-	let endpoint = quic::Endpoint::new(quic::endpoint::Config::default().with_server(server), sock).expect("endpoint");
+	let endpoint = listen(&handle, server);
 
 	let script =
 		std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))

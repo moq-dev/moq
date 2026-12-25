@@ -2221,6 +2221,14 @@ mod tests {
 		moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
 	}
 
+	/// Publish `payload` as a whole group of one frame, one millisecond after the last.
+	fn append(track: &moq_net::track::Producer, payload: &[u8]) {
+		let millis = track.largest().map_or(0, |largest| largest.group + 1);
+		let timestamp = moq_net::Timestamp::from_millis(millis).unwrap();
+		let group = track.append_group(Frame::new(timestamp, payload)).unwrap();
+		group.finish().unwrap();
+	}
+
 	/// Updating with an empty CLI preserves a standing TOML value over typed defaults.
 	#[test]
 	fn cli_does_not_clobber_toml_backoff() {
@@ -3415,10 +3423,7 @@ mod tests {
 			.unwrap();
 		let mut sub = cam.track("video").unwrap().subscribe(None).await.unwrap();
 
-		let group = track
-			.append_group(Frame::new(moq_net::Timestamp::from_millis(0).unwrap(), b"g0".as_ref()))
-			.unwrap();
-		group.finish().unwrap();
+		append(&track, b"g0");
 		let g0 = sub.recv_group().await.unwrap().unwrap();
 		assert_eq!(g0.start, 0);
 
@@ -3438,10 +3443,7 @@ mod tests {
 			.await
 			.expect("never redialed through the fresh resolve");
 
-		let group = track
-			.append_group(Frame::new(moq_net::Timestamp::from_millis(1).unwrap(), b"g1".as_ref()))
-			.unwrap();
-		group.finish().unwrap();
+		append(&track, b"g1");
 		let mut g1 = sub.recv_group().await.unwrap().unwrap();
 		assert_eq!(g1.start, 1, "delivery continues at the next group during the handover");
 		assert_eq!(g1.read_frame().await.unwrap().unwrap().payload[..], b"g1"[..]);
@@ -3501,13 +3503,7 @@ mod tests {
 			.unwrap()
 			.unwrap();
 		let mut sub = cam.track("video").unwrap().subscribe(None).await.unwrap();
-		let group = track
-			.append_group(Frame::new(
-				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				b"g0".as_ref(),
-			))
-			.unwrap();
-		group.finish().unwrap();
+		append(&track, b"g0");
 		let g0 = kio::clock::timeout(WAIT, sub.recv_group())
 			.await
 			.unwrap()
@@ -3557,13 +3553,7 @@ mod tests {
 		);
 		assert!(monitor.stats().is_some());
 
-		let group = track
-			.append_group(Frame::new(
-				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				b"g1".as_ref(),
-			))
-			.unwrap();
-		group.finish().unwrap();
+		append(&track, b"g1");
 		let g1 = kio::clock::timeout(WAIT, sub.recv_group())
 			.await
 			.unwrap()
@@ -4012,13 +4002,7 @@ mod tests {
 			.unwrap()
 			.unwrap();
 		let mut sub = cam.track("video").unwrap().subscribe(None).await.unwrap();
-		let group = track
-			.append_group(Frame::new(
-				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				b"g0".as_ref(),
-			))
-			.unwrap();
-		group.finish().unwrap();
+		append(&track, b"g0");
 		let g0 = kio::clock::timeout(WAIT, sub.recv_group())
 			.await
 			.unwrap()
@@ -4044,13 +4028,7 @@ mod tests {
 		assert!(connection.connected(), "the move went through a disconnect");
 		assert!(!crate::websocket::won(&url), "the race still skips QUIC's head start");
 
-		let group = track
-			.append_group(Frame::new(
-				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				b"g1".as_ref(),
-			))
-			.unwrap();
-		group.finish().unwrap();
+		append(&track, b"g1");
 		let mut g1 = kio::clock::timeout(WAIT, sub.recv_group())
 			.await
 			.unwrap()
@@ -4203,18 +4181,44 @@ mod tests {
 		);
 	}
 
+	/// A dial over in-memory qmux to `server`, which answers each auth request with what `grant`
+	/// gives its token, for as long as the session lasts.
+	async fn dial_granting(
+		moq: moq_net::Client,
+		server: moq_net::Server,
+		grant: fn(&[u8]) -> moq_net::auth::Grant,
+	) -> crate::Result<crate::client::Dialed> {
+		let (client, transport) = qmux_pair().await;
+		tokio::spawn(crate::runtime::boxed(async move {
+			let mut handshake = server
+				.with_versions(moq_net::Versions::from(fallback_version()))
+				.handshake(moq_net::clock::Instant::now(), transport)
+				.await
+				.unwrap();
+			let mut requests = handshake.requests();
+			let (_session, driver) = handshake.ok().await.unwrap();
+			tokio::spawn(crate::runtime::boxed(moq_net::clock::run(driver)));
+			let mut issued = Vec::new();
+			while let Some(request) = requests.next().await {
+				let grant = grant(request.token());
+				issued.push(request.accept(grant));
+			}
+		}));
+		let session = connect_session(&moq, client).await?;
+		Ok(crate::client::Dialed::new(session, crate::Transport::Tcp, None))
+	}
+
 	/// A configured token is held before its dial starts the session, so a broadcast
 	/// published before the dial, which only that token's grant covers, waits for its
 	/// answer instead of closing the session against the connection credential's grant.
 	#[tokio::test(start_paused = true)]
 	async fn a_publication_waits_for_a_configured_token() {
-		let version: moq_net::Version = "moq-lite-07".parse().unwrap();
 		let publish = crate::origin::spawn();
 		let _route = publish.route("room", moq_net::origin::RouteOptions::default()).unwrap();
 		let server_origin = crate::origin::spawn();
 
 		let config = crate::connect::Config {
-			version: vec![version],
+			version: vec![fallback_version()],
 			..Default::default()
 		};
 		let mut client = config
@@ -4224,59 +4228,20 @@ mod tests {
 		let server_dial = server_origin.clone();
 		client.dialer = Some(std::sync::Arc::new(
 			move |_addr: crate::connect::Addr, moq: moq_net::Client, _| {
-				let server_origin = server_dial.clone();
+				let server = moq_net::Server::new().with_subscriber(server_dial.clone());
 				Box::pin(async move {
-					let versions = moq_net::Versions::from(version);
-					let config = || {
-						let mut config = qmux::Config::new(qmux::Version::QMux01);
-						config.protocol =
-							qmux::Protocol::Negotiate(versions.alpns().iter().map(|alpn| alpn.to_string()).collect());
-						config
-					};
-					let (client, server) = tokio::io::duplex(64 * 1024);
-					let (client, server) = tokio::try_join!(
-						qmux::Session::connect(qmux::transport::Stream::new(client), config()),
-						qmux::Session::accept(qmux::transport::Stream::new(server), config())
-					)
-					.unwrap();
-					let (client, server) = (crate::spawn_qmux(client), crate::spawn_qmux(server));
-					let now = moq_net::clock::Instant::now();
-					let client = moq.connect(now, client);
-					let server = async {
-						let mut request = moq_net::Server::new()
-							.with_versions(versions.clone())
-							.with_subscriber(server_origin)
-							.handshake(now, server)
-							.await
-							.unwrap();
-						// The connection credential grants nothing; only the configured token
-						// covers the broadcast.
-						let mut requests = request.requests();
-						let (session, driver) = request.ok().await.unwrap();
-						tokio::spawn(crate::runtime::boxed(moq_net::clock::run(driver)));
-						tokio::spawn(crate::runtime::boxed(async move {
-							let _session = session;
-							let mut issued = Vec::new();
-							while let Some(request) = requests.next().await {
-								let grant = match request.token().is_empty() {
-									true => moq_net::auth::Grant::default(),
-									false => moq_net::auth::Grant::all(),
-								};
-								issued.push(request.accept(grant));
-							}
-						}));
-					};
-					let client = async {
-						let (session, driver) = client.await.unwrap();
-						tokio::spawn(crate::runtime::boxed(moq_net::clock::run(driver)));
-						session
-					};
-					let (session, ()) = tokio::join!(client, server);
+					// The connection credential grants nothing; only the configured token
+					// covers the broadcast.
+					let dialed = dial_granting(moq, server, |token| match token.is_empty() {
+						true => moq_net::auth::Grant::default(),
+						false => moq_net::auth::Grant::all(),
+					})
+					.await?;
 					// Leave the session the time a multithreaded runtime may give it before the dial
 					// returns: on the paused clock, every exchange the session can make lands first,
 					// the connection credential's answer included.
 					kio::clock::sleep(Duration::from_millis(10)).await;
-					Ok(crate::client::Dialed::new(session, crate::Transport::Tcp, None))
+					Ok(dialed)
 				})
 			},
 		));
@@ -4303,9 +4268,8 @@ mod tests {
 	/// the dials it took. Connecting again with fresh dials, as an app retries, reaches the peer.
 	#[tokio::test(start_paused = true)]
 	async fn dials_fail_fast_until_established() {
-		let version: moq_net::Version = "moq-lite-07".parse().unwrap();
 		let config = crate::connect::Config {
-			version: vec![version],
+			version: vec![fallback_version()],
 			..Default::default()
 		};
 		let mut client = config.init(Default::default()).expect("build client");
@@ -4318,50 +4282,7 @@ mod tests {
 					if attempt == 0 {
 						return Err(Error::Io(std::sync::Arc::new(std::io::Error::other("unreachable"))));
 					}
-					let versions = moq_net::Versions::from(version);
-					let config = || {
-						let mut config = qmux::Config::new(qmux::Version::QMux01);
-						config.protocol =
-							qmux::Protocol::Negotiate(versions.alpns().iter().map(|alpn| alpn.to_string()).collect());
-						config
-					};
-					let (client, server) = tokio::io::duplex(64 * 1024);
-					let (client, server) = tokio::try_join!(
-						qmux::Session::connect(qmux::transport::Stream::new(client), config()),
-						qmux::Session::accept(qmux::transport::Stream::new(server), config())
-					)
-					.unwrap();
-					let (client, server) = (crate::spawn_qmux(client), crate::spawn_qmux(server));
-					let now = moq_net::clock::Instant::now();
-					let client = moq.connect(now, client);
-					let server = async {
-						let mut request = moq_net::Server::new()
-							.with_versions(versions.clone())
-							.handshake(now, server)
-							.await
-							.unwrap();
-						let mut requests = request.requests();
-						let (session, driver) = request.ok().await.unwrap();
-						tokio::spawn(crate::runtime::boxed(moq_net::clock::run(driver)));
-						tokio::spawn(crate::runtime::boxed(async move {
-							let mut issued = Vec::new();
-							while let Some(request) = requests.next().await {
-								issued.push(request.accept(moq_net::auth::Grant::all()));
-							}
-						}));
-						session
-					};
-					let client = async {
-						let (session, driver) = client.await.unwrap();
-						tokio::spawn(crate::runtime::boxed(moq_net::clock::run(driver)));
-						session
-					};
-					let (session, server) = tokio::join!(client, server);
-					tokio::spawn(crate::runtime::boxed(async move {
-						kio::clock::sleep(Duration::from_secs(3600)).await;
-						drop(server)
-					}));
-					Ok(crate::client::Dialed::new(session, crate::Transport::Tcp, None))
+					dial_granting(moq, moq_net::Server::new(), |_| moq_net::auth::Grant::all()).await
 				})
 			},
 		));

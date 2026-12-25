@@ -6,7 +6,7 @@
 
 #![cfg(feature = "quic")]
 
-use crate::support::{self, worker};
+use crate::support::{dial_config, server_config, worker};
 
 use std::net::UdpSocket;
 use std::task::{Context, Poll, Waker};
@@ -15,14 +15,6 @@ use std::time::Duration;
 use moq_uring::{Config, Worker, quic, udp};
 
 const ALPN: &str = "moq-uring-identity";
-
-fn server_config(certs: &support::Certs) -> quic::server::Config {
-	quic::server::Config::new(certs.server(&[ALPN]))
-}
-
-fn dial_config() -> quic::client::Config {
-	quic::client::Config::new(support::client_tls(&[ALPN]))
-}
 
 fn socket(handle: &moq_uring::Handle) -> udp::Socket {
 	handle
@@ -57,17 +49,13 @@ fn an_endpoint_refuses_a_stopped_worker() {
 #[test]
 fn a_stopped_worker_fails_dials_and_accepts() {
 	let Some(worker) = worker("identity") else { return };
-	let certs = support::certs().expect("certificates");
 	let sock = socket(&worker.handle());
-	let endpoint = quic::Endpoint::new(
-		quic::endpoint::Config::default().with_server(server_config(&certs)),
-		sock,
-	)
-	.expect("endpoint");
+	let endpoint = quic::Endpoint::new(quic::endpoint::Config::default().with_server(server_config(ALPN)), sock)
+		.expect("endpoint");
 	let peer = endpoint.local_addr();
 	drop(worker);
 
-	match poll_once(endpoint.connect(&dial_config(), peer, "localhost")) {
+	match poll_once(endpoint.connect(&dial_config(ALPN), peer, "localhost")) {
 		Poll::Ready(Err(quic::Error::Io(_))) => {}
 		other => panic!("a dial on a stopped worker should fail at once, got {other:?}"),
 	}
@@ -86,14 +74,10 @@ fn an_endpoint_runs_on_the_worker_that_adopted_its_socket() {
 		return;
 	};
 	let mut owner = worker("identity").expect("a second worker on the same thread");
-	let certs = support::certs().expect("certificates");
 
 	let sock = socket(&owner.handle());
-	let endpoint = quic::Endpoint::new(
-		quic::endpoint::Config::default().with_server(server_config(&certs)),
-		sock,
-	)
-	.expect("endpoint");
+	let endpoint = quic::Endpoint::new(quic::endpoint::Config::default().with_server(server_config(ALPN)), sock)
+		.expect("endpoint");
 	let addr = endpoint.local_addr();
 
 	// A client on its own thread and worker, dialing the endpoint. Its
@@ -109,7 +93,7 @@ fn an_endpoint_runs_on_the_worker_that_adopted_its_socket() {
 		ready.send(()).expect("test alive");
 		worker
 			.block_on(async move {
-				let conn = quic::client::connect(sock, &dial_config(), addr, "localhost")
+				let conn = quic::client::connect(sock, &dial_config(ALPN), addr, "localhost")
 					.await
 					.expect("dial");
 				conn.closed().await

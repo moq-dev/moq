@@ -13,10 +13,14 @@
 	reason = "tests and benches end groups without a declared end until 0.23 removes the call"
 )]
 
+#[cfg(feature = "quic")]
+#[macro_use]
+#[path = "../../../moq-tokio/tests/contract/mod.rs"]
+mod contract;
+
+mod backends;
 mod congestion;
-mod credit;
 mod demux;
-mod echo;
 mod ecn;
 mod endpoint;
 mod identity;

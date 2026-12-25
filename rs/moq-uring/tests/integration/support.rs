@@ -48,6 +48,38 @@ pub fn client_tls(alpn: &[&str]) -> std::sync::Arc<rustls::ClientConfig> {
 	std::sync::Arc::new(tls)
 }
 
+/// A socket of `handle`'s on a loopback port of its own.
+#[cfg(feature = "quic")]
+pub fn socket(handle: &moq_uring::Handle) -> moq_uring::udp::Socket {
+	let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+	handle.udp(socket, Default::default()).expect("socket")
+}
+
+/// A server's settings for `alpn`, presenting a certificate of its own.
+#[cfg(feature = "quic")]
+pub fn server_config(alpn: &str) -> moq_uring::quic::server::Config {
+	moq_uring::quic::server::Config::new(certs().expect("certificates").server(&[alpn]))
+}
+
+/// A client's settings for dialing `alpn`, trusting any certificate.
+#[cfg(feature = "quic")]
+pub fn dial_config(alpn: &str) -> moq_uring::quic::client::Config {
+	moq_uring::quic::client::Config::new(client_tls(&[alpn]))
+}
+
+/// An endpoint accepting `server`'s connections on a [`socket`].
+#[cfg(feature = "quic")]
+pub fn listen(handle: &moq_uring::Handle, server: moq_uring::quic::server::Config) -> moq_uring::quic::Endpoint {
+	let config = moq_uring::quic::endpoint::Config::default().with_server(server);
+	moq_uring::quic::Endpoint::new(config, socket(handle)).expect("server endpoint")
+}
+
+/// An endpoint that only dials, on a [`socket`].
+#[cfg(feature = "quic")]
+pub fn dialer(handle: &moq_uring::Handle) -> moq_uring::quic::Endpoint {
+	moq_uring::quic::Endpoint::new(Default::default(), socket(handle)).expect("dial-only endpoint")
+}
+
 /// Open a WebTransport session to `request` from tokio, through the driver's
 /// own `connect`, trusting whatever certificate the server presents.
 pub async fn web_connect(

@@ -57,6 +57,7 @@ use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
 use kuic_sock::udp::{BATCH_SIZE, RecvMeta, Transmit, UdpSocketState};
@@ -768,7 +769,10 @@ fn measure(path: Path, cell: Cell) -> anyhow::Result<Result> {
 			}
 		}
 		let pattern = cell.pattern;
-		workers.push(std::thread::spawn(move || {
+		// Hangs up once the worker is done.
+		let (running, done) = std::sync::mpsc::channel::<()>();
+		let thread = std::thread::spawn(move || {
+			let _running = running;
 			if pattern == Pattern::Contend {
 				pin(cpu);
 			}
@@ -776,7 +780,8 @@ fn measure(path: Path, cell: Cell) -> anyhow::Result<Result> {
 				Path::Tokio => run_tokio(socket, tally),
 				Path::Uring => run_uring(socket, tally),
 			}
-		}));
+		});
+		workers.push((thread, done));
 	}
 
 	let shaper = match cell.pattern {
@@ -786,22 +791,22 @@ fn measure(path: Path, cell: Cell) -> anyhow::Result<Result> {
 	let target = shaper.as_ref().map_or(addr, |shaper| shaper.addr);
 
 	// Sample each member's queue occupancy while load runs.
-	let sampling = Arc::new(AtomicBool::new(true));
+	let (sampling, sampled) = std::sync::mpsc::channel::<()>();
 	let sampler = {
-		let sampling = sampling.clone();
 		let fds: Vec<RawFd> = monitors.iter().map(AsRawFd::as_raw_fd).collect();
 		std::thread::spawn(move || {
 			let mut peak = 0u64;
-			while sampling.load(Ordering::Relaxed) {
+			loop {
 				let total: u64 = fds
 					.iter()
 					.filter_map(|fd| meminfo(*fd).ok())
 					.map(|mem| u64::from(mem[SK_MEMINFO_RMEM_ALLOC]))
 					.sum();
 				peak = peak.max(total);
-				std::thread::sleep(Duration::from_millis(1));
+				if sampled.recv_timeout(Duration::from_millis(1)) != Err(RecvTimeoutError::Timeout) {
+					return peak;
+				}
 			}
-			peak
 		})
 	};
 
@@ -819,7 +824,7 @@ fn measure(path: Path, cell: Cell) -> anyhow::Result<Result> {
 		anyhow::ensure!(now_ns() < deadline, "the workers never drained their queues");
 		std::thread::sleep(Duration::from_millis(1));
 	}
-	sampling.store(false, Ordering::Relaxed);
+	drop(sampling);
 	let peak_queue = sampler.join().expect("sampler");
 	let snmp_after = snmp_rcvbuf_errors();
 	// `sk_drops` is a wrapping 32-bit counter: diff each socket on its own.
@@ -852,11 +857,14 @@ fn measure(path: Path, cell: Cell) -> anyhow::Result<Result> {
 		peak_queue,
 		..Default::default()
 	};
-	for (index, worker) in workers.into_iter().enumerate() {
+	for (index, (worker, done)) in workers.into_iter().enumerate() {
 		header(&mut stop, index as u16, KIND_STOP, 0);
-		while !worker.is_finished() {
+		// Resent for as long as the worker runs, in case the kernel drops one.
+		loop {
 			stopper.send_to(&stop, addr)?;
-			std::thread::sleep(Duration::from_millis(20));
+			if done.recv_timeout(Duration::from_millis(20)) != Err(RecvTimeoutError::Timeout) {
+				break;
+			}
 		}
 		let worker = worker.join().expect("worker thread")?;
 		result.delivered_bytes += worker.tally.delivered_bytes;

@@ -9,11 +9,9 @@
 
 #![cfg(feature = "quic")]
 
-use crate::support::{self, worker};
+use crate::support::{dial_config, server_config, socket, worker};
 
-use std::net::UdpSocket;
-
-use moq_uring::{quic, udp};
+use moq_uring::quic;
 
 const ALPN: &str = "moq-uring-test";
 
@@ -33,23 +31,18 @@ fn records(path: &std::path::Path) -> Vec<serde_json::Value> {
 fn a_connection_writes_a_trace() {
 	let Some(mut worker) = worker("qlog") else { return };
 	let handle = worker.handle();
-	let certs = support::certs().expect("certificates");
 	let dir = tempfile::tempdir().expect("temp dir");
 
 	let sink = quic::qlog::Sink::directory(dir.path()).expect("qlog sink");
 
-	let mut server = quic::server::Config::new(certs.server(&[ALPN]));
+	let mut server = server_config(ALPN);
 	server.transport.qlog = Some(sink.clone());
 
-	let server_sock = handle
-		.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
-		.expect("server socket");
+	let server_sock = socket(&handle);
 	let server_addr = server_sock.local_addr().expect("server addr");
-	let client_sock = handle
-		.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
-		.expect("client socket");
+	let client_sock = socket(&handle);
 
-	let mut dial = quic::client::Config::new(support::client_tls(&[ALPN]));
+	let mut dial = dial_config(ALPN);
 	dial.transport.qlog = Some(sink.clone());
 
 	handle.spawn(async move {

@@ -1098,32 +1098,12 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn tls_host_name_override_dials_url_address() {
+	async fn dials_verify_the_right_tls_name_and_send_the_url_host() {
 		kio::clock::host_time(); // real TLS over loopback
 		check_tls_authority("127.0.0.1", false, Some("relay.example")).await;
-	}
-
-	#[tokio::test]
-	async fn fixed_addresses_keep_tls_name_and_request_host() {
-		kio::clock::host_time(); // real TLS over loopback
 		check_tls_authority("relay.example", true, None).await;
-	}
-
-	#[tokio::test]
-	async fn ipv6_literal() {
-		kio::clock::host_time(); // real TLS over loopback
 		check_tls_authority("[::1]", false, None).await;
-	}
-
-	#[tokio::test]
-	async fn ipv6_literal_fixed_addresses() {
-		kio::clock::host_time(); // real TLS over loopback
 		check_tls_authority("[::1]", true, None).await;
-	}
-
-	#[tokio::test]
-	async fn ipv6_tls_host_name_override() {
-		kio::clock::host_time(); // real TLS over loopback
 		check_tls_authority("[::1]", false, Some("::1")).await;
 	}
 
@@ -1424,31 +1404,23 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn upgrade_refuses_an_unoffered_subprotocol() {
-		let (result, _) = check_upgrade(|accept| switching(accept, "qmux-00.moqt-22"), b"").await;
-		assert!(result.is_err());
-	}
-
-	#[tokio::test]
-	async fn upgrade_refuses_a_missing_subprotocol() {
-		let (result, _) = check_upgrade(
-			|accept| {
-				format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n")
-			},
-			b"",
-		)
-		.await;
-		assert!(result.is_err());
-	}
-
-	#[tokio::test]
-	async fn upgrade_refuses_a_101_that_is_not_a_websocket() {
-		let (result, _) = check_upgrade(
-			|accept| switching(accept, "qmux-01.moqt-22").replace("Upgrade: websocket", "Upgrade: h2c"),
-			b"",
-		)
-		.await;
-		assert!(result.is_err());
+	async fn upgrade_refuses_a_101_it_cannot_speak() {
+		type Response = fn(&str) -> String;
+		let refused: [(&str, Response); 3] = [
+			("an unoffered subprotocol", |accept| {
+				switching(accept, "qmux-00.moqt-22")
+			}),
+			("a missing subprotocol", |accept| {
+				switching(accept, "").replace("Sec-WebSocket-Protocol: \r\n", "")
+			}),
+			("not a websocket", |accept| {
+				switching(accept, "qmux-01.moqt-22").replace("Upgrade: websocket", "Upgrade: h2c")
+			}),
+		];
+		for (reason, response) in refused {
+			let (result, _) = check_upgrade(response, b"").await;
+			assert!(result.is_err(), "accepted {reason}");
+		}
 	}
 
 	#[test]

@@ -2056,29 +2056,58 @@ mod tests {
 		}
 	}
 
-	/// The second handshake must finish while the first peer is still stalled.
-	/// Reading the first server bytes proves it reached the handshake before we
-	/// connect the second peer; EOF would mean its handshake already failed.
-	#[tokio::test]
-	async fn tcp_stalled_handshake_does_not_block_accept() {
-		use futures::FutureExt;
-		use tokio::io::AsyncReadExt;
-		let admission = kuic_sock::admission::Admission::default();
+	fn moq_lite_06() -> qmux::Config {
+		let mut config = qmux::Config::new(qmux::Version::QMux01);
+		config.protocol = qmux::Protocol::Negotiate(vec!["moq-lite-06".into()]);
+		config
+	}
+
+	fn setup(admission: kuic_sock::admission::Admission) -> Setup {
+		Setup {
+			admission,
+			server: moq_net::Server::new().with_timeout(None),
+		}
+	}
+
+	type Accepted = tokio::sync::mpsc::Sender<Peer>;
+	type LoopTask = tokio::task::JoinHandle<std::convert::Infallible>;
+
+	/// A `tcp://` accept loop on a free loopback port.
+	async fn tcp_loop(admission: kuic_sock::admission::Admission, tx: Accepted) -> (net::SocketAddr, LoopTask) {
 		let listener = crate::tcp::Listener::bind("127.0.0.1:0".parse().unwrap())
 			.await
 			.unwrap()
 			.with_protocols(["moq-lite-06"]);
 		let addr = listener.local_addr().unwrap();
-		let (tx, _rx) = tokio::sync::mpsc::channel(1);
-		let task = spawn_tcp_loop(
-			listener,
-			Setup {
-				admission: admission.clone(),
-				server: moq_net::Server::new().with_timeout(None),
-			},
-			tx,
-		);
-		let mut stalled = tokio::net::TcpStream::connect(addr).await.unwrap();
+		(addr, spawn_tcp_loop(listener, setup(admission), tx))
+	}
+
+	/// A `unix://` accept loop at `path`.
+	#[cfg(unix)]
+	async fn unix_loop(
+		path: &std::path::Path,
+		admission: kuic_sock::admission::Admission,
+		allow: Option<crate::unix::Allow>,
+		tx: Accepted,
+	) -> LoopTask {
+		let listener = crate::unix::Listener::bind(path)
+			.await
+			.unwrap()
+			.with_protocols(["moq-lite-06"]);
+		spawn_unix_loop(listener, setup(admission), allow, tx)
+	}
+
+	/// The second handshake must finish while the first peer is still stalled.
+	/// Reading the first server bytes proves it reached the handshake before we
+	/// connect the second peer; EOF would mean its handshake already failed.
+	async fn second_handshake_passes_a_stalled_one<S, E: std::fmt::Debug>(
+		admission: kuic_sock::admission::Admission,
+		task: LoopTask,
+		mut stalled: impl tokio::io::AsyncRead + Unpin,
+		second: impl Future<Output = Result<S, E>>,
+	) {
+		use futures::FutureExt;
+		use tokio::io::AsyncReadExt;
 		stalled.read_u8().await.expect("first handshake started");
 		assert!(
 			admission.close().now_or_never().is_none(),
@@ -2088,7 +2117,7 @@ mod tests {
 		tokio::select! {
 			biased;
 			_ = stalled.read_to_end(&mut remaining) => panic!("first handshake ended before second completed"),
-			result = qmux::tcp::connect(addr, { let mut config = qmux::Config::new(qmux::Version::QMux01); config.protocol = qmux::Protocol::Negotiate(vec!["moq-lite-06".into()]); config }) => {
+			result = second => {
 				let _session = result.expect("second handshake completes");
 			}
 		}
@@ -2097,32 +2126,37 @@ mod tests {
 		admission.close().await;
 	}
 
+	#[tokio::test]
+	async fn tcp_stalled_handshake_does_not_block_accept() {
+		let admission = kuic_sock::admission::Admission::default();
+		let (tx, _rx) = tokio::sync::mpsc::channel(1);
+		let (addr, task) = tcp_loop(admission.clone(), tx).await;
+		let stalled = tokio::net::TcpStream::connect(addr).await.unwrap();
+		second_handshake_passes_a_stalled_one(admission, task, stalled, qmux::tcp::connect(addr, moq_lite_06())).await;
+	}
+
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn unix_stalled_handshake_does_not_block_accept() {
+		let admission = kuic_sock::admission::Admission::default();
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("listener.sock");
+		let (tx, _rx) = tokio::sync::mpsc::channel(1);
+		let task = unix_loop(&path, admission.clone(), None, tx).await;
+		let stalled = tokio::net::UnixStream::connect(&path).await.unwrap();
+		second_handshake_passes_a_stalled_one(admission, task, stalled, qmux::unix::connect(&path, moq_lite_06()))
+			.await;
+	}
+
 	/// A drain that closed admission refuses at accept instead of starting a
 	/// handshake it would then cut off.
 	#[tokio::test]
 	async fn tcp_closed_activity_refuses_at_accept() {
 		let admission = kuic_sock::admission::Admission::default();
 		admission.close().await;
-		let listener = crate::tcp::Listener::bind("127.0.0.1:0".parse().unwrap())
-			.await
-			.unwrap()
-			.with_protocols(["moq-lite-06"]);
-		let addr = listener.local_addr().unwrap();
 		let (tx, _rx) = tokio::sync::mpsc::channel(1);
-		let task = spawn_tcp_loop(
-			listener,
-			Setup {
-				admission,
-				server: moq_net::Server::new().with_timeout(None),
-			},
-			tx,
-		);
-		let result = qmux::tcp::connect(addr, {
-			let mut config = qmux::Config::new(qmux::Version::QMux01);
-			config.protocol = qmux::Protocol::Negotiate(vec!["moq-lite-06".into()]);
-			config
-		})
-		.await;
+		let (addr, task) = tcp_loop(admission, tx).await;
+		let result = qmux::tcp::connect(addr, moq_lite_06()).await;
 		assert!(result.is_err(), "a closed server must not handshake");
 		task.abort();
 		let _ = task.await;
@@ -2139,32 +2173,15 @@ mod tests {
 		for allowed in [false, true] {
 			let dir = tempfile::tempdir().unwrap();
 			let path = dir.path().join("listener.sock");
-			let listener = crate::unix::Listener::bind(&path)
-				.await
-				.unwrap()
-				.with_protocols(["moq-lite-06"]);
 			let (tx, _rx) = tokio::sync::mpsc::channel(1);
-			let task = spawn_unix_loop(
-				listener,
-				Setup {
-					admission: Default::default(),
-					server: moq_net::Server::new().with_timeout(None),
-				},
-				Some(crate::unix::Allow {
-					uid: vec![if allowed {
-						cred.uid()
-					} else {
-						cred.uid().wrapping_add(1)
-					}],
-					..Default::default()
-				}),
-				tx,
-			);
+			let allow = crate::unix::Allow {
+				uid: vec![cred.uid().wrapping_add(u32::from(!allowed))],
+				..Default::default()
+			};
+			let task = unix_loop(&path, Default::default(), Some(allow), tx).await;
 			if allowed {
-				let mut config = qmux::Config::new(qmux::Version::QMux01);
-				config.protocol = qmux::Protocol::Negotiate(vec!["moq-lite-06".into()]);
 				let session = crate::spawn_qmux(
-					qmux::unix::connect(&path, config)
+					qmux::unix::connect(&path, moq_lite_06())
 						.await
 						.expect("allowed peer negotiates"),
 				);
@@ -2187,105 +2204,42 @@ mod tests {
 		}
 	}
 
-	#[cfg(unix)]
-	#[tokio::test]
-	async fn unix_stalled_handshake_does_not_block_accept() {
-		use futures::FutureExt;
-		use tokio::io::AsyncReadExt;
-		let admission = kuic_sock::admission::Admission::default();
-		let dir = tempfile::tempdir().unwrap();
-		let path = dir.path().join("listener.sock");
-		let listener = crate::unix::Listener::bind(&path)
-			.await
-			.unwrap()
-			.with_protocols(["moq-lite-06"]);
-		let (tx, _rx) = tokio::sync::mpsc::channel(1);
-		let task = spawn_unix_loop(
-			listener,
-			Setup {
-				admission: admission.clone(),
-				server: moq_net::Server::new().with_timeout(None),
-			},
-			None,
-			tx,
-		);
-		let mut stalled = tokio::net::UnixStream::connect(&path).await.unwrap();
-		stalled.read_u8().await.expect("first handshake started");
-		assert!(
-			admission.close().now_or_never().is_none(),
-			"transport handshake must hold admission"
-		);
-		let mut remaining = Vec::new();
-		tokio::select! {
-			biased;
-			_ = stalled.read_to_end(&mut remaining) => panic!("first handshake ended before second completed"),
-			result = qmux::unix::connect(&path, { let mut config = qmux::Config::new(qmux::Version::QMux01); config.protocol = qmux::Protocol::Negotiate(vec!["moq-lite-06".into()]); config }) => {
-				let _session = result.expect("second handshake completes");
-			}
-		}
-		task.abort();
-		let _ = task.await;
-		admission.close().await;
-	}
-
 	/// Stopping the accept loop must drop a stalled handshake at once. Each
 	/// handshake task holds a `tx` clone, so the channel closes only when they are
 	/// all gone. Time pauses only once the socket I/O is done (a paused runtime
 	/// waiting on the kernel would skip ahead to qmux's own handshake timeout), so
 	/// a leaked task leaves the runtime idle and fires the 1s timeout first.
-	#[tokio::test]
-	async fn tcp_stop_aborts_stalled_handshake() {
+	async fn stop_aborts_a_stalled_handshake(
+		task: LoopTask,
+		mut stalled: impl tokio::io::AsyncRead + Unpin,
+		mut accepted: tokio::sync::mpsc::Receiver<Peer>,
+	) {
 		use tokio::io::AsyncReadExt;
-		let listener = crate::tcp::Listener::bind("127.0.0.1:0".parse().unwrap())
-			.await
-			.unwrap()
-			.with_protocols(["moq-lite-06"]);
-		let addr = listener.local_addr().unwrap();
-		let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-		let task = spawn_tcp_loop(
-			listener,
-			Setup {
-				admission: Default::default(),
-				server: moq_net::Server::new().with_timeout(None),
-			},
-			tx,
-		);
-		let mut stalled = tokio::net::TcpStream::connect(addr).await.unwrap();
 		stalled.read_u8().await.expect("handshake started");
 		tokio::time::pause();
 		task.abort();
 		let _ = task.await;
-		let closed = kio::clock::timeout(std::time::Duration::from_secs(1), rx.recv()).await;
+		let closed = kio::clock::timeout(std::time::Duration::from_secs(1), accepted.recv()).await;
 		assert!(matches!(closed, Ok(None)), "stalled handshake outlived its accept loop");
+	}
+
+	#[tokio::test]
+	async fn tcp_stop_aborts_stalled_handshake() {
+		let (tx, rx) = tokio::sync::mpsc::channel(1);
+		let (addr, task) = tcp_loop(Default::default(), tx).await;
+		let stalled = tokio::net::TcpStream::connect(addr).await.unwrap();
+		stop_aborts_a_stalled_handshake(task, stalled, rx).await;
 	}
 
 	#[cfg(unix)]
 	#[tokio::test]
 	async fn unix_stop_aborts_stalled_handshake() {
-		use tokio::io::AsyncReadExt;
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("listener.sock");
-		let listener = crate::unix::Listener::bind(&path)
-			.await
-			.unwrap()
-			.with_protocols(["moq-lite-06"]);
-		let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-		let task = spawn_unix_loop(
-			listener,
-			Setup {
-				admission: Default::default(),
-				server: moq_net::Server::new().with_timeout(None),
-			},
-			None,
-			tx,
-		);
-		let mut stalled = tokio::net::UnixStream::connect(&path).await.unwrap();
-		stalled.read_u8().await.expect("handshake started");
-		tokio::time::pause();
-		task.abort();
-		let _ = task.await;
-		let closed = kio::clock::timeout(std::time::Duration::from_secs(1), rx.recv()).await;
-		assert!(matches!(closed, Ok(None)), "stalled handshake outlived its accept loop");
+		let (tx, rx) = tokio::sync::mpsc::channel(1);
+		let task = unix_loop(&path, Default::default(), None, tx).await;
+		let stalled = tokio::net::UnixStream::connect(&path).await.unwrap();
+		stop_aborts_a_stalled_handshake(task, stalled, rx).await;
 	}
 
 	/// A qmux session pair over an in-memory WebSocket, so a handshake can run on a
