@@ -146,10 +146,8 @@ async fn bind(listen: &Listen) -> anyhow::Result<moq_webrtc::Server> {
 }
 
 async fn serve(router: axum::Router, role: &str, listen: Listen) -> anyhow::Result<()> {
-	let cors = listen
-		.cors
-		.layer([Method::POST, Method::PATCH, Method::DELETE, Method::OPTIONS])?;
-	let app = router.layer(cors);
+	let methods = [Method::POST, Method::PATCH, Method::DELETE, Method::OPTIONS];
+	let app = listen.cors.layer(router, &methods)?;
 	let listener = moq_tokio::bind::tcp(listen.addr)
 		.with_context(|| format!("failed to bind WebRTC listener at {}", listen.addr))?;
 

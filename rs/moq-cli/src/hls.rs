@@ -379,7 +379,7 @@ fn serve(
 	tls: moq_tokio::tls::Listen,
 	cors: &crate::web::Cors,
 ) -> anyhow::Result<impl Future<Output = anyhow::Result<()>> + use<>> {
-	let app = server.router().layer(cors.layer([Method::GET])?);
+	let app = cors.layer(server.router(), &[Method::GET])?;
 	let tls = if tls.cert.is_empty() && tls.key.is_empty() && tls.generate.is_empty() {
 		None
 	} else {

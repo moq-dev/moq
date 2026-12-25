@@ -42,5 +42,4 @@ third-party = [
     # fails the queue's Hakari check. Drop an entry once its consumers catch up.
     { name = "miniz_oxide" },
     { name = "num-bigint" },
-    { name = "tower-http" },
 ]

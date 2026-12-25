@@ -1,10 +1,11 @@
 use anyhow::Context;
+use axum::extract::Request;
 use axum::handler::HandlerWithoutStateExt;
-use axum::http::{HeaderValue, Method, StatusCode};
+use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
 use axum::{Router, routing::get};
 use std::sync::Arc;
-use tower_http::cors::{Any, CorsLayer};
 
 /// Browser CORS policy for HTTP gateway listeners.
 #[derive(usage_rs::Args, Clone, Default)]
@@ -16,22 +17,52 @@ pub struct Cors {
 }
 
 impl Cors {
-	/// Build a CORS layer for the given listener methods.
-	pub fn layer<const N: usize>(&self, methods: [Method; N]) -> anyhow::Result<CorsLayer> {
-		let layer = CorsLayer::new().allow_methods(methods).allow_headers(Any);
+	/// Let the allowed origins call `router`'s routes with `methods` and any header, answering
+	/// every `OPTIONS` request as a preflight.
+	pub fn layer(&self, router: Router, methods: &[Method]) -> anyhow::Result<Router> {
 		let wildcard = HeaderValue::from_static("*");
+		let any = self.origin == [&wildcard];
+		anyhow::ensure!(
+			any || !self.origin.contains(&wildcard),
+			"`--cors-origin *` cannot be combined with specific origins"
+		);
 
-		Ok(match self.origin.as_slice() {
-			[] => layer,
-			[origin] if origin == wildcard => layer.allow_origin(Any),
-			origins => {
-				anyhow::ensure!(
-					!origins.contains(&wildcard),
-					"`--cors-origin *` cannot be combined with specific origins"
-				);
-				layer.allow_origin(origins.to_vec())
+		let origins: Arc<[HeaderValue]> = self.origin.clone().into();
+		let methods: Vec<&str> = methods.iter().map(Method::as_str).collect();
+		let methods = HeaderValue::try_from(methods.join(","))?;
+
+		let cors = move |request: Request, next: Next| {
+			let origin = match any {
+				true => Some(wildcard.clone()),
+				false => request
+					.headers()
+					.get(header::ORIGIN)
+					.filter(|origin| origins.contains(origin))
+					.cloned(),
+			};
+			let methods = methods.clone();
+
+			async move {
+				let mut response = match *request.method() {
+					Method::OPTIONS => [
+						(header::ACCESS_CONTROL_ALLOW_METHODS, methods),
+						(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("*")),
+					]
+					.into_response(),
+					_ => next.run(request).await,
+				};
+
+				let headers = response.headers_mut();
+				if !any {
+					headers.append(header::VARY, HeaderValue::from_static("origin"));
+				}
+				if let Some(origin) = origin {
+					headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+				}
+				response
 			}
-		})
+		};
+		Ok(router.layer(middleware::from_fn(cors)))
 	}
 }
 
@@ -76,9 +107,12 @@ pub async fn run_web(
 		}
 	};
 
-	let app = Router::new()
-		.route("/certificate.sha256", get(fingerprint_handler))
-		.layer(CorsLayer::new().allow_origin(Any).allow_methods([Method::GET]))
+	let cors = Cors {
+		origin: vec![HeaderValue::from_static("*")],
+	};
+	let app = Router::new().route("/certificate.sha256", get(fingerprint_handler));
+	let app = cors
+		.layer(app, &[Method::GET])?
 		.fallback_service(handle_404.into_service());
 
 	// Dual-stack so the cert endpoint answers over IPv4 too, even on Windows
@@ -93,27 +127,4 @@ pub async fn run_web(
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn cors_origin_allows_specific_allowlist() {
-		let cors = Cors {
-			origin: vec![HeaderValue::from_static("https://example.com")],
-		};
-
-		assert!(cors.layer([Method::GET]).is_ok());
-	}
-
-	#[test]
-	fn cors_origin_rejects_wildcard_with_allowlist() {
-		let cors = Cors {
-			origin: vec![
-				HeaderValue::from_static("*"),
-				HeaderValue::from_static("https://example.com"),
-			],
-		};
-
-		assert!(cors.layer([Method::GET]).is_err());
-	}
-}
+mod test;

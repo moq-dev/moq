@@ -685,10 +685,12 @@ impl<S: Server> Driver<S> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use axum::http::{HeaderValue, StatusCode, header};
+	use axum::response::{IntoResponse, Response};
+	use axum::{Json, Router, routing::post};
 	use moq_net::Prefixes;
+	use std::sync::atomic::{AtomicUsize, Ordering};
 	use std::task::Poll;
-	use wiremock::matchers::{method, path};
-	use wiremock::{Mock, MockServer, Request as Received, ResponseTemplate};
 
 	fn prefixes(texts: &[&str]) -> Prefixes {
 		texts.iter().map(|text| text.parse().unwrap()).collect()
@@ -739,22 +741,27 @@ mod tests {
 		}
 	}
 
-	impl wiremock::Match for Log {
-		fn matches(&self, received: &Received) -> bool {
-			self.0.lock().push(received.body_json().unwrap());
-			true
-		}
+	/// Serve `app` on a loopback port until the test's runtime ends.
+	async fn serve(app: Router) -> Url {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let url = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
+		tokio::spawn(async move { axum::serve(listener, app).await });
+		url
 	}
 
-	async fn server(log: Log, respond: impl Fn(&Request) -> ResponseTemplate + Send + Sync + 'static) -> MockServer {
-		let server = MockServer::start().await;
-		Mock::given(method("POST"))
-			.and(path("/"))
-			.and(log)
-			.respond_with(move |received: &Received| respond(&received.body_json().unwrap()))
-			.mount(&server)
-			.await;
-		server
+	/// An HTTP auth server that logs each request and answers with `respond`.
+	async fn server(log: Log, respond: impl Fn(&Request) -> Response + Clone + Send + Sync + 'static) -> Url {
+		let handle = async move |Json(request): Json<Request>| {
+			let response = respond(&request);
+			log.0.lock().push(request);
+			response
+		};
+		serve(Router::new().route("/", post(handle))).await
+	}
+
+	/// An empty reply with `status`.
+	fn status(status: u16) -> Response {
+		StatusCode::from_u16(status).unwrap().into_response()
 	}
 
 	/// An in-process auth server for controlled clocks. It logs each
@@ -813,8 +820,8 @@ mod tests {
 		}
 	}
 
-	fn client(server: &MockServer) -> Client {
-		Client::new(server.uri().parse().unwrap(), None).unwrap()
+	fn client(server: &Url) -> Client {
+		Client::new(server.clone(), None).unwrap()
 	}
 
 	/// The wire carries whole seconds, so a cadence under one second would serialize
@@ -829,10 +836,7 @@ mod tests {
 	#[tokio::test]
 	async fn connect_admits_and_end_follows_the_close() {
 		let log = Log::default();
-		let server = server(log.clone(), |_| {
-			ResponseTemplate::new(200).set_body_json(grant(None, None))
-		})
-		.await;
+		let server = server(log.clone(), |_| Json(grant(None, None)).into_response()).await;
 
 		let consumer = client(&server).connect(request()).await.unwrap();
 		assert_eq!(consumer.grant().publish.path, prefixes(&[""]));
@@ -1218,10 +1222,7 @@ mod tests {
 	#[tokio::test]
 	async fn a_bare_drop_ends_as_dropped() {
 		let log = Log::default();
-		let server = server(log.clone(), |_| {
-			ResponseTemplate::new(200).set_body_json(grant(None, None))
-		})
-		.await;
+		let server = server(log.clone(), |_| Json(grant(None, None)).into_response()).await;
 
 		let consumer = client(&server).connect(request()).await.unwrap();
 		drop(consumer);
@@ -1239,7 +1240,7 @@ mod tests {
 	#[tokio::test]
 	async fn refusals_and_outages_refuse_at_connect() {
 		for status in [401, 403, 400, 404, 408, 429, 500, 503] {
-			let server = server(Log::default(), move |_| ResponseTemplate::new(status)).await;
+			let server = server(Log::default(), move |_| self::status(status)).await;
 			let err = client(&server).connect(request()).await.unwrap_err();
 			match status {
 				401 => assert!(
@@ -1256,18 +1257,12 @@ mod tests {
 
 		// A grant the relay cannot read is the server's fault and final, not an outage.
 		for body in ["nope", r#"{"publish":[""],"publish_rate":8000}"#] {
-			let unreadable = server(Log::default(), move |_| {
-				ResponseTemplate::new(200).set_body_string(body)
-			})
-			.await;
+			let unreadable = server(Log::default(), move |_| body.into_response()).await;
 			let err = client(&unreadable).connect(request()).await.unwrap_err();
 			assert!(matches!(err, Error::InvalidGrant(_)), "{body}: {err}");
 		}
 
-		let nothing = server(Log::default(), |_| {
-			ResponseTemplate::new(200).set_body_json(Grant::default())
-		})
-		.await;
+		let nothing = server(Log::default(), |_| Json(Grant::default()).into_response()).await;
 		let err = client(&nothing).connect(request()).await.unwrap_err();
 		assert!(
 			matches!(&err, Error::Refused(r) if r.reason == crate::refusal::Reason::Forbidden),
@@ -1295,10 +1290,13 @@ mod tests {
 		] {
 			// A refusal in the body does not outweigh the challenge.
 			let server = server(Log::default(), move |_| {
-				challenges.iter().fold(
-					ResponseTemplate::new(401).set_body_json(Refusal::default()),
-					|response, challenge| response.append_header("WWW-Authenticate", *challenge),
-				)
+				let mut response = (StatusCode::UNAUTHORIZED, Json(Refusal::default())).into_response();
+				for challenge in challenges {
+					response
+						.headers_mut()
+						.append(header::WWW_AUTHENTICATE, HeaderValue::from_static(challenge));
+				}
+				response
 			})
 			.await;
 			let err = client(&server).connect(request()).await.unwrap_err();
@@ -1313,17 +1311,17 @@ mod tests {
 	/// plain refusal on a 403, never read whole.
 	#[tokio::test]
 	async fn replies_are_bounded() {
-		let padded = |status: u16, body: &str, len: usize| {
+		let padded = |status: StatusCode, body: &str, len: usize| {
 			// JSON allows trailing whitespace, so the padded reply still parses.
 			let body = format!("{body}{}", " ".repeat(len - body.len()));
-			ResponseTemplate::new(status).set_body_raw(body, "application/json")
+			(status, body).into_response()
 		};
 		let grant = serde_json::to_string(&grant(None, None)).unwrap();
 		let refusal = r#"{"reason":"expired","root":"tenant"}"#;
 
 		let fits = server(Log::default(), {
 			let grant = grant.clone();
-			move |_| padded(200, &grant, MAX_REPLY)
+			move |_| padded(StatusCode::OK, &grant, MAX_REPLY)
 		})
 		.await;
 		client(&fits)
@@ -1331,14 +1329,17 @@ mod tests {
 			.await
 			.expect("a reply at the bound admits");
 
-		let over = server(Log::default(), move |_| padded(200, &grant, MAX_REPLY + 1)).await;
+		let over = server(Log::default(), move |_| padded(StatusCode::OK, &grant, MAX_REPLY + 1)).await;
 		let err = client(&over).connect(request()).await.unwrap_err();
 		assert!(
 			matches!(&err, Error::InvalidGrant(message) if message.contains("exceeds")),
 			"{err}"
 		);
 
-		let refused = server(Log::default(), move |_| padded(403, refusal, MAX_REPLY + 1)).await;
+		let refused = server(Log::default(), move |_| {
+			padded(StatusCode::FORBIDDEN, refusal, MAX_REPLY + 1)
+		})
+		.await;
 		let Error::Refused(actual) = client(&refused).connect(request()).await.unwrap_err() else {
 			panic!("expected refusal")
 		};
@@ -1368,7 +1369,10 @@ mod tests {
 						detail: detail.map(|detail| crate::refusal::Detail::new(detail).unwrap()),
 					};
 					let body = expected.clone();
-					let server = server(Log::default(), move |_| ResponseTemplate::new(403).set_body_json(&body)).await;
+					let server = server(Log::default(), move |_| {
+						(StatusCode::FORBIDDEN, Json(&body)).into_response()
+					})
+					.await;
 					let Error::Refused(actual) = client(&server).connect(request()).await.unwrap_err() else {
 						panic!("expected typed refusal")
 					};
@@ -1381,13 +1385,10 @@ mod tests {
 	#[tokio::test]
 	async fn legacy_and_future_refusals_are_bounded() {
 		for (status, reason) in [
-			(401, crate::refusal::Reason::Refused),
-			(403, crate::refusal::Reason::Forbidden),
+			(StatusCode::UNAUTHORIZED, crate::refusal::Reason::Refused),
+			(StatusCode::FORBIDDEN, crate::refusal::Reason::Forbidden),
 		] {
-			let server = server(Log::default(), move |_| {
-				ResponseTemplate::new(status).set_body_string("legacy refusal")
-			})
-			.await;
+			let server = server(Log::default(), move |_| (status, "legacy refusal").into_response()).await;
 			let Error::Refused(actual) = client(&server).connect(request()).await.unwrap_err() else {
 				panic!("expected refusal")
 			};
@@ -1399,7 +1400,8 @@ mod tests {
 		}
 		// Attribution that does not parse drops, keeping the explicit reason over the status.
 		let unattributed = server(Log::default(), |_| {
-			ResponseTemplate::new(403).set_body_json(serde_json::json!({"reason":"refused","tier":"a\"b"}))
+			let refusal = serde_json::json!({"reason":"refused","tier":"a\"b"});
+			(StatusCode::FORBIDDEN, Json(refusal)).into_response()
 		})
 		.await;
 		let Error::Refused(actual) = client(&unattributed).connect(request()).await.unwrap_err() else {
@@ -1407,8 +1409,8 @@ mod tests {
 		};
 		assert_eq!(actual, crate::Refusal::default());
 		let server = server(Log::default(), |_| {
-			ResponseTemplate::new(403)
-				.set_body_json(serde_json::json!({"reason":"future","root":"tenant","tier":"edge"}))
+			let refusal = serde_json::json!({"reason":"future","root":"tenant","tier":"edge"});
+			(StatusCode::FORBIDDEN, Json(refusal)).into_response()
 		})
 		.await;
 		let Error::Refused(actual) = client(&server).connect(request()).await.unwrap_err() else {
@@ -1461,20 +1463,22 @@ mod tests {
 	/// never reaches the destination the redirect names.
 	#[tokio::test]
 	async fn redirects_are_refused_without_resending_the_credential() {
-		let foreign = MockServer::start().await;
-		Mock::given(method("POST"))
-			.respond_with(ResponseTemplate::new(200))
-			.mount(&foreign)
+		// Counts every request, whatever its path, method, or body.
+		let followed = Arc::new(AtomicUsize::new(0));
+		let count = followed.clone();
+		let foreign = serve(Router::new().fallback(async move || {
+			count.fetch_add(1, Ordering::SeqCst);
+		}))
+		.await;
+		let location = HeaderValue::try_from(foreign.join("foreign").unwrap().as_str()).unwrap();
+		for status in [StatusCode::TEMPORARY_REDIRECT, StatusCode::PERMANENT_REDIRECT] {
+			let log = Log::default();
+			let location = location.clone();
+			let auth = server(log.clone(), move |_| {
+				(status, [(header::LOCATION, location.clone())]).into_response()
+			})
 			.await;
-		for status in [307, 308] {
-			let auth = MockServer::start().await;
-			Mock::given(method("POST"))
-				.respond_with(
-					ResponseTemplate::new(status).insert_header("location", format!("{}/foreign", foreign.uri())),
-				)
-				.mount(&auth)
-				.await;
-			let client = Client::new(auth.uri().parse().unwrap(), None).unwrap();
+			let client = client(&auth);
 
 			let refused = |err: Error| {
 				assert!(
@@ -1490,12 +1494,9 @@ mod tests {
 					.into(),
 			);
 			refused(Server::end(client.transport.as_ref(), &request()).await.unwrap_err());
-			assert_eq!(auth.received_requests().await.unwrap().len(), 3);
+			assert_eq!(log.0.read().len(), 3);
 		}
-		assert!(
-			foreign.received_requests().await.unwrap().is_empty(),
-			"a credential followed the redirect"
-		);
+		assert_eq!(followed.load(Ordering::SeqCst), 0, "a credential followed the redirect");
 	}
 
 	#[kio::test]
@@ -1811,8 +1812,7 @@ mod tests {
 		kio::clock::host_time();
 		let log = Log::default();
 		let server = server(log.clone(), |_| {
-			ResponseTemplate::new(200)
-				.set_body_json(grant(Some(Duration::from_secs(3600)), Some(Duration::from_secs(3600))))
+			Json(grant(Some(Duration::from_secs(3600)), Some(Duration::from_secs(3600)))).into_response()
 		})
 		.await;
 
@@ -1832,15 +1832,20 @@ mod tests {
 		// A real HTTP server, so this runs on the wall clock.
 		kio::clock::host_time();
 		let log = Log::default();
-		let server = server(log.clone(), |request| match request.event {
-			Event::Connect | Event::Attach { .. } => ResponseTemplate::new(200)
-				.set_body_json(grant(Some(Duration::from_secs(3600)), Some(Duration::from_secs(3600)))),
-			Event::Revalidate { .. } => ResponseTemplate::new(200)
-				.set_body_json(grant(Some(Duration::from_secs(3600)), Some(Duration::from_secs(3600))))
-				.set_delay(Duration::from_millis(400)),
-			Event::End { .. } => ResponseTemplate::new(200),
-		})
-		.await;
+		// Holds each re-check's reply until the test releases it.
+		let release = Arc::new(tokio::sync::Semaphore::new(0));
+		let handle = {
+			let (log, release) = (log.clone(), release.clone());
+			async move |Json(request): Json<Request>| {
+				let revalidate = matches!(request.event, Event::Revalidate { .. });
+				log.0.lock().push(request);
+				if revalidate {
+					release.acquire().await.unwrap().forget();
+				}
+				Json(grant(Some(Duration::from_secs(3600)), Some(Duration::from_secs(3600))))
+			}
+		};
+		let server = serve(Router::new().route("/", post(handle))).await;
 
 		let consumer = client(&server).connect(request()).await.unwrap();
 		consumer.revalidate();
@@ -1853,6 +1858,7 @@ mod tests {
 
 		consumer.revalidate();
 		consumer.revalidate();
+		release.add_permits(2);
 		// `changed` jumps to the latest grant epoch, so two replies can arrive as one
 		// observation. The request log does not coalesce.
 		kio::clock::timeout(

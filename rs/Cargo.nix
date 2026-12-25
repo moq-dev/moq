@@ -1797,34 +1797,6 @@ rec {
         ];
 
       };
-      "assert-json-diff" = rec {
-        crateName = "assert-json-diff";
-        version = "2.0.2";
-        edition = "2018";
-        sha256 = "04mg3w0rh3schpla51l18362hsirl23q93aisws2irrj32wg5r27";
-        libName = "assert_json_diff";
-        authors = [
-          "David Pedersen <david.pdrsn@gmail.com>"
-        ];
-        dependencies = [
-          {
-            name = "serde";
-            packageId = "serde";
-          }
-          {
-            name = "serde_json";
-            packageId = "serde_json";
-          }
-        ];
-        devDependencies = [
-          {
-            name = "serde";
-            packageId = "serde";
-            features = [ "derive" ];
-          }
-        ];
-
-      };
       "assert_matches" = rec {
         crateName = "assert_matches";
         version = "1.5.0";
@@ -6568,74 +6540,6 @@ rec {
           "default"
           "std"
         ];
-      };
-      "deadpool" = rec {
-        crateName = "deadpool";
-        version = "0.12.3";
-        edition = "2021";
-        sha256 = "06wvsfyni5f04ia6jczgjnpkq4w91cnjjdz10mpq93gcsv8v3qhb";
-        authors = [
-          "Michael P. Jung <michael.jung@terreon.de>"
-        ];
-        dependencies = [
-          {
-            name = "deadpool-runtime";
-            packageId = "deadpool-runtime";
-          }
-          {
-            name = "lazy_static";
-            packageId = "lazy_static";
-          }
-          {
-            name = "num_cpus";
-            packageId = "num_cpus";
-          }
-          {
-            name = "tokio";
-            packageId = "tokio";
-            features = [ "sync" ];
-          }
-        ];
-        devDependencies = [
-          {
-            name = "tokio";
-            packageId = "tokio";
-            features = [
-              "macros"
-              "rt"
-              "rt-multi-thread"
-              "time"
-            ];
-          }
-        ];
-        features = {
-          "default" = [
-            "managed"
-            "unmanaged"
-          ];
-          "rt_async-std_1" = [ "deadpool-runtime/async-std_1" ];
-          "rt_tokio_1" = [ "deadpool-runtime/tokio_1" ];
-          "serde" = [ "dep:serde" ];
-        };
-        resolvedDefaultFeatures = [
-          "default"
-          "managed"
-          "unmanaged"
-        ];
-      };
-      "deadpool-runtime" = rec {
-        crateName = "deadpool-runtime";
-        version = "0.1.4";
-        edition = "2021";
-        sha256 = "0arbchl5j887hcfvjy4gq38d32055s5cf7pkpmwn0lfw3ss6ca89";
-        libName = "deadpool_runtime";
-        authors = [
-          "Michael P. Jung <michael.jung@terreon.de>"
-        ];
-        features = {
-          "async-std_1" = [ "dep:async-std_1" ];
-          "tokio_1" = [ "dep:tokio_1" ];
-        };
       };
       "defmt" = rec {
         crateName = "defmt";
@@ -12102,7 +12006,6 @@ rec {
         resolvedDefaultFeatures = [
           "client"
           "default"
-          "full"
           "http1"
           "http2"
           "server"
@@ -17400,10 +17303,6 @@ rec {
             packageId = "tracing-test";
           }
           {
-            name = "wiremock";
-            packageId = "wiremock";
-          }
-          {
             name = "workspace-hack";
             packageId = "workspace-hack";
           }
@@ -17916,11 +17815,6 @@ rec {
           {
             name = "toml";
             packageId = "toml 1.2.3+spec-1.1.0";
-          }
-          {
-            name = "tower-http";
-            packageId = "tower-http 0.7.1";
-            features = [ "cors" ];
           }
           {
             name = "tracing";
@@ -20922,10 +20816,6 @@ rec {
           {
             name = "bytes";
             packageId = "bytes";
-          }
-          {
-            name = "chrono";
-            packageId = "chrono";
           }
           {
             name = "flume";
@@ -45027,7 +44917,7 @@ rec {
           }
           {
             name = "tower-http";
-            packageId = "tower-http 0.6.11";
+            packageId = "tower-http";
             usesDefaultFeatures = false;
             target =
               { target, features }:
@@ -52427,7 +52317,7 @@ rec {
           "util"
         ];
       };
-      "tower-http 0.6.11" = rec {
+      "tower-http" = rec {
         crateName = "tower-http";
         version = "0.6.11";
         edition = "2018";
@@ -52728,229 +52618,6 @@ rec {
           "futures-util"
           "tokio-util"
           "tower"
-        ];
-      };
-      "tower-http 0.7.1" = rec {
-        crateName = "tower-http";
-        version = "0.7.1";
-        edition = "2018";
-        sha256 = "172v4iw852pzl0v0k0nlklavlsnaw3zmbmx1w2xirmpxlik5m808";
-        libName = "tower_http";
-        authors = [
-          "Tower Maintainers <team@tower-rs.com>"
-        ];
-        dependencies = [
-          {
-            name = "bitflags";
-            packageId = "bitflags 2.13.2";
-          }
-          {
-            name = "bytes";
-            packageId = "bytes";
-          }
-          {
-            name = "http";
-            packageId = "http";
-          }
-          {
-            name = "percent-encoding";
-            packageId = "percent-encoding";
-          }
-          {
-            name = "pin-project-lite";
-            packageId = "pin-project-lite";
-          }
-          {
-            name = "tower-layer";
-            packageId = "tower-layer";
-          }
-          {
-            name = "tower-service";
-            packageId = "tower-service";
-          }
-        ];
-        devDependencies = [
-          {
-            name = "bytes";
-            packageId = "bytes";
-          }
-        ];
-        features = {
-          "auth" = [
-            "base64"
-            "validate-request"
-          ];
-          "base64" = [ "dep:base64" ];
-          "catch-panic" = [
-            "tracing"
-            "futures-util/std"
-            "dep:http-body"
-            "dep:http-body-util"
-          ];
-          "compression-br" = [
-            "dep:async-compression"
-            "async-compression?/brotli"
-            "futures-core"
-            "dep:http-body"
-            "tokio-util"
-            "dep:tokio"
-          ];
-          "compression-deflate" = [
-            "dep:async-compression"
-            "async-compression?/zlib"
-            "futures-core"
-            "dep:http-body"
-            "tokio-util"
-            "dep:tokio"
-          ];
-          "compression-full" = [
-            "compression-br"
-            "compression-deflate"
-            "compression-gzip"
-            "compression-zstd"
-          ];
-          "compression-gzip" = [
-            "dep:async-compression"
-            "async-compression?/gzip"
-            "futures-core"
-            "dep:http-body"
-            "tokio-util"
-            "dep:tokio"
-          ];
-          "compression-zstd" = [
-            "dep:async-compression"
-            "async-compression?/zstd"
-            "futures-core"
-            "dep:http-body"
-            "tokio-util"
-            "dep:tokio"
-          ];
-          "decompression-br" = [
-            "dep:async-compression"
-            "async-compression?/brotli"
-            "futures-core"
-            "dep:http-body"
-            "dep:http-body-util"
-            "tokio-util"
-            "dep:tokio"
-          ];
-          "decompression-deflate" = [
-            "dep:async-compression"
-            "async-compression?/zlib"
-            "futures-core"
-            "dep:http-body"
-            "dep:http-body-util"
-            "tokio-util"
-            "dep:tokio"
-          ];
-          "decompression-full" = [
-            "decompression-br"
-            "decompression-deflate"
-            "decompression-gzip"
-            "decompression-zstd"
-          ];
-          "decompression-gzip" = [
-            "dep:async-compression"
-            "async-compression?/gzip"
-            "futures-core"
-            "dep:http-body"
-            "dep:http-body-util"
-            "tokio-util"
-            "dep:tokio"
-          ];
-          "decompression-zstd" = [
-            "dep:async-compression"
-            "async-compression?/zstd"
-            "futures-core"
-            "dep:http-body"
-            "dep:http-body-util"
-            "tokio-util"
-            "dep:tokio"
-          ];
-          "follow-redirect" = [
-            "futures-util"
-            "dep:http-body"
-            "dep:url"
-            "tower/util"
-          ];
-          "fs" = [
-            "dep:tokio"
-            "tokio?/fs"
-            "tokio?/io-util"
-            "futures-core"
-            "futures-util"
-            "dep:http-body"
-            "dep:http-body-util"
-            "tokio-util/io"
-            "dep:http-range-header"
-            "mime_guess"
-            "mime"
-            "httpdate"
-            "set-status"
-            "futures-util/alloc"
-          ];
-          "full" = [
-            "add-extension"
-            "auth"
-            "catch-panic"
-            "compression-full"
-            "cors"
-            "csrf"
-            "decompression-full"
-            "follow-redirect"
-            "fs"
-            "limit"
-            "map-request-body"
-            "map-response-body"
-            "metrics"
-            "normalize-path"
-            "on-early-drop"
-            "propagate-header"
-            "redirect"
-            "request-id"
-            "sensitive-headers"
-            "set-header"
-            "set-status"
-            "timeout"
-            "trace"
-            "util"
-            "validate-request"
-          ];
-          "futures-core" = [ "dep:futures-core" ];
-          "futures-util" = [ "dep:futures-util" ];
-          "httpdate" = [ "dep:httpdate" ];
-          "limit" = [
-            "dep:http-body"
-            "dep:http-body-util"
-          ];
-          "metrics" = [
-            "dep:http-body"
-            "dep:tokio"
-            "tokio?/time"
-          ];
-          "mime" = [ "dep:mime" ];
-          "mime_guess" = [ "dep:mime_guess" ];
-          "on-early-drop" = [ "dep:http-body" ];
-          "request-id" = [ "uuid" ];
-          "timeout" = [
-            "dep:http-body"
-            "dep:tokio"
-            "tokio?/time"
-          ];
-          "tokio-util" = [ "dep:tokio-util" ];
-          "tower" = [ "dep:tower" ];
-          "trace" = [
-            "dep:http-body"
-            "tracing"
-          ];
-          "tracing" = [ "dep:tracing" ];
-          "util" = [ "tower" ];
-          "uuid" = [ "dep:uuid" ];
-          "validate-request" = [ "mime" ];
-        };
-        resolvedDefaultFeatures = [
-          "cors"
-          "default"
         ];
       };
       "tower-layer" = rec {
@@ -61214,105 +60881,6 @@ rec {
           "std"
         ];
       };
-      "wiremock" = rec {
-        crateName = "wiremock";
-        version = "0.6.5";
-        edition = "2024";
-        sha256 = "0cahz2c4lwaw8f7g5d805wlqh824fjhaw8g588akr6sxn3gixnq8";
-        authors = [
-          "Luca Palmieri <rust@lpalmieri.com>"
-        ];
-        dependencies = [
-          {
-            name = "assert-json-diff";
-            packageId = "assert-json-diff";
-          }
-          {
-            name = "base64";
-            packageId = "base64 0.22.1";
-          }
-          {
-            name = "deadpool";
-            packageId = "deadpool";
-          }
-          {
-            name = "futures";
-            packageId = "futures";
-          }
-          {
-            name = "http";
-            packageId = "http";
-          }
-          {
-            name = "http-body-util";
-            packageId = "http-body-util";
-          }
-          {
-            name = "hyper";
-            packageId = "hyper";
-            features = [ "full" ];
-          }
-          {
-            name = "hyper-util";
-            packageId = "hyper-util";
-            features = [
-              "tokio"
-              "server"
-              "http1"
-              "http2"
-            ];
-          }
-          {
-            name = "log";
-            packageId = "log";
-          }
-          {
-            name = "once_cell";
-            packageId = "once_cell";
-          }
-          {
-            name = "regex";
-            packageId = "regex";
-          }
-          {
-            name = "serde";
-            packageId = "serde";
-          }
-          {
-            name = "serde_json";
-            packageId = "serde_json";
-          }
-          {
-            name = "tokio";
-            packageId = "tokio";
-            features = [
-              "rt"
-              "macros"
-              "net"
-            ];
-          }
-          {
-            name = "url";
-            packageId = "url";
-          }
-        ];
-        devDependencies = [
-          {
-            name = "serde";
-            packageId = "serde";
-            features = [ "derive" ];
-          }
-          {
-            name = "tokio";
-            packageId = "tokio";
-            features = [
-              "macros"
-              "rt-multi-thread"
-            ];
-          }
-        ];
-
-      };
       "wit-bindgen" = rec {
         crateName = "wit-bindgen";
         version = "0.57.1";
@@ -61704,7 +61272,39 @@ rec {
           {
             name = "hyper";
             packageId = "hyper";
-            features = [ "full" ];
+            features = [
+              "http1"
+              "http2"
+              "server"
+            ];
+          }
+          {
+            name = "hyper";
+            packageId = "hyper";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [ "client" ];
+          }
+          {
+            name = "hyper";
+            packageId = "hyper";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [ "client" ];
+          }
+          {
+            name = "hyper";
+            packageId = "hyper";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
+            features = [ "client" ];
+          }
+          {
+            name = "hyper";
+            packageId = "hyper";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+            features = [ "client" ];
           }
           {
             name = "hyper-rustls";
@@ -62134,16 +61734,6 @@ rec {
             target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
           }
           {
-            name = "regex";
-            packageId = "regex";
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-          }
-          {
-            name = "regex";
-            packageId = "regex";
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-          }
-          {
             name = "regex-automata";
             packageId = "regex-automata";
             usesDefaultFeatures = false;
@@ -62533,6 +62123,46 @@ rec {
             features = [
               "retry"
               "timeout"
+            ];
+          }
+          {
+            name = "tower-http";
+            packageId = "tower-http";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [
+              "decompression-gzip"
+              "follow-redirect"
+            ];
+          }
+          {
+            name = "tower-http";
+            packageId = "tower-http";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [
+              "decompression-gzip"
+              "follow-redirect"
+            ];
+          }
+          {
+            name = "tower-http";
+            packageId = "tower-http";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
+            features = [
+              "decompression-gzip"
+              "follow-redirect"
+            ];
+          }
+          {
+            name = "tower-http";
+            packageId = "tower-http";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+            features = [
+              "decompression-gzip"
+              "follow-redirect"
             ];
           }
           {
@@ -63160,7 +62790,39 @@ rec {
           {
             name = "hyper";
             packageId = "hyper";
-            features = [ "full" ];
+            features = [
+              "http1"
+              "http2"
+              "server"
+            ];
+          }
+          {
+            name = "hyper";
+            packageId = "hyper";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [ "client" ];
+          }
+          {
+            name = "hyper";
+            packageId = "hyper";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [ "client" ];
+          }
+          {
+            name = "hyper";
+            packageId = "hyper";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
+            features = [ "client" ];
+          }
+          {
+            name = "hyper";
+            packageId = "hyper";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+            features = [ "client" ];
           }
           {
             name = "hyper-rustls";
@@ -63987,6 +63649,46 @@ rec {
             features = [
               "retry"
               "timeout"
+            ];
+          }
+          {
+            name = "tower-http";
+            packageId = "tower-http";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [
+              "decompression-gzip"
+              "follow-redirect"
+            ];
+          }
+          {
+            name = "tower-http";
+            packageId = "tower-http";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [
+              "decompression-gzip"
+              "follow-redirect"
+            ];
+          }
+          {
+            name = "tower-http";
+            packageId = "tower-http";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
+            features = [
+              "decompression-gzip"
+              "follow-redirect"
+            ];
+          }
+          {
+            name = "tower-http";
+            packageId = "tower-http";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+            features = [
+              "decompression-gzip"
+              "follow-redirect"
             ];
           }
           {

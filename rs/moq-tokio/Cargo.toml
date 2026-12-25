@@ -108,7 +108,6 @@ libc = { workspace = true }
 [dev-dependencies]
 anyhow = { workspace = true }
 bytes = { workspace = true }
-chrono = "0.4"
 # Use the channel type behind `mdns_sd::Receiver` so the mDNS readiness gate can
 # be driven with synthetic daemon events.
 flume = "0.12"
