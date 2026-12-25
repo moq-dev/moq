@@ -656,6 +656,12 @@ tags = ["tooling"]
 paths = ["sh/rs/spawn.test.py", "sh/rs/spawn.py", "sh/rs/spawn.allow", "rs/**/Cargo.toml", "rs/**/*.rs"]
 run = "python3 sh/rs/spawn.test.py"
 
+[tests.tooling-interval]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/rs/interval.test.py", "sh/rs/interval.py", "sh/rs/interval.allow", "sh/rs/spawn.py", "rs/**/Cargo.toml", "rs/**/*.rs"]
+run = "python3 sh/rs/interval.test.py"
+
 [tests.tooling-install]
 tier = "pr"
 tags = ["tooling"]

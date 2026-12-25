@@ -94,7 +94,7 @@ git grep --untracked -nE '(^|[^[:alnum:]_])(set_var|remove_var)[[:space:]]*\(' -
 				lint(
 					"cp Cargo.lock fuzz/Cargo.lock && cargo metadata --format-version 1 --manifest-path fuzz/Cargo.toml >/dev/null",
 				);
-				for check in ["hakari", "crypto", "arch", "spawn"] {
+				for check in ["hakari", "crypto", "arch", "spawn", "interval"] {
 					lint(&format!("python3 sh/rs/{check}.py"));
 				}
 				lint("just rs bans");

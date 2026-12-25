@@ -48,6 +48,7 @@ python3 sh/rs/hakari.test.py
 python3 sh/rs/arch.test.py
 python3 sh/rs/c_char.test.py
 python3 sh/rs/spawn.test.py
+python3 sh/rs/interval.test.py
 python3 sh/js/install.test.py
 python3 sh/js/playwright.test.py
 python3 sh/js/workspace.test.py
