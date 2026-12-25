@@ -34,6 +34,15 @@ third-party = [
     { name = "clang-sys" },
     { name = "gstreamer" },
     { name = "gstreamer-sys" },
+    # moq-video's `render` enables one wgpu backend per platform and moq-cli's
+    # `play` all of them; unified, every test build would compile wgpu.
+    { name = "gpu-allocator" },
+    { name = "naga" },
+    { name = "wgpu" },
+    { name = "wgpu-core" },
+    { name = "wgpu-core-deps-windows-linux-android" },
+    { name = "wgpu-hal" },
+    { name = "wgpu-types" },
     # Storage consumers declare the backends they need. The full workspace
     # already unifies them through moq-cli; unrelated tests need none.
     { name = "object_store" },

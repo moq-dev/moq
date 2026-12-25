@@ -130,8 +130,10 @@ toml = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true, features = ["serde"] }
 usage-rs = { workspace = true, features = ["completions", "config"] }
-# The device, queue, and surface `play` hands moq-video's renderer.
-wgpu = { workspace = true, optional = true }
+# The device, queue, and surface `play` hands moq-video's renderer. Every native
+# backend, since moq-video enables only one per platform: GL draws CPU uploads on
+# a machine with no usable Vulkan or DX12 driver.
+wgpu = { workspace = true, optional = true, features = ["dx12", "gles", "metal", "parking_lot", "std", "vulkan", "wgsl"] }
 winit = { version = "0.30.13", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]

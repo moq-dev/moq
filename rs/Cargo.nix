@@ -4806,21 +4806,6 @@ rec {
         ];
         dependencies = [
           {
-            name = "serde";
-            packageId = "serde";
-            optional = true;
-            usesDefaultFeatures = false;
-            features = [
-              "derive"
-              "alloc"
-            ];
-          }
-          {
-            name = "termcolor";
-            packageId = "termcolor";
-            optional = true;
-          }
-          {
             name = "unicode-width";
             packageId = "unicode-width";
           }
@@ -4838,10 +4823,6 @@ rec {
             "dep:termcolor"
           ];
         };
-        resolvedDefaultFeatures = [
-          "std"
-          "termcolor"
-        ];
       };
       "colorchoice" = rec {
         crateName = "colorchoice";
@@ -17837,6 +17818,16 @@ rec {
             name = "wgpu";
             packageId = "wgpu";
             optional = true;
+            usesDefaultFeatures = false;
+            features = [
+              "dx12"
+              "gles"
+              "metal"
+              "parking_lot"
+              "std"
+              "vulkan"
+              "wgsl"
+            ];
           }
           {
             name = "windows";
@@ -21740,6 +21731,38 @@ rec {
             name = "wgpu";
             packageId = "wgpu";
             optional = true;
+            usesDefaultFeatures = false;
+            features = [
+              "parking_lot"
+              "std"
+              "wgsl"
+            ];
+          }
+          {
+            name = "wgpu";
+            packageId = "wgpu";
+            optional = true;
+            usesDefaultFeatures = false;
+            target =
+              { target, features }:
+              (!(("apple" == target."vendor" or null) || ("windows" == target."os" or null)));
+            features = [ "vulkan" ];
+          }
+          {
+            name = "wgpu";
+            packageId = "wgpu";
+            optional = true;
+            usesDefaultFeatures = false;
+            target = { target, features }: ("windows" == target."os" or null);
+            features = [ "dx12" ];
+          }
+          {
+            name = "wgpu";
+            packageId = "wgpu";
+            optional = true;
+            usesDefaultFeatures = false;
+            target = { target, features }: ("apple" == target."vendor" or null);
+            features = [ "metal" ];
           }
           {
             name = "windows";
@@ -22595,9 +22618,7 @@ rec {
           "hlsl-out"
           "msl-out"
           "spv-out"
-          "termcolor"
           "wgsl-in"
-          "wgsl-out"
         ];
       };
       "naga-types" = rec {
@@ -56290,7 +56311,6 @@ rec {
           "MouseEvent"
           "Navigator"
           "Node"
-          "NodeList"
           "OesElementIndexUint"
           "OesStandardDerivatives"
           "OesTextureFloat"
@@ -56377,7 +56397,6 @@ rec {
           "Window"
           "Worker"
           "WorkerGlobalScope"
-          "WorkerNavigator"
           "WritableStream"
           "WritableStreamDefaultController"
           "WritableStreamDefaultWriter"
@@ -56642,12 +56661,6 @@ rec {
             packageId = "log";
           }
           {
-            name = "naga";
-            packageId = "naga";
-            optional = true;
-            features = [ "termcolor" ];
-          }
-          {
             name = "parking_lot";
             packageId = "parking_lot 0.12.5";
             optional = true;
@@ -56880,15 +56893,12 @@ rec {
           "wgsl" = [ "wgpu-core?/wgsl" ];
         };
         resolvedDefaultFeatures = [
-          "default"
           "dx12"
           "gles"
           "metal"
           "parking_lot"
           "std"
           "vulkan"
-          "web"
-          "webgpu"
           "wgsl"
         ];
       };
@@ -60936,6 +60946,10 @@ rec {
             features = [ "backtrace" ];
           }
           {
+            name = "arrayvec";
+            packageId = "arrayvec";
+          }
+          {
             name = "base64";
             packageId = "base64 0.23.1";
           }
@@ -60965,11 +60979,6 @@ rec {
             packageId = "block-buffer 0.12.3";
             usesDefaultFeatures = false;
             features = [ "zeroize" ];
-          }
-          {
-            name = "block2";
-            packageId = "block2 0.6.2";
-            target = { target, features }: (target.name == "aarch64-apple-darwin");
           }
           {
             name = "bytemuck";
@@ -62430,6 +62439,10 @@ rec {
             features = [ "backtrace" ];
           }
           {
+            name = "arrayvec";
+            packageId = "arrayvec";
+          }
+          {
             name = "base64";
             packageId = "base64 0.23.1";
           }
@@ -62459,11 +62472,6 @@ rec {
             packageId = "block-buffer 0.12.3";
             usesDefaultFeatures = false;
             features = [ "zeroize" ];
-          }
-          {
-            name = "block2";
-            packageId = "block2 0.6.2";
-            target = { target, features }: (target.name == "aarch64-apple-darwin");
           }
           {
             name = "bytemuck";

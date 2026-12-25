@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The `render` feature compiles only the platform's own `wgpu` backend: Metal on Apple platforms, DX12 on Windows, and Vulkan elsewhere. It used to enable every default `wgpu` feature, so no application could leave out GL or the unused shader writers. An application that turns off `wgpu`'s default features and draws through another backend now enables it on its own `wgpu` dependency, such as `gles` ([#14048](https://github.com/moq-dev/moq/issues/14048)).
 - `encode::Producer::write` closes the encoder of a simulcast rung (`Options::lower`) while nobody watches it, as `capture` does, instead of encoding every frame its grant funds. The rung stays advertised, follows its grant without an encoder, and reopens on a keyframe for its next viewer, unless `Options::retain` keeps it encoding ([#12782](https://github.com/moq-dev/moq/issues/12782)).
 - The Windows Media Foundation encoder names the hardware MFT it opened in its `opened encoder` log, in `encode::Applied::controls`, and in an activation failure, so a host with more than one GPU shows whose encoder ran.
 

@@ -903,8 +903,8 @@ class SelectTest(unittest.TestCase):
                 self.assertIn(crate, crates)
                 # moq-cli depends on each of these crates, not on their targets.
                 self.assertNotIn("moq-cli", crates)
-        # A library that reads its own tests/ still reaches its dependents.
-        self.assertIn("moq-cli", self.selected_crates("rs/moq-json/tests/vectors.json"))
+        # A library that reads its own tests/ still reaches its dependents: moq-auth's `_fuzz` feature compiles this in.
+        self.assertIn("moq-cli", self.selected_crates("rs/moq-auth/tests/corpus.json"))
 
     def test_a_proof_or_doc_selects_only_its_readers(self):
         # Nothing builds or reads these, the shape of moq-dev/moq#10253.

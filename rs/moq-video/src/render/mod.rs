@@ -75,7 +75,9 @@
 //! read back on its own, for a consumer that wants the picture's RGBA pixels
 //! with no encoder behind it.
 //!
-//! Enabled by the non-default `render` feature, which is what pulls in `wgpu`.
+//! Enabled by the non-default `render` feature, which is what pulls in `wgpu`
+//! with one backend: Metal on Apple platforms, DX12 on Windows, and Vulkan
+//! elsewhere. Enable any other, such as `gles`, on your own `wgpu` dependency.
 
 mod color;
 mod completion;

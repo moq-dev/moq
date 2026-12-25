@@ -1142,8 +1142,6 @@ version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "af491d569909a7e4dee0ad7db7f5341fef5c614d5b8ec8cf765732aba3cff681"
 dependencies = [
- "serde",
- "termcolor",
  "unicode-width",
 ]
 
@@ -9242,7 +9240,6 @@ dependencies = [
  "hashbrown 0.17.2",
  "js-sys",
  "log",
- "naga",
  "parking_lot 0.12.5",
  "portable-atomic",
  "profiling",
@@ -9744,10 +9741,10 @@ name = "workspace-hack"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arrayvec",
  "base64 0.23.1",
  "bitflags 2.13.2",
  "block-buffer 0.12.3",
- "block2 0.6.2",
  "bytemuck",
  "bytes",
  "camino",

@@ -226,7 +226,11 @@ Linux-only, `dlopen` their drivers at runtime, and need no build-time toolkit
 no build-time toolkit, since `kodecs-v4l` checks its bindings in. `vpx` is opt-in because
 libvpx comes from the build host through pkg-config (set `VPX_STATIC=1` to link
 the archive, as the Nix dev shell does). `render` is also opt-in so codec-only
-consumers do not compile wgpu.
+consumers do not compile wgpu. It compiles one wgpu backend: Metal on Apple
+platforms, DX12 on Windows, and Vulkan elsewhere. To draw through another, such
+as GL on a machine without a Vulkan driver, enable that feature on your own
+`wgpu` dependency (`cargo add wgpu@30 --no-default-features --features gles`).
+With its default features on, `wgpu` compiles every backend.
 
 ### External Vulkan producers
 

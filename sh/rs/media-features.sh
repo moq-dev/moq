@@ -95,7 +95,8 @@ run cargo nextest run --locked -p moq-video --no-default-features --features pip
 if ((all)); then check -p moq-video --no-default-features --features render; fi
 render=$(tree -p moq-video --no-default-features --features render)
 require_crate "$render" wgpu "moq-video rendering"
-for crate in openh264 openh264-sys2; do
+# Only the platform's own wgpu backend: glow and khronos-egl are the GL one.
+for crate in openh264 openh264-sys2 glow khronos-egl; do
     forbid_crate "$render" "$crate" "moq-video rendering"
 done
 

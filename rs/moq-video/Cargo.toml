@@ -169,8 +169,11 @@ tokio = { workspace = true, features = ["rt", "macros", "sync", "time"] }
 tracing = { workspace = true }
 # GPU rendering behind the `render` feature. `wgpu::hal` is re-exported by wgpu
 # itself, so the zero-copy import paths reach the platform handles without a
-# separate wgpu-hal dependency that could drift to a different version.
-wgpu = { workspace = true, optional = true }
+# separate wgpu-hal dependency that could drift to a different version. Each
+# target table below adds only the backend its import and export paths use, so an
+# embedder that wants another one (GL as a fallback, say) enables it on its own
+# wgpu dependency.
+wgpu = { workspace = true, optional = true, features = ["parking_lot", "std", "wgsl"] }
 # RGBA -> I420 color conversion (replaces ffmpeg swscale).
 yuv = "0.8.14"
 
@@ -185,6 +188,9 @@ objc2-core-video = "0.3.2"
 # which wgpu then adopts).
 objc2-metal = { version = "0.3.2", optional = true }
 objc2-video-toolbox = "0.3.2"
+
+[target.'cfg(not(any(target_vendor = "apple", target_os = "windows")))'.dependencies]
+wgpu = { workspace = true, optional = true, features = ["vulkan"] }
 
 [target.'cfg(target_os="android")'.dependencies]
 # MediaCodec (hardware H.264/H.265 encode and decode), ImageReader, and
@@ -299,6 +305,7 @@ objc2-foundation = { workspace = true }
 objc2-screen-capture-kit = { workspace = true }
 
 [target.'cfg(target_os="windows")'.dependencies]
+wgpu = { workspace = true, optional = true, features = ["dx12"] }
 # Native Media Foundation webcam capture + hardware H.264 encode (replaces
 # nokhwa). An `IMFSourceReader` backed by a D3D11 device hands us NV12 textures
 # that feed a hardware encoder MFT zero-copy; without a GPU it falls back to CPU
@@ -338,6 +345,9 @@ windows = { version = "0.62", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+wgpu = { workspace = true, optional = true, features = ["metal"] }
 
 [build-dependencies]
 cfg_aliases = "0.2.2"
