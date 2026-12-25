@@ -1,6 +1,6 @@
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import type * as Audio from "../audio/index.ts";
-import { captureDevice, Device, type DeviceProps } from "./device.ts";
+import { captureDevice, confirmDevice, Device, type DeviceProps } from "./device.ts";
 import { Retry } from "./retry.ts";
 import { ended, type Media, OFF, Phase, type State } from "./types.ts";
 
@@ -100,6 +100,8 @@ export class Microphone {
 		};
 
 		effect.spawn(async () => {
+			if (device && !(await confirmDevice(this.device, effect, device))) return;
+
 			const media = navigator.mediaDevices.getUserMedia({ audio: finalConstraints });
 
 			// If the effect is cancelled, stop any stream that arrives after cancellation too.
