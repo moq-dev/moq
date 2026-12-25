@@ -3,6 +3,10 @@
 //! The portable fallback when no hardware decoder is available. Accepts Annex-B
 //! H.264 access units (SPS/PPS inline ahead of each keyframe) and returns packed
 //! I420.
+//!
+//! openh264 starts only at an IDR picture. It loses every picture of an open GOP, whose keyframe
+//! is a non-IDR I picture, so `moq-transcode` aborts those groups. The `kodecs-h264`
+//! backend decodes them, but must be named in a build with `openh264`, which is preferred over it.
 
 mod output_order;
 

@@ -1282,6 +1282,7 @@ struct Pipeline {
 	decoder: moq_video::decode::Sink,
 	encoder: Encoder,
 	rung: Rung,
+	leading: crate::feed::Leading,
 	/// Counts the one group this pipeline transcodes, as the live path counts each of its groups.
 	decimate: Decimate,
 	decoded: crate::active::Decoded,
@@ -1300,6 +1301,7 @@ impl Pipeline {
 			decoder,
 			encoder: Encoder::new(session),
 			rung: rung.clone(),
+			leading: crate::feed::Leading::new(&rung.media.config),
 			decimate: Decimate::new(rung.media.info.cadence, rung.media.anchor.clone()),
 			decoded: rung.media.active.decoded(),
 		})
@@ -1315,6 +1317,7 @@ impl Pipeline {
 			self.encoder.cut().await?;
 		}
 
+		self.leading.submit(timestamp);
 		self.decoder.decode(payload, timestamp, keyframe).await?;
 		self.transfer().await
 	}
@@ -1341,7 +1344,7 @@ impl Pipeline {
 	async fn transfer(&mut self) -> Result<(), Error> {
 		while let Some(raw) = self.decoder.receive()? {
 			self.decoded.record(raw.size());
-			if self.decimate.keep(raw.timestamp)? {
+			if !self.leading.contains(raw.timestamp) && self.decimate.keep(raw.timestamp)? {
 				self.encoder.encode(&self.rung, raw, None).await?;
 			}
 		}

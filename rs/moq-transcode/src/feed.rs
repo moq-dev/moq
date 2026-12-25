@@ -112,8 +112,45 @@ pub(crate) struct VideoDecoder {
 	sink: moq_video::decode::Sink,
 	// A decoder can hold cached pictures until a later input or flush.
 	cached: usize,
+	leading: Leading,
 	latest: Option<decoded::Writer>,
 	decoded: crate::active::Decoded,
+}
+
+/// Which decoded H.264 pictures lead their group's keyframe, presenting before it.
+///
+/// The live decoder may still hold the previous GOP they reference, but a fetch decodes the group
+/// alone and may not. Both leave them out, so the group is the same either way. H.264 does not say
+/// which leading pictures decode without that GOP. H.265 does, and its RADL pictures must stay, so
+/// this passes every other codec through.
+pub(crate) struct Leading {
+	h264: bool,
+	/// The group's first picture in decode order, its keyframe.
+	keyframe: Option<moq_net::Timestamp>,
+}
+
+impl Leading {
+	pub(crate) fn new(config: &VideoConfig) -> Self {
+		Self {
+			h264: matches!(config.codec, hang::catalog::VideoCodec::H264(_)),
+			keyframe: None,
+		}
+	}
+
+	/// Start the next group.
+	fn restart(&mut self) {
+		self.keyframe = None;
+	}
+
+	/// Note a picture of the group, in decode order.
+	pub(crate) fn submit(&mut self, timestamp: moq_net::Timestamp) {
+		self.keyframe.get_or_insert(timestamp);
+	}
+
+	/// Whether a decoded picture leads the group.
+	pub(crate) fn contains(&self, timestamp: moq_net::Timestamp) -> bool {
+		self.h264 && self.keyframe.is_some_and(|keyframe| timestamp < keyframe)
+	}
 }
 
 /// How a video feed decodes, and where it leaves the newest picture.
@@ -139,6 +176,7 @@ impl Source for VideoConfig {
 		Ok(VideoDecoder {
 			sink: moq_video::decode::Sink::open(self, &options.decoder).await?,
 			cached: 0,
+			leading: Leading::new(self),
 			latest: options.latest.clone(),
 			decoded: options.decoded.clone(),
 		})
@@ -157,6 +195,7 @@ impl Source for VideoConfig {
 		sender: &broadcast::Sender<Item<Self::Frame>>,
 	) -> Result<(), Error> {
 		decoder.cached += usize::from(cached);
+		decoder.leading.submit(frame.timestamp);
 		decoder
 			.sink
 			.decode(frame.payload, frame.timestamp, frame.keyframe)
@@ -173,6 +212,7 @@ impl Source for VideoConfig {
 		decoder.sink.flush().await?;
 		pictures(decoder, sender)?;
 		decoder.cached = 0;
+		decoder.leading.restart();
 		Ok(())
 	}
 
@@ -181,6 +221,7 @@ impl Source for VideoConfig {
 		decoder.sink.flush().await?;
 		while decoder.sink.receive()?.is_some() {}
 		decoder.cached = 0;
+		decoder.leading.restart();
 		Ok(())
 	}
 
@@ -196,10 +237,12 @@ fn pictures(decoder: &mut VideoDecoder, sender: &broadcast::Sender<Item<Arc<moq_
 			latest.write(&frame);
 		}
 		decoder.decoded.record(frame.size());
-		let _ = sender.send(Item::Frame {
-			frame,
-			ready: (decoder.cached == 0).then(kio::clock::now),
-		});
+		if !decoder.leading.contains(frame.timestamp) {
+			let _ = sender.send(Item::Frame {
+				frame,
+				ready: (decoder.cached == 0).then(kio::clock::now),
+			});
+		}
 		decoder.cached = decoder.cached.saturating_sub(1);
 	}
 	Ok(())

@@ -170,21 +170,21 @@ async fn a_fetched_group_that_lost_a_picture_is_aborted() {
 	}
 }
 
-/// The open-GOP group comes out whole on every backend that can start at it, less any leading
-/// picture the backend skips.
+/// The open-GOP group comes out whole on every backend that can start at it, less the pictures
+/// leading its keyframe, even where a flush leaves the decoder the references they need: a fetch of
+/// the group has none.
 #[tokio::test(start_paused = true)]
 async fn a_live_open_gop_is_whole() {
-	let backends: &[(&str, u64)] = &[
-		// A flush leaves it the references its leading pictures need.
-		("kodecs-h264", 13),
+	let backends = [
+		"kodecs-h264",
 		#[cfg(target_os = "macos")]
-		("videotoolbox", 16),
+		"videotoolbox",
 	];
-	for &(backend, from) in backends {
+	for backend in backends {
 		let [first, second] = open_gop();
 		let transcode = Transcode::new(backend, &first[0]).await;
 		let mut live = transcode.live().await;
-		for (group, want) in [(first, 0..13), (second, from..29)] {
+		for (group, want) in [(first, 0..13), (second, 16..29)] {
 			media_group(&transcode.source, Open::Append, group).finish().unwrap();
 			let mut output = live.next_group().await.unwrap().unwrap();
 			assert_eq!(read(&mut output).await, (want.collect(), true), "{backend}");

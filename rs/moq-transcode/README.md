@@ -37,7 +37,10 @@ The features mirror `moq-video`: `nvidia`, `vaapi`, and `v4l2` are on by default
 along with pure-Rust `kodecs-h264` H.264 decoding, while software H.264 encoding
 is opt-in (`openh264`, or the slower pure-Rust `kodecs-h264-encode`). Add
 `--features openh264` on a GPU-less host; a software-only build can use
-`--no-default-features --features openh264`.
+`--no-default-features --features openh264`. That feature also makes `openh264`
+the preferred software decoder. It starts only at IDR pictures, so open-GOP
+groups are aborted; set `Config::decoder`'s backend to `Named("kodecs-h264")` to
+transcode them.
 
 ## Library
 
