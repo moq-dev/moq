@@ -8,7 +8,7 @@ use std::{
 };
 
 use super::*;
-use crate::Rate;
+use crate::{Rate, connection::Stats, path::Id};
 
 /// A pacer collapsed while `held` is set, releasing nothing for an hour, under a window that
 /// never fills
@@ -254,4 +254,240 @@ fn rebinding_with_a_known_rtt_falls_back_quickly() {
 #[test]
 fn rebinding_with_a_known_rtt_falls_back_quickly_many() {
 	known_rtt_falls_back_quickly(true);
+}
+
+/// How a rebound client's address validates
+#[derive(Clone, Copy, PartialEq)]
+enum Validation {
+	Answered,
+	/// All the server first sends there is lost
+	FirstLost,
+	/// All the client sends once the server moved there is lost, its answers included
+	Unanswered,
+}
+
+/// A server with a DATAGRAM of the largest size due every millisecond, and with `stream` some
+/// STREAM data, to a client that rebinds: the server holds none of it back for repeats of its
+/// PATH_CHALLENGE, but repeats that often enough to validate the path even if the first is lost
+fn largest_datagrams_ride_out_validation(many: bool, mtu_discovery: bool, stream: bool, validation: Validation) {
+	const EVERY: Duration = Duration::from_millis(1);
+	let _guard = subscribe();
+	let mut server = server_config();
+	server.transport.mtu_discovery = mtu_discovery;
+	let (mut pair, client_ch, server_ch) = connected(many, server);
+	// Neither end's window holds anything back, so only the challenge can
+	let open = Arc::new(Collapsed {
+		held: Default::default(),
+	});
+	let now = pair.time;
+	pair.client_conn_mut(client_ch).set_congestion(now, open.clone());
+	pair.server_conn_mut(server_ch).set_congestion(now, open);
+	let s = server_writes(&mut pair, server_ch, 100);
+	let mut rebound = None;
+	let mut moved = false;
+	// When the server moved to the new address, with its counters then
+	let mut migrated: Option<(Instant, Stats)> = None;
+	let token = |pair: &mut Pair| pair.server_conn_mut(server_ch).path_challenge_token(Id::ZERO);
+	let mut challenge = None;
+	// The STREAM frames sent, and when the last was
+	let mut streamed = (0, pair.time);
+	// The PATH_CHALLENGEs sent, when the last was, and the longest wait for one
+	let mut challenged = (0, pair.time, Duration::ZERO);
+	for tick in 0..1000u128 {
+		if tick == 50 {
+			// Credit to send to the new address all along, with little to acknowledge later: a
+			// packet of ACKs would carry the challenge too
+			for _ in 0..500 {
+				pair.client_datagrams(client_ch)
+					.send(Bytes::from(vec![3; 1000]), Default::default())
+					.unwrap();
+			}
+		}
+		if tick == 50 + pair.latency.as_millis() {
+			// As that arrives, which is from the new address
+			rebound = Some(rebind(&mut pair));
+		}
+		let max = pair.server_datagrams(server_ch).max_size().unwrap();
+		pair.server_datagrams(server_ch)
+			.send(Bytes::from(vec![1; max]), Default::default())
+			.unwrap();
+		if stream {
+			pair.server_send(server_ch, s).write(&mut &[2; 100][..]).unwrap();
+		}
+
+		let end = pair.time.saturating_add(EVERY);
+		while pair.time < end {
+			pair.drive_client();
+			pair.server.drive(pair.time, pair.client.addr);
+			if let Some(rebound) = rebound
+				&& !moved && pair.server_conn_mut(server_ch).remote_address() == rebound
+			{
+				moved = true;
+				match validation {
+					Validation::Answered => {}
+					Validation::FirstLost => pair.server.outbound.retain(|(packet, _)| packet.remote != rebound),
+					Validation::Unanswered => pair.to_server.loss = 1.0,
+				}
+			}
+			pair.drive_server();
+			let next = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()).map_or(end, |next| next.min(end));
+			pair.time = next.max(pair.time.saturating_add(Duration::from_micros(1)));
+		}
+		while pair.client_datagrams(client_ch).recv().is_some() {}
+		while pair.server_datagrams(server_ch).recv().is_some() {}
+
+		let now = pair.server_conn_mut(server_ch).stats();
+		if now.frame_tx.stream > streamed.0 {
+			streamed = (now.frame_tx.stream, pair.time);
+		}
+		let Some((at, first)) = migrated else {
+			migrated = moved.then_some((pair.time, now));
+			challenge = token(&mut pair);
+			challenged = (now.frame_tx.path_challenge, pair.time, Duration::ZERO);
+			continue;
+		};
+		let waited = pair.time - at;
+		challenged.2 = challenged.2.max(pair.time - challenged.1);
+		if now.frame_tx.path_challenge > challenged.0 {
+			(challenged.0, challenged.1) = (now.frame_tx.path_challenge, pair.time);
+		}
+		if Some(pair.server_conn_mut(server_ch).remote_address()) != rebound {
+			// It gave up, three probe timeouts after it began
+			assert!(validation == Validation::Unanswered, "fell back after {waited:?}");
+			let held = challenged.2;
+			assert!(
+				held <= waited / 3 + 2 * EVERY,
+				"no PATH_CHALLENGE for {held:?} of {waited:?}"
+			);
+			return;
+		}
+		// One that a challenge displaces waits a tick at most
+		let datagrams = now.frame_tx.datagram - first.frame_tx.datagram;
+		assert!(
+			u128::from(datagrams) + 1 >= waited.as_millis(),
+			"{datagrams} DATAGRAMs in {waited:?}"
+		);
+		let held = pair.time - streamed.1;
+		assert!(!stream || held < pair.latency, "no STREAM data for {held:?}");
+		match token(&mut pair) {
+			// Every datagram had room for a full-size one, whose answer needs no second
+			Some(token) => assert_eq!(Some(token), challenge, "challenged anew after {waited:?}"),
+			None => {
+				assert!(validation != Validation::Unanswered, "validated unanswered");
+				return;
+			}
+		}
+	}
+	panic!("the path neither validated nor fell back");
+}
+
+/// [`largest_datagrams_ride_out_validation`] at the smallest path MTU, where a full DATAGRAM leaves
+/// less than a challenge must fill, and at a larger one
+fn largest_datagrams_ride_out(many: bool, validation: Validation) {
+	for mtu_discovery in [false, true] {
+		for stream in [false, true] {
+			largest_datagrams_ride_out_validation(many, mtu_discovery, stream, validation);
+		}
+	}
+}
+
+#[test]
+fn rebinding_holds_no_datagram_for_a_repeated_challenge() {
+	largest_datagrams_ride_out(false, Validation::Answered);
+}
+
+#[test]
+fn rebinding_holds_no_datagram_for_a_repeated_challenge_many() {
+	largest_datagrams_ride_out(true, Validation::Answered);
+}
+
+#[test]
+fn rebinding_repeats_a_lost_challenge_among_datagrams() {
+	largest_datagrams_ride_out(false, Validation::FirstLost);
+}
+
+#[test]
+fn rebinding_repeats_a_lost_challenge_among_datagrams_many() {
+	largest_datagrams_ride_out(true, Validation::FirstLost);
+}
+
+#[test]
+fn rebinding_repeats_an_unanswered_challenge_among_datagrams() {
+	largest_datagrams_ride_out(false, Validation::Unanswered);
+}
+
+#[test]
+fn rebinding_repeats_an_unanswered_challenge_among_datagrams_many() {
+	largest_datagrams_ride_out(true, Validation::Unanswered);
+}
+
+/// A server with DATAGRAMs of the largest size always due, to a client that rebinds and then sends
+/// little: of the few packets the new address may be sent before it answers, more than the first
+/// carry the challenge, so the path validates in one round trip though that one is lost
+fn lost_challenge_with_little_credit(many: bool, mtu_discovery: bool) {
+	let _guard = subscribe();
+	let mut server = server_config();
+	server.transport.mtu_discovery = mtu_discovery;
+	let (mut pair, client_ch, server_ch) = connected(many, server);
+	let open = Arc::new(Collapsed {
+		held: Default::default(),
+	});
+	let now = pair.time;
+	pair.server_conn_mut(server_ch).set_congestion(now, open);
+	let mut lost = false;
+	let mut rebound = None;
+	let rebinds = 50 + pair.latency.as_millis();
+	for tick in 0..=rebinds + 2 * pair.latency.as_millis() {
+		if tick == 50 {
+			pair.client_datagrams(client_ch)
+				.send(Bytes::from(vec![3; 1100]), Default::default())
+				.unwrap();
+		}
+		if tick == rebinds {
+			rebound = Some(rebind(&mut pair));
+		}
+		let max = pair.server_datagrams(server_ch).max_size().unwrap();
+		pair.server_datagrams(server_ch)
+			.send(Bytes::from(vec![1; max]), Default::default())
+			.unwrap();
+		let end = pair.time.saturating_add(Duration::from_millis(1));
+		while pair.time < end {
+			pair.drive_client();
+			pair.server.drive(pair.time, pair.client.addr);
+			if let Some(rebound) = rebound
+				&& !lost && let Some(first) = pair
+				.server
+				.outbound
+				.iter()
+				.position(|(packet, _)| packet.remote == rebound)
+			{
+				pair.server.outbound.remove(first);
+				lost = true;
+			}
+			pair.drive_server();
+			let next = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()).map_or(end, |next| next.min(end));
+			pair.time = next.max(pair.time.saturating_add(Duration::from_micros(1)));
+		}
+		while pair.client_datagrams(client_ch).recv().is_some() {}
+		while pair.server_datagrams(server_ch).recv().is_some() {}
+		if lost && pair.server_conn_mut(server_ch).path_challenge_token(Id::ZERO).is_none() {
+			assert_eq!(Some(pair.server_conn_mut(server_ch).remote_address()), rebound);
+			return;
+		}
+	}
+	panic!("the new address did not validate in one round trip");
+}
+
+#[test]
+fn rebinding_with_little_credit_survives_a_lost_challenge() {
+	for mtu_discovery in [false, true] {
+		lost_challenge_with_little_credit(false, mtu_discovery);
+	}
+}
+
+#[test]
+fn rebinding_with_little_credit_survives_a_lost_challenge_many() {
+	for mtu_discovery in [false, true] {
+		lost_challenge_with_little_credit(true, mtu_discovery);
+	}
 }

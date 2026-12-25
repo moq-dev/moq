@@ -809,7 +809,7 @@ impl<R: Route> Conn<R> {
 		let challenge_due = p
 			.prev
 			.as_deref()
-			.is_some_and(|(_, prev, _)| prev.challenge.is_some_and(|challenge| challenge.pending));
+			.is_some_and(|(_, prev, _)| prev.challenge.is_some_and(|challenge| challenge.pending()));
 		let keep_alive_probe_due = p.keep_alive_probe;
 		if challenge_due
 			&& !self.state.is_closed()
@@ -1008,7 +1008,7 @@ impl<R: Route> Conn<R> {
 			let p = &self.paths[path];
 			let acks_alone = space_id == SpaceId::Data
 				&& can_send.acks
-				&& (p.data.validated || !p.data.challenge.is_some_and(|challenge| challenge.pending));
+				&& (p.data.validated || !p.data.challenge.is_some_and(|challenge| challenge.pending()));
 			// Set once a limit held this space's data back and its ACKs went out alone, after
 			// which nothing ack-eliciting may follow in this call
 			let mut held = false;
@@ -1122,7 +1122,7 @@ impl<R: Route> Conn<R> {
 					&& self.paths[path]
 						.data
 						.challenge
-						.is_some_and(|challenge| challenge.pending);
+						.is_some_and(|challenge| challenge.pending());
 				if (ack_eliciting || padded) && self.paths[path].spaces[space_id].loss_probes == 0 && !close {
 					debug_assert!(untracked_bytes <= segment_size as u64);
 
@@ -1749,8 +1749,8 @@ impl<R: Route> Conn<R> {
 	fn send_path_challenge(&mut self, now: Instant, path: R::Path, buf: &mut Vec<u8>) -> Option<Transmit> {
 		let (prev_cid, prev_path, ip) = self.paths[path].prev.as_deref_mut()?;
 		let local_ip = *ip;
-		let challenge = prev_path.challenge.as_mut().filter(|challenge| challenge.pending)?;
-		challenge.pending = false;
+		let challenge = prev_path.challenge.as_mut().filter(|challenge| challenge.pending())?;
+		challenge.repeat_at = Some(now);
 		let token = challenge.token;
 		let remote = prev_path.remote;
 		debug_assert_eq!(
@@ -5604,21 +5604,12 @@ impl<R: Route> Conn<R> {
 			return sent;
 		}
 
-		// PATH_CHALLENGE
-		if buf.len() + 9 < max_size && space_id == SpaceId::Data {
-			// Transmit challenges with every outgoing frame on an unvalidated path
-			if let Some(challenge) = &mut self.paths[path].data.challenge {
-				// But only send a packet solely for that purpose at most once
-				challenge.pending = false;
-				let token = challenge.token;
-				sent.non_retransmits = true;
-				sent.requires_padding = true;
-				sent.path_challenge = true;
-				trace!("PATH_CHALLENGE {:08x}", token);
-				buf.write(frame::FrameType::PATH_CHALLENGE);
-				buf.write(token);
-				self.stats.frame_tx.path_challenge += 1;
-			}
+		// PATH_CHALLENGE, repeated in every packet with other frames on an unvalidated path
+		if buf.len() + 9 < max_size
+			&& space_id == SpaceId::Data
+			&& let Some(challenge) = self.paths[path].data.challenge
+		{
+			self.write_challenge::<DATA>(now, path, challenge, &mut sent, buf, max_size);
 		}
 
 		// PATH_RESPONSE, one for each challenge received on this path
@@ -5879,6 +5870,60 @@ impl<R: Route> Conn<R> {
 	#[inline(always)]
 	fn ack_path(path: R::Path, space: SpaceId) -> Option<PathId> {
 		(space == SpaceId::Data && path != R::ZERO).then(|| R::id(path))
+	}
+
+	/// Write `path`'s PATH_CHALLENGE, for which the packet has room, unless a DATAGRAM goes first
+	///
+	/// Out of line, as only an unvalidated path has one.
+	#[cold]
+	#[inline(never)]
+	fn write_challenge<const DATA: bool>(
+		&mut self,
+		now: Instant,
+		path: R::Path,
+		challenge: Challenge,
+		sent: &mut SentFrames,
+		buf: &mut Vec<u8>,
+		max_size: usize,
+	) {
+		// Even without one: a batch's first datagram sets the size of the rest, and a challenge in
+		// one shorter than `min_mtu` would not validate the path's MTU
+		sent.requires_padding = true;
+		// The anti-amplification budget still counts nothing of the batch in `buf`, which this
+		// packet ends at `max_size` and its tag
+		let tag_len = self.spaces[SpaceId::Data]
+			.crypto
+			.as_ref()
+			.unwrap()
+			.packet
+			.local
+			.tag_len();
+		let batch = (max_size + tag_len) as u64;
+		// A repeat gives way to a DATAGRAM, which cannot be split, that fits only without it, but
+		// not with the last the address may be sent: the challenge before could be lost
+		if DATA
+			&& challenge.repeat_at.is_some_and(|at| now < at)
+			&& !self.paths[path]
+				.data
+				.anti_amplification_blocked(batch + u64::from(self.config.min_mtu))
+			&& self
+				.streams
+				.next_datagram()
+				.is_some_and(|frame| (max_size - 8..=max_size).contains(&(buf.len() + frame)))
+		{
+			return;
+		}
+		self.paths[path].data.challenge = Some(Challenge {
+			// No longer due, so a packet goes out solely for it at most once
+			repeat_at: Some(now.saturating_add(self.pto(path, SpaceId::Data))),
+			..challenge
+		});
+		sent.non_retransmits = true;
+		sent.path_challenge = true;
+		trace!("PATH_CHALLENGE {:08x}", challenge.token);
+		buf.write(frame::FrameType::PATH_CHALLENGE);
+		buf.write(challenge.token);
+		self.stats.frame_tx.path_challenge += 1;
 	}
 
 	/// Bundle `path`'s ACK with the other frames of its packet, when `any_frames_sent` and there

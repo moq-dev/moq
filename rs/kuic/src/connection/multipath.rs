@@ -1492,7 +1492,7 @@ impl Conn<Many> {
 			// retransmitted stream data during an outage.
 			let deadline = now.saturating_add(self.validation_window(path));
 			if let Some(challenge) = self.paths[path].data.challenge.as_mut() {
-				challenge.pending = true;
+				challenge.repeat_at = None;
 			}
 			self.paths[path].timers.set(PathTimer::PathValidation, deadline);
 			let paths = self.paths.ids().filter(|&id| id != path).collect::<Vec<_>>();

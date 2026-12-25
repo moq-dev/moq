@@ -42,9 +42,10 @@ pub(super) fn same_local(a: Option<IpAddr>, b: Option<IpAddr>) -> bool {
 #[derive(Clone, Copy)]
 pub(super) struct Challenge {
 	pub(super) token: u64,
-	/// A packet of its own is still due for it; after that, it only rides along with the path's
-	/// other frames
-	pub(super) pending: bool,
+	/// `None` while a packet of its own is still due for it. After that it only rides along with
+	/// the path's other frames, and until this time, a probe timeout after it last went out, it
+	/// gives way to a DATAGRAM that fits the packet only without it.
+	pub(super) repeat_at: Option<Instant>,
 	/// A datagram carrying it was shorter than `min_mtu`, so its response validates the address
 	/// but not the path's MTU
 	pub(super) short: bool,
@@ -54,9 +55,14 @@ impl Challenge {
 	pub(super) fn new(token: u64) -> Self {
 		Self {
 			token,
-			pending: true,
+			repeat_at: None,
 			short: false,
 		}
+	}
+
+	/// Whether a packet of its own is still due for it
+	pub(super) fn pending(&self) -> bool {
+		self.repeat_at.is_none()
 	}
 }
 
@@ -478,11 +484,11 @@ impl<R: Route> Path<R> {
 	pub(super) fn probes_due(&self) -> bool {
 		!self.responses.is_empty()
 			|| matches!(self.data.report, Report::Pending(_))
-			|| self.data.challenge.is_some_and(|challenge| challenge.pending)
+			|| self.data.challenge.is_some_and(|challenge| challenge.pending())
 			|| self
 				.prev
 				.as_deref()
-				.is_some_and(|(_, prev, _)| prev.challenge.is_some_and(|challenge| challenge.pending))
+				.is_some_and(|(_, prev, _)| prev.challenge.is_some_and(|challenge| challenge.pending()))
 	}
 
 	/// The 4-tuple a packet sent on `generation` counts against: the previous one if it went
