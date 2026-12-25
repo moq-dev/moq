@@ -354,24 +354,6 @@ impl Session {
 		Ok(())
 	}
 
-	/// Sends an application datagram as [`send_datagram`](Self::send_datagram) does, dropping it
-	/// unsent once it can't reach the peer by `deadline`.
-	///
-	/// See [`Connection::send_datagram_by`](crate::quic::driver::connection::Connection::send_datagram_by).
-	pub fn send_datagram_by(
-		&self,
-		data: impl Buf,
-		options: send::Options<'_>,
-		deadline: kio::clock::Instant,
-	) -> Result<(), Error> {
-		let header = self.web().map_or_else(Bytes::new, |web| web.header_datagram.clone());
-		let datagram = header.chain(data);
-		self.conn
-			.send_datagram_by(datagram, options, deadline)
-			.map_err(|e| self.map_error(e))?;
-		Ok(())
-	}
-
 	/// Open a send group at `priority`, for streams and datagrams to join with [`send::Options`]
 	/// or [`SendStream::set_group`].
 	///
@@ -928,10 +910,6 @@ impl moq_net::transport::Metrics for Metrics {
 		Some(self.0.path.rtt)
 	}
 
-	fn min_rtt(&self) -> Option<std::time::Duration> {
-		Some(self.0.path.min_rtt)
-	}
-
 	/// The congestion controller's bandwidth estimate, in bits per second.
 	fn estimated_send_rate(&self) -> Option<moq_net::bandwidth::Rate> {
 		self.0
@@ -994,22 +972,6 @@ impl moq_net::transport::poll::Session for Session {
 				group: options.group,
 				priority: options.priority,
 			},
-		)
-	}
-	fn send_datagram_by(
-		&self,
-		payload: Bytes,
-		options: moq_net::transport::poll::SendOptions<'_, send::Group>,
-		deadline: kio::clock::Instant,
-	) -> Result<(), Error> {
-		Self::send_datagram_by(
-			self,
-			payload,
-			send::Options {
-				group: options.group,
-				priority: options.priority,
-			},
-			deadline,
 		)
 	}
 	fn poll_recv_datagram(&self, waiter: &Waiter) -> Poll<Result<Bytes, Error>> {

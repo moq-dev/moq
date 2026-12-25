@@ -253,18 +253,17 @@ impl Reading {
 		budget: Duration,
 		superseded: &Superseded,
 		waiter: &kio::Waiter,
-	) -> group::Verdict {
+	) -> Option<Duration> {
 		let judge = |state: &TrackState| {
 			let judged = clamp_max_delay(budget, state.max_age_bound());
-			match state.poll_judged(key, servable, judged, Some(superseded), waiter) {
-				group::Verdict::Fresh(lapses) => group::Verdict::Fresh(lapses),
-				group::Verdict::Stale(_) => group::Verdict::Stale(state.stale_name(budget)),
-			}
+			state
+				.poll_drifted(key, servable, judged, Some(superseded), waiter)
+				.then(|| state.stale_name(budget))
 		};
 		match &self.source {
 			Some(copy) => judge(&copy.read()),
 			// A nested front can hand out finished history after producer upgrades stop.
-			None => self.cache.read_track(judge).unwrap_or(group::Verdict::Fresh(None)),
+			None => self.cache.read_track(judge)?,
 		}
 	}
 
@@ -315,15 +314,12 @@ impl group::Expiry for FetchExpiry {
 			return false;
 		};
 		copy.expired(self.key, &Servable::ALL, budget, &self.superseded, waiter)
-			.stale()
 			.is_some()
 	}
 
-	fn judge(&self, recover: Option<&super::super::resume::Recover>, waiter: &kio::Waiter) -> group::Verdict {
+	fn is_expired(&self, recover: Option<&super::super::resume::Recover>, waiter: &kio::Waiter) -> Option<Duration> {
 		// Parked first, so a group landing above while this judges wakes it.
-		let Some(copy) = self.reading.watch_landing(self.key, waiter) else {
-			return group::Verdict::Fresh(None);
-		};
+		let copy = self.reading.watch_landing(self.key, waiter)?;
 		let route = recover.and_then(|recover| recover.poll_budget(waiter));
 		let budget = route.map_or(Duration::MAX, |route| route.at(self.key));
 		copy.expired(self.key, &Servable::ALL, budget, &self.superseded, waiter)
@@ -354,7 +350,7 @@ impl group::Expiry for GroupExpiry {
 		self.reading.release();
 	}
 
-	/// As [`Self::judge`], under `budget` rather than the subscription's.
+	/// As [`Self::is_expired`], under `budget` rather than the subscription's.
 	fn aged(&self, budget: Duration, recover: Option<&super::super::resume::Recover>, waiter: &kio::Waiter) -> bool {
 		let Some(copy) = self.reading.watch_landing(self.key, waiter) else {
 			return false;
@@ -371,7 +367,6 @@ impl group::Expiry for GroupExpiry {
 			Successors::Reader(live) => Servable::within(recover.and_then(|recover| recover.window(waiter)), live),
 		};
 		copy.expired(self.key, &servable, budget, &self.superseded, waiter)
-			.stale()
 			.is_some()
 	}
 
@@ -380,11 +375,9 @@ impl group::Expiry for GroupExpiry {
 	/// subscription's, nor a logical reader's. Nothing it skips parking on can move it until
 	/// a group lands above, which wakes the read; a reader's preferences reach its copies
 	/// without this poll, since every update mirrors them at once.
-	fn judge(&self, recover: Option<&super::super::resume::Recover>, waiter: &kio::Waiter) -> group::Verdict {
+	fn is_expired(&self, recover: Option<&super::super::resume::Recover>, waiter: &kio::Waiter) -> Option<Duration> {
 		// Parked first, so a group landing above while this judges wakes it.
-		let Some(copy) = self.reading.watch_landing(self.key, waiter) else {
-			return group::Verdict::Fresh(None);
-		};
+		let copy = self.reading.watch_landing(self.key, waiter)?;
 		let mut budget = recover.and_then(|recover| recover.poll_budget(waiter));
 		let mut servable = Servable::ALL;
 		match &self.successors {

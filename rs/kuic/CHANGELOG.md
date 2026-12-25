@@ -7,10 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-
-- `SendStream::set_deadline` gives up a stream once what it has yet to send can't arrive in time: it resets with the deadline's own code instead of sending or retransmitting late data, and probes early for a lone tail while a retransmission can still make it. `Datagrams::send_by` drops a queued datagram the same way. `ConnectionStats::deadline` counts both.
-
 ## [0.1.3](https://github.com/moq-dev/moq/compare/kuic-v0.1.2...kuic-v0.1.3) - 2026-12-13
 
 ### Fixed

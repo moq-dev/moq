@@ -12,7 +12,7 @@ use super::{
 	schedule::Slot,
 };
 use crate::connection::{ConnectionTag, send_buffer::SendBuffer, spaces::Retransmits, waits::Wait};
-use crate::{Instant, StreamId, VarInt, frame};
+use crate::{StreamId, VarInt, frame};
 
 #[derive(Debug)]
 pub(super) struct Send {
@@ -39,9 +39,6 @@ pub(super) struct Send {
 	/// The transmitted prefix past what `pending` still tracks: what went out before a reset
 	/// truncated it
 	pub(super) truncated_sent: u64,
-	/// When the stream is given up, until it is reset. Boxed so a stream without one, as every
-	/// stream starts, holds only a pointer.
-	pub(super) deadline: Option<Box<Deadline>>,
 }
 
 impl Send {
@@ -59,7 +56,6 @@ impl Send {
 			truncated_acked: 0,
 			truncated_sent: 0,
 			blocked: Blocked::No,
-			deadline: None,
 		})
 	}
 
@@ -266,18 +262,12 @@ impl Send {
 		)
 	}
 
-	/// Whether data reaching the peer at `arrival` makes the stream's deadline, if it has one
-	pub(super) fn arrives(&self, arrival: Instant) -> bool {
-		self.deadline.as_ref().is_none_or(|deadline| deadline.at >= arrival)
-	}
-
 	/// Handle STOP_SENDING
 	///
-	/// Returns true if the stream was stopped due to this frame, and false if the peer, or the
-	/// stream's deadline, had stopped it before. The peer's stop replaces a quiesce's: the peer
-	/// reads nothing more.
+	/// Returns true if the stream was stopped due to this frame, and false if the peer had
+	/// stopped it before. The peer's stop replaces a quiesce's: the peer reads nothing more.
 	pub(super) fn try_stop(&mut self, error_code: VarInt) -> bool {
-		if matches!(self.stopped, Some(Stop::Peer(_) | Stop::Deadline(_))) {
+		if self.peer_stopped() {
 			return false;
 		}
 		self.stopped = Some(Stop::Peer(error_code));
@@ -316,7 +306,7 @@ impl Send {
 		}
 		// A reset dropped the rest
 		if offset > self.pending.offset() {
-			return Err(self.stopped.map_or(Error::Closed, |stop| Error::Stopped(stop.code())));
+			return Err(Error::Closed);
 		}
 		self.notify = Some(self.notify.map_or(offset, |notify| notify.min(offset)));
 		Ok(false)
@@ -421,15 +411,13 @@ pub(super) enum Stop {
 	Peer(VarInt),
 	/// A quiesce, so the peer still reads what was written
 	Quiesce(VarInt),
-	/// Its deadline, which reset it
-	Deadline(VarInt),
 }
 
 impl Stop {
 	/// The code the writer sees the stream stopped with
 	pub(super) fn code(self) -> VarInt {
 		match self {
-			Self::Peer(code) | Self::Quiesce(code) | Self::Deadline(code) => code,
+			Self::Peer(code) | Self::Quiesce(code) => code,
 		}
 	}
 }
@@ -595,9 +583,6 @@ impl<'a> Stream<'a> {
 		trace!(stream = %self.id, "wrote {} bytes", written);
 		if !was_pending {
 			self.state.pending.push(self.id, &mut stream.slot, stream.priority);
-			if let Some(deadline) = &stream.deadline {
-				self.state.pending.expect(deadline.at, self.id);
-			}
 		}
 		self.state.waits.wake_transmit();
 		Ok(Some(written))
@@ -717,7 +702,7 @@ impl<'a> Stream<'a> {
 	///
 	/// Fails with [`Error::Closed`] if the stream was already reset or is gone.
 	pub fn reset(&mut self, error_code: VarInt) -> Result<(), Error> {
-		self.reset_to(0, error_code, false)
+		self.reset_to(0, error_code)
 	}
 
 	/// The offset the next write starts at, which is how many bytes were written so far
@@ -857,7 +842,7 @@ impl<'a> Stream<'a> {
 	/// - when `offset` came from another stream
 	pub fn reset_at(&mut self, offset: Offset, error_code: VarInt) -> Result<(), Error> {
 		let offset = self.own(offset);
-		self.reset_to(offset, error_code, false)
+		self.reset_to(offset, error_code)
 	}
 
 	/// The value of an offset minted for this stream.
@@ -869,83 +854,13 @@ impl<'a> Stream<'a> {
 		offset.value
 	}
 
-	/// Set when the stream is given up, or with `None` never, which is how it starts
-	///
-	/// From then on nothing is sent, or sent again once lost, that can't reach the peer by
-	/// [`Deadline::at`]: the stream is reset instead, giving up its buffered data and the send
-	/// window it holds at once. Writes, [`Self::poll_stopped`], and [`Self::poll_acked`] past what
-	/// arrived then report [`Error::Stopped`] with [`Deadline::code`], as if the peer had stopped
-	/// it. Data in flight at the deadline may still arrive, so only its loss gives the stream up.
-	///
-	/// Data sent now is taken to arrive half the path's minimum round trip later, so a path whose
-	/// queue delays it further delivers some bytes late but gives up none that were on time. A
-	/// stream a quiesce stopped is never given up.
-	///
-	/// Fails with [`Error::Closed`] once the stream was reset or is gone.
-	///
-	/// # Panics
-	/// - when [`Deadline::offset`] came from another stream
-	pub fn set_deadline(&mut self, deadline: Option<Deadline>) -> Result<(), Error> {
-		if let Some(offset) = deadline.and_then(|deadline| deadline.offset) {
-			self.own(offset);
-		}
+	fn reset_to(&mut self, offset: u64, error_code: VarInt) -> Result<(), Error> {
+		let ahead = self.state.reset_ahead();
 		let max_data = self.state.max_send_data(self.id);
 		let stream = StreamsState::send_mut(&mut self.state.send, self.id, max_data)?;
 		if stream.is_reset() {
+			// Redundant reset call
 			return Err(Error::Closed);
-		}
-		if let Some(prior) = &stream.deadline {
-			self.state.pending.forget(prior.at, self.id);
-		}
-		if let Some(deadline) = &deadline
-			&& stream.is_pending()
-		{
-			self.state.pending.expect(deadline.at, self.id);
-			// It may already be late
-			self.state.waits.wake_transmit();
-		}
-		stream.deadline = deadline.map(Box::new);
-		Ok(())
-	}
-
-	/// Give the stream up at its deadline if it still has data to send, returning whether it did
-	///
-	/// Nothing is late about a bare FIN, which tells a peer holding every byte so.
-	pub(super) fn expire(&mut self) -> bool {
-		let Some(Some(stream)) = self.state.send.get_mut(&self.id) else {
-			return false;
-		};
-		if !stream.pending.has_unsent_data() || matches!(stream.stopped, Some(Stop::Quiesce(_))) {
-			return false;
-		}
-		let Some(deadline) = stream.deadline.as_deref().copied() else {
-			return false;
-		};
-		self.reset_to(deadline.offset.map_or(0, u64::from), deadline.code, true)
-			.is_ok()
-	}
-
-	/// Reset the stream, keeping what was written before `offset` reliable: its writer, or if
-	/// `expired` its deadline, which outlives [`Self::release`]
-	fn reset_to(&mut self, offset: u64, error_code: VarInt, expired: bool) -> Result<(), Error> {
-		let ahead = self.state.reset_ahead();
-		let stream = match expired {
-			true => self.state.send.get_mut(&self.id).and_then(Option::as_deref_mut),
-			false => {
-				let max_data = self.state.max_send_data(self.id);
-				Some(StreamsState::send_mut(&mut self.state.send, self.id, max_data)?)
-			}
-		};
-		// None or a redundant reset
-		let Some(stream) = stream.filter(|stream| !stream.is_reset()) else {
-			return Err(Error::Closed);
-		};
-		if expired {
-			// The writer sees why, unless the peer stopped it first
-			stream.stopped.get_or_insert(Stop::Deadline(error_code));
-		}
-		if let Some(deadline) = stream.deadline.take() {
-			self.state.pending.forget(deadline.at, self.id);
 		}
 		// An offset is minted from what was written, which only grows until a reset.
 		debug_assert!(offset <= stream.offset(), "reset past the data written");
@@ -956,8 +871,8 @@ impl<'a> Stream<'a> {
 			// writer's own reset asks.
 			Some(Stop::Quiesce(_)) => stream.offset(),
 			// A plain RESET_STREAM lets the peer discard even acknowledged bytes.
-			Some(Stop::Deadline(_)) | None if self.state.peer_reset_stream_at => offset,
-			Some(Stop::Deadline(_)) | None => 0,
+			None if self.state.peer_reset_stream_at => offset,
+			None => 0,
 		};
 
 		// Restore the portion of the send window consumed by the data that we aren't about to
@@ -1066,32 +981,12 @@ impl From<Offset> for u64 {
 	}
 }
 
-/// When an outgoing stream is given up, and the reset that does so; see [`Stream::set_deadline`]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Deadline {
-	/// When data stops being worth anything to the peer: what would arrive later is not sent
-	pub at: Instant,
-	/// The code of the reset, which the stream's writer also sees it stopped with
-	pub code: VarInt,
-	/// The end of the prefix the reset still delivers, as [`Stream::reset_at`] does, or `None` to
-	/// keep nothing
-	pub offset: Option<Offset>,
-}
-
-impl Deadline {
-	/// Give the stream up once its data can't arrive by `at`, resetting it with `code`
-	pub fn new(at: Instant, code: VarInt) -> Self {
-		Self { at, code, offset: None }
-	}
-}
-
 /// How an outgoing stream ended
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum End {
 	/// Finished, and the peer acknowledged every byte
 	Finished,
-	/// The peer asked us to stop sending, with its code, or the stream's deadline reset it
+	/// The peer asked us to stop sending, with its code
 	Stopped(VarInt),
 	/// Reset by us, with our code
 	Reset(VarInt),
@@ -1176,8 +1071,7 @@ impl Group {
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
-	/// The stream was stopped with this code: by the peer's STOP_SENDING, by a quiesce, or by its
-	/// [`Deadline`]
+	/// The stream was stopped with this code: by the peer's STOP_SENDING, or by a quiesce
 	#[error("stopped: {0}")]
 	Stopped(VarInt),
 	/// The stream was finished, reset, or released, or was never opened

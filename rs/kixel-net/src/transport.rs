@@ -308,11 +308,6 @@ pub trait Metrics {
 		None
 	}
 
-	/// The smallest round-trip time measured: what the path takes with its queues empty.
-	fn min_rtt(&self) -> Option<Duration> {
-		None
-	}
-
 	/// Estimated available send bandwidth.
 	fn estimated_send_rate(&self) -> Option<crate::Rate> {
 		None
@@ -443,7 +438,6 @@ pub mod poll {
 	use std::collections::VecDeque;
 
 	use super::{Error, Metrics, Untracked};
-	use crate::clock::Instant;
 	use bytes::{Buf, Bytes, BytesMut};
 
 	/// A transport session, shared by reference between the tasks that use it.
@@ -516,20 +510,6 @@ pub mod poll {
 			payload: Bytes,
 			options: SendOptions<'_, <Self::SendStream as SendStream>::Group>,
 		) -> Result<(), Self::Error>;
-
-		/// Send a datagram like [`send_datagram`](Self::send_datagram), dropping it unsent once it
-		/// could no longer reach the peer by `deadline`.
-		///
-		/// The default ignores `deadline`, for a transport that keeps no queue to drop it from.
-		fn send_datagram_by(
-			&self,
-			payload: Bytes,
-			options: SendOptions<'_, <Self::SendStream as SendStream>::Group>,
-			deadline: Instant,
-		) -> Result<(), Self::Error> {
-			let _ = deadline;
-			self.send_datagram(payload, options)
-		}
 
 		/// Poll for a datagram from the network.
 		fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Self::Error>>;
@@ -792,15 +772,6 @@ pub mod poll {
 			(**self).send_datagram(payload, options)
 		}
 
-		fn send_datagram_by(
-			&self,
-			payload: Bytes,
-			options: SendOptions<'_, <Self::SendStream as SendStream>::Group>,
-			deadline: Instant,
-		) -> Result<(), Self::Error> {
-			(**self).send_datagram_by(payload, options, deadline)
-		}
-
 		fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Self::Error>> {
 			(**self).poll_recv_datagram(waiter)
 		}
@@ -933,27 +904,6 @@ pub mod poll {
 	impl SendGroup for Ungrouped {
 		fn set_priority(&mut self, _: i64) {
 			match *self {}
-		}
-	}
-
-	/// When an outgoing stream is given up, and the reset that does so; see
-	/// [`SendStream::set_deadline`].
-	#[derive(Debug)]
-	#[non_exhaustive]
-	pub struct Deadline<'a, O> {
-		/// When data stops being worth anything to the peer: what would arrive later is not sent.
-		pub at: Instant,
-		/// The code of the reset, which the writer also sees the stream stopped with.
-		pub code: u32,
-		/// The end of the prefix the reset still delivers, as [`SendStream::reset_at`] does, or
-		/// `None` to keep nothing.
-		pub offset: Option<&'a O>,
-	}
-
-	impl<O> Deadline<'_, O> {
-		/// Give the stream up once its data can't arrive by `at`, resetting it with `code`.
-		pub fn new(at: Instant, code: u32) -> Self {
-			Self { at, code, offset: None }
 		}
 	}
 
@@ -1094,23 +1044,6 @@ pub mod poll {
 		/// Otherwise the transport may reset immediately and discard the entire prefix.
 		/// Takes `&mut self` for the same reasons as [`reset`](Self::reset).
 		fn reset_at(&mut self, offset: &Self::Offset, code: u32);
-
-		/// Give the stream up once its data can't reach the peer in time, or with `None` never,
-		/// as every stream starts.
-		///
-		/// Until the deadline moves, the transport neither sends nor resends data it estimates
-		/// would arrive after [`Deadline::at`]. It resets the stream instead, and writes and
-		/// [`poll_closed`](Self::poll_closed) then fail with [`Deadline::code`] as their
-		/// [`stream_error`](Error::stream_error), as if the peer had stopped the stream. Data in
-		/// flight at the deadline may still arrive, so only its loss gives the stream up. It holds
-		/// after [`finish`](Self::finish) too.
-		///
-		/// Returns whether the transport gives late streams up. The default does not, so the
-		/// caller resets them itself.
-		fn set_deadline(&mut self, deadline: Option<Deadline<'_, Self::Offset>>) -> bool {
-			let _ = deadline;
-			false
-		}
 
 		/// Poll until the stream is closed by either side.
 		///

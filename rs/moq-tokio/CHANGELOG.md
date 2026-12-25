@@ -9,7 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `quic::driver::send::Stream::set_deadline` and `quic::driver::Connection::send_datagram_by`, and the same through WebTransport, give up what can't reach the peer in time, as moq-net asks for a group or datagram past its subscription's max delay.
 - `Client::link` reaches a server for a [`kixel_net::link`](https://docs.rs/kixel-net) (experimental `kixel-00-wip`), and `server::Config::link` takes them beside MoQ sessions, handed out by `Listener::accept_peer`, on QUIC, WebTransport, TCP, TLS, Unix sockets, and WebSocket. `Listener::accept` still returns MoQ sessions only, and turns links away.
 - `Client::with_link` runs a client's MoQ sessions over a link to every peer that takes one, beside the `link::Tunnels` its `link::Services` name. Any other peer gets the session alone.
 - `connection::Monitor::synced` resolves once a session serves and its peer has announced all it had at first, so whatever that connection replaces may go.

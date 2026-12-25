@@ -3647,12 +3647,13 @@ impl Switch {
 }
 
 impl Expiry for Switch {
-	fn judge(&self, _: Option<&crate::model::resume::Recover>, waiter: &kio::Waiter) -> Verdict {
+	fn is_expired(
+		&self,
+		_: Option<&crate::model::resume::Recover>,
+		waiter: &kio::Waiter,
+	) -> Option<std::time::Duration> {
 		waiter.register(&mut self.0.1.lock().unwrap());
-		match self.0.0.load(Ordering::Relaxed) {
-			true => Verdict::Stale(std::time::Duration::ZERO),
-			false => Verdict::Fresh(None),
-		}
+		self.0.0.load(Ordering::Relaxed).then_some(std::time::Duration::ZERO)
 	}
 
 	fn aged(
@@ -3661,7 +3662,7 @@ impl Expiry for Switch {
 		recover: Option<&crate::model::resume::Recover>,
 		waiter: &kio::Waiter,
 	) -> bool {
-		self.judge(recover, waiter).stale().is_some()
+		self.is_expired(recover, waiter).is_some()
 	}
 
 	fn for_replacement(&self, _: &crate::model::resume::Replacement) -> Arc<dyn Expiry> {

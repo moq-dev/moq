@@ -325,7 +325,7 @@ impl SendBuffer {
 		if end != range.end {
 			self.retransmits.insert(end..range.end);
 		}
-		#[cfg(any(test, feature = "_retransmits"))]
+		#[cfg(feature = "_retransmits")]
 		crate::sim::retransmitted(end - range.start);
 		(range.start..end, encode_length)
 	}

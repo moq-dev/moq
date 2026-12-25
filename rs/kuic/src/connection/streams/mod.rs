@@ -3,7 +3,7 @@ use std::{mem, task::Poll};
 use tracing::trace;
 
 use super::spaces::{Retransmits, ThinRetransmits};
-use crate::{Dir, Instant, StreamId, connection::Error, frame};
+use crate::{Dir, StreamId, connection::Error, frame};
 
 mod lease;
 pub mod recv;
@@ -161,8 +161,7 @@ impl<'a> Streams<'a> {
 }
 
 impl StreamsState {
-	/// Queue a datagram scheduled by `options`, within `budget` bytes of queued datagrams, to be
-	/// given up once it can't reach the peer by `deadline`.
+	/// Queue a datagram scheduled by `options`, within `budget` bytes of queued datagrams.
 	///
 	/// Returns whether it stayed queued rather than being evicted itself.
 	///
@@ -172,14 +171,13 @@ impl StreamsState {
 		&mut self,
 		datagram: frame::OutgoingDatagram,
 		options: send::Options<'_>,
-		deadline: Option<Instant>,
 		budget: usize,
 	) -> bool {
 		let group = options.group.map(|g| g.index(self.tag));
 		let frame = datagram.size();
 		self.waits.wake_transmit();
 		self.pending
-			.push_datagram(group, options.priority, datagram, frame, deadline, budget)
+			.push_datagram(group, options.priority, datagram, frame, budget)
 	}
 
 	/// Drop queued datagrams with a payload over `max_payload` bytes, returning whether any was.

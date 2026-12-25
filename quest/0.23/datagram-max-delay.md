@@ -71,6 +71,7 @@ Public API: additive `max_delay()` / `set_max_delay(Option<Duration>)` on `moq_n
 ## Required
 
 - [Add moq-lite-08-wip and enable kixel-00-wip by default in moq-relay](/quest/0.23/kixel-net/lite-08-and-defaults.md) - introduces the `moq-lite-08-wip` wire version and Kixel link data-plane framing where `DATAGRAMS` and `DATAGRAMS_UPDATE` carry `Max Delay`
+- [Per-stream and per-datagram deadlines](/quest/0.22.x/quic-deadline.md) - brings back `DatagramTerms`, `DatagramSend::deadline` and `send_datagram_by`, which this quest feeds from `DATAGRAMS` `Max Delay`; [#13507](https://github.com/moq-dev/moq/pull/13507) added them and was reverted, and the `publisher.rs` lines cited above are from before the revert
 
 ## Closes
 
@@ -81,4 +82,3 @@ Public API: additive `max_delay()` / `set_max_delay(Option<Duration>)` on `moq_n
 - [Remove wire Min Age, rename subscriber Max Age to Max Delay, and replace Delay with Delivery](/quest/0.23/remove-wire-min-age.md) - renames subscriber `Max Age` to `Max Delay` on `moq-lite-08-wip` `SUBSCRIBE` and `Anchor::Live`
 - [Ship shared-.wasm crate family and retire the JS protocol port](/quest/0.23/rust2-wasm/retire-js-protocol-port.md) - may retire hand-written `js/net` before this quest runs
 - [Retire the hand-written libmoq crate](/quest/0.24/c-retire.md) - freezes `libmoq` to bug fixes only
-- [Give up stream and datagram data that would arrive past its deadline](https://github.com/moq-dev/moq/pull/13507) - added `DatagramSend::deadline` and `send_datagram_by` that this quest feeds from `DATAGRAMS` `Max Delay`

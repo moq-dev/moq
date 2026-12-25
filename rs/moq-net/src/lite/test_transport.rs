@@ -67,8 +67,6 @@ pub struct Log {
 	pub datagrams: Arc<Mutex<Vec<bytes::Bytes>>>,
 	/// The send group and priority each datagram was sent with, beside [`Self::datagrams`].
 	datagram_ranks: Arc<Mutex<Vec<Rank>>>,
-	/// When each datagram is dropped unsent, beside [`Self::datagrams`].
-	datagram_deadlines: Arc<Mutex<Vec<Option<crate::clock::Instant>>>>,
 	pub writes: Arc<Mutex<Vec<u8>>>,
 	/// Buffer lengths offered to a single transport write, before any partial acceptance.
 	pub offers: Arc<Mutex<Vec<(usize, bool)>>>,
@@ -96,19 +94,6 @@ pub struct Log {
 	/// transport cannot tell. Only an advance wakes a stream's delivery waiters, as a QUIC
 	/// acknowledgement does: it never wakes `poll_closed`. See [`Self::ack`].
 	acked: kio::Shared<Option<u64>>,
-	/// What each send stream was told of its deadline, in call order. See [`Self::deadlines`].
-	deadlines: Arc<Mutex<Deadlines>>,
-}
-
-type Deadlines = Vec<(usize, Option<Deadline>)>;
-
-/// A deadline a send stream was given, on a [`SinkSession::with_deadlines`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Deadline {
-	pub at: crate::clock::Instant,
-	pub code: u32,
-	/// The end of what its reset still delivers.
-	pub offset: Option<u64>,
 }
 
 /// One thing a send stream did, as recorded in [`Log::trail`].
@@ -168,12 +153,6 @@ impl Log {
 		self.trail.lock().unwrap().push((stream, sent));
 	}
 
-	/// The deadline each send stream was given, tagged with the stream's id. To have one give its
-	/// stream up, [stop](Self::stop_sends) it with the deadline's code: a writer sees the same.
-	pub fn deadlines(&self) -> Deadlines {
-		self.deadlines.lock().unwrap().clone()
-	}
-
 	pub fn resets(&self) -> Vec<u32> {
 		self.resets.lock().unwrap().clone()
 	}
@@ -217,19 +196,8 @@ impl Log {
 		self.datagram_ranks.lock().unwrap().clone()
 	}
 
-	/// The deadline of every datagram, or `None` for one sent without, in call order.
-	pub fn datagram_deadlines(&self) -> Vec<Option<crate::clock::Instant>> {
-		self.datagram_deadlines.lock().unwrap().clone()
-	}
-
-	fn record_datagram(
-		&self,
-		payload: bytes::Bytes,
-		options: poll::SendOptions<'_, SinkGroup>,
-		deadline: Option<crate::clock::Instant>,
-	) {
+	fn record_datagram(&self, payload: bytes::Bytes, options: poll::SendOptions<'_, SinkGroup>) {
 		self.datagrams.lock().unwrap().push(payload);
-		self.datagram_deadlines.lock().unwrap().push(deadline);
 		self.datagram_ranks
 			.lock()
 			.unwrap()
@@ -291,8 +259,6 @@ pub struct SinkSend {
 	stopped: Option<u32>,
 	/// The send group the stream joined.
 	group: Option<usize>,
-	/// Whether it gives itself up at its deadline.
-	deadlines: bool,
 }
 
 /// A send group of a [`SinkSession::with_groups`], recording its moves in the [`Log`].
@@ -343,7 +309,6 @@ impl SinkSend {
 			unacked_fin: false,
 			stopped: None,
 			group: None,
-			deadlines: false,
 		}
 	}
 
@@ -369,7 +334,6 @@ impl SinkSend {
 			unacked_fin: false,
 			stopped: None,
 			group: None,
-			deadlines: false,
 		}
 	}
 }
@@ -488,19 +452,6 @@ impl poll::SendStream for SinkSend {
 	fn reset_at(&mut self, offset: &u64, code: u32) {
 		self.log.resets.lock().unwrap().push(code);
 		self.log.record(self.id, Sent::ResetAt { offset: *offset, code });
-	}
-
-	/// Recorded where it is taken, only for a test to act on.
-	fn set_deadline(&mut self, deadline: Option<poll::Deadline<'_, u64>>) -> bool {
-		if self.deadlines {
-			let deadline = deadline.map(|deadline| Deadline {
-				at: deadline.at,
-				code: deadline.code,
-				offset: deadline.offset.copied(),
-			});
-			self.log.deadlines.lock().unwrap().push((self.id, deadline));
-		}
-		self.deadlines
 	}
 
 	fn poll_closed(&self, _waiter: &kio::Waiter) -> Poll<Result<(), Self::Error>> {
@@ -684,7 +635,7 @@ impl poll::Session for DeadStreamSession {
 		payload: bytes::Bytes,
 		options: poll::SendOptions<'_, SinkGroup>,
 	) -> Result<(), Self::Error> {
-		self.log.record_datagram(payload, options, None);
+		self.log.record_datagram(payload, options);
 		Ok(())
 	}
 
@@ -756,8 +707,6 @@ pub struct SinkSession {
 	receive_window: Arc<Mutex<Option<crate::transport::ReceiveWindow>>>,
 	/// Set by [`Self::with_plain_reset`].
 	plain_reset: bool,
-	/// Set by [`Self::with_deadlines`].
-	deadlines: bool,
 }
 
 impl SinkSession {
@@ -772,12 +721,6 @@ impl SinkSession {
 	/// unread prefix; otherwise every reset is reliable.
 	pub fn with_plain_reset(mut self) -> Self {
 		self.plain_reset = true;
-		self
-	}
-
-	/// Take each unidirectional stream's deadline, as native QUIC does, recording it in the log.
-	pub fn with_deadlines(mut self) -> Self {
-		self.deadlines = true;
 		self
 	}
 
@@ -951,7 +894,6 @@ impl poll::Session for SinkSession {
 		};
 		send.unacked_fin = self.unacked_fin;
 		send.stopped = self.stopped_unis;
-		send.deadlines = self.deadlines;
 		Poll::Ready(Ok(send.opened(options)))
 	}
 
@@ -964,17 +906,7 @@ impl poll::Session for SinkSession {
 		payload: bytes::Bytes,
 		options: poll::SendOptions<'_, SinkGroup>,
 	) -> Result<(), Self::Error> {
-		self.log.record_datagram(payload, options, None);
-		Ok(())
-	}
-
-	fn send_datagram_by(
-		&self,
-		payload: bytes::Bytes,
-		options: poll::SendOptions<'_, SinkGroup>,
-		deadline: crate::clock::Instant,
-	) -> Result<(), Self::Error> {
-		self.log.record_datagram(payload, options, Some(deadline));
+		self.log.record_datagram(payload, options);
 		Ok(())
 	}
 
@@ -1034,7 +966,6 @@ impl poll::Session for SinkSession {
 pub struct SinkStats {
 	pub estimated_send_rate: Option<u64>,
 	pub rtt: Option<std::time::Duration>,
-	pub min_rtt: Option<std::time::Duration>,
 }
 
 impl SinkStats {
@@ -1049,12 +980,6 @@ impl SinkStats {
 		self.rtt = Some(rtt);
 		self
 	}
-
-	/// Report the smallest round-trip time.
-	pub fn with_min_rtt(mut self, rtt: std::time::Duration) -> Self {
-		self.min_rtt = Some(rtt);
-		self
-	}
 }
 
 impl crate::transport::Metrics for SinkStats {
@@ -1064,10 +989,6 @@ impl crate::transport::Metrics for SinkStats {
 
 	fn rtt(&self) -> Option<std::time::Duration> {
 		self.rtt
-	}
-
-	fn min_rtt(&self) -> Option<std::time::Duration> {
-		self.min_rtt
 	}
 }
 
@@ -1513,7 +1434,7 @@ impl poll::Session for ScriptedSession {
 		payload: bytes::Bytes,
 		options: poll::SendOptions<'_, SinkGroup>,
 	) -> Result<(), Self::Error> {
-		self.log.record_datagram(payload, options, None);
+		self.log.record_datagram(payload, options);
 		Ok(())
 	}
 

@@ -267,12 +267,10 @@ impl BandwidthProbe {
 		self.pacing.on_transmit(size);
 	}
 
-	/// Fill the packet in `buf` up to `max_size`, which reaches the peer at `arrival`, with STREAM
-	/// frames resending the data in flight in `packets`, taking whole packets' frames from the
-	/// cursor on and wrapping around once
+	/// Fill the packet in `buf` up to `max_size` with STREAM frames resending the data in flight
+	/// in `packets`, taking whole packets' frames from the cursor on and wrapping around once
 	pub(super) fn write(
 		&mut self,
-		arrival: Instant,
 		packets: &SentPackets,
 		streams: &StreamsState,
 		buf: &mut Vec<u8>,
@@ -283,7 +281,7 @@ impl BandwidthProbe {
 			if buf.len() + frame::Stream::SIZE_BOUND >= max_size {
 				break;
 			}
-			streams.write_duplicates(arrival, buf, max_size, &packet.stream_frames, &mut written);
+			streams.write_duplicates(buf, max_size, &packet.stream_frames, &mut written);
 			self.cursor = pn + 1;
 		}
 		written
@@ -318,7 +316,7 @@ impl<R: Route> Conn<R> {
 		let Some(inflight) = metrics.probe_inflight else {
 			return Ready::Idle;
 		};
-		if !self.find_bandwidth_probe_source(now, path) {
+		if !self.find_bandwidth_probe_source(path) {
 			return Ready::Idle;
 		}
 		// The packet that reaches the bound may cross it. Holding each one under it would leave a
@@ -350,17 +348,16 @@ impl<R: Route> Conn<R> {
 		Ready::Send
 	}
 
-	/// Move the cursor to the next in-flight packet on `path` holding STREAM data to resend now,
+	/// Move the cursor to the next in-flight packet on `path` holding STREAM data to resend,
 	/// returning whether there is one
-	fn find_bandwidth_probe_source(&mut self, now: Instant, path: R::Path) -> bool {
-		let arrival = self.paths[path].data.rtt.arrival(now);
+	fn find_bandwidth_probe_source(&mut self, path: R::Path) -> bool {
 		let space = &self.paths[path].spaces[SpaceId::Data];
 		let probe = &mut self.bandwidth_probe;
 		let found = sources(&space.sent_packets, probe.floor, probe.cursor).find(|(_, packet)| {
 			packet
 				.stream_frames
 				.iter()
-				.any(|frame| self.streams.can_duplicate(frame, arrival))
+				.any(|frame| self.streams.can_duplicate(frame))
 		});
 		match found {
 			Some((pn, _)) => probe.cursor = pn,

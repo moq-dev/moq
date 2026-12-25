@@ -274,7 +274,6 @@ impl<P: Copy> PacketBuilder<P> {
 		if size != 0 {
 			if ack_eliciting {
 				p.spaces[space_id].time_of_last_ack_eliciting_packet = Some(now);
-				p.tail_probe = sent.tail_probe;
 				if space_id == SpaceId::Data {
 					p.heard_since_sent = false;
 					p.route.on_sent(now);

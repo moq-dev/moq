@@ -16,11 +16,7 @@
 //! Queued datagrams share one byte budget. When it overflows, the lowest-priority group
 //! gives up its oldest datagram, with ungrouped datagrams protected until no group holds any.
 //!
-//! A queued stream or datagram may have a deadline, past which [`Schedule::pop_late`] hands it
-//! back to be given up, wherever in line it waits.
-//!
-//! Self-contained (std, slab, and kio's clock only) so the scheduler benchmark can compile it from
-//! source.
+//! Self-contained (std and slab only) so the scheduler benchmark can compile it from source.
 
 use std::{
 	cmp::Reverse,
@@ -28,7 +24,6 @@ use std::{
 	ops::Bound,
 };
 
-use kio::clock::Instant;
 use slab::Slab;
 
 /// Bytes a group may send per turn of its round robin before it yields.
@@ -177,22 +172,6 @@ struct Ring {
 /// group's priority, its oldest datagram, and the group.
 type Victim = (bool, i64, Reverse<u64>, Option<usize>);
 
-/// What a deadline is for: a stream, or a datagram by its queue's group and its counter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Due<K> {
-	Stream(K),
-	Datagram(Option<usize>, u64),
-}
-
-/// What [`Schedule::pop_late`] found past its deadline.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Late<K, D> {
-	/// A stream, which keeps its place if it is queued.
-	Stream(K),
-	/// A datagram, out of the schedule.
-	Datagram(D),
-}
-
 /// Every stream and datagram with data to send, in the order to send it.
 #[derive(Debug)]
 pub(super) struct Schedule<K, D> {
@@ -215,12 +194,6 @@ pub(super) struct Schedule<K, D> {
 	streams: usize,
 	/// Datagrams [`Self::defer_datagram`] took out of line until [`Self::restore`].
 	deferred: Vec<(Option<usize>, Key, Item<K, D>)>,
-	/// The deadlines of the queued datagrams, and of the streams [`Self::expect`] named, earliest
-	/// first.
-	deadlines: BTreeSet<(Instant, Due<K>)>,
-	/// The deadline of each queued datagram that has one, by its counter. Apart from the datagrams,
-	/// so those without one don't pay for it.
-	expiries: BTreeMap<u64, Instant>,
 	/// How many groups some stream names at each priority, counted only once admission first
 	/// asks, as a connection short of send credit does, so the rest never pay for it.
 	#[expect(
@@ -232,7 +205,7 @@ pub(super) struct Schedule<K, D> {
 	grouped: u32,
 }
 
-impl<K: Copy + Ord, D> Schedule<K, D> {
+impl<K: Copy, D> Schedule<K, D> {
 	pub(super) fn new() -> Self {
 		Self {
 			ungrouped: Queue::new(),
@@ -245,8 +218,6 @@ impl<K: Copy + Ord, D> Schedule<K, D> {
 			frames: BTreeMap::new(),
 			streams: 0,
 			deferred: Vec::new(),
-			deadlines: BTreeSet::new(),
-			expiries: BTreeMap::new(),
 			member_levels: None,
 			grouped: 0,
 		}
@@ -447,49 +418,9 @@ impl<K: Copy + Ord, D> Schedule<K, D> {
 		self.deactivate(slot.group);
 	}
 
-	/// Whether anything queued has a deadline.
-	#[inline]
-	pub(super) fn has_deadlines(&self) -> bool {
-		!self.deadlines.is_empty()
-	}
-
-	/// The earliest deadline of anything queued.
-	#[inline]
-	pub(super) fn next_deadline(&self) -> Option<Instant> {
-		self.deadlines.first().map(|&(deadline, _)| deadline)
-	}
-
-	/// Hand stream `id` back from [`Self::pop_late`] once it is past `deadline`, unless
-	/// [`Self::forget`] withdraws that. Naming it twice changes nothing.
-	pub(super) fn expect(&mut self, deadline: Instant, id: K) {
-		self.deadlines.insert((deadline, Due::Stream(id)));
-	}
-
-	/// Withdraw what [`Self::expect`] said of stream `id`, if it still holds.
-	pub(super) fn forget(&mut self, deadline: Instant, id: K) {
-		self.deadlines.remove(&(deadline, Due::Stream(id)));
-	}
-
-	/// Take the earliest deadline before `arrival`, when what is sent now reaches the peer, with
-	/// what missed it. A datagram leaves the schedule, sending nothing and charging its group
-	/// nothing.
-	pub(super) fn pop_late(&mut self, arrival: Instant) -> Option<Late<K, D>> {
-		let &(deadline, due) = self.deadlines.first()?;
-		if deadline >= arrival {
-			return None;
-		}
-		Some(match due {
-			Due::Stream(id) => {
-				self.deadlines.pop_first();
-				Late::Stream(id)
-			}
-			Due::Datagram(group, recency) => Late::Datagram(self.remove_datagram(group, recency)),
-		})
-	}
-
 	/// Queue a datagram in `group`, or ungrouped, at `order` among that queue's streams and
-	/// datagrams, until `deadline` if it has one. Its `frame` bytes are what it sends and holds of
-	/// the `budget` every queued datagram shares.
+	/// datagrams. Its `frame` bytes are what it sends and holds of the `budget` every queued
+	/// datagram shares.
 	///
 	/// Returns whether it stayed queued: an overflowing budget evicts the oldest datagram
 	/// of its lowest-priority group, including this one if it is the victim.
@@ -499,7 +430,6 @@ impl<K: Copy + Ord, D> Schedule<K, D> {
 		order: i64,
 		datagram: D,
 		frame: usize,
-		deadline: Option<Instant>,
 		budget: usize,
 	) -> bool {
 		if let Some(group) = group {
@@ -514,10 +444,6 @@ impl<K: Copy + Ord, D> Schedule<K, D> {
 			.items
 			.insert((order, true, recency), Item::Datagram(datagram, frame));
 		queue.datagrams.insert(recency, order);
-		if let Some(deadline) = deadline {
-			self.expiries.insert(recency, deadline);
-			self.deadlines.insert((deadline, Due::Datagram(group, recency)));
-		}
 		self.datagram_bytes += frame;
 		*self.frames.entry(frame).or_default() += 1;
 		self.index(group);
@@ -693,9 +619,6 @@ impl<K: Copy + Ord, D> Schedule<K, D> {
 	fn remove_datagram(&mut self, group: Option<usize>, recency: u64) -> D {
 		self.unindex(group);
 		let (datagram, frame) = self.queue(group).take_datagram(recency);
-		if let Some(deadline) = self.expiries.remove(&recency) {
-			self.deadlines.remove(&(deadline, Due::Datagram(group, recency)));
-		}
 		self.datagram_bytes -= frame;
 		if let btree_map::Entry::Occupied(mut count) = self.frames.entry(frame) {
 			*count.get_mut() -= 1;
@@ -913,9 +836,7 @@ mod tests {
 		fn datagram(&mut self, group: Option<usize>, order: i64, bytes: usize, budget: usize) -> (u64, bool) {
 			let id = self.next;
 			self.next += 1;
-			let queued = self
-				.schedule
-				.push_datagram(group, order, (id, bytes), bytes, None, budget);
+			let queued = self.schedule.push_datagram(group, order, (id, bytes), bytes, budget);
 			(id, queued)
 		}
 
@@ -1167,37 +1088,6 @@ mod tests {
 		assert!(!sim.schedule.can_send(999));
 		assert!(sim.schedule.can_send(1000));
 		assert_eq!(sim.drain(), [large]);
-	}
-
-	/// What is past its deadline comes back earliest first from wherever it waits, and a datagram
-	/// that left in any way takes its deadline along
-	#[test]
-	fn late_items_come_back_from_anywhere() {
-		let at = |ms| Instant::ZERO.saturating_add(std::time::Duration::from_millis(ms));
-		let mut sim = Sim::new();
-		let group = sim.schedule.open_group(0);
-		let front = sim.datagram(Some(group), 9, 100, usize::MAX).0;
-		let stream = sim.stream(Some(group), 5, 100);
-		sim.schedule.expect(at(20), stream);
-		for (id, group, deadline) in [(100, Some(group), 30), (101, Some(group), 10), (102, None, 40)] {
-			let deadline = Some(at(deadline));
-			assert!(
-				sim.schedule
-					.push_datagram(group, 0, (id, 100), 100, deadline, usize::MAX)
-			);
-		}
-
-		assert_eq!(sim.schedule.next_deadline(), Some(at(10)));
-		assert_eq!(sim.schedule.pop_late(at(10)), None, "just in time");
-		assert_eq!(sim.schedule.pop_late(at(21)), Some(Late::Datagram((101, 100))));
-		assert_eq!(sim.schedule.pop_late(at(21)), Some(Late::Stream(stream)));
-		assert_eq!(sim.schedule.pop_late(at(21)), None);
-		assert_eq!(sim.schedule.datagram_bytes(), 300);
-
-		// The stream keeps its place for its owner to take out, and what is sent is never late
-		assert_eq!(sim.drain(), [102, front, stream, 100]);
-		assert!(!sim.schedule.has_deadlines());
-		assert!(sim.schedule.is_clean());
 	}
 
 	#[test]

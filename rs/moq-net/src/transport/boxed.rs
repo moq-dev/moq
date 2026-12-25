@@ -14,7 +14,7 @@ use std::task::{Poll, ready};
 use bytes::{Buf, Bytes};
 
 use super::open::{self, Dir, Open};
-use super::poll::{self, Deadline, SendOptions};
+use super::poll::{self, SendOptions};
 use super::{Address, CloseKind, Limits, LimitsError, Liveness, Probe, ReceiveWindow, Wire};
 
 /// A boxed [`poll::Boxable`] session, shared by every task that uses it.
@@ -444,26 +444,11 @@ enum Sender {
 struct Held {
 	stream: Box<dyn ErasedSend>,
 	floor: Option<Offset>,
-	due: Option<Due>,
-}
-
-/// A deadline its transport was asked to give a stream up at.
-#[derive(Clone, Copy)]
-struct Due {
-	at: kio::clock::Instant,
-	/// The code of the reset.
-	code: u32,
-	/// Whether the transport does.
-	taken: bool,
 }
 
 impl Held {
 	fn new(stream: Box<dyn ErasedSend>) -> Self {
-		Self {
-			stream,
-			floor: None,
-			due: None,
-		}
+		Self { stream, floor: None }
 	}
 
 	/// A FIN adds no bytes to the offset, so this can precede its acknowledgment.
@@ -481,25 +466,6 @@ impl Held {
 			Some(floor) => self.stream.reset_at(floor, code),
 			None => self.stream.reset(code),
 		}
-	}
-
-	/// Deliver what was written so far whatever resets the stream, its deadline included.
-	fn hold(&mut self) {
-		self.floor = Some(self.stream.offset());
-		if let Some(due) = self.due {
-			self.set_deadline(Some((due.at, due.code)));
-		}
-	}
-
-	/// Have the transport reset the stream as [`Self::reset`] does once it can't arrive in time.
-	fn set_deadline(&mut self, deadline: Option<(kio::clock::Instant, u32)>) -> bool {
-		let taken = self.stream.set_deadline(deadline.map(|(at, code)| {
-			let mut deadline = Deadline::new(at, code);
-			deadline.offset = self.floor.as_ref();
-			deadline
-		}));
-		self.due = deadline.map(|(at, code)| Due { at, code, taken });
-		taken
 	}
 }
 
@@ -551,7 +517,7 @@ impl SendStream {
 	/// From now on, every reset of the stream, a preemption included, still delivers the bytes
 	/// written so far. Dropping it unreset leaves that to the transport's own drop.
 	pub(crate) fn hold(&mut self) {
-		self.with(Held::hold);
+		self.with(|held| held.floor = Some(held.stream.offset()));
 	}
 
 	/// Whether [`Self::hold`] marked the bytes every later reset still delivers.
@@ -565,31 +531,6 @@ impl SendStream {
 			held.floor
 				.as_ref()
 				.is_some_and(|floor| matches!(held.stream.poll_acked(&kio::Waiter::noop(), floor), Poll::Ready(Ok(()))))
-		})
-	}
-
-	/// Have the transport give the stream up with `code` once what it has yet to send can't
-	/// arrive by `at`, never for `None`, still delivering what is [held](Self::hold). Returns
-	/// whether it does. Asking again for the same costs no call to the transport.
-	pub(crate) fn expire_at(&mut self, at: Option<kio::clock::Instant>, code: u32) -> bool {
-		self.with(|held| match held.due {
-			Some(due) if at == Some(due.at) && code == due.code => due.taken,
-			None if at.is_none() => false,
-			_ => held.set_deadline(at.map(|at| (at, code))),
-		})
-	}
-
-	/// Whether the transport gave the stream up at the deadline [`Self::expire_at`] set. A peer
-	/// that stopped it with the same code looks no different.
-	pub(crate) fn given_up(&self) -> bool {
-		self.read(|held| {
-			let Some(due) = held.due.filter(|due| due.taken) else {
-				return false;
-			};
-			match held.stream.poll_closed(&kio::Waiter::noop()) {
-				Poll::Ready(Err(err)) => super::Error::stream_error(&err) == Some(due.code),
-				_ => false,
-			}
 		})
 	}
 
@@ -928,7 +869,6 @@ pub(crate) struct Metrics {
 	packets_received: Option<u64>,
 	packets_lost: Option<u64>,
 	rtt: Option<std::time::Duration>,
-	min_rtt: Option<std::time::Duration>,
 	estimated_send_rate: Option<crate::bandwidth::Rate>,
 	streams_evicted: Option<u64>,
 }
@@ -941,7 +881,6 @@ impl Metrics {
 			packets_received: metrics.packets_received(),
 			packets_lost: metrics.packets_lost(),
 			rtt: metrics.rtt(),
-			min_rtt: metrics.min_rtt(),
 			estimated_send_rate: metrics.estimated_send_rate(),
 			streams_evicted: metrics.streams_evicted(),
 		}
@@ -964,9 +903,6 @@ impl super::Metrics for Metrics {
 	fn rtt(&self) -> Option<std::time::Duration> {
 		self.rtt
 	}
-	fn min_rtt(&self) -> Option<std::time::Duration> {
-		self.min_rtt
-	}
 	fn estimated_send_rate(&self) -> Option<crate::bandwidth::Rate> {
 		self.estimated_send_rate
 	}
@@ -987,12 +923,6 @@ pub(super) trait ErasedSession: Send + Sync {
 	) -> Poll<Result<(SendStream, RecvStream), Error>>;
 	fn send_group(&self, priority: i64) -> Option<Group>;
 	fn send_datagram(&self, payload: Bytes, options: SendOptions<'_, Group>) -> Result<(), Error>;
-	fn send_datagram_by(
-		&self,
-		payload: Bytes,
-		options: SendOptions<'_, Group>,
-		deadline: kio::clock::Instant,
-	) -> Result<(), Error>;
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Error>>;
 	fn max_datagram_size(&self) -> usize;
 	fn protocol(&self) -> Option<&str>;
@@ -1025,7 +955,6 @@ trait ErasedSend: Send + Sync {
 	fn finish(&mut self) -> Result<(), Error>;
 	fn reset(&mut self, code: u32);
 	fn reset_at(&mut self, offset: &Offset, code: u32);
-	fn set_deadline(&mut self, deadline: Option<Deadline<'_, Offset>>) -> bool;
 	fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Result<(), Error>>;
 	fn offset(&self) -> Offset;
 	fn poll_acked(&self, waiter: &kio::Waiter, offset: &Offset) -> Poll<Result<(), Error>>;
@@ -1114,15 +1043,6 @@ impl<S: poll::Boxable> ErasedSession for S {
 
 	fn send_datagram(&self, payload: Bytes, options: SendOptions<'_, Group>) -> Result<(), Error> {
 		poll::Session::send_datagram(self, payload, unbox::<GroupOf<S>>(options)).map_err(Error::new)
-	}
-
-	fn send_datagram_by(
-		&self,
-		payload: Bytes,
-		options: SendOptions<'_, Group>,
-		deadline: kio::clock::Instant,
-	) -> Result<(), Error> {
-		poll::Session::send_datagram_by(self, payload, unbox::<GroupOf<S>>(options), deadline).map_err(Error::new)
 	}
 
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Error>> {
@@ -1238,17 +1158,6 @@ impl<T: poll::SendStream<Group: Send + Sync, Offset: Send + Sync> + Send + Sync>
 
 	fn reset_at(&mut self, offset: &Offset, code: u32) {
 		poll::SendStream::reset_at(self, own_offset::<T>(offset), code)
-	}
-
-	fn set_deadline(&mut self, deadline: Option<Deadline<'_, Offset>>) -> bool {
-		poll::SendStream::set_deadline(
-			self,
-			deadline.map(|erased| {
-				let mut deadline = Deadline::new(erased.at, erased.code);
-				deadline.offset = erased.offset.map(own_offset::<T>);
-				deadline
-			}),
-		)
 	}
 
 	fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
@@ -1454,15 +1363,6 @@ impl poll::Session for Session {
 		self.inner.session.send_datagram(payload, options)
 	}
 
-	fn send_datagram_by(
-		&self,
-		payload: Bytes,
-		options: SendOptions<'_, Group>,
-		deadline: kio::clock::Instant,
-	) -> Result<(), Error> {
-		self.inner.session.send_datagram_by(payload, options, deadline)
-	}
-
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Error>> {
 		self.inner.session.poll_recv_datagram(waiter)
 	}
@@ -1586,12 +1486,6 @@ impl poll::SendStream for SendStream {
 
 	fn reset_at(&mut self, offset: &Offset, code: u32) {
 		let _ = self.end(|held| held.stream.reset_at(offset, code));
-	}
-
-	/// The transport's reset keeps what [`Self::hold`] marked, as [`Self::reset`] does, so any
-	/// offset asked for is dropped.
-	fn set_deadline(&mut self, deadline: Option<Deadline<'_, Offset>>) -> bool {
-		self.with(|held| held.set_deadline(deadline.map(|deadline| (deadline.at, deadline.code))))
 	}
 
 	fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {

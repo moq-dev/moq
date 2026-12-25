@@ -117,7 +117,7 @@ impl ConnectionTag {
 		Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
 	}
 }
-pub use stats::{CreditStats, DeadlineStats, FrameStats, HeldStats, PathStats, SendCreditStats, Stats, UdpStats};
+pub use stats::{CreditStats, FrameStats, HeldStats, PathStats, SendCreditStats, Stats, UdpStats};
 
 pub(crate) mod streams;
 pub use streams::Streams;
@@ -463,13 +463,7 @@ impl<R: Route> Conn<R> {
 				(next, at) => next.or(at),
 			});
 		let probe = self.bandwidth_probe.poll_timeout().filter(|_| !self.state.is_closed());
-		// What is blocked is given up on time even if nothing else happens
-		let late = match self.state.is_closed() {
-			true => None,
-			false => self.streams.next_deadline(),
-		}
-		.map(|deadline| self.paths[R::data_path(self)].data.rtt.late(deadline));
-		[self.timers.next_timeout(), paths, credit, probe, late]
+		[self.timers.next_timeout(), paths, credit, probe]
 			.into_iter()
 			.flatten()
 			.min()
@@ -652,9 +646,6 @@ impl<R: Route> Conn<R> {
 		buf: &mut Vec<u8>,
 	) -> Option<(Transmit, Option<crate::path::Local>)> {
 		assert!(max_datagrams != 0);
-		if self.streams.has_deadlines() {
-			self.expire_streams(now);
-		}
 		// A write that blocked on the peer's credit, or the congestion controller, woke this call:
 		// date its wait from here.
 		let send_window_full = self.streams.prepare_transmit(now, self.state.is_closed());
@@ -678,15 +669,6 @@ impl<R: Route> Conn<R> {
 			return Some((transmit, R::local_handle(self, data)));
 		}
 		self.transmit_paths(now, data, max_datagrams, buf, send_window_full)
-	}
-
-	/// Give up the queued streams and datagrams that can't reach the peer by their deadline on the
-	/// path that carries data
-	#[cold]
-	#[inline(never)]
-	fn expire_streams(&mut self, now: Instant) {
-		let arrival = self.paths[R::data_path(self)].data.rtt.arrival(now);
-		self.streams.expire(arrival, &mut self.spaces.data.pending);
 	}
 
 	/// Path 0 starts with a handshake CID. Other paths wait for both confirmation and a
@@ -871,10 +853,6 @@ impl<R: Route> Conn<R> {
 				DATA,
 				&mut self.streams,
 			);
-			// A probe resends what is in flight, which may be too late to
-			if self.streams.has_deadlines() {
-				self.expire_streams(now);
-			}
 			// A probe takes its frames from old packets, some maybe for paths gone since, the last
 			// path left too, whose packets went out while others were held
 			if DATA && let Some(conn) = R::many(self) {
@@ -2062,11 +2040,6 @@ impl<R: Route> Conn<R> {
 			self.handle_path_timeout(now, path);
 			next = self.paths.after(path);
 		}
-		// Here too, since the caller may have no room to transmit. After the paths, which may find
-		// late data lost
-		if !self.state.is_closed() && self.streams.has_deadlines() {
-			self.expire_streams(now);
-		}
 		for &timer in &Timer::VALUES {
 			if !self.timers.is_expired(timer, now) {
 				continue;
@@ -2255,7 +2228,6 @@ impl<R: Route> Conn<R> {
 			path,
 			credit: self.streams.credit_stats(),
 			send_credit: self.streams.send_credit_stats(),
-			deadline: self.streams.deadline_stats(),
 		}
 	}
 
@@ -2839,12 +2811,6 @@ impl<R: Route> Conn<R> {
 			return;
 		}
 
-		if self.paths[path].tail_probe.take_if(|at| *at <= now).is_some() {
-			self.on_tail_probe(path);
-			self.set_loss_detection_timer(now, path);
-			return;
-		}
-
 		let Some((due, space)) = self.pto_time_and_space(now, path) else {
 			error!("PTO expired while unset");
 			return;
@@ -3201,7 +3167,6 @@ impl<R: Route> Conn<R> {
 		// Determine which PN space to arm PTO for.
 		// Calculate PTO duration
 		if let Some((timeout, _)) = self.pto_time_and_space(now, path) {
-			let timeout = self.paths[path].tail_probe.map_or(timeout, |probe| probe.min(timeout));
 			self.paths[path].timers.set(PathTimer::LossDetection, timeout);
 		} else {
 			self.paths[path].timers.stop(PathTimer::LossDetection);
@@ -5873,7 +5838,6 @@ impl<R: Route> Conn<R> {
 			if bandwidth_probe {
 				debug_assert!(sent.stream_frames.is_empty());
 				sent.stream_frames = self.bandwidth_probe.write(
-					self.paths[path].data.rtt.arrival(now),
 					&self.paths[path].spaces[space_id].sent_packets,
 					&self.streams,
 					buf,
@@ -5884,15 +5848,6 @@ impl<R: Route> Conn<R> {
 					"a probe found no in-flight data to resend"
 				);
 				sent.bandwidth_probe = true;
-			}
-			if DATA && self.streams.has_deadlines() {
-				#[cfg(debug_assertions)]
-				assert!(
-					self.streams
-						.on_time(&sent.stream_frames, self.paths[path].data.rtt.arrival(now)),
-					"sent what can't arrive by its deadline"
-				);
-				self.guard_tail(now, path, &mut sent, buf, max_size);
 			}
 			self.stats.frame_tx.stream += sent.stream_frames.len() as u64;
 			self.stats.frame_tx.datagram += datagrams;
@@ -5915,66 +5870,6 @@ impl<R: Route> Conn<R> {
 			self.paths.for_each_mut(|p| request.apply(&mut p.data));
 		}
 		sent
-	}
-
-	/// Leave time to resend the last packet of a burst before its deadline: ask the peer to
-	/// acknowledge it at once, and plan a probe a round trip ahead of the deadline
-	///
-	/// Only when the probe timeout, which allows for the peer's ACK delay, would come too late for
-	/// that round trip. The probe waits out the round trip and its variance all the same, so an ACK
-	/// on its way always beats it, and each deadline gets at most one. A backed-off path gets none.
-	#[cold]
-	#[inline(never)]
-	fn guard_tail(&mut self, now: Instant, path: R::Path, sent: &mut SentFrames, buf: &mut Vec<u8>, max_size: usize) {
-		#[cfg(test)]
-		if !crate::tests::deadline::TAIL_PROBES.get() {
-			return;
-		}
-		if buf.len() >= max_size
-			|| self.paths[path].pto_count > 0
-			|| !self.peer_supports_ack_frequency()
-			|| self.streams.can_send_frames(usize::MAX)
-		{
-			return;
-		}
-		let Some(deadline) = self.streams.earliest_deadline(&sent.stream_frames) else {
-			return;
-		};
-		let rtt = &self.paths[path].data.rtt;
-		let soonest = now.saturating_add(rtt.pto_base());
-		let last = deadline.checked_sub(rtt.get()).unwrap_or(now);
-		let probe = soonest.max(last);
-		if probe >= now.saturating_add(self.pto(path, SpaceId::Data)) || rtt.arrival(probe) > deadline {
-			return;
-		}
-		trace!("IMMEDIATE_ACK, ahead of a deadline");
-		buf.write(frame::FrameType::IMMEDIATE_ACK);
-		sent.non_retransmits = true;
-		self.stats.frame_tx.immediate_ack += 1;
-		sent.tail_probe = Some(probe);
-	}
-
-	/// Resend the oldest data in flight that has a deadline, which [`Self::guard_tail`] planned,
-	/// unless new data can probe in its place or the congestion window is full
-	#[cold]
-	#[inline(never)]
-	fn on_tail_probe(&mut self, path: R::Path) {
-		let p = &mut self.paths[path];
-		if p.data.in_flight.bytes + u64::from(p.data.current_mtu()) > p.data.congestion.window() {
-			return;
-		}
-		let numbers = &mut p.spaces[SpaceId::Data];
-		if !self.streams.can_send_frames(usize::MAX) {
-			let resent = numbers
-				.sent_packets
-				.range(..)
-				.any(|(_, packet)| self.streams.retransmit_due(&packet.stream_frames));
-			if !resent {
-				return;
-			}
-			self.streams.count_probe();
-		}
-		numbers.immediate_ack_pending = true;
 	}
 
 	/// The path a packet on `path` in `space` acknowledges with a PATH_ACK, or `None` for an ACK
@@ -7346,8 +7241,6 @@ struct SentFrames {
 	path_challenge: bool,
 	/// Whether the packet goes to an address off the path, unmarked for ECN
 	off_path: bool,
-	/// When to probe for the packet, if a deadline is nearer than the probe timeout
-	tail_probe: Option<Instant>,
 	/// Whether it carries a frame besides acknowledgements, as [`Conn::populate_packet`] wrote it
 	elicits: bool,
 }

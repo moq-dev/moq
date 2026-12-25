@@ -1849,171 +1849,6 @@ async fn expire_finished_group(version: Version, all_acked: bool) {
 	assert_eq!(log.resets(), vec![crate::StreamError::Old.to_code()]);
 }
 
-/// A transport that keeps deadlines is told when the subscriber gives the group up: its
-/// `max` after the successor landed, plus the way there. It then frees stale bytes itself, so a
-/// finished group in flight is never reset here.
-#[kio::test]
-async fn a_transport_deadline_replaces_the_expiry_reset() {
-	const MAX: Duration = Duration::from_millis(300);
-	const FORWARD: Duration = Duration::from_millis(20);
-	for version in [Version::Lite06, Version::Lite07] {
-		let log = Log::default();
-		log.ack(0);
-		let session = SinkSession::new(log.clone())
-			.with_unacked_fin()
-			.with_deadlines()
-			.with_stats(SinkStats::default().with_min_rtt(FORWARD * 2));
-		let mut subscription = lite07_subscription(session);
-		subscription.version = version;
-		subscription.stamp = Stamp::new(version, Some(crate::Timescale::MILLI));
-
-		let track = track_producer("test");
-		let mut subscriber = track.subscribe(crate::track::Subscription::default().with_max(MAX));
-		let mut old = track.append_next().unwrap();
-		old.write_frame(Frame::new(old.key_time(), b"old".as_slice())).unwrap();
-		let group = subscriber.recv_group().await.unwrap().expect("old group");
-
-		let handle = subscription.priority.insert(Priority::new(0, 0, 0));
-		let mut serve = std::pin::pin!(subscription.serve_group(0, 0, handle, group));
-		assert!(futures::poll!(serve.as_mut()).is_pending());
-		old.finish().unwrap();
-		kio::clock::sim::advance(Duration::from_secs(1)).await;
-		assert!(futures::poll!(serve.as_mut()).is_pending());
-		assert_eq!(log.deadlines(), [], "{version}: the latest group never expires");
-
-		// The same media time, so the wall clock alone gives it up.
-		let mut edge = track.append_next().unwrap();
-		edge.write_frame(Frame::new(edge.key_time(), b"edge".as_slice()))
-			.unwrap();
-		let superseded = kio::clock::now();
-		assert!(futures::poll!(serve.as_mut()).is_pending());
-		let deadline = Deadline {
-			at: superseded.saturating_add(MAX + FORWARD),
-			code: StreamError::Old.to_code(),
-			offset: version.has_reliable_reset().then(|| header_len(&log)),
-		};
-		assert_eq!(log.deadlines(), [(0, Some(deadline))], "{version}");
-
-		for _ in 0..3 {
-			kio::clock::sim::advance(MAX).await;
-			assert!(futures::poll!(serve.as_mut()).is_pending(), "{version}: may yet arrive");
-		}
-		assert_eq!(log.deadlines().len(), 1, "{version}: told once");
-		assert!(log.resets().is_empty(), "{version}");
-
-		log.stop_sends(deadline.code);
-		assert!(matches!(serve.await, Err(Error::Stream(StreamError::Old))), "{version}");
-		assert!(log.resets().is_empty(), "{version}: the transport reset it");
-	}
-}
-
-/// How long the header of the first stream's group is, all it holds for a reliable reset.
-fn header_len(log: &Log) -> u64 {
-	match log.trail().first() {
-		Some((0, Sent::Write(header))) => header.len() as u64,
-		first => panic!("the header goes first: {first:?}"),
-	}
-}
-
-/// A group whose stream its transport gave up owes a drop, under the budget that expired it,
-/// unless the reset still delivers the header that names it.
-#[kio::test]
-async fn a_group_the_transport_gives_up_is_accounted_for() {
-	const MAX: Duration = Duration::from_millis(300);
-	for plain in [false, true] {
-		let log = Log::default();
-		log.ack(0);
-		let mut session = SinkSession::new(log.clone()).with_unacked_fin().with_deadlines();
-		if plain {
-			session = session.with_plain_reset();
-		}
-		let mut subscription = lite07_subscription(session);
-		subscription.track_name = "test".into();
-		let outcomes = subscription.outcomes.clone();
-
-		let track = track_producer("test");
-		let mut subscriber = track.subscribe(crate::track::Subscription::default().with_max(MAX));
-		let mut old = track.append_next().unwrap();
-		old.write_frame(Frame::new(old.key_time(), b"old".as_slice())).unwrap();
-		let group = subscriber.recv_group().await.unwrap().expect("old group");
-		let handle = subscription.priority.insert(Priority::new(0, 0, 0));
-		let mut serve = Box::new(GroupServe::new(
-			subscription.group_context(),
-			0,
-			0,
-			None,
-			super::Rank::Queue(handle),
-			group,
-		));
-		kio::wait(|waiter| serve.poll_open(&mut subscription.session, None, waiter))
-			.await
-			.unwrap();
-		let mut serve = std::pin::pin!(kio::wait(move |waiter| kio::Task::poll(&mut serve, waiter)));
-		assert!(futures::poll!(serve.as_mut()).is_pending());
-		old.finish().unwrap();
-		let mut edge = track.append_next().unwrap();
-		edge.write_frame(Frame::new(edge.key_time(), b"edge".as_slice()))
-			.unwrap();
-		assert!(futures::poll!(serve.as_mut()).is_pending());
-
-		// Its transport gives it up before this side polls the group again.
-		kio::clock::sim::advance(MAX).await;
-		log.stop_sends(StreamError::Old.to_code());
-		serve.await;
-		let dropped = outcomes.dropped.lock().unwrap();
-		match plain {
-			false => assert!(dropped.is_empty(), "the header arrives"),
-			true => assert!(
-				matches!(&dropped[..], [(span, GroupDrop::Verdict(hole))] if *span == (0..1) && *hole == Hole::stale(MAX)),
-				"the header may not arrive"
-			),
-		}
-	}
-}
-
-/// A deadline follows the subscription's `max`, and picks up the header its reset delivers once
-/// that is written.
-#[kio::test]
-async fn a_transport_deadline_follows_its_group() {
-	const MAX: Duration = Duration::from_millis(300);
-	let gate = kio::Producer::new(false);
-	let session = SinkSession::gated_uni(gate.consume()).with_deadlines();
-	let log = session.log.clone();
-	let subscription = lite07_subscription(session);
-	let track = track_producer("test");
-	let mut subscriber = track.subscribe(crate::track::Subscription::default().with_max(MAX));
-	let mut old = track.append_next().unwrap();
-	old.write_frame(Frame::new(old.key_time(), b"old".as_slice())).unwrap();
-	let group = subscriber.recv_group().await.unwrap().expect("old group");
-	let mut edge = track.append_next().unwrap();
-	edge.write_frame(Frame::new(edge.key_time(), b"edge".as_slice()))
-		.unwrap();
-	let superseded = kio::clock::now();
-
-	let handle = subscription.priority.insert(Priority::new(0, 0, 0));
-	let mut serve = std::pin::pin!(subscription.serve_group(0, 0, handle, group));
-	let told = |max, offset| {
-		let deadline = Deadline {
-			at: superseded.saturating_add(max),
-			code: StreamError::Old.to_code(),
-			offset,
-		};
-		assert_eq!(log.deadlines().last(), Some(&(0, Some(deadline))));
-	};
-	assert!(futures::poll!(serve.as_mut()).is_pending(), "the header is blocked");
-	told(MAX, None);
-
-	subscriber
-		.update(crate::track::Subscription::default().with_max(2 * MAX))
-		.unwrap();
-	assert!(futures::poll!(serve.as_mut()).is_pending());
-	told(2 * MAX, None);
-
-	*gate.write().ok().unwrap() = true;
-	assert!(futures::poll!(serve.as_mut()).is_pending(), "waiting for another frame");
-	told(2 * MAX, Some(header_len(&log)));
-}
-
 /// The transport keeps scheduling a finished stream's retransmissions until the
 /// FIN is acknowledged, so queue and SUBSCRIBE_UPDATE reorders still reach it.
 #[kio::test]
@@ -2258,8 +2093,6 @@ fn datagram_send(version: Version, session: SinkSession) -> DatagramSend {
 		stamp: Stamp::new(version, Some(crate::Timescale::MILLI)).unwrap(),
 		publisher: 0,
 		group,
-		max_delay: None,
-		forward: None,
 		stats: crate::stats::Scope::default(),
 		end: 0,
 	}
@@ -2339,11 +2172,11 @@ async fn legacy_datagram_keys_outlive_their_track() {
 	let mut legacy = LegacyDatagrams {
 		demand: false,
 		id: 0,
-		terms: DatagramTerms::new(0, None),
+		priority: 0,
 		timescale: Some(crate::Timescale::MILLI),
 		phase: DatagramPhase::Sending {
 			consumer: producer.consume(),
-			send: Box::new(datagram_send(Version::Lite06, session)),
+			send: datagram_send(Version::Lite06, session),
 		},
 	};
 	producer
@@ -2408,44 +2241,6 @@ async fn datagrams_rank_within_their_subscription() {
 		log.datagram_ranks(),
 		[(None, crate::priority::in_group(4, 0, Order::Descending))]
 	);
-}
-
-/// A datagram may queue for its subscription's max delay on top of the path's own delay, as of
-/// the latest update. A zero max delay bounds groups alone: every datagram would be late.
-#[kio::test]
-async fn datagrams_expire_by_their_subscriptions_max_delay() {
-	const FORWARD: Duration = Duration::from_millis(30);
-	const MAX: Duration = Duration::from_millis(200);
-	let session = SinkSession::new(Log::default())
-		.with_datagrams(1200)
-		.with_stats(crate::lite::test_transport::SinkStats::default().with_min_rtt(FORWARD * 2));
-	let log = session.log.clone();
-	let mut send = datagram_send(Version::Lite06, session);
-	let mut expected = Vec::new();
-	for (key, max_delay) in [
-		None,
-		Some(MAX),
-		Some(Duration::ZERO),
-		Some(MAX * 2),
-		Some(Duration::MAX),
-	]
-	.into_iter()
-	.enumerate()
-	{
-		send.steer(DatagramTerms::new(0, max_delay));
-		send.send(
-			crate::datagram::Datagram::new(Timestamp::new(key as u64, crate::Timescale::MILLI).unwrap(), "d"),
-			None,
-		)
-		.unwrap();
-		expected.push(match key {
-			1 => Some(kio::clock::now().saturating_add(MAX + FORWARD)),
-			3 => Some(kio::clock::now().saturating_add(MAX * 2 + FORWARD)),
-			_ => None,
-		});
-		kio::clock::sim::advance(MAX).await;
-	}
-	assert_eq!(log.datagram_deadlines(), expected);
 }
 
 /// On a transport with send groups, a subscription opens one at its priority and its

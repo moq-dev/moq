@@ -9,7 +9,6 @@ use std::{
 
 use bytes::{Buf, Bytes};
 use futures::FutureExt;
-use moq_net::transport::poll::Deadline;
 
 use crate::quic::driver::send;
 use crate::quic::web::CloseReason;
@@ -36,11 +35,7 @@ pub struct Stream {
 #[derive(Debug)]
 enum Header {
 	/// Still writing the WebTransport stream header ahead of any payload.
-	Pending {
-		unwritten: Bytes,
-		/// The stream's deadline, whose reset must deliver the header once it is written.
-		deadline: Option<send::Deadline>,
-	},
+	Pending(Bytes),
 	/// Header fully written (ending at `Some(end)`), or a stream without one (`None`).
 	Written(Option<send::Offset>),
 }
@@ -85,10 +80,7 @@ impl Stream {
 	pub(crate) fn new(stream: send::Stream, close: Arc<CloseReason>, header: Bytes) -> Self {
 		let id = stream.id();
 		let header = if header.has_remaining() {
-			Header::Pending {
-				unwritten: header,
-				deadline: None,
-			}
+			Header::Pending(header)
 		} else {
 			Header::Written(None)
 		};
@@ -109,7 +101,7 @@ impl Stream {
 		let State::Open { stream, header } = &mut self.state else {
 			return Poll::Ready(Err(Error::ClosedStream));
 		};
-		let Header::Pending { unwritten, deadline } = header else {
+		let Header::Pending(unwritten) = header else {
 			return Poll::Ready(Ok(()));
 		};
 		while unwritten.has_remaining() {
@@ -118,10 +110,6 @@ impl Stream {
 			}
 		}
 		let offset = stream.offset();
-		if let Some(mut deadline) = deadline.take() {
-			deadline.offset = clamp_reset_offset(Some(offset), deadline.offset);
-			stream.set_deadline(Some(deadline));
-		}
 		*header = Header::Written(Some(offset));
 		Poll::Ready(Ok(()))
 	}
@@ -157,7 +145,7 @@ impl Stream {
 					sent: stream.sent_len(),
 				},
 				match header {
-					Header::Pending { .. } => None,
+					Header::Pending(_) => None,
 					Header::Written(header) => clamp_reset_offset(*header, offset),
 				},
 			),
@@ -367,7 +355,7 @@ impl Drop for Stream {
 		// Chosen at drop, since the session may have closed since the stream opened.
 		if let State::Open { stream, header } = &mut self.state {
 			let written = match *header {
-				Header::Pending { .. } => None,
+				Header::Pending(_) => None,
 				Header::Written(offset) => offset,
 			};
 			stream.set_drop_reset(written, self.close.encode_stream_code(0));
@@ -483,35 +471,6 @@ impl moq_net::transport::poll::SendStream for Stream {
 	}
 	fn reset_at(&mut self, offset: &send::Offset, code: u32) {
 		Self::reset_mut(self, Some(*offset), code);
-	}
-	/// The reset delivers a written WebTransport header, as any other does.
-	fn set_deadline(&mut self, deadline: Option<Deadline<'_, send::Offset>>) -> bool {
-		let mut deadline = deadline.map(|asked| {
-			let mut deadline = send::Deadline::new(asked.at, self.close.encode_stream_code(asked.code));
-			deadline.offset = asked.offset.copied();
-			deadline
-		});
-		let mut keep = |header| {
-			if let Some(deadline) = &mut deadline {
-				deadline.offset = clamp_reset_offset(header, deadline.offset);
-			}
-			deadline
-		};
-		match &mut self.state {
-			State::Open { stream, header } => {
-				let deadline = match header {
-					Header::Pending { deadline, .. } => {
-						*deadline = keep(None);
-						*deadline
-					}
-					Header::Written(header) => keep(*header),
-				};
-				stream.set_deadline(deadline);
-			}
-			State::Finished { stream, header } => stream.set_deadline(keep(*header)),
-			State::Reset { .. } | State::Unsent(_) | State::Transitioning => {}
-		}
-		true
 	}
 	fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Result<(), Self::Error>> {
 		Self::poll_closed(self, waiter).map(|result| match result {

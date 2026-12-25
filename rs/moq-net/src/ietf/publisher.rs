@@ -1,6 +1,6 @@
 use crate::driver::Transport;
 use crate::path::Rejoin as _;
-use crate::transport::{Metrics as _, poll::Session as _};
+use crate::transport::poll::Session as _;
 use crate::{frame, group, origin, track};
 use std::{
 	collections::{HashMap, VecDeque},
@@ -8683,9 +8683,6 @@ struct GroupServe {
 	state: GroupState,
 	/// A long cached group drains a slice per poll, so its siblings still run.
 	budget: kio::coop::Budget,
-	/// How long its stream takes to reach the subscriber, by the session's fastest round trip:
-	/// a successor starts the group's age that much later there than here.
-	forward: Duration,
 }
 
 #[expect(
@@ -8761,14 +8758,7 @@ impl GroupServe {
 			marked: false,
 			state: GroupState::Open,
 			budget: kio::coop::Budget::new(32),
-			forward: Duration::ZERO,
 		}
-	}
-
-	/// When the subscriber gives the group up, so the transport stops sending what would arrive
-	/// later, as the group's cursor last judged it.
-	fn deadline(&self) -> Option<crate::clock::Instant> {
-		self.group.lapses()?.checked_add(self.forward)
 	}
 
 	fn bounded(mut self, bounds: kio::Consumer<ServeRange>, fate: Arc<OnceLock<Fate>>) -> Self {
@@ -8940,7 +8930,6 @@ impl GroupServe {
 			}
 		};
 		self.opened.fetch_add(1, Ordering::Relaxed);
-		self.forward = self.session.metrics().min_rtt().unwrap_or_default() / 2;
 
 		let mut writer = Writer::new(stream, self.version);
 		writer.bill(self.meter.clone());
@@ -8952,12 +8941,10 @@ impl GroupServe {
 		let res = self.poll_serving(waiter);
 		// Parked, perhaps right after writing a frame: an acknowledgement then wakes this to
 		// bill it, rather than the next frame or the stream's end.
-		let deadline = self.deadline();
 		if res.is_pending()
 			&& let GroupState::Serve { writer, .. } = &mut self.state
 		{
 			writer.poll_settle(waiter);
-			writer.expire_at(deadline);
 		}
 		res
 	}
@@ -9328,18 +9315,12 @@ impl GroupServe {
 					// Wait until everything is acknowledged by the peer so we can still
 					// cancel the stream. poll_close releases the stream on completion so
 					// the Drop fallback cannot reset the acknowledged stream.
-					let closed = writer.poll_close(waiter);
-					let expired = closed.is_pending() && self.group.poll_expired(waiter);
-					let deadline = self.group.lapses().and_then(|at| at.checked_add(self.forward));
-					let res = match closed {
+					let res = match writer.poll_close(waiter) {
 						Poll::Ready(res) => res,
-						// A transport that takes the deadline frees stale bytes itself, and only
-						// what it would have to send again: what is in flight may yet arrive.
-						Poll::Pending if writer.expire_at(deadline) => return Poll::Pending,
 						// Free stale bytes from the send window, including any END_OF_TRACK:
 						// dropping the writer resets the stream. A bare FIN holds no bytes, and
 						// resetting it can turn clean EOF into loss.
-						Poll::Pending if expired && !writer.acknowledged() => {
+						Poll::Pending if self.group.poll_expired(waiter) && !writer.acknowledged() => {
 							self.state = GroupState::Done;
 							return Poll::Ready(Err(Error::Stream(StreamError::Old)));
 						}

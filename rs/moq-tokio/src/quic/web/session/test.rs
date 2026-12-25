@@ -956,62 +956,6 @@ async fn reset_delivers_header() {
 	assert!(matches!(bi, crate::quic::web::recv::Error::Reset(8)), "{bi:?}");
 }
 
-/// A stream given up at its deadline still delivers its header, set before the header was written
-/// or after, and the writer sees it stopped with the deadline's code.
-#[cfg(feature = "test-support")]
-#[test]
-fn a_deadline_reset_delivers_the_header() {
-	use moq_net::transport::poll::{Deadline, SendStream as _};
-	for written in [false, true] {
-		kio::clock::sim::run(async move {
-			let (client, server, _endpoints) = sim_sessions().await;
-			let mut send = client.open_uni(Default::default()).await.unwrap();
-			if written {
-				send.write_all(&b"on time"[..]).await.unwrap();
-				kio::clock::sleep(Duration::from_millis(1)).await;
-			}
-			// Half the path's delay from now, so nothing sent from here on arrives by then.
-			let at = kio::clock::now().saturating_add(Duration::from_millis(5));
-			assert!(send.set_deadline(Some(Deadline::new(at, 7))));
-			send.write_all(&b"late"[..]).await.unwrap();
-
-			let mut recv = server.accept_uni().await.unwrap();
-			let mut read = Vec::new();
-			let err = loop {
-				match recv.read_chunk(usize::MAX).await {
-					Ok(chunk) => read.extend_from_slice(&chunk.expect("the stream never finished")),
-					Err(err) => break err,
-				}
-			};
-			assert!(matches!(err, crate::quic::web::recv::Error::Reset(7)), "{err:?}");
-			assert_eq!(read, if written { &b"on time"[..] } else { &b""[..] });
-			let closed = kio::wait(|waiter| moq_net::transport::poll::SendStream::poll_closed(&send, waiter)).await;
-			assert!(
-				matches!(closed, Err(crate::quic::web::send::Error::Stopped(7))),
-				"{closed:?}"
-			);
-		});
-	}
-}
-
-/// A datagram that can't arrive by its deadline is dropped unsent, and one that can still goes.
-#[cfg(feature = "test-support")]
-#[test]
-fn a_late_datagram_is_not_sent() {
-	kio::clock::sim::run(async {
-		let (client, server, _endpoints) = sim_sessions().await;
-		for (payload, budget) in [("late", 5), ("on time", 50)] {
-			let deadline = kio::clock::now().saturating_add(Duration::from_millis(budget));
-			client
-				.send_datagram_by(Bytes::from_static(payload.as_bytes()), Default::default(), deadline)
-				.unwrap();
-		}
-		let received = kio::wait(|waiter| server.poll_recv_datagram(waiter)).await.unwrap();
-		assert_eq!(received, "on time");
-		assert_eq!(client.connection().stats().deadline.datagrams, 1);
-	});
-}
-
 /// A stream dropped before `finish` is reset with WebTransport code 0, still after its
 /// header, so the peer neither reads the truncated data as complete nor loses the reset.
 #[tokio::test]

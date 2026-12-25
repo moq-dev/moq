@@ -585,7 +585,7 @@ verify:
     cargo verus verify --locked --manifest-path rs/moq-net/verify-verus/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}/verus"
     cargo verus verify --locked --manifest-path rs/moq-relay/verify/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-target}/verus"
 
-# Run the kuic simulation's random workloads and multipath schedules from a fresh seed, each datagram checked against QUIC's rules, printing the settings that replay it, then the bandwidth probe's acceptance suite, the receive-timestamps comparison, the send deadlines' comparison, and the realtime controllers' comparison.
+# Run the kuic simulation's random workloads and multipath schedules from a fresh seed, each datagram checked against QUIC's rules, printing the settings that replay it, then the bandwidth probe's acceptance suite, the receive-timestamps comparison, and the realtime controllers' comparison.
 quic-sim:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -605,8 +605,6 @@ quic-sim:
     bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only --no-capture -E 'test(/^tests::scream::/)'
     # Forward delay against RTT as a queue-growth signal, deterministic in the simulation.
     bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only --no-capture -E 'test(/^tests::receive_ts::/)'
-    # Media over bufferbloated, contended, reordering and lossy paths without deadlines, with ones the application keeps, and with `send::Stream::set_deadline`: what arrived in time, its delay, and what was resent, reset and probed.
-    bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only --success-output immediate -E 'test(/^tests::deadline::measure::/)'
     # A trunk through a 5 s outage of either or both directions, short-queued and bufferbloated, graded on the relay matrix's `moq export ts --delay`s: when the path back is heard, what missed each delay, the backlog delivered, and the smoothed RTT after.
     bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only --no-capture -E 'test(=tests::outage::measure)'
     # Adaptive ACK_FREQUENCY against the sender without it, over bufferbloated paths of 1 to 16 BDPs and 10 to 200 ms RTTs: ACK packets, frame delay, and bulk transfer time. The single runs are Callgrind's entry points.

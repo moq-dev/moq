@@ -388,22 +388,6 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 }
 
 #[cfg(feature = "async")]
-impl<V: StreamCodes> Writer<crate::transport::boxed::SendStream, V> {
-	/// Have the transport reset the stream as [`StreamError::Old`] once what it has yet to send
-	/// can't arrive by `at`, or never for `None`. Returns whether it does: else the caller
-	/// resets the stream itself.
-	pub(crate) fn expire_at(&mut self, at: Option<crate::clock::Instant>) -> bool {
-		let code = self.version.encode_stream_code(&StreamError::Old);
-		self.stream.as_mut().unwrap().expire_at(at, code)
-	}
-
-	/// Whether the transport reset the stream at the time [`Self::expire_at`] gave it.
-	pub(crate) fn given_up(&self) -> bool {
-		self.stream.as_ref().is_some_and(|stream| stream.given_up())
-	}
-}
-
-#[cfg(feature = "async")]
 impl<V> Writer<crate::transport::boxed::SendStream, V> {
 	/// From now on, every reset of the stream, a preemption or a drop included, still delivers
 	/// the bytes it took so far. Call it once they are flushed.

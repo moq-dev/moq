@@ -1037,68 +1037,6 @@ async fn expire_finished_group(all_acked: bool) {
 	assert_eq!(log.resets(), vec![crate::StreamError::Cancel.to_code()]);
 }
 
-/// A transport that keeps deadlines is told when the subscriber gives the group up, and then
-/// frees stale bytes itself, so a finished group in flight is never reset here.
-#[kio::test]
-async fn a_transport_deadline_replaces_the_expiry_reset() {
-	use crate::lite::test_transport::{Deadline, SinkStats};
-	const MAX: Duration = Duration::from_millis(300);
-	const FORWARD: Duration = Duration::from_millis(20);
-	let log = crate::lite::test_transport::Log::default();
-	log.ack(0);
-	let session = SinkSession::new(log.clone())
-		.with_unacked_fin()
-		.with_deadlines()
-		.with_stats(SinkStats::default().with_min_rtt(FORWARD * 2));
-	let track = track::Producer::new(
-		std::sync::Arc::new(crate::broadcast::Info::default()),
-		"test",
-		crate::track::Info::timed(),
-	);
-	let mut subscriber = track.subscribe(crate::track::Subscription::default().with_max(MAX));
-	let mut old = track.append_next().unwrap();
-	old.write_frame(Frame::new(old.key_time(), b"old".as_slice())).unwrap();
-	let group = subscriber.recv_group().await.unwrap().expect("old group");
-	let mut serve = GroupServe::new(
-		crate::driver::Transport::new(session),
-		ietf::GroupHeader {
-			track_alias: 0,
-			group_id: 0,
-			sub_group_id: 0,
-			publisher_priority: 0,
-			flags: Default::default(),
-		},
-		Rank::solo(kio::Producer::new(0).consume()),
-		group,
-		Version::Draft18,
-		GroupSlice::default(),
-	);
-	let mut serving = std::pin::pin!(kio::wait(|waiter| serve.poll_serve(waiter)));
-	assert!(futures::poll!(serving.as_mut()).is_pending());
-	old.finish().unwrap();
-	assert!(futures::poll!(serving.as_mut()).is_pending());
-	assert_eq!(log.deadlines(), [], "the latest group never expires");
-
-	// The same media time, so the wall clock alone gives it up.
-	let mut edge = track.append_next().unwrap();
-	edge.write_frame(Frame::new(edge.key_time(), b"edge".as_slice()))
-		.unwrap();
-	let deadline = Deadline {
-		at: kio::clock::now().saturating_add(MAX + FORWARD),
-		code: Version::Draft18.encode_stream_code(&StreamError::Old),
-		offset: None,
-	};
-	for _ in 0..3 {
-		assert!(futures::poll!(serving.as_mut()).is_pending(), "may yet arrive");
-		assert_eq!(log.deadlines(), [(0, Some(deadline))]);
-		kio::clock::sim::advance(MAX).await;
-	}
-
-	log.stop_sends(deadline.code);
-	assert!(serving.await.is_err(), "nobody acknowledged it");
-	assert!(log.resets().is_empty(), "the transport reset it");
-}
-
 /// A stream parked on its FIN acknowledgement still follows each priority update.
 #[kio::test]
 async fn unacknowledged_fin_follows_priority_updates() {

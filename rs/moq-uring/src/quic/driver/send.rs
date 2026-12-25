@@ -32,9 +32,6 @@ pub struct Finished(Half);
 /// stream, so it is never past the data written.
 pub use kuic::send::Offset;
 
-/// When an outgoing stream is given up, and the reset that does so; see [`Stream::set_deadline`].
-pub use kuic::send::Deadline;
-
 /// What [`Stream`] and [`Finished`] share.
 struct Half {
 	shared: Shared,
@@ -160,16 +157,6 @@ impl Stream {
 		self.0.reset(Some(offset), error_code);
 	}
 
-	/// Set when the stream is given up, or with `None` never, which is how it starts.
-	///
-	/// See [`kuic::send::Stream::set_deadline`]. Does nothing once the stream was reset.
-	///
-	/// # Panics
-	/// - when [`Deadline::offset`] came from another stream
-	pub fn set_deadline(&mut self, deadline: Option<Deadline>) {
-		self.0.set_deadline(deadline);
-	}
-
 	/// The offset just past the data written so far.
 	pub fn offset(&self) -> Offset {
 		self.0.offset()
@@ -262,14 +249,6 @@ impl Finished {
 		self.0.priority()
 	}
 
-	/// Set when the rest of its data is given up. See [`Stream::set_deadline()`].
-	///
-	/// # Panics
-	/// - when [`Deadline::offset`] came from another stream
-	pub fn set_deadline(&mut self, deadline: Option<Deadline>) {
-		self.0.set_deadline(deadline);
-	}
-
 	/// The offset just past the data written. See [`Stream::offset()`].
 	pub(crate) fn offset(&self) -> Offset {
 		self.0.offset()
@@ -349,16 +328,6 @@ impl Half {
 			Some(offset) => stream.reset_at(offset, code),
 			None => stream.reset(code),
 		};
-	}
-
-	fn set_deadline(&mut self, deadline: Option<Deadline>) {
-		// Fails harmlessly once the stream was reset, with nothing left to give up.
-		let _ = self
-			.shared
-			.conn
-			.borrow_mut()
-			.send_stream(self.id)
-			.set_deadline(deadline);
 	}
 
 	fn set_priority(&mut self, priority: i64) {

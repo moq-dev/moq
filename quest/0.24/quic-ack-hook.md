@@ -59,5 +59,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- `set_deadline` on `transport::poll::SendStream` - the same pattern for a
-  moq-net method backed by `kuic`
+- [Deadline-aware delivery](/quest/0.22.x/quic-deadline.md) - the same pattern
+  for a moq-net method backed by `kuic`

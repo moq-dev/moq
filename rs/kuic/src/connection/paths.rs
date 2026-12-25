@@ -297,9 +297,6 @@ pub(super) struct Path<R: Route> {
 	/// went out since, as when the send rate cap holds the probe back: a capped backoff would
 	/// otherwise leave the deadline in the past and fire it again at once.
 	pub(super) pto_fired: Option<Instant>,
-	/// When to resend data its latest ack-eliciting packet put near a deadline, if that is sooner
-	/// than its probe timeout; see [`Conn::guard_tail`](super::Conn::guard_tail)
-	pub(super) tail_probe: Option<Instant>,
 	/// Whether a packet from the peer has authenticated on it since its last ack-eliciting 1-RTT
 	/// packet went out. Kept in event order: a packet handled and one sent in the same poll share
 	/// an instant.
@@ -440,7 +437,6 @@ impl<R: Route> Path<R> {
 			responses: PathResponses::default(),
 			pto_count: 0,
 			pto_fired: None,
-			tail_probe: None,
 			heard_since_sent: false,
 			probe_when_heard: false,
 			receiving_ecn: false,
@@ -904,8 +900,6 @@ pub(super) struct RttEstimator {
 	var: Duration,
 	/// The minimum RTT seen in the connection, ignoring ack delay.
 	min: Duration,
-	/// The minimum RTT less the ACK delay the peer reported in it, or zero before the first sample.
-	propagation: Duration,
 }
 
 impl RttEstimator {
@@ -915,7 +909,6 @@ impl RttEstimator {
 			smoothed: None,
 			var: initial_rtt / 2,
 			min: initial_rtt,
-			propagation: Duration::ZERO,
 		}
 	}
 
@@ -935,22 +928,6 @@ impl RttEstimator {
 	/// Minimum RTT registered so far for this estimator.
 	pub(super) fn min(&self) -> Duration {
 		self.min
-	}
-
-	/// When what is sent `now` reaches the peer, as far as the path has shown: half its fastest
-	/// round trip later, less what the peer held its ACK for, or at once before the first sample
-	///
-	/// The earliest it could be, since a queue ahead of the peer only delays it, so what this finds
-	/// late was. Only a path whose fastest way back is the shorter way hides some of that.
-	pub(super) fn arrival(&self, now: Instant) -> Instant {
-		now.saturating_add(self.propagation / 2)
-	}
-
-	/// When data first gets too late to send to a peer that wants it by `deadline`: the soonest
-	/// [`Self::arrival`] past it
-	pub(super) fn late(&self, deadline: Instant) -> Instant {
-		let last = deadline.checked_sub(self.propagation / 2).unwrap_or(Instant::ZERO);
-		last.saturating_add(Duration::from_nanos(1))
 	}
 
 	// PTO computed as described in RFC9002#6.2.1
@@ -979,7 +956,6 @@ impl RttEstimator {
 		self.latest = rtt;
 		// min_rtt ignores ack delay.
 		self.min = cmp::min(self.min, self.latest);
-		self.propagation = cmp::min(self.propagation, rtt.saturating_sub(ack_delay));
 		// Based on RFC6298.
 		if let Some(smoothed) = self.smoothed {
 			let adjusted_rtt = if self.min + ack_delay <= self.latest {
@@ -994,7 +970,6 @@ impl RttEstimator {
 			self.smoothed = Some(self.latest);
 			self.var = self.latest / 2;
 			self.min = self.latest;
-			self.propagation = rtt.saturating_sub(ack_delay);
 		}
 	}
 }

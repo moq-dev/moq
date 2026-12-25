@@ -577,32 +577,6 @@ fn reset_stream_at_delivers_the_prefix() {
 	assert_eq!(recv.received_reset(), Err(recv::Error::Closed));
 }
 
-/// A stream still queued past its deadline is reset with its code instead of written
-#[test]
-fn a_stream_is_given_up_at_its_deadline() {
-	let budget = Duration::from_millis(100);
-	let code = VarInt::from_u32(9);
-	for (waited, late) in [(budget, false), (budget + Duration::from_nanos(1), true)] {
-		let mut pair = Pair::new(config(Version::QMux02));
-		let id = pair.client.streams().open(Dir::Uni, send::Options::default()).unwrap();
-		let mut stream = pair.client.send_stream(id);
-		stream.write(&mut &b"data"[..]).unwrap();
-		let at = pair.now.saturating_add(budget);
-		stream.set_deadline(Some(send::Deadline::new(at, code))).unwrap();
-		pair.advance(waited);
-		pair.drive();
-
-		let accepted = pair.server.streams().accept(Dir::Uni).unwrap();
-		match late {
-			false => assert_eq!(read_all(&mut pair.server, accepted), (b"data".to_vec(), false)),
-			true => assert_eq!(
-				pair.server.recv_stream(accepted).lease(1).unwrap_err(),
-				recv::Error::Reset(code)
-			),
-		}
-	}
-}
-
 #[test]
 fn plain_reset_at_skips_the_queued_prefix() {
 	let mut pair = Pair::new(config(Version::QMux01));

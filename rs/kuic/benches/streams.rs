@@ -98,7 +98,7 @@ mod schedule {
 		let ids: Vec<_> = (0..case.groups).map(|_| schedule.open_group(0)).collect();
 		for &id in &ids {
 			for _ in 0..case.queued {
-				schedule.push_datagram(Some(id), 0, (), 100, None, usize::MAX);
+				schedule.push_datagram(Some(id), 0, (), 100, usize::MAX);
 			}
 		}
 		Datagrams {
@@ -112,7 +112,7 @@ mod schedule {
 	#[bench(args = queues(), setup = datagrams)]
 	fn datagram_push(state: &mut Datagrams) {
 		let id = state.ids[state.next % state.ids.len()];
-		state.schedule.push_datagram(Some(id), 0, (), 100, None, state.budget);
+		state.schedule.push_datagram(Some(id), 0, (), 100, state.budget);
 		state.next += 1;
 	}
 

@@ -35,26 +35,26 @@ const TIMESTAMPS: u32 = 32;
 
 /// One acknowledged packet, as the sender's controller saw it
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Acked {
-	pub(super) sent: Instant,
+struct Acked {
+	sent: Instant,
 	/// When its ACK arrived
-	pub(super) acked: Instant,
+	acked: Instant,
 	/// Its peer receive time, since the peer's basis
-	pub(super) received: Option<Duration>,
+	received: Option<Duration>,
 	/// Whether it was the newest packet its ACK acknowledged, which yields the RTT sample
-	pub(super) newest: bool,
+	newest: bool,
 }
 
 /// Paces at a fixed rate with a window that never binds, recording every acknowledged packet
 #[derive(Clone)]
-pub(super) struct Recorder {
-	pub(super) log: Arc<Mutex<Vec<Acked>>>,
+struct Recorder {
+	log: Arc<Mutex<Vec<Acked>>>,
 	rate: u64,
 	pacer: TestPacer,
 }
 
 impl Recorder {
-	pub(super) fn new(rate: u64) -> Self {
+	fn new(rate: u64) -> Self {
 		Self {
 			log: Default::default(),
 			rate,
@@ -106,7 +106,7 @@ impl Factory for Recorder {
 }
 
 /// A pair whose client paces [`MEDIA`] through `recorder`, asking for `timestamps` per ACK
-pub(super) fn pair_with(
+fn pair_with(
 	recorder: &Recorder,
 	timestamps: Option<u32>,
 	ack_threshold: Option<u32>,
