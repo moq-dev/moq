@@ -5702,6 +5702,8 @@ export class Subscriber {
 	// the track's drops last folded in, and every key already reported. Drops are
 	// persistent track state, so they are tracked here rather than removed for everyone.
 	#pending = new Queue<DropRun>();
+	// Whether this cursor reports drops at all, set by its first look for one.
+	#reports = false;
 	#dropsSeen?: {
 		// The track's drops revision folded in: later changes fold in alone.
 		drops: number;
@@ -7290,7 +7292,8 @@ export class Subscriber {
 			// Below where the feed starts, only the history the copy's start rule leaves fillable.
 			const floor = fillFloor(producer, this.#window.start());
 			const { drops, refused } = this.#state;
-			const low = max(floor === undefined ? start : max(start, floor), passed);
+			// A reader that reports what it gives up still names each miss the walk passed as old.
+			const low = max(floor === undefined ? start : max(start, floor), this.#reports ? walked : passed);
 			// A track's own publisher whose fills serve history answers every hole of a wire fetch past
 			// its live edge too. Mirrors the Rust `TrackState::fills_fetches`.
 			const fetches = this.#wireFetch && own && fills.serving;
@@ -7307,6 +7310,8 @@ export class Subscriber {
 			const above = max(low, edge);
 			const unknown = this.#unknownRuns(budget, coverage);
 			const seen: Run[] = [];
+			// The misses past the budget, which no fill is asked for.
+			const old: DropRun[] = [];
 			const unjudged = this.#unjudged;
 			// What the feed still owes, found in one pass for every run judged below.
 			let owing: (Run & { folds?: Instant })[] | undefined;
@@ -7373,13 +7378,14 @@ export class Subscriber {
 							if (group.start >= open.end) break;
 							// A failed copy holds nothing to read, so it is missed like an evicted one.
 							if (hooks.groupFailed(group)) continue;
-							this.#askMiss(next, group.start, drift, asker);
+							this.#askMiss(next, group.start, drift, asker, old);
 							next = group.start + 1n;
 						}
-						this.#askMiss(next, open.end, drift, asker);
+						this.#askMiss(next, open.end, drift, asker, old);
 					}
 				}
 			}
+			if (this.#reports && old.length > 0) this.#pending = new Queue(insertDrops([...this.#pending], old));
 			for (const run of seen) cutRun(this.#unjudged, run.start, run.end);
 			for (const run of this.#deferred.splice(0)) insertRun(this.#unjudged, run.start, run.end);
 		}
@@ -7737,11 +7743,22 @@ export class Subscriber {
 
 	// Ask a fill for the missed run `[start, end)`, but for each stretch under one budget, cut below
 	// each group the cache let go of, whose newest group is stale: what was never asked, and again
-	// what was asked but is missed again.
-	#askMiss(start: bigint, end: bigint, drift: Drift, asker: Asker): void {
+	// what was asked but is missed again. A stale stretch goes in `old` instead, as the Rust
+	// `Misses::judge` gives it up: nothing else accounts for it, so a wire publisher would never name
+	// it and its subscriber would wait on it past the track's end. With no handler, a publisher's own
+	// track accounts only for the history it produced, since it may still create the rest.
+	#askMiss(start: bigint, end: bigint, drift: Drift, asker: Asker, old: DropRun[]): void {
+		const producer = this.#state.producer as Producer;
+		const whole = fillsOf(producer).serving || !ownPublisher(producer);
 		for (const [stretch] of drift.budget.runs(start, end)) {
 			for (const run of this.#splitRun(stretch.start, stretch.end, drift)) {
-				if (!this.#driftedAt(run.end - 1n, drift)) this.#askRun(run.start, run.end, asker);
+				if (!this.#driftedAt(run.end - 1n, drift)) {
+					this.#askRun(run.start, run.end, asker);
+					continue;
+				}
+				const hole = staleHole(namedFor(drift, run.start, "budget"));
+				for (const gone of whole ? [run] : produced(producer, run.start, run.end))
+					old.push({ ...gone, ...hole });
 			}
 		}
 	}
@@ -9330,6 +9347,7 @@ export class Subscriber {
 		// now; otherwise only the runs that changed are, so a drop costs each reader the runs it
 		// touches.
 		const { drops, refused, producer } = this.#state;
+		this.#reports = true;
 		// A front collects drops before taking a group. Judge evicted history now,
 		// before handing out the next group folds the front's read cursor past it.
 		if (producer && ownPublisher(producer) && !fillsOf(producer).serving && start < appended(producer)) {
@@ -10294,7 +10312,7 @@ export class Subscriber {
 
 	// Keep a run the key cursor gave up, once the drop record started, so a read reports it.
 	#giveUp(run: Run, hole: Hole): void {
-		if (this.#dropsSeen) this.#pending = new Queue(insertDrop([...this.#pending], run.start, run.end, hole));
+		if (this.#reports) this.#pending = new Queue(insertDrop([...this.#pending], run.start, run.end, hole));
 	}
 
 	// The runs of `[start, end)` this reader has a verdict on: a drop that settles it, or what its

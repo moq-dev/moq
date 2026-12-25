@@ -8788,6 +8788,48 @@ test("an arrival read's fill floor walks to where each key judged alone puts it"
 	);
 });
 
+// A reader that reports what it gives up, as a wire publisher's does, names an aborted group its budget
+// had already passed: nothing else accounts for it below the track's end. Its own track with no
+// handler names only keys it produced, since the rest may still be written.
+for (const handled of [false, true]) {
+	for (const max of [Duration.ZERO, Duration.millis(100)]) {
+		for (const min of [null, Duration.ZERO]) {
+			if (min !== null && !max.isZero()) continue;
+			test(`a stale aborted group is reported (handled ${handled}, min ${min?.asMillis()}, max ${max.asMillis()})`, () => {
+				const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
+				const requests = handled ? producer.requests() : undefined;
+				appendAt(producer, 0);
+				const reader = producer.subscribe({ ranges: [{ start: { live: { min, max } } }] });
+				const read = () => {
+					const rows: unknown[][] = [];
+					for (;;) {
+						const recv = hooks.tryRecvGroup(reader, true);
+						if (recv.kind === "group") {
+							rows.push(["group", recv.group.start]);
+							recv.group.close();
+						} else if (recv.kind === "drop" && recv.reason !== "skip") {
+							rows.push([recv.reason, recv.start, recv.end, recv.maxAge]);
+						} else if (recv.kind !== "drop") return rows;
+					}
+				};
+				expect(read()).toEqual([["group", 0n]]);
+				producer.appendGroup(textFrame("x", Timestamp.fromMillis(1000))).abort();
+				putGroup(producer, 5000n, 5000);
+				putGroup(producer, 9000n, 9000);
+				const rows = read();
+				expect(rows).toContainEqual(["group", 9000n]);
+				// A handler could still serve the rest of the run, so it is named with the group.
+				expect(rows).toContainEqual(["old", 1000n, handled ? 5000n : 1001n, max.asMillis()]);
+				// Each verdict goes out once.
+				expect(read()).toEqual([]);
+				reader.close();
+				requests?.close();
+				producer.close();
+			});
+		}
+	}
+}
+
 // A group landing below the newest moves the reach of the keys below it as one lost does, so the fill
 // probe judges them again under unchanged terms: once stale by a successor's old arrival, a key is
 // asked for again by an empty group's arrival below it.

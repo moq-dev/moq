@@ -450,7 +450,8 @@ for (const down of [Version.DRAFT_06, Version.DRAFT_07]) {
 		// Asking from the oldest group also exposes the missing keys between 3 and 6.
 		rest.push(...(await drain(clock, reader)));
 
-		// A shrink sends no drops upstream, nor any new one downstream.
+		// A shrink sends no drops upstream, and downstream only names again what the first budget gave
+		// up, or the missing keys nothing had named, which it puts past the budget.
 		fresh.close();
 		const heard = wire.heard.length;
 		const updates = wire.updates.length;
@@ -458,7 +459,7 @@ for (const down of [Version.DRAFT_06, Version.DRAFT_07]) {
 		await until(clock, () => wire.updates.length >= updates + 2);
 		rest.push(...(await drain(clock, reader)));
 		expect(wire.on("up", heard)).toEqual([]);
-		for (const row of wire.on("down", heard)) expect([row[1], row[2]]).toEqual([1n, 3n]);
+		for (const row of wire.on("down", heard)) expect(["1..3", "4..6"]).toContain(`${row[1]}..${row[2]}`);
 		chained.track.finish();
 		expect([...rest, ...(await drain(clock, reader))]).toEqual([["drop", 4n, 6n, StreamCode.Old], ["done"]]);
 		expect(chained.ended()).toBe(false);

@@ -46,4 +46,3 @@ Public API: none (behavior-only bug fix). Wire: none.
 
 - [PR #13184](https://github.com/moq-dev/moq/pull/13184) - Rust ordered session-loss gap fix to port into `js/net`
 - [Groups arriving after a reconnected publisher withdraws](/quest/0.22.0/js-net-reconnect-late-uni-withdrawal.md) - sibling `js/net` reconnect delivery quest
-- [End JS live reads of finished tracks after aborted groups](/quest/0.22.0/js-live-read-finished-aborted-group.md) - adjacent `js/net` ordered/live completion work
