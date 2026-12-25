@@ -701,20 +701,6 @@ impl Subscriber {
 		let mut recv = RecvFill::new();
 		kio::wait(|waiter| recv.poll(waiter, self, stream)).await
 	}
-
-	/// Read the fill's objects into a group producer of its own; see [`RunFill`].
-	#[cfg(test)]
-	pub(in crate::ietf::subscriber) async fn run_fill(
-		&mut self,
-		stream: &mut Reader<crate::transport::boxed::RecvStream, Version>,
-		track: &mut track::Producer,
-		timescale: Option<Timescale>,
-		multiple: bool,
-	) -> Result<Fill, Error> {
-		let timing = timescale;
-		let mut fill = RunFill::new(self.version, timing, multiple, 0..0);
-		kio::wait(|waiter| fill.poll(waiter, stream, track)).await
-	}
 }
 
 /// Reads a fill fetch stream: the head of the group a subscription joins part way through.

@@ -19,8 +19,9 @@ use super::{
 	Message, Version, cluster, error, error::request, group::ObjectExtensionsLength, namespace, object, peer, priority,
 	request_stream, request_update, token, token::RequestToken,
 };
+
 #[cfg(test)]
-use object::{END_OF_GROUP, END_OF_TRACK};
+use object::END_OF_TRACK;
 
 mod alias_fetch;
 pub(super) use alias_fetch::*;
@@ -55,35 +56,6 @@ const TRACK_ALIAS_TIMEOUT: Duration = Duration::from_secs(1);
 /// tombstone whose objects are still arriving; those groups fall back to the unknown-alias
 /// wait, which is the old behavior rather than a new failure.
 const RETIRED_ALIAS_CAPACITY: usize = 64;
-
-/// Distinguish a peer's answer from a local terminal that still owes cancellation.
-/// A subscriber whose publisher refuses every SUBSCRIBE with `refusal`, and the task set
-/// it runs on.
-#[cfg(test)]
-pub(super) async fn refusing_upstream(
-	version: Version,
-	refusal: ietf::RequestError<'_>,
-) -> (Subscriber, crate::util::TaskSet) {
-	let log = crate::lite::test_transport::Log::default();
-	let mut writer = crate::coding::Writer::new(
-		crate::transport::boxed::SendStream::new(crate::lite::test_transport::SinkSend::new(log.clone())),
-		version,
-	);
-	writer.varint(ietf::RequestError::ID).await.unwrap();
-	writer.encode(&refusal).await.unwrap();
-	let script = log.writes.lock().unwrap().clone();
-	let (tasks, task_set) = crate::util::TaskSet::new();
-	let subscriber = Subscriber::new(SubscriberConfig::test(
-		crate::driver::Transport::new(crate::lite::test_transport::ScriptedSession::new(script)),
-		crate::model::ProduceTest::produce(crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap())),
-		version,
-		tasks,
-	));
-	(subscriber, task_set)
-}
-
-#[cfg(test)]
-mod tests;
 
 /// What an update to an Established subscription changes.
 struct Update {
@@ -235,12 +207,12 @@ mod object_id_tests;
 #[cfg(test)]
 mod filter_tests;
 
-/// Draft-22's current-group join, where one group arrives on two streams: the fill fetch
-/// stream carries the head and the subscription's own subgroup stream the tail.
+#[cfg(test)]
+mod tests;
+
 #[cfg(test)]
 mod stitch_tests;
 
-/// A scripted peer answering SUBSCRIBE then FETCH, so the join is spelled on the wire.
 #[cfg(test)]
 mod joining_fetch_tests;
 
@@ -259,3 +231,6 @@ mod full_track_name_tests;
 
 #[cfg(test)]
 mod compression_negotiation_tests;
+
+#[cfg(test)]
+mod bare_fin_tests;

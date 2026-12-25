@@ -8,7 +8,7 @@ Non-goals: changing `moq-net`'s public API, wire protocol, or runtime semantics;
 
 ## Plan
 
-Decided 2026-12-24 (maintainer, `/quest-plan`): ✅ **delete `cargo-mutants` entirely**: prune `rs/moq-net`'s `model/` and `lite/` unit tests by direct behavioral/property/model consolidation rather than running a 4-hour/module `cargo-mutants` kill-matrix campaign (rejected: keeping `cargo-mutants` for `model/`, `lite/`, or `ietf/`). Pruning `rs/moq-net/tests/integration/`, `rs/moq-net/src/ietf/`, and redundant cases inside `rs/moq-net-tests/` is tracked independently in [moq-net-integration-and-ietf](/quest/0.22.0/test-consolidation/moq-net-integration-and-ietf.md), and the two hardcoded cap loops in `model/group/test.rs` and `model/track/test.rs` are already parameterized.
+Decided 2026-12-24 (maintainer, `/quest-plan`): ✅ **delete `cargo-mutants` entirely**: prune `rs/moq-net`'s `model/` and `lite/` unit tests by direct behavioral/property/model consolidation rather than running a 4-hour/module `cargo-mutants` kill-matrix campaign (rejected: keeping `cargo-mutants` for `model/`, `lite/`, or `ietf/`). Pruning `rs/moq-net/tests/integration/`, `rs/moq-net/src/ietf/`, and redundant cases inside `rs/moq-net-tests/` is tracked independently in [moq-net-integration-and-ietf](https://github.com/moq-dev/moq/pull/14009), and the two hardcoded cap loops in `model/group/test.rs` and `model/track/test.rs` are already parameterized.
 
 [moq-dev/moq#11278](https://github.com/moq-dev/moq/pull/11278) trimmed the integration sweeps' first slice, and [moq-dev/moq#11319](https://github.com/moq-dev/moq/pull/11319) trimmed `model/resume/test.rs` and `kixel-net`'s `route::{relay,node}` unit tests. Apply direct behavioral consolidation to the remaining `model/` and `lite/` test piles, largest first:
 
@@ -28,4 +28,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Consolidate moq-net integration, ietf, and moq-net-tests](/quest/0.22.0/test-consolidation/moq-net-integration-and-ietf.md) - owns `tests/integration/`, `src/ietf/`, and `rs/moq-net-tests/`
+- [Consolidate moq-net integration, ietf, and moq-net-tests](https://github.com/moq-dev/moq/pull/14009) - owns `tests/integration/`, `src/ietf/`, and `rs/moq-net-tests/`

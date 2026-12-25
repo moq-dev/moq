@@ -83,3 +83,14 @@ async fn disjoint_versions_are_refused() {
 	assert!(matches!(server, Err(moq_net::Error::Version)), "{:?}", server.err());
 	assert!(client.is_err());
 }
+
+/// With ALPN the client and server must agree on the selected Lite or IETF version.
+#[kio::test]
+async fn both_ends_report_the_negotiated_alpn() {
+	use crate::support::harness::{MockConnectOptions, connect_mock};
+	for version in crate::support::every_version() {
+		let pair = connect_mock(MockConnectOptions::new(version)).await;
+		assert_eq!(pair.client.version(), version);
+		assert_eq!(pair.server.version(), version);
+	}
+}

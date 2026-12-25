@@ -2920,20 +2920,6 @@ impl Publisher {
 		super::request_stream::buffer_error(writer, request::Kind::Subscribe, err, reason, self.version)
 	}
 
-	/// Await [`RunFill`].
-	#[cfg(test)]
-	pub(in crate::ietf::publisher) async fn run_fill(
-		&self,
-		fill: FillServe,
-		ranking: &Ranking<GroupOf<Transport>>,
-		track: track::Consumer,
-		opened: &AtomicU64,
-		request_id: RequestId,
-	) {
-		let mut run = RunFill::new(fill, track, request_id);
-		kio::wait(|waiter| run.poll(waiter, self, ranking, opened)).await
-	}
-
 	/// Buffer one fetch object's header and properties in the negotiated layout.
 	pub(in crate::ietf::publisher) fn buffer_fetch_object(
 		stream: &mut Writer<Ranked<crate::transport::boxed::SendStream>, Version>,

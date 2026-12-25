@@ -549,17 +549,6 @@ impl ResolveAlias {
 	}
 }
 
-/// Await [`ResolveAlias`].
-#[cfg(test)]
-pub(super) async fn resolve_track_alias(
-	runtime: &crate::clock::Deadlines,
-	aliases: kio::Consumer<AliasTable>,
-	alias: u64,
-) -> Result<RequestId, Error> {
-	let mut resolve = ResolveAlias::new(runtime, aliases, alias);
-	kio::wait(|waiter| resolve.poll(waiter)).await
-}
-
 impl Subscriber {
 	/// Also starts the task that follows the session's limit.
 	pub fn new(config: SubscriberConfig) -> Self {
@@ -1477,21 +1466,6 @@ impl Subscriber {
 		);
 		let mut serve = ServePublishNamespace::new(self.clone(), stream, IncomingNamespace { msg, peer, gate });
 		kio::wait(|waiter| serve.poll(waiter)).await
-	}
-
-	/// [`PublishNamespaceUpdates`] awaited.
-	#[cfg(test)]
-	pub(in crate::ietf::subscriber) async fn run_publish_namespace_updates(
-		&mut self,
-		stream: &mut Stream<Transport, Version>,
-		path: &Path,
-		held: Held,
-		peer: cluster::Peer,
-		attached: &mut Option<u64>,
-		admission: Admission,
-	) -> Result<Withdraw, Error> {
-		let mut updates = PublishNamespaceUpdates::new(self, held, peer, admission);
-		kio::wait(|waiter| updates.poll(waiter, self, stream, path, attached)).await
 	}
 
 	/// Retract an advertisement's route ahead of a withdrawal that waits on the peer, so a peer

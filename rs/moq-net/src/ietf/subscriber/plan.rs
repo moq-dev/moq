@@ -288,20 +288,6 @@ impl Subscriber {
 		}
 	}
 
-	/// Serve one minted source's track requests; see [`RunBroadcast`].
-	#[cfg(test)]
-	pub(in crate::ietf::subscriber) async fn run_broadcast(
-		&self,
-		path: Path,
-		source: crate::model::broadcast::SourceGuard,
-		broadcast: broadcast::Requests,
-		route: Option<kio::Consumer<()>>,
-	) {
-		let handlers = crate::model::broadcast::SourceHandlers::new(broadcast);
-		let mut run = RunBroadcast::new(self.clone(), path, source, handlers, route);
-		kio::wait(|waiter| kio::Task::poll(&mut run, waiter)).await
-	}
-
 	/// Answer the source's listings while anyone lists it, from a SUBSCRIBE_TRACKS covering
 	/// it; a failed listing ends its readers, which ask again.
 	pub(in crate::ietf::subscriber) fn poll_listing(
@@ -345,20 +331,6 @@ impl Subscriber {
 	) {
 		let mut run = RunSubscribe::new(self.clone(), broadcast_path, broadcast, route, request);
 		kio::wait(|waiter| kio::Task::poll(&mut run, waiter)).await
-	}
-
-	/// Subscribe upstream for `target`, until the subscription ends; see [`SubscribeOnce`].
-	#[cfg(test)]
-	pub(in crate::ietf::subscriber) async fn subscribe_once(
-		&mut self,
-		broadcast_path: &Path,
-		track_name: &str,
-		target: Target,
-		group_fetches: &mut TaskSet,
-		gate: &mut crate::auth::Gate,
-	) -> Option<Idle> {
-		let mut once = SubscribeOnce::new(self, broadcast_path, track_name, target, gate);
-		kio::wait(|waiter| once.poll(waiter, self, broadcast_path, track_name, group_fetches)).await
 	}
 }
 
@@ -2698,20 +2670,6 @@ impl Subscriber {
 			state,
 			tasks: self.tasks.clone(),
 		})
-	}
-
-	/// Learn a track nobody subscribes to from TRACK_STATUS; see [`TrackStatus`].
-	#[cfg(test)]
-	pub(in crate::ietf::subscriber) async fn track_status(
-		&mut self,
-		broadcast_path: &Path,
-		track_name: &str,
-		request: track::Request,
-		group_fetches: &mut TaskSet,
-		gate: &mut crate::auth::Gate,
-	) -> Option<Idle> {
-		let mut status = TrackStatus::new(self, request);
-		kio::wait(|waiter| status.poll(waiter, self, broadcast_path, track_name, group_fetches, gate)).await
 	}
 
 	/// The answer to a TRACK_STATUS: TRACK_STATUS_OK, or the publisher's refusal as the inner

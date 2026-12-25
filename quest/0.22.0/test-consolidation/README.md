@@ -21,6 +21,21 @@ Each child PR runs independently in parallel, preserves mocked time (`AGENTS.md`
 
 Report before/after test LoC, test count, test runtime/slot time, and production line coverage (`just rs coverage` or `just js coverage`) in `## Validation` without enforcing arbitrary LOC percentage gates.
 
+### Delivered moq-net integration and IETF slice
+
+The Rust slice is delivered in [PR 14009](https://github.com/moq-dev/moq/pull/14009). The final head also restores named mock-transport and mixed-draft regression suites and trims redundant `moq-net-tests` permutations.
+
+| Measure | Before | After |
+| --- | ---: | ---: |
+| Test LoC | 93,834 | 51,177 |
+| IETF test LoC | 38,106 | 14,950 |
+| Integration test LoC | 53,378 | 33,898 |
+| Listed `moq-net` tests | 5,815 | 4,951 |
+| Integration tests | 1,121 | 702 |
+| `moq-net` integration nextest slot-seconds | 919.296 | 571.164 |
+
+The final `moq-net` nextest run had 4,951 passing tests and 15 skipped. The comparable full run before this slice had 5,815 passing tests, 6 leaky tests, and 15 skipped. Final llvm-cov measured 93.18% lines, 91.75% functions, and 93.59% regions. The full final CI run executed 14,019 Rust tests with 14,019 passing and 206 skipped.
+
 ## Related
 
 - [Trim redundant and over-scheduled CI](/quest/0.22.0/ci-trim/README.md) - sibling CI cost & tooling meta-test epic

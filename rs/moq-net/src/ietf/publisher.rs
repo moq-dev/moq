@@ -288,9 +288,6 @@ mod subscribe_cursor_test;
 #[cfg(test)]
 mod serve_tests;
 
-#[cfg(test)]
-mod tests;
-
 /// The live edge a SUBSCRIBE resolves against, snapshotted once so the subscription
 /// floor, the fill cap, and the advertised LARGEST_OBJECT all agree on where it is.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]

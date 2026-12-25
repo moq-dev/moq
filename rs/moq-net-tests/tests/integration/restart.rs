@@ -181,7 +181,6 @@ macro_rules! relay_chain_tests {
 relay_chain_tests! {
 	relay_chain_lite06: "moq-lite-06",
 	relay_chain_lite07: "moq-lite-07",
-	relay_chain_ietf18: "moq-transport-18",
 	relay_chain_ietf22: "moq-transport-22",
 }
 
@@ -467,7 +466,6 @@ macro_rules! dynamic_identity_tests {
 dynamic_identity_tests! {
 	dynamic_identity_lite06: "moq-lite-06",
 	dynamic_identity_lite07: "moq-lite-07",
-	dynamic_identity_ietf18: "moq-transport-18",
 	dynamic_identity_ietf22: "moq-transport-22",
 }
 
@@ -569,7 +567,6 @@ macro_rules! retired_fetch_tests {
 
 retired_fetch_tests! {
 	retired_fetch_lite07: "moq-lite-07",
-	retired_fetch_ietf18: "moq-transport-18",
 	retired_fetch_ietf22: "moq-transport-22",
 }
 
@@ -578,8 +575,9 @@ retired_fetch_tests! {
 /// replaced, it is refused, even if the publisher had resolved it on the old one, rather than
 /// risk filling the old stream from the replacement. lite-07 pins the identity, so its
 /// SUBSCRIBE reads the old stream it named.
-async fn unanswered_takeover(version: &str) {
-	let version: Version = version.parse().unwrap();
+#[kio::test]
+async fn unanswered_takeover_lite06() {
+	let version: Version = "moq-lite-06".parse().unwrap();
 	let publisher = produce_origin(1);
 	let viewer = produce_origin(2);
 	let _session = link(version, &publisher, &viewer).await;
@@ -622,22 +620,6 @@ async fn unanswered_takeover(version: &str) {
 	}
 }
 
-macro_rules! unanswered_takeover_tests {
-	($($name:ident: $version:literal,)*) => { $(
-		#[kio::test]
-		async fn $name() {
-			kio::clock::timeout(TEST_TIMEOUT, unanswered_takeover($version)).await.expect("timed out");
-		}
-	)* };
-}
-
-// moq-transport answers a SUBSCRIBE at once, before any group, and its subscriber already
-// waits for that answer.
-unanswered_takeover_tests! {
-	unanswered_takeover_lite05: "moq-lite-05",
-	unanswered_takeover_lite06: "moq-lite-06",
-}
-
 #[kio::test]
 async fn retired_fetch_explicit_identity_control() {
 	kio::clock::timeout(TEST_TIMEOUT, retired_fetch("moq-lite-07", true))
@@ -647,7 +629,7 @@ async fn retired_fetch_explicit_identity_control() {
 
 #[kio::test]
 async fn withdrawal_refuses_new_fetches_but_keeps_open_reads() {
-	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07", "moq-transport-22"] {
+	for version in ["moq-lite-06", "moq-lite-07", "moq-transport-22"] {
 		let version: Version = version.parse().unwrap();
 		let publisher = produce_origin(1);
 		let viewer = produce_origin(2);
@@ -682,7 +664,7 @@ async fn withdrawal_refuses_new_fetches_but_keeps_open_reads() {
 
 #[kio::test]
 async fn a_more_specific_source_cannot_fill_a_held_covering_track() {
-	for name in ["moq-lite-05", "moq-lite-06", "moq-lite-07", "moq-transport-22"] {
+	for name in ["moq-lite-06", "moq-lite-07", "moq-transport-22"] {
 		let version: Version = name.parse().unwrap();
 		let publisher = produce_origin(1);
 		let viewer = produce_origin(2);
@@ -840,10 +822,8 @@ macro_rules! claim_restart_tests {
 }
 
 claim_restart_tests! {
-	claim_restart_lite05: "moq-lite-05",
 	claim_restart_lite06: "moq-lite-06",
 	claim_restart_lite07: "moq-lite-07",
-	claim_restart_ietf18: "moq-transport-18",
 	claim_restart_ietf22: "moq-transport-22",
 }
 
@@ -930,7 +910,6 @@ macro_rules! priority_update_tests {
 priority_update_tests! {
 	priority_update_lite06: "moq-lite-06",
 	priority_update_lite07: "moq-lite-07",
-	priority_update_ietf18: "moq-transport-18",
 	priority_update_ietf22: "moq-transport-22",
 }
 

@@ -52,3 +52,15 @@ async fn a_link_is_confined_as_its_handles_are() {
 		assert_eq!(shape(attach), shape(expected), "case {at}");
 	}
 }
+
+/// A Kixel link cannot represent an exact-path grant, so it refuses that handle.
+#[kio::test]
+async fn a_link_refuses_an_exact_handle() {
+	let origin = produce_origin(1);
+	let exact = origin.scope_exact("", &[Path::from_static("a")]).unwrap();
+	let service = moq_net::link::Service::new();
+	assert!(service.clone().with_subscriber(origin).config().is_ok());
+	for service in [service.clone().with_publisher(&exact), service.with_subscriber(exact)] {
+		assert!(matches!(service.config(), Err(moq_net::link::Error::Exact)));
+	}
+}

@@ -277,11 +277,6 @@ impl Liveness {
 		live
 	}
 
-	/// Every frame arrived, once, and the subscription stands.
-	pub(super) fn whole(&self) -> bool {
-		self.lost == self.misordered && self.ended.is_none()
-	}
-
 	/// Every frame arrived, once and in order, and the subscription stands.
 	pub(super) fn seamless(&self) -> bool {
 		self.lost == 0 && self.misordered == 0 && self.ended.is_none()

@@ -26,6 +26,4 @@ Approach:
 
 Public API: none. Wire: none.
 
-## Related
 
-- [Consolidate moq-net integration, ietf, and moq-net-tests](/quest/0.22.0/test-consolidation/moq-net-integration-and-ietf.md) - Rust counterpart
