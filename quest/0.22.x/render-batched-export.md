@@ -11,7 +11,7 @@ Non-goals: `Exporter::encode_into(&mut wgpu::CommandEncoder)` (conflicts with Vu
 Decided 2026-12-24 (maintainer, `/quest-import` of [moq-dev/moq#13820](https://github.com/moq-dev/moq/issues/13820)):
 
 - **Export batching shape**: ✅ return command buffers for the caller's single `queue.submit()` and signal Vulkan video encoders on the GPU via timeline semaphore without a host wait, updating downstream `moq-dev/studio` (`quest/m1/perf/{pin-batched-export,single-submit-export-pipeline}.md` from [moq-dev/studio#415](https://github.com/moq-dev/studio/pull/415), tracked in [moq-dev/studio#424](https://github.com/moq-dev/studio/issues/424)) accordingly (rejected: `encode_into(&mut CommandEncoder)`, which conflicts with Vulkan image ownership barriers; keeping the Vulkan host wait).
-- **Scope narrowing**: ✅ narrow `#13820` to two quests (this batched GPU export quest and [Reusable CPU readback buffers](/quest/0.22.x/render-readback-reuse.md)), dropping Vulkan NV12 output, single-pass Metal NV12, `LoadOp::DontCare`, Direct3D fences/query reuse, and rendering directly into export slots (rejected: keeping single-pass NV12/DX12 in scope; doing readback reuse only).
+- **Scope narrowing**: ✅ narrow `#13820` to two quests (this batched GPU export quest and reusable CPU readback buffers, since landed as `readback::Pending::wait_into`), dropping Vulkan NV12 output, single-pass Metal NV12, `LoadOp::DontCare`, Direct3D fences/query reuse, and rendering directly into export slots (rejected: keeping single-pass NV12/DX12 in scope; doing readback reuse only).
 
 ### Why command buffers instead of `&mut CommandEncoder`
 
@@ -41,10 +41,6 @@ Today `Copy::wait` (`vulkan.rs:518-545`) blocks on `finish(device, submission)` 
 - Hardware Vulkan tests (`just rs gpu`, `just rs nvidia`): verify the exported timeline semaphore reaches `timeline.ready` on the GPU without a host wait in `Pending::wait`, verify multi-frame slot reuse with NVENC / Vulkan Video, and verify teardown/drop leaves no semaphore-in-use validation errors.
 
 Public API: additive in `moq-video` (`render` feature, `0.22.x`). Wire: none.
-
-## Required
-
-- [Reusable CPU readback buffers](/quest/0.22.x/render-readback-reuse.md) - both quests touch `rs/moq-video/src/render/readback.rs`, and downstream `moq-dev/studio` waits on `#13820` closing for both batched export and pooled readback
 
 ## Related
 
