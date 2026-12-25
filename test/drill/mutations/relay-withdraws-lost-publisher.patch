@@ -8,10 +8,10 @@
 # of without its publisher ending it is leaked rather than retired. Explicit
 # withdrawals still consume the handle, so only the implicit retraction on
 # session loss is removed.
-diff --git a/rs/moq-net/src/lite/subscriber.rs b/rs/moq-net/src/lite/subscriber.rs
---- a/rs/moq-net/src/lite/subscriber.rs
-+++ b/rs/moq-net/src/lite/subscriber.rs
-@@ -5086,7 +5086,7 @@ impl Announced {
+diff --git a/rs/moq-net/src/lite/subscriber/announce.rs b/rs/moq-net/src/lite/subscriber/announce.rs
+--- a/rs/moq-net/src/lite/subscriber/announce.rs
++++ b/rs/moq-net/src/lite/subscriber/announce.rs
+@@ -863,7 +863,7 @@ impl Announced {
  		};
  		self.held.pop();
  		if let Held::Attached { route: entry, .. } = held {
@@ -20,7 +20,7 @@ diff --git a/rs/moq-net/src/lite/subscriber.rs b/rs/moq-net/src/lite/subscriber.
  		}
  	}
  
-@@ -5173,7 +5173,7 @@ fn mint_sources<K: Clone + Send + Sync + 'static>(
+@@ -950,7 +950,7 @@ fn mint_sources<K: Clone + Send + Sync + 'static>(
  		let validity = if subscriber.version.has_identity() {
  			Default::default()
  		} else {
@@ -29,17 +29,17 @@ diff --git a/rs/moq-net/src/lite/subscriber.rs b/rs/moq-net/src/lite/subscriber.
  		};
  		// The source is whole before the requester sees it: relayed, and with every
  		// handler in place, so what it asks for before the serve machine first runs
-@@ -5209,7 +5209,8 @@ struct AnnouncedRoute<K = Path> {
+@@ -986,7 +986,8 @@ pub(super) struct AnnouncedRoute<K = Path> {
  	/// without recomputing the chain.
- 	route: crate::origin::RouteInfo,
+ 	pub(super) route: crate::origin::RouteInfo,
  	/// Dropping it retracts the route and rejects its queued requests.
--	dynamic: crate::origin::Claim,
+-	pub(super) dynamic: crate::origin::Claim,
 +	// MUTATION: never dropped, so a route outlives the session that announced it.
-+	dynamic: std::mem::ManuallyDrop<crate::origin::Claim>,
++	pub(super) dynamic: std::mem::ManuallyDrop<crate::origin::Claim>,
  	/// Closes as the route goes, which closes every source it minted.
  	live: kio::Producer<()>,
  	/// Queues this route on its prefix's ready set when its request queue wakes.
-@@ -5227,7 +5228,7 @@ impl<K: Clone + Send + Sync + 'static> AnnouncedRoute<K> {
+@@ -1004,7 +1005,7 @@ impl<K: Clone + Send + Sync + 'static> AnnouncedRoute<K> {
  	) -> Self {
  		Self {
  			route,

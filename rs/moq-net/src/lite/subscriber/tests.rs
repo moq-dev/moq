@@ -2703,7 +2703,7 @@ async fn a_duplicate_of_an_arriving_copy_waits_for_it_to_settle() {
 		);
 		let waiter = kio::Waiter::noop();
 		assert!(duplicate.poll_serve(&waiter).is_pending(), "first fails: {first_fails}");
-		assert_eq!(duplicate.state.name(), "Hold", "first fails: {first_fails}");
+		assert_eq!(duplicate.state_name(), "Hold", "first fails: {first_fails}");
 		// Counted, but not holding the end open while it waits, so the end settles however
 		// long the stream of the copy it waits on stalls.
 		assert_eq!(tail.read().streams(), 1);
@@ -6618,7 +6618,7 @@ async fn a_group_stream_waiting_unread_is_paused() {
 		let (recv, windows) = crate::transport::boxed::test::shaped(recv);
 		let mut group = GroupRecv::new(subscriber.clone(), Reader::new(recv, version));
 		assert!(group.poll_serve(&kio::Waiter::noop()).is_pending());
-		assert_eq!(group.state.name(), step);
+		assert_eq!(group.state_name(), step);
 		assert!(windows.paused(), "{step}");
 
 		if let Some(accepted) = accepted {

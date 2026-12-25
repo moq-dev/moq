@@ -13,10 +13,10 @@
 # broadcast parks forever instead of closing. Leaking only one is not a leak:
 # any one left in place still closes the front. Older versions route through
 # `PrefixRun`'s `Announced` instead, which this drill never reaches.
-diff --git a/rs/moq-net/src/lite/subscriber.rs b/rs/moq-net/src/lite/subscriber.rs
---- a/rs/moq-net/src/lite/subscriber.rs
-+++ b/rs/moq-net/src/lite/subscriber.rs
-@@ -1218,9 +1218,7 @@ impl SubscriberDriver {
+diff --git a/rs/moq-net/src/lite/subscriber/driver.rs b/rs/moq-net/src/lite/subscriber/driver.rs
+--- a/rs/moq-net/src/lite/subscriber/driver.rs
++++ b/rs/moq-net/src/lite/subscriber/driver.rs
+@@ -129,9 +129,7 @@ impl SubscriberDriver {
  		self.subscriber.note_end(err);
  		// Before the copies they serve, so each front reads what its copy fails with as its
  		// source going, not as the track's verdict.
@@ -27,17 +27,20 @@ diff --git a/rs/moq-net/src/lite/subscriber.rs b/rs/moq-net/src/lite/subscriber.
  		self.cleanup.abort(err);
  	}
  
-@@ -2844,7 +2842,8 @@ struct SourceServe {
+diff --git a/rs/moq-net/src/lite/subscriber/announce.rs b/rs/moq-net/src/lite/subscriber/announce.rs
+--- a/rs/moq-net/src/lite/subscriber/announce.rs
++++ b/rs/moq-net/src/lite/subscriber/announce.rs
+@@ -323,7 +323,8 @@ pub(super) struct SourceServe {
  	path: Path,
  	identity: Option<crate::Identity>,
  	node: Option<crate::route::NodeName>,
--	source: crate::model::broadcast::SourceGuard,
+-	pub(super) source: crate::model::broadcast::SourceGuard,
 +	// MUTATION: never dropped, so a session that ends keeps every source it minted alive.
-+	source: std::mem::ManuallyDrop<crate::model::broadcast::SourceGuard>,
- 	dynamic: crate::broadcast::Requests,
++	pub(super) source: std::mem::ManuallyDrop<crate::model::broadcast::SourceGuard>,
+ 	pub(super) dynamic: crate::broadcast::Requests,
  	route: Option<kio::Consumer<()>>,
  	// A dedicated close-watch handle, since each pending operation needs its own.
-@@ -3009,7 +3008,7 @@ impl SourceServe {
+@@ -528,7 +529,7 @@ impl SourceServe {
  			path: minted.path,
  			identity: minted.identity,
  			node: minted.node,
@@ -46,7 +49,7 @@ diff --git a/rs/moq-net/src/lite/subscriber.rs b/rs/moq-net/src/lite/subscriber.
  			datagram_requests: minted.handlers.datagrams,
  			dynamic: minted.handlers.tracks,
  			route: minted.route,
-@@ -3117,7 +3116,7 @@ impl kio::Task for SourceServe {
+@@ -632,7 +633,7 @@ impl kio::Task for SourceServe {
  					let serve = TrackServe {
  						validity: self.dynamic.validity().clone(),
  						route: self.route.clone(),
@@ -55,10 +58,13 @@ diff --git a/rs/moq-net/src/lite/subscriber.rs b/rs/moq-net/src/lite/subscriber.
  						subscriber: self.subscriber.clone(),
  						path: self.path.clone(),
  						identity: self.identity.clone(),
-@@ -4737,11 +4736,7 @@ impl TrackServe {
+diff --git a/rs/moq-net/src/lite/subscriber/subscribe.rs b/rs/moq-net/src/lite/subscriber/subscribe.rs
+--- a/rs/moq-net/src/lite/subscriber/subscribe.rs
++++ b/rs/moq-net/src/lite/subscriber/subscribe.rs
+@@ -769,11 +769,7 @@ impl TrackServe {
  	/// still open as the track's verdict: a session that failed its copies before closing their
  	/// sources would end tracks its relay could resume on the next route.
- 	fn close_if_ending(&self) {
+ 	pub(super) fn close_if_ending(&self) {
 -		if let Some(source) = &self.source
 -			&& self.subscriber.session.poll_ending(&kio::Waiter::noop()).is_ready()
 -		{

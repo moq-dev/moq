@@ -39,7 +39,7 @@ Follow `rs/moq-net/verify/README.md`. Replay on the real stack in `rs/moq-net/te
 
 ## Coverage
 
-Sync commit: `a943b7156746e28f5990b866debc8f760868811c`, plus the re-armed backfill of a group a draining replaced copy's cache evicts, which needs no step here: no cache evicts a held group (see Not covered). Nor does a finished copy failing a read whose history it could not recover: no fetch is refused, and `EndOk` already waits for `Drained`. Run `git log a943b71567.. -- rs/moq-net/src/model/resume.rs rs/moq-net/src/model/resume rs/moq-net/src/model/front.rs rs/moq-net/src/model/origin.rs rs/moq-net/src/model/origin rs/moq-net/src/model/track.rs rs/moq-net/src/model/track rs/moq-net/src/lite/subscriber.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
+Sync commit: `a943b7156746e28f5990b866debc8f760868811c`, plus the re-armed backfill of a group a draining replaced copy's cache evicts, which needs no step here: no cache evicts a held group (see Not covered). Nor does a finished copy failing a read whose history it could not recover: no fetch is refused, and `EndOk` already waits for `Drained`. Run `git log a943b71567.. -- rs/moq-net/src/model/resume.rs rs/moq-net/src/model/resume rs/moq-net/src/model/front.rs rs/moq-net/src/model/origin.rs rs/moq-net/src/model/origin rs/moq-net/src/model/track.rs rs/moq-net/src/model/track rs/moq-net/src/lite/subscriber.rs rs/moq-net/src/lite/subscriber` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
 
 | Code | Model |
 | --- | --- |
@@ -51,7 +51,7 @@ Sync commit: `a943b7156746e28f5990b866debc8f760868811c`, plus the re-armed backf
 | `rs/moq-net/src/model/resume/recover.rs` `Recover::poll_fetch`; `rs/moq-net/src/model/resume/fetch.rs` `Fetching`; `rs/moq-net/src/model/track/consumer.rs` `fetch_group` | `Ask` |
 | `rs/moq-net/src/model/front.rs` `track_ended`, `Action::Finish`; `rs/moq-net/src/model/origin/front.rs` `TrackIo::end` | `FrontFinish`, `Whole` |
 | `rs/moq-net/src/model/front.rs` failover and its unroutable end, `Action::Reroute` | `Switch`, `FrontFail` |
-| `rs/moq-net/src/lite/subscriber.rs` `TrackServe::close_if_ending`, `SubscriberDriver::abort` | `Shows`, `Withdraw`, `FrontFail` |
+| `rs/moq-net/src/lite/subscriber/subscribe.rs` `TrackServe::close_if_ending`; `rs/moq-net/src/lite/subscriber/driver.rs` `SubscriberDriver::abort` | `Shows`, `Withdraw`, `FrontFail` |
 | `rs/moq-net/src/model/resume.rs` `Route::answering`, `Phase::Finished` | `Answering`, `LetGo` |
 | `rs/moq-net/src/model/front.rs` `Action::Forget`, `Front::track_needs`; `rs/moq-net/src/model/track/producer.rs` `TrackWeak::is_held`, `TrackWeak::poll_held_changed` | `Forget`, `Reads`, `Park` |
 | `rs/moq-net/src/model/front.rs` `Front::lagged`, `Front::standby_route`, `Front::watch_for`, `Track::demoted`; `rs/moq-net/src/model/standby.rs` `Standby::poll`, `Evidence::report`, `Evidence::settle`; `rs/moq-net/src/model/track/consumer.rs` `Consumer::debts`; `rs/moq-net/src/model/track/state/groups.rs` `debt`; `rs/moq-net/src/model/track/fill.rs` `FillState::awaits` | `Lag`, `OwedFrom`, `Returns`, `NoReturn` |

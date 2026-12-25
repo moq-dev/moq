@@ -31,7 +31,7 @@ live and mixed-range configurations. The witnesses cover preemption, waiting, gi
 blocking behind a live stream.
 
 Keep `World::poll` in step with `TrackRun::poll_step` and `poll_track` in
-[the publisher](../src/lite/publisher.rs). Refresh ranks, skip the open for a rank change,
+[the publisher](../src/lite/publisher/run.rs). Refresh ranks, skip the open for a rank change,
 then check the cache before retrying. The model supplies the peer and cache. The driver
 tests cover the boundary, including wake delivery, registration, cancellation, listing
 streams under the lock and returning displaced groups unread.

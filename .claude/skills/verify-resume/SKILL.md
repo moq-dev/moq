@@ -35,7 +35,7 @@ Follow `rs/moq-net/verify/README.md`. Replay as a test in `model/resume/test.rs`
 
 ## Coverage
 
-Sync commit: `bdda60ac0cf0442dc0bea01e6a315b034165a841`, plus a finished track's serving copy that fails owing history failing its read. Run `git log bdda60ac0cf0442dc0bea01e6a315b034165a841.. -- rs/moq-net/src/model/resume.rs rs/moq-net/src/model/resume rs/moq-net/src/model/skips.rs rs/moq-net/src/model/track.rs rs/moq-net/src/model/track rs/moq-net/src/lite/subscriber.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
+Sync commit: `bdda60ac0cf0442dc0bea01e6a315b034165a841`, plus a finished track's serving copy that fails owing history failing its read. Run `git log bdda60ac0cf0442dc0bea01e6a315b034165a841.. -- rs/moq-net/src/model/resume.rs rs/moq-net/src/model/resume rs/moq-net/src/model/skips.rs rs/moq-net/src/model/track.rs rs/moq-net/src/model/track rs/moq-net/src/lite/subscriber.rs rs/moq-net/src/lite/subscriber` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
 
 | Code | Model |
 | --- | --- |

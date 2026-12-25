@@ -402,7 +402,7 @@ async fn a_group_served_again_on_lite_04_takes_over() {
 
 	let mut again = stream(&serve, 7, b"again").await;
 	assert!(again.poll_serve(&waiter).is_pending());
-	assert_eq!(again.state.name(), "Hold");
+	assert_eq!(again.state_name(), "Hold");
 	drop(reading);
 	first.abort();
 	let every = crate::track::Subscription::default().with_range(..).with_max(None);
@@ -432,7 +432,7 @@ async fn a_group_on_another_subscription_takes_over() {
 		serve.subscriber.subscribes.lock().insert(id, entry);
 		let mut group = stream(&serve, id, b"again").await;
 		assert!(group.poll_serve(&waiter).is_pending());
-		assert_eq!(group.state.name(), "Hold");
+		assert_eq!(group.state_name(), "Hold");
 		waiting.push(group);
 	}
 	assert_eq!(track.waiting_on(3), 1, "one copy, however many wait on it");
