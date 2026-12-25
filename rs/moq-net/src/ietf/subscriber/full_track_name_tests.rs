@@ -8,19 +8,12 @@ async fn an_unencodable_track_name_fails_only_its_subscription() {
 	for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
 		let (session, peer) = memory::pair(memory::Config::default());
 		let (tasks, _task_set) = TaskSet::new();
-		let subscriber = Subscriber::new(
-			crate::clock::sim(),
+		let subscriber = Subscriber::new(SubscriberConfig::test(
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
-			Control::new(false),
-			crate::NodeId::TEST_PEER,
-			peer::PeerSetup::declared(peer::Peer::default()),
-			crate::Hop::new(1).unwrap(),
-			None,
 			version,
 			tasks,
-			Default::default(),
-		);
+		));
 		// One byte past 4096 with the 9-byte namespace.
 		let long = "x".repeat(4088);
 		for (name, fits) in [(long.as_str(), false), ("video", true)] {

@@ -414,9 +414,54 @@ impl std::task::Wake for RequestWaker {
 	}
 }
 
+pub(in crate::ietf) struct PublisherConfig {
+	/// The runtime that arms the advertise, retry, and linger timers.
+	pub runtime: crate::clock::Deadlines,
+	pub session: Transport,
+	/// The origin we read local broadcasts from. Traffic stats are attributed
+	/// through this handle: tag it with [`origin::Consumer::with_stats`] first.
+	pub origin: origin::Consumer,
+	pub control: Control,
+	/// The identity assigned to the peer (a fresh per-session id, or one the caller
+	/// pinned with `with_peer_node`), used when the peer declares none itself.
+	pub peer_node: crate::NodeId,
+	/// What the peer declares in its SETUP, filled when that stream is read.
+	pub peer_setup: peer::PeerSetup,
+	pub version: Version,
+	/// Our grant, which bounds what we advertise and serve.
+	pub auth: crate::auth::Link,
+	/// Shared with the driver, which drains once every advertisement is withdrawn.
+	pub withdrawal: crate::session::Withdrawal,
+	/// Shared with the driver, which drains once no dispatched serve owes the peer data.
+	pub owed: Arc<AtomicUsize>,
+	/// Counts the subscriptions the peer holds, for the session's subscriptions peak.
+	pub subscriptions: crate::session::Slots,
+}
+
+#[cfg(test)]
+impl PublisherConfig {
+	/// An accepted session on the simulated clock, whose peer declared nothing and whose
+	/// grant is unrestricted. Override a field to test it.
+	pub fn test(session: Transport, origin: origin::Consumer, version: Version) -> Self {
+		Self {
+			runtime: crate::clock::sim(),
+			session,
+			origin,
+			control: Control::new(false),
+			peer_node: crate::NodeId::TEST_PEER,
+			peer_setup: peer::PeerSetup::declared(peer::Peer::default()),
+			version,
+			auth: crate::auth::Link::ietf(),
+			withdrawal: Default::default(),
+			owed: Default::default(),
+			subscriptions: Default::default(),
+		}
+	}
+}
+
 #[derive(Clone)]
 pub(in crate::ietf) struct Publisher {
-	pub(in crate::ietf) withdrawal: crate::session::Withdrawal,
+	pub(in crate::ietf::publisher) withdrawal: crate::session::Withdrawal,
 	// Arms the advertise, retry, and linger timers.
 	pub(in crate::ietf::publisher) runtime: crate::clock::Deadlines,
 	pub(in crate::ietf::publisher) session: Transport,
@@ -441,9 +486,9 @@ pub(in crate::ietf) struct Publisher {
 	// shrink withdraws what it no longer covers.
 	pub(in crate::ietf::publisher) auth: crate::auth::Link,
 	// Dispatched finite serves, including those not yet polled.
-	pub(in crate::ietf) owed: Arc<AtomicUsize>,
+	pub(in crate::ietf::publisher) owed: Arc<AtomicUsize>,
 	// Subscriptions the peer holds, PUBLISHes for its listings included, counted for the peak.
-	pub(in crate::ietf) subscriptions: crate::session::Slots,
+	pub(in crate::ietf::publisher) subscriptions: crate::session::Slots,
 	// Ranks every subscription's group streams against each other for the transport.
 	pub(in crate::ietf::publisher) priority: PriorityQueue,
 }
@@ -2286,30 +2331,22 @@ pub(super) fn deliver_refusal(
 }
 
 impl Publisher {
-	pub fn new(
-		runtime: crate::clock::Deadlines,
-		session: Transport,
-		origin: origin::Consumer,
-		control: Control,
-		peer_node: crate::NodeId,
-		peer_setup: peer::PeerSetup,
-		version: Version,
-	) -> Self {
+	pub fn new(config: PublisherConfig) -> Self {
 		Self {
-			withdrawal: Default::default(),
-			runtime,
-			session,
-			self_origin: crate::Hop::from(origin.node()),
+			withdrawal: config.withdrawal,
+			runtime: config.runtime,
+			session: config.session,
+			self_origin: crate::Hop::from(config.origin.node()),
 			// Serving the peer is not a local reader asking to discover anything.
-			origin: origin.serving(),
-			control,
-			peer_node,
-			peer_setup,
+			origin: config.origin.serving(),
+			control: config.control,
+			peer_node: config.peer_node,
+			peer_setup: config.peer_setup,
 			joins: Default::default(),
-			version,
-			auth: crate::auth::Link::new(false),
-			owed: Default::default(),
-			subscriptions: Default::default(),
+			version: config.version,
+			auth: config.auth,
+			owed: config.owed,
+			subscriptions: config.subscriptions,
 			priority: Default::default(),
 		}
 	}
@@ -2320,12 +2357,6 @@ impl Publisher {
 		if let Some(join) = join {
 			join.joins.lock().insert(join.request_id, Some(Joined::Empty));
 		}
-	}
-
-	/// Bound what we publish by the grant this session's tokens earn.
-	pub fn with_auth(mut self, auth: crate::auth::Link) -> Self {
-		self.auth = auth;
-		self
 	}
 
 	/// What the peer declared in its SETUP.

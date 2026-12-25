@@ -30,19 +30,12 @@ fn harness_with(version: Version, config: memory::Config) -> Harness {
 	let (session, peer) = memory::pair(config);
 	let (tasks, mut task_set) = TaskSet::new();
 	let driver = kio::clock::sim::spawn(async move { kio::wait(|waiter| task_set.poll(waiter)).await });
-	let subscriber = Subscriber::new(
-		crate::clock::sim(),
+	let subscriber = Subscriber::new(SubscriberConfig::test(
 		crate::driver::Transport::new(session.clone()),
 		crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		peer::PeerSetup::declared(peer::Peer::default()),
-		crate::Hop::new(1).unwrap(),
-		None,
 		version,
 		tasks,
-		Default::default(),
-	);
+	));
 	let broadcast = crate::broadcast::Info::default().produce();
 	let lister = Arc::new(broadcast.requests().lister().unwrap());
 	let tracks = broadcast.consume().tracks().unwrap();

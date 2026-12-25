@@ -81,20 +81,15 @@ async fn a_subscription_renews_with_the_session_credential() {
 		let (tasks, _task_set) = crate::util::TaskSet::new();
 		let credential = crate::auth::Link::ietf();
 		credential.carry(Some(token(b"first")), false);
-		let mut subscriber = Subscriber::new(
-			crate::clock::sim(),
-			crate::driver::Transport::new(session.clone()),
-			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
-			Control::new(false),
-			crate::NodeId::TEST_PEER,
-			peer::PeerSetup::declared(peer::Peer::default()),
-			crate::Hop::new(1).unwrap(),
-			None,
-			version,
-			tasks,
-			Default::default(),
-		)
-		.with_auth(credential.clone());
+		let mut subscriber = Subscriber::new(SubscriberConfig {
+			auth: credential.clone(),
+			..SubscriberConfig::test(
+				crate::driver::Transport::new(session.clone()),
+				crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
+				version,
+				tasks,
+			)
+		});
 		let producer = crate::broadcast::Info::default().produce();
 		let mut dynamic = producer.requests();
 		let track = producer.consume().track("video").unwrap();
@@ -189,19 +184,15 @@ impl JoinRun {
 		control: Control,
 	) -> Self {
 		let (tasks, _task_set) = crate::util::TaskSet::new();
-		let subscriber = Subscriber::new(
-			crate::clock::sim(),
-			crate::driver::Transport::new(session.clone()),
-			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
+		let subscriber = Subscriber::new(SubscriberConfig {
 			control,
-			crate::NodeId::TEST_PEER,
-			peer::PeerSetup::declared(peer::Peer::default()),
-			crate::Hop::new(1).unwrap(),
-			None,
-			version,
-			tasks.clone(),
-			Default::default(),
-		);
+			..SubscriberConfig::test(
+				crate::driver::Transport::new(session.clone()),
+				crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
+				version,
+				tasks.clone(),
+			)
+		});
 
 		let producer = crate::broadcast::Info::default().produce();
 		let mut dynamic = producer.requests();
@@ -255,21 +246,22 @@ impl Drop for JoinRun {
 	}
 }
 
-fn pending_join(session: Transport, version: Version) -> (Subscriber, track::Producer, TaskSet) {
+fn pending_join(
+	session: Transport,
+	version: Version,
+	auth: crate::auth::Link,
+) -> (Subscriber, track::Producer, TaskSet) {
 	let (tasks, task_set) = TaskSet::new();
-	let subscriber = Subscriber::new(
-		crate::clock::sim(),
-		session,
-		crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		peer::PeerSetup::default(),
-		crate::Hop::new(1).unwrap(),
-		None,
-		version,
-		tasks,
-		Default::default(),
-	);
+	let subscriber = Subscriber::new(SubscriberConfig {
+		auth,
+		peer_setup: peer::PeerSetup::default(),
+		..SubscriberConfig::test(
+			session,
+			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
+			version,
+			tasks,
+		)
+	});
 	let track = track::Producer::new(
 		std::sync::Arc::new(crate::broadcast::Info::default()),
 		"video",
@@ -296,19 +288,12 @@ async fn revoked_child_fetch(accepted: bool) {
 		.with_unacked_fin();
 		let log = session.log.clone();
 		let (tasks, _task_set) = TaskSet::new();
-		let mut subscriber = Subscriber::new(
-			crate::clock::sim(),
+		let mut subscriber = Subscriber::new(SubscriberConfig::test(
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
-			Control::new(false),
-			crate::NodeId::TEST_PEER,
-			peer::PeerSetup::declared(peer::Peer::default()),
-			crate::Hop::new(1).unwrap(),
-			None,
 			version,
 			tasks,
-			Default::default(),
-		);
+		));
 		let auth = subscriber.auth.clone();
 		let broadcast = crate::broadcast::Info::default().produce();
 		let mut dynamic = broadcast.requests();
@@ -364,19 +349,12 @@ async fn an_unbound_alias_refuses_before_the_fin_is_acked() {
 	let session = ScriptedSession::per_stream(vec![subscribe_ok(version, None)]).with_unacked_fin();
 	let log = session.log.clone();
 	let (tasks, _task_set) = TaskSet::new();
-	let mut subscriber = Subscriber::new(
-		crate::clock::sim(),
+	let mut subscriber = Subscriber::new(SubscriberConfig::test(
 		crate::driver::Transport::new(session.clone()),
 		crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		peer::PeerSetup::declared(peer::Peer::default()),
-		crate::Hop::new(1).unwrap(),
-		None,
 		version,
 		tasks,
-		Default::default(),
-	);
+	));
 	// Another subscription to the same track already holds alias 7.
 	subscriber.state.lock().subscribes.insert(
 		RequestId(99),
@@ -424,7 +402,11 @@ async fn an_unbound_alias_refuses_before_the_fin_is_acked() {
 async fn a_request_failing_mid_head_settles_the_fill() {
 	let version = Version::Draft18;
 	let session = ScriptedSession::per_stream_reset(vec![fetch_ok(version)]);
-	let (subscriber, track, _tasks) = pending_join(crate::driver::Transport::new(session.clone()), version);
+	let (subscriber, track, _tasks) = pending_join(
+		crate::driver::Transport::new(session.clone()),
+		version,
+		crate::auth::Link::ietf(),
+	);
 	let fill = subscriber.state.lock().subscribes[&RequestId(99)].fill.clone();
 	// A fetch stream is writing the head.
 	if let Ok(mut state) = fill.write() {
@@ -444,7 +426,11 @@ async fn invalid_joining_open_is_refused() {
 	for retired in [false, true] {
 		let session = ScriptedSession::new(Vec::new()).without_credit();
 		let log = session.log.clone();
-		let (mut subscriber, track, _tasks) = pending_join(crate::driver::Transport::new(session.clone()), version);
+		let (mut subscriber, track, _tasks) = pending_join(
+			crate::driver::Transport::new(session.clone()),
+			version,
+			crate::auth::Link::ietf(),
+		);
 		let route = kio::Producer::new(());
 		subscriber.validity = crate::model::broadcast::RequestValidity::token(Some(route.consume()));
 		let mut joining = subscriber.start_joining_fetch(RequestId(99), &track).unwrap();
@@ -468,7 +454,11 @@ async fn invalid_joining_open_is_refused() {
 async fn a_joining_fetch_waits_for_stream_credit() {
 	let version = Version::Draft18;
 	let session = ScriptedSession::new(Vec::new()).without_credit();
-	let (subscriber, track, _tasks) = pending_join(crate::driver::Transport::new(session.clone()), version);
+	let (subscriber, track, _tasks) = pending_join(
+		crate::driver::Transport::new(session.clone()),
+		version,
+		crate::auth::Link::ietf(),
+	);
 	let mut joining = subscriber.start_joining_fetch(RequestId(99), &track).unwrap();
 	assert!(
 		joining.poll(&kio::Waiter::noop()).is_pending(),
@@ -487,7 +477,11 @@ async fn a_joining_fetch_stalled_on_credit_resets_when_cancelled() {
 	let version = Version::Draft18;
 	let session = ScriptedSession::new(Vec::new()).with_send_window(1);
 	let log = session.log.clone();
-	let (subscriber, track, mut tasks) = pending_join(crate::driver::Transport::new(session.clone()), version);
+	let (subscriber, track, mut tasks) = pending_join(
+		crate::driver::Transport::new(session.clone()),
+		version,
+		crate::auth::Link::ietf(),
+	);
 	let mut joining = subscriber.start_joining_fetch(RequestId(99), &track).unwrap();
 	assert!(joining.poll(&kio::Waiter::noop()).is_pending());
 	assert_eq!(log.writes.lock().unwrap().len(), 1, "{version}: stalled mid-message");
@@ -511,7 +505,11 @@ async fn cancelling_a_joining_fetch_open_spends_no_id() {
 	let gate = kio::Producer::new(false);
 	let session = ScriptedSession::gated_open(Vec::new(), gate.consume());
 	let log = session.log.clone();
-	let (subscriber, track, mut tasks) = pending_join(crate::driver::Transport::new(session.clone()), version);
+	let (subscriber, track, mut tasks) = pending_join(
+		crate::driver::Transport::new(session.clone()),
+		version,
+		crate::auth::Link::ietf(),
+	);
 	let mut joining = subscriber.start_joining_fetch(RequestId(99), &track).unwrap();
 	assert!(joining.poll(&kio::Waiter::noop()).is_pending());
 	drop(joining);
@@ -1216,19 +1214,15 @@ async fn abandon_group_fetch(version: Version, stage: FetchStage) {
 	let session = ScriptedSession::new(Vec::new());
 	let session = if waiting { session.without_credit() } else { session };
 	let (tasks, _task_set) = TaskSet::new();
-	let mut subscriber = Subscriber::new(
-		crate::clock::sim(),
-		crate::driver::Transport::new(session.clone()),
-		crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		peer::PeerSetup::default(),
-		crate::Hop::new(1).unwrap(),
-		None,
-		version,
-		tasks,
-		Default::default(),
-	);
+	let mut subscriber = Subscriber::new(SubscriberConfig {
+		peer_setup: peer::PeerSetup::default(),
+		..SubscriberConfig::test(
+			crate::driver::Transport::new(session.clone()),
+			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
+			version,
+			tasks,
+		)
+	});
 	let route = kio::Producer::new(());
 	subscriber.validity = crate::model::broadcast::RequestValidity::token(Some(route.consume()));
 	let track = track::Producer::new(
@@ -1477,20 +1471,15 @@ async fn a_refused_track_status_learns_the_track_from_fetch_ok() {
 		);
 		let session = ScriptedSession::per_stream_eof(vec![refused, ok, objects]);
 		let (tasks, _task_set) = crate::util::TaskSet::new();
-		let subscriber = Subscriber::new(
-			crate::clock::sim(),
-			crate::driver::Transport::new(session.clone()),
-			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
-			Control::new(false),
-			crate::NodeId::TEST_PEER,
-			peer::PeerSetup::declared(peer::Peer::default()),
-			crate::Hop::new(1).unwrap(),
-			None,
-			version,
-			tasks,
-			Default::default(),
-		)
-		.with_auth(credential.clone());
+		let subscriber = Subscriber::new(SubscriberConfig {
+			auth: credential.clone(),
+			..SubscriberConfig::test(
+				crate::driver::Transport::new(session.clone()),
+				crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
+				version,
+				tasks,
+			)
+		});
 
 		let producer = crate::broadcast::Info::default().produce();
 		let mut dynamic = producer.requests();
@@ -1569,19 +1558,15 @@ async fn a_group_fetch_reset_after_fetch_ok_aborts_the_group() {
 
 	let session = ScriptedSession::per_stream_reset(vec![ok]);
 	let (tasks, _task_set) = crate::util::TaskSet::new();
-	let subscriber = Subscriber::new(
-		crate::clock::sim(),
-		crate::driver::Transport::new(session.clone()),
-		crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		peer::PeerSetup::default(),
-		crate::Hop::new(1).unwrap(),
-		None,
-		VERSION,
-		tasks,
-		Default::default(),
-	);
+	let subscriber = Subscriber::new(SubscriberConfig {
+		peer_setup: peer::PeerSetup::default(),
+		..SubscriberConfig::test(
+			crate::driver::Transport::new(session.clone()),
+			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
+			VERSION,
+			tasks,
+		)
+	});
 
 	let track = track::Producer::new(
 		std::sync::Arc::new(crate::broadcast::Info::default()),
@@ -1638,19 +1623,15 @@ async fn a_draft22_end_location_outside_the_range_closes_the_session() {
 
 			let session = ScriptedSession::per_stream_reset(vec![ok]);
 			let (tasks, _task_set) = crate::util::TaskSet::new();
-			let subscriber = Subscriber::new(
-				crate::clock::sim(),
-				crate::driver::Transport::new(session.clone()),
-				crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
-				Control::new(false),
-				crate::NodeId::TEST_PEER,
-				peer::PeerSetup::default(),
-				crate::Hop::new(1).unwrap(),
-				None,
-				version,
-				tasks,
-				Default::default(),
-			);
+			let subscriber = Subscriber::new(SubscriberConfig {
+				peer_setup: peer::PeerSetup::default(),
+				..SubscriberConfig::test(
+					crate::driver::Transport::new(session.clone()),
+					crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
+					version,
+					tasks,
+				)
+			});
 
 			let track = track::Producer::new(
 				std::sync::Arc::new(crate::broadcast::Info::default()),
@@ -1768,19 +1749,15 @@ async fn group_fetch_from_frame(version: Version, legacy: bool, ended: bool) {
 
 	let session = ScriptedSession::per_stream_eof(vec![ok, objects.to_vec()]);
 	let (tasks, _task_set) = crate::util::TaskSet::new();
-	let subscriber = Subscriber::new(
-		crate::clock::sim(),
-		crate::driver::Transport::new(session.clone()),
-		crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		peer::PeerSetup::default(),
-		crate::Hop::new(1).unwrap(),
-		None,
-		version,
-		tasks,
-		Default::default(),
-	);
+	let subscriber = Subscriber::new(SubscriberConfig {
+		peer_setup: peer::PeerSetup::default(),
+		..SubscriberConfig::test(
+			crate::driver::Transport::new(session.clone()),
+			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
+			version,
+			tasks,
+		)
+	});
 
 	let track = track::Producer::new(
 		std::sync::Arc::new(crate::broadcast::Info::default()),
@@ -1909,19 +1886,15 @@ async fn a_draft18_answer_ending_at_a_whole_group_covers_it() {
 
 		let session = ScriptedSession::per_stream_eof(vec![ok, objects]);
 		let (tasks, _task_set) = crate::util::TaskSet::new();
-		let subscriber = Subscriber::new(
-			crate::clock::sim(),
-			crate::driver::Transport::new(session.clone()),
-			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
-			Control::new(false),
-			crate::NodeId::TEST_PEER,
-			peer::PeerSetup::default(),
-			crate::Hop::new(1).unwrap(),
-			None,
-			version,
-			tasks,
-			Default::default(),
-		);
+		let subscriber = Subscriber::new(SubscriberConfig {
+			peer_setup: peer::PeerSetup::default(),
+			..SubscriberConfig::test(
+				crate::driver::Transport::new(session.clone()),
+				crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
+				version,
+				tasks,
+			)
+		});
 		let mut track = track::Producer::new(
 			std::sync::Arc::new(crate::broadcast::Info::default()),
 			"video",
@@ -1997,8 +1970,7 @@ async fn a_forwarded_fetch_refusal_never_answers_the_credential() {
 		));
 		let (_, recv) = session.open_bi(Default::default()).await.unwrap();
 		let mut reader = Reader::new(crate::transport::boxed::RecvStream::new(recv), version);
-		let (subscriber, _, _tasks) = pending_join(Transport::new(session), version);
-		let subscriber = subscriber.with_auth(auth);
+		let (subscriber, _, _tasks) = pending_join(Transport::new(session), version, auth);
 		let mut messages = super::super::request_stream::Messages::new(subscriber.session.clone());
 		assert!(subscriber.credential().0.is_some());
 		assert!(watch.peek().verdict.is_none());
@@ -2030,8 +2002,7 @@ async fn a_namespace_renewal_refusal_answers_the_replacement() {
 		));
 		let transport = Transport::new(session.clone());
 		let stream = Stream::open(&transport, version).await.unwrap();
-		let (subscriber, _, _tasks) = pending_join(transport, version);
-		let mut subscriber = subscriber.with_auth(auth);
+		let (mut subscriber, _, _tasks) = pending_join(transport, version, auth);
 		subscriber.peer_setup.set(peer::Peer::default());
 		let live = kio::Producer::new(());
 		let mut run = std::pin::pin!(subscriber.run_subscribe_namespace(

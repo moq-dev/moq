@@ -853,19 +853,11 @@ async fn drive_unis(
 
 	let (tasks, _task_set) = TaskSet::new();
 	let peer_setup = peer::PeerSetup::default();
-	let subscriber = Subscriber::new(
-		crate::clock::sim(),
-		crate::driver::Transport::new(session.clone()),
-		origin,
-		Control::new(true),
-		crate::NodeId::TEST_PEER,
-		peer_setup.clone(),
-		crate::Hop::new(1).unwrap(),
-		None,
-		version,
-		tasks,
-		Default::default(),
-	);
+	let subscriber = Subscriber::new(SubscriberConfig {
+		control: Control::new(true),
+		peer_setup: peer_setup.clone(),
+		..SubscriberConfig::test(crate::driver::Transport::new(session.clone()), origin, version, tasks)
+	});
 	if let Some(alias) = retired_alias {
 		subscriber.retire_alias(alias);
 	}
@@ -932,19 +924,16 @@ async fn a_flood_of_uni_streams_yields() {
 	let (local, peer) = crate::transport::memory::pair(Default::default());
 	let (tasks, _task_set) = TaskSet::new();
 	let peer_setup = peer::PeerSetup::default();
-	let subscriber = Subscriber::new(
-		crate::clock::sim(),
-		crate::driver::Transport::new(local.clone()),
-		crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
-		Control::new(true),
-		crate::NodeId::TEST_PEER,
-		peer_setup.clone(),
-		crate::Hop::new(1).unwrap(),
-		None,
-		VERSION,
-		tasks,
-		Default::default(),
-	);
+	let subscriber = Subscriber::new(SubscriberConfig {
+		control: Control::new(true),
+		peer_setup: peer_setup.clone(),
+		..SubscriberConfig::test(
+			crate::driver::Transport::new(local.clone()),
+			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
+			VERSION,
+			tasks,
+		)
+	});
 	let (_goaway, goaway) = crate::goaway::Handle::new(false);
 	let mut unis = Unis::new(
 		crate::driver::Transport::new(local.clone()),
@@ -982,28 +971,16 @@ async fn a_flood_of_request_streams_yields() {
 	let peer_setup = peer::PeerSetup::default();
 	peer_setup.set(peer::Peer::default());
 	let transport = crate::driver::Transport::new(local.clone());
-	let publisher = Publisher::new(
-		crate::clock::sim(),
-		transport.clone(),
-		origin.consume(),
-		Control::new(true),
-		crate::NodeId::TEST_PEER,
-		peer_setup.clone(),
-		VERSION,
-	);
-	let subscriber = Subscriber::new(
-		crate::clock::sim(),
-		transport.clone(),
-		origin,
-		Control::new(true),
-		crate::NodeId::TEST_PEER,
-		peer_setup.clone(),
-		crate::Hop::new(1).unwrap(),
-		None,
-		VERSION,
-		tasks,
-		Default::default(),
-	);
+	let publisher = Publisher::new(PublisherConfig {
+		control: Control::new(true),
+		peer_setup: peer_setup.clone(),
+		..PublisherConfig::test(transport.clone(), origin.consume(), VERSION)
+	});
+	let subscriber = Subscriber::new(SubscriberConfig {
+		control: Control::new(true),
+		peer_setup: peer_setup.clone(),
+		..SubscriberConfig::test(transport.clone(), origin, VERSION, tasks)
+	});
 	let mut dispatch = Dispatch::new(transport, publisher, subscriber, VERSION);
 	// Held open and empty, so each accepted stream waits on its header.
 	let mut opened = Vec::new();
@@ -1725,14 +1702,14 @@ async fn our_draft18_goaway_names_the_admitted_request_cutoff() {
 			crate::driver::Transport::new(session.clone()),
 			VERSION,
 			SetupParams {
+				self_origin: Hop::new(1).unwrap(),
+				cost: None,
 				path: None,
 				authority: None,
 				token: None,
 				implementation: None,
 				extensions: Default::default(),
 			},
-			Hop::new(1).unwrap(),
-			None,
 			goaway_protocol,
 			control.clone(),
 			Default::default(),

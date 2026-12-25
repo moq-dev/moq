@@ -874,7 +874,85 @@ pub(super) struct Handles {
 }
 
 impl Session {
-	pub(super) fn new(
+	/// Start moq-lite as `config` says. `bandwidth` is the registry of reservations the
+	/// session probes for.
+	pub(super) fn lite(
+		config: crate::lite::Config,
+		bandwidth: bandwidth::Allocator,
+	) -> Result<(Self, crate::Driver), Error> {
+		let runtime = config.runtime.clone();
+		let session = config.session.clone();
+		let version = config.version;
+		let stats = config.stats.clone();
+		let viewers = config.viewers.clone();
+		let peer_node = config.peer_node;
+		let start = crate::lite::start(config)?;
+		Ok(Self::new(
+			runtime,
+			session,
+			version.into(),
+			start.recv_bandwidth,
+			crate::driver::Protocol::Lite(Box::new(start.driver)),
+			Handles {
+				peer_node,
+				stats,
+				goaway: start.goaway,
+				auth: start.auth,
+				credential: start.credential,
+				estimate: Some(start.estimate),
+				peer_target: Some(start.peer_target),
+				bandwidth,
+				viewers,
+				peer_implementation: start.peer_implementation,
+				datagrams_unrouted: start.datagrams_unrouted,
+				direct: start.direct,
+				synced: start.synced,
+			},
+		))
+	}
+
+	/// Start moq-transport as `config` says. It carries no PROBE, so `bandwidth` and
+	/// `viewers` only reach the session's own handles.
+	pub(super) fn ietf(
+		config: crate::ietf::Config,
+		bandwidth: bandwidth::Allocator,
+		viewers: bandwidth::Viewers,
+	) -> Result<(Self, crate::Driver), Error> {
+		let runtime = config.runtime.clone();
+		let session = config.session.clone();
+		let version = Version::from(config.version);
+		let stats = config.stats.clone();
+		let auth = config.auth.clone();
+		let peer_node = config.peer_node;
+		let peer_implementation = config.peer_implementation.clone();
+		let (protocol, goaway, synced) = crate::ietf::start(config)?;
+		tracing::debug!(?version, "connected");
+		let direct = protocol.direct();
+		Ok(Self::new(
+			runtime,
+			session,
+			version,
+			None,
+			crate::driver::Protocol::Ietf(Box::new(protocol)),
+			Handles {
+				peer_node,
+				stats,
+				goaway,
+				auth,
+				credential: None,
+				estimate: None,
+				peer_target: None,
+				bandwidth,
+				viewers,
+				peer_implementation,
+				datagrams_unrouted: None,
+				direct,
+				synced,
+			},
+		))
+	}
+
+	fn new(
 		runtime: crate::clock::Deadlines,
 		session: crate::driver::Transport,
 		version: Version,

@@ -59,19 +59,15 @@ async fn inline_end_of_track_translates_sparse_wire_object_id_to_frame_count() {
 	let session = crate::lite::test_transport::ScriptedSession::per_stream_eof(vec![bytes]);
 	let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 	let tasks = crate::util::TaskSet::new();
-	let subscriber = Subscriber::new(
-		crate::clock::sim(),
-		crate::driver::Transport::new(session.clone()),
-		origin,
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		peer::PeerSetup::default(),
-		crate::Hop::new(1).unwrap(),
-		None,
-		version,
-		tasks.0.clone(),
-		Default::default(),
-	);
+	let subscriber = Subscriber::new(SubscriberConfig {
+		peer_setup: peer::PeerSetup::default(),
+		..SubscriberConfig::test(
+			crate::driver::Transport::new(session.clone()),
+			origin,
+			version,
+			tasks.0.clone(),
+		)
+	});
 	let info = track::Info::timed().with_timescale(Timescale::MILLI);
 	let track = track::Producer::new(std::sync::Arc::new(crate::broadcast::Info::default()), "video", info);
 	let mut sub = track.subscribe(None);

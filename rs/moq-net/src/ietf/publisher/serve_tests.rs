@@ -77,18 +77,11 @@ fn serve_session(version: Version, info: crate::track::Info, session: ScriptedSe
 
 	let log = session.log.clone();
 
-	let peer_setup = peer::PeerSetup::default();
-	peer_setup.set(peer::Peer::default());
-
-	let publisher = Publisher::new(
-		crate::clock::sim(),
+	let publisher = Publisher::new(PublisherConfig::test(
 		crate::driver::Transport::new(session.clone()),
 		origin.consume(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		peer_setup,
 		version,
-	);
+	));
 
 	Serve {
 		publisher,
@@ -2484,7 +2477,7 @@ async fn track_status_outside_the_grant_is_refused() {
 		let claim = h._origin.forward("live", crate::origin::RouteInfo::new()).unwrap();
 		let auth = crate::auth::Link::new(false);
 		auth.handle().authorize(&nothing());
-		h.publisher = h.publisher.clone().with_auth(auth);
+		h.publisher.auth = auth;
 		let code = kio::clock::timeout(
 			std::time::Duration::from_secs(1),
 			answer_code(&h, track_status("live/cam", true, version), version),
@@ -2503,7 +2496,7 @@ async fn track_status_outside_the_grant_is_refused() {
 		let mut h = serve(version);
 		let claim = h._origin.forward("live", crate::origin::RouteInfo::new()).unwrap();
 		let auth = crate::auth::Link::new(false);
-		h.publisher = h.publisher.clone().with_auth(auth.clone());
+		h.publisher.auth = auth.clone();
 
 		let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
 			.await
@@ -2540,7 +2533,7 @@ async fn a_track_status_token_joins_the_scope() {
 		let auth = crate::auth::Link::new(false);
 		let mut requests = auth.handle().requests();
 		auth.handle().authorize(&crate::auth::Grant::default());
-		h.publisher = h.publisher.clone().with_auth(auth);
+		h.publisher.auth = auth;
 		let mut body = track_status("room", true, version);
 		assert_eq!(body.pop(), Some(0));
 		body.extend([0x01, 0x03, 0x03, 0x03, 0x00, 0xAA]);
@@ -2580,19 +2573,15 @@ async fn track_status_narrowed_while_answering_is_reset() {
 
 		let bi = kio::Producer::new(true);
 		let session = SinkSession::gated_bi(bi.consume());
-		let peer_setup = peer::PeerSetup::default();
-		peer_setup.set(peer::Peer::default());
 		let auth = crate::auth::Link::new(false);
-		let publisher = Publisher::new(
-			crate::clock::sim(),
-			crate::driver::Transport::new(session.clone()),
-			origin.consume(),
-			Control::new(false),
-			crate::NodeId::TEST_PEER,
-			peer_setup,
-			version,
-		)
-		.with_auth(auth.clone());
+		let publisher = Publisher::new(PublisherConfig {
+			auth: auth.clone(),
+			..PublisherConfig::test(
+				crate::driver::Transport::new(session.clone()),
+				origin.consume(),
+				version,
+			)
+		});
 
 		let stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 			.await
@@ -2891,17 +2880,11 @@ async fn a_namespace_too_long_under_the_root_is_refused_per_request() {
 			.consume()
 			.scope(root.as_str(), &crate::Prefixes::all())
 			.unwrap();
-		let peer_setup = peer::PeerSetup::default();
-		peer_setup.set(peer::Peer::default());
-		let publisher = Publisher::new(
-			crate::clock::sim(),
+		let publisher = Publisher::new(PublisherConfig::test(
 			crate::driver::Transport::new(h.session.clone()),
 			scoped,
-			Control::new(false),
-			crate::NodeId::TEST_PEER,
-			peer_setup,
 			version,
-		);
+		));
 		let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
 			.await
 			.unwrap();
@@ -3864,18 +3847,12 @@ async fn a_relay_copy_replays_history_only_to_an_absolute_start() {
 			assert_eq!(warmed, [0, 1], "{version} {filter:?}");
 
 			let session = ScriptedSession::per_stream(vec![Vec::new()]);
-			let peer_setup = peer::PeerSetup::default();
-			peer_setup.set(peer::Peer::default());
 			let mut h = Serve {
-				publisher: Publisher::new(
-					crate::clock::sim(),
+				publisher: Publisher::new(PublisherConfig::test(
 					crate::driver::Transport::new(session.clone()),
 					relay.consume(),
-					Control::new(false),
-					crate::NodeId::TEST_PEER,
-					peer_setup,
 					version,
-				),
+				)),
 				log: session.log.clone(),
 				session,
 				track,
@@ -4936,22 +4913,18 @@ async fn a_kept_join_ends_with_its_token_while_publish_done_waits() {
 
 	let bi = kio::Producer::new(true);
 	let session = SinkSession::gated_bi(bi.consume());
-	let peer_setup = peer::PeerSetup::default();
-	peer_setup.set(peer::Peer::default());
 	let auth = crate::auth::Link::new(false);
 	let mut requests = auth.handle().requests();
 	// A limit of nothing, so only the token admits the subscription.
 	auth.handle().authorize(&crate::auth::Grant::default());
-	let publisher = Publisher::new(
-		crate::clock::sim(),
-		crate::driver::Transport::new(session.clone()),
-		origin.consume(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		peer_setup,
-		version,
-	)
-	.with_auth(auth.clone());
+	let publisher = Publisher::new(PublisherConfig {
+		auth: auth.clone(),
+		..PublisherConfig::test(
+			crate::driver::Transport::new(session.clone()),
+			origin.consume(),
+			version,
+		)
+	});
 
 	let stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 		.await
@@ -5791,7 +5764,7 @@ async fn a_standalone_fetch_token_joins_the_scope() {
 		let auth = crate::auth::Link::new(false);
 		let mut requests = auth.handle().requests();
 		auth.handle().authorize(&crate::auth::Grant::default());
-		h.publisher = h.publisher.clone().with_auth(auth);
+		h.publisher.auth = auth;
 		let msg = ietf::Fetch {
 			authorization_token: Some(request_token()),
 			request_id: FETCH_ID,
@@ -7442,7 +7415,7 @@ async fn a_standalone_fetch_outside_the_grant_is_refused() {
 		settle().await;
 		let auth = crate::auth::Link::new(false);
 		auth.handle().authorize(&nothing);
-		h.publisher = h.publisher.clone().with_auth(auth);
+		h.publisher.auth = auth;
 
 		let buf = standalone_fetch(&h, location, location, GroupOrder::Ascending).await;
 		assert_eq!(
@@ -7459,7 +7432,7 @@ async fn a_standalone_fetch_outside_the_grant_is_refused() {
 		settle().await;
 		let auth = crate::auth::Link::new(false);
 		let mut h = h;
-		h.publisher = h.publisher.clone().with_auth(auth.clone());
+		h.publisher.auth = auth.clone();
 
 		let mut fetch = std::pin::pin!(standalone_fetch(
 			&h,
@@ -7505,19 +7478,15 @@ async fn a_standalone_fetch_narrowed_while_responding_stops() {
 		let bi = kio::Producer::new(true);
 		let credit = kio::Producer::new(false);
 		let session = SinkSession::gated_bi(bi.consume()).with_open_uni_gate(credit.consume());
-		let peer_setup = peer::PeerSetup::default();
-		peer_setup.set(peer::Peer::default());
 		let auth = crate::auth::Link::new(false);
-		let publisher = Publisher::new(
-			crate::clock::sim(),
-			crate::driver::Transport::new(session.clone()),
-			origin.consume(),
-			Control::new(false),
-			crate::NodeId::TEST_PEER,
-			peer_setup,
-			version,
-		)
-		.with_auth(auth.clone());
+		let publisher = Publisher::new(PublisherConfig {
+			auth: auth.clone(),
+			..PublisherConfig::test(
+				crate::driver::Transport::new(session.clone()),
+				origin.consume(),
+				version,
+			)
+		});
 
 		let stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 			.await
@@ -7610,19 +7579,15 @@ async fn a_joining_fetch_narrowed_while_responding_stops() {
 		let bi = kio::Producer::new(true);
 		let credit = kio::Producer::new(false);
 		let session = SinkSession::gated_bi(bi.consume()).with_open_uni_gate(credit.consume());
-		let peer_setup = peer::PeerSetup::default();
-		peer_setup.set(peer::Peer::default());
 		let auth = crate::auth::Link::new(false);
-		let publisher = Publisher::new(
-			crate::clock::sim(),
-			crate::driver::Transport::new(session.clone()),
-			origin.consume(),
-			Control::new(false),
-			crate::NodeId::TEST_PEER,
-			peer_setup,
-			version,
-		)
-		.with_auth(auth.clone());
+		let publisher = Publisher::new(PublisherConfig {
+			auth: auth.clone(),
+			..PublisherConfig::test(
+				crate::driver::Transport::new(session.clone()),
+				origin.consume(),
+				version,
+			)
+		});
 
 		let stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 			.await
@@ -7748,8 +7713,6 @@ async fn a_joining_fetch_outlives_its_subscription_but_not_its_token() {
 		let bi = kio::Producer::new(true);
 		let credit = kio::Producer::new(false);
 		let session = SinkSession::gated_bi(bi.consume()).with_open_uni_gate(credit.consume());
-		let peer_setup = peer::PeerSetup::default();
-		peer_setup.set(peer::Peer::default());
 		let auth = crate::auth::Link::new(false);
 		let mut requests = auth.handle().requests();
 		// A limit of nothing, so only the token admits the subscription.
@@ -7757,16 +7720,14 @@ async fn a_joining_fetch_outlives_its_subscription_but_not_its_token() {
 			true => crate::auth::Grant::default(),
 			false => crate::auth::Grant::all(),
 		});
-		let publisher = Publisher::new(
-			crate::clock::sim(),
-			crate::driver::Transport::new(session.clone()),
-			origin.consume(),
-			Control::new(false),
-			crate::NodeId::TEST_PEER,
-			peer_setup,
-			version,
-		)
-		.with_auth(auth.clone());
+		let publisher = Publisher::new(PublisherConfig {
+			auth: auth.clone(),
+			..PublisherConfig::test(
+				crate::driver::Transport::new(session.clone()),
+				origin.consume(),
+				version,
+			)
+		});
 
 		let stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 			.await
@@ -7946,22 +7907,18 @@ async fn revoked_while(version: Version, parked: Parked) {
 	let bi = kio::Producer::new(!matches!(parked, Parked::Acking));
 	let credit = kio::Producer::new(false);
 	let session = SinkSession::gated_bi(bi.consume()).with_open_uni_gate(credit.consume());
-	let peer_setup = peer::PeerSetup::default();
-	peer_setup.set(peer::Peer::default());
 	let auth = crate::auth::Link::new(false);
 	let mut requests = auth.handle().requests();
 	// A limit of nothing, so only the token admits the subscription.
 	auth.handle().authorize(&crate::auth::Grant::default());
-	let publisher = Publisher::new(
-		crate::clock::sim(),
-		crate::driver::Transport::new(session.clone()),
-		origin.consume(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		peer_setup,
-		version,
-	)
-	.with_auth(auth.clone());
+	let publisher = Publisher::new(PublisherConfig {
+		auth: auth.clone(),
+		..PublisherConfig::test(
+			crate::driver::Transport::new(session.clone()),
+			origin.consume(),
+			version,
+		)
+	});
 
 	let stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 		.await
@@ -8086,17 +8043,11 @@ async fn requests_withdrawn_while_resolving_release_their_demand() {
 async fn withdrawn_during(version: Version, setup: Setup, kind: request::Kind) {
 	let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 	let session = ScriptedSession::new(Vec::new());
-	let peer_setup = peer::PeerSetup::default();
-	peer_setup.set(peer::Peer::default());
-	let publisher = Publisher::new(
-		crate::clock::sim(),
+	let publisher = Publisher::new(PublisherConfig::test(
 		crate::driver::Transport::new(session.clone()),
 		origin.consume(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		peer_setup,
 		version,
-	);
+	));
 	let request = ScriptedSession::new(Vec::new());
 	let stream = Stream::open(&crate::driver::Transport::new(request.clone()), version)
 		.await
@@ -8260,17 +8211,11 @@ async fn refused_track(version: Version, kind: request::Kind, refuser: Refuser) 
 	let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 	let route = origin.route("room", crate::origin::RouteOptions::default()).unwrap();
 	let mut requests = route.broadcast().requests();
-	let peer_setup = peer::PeerSetup::default();
-	peer_setup.set(peer::Peer::default());
-	let publisher = Publisher::new(
-		crate::clock::sim(),
+	let publisher = Publisher::new(PublisherConfig::test(
 		crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
 		origin.consume(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		peer_setup,
 		version,
-	);
+	));
 	let session = ScriptedSession::new(Vec::new());
 	let stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 		.await
@@ -8410,19 +8355,13 @@ async fn a_relay_forwards_a_resume_refusal_s_retry_interval() {
 		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 		let route = origin.route("room", crate::origin::RouteOptions::default()).unwrap();
 		let mut requests = route.broadcast().requests();
-		let peer_setup = peer::PeerSetup::default();
-		peer_setup.set(peer::Peer::default());
 		let session = ScriptedSession::new(Vec::new());
 		let log = session.log.clone();
-		let publisher = Publisher::new(
-			crate::clock::sim(),
+		let publisher = Publisher::new(PublisherConfig::test(
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
-			Control::new(false),
-			crate::NodeId::TEST_PEER,
-			peer_setup,
 			version,
-		);
+		));
 		let stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 			.await
 			.unwrap();
@@ -8945,19 +8884,14 @@ fn serve_on(version: Version, auth: crate::auth::Link, session: ScriptedSession)
 
 	let log = session.log.clone();
 
-	let peer_setup = peer::PeerSetup::default();
-	peer_setup.set(peer::Peer::default());
-
-	let publisher = Publisher::new(
-		crate::clock::sim(),
-		crate::driver::Transport::new(session.clone()),
-		origin.consume(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		peer_setup,
-		version,
-	)
-	.with_auth(auth);
+	let publisher = Publisher::new(PublisherConfig {
+		auth,
+		..PublisherConfig::test(
+			crate::driver::Transport::new(session.clone()),
+			origin.consume(),
+			version,
+		)
+	});
 
 	Serve {
 		publisher,

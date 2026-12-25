@@ -73,19 +73,12 @@ pub(super) async fn refusing_upstream(
 	writer.encode(&refusal).await.unwrap();
 	let script = log.writes.lock().unwrap().clone();
 	let (tasks, task_set) = crate::util::TaskSet::new();
-	let subscriber = Subscriber::new(
-		crate::clock::sim(),
+	let subscriber = Subscriber::new(SubscriberConfig::test(
 		crate::driver::Transport::new(crate::lite::test_transport::ScriptedSession::new(script)),
 		crate::model::ProduceTest::produce(crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap())),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		peer::PeerSetup::declared(peer::Peer::default()),
-		crate::Hop::new(1).unwrap(),
-		None,
 		version,
 		tasks,
-		Default::default(),
-	);
+	));
 	(subscriber, task_set)
 }
 

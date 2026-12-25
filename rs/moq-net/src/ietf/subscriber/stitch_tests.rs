@@ -221,19 +221,15 @@ impl Harness {
 		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 		let tasks = TaskSet::new();
 
-		let subscriber = Subscriber::new(
-			crate::clock::sim(),
-			crate::driver::Transport::new(session.clone()),
-			origin,
-			Control::new(false),
-			crate::NodeId::TEST_PEER,
-			peer::PeerSetup::default(),
-			crate::Hop::new(1).unwrap(),
-			None,
-			VERSION,
-			tasks.0.clone(),
-			Default::default(),
-		);
+		let subscriber = Subscriber::new(SubscriberConfig {
+			peer_setup: peer::PeerSetup::default(),
+			..SubscriberConfig::test(
+				crate::driver::Transport::new(session.clone()),
+				origin,
+				VERSION,
+				tasks.0.clone(),
+			)
+		});
 
 		// The subscriber accepts a timed track at microseconds, matching `run_subscribe`.
 		let info = accepted_info(
@@ -663,15 +659,14 @@ async fn relay_passthrough_via(
 	let downstream = ScriptedSession::per_stream(vec![vec![]]);
 	let peer = peer::PeerSetup::default();
 	peer.set(peer::Peer::default());
-	let publisher = crate::ietf::Publisher::new(
-		crate::clock::sim(),
-		crate::driver::Transport::new(downstream.clone()),
-		served.consume(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		peer,
-		egress,
-	);
+	let publisher = crate::ietf::Publisher::new(crate::ietf::PublisherConfig {
+		peer_setup: peer,
+		..crate::ietf::PublisherConfig::test(
+			crate::driver::Transport::new(downstream.clone()),
+			served.consume(),
+			egress,
+		)
+	});
 	let mut body = Vec::new();
 	let id = if let Some((start, end)) = fetch {
 		let fetch_type = if Filter::is_draft20(egress) {
@@ -3551,19 +3546,15 @@ impl GroupFetchRun {
 
 	async fn with_session(version: Version, session: ScriptedSession) -> Self {
 		let tasks = TaskSet::new();
-		let subscriber = Subscriber::new(
-			crate::clock::sim(),
-			crate::driver::Transport::new(session.clone()),
-			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
-			Control::new(false),
-			crate::NodeId::TEST_PEER,
-			peer::PeerSetup::default(),
-			crate::Hop::new(1).unwrap(),
-			None,
-			version,
-			tasks.0.clone(),
-			Default::default(),
-		);
+		let subscriber = Subscriber::new(SubscriberConfig {
+			peer_setup: peer::PeerSetup::default(),
+			..SubscriberConfig::test(
+				crate::driver::Transport::new(session.clone()),
+				crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
+				version,
+				tasks.0.clone(),
+			)
+		});
 		let (_, recv) = session.open_bi(Default::default()).await.unwrap();
 		let track = track::Producer::new(
 			std::sync::Arc::new(crate::broadcast::Info::default()),

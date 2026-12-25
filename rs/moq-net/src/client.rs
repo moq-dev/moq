@@ -378,15 +378,13 @@ impl Client {
 			lite::Setup::default()
 		};
 
-		// One registry, which the subscriber sends and the session hands out.
-		let viewers = self.viewers();
-		let start = lite::start(lite::Config {
-			runtime: runtime.clone(),
+		let config = lite::Config {
+			runtime,
 			stats: self.stats.clone(),
 			client: link.as_ref().is_none_or(|link| link.link.dialed()),
 			limits: self.limits,
-			viewers: viewers.clone(),
-			session: session.clone(),
+			viewers: self.viewers(),
+			session,
 			link,
 			setup_stream: setup_stream.map(|stream| stream.with_version(version)),
 			publish,
@@ -396,30 +394,8 @@ impl Client {
 			our_setup,
 			peer_setup: None,
 			auth: self.link(version.has_auth(), false)?,
-		})?;
-
-		Ok(Session::new(
-			runtime,
-			session,
-			version.into(),
-			start.recv_bandwidth,
-			crate::driver::Protocol::Lite(Box::new(start.driver)),
-			crate::session::Handles {
-				peer_node,
-				stats: self.stats.clone(),
-				goaway: start.goaway,
-				auth: start.auth,
-				credential: start.credential,
-				estimate: Some(start.estimate),
-				peer_target: Some(start.peer_target),
-				bandwidth: allocator,
-				viewers,
-				peer_implementation: start.peer_implementation,
-				datagrams_unrouted: start.datagrams_unrouted,
-				direct: start.direct,
-				synced: start.synced,
-			},
-		))
+		};
+		Session::lite(config, allocator)
 	}
 
 	/// The origins the session reads from and writes to.
@@ -535,12 +511,10 @@ impl Client {
 						auth.carry(jwt, pinned);
 					}
 				}
-				let peer_implementation = setup::PeerImplementation::default();
-				let (protocol, goaway, synced) = ietf::start(ietf::Config {
-					runtime: runtime.clone(),
+				let config = ietf::Config {
+					runtime,
 					stats: self.stats.clone(),
 					limits: self.limits,
-					session: session.clone(),
 					client: true,
 					publish,
 					subscribe,
@@ -552,37 +526,15 @@ impl Client {
 					token: self.setup_token.clone(),
 					peer_setup_stream: None,
 					peer_declared: None,
-					auth: auth.clone(),
+					auth,
 					early_unis: Vec::new(),
 					extensions: self.extensions,
 					implementation: self.implementation(),
-					peer_implementation: peer_implementation.clone(),
-				})?;
-
-				tracing::debug!(?version, "connected");
-				let direct = protocol.direct();
-				Ok(Connect::Started(Box::new(Session::new(
-					runtime,
+					peer_implementation: Default::default(),
 					session,
-					version,
-					None,
-					crate::driver::Protocol::Ietf(Box::new(protocol)),
-					crate::session::Handles {
-						peer_node,
-						stats: self.stats.clone(),
-						goaway,
-						auth,
-						credential: None,
-						estimate: None,
-						peer_target: None,
-						bandwidth: allocator,
-						viewers: self.viewers(),
-						peer_implementation,
-						datagrams_unrouted: None,
-						direct,
-						synced,
-					},
-				))))
+				};
+				let started = Session::ietf(config, allocator, self.viewers())?;
+				Ok(Connect::Started(Box::new(started)))
 			}
 		}
 	}

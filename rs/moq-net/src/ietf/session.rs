@@ -11,8 +11,9 @@ use crate::{
 use std::task::{Poll, ready};
 
 use super::{
-	Control, Message, Namespaces, PublishNamespaces, Publisher, RecvFill, RecvGroup, Subscriber, Version, active_count,
-	cluster, hidden, peer, request_stream::Reject, request_update, solicit, subscriber::is_protocol_violation,
+	Control, Message, Namespaces, PublishNamespaces, Publisher, PublisherConfig, RecvFill, RecvGroup, Subscriber,
+	SubscriberConfig, Version, active_count, cluster, hidden, peer, request_stream::Reject, request_update, solicit,
+	subscriber::is_protocol_violation,
 };
 
 type RecvStream = crate::transport::boxed::RecvStream;
@@ -267,6 +268,8 @@ pub fn start(config: Config) -> Result<(Driver, crate::goaway::Handle, kio::Cons
 		cost,
 		version,
 		setup: SetupParams {
+			self_origin,
+			cost,
 			path,
 			authority,
 			token,
@@ -382,28 +385,25 @@ impl Launch {
 			session.clone(),
 			version,
 			setup,
-			self_origin,
-			cost,
 			goaway.clone(),
 			control.clone(),
 			stats.clone(),
 		);
 
 		let linked = publish.link() != origin::Link::Local;
-		let mut publisher = Publisher::new(
-			runtime.clone(),
-			session.clone(),
-			publish,
-			control.clone(),
+		let publisher = Publisher::new(PublisherConfig {
+			runtime: runtime.clone(),
+			session: session.clone(),
+			origin: publish,
+			control: control.clone(),
 			peer_node,
-			peer_setup.clone(),
+			peer_setup: peer_setup.clone(),
 			version,
-		)
-		.with_auth(auth.clone());
-		let (tasks, task_set) = TaskSet::new();
-		publisher.withdrawal = withdrawal;
-		publisher.owed = owed;
-		publisher.subscriptions = subscriptions;
+			auth: auth.clone(),
+			withdrawal,
+			owed,
+			subscriptions,
+		});
 
 		// Only the dialing side reports a publication outside its grant: a
 		// server's publish origin is everything the peer may read, not what it
@@ -411,23 +411,23 @@ impl Launch {
 		// origin holds: a grant narrower than that only bounds what crosses.
 		let enforce = (client && !linked).then(|| EnforceGrant::new(auth.clone(), publisher.clone()));
 
-		let mut subscriber = Subscriber::new(
-			runtime.clone(),
-			session.clone(),
-			subscribe,
-			control.clone(),
+		let (tasks, task_set) = TaskSet::new();
+		let subscriber = Subscriber::new(SubscriberConfig {
+			runtime: runtime.clone(),
+			session: session.clone(),
+			origin: subscribe,
+			control: control.clone(),
 			peer_node,
-			peer_setup.clone(),
+			peer_setup: peer_setup.clone(),
 			self_origin,
 			cost,
 			version,
 			tasks,
-			goaway.going_away().clone(),
-		);
-		subscriber.announces = announces;
-		subscriber.tracks = tracks;
-		// Last, so the task following the limit counts against the same slots.
-		let subscriber = subscriber.with_auth(auth.clone());
+			going_away: goaway.going_away().clone(),
+			auth: auth.clone(),
+			announces,
+			tracks,
+		});
 
 		// When the peer's SETUP was pre-read (a gated server accept), monitor GOAWAY on
 		// that stream here; otherwise `Unis` does it when the SETUP arrives on the wire.
@@ -859,8 +859,12 @@ pub(crate) fn decode_peer_setup(parameters: &[u8], version: Version, client: boo
 	})
 }
 
-/// What our SETUP declares beyond the MoQ Cluster options.
+/// What our SETUP declares.
 struct SetupParams {
+	/// Our identity, as a MoQ Cluster option.
+	self_origin: Hop,
+	/// What this link costs to cross, as a MoQ Cluster option.
+	cost: Option<u64>,
 	/// The request path we advertise (clients on URL-less transports); a server passes `None`.
 	path: Option<String>,
 	authority: Option<String>,
@@ -873,14 +877,9 @@ struct SetupParams {
 
 /// Sends our SETUP on a uni stream and keeps it alive: this stream is also our GOAWAY
 /// channel, so a fired drain trigger encodes the GOAWAY here.
-///
-/// `self_origin` and `cost` are the MoQ Cluster options, which declare our identity and
-/// (client-only) what this link costs to cross.
 struct SendSetup {
 	session: Transport,
 	version: Version,
-	self_origin: Hop,
-	cost: Option<u64>,
 	goaway: crate::goaway::Protocol,
 	control: Control,
 	stats: crate::stats::Session,
@@ -908,16 +907,10 @@ enum SetupSend {
 }
 
 impl SendSetup {
-	#[expect(
-		clippy::too_many_arguments,
-		reason = "private plumbing; a single-use argument struct would only rename the parameters"
-	)]
 	fn new(
 		session: Transport,
 		version: Version,
 		params: SetupParams,
-		self_origin: Hop,
-		cost: Option<u64>,
 		goaway: crate::goaway::Protocol,
 		control: Control,
 		stats: crate::stats::Session,
@@ -925,8 +918,6 @@ impl SendSetup {
 		Self {
 			session,
 			version,
-			self_origin,
-			cost,
 			goaway,
 			control,
 			stats,
@@ -950,7 +941,7 @@ impl SendSetup {
 		if let Some(token) = &params.token {
 			super::token::into_setup(&mut parameters, token, version)?;
 		}
-		cluster::peer_into_setup(&mut parameters, self.self_origin, self.cost);
+		cluster::peer_into_setup(&mut parameters, params.self_origin, params.cost);
 		if params.extensions.solicit {
 			solicit::into_setup(&mut parameters, version);
 		}

@@ -104,15 +104,15 @@ async fn echo_harness(assigned: crate::Hop) -> (Publisher, origin::Consumer, Vec
 	let consumer = origin.consume();
 
 	let session = crate::lite::test_transport::SinkSession::new(Default::default());
-	let publisher = Publisher::new(
-		crate::clock::sim(),
-		crate::driver::Transport::new(session.clone()),
-		origin.consume(),
-		Control::new(false),
-		crate::NodeId::new(assigned.id()).unwrap(),
-		peer::PeerSetup::default(),
-		Version::Draft18,
-	);
+	let publisher = Publisher::new(PublisherConfig {
+		peer_node: crate::NodeId::new(assigned.id()).unwrap(),
+		peer_setup: peer::PeerSetup::default(),
+		..PublisherConfig::test(
+			crate::driver::Transport::new(session.clone()),
+			origin.consume(),
+			Version::Draft18,
+		)
+	});
 
 	let mut echoed_hops = crate::Hops::new();
 	echoed_hops.push(crate::Hop::UNKNOWN).unwrap();
@@ -162,15 +162,15 @@ async fn anonymous_chain_is_forwarded_with_zero_and_not_echoed() {
 	let r1 = crate::Hop::new(9).unwrap();
 	let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 	let consumer = origin.consume();
-	let publisher = Publisher::new(
-		crate::clock::sim(),
-		crate::driver::Transport::new(crate::lite::test_transport::SinkSession::new(Default::default())),
-		origin.consume(),
-		Control::new(false),
-		crate::NodeId::new(assigned.id()).unwrap(),
-		peer::PeerSetup::default(),
-		Version::Draft18,
-	);
+	let publisher = Publisher::new(PublisherConfig {
+		peer_node: crate::NodeId::new(assigned.id()).unwrap(),
+		peer_setup: peer::PeerSetup::default(),
+		..PublisherConfig::test(
+			crate::driver::Transport::new(crate::lite::test_transport::SinkSession::new(Default::default())),
+			origin.consume(),
+			Version::Draft18,
+		)
+	});
 	let mut hops = crate::Hops::new();
 	hops.push(crate::Hop::UNKNOWN).unwrap();
 	hops.push(r1).unwrap();
@@ -232,15 +232,15 @@ async fn a_declared_zero_chain_is_not_advertised_back() {
 	let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 	let consumer = origin.consume();
 
-	let publisher = Publisher::new(
-		crate::clock::sim(),
-		crate::driver::Transport::new(crate::lite::test_transport::SinkSession::new(Default::default())),
-		origin.consume(),
-		Control::new(false),
-		crate::NodeId::new(assigned.id()).unwrap(),
-		peer::PeerSetup::default(),
-		Version::Draft18,
-	);
+	let publisher = Publisher::new(PublisherConfig {
+		peer_node: crate::NodeId::new(assigned.id()).unwrap(),
+		peer_setup: peer::PeerSetup::default(),
+		..PublisherConfig::test(
+			crate::driver::Transport::new(crate::lite::test_transport::SinkSession::new(Default::default())),
+			origin.consume(),
+			Version::Draft18,
+		)
+	});
 
 	// The chain as ingress stores it: the peer named itself 0, and `via` is the
 	// identity we assigned that session.
@@ -294,16 +294,11 @@ async fn check_counted_revocation(allowed_writes: usize) {
 	let handle = auth.handle();
 	handle.authorize(&crate::auth::Grant::all());
 	let transport = crate::driver::Transport::new(SinkSession::default());
-	let publisher = Publisher::new(
-		crate::clock::sim(),
-		transport,
-		origin.consume(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		setup,
-		Version::Draft18,
-	)
-	.with_auth(auth.clone());
+	let publisher = Publisher::new(PublisherConfig {
+		peer_setup: setup,
+		auth: auth.clone(),
+		..PublisherConfig::test(transport, origin.consume(), Version::Draft18)
+	});
 	let msg = ietf::SubscribeNamespace {
 		authorization_token: None,
 		request_id: RequestId(1),
@@ -346,15 +341,14 @@ async fn the_ok_counts_only_what_is_advertised() {
 		active_count: true,
 		..Default::default()
 	});
-	let publisher = Publisher::new(
-		crate::clock::sim(),
-		crate::driver::Transport::new(session.clone()),
-		origin.consume(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		setup,
-		Version::Draft18,
-	);
+	let publisher = Publisher::new(PublisherConfig {
+		peer_setup: setup,
+		..PublisherConfig::test(
+			crate::driver::Transport::new(session.clone()),
+			origin.consume(),
+			Version::Draft18,
+		)
+	});
 
 	let mut clean = crate::Hops::new();
 	clean.push(crate::Hop::new(778).unwrap()).unwrap();
@@ -417,15 +411,15 @@ async fn namespace_follows_route_eligibility_changes() {
 	let gate = kio::Producer::new(true);
 	let session = SinkSession::gated_bi(gate.consume());
 	let log = session.log.clone();
-	let publisher = Publisher::new(
-		crate::clock::sim(),
-		crate::driver::Transport::new(session.clone()),
-		origin.consume(),
-		Control::new(false),
-		crate::NodeId::new(assigned.id()).unwrap(),
-		requires_solicitation(),
-		Version::Draft18,
-	);
+	let publisher = Publisher::new(PublisherConfig {
+		peer_node: crate::NodeId::new(assigned.id()).unwrap(),
+		peer_setup: requires_solicitation(),
+		..PublisherConfig::test(
+			crate::driver::Transport::new(session.clone()),
+			origin.consume(),
+			Version::Draft18,
+		)
+	});
 	let withdrawal = publisher.withdrawal.clone();
 
 	// The prefix starts with only a route from the assigned peer: hop 0 on the
@@ -532,7 +526,13 @@ async fn publish_namespace_error(version: Version, retry_interval: u64) -> Vec<u
 async fn a_refusal_that_forbids_retrying_comes_back_on_a_slow_backoff() {
 	let refusal = publish_namespace_error(Version::Draft18, 0).await;
 	// The waits sum to 255 s, and each offer may come up to a sweep late.
-	let offers = reoffers(vec![refusal; 16], None, |_| {}, Duration::from_secs(300)).await;
+	let offers = reoffers(
+		vec![refusal; 16],
+		crate::auth::Link::ietf(),
+		|_| {},
+		Duration::from_secs(300),
+	)
+	.await;
 	assert_waits(&offers, &[5, 10, 20, 40, 60, 60, 60]);
 }
 
@@ -552,7 +552,7 @@ async fn an_acceptance_resets_the_refusal_wait() {
 		refusal.clone(),
 		refusal,
 	];
-	let offers = reoffers(scripts, None, |_| {}, Duration::from_secs(60)).await;
+	let offers = reoffers(scripts, crate::auth::Link::ietf(), |_| {}, Duration::from_secs(60)).await;
 	assert!(offers.len() >= 5, "offers at {offers:?}");
 	let gaps: Vec<_> = offers.windows(2).map(|pair| pair[1] - pair[0]).collect();
 	assert!(
@@ -575,7 +575,7 @@ async fn a_grant_restored_inside_a_refusal_wait_still_comes_back() {
 	let handle = auth.handle();
 	let offers = reoffers(
 		vec![refusal; 4],
-		Some(auth.clone()),
+		auth.clone(),
 		|elapsed| match elapsed.as_millis() {
 			1_000 => handle.authorize(&crate::auth::Grant::default()),
 			2_000 => handle.authorize(&crate::auth::Grant::all()),
@@ -611,7 +611,7 @@ fn assert_waits(offers: &[Duration], waits: &[u64]) {
 /// Returns when each offer went out, from the start.
 async fn reoffers(
 	scripts: Vec<Vec<u8>>,
-	auth: Option<crate::auth::Link>,
+	auth: crate::auth::Link,
 	mut step: impl FnMut(Duration),
 	span: Duration,
 ) -> Vec<Duration> {
@@ -620,18 +620,15 @@ async fn reoffers(
 	settle().await;
 	let session = crate::lite::test_transport::ScriptedSession::per_stream_eof(scripts);
 	let log = session.log.clone();
-	let mut publisher = Publisher::new(
-		crate::clock::sim(),
-		crate::driver::Transport::new(session.clone()),
-		origin.consume(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		declared(Some(false)),
-		Version::Draft18,
-	);
-	if let Some(auth) = auth {
-		publisher = publisher.with_auth(auth);
-	}
+	let publisher = Publisher::new(PublisherConfig {
+		peer_setup: declared(Some(false)),
+		auth,
+		..PublisherConfig::test(
+			crate::driver::Transport::new(session.clone()),
+			origin.consume(),
+			Version::Draft18,
+		)
+	});
 	let mut run = std::pin::pin!(publisher.run_publish_namespaces());
 	let start = kio::clock::Instant::now();
 	let mut offers = Vec::new();
@@ -674,15 +671,14 @@ async fn refused_once(retry_interval: u64) {
 		crate::lite::test_transport::ScriptedSession::per_stream(vec![refusal.clone(), refusal.clone(), refusal]);
 	let log = session.log.clone();
 
-	let publisher = Publisher::new(
-		crate::clock::sim(),
-		crate::driver::Transport::new(session.clone()),
-		origin.consume(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		declared(Some(false)),
-		VERSION,
-	);
+	let publisher = Publisher::new(PublisherConfig {
+		peer_setup: declared(Some(false)),
+		..PublisherConfig::test(
+			crate::driver::Transport::new(session.clone()),
+			origin.consume(),
+			VERSION,
+		)
+	});
 
 	let mut run = std::pin::pin!(publisher.run_publish_namespaces());
 	for _ in 0..100 {
@@ -743,18 +739,11 @@ async fn a_peer_that_declared_nothing_is_told_unsolicited() {
 	let session = crate::lite::test_transport::ScriptedSession::per_stream(vec![publish_namespace_ok(VERSION).await]);
 	let log = session.log.clone();
 
-	let peer_setup = peer::PeerSetup::default();
-	peer_setup.set(peer::Peer::default());
-
-	let publisher = Publisher::new(
-		crate::clock::sim(),
+	let publisher = Publisher::new(PublisherConfig::test(
 		crate::driver::Transport::new(session.clone()),
 		origin.consume(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		peer_setup,
 		VERSION,
-	);
+	));
 
 	let mut run = std::pin::pin!(publisher.run_publish_namespaces());
 	for _ in 0..100 {
@@ -785,17 +774,11 @@ async fn publish_namespace_withdraws_by_reset() {
 		let session =
 			crate::lite::test_transport::ScriptedSession::per_stream(vec![publish_namespace_ok(version).await]);
 		let log = session.log.clone();
-		let peer_setup = peer::PeerSetup::default();
-		peer_setup.set(peer::Peer::default());
-		let publisher = Publisher::new(
-			crate::clock::sim(),
+		let publisher = Publisher::new(PublisherConfig::test(
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
-			Control::new(false),
-			crate::NodeId::TEST_PEER,
-			peer_setup,
 			version,
-		);
+		));
 
 		let mut run = std::pin::pin!(publisher.run_publish_namespaces());
 		for _ in 0..100 {
@@ -906,15 +889,10 @@ async fn advertise_with_hidden(case: Discovery<'_>) -> crate::lite::test_transpo
 			.unwrap(),
 		false => origin.consume(),
 	};
-	let publisher = Publisher::new(
-		crate::clock::sim(),
-		crate::driver::Transport::new(session.clone()),
-		consume,
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		setup,
-		version,
-	);
+	let publisher = Publisher::new(PublisherConfig {
+		peer_setup: setup,
+		..PublisherConfig::test(crate::driver::Transport::new(session.clone()), consume, version)
+	});
 
 	let stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 		.await
@@ -1034,18 +1012,11 @@ async fn a_non_solicit_subscribe_namespace_carries_namespace() {
 		let session = crate::lite::test_transport::ScriptedSession::per_stream(vec![Vec::new()]);
 		let log = session.log.clone();
 
-		let peer_setup = peer::PeerSetup::default();
-		peer_setup.set(peer::Peer::default());
-
-		let publisher = Publisher::new(
-			crate::clock::sim(),
+		let publisher = Publisher::new(PublisherConfig::test(
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
-			Control::new(false),
-			crate::NodeId::TEST_PEER,
-			peer_setup,
 			version,
-		);
+		));
 
 		let stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 			.await
@@ -1128,15 +1099,14 @@ async fn a_parked_open_still_lets_a_namespace_be_withdrawn() {
 	let session = crate::lite::test_transport::ScriptedSession::gated_open(vec![ok.clone(), ok], gate.consume());
 	let log = session.log.clone();
 
-	let publisher = Publisher::new(
-		crate::clock::sim(),
-		crate::driver::Transport::new(session.clone()),
-		origin.consume(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		declared(Some(false)),
-		VERSION,
-	);
+	let publisher = Publisher::new(PublisherConfig {
+		peer_setup: declared(Some(false)),
+		..PublisherConfig::test(
+			crate::driver::Transport::new(session.clone()),
+			origin.consume(),
+			VERSION,
+		)
+	});
 
 	let mut run = std::pin::pin!(publisher.run_publish_namespaces());
 	for _ in 0..100 {
@@ -1207,15 +1177,15 @@ async fn a_namespace_that_stops_being_advertisable_stops_being_deferred() {
 	hops.push(crate::Hop::new(1).unwrap()).unwrap();
 
 	let session = crate::lite::test_transport::SinkSession::new(Default::default());
-	let publisher = Publisher::new(
-		crate::clock::sim(),
-		crate::driver::Transport::new(session.clone()),
-		origin.consume(),
-		Control::new(false),
-		crate::NodeId::new(assigned.id()).unwrap(),
-		declared(Some(false)),
-		Version::Draft18,
-	);
+	let publisher = Publisher::new(PublisherConfig {
+		peer_node: crate::NodeId::new(assigned.id()).unwrap(),
+		peer_setup: declared(Some(false)),
+		..PublisherConfig::test(
+			crate::driver::Transport::new(session.clone()),
+			origin.consume(),
+			Version::Draft18,
+		)
+	});
 
 	// The state a refused or failed offer leaves behind: the peer holds nothing, and
 	// the loop is coming back to it on a timer.
@@ -1258,15 +1228,14 @@ async fn a_route_change_still_waits_out_a_refusal() {
 		crate::lite::test_transport::ScriptedSession::per_stream(vec![refusal.clone(), refusal.clone(), refusal]);
 	let log = session.log.clone();
 
-	let publisher = Publisher::new(
-		crate::clock::sim(),
-		crate::driver::Transport::new(session.clone()),
-		origin.consume(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		declared(Some(false)),
-		VERSION,
-	);
+	let publisher = Publisher::new(PublisherConfig {
+		peer_setup: declared(Some(false)),
+		..PublisherConfig::test(
+			crate::driver::Transport::new(session.clone()),
+			origin.consume(),
+			VERSION,
+		)
+	});
 
 	let mut run = std::pin::pin!(publisher.run_publish_namespaces());
 	for _ in 0..100 {
@@ -1362,15 +1331,14 @@ async fn a_repricing_is_a_request_update() {
 	let session = crate::lite::test_transport::ScriptedSession::per_stream(vec![ok]);
 	let log = session.log.clone();
 
-	let publisher = Publisher::new(
-		crate::clock::sim(),
-		crate::driver::Transport::new(session.clone()),
-		origin.consume(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		clustered(Some(false)),
-		VERSION,
-	);
+	let publisher = Publisher::new(PublisherConfig {
+		peer_setup: clustered(Some(false)),
+		..PublisherConfig::test(
+			crate::driver::Transport::new(session.clone()),
+			origin.consume(),
+			VERSION,
+		)
+	});
 
 	let mut run = std::pin::pin!(publisher.run_publish_namespaces());
 	for _ in 0..100 {
@@ -1442,15 +1410,14 @@ async fn a_replica_change_advertises_again() {
 	let session = crate::lite::test_transport::ScriptedSession::per_stream(vec![ok.clone(), ok]);
 	let log = session.log.clone();
 
-	let publisher = Publisher::new(
-		crate::clock::sim(),
-		crate::driver::Transport::new(session.clone()),
-		origin.consume(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		clustered(Some(false)),
-		VERSION,
-	);
+	let publisher = Publisher::new(PublisherConfig {
+		peer_setup: clustered(Some(false)),
+		..PublisherConfig::test(
+			crate::driver::Transport::new(session.clone()),
+			origin.consume(),
+			VERSION,
+		)
+	});
 
 	let mut run = std::pin::pin!(publisher.run_publish_namespaces());
 	poll_until(&mut run, &log, b"cam", 1).await;
@@ -1515,15 +1482,14 @@ async fn a_replica_change_renames_a_solicited_namespace() {
 
 	let session = crate::lite::test_transport::ScriptedSession::per_stream(vec![Vec::new()]);
 	let log = session.log.clone();
-	let publisher = Publisher::new(
-		crate::clock::sim(),
-		crate::driver::Transport::new(session.clone()),
-		origin.consume(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		clustered(Some(true)),
-		VERSION,
-	);
+	let publisher = Publisher::new(PublisherConfig {
+		peer_setup: clustered(Some(true)),
+		..PublisherConfig::test(
+			crate::driver::Transport::new(session.clone()),
+			origin.consume(),
+			VERSION,
+		)
+	});
 	let stream = Stream::open(&crate::driver::Transport::new(session.clone()), VERSION)
 		.await
 		.unwrap();
@@ -1586,16 +1552,15 @@ fn auth_publisher(
 ) -> (Publisher, crate::lite::test_transport::Log) {
 	let session = crate::lite::test_transport::ScriptedSession::per_stream(scripts);
 	let log = session.log.clone();
-	let publisher = Publisher::new(
-		crate::clock::sim(),
-		crate::driver::Transport::new(session.clone()),
-		origin.consume(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		declared(Some(false)),
-		version,
-	)
-	.with_auth(auth.clone());
+	let publisher = Publisher::new(PublisherConfig {
+		peer_setup: declared(Some(false)),
+		auth: auth.clone(),
+		..PublisherConfig::test(
+			crate::driver::Transport::new(session.clone()),
+			origin.consume(),
+			version,
+		)
+	});
 	(publisher, log)
 }
 
@@ -1808,15 +1773,14 @@ async fn an_idle_advertisement_that_ends_is_offered_again() {
 		settle().await;
 
 		let (session, peer) = memory::pair(memory::Config::default());
-		let publisher = Publisher::new(
-			crate::clock::sim(),
-			crate::driver::Transport::new(session.clone()),
-			origin.consume(),
-			Control::new(false),
-			crate::NodeId::TEST_PEER,
-			declared(Some(false)),
-			VERSION,
-		);
+		let publisher = Publisher::new(PublisherConfig {
+			peer_setup: declared(Some(false)),
+			..PublisherConfig::test(
+				crate::driver::Transport::new(session.clone()),
+				origin.consume(),
+				VERSION,
+			)
+		});
 		let run = kio::clock::sim::spawn(publisher.run_publish_namespaces());
 
 		let offered = async || {
@@ -1877,15 +1841,14 @@ async fn fails_one_advertisement(version: Version, fin: bool) {
 	settle().await;
 
 	let (session, peer) = memory::pair(memory::Config::default());
-	let publisher = Publisher::new(
-		crate::clock::sim(),
-		crate::driver::Transport::new(session.clone()),
-		origin.consume(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		declared(Some(false)),
-		version,
-	);
+	let publisher = Publisher::new(PublisherConfig {
+		peer_setup: declared(Some(false)),
+		..PublisherConfig::test(
+			crate::driver::Transport::new(session.clone()),
+			origin.consume(),
+			version,
+		)
+	});
 	let run = kio::clock::sim::spawn(publisher.run_publish_namespaces());
 
 	// The next advertisement, with the namespace it names.
@@ -1962,16 +1925,15 @@ async fn a_failed_header_backs_off_the_namespace() {
 		settle().await;
 
 		let (session, peer) = memory::pair(memory::Config::default());
-		let publisher = Publisher::new(
-			crate::clock::sim(),
-			crate::driver::Transport::new(session.clone()),
-			origin.consume(),
-			Control::new(false),
-			crate::NodeId::TEST_PEER,
-			declared(Some(false)),
-			version,
-		)
-		.with_auth(auth.clone());
+		let publisher = Publisher::new(PublisherConfig {
+			peer_setup: declared(Some(false)),
+			auth: auth.clone(),
+			..PublisherConfig::test(
+				crate::driver::Transport::new(session.clone()),
+				origin.consume(),
+				version,
+			)
+		});
 		let run = kio::clock::sim::spawn(publisher.run_publish_namespaces());
 
 		kio::clock::timeout(
@@ -2012,16 +1974,15 @@ async fn a_reset_renewal_ends_only_its_request() {
 	let session = crate::lite::test_transport::ScriptedSession::per_stream(vec![ok.clone(), ok]);
 	let log = session.log.clone();
 	let peer = session.clone();
-	let publisher = Publisher::new(
-		crate::clock::sim(),
-		crate::driver::Transport::new(session.clone()),
-		origin.consume(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		declared(Some(false)),
-		VERSION,
-	)
-	.with_auth(auth.clone());
+	let publisher = Publisher::new(PublisherConfig {
+		peer_setup: declared(Some(false)),
+		auth: auth.clone(),
+		..PublisherConfig::test(
+			crate::driver::Transport::new(session.clone()),
+			origin.consume(),
+			VERSION,
+		)
+	});
 	let mut run = std::pin::pin!(publisher.run_publish_namespaces());
 	poll_until(&mut run, &log, b"first", 1).await;
 	// The idle request has read its OK and parked, so the reset waits for the renewal
@@ -2105,15 +2066,14 @@ async fn a_restart_re_advertises_the_namespace() {
 	let session = crate::lite::test_transport::ScriptedSession::per_stream(vec![ok.clone(), ok]);
 	let log = session.log.clone();
 
-	let publisher = Publisher::new(
-		crate::clock::sim(),
-		crate::driver::Transport::new(session.clone()),
-		origin.consume(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		clustered(Some(false)),
-		VERSION,
-	);
+	let publisher = Publisher::new(PublisherConfig {
+		peer_setup: clustered(Some(false)),
+		..PublisherConfig::test(
+			crate::driver::Transport::new(session.clone()),
+			origin.consume(),
+			VERSION,
+		)
+	});
 
 	let mut run = std::pin::pin!(publisher.run_publish_namespaces());
 	for _ in 0..100 {
@@ -2169,15 +2129,14 @@ async fn a_refused_update_is_re_advertised_fresh() {
 	let log = session.log.clone();
 	let peer = session.clone();
 
-	let publisher = Publisher::new(
-		crate::clock::sim(),
-		crate::driver::Transport::new(session.clone()),
-		origin.consume(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		clustered(Some(false)),
-		VERSION,
-	);
+	let publisher = Publisher::new(PublisherConfig {
+		peer_setup: clustered(Some(false)),
+		..PublisherConfig::test(
+			crate::driver::Transport::new(session.clone()),
+			origin.consume(),
+			VERSION,
+		)
+	});
 
 	let mut run = std::pin::pin!(publisher.run_publish_namespaces());
 	for _ in 0..100 {
@@ -2235,15 +2194,14 @@ async fn a_silent_answer_still_lets_the_next_namespace_be_advertised() {
 	let session = crate::lite::test_transport::ScriptedSession::per_stream(vec![Vec::new(), Vec::new()]);
 	let log = session.log.clone();
 
-	let publisher = Publisher::new(
-		crate::clock::sim(),
-		crate::driver::Transport::new(session.clone()),
-		origin.consume(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		declared(Some(false)),
-		VERSION,
-	);
+	let publisher = Publisher::new(PublisherConfig {
+		peer_setup: declared(Some(false)),
+		..PublisherConfig::test(
+			crate::driver::Transport::new(session.clone()),
+			origin.consume(),
+			VERSION,
+		)
+	});
 
 	let mut run = std::pin::pin!(publisher.run_publish_namespaces());
 	assert!(futures::poll!(run.as_mut()).is_pending());
@@ -2318,16 +2276,11 @@ async fn stalled_advertisements_observe_local_and_peer_ends() {
 					let session = ScriptedSession::new(answer).with_send_window(window).with_read_wakes();
 					let log = session.log.clone();
 					let peer = session.clone();
-					let publisher = Publisher::new(
-						crate::clock::sim(),
-						crate::driver::Transport::new(session),
-						origin.consume(),
-						Control::new(false),
-						crate::NodeId::TEST_PEER,
-						declared(Some(false)),
-						version,
-					)
-					.with_auth(auth.clone());
+					let publisher = Publisher::new(PublisherConfig {
+						peer_setup: declared(Some(false)),
+						auth: auth.clone(),
+						..PublisherConfig::test(crate::driver::Transport::new(session), origin.consume(), version)
+					});
 					let mut run = std::pin::pin!(publisher.run_publish_namespaces());
 					assert!(futures::poll!(run.as_mut()).is_pending());
 					if matches!(stage, Stage::UpdateWrite) {
@@ -2390,15 +2343,14 @@ async fn an_unanswered_advertisement_is_withdrawn() {
 		// The peer takes the request and answers nothing.
 		let session = crate::lite::test_transport::ScriptedSession::per_stream(vec![Vec::new()]);
 		let log = session.log.clone();
-		let publisher = Publisher::new(
-			crate::clock::sim(),
-			crate::driver::Transport::new(session.clone()),
-			origin.consume(),
-			Control::new(false),
-			crate::NodeId::TEST_PEER,
-			declared(Some(false)),
-			version,
-		);
+		let publisher = Publisher::new(PublisherConfig {
+			peer_setup: declared(Some(false)),
+			..PublisherConfig::test(
+				crate::driver::Transport::new(session.clone()),
+				origin.consume(),
+				version,
+			)
+		});
 		let mut run = std::pin::pin!(publisher.run_publish_namespaces());
 		poll_until(&mut run, &log, b"cam", 1).await;
 
@@ -2430,15 +2382,15 @@ async fn an_advertisement_without_credit_is_retried_and_spends_no_id() {
 			crate::lite::test_transport::ScriptedSession::new(publish_namespace_ok(version).await).without_credit();
 		let log = session.log.clone();
 		let control = Control::new(false);
-		let publisher = Publisher::new(
-			crate::clock::sim(),
-			crate::driver::Transport::new(session.clone()),
-			origin.consume(),
-			control.clone(),
-			crate::NodeId::TEST_PEER,
-			declared(Some(false)),
-			version,
-		);
+		let publisher = Publisher::new(PublisherConfig {
+			control: control.clone(),
+			peer_setup: declared(Some(false)),
+			..PublisherConfig::test(
+				crate::driver::Transport::new(session.clone()),
+				origin.consume(),
+				version,
+			)
+		});
 		let mut run = std::pin::pin!(publisher.run_publish_namespaces());
 		assert!(futures::poll!(run.as_mut()).is_pending());
 		assert_eq!(log.bi_opens(), 0, "{version}: waits without opening a stream");
@@ -2483,15 +2435,14 @@ async fn an_advertisement_waiting_for_send_capacity_is_retried_on_its_own() {
 	let session = crate::lite::test_transport::ScriptedSession::gated_open(vec![ok], gate.consume());
 	let log = session.log.clone();
 
-	let publisher = Publisher::new(
-		crate::clock::sim(),
-		crate::driver::Transport::new(session.clone()),
-		origin.consume(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		declared(Some(false)),
-		VERSION,
-	);
+	let publisher = Publisher::new(PublisherConfig {
+		peer_setup: declared(Some(false)),
+		..PublisherConfig::test(
+			crate::driver::Transport::new(session.clone()),
+			origin.consume(),
+			VERSION,
+		)
+	});
 
 	let mut run = std::pin::pin!(publisher.run_publish_namespaces());
 
@@ -2543,18 +2494,11 @@ fn harness(version: Version) -> Harness {
 	let log = session.log.clone();
 
 	// Serving a request blocks on the peer's SETUP, which no scripted peer sends here.
-	let peer_setup = peer::PeerSetup::default();
-	peer_setup.set(peer::Peer::default());
-
-	let publisher = Publisher::new(
-		crate::clock::sim(),
+	let publisher = Publisher::new(PublisherConfig::test(
 		crate::driver::Transport::new(session.clone()),
 		origin.consume(),
-		Control::new(false),
-		crate::NodeId::TEST_PEER,
-		peer_setup,
 		version,
-	);
+	));
 
 	Harness {
 		publisher,

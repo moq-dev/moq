@@ -41,7 +41,7 @@ mod payload;
 use payload::*;
 
 pub(in crate::ietf) use advertise::PublishNamespaces;
-pub(in crate::ietf) use subscribe::Publisher;
+pub(in crate::ietf) use subscribe::{Publisher, PublisherConfig};
 
 /// A track lookup may fail because our upstream credential expired. Only local
 /// admission can tell the reader that its own token expired.

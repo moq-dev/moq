@@ -377,6 +377,64 @@ impl Drop for JoiningTask {
 	}
 }
 
+pub(in crate::ietf) struct SubscriberConfig {
+	/// The runtime that arms the track-alias and request-id timeouts.
+	pub runtime: crate::clock::Deadlines,
+	pub session: Transport,
+	/// The origin into which remote broadcasts are inserted. Traffic stats are
+	/// attributed through this handle: tag it with [`origin::Producer::with_stats`]
+	/// first.
+	pub origin: origin::Producer,
+	pub control: Control,
+	/// The node id this end assigned the peer, which every route the session lands is
+	/// attributed to. See `Client::with_peer_node`.
+	pub peer_node: crate::NodeId,
+	/// What the peer declares in its SETUP, filled when that stream is read.
+	pub peer_setup: peer::PeerSetup,
+	/// Our own Hop ID, which an advertisement must not already contain.
+	pub self_origin: crate::Hop,
+	/// Local policy for what pulling from this peer costs, overriding whatever it
+	/// declared in its SETUP. `None` charges the peer's declared price.
+	pub cost: Option<u64>,
+	pub version: Version,
+	/// Runs the subscriber's work, starting with the task that follows `auth`'s limit.
+	pub tasks: Tasks,
+	/// Set once either side sends a GOAWAY; this session's routes then rank below every
+	/// available route (draining), so a replacement session outranks it.
+	pub going_away: crate::goaway::GoingAway,
+	/// Our grant, which bounds what we subscribe to, and the session's limit, which bounds
+	/// what the peer may publish to us.
+	pub auth: crate::auth::Link,
+	/// Namespaces the peer may have announced at once (`session::Limits::announces`).
+	pub announces: crate::session::Slots,
+	/// Tracks SUBSCRIBE_TRACKS lists to us at once (`session::Limits::tracks`).
+	pub tracks: crate::session::Slots,
+}
+
+#[cfg(test)]
+impl SubscriberConfig {
+	/// An accepted session on the simulated clock, whose peer declared nothing and whose
+	/// grant is unrestricted. Override a field to test it.
+	pub fn test(session: Transport, origin: origin::Producer, version: Version, tasks: Tasks) -> Self {
+		Self {
+			runtime: crate::clock::sim(),
+			session,
+			origin,
+			control: Control::new(false),
+			peer_node: crate::NodeId::TEST_PEER,
+			peer_setup: peer::PeerSetup::declared(peer::Peer::default()),
+			self_origin: crate::Hop::new(1).unwrap(),
+			cost: None,
+			version,
+			tasks,
+			going_away: Default::default(),
+			auth: crate::auth::Link::ietf(),
+			announces: Default::default(),
+			tracks: Default::default(),
+		}
+	}
+}
+
 #[derive(Clone)]
 pub(in crate::ietf) struct Subscriber {
 	// Scoped to a minted source on the clone that serves its requests.
@@ -417,9 +475,9 @@ pub(in crate::ietf) struct Subscriber {
 	// Our grant: a subscription it stops covering is cancelled.
 	pub(in crate::ietf::subscriber) auth: crate::auth::Link,
 	// Namespaces the peer may have announced at once (`session::Limits::announces`).
-	pub(in crate::ietf) announces: crate::session::Slots,
+	pub(in crate::ietf::subscriber) announces: crate::session::Slots,
 	// Tracks SUBSCRIBE_TRACKS lists to us at once (`session::Limits::tracks`).
-	pub(in crate::ietf) tracks: crate::session::Slots,
+	pub(in crate::ietf::subscriber) tracks: crate::session::Slots,
 	// What SUBSCRIBE_TRACKS lists of the peer's tracks.
 	pub(in crate::ietf::subscriber) listings: Lock<tracks::Listings>,
 }
@@ -503,56 +561,32 @@ pub(super) async fn resolve_track_alias(
 }
 
 impl Subscriber {
-	#[expect(
-		clippy::too_many_arguments,
-		reason = "private plumbing; a single-use argument struct would only rename the parameters"
-	)]
-	pub fn new(
-		runtime: crate::clock::Deadlines,
-		session: Transport,
-		origin: origin::Producer,
-		control: Control,
-		peer_node: crate::NodeId,
-		peer_setup: peer::PeerSetup,
-		self_origin: crate::Hop,
-		cost: Option<u64>,
-		version: Version,
-		tasks: Tasks,
-		going_away: crate::goaway::GoingAway,
-	) -> Self {
-		let draining = crate::goaway::Draining::new(going_away, session.liveness());
-		Self {
-			runtime,
-			session,
-			origin,
-			control,
-			peer_node,
-			self_origin,
-			peer_setup,
-			cost,
+	/// Also starts the task that follows the session's limit.
+	pub fn new(config: SubscriberConfig) -> Self {
+		let this = Self {
+			draining: crate::goaway::Draining::new(config.going_away, config.session.liveness()),
+			runtime: config.runtime,
+			session: config.session,
+			origin: config.origin,
+			control: config.control,
+			peer_node: config.peer_node,
+			self_origin: config.self_origin,
+			peer_setup: config.peer_setup,
+			cost: config.cost,
 			state: Default::default(),
-			tasks,
-			version,
-			draining,
-			auth: crate::auth::Link::new(false),
-			announces: Default::default(),
-			tracks: Default::default(),
+			tasks: config.tasks,
+			version: config.version,
+			auth: config.auth,
+			announces: config.announces,
+			tracks: config.tracks,
 			listings: Default::default(),
 			validity: Default::default(),
-		}
-	}
-
-	/// Bound what we subscribe to by the grant this session's tokens earn,
-	/// and what the peer may publish to us by the session's limit, as either changes.
-	///
-	/// Set the session's slots first: the task following the limit serves with a copy of them.
-	pub fn with_auth(mut self, auth: crate::auth::Link) -> Self {
-		self.auth = auth;
-		let this = self.clone();
+		};
+		let limited = this.clone();
 		let mut epoch = 0;
-		self.tasks
-			.push(move |waiter: &kio::Waiter| this.poll_limit(&mut epoch, waiter));
-		self
+		this.tasks
+			.push(move |waiter: &kio::Waiter| limited.poll_limit(&mut epoch, waiter));
+		this
 	}
 
 	/// Follow the session's limit, holding back every namespace a new limit no longer
