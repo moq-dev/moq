@@ -38,5 +38,4 @@ Public API: additive (`capture-camera` and `capture-screen` Cargo features in `m
 
 ## Related
 
-- [Disable default-features on macOS objc2-* crates in moq-video, moq-audio, and moq-mux](/quest/0.22.0/dep-trim/apple-objc2-features.md) - trims Apple `objc2-*` framework features
 - [Empty default features on moq-video and moq-transcode](/quest/0.23/empty-media-default-features.md) - empties default codec features in `0.23`
