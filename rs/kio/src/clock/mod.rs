@@ -88,8 +88,8 @@ pub fn now() -> Instant {
 
 /// The current wall time on the ambient clock.
 ///
-/// A paused tokio runtime's wall time moves with its instants, from the host's wall time when it
-/// paused; use the simulator to step or drift it.
+/// A paused tokio runtime's wall time moves exactly with its instants, from [`origin`], so it
+/// misses any correction to the host's wall clock since; use the simulator to step or drift it.
 ///
 /// # Panics
 ///

@@ -94,23 +94,53 @@ pub(crate) fn suspended() -> std::time::Duration {
 	std::time::Duration::ZERO
 }
 
-/// The wall time on the current runtime's clock: the host's, moved by however far a paused
-/// runtime's clock has left the host's, so it advances with the runtime's instants as the host's
-/// wall time advances with the host's.
+/// The wall time on the current runtime's clock.
+///
+/// A paused runtime maps its instants through one fixed anchor, so its wall time moves exactly
+/// as they do. A running one counting from the shared origin follows the host's wall time,
+/// corrections included, moved by however far an earlier pause or advance left its clock from the
+/// host's. One counting from its own origin keeps its anchor even once resumed.
 #[cfg(all(feature = "runtime", not(target_family = "wasm")))]
 pub(crate) fn runtime_wall() -> Wall {
 	// Before the anchor: a resumed runtime counting from its own origin follows the host's too.
 	guard::wall_read(WALL_READ);
-	// A paused runtime counting from its own origin shares no scale with the host's instants.
-	if let Some((instant, wall)) = paused::anchor() {
-		return wall.saturating_add(now().saturating_duration_since(instant));
-	}
-	let (runtime, host) = (now(), real_now());
-	let wall = wall();
-	match runtime.checked_duration_since(host) {
+	// Before a running clock's fresh anchor, so a later read never maps to an earlier wall time.
+	let now = now();
+	let (instant, wall) = match paused::anchor() {
+		// A paused runtime counting from its own origin shares no scale with the host's instants.
+		Some(own) => own,
+		None if running() => (real_now(), wall()),
+		// Pairing two host reads afresh would leak the time between them into a frozen clock.
+		None => shared_anchor(),
+	};
+	match now.checked_duration_since(instant) {
 		Some(ahead) => wall.saturating_add(ahead),
-		None => wall.checked_sub(host - runtime).unwrap_or(wall),
+		None => wall.checked_sub(instant - now).unwrap_or(wall),
 	}
+}
+
+/// Whether the calling runtime's tokio clock runs, as opposed to paused.
+///
+/// Tokio does not say, so this sees whether its clock moves, waiting for std's to tick if it
+/// has not yet, which tells even a clock paused an instant ago.
+///
+/// A running clock, resumed included, moves with std's, so between two reads it moves by
+/// no more than std's bracket around them. A paused clock moves only when an advance jumps
+/// it to a timer deadline, which another thread reading a captured clock can observe
+/// mid-read; such a jump is a whole timer tick, far wider than the bracket.
+#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
+fn running() -> bool {
+	let start = std::time::Instant::now();
+	let first = host::Instant::now();
+	let mut moved = host::Instant::now().saturating_duration_since(first);
+	if moved.is_zero() {
+		let after = std::time::Instant::now();
+		while std::time::Instant::now() == after {
+			std::hint::spin_loop();
+		}
+		moved = host::Instant::now().saturating_duration_since(first);
+	}
+	!moved.is_zero() && moved <= start.elapsed()
 }
 
 #[cfg(any(not(feature = "runtime"), target_family = "wasm"))]
@@ -141,6 +171,12 @@ pub(crate) fn anchor() -> (Instant, Wall) {
 	if let Some(anchor) = paused::anchor() {
 		return anchor;
 	}
+	shared_anchor()
+}
+
+/// The anchor every clock counting from [`ORIGIN`] shares.
+#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
+fn shared_anchor() -> (Instant, Wall) {
 	*ANCHOR.get_or_init(|| (real_now(), wall()))
 }
 
@@ -169,7 +205,7 @@ pub(super) fn host_anchor() -> (Instant, Wall) {
 	#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
 	{
 		guard::host_wall_read(ORIGIN_READ);
-		*ANCHOR.get_or_init(|| (real_now(), wall()))
+		shared_anchor()
 	}
 	#[cfg(any(not(feature = "runtime"), target_family = "wasm"))]
 	anchor()
@@ -295,24 +331,6 @@ mod guard {
 		})
 	}
 
-	/// Whether the calling runtime's tokio clock runs, as opposed to paused.
-	///
-	/// A running clock, resumed included, moves with std's, so between two reads it moves by
-	/// no more than std's bracket around them. A paused clock moves only when an advance jumps
-	/// it to a timer deadline, which another thread reading a captured clock can observe
-	/// mid-read; such a jump is a whole timer tick, far wider than the bracket.
-	#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
-	fn running() -> bool {
-		let start = std::time::Instant::now();
-		let first = super::host::Instant::now();
-		let after = std::time::Instant::now();
-		while std::time::Instant::now() == after {
-			std::hint::spin_loop();
-		}
-		let moved = super::host::Instant::now().saturating_duration_since(first);
-		!moved.is_zero() && moved <= start.elapsed()
-	}
-
 	/// Whether a use of the host clock that the environment `denied` fails this process.
 	fn denies(denied: bool) -> bool {
 		denied && !ALLOWED.load(Ordering::Relaxed)
@@ -342,7 +360,7 @@ mod guard {
 	/// A host timer that waited `waited` fired.
 	#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
 	pub(super) fn fired(waited: std::time::Duration) {
-		if timers_denied() && running() {
+		if timers_denied() && super::running() {
 			exit(
 				TIMERS,
 				&format!("a {waited:?} timer fired on the host clock"),
@@ -354,7 +372,7 @@ mod guard {
 	/// The ambient wall time was read, which is the host's unless the runtime is paused.
 	#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
 	pub(super) fn wall_read(what: &str) {
-		if wall_denied() && running() {
+		if wall_denied() && super::running() {
 			wall_exit(what);
 		}
 	}
@@ -533,24 +551,36 @@ pub(super) mod tests {
 	#[test]
 	#[cfg_attr(miri, ignore = "reads the wall clock, which Miri's isolation refuses")]
 	fn a_paused_runtimes_wall_time_moves_with_it() {
-		let runtime = tokio::runtime::Builder::new_current_thread()
-			.enable_time()
-			.start_paused(true)
-			.build()
-			.unwrap();
-		runtime.block_on(async {
-			let wall = crate::clock::wall();
-			tokio::time::advance(Duration::from_secs(3600)).await;
-			// A runtime sharing the host's origin, as when another test took it first, maps through
-			// the host's wall and monotonic clocks, read at slightly different instants, so the hour
-			// holds to within their read jitter rather than exactly.
-			let hour = Duration::from_secs(3600);
-			let near = |moved: Duration| moved.abs_diff(hour) < Duration::from_millis(1);
-			let moved = crate::clock::wall().saturating_duration_since(wall);
-			assert!(near(moved), "{moved:?}");
-			let captured = crate::clock::Clock::current().wall().saturating_duration_since(wall);
-			assert!(near(captured), "{captured:?}");
-		});
+		let paused = || {
+			tokio::runtime::Builder::new_current_thread()
+				.enable_time()
+				.start_paused(true)
+				.build()
+				.unwrap()
+		};
+		// In a fresh process the first starts before the shared origin and counts from its own.
+		// The second starts after it, as any later test's runtime in the process does.
+		let first = paused();
+		let _ = crate::clock::now();
+		for runtime in [first, paused()] {
+			runtime.block_on(async {
+				let clock = crate::clock::Clock::current();
+				let start = crate::clock::wall();
+				let (instant, wall) = crate::clock::origin();
+				assert_eq!(
+					start.saturating_duration_since(wall),
+					crate::clock::now().saturating_duration_since(instant)
+				);
+				for hours in 0..3 {
+					let expected = start + Duration::from_secs(3600 * hours);
+					for _ in 0..1_000 {
+						assert_eq!(crate::clock::wall(), expected);
+						assert_eq!(clock.wall(), expected);
+					}
+					tokio::time::advance(Duration::from_secs(3600)).await;
+				}
+			});
+		}
 
 		// This half tests the host clock itself.
 		crate::clock::host_time();
@@ -558,6 +588,36 @@ pub(super) mod tests {
 		let ambient = crate::clock::wall();
 		assert!(ambient.saturating_duration_since(host) < Duration::from_secs(1));
 		assert!(host.saturating_duration_since(ambient) < Duration::from_millis(1));
+	}
+
+	/// Pausing freezes the wall time from the very first read, while tokio's clock still reads
+	/// within nanoseconds of the host's, and resuming follows the host again.
+	#[test]
+	#[cfg_attr(miri, ignore = "reads the wall clock, which Miri's isolation refuses")]
+	fn pausing_mid_run_freezes_the_wall_time() {
+		// The resumed half reads the host clock.
+		crate::clock::host_time();
+		// Built after the origin, so it counts from the shared origin.
+		let _ = crate::clock::now();
+		real().block_on(async {
+			for _ in 0..1_000 {
+				tokio::time::pause();
+				let frozen = crate::clock::wall();
+				for _ in 0..10 {
+					assert_eq!(crate::clock::wall(), frozen);
+				}
+				tokio::time::resume();
+				assert!(super::running());
+			}
+			tokio::time::pause();
+			tokio::time::advance(Duration::from_secs(3600)).await;
+			tokio::time::resume();
+			let ahead = crate::clock::wall().saturating_duration_since(super::wall());
+			assert!(
+				ahead.abs_diff(Duration::from_secs(3600)) < Duration::from_secs(1),
+				"{ahead:?}"
+			);
+		});
 	}
 
 	/// A paused runtime counting from its own origin anchors on its own clock, not
