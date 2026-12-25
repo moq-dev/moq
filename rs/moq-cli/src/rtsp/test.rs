@@ -21,6 +21,7 @@ async fn a_pull_applies_its_live_edge_limit() {
 			name: "camera".to_string(),
 			ingest,
 		};
+		let stop = target.ingest.stop.clone();
 		let pull = tokio::spawn(connect_import(target, server.url()));
 		let mut session = server.accept(0).await;
 		let mut routes = consumer.routes();
@@ -62,6 +63,7 @@ async fn a_pull_applies_its_live_edge_limit() {
 		} else {
 			assert!(routes.next().now_or_never().is_none(), "zero budget announced a camera");
 		}
-		pull.abort();
+		stop.stop();
+		assert!(pull.await.unwrap().is_ok(), "stop should end the import cleanly");
 	}
 }

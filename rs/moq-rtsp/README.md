@@ -41,9 +41,10 @@ loop {
 	let route = origin.route("camera", moq_net::origin::RouteOptions::default())?;
 	let mut catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), Default::default())?;
 
-	// A failed pull aborted its tracks: return, which drops the catalog unfinished too.
-	client.pull(route.broadcast(), &catalog).await?;
+	// Keep finished renditions listed until the catalog closes.
+	let (_end, _finished) = client.pull_finished(route.broadcast(), &catalog).await?;
 	catalog.finish()?;
+	drop(_finished);
 	route.broadcast().close();
 }
 ```
@@ -69,7 +70,9 @@ the next keyframe.
 A clock fixed before the session, by a shared catalog or
 `Config::with_clock`, is shifted onto. Two sessions, such as a camera's SD and
 HD URLs, can publish renditions of one broadcast by sharing its catalog: their
-frames line up by wall time. Run both pulls, and when either returns, stop the
+frames line up by wall time. Run both `pull_finished` futures, and when either returns, keep its
+`Finished` and the unfinished sibling future alive across `catalog.finish()`, then drop both and
+stop the
 other and restart both on a fresh broadcast and catalog: a jumped timeline is new
 content.
 

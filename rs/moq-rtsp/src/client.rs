@@ -88,6 +88,23 @@ pub enum End {
 	Jumped,
 }
 
+type FinishedVideo = moq_mux::container::Finished<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>;
+type FinishedAudio = moq_mux::container::Finished<moq_mux::catalog::hang::Wire, hang::catalog::AudioConfig>;
+
+#[expect(dead_code, reason = "the opaque finished handle retains each codec's catalog owner")]
+enum FinishedTrack {
+	H264(FinishedVideo),
+	H265(FinishedVideo),
+	Aac(FinishedAudio),
+}
+
+/// Finished RTSP renditions kept alive until the caller finishes the catalog.
+#[must_use = "dropping it releases the finished RTSP renditions"]
+pub struct Finished {
+	#[expect(dead_code, reason = "the opaque handle exists to retain finished renditions")]
+	tracks: Vec<FinishedTrack>,
+}
+
 /// When a [`Client`] pulls media and how it detects a stalled camera.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -219,6 +236,19 @@ impl Client {
 		broadcast: &moq_net::broadcast::Producer,
 		catalog: &moq_mux::catalog::Producer,
 	) -> Result<End> {
+		self.pull_finished(broadcast, catalog).await.map(|(end, _)| end)
+	}
+
+	/// Pull from `url`, returning finished rendition handles with the session end.
+	///
+	/// Keep the returned [`Finished`] alive until after `catalog.finish()` so the finished
+	/// renditions remain listed for late subscribers. Dropping this future still finishes its
+	/// tracks when the stop is clean, and aborts them on a failure.
+	pub async fn pull_finished(
+		&self,
+		broadcast: &moq_net::broadcast::Producer,
+		catalog: &moq_mux::catalog::Producer,
+	) -> Result<(End, Finished)> {
 		let group = Arc::new(SessionGroup::default());
 		let (session, tracks) = self.describe(&group, true).await?;
 		let mut ingest = Ingest::new(self, &tracks, broadcast, catalog)?;
@@ -280,8 +310,8 @@ impl Client {
 				return Err(err);
 			}
 		};
-		ingest.finish()?;
-		Ok(end)
+		let finished = ingest.finish()?;
+		Ok((end, finished))
 	}
 
 	async fn describe(&self, group: &Arc<SessionGroup>, initial: bool) -> Result<(Session<Described>, Vec<Source>)> {
@@ -531,13 +561,13 @@ impl Track {
 	}
 
 	/// End the track cleanly. It leaves the broadcast with this handle.
-	fn finish(self) -> moq_mux::Result<()> {
+	fn finish(self) -> moq_mux::Result<FinishedTrack> {
 		match self {
 			Self::Video(video) => match *video {
-				Video::H264 { import, .. } => import.finish().map(drop),
-				Video::H265 { import, .. } => import.finish().map(drop),
+				Video::H264 { import, .. } => import.finish().map(FinishedTrack::H264),
+				Video::H265 { import, .. } => import.finish().map(FinishedTrack::H265),
 			},
-			Self::Aac { import, .. } => import.finish().map(drop),
+			Self::Aac { import, .. } => import.finish().map(FinishedTrack::Aac),
 		}
 	}
 }
@@ -1360,12 +1390,16 @@ impl Ingest {
 	}
 
 	/// Flush every track and end it cleanly, reporting the first failure.
-	fn finish(&mut self) -> Result<()> {
+	fn finish(&mut self) -> Result<Finished> {
 		let mut result = Ok(());
+		let mut tracks = Vec::new();
 		for stream in self.streams.drain(..).flatten() {
-			result = result.and(stream.track.finish().map_err(Error::from));
+			match stream.track.finish() {
+				Ok(track) => tracks.push(track),
+				Err(err) => result = Err(Error::from(err)),
+			}
 		}
-		result
+		result.map(|()| Finished { tracks })
 	}
 }
 

@@ -120,11 +120,11 @@ fn audio_track(snapshot: &moq_mux::catalog::hang::Catalog) -> (String, moq_mux::
 async fn h264_and_aac_start_on_a_keyframe() {
 	kio::clock::host_time(); // real sockets
 	let server = Server::bind(vec![Media::H264 { sprop: true }, Media::Aac]).await;
-	let (broadcast, catalog) = broadcast();
+	let (broadcast, mut catalog) = broadcast();
 	let client = client(server.url());
 	let pull = tokio::spawn({
 		let (broadcast, catalog) = (broadcast.clone(), catalog.clone());
-		async move { client.pull(&broadcast, &catalog).await }
+		async move { client.pull_finished(&broadcast, &catalog).await }
 	});
 
 	let mut session = within("PLAY", server.accept(1000)).await;
@@ -155,7 +155,12 @@ async fn h264_and_aac_start_on_a_keyframe() {
 	let video = subscribe(&broadcast, video_track(&snapshot)).await;
 	let audio = subscribe(&broadcast, audio_track(&snapshot)).await;
 	session.close().await;
-	assert_eq!(within("the pull", pull).await.unwrap().unwrap(), End::Closed);
+	let (end, finished) = within("the pull", pull).await.unwrap().unwrap();
+	assert_eq!(end, End::Closed);
+	catalog.finish().unwrap();
+	assert_eq!(catalog.snapshot().video.renditions.len(), 1);
+	assert_eq!(catalog.snapshot().audio.renditions.len(), 1);
+	drop(finished);
 
 	let video = frames(video).await;
 	assert_eq!(video.len(), 2, "the slice before the keyframe never publishes");
@@ -357,14 +362,24 @@ async fn two_sessions_restart_together_on_a_jump() {
 				published_tx
 					.send((route.identity(), broadcast.clone(), catalog.clone()))
 					.unwrap();
-				// The first session to return ends the run; dropping the other's pull
-				// finishes its tracks.
-				let end = tokio::select! {
-					end = sd_client.pull(broadcast, &catalog) => end,
-					end = hd_client.pull(broadcast, &catalog) => end,
+				// The first session to return ends the run. Keep both pull futures and the winner's
+				// finished renditions alive while the shared catalog closes.
+				let sd_catalog = catalog.clone();
+				let hd_catalog = catalog.clone();
+				let (end, finished) = {
+					let mut sd_pull = std::pin::pin!(sd_client.pull_finished(broadcast, &sd_catalog));
+					let mut hd_pull = std::pin::pin!(hd_client.pull_finished(broadcast, &hd_catalog));
+					let selected = tokio::select! {
+						end = &mut sd_pull => end.unwrap(),
+						end = &mut hd_pull => end.unwrap(),
+					};
+					catalog.finish().unwrap();
+					selected
 				};
-				ends.push(end.unwrap());
-				catalog.finish().unwrap();
+				ends.push(end);
+				drop(finished);
+				drop(sd_catalog);
+				drop(hd_catalog);
 				broadcast.close();
 			}
 			ends
