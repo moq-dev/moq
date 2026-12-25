@@ -3,10 +3,10 @@
 #
 # Leave the advertised budget intact but never judge a queued or in-flight
 # group stale, whether by presentation time or by wall time.
-diff --git a/rs/moq-net/src/model/track/state.rs b/rs/moq-net/src/model/track/state.rs
---- a/rs/moq-net/src/model/track/state.rs
-+++ b/rs/moq-net/src/model/track/state.rs
-@@ -2246,6 +2246,9 @@ impl TrackState {
+diff --git a/rs/moq-net/src/model/track/state/expiry.rs b/rs/moq-net/src/model/track/state/expiry.rs
+--- a/rs/moq-net/src/model/track/state/expiry.rs
++++ b/rs/moq-net/src/model/track/state/expiry.rs
+@@ -722,6 +722,9 @@ impl TrackState {
  		own: bool,
  		above: &mut Walk<'a>,
  	) -> bool {
@@ -16,7 +16,7 @@ diff --git a/rs/moq-net/src/model/track/state.rs b/rs/moq-net/src/model/track/st
  		if self.superseded(budget, above) {
  			return true;
  		}
-@@ -2391,6 +2394,14 @@ impl TrackState {
+@@ -867,6 +870,14 @@ impl TrackState {
  		waiter: &kio::Waiter,
  		media: impl FnOnce(Timestamp, Duration),
  	) -> Drifting {

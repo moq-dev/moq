@@ -45,16 +45,16 @@ Sync commit: `a943b7156746e28f5990b866debc8f760868811c`, plus the re-armed backf
 | --- | --- |
 | `rs/moq-net/src/model/resume/reader.rs` `Reader::sync`, `boundary`, `backfill_gaps`; `rs/moq-net/src/model/resume/copy.rs` `Copy::cap`; `rs/moq-net/src/model/resume.rs` `Producer::subscription`; `rs/moq-net/src/model/track/demand.rs` the folded `cap` | `Boundary`, `CapAt`, `StopAt`, `Stopped`, `Unstopped`, `ResumeAsk`, `Demand`, `Moved`, `Switch`, `Subscribe`, `Frame` |
 | `rs/moq-net/src/model/resume/reader.rs` `Reader::resume_at`, `held_at`, `Resumed`; `rs/moq-net/src/model/track/consumer.rs` `Consumer::lend_head`; `rs/moq-net/src/model/track/producer.rs` the loan taken in `create_group_at` | `Resume`, `Lend`, `HandOut` |
-| `rs/moq-net/src/model/resume/reader.rs` `Reader::take`, `poll_end`; `rs/moq-net/src/model/track/state.rs` a recovery outliving the track's finish | `HandOut`, `Drained`, `Askable`, `MayLand`, `EndOk` |
+| `rs/moq-net/src/model/resume/reader.rs` `Reader::take`, `poll_end`; `rs/moq-net/src/model/track/state/readers.rs` `may_land` and `rs/moq-net/src/model/track/state/lifecycle.rs` (a recovery outliving the track's finish) | `HandOut`, `Drained`, `Askable`, `MayLand`, `EndOk` |
 | `rs/moq-net/src/model/resume/reader.rs` `Reader::let_go`; `rs/moq-net/src/model/resume/copy.rs` `Copy::retains`; `rs/moq-net/src/model/resume.rs` `Producer::park` | `LetGo`, `Park` |
-| `rs/moq-net/src/model/resume/recover.rs` `Recover::wants`, `poll`, `held`, `poll_serving`, `stalls_ended`; `rs/moq-net/src/model/group.rs` `Consumer::poll_resumed`, `lapsed` | `Recover`, `Holders`, `Exhausted`, `Abort` |
+| `rs/moq-net/src/model/resume/recover.rs` `Recover::wants`, `poll`, `held`, `poll_serving`, `stalls_ended`; `rs/moq-net/src/model/group/consumer.rs` `Consumer::poll_resumed`, `lapsed` | `Recover`, `Holders`, `Exhausted`, `Abort` |
 | `rs/moq-net/src/model/resume/recover.rs` `Recover::poll_fetch`; `rs/moq-net/src/model/resume/fetch.rs` `Fetching`; `rs/moq-net/src/model/track/consumer.rs` `fetch_group` | `Ask` |
 | `rs/moq-net/src/model/front.rs` `track_ended`, `Action::Finish`; `rs/moq-net/src/model/origin/front.rs` `TrackIo::end` | `FrontFinish`, `Whole` |
 | `rs/moq-net/src/model/front.rs` failover and its unroutable end, `Action::Reroute` | `Switch`, `FrontFail` |
 | `rs/moq-net/src/lite/subscriber.rs` `TrackServe::close_if_ending`, `SubscriberDriver::abort` | `Shows`, `Withdraw`, `FrontFail` |
 | `rs/moq-net/src/model/resume.rs` `Route::answering`, `Phase::Finished` | `Answering`, `LetGo` |
 | `rs/moq-net/src/model/front.rs` `Action::Forget`, `Front::track_needs`; `rs/moq-net/src/model/track/producer.rs` `TrackWeak::is_held`, `TrackWeak::poll_held_changed` | `Forget`, `Reads`, `Park` |
-| `rs/moq-net/src/model/front.rs` `Front::lagged`, `Front::standby_route`, `Front::watch_for`, `Track::demoted`; `rs/moq-net/src/model/standby.rs` `Standby::poll`, `Evidence::report`, `Evidence::settle`; `rs/moq-net/src/model/track/consumer.rs` `Consumer::debts`; `rs/moq-net/src/model/track/state.rs` `debt`; `rs/moq-net/src/model/track/fill.rs` `FillState::awaits` | `Lag`, `OwedFrom`, `Returns`, `NoReturn` |
+| `rs/moq-net/src/model/front.rs` `Front::lagged`, `Front::standby_route`, `Front::watch_for`, `Track::demoted`; `rs/moq-net/src/model/standby.rs` `Standby::poll`, `Evidence::report`, `Evidence::settle`; `rs/moq-net/src/model/track/consumer.rs` `Consumer::debts`; `rs/moq-net/src/model/track/state/groups.rs` `debt`; `rs/moq-net/src/model/track/fill.rs` `FillState::awaits` | `Lag`, `OwedFrom`, `Returns`, `NoReturn` |
 | `rs/moq-net/tests/integration/route_health.rs` `Stall` | `Stall`, `Flows`, `Stuck` |
 
 ## Not covered
