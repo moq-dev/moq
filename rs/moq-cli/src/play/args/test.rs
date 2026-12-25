@@ -63,20 +63,31 @@ fn metrics_need_audio_only_playback() {
 	}
 }
 
-/// The flags reach the player: a fixed delay, the stretch, and the selection.
+/// The flags reach the player: a fixed delay, the stretch, the lookahead, and the selection.
 #[test]
 fn the_flags_configure_the_player() {
 	let pcm = || moq_watch::audio::Output::Pcm(Default::default());
-	let args = parse(&["--delay", "500ms", "--stretch", "0", "--video", "off"]);
+	let args = parse(&[
+		"--delay",
+		"500ms",
+		"--stretch",
+		"0",
+		"--lookahead",
+		"30s",
+		"--video",
+		"off",
+	]);
 	let config = args.config(moq_video::Output::Cpu, pcm(), None);
 	assert_eq!(config.delay, moq_watch::Delay::Fixed(Duration::from_millis(500)));
 	assert_eq!(config.stretch, Duration::ZERO);
+	assert_eq!(config.lookahead, Duration::from_secs(30));
 	assert!(!config.select.has_video());
 	assert!(config.select.has_audio());
 
 	let config = parse(&[]).config(moq_video::Output::Cpu, pcm(), None);
 	assert_eq!(config.delay, moq_watch::Delay::Auto);
 	assert_eq!(config.stretch, moq_audio::playout::DEFAULT_STRETCH);
+	assert_eq!(config.lookahead, moq_watch::Config::new(pcm()).lookahead);
 	assert!(config.select.has_video());
 	assert!(config.select.has_audio());
 }

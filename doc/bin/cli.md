@@ -80,11 +80,12 @@ Requires the `play` Cargo feature. H.264 falls back to a built-in software decod
 ```bash
 moq --connect https://relay.example.com/anon --broadcast my-stream.hang play
 moq ... play --delay 500ms                     # fixed playout buffer instead of auto
+moq ... play --lookahead 30s                   # play faster-than-real-time bursts (e.g. TTS) from the start
 moq ... play --render terminal --audio off     # --render <window|terminal|kitty|halfblock>
 moq ... play --video off --metrics play.ndjson # audio only, logging speaker metrics every 250ms
 ```
 
-`--delay` defaults to `auto` (adaptive [audio jitter](/concept/audio-jitter) buffer); `--stretch` defaults to `200ms` (set `0` to disable time-stretching). `moq play` follows announcements and publisher restarts automatically. Press `q`, `Esc`, or `Ctrl-C` to quit.
+`--delay` defaults to `auto` (adaptive [audio jitter](/concept/audio-jitter) buffer); `--stretch` defaults to `200ms` (set `0` to disable time-stretching); `--lookahead` defaults to `0`; keep it there for live streams, and see [Buffered playback](/lib/js/watch#buffered-playback) for what a burst needs to play from its start. `moq play` follows announcements and publisher restarts automatically. Press `q`, `Esc`, or `Ctrl-C` to quit.
 
 Every default build can also play headless into files, with no `play` feature or device:
 

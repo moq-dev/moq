@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `moq play --lookahead <duration>` plays media published faster than real time, such as a text-to-speech burst, from its start at normal speed.
 - `moq export hls --low-latency` serves live playlists as Low-Latency HLS. Without it they stay classic HLS. A CDN in front must key playlists by the full query.
 - A `--listen` publisher's encoders follow the lowest send estimate among the sessions it publishes to, so they back off for a congested subscriber instead of encoding at a fixed rate.
 - `moq import raw --video-file <Y4M> --audio-file <WAV>` paces raw files into the encoders in real time, with `--rendition`, `--bitrate`, `--demand`, and bandwidth adaptation as for devices, finishing at the end of the files (`--linger` allowed) or starting over with `--loop` (video encoding requires an available hardware encoder or a build with `openh264` or `kodecs-h264-encode`). `moq play --output-video <Y4M> --output-audio <WAV>` plays into files instead of a window and speaker, scaling every rendition playback switches to onto one Y4M size, and `--metrics` then writes a line per presented picture, with the size it was decoded at, and a manifest of the transport, renditions, codecs, and decoders that played. Both need no device and are in every default build.

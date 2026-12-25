@@ -85,6 +85,14 @@ pub struct Args {
 	#[usage(long, default = "200ms")]
 	pub stretch: moq_tokio::cli::Duration,
 
+	/// How far future media may arrive ahead of playback without advancing the clock.
+	///
+	/// Set it for media published faster than real time, such as a text-to-speech burst, so it
+	/// plays from the start at normal speed instead of skipping to the newest frame. It adds no
+	/// startup delay. Leave it at zero for live streams.
+	#[usage(long, default = "0")]
+	pub lookahead: moq_tokio::cli::Duration,
+
 	/// Video output. Terminal detects Kitty graphics and otherwise draws truecolor half-blocks.
 	#[usage(long, value_enum, default = "window")]
 	pub render: Render,
@@ -172,6 +180,7 @@ impl Args {
 			Delay::Fixed(delay) => moq_watch::Delay::Fixed(delay),
 		};
 		config.stretch = self.stretch.into();
+		config.lookahead = self.lookahead.into();
 		config.catalog = self.catalog_format.map(Into::into);
 		let mut select = self.select.clone();
 		// Playing into files plays only what is written.

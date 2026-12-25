@@ -105,6 +105,7 @@ mod tests {
 			v4l2_decoder: None,
 			delay: super::super::args::Delay::Auto,
 			stretch: std::time::Duration::from_millis(200).into(),
+			lookahead: std::time::Duration::ZERO.into(),
 			select: crate::subscribe::SelectArgs {
 				video: Some(crate::subscribe::Mode::Off),
 				..Default::default()
@@ -135,6 +136,7 @@ mod tests {
 			v4l2_decoder: None,
 			delay: super::super::args::Delay::Auto,
 			stretch: std::time::Duration::from_millis(200).into(),
+			lookahead: std::time::Duration::ZERO.into(),
 			select: crate::subscribe::SelectArgs {
 				video: Some(crate::subscribe::Mode::Off),
 				..Default::default()
@@ -168,6 +170,7 @@ mod tests {
 			v4l2_decoder: None,
 			delay: super::super::args::Delay::Auto,
 			stretch: std::time::Duration::from_millis(200).into(),
+			lookahead: std::time::Duration::ZERO.into(),
 			select: crate::subscribe::SelectArgs {
 				video: Some(crate::subscribe::Mode::Off),
 				..Default::default()

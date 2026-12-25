@@ -62,7 +62,7 @@ Different knobs control different parts of the pipeline:
 | `delay="300ms"` | `<moq-watch>` / `moq play` | Fixed playout buffer behind live. Smaller = lower latency, less headroom for network jitter. |
 | `delay="instant"` | `<moq-watch>` | Paint video frames immediately with audio disabled (ideal for camera walls and teleop video). |
 | `stretch="200ms"` | `<moq-watch>` / `moq play` | Max audio lag absorbed by time-stretching before skipping forward (`"0"` disables). |
-| `lookahead="30s"` | `<moq-watch>` | Buffer ahead of live for faster-than-real-time bursts (e.g., AI TTS). Keep `0` for normal live streams. |
+| `lookahead="30s"` | `<moq-watch>` / `moq play` | Buffer ahead of live for faster-than-real-time bursts (e.g., AI TTS). Keep `0` for normal live streams. |
 | `--max-age 30s` | `moq import` | How long past groups stay available to late joiners, seeking, and HLS. A relay can drop them sooner when its [cache](/bin/relay/config#cache) is short on memory or they sit idle. **Does not add playback latency.** |
 
 ## Measuring quality
