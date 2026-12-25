@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use klaw::{Disabled, Explore, Machine};
 
-use super::{At, Cursor, Cutting, Expiry, Id, MAX_SEGMENTS, Next, Opened, Phase, Producer, Row, State};
+use super::{At, Cursor, Cutting, Expiry, Id, Instant, MAX_SEGMENTS, Next, Opened, Phase, Producer, Row, State};
 use crate::export::grid::Groups;
 
 /// Every segment lasts two seconds.
@@ -640,6 +640,350 @@ fn the_search_reaches_each_case() {
 	});
 }
 
+/// What moves a window's removed rows through their grace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+	/// The next segment, with media lasting this many [`LENGTH`]s.
+	Media(u32),
+	Gap,
+	/// A burst of gaps that replaces the whole playlist.
+	Pause,
+	Rewind,
+	Clear,
+	/// The replacement's playlist drops this closed window's rows.
+	Remove,
+	/// The clock moves by one [`LENGTH`].
+	Wait,
+}
+
+/// A media row as players know it, from the playlists alone.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Known {
+	segment: u64,
+	/// Where it starts, and how long it lasts, in [`LENGTH`]s.
+	at: u64,
+	lasts: u32,
+	/// The longest playlist that listed it.
+	listed: Duration,
+	/// When it left the playlist.
+	left: Option<Instant>,
+}
+
+impl Known {
+	fn until(&self) -> Option<Instant> {
+		Some(self.left?.saturating_add(LENGTH * self.lasts + self.listed))
+	}
+}
+
+/// A window's removed rows, checked against what players saw listed.
+#[derive(Clone, Debug)]
+struct Graced {
+	window: Duration,
+	expiry: Option<Expiry>,
+	state: State,
+	closed: bool,
+	now: Instant,
+	/// The next segment and where it starts.
+	next: u64,
+	at: u64,
+	known: Vec<Known>,
+	/// Rows from before the last reset, which nothing serves.
+	gone: Vec<Known>,
+	growth: usize,
+	broken: Option<&'static str>,
+}
+
+impl std::fmt::Debug for State {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		let grace: Vec<_> = (self.grace.iter())
+			.map(|entry| (entry.row.segment, entry.until))
+			.collect();
+		f.debug_struct("State")
+			.field("rows", &self.rows.iter().map(|row| row.segment).collect::<Vec<_>>())
+			.field("listed", &self.listed)
+			.field("grace", &grace)
+			.field("removed", &self.removed)
+			.finish()
+	}
+}
+
+impl Graced {
+	fn new(window: Duration, expiry: Option<Expiry>) -> Self {
+		Self {
+			window,
+			expiry,
+			state: Producer::new(0).state.read().clone(),
+			closed: false,
+			now: Instant::ZERO,
+			next: 0,
+			at: 0,
+			known: Vec::new(),
+			gone: Vec::new(),
+			growth: 0,
+			broken: None,
+		}
+	}
+
+	fn row(&mut self, media: Option<u32>) -> Row {
+		let lasts = media.unwrap_or(1);
+		let pts = moq_net::Timestamp::from_secs(self.at * LENGTH.as_secs()).unwrap();
+		let row = Row {
+			duration: LENGTH * lasts,
+			pts,
+			media: pts,
+			end: LENGTH * (self.at as u32 + lasts),
+			..row(self.next, media.is_some())
+		};
+		self.next += 1;
+		self.at += u64::from(lasts);
+		row
+	}
+
+	fn apply(&mut self, step: Step) -> Result<(), &'static str> {
+		let resets = self.state.resets;
+		let burst = match step {
+			Step::Media(lasts) => vec![self.row(Some(lasts))],
+			Step::Gap => vec![self.row(None)],
+			Step::Pause => (0..4).map(|_| self.row(None)).collect(),
+			Step::Rewind => {
+				self.next -= 1;
+				self.at -= 1;
+				vec![self.row(Some(1))]
+			}
+			Step::Clear => {
+				self.state.reset();
+				Vec::new()
+			}
+			Step::Remove => {
+				self.closed = true;
+				self.state.removed = Some(self.now);
+				Vec::new()
+			}
+			Step::Wait => {
+				self.now = self.now.saturating_add(LENGTH);
+				Vec::new()
+			}
+		};
+		if !burst.is_empty() {
+			self.state.push_all(burst.clone(), self.window, self.expiry, self.now);
+		}
+		if self.state.resets != resets {
+			self.gone = std::mem::take(&mut self.known);
+		}
+
+		// What the next playlist lists.
+		let window = self.state.window().segments;
+		let listed = |known: &Known| !self.closed && window.iter().any(|row| row.segment == known.segment);
+		for known in &mut self.known {
+			match (listed(known), known.left) {
+				(false, None) => known.left = Some(self.now),
+				(true, Some(_)) => return Err("RemovedStaysUnlisted"),
+				_ => (),
+			}
+		}
+		for row in burst.iter().filter(|row| !row.stop) {
+			let known = Known {
+				segment: row.segment,
+				at: row.pts.as_secs().unwrap() / LENGTH.as_secs(),
+				lasts: (row.duration.as_secs() / LENGTH.as_secs()) as u32,
+				listed: Duration::ZERO,
+				left: None,
+			};
+			self.gone
+				.retain(|gone| gone.segment != known.segment && gone.at != known.at);
+			self.known.push(known);
+		}
+		let span = window.iter().map(|row| row.duration).sum();
+		for known in self.known.iter_mut().filter(|known| known.left.is_none()) {
+			known.listed = known.listed.max(span);
+		}
+		self.check()?;
+		// The clock never goes back, so what expired stays so.
+		self.known
+			.retain(|known| known.until().is_none_or(|until| self.now <= until));
+		Ok(())
+	}
+
+	/// Whether each way to address `known` finds it at `now`, if they agree.
+	fn serves(&self, known: &Known, now: Instant) -> Result<bool, &'static str> {
+		let time = known.at * LENGTH.as_millis() as u64;
+		let state = &self.state;
+		let found = [
+			state.row("model", known.segment, now).map(|row| row.segment),
+			state.row_at("model", time, now).map(|row| row.segment),
+			state
+				.holds("model", At::Sequence(known.segment), now)
+				.then_some(known.segment),
+			state.holds("model", At::Pts(time), now).then_some(known.segment),
+		];
+		match found {
+			[None, None, None, None] => Ok(false),
+			found if found == [Some(known.segment); 4] => Ok(true),
+			_ => Err("AddressesAgree"),
+		}
+	}
+
+	fn check(&self) -> Result<(), &'static str> {
+		for known in &self.known {
+			let Some(until) = known.until() else {
+				if !self.serves(known, self.now)? {
+					return Err("ListedIsServed");
+				}
+				continue;
+			};
+			let past = until.saturating_add(Duration::from_nanos(1));
+			if self.now <= until && !(self.serves(known, self.now)? && self.serves(known, until)?) {
+				return Err("ServedThroughGrace");
+			}
+			if self.serves(known, past.max(self.now))? {
+				return Err("ServedPastGrace");
+			}
+		}
+		for gone in &self.gone {
+			if self.serves(gone, self.now)? {
+				return Err("ResetServesNothing");
+			}
+		}
+		Ok(())
+	}
+
+	/// What its future depends on, up to shifting time and numbering.
+	fn key(&self) -> impl PartialEq + Hash {
+		let left = |at: Instant| at.saturating_duration_since(self.now);
+		let known: Vec<_> = (self.known.iter())
+			.map(|known| {
+				(
+					self.next - known.segment,
+					self.at - known.at,
+					known.lasts,
+					known.listed,
+					known.until().map(left),
+				)
+			})
+			.collect();
+		let rows: Vec<_> = (self.state.rows.iter().zip(&self.state.listed))
+			.map(|(row, listed)| (self.next - row.segment, row.stop, row.duration, *listed))
+			.collect();
+		let grace: Vec<_> = (self.state.grace.iter())
+			.filter(|entry| self.now <= entry.until)
+			.map(|entry| (self.next - entry.row.segment, left(entry.until)))
+			.collect();
+		let gone: Vec<_> = self
+			.gone
+			.iter()
+			.map(|gone| self.next.wrapping_sub(gone.segment))
+			.collect();
+		(
+			known,
+			rows,
+			grace,
+			gone,
+			self.closed,
+			self.next.min(1),
+			self.growth,
+			self.broken,
+		)
+	}
+}
+
+impl PartialEq for Graced {
+	fn eq(&self, other: &Self) -> bool {
+		self.key() == other.key()
+	}
+}
+
+impl Eq for Graced {}
+
+impl Hash for Graced {
+	fn hash<H: Hasher>(&self, state: &mut H) {
+		self.key().hash(state);
+	}
+}
+
+impl Machine for Graced {
+	type Event = Step;
+	type Output = ();
+
+	fn step(&mut self, step: Step, _: &mut Vec<()>) -> Result<(), Disabled> {
+		let grows = step != Step::Wait;
+		if self.broken.is_some()
+			|| (grows && (self.closed || self.growth == GROWTH))
+			|| (step == Step::Rewind && self.next == 0)
+		{
+			return Err(Disabled);
+		}
+		self.growth += usize::from(grows);
+		self.broken = self.apply(step).err();
+		Ok(())
+	}
+
+	fn invariant(&self) -> Result<(), &'static str> {
+		self.broken.map_or(Ok(()), Err)
+	}
+}
+
+impl Explore for Graced {
+	fn events(&self, out: &mut Vec<Step>) {
+		out.extend([
+			Step::Media(1),
+			Step::Media(3),
+			Step::Gap,
+			Step::Pause,
+			Step::Rewind,
+			Step::Clear,
+			Step::Remove,
+			Step::Wait,
+		]);
+	}
+
+	fn quiet(&self) -> Result<(), &'static str> {
+		Ok(())
+	}
+}
+
+fn graced() -> [Graced; 2] {
+	let expiry = Expiry {
+		max_age: LENGTH,
+		segment: LENGTH,
+	};
+	[
+		Graced::new(Duration::from_secs(4), None),
+		Graced::new(Duration::from_secs(4), Some(expiry)),
+	]
+}
+
+/// A removed row is served, unlisted, for exactly its duration plus the longest playlist that
+/// listed it, and never past a reset.
+#[test]
+#[cfg_attr(miri, ignore = "exhaustive window search")]
+fn removed_rows_keep_their_grace() {
+	for model in graced() {
+		let stats = klaw::checker(model).check().unwrap();
+		assert!(stats.distinct > 1_000, "{stats:?}");
+	}
+}
+
+/// The search reaches rows whose longest playlist was not their last, and rows a pause removed.
+#[test]
+#[cfg_attr(miri, ignore = "exhaustive window search")]
+fn the_grace_search_reaches_each_case() {
+	let found = |name: &str, f: fn(&Graced) -> bool| {
+		let [model, _] = graced();
+		assert!(klaw::checker(model).find(move |m, _| f(m)).unwrap().is_some(), "{name}");
+	};
+	// Alone in leaving, a row one long was last listed by a playlist at most two long.
+	found("a shorter playlist listed a removed row last", |m| {
+		let mut left = m.known.iter().filter(|known| known.left == Some(m.now));
+		left.next()
+			.is_some_and(|known| known.lasts == 1 && known.listed > LENGTH * 2)
+			&& left.next().is_none()
+	});
+	found("a pause removes several rows at once", |m| {
+		m.known.iter().filter(|known| known.left == Some(m.now)).count() > 1 && m.state.rows.iter().all(|row| row.stop)
+	});
+	found("a replacement removes rows", |m| m.closed && !m.known.is_empty());
+}
+
 /// One reader may read before or after the grid places more groups. The catalog can
 /// retire the rendition at either boundary, leaving the cut's last part to a new URL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -723,10 +1067,11 @@ async fn drain(
 }
 
 fn identity(state: &State, id: &Id, serves: bool) -> Result<(), &'static str> {
-	if state.serves_open(&id.tag, id.at) != serves
-		|| state.serves_open("other", id.at)
-		|| state.serves_open(&id.tag, At::Sequence(2))
-		|| state.serves_open(&id.tag, At::Pts(0))
+	let now = kio::clock::now();
+	if state.serves_open(&id.tag, id.at, now) != serves
+		|| state.serves_open("other", id.at, now)
+		|| state.serves_open(&id.tag, At::Sequence(2), now)
+		|| state.serves_open(&id.tag, At::Pts(0), now)
 	{
 		return Err("OpenIdentity");
 	}
@@ -823,7 +1168,7 @@ async fn parts(history: &[Action]) -> Result<Outcome, &'static str> {
 		if *row.tag != expected || row.original.as_deref() != cut.then_some(id.tag.as_str()) {
 			return Err("ListedIdentity");
 		}
-		match state.opened(&id.tag, 0) {
+		match state.opened(&id.tag, 0, kio::clock::now()) {
 			Some(Opened::Cut(found)) if cut && found == row => (),
 			Some(Opened::Listed(found)) if !cut && found == row => (),
 			_ => return Err("OpenedUnderOriginalTag"),

@@ -1,5 +1,8 @@
 use super::*;
 
+/// Longer than any segment here stays served once it leaves the default window's playlist.
+const GRACE: Duration = Duration::from_secs(30);
+
 // Listing the segment that slides a predecessor's last one out drops that identity, and closing its
 // claim under the listing one's nests two locks of one class, which `KIO_LOCK_ORDER=1` (set by
 // `just rs test`) refuses. Resized twice, since the first identity's claim is made elsewhere and so
@@ -22,16 +25,20 @@ async fn listing_releases_a_replaced_replacement() {
 	assert!(replaced.upgrade().is_some(), "its segments are still listed");
 
 	// Nothing renders until it is gone: a snapshot would release it too, without the claim held.
-	for sequence in 6..24 {
+	for sequence in 6..23 {
 		media.gop(sequence);
 	}
+	kio::clock::sleep(Duration::from_millis(10)).await;
+	assert!(replaced.upgrade().is_some(), "players may still fetch its segments");
+	kio::clock::sleep(GRACE).await;
+	media.gop(23);
 	for _ in 0..500 {
 		if replaced.strong_count() == 0 {
 			break;
 		}
 		kio::clock::sleep(Duration::from_millis(10)).await;
 	}
-	assert_eq!(replaced.strong_count(), 0, "none of its segments is left to list");
+	assert_eq!(replaced.strong_count(), 0, "none of its segments is left to serve");
 	assert!(test.listed("video0", 22).await.media_sequence > 5);
 }
 
@@ -190,6 +197,9 @@ async fn replacements_listing_a_segment_each_slide_out() {
 		resize(&mut test, 1280 + sequence as u32);
 		media.gop(sequence);
 	}
+	kio::clock::sleep(GRACE).await;
+	media.gop(100);
+	kio::clock::sleep(Duration::from_millis(10)).await;
 	let held = replaced.iter().filter(|identity| identity.strong_count() > 0).count();
 	// Each lists one segment, and the newest may not have listed its own yet.
 	let listed = test.rendition("video0").snapshot().segments.len();
@@ -263,5 +273,61 @@ async fn a_retired_replacement_waits_for_its_predecessor_alone() {
 		let snapshot = last.snapshot();
 		assert_eq!(numbers(&snapshot), [0, 1], "started {started}");
 		assert!(snapshot.finished, "started {started}: nothing is left to list");
+	}
+}
+
+// However fast a rendition is replaced, the predecessors kept only for players still fetching hold
+// no more rows than one window does.
+#[tokio::test(start_paused = true)]
+async fn unlisted_predecessors_are_bounded() {
+	const EACH: u64 = 100;
+	let mut test = Groups::with(&["video0"], &[]);
+	let mut media = test.publish("video0");
+	let mut replaced = Vec::new();
+	for index in 0..5 {
+		for sequence in index * EACH..(index + 1) * EACH {
+			media.gop(sequence);
+			// Let the live watcher keep up, whose feed holds 30 seconds.
+			if sequence % 10 == 9 {
+				kio::clock::sleep(Duration::from_millis(10)).await;
+			}
+		}
+		replaced.push(Arc::downgrade(&test.rendition("video0")));
+		resize(&mut test, 1280 + index as u32);
+	}
+	media.gop(5 * EACH);
+	kio::clock::sleep(Duration::from_millis(10)).await;
+	let held: Vec<_> = replaced.iter().map(|identity| identity.strong_count() > 0).collect();
+	assert_eq!(held, [false, false, true, true, true], "the last still lists its own");
+}
+
+// A timeline that goes back may number its segments as a predecessor's, so none outlasts it,
+// whether the playlist still lists the predecessor or only its players are served.
+#[tokio::test(start_paused = true)]
+async fn a_rewind_releases_every_predecessor() {
+	for (newest, listed) in [(5, true), (23, false)] {
+		let mut test = Groups::with(&["video0"], &[]);
+		let mut media = test.publish("video0");
+		for sequence in 0..3 {
+			media.gop(sequence);
+		}
+		test.listed("video0", 1).await;
+		let old = test.rendition("video0");
+		resize(&mut test, 1280);
+		for sequence in 3..=newest {
+			media.gop(sequence);
+		}
+		let snapshot = test.listed("video0", newest - 1).await;
+		assert_eq!(numbers(&snapshot).contains(&0), listed);
+		let new = test.rendition("video0");
+		let id = segments::Id {
+			generation: None,
+			tag: old.tag().to_string(),
+			at: segments::At::Pts(0),
+		};
+		assert!(new.segment(&id).await.unwrap().is_some());
+		new.rewind();
+		assert!(new.segment(&id).await.unwrap().is_none(), "listed {listed}");
+		assert_eq!(Arc::strong_count(&old), 1, "listed {listed}");
 	}
 }

@@ -5925,11 +5925,27 @@ mod tests {
 			snapshot.discontinuity_sequence, 1,
 			"the slid-out break is still counted"
 		);
+
+		// Players still reach what the playlist just dropped, its init included, for a grace period.
+		let started = segments::Id {
+			at: segments::At::Pts(4_000),
+			..id(old.tag(), 2)
+		};
+		let init = old.built_hash();
+		assert_eq!(new.segment(&started).await.unwrap(), Some(listed.clone()));
+		assert!(new.init(&init).await.unwrap().is_some());
+		assert!(Arc::strong_count(&old) > 1, "released with its grace");
+
+		// Past it nothing holds the predecessor, even before a listing releases it.
+		kio::clock::sleep(Duration::from_secs(30)).await;
+		assert!(new.segment(&started).await.unwrap().is_none());
+		assert!(new.init(&init).await.unwrap().is_none());
+		new.snapshot();
 		assert_eq!(Arc::strong_count(&old), 1, "the replacement released its predecessor");
 		assert_eq!(
 			new.segment(&id(old.tag(), 2)).await.unwrap(),
 			Some(listed),
-			"the cached media still serves what the window listed"
+			"the recording still serves what the window listed"
 		);
 	}
 

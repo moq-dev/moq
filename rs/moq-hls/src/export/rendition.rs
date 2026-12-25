@@ -580,8 +580,9 @@ pub(crate) struct Handoff {
 	lists: bool,
 }
 
-/// The retired identities whose segments a rendition's playlist still lists ahead of its own,
-/// oldest first. Only the newest identity owns any, so dropping it never recurses through them.
+/// The retired identities whose segments a rendition still serves, oldest first: those its playlist
+/// lists ahead of its own, and those it dropped too recently for its players to be done with. Only
+/// the newest identity owns any, so dropping it never recurses through them.
 enum Lineage {
 	Owned(Vec<Arc<Rendition>>),
 	/// Replaced in turn: the replacement owns them, and requests in flight here still reach them.
@@ -1412,20 +1413,41 @@ impl Rendition {
 		self.lineage.lock().expect("lineage lock poisoned")
 	}
 
-	/// The retired identities whose segments this one's playlist still lists, oldest first.
+	/// The retired identities whose segments are still served here, oldest first: those the
+	/// playlist lists, and those it dropped within their [grace](segments::Producer::row).
 	fn lineage(&self) -> Vec<Arc<Rendition>> {
 		self.lineage_mut().list()
+	}
+
+	/// The retired identities whose segments this one's playlist still lists, oldest first.
+	fn listed_lineage(&self) -> Vec<Arc<Rendition>> {
+		let mut lineage = self.lineage();
+		lineage.retain(|rendition| !rendition.live.removed());
+		lineage
 	}
 
 	/// The predecessors' rows listed ahead of `own`, oldest first, each with its identity.
 	///
 	/// They are trimmed as one window with `own`, as if one identity had listed them all, and up to
 	/// the last whose media its own track may expire. Rows before a jump in the numbering are
-	/// dropped, as a skip clears one identity's window. A predecessor none of whose rows is left is
-	/// released once it can list no other.
+	/// dropped, as a skip clears one identity's window. A predecessor none of whose rows is left, and
+	/// that can list no other, is never listed again, and is released once its grace passes.
 	fn inherited(&self, own: &[segments::Row]) -> Vec<(Arc<Rendition>, segments::Row)> {
-		let lineage = self.lineage();
+		let (removed, lineage): (Vec<_>, Vec<_>) =
+			(self.lineage().into_iter()).partition(|rendition| rendition.live.removed());
+		// Predecessors only served hold no more rows than one window's grace does, unless the newest
+		// alone does, so churn can't stack them.
+		let mut held = 0;
+		let mut released: Vec<_> = (removed.into_iter().rev())
+			.filter(|rendition| {
+				let served = rendition.live.served();
+				let full = held > 0 && held + served > segments::MAX_SEGMENTS;
+				held += served;
+				served == 0 || full
+			})
+			.collect();
 		if lineage.is_empty() {
+			self.release(released);
 			return Vec::new();
 		}
 		// Each read whole, so its rows are all it will ever list once it reads closed.
@@ -1476,6 +1498,10 @@ impl Rendition {
 			rows.pop_front();
 			trimmed += 1;
 		}
+		let listed = match (rows.front(), rows.back()) {
+			(Some((_, first)), Some((_, last))) => last.end.saturating_sub(super::span(first.pts)),
+			_ => Duration::ZERO,
+		};
 		let rows: Vec<_> = rows
 			.into_iter()
 			.take(inherited - trimmed)
@@ -1483,19 +1509,35 @@ impl Rendition {
 			.collect();
 		// Rows are trimmed oldest first, so an identity's are all gone once that many are.
 		let mut end = 0;
-		let released: Vec<_> = lineage
-			.into_iter()
-			.zip(listing)
-			.filter(|(_, (closed, len))| {
-				end += len;
-				*closed && (*len == 0 || end <= trimmed)
-			})
-			.map(|(rendition, _)| rendition)
-			.collect();
+		for (rendition, (closed, len)) in lineage.into_iter().zip(listing) {
+			end += len;
+			if len > 0 && end > trimmed {
+				rendition.live.list(listed);
+			} else if closed {
+				rendition.live.remove();
+				if rendition.live.served() == 0 {
+					released.push(rendition);
+				}
+			}
+		}
+		if !rows.is_empty() {
+			self.live.list(listed);
+		}
+		self.release(released);
+		rows
+	}
+
+	fn release(&self, released: Vec<Arc<Rendition>>) {
 		if !released.is_empty() {
 			self.lineage_mut().release(&released);
 		}
-		rows
+	}
+
+	/// Drop the window after its timeline went back, and with it every predecessor: the new
+	/// timeline may reuse their segment numbers, under the same tag once a config returns.
+	pub(crate) fn rewind(&self) {
+		self.live.clear();
+		*self.lineage_mut() = Lineage::default();
 	}
 
 	/// When its track stops serving what it lists, if ever.
@@ -1551,6 +1593,12 @@ impl Rendition {
 	#[cfg(test)]
 	pub(crate) fn live(&self) -> &segments::Producer {
 		&self.live
+	}
+
+	/// The hash of its init, once built.
+	#[cfg(test)]
+	pub(crate) fn built_hash(&self) -> String {
+		self.built_init(&self.run()).expect("built").hash.clone()
 	}
 
 	/// The [tag](segments::tag) every segment URL carries.
@@ -1690,7 +1738,7 @@ impl Rendition {
 		// A replacement's playlist lists its predecessors' segments until it has its own.
 		if self.live.poll_listed(waiter).is_ready()
 			|| self
-				.lineage()
+				.listed_lineage()
 				.iter()
 				.any(|rendition| rendition.live.poll_rows(waiter).is_ready())
 		{
@@ -2203,7 +2251,7 @@ impl Rendition {
 		// Only a predecessor's segments could play.
 		if self.live.unserved()
 			&& !self
-				.lineage()
+				.listed_lineage()
 				.iter()
 				.any(|rendition| rendition.live.poll_rows(waiter).is_ready())
 		{
@@ -2354,11 +2402,15 @@ impl Rendition {
 		if self.is_minted() {
 			return Ok(None);
 		}
-		// A predecessor's segments still listed map its init, which was built before any playlist
+		// A predecessor's segments still served map its init, which was built before any playlist
 		// listed them (see `media_playlist`), so it is served without building this identity's.
 		// Only the identity supplying the bytes is authorized: a denied one leaves them to this
 		// identity, which may have the same config.
 		for rendition in self.lineage() {
+			// Its grace may pass before the next listing releases it.
+			if rendition.live.removed() && rendition.live.served() == 0 {
+				continue;
+			}
 			if let Some(init) = rendition.built_init(&rendition.run()).filter(|init| init.hash == hash)
 				&& !rendition.is_minted()
 				&& rendition.authorize().is_ok()
@@ -2465,8 +2517,9 @@ impl Rendition {
 	///
 	/// Fetches every group the segment holds on this rendition (an audio segment packs many
 	/// short groups) and cuts them into its [parts](Self::parts), back to back. A segment that left
-	/// the playlist window is found in the recording again, as a [`vod`](Self::vod) playlist lists
-	/// it. `None` when neither holds it, it is a gap, or any group is unavailable. A metadata-only
+	/// the playlist window stays served for its duration plus that of the longest playlist that
+	/// listed it, then is found by number in the recording again, as a [`vod`](Self::vod) playlist
+	/// lists it. `None` when neither holds it, it is a gap, or any group is unavailable. A metadata-only
 	/// listing can outlive the publisher without ever caching the payload. After End or Restart,
 	/// only the bound identity's retained media can satisfy the request. A denied referenced
 	/// broadcast returns its authorization error even when the requested row is absent.
@@ -2503,8 +2556,9 @@ impl Rendition {
 	///
 	/// Unlike [`segment`](Self::segment), the segment may still be open: its parts are cut as its
 	/// groups arrive, once the grid has placed its first group and proved where it starts, so every
-	/// edge cuts the same bytes. `None` when the window neither lists it nor has it open. The cursor
-	/// fails with [`SegmentUnavailable`](crate::Error::SegmentUnavailable) once no more of it will
+	/// edge cuts the same bytes. `None` when the window neither lists it nor has it open, and did not
+	/// list it recently enough for [`segment`](Self::segment) to serve it without the recording. The
+	/// cursor fails with [`SegmentUnavailable`](crate::Error::SegmentUnavailable) once no more of it will
 	/// be served: a group is gone, or the segment was cut short or never listed. A segment cut short
 	/// by a reconfigure still serves the parts cut before its cut under its original URL.
 	pub fn parts(self: &Arc<Self>, id: &segments::Id) -> Result<Option<segments::Parts>> {
@@ -2525,7 +2579,7 @@ impl Rendition {
 		listed: bool,
 		shared: bool,
 	) -> Result<Option<segments::Parts>> {
-		// A predecessor's segments still listed, its cut among them, are muxed under its config. A
+		// A predecessor's segments still served, its cut among them, are muxed under its config. A
 		// config that returns gets its tag back, but the identities' segment numbers never overlap.
 		let owner = self
 			.lineage()
@@ -2603,7 +2657,7 @@ impl Rendition {
 		if self.generation().as_deref() != id.generation.as_deref() {
 			return Poll::Ready(());
 		}
-		// A predecessor's segment this playlist lists is indexed, as `segment` finds it, and one
+		// A predecessor's segment still served is indexed, as `segment` finds it, and one
 		// still listing may index it yet.
 		for rendition in self.lineage() {
 			if rendition.live.poll_holds(waiter, &id.tag, id.at).is_ready() {
@@ -4204,8 +4258,8 @@ impl Follow {
 		let Some(rendition) = rendition.upgrade() else {
 			return Some(Ok(()));
 		};
-		// Listing may release a predecessor whose rows slid out. Its last reference drops after the
-		// claim below, since closing its own claim would nest the two.
+		// Listing may release a predecessor whose rows slid out and are past their grace. Its last
+		// reference drops after the claim below, since closing its own claim would nest the two.
 		let _lineage = rendition.lineage();
 		// Held while listing, so a retire sees exactly what this identity lists.
 		let mut claim = rendition.claim();
@@ -4226,7 +4280,7 @@ impl Follow {
 			let Some(segment) = slot.segment() else {
 				batch.clear();
 				tracing::warn!(%track, "media timestamps went back; resetting the playlist window");
-				rendition.live.clear();
+				rendition.rewind();
 				*broken = true;
 				*whole = false;
 				claim.covered = None;

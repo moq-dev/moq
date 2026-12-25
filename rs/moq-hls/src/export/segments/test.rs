@@ -110,3 +110,25 @@ fn a_group_ending_before_a_pause_expires_from_its_end() {
 	assert_eq!(listed(None), 0);
 	assert_eq!(listed(Some(Duration::from_millis(2_500))), 0);
 }
+
+/// Unlisted media is bounded however fast it leaves the playlist, dropping the oldest first.
+#[test]
+fn grace_is_bounded() {
+	let live = Producer::new(0);
+	let last = 2 * MAX_SEGMENTS as u64;
+	// Long enough that none expires while the test runs.
+	const MINUTE: u64 = 60_000;
+	for segment in 0..=last {
+		live.push(
+			media_row(segment, segment, segment * MINUTE, MINUTE),
+			Duration::from_millis(MINUTE),
+		);
+	}
+	let tag = tag("video.hls", b"");
+	let first = live.window().sequence;
+	assert!(first > MAX_SEGMENTS as u64);
+	let served: Vec<_> = (0..first)
+		.filter(|segment| live.row(&tag, *segment).is_some())
+		.collect();
+	assert_eq!(served, (first - MAX_SEGMENTS as u64..first).collect::<Vec<_>>());
+}

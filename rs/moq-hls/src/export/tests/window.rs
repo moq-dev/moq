@@ -347,3 +347,123 @@ async fn stuck_group(version: Option<&str>) {
 		test.listed(name, 62).await;
 	}
 }
+
+/// The segment starting at `ms`, by number or by start.
+fn segment_ids(rendition: &Rendition, ms: u64) -> [segments::Id; 2] {
+	[segments::At::Sequence(ms / 2_000), segments::At::Pts(ms)].map(|at| segments::Id {
+		generation: None,
+		tag: rendition.tag().to_string(),
+		at,
+	})
+}
+
+// A segment stays served for its duration plus the longest playlist that listed it once it leaves
+// the playlist (RFC 8216 6.2.2), even with nothing more published, and is never listed again.
+#[tokio::test(start_paused = true)]
+async fn a_removed_segment_stays_served() {
+	let test = Groups::with(&["video0"], &[]);
+	let mut video = Paced::video(&test.broadcast, "video0", None);
+	let rendition = test.rendition("video0");
+	let step = Duration::from_millis(200);
+	let mut longest = Duration::ZERO;
+	let mut ms = 0;
+	loop {
+		video.write(ms);
+		ms += 200;
+		kio::clock::sleep(step).await;
+		let listed = rendition.snapshot().segments;
+		match listed.first() {
+			Some(first) if first.segment > 0 => break,
+			_ => longest = longest.max(listed.iter().map(|segment| segment.duration).sum()),
+		}
+	}
+	let [sequence, start] = segment_ids(&rendition, 0);
+	let grace = INTERVAL + longest;
+	assert!(grace >= Duration::from_secs(18), "{grace:?}");
+
+	// It left within the last step.
+	kio::clock::sleep(grace - step).await;
+	let body = rendition.segment(&start).await.unwrap();
+	assert!(body.is_some());
+	assert_eq!(rendition.segment(&sequence).await.unwrap(), body);
+	assert!(rendition.live().holds(&sequence.tag, sequence.at));
+	assert!(!numbers(&rendition.snapshot()).contains(&0));
+
+	kio::clock::sleep(step).await;
+	assert!(rendition.segment(&start).await.unwrap().is_none());
+	assert!(!rendition.live().holds(&sequence.tag, sequence.at));
+	assert_eq!(
+		rendition.segment(&sequence).await.unwrap(),
+		body,
+		"the recording still holds it"
+	);
+}
+
+// A pause fills the playlist with gaps in one burst, however long it lasted, yet players may be just
+// about to fetch what was listed before it.
+#[tokio::test(start_paused = true)]
+async fn segments_before_a_pause_stay_served() {
+	for max_age in [None, secs(60)] {
+		let test = Groups::with(&["video0"], &[]);
+		let mut video = Paced::video(&test.broadcast, "video0", max_age);
+		let rendition = test.rendition("video0");
+		for ms in (0..20_000).step_by(200) {
+			video.write(ms);
+			kio::clock::sleep(Duration::from_millis(200)).await;
+		}
+		video.open.take().unwrap().finish().unwrap();
+		let before = fetch_listed(&rendition, "before the pause").await;
+		kio::clock::sleep(Duration::from_secs(20)).await;
+		for ms in (40_000..42_400).step_by(200) {
+			video.write(ms);
+		}
+		kio::clock::sleep(Duration::from_millis(10)).await;
+		let after = numbers(&rendition.snapshot());
+		assert!(before.iter().all(|segment| !after.contains(segment)), "{after:?}");
+
+		// The oldest's grace is its two seconds and the playlist's sixteen.
+		kio::clock::sleep(Duration::from_secs(17)).await;
+		for segment in &before {
+			for id in segment_ids(&rendition, segment * 2_000) {
+				assert!(rendition.segment(&id).await.unwrap().is_some(), "{max_age:?}: {id:?}");
+			}
+		}
+		kio::clock::sleep(Duration::from_secs(5)).await;
+		for segment in &before {
+			let [_, start] = segment_ids(&rendition, segment * 2_000);
+			assert!(rendition.segment(&start).await.unwrap().is_none(), "{start:?}");
+		}
+	}
+}
+
+// Grace promises nothing the track no longer serves, but default settings serve a removed segment
+// for as long as its max age allows.
+#[tokio::test(start_paused = true)]
+async fn a_removed_segment_expires_with_its_track() {
+	let test = Groups::with(&["video0"], &[]);
+	let mut video = Paced::video(&test.broadcast, "video0", secs(30));
+	let rendition = test.rendition("video0");
+	let ids = segment_ids(&rendition, 0);
+	let mut removed = None;
+	let mut lost = None;
+	for ms in (0..40_000).step_by(200) {
+		video.write(ms);
+		kio::clock::sleep(Duration::from_millis(200)).await;
+		let listed = numbers(&rendition.snapshot());
+		if removed.is_none() && listed.first().is_some_and(|first| *first > 0) {
+			removed = Some(ms);
+		}
+		if removed.is_some() && lost.is_none() {
+			let [sequence, start] = [
+				rendition.segment(&ids[0]).await.unwrap().is_some(),
+				rendition.segment(&ids[1]).await.unwrap().is_some(),
+			];
+			assert_eq!(sequence, start, "at {ms} ms");
+			if !start {
+				lost = Some(ms);
+			}
+		}
+	}
+	let served = lost.expect("expired") - removed.expect("removed");
+	assert!((10_000..=14_000).contains(&served), "{served} ms");
+}

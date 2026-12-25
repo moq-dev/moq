@@ -891,6 +891,7 @@ mod tests {
 	mod cold_master;
 	mod continuity;
 	mod delta;
+	mod grace;
 	mod open_segment;
 	mod parts;
 
