@@ -33,10 +33,7 @@
     # shares build scripts, proc-macros, and the crates built on them across repositories.
     nixpkgs.follows = "quest/nixpkgs";
     flake-utils.url = "github:numtide/flake-utils";
-    rust-overlay = {
-      url = "github:oxalica/rust-overlay";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
+    rust-overlay.follows = "quest/rust-overlay";
     quest = {
       url = "github:kixel-ai/quest";
       inputs.flake-utils.follows = "flake-utils";
@@ -110,6 +107,7 @@
 
         # GStreamer dependencies (for moq-gst plugin)
         gstreamerDeps = with pkgs; [
+          glib
           gst_all_1.gstreamer
           gst_all_1.gstreamer.dev
           gst_all_1.gst-plugins-base
@@ -164,7 +162,6 @@
             # bindgen finds libc headers (<errno.h>) on hosts without system
             # headers in /usr/include, e.g. the self-hosted runner.
             rustPlatform.bindgenHook
-            glib
             libressl
             ffmpeg
             # The `vmaf` CLI that scores test/video-quality's frames; it reads Y4M itself.

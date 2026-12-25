@@ -19,8 +19,8 @@ def node(rev, **inputs):
     return {"locked": {"rev": rev}, "original": {}, "inputs": inputs}
 
 
-# moq's shape: nixpkgs follows quest's, rust-overlay follows root nixpkgs, and quest's
-# own tool follows quest back, as token-max does.
+# moq's shape: nixpkgs and rust-overlay follow quest's, and quest's own tool follows
+# quest back, as token-max does.
 LOCK = {
     "version": 7,
     "root": "root",
@@ -29,14 +29,14 @@ LOCK = {
             "inputs": {
                 "nixpkgs": ["quest", "nixpkgs"],
                 "quest": "quest",
-                "rust-overlay": "rust-overlay",
+                "rust-overlay": ["quest", "rust-overlay"],
                 "swole": "swole",
             }
         },
-        "quest": node("q1", nixpkgs="nixpkgs", tool="tool"),
+        "quest": node("q1", nixpkgs="nixpkgs", tool="tool", **{"rust-overlay": "rust-overlay"}),
         "tool": node("t1", quest=["quest"], nixpkgs=["quest", "nixpkgs"]),
         "nixpkgs": node("n1"),
-        "rust-overlay": node("r1", nixpkgs=["nixpkgs"]),
+        "rust-overlay": node("r1", nixpkgs=["quest", "nixpkgs"]),
         "swole": node("s1", nixpkgs=["quest", "nixpkgs"], overlay="swole-overlay"),
         "swole-overlay": node("o1"),
     },
@@ -60,6 +60,8 @@ class FlakeInputsTest(unittest.TestCase):
         self.assertEqual(flake.moved(LOCK, bumped("swole-overlay")), {"swole"})
         # The tool follows quest back up, so it is compared by reference, not unrolled.
         self.assertEqual(flake.moved(LOCK, bumped("tool")), {"quest"})
+        # The root overlay is quest's own, so its bump moves both.
+        self.assertEqual(flake.moved(LOCK, bumped("rust-overlay")), {"quest", "rust-overlay"})
 
     def test_a_followed_node_moves_every_input_reading_it(self):
         self.assertEqual(flake.moved(LOCK, bumped("nixpkgs")), {"nixpkgs", "quest", "rust-overlay", "swole"})
