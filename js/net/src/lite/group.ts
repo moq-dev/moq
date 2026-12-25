@@ -15,8 +15,7 @@ import { hasFrameBounds, type Version } from "./version.ts";
 
 /**
  * The largest GROUP body: its three fields, each at the longest (9-byte) varint, so a header still
- * arriving holds few bytes. Versions before lite-07 carry fewer or shorter fields. Mirrors the
- * Rust `Group::MAX_SIZE`.
+ * arriving holds few bytes. Versions before lite-07 carry fewer or shorter fields.
  */
 const MAX_GROUP_SIZE = 3 * 9;
 
@@ -257,3 +256,6 @@ async function readEach(stream: Reader, producer: netGroup.Producer, format: Fra
 		else if (!(await receiveFrame(stream, producer, frame))) return;
 	}
 }
+
+/** @internal Wire values checked against the protocol registry. */
+export { MAX_GROUP_SIZE };

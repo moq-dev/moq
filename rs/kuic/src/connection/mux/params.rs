@@ -299,3 +299,6 @@ mod tests {
 		assert!(decode(buf).is_err());
 	}
 }
+
+#[cfg(test)]
+mod registry;

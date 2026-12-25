@@ -88,3 +88,6 @@ pub(crate) use {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod registry;

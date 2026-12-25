@@ -529,6 +529,7 @@ def run(action, plan):
     # of their output.
     parallel(
         lambda: command("python3", "sh/rs/stats-docs.py"),
+        lambda: command("python3", "sh/protocol-registry.py"),
         check_import_meta_env,
         lambda: command("python3", "sh/js/playwright.py"),
         lambda: command("bun", "js/common/deps.ts"),

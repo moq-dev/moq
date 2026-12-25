@@ -96,3 +96,6 @@ use via::{Answers, Hear, Tell, poll_past};
 
 #[cfg(all(test, feature = "async"))]
 pub(crate) use publisher::accounting_model::scheduled;
+
+#[cfg(test)]
+mod registry;

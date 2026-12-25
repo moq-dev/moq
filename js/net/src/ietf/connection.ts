@@ -880,3 +880,6 @@ export class Connection implements Session {
 		return this.#closed;
 	}
 }
+
+/** @internal Wire values checked against the protocol registry. */
+export { PADDING };

@@ -375,3 +375,6 @@ impl<'a> Decode<'a, Version> for Server {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod registry;

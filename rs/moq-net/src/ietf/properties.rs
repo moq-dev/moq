@@ -448,3 +448,6 @@ fn sealed(r: &mut Decoder<'_>, properties: &mut Properties, seen: &mut Vec<u64>)
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod registry;

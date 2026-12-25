@@ -65,6 +65,8 @@ inputs = [
     "vectors/",
     "sh/js/",
     "sh/rs/stats-docs.py",
+    "sh/protocol-registry.py",
+    "rs/moq-net/INTEROP.md",
     "test/*.*",
     "test/justfile",
     "test/audio-quality/*.*",
@@ -436,6 +438,19 @@ paths = [
     "flake.lock",
 ]
 run = "python3 sh/dispatch-query.test.py"
+
+[tests.tooling-protocol-registry]
+tier = "pr"
+tags = ["tooling"]
+paths = [
+    "sh/protocol-registry.py",
+    "sh/protocol-registry.test.py",
+    "vectors/protocol/",
+    "drafts/draft-lcurley-moq-lite.md",
+    "drafts/draft-lcurley-qmux-websocket.md",
+    "rs/moq-net/INTEROP.md",
+]
+run = "python3 sh/protocol-registry.test.py"
 
 [tests.tooling-quest-tasks]
 tier = "pr"

@@ -436,3 +436,6 @@ mod tests;
 
 #[cfg(test)]
 mod compression_tests;
+
+#[cfg(test)]
+mod registry;

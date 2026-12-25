@@ -4,6 +4,9 @@ import { decodeUtf8 } from "../util/utf8.ts";
 import { AUTHORIZATION_TOKEN } from "./token.ts";
 import { Version } from "./version.ts";
 
+const MAX_SETUP_OPTIONS = 64;
+const MAX_KVP_VALUE_LEN = 0xffff;
+
 /// Setup Option key constants (separate namespace from Message Parameters).
 export const SetupOption = {
 	Path: 1n,
@@ -93,7 +96,7 @@ export class SetupOptions {
 		let prevType = 0n;
 		let i = 0;
 		while (!(await r.done())) {
-			if (i >= 64) throw new ProtocolViolation("too many Setup Options");
+			if (i >= MAX_SETUP_OPTIONS) throw new ProtocolViolation("too many Setup Options");
 			const delta = await r.u62();
 			const id = prevType + delta;
 			if (id > 0xffff_ffff_ffff_ffffn) throw new ProtocolViolation("Setup Option type exceeds 64 bits");
@@ -115,7 +118,7 @@ export class SetupOptions {
 					throw new Error(`duplicate parameter id: ${id.toString()}`);
 				}
 				const size = await r.u53();
-				if (size > 0xffff) throw new ProtocolViolation("Setup Option exceeds 65535 bytes");
+				if (size > MAX_KVP_VALUE_LEN) throw new ProtocolViolation("Setup Option exceeds 65535 bytes");
 				const bytes = await r.read(size);
 				params.setBytes(id, bytes);
 			}
@@ -148,3 +151,6 @@ export function implementationFromSetup(params: SetupOptions): string | undefine
 		throw new ProtocolViolation("malformed IMPLEMENTATION", { cause });
 	}
 }
+
+/** @internal Wire values checked against the protocol registry. */
+export { MAX_KVP_VALUE_LEN, MAX_SETUP_OPTIONS };

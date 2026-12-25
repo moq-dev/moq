@@ -10,7 +10,7 @@ import { type IetfVersion, isDraft23, Version } from "./version.ts";
 // ---- Message Parameters (used in Subscribe, Publish, Fetch, etc.) ----
 // A count, then definition-specific Type-Value pairs with delta-encoded types.
 
-/// The most Message Parameters one message may carry, as in Rust.
+/// The most Message Parameters one message may carry.
 const MAX_PARAMETERS = 64;
 
 // Varint parameter IDs (even)
@@ -25,6 +25,7 @@ const MSG_PARAM_SUBGROUP_DELIVERY_TIMEOUT = 0x06n;
 const MSG_PARAM_RENDEZVOUS_TIMEOUT = 0x04n;
 const MSG_PARAM_EXPIRES = 0x08n;
 const MSG_PARAM_PUBLISHER_PRIORITY = 0x0en;
+const MSG_PARAM_NAMESPACE_PREFIX = 0x34n;
 const MSG_PARAM_FORWARD = 0x10n;
 /// PAUSED, draft-23's FORWARD with the opposite sense (section 9.19.18).
 const MSG_PARAM_PAUSED = 0x11n;
@@ -136,7 +137,7 @@ function allows(message: ControlMessage, version: IetfVersion, id: bigint): bool
 				newGroup
 			);
 		case "namespace-update":
-			return auth || id === 0x34n;
+			return auth || id === MSG_PARAM_NAMESPACE_PREFIX;
 		case "subscribe-namespace":
 			return auth || id === MSG_PARAM_HIDDEN;
 		case "publish":
@@ -191,7 +192,7 @@ export type MessageLocation = { groupId: bigint; objectId: bigint };
 
 function getMessageParamKind(id: bigint): MessageParamKind {
 	switch (id) {
-		case 0x34n:
+		case MSG_PARAM_NAMESPACE_PREFIX:
 			return "namespace";
 		case MSG_PARAM_DELIVERY_TIMEOUT:
 		case MSG_PARAM_FILL_TIMEOUT:
@@ -502,7 +503,7 @@ export class Parameters {
 				params.#locations.has(id) ||
 				filter ||
 				((id === MSG_PARAM_FORWARD || id === MSG_PARAM_PAUSED) && params.#forward !== undefined) ||
-				(id === 0x34n && params.namespacePrefix !== undefined)
+				(id === MSG_PARAM_NAMESPACE_PREFIX && params.namespacePrefix !== undefined)
 			) {
 				throw new Error(`duplicate message parameter id: ${id.toString()}`);
 			}
@@ -568,3 +569,32 @@ export class Parameters {
 		return params;
 	}
 }
+
+/** @internal Wire values checked against the protocol registry. */
+export {
+	MAX_PARAMETERS,
+	MSG_PARAM_ACTIVE_COUNT,
+	MSG_PARAM_AUTHORIZATION_TOKEN,
+	MSG_PARAM_DELIVERY_TIMEOUT,
+	MSG_PARAM_EXPIRES,
+	MSG_PARAM_FILL_PARAMETERS,
+	MSG_PARAM_FILL_TIMEOUT,
+	MSG_PARAM_FORWARD,
+	MSG_PARAM_GROUP_ORDER,
+	MSG_PARAM_HIDDEN,
+	MSG_PARAM_HOP_PATH,
+	MSG_PARAM_INCLUDE_PROPERTIES,
+	MSG_PARAM_LARGEST_OBJECT,
+	MSG_PARAM_NAMESPACE_PREFIX,
+	MSG_PARAM_NEW_GROUP_REQUEST,
+	MSG_PARAM_PAUSED,
+	MSG_PARAM_PUBLISHER_PRIORITY,
+	MSG_PARAM_RANGE_FILTERS,
+	MSG_PARAM_RENDEZVOUS_TIMEOUT,
+	MSG_PARAM_ROUTE_COST,
+	MSG_PARAM_SUBGROUP_DELIVERY_TIMEOUT,
+	MSG_PARAM_SUBSCRIBE_TRACKS_ID,
+	MSG_PARAM_SUBSCRIBER_PRIORITY,
+	MSG_PARAM_SUBSCRIPTION_FILTER,
+	MSG_PARAM_TRACK_PROPERTY_FILTER,
+};

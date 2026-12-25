@@ -189,3 +189,6 @@ impl<'a> Decode<'a, Version> for AuthReply {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod registry;

@@ -773,3 +773,15 @@ export function decodeFetchHeader(c: Cursor):
 	}
 	return { kind: "object", group, subgroup, subgroupId, object, priority, properties };
 }
+
+/** @internal Wire values checked against the protocol registry. */
+export {
+	FIRST_OBJECT_BIT,
+	GROUP_FIN,
+	IMMUTABLE_PROPERTIES,
+	INFLATED,
+	MAX_OBJECT_EXTENSIONS,
+	PRIOR_GROUP_ID_GAP,
+	PRIOR_OBJECT_ID_GAP,
+	TIMESTAMP_TIE,
+};

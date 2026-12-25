@@ -38,7 +38,7 @@ impl fmt::Debug for Version {
 	}
 }
 
-/// The most versions a list may hold, the same as `MAX_VERSIONS` in `js/net/src/lite/compat.ts`.
+/// The most versions a list may hold.
 const MAX_VERSIONS: usize = 128;
 
 /// A list of versions in preferred order.
@@ -104,3 +104,6 @@ impl fmt::Debug for Versions {
 		f.debug_list().entries(self.0.iter()).finish()
 	}
 }
+
+#[cfg(test)]
+mod registry;

@@ -495,3 +495,6 @@ macro_rules! decode_params {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod registry;

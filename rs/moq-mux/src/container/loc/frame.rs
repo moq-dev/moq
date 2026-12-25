@@ -182,3 +182,6 @@ pub fn encode(frame: &Frame) -> Result<Bytes, Error> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod registry;

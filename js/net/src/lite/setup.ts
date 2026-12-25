@@ -68,7 +68,7 @@ function requestTarget(bytes: Uint8Array): string {
 	return target;
 }
 
-/** SETUP only carries negotiation parameters, so it gets a far smaller cap than other messages. */
+/** The maximum SETUP message length in bytes. */
 const MAX_SETUP_SIZE = 0xffff;
 
 /**
@@ -390,3 +390,16 @@ export class Setup {
 		return Message.decode(r, (r) => Setup.#decode(r, version), MAX_SETUP_SIZE);
 	}
 }
+
+/** @internal Wire values checked against the protocol registry. */
+export {
+	MAX_SETUP_SIZE,
+	PARAM_COST,
+	PARAM_HOP,
+	PARAM_IMPLEMENTATION,
+	PARAM_PATH,
+	PARAM_PROBE,
+	PARAM_ROLE,
+	PARAM_TOKEN,
+	PARAM_TRACK_RESYNC,
+};

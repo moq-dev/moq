@@ -1,0 +1,96 @@
+{
+	"versions": {
+		"DRAFT_01": 4279086337,
+		"DRAFT_02": 4279086338,
+		"DRAFT_03": 4279086339,
+		"DRAFT_04": 4279086340,
+		"DRAFT_05": 4279086341,
+		"DRAFT_06": 4279086342,
+		"DRAFT_07": 4279086343
+	},
+	"alpns": {
+		"DRAFT_01": "moql",
+		"DRAFT_02": "moql",
+		"DRAFT_03": "moq-lite-03",
+		"DRAFT_04": "moq-lite-04",
+		"DRAFT_05": "moq-lite-05",
+		"DRAFT_06": "moq-lite-06",
+		"DRAFT_07": "moq-lite-07"
+	},
+	"bidi": {
+		"Subscribe": 2,
+		"Probe": 4,
+		"Goaway": 5,
+		"Track": 6,
+		"Auth": 7,
+		"Tracks": 8,
+		"Datagrams": 9
+	},
+	"legacyBidi": {
+		"Session": 0,
+		"Announce": 1,
+		"Fetch": 3,
+		"ClientCompat": 32,
+		"ServerCompat": 33
+	},
+	"uni": {
+		"Group": 0,
+		"Setup": 1,
+		"Announce": 3
+	},
+	"setup": {
+		"Probe": 1,
+		"Path": 2,
+		"Role": 3,
+		"Cost": 4,
+		"Node ID": 5,
+		"Implementation": 6,
+		"Token": 7,
+		"Track Resync": 8
+	},
+	"sessionErrors": {
+		"NO_ERROR": 0,
+		"INTERNAL_ERROR": 1,
+		"UNAUTHORIZED": 2,
+		"PROTOCOL_VIOLATION": 3,
+		"TOO_MANY_REQUESTS": 7,
+		"GOAWAY_TIMEOUT": 16,
+		"CONTROL_MESSAGE_TIMEOUT": 17,
+		"VERSION_NEGOTIATION_FAILED": 21,
+		"MALFORMED_AUTH_TOKEN": 22,
+		"EXPIRED_AUTH_TOKEN": 24,
+		"NOT_SUPPORTED": 48
+	},
+	"streamErrors": {
+		"INTERNAL_ERROR": 0,
+		"CANCELLED": 1,
+		"DELIVERY_TIMEOUT": 2,
+		"SESSION_CLOSED": 3,
+		"GOING_AWAY": 4,
+		"TOO_FAR_BEHIND": 5,
+		"MALFORMED_TRACK": 18,
+		"NOT_SUPPORTED": 48,
+		"CONTROL_TIMEOUT": 49,
+		"GROUP_TOO_LARGE": 50,
+		"NOT_FOUND": 51,
+		"OLD": 52,
+		"EVICTED": 53,
+		"UNROUTABLE": 54,
+		"WRONG_SIZE": 55,
+		"FRAME_TOO_LARGE": 56,
+		"TIMESTAMP_MISMATCH": 57,
+		"SKIP": 58,
+		"UNAUTHORIZED": 59
+	},
+	"limits": {
+		"MAX_MESSAGE_SIZE": 65535,
+		"MAX_REASON": 8192,
+		"MAX_URI": 8192,
+		"MAX_DATAGRAM_SIZE": 1200,
+		"MAX_VERSIONS": 128,
+		"MAX_GROUP_SIZE": 27,
+		"announces": 100000,
+		"announce_bytes": 16777216,
+		"tracks": 100000
+	}
+}

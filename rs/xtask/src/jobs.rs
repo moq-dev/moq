@@ -77,6 +77,7 @@ impl Pool {
 					jobs.push(cmd);
 				};
 				lint("python3 sh/rs/stats-docs.py");
+				lint("python3 sh/protocol-registry.py");
 				lint(
 					r#"rc=0
 git grep --untracked -nE '(^|[^[:alnum:]_])(set_var|remove_var)[[:space:]]*\(' -- 'rs/*.rs' || rc=$?

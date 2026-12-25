@@ -15334,6 +15334,10 @@ rec {
             packageId = "rind-rustls";
           }
           {
+            name = "serde_json";
+            packageId = "serde_json";
+          }
+          {
             name = "swole";
             packageId = "swole";
           }

@@ -203,3 +203,6 @@ pub use version::*;
 /// A wrapper prepends its own token, space-separated, outermost first:
 /// `format!("moq-ffi/{v} {}", moq_net::IMPLEMENTATION)`.
 pub const IMPLEMENTATION: &str = concat!("moq-net-rs/", env!("CARGO_PKG_VERSION"));
+
+#[cfg(test)]
+mod registry;

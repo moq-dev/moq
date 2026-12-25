@@ -1,0 +1,7 @@
+{
+	"properties": {
+		"TIMESCALE": 8,
+		"TIMESTAMP": 16,
+		"TIMESTAMP_DRAFT03": 6
+	}
+}

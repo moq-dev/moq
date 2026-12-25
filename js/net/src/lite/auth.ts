@@ -13,7 +13,7 @@ function guardAuth(version: Version) {
 	if (!hasAuth(version)) throw new Error("auth not supported for this version");
 }
 
-/** Longest AUTH_ERROR reason, in bytes, matching the Rust decoder. */
+/** Longest AUTH_ERROR reason, in bytes. */
 const MAX_REASON = 8192;
 
 /** The first message on an Auth Stream: the token the opener presents. Lite07+. */
@@ -253,3 +253,6 @@ export class LiteAuthWire implements AuthWire {
 		await stream.writer.close();
 	}
 }
+
+/** @internal Wire values checked against the protocol registry. */
+export { MAX_REASON };

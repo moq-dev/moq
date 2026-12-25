@@ -147,3 +147,6 @@ pub(super) fn encode_ping(buf: &mut impl BufMut, response: bool, seq: VarInt) {
 	});
 	buf.write(seq);
 }
+
+#[cfg(test)]
+mod registry;

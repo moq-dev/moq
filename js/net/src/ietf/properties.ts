@@ -2,6 +2,8 @@ import { Cursor, type Reader, type Writer } from "../stream.ts";
 import { Timescale } from "../time.ts";
 import { addU64, toNumber } from "../util/bigint.ts";
 
+const MAX_CACHE_DURATION = 4n;
+
 // ID_TIMESCALE (0x40B70), from draft-lcurley-moq-timestamp.
 // Track scope: it declares the units of the track's Group IDs and Object IDs (`dts =
 // Group ID + Object ID - TIMESTAMP_TIE`), and its presence is what makes the track timed.
@@ -19,7 +21,7 @@ const DEFAULT_PUBLISHER_GROUP_ORDER = 0x22n;
 /** Whether the track takes NEW_GROUP_REQUEST, which we never send: only its value is checked. */
 const DYNAMIC_GROUPS = 0x30n;
 
-/** The most Track Properties a message may carry, as in Rust. */
+/** The most Track Properties a message may carry. */
 const MAX_PROPERTIES = 64;
 
 /** Mandatory Track Properties, none of which we understand. */
@@ -63,9 +65,9 @@ export async function encode(w: Writer, properties: Properties): Promise<void> {
 	let prevType = 0n;
 
 	if (properties.maxCacheDuration !== undefined) {
-		await w.u62(4n);
+		await w.u62(MAX_CACHE_DURATION);
 		await w.u62(properties.maxCacheDuration);
-		prevType = 4n;
+		prevType = MAX_CACHE_DURATION;
 	}
 
 	if (properties.priority !== undefined) {
@@ -109,7 +111,7 @@ export async function decode(r: Reader): Promise<Properties> {
 		seen.add(key);
 	};
 	const apply = (abs: bigint, value: bigint) => {
-		if (abs === 4n) {
+		if (abs === MAX_CACHE_DURATION) {
 			once(abs);
 			properties.maxCacheDuration = value;
 		} else if (abs === TIMESCALE) {
@@ -169,3 +171,15 @@ export async function decode(r: Reader): Promise<Properties> {
 
 	return properties;
 }
+
+/** @internal Wire values checked against the protocol registry. */
+export {
+	DEFAULT_PUBLISHER_GROUP_ORDER,
+	DEFAULT_PUBLISHER_PRIORITY,
+	DYNAMIC_GROUPS,
+	IMMUTABLE,
+	isMandatory,
+	MAX_CACHE_DURATION,
+	MAX_PROPERTIES,
+	TIMESCALE,
+};
