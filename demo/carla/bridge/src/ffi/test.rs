@@ -2,6 +2,19 @@ use std::process::Command;
 
 use super::*;
 
+/// The plugin compares the header's version with the library's, so the two must agree.
+#[test]
+fn abi_version_matches_header() {
+	assert_eq!(carla_bridge_abi_version(), 1);
+	let header = include_str!("../../include/carla_bridge.h");
+	for line in [
+		"#define CARLA_BRIDGE_ABI_VERSION 1u",
+		"uint32_t carla_bridge_abi_version(void);",
+	] {
+		assert!(header.lines().any(|l| l == line), "header lacks `{line}`");
+	}
+}
+
 /// Set only in the child [`open_logs`] spawns.
 const CHILD: &str = "CARLA_BRIDGE_TEST_CHILD";
 

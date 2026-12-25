@@ -25,6 +25,9 @@ thread_local! {
 	static ERROR: RefCell<CString> = RefCell::new(CString::default());
 }
 
+/// The header's `CARLA_BRIDGE_ABI_VERSION`.
+const ABI_VERSION: u32 = 1;
+
 /// Opaque to C.
 pub struct CarlaBridgeSource(Source);
 
@@ -97,6 +100,12 @@ unsafe fn source<'a>(source: *const CarlaBridgeSource) -> Result<&'a Source> {
 	unsafe { source.as_ref() }
 		.map(|source| &source.0)
 		.ok_or_else(|| anyhow!("source is NULL"))
+}
+
+/// The C ABI version this library implements; matches `CARLA_BRIDGE_ABI_VERSION` in `include/carla_bridge.h`.
+#[unsafe(no_mangle)]
+pub extern "C" fn carla_bridge_abi_version() -> u32 {
+	ABI_VERSION
 }
 
 /// Register a camera; see `include/carla_bridge.h`.

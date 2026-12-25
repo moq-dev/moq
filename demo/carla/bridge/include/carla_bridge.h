@@ -54,6 +54,16 @@
 extern "C" {
 #endif
 
+/* Bumped whenever a declaration or its contract changes incompatibly. */
+#define CARLA_BRIDGE_ABI_VERSION 1u
+
+/*
+ * The CARLA_BRIDGE_ABI_VERSION the loaded library was built with. Call it
+ * before anything else here, and use nothing else if it differs from the
+ * header's or the symbol is missing. Never fails.
+ */
+uint32_t carla_bridge_abi_version(void);
+
 typedef struct CarlaBridgeSource CarlaBridgeSource;
 
 #define CARLA_BRIDGE_RGBA 0u
