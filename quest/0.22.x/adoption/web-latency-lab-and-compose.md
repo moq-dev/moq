@@ -12,9 +12,12 @@ Decided 2026-12-25 (maintainer, `/quest-plan` adoption audit): ✅ build `lab.ht
 
 Steps:
 
-1. **Interactive Latency & Pull-on-Demand Lab (`demo/web/src/lab.html` + `lab.ts`)**:
-   - Self-loopback publisher drawing a live millisecond wall clock + scrolling motion + bit-strip frame-ID bar (reusing the proven encoding/probing format from `bench/browser/page/media.ts`) into a `<moq-publish>` or `@moq/publish` pipeline over `https://cdn.moq.dev/anon` (or the configured local relay URL).
-   - Two side-by-side `<moq-watch>` viewers subscribed to the same broadcast: Viewer A (`delay="instant"` / `100ms`) vs Viewer B (interactive `delay` slider from `50ms` to `5s`), each showing a live bit-strip-measured glass-to-glass ms readout and skipped-group counter.
+1. **Interactive Latency & Pull-on-Demand Lab (`<moq-lab>` custom element + `demo/web/src/lab.html`)**:
+   - Ship `<moq-lab>` as an importable custom element exported as `./lab` from `@moq/demo` (`demo/web/package.json`, following `demo/carla/web/package.json`'s `./element` export pattern and `demo/carla/web/src/element.ts`'s Shadow DOM and lifecycle pattern; if adding `sideEffects`, include `./src/highlight.ts` and `*.css` alongside `./src/lab.ts`, or omit `sideEffects`, so `vite build` does not tree-shake bare `import "./highlight"` in `index.ts`, `publish.ts`, and `stats.ts`), with `demo/web/src/lab.html` as a thin wrapper.
+   - Accept separate publish URL, watch URL, and broadcast name (since publish and subscribe grants may be distinct), keeping all lab tracks (video and `@moq/json` metadata) inside that single broadcast.
+   - Connect only when attached to the document and configured, and tear down connections and UI cleanly on removal (`disconnectedCallback` + cleanup).
+   - Self-loopback publisher drawing a live millisecond wall clock + scrolling motion + bit-strip frame-ID bar (reusing the proven encoding/probing format from `bench/browser/page/media.ts`) into a `<moq-publish>` or `@moq/publish` pipeline over the configured publish URL (defaulting in `lab.html` to `https://cdn.moq.dev/anon` or the local relay URL).
+   - Two side-by-side `<moq-watch>` viewers subscribed to the same broadcast over the configured watch URL: Viewer A (`delay="instant"` / `100ms`) vs Viewer B (interactive `delay` slider from `50ms` to `5s`), each showing a live bit-strip-measured glass-to-glass ms readout and skipped-group counter.
    - Optional side-by-side LL-HLS pane when given an `moq export hls --low-latency` URL of the same broadcast.
    - Pull-on-demand control: pausing/hiding viewers (`visible="never"`) shows publisher upload bitrate drop to 0 kbps live, then shows time-to-first-frame when resumed.
    - Live status strip showing active transport (`WebTransport QUIC` vs `QMux WebSocket`), negotiated wire version, and a `@moq/json` metadata track riding the same connection.
@@ -34,3 +37,7 @@ Public API: none. Wire: none.
 - [moq-dev/moq.dev#384](https://github.com/moq-dev/moq.dev/issues/384) - downstream issue to host `lab.html` publicly at `moq.dev/lab`
 - [readme-first-screen](/quest/0.22.x/adoption/readme-first-screen.md) - links `demo/compose.yml` and the lab from `README.md`
 - [delete-demo-relay-free](/quest/0.22.x/delete-demo-relay-free.md) - confirms new demos live in `demo/web/` rather than standalone workspaces
+
+## Closes
+
+- [#14113](https://github.com/moq-dev/moq/issues/14113)

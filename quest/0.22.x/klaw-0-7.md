@@ -18,12 +18,13 @@ Single PR updating the shared workspace `[workspace.dependencies]` entry `klaw =
      - Remove `.exact()` calls (exact matching is now the default).
      - Port `klaw::history(model, d)` to `klaw::history(model).up_to(d)` (or `.max_depth(d)` where bounded histories must fail past `d`), update `replay` to take `&mut ReplayCx`, and replace `klaw::history::{Error, Broken, Exceeded}` with `klaw::{Error, Violation, Exceeded}`.
      - Update `check` / `live` `Report` handling (`.stats`, lazy `.witness(name)`), drop the `quiet` argument from goal closures (using `.cover_quiet` / `.find_quiet` where needed), place `.parallel()` / `.threads(n)` before `.cover()`, and update `Violation::trace()` and boxed `Error` payloads.
-2. **Apply the four cleanups from [#13922](https://github.com/moq-dev/moq/issues/13922)**:
-   - `rs/moq-net/src/model/resume/test/stale_model.rs:895-930`: remove the `RefCell` (`unmet`) tracking inside `.canonical(...)` and register the goals directly with `.cover(...)` on `.check()`.
+2. **Apply the cleanups from [#13922](https://github.com/moq-dev/moq/issues/13922) and [#14134](https://github.com/moq-dev/moq/issues/14134)**:
+   - `rs/moq-net/src/model/resume/test/stale_model.rs:895-930`: first remove the `RefCell` (`unmet`) tracking inside `.canonical(...)` and register the goals directly with `.cover(...)` on `.check()`, making the canonical closure `Sync`/shareable.
+   - `rs/moq-net/src/model/resume/test/stale_model.rs:218-292,752-754,841-843`: once the `RefCell` is gone, delete the local scoped-thread replay workaround (`THREADS`, `QUEUED`, `AHEAD`, `Stale::threaded`, `Stale::replay_queued`, the `AHEAD` lookup in `Stale::replay`, the `QUEUED` push in `Stale::invariant`, and the `replay_queued()` call in `Explore::events`) and switch the wide-reader searches onto `klaw`'s built-in `.threads(4)` (placed before `.cover(...)`; [kixel-ai/klaw#88](https://github.com/kixel-ai/klaw/issues/88) is closed for `0.7.0`, letting `.threads()` use every thread on small levels of expensive steps). Keep or adjust `threads-required = 4` in `.config/nextest.toml:27-30` to match the final thread count, and measure runtime before and after.
    - `rs/kixel-net/src/route/relay/tests/copies.rs:21,289,358-360`: replace the `HELD_WITNESS` thread-local `Cell<bool>` workaround (already collapsed from separate `find` + `check` into one `.check()` on `main`) with `.cover("held", ...)` on `.check()`.
    - `rs/moq-net/src/lite/subscriber/tests/relay_model.rs:12,253,316-328`: replace the `WITNESSES` thread-local `Cell<u8>` bitmask workaround (already collapsed from `live` + `find` into one `.live()` on `main`) with `.cover(...)` goals on `.live(...)`.
    - `rs/test-env/src/schedule.rs:44-119`: move `Schedule<E>` off whole-history `Machine` + `.live(...)` onto `klaw::history(...).max_depth(d)` with the concrete `Completes` replacement in step 4.
-3. **Migrate the four direct `step` call sites** onto whatever fixed-schedule API [kixel-ai/klaw#81](https://github.com/kixel-ai/klaw/issues/81) provides (keeping named-schedule coverage intact):
+3. **Migrate the four direct `step` call sites** onto the fixed-schedule API from [kixel-ai/klaw#81](https://github.com/kixel-ai/klaw/issues/81) (keeping named-schedule coverage intact):
    - `rs/moq-relay/src/shutdown/model.rs:223` (`drain.step(event, &mut Vec::new())`)
    - `rs/moq-relay/src/cluster/model/handoff.rs:193` (`handoff.step(event, &mut Vec::new())`)
    - `rs/moq-tokio/src/connection/handover.rs:552` (`self.step(event, &mut writes)` inside `Connection::walk`)
@@ -39,8 +40,9 @@ Single PR updating the shared workspace `[workspace.dependencies]` entry `klaw =
 
 ## Waiting
 
-- kixel-ai/klaw: publish `klaw 0.7.0` on crates.io (currently blocked on [kixel-ai/klaw#81](https://github.com/kixel-ai/klaw/issues/81) and [kixel-ai/klaw#85](https://github.com/kixel-ai/klaw/pull/85)); verify with `cargo search klaw --limit 1`.
+- kixel-ai/klaw: publish `klaw 0.7.0` on crates.io (currently blocked on [kixel-ai/klaw#85](https://github.com/kixel-ai/klaw/pull/85)); verify with `cargo search klaw --limit 1`.
 
 ## Closes
 
 - [#13922](https://github.com/moq-dev/moq/issues/13922)
+- [#14134](https://github.com/moq-dev/moq/issues/14134)
