@@ -6,6 +6,7 @@ use mp4_atom::Atom;
 
 use super::Error;
 use crate::Result;
+use crate::container::source::check_record;
 
 /// The one sample entry a track's `stsd` lists.
 ///
@@ -183,6 +184,7 @@ fn h265(in_band: bool, hvcc: &mp4_atom::Hvcc, visual: &mp4_atom::Visual, contain
 		constraint_flags: hvcc.general_constraint_indicator_flags,
 	});
 	config.description = Some(description.freeze());
+	check_record(&config)?;
 	config.coded_width = Some(visual.width as _);
 	config.coded_height = Some(visual.height as _);
 	crate::codec::h265::apply_hvcc_sps(hvcc, &mut config)?;

@@ -1522,3 +1522,38 @@ async fn truncated_cc_data_keeps_media_flowing() {
 		3
 	);
 }
+
+/// A sequence header over the parameter set limit ends the import with its error, since no export
+/// takes the track, whether it opens the video or replaces a header.
+#[tokio::test(start_paused = true)]
+async fn a_sequence_header_over_the_parameter_set_limit_refuses_later_input() {
+	use crate::codec::annexb::{InBandCodec, test::records};
+	use crate::container::record_test::assert_too_large;
+	let (headers, _) = avc_session(&[]);
+	for (codec, _, over) in records() {
+		let mut seq = match codec {
+			InBandCodec::H264 => vec![
+				(super::FRAME_TYPE_KEY << 4) | super::VIDEO_CODEC_AVC,
+				super::AVC_SEQUENCE_HEADER,
+				0,
+				0,
+				0,
+			],
+			InBandCodec::H265 => {
+				let packet = super::VIDEO_EX_HEADER | (super::FRAME_TYPE_KEY << 4) | super::VIDEO_PACKET_SEQUENCE_START;
+				[&[packet][..], b"hvc1"].concat()
+			}
+		};
+		seq.extend_from_slice(&over);
+		let mut tag = Vec::new();
+		write_tag(&mut tag, super::TAG_VIDEO, 0, &seq);
+		for opening in [flv_header(0x01), headers.clone()] {
+			let mut producer = moq_net::broadcast::Info::new().produce();
+			let catalog = crate::catalog::Producer::new(&mut producer, crate::catalog::Config::default()).unwrap();
+			let mut importer = Import::new(producer, catalog.reserve());
+			importer.decode(&opening).unwrap();
+			assert_too_large(importer.decode(&tag));
+			assert_too_large(importer.decode(&[]));
+		}
+	}
+}

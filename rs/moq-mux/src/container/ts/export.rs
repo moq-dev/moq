@@ -22,6 +22,7 @@
 //! inline NALs on every keyframe. CMAF tracks are rejected with a clear error.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::task::{Poll, ready};
 use std::time::Duration;
 
@@ -333,7 +334,7 @@ struct Tally {
 }
 
 /// A video frame waiting on a decode clock, with the codec config it was read under.
-type Held = (Pending, Option<Bytes>);
+type Held = (Pending, Option<Arc<Record>>);
 
 /// What a track checks of the frames its inferred decode clock gives out after a return
 /// mid-group.
@@ -384,7 +385,7 @@ struct Queued {
 	/// Authored decode timestamp, as [`PesUnit::dts`].
 	dts: Option<u64>,
 	/// The avcC/hvcC the frame was read under, for video.
-	description: Option<Bytes>,
+	record: Option<Arc<Record>>,
 	/// The PES it may share ([`Track::pack_start`]).
 	pes: Option<PesStart>,
 	/// Counts its payload once the unit carrying it goes out.
@@ -469,6 +470,8 @@ struct Track {
 	settle: bool,
 	/// The PTS of the last keyframe queued, which leading pictures present before.
 	keyframe: Option<Timestamp>,
+	/// The avcC/hvcC the last video frame was read under ([`Self::record`]).
+	record: Option<Arc<Record>>,
 	/// What the catalog and the SPS declare about the video's reordering.
 	timing: Timing,
 	/// The receiver's buffers for an audio or verbatim track; video's come from [`Timing`].
@@ -542,6 +545,7 @@ impl Track {
 			held: None,
 			settle: false,
 			keyframe: None,
+			record: None,
 			timing: Timing::default(),
 			buffer: None,
 			padded: false,
@@ -554,6 +558,20 @@ impl Track {
 
 	fn failed(&self) -> bool {
 		self.read == Read::Ended && self.source.lost()
+	}
+
+	/// The avcC/hvcC the source reads video under, parsed only when the source replaces it, since
+	/// every frame needs it.
+	fn record(&mut self, stream_type: StreamType) -> Result<Option<Arc<Record>>> {
+		let Some(description) = self.source.description() else {
+			return Ok(None);
+		};
+		// The record parsed last holds its buffer, so nothing else can have the same address.
+		let parsed = self.record.as_ref().map(|record| record.description.as_ptr_range());
+		if parsed != Some(description.as_ptr_range()) {
+			self.record = Some(Arc::new(Record::parse(stream_type, description)?));
+		}
+		Ok(self.record.clone())
 	}
 
 	/// Queue a frame read from the source in the jitter buffer, once its decode time is known.
@@ -579,6 +597,7 @@ impl Track {
 		let Kind::Video(stream_type) = self.kind else {
 			return self.push(name, pending, None, None, jitter);
 		};
+		let record = self.record(stream_type)?;
 		// The group a return read on in ends here, so whether it was cut is settled first.
 		let mut cut = false;
 		if pending.frame.keyframe && self.returned != Returned::Settled {
@@ -596,7 +615,7 @@ impl Track {
 		let leading = self
 			.leading_floor
 			.is_some_and(|(floor, _)| pending.frame.timestamp < floor)
-			&& !radl(stream_type, self.source.description(), &pending.frame);
+			&& !radl(record.as_deref(), &pending.frame);
 		if let Some((_, ahead)) = self.leading_floor
 			&& leading
 		{
@@ -627,8 +646,8 @@ impl Track {
 		}
 		let source = pending.frame.timestamp;
 		let pts = to_ticks(source);
-		let (arrived, bytes) = (pending.arrived, pending.frame.payload.len());
-		let item = (pending, self.source.description().cloned());
+		let (arrived, bytes) = (pending.arrived, held_bytes(&pending.frame, record.as_deref()));
+		let item = (pending, record);
 		match &mut self.declared {
 			Some(clock) => clock.push(Some(item), pts, source)?,
 			None => self.clock.push(item, pts, arrived, bytes),
@@ -951,7 +970,7 @@ impl Track {
 			clock.floor(self.decode_floor);
 			let released = (|| {
 				while let Some((item, dts, pts)) = clock.pop(flush)? {
-					let Some((mut pending, description)) = item else {
+					let Some((mut pending, record)) = item else {
 						continue;
 					};
 					// A tie the clock moved presents on the tick it moved to: the least microsecond
@@ -964,7 +983,7 @@ impl Track {
 					if self.read == Read::Live {
 						pending.arrived = pending.arrived.max(self.latest);
 					}
-					self.push(name, pending, Some(dts), description, jitter)?;
+					self.push(name, pending, Some(dts), record, jitter)?;
 				}
 				Ok::<_, Error>(())
 			})();
@@ -980,7 +999,7 @@ impl Track {
 					.clock
 					.settle(lookahead, self.latest, jitter.delay(), jitter::MAX_BYTES),
 			};
-			let Some(((mut pending, description), dts)) = self.clock.pop(lookahead, delay, settle) else {
+			let Some(((mut pending, record), dts)) = self.clock.pop(lookahead, delay, settle) else {
 				break;
 			};
 			if !self.returns(&pending, dts) {
@@ -990,7 +1009,7 @@ impl Track {
 			if self.read == Read::Live {
 				pending.arrived = pending.arrived.max(self.latest);
 			}
-			self.push(name, pending, Some(dts), description, jitter)?;
+			self.push(name, pending, Some(dts), record, jitter)?;
 		}
 		Ok(())
 	}
@@ -1032,7 +1051,7 @@ impl Track {
 		name: &str,
 		pending: Pending,
 		dts: Option<i128>,
-		description: Option<Bytes>,
+		record: Option<Arc<Record>>,
 		jitter: &mut jitter::Buffer<TrackKey, Queued>,
 	) -> Result<()> {
 		let frame = &pending.frame;
@@ -1063,10 +1082,10 @@ impl Track {
 		} = pending;
 		let video = matches!(self.kind, Kind::Video(_));
 		let leading = match self.kind {
-			Kind::Video(stream_type) => {
+			Kind::Video(_) => {
 				!frame.keyframe
 					&& self.keyframe.is_some_and(|keyframe| frame.timestamp < keyframe)
-					&& !radl(stream_type, description.as_ref(), &frame)
+					&& !radl(record.as_deref(), &frame)
 			}
 			_ => false,
 		};
@@ -1110,14 +1129,14 @@ impl Track {
 			restart,
 			sync,
 			leading,
-			bytes: frame.payload.len() + self.key.name.len(),
+			bytes: held_bytes(&frame, record.as_deref()) + self.key.name.len(),
 			delivered,
 			item: Queued {
 				frame,
 				decode,
 				key,
 				dts,
-				description,
+				record,
 				pes,
 				bill: self.source.bill(),
 			},
@@ -4328,7 +4347,7 @@ where
 			frame,
 			decode,
 			dts,
-			description,
+			record,
 			pes,
 			bill,
 			..
@@ -4378,7 +4397,7 @@ where
 		}
 		let keyframe = frame.keyframe;
 		let pce = matches!(kind, Kind::Aac { repeat: true, .. });
-		let es_payload = es_payload(&kind, description.as_ref(), &frame, pce)?;
+		let es_payload = es_payload(&kind, record.as_deref(), &frame, pce)?;
 
 		let mut out = Vec::with_capacity(TsPacket::SIZE);
 
@@ -5873,9 +5892,12 @@ fn ac3_sync_prefix(bytes: &[u8]) -> bool {
 /// Build the elementary-stream payload for a frame of `kind`, repeating an AAC program config
 /// element when `pce`. Video needs the resolved avcC/hvcC to rewrite length-prefixed NALs as
 /// Annex-B. Section-framed verbatim streams carry no PES payload, so they have none.
-fn es_payload(kind: &Kind, description: Option<&Bytes>, frame: &Frame, pce: bool) -> Result<Option<Vec<u8>>> {
+fn es_payload(kind: &Kind, record: Option<&Record>, frame: &Frame, pce: bool) -> Result<Option<Vec<u8>>> {
 	Ok(match kind {
-		Kind::Video(stream_type) => Some(video_es_payload(*stream_type, description, frame)?),
+		Kind::Video(_) => {
+			let record = record.context("video codec config (avcC/hvcC) not resolved")?;
+			Some(video_es_payload(record, frame)?)
+		}
 		Kind::Aac { config, .. } => {
 			let pce = match pce {
 				true => config.program_config.as_deref().unwrap_or_default(),
@@ -5914,38 +5936,62 @@ fn stream_id(kind: &Kind) -> Option<u8> {
 	matches!(kind, Kind::Opus { .. } | Kind::Ac3 | Kind::Eac3).then_some(StreamId::PRIVATE_STREAM_1)
 }
 
+/// What an avcC/hvcC tells the muxer about the frames read under it.
+struct Record {
+	/// The avcC/hvcC itself.
+	description: Bytes,
+	codec: InBandCodec,
+	/// The NALU length size.
+	length_size: usize,
+	/// Its parameter sets as Annex-B, in the record's order.
+	prefix: Bytes,
+}
+
+impl Record {
+	fn parse(stream_type: StreamType, description: &Bytes) -> Result<Self> {
+		let (codec, (length_size, params)) = match stream_type {
+			StreamType::H264 => (InBandCodec::H264, crate::codec::h264::avcc_params(description)?),
+			StreamType::H265 => (InBandCodec::H265, crate::codec::h265::hvcc_params(description)?),
+			other => bail_unsupported!("unsupported TS video stream type {other:?}"),
+		};
+		Ok(Self {
+			description: description.clone(),
+			codec,
+			length_size,
+			prefix: annexb::build_prefix(&params),
+		})
+	}
+}
+
+/// What a waiting frame costs its track's byte budget: its payload and the record it was read under.
+/// Frames sharing a record each pay for it: a real one takes a few hundred bytes.
+fn held_bytes(frame: &Frame, record: Option<&Record>) -> usize {
+	frame.payload.len() + record.map_or(0, |record| record.description.len() + record.prefix.len())
+}
+
 /// Whether a video frame is an HEVC RADL picture, which leads its keyframe but references only
 /// it, so it goes out wherever that keyframe does rather than being trimmed as an orphan.
-fn radl(stream_type: StreamType, description: Option<&Bytes>, frame: &Frame) -> bool {
-	stream_type == StreamType::H265
-		&& description
-			.and_then(|description| crate::codec::h265::hvcc_params(description).ok())
-			.is_some_and(|(length_size, _)| crate::codec::h265::hvc1_is_radl(&frame.payload, length_size))
+fn radl(record: Option<&Record>, frame: &Frame) -> bool {
+	record.is_some_and(|record| {
+		matches!(record.codec, InBandCodec::H265)
+			&& crate::codec::h265::hvc1_is_radl(&frame.payload, record.length_size)
+	})
 }
 
 /// Build the Annex-B elementary-stream payload for one video frame: rewrite the
 /// length-prefixed NALs to start-code-delimited NALs, injecting the parameter
 /// sets (SPS/PPS, plus VPS for H.265) from the avcC/hvcC after a leading AUD on
 /// keyframes so a receiver can tune in mid-stream.
-fn video_es_payload(stream_type: StreamType, description: Option<&Bytes>, frame: &Frame) -> Result<Vec<u8>> {
-	let description = description.context("video codec config (avcC/hvcC) not resolved")?;
-	let (codec, (length_size, params)) = match stream_type {
-		StreamType::H264 => (InBandCodec::H264, crate::codec::h264::avcc_params(description)?),
-		StreamType::H265 => (InBandCodec::H265, crate::codec::h265::hvcc_params(description)?),
-		other => bail_unsupported!("unsupported TS video stream type {other:?}"),
-	};
-
-	let mut out = Vec::with_capacity(frame.payload.len() + 64);
-	let mut nals = annexb::length_prefixed_nals(&frame.payload, length_size)?;
+fn video_es_payload(record: &Record, frame: &Frame) -> Result<Vec<u8>> {
+	let prefix = if frame.keyframe { &record.prefix[..] } else { &[] };
+	let mut out = Vec::with_capacity(frame.payload.len() + prefix.len() + 64);
+	let mut nals = annexb::length_prefixed_nals(&frame.payload, record.length_size)?;
 	if frame.keyframe {
-		if let Some(aud) = nals.take_delimiter(codec)? {
+		if let Some(aud) = nals.take_delimiter(record.codec)? {
 			out.extend_from_slice(&annexb::START_CODE);
 			out.extend_from_slice(aud);
 		}
-		for nal in &params {
-			out.extend_from_slice(&annexb::START_CODE);
-			out.extend_from_slice(nal);
-		}
+		out.extend_from_slice(prefix);
 	}
 	for nal in nals {
 		out.extend_from_slice(&annexb::START_CODE);
@@ -6624,6 +6670,7 @@ mod tests {
 				}
 				hvcc.into()
 			};
+			let record = super::Record::parse(stream_type, &description).unwrap();
 			for keyframe in [false, true] {
 				for leading in [None, Some(aud.as_slice())] {
 					let mut payload = Vec::new();
@@ -6648,10 +6695,7 @@ mod tests {
 					}
 					expected.extend_from_slice(&super::annexb::START_CODE);
 					expected.extend_from_slice(&slice);
-					assert_eq!(
-						super::video_es_payload(stream_type, Some(&description), &frame).unwrap(),
-						expected
-					);
+					assert_eq!(super::video_es_payload(&record, &frame).unwrap(), expected);
 				}
 			}
 		}
@@ -7247,7 +7291,7 @@ mod tests {
 						key: Timestamp::ZERO,
 						decode: Timestamp::ZERO,
 						dts: None,
-						description: None,
+						record: None,
 						pes: None,
 						bill: Default::default(),
 					},

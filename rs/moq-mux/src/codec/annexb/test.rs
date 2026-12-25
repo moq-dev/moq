@@ -1,4 +1,5 @@
 //! What a track keeps of its parameter sets: bytes up to a limit, and never the frame around them.
+//! A config record is held to the same limit.
 
 use super::*;
 use crate::codec::h264::{self, Avc1};
@@ -211,4 +212,116 @@ fn kept_sets_release_their_frame() {
 	assert!(avc1.avcc().is_some() && hvc1.hvcc().is_some());
 	assert!(h264.is_unique(), "a kept H.264 set holds its frame");
 	assert!(h265.is_unique(), "a kept H.265 set holds its frame");
+}
+
+/// An avcC of one SPS and the PPS given, without the High profile's extension.
+fn avcc(pps: &[&[u8]]) -> Vec<u8> {
+	let mut out = vec![1, 0x42, 0xc0, 0x1f, 0xff, 0xe1];
+	let count = [u8::try_from(pps.len()).unwrap()];
+	for (count, nals) in [(&[][..], &[H264_SPS][..]), (&count[..], pps)] {
+		out.extend_from_slice(count);
+		for nal in nals {
+			out.extend_from_slice(&u16::try_from(nal.len()).unwrap().to_be_bytes());
+			out.extend_from_slice(nal);
+		}
+	}
+	out
+}
+
+/// An hvcC of one VPS, one SPS and the PPS given.
+fn hvcc(pps: &[&[u8]]) -> Vec<u8> {
+	let mut out = h265::fixtures::hvcc()[..22].to_vec();
+	out.push(3);
+	for (nal_type, nals) in [(32, &[VPS][..]), (33, &[SPS]), (34, pps)] {
+		out.push(0x80 | nal_type);
+		out.extend_from_slice(&u16::try_from(nals.len()).unwrap().to_be_bytes());
+		for nal in nals {
+			out.extend_from_slice(&u16::try_from(nal.len()).unwrap().to_be_bytes());
+			out.extend_from_slice(nal);
+		}
+	}
+	out
+}
+
+/// An avcC and an hvcC whose sets add up to the limit, and each with one byte more.
+pub(crate) fn records() -> [(InBandCodec, Vec<u8>, Vec<u8>); 2] {
+	let pps = |sets: &[&[u8]]| {
+		let others: usize = sets.iter().map(|set| set.len() + PARAMETER_SET_OVERHEAD).sum();
+		vec![0xff; MAX_PARAMETER_SET_BYTES - others - PARAMETER_SET_OVERHEAD + 1]
+	};
+	let (h264, h265) = (pps(&[H264_SPS]), pps(&[VPS, SPS]));
+	[
+		(InBandCodec::H264, avcc(&[&h264[1..]]), avcc(&[&h264])),
+		(InBandCodec::H265, hvcc(&[&h265[1..]]), hvcc(&[&h265])),
+	]
+}
+
+/// Every parser of a config record holds it to the limit of the sets a track keeps.
+#[test]
+fn parsed_records_hold_sets_up_to_the_limit() {
+	let [(_, avcc, avcc_over), (_, hvcc, hvcc_over)] = records();
+	h264::Avcc::parse(&avcc).unwrap();
+	h264::avcc_params(&avcc).unwrap();
+	h265::Hvcc::parse(&hvcc).unwrap();
+	h265::hvcc_params(&hvcc).unwrap();
+
+	for refused in [
+		h264::Avcc::parse(&avcc_over).map(drop),
+		h264::avcc_params(&avcc_over).map(drop),
+	] {
+		assert_too_large(refused.map_err(|err| match err {
+			h264::Error::Annexb(err) => err,
+			err => panic!("{err}"),
+		}));
+	}
+	for refused in [
+		h265::Hvcc::parse(&hvcc_over).map(drop),
+		h265::hvcc_params(&hvcc_over).map(drop),
+	] {
+		assert_too_large(refused.map_err(|err| match err {
+			h265::Error::Annexb(err) => err,
+			err => panic!("{err}"),
+		}));
+	}
+}
+
+/// Empty NAL units count their overhead, wherever a record lists them.
+#[test]
+fn a_record_of_many_empty_sets_is_refused() {
+	let empty = [&[][..]; 1024];
+	// 64 KiB holds 1024 at 64 bytes each, less a few for the VPS and SPS.
+	InBandCodec::H265.check_record(&hvcc(&empty[4..])).unwrap();
+	assert!(InBandCodec::H265.check_record(&hvcc(&empty)).is_err());
+
+	// An avcC counts too few to pass on overhead alone, so its extension's SPS pass on bytes.
+	let mut high = avcc(&[H264_PPS]);
+	high.extend_from_slice(&[0xfd, 0xf8, 0xf8, 1]);
+	InBandCodec::H264.check_record(&high).unwrap();
+	high.extend_from_slice(&u16::MAX.to_be_bytes());
+	high.resize(high.len() + usize::from(u16::MAX), 0xff);
+	assert!(InBandCodec::H264.check_record(&high).is_err());
+}
+
+/// Bytes past the last set count too, as an export or import may keep the whole record.
+#[test]
+fn a_record_padded_past_the_limit_is_refused() {
+	for (codec, mut record) in [
+		(InBandCodec::H264, avcc(&[H264_PPS])),
+		(InBandCodec::H265, hvcc(&[PPS])),
+	] {
+		record.resize(MAX_PARAMETER_SET_BYTES, 0);
+		codec.check_record(&record).unwrap();
+		record.push(0);
+		assert!(codec.check_record(&record).is_err());
+	}
+}
+
+/// A malformed record is its parser's to report, at any point it ends.
+#[test]
+fn a_truncated_record_passes_the_limit() {
+	for (codec, record, _) in records() {
+		for len in (0..60).chain([record.len() - 1]) {
+			codec.check_record(&record[..len]).unwrap();
+		}
+	}
 }

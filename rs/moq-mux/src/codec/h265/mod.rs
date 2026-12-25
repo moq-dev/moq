@@ -590,6 +590,7 @@ pub(crate) fn hvcc_params(hvcc: &[u8]) -> Result<(usize, Vec<Bytes>)> {
 /// Decode an HEVCDecoderConfigurationRecord body with mp4-atom.
 fn decode_hvcc(hvcc: &[u8]) -> Result<mp4_atom::Hvcc> {
 	use mp4_atom::Atom;
+	InBandCodec::H265.check_record(hvcc)?;
 	if hvcc.len() < 23 {
 		return Err(Error::HvccTooShort);
 	}
