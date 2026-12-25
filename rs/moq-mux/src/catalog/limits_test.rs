@@ -131,19 +131,26 @@ fn a_full_catalog_takes_a_decoder_change() {
 	config.coded_height = Some(360);
 	config.codec = "avc3.42c01e".parse().unwrap();
 	videos[7].reconfigure(config).unwrap();
-	assert_eq!(videos[7].name(), "v7/1");
-	for read in read(&broadcast) {
+	assert_eq!(videos[7].name(), "v7");
+	assert_eq!(videos[7].demand().name(), "v7/1");
+	for (format, read) in read(&broadcast).into_iter().enumerate() {
 		assert_eq!(read.video.renditions.len(), 256);
-		assert!(read.video.renditions.contains_key("v7/1"));
-		assert!(!read.video.renditions.contains_key("v7"));
+		match format {
+			0 => {
+				assert_eq!(read.video.renditions["v7"].track.as_deref(), Some("v7/1"));
+				assert!(!read.video.renditions.contains_key("v7/1"));
+			}
+			_ => assert!(read.video.renditions.contains_key("v7/1")),
+		}
 	}
 
 	// One the catalog has no room for leaves the old track listed and writable.
 	let mut config = described(600 * 1024);
 	config.codec = "avc1.42c01e".parse().unwrap();
 	assert!(too_large(videos[7].reconfigure(config).unwrap_err()));
-	assert_eq!(videos[7].name(), "v7/1");
-	assert!(catalog.snapshot().video.renditions.contains_key("v7/1"));
+	assert_eq!(videos[7].name(), "v7");
+	assert_eq!(videos[7].demand().name(), "v7/1");
+	assert_eq!(catalog.snapshot().video.renditions["v7"].track.as_deref(), Some("v7/1"));
 	videos[7].modify().unwrap().commit().unwrap();
 }
 

@@ -4,6 +4,7 @@ use std::time::Duration;
 use super::Estimate;
 use super::Producer;
 use super::hang::{Catalog, CatalogExt};
+use hang::catalog::Reference;
 
 /// A catalog config that can be published as a named rendition.
 ///
@@ -88,6 +89,12 @@ use super::hang::{Catalog, CatalogExt};
 /// [`Reserved::track`] and [`Producer::track`](super::Producer::track) enroll the track in the
 /// broadcast timeline. Its estimate fields are static: what the config declares is published as is.
 pub trait RenditionConfig<E: CatalogExt>: Published {
+	/// Return the explicitly declared physical track name, if any.
+	fn declared_track(&self) -> Option<&str> {
+		None
+	}
+	/// Preserve the physical track name while updating this rendition's config.
+	fn set_track(&mut self, _track: String) {}
 	/// Formerly whether writes updated this config's estimate fields. Writes no longer do, so this is
 	/// never read, and an override returning `true` changes nothing.
 	///
@@ -327,6 +334,12 @@ impl VideoHint {
 }
 
 impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::VideoConfig {
+	fn declared_track(&self) -> Option<&str> {
+		self.track.as_deref()
+	}
+	fn set_track(&mut self, track: String) {
+		self.track = Some(track);
+	}
 	fn insert(self, catalog: &mut Catalog<E>, name: &str) {
 		catalog.video.renditions.insert(name.to_string(), self);
 	}
@@ -353,6 +366,12 @@ impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::VideoConfig {
 }
 
 impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::AudioConfig {
+	fn declared_track(&self) -> Option<&str> {
+		self.track.as_deref()
+	}
+	fn set_track(&mut self, track: String) {
+		self.track = Some(track);
+	}
 	fn insert(self, catalog: &mut Catalog<E>, name: &str) {
 		catalog.audio.renditions.insert(name.to_string(), self);
 	}
@@ -380,6 +399,12 @@ impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::AudioConfig {
 }
 
 impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::TextConfig {
+	fn declared_track(&self) -> Option<&str> {
+		self.track.as_deref()
+	}
+	fn set_track(&mut self, track: String) {
+		self.track = Some(track);
+	}
 	fn insert(self, catalog: &mut Catalog<E>, name: &str) {
 		catalog.text.renditions.insert(name.to_string(), self);
 	}
@@ -411,16 +436,22 @@ fn fill_measured(mut declared: Estimate, measured: &Estimate) -> Estimate {
 /// Refuse an in-place change to the fields that determine the track identity of `name`.
 pub(super) fn check_identity<E: CatalogExt>(previous: &Catalog<E>, next: &Catalog<E>, name: &str) -> crate::Result<()> {
 	if let (Some(previous), Some(next)) = (previous.video.renditions.get(name), next.video.renditions.get(name))
+		&& previous.broadcast() == next.broadcast()
+		&& hang::catalog::Reference::track(previous, name) == hang::catalog::Reference::track(next, name)
 		&& !previous.same_identity(next)
 	{
 		return Err(crate::Error::IdentityChanged(name.to_string()));
 	}
 	if let (Some(previous), Some(next)) = (previous.audio.renditions.get(name), next.audio.renditions.get(name))
+		&& previous.broadcast() == next.broadcast()
+		&& hang::catalog::Reference::track(previous, name) == hang::catalog::Reference::track(next, name)
 		&& !previous.same_identity(next)
 	{
 		return Err(crate::Error::IdentityChanged(name.to_string()));
 	}
 	if let (Some(previous), Some(next)) = (previous.text.renditions.get(name), next.text.renditions.get(name))
+		&& previous.broadcast() == next.broadcast()
+		&& hang::catalog::Reference::track(previous, name) == hang::catalog::Reference::track(next, name)
 		&& !previous.same_identity(next)
 	{
 		return Err(crate::Error::IdentityChanged(name.to_string()));
@@ -428,7 +459,9 @@ pub(super) fn check_identity<E: CatalogExt>(previous: &Catalog<E>, next: &Catalo
 	if let (Some(previous), Some(next)) = (
 		previous.thumbnail.renditions.get(name),
 		next.thumbnail.renditions.get(name),
-	) && (previous.mime != next.mime || previous.width != next.width || previous.height != next.height)
+	) && previous.broadcast() == next.broadcast()
+		&& hang::catalog::Reference::track(previous, name) == hang::catalog::Reference::track(next, name)
+		&& (previous.mime != next.mime || previous.width != next.width || previous.height != next.height)
 	{
 		return Err(crate::Error::IdentityChanged(name.to_string()));
 	}
@@ -635,6 +668,8 @@ pub(crate) struct Rendition<E: CatalogExt, C: RenditionConfig<E>> {
 	wait: Wait,
 	/// What that measurement supplied, kept across reconfiguration.
 	measured: Estimate,
+	/// The physical track name, once a config declares one or a reconfigure moves it.
+	track: Option<String>,
 	_config: PhantomData<fn() -> C>,
 }
 
@@ -665,23 +700,36 @@ pub(crate) type VideoTrack<E = ()> = Rendition<E, hang::catalog::VideoConfig>;
 pub(crate) type AudioTrack<E = ()> = Rendition<E, hang::catalog::AudioConfig>;
 /// A single text (caption/subtitle) track's catalog rendition. See [`Rendition`].
 impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
-	/// The successor of this rendition's track, under a newly minted name, for a decoder identity
-	/// change. Setting its config takes this rendition out of the catalog in the same edit, so a full
-	/// catalog has room for it. `interval` carries the longest group the old track declared or measured.
-	pub(crate) fn fresh(
-		&self,
-		container: super::hang::Wire,
-		info: moq_net::track::Info,
-		interval: Option<std::time::Duration>,
-	) -> crate::Result<crate::container::Producer<super::hang::Wire, C>> {
-		let track = self.catalog.fresh_track(&self.name, info);
-		let rendition = Self::owned(
-			self.catalog.clone(),
-			None,
-			track.name().to_string(),
-			Some(self.name.clone()),
-		)?;
-		self.catalog.media(track, container, rendition, None, interval)
+	/// Mint the successor track name for a decoder identity change.
+	pub(crate) fn fresh_track(&self, info: moq_net::track::Info) -> moq_net::track::Producer {
+		self.catalog.fresh_track(&self.name, info)
+	}
+
+	/// Publish a decoder identity change on a fresh track while retaining this rendition ID.
+	pub(crate) fn move_track(&mut self, config: C) -> crate::Result<()> {
+		let track = config.declared_track().map(str::to_owned);
+		let measurable = Self::measurable(&config.estimate());
+		let mut guard = self.catalog.edit()?;
+		// Replacing its own entry returns the outgoing config, for a failed publish to put back.
+		let previous = guard.write(&self.name, config, Some(&self.name))?;
+		if Self::timed() {
+			// The outgoing track's measurement says nothing about the successor's.
+			if self.wait == Wait::Measuring {
+				guard.measured();
+			}
+			self.wait = Self::arm(&mut guard, measurable);
+		}
+		guard.commit_or_restore(Some(self.name.as_str()).zip(previous))?;
+		self.measured = Estimate::default();
+		self.replaces = None;
+		self.gate = None;
+		self.track = track;
+		Ok(())
+	}
+
+	/// Join the replacement track to the catalog's shared group interval.
+	pub(crate) fn join(&self, interval: Option<std::time::Duration>) -> super::interval::Member {
+		self.catalog.join(interval)
 	}
 
 	fn new(reserved: Reserved<E>, name: String) -> crate::Result<Self> {
@@ -710,6 +758,7 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 			replaces,
 			wait: Wait::Off,
 			measured: Estimate::default(),
+			track: None,
 			_config: PhantomData,
 		})
 	}
@@ -736,6 +785,13 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 	/// hands the importer a hint like [`VideoHint`]. Unset jitter and delay keep the published floor
 	/// across reconfiguration.
 	pub(crate) fn set(&mut self, mut config: C) -> crate::Result<()> {
+		let track = self
+			.track
+			.clone()
+			.or_else(|| config.declared_track().map(str::to_owned));
+		if let Some(track) = &track {
+			config.set_track(track.clone());
+		}
 		let mut estimate = config.estimate();
 		let listing = !self.present;
 		let measurable = Self::measurable(&estimate);
@@ -754,20 +810,27 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 			self.present = true;
 			guard.list::<C>(&self.name);
 			if listing && Self::timed() {
-				if measurable {
-					guard.wait();
-				}
-				self.wait = match guard.waiting() {
-					None => Wait::Off,
-					Some(_) if measurable => Wait::Measuring,
-					Some(_) => Wait::Counting { from: Duration::ZERO },
-				};
+				self.wait = Self::arm(&mut guard, measurable);
 			}
 			guard.commit_or_restore(self.replaces.as_deref().zip(replaced))?;
 		}
 		self.replaces = None;
 		self.gate = None;
+		self.track = track;
 		Ok(())
+	}
+
+	/// Hold the initial publish for a newly listed track's measurement, if it has a rate left to
+	/// measure.
+	fn arm(guard: &mut super::Guard<'_, E>, measurable: bool) -> Wait {
+		if measurable {
+			guard.wait();
+		}
+		match guard.waiting() {
+			None => Wait::Off,
+			Some(_) if measurable => Wait::Measuring,
+			Some(_) => Wait::Counting { from: Duration::ZERO },
+		}
 	}
 
 	fn is<T: 'static>() -> bool {
@@ -888,9 +951,12 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 	}
 
 	/// Write `config` into the catalog, leaving the caller to choose how the guard publishes it.
-	fn stage(&mut self, config: C) -> crate::Result<super::Guard<'_, E>> {
+	fn stage(&mut self, mut config: C) -> crate::Result<super::Guard<'_, E>> {
 		if !self.present {
 			return Err(self.unpublished());
+		}
+		if let Some(track) = &self.track {
+			config.set_track(track.clone());
 		}
 		Self::check_decrease(&self.config()?.estimate(), &config.estimate())?;
 		let mut guard = self.catalog.edit()?;

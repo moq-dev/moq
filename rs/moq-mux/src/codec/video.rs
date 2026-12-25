@@ -655,10 +655,11 @@ mod tests {
 		assert_eq!(track.name(), "video");
 		config.description = Some(bytes::Bytes::from_static(b"second"));
 		publishing.publish(&mut track, config.clone()).unwrap();
-		let second = track.name().to_string();
-		assert_ne!(second, "video");
-		assert!(!catalog.snapshot().video.renditions.contains_key("video"));
-		assert_eq!(catalog.snapshot().video.renditions[&second], config);
+		let second = track.demand().name().to_string();
+		assert_eq!(track.name(), "video");
+		assert_eq!(second, "video/1");
+		config.track = Some(second.clone());
+		assert_eq!(catalog.snapshot().video.renditions["video"], config);
 		assert_eq!(old.largest().map(|p| p.group), Some(0));
 		assert!(
 			old.poll_closed(&kio::Waiter::noop()).is_ready(),
@@ -676,8 +677,8 @@ mod tests {
 		assert_eq!(track.track().largest().map(|p| p.group), Some(0));
 		config.description = Some(bytes::Bytes::from_static(b"first"));
 		publishing.publish(&mut track, config).unwrap();
-		assert_ne!(track.name(), "video");
-		assert_ne!(track.name(), second);
+		assert_eq!(track.name(), "video");
+		assert_eq!(track.demand().name(), "video/2");
 		let _finished = track.finish().unwrap();
 	}
 }

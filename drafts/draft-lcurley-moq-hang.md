@@ -130,7 +130,7 @@ Both the root catalog and every map entry (rendition, data track, or include) MA
 - Publishers write on each entry (or root) the highest draft whose fields would be misread by an older consumer, omitting `version` when it is `3`.
 
 In moq-hang-04, no root field requires a root `version`, and only a `track` differing from its entry ID ({{field-track}}) requires an entry `version` of `4`.
-While moq-hang-03 consumers (which ignore `version`) remain relevant, publishers keep `track` equal to the entry ID.
+Publishers MAY keep a rendition ID while moving its `track` to a new name when a decoder identity changes. Readers MUST support entry `version` 4 before using publishers that do so.
 
 ## Binary Fields {#binary}
 Decoder configuration fields carrying raw bytes (notably WebCodecs `description`) are encoded as hex strings ({{!RFC4648, Section 8}}) with no `0x` prefix or separators.

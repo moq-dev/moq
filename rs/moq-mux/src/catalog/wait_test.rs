@@ -146,6 +146,37 @@ fn an_unset_jitter_keeps_a_declaration_above_the_measurement() {
 	assert_eq!(video.config().unwrap().jitter, config.jitter);
 }
 
+/// A decoder change mid-wait measures the successor afresh: nothing the outgoing track measured
+/// settles the wait or reaches the moved entry.
+#[test]
+fn a_decoder_change_measures_the_successor() {
+	let _clock = crate::clock::mock();
+	// Before any frame, before the outgoing track measured, and after it did.
+	for written in [0, 5, 41] {
+		let mut test = Test::new(Some(TIMEOUT));
+		let mut video = test.video(vp8());
+		// Holds the catalog back once the video is measured.
+		let audio = test.audio();
+		video.reorder(Duration::from_millis(80));
+		write(&mut video, 0..written);
+
+		let next = VideoConfig::new("avc1.42c01e".parse::<VideoCodec>().unwrap());
+		video.reconfigure(next.clone()).unwrap();
+		let mut moved = next;
+		moved.track = Some("video/1".into());
+		assert_eq!(video.config().unwrap(), moved, "{written} frames");
+		drop(audio);
+		assert!(test.published().is_none(), "{written} frames: still measuring");
+
+		write(&mut video, 50..91);
+		let first = test.published().expect("the successor is measured");
+		let config = &first.video.renditions["video"];
+		assert_eq!(config.track.as_deref(), Some("video/1"));
+		assert_eq!((config.framerate, config.bitrate), (Some(25.0), Some(200_000)));
+		assert_eq!(config.jitter, None, "the outgoing track's jitter");
+	}
+}
+
 /// A caller's own rates stand, and a track declaring them all has nothing to wait for.
 #[test]
 fn a_declared_track_does_not_wait() {

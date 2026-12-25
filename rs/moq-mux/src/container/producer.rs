@@ -425,12 +425,10 @@ trait Rendition<R>: Send + Sync {
 	fn raise_jitter(&mut self, jitter: std::time::Duration) -> crate::Result<()>;
 	fn measuring(&self) -> bool;
 	fn measure(&mut self, measurement: crate::catalog::tracks::Measurement);
-	fn fresh(
-		&self,
-		container: crate::catalog::hang::Wire,
-		info: moq_net::track::Info,
-		interval: Option<std::time::Duration>,
-	) -> crate::Result<Producer<crate::catalog::hang::Wire, R>>;
+	fn fresh_track(&self, info: moq_net::track::Info) -> moq_net::track::Producer;
+	fn move_track(&mut self, config: R) -> crate::Result<()>;
+	fn join(&self, interval: Option<std::time::Duration>) -> crate::catalog::interval::Member;
+	fn estimator(&self) -> crate::catalog::Estimator;
 }
 
 impl<E, R> Rendition<R> for crate::catalog::tracks::Rendition<E, R>
@@ -442,13 +440,20 @@ where
 		self.name()
 	}
 
-	fn fresh(
-		&self,
-		container: crate::catalog::hang::Wire,
-		info: moq_net::track::Info,
-		interval: Option<std::time::Duration>,
-	) -> crate::Result<Producer<crate::catalog::hang::Wire, R>> {
-		self.fresh(container, info, interval)
+	fn fresh_track(&self, info: moq_net::track::Info) -> moq_net::track::Producer {
+		self.fresh_track(info)
+	}
+
+	fn move_track(&mut self, config: R) -> crate::Result<()> {
+		self.move_track(config)
+	}
+
+	fn join(&self, interval: Option<std::time::Duration>) -> crate::catalog::interval::Member {
+		self.join(interval)
+	}
+
+	fn estimator(&self) -> crate::catalog::Estimator {
+		self.estimator()
 	}
 
 	fn timestamp(&self, hint: Option<moq_net::Timestamp>) -> crate::Result<moq_net::Timestamp> {
@@ -542,6 +547,10 @@ where
 		E: crate::catalog::hang::CatalogExt,
 		R: crate::catalog::RenditionConfig<E>,
 	{
+		Self::with_rendition_box(track, container, Box::new(rendition))
+	}
+
+	fn with_rendition_box(track: moq_net::track::Producer, container: C, rendition: Box<dyn Rendition<R>>) -> Self {
 		Self {
 			inner: track,
 			container,
@@ -569,7 +578,7 @@ where
 			estimator: rendition.estimator(),
 			history: None,
 			bandwidth: None,
-			rendition: Some(Box::new(rendition)),
+			rendition: Some(rendition),
 			sent: None,
 			failed: false,
 		}
@@ -672,13 +681,40 @@ where
 	}
 }
 
+impl<R: crate::catalog::Published> Producer<crate::catalog::hang::Wire, R> {
+	/// Point the rendition at `track`, described by `config`, and finish the outgoing one.
+	fn succeed(
+		&mut self,
+		track: moq_net::track::Producer,
+		container: crate::catalog::hang::Wire,
+		config: R,
+	) -> crate::Result<()> {
+		let rendition = self.rendition.as_mut().ok_or(crate::Error::NotPublished)?;
+		rendition.move_track(config)?;
+		let member = rendition.join(self.member.as_ref().and_then(|member| member.interval()));
+		// The entry describes the successor now, so finishing must not report into it.
+		let rendition = self.rendition.take().ok_or(crate::Error::NotPublished)?;
+		self.finish_in_place()?;
+		let mut next = Self::with_rendition_box(track, container, rendition);
+		next.buffer_duration = self.buffer_duration;
+		next.member = Some(member);
+		next.bandwidth = self.bandwidth.take();
+		if let Some(claim) = next.bandwidth.as_mut() {
+			claim.rebind(&next.inner.demand());
+		}
+		next.sent = self.sent.take();
+		*self = next;
+		Ok(())
+	}
+}
+
 impl Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig> {
 	/// Publish a decoder change under a fresh raw track name.
 	///
 	/// Identity-preserving changes are published in place, like [`Self::set`]. When an identity
 	/// field changes, the current track is finished and a numbered successor is created with the
 	/// same measured group interval and buffering configuration.
-	pub fn reconfigure(&mut self, config: hang::catalog::VideoConfig) -> crate::Result<()> {
+	pub fn reconfigure(&mut self, mut config: hang::catalog::VideoConfig) -> crate::Result<()> {
 		let rendition = self.rendition.as_ref().ok_or(crate::Error::NotPublished)?;
 		let previous = match rendition.config() {
 			Ok(previous) => previous,
@@ -689,13 +725,10 @@ impl Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig> {
 			return self.set(config);
 		}
 		let container = crate::catalog::hang::Wire::try_from(&config)?;
-		let interval = self.member.as_ref().and_then(|member| member.interval());
-		let mut next = rendition.fresh(container, self.inner.info().clone(), interval)?;
-		next.buffer_duration = self.buffer_duration;
-		next.set(config)?;
-		self.finish_in_place()?;
-		*self = next;
-		Ok(())
+		container.writable()?;
+		let track = rendition.fresh_track(self.inner.info().clone());
+		config.track = Some(track.name().to_string());
+		self.succeed(track, container, config)
 	}
 }
 
@@ -705,7 +738,7 @@ impl Producer<crate::catalog::hang::Wire, hang::catalog::AudioConfig> {
 	/// Identity-preserving changes are published in place, like [`Self::set`]. When an identity
 	/// field changes, the current track is finished and a numbered successor is created with the
 	/// same measured group interval and buffering configuration.
-	pub fn reconfigure(&mut self, config: hang::catalog::AudioConfig) -> crate::Result<()> {
+	pub fn reconfigure(&mut self, mut config: hang::catalog::AudioConfig) -> crate::Result<()> {
 		let rendition = self.rendition.as_ref().ok_or(crate::Error::NotPublished)?;
 		let previous = match rendition.config() {
 			Ok(previous) => previous,
@@ -716,13 +749,10 @@ impl Producer<crate::catalog::hang::Wire, hang::catalog::AudioConfig> {
 			return self.set(config);
 		}
 		let container = crate::catalog::hang::Wire::try_from(&config)?;
-		let interval = self.member.as_ref().and_then(|member| member.interval());
-		let mut next = rendition.fresh(container, self.inner.info().clone(), interval)?;
-		next.buffer_duration = self.buffer_duration;
-		next.set(config)?;
-		self.finish_in_place()?;
-		*self = next;
-		Ok(())
+		container.writable()?;
+		let track = rendition.fresh_track(self.inner.info().clone());
+		config.track = Some(track.name().to_string());
+		self.succeed(track, container, config)
 	}
 }
 
@@ -2056,6 +2086,26 @@ mod tests {
 		(broadcast, catalog, tracks)
 	}
 
+	/// A decoder change the catalog can't publish leaves the outgoing track listed and writable.
+	#[test]
+	fn a_refused_reconfigure_keeps_the_outgoing_track() {
+		let (_broadcast, mut catalog, mut tracks) = renditions(&["video"]);
+		let track = &mut tracks[0];
+		// Nothing can be stamped past the last timestamp there is, so the entry is valid and only its
+		// publish fails.
+		let last = Timestamp::from_millis((1 << 61) - 1).unwrap();
+		let mut guard = catalog.modify(last).unwrap();
+		guard.video.rotation = Some(90.0);
+		guard.commit().unwrap();
+
+		let next = hang::catalog::VideoConfig::new("avc1.42c01e".parse::<hang::catalog::VideoCodec>().unwrap());
+		track.reconfigure(next).unwrap_err();
+		let kept = track.config().unwrap();
+		assert_eq!((kept.codec, kept.track), (hang::catalog::VideoCodec::VP8, None));
+		assert_eq!(track.demand().name(), "video");
+		track.write(frame(40_000, true)).unwrap();
+	}
+
 	#[test]
 	fn write_order_measures_delay_across_renditions() {
 		let (_broadcast, catalog, mut tracks) = renditions(&["fast", "slow"]);
@@ -2090,6 +2140,8 @@ mod tests {
 			config.coded_height = Some(360);
 			slow.reconfigure(config.clone()).unwrap();
 			let name = slow.name().to_string();
+			assert_eq!(name, "slow");
+			assert_eq!(slow.demand().name(), "slow/1");
 			tracks[1].reorder(std::time::Duration::from_millis(100));
 			for i in 1..40u64 {
 				tracks[0].write(frame(i * 40_000 + 200_000, true)).unwrap();
@@ -2116,6 +2168,7 @@ mod tests {
 			config.coded_height = Some(720);
 			tracks[1].reconfigure(config.clone()).unwrap();
 			assert_eq!(tracks[1].name(), name);
+			assert_eq!(tracks[1].demand().name(), "slow/1");
 			let current = catalog.snapshot().video.renditions[&name].clone();
 			assert_eq!((current.coded_width, current.coded_height), (Some(1280), Some(720)));
 			assert_eq!((current.jitter, current.delay), (Some(ms(300)), Some(ms(400))));
@@ -2137,8 +2190,9 @@ mod tests {
 			config.jitter = Some(ms(20));
 			config.delay = Some(ms(30));
 			tracks[1].reconfigure(config).unwrap();
-			assert_ne!(tracks[1].name(), name);
-			let current = catalog.snapshot().video.renditions[tracks[1].name()].clone();
+			assert_eq!(tracks[1].name(), name);
+			assert_eq!(tracks[1].demand().name(), "slow/2");
+			let current = catalog.snapshot().video.renditions[&name].clone();
 			assert_eq!((current.jitter, current.delay), (Some(ms(20)), Some(ms(30))));
 		}
 	}
@@ -2298,6 +2352,36 @@ mod tests {
 			Some(moq_net::bandwidth::Rate::from_bps(4_400_000)),
 			"the encoder's grant drops by the passthrough peak (1.6 Mbps)"
 		);
+	}
+
+	/// A decoder change holds the outgoing peak until the successor's first window, which replaces it
+	/// even when lower, so a downgraded source hands its room back.
+	#[test]
+	fn a_decoder_change_remeasures_the_bandwidth_claim() {
+		let (_broadcast, _catalog, mut tracks) = renditions(&["video"]);
+		let mut track = tracks
+			.remove(0)
+			.with_bandwidth(moq_net::bandwidth::Allocator::unlimited());
+		let granted = |track: &Rendition| track.bandwidth_ceiling().map(|rate| rate.as_bps());
+		track.write(sized_frame(0, true, 100_000)).unwrap();
+		track.write(sized_frame(500_000, false, 100_000)).unwrap();
+		track.cut(Some(Timestamp::from_micros(1_000_000).unwrap())).unwrap();
+		let peak = granted(&track).expect("a measured peak");
+
+		let next = hang::catalog::VideoConfig::new("avc1.42c01e".parse::<hang::catalog::VideoCodec>().unwrap());
+		track.reconfigure(next.clone()).unwrap();
+		let mut again = next;
+		again.coded_width = Some(640);
+		again.coded_height = Some(360);
+		again.codec = "avc1.42c01f".parse().unwrap();
+		track.reconfigure(again).unwrap();
+		assert_eq!(granted(&track), Some(peak), "held through changes before any window");
+		track.write(sized_frame(1_000_000, true, 25_000)).unwrap();
+		track.write(sized_frame(1_500_000, false, 25_000)).unwrap();
+		track.cut(Some(Timestamp::from_micros(2_000_000).unwrap())).unwrap();
+		let lower = granted(&track).expect("the successor's peak");
+		assert_eq!(lower, 400_000);
+		assert!(peak > lower, "{peak}");
 	}
 
 	/// One group per frame (how the importer facade drives audio) closes each group with an

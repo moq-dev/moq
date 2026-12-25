@@ -10605,6 +10605,70 @@ fn continuity_errors(frames: &[Frame]) -> usize {
 	errors
 }
 
+/// An imported video whose decoder changed keeps its source PID for an export joining afterwards,
+/// in both catalog formats: `mpegts.tracks` names the track, which only hang keeps apart from the
+/// rendition.
+#[tokio::test(start_paused = true)]
+async fn an_imported_decoder_change_keeps_the_source_pid() {
+	use crate::catalog::CatalogFormat;
+	use crate::container::test_util::{IDR, Moving, SPS};
+
+	const PID: u16 = 0x0321;
+	let mut mux = crate::container::ts::fixture::Mux::default();
+	mux.pat(&[(1, 0x20)]);
+	mux.pmt(0x20, 1, PID, &[(StreamType::H264 as u8, PID)], 0);
+	let mut ts = mux.bytes();
+	for i in 0..60u64 {
+		let sps = if i < 30 { SPS } else { Moving::MAIN_SPS };
+		let unit: Vec<u8> = [SC, sps, SC, PPS, SC, IDR].concat();
+		let pts = 90_000 + i * 3_600;
+		ts.extend(crate::container::ts::import::test::video_pes(
+			PID, i as u8, pts, None, &unit,
+		));
+	}
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(
+		&mut broadcast,
+		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
+	)
+	.unwrap();
+	let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
+	import.decode_at(&ts, None).unwrap();
+	let _finished = import.finish().unwrap();
+	catalog.finish().unwrap();
+
+	let snapshot = catalog.snapshot();
+	let (id, config) = snapshot.video.renditions.iter().next().unwrap();
+	let track = config.track.as_deref().expect("the decoder change moved the track");
+	assert_ne!(track, id);
+	assert_eq!(snapshot.ext.mpegts.tracks.keys().collect::<Vec<_>>(), [track]);
+
+	for format in [CatalogFormat::Hang, CatalogFormat::Msf] {
+		let source = crate::source::announced(&consumer).await;
+		let mut export = open_ts(source, format, RECORDING_MAX_AGE)
+			.await
+			.unwrap()
+			.with_replay()
+			.with_tracks([super::TrackFilter::Pid(PID)]);
+		let (frames, end) = drain_to_end(&mut export).await;
+		end.unwrap();
+		let bytes: Vec<u8> = frames.iter().flat_map(|f| f.payload.iter().copied()).collect();
+		let mut reader = TsPacketReader::new(Cursor::new(bytes));
+		let mut pids = Vec::new();
+		while let Some(packet) = reader.read_ts_packet().unwrap() {
+			if let Some(TsPayload::Pmt(pmt)) = packet.payload {
+				pids.extend(pmt.es_info.iter().map(|es| es.elementary_pid.as_u16()));
+			}
+		}
+		assert!(
+			!pids.is_empty() && pids.iter().all(|pid| *pid == PID),
+			"{format:?}: {pids:?}"
+		);
+	}
+}
+
 /// The output of an export reading the [`Moving`](crate::container::test_util::Moving)
 /// rendition's track `a` up to frame `read`, before the catalog moves the rendition to `track`
 /// in `broadcast` described by `sps`. Both tracks run on to frame 120 in step, the new one from

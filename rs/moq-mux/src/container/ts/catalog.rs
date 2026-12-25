@@ -261,6 +261,14 @@ impl Mpegts {
 				.any(|entry| !entry.track.is_empty())
 	}
 
+	/// The entry describing elementary stream `id`: a media rendition's is under the track it
+	/// resolves to, an undecoded stream's under its own name.
+	pub(super) fn recorded<E>(&self, catalog: &hang::Catalog<E>, id: &str) -> Option<&Track> {
+		let video = catalog.video.renditions.get(id).map(|config| config.track(id));
+		let audio = || catalog.audio.renditions.get(id).map(|config| config.track(id));
+		self.tracks.get(video.or_else(audio).unwrap_or(id))
+	}
+
 	/// Whether `tracks` or `si` names `track`.
 	fn names(&self, track: &str) -> bool {
 		self.tracks.contains_key(track)

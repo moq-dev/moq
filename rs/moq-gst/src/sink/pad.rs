@@ -1002,6 +1002,9 @@ impl Pad {
 		} = *publishing;
 		if named {
 			self.names.end(track.name());
+			if let Sink::Media(media) = &track {
+				self.names.end(media.track.demand().name().to_owned());
+			}
 		}
 		let mut text = None;
 		let mut media = None;

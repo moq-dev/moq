@@ -96,6 +96,10 @@ impl Import {
 		self.track.track().demand()
 	}
 
+	pub(crate) fn name(&self) -> &str {
+		self.track.name()
+	}
+
 	/// Finish the track, flushing the current group, and return the [`Finished`](crate::container::Finished)
 	/// track, which keeps it and its catalog rendition published.
 	///

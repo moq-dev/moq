@@ -84,7 +84,6 @@ use moq_json::Timed;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use hang::catalog::Reference;
 use hang::catalog::{JsonConfig, Mode};
 
 use crate::catalog::hang::CatalogExt;
@@ -518,7 +517,7 @@ impl<T: DeserializeOwned> Subscribing<T> {
 		let state = State::Binding {
 			kind: Kind::of(&mode)?,
 			binding,
-			name: config.track(entry.name()).to_string(),
+			name: hang::catalog::Reference::track(config, entry.name()).to_string(),
 			lookup: None,
 		};
 		Ok(Self { mode, state })

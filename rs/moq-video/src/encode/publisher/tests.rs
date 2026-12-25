@@ -169,9 +169,10 @@ async fn source_resize_publishes_a_new_track() {
 		producer.discontinuity().unwrap();
 	}
 
-	// 640x360 takes a higher level than the probed 320x240, so it is a new track.
+	// 640x360 takes a higher level than the probed 320x240, so the stable rendition moves to a new track.
 	let (name, rendition) = rendition(&catalog).expect("the resized rendition should be published");
-	assert_eq!(name, "video/1", "the resize is a new track");
+	assert_eq!(name, "video", "the rendition ID stays stable");
+	assert_eq!(rendition.track.as_deref(), Some("video/1"), "the resize is a new track");
 	assert_eq!(rendition.coded_width, Some(640));
 	assert_eq!(rendition.coded_height, Some(360));
 }

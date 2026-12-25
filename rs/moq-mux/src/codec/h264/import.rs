@@ -127,8 +127,7 @@ impl Import {
 		Ok(())
 	}
 
-	/// The MoQ track name this importer publishes on, which a decoder identity change replaces
-	/// with a newly minted one.
+	/// The stable catalog rendition ID. Use [`Self::demand`] for the current MoQ track name.
 	pub fn name(&self) -> &str {
 		self.track.name()
 	}
@@ -557,7 +556,8 @@ mod tests {
 		assert_eq!(deep.name(), "deep");
 		// A field-coded SPS is a new profile, level, and scan: a new track with its own bound.
 		assert_eq!(keyframe(&mut deep, 80, SPS_FIELD).unwrap(), None, "fields declare none");
-		assert_eq!(deep.name(), "deep/1");
+		assert_eq!(deep.name(), "deep");
+		assert_eq!(deep.demand().name(), "deep/1");
 		assert_eq!(keyframe(&mut shallow, 0, SPS_IPB).unwrap(), Some(1));
 		assert!(keyframe(&mut shallow, 40, SPS_PYRAMID).is_err());
 	}
@@ -590,8 +590,9 @@ mod tests {
 		// The new avcC is a new description, so its next keyframe publishes a new track.
 		import.initialize(&avcc(SPS_BT709)).unwrap();
 		import.decode([idr_frame(33)]).unwrap();
-		assert_eq!(import.name(), "video/1");
-		let color = || catalog.snapshot().video.renditions["video/1"].color.clone().unwrap();
+		assert_eq!(import.name(), "video");
+		assert_eq!(import.demand().name(), "video/1");
+		let color = || catalog.snapshot().video.renditions["video"].color.clone().unwrap();
 		assert_eq!(color().primaries, Some(1));
 		assert_eq!((color().mastering, color().content_light), (None, None));
 	}
@@ -621,7 +622,7 @@ mod tests {
 		import.initialize(&avcc(SPS_BT709)).unwrap();
 		let _finished = import.finish().unwrap();
 		let snapshot = catalog.snapshot();
-		let color = snapshot.video.renditions["video/1"].color.clone().unwrap();
+		let color = snapshot.video.renditions["video"].color.clone().unwrap();
 		assert_eq!(color.primaries, Some(1));
 		assert_eq!((color.mastering, color.content_light), (None, None));
 	}

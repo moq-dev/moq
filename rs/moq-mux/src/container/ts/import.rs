@@ -3697,8 +3697,8 @@ impl<E: crate::catalog::hang::CatalogExt> Stream<E> {
 	/// exists. `None` for verbatim/clock/ignored streams (verbatim self-registers).
 	fn media_track_name(&self) -> Option<String> {
 		match self {
-			Stream::H264 { import, .. } => Some(import.name().to_string()),
-			Stream::H265 { import, .. } => Some(import.name().to_string()),
+			Stream::H264 { import, .. } => Some(import.track().name().to_string()),
+			Stream::H265 { import, .. } => Some(import.track().name().to_string()),
 			Stream::Aac(stream) => stream.import.as_ref().map(|i| i.name().to_string()),
 			Stream::Opus(stream) => Some(stream.import.name().to_string()),
 			Stream::Legacy(stream) => stream.import.as_ref().map(|i| i.name().to_string()),

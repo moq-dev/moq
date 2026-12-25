@@ -128,8 +128,7 @@ impl Import {
 		Ok(())
 	}
 
-	/// The MoQ track name this importer publishes on, which a decoder identity change replaces
-	/// with a newly minted one.
+	/// The stable catalog rendition ID. Use [`Self::demand`] for the current MoQ track name.
 	pub fn name(&self) -> &str {
 		self.track.name()
 	}
@@ -393,8 +392,9 @@ mod tests {
 		import
 			.initialize(&annexb(&[fixtures::VPS, fixtures::SPS, fixtures::PPS]))
 			.unwrap();
-		assert_eq!(import.name(), "video/1");
-		assert_eq!(color("video/1"), None);
+		assert_eq!(import.name(), "video");
+		assert_eq!(import.demand().name(), "video/1");
+		assert_eq!(color("video"), None);
 	}
 
 	/// An HDR10 keyframe publishes its VUI colour and the static HDR metadata its SEI carries.

@@ -2,6 +2,8 @@
 
 use std::collections::HashSet;
 
+use hang::catalog::Reference;
+
 use super::{Catalog, TELETEXT_DESCRIPTOR, catalog, dvb_dolby, psi};
 
 /// An elementary stream kind recognized by the TS exporter.
@@ -98,23 +100,30 @@ pub(super) fn retain<E: catalog::Catalog>(
 		}
 		matched
 	};
-	catalog
-		.video
-		.renditions
-		.retain(|name, _| keep(name, Some(TrackKind::Video), None, mpegts.tracks.get(name)));
+	catalog.video.renditions.retain(|name, config| {
+		keep(
+			name,
+			Some(TrackKind::Video),
+			None,
+			mpegts.tracks.get(config.track(name)),
+		)
+	});
 	catalog.audio.renditions.retain(|name, config| {
 		keep(
 			name,
 			Some(TrackKind::Audio),
 			config.lang.as_deref(),
-			mpegts.tracks.get(name),
+			mpegts.tracks.get(config.track(name)),
 		)
 	});
+	let decoded: HashSet<&str> = (catalog.video.renditions.iter().map(|(name, config)| config.track(name)))
+		.chain(catalog.audio.renditions.iter().map(|(name, config)| config.track(name)))
+		.collect();
 	mpegts.tracks.retain(|name, entry| {
 		if entry.verbatim.is_some() || entry.pes_packet.is_some() {
 			keep(name, undecoded(entry), None, Some(entry))
 		} else {
-			catalog.video.renditions.contains_key(name) || catalog.audio.renditions.contains_key(name)
+			decoded.contains(name.as_str())
 		}
 	});
 	excluded

@@ -215,7 +215,6 @@ macro_rules! import {
 /// and the next span starts from the frame after.
 pub struct Track {
 	kind: TrackKind,
-
 	/// Where the open audio group closes. Unused for video, which groups at its keyframes.
 	audio: Grouping,
 }
@@ -553,9 +552,9 @@ impl Track {
 	pub fn demand(&self) -> moq_net::track::Demand {
 		import!(&self.kind, import => import.demand())
 	}
-	/// The name of the track this importer publishes.
+	/// The stable catalog rendition ID. Use [`Self::demand`] for the current MoQ track name.
 	pub fn name(&self) -> String {
-		self.demand().name().to_string()
+		import!(&self.kind, import => import.name().to_owned())
 	}
 }
 
@@ -824,9 +823,9 @@ impl TrackStream {
 	pub fn demand(&self) -> moq_net::track::Demand {
 		stream!(&self.kind, _, import => import.demand())
 	}
-	/// The name of the track this importer publishes.
+	/// The stable catalog rendition ID. Use [`Self::demand`] for the current MoQ track name.
 	pub fn name(&self) -> String {
-		self.demand().name().to_string()
+		stream!(&self.kind, _, import => import.name().to_owned())
 	}
 }
 
@@ -852,7 +851,7 @@ enum FinishedKind {
 }
 
 impl Finished {
-	/// The name of the track this importer published.
+	/// The stable catalog rendition ID, whose catalog entry names the current MoQ track.
 	pub fn name(&self) -> &str {
 		match &self.inner {
 			FinishedKind::Video(track) => track.name(),

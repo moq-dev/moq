@@ -1191,7 +1191,8 @@ async fn a_changed_sequence_header_waits_for_its_keyframe() {
 
 	let snapshot = catalog.snapshot();
 	let name = snapshot.video.renditions.keys().next().unwrap();
-	let mut track = consumer.track(name).unwrap().subscribe(replay()).await.unwrap();
+	let track_name = snapshot.video.renditions[name].track.as_deref().unwrap_or(name);
+	let mut track = consumer.track(track_name).unwrap().subscribe(replay()).await.unwrap();
 	let mut starts = Vec::new();
 	while let Some(group) = track.recv_group().await.unwrap() {
 		starts.push(group.start);

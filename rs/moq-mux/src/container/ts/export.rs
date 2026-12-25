@@ -3393,7 +3393,7 @@ where
 		joining.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
 		let mut pids: BTreeMap<Name, u16> = BTreeMap::new();
 		for &name in &joining {
-			if let Some(pid) = mpegts.tracks.get(&**name).map(|t| t.pid)
+			if let Some(pid) = mpegts.recorded(&catalog, name).map(|t| t.pid)
 				&& !taken.contains(&pid)
 				&& !reserved(name, pid)
 			{
@@ -3456,7 +3456,7 @@ where
 			};
 			track.kind = kind;
 			track.timing.configure(config, &track.source, name)?;
-			self.refresh(name, track, pid, track_descriptors(&mpegts, name));
+			self.refresh(name, track, pid, track_descriptors(&mpegts, &catalog, name));
 		}
 		for (name, config) in catalog.audio.renditions.iter() {
 			let Some((name, &pid)) = self.program.names.get(name).and_then(|name| pids.get_key_value(name)) else {
@@ -3477,7 +3477,7 @@ where
 					}
 				}
 			};
-			let descriptors = track_descriptors(&mpegts, name);
+			let descriptors = track_descriptors(&mpegts, &catalog, name);
 			let mut buffer = match kind {
 				Kind::Ac3 | Kind::Eac3 if dvb_dolby(&descriptors) => DVB_DOLBY_BUFFER,
 				_ => audio_buffer(config, &kind),
@@ -6640,10 +6640,9 @@ fn opus_es_payload(packet: &[u8]) -> Vec<u8> {
 }
 
 /// The PMT descriptors recorded for `name` in the `mpegts` section, if any.
-fn track_descriptors(mpegts: &catalog::Mpegts, name: &str) -> Vec<catalog::Descriptor> {
+fn track_descriptors<E>(mpegts: &catalog::Mpegts, catalog: &hang::Catalog<E>, name: &str) -> Vec<catalog::Descriptor> {
 	mpegts
-		.tracks
-		.get(name)
+		.recorded(catalog, name)
 		.map(|t| t.descriptors.clone())
 		.unwrap_or_default()
 }

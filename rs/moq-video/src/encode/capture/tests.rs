@@ -152,6 +152,7 @@ mod clock {
 	use kio::clock::Wall;
 	use std::time::Duration;
 
+	use hang::catalog::Reference;
 	use kio::clock::{Instant, Manual};
 
 	use super::*;
@@ -258,9 +259,10 @@ mod clock {
 			let snapshot = self.catalog.snapshot();
 			let (name, rendition) = snapshot.video.renditions.iter().next().expect("the probed rendition");
 			let container = moq_mux::catalog::hang::Wire::try_from(rendition).unwrap();
+			let track_name = rendition.track(name);
 			let track = self
 				.consumer
-				.track(name)
+				.track(track_name)
 				.unwrap()
 				.subscribe(behind(RETAIN, false))
 				.await
@@ -655,7 +657,7 @@ mod clock {
 				.next()
 				.unwrap()
 				.clone();
-			assert_eq!(name, format!("{probed}/1"));
+			assert_eq!(name, probed);
 			// Another reopen, another while.
 			fixture.time.advance(Duration::from_millis(40)).unwrap();
 			let camera = fixture.camera_sized(640, 480);

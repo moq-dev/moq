@@ -161,6 +161,10 @@ impl Import {
 		self.track.track().demand()
 	}
 
+	pub(crate) fn name(&self) -> &str {
+		self.track.name()
+	}
+
 	/// The track this importer publishes on, which a decoder identity change replaces with a
 	/// newly named one.
 	pub fn track(&self) -> &moq_net::track::Producer {
