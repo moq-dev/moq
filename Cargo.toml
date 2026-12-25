@@ -253,7 +253,7 @@ web-transport-proto = "0.7.1"
 web-transport-trait = "0.5"
 wgpu = { version = "30", default-features = false }
 x11rb = { version = "0.14.0", features = ["randr", "xfixes"] }
-x509-parser = "0.18"
+x509-cert = { version = "0.3", default-features = false }
 
 [profile.dev]
 # With full DWARF, a debug `libmoq_ffi.a` measured 619 MiB. Line tables keep

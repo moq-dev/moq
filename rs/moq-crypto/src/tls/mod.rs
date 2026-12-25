@@ -16,6 +16,7 @@
 #[cfg(test)]
 mod test;
 mod watch;
+mod x509;
 
 use crate::provider as crypto;
 use rustls::pki_types::pem::PemObject;
@@ -1874,8 +1875,8 @@ impl PeerIdentity {
 	/// The peer's name: the leaf's first SAN DNS name, else its CN, else its
 	/// fingerprint, so it is never empty for a chain that parses.
 	pub fn name(&self) -> Option<String> {
-		let (_, cert) = x509_parser::parse_x509_certificate(self.chain.first()?).ok()?;
-		subject_name(&cert).or_else(|| self.fingerprint())
+		let cert = x509::Certificate::parse(self.chain.first()?).ok()?;
+		cert.subject_name().or_else(|| self.fingerprint())
 	}
 
 	/// The leaf's SHA-256 fingerprint, then each certificate the leaf provably descends
@@ -1904,16 +1905,12 @@ impl PeerIdentity {
 
 	/// The leaf certificate's serial in lowercase hex without leading zeros, or "0" for zero.
 	pub fn serial(&self) -> Option<String> {
-		let leaf = self.chain.first()?;
-		let (_, cert) = x509_parser::parse_x509_certificate(leaf).ok()?;
-		Some(cert.serial.to_str_radix(16))
+		Some(x509::Certificate::parse(self.chain.first()?).ok()?.serial())
 	}
 
 	/// The leaf certificate's issuer, as a distinguished name.
 	pub fn issuer(&self) -> Option<String> {
-		let leaf = self.chain.first()?;
-		let (_, cert) = x509_parser::parse_x509_certificate(leaf).ok()?;
-		Some(cert.issuer().to_string())
+		Some(x509::Certificate::parse(self.chain.first()?).ok()?.issuer())
 	}
 
 	/// When the certificate stops vouching for the peer, saturated to the wall range.
@@ -2063,8 +2060,8 @@ fn trace(
 	// Unrooted, an issuer the peer also sent may be one nothing relied on, so only the leaf
 	// (depth 0) counts.
 	for cert in certs.iter().filter(|cert| cert.dated && (rooted || cert.depth == 0)) {
-		match x509_parser::parse_x509_certificate(&cert.der) {
-			Ok((_, cert)) => expiry = expiry.min(not_after(&cert)),
+		match x509::Certificate::parse(&cert.der) {
+			Ok(cert) => expiry = expiry.min(wall(cert.not_after())),
 			Err(err) => return Verdict::Untraced(err.to_string()),
 		}
 	}
@@ -2085,8 +2082,7 @@ fn issued(
 	roots: &[CertificateDer<'static>],
 ) -> Vec<CertificateDer<'static>> {
 	fn parse<'a>(der: &'a CertificateDer<'static>) -> Option<Parsed<'a>> {
-		let (_, cert) = x509_parser::parse_x509_certificate(der).ok()?;
-		Some((der, cert))
+		Some((der, x509::Certificate::parse(der).ok()?))
 	}
 	let mut pending: Vec<Parsed<'_>> = presented.iter().filter_map(parse).collect();
 	let mut issuers: Vec<Parsed<'_>> = roots.iter().filter_map(parse).collect();
@@ -2096,7 +2092,7 @@ fn issued(
 		let issuer = &issuers[next].1;
 		let (signed, rest): (Vec<_>, Vec<_>) = pending
 			.into_iter()
-			.partition(|(_, cert)| signed_by(provider, cert, issuer));
+			.partition(|(_, cert)| cert.signed_by(provider, issuer));
 		issuers.extend(signed);
 		pending = rest;
 		next += 1;
@@ -2104,61 +2100,7 @@ fn issued(
 	issuers.drain(trusted..).map(|(der, _)| der.clone()).collect()
 }
 
-type Parsed<'a> = (
-	&'a CertificateDer<'static>,
-	x509_parser::certificate::X509Certificate<'a>,
-);
-
-/// Whether `issuer`'s key signed `cert`, and `cert` names it as the issuer.
-fn signed_by(
-	provider: &crypto::Provider,
-	cert: &x509_parser::certificate::X509Certificate<'_>,
-	issuer: &x509_parser::certificate::X509Certificate<'_>,
-) -> bool {
-	if cert.issuer().as_raw() != issuer.subject().as_raw() {
-		return false;
-	}
-	let oid = cert.signature_algorithm.algorithm.as_bytes();
-	provider
-		.signature_verification_algorithms
-		.all
-		.iter()
-		// The identifier's DER opens with the OID's own tag and length.
-		.filter(|alg| alg.signature_alg_id().get(2..).is_some_and(|id| id.starts_with(oid)))
-		.any(|alg| {
-			alg.verify_signature(
-				&issuer.public_key().subject_public_key.data,
-				cert.tbs_certificate.as_ref(),
-				&cert.signature_value.data,
-			)
-			.is_ok()
-		})
-}
-
-/// The certificate's first SAN DNS name, else its CN.
-fn subject_name(cert: &x509_parser::certificate::X509Certificate<'_>) -> Option<String> {
-	let san = cert.subject_alternative_name().ok().flatten().and_then(|san| {
-		san.value.general_names.iter().find_map(|name| match name {
-			x509_parser::extensions::GeneralName::DNSName(dns) => Some((*dns).to_string()),
-			_ => None,
-		})
-	});
-	let cn = || {
-		cert.subject()
-			.iter_common_name()
-			.next()
-			.and_then(|cn| cn.as_str().ok())
-			.map(str::to_string)
-	};
-	san.or_else(cn)
-}
-
-/// The certificate's `notAfter`, saturated to the wall range.
-fn not_after(cert: &x509_parser::certificate::X509Certificate<'_>) -> kio::clock::Wall {
-	// Before 1970 reads as the epoch and past 2554 as the last wall time: no
-	// representable now compares differently against the saturated value.
-	wall(u64::try_from(cert.validity().not_after.timestamp()).unwrap_or(0))
-}
+type Parsed<'a> = (&'a CertificateDer<'static>, x509::Certificate<'a>);
 
 /// The wall time `secs` after the Unix epoch, saturated to the wall range.
 fn wall(secs: u64) -> kio::clock::Wall {
@@ -2183,12 +2125,12 @@ pub struct Certificate {
 impl Certificate {
 	fn new(der: &CertificateDer<'_>, sha: Option<&crypto::Sha256>) -> Self {
 		let fingerprint = sha.map(|sha| hex::encode(sha.hash(der.as_ref())));
-		let parsed = x509_parser::parse_x509_certificate(der).ok().map(|(_, cert)| cert);
+		let parsed = x509::Certificate::parse(der).ok();
 		Self {
 			name: parsed
 				.as_ref()
-				.and_then(|cert| subject_name(cert).or_else(|| fingerprint.clone())),
-			expiry: parsed.as_ref().map(not_after),
+				.and_then(|cert| cert.subject_name().or_else(|| fingerprint.clone())),
+			expiry: parsed.as_ref().map(|cert| wall(cert.not_after())),
 			fingerprint,
 		}
 	}

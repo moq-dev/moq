@@ -136,7 +136,6 @@ derive_more = { version = "2", features = ["add", "debug", "deref", "display", "
 derive_more-impl = { version = "2", features = ["add", "debug", "deref", "display", "error", "from", "into", "mul"] }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["std"] }
 digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid"] }
-displaydoc = { version = "0.2" }
 either = { version = "1", features = ["use_std"] }
 fastrand = { version = "2", features = ["js"] }
 flate2 = { version = "1", features = ["zlib-rs"] }

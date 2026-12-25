@@ -1665,138 +1665,6 @@ rec {
         };
         resolvedDefaultFeatures = [ "config" ];
       };
-      "asn1-rs" = rec {
-        crateName = "asn1-rs";
-        version = "0.7.2";
-        edition = "2018";
-        sha256 = "1n6raa3ak53nhjk98m76vqf0lzwr6nw22p48ivgsbp2gmi83mx5p";
-        libName = "asn1_rs";
-        authors = [
-          "Pierre Chifflier <chifflier@wzdftpd.net>"
-        ];
-        dependencies = [
-          {
-            name = "asn1-rs-derive";
-            packageId = "asn1-rs-derive";
-          }
-          {
-            name = "asn1-rs-impl";
-            packageId = "asn1-rs-impl";
-          }
-          {
-            name = "displaydoc";
-            packageId = "displaydoc";
-          }
-          {
-            name = "nom";
-            packageId = "nom 7.1.3";
-            usesDefaultFeatures = false;
-            features = [ "std" ];
-          }
-          {
-            name = "num-traits";
-            packageId = "num-traits";
-          }
-          {
-            name = "rusticata-macros";
-            packageId = "rusticata-macros";
-          }
-          {
-            name = "thiserror";
-            packageId = "thiserror 2.0.24";
-          }
-          {
-            name = "time";
-            packageId = "time";
-            optional = true;
-            features = [
-              "macros"
-              "parsing"
-              "formatting"
-            ];
-          }
-        ];
-        features = {
-          "bigint" = [ "num-bigint" ];
-          "bits" = [ "bitvec" ];
-          "bitvec" = [ "dep:bitvec" ];
-          "colored" = [ "dep:colored" ];
-          "cookie-factory" = [ "dep:cookie-factory" ];
-          "datetime" = [ "time" ];
-          "debug" = [
-            "std"
-            "colored"
-          ];
-          "default" = [ "std" ];
-          "num-bigint" = [ "dep:num-bigint" ];
-          "serialize" = [ "cookie-factory" ];
-          "time" = [ "dep:time" ];
-          "trace" = [ "debug" ];
-        };
-        resolvedDefaultFeatures = [
-          "datetime"
-          "default"
-          "std"
-          "time"
-        ];
-      };
-      "asn1-rs-derive" = rec {
-        crateName = "asn1-rs-derive";
-        version = "0.6.0";
-        edition = "2018";
-        sha256 = "0b7fpyjs2kyb2i922br5mbg8rml46rihr8qmcpdyj2a93sdy829i";
-        procMacro = true;
-        libName = "asn1_rs_derive";
-        authors = [
-          "Pierre Chifflier <chifflier@wzdftpd.net>"
-        ];
-        dependencies = [
-          {
-            name = "proc-macro2";
-            packageId = "proc-macro2";
-          }
-          {
-            name = "quote";
-            packageId = "quote";
-          }
-          {
-            name = "syn";
-            packageId = "syn 2.0.119";
-            features = [ "full" ];
-          }
-          {
-            name = "synstructure";
-            packageId = "synstructure 0.13.2";
-          }
-        ];
-
-      };
-      "asn1-rs-impl" = rec {
-        crateName = "asn1-rs-impl";
-        version = "0.2.0";
-        edition = "2018";
-        sha256 = "1xv56m0wrwix4av3w86sih1nsa5g1dgfz135lz1qdznn5h60a63v";
-        procMacro = true;
-        libName = "asn1_rs_impl";
-        authors = [
-          "Pierre Chifflier <chifflier@wzdftpd.net>"
-        ];
-        dependencies = [
-          {
-            name = "proc-macro2";
-            packageId = "proc-macro2";
-          }
-          {
-            name = "quote";
-            packageId = "quote";
-          }
-          {
-            name = "syn";
-            packageId = "syn 2.0.119";
-          }
-        ];
-
-      };
       "assert_matches" = rec {
         crateName = "assert_matches";
         version = "1.5.0";
@@ -6671,62 +6539,6 @@ rec {
           "zeroize"
         ];
       };
-      "der-parser" = rec {
-        crateName = "der-parser";
-        version = "10.0.0";
-        edition = "2018";
-        sha256 = "19n13gjidjcbj23ps6fww322zx8mz4kfs4cvsd6kqnjx84b51nh7";
-        libName = "der_parser";
-        authors = [
-          "Pierre Chifflier <chifflier@wzdftpd.net>"
-        ];
-        dependencies = [
-          {
-            name = "asn1-rs";
-            packageId = "asn1-rs";
-          }
-          {
-            name = "displaydoc";
-            packageId = "displaydoc";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "nom";
-            packageId = "nom 7.1.3";
-          }
-          {
-            name = "num-bigint";
-            packageId = "num-bigint";
-            optional = true;
-          }
-          {
-            name = "num-traits";
-            packageId = "num-traits";
-          }
-          {
-            name = "rusticata-macros";
-            packageId = "rusticata-macros";
-          }
-        ];
-        features = {
-          "as_bitvec" = [ "bitvec" ];
-          "bigint" = [ "num-bigint" ];
-          "bitvec" = [ "dep:bitvec" ];
-          "cookie-factory" = [ "dep:cookie-factory" ];
-          "default" = [ "std" ];
-          "num-bigint" = [ "dep:num-bigint" ];
-          "serialize" = [
-            "std"
-            "cookie-factory"
-          ];
-        };
-        resolvedDefaultFeatures = [
-          "bigint"
-          "default"
-          "num-bigint"
-          "std"
-        ];
-      };
       "der_derive" = rec {
         crateName = "der_derive";
         version = "0.8.0";
@@ -7353,10 +7165,6 @@ rec {
         features = {
           "default" = [ "std" ];
         };
-        resolvedDefaultFeatures = [
-          "default"
-          "std"
-        ];
       };
       "dlib" = rec {
         crateName = "dlib";
@@ -18158,9 +17966,10 @@ rec {
             target = { target, features }: ("android" == target."os" or null);
           }
           {
-            name = "x509-parser";
-            packageId = "x509-parser";
+            name = "x509-cert";
+            packageId = "x509-cert";
             optional = true;
+            usesDefaultFeatures = false;
           }
         ];
         devDependencies = [
@@ -18235,7 +18044,7 @@ rec {
             "dep:tracing"
             "dep:usage-rs"
             "dep:webpki-roots"
-            "dep:x509-parser"
+            "dep:x509-cert"
           ];
           "watch" = [
             "tls"
@@ -23554,10 +23363,7 @@ rec {
             "num-traits/std"
           ];
         };
-        resolvedDefaultFeatures = [
-          "default"
-          "std"
-        ];
+        resolvedDefaultFeatures = [ "std" ];
       };
       "num-complex" = rec {
         crateName = "num-complex";
@@ -40142,47 +39948,6 @@ rec {
           "windows-sys"
         ];
       };
-      "oid-registry" = rec {
-        crateName = "oid-registry";
-        version = "0.8.1";
-        edition = "2018";
-        sha256 = "1dxm6qkkkk4dq3ln1v83d80k8bvicm6mspsxrj3n06yy7pzhrx0j";
-        libName = "oid_registry";
-        authors = [
-          "Pierre Chifflier <chifflier@wzdftpd.net>"
-        ];
-        dependencies = [
-          {
-            name = "asn1-rs";
-            packageId = "asn1-rs";
-          }
-        ];
-        features = {
-          "crypto" = [
-            "kdf"
-            "pkcs1"
-            "pkcs7"
-            "pkcs9"
-            "pkcs12"
-            "nist_algs"
-            "x962"
-          ];
-          "default" = [ "registry" ];
-        };
-        resolvedDefaultFeatures = [
-          "crypto"
-          "default"
-          "kdf"
-          "nist_algs"
-          "pkcs1"
-          "pkcs12"
-          "pkcs7"
-          "pkcs9"
-          "registry"
-          "x509"
-          "x962"
-        ];
-      };
       "once_cell" = rec {
         crateName = "once_cell";
         version = "1.21.4";
@@ -45372,25 +45137,6 @@ rec {
           "sse"
         ];
       };
-      "rusticata-macros" = rec {
-        crateName = "rusticata-macros";
-        version = "4.1.0";
-        edition = "2018";
-        sha256 = "0ch67lljmgl5pfrlb90bl5kkp2x6yby1qaxnpnd0p5g9xjkc9w7s";
-        libName = "rusticata_macros";
-        authors = [
-          "Pierre Chifflier <chifflier@wzdftpd.net>"
-        ];
-        dependencies = [
-          {
-            name = "nom";
-            packageId = "nom 7.1.3";
-            usesDefaultFeatures = false;
-            features = [ "std" ];
-          }
-        ];
-
-      };
       "rustix 0.38.44" = rec {
         crateName = "rustix";
         version = "0.38.44";
@@ -49479,53 +49225,7 @@ rec {
           "futures-core"
         ];
       };
-      "synstructure 0.13.2" = rec {
-        crateName = "synstructure";
-        version = "0.13.2";
-        edition = "2018";
-        sha256 = "1lh9lx3r3jb18f8sbj29am5hm9jymvbwh6jb1izsnnxgvgrp12kj";
-        authors = [
-          "Nika Layzell <nika@thelayzells.com>"
-        ];
-        dependencies = [
-          {
-            name = "proc-macro2";
-            packageId = "proc-macro2";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "quote";
-            packageId = "quote";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "syn";
-            packageId = "syn 2.0.119";
-            usesDefaultFeatures = false;
-            features = [
-              "derive"
-              "parsing"
-              "printing"
-              "clone-impls"
-              "visit"
-              "extra-traits"
-            ];
-          }
-        ];
-        features = {
-          "default" = [ "proc-macro" ];
-          "proc-macro" = [
-            "proc-macro2/proc-macro"
-            "syn/proc-macro"
-            "quote/proc-macro"
-          ];
-        };
-        resolvedDefaultFeatures = [
-          "default"
-          "proc-macro"
-        ];
-      };
-      "synstructure 0.14.0" = rec {
+      "synstructure" = rec {
         crateName = "synstructure";
         version = "0.14.0";
         edition = "2018";
@@ -61965,10 +61665,6 @@ rec {
             target = { target, features }: (target.name == "aarch64-apple-darwin");
           }
           {
-            name = "displaydoc";
-            packageId = "displaydoc";
-          }
-          {
             name = "either";
             packageId = "either";
             features = [ "use_std" ];
@@ -63904,9 +63600,9 @@ rec {
       };
       "x509-cert" = rec {
         crateName = "x509-cert";
-        version = "0.3.0";
+        version = "0.3.2";
         edition = "2024";
-        sha256 = "12q37mnxnjhp9a8cl64rkvvavf08pzjd08ynhgpkgccw5mjg8phh";
+        sha256 = "0kbhj85wgi74i1hykq429b16p4sa3pzyprxsyj2sh09w4sdlaxgl";
         libName = "x509_cert";
         authors = [
           "RustCrypto Developers"
@@ -63966,69 +63662,6 @@ rec {
             "tls_codec?/std"
           ];
         };
-      };
-      "x509-parser" = rec {
-        crateName = "x509-parser";
-        version = "0.18.1";
-        edition = "2018";
-        sha256 = "00jj31m702vxas7xs0vjn2863y7k4kp266w5q1ms0z85rrqhyfyl";
-        libName = "x509_parser";
-        authors = [
-          "Pierre Chifflier <chifflier@wzdftpd.net>"
-        ];
-        dependencies = [
-          {
-            name = "asn1-rs";
-            packageId = "asn1-rs";
-            features = [ "datetime" ];
-          }
-          {
-            name = "data-encoding";
-            packageId = "data-encoding";
-          }
-          {
-            name = "der-parser";
-            packageId = "der-parser";
-            features = [ "bigint" ];
-          }
-          {
-            name = "lazy_static";
-            packageId = "lazy_static";
-          }
-          {
-            name = "nom";
-            packageId = "nom 7.1.3";
-          }
-          {
-            name = "oid-registry";
-            packageId = "oid-registry";
-            features = [
-              "crypto"
-              "x509"
-              "x962"
-            ];
-          }
-          {
-            name = "rusticata-macros";
-            packageId = "rusticata-macros";
-          }
-          {
-            name = "thiserror";
-            packageId = "thiserror 2.0.24";
-          }
-          {
-            name = "time";
-            packageId = "time";
-            features = [ "formatting" ];
-          }
-        ];
-        features = {
-          "aws-lc-rs" = [ "dep:aws-lc-rs" ];
-          "ring" = [ "dep:ring" ];
-          "verify" = [ "ring" ];
-          "verify-aws" = [ "aws-lc-rs" ];
-        };
-        resolvedDefaultFeatures = [ "default" ];
       };
       "xcursor" = rec {
         crateName = "xcursor";
@@ -64280,7 +63913,7 @@ rec {
           }
           {
             name = "synstructure";
-            packageId = "synstructure 0.14.0";
+            packageId = "synstructure";
           }
         ];
 
@@ -64754,7 +64387,7 @@ rec {
           }
           {
             name = "synstructure";
-            packageId = "synstructure 0.14.0";
+            packageId = "synstructure";
           }
         ];
 
