@@ -8,25 +8,24 @@ Non-goals: changing `moq-net`'s public API, wire protocol, or runtime semantics;
 
 ## Plan
 
-[moq-dev/moq#11278](https://github.com/moq-dev/moq/pull/11278) trimmed the integration sweeps' first slice. [moq-dev/moq#11319](https://github.com/moq-dev/moq/pull/11319) pruned `model/resume/test.rs` (357 to 211 tests) and `kixel-net`'s `route::{relay,node}` unit tests (113 to 61 tests) by a mutation kill matrix; its description carries the scripts and the method:
+Decided 2026-12-24 (maintainer, `/quest-plan`): ✅ **delete `cargo-mutants` entirely**: prune `rs/moq-net`'s `model/` and `lite/` unit tests by direct behavioral/property/model consolidation rather than running a 4-hour/module `cargo-mutants` kill-matrix campaign (rejected: keeping `cargo-mutants` for `model/`, `lite/`, or `ietf/`). Pruning `rs/moq-net/tests/integration/`, `rs/moq-net/src/ietf/`, and redundant cases inside `rs/moq-net-tests/` is tracked independently in [moq-net-integration-and-ietf](/quest/0.22.0/test-consolidation/moq-net-integration-and-ietf.md).
 
-1. Classify the candidates first. Multi-case sweeps (permutation walks, seeded loops) count as retained checks, not candidates: cargo-mutants' operators cannot express ordering, wakeup, or interleaving regressions, so a cover over them undervalues sweeps. Hold back by hand any test that asserts a bound (record or memory size, charge weight), a wakeup or re-park, or a wall-clock deadline, and any test another file names (a skill, a quest, a `Mirrors the Rust` comment in `js/`, or a kept test's doc).
-2. List the module's cargo-mutants mutants (`cargo mutants --list --json`), put every one behind a `MUTANT=<id>` runtime switch (mutant schemata, rewritten with `syn`), and drop the ones that fail to type-check. One build then runs any mutant.
-3. Per mutant, run the candidates as one libtest batch, then the retained checks (the module's models and sweeps, then the crate's other unit tests) until one fails. Attribute hangs per test.
-4. Keep a greedy cover of candidates over every mutant no retained check kills, plus every mutant more than five candidates kill (left unchecked against retained checks).
-5. cargo-mutants never deletes a statement or a call argument, so cover lines too: run the crate under `cargo llvm-cov` before and after, take every production line only deleted tests reached, and restore a greedy cover of deleted tests over those lines (per-test coverage from an instrumented binary, one profile per test).
-6. Rebuild the switches on the pruned tree and confirm every mutant the old suite killed still dies.
+[moq-dev/moq#11278](https://github.com/moq-dev/moq/pull/11278) trimmed the integration sweeps' first slice, and [moq-dev/moq#11319](https://github.com/moq-dev/moq/pull/11319) trimmed `model/resume/test.rs` and `kixel-net`'s `route::{relay,node}` unit tests. Apply direct behavioral consolidation to the remaining `model/` and `lite/` test piles, largest first:
 
-Apply it to what remains, largest first:
+- `model/track/test.rs` (32k lines, 931 tests) against track properties, `gaps_model.rs`, `spans_model.rs`, `pool_model.rs`, and `resume_model.rs`.
+- `model/origin/tests.rs` (14k lines, 367 tests), `model/resume/test.rs` (11.8k lines, 277 tests), and `model/group/test.rs` (4.2k lines).
+- `lite/subscriber/tests.rs` (11.0k lines), `lite/publisher/serve_group_test.rs` (9.0k lines), and `lite/publisher/tests.rs` (3.4k lines) against the `lite` accounting `klaw` models (`lite/accounting_model.rs`, `lite/publisher/accounting_model.rs`) and the `lite`/`session_lite`/`ingest`/`request` fuzz targets.
 
-- `model/track/test.rs` (781 tests, 27k lines) against the track properties, `gaps_model.rs`, `spans_model.rs`, and `resume_model.rs`; check [moq-dev/moq#11096](https://github.com/moq-dev/moq/pull/11096) first, which rewrites the track state the file drives.
-- `model/origin/tests.rs` (294 tests) and `model/group/test.rs`.
-- The `lite/` and `ietf/` publisher and subscriber tests against the lite accounting models and the session, ingest, and codec fuzz targets.
+Guardrails: keep multi-case sweeps, `klaw` models, `resume_model.rs`, fuzz targets, tests asserting a resource bound (record/memory size, charge weight), wakeup/re-park, or wall-clock deadline, and any test named by another file (a skill, quest, or `Mirrors the Rust` comment). Delete historical single-bug unit tests whose observable invariant is already proved by a model, property, fuzzer, or consolidated table test, without running `cargo-mutants` or chasing per-helper line coverage.
 
 Decided 2026-12-11 (maintainer, /quest-run): Give each seeded integration sweep (`route_audit::failures::failures_at_one_instant`, `route_failover::live_mesh_link_failure_keeps_presence_p*`, and `catalog_churn`) the `MOQ_ROUTE_SEED` and `MOQ_ROUTE_CASES` settings used by `mesh_withdraw::random_meshes_retract_once`. Lower the default case count on PRs and add the sweeps to `test/route-sweep.sh` so Nightly runs fresh seeds. Preserve any bug found by a seed as a named regression test using the minimized operations. Rejected ranking seeds by mutation because mutant kills miss ordering and interleaving bugs.
 
-Report before/after test compile time, test CPU, test count, test lines, and production line coverage in `## Validation`, as the [epic](/quest/0.24/prune-tests/README.md) requires, using `cargo llvm-cov nextest` with the timed runs' features (`_fuzz` enables `async` in `moq-net`). If route unit tests change, report these measurements for `kixel-net` too. A campaign over a 1,000-mutant module took about four hours on a shared 20-core host: run campaigns in parallel and resumably.
+Report before/after test compile time, test CPU, test count, test lines, and production line coverage in `## Validation`, as the [epic](/quest/0.24/prune-tests/README.md) requires, using `cargo llvm-cov nextest` with the timed runs' features (`_fuzz` enables `async` in `moq-net`).
 
-Progress in this PR: converted the two genuinely seeded integration sweeps, `route_audit::failures::failures_at_one_instant` and `catalog_churn`, to `MOQ_ROUTE_SEED` and `MOQ_ROUTE_CASES`, and added them to `test/route-sweep.sh` at 1/20 scale under the `sweep` profile. The route sweep keeps 500 cases for the existing fast mesh and anycast checks and runs the new full-session sweeps with 25 cases by default. `route_failover::live_mesh_link_failure_keeps_presence_p*` remains five fixed PR checks because it tests fixed publishers on the 34-relay production topology. The remaining module slices still require the mutation and coverage campaign described above.
+Progress in this PR: converted `route_audit::failures::failures_at_one_instant` and `catalog_churn` to `MOQ_ROUTE_SEED` and `MOQ_ROUTE_CASES`, and added them to `test/route-sweep.sh` at 1/20 scale under the `sweep` profile. The remaining `model/` and `lite/` slices proceed directly by behavioral/model consolidation above without `cargo-mutants`.
 
 Public API: none. Wire: none.
+
+## Related
+
+- [Consolidate moq-net integration, ietf, and moq-net-tests](/quest/0.22.0/test-consolidation/moq-net-integration-and-ietf.md) - owns `tests/integration/`, `src/ietf/`, and `rs/moq-net-tests/`
