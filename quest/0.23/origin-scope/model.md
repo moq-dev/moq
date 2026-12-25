@@ -16,6 +16,8 @@ Settled decisions (2026-12-19, maintainer, `/quest-plan` on [moq-dev/moq#12557](
 - ✅ Apply dynamic scoping symmetrically to both `origin::Consumer` and `origin::Producer` (rejected: `origin::Consumer` only).
 - ✅ Rust-only in `0.23`; defer `moq-ffi` until a binding caller needs it (rejected: hand-written `js/net` parity or upfront `moq-ffi` bindings).
 
+Note 2026-12-24 (maintainer, `/quest-plan` API & boundary redesign audit): [origin-view-and-listing-options-spike](/quest/0.23/origin-view-and-listing-options-spike.md) spikes collapsing `scope`, `scope_exact`, `exclude`, `exclude_hidden`, `mount`, and `mount_exact` into a declarative `origin::View` (`view(View)`) while keeping `scope(root, scope)` as a one-line shorthand; whichever lands second should keep dynamic `&origin::Scope` accepted by both `origin::View` and `scope(root, scope)`.
+
 Implementation guidance:
 
 1. **`origin::Scope` controller and `OriginScope` integration (`rs/moq-net/src/model/origin.rs`)**:
@@ -54,3 +56,4 @@ Public API: breaking in `moq-net` (`origin::Scope` added; `origin::Producer::sco
 - [moq-dev/moq#11250](https://github.com/moq-dev/moq/issues/11250) - compose `scope_exact` and `mount_exact` monotonically with dynamic `origin::Scope`
 - [Unify Session and moq-relay live auth onto dynamic origin::Scope](/quest/0.23/origin-scope/session.md) - wires `Session` and `moq-relay` onto this primitive
 - [Require an origin to create broadcasts](/quest/0.23/origin-scope/broadcast-origin.md) - companion `0.23` cleanup making `origin` the sole broadcast owner
+- [Spike: Collapse origin scope/mount methods into origin::View, move listing options off origin::Consumer, and name RouteMeta](/quest/0.23/origin-view-and-listing-options-spike.md) - spikes `origin::View` alongside `scope(root, scope)`
