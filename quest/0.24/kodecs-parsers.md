@@ -1,26 +1,28 @@
-# [M] Spike: adopt extracted codec bitstream and caption parsers from kodecs
+# [M] Adopt extracted codec bitstream and caption parsers from kodecs
 
 ## Goal
 
-Implement and evaluate as a spike delegating `moq-mux`'s (or `hang`'s, after [hang-media-core](/quest/0.23/hang-media-core.md)) MoQ-independent codec bitstream, config-record, and caption parsers (`codec/{aac,av1,annexb,cea608,flac,vp8,vp9,ac3,eac3,mp2,mp3,color,spatial}` and Annex-B/H.264/H.265/Opus helpers) to published `moq-dev/kodecs` crates while keeping MoQ catalog translation, track importers, and public API intact. After implementation, evaluate workspace LoC reduction, dependency cleanup (`scuffle-av1`, `bitstream-io`), compile time, and codec/caption test parity to decide whether adopting the extracted parsers is a clear net improvement before landing.
+After the upstream `moq-dev/kodecs` draft PR evaluates the swap against a local checkout using an uncommitted `[patch.crates-io]` override (never committed) with a keep verdict and publishes on crates.io, delegate `moq-mux`'s (or `hang`'s, after [hang-media-core](/quest/0.23/hang-media-core.md)) MoQ-independent codec bitstream, config-record, and caption parsers (`codec/{aac,av1,annexb,cea608,flac,vp8,vp9,ac3,eac3,mp2,mp3,color,spatial}` and Annex-B/H.264/H.265/Opus helpers) to the published `moq-dev/kodecs` crates while keeping MoQ catalog translation, track importers, and public API intact.
 
-Non-goals: breaking public APIs or catalog formats; re-exporting `kodecs-*` types publicly; landing without a post-implementation improvement verdict.
+Non-goals: breaking public APIs or catalog formats; re-exporting `kodecs-*` types publicly; committing a `[patch.crates-io]` override or adopting before the upstream keep verdict and crates.io publication.
 
 ## Plan
 
-Decided 2026-12-24 (maintainer, `/quest-plan` clean-room architecture): ✅ extract pure codec bitstream and caption parsers upstream into `moq-dev/kodecs` alongside pure containers, and run the adoption in `moq` as a spike evaluated after implementation before landing (rejected: containers only; umbrella issue; landing without evaluation).
+Decided 2026-12-24 (maintainer, `/quest-plan` clean-room architecture): ✅ extract pure codec bitstream and caption parsers upstream into `moq-dev/kodecs` alongside pure containers, and evaluate the adoption against `moq` before landing (rejected: containers only; umbrella issue; landing without evaluation).
 
-### Spike scope & evaluation
+Updated 2026-12-24 (maintainer, `/quest-import` of [moq-dev/moq#13816](https://github.com/moq-dev/moq/issues/13816)): ✅ run the adoption evaluation first from the upstream `moq-dev/kodecs` draft PR ([moq-dev/kodecs#550](https://github.com/moq-dev/kodecs/issues/550)) against this checkout using an uncommitted `[patch.crates-io]` override (never committed), and start adoption here only after a keep verdict and crates.io publication (rejected: updating only `parsers`/`flv`/`mkv` without `mp4`; leaving evaluation post-publication).
 
-1. Audit any `codec/` fixes landed after upstream extraction and ensure they are ported to `moq-dev/kodecs` first.
-2. Add/bump the published `kodecs-*` crates in workspace `Cargo.toml`, rewire `codec/` onto them (converting errors and config structs into MoQ-owned types so upstream `0.x` bumps never break semver), drop replaced third-party parsers (`scuffle-av1`, direct `bitstream-io` usage where subsumed), and delete extracted pure-parser code and unit tests that moved to `kodecs`.
-3. **Post-implementation evaluation (keep/drop verdict)**: compare before/after LoC, dependency tree, incremental build times, `parameter_sets` benchmarks, and full codec/caption test suites (`test/cc608`, `moq-mux`, `moq-video`, `moq-audio`). Land only if the swap is a clear net improvement.
+### Evaluation gate & adoption
+
+1. **Pre-publish evaluation checklist (run from the upstream `moq-dev/kodecs` draft PR)**: wire this checkout against the draft PR via an uncommitted `[patch.crates-io]` override (never committed; `moq-dev/kodecs` `AGENTS.md` forbids committing `[patch.crates-io]` overrides) and compare before/after LoC, dependency tree (`scuffle-av1`, `bitstream-io`), incremental build times, `parameter_sets` benchmarks, and full codec/caption test suites (`test/cc608`, `moq-mux`, `moq-video`, `moq-audio`) to record a keep/drop verdict before merging and publishing upstream. Note upstream ordering: H.265 parser extraction waits on [moq-dev/kodecs#539](https://github.com/moq-dev/kodecs/issues/539), and upstream `kodecs-flv` and `kodecs-mkv` require `kodecs-parsers` first (while `kodecs-mp4` proceeds independently and reuses `#543` parsers where available per [moq-dev/kodecs#551](https://github.com/moq-dev/kodecs/pull/551)).
+2. **Post-publish sync audit**: once upstream records a keep verdict and publishes on crates.io, audit any `codec/` fixes landed here after upstream extraction and ensure they are ported to `moq-dev/kodecs` first so no fix is dropped.
+3. **Adoption & cleanup in `moq`**: add/bump the published `kodecs-*` crates in workspace `Cargo.toml` (regenerating `Cargo.lock` and `rs/Cargo.nix`), rewire `codec/` onto them (converting errors and config structs into MoQ-owned types so upstream `0.x` bumps never break semver), drop replaced third-party parsers (`scuffle-av1`, direct `bitstream-io` usage where subsumed), delete extracted pure-parser code and unit tests that moved to `kodecs`, and confirm `test/cc608`, `moq-mux`, `moq-video`, `moq-audio`, and `parameter_sets` benchmarks stay green.
 
 Public API: none (`kodecs-*` stays internal). Wire: none.
 
 ## Waiting
 
-- moq-dev/kodecs: [pure codec bitstream and caption parser extraction](https://github.com/moq-dev/kodecs/issues/543) ships published `kodecs-*` crate versions on crates.io
+- moq-dev/kodecs: [pure codec bitstream and caption parser extraction](https://github.com/moq-dev/kodecs/issues/543) (H.265 gated on [moq-dev/kodecs#539](https://github.com/moq-dev/kodecs/issues/539)) passes its upstream draft-PR evaluation against this checkout using an uncommitted `[patch.crates-io]` override ([moq-dev/kodecs#550](https://github.com/moq-dev/kodecs/issues/550)) with a keep verdict and publishes the `kodecs-*` crate versions on crates.io
 
 ## Related
 
