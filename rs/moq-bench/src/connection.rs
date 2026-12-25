@@ -1349,13 +1349,13 @@ mod tests {
 		(lost(&stats), stats.groups_expected.load(Ordering::Relaxed))
 	}
 
-	/// A player waits out a late group within its budget. A zero budget skips group 1
-	/// as soon as group 2 is ahead of it, which charged short groups as loss that no
-	/// player would see.
+	/// A drain counts no group that landed as lost, however short its budget and however far newer
+	/// ones ran ahead of it: reading what is here waits on nothing.
 	#[tokio::test(start_paused = true)]
-	async fn drain_waits_for_a_late_group_within_max_delay() {
-		assert_eq!(lost_to_an_overtaken_group(Duration::from_secs(2)).await, (0, 4));
-		assert_eq!(lost_to_an_overtaken_group(Duration::ZERO).await, (1, 4));
+	async fn drain_reads_an_overtaken_group_whatever_its_max_delay() {
+		for max_delay in [Duration::from_secs(2), Duration::ZERO] {
+			assert_eq!(lost_to_an_overtaken_group(max_delay).await, (0, 4), "{max_delay:?}");
+		}
 	}
 
 	/// Subscription targets must be picked at random from the announced stream.

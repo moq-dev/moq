@@ -106,14 +106,20 @@ impl Consumer {
 	/// Get the newest still not yet returned, or `None` once the track ends.
 	#[deprecated(note = "use `poll_next`")]
 	pub fn poll_latest(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<moq_net::frame::Frame>>> {
-		self.poll_next(waiter)
+		let mut newest = ready!(self.poll_next(waiter))?;
+		// The track hands over every still it holds. An error it ends with waits for the next read.
+		while let Poll::Ready(Ok(Some(still))) = self.poll_next(waiter) {
+			newest = Some(still);
+		}
+		Poll::Ready(Ok(newest))
 	}
 
 	/// Get the newest still not yet returned, or `None` once the track ends.
 	#[cfg(feature = "async")]
 	#[deprecated(note = "use `next`")]
 	pub async fn latest(&mut self) -> Result<Option<moq_net::frame::Frame>> {
-		self.next().await
+		#[expect(deprecated, reason = "the poll half of this deprecated read")]
+		kio::wait(|waiter| self.poll_latest(waiter)).await
 	}
 }
 

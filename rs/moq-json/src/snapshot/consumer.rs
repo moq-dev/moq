@@ -189,7 +189,14 @@ impl<T: DeserializeOwned> Consumer<T> {
 					None => self.poll_newest_group(waiter)?,
 				};
 				match next {
-					Poll::Ready(Some(group)) => {
+					Poll::Ready(Some(mut group)) => {
+						// The track hands over every group it holds, however old. An error it ends with
+						// waits for the read after this group.
+						while self.delay.max.is_zero()
+							&& let Poll::Ready(Ok(Some(newer))) = self.poll_next_group(waiter)
+						{
+							group = newer;
+						}
 						self.group = Some(group);
 						self.frames_read = 0;
 						continue;
@@ -388,3 +395,6 @@ mod timestamps;
 
 #[cfg(test)]
 mod rollover;
+
+#[cfg(test)]
+mod test;

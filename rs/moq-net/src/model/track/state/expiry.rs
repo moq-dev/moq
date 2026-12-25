@@ -575,6 +575,53 @@ impl TrackState {
 			.then_some(Stale::Budget)
 	}
 
+	/// Why a read gives group `key` up instead of handing it out: as [`Self::stale`] says, but by
+	/// the track's max age alone for a group it [keeps](Self::keeps).
+	pub(in crate::model::track) fn gives_up(
+		&self,
+		key: u64,
+		edge: &Edge,
+		budget: Duration,
+		joined: Option<u64>,
+	) -> Option<Stale> {
+		let stale = self.stale(key, edge, budget)?;
+		let kept = stale == Stale::Budget
+			&& key >= self.cache_floor(budget)
+			&& self.keeps(key, joined)
+			&& !self.max_age_bound().is_some_and(|bound| self.drifted(key, edge, bound));
+		(!kept).then_some(stale)
+	}
+
+	/// Whether a reader whose live joins started at `joined` keeps group `key` however far it
+	/// fell behind: it has something to read, and the reader's budget bounds only a wait.
+	pub(in crate::model::track) fn keeps(&self, key: u64, joined: Option<u64>) -> bool {
+		joined.is_some_and(|joined| key >= joined)
+			&& self.data.lookup.get(&key).is_some_and(|slot| slot.group.is_readable())
+	}
+
+	/// The lowest group held that `budget` leaves fresh with every one above it up to the live
+	/// edge `from`: where a live join made there starts, which an older group landing later was
+	/// already behind. Walked down from the edge, so it costs only the groups the join reads.
+	///
+	/// A group whose successor has no frame yet is judged by where that one's key says it
+	/// starts, since no frame above says so.
+	pub(in crate::model::track) fn joined_at(&self, from: u64, servable: &Servable, budget: &Budget) -> u64 {
+		let edge = self.drift_edge(&servable.below(from.checked_add(1)));
+		let live = self.presented(from);
+		let mut above = from;
+		for (&key, _) in self.walked(..from).rev() {
+			let budget = budget.at(key);
+			let behind = (live.zip(self.presented(above)))
+				.and_then(|(live, above)| Duration::try_from(live.checked_sub(above).ok()?).ok())
+				.is_some_and(|age| age >= budget);
+			if behind || self.is_stale(key, &edge, budget) {
+				break;
+			}
+			above = key;
+		}
+		above
+	}
+
 	/// Whether group `key` is past the track's max age against the whole track, where the
 	/// edge's window stops short of it: a reader whose drift is measured within a window that
 	/// ends before the track does, such as a bounded range, still never gets a group a fetch of

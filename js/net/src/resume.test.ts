@@ -485,7 +485,7 @@ test("a held header ages out while the reader takes newer groups", async () => {
 	const handles = sources.map((source) => source.consume());
 	const [ta, tb] = sources.map(copy);
 	front.serve(handles[0]);
-	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.secs(2) } }));
+	const sub = hooks.serves(front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.secs(2) } })));
 	defer(() => {
 		sub.close();
 		front.consumer.close();
@@ -527,7 +527,7 @@ test("a held header ages out while the reader pauses", async () => {
 	const handles = sources.map((source) => source.consume());
 	const [ta, tb] = sources.map(copy);
 	front.serve(handles[0]);
-	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.secs(2) } }));
+	const sub = hooks.serves(front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.secs(2) } })));
 	defer(() => {
 		sub.close();
 		front.consumer.close();
@@ -615,7 +615,7 @@ test("a held header ages out by presentation time", async () => {
 	const handles = sources.map((source) => source.consume());
 	const [ta, tb] = sources.map(timedCopy);
 	front.serve(handles[0]);
-	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.secs(2) } }));
+	const sub = hooks.serves(front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.secs(2) } })));
 	defer(() => {
 		sub.close();
 		front.consumer.close();
@@ -2068,7 +2068,7 @@ test("a range added behind a caught-up resumed read hands out what arrives later
 	const ta = copy(source);
 	hooks.receiveTrack(ta.producer);
 	front.serve(handle);
-	const sub = front.consumer.track("seq").subscribe(joining(Duration.ZERO));
+	const sub = hooks.serves(front.consumer.track("seq").subscribe(joining(Duration.ZERO)));
 	defer(() => {
 		sub.close();
 		front.consumer.close();
@@ -3043,7 +3043,7 @@ test.each(["conclude", "park"] as const)("a fork made after the front's %s repla
 	const parent = front.consumer.track("seq").subscribe();
 	ta.write(0n);
 	ta.write(1n);
-	expect(drain(parent)).toEqual([1n]);
+	expect(drain(parent)).toEqual([1n, 0n]);
 	front[end]();
 	const fork = parent.fork(withMax({ delay: { max: Duration.millis(10_000) } }));
 	defer(() => {
@@ -5827,13 +5827,13 @@ for (const resolution of ["arrival", "drop", "other copy", "budget"] as const) {
 			hooks.dropTrackGroups(tb.producer, 5n, 6n, { reason: "old" });
 		}
 		if (resolution === "budget") await clock.advance(Duration.millis(1000));
-		// The budget runs from when the serving copy held 7, past the boundary at 6: once it
-		// passed, 6 is stale too, as on a plain read of one route.
+		// The budget runs from when the serving copy held 7, past the boundary at 6: once it passed,
+		// only 5 is given up, since 6 is held.
 		const expected = {
 			arrival: [5n, 6n, 7n],
 			"other copy": [5n, 6n, 7n],
 			drop: [6n, 7n],
-			budget: [7n],
+			budget: [6n, 7n],
 		}[resolution];
 		expect((await held)?.start).toBe(expected[0]);
 		for (const key of expected.slice(1)) expect((await ordered.nextGroup())?.start).toBe(key);
@@ -6070,8 +6070,8 @@ test("a resumed reader reports a group its serving copy skipped past the budget"
 	const ta = copy(a);
 	front.serve(a.consume());
 	const budget = withMax({ delay: { max: Duration.millis(1_000) } });
-	const sub = front.consumer.track("seq").subscribe(budget);
-	const direct = ta.producer.subscribe(budget);
+	const sub = hooks.serves(front.consumer.track("seq").subscribe(budget));
+	const direct = hooks.serves(ta.producer.subscribe(budget));
 	expect(recvDisposition(sub)).toBe("idle");
 	ta.write(0n);
 	ta.write(1n);
@@ -7406,6 +7406,123 @@ test("a fetch waits for the copy being read to say what the track is", async () 
 	b.close();
 });
 
+// Groups buffered on a copy a switch replaced are delivered after it, however long the reader pauses
+// and whether or not the serving copy ran out meanwhile. Mirrors the Rust
+// `a_replaced_copys_buffered_groups_outlive_the_budget`.
+test("a replaced copy's buffered groups outlive the budget", async () => {
+	const cases = [false, true].flatMap((ends) => [
+		{ ends, held: [1n] },
+		{ ends, held: [1n, 2n, 3n] },
+	]);
+	for (const { ends, held } of cases) {
+		const { clock, installed } = manual();
+		try {
+			const front = new Front();
+			const a = new BroadcastProducer();
+			const b = new BroadcastProducer();
+			const ta = copy(a);
+			const tb = copy(b);
+			front.serve(a.consume());
+			const sub = front.consumer.track("seq").subscribe();
+			ta.write(0n);
+			expect(drain(sub)).toEqual([0n]);
+			for (const key of held) ta.write(key);
+			front.serve(b.consume());
+			await settle();
+			tb.write(4n);
+			if (ends) {
+				tb.producer.finish();
+				tb.producer.close();
+			}
+			await clock.advance(Duration.secs(3));
+			expect(drain(sub)).toEqual([4n, ...held.toReversed()]);
+			sub.close();
+			front.consumer.close();
+			a.close();
+			b.close();
+		} finally {
+			installed.close();
+		}
+	}
+});
+
+// A replaced copy holds a paused reader's last group for as long as the publisher keeps it, and is then
+// let go though the group was never read. Mirrors the Rust
+// `a_replaced_copys_last_group_is_let_go_past_the_max_age`.
+test("a replaced copy's last group is let go past the max age", async () => {
+	const { clock, installed } = manual();
+	try {
+		const front = new Front();
+		const a = new BroadcastProducer();
+		const b = new BroadcastProducer();
+		const made = (source: BroadcastProducer) =>
+			copyOf(defined(source.createTrack("seq", { maxAge: Duration.secs(2) })));
+		const ta = made(a);
+		const tb = made(b);
+		front.serve(a.consume());
+		const sub = front.consumer.track("seq").subscribe();
+		ta.write(0n);
+		expect(drain(sub)).toEqual([0n]);
+		ta.write(1n);
+		front.serve(b.consume());
+		await settle();
+		tb.write(4n);
+		await clock.advance(Duration.secs(1));
+		hooks.nextSettledDrop(sub, 1n, 5n);
+		await settle();
+		expect(ta.producer.demand().wanted.peek()).toBe(true);
+		await clock.advance(Duration.secs(2));
+		hooks.nextSettledDrop(sub, 1n, 5n);
+		await settle();
+		expect(ta.producer.demand().wanted.peek()).toBe(false);
+		expect(drain(sub)).toEqual([4n]);
+		sub.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	} finally {
+		installed.close();
+	}
+});
+
+// An unread group the reader's own cap keeps out holds a replaced copy for a budget alone, however long
+// the budget keeps groups that can be read. Mirrors the Rust
+// `a_clean_drain_ends_the_wait_for_a_replaced_copys_unread_group_after_a_budget`.
+test("a replaced copy's unread group past the local cap holds it for a budget", async () => {
+	const { clock, installed } = manual();
+	try {
+		const front = new Front();
+		const a = new BroadcastProducer();
+		const b = new BroadcastProducer();
+		const ta = copy(a);
+		const tb = copy(b);
+		front.serve(a.consume());
+		const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.secs(1) } }));
+		ta.write(0n);
+		expect(drain(sub)).toEqual([0n]);
+		ta.write(1n);
+		sub.withRange({ end: { excluded: 1n } });
+		front.serve(b.consume());
+		await settle();
+		tb.producer.finish();
+		tb.producer.close();
+		await settle();
+		hooks.nextSettledDrop(sub, 0n, 5n);
+		await settle();
+		expect(ta.producer.demand().wanted.peek()).toBe(true);
+		await clock.advance(Duration.secs(2));
+		hooks.nextSettledDrop(sub, 0n, 5n);
+		await settle();
+		expect(ta.producer.demand().wanted.peek()).toBe(false);
+		sub.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	} finally {
+		installed.close();
+	}
+});
+
 // Late groups a replaced copy holds unread, fresh by their own successors there, outlive the
 // serving copy's old arrival above them making the gap below it stale, as they do on one track: a
 // cursor never forgets what it still holds to hand out. Mirrors the Rust
@@ -7422,7 +7539,10 @@ test("a replaced copy's unread late groups outlive the serving copy's stale verd
 			const tb = copy(b);
 			front.serve(a.consume());
 			const budget = withMax({ delay: { max: Duration.millis(1_000) } });
-			const sub = routed ? front.consumer.track("seq").subscribe(budget) : ta.producer.subscribe(budget);
+			// A session, which still sheds by the budget.
+			const sub = hooks.serves(
+				routed ? front.consumer.track("seq").subscribe(budget) : ta.producer.subscribe(budget),
+			);
 			ta.write(0n);
 			ta.write(5n);
 			// Held, so the replaced copy stays subscribed.
@@ -7474,7 +7594,7 @@ for (const nested of [false, true]) {
 			inner.serve(a.consume());
 			front.serve(inner.consumer);
 		} else front.serve(a.consume());
-		const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: SECOND } }));
+		const sub = hooks.serves(front.consumer.track("seq").subscribe(withMax({ delay: { max: SECOND } })));
 		defer(() => {
 			sub.close();
 			front.consumer.close();
@@ -7937,7 +8057,7 @@ for (const nested of [false, true]) {
 			inner.serve(sources[0].consume());
 			front.serve(inner.consumer);
 		} else front.serve(sources[0].consume());
-		const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.secs(1) } }));
+		const sub = hooks.serves(front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.secs(1) } })));
 		defer(() => {
 			sub.close();
 			front.consumer.close();
@@ -7990,7 +8110,9 @@ test("a widened budget reads an expired copy's groups past a hand-out", async ()
 			const tb = copy(b);
 			front.serve(a.consume());
 			const budget = withMax({ delay: { max: Duration.millis(1_000) } });
-			const sub = routed ? front.consumer.track("seq").subscribe(budget) : ta.producer.subscribe(budget);
+			const sub = hooks.serves(
+				routed ? front.consumer.track("seq").subscribe(budget) : ta.producer.subscribe(budget),
+			);
 			ta.write(0n);
 			ta.write(5n);
 			// Held, so the replaced copy stays subscribed once it expires.
@@ -8046,7 +8168,9 @@ test("a widened budget reads late groups landing on an expired copy past a hand-
 			const tb = copy(b);
 			front.serve(a.consume());
 			const budget = withMax({ delay: { max: Duration.millis(1_000) } });
-			const sub = routed ? front.consumer.track("seq").subscribe(budget) : ta.producer.subscribe(budget);
+			const sub = hooks.serves(
+				routed ? front.consumer.track("seq").subscribe(budget) : ta.producer.subscribe(budget),
+			);
 			ta.write(0n);
 			ta.write(5n);
 			// Held, so the replaced copy stays subscribed once it expires.
@@ -8096,7 +8220,9 @@ test("an expired copy past its max age bound holds back no gap", async () => {
 	const ta = copyOf(defined(a.createTrack("seq", { maxAge: Duration.millis(2_000) })));
 	const tb = copyOf(defined(b.createTrack("seq", { maxAge: Duration.millis(2_000) })));
 	front.serve(a.consume());
-	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.millis(1_000) } }));
+	const sub = hooks.serves(
+		front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.millis(1_000) } })),
+	);
 	defer(() => {
 		sub.close();
 		front.consumer.close();
@@ -8144,7 +8270,9 @@ for (const nested of [false, true]) {
 				inner.serve(a.consume());
 				front.serve(inner.consumer);
 			} else front.serve(a.consume());
-			const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.millis(1_000) } }));
+			const sub = hooks.serves(
+				front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.millis(1_000) } })),
+			);
 			defer(() => {
 				sub.close();
 				front.consumer.close();
@@ -8190,7 +8318,9 @@ test("a widened budget reads an expired copy's group fresh at its max age", asyn
 	const ta = copyOf(defined(a.createTrack("seq", { maxAge: Duration.millis(2_000) })));
 	const tb = copyOf(defined(b.createTrack("seq", { maxAge: Duration.millis(2_000) })));
 	front.serve(a.consume());
-	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.millis(1_000) } }));
+	const sub = hooks.serves(
+		front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.millis(1_000) } })),
+	);
 	defer(() => {
 		sub.close();
 		front.consumer.close();

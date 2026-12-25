@@ -22,8 +22,8 @@ pub(super) use window::{Budget, Containing, Found, Holdings, Reach, Unheld, Unpl
 pub struct Subscription {
 	/// The spans of the track to deliver; see [`Range`].
 	///
-	/// The default is one range from [`Start::LATEST`]: the latest group, skipping each the
-	/// moment a newer one arrives. An empty list asks for nothing.
+	/// The default is one range from [`Start::LATEST`]: the latest group, then each one that
+	/// arrives, never waiting on a group once a newer one is here. An empty list asks for nothing.
 	///
 	/// A request to the publisher, aggregated across every live subscriber as the union of
 	/// their ranges, and this subscriber's read filter: it reads only the groups its own
@@ -38,8 +38,9 @@ pub struct Subscription {
 	/// Whether this read, a session serving its peer, adds no demand while every range lies
 	/// at or below the newest group the track reached: it reads the cache and its misses go to
 	/// the track's fills, as a fetch's do, so neither the publisher nor a relay's upstream sees
-	/// it. Never aggregated.
-	pub(crate) history: bool,
+	/// it. A live join's `max` also bounds what it serves, not only what it waits for: its groups
+	/// wait on the peer's link, where a superseded one delays a newer one. Never aggregated.
+	pub(crate) session: bool,
 	/// The frames this reader already holds of the group a range starts at, so that range asks
 	/// for it from the frame after them rather than whole: a route switch resuming on a new
 	/// copy. Only a range whose start is exactly that group's start uses
@@ -89,8 +90,9 @@ pub(crate) fn max_of(budget: Duration) -> Option<Duration> {
 ///
 /// An order only: it never decides *whether* a group is delivered. A history
 /// range ([`Start::Time`] or [`Start::Oldest`]) delivers every group it covers, and a
-/// [`Start::Live`] range skips what its `max` judges stale, so an ascending subscriber that
-/// wants a backlog drains it from a history range or a `max` that covers it.
+/// [`Start::Live`] range every one that lands from where it joined, unless the read would have to
+/// wait for it past the range's `max`. An ascending subscriber that wants a backlog from before it
+/// joined drains it from a history range or a `max` that covers it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Order {
 	/// Oldest first, draining a backlog in key order.
@@ -108,7 +110,8 @@ pub enum Order {
 /// [`Start::Time`] 2 through 6 delivers every group from the one containing time 2 through the
 /// one containing time 6. An end before a time start is empty.
 ///
-/// Only a group reached through a [`Start::Live`] range alone can go stale. A group several
+/// Only a group reached through a [`Start::Live`] range alone can go stale, and one with
+/// something to read is delivered however stale. A group several
 /// ranges cover takes the largest `max` among them, and never goes stale while any history
 /// range covers it.
 ///
@@ -197,8 +200,8 @@ pub enum Start {
 	/// A relay's copy that can't tell which group contains a time asks its upstream and waits
 	/// for the answer.
 	Time(u64),
-	/// A live join, reaching back over every group still within `max` of the live edge, whose
-	/// groups go stale `max` behind it.
+	/// A live join, reaching back over every group still within `max` of the live edge, that waits
+	/// for a missing or unfinished group until it falls `max` behind it.
 	///
 	/// Carried in whole milliseconds, rounded up. moq-lite before 07 and moq-transport cannot
 	/// carry it, so it goes out as [`Self::Oldest`] there, under the subscription-wide max age
@@ -208,16 +211,20 @@ pub enum Start {
 		/// `None`. [`Self::LATEST`] joins at the latest group, and a reader that must keep every
 		/// group from there on joins with it, then moves to [`Self::Time`] once that group is known.
 		min: Option<Duration>,
-		/// How long a superseded group stays worth delivering, measured from the live edge, or
+		/// How long a superseded group is worth waiting for, measured from the live edge, or
 		/// `None` for as long as the publisher keeps it.
 		///
-		/// `Some(Duration::ZERO)` joins at the latest group and skips immediately: group 8
-		/// arriving means group 7 is abandoned, timed or not. A larger budget joins at the oldest
-		/// group still within it, and tolerates that much reordering before giving up. This never
-		/// *adds* delay, since the bound is only reached once newer data is already that far
-		/// ahead. `None` joins at the oldest group. Read in order, it waits at a missing group
-		/// until it resolves; see [`track::Ordered`](crate::track::Ordered) for where that can
-		/// block.
+		/// A group is skipped only to avoid blocking on data that is not here, never when it can be
+		/// read now: every group that landed since the join is delivered, and every frame of it that
+		/// arrived, however far newer ones ran ahead.
+		///
+		/// `Some(Duration::ZERO)` joins at the latest group and never waits: once group 8 is here, a
+		/// read that would wait for more of group 7, or for group 7 itself, moves on. A larger
+		/// budget joins at the oldest group still within it, and tolerates that much reordering
+		/// before giving up. This never *adds* delay, since the bound is only reached once newer
+		/// data is already that far ahead. `None` joins at the oldest group. Read in order, it waits
+		/// at a missing group until it resolves; see [`track::Ordered`](crate::track::Ordered) for
+		/// where that can block.
 		///
 		/// Widening `max` on a range already live, with
 		/// [`Subscriber::update`](crate::track::Subscriber::update), brings the groups skipped
@@ -228,12 +235,16 @@ pub enum Start {
 		///
 		/// # Where it is enforced
 		///
-		/// At both ends, and neither alone is enough. The publisher skips a group that has
-		/// aged out instead of putting it on the wire, which bounds a backlog before it
-		/// costs bandwidth. But what reaches the publisher is the aggregate across every
-		/// subscriber, resolved in favor of the most tolerant one, so that gate is only ever
-		/// as tight as the most patient viewer. The subscriber applies its own budget again
-		/// as it reads, where only its own ranges are in play.
+		/// At both ends, and neither alone is enough. A session publishing to a peer skips a group
+		/// that has aged out instead of putting it on the wire, where it would delay a newer one,
+		/// which bounds a backlog before it costs bandwidth. But what reaches the publisher is the
+		/// aggregate across every subscriber, resolved in favor of the most tolerant one, so that
+		/// gate is only ever as tight as the most patient viewer. The subscriber applies its own
+		/// budget again to what it waits for, where only its own ranges are in play.
+		///
+		/// Two bounds hold whatever the budget: a group past the publisher's
+		/// [`Info::max_age`](crate::track::Info::max_age), or evicted from the cache, is skipped
+		/// even unread.
 		///
 		/// This bounds a *subscription*.
 		/// [`track::Consumer::fetch_group`](crate::track::Consumer::fetch_group) is exempt:
@@ -261,8 +272,8 @@ pub enum Start {
 }
 
 impl Start {
-	/// The latest group, skipping each the moment a newer one arrives: a live viewer holding
-	/// no buffer.
+	/// The latest group, then each one that arrives, never waiting on a group once a newer one is
+	/// here: a live viewer holding no buffer.
 	pub const LATEST: Self = Self::Live {
 		min: Some(Duration::ZERO),
 		max: Some(Duration::ZERO),
@@ -291,8 +302,7 @@ impl From<Start> for Range {
 	}
 }
 
-/// What [`Subscription::default`] asks: the latest group, skipping each the moment a newer one
-/// arrives, at priority 0 newest first.
+/// What [`Subscription::default`] asks: [`Start::LATEST`] at priority 0, newest first.
 impl Default for Range {
 	fn default() -> Self {
 		Self::from(Start::LATEST)
@@ -566,7 +576,7 @@ impl Default for Subscription {
 		Self {
 			ranges: vec![Range::default()],
 			feed: false,
-			history: false,
+			session: false,
 			resume: None,
 			placed: BTreeMap::new(),
 			cap: None,

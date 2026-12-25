@@ -4,6 +4,15 @@ use crate::lite::test_transport::*;
 use crate::{Timestamp, broadcast};
 use futures::FutureExt;
 
+/// Read as a wire publisher does, whose budget still sheds a group its reader fell behind on
+/// whatever it holds.
+fn session() -> track::Subscription {
+	track::Subscription {
+		session: true,
+		..Default::default()
+	}
+}
+
 /// The wire's bounds map to the model's whole groups with an exclusive end: a frame
 /// bound widens to its group, which `position_group` cuts when serving.
 #[test]
@@ -1663,7 +1672,7 @@ async fn credit_after_a_stall_serves_the_live_edge() {
 	let version = Version::Lite07;
 	let gate = kio::Producer::new(false);
 	let mut track = track_producer("test");
-	let subscriber = track.subscribe(track::Subscription::default().with_max(Duration::from_secs(1)));
+	let subscriber = track.subscribe(session().with_max(Duration::from_secs(1)));
 	let (mut run, mut writer, log) = lite_run(version, SinkSession::gated_open_uni(gate.consume()), subscriber);
 	for key in 0..10 {
 		write_group(&mut track, key, key * 1000);
@@ -4885,7 +4894,7 @@ async fn lite07_a_group_that_gave_way_aging_out_is_named() {
 	let version = Version::Lite07;
 	let gate = kio::Producer::new(false);
 	let mut track = track_producer("test");
-	let subscriber = track.subscribe(track::Subscription::default().with_max(Duration::from_secs(1)));
+	let subscriber = track.subscribe(session().with_max(Duration::from_secs(1)));
 	let (mut run, mut writer, log) = lite_run(version, SinkSession::gated_open_uni(gate.consume()), subscriber);
 	let waiter = kio::Waiter::noop();
 
@@ -4993,7 +5002,7 @@ async fn lite07_a_refused_group_aging_out_wakes_the_run() {
 	);
 	// Driven, so a wall-clock deadline is collected.
 	pool.poll(kio::clock::now(), &kio::Waiter::noop());
-	let subscriber = track.subscribe(track::Subscription::default().with_max(Duration::from_secs(1)));
+	let subscriber = track.subscribe(session().with_max(Duration::from_secs(1)));
 	let (mut run, mut writer, log) = lite_run(version, SinkSession::gated_open_uni(gate.consume()), subscriber);
 	let woken = Arc::new(Woken::default());
 	let waiter = kio::Waiter::new(std::task::Waker::from(woken.clone()));
@@ -6090,7 +6099,7 @@ async fn an_update_reopens_no_drop() {
 		for widen in [true, false] {
 			let mut track = track_producer("test");
 			let budget = Duration::from_millis(1500);
-			let subscriber = track.subscribe(track::Subscription::default().with_max(budget));
+			let subscriber = track.subscribe(session().with_max(budget));
 			let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
 			write_group(&mut track, 0, 0);
 			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}

@@ -106,7 +106,9 @@ export interface ConsumerProps {
 	 * read hands out. A first group already superseded may expire on its way, so nothing of it is
 	 * read until all of it is here, and it is passed over if it never is.
 	 * `max` alone gives up a missing group: the ordered read waits for one until where the group past
-	 * it begins falls `max` behind the newest content. `max` is also measured as the span from the
+	 * it begins falls `max` behind the newest content. That read hands over whatever it holds, however
+	 * late, so the consumer passes over each group that fell the subscription's max behind while it
+	 * waited there. `max` is also measured as the span from the
 	 * oldest buffered frame to the newest, so it bounds how long a late group that did arrive is
 	 * waited for. It is the local half of each live join's `max` on the subscription; both measure the
 	 * same budget, one on the wire and one as frames are read. It bounds a join's lateness too: a backlog
@@ -240,6 +242,7 @@ interface Group {
 	scale?: Time.Timescale; // Transport ticks per second, from the rescaled wire frame.
 	latest?: number; // The timestamp of the latest known frame
 	end?: number; // The furthest presentation point so far, i.e. max(timestamp + duration)
+	first?: Moq.Group.Frame; // Read to judge its age and not decoded yet; holds its size against the max buffer.
 	fault?: Error; // The payload that failed to decode, an error after the buffered frames are delivered.
 	index: number; // Media frames decoded so far: the first is a keyframe by protocol invariant
 	charged: number; // What this group holds against the max buffer
@@ -292,6 +295,23 @@ interface Cadence {
 // The max delay in microseconds, infinite when unlimited.
 function maxMicros(delay: Delay): number {
 	return delay.max === null ? Number.POSITIVE_INFINITY : (delay.max?.asMicros() ?? 0);
+}
+
+// The widest of the live joins' max in microseconds, or undefined while `subscription` asks for history,
+// which gives no group up for its age. Mirrors Rust's `widest`.
+function liveMax(subscription: Moq.Track.Subscription | undefined): number | undefined {
+	let widest = 0;
+	for (const { start } of subscription?.ranges ?? []) {
+		if (typeof start !== "object" || start.live.max === null) return undefined;
+		widest = Math.max(widest, start.live.max?.asMicros() ?? 0);
+	}
+	return widest;
+}
+
+// A group pulled from the ordered read, and its first frame if it was read to judge the group's age.
+interface Pulled {
+	group: Moq.Group.Consumer;
+	first?: Moq.Group.Frame;
 }
 
 /**
@@ -387,6 +407,8 @@ export class Consumer {
 	// before, so dropping it unread skips the join's backlog. Undefined until the publisher reports it,
 	// which it never does for a range capped below it.
 	#joined?: bigint;
+	// The publisher's largest group so far, which stands for what a full max buffer left in the transport.
+	#largest?: bigint;
 	// The first group landed no more than a task ago, so what is known of `#joined` may still be on its way.
 	#joining = true;
 	// The subscription joined live under a limit, so its first group can expire on its way: see
@@ -440,8 +462,10 @@ export class Consumer {
 		// below the largest never reports one, which reports no backlog rather than stalling delivery.
 		this.#signals.spawn(async () => {
 			await race([ordered.info().catch(() => undefined), this.#tuned]);
-			this.#joined = (await ordered.largest())?.group;
+			let largest = await ordered.largest();
+			this.#joined = largest?.group;
 			this.#joinBacklog();
+			for (; largest; largest = await ordered.largest()) this.#largest = largest.group;
 		});
 		this.#signals.spawn(this.#run.bind(this, ordered, props.refill));
 		if (this.#observation === "owned") {
@@ -509,24 +533,31 @@ export class Consumer {
 					break;
 				}
 				if (this.#tuned.peek() === undefined) this.#tuned.set(true);
-				if (item.kind === "gap") {
-					this.#gap = true;
-					if (item.landed) this.#backlog(item.end, item.landed);
-					continue;
+				for (const pulled of this.#pull(ordered, item)) {
+					// Decoding one can end the reader, whose cleanup never saw the rest.
+					if (this.#signals.abort.aborted) {
+						if (pulled.kind === "group") pulled.group.close();
+						continue;
+					}
+					if (pulled.kind === "gap") {
+						this.#gap = true;
+						if (pulled.landed) this.#backlog(pulled.end, pulled.landed);
+						continue;
+					}
+					// Delivery starts at the first group: the reader already skipped what is too stale to
+					// play, and waited for the groups below it that its feed owed.
+					if (this.#active === undefined) {
+						this.#active = pulled.group.start;
+						void yieldNow().then(() => {
+							this.#joining = false;
+							this.#notify?.();
+							this.#notify = undefined;
+						});
+					}
+					if (opening) refill?.open(pulled.group.start);
+					this.#add(pulled, this.#gap);
+					this.#gap = false;
 				}
-				// Delivery starts at the first group: the reader already skipped what is too stale to
-				// play, and waited for the groups below it that its feed owed.
-				if (this.#active === undefined) {
-					this.#active = item.group.start;
-					void yieldNow().then(() => {
-						this.#joining = false;
-						this.#notify?.();
-						this.#notify = undefined;
-					});
-				}
-				if (opening) refill?.open(item.group.start);
-				this.#add(item.group, this.#gap);
-				this.#gap = false;
 			}
 			if (!this.#signals.abort.aborted) {
 				this.#delivered = true;
@@ -536,6 +567,90 @@ export class Consumer {
 		} catch (err) {
 			this.#finish(err instanceof Error ? err : new Error(String(err)));
 		}
+	}
+
+	// `item` and every item the ordered read holds behind it, up to the max buffer. A group that fell the
+	// subscription's live max behind the newest while it waited there reads as a gap: the read hands over
+	// whatever it holds, so a player would otherwise work through all a stall made late. Judged once, as
+	// pulled. Mirrors Rust's `Consumer::shed`.
+	#pull(
+		ordered: Moq.Track.Ordered,
+		item: Moq.Track.Item,
+	): (({ kind: "group" } & Pulled) | Extract<Moq.Track.Item, { kind: "gap" }>)[] {
+		const budget = liveMax(ordered.subscription.peek());
+		if (budget === undefined) return [item];
+		const items: (({ kind: "group" } & Pulled) | Extract<Moq.Track.Item, { kind: "gap" }>)[] = [];
+		let used = this.#used;
+		// Whether the last group starts past the budget: only where the next one starts says it is late,
+		// so a full buffer still looks for that.
+		let late = false;
+		for (let next: Moq.Track.Item | undefined = item; next; ) {
+			items.push(next);
+			if (next.kind === "group") {
+				const pulled: Pulled = next;
+				try {
+					pulled.first = next.group.tryReadFrame();
+				} catch {
+					// It now reads as ended with that error, which next() takes as a cut tail.
+				}
+				used += GROUP_COST + (pulled.first?.payload.byteLength ?? 0);
+				const stamp = pulled.first?.timestamp;
+				const scale = stamp?.scale;
+				if (stamp && scale !== undefined) {
+					const largest = new Time.Timestamp(Number(this.#largest ?? next.group.start), scale);
+					late = largest.asMicros() - stamp.asMicros() >= budget;
+				} else late = false;
+			}
+			if (used >= this.#maxBuffer && !late) break;
+			try {
+				next = ordered.tryNextItem();
+			} catch {
+				// The next read throws it again, once what came before is taken in.
+				break;
+			}
+		}
+
+		// The newest content, where the groups above start presenting, and when the next one landed.
+		let newest: number | undefined;
+		let reach: number | undefined;
+		let landed: Instant | undefined;
+		for (let i = items.length - 1; i >= 0; i--) {
+			const pulled = items[i];
+			if (pulled.kind === "gap") {
+				// What the ordered read gave up itself still succeeded the group below it.
+				landed = pulled.landed ?? landed;
+				continue;
+			}
+			const { group } = pulled;
+			const stamp = pulled.first?.timestamp;
+			const scale = stamp?.scale;
+			const start = scale === undefined ? undefined : stamp?.asMicros();
+			if (scale !== undefined && start !== undefined) {
+				const at = (key: bigint) => new Time.Timestamp(Number(key), scale).asMicros();
+				if (newest === undefined) {
+					const largest = this.#largest ?? group.start;
+					newest = Math.max(start, at(largest));
+					if (largest > group.start) landed ??= now();
+				}
+				if (group.end !== undefined) reach = at(group.end);
+			}
+			const behind = newest === undefined || reach === undefined ? 0 : newest - reach;
+			const stale = landed !== undefined && (behind >= budget || now().since(landed).asMicros() >= budget);
+			reach = start ?? reach;
+			// A group that failed before any of it arrived replaces nothing.
+			const failed = !pulled.first && group.done && group.closed.peek() instanceof Error;
+			if (!failed) landed = group.created;
+			if (!stale) continue;
+			items[i] = {
+				kind: "gap",
+				start: group.start,
+				end: group.start + 1n,
+				error: new Error("late"),
+				landed: group.created,
+			};
+			group.close();
+		}
+		return items;
 	}
 
 	// A cursor can drain while the group's frames are still in flight. Only a
@@ -575,9 +690,10 @@ export class Consumer {
 	}
 
 	// Buffer a group in start order and watch it for frames.
-	#add(consumer: Moq.Group.Consumer, gap = false): void {
+	#add({ group: consumer, first }: Pulled, gap = false): void {
 		const group: Group = {
 			consumer,
+			first,
 			frames: [],
 			costs: [],
 			gap,
@@ -586,7 +702,7 @@ export class Consumer {
 			index: 0,
 			charged: 0,
 		};
-		this.#charge(group, GROUP_COST);
+		this.#charge(group, GROUP_COST + (first?.payload.byteLength ?? 0));
 
 		// The ordered read hands groups out in key order, so each goes last.
 		this.#groups.push(group);
@@ -677,12 +793,12 @@ export class Consumer {
 	async #watch(group: Group) {
 		try {
 			while (!this.#stopped(group)) {
-				await group.consumer.readable();
+				if (!group.first) await group.consumer.readable();
 				if (this.#stopped(group)) return;
 				this.#look();
 				this.#notify?.();
 				this.#notify = undefined;
-				if (group.fault || group.consumer.done) return;
+				if (group.fault || (!group.first && group.consumer.done)) return;
 				// A frame left unread behind a full max buffer waits for room or for the group to lead.
 				if (!this.#admits(group)) await this.#park();
 			}
@@ -717,9 +833,13 @@ export class Consumer {
 			let ahead = false;
 			for (const group of this.#groups) {
 				while (!group.fault && this.#admits(group)) {
-					let wire: Moq.Group.Frame | undefined;
+					let wire = group.first;
+					if (wire) {
+						group.first = undefined;
+						this.#refund(group, wire.payload.byteLength);
+					}
 					try {
-						wire = group.consumer.tryReadFrame();
+						wire ??= group.consumer.tryReadFrame();
 					} catch {
 						// The transport failed the group, such as on a slice that would not inflate. It now
 						// reads as ended with that error, which next() takes as a cut tail.

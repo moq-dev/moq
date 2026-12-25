@@ -23,6 +23,26 @@ async fn reads_the_latest_still_then_each_newer_one() {
 	assert!(consumer.next().await.unwrap().is_none());
 }
 
+/// `latest` passes over the stills that landed since the last read, which `next` returns in turn.
+#[tokio::test]
+#[expect(deprecated, reason = "tests the deprecated read")]
+async fn latest_drains_to_the_newest_still() {
+	let broadcast = moq_net::broadcast::Info::new().produce();
+	let info = moq_net::track::Info::default().with_max_age(None);
+	let mut track = broadcast.create_track("thumbnail", info).unwrap();
+	let mut latest = Consumer::new(broadcast.consume().track("thumbnail").unwrap());
+	let mut next = Consumer::new(broadcast.consume().track("thumbnail").unwrap());
+	for at in 0..3 {
+		let still = Frame::new(Timestamp::unscaled(at), at.to_string());
+		track.write_frame(still).unwrap();
+	}
+	assert_eq!(latest.latest().await.unwrap().unwrap().payload, "2");
+	assert!(latest.poll_latest(&kio::Waiter::noop()).is_pending());
+	for at in ["0", "1", "2"] {
+		assert_eq!(next.next().await.unwrap().unwrap().payload, at);
+	}
+}
+
 #[tokio::test]
 async fn waits_for_the_first_still() {
 	let broadcast = moq_net::broadcast::Info::new().produce();

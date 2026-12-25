@@ -1356,6 +1356,31 @@ struct Seek {
 	edges: [Option<(u64, u32)>; 2],
 }
 
+/// Where a cursor's live joins started. A group from there with something to read is never given
+/// up for the reader's budget, which bounds only what it waits for; see
+/// [`TrackState::gives_up`]. One below was already behind the join.
+#[derive(Clone, Copy, Debug)]
+pub(in super::super) enum Joined {
+	/// It asks for none that gives groups up, or is a [session](Subscription::session), whose
+	/// budget sheds groups for the peer.
+	Never,
+	/// Until the track knows its live edge, with the edge it knew when the reader subscribed.
+	Waiting(Option<u64>),
+	/// Until an ended copy's upstream names its final group, which is the live edge, with the newest
+	/// group it held when the reader subscribed: any above landed since.
+	Tail(u64),
+	At(u64),
+}
+
+impl Joined {
+	pub(super) fn at(self) -> Option<u64> {
+		match self {
+			Self::At(group) => Some(group),
+			Self::Never | Self::Waiting(_) | Self::Tail(_) => None,
+		}
+	}
+}
+
 /// A cursor's own ranges, resolved, and what keeps them current.
 pub(super) struct Filter {
 	/// Only the groups in it are read.
@@ -1391,6 +1416,11 @@ pub(super) struct Filter {
 	pub(super) lookups: Vec<Lookup>,
 	/// Whether the window is a fetch, as of [`Self::resolved`]; see [`demand::Prefs::fetches`].
 	pub(super) fetch: bool,
+	/// Where the live joins started.
+	pub(super) joined: Joined,
+	/// Whether the ranges still to place were asked for before the upstream said where the live
+	/// edge is, so its answer is where their joins start.
+	awaits_answer: bool,
 	/// Whether a read parked on an ended copy's unknown final group, which [`Cursor::ask`] asks
 	/// for from then on; see [`Cursor::park_tail`].
 	awaits_tail: AtomicBool,
@@ -1413,15 +1443,17 @@ impl Cursor {
 			let preferences = subscription.read();
 			let ranges_revision = preferences.revision;
 			let state = state.read();
-			let window = Window::keyed_placed(
-				preferences.ranges(),
-				|key| preferences.placed(key),
-				state.latest_live(),
-				&*state,
-			);
+			// A reader may first read long after it subscribed: its joins start where they were made.
+			let latest = match preferences.session {
+				true => state.latest_live(),
+				false => preferences.edge.or_else(|| state.answered_edge()),
+			};
+			let window = Window::keyed_placed(preferences.ranges(), |key| preferences.placed(key), latest, &*state);
 			let filter = Filter {
 				window,
 				fetch: preferences.fetches(),
+				joined: Joined::Waiting(preferences.edge),
+				awaits_answer: preferences.edge.is_none(),
 				resolved: ranges_revision,
 				revision: 0,
 				stale: false,
@@ -1486,8 +1518,54 @@ impl Cursor {
 			finished: None,
 			asked: Asked::default(),
 		};
+		cursor.join();
 		cursor.ask();
 		cursor
+	}
+
+	/// Note where the live joins started, once the reader asks for one that gives groups up and
+	/// the track knows its live edge.
+	fn join(&mut self) {
+		let window = &self.filter.window;
+		let Some(live) = window.live_budget().filter(|_| !self.subscription.read().session) else {
+			self.filter.joined = Joined::Never;
+			return;
+		};
+		if matches!(self.filter.joined, Joined::At(_)) {
+			return;
+		}
+		let state = self.state.read();
+		// The newest group held as the reader subscribed, and the edge its joins reach back from.
+		let (held, edge) = match self.filter.joined {
+			Joined::Waiting(edge) => (edge, edge),
+			Joined::Tail(held) => (Some(held), state.latest_live()),
+			Joined::Never | Joined::At(_) => (state.known_edge(), state.known_edge()),
+		};
+		self.filter.joined = match held {
+			Some(held) if state.tail_asks_of(window).next().is_some() => Joined::Tail(held),
+			_ if window.is_pending() || window.is_reaching() => Joined::Waiting(held),
+			// Only a live join starts a run back from the edge: a history range's groups may leave
+			// gaps below it that a backlog fills later.
+			Some(held) => {
+				let budget = window.budget().clamped(Some(live));
+				let joined = state.joined_at(edge.unwrap_or(held), &self.servable, &budget);
+				Joined::At(joined.min(held.saturating_add(1)))
+			}
+			// Every group arrived since, but a received copy may get a backlog first, whose groups
+			// below the edge its upstream named were behind the join.
+			None if state.data.upstream.anchors.received() => {
+				let named = state.data.upstream.object_edge.map(|(_, edge)| edge.group);
+				Joined::At(state.answered_edge().max(named).unwrap_or(0))
+			}
+			None => Joined::At(0),
+		};
+	}
+
+	/// Read for live joins that started at `joined` on an earlier route's copy.
+	pub(super) fn set_joined(&mut self, joined: u64) {
+		if !matches!(self.filter.joined, Joined::Never) {
+			self.filter.joined = Joined::At(joined);
+		}
 	}
 
 	/// The next run given up, judging the live edge first only when `probe`.
@@ -1732,9 +1810,9 @@ impl Cursor {
 
 	/// [`Self::sync`] without the asks. Returns whether the window moved.
 	pub(super) fn sync_window(&mut self) -> bool {
-		let changed = {
+		let (session, changed) = {
 			let preferences = self.subscription.read();
-			(preferences.revision != self.filter.resolved).then(|| {
+			let changed = (preferences.revision != self.filter.resolved).then(|| {
 				let keys = match self.filter.stale {
 					true => None,
 					false => match preferences.changes(self.filter.resolved) {
@@ -1756,7 +1834,8 @@ impl Cursor {
 				};
 				self.filter.fetch = preferences.fetches();
 				(preferences.revision, change, placed_of(&preferences, keys))
-			})
+			});
+			(preferences.session, changed)
 		};
 		// A settled window has nothing to read from the track, whose lock every subscriber
 		// of it takes.
@@ -1775,6 +1854,8 @@ impl Cursor {
 							.iter()
 							.filter_map(|(key, range)| Some((*key, (*range)?)))
 							.collect();
+						self.filter.awaits_answer &= self.filter.window.is_reaching();
+						self.filter.awaits_answer |= state.awaits_latest(None);
 						self.filter.window.edit_placed(
 							changes.iter().map(|(key, _)| *key),
 							&added,
@@ -1788,6 +1869,7 @@ impl Cursor {
 						});
 					}
 					Change::All(ranges) => {
+						self.filter.awaits_answer = state.awaits_latest(None);
 						(self.filter.window).replace(Window::keyed_placed(
 							ranges,
 							placed,
@@ -1806,8 +1888,19 @@ impl Cursor {
 			// the first to arrive, or the newest once it went live, however many have arrived
 			// or left since.
 			None if self.filter.window.is_pending() => self.filter.window.settle(state.first_live(), holdings),
-			// A live join waiting on its upstream has not started either.
-			None => self.filter.window.settle(state.latest_live(), holdings),
+			// A live join waiting on its upstream has not started either. A session answers its peer
+			// with where it starts, once it reads.
+			None if session => self.filter.window.settle(state.latest_live(), holdings),
+			None => {
+				// However late this reads. A join made since that answer, which waits for an ended
+				// copy's final group, starts there instead.
+				let answered = (state.data.upstream.latest)
+					.filter(|_| self.filter.awaits_answer)
+					.and(state.data.upstream.latest_from);
+				self.filter
+					.window
+					.settle(answered.or_else(|| state.latest_live()), holdings)
+			}
 		};
 		drop(state);
 		if moved {
@@ -1825,6 +1918,7 @@ impl Cursor {
 		self.filter.proven.clear();
 		self.filter.revision += 1;
 		self.update_servable();
+		self.join();
 	}
 
 	/// Settle a parked read's window on the groups that arrived since: a window waiting on a
@@ -2890,7 +2984,12 @@ impl Cursor {
 	/// resolved for this poll.
 	pub(super) fn poll_stale(&self, key: u64, drift: &Drift, waiter: &kio::Waiter) -> Poll<Result<Option<Stale>>> {
 		self.poll(waiter, |state| {
-			Poll::Ready(Ok(state.stale(key, &drift.edge, drift.asked.at(key))))
+			Poll::Ready(Ok(state.gives_up(
+				key,
+				&drift.edge,
+				drift.asked.at(key),
+				self.filter.joined.at(),
+			)))
 		})
 	}
 
@@ -3806,7 +3905,7 @@ impl Cursor {
 			let goes_first = if ascending { next.0 < first.0 } else { next.0 > first.0 };
 			if goes_first { next } else { first }
 		})?;
-		let stale = state.stale(key, &drift.edge, drift.asked.at(key));
+		let stale = state.gives_up(key, &drift.edge, drift.asked.at(key), self.filter.joined.at());
 		drop(state);
 		if stale_only && stale.is_none() {
 			return None;
@@ -3822,6 +3921,7 @@ impl Cursor {
 	/// A recovery can land oldest first. The next cached group bounds this group's reach
 	/// only until a closer successor lands. The probe watches the reader's own outstanding
 	/// fills, including their refusals, so a shared fill beyond its window never parks it.
+	/// Neither holds up a group this reader keeps.
 	fn recovery_unaccounted(&self, key: u64, drift: &Drift, waiter: &kio::Waiter) -> bool {
 		let Some(misses) = self.misses.as_ref() else {
 			return false;
@@ -3831,6 +3931,9 @@ impl Cursor {
 		}
 		let state = self.state.read();
 		if !state.data.upstream.anchors.received() || state.own_end(key).is_some() {
+			return false;
+		}
+		if state.keeps(key, self.filter.joined.at()) {
 			return false;
 		}
 		let Some(edge) = drift.edge.presentation(&state) else {

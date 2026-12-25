@@ -160,12 +160,13 @@ test("watch yields each catalog update with the timestamp it takes effect at", a
 	broadcast.close();
 });
 
-test("a holding watcher reads every update it may still play, in order", async () => {
+test("a holding watcher reads every update that landed since it joined, in order", async () => {
 	// A reader `delay` behind the live edge (3s) plays from `3000 - delay`, so it needs the update in
-	// effect there and every later one; without a delay it takes only the newest.
+	// effect there and every later one; without a delay it takes only the newest. A shorter delay gives
+	// up nothing already here, since reading it waits on nothing.
 	for (const [delay, expected] of [
 		[undefined, [3000]],
-		[Duration.millis(999), [2000, 3000]],
+		[Duration.millis(999), [1000, 2000, 3000]],
 		[Duration.millis(1001), [1000, 2000, 3000]],
 	] as const) {
 		const broadcast = new Moq.Broadcast.Producer();

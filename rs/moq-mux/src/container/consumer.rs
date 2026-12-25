@@ -64,9 +64,11 @@ pub(crate) enum Item {
 /// Groups can arrive on the wire out of order. The [`Ordered`](moq_net::track::Ordered) reader
 /// hands them out by start and decides every missing one: it waits for a group the track still
 /// owes until everything it could still present (bounded by where the next group begins) falls
-/// [`Delay::max`] behind the newest content, and reports what it gives up as a gap. With the
-/// default max delay of zero it gives up at once: any group that has a newer alternative is
-/// dropped. [`Delay::min`] only sets where the reader starts. A run the publisher declared
+/// [`Delay::max`] behind the newest content, and reports what it gives up as a gap. The reader hands
+/// over whatever it holds, however late, so the consumer passes over each group that fell the
+/// subscription's max behind while it waited there: a decoder slower than the media would otherwise
+/// fall behind without bound. With the default max delay of zero it gives up at once: any group that
+/// has a newer alternative is dropped. [`Delay::min`] only sets where the reader starts. A run the publisher declared
 /// skipped (by appending past it, [`group::Producer::skip`](moq_net::group::Producer::skip), or
 /// [`skip_groups`](moq_net::track::Requests::skip_groups)) holds no group, and the consumer steps
 /// over it at once, as it does over keys the subscription's ranges leave out.
@@ -978,7 +980,7 @@ impl<F: Container> Consumer<F> {
 			self.join(waiter);
 		}
 		// Grab any new groups from the track, recording whether the track is finished.
-		let finished = self.poll_read_finish(waiter).is_ready();
+		let finished = ready!(self.poll_pull(true, waiter));
 
 		match self.startup {
 			// The ordered reader already waited for the groups below its first that the feed owes.
@@ -1562,7 +1564,9 @@ impl<F: Container> Consumer<F> {
 		if let Reader::Ended | Reader::Lost = self.reader {
 			return Poll::Ready(());
 		}
-		ready!(self.poll_read_finish(waiter));
+		if !ready!(self.poll_pull(false, waiter)) {
+			return Poll::Pending;
+		}
 		if let Reader::Failed(..) = self.reader {
 			return Poll::Pending;
 		}
@@ -1578,6 +1582,28 @@ impl<F: Container> Consumer<F> {
 		Poll::Ready(())
 	}
 
+	// Take in any new groups, shedding those that went stale while they waited, and return whether the
+	// track finished or failed. Reads their first frames to judge them only when `payload`. Pending only
+	// to yield, having woken the task.
+	fn poll_pull(&mut self, payload: bool, waiter: &kio::Waiter) -> Poll<bool> {
+		let mut budget = kio::coop::Budget::new(32);
+		loop {
+			let held = self.pending.back().map(|group| group.start);
+			let finished = self.poll_read_finish(waiter).is_ready();
+			if self.pending.back().map(|group| group.start) != held {
+				self.shed(held, payload, waiter);
+				// What it dropped may leave room for groups a full max buffer held back.
+				if self.gated && !self.pull_gated() {
+					// Room to pull is a retry, which would swallow the yield.
+					self.gated = false;
+					ready!(budget.poll_yield(waiter));
+					continue;
+				}
+			}
+			return Poll::Ready(finished);
+		}
+	}
+
 	// Reads any new groups from the track until it finished or failed.
 	//
 	// Returns Pending until all groups have been consumed.
@@ -1587,6 +1613,7 @@ impl<F: Container> Consumer<F> {
 		if let Reader::Failed(..) = self.reader {
 			return Poll::Ready(());
 		}
+		let mut passed = None;
 		loop {
 			// Past the max buffer, later groups wait in the transport's cache.
 			if self.pull_gated() {
@@ -1622,6 +1649,7 @@ impl<F: Container> Consumer<F> {
 					if self.joined.is_some_and(|joined| range.end.saturating_sub(1) <= joined) {
 						self.backlog = self.backlog.max(landed);
 					}
+					passed = landed.or(passed);
 					continue;
 				}
 				// An item this version does not know is not a group to read.
@@ -1630,7 +1658,8 @@ impl<F: Container> Consumer<F> {
 				None => return Poll::Ready(()),
 			};
 
-			let reader = GroupBuffer::new(group, self.memory.clone());
+			let mut reader = GroupBuffer::new(group, self.memory.clone());
+			reader.passed = passed.take();
 			// Groups come in key order, so only a live start, which jumped to the newest, leaves any
 			// below the cursor.
 			if reader.start < self.current {
@@ -1640,6 +1669,62 @@ impl<F: Container> Consumer<F> {
 			}
 			self.pending.push_back(reader);
 			self.collect_pending(waiter);
+		}
+	}
+
+	// Drop each group pulled past `held` that fell the subscription's live max behind while it waited, as
+	// the publisher does one it still has to send. The track hands over whatever it holds, so a decoder
+	// slower than the media would otherwise fall behind without bound. Judged once, by where their keys
+	// say they start unless `payload`: as pulled, or once the next is, for one only its start bounds.
+	fn shed(&mut self, held: Option<u64>, payload: bool, waiter: &kio::Waiter) {
+		let Some(budget) = widest(&self.subscriber().subscription()) else {
+			return;
+		};
+		// The publisher's largest stands for what a full max buffer left in the transport.
+		self.poll_largest(waiter);
+		let largest = self.largest.map(|largest| largest.group);
+		let newest = match self.opaque_groups {
+			true => None,
+			false => {
+				let read = payload.then(|| self.poll_newest(waiter));
+				let named = largest.max(self.pending.back().map(|back| back.start));
+				read.max(named.and_then(|named| self.key(named)))
+			}
+		};
+		// Where the groups above start presenting, and when the next one landed.
+		let mut above: Option<(Option<std::time::Duration>, Instant)> = (self.pending.back())
+			.filter(|back| largest.is_some_and(|largest| largest > back.start))
+			.map(|_| (None, kio::clock::now()));
+		for i in (0..self.pending.len()).rev() {
+			let end = self.pending[i].group.end().and_then(|end| self.key(end));
+			let named = self.key(self.pending[i].start).filter(|_| !self.opaque_groups);
+			let group = &mut self.pending[i];
+			if held.is_some_and(|held| group.start <= held) && !(group.unjudged && group.delivered == 0) {
+				break;
+			}
+			let landed = group.group.created();
+			let start = match payload {
+				true => match group.poll_min_timestamp(waiter, &self.format, false) {
+					Poll::Ready(start) => start.and_then(time),
+					// A full max buffer leaves it unread, and its key still says.
+					Poll::Pending => named,
+				},
+				false => named,
+			};
+			// A full max buffer pulls one group at a time, so what bounds it may still be in the transport.
+			group.unjudged = above.is_some_and(|(next, _)| end.or(next).is_none());
+			let stale = above.is_some_and(|(next, landed)| {
+				let behind = (newest.zip(end.or(next))).map(|(newest, reach)| newest.saturating_sub(reach));
+				landed.elapsed() >= budget || behind.is_some_and(|behind| behind >= budget)
+			});
+			// A group that failed before any of it arrived replaces nothing.
+			if !group.reapable(waiter) {
+				let landed = group.passed.unwrap_or(landed);
+				above = Some((start.or(above.and_then(|(next, _)| next)), landed));
+			}
+			if stale && let Some(group) = self.pending.remove(i) {
+				Self::skip(self.joined, &mut self.backlog, &group);
+			}
 		}
 	}
 
@@ -1971,6 +2056,12 @@ enum Failure<E> {
 struct GroupBuffer<F: Container> {
 	group: moq_net::group::Consumer,
 
+	// When the groups the ordered reader gave up just below this one landed, if any did.
+	passed: Option<Instant>,
+
+	// Whether a newer group exists but not yet where this one ends, so its age is still to be judged.
+	unjudged: bool,
+
 	// The current frame index within the group.
 	index: usize,
 
@@ -2018,6 +2109,8 @@ impl<F: Container> GroupBuffer<F> {
 	fn new(group: moq_net::group::Consumer, memory: Memory) -> Self {
 		let mut this = Self {
 			group,
+			passed: None,
+			unjudged: false,
 			index: 0,
 			content: Content::Empty,
 			fault: None,

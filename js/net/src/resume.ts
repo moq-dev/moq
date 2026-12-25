@@ -828,6 +828,10 @@ class Reader implements ResumeSource {
 	#whole?: (key: bigint) => number | undefined;
 	/** Whether the reader is a wire fetch, and whether a change since it registered joined it to the demand; see `hooks.fetches`. */
 	#fetches?: { fetches: boolean; joined: boolean };
+	/** Whether the reader is a session's; see `hooks.serves`. */
+	#session = false;
+	/** Where the reader's live joins started, as the serving copy last knew it, which each copy asked later keeps; see `hooks.joined`. */
+	#joined?: bigint;
 	/** The connection whose subscription this is, which every copy counts in. */
 	readonly #audience?: Audience;
 
@@ -894,6 +898,8 @@ class Reader implements ResumeSource {
 	sync(): void {
 		// A terminal failure leaves the existing copies readable, but no later route can revive them.
 		if (this.#closed || this.failure) return;
+		// Learned before a switch drops the only copy that knows it.
+		this.joined();
 		this.#follow();
 		if (this.#ended) {
 			this.#reroute();
@@ -1098,6 +1104,8 @@ class Reader implements ResumeSource {
 			this.#shell.skipped,
 		);
 		source.retain();
+		if (this.#session) hooks.serves(copy.sub);
+		else if (this.#joined !== undefined) hooks.joinAt(copy.sub, this.#joined);
 		this.#readWhole(copy);
 		this.#markFetch(copy);
 		this.#bound(copy);
@@ -2291,7 +2299,7 @@ class Reader implements ResumeSource {
 			// reader knows of, one handed out, one that arrived, even if cut since, or where a live join
 			// was placed.
 			const first = this.#learnFirst();
-			const joined = this.#joined();
+			const joined = this.#joinPlaced();
 			const from = first === undefined || joined === undefined ? (first ?? joined ?? end) : min(first, joined);
 			if (from < end) insertRun(lost, max(start, from), end);
 		}
@@ -2308,7 +2316,7 @@ class Reader implements ResumeSource {
 	}
 
 	/** The lowest group a live join of the reader was placed at. Mirrors the Rust `Reader::joined`. */
-	#joined(): bigint | undefined {
+	#joinPlaced(): bigint | undefined {
 		const ranges = this.#ranges();
 		let joined: bigint | undefined;
 		for (const [index, at] of this.#window().resolved().entries()) {
@@ -2550,7 +2558,8 @@ class Reader implements ResumeSource {
 	#mayDrain(copy: Copy, key: bigint, cursor: bigint, taking: ((key: bigint) => boolean) | undefined): boolean {
 		return (
 			copy.replaced &&
-			this.#feeds(copy) &&
+			copy.done === undefined &&
+			(hooks.keeps(copy.sub, key) || !this.#lapsed(copy, this.#budget())) &&
 			(copy.backfill ? cursor : max(cursor, copy.floor ?? 0n)) <= key &&
 			key < (copyEnd(copy) ?? UNBOUNDED) &&
 			taking?.(key) === true &&
@@ -2564,7 +2573,22 @@ class Reader implements ResumeSource {
 	// since a drain or a backfill's ask started it (see {@link Copy.since}). Each group a switch's
 	// copy offers is judged on its own; see {@link #superseded}.
 	#feeds(copy: Copy): boolean {
-		return copy.done === undefined && !this.#lapsed(copy, this.#budget());
+		return copy.done === undefined && !this.#isSpent(copy, this.#budget());
+	}
+
+	// Whether `copy` lapsed with nothing left the reader's budget never gives up: a group since its
+	// live joins started, with something to read. Mirrors the Rust `Copy::is_spent`.
+	#isSpent(copy: Copy, within: number): boolean {
+		return this.#lapsed(copy, within) && this.#newestKept(copy) === undefined;
+	}
+
+	// The newest group below `cap` the reader still lacks on `copy` and its budget never gives up; see
+	// `hooks.newestKept`.
+	#newestKept(copy: Copy, cap?: bigint): bigint | undefined {
+		const cursor = this.#shell.cursor.peek();
+		const start = copy.backfill ? cursor.start : max(cursor.start, copy.floor ?? 0n);
+		const end = copyEnd(copy);
+		return hooks.newestKept(copy.sub, start, end === undefined ? cap : min(end, cap ?? end), this.#delivered);
 	}
 
 	// `copy` gave up `key`, a group outside the reader's window, for good: a widened window asks
@@ -2965,8 +2989,8 @@ class Reader implements ResumeSource {
 		// One whose wire names every start waits for it to, however long that takes.
 		const wait = hooks.provenTrack(copy.sub) ? undefined : grace(Duration.millis(budget));
 		// A stale cap ends the wait for gaps. Late arrivals can still age one another.
-		if (copy.done === undefined && end !== undefined && !this.#lapsed(copy, budget)) {
-			const expired = this.#expired(copy, end, budget);
+		if (copy.done === undefined && end !== undefined && !this.#isSpent(copy, budget)) {
+			const expired = this.#lapsed(copy, budget) || this.#expired(copy, end, budget);
 			const cursor = this.#shell.cursor.peek();
 			if (!expired) {
 				// From where it was asked to start, or else from what it first got. A backfill owes what
@@ -2985,6 +3009,10 @@ class Reader implements ResumeSource {
 				if (owes === "keep") return "keep";
 			}
 			if (hooks.hasUnreadGroup(copy.sub, cursor.start, end, delivered, expired)) return "keep";
+			// The last group under the cap has no successor here, so the serving copy judges it. One the
+			// local cap keeps out ends the wait, as above.
+			const last = expired ? this.#newestKept(copy, cursor.end) : undefined;
+			if (last !== undefined && !this.#superseded(copy, last)) return "keep";
 		}
 		// Until the serving copy holds a group, a failure of it serves this one again; see #revert.
 		// Only after a group still to land is waited for, so a clean end of the serving copy
@@ -3134,7 +3162,8 @@ class Reader implements ResumeSource {
 	#superseded(copy: Copy, key: bigint, within?: number): boolean {
 		if (!copy.replaced || copy.fills) return false;
 		if (hooks.hasSuccessor(copy.sub, key, copyEnd(copy) ?? UNBOUNDED)) return false;
-		return this.#staleOnServing(copy, key, within);
+		// One the budget never gives up falls behind the track's max age alone.
+		return this.#staleOnServing(copy, key, hooks.keeps(copy.sub, key) ? NO_MAX_DELAY : within);
 	}
 
 	#staleOnServing(copy: Copy, key: bigint, within?: number): boolean {
@@ -3372,6 +3401,35 @@ class Reader implements ResumeSource {
 					disposes.push(signal.changed(once));
 		}
 		return dispose;
+	}
+
+	serves(): void {
+		this.#session = true;
+		for (const copy of this.#copies) hooks.serves(copy.sub);
+	}
+
+	joined(): bigint | undefined {
+		const serving = this.#copies.at(-1);
+		if (serving) this.#joined = hooks.joined(serving.sub) ?? this.#joined;
+		return this.#joined;
+	}
+
+	joinAt(joined: bigint): void {
+		this.#joined = joined;
+		for (const copy of this.#copies) hooks.joinAt(copy.sub, joined);
+	}
+
+	newestKept(start: bigint, end: bigint | undefined, delivered: Delivered): bigint | undefined {
+		let newest: bigint | undefined;
+		for (const copy of this.#copies) {
+			const key = hooks.newestKept(copy.sub, start, end, delivered);
+			if (key !== undefined && (newest === undefined || key > newest)) newest = key;
+		}
+		return newest;
+	}
+
+	keeps(key: bigint): boolean {
+		return this.#copies.some((copy) => hooks.keeps(copy.sub, key));
 	}
 
 	// Mark the reader a wire fetch or not, as `hooks.fetches` does, on every copy, rerouted ones too: each judges

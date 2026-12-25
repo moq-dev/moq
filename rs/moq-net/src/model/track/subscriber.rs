@@ -159,7 +159,11 @@ impl Taking<'_> {
 						Some(drift) => {
 							let budget = drift.budget.at(key);
 							(!record.written_off.contains(&key) || record.skipped.widens(key, budget))
-								&& !cursor.state.read().is_stale(key, &drift.edge, drift.asked.at(key))
+								&& cursor
+									.state
+									.read()
+									.gives_up(key, &drift.edge, drift.asked.at(key), cursor.filter.joined.at())
+									.is_none()
 						}
 					}
 			}
@@ -356,11 +360,13 @@ impl Subscriber {
 	/// older history with a new subscription.
 	///
 	/// Groups are semi-reliable, and a live join's `max` is the other thing (alongside
-	/// eviction and a moving start) that decides which of them arrive: a group reached only
-	/// through live joins that has drifted further behind the live edge than the widest
-	/// tolerates is skipped rather than handed over, so a single read walks off a whole
-	/// backlog. The default [`Start::LATEST`] takes the live edge and writes the rest off;
-	/// a history range (a time, position, or oldest start) reads every group it covers. [`Consumer::fetch_group`] is the way to ask for one old group outright.
+	/// eviction, the publisher's [`Info::max_age`], and a moving start) that decides which of them
+	/// arrive. It only ever skips to avoid blocking: a group that landed since the join and holds
+	/// something to read is delivered however far the live edge ran ahead, while one still missing or
+	/// empty is given up once it drifts further behind than the widest tolerates. The backlog from
+	/// before the join is written off past that budget too, so the default [`Start::LATEST`] starts
+	/// at the live edge; a history range (a time, position, or oldest start) reads every group it
+	/// covers. [`Consumer::fetch_group`] is the way to ask for one old group outright.
 	/// Across same-identity route copies, the first group any copy holds in that order is
 	/// delivered first.
 	/// The budget remains attached to a returned group: if it stalls while newer data
@@ -1188,7 +1194,16 @@ impl Subscriber {
 					key >= cursor.next_key
 						&& state.arrival(key, servable).is_some()
 						&& state
-							.poll_stale(key, &cursor.servable, budget.at(key), None, waiter)
+							.poll_stale(
+								key,
+								&cursor.servable,
+								match state.keeps(key, cursor.filter.joined.at()) {
+									true => state.max_age_bound().unwrap_or(Duration::MAX),
+									false => budget.at(key),
+								},
+								None,
+								waiter,
+							)
 							.is_none()
 				})
 		};
@@ -2379,6 +2394,52 @@ impl Subscriber {
 	pub(crate) fn parked(mut self) -> Self {
 		self.parks = true;
 		self
+	}
+
+	/// Whether the reader's budget never gives up group `key`: held since its live joins started
+	/// with something to read. The track's max age still may.
+	pub(in super::super) fn keeps(&self, key: u64) -> bool {
+		match &self.inner {
+			Inner::Plain(cursor) => cursor.state.read().keeps(key, cursor.filter.joined.at()),
+			Inner::Resume(resume, _) => resume.keeps(key),
+		}
+	}
+
+	/// The newest group in `keys` it [keeps](Self::keeps) and may still read, which `delivered` lacks.
+	pub(in super::super) fn newest_kept(&self, keys: ops::Range<u64>, delivered: &Delivered) -> Option<u64> {
+		let cursor = match &self.inner {
+			Inner::Plain(cursor) => cursor,
+			Inner::Resume(resume, _) => return resume.newest_kept(keys, delivered),
+		};
+		let joined = cursor.filter.joined.at()?;
+		let state = cursor.state.read();
+		let keys = keys.start.max(joined).max(cursor.floor()).max(cursor.next_key)..keys.end;
+		if keys.is_empty() {
+			return None;
+		}
+		let edge = state.drift_edge(&cursor.servable);
+		state.walked(keys).rev().map(|(&key, _)| key).find(|&key| {
+			!delivered.contains(key)
+				&& cursor.filter.window.contains(key)
+				&& state.keeps(key, Some(joined))
+				&& !state.is_stale(key, &edge, Duration::MAX)
+		})
+	}
+
+	/// Where its live joins started; see [`Joined`].
+	pub(in super::super) fn live_from(&self) -> Joined {
+		match &self.inner {
+			Inner::Plain(cursor) => cursor.filter.joined,
+			Inner::Resume(resume, _) => resume.live_from(),
+		}
+	}
+
+	/// Read for live joins that started at `joined` on an earlier route's copy.
+	pub(in super::super) fn set_joined(&mut self, joined: u64) {
+		match &mut self.inner {
+			Inner::Plain(cursor) => cursor.set_joined(joined),
+			Inner::Resume(resume, _) => resume.set_joined(joined),
+		}
 	}
 
 	pub(crate) fn set_range(&mut self, groups: impl RangeBounds<u64>) {

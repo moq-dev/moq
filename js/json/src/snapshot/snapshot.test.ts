@@ -243,6 +243,23 @@ test("next skips every superseded group, whatever budget another reader asks for
 	}
 });
 
+// The track hands a reader every group that landed since it joined, so the consumer skips to the newest
+// itself. One reading a window of history it was handed reads every snapshot. Mirrors the Rust
+// `a_reader_that_falls_behind_jumps_to_the_newest_group`.
+test("next jumps to the newest group after falling behind, unless it reads history", async () => {
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MILLI, maxAge: null });
+	const producer = new Producer<Value>({ track, deltas: false });
+	const live = new Consumer<Value>({ track });
+	const sub = track.subscribe(HISTORY);
+	const history = new Consumer<Value>({ track: { subscribe: () => sub } });
+	producer.update({ n: 0 }, Time.Timestamp.fromMillis(0));
+	expect((await live.next())?.value).toEqual({ n: 0 });
+	for (let n = 1; n <= 5; n++) producer.update({ n }, Time.Timestamp.fromMillis(n * 50));
+	producer.finish();
+	expect(await drain(live)).toEqual([{ n: 5 }]);
+	expect(await drain(history)).toEqual([0, 1, 2, 3, 4, 5].map((n) => ({ n })));
+});
+
 test("updates a snapshot consumer's live delay window", () => {
 	const track = new Track.Producer("test", { maxAge: null });
 	const consumer = new Consumer<Value>({ track, delay: Duration.millis(100), priority: 3 });

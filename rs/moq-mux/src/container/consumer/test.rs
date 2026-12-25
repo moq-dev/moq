@@ -1466,6 +1466,52 @@ async fn received_input_waits_for_group_fin_without_consuming_payload() {
 	assert_eq!(drained(rig.reader()), "0 20 done");
 }
 
+/// A reader that pauses while media lands resumes within its max delay of the live edge, even when
+/// a full max buffer pulls only one successor at a time.
+#[kio::test]
+async fn a_paused_reader_resumes_within_its_max_delay() {
+	// An exporter with a full jitter window takes groups in without reading them first.
+	for (buffer, received) in [(0, false), (DEFAULT_MAX_BUFFER, false), (DEFAULT_MAX_BUFFER, true)] {
+		let info = hang::container::track_info(hang::catalog::PRIORITY.video);
+		let track = moq_net::broadcast::Info::new()
+			.produce()
+			.create_track("test", info)
+			.unwrap();
+		let subscriber = track.subscribe(crate::container::test_util::live(Duration::from_millis(500)));
+		let mut consumer = Consumer::new(subscriber, Wire::legacy(crate::container::Kind::Video));
+		consumer.set_max_buffer(buffer);
+		let write = |start: u64| {
+			let mut group = Lazy::new(&track);
+			let frame = Frame {
+				timestamp: ts(start),
+				decode: None,
+				payload: Bytes::from_static(b"payload"),
+				keyframe: true,
+				duration: None,
+			};
+			Wire::legacy(crate::container::Kind::Video)
+				.write(&mut group.writer(), &[frame])
+				.unwrap();
+			group.finish_at(start + 100_000).unwrap();
+		};
+		write(0);
+		assert_eq!(consumer.read_frame().await.unwrap().unwrap().timestamp, ts(0));
+		for group in 1..=20 {
+			write(group * 100_000);
+		}
+		let _track = track.finish().unwrap();
+		if received {
+			let _ = consumer.poll_received(&kio::Waiter::noop());
+		}
+		// Each ends where the next begins, so 1.5 s is the first to end within 500 ms of 2 s.
+		assert_eq!(
+			drained(&mut consumer),
+			"gap100+1400 1500 1600 1700 1800 1900 2000 done",
+			"max buffer {buffer}, received {received}"
+		);
+	}
+}
+
 /// A paused payload reader must not retain metadata for cache entries that were evicted.
 #[kio::test]
 async fn receiving_under_backpressure_releases_aborted_group_handles() {

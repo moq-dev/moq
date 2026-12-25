@@ -331,6 +331,67 @@ test("Consumer expires a hole behind a full max buffer from when the group past 
 	}
 });
 
+// Judged against the publisher's largest, since a full max buffer leaves the newest groups in the
+// transport. Mirrors the Rust `a_paused_reader_resumes_within_its_max_delay`.
+for (const maxBuffer of [0, undefined]) {
+	test(`a paused reader resumes within its max delay with a ${maxBuffer ?? "default"} byte max buffer`, async () => {
+		const track = new Track.Producer("test", { timescale: Time.Timescale.MICRO, maxAge: null });
+		const max = Duration.millis(500);
+		const consumer = new Consumer(track.subscribe({ ranges: [{ start: { live: { min: null, max } } }] }), {
+			format: new Format("video"),
+			delay: { max },
+			maxBuffer,
+		});
+		const put = (ts: number) => {
+			const timestamp = Time.Timestamp.fromMicros(ts);
+			const group = track.appendGroup({ payload: encodeFrame(PAYLOAD, Duration.micros(ts)), timestamp });
+			group.finishAt(BigInt(ts + 100_000));
+		};
+		try {
+			put(0);
+			expect(await consumer.next()).toMatchObject({ kind: "frame", frame: { timestamp: Duration.micros(0) } });
+			for (let group = 1; group <= 20; group++) put(group * 100_000);
+			track.finish();
+			// Each ends where the next begins, so 1.5 s is the first to end within 500 ms of 2 s. A full
+			// buffer had already taken in the group being read and its successor.
+			const held = maxBuffer === 0 ? [100_000, 200_000] : [];
+			const read = timestamps(await readAll(consumer, new Counting("video")));
+			expect(read).toEqual([...held, 1_500_000, 1_600_000, 1_700_000, 1_800_000, 1_900_000, 2_000_000]);
+		} finally {
+			consumer.close();
+			track.close();
+		}
+	});
+}
+
+test("a full max buffer sheds late groups that declare no end", async () => {
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MICRO, maxAge: null });
+	const max = Duration.millis(100);
+	const consumer = new Consumer(track.subscribe({ ranges: [{ start: { live: { min: null, max } } }] }), {
+		format: new Format("video"),
+		delay: { max },
+		maxBuffer: 0,
+	});
+	const put = (ts: number) => {
+		const timestamp = Time.Timestamp.fromMicros(ts);
+		track.appendGroup({ payload: encodeFrame(PAYLOAD, Duration.micros(ts)), timestamp }).finish();
+	};
+	try {
+		put(0);
+		expect(await consumer.next()).toMatchObject({ kind: "frame", frame: { timestamp: Duration.micros(0) } });
+		for (let group = 1; group <= 500; group++) put(group * 1_000);
+		track.finish();
+		// The buffer had taken in the group being read and its successor. The rest resumes at the first
+		// group to end within 100 ms of the newest.
+		const read = timestamps(await readAll(consumer, new Counting("video")));
+		expect(read.slice(0, 3)).toEqual([1_000, 2_000, 400_000]);
+		expect(read.length).toBe(2 + 101);
+	} finally {
+		consumer.close();
+		track.close();
+	}
+});
+
 for (const maxBuffer of [0, 256]) {
 	test(`Consumer moves past a stalled group with a ${maxBuffer} byte max buffer`, async () => {
 		const warn = spyOn(console, "warn").mockImplementation(() => {});

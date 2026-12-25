@@ -83,15 +83,15 @@ async fn subscribe_reads_each_root_with_its_timestamp() {
 	}
 }
 
-/// Updates that arrive together reach a holding reader in order while it may still play them;
-/// an arrival reader takes only the newest.
+/// Updates that arrive together all reach a holding reader in order, however short its delay, since
+/// reading what is here waits on nothing; an arrival reader takes only the newest.
 #[tokio::test]
-async fn a_holding_reader_reads_every_update_within_its_delay() {
+async fn a_holding_reader_reads_every_update_that_landed_since_it_joined() {
 	// A reader `delay` behind the live edge (3s) plays from `3000 - delay`, so it needs the update
 	// in effect there and every later one.
 	for (delay, expected) in [
 		(0, vec![3_000]),
-		(999, vec![2_000, 3_000]),
+		(999, vec![1_000, 2_000, 3_000]),
 		(1_001, vec![1_000, 2_000, 3_000]),
 	] {
 		let broadcast = moq_net::broadcast::Info::new().produce();

@@ -521,11 +521,15 @@ async fn a_join_asked_but_unanswered_is_placed_when_an_oldest_reader_hides_it() 
 		}) {
 			asked.subscription_changed().await.unwrap();
 		}
-		for start in (0..=5000).step_by(500) {
+		// The first group answers both, wherever the publisher is by the time it does.
+		append(&source, 0);
+		assert_eq!(first(&mut oldest).await, 0, "the oldest reader reads from the oldest");
+		for start in (500..=5000).step_by(500) {
 			append(&source, start);
 		}
-		assert_eq!(first(&mut oldest).await, 0, "the oldest reader reads from the oldest");
-		assert_eq!(first(&mut joined).await, 3000, "2 s behind the live edge at 5 s");
+		kio::clock::sleep(Duration::from_millis(100)).await;
+		// It joined before any group, and those that arrived since take no waiting.
+		assert_eq!(first(&mut joined).await, 0, "the first group since it joined");
 	})
 	.await
 	.expect("both readers read their start");

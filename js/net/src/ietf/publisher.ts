@@ -615,7 +615,7 @@ export class Publisher {
 			const fixed = filterRange(msg.filter, {});
 			// Parked past a bounded window's end: the peer reads this stream's end as the track's.
 			// Every other filter starts at the live edge, which resolves once subscribed.
-			return hooks.parked(
+			return hooks.serves(
 				hooks.consumeIn(
 					source.track(msg.trackName),
 					atPolicy(fixed.start ? serveRequest(fixed).request : joinRequest("latest"), {
@@ -703,7 +703,7 @@ export class Publisher {
 			if (selected.kind === "datagram") {
 				track.close();
 				datagramTrack = new TrackProducer(msg.trackName, selected.info);
-				track = hooks.parked(datagramTrack.subscribe(latestAt(fromWire(msg.subscriberPriority))));
+				track = hooks.serves(datagramTrack.subscribe(latestAt(fromWire(msg.subscriberPriority))));
 				return datagramTrackInfo(selected.info);
 			}
 			return selected.info;

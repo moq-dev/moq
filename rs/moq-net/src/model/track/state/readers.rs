@@ -317,6 +317,18 @@ impl TrackState {
 		}
 	}
 
+	/// [`Self::latest_live`], unless this copy's upstream has yet to say where a join starts.
+	pub(in crate::model::track) fn known_edge(&self) -> Option<u64> {
+		self.latest_live().filter(|_| !self.awaits_latest(None))
+	}
+
+	/// Where a live join made before [`Self::known_edge`] starts: at the edge its upstream
+	/// answered with, or else at the first live group since.
+	pub(in crate::model::track) fn answered_edge(&self) -> Option<u64> {
+		let upstream = &self.data.upstream;
+		upstream.latest.and(upstream.latest_from).or_else(|| self.first_live())
+	}
+
 	/// The cache reflects the live feed again, which reaches `edge` if the route named it:
 	/// a live join that waited starts at its newest group now.
 	pub(in crate::model::track) fn go_live(&mut self, edge: Option<u64>) {

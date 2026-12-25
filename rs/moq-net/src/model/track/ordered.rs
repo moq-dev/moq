@@ -9,14 +9,15 @@ use super::*;
 ///
 /// # Age and skipping
 ///
-/// A live join applies the same [budget](Start::Live) as the arrival cursor.
+/// A live join applies the same [budget](Start::Live) as the arrival cursor, and only to avoid
+/// blocking: a group that landed since the join is delivered in order however far newer ones ran
+/// ahead, and one the read would wait for is given up once it is past the budget.
 /// The wall clock starts at the next arrival. Media time measures from a whole
 /// group's end or the lowest known timestamp in any higher group, even across holes.
-/// A backlog inside the budget is still delivered whole, in order.
-///
 ///
 /// The same budget follows a group already handed out: once newer content pulls that far
-/// ahead, a read still waiting on it ends with `Error::Stream(StreamError::Old)` and the cursor moves on.
+/// ahead, a read still waiting on it ends with `Error::Stream(StreamError::Old)` and the cursor
+/// moves on. Frames already here are read first.
 ///
 /// # Gaps
 ///
@@ -46,8 +47,9 @@ use super::*;
 /// [`Self::is_skipped`] answers for them.
 ///
 /// The budget is updatable mid-stream through [`Self::control`]. [`Duration::ZERO`] (the
-/// default) keeps only what nothing newer has superseded, so a consumer that stalls and
-/// resumes rejoins the live edge instead of replaying at 1x.
+/// default) never waits behind a newer group. A consumer that pauses and resumes reads what
+/// landed meanwhile, up to the publisher's [`Info::max_age`] and what the cache still holds, so
+/// one that plays media at 1x drops what is too late itself.
 pub struct Ordered {
 	pub(super) inner: Subscriber,
 	/// A group read and not yet returned, because a gap below it goes first.

@@ -101,8 +101,8 @@
 //! for the groups outside its ranges, so a widening scans only the span it newly covers,
 //! and a scan of the cache or the audience shows up as a slope.
 //!
-//! `track_budget_widening` widens one reader's budget past the cached groups it skipped as
-//! stale, each between two it handed out, swept over the readers beside it, the groups
+//! `track_budget_widening` widens one reader's budget past the cached groups its live join skipped as
+//! stale, each between two its history ranges handed out, swept over the readers beside it, the groups
 //! cached, and the runs it skipped: a widening costs the runs it re-offers, so a scan of the
 //! cache or the audience shows up as a slope.
 //!
@@ -2002,8 +2002,8 @@ fn track_range_widening(widening: &mut RangeWidening) {
 	));
 }
 
-/// One reader holding `runs` cached groups it skipped as stale, each between two it handed
-/// out, in a cache of `cached` groups, beside `readers` idle readers; see
+/// One reader holding `runs` cached groups its live join skipped as stale, each between two its
+/// history ranges handed out, in a cache of `cached` groups, beside `readers` idle readers; see
 /// [`track_budget_widening`].
 struct BudgetWidening {
 	_clock: kio::clock::Entered,
@@ -2011,6 +2011,7 @@ struct BudgetWidening {
 	_track: track::Producer,
 	reader: track::Subscriber,
 	_beside: Vec<track::Subscriber>,
+	cached: u64,
 	runs: u64,
 }
 
@@ -2024,56 +2025,59 @@ impl BudgetWidening {
 		let clock = kio::clock::Deadlines::new(Instant::now()).enter();
 		let broadcast = broadcast::Info::default().produce();
 		let track = broadcast.create_track("bench", timed()).unwrap();
-		let narrow = track::Subscription::default().with_ranges([track::Range::from(track::Start::Live {
-			min: None,
-			max: Some(Self::NARROW),
-		})]);
-		let mut reader = track.subscribe(narrow.clone());
-		let beside = (0..readers).map(|_| track.subscribe(narrow.clone())).collect();
-		let waiter = kio::Waiter::noop();
-		let mut write = |keys: std::ops::Range<u64>| {
-			for key in keys {
-				let group = track
-					.append_group(Frame::new(at(100 * key), Bytes::from_static(b"x")))
-					.unwrap();
-				group.finish().unwrap();
-			}
-			while let Poll::Ready(Ok(Some(group))) = reader.poll_recv_group(&waiter) {
-				black_box(group);
-			}
-		};
-		write(0..1);
-		// Read three at a time, the first is stale: its successor starts a full budget behind
-		// the third. The reader takes the other two, so each skip is a run of its own.
-		for run in 0..runs {
-			write(3 * run + 1..3 * run + 4);
+		for key in 0..cached {
+			let group = track
+				.append_group(Frame::new(at(100 * key), Bytes::from_static(b"x")))
+				.unwrap();
+			group.finish().unwrap();
 		}
-		for key in 3 * runs + 1..cached {
-			write(key..key + 1);
-		}
+		// Joined after the backlog, whose groups the budget still judges.
+		let mut reader = track.subscribe(Self::ranges(cached, runs, Self::NARROW));
+		let live = track::Subscription::default().with_ranges([Self::live(Self::NARROW)]);
+		let beside = (0..readers).map(|_| track.subscribe(live.clone())).collect();
+		assert_eq!(Self::drain(&mut reader), cached - runs);
 		Self {
 			_clock: clock,
 			_broadcast: broadcast,
 			_track: track,
 			reader,
 			_beside: beside,
+			cached,
 			runs,
 		}
 	}
 
-	fn widen(&mut self) {
-		let wide = track::Subscription::default().with_ranges([track::Range::from(track::Start::Live {
+	fn live(max: Duration) -> track::Range {
+		track::Range::from(track::Start::Live {
 			min: None,
-			max: Some(AGED_BUDGET),
-		})]);
-		self.reader.update(wide).unwrap();
+			max: Some(max),
+		})
+	}
+
+	/// A live join of `max` beside history ranges over every group but each third of the first
+	/// `3 * runs`, so each one left out is a run of its own.
+	fn ranges(cached: u64, runs: u64, max: Duration) -> track::Subscription {
+		let history = (0..runs)
+			.map(|run| span(100 * (3 * run + 1), 100 * (3 * run + 2)))
+			.chain([span(100 * 3 * runs, 100 * (cached - 1))]);
+		track::Subscription::default().with_ranges(history.chain([Self::live(max)]))
+	}
+
+	fn drain(reader: &mut track::Subscriber) -> u64 {
 		let waiter = kio::Waiter::noop();
 		let mut offered = 0;
-		while let Poll::Ready(Ok(Some(group))) = self.reader.poll_recv_group(&waiter) {
+		while let Poll::Ready(Ok(Some(group))) = reader.poll_recv_group(&waiter) {
 			black_box(group);
 			offered += 1;
 		}
-		assert_eq!(offered, self.runs);
+		offered
+	}
+
+	fn widen(&mut self) {
+		self.reader
+			.update(Self::ranges(self.cached, self.runs, AGED_BUDGET))
+			.unwrap();
+		assert_eq!(Self::drain(&mut self.reader), self.runs);
 	}
 }
 

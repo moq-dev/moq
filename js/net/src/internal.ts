@@ -989,6 +989,16 @@ export interface ResumeSource {
 	untell(start: bigint, end: bigint): void;
 	/** Take back what every copy settled in `runs`; see `hooks.takeBack`. */
 	takeBack(runs: readonly Run[]): void;
+	/** Mark every copy, current and later, a session's; see `hooks.serves`. */
+	serves(): void;
+	/** Where the reader's live joins started; see `hooks.joined`. */
+	joined(): bigint | undefined;
+	/** Start every copy's live joins at `joined`; see `hooks.joinAt`. */
+	joinAt(joined: bigint): void;
+	/** Whether a copy's budget never gives up group `key`; see `hooks.keeps`. */
+	keeps(key: bigint): boolean;
+	/** The newest group of `[start, end)` a copy keeps that `delivered` lacks; see `hooks.newestKept`. */
+	newestKept(start: bigint, end: bigint | undefined, delivered: Delivered): bigint | undefined;
 	/** Have every copy read whole groups for this reader; see `hooks.wholeGroups`. */
 	wholeGroups(frameOf: (key: bigint) => number | undefined): void;
 	/** Mark every copy, current and later, a wire fetch or not; see `hooks.fetches`. */
@@ -1836,6 +1846,29 @@ interface Hooks {
 	 * crate-private `track::Subscriber::parked`. Returns the subscriber.
 	 */
 	parked: (subscriber: Subscriber) => Subscriber;
+	/**
+	 * Mark a session's reader, serving its peer: it {@link parked parks}, and its budget sheds the
+	 * groups its peer fell behind on however ready they are, where an application's reader keeps them.
+	 * Mirrors the Rust `Subscription::session`. Returns the subscriber.
+	 */
+	serves: (subscriber: Subscriber) => Subscriber;
+	/**
+	 * Where a subscriber's live joins started: it keeps every group from there with something to read,
+	 * however far it fell behind. Undefined until known, or with none that gives a group up. Mirrors
+	 * the Rust crate-private `track::Subscriber::live_from`.
+	 */
+	joined: (subscriber: Subscriber) => bigint | undefined;
+	/** Read for live joins that started at `joined` on an earlier route's copy. */
+	joinAt: (subscriber: Subscriber, joined: bigint) => void;
+	/** Whether a subscriber's budget never gives up group `key`; see {@link joined}. */
+	keeps: (subscriber: Subscriber, key: bigint) => boolean;
+	/** The newest unread group of `[start, end)` a subscriber {@link keeps} and may still read, which `delivered` lacks. */
+	newestKept: (
+		subscriber: Subscriber,
+		start: bigint,
+		end: bigint | undefined,
+		delivered: Delivered,
+	) => bigint | undefined;
 	/** Judge arrivals against successors on a containing front's serving copy before hand-out. */
 	superseded: (subscriber: Subscriber, stale: (key: bigint) => boolean, skipped: ResumeShell["skipped"]) => void;
 	/**

@@ -1803,7 +1803,7 @@ async fn a_parked_fetch_keeps_up_with_what_it_awaits() {
 		track.set_fed(Fed::Groups(std::iter::once(0..END).collect()));
 		let subscribe = |track: &super::super::Producer| {
 			track.subscribe(Subscription {
-				history: true,
+				session: true,
 				placed: [(0, 0)].into(),
 				..Subscription::default().with_ranges([Range {
 					start: Start::Time(0),

@@ -859,6 +859,14 @@ export class Window {
 		this.#budget = undefined;
 	}
 
+	/**
+	 * The widest finite max among the live joins, undefined when no range gives a group up. Mirrors the
+	 * Rust `Window::live_budget`.
+	 */
+	liveBudget(): number | undefined {
+		return this.#budgets.before(NO_MAX_DELAY);
+	}
+
 	/** What these were resolved from, in key order. Costs every range. */
 	get ranges(): Range[] {
 		return [...this.#ranges.values()];

@@ -19,10 +19,13 @@
 //! when its source track finishes.
 
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
+use std::time::Duration;
 
 use hang::catalog::VideoConfig;
 use moq_mux::container::Container as _;
 use moq_net::track::{Order, Position, Range, Start, Subscription};
+use moq_net::{Timescale, Timestamp};
 use tokio::sync::broadcast;
 
 use crate::{Error, decoded};
@@ -32,7 +35,7 @@ use crate::{Error, decoded};
 /// An unbounded budget asks for everything the publisher keeps, which a moq-lite-06 hop
 /// delivers from its oldest cached group, so a cold start would decode the whole cache
 /// before reaching the live edge.
-const SUPERSEDED: std::time::Duration = std::time::Duration::from_secs(1);
+const SUPERSEDED: Duration = Duration::from_secs(1);
 
 /// Frames buffered per listener. A rung that falls further behind than this
 /// lags out (skipping to the next group) instead of stalling the other rungs;
@@ -428,6 +431,20 @@ impl Groups {
 		}
 	}
 
+	fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<moq_net::Result<Option<moq_net::group::Consumer>>> {
+		match self {
+			Self::Independent(reader) => reader.poll_recv_group(waiter),
+			Self::Continuous(reader) => reader.poll_next_group(waiter),
+		}
+	}
+
+	fn timescale(&self) -> Option<Timescale> {
+		match self {
+			Self::Independent(reader) => reader.info().timescale,
+			Self::Continuous(reader) => reader.info().timescale,
+		}
+	}
+
 	fn update(&mut self, start: Start) -> moq_net::Result<()> {
 		match self {
 			Self::Independent(reader) => reader.update(asking(start)),
@@ -453,6 +470,50 @@ enum Join {
 	Pinned(kio::clock::Instant),
 	/// Asking for every group within [`SUPERSEDED`], which no longer reaches past the join.
 	Budgeted,
+}
+
+/// The groups taken from the source and not decoded yet, which hands over whatever it holds.
+#[derive(Default)]
+struct Backlog(std::collections::VecDeque<moq_net::group::Consumer>);
+
+impl Backlog {
+	/// The next group to decode, after everything here already. With `budgeted`, a decoder that
+	/// fell behind passes over each one superseded for [`SUPERSEDED`], by arrival or by media time.
+	fn poll_next(
+		&mut self,
+		reader: &mut Groups,
+		budgeted: bool,
+		waiter: &kio::Waiter,
+	) -> Poll<moq_net::Result<Option<moq_net::group::Consumer>>> {
+		let ended = loop {
+			match reader.poll_next(waiter) {
+				Poll::Ready(Ok(Some(group))) => {
+					let at = self.0.partition_point(|held| held.start < group.start);
+					self.0.insert(at, group);
+				}
+				ended => break ended,
+			}
+		};
+		while budgeted && self.superseded(reader.timescale()) {
+			self.0.pop_front();
+		}
+		// An error is read again once what came before it is decoded.
+		match self.0.pop_front() {
+			Some(group) => Poll::Ready(Ok(Some(group))),
+			None => ended,
+		}
+	}
+
+	/// Whether the first group is too old to decode.
+	fn superseded(&self, timescale: Option<Timescale>) -> bool {
+		let (Some(first), Some(next), Some(last)) = (self.0.front(), self.0.get(1), self.0.back()) else {
+			return false;
+		};
+		let time = |key| Timestamp::new(key, timescale?).ok()?.try_into().ok();
+		let behind = (time(last.start).zip(time(first.end().unwrap_or(next.start))))
+			.is_some_and(|(last, reach): (Duration, Duration)| last.saturating_sub(reach) >= SUPERSEDED);
+		behind || next.created().elapsed() >= SUPERSEDED
+	}
 }
 
 impl Join {
@@ -496,15 +557,13 @@ async fn decode<S: Source>(inner: &Inner<S>, sender: &broadcast::Sender<Item<S::
 		Groups::Independent(Box::new(subscriber))
 	};
 
+	let mut backlog = Backlog::default();
 	let mut skips = Skips::default();
 	let mut joined = None;
 	// A skip recording wakes this read, so one landing while the source pauses is named then.
 	// Asked after the read registers, so a skip recorded just before that is seen here instead.
 	while let Some(mut group) = kio::wait(|waiter| {
-		let read = match &mut subscriber {
-			Groups::Independent(reader) => reader.poll_recv_group(waiter),
-			Groups::Continuous(reader) => reader.poll_next_group(waiter),
-		};
+		let read = backlog.poll_next(&mut subscriber, matches!(join, Join::Budgeted), waiter);
 		skips.recheck(&subscriber, sender);
 		read
 	})
@@ -521,7 +580,7 @@ async fn decode<S: Source>(inner: &Inner<S>, sender: &broadcast::Sender<Item<S::
 				Groups::Continuous(reader) => reader.poll_largest(waiter),
 			};
 			match largest {
-				std::task::Poll::Ready(Some(reported)) => reported.max(local),
+				Poll::Ready(Some(reported)) => reported.max(local),
 				_ => local,
 			}
 		});

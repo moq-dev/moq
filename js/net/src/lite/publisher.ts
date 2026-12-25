@@ -1464,7 +1464,7 @@ export class Publisher {
 			return;
 		}
 		// Parked past a bounded window's end: the peer reads this stream's end as the track's.
-		const track = hooks.parked(hooks.consumeIn(consumer, subscription(ranges), this.#audience));
+		const track = hooks.serves(hooks.consumeIn(consumer, subscription(ranges), this.#audience));
 		// Lite-07: how each live range counts toward a fetch, as its subscriber asked it: pinning a
 		// time start to the group it resolved to leaves it no fetch.
 		const exact = new ExactRanges(rangesOf(msg));

@@ -956,7 +956,7 @@ impl Bounds {
 	pub(super) fn groups(&self) -> crate::track::Subscription {
 		crate::track::Subscription {
 			placed: self.placed.clone(),
-			history: true,
+			session: true,
 			feed: self.hollow(),
 			..crate::track::Subscription::default().with_ranges(self.ranges.iter().copied())
 		}

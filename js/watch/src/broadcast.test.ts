@@ -1275,6 +1275,46 @@ describe("manual catalog", () => {
 	});
 });
 
+// The track hands over every catalog that landed, so the reader applies only the newest: the ones below
+// it name renditions already replaced.
+it("applies only the newest of the MSF catalogs that landed together", async () => {
+	onTestFinished(new Manual().install().close);
+	const owner = new Origin.Producer();
+	const track = defined(
+		publish(owner, Path.from("room/catalog.msf")).createTrack("catalog", {
+			timescale: Moq.Time.Timescale.MILLI,
+			maxAge: null,
+		}),
+	);
+	let at = 0;
+	const put = (name: string) =>
+		track.writeFrame({
+			payload: Msf.encode({ tracks: [{ name, packaging: "loc", role: "video", codec: "vp8" }] }),
+			timestamp: Moq.Time.Timestamp.fromMillis(at++),
+		});
+	put("a");
+	const source = new Broadcast({
+		origin: owner,
+		name: Path.from("room/catalog.msf"),
+		enabled: true,
+		follow: false,
+	});
+	const names = (catalog?: Catalog.Root) => Object.keys(catalog?.video?.renditions ?? {});
+	const applied: string[][] = [];
+	try {
+		await waitFor(source.out.catalog, (catalog) => names(catalog)[0] === "a");
+		onTestFinished(source.out.catalog.subscribe((catalog) => applied.push(names(catalog))));
+		for (const name of ["b", "c", "d"]) put(name);
+		await waitFor(source.out.catalog, (catalog) => names(catalog)[0] === "d");
+		put("e");
+		await waitFor(source.out.catalog, (catalog) => names(catalog)[0] === "e");
+		expect(applied).toEqual([["d"], ["e"]]);
+	} finally {
+		source.close();
+		owner.close();
+	}
+});
+
 it("subscribes a cross-broadcast MSF rendition on its namespace", async () => {
 	onTestFinished(new Manual().install().close);
 	const owner = new Origin.Producer();

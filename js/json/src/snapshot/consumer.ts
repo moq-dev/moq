@@ -78,6 +78,15 @@ export class Consumer<T> {
 		return { ranges: [{ start: { live: { min: null, max: this.#delay } }, priority: this.#priority }] };
 	}
 
+	// Whether a newer group supersedes the rest at once. A source holding one subscription, such as a
+	// window of history, may read every one.
+	#supersedes(): boolean {
+		return (this.#track.subscription.peek()?.ranges ?? []).every(
+			({ start }) =>
+				typeof start === "object" && (start.live.max === undefined || start.live.max?.isZero() === true),
+		);
+	}
+
 	#subscribe(): Moq.Track.Subscriber {
 		return this.#source.subscribe(this.#subscription());
 	}
@@ -175,6 +184,19 @@ export class Consumer<T> {
 					if (!item) return undefined;
 					next = this.#take(item);
 					if (!next) continue;
+				}
+				// The track hands over every group it holds, however old. An error it ends with waits for
+				// the read after this group.
+				while (this.#supersedes()) {
+					let newer: Moq.Group.Consumer | undefined;
+					try {
+						newer = this.#tryNextGroup();
+					} catch {
+						break;
+					}
+					if (!newer) break;
+					next.close();
+					next = newer;
 				}
 				this.#group = next;
 				// The next frame is the new group's snapshot, which also restarts the decoder's window.

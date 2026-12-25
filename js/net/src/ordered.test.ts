@@ -470,19 +470,19 @@ test("a group held past a gap, under a cap lowered off it, still sees the read e
 	expect(ended).toBe("ended");
 });
 
-test("a stale group passes the owed holes below it as gaps", () =>
+test("an overtaken group passes the owed holes below it as gaps", () =>
 	withClock((clock) => {
 		const producer = unanchoredTrack();
 		const ordered = producer.subscribe(withMax({ delay: { max: Duration.millis(50) } })).ordered();
 		put(producer, 0n, false);
 		expect(items(ordered)).toEqual(["group 0"]);
-		// Group 1 is owed; group 3 lands, then group 2 after it, which turns stale while the wall
-		// clock still spares the hole at 1.
+		// Group 1 is owed; group 3 lands, then group 2 after it, which falls past the budget while
+		// the wall clock still spares the hole at 1: only that hole would make the read wait.
 		put(producer, 3n, false);
 		clock.jump(Duration.millis(30));
 		put(producer, 2n, false);
 		clock.jump(Duration.millis(30));
-		expect(items(ordered)).toEqual(["gap 1..3 (old)", "group 3"]);
+		expect(items(ordered)).toEqual(["gap 1..2 (old)", "group 2", "group 3"]);
 	}));
 
 test("an ordered read's record holds only what lies ahead of it", () => {
@@ -506,7 +506,7 @@ test("an ordered read's record holds only what lies ahead of it", () => {
 test("a session-fed key-order read folds without losing the keys it passed", () =>
 	withClock((clock) => {
 		const producer = unanchoredTrack();
-		const sub = producer.subscribe(withMax({ delay: { max: Duration.millis(50) } }));
+		const sub = hooks.serves(producer.subscribe(withMax({ delay: { max: Duration.millis(50) } })));
 		const read = () => {
 			const out: string[] = [];
 			for (let drop = hooks.tryDrop(sub); drop; drop = hooks.tryDrop(sub))

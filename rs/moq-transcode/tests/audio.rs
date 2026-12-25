@@ -646,7 +646,8 @@ async fn an_expired_live_group_cannot_be_remade_as_a_cold_fill() {
 		.unwrap()
 		.finish_at(140_000)
 		.unwrap();
-	assert_eq!(sub.recv_group().await.unwrap().unwrap().start, 120_000);
+	// The group that was newest as it joined, 60 ms, goes out too, on either side of this one.
+	while sub.recv_group().await.unwrap().unwrap().start != 120_000 {}
 	drop(group);
 	drop(sub);
 	while demand.wanted_changed().await.unwrap() {}

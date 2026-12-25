@@ -912,7 +912,7 @@ pub enum moq_refresh {
 /// late it may fall.
 ///
 /// A zeroed struct is moq-net's default, and so is a null pointer where one is taken: no stated
-/// minimum and a zero max, which starts at the newest group and skips a superseded one at once.
+/// minimum and a zero max, which starts at the newest group and never waits for an older one.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct moq_delay {
@@ -926,9 +926,9 @@ pub struct moq_delay {
 	/// missing group is given up by the max alone. A `min_us` past the max starts a live join no
 	/// further back than the max.
 	pub min_us: u64,
-	/// How far a non-latest group may fall behind the live edge before it is skipped, in
-	/// microseconds. Zero skips immediately. Enforced by the publisher's cache and by any
-	/// local buffering. It bounds only ranges with no start: a range with a start is history,
+	/// How far a non-latest group may fall behind the live edge before a read stops waiting for
+	/// it, in microseconds. Zero never waits. One already here is still returned, though a media
+	/// consumer passes over it too. It bounds only ranges with no start: a range with a start is history,
 	/// delivered in full and bounded only by the publisher's max age. For `MOQ_DECODE_START_OLDEST`, it also sets
 	/// how far back decoding starts, plus any audio warmup.
 	/// Ignored when `max_unlimited` is set.
@@ -978,7 +978,7 @@ pub(crate) unsafe fn parse_delay(delay: *const moq_delay) -> moq_mux::container:
 #[repr(C)]
 pub struct moq_subscription {
 	/// How far behind the live edge this subscriber plays: where a range with no start begins,
-	/// and how late a non-latest group may fall before it is skipped.
+	/// and how late a non-latest group may fall before a read stops waiting for it.
 	pub delay: moq_delay,
 
 	/// The spans of the track to deliver, or NULL for one range with no start. A non-NULL
@@ -1573,7 +1573,7 @@ pub unsafe extern "C" fn moq_versions(dst: *mut moq_string, count: usize) -> i32
 }
 
 /// A [moq_subscription] with moq-net's defaults, whose `delay` states no minimum and a zero
-/// max, which starts at the newest group and skips a superseded one at once. A NULL
+/// max, which starts at the newest group and never waits for an older one. A NULL
 /// subscription pointer or a zeroed struct means the same; start from this struct to change a
 /// field.
 ///

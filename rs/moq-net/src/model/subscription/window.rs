@@ -973,6 +973,11 @@ impl Window {
 		span
 	}
 
+	/// The widest finite `max` among the live joins, `None` when no range gives a group up.
+	pub fn live_budget(&self) -> Option<Duration> {
+		(self.budgets.range(..Duration::MAX).next_back()).map(|(budget, _)| *budget)
+	}
+
 	/// Whether nothing is left to resolve as groups arrive.
 	pub fn is_settled(&self) -> bool {
 		self.pending.is_empty() && self.looking.is_empty() && !self.unplaced()

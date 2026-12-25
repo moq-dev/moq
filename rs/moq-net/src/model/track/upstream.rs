@@ -72,6 +72,9 @@ pub(super) struct Upstream {
 	/// How far the live ranges a lite-07 copy's upstream answered follow the live edge, `None`
 	/// while none does: a live join past it waits for an answer of its own.
 	pub(super) latest: Option<Latest>,
+	/// The live edge when [`Self::latest`] was last answered, `None` for a track with no group
+	/// then: where a live join that waited for that answer starts.
+	pub(super) latest_from: Option<u64>,
 	/// Whether the copy's wire names every start: a lite-07 publisher tells each with a group,
 	/// its GROUP_END, a skip, a drop, or the track's end, so no gap is given up for its age.
 	/// Another copy gives up a gap once its grace passes, as nothing else may ever name it.

@@ -59,6 +59,25 @@ fn subscribe_to(consumer: track::Consumer, max_delay: Duration) -> track::Subscr
 	consumer.subscribe(subscription).now_or_never().unwrap().unwrap()
 }
 
+/// Read as a wire publisher does, whose budget still sheds a group its reader fell behind on
+/// whatever it holds.
+fn session() -> Subscription {
+	Subscription {
+		session: true,
+		..Default::default()
+	}
+}
+
+fn subscribe_session(logical: &track::RouteProducer, max_delay: Duration) -> track::Subscriber {
+	let subscription = session().with_max(max_delay);
+	logical
+		.consume()
+		.subscribe(subscription)
+		.now_or_never()
+		.unwrap()
+		.unwrap()
+}
+
 /// A reader of every group from the oldest, as history: none goes stale.
 fn history(logical: &track::RouteProducer) -> track::Subscriber {
 	let all = Subscription::default().with_ranges([track::Range::ALL]);
@@ -865,7 +884,7 @@ async fn ordered_expiry_does_not_let_a_new_route_pass_the_old_one() {
 	let logical = logical(&routes);
 	let a = copy();
 	routes.serve(a.consume());
-	let mut sub = subscribe(&logical, Duration::from_millis(3));
+	let mut sub = subscribe_session(&logical, Duration::from_millis(3));
 	append(&a, 0);
 	assert_eq!(drain(&mut sub, true), [0]);
 	for key in 1..=512 {
@@ -888,10 +907,9 @@ fn a_front_reader_counts_the_groups_its_budget_skips() {
 		let logical = logical(&routes);
 		let a = copy();
 		routes.serve(a.consume());
-		let mut sub = subscribe_to(
-			if routed { logical.consume() } else { a.consume() },
-			Duration::from_secs(1),
-		);
+		let consumer = if routed { logical.consume() } else { a.consume() };
+		let subscribing = consumer.subscribe(session().with_max(Duration::from_secs(1)));
+		let mut sub = subscribing.now_or_never().unwrap().unwrap();
 		for second in 0..4 {
 			append(&a, second * 1000);
 		}
@@ -3156,7 +3174,7 @@ async fn a_held_header_ages_out_while_the_reader_takes_newer_groups() {
 	let a = copy();
 	routes.serve(a.consume());
 	let budget = Duration::from_secs(2);
-	let mut sub = subscribe(&logical, budget);
+	let mut sub = subscribe_session(&logical, budget);
 	write(&a, 0);
 	assert_eq!(drain(&mut sub, false), [0]);
 	// Only the header of group 1 arrives through `a`, which raises the switch's boundary to it.
@@ -3188,7 +3206,7 @@ async fn a_held_header_ages_out_while_the_reader_pauses() {
 	let logical = logical(&routes);
 	let a = copy();
 	routes.serve(a.consume());
-	let mut sub = subscribe(&logical, Duration::from_secs(2));
+	let mut sub = subscribe_session(&logical, Duration::from_secs(2));
 	write(&a, 0);
 	assert_eq!(drain(&mut sub, false), [0]);
 	let _header = a.create_empty(group::Info { start: 1 }).unwrap();
@@ -3226,6 +3244,95 @@ async fn a_held_header_ages_out_past_a_fetched_group() {
 	assert_eq!(drain(&mut sub, false), [3]);
 }
 
+/// A group the serving copy holds whole takes no waiting, however old the header of it a
+/// replaced copy stopped at.
+#[kio::test]
+async fn a_group_the_serving_copy_holds_outlives_the_budget() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = copy();
+	routes.serve(a.consume());
+	let mut sub = subscribe(&logical, Duration::from_secs(2));
+	write(&a, 0);
+	assert_eq!(drain(&mut sub, false), [0]);
+	let _header = a.create_empty(group::Info { start: 1 }).unwrap();
+
+	let b = copy();
+	routes.serve(b.consume());
+	write(&b, 1);
+	write(&b, 2);
+	kio::clock::sleep(Duration::from_secs(3)).await;
+	assert_eq!(drain(&mut sub, false), [2, 1]);
+}
+
+/// Groups buffered on a copy a switch replaced are delivered after it, however long the reader
+/// pauses and whether or not the serving copy ran out meanwhile.
+#[kio::test]
+async fn a_replaced_copys_buffered_groups_outlive_the_budget() {
+	for (ends, held) in [(false, 1), (true, 1), (false, 3), (true, 3)] {
+		for ordered in [false, true] {
+			let routes = Producer::new();
+			let logical = logical(&routes);
+			let a = copy();
+			routes.serve(a.consume());
+			let mut sub = subscribe(&logical, Duration::ZERO);
+			write(&a, 0);
+			assert_eq!(drain(&mut sub, ordered), [0]);
+			for key in 1..=held {
+				write(&a, key);
+			}
+			let b = copy();
+			routes.serve(b.consume());
+			assert!(sub.poll_drop(&fresh()).is_pending());
+			write(&b, 4);
+			let _finished = ends.then(|| b.finish().unwrap());
+			// A reader may watch what it lost while it pauses its reads.
+			for _ in 0..3 {
+				kio::clock::sleep(Duration::from_secs(1)).await;
+				let _ = sub.poll_drop(&fresh());
+			}
+			let mut want: Vec<u64> = (1..=held).chain([4]).collect();
+			if !ordered {
+				want.reverse();
+			}
+			assert_eq!(
+				drain(&mut sub, ordered),
+				want,
+				"ends {ends}, held {held}, ordered {ordered}"
+			);
+		}
+	}
+}
+
+/// A replaced copy holds a paused reader's last group for as long as the publisher keeps it, and is
+/// then let go though the group was never read. Mirrors JS
+/// `a replaced copy's last group is let go past the max age`.
+#[kio::test]
+async fn a_replaced_copys_last_group_is_let_go_past_the_max_age() {
+	let routes = Producer::new();
+	let info = crate::track::Info::timed().with_max_age(Some(Duration::from_secs(2)));
+	let logical =
+		track::RouteRequest::new(Arc::new(broadcast::Info::default()), "video", routes.consume()).accept(info.clone());
+	let copy = || track::Producer::new(Arc::new(broadcast::Info::default()), "video", info.clone());
+	let a = copy();
+	routes.serve(a.consume());
+	let mut sub = subscribe(&logical, Duration::ZERO);
+	write(&a, 0);
+	assert_eq!(drain(&mut sub, false), [0]);
+	write(&a, 1);
+	let b = copy();
+	routes.serve(b.consume());
+	assert!(sub.poll_drop(&fresh()).is_pending());
+	write(&b, 4);
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	let _ = sub.poll_drop(&fresh());
+	assert!(a.subscription().is_some(), "1 is still to be read");
+	kio::clock::sleep(Duration::from_secs(2)).await;
+	let _ = sub.poll_drop(&fresh());
+	assert!(a.subscription().is_none(), "the publisher keeps 1 no longer");
+	assert_eq!(drain(&mut sub, false), [4]);
+}
+
 /// The successor's arrival is on the serving track behind the inner front.
 #[kio::test]
 async fn a_held_header_ages_out_behind_a_nested_front() {
@@ -3256,7 +3363,7 @@ fn a_held_header_ages_out_by_presentation_time() {
 	let logical = logical(&routes);
 	let a = copy();
 	routes.serve(a.consume());
-	let mut sub = subscribe(&logical, Duration::from_secs(2));
+	let mut sub = subscribe_session(&logical, Duration::from_secs(2));
 	write(&a, 0);
 	assert_eq!(drain(&mut sub, false), [0]);
 	let _header = a.create_empty(group::Info { start: 1 }).unwrap();
@@ -5938,7 +6045,7 @@ fn a_range_added_behind_a_caught_up_resumed_read_hands_out_what_arrives_later() 
 	assert_eq!(drain(&mut sub, false), [5]);
 	write(&a, 6);
 	write(&a, 7);
-	assert_eq!(drain(&mut sub, false), [7]);
+	assert_eq!(drain(&mut sub, false), [7, 6]);
 	sub.edit(track::Edit {
 		placed: Default::default(),
 		retire: Vec::new(),
@@ -7301,7 +7408,7 @@ fn a_placed_live_join_keeps_its_place_once_the_change_log_overflows() {
 			};
 			preferences.edit(add).unwrap();
 		}
-		assert_eq!((next(&mut sub), sub.floor()), (20, Some(10)), "{left:?}");
+		assert_eq!((next(&mut sub), sub.floor()), (11, Some(10)), "{left:?}");
 	}
 }
 
@@ -9103,7 +9210,11 @@ async fn a_replaced_copys_unread_late_groups_outlive_the_serving_copys_stale_ver
 		let a = copy();
 		routes.serve(a.consume());
 		let budget = Duration::from_secs(1);
-		let mut sub = subscribe_to(if routed { logical.consume() } else { a.consume() }, budget);
+		let mut sub = {
+			let consumer = if routed { logical.consume() } else { a.consume() };
+			let subscribing = consumer.subscribe(session().with_max(budget));
+			subscribing.now_or_never().unwrap().unwrap()
+		};
 		write(&a, 0);
 		write(&a, 5);
 		// Held, so the replaced copy stays subscribed.
@@ -9147,7 +9258,11 @@ async fn a_widened_budget_reads_late_groups_landing_on_an_expired_copy_past_a_ha
 		let logical = logical(&routes);
 		let a = copy();
 		routes.serve(a.consume());
-		let mut sub = subscribe_to(if routed { logical.consume() } else { a.consume() }, ms(1000));
+		let mut sub = {
+			let consumer = if routed { logical.consume() } else { a.consume() };
+			let subscribing = consumer.subscribe(session().with_max(ms(1000)));
+			subscribing.now_or_never().unwrap().unwrap()
+		};
 		write(&a, 0);
 		write(&a, 5);
 		// Held, so the replaced copy stays subscribed once it expires.
@@ -9188,7 +9303,7 @@ async fn a_widening_reopens_a_skip_after_the_route_leaves() {
 		let a = copy();
 		inner_routes.serve(a.consume());
 		routes.serve(if nested { inner.consume() } else { a.consume() });
-		let mut sub = subscribe(&outer, Duration::from_secs(1));
+		let mut sub = subscribe_session(&outer, Duration::from_secs(1));
 		write(&a, 0);
 		assert_eq!(drain(&mut sub, false), [0]);
 		write(&a, 1);
@@ -9510,7 +9625,7 @@ async fn a_widened_budget_recovers_the_switch_boundary() {
 		} else {
 			routes.serve(a.consume());
 		}
-		let mut sub = subscribe(&outer, Duration::from_secs(1));
+		let mut sub = subscribe_session(&outer, Duration::from_secs(1));
 		write(&a, 0);
 		let held = recv(&mut sub);
 		assert_eq!(held.start, 0);
@@ -9551,7 +9666,11 @@ async fn a_widened_budget_reads_an_expired_copys_groups_past_a_hand_out() {
 		let logical = logical(&routes);
 		let a = copy();
 		routes.serve(a.consume());
-		let mut sub = subscribe_to(if routed { logical.consume() } else { a.consume() }, ms(1000));
+		let mut sub = {
+			let consumer = if routed { logical.consume() } else { a.consume() };
+			let subscribing = consumer.subscribe(session().with_max(ms(1000)));
+			subscribing.now_or_never().unwrap().unwrap()
+		};
 		write(&a, 0);
 		write(&a, 5);
 		// Held, so the replaced copy stays subscribed once it expires.
@@ -9602,7 +9721,7 @@ async fn an_expired_copy_past_its_max_age_bound_holds_back_no_gap() {
 		} else {
 			routes.serve(a.consume());
 		}
-		let mut sub = subscribe(&logical, ms(1000));
+		let mut sub = subscribe_session(&logical, ms(1000));
 		write(&a, 0);
 		write(&a, 5);
 		// Held, so the replaced copy stays subscribed once it expires.
@@ -9659,7 +9778,7 @@ async fn an_open_leased_boundary_group_does_not_pin_sparse_folding() {
 				routes.serve(a.consume());
 			}
 			write(&a, 0);
-			let mut sub = subscribe(&logical, ms(1000));
+			let mut sub = subscribe_session(&logical, ms(1000));
 			let _held = recv(&mut sub);
 			let mut open = a.create_empty(group::Info { start: 1 }).unwrap();
 			open.write_frame(Frame::new(ts(1), b"x".as_ref())).unwrap();
@@ -9709,7 +9828,7 @@ async fn a_widened_budget_reads_an_expired_copys_group_fresh_at_its_max_age() {
 		} else {
 			routes.serve(a.consume());
 		}
-		let mut sub = subscribe(&logical, ms(1000));
+		let mut sub = subscribe_session(&logical, ms(1000));
 		write(&a, 0);
 		write(&a, 5);
 		// Held, so the replaced copy stays subscribed once it expires.
@@ -10381,7 +10500,7 @@ fn front_reader() -> (crate::cache::Pool, impl Sized, track::Producer, track::Su
 	routes.serve(source.consume());
 	let sub = match logical
 		.consume()
-		.subscribe(Subscription::default().with_max(Duration::from_secs(1)))
+		.subscribe(session().with_max(Duration::from_secs(1)))
 		.poll_ok(&kio::Waiter::noop())
 	{
 		Poll::Ready(Ok(sub)) => sub,

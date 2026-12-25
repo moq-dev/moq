@@ -74,7 +74,7 @@ Each subscription specifies one or more **ranges** (live join, time range, or ol
 | **Priority** (`-128..127`, default `0`) | Higher priority gets bandwidth first. Put audio above video, and base layers above enhancements. |
 | **Order** | Send newest groups first for live playback (default), or oldest first for catch-up and recording. |
 | **Ranges** | Which groups to request: live join (default), a time/key range, or oldest history. See [Addressing by time](/concept/time-addressing). |
-| **Max** (live joins) | How far behind the live edge a group is still worth delivering, which also decides how far back the join starts. `0` (default) means live edge only; `None`/`null` defers to the publisher's max age. |
+| **Max** (live joins) | How far behind the live edge a group is still worth waiting for, which also decides how far back the join starts. A reader skips only to avoid blocking, never past data it already has. `0` (default) starts at the live edge and never waits behind a newer group; `None`/`null` defers to the publisher's max age. |
 
 For example, a video call might subscribe to:
 

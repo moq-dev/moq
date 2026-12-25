@@ -378,7 +378,8 @@ test("a default reader moves after two seconds even as stalled groups go stale",
 	await clock.advance(Duration.millis(959));
 	expect(await read()).toEqual([]);
 	await clock.advance(Duration.millis(1));
-	expect(await read()).toEqual(["2:2"]);
+	// The standby's route holds group 1 whole, both frames.
+	expect(await read()).toEqual(["2:2", "1:1", "1:1"]);
 	pricey.write(3n);
 	expect(await read()).toEqual(["3:3"]);
 });

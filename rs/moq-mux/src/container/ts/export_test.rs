@@ -8440,8 +8440,9 @@ async fn final_clock_slot(audio_ms: u64, stamp: Timestamp) -> Timestamp {
 async fn queued_clock_revisions_follow_the_exporters_freshness_budgets() {
 	for table_id in [0x70, 0x73] {
 		for (max_age, delay, omitted) in [
-			(None, Duration::ZERO, 2),
-			(None, Duration::from_millis(500), 1),
+			// The delay sheds none that landed since the export joined: only the track's max age does.
+			(None, Duration::ZERO, 0),
+			(None, Duration::from_millis(500), 0),
 			(None, Duration::from_secs(6), 0),
 			(Some(Duration::from_secs(6)), Duration::from_secs(6), 0),
 			(Some(Duration::from_millis(500)), Duration::from_secs(6), 1),

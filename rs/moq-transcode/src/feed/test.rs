@@ -125,6 +125,37 @@ async fn a_cold_start_never_decodes_below_its_join() {
 	}
 }
 
+/// A decoder that fell behind rejoins near the live edge rather than decoding every group that landed
+/// meanwhile: it passes over the ones superseded for longer than the budget.
+#[tokio::test(start_paused = true)]
+async fn an_overloaded_feed_passes_over_what_was_superseded() {
+	let source = moq_net::broadcast::Info::default().produce();
+	let track = source
+		.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
+		.unwrap();
+	// Just over a second each, at 30 fps.
+	const LONG: u64 = 31;
+	let group = |index: u64| {
+		let group = media_group(&track, Open::Append, frames(index * LONG, 2));
+		group.finish_at((index + 1) * LONG * FRAME).unwrap();
+	};
+	let feed = feed(&source);
+	let mut listener = feed.listen();
+	group(0);
+	assert_eq!(read_group(&mut listener).await, (0, 2, true));
+	tokio::time::advance(SUPERSEDED).await;
+	group(1);
+	assert_eq!(read_group(&mut listener).await, (LONG * FRAME, 2, true));
+
+	for index in 2..=6 {
+		group(index);
+	}
+	// Group 5 ends where the newest begins.
+	for index in [5, 6] {
+		assert_eq!(read_group(&mut listener).await, (index * LONG * FRAME, 2, true));
+	}
+}
+
 /// What the feed says around a source's groups, its frames left out.
 #[derive(Debug, PartialEq)]
 enum Seen {

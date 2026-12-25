@@ -248,7 +248,7 @@ impl Subscriptions {
 		Some(Subscription {
 			ranges,
 			feed,
-			history: false,
+			session: false,
 			resume,
 			placed,
 			cap,
@@ -340,7 +340,7 @@ impl Subscriptions {
 		Some(Subscription {
 			ranges: Vec::new(),
 			feed,
-			history: false,
+			session: false,
 			resume,
 			placed: BTreeMap::new(),
 			cap,
@@ -772,11 +772,14 @@ pub(in crate::model) struct Prefs {
 	restated: u64,
 	/// How these preferences count in the track's demand.
 	registration: Registration,
-	/// See [`Subscription::history`].
-	pub history: bool,
+	/// See [`Subscription::session`].
+	pub session: bool,
 	/// When the ranges were last given, on the track's pool clock: a group that arrived since
 	/// may answer them, however old it is. See [`Preferences::opened`].
 	opened: crate::clock::Instant,
+	/// The live edge when this subscription was made, if the track knew it: where its live joins
+	/// start, however long after a reader first reads.
+	pub edge: Option<u64>,
 }
 
 /// How a subscriber's preferences count in its track's demand.
@@ -784,7 +787,7 @@ pub(in crate::model) struct Prefs {
 enum Registration {
 	/// Counted until the subscriber leaves, whatever it changes to.
 	Joined,
-	/// A [history](Subscription::history) read counted until it is judged again once its
+	/// A [session](Subscription::session) read counted until it is judged again once its
 	/// track resolves (see [`Preferences::settle`]), since a track still requested holds
 	/// nothing to judge it by. Any change joins it for good.
 	Pending,
@@ -820,8 +823,9 @@ impl Prefs {
 			base: 0,
 			restated: 0,
 			registration: Registration::Apart,
-			history: value.history,
+			session: value.session,
 			opened: crate::clock::Instant::ZERO,
+			edge: None,
 		};
 		for (key, range) in (0..).zip(value.ranges) {
 			prefs.insert(key, (range, value.placed.get(&key).copied()));
@@ -829,11 +833,11 @@ impl Prefs {
 		prefs
 	}
 
-	/// Whether these preferences are a fetch: a [history](Subscription::history) read that
+	/// Whether these preferences are a fetch: a [session](Subscription::session) read that
 	/// names every group it reads, as [`Subscription::exact_bounded`] judges. Counted as the
 	/// ranges change, so a change costs only the ranges it names.
 	pub(in crate::model) fn fetches(&self) -> bool {
-		self.history && !self.feed && self.inexact == 0 && self.named > 0
+		self.session && !self.feed && self.inexact == 0 && self.named > 0
 	}
 
 	/// These preferences as a [`Subscription`], its ranges in key order. Costs every range.
@@ -841,7 +845,7 @@ impl Prefs {
 		Subscription {
 			ranges: self.ranges.values().copied().collect(),
 			feed: self.feed,
-			history: self.history,
+			session: self.session,
 			resume: self.resume,
 			placed: self.placed_by_index(),
 			cap: self.cap,
@@ -1076,14 +1080,14 @@ impl Registration {
 }
 
 impl Preferences {
-	/// Join the track's demand with `value`, unless it is a [history](Subscription::history)
+	/// Join the track's demand with `value`, unless it is a [session](Subscription::session)
 	/// read of what the track already reached. One on a track still requested joins until
 	/// the track resolves: see [`Self::settle`].
 	pub(super) fn register(
 		state: Backend<kio::Ref<'_, TrackState>, kio::Ref<'_, RoutedState>>,
 		value: Subscription,
 	) -> Self {
-		let shaped = value.history && value.exact_bounded();
+		let shaped = value.session && value.exact_bounded();
 		let (subscriptions, pool, opened) = dispatch!(&state, |guard| {
 			let pool = guard.cache.pool();
 			(
@@ -1092,9 +1096,9 @@ impl Preferences {
 				pool.now_wall(),
 			)
 		});
-		let (reached, routes) = match &state {
-			Backend::Cached(copy) => (shaped && copy.reached(&value), None),
-			Backend::Routed(front) => (false, shaped.then(|| front.data.clone())),
+		let (reached, routes, edge) = match &state {
+			Backend::Cached(copy) => (shaped && copy.reached(&value), None, copy.known_edge()),
+			Backend::Routed(front) => (false, shaped.then(|| front.data.clone()), None),
 		};
 		// Never take a serving copy's lock under the front's.
 		drop(state);
@@ -1103,7 +1107,7 @@ impl Preferences {
 				.and_then(|routes| routes.serving())
 				.is_some_and(|copy| copy.reached(&value));
 		let mut value = Prefs::new(value);
-		value.opened = opened;
+		(value.opened, value.edge) = (opened, edge);
 		if let Some(subs) = subscriptions.as_ref().filter(|_| !reached) {
 			let ranges = value.held();
 			let mut wakes = subs.lock().replace(None, Some(value.contribution()), (&[], &ranges));
@@ -1131,6 +1135,10 @@ impl Preferences {
 		};
 		let moved = Self::register(Backend::Cached(copy.read()), value);
 		let _ = moved.rekey(keys);
+		// Made before that track was, so before every group it has.
+		if let Ok(mut value) = moved.0.value.write() {
+			value.edge = None;
+		}
 		moved
 	}
 

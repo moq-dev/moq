@@ -1820,7 +1820,7 @@ async fn a_history_fill_stops_at_the_cut() {
 	let mut read = crate::track::Subscription::default()
 		.with_ranges([crate::track::Range::groups(0..=1_000_000).with_order(crate::track::Order::Ascending)]);
 	read.placed.insert(0, 0);
-	read.history = true;
+	read.session = true;
 	let mut reader = consumer.track("video").unwrap().subscribe(read).await.unwrap();
 	assert_eq!(reader.recv_group().await.unwrap().unwrap().start, 2);
 	assert!(reader.recv_group().now_or_never().is_none(), "waits on its history");
@@ -1851,7 +1851,7 @@ async fn a_fill_asked_live_stops_wanting_past_the_cut() {
 	let mut read = crate::track::Subscription::default()
 		.with_ranges([crate::track::Range::groups(3..=1_000_000).with_order(crate::track::Order::Ascending)]);
 	read.placed.insert(0, 3);
-	read.history = true;
+	read.session = true;
 	let mut reader = consumer.track("video").unwrap().subscribe(read).await.unwrap();
 	assert!(
 		reader.recv_group().now_or_never().is_none(),

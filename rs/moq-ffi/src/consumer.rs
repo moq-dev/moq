@@ -36,9 +36,10 @@ pub struct MoqDelay {
 	/// null too. A range with a start ignores it, and a missing group is given up by `max` alone. An
 	/// audio decoder refuses a `min` beyond the track's max age.
 	pub min: Option<Duration>,
-	/// How far a non-latest group may fall behind the live edge before it is skipped, and how
+	/// How far a non-latest group may fall behind the live edge before a read stops waiting for it
+	/// (one already here is still returned, though a media reader passes over it too), and how
 	/// far newer media may run past a missing group before it is given up, or null for no
-	/// subscriber limit, leaving the publisher's max age alone to bound it. `0` skips immediately;
+	/// subscriber limit, leaving the publisher's max age alone to bound it. `0` never waits;
 	/// a larger value tolerates that much reordering. With no range start and no `min`,
 	/// the subscription starts this far behind live, or at the oldest cached group if `max`
 	/// is also null.
@@ -75,7 +76,7 @@ impl From<moq_mux::container::Delay> for MoqDelay {
 #[derive(Clone, uniffi::Record)]
 pub struct MoqSubscription {
 	/// How far behind the live edge this subscriber plays: where a range with no start begins,
-	/// and how late a non-latest group may fall before it is skipped.
+	/// and how late a non-latest group may fall before a read stops waiting for it.
 	pub delay: MoqDelay,
 	/// The spans of the track to deliver, or null for one range with no start, which `delay`
 	/// places: a live join `delay.min` behind the live edge, or everything `delay.max` still
@@ -89,8 +90,8 @@ pub struct MoqSubscription {
 	pub ranges: Option<Vec<MoqRange>>,
 }
 
-/// A subscription with moq-net's defaults, which starts at the newest group and skips a
-/// superseded group at once.
+/// A subscription with moq-net's defaults, which starts at the newest group and never waits on a
+/// superseded one.
 ///
 /// A null subscription argument means the same; build from this one to change a field.
 #[uniffi::export]
@@ -792,8 +793,10 @@ impl MoqTrackConsumer {
 	/// Groups are returned as they arrive on the wire, which may be out of start
 	/// order (e.g. if a later group lands before an earlier one on a separate stream).
 	/// Of the groups already held, it returns them in the subscription's group order:
-	/// newest first unless the subscription asks ascending. One that drifts further behind the live edge than the subscription's `delay.max`
-	/// is skipped, or ends its pending read if already returned; raise it to keep stalled groups.
+	/// newest first unless the subscription asks ascending. A read
+	/// never waits on a group that drifted further behind the live edge than the subscription's
+	/// `delay.max`: one still missing or empty is skipped, and one already returned ends its
+	/// pending read. Raise it to keep stalled groups.
 	///
 	/// The first call commits this track to arrival order: start-order reads
 	/// ([`Self::next_group`], [`Self::read_frame`]) fail with

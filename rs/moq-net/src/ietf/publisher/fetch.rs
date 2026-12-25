@@ -617,7 +617,7 @@ impl FindLast {
 		// Only keys past the newest group held can hold a newer one.
 		let from = newest.as_ref().map_or(start, |(key, _)| key + 1);
 		let subscription = track::Subscription {
-			history: true,
+			session: true,
 			placed: [(0, from)].into(),
 			ranges: vec![track::Range {
 				start: track::Start::Time(from),
@@ -818,7 +818,7 @@ impl RangeSource {
 			return Err(Error::Stream(StreamError::NotSupported));
 		}
 		let subscription = track::Subscription {
-			history: true,
+			session: true,
 			placed: [(0, groups.start)].into(),
 			ranges: vec![track::Range {
 				start: track::Start::Time(groups.start),

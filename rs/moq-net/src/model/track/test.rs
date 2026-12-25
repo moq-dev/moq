@@ -49,6 +49,20 @@ fn track_producer(name: impl Into<Arc<str>>, info: impl Into<Option<Info>>) -> P
 	Producer::new(Arc::new(broadcast::Info::default()), name, info)
 }
 
+/// Read as a wire publisher does, whose budget still sheds a group its reader fell behind on
+/// whatever it holds.
+fn as_session(subscription: Subscription) -> Subscription {
+	Subscription {
+		session: true,
+		..subscription
+	}
+}
+
+/// [`as_session`] of the default subscription.
+fn session() -> Subscription {
+	as_session(Subscription::default())
+}
+
 /// A group a cursor admits is owed to it before the cursor picks it up, and to nobody once
 /// the cursor took it and let it go.
 #[test]
@@ -1724,7 +1738,7 @@ fn a_live_join_measures_from_groups_still_held() {
 #[test]
 fn an_update_reaches_a_join_not_yet_started() {
 	let mut producer = track_producer("test", Info::timed());
-	let mut reader = producer.subscribe(within(Duration::from_secs(1), None));
+	let mut reader = producer.subscribe(as_session(within(Duration::from_secs(1), None)));
 	assert_eq!(ready_groups(&mut reader), Vec::<u64>::new());
 	reader.update(within(Duration::from_secs(2), None)).unwrap();
 	for _ in (0..=5000).step_by(500) {
@@ -3205,7 +3219,7 @@ fn an_ended_track_judges_by_a_successor_it_expired_in_place() {
 fn a_run_of_empty_groups_ages_out_by_wall_clock() {
 	const RUN: u64 = 1000;
 	let mut producer = track_producer("test", Info::timed());
-	let budget = Subscription::default().with_max(Duration::from_secs(1));
+	let budget = session().with_max(Duration::from_secs(1));
 	let mut subscriber = producer.subscribe(budget.clone());
 	append_at(&mut producer, 0);
 	let mut open = Vec::new();
@@ -4103,20 +4117,97 @@ fn real_time_skips_a_backlog_to_the_live_edge() {
 	assert_eq!(drain(&mut subscriber), vec![5]);
 }
 
+/// A caught-up reader who pauses gets the whole backlog that landed meanwhile: skipping any of
+/// it would save no waiting. Either order, with groups landing out of order too.
 #[test]
 #[cfg(feature = "async")]
-fn real_time_skips_a_backlog_after_catching_up() {
+fn a_paused_reader_gets_every_group_that_landed_meanwhile() {
+	for (order, want) in [
+		(Order::Descending, vec![5, 4, 3, 2, 1]),
+		(Order::Ascending, vec![1, 2, 3, 4, 5]),
+	] {
+		let mut producer = track_producer("test", Info::timed());
+		append_at(&mut producer, 0);
+		let mut subscriber = producer.subscribe(Subscription::default().ordered(order));
+		assert_eq!(drain(&mut subscriber), vec![0]);
+		for second in 1..6 {
+			append_at(&mut producer, second * 1000);
+		}
+		let _finished = producer.finish().unwrap();
+		for key in want {
+			let mut group = subscriber.recv_group().now_or_never().unwrap().unwrap().unwrap();
+			assert_eq!(group.start, key, "{order:?}");
+			assert!(group.read_frame().now_or_never().unwrap().unwrap().is_some());
+			assert!(group.read_frame().now_or_never().unwrap().unwrap().is_none(), "whole");
+		}
+		assert!(subscriber.recv_group().now_or_never().unwrap().unwrap().is_none());
+	}
+}
+
+/// A wire publisher's budget still sheds the backlog its peer fell behind on.
+#[test]
+#[cfg(feature = "async")]
+fn a_session_sheds_a_backlog_after_catching_up() {
 	let mut producer = track_producer("test", Info::timed());
 	append_at(&mut producer, 0);
-	let mut subscriber = producer.subscribe(None);
+	let mut subscriber = producer.subscribe(session());
 	assert_eq!(drain(&mut subscriber), vec![0]);
-
-	// Catch-up is a subscriber state, not a startup-only choice. A reader can pause
-	// between groups and still needs to shed the backlog that accumulated meanwhile.
 	for second in 1..6 {
 		append_at(&mut producer, second * 1000);
 	}
 	assert_eq!(drain(&mut subscriber), vec![5]);
+}
+
+/// An overtaken group is given up only where its reader would wait: one with nothing yet is
+/// skipped, and one cut short of its end is read as far as it goes, then lost.
+#[test]
+#[cfg(feature = "async")]
+fn an_overtaken_group_is_read_until_it_would_block() {
+	for order in [Order::Descending, Order::Ascending] {
+		let mut producer = track_producer("test", Info::timed());
+		let mut subscriber = producer.subscribe(Subscription::default().ordered(order));
+		let _empty = producer.create_empty(group::Info { start: 0 }).unwrap();
+		let mut partial = producer.create_empty(group::Info { start: 1 }).unwrap();
+		for at in [1, 2] {
+			partial
+				.write_frame(Frame::new(Timestamp::from_millis(at).unwrap(), &b"x"[..]))
+				.unwrap();
+		}
+		append_at(&mut producer, 1000);
+
+		let mut got = Vec::new();
+		while let Some(Ok(Some(mut group))) = subscriber.recv_group().now_or_never() {
+			let mut frames = 0;
+			let end = loop {
+				match group.read_frame().now_or_never().expect("never blocks") {
+					Ok(Some(_)) => frames += 1,
+					Ok(None) => break None,
+					Err(err) => break Some(err),
+				}
+			};
+			assert_eq!(
+				matches!(end, Some(Error::Stream(StreamError::Old))),
+				group.start == 1,
+				"{order:?}"
+			);
+			got.push((group.start, frames));
+		}
+		got.sort();
+		assert_eq!(got, [(1, 2), (2, 1)], "{order:?}");
+	}
+}
+
+/// The publisher's max age bounds what a reader gets whatever it takes to read it.
+#[test]
+#[cfg(feature = "async")]
+fn the_publishers_max_age_sheds_a_buffered_group() {
+	let mut producer = track_producer("test", Info::timed().with_max_age(Duration::from_millis(1500)));
+	let mut subscriber = producer.subscribe(None);
+	for second in 0..5 {
+		append_at(&mut producer, second * 1000);
+	}
+	// Group 2 may present until group 3 starts, a second behind the edge.
+	assert_eq!(drain(&mut subscriber), vec![4, 3, 2]);
 }
 
 #[test]
@@ -4127,11 +4218,7 @@ fn a_newer_edge_changes_an_active_catch_up() {
 		append_at(&mut producer, second * 1000);
 	}
 	// Oldest first, so the catch-up starts behind the edge.
-	let mut subscriber = producer.subscribe(
-		Subscription::default()
-			.with_max(Duration::from_secs(1))
-			.ordered(Order::Ascending),
-	);
+	let mut subscriber = producer.subscribe(session().with_max(Duration::from_secs(1)).ordered(Order::Ascending));
 	assert_eq!(
 		subscriber.recv_group().now_or_never().unwrap().unwrap().unwrap().start,
 		3
@@ -4158,11 +4245,7 @@ fn a_growing_edge_changes_an_active_catch_up() {
 	.unwrap();
 
 	// Oldest first, so the catch-up starts behind the edge.
-	let mut subscriber = producer.subscribe(
-		Subscription::default()
-			.with_max(Duration::from_secs(2))
-			.ordered(Order::Ascending),
-	);
+	let mut subscriber = producer.subscribe(session().with_max(Duration::from_secs(2)).ordered(Order::Ascending));
 	assert_eq!(
 		subscriber.recv_group().now_or_never().unwrap().unwrap().unwrap().start,
 		0
@@ -5168,7 +5251,7 @@ fn given_back_group_waits_for_each_returning_reader() {
 #[cfg(feature = "async")]
 fn a_group_an_arrival_read_skips_as_stale_stops_pacing() {
 	let producer = received_producer(Info::timed());
-	let mut reader = producer.subscribe(Subscription::default().with_max(Duration::from_millis(500)));
+	let mut reader = producer.subscribe(session().with_max(Duration::from_millis(500)));
 	let mut zero = producer.create_empty(group::Info { start: 0 }).unwrap();
 	for _ in 0..2 {
 		zero.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), &b"x"[..]))
@@ -6564,7 +6647,7 @@ fn a_sealed_copys_largest_ends_once_no_join_asks_for_its_tail() {
 }
 
 /// Until the final group's first frame, nothing says the groups below it are too old for the
-/// join, so none is delivered.
+/// join, so none is delivered. The one just below may then reach right up to it. Mirrors JS.
 #[test]
 #[cfg(feature = "async")]
 fn a_sealed_copy_holds_a_live_join_until_its_final_group_starts() {
@@ -6578,7 +6661,57 @@ fn a_sealed_copy_holds_a_live_join_until_its_final_group_starts() {
 	assert!(reader.poll_recv_group(&noop).is_pending(), "no frame measures 2000 yet");
 	last.write_frame(Frame::new(last.key_time(), &b"x"[..])).unwrap();
 	last.finish().unwrap();
-	assert_eq!(drain_groups(&mut reader), [8000]);
+	assert_eq!(drain_groups(&mut reader), [8000, 2000]);
+}
+
+/// A live join on an ended copy starts at the final group its upstream names, not at the edge an
+/// earlier answer named, below which it would report history it never asked for as given up. Mirrors
+/// JS `a late live join on a sealed copy starts at its final group`.
+#[test]
+#[cfg(feature = "async")]
+fn a_late_live_join_on_a_sealed_copy_starts_at_its_final_group() {
+	for updated in [false, true] {
+		for ordered in [false, true] {
+			let producer = track_producer("test", Info::timed().with_max_age(None));
+			producer.received();
+			producer.anchored();
+			producer.await_edge();
+			let _requests = producer.requests();
+			write_group(&producer, 0);
+			producer.report_latest(Some(crate::track::Latest { through: None }));
+			for key in [3000, 4000, 5000] {
+				write_group(&producer, key);
+			}
+			seal(&producer);
+			let noop = kio::Waiter::noop();
+			let latest = Subscription::default().with_ranges([Range::from(Start::LATEST)]);
+			let mut reader = match updated {
+				true => producer.subscribe(
+					Subscription::default().with_ranges([Range::from(Start::Time(5000)).with_end(Some(5000))]),
+				),
+				false => producer.subscribe(latest.clone()),
+			};
+			if updated {
+				reader.update(latest).unwrap();
+			}
+			let read = |reader: &mut Subscriber| match ordered {
+				true => reader.poll_next_group(&noop),
+				false => reader.poll_recv_group(&noop),
+			};
+			assert!(read(&mut reader).is_pending());
+			let mut last = producer.create_empty(group::Info { start: 8000 }).unwrap();
+			last.write_frame(Frame::new(last.key_time(), &b"x"[..])).unwrap();
+			last.finish().unwrap();
+			assert!(matches!(read(&mut reader), Poll::Ready(Ok(Some(group))) if group.start == 8000));
+			assert!(matches!(read(&mut reader), Poll::Ready(Ok(None))));
+			let start = reader.resolved_keys([0])[0].map(|range| range.start);
+			assert_eq!(start, Some(8000), "updated {updated}, ordered {ordered}");
+			assert!(
+				reader.poll_drop(&noop).is_pending(),
+				"updated {updated}, ordered {ordered}"
+			);
+		}
+	}
 }
 
 /// A fetched slice of the final group names it, but a live join reads it whole.
@@ -8342,7 +8475,7 @@ fn a_long_group_is_stale_once_its_successor_falls_behind() {
 fn a_frameless_successor_leaves_the_next_started_group_as_the_bound() {
 	let mut producer = track_producer("test", Info::timed());
 	// Any budget, so only media time judges: the wall clock stands still here.
-	let mut subscriber = producer.subscribe(Subscription::default().with_max(Duration::from_millis(500)));
+	let mut subscriber = producer.subscribe(session().with_max(Duration::from_millis(500)));
 
 	append_at(&mut producer, 0); // seq 0
 	let _writer_1 = producer.append_next().unwrap(); // seq 1 stalls before its first frame
@@ -8522,7 +8655,7 @@ fn ordered_expiry_catches_a_moving_edge() {
 	for _ in 0..512 {
 		append_frozen(&mut producer);
 	}
-	let mut reader = producer.subscribe(superseding(None)).ordered();
+	let mut reader = producer.subscribe(as_session(superseding(None))).ordered();
 	let (woke, waiter) = Flag::waiter();
 	let mut latest = 511;
 	loop {
@@ -12758,7 +12891,7 @@ fn a_media_time_gap_is_returned_before_its_successor() {
 fn every_owed_run_passed_on_media_time_is_one_gap() {
 	let producer = received_producer(Info::timed());
 	let mut ordered = producer
-		.subscribe(Subscription::default().with_max(Duration::from_millis(500)))
+		.subscribe(session().with_max(Duration::from_millis(500)))
 		.ordered();
 	put(&producer, 0, Some(0));
 	assert_eq!(items(&mut ordered), ["group 0", "pending"]);
@@ -19180,9 +19313,19 @@ fn filled_groups_are_read_in_the_readers_order() {
 #[test]
 #[cfg(feature = "async")]
 fn a_stalled_fill_goes_stale_under_the_readers_budget() {
+	for shed in [true, false] {
+		stalled_fill_goes_stale(shed);
+	}
+}
+
+#[cfg(feature = "async")]
+fn stalled_fill_goes_stale(shed: bool) {
 	let mut producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
-	let mut subscriber = producer.subscribe(within(Duration::from_secs(30), None));
+	let mut subscriber = producer.subscribe(Subscription {
+		session: shed,
+		..within(Duration::from_secs(30), None)
+	});
 	producer.start_at(2).unwrap();
 	write_group(&producer, 2);
 	write_group(&producer, 3);
@@ -19200,9 +19343,15 @@ fn a_stalled_fill_goes_stale_under_the_readers_budget() {
 	elapse(&producer, Duration::from_secs(29));
 	assert_eq!(next(&mut subscriber), None, "still within the budget");
 	elapse(&producer, Duration::from_secs(2));
-	// Group 2 is as stale as the groups below it, superseded by group 3 as long ago.
+	// Group 2 is as stale as the groups below it, superseded by group 3 as long ago, but it
+	// takes no waiting, so only a session sheds it.
+	if !shed {
+		assert_eq!(next(&mut subscriber), Some(2));
+	}
 	assert_eq!(next(&mut subscriber), Some(3));
-	assert_eq!(drained_drops(&mut subscriber), [(0, 2)]);
+	if shed {
+		assert_eq!(drained_drops(&mut subscriber), [(0, 2)]);
+	}
 	assert_eq!(fill.wanted(), None, "nobody waits on the stale fill");
 }
 
@@ -19903,7 +20052,7 @@ fn unordered_history_uses_the_answered_budget() {
 	write_group(&producer, 2);
 	write_group(&producer, 11);
 	let history = Range::from(Start::Time(5)).with_end(7);
-	let mut subscription = Subscription::default()
+	let mut subscription = session()
 		.with_ranges([Range::from(Start::LATEST), history])
 		.ordered(Order::Ascending);
 	subscription.placed = [(0, 0)].into();
@@ -20993,7 +21142,7 @@ fn a_stale_filled_group_is_written_off_before_the_newest_goes_out() {
 	let budget = Duration::from_millis(100);
 	let producer = track_producer("test", None);
 	let dynamic = producer.requests();
-	let mut subscriber = producer.subscribe(Subscription::default().with_max(budget));
+	let mut subscriber = producer.subscribe(session().with_max(budget));
 	let write = |key: u64| {
 		let mut group = producer.create_empty(group::Info { start: key }).unwrap();
 		group
@@ -21314,8 +21463,7 @@ fn an_ordered_reader_asks_again_for_a_refill_evicted_while_it_waits_below() {
 #[cfg(feature = "async")]
 fn an_ordered_reader_asks_again_past_a_stale_refill() {
 	let budget = Duration::from_millis(50);
-	let mut both =
-		Subscription::default().with_ranges([Range::from(Start::live(Some(budget))), Range::from(Start::live(None))]);
+	let mut both = session().with_ranges([Range::from(Start::live(Some(budget))), Range::from(Start::live(None))]);
 	both.placed = [(0, 0), (1, 2)].into();
 	check_lapsed_refill(both, Some(budget));
 }
@@ -22973,7 +23121,7 @@ fn a_range_added_behind_a_caught_up_relay_read_hands_out_what_arrives_later() {
 	assert_eq!(drain_groups(&mut subscriber), [5]);
 	framed(&producer, 6, 1).finish().unwrap();
 	framed(&producer, 7, 1).finish().unwrap();
-	assert_eq!(drain_groups(&mut subscriber), [7]);
+	assert_eq!(drain_groups(&mut subscriber), [7, 6]);
 	assert!(subscriber.record().delivered.contains(3), "the budget folded the gap");
 	subscriber
 		.edit(Edit {
@@ -23006,7 +23154,7 @@ fn a_time_range_added_behind_a_caught_up_read_hands_out_the_group_it_looks_up() 
 	assert_eq!(drain_groups(&mut subscriber), [10]);
 	write_group(&producer, 11);
 	write_group(&producer, 12);
-	assert_eq!(drain_groups(&mut subscriber), [12]);
+	assert_eq!(drain_groups(&mut subscriber), [12, 11]);
 	assert!(subscriber.record().delivered.contains(5), "the budget folded the gap");
 	subscriber
 		.edit(Edit {
@@ -26043,6 +26191,25 @@ fn recovery_waits_for_a_successors_first_frame() {
 	assert_eq!(drain_groups(&mut reader), [1000]);
 }
 
+/// A finished group that landed since the reader joined waits on no successor's first frame: a
+/// default reader gets it however many newer ones overtook it.
+#[test]
+#[cfg(feature = "async")]
+fn a_landed_group_waits_on_no_successors_first_frame() {
+	let producer = track_producer("test", Info::timed());
+	producer.received();
+	let _requests = producer.requests();
+	let mut reader = producer.subscribe(None);
+	write_group(&producer, 1000);
+	assert_eq!(drain_groups(&mut reader), [1000]);
+	write_group(&producer, 2000);
+	let _pending = producer.create_empty(group::Info { start: 3000 }).unwrap();
+	write_group(&producer, 9000);
+	let mut read = drain_groups(&mut reader);
+	read.sort_unstable();
+	assert_eq!(read, [2000, 9000]);
+}
+
 /// A stale run that settled a reader is no verdict once the reader's budget widens past
 /// the one it was judged under: the wider reader asks a fill for it, as one that was
 /// always that wide does.
@@ -27805,7 +27972,7 @@ fn an_untimed_track_reads_time_anchors_as_keys() {
 #[cfg(feature = "async")]
 fn a_widened_budget_reoffers_what_it_skipped_as_stale() {
 	let mut producer = track_producer("test", Info::timed());
-	let narrow = Subscription::default().with_max(Duration::from_millis(1500));
+	let narrow = session().with_max(Duration::from_millis(1500));
 	let mut subscriber = producer.subscribe(narrow.clone());
 	append_at(&mut producer, 0);
 	assert_eq!(drain(&mut subscriber), vec![0]);
@@ -27830,7 +27997,7 @@ fn a_widened_budget_reoffers_what_it_skipped_as_stale() {
 #[cfg(feature = "async")]
 fn a_stale_skip_may_be_taken_only_once_the_budget_widens() {
 	let mut producer = track_producer("test", Info::timed());
-	let narrow = Subscription::default().with_max(Duration::from_millis(1500));
+	let narrow = session().with_max(Duration::from_millis(1500));
 	let mut subscriber = producer.subscribe(narrow.clone());
 	append_at(&mut producer, 0);
 	assert_eq!(drain(&mut subscriber), vec![0]);
@@ -27854,7 +28021,7 @@ fn a_stale_skip_may_be_taken_only_once_the_budget_widens() {
 #[cfg(feature = "async")]
 fn a_stale_skip_may_not_be_taken_once_its_successors_leave() {
 	let mut producer = track_producer("test", Info::timed());
-	let narrow = Subscription::default().with_max(Duration::from_millis(1500));
+	let narrow = session().with_max(Duration::from_millis(1500));
 	let mut subscriber = producer.subscribe(narrow.clone());
 	append_at(&mut producer, 0);
 	assert_eq!(drain(&mut subscriber), vec![0]);
@@ -27879,7 +28046,7 @@ fn a_widening_asks_again_for_a_lost_stale_skip() {
 	let read = |lost: bool, forgotten: bool| {
 		let mut producer = track_producer("test", Info::timed());
 		let requests = producer.requests();
-		let narrow = Subscription::default().with_max(Duration::from_millis(1500));
+		let narrow = session().with_max(Duration::from_millis(1500));
 		let mut subscriber = producer.subscribe(narrow.clone());
 		append_at(&mut producer, 0);
 		assert_eq!(drain(&mut subscriber), vec![0]);
@@ -27961,7 +28128,7 @@ fn an_ascending_widening_reoffers_lowest_first() {
 #[cfg(feature = "async")]
 fn a_partial_widening_keeps_the_older_skip_owed() {
 	let mut producer = track_producer("test", Info::timed());
-	let narrow = Subscription::default().with_max(Duration::from_millis(1500));
+	let narrow = session().with_max(Duration::from_millis(1500));
 	let mut subscriber = producer.subscribe(narrow.clone());
 	append_at(&mut producer, 0);
 	assert_eq!(drain(&mut subscriber), vec![0]);
@@ -28023,7 +28190,7 @@ fn skipped_runs(subscriber: &Subscriber) -> usize {
 #[cfg(feature = "async")]
 fn a_skipped_group_outlives_the_fold_of_its_neighbours() {
 	let mut producer = track_producer("test", Info::timed());
-	let narrow = Subscription::default().with_max(Duration::from_millis(1500));
+	let narrow = session().with_max(Duration::from_millis(1500));
 	let mut subscriber = producer.subscribe(narrow.clone());
 	append_at(&mut producer, 0);
 	assert_eq!(drain(&mut subscriber), vec![0]);
@@ -30648,7 +30815,7 @@ async fn a_fetch_asks_a_group_its_feed_dropped() {
 			producer.request_start(None).unwrap();
 		}
 		let mut fetch = producer.subscribe(Subscription {
-			history: true,
+			session: true,
 			placed: [(0, 1)].into(),
 			..Subscription::default().with_ranges([Range {
 				start: Start::Time(1),
@@ -30732,7 +30899,7 @@ async fn a_fetch_asks_a_group_its_feed_stops_covering() {
 		producer.report_largest(Position::group(2), false);
 		producer.set_fed(Fed::Groups(std::iter::once(0..3).collect()));
 		let mut fetch = producer.subscribe(Subscription {
-			history: true,
+			session: true,
 			placed: [(0, 1)].into(),
 			..Subscription::default().with_ranges([Range {
 				start: Start::Time(1),
@@ -30788,7 +30955,7 @@ async fn a_fetch_on_a_copy_that_reached_nothing_waits_for_its_subscription() {
 		}
 		producer.set_fed(Fed::none());
 		let mut fetch = producer.subscribe(Subscription {
-			history: true,
+			session: true,
 			placed: [(0, 0)].into(),
 			..Subscription::default().with_ranges([Range {
 				start: Start::Time(0),
@@ -30823,7 +30990,7 @@ async fn a_fetch_on_a_copy_that_reached_nothing_waits_for_its_subscription() {
 	let dynamic = producer.requests();
 	producer.set_fed(Fed::Groups(std::iter::once(5..u64::MAX).collect()));
 	let mut fetch = producer.subscribe(Subscription {
-		history: true,
+		session: true,
 		placed: [(0, 0)].into(),
 		..Subscription::default().with_ranges([Range {
 			start: Start::Time(0),
@@ -30863,7 +31030,7 @@ fn an_unfed_copy_serves_a_bounded_read_from_its_cache() {
 fn a_bounded_read_retires_its_write_offs_as_it_advances() {
 	// Small enough that each round evicts the groups before it.
 	let (producer, _pool) = pooled_producer(1);
-	let mut reader = producer.subscribe(within(Duration::from_millis(10), 15).ordered(Order::Ascending));
+	let mut reader = producer.subscribe(as_session(within(Duration::from_millis(10), 15)).ordered(Order::Ascending));
 	for round in 0..8u64 {
 		// Group 2k+1 runs on past where group 2k could still present, so 2k is stale.
 		let at = 2_000 * round;
@@ -30896,7 +31063,7 @@ fn a_read_narrowed_past_a_stale_skip_ends() {
 	for evict in [false, true] {
 		let (producer, _pool) = pooled_producer(if evict { 1 } else { 1 << 40 });
 		let budget = Duration::from_millis(10);
-		let mut reader = producer.subscribe(within(budget, None).ordered(Order::Ascending));
+		let mut reader = producer.subscribe(as_session(within(budget, None)).ordered(Order::Ascending));
 		for (key, frames) in [(0u64, &[0u64][..]), (1, &[1_000, 1_100])] {
 			let mut group = producer.create_empty(key.into()).unwrap();
 			for at in frames {
@@ -31435,7 +31602,7 @@ async fn a_fetch_counts_as_requested_and_as_a_viewer_once_live() {
 			})
 	};
 	let fetch = || Subscription {
-		history: true,
+		session: true,
 		placed: [(0, 0)].into(),
 		..Subscription::default().with_ranges([Range {
 			start: Start::Time(0),

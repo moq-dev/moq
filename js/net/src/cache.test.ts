@@ -873,7 +873,7 @@ for (const [when, elapsed] of [
 			hooks.proveTrack(producer);
 			hooks.startTrack(producer, { start: 0n, resolved: true });
 			const requests = producer.requests();
-			const narrow = producer.subscribe(superseding());
+			const narrow = hooks.serves(producer.subscribe(superseding()));
 			hooks.dropTrackGroups(producer, 0n, 1n, staleHole(0));
 			hooks.createEmpty(producer, 1n).finish();
 			expect(hooks.tryDrop(narrow)).toMatchObject({ start: 0n, end: 1n, reason: "old" });

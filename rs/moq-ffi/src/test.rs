@@ -4298,7 +4298,14 @@ async fn stream_rung_is_funded_after_its_lower_and_resumes_at_a_keyframe() {
 	high.set_enabled(true).unwrap();
 	write(&[&delta, &keyframe(0x24), &delta, &delta]);
 	high_enabled(true).await;
-	assert!(next_frame().await.ends_with(&[0x24]), "resumed on another keyframe");
+	// What went out before the disable is read first, then the track resumes.
+	loop {
+		let frame = next_frame().await;
+		assert!(!frame.ends_with(&[0x23]), "the disabled rung's keyframe went out");
+		if frame.ends_with(&[0x24]) {
+			break;
+		}
+	}
 }
 
 /// A keyframe whose SPS names another level is a new decoder identity, so the track producer moves

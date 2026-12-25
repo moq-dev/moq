@@ -366,6 +366,7 @@ impl Reader {
 	pub(super) fn sync(&mut self, waiter: &kio::Waiter) {
 		// Learn before a swap or retention drops the only copy that knows the end.
 		self.learn_end(None);
+		self.learn_joined();
 		// Snapshot and re-arm together, including when a change was observed: another
 		// update must wake a reader that parks after applying this one.
 		let mut changed = None;
@@ -643,6 +644,7 @@ impl Reader {
 			resume,
 		};
 		let mut copy = Copy {
+			joined: self.mirrored.joined,
 			generation,
 			harvest,
 			sub: Copy::subscribe(&track, &self.mirrored, self.audience, span, &resolved),
@@ -691,6 +693,20 @@ impl Reader {
 			.filter_map(|handoff| Some((handoff.extent()?.frames_from_first()?, handoff)))
 			.max_by_key(|(frames, _)| *frames)
 			.map(|(frames, handoff)| (Position::new(key, frames), handoff))
+	}
+
+	/// Keep where the serving copy started the live joins, for the copies asked after it.
+	pub(super) fn learn_joined(&mut self) {
+		if let Some(Copy {
+			sub: Sub::Ready(sub), ..
+		}) = self.copies.last()
+		{
+			match sub.live_from() {
+				track::Joined::At(joined) => self.mirrored.joined = Some(joined),
+				track::Joined::Never => self.mirrored.joined = None,
+				track::Joined::Waiting(_) | track::Joined::Tail(_) => {}
+			}
+		}
 	}
 
 	/// One logical track has one end, whichever route first reports it.
@@ -1067,7 +1083,7 @@ impl Reader {
 			for copy in &self.copies {
 				// Only a copy `poll_first` still reads delivers: not ran out, failed, or past
 				// the budget.
-				if copy.done.is_some() || copy.lapsed(budget, waiter) {
+				if copy.done.is_some() || copy.is_spent(budget, start, delivered, waiter) {
 					continue;
 				}
 				// Nothing under where the copy starts goes out from it: the serving copy holds none.
@@ -1511,7 +1527,7 @@ impl Reader {
 		// What a drained or backfill copy holds is past the reader's budget a full budget after
 		// that started. A copy is let go as a whole, so it waits out the widest budget any group
 		// gets. Each group a switch's copy offers is judged on its own; see [`Self::superseded`].
-		if spent || copy.lapsed(widest, waiter) {
+		if spent || copy.is_spent(widest, self.groups.0, delivered, waiter) {
 			return None;
 		}
 		Some(ran_out)
@@ -2774,6 +2790,7 @@ impl Reader {
 			resume: None,
 		};
 		let mut copy = Copy {
+			joined: self.mirrored.joined,
 			generation,
 			harvest,
 			sub: Copy::subscribe(&track, &self.mirrored, self.audience, span, &resolved),

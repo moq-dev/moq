@@ -494,8 +494,8 @@
 			"stalled_share": 0,
 			"silence_share": 0,
 			"target_ms_p95": 223.2,
-			"av_lag_ms_p50": 2.1,
-			"av_lag_ms_p95": 8.2
+			"av_lag_ms_p50": 3,
+			"av_lag_ms_p95": 4.7
 		},
 		{
 			"runtime": "replay",

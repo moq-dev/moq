@@ -988,6 +988,40 @@ impl Subscriber {
 		self.reader().set_range(start, end, delivered)
 	}
 
+	/// See [`track::Subscriber::joined`].
+	pub(in super::super) fn live_from(&self) -> track::Joined {
+		let mut reader = self.reader();
+		reader.learn_joined();
+		(reader.mirrored.joined).map_or(track::Joined::Never, track::Joined::At)
+	}
+
+	/// See [`track::Subscriber::set_joined`].
+	pub(in super::super) fn set_joined(&mut self, joined: u64) {
+		let mut reader = self.reader();
+		reader.mirrored.joined = Some(joined);
+		for copy in &mut reader.copies {
+			copy.set_joined(joined);
+		}
+	}
+
+	/// See [`track::Subscriber::keeps`].
+	pub(in super::super) fn keeps(&self, key: u64) -> bool {
+		self.reader()
+			.copies
+			.iter()
+			.any(|copy| matches!(&copy.sub, Sub::Ready(sub) if sub.keeps(key)))
+	}
+
+	/// See [`track::Subscriber::newest_kept`].
+	pub(in super::super) fn newest_kept(&self, keys: std::ops::Range<u64>, delivered: &Delivered) -> Option<u64> {
+		let reader = self.reader();
+		let kept = reader.copies.iter().filter_map(|copy| match &copy.sub {
+			Sub::Ready(sub) => sub.newest_kept(keys.clone(), delivered),
+			Sub::Pending(_) => None,
+		});
+		kept.max()
+	}
+
 	/// Whether any subscribed copy still has a group matching `unread`.
 	pub(in super::super) fn has_unread_group(&self, unread: &track::Unread<'_>) -> bool {
 		self.reader().copies.iter().any(|copy| match &copy.sub {

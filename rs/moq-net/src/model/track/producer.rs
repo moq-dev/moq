@@ -1063,6 +1063,7 @@ impl Producer {
 		}
 		if let Ok(mut state) = self.modify() {
 			state.data.upstream.latest = latest;
+			state.data.upstream.latest_from = state.latest_live();
 		}
 	}
 
@@ -1593,10 +1594,10 @@ impl Producer {
 	/// The info is fixed at creation, so there's nothing to wait for (no
 	/// SUBSCRIBE_OK round trip). Pass `None` for [`Subscription::default`].
 	///
-	/// Reads only the groups the subscription's ranges cover. A group reached only through
-	/// live joins is skipped once the widest of their `max` convicts it, so the default
-	/// [`Start::LATEST`] delivers only the latest group; a history range delivers every group
-	/// it covers.
+	/// Reads only the groups the subscription's ranges cover. A live join delivers every group
+	/// that lands from where it started, and gives up one it would have to wait for once the
+	/// widest `max` convicts it, so the default [`Start::LATEST`] starts at the latest group and
+	/// never blocks behind a newer one; a history range delivers every group it covers.
 	pub fn subscribe(&self, subscription: impl Into<Option<Subscription>>) -> Subscriber {
 		let preferences = subscription.into().unwrap_or_default();
 

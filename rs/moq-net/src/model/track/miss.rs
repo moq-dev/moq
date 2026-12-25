@@ -65,7 +65,7 @@ pub(super) struct Bound {
 	/// The exclusive end.
 	pub end: u64,
 	/// Whether it reads only the groups it names, as a fetch does (see
-	/// [`Subscription::history`](super::Subscription::history)).
+	/// [`Subscription::session`](super::Subscription::session)).
 	pub fetch: bool,
 }
 
@@ -3825,7 +3825,7 @@ impl MissBench {
 			}
 		}
 		let fetch = super::Subscription {
-			history: true,
+			session: true,
 			placed: [(0, 0)].into(),
 			..super::Subscription::default().with_ranges([Range {
 				start: Start::Time(0),

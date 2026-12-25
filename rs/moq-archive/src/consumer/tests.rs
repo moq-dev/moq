@@ -2640,8 +2640,9 @@ async fn an_unread_archive_is_not_listed() {
 	assert_eq!(lists(&mock.take()), (0, 0));
 }
 
-/// A live reader arriving after a pause gets the newest group stored during it, not the copy
-/// from before, for one listing and no GET of what it passed over. Everything passed over stays readable.
+/// A live reader arriving after a pause follows on from the newest group stored during it, after at
+/// most the group that was newest as it joined, for one listing and no GET of what it passed over.
+/// Everything passed over stays readable.
 #[tokio::test(start_paused = true)]
 async fn a_live_reader_after_a_pause_starts_at_the_newest_stored_group() {
 	for (closed, read) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -2669,6 +2670,10 @@ async fn a_live_reader_after_a_pause_starts_at_the_newest_stored_group() {
 		mock.take();
 
 		let mut reader = follow(&broadcast, "t").await;
+		// Group 1, the newest fed before the pause, was where the reader joined.
+		if read {
+			assert_eq!(sequence(&mut reader).await, Some(1));
+		}
 		assert_eq!(sequence(&mut reader).await, Some(49), "closed {closed}, read {read}");
 		let ops = mock.take();
 		assert_eq!(lists(&ops).0, 1);
@@ -2809,6 +2814,8 @@ async fn a_group_pruned_during_a_pause_drops_alone() {
 		assert!(!run.is_finished(), "pruned {pruned}, cache {cache}");
 		archive.object("t", 4, vec![frames(false, 1, 4..5)]).await;
 		archive.object("t", 0, groups(&[2])).await;
+		// Group 1 never went out whole, so the reader joined at group 0.
+		assert_eq!(sequence(&mut reader).await, Some(0), "pruned {pruned}, cache {cache}");
 		assert_eq!(sequence(&mut reader).await, Some(2), "pruned {pruned}, cache {cache}");
 		not_found(fetch(&broadcast, "t", 1).await);
 		assert_eq!(fetch(&broadcast, "t", 0).await.unwrap(), expected(false, 0, 0..1));

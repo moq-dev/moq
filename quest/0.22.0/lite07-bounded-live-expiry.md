@@ -11,7 +11,7 @@ Boundaries:
 
 ## Plan
 
-Decided (maintainer, triage of [moq-dev/moq#13862](https://github.com/moq-dev/moq/issues/13862)): ✅ change Rust and JS code to match `drafts/draft-lcurley-moq-lite.md`, counting newer groups on the track past an explicit `Range End` toward a bounded live join's (`Live` / `Joined`) subscriber `Max Age`, while keeping internal cursor/credit caps unchanged (unseen groups past a local cap never expire earlier groups) and leaving history ranges (`None`, `Time`, `Position`) unaffected (they already have unlimited subscriber budget and expire only under `Publisher Max Age`). Ordered after [PR #13741](https://github.com/moq-dev/moq/pull/13741) ([finished-track-group-cut](/quest/0/finished-track-group-cut.md)) (rejected: changing the draft to match current `Servable` capping at `Range End`; forbidding explicit `End` on `Live` / `Joined` in `moq-lite-08-wip` now).
+Decided (maintainer, triage of [moq-dev/moq#13862](https://github.com/moq-dev/moq/issues/13862)): ✅ change Rust and JS code to match `drafts/draft-lcurley-moq-lite.md`, counting newer groups on the track past an explicit `Range End` toward a bounded live join's (`Live` / `Joined`) subscriber `Max Age`, while keeping internal cursor/credit caps unchanged (unseen groups past a local cap never expire earlier groups) and leaving history ranges (`None`, `Time`, `Position`) unaffected (they already have unlimited subscriber budget and expire only under `Publisher Max Age`). Ordered after [PR #13741](https://github.com/moq-dev/moq/pull/13741) (rejected: changing the draft to match current `Servable` capping at `Range End`; forbidding explicit `End` on `Live` / `Joined` in `moq-lite-08-wip` now).
 
 ### 1. Root cause
 
@@ -52,10 +52,6 @@ Decided (maintainer, triage of [moq-dev/moq#13862](https://github.com/moq-dev/mo
 - Run `just check`, `just api-diff --deny --changed=origin/main`, and `just test interop --all`.
 
 Public API: none (behavior-only bug fix). Wire: aligns implementation with `drafts/draft-lcurley-moq-lite.md#expiration` and updates `drafts/draft-lcurley-moq-lite.md:960` (`SUBSCRIBE_OLD` relay settlement) to match.
-
-## Required
-
-- [Deliver every group of a finished track whole under any task order](/quest/0/finished-track-group-cut.md) - [PR #13741](https://github.com/moq-dev/moq/pull/13741) touches overlapping `cursor.rs` and `lite/publisher` paths; land it first to avoid churn
 
 ## Closes
 

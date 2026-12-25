@@ -881,6 +881,13 @@ impl Handle {
 		self.alive.fall() != Fall::Live
 	}
 
+	/// Whether a reader from the group's start finds something without waiting: a frame, or the
+	/// group's end.
+	pub(in crate::model) fn is_readable(&self) -> bool {
+		let state = self.state.read();
+		state.committed() > 0 || matches!(state.outcome, Outcome::Finished(..))
+	}
+
 	/// Whether the group was aborted only to free its cache, by cache policy or after it
 	/// finished, rather than failed. Reads the mirror, like [`Self::is_aborted`].
 	pub(in crate::model) fn is_released(&self) -> bool {

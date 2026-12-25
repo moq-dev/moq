@@ -86,8 +86,11 @@ impl Fold {
 #[derive(Clone, Default)]
 pub(super) struct Mirrored {
 	pub(super) feed: bool,
-	/// See [`Subscription::history`]: each copy judges the reader's read against what it holds.
-	pub(super) history: bool,
+	/// See [`Subscription::session`]: each copy judges the reader's read against what it holds.
+	pub(super) session: bool,
+	/// Where the reader's live joins started, as the serving copy last knew it, which each copy
+	/// asked later keeps; see [`track::Joined`].
+	pub(super) joined: Option<u64>,
 	ranges: BTreeMap<u64, track::Range>,
 	/// Each range's policy, counted, so [`Self::policy`] reads the top without a walk.
 	policies: BTreeMap<track::Policy, usize>,
@@ -185,7 +188,7 @@ impl Mirrored {
 		Subscription {
 			ranges,
 			feed: self.feed,
-			history: self.history,
+			session: self.session,
 			resume: None,
 			placed: BTreeMap::new(),
 			cap: None,

@@ -40,6 +40,8 @@ pub(super) struct Copy {
 	pub(super) sub: Sub,
 	/// Where the subscription was asked to start, so demand updates never ask for less.
 	pub(super) floor: Option<u64>,
+	/// Where the reader's live joins started, if an earlier copy knew when this one was asked.
+	pub(super) joined: Option<u64>,
 	/// A backfill asked from at or below a range's time start under the serving copy's resume
 	/// point: its floor is where it was asked from, not a resume point of its own, so the group
 	/// holding that time, which may lie under it, is read. A backfill of gaps alone owes
@@ -392,16 +394,27 @@ impl Copy {
 			let sub = ready!(pending.poll_reader(waiter))?;
 			// An anchor the wire kept may resolve below where the reader got to.
 			// The routes judge where the reader ends, not each copy.
-			let sub = sub
+			let mut sub = sub
 				.with_range((
 					Bound::Included(self.start(groups.0)),
 					groups.1.map_or(Bound::Unbounded, Bound::Excluded),
 				))
 				.parked();
+			if let Some(joined) = self.joined {
+				sub.set_joined(joined);
+			}
 			self.sub = Sub::Ready(Box::new(sub));
 		}
 		let Sub::Ready(sub) = &mut self.sub else { unreachable!() };
 		Poll::Ready(Ok(sub))
+	}
+
+	/// See [`track::Subscriber::set_joined`].
+	pub(super) fn set_joined(&mut self, joined: u64) {
+		self.joined = Some(joined);
+		if let Sub::Ready(sub) = &mut self.sub {
+			sub.set_joined(joined);
+		}
 	}
 
 	/// The local floor `start` as this copy applies it: never below its own resume point,
@@ -424,14 +437,38 @@ impl Copy {
 		})
 	}
 
+	/// Whether this copy [`Self::lapsed`] with nothing left the reader's budget never gives up:
+	/// a group since its live joins started, from the local floor `start`, with something to read.
+	pub(super) fn is_spent(&self, within: Duration, start: u64, delivered: &Delivered, waiter: &kio::Waiter) -> bool {
+		self.lapsed(within, waiter) && self.newest_kept((start, None), delivered).is_none()
+	}
+
+	/// The newest group within the local bounds `groups` the reader still lacks here and its
+	/// budget never gives up; see [`track::Subscriber::newest_kept`].
+	fn newest_kept(&self, (start, cap): (u64, Option<u64>), delivered: &Delivered) -> Option<u64> {
+		let end = [self.end(), cap].into_iter().flatten().min().unwrap_or(u64::MAX);
+		match &self.sub {
+			Sub::Ready(sub) => sub.newest_kept(self.start(start)..end, delivered),
+			Sub::Pending(_) => None,
+		}
+	}
+
+	/// Whether the reader's budget never gives up group `key` here; see
+	/// [`track::Subscriber::keeps`].
+	fn keeps(&self, key: u64) -> bool {
+		matches!(&self.sub, Sub::Ready(sub) if sub.keeps(key))
+	}
+
 	/// Whether group `key`, which this copy offers, fell `budget` behind on the serving copy,
 	/// once a switch replaced this one and it has no eligible successor under its cap: the
 	/// reader's next group past it is then the serving copy's, which this copy never gets, so
 	/// nothing here ages it out. One past it here is its successor, which this copy's own reads
 	/// judge it by, as one track's would. A backfill is judged by [`Self::lapsed`] alone: it fills
 	/// groups under the serving copy's resume point, which that copy's groups would judge stale
-	/// before they land. Parks `waiter` until it may have fallen behind.
+	/// before they land. One the budget never gives up falls behind the track's max age alone.
+	/// Parks `waiter` until it may have fallen behind.
 	pub(super) fn superseded(&self, key: u64, budget: Duration, serving: &Serving<'_>, waiter: &kio::Waiter) -> bool {
+		let budget = if self.keeps(key) { Duration::MAX } else { budget };
 		self.replaced
 			&& !self.fills
 			&& !matches!(&self.sub, Sub::Ready(sub) if sub.has_successor(key, self.end()))
@@ -480,7 +517,7 @@ impl Copy {
 	) -> bool {
 		self.replaced
 			&& self.done.is_none()
-			&& !self.lapsed(budget, waiter)
+			&& (self.keeps(key) || !self.lapsed(budget, waiter))
 			&& self.start(start) <= key
 			&& self.end().is_some_and(|end| key < end)
 			&& taking.is_some_and(|taking| taking.may_take(key))
@@ -519,10 +556,11 @@ impl Copy {
 		};
 		if self.done.is_none()
 			&& let Some(end) = self.end()
-			&& !self.lapsed(budget, reader.waiter)
+			&& !self.is_spent(budget, reader.groups.0, reader.delivered, reader.waiter)
 		{
 			// A stale cap ends the wait for gaps. Late arrivals can still age one another.
-			let expired = self.expired(end, budget, &reader.serving, reader.waiter);
+			let expired =
+				self.lapsed(budget, reader.waiter) || self.expired(end, budget, &reader.serving, reader.waiter);
 			let start = reader.groups.0;
 			if !expired {
 				// From where it was asked to start, or else from what it first got. A backfill
@@ -593,6 +631,14 @@ impl Copy {
 					end: Some(end),
 					delivered: reader.delivered,
 				}) {
+				return Retains::Wait;
+			}
+			// The last group under the cap has no successor here, so the serving copy judges it. One
+			// the local cap keeps out ends the wait, as above.
+			if expired
+				&& let Some(key) = self.newest_kept(reader.groups, reader.delivered)
+				&& !self.superseded(key, budget, &reader.serving, reader.waiter)
+			{
 				return Retains::Wait;
 			}
 		}

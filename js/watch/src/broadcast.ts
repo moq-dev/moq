@@ -459,9 +459,25 @@ async function* readMsf(scope: Effect, track: Moq.Track.Consumer, name: Path.Val
 	scope.cleanup(() => sub.close());
 	const ordered = sub.ordered();
 	for (;;) {
-		const update = await Msf.fetch(ordered);
-		if (!update) return;
-		yield { catalog: toHang(update, name), origin };
+		let group = await ordered.nextGroup();
+		if (!group) return;
+		// The track hands over every group it holds, and only the newest catalog matters. An error it
+		// ends with waits for the read after this group.
+		for (;;) {
+			let newer: Moq.Group.Consumer | undefined;
+			try {
+				newer = ordered.tryNextGroup();
+			} catch {
+				break;
+			}
+			if (!newer) break;
+			group.close();
+			group = newer;
+		}
+		// A group that fails is that group's gap: the next one carries a whole catalog.
+		const frame = await group.readFrame().catch(() => undefined);
+		group.close();
+		if (frame) yield { catalog: toHang(Msf.decode(frame.payload), name), origin };
 	}
 }
 

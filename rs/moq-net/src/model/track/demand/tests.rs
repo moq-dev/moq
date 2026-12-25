@@ -66,7 +66,7 @@ fn counted_demand_matches_a_full_fold() {
 		let next = Subscription {
 			ranges,
 			feed: rng.random_bool(0.25),
-			history: false,
+			session: false,
 			resume: rng
 				.random_bool(0.5)
 				.then(|| Position::new(rng.random_range(0..8), rng.random_range(1..4))),
@@ -130,7 +130,7 @@ fn counted_fetches_match_judging_every_range() {
 		Subscription {
 			ranges,
 			feed: rng.random_bool(0.2),
-			history,
+			session: history,
 			placed,
 			..Default::default()
 		}
@@ -173,7 +173,7 @@ fn counted_fetches_match_judging_every_range() {
 				}
 			}
 			let prefs = preferences.read();
-			let expected = prefs.history && prefs.subscription().exact_bounded();
+			let expected = prefs.session && prefs.subscription().exact_bounded();
 			assert_eq!(prefs.fetches(), expected, "seed {seed} step {step}");
 		}
 	}

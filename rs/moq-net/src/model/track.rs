@@ -1137,7 +1137,7 @@ use cursor::{
 	Admitted, Cursor, DropCursor, Edge, Filter, LiveWalk, PresentationEdge, Published, Servable, Walk, WholeEdge,
 	placed_of,
 };
-pub(super) use cursor::{FoldTerms, Live, Pick, Ranking, Reservation, Scan};
+pub(super) use cursor::{FoldTerms, Joined, Live, Pick, Ranking, Reservation, Scan};
 #[cfg(test)]
 use cursor::{Walked, below};
 pub(super) use expiry::{Coverage, settles};

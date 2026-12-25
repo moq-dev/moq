@@ -110,8 +110,8 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 	/// Subscribes to it at the catalog's priority, as [`Catalog::default_subscription`] does. A zero `delay` reads only
 	/// the newest catalog, for a reader that applies each on arrival. A reader that holds each update
 	/// until its media reaches the update's timestamp passes its playout delay instead, and reads
-	/// every update in order that it may still need: an update stays deliverable until it falls
-	/// `delay` behind the live edge.
+	/// every update in order that it may still need: it starts at the updates within `delay` of the
+	/// live edge, and every one that lands from then on is read.
 	pub fn new(track: moq_net::track::Consumer, delay: std::time::Duration) -> Self {
 		let start = moq_net::track::Start::Live {
 			min: None,

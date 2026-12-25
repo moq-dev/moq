@@ -2037,8 +2037,8 @@ impl MoqMediaCatalogConsumer {
 	///
 	/// A zero `delay` reads only the newest catalog, for a reader that applies each on arrival. A
 	/// reader that holds each update until its media reaches the update's timestamp passes its
-	/// playout delay instead, and reads in order every update it may still need: one stays
-	/// deliverable until it falls `delay` behind the live edge.
+	/// playout delay instead, and reads in order every update it may still need: it starts at the
+	/// updates within `delay` of the live edge, and reads every one that lands from then on.
 	///
 	/// Resolves once the publisher confirms the catalog track, so a refused or missing catalog
 	/// fails here rather than on the first `next()`.
@@ -2257,17 +2257,18 @@ mod catalog_tests {
 		assert!(matches!(result, Err(MoqError::NotFound)), "{:?}", result.err());
 	}
 
-	/// Updates that arrive together reach a holding reader in order while it may still play them,
-	/// each with its timestamp; an arrival reader takes only the newest.
+	/// Updates that arrive together all reach a holding reader in order, each with its timestamp,
+	/// however short its delay, since reading what is here waits on nothing; an arrival reader takes
+	/// only the newest.
 	#[tokio::test]
-	async fn a_holding_reader_reads_every_update_within_its_delay() {
+	async fn a_holding_reader_reads_every_update_that_landed_since_it_joined() {
 		use std::time::Duration;
 
 		// A reader `delay` behind the live edge (3s) plays from `3000 - delay`, so it needs the update
 		// in effect there and every later one.
 		for (delay, expected) in [
 			(0, vec![3_000]),
-			(999, vec![2_000, 3_000]),
+			(999, vec![1_000, 2_000, 3_000]),
 			(1_001, vec![1_000, 2_000, 3_000]),
 		] {
 			// A raw broadcast, since an FFI one stamps its own catalog from its clock.

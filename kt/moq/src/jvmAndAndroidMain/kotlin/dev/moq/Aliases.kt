@@ -249,15 +249,16 @@ typealias Subscription = uniffi.moq.MoqSubscription
  * stated, zero included, a [Range] with no start is a live join that far behind the live edge; null
  * leaves it unstated, so such a range reaches back as far as `max` allows (a decoder starts it as
  * zero). `max`, null for no subscriber limit, is how far a non-latest group may fall behind before
- * it is skipped, and how far newer media may run past a missing group before a decoder gives it up.
- * A `min` past `max` starts a live join no further back than the group covering the point `max`
+ * a read stops waiting for it, and how far newer media may run past a missing group before a
+ * decoder gives it up. One already here is still returned, though a decoder passes over it too. A
+ * `min` past `max` starts a live join no further back than the group covering the point `max`
  * behind the live edge.
  */
 typealias Delay = uniffi.moq.MoqDelay
 
 /**
- * moq-net's defaults, whose `delay` (no `min`, a zero `max`) starts at the newest group and skips a
- * superseded one at once. A null subscription means the same; `copy` this one to change a field. A
+ * moq-net's defaults, whose `delay` (no `min`, a zero `max`) starts at the newest group and never
+ * waits for an older one. A null subscription means the same; `copy` this one to change a field. A
  * `Subscription(...)` must name `delay`.
  */
 fun uniffi.moq.MoqSubscription.Companion.default(): Subscription =

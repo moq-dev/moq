@@ -465,7 +465,8 @@ export type WatchConfig = {
  *
  * Without a `delay`, it reads only the newest catalog, for a caller that applies each on arrival. A
  * caller that holds updates passes its playout delay and reads, in order, every update it may still
- * need: one stays deliverable until it falls `delay` behind the live edge.
+ * need: it starts at the updates within `delay` of the live edge, and reads every one that lands from
+ * then on.
  *
  * Throws {@link UnsupportedVersion}, {@link TooLarge}, {@link TooManyRenditions}, {@link TooManyIncludes},
  * {@link DuplicateRendition}, or

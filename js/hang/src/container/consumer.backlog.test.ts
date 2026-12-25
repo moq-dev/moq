@@ -140,6 +140,7 @@ test("late groups dropped from the start hold no join open", async () => {
  * `largest` says when asked. Its feed owes every key from `from`, as a session's would.
  */
 function joining(from: bigint, largest: () => bigint | Promise<bigint>) {
+	let asked = false;
 	const track = new Track.Producer("audio", { timescale: Time.Timescale.MICRO, maxAge: null });
 	track.requests();
 	const subscriber = track.subscribe(within(Duration.millis(2000)));
@@ -159,7 +160,12 @@ function joining(from: bigint, largest: () => bigint | Promise<bigint>) {
 	const ordered = () =>
 		proxy(subscriber.ordered(), {
 			info: () => answered.then(() => ({})),
-			largest: async () => ({ group: await largest(), frame: 0 }),
+			// The current one at first, then nothing newer.
+			largest: async () => {
+				if (asked) return undefined;
+				asked = true;
+				return { group: await largest(), frame: 0 };
+			},
 		});
 	const write = (sequence: number, media: number) => {
 		const group = hooks.createEmpty(track, BigInt(sequence));

@@ -205,10 +205,11 @@ class Delay:
     far behind the live edge. ``None`` leaves it unstated: such a range reaches back as far as
     ``max`` allows, and a decoder starts it as zero. A ``min`` past ``max`` starts a live join
     no further back than the group covering the point ``max`` behind the live edge.
-    ``max`` is how far a non-latest group may fall behind before it is skipped, and how far newer
-    media may run past a missing group before a decoder gives it up; zero
-    skips at once, and ``None`` sets no subscriber limit and leaves the publisher's max age
-    alone to bound it. It bounds only ranges with no start; a range with a start is history.
+    ``max`` is how far a non-latest group may fall behind before a read stops waiting for it, and
+    how far newer media may run past a missing group before a decoder gives it up. One already
+    here is still returned, though a decoder passes over it too. Zero never waits, and ``None``
+    sets no subscriber limit and leaves the publisher's max age alone to bound it. It bounds
+    only ranges with no start; a range with a start is history.
 
     A bare ``Delay()`` is moq-net's default: no ``min`` and a zero ``max``.
 
@@ -233,7 +234,7 @@ class Subscription:
     """Subscriber-side delivery preferences, mirroring moq-net's ``track::Subscription``.
 
     ``delay`` is where a range with no start begins and how far a non-latest group may fall
-    behind before it is skipped. ``ranges`` are the spans of the track to deliver, each with its
+    behind before a read stops waiting for it. ``ranges`` are the spans of the track to deliver, each with its
     own priority and order, ``None`` for one :class:`Range` with no start. With ``None``,
     media readers request buffered or historical groups oldest first, including decoder
     warmup. Live-edge joins and ordinary track subscriptions default to newest first.
