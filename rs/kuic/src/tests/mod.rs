@@ -51,6 +51,7 @@ mod rate;
 mod realtime;
 mod receive_ts;
 mod recovery_model;
+mod restart;
 mod retired_cids;
 mod scream;
 mod sim;
@@ -140,31 +141,6 @@ fn close_before_the_server_has_the_finished(lost: LostFlight) {
 
 /// A reset answering a locally closed connection drains it without reporting a loss beyond the
 /// local close's own
-/// Restart the server from a fresh config built from `restart`, and report whether the client's
-/// next packet for the old connection drew a stateless reset
-fn restarted_server_resets(restart: &[u8; 32]) -> bool {
-	let _guard = subscribe();
-	let config = |secret: &[u8; 32]| endpoint::Config {
-		reset_secret: Some(*secret),
-		..endpoint::Config::default()
-	};
-
-	let mut pair = Pair::new(config(&[1; 32]), server_config());
-	let (client_ch, _) = pair.connect();
-	pair.drive(); // Flush any post-handshake frames
-	pair.server.endpoint = Endpoint::new(
-		endpoint::Config {
-			server: Some(server_config()),
-			..config(restart)
-		},
-		true,
-	)
-	.unwrap();
-	pair.client.connections.get_mut(&client_ch).unwrap().ping();
-	pair.drive();
-	matches!(pair.client_conn_mut(client_ch).error(), Some(ConnectionError::Reset))
-}
-
 /// The token a secret gives a connection ID, computed outside this crate: changing it would leave
 /// the connections open across an upgrade unanswered.
 /// After a restart every peer's next packet draws a reset at once, so a reset secret answers

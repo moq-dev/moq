@@ -7,7 +7,8 @@
 //! on, which is the shared one, so only the client-to-server direction takes the extra hop.
 //!
 //! Long headers are never forwarded: a client picks the destination ID of its handshake, so the
-//! handshake relies on the front end keeping a flow on one server.
+//! handshake relies on the front end keeping a flow on one server. A Handshake packet that strays
+//! is dropped, as [`ServerIdGenerator`] refuses an ID naming another server.
 
 use std::{
 	collections::{HashMap, HashSet},
@@ -59,6 +60,15 @@ impl kuic::ConnectionIdGenerator for ServerIdGenerator {
 		cid.extend(self.id.iter());
 		cid.extend(rand::rng().random_iter::<u8>().take(self.nonce_len));
 		kuic::ConnectionId::new(cid.as_slice())
+	}
+
+	/// Only this server's connection IDs: servers sharing a reset secret could otherwise reset each
+	/// other's connections, whose packets a client's new flow or an attacker can bring here.
+	fn validate(&self, cid: kuic::ConnectionId) -> Result<(), kuic::InvalidCid> {
+		let ours = cid.len() == self.cid_len()
+			&& usize::from(cid[0]) == cid.len() - 1
+			&& cid[ID_OFFSET..].starts_with(&self.id);
+		ours.then_some(()).ok_or(kuic::InvalidCid)
 	}
 
 	fn cid_len(&self) -> usize {
@@ -356,6 +366,21 @@ mod tests {
 		mac.update(&forward[OVERHEAD..]);
 		// A forward's tag skips its own bytes, between the header and the packet.
 		assert_eq!(test_key(&KEY).tag(&forward), mac.sign().as_ref());
+	}
+
+	/// A server vouches for the connection IDs it issues, whichever of its runs did, and for no
+	/// others, so it never resets another server's connection.
+	#[test]
+	fn a_server_validates_only_its_own_ids() {
+		use kuic::ConnectionIdGenerator as _;
+
+		let own = ServerIdGenerator::new(&[1, 2], 4);
+		let issued = |id: &[u8], nonce_len| ServerIdGenerator::new(id, nonce_len).generate_cid();
+		assert!(own.validate(issued(&[1, 2], 4)).is_ok());
+		assert!(own.validate(issued(&[1, 3], 4)).is_err());
+		assert!(own.validate(issued(&[1, 2], 5)).is_err());
+		assert!(own.validate(kuic::ConnectionId::new(&[7, 1, 2, 0, 0, 0, 0])).is_err());
+		assert!(own.validate(kuic::ConnectionId::new(&[])).is_err());
 	}
 
 	/// The server named `id`, forwarding on `socket` under `key`.

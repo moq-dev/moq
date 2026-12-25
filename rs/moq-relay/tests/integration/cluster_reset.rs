@@ -116,12 +116,6 @@ fn restart(
 			.expect("connect")
 			.await
 			.expect("handshake");
-		// connect() returns when the client sends Finished. Don't crash the
-		// relay with a handshake flight still in progress on the client.
-		while link.stats().frame_rx.handshake_done == 0 {
-			assert!(link.close_reason().is_none(), "link closed before confirmation");
-			tokio::task::yield_now().await;
-		}
 		(endpoint, link)
 	});
 

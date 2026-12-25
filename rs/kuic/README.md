@@ -64,6 +64,7 @@ Changes on top of the upstream commit, besides the renames:
   of connection-ID entropy. Validation temporarily accepts the previous 3-byte nonce and 5-byte
   FxHasher tag during rolling upgrades; the legacy branch is removed at the next version bump.
 - **Stateless resets** use `rind::constant_time::verify` for both token equality and packet suffix checks. This fork already depends on `rind` for cryptography.
+- **Handshake packets draw stateless resets**: a Handshake packet for an unknown connection ID the endpoint could have issued is answered as a short header is, where quinn ignores every long header. Until its handshake is confirmed a client probes with Handshake packets alone (RFC 9002 section 6.2.1), behind which its 1-RTT data may also share a datagram, so one whose Finished died with a crashed server could otherwise wait out its idle timeout. No upstream PR.
 - **Packet number bounds** follow RFC 9000 Appendix A.3. Three-byte numbers retain only their low 24 bits.
   Expansion stays in the final legal window even when the expected number reaches 2^62.
   `ArrayRangeSet::insert_one` rejects `u64::MAX` because a half-open singleton would overflow.
