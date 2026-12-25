@@ -202,6 +202,13 @@ export class Connection {
 	 */
 	readonly transport: Getter<TransportType | undefined>;
 
+	/**
+	 * The negotiated wire protocol version of the current session, or undefined while disconnected.
+	 *
+	 * For diagnostics and reporting only: never branch behavior on it.
+	 */
+	readonly version: Getter<string | undefined>;
+
 	/** Receive estimates while observed, or undefined while disconnected; peek does not request them. */
 	readonly probe: Getter<ProbeType | undefined>;
 
@@ -306,6 +313,7 @@ export class Connection {
 		this.viewers = new Derived([this.#loop], (loop) => loop?.viewers);
 		this.auth = new Derived([this.#loop], (loop) => loop?.auth);
 		this.transport = this.#signals.computed((effect) => effect.get(this.#established)?.transport);
+		this.version = this.#signals.computed((effect) => effect.get(this.#established)?.version);
 		this.liveness = this.#signals.computed((effect) => {
 			const liveness = effect.get(this.#established)?.liveness;
 			return liveness && effect.get(liveness);

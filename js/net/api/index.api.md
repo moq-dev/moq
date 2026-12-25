@@ -339,6 +339,7 @@ export class Connection {
 	readonly status: Getter<Connection.Status>;
 	readonly transport: Getter<Connection.Transport | undefined>;
 	url: Signal<URL | undefined>;
+	readonly version: Getter<string | undefined>;
 	versions: Signal<readonly string[] | undefined>;
 	readonly viewers: Getter<Pick<Bandwidth.Viewers, "setTarget" | "target" | "watch"> | undefined>;
 	watch(token: string): Getter<Connection.TokenStatus>;

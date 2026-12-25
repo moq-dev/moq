@@ -897,6 +897,69 @@ for (const share of [true, false]) {
 	});
 }
 
+/** Negotiate `protocols[i]` on dial `i`, returning each dial's server side. */
+function stubProtocols(protocols: string[]): WebTransport[] {
+	const peers: WebTransport[] = [];
+	globalThis.WebTransport = function ProtocolTransport(address: string | URL) {
+		const pair = createMockTransportPair(protocols[peers.length]);
+		peers.push(pair.server);
+		void accept(pair.server, new URL(address));
+		return pair.client;
+	} as unknown as typeof WebTransport;
+	return peers;
+}
+
+for (const share of [true, false]) {
+	test(`version follows the live session across a reconnect (share: ${share})`, async () => {
+		const peers = stubProtocols([Lite.ALPN_05, Lite.ALPN_06]);
+		const handle = new Connection({ url, share, websocket: share ? undefined : { enabled: false } });
+		try {
+			expect(handle.version.peek()).toBeUndefined();
+			await advance();
+			expect(handle.version.peek()).toBe("moq-lite-05");
+
+			// Past the healthy bar, so the close reconnects rather than stopping the URL.
+			await advance(1_000);
+			peers[0].close({ closeCode: SessionCode.Internal, reason: "reconnect" });
+			await advance();
+			expect(handle.status.peek()).not.toBe("connected");
+			expect(handle.version.peek()).toBeUndefined();
+
+			await advance(2_000);
+			expect(handle.version.peek()).toBe("moq-lite-06");
+
+			handle.enabled.set(false);
+			await advance();
+			expect(handle.version.peek()).toBeUndefined();
+		} finally {
+			handle.close();
+		}
+		expect(handle.version.peek()).toBeUndefined();
+	});
+}
+
+test("version moves straight to the replacement session on a GOAWAY handover", async () => {
+	const peers = stubProtocols([Lite.ALPN_06, Lite.ALPN_07]);
+	const handle = new Connection({ url });
+	const seen: (string | undefined)[] = [];
+	try {
+		await advance();
+		expect(handle.version.peek()).toBe("moq-lite-06");
+		const stop = handle.version.subscribe((version) => seen.push(version));
+		// Past the immediate-redirect backoff guard.
+		await advance(2_000);
+		const stream = await Stream.open(peers[0], { version: Lite.Version.DRAFT_06 });
+		await stream.writer.u53(Lite.StreamId.Goaway);
+		await new Lite.Goaway("https://example.com:5443/pool").encode(stream.writer, Lite.Version.DRAFT_06);
+		await advance();
+		expect(handle.version.peek()).toBe("moq-lite-07");
+		expect(seen).toEqual(["moq-lite-07"]);
+		stop();
+	} finally {
+		handle.close();
+	}
+});
+
 test("a live version list naming an unknown version fails on error without dialing", async () => {
 	const offers = stubOffers();
 	const versions = new Signal<readonly string[] | undefined>(["moq-lite-99"]);
