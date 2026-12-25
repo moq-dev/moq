@@ -91,10 +91,6 @@ be distinguished before changing fixtures:
 
 Public API: none. Wire: none.
 
-## Required
-
-- [/quest/0.22.0/dev-velocity/js-dist-doc-cache-and-test-sharding.md](/quest/0.22.0/dev-velocity/js-dist-doc-cache-and-test-sharding.md)
-
 ## Closes
 
 - [#14045](https://github.com/moq-dev/moq/issues/14045)

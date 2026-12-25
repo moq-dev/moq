@@ -303,13 +303,15 @@ describe("WebSocketStream ponyfill", () => {
 	});
 
 	test("a real peer's close rejects later writes", async () => {
+		// A literal address skips getaddrinfo, which blocks this thread for up to 5 s when the host's nscd stalls.
 		const server = Bun.serve({
+			hostname: "127.0.0.1",
 			port: 0,
 			fetch: (req, srv) => (srv.upgrade(req) ? undefined : new Response("no", { status: 400 })),
 			websocket: { open: (sock) => sock.close(1000, "bye"), message: () => {} },
 		});
 		onTestFinished(() => server.stop(true));
-		const wss = new WebSocketStream(`ws://localhost:${server.port}`);
+		const wss = new WebSocketStream(`ws://127.0.0.1:${server.port}`);
 		const { writable } = await wss.opened;
 		const writer = writable.getWriter();
 		await wss.closed;

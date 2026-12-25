@@ -43,8 +43,8 @@ check-changed list:
 # cycles, in the whole workspace; .fallowrc.jsonc lists the entry points no plugin finds.
 dead-code:
     uv run --no-project python ../sh/js/install.py frozen
-    bun fallow dead-code --root ..
-    bun fallow architecture --root ..
+    uv run --no-project python ../sh/js/workspace.py locked bun fallow dead-code --root ..
+    uv run --no-project python ../sh/js/workspace.py locked bun fallow architecture --root ..
 
 # Validate the Worker deploy bundles outside the Bun workspace.
 workers:

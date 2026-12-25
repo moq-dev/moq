@@ -55,7 +55,8 @@ autodoc_member_order = "bysource"
 napoleon_google_docstring = True
 napoleon_numpy_docstring = False
 
-intersphinx_mapping = {"python": ("https://docs.python.org/3", None)}
+# Keep the Python inventory local so documentation builds remain reproducible and offline.
+intersphinx_mapping = {"python": ("https://docs.python.org/3", str(Path(__file__).with_name("objects.inv")))}
 
 templates_path = ["_templates"]
 exclude_patterns = ["_build"]

@@ -47,25 +47,26 @@ package once it and its workspace dependencies have built, resolving each publis
 declarations its build emitted, as a consumer installs them. A failed build leaves its dependents
 unreported.
 
-Local checks reuse successful work in `node_modules/.cache/`. The merge gate
-(`GITHUB_ACTIONS`) runs every check afresh.
+Scoped checks reuse content-addressed API and site entries in `node_modules/.cache/` on persistent
+runners. The full gate uses a full SPA build, while scoped checks render the server-only MPA build.
 Packaging reuses its import scan and publint result for identical files and tools
 (`moq-package`). `js/common/api.ts` reuses a package's API reports while every file its
 last render loaded is unchanged, keyed under `node_modules/.cache/moq-api/`. Those are its
 dependencies' built declarations rather than their sources, so an internal edit re-renders no
 dependent's report. The `moq-doc`
 site build is skipped while its pages, drafts, Python reference, shared configuration, and
-the documented packages are unchanged since its last local pass (`node_modules/.cache/moq-doc-site`).
+the documented packages are unchanged since its last local pass (`node_modules/.cache/moq-doc-site-mpa`
+or `moq-doc-site-full`, keyed separately by build mode).
 A documented package built in the same run counts by the declaration text reachable
 from its published entrypoints, including TSDoc. An internal export alone can skip the site.
 A rebuild reuses unchanged TypeDoc models and Sphinx HTML under `node_modules/.cache/moq-models`
 and `node_modules/.cache/moq-sphinx`. The changed packages convert on one shared parse and skip
 TypeDoc's TypeScript 6 compiler diagnostics; each selected package's `check` script type-checks the
-same sources with `bun check` (TypeScript 7), and the merge gate still runs TypeDoc's diagnostics.
-A local check renders the site on the server alone (`vitepress build --mpa`): every page, with its
+same sources with `bun check` (TypeScript 7), which is the diagnostics path in every environment.
+Scoped checks render the site on the server alone (`vitepress build --mpa`): every page, with its
 dead-link, sidebar-link and TypeDoc warning checks, but without the client bundle and
 search index, into `node_modules/.cache/moq-doc-check` rather than the previewable `doc/.vitepress/dist`.
-The merge gate builds the whole site after the packages. Run `python3 bench/js-loop.py` to time
+`--all`, `just gate`, or `MOQ_DOC_FULL_BUILD=1` builds the whole site after the packages. Run `python3 bench/js-loop.py` to time
 implementation, internal declaration and public TSDoc edits, and a clean build.
 
 The root devShell supplies Chromium and exports its Playwright version. Checks

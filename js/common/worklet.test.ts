@@ -78,7 +78,7 @@ test(
 			root: dir,
 			base: "/app/",
 			plugins: [worklet()],
-			server: { port: 0, ws: false },
+			server: { host: "127.0.0.1", port: 0, ws: false },
 		});
 		try {
 			// The space makes the browser request a percent-encoded path.

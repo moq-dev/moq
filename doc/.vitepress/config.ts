@@ -64,6 +64,8 @@ async function pythonReference() {
 			"uv.lock",
 			"pyproject.toml",
 			"doc/lib/py/build-api.sh",
+			"flake.nix",
+			"flake.lock",
 		],
 		{ cwd: root, encoding: "utf8" },
 	);
@@ -71,7 +73,7 @@ async function pythonReference() {
 		const path = join(root, file);
 		if (existsSync(path)) hash.update(`${file}\0`).update(createHash("sha256").update(readFileSync(path)).digest());
 	}
-	const entry = process.env.GITHUB_ACTIONS === "true" ? undefined : join(cache, hash.digest("hex"));
+	const entry = join(cache, hash.digest("hex"));
 	if (entry && existsSync(join(entry, "index.html"))) {
 		console.log("Python API reference: inputs unchanged");
 		return entry;
@@ -98,11 +100,9 @@ function installPythonReference(source: string, output: string) {
 	cpSync(source, output, { recursive: true });
 	// Keep just this checkout's latest successful render. Concurrent staging
 	// directories belong to other builds and have a different name.
-	if (process.env.GITHUB_ACTIONS !== "true") {
-		for (const name of readdirSync(dirname(source))) {
-			if (/^[a-f0-9]{64}$/.test(name) && name !== basename(source))
-				rmSync(join(dirname(source), name), { recursive: true, force: true });
-		}
+	for (const name of readdirSync(dirname(source))) {
+		if (/^[a-f0-9]{64}$/.test(name) && name !== basename(source))
+			rmSync(join(dirname(source), name), { recursive: true, force: true });
 	}
 }
 
@@ -482,7 +482,7 @@ export default defineConfig({
 		const { outDir } = site;
 		const dead = deadSidebarLinks(site);
 		if (dead.length) throw new Error(`sidebar links name no page: ${dead.join(", ")}`);
-		writeLlms(site);
+		if (!process.argv.includes("--mpa")) writeLlms(site);
 		publishSkill(outDir);
 		installPythonReference(await (python ?? pythonReference()), join(outDir, "lib/py/api"));
 		// VitePress checks that a linked page exists, not the section within it.

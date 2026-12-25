@@ -52,7 +52,8 @@ def cold():
             info.unlink()
     for cache in ("moq-api", "moq-package", "moq-models", "moq-sphinx"):
         shutil.rmtree(ROOT / "node_modules/.cache" / cache, ignore_errors=True)
-    (ROOT / "node_modules/.cache/moq-doc-site").unlink(missing_ok=True)
+    for stamp in ("moq-doc-site-mpa", "moq-doc-site-full"):
+        (ROOT / "node_modules/.cache" / stamp).unlink(missing_ok=True)
 
 
 def sample(action, scenario, changed):

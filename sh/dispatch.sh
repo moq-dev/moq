@@ -233,15 +233,17 @@ module biome '\.([mc]?[jt]sx?|vue|svelte|astro|grit|jsonc?|css|html|graphql|gql|
 # The JS tests also read shared JSON vectors; sh/js/workspace.py
 # fails a check that reads a cross-tree input this pattern misses.
 # Root Nix inputs own the browser version every npm Playwright pin matches.
-# js and dead_code share a lane because package builds remove and recreate
-# js/*/dist/ while fallow resolves js/*/test-dts/*.ts imports against dist/.
+# JS package builds replace js/*/dist/, which fallow resolves js/*/test-dts/*.ts
+# imports against, so `just js dead-code` takes the dist lock.
 module js '^(vectors/|js/|bench/browser/|doc/|drafts/|skills/|demo/(boy|web|carla/web|relay-free)/|test/|rs/[^/]+/.*\.json$|sh/js/|sh/rs/stats-docs\.py$|package\.json$|bun\.lock(b)?$|biome\.jsonc$|flake\.(nix|lock)$)' \
     tools='bun python3 uv' lane=js_dist fix
+module js_test '^(vectors/|js/|bench/browser/|doc/|drafts/|skills/|demo/(boy|web|carla/web|relay-free)/|test/|rs/[^/]+/.*\.json$|sh/js/|sh/rs/stats-docs\.py$|package\.json$|bun\.lock(b)?$|biome\.jsonc$|flake\.(nix|lock)$)' \
+    tools='bun python3 uv' lane=js_test
 # fallow over the whole workspace: removing the last use of an export in one
 # package leaves it dead in the package that defines it, which a run scoped to
 # the changed packages would never analyze.
 module dead_code '(\.([mc]?[jt]sx?|vue)|(^|/)package\.json|^bun\.lock|^\.fallowrc\.jsonc)$' \
-    tools='bun uv' lane=js_dist
+    tools='bun uv'
 # The recorded-trace replays play through the player's container consumer and
 # ring on a simulated clock: deterministic, seconds long, and only Bun (plus uv
 # for the install step), so they gate every diff that can move a row. It shares
@@ -365,7 +367,12 @@ for word in ${CHECK_MODULES:-}; do
         echo "error: CHECK_MODULES names '$name', which $action does not run; pick from: ${modules[*]}" >&2
         exit 2
     fi
-    if [[ "$word" == -* ]]; then skip[$name]=1; else only[$name]=1; fi
+    names=("$name")
+    # js_test is js's test phase in a lane of its own, so naming js covers both.
+    [[ "$name" != js || " ${modules[*]} " != *" js_test "* ]] || names+=(js_test)
+    for name in "${names[@]}"; do
+        if [[ "$word" == -* ]]; then skip[$name]=1; else only[$name]=1; fi
+    done
 done
 
 # A flake.lock change that moves only root inputs some module names in `flake=`
@@ -533,6 +540,12 @@ cached() {
 task() {
     local args=("$@")
     [[ -z "${CHECK_RERUN:-}" ]] || args+=(--no-cache)
+    if [[ "$*" == *"--only js-doc"* ]] && {
+        [[ -n "${MOQ_DOC_FULL_BUILD:-}" ]] || { [[ -n "$all" ]] && [[ -n "${CHECK_RERUN:-}" ]]; } ||
+            { [[ -z "$all" ]] && grep -qE '^(flake\.nix|flake\.lock)$' "$changed"; }
+    }; then
+        args+=(--no-cache)
+    fi
     if [[ -n "$all" ]]; then
         run bash sh/quest.sh test "${args[@]}" --all
     else
@@ -561,9 +574,9 @@ step() {
                 # TMPDIR through without making its unique path part of the task cache key.
                 : >"$logs/moq-js-built"
                 TMPDIR="$logs" task --only js-check
-                TMPDIR="$logs" task --only js-doc
+                if [[ -n "$all" ]]; then MOQ_DOC_FULL_BUILD=1 TMPDIR="$logs" task --only js-doc; else TMPDIR="$logs" task --only js-doc; fi
             else
-                run just js check-changed "$js_list"
+                if [[ -n "$all" ]]; then MOQ_DOC_FULL_BUILD=1 run just js check-changed "$js_list"; else run just js check-changed "$js_list"; fi
                 run python3 doc/lib/snippets/check.py ts
             fi
             ;;
@@ -653,7 +666,7 @@ step() {
             [[ ! -s "$listed" ]] || run xargs -0 -n1 just --fmt --check --justfile <"$listed"
             ;;
         test:rs) run just rs test-changed "$rs_list" ;;
-        test:js)
+        test:js | test:js_test)
             if cached; then task --only js-test; else run just js test-changed "$js_list"; fi
             ;;
         # A check's own build already installed the test features.
@@ -805,10 +818,14 @@ tool_identity() (
 # The phases a module runs for this verb: a check also runs the tests of the
 # modules that have them.
 phases_of() {
+    if [[ "$1" == js_test ]]; then
+        phases=(test)
+        return
+    fi
     phases=("$verb")
     if [[ "$verb" == check ]]; then
         case "$1" in
-            rs | js | py) phases+=(test) ;;
+            rs | py) phases+=(test) ;;
         esac
     fi
 }

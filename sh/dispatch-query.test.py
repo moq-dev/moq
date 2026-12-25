@@ -477,23 +477,24 @@ class QueryTests(unittest.TestCase):
     def test_failure_continues_independent_modules_in_the_same_lane(self):
         for jobs in ("1", "3"):
             with self.subTest(jobs=jobs):
-                self.stub_ci('case "$*" in "js dead-code") exit 4 ;; esac\n')
-                self.change("js/net/src/index.ts")
+                self.stub_ci('case "$*" in "rs lint-changed "*) exit 3 ;; "rs cross-lint-changed "*) exit 4 ;; esac\n')
+                self.change("rs/moq-net/src/lib.rs")
                 self.change("kt/Example.kt")
                 result = subprocess.run(
                     ["bash", "sh/dispatch.sh", "ci", "origin/main"],
                     cwd=self.repo,
-                    env=dict(self.env, CHECK_JOBS=jobs, QUEST_FAIL="js-check"),
+                    env=dict(self.env, CHECK_JOBS=jobs),
                     text=True,
                     capture_output=True,
                 )
+                # The lane reports its first failure.
                 self.assertEqual(result.returncode, 3, result.stderr)
-                self.assertIn("ci: check js failed", result.stderr)
-                self.assertIn("ci: check dead_code failed", result.stderr)
+                self.assertIn("ci: check rs failed", result.stderr)
+                self.assertIn("ci: check rs_cross failed", result.stderr)
                 calls = (self.root / "calls").read_text().splitlines()
-                self.assertIn("js dead-code", calls)
                 self.assertIn("kt check", calls)
-                self.assertFalse(any(call.startswith("pinned quest test --only js-test ") for call in calls))
+                # A failed phase skips the rest of its own module.
+                self.assertFalse(any(call.startswith("rs test-changed ") for call in calls), calls)
 
     def test_check_skips_a_memo_phase_that_passed_on_the_same_inputs(self):
         self.env.pop("CI_STRICT")
@@ -901,6 +902,13 @@ esac
                 self.assertEqual(rs, expected)
                 # Every other module runs in the job that does not name one.
                 self.assertEqual("gh check" in calls, filter.startswith("-"))
+        # The js tests run in a lane of their own, yet a filter naming js still covers them.
+        for filter in ("js", "-js"):
+            with self.subTest(filter=filter):
+                self.env["CHECK_MODULES"] = filter
+                calls = self.run_ci("--all")
+                for task in ("js-check", "js-test"):
+                    self.assertEqual(any(f"--only {task} " in call for call in calls), filter == "js", calls)
         self.env["CHECK_MODULES"] = "rs_shapes"
         result = subprocess.run(
             ["bash", "sh/dispatch.sh", "ci", "--all"], cwd=self.repo, env=self.env, text=True, capture_output=True

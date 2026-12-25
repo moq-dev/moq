@@ -1,10 +1,12 @@
-import { expect, onTestFinished, test } from "bun:test";
+import { expect, mock, onTestFinished, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Origin, Path } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { Player } from "../player.ts";
 import { indicators, observeIndicators } from "./indicators.ts";
+
+mock.module("../audio/render-worklet.ts?worklet", () => ({ default: "" }));
 
 function connection(error?: Error) {
 	return {

@@ -291,6 +291,12 @@ class SelectionTest(unittest.TestCase):
                 process.wait.return_value = process.returncode
                 return process
             if args[:2] != ["bun", "run"]:
+                if args[:2] == ["bun", "test"]:
+                    calls.append([*args, Path(kwargs["cwd"]).relative_to(self.root).as_posix()])
+                    process = MagicMock(stdout=[b"output\n"], returncode=0)
+                    process.__enter__.return_value = process
+                    process.__exit__.return_value = False
+                    return process
                 # The real subprocess.run, as for git, starts its process through here.
                 return popen(args, **kwargs)
             # A package script, named by its directory.
@@ -345,6 +351,21 @@ class SelectionTest(unittest.TestCase):
     def test_tests_do_not_build_unselected_packages(self):
         calls = self.calls(["doc/index.md"], "test")
         self.assertEqual(calls[1:], [["bun", "run", "test", "doc"]])
+
+    def test_large_bun_suites_are_sharded_deterministically(self):
+        self.packages["doc"]["scripts"]["test"] = "bun test --only-failures"
+        directory = self.root / "doc"
+        for index in range(16):
+            (directory / f"case-{index:02d}.test.ts").write_text('test("case", () => {});\n')
+        self.write()
+        calls = self.calls(["doc/index.md"], "test")
+        shards = [call for call in calls if call[:2] == ["bun", "test"]]
+        self.assertEqual(len(shards), min(8, os.cpu_count() or 1))
+        self.assertTrue(all(call[2] == "--only-failures" for call in shards))
+        self.assertEqual(
+            sorted(file for call in shards for file in call[3:-1]),
+            [f"./case-{index:02d}.test.ts" for index in range(16)],
+        )
 
     def test_owned_package_without_scripts_keeps_harness_check(self):
         self.packages["doc"].pop("scripts")
@@ -493,16 +514,17 @@ class SelectionTest(unittest.TestCase):
     def test_local_site_build_is_skipped_while_its_inputs_and_declarations_match(self):
         self.site_workspace()
 
-        def builds(paths, github_actions=False):
-            build = ["bun", "run", "build", *(() if github_actions else selector.local_site(self.root)), "doc"]
-            return build in self.calls(paths, github_actions=github_actions)
+        def builds(paths, github_actions=False, full=False):
+            build = ["bun", "run", "build", *selector.local_site(self.root, full), "doc"]
+            with patch.dict(os.environ, MOQ_DOC_FULL_BUILD="1" if full else "", clear=False):
+                return build in self.calls(paths, github_actions=github_actions)
 
         self.assertTrue(builds(["js/core/src/index.ts"]))
         # An edit that keeps the declarations reuses the last pass.
         (self.root / "js/core/src/index.ts").write_text("export const a = 1; // internal\n")
         self.assertFalse(builds(["js/core/src/index.ts"]))
-        # The merge gate always builds it.
-        self.assertTrue(builds(["js/core/src/index.ts"], github_actions=True))
+        # Full builds use a separate cache entry and always exercise the SPA.
+        self.assertTrue(builds(["js/core/src/index.ts"], github_actions=True, full=True))
         for path, body in {
             "js/core/dist/index.d.ts": "export declare const a = 2;\n",
             "doc/index.md": "# Changed\n",
@@ -521,6 +543,36 @@ class SelectionTest(unittest.TestCase):
                 selector.run("check", self.plan(["doc/index.md"]))
         self.assertTrue(builds(["doc/index.md"]))
 
+    def test_only_an_explicit_all_builds_the_full_site(self):
+        self.site_workspace()
+
+        def site(paths, units=None):
+            return [
+                call[2:-1]
+                for call in self.calls(paths, units=units)
+                if call[1:3] == ["run", "build"] and call[-1] == "doc"
+            ]
+
+        mpa = ["build", *selector.local_site(self.root)]
+        # A shared input checks every package, still on the server alone.
+        self.assertEqual(site(["bun.lock"]), [mpa])
+        self.assertEqual(site(None), [["build"]])
+
+    def test_a_site_whose_inputs_change_during_its_build_is_not_recorded(self):
+        self.site_workspace()
+        build = ["bun", "run", "build", *selector.local_site(self.root), "doc"]
+        # The key before and after each build; a recorded pass computes only the first.
+        with patch.object(selector, "site_key", side_effect=["old", "new", "new", "new", "new"]):
+            built = [build in self.calls(["doc/index.md"]) for _ in range(3)]
+        self.assertEqual(built, [True, True, False])
+
+    def test_a_locked_command_waits_for_the_dist_lock(self):
+        with patch.object(selector, "ROOT", self.root), patch.object(sys, "argv", ["workspace.py", "locked", "false"]):
+            with patch.object(selector, "dist_lock") as lock, self.assertRaises(SystemExit) as exit:
+                selector.main()
+        lock.return_value.__enter__.assert_called_once()
+        self.assertEqual(exit.exception.code, 1)
+
     def test_local_site_build_starts_from_empty_output(self):
         self.site_workspace()
         stale = self.root / selector.LOCAL_SITE_OUTPUT / "stale.html"
@@ -538,7 +590,7 @@ class SelectionTest(unittest.TestCase):
         self.assertTrue(stale.exists())
         # Output it cannot empty fails the check before it builds or records a pass.
         (self.root / "doc/index.md").write_text("# Changed\n")
-        stamp = self.root / "node_modules/.cache/moq-doc-site"
+        stamp = self.root / "node_modules/.cache/moq-doc-site-mpa"
         before = stamp.read_text()
         # A file where the output directory goes cannot be emptied as one, even by root.
         output = self.root / selector.LOCAL_SITE_OUTPUT

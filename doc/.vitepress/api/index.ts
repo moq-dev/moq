@@ -311,11 +311,7 @@ if (import.meta.main) {
 	}
 	const out = join(here, "../../lib/js/api");
 	const reference = { root, packages: [...published.values()], out, docs: join(here, "../..") };
-	if (process.env.GITHUB_ACTIONS === "true") {
-		await generate(reference);
-	} else {
-		await local(reference, here);
-	}
+	await local(reference, here);
 }
 
 async function local(reference: Reference, here: string) {
@@ -324,7 +320,11 @@ async function local(reference: Reference, here: string) {
 	const cache = join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "moq/api-reference");
 	// The fingerprints parse every package's files, which the conversions of changed ones reuse.
 	const sources = new Sources();
-	const keys = fingerprints(reference, [here, join(root, "bun.lock"), join(root, "patches")], sources);
+	const keys = fingerprints(
+		reference,
+		[here, join(root, "bun.lock"), join(root, "patches"), join(root, "flake.nix"), join(root, "flake.lock")],
+		sources,
+	);
 	const entry = join(
 		cache,
 		createHash("sha256")

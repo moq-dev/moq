@@ -127,7 +127,9 @@ test("a raw QUIC URL dials WebTransport over https", async () => {
 // Serve `/certificate.sha256` from `respond`.
 function fingerprintServer(respond: (request: Request) => Response | Promise<Response>) {
 	let requests = 0;
+	// A literal address skips getaddrinfo, which blocks this thread for up to 5 s when the host's nscd stalls.
 	const server = Bun.serve({
+		hostname: "127.0.0.1",
 		port: 0,
 		fetch(request) {
 			requests++;

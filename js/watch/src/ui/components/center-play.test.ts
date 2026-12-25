@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
 import { Effect, Signal } from "@moq/signals";
 import type MoqWatch from "../../element.ts";
-import { centerPlay } from "./center-play.ts";
 
 test("hides the play button while the catalog needs a newer player, audio-only playback fails, or the connection stopped", async () => {
 	// Effects run asynchronously, so each write to `style.display` resolves the pending wait.
@@ -20,6 +19,8 @@ test("hides the play button while the catalog needs a newer player, audio-only p
 
 	// The only DOM the component touches: a button holding an icon span.
 	const original = globalThis.document;
+	const originalHTMLElement = globalThis.HTMLElement;
+	globalThis.HTMLElement ??= class {} as unknown as typeof HTMLElement;
 	globalThis.document = {
 		createElement: () => ({
 			style,
@@ -49,6 +50,7 @@ test("hides the play button while the catalog needs a newer player, audio-only p
 
 	const effect = new Effect();
 	try {
+		const { centerPlay } = await import("./center-play.ts");
 		let next = written();
 		centerPlay(effect, watch);
 		await next;
@@ -106,5 +108,6 @@ test("hides the play button while the catalog needs a newer player, audio-only p
 	} finally {
 		effect.close();
 		globalThis.document = original;
+		globalThis.HTMLElement = originalHTMLElement;
 	}
 });
