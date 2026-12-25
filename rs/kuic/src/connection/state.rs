@@ -103,10 +103,12 @@ impl State {
 		first
 	}
 
-	/// Whether a closed connection owes its close again, for the packet the peer just sent
+	/// Owe the close again if `due`, for the packet the peer just sent
+	///
+	/// A close still owed stays so whatever arrives: only [`Self::close_sent`] settles it.
 	pub(super) fn answer(&mut self, due: bool) {
 		if let Phase::Closed { send_close, .. } = &mut self.0 {
-			*send_close = due;
+			*send_close |= due;
 		}
 	}
 

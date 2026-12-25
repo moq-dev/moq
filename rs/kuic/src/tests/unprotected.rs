@@ -24,14 +24,6 @@ fn long_header(first: u8, version: u32, dst_cid: &[u8], src_cid: &[u8], rest: &[
 	packet
 }
 
-/// The destination and source connection IDs of the long header `datagram` starts with
-fn cids(datagram: &[u8]) -> (Vec<u8>, Vec<u8>) {
-	let (dst_len, rest) = datagram[5..].split_first().unwrap();
-	let (dst_cid, rest) = rest.split_at(usize::from(*dst_len));
-	let (src_len, rest) = rest.split_first().unwrap();
-	(dst_cid.to_vec(), rest[..usize::from(*src_len)].to_vec())
-}
-
 /// Drive a new pair until the server sent its first flight, returning the connection ID it chose
 fn first_flight() -> (Pair, ConnectionHandle, ConnectionHandle, Vec<u8>) {
 	let mut pair = Pair::default();
@@ -186,6 +178,36 @@ fn version_negotiation_echoes_both_connection_ids() {
 				let server_ch = pair.server.assert_accept();
 				pair.finish_connect(client_ch, server_ch);
 			}
+		}
+	}
+}
+
+/// A client ignores a Version Negotiation packet that lists no version or a truncated one, and
+/// reads any whole list (RFC 8999 section 6)
+#[test]
+fn malformed_version_list_is_ignored() {
+	let _guard = subscribe();
+	for (versions, ends) in [
+		(&[][..], false),
+		(&hex!("0a1a"), false),
+		(&hex!("0a1a2a3a 0000"), false),
+		(&hex!("0a1a2a3a"), true),
+		(&hex!("00000001"), false),
+	] {
+		let mut pair = Pair::default();
+		let client_ch = pair.begin_connect(client_config());
+		pair.drive_client();
+		let (dst_cid, src_cid) = cids(&pair.server.inbound[0].2);
+		let now = pair.time;
+		let packet = version_negotiation(&src_cid, &dst_cid, versions);
+		pair.client.inbound.push_back((now, None, packet));
+		pair.drive_client();
+		let error = pair.client_conn_mut(client_ch).error().cloned();
+		assert_eq!(error, ends.then_some(ConnectionError::VersionMismatch), "{versions:x?}");
+		if !ends {
+			pair.drive();
+			let server_ch = pair.server.assert_accept();
+			pair.finish_connect(client_ch, server_ch);
 		}
 	}
 }

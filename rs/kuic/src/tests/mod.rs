@@ -48,6 +48,7 @@ mod admission;
 pub(crate) mod allocation;
 mod characterize;
 mod endpoint_paths;
+mod foreign;
 mod initial_rtt;
 mod keep_alive;
 mod key_limits;
@@ -4705,6 +4706,39 @@ fn a_peer_heard_on_a_new_path_brings_no_probe_forward() {
 	assert_eq!(pair.server_conn_mut(server_ch).remote_address(), moved);
 }
 
+/// A packet from another address, as after a NAT rebinding, doesn't cancel the CONNECTION_CLOSE a
+/// closed connection still owes the validated one (RFC 9000 section 10.2.1)
+#[test]
+fn a_packet_from_another_address_leaves_the_close_owed() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	let (client_ch, server_ch) = pair.connect();
+	pair.drive();
+
+	let now = pair.time;
+	pair.server_conn_mut(server_ch).close(now, VarInt(42), "why".to_owned());
+	pair.client_conn_mut(client_ch).ping();
+	pair.drive_client();
+	let (_, ecn, ping) = pair.server.inbound.pop_front().unwrap();
+	let moved = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), pair.next_port());
+	let accepted = pair.server_conn_mut(server_ch).stats().frame_rx.ping;
+	pair.server.receive_from(now, ecn, &ping, moved);
+	pair.server.receive_only(now, moved);
+	assert_eq!(
+		pair.server_conn_mut(server_ch).stats().frame_rx.ping,
+		accepted + 1,
+		"the closed connection read the PING"
+	);
+
+	pair.drive_server();
+	pair.drive_client();
+	assert_matches!(
+		pair.client_conn_mut(client_ch).error(),
+		Some(ConnectionError::ApplicationClosed(close))
+			if close.error_code == VarInt(42) && close.reason == "why"
+	);
+}
+
 /// A closing endpoint sends only CONNECTION_CLOSE (RFC 9000 §10.2.1), so the PATH_CHALLENGE a
 /// migration queued for the previous path never goes out after a close, and the close is the
 /// first transmit, as drivers that publish a local close once it is sent rely on.
@@ -7469,34 +7503,15 @@ fn application_close_in_initial_is_rejected() {
 	let client_cid = ConnectionId::new(&initial[7 + dcid_len..7 + dcid_len + scid_len]);
 
 	// Forge a server Initial packet whose payload is a single APPLICATION_CLOSE (0x1d) frame.
-	// Initial packets are protected with keys derived from the client's original destination
-	// connection ID, which travels in the clear, so anyone who observes the handshake can do this.
-	let keys = server_config()
-		.crypto
-		.initial_keys(Version::from_wire(version).unwrap(), orig_dst_cid)
-		.unwrap();
-	let number = PacketNumber::U8(0);
-	let header = Header::Initial(InitialHeader {
+	let header = InitialHeader {
 		dst_cid: client_cid,
 		src_cid: ConnectionId::new(&[]),
 		token: Bytes::new(),
-		number,
+		number: PacketNumber::U8(0),
 		version,
-	});
-	let mut packet = Vec::new();
-	let partial = header.encode(&mut packet, INITIAL_MTU.into());
-	let header_len = packet.len();
+	};
 	// APPLICATION_CLOSE: type 0x1d, Error Code (varint) = 42, Reason Phrase Length (varint) = 0
-	packet.extend_from_slice(&[0x1d, 0x2a, 0x00]);
-	// PADDING, so that the packet is long enough for header protection sampling
-	packet.resize(header_len + 16, 0);
-	// Room for the AEAD tag
-	packet.resize(packet.len() + keys.packet.local.tag_len(), 0);
-	partial.finish(
-		&mut packet,
-		keys.header.local.as_ref(),
-		Some((crate::path::Id::ZERO, 0, keys.packet.local.as_ref())),
-	);
+	let packet = seal_initial(Side::Server, orig_dst_cid, header, 0, &[0x1d, 0x2a, 0x00]);
 
 	let event = client.handle(
 		now,
@@ -7504,7 +7519,7 @@ fn application_close_in_initial_is_rejected() {
 			remote: server_addr,
 			local_ip: None,
 			ecn: None,
-			data: BytesMut::from(&packet[..]),
+			data: packet,
 			arrival: None,
 		},
 		&mut buf,

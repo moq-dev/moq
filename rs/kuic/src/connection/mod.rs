@@ -3937,6 +3937,12 @@ impl<R: Route> Conn<R> {
 				};
 				let _guard = span.enter();
 
+				// Before the packet's number is recorded or the handshake's timeout restarts, as a
+				// discarded packet was not processed (RFC 9000 sections 10.1 and 12.3)
+				if self.state.is_handshake() && self.is_foreign(&packet.header) {
+					return Step::Next;
+				}
+
 				let is_duplicate = |n| self.paths[path].spaces[packet.header.space()].dedup.insert(n);
 				if number.is_some_and(is_duplicate) {
 					debug!("discarding possible duplicate packet");
@@ -3975,18 +3981,6 @@ impl<R: Route> Conn<R> {
 					}
 					return Step::Next;
 				} else {
-					if let Header::Initial(InitialHeader { token, .. }) = &packet.header
-						&& let Phase::Handshake(hs) = self.state.phase()
-						&& self.side.is_server()
-						&& token != &hs.expected_token
-					{
-						// Clients must send the same retry token in every Initial. Initial
-						// packets can be spoofed, so we discard rather than killing the
-						// connection.
-						debug!("discarding Initial with invalid retry token");
-						return Step::Next;
-					}
-
 					self.process_authenticated_packet(time, path, remote, local_ip, ecn, number, packet)
 				}
 			}
@@ -4007,6 +4001,41 @@ impl<R: Route> Conn<R> {
 			self.replay_early_1rtt(now);
 		}
 		Step::Next
+	}
+
+	/// Whether a handshake packet names another token or source connection ID than the peer's first
+	/// ones, and so is discarded: Initial packets can be spoofed, so it doesn't end the connection
+	#[cold]
+	#[inline(never)]
+	fn is_foreign(&self, header: &Header) -> bool {
+		let Phase::Handshake(state) = self.state.phase() else {
+			return false;
+		};
+		let src_cid = match header {
+			Header::Initial(InitialHeader { src_cid, token, .. }) => {
+				// Clients must send the same retry token in every Initial
+				if self.side.is_server() && token != &state.expected_token {
+					debug!("discarding Initial with invalid retry token");
+					return true;
+				}
+				src_cid
+			}
+			Header::Long {
+				ty: LongType::Handshake,
+				src_cid,
+				..
+			} => src_cid,
+			_ => return false,
+		};
+		// The server's first Initial is what sets the connection ID the rest are held to
+		if state.rem_cid_set && *src_cid != self.rem_handshake_cid {
+			debug!(
+				"discarding packet with mismatched remote CID: {} != {}",
+				self.rem_handshake_cid, src_cid
+			);
+			return true;
+		}
+		false
 	}
 
 	/// Recheck from the front after each packet since a Handshake can unlock an earlier 1-RTT.
@@ -4369,16 +4398,8 @@ impl<R: Route> Conn<R> {
 			}
 			Header::Long {
 				ty: LongType::Handshake,
-				src_cid: rem_cid,
 				..
 			} => {
-				if rem_cid != self.rem_handshake_cid {
-					debug!(
-						"discarding packet with mismatched remote CID: {} != {}",
-						self.rem_handshake_cid, rem_cid
-					);
-					return Ok(());
-				}
 				self.on_path_validated(path);
 
 				self.process_early_payload(time, path, packet)?;
@@ -4435,12 +4456,6 @@ impl<R: Route> Conn<R> {
 					self.rem_handshake_cid = rem_cid;
 					self.orig_rem_cid = rem_cid;
 					state.rem_cid_set = true;
-				} else if rem_cid != self.rem_handshake_cid {
-					debug!(
-						"discarding packet with mismatched remote CID: {} != {}",
-						self.rem_handshake_cid, rem_cid
-					);
-					return Ok(());
 				}
 
 				let starting_space = self.highest_space;
@@ -4470,11 +4485,13 @@ impl<R: Route> Conn<R> {
 					trace!("discarding Version Negotiation packet with mismatched source CID");
 					return Ok(());
 				}
-				let supported = packet.payload.chunks(4).any(|x| match <[u8; 4]>::try_from(x) {
-					Ok(version) => self.version.wire() == u32::from_be_bytes(version),
-					Err(_) => false,
-				});
-				if supported {
+				// RFC 8999 section 6: ignore an empty list or one with a truncated version
+				let (versions, truncated) = packet.payload.as_chunks::<4>();
+				if versions.is_empty() || !truncated.is_empty() {
+					trace!("discarding Version Negotiation packet with a malformed version list");
+					return Ok(());
+				}
+				if versions.contains(&self.version.wire().to_be_bytes()) {
 					return Ok(());
 				}
 				debug!("remote doesn't support our version");
