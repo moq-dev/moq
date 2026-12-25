@@ -362,7 +362,9 @@ const GrantWireSchema = z.strictObject({
  * A 2xx carrying one of these admits; anything else refuses. A grant that names
  * nothing is a refusal too, and one that asks to be revalidated must say when it
  * expires, so an outage always has a bound the server chose. One whose `expires` is not in the
- * future is refused as well, so parsing reads the clock.
+ * future is refused as well, so parsing reads the clock. Answer an expired session with a
+ * 403 {@link Refusal} instead: a parse error left to become a 5xx reads as an outage, which the
+ * relay retries while the session stays live.
  *
  * The type is the wire shape, so a parsed grant is the JSON to answer with. A field this
  * schema does not know is refused, as the relay refuses it: a field added later may narrow

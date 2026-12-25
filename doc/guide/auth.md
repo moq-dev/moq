@@ -93,6 +93,8 @@ declare function verifyAppCredential(
 ): Promise<{ tenantId: string; streamId: string; canPublish: boolean } | null>;
 ```
 
+`GrantSchema.parse` throws on an `expires` that has passed. If you copy a stored expiry into the grant, check it first and return `Response.json({ reason: "expired" }, { status: 403 })`: an uncaught throw becomes a 5xx, which the relay treats as an outage and retries, keeping a live session until its previous expiry.
+
 When exposing `--auth-url` off loopback, use `https://` and protect the endpoint with a shared secret (`https://relay:<secret>@api.example.com/moq-auth`).
 
 ## Multi-tenant path patterns
