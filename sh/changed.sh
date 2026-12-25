@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Print the paths the branch changed since BASE, one per line.
 #
-# Usage: sh/changed.sh [--merge-base] [BASE]
+# Usage: sh/changed.sh [--base | --merge-base] [BASE]
 #
+# --base prints the selected base ref before resolving it to a commit.
 # --merge-base prints the resolved merge-base commit instead.
 # BASE: the argument, then $GITHUB_BASE_REF, then the open PR's base,
 # then an upstream named main or release, then origin/main.
@@ -10,9 +11,9 @@
 # upstream cannot distinguish a stacked base from a differently named PR head.
 set -euo pipefail
 
-merge_base_only=
-if [[ "${1:-}" == --merge-base ]]; then
-    merge_base_only=1
+mode=
+if [[ "${1:-}" == --merge-base || "${1:-}" == --base ]]; then
+    mode=$1
     shift
 fi
 base=${1:-}
@@ -57,13 +58,17 @@ if [[ -z "$base" ]]; then
         esac
     fi
 fi
+if [[ "$mode" == --base ]]; then
+    echo "$base"
+    exit
+fi
 merge_base=$(git merge-base "$base" HEAD) || {
     echo "error: cannot resolve merge-base against $base (is full history fetched?)" >&2
     exit 1
 }
 # tee, as in sh/dispatch.sh, waits for a slow reader of a non-blocking stderr.
 tee <<<"changed: base $base" >&2
-if [[ -n "$merge_base_only" ]]; then
+if [[ "$mode" == --merge-base ]]; then
     echo "$merge_base"
     exit
 fi

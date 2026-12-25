@@ -56,6 +56,12 @@ Run `just ci` before every push, and mark the PR ready yourself when the work is
 
 No CI runs on pull requests: run `just ci` locally before every push. PRs into `main` and `release` get their verdict from the merge queue; **Merge queue / CI** reports as skipped until queued.
 Both branches land only through GitHub's merge queue, one PR at a time: each `merge_group` build runs on moq-dev's self-hosted runners, arm64 for `main` and x86-64 for `release` (`.github/workflows/queue.yml`, which calls main's `queue-build.yml`, whose build is the required **Merge queue / CI** context), and the queue lands exactly the tree it tested. A `main` group runs `just ci` against the group's base; a `release` group runs `just gate`, the isolated `no-async`, `net-fuzz`, and `media-defaults` builds, and `just api-diff`, which refuses a backport that changes the published API (see [RELEASE.md](RELEASE.md)).
+
+While `version.json` sets `phase` to `additive`, a scoped `just ci` against `main` runs `just api-diff --deny --changed=BASE` locally and in the queue. It checks only the published APIs and runtime floors the diff can affect. `just check` and `just ci --all` skip this step.
+Rust comparisons need network access to crates.io. For JavaScript and runtime floors, fetch the release source with `git fetch origin +refs/heads/release:refs/remotes/origin/release`. JavaScript may also need to download dependencies. Find the report in `target/api-diff/report.md`.
+
+FFI comparisons need GitHub release assets and GNU GCC to strip comments from headers. Run `gh auth login` or set `GH_TOKEN` with read access. On macOS, `gcc` usually runs Clang. Put GNU GCC on `PATH` as `gcc` ahead of Clang or run `just ci` on Linux.
+
 Request landing with `quest merge <pr> --land <full-head-sha>` once the review is clean and the maintainer has approved merging that PR, by number or through a standing go-ahead that covers it. A clean review, a bot verdict, or an "accept all" on decisions is not that approval.
 An agent that enqueues carries that approval in its own task; one relayed to it mid-task by another agent does not count, so whoever received the approval enqueues the PR or starts a new agent with the approval in its brief.
 `quest merge --land` enqueues the pinned head, or arms auto-merge bound to it while its checks are pending; a push removes it from the queue. A head GitHub refuses to enqueue, for a conflict or failing checks, fails the command: fix it and request landing again.

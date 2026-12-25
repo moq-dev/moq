@@ -65,6 +65,8 @@ class QueryTests(unittest.TestCase):
         (self.repo / "sh").mkdir(parents=True)
         for script in ("dispatch.sh", "changed.sh", "local.sh", "quest.sh", "ls-files.sh", "flake-inputs.py"):
             shutil.copy(ROOT / "sh" / script, self.repo / "sh" / script)
+        (self.repo / "sh/api-diff").mkdir()
+        shutil.copy(ROOT / "sh/api-diff/additive.sh", self.repo / "sh/api-diff")
         shutil.copy(ROOT / "quest.toml", self.repo / "quest.toml")
         # The stubs belong in the base so they do not widen every test's diff.
         shell = self.repo / "sh/shell.sh"
@@ -84,6 +86,7 @@ class QueryTests(unittest.TestCase):
         for command in (
             "bash",
             "git",
+            "jq",
             "sort",
             "mktemp",
             "rm",
@@ -235,7 +238,6 @@ class QueryTests(unittest.TestCase):
             "python3",
             "cargo",
             "release-plz",
-            "jq",
             "shellcheck",
             "shfmt",
             "taplo",
@@ -580,13 +582,14 @@ class QueryTests(unittest.TestCase):
         self.change("rs/dep/src/lib.rs")
         env = dict(self.env)
         env.pop("CI_STRICT")
+        (self.repo / "version.json").write_text('{"phase":"additive"}')
         # Local `just check` skips the strict-only modules.
         result = subprocess.run(
             ["bash", "sh/dispatch.sh", "check", "origin/main"], cwd=self.repo, env=env, text=True, capture_output=True
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = (self.root / "calls").read_text().splitlines()
-        strict = ("rs cross-lint-changed ", "rs send-depth-changed ")
+        strict = ("rs cross-lint-changed ", "rs send-depth-changed ", "api-diff ")
         self.assertFalse(any(call.startswith(strict) for call in calls), calls)
         # Explicitly naming rs_cross in CHECK_MODULES runs it even without CI_STRICT.
         (self.root / "calls").unlink()
@@ -717,11 +720,34 @@ esac
             next(i for i, call in enumerate(calls) if call.startswith("rs test-changed ")),
         )
 
+    def test_api_diff_follows_phase_and_resolved_base(self):
+        version = self.repo / "version.json"
+        self.change("rs/dep/src/lib.rs")
+        self.assertFalse(any(call.startswith("api-diff ") for call in self.run_ci()))
+        version.write_text('{"phase":"breaking"}')
+        self.assertFalse(any(call.startswith("api-diff ") for call in self.run_ci()))
+        version.write_text('{"phase":"additive"}')
+        for base in ("--all", "origin/release"):
+            self.assertFalse(any(call.startswith("api-diff ") for call in self.run_ci(base)))
+        self.env["GITHUB_BASE_REF"] = "release"
+        self.assertFalse(any(call.startswith("api-diff ") for call in self.run_ci("")))
+        # An explicit queue base wins. Widening other checks after a root
+        # orchestration edit still leaves the API diff scoped to that commit.
+        self.change("justfile")
+        sha = self.git("rev-parse", "HEAD")
+        calls = self.run_ci(
+            sha, just='if [[ $1 == api-diff ]]; then [[ $CARGO_TARGET_DIR == "$PWD/target/api-diff-build" ]]; fi'
+        )
+        self.assertEqual([c for c in calls if c.startswith("api-diff ")], [f"api-diff --deny --changed={sha}"])
+
     def rust_ci(self, just="", **env):
         """Runs ci over every Rust module."""
         self.change("rs/dep/src/inner.rs")
         self.change("demo/justfile")
-        self.env.update(env, CHECK_MODULES="rs rs_cross rs_send_depth carla_bridge relay_free_rust relay_free_smoke")
+        (self.repo / "version.json").write_text('{"phase":"additive"}')
+        self.env.update(
+            env, CHECK_MODULES="rs rs_cross rs_send_depth api_diff carla_bridge relay_free_rust relay_free_smoke"
+        )
         return [" ".join(call.split()[:2]) for call in self.run_ci(just=just)]
 
     def test_rust_lane_serializes_every_rust_module(self):
@@ -733,6 +759,7 @@ esac
                 "rs test-changed",
                 "rs cross-lint-changed",
                 "rs send-depth-changed",
+                "api-diff --deny",
                 "carla bridge-check",
                 "relay-free rust-check",
                 "relay-free smoke",
@@ -760,15 +787,15 @@ esac
         : >"{started}/$1-${{2%% *}}"
         for _ in $(seq 600); do
             set -- "{started}"/*
-            [ "$#" -lt 5 ] || break
+            [ "$#" -lt 6 ] || break
             sleep 0.05
         done
-        [ "$#" -eq 5 ] ;;
+        [ "$#" -eq 6 ] ;;
 esac
 """,
             **env,
         )
-        self.assertEqual(len(calls), 7, calls)
+        self.assertEqual(len(calls), 8, calls)
         self.assertLess(calls.index("rs lint-changed"), calls.index("rs test-changed"))
         self.assertLess(calls.index("relay-free rust-check"), calls.index("relay-free smoke"))
 

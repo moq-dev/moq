@@ -427,6 +427,7 @@ tier = "pr"
 tags = ["tooling"]
 paths = [
     "sh/dispatch-query.test.py",
+    "sh/api-diff/additive.sh",
     "quest.toml",
     "sh/dispatch.sh",
     "sh/changed.sh",

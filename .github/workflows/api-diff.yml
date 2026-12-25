@@ -33,16 +33,12 @@ jobs:
           # predictions from history (see .github/actions/rust-cache).
           fetch-depth: 0
           filter: blob:none
+      - uses: ./.github/actions/nix
       - name: Pick the mode
         id: mode
         run: |
-          # `release` has no version.json until the first shared cut lands there.
-          phase=null
-          if [[ -f version.json ]]; then phase=$(jq -r .phase version.json); fi
-          # Only the additive phase forbids a break on `main`.
-          [[ "$phase" == additive ]] || echo "skip=1" >>"$GITHUB_OUTPUT"
-      - if: ${{ !steps.mode.outputs.skip }}
-        uses: ./.github/actions/nix
+          additive=$(nix develop --command just api-diff-additive)
+          [[ "$additive" == true ]] || echo "skip=1" >>"$GITHUB_OUTPUT"
       - if: ${{ !steps.mode.outputs.skip }}
         uses: ./.github/actions/rust-cache
       # The JS baseline is rendered from `release`'s source.

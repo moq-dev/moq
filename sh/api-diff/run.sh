@@ -188,7 +188,7 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
     rustdoc_version=$(rustdoc -Vv)
     script_hash=$(git hash-object sh/api-diff/run.sh sh/api-diff/isolated.py)
     cache=${XDG_CACHE_HOME:-$HOME/.cache}/moq-api-diff/rust
-    mkdir -p "$cache" "$target/api-diff-baseline/cached"
+    mkdir -p "$cache" "$root/target/api-diff-baseline/cached"
     find "$cache" -maxdepth 1 -type f -mtime +30 -delete
 
     snapshot=$(python3 sh/api-diff/locked.py)
@@ -266,7 +266,7 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
             key=$(printf '%s\n' "$rustdoc_version" "$flags" "$script_hash" "$cut" "$name" "$version" \
                 "$features" "${isolated_released[$i]:-}" "${locked[$name]}" | git hash-object --stdin)
             keys[i]=$cache/$key.json
-            copy=$target/api-diff-baseline/cached/$name.json
+            copy=$root/target/api-diff-baseline/cached/$name.json
             if cp "${keys[i]}" "$copy" 2>/dev/null; then
                 touch -c "${keys[i]}"
                 baseline_json[i]=$copy
@@ -322,7 +322,7 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
         cargo doc --locked --no-deps --all-features "${current[@]}"
     fi
     if ((${#baseline[@]})); then
-        CARGO_TARGET_DIR=$target/api-diff-baseline cargo doc --manifest-path "$manifest" --no-deps "${baseline[@]}"
+        CARGO_TARGET_DIR=$root/target/api-diff-baseline cargo doc --manifest-path "$manifest" --no-deps "${baseline[@]}"
     fi
     local jobs=()
     for i in "${!isolated[@]}"; do
@@ -338,10 +338,10 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
         # The same resolved versions, without unifying private features from dependents.
         cp "$out/rust/baseline/Cargo.lock" "$dir/Cargo.lock"
         lib=${released["${crates[$i]} ${versions[$i]}"]}
-        jobs+=("${lib//-/_}"$'\t'"$target/api-diff-baseline/doc"$'\t'--manifest-path$'\t'"$dir/Cargo.toml"$'\t'--no-deps$'\t'-p$'\t'"${crates[$i]}@${versions[$i]}")
+        jobs+=("${lib//-/_}"$'\t'"$root/target/api-diff-baseline/doc"$'\t'--manifest-path$'\t'"$dir/Cargo.toml"$'\t'--no-deps$'\t'-p$'\t'"${crates[$i]}@${versions[$i]}")
     done
     if ((${#jobs[@]})); then
-        printf '%s\n' "${jobs[@]}" | python3 sh/api-diff/isolated.py "$target/api-diff-lanes"
+        printf '%s\n' "${jobs[@]}" | python3 sh/api-diff/isolated.py "$root/target/api-diff-lanes"
     fi
     unset RUSTC_BOOTSTRAP RUSTDOCFLAGS
 
@@ -353,7 +353,7 @@ for package in tomllib.load(sys.stdin.buffer)["package"]:
         fi
         if [[ ! -v "baseline_json[i]" ]]; then
             lib=${released["$name ${versions[$i]}"]}
-            baseline_json[i]=$target/api-diff-baseline/doc/${lib//-/_}.json
+            baseline_json[i]=$root/target/api-diff-baseline/doc/${lib//-/_}.json
             staged=$(mktemp "$cache/.staged.XXXXXX")
             cp "${baseline_json[i]}" "$staged"
             mv "$staged" "${keys[i]}"

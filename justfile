@@ -122,6 +122,10 @@ ci $BASE="":
 gate *modules:
     CHECK_MODULES={{ quote(modules) }} just ci --all
 
+# Print whether main is in the additive phase for Weekly release.
+api-diff-additive:
+    sh/api-diff/additive.sh
+
 # Diff every published API against its last release: `just api-diff [--deny] [--changed=BASE] [rust|js|ffi|floors]...`.
 # `floors` treats a raised minimum Python, Rust, or JS engine as a break.
 # `--deny` fails on any break, as backports into `release` must; `--changed=BASE` diffs only what the diff since BASE can change.

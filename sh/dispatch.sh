@@ -72,6 +72,7 @@ if [[ "$base" == --all ]]; then
 else
     # Resolved once, so sh/rs/select.sh and quest test (see task) diff from the
     # same commit, a stacked PR's base included.
+    base=$(sh/changed.sh --base "$base")
     CHANGED_BASE=$(sh/changed.sh --merge-base "$base")
     export CHANGED_BASE
     sh/changed.sh "$CHANGED_BASE" >"$changed"
@@ -199,6 +200,9 @@ module rs_cross "${scope[rs]%)}|flake\.(nix|lock)$)" \
 # on the nightly compiler the flake pins (see sh/rs/send-depth.sh).
 module rs_send_depth "${scope[rs]%)}|flake\.(nix|lock)$)" \
     tools='cargo jq nix python3' compiles=check lane=rust parallel=rs_send_depth strict memo
+# scope.py selects the published surfaces, including non-Rust ones. Never
+# memoize this verdict: a new release can move the baseline under the same diff.
+module api_diff '' tools='bun cargo jq python3' compiles=check lane=rust parallel=api_diff strict
 # Standalone manifests can live outside the Rust workspace selection.
 module standalone_locks '((^|/)Cargo\.(toml|lock)|^sh/rs/standalone-locks\.py)$' tools='cargo python3' fix
 # rs/Cargo.nix records each crate's dependencies, features, and targets,
@@ -575,6 +579,25 @@ step() {
         check:rs_snippets) run python3 doc/lib/snippets/check.py rust ;;
         check:rs_cross) run just rs cross-lint-changed "$rs_list" ;;
         check:rs_send_depth) run just rs send-depth-changed "$rs_list" ;;
+        check:api_diff)
+            # --all has no diff. A root orchestration change still has one,
+            # even though it widens the other modules to the whole repository.
+            case "$base" in
+                --all | release | */release) return 0 ;;
+            esac
+            local additive
+            additive=$(sh/api-diff/additive.sh)
+            [[ "$additive" == true ]] || return 0
+            # Remove after rollout: queue-build.yml runs from main, so the
+            # group introducing this lane still runs the old, token-bearing
+            # API diff step after Check.
+            if [[ "${GITHUB_WORKFLOW:-}" == Queue && -z "${GH_TOKEN:-}" ]] &&
+                git grep -qF -e '--changed=' "$CHANGED_BASE" -- .github/workflows/queue-build.yml; then
+                say "api-diff: handled by the separate queue step"
+                return 0
+            fi
+            CARGO_TARGET_DIR="$PWD/target/api-diff-build" run bash sh/local.sh just api-diff --deny --changed="$CHANGED_BASE"
+            ;;
         check:relay_free_rust) run just relay-free rust-check ;;
         check:relay_free_smoke) run just relay-free smoke ;;
         check:carla_bridge) run just carla bridge-check ;;
