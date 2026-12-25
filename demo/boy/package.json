@@ -16,15 +16,14 @@
 		"@moq/json": "workspace:^",
 		"@moq/net": "workspace:^",
 		"@moq/signals": "workspace:^",
+		"@moq/ui": "workspace:^",
 		"@moq/watch": "workspace:^",
-		"solid-js": "^1.9.21",
 		"zod": "^4.6.7"
 	},
 	"devDependencies": {
 		"@moq/common": "workspace:*",
 		"@types/bun": "^1.5.0",
 		"typescript": "7.1.2",
-		"vite": "^8.4.5",
-		"vite-plugin-solid": "^2.11.17"
+		"vite": "^8.4.5"
 	}
 }

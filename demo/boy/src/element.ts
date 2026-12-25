@@ -9,7 +9,7 @@
 import * as Moq from "@moq/net";
 import type { GameConfig } from "./game.ts";
 import { Game } from "./game.ts";
-import { mount } from "./ui/element.tsx";
+import { mount } from "./ui/element.ts";
 
 /** The attributes the element observes. */
 const OBSERVED = ["url", "prefix", "prefix-game", "prefix-viewer"] as const;

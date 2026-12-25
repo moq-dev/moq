@@ -64,8 +64,8 @@ export const KEY_MAP: Record<string, string> = {
  * A Game Boy streaming session for the non-UI backend.
  *
  * Manages video/audio playback, input commands, and status tracking
- * for a single game session. The UI layer (SolidJS components) reads
- * signals from this class to render the interface.
+ * for a single game session. The UI layer reads signals from this
+ * class to render the interface.
  */
 export class Game {
 	/** The session identifier, such as the ROM name. */
