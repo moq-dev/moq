@@ -67,7 +67,8 @@ pub struct Config {
 	/// without limit.
 	pub max_concurrent_bi_streams: Option<usize>,
 	/// How long each stream message, finish, and reset takes to reach its reader, on the ambient
-	/// clock. Zero delivers at once.
+	/// clock. Zero delivers at once, so a reset never replaces a finish: a test for one that does
+	/// needs latency.
 	pub latency: Duration,
 }
 
@@ -507,7 +508,8 @@ struct Channel {
 	/// How the channel closed, once it has.
 	end: Option<End>,
 	/// When a finish reaches the reader under [`Config::latency`], until the reader
-	/// takes it: the writer counts it acknowledged only then.
+	/// takes it, when [`poll_closed`](poll::SendStream::poll_closed) counts it acknowledged.
+	/// A reset replaces it only until it lands.
 	finished: Option<kio::clock::Instant>,
 }
 
