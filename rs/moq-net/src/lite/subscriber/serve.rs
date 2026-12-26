@@ -939,7 +939,7 @@ pub(super) struct ServeLoop {
 	/// Lite-07: a cancel or a lowered cap waits for the subscription continuing this one to be
 	/// answered.
 	handing: bool,
-	/// What [`ServeLoop::poll`] last passed to [`track::Producer::set_fed`].
+	/// What [`ServeLoop::poll`] last passed to [`track::Producer::set_fed_beside`].
 	last_fed: FedState,
 }
 
@@ -1804,7 +1804,7 @@ impl ServeLoop {
 				}
 				(_, Sub::Active(active)) if active.demand.is_some() => {
 					if self.last_fed != FedState::Active || active.fed_dirty {
-						self.serving.set_fed(active.fed());
+						self.serving.set_fed_beside(active.fed(), active.unplaced());
 						active.fed_dirty = false;
 						self.last_fed = FedState::Active;
 					}

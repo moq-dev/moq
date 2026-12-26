@@ -417,10 +417,13 @@ impl TrackState {
 	}
 
 	/// Whether a bounded window reads from the cache: whenever readers may, and on a copy no
-	/// subscription feeds, whose groups in the window are the groups themselves however old
-	/// its live edge is. An open window still waits for the feed.
+	/// subscription feeds a group in it, whose groups here are the groups themselves however old
+	/// the live edge is. An open window still waits for the feed.
 	pub(in crate::model::track) fn serves_bounded(&self, window: &Window) -> bool {
-		self.readable() || self.data.upstream.fed.is_none() && window.end().is_some()
+		self.readable()
+			|| window.end().is_some()
+				&& (!self.data.upstream.fed.feeds_any(window)
+					|| matches!(self.data.upstream.feed, Feed::Answered { .. }))
 	}
 
 	/// Whether the live edge reached `fin`, counting a gap up to it that was wholly given up
@@ -794,8 +797,13 @@ impl TrackState {
 	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(in crate::model::track) fn report_answer(&self, largest: Option<Position>, finished: Option<bool>) {
 		if let (Some(largest), Some(finished)) = (largest, finished) {
-			self.cache
-				.report_largest(largest, finished, self.skipped(largest.group));
+			let raised = (self.cache).report_largest(largest, finished, self.skipped(largest.group));
+			// It may convict the reads below it before anything lands above them.
+			if raised && let Some(edge) = self.reported_edge(&Servable::ALL) {
+				self.cache.wakes().report_edge(edge.key);
+				self.cache.wakes().presented(edge.timestamp);
+				self.cache.record_change(edge.key);
+			}
 		}
 	}
 

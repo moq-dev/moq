@@ -2598,7 +2598,7 @@ export class Publisher {
 
 		// Give up, as `hole` says, whatever part of `[start, end)` this subscription has not been
 		// served or given up yet.
-		const drop = async (start: bigint, end: bigint, hole: Hole): Promise<boolean> => {
+		const drop = async (start: bigint, end: bigint, hole: QueuedHole): Promise<boolean> => {
 			if (!record) return true;
 			for (const gap of record.untold(start, end)) {
 				// The starts inside a whole group whose stream is still serving are its GROUP_END's to
@@ -2614,12 +2614,16 @@ export class Publisher {
 		};
 
 		// Forward a verdict the reader reached on `[start, end)`, which its record already took in, so
-		// nothing went out over it. A drop of a group held whole names its span.
+		// nothing went out over it. A drop of a group held whole names its span, past any start told
+		// already. Mirrors the Rust `TrackRun::tell_span`.
 		const forward = async (start: bigint, end: bigint, hole: QueuedHole): Promise<boolean> => {
 			if (!record || start >= end) return true;
-			if (hole.reason !== "skip") end = spanEnd(end);
-			record.tell(start, end);
-			return sendHole(start, end, hole);
+			const span = hole.reason === "skip" ? end : spanEnd(end);
+			// A start inside the span may be told already, which no message names twice.
+			const rest = record.firstUntold(end, span);
+			const until = rest?.start === end ? rest.end : end;
+			record.tell(start, until);
+			return (await sendHole(start, until, hole)) && drop(until, span, hole);
 		};
 
 		// The track's exclusive final boundary. A Rust subscriber feeds SUBSCRIBE_END
@@ -2723,8 +2727,9 @@ export class Publisher {
 		const groupEnded = new Signal(0);
 		const drops = new Signal(0);
 		// Groups whose stream failed, with why, for the control stream to name, as runs: a group held
-		// whole names its span.
-		const pendingDrops: { start: bigint; end: bigint; hole: QueuedHole }[] = [];
+		// whole names its span. One whose GROUP_END went out (`ended`) names it whole: the record holds
+		// starts inside it as told that the lost stream may never tell. Mirrors the Rust `Dropped`.
+		const pendingDrops: { start: bigint; end: bigint; ended: boolean; hole: QueuedHole }[] = [];
 		// Lite-07: the starts inside whole groups' spans whose GROUP_END a reset may have cut, to name
 		// again as a skip. Mirrors the Rust `GroupOutcomes::cut`.
 		const pendingCuts: Run[] = [];
@@ -2816,10 +2821,14 @@ export class Publisher {
 					}
 				}
 				if (pendingDrops.length > 0) {
-					for (const { start, end, hole } of pendingDrops.splice(0)) {
-						// The rest of the span is told with it; the served start keeps its record.
-						for (const gap of record?.untold(start, end) ?? []) record?.tell(gap.start, gap.end);
-						if (!(await sendHole(start, end, hole))) return false;
+					for (const { start, end, ended, hole } of pendingDrops.splice(0)) {
+						// The rest of the span is told with it, but for the starts told already; the served
+						// start keeps its record.
+						const untold = record?.untold(start + 1n, end) ?? [];
+						for (const gap of untold) record?.tell(gap.start, gap.end);
+						const named = [{ start, end: ended || !record ? end : start + 1n }];
+						if (!ended) for (const gap of untold) insertRun(named, gap.start, gap.end);
+						for (const run of named) if (!(await sendHole(run.start, run.end, hole))) return false;
 					}
 				}
 				// While a range waits for its START, the wait below is armed before `reportStarted` reads
@@ -3260,6 +3269,7 @@ export class Publisher {
 				streaming.add(group.start);
 
 				let atReset: { maxAge: number | undefined } | undefined;
+				let whole = false;
 				const options: RunGroup = {
 					sub,
 					group,
@@ -3276,6 +3286,7 @@ export class Publisher {
 					// The starts inside a group sent whole are accounted for by its GROUP_END, so the
 					// end-of-track scan never drops them.
 					ended: (end) => {
+						whole = true;
 						if (end > group.start + 1n) record?.tell(group.start + 1n, end);
 					},
 					cut: (start, end) => {
@@ -3310,7 +3321,7 @@ export class Publisher {
 						// one says so, and any other failure is dropped for this subscription alone.
 						const budget = group.staleUnder;
 						const hole = snapshotHole(budget === undefined ? holeOf(failed) : staleHole(budget), atReset);
-						pendingDrops.push({ start: group.start, end, hole });
+						pendingDrops.push({ start: group.start, end, ended: whole, hole });
 						drops.update((revision) => revision + 1);
 					}
 				})();

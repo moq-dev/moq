@@ -1405,6 +1405,7 @@ impl Misses {
 		// up to its bound, since nothing will produce a group to judge them below; those a
 		// subscription still feeds are awaited, kept out of every span this judges.
 		self.fetch = bound.is_some_and(|bound| bound.fetch);
+		let window_ends = bound.is_some();
 		let ends = bound.map(|bound| bound.end);
 		let (bound, awaited_at) = state.bounded_misses(bound);
 		// The feed's start is unknown until the serving session resolves it, and readers
@@ -1412,9 +1413,12 @@ impl Misses {
 		// groups no subscription feeds, which no start the feed resolves to delivers, so an
 		// upstream range waiting past the live edge holds back none of them. A group the
 		// subscription already dropped can also be filled.
+		let lost = &state.data.eviction.lost;
+		let any = (!window_ends && !lost.dropped.is_empty()).then(|| RangeSet::from_iter(std::iter::once(0..u64::MAX)));
 		let unresolved = match (&state.data.upstream.start, &state.data.upstream.fed) {
 			(super::FeedStart::Pending(_), super::Fed::Groups(fed)) if self.fetch => Some(fed),
-			(super::FeedStart::Pending(_), _) => return asks,
+			(super::FeedStart::Pending(_), _) if lost.dropped.is_empty() && !window_ends => return asks,
+			(super::FeedStart::Pending(_), _) if !window_ends => any.as_ref(),
 			_ => None,
 		};
 		if !state.readable() && bound.is_none() {
@@ -1484,8 +1488,20 @@ impl Misses {
 				.flat_map(|unresolved| unresolved.overlapping(&fed))
 			{
 				let run = run.start.max(fed.start)..run.end.min(fed.end);
-				for covered in state.data.eviction.lost.not_dropped(&run) {
+				for covered in lost.not_dropped(&run) {
+					// An eviction is retryable too. The pending feed may never report the
+					// group again, so keep it in the ask even though it was not dropped by
+					// that feed.
+					let evicted: Vec<u64> = lost
+						.keys
+						.range(covered.clone())
+						.map(|(key, _)| *key)
+						.filter(|key| set.contains(key))
+						.collect();
 					set.remove(covered.start..=covered.end - 1);
+					for key in evicted {
+						set.insert(key..=key);
+					}
 				}
 			}
 			set
@@ -1575,10 +1591,21 @@ impl Misses {
 					span.insert(*run.start()..*run.end() + 1);
 				}
 			}
+			// A pending feed narrows new candidates to dropped and evicted groups, but must
+			// not forget verdicts for the groups it still covers.
+			let clip_span = has_unresolved.then(|| {
+				let mut full = RangeSet::new();
+				if low <= top {
+					full.insert(low..top.saturating_add(1));
+				}
+				full
+			});
+			let clip_span = clip_span.as_ref().unwrap_or(&span);
 			let clip = |set: &RangeSet<u64>| -> RangeSet<u64> {
 				set.iter()
 					.flat_map(|run| {
-						span.overlapping(run)
+						clip_span
+							.overlapping(run)
 							.map(move |s| s.start.max(run.start)..s.end.min(run.end))
 					})
 					.collect()
@@ -1596,6 +1623,14 @@ impl Misses {
 					}
 				}
 				self.stale = stale;
+			}
+			// A deferred gap outside the pending filter must become unjudged again. It
+			// remains eligible when the feed's start resolves, rather than being lost when
+			// the deferred queue is rebuilt below.
+			for (&start, &(end, _)) in &self.deferred.runs {
+				for outside in span.gaps(&(start..end)) {
+					self.judged.remove(outside);
+				}
 			}
 			for (&start, &(end, _)) in &self.deferred.runs {
 				for run in span.overlapping(&(start..end)) {
@@ -2376,7 +2411,7 @@ impl Misses {
 		// at the next live group or the budget's edge too, and the lookup stops there: past
 		// it the keys have another successor, found afresh from where the next stretch starts.
 		// A departed timestamp can lie above an empty departure outside the window.
-		let ceiling = bound.into_iter().chain(edge).chain(drifting.read).min();
+		let ceiling = bound.into_iter().chain(edge).chain(drifting.reach).min();
 		let gone = state.departed_above(from, servable, ceiling).map(|(gone, _)| gone);
 		let mut keys = from..gone.into_iter().chain(ceiling).fold(u64::MAX, u64::min);
 		// A group the cache holds that no walk hands out, such as one the publisher cut, is judged

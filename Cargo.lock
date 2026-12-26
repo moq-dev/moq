@@ -962,9 +962,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.15.0"
+version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bcc41d6ea6a5a81790848dd0b869637a838ca83a3947105d9d9e415cb25f915"
+checksum = "7739e4728d64ba8d226aaa7b43327ae0f9c96845bd55e846e2611132900b3be4"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -4587,7 +4587,7 @@ dependencies = [
  "tracing-test",
  "url",
  "usage-rs",
- "web-transport-proto 0.7.1",
+ "web-transport-proto 0.8.0",
  "workspace-hack",
 ]
 
@@ -4655,7 +4655,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
- "web-transport-proto 0.7.1",
+ "web-transport-proto 0.8.0",
  "workspace-hack",
 ]
 
@@ -5699,6 +5699,15 @@ checksum = "9aa2b01e1d916879f73a53d01d1d6cee68adbb31d6d9177a8cfce093cced1d50"
 dependencies = [
  "futures-core",
  "pin-project-lite",
+]
+
+[[package]]
+name = "ordermap"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6881983c52c2be976c49e2392997568cbc9a976c7d31462cb969fa058c3d486b"
+dependencies = [
+ "indexmap 2.15.0",
 ]
 
 [[package]]
@@ -7217,12 +7226,12 @@ dependencies = [
 
 [[package]]
 name = "sfv"
-version = "0.16.1"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ad2f82c45c83ee1bf0628f2d677a4fd6b08d755c25fad27a9f5600fb2e470b2"
+checksum = "a2f5da0bc47d47695d52d9edddfc354dff81088534e3551f66b675bc4ad9baee"
 dependencies = [
  "base64 0.23.1",
- "indexmap 2.15.0",
+ "ordermap",
  "ref-cast",
 ]
 
@@ -9026,13 +9035,13 @@ dependencies = [
 
 [[package]]
 name = "web-transport-proto"
-version = "0.7.1"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28f8b1596bbca983932bf7c89d8bf5b56e6479c85faf7242d5cdcab3494c91f0"
+checksum = "9882a38c0aea281fb10f26baadbed8622fed444291c3c9ed8b60a3fd98923ffa"
 dependencies = [
  "bytes",
  "http",
- "sfv 0.16.1",
+ "sfv 0.17.0",
  "thiserror 2.0.24",
  "tokio",
  "url",

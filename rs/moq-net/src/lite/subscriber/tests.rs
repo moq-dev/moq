@@ -408,6 +408,47 @@ async fn an_open_range_answered_empty_places_its_time() {
 	assert_eq!(read, Some(66), "no group at or before time 40 is left");
 }
 
+/// An unanswered time range feeds only groups at or after its requested time.
+#[kio::test]
+async fn an_unplaced_time_does_not_feed_older_groups() {
+	let tail = kio::Producer::new(Tail::default());
+	let Sub::Active(mut active) = feed_sub(&tail).await else {
+		unreachable!("feed_sub is active")
+	};
+	active.live = lite::LiveRanges::new(
+		Version::Lite07,
+		&[lite::Range {
+			start: Some(lite::Anchor::Time(10)),
+			end: None,
+			..lite::Range::OPEN
+		}],
+	);
+	assert!(!active.fed().covers(9));
+	assert!(active.fed().covers(10));
+}
+
+/// An unanswered joined range starts at its resumed group, so it cannot hold back older
+/// bounded reads while the publisher waits to answer it.
+#[kio::test]
+async fn an_unanswered_join_does_not_feed_older_groups() {
+	let tail = kio::Producer::new(Tail::default());
+	let Sub::Active(mut active) = feed_sub(&tail).await else {
+		unreachable!("feed_sub is active")
+	};
+	active.live = lite::LiveRanges::new(
+		Version::Lite07,
+		&[lite::Range {
+			start: Some(lite::Anchor::Joined {
+				at: track::Position { group: 10, frame: 0 },
+				max: None,
+			}),
+			..lite::Range::OPEN
+		}],
+	);
+	assert!(!active.fed().covers(9));
+	assert!(active.fed().covers(10));
+}
+
 /// A placed join under a max age may be answered past groups the publisher still holds,
 /// stale for it alone, so its answer places no history reader at its group; one with no
 /// max age skips nothing, so it does, unless it was asked under one before a retune.
@@ -3384,6 +3425,66 @@ async fn serving_over(
 		_working: crate::session::Work::default().start(),
 	});
 	(serve, serving, tail, broadcast)
+}
+
+/// A publisher that answers a bounded history range while it withholds the default live join
+/// asked before it still owes the live edge: its copy counts a live group as owed, which moves
+/// the track off a stalled route, though its feed start is resolved and its reads wait only for
+/// the history. The join's own answer places it.
+#[kio::test]
+async fn a_withheld_latest_join_beside_answered_history_owes_the_live_edge() {
+	let version = Version::Lite07;
+	let start = |id, start, largest| {
+		lite::SubscribeResponse::Start(lite::SubscribeStart {
+			id,
+			start: Some(start),
+			largest,
+		})
+	};
+	let answered = start(1, 0, lite::Edge::Unknown);
+	let edge = lite::Largest {
+		position: Position::group(101),
+		ended: false,
+	};
+	let placed = start(0, 101, lite::Edge::Largest(edge));
+	let latest = lite::Range {
+		start: Some(lite::Anchor::live(Some(Duration::ZERO))),
+		end: None,
+		..lite::Range::OPEN
+	};
+	let history = lite::Range {
+		start: Some(lite::Anchor::Time(0)),
+		end: Some(lite::Anchor::Time(2)),
+		..lite::Range::OPEN
+	};
+	for (answers, owed) in [
+		(vec![answered.clone()], [Some(0), Some(0)]),
+		(vec![answered, placed], [None, Some(0)]),
+	] {
+		let session = crate::lite::test_transport::ScriptedSession::new(encode_responses(version, answers));
+		let (serve, mut serving, _tail, _broadcast) = serving_over(session, version, Duration::ZERO).await;
+		let Sub::Active(active) = &mut serving.sub else {
+			unreachable!("serving_over is active")
+		};
+		active.live = lite::LiveRanges::new(version, &[latest, history]);
+		let _live = serving.serving.subscribe(Subscription::default());
+		let _history = serving.serving.subscribe(Subscription::default().with_range(0..3));
+		let waiter = kio::Waiter::noop();
+		for _ in 0..4 {
+			assert!(serving.poll(&serve, &waiter).is_pending());
+		}
+		let Sub::Active(active) = &serving.sub else {
+			panic!("the subscription ended")
+		};
+		assert_eq!(
+			active.feed_start(),
+			Some((Some(0), false)),
+			"the feed start is resolved"
+		);
+		assert!(!active.fed().covers(100), "no read waits for group 100");
+		let copy = serving.serving.consume();
+		assert_eq!([copy.lacking(100), copy.lacking(101)], owed);
+	}
 }
 
 /// A run no fill owes stays asked while a stream of it still arrives, judged by the copy

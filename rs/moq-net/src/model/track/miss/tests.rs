@@ -562,6 +562,143 @@ async fn a_refused_group_evicted_after_it_arrived_is_asked_again() {
 	assert!(!misses.refused.contains(&2), "its arrival lifted the refusal");
 }
 
+/// An eviction remains retryable while another subscription's start is pending. The feed may
+/// never report that group again, so the pending-start filter must leave it in the ask.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn an_evicted_group_is_asked_again_while_the_feed_start_is_pending() {
+	let broadcast = crate::broadcast::Info::default().produce();
+	let mut track = broadcast
+		.create_track("pending-evicted", crate::track::Info::default())
+		.unwrap();
+	let budget = Duration::from_secs(5);
+	let _reader = track.subscribe(Subscription::default().with_max(budget));
+	for key in [4, 1, 0] {
+		track
+			.create_empty(crate::group::Info { start: key })
+			.unwrap()
+			.finish()
+			.unwrap();
+	}
+	track.request_start(None).unwrap();
+	track
+		.create_empty(crate::group::Info { start: 2 })
+		.unwrap()
+		.finish()
+		.unwrap();
+
+	let state = track.state.read();
+	let drift = Drift {
+		asked: Budget::uniform(budget),
+		budget: Budget::uniform(budget),
+		naming: None,
+		bound: None,
+		edge: state.drift_edge(&Servable::ALL),
+		judged: None,
+	};
+	let mut misses = Misses::default();
+	let mut given_up = Vec::new();
+	let noop = kio::Waiter::noop();
+	misses.judge(
+		&state,
+		(0, 0, None),
+		None,
+		None,
+		Some(Bound { end: 3, fetch: true }),
+		|span| [span].into_iter().collect(),
+		&Delivered::default(),
+		&RangeSet::new(),
+		&drift,
+		&mut given_up,
+		&noop,
+	);
+	drop(state);
+	track.set_fed(crate::track::Fed::Groups(std::iter::once(0..3).collect()));
+	track.modify().unwrap().evict_for_debt(2);
+	let state = track.state.read();
+	let asks = misses.judge(
+		&state,
+		(0, 0, None),
+		None,
+		None,
+		Some(Bound { end: 3, fetch: true }),
+		|span| [span].into_iter().collect(),
+		&Delivered::default(),
+		&RangeSet::new(),
+		&drift,
+		&mut given_up,
+		&noop,
+	);
+	assert!(
+		asks.contains(&2),
+		"the evicted group remains retryable during a pending start"
+	);
+	assert!(!asks.contains(&1), "a group covered by the pending feed is not asked");
+}
+
+/// Groups past the track's max age are named by what the ranges covering them asked: no limit for
+/// history, so a wire names a drop, and a live join's own max beside it. Settling, dropping, and
+/// taking back parts of the run then keeps every verdict within what was given up.
+#[kio::test]
+async fn a_run_past_the_max_age_is_named_and_taken_back_in_parts() {
+	use super::super::super::subscription::{Unheld, Window};
+	use super::super::expiry::Stale;
+	use crate::track::{Range, Start};
+
+	let track = crate::broadcast::Info::default()
+		.produce()
+		.create_track("parts", crate::track::Info::default())
+		.unwrap();
+	let edge = track.state.read().drift_edge(&Servable::ALL);
+	let (bound, max) = (Duration::from_secs(1), Duration::from_secs(5));
+	let history = Range {
+		end: Some(2),
+		..Range::from(Start::Time(0))
+	};
+	let ranges = [(0, history), (1, Range::from(Start::live(Some(max))))];
+	let asked = Window::keyed_placed(ranges, |_| Some(0), None, &Unheld).budget();
+	let drift = |asked: Budget, bound| Drift {
+		budget: asked.clone().clamped(bound),
+		naming: bound.map(|_| asked.clone()),
+		asked,
+		bound,
+		edge: edge.clone(),
+		judged: Some(Servable::ALL),
+	};
+	let expired = drift(asked.clone(), Some(bound));
+	assert_eq!(expired.named_for(1, Stale::MaxAge), Duration::MAX);
+	assert_eq!(expired.named_for(3, Stale::MaxAge), max);
+	let narrow = drift(Budget::uniform(bound / 2), Some(bound));
+	assert_eq!(narrow.named_for(3, Stale::Budget), bound / 2);
+	assert_eq!(
+		narrow.named_for(3, Stale::MaxAge),
+		bound,
+		"no wider budget overturns it"
+	);
+
+	let runs = |set: &RangeSet<u64>| set.iter().cloned().collect::<Vec<_>>();
+	let mut misses = Misses::default();
+	let mut given_up = Vec::new();
+	misses.give_up_stale(0..6, bound, &expired, &mut given_up);
+	assert_eq!(given_up, [(0..3, Hole::stale(Duration::MAX)), (3..6, Hole::stale(max))]);
+	misses.give_up_skipped(1..2, &mut given_up);
+	misses.give_up(4..5, &mut given_up);
+	assert_eq!(misses.stale_runs().cloned().collect::<Vec<_>>(), [0..1, 2..4, 5..6]);
+	#[cfg(debug_assertions)]
+	misses.assert_agreement();
+
+	assert!(misses.retake(&expired).is_empty(), "nothing passes the track's max age");
+	// Without that bound the stale parts are owed again, and the final ones stand.
+	let reopened = misses.retake(&drift(asked, None));
+	assert_eq!(runs(&reopened), [0..1, 2..4, 5..6]);
+	for run in reopened {
+		misses.reopen(run);
+	}
+	assert_eq!(runs(misses.given_up()), [1..2, 4..5]);
+	#[cfg(debug_assertions)]
+	misses.assert_agreement();
+}
+
 /// A peer repeating a drop of the same run costs one entry, not one per message, and a
 /// wider repeat records what it adds.
 #[test]

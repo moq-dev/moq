@@ -63,18 +63,7 @@ struct Known {
 	cases: &'static [(&'static str, &'static [Rule])],
 }
 
-const KNOWN: [Known; 6] = [
-	Known {
-		issue: "https://github.com/moq-dev/moq/issues/14198",
-		cases: &[
-			("bounded_beside_waiting_feed", &[Rule::Lost, Rule::Ended]),
-			("fetch_beside_a_waiting_fetch", &[Rule::Cached]),
-			("lookup_beside_a_live_join", &[Rule::Woken]),
-			("miss_under_pending_start", &[Rule::Lost]),
-			("unplaced_time_feeds_from_itself", &[Rule::Lost, Rule::Ended]),
-			("withheld_time", &[Rule::Lost, Rule::Ended]),
-		],
-	},
+const KNOWN: &[Known] = &[
 	Known {
 		issue: "https://github.com/moq-dev/moq/issues/14200",
 		cases: &[
@@ -82,7 +71,6 @@ const KNOWN: [Known; 6] = [
 			("fetch_past_max_age_of_a_finished_track", &[Rule::Waiting]),
 			("lapsed_copy_read_from_a_time", &[Rule::Expired]),
 			("lapsed_copy_served", &[Rule::Expired]),
-			("supersession_across_refetch", &[Rule::Expired]),
 		],
 	},
 	Known {
@@ -100,10 +88,6 @@ const KNOWN: [Known; 6] = [
 		],
 	},
 	Known {
-		issue: "https://github.com/moq-dev/moq/issues/14202",
-		cases: &[("verdict_outside_what_was_given_up", &[Rule::Agreed])],
-	},
-	Known {
 		issue: "https://github.com/moq-dev/moq/issues/14203",
 		cases: &[
 			("widened_after_delivery", &[Rule::Repeated]),
@@ -111,7 +95,8 @@ const KNOWN: [Known; 6] = [
 		],
 	},
 	Known {
-		issue: "https://github.com/moq-dev/moq/issues/13703",
+		// The successor arrived on an earlier copy, then again as the live reader joined.
+		issue: "https://github.com/moq-dev/moq/issues/14261",
 		cases: &[("live_join_on_a_cold_copy", &[Rule::Expired])],
 	},
 ];
@@ -247,7 +232,7 @@ fn a_racing_cache_stays_lawful() {
 fn found_bugs_stay_fixed() {
 	let replay = replay();
 	let mut known = BTreeMap::new();
-	for Known { issue, cases } in &KNOWN {
+	for Known { issue, cases } in KNOWN {
 		known.extend(cases.iter().map(|(case, rules)| (*case, (*issue, *rules))));
 	}
 	let root = std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");

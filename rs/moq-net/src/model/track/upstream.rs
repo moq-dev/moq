@@ -106,7 +106,15 @@ pub(super) struct Upstream {
 	/// Bumped whenever `fed` changes, so a fetch waiting on a group the feed no longer covers
 	/// judges it again.
 	pub(super) fed_revision: u64,
+	/// The groups the demand's ranges may still deliver beside `fed`, each from the lowest its
+	/// range could start at, while the publisher has yet to say where. Set only with `fed`. A
+	/// read never waits for one, but the route owes it, so a standby counts it (see
+	/// [`TrackState::debt`]).
+	pub(super) unplaced: RangeSet<u64>,
 	/// The route's live feed starts past a gap after everything cached, so the cache
 	/// below this group is unjudgeable for readers with a finite delay budget.
 	pub(super) live_floor: Option<u64>,
+	/// The largest group upstream reported, once skipped: never produced, so no live edge, even
+	/// after the cache forgets the skip.
+	pub(super) skipped_largest: Option<u64>,
 }

@@ -821,10 +821,21 @@ impl Fed {
 	}
 
 	/// Whether a subscription feeds group `key` to the copy.
-	fn covers(&self, key: u64) -> bool {
+	pub(crate) fn covers(&self, key: u64) -> bool {
 		match self {
 			Self::All => true,
 			Self::Groups(groups) => groups.contains(&key),
+		}
+	}
+
+	/// Whether a subscription feeds the copy any group `window` reads.
+	fn feeds_any(&self, window: &Window) -> bool {
+		match self {
+			Self::All => true,
+			Self::Groups(groups) => (groups.iter()).any(|run| {
+				let mut read = window.runs(run.start);
+				read.next().is_some_and(|read| *read.start() < run.end)
+			}),
 		}
 	}
 
@@ -950,9 +961,9 @@ pub(crate) struct CacheState {
 	// The keys in `lookup` the live feed holds ([`Slot::visible`]): the searches for
 	// live content walk these, so fetched backfill between them costs nothing.
 	visible: BTreeSet<u64>,
-	// First verified timestamps of live groups, plus the lowest departed stamp per cache gap.
+	// First verified timestamps of cached groups, plus the lowest departed stamp per cache gap.
 	// A first frame publishes under a shared track guard so it wakes only affected readers.
-	stamps: std::sync::RwLock<BTreeMap<u64, Timestamp>>,
+	stamps: std::sync::RwLock<BTreeMap<u64, Stamp>>,
 	contents: group::Contents,
 
 	// Out-of-cache copies: detached writers, shed-frame flights, re-offer holds, and lent heads.
@@ -1136,7 +1147,8 @@ pub(crate) use cursor::Rank;
 #[cfg(test)]
 use cursor::Walked;
 use cursor::{
-	Admitted, Cursor, DropCursor, Edge, Filter, LiveWalk, PresentationEdge, Published, Walk, WholeEdge, placed_of,
+	Admitted, Cursor, DropCursor, Edge, EdgeFrom, Filter, LiveWalk, PresentationEdge, Published, Walk, WholeEdge,
+	placed_of,
 };
 pub(super) use cursor::{FoldTerms, Joined, Pick, Ranking, Reservation, Scan, Servable};
 use expiry::settled;
@@ -1164,7 +1176,7 @@ pub(super) use producer::{DemandState, TrackWeak};
 #[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 pub(crate) use producer::{EdgesBench, JoinBench, RankedBench};
 pub(super) use slot::{BORN_OVERHEAD, CACHE_OVERHEAD, RUN_OVERHEAD};
-use slot::{Lent, Slot, reached};
+use slot::{Lent, Slot, Stamp, StampFrom, reached};
 pub(super) use spans::{Rule, Spans};
 pub use subscriber::{Control, Refreshing, Request, Subscriber};
 use subscriber::{Inner, Logical, Reported, Ticket, skips};

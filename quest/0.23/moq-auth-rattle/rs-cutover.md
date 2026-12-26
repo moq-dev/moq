@@ -39,7 +39,7 @@ Public API: potentially breaking in `rs/moq-auth` (`0.23`, allowed per [#13783](
 
 ## Required
 
-- [Move kio, paths, and kixel_net Rattle foundation crates into moq](/quest/0.23/moq-auth-rattle/foundation-crates.md) - provides `rattle/{kio,paths,kixel_net}` that `rattle/moq_auth` depends on
+- [Move kio, paths, and kixel_net Rattle foundation crates into moq](/quest/0.22.x/moq-auth-rattle/foundation-crates.md) - provides `rattle/{kio,paths,kixel_net}` that `rattle/moq_auth` depends on
 - [Spike: Split moq-auth Key into SigningKey / VerifyingKey / VerifyingSet and fold Request::detail into Event::End](/quest/0.23/auth-signing-verifying-keys-spike.md) - settles `0.23` `moq-auth` key and request API shape before cutover
 - [Add ML-DSA JWS signing to moq-auth in Rust and JS](/quest/0.23/auth-ml-dsa.md) - settles `0.23` `moq-auth` crypto/key surface before cutover
 

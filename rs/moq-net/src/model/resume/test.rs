@@ -7792,6 +7792,48 @@ fn a_parked_group_wakes_when_the_route_changes() {
 	assert!(wake.0.load(std::sync::atomic::Ordering::Relaxed));
 }
 
+#[test]
+#[cfg(feature = "async")]
+fn a_repeated_parked_group_read_does_not_settle_the_route_again() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = copy();
+	routes.serve(a.consume());
+	write(&a, 10);
+	write(&a, 11);
+	let mut sub = history(&logical);
+	assert_eq!(drain(&mut sub, false), [11, 10]);
+	let b = track::Request::new(Arc::new(broadcast::Info::default()), "video");
+	routes.serve(b.consume());
+	a.abort(Error::Stream(StreamError::Cancel)).unwrap();
+	let mut b = b.accept(crate::track::Info::timed());
+	b.received();
+	b.anchored();
+	b.start_at(11).unwrap();
+	sub.edit(track::Edit {
+		placed: Default::default(),
+		retire: Vec::new(),
+		add: vec![(
+			1,
+			track::Range {
+				start: crate::track::Start::Time(5),
+				end: Some(9),
+				..Default::default()
+			},
+		)],
+		feed: false,
+	})
+	.unwrap();
+	let noop = kio::Waiter::noop();
+	assert!(sub.poll_recv_group(&noop).is_pending());
+	let wake = Arc::new(Wake::default());
+	let waiter = kio::Waiter::new(wake.clone().into());
+	while b.poll_subscription_changed(&waiter).is_ready() {}
+	wake.0.store(false, std::sync::atomic::Ordering::Relaxed);
+	assert!(sub.poll_recv_group(&noop).is_pending());
+	assert!(!wake.0.load(std::sync::atomic::Ordering::Relaxed));
+}
+
 /// A reader holding group 2, which its quiet route never finishes, after the front
 /// switched to `copy`, a replacement that starts past it.
 #[cfg(feature = "async")]
