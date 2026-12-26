@@ -45,6 +45,10 @@ export interface FetchState {
 	/** A feed may report a group before its objects arrive. */
 	reported?: track.Position;
 	skippedBelow(key: bigint): bigint;
+	/** Whether a handler is open to fill the groups the copy lacks. */
+	sourced: boolean;
+	/** The cached keys in `[start, end)`, in order. */
+	keys(start: bigint, end: bigint): bigint[];
 	group(key: bigint): import("./group.ts").Producer | undefined;
 }
 

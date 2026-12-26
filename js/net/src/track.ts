@@ -2927,6 +2927,11 @@ export class Producer {
 				largest,
 				reported: producer.#copy ? state.largest.peek() : undefined,
 				skippedBelow: (key) => skippedBelow(state, key),
+				sourced: fillsOf(producer).serving,
+				keys: (start, end) => {
+					const keys = keysOf(producer);
+					return keys.slice(keyIndex(keys, start), keyIndex(keys, end));
+				},
 				group: (key) => cachedSource(producer, key),
 			};
 		};
@@ -7938,11 +7943,13 @@ export class Subscriber {
 	}
 
 	// Ask a fill for a fetch's group at once, written yet or not, as the Rust `fetch_group` queues
-	// one; a group the live feed writes meanwhile answers it. `false` with no handler to ask; `"pending"` until the track is accepted.
+	// one; a group the live feed writes meanwhile answers it. `false` with no handler to ask;
+	// `"pending"` until a handler opens or the track is accepted.
 	#askFetch(key: bigint, cached = false): boolean | "pending" {
 		const producer = this.#state.producer;
 		if (!producer) return false;
-		if (this.#state.info.peek() === undefined && this.#state.closed.peek() === undefined) return "pending";
+		const known = this.#state.info.peek() !== undefined || this.#state.closed.peek() !== undefined;
+		if (!known && !fillsOf(producer).serving) return "pending";
 		if (cachedHolds(producer, key) && !this.#expires(key)) return true;
 		// Let the receive path report a known drop or skip without opening another fill.
 		const hole = this.#state.drops.at(key);
@@ -9013,6 +9020,10 @@ export class Subscriber {
 		};
 		hooks.groupChanged = (subscriber, fn) => subscriber.#groupChanged(fn);
 		hooks.askFetch = (subscriber, key, cached) => subscriber.#askFetch(key, cached);
+		hooks.fillServing = (subscriber) => {
+			const producer = subscriber.#state.producer;
+			return producer && fillsOf(producer).servingChanged;
+		};
 		hooks.asFetch = (subscriber, recovering) => {
 			subscriber.#fetch = recovering ? "recovery" : "fetch";
 			subscriber.#state.fetch = true;

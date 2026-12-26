@@ -65,11 +65,19 @@ import * as Cluster from "./cluster.ts";
 import { encodeDatagram } from "./datagram.ts";
 import { type RequestCondition, requestReason, SubscribeRefused } from "./error.ts";
 import { type Fetch, FetchHeader, FetchOk } from "./fetch.ts";
-import { fetchBounds, type Selection, selectFetch, settleFetch } from "./fetch_serve.ts";
+import { fetchBounds, findLast, type ReadHistory, type Selection, selectFetch, settleFetch } from "./fetch_serve.ts";
 import * as Filter from "./filter.ts";
 import * as Message from "./message.ts";
 import * as Namespace from "./namespace.ts";
-import { encodeFetchEnd, FetchFrame, Frame, Group as GroupMessage, timestampObjectId } from "./object.ts";
+import {
+	EndOfRange,
+	encodeFetchEnd,
+	FetchEndOfRange,
+	FetchFrame,
+	Frame,
+	Group as GroupMessage,
+	timestampObjectId,
+} from "./object.ts";
 import { type MessageLocation, Parameters } from "./parameters.ts";
 import type { PeerSetup } from "./peer.ts";
 import { fromWire, toWire } from "./priority.ts";
@@ -1954,6 +1962,7 @@ export class Publisher {
 		let group: group.Consumer | undefined;
 		let stream: Writer | undefined;
 		let ranking: Priority | undefined;
+		let read: ReadHistory | undefined;
 		let answering = false;
 		try {
 			const join = "subscription" in type ? await this.#joinOf(type.subscription, stop.signal) : undefined;
@@ -1981,7 +1990,12 @@ export class Publisher {
 					});
 				info = join.info;
 				ranking = join.ranking;
-				selection = { kind: "joining", key, skip: 0n, until: join.until };
+				selection = {
+					kind: "joining",
+					key,
+					start: { group: key, object: 0n },
+					end: { group: key, object: join.until ?? 0n },
+				};
 				// Transfer the detached head once. Further requests can use the ordinary cache, or fetch
 				// a group the subscription learned of before it arrived, given up with the subscription.
 				group = join.head ?? hooks.cachedGroup(join.track, key);
@@ -2001,22 +2015,42 @@ export class Publisher {
 				info = found;
 				source = wire.cached?.(type.trackName);
 				const state = source && hooks.fetchState(source);
-				const selected = selectFetch(bounds, state);
-				if ("condition" in selected) return request.refuse("fetch", selected);
-				selection = selected;
-				// The wire lookup takes a cached group synchronously or asks the track's history
-				// responder. A copy without a FETCH path can still serve what it holds.
-				group = wire.fetchGroup
-					? await wire.fetchGroup(type.trackName, selected.key, {
-							priority,
-							signal: stop.signal,
-							drain: stop.signal,
-						})
-					: state?.group(selected.key)?.mirror();
+				const range = selectFetch(bounds, state);
+				if ("condition" in range) return request.refuse("fetch", range);
+				read = (start, end, order) => {
+					const reader = wire.subscribe(type.trackName, {
+						ranges: [{ start, end, priority, order }],
+						placed: new Map([[0, start]]),
+					});
+					hooks.fetches(reader, true);
+					return reader;
+				};
+				const last = await findLast({ range, source, read, signal: stop.signal });
+				if ("condition" in last) return request.refuse("fetch", last);
+				const { key } = last;
+				try {
+					if (msg.groupOrder === "descending" && range.start.group !== key)
+						return request.refuse("fetch", {
+							condition: "not_supported",
+							reasonPhrase: "descending range",
+						});
+					selection = { ...range, key };
+					// The wire lookup takes a cached group synchronously or asks the track's history
+					// responder. A copy without a FETCH path can still serve what it holds.
+					group = wire.fetchGroup
+						? await wire.fetchGroup(type.trackName, key, {
+								priority,
+								signal: stop.signal,
+								drain: stop.signal,
+							})
+						: state?.group(key)?.mirror();
+				} finally {
+					last.release();
+				}
 			}
 			if (!group)
 				return request.refuse("fetch", { condition: "does_not_exist", reasonPhrase: "group unavailable" });
-			const { key, skip } = selection;
+			const { key, start } = selection;
 			const given = untilGivenUp(group, stop.signal);
 			try {
 				const signal = given.signal;
@@ -2042,13 +2076,15 @@ export class Publisher {
 				ranking?.add(stream, key, 0);
 				await untilAborted(new FetchHeader({ requestId: msg.requestId }).encode(stream, version), signal);
 				const out = new FetchWriter({ stream, version, priority: toWire(info.priority) });
+				if (read && source && start.group < key)
+					await this.#writeFetchBelow({ out, read, source, start, end: key, info, cancelled: signal });
 				await this.#writeFetchGroup({
 					out,
 					group,
 					timescale: info.timescale ?? undefined,
 					cancelled: signal,
 					slice: {
-						skip,
+						skip: start.group === key ? start.object : 0n,
 						until: result.until,
 					},
 					tail: result.complete ? result.endOfTrack : undefined,
@@ -2113,6 +2149,59 @@ export class Publisher {
 	}
 
 	/**
+	 * Stream the groups of a range FETCH below its last, `end`, in order. Each is read only once the
+	 * one before it is written, and the keys between two are marked never produced when the track
+	 * proves it, else unknown. Mirrors the Rust `FetchRangeWrite`.
+	 */
+	async #writeFetchBelow(options: {
+		out: FetchWriter;
+		read: ReadHistory;
+		source: TrackProducer;
+		start: Location;
+		end: bigint;
+		info: Info;
+		cancelled: AbortSignal;
+	}): Promise<void> {
+		const { out, read, source, start, end, info, cancelled } = options;
+		let next = start.group;
+		const mark = async (key: bigint) => {
+			if (key <= next) return;
+			const skipped = key - next <= hooks.fetchState(source).skippedBelow(key);
+			await out.missing(key - 1n, skipped ? EndOfRange.NonExistent : EndOfRange.Unknown, cancelled);
+		};
+		const reader = read(start.group, end - 1n, "ascending").ordered();
+		try {
+			for (;;) {
+				const group = await untilAborted(race([reader.nextGroup(), out.stream.closed]), cancelled);
+				if (!group) break;
+				if (group.start < next || group.start >= end) {
+					group.close();
+					continue;
+				}
+				const given = untilGivenUp(group, cancelled);
+				try {
+					await mark(group.start);
+					next = group.start + 1n;
+					await this.#writeFetchGroup({
+						out,
+						group,
+						timescale: info.timescale ?? undefined,
+						cancelled: given.signal,
+						slice: { skip: group.start === start.group ? start.object : 0n },
+						tail: false,
+					});
+				} finally {
+					given.release();
+					group.close();
+				}
+			}
+			await mark(end);
+		} finally {
+			reader.close();
+		}
+	}
+
+	/**
 	 * Stream one group's selected objects for a FETCH or subscription fill.
 	 * A bound ends the response without waiting for the live group's end.
 	 */
@@ -2172,7 +2261,7 @@ export class Publisher {
 			if (oid < slice.skip) continue;
 			await out.object(group.start, frame, cancelled, oid, tie);
 		}
-		if (tail !== undefined) await out.end(tail, cancelled);
+		if (tail !== undefined) await out.end(group.start, tail, cancelled);
 	}
 
 	/**
@@ -3084,19 +3173,23 @@ interface ServeRange {
 	end?: EndLocation;
 }
 
+// An End of Range's Object ID through the end of its group: the largest a varint spells.
+const WHOLE_GROUP = (1n << 62n) - 1n;
+
 // Only frame ordinals and stream ranks are numbers. Timed Object IDs and
 // their exclusive filter bounds can exceed the safe integer range.
 function frameBound(object: bigint): number {
 	return object > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(object);
 }
 
-/** Write one group's fetch objects, inheriting the first object's priority. */
+/** Write a fetch stream's objects in order, inheriting the prior object's priority. */
 class FetchWriter {
 	readonly stream: Writer;
 	readonly #version: IetfVersion;
-	/** The track's Publisher Priority on the wire, which the first object states for all. */
+	/** The track's Publisher Priority on the wire, which an object with none before it to inherit from states. */
 	readonly #priority: number;
-	#previousObject?: bigint;
+	/** The entry the next one's IDs count from: an object, or an End of Range naming a whole group. */
+	#prior?: { group: bigint; object?: bigint };
 
 	constructor({ stream, version, priority }: { stream: Writer; version: IetfVersion; priority: number }) {
 		this.stream = stream;
@@ -3104,7 +3197,7 @@ class FetchWriter {
 		this.#priority = priority;
 	}
 
-	/** Write `read` of group `key`, following the prior object of that group, if any. */
+	/** Write `read` of group `key`, which is the prior object's group or a later one. */
 	async object(
 		key: bigint,
 		read: ReadGroupFrame | undefined,
@@ -3123,8 +3216,10 @@ class FetchWriter {
 		const position = {
 			group: key,
 			object,
-			first: this.#previousObject === undefined,
-			previousObject: this.#previousObject,
+			// An End of Range leaves no object to inherit from.
+			first: this.#prior?.object === undefined,
+			previousGroup: this.#prior?.group === key ? undefined : this.#prior?.group,
+			previousObject: this.#prior?.group === key ? this.#prior.object : undefined,
 		};
 		await untilAborted(obj.encode(this.stream, position, this.#version), stop);
 		// Even an empty payload: the object exists only once committed, and may still be aborted.
@@ -3133,11 +3228,21 @@ class FetchWriter {
 				sendPayload(chunks, (chunk) => this.stream.write(chunk), this.stream.closed),
 				stop,
 			);
-		this.#previousObject = object;
+		this.#prior = { group: key, object };
 	}
 
-	async end(track: boolean, signal: AbortSignal) {
-		if (this.#previousObject !== undefined && isDraft23(this.#version))
+	/** Leave out every group after the prior entry, through `group`, for `reason`. */
+	async missing(group: bigint, reason: EndOfRange, stop: AbortSignal): Promise<void> {
+		// Draft-23 spells it against the prior entry (section 11.4.2.1).
+		const base = isDraft23(this.#version) ? (this.#prior?.group ?? 0n) : 0n;
+		const range = new FetchEndOfRange({ reason, group: group - base, object: WHOLE_GROUP });
+		await untilAborted(range.encode(this.stream, this.#version), stop);
+		this.#prior = { group };
+	}
+
+	/** End group `key`, and with `track` the track, if the group wrote an object. */
+	async end(key: bigint, track: boolean, signal: AbortSignal) {
+		if (this.#prior?.group === key && this.#prior.object !== undefined && isDraft23(this.#version))
 			await untilAborted(encodeFetchEnd(this.stream, track), signal);
 	}
 }
