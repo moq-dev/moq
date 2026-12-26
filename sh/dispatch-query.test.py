@@ -823,17 +823,17 @@ esac
         return listed.read_text().splitlines() if listed.exists() else []
 
     def test_repository_lints_check_only_the_changed_files_they_cover(self):
-        self.commit_base("doc/a.md", "doc/b.md", "c.toml", "d.nix", "e.json", "f.ts", "g.yml")
-        for path in ("doc/a.md", "c.toml", "d.nix", "e.json"):
+        self.commit_base("doc/a.md", "doc/b.md", "c.toml", "d.nix", "e.json", "f.ts", "g.yml", "js/common/x.allow")
+        for path in ("doc/a.md", "c.toml", "d.nix", "e.json", "js/common/x.allow"):
             self.change(path)
         calls = self.run_lints()
         self.assertIn("rumdl check --quiet -- doc/a.md", calls)
         self.assertIn("taplo format --check c.toml", calls)
         self.assertIn("nixfmt --check d.nix", calls)
         # Biome reads data one file at a time, and finds nothing to check in Markdown.
-        self.assertIn("just biome e.json", calls)
+        self.assertIn("just biome e.json js/common/x.allow", calls)
         # Any file can be an extensionless script; shell.sh asks shfmt which are.
-        self.assertIn("shell.sh check c.toml d.nix doc/a.md e.json", calls)
+        self.assertIn("shell.sh check c.toml d.nix doc/a.md e.json js/common/x.allow", calls)
         self.assertFalse(any(call.startswith("just --fmt") for call in calls), calls)
 
     def test_a_lint_checks_every_file_when_its_config_or_pin_changes(self):
@@ -963,6 +963,7 @@ esac
             ("flake.nix", "cross depth flake tooling"),
             ("go/wrapper/VERSION", "go tooling"),
             ("infra/example.nix", "flake"),
+            ("js/common/no-double-cast.allow", "biome"),
             ("js/justfile", "tooling"),
             ("js/net/src/index.ts", "biome"),
             ("js/watch/src/video/decoder.ts", "biome"),

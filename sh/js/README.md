@@ -24,7 +24,8 @@ vectors, and the root manifest and lockfile. So does `js/common/`: it is the
 Biome is not part of this selection: the dispatcher's `biome` module runs
 `just biome` over the whole repository on any script, `tsconfig`, manifest,
 lockfile, or `biome.jsonc` change, since its type-aware rules read across files,
-and over just the changed files for data (JSON, CSS, HTML, YAML). Biome's full HTML support
+and over just the changed files for data (JSON, CSS, HTML, YAML). The shrinking lists it
+holds, `js/common/*.allow`, select neither a package nor the whole-repository run. Biome's full HTML support
 counts Vue template reads as uses; its HTML formatter stays opt-in.
 Unrelated paths are filtered by the dispatcher first.
 `just js check`, `just js test` and `just js build` explicitly select all packages.

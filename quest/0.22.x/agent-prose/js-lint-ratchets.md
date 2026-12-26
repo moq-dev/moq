@@ -35,6 +35,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Shard high-churn JS .api.md snapshots and move shrinking lint allowlists out of biome.jsonc](/quest/0.22.0/dev-velocity/shard-js-api-snapshots-and-lint-allowlists.md) - migrates `no-double-cast` to the same standalone `.allow` pattern
 - [Enforce Rust library tokio, size_of, lint-mirror, Version, and Verus checks](/quest/0.22.x/agent-prose/rust-lint-ratchets.md) - Rust counterpart checks
 - [Trim root and nested AGENTS.md, REVIEW.md, RELEASE.md, and CONTRIBUTING.md](/quest/0.22.x/agent-prose/trim-instructions.md) - parallel prose cleanup

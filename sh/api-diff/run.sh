@@ -562,7 +562,7 @@ semver_body() {
 # checks the committed reports against the code on every PR.
 js() {
     require_base
-    local manifest dir name file entry surface key cache staged
+    local manifest dir name file entry namespace surface key cache staged
     # The baseline depends only on the base's source and this checkout's renderer and its
     # install, so a persistent runner keeps one per pair and renders again only when either
     # moves. Entries unused for 30 days go.
@@ -623,9 +623,16 @@ js() {
         wanted js "$name" || continue
         dir=${js_dirs[$name]:-/nonexistent}
         while read -r file; do
+            # `<entrypoint>.api.md`, or `<entrypoint>.<Namespace>.api.md` for a namespace it declares.
             entry=${file%.api.md}
+            namespace=
+            if [[ "$entry" == *.* ]]; then
+                namespace=${entry##*.}
+                entry=${entry%.*}
+            fi
             surface=$name/$entry
             [[ "$entry" != index ]] || surface=$name
+            surface+=${namespace:+ $namespace}
             compare js "$surface" "${js_versions[$name]}" "$out/js/baseline/$name/$file" "$dir/api/$file"
         done < <(find "$out/js/baseline/$name" "$dir/api" -name '*.api.md' -printf '%f\n' 2>/dev/null | sort -u)
     done < <(printf '%s\n' "${!js_versions[@]}" | LC_ALL=C sort)

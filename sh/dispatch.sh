@@ -226,8 +226,9 @@ module cpp '^(sdk/|\.cargo/config\.toml$|cpp/moq/|test/interop/clients/cpp/|sh/c
 # to a script, a GritQL rule, or what resolves imports checks the whole
 # repository, while data and docs check alone. It registers before js so that
 # fix runs it first, since Biome can fix sources that the package build
-# rejects, such as a type-only export.
-module biome '\.([mc]?[jt]sx?|vue|svelte|astro|grit|jsonc?|css|html|graphql|gql|ya?ml)$|(^|/)\.gitignore$|^sh/js/biome\.sh$' \
+# rejects, such as a type-only export. `just biome` also holds js/common/*.allow, the
+# shrinking lint lists, so editing one selects it without widening Biome's own run.
+module biome '\.([mc]?[jt]sx?|vue|svelte|astro|grit|jsonc?|css|html|graphql|gql|ya?ml)$|(^|/)\.gitignore$|^sh/js/biome\.sh$|^js/common/[^/]*\.allow$' \
     tools='bun uv' fix \
     full='\.([mc]?[jt]sx?|vue|svelte|astro|grit)$|(^|/)(tsconfig[^/]*\.json|package\.json|bun\.lockb?|biome\.jsonc|\.gitignore)$|^sh/js/biome\.sh$'
 # The JS tests also read shared JSON vectors; sh/js/workspace.py

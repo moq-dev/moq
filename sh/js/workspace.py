@@ -2,6 +2,7 @@
 """Run checks, builds and tests for changed Bun workspaces and their dependents."""
 
 import contextlib
+import fnmatch
 import hashlib
 import json
 import os
@@ -22,6 +23,9 @@ SOURCES = (".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs")
 # Tooling every package runs from its scripts by path, which no manifest edge records, so a change
 # to it checks every package.
 SHARED = ("js/common",)
+# Shrinking lint lists such as no-double-cast.allow, which only `just biome` reads. No package's checks,
+# tests, or site build do, so quest.toml's js tasks exclude them too.
+LINT_LISTS = "js/common/*.allow"
 # Packages whose dist/ sh/js/install.py already materializes via root postinstall under
 # .tmp/bun-install.lock (and invalidates via its fingerprint of js/libav and Nix inputs), so
 # rebuilding them here would only repeat that work.
@@ -127,6 +131,8 @@ def selection(root, paths, units=None):
     benched = set()
     fallback = paths is None
     for path in paths or []:
+        if fnmatch.fnmatchcase(path, LINT_LISTS):
+            continue
         owners = [
             (name, p["directory"])
             for name, p in packages.items()
@@ -237,6 +243,7 @@ def site_key(root, plan, built):
             *SITE_INPUTS,
             *documented,
             *manifests,
+            f":(exclude){LINT_LISTS}",
         ],
         cwd=root,
         stdout=subprocess.PIPE,

@@ -137,7 +137,7 @@ api-diff *args:
 ci-select $BASE="":
     sh/dispatch.sh ci "$BASE" --query
 
-# Check every supported source file, or --files=LIST's; exclusions live in biome.jsonc.
+# Check every supported source file, or --files=LIST's; exclusions live in biome.jsonc and js/common/no-double-cast.allow.
 biome *args:
     uv run --no-project python sh/js/install.py frozen
     bun js/common/no-double-cast.ts

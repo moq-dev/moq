@@ -51,6 +51,7 @@ command = ["nix", "run", ".#land-generated"]
 tier = "pr"
 workspace = "js"
 exclude_units = ["moq-doc"]
+exclude = ["js/common/*.allow"]
 inputs = [
     "package.json",
     "bun.lock",
@@ -110,6 +111,7 @@ run = 'python3 sh/js/workspace.py check --units $QUEST_UNITS'
 tier = "pr"
 workspace = "js"
 exclude_units = ["moq-doc"]
+exclude = ["js/common/*.allow"]
 inputs = [
     "package.json",
     "bun.lock",
@@ -191,6 +193,7 @@ paths = [
     "uv.lock",
     "patches/",
 ]
+exclude = ["js/common/*.allow"]
 run = """
 python3 sh/js/workspace.py check --units moq-doc
 python3 doc/lib/snippets/check.py ts
@@ -245,6 +248,7 @@ paths = [
     "**/*.yaml",
     "**/.gitignore",
     "sh/js/biome.sh",
+    "js/common/*.allow",
 ]
 inputs = ["**/bun.lock", "sh/js/install.py"]
 run = "just biome"

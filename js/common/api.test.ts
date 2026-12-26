@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { cached, checkReports } from "./api.ts";
+import { baseline, cached, checkReports } from "./api.ts";
 import { bundleDeclarations } from "./bundled.ts";
 
 const directories: string[] = [];
@@ -162,6 +162,136 @@ export class Reader {
 	read(input: AccessInput, options: ReadOptions): string;
 }
 `);
+});
+
+test("each namespace an entrypoint declares has a report of its own", async () => {
+	const directory = fixture(
+		{
+			...dep,
+			"dist/index.d.ts": `export * as Dep from "dep";
+export * as Track from "./track";
+import type { Value } from "dep";
+import type { Track } from "./track";
+/** Reads values. */
+export declare class Reader {
+	/** The track. */
+	track: Track;
+}
+export declare namespace Reader {
+	/** Options for a read. */
+	interface Options {
+		/** Where to start. */
+		from: Value;
+	}
+}
+`,
+			"dist/track.d.ts": `/** A track. */
+export interface Track {
+	/** Its name. */
+	name: string;
+}
+`,
+			"dist/sub.d.ts": `export * as Track from "./track";\n`,
+		},
+		{
+			dependencies: { dep: "^0.0.0" },
+			exports: { ".": { types: "./index.d.ts" }, "./sub": { types: "./sub.d.ts" } },
+		},
+	);
+	// A report no declaration backs anymore is removed.
+	mkdirSync(join(directory, "api"));
+	writeFileSync(join(directory, "api/index.Gone.api.md"), "stale\n");
+	await checkReports(directory);
+	expect(readdirSync(join(directory, "api")).sort()).toEqual([
+		"index.Reader.api.md",
+		"index.Track.api.md",
+		"index.api.md",
+		"sub.api.md",
+	]);
+	// Another entrypoint only names the namespace it re-exports.
+	expect(report(directory, "sub.api.md")).toBe(`export { Track } from "@moq/example";\n`);
+
+	// A class merged with a namespace stays with the entrypoint, as does another package's namespace.
+	expect(report(directory)).toBe(`export * as Dep from "dep";
+
+export class Reader {
+	constructor();
+	track: Track.Track;
+}
+`);
+	expect(readFileSync(join(directory, "api/index.Reader.api.md"), "utf8")).toBe(`# \`@moq/example\` \`Reader\`
+
+\`\`\`ts
+import { Value } from "dep";
+
+export namespace Reader {
+	export interface Options {
+		from: Value;
+	}
+}
+\`\`\`
+`);
+
+	// Changing one namespace makes its report alone stale.
+	process.env.MOQ_API_REPORT = "check";
+	expect(await checkReports(directory)).toEqual([]);
+	writeFileSync(
+		join(directory, "dist/track.d.ts"),
+		"/** A track. */\nexport interface Track {\n\t/** Its name. */\n\tname: number;\n}\n",
+	);
+	expect(await checkReports(directory)).toEqual([join(directory, "api/index.Track.api.md")]);
+	writeFileSync(join(directory, "api/index.Gone.api.md"), "stale\n");
+	expect(await checkReports(directory)).toContain(join(directory, "api/index.Gone.api.md"));
+});
+
+test("a baseline has the same reports as a check of the same declarations", async () => {
+	const declarations = `/** Reads values. */
+export declare class Reader {
+	/** Its options. */
+	options: Reader.Options;
+}
+export declare namespace Reader {
+	/** Options for a read. */
+	interface Options {
+		/** Where to start. */
+		from: number;
+	}
+}
+`;
+	const manifest = JSON.stringify({
+		name: "@moq/example",
+		version: "0.0.0",
+		exports: { ".": { types: "./index.d.ts" } },
+		scripts: { release: "release" },
+	});
+	// A checkout from before reports were split by namespace, whose own reports the baseline never reads.
+	const checkout = fixture({
+		"js/example/package.json": manifest,
+		"js/example/index.d.ts": declarations,
+		"js/example/api/index.api.md": "one report\n",
+	});
+	await baseline(checkout, join(checkout, "out"));
+	const current = fixture({ "dist/package.json": manifest, "dist/index.d.ts": declarations });
+	await checkReports(current);
+
+	const read = (folder: string) =>
+		Object.fromEntries(
+			readdirSync(folder)
+				.sort()
+				.map((file) => [file, readFileSync(join(folder, file), "utf8")]),
+		);
+	const rendered = read(join(checkout, "out/@moq/example"));
+	expect(Object.keys(rendered)).toEqual(["index.Reader.api.md", "index.api.md"]);
+	expect(rendered).toEqual(read(join(current, "api")));
+});
+
+test("namespaces that differ only by case fail, since a filesystem may not tell their reports apart", async () => {
+	const directory = fixture({
+		"dist/index.d.ts": `export * as Track from "./track";\nexport * as track from "./other";\n`,
+		"dist/track.d.ts": "/** A name. */\nexport type Name = string;\n",
+		"dist/other.d.ts": "/** A name. */\nexport type Name = number;\n",
+	});
+	await expect(checkReports(directory)).rejects.toThrow("two reports named");
 });
 
 test("another package's declarations are reported as the re-export that brings them", async () => {
@@ -455,7 +585,7 @@ export declare namespace Audio {
 `,
 	});
 	await checkReports(directory);
-	expect(report(directory)).toBe(`import { Shape as Shape_2 } from "@moq/example";
+	expect(report(directory, "index.Audio.api.md")).toBe(`import { Shape as Shape_2 } from "@moq/example";
 
 export namespace Audio {
 	export type Audio = Audio.File[];
@@ -471,8 +601,8 @@ export namespace Audio {
 		different: string;
 	}
 }
-
-export type Cost = bigint;
+`);
+	expect(report(directory)).toBe(`export type Cost = bigint;
 
 export class Rendition<T> {
 	constructor();

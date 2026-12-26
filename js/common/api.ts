@@ -1,6 +1,7 @@
-// The public API report every `@moq/*` package commits: one `api/*.api.md` per `exports`
-// entrypoint, rendered from TypeDoc's model of the built declarations, and diffed against the last
-// release by `sh/api-diff`.
+// The public API report every `@moq/*` package commits, rendered from TypeDoc's model of the built
+// declarations, and diffed against the last release by `sh/api-diff`. Each `exports` entrypoint has
+// an `api/<entrypoint>.api.md`, and each namespace it declares an `api/<entrypoint>.<Namespace>.api.md`
+// of its own, so changes to separate namespaces never conflict.
 //
 // The declarations are read from a copy outside the repository whose `node_modules` holds only the
 // dependencies its manifest declares, as a consumer's install would, so an undeclared import or a
@@ -95,8 +96,8 @@ interface Manifest {
 }
 
 /**
- * Every entrypoint's report for the package in `dir`, by file name such as `index.api.md`, from
- * the declarations and manifest in `declarations`. `check` fails on a compiler error in them or a
+ * Every report for the package in `dir`, by file name such as `index.api.md` or
+ * `index.Track.api.md`, from the declarations and manifest in `declarations`. `check` fails on a compiler error in them or a
  * reference to a declaration of this package that no entrypoint exports. Each file the compiler
  * loads is added to `loaded`, by its path under `declarations` for one of them.
  */
@@ -367,7 +368,14 @@ async function reports(
 		const found = new Map<string, string>();
 		for (const [module, specifier] of modules) {
 			const subpath = specifier.slice(manifest.name.length + 1) || "index";
-			found.set(`${subpath.replaceAll("/", "-")}.api.md`, renderer.report(module as DeclarationReflection));
+			for (const [namespace, report] of renderer.reports(module as DeclarationReflection)) {
+				const file = `${subpath.replaceAll("/", "-")}${namespace && `.${namespace}`}.api.md`;
+				// Not every filesystem tells names apart by case.
+				if ([...found.keys()].some((other) => other.toLowerCase() === file.toLowerCase())) {
+					throw new Error(`${manifest.name} has two reports named ${file}`);
+				}
+				found.set(file, report);
+			}
 		}
 		return found;
 	} finally {
@@ -654,9 +662,26 @@ class Renderer {
 		this.#dir = scope.dir;
 	}
 
-	report(module: DeclarationReflection): string {
+	// The reports of an entrypoint: each namespace it declares under that name, and the rest under "".
+	// Only a namespace's own block moves, so adding one beside a class of its name leaves the class's report alone.
+	reports(module: DeclarationReflection): Map<string, string> {
+		const rest: DeclarationReflection[] = [];
+		const found = new Map<string, string>();
+		for (const child of module.children ?? []) {
+			if (child.kind === ReflectionKind.Namespace && !this.foreign(child)) {
+				found.set(child.name, this.report(module, [child], child.name));
+			} else {
+				rest.push(child);
+			}
+		}
+		return found.set("", this.report(module, rest));
+	}
+
+	// The report of `items`, declarations of `module`. It imports and qualifies only what they reference,
+	// so a change to one report never respells another.
+	private report(module: DeclarationReflection, items: DeclarationReflection[], namespace?: string): string {
 		const specifier = this.#modules.get(module);
-		const body = this.children(module, "").join("\n\n");
+		const body = this.children(items, "").join("\n\n");
 		// A reference elsewhere is imported by the first name of its path, unless that name is
 		// declared here or comes from two places, when it is spelled with `import()` instead, or
 		// imported under another name where a clause needs one.
@@ -712,13 +737,14 @@ class Renderer {
 			return at === HERITAGE ? named(bind(from, head)) : `import("${from}").${path}`;
 		});
 		const header = [...imports].sort().join("\n");
-		return `# \`${specifier}\`\n\n\`\`\`ts\n${header ? `${header}\n\n` : ""}${text}\n\`\`\`\n`;
+		const title = `\`${specifier}\`${namespace ? ` \`${namespace}\`` : ""}`;
+		return `# ${title}\n\n\`\`\`ts\n${[header, text].filter(Boolean).join("\n\n")}\n\`\`\`\n`;
 	}
 
 	// Each child's declaration, once: a merged class and namespace from another package are two
 	// reflections but one re-export.
-	private children(container: DeclarationReflection, indent: string): string[] {
-		const found = sorted(container.children ?? []).map((child) => this.declaration(child, indent).join("\n"));
+	private children(items: DeclarationReflection[], indent: string): string[] {
+		const found = sorted(items).map((child) => this.declaration(child, indent).join("\n"));
 		return found.filter((text, i) => text !== found[i - 1]);
 	}
 
@@ -750,7 +776,10 @@ class Renderer {
 
 		switch (item.kind) {
 			case ReflectionKind.Namespace:
-				return block(`export namespace ${item.name}`, this.unshadow(item, this.children(item, inner)));
+				return block(
+					`export namespace ${item.name}`,
+					this.unshadow(item, this.children(item.children ?? [], inner)),
+				);
 			case ReflectionKind.Enum:
 				return block(
 					`export ${item.flags.isConst ? "const " : ""}enum ${item.name}`,
@@ -1267,7 +1296,7 @@ if (import.meta.main) {
 
 // Render the report of every published package in `checkout` into `out`.
 // Every package declares first, so each report reads its dependencies' declarations, as a check does.
-async function baseline(checkout: string, out: string) {
+export async function baseline(checkout: string, out: string) {
 	const work = mkdtempSync(join(tmpdir(), "moq-api-baseline-"));
 	try {
 		const published: [string, Manifest][] = [];

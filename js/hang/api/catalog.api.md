@@ -30,21 +30,6 @@ import { ZodMiniType } from "zod/mini";
 import { ZodMiniUnion } from "zod/mini";
 import { infer } from "zod/mini";
 
-export namespace Aac {
-	export interface Config {
-		coreSampleRate: number;
-		frameSamples?: 1024 | 960;
-		numberOfChannels: number;
-		sampleRate: number;
-	}
-	export const SAMPLE_RATES: readonly number[];
-	export function audioSpecificConfig(sampleRate: number, channelCount: number): Uint8Array;
-	export function objectType(codec: string): 2 | 29 | 5 | undefined;
-	export function parseConfig(asc: Uint8Array): Aac.Config | undefined;
-	export function pickRate(rate: number): number;
-	export function supportsRate(rate: number): boolean;
-}
-
 export const Audio: {
 	ranked: (renditions: Record<string, AudioConfig>) => [string, AudioConfig][];
 };
@@ -299,18 +284,6 @@ export const MOQ_EPOCH_UNIX_MILLIS: 1577836800000;
 export type Mode = infer<typeof ModeSchema>;
 
 export const ModeSchema: ZodMiniString<string>;
-
-export namespace Opus {
-	export const DEFAULT_SAMPLE_RATE: 48000;
-	export const SAMPLE_RATES: readonly number[];
-	export const WARMUP: 80;
-	export function channelCount(description: Uint8Array): number;
-	export function packetSamples(packet: Uint8Array): number | undefined;
-	export function pickRate(rate: number): number;
-	export function preSkip(description: Uint8Array): number;
-	export function supportsRate(rate: number): boolean;
-	export function toDOps(description: Uint8Array): Uint8Array;
-}
 
 export const Orientation: {
 	of: (width: number, height: number) => "landscape" | "portrait" | undefined;

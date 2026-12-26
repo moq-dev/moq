@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path, PureWindowsPath
 from unittest.mock import MagicMock, patch
@@ -153,6 +154,19 @@ class SelectionTest(unittest.TestCase):
         plan = self.plan(["js/common/package.ts"])
         self.assertTrue(plan["all"])
         self.assertEqual(len(plan["packages"]), len(self.packages))
+
+    def test_a_lint_list_selects_no_package(self):
+        self.packages["js/common"] = {"name": "@example/common"}
+        self.write()
+        self.assertEqual(self.plan(["js/common/no-double-cast.allow"])["packages"], {})
+        self.assertEqual(
+            list(self.plan(["js/common/no-double-cast.allow", "doc/index.md"])["packages"]),
+            ["docs"],
+        )
+        # The task cache must agree, or a local check would rerun every package.
+        tests = tomllib.loads((selector.ROOT / "quest.toml").read_text())["tests"]
+        for task in ("js-check", "js-test", "js-doc"):
+            self.assertIn(selector.LINT_LISTS, tests[task]["exclude"], task)
 
     def test_optional_dependency_selects_transitive_consumers(self):
         self.assertEqual(

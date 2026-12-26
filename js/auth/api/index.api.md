@@ -818,10 +818,6 @@ export const OperationSchema: ZodMiniEnum<{
 	verify: "verify";
 }>;
 
-export namespace Path {
-	export function normalize(path: string): string;
-}
-
 export type Peer = infer<typeof PeerSchema>;
 
 export const PeerSchema: ZodMiniObject<{
