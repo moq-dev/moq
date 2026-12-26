@@ -19830,6 +19830,61 @@ fn an_unread_handler_holds_a_live_join_within_its_budget() {
 	}
 }
 
+/// A newest group given up moves the cutoff no more than the live edge, whether or not the
+/// history is looked up.
+#[test]
+#[cfg(feature = "async")]
+fn an_aborted_newest_group_moves_no_cutoff() {
+	let producer = half_second_groups();
+	let requests = producer.requests();
+	let aborted = producer.create_empty(group::Info { start: 10_000 }).unwrap();
+	aborted.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
+	let mut reader = producer.subscribe(within(Duration::from_secs(2), None));
+	assert_eq!(ready_groups(&mut reader).last(), Some(&3000));
+	drop(requests);
+	assert_eq!(reader.floor(), Some(3000));
+}
+
+/// A cutoff looked up reaches back, and is waited for, no further than the track's max age.
+#[test]
+#[cfg(feature = "async")]
+fn the_max_age_bounds_a_live_joins_lookup() {
+	let max = Duration::from_millis(1500);
+	let producer = track_producer("test", Info::timed().with_max_age(max));
+	let _requests = producer.requests();
+	for key in 1..=10 {
+		write_group(&producer, key * 1000);
+	}
+	let mut reader = producer.subscribe(within(Duration::from_secs(60), None));
+	assert_eq!(read_all(&mut reader, true), [8000]);
+	elapse(&producer, max);
+	assert_eq!(read_all(&mut reader, true).last(), Some(&10_000));
+}
+
+/// A history range beside a live join looking its cutoff up lends its groups no wider budget:
+/// neither range reads one stale between them.
+#[test]
+#[cfg(feature = "async")]
+fn a_history_range_widens_no_pending_live_join() {
+	let producer = track_producer("test", Info::timed());
+	let _requests = producer.requests();
+	for key in 1..=10 {
+		write_group(&producer, key * 1000);
+	}
+	let live = within(Duration::from_millis(1500), None);
+	let ranges = [Range::from(Start::Time(2000)).with_end(3000)]
+		.into_iter()
+		.chain(live.ranges.iter().copied())
+		.collect::<Vec<_>>();
+	let mut reader = producer.subscribe(live.with_ranges(ranges));
+	let got = read_all(&mut reader, false);
+	assert!(
+		got.iter().all(|key| !(3001..8000).contains(key) && *key >= 2000),
+		"{got:?}"
+	);
+	assert!(got.contains(&8000), "{got:?}");
+}
+
 /// What the handler wrote or dropped below the live edge places a live join, whatever becomes of
 /// its lookup: at the last group to start by its cutoff, even one that ended before, since the
 /// next group's start keeps it fresh.

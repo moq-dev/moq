@@ -321,11 +321,13 @@ impl Holdings for TrackState {
 		{
 			return None;
 		}
-		// Expiry judges by the newest frame of the latest group, wherever a range ends.
-		let edge = (self.data.lookup.get(&latest))
-			.and_then(Slot::latest)
-			.and_then(|newest| newest.convert(scale).ok())
-			.map_or(latest, |newest| newest.value().max(latest));
+		// Never past the track's max age, which clamps every budget.
+		let budget = self.max_age_bound().map_or(budget, |bound| bound.min(budget));
+		// The edge expiry judges by, wherever a range ends: the newest frame presented, so an
+		// aborted or empty latest group moves neither. With none held, where the latest starts.
+		let edge = (self.live_edge(&Servable::ALL))
+			.and_then(|edge| edge.timestamp.convert(scale).ok())
+			.map_or(latest, |newest| newest.value());
 		// Rounded up, so the group right at the budget is looked up too.
 		let ticks = budget
 			.as_nanos()

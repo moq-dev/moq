@@ -1803,10 +1803,10 @@ function spanReads(span: Span): [Run | undefined, Run | undefined] {
 // The groups `span`'s budget reaches: those it reads, or while it looks its start up, every group
 // the answer may start it at through its end: any from the floor asked, or the group held just below
 // it, which a lookup finding none from the floor places it at. Judged under a narrower range's budget
-// meanwhile, one of them could be given up as stale before the answer places it. Mirrors the Rust
-// `Span::budgeted`.
+// meanwhile, one of them could be given up as stale before the answer places it. A live join reads
+// down to 0 meanwhile, under no wider budget than its own. Mirrors the Rust `Span::budgeted`.
 function spanLayer(span: Span): Run | undefined {
-	if (span.resolution.kind !== "looking") return span.reads;
+	if (span.resolution.kind !== "looking" || span.resolution.live) return span.reads;
 	const { floor } = span.resolution.lookup;
 	const first = floor > 0n ? floor - 1n : 0n;
 	return first < span.end ? { start: first, end: span.end } : undefined;

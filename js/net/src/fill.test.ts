@@ -2915,8 +2915,14 @@ test("fill: maxDelay is conservatively null for a mixed history and live subscri
 
 // A timed track holding groups at `keys`, in milliseconds, each of one frame.
 function timedAt(...keys: number[]): { broadcast: BroadcastProducer; track: Producer } {
+	return timedWithin(null, ...keys);
+}
+
+// Like `timedAt`, under a max age in milliseconds.
+function timedWithin(maxAge: number | null, ...keys: number[]): { broadcast: BroadcastProducer; track: Producer } {
 	const broadcast = new BroadcastProducer();
-	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	const age = maxAge === null ? null : Duration.millis(maxAge);
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: age }));
 	for (const key of keys) putTimed(track, key);
 	return { broadcast, track };
 }
@@ -3041,6 +3047,55 @@ test("fill: a refused cutoff leaves the live groups readable", async () => {
 });
 
 // Mirrors the Rust `an_unread_handler_holds_a_live_join_within_its_budget`.
+const seconds = Array.from({ length: 10 }, (_, i) => (i + 1) * 1000);
+
+// Mirrors the Rust `an_aborted_newest_group_moves_no_cutoff`.
+test("fill: an aborted newest group moves no cutoff", async () => {
+	const { broadcast, track } = timedAt(...seconds);
+	const requests = track.requests();
+	hooks.createEmpty(track, 20_000n).abort();
+	const reader = track.subscribe(livePast(2000));
+	expect(drained(reader)).toEqual([8000n, 9000n, 10_000n]);
+
+	reader.close();
+	requests.close();
+	broadcast.close();
+});
+
+// Mirrors the Rust `the_max_age_bounds_a_live_joins_lookup`.
+test("fill: the max age bounds a live join's lookup", async () => {
+	const clock = manual();
+	const { broadcast, track } = timedWithin(1500, ...seconds);
+	const requests = track.requests();
+	const reader = track.subscribe(livePast(60_000));
+	const ordered = reader.ordered();
+	expect(defined(await ordered.nextGroup()).start).toBe(8000n);
+	const next = ordered.nextGroup();
+	expect(await Promise.race([next, yieldNow().then(() => "none")])).toBe("none");
+	await clock.advance(Duration.millis(1500));
+	expect(await Promise.race([next, yieldNow().then(() => "none")])).not.toBe("none");
+
+	reader.close();
+	requests.close();
+	broadcast.close();
+});
+
+// Mirrors the Rust `a_history_range_widens_no_pending_live_join`.
+test("fill: a history range widens no pending live join", async () => {
+	const { broadcast, track } = timedAt(...seconds);
+	const requests = track.requests();
+	const live = livePast(1500);
+	const ranges = [{ start: 2000n, end: 3000n }, ...(live.ranges ?? [])];
+	const reader = track.subscribe({ ...live, ranges });
+	const got = drained(reader);
+	expect(got.filter((key) => key < 2000n || (key > 3000n && key < 8000n))).toEqual([]);
+	expect(got).toContain(8000n);
+
+	reader.close();
+	requests.close();
+	broadcast.close();
+});
+
 // Mirrors the Rust `the_history_held_places_a_live_join_without_an_answer`.
 test("fill: the history held places a live join without an answer", async () => {
 	for (const filled of [false, true]) {
@@ -3069,7 +3124,7 @@ test("fill: the history held places a live join without an answer", async () => 
 test("fill: an unread handler holds a live join within its budget", async () => {
 	for (const live of [false, true]) {
 		const clock = manual();
-		const { broadcast, track } = timedAt(...Array.from({ length: 10 }, (_, i) => (i + 1) * 1000));
+		const { broadcast, track } = timedAt(...seconds);
 		const requests = track.requests();
 		const arrival = track.subscribe(livePast(1500));
 		expect(drained(arrival)).toEqual([8000n, 9000n, 10_000n]);

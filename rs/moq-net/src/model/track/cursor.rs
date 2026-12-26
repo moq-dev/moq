@@ -3052,6 +3052,7 @@ impl Cursor {
 						if let Some(budget) = self.filter.window.joining(time) {
 							let window = &self.filter.window;
 							let settled = self.state.poll(waiter, |state| {
+								let budget = state.max_age_bound().map_or(budget, |bound| bound.min(budget));
 								match window.joined(time, &**state)
 									|| state.poll_drifted(time, &servable, budget, None, waiter)
 								{

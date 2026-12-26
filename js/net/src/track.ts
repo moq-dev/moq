@@ -5918,21 +5918,14 @@ export class Subscriber {
 	// {@link #drift} against every group below the exclusive `end`, or every one without it.
 	#driftBelow(end: bigint | undefined): Drift {
 		const timeline = this.#state.timeline;
-		let presentation: Drift["presentation"];
 		const info = this.#state.info.peek();
 		// The edge wants the newest content that exists, so it takes the newest stamped group's
 		// latest frame: walk back from the cap to the first one. A scale-less track has none, so it
 		// walks nothing.
 		const scaleless = info !== undefined && info.timescale == null;
 		const top = scaleless ? 0 : end === undefined ? timeline.length : lowerBound(timeline, end);
-		for (let i = top - 1; i >= 0; i--) {
-			const group = timeline[i];
-			if (failedGroup(group)) continue;
-			const timestamp = hooks.groupLatest(group);
-			if (timestamp === undefined) continue;
-			presentation = { key: group.start, at: timestamp.asMillis() };
-			break;
-		}
+		const newest = this.#newest(top);
+		const presentation = newest && { key: newest.key, at: newest.latest.asMillis() };
 
 		const bound = info?.maxAge?.asMillis();
 		const named = this.#expiryBudget();
@@ -5943,6 +5936,18 @@ export class Subscriber {
 			presentation,
 			end,
 		};
+	}
+
+	// The newest stamped group among the first `count` held, and its latest frame's timestamp.
+	#newest(count: number): { key: bigint; latest: Timestamp } | undefined {
+		const timeline = this.#state.timeline;
+		for (let i = count - 1; i >= 0; i--) {
+			const group = timeline[i];
+			if (failedGroup(group)) continue;
+			const latest = hooks.groupLatest(group);
+			if (latest !== undefined) return { key: group.start, latest };
+		}
+		return undefined;
 	}
 
 	// {@link #drift} as a fetch judges its group, against the whole track, bounded by the track's
@@ -7119,7 +7124,8 @@ export class Subscriber {
 			// A received copy's handler is its session, which fetches by group alone.
 			looksUp: () => !receivedCopy(producer) && fillsOf(producer).serving,
 			cutoff: (latest, budget) => {
-				const scale = state.info.peek()?.timescale;
+				const info = state.info.peek();
+				const scale = info?.timescale;
 				if (
 					// A session's peer reads where its live join starts as the oldest group, whatever max its
 					// later readers ask.
@@ -7131,12 +7137,14 @@ export class Subscriber {
 					budget >= NO_MAX_DELAY
 				)
 					return undefined;
-				// Expiry judges by the newest frame of the latest group, wherever a range ends.
-				const group = this.#held(latest);
-				const newest = group && hooks.groupLatest(group);
-				const edge = newest === undefined ? latest : max(latest, BigInt(Math.floor(newest.as(scale))));
-				// Rounded up, so the group right at the budget is looked up too.
-				const ticks = BigInt(Math.ceil((budget * scale) / 1000));
+				// The edge expiry judges by, wherever a range ends: the newest frame presented, so an aborted
+				// or empty latest group moves neither. With none held, where the latest starts.
+				const newest = this.#newest(this.#state.timeline.length)?.latest;
+				const edge = newest === undefined ? latest : BigInt(Math.floor(newest.as(scale)));
+				// Never past the track's max age, which clamps every budget. Rounded up, so the group right at
+				// the budget is looked up too.
+				const max = Math.min(budget, info?.maxAge?.asMillis() ?? budget);
+				const ticks = BigInt(Math.ceil((max * scale) / 1000));
 				return edge > ticks ? edge - ticks : 0n;
 			},
 			// A lite-07 copy holds only the groups its feed brought, so its upstream says which is the
@@ -7236,6 +7244,13 @@ export class Subscriber {
 		return moved;
 	}
 
+	// Whether a live join of `budget` milliseconds gives up on what contains `time`, within the track's
+	// max age, which clamps every budget.
+	#lapsed(time: bigint, budget: number): boolean {
+		const drift = this.#drift();
+		return this.#staleAt(time, { ...drift, budget: Budget.uniform(budget).clamped(drift.bound) }, true);
+	}
+
 	// One pass of `#lookUp`, which says whether the window looks up a time again.
 	#lookUpPass(): { moved: boolean; again: boolean } {
 		const wanted = this.#window.lookups();
@@ -7274,8 +7289,7 @@ export class Subscriber {
 					const budget = this.#window.joining(time);
 					if (
 						budget !== undefined &&
-						(this.#window.joined(time, this.#holdings()) ||
-							this.#staleAt(time, { ...this.#drift(), budget: Budget.uniform(budget) }, true)) &&
+						(this.#window.joined(time, this.#holdings()) || this.#lapsed(time, budget)) &&
 						this.#window.found(time, { kind: "gaveUp" }, this.#holdings())
 					) {
 						moved = true;

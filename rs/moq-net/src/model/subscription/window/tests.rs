@@ -397,7 +397,7 @@ fn a_live_join_misses_from_its_cutoff_while_looking_it_up() {
 	let mut window = Window::new(&[join], Some(90_000), &keys);
 	assert_eq!(window.lookups().collect::<Vec<_>>(), vec![(70_000, 1)]);
 	assert_eq!(covered(&window, [0, 90_000]), vec![0, 90_000]);
-	assert_eq!(window.missable(0).collect::<Vec<_>>(), [70_000..=u64::MAX]);
+	assert!(window.missable(0).eq([70_000..=u64::MAX].iter().cloned()));
 	assert_eq!((window.start(), window.named(), window.floor()), (None, None, None));
 	assert_eq!(window.resolved(), [None]);
 	assert_eq!(window.joining(70_000), Some(Duration::from_secs(30)));

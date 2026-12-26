@@ -1743,10 +1743,12 @@ impl Span {
 	/// group the answer may start it at through its end: any from the floor asked, or the
 	/// group held just below it, which a lookup finding none from the floor places it at.
 	/// Judged under a narrower range's budget meanwhile, one of them could be given up as
-	/// stale before the answer places it.
+	/// stale before the answer places it. A live join reads down to 0 meanwhile, under no wider
+	/// budget than its own.
 	fn budgeted(&self) -> Option<ops::RangeInclusive<u64>> {
-		let Resolution::Looking(looking) = self.resolution else {
-			return self.groups.clone();
+		let looking = match self.resolution {
+			Resolution::Looking(looking) if !looking.live => looking,
+			_ => return self.groups.clone(),
 		};
 		let last = self.end.map_or(Some(u64::MAX), |end| end.checked_sub(1))?;
 		let first = looking.floor.saturating_sub(1);
