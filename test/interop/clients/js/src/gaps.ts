@@ -6,16 +6,18 @@
  */
 export type Silence = { at: number; duration: number; missing: number };
 
-/** What `gap-worklet.js` measured: frames rendered, and every silence in them. */
-export type GapReport = { rendered: number; silences: Silence[] };
+/** A stretch the audio thread rendered nothing, in epoch milliseconds. */
+export type Pause = { at: number; duration: number };
+
+/** What `gap-worklet.js` measured: frames rendered, every silence in them, and the audio thread's pauses. */
+export type GapReport = { rendered: number; silences: Silence[]; pauses: Pause[] };
 
 /** The longest silence of each phase, absent where the phase had none. */
 export type Gaps = { handoff?: Silence; steady?: Silence };
 
 /**
  * The longest silence starting up to `handoff`, and the longest starting after it.
- *
- * Every silence lands in one phase, so grading both to one limit is as strict as grading the longest.
+ * Every silence lands in one phase.
  */
 export function gaps(silences: Silence[], handoff: number): Gaps {
 	const longest = (phase: Silence[]) =>

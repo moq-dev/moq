@@ -15,6 +15,7 @@
  */
 import type MoqWatch from "@moq/watch/element";
 import { AUDIBLE_RMS, SAMPLE_EVENT, SAMPLE_MS, type Sample, TONE_FLOOR_DB } from "./contract";
+import { stage } from "./holds";
 import { resources, speaker } from "./instrument";
 import * as Pattern from "./pattern";
 
@@ -250,8 +251,20 @@ export function attach(el: MoqWatch, tones: number[] = []): () => void {
 
 	sample();
 
+	// By when each packet the decoder reads reached the page, not when it was read. Packets behind a
+	// waiting decoder are not seen, so a hold still open can be the decoder's wait.
+	const arrival = stage("arrival");
+	arrival.reset();
+	const unsubscribe = el.audio.out.stats.subscribe((stats) => {
+		if (stats?.arrival) arrival.moved(stats.arrival.wall.asUnixMillis());
+	});
+
 	const timer = self.setInterval(sample, SAMPLE_MS);
-	return () => self.clearInterval(timer);
+	return () => {
+		self.clearInterval(timer);
+		unsubscribe();
+		arrival.reset();
+	};
 }
 
 // The identity's text: both kinds stringify to it.

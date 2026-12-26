@@ -114,9 +114,7 @@ const KNOWN: [Known; 7] = [
 		cases: &[
 			("drop_past_publisher_max_age", &[Rule::Old]),
 			("partly_received_drop", &[Rule::Ended]),
-			("told_drop_widened", &[Rule::Named]),
 			("verdict_outside_what_was_given_up", &[Rule::Agreed]),
-			("written_off_group_evicted", &[Rule::Named]),
 		],
 	},
 	Known {
@@ -136,7 +134,6 @@ const KNOWN: [Known; 7] = [
 /// as did in any of a dozen sweeps of 3,000.
 fn tolerated(rule: Rule) -> u32 {
 	match rule {
-		Rule::Named => 8,
 		Rule::Agreed | Rule::Relayed | Rule::Repeated | Rule::Woken => 256,
 		_ => 32,
 	}
