@@ -157,8 +157,17 @@ jobs:
         # `test route-sweep` checks random lite-07 meshes against route rules, withdrawals, failure audits and catalog churn from a fresh seed.
         # It also runs the anycast and multicast routers' ignored sweeps.
         # `test route-race` races a lite-07 relay's session tasks in seeded orders from a fresh seed; PRs run a fixed 16.
+        # `test resume-reader` searches every history of a resumed reader within its model's whole scopes, about 5 hours of CPU split over four runners, and walks the larger ones from a fresh seed; the merge gate searches each scope's first four events.
         include:
           - recipe: rs sweep
+            shell: .#rs
+          - recipe: test resume-reader evicted
+            shell: .#rs
+          - recipe: test resume-reader evicted_ordered
+            shell: .#rs
+          - recipe: test resume-reader edited
+            shell: .#rs
+          - recipe: test resume-reader rest
             shell: .#rs
           - recipe: rs quic-sim
             shell: .#rs

@@ -6,7 +6,7 @@ import { received, type Timescale, Timestamp } from "../time.ts";
 import { MAX_U64 } from "../util/bigint.ts";
 import { U64 } from "../util/u64.ts";
 import { DEFAULT_WIRE } from "./priority.ts";
-import { type IetfVersion, isDraft23, Version } from "./version.ts";
+import { type IetfVersion, isDraft23, Version, versionName } from "./version.ts";
 
 // Implementation limit for object extension blocks, independent of the IETF draft.
 const MAX_OBJECT_EXTENSIONS = 64 * 1024;
@@ -478,15 +478,16 @@ const FETCH_GROUP_ID = 0x08;
 const FETCH_PRIORITY = 0x10;
 const FETCH_PROPERTIES = 0x20;
 
-/** Where a {@link FetchFrame} sits in the track, and whether it opens the stream. */
+/** Where a {@link FetchFrame} sits in the track, and whether it has a prior object to inherit from. */
 export interface FetchPosition {
 	/** The group's sequence number. */
 	group: bigint;
 	/** The object's id within that group. */
 	object: number | bigint;
 	/**
-	 * Whether this is the stream's first object, which carries the priority the rest inherit,
-	 * and its absolute ids unless an End of Range came before it.
+	 * Whether no prior object lends this one its fields: the stream's first, or the first after an
+	 * End of Range. It states the priority the rest inherit, and its absolute Group ID unless
+	 * {@link previousGroup} is set.
 	 */
 	first: boolean;
 	/** The group of the prior object or End of Range when this object starts a different group. */
@@ -580,15 +581,7 @@ export class FetchFrame {
 	}
 }
 
-/**
- * Why an End of Range on a fetch stream leaves out every Location after the prior object, through
- * the one it names. We only read them.
- *
- * Through draft-22 its Group and Object IDs are absolute, wherever it falls: read as deltas,
- * the Group ID could never name the group it follows, and every implementation reads them as
- * absolute (moq-wg/moq-transport#1861). Draft-23 makes them deltas from the prior entry after
- * the stream's first (section 11.4.2.1). Nothing follows them.
- */
+/** Why the Locations a {@link FetchEndOfRange} closes are left out of a fetch stream. */
 export const EndOfRange = {
 	/** They do not exist. */
 	NonExistent: 0x8c,
@@ -600,7 +593,38 @@ export const EndOfRange = {
 	Gone: 0x40c,
 } as const;
 
-type EndOfRange = (typeof EndOfRange)[keyof typeof EndOfRange];
+/** A reason {@link EndOfRange} names. */
+export type EndOfRange = (typeof EndOfRange)[keyof typeof EndOfRange];
+
+/**
+ * An End of Range on a fetch stream: every Location after the prior object, through this
+ * one, is missing for its reason.
+ *
+ * Through draft-22 its Group and Object IDs are absolute, wherever it falls: read as deltas,
+ * the Group ID could never name the group it follows, and every implementation reads them as
+ * absolute (moq-wg/moq-transport#1861). Draft-23 makes them deltas from the prior entry after
+ * the stream's first (section 11.4.2.1); this writes the fields as given. Nothing follows them.
+ */
+export class FetchEndOfRange {
+	reason: EndOfRange;
+	group: bigint;
+	object: bigint;
+
+	constructor({ reason, group, object }: { reason: EndOfRange; group: bigint; object: bigint }) {
+		this.reason = reason;
+		this.group = group;
+		this.object = object;
+	}
+
+	async encode(w: Writer, version: IetfVersion): Promise<void> {
+		if (!hasEndOfRange(this.reason, version)) {
+			throw new Error(`${versionName(version)} has no End of Range 0x${this.reason.toString(16)}`);
+		}
+		await w.u53(this.reason);
+		await w.u62(this.group);
+		await w.u62(this.object);
+	}
+}
 
 /** Whether `flags` is an End of Range that `version` defines. */
 function hasEndOfRange(flags: number, version: IetfVersion): boolean {

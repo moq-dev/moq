@@ -273,11 +273,14 @@ impl State {
 			if session.open {
 				receivers.push(rx);
 			}
-			r.register(&creds(i), Some(PASSWORDS[i].into()), tx);
+			r.register(&creds(i), Some(PASSWORDS[i].into()), None, tx);
 			let registered = r.by_ufrag.get_mut(NAMES[i]).unwrap();
-			registered.connected = session.connected;
+			let order = registered.entry.order;
 			if session.listed {
 				registered.addrs.push_back(contested());
+			}
+			if session.connected {
+				r.pending.remove(&order);
 			}
 			if session.checked {
 				r.check(NAMES[i], (id(i), contested()));
@@ -390,7 +393,7 @@ impl Machine for State {
 				let i = self.sessions.len();
 				let (tx, rx) = mpsc::channel(1);
 				receivers.push(rx);
-				r.register(&creds(i), Some(PASSWORDS[i].into()), tx);
+				r.register(&creds(i), Some(PASSWORDS[i].into()), None, tx);
 				self.sessions.push(Sess {
 					open: true,
 					checked: false,
@@ -498,7 +501,8 @@ impl Machine for State {
 					holder.at = *NOW;
 				}
 				if self.fault == Fault::ProofConnects {
-					r.by_ufrag.get_mut(NAMES[i]).unwrap().connected = true;
+					let order = r.by_ufrag[NAMES[i]].entry.order;
+					r.pending.remove(&order);
 				}
 				reached(r.route(addr(port), &Datagram::parse(data), *NOW));
 				let entry = r.by_ufrag[NAMES[i]].entry.clone();

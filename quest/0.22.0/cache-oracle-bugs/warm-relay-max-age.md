@@ -30,7 +30,7 @@ The earlier commits from closed [moq-dev/moq#12828](https://github.com/moq-dev/m
 - Delete all 6 entries from `KNOWN` in `rs/moq-net/tests/integration/cache_oracle/mod.rs` and confirm:
   - `just rs test -p moq-net --features async --test integration -E 'test(=cache_oracle::found_bugs_stay_fixed)'`
 - Add focused unit tests in `rs/moq-net/src/model/track/test.rs` and `js/net/src/track.test.ts` covering `TrackWeak::answers` / `#answers`, `holds_read` / `#holdsRead` (bounded range on a released, finished copy past `max_age`), `unfed_expired` / `#unfedExpired`, finished-track fetches with both `0` and `1 s` `max_age`, refetch supersession, and verdicts behind an open group.
-- Run `verify-resume`, `just check`, and `just api-diff --deny --changed=origin/main`.
+- Run the resumed reader checks (`rs/moq-net/verify/README.md`), `just check`, and `just api-diff --deny --changed=origin/main`.
 
 Public API: none. Wire: none.
 

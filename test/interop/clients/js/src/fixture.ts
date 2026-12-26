@@ -22,16 +22,16 @@ import { Duration } from "@moq/clock";
 import * as Moq from "@moq/net";
 import * as Publish from "@moq/publish";
 import { Effect, Signal } from "@moq/signals";
-import type { AudioCodec, AudioHold, Fault, FixtureState } from "./contract";
+import type { AudioCodec, Fault, FixtureState } from "./contract";
 import {
 	ALT_AUDIO,
-	AUDIO_HOLDS,
 	CHANGED_SAMPLE_RATE,
 	FIXTURE_EVENT,
 	KEYFRAME_INTERVAL_MS,
 	OFFSET_STEPS,
 	SAMPLE_RATE,
 } from "./contract";
+import { stage } from "./holds";
 import * as Pattern from "./pattern";
 
 /** Cap the encoder rather than letting it track a bandwidth estimate, so runs are comparable. */
@@ -45,48 +45,6 @@ const SCHEDULE_AHEAD = 2; // seconds
 
 /** Peak amplitude of the tone. Low enough to leave Opus headroom, high enough to dominate noise. */
 const AMPLITUDE = 0.5;
-
-/** Stillness shorter than this is ordinary pacing: a capture quantum every 10 ms, a frame every 20 ms. */
-const HOLD_MS = 100;
-
-/** Enough for minutes of a struggling page; the driver only ever reads the last few seconds. */
-const KEEP_HOLDS = 500;
-
-const epoch = () => performance.timeOrigin + performance.now();
-
-// One log per page, so the driver finds it whichever fixture the page is running now.
-const holds: AudioHold[] = [];
-// When each stage of the running fixture last moved, so a hold still open when the log is read shows.
-const last: Partial<Record<AudioHold["stage"], number>> = {};
-Object.defineProperty(globalThis, AUDIO_HOLDS, {
-	get: (): AudioHold[] => {
-		const now = epoch();
-		const open = Object.entries(last).flatMap(([stage, at]) =>
-			at !== undefined && now - at >= HOLD_MS
-				? [{ stage: stage as AudioHold["stage"], at, duration: Math.round(now - at), open: true }]
-				: [],
-		);
-		return [...holds, ...open];
-	},
-});
-
-// Track one stage of the audio path, logging each stretch it stood still for at least HOLD_MS.
-function stage(name: AudioHold["stage"]): { moved: () => void; reset: () => void } {
-	return {
-		moved: () => {
-			const at = epoch();
-			const since = last[name];
-			if (since !== undefined && at - since >= HOLD_MS) {
-				holds.push({ stage: name, at: since, duration: Math.round(at - since) });
-				if (holds.length > KEEP_HOLDS) holds.shift();
-			}
-			last[name] = at;
-		},
-		reset: () => {
-			delete last[name];
-		},
-	};
-}
 
 /**
  * A running fixture publisher.

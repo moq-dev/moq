@@ -42,6 +42,9 @@ async fn check_logs(uncapped: bool, test: impl Future<Output = ()>) {
 	let buffer: &'static Mutex<Vec<u8>> = Box::leak(Default::default());
 	let dispatch =
 		tracing_test::internal::get_subscriber(tracing_test::internal::MockWriter::new(buffer), "str0m=debug");
+	// With only one dispatcher registered, a callsite the peer's silenced poll reaches first stays off
+	// for the session's too.
+	let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
 	let _guard = tracing::dispatcher::set_default(&dispatch);
 	tracing::debug!(target: "str0m", "capture enabled");
 	test.await;
@@ -49,7 +52,7 @@ async fn check_logs(uncapped: bool, test: impl Future<Output = ()>) {
 	let logs = std::str::from_utf8(&logs).unwrap();
 	assert!(logs.contains("capture enabled"));
 	assert!(!logs.contains("RawPacket(Rtp"));
-	assert_eq!(logs.contains("ICE remote address:"), uncapped);
+	assert_eq!(logs.contains("ICE nominated send from:"), uncapped);
 }
 
 /// A publisher's packet spends its session's credit as it arrives, though its frame never

@@ -33,6 +33,11 @@ pub enum Error {
 	#[error("ICE did not connect in time")]
 	Timeout,
 
+	/// The server has no room for the session: a newer pending one took its place, or it
+	/// connected past the session limit.
+	#[error("the server has no room for the session")]
+	Full,
+
 	/// str0m failed (SDP, DTLS, or ICE state).
 	#[error("rtc error: {0}")]
 	Rtc(String),
@@ -110,6 +115,8 @@ pub struct Agent {
 	driver: Driver<Event>,
 	/// The peer's ICE password, to rebuild its answers to checks (see [`super::answer`]).
 	peer_password: Option<String>,
+	/// An ICE-lite agent's own checks, which str0m sends none of (see [`super::lite`]).
+	lite: Option<super::lite::Paths>,
 	/// The peer addresses str0m has learned (see [`super::sources`]).
 	sources: super::sources::Sources,
 	/// Whether ICE ever connected. The only producer, so dropping the agent ends the wait
@@ -265,6 +272,7 @@ impl Agent {
 			socket_v6,
 			selected: None,
 			peer_password: None,
+			lite: None,
 			sources: Default::default(),
 			connected: kio::Producer::new(false),
 		};
@@ -283,6 +291,14 @@ impl Agent {
 	/// its ICE password from signaling.
 	pub fn set_peer_password(&mut self, password: Option<String>) {
 		self.peer_password = password;
+	}
+
+	/// Hand str0m, an ICE-lite agent, requests only from addresses where the peer, whose ICE
+	/// password is `password`, answered a check (see [`super::lite`]). Only for a socket whose
+	/// mux marks what the peer signed.
+	pub fn set_ice_lite(&mut self, password: String) {
+		self.lite = Some(super::lite::Paths::default());
+		self.peer_password = Some(password);
 	}
 
 	/// Watch for ICE connecting: `true` from then on, and closed once the agent drops.
@@ -418,10 +434,8 @@ impl Agent {
 	/// Every sender dropped: nothing more will arrive.
 	fn inbound_ended(&mut self) {
 		let failure = self.socket.failure.as_mut().and_then(|failure| failure.try_recv().ok());
-		self.driver.fail(match failure {
-			Some(err) => Error::Socket(SocketError(Arc::new(err))),
-			None => Error::Rtc("media socket closed".into()),
-		});
+		self.driver
+			.fail(failure.unwrap_or_else(|| Error::Rtc("media socket closed".into())));
 	}
 
 	/// Poll str0m until it asks for a timeout: transmits are sent, events queued.
@@ -468,11 +482,13 @@ impl Agent {
 						tracing::debug!(?state, "ice state");
 						self.driver.ice(*state);
 						if matches!(self.driver.phase, Phase::Connected { .. }) {
+							if let Some(route) = &self.socket.sender.route
+								&& !route.connect()
+							{
+								return self.driver.fail(Error::Full);
+							}
 							if let Ok(mut connected) = self.connected.write() {
 								*connected = true;
-							}
-							if let Some(route) = &self.socket.sender.route {
-								route.connect();
 							}
 						}
 						if matches!(self.driver.phase, Phase::Failed(_)) {
@@ -578,6 +594,39 @@ impl Agent {
 		if signed && let (Some(route), Some(ip)) = (&mut self.socket.sender.route, dst_ip) {
 			// Besides requests, only an answer that proves the peer is there counts as signed.
 			route.learn(src, local, ip, request.is_none());
+		}
+		if let (Some(lite), Some(password)) = (&mut self.lite, &self.peer_password) {
+			match &request {
+				// str0m would refuse it too.
+				Some(_) if !signed => return,
+				Some(request) => {
+					let Some(check) = super::lite::check(request, password) else {
+						return;
+					};
+					let passes = lite.request(src, local, data);
+					self.send(&check, src, dst_ip);
+					if !passes {
+						return;
+					}
+				}
+				// str0m sent no check for this to answer. It only lets the held request through.
+				None if signed => {
+					let Some((local, held)) = lite.answered(src) else {
+						return;
+					};
+					let Ok(receive) = Receive::new(Protocol::Udp, src, local, &held) else {
+						return;
+					};
+					let result = self
+						.rtc_mut()
+						.handle_input(Input::Receive(Instant::now().into_std(), receive));
+					if let Err(err) = result {
+						self.driver.fail(Error::rtc(err));
+					}
+					return;
+				}
+				None => {}
+			}
 		}
 		let result = self.rtc_mut().handle_input(input);
 		if let Err(err) = result {

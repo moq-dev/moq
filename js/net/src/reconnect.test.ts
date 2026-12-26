@@ -320,6 +320,38 @@ test("a group left open ends from the next session when the one that finished th
 	expect(call.log).toEqual(frames(7, "end"));
 });
 
+// As over one session: a reset still delivers every frame that arrived before it.
+for (const paused of [false, true]) {
+	for (const closed of [false, true]) {
+		for (const held of [1, 2, 3]) {
+			const reader = paused ? "a lagging" : "a";
+			test(`${reader} reader gets a group reset across a reconnect (held=${held} closed=${closed})`, async () => {
+				for (const redial of [false, true]) {
+					using clock = manual();
+					const { promise: behind, resolve: catchUp } = Promise.withResolvers<void>();
+					using call = await Call.start(clock, paused ? behind : undefined);
+					for (let i = 0; i < held; i++) call.write();
+					await trips(clock, 5);
+					if (redial) {
+						call.session.silence();
+						await call.dial();
+						await trips(clock, 10);
+					}
+					call.write();
+					await trips(clock, 5);
+					call.track.finish();
+					call.track.close();
+					if (closed) call.hangUp();
+					await trips(clock, 20);
+					catchUp();
+					await trips(clock, 20);
+					expect({ redial, log: call.log }).toEqual({ redial, log: frames(held + 1, "end") });
+				}
+			});
+		}
+	}
+}
+
 // Whatever the publisher wrote and however late it lands or is read, the reader gets what it would
 // over one session. The groups lag their session's control streams, as loss does, so they arrive
 // after the broadcast was withdrawn and the front fell back to the silent session.

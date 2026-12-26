@@ -31,7 +31,7 @@ The earlier commits from closed [moq-dev/moq#12828](https://github.com/moq-dev/m
   - `just rs test -p moq-net --features async --test integration -E 'test(=cache_oracle::found_bugs_stay_fixed)'`
   - `KIO_SIM_PROBE=1 just rs test -p moq-net --features async --test integration -E 'test(=cache_oracle::found_bugs_stay_fixed)'`
 - Add focused unit tests in `rs/moq-net` for `serves_bounded`, `fed()`, `Misses::judge`, and the lost-wakeup path.
-- Run `verify-resume`, `just check`, and `just api-diff --deny --changed=origin/main`.
+- Run the resumed reader checks (`rs/moq-net/verify/README.md`), `just check`, and `just api-diff --deny --changed=origin/main`.
 
 Public API: none. Wire: none.
 

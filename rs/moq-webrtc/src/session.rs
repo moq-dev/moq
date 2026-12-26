@@ -166,6 +166,11 @@ impl Session {
 		self.agent.set_peer_password(password);
 	}
 
+	/// See [`ice::Agent::set_ice_lite`](crate::ice::Agent::set_ice_lite).
+	pub(crate) fn set_ice_lite(&mut self, password: String) {
+		self.agent.set_ice_lite(password);
+	}
+
 	/// Meter an ingest against `limit`'s cap, following its updates, and steer the
 	/// publisher under it with REMB on every video line that negotiated it.
 	pub(crate) fn with_rate(mut self, mut limit: moq_net::bandwidth::Limit) -> Self {
@@ -307,6 +312,7 @@ impl Session {
 						return Err(Error::Rtc("peer connection lost".into()));
 					}
 					Err(crate::ice::Error::Timeout) => return Err(Error::IceTimeout),
+					Err(crate::ice::Error::Full) => return Err(Error::SessionLimit),
 					Err(crate::ice::Error::Rtc(err)) => return Err(Error::Rtc(err)),
 					Err(crate::ice::Error::Socket(crate::ice::SocketError(err))) => return Err(Error::Io(err)),
 				},
@@ -931,6 +937,8 @@ pub(crate) fn end(role: &str, result: Result<()>) -> Result<()> {
 		// An abandoned offer (peer answered but never connected) is normal churn, not
 		// a failure: keep it out of the warning stream.
 		Err(Error::IceTimeout) => tracing::debug!(role, "session ended: ICE never connected"),
+		// Nor is one the server had no room for, or a flood of offers would log each it displaces.
+		Err(err @ Error::SessionLimit) => tracing::debug!(%err, role, "session ended"),
 		Err(err) => tracing::warn!(%err, role, "session ended"),
 	}
 	result

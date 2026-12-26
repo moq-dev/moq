@@ -73,7 +73,8 @@ enum Socket {
 }
 
 impl Server {
-	/// Serve on a bound TCP listener, such as one from `moq_tokio::bind::tcp`.
+	/// Serve on a bound TCP listener, such as one from `moq_tokio::bind::tcp`. Every route can
+	/// extract the accepted peer as `ConnectInfo<SocketAddr>`.
 	pub fn tcp(listener: std::net::TcpListener) -> Self {
 		Self::new(Socket::Tcp(listener))
 	}
@@ -127,39 +128,43 @@ impl Server {
 			Socket::Tcp(listener) => {
 				listener.set_nonblocking(true)?;
 				let listener = Listener::new(listener, Health::new("http"), None, pre_handshake)?;
-				run::<Peer, _>(listener, tls, timeout, app).await
+				let services = app.into_make_service_with_connect_info::<SocketAddr>();
+				run::<Peer, _, _, _>(listener, tls, timeout, services).await
 			}
 			#[cfg(unix)]
 			Socket::Unix(listener) => {
 				listener.set_nonblocking(true)?;
 				let listener = unix::Listener::new(listener, Health::new("http"), pre_handshake)?;
-				run::<unix::Peer, _>(listener, tls, timeout, app).await
+				run::<unix::Peer, _, _, _>(listener, tls, timeout, app.into_make_service()).await
 			}
 		}
 	}
 }
 
-/// Serve `app` on `listener`, over TLS when configured.
-async fn run<P, S>(
+/// Serve each connection on `listener` with its service from `services`, over TLS when configured.
+async fn run<P, I, M, S>(
 	listener: P::Listener,
 	tls: Option<Arc<rustls::ServerConfig>>,
 	timeout: Option<Duration>,
-	app: axum::Router,
+	services: M,
 ) -> io::Result<()>
 where
-	P: Address<Stream = Accepted<S>>,
-	S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+	P: Address<Stream = Accepted<I>>,
+	I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+	M: Service<P, Response = S, Error = Infallible>,
+	S: Service<Request<idle::RequestBody<Incoming>>, Response = Response<Body>, Error = Infallible>,
+	S: Clone + Send + 'static,
+	S::Future: Send + 'static,
 {
-	let service = app.into_make_service();
 	match tls {
 		Some(config) => {
 			Http::<P, _>::new(listener, timeout, TlsAcceptor(config.into()))
-				.serve(service)
+				.serve(services)
 				.await
 		}
 		None => {
 			Http::<P, _>::new(listener, timeout, DefaultAcceptor::new())
-				.serve(service)
+				.serve(services)
 				.await
 		}
 	}

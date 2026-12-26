@@ -13,6 +13,8 @@ use axum::{
 	response::{IntoResponse, Response as HttpResponse},
 	routing::post,
 };
+use std::net::IpAddr;
+
 use str0m::Candidate;
 
 use crate::{Error, Result, ingest::IngestSink, rate, sdp, server::Server, session};
@@ -51,6 +53,7 @@ async fn handle(
 	State(state): State<RouterState>,
 	Path(path): Path<String>,
 	OriginalUri(uri): OriginalUri,
+	remote: super::Remote,
 	headers: HeaderMap,
 	body: Bytes,
 ) -> HttpResponse {
@@ -63,7 +66,7 @@ async fn handle(
 	if state.ingest.stop.is_stopped() {
 		return StatusCode::SERVICE_UNAVAILABLE.into_response();
 	}
-	match accept_offer(&state, &path, &headers, body).await {
+	match accept_offer(&state, &path, super::remote_ip(remote), &headers, body).await {
 		Ok(response) => {
 			let Response {
 				resource_id,
@@ -92,7 +95,13 @@ async fn handle(
 /// Router glue: enforce the WHIP `Content-Type` then hand the raw offer to
 /// [`accept`], using the request path as the (unauthenticated) broadcast name.
 #[cfg(feature = "server")]
-async fn accept_offer(state: &RouterState, path: &str, headers: &HeaderMap, body: Bytes) -> Result<Response> {
+async fn accept_offer(
+	state: &RouterState,
+	path: &str,
+	remote: Option<IpAddr>,
+	headers: &HeaderMap,
+	body: Bytes,
+) -> Result<Response> {
 	if !crate::server::is_sdp(headers) {
 		return Err(Error::InvalidSdp("expected Content-Type: application/sdp".into()));
 	}
@@ -101,6 +110,7 @@ async fn accept_offer(state: &RouterState, path: &str, headers: &HeaderMap, body
 	let mut request = Request::new(&state.publisher, broadcast, offer);
 	request.ingest = state.ingest.clone();
 	request.rate = state.rate.clone();
+	request.remote = remote;
 	accept(&state.server, request).await
 }
 
@@ -128,6 +138,8 @@ pub struct Request<'a> {
 	/// incomplete frames, excluding padding and redundant RTX probes. Clones
 	/// share the cap, with independent credit for each session.
 	pub rate: Option<moq_net::bandwidth::Limit>,
+	/// The address the offer came from, if known.
+	pub(crate) remote: Option<IpAddr>,
 }
 
 impl<'a> Request<'a> {
@@ -140,6 +152,7 @@ impl<'a> Request<'a> {
 			offer,
 			ingest: moq_mux::Ingest::default(),
 			rate: None,
+			remote: None,
 		}
 	}
 }
@@ -187,6 +200,7 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 		offer,
 		ingest,
 		rate,
+		remote,
 	} = request;
 	let sdp::Offer {
 		sdp: offer,
@@ -207,9 +221,10 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	// demux routes this peer's STUN by ufrag), an inbox to read datagrams from,
 	// and a guard the session task holds for its lifetime (unregisters on exit).
 	let mux = server.mux();
-	let (creds, inbound, registration) = mux.register(password.clone())?;
+	let (creds, inbound, registration) = mux.register(Some(password.clone()), remote)?;
 	let raw_packets = rate.is_some();
 	let mut rtc = session::rtc_config()
+		.set_ice_lite(true)
 		.enable_raw_packets(raw_packets)
 		.set_local_ice_credentials(creds)
 		.build(kio::clock::now().into_std());
@@ -229,10 +244,9 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	let identity = route.identity();
 
 	let resource_id = sdp::new_resource_id();
-	let socket =
-		crate::ice::Socket::new(mux.socket(), mux.candidates().to_vec(), inbound)?.with_stats(publisher.stats());
+	let socket = server.socket(inbound, publisher.stats())?;
 	let mut session = session::Session::ingest(rtc, socket, sink, raw_packets)?;
-	session.set_peer_password(password);
+	session.set_ice_lite(password);
 	let mut cap = None;
 	if let Some(mut rate) = rate {
 		cap = rate.get();
@@ -272,6 +286,7 @@ fn status_for(err: &Error) -> StatusCode {
 	match err {
 		Error::InvalidSdp(_) | Error::InvalidPath(_) => StatusCode::BAD_REQUEST,
 		Error::UnsupportedCodec(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+		Error::SessionLimit => StatusCode::SERVICE_UNAVAILABLE,
 		Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Unauthorized)) => StatusCode::UNAUTHORIZED,
 		_ => StatusCode::INTERNAL_SERVER_ERROR,
 	}

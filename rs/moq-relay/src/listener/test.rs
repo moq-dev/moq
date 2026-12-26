@@ -75,6 +75,29 @@ async fn server_answers_and_closes_idle_connections() {
 	}
 }
 
+/// A route on the public TCP server sees the address its client connected from.
+#[tokio::test]
+async fn tcp_routes_extract_the_client_address() {
+	use axum::extract::ConnectInfo;
+	kio::clock::host_time();
+	let app = axum::Router::new().route(
+		"/",
+		axum::routing::get(|ConnectInfo(remote): ConnectInfo<SocketAddr>| async move { remote.to_string() }),
+	);
+	let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+	let addr = listener.local_addr().unwrap();
+	let timeout = Some(Duration::from_millis(200));
+	let serving = tokio::spawn(crate::task::boxed(
+		Server::tcp(listener).with_timeout(timeout).serve(app),
+	));
+
+	let client = TcpStream::connect(addr).await.unwrap();
+	let local = client.local_addr().unwrap().to_string();
+	let response = exchange(client).await;
+	assert!(response.ends_with(&local), "{response}");
+	serving.abort();
+}
+
 /// Request `/` over `stream`, leaving the connection open.
 async fn request(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) {
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};

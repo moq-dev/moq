@@ -42,36 +42,58 @@ pub struct Offer {
 	pub sdp: str0m::change::SdpOffer,
 	pub refused: Refused,
 	/// The offerer's ICE password, which str0m keeps to itself.
-	pub password: Option<String>,
+	pub password: String,
 }
 
-/// The most audio and video sections an answer may accept. An ingest publishes each as a catalog
-/// rendition, and readers refuse a catalog with more. An egress accepts at most one of each kind.
+/// The most media sections an offer may carry, refused ones included. An ingest publishes each one it
+/// accepts as a catalog rendition, and readers refuse a catalog with more.
 const MAX_SECTIONS: usize = 256;
 
 /// The most distinct ICE candidates a description may carry: RFC 8445 section 6.1.2.5 has an agent
 /// check at most 100 candidate pairs by default, as str0m does, so more could never all be tried.
 const MAX_CANDIDATES: usize = 100;
 
+/// The most `a=candidate:` lines an offer may carry. An offerer that does not bundle repeats its
+/// candidates in each section, so this allows more lines than [`MAX_CANDIDATES`].
+const MAX_CANDIDATE_LINES: usize = 4 * MAX_CANDIDATES;
+
 /// Parse an `application/sdp` body as an offer, setting aside every section that is not
-/// audio or video and any media section `lines` refuses. An offer still left with more than
-/// [`MAX_SECTIONS`], or with more than [`MAX_CANDIDATES`], is refused whole.
+/// audio or video and any media section `lines` refuses. An offer with more than [`MAX_SECTIONS`]
+/// or [`MAX_CANDIDATE_LINES`] is refused before anything parses it, and one with more than
+/// [`MAX_CANDIDATES`] or from an ICE-lite agent after. The gateway is one itself, and two could
+/// never connect, since neither starts.
 pub fn parse_offer(body: &str, lines: Lines) -> Result<Offer> {
-	let sections = body.split('\n').filter(|line| line.starts_with("m=")).count();
+	let (mut sections, mut candidates) = (0, 0);
+	for line in body.split('\n') {
+		sections += usize::from(line.starts_with("m="));
+		candidates += usize::from(line.starts_with("a=candidate:"));
+	}
+	if sections > MAX_SECTIONS {
+		return Err(Error::InvalidSdp(format!(
+			"the offer has more than {MAX_SECTIONS} media sections"
+		)));
+	}
+	if candidates > MAX_CANDIDATE_LINES {
+		return Err(Error::InvalidSdp(format!(
+			"the offer has more than {MAX_CANDIDATE_LINES} ICE candidate lines"
+		)));
+	}
 	let (body, refused) = refuse(body, lines)?;
 	let offered = sections.saturating_sub(refused.sections.len());
 	// Nothing left to negotiate, which str0m refuses only once a session is set up.
 	if offered == 0 {
 		return Err(Error::InvalidSdp("the offer has no audio or video section".into()));
 	}
-	if offered > MAX_SECTIONS {
-		return Err(Error::InvalidSdp(format!(
-			"the offer has more than {MAX_SECTIONS} audio and video sections"
-		)));
-	}
 	let sdp = read_whole(&body, offered).map_err(Error::InvalidSdp)?;
+	if sdp.session.ice_lite() {
+		return Err(Error::InvalidSdp(
+			"the offer is from an ICE-lite agent, as this server is".into(),
+		));
+	}
 	check_candidates((sdp.session.ice_candidates()).chain(sdp.media_lines.iter().flat_map(|m| m.ice_candidates())))?;
-	let password = ice_password(&body).map(str::to_string);
+	let password = ice_password(&body)
+		.ok_or_else(|| Error::InvalidSdp("the offer has no ICE credentials".into()))?
+		.to_string();
 	Ok(Offer { sdp, refused, password })
 }
 

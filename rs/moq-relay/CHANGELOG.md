@@ -18,7 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `web::Https::resolver` answers the HTTPS listener's handshakes first from a rustls `ResolvesServerCert`, falling back to `cert` and `key` when it returns `None`; a resolver alone is enough. It is programmatic only and refused without an HTTPS listener.
 - A connection lease revoked with `Reason::Reconnect` drains its session as a shutdown does, with a GOAWAY back to this relay, while the relay keeps running: the session keeps its grant until the client leaves or the deadline passes, `drain_timeout` from the revocation or the deadline of a shutdown already under way. An in-band credential revoked with it is withdrawn like any other unless it is the last one holding the session, which drains the same way; a shutdown starting mid-drain counts the session in its `Drained` summary. Otherwise `connection::supervise` aborts the session for every other reason.
 - `shutdown::Observer::forced_by_tier` reports how many accepted sessions the drain deadline force-closed under each grant tier, counting a session whose tier a re-check moved under the new one.
+- `[web.https]` without a certificate of its own serves the one `--listen-tls-generate` made, so one self-signed certificate covers WebTransport and `wss://` in local development.
 - `web::Https::acme_tls_alpn01` answers ACME's TLS-ALPN-01 challenge (RFC 8737) on the HTTPS listener: a ClientHello offering `acme-tls/1` completes its handshake on the resolver's certificate under a config that offers only that ALPN and never resumes a session, then closes. It needs `web::Https::resolver` and is programmatic only.
+- Routes served by `listener::Server::tcp` can extract the client's address as `ConnectInfo<SocketAddr>`.
 
 ### Changed
 
@@ -26,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `moq-relay` started without `--auth-url` or `--auth-public` fails before binding any listener, with an error naming both flags.
 - Across a `[handoff]`, the old relay starts draining only once the new one has its routes, or after `drain_timeout`. A cluster peer that moved over before then lost the broadcasts of the clients staying on the old relay. The new relay still serves at once.
 - HTTP `/fetch` answers a failed read with the status of its cause (`401`, `403`, `429`, `502`, or `504`) instead of `500` for all but a miss, and logs each failure.
 - A client that stops reading an HTTP `/fetch` response no longer holds its upstream subscription and auth lease for more than 30s, or past the lease's end, when `listen.timeout` is off.

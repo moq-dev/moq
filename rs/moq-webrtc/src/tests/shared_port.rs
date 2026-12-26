@@ -16,6 +16,7 @@ async fn a_whep_viewer_plays_through_a_shared_quic_port() {
 
 	let config = server::Config {
 		ice_candidates: vec!["127.0.0.1:0".parse().unwrap()],
+		..Default::default()
 	};
 	let server = Server::feed(demux.webrtc(), config).unwrap();
 	assert_eq!(server.local_addr().port(), port);

@@ -196,9 +196,19 @@ impl Relay {
 		// Load once for all workers and streams, leaving plaintext-only configurations
 		// intact for the server to reject unused TLS settings.
 		let mut listen = config.listen.clone();
+		if config.web.https.generated.is_some() {
+			// Already generated, and HTTPS serves it even with no TLS listener here.
+			listen.tls.generate.clear();
+		}
 		let tcp_tls = listen.tcp.bind.is_some() && listen.tcp.tls == Some(true);
 		let served = (config.runtime.workers().is_some() || listen.serves_quic() || tcp_tls)
-			.then(|| std::mem::take(&mut listen.tls).load())
+			.then(|| {
+				let mut tls = std::mem::take(&mut listen.tls);
+				if let Some(generated) = &config.web.https.generated {
+					tls.identity = Some(generated.clone());
+				}
+				tls.load()
+			})
 			.transpose()
 			.context("check --listen-tls-cert, --listen-tls-key, --listen-tls-generate and --listen-tls-root")?;
 

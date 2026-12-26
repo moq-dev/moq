@@ -28,7 +28,7 @@ Imported 2026-12-25 from [#14240](https://github.com/moq-dev/moq/issues/14240).
 - Switch `route_audit::failures` (`rs/moq-net/tests/integration/route_audit/failures.rs:126`) to `Feed::grouped(vec![source.track.clone()], "P", 10)`.
 - Add a minimal deterministic regression test for mid-group upstream death followed by same-next-hop re-subscribe asserting zero duplicate frames and seamless delivery.
 - Run `MOQ_ROUTE_SEED=2 MOQ_ROUTE_CASES=1`, seeds `13`, `33`, `35`, `43`, and `46`, plus a 50-case sweep (`MOQ_ROUTE_CASES=50`) of `route_audit::failures::failures_at_one_instant::seeded`.
-- Run `verify-resume` (or the `klaw` resume model if `ResumeReader.tla` has been retired by then) and `verify-failover`, plus `just check` and `just api-diff --deny --changed=origin/main`.
+- Run the resumed reader checks (`rs/moq-net/verify/README.md`) and `verify-failover`, plus `just check` and `just api-diff --deny --changed=origin/main`.
 
 Public API: none. Wire: none.
 
@@ -43,4 +43,4 @@ Public API: none. Wire: none.
 ## Related
 
 - [Preserve read completion and verdicts across route replacement](/quest/0.22.0/cache-oracle-bugs/route-handover-verdicts.md) - sibling `rs/moq-net/src/model/resume/reader.rs` route-handover work
-- [Prove moq-net resume reader invariants with klaw and retire ResumeReader.tla](/quest/0.22.0/moq-net-resume-reader.md) - replaces `ResumeReader.tla` with a `klaw` resume model
+- [PR #13987](https://github.com/moq-dev/moq/pull/13987) - replaced `ResumeReader.tla` with a `klaw` resume model

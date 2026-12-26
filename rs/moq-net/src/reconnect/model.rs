@@ -412,7 +412,7 @@ impl Clone for Model {
 	}
 }
 
-/// The flags as one word, and no configuration, which nothing changes after [`Model::begin`]: a
+/// The flags as one word, and no configuration, which nothing changes after `Model::begin`: a
 /// search hashes every state it generates. Naming every field keeps a new one from being missed.
 impl Hash for Model {
 	fn hash<H: Hasher>(&self, state: &mut H) {

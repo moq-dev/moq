@@ -187,10 +187,28 @@ pub struct Config {
 	/// the bound port (the shared port's, for [`Server::feed`]), so a public IP can
 	/// sit in front of an OS-picked port.
 	///
-	/// If empty, the server advertises the bound address, substituting loopback
-	/// when the socket is bound to an unspecified address. That works for
-	/// loopback testing but not behind NAT.
+	/// If empty, the server advertises the bound address. A wildcard bind advertises
+	/// loopback plus the local address selected by each available default route
+	/// (IPv4, and also IPv6 on a dual-stack socket). This can reveal a private IP
+	/// in the answer. Bind to loopback to keep media local. Firefox needs a
+	/// non-loopback candidate even when running on the same machine.
 	pub ice_candidates: Vec<SocketAddr>,
+
+	/// Peer addresses a session may exchange datagrams with. Defaults to unrestricted
+	/// access, which loopback and LAN peers need. The server never sends to an address
+	/// that did not send it a signed ICE request first, whatever the offer lists.
+	pub policy: kuic_sock::DialPolicy,
+
+	/// The most sessions connected at once, or `None` (the default) for no limit. An offer past it
+	/// fails with [`Error::SessionLimit`](crate::Error::SessionLimit) (HTTP 503 from the bundled
+	/// routers), as does a session that connects past it.
+	///
+	/// Sessions that have yet to connect do not count. They have a fixed limit of their own, past
+	/// which a new offer takes the place of the oldest one from the address with the most.
+	/// Only the bundled routers know addresses, from axum's `ConnectInfo`: offers passed to
+	/// [`whip::accept`] or [`whep::accept`] count as one address, so an embedder should limit how
+	/// many each client makes.
+	pub max_sessions: Option<usize>,
 }
 
 /// Shared WebRTC media state: the UDP mux and live sessions behind [`whip::accept`] and [`whep::accept`].
@@ -204,6 +222,8 @@ struct Inner {
 	/// this one UDP port, demuxed by ICE ufrag, whether bound here or fed from a
 	/// port other stacks share.
 	mux: Mux,
+	/// Peer addresses each session may exchange datagrams with.
+	policy: kuic_sock::DialPolicy,
 	/// Live sessions keyed by resource id, each holding a cancel sender the
 	/// session task selects on. Lets [`Server::terminate`] (and the bundled
 	/// `DELETE` route) end a session by its `Location` id.
@@ -222,7 +242,7 @@ impl Server {
 	/// the last clone, and every session it accepted, releases the port.
 	pub async fn bind(addr: SocketAddr, config: Config) -> Result<Self> {
 		let mux = Mux::bind(addr, &config.ice_candidates).await?;
-		Ok(Self::new(mux))
+		Ok(Self::new(mux, config))
 	}
 
 	/// Serve WHIP and WHEP sessions on a UDP port shared with other stacks, such as
@@ -240,13 +260,18 @@ impl Server {
 	/// which reads the feed.
 	pub fn feed(webrtc: moq_tokio::quic::demux::WebRtc, config: Config) -> Result<Self> {
 		let mux = Mux::feed(webrtc, &config.ice_candidates)?;
-		Ok(Self::new(mux))
+		Ok(Self::new(mux, config))
 	}
 
 	#[cfg(feature = "test-support")]
 	/// Run a shared WebRTC mux on a simulated socket.
 	pub fn simulated(socket: kuic::sim::udp::Socket) -> Result<Self> {
-		Ok(Self::new(Mux::simulated(socket)?))
+		Self::simulated_with(socket, Config::default())
+	}
+
+	#[cfg(feature = "test-support")]
+	pub(crate) fn simulated_with(socket: kuic::sim::udp::Socket, config: Config) -> Result<Self> {
+		Ok(Self::new(Mux::simulated(socket)?, config))
 	}
 
 	#[cfg(feature = "test-support")]
@@ -256,10 +281,12 @@ impl Server {
 		self.inner.mux.assert_idle();
 	}
 
-	fn new(mux: Mux) -> Self {
+	fn new(mux: Mux, config: Config) -> Self {
+		mux.limit(config.max_sessions);
 		Self {
 			inner: Arc::new(Inner {
 				mux,
+				policy: config.policy,
 				sessions: Mutex::new(HashMap::new()),
 				#[cfg(feature = "server")]
 				ingests: kio::Producer::new(()),
@@ -279,6 +306,14 @@ impl Server {
 	/// The shared media mux.
 	pub(crate) fn mux(&self) -> &Mux {
 		&self.inner.mux
+	}
+
+	/// The socket a session with `inbound` runs on.
+	fn socket(&self, inbound: crate::ice::Inbound, stats: &moq_net::stats::Session) -> Result<crate::ice::Socket> {
+		let mux = &self.inner.mux;
+		let mut socket = crate::ice::Socket::new(mux.socket(), mux.candidates().to_vec(), inbound)?.with_stats(stats);
+		socket.policy = self.inner.policy.clone();
+		Ok(socket)
 	}
 
 	/// The address the shared media socket is bound to: this server's own, or the
@@ -356,6 +391,16 @@ impl Server {
 			false
 		}
 	}
+}
+
+/// The address a bundled router's request came from, if its listener tells (see
+/// [`ConnectInfo`](axum::extract::ConnectInfo)).
+#[cfg(feature = "server")]
+type Remote = Option<axum::Extension<axum::extract::ConnectInfo<SocketAddr>>>;
+
+#[cfg(feature = "server")]
+fn remote_ip(remote: Remote) -> Option<std::net::IpAddr> {
+	remote.map(|axum::Extension(axum::extract::ConnectInfo(addr))| addr.ip())
 }
 
 /// Whether a request's `Content-Type` is `application/sdp`, ignoring any parameters

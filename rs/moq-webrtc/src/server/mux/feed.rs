@@ -49,6 +49,8 @@ struct Net {
 	registry: Arc<OnceLock<Arc<Mutex<Registry>>>>,
 	/// Every address the session sent a non-STUN (DTLS/RTP) datagram to.
 	media_to: Arc<Mutex<Vec<SocketAddr>>>,
+	/// How many datagrams the session sent to each address.
+	sent_to: Arc<Mutex<HashMap<SocketAddr, usize>>>,
 }
 
 impl Net {
@@ -110,6 +112,7 @@ impl Transmit for Port {
 				"a check left before its answer had a route"
 			);
 		}
+		*self.net.sent_to.lock().unwrap().entry(dst).or_default() += 1;
 		// A STUN message starts with a byte of at most 3; DTLS and RTP start higher (RFC 7983).
 		if transmit.contents.first().is_some_and(|first| *first > 3) {
 			self.net.media_to.lock().unwrap().push(dst);
@@ -223,8 +226,17 @@ impl Harness {
 		Self::with(crate::session::rtc_config(), None)
 	}
 
+	/// The same with a session that runs ICE-lite, as every one a server accepts does.
+	fn lite(blocked: impl IntoIterator<Item = SocketAddr>) -> Self {
+		Self::build(crate::session::rtc_config(), blocked, true)
+	}
+
 	/// The same with a peer that runs `config` behind a network that starts out dropping `blocked`.
 	fn with(config: str0m::RtcConfig, blocked: Option<SocketAddr>) -> Self {
+		Self::build(config, blocked, false)
+	}
+
+	fn build(config: str0m::RtcConfig, blocked: impl IntoIterator<Item = SocketAddr>, lite: bool) -> Self {
 		let net = Net::default();
 		net.blocked.lock().unwrap().extend(blocked);
 		let (server, inbox) = unbounded_channel();
@@ -242,11 +254,14 @@ impl Harness {
 			ufrag: "peer".to_string(),
 			..IceCreds::new()
 		};
-		let (creds, inbound, registration) = mux.register(Some(peer.pass.clone())).unwrap();
+		let (creds, inbound, registration) = mux.register(Some(peer.pass.clone()), None).unwrap();
 
 		let now = Instant::now().into_std();
 		let stored = creds.clone();
-		let mut answerer = crate::session::rtc_config().set_local_ice_credentials(creds).build(now);
+		let mut answerer = crate::session::rtc_config()
+			.set_ice_lite(lite)
+			.set_local_ice_credentials(creds)
+			.build(now);
 		answerer.add_local_candidate(Candidate::host(SHARED, "udp").unwrap());
 		// The gateway learns its peer's ICE password from the offer; a real session always has it.
 		let peer_pass = peer.pass.clone();
@@ -262,7 +277,10 @@ impl Harness {
 
 		let socket = Socket::new(mux.socket(), mux.candidates().to_vec(), inbound).unwrap();
 		let mut session = Agent::new(answerer, socket).unwrap();
-		session.set_peer_password(Some(peer_pass));
+		match lite {
+			true => session.set_ice_lite(peer_pass),
+			false => session.set_peer_password(Some(peer_pass)),
+		}
 		let mut peer = Peer {
 			rtc: offerer,
 			timeout: Instant::now(),
@@ -350,10 +368,18 @@ impl Harness {
 /// ICE selected, moves the pin when ICE moves to a better pair, and releases it on close.
 #[tokio::test(start_paused = true)]
 async fn a_fed_session_pins_the_pair_ice_selected() {
-	let mut fed = Harness::new();
+	pins_the_pair(Harness::new()).await;
+}
+
+/// The same for one that runs ICE-lite.
+#[tokio::test(start_paused = true)]
+async fn a_lite_session_pins_the_pair_ice_selected() {
+	pins_the_pair(Harness::lite(None)).await;
+}
+
+async fn pins_the_pair(mut fed: Harness) {
 	fed.net.block(PREFERRED);
-	fed.until(|fed| fed.session.rtc().is_connected() && fed.peer.rtc.is_connected() && fed.session.pinned().is_some())
-		.await;
+	fed.until(|fed| fed.connected() && fed.session.pinned().is_some()).await;
 	assert_eq!(fed.net.pins(), [FALLBACK], "the only reachable pair was not pinned");
 
 	// The preferred candidate comes up: the peer, controlling, nominates it.
@@ -372,11 +398,15 @@ async fn a_fed_session_pins_the_pair_ice_selected() {
 /// first.
 #[tokio::test(start_paused = true)]
 async fn a_session_takes_a_better_pair_held_on_a_request() {
-	let mut fed = Harness::with(crate::session::rtc_config(), Some(PREFERRED));
+	takes_a_better_pair(Harness::with(crate::session::rtc_config(), Some(PREFERRED))).await;
+	takes_a_better_pair(Harness::lite(Some(PREFERRED))).await;
+}
+
+async fn takes_a_better_pair(mut fed: Harness) {
 	fed.until(Harness::connected).await;
 	assert!(fed.holds(FALLBACK));
 
-	let (other, mut inbound, registration) = fed.mux.register(None).unwrap();
+	let (other, mut inbound, registration) = fed.mux.register(None, None).unwrap();
 	let request = Bytes::from(tests::binding_request(&other));
 	let server = fed.peer.server.as_ref().unwrap();
 	server.send((request, PREFERRED, Some(SHARED.ip()))).unwrap();
@@ -414,21 +444,88 @@ async fn a_badly_signed_answer_uses_up_no_check() {
 /// the address it proved nor changes which local IP its session sends from.
 #[tokio::test(start_paused = true)]
 async fn a_repeated_request_evicts_no_proved_address() {
-	let mut fed = Harness::new();
-	fed.net.nat.store(true, Relaxed);
-	fed.until(|fed| fed.connected() && fed.session.pinned().is_some()).await;
-	*fed.net.extra.lock().unwrap() = Some(Extra::Repeats);
-	fed.run(Duration::from_secs(40)).await;
+	for new in [Harness::new, || Harness::lite(None)] {
+		let mut fed = new();
+		fed.net.nat.store(true, Relaxed);
+		fed.until(|fed| fed.connected() && fed.session.pinned().is_some()).await;
+		*fed.net.extra.lock().unwrap() = Some(Extra::Repeats);
+		fed.run(Duration::from_secs(40)).await;
+	}
 }
 
 /// A peer's request, repeated from more sources than ICE holds ([`MAX_CANDIDATES`]), neither drops
 /// its session nor moves the pair it is on.
 #[tokio::test(start_paused = true)]
 async fn a_request_from_more_sources_than_ice_holds_keeps_the_session() {
-	let mut fed = Harness::new();
+	for new in [Harness::new, || Harness::lite(None)] {
+		let mut fed = new();
+		fed.until(|fed| fed.connected() && fed.session.pinned().is_some()).await;
+		*fed.net.extra.lock().unwrap() = Some(Extra::Spread);
+		fed.run(Duration::from_secs(40)).await;
+	}
+}
+
+/// An ICE-lite session contacts no address its peer offered until a request comes from there. Then
+/// it answers each datagram with at most one, whoever sent it, until a check is answered.
+#[tokio::test(start_paused = true)]
+async fn a_lite_session_sends_nothing_unprompted() {
+	// Nothing the peer sends from either offered address arrives.
+	let mut fed = Harness::lite([PREFERRED, FALLBACK]);
+	let server = fed.peer.server.clone().unwrap();
+	let _ = kio::clock::timeout(Duration::from_secs(10), async {
+		while fed.session.drive().await.is_ok() {}
+	})
+	.await;
+	assert!(
+		fed.net.sent_to.lock().unwrap().is_empty(),
+		"an offered address was contacted"
+	);
+
+	let victim = SocketAddr::from(([203, 0, 113, 9], 53));
+	for sent in 1..=5 {
+		let request = Bytes::from(nomination(&fed.creds));
+		server.send((request, victim, Some(SHARED.ip()))).unwrap();
+		let _ = kio::clock::timeout(Duration::from_secs(1), async {
+			while fed.session.drive().await.is_ok() {}
+		})
+		.await;
+		assert_eq!(*fed.net.sent_to.lock().unwrap(), HashMap::from([(victim, sent)]));
+	}
+	assert!(
+		!*fed.session.connected().read(),
+		"a forged source connected the session"
+	);
+}
+
+/// A peer that connected cannot point its session's media at an address that never answers, by
+/// nominating it with a forged source.
+#[tokio::test(start_paused = true)]
+async fn a_forged_nomination_redirects_no_media() {
+	let mut fed = Harness::lite(None);
 	fed.until(|fed| fed.connected() && fed.session.pinned().is_some()).await;
-	*fed.net.extra.lock().unwrap() = Some(Extra::Spread);
-	fed.run(Duration::from_secs(10)).await;
+	let selected = fed.session.pinned();
+	let victim = SocketAddr::from(([203, 0, 113, 9], 53));
+	for _ in 0..40 {
+		fed.peer.send(nomination(&fed.creds).into(), victim);
+		fed.run(Duration::from_millis(500)).await;
+	}
+	assert_eq!(fed.session.pinned(), selected);
+	assert!(!fed.net.media_to.lock().unwrap().contains(&victim));
+}
+
+/// A request that nominates the pair it is on with the highest priority, for the session holding
+/// `creds`.
+fn nomination(creds: &IceCreds) -> Vec<u8> {
+	let username = format!("{}:peer", creds.ufrag);
+	let request = StunMessage::binding_request(&username, TransId::new(), true, u64::MAX, u32::MAX >> 1, true);
+	let mut buf = vec![0; 1024];
+	let len = request
+		.to_bytes(Some(creds.pass.as_bytes()), &mut buf, |key, parts| {
+			rind_str0m::default_provider().sha1_hmac_provider.sha1_hmac(key, parts)
+		})
+		.unwrap();
+	buf.truncate(len);
+	buf
 }
 
 /// Whether a session whose peer has gone quiet on both addresses it proved sends anything but STUN
@@ -504,7 +601,7 @@ async fn a_session_gets_the_address_a_newer_ones_peer_left() {
 	fed.until(|fed| fed.connected() && fed.session.pinned().is_some()).await;
 
 	let password = "the newer session's password";
-	let (_, mut inbound, registration) = fed.mux.register(Some(password.into())).unwrap();
+	let (_, mut inbound, registration) = fed.mux.register(Some(password.into()), None).unwrap();
 	let id = TransId::new();
 	inbound.route.as_ref().unwrap().check(id, PREFERRED);
 	fed.peer.send(tests::binding_reply(id, password).into(), PREFERRED);
@@ -542,5 +639,5 @@ async fn an_ended_feed_closes_every_session() {
 	.expect("the session outlived its feed");
 	assert!(matches!(ended, crate::ice::Error::Rtc(_)), "{ended:?}");
 	assert!(fed.net.pins().is_empty(), "the closed session kept its pin");
-	assert!(fed.mux.register(None).is_err(), "an ended feed took a session");
+	assert!(fed.mux.register(None, None).is_err(), "an ended feed took a session");
 }

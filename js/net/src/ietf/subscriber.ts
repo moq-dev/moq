@@ -97,6 +97,17 @@ function checkProperties({ mandatory }: Properties, request: RequestStream): voi
 	});
 }
 
+/** What TRACK_STATUS_OK or FETCH_OK says of a track. */
+type Learned = Pick<TrackStatusOk, "largest" | "properties">;
+
+/** A track not known yet, and the fetches sent alongside its TRACK_STATUS. */
+interface Learning {
+	/** What the first FETCH_OK says of the track. */
+	track: Once<Learned>;
+	/** How many fetches are out. */
+	fetches: Signal<number>;
+}
+
 /** A fetch stream the head cannot be stitched from, which costs only that head. */
 class JoinUnsupported extends Error {
 	constructor(message: string) {
@@ -1237,6 +1248,11 @@ export class Subscriber {
 
 	// A bounded read can be entirely below Largest, including on a finished track that refuses
 	// SUBSCRIBE. Learn its properties without subscribing, then let its misses ask FETCHes.
+	//
+	// One-shot fetches go out meanwhile, reading their objects only once the track is known. A
+	// FETCH_OK carries the same Track Properties, so a refused status still learns the track from
+	// one: many relays answer FETCH but not TRACK_STATUS. Only once every fetch ends unanswered
+	// does the refusal fail the request. Mirrors the Rust `TrackStatus`.
 	async #runHistory(broadcast: Path.Valid, request: track.Request, valid?: AbortSignal) {
 		const stop = new AbortController();
 		const signal = valid ? AbortSignal.any([valid, stop.signal]) : stop.signal;
@@ -1245,8 +1261,10 @@ export class Subscriber {
 		});
 		let stream: RequestStream | undefined;
 		let producer: track.Producer | undefined;
-		let fills: Promise<void> | undefined;
 		const deadline = new Deadline();
+		const learning: Learning = { track: new Once(), fetches: new Signal(0) };
+		const requests = request.requests();
+		const fills = this.#runFills(broadcast, hooks.queuedRequestProducer(request), requests, signal, learning);
 		try {
 			const setup = async () => {
 				const id = await this.#session.nextRequestId(signal);
@@ -1270,7 +1288,7 @@ export class Subscriber {
 				const response = await stream.next();
 				if (response?.type === RequestError.id) {
 					const err = await RequestError.decode(response.reader, this.#session.version);
-					throw new Error(
+					return new Error(
 						requestReason(err.errorCode, err.reasonPhrase, "track_status", this.#session.version),
 					);
 				}
@@ -1284,16 +1302,27 @@ export class Subscriber {
 				checkProperties(ok.properties, stream);
 				return ok;
 			};
+			const learn = async (): Promise<Learned> => {
+				const answer = await deadline.wait(setup());
+				stream?.close();
+				if (!(answer instanceof Error)) return answer;
+				// Only the peer's own refusal can be answered by a FETCH_OK instead.
+				for (;;) {
+					const learned = learning.track.peek();
+					if (learned) return learned;
+					if (learning.fetches.peek() === 0) throw answer;
+					await Signal.race(learning.track, learning.fetches);
+				}
+			};
 			const ok = await untilAborted(
 				race([
-					deadline.wait(setup()),
+					learn(),
 					unwanted(request.demand()).then((): never => {
 						throw new Error("history read abandoned");
 					}),
 				]),
 				signal,
 			);
-			stream?.close();
 			if (this.#denied(broadcast)) throw unauthorized(broadcast);
 			const cache = ok.properties.maxCacheDuration;
 			if (cache !== undefined && cache > BigInt(Number.MAX_SAFE_INTEGER))
@@ -1309,8 +1338,6 @@ export class Subscriber {
 			// A received copy, though only FETCH feeds it until a later widening opens SUBSCRIBE.
 			hooks.historyTrack(producer);
 			if (ok.largest) hooks.reportedGroup(producer, ok.largest.groupId);
-			const requests = producer.requests();
-			fills = this.#runFills(broadcast, producer, requests, signal);
 			staged.commit();
 			const subscribing = hooks.subscribing(producer);
 			// Held while any reader is, a fetch apart from the demand included: the demand's ranges
@@ -1348,7 +1375,13 @@ export class Subscriber {
 
 	// One handler per received track. Each fill owns its network request, and cancellation of
 	// the track stops and joins every job before releasing the handler.
-	async #runFills(broadcast: Path.Valid, producer: track.Producer, requests: Requests, valid?: AbortSignal) {
+	async #runFills(
+		broadcast: Path.Valid,
+		producer: track.Producer,
+		requests: Requests,
+		valid?: AbortSignal,
+		learning?: Learning,
+	) {
 		const stop = new AbortController();
 		const signal = valid ? AbortSignal.any([valid, stop.signal]) : stop.signal;
 		const released = hooks
@@ -1378,7 +1411,13 @@ export class Subscriber {
 							// Keep ascending order, splitting before a group requested on its own.
 							const alone = askedAlone(fill, run.start, run.end)[0]?.start;
 							const end = alone === run.start ? alone + 1n : (alone ?? run.end);
-							await this.#runRangeFetch(broadcast, producer, { fill, start: run.start, end, signal });
+							await this.#runRangeFetch(broadcast, producer, {
+								fill,
+								start: run.start,
+								end,
+								signal,
+								learning,
+							});
 						}
 					} catch (cause) {
 						fill.refuseGroups(fill.start, fill.end, error(cause));
@@ -1388,7 +1427,11 @@ export class Subscriber {
 				};
 				const job = run();
 				jobs.add(job);
-				void job.then(() => jobs.delete(job));
+				learning?.fetches.set(jobs.size);
+				void job.then(() => {
+					jobs.delete(job);
+					learning?.fetches.set(jobs.size);
+				});
 			}
 		} catch (cause) {
 			if (!signal.aborted) hooks.abortTrack(producer, error(cause));
@@ -1403,9 +1446,9 @@ export class Subscriber {
 	async #runRangeFetch(
 		broadcast: Path.Valid,
 		producer: track.Producer,
-		options: { fill: FillGroups; start: bigint; end: bigint; signal: AbortSignal },
+		options: { fill: FillGroups; start: bigint; end: bigint; signal: AbortSignal; learning?: Learning },
 	) {
-		const { fill, start, end: until, signal } = options;
+		const { fill, start, end: until, signal, learning } = options;
 		const version = this.#session.version;
 		let stream: RequestStream | undefined;
 		let id: bigint | undefined;
@@ -1493,6 +1536,14 @@ export class Subscriber {
 			const bound = whole || end.group > last ? undefined : end.object + (isDraft20(version) ? 1n : 0n);
 			if (bound !== undefined && bound > BigInt(Number.MAX_SAFE_INTEGER))
 				throw new ProtocolViolation("FETCH_OK Object ID exceeds the model's safe range");
+			const at = ok.largest;
+			if (learning?.track.peek() === undefined)
+				learning?.track.set({
+					largest: at && { groupId: at.group, objectId: at.object },
+					properties: ok.properties,
+				});
+			const info = await producer.info();
+			active.throwIfAborted();
 			if (ok.endOfTrack)
 				hooks.endTrack(producer, {
 					group: end.group + (whole || isDraft20(version) || end.object > 0n ? 1n : 0n),
@@ -1500,8 +1551,6 @@ export class Subscriber {
 				});
 			if (covered < last)
 				fill.refuseGroups(covered + 1n, until, new NotFound("FETCH ended before the requested range"));
-			const info = await producer.info();
-			active.throwIfAborted();
 			receiving = new RangeFetch({
 				fill,
 				first: start,

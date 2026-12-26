@@ -24,7 +24,7 @@ Endpoints serve exactly the `--broadcast` you name, at `http://host:8080/<broadc
 An exported catalog may play tracks from any broadcast within the root the `moq` session dialed that it can read, without serving those over HTTP. If you don't trust the publisher, dial its own root (`--connect https://relay.example.com/<publisher>`), so its catalog can only name its own broadcasts.
 
 - **Codecs**: Opus, H.264, H.265, VP8, VP9, and AV1 in both directions. WHEP plays the best enabled compatible rendition whose broadcast is reachable, falls back when it goes away, and switches up at a keyframe when a better one arrives.
-- **Networking**: all sessions share one UDP port (`--udp-bind`, OS-picked by default). Behind NAT, set `--public-addr <ip:port>` to advertise the forwarded address.
+- **Networking**. All sessions share one UDP port. The [ICE-lite](https://datatracker.ietf.org/doc/html/rfc8445#section-2.5) gateway advertises loopback and the host's routed addresses by default, so local Firefox and LAN peers can connect. Use `--udp-bind 127.0.0.1:0` for loopback only (works with Chromium, but Firefox needs a non-loopback address). Behind NAT or on a different interface, use `--public-addr <ip:port>` to advertise an address your peers can reach.
 - **FFmpeg WHIP ingest** (FFmpeg 8+):
 
 ```bash

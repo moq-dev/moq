@@ -14,6 +14,7 @@ use axum::{
 };
 use str0m::Candidate;
 
+use std::net::IpAddr;
 use std::time::Duration;
 
 use crate::{Error, Result, egress::EgressSource, sdp, server::Server, session};
@@ -94,11 +95,12 @@ async fn handle(
 	state: State<RouterState>,
 	path: Path<String>,
 	OriginalUri(uri): OriginalUri,
+	remote: super::Remote,
 	headers: HeaderMap,
 	body: Bytes,
 ) -> HttpResponse {
 	let (state, path) = (state.0, path.0);
-	match accept_offer(&state.server, &state.config, &path, &headers, body).await {
+	match accept_offer(&state, &path, super::remote_ip(remote), &headers, body).await {
 		Ok(response) => {
 			let Response {
 				resource_id,
@@ -127,9 +129,9 @@ async fn handle(
 /// [`accept`], using the request path as the (unauthenticated) broadcast name.
 #[cfg(feature = "server")]
 async fn accept_offer(
-	server: &Server,
-	config: &Config,
+	state: &RouterState,
 	path: &str,
+	remote: Option<IpAddr>,
 	headers: &HeaderMap,
 	body: Bytes,
 ) -> Result<Response> {
@@ -137,9 +139,10 @@ async fn accept_offer(
 		return Err(Error::InvalidSdp("expected Content-Type: application/sdp".into()));
 	}
 	let offer = std::str::from_utf8(&body).map_err(|err| Error::InvalidSdp(err.to_string()))?;
-	let mut request = Request::new(&config.subscriber, moq_net::Path::new(path)?, offer);
-	request.references = config.references.as_ref();
-	accept(server, request).await
+	let mut request = Request::new(&state.config.subscriber, moq_net::Path::new(path)?, offer);
+	request.references = state.config.references.as_ref();
+	request.remote = remote;
+	accept(&state.server, request).await
 }
 
 #[cfg(feature = "server")]
@@ -175,6 +178,8 @@ pub struct Request<'a> {
 	/// any broadcast in this scope, so grant no more than the viewer may see. A reference it
 	/// can't reach is not played, and its path is logged.
 	pub references: Option<&'a moq_net::origin::Consumer>,
+	/// The address the offer came from, if known.
+	pub(crate) remote: Option<IpAddr>,
 }
 
 impl<'a> Request<'a> {
@@ -186,6 +191,7 @@ impl<'a> Request<'a> {
 			offer,
 			rate: None,
 			references: None,
+			remote: None,
 		}
 	}
 }
@@ -223,6 +229,7 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 		offer,
 		rate,
 		references,
+		remote,
 	} = request;
 	let references = references.unwrap_or(subscriber);
 	if references.root() != subscriber.root() {
@@ -245,9 +252,10 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	// with what the catalog actually has, instead of agreeing to a codec we can't
 	// fulfil; set the mux's known ICE credentials on the same config.
 	let mux = server.mux();
-	let (creds, inbound, registration) = mux.register(password.clone())?;
+	let (creds, inbound, registration) = mux.register(Some(password.clone()), remote)?;
 	let raw_packets = rate.is_some();
 	let mut rtc = session::rtc_config_with_codecs(&codecs)
+		.set_ice_lite(true)
 		.enable_raw_packets(raw_packets)
 		.set_local_ice_credentials(creds)
 		.build(kio::clock::now().into_std());
@@ -258,10 +266,9 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 
 	let answer = rtc.sdp_api().accept_offer(offer).map_err(Error::rtc)?;
 	let resource_id = sdp::new_resource_id();
-	let socket =
-		crate::ice::Socket::new(mux.socket(), mux.candidates().to_vec(), inbound)?.with_stats(subscriber.stats());
+	let socket = server.socket(inbound, subscriber.stats())?;
 	let mut session = session::Session::egress(rtc, socket, source, raw_packets)?;
-	session.set_peer_password(password);
+	session.set_ice_lite(password);
 	if let Some(limit) = rate {
 		session.pace(limit);
 	}
@@ -320,6 +327,7 @@ fn status_for(err: &Error) -> StatusCode {
 	match err {
 		Error::InvalidSdp(_) | Error::InvalidPath(_) => StatusCode::BAD_REQUEST,
 		Error::UnsupportedCodec(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+		Error::SessionLimit => StatusCode::SERVICE_UNAVAILABLE,
 		// The router takes no credentials, so a path outside its scope is one it does not serve.
 		Error::Moq(moq_net::Error::Stream(
 			moq_net::StreamError::NotFound | moq_net::StreamError::Unroutable | moq_net::StreamError::Unauthorized,

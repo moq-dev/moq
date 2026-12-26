@@ -7,6 +7,10 @@ use super::*;
 use crate::{SessionError, Timestamp, broadcast};
 
 #[cfg(feature = "async")]
+mod reader_model;
+#[cfg(feature = "async")]
+mod release_model;
+#[cfg(feature = "async")]
 mod roamed;
 #[cfg(feature = "async")]
 mod stale_model;
@@ -1804,6 +1808,93 @@ fn a_refused_fetch_of_the_rest_ends_a_failed_group_only_with_a_verdict() {
 	}
 }
 
+/// A read stalled on a replaced copy ends once the serving route finished the track and refused
+/// the rest, but one that failed instead gives no verdict: a third route, staged meanwhile, still
+/// continues the group (moq-dev/moq#14238).
+#[test]
+#[cfg(feature = "async")]
+fn a_stalled_group_ends_with_its_finished_route_but_outlives_a_failed_one() {
+	for finished in [true, false] {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = copy();
+		routes.serve(a.consume());
+		let mut sub = subscribe(&logical, Duration::from_secs(10));
+		let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
+		open.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
+		let mut reading = recv(&mut sub);
+		assert_eq!(read(&mut reading), Some(b"a".to_vec()));
+
+		let b = copy();
+		let requests = b.requests();
+		let reset = b.create_empty(group::Info { start: 0 }).unwrap();
+		reset.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
+		routes.serve(b.consume());
+		assert!(reading.read_frame().now_or_never().is_none(), "asked for the rest");
+		let request = requests.requested_fill_group().now_or_never().unwrap().unwrap();
+		request.reject(Error::Stream(StreamError::NotFound));
+		assert!(reading.read_frame().now_or_never().is_none(), "the track may go on");
+
+		let c = copy();
+		let staged = routes.stage(c.consume());
+		if finished {
+			let _finished = b.finish().unwrap();
+			let res = reading.read_frame().now_or_never().map(|res| res.err());
+			assert!(
+				matches!(res, Some(Some(Error::Stream(StreamError::NotFound)))),
+				"{res:?}"
+			);
+			continue;
+		}
+		drop((requests, b));
+		let res = reading.read_frame().now_or_never();
+		assert!(res.is_none(), "the staged route may hold the rest: {res:?}");
+
+		let mut whole = c.create_empty(group::Info { start: 0 }).unwrap();
+		whole.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
+		whole.write_frame(Frame::new(ts(1), b"b".as_ref())).unwrap();
+		whole.finish().unwrap();
+		routes.splice(c.consume(), staged);
+		assert_eq!(read(&mut reading), Some(b"b".to_vec()));
+		assert_eq!(read(&mut reading), None);
+	}
+}
+
+/// A group below where the route that took over starts is still the replaced copy's to finish: that
+/// route finishing the track and refusing the group says nothing of what is in flight there.
+#[test]
+#[cfg(feature = "async")]
+fn a_stalled_group_below_its_finished_route_reads_on_from_the_replaced_one() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = copy();
+	routes.serve(a.consume());
+	let mut sub = subscribe(&logical, Duration::from_secs(10));
+	let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
+	open.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
+	let mut reading = recv(&mut sub);
+	assert_eq!(read(&mut reading), Some(b"a".to_vec()));
+	let _newer = a.create_empty(group::Info { start: 1 }).unwrap();
+
+	let b = copy();
+	let requests = b.requests();
+	routes.serve(b.consume());
+	assert!(reading.read_frame().now_or_never().is_none(), "asked for the rest");
+	let request = requests.requested_fill_group().now_or_never().unwrap().unwrap();
+	request.reject(Error::Stream(StreamError::NotFound));
+	b.create_empty(group::Info { start: 1 }).unwrap().finish().unwrap();
+	// Gone, as a publisher that leaves, so nothing more lands there.
+	drop((b.finish().unwrap(), requests));
+	let res = reading.read_frame().now_or_never();
+	assert!(res.is_none(), "the replaced route still delivers it: {res:?}");
+
+	open.write_frame(Frame::new(ts(0), b"b".as_ref())).unwrap();
+	assert_eq!(read(&mut reading), Some(b"b".to_vec()));
+	// Whole, as a copy received with its GROUP_END is.
+	open.finish_at(1).unwrap();
+	assert_eq!(read(&mut reading), None);
+}
+
 /// A copy whose route became unroutable waits for another route rather than asking its own
 /// again, which could only replace the withdrawal's cause with a refusal. It keeps that
 /// cause once no route will come.
@@ -2675,7 +2766,7 @@ fn drain_items(sub: &mut track::Ordered) -> Vec<String> {
 
 /// A copy the front serves after the clean end only continues group reads and fetches: a
 /// reader still draining the copy the track ended on stays there, rather than losing what
-/// only that copy holds (`ResumeReader.tla`'s `CleanEndIsComplete`).
+/// only that copy holds (`reader_model`'s `CleanEndIsComplete`).
 #[test]
 fn a_reader_stays_on_the_copy_its_track_finished_on() {
 	let routes = Producer::new();
@@ -4600,9 +4691,8 @@ fn a_nested_fronts_held_group_waits_behind_its_copys_refusal() {
 	));
 }
 
-/// A front's key-order reader reports a group that lands on its copy after the read passed
-/// its key, as old, with when it landed, and never one it handed out. A key the copy's
-/// publisher never produced is waited for within the budget, then passed.
+/// Like a direct read, a front reports the hole once when the budget expires, even if a
+/// group inside it lands later.
 #[test]
 fn a_front_reports_a_late_arrival_as_a_gap() {
 	let routes = Producer::new();
@@ -4612,28 +4702,21 @@ fn a_front_reports_a_late_arrival_as_a_gap() {
 	let _requests = a.requests();
 	routes.serve(a.consume());
 	let mut sub = subscribe(&logical, SHORT).ordered();
-	let waiter = kio::Waiter::noop();
-	let read = |sub: &mut track::Ordered| -> Vec<String> {
-		let mut items = Vec::new();
-		while let Poll::Ready(Ok(Some(item))) = sub.poll_next_item(&waiter) {
-			items.push(match item {
-				track::Item::Group(group) => format!("group {}", group.start),
-				track::Item::Gap { range, error, landed } => {
-					format!("gap {range:?} ({error}, landed {})", landed.is_some())
-				}
-			});
-		}
+	let mut direct = subscribe_to(a.consume(), SHORT).ordered();
+	let mut read = || {
+		let items = drain_items(&mut sub);
+		assert_eq!(items, drain_items(&mut direct), "a front reads as its copy does");
 		items
 	};
 	write(&a, 0);
 	write(&a, 5);
-	assert_eq!(read(&mut sub), ["group 0"], "1 may still be created");
+	assert_eq!(read(), ["group 0"], "1 may still be created");
 	elapse(&a, 2 * SHORT);
-	assert_eq!(read(&mut sub), ["group 5"]);
+	assert_eq!(read(), ["gap 1..5 old", "group 5"]);
 	write(&a, 3);
-	assert_eq!(read(&mut sub), ["gap 3..4 (old, landed true)"]);
+	assert!(read().is_empty(), "3 was already reported in the gap");
 	write(&a, 6);
-	assert_eq!(read(&mut sub), ["group 6"]);
+	assert_eq!(read(), ["group 6"]);
 }
 
 /// A wider budget withdraws a stale gap buffered behind the one already returned.
@@ -12131,8 +12214,7 @@ async fn a_hole_in_the_next_routes_feed_keeps_its_own_budget() {
 	pass(&pool, GAP_BUDGET / 2 - moment).await;
 	assert_eq!(drain_items(&mut sub), [""; 0]);
 	pass(&pool, moment).await;
-	// Whether the gap itself is reported is https://github.com/moq-dev/moq/issues/14243.
-	assert_eq!(drain_items(&mut sub).last().map(String::as_str), Some("group 4"));
+	assert_eq!(drain_items(&mut sub), ["gap 3..4 old", "group 4"]);
 }
 
 /// A route's backfill brings a group between two lost ones and never the first: once the budget for

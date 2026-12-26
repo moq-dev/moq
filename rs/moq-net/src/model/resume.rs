@@ -842,6 +842,8 @@ impl Consumer {
 				skips_view: None,
 				skips_queued: RangeSet::new(),
 				waits: Vec::new(),
+				#[cfg(test)]
+				forgets_skips: false,
 				declared: None,
 			}))
 		});
