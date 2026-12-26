@@ -3737,7 +3737,7 @@ impl Cursor {
 		}
 		let budget = drift.budget.at(key);
 		match stale {
-			Stale::Floor => self.record.skipped.insert_floor(key),
+			Stale::Floor => self.record.skipped.insert_floor(key, budget),
 			Stale::Budget if drift.bound.is_none_or(|bound| budget < bound) => self.record.skipped.insert(key, budget),
 			// A re-offered group stale at the bound is final.
 			Stale::Budget | Stale::MaxAge => self.record.skipped.remove(key),

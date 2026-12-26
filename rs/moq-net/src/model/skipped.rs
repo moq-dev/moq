@@ -9,28 +9,27 @@ use super::delivered::Delivered;
 use super::subscription::Budget;
 use crate::ledger::MAX_RUNS;
 
-/// What skipped a group, so what offers it again.
+/// The budget a group was skipped as stale under, clamped to the track's max age: a wider one
+/// reverses it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Verdict {
-	/// Stale under this budget, clamped to the track's max age: a wider one reverses it.
-	Budget(Duration),
-	/// Below the cache's floor, which binds every finite budget: only an unlimited one
-	/// reverses it, whatever max age clamps both.
-	Floor,
+struct Verdict {
+	budget: Duration,
+	/// It was below the cache's floor, which binds every finite budget: an unlimited one reverses
+	/// it too, whatever max age clamps both. A front may read on from a copy without that floor, so
+	/// a wider finite one still does.
+	floor: bool,
 }
 
 impl Verdict {
-	/// The verdict of a reader asking for `budget` on a track that keeps groups for `bound`.
-	fn under(budget: Duration, bound: Option<Duration>) -> Self {
-		Self::Budget(bound.map_or(budget, |bound| budget.min(bound)))
-	}
-
-	/// Whether a reader asking for `budget`, on a track that keeps groups for `bound`, reverses it.
-	fn reversed(self, budget: Duration, bound: Option<Duration>) -> bool {
-		match self {
-			Self::Budget(judged) => judged < bound.map_or(budget, |bound| budget.min(bound)),
-			Self::Floor => budget == Duration::MAX,
-		}
+	/// This verdict once a reader asking for `budget`, on a track that keeps groups for `bound`,
+	/// reverses it, judged under that budget instead. `None` when it stands.
+	fn reversed(self, budget: Duration, bound: Option<Duration>) -> Option<Self> {
+		let unlimited = budget == Duration::MAX;
+		let budget = bound.map_or(budget, |bound| budget.min(bound));
+		(self.budget < budget || self.floor && unlimited).then_some(Self {
+			budget,
+			floor: self.floor && !unlimited,
+		})
 	}
 }
 
@@ -52,9 +51,9 @@ struct Runs {
 	/// Bounding range of new verdicts to pass up to a containing front.
 	changed: Option<RangeInclusive<u64>>,
 	/// At most the narrowest budget any run was judged under, so a poll whose budget did
-	/// not widen past it skips the scan. `None` while no budget judged any.
-	narrowest: Option<Duration>,
-	/// Whether any run may have been skipped by the floor.
+	/// not widen past it skips the scan.
+	narrowest: Duration,
+	/// Whether any run may have been skipped below the cache's floor.
 	floor: bool,
 	/// Keys whose verdict may have become final since [`Skipped::take_released`]: no
 	/// longer skipped, or never were. A reader settles only these, so a hand-out costs
@@ -63,16 +62,6 @@ struct Runs {
 }
 
 impl Runs {
-	/// Count `verdict` among those a widening may reverse.
-	fn track(&mut self, verdict: Verdict) {
-		match verdict {
-			Verdict::Budget(budget) => {
-				self.narrowest = Some(self.narrowest.map_or(budget, |narrowest| narrowest.min(budget)))
-			}
-			Verdict::Floor => self.floor = true,
-		}
-	}
-
 	fn bound(&mut self) {
 		while self.runs.len() > MAX_RUNS {
 			let run = self.runs.first_range_value().unwrap().0.clone();
@@ -85,28 +74,29 @@ impl Runs {
 impl Skipped {
 	/// Record `key` as skipped under `budget`.
 	pub fn insert(&mut self, key: u64, budget: Duration) {
-		self.insert_run(key..=key, Verdict::Budget(budget));
+		self.insert_run(key..=key, Verdict { budget, floor: false });
 	}
 
-	/// Record `key` as skipped below the cache's floor.
-	pub fn insert_floor(&mut self, key: u64) {
-		self.insert_run(key..=key, Verdict::Floor);
+	/// Record `key` as skipped under `budget` for being below the cache's floor.
+	pub fn insert_floor(&mut self, key: u64, budget: Duration) {
+		self.insert_run(key..=key, Verdict { budget, floor: true });
 	}
 
 	/// Record the parts of `run` not skipped yet as skipped under `budget`: a verdict already
 	/// held stands.
 	pub fn insert_gaps(&mut self, run: RangeInclusive<u64>, budget: Duration) {
 		for gap in self.gaps(run) {
-			self.insert_run(gap, Verdict::Budget(budget));
+			self.insert_run(gap, Verdict { budget, floor: false });
 		}
 	}
 
 	fn insert_run(&mut self, run: RangeInclusive<u64>, verdict: Verdict) {
 		let skipped = self.0.get_or_insert_default();
-		if skipped.runs.is_empty() {
-			(skipped.narrowest, skipped.floor) = (None, false);
+		let fresh = skipped.runs.is_empty();
+		if fresh || verdict.budget < skipped.narrowest {
+			skipped.narrowest = verdict.budget;
 		}
-		skipped.track(verdict);
+		skipped.floor = verdict.floor || skipped.floor && !fresh;
 		skipped.changed = Some(match skipped.changed.take() {
 			None => run.clone(),
 			Some(old) => *old.start().min(run.start())..=*old.end().max(run.end()),
@@ -163,10 +153,11 @@ impl Skipped {
 		let Some(skipped) = self.0.as_mut().filter(|skipped| !skipped.runs.is_empty()) else {
 			return Vec::new();
 		};
-		let widest = budget.widest();
-		let reverses = |verdict: Verdict| verdict.reversed(widest, bound);
-		if !(skipped.narrowest.map(Verdict::Budget).is_some_and(reverses) || skipped.floor && reverses(Verdict::Floor))
-		{
+		let lowest = Verdict {
+			budget: skipped.narrowest,
+			floor: skipped.floor,
+		};
+		if lowest.reversed(budget.widest(), bound).is_none() {
 			return Vec::new();
 		}
 		let widened: Vec<_> = (skipped.runs.iter())
@@ -175,20 +166,17 @@ impl Skipped {
 				budget
 					.runs(*run.start()..run.end().saturating_add(1))
 					.into_iter()
-					.filter(move |(_, now)| verdict.reversed(*now, bound))
+					.filter_map(move |(run, now)| Some((run.start..=run.end - 1, verdict.reversed(now, bound)?)))
 			})
-			.map(|(run, now)| (run.start..=run.end - 1, Verdict::under(now, bound)))
 			.collect();
 		for (run, now) in &widened {
 			skipped.runs.insert(run.clone(), *now);
 		}
 		skipped.bound();
 		// Every run left stands for this budget.
-		(skipped.narrowest, skipped.floor) = (None, false);
-		let left: Vec<_> = skipped.runs.iter().map(|(_, verdict)| *verdict).collect();
-		for verdict in left {
-			skipped.track(verdict);
-		}
+		let left = || skipped.runs.iter().map(|(_, verdict)| verdict);
+		skipped.narrowest = left().map(|verdict| verdict.budget).min().unwrap_or_default();
+		skipped.floor = left().any(|verdict| verdict.floor);
 		widened.into_iter().map(|(run, _)| run).collect()
 	}
 
@@ -198,7 +186,7 @@ impl Skipped {
 		self.0
 			.as_ref()
 			.and_then(|skipped| skipped.runs.get(&key))
-			.is_some_and(|verdict| verdict.reversed(budget, bound))
+			.is_some_and(|verdict| verdict.reversed(budget, bound).is_some())
 	}
 
 	/// Whether no run is recorded.

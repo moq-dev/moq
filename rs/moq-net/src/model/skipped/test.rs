@@ -65,11 +65,11 @@ fn released_holds_only_what_left_since_the_last_take() {
 }
 
 #[test]
-fn a_floor_skip_comes_back_only_unlimited() {
+fn a_floor_skip_at_the_bound_comes_back_only_unlimited() {
 	let bound = Some(WIDE);
 	let mut skipped = Skipped::default();
-	skipped.insert_floor(1);
-	skipped.insert_floor(2);
+	skipped.insert_floor(1, WIDE);
+	skipped.insert_floor(2, WIDE);
 	skipped.insert(4, NARROW);
 	skipped.insert(6, WIDE);
 	for finite in [WIDE, WIDE * 2] {
@@ -78,7 +78,7 @@ fn a_floor_skip_comes_back_only_unlimited() {
 	assert_eq!(
 		skipped.widened(&Budget::uniform(WIDE * 2), bound),
 		vec![4..=4],
-		"no finite budget reads below the floor, nor any past the bound"
+		"none past the bound but an unlimited one, below the floor"
 	);
 	assert!(skipped.widens(1, Duration::MAX, bound));
 	assert!(!skipped.widens(6, Duration::MAX, bound), "judged at the bound already");
@@ -93,13 +93,13 @@ fn a_floor_skip_comes_back_only_unlimited() {
 fn an_upstream_verdict_overwrites_none_held() {
 	let mut skipped = Skipped::default();
 	skipped.insert(3, NARROW);
-	skipped.insert_floor(5);
+	skipped.insert_floor(5, WIDE * 2);
 	skipped.insert_gaps(2..=6, WIDE);
 	assert_eq!(skipped.widened(&Budget::uniform(WIDE), None), vec![3..=3]);
+	assert_eq!(skipped.widened(&Budget::uniform(WIDE * 2), None), vec![2..=4, 6..=6]);
 	assert_eq!(
-		skipped.widened(&Budget::uniform(WIDE * 2), None),
-		vec![2..=4, 6..=6],
-		"the floor still binds a finite budget"
+		skipped.widened(&Budget::uniform(WIDE * 3), None),
+		vec![2..=4, 5..=5, 6..=6]
 	);
 
 	// Bounded as a reader's own skips are, the lowest going first.
@@ -109,4 +109,22 @@ fn an_upstream_verdict_overwrites_none_held() {
 	}
 	assert_eq!(skipped.runs(), MAX_RUNS);
 	assert_eq!(skipped.next_from(0), Some(2 * MAX_RUNS as u64));
+}
+
+/// A front may read on from a copy without the floor, so a wider finite budget offers a floor skip
+/// again, and it stays one for an unlimited budget after that.
+#[test]
+fn a_floor_skip_comes_back_to_a_wider_budget() {
+	let bound = Some(WIDE);
+	let mut skipped = Skipped::default();
+	skipped.insert_floor(1, NARROW);
+	for (budget, again) in [(NARROW, 0), (WIDE, 1), (Duration::MAX, 1)] {
+		assert_eq!(skipped.widens(1, budget, bound), again > 0, "{budget:?}");
+		assert_eq!(
+			skipped.widened(&Budget::uniform(budget), bound).len(),
+			again,
+			"{budget:?}"
+		);
+		assert!(skipped.widened(&Budget::uniform(budget), bound).is_empty(), "once");
+	}
 }
