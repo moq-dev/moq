@@ -1,0 +1,63 @@
+# [M] Correlate QUIC connection IDs, io_uring drivers, W3C traceparent, and gateway spans end-to-end
+
+## Goal
+
+Let a relay or gateway operator trace a live 3 AM stall end-to-end across edge `traceparent`, `moq-relay` `conn` spans and `/sessions`, `kuic` Tokio and io_uring connection drivers, `qlog` `group_id` traces, cluster peer sessions, and all protocol gateways (`moq-rtmp`, `moq-webrtc`, `moq-rtsp`, `moq-hls`, `moq-cli`), without losing span context across runtimes or being blocked from explicitly enabling QUIC driver debug logs via `RUST_LOG`.
+
+Non-goals: adding OpenTelemetry SDK/exporter dependencies to `moq-relay`, changing published wire formats, publishing trace/correlation identifiers over MoQ `.stats` tracks or public endpoints, emitting sensitive credentials (RTMP stream keys, query tokens, auth headers, ICE passwords, camera URLs) or high-volume packet logs by default, or duplicating `moq-net` Lite control-plane span work owned by [relay-stall-failover-and-nodes-observability](/quest/0.22.x/relay-stall-failover-and-nodes-observability.md).
+
+## Plan
+
+Verified state on `main`:
+- `rs/kuic/src/connection/qlog.rs:33` stamps every qlog event with `event.group_id = Some(orig_rem_cid.to_string())`, which is the peer's source CID (`rs/kuic/src/connection/mod.rs:224`): the server sets it from the client's `src_cid` (`rs/kuic/src/endpoint.rs:916`) and the client overwrites it on the server's first Initial (`rs/kuic/src/connection/receive.rs:887`). That makes client and server `group_id` values differ, and a client using a zero-length source CID (`rs/kuic/src/endpoint.rs:873`) produces an empty `group_id` shared by every such viewer. Meanwhile the client's Original Destination Connection ID (ODCID) (`initial_dst_cid` at `rs/kuic/src/connection/mod.rs:227` on the client; `incoming.token.orig_dst_cid` at `rs/kuic/src/endpoint.rs:878` on the server, surviving Retry) is identical on both ends and non-empty, yet is not exposed publicly or used as `qlog` `group_id`.
+- `rs/moq-tokio/src/quic/driver/connection.rs:181` runs under `debug_span!("drive", id = %conn.handle)` spawned by `EndpointDriver` (`rs/moq-tokio/src/quic/driver/endpoint.rs:220`) before `moq-relay`'s `conn{id, remote, path, session, implementation}` span (`rs/moq-relay/src/connection.rs:294`) exists. Because it is a `debug_span!` and `CAPS` holds `moq_tokio::quic::driver` at `INFO` (`rs/moq-tokio/src/log.rs:384-396`), production `INFO`/`WARN` `kuic` logs carry no connection ID at all, and `conn.handle` is never logged on `conn` or `/sessions`.
+- `rs/moq-uring/src/quic/driver/connection.rs:459-490` enters zero `tracing` spans when driving a `kuic` connection, leaving all `kuic` log lines on Linux io_uring relays completely uncorrelated.
+- `rs/moq-net/src/session.rs:138` derives `Copy` on `moq_net::session::Stats`, so any correlation ID added to `Stats` must remain `Copy` (formatting to hex only at serialization/FFI boundaries) to preserve `0.22.x` API compatibility.
+- `rs/moq-relay/src/auth.rs:1126-1149` (`admit_http`) extracts valid W3C `traceparent`/`tracestate` only on HTTP `/announced` and `/fetch`, forwarding them to the auth server; it neither extracts `traceparent` from WebTransport HTTP/3 `CONNECT` (`rs/moq-tokio/src/quic/web/message.rs:23`, `rs/moq-uring/src/quic/web.rs:1377`) or WebSocket upgrades (`rs/moq-tokio/src/websocket.rs:916`) nor records the validated `trace_id` on `conn` (`rs/moq-relay/src/connection.rs:294`) or `fetch` (`rs/moq-relay/src/web.rs:1364`) spans.
+- Among the protocol gateways (`moq-rtmp`, `moq-srt`, `moq-webrtc`, `moq-rtsp`, `moq-hls`), only `rs/moq-srt/src/ts.rs:169` (`info_span!("srt", %path)`) creates a `tracing` span; `moq-rtmp`, `moq-webrtc`, `moq-rtsp`, `moq-hls`, and `rs/moq-cli/src/main.rs:1214-1261` spawn gateway tasks without spans.
+- `rs/moq-relay/src/cluster/remote.rs:297` enters `info_span!("conn", id)` without `peer = %target.key`, leaving replacement/drain warnings at `:355, :363, :370, :378, :437, :549` without peer identity, while `rs/moq-relay/src/cluster/link.rs:168` and `rs/moq-relay/src/cluster/dial.rs:585` omit `peer` on retry/close warnings.
+- `rs/moq-tokio/src/log.rs:135-167,384-396` (`CAPS`, tested at `rs/moq-tokio/src/log/test.rs:53-56`) hard-caps `kuic::` and `moq_tokio::quic::driver` at `INFO` even when an operator explicitly passes `RUST_LOG=info,kuic::=debug,moq_tokio::quic::driver=debug`.
+
+Implementation:
+1. **QUIC ODCID & driver span correlation (`rs/kuic`, `rs/moq-tokio`, `rs/moq-uring`, `rs/kixel-net`, `rs/moq-net`, `rs/moq-relay`)**:
+   - Preserve the client's Original Destination Connection ID (`orig_dst_cid`, from `initial_dst_cid` on the client and `incoming.token.orig_dst_cid` on the server so it survives Retry and stays non-empty even for zero-length client SCIDs) on `kuic::connection::Connection`, use it as `qlog` `event.group_id` in `rs/kuic/src/connection/qlog.rs`, and expose `pub fn orig_dst_cid(&self) -> ConnectionId`.
+   - Define a small `Copy` fixed-capacity CID type (e.g. `[u8; 20]` + `len: u8`, implementing `Display` as lowercase hex) on `kixel_net::transport` / `moq_net::session` so `moq_net::session::Stats` keeps `#[derive(Copy)]` (`rs/moq-net/src/session.rs:138`) while carrying `pub quic_cid: Option<QuicCid>` (default `None` on non-QUIC transports).
+   - Construct `info_span!("drive", cid = %orig_dst_cid)` once at connection creation (never per packet, avoiding hot-path formatting/allocation) and enter it per driver poll on both `rs/moq-tokio/src/quic/driver/connection.rs:181` and `rs/moq-uring/src/quic/driver/connection.rs` so production relays at default `INFO` level attach `cid` to `kuic` warnings/errors while keeping packet-level `kuic` logs disabled at `DEBUG`/`TRACE`.
+   - Record `quic_cid` (formatted as lowercase hex when present) on `moq-relay`'s `conn` span (`rs/moq-relay/src/connection.rs:294`, recorded at `:273` on `"negotiated"`) and expose additive optional `pub quic_cid: Option<String>` (omitted on non-QUIC transports) on `moq_relay::session::View` (`rs/moq-relay/src/session.rs:584`, served strictly on the opt-in `internal` listener and never published on `.stats` broadcasts).
+2. **W3C `traceparent` session correlation & span `trace_id` (`rs/moq-tokio`, `rs/moq-uring`, `rs/moq-relay`)**:
+   - Extract syntax-validated W3C `traceparent` (and `tracestate`, reusing `moq_auth::TraceContext::new` and the 512-byte bound in `rs/moq-relay/src/auth.rs:1126-1149`) from WebTransport `CONNECT` and WebSocket upgrade headers; record only the validated 32-hex `trace_id` on `moq-relay`'s `conn` (`rs/moq-relay/src/connection.rs:294`) and `fetch` (`rs/moq-relay/src/web.rs:1364`) spans (never logging `tracestate`, unvalidated client headers, `Authorization`, `Cookie`, or query strings), and forward to the auth server per the `## Waiting` choice below.
+3. **Gateway & cluster-peer span coverage (`rs/moq-rtmp`, `rs/moq-webrtc`, `rs/moq-rtsp`, `rs/moq-hls`, `rs/moq-cli`, `rs/moq-relay`)**:
+   - Instrument session/broadcast loops with `info_span!` and propagate spans across spawned child tasks (`.in_current_span()`), ensuring sensitive credentials are never logged:
+     - `rs/moq-rtmp/src/server.rs` (`rtmp`, fields `peer` and the authorized MoQ broadcast `path` recorded only after `Import`/`Export` acceptance; never log `stream_key` or `tc_url`, which embedders use for secrets/JWTs per `rs/moq-rtmp/src/server.rs:17-18,517`)
+     - `rs/moq-webrtc/src/server/{whip,whep,mod}.rs` & `session.rs` (`webrtc`, fields `role`, authorized `broadcast`, `ufrag`; never log bearer tokens, query strings, SDP/ICE passwords, or raw offers)
+     - `rs/moq-rtsp/src/client.rs` (`rtsp`, field `url = %RedactedUrl::new(...)`, stripping userinfo and query tokens)
+     - `rs/moq-hls/src/export/{mod,renditions}.rs` (`hls`, field `broadcast`)
+     - `rs/moq-cli/src/main.rs:1214-1261` (instrument spawned gateway tasks with gateway kind and sanitized/authorized broadcast name)
+   - Add `peer = %target.key` to `rs/moq-relay/src/cluster/remote.rs:297`'s `conn` span and to retry/close warnings in `rs/moq-relay/src/cluster/{link.rs:168,dial.rs:585}` (never logging cluster auth tokens or LAN credentials).
+4. **Optional explicit `RUST_LOG` target overrides (`rs/moq-tokio/src/log.rs`)**:
+   - Adjust `caps()` / `Log::filter()` so `CAPS` remains enabled by default and continues to cap broad/default levels (`--log-level debug`, `RUST_LOG=debug`, `RUST_LOG=trace`) to prevent expensive QUIC/transport log floods, while optionally honoring an operator's explicit target directive naming a capped prefix (such as `RUST_LOG=info,kuic::=debug,moq_tokio::quic::driver=debug`). Keep privacy/security filters (`hides_camera_urls` for `retina::client`) unconditionally enforced and non-overridable.
+
+Verification:
+- Unit and integration tests in `rs/kuic`, `rs/moq-tokio`, `rs/moq-uring`, `rs/moq-relay`, and gateways confirming:
+  - Client `quic_cid`, relay `conn` logs, relay `GET /sessions` `quic_cid`, and both ends' `.sqlog`/`.qlog` `group_id` values are identical and non-empty across Tokio, io_uring, Retry handshakes, and zero-length client SCIDs; `kuic` warnings emitted at default `INFO` log level carry `drive{cid=...}` without enabling packet-level `DEBUG`/`TRACE` logs; and `moq_net::session::Stats` remains `Copy`.
+  - Valid `traceparent` on WebTransport CONNECT, WebSocket upgrade, and `/fetch` populates `trace_id` on `conn`/`fetch` spans without logging `tracestate` or auth/query secrets (and forwards to auth per the settled `## Waiting` choice); malformed `traceparent` is ignored.
+  - Gateway tasks (`rtmp`, `webrtc`, `rtsp`, `hls`) emit their span fields on inner warnings/errors without leaking RTMP `stream_key`/`tc_url`, RTSP credentials/query params, or WebRTC tokens/ICE passwords.
+  - `rs/moq-tokio/src/log/test.rs` verifies `CAPS` still caps default/broad levels while honoring explicit target directives (if selected under `## Waiting`) and still unconditionally blocks `retina::client` below `ERROR` even under explicit `RUST_LOG=retina::client=trace`.
+- Run `quest gate cargo test -p kuic -p moq-tokio -p moq-uring -p moq-relay -p moq-rtmp -p moq-webrtc -p moq-rtsp -p moq-hls` and `quest gate just api-diff --deny`.
+
+Public API: additive (`orig_dst_cid` on `kuic::connection::Connection`, `Copy` `QuicCid` field on `moq_net::session::Stats`, optional `quic_cid` on `moq_relay::session::View`, optional `TraceContext` on WebTransport/WebSocket admission). Wire: none.
+
+## Waiting
+
+- Maintainer: Should `moq_tokio::Log` honor explicit target-specific `RUST_LOG` directives (e.g. `RUST_LOG=kuic::=debug,moq_tokio::quic::driver=debug`) above `CAPS` while keeping `CAPS` on default/wildcard levels?
+  - Honor explicit target directives above `CAPS` (Recommended) - lets operators turn on `kuic::` or `moq_tokio::quic::driver` debug logging during live incidents while keeping `--log-level debug` and `RUST_LOG=debug` safe and preserving `hides_camera_urls` unconditionally
+  - Keep `CAPS` as a hard ceiling even on explicit `RUST_LOG` target directives - prevents accidental log floods from verbose `RUST_LOG` strings, but blocks enabling QUIC driver debug logs at runtime without rebuilding
+- Maintainer: Should WebTransport `CONNECT` and WebSocket upgrade sessions forward client-supplied validated W3C `traceparent`/`tracestate` headers to the auth server (matching HTTP `/fetch` and `/announced`), or only record `trace_id` in local relay logs?
+  - Forward validated `traceparent`/`tracestate` to the auth server and record `trace_id` on `conn` (Recommended) - matches existing `/fetch` and `/announced` behavior (`rs/moq-relay/src/auth.rs:51`) and ties CDN/edge, relay, and auth-server traces together for session admission and revalidation
+  - Record `trace_id` only on local `conn` spans without forwarding to the auth server - keeps long-lived session revalidation/end auth POSTs free of client-supplied trace headers, at the cost of losing auth-server trace correlation on session admission
+
+## Related
+
+- [Expose cache-eviction, route-failover, preemption, and /nodes error telemetry](/quest/0.22.x/relay-stall-failover-and-nodes-observability.md) - owns `moq-net` Lite control-plane span and field additions
+- [Enrich kuic qlog events and add bounded in-memory flight-recorder dump on moq-relay](/quest/0.22.x/kuic-qlog-events-and-flight-recorder.md) - pairs `quic_cid` correlation with richer `qlog` and on-demand flight-recorder dumps
+- [Report active QUIC congestion controller in session stats and CLI metrics](/quest/0.22.x/report-congestion-controller.md) - threads transport metadata through `kuic`, `kixel-net`, `moq-net`, and `moq-relay` `/sessions`
