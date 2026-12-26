@@ -9,7 +9,7 @@ async fn stalled_handshakes_are_bounded() {
 	let dir = tempfile::tempdir_in("/tmp").unwrap();
 	let path = dir.path().join("relay.sock");
 	let mut listener = Listener::bind(&path).await.unwrap();
-	listener.pre_handshake = crate::source::Limit::new(Some(2), None);
+	listener.pre_handshake = crate::source::Limit::new(Some(2), None, None);
 
 	let _clients = [
 		tokio::net::UnixStream::connect(&path).await.unwrap(),

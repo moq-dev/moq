@@ -53,7 +53,7 @@ use tower_service::Service;
 /// Failed accepts are retried and logged rather than returned.
 ///
 /// At most 1,024 connections may be yet to send their first request, 32 of them from one IPv4
-/// address or IPv6 `/64`, and those past it are closed. A listener whose clients share an
+/// address or IPv6 `/64` and 128 from one IPv6 `/48`, and those past it are closed. A listener whose clients share an
 /// address needs [`without_source_limit`](Self::without_source_limit).
 ///
 /// The deadline also covers a connection a route upgrades to another protocol, so routes that
@@ -107,7 +107,7 @@ impl Server {
 		self
 	}
 
-	/// Let one address hold every place for connections yet to send their first request, for a
+	/// Let one address or IPv6 `/48` hold every place for connections yet to send their first request, for a
 	/// listener whose clients arrive from one, such as an auth server behind a relay or a proxy.
 	/// The total still applies. A Unix listener never limits by source.
 	pub fn without_source_limit(mut self) -> Self {
@@ -249,7 +249,7 @@ impl Accepted {
 		Self {
 			stream,
 			admission: None,
-			pending: Pending::new(source::Limit::new(None, None).enter(None).unwrap()),
+			pending: Pending::new(source::Limit::new(None, None, None).enter(None).unwrap()),
 		}
 	}
 }

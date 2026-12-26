@@ -254,7 +254,11 @@ impl Builder {
 				timeout: Some(moq_net::server::DEFAULT_TIMEOUT),
 				server: listen.server().expect("the default listen config is valid"),
 				quic: Default::default(),
-				announced: source::Limit::new(Some(MAX_ANNOUNCED), Some(MAX_ANNOUNCED_PER_SOURCE)),
+				announced: source::Limit::new(
+					Some(MAX_ANNOUNCED),
+					Some(MAX_ANNOUNCED_PER_SOURCE),
+					Some(MAX_ANNOUNCED_PER_SITE),
+				),
 			},
 			config,
 			versions: listen.versions(),
@@ -1135,9 +1139,12 @@ const MAX_ANNOUNCED: usize = 256;
 /// How many of [`MAX_ANNOUNCED`] one source may hold.
 const MAX_ANNOUNCED_PER_SOURCE: usize = 32;
 
+/// How many of [`MAX_ANNOUNCED`] one IPv6 `/48` may hold.
+const MAX_ANNOUNCED_PER_SITE: usize = 64;
+
 /// Serve the announced broadcasts for a given prefix.
 ///
-/// Answers 429 to a source already reading its whole share of listings, and 503 while the relay
+/// Answers 429 to a source or IPv6 `/48` already reading its whole share of listings, and 503 while the relay
 /// is sending all it can.
 #[expect(
 	clippy::too_many_arguments,
@@ -1754,6 +1761,25 @@ mod tests {
 
 		assert_eq!(body(unread.pop().unwrap()).await, "room");
 		assert_eq!(status("192.0.2.0").await, StatusCode::OK);
+	}
+
+	/// One IPv6 `/48` spreading its listings over many `/64`s leaves places for the others.
+	#[tokio::test(start_paused = true)]
+	async fn announced_bounds_the_listings_of_an_ipv6_site() {
+		let web = Builder::new(readers(), spawn_cluster(), certificates(), Config::default()).build();
+		let mut unread = Vec::new();
+		for i in 0..MAX_ANNOUNCED_PER_SITE {
+			let response = read_from(&web, "/announced", &format!("2001:db8:1:{i:x}::1")).await;
+			assert_eq!(response.status(), StatusCode::OK);
+			unread.push(response);
+		}
+		let status = async |ip: &str| read_from(&web, "/announced", ip).await.status();
+		assert_eq!(status("2001:db8:1:ffff::1").await, StatusCode::TOO_MANY_REQUESTS);
+		assert_eq!(status("2001:db8:2::1").await, StatusCode::OK);
+		assert_eq!(status("192.0.2.1").await, StatusCode::OK);
+
+		unread.pop();
+		assert_eq!(status("2001:db8:1:ffff::1").await, StatusCode::OK);
 	}
 
 	/// The place a connection holds until its handshake ends, taken by every protocol the web

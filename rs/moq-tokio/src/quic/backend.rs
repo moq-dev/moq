@@ -1147,7 +1147,7 @@ impl Server {
 		#[cfg(any(feature = "_relay", test))]
 		let per_source = config
 			.pre_handshake
-			.map(|policy| crate::source::Limit::new(None, Some(policy.max_per_source.get())));
+			.map(|policy| crate::source::Limit::new(None, Some(policy.max_per_source.get()), None));
 		#[cfg(not(any(feature = "_relay", test)))]
 		let per_source = None;
 		let pre_handshake = match per_source {
