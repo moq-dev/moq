@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.2](https://github.com/moq-dev/moq/compare/moq-msf-v0.22.1...moq-msf-v0.22.2) - 2026-12-26
+
+### Fixed
+
+- *(moq-hls)* limit catalogs, and what includes and playlists list
+
 ## [0.22.1](https://github.com/moq-dev/moq/compare/moq-msf-v0.22.0...moq-msf-v0.22.1) - 2026-12-20
 
 ### Added
