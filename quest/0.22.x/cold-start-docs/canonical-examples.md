@@ -4,7 +4,7 @@
 
 Ensure every canonical Rust and TypeScript consumer example and hero quickstart doc snippet demonstrates current `0.22` best practices and actually runs in CI: repair anti-patterns in existing `rs/` and `js/` examples, add missing minimal canonical examples (Rust pub/sub, Rust `Server` accept loop, Rust and TS JSON snapshot/stream/window), execute them as deterministic in-process or simulated-network round-trip tests in `just check`, and make hero quickstart fences in `doc/lib/{rs,js}/` copy-pasteable without hidden-import preludes.
 
-Non-goals: changing public APIs or wire behavior; making tests depend on live internet relays (`cdn.moq.dev`); or editing `demo/relay-free` (owned by [delete-demo-relay-free](/quest/0.22.x/delete-demo-relay-free.md)).
+Non-goals: changing public APIs or wire behavior or making tests depend on live internet relays (`cdn.moq.dev`).
 
 ## Plan
 

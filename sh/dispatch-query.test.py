@@ -761,9 +761,7 @@ esac
         self.change("rs/dep/src/inner.rs")
         self.change("demo/justfile")
         (self.repo / "version.json").write_text('{"phase":"additive"}')
-        self.env.update(
-            env, CHECK_MODULES="rs rs_cross rs_send_depth api_diff carla_bridge relay_free_rust relay_free_smoke"
-        )
+        self.env.update(env, CHECK_MODULES="rs rs_cross rs_send_depth api_diff carla_bridge")
         return [" ".join(call.split()[:2]) for call in self.run_ci(just=just)]
 
     def test_rust_lane_serializes_every_rust_module(self):
@@ -777,8 +775,6 @@ esac
                 "rs send-depth-changed",
                 "api-diff --deny",
                 "carla bridge-check",
-                "relay-free rust-check",
-                "relay-free smoke",
             ],
         )
 
@@ -792,28 +788,26 @@ esac
 
     def assert_parallel_rust(self, **env):
         # The first recipe of each lane waits for the others' to start, so a serial run hangs here
-        # until the wait gives up. smoke builds in relay_free_rust's target, so it must come after.
+        # until the wait gives up.
         started = self.root / "started"
         started.mkdir()
         calls = self.rust_ci(
             f"""case "$*" in
     "rs test-changed "*) ;;
-    "relay-free smoke") sleep 0.1 ;;
     *)
         : >"{started}/$1-${{2%% *}}"
         for _ in $(seq 600); do
             set -- "{started}"/*
-            [ "$#" -lt 6 ] || break
+            [ "$#" -lt 5 ] || break
             sleep 0.05
         done
-        [ "$#" -eq 6 ] ;;
+        [ "$#" -eq 5 ] ;;
 esac
 """,
             **env,
         )
-        self.assertEqual(len(calls), 8, calls)
+        self.assertEqual(len(calls), 6, calls)
         self.assertLess(calls.index("rs lint-changed"), calls.index("rs test-changed"))
-        self.assertLess(calls.index("relay-free rust-check"), calls.index("relay-free smoke"))
 
     def commit_base(self, *paths):
         for path in paths:
@@ -946,30 +940,26 @@ esac
             "kt": "kt check",
             "locks": "rs standalone-locks --check",
             "py": "py check",
-            "relay_free": "relay-free rust-check",
             "rust": "rs test-changed",
-            "smoke": "relay-free smoke",
             "snippets": "python3 doc/lib/snippets/check.py rust",
             "swift": "swift check",
             "tooling": "pinned quest test --tag tooling",
         }
         for path, expected in (
             (".cargo/config", "cross depth flake rust snippets tooling"),
-            (".cargo/config.toml", "bridge cpp cross depth flake go kt relay_free rust snippets swift tooling"),
+            (".cargo/config.toml", "bridge cpp cross depth flake go kt rust snippets swift tooling"),
             (".config/hakari.toml", "cross depth rust tooling"),
             (".github/workflows/queue.yml", "biome"),
             (".release-plz.toml", "tooling"),
             ("Cargo.lock", "cross depth flake locks rust tooling"),
-            ("Cargo.toml", "bridge cross depth flake locks relay_free rust snippets tooling"),
+            ("Cargo.toml", "bridge cross depth flake locks rust snippets tooling"),
             ("bench/compare.py", "tooling"),
             ("bun.lock", "biome tooling"),
-            ("clippy.toml", "bridge cross depth relay_free rust"),
+            ("clippy.toml", "bridge cross depth rust"),
             ("cpp/moq/FFI_SHA256.json", "biome cpp"),
             ("demo/carla/bridge/src/main.rs", "bridge"),
-            ("demo/justfile", "bridge carla relay_free smoke tooling"),
+            ("demo/justfile", "bridge carla tooling"),
             ("demo/python/python.sh", "carla"),
-            ("demo/relay-free/src/main.rs", "relay_free smoke"),
-            ("demo/relay-free/src/main.ts", "biome smoke"),
             ("deny.toml", "bans"),
             ("doc/lib/rs/index.md", "snippets"),
             ("doc/lib/snippets/rust.txt", "snippets"),
@@ -997,7 +987,7 @@ esac
             ("rs/moq-net/README.md", "cross depth rust snippets"),
             ("rs/moq-net/src/session.rs", "cross depth rust"),
             ("rs/uniffi-bindgen/Cargo.toml", "cross depth flake kt locks py rust swift tooling"),
-            ("rust-toolchain.toml", "bridge cross depth flake relay_free rust snippets"),
+            ("rust-toolchain.toml", "bridge cross depth flake rust snippets"),
             ("sh/rs/select.sh", "cross depth rust tooling"),
             ("test/interop/clients/cpp/client", "cpp"),
             ("test/interop/clients/go/client", "go"),

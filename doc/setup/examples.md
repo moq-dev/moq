@@ -18,7 +18,6 @@ migration guides.
 | Build a meeting with a roster | [Rooms](/lib/js/room), which also covers chat | [`meet.ts`](https://github.com/moq-dev/moq/blob/main/demo/web/src/meet.ts) |
 | Try a finished conferencing app | [hang.live](/bin/demo#hang-live) | [`moq-dev/hang.live`](https://github.com/moq-dev/hang.live) |
 | Send input back to a live application | [MoQ Boy](/bin/demo#moq-boy) | [`demo/boy`](https://github.com/moq-dev/moq/tree/main/demo/boy) |
-| Send input and receive live video over a direct connection | [Relay-free MoQ](/bin/demo#relay-free-interactive-video) | [`demo/relay-free`](https://github.com/moq-dev/moq/tree/main/demo/relay-free) |
 | Stream a simulator and send controls | [CARLA](/bin/demo#carla) | [`demo/carla`](https://github.com/moq-dev/moq/tree/main/demo/carla) |
 | Bring an existing media tool | [OBS](/bin/obs), [GStreamer](/bin/gstreamer), or [gateways](/bin/#gateways) | [`demo/pub`](https://github.com/moq-dev/moq/tree/main/demo/pub) |
 

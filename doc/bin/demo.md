@@ -1,6 +1,6 @@
 ---
 title: Demos
-description: "Runnable MoQ demos: web player/publisher, rooms, relay-free interactive video, MoQ Boy, CARLA, and hang.live"
+description: "Runnable MoQ demos: web player/publisher, rooms, MoQ Boy, CARLA, and hang.live"
 ---
 
 # Demos
@@ -14,10 +14,6 @@ just   # starts local relay + Big Buck Bunny + web UI at http://localhost:5173/w
 ```
 
 A Vite app in [`demo/web/`](https://github.com/moq-dev/moq/tree/main/demo/web) demonstrating [`<moq-watch>`](/lib/js/watch), [`<moq-publish>`](/lib/js/publish), and [`@moq/room`](/lib/js/room) (`meet.html` multi-party rooms). Run `just web serve https://cdn.moq.dev/anon` to target the public test relay.
-
-## Relay-free interactive video
-
-`just relay-free` ([`demo/relay-free`](https://github.com/moq-dev/moq/tree/main/demo/relay-free)) runs a direct browser-to-producer MoQ session (WASD + mouse controls up, live rendered video down) with end-to-end input-to-canvas latency measurements.
 
 ## MoQ Boy
 

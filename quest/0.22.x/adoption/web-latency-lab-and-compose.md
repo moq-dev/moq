@@ -4,7 +4,7 @@
 
 Ship zero-setup "5-second wow" demos inside `demo/web/` and `demo/compose.yml` that visually prove sub-second latency, per-viewer latency budgets, pull-on-demand bandwidth savings, and multi-party WebRTC-free rooms without requiring Nix or local compilation.
 
-Non-goals: creating a new standalone Cargo+npm demo workspace (see [delete-demo-relay-free](/quest/0.22.x/delete-demo-relay-free.md)), adding `@moq/*` runtime deps to `doc/`, or deploying `moq.dev/lab` directly from this repo (tracked downstream in [moq-dev/moq.dev#384](https://github.com/moq-dev/moq.dev/issues/384)).
+Non-goals: creating a new standalone Cargo+npm demo workspace, adding `@moq/*` runtime deps to `doc/`, or deploying `moq.dev/lab` directly from this repo (tracked downstream in [moq-dev/moq.dev#384](https://github.com/moq-dev/moq.dev/issues/384)).
 
 ## Plan
 
@@ -36,7 +36,6 @@ Public API: none. Wire: none.
 
 - [moq-dev/moq.dev#384](https://github.com/moq-dev/moq.dev/issues/384) - downstream issue to host `lab.html` publicly at `moq.dev/lab`
 - [readme-first-screen](/quest/0.22.x/adoption/readme-first-screen.md) - links `demo/compose.yml` and the lab from `README.md`
-- [delete-demo-relay-free](/quest/0.22.x/delete-demo-relay-free.md) - confirms new demos live in `demo/web/` rather than standalone workspaces
 
 ## Closes
 
