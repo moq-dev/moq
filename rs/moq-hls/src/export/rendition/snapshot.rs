@@ -453,8 +453,9 @@ impl Rendition {
 
 	/// This rendition's DASH representation: its master-level metadata plus its segments as
 	/// `(t, d)` pairs in milliseconds (the row values verbatim, so `$Time$` addressing resolves
-	/// exactly). Empty until the init is known, as for [`media_playlist`](Self::media_playlist),
-	/// and failing like it.
+	/// exactly). `None` until the init is known, as for [`media_playlist`](Self::media_playlist),
+	/// and failing like it. Also `None` while it lists a time past `u64::MAX` milliseconds, which
+	/// `S@t` cannot carry: a coarse track timescale reaches that far, and HLS still serves it.
 	pub(crate) fn representation(&self) -> Result<Option<mpd::Representation>> {
 		// Read the run before the rows (see `restart`).
 		let run = self.run();
@@ -470,24 +471,27 @@ impl Rendition {
 			return Ok(None);
 		};
 		let ended = window.ended;
-		let segments = window
+		let Some(segments) = window
 			.segments
 			.iter()
 			.filter(|row| !row.stop)
 			.map(|row| {
 				// Timed by its media, as its `tfdt` is, from its first sample to where its content
 				// ends: each end in whole milliseconds, so a contiguous next segment's `t` meets it.
-				let t = super::super::span(row.media).as_millis() as u64;
-				let end = row.content.unwrap_or(row.end).as_millis() as u64;
-				(t, end.saturating_sub(t))
+				let t = u64::try_from(super::super::span(row.media).as_millis()).ok()?;
+				let end = u64::try_from(row.content.unwrap_or(row.end).as_millis()).ok()?;
+				Some((t, end.saturating_sub(t)))
 			})
 			// A zero-duration segment cannot be requested by DASH timing.
-			.filter(|(_, d)| *d > 0)
-			.collect::<Vec<_>>();
+			.filter(|segment| segment.is_none_or(|(_, d)| d > 0))
+			.collect::<Option<Vec<_>>>()
+		else {
+			return Ok(None);
+		};
 		let depth = match self.live.shortened() {
 			// It lists less than the window for good, so only what it lists may be sought.
 			true => segments.last().map_or(Duration::ZERO, |(t, d)| {
-				Duration::from_millis(t + d - segments[0].0).min(self.fanout.window)
+				Duration::from_millis(t.saturating_add(*d).saturating_sub(segments[0].0)).min(self.fanout.window)
 			}),
 			false => self.fanout.window,
 		};

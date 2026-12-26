@@ -1,6 +1,7 @@
 #[path = "../../tests/fixtures/avc.rs"]
 pub(super) mod avc;
 mod catalog_format;
+mod coarse;
 mod cursor;
 mod lineage;
 mod metadata;
