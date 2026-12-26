@@ -63,7 +63,7 @@ struct Known {
 	cases: &'static [(&'static str, &'static [Rule])],
 }
 
-const KNOWN: [Known; 6] = [
+const KNOWN: [Known; 5] = [
 	Known {
 		issue: "https://github.com/moq-dev/moq/issues/14199",
 		cases: &[
