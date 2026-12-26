@@ -206,7 +206,7 @@ qlog = "0.18"
 qmux = { version = "0.8.7", path = "rs/qmux", default-features = false }
 rand = "0.10.1"
 rand_pcg = "0.10"
-rangemap = "1.8"
+rangemap = "1.10"
 # default-features off so each consumer picks its crypto provider.
 rcgen = { version = "0.14", default-features = false }
 # default-features off so each consumer picks its own TLS backend and body
