@@ -272,6 +272,15 @@ pub struct RawArgs {
 	#[usage(long)]
 	pub demand: bool,
 
+	/// Write when the files start playing to this file, as newline-delimited JSON.
+	///
+	/// One `start` line, flushed the moment playback starts (once subscribed, with `--demand`):
+	/// `pts` is where the first picture and sample land on the broadcast's timeline, and `clock`
+	/// the wall-clock time of its PTS zero, absent when this host's clock is unset. Both are in
+	/// microseconds, `clock` since the Unix epoch.
+	#[usage(long, value_name = "PATH", value_hint = usage_rs::ValueHint::FilePath, extensions("ndjson"))]
+	pub metrics: Option<std::path::PathBuf>,
+
 	/// Shared encoder options.
 	#[usage(flatten)]
 	pub encode: EncodeArgs,

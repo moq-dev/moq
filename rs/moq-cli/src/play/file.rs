@@ -21,12 +21,8 @@ use moq_mux::catalog::hang::Catalog;
 use serde::Serialize;
 
 use super::{Feedback, Start};
+use crate::moq::{unix_micros, zero_micros};
 use crate::{wav, y4m};
-
-/// Microseconds since the Unix epoch.
-fn unix_micros(wall: Wall) -> u64 {
-	wall.saturating_duration_since(Wall::UNIX_EPOCH).as_micros() as u64
-}
 
 /// When `at` happened on the wall clock, read against now.
 fn wall_at(at: Instant) -> Wall {
@@ -596,10 +592,8 @@ fn describe(manifest: &mut Manifest, player: &moq_watch::Player) {
 	let Some(catalog) = player.catalog() else {
 		return;
 	};
-	if let Some(clock) = catalog.sync.clock
-		&& let Ok(micros) = clock.wall().as_micros()
-	{
-		manifest.clock = Some(unix_micros(moq_net::clock::EPOCH).saturating_add(micros as u64));
+	if let Some(zero) = catalog.sync.clock.as_ref().and_then(zero_micros) {
+		manifest.clock = Some(zero);
 	}
 	if let Some(playing) = stats.video {
 		let config = catalog.video.renditions.get(&playing.rendition);
