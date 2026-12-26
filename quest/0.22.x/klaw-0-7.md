@@ -24,8 +24,8 @@ Single PR updating the shared workspace `[workspace.dependencies]` entry `klaw =
    - `rs/kixel-net/src/route/relay/tests/copies.rs:21,289,358-360`: replace the `HELD_WITNESS` thread-local `Cell<bool>` workaround (already collapsed from separate `find` + `check` into one `.check()` on `main`) with `.cover("held", ...)` on `.check()`.
    - `rs/moq-net/src/lite/subscriber/tests/relay_model.rs:12,253,316-328`: replace the `WITNESSES` thread-local `Cell<u8>` bitmask workaround (already collapsed from `live` + `find` into one `.live()` on `main`) with `.cover(...)` goals on `.live(...)`.
    - `rs/test-env/src/schedule.rs:44-119`: move `Schedule<E>` off whole-history `Machine` + `.live(...)` onto `klaw::history(...).max_depth(d)` with the concrete `Completes` replacement in step 4.
-3. **Migrate the four direct `step` call sites** onto the fixed-schedule API from [kixel-ai/klaw#81](https://github.com/kixel-ai/klaw/issues/81) (keeping named-schedule coverage intact):
-   - `rs/moq-relay/src/shutdown/model.rs:223` (`drain.step(event, &mut Vec::new())`)
+3. **Migrate the four direct `step` call sites** onto `klaw 0.7.0`'s published fixed-schedule API `klaw::walk(init).run(events)?` (from [kixel-ai/klaw#81](https://github.com/kixel-ai/klaw/issues/81), documented in the [klaw 0.7.0 changelog](https://github.com/kixel-ai/klaw/blob/v0.7.0/CHANGELOG.md)) or a shared inherent helper, keeping named-schedule coverage intact:
+   - `rs/moq-relay/src/shutdown/model.rs:236` (`drain.step(event, &mut Vec::new())`)
    - `rs/moq-relay/src/cluster/model/handoff.rs:193` (`handoff.step(event, &mut Vec::new())`)
    - `rs/moq-tokio/src/connection/handover.rs:552` (`self.step(event, &mut writes)` inside `Connection::walk`)
    - `rs/test-env/src/schedule.rs:71` (`state.step(step, &mut Vec::new())`, or replay the named paths directly through `Scenario::replay` once `Schedule<E>` moves to `klaw::History`)
@@ -37,10 +37,6 @@ Single PR updating the shared workspace `[workspace.dependencies]` entry `klaw =
    - Watch memory usage under `klaw 0.7`'s new exact-matching default on large models; opt specific models into `.fingerprint()` only if exact matching regresses memory or runtime materially, documenting the measurement.
    - Compare before-and-after state counts and wall-clock runtimes for the heavy model suites (including `copies.rs`, `stale_model.rs`, and `relay_model.rs`). Note that [#13553](https://github.com/moq-dev/moq/issues/13553) may improve, but do not close `#13553` without measurement confirming the timeout issue is resolved.
 6. **Verify**: run `just check` and `just ci`.
-
-## Waiting
-
-- kixel-ai/klaw: publish `klaw 0.7.0` on crates.io (currently blocked on [kixel-ai/klaw#85](https://github.com/kixel-ai/klaw/pull/85)); verify with `cargo search klaw --limit 1`.
 
 ## Closes
 
