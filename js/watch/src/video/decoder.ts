@@ -4,7 +4,7 @@ import * as Container from "@moq/hang/container";
 import * as Moq from "@moq/net";
 import { Derived, Effect, type Getter, getter, type Inputs, Once, type Readonlys, Signal } from "@moq/signals";
 import { Distributor, type Fanout, rotateDimensions } from "@moq/video";
-import { base64ToBytes } from "../base64.ts";
+import { resolveContainer } from "../container.ts";
 import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback.ts";
 import { videoBuffering } from "../flow.ts";
 import {
@@ -1124,9 +1124,7 @@ class Rendition {
 			};
 		}
 
-		// Input processing - depends on container type
-		if (this.config.container.kind === "cmaf") await this.#runCmaf(effect, sub, open);
-		else await this.#runLegacy(effect, sub, open);
+		await this.#runTrack(effect, sub, open);
 	}
 
 	// Run `task` for this track. A setup or read failure that is not its cancellation is fatal at
@@ -1144,16 +1142,10 @@ class Rendition {
 		});
 	}
 
-	async #runLegacy(effect: Effect, sub: Moq.Track.Subscriber, open: () => VideoDecoder): Promise<void> {
-		const format =
-			this.config.container.kind === "loc"
-				? new Container.Loc.Format("video")
-				: this.config.container.kind === "raw"
-					? new Container.Raw.Format(this.config)
-					: this.config.container.kind === "cts"
-						? new Container.Cts.Format(this.config)
-						: new Container.Legacy.Format(this.config);
-		const consumer = this.#consume(effect, sub, format);
+	async #runTrack(effect: Effect, sub: Moq.Track.Subscriber, open: () => VideoDecoder): Promise<void> {
+		const resolved = await resolveContainer(this.config, "video", effect.abort);
+		if (!resolved || effect.abort.aborted) return;
+		const consumer = this.#consume(effect, sub, resolved.format);
 
 		// Combine network jitter buffer with decode buffer
 		effect.run((inner) => {
@@ -1165,37 +1157,7 @@ class Rendition {
 		// Publish the arrival estimate for the "auto" target.
 		effect.run((inner) => this.spread.set(inner.get(consumer.spread)));
 
-		this.#description = this.config.description ? Catalog.Hex.toBytes(this.config.description) : undefined;
-		this.#configure(open());
-		this.#pump(effect, consumer, open);
-	}
-
-	async #runCmaf(effect: Effect, sub: Moq.Track.Subscriber, open: () => VideoDecoder): Promise<void> {
-		const container = this.config.container;
-		if (container.kind !== "cmaf") return;
-
-		const abort = effect.abort;
-		const Cmaf = await import("@moq/hang/cmaf");
-		if (abort.aborted) return;
-
-		const initSegment = base64ToBytes(container.init);
-		const init = Cmaf.decodeInitSegment(initSegment);
-		const description = this.config.description ? Catalog.Hex.toBytes(this.config.description) : init.description;
-
-		const consumer = this.#consume(effect, sub, new Cmaf.Format(init));
-
-		// Combine network jitter buffer with decode buffer
-		effect.run((inner) => {
-			const network = inner.get(consumer.buffered);
-			const decode = inner.get(this.#buffered);
-			this.buffered.update(() => Container.mergeBufferedRanges(network, decode));
-		});
-
-		// Publish the arrival estimate for the "auto" target.
-		effect.run((inner) => this.spread.set(inner.get(consumer.spread)));
-
-		// Configure decoder with description from catalog
-		this.#description = description;
+		this.#description = resolved.description;
 		this.#configure(open());
 		this.#pump(effect, consumer, open);
 	}
