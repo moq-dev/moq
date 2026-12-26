@@ -27,16 +27,13 @@
 //! the established stream to [`Request::handshake`]; everything here is generic over
 //! the [`Stream`] trait.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use futures::StreamExt;
-use futures::future::{AbortHandle, Abortable, BoxFuture};
-use futures::stream::FuturesUnordered;
 use hang::catalog::{AudioCodec, AudioCodecKind, VideoCodecKind, VideoConfig};
 use kodecs_rtmp::FourCcSupport;
 use kodecs_rtmp::amf0::Amf0Value;
@@ -56,16 +53,15 @@ use crate::flv;
 use crate::wire::{READ_BUFFER, Wire};
 use rand::RngExt;
 
+mod pending;
+use pending::Pending;
+
 /// How long a connection has to finish the handshake and issue its `publish` or
 /// `play` before it is dropped. Bounds the lifetime (and socket / `pending` slot)
 /// of a client that connects but never does either, so idle or half-open
 /// connections can't accumulate without limit. With TLS this also covers the TLS
 /// handshake.
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// Maximum number of accepted sockets that can be handshaking or waiting for a
-/// publish/play request at once; a new socket evicts the oldest waiter.
-const MAX_PENDING_REQUESTS: usize = 128;
 
 /// Budget for the TLS and RTMP handshake, before any application request.
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -291,9 +287,7 @@ pub struct Server {
 
 	/// In-flight handshakes; each resolves to a ready [`Request`], or `None` if
 	/// the connection closed or errored before issuing a publish or play.
-	pending: FuturesUnordered<BoxFuture<'static, (u64, Option<Request<Conn>>)>>,
-	pending_order: BTreeMap<u64, AbortHandle>,
-	next_pending: u64,
+	pending: Pending<Request<Conn>>,
 
 	/// Delay after a failed `accept`, doubling per consecutive failure. Lives on the server rather
 	/// than inside [`accept`](Self::accept) so the escalation survives across calls, and resets on
@@ -315,9 +309,7 @@ impl Server {
 			listener,
 			tls: None,
 			plaintext: true,
-			pending: FuturesUnordered::new(),
-			pending_order: BTreeMap::new(),
-			next_pending: 0,
+			pending: Pending::new(),
 			accept_delay: ACCEPT_RETRY_MIN,
 			accept_retry: None,
 		})
@@ -355,8 +347,7 @@ impl Server {
 				biased;
 				// Drain cancelled handshakes before accepting another socket, bounding the futures too.
 				// A handshake finished: yield its request, or skip a dead connection.
-				Some((id, maybe)) = self.pending.next(), if !self.pending.is_empty() => {
-					self.pending_order.remove(&id);
+				Some(maybe) = self.pending.next(), if !self.pending.is_empty() => {
 					if let Some(request) = maybe {
 						return request;
 					}
@@ -372,50 +363,39 @@ impl Server {
 						self.accept_delay = ACCEPT_RETRY_MIN;
 						configure_socket(&stream, peer);
 						let (tls, plaintext) = (self.tls.clone(), self.plaintext);
-						if self.pending_order.len() == MAX_PENDING_REQUESTS {
-							let (_, oldest) = self.pending_order.pop_first().unwrap();
-							oldest.abort();
-						}
-						let id = self.next_pending;
-						self.next_pending = self.next_pending.wrapping_add(1);
-						let (abort, registration) = AbortHandle::new_pair();
-						self.pending_order.insert(id, abort);
-						self.pending.push(Box::pin(async move {
-							let request = Abortable::new(async move {
-								// The TLS handshake (if any) and the RTMP handshake share one
-								// budget, so a client that stalls either is dropped.
-								let outcome = kio::clock::timeout(REQUEST_TIMEOUT, async move {
-									let conn = match tls {
-										Some(acceptor) if starts_tls(&stream).await? => Conn(Transport::Tls(Box::new(
-											kio::clock::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
-												.await
-												.map_err(|_| anyhow::anyhow!("RTMPS handshake timed out"))?
-												.map_err(|e| anyhow::anyhow!("rtmps tls handshake: {e}"))?
-												.into(),
-										))),
-										_ if !plaintext => {
-											tracing::warn!(%peer, "refusing plaintext RTMP: this listener requires TLS (rtmps://)");
-											return Ok(None);
-										}
-										_ => Conn(Transport::Plain(stream)),
-									};
-									anyhow::Ok(accept_until_request(conn, peer, advertised_connect_properties()).await?)
-								})
-								.await;
-								match outcome {
-									Ok(Ok(request)) => request,
-									Ok(Err(err)) => {
-										tracing::warn!(%peer, %err, "RTMP connection closed before publish/play");
-										None
+						self.pending.push(peer.ip(), async move {
+							// The TLS handshake (if any) and the RTMP handshake share one
+							// budget, so a client that stalls either is dropped.
+							let outcome = kio::clock::timeout(REQUEST_TIMEOUT, async move {
+								let conn = match tls {
+									Some(acceptor) if starts_tls(&stream).await? => Conn(Transport::Tls(Box::new(
+										kio::clock::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
+											.await
+											.map_err(|_| anyhow::anyhow!("RTMPS handshake timed out"))?
+											.map_err(|e| anyhow::anyhow!("rtmps tls handshake: {e}"))?
+											.into(),
+									))),
+									_ if !plaintext => {
+										tracing::warn!(%peer, "refusing plaintext RTMP: this listener requires TLS (rtmps://)");
+										return Ok(None);
 									}
-									Err(_) => {
-										tracing::warn!(%peer, "RTMP connection did not publish or play before timeout");
-										None
-									}
+									_ => Conn(Transport::Plain(stream)),
+								};
+								anyhow::Ok(accept_until_request(conn, peer, advertised_connect_properties()).await?)
+							})
+							.await;
+							match outcome {
+								Ok(Ok(request)) => request,
+								Ok(Err(err)) => {
+									tracing::warn!(%peer, %err, "RTMP connection closed before publish/play");
+									None
 								}
-							}, registration).await.ok().flatten();
-							(id, request)
-						}));
+								Err(_) => {
+									tracing::warn!(%peer, "RTMP connection did not publish or play before timeout");
+									None
+								}
+							}
+						});
 					}
 					Err(err) => {
 						// A failed accept must not take the listener down: the usual causes

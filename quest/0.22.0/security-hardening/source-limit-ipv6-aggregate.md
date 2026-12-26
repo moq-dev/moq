@@ -9,7 +9,7 @@ Boundaries and non-goals: no handshake cancellation or eviction, no public API o
 ## Plan
 
 Decided 2026-12-25 (maintainer, `/quest-import` of [moq-dev/moq#14208](https://github.com/moq-dev/moq/issues/14208)):
-- ✅ Count each IPv6 permit inside `moq_tokio::source::Limit` against **both** its `/64` and a fixed `/48` share (e.g., `128` unfinished TCP handshakes and `64` concurrent `/announced` reads per `/48`, alongside `1,024` total / `32` per `/64` for handshakes and `256` total / `32` per `/64` for `/announced`), with no cancellation/eviction and no public API or wire change (rejected: adding cancellation/eviction permits to `source::Limit` as in [rtmp-heaviest-source-pending-eviction.md](/quest/0.22.0/security-hardening/rtmp-heaviest-source-pending-eviction.md)).
+- ✅ Count each IPv6 permit inside `moq_tokio::source::Limit` against **both** its `/64` and a fixed `/48` share (e.g., `128` unfinished TCP handshakes and `64` concurrent `/announced` reads per `/48`, alongside `1,024` total / `32` per `/64` for handshakes and `256` total / `32` per `/64` for `/announced`), with no cancellation/eviction and no public API or wire change (rejected: adding cancellation/eviction permits to `source::Limit` as in rtmp-heaviest-source-pending-eviction.md).
 
 Verified state on `origin/main` (`476f2aeecf`):
 - `rs/moq-relay/src/listener.rs:81` defaults HTTP `Server` timeouts to `moq_net::server::DEFAULT_TIMEOUT` (`30` s, defined at `rs/moq-net/src/server.rs:24`), with TLS handshake timeout `demux::TLS_HANDSHAKE` (`rs/moq-relay/src/listener.rs:154`).

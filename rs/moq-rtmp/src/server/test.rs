@@ -148,27 +148,16 @@ async fn connect_result_advertises_capabilities() {
 	assert_eq!(connected.caps_ex, CAPS_EX_MULTITRACK);
 }
 
-/// A listener that keeps its most pending connections still accepts, dropping the oldest.
+/// Idle sockets from as many sources as it takes to fill the pending table don't lock out a publisher.
 #[tokio::test]
-async fn a_full_pending_set_evicts_the_oldest_instead_of_stopping_accepts() {
+async fn a_full_table_of_idle_sockets_still_admits_a_publisher() {
 	kio::clock::host_time(); // real RTMP over TCP
 	let mut server = Server::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
-	for id in 0..MAX_PENDING_REQUESTS as u64 {
-		let (abort, registration) = AbortHandle::new_pair();
-		server.pending_order.insert(id, abort);
-		server.pending.push(Box::pin(async move {
-			let request = Abortable::new(std::future::pending::<Option<Request<Conn>>>(), registration)
-				.await
-				.ok()
-				.flatten();
-			(id, request)
-		}));
+	for index in 0..128 {
+		let source = std::net::Ipv4Addr::new(10, 0, 0, index % 8);
+		server.pending.push(source.into(), std::future::pending());
 	}
-	server.next_pending = MAX_PENDING_REQUESTS as u64;
 	accept_one(&mut server, None, true).await;
-	assert_eq!(server.pending_order.len(), MAX_PENDING_REQUESTS - 1);
-	assert_eq!(*server.pending_order.first_key_value().unwrap().0, 1);
-	assert_eq!(server.pending.len(), MAX_PENDING_REQUESTS - 1);
 }
 
 /// Dial `server` over TCP, and TLS when given a connector, and check the request it yields.
