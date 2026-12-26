@@ -38,6 +38,7 @@ import { Group as GroupMessage } from "./group.ts";
 import { Probe as ProbeMessage } from "./probe.ts";
 import { Publisher } from "./publisher.ts";
 import { DataType } from "./stream.ts";
+import * as subscribeModule from "./subscribe.ts";
 import {
 	decodeSubscribeResponse,
 	decodeSubscribeResponseMaybe,
@@ -1804,6 +1805,91 @@ test("lite draft-07: a retuned range moves its in-flight groups", async () => {
 		expect(stream.sendOrder).toBe(sendOrder({ priority: 7 }));
 	} finally {
 		group.finish();
+		await sub.close();
+	}
+});
+
+// Updates already buffered decode in microtasks alone, so only a yield lets another task run before
+// the last of them. The CPU slice is stubbed to pass on every check, so this does not depend on load.
+test("lite draft-07: a flood of updates yields to the host's other tasks", async () => {
+	const UPDATES = 120;
+	const version = Version.DRAFT_07;
+	const sub = await servedSubscription({ version, ranges: [{ start: { time: 0n }, priority: 0 }] });
+	const flood = await Writer.collect(version, async (w) => {
+		for (let i = 1; i <= UPDATES; i++)
+			await new SubscribeUpdate({
+				priority: i,
+				ranges: [],
+				retune: [[0n, { priority: i, order: "descending", max: null }]],
+			}).encode(w, version);
+	});
+	const applied = () => topPolicy(sub.track.subscription.peek())?.priority ?? 0;
+	// biome-ignore lint/style/noRestrictedGlobals: stubs the host CPU clock the budget reads.
+	const host = performance;
+	let fakeNow = 0;
+	const clock = spyOn(host, "now").mockImplementation(() => (fakeNow += 5));
+	// The write must not yield, or the task below would run before the publisher holds the flood.
+	const writes = spyOn(writeBudget, "poll").mockReturnValue(undefined);
+	try {
+		await settle();
+		const written = sub.client.writer.write(flood);
+		await yieldNow();
+		expect(applied()).toBeLessThan(UPDATES);
+		await written;
+		while (applied() < UPDATES) await yieldNow();
+	} finally {
+		writes.mockRestore();
+		clock.mockRestore();
+		await sub.close();
+	}
+});
+
+// Placing the frame bounds sorts every live range, so updates the serving loop has yet to take
+// place them once between them, still from every range each one added or retired.
+test("lite draft-07: updates taken together place the frame bounds once", async () => {
+	const UPDATES = 40n;
+	const version = Version.DRAFT_07;
+	const partial = (group: bigint): WireRange => ({
+		start: { absolute: group, frame: 1 },
+		end: { absolute: group, frame: 2 },
+	});
+	const sub = await servedSubscription({
+		version,
+		gated: true,
+		frames: ["a", "b", "c"],
+		ranges: [partial(0n)],
+	});
+	const starts = spyOn(subscribeModule, "positionFrames");
+	const stops = spyOn(subscribeModule, "positionStops");
+	try {
+		// Its SUBSCRIBE_START holds the loop while the updates decode.
+		sub.serve(0n);
+		await sub.parked;
+		const flood = await Writer.collect(version, async (w) => {
+			for (let i = 1n; i <= UPDATES; i++)
+				// Each odd group's range is retired by the next update.
+				await new SubscribeUpdate({
+					priority: 0,
+					remove: i % 2n === 0n ? [i - 1n] : [],
+					ranges: [partial(i)],
+				}).encode(w, version);
+		});
+		await sub.client.writer.write(flood);
+		await settle();
+		expect(sub.track.subscription.peek()?.ranges).toHaveLength(1 + Number(UPDATES / 2n));
+		expect([starts.mock.calls.length, stops.mock.calls.length]).toEqual([0, 0]);
+
+		sub.release();
+		expect(await sub.servedGroup()).toMatchObject({ key: 0n, frameStart: 1, payloads: ["b"] });
+		await settle();
+		expect([starts.mock.calls.length, stops.mock.calls.length]).toEqual([1, 1]);
+		for (let key = 1n; key <= UPDATES; key++) {
+			sub.serve(key);
+			if (key % 2n === 0n) expect(await sub.servedGroup()).toMatchObject({ key, frameStart: 1, payloads: ["b"] });
+		}
+	} finally {
+		starts.mockRestore();
+		stops.mockRestore();
 		await sub.close();
 	}
 });

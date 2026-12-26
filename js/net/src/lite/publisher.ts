@@ -136,6 +136,8 @@ const PROBE_MAX_AGE = 10_000; // ms
 const PROBE_MAX_DELTA = 0.25;
 const PROBE_RTT_DELTA = 0.25;
 const datagramBudget = new Budget();
+// Shared by every subscription's decoding of its updates.
+const updateBudget = new Budget();
 // Shared by every subscription's walk of what a lowered start owes before lite-07.
 const replayBudget = new Budget();
 
@@ -364,15 +366,11 @@ type FrameBounds = {
 	endFrame?: number;
 	/** Lite-07: the first frame of each group a range starts partway through (see {@link positionFrames}). */
 	starts: ReadonlyMap<bigint, number>;
-	/** Lite-07: {@link starts} as each decoded update leaves them, until the run applies that update. */
-	startsAfter: WeakMap<SubscribeUpdate, ReadonlyMap<bigint, number>>;
 	/**
 	 * Lite-07: the frame each group a range ends partway through stops before (see
 	 * {@link positionStops}), which a group already streaming follows as an update moves it.
 	 */
 	stops: Signal<ReadonlyMap<bigint, number>>;
-	/** Lite-07: {@link stops} as each decoded update leaves them, until the run applies that update. */
-	stopsAfter: WeakMap<SubscribeUpdate, ReadonlyMap<bigint, number>>;
 };
 
 /** Whether two frame-end tables hold the same stops. */
@@ -572,6 +570,8 @@ class SubscriptionControls {
 			// Runs until the peer's half ends, even past our own FIN: a lite-05+ publisher waits
 			// for that end, and every other teardown stops the reader.
 			for (;;) {
+				const yielded = updateBudget.poll();
+				if (yielded !== undefined) await yielded;
 				const update = await SubscribeUpdate.decodeMaybe(reader, version);
 				if (!update) break;
 				// Each lite-07 update edits the live ranges, which only the stream's history names.
@@ -1487,11 +1487,9 @@ export class Publisher {
 			endGroup: msg.endGroup,
 			endFrame: msg.endFrame,
 			starts: hasRanges(this.version) ? positionFrames(msg.ranges ?? []) : new Map(),
-			startsAfter: new WeakMap(),
 			stops: new Signal<ReadonlyMap<bigint, number>>(
 				hasRanges(this.version) ? positionStops(msg.ranges ?? []) : new Map(),
 			),
-			stopsAfter: new WeakMap(),
 		};
 		// A group is served whole from the frame asked: the reader fetches what its copy lacks.
 		hooks.wholeGroups(track, (key) => frameRange(bounds, key).start);
@@ -1658,6 +1656,13 @@ export class Publisher {
 				}
 				return pins;
 			};
+			// Take the frame bounds the live ranges ask now. Each sorts every range, so the run calls
+			// this once per update it takes, however many the decoder folded into that one.
+			const placeFrames = () => {
+				bounds.starts = positions.size > 0 ? positionFrames([...requested.values()]) : new Map();
+				const stops = stopping.size > 0 ? positionStops([...requested.values()]) : new Map<bigint, number>();
+				if (!sameStops(stops, bounds.stops.peek())) bounds.stops.set(stops);
+			};
 			controls = new SubscriptionControls({
 				quic: this.#quic,
 				reader: stream.reader,
@@ -1710,17 +1715,9 @@ export class Publisher {
 					for (const [id, range] of added) unpinned.insert(id, due(range, false));
 					for (const id of retired) positions.delete(id);
 					for (const [id, range] of added) if (framed(range)) positions.add(id);
-					bounds.startsAfter.set(
-						update,
-						positions.size > 0 ? positionFrames([...requested.values()]) : new Map(),
-					);
 					for (const id of retired) stopping.delete(id);
 					for (const [id, range] of added)
 						if (range.end?.absolute !== undefined && range.end.frame) stopping.add(id);
-					bounds.stopsAfter.set(
-						update,
-						stopping.size > 0 ? positionStops([...requested.values()]) : new Map(),
-					);
 					Object.assign(update, spanBetween(this.version, requested.start(), requested.end()));
 					const add = [...replaced, ...added].map(([id, range]) => [id, requestedRange(range)] as const);
 					// A placed join or exact-group Position range stays placed where it was.
@@ -1754,6 +1751,7 @@ export class Publisher {
 				bounds,
 				initial: BigInt(asked.length),
 				requested,
+				placeFrames,
 				keepJoined,
 				maxAge: info.maxAge?.asMillis(),
 				carried: legacy && { consumer: legacy, sent },
@@ -1961,6 +1959,8 @@ export class Publisher {
 			initial: bigint;
 			// Live ranges currently requested on this subscription.
 			requested: Requested;
+			// Lite-07: move `bounds` to the frames the live ranges start and stop partway through.
+			placeFrames: () => void;
 			// Keep each live join the peer asked to from where it is placed; see `keepsLater`.
 			keepJoined: () => void;
 			// The track's Publisher Max Age in milliseconds, undefined for none: no subscriber
@@ -2862,9 +2862,7 @@ export class Publisher {
 							bounds.startFrame = update.startFrame;
 							bounds.endGroup = update.endGroup;
 							bounds.endFrame = update.endFrame;
-							bounds.starts = bounds.startsAfter.get(update) ?? new Map();
-							const stops = bounds.stopsAfter.get(update);
-							if (stops && !sameStops(stops, bounds.stops.peek())) bounds.stops.set(stops);
+							if (hasRanges(this.version)) serving.placeFrames();
 							moveCursor();
 							// A microtask is too short: decoding one framed update crosses several
 							// awaits, each of which can requeue behind the serving continuation. A
