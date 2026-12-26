@@ -15,7 +15,7 @@ Decided 2026-12-25 (maintainer, `/quest-import` of [moq-dev/moq#14168](https://g
 - ✅ **Update `drafts/draft-lcurley-kixel.md` ("Ending a Push") in the same implementation PR:** `kixel-00-wip` is unpublished, so wire changes are allowed in `0.22.x`.
 
 Verified state on `main`:
-- `Service::MoqPush` and the `LINGER = 250 ms` ingress wait (`rs/moq-net/src/link/push/ingress.rs`) currently live in draft PR [moq-dev/moq#14095](https://github.com/moq-dev/moq/pull/14095) (implementing [kixel-moq-push.md](/quest/0.22.x/kixel-moq-push.md)) and are not on `main` yet; `drafts/draft-lcurley-kixel.md` on `main` currently defines only the `0x30` service number and `Push`/`Listen` grants.
+- `Service::MoqPush` and its `LINGER = 250 ms` ingress wait live in `rs/moq-net/src/link/push/ingress.rs`, and `drafts/draft-lcurley-kixel.md` specifies the service under "Ending a Push" ([moq-dev/moq#14095](https://github.com/moq-dev/moq/pull/14095)).
 - `rs/moq-net/src/lite/publisher/subscribe.rs:1406-1408,1490` and `rs/moq-net/src/lite/publisher/serve_group.rs:570,884-894` already implement the `moq-lite` pattern: `reliable_reset: self.version.has_reliable_reset() && self.session.reliable_reset()`, calling `writer.hold()` once the group header is flushed so subsequent resets use `RESET_STREAM_AT`, and emitting control-stream drop accounting whenever `accounts()` is false (either `!reliable_reset`, or the stream was reset before `writer.held()`, or `Evicted` before `writer.held_acked()`).
 - `drafts/draft-lcurley-moq-lite.md:283-284` documents why WebTransport cannot rely on `RESET_STREAM_AT` alone to deliver an unread `GROUP` header.
 
@@ -36,10 +36,6 @@ Implementation guidance:
   - Run `just check`, `just drafts check`, and `just test interop --all`.
 
 Public API: none. Wire: `kixel-00-wip` `Service::MoqPush` Publish Stream final opened-group count message and `!reliable_reset()` per-reset drop message (unpublished `-wip` wire).
-
-## Required
-
-- [Add N:1 anycast Service::MoqPush (LISTEN/PUBLISH) to kixel-00-wip, moq-net, and opt-in moq-relay](/quest/0.22.x/kixel-moq-push.md) - introduces `Service::MoqPush` and the `LINGER = 250 ms` ingress wait (currently in draft PR #14095)
 
 ## Closes
 

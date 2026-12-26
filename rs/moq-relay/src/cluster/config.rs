@@ -329,12 +329,14 @@ impl LanConfig {
 	}
 
 	/// What a dialed LAN peer exchanges. Without a shared secret any host may advertise itself, so
-	/// none is believed about who dials, and none carries tunnels.
+	/// none is believed about who dials, and none carries tunnels or pushed tracks.
 	pub(super) fn scope(&self) -> PeerScope {
 		let mut scope = PeerScope::default();
 		if self.secret.is_none() {
 			scope.dial = Some(moq_net::Prefixes::new());
 			scope.accept = Some(moq_net::Prefixes::new());
+			scope.push = Some(moq_net::Prefixes::new());
+			scope.listen = Some(moq_net::Prefixes::new());
 		}
 		scope
 	}

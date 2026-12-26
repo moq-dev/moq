@@ -378,7 +378,7 @@ impl State {
 	}
 }
 
-/// A link, as its handles share it. The last to drop closes it.
+/// A link, as its handles share it.
 struct Alive<S: Session> {
 	session: Arc<S>,
 	tag: u64,
@@ -422,9 +422,12 @@ impl<S: Session> Alive<S> {
 	}
 }
 
-impl<S: Session> Drop for Alive<S> {
+/// Keeps a link open. The last to drop closes it.
+struct Held<S: Session>(Arc<Alive<S>>);
+
+impl<S: Session> Drop for Held<S> {
 	fn drop(&mut self) {
-		self.close(CloseCode::NO_ERROR, "");
+		self.0.close(CloseCode::NO_ERROR, "");
 	}
 }
 
@@ -525,15 +528,18 @@ impl Control {
 /// One end of a running link.
 ///
 /// Clones share it, and the link closes once every clone and every [`Attached`] service of it
-/// is gone.
+/// is gone, but for those [`Self::downgrade`] made.
 pub struct Link<S: Session> {
 	alive: Arc<Alive<S>>,
+	/// `None` for a handle that does not keep the link open.
+	held: Option<Arc<Held<S>>>,
 }
 
 impl<S: Session> Clone for Link<S> {
 	fn clone(&self) -> Self {
 		Self {
 			alive: self.alive.clone(),
+			held: self.held.clone(),
 		}
 	}
 }
@@ -545,6 +551,23 @@ impl<S: Session> std::fmt::Debug for Link<S> {
 }
 
 impl<S: Session> Link<S> {
+	fn new(alive: Alive<S>) -> Self {
+		let alive = Arc::new(alive);
+		Self {
+			held: Some(Arc::new(Held(alive.clone()))),
+			alive,
+		}
+	}
+
+	/// The same link through a handle that does not keep it open, nor do its clones and services:
+	/// for whoever runs a service for as long as the link lasts.
+	pub fn downgrade(&self) -> Self {
+		Self {
+			alive: self.alive.clone(),
+			held: None,
+		}
+	}
+
 	/// The transport beneath.
 	pub fn session(&self) -> &S {
 		&self.alive.session
@@ -564,6 +587,7 @@ impl<S: Session> Link<S> {
 	pub fn service(&self, service: Service) -> Option<Attached<S>> {
 		Some(Attached {
 			alive: self.alive.clone(),
+			held: self.held.clone(),
 			lane: self.alive.lanes.get(&service)?.clone(),
 		})
 	}
@@ -606,6 +630,12 @@ impl<S: Session> Link<S> {
 	/// Everything the peer may do now: the union of what each of its credentials earns.
 	pub fn issued(&self) -> Grant {
 		self.alive.control.state.read().auth.issued()
+	}
+
+	/// Ready once this end decided what the peer may do, whether it granted anything or not.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_decided(&self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
+		(self.alive.control).poll_state(waiter, |state| state.auth.decided().then_some(()))
 	}
 
 	/// What the peer may do, once that differs from `last`.

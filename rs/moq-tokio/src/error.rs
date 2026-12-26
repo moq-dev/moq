@@ -99,6 +99,11 @@ pub enum Error {
 	#[error(transparent)]
 	Tunnels(#[from] kixel_net::stream::Error),
 
+	/// The pushed tracks of a link could not start.
+	#[cfg(feature = "_kixel")]
+	#[error("push: {0}")]
+	Push(#[from] moq_net::link::push::Error),
+
 	/// The peer connected for a [`link`](crate::link), where only a MoQ session is taken.
 	#[cfg(feature = "_kixel")]
 	#[error("the peer asked for a link rather than a MoQ session")]

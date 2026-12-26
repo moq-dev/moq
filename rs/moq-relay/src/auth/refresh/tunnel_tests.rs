@@ -1,4 +1,5 @@
-//! What a live session's `dial` and `accept` follow: every live credential's tunnel rights.
+//! What a live session's `dial`, `accept`, `push`, and `listen` follow: every live credential's
+//! tunnel and push rights.
 
 use super::super::{
 	Admissions, Lease,
@@ -34,6 +35,15 @@ fn held(lease: &Lease) -> Grant {
 	let mut grant = Grant::default();
 	grant.dial = granted.dial.clone();
 	grant.accept = granted.accept.clone();
+	grant.push = granted.push.clone();
+	grant.listen = granted.listen.clone();
+	grant
+}
+
+fn push(push: &[&str], listen: &[&str]) -> Grant {
+	let mut grant = Grant::default();
+	grant.push = prefixes(push);
+	grant.listen = prefixes(listen);
 	grant
 }
 
@@ -95,6 +105,35 @@ async fn a_tunnel_only_session_is_admitted_and_rechecked_in_place() {
 	assert_eq!(held(&lease), tunnel(&[], &[]), "an ended session kept tunnel rights");
 }
 
+/// Push rights are re-checked in place, joined by another credential's, and gone with it. Alone they
+/// are no MoQ session, which carries no pushes.
+#[tokio::test(start_paused = true)]
+async fn push_rights_follow_their_credentials() {
+	let beside = |mut grant: Grant| {
+		grant.publish = prefixes(&["cam"]).into();
+		grant
+	};
+	let (producer, consumer) = lease::Producer::new(beside(push(&["logs"], &[])));
+	let (lease, mut admissions) = paced(consumer, None).await;
+	let (client, _session, mut lease) = connect(lease).await;
+	assert_eq!(held(&lease), push(&["logs"], &[]));
+
+	producer.update(beside(push(&["logs/one"], &["jobs"])));
+	settle(&mut lease).await;
+	assert_eq!(held(&lease), push(&["logs/one"], &["jobs"]));
+	let consumer = lease::Consumer::fixed(beside(push(&["extra"], &[])));
+	let attached = attach(&mut lease, &client, &mut admissions, consumer).await.unwrap();
+	assert_eq!(held(&lease), push(&["logs/one", "extra"], &["jobs"]));
+	drop(attached);
+	settle(&mut lease).await;
+	assert_eq!(held(&lease), push(&["logs/one"], &["jobs"]));
+	let alone = lease::Consumer::fixed(push(&["extra"], &[]));
+	assert!(attach(&mut lease, &client, &mut admissions, alone).await.is_err());
+
+	producer.update(push(&["logs/one"], &["jobs"]));
+	assert_eq!(lease.ended().await, lease::Reason::Narrowed);
+}
+
 /// Media rights confer no tunnel rights, at admission or once widened.
 #[tokio::test(start_paused = true)]
 async fn media_grants_confer_no_tunnel() {
@@ -154,17 +193,20 @@ async fn a_reissued_connection_credential_brings_back_its_tunnel_rights() {
 }
 
 /// A SETUP role trims the MoQ direction it lacks from what a credential grants, never its
-/// tunnel rights.
+/// tunnel or push rights.
 #[test]
 fn a_role_trims_no_tunnel_rights() {
 	let mut grant = tunnel(&["svc"], &["shell"]);
+	(grant.push, grant.listen) = (prefixes(&["logs"]), prefixes(&["jobs"]));
 	grant.publish = prefixes(&["cam"]).into();
 	grant.subscribe = prefixes(&["room"]).into();
 	let credential = super::Credential::new(lease::Consumer::fixed(grant));
 
 	let tunnels = moq_net::auth::Grant::default()
 		.with_dial(prefixes(&["svc"]))
-		.with_accept(prefixes(&["shell"]));
+		.with_accept(prefixes(&["shell"]))
+		.with_push(prefixes(&["logs"]))
+		.with_listen(prefixes(&["jobs"]));
 	let publisher = tunnels.clone().with_publish(prefixes(&["cam"]));
 	let subscriber = tunnels.with_subscribe(prefixes(&["room"]));
 	assert_eq!(credential.wire(Some(super::Role::Publisher)), publisher);

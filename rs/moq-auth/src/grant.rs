@@ -59,8 +59,8 @@ pub struct Grant {
 	/// Where the session may push tracks to a listener, relative to the root, as bare prefixes.
 	/// Never implied by another verb, nor implies one: a pusher claims no path.
 	///
-	/// No relay carries pushes yet, so a grant of [`push`](Self::push) and
-	/// [`listen`](Self::listen) alone is refused. A 0.22 relay that predates them, as every
+	/// A relay holds [`push`](Self::push) and [`listen`](Self::listen) for a transport that
+	/// carries pushes; a MoQ session has none. A 0.22 relay that predates them, as every
 	/// release up to 0.22.6 does, refuses any grant that names one, and a relay before 0.22
 	/// ignores them, so a server sends them only when
 	/// [`Request::relay`](crate::Request::relay) names a release that reads them.

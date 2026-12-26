@@ -358,9 +358,11 @@ impl<S: Session> Lane<S> {
 
 /// A [`Service`] running on one link: its streams, datagrams, and claims.
 ///
-/// Clones share it, and each keeps the link open.
+/// Clones share it, and each keeps the link open, unless it came from a link
+/// [downgraded](super::Link::downgrade).
 pub struct Attached<S: Session> {
 	pub(super) alive: Arc<Alive<S>>,
+	pub(super) held: Option<Arc<super::Held<S>>>,
 	pub(super) lane: Arc<Lane<S>>,
 }
 
@@ -368,6 +370,7 @@ impl<S: Session> Clone for Attached<S> {
 	fn clone(&self) -> Self {
 		Self {
 			alive: self.alive.clone(),
+			held: self.held.clone(),
 			lane: self.lane.clone(),
 		}
 	}

@@ -20,7 +20,7 @@ pub(super) struct Refresh {
 	requests_open: bool,
 	owner: lease::Consumer,
 	source: Option<Box<Source>>,
-	/// What admission fixed, except `dial` and `accept`, the union of the live credentials'.
+	/// What admission fixed, except `dial`, `accept`, `push`, and `listen`, the union of the live credentials'.
 	admitted: Granted,
 	stats: moq_net::stats::Session,
 	/// The connection credential's tier, shared with the lease.
@@ -227,9 +227,11 @@ impl Credential {
 		if role != Some(Role::Publisher) {
 			grant.subscribe = self.grant.subscribe.path.clone();
 		}
-		// A SETUP role declares a MoQ direction, which says nothing of tunnels.
+		// A SETUP role declares a MoQ direction, which says nothing of tunnels or pushes.
 		grant.dial = self.grant.dial.clone();
 		grant.accept = self.grant.accept.clone();
+		grant.push = self.grant.push.clone();
+		grant.listen = self.grant.listen.clone();
 		grant.expires = self.grant.expires;
 		grant
 	}
@@ -405,7 +407,13 @@ impl Refresh {
 				Some(Role::Publisher) => !grant.publish.path.is_empty(),
 				Some(Role::Subscriber) => !grant.subscribe.path.is_empty(),
 				Some(_) => false,
-				None => !grant.publish.path.is_empty() || !grant.subscribe.path.is_empty() || fresh.tunnels(),
+				None => {
+					!grant.publish.path.is_empty()
+						|| !grant.subscribe.path.is_empty()
+						|| fresh.tunnels()
+						// Only a link carries pushes, so a MoQ session granted nothing else has no use.
+						|| (fresh.pushes() && matches!(self.handle, issue::Handle::Link(_)))
+				}
 			}
 	}
 
@@ -426,10 +434,14 @@ impl Refresh {
 		connection.expires = None;
 		self.handle.authorize(&connection);
 
-		let live = || self.credentials.values().map(|credential| &credential.grant);
-		let dial = live().flat_map(|grant| grant.dial.iter().cloned()).collect();
-		let accept = live().flat_map(|grant| grant.accept.iter().cloned()).collect();
+		let union = |verb: fn(&Grant) -> &moq_net::Prefixes| {
+			let live = self.credentials.values().map(|credential| verb(&credential.grant));
+			live.flat_map(|prefixes| prefixes.iter().cloned()).collect()
+		};
+		let (dial, accept) = (union(|grant| &grant.dial), union(|grant| &grant.accept));
+		let (push, listen) = (union(|grant| &grant.push), union(|grant| &grant.listen));
 		(self.admitted.dial, self.admitted.accept) = (dial, accept);
+		(self.admitted.push, self.admitted.listen) = (push, listen);
 
 		// The last credential leaving ends the session, which needs no caps.
 		if self.credentials.is_empty() {

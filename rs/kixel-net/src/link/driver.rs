@@ -341,7 +341,7 @@ fn build<S: Session>(
 		core: Box::new(core),
 		ended: None,
 	};
-	Ok((Link { alive: Arc::new(alive) }, driver))
+	Ok((Link::new(alive), driver))
 }
 
 impl<S: Session> Core<S> {

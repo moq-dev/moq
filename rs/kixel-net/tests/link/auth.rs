@@ -41,6 +41,22 @@ fn both_ends_present_and_grant() {
 	assert_eq!(pair.client.issued(), granted);
 }
 
+/// Whoever runs a service learns that this end decided, even to grant nothing.
+#[test]
+fn deciding_to_grant_nothing_is_a_decision() {
+	let mut world = World::new();
+	let pair = world.link(Config::new(), |_| Config::new().with_grant(Grant::default()));
+	assert!(
+		ready(pair.server.poll_decided(&noop())).is_ok(),
+		"decided as it accepted"
+	);
+	let (flag, waiter) = Flag::waiter();
+	assert!(pair.client.poll_decided(&waiter).is_pending());
+	pair.client.grant(Grant::default());
+	assert!(flag.take(), "nothing woke it");
+	assert!(ready(pair.client.poll_decided(&waiter)).is_ok());
+}
+
 /// Each verb crosses the wire as itself, whichever others come with it.
 #[test]
 fn a_grant_keeps_each_verb_over_the_wire() {

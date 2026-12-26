@@ -40,6 +40,9 @@ use crate::{
 	origin, session, stats, transport,
 };
 
+#[cfg(feature = "_kixel")]
+pub mod push;
+
 /// Why a link cannot carry a [`Service`].
 #[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]

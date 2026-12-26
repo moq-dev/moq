@@ -4008,6 +4008,43 @@ fn write(track: &track::Producer, key: u64) {
 	group.finish().unwrap();
 }
 
+/// As a plain read does, one through a front that refused every group behind the one waiting for a
+/// stream wakes for a better one landing on its route.
+#[test]
+#[cfg(feature = "async")]
+fn a_refused_front_read_wakes_for_a_group_that_outranks_the_waiting_one() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = copy();
+	routes.serve(a.consume());
+	let mut sub = subscribe(&logical, Duration::from_secs(1));
+	for key in 0..4 {
+		write(&a, key);
+	}
+	for newest in [3, 2] {
+		let Poll::Ready(Ok(Some(group))) = sub.poll_recv_group_above(None, &kio::Waiter::noop()) else {
+			panic!("a group")
+		};
+		assert_eq!(group.start, newest);
+	}
+	let wake = Arc::new(Wake::default());
+	let waiter = kio::Waiter::new(wake.clone().into());
+	assert!(
+		sub.poll_recv_group_above(Some(2), &waiter).is_pending(),
+		"group 1 ranks lower"
+	);
+	wake.0.store(false, std::sync::atomic::Ordering::Relaxed);
+	write(&a, 4);
+	assert!(
+		wake.0.load(std::sync::atomic::Ordering::Relaxed),
+		"nothing woke the read"
+	);
+	let Poll::Ready(Ok(Some(group))) = sub.poll_recv_group_above(Some(2), &waiter) else {
+		panic!("the newest outranks the waiting one")
+	};
+	assert_eq!(group.start, 4);
+}
+
 /// Append group `key`, which says every key below it never produced is skipped.
 fn append(track: &track::Producer, key: u64) {
 	let mut group = track.append_empty(ts(key)).unwrap();

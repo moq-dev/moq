@@ -139,7 +139,7 @@ See [Authentication](/bin/relay/auth).
 
 ```toml
 [cluster]
-connect = ["https://us-east.example.com/?cost=10"]   # Peer URLs or {url, cost, priority, token, upstream, root, import, export, mounts, dial, accept}.
+connect = ["https://us-east.example.com/?cost=10"]   # Peer URLs or {url, cost, priority, token, upstream, root, import, export, mounts, dial, accept, push, listen}.
 node = "https://us-west.example.com/"                # This relay's own URL (skipped when present in shared peer lists).
 token = "cluster.jwt"                                # Shared JWT file for peers without an inline token.
 # tier = "edge"                                      # Stats tier for dialed links and LAN peers.
@@ -166,7 +166,7 @@ See [Clustering](/bin/relay/cluster).
 
 ## \[kixel]
 
-Experimental connections over the draft `kixel-00-wip` protocol, each carrying a peer's MoQ session and its 1:1 byte-stream tunnels and datagram flows. The protocol changes between releases, so upgrade both ends together. Off by default:
+Experimental connections over the draft `kixel-00-wip` protocol, each carrying a peer's MoQ session, its 1:1 byte-stream tunnels and datagram flows, and the tracks it pushes. The protocol changes between releases, so upgrade both ends together. Off by default:
 
 ```toml
 [kixel]
@@ -177,16 +177,22 @@ metadata = { service = "ops" }       # What this relay says of itself on tunnels
 tunnels = 128                        # Most tunnels each client connection may have open at once of those it dialed, and as many it accepted. One more is refused.
 flows = 128                          # The same, for datagram flows.
 buffer = "64KiB"                     # Bytes held per tunnel or flow each way while the next hop is slow. Past it a tunnel waits, and a flow loses its oldest datagrams. The transport's own send queue, shared by the link's flows, comes on top.
+pushes = 1024                        # Most tracks each client may push at once, and as many pushed to it. One more is refused.
+push_groups = 1024                   # Most groups of them on their way at once, each way. One more gives up the lowest ranked.
+push_buffer = "64MiB"                # Bytes held of the latest groups each client pushes.
 
 [kixel.peer]
 tunnels = 1024                       # The same, for each connection to another relay.
 flows = 1024
 buffer = "64KiB"
+pushes = 8192
+push_groups = 8192
+push_buffer = "256MiB"
 ```
 
-The prefixes a connection accepts at count against `announces` and `announce_bytes` in its `[limits]`.
+The prefixes a connection accepts or listens at count against `announces` and `announce_bytes` in its `[limits]`.
 
-See [Tunnels](/bin/relay/cluster#tunnels).
+See [Tunnels](/bin/relay/cluster#tunnels) and [Pushes](/bin/relay/cluster#pushes).
 
 ## \[connect]
 

@@ -255,7 +255,8 @@ impl Handshake for moq_tokio::server::Request {
 	}
 }
 
-/// A client or another relay asking for a link, which carries its session and its tunnels.
+/// A client or another relay asking for a link, which carries its session, its tunnels, and the
+/// tracks it pushes.
 pub(crate) struct Linking {
 	request: moq_tokio::link::Request,
 	/// How the link runs, once it is admitted.
@@ -339,7 +340,9 @@ impl Incoming for Linking {
 	}
 
 	async fn drive(driver: Self::Driver) -> anyhow::Result<()> {
-		let (moq, rest) = driver.split();
+		let Running { moq, rest } = driver;
+		// Boxed by itself, which bounds how deep proving the whole `Send` goes.
+		let rest = futures::FutureExt::boxed(rest.run());
 		tokio::join!(moq_net::clock::run(moq), rest);
 		Ok(())
 	}

@@ -51,6 +51,7 @@ Dialed peer objects can scope what is exchanged on the link:
 | `export` | Prefixes the peer may read from here (omitted = all; `[]` = none). |
 | `mounts` | Read-only subtrees mapped from other local paths. |
 | `dial`, `accept` | Prefixes where the peer may open and accept [tunnels](#tunnels) here (omitted = none on a scoped peer, all on an unscoped one). |
+| `push`, `listen` | Prefixes where the peer may push tracks and [listen for them](#pushes) here (omitted = none on a scoped peer, all on an unscoped one). |
 
 ### Priority
 
@@ -95,7 +96,7 @@ enabled = true
 # priority = 0
 ```
 
-Without `secret`, any host on the LAN can join, so those links carry no [tunnels](#tunnels). A mesh without it supports up to 256 peers. Past that some pairs may not connect, so set `secret` for a larger one. Set `secret` on untrusted networks, and give it only to relays: whoever holds it is admitted as one. A device that only publishes or watches, such as one running `moq --cluster-lan`, should not have it.
+Without `secret`, any host on the LAN can join, so those links carry no [tunnels](#tunnels) or [pushes](#pushes). A mesh without it supports up to 256 peers. Past that some pairs may not connect, so set `secret` for a larger one. Set `secret` on untrusted networks, and give it only to relays: whoever holds it is admitted as one. A device that only publishes or watches, such as one running `moq --cluster-lan`, should not have it.
 
 With LAN discovery on, `cluster.node` must be an `https`, `moqt`, `moql`, `wss`, or `tls` URL. Startup fails on any other scheme, and a peer advertising one is skipped, whatever `connect.tls` sets.
 
@@ -114,6 +115,16 @@ With [`[kixel]`](/bin/relay/config#kixel) enabled (experimental, off by default)
 - When a peer or client cleanly closes a connection, tunnel bytes that already arrived still reach a slow reader for up to [`drain_timeout`](/bin/relay/config#shutdown). The relay stops following the token once the connection closes, so one that expires or is revoked later does not cut them. The MoQ session on it ends at once.
 - Across a [handoff](/bin/relay/config#handoff) where the old and the new relay both enable `[kixel]`, tunnels cross the link between them, so a client that stays on the old relay still reaches peers that moved to the new one, and they it. Otherwise that link carries MoQ alone.
 - A connection's bytes in [`/sessions`](/bin/relay/http#get-sessions) include its tunnels, but per-broadcast stats do not count them.
+
+## Pushes
+
+The same `kixel-00-wip` connections also carry tracks from many publishers to one listener, such as logs or viewer feedback going to a collector. The listener claims a prefix, and each track pushed beneath it reaches one listener, picked as a tunnel's acceptor is. The publisher claims and announces nothing, so thousands of short-lived ones add no routes to the cluster.
+
+- A push needs the `push` and `listen` [grants](/bin/relay/auth#push-rights), which no other verb implies. Taking a path away ends the pushes open on it.
+- The listener takes or refuses each track before any of its groups are sent. It sets the priority, order, and max delay, and may change them later. The publisher's own priority only breaks ties.
+- Relays pass groups on without caching them. Two publishers of the same track stay two pushes, told apart by their Identities, and no subscriber ever sees either.
+- When the listener leaves or its relay drains, the push ends and the publisher pushes again, to whichever listener is closest by then. It picks what to send again.
+- A Rust client pushes and listens with [`moq_net::link::push`](https://docs.rs/moq-net), given to its link through `moq_tokio::link::Push`, behind the same private `_kixel` features as tunnels.
 
 ## Dynamic peer lists
 

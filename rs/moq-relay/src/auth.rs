@@ -327,6 +327,12 @@ pub struct Granted {
 	/// Where the session may accept 1:1 tunnels, relative to `root`. Neither publish nor
 	/// subscribe implies it.
 	pub accept: Prefixes,
+	/// Where the session may push tracks to whoever listens, relative to `root`. Neither publish
+	/// nor subscribe implies it.
+	pub push: Prefixes,
+	/// Where the session may listen for pushed tracks, relative to `root`. Neither publish nor
+	/// subscribe implies it.
+	pub listen: Prefixes,
 	/// The tier this session's stats record under.
 	pub tier: Tier,
 	/// The path this session's stats record under, empty when the grant names none.
@@ -369,6 +375,8 @@ impl Granted {
 			publish: grant.publish.access(),
 			dial: grant.dial.clone(),
 			accept: grant.accept.clone(),
+			push: grant.push.clone(),
+			listen: grant.listen.clone(),
 			tier: crate::configured_tier(grant.tier.clone()).map_err(invalid)?,
 			label: Path::new(grant.label.as_deref().unwrap_or_default()).map_err(invalid)?,
 			link: grant.link,
@@ -391,6 +399,8 @@ impl Granted {
 			&& other.publish.path.covers(&self.publish.path)
 			&& other.dial.covers(&self.dial)
 			&& other.accept.covers(&self.accept)
+			&& other.push.covers(&self.push)
+			&& other.listen.covers(&self.listen)
 	}
 
 	/// Drop what `serves` does not allow, under every verb.
@@ -399,6 +409,8 @@ impl Granted {
 		self.subscribe.path = self.subscribe.path.intersect(&serves.subscribe);
 		self.dial = self.dial.intersect(&serves.dial);
 		self.accept = self.accept.intersect(&serves.accept);
+		self.push = self.push.intersect(&serves.push);
+		self.listen = self.listen.intersect(&serves.listen);
 	}
 
 	/// What a session is authorized for under this scope.
@@ -408,11 +420,18 @@ impl Granted {
 			.with_subscribe(self.subscribe.path.clone())
 			.with_dial(self.dial.clone())
 			.with_accept(self.accept.clone())
+			.with_push(self.push.clone())
+			.with_listen(self.listen.clone())
 	}
 
 	/// Whether the session may dial or accept a tunnel anywhere.
 	pub(crate) fn tunnels(&self) -> bool {
 		!self.dial.is_empty() || !self.accept.is_empty()
+	}
+
+	/// Whether the session may push or listen for a track anywhere.
+	pub(crate) fn pushes(&self) -> bool {
+		!self.push.is_empty() || !self.listen.is_empty()
 	}
 }
 
@@ -580,8 +599,8 @@ impl Lease {
 	/// the latest re-check that resized it.
 	///
 	/// Once the session answers in-band AUTH, `publish` and `subscribe` stay as admitted,
-	/// since the session enforces each credential's itself. `dial` and `accept` are then the
-	/// union of its live credentials'.
+	/// since the session enforces each credential's itself. `dial`, `accept`, `push`, and `listen`
+	/// are then the union of its live credentials'.
 	pub fn granted(&self) -> &Granted {
 		match &self.watch {
 			Watch::Refresh(refresh) => refresh.granted(),
@@ -714,6 +733,8 @@ impl Lease {
 							|| fresh.subscribe.path != self.token.subscribe.path
 							|| fresh.dial != self.token.dial
 							|| fresh.accept != self.token.accept
+							|| fresh.push != self.token.push
+							|| fresh.listen != self.token.listen
 						{
 							match &self.session {
 								Some(session) => {
@@ -722,6 +743,8 @@ impl Lease {
 										subscribe = %join(&fresh.subscribe.path),
 										dial = %join(&fresh.dial),
 										accept = %join(&fresh.accept),
+										push = %join(&fresh.push),
+										listen = %join(&fresh.listen),
 										"grant changed; re-authorizing the session",
 									);
 									session.authorize(&fresh.wire());
@@ -729,6 +752,8 @@ impl Lease {
 									self.token.subscribe.path = fresh.subscribe.path;
 									self.token.dial = fresh.dial;
 									self.token.accept = fresh.accept;
+									self.token.push = fresh.push;
+									self.token.listen = fresh.listen;
 								}
 								None if !self.token.covered_by(&fresh) => return lease::Reason::Narrowed,
 								None => {}

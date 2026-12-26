@@ -406,7 +406,7 @@ impl Subscriber {
 	/// [`Self::poll_recv_group`], picking the group ranked highest by the policy it would go out
 	/// at now ([`Pick::Ranked`]) and handing it out only if it ranks above group `above`, when
 	/// given: one refused stays unread, and the read is `Pending` until either may rank
-	/// elsewhere. Nothing ranked lower holds back one ranked higher.
+	/// elsewhere or another arrives. Nothing ranked lower holds back one ranked higher.
 	///
 	/// [`Self::rank`] alone judges both, so with `above` given back and the one handed out in
 	/// its place, `above` is refused in turn until a rank moves: two never trade places forever.
@@ -416,13 +416,36 @@ impl Subscriber {
 		above: Option<u64>,
 		waiter: &kio::Waiter,
 	) -> Poll<Result<Option<group::Consumer>>> {
-		let admit = |this: &mut Self, reserved: &Reserved| {
-			// One refused is worth another look only once `above` falls.
-			above.is_none_or(|above| {
-				this.rank(reserved.key(), None, &kio::Waiter::noop()) > this.rank(above, None, waiter)
-			})
-		};
-		self.poll_group_in(&mut Scan::Arrival(Pick::Ranked(None)), admit, waiter)
+		loop {
+			let mut refused = false;
+			let admit = |this: &mut Self, reserved: &Reserved| {
+				// One refused is worth another look only once `above` falls.
+				let admitted = above.is_none_or(|above| {
+					this.rank(reserved.key(), None, &kio::Waiter::noop()) > this.rank(above, None, waiter)
+				});
+				refused = !admitted;
+				admitted
+			};
+			let res = self.poll_group_in(&mut Scan::Arrival(Pick::Ranked(None)), admit, waiter);
+			// The refused one ended the peek before it parked on arrivals, and a better may arrive.
+			if !(refused && res.is_pending() && self.take_arrivals(waiter)) {
+				return res;
+			}
+		}
+	}
+
+	/// Take in the groups that arrived since the last peek, parking `waiter` on the next, and
+	/// return whether any did.
+	#[cfg(feature = "async")]
+	pub(in super::super) fn take_arrivals(&mut self, waiter: &kio::Waiter) -> bool {
+		match &mut self.inner {
+			Inner::Plain(cursor) => {
+				// Parked first, so one arriving while this looks wakes it.
+				let _ = cursor.state.poll(waiter, |_| Poll::<()>::Pending);
+				cursor.take_arrivals().is_some()
+			}
+			Inner::Resume(resume, _) => resume.take_arrivals(waiter),
+		}
 	}
 
 	/// Whether this reader, or any copy a front reads, holds the group at `key` unread.

@@ -239,7 +239,7 @@ impl Cluster {
 		let tunnels = self.shared.tunnels.is_some();
 		let granted = target.granted()?;
 		if !tunnels && granted.publish.path.is_empty() && granted.subscribe.path.is_empty() {
-			tracing::warn!(peer = %target.key, "cluster peer carries only tunnels, which need --kixel; skipping it");
+			tracing::warn!(peer = %target.key, "cluster peer carries only tunnels or pushes, which need --kixel; skipping it");
 			return Ok(());
 		}
 		let mut redial = Redial::default();

@@ -205,23 +205,49 @@ pub enum Via {
 	},
 }
 
-/// Where a request naming a path goes; see [`Node::poll_route`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Toward {
-	/// The claim it follows.
-	pub identity: Identity,
-	pub leg: Leg,
-}
+#[cfg(feature = "_kixel")]
+pub use toward::{Leg, Toward};
+#[cfg(not(feature = "_kixel"))]
+pub(crate) use toward::{Leg, Toward};
 
-/// How a request leaves this node.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Leg {
-	/// It is for this very node.
-	Here,
-	/// To the end of the session `tag` names, whose own claim it is.
-	End { tag: u64 },
-	/// Through the session `tag` names, on to `node`.
-	Onward { tag: u64, node: NodeName },
+/// What [`Node::poll_route`] answers, which only the `_kixel` feature exposes.
+mod toward {
+	use super::{Identity, NodeName};
+
+	/// Where a request naming a path goes.
+	#[derive(Clone, Debug, PartialEq, Eq)]
+	#[non_exhaustive]
+	pub struct Toward {
+		/// The Identity of the claim it follows.
+		pub identity: Identity,
+		/// How it leaves this node.
+		pub leg: Leg,
+	}
+
+	impl Toward {
+		pub(super) fn new(identity: Identity, leg: Leg) -> Self {
+			Self { identity, leg }
+		}
+	}
+
+	/// How a request leaves this node.
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	pub enum Leg {
+		/// It is for this very node.
+		Here,
+		/// To the end of the session `tag` names, whose own claim it is.
+		End {
+			/// The session it leaves on.
+			tag: u64,
+		},
+		/// Through the session `tag` names, on to `node`.
+		Onward {
+			/// The session it leaves on.
+			tag: u64,
+			/// The forwarding node whose claim it follows.
+			node: NodeName,
+		},
+	}
 }
 
 /// Whether a session serves a claim it was handed.
@@ -577,6 +603,20 @@ impl Node {
 	/// Empty when nothing reaches one, even if a shorter prefix is claimed, or the way leads
 	/// back to the sender. Waits only while this node knows such a claim to be available and
 	/// no way to it yet, as when a route arrives before the claims behind it.
+	#[cfg(feature = "_kixel")]
+	pub fn poll_route(
+		&self,
+		tag: Option<u64>,
+		path: &Path,
+		node: Option<NodeName>,
+		identity: Option<&Identity>,
+		waiter: &kio::Waiter,
+	) -> Poll<Vec<Toward>> {
+		self.poll_moved(waiter, |state| state.toward(tag, path, node, identity))
+	}
+
+	/// As the public one the `_kixel` feature adds.
+	#[cfg(not(feature = "_kixel"))]
 	pub(crate) fn poll_route(
 		&self,
 		tag: Option<u64>,
@@ -586,6 +626,16 @@ impl Node {
 		waiter: &kio::Waiter,
 	) -> Poll<Vec<Toward>> {
 		self.poll_moved(waiter, |state| state.toward(tag, path, node, identity))
+	}
+
+	/// Whether a request for `path` from this node itself has somewhere to go, as
+	/// [`Self::poll_route`] resolves it, once that differs from `was`.
+	#[cfg(feature = "_kixel")]
+	pub fn poll_routable(&self, path: &Path, was: bool, waiter: &kio::Waiter) -> Poll<bool> {
+		self.poll_moved(waiter, |state| {
+			let routable = !state.toward(None, path, None, None)?.is_empty();
+			(routable != was).then_some(routable)
+		})
 	}
 
 	/// Ask `read` again whenever what reaches a claim changed, until it answers.
@@ -1465,7 +1515,7 @@ impl State {
 				found.clear();
 			}
 			let (_, identity) = way.claim;
-			found.push(Toward { identity, leg });
+			found.push(Toward::new(identity, leg));
 		}
 		(!found.is_empty() || !waits).then_some(found)
 	}

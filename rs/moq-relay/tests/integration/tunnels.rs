@@ -1,4 +1,5 @@
-//! 1:1 tunnels and datagram flows through a whole relay, on every listener that takes MoQ sessions.
+//! 1:1 tunnels, datagram flows, and pushed tracks through a whole relay, on every listener that
+//! takes MoQ sessions.
 //!
 //! What a relay does with them is `cluster::links_test`'s to check, on simulated hosts. This
 //! is that each real transport, io_uring workers included, takes a link beside its MoQ sessions,
@@ -15,6 +16,7 @@ use kixel_net::{
 	transport::poll::{RecvStream as _, SendStream as _},
 };
 use moq_auth::{Transport, lease};
+use moq_net::link::push;
 use moq_relay::{Config, Relay};
 use url::Url;
 
@@ -69,7 +71,8 @@ async fn spawn(set: impl FnOnce(&mut Config)) -> Running {
 		while let Some(admission) = admissions.next().await {
 			let all = moq_auth::Prefixes::all();
 			let mut grant = moq_auth::Grant::new(all.clone(), all.clone());
-			(grant.dial, grant.accept) = (all.clone(), all);
+			(grant.dial, grant.accept) = (all.clone(), all.clone());
+			(grant.push, grant.listen) = (all.clone(), all);
 			grant.root = Some(String::new());
 			(grant.metadata).insert("path".to_owned(), admission.request.path.clone());
 			let (producer, consumer) = lease::Producer::new(grant);
@@ -97,6 +100,8 @@ pub(crate) struct End {
 	port: Port,
 	flows: datagram::Switch,
 	flow_port: datagram::Port,
+	pushes: push::Switch,
+	pusher: push::Port,
 	/// What the relay says it runs.
 	relay: Option<String>,
 }
@@ -115,12 +120,15 @@ impl End {
 		tokio::spawn(timers.run());
 		let (flows, timers) = datagram::Switch::new(None, kio::clock::now());
 		tokio::spawn(timers.run());
+		let (pushes, timers) = push::Switch::new(None, kio::clock::now());
+		tokio::spawn(timers.run());
 		let config = LinkConfig::new()
-			.with_grant(kixel_net::auth::Grant::tunnel())
+			.with_grant(kixel_net::auth::Grant::all())
 			.with_credential(Credential::new("a token").unwrap())
 			.with_implementation("app/1 lib/2")
 			.with_service(Service::Stream, Attach::new(switch.node().clone()))
-			.with_service(Service::Datagram, Attach::new(flows.node().clone()));
+			.with_service(Service::Datagram, Attach::new(flows.node().clone()))
+			.with_service(Service::MoqPush, Attach::new(pushes.node().clone()));
 		let link = dialed.start(config).unwrap();
 		let service = link.service(Service::Stream).unwrap();
 		let config = stream::Config::new(Role::Client);
@@ -129,6 +137,10 @@ impl End {
 		let service = link.service(Service::Datagram).unwrap();
 		let (flow_port, driver) = flows.attach(&service, datagram::Config::new(Role::Client)).unwrap();
 		tokio::spawn(driver.run());
+		let (pusher, driver) = pushes
+			.attach(&link, push::Limits::default(), kio::clock::now())
+			.unwrap();
+		tokio::spawn(driver.run());
 		let peer = within(link.peer()).await.unwrap_or_else(|err| panic!("{url}: {err}"));
 		Self {
 			link,
@@ -136,6 +148,8 @@ impl End {
 			port,
 			flows,
 			flow_port,
+			pushes,
+			pusher,
 			relay: peer.implementation,
 		}
 	}
@@ -212,6 +226,38 @@ async fn exchange(near: &End, accepts: &datagram::Acceptor) {
 	.await;
 }
 
+/// Push a track of one group from `near` to whoever listens there, and see it end whole.
+async fn push(near: &End, at: &str, listener: &push::Listener, payload: &'static [u8]) {
+	let source = moq_net::broadcast::Info::new()
+		.produce()
+		.create_track(
+			"stderr",
+			moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI),
+		)
+		.unwrap();
+	let frame = moq_net::frame::Frame::new(moq_net::Timestamp::ZERO, payload);
+	source.append_group(frame).unwrap().finish().unwrap();
+	let _finished = source.clone().finish().unwrap();
+	let here = async {
+		loop {
+			let offer = push::Offer::new(Path::new(at).unwrap(), source.name());
+			match near.pusher.publish(offer, &source).unwrap().closed().await {
+				// The claim has yet to reach the relay, as for `reached`.
+				Err(push::Error::Refused(push::RefuseCode::UNROUTABLE)) => tokio::task::yield_now().await,
+				ended => return ended.unwrap(),
+			}
+		}
+	};
+	let there = async {
+		let mut taken = listener.accept().await.accept(push::Tune::default());
+		let mut group = taken.recv_group().await.unwrap().expect("a group");
+		assert_eq!(group.read_frame().await.unwrap().expect("a frame").payload, payload);
+		assert!(group.read_frame().await.unwrap().is_none());
+		assert!(taken.recv_group().await.unwrap().is_none(), "more than was pushed");
+	};
+	within(async { tokio::join!(here, there) }).await;
+}
+
 /// A claim reaches the relay a moment after the end that made it returns, and nothing says when.
 async fn reached(near: &End, accepts: &Acceptor) {
 	let path = accepts.claim().prefix.clone();
@@ -267,6 +313,8 @@ async fn every_transport(set: impl FnOnce(&mut Config)) {
 		let accepts = far.accept(&to.to_string());
 		let flows = Claim::new(Path::new(&to.to_string()).unwrap());
 		let flows = far.flows.accept(flows).unwrap();
+		let claim = push::Claim::new(Path::new(&to.to_string()).unwrap());
+		let listener = far.pushes.listen(claim).unwrap();
 		for (from, near) in &ends {
 			if from == to {
 				continue;
@@ -275,6 +323,7 @@ async fn every_transport(set: impl FnOnce(&mut Config)) {
 			let said = echo(near, &accepts, BULK).await;
 			assert_eq!(said.get("path"), Some(format!("/{from}").as_str()));
 			exchange(near, &flows).await;
+			push(near, &format!("{to}/{from}"), &listener, BULK).await;
 		}
 	}
 
@@ -304,7 +353,7 @@ async fn every_transport(set: impl FnOnce(&mut Config)) {
 }
 
 #[tokio::test]
-async fn tunnels_cross_every_transport() {
+async fn tunnels_and_pushes_cross_every_transport() {
 	kio::clock::host_time(); // real sockets
 	every_transport(|_| {}).await;
 }
@@ -318,7 +367,7 @@ fn io_uring(config: &mut Config) {
 
 #[cfg(uring)]
 #[tokio::test]
-async fn tunnels_cross_io_uring_workers() {
+async fn tunnels_and_pushes_cross_io_uring_workers() {
 	kio::clock::host_time(); // real sockets
 	if !crate::runtime_uring::supported() {
 		return;

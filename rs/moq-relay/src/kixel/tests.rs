@@ -41,6 +41,13 @@ fn settings_merge() {
 	assert_eq!((peer.flows.flows, peer.flows.buffer), (1024, 1 << 10));
 	assert_eq!(resolved.metadata.get("user"), Some("relay"));
 
+	assert_eq!((config.client.pushes, config.peer.pushes), (1024, 8192));
+	let file = "[kixel.client]\npushes = 3\n[kixel.peer]\npush_groups = 4\npush_buffer = \"2KiB\"\n";
+	let resolved = parse(file, &["--kixel-peer-pushes", "9"]).unwrap().resolve().unwrap();
+	assert_eq!((resolved.client.push.publishes, resolved.client.push.groups), (3, 1024));
+	let peer = resolved.peer.push;
+	assert_eq!((peer.publishes, peer.groups, peer.bytes), (9, 4, 2 << 10));
+
 	assert!(parse("", &["--kixel"]).unwrap().enabled);
 	assert!(!parse("[kixel]\nenabled = true\n", &["--kixel=false"]).unwrap().enabled);
 }
@@ -59,6 +66,7 @@ fn unusable_settings_are_refused() {
 		),
 		("client = { buffer = 0 }", "kixel.client.buffer"),
 		("peer = { buffer = \"none\" }", "kixel.peer.buffer"),
+		("client = { push_buffer = 0 }", "kixel.client.push_buffer"),
 	] {
 		let config: RelayConfig = toml::from_str(&format!("[kixel]\n{body}\n")).unwrap();
 		let err = format!("{:#}", config.kixel.check().unwrap_err());
@@ -117,7 +125,7 @@ fn a_link_is_confined_as_its_grant_says() {
 			grant.link = link;
 			let lease = auth::Lease::new(path, moq_auth::lease::Consumer::fixed(grant)).unwrap();
 			let carried = tunnels.admitted(&lease);
-			for attach in [carried.tunnels.attach, carried.datagrams.attach] {
+			for attach in [carried.tunnels.attach, carried.datagrams.attach, carried.push.attach] {
 				let got = (attach.root.as_str(), attach.local, attach.upstream);
 				assert_eq!(got, (root, local, upstream), "{link:?} at {path}");
 			}

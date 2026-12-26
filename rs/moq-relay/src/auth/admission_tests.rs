@@ -293,15 +293,22 @@ fn tunnel(dial: &[&str], accept: &[&str]) -> Grant {
 	grant
 }
 
-/// Tunnel rights alone admit a session, on every scoping path, with no origin to read or
-/// publish. A SETUP role asks for a MoQ direction, which they do not grant, and a mount the
+/// Tunnel rights alone admit a session, as do push rights on a relay whose links carry pushes, with
+/// no origin to read or publish. A SETUP role asks for a MoQ direction, which they do not grant, and a mount the
 /// origin refuses still admits nothing.
 #[tokio::test]
-async fn a_tunnel_only_grant_admits_without_an_origin() {
-	let cluster = cluster::Cluster::spawn(cluster::Options::default()).unwrap();
-	for grant in [tunnel(&["svc"], &[]), tunnel(&[], &["svc"])] {
-		let admit = |grant: Grant, role: Option<Role>| {
-			let cluster = &cluster;
+async fn a_tunnel_or_push_grant_admits_without_an_origin() {
+	let mut options = cluster::Options::default();
+	options.kixel.enabled = true;
+	let cluster = cluster::Cluster::spawn(options).unwrap();
+	let plain = cluster::Cluster::spawn(cluster::Options::default()).unwrap();
+	let mut push = Grant::default();
+	push.push = prefixes(&["logs"]);
+	let mut listen = Grant::default();
+	listen.listen = prefixes(&["logs"]);
+	for grant in [tunnel(&["svc"], &[]), tunnel(&[], &["svc"]), push, listen] {
+		let admit_to = |cluster, grant: Grant, role: Option<Role>| {
+			let cluster: &cluster::Cluster = cluster;
 			async move {
 				let (auth, mut admissions) = auth::Auth::embedded("edge");
 				let mut request = auth.request(Transport::Quic, "/room");
@@ -312,10 +319,15 @@ async fn a_tunnel_only_grant_admits_without_an_origin() {
 				admitted
 			}
 		};
+		let admit = |grant, role| admit_to(&cluster, grant, role);
+		let tunnels = !grant.dial.is_empty() || !grant.accept.is_empty();
+		assert_eq!(admit_to(&plain, grant.clone(), None).await.is_ok(), tunnels);
 		let admitted = admit(grant.clone(), None).await.unwrap();
 		assert!(admitted.publisher.is_none() && admitted.subscriber.is_none());
 		assert_eq!(admitted.lease.granted().dial, grant.dial);
 		assert_eq!(admitted.lease.granted().accept, grant.accept);
+		assert_eq!(admitted.lease.granted().push, grant.push);
+		assert_eq!(admitted.lease.granted().listen, grant.listen);
 
 		for role in [Role::Publisher, Role::Subscriber] {
 			assert!(matches!(

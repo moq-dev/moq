@@ -173,7 +173,7 @@ impl Cluster {
 	/// prefixes added by a lease re-check or, with [`auth::Auth::admit`], in-band AUTH.
 	///
 	/// Fails with [`auth::Error::Forbidden`] when the grant does not allow the role
-	/// `request` asks for or, without one, either direction or a tunnel.
+	/// `request` asks for or, without one, either direction, a tunnel, or a push.
 	pub fn scope(&self, lease: auth::Lease, request: &moq_auth::Request) -> Result<Admitted, auth::Error> {
 		let shutdown = match lease.granted().link {
 			Some(_) => &self.shared.shutdown,
@@ -232,8 +232,13 @@ impl Cluster {
 			Some(moq_auth::Role::Subscriber) => subscriber.is_some(),
 			// A direction this relay does not know admits nothing.
 			Some(_) => false,
-			// Tunnel rights alone admit too, unless the origin refused the grant's mounts.
-			None => publisher.is_some() || subscriber.is_some() || (token.tunnels() && self.mounted(token).is_some()),
+			// Tunnel rights alone admit too, as do push rights where links carry pushes, unless the
+			// origin refused the grant's mounts. Such a session that is no link is refused once its
+			// lease is prepared.
+			None => {
+				let beside = token.tunnels() || (token.pushes() && self.shared.tunnels.is_some());
+				publisher.is_some() || subscriber.is_some() || (beside && self.mounted(token).is_some())
+			}
 		};
 		if !allowed {
 			let wanted = match request.role {
@@ -256,7 +261,7 @@ impl Cluster {
 		tracing::info!(transport = %request.transport, ?request.role, tier = %token.tier, root = ?token.root,
 			publish = ?publisher.as_ref().map(origin::Producer::allowed),
 			subscribe = ?subscriber.as_ref().map(origin::Producer::allowed),
-			dial = ?token.dial, accept = ?token.accept,
+			dial = ?token.dial, accept = ?token.accept, push = ?token.push, listen = ?token.listen,
 			"session accepted");
 		let publisher = match request.role {
 			Some(moq_auth::Role::Subscriber) => None,
@@ -372,12 +377,15 @@ impl Cluster {
 	/// itself, so no auth server is asked.
 	///
 	/// It is advertised to whoever is on the network, unless a shared secret keeps it from hosts
-	/// that are not relays. Without one, none is believed about who dials, so none carries tunnels.
+	/// that are not relays. Without one, none is believed about who dials, so none carries tunnels
+	/// or pushed tracks.
 	pub(crate) fn lan_peer_grant(&self) -> moq_auth::Grant {
 		let mut grant = moq_auth::Grant::new(moq_auth::Prefix::all(), moq_auth::Prefix::all());
 		if self.shared.tunnels.is_some() && self.shared.config.lan.secret.is_some() {
 			grant.dial = moq_net::Prefixes::all();
 			grant.accept = moq_net::Prefixes::all();
+			grant.push = moq_net::Prefixes::all();
+			grant.listen = moq_net::Prefixes::all();
 		}
 		grant.tier = self.shared.config.tier.clone().filter(|tier| !tier.is_empty());
 		grant.link = Some(moq_auth::Link::Peer);

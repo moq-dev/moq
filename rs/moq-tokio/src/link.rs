@@ -1,4 +1,5 @@
-//! [`kixel_net::link`]s over every transport here, which carry MoQ, tunnels, or both.
+//! [`kixel_net::link`]s over every transport here, which carry MoQ, tunnels, pushed tracks, or all
+//! of them.
 //!
 //! A [`Client`](crate::Client) built [`with_link`](crate::Client::with_link) runs its MoQ sessions
 //! over a link to every peer that takes them, and [`Client::link`](crate::Client::link) reaches one
@@ -26,6 +27,7 @@ use kixel_net::{
 	stream::{self, Switch},
 	transport::{Address, poll},
 };
+use moq_net::link::push;
 use rustls::pki_types::CertificateDer;
 use std::{num::NonZeroU64, task::Poll};
 use tracing::Instrument;
@@ -71,6 +73,8 @@ pub struct Services {
 	/// 1:1 datagram flows, or `None` for none. A link whose transport carries no datagrams goes
 	/// without.
 	pub datagrams: Option<Datagrams>,
+	/// MoQ Tracks pushed to whoever listens for them, or `None` for none.
+	pub push: Option<Push>,
 }
 
 impl Services {
@@ -98,6 +102,12 @@ impl Services {
 			)),
 			(tunnels, datagrams) => Ok(tunnels.or(datagrams)),
 		}
+	}
+
+	/// Carry `push` too.
+	pub fn with_push(mut self, push: Push) -> Self {
+		self.push = Some(push);
+		self
 	}
 
 	/// What a peer that may send `connection` bytes in all may send on each bidirectional stream
@@ -129,6 +139,12 @@ impl Services {
 			grant.dial = dial.clone();
 			grant.accept = accept.clone();
 		}
+		if let Some(push) = &self.push {
+			config = push.attach(config);
+			let grant = config.grant.get_or_insert_default();
+			grant.push = push.push.clone();
+			grant.listen = push.listen.clone();
+		}
 
 		let _runtime = crate::runtime::enter();
 		let now = kio::clock::now();
@@ -137,6 +153,7 @@ impl Services {
 		let tunnels = self.tunnels.as_ref().map(|tunnels| tunnels.start(&link, now));
 		let tunnels = tunnels.transpose()?;
 		let datagrams = datagrams.map(|datagrams| datagrams.start(&link)).transpose()?;
+		let push = self.push.as_ref().map(|push| push.start(&link, now)).transpose()?;
 		let (moq, moq_driver) = service.start(&link, now)?;
 		run(driver, None);
 		crate::client::drive(moq_driver);
@@ -145,6 +162,9 @@ impl Services {
 		}
 		if let Some(datagrams) = datagrams {
 			carry(datagrams.run(), link.control());
+		}
+		if let Some(push) = push {
+			carry(push.run(), link.control());
 		}
 		Ok(moq)
 	}
@@ -272,6 +292,71 @@ impl Datagrams {
 	pub fn start<S: poll::Session>(&self, link: &kixel_net::link::Link<S>) -> crate::Result<datagram::Driver<S>> {
 		let service = (link.service(Service::Datagram)).ok_or(kixel_net::link::Error::NotSupported)?;
 		let (_, driver) = self.switch.attach(&service, self.config.clone())?;
+		Ok(driver)
+	}
+}
+
+/// The tracks a link carries by the [`push`] service: whoever has one pushes it to whoever listens at
+/// its path, rather than waiting to be subscribed to.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Push {
+	/// Connects every track this end publishes, listens for, or passes on.
+	pub switch: push::Switch,
+	/// How the link shares what it knows, over the [`switch`](Self::switch)'s own node.
+	pub attach: Attach,
+	/// How much the peer may have under way.
+	pub limits: push::Limits,
+	/// Where the peer of a link this end dials may push tracks, below its
+	/// [root](Attach::with_root).
+	pub push: Prefixes,
+	/// Where the peer of a link this end dials may listen for tracks, as for [`push`](Self::push).
+	pub listen: Prefixes,
+}
+
+impl Push {
+	/// Carry them through `switch` within `limits`, letting the peer push and listen nowhere.
+	pub fn new(switch: push::Switch, limits: push::Limits) -> Self {
+		Self {
+			attach: Attach::new(switch.node().clone()),
+			switch,
+			limits,
+			push: Prefixes::default(),
+			listen: Prefixes::default(),
+		}
+	}
+
+	/// Replace how the link shares what it knows, which must be over the switch's own node.
+	pub fn with_attach(mut self, attach: Attach) -> Self {
+		self.attach = attach;
+		self
+	}
+
+	/// Let the peer of a link this end dials push tracks at or below `prefixes`.
+	pub fn with_push(mut self, prefixes: impl Into<Prefixes>) -> Self {
+		self.push = prefixes.into();
+		self
+	}
+
+	/// Let the peer of a link this end dials listen for tracks at or below `prefixes`.
+	pub fn with_listen(mut self, prefixes: impl Into<Prefixes>) -> Self {
+		self.listen = prefixes.into();
+		self
+	}
+
+	/// Have a link that runs as `config` says carry them too, once [started](Self::start).
+	pub fn attach(&self, config: kixel_net::link::Config) -> kixel_net::link::Config {
+		config.with_service(Service::MoqPush, self.attach.clone())
+	}
+
+	/// Carry them over `link`, whose config they were [attached](Self::attach) to, while the driver
+	/// runs.
+	pub fn start<S: poll::Boxable>(
+		&self,
+		link: &kixel_net::link::Link<S>,
+		now: kio::clock::Instant,
+	) -> crate::Result<push::Driver> {
+		let (_, driver) = self.switch.attach(link, self.limits, now)?;
 		Ok(driver)
 	}
 }

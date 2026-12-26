@@ -1020,7 +1020,7 @@ fn peer_lists_are_refused_whole() {
 /// target, and change the dial, not just its credential.
 #[test]
 fn peer_object_priority_and_scope() {
-	let json = r#"{"url":"https://cdn.example/","upstream":true,"priority":-1,"root":"tenant-a","mounts":{"shared":"global/shared"},"import":["live"],"export":["cams"],"dial":["svc"],"accept":["rpc"]}"#;
+	let json = r#"{"url":"https://cdn.example/","upstream":true,"priority":-1,"root":"tenant-a","mounts":{"shared":"global/shared"},"import":["live"],"export":["cams"],"dial":["svc"],"accept":["rpc"],"push":["logs"],"listen":["jobs"]}"#;
 	let object: Peer = serde_json::from_str(json).expect("parse scoped peer");
 	let prefixes =
 		|prefix: &str| -> moq_net::Prefixes { [prefix.parse::<moq_net::Prefix>().unwrap()].into_iter().collect() };
@@ -1032,11 +1032,17 @@ fn peer_object_priority_and_scope() {
 		.with_import(prefixes("live"))
 		.with_export(prefixes("cams"))
 		.with_dial(prefixes("svc"))
-		.with_accept(prefixes("rpc"));
+		.with_accept(prefixes("rpc"))
+		.with_push(prefixes("logs"))
+		.with_listen(prefixes("jobs"));
 	assert_eq!(object, built);
 	assert_eq!(
 		(object.dial(), object.accept()),
 		(Some(&prefixes("svc")), Some(&prefixes("rpc")))
+	);
+	assert_eq!(
+		(object.push(), object.listen()),
+		(Some(&prefixes("logs")), Some(&prefixes("jobs")))
 	);
 	assert_eq!(serde_json::to_string(&object).unwrap(), json);
 

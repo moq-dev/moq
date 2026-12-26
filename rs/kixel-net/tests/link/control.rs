@@ -127,6 +127,21 @@ fn handles_and_drivers_own_the_link() {
 		));
 	}
 
+	// Nor does a downgraded handle hold it, nor a service from one.
+	let [client, server] = [(); 2].map(|()| edge(&mut world, &[Service::Stream]));
+	let pair = world.link(client, |_| server);
+	let weak = pair.client.downgrade();
+	let service = weak.service(Service::Stream).unwrap();
+	assert!(weak.poll_closed(&noop()).is_pending());
+	drop(pair.client);
+	world.settle();
+	assert!(matches!(world.ended(pair.client_driver), Some(Error::Closed { .. })));
+	assert!(matches!(ready(weak.poll_closed(&noop())), Error::Closed { .. }));
+	assert!(matches!(
+		ready(service.poll_accept_uni(&noop())),
+		Err(Error::Closed { .. })
+	));
+
 	let pair = world.link(Config::new(), |_| Config::new());
 	world.cancel(pair.client_driver);
 	assert!(matches!(ready(pair.client.poll_closed(&noop())), Error::Cancelled));

@@ -22,7 +22,8 @@ use moq_net::origin;
 /// object `token` behaves exactly like an inline `?jwt=` and is redacted the same
 /// way. `root`, `mounts`, `import`, and `export` scope the link as a grant scopes
 /// an accepted peer, from this relay's side. `dial` and `accept` name where the peer may
-/// dial and accept tunnels here, once `--kixel` is on. Unknown object fields are
+/// dial and accept tunnels here, and `push` and `listen` where it may push tracks and listen
+/// for them, once `--kixel` is on. Unknown object fields are
 /// rejected, as is an object that sets policy while its `url` still carries `?cost=` or `?jwt=`.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -54,6 +55,11 @@ pub(super) struct PeerScope {
 	pub(super) dial: Option<moq_net::Prefixes>,
 	/// Where the peer may accept tunnels, relative to `root`. Absent is as for `dial`.
 	pub(super) accept: Option<moq_net::Prefixes>,
+	/// Where the peer may push tracks here, relative to `root`. Absent is as for `dial`.
+	pub(super) push: Option<moq_net::Prefixes>,
+	/// Where the peer may listen for tracks pushed here, relative to `root`. Absent is as for
+	/// `dial`.
+	pub(super) listen: Option<moq_net::Prefixes>,
 }
 
 impl PeerScope {
@@ -67,19 +73,24 @@ impl PeerScope {
 		let all = moq_net::Prefixes::all;
 		let import = self.import.clone().unwrap_or_else(all);
 		let export = self.export.clone().unwrap_or_else(all);
-		let tunnels = |named: &Option<moq_net::Prefixes>| match named {
+		let beside = |named: &Option<moq_net::Prefixes>| match named {
 			Some(named) => named.clone(),
 			None if self.is_empty() => all(),
 			None => moq_net::Prefixes::new(),
 		};
-		let (dial, accept) = (tunnels(&self.dial), tunnels(&self.accept));
+		let (dial, accept) = (beside(&self.dial), beside(&self.accept));
+		let (push, listen) = (beside(&self.push), beside(&self.listen));
 		anyhow::ensure!(
-			[&import, &export, &dial, &accept].iter().any(|named| !named.is_empty()),
-			"cluster peer imports and exports nothing and carries no tunnels; remove it instead"
+			[&import, &export, &dial, &accept, &push, &listen]
+				.iter()
+				.any(|named| !named.is_empty()),
+			"cluster peer imports and exports nothing and carries no tunnels or pushes; remove it instead"
 		);
 		let mut grant = moq_auth::Grant::new(import, export);
 		grant.dial = dial;
 		grant.accept = accept;
+		grant.push = push;
+		grant.listen = listen;
 		grant.root = Some(self.root.clone().unwrap_or_default());
 		grant.mounts = self.mounts.clone();
 		grant.link = Some(link);
@@ -234,6 +245,29 @@ impl Peer {
 		self.scope.accept = Some(accept.into());
 		self
 	}
+
+	/// Where the peer may push tracks here, relative to the root. None is as for [`Self::dial`].
+	pub fn push(&self) -> Option<&moq_net::Prefixes> {
+		self.scope.push.as_ref()
+	}
+
+	/// Let the peer push tracks only here.
+	pub fn with_push(mut self, push: impl Into<moq_net::Prefixes>) -> Self {
+		self.scope.push = Some(push.into());
+		self
+	}
+
+	/// Where the peer may listen for tracks pushed here, relative to the root. None is as for
+	/// [`Self::dial`].
+	pub fn listen(&self) -> Option<&moq_net::Prefixes> {
+		self.scope.listen.as_ref()
+	}
+
+	/// Let the peer listen for pushed tracks only here.
+	pub fn with_listen(mut self, listen: impl Into<moq_net::Prefixes>) -> Self {
+		self.scope.listen = Some(listen.into());
+		self
+	}
 }
 
 impl std::str::FromStr for Peer {
@@ -271,6 +305,10 @@ struct PeerObject {
 	dial: Option<moq_net::Prefixes>,
 	#[serde(default)]
 	accept: Option<moq_net::Prefixes>,
+	#[serde(default)]
+	push: Option<moq_net::Prefixes>,
+	#[serde(default)]
+	listen: Option<moq_net::Prefixes>,
 }
 
 /// A bare string is the URL form; a map is the object form. Dispatching on the
@@ -288,7 +326,7 @@ impl<'de> serde::Deserialize<'de> for Peer {
 
 			fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 				f.write_str(
-					"a peer URL string or an object with url, cost, token, upstream, priority, root, mounts, import, export, dial, accept",
+					"a peer URL string or an object with url, cost, token, upstream, priority, root, mounts, import, export, dial, accept, push, listen",
 				)
 			}
 
@@ -312,6 +350,8 @@ impl<'de> serde::Deserialize<'de> for Peer {
 						export: object.export,
 						dial: object.dial,
 						accept: object.accept,
+						push: object.push,
+						listen: object.listen,
 					},
 				})
 			}
@@ -366,6 +406,12 @@ impl serde::Serialize for Peer {
 		}
 		if let Some(accept) = &self.scope.accept {
 			state.serialize_entry("accept", accept)?;
+		}
+		if let Some(push) = &self.scope.push {
+			state.serialize_entry("push", push)?;
+		}
+		if let Some(listen) = &self.scope.listen {
+			state.serialize_entry("listen", listen)?;
 		}
 		state.end()
 	}

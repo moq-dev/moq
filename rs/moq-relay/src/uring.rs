@@ -694,6 +694,7 @@ async fn serve_request(request: impl crate::incoming::Incoming, serve: Serve) {
 }
 
 /// A connection whose client awaits the relay's reply, in the protocol it negotiated.
+#[expect(clippy::large_enum_variant, reason = "each connection moves one of these once")]
 enum Accepted {
 	Moq(Request),
 	Link(Linking),
@@ -1111,10 +1112,9 @@ impl crate::incoming::Incoming for Linking {
 		let (link, driver) = request.ok(config, kio::clock::now())?;
 		connected.run(Running(driver));
 		let (session, lease, running) = terms.start(&link, lease)?;
-		let (moq, rest) = running.split();
-		connected.run(moq);
+		connected.run(running.moq);
 		let rest = async move {
-			if moq_tokio::panic::isolate(rest).await.is_none() {
+			if moq_tokio::panic::isolate(running.rest.run()).await.is_none() {
 				link.close(kixel_net::link::CloseCode::INTERNAL_ERROR, "panicked");
 			}
 		};

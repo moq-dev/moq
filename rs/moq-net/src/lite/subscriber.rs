@@ -50,7 +50,7 @@ use datagrams::*;
 #[cfg(test)]
 use driver::UniAccept;
 pub(super) use driver::{Routes, SubscriberDriver};
-#[cfg(any(test, feature = "_fuzz"))]
+#[cfg(any(test, feature = "_fuzz", feature = "_kixel"))]
 pub(crate) use ingest::FrameIngest;
 use ingest::*;
 use serve::*;

@@ -2707,15 +2707,15 @@ impl Cursor {
 		}
 	}
 
-	/// Owe what arrived since the last look; see [`Self::owe_arrivals`], whose answer this
-	/// returns once any arrived.
-	pub(super) fn take_arrivals(&mut self) -> bool {
+	/// Owe what arrived since the last look, or `None` when nothing did; see
+	/// [`Self::owe_arrivals`], whose answer this returns.
+	pub(super) fn take_arrivals(&mut self) -> Option<bool> {
 		let index = Cell::new(self.index);
 		let floor = self.floor();
 		let filter = &mut *self.filter;
 		let took = (self.state.read()).poll_arrivals(&index, floor, &filter.window, &mut filter.arrived);
 		self.index = index.get();
-		matches!(took, Poll::Ready(Ok(true))) && self.owe_arrivals()
+		matches!(took, Poll::Ready(Ok(true))).then(|| self.owe_arrivals())
 	}
 
 	/// The groups this reader reads, and its cap; see [`Coverage`].
@@ -3750,7 +3750,7 @@ impl Cursor {
 			let held = !self.filter.owed.is_empty()
 				|| self.misses.as_ref().is_some_and(|misses| misses.has_filled())
 				|| self.heads.as_ref().is_some_and(|heads| !heads.filled.is_empty());
-			if held && drain && self.take_arrivals() {
+			if held && drain && self.take_arrivals() == Some(true) {
 				*drift = ready!(self.poll_drift(&self.servable, waiter))?;
 			}
 			drain = true;

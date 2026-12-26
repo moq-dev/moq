@@ -734,9 +734,11 @@ impl Cluster {
 	/// [`scoped`](Self::scoped), for a peer this relay's own configuration names. A list from
 	/// `api.url` may be shared with relays that do carry tunnels.
 	pub(super) fn configured(&self, target: &DialTarget) -> anyhow::Result<()> {
+		let scope = &target.scope;
+		let beside = [&scope.dial, &scope.accept, &scope.push, &scope.listen];
 		anyhow::ensure!(
-			self.shared.tunnels.is_some() || (target.scope.dial.is_none() && target.scope.accept.is_none()),
-			"cluster peer names `dial` or `accept`, which needs --kixel"
+			self.shared.tunnels.is_some() || beside.iter().all(|named| named.is_none()),
+			"cluster peer names `dial`, `accept`, `push`, or `listen`, which needs --kixel"
 		);
 		self.scoped(target)
 	}

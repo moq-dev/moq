@@ -60,7 +60,7 @@ They take effect on a relay that has [tunnels](/bin/relay/cluster#tunnels) enabl
 { "push": ["inbox"], "listen": ["alice/inbox"] }
 ```
 
-No relay carries pushes yet, so for now they change nothing, and a grant that names only these is refused.
+They count only on a connection that carries [pushes](/bin/relay/cluster#pushes). A MoQ session has none, and one granted nothing else is refused.
 
 - They take bare prefixes and no bitrate cap, and no verb implies another.
 - Unlike tunnel rights, JWT claims, key scopes, and `moq auth serve` policies can hold them: `moq auth sign --push inbox`.

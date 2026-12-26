@@ -33,7 +33,3 @@ Public API: additive CLI flags (`--public-push`, `--public-listen`, `--mtls-push
 ## Closes
 
 - [#14090](https://github.com/moq-dev/moq/issues/14090)
-
-## Related
-
-- [Add N:1 anycast Service::MoqPush (LISTEN/PUBLISH) to kixel-00-wip, moq-net, and opt-in moq-relay](/quest/0.22.x/kixel-moq-push.md) - anonymous and mTLS push/listen consumers once relays carry pushes

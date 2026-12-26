@@ -41,6 +41,8 @@ pub(crate) mod priority;
 mod probe;
 #[cfg(feature = "async")]
 mod publisher;
+#[cfg(all(feature = "async", feature = "_kixel"))]
+pub(crate) mod push;
 #[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 pub use publisher::{CoverageBench, UpdateBench};
 #[cfg(all(feature = "async", feature = "_fuzz"))]
@@ -85,8 +87,11 @@ pub use stream::*;
 pub use subscribe::*;
 #[cfg(feature = "async")]
 use subscriber::*;
-// The fuzz harness drives a group stream's ingest directly.
-#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+// A link's push service moves groups without a session.
+#[cfg(all(feature = "async", feature = "_kixel"))]
+pub(crate) use publisher::GroupWriter;
+// So does its ingest, which the fuzz harness drives directly too.
+#[cfg(all(feature = "async", any(test, feature = "_fuzz", feature = "_kixel")))]
 pub(crate) use subscriber::FrameIngest;
 pub use track::*;
 pub use tracks::*;

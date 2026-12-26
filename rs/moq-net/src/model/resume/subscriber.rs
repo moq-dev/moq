@@ -252,6 +252,21 @@ impl Subscriber {
 		sub.watch_stale(&candidate.reserved, waiter);
 	}
 
+	/// [`track::Subscriber::take_arrivals`] on every copy that answered.
+	#[cfg(feature = "async")]
+	pub(in super::super) fn take_arrivals(&mut self, waiter: &kio::Waiter) -> bool {
+		let mut arrived = false;
+		for copy in &mut self.reader().copies {
+			if let Sub::Ready(sub) = &mut copy.sub {
+				arrived |= sub.take_arrivals(waiter);
+			}
+		}
+		if arrived {
+			self.disarm();
+		}
+		arrived
+	}
+
 	/// Whether any copy holds group `key` unread.
 	#[cfg(all(test, feature = "async"))]
 	pub(in super::super) fn is_unread(&self, key: u64) -> bool {

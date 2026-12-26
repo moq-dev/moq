@@ -241,7 +241,11 @@ arrives; it records the interactive round trips as delivery and the bulk's share
 as `goodput_percent`. `flow_load` sends 1000-byte datagrams on flows (1, 8, 64) offering half
 or twice what that link carries, beside the same tunnel, and fails if half loses any; it
 records each datagram as delivery, with `lost_percent`, `goodput_percent`, the tunnel's
-`ping_max_us`, and the longest another flow took to open and end meanwhile, `turnover_max_us`. Each case runs one
+`ping_max_us`, and the longest another flow took to open and end meanwhile, `turnover_max_us`.
+`push_fan_in` pushes a track from each of 1, 16, and 128 clients through two relays to one
+collector behind a 1 MB/s link with 250 ms of queue, offering it 50, 100, and 200% of its rate,
+and fails unless each push arrives once and ends cleanly and, below 100%, every group arrives;
+it records the share of the link whole groups took as `goodput_percent`. Each case runs one
 seed, `KIO_SIM_SEED` or the first default, since queueing alone draws nothing from it, and
 returns the relays' state, so `retained_bytes` reads what they hold once the run ends. It runs
 weekly in its own leg on x86-64, timing its head alone, since a paired run of calls this long

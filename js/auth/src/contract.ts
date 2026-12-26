@@ -309,10 +309,10 @@ const GrantWireSchema = z.strictObject({
 	 * Where the session may push tracks to a listener, as bare prefixes relative to the root. Never
 	 * implied by another verb, nor implies one: a pusher claims no path.
 	 *
-	 * No relay carries pushes yet, so a grant of `push` and `listen` alone is refused. A 0.22 relay
-	 * that predates them, as every release up to 0.22.6 does, refuses any grant that names one, and a
-	 * relay before 0.22 ignores them, so send them only when the request's `relay` names a release
-	 * that reads them.
+	 * A relay holds `push` and `listen` for a transport that carries pushes; a MoQ session has none.
+	 * A 0.22 relay that predates them, as every release up to 0.22.6 does, refuses any grant that
+	 * names one, and a relay before 0.22 ignores them, so send them only when the request's `relay`
+	 * names a release that reads them.
 	 */
 	push: z.optional(PrefixListSchema),
 	/** Where the session may listen for pushed tracks, as bare prefixes relative to the root. Never implied by another verb. */

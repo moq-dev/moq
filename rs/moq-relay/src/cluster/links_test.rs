@@ -34,6 +34,8 @@ use crate::{
 	shutdown,
 };
 
+mod push;
+
 /// Long enough that only a hang reaches it, in simulated time.
 const TIMEOUT: Duration = Duration::from_secs(120);
 /// Long enough for claims to settle across every hop.
@@ -860,6 +862,8 @@ fn a_lan_neighbour_carries_tunnels_only_by_a_secret() {
 			relay.cluster.set_lan_credential("proof");
 			let granted = relay.cluster.lan_peer_grant();
 			assert_eq!(!granted.dial.is_empty(), secret.is_some());
+			assert_eq!(!granted.push.is_empty(), secret.is_some());
+			assert_eq!(!granted.listen.is_empty(), secret.is_some());
 
 			// A neighbour that dialed in.
 			let url = format!("moqt://{}{}/proof", relay.addr, CLUSTER_PATH);

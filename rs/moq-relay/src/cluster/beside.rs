@@ -58,27 +58,26 @@ impl Cluster {
 			link.publisher = link.publisher.exclude(&stats.prefix)?;
 		}
 
-		// A link carries tunnels too, where both generations run them. Else whatever moq-lite
+		// A link carries tunnels, flows, and pushes too, where both generations run them. Else whatever moq-lite
 		// both speak; an opt-in draft is never offered.
 		let granted = PeerScope::default().granted(moq_auth::Link::Peer)?;
 		let tunnels = self.shared.tunnels.as_ref();
-		let services = tunnels.map(|tunnels| tunnels.dialed(&granted)).unwrap_or_default();
-		let (tunnels, datagrams) = (services.tunnels, services.datagrams);
+		let carried = tunnels.map(|tunnels| tunnels.carried(&granted));
 		let versions: Vec<moq_net::Version> = moq_net::Versions::default()
 			.iter()
 			.filter(|version| version.is_lite())
 			.copied()
 			.collect();
 		let versions = moq_net::Versions::from(versions);
-		let links = tunnels.iter().map(|_| kixel_net::ALPN);
+		let links = carried.iter().map(|_| kixel_net::ALPN);
 		let protocols = links.chain(versions.alpns()).map(str::to_owned).collect();
 		// Nothing negotiates the wire version of a bare stream: changing it needs a new
 		// field in the handoff's hello.
 		let mut config = qmux::Config::new(qmux::Version::QMux02);
 		config.limits = self.shared.peer_quic.limits();
-		if let Some(tunnels) = &tunnels {
+		if let Some(carried) = &carried {
 			let window = self.shared.peer_quic.receive_window;
-			config.limits.initial_bidi_window = Some(tunnels.config.limits.initial_window(window));
+			config.limits.initial_bidi_window = Some(carried.tunnels.config.limits.initial_window(window));
 		}
 		config.protocol = qmux::Protocol::Negotiate(protocols);
 		if let Beside::Successor = beside {
@@ -101,9 +100,9 @@ impl Cluster {
 		let (transport, carrier) = handshake?;
 
 		let session = async {
-			let handshake = match tunnels {
-				Some(tunnels) if transport.protocol() == Some(kixel_net::ALPN) => {
-					link.kixel(beside, transport, tunnels, datagrams).boxed()
+			let handshake = match carried {
+				Some(carried) if transport.protocol() == Some(kixel_net::ALPN) => {
+					link.kixel(beside, transport, carried).boxed()
 				}
 				_ => link.session(beside, transport, versions).boxed(),
 			};
@@ -167,27 +166,25 @@ impl PeerLink {
 	}
 
 	/// A MoQ session with the relay `beside` this one, sharing a kixel link over `transport`
-	/// with `tunnels` and `datagrams`.
+	/// with what else is `carried`.
 	async fn kixel(
 		&self,
 		beside: Beside,
 		transport: qmux::Session,
-		tunnels: moq_tokio::link::Tunnels,
-		datagrams: Option<moq_tokio::link::Datagrams>,
+		carried: crate::kixel::Carried,
 	) -> anyhow::Result<Running> {
 		let moq = moq_net::link::Service::new()
 			.with_publisher(self.publisher.clone())
 			.with_subscriber(self.subscriber.clone())
 			.with_limits(self.limits)
 			.with_stats(self.stats.clone());
-		let datagrams = datagrams.filter(|_| poll::Session::max_datagram_size(&transport) > 0);
-		let mut config = tunnels.attach(moq.config()?);
-		if let Some(datagrams) = &datagrams {
-			config = datagrams.attach(config);
-		}
+		let datagrams = poll::Session::max_datagram_size(&transport) > 0;
+		let mut config = carried.attach(moq.config()?, datagrams);
 		let grant = config.grant.get_or_insert_default();
-		grant.dial = tunnels.dial.clone();
-		grant.accept = tunnels.accept.clone();
+		grant.dial = carried.tunnels.dial.clone();
+		grant.accept = carried.tunnels.accept.clone();
+		grant.push = carried.push.push.clone();
+		grant.listen = carried.push.listen.clone();
 
 		let (link, driver) = match beside {
 			Beside::Predecessor => kixel_net::link::connect(transport, config, Instant::now())?,
@@ -196,17 +193,13 @@ impl PeerLink {
 				request.ok(config, Instant::now())?
 			}
 		};
-		// Both are there before the peer is heard, whose claims are used at once.
-		let tunnels = tunnels.start(&link, Instant::now())?;
-		let datagrams = datagrams.map(|datagrams| datagrams.start(&link)).transpose()?;
+		// All are there before the peer is heard, whose claims are used at once.
+		let rest = carried.start(&link, Instant::now())?;
 		let (session, moq) = moq.start(&link, Instant::now())?;
+		// Boxed by itself, which bounds how deep proving the whole `Send` goes.
+		let rest = rest.run().boxed();
 		let running = async move {
-			let datagrams = async {
-				if let Some(datagrams) = datagrams {
-					datagrams.run().await;
-				}
-			};
-			tokio::join!(driver.run(), tunnels.run(), datagrams, moq_net::clock::run(moq));
+			tokio::join!(driver.run(), rest, moq_net::clock::run(moq));
 		};
 		Ok((session.into(), running.boxed()))
 	}

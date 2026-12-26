@@ -61,6 +61,8 @@ mod open_group_past_ceiling;
 mod path_routes;
 mod protocol_state;
 mod publisher_accounting;
+#[cfg(feature = "_kixel")]
+mod push;
 mod range_anchors;
 mod range_table;
 mod range_union_fit;

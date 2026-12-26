@@ -46,6 +46,8 @@ mod announce;
 mod bench;
 mod control;
 mod datagrams;
+#[cfg(feature = "_kixel")]
+mod push;
 mod request;
 mod run;
 mod serve_group;
@@ -57,6 +59,8 @@ pub use bench::{CoverageBench, UpdateBench};
 use control::*;
 pub(super) use control::{Publisher, PublisherConfig};
 use datagrams::*;
+#[cfg(feature = "_kixel")]
+pub(crate) use push::GroupWriter;
 pub(super) use request::NoUpdate;
 use request::*;
 use run::*;
