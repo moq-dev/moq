@@ -32,7 +32,7 @@
  
    // Add delivery timeout parameter if configured
    if (params.deliveryTimeout > 0) {
-@@ -539,11 +541,26 @@
+@@ -539,6 +541,10 @@
    XLOG(DBG1) << "MoQTest DEBUGGING: calling onObjectStatus";
  
    ObjectHeader header = objHeader;
@@ -43,10 +43,10 @@
    // Validate the received data
    if (header.status != ObjectStatus::END_OF_GROUP) {
      XLOG(ERR)
-         << "MoQTest verification result: FAILURE! reason: Unknown object status received: "
+@@ -546,6 +552,17 @@
          << header.status;
-+    return;
-+  }
+     return;
+   }
 +  // The terminal stream past the last group skips the header's end-of-group
 +  // check, so a group marker there must still fail. No such group exists.
 +  if (header.group > window_.last.group) {
@@ -56,15 +56,34 @@
 +            header.group,
 +            "  Last=",
 +            window_.last.group));
++    return;
++  }
+ 
+   if (!state.expectEndOfGroup) {
+     XLOG(ERR)
+@@ -560,10 +577,17 @@
      return;
    }
  
-@@ -577,6 +594,35 @@
-     XLOG(DBG1)
-         << "MoQTest DEBUGGING: onObjectStatus: No more data to be expected";
-   }
-+}
++  auto marker = expectedObjects_.find(std::make_pair(header.group, header.id));
++  if (marker == expectedObjects_.end() ||
++      (state.perGroupCursors &&
++       expectedObjects_.lower_bound({header.group, 0}) != marker)) {
++    recordSemanticsFailure("Duplicate or early end of group marker");
++    return;
++  }
 +
+   // Remove the end-of-group marker from the scoreboard.  End-of-group markers
+   // don't go through validateSubscribedData(), so nothing else erases them and
+   // they would show up as "objects still expected".
+-  auto marker = expectedObjects_.find(std::make_pair(header.group, header.id));
+   if (marker != expectedObjects_.end()) {
+     if (marker->second->expired()) {
+       ++datagramDrops_;
+@@ -579,6 +603,35 @@
+   }
+ }
+ 
 +void MoQTestClient::validateEndOfTrack(
 +    const ReceiveState& state,
 +    const ObjectHeader& header) {
@@ -92,10 +111,12 @@
 +    return;
 +  }
 +  endOfTrackReceived_ = true;
- }
- 
++}
++
  void MoQTestClient::onEndOfStream() {
-@@ -778,6 +824,16 @@
+   XLOG(DBG1) << "MoQTest DEBUGGING: calling onEndOfStream";
+ }
+@@ -778,6 +831,16 @@
    publishDoneReceived_ = true;
  }
  
@@ -112,7 +133,7 @@
  void MoQTestClient::validateSubgroupHeader(
      const ReceiveState& state,
      uint64_t groupID,
-@@ -796,8 +852,11 @@
+@@ -796,8 +859,11 @@
      return;
    }
  
@@ -125,7 +146,7 @@
      recordSemanticsFailure(
          folly::to<std::string>(
              "End of Group Signal Mismatch for group=",
-@@ -824,7 +883,7 @@
+@@ -824,7 +890,7 @@
    // The publisher may elide the priority from the wire, but the value the
    // subscriber ends up with must still be the one the publisher chose.
    auto expectedPriority = publisherPriorityForGroup(groupID);
@@ -134,7 +155,7 @@
      recordSemanticsFailure(
          folly::to<std::string>(
              "Subgroup Priority Mismatch for group=",
-@@ -861,7 +920,7 @@
+@@ -861,7 +927,7 @@
    }
  
    auto expectedPriority = publisherPriorityForGroup(header.group);
@@ -143,9 +164,149 @@
      recordSemanticsFailure(
          folly::to<std::string>(
              "Datagram Priority Mismatch for group=",
+@@ -916,8 +982,10 @@
+              << " end of group markers=" << params_.sendEndOfGroupMarkers
+              << " expected end of group markers=" << state.expectEndOfGroup;
+   if (preference != ForwardingPreference::DATAGRAM) {
+-    if (preference == ForwardingPreference::ONE_SUBGROUP_PER_OBJECT) {
+-      // Allow out-of-order groups, just validate range
++    if (state.perGroupCursors ||
++        preference == ForwardingPreference::ONE_SUBGROUP_PER_OBJECT) {
++      // Independent group streams may arrive in either order, but every group
++      // still has to belong to the requested lattice.
+       if (header.group < params_.startGroup ||
+           header.group > params_.lastGroupInTrack) {
+         XLOG(ERR)
+@@ -926,7 +994,6 @@
+             << params_.lastGroupInTrack << "]";
+         return false;
+       }
+-      // Validate group increment
+       if ((header.group - params_.startGroup) % params_.groupIncrement != 0) {
+         XLOG(ERR)
+             << "MoQTest verification result: FAILURE! reason: Group not on increment boundary: "
+@@ -935,9 +1002,7 @@
+         return false;
+       }
+     } else if (header.group != state.expectedGroup) {
+-      // Can spuriously fail; groups are separate streams and may reorder.  The
+-      // server publishes even and odd groups one priority apart, so every even
+-      // group outranks every odd one and the halves can interleave.
++      // FETCH is one ordered stream, so it retains its strict group cursor.
+       XLOG(ERR)
+           << "MoQTest verification result: FAILURE! reason: Group Mismatch: Actual="
+           << header.group << "  Expected=" << state.expectedGroup;
+@@ -1013,14 +1078,34 @@
+   }
+ 
+   if (preference != ForwardingPreference::DATAGRAM &&
+-      preference != ForwardingPreference::ONE_SUBGROUP_PER_OBJECT &&
+-      header.id != state.subgroupToExpectedObjId[cursorSlot]) {
+-    XLOG(ERR)
+-        << "MoQTest verification result: FAILURE! reason: Object Id Mismatch: Actual="
+-        << header.id
+-        << "  Expected=" << state.subgroupToExpectedObjId[cursorSlot]
+-        << " (Subgroup=" << header.subgroup << ")";
+-    return false;
++      preference != ForwardingPreference::ONE_SUBGROUP_PER_OBJECT) {
++    uint64_t expectedObject = state.subgroupToExpectedObjId[cursorSlot];
++    std::pair<uint64_t, uint64_t> cursorKey{header.group, header.subgroup};
++    if (state.perGroupCursors) {
++      const auto firstObject = window_.firstObjectIn(header.group);
++      const auto subgroupFirst =
++          preference == ForwardingPreference::TWO_SUBGROUPS_PER_GROUP &&
++                  header.subgroup != firstObject % 2
++              ? firstObject + params_.objectIncrement
++              : firstObject;
++      auto [it, inserted] = state.expectedObjectByGroup.emplace(
++          cursorKey, subgroupFirst);
++      expectedObject = it->second;
++      if (inserted && !state.seeded) {
++        expectedObject = header.id;
++        it->second = header.id;
++      }
++    }
++    if (header.id != expectedObject) {
++      XLOG(ERR)
++          << "MoQTest verification result: FAILURE! reason: Object Id Mismatch: Actual="
++          << header.id << "  Expected=" << expectedObject
++          << " (Subgroup=" << header.subgroup << ")";
++      return false;
++    }
++    if (state.perGroupCursors) {
++      state.expectedObjectByGroup[cursorKey] += params_.objectIncrement;
++    }
+   }
+ 
+   // Validate End of Group
+@@ -1061,6 +1146,14 @@
+ AdjustedExpectedResult MoQTestClient::adjustExpectedForOneSubgroupPerGroup(
+     ReceiveState& state,
+     MoQTestParameters& params) {
++  // SUBSCRIBE has one cursor per group, so completion comes from the shared
++  // scoreboard. FETCH retains the ordered cursor below.
++  if (state.type == ReceivingType::SUBSCRIBE &&
++      params_.forwardingPreference == ForwardingPreference::ONE_SUBGROUP_PER_GROUP) {
++    return expectedObjects_.empty() ? AdjustedExpectedResult::RECEIVED_ALL_DATA
++                                    : AdjustedExpectedResult::STILL_RECEIVING_DATA;
++  }
++
+   // Adjust Expected Group and ObjectId
+   const uint64_t lastObject = lastObjectDeliveredIn(state, state.expectedGroup);
+   if (state.expectedGroup < window_.last.group &&
+@@ -1277,6 +1370,9 @@
+   } else {
+     state.subgroupToExpectedObjId[0] = header.id;
+   }
++  if (state.perGroupCursors) {
++    state.expectedObjectByGroup[{header.group, header.subgroup}] = header.id;
++  }
+ }
+ 
+ void MoQTestClient::startReceiving(
+@@ -1290,6 +1386,8 @@
+   state.type = type;
+   state.active = true;
+   state.seeded = seeded;
++  state.perGroupCursors = type == ReceivingType::SUBSCRIBE &&
++      params_.forwardingPreference == ForwardingPreference::ONE_SUBGROUP_PER_GROUP;
+   state.expectedGroup = window_.first.group;
+   if (params_.forwardingPreference ==
+       ForwardingPreference::TWO_SUBGROUPS_PER_GROUP) {
 --- a/moxygen/moqtest/MoQTestClient.h
 +++ b/moxygen/moqtest/MoQTestClient.h
-@@ -254,6 +254,7 @@
+@@ -7,6 +7,7 @@
+ #pragma once
+ 
+ #include <folly/coro/Baton.h>
++#include <map>
+ #include <moxygen/events/MoQFollyExecutorImpl.h>
+ #include "moxygen/MoQClientBase.h"
+ #include "moxygen/MoQRelaySession.h"
+@@ -54,6 +55,7 @@
+ class MoQTestClient : public Subscriber,
+                       public std::enable_shared_from_this<MoQTestClient> {
+  private:
++  friend struct VerifierTest;
+   struct PrivateTag {
+     explicit PrivateTag() = default;
+   };
+@@ -148,9 +150,14 @@
+   // position; the scoreboard of expected objects stays shared.
+   struct ReceiveState {
+     ReceivingType type{ReceivingType::UNKNOWN_RECEIVING_TYPE};
++    bool perGroupCursors{false};
+     uint64_t expectedGroup{};
+     uint64_t expectedSubgroup{};
+     std::array<uint64_t, 2> subgroupToExpectedObjId{};
++    // SUBSCRIBE groups arrive on independent streams and can be interleaved.
++    // Keep one strict object cursor per group and subgroup while FETCH keeps
++    // its single stream cursor below.
++    std::map<std::pair<uint64_t, uint64_t>, uint64_t> expectedObjectByGroup;
+     bool expectEndOfGroup{};
+     // Nothing arrives at the group's last object, so the cursor steps from the
+     // one before it straight to the next group.
+@@ -254,6 +261,7 @@
        ReceiveState& state,
        const std::optional<TrackAlias>& trackAlias,
        const ObjectHeader& objHeader);
@@ -153,7 +314,7 @@
    void onEndOfStream();
    void onError(ReceiveState& state, ResetStreamErrorCode);
    void onPublishDone();
-@@ -318,6 +319,8 @@
+@@ -318,6 +326,8 @@
    // Last group the fill covers; unset when there is no fill.
    std::optional<uint64_t> fetchHalfLastGroup_;
    bool publishDoneReceived_{false};
@@ -175,3 +336,143 @@
      co_return ok;
    }
    const auto& forwarder = trackIt->second.forwarder;
+--- a/moxygen/moqtest/CMakeLists.txt
++++ b/moxygen/moqtest/CMakeLists.txt
+@@ -54,6 +54,30 @@
+   Folly::folly_io_async_async_signal_handler
+ )
+ 
++# Deterministic verifier checks for reordered groups and strict rejection cases.
++add_executable(moqtest_verifier_test MoQTestClient.cpp VerifierTest.cpp)
++target_include_directories(
++  moqtest_verifier_test PUBLIC $<BUILD_INTERFACE:${MOXYGEN_FBCODE_ROOT}>
++)
++target_compile_options(
++  moqtest_verifier_test PRIVATE
++  ${_MOXYGEN_COMMON_COMPILE_OPTIONS}
++)
++target_link_libraries(
++  moqtest_verifier_test PUBLIC
++  moqtest_utils
++  moxygen_mlog_file_mlogger
++  moxygen_moq_relay_session
++  moxygen_moq_test_publisher
++  moxygen_samples_util_qmux_relay_utils
++  Folly::folly_init_init
++  Folly::folly_io_async_async_signal_handler
++)
++add_custom_command(
++  TARGET moqtest_verifier_test POST_BUILD
++  COMMAND moqtest_verifier_test
++)
++
+ install(
+     TARGETS moqtest_client
+     EXPORT moxygen-exports
+--- a/moxygen/moqtest/VerifierTest.cpp
++++ b/moxygen/moqtest/VerifierTest.cpp
+@@ -0,0 +1,104 @@
++#include "moxygen/moqtest/MoQTestClient.h"
++#include <cstdlib>
++#include <folly/init/Init.h>
++
++namespace moxygen {
++struct VerifierTest {
++  struct Harness {
++    using State = MoQTestClient::ReceiveState;
++    folly::EventBase eventBase;
++    std::shared_ptr<MoQTestClient> client = MoQTestClient::create(
++        &eventBase,
++        proxygen::URL("https://localhost/"),
++        samples::TransportType::QUIC);
++    MoQTestParameters params;
++
++    Harness() {
++      params.startGroup = 0;
++      params.lastGroupInTrack = 2;
++      params.groupIncrement = 2;
++      params.startObject = 0;
++      params.lastObjectInTrack = 1;
++      params.objectsPerGroup = 2;
++      params.sizeOfObjectZero = 0;
++      params.sizeOfObjectGreaterThanZero = 0;
++    }
++
++    State& start(ReceivingType type) {
++      client->initializeExpecteds(params, resolveFetchWindow(params));
++      auto& state = type == SUBSCRIBE ? client->subState_ : client->fetchState_;
++      client->startReceiving(state, type);
++      return state;
++    }
++
++    bool deliver(State& state, uint64_t group, uint64_t object) {
++      ObjectHeader header(group, 0, object);
++      if (!client->validateSubscribedData(state, header, nullptr)) {
++        return false;
++      }
++      client->adjustExpected(state, params, header);
++      return true;
++    }
++  };
++
++  static void run() {
++    auto require = [](bool condition) { if (!condition) std::abort(); };
++    {
++      Harness h;
++      auto& state = h.start(SUBSCRIBE);
++      require(h.deliver(state, 2, 0));
++      require(h.deliver(state, 0, 0));
++      require(h.deliver(state, 2, 1));
++      require(h.deliver(state, 0, 1));
++    }
++    {
++      Harness h;
++      auto& state = h.start(SUBSCRIBE);
++      require(!h.deliver(state, 0, 1));
++    }
++    {
++      Harness h;
++      auto& state = h.start(SUBSCRIBE);
++      require(h.deliver(state, 0, 0));
++      require(!h.deliver(state, 0, 0));
++    }
++    {
++      Harness h;
++      auto& state = h.start(SUBSCRIBE);
++      require(!h.deliver(state, 3, 0));
++    }
++    {
++      Harness h;
++      auto& state = h.start(SUBSCRIBE);
++      require(!h.deliver(state, 1, 0));
++    }
++    {
++      Harness h;
++      auto& state = h.start(FETCH);
++      require(h.deliver(state, 0, 0));
++      require(!h.deliver(state, 2, 0));
++    }
++    {
++      Harness h;
++      h.params.sendEndOfGroupMarkers = true;
++      auto& state = h.start(SUBSCRIBE);
++      ObjectHeader marker(0, 0, 1, kDefaultPriority, ObjectStatus::END_OF_GROUP);
++      h.client->onObjectStatus(state, std::nullopt, marker);
++      require(h.client->semanticsFailed_);
++      Harness valid;
++      valid.params.sendEndOfGroupMarkers = true;
++      auto& validState = valid.start(SUBSCRIBE);
++      require(valid.deliver(validState, 0, 0));
++      valid.client->onObjectStatus(validState, std::nullopt, marker);
++      require(!valid.client->semanticsFailed_);
++      valid.client->onObjectStatus(validState, std::nullopt, marker);
++      require(valid.client->semanticsFailed_);
++    }
++  }
++};
++} // namespace moxygen
++
++int main(int argc, char** argv) {
++  folly::Init init(&argc, &argv);
++  moxygen::VerifierTest::run();
++}

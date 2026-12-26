@@ -77,6 +77,8 @@ The profile accepts:
 
 - the track's advertised publisher priority (200) on any group, besides the
   per-group value;
+- SUBSCRIBE groups delivered out of order, while object order within each group
+  remains strict;
 - one END\_OF\_TRACK on the subscription, directly after the last object,
   either inline or opening the next group. That terminal stream skips the
   END\_OF\_GROUP header expectation, since it ends no payload group.
@@ -110,13 +112,3 @@ and the profile patch's `MoQServer.cpp` hunk backport
 [facebook/proxygen@9a3753c](https://github.com/facebook/proxygen/commit/9a3753c805bb92c4aa0850c693839b207e62cfdc)
 and [moxygen@d2b9e54](https://github.com/facebookexperimental/moxygen/commit/d2b9e54b4c151a434601c04d8388fb99cb6f76b0);
 drop both once the pins include them.
-
-## Known verifier flake
-
-One early run of the direct draft-18 control failed upstream's "Large scale:
-Many groups and objects" with `Group Mismatch: Actual=1 Expected=0`, without
-any relay. It has not recurred since. The verifier keeps one cursor per
-subscription and expects groups in order, although each group arrives on its
-own stream; its own comment calls that a spurious failure. If it recurs in
-nightly, fix the verifier in the profile patch with per-group cursors rather
-than retrying.

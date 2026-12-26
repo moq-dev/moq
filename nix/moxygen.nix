@@ -94,6 +94,7 @@ stdenv.mkDerivation {
   ninjaFlags = [
     "moqtest_client"
     "moqtest_server"
+    "moqtest_verifier_test"
   ];
   installPhase = ''
     runHook preInstall
