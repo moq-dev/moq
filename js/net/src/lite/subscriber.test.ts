@@ -4346,9 +4346,9 @@ test("a latest range widened is asked afresh", async () => {
 	}
 });
 
-// A placed join under a max age may be answered past groups the publisher still holds, stale for
-// it alone, so its answer places no history reader at its group; one with no max age skips nothing.
-// Mirrors the Rust `only_an_unbounded_placed_join_answers_for_history`.
+// A placed join starts no lower than its position, whatever max age it asks, so its answer never
+// places a reader from that time: a group before it may still contain the time. Mirrors the Rust
+// `a_placed_join_answers_for_no_history`.
 for (const [max, retuned] of [
 	[Duration.ZERO, undefined],
 	[null, undefined],
@@ -4356,7 +4356,7 @@ for (const [max, retuned] of [
 	[null, "after"],
 ] as const) {
 	const name = `${max === null ? "none" : "0"}${retuned ? `, retuned from 0 ${retuned} its answer,` : ""}`;
-	test(`a placed join with max ${name} answers for history only without one`, async () => {
+	test(`a placed join with max ${name} answers for no history`, async () => {
 		const version = Version.DRAFT_07;
 		const { quic, streams, opened } = fakeSession();
 		const subscriber = new Subscriber(quic, version, toHop(1n));
@@ -4387,7 +4387,7 @@ for (const [max, retuned] of [
 			]);
 			await drainReactions();
 			if (retuned === "after") await retune();
-			expect(reported.at(-1)).toEqual(max === null && !retuned ? [[10n, 20n]] : []);
+			expect(reported.at(-1)).toEqual([]);
 		} finally {
 			hooks.timeStarts = timeStarts;
 			track.close();

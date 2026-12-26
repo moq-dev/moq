@@ -74,20 +74,6 @@ const KNOWN: &[Known] = &[
 		],
 	},
 	Known {
-		issue: "https://github.com/moq-dev/moq/issues/14201",
-		cases: &[
-			("answered_edge_given_up", &[Rule::Cached, Rule::Owed]),
-			("dropped_range_placed_past_its_end", &[Rule::Ended]),
-			("ended_group_no_longer_placed", &[Rule::Cached]),
-			("fresh_group_lost_to_a_live_join", &[Rule::Cached]),
-			("joined_answer_places_no_time", &[Rule::Cached, Rule::Owed]),
-			("oldest_start_from_upstream", &[Rule::Owed]),
-			("start_before_every_group", &[Rule::Ended]),
-			("time_answered_by_nothing", &[Rule::Ended]),
-			("time_in_retracted_group", &[Rule::Owed]),
-		],
-	},
-	Known {
 		issue: "https://github.com/moq-dev/moq/issues/14203",
 		cases: &[
 			("widened_after_delivery", &[Rule::Repeated]),

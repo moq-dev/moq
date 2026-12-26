@@ -1,0 +1,67 @@
+{
+	"pace": "Quiet",
+	"relays": 2,
+	"latency": { "secs": 0, "nanos": 0 },
+	"max_age": { "secs": 3, "nanos": 0 },
+	"capacity": null,
+	"twin": false,
+	"history": false,
+	"steps": [
+		{ "Append": { "frames": 3, "size": 16, "end": "Closed", "hole": "Skipped" } },
+		{ "Append": { "frames": 2, "size": 16, "end": "Whole", "hole": "Dropped" } },
+		{
+			"Read": {
+				"hop": 0,
+				"read": {
+					"Live": {
+						"behind": { "secs": 0, "nanos": 0 },
+						"history": null,
+						"tune": { "priority": -2, "ascending": false, "max_age": null, "widen": true }
+					}
+				}
+			}
+		},
+		{
+			"Read": {
+				"hop": 1,
+				"read": {
+					"Range": {
+						"start": { "group": 11, "past": 0 },
+						"end": { "group": 2, "past": 0 },
+						"tune": { "priority": 2, "ascending": true, "max_age": null, "widen": false }
+					}
+				}
+			}
+		},
+		{ "End": { "group": 0, "end": "Reaching" } },
+		{
+			"Read": {
+				"hop": 1,
+				"read": {
+					"Range": {
+						"start": { "group": 1, "past": 0 },
+						"end": { "group": 15, "past": 700 },
+						"tune": { "priority": 0, "ascending": true, "max_age": null, "widen": false }
+					}
+				}
+			}
+		},
+		{
+			"Read": {
+				"hop": 1,
+				"read": {
+					"Live": {
+						"behind": { "secs": 0, "nanos": 0 },
+						"history": null,
+						"tune": {
+							"priority": 0,
+							"ascending": false,
+							"max_age": { "secs": 3, "nanos": 0 },
+							"widen": false
+						}
+					}
+				}
+			}
+		}
+	]
+}

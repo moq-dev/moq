@@ -449,16 +449,11 @@ async fn an_unanswered_join_does_not_feed_older_groups() {
 	assert!(active.fed().covers(10));
 }
 
-/// A placed join under a max age may be answered past groups the publisher still holds,
-/// stale for it alone, so its answer places no history reader at its group; one with no
-/// max age skips nothing, so it does, unless it was asked under one before a retune.
+/// A placed join starts no lower than its position, whatever max age it asks, so its answer
+/// never places a reader from that time: a group before it may still contain the time.
 #[kio::test]
-async fn only_an_unbounded_placed_join_answers_for_history() {
-	for (max, retuned_from, placed) in [
-		(Some(Duration::ZERO), None, None),
-		(None, None, Some(20)),
-		(None, Some(Duration::ZERO), None),
-	] {
+async fn a_placed_join_answers_for_no_history() {
+	for max in [Some(Duration::ZERO), None] {
 		let tail = kio::Producer::new(Tail::default());
 		let Sub::Active(mut active) = feed_sub(&tail).await else {
 			unreachable!("feed_sub is active")
@@ -475,7 +470,6 @@ async fn only_an_unbounded_placed_join_answers_for_history() {
 			}],
 		);
 		active.starts = [(0, Some(20))].into();
-		active.join_budgets = retuned_from.map(|asked| (0, asked)).into_iter().collect();
 		let info = track::Info::default().with_timescale(None).with_max_age(None);
 		let serving = track::Producer::new(Arc::new(crate::broadcast::Info::default()), "video", info);
 		serving.received();
@@ -503,7 +497,7 @@ async fn only_an_unbounded_placed_join_answers_for_history() {
 			None => None,
 			Some(res) => panic!("not a group: {:?}", res.map(|item| item.is_some())),
 		};
-		assert_eq!(read, placed, "max {max:?}, retuned from {retuned_from:?}");
+		assert_eq!(read, None, "max {max:?}");
 	}
 }
 

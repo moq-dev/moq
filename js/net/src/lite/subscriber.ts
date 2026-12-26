@@ -287,9 +287,6 @@ interface SubscribeEntry {
 	timeFloors?: Map<bigint, bigint>;
 	// Bumped on each SUBSCRIBE_START, so a refresh held for a join's answer goes out once it lands.
 	startsChanged: Signal<number>;
-	// The narrowest max in milliseconds each placed live join range was ever asked under, by Range ID:
-	// an update never reopens a group the publisher dropped under it.
-	joinBudgets: Map<bigint, number>;
 	// The first group the ranges last sent ask for, which a lite-07 declaration answers.
 	floor?: bigint;
 	// What `#declareFeed` last declared, so an unchanged one is not declared again.
@@ -2142,7 +2139,6 @@ export class Subscriber {
 			live,
 			starts: new Map(),
 			startsChanged: new Signal(0),
-			joinBudgets: new Map(),
 			sent: 0,
 			stream: { kind: "setup" },
 			fillIds: new Set(),
@@ -2774,7 +2770,6 @@ export class Subscriber {
 			live,
 			starts: new Map(),
 			startsChanged: new Signal(0),
-			joinBudgets: new Map(),
 			sent: 0,
 			// Its responses are read here, which owns this stream's end.
 			stream: { kind: "setup" },
@@ -3587,13 +3582,6 @@ export class Subscriber {
 				// The demand's ranges, then the probes, then the fills'.
 				const kindOf = (id: bigint): RangeKind =>
 					entry.fillIds.has(id) ? "fill" : entry.probeIds.has(id) ? "probe" : "demand";
-				// Before a retune moves it: the publisher may drop a group under the max asked until then.
-				for (const [id, range] of entry.live.entries()) {
-					const joined = range.start?.joined;
-					if (joined === undefined) continue;
-					const asked = entry.joinBudgets.get(id) ?? NO_MAX_DELAY;
-					entry.joinBudgets.set(id, Math.min(asked, wireBudget(joined.max)));
-				}
 				const edited = entry.live.edit([...fitted.ranges, ...probed, ...fillRanges], {
 					probes: probed.length,
 					fills: fillRanges.length,
@@ -3601,7 +3589,6 @@ export class Subscriber {
 				});
 				edit = edited;
 				for (const id of entry.starts.keys()) if (!entry.live.get(id)) entry.starts.delete(id);
-				for (const id of entry.joinBudgets.keys()) if (!entry.live.get(id)) entry.joinBudgets.delete(id);
 				// Before the update reaches the wire, as the SUBSCRIBE did.
 				hooks.judgeUnder(entry.track, narrowest(entry.live));
 				for (const id of entry.fillIds) if (!entry.live.get(id)) entry.fillIds.delete(id);
@@ -3685,9 +3672,9 @@ export class Subscriber {
 	}
 
 	#reportStarts(entry: SubscribeEntry): void {
-		// Where the publisher started each live range asked from a group's start, a placed join's with no
-		// max age, or from the oldest group as time 0, which a reader's time start there resolves to
-		// when the copy can't place it among its groups; and the oldest group it holds and how far it
+		// Where the publisher started each live range asked from a time, or from the oldest group as time
+		// 0, which a reader's time start there resolves to when the copy can't place it among its
+		// groups; and the oldest group it holds and how far it
 		// follows the live edge, where a reader's live join starts. Mirrors the Rust
 		// `SubStream::report_starts`.
 		const times: [bigint, bigint | undefined][] = [];
@@ -3698,18 +3685,10 @@ export class Subscriber {
 			const at = entry.starts.get(id);
 			// It says which groups the publisher holds behind the live edge, not where a time is.
 			if (range.start?.live !== undefined) continue;
-			// A max age, now or under a retune since, may start a placed join past groups the publisher
-			// still holds, as stale for it alone, so its answer proves nothing of history. Its readers
-			// are placed already.
-			const joined = range.start?.joined;
-			if (
-				joined !== undefined &&
-				Math.min(entry.joinBudgets.get(id) ?? NO_MAX_DELAY, wireBudget(joined.max)) < NO_MAX_DELAY
-			)
-				continue;
-			// An exact-group Position start is not a time-containment query.
-			if (range.start?.absolute !== undefined) continue;
-			const asked = range.start?.time ?? joined?.absolute ?? 0n;
+			// A position, or a join placed at one, starts no lower than itself, so its answer says nothing
+			// of the group before it, which may still contain that time.
+			if (range.start?.absolute !== undefined || range.start?.joined !== undefined) continue;
+			const asked = range.start?.time ?? 0n;
 			// One with no group to deliver says nothing of its time unless it reaches it.
 			if (at !== undefined || reaches(range.end, asked)) times.push([asked, at]);
 		}

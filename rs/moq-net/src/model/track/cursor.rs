@@ -1664,7 +1664,9 @@ impl Cursor {
 	/// The keys of `gaps` the local floor or cap keeps out that nothing accounts for, once
 	/// every other key of them is: `None` while one this cursor reads is not. A key its
 	/// publisher has yet to produce, skip, or drop is not accounted for, on a copy or on the
-	/// track's own publisher alike, since that publisher may still create it.
+	/// track's own publisher alike, since that publisher may still create it. On a wire copy those
+	/// below a time start placed before every group are: its publisher answered that none is left
+	/// there (see [`TrackState::containing_received`]).
 	pub(super) fn unproven(&self, gaps: &[ops::Range<u64>]) -> Option<RangeSet<u64>> {
 		let window = &self.filter.window;
 		let end = window.end().filter(|_| !window.is_pending() && !self.awaits_fill())?;
@@ -1712,11 +1714,14 @@ impl Cursor {
 			}
 			true
 		};
+		let read = match state.data.upstream.anchors {
+			Anchors::Wire => window.missable_groups(),
+			_ => window.groups(),
+		}?;
 		gaps.iter()
 			.flat_map(|gap| {
 				let gap_end = gap.end.min(end);
-				window
-					.runs(gap.start)
+				read.runs(gap.start)
 					.take_while(move |run| *run.start() < gap_end)
 					.map(move |run| (*run.start()).max(gap.start)..run.end().saturating_add(1).min(gap_end))
 			})
@@ -2998,19 +3003,22 @@ impl Cursor {
 			.iter()
 			.map(|lookup| (lookup.time, lookup.floor))
 			.collect();
-		for (&time, &floor) in &lookups {
-			if asked.contains(&(time, floor)) {
-				continue;
-			}
+		let ask = |time, floor| {
 			let join = fills.lock().time_start(&fills, time, floor, *asking);
 			// The group the floor is past: the one just below it, or a whole one ending there.
 			let below = (self.state.read().data.lookup.range(..floor).next_back())
 				.filter(|(key, slot)| key.checked_add(1) == Some(floor) || slot.end() == Some(floor))
 				.map(|(&key, slot)| (key, slot.serving().clone()));
+			Look::Asked { join, below }
+		};
+		for (&time, &floor) in &lookups {
+			if asked.contains(&(time, floor)) {
+				continue;
+			}
 			self.filter.lookups.push(Lookup {
 				time,
 				floor,
-				stage: Look::Asked { join, below },
+				stage: ask(time, floor),
 			});
 		}
 		let mut again = false;
@@ -3103,6 +3111,16 @@ impl Cursor {
 					}
 				}
 			};
+			// The group placing it was retracted, so it holds no time and one below may: ask again.
+			// A skipped group is never made again, so each asks past another retraction.
+			if found.is_err()
+				&& let Look::Placing(probe) = &lookup.stage
+				&& self.state.read().skip_end(probe.key).is_some()
+			{
+				lookup.stage = ask(time, lookup.floor);
+				again = true;
+				continue;
+			}
 			lookup.stage = Look::Done;
 			// Refused, or the group placing it aborted first: where the time falls is unknown, so
 			// the reads fail rather than guess from the cache. The ranges resolve afresh once they

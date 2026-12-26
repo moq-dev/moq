@@ -224,7 +224,16 @@ impl SubStream {
 		Some((start, self.started.is_none()))
 	}
 
-	/// Tell the copy where the publisher started each live range: one asked from a group, or
+	/// The lowest start the publisher reported so far for a range feeding the copy with no end: the
+	/// feed serves every group from there on, wherever the ranges still unanswered start.
+	pub(super) fn fed_from(&self) -> Option<u64> {
+		(self.live.iter())
+			.filter(|(id, range)| range.end.is_none() && self.feeds(*id))
+			.filter_map(|(id, _)| *self.starts.get(&id)?)
+			.min()
+	}
+
+	/// Tell the copy where the publisher started each live range: one asked from a time, or
 	/// from the oldest group as time 0, which a reader's time start there resolves to when the
 	/// copy can't place it among its groups; and [`Self::oldest`]. Lite-07 only, where each
 	/// range's start is reported.
@@ -239,21 +248,12 @@ impl SubStream {
 			};
 			let asked = match range.start {
 				Some(lite::Anchor::Time(time)) => time,
-				// A max age, now or under a retune since, may start it past groups the publisher
-				// still holds, as stale for this join alone, so its answer proves nothing of history.
-				// Its readers are placed already.
-				Some(lite::Anchor::Joined { at, max }) => {
-					let asked = self.join_budgets.get(&id).copied().unwrap_or(Duration::MAX);
-					if asked.min(crate::track::budget(max)) < Duration::MAX {
-						continue;
-					}
-					at.group
-				}
 				None => 0,
 				// It says which groups the publisher holds behind the live edge, not where a time is.
 				Some(lite::Anchor::Live { .. }) => continue,
-				// Position (Absolute) matches the exact group only, never proving time containment.
-				Some(lite::Anchor::Absolute(_)) => continue,
+				// A position, or a join placed at one, starts no lower than itself, so its answer says
+				// nothing of the group before it, which may still contain that time.
+				Some(lite::Anchor::Absolute(_) | lite::Anchor::Joined { .. }) => continue,
 			};
 			// Whether a range with no group to deliver says its publisher held none at or before
 			// its reach: only one whose end takes in the group containing its time, which a
@@ -591,10 +591,9 @@ impl SubStream {
 			(_, true) => Kind::Probe,
 			_ => Kind::Demand,
 		};
-		// Before a retune moves it: the publisher may answer, or drop a group, under the max age
-		// asked until then.
+		// Before a retune moves it: the publisher may drop a group under the max age asked until then.
 		for (id, range) in self.live.iter() {
-			if let Some(lite::Anchor::Live { max, .. } | lite::Anchor::Joined { max, .. }) = range.start {
+			if let Some(lite::Anchor::Live { max, .. }) = range.start {
 				let asked = self.join_budgets.entry(id).or_insert(Duration::MAX);
 				*asked = (*asked).min(crate::track::budget(max));
 			}

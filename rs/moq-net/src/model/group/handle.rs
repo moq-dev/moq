@@ -963,6 +963,11 @@ impl Handle {
 		self.state.read().outcome.frames().is_some()
 	}
 
+	/// Whether the group's outcome is final, finished or aborted; see [`Self::poll_closed`].
+	pub(super) fn is_ended(&self) -> bool {
+		self.state.read().poll_outcome().is_ready()
+	}
+
 	/// Where the group ends in its track's timescale, once its producer finished it whole
 	/// (see [`Producer::finish_at`]).
 	pub(crate) fn end(&self) -> Option<u64> {

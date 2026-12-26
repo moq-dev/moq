@@ -1047,11 +1047,14 @@ impl Producer {
 	/// retired read verdicts and preserve skipped keys across replay. A no-op once the copy already
 	/// ended, such as by eviction, as in JS.
 	pub fn skip(self) {
-		if self.handle.abort_unfinished(Error::Stream(StreamError::Skip))
-			&& let Some(track) = self.handle.cache.track()
-		{
+		if self.handle.is_ended() {
+			return;
+		}
+		// The track first, so whoever the abort wakes finds the start skipped.
+		if let Some(track) = self.handle.cache.track() {
 			track::TrackState::skip_group(&track, self.start);
 		}
+		self.handle.abort_unfinished(Error::Stream(StreamError::Skip));
 	}
 
 	/// Fail the group with a frame that another copy of it holds differently, and tell the

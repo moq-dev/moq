@@ -870,6 +870,22 @@ test("a waiting time start holds back a gap above its group", () => {
 	expect(items(ordered)).toEqual(["group 1000", "gap 1500..1600 (not found)", "group 2000"]);
 });
 
+// Mirrors the Rust `an_answered_group_that_ended_short_places_no_time`.
+test("a group answered for a time no longer places it once it ended short of it", () => {
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
+	hooks.receiveTrack(producer);
+	const open = hooks.createEmpty(producer, 1000n);
+	open.writeFrame({ payload: new Uint8Array(1), timestamp: Timestamp.fromMillis(1000) });
+	hooks.timeStarts(producer, [[1500n, 1000n]]);
+	const from = () => producer.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 1500n }] })).ordered();
+	expect(from().tryNextItem()?.group?.start).toBe(1000n);
+	open.finishAt(1200n);
+	expect(items(from())).toEqual([]);
+	hooks.skipTrackGroups(producer, 1200n, 2000n);
+	put(producer, 2000n);
+	expect(items(from())).toEqual(["group 2000"]);
+});
+
 test("a waiting time start below an ordered read's own floor holds nothing", () => {
 	const producer = receivedTrack();
 	put(producer, 2000n, false);

@@ -238,12 +238,24 @@ impl Writer<'_> {
 		Ok(Some((Received::Group(group.publish()), adopted)))
 	}
 
+	/// `groups` were given up: an answer waiting for the cache to show one of them waits for
+	/// nothing any more, so readers take the cache as it is, its live edge still where the answer
+	/// put it. Wakes no reader otherwise.
+	fn pass_answered(state: &mut kio::Mut<'_, TrackState>, groups: &ops::Range<u64>) {
+		if let Feed::Answered { from } = state.data.upstream.feed
+			&& groups.contains(&from)
+		{
+			state.go_live(Some(from));
+		}
+	}
+
 	/// Skip `groups`, returning the cached keys it left alone, since a copy finished them
 	/// whole: none for a repeat of the last verdict, which reported them.
 	pub(super) fn skip_received(&self, groups: ops::Range<u64>) -> RangeSet<u64> {
 		let Ok(mut state) = self.modify() else {
 			return RangeSet::new();
 		};
+		Self::pass_answered(&mut state, &groups);
 		if state.repeats(&groups, &Hole::Skip) {
 			return RangeSet::new();
 		}
@@ -278,6 +290,7 @@ impl Writer<'_> {
 		let Ok(mut state) = self.modify() else {
 			return;
 		};
+		Self::pass_answered(&mut state, &groups);
 		writers.retain(|group| !state.data.lookup.get(&group.start).is_some_and(Slot::finished_whole));
 		// Dropped already: nothing changes, so no reader wakes.
 		if writers.is_empty() && state.drop_recorded(&groups) {
@@ -315,6 +328,7 @@ impl Writer<'_> {
 		let Ok(mut state) = self.modify() else {
 			return RangeSet::new();
 		};
+		Self::pass_answered(&mut state, &groups);
 		let (runs, open) = Self::give_up_held(&mut state, groups, &hole, hole.stale_budget().is_none());
 		drop(state);
 		Self::abort_open(open, &hole);
