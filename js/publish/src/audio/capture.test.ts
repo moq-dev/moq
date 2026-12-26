@@ -11,8 +11,8 @@ import {
 } from "@moq/common/media.test";
 import * as Moq from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
-import * as MediaClock from "../media-clock.ts";
 import { Broadcast } from "../broadcast.ts";
+import * as MediaClock from "../media-clock.ts";
 import { statusBadge } from "../ui/components/status-badge.ts";
 
 let clock: Manual;

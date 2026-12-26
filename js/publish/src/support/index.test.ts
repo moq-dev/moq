@@ -6,16 +6,14 @@ mock.module("../video/capture-worker.ts?worklet", () => ({ default: async () => 
 
 const { isSupported } = await import("./index.ts");
 
-class NoOpus {
-	static async isConfigSupported(config: AudioEncoderConfig) {
-		return { supported: false, config };
-	}
-}
+const noOpus = {
+	isConfigSupported: async (config: AudioEncoderConfig) => ({ supported: false, config }),
+};
 
 // The libav fallback leaves a native encoder in place, so it can't add the codecs that one lacks.
 test.each([
-	["both native codecs", { AudioEncoder: NoOpus, AudioDecoder: class {} }, "none"],
-	["a native encoder alone", { AudioEncoder: NoOpus, AudioDecoder: undefined }, "none"],
+	["both native codecs", { AudioEncoder: noOpus, AudioDecoder: class {} }, "none"],
+	["a native encoder alone", { AudioEncoder: noOpus, AudioDecoder: undefined }, "none"],
 	["a native decoder alone", { AudioEncoder: undefined, AudioDecoder: class {} }, "partial"],
 	["neither native codec", { AudioEncoder: undefined, AudioDecoder: undefined }, "partial"],
 ] as const)("Opus encoding without native support: %s", async (_name, codecs, level) => {

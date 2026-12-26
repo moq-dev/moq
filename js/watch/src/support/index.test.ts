@@ -41,16 +41,14 @@ test("playback probes the rendering path and trusts Firefox hardware probes from
 	}
 });
 
-class NoOpus {
-	static async isConfigSupported(config: AudioDecoderConfig) {
-		return { supported: false, config };
-	}
-}
+const noOpus = {
+	isConfigSupported: async (config: AudioDecoderConfig) => ({ supported: false, config }),
+};
 
 // The libav fallback leaves a native decoder in place, so it can't add the codecs that one lacks.
 test.each([
-	["both native codecs", { AudioDecoder: NoOpus, AudioEncoder: class {} }, "none"],
-	["a native decoder alone", { AudioDecoder: NoOpus, AudioEncoder: undefined }, "none"],
+	["both native codecs", { AudioDecoder: noOpus, AudioEncoder: class {} }, "none"],
+	["a native decoder alone", { AudioDecoder: noOpus, AudioEncoder: undefined }, "none"],
 	["a native encoder alone", { AudioDecoder: undefined, AudioEncoder: class {} }, "partial"],
 	["neither native codec", { AudioDecoder: undefined, AudioEncoder: undefined }, "partial"],
 ] as const)("Opus decoding without native support: %s", async (_name, codecs, level) => {
