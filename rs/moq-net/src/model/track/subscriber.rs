@@ -2291,10 +2291,11 @@ impl Subscriber {
 	pub(in super::super) fn resolve_ranges(&self, subscription: &Subscription) -> Vec<Option<Resolved>> {
 		match &self.inner {
 			Inner::Plain(cursor) => {
+				// Released first: the preferences lock is only ever taken before the track's.
+				let session = cursor.subscription.read().session;
 				let state = cursor.state.read();
 				let ranges = (0..).zip(subscription.ranges.iter().copied());
 				let placed = |key| subscription.placed.get(&key).copied();
-				let session = cursor.subscription.read().session;
 				Window::keyed_placed(ranges, placed, session, state.latest_live(), &*state).resolved()
 			}
 			Inner::Resume(..) => Vec::new(),
