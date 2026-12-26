@@ -1014,10 +1014,13 @@ impl Producer {
 			}
 			held.past |= start.is_none_or(|start| start > time);
 		}
-		if let Ok(mut state) = self.modify()
-			&& state.data.upstream.time_starts != merged
-		{
-			state.answer_tail(&merged);
+		if let Ok(mut state) = self.modify() {
+			let answered = state.tail_answers(&merged);
+			// An ended copy's probe may repeat what the live subscription said before the end.
+			if answered.is_empty() && state.data.upstream.time_starts == merged {
+				return;
+			}
+			state.answer_tail(answered);
 			state.data.upstream.time_starts = merged;
 			state.data.upstream.placing += 1;
 		}

@@ -2784,9 +2784,10 @@ export class Producer {
 					const was = last.get(time);
 					return was?.start === held.start && was?.past === held.past;
 				});
-			if (same) return;
-			for (const time of producer.#tailAsks())
-				if (timeStartContaining(merged.get(time), time) !== undefined) producer.#tailAnswered.add(time);
+			const answered = producer.#tailAsks().filter((time) => timeStartContaining(merged.get(time), time) !== undefined);
+			// An ended copy's probe may repeat what the live subscription said before the end.
+			if (same && answered.length === 0) return;
+			for (const time of answered) producer.#tailAnswered.add(time);
 			// One below the largest is never asked again, so an upstream naming ever later ones holds none.
 			const largest = producer.#state.largest.peek()?.group ?? 0n;
 			for (const time of producer.#tailAnswered) if (time < largest) producer.#tailAnswered.delete(time);

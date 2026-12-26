@@ -403,12 +403,16 @@ impl TrackState {
 		self.unknown_tail().or_else(pending).into_iter()
 	}
 
-	/// Keep which of [`Self::tail_asks`] `starts` answers: a copy that ended learns its final
-	/// group once, as a cold one does, where another answer stands only while a reader asks.
-	pub(in crate::model::track) fn answer_tail(&mut self, starts: &BTreeMap<u64, TimeStart>) {
-		let answered: Vec<u64> = (self.tail_asks())
+	/// Which of [`Self::tail_asks`] `starts` answers.
+	pub(in crate::model::track) fn tail_answers(&self, starts: &BTreeMap<u64, TimeStart>) -> Vec<u64> {
+		(self.tail_asks())
 			.filter(|time| (starts.get(time)).is_some_and(|start| start.containing(*time).is_some()))
-			.collect();
+			.collect()
+	}
+
+	/// Keep the [`Self::tail_answers`]: a copy that ended learns its final group once, as a cold
+	/// one does, where another answer stands only while a reader asks.
+	pub(in crate::model::track) fn answer_tail(&mut self, answered: Vec<u64>) {
 		// One below the largest is never asked again, so an upstream naming ever later ones holds none.
 		let largest = self.cache.largest().map_or(0, |largest| largest.group);
 		let kept = &mut self.data.upstream.tail_answered;

@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, time::Duration};
 use rangemap::RangeSet;
 
 use super::subscription::{Cover, minus};
+use crate::ledger::MAX_RUNS;
 
 /// The group keys a reader handed out, as runs of consecutive keys.
 ///
@@ -23,7 +24,7 @@ pub(super) struct Delivered {
 	unreported: std::ops::Range<u64>,
 	/// The keys a fold counted as handed out that no range held then, so no budget judged
 	/// them: a range added later owes each it holds (see [`Self::reopen`]). Always within `runs`,
-	/// and never more runs than [`Self::fold_below`] leaves.
+	/// and bounded by [`Self::fold_below`], which joins the lowest past [`MAX_RUNS`].
 	unjudged: RangeSet<u64>,
 	/// What each fold passed of the keys the reader's ranges hold, and the budget that gave them
 	/// up, until its record takes them (see [`Record::give_up_passed`](super::record::Record)).
@@ -212,11 +213,10 @@ impl Delivered {
 	/// each gap it closes that `judged` doesn't hold, or every one while the ranges are still
 	/// being placed, a range added later that holds it owes again.
 	///
-	/// So that ranges moving to disjoint groups leave no more runs than they hold, what lies
-	/// between two runs it remembers that `judged` doesn't hold joins them: what ranges added
-	/// over it later hand out may then include a group handed out before, which the same
-	/// identity makes harmless, as [`Record::retire`](super::record::Record) trades, rather than
-	/// miss one never handed out.
+	/// A group handed out between two such gaps stays out of them, so no range hands it out
+	/// again. Only past [`MAX_RUNS`] of them, which takes a reader narrowed or moved past as many
+	/// scattered groups, does the lower half join over what `judged` doesn't hold: a range added
+	/// there may then include a group handed out before, rather than miss one never handed out.
 	pub fn fold_below(&mut self, floor: u64, judged: Option<&Cover>) {
 		let prev = self.floor();
 		// When `judged` already covers the whole span being folded, no gap in it is unjudged.
@@ -226,7 +226,7 @@ impl Delivered {
 					.first(prev, floor - 1)
 					.is_some_and(|run| *run.start() <= prev && *run.end() >= floor - 1)
 		});
-		let mut added = covered && !self.unjudged.is_empty() && self.gaps(prev..floor).next().is_some();
+		let mut added = false;
 		if !covered && prev < floor {
 			let mut next = prev;
 			let from = self.runs.range(..=prev).next_back().map_or(next, |(start, _)| *start);
@@ -264,16 +264,21 @@ impl Delivered {
 			self.mark_unreported(prev..floor);
 		}
 		self.forget_below(floor);
-		// Placed ranges say what joins; a fold while they're placed is followed by one that is.
-		let (Some(judged), true, Some(first), Some(last)) = (
-			judged,
-			added,
-			self.unjudged.iter().next().map(|run| run.start),
-			self.unjudged.iter().next_back().map(|run| run.end - 1),
+		if !added || self.unjudged.len() <= MAX_RUNS {
+			return;
+		}
+		let (Some(lowest), Some(highest)) = (
+			self.unjudged.iter().next(),
+			self.unjudged.iter().nth(self.unjudged.len() / 2 - 1),
 		) else {
 			return;
 		};
-		for run in minus(first..=last, judged) {
+		let span = lowest.start..=highest.end - 1;
+		let joined = match judged {
+			Some(judged) => minus(span, judged),
+			None => vec![span],
+		};
+		for run in joined {
 			let run = *run.start()..*run.end() + 1;
 			self.unjudged.insert(run.clone());
 			// Not what a reopen gave back since, which is owed rather than counted handed out.

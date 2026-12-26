@@ -63,7 +63,7 @@ struct Known {
 	cases: &'static [(&'static str, &'static [Rule])],
 }
 
-const KNOWN: [Known; 6] = [
+const KNOWN: [Known; 5] = [
 	Known {
 		issue: "https://github.com/moq-dev/moq/issues/14198",
 		cases: &[
@@ -101,13 +101,6 @@ const KNOWN: [Known; 6] = [
 	Known {
 		issue: "https://github.com/moq-dev/moq/issues/14202",
 		cases: &[("verdict_outside_what_was_given_up", &[Rule::Agreed])],
-	},
-	Known {
-		issue: "https://github.com/moq-dev/moq/issues/14203",
-		cases: &[
-			("widened_after_delivery", &[Rule::Repeated]),
-			("widened_beside_an_aborted_group", &[Rule::Relayed, Rule::Waiting]),
-		],
 	},
 	Known {
 		// The successor arrived on an earlier copy, then again as the live reader joined.
