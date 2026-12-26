@@ -17,6 +17,8 @@ Boundaries and non-goals: keep `phase = "additive"` (`just api-diff --deny --cha
 1. `drop_past_publisher_max_age`: a reader with no finite `Max Age` is told `SUBSCRIBE_OLD` where `drafts/draft-lcurley-moq-lite.md` requires `SUBSCRIBE_DROP`.
 2. `partly_received_drop`: a drop is received only in part and the rest never settles.
 
+[PR #14121](https://github.com/moq-dev/moq/pull/14121) fixed `told_drop_widened` and `written_off_group_evicted` in the Rust publisher: a drop widened over a group's span no longer names starts already told. `spanEnd` in `forward` in `js/net/src/lite/publisher.ts` widens without that check; confirm whether it repeats a verdict and fix it here if so.
+
 The earlier commits from closed [moq-dev/moq#12828](https://github.com/moq-dev/moq/pull/12828) referenced in [#14202](https://github.com/moq-dev/moq/issues/14202) are against an older `main`; re-derive clean fixes against current `main`.
 
 ### Verification
