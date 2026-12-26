@@ -42,5 +42,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Preserve read completion and verdicts across route replacement](/quest/0.22.0/cache-oracle-bugs/route-handover-verdicts.md) - sibling `rs/moq-net/src/model/resume/reader.rs` route-handover work
 - [PR #13987](https://github.com/moq-dev/moq/pull/13987) - replaced `ResumeReader.tla` with a `klaw` resume model

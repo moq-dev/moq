@@ -9940,6 +9940,56 @@ async fn readers_owed_nothing_below_the_incumbents_end_end_cleanly() {
 	}
 }
 
+/// A fetch must move to the replacement even when its query asks for no groups,
+/// both after the last subscriber leaves and while a bounded reader stays subscribed.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_replacement_with_no_groups_requested_takes_over_fetches() {
+	for bounded in [false, true] {
+		let (producer, _server, _upstream, old, mut subscription) = remote_front().await;
+		let resolved = producer.consume().request("room/alice", None).await.unwrap();
+		let video = resolved.track("video").unwrap();
+		let old_fills = old.requests();
+		let mut fetching = video.fetch_group(1, None);
+		assert!((&mut fetching).now_or_never().is_none());
+		let _pending = old_fills.requested_fill_group().await.unwrap();
+		if bounded {
+			// Group 0 was already read. The switch will resume at group 2.
+			write_group(&old, 2, b"two");
+			subscription
+				.update(track::Subscription::default().with_ranges([track::Range::groups(0..1)]))
+				.unwrap();
+		} else {
+			drop(subscription);
+		}
+
+		let newcomer = producer
+			.route("room/alice", RouteOptions::hidden().with_identity(identity(), 0))
+			.unwrap();
+		let mut handler = newcomer.broadcast().requests();
+		newcomer.announce().unwrap();
+		let request = handler.requested_track().await.unwrap();
+		let replacement = request.accept(track::Info::timed());
+		let fills = replacement.requests();
+		let mut asked = None;
+		settle(|| {
+			assert!((&mut fetching).now_or_never().is_none());
+			asked = fills.requested_fill_group().now_or_never();
+			asked.is_some()
+		})
+		.await;
+		let fill = asked.unwrap().unwrap();
+		assert_eq!(fill.key(), 1);
+		let mut group = fill.accept(None).unwrap().unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"one".as_ref()))
+			.unwrap();
+		group.finish().unwrap();
+		let mut fetched = fetching.await.unwrap();
+		assert_eq!(&fetched.read_frame().await.unwrap().unwrap().payload[..], b"one");
+	}
+}
+
 /// While the front waits for the newcomer's first group, a reader changing its
 /// preferences reaches the newcomer's copy, which may otherwise never send that group.
 #[kio::test]
