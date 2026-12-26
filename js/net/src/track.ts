@@ -7159,6 +7159,8 @@ export class Subscriber {
 				return tailAsks(producer).length > 0;
 			},
 			neverProduced: (start, end) => drops.skipsCover(start, end),
+			gone: (start, end) => start >= end || (drops.goneAt(start)?.end ?? start) >= end,
+			lastStart: (time) => keys[keyIndex(keys, time + 1n) - 1],
 		};
 		return holdings;
 	}
@@ -7267,11 +7269,13 @@ export class Subscriber {
 					stage.lookup?.answer() ?? (this.#finalKey() === 0n ? { kind: "dropped" as const } : undefined);
 				if (answer === undefined && stage.lookup && !stage.lookup.done()) {
 					// The group a live join waits for is stale once the cutoff itself is, answered or not, as
-					// one an ordered read waits on is.
+					// one an ordered read waits on is. It needs no answer once the groups held place it,
+					// whoever wrote them.
 					const budget = this.#window.joining(time);
 					if (
 						budget !== undefined &&
-						this.#staleAt(time, { ...this.#drift(), budget: Budget.uniform(budget) }, true) &&
+						(this.#window.joined(time, this.#holdings()) ||
+							this.#staleAt(time, { ...this.#drift(), budget: Budget.uniform(budget) }, true)) &&
 						this.#window.found(time, { kind: "gaveUp" }, this.#holdings())
 					) {
 						moved = true;
@@ -7293,6 +7297,17 @@ export class Subscriber {
 					this.#lookups.splice(this.#lookups.indexOf(lookup), 1);
 					leaveLook(stage);
 					continue;
+				}
+				// A live join starts at the group answered, or the one below the floor, wherever that ends.
+				const join =
+					answer?.kind === "group" ? answer.group : answer?.kind === "dropped" ? stage.below?.key : undefined;
+				if (join !== undefined && this.#window.found(time, { kind: "join", group: join }, this.#holdings())) {
+					moved = true;
+					if (!this.#window.lookups().some((want) => want.time === time)) {
+						this.#lookups.splice(this.#lookups.indexOf(lookup), 1);
+						leaveLook(stage);
+						continue;
+					}
 				}
 				stage.lookup?.leave();
 				// A group answered below the time, or the one below a floor no group starts from, may end

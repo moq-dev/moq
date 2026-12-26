@@ -3047,15 +3047,19 @@ impl Cursor {
 					};
 					let Some((answer, held)) = outcome else {
 						// The group a live join waits for is stale once the cutoff itself is, answered
-						// or not, as one an ordered read waits on is.
+						// or not, as one an ordered read waits on is. It needs no answer once the
+						// groups held place it, whoever wrote them.
 						if let Some(budget) = self.filter.window.joining(time) {
-							let stale = self.state.poll(waiter, |state| {
-								match state.poll_drifted(time, &servable, budget, None, waiter) {
+							let window = &self.filter.window;
+							let settled = self.state.poll(waiter, |state| {
+								match window.joined(time, &**state)
+									|| state.poll_drifted(time, &servable, budget, None, waiter)
+								{
 									true => Poll::Ready(()),
 									false => Poll::Pending,
 								}
 							});
-							if matches!(stale, Poll::Ready(Ok(()))) {
+							if matches!(settled, Poll::Ready(Ok(()))) {
 								let state = self.state.read();
 								*moved |= self.filter.window.found(time, Found::GaveUp, &*state);
 							}
@@ -3093,6 +3097,28 @@ impl Cursor {
 						}
 						continue;
 					};
+					// A live join starts at the group answered, or the one below the floor, wherever
+					// that ends.
+					let join = match &answer {
+						fill::TimeStart::Group(group) => Some(*group),
+						fill::TimeStart::Dropped => below.as_ref().map(|(key, _)| *key),
+						_ => None,
+					};
+					if let Some(key) = join {
+						let state = self.state.read();
+						if self.filter.window.found(time, Found::Join(key), &*state) {
+							*moved = true;
+							if let Some(misses) = &mut self.misses
+								&& !self.record.delivered.contains(key)
+							{
+								misses.reopen(key..key.saturating_add(1));
+							}
+						}
+						if !self.filter.window.looking_up(time) {
+							lookup.stage = Look::Done;
+							continue;
+						}
+					}
 					// A group answered below the time, or the one below a floor no group starts
 					// from, may end whole before the time, which then lies in the pause past it:
 					// its span places the time, read through a probe of the lookup's own.

@@ -610,6 +610,17 @@ export interface Holdings {
 	 */
 	neverProduced?(start: bigint, end: bigint): boolean;
 	/**
+	 * Whether every start in `[start, end)` is gone for good, skipped or dropped by whoever serves the
+	 * history, so a live join has nothing to wait for there. A time start still asks: only a skip proves
+	 * which group contains it. Absent for none.
+	 */
+	gone?(start: bigint, end: bigint): boolean;
+	/**
+	 * The highest group start held at or before `time`, for a live join looking its cutoff up. Absent
+	 * for none.
+	 */
+	lastStart?(time: bigint): bigint | undefined;
+	/**
 	 * Runs of times {@link containing} can't place, so a window skips its time starts in them rather
 	 * than try each again whenever the groups held change. Absent, or undefined, when it can't tell,
 	 * so each is tried. Mirrors the Rust `Holdings::unplaced`.
@@ -660,9 +671,9 @@ type Resolution =
 	/** Read from the requested time until a group places it. */
 	| { kind: "waiting" }
 	/**
-	 * Read nothing until the track's history answers. A `live` join looks up its cutoff, and reads from
-	 * there meanwhile, as every answer starts it at or before that, so a slow lookup holds back no live
-	 * group.
+	 * Read nothing until the track's history answers. A `live` join looks up its cutoff, and reads every
+	 * group its budget leaves fresh meanwhile, so a slow lookup holds back no live group, nor one arriving
+	 * below the cutoff that covers it.
 	 */
 	| { kind: "looking"; lookup: Lookup; live: boolean };
 
@@ -696,11 +707,17 @@ export interface Lookup {
 /**
  * What the track's history answered a time start's lookup with: the group containing the time, no
  * group from `floor`, the oldest key it asked from, through the time, or nothing, with no handler
- * left to. `"gaveUp"` is a lookup refused, or one that outlived the budget of the live joins waiting
+ * left to. `"join"` names the last group to start by the time, which places the live joins alone, whose
+ * budget may keep it fresh though it ended before; a time start in the pause past it starts there
+ * instead. `"gaveUp"` is a lookup refused, or one that outlived the budget of the live joins waiting
  * on it, which places those joins alone, by the groups held. Mirrors the Rust `window::Found`.
  */
 export type Found =
-	{ kind: "group"; group: bigint } | { kind: "dropped"; floor: bigint } | { kind: "unanswered" } | { kind: "gaveUp" };
+	| { kind: "group"; group: bigint }
+	| { kind: "join"; group: bigint }
+	| { kind: "dropped"; floor: bigint }
+	| { kind: "unanswered" }
+	| { kind: "gaveUp" };
 
 /**
  * A subscriber's ranges resolved to the group starts it reads, each by the key its caller gave
@@ -1096,10 +1113,12 @@ export class Window {
 		this.#uncount(key, span);
 		span.start = start;
 		span.floored = floored;
-		const floor = unresolved(at, start, floored, holdings);
-		span.resolution = { kind: "placed" };
 		const range = this.#ranges.get(key);
-		if (floor !== undefined) lookUp(span, { time: at, floor }, range !== undefined && isLive(range));
+		const live = range !== undefined && isLive(range);
+		const floor = unresolved(at, start, floored, live, holdings);
+		span.resolution = { kind: "placed" };
+		if (floor !== undefined) lookUp(span, { time: at, floor }, live);
+		else if (live) joinFrom(span, at, holdings);
 		this.#count(key, span);
 	}
 
@@ -1276,10 +1295,21 @@ export class Window {
 		return widest;
 	}
 
+	/**
+	 * Whether the groups held, filled ones included, and the keys gone now tell where the live joins
+	 * looking up `time` start, so they need no answer. Mirrors the Rust `Window::joined`.
+	 */
+	joined(time: bigint, holdings: Holdings): boolean {
+		const placed = holdings.containing(time, this.budget().widest());
+		if (placed === "unknown") return false;
+		const [start, floored] = placed === "before" ? [0n, false] : [placed.at, true];
+		return unresolved(time, start, floored, true, holdings) === undefined;
+	}
+
 	/** A live group supersedes a pending lookup only if no gap could hold a closer group. */
 	foundLive(time: bigint, start: bigint, holdings: Holdings): boolean {
 		return (
-			unresolved(time, start, true, holdings) === undefined &&
+			unresolved(time, start, true, false, holdings) === undefined &&
 			this.found(time, { kind: "group", group: start }, holdings)
 		);
 	}
@@ -1299,12 +1329,12 @@ export class Window {
 			const span = this.#spans.get(key);
 			if (span?.resolution.kind !== "looking") continue;
 			const { live } = span.resolution;
-			if (found.kind === "gaveUp" && !live) continue;
+			if ((found.kind === "join" || found.kind === "gaveUp") && !live) continue;
 			moved = true;
 			this.#uncount(key, span);
 			const asked = span.resolution.lookup.floor;
 			span.resolution = { kind: "placed" };
-			if (found.kind === "group") {
+			if (found.kind === "group" || found.kind === "join") {
 				span.start = found.group;
 				span.floored = true;
 			} else if (found.kind === "dropped") {
@@ -1321,13 +1351,14 @@ export class Window {
 				// Nothing held at or before the time any more, maybe nothing at all: the group containing
 				// it may start anywhere below the floor asked.
 				const floor = span.floored
-					? unresolved(at, span.start, true, holdings)
+					? unresolved(at, span.start, true, live, holdings)
 					: holdings.looksUp?.()
 						? 0n
 						: undefined;
 				if (found.kind === "unanswered" && floor !== undefined && floor < asked) {
 					lookUp(span, { time: at, floor }, live);
 				}
+				if (live) joinFrom(span, at, holdings);
 			}
 			this.#count(key, span);
 		}
@@ -1432,7 +1463,8 @@ export class Window {
 			return;
 		}
 		// A time start the groups held can't place reads nothing until its lookup answers.
-		const floor = at === undefined ? undefined : unresolved(at, start.group, start.floored, holdings);
+		const floor =
+			at === undefined ? undefined : unresolved(at, start.group, start.floored, isLive(range), holdings);
 		const span: Span = {
 			at,
 			start: start.group,
@@ -1442,6 +1474,7 @@ export class Window {
 			budget,
 		};
 		if (at !== undefined && floor !== undefined) lookUp(span, { time: at, floor }, isLive(range));
+		else if (at !== undefined && isLive(range)) joinFrom(span, at, holdings);
 		this.#count(key, span);
 	}
 
@@ -1737,14 +1770,21 @@ function lookUp(span: Span, lookup: Lookup, live: boolean): void {
 	span.resolution = { kind: "looking", lookup, live };
 }
 
+// Start `span`, a live join looking up `time` that the groups held just placed, at the last of them to
+// start by then, even one that ended before: its budget keeps that fresh until its successor's start
+// leaves it, where a time start lies in the pause past it. Mirrors the Rust `Span::join_from`.
+function joinFrom(span: Span, time: bigint, holdings: Holdings): void {
+	if (span.floored && span.resolution.kind === "placed") span.start = holdings.lastStart?.(time) ?? span.start;
+}
+
 // What `span` reads, and the part of it a miss may ask for, each undefined for none.
 function spanReads(span: Span): [Run | undefined, Run | undefined] {
 	// A span still looking up its time start reads nothing until it knows which group that is.
 	if (span.resolution.kind === "looking" && !span.resolution.live) return [undefined, undefined];
-	// A span waiting on its time start, or a live join looking up its cutoff, reads from that time meanwhile, and may ask a miss there, as
+	// A span waiting on its time start reads from that time meanwhile, and may ask a miss there, as
 	// one reaching back past every group held does: whichever group contains it starts at or before
 	// it, so every group from there on is in range.
-	if (span.resolution.kind !== "placed") {
+	if (span.resolution.kind === "waiting") {
 		const at = span.at ?? 0n;
 		if (at >= span.end) return [undefined, undefined];
 		return [
@@ -1857,8 +1897,15 @@ function startOf(at: bigint | undefined, latest: bigint | undefined, budget: num
  * it, and still at or before `at`. Starts the producer skipped hold none. Mirrors the Rust
  * `unresolved`.
  */
-function unresolved(at: bigint, start: bigint, floored: boolean, holdings: Holdings): bigint | undefined {
+function unresolved(
+	at: bigint,
+	start: bigint,
+	floored: boolean,
+	live: boolean,
+	holdings: Holdings,
+): bigint | undefined {
 	if (!holdings.looksUp?.()) return undefined;
+	if (!floored && live && holdings.gone?.(0n, at + 1n)) return undefined;
 	if (!floored) return holdings.nextStart(0n) === undefined ? undefined : 0n;
 	// Past a group held at the start, or one starting at the time, which contains it whatever its End.
 	// A start below the time no group holds is a whole group's End, where a group the cache let go may
@@ -1867,5 +1914,6 @@ function unresolved(at: bigint, start: bigint, floored: boolean, holdings: Holdi
 	const after = holdings.nextStart(next);
 	if (after === undefined) return undefined;
 	const gap = min(after, at + 1n);
-	return holdings.neverProduced?.(next, gap) || next >= gap ? undefined : next;
+	const empty = live ? holdings.gone?.(next, gap) : holdings.neverProduced?.(next, gap);
+	return empty || next >= gap ? undefined : next;
 }

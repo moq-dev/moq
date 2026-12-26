@@ -299,8 +299,9 @@ test("an open GOP past keys the reader gave up on waits for its leading picture"
 		])
 			frame(first, ms, at);
 		first.finish();
-		// Key 1 never lands, so the reader gives it up once the budget passes.
-		const open = hooks.createEmpty(track, 2n);
+		await flush();
+		// The keys between never land, so the reader gives them up once the budget passes.
+		const open = hooks.createEmpty(track, 280_000n);
 		frame(open, 280);
 		await clock.advance(Duration.millis(100));
 		await flush();

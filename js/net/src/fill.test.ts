@@ -3041,21 +3041,49 @@ test("fill: a refused cutoff leaves the live groups readable", async () => {
 });
 
 // Mirrors the Rust `an_unread_handler_holds_a_live_join_within_its_budget`.
+// Mirrors the Rust `the_history_held_places_a_live_join_without_an_answer`.
+test("fill: the history held places a live join without an answer", async () => {
+	for (const filled of [false, true]) {
+		const { broadcast, track } = timedAt();
+		const requests = track.requests();
+		const reader = track.subscribe(livePast(500));
+		const ordered = reader.ordered();
+		let next = ordered.nextGroup();
+		if (filled) requests.skipGroups(4401n, 5000n);
+		else requests.dropGroups(0n, 5000n);
+		putTimed(track, 5000);
+		if (filled) {
+			expect(await Promise.race([next, yieldNow().then(() => "none")])).toBe("none");
+			requests.createGroup({ payload: enc.encode("g4400"), timestamp: Timestamp.fromMillis(4400) }).finish();
+			expect(defined(await next).start).toBe(4400n);
+			next = ordered.nextGroup();
+		}
+		expect(defined(await next).start).toBe(5000n);
+
+		reader.close();
+		requests.close();
+		broadcast.close();
+	}
+});
+
 test("fill: an unread handler holds a live join within its budget", async () => {
 	for (const live of [false, true]) {
 		const clock = manual();
 		const { broadcast, track } = timedAt(...Array.from({ length: 10 }, (_, i) => (i + 1) * 1000));
 		const requests = track.requests();
 		const arrival = track.subscribe(livePast(1500));
-		expect(drained(arrival)).toEqual([9000n, 10_000n]);
+		expect(drained(arrival)).toEqual([8000n, 9000n, 10_000n]);
 		const reader = track.subscribe(livePast(1500));
-		const next = reader.ordered().nextGroup();
+		const ordered = reader.ordered();
+		// No answer falls below the group held under the cutoff, so only the next one waits.
+		expect(defined(await ordered.nextGroup()).start).toBe(8000n);
+		const next = ordered.nextGroup();
 		expect(await Promise.race([next, yieldNow().then(() => "none")])).toBe("none");
 		if (live) putTimed(track, 10_500);
 		else await clock.advance(Duration.millis(1500));
 		const group = defined(await next);
 		// Fresh when the join was made, so kept.
-		expect(group.start).toBe(8000n);
+		expect(group.start).toBe(9000n);
 
 		arrival.close();
 		reader.close();

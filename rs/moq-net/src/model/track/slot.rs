@@ -393,6 +393,10 @@ impl Holdings for TrackState {
 		self.data.lookup.range(from..).next().map(|(&key, _)| key)
 	}
 
+	fn last_start(&self, time: u64) -> Option<u64> {
+		self.data.lookup.range(..=time).next_back().map(|(&key, _)| key)
+	}
+
 	fn complete(&self) -> bool {
 		// A finished lite-07 copy still served takes what it can't place from its upstream,
 		// which its session asks (see [`Subscriber::asks`]).
@@ -423,6 +427,10 @@ impl Holdings for TrackState {
 	fn never_produced(&self, keys: ops::Range<u64>) -> bool {
 		// Adjacent skips coalesce even when they came from different sources.
 		keys.is_empty() || self.skip_end(keys.start).is_some_and(|end| end >= keys.end)
+	}
+
+	fn gone(&self, keys: ops::Range<u64>) -> bool {
+		self.gone_cover(keys)
 	}
 }
 

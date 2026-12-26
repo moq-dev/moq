@@ -388,15 +388,16 @@ fn cold() -> Keys {
 	keys
 }
 
-/// A live join looks its cutoff up in the history, reading from it meanwhile, since every answer
-/// starts it there or below.
+/// A live join looks its cutoff up in the history, reading what its budget keeps fresh meanwhile
+/// and asking a miss only from the cutoff on, since every answer starts it there or below.
 #[test]
-fn a_live_join_reads_from_its_cutoff_while_looking_it_up() {
+fn a_live_join_misses_from_its_cutoff_while_looking_it_up() {
 	let keys = cold();
 	let join = live(Duration::from_secs(30), None);
 	let mut window = Window::new(&[join], Some(90_000), &keys);
 	assert_eq!(window.lookups().collect::<Vec<_>>(), vec![(70_000, 1)]);
-	assert_eq!(covered(&window, [0, 69_999, 70_000, 90_000]), vec![70_000, 90_000]);
+	assert_eq!(covered(&window, [0, 90_000]), vec![0, 90_000]);
+	assert_eq!(window.missable(0).collect::<Vec<_>>(), [70_000..=u64::MAX]);
 	assert_eq!((window.start(), window.named(), window.floor()), (None, None, None));
 	assert_eq!(window.resolved(), [None]);
 	assert_eq!(window.joining(70_000), Some(Duration::from_secs(30)));

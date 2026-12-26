@@ -19813,20 +19813,46 @@ fn an_unread_handler_holds_a_live_join_within_its_budget() {
 		}
 		let mut arrival = producer.subscribe(within(max, None));
 		let mut ordered = producer.subscribe(within(max, None));
-		assert_eq!(read_all(&mut arrival, false), [9000, 10_000]);
-		assert!(
-			read_all(&mut ordered, true).is_empty(),
-			"the cutoff's group comes first"
-		);
+		assert_eq!(read_all(&mut arrival, false), [8000, 9000, 10_000]);
+		// No answer falls below the group held under the cutoff, so only the next one waits.
+		assert_eq!(read_all(&mut ordered, true), [8000]);
 		match live {
 			true => {
 				write_group(&producer, 10_500);
 				// Fresh when the join was made, so kept.
-				assert_eq!(read_all(&mut ordered, true), [8000, 9000]);
+				assert_eq!(read_all(&mut ordered, true), [9000]);
 			}
 			false => {
 				elapse(&producer, max);
 				assert_eq!(read_all(&mut ordered, true).last(), Some(&10_000));
+			}
+		}
+	}
+}
+
+/// What the handler wrote or dropped below the live edge places a live join, whatever becomes of
+/// its lookup: at the last group to start by its cutoff, even one that ended before, since the
+/// next group's start keeps it fresh.
+#[test]
+#[cfg(feature = "async")]
+fn the_history_held_places_a_live_join_without_an_answer() {
+	for filled in [false, true] {
+		let producer = track_producer("test", Info::timed());
+		let requests = producer.requests();
+		let mut reader = producer.subscribe(within(Duration::from_millis(500), None));
+		match filled {
+			true => {
+				requests.skip_groups(4401..5000);
+				write_group(&producer, 5000);
+				assert!(read_all(&mut reader, true).is_empty(), "a group may cover the cutoff");
+				let first = Frame::new(Timestamp::from_millis(4400).unwrap(), &b"x"[..]);
+				requests.create_group(first).unwrap().finish().unwrap();
+				assert_eq!(read_all(&mut reader, true), [4400, 5000]);
+			}
+			false => {
+				requests.drop_groups(0..5000).unwrap();
+				write_group(&producer, 5000);
+				assert_eq!(read_all(&mut reader, true), [5000]);
 			}
 		}
 	}
