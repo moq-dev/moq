@@ -10,7 +10,7 @@
 use futures::{FutureExt as _, future::BoxFuture};
 use kixel_net::transport::poll;
 use moq_net::clock::Instant;
-use tokio::net::UnixStream;
+use tokio::{net::UnixStream, sync::oneshot};
 use tracing::Instrument as _;
 
 use super::{Cluster, PeerLink, PeerScope};
@@ -28,11 +28,14 @@ pub(crate) enum Beside {
 impl Cluster {
 	/// Link the relay `beside` this one over `stream` until either exits, or until this
 	/// one drains and no longer needs it.
-	pub(crate) async fn link_beside(self, stream: UnixStream, beside: Beside) {
+	///
+	/// Drops `linking` once this relay holds every route the other one had, or once the link
+	/// ends without them.
+	pub(crate) async fn link_beside(self, stream: UnixStream, beside: Beside, linking: Option<oneshot::Sender<()>>) {
 		let id = self.next_connection_id();
 		let span = tracing::info_span!("conn", id, handoff = ?beside);
 		async {
-			match self.run_beside(stream, beside).await {
+			match self.run_beside(stream, beside, linking).await {
 				Ok(()) => tracing::info!("handoff link closed"),
 				Err(err) => tracing::warn!(err = %format!("{err:#}"), "handoff link failed"),
 			}
@@ -41,7 +44,12 @@ impl Cluster {
 		.await
 	}
 
-	async fn run_beside(&self, stream: UnixStream, beside: Beside) -> anyhow::Result<()> {
+	async fn run_beside(
+		&self,
+		stream: UnixStream,
+		beside: Beside,
+		linking: Option<oneshot::Sender<()>>,
+	) -> anyhow::Result<()> {
 		// Counted from here, so a drain starting during the handshake waits for it.
 		let mut link = self.peer_link(moq_auth::Link::Peer);
 		if let (Beside::Successor, Some(stats)) = (beside, &self.shared.stats_paths) {
@@ -104,7 +112,14 @@ impl Cluster {
 			};
 			let (session, driver) = handshake?;
 			tracing::info!(version = %session.protocol(), "linked the relay beside this one");
-			tokio::join!(link.hold(&session), driver);
+			let synced = async {
+				tokio::select! {
+					_ = session.closed() => {}
+					() = kio::wait(|waiter| session.poll_synced(waiter)) => {}
+				}
+				drop(linking);
+			};
+			tokio::join!(link.hold(&session), driver, synced);
 			Ok(())
 		};
 		// The carrier ends with the session, once it has flushed the close.

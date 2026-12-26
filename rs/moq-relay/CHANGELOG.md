@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Across a `[handoff]`, the old relay starts draining only once the new one has its routes, or after `drain_timeout`. A cluster peer that moved over before then lost the broadcasts of the clients staying on the old relay. The new relay still serves at once.
 - HTTP `/fetch` answers a failed read with the status of its cause (`401`, `403`, `429`, `502`, or `504`) instead of `500` for all but a miss, and logs each failure.
 - A client that stops reading an HTTP `/fetch` response no longer holds its upstream subscription and auth lease for more than 30s, or past the lease's end, when `listen.timeout` is off.
 - A draining relay waits for the responses in flight on its public HTTP listeners, up to `drain_timeout`, so its final stats include reads from `/fetch` and embedder routes while those responses finish. Those listeners close each HTTP/1 connection after its response, and send HTTP/2 connections a `GOAWAY`.

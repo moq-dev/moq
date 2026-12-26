@@ -31,8 +31,8 @@ fn relay(kixel: bool, shutdown: Option<shutdown::Observer>) -> Cluster {
 /// Link `old` to `new`, the relay replacing it, and return the old one's end.
 fn link(old: &Cluster, new: &Cluster) -> tokio::task::JoinHandle<()> {
 	let (ours, theirs) = UnixStream::pair().unwrap();
-	tokio::spawn(new.clone().link_beside(theirs, Beside::Predecessor));
-	tokio::spawn(old.clone().link_beside(ours, Beside::Successor))
+	tokio::spawn(new.clone().link_beside(theirs, Beside::Predecessor, None));
+	tokio::spawn(old.clone().link_beside(ours, Beside::Successor, None))
 }
 
 /// Wait for a broadcast on `from` to reach `to`.
@@ -121,12 +121,12 @@ async fn a_drain_waits_for_the_last_tunnel() {
 async fn a_slow_successor_still_links() {
 	let (old, new) = (relay(false, None), relay(false, None));
 	let (ours, theirs) = UnixStream::pair().unwrap();
-	let _old = tokio::spawn(old.clone().link_beside(ours, Beside::Successor));
+	let _old = tokio::spawn(old.clone().link_beside(ours, Beside::Successor, None));
 	kio::clock::sleep(Duration::from_secs(60)).await;
 	// From here a real socket carries the link, which a paused clock would outrun.
 	kio::clock::host_time();
 	tokio::time::resume();
-	let _new = tokio::spawn(new.clone().link_beside(theirs, Beside::Predecessor));
+	let _new = tokio::spawn(new.clone().link_beside(theirs, Beside::Predecessor, None));
 
 	routed(&old, &new, "live").await;
 }

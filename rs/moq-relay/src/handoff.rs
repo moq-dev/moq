@@ -16,10 +16,11 @@
 //!
 //! A session that ignores its GOAWAY stays on the old relay after those peers left it,
 //! so the two relays link as cluster peers until the old one exits, and routes cross
-//! between them as between any two nodes. The new relay opens the link before it serves,
-//! so it has usually learned the old one's routes by the time a peer reaches it, but it
-//! never waits for them: a wedged predecessor must not hold up its replacement. The link
-//! closes once the old relay's accepted sessions have left and nothing reads through it.
+//! between them as between any two nodes. The new relay opens the link before it serves, and
+//! holds back only its word that it serves until it has the old one's routes: a peer the
+//! drain moves over finds there what it was reading. Serving never waits for them, and a link
+//! that fails or takes longer than `drain_timeout` holds up nothing, so neither does a wedged
+//! predecessor. The link closes once the old relay's accepted sessions have left and nothing reads through it.
 //!
 //! The two relays share the node's stats name for the length of the drain, and nothing
 //! else: each routes under its own Relay ID, which is what lets routes cross. Each
@@ -44,7 +45,7 @@
 //! each batch attached to its byte, in the order the hello lists them. When the hello
 //! says so, one more byte follows with one end of a socket pair to run the link over;
 //! a relay from before the link never reads it. The new relay answers with one byte
-//! once it serves, and both hold the connection open: its end is how each learns the
+//! once it serves and has the old one's routes, and both hold the connection open: its end is how each learns the
 //! other exited. Both check that the peer runs as the same user.
 
 #[cfg(target_os = "linux")]
@@ -113,7 +114,7 @@ pub(crate) enum Role {
 const VERSION: u32 = 1;
 
 #[cfg(target_os = "linux")]
-/// The byte a successor sends once it serves.
+/// The byte a successor sends once it serves, for its predecessor to drain.
 const TOOK: u8 = b'T';
 
 #[cfg(target_os = "linux")]
@@ -209,12 +210,14 @@ mod imp {
 	use std::net::SocketAddr;
 	use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 	use std::path::{Path, PathBuf};
+	use std::sync::Arc;
 
 	use anyhow::Context;
-	use futures::future::BoxFuture;
+	use futures::{FutureExt as _, future::BoxFuture};
 	use kuic_sock::shard;
 	use tokio::io::Interest;
 	use tokio::net::UnixStream;
+	use tokio::sync::oneshot;
 	use tokio::task::JoinSet;
 
 	use super::{BATCH, Config, Entry, Events, Hello, LINK, Role, TOOK, VERSION, serves};
@@ -222,9 +225,11 @@ mod imp {
 
 	/// The connection to the relay this one replaces.
 	struct Predecessor {
-		stream: UnixStream,
+		stream: Arc<UnixStream>,
 		/// This relay's end of the link, until [`Handoff::link`] runs it.
 		link: Option<UnixStream>,
+		/// Closes once the link brought the predecessor's routes here, or ended without them.
+		linking: Option<oneshot::Receiver<()>>,
 	}
 
 	/// The sockets a starting relay binds or takes over, and the copies it keeps to
@@ -298,7 +303,11 @@ mod imp {
 				sockets = ?sockets.inherited.keys().collect::<Vec<_>>(),
 				"taking over from the relay already serving"
 			);
-			sockets.predecessor = Some(Predecessor { stream, link });
+			sockets.predecessor = Some(Predecessor {
+				stream: Arc::new(stream),
+				link,
+				linking: None,
+			});
 			Ok(sockets)
 		}
 
@@ -594,7 +603,11 @@ mod imp {
 				return;
 			};
 			match predecessor.link.take() {
-				Some(link) => spawn_link(&mut self.links, cluster, link, Beside::Predecessor),
+				Some(link) => {
+					let (linking, linked) = oneshot::channel();
+					predecessor.linking = Some(linked);
+					spawn_link(&mut self.links, cluster, link, Beside::Predecessor, Some(linking));
+				}
 				None => tracing::warn!(
 					"the relay this one replaces sent no handoff link; sessions that stay on it may lose the cluster"
 				),
@@ -613,17 +626,39 @@ mod imp {
 
 		/// Tell the relay this one replaces that this one serves, so it stops
 		/// accepting and drains. A no-op without one.
-		pub(crate) async fn took(&self) {
-			let Some(predecessor) = &self.predecessor else {
-				return;
+		///
+		/// Its cluster peers move here as it drains, and one that found the routes of the
+		/// sessions staying there missing would cut off whoever reads them. So this waits for
+		/// the link to bring them, for up to `drain_timeout`, unless `shutdown` starts first.
+		pub(crate) fn took(&mut self, mut shutdown: crate::shutdown::Observer) -> BoxFuture<'static, ()> {
+			let Some(predecessor) = &mut self.predecessor else {
+				return std::future::ready(()).boxed();
 			};
-			// A predecessor gone already is noticed as the connection's end.
-			match send(&predecessor.stream, &[TOOK], &[]).await {
-				Ok(()) => tracing::info!(
-					"serving beside the relay this one replaces; it will drain once its stream listeners stop"
-				),
-				Err(err) => tracing::warn!(%err, "the relay this one replaces is gone"),
+			let stream = predecessor.stream.clone();
+			let linking = predecessor.linking.take();
+			async move {
+				if let Some(linking) = linking {
+					let window = shutdown.drain_timeout;
+					tokio::select! {
+						biased;
+						// Nothing is ever sent: the link drops its end.
+						_ = linking => {}
+						() = shutdown.started() => {}
+						() = kio::clock::sleep(window) => tracing::warn!(
+							?window,
+							"the relay this one replaces has not linked; sessions that stay on it may lose the cluster"
+						),
+					}
+				}
+				// A predecessor gone already is noticed as the connection's end.
+				match send(&stream, &[TOOK], &[]).await {
+					Ok(()) => tracing::info!(
+						"serving beside the relay this one replaces; it will drain once its stream listeners stop"
+					),
+					Err(err) => tracing::warn!(%err, "the relay this one replaces is gone"),
+				}
 			}
+			.boxed()
 		}
 
 		/// Steer this relay's generation, when it serves QUIC.
@@ -650,7 +685,7 @@ mod imp {
 			let control = tokio::net::UnixListener::from_std(self.control.try_clone()?)
 				.context("failed to serve the handoff socket")?;
 			let mut links = std::mem::take(&mut self.links);
-			let mut predecessor = self.predecessor.as_ref().map(|predecessor| &predecessor.stream);
+			let mut predecessor = self.predecessor.as_ref().map(|predecessor| &*predecessor.stream);
 			if predecessor.is_none() {
 				alone.take();
 			}
@@ -679,7 +714,7 @@ mod imp {
 					}
 					// Beside the others, so a successor that hangs holds up neither them nor the drain.
 					step = successor.next(), if !matches!(successor, Successor::Absent) => match step {
-						Step::Sent(Some(link)) => spawn_link(&mut links, &cluster, link, Beside::Successor),
+						Step::Sent(Some(link)) => spawn_link(&mut links, &cluster, link, Beside::Successor, None),
 						Step::Sent(None) => {}
 						Step::Took => {
 							handed.send_replace(true);
@@ -784,8 +819,14 @@ mod imp {
 	}
 
 	/// Run the link with the relay `beside` this one on a task of `links`.
-	fn spawn_link(links: &mut JoinSet<()>, cluster: &Cluster, stream: UnixStream, beside: Beside) {
-		links.spawn(crate::task::boxed(cluster.clone().link_beside(stream, beside)));
+	fn spawn_link(
+		links: &mut JoinSet<()>,
+		cluster: &Cluster,
+		stream: UnixStream,
+		beside: Beside,
+		linking: Option<oneshot::Sender<()>>,
+	) {
+		links.spawn(crate::task::boxed(cluster.clone().link_beside(stream, beside, linking)));
 	}
 
 	/// Prefix `body` with its big-endian length.
@@ -978,7 +1019,7 @@ mod imp {
 			match *self {}
 		}
 
-		pub(crate) async fn took(&self) {
+		pub(crate) fn took(&mut self, _shutdown: crate::shutdown::Observer) -> futures::future::BoxFuture<'static, ()> {
 			match *self {}
 		}
 

@@ -786,9 +786,8 @@ impl Relay {
 		// After the last step that can fail, since a handler outlives a
 		// failed `run`, and before anything accepts a session a signal would kill
 		// without a GOAWAY.
-		// Nothing awaits from here to the drain below but the note to the relay this
-		// one replaces, so a signal caught in between starts the drain at its first
-		// poll, as one just after READY would.
+		// Nothing awaits from here to the drain below, so a signal caught in between
+		// starts the drain at its first poll, as one just after READY would.
 		let mut handlers = signals.then(shutdown::Signals::new).transpose()?;
 		// Before READY too, which is when a stand-in starts passing SIGUSR2 on.
 		#[cfg(unix)]
@@ -806,13 +805,12 @@ impl Relay {
 		}
 
 		// An embedder that already stopped the relay gets a drain, not a READY.
+		let mut took = None;
 		if shutdown.deadline().is_none() {
-			// The relay this one replaces stops accepting and drains, so READY means
-			// this one serves in its place. Its stream and web listeners are this
-			// relay's too, and queue what arrives until the loops below accept.
-			if let Some(handoff) = handoff.as_ref() {
-				handoff.took().await;
-			}
+			// The relay this one replaces stops accepting and drains once this one has its
+			// routes, which READY does not wait for: this one serves already. The other's
+			// stream and web listeners are this relay's too, so either may accept until then.
+			took = handoff.as_mut().map(|handoff| handoff.took(shutdown.clone()));
 			ready.send_replace(Startup::Serving);
 
 			#[cfg(unix)]
@@ -981,7 +979,13 @@ impl Relay {
 			Err(err) = quic_workers => Err(err).context("QUIC workers failed"),
 			err = uring_failed => Err(err).context("io_uring QUIC workers failed"),
 			Err(err) = jemalloc => Err(err).context("jemalloc profiler failed"),
-			() = drain(shutdown_trigger, shutdown.clone(), handlers.as_mut()) => Ok(()),
+			// Joined, so a relay stopped as soon as it is READY still has the one it replaces drain.
+			_ = async {
+				tokio::join!(
+					drain(shutdown_trigger, shutdown.clone(), handlers.as_mut()),
+					futures::future::OptionFuture::from(took),
+				)
+			} => Ok(()),
 			else => Ok(()),
 		};
 

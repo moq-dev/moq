@@ -195,8 +195,8 @@ async fn taking_the_sockets_does_not_drain_before_streams_stop() {
 			let mut new = Sockets::open(&config).await.unwrap();
 			let inherited = new.tcp(Role::Tcp, addr).unwrap().unwrap();
 			assert_eq!(listener.tcp_local_addr().unwrap(), inherited.local_addr().unwrap());
-			let new = new.finish().unwrap().unwrap();
-			new.took().await;
+			let mut new = new.finish().unwrap().unwrap();
+			new.took(Observer::disabled()).await;
 			super::handed_set(stop).await;
 			// On this current-thread runtime the accept task cannot finish aborting
 			// until we yield. Hold the join pending and check for premature GOAWAY.
