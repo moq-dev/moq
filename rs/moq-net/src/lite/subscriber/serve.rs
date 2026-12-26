@@ -1466,6 +1466,9 @@ impl ServeLoop {
 		// Where the live feed starts so far: the lowest start the demand's ranges report.
 		let served = active.feed_start().and_then(|(start, _)| start);
 		active.started = Some(served);
+		// One answered while another waits already serves every group from its start on, so the cache
+		// has no gap after it.
+		let served = served.into_iter().chain(active.fed_from()).min();
 		// Before the copy goes live, since a reader's live join resolves only then: where the
 		// publisher placed it, rather than at whichever group landed first.
 		if moved {

@@ -163,7 +163,8 @@ impl Unstarted {
 	/// past its live join is served the history the source still keeps, and one in which no group
 	/// will start has none. Elsewhere, a time lookup or a range a copy placed as its upstream answered starts
 	/// where it was placed; one reaching back there starts where the copy's feed does, once the
-	/// copy knows; and any other starts no earlier than delivery.
+	/// copy knows, but not below a time no group contains, as a start there would name the group
+	/// that does; and any other starts no earlier than delivery.
 	pub(super) fn start(
 		&self,
 		track: &mut track::Subscriber,
@@ -203,7 +204,9 @@ impl Unstarted {
 			},
 			_ if resolved.floored && (self.history() || matches!(placer, Placer::Upstream(_))) => Some(resolved.start),
 			Placer::Upstream(feed) => match feed {
-				Poll::Ready(source) => Some(resolved.start.max(source.unwrap_or(from))),
+				Poll::Ready(source) => Some(self.reach(resolved).max(source.unwrap_or(from))),
+				// Delivery starts where another range asked, which says nothing of one from the oldest group.
+				Poll::Pending if finished && self.oldest => Some(resolved.start),
 				Poll::Pending if finished => Some(resolved.start.max(from)),
 				Poll::Pending => return Poll::Pending,
 			},
@@ -2338,8 +2341,9 @@ impl TrackRun {
 		Ok(())
 	}
 
-	/// Resolve a start no group resolved: the lowest range start the cursor resolves, or
-	/// the explicit pre-07 floor. Without either, wait unless the caller supplies a fallback.
+	/// Resolve a start no group resolved: the lowest range start the cursor resolves, `floor` once
+	/// every range is placed with no group there, or the explicit pre-07 floor. Without any, wait
+	/// unless the caller supplies a fallback.
 	/// As in [`Self::start`], never start above a group lite-07 already served.
 	fn resolve_held(
 		&mut self,
@@ -2353,8 +2357,13 @@ impl TrackRun {
 				let starts = self.starts(floor, ..);
 				// An unplaced range could start below every one answered now.
 				let partial = fallback.is_none() && starts.len() < self.answer.waiting();
-				let first = starts.into_iter().filter_map(|(_, start)| start).min();
-				first.map(|start| if partial { floor } else { start })
+				// Every range placed with no group there is an answer too, which no group follows.
+				let empty = !partial && !starts.is_empty();
+				match starts.into_iter().filter_map(|(_, start)| start).min() {
+					Some(start) if !partial => Some(start),
+					Some(_) => Some(floor),
+					None => empty.then_some(floor),
+				}
 			}
 			false => self.requested.start().map(|start| start.max(floor)),
 		};

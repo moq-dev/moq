@@ -962,6 +962,15 @@ fn framed(producer: &Producer, key: u64, frames: usize) -> group::Producer {
 	group
 }
 
+/// Group `key`, open with one frame presenting at that millisecond.
+#[cfg(feature = "async")]
+fn framed_at(producer: &Producer, key: u64) -> group::Producer {
+	let mut group = producer.create_empty(group::Info { start: key }).unwrap();
+	let frame = Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]);
+	group.write_frame(frame).unwrap();
+	group
+}
+
 /// Every group a reader hands out with the frame indices it reads, until one would block.
 /// What an ordered read returns until it ends, as `group 2` or `gap 1..2 (error)`.
 #[cfg(feature = "async")]
@@ -20387,6 +20396,105 @@ fn a_dropped_lookup_places_the_time_by_the_group_below_its_floor() {
 			Some(1400),
 			"evicted: {evicted}"
 		);
+	}
+}
+
+/// A lookup whose group turns out never to exist asks for its time again rather than fail the
+/// read, and starts wherever the second answer says.
+#[test]
+#[cfg(feature = "async")]
+fn a_lookup_asks_again_once_its_group_is_retracted() {
+	for (lower, start, read) in [(false, 1700, vec![3000]), (true, 500, vec![500, 3000])] {
+		let producer = track_producer("test", Info::timed());
+		let dynamic = producer.requests();
+		framed_at(&producer, 3000).finish().unwrap();
+		let mut subscriber = producer.subscribe(
+			replay()
+				.with_ranges([Range {
+					start: crate::track::Start::Time(1700),
+					end: None,
+					..Default::default()
+				}])
+				.ordered(Order::Ascending),
+		);
+		let waiter = kio::Waiter::noop();
+		let ask = |subscriber: &mut Subscriber| {
+			assert_eq!(drain_groups(subscriber), Vec::<u64>::new());
+			let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
+				panic!("the time start asks for its group");
+			};
+			assert_eq!((fill.start().group, fill.floor()), (1700, 0));
+			fill
+		};
+		let fill = ask(&mut subscriber);
+		let open = fill.accept(1000, None).unwrap().expect("a fresh group");
+		drop(fill);
+		assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new(), "1000 may end before 1700");
+		open.skip();
+
+		let fill = ask(&mut subscriber);
+		match lower {
+			true => {
+				let mut group = fill.accept(500, None).unwrap().expect("a fresh group");
+				let frame = Frame::new(Timestamp::from_millis(500).unwrap(), &b"x"[..]);
+				group.write_frame(frame).unwrap();
+				drop(group.finish_at(1800).unwrap());
+			}
+			false => fill.drop_groups(fill.floor()..fill.end()),
+		}
+		drop(fill);
+		assert_eq!(drain_groups(&mut subscriber), read, "lower: {lower}");
+		assert_eq!(
+			subscriber.resolved_range(0).map(|resolved| resolved.start),
+			Some(start),
+			"lower: {lower}"
+		);
+	}
+}
+
+/// A group its upstream named for a time while open no longer places it once it ends short of the
+/// time: the range starts past its span, as a fresh answer would say.
+#[test]
+#[cfg(feature = "async")]
+fn an_answered_group_that_ended_short_places_no_time() {
+	let producer = track_producer("test", Info::timed());
+	producer.received();
+	producer.anchored();
+	let open = framed_at(&producer, 1000);
+	producer.time_starts([(1700, Some(1000))]);
+	let from = || {
+		producer
+			.subscribe(replay().with_ranges([Range::from(Start::Time(1700))]))
+			.resolved_range(0)
+			.map(|resolved| resolved.start)
+	};
+	assert_eq!(from(), Some(1000), "1000 contains the time while open");
+	drop(open.finish_at(1400).unwrap());
+	assert_eq!(from(), Some(1400), "1000 ended before the time");
+}
+
+/// A copy whose upstream names its newest group, then gives it up, waits for nothing to show it:
+/// its readers take what it holds.
+#[test]
+#[cfg(feature = "async")]
+fn an_answered_edge_given_up_shows_the_cache() {
+	type GiveUp = fn(&Producer);
+	let ways: [GiveUp; 4] = [
+		|producer| drop(producer.skip_received(2..3)),
+		|producer| producer.drop_received(2..3, Vec::new()),
+		|producer| drop(producer.give_up(2..3, Hole::Drop)),
+		|producer| drop(producer.give_up(2..3, Hole::superseded())),
+	];
+	for give_up in ways {
+		let mut producer = track_producer("test", None);
+		producer.received();
+		framed(&producer, 0, 1).finish().unwrap();
+		producer.set_idle();
+		producer.set_live(Some(Position::group(2)), Some(false), None).unwrap();
+		let mut reader = producer.subscribe(Subscription::default().with_range(0..).with_max(None));
+		assert_eq!(read_now(&mut reader, false), None, "2 is still to come");
+		give_up(&producer);
+		assert_eq!(read_now(&mut reader, false), Some(Some(0)));
 	}
 }
 

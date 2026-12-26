@@ -1525,6 +1525,8 @@ function containingReceived(
 	)
 		return { at: reached(below, time, wholeAt(producer, below)) };
 	const reported = timeStartContaining(starts.get(time), time);
+	// The group it names may have ended short of the time since.
+	if (typeof reported === "object") return { at: reached(reported.at, time, wholeAt(producer, reported.at)) };
 	if (reported !== undefined) return reported;
 	if (below === undefined && drops.skipsCover(0n, time + 1n)) return "before";
 	return "unknown";
@@ -7363,6 +7365,15 @@ export class Subscriber {
 			}
 			this.#lookups.splice(this.#lookups.indexOf(lookup), 1);
 			leaveLook(lookup.stage);
+			// The group placing it was retracted, so it holds no time and one below may: ask again. A
+			// skipped group is never made again, so each asks past another retraction.
+			if (start instanceof Error && lookup.stage.kind === "placing") {
+				const { key } = lookup.stage.probe;
+				if (this.#holdings().neverProduced?.(key, key + 1n)) {
+					again = true;
+					continue;
+				}
+			}
 			// Refused, or the group placing it aborted first: where the time falls is unknown, so the
 			// reads fail rather than guess from the cache. The ranges resolve afresh once they change,
 			// asking again.
