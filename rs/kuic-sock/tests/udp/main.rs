@@ -186,7 +186,11 @@ fn a_dual_stack_socket_reports_ipv4_senders_as_mapped() {
 		assert_eq!(meta.ecn, ping.ecn, "{bind}");
 		let expected = SocketAddr::from((mapped, peer.local_addr().unwrap().port()));
 		assert_eq!(meta.addr, expected, "{bind}");
-		assert!(meta.dst_ip.is_none_or(|ip| ip == mapped), "{bind}: {:?}", meta.dst_ip);
+		assert!(
+			meta.dst_ip.is_none_or(|ip| ip_to_v6_mapped(ip) == mapped),
+			"{bind}: {:?}",
+			meta.dst_ip
+		);
 
 		let reply = Transmit {
 			src_ip: meta.dst_ip,
