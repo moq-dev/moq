@@ -18,7 +18,7 @@ Verified locations on `origin/main` (note: `rs/moq-mux/src/container/rotation.rs
 - `rs/moq-mux/src/container/fmp4/mod.rs`: `synthesize_video_trak` (line 671) delegates to `build_video_trak` (line 957), which leaves `tkhd.matrix` at identity.
 - `rs/moq-hls/src/export/rendition.rs`: `normalize_video` (line 454), `Rendition.width` / `height` (lines 651-654), `Rendition::matches_video` (line 871), `Rendition::video` (line 1023), and `Rendition::muxer` (lines 2054-2059, calling `Muxer::video(config)?`).
 - `rs/moq-hls/src/export/renditions.rs`: `Producer::sync` (line 811) checks `rendition.matches_video(config)` (line 832) to retire and hand off reconfigured renditions and builds replacements with `Rendition::video` (line 870).
-- `rs/moq-hls/src/export/master.rs`: `VideoVariant` (lines 98-109) and `render_video` emitting `,RESOLUTION={width}x{height}` (lines 176-178), populated from `rs/moq-hls/src/export/mod.rs:614-620` and `rs/moq-hls/src/export/include.rs:202-208`.
+- `rs/moq-hls/src/export/master.rs`: `VideoVariant` (lines 98-109) and `render_video` emitting `,RESOLUTION={width}x{height}` (lines 176-178), populated from `rs/moq-hls/src/export/listing.rs` and `rs/moq-hls/src/export/include.rs:202-208`.
 - `rs/moq-mux/src/container/mp4/index.rs`: `pub struct Track` is already `#[non_exhaustive]` (lines 40-52); `declare` (lines 590-657) parses each `trak` and `Declared::present` (line 1027) constructs `Track`.
 
 Implementation steps:
@@ -29,7 +29,7 @@ Implementation steps:
 2. **Wire rotation through `moq-hls` export**:
    - Thread `catalog.video.rotation` (normalized to quarter turns) from `Producer::sync` (`rs/moq-hls/src/export/renditions.rs`) into `Rendition::video`, `Rendition::matches_video`, and `Rendition::muxer` (`rs/moq-hls/src/export/rendition.rs`).
    - Keep unrotated init segment bytes and URLs (`init.{hash}.mp4` and segment tags) unchanged. When live `catalog.video.rotation` changes, `matches_video` returns `false`, retiring the rendition and handing off to a replacement that builds a new `init.{hash}.mp4` with the updated `tkhd.matrix`.
-   - Swap `VideoVariant` `width` and `height` on quarter turns (`90` and `270` degrees) when building HLS master playlist variants (`rs/moq-hls/src/export/mod.rs:614-620` and `rs/moq-hls/src/export/include.rs:202-208`), leaving DASH `mpd::Representation` unchanged.
+   - Swap `VideoVariant` `width` and `height` on quarter turns (`90` and `270` degrees) when building HLS master playlist variants (`rs/moq-hls/src/export/listing.rs` and `rs/moq-hls/src/export/include.rs:202-208`), leaving DASH `mpd::Representation` unchanged.
 3. **Additive `mp4::Track::rotation`**: add `pub rotation: Option<f64>` to `#[non_exhaustive]` `mp4::Track` in `rs/moq-mux/src/container/mp4/index.rs`. Populate it in `declare` / `Declared::present` for video tracks using `#13159`'s `Rotation::from_matrix` (`None` for upright video and audio tracks; `Some(90.0 | 180.0 | 270.0)` for nonzero quarter turns; log the existing mirrored-matrix warning until [#13161](https://github.com/moq-dev/moq/issues/13161) carries `flip`).
 4. **Verify browser `tkhd` playback behavior**: before assuming browsers honor `tkhd.matrix` in fMP4 init segments over HLS/MSE, test rotated HLS playback in real browsers (hls.js in Chromium and Safari). Record observed behavior in PR validation and file a follow-up issue if a browser ignores `tkhd` rotation.
 

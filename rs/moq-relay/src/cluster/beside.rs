@@ -13,7 +13,7 @@ use moq_net::clock::Instant;
 use tokio::{net::UnixStream, sync::oneshot};
 use tracing::Instrument as _;
 
-use super::{Cluster, PeerLink, PeerScope};
+use super::{Cluster, PeerLink, peer::PeerScope};
 use crate::connection::Session;
 
 /// The relay at the far end of the link.

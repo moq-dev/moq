@@ -41,16 +41,20 @@
 
 #[cfg(test)]
 mod archive_tests;
+mod config;
 pub(crate) mod driver;
 #[cfg(any(test, feature = "_fuzz"))]
 pub(crate) mod fuzz;
 mod grid;
 pub(crate) mod include;
+mod listing;
 pub mod master;
 mod mpd;
 mod playlist;
 mod rendition;
 mod route;
+mod source;
+mod watch;
 
 pub mod renditions;
 pub mod segments;
@@ -59,8 +63,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Poll, ready};
 use std::time::Duration;
 
-use moq_mux::catalog::{self, Stream};
-use rand::RngExt;
+use moq_mux::catalog;
 
 /// `pts` in nanoseconds. Every timestamp the export places is scaled: a group whose first frame
 /// is [unscaled](moq_net::Timestamp::unscaled) is skipped before it reaches the grid.
@@ -90,6 +93,7 @@ pub(crate) fn span(pts: moq_net::Timestamp) -> Duration {
 	Duration::try_from(pts).expect("the export places only scaled timestamps")
 }
 
+pub use config::Config;
 pub use driver::Driver;
 #[cfg(all(test, feature = "server"))]
 pub(crate) use grid::RULES;
@@ -102,137 +106,9 @@ pub(crate) use rendition::Cutting;
 pub(crate) use rendition::Demand;
 pub use rendition::{Kind, Rendition, vod};
 pub use route::{Include, Resource, Route};
-
-/// Backoff bounds for the initial catalog subscription.
-///
-/// The usual failure is a publisher that has announced its broadcast but not yet written its
-/// catalog track, so this waits for external state rather than repeating a failed request.
-/// Escalating for that reason: a source that stays silent for an hour must not be polled four times
-/// a second for an hour.
-///
-/// Deliberately no give-up budget, and no attempt to judge which failures are worth waiting on. The
-/// broadcast closing is what ends the wait, and a relay-side broadcast outlives its publisher's
-/// session, so any deadline here is a window in which a publisher outage leaves the broadcaster
-/// permanently empty with nothing to recover it.
-const CATALOG_RETRY_MIN: Duration = Duration::from_millis(250);
-const CATALOG_RETRY_MAX: Duration = Duration::from_secs(5);
-
-/// One bound broadcast, stable across route changes that continue the same stream.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-#[non_exhaustive]
-pub struct Source {
-	/// Path relative to the resolving origin.
-	pub path: moq_net::Path,
-	/// Stream identity, absent for a standalone broadcast. Do not share anonymous cache entries.
-	pub identity: Option<moq_net::Identity>,
-}
-
-impl Source {
-	fn new(info: &moq_net::broadcast::Info) -> Self {
-		Self {
-			path: info.path.clone(),
-			identity: info.identity.clone(),
-		}
-	}
-}
-
-/// Distinct broadcasts supplying a resource, ordered by path and stream identity.
-///
-/// Masters and DASH manifests name the root catalog and the sources of visible variants.
-/// A media playlist names the owners of its listed segments and any reported sibling renditions,
-/// or its binding when ended without segments. Included resources also name the included catalog. A catalog-only
-/// init can name the catalog before its media resolves.
-///
-/// Share a cache entry only when [`is_shareable`](Self::is_shareable) and after authorizing
-/// the route and every source. Key playlists and manifests on the query too, since child
-/// URLs carry it. Omitted variants leave no trace here. Never serve a restricted viewer's
-/// filtered master or manifest to a viewer with broader grants.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
-pub struct Sources(std::collections::BTreeSet<Source>);
-
-impl Sources {
-	/// Number of distinct bindings.
-	pub fn len(&self) -> usize {
-		self.0.len()
-	}
-
-	/// Whether the resource has no known bindings.
-	pub fn is_empty(&self) -> bool {
-		self.0.is_empty()
-	}
-
-	/// Whether at least one source is known and all have stream identities.
-	/// Callers must still check authorization and variant visibility.
-	pub fn is_shareable(&self) -> bool {
-		!self.is_empty() && self.iter().all(|source| source.identity.is_some())
-	}
-
-	/// Distinct sources in path and identity order.
-	pub fn iter(&self) -> impl ExactSizeIterator<Item = &Source> {
-		self.0.iter()
-	}
-}
-
-impl IntoIterator for Sources {
-	type Item = Source;
-	type IntoIter = std::collections::btree_set::IntoIter<Source>;
-
-	fn into_iter(self) -> Self::IntoIter {
-		self.0.into_iter()
-	}
-}
-
-impl<'a> IntoIterator for &'a Sources {
-	type Item = &'a Source;
-	type IntoIter = std::collections::btree_set::Iter<'a, Source>;
-
-	fn into_iter(self) -> Self::IntoIter {
-		self.0.iter()
-	}
-}
-
-/// Export tuning shared across renditions.
-///
-/// Construct via [`Config::default`] and set the fields you need, so new options
-/// stay additive.
-#[derive(Clone, Debug)]
-#[non_exhaustive]
-pub struct Config {
-	/// Minimum duration of media listed in each rendition's playlist window. Older segments are
-	/// evicted once the remaining ones still cover this span. Past 256 segments they are evicted
-	/// however short they are. A track whose max age can't serve that much lists less, so no listed
-	/// segment expires, while a recording still keeps this much. Keep it within the publisher's own
-	/// cache retention, since a segment is fetched from there when it is first requested. It also
-	/// caps segment `Cache-Control: max-age`.
-	///
-	/// A durable archive gets the same window: a live playlist stays bounded however much its store
-	/// retains.
-	pub window: Duration,
-
-	/// The catalog to read for every broadcast, its includes too. `None` (the default) picks it
-	/// from each broadcast's name: MSF for a `.msf` suffix, else Hang. Only that catalog is ever
-	/// subscribed to.
-	pub catalog_format: Option<catalog::CatalogFormat>,
-
-	/// Number segments on the fallback interval while the catalog declares no `sync.interval`.
-	///
-	/// `None` (the default) lists no rendition until the catalog declares one, so every edge
-	/// serving a broadcast numbers its segments alike. Set it only for a single-writer or VOD export,
-	/// where no other edge has to agree. Declared or fallback, the first interval a broadcaster
-	/// numbers any rendition on, its own or an include's, is kept for its life. A zero interval
-	/// numbers no grid and is treated as unset.
-	pub fallback_interval: Option<Duration>,
-}
-
-impl Default for Config {
-	fn default() -> Self {
-		Self {
-			window: Duration::from_secs(16),
-			catalog_format: None,
-			fallback_interval: None,
-		}
-	}
-}
+pub use source::{Source, Sources};
+pub(crate) use watch::InitialCatalog;
+use watch::{Grid, Role, WatchCatalog};
 
 /// The catalog to read for `broadcast`: `format` when set, else the one its name's suffix names,
 /// else Hang.
@@ -318,17 +194,6 @@ impl Drop for Guard {
 			include.clear();
 		}
 	}
-}
-
-/// A catalog subscription handed from the server's cold-claim probe into [`WatchCatalog`], either
-/// already accepted or still opening at the probe deadline so publisher demand is not dropped.
-#[cfg_attr(
-	not(feature = "server"),
-	expect(dead_code, reason = "only `server` probes the catalog")
-)]
-pub(crate) enum InitialCatalog {
-	Subscribing(catalog::Subscribing<()>),
-	Ready(Box<catalog::Consumer<()>>),
 }
 
 impl Broadcaster {
@@ -562,35 +427,6 @@ impl Broadcaster {
 		self.renditions.get(kind, name)
 	}
 
-	/// The same visible renditions as the master, with URIs relative to the requesting
-	/// media playlist. An include nests three more directories below the master.
-	#[cfg(feature = "server")]
-	pub(crate) fn playlists(&self, query: Option<&str>, included: bool) -> Vec<(Arc<Rendition>, String)> {
-		let mut listed: Vec<_> = self
-			.renditions
-			.snapshot()
-			.into_iter()
-			.filter(|r| r.is_enabled() && r.is_advertised())
-			.map(|r| {
-				let uri = master::rendition_uri(&self.token, r.kind, &r.name, query);
-				(r, uri)
-			})
-			.collect();
-		if let Some(include) = &self.include {
-			listed.extend(
-				include
-					.playlists(&self.token, query, false)
-					.into_iter()
-					.map(|(r, uri, _)| (r, uri)),
-			);
-		}
-		let prefix = if included { "../../../../../../" } else { "../../../" };
-		for (_, uri) in &mut listed {
-			*uri = format!("{prefix}{}", master::quoted_string(uri));
-		}
-		listed
-	}
-
 	/// A cursor over rendition add/remove events, for a consumer that mirrors or records the
 	/// whole broadcast. It replays the current renditions, then yields changes, and returns
 	/// `Ok(None)` when the catalog finishes cleanly or another publisher takes over.
@@ -658,92 +494,6 @@ impl Broadcaster {
 		Ok(())
 	}
 
-	/// Where the media playlists of `range` of the recording start together, for
-	/// [`vod::Playlist::with_align`]: where the earliest segment of it any rendition recorded starts,
-	/// included ones too. `None` when none of them holds any of it, or one may still record more, so
-	/// players reload its playlist.
-	///
-	/// It reads the frame headers of each rendition around the first segment and the last, and no
-	/// media unless the rendition recorded a single group that declares no end. Bounding the wait is
-	/// the caller's policy.
-	pub async fn vod_start(&self, range: impl std::ops::RangeBounds<Duration>) -> Option<Duration> {
-		let mut listed: Vec<_> = self.listed(true).collect();
-		if let Some(include) = &self.include {
-			let included = include.playlists(&self.token, None, true).into_iter();
-			listed.extend(included.map(|(rendition, ..)| rendition));
-		}
-		let mut start = vod::Start::new(&listed, range);
-		kio::wait(|waiter| start.poll(waiter)).await
-	}
-
-	/// The own renditions the master lists, or those a range of the recording may hold.
-	fn listed(&self, recorded: bool) -> impl Iterator<Item = Arc<Rendition>> {
-		self.renditions.snapshot().into_iter().filter(move |rendition| {
-			// One disabled by now may have been enabled when it was recorded.
-			(rendition.is_enabled() || recorded) && (rendition.is_advertised() || recorded && rendition.is_recorded())
-		})
-	}
-
-	/// Render the multivariant (master) playlist from the current renditions.
-	///
-	/// `query` is an optional query string (without the leading `?`, e.g. `jwt=<token>`)
-	/// appended to every child media-playlist URL, so a credential the master was fetched
-	/// with propagates to the rendition playlists a stock player loads next. It is an
-	/// argument rather than a [`Config`] field because one broadcaster fans out to viewers
-	/// holding different tokens; a credential in `Config` would embed one viewer's in
-	/// another's playlist.
-	///
-	/// A broadcaster obtained from `Server` also lists include renditions from their
-	/// catalogs, starting their media only on request. `Broadcaster::new` exports the own
-	/// renditions only, so a recorder never demands includes.
-	///
-	/// Lists only enabled own renditions a player can start, i.e. ones listing at least one segment,
-	/// so an early render may list audio alone, or nothing at all. A disabled rendition (catalog `enabled: false`) is left out until
-	/// it re-enables, while its media playlist keeps serving.
-	pub fn master_playlist(&self, query: Option<&str>) -> String {
-		self.master_playlist_with_sources(query).0
-	}
-
-	/// [`master_playlist`](Self::master_playlist) with the catalogs and media its variants use.
-	pub(crate) fn master_playlist_with_sources(&self, query: Option<&str>) -> (String, Sources) {
-		let (video, audio, sources) = self.variants(query, false);
-		(master::render_live(&video, &audio), sources)
-	}
-
-	/// The variants [`master_playlist`](Self::master_playlist) lists and their sources, or those a
-	/// range of the recording may hold.
-	pub(crate) fn variants(
-		&self,
-		query: Option<&str>,
-		recorded: bool,
-	) -> (Vec<master::VideoVariant>, Vec<master::LiveAudio>, Sources) {
-		let mut sources = Sources([Source::new(self.broadcast.info())].into());
-		let mut video = Vec::new();
-		let mut audio = Vec::new();
-		for rendition in self.listed(recorded) {
-			rendition.add_sources(&mut sources);
-			match rendition.kind {
-				Kind::Video => video.push(master::VideoVariant {
-					uri: master::rendition_uri(&self.token, Kind::Video, &rendition.name, query),
-					bandwidth: rendition.bandwidth(),
-					width: rendition.width,
-					height: rendition.height,
-					codec: rendition.codec.clone(),
-				}),
-				Kind::Audio => audio.push(rendition.audio_variant(
-					master::rendition_uri(&self.token, Kind::Audio, &rendition.name, query),
-					None,
-				)),
-			}
-		}
-		if let Some(include) = &self.include {
-			let (extra_video, extra_audio) = include.variants(&self.token, query, recorded, &mut sources);
-			video.extend(extra_video);
-			audio.extend(extra_audio);
-		}
-		(video, audio, sources)
-	}
-
 	/// The include rendition `at` names, once the catalog is read.
 	#[cfg(feature = "server")]
 	#[kio::wrapper]
@@ -761,149 +511,6 @@ impl Broadcaster {
 		}
 	}
 
-	/// Render the DASH manifest (MPD) from the current renditions' segments, or `None` while nothing is listable yet (every `SegmentTimeline`
-	/// would be empty, which players reject).
-	///
-	/// Live broadcasts render a `dynamic` presentation anchored at the catalog's declared
-	/// wall clock (or, absent one, at an anchor estimated from the first segment's arrival); a
-	/// finished broadcast renders `static`. `query` propagates to every child URL exactly as
-	/// in [`master_playlist`](Self::master_playlist).
-	///
-	/// A disabled rendition is left out, as in the master playlist. Each representation names
-	/// its init by a hash of the bytes, so a rendition is left out until its init is known. An
-	/// inline-parameter-set codec only learns it from media, so rendering starts building each
-	/// missing init in the background and a later render lists that rendition; no render waits
-	/// on one.
-	///
-	/// Fails with [`CatalogFailed`](crate::Error::CatalogFailed) once the catalog failed, rather
-	/// than turning a truncated presentation `static`. A rendition whose own media track failed is
-	/// left out instead, and its [`Rendition`] listings fail.
-	pub fn manifest(&self, query: Option<&str>) -> crate::Result<Option<String>> {
-		Ok(self.manifest_with_sources(query)?.map(|(body, _)| body))
-	}
-
-	/// The manifest and the bindings of representations with a rendered timeline.
-	pub(crate) fn manifest_with_sources(&self, query: Option<&str>) -> crate::Result<Option<(String, Sources)>> {
-		let mut sources = Sources([Source::new(self.broadcast.info())].into());
-		if let Some(err) = self.renditions.failure() {
-			return Err(err);
-		}
-		let mut video = Vec::new();
-		let mut audio = Vec::new();
-		let mut availability_start = None;
-		// A failure left out of the listing, answered if no other rendition lists, now or once
-		// its init is built.
-		let mut skipped = None;
-		let mut listable = false;
-		// An enabled rendition whose init is still building, which a later render lists.
-		let mut pending = false;
-		for rendition in self.renditions.snapshot() {
-			// Every rendition shares the catalog's one root clock, so any of them can
-			// supply the declared wall anchor.
-			if availability_start.is_none() {
-				availability_start = rendition.wall_clock(moq_net::Timestamp::ZERO);
-			}
-			if !rendition.is_enabled() || rendition.is_minted() {
-				continue;
-			}
-			// Without its init there is nothing to name in `initialization`, so it is left out
-			// of this render.
-			rendition.start_init();
-			pending |= rendition.init_pending();
-			let representation = match rendition.representation() {
-				Ok(representation) => {
-					listable = true;
-					representation
-				}
-				// Its own playlist answers the error, while its siblings stay listed.
-				Err(err) if rendition.failed_alone() => {
-					skipped.get_or_insert(err);
-					continue;
-				}
-				Err(err) => return Err(err),
-			};
-			// The MPD renderer omits empty timelines, even when their init is ready.
-			if representation.as_ref().is_some_and(|rep| !rep.segments.is_empty()) {
-				rendition.add_sources(&mut sources);
-			}
-			match rendition.kind {
-				Kind::Video => video.extend(representation),
-				Kind::Audio => audio.extend(representation),
-			}
-		}
-
-		if let (false, Some(err)) = (listable, skipped) {
-			return Err(err);
-		}
-		let representations = || video.iter().chain(&audio);
-		if representations().all(|rep| rep.segments.is_empty()) {
-			return Ok(None);
-		}
-		// Static only once every representation is final and no init is still building, so
-		// neither a listed nor a pending rendition stops being refreshed early.
-		let finished = !pending && representations().all(|rep| rep.ended);
-		if !finished {
-			// A dynamic presentation needs pts 0 anchored to the wall clock. The fallback is
-			// set whenever a segment has been listed.
-			availability_start = availability_start.or_else(|| self.renditions.anchor());
-			if availability_start.is_none() {
-				return Ok(None);
-			}
-		}
-
-		// Every representation shares one depth, so advertise what the shortest live one still lists.
-		let window = representations()
-			.filter(|rep| !rep.ended && !rep.segments.is_empty())
-			.map(|rep| rep.depth)
-			.min()
-			.unwrap_or_else(|| self.renditions.window());
-		let body = mpd::render_manifest(
-			&mpd::Manifest {
-				identity: self.token.clone(),
-				availability_start,
-				publish: self.clock.wall(),
-				window,
-				finished,
-				video,
-				audio,
-			},
-			query,
-		);
-		Ok(Some((body, sources)))
-	}
-
-	/// Build video inits until one enabled video rendition is listable, or none is left that
-	/// could be. A DASH player picks its adaptation sets from the first manifest it loads, so that
-	/// one must not lack video only because no init was built yet, while any one built init is
-	/// enough to render at once. Bounding the wait is the caller's policy.
-	#[cfg_attr(
-		not(feature = "server"),
-		expect(dead_code, reason = "only the `server` feature uses it")
-	)]
-	#[cfg_attr(any(test, feature = "server"), kio::wrapper)]
-	pub(crate) fn poll_video_init(&self, waiter: &kio::Waiter) -> Poll<()> {
-		self.renditions.poll_video_init(waiter)
-	}
-
-	/// Resolve once the broadcast has something the DASH manifest lists (its first complete
-	/// segment, or an already-ended track); a reconfigured rendition's predecessor's segments
-	/// don't count. Renditions start their segments together, so the readiness of the first
-	/// rendition that can be served stands in for the broadcast's. Bounding the wait is the caller's policy.
-	#[cfg_attr(
-		not(feature = "server"),
-		expect(dead_code, reason = "only the `server` feature uses it")
-	)]
-	pub(crate) async fn represented(&self) {
-		let renditions = self.renditions.snapshot();
-		kio::wait(
-			|waiter| match renditions.iter().find(|rendition| rendition.poll_servable(waiter)) {
-				Some(rendition) => rendition.poll_represented(waiter),
-				None => Poll::Ready(()),
-			},
-		)
-		.await;
-	}
-
 	#[cfg(any(feature = "server", test))]
 	pub(crate) fn replaced(&self) {
 		self._guard.replaced();
@@ -916,271 +523,6 @@ impl Broadcaster {
 	)]
 	pub(crate) fn is_empty(&self) -> bool {
 		self.renditions.is_empty()
-	}
-}
-
-/// What a catalog watcher reconciles besides its own rendition set.
-enum Role {
-	/// A root broadcast, following its catalog's includes when an HTTP server serves it, and
-	/// choosing the grid its renditions and includes segment on.
-	Root {
-		include: Option<Box<include::Producer>>,
-		grid: Grid,
-	},
-	/// A broadcast included in a root broadcast. Its renditions take the root catalog's
-	/// `sync`, so they share the root's timeline and grid whatever the include declares.
-	Include {
-		root: kio::Consumer<hang::catalog::Timeline>,
-		grid: Grid,
-	},
-}
-
-/// The join interval a root broadcast and its includes number segments on (see
-/// [`Config::fallback_interval`]), shared by their catalog watchers so whichever numbers a
-/// rendition first pins it for all.
-#[derive(Clone)]
-struct Grid(Arc<Mutex<Interval>>);
-
-enum Interval {
-	/// Until a rendition is numbered: the root catalog's declared `sync.interval`, or the
-	/// fallback, if any, while it declares none.
-	Unpinned { fallback: Option<Duration> },
-	/// The interval a rendition was numbered on, for good. `warned` once a catalog declared
-	/// another, so a republish does not repeat the warning.
-	Pinned { interval: Duration, warned: bool },
-}
-
-impl Grid {
-	fn new(fallback: Option<Duration>) -> Self {
-		Self(Arc::new(Mutex::new(Interval::Unpinned {
-			fallback: fallback.filter(|interval| !interval.is_zero()),
-		})))
-	}
-
-	/// The interval to number segments on for a root catalog declaring `declared`.
-	fn resolve(&self, declared: Option<Duration>) -> Option<Duration> {
-		match &mut *self.0.lock().unwrap() {
-			Interval::Unpinned { fallback } => declared.or(*fallback),
-			Interval::Pinned { interval, warned } => {
-				if !*warned && declared.is_some_and(|declared| declared != *interval) {
-					*warned = true;
-					tracing::warn!(
-						?declared,
-						kept = ?interval,
-						"keeping the sync interval segments were numbered on"
-					);
-				}
-				Some(*interval)
-			}
-		}
-	}
-
-	/// Keep `interval` for good, since a rendition was numbered on it.
-	fn numbered(&self, interval: Option<Duration>) {
-		let mut state = self.0.lock().unwrap();
-		if let (Interval::Unpinned { .. }, Some(interval)) = (&*state, interval) {
-			*state = Interval::Pinned {
-				interval,
-				warned: false,
-			};
-		}
-	}
-}
-
-/// Follows a broadcast's catalog into its rendition set, as a driver task.
-struct WatchCatalog {
-	source: moq_mux::Source,
-	renditions: renditions::Producer,
-	role: Role,
-	/// The source's catalog broadcast, the one its token names and its source holds for good, so
-	/// the catalog, the media subscriptions, and the closed check all refer to it.
-	broadcast: moq_net::broadcast::Consumer,
-	/// The one catalog track it reads.
-	format: catalog::CatalogFormat,
-	/// The next retry's backoff, before jitter.
-	delay: Duration,
-	state: Watch,
-}
-
-enum Watch {
-	/// Waiting for the catalog subscription, or the failure it started with.
-	Subscribing(catalog::Subscribing<()>),
-	/// Waiting out a failed subscription's backoff, unless the broadcast closes first.
-	Backoff(kio::clock::Sleep),
-	Reading {
-		consumer: Box<catalog::Consumer<()>>,
-		/// An include's latest catalog, re-synced when the root's media changes.
-		latest: Option<catalog::hang::Catalog>,
-	},
-	/// The catalog ended having listed nothing here, as a publisher that drops its tracks before its
-	/// broadcast leaves a recording: looking for the last update that listed something.
-	Recalling {
-		history: Box<catalog::History>,
-		last: Option<catalog::hang::Catalog>,
-		budget: kio::coop::Budget,
-	},
-}
-
-impl WatchCatalog {
-	fn new(
-		source: moq_mux::Source,
-		broadcast: moq_net::broadcast::Consumer,
-		renditions: renditions::Producer,
-		role: Role,
-		format: catalog::CatalogFormat,
-		catalog: Option<InitialCatalog>,
-	) -> Self {
-		let _ = renditions.fanout().format.set(format);
-		let state = match catalog {
-			Some(InitialCatalog::Ready(consumer)) => Watch::Reading { consumer, latest: None },
-			Some(InitialCatalog::Subscribing(subscribing)) => Watch::Subscribing(subscribing),
-			None => Watch::Subscribing(catalog::Subscribing::new(&broadcast, format)),
-		};
-		Self {
-			source,
-			renditions,
-			role,
-			broadcast,
-			format,
-			delay: CATALOG_RETRY_MIN,
-			state,
-		}
-	}
-
-	/// The next catalog to sync, `Ok(None)` once the stream ends cleanly.
-	fn poll_catalog(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<catalog::hang::Catalog>>> {
-		let Watch::Reading { consumer, latest } = &mut self.state else {
-			unreachable!("reading the catalog");
-		};
-		if let Poll::Ready(next) = consumer.poll_next(waiter) {
-			return Poll::Ready(next.map(|next| next.map(|timed| timed.value)).map_err(|err| {
-				tracing::warn!(%err, "broadcast catalog stream ended with error");
-				err.into()
-			}));
-		}
-		if let (Role::Include { root, .. }, Some(catalog)) = (&self.role, &latest)
-			&& let Poll::Ready(Ok(())) = root.poll(waiter, |sync| match **sync != catalog.sync {
-				true => Poll::Ready(()),
-				false => Poll::Pending,
-			}) {
-			return Poll::Ready(Ok(latest.take()));
-		}
-		Poll::Pending
-	}
-
-	/// Reconcile the renditions with `catalog`.
-	fn sync(&mut self, mut catalog: catalog::hang::Catalog) {
-		let grid = match &self.role {
-			Role::Root { include, grid } => {
-				catalog.sync.interval = grid.resolve(catalog.sync.interval);
-				if let Some(include) = include {
-					include.sync(&self.source, &catalog);
-				}
-				grid
-			}
-			Role::Include { root, grid } => {
-				catalog.sync = *root.read();
-				grid
-			}
-		};
-		// A catalog that numbers nothing, such as one listing no media yet, leaves a later
-		// declaration free to take over.
-		if self.renditions.sync(&self.source, &catalog) {
-			grid.numbered(catalog.sync.interval);
-		}
-		if let (Role::Include { .. }, Watch::Reading { latest, .. }) = (&self.role, &mut self.state) {
-			*latest = Some(catalog);
-		}
-	}
-
-	/// Record the catalog's end in the renditions.
-	fn finish(&self, result: crate::Result<()>) {
-		let failed = result.is_err();
-		self.renditions.finish(result);
-		// The root catalog lists the includes: once it fails, stop following and advertising
-		// them too. A clean end freezes the final catalog, which keeps its entries, as the own
-		// renditions keep their final set.
-		if failed
-			&& let Role::Root {
-				include: Some(include), ..
-			} = &self.role
-		{
-			include.clear();
-		}
-	}
-}
-
-impl kio::Task for WatchCatalog {
-	type Output = ();
-
-	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
-		loop {
-			match &mut self.state {
-				Watch::Subscribing(subscribing) => {
-					self.state = match ready!(subscribing.poll_ok(waiter)) {
-						Ok(consumer) => Watch::Reading {
-							consumer: Box::new(consumer),
-							latest: None,
-						},
-						Err(err) => {
-							tracing::warn!(%err, "failed to subscribe to broadcast catalog, retrying");
-							let wait = self.delay.mul_f64(0.5 + kio::clock::rng().random::<f64>() / 2.0);
-							self.delay = (self.delay * 2).min(CATALOG_RETRY_MAX);
-							Watch::Backoff(kio::clock::sleep(wait))
-						}
-					};
-				}
-				Watch::Backoff(sleep) => {
-					if self.broadcast.poll_closed(waiter).is_ready() {
-						self.renditions.close();
-						return Poll::Ready(());
-					}
-					ready!(waiter.poll_future(std::pin::Pin::new(sleep)));
-					self.state = Watch::Subscribing(catalog::Subscribing::new(&self.broadcast, self.format));
-				}
-				Watch::Reading { .. } => match ready!(self.poll_catalog(waiter)) {
-					Ok(Some(catalog)) => self.sync(catalog),
-					Ok(None) if self.renditions.recall() => {
-						self.state = Watch::Recalling {
-							history: Box::new(catalog::History::new(&self.broadcast, self.format, None..None)),
-							last: None,
-							budget: kio::coop::Budget::new(32),
-						};
-					}
-					Ok(None) => {
-						self.finish(Ok(()));
-						return Poll::Ready(());
-					}
-					Err(err) => {
-						self.finish(Err(err));
-						return Poll::Ready(());
-					}
-				},
-				Watch::Recalling { history, last, budget } => {
-					ready!(budget.poll_yield(waiter));
-					match ready!(history.poll_next(waiter)) {
-						Ok(Some(update)) => {
-							let catalog = update.value;
-							// One naming includes this broadcast serves lists what they do.
-							let includes =
-								matches!(self.role, Role::Root { include: Some(_), .. }) && !catalog.include.is_empty();
-							if includes || !catalog.video.renditions.is_empty() || !catalog.audio.renditions.is_empty()
-							{
-								*last = Some(catalog);
-							}
-							continue;
-						}
-						Ok(None) => {}
-						Err(err) => tracing::debug!(%err, "an ended catalog's history can't be read"),
-					}
-					if let Some(catalog) = last.take() {
-						self.sync(catalog);
-					}
-					self.finish(Ok(()));
-					return Poll::Ready(());
-				}
-			}
-		}
 	}
 }
 

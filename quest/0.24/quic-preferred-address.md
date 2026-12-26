@@ -13,7 +13,7 @@ browsers.
 
 Found by [the QUIC Interop Runner quest](https://github.com/moq-dev/moq/pull/8708):
 kuic stores the preferred address's connection ID and reset token
-(`set_peer_params` in `rs/kuic/src/connection/mod.rs`) and never uses
+(`set_peer_params` in `rs/kuic/src/connection/handshake.rs`) and never uses
 them, while the `listen.rs` docs claimed this crate migrates.
 
 - After handshake confirmation, if the peer sent a preferred address of the

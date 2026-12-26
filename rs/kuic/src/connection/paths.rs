@@ -8,11 +8,12 @@ use std::{
 use tracing::trace;
 
 use super::{
-	CongestionLimit, PathStats,
+	PathStats,
 	mtud::MtuDiscovery,
 	route::Route,
 	spaces::{NumberSpace, PacketNumberFilter, PathFrames, SentPacket, Spaces},
 	timer::{PathTimer, PathTimerTable},
+	transmit::CongestionLimit,
 };
 use crate::{
 	ConnectionId, Duration, Instant, MIN_INITIAL_SIZE, TIMER_GRANULARITY, congestion, frame, packet::SpaceId,

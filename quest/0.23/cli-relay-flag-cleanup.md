@@ -43,7 +43,7 @@ Steps:
        `rs/moq-relay/src/stats.rs:64-71,134-135`,
        `rs/moq-relay/src/runtime.rs:41-42,53-59`,
        `rs/moq-relay/src/handoff.rs:70-78`,
-       `rs/moq-relay/src/cluster.rs:1106-1113,1207-1214`).
+       `rs/moq-relay/src/cluster/config.rs`).
     3. Plain `bool` without `bool_value` rejecting `=true`/`=false`
        (`rs/moq-cli/src/args.rs:851,984,1001,1313,1318,1420,1444`,
        `rs/moq-cli/src/fetch.rs:29`, `rs/moq-cli/src/announced.rs:21`, etc.).

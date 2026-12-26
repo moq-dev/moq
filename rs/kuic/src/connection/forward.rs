@@ -951,7 +951,7 @@ impl Connection {
 	}
 
 	/// The stateless reset token path `id` expects from the peer
-	pub(crate) fn reset_token(&self, id: crate::path::Id) -> Option<ResetToken> {
+	pub(crate) fn reset_token(&self, id: crate::path::Id) -> Option<crate::token::ResetToken> {
 		route!(&self.inner, c => c.reset_token(id))
 	}
 

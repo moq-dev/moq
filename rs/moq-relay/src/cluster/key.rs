@@ -16,7 +16,7 @@ impl PeerKey {
 	/// one relay gets two keys and is dialed twice. A peer that does not parse as
 	/// a URL keys on its raw string, minus any query, fragment, or userinfo.
 	pub(crate) fn canonicalize(peer: &str) -> Self {
-		let Ok(mut url) = super::peer_url(peer) else {
+		let Ok(mut url) = super::peer::peer_url(peer) else {
 			return Self(redact(peer));
 		};
 		normalize(&mut url);

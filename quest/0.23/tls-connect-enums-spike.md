@@ -25,7 +25,7 @@ Steps:
    - Keep a flat CLI/TOML struct (e.g., `tls::ConnectConfig` / `cli::TlsConnect`) carrying the exact existing `usage` + `serde` flat fields (`--connect-tls-*`) with `TryInto<tls::Connect>` validation at the CLI/TOML parse boundary (deleting `#[usage(skip)] #[serde(skip)]` programmatic fields from the CLI/TOML struct!).
 2. **Migrate workspace callers (`moq-tokio`, `moq-uring`, `moq-relay`, `moq-cli`, `moq-rtmp`, `moq-ffi`)**:
    - Verify CLI flags and TOML parsing remain 100% backwards compatible (existing CLI/TOML tests pass unchanged).
-   - Simplify programmatic callers (`moq-relay/src/http_client.rs`, `moq-relay/src/cluster.rs`, `moq-rtmp/src/dial.rs`, tests) to construct `Trust` / `ClientIdentity` directly.
+   - Simplify programmatic callers (`moq-relay/src/http_client.rs`, `moq-relay/src/cluster/remote.rs`, `moq-rtmp/src/dial.rs`, tests) to construct `Trust` / `ClientIdentity` directly.
 3. **Verify**: run `just check` across the Rust workspace (and `just test interop --all` if `moq-ffi` changes).
 4. **Post-implementation evaluation (required before merging)**:
    - Report in the draft PR: net LOC delta, before/after diffs for both CLI/TOML parsing and programmatic Rust callers, whether separating `ConnectConfig` from `Connect` adds unwanted boilerplate or cleanly mirrors `relay-programmatic-builder.md`, and whether any hot-reload behavior (`ReloadTrigger`) complicates `Trust`/`ClientIdentity`.

@@ -12,7 +12,7 @@ Decided 2026-12-25 (maintainer, `/quest-plan` backlog reconciliation & dep trims
 
 Verified state on `main`:
 - `rs/moq-tokio/Cargo.toml:18,71,78`: `default = ["env-filter", "toml", "watch"]`, while `mdns-sd` and `reqwest` are unconditional dependencies (root `Cargo.toml:166` sets `default-features = false` on `moq-tokio`).
-- `rs/moq-tokio/src/lib.rs:44` exposes `pub mod mdns;` (`rs/moq-tokio/src/mdns.rs` is the sole user of `mdns-sd`). Within this workspace, `rs/moq-relay/src/cluster.rs:552,1323,3440,4082` actively uses `moq_tokio::mdns` for `[cluster.lan]` / `moq --cluster-lan`; other workspace crates (`moq-ffi`, `libmoq`, `moq-rtsp`, `moq-srt`, `moq-webrtc`, `moq-gst`, `moq-boy`) do not.
+- `rs/moq-tokio/src/lib.rs:44` exposes `pub mod mdns;` (`rs/moq-tokio/src/mdns.rs` is the sole user of `mdns-sd`). Within this workspace, `rs/moq-relay/src/cluster/{config,dial,sources}.rs` actively uses `moq_tokio::mdns` for `[cluster.lan]` / `moq --cluster-lan`; other workspace crates (`moq-ffi`, `libmoq`, `moq-rtsp`, `moq-srt`, `moq-webrtc`, `moq-gst`, `moq-boy`) do not.
 - `rs/moq-tokio/src/quic/backend.rs:39-79,772-795`: `fetch_fingerprint` is the sole user of `reqwest`, invoked only for `http://` dev certificate fingerprint bootstrap. Within this workspace, `moq-ffi` (`test/interop/interop.sh:1019`, `demo/carla/sim/moq_carla_sim/main.py:38`, and prebuilt SDK clients dialing local `http://localhost:4443` dev relays), `moq-relay` (`test/drain/run.sh:99` `--cluster-connect http://...`), `moq-cli`, and `moq-interop` actively use `http://` dials.
 
 Steps:

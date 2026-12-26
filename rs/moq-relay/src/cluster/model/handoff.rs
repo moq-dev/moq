@@ -1,7 +1,7 @@
 //! Rotate the dial's token over a live simulated peer. Race shutdown with
 //! replacement SETUP and with retirement of the predecessor.
 use crate::{
-	cluster::{Cluster, Credential, DialTarget},
+	cluster::{Cluster, DialTarget, token::Credential},
 	shutdown::Observer,
 	sim,
 };

@@ -5,9 +5,12 @@ use std::{
 	collections::{BTreeMap, HashMap},
 	net::{IpAddr, Ipv4Addr, SocketAddr},
 	sync::{Arc, Mutex},
+	task::Poll,
+	time::Duration,
 };
 
 use bytes::Bytes;
+use futures::FutureExt as _;
 use kio::clock::sim;
 use kixel_net::{
 	Path, Prefix, Prefixes,
@@ -23,6 +26,7 @@ use kixel_net::{
 use moq_auth::lease;
 use moq_tokio::quic::driver::sim::Network;
 
+use super::token::Credential;
 use super::*;
 use crate::{
 	Connection,
