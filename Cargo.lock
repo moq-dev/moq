@@ -4415,7 +4415,6 @@ dependencies = [
  "moq-net",
  "moq-tokio",
  "rand 0.10.5",
- "rind-rustls",
  "rustls",
  "socket2 0.6.7",
  "swole",

@@ -19,9 +19,9 @@ Guidance:
    - Update `Wire::owes` and `Wire::write` to drain `Io`'s queued outgoing slices with vectored writes (`AsyncWriteExt::write_vectored` / `poll_write_vectored`) and call `io.sent(n)` with the exact byte count written so partial writes and dropped futures remain cancel-safe (never losing or repeating bytes). Both shipped production transports (plain TCP and RTMPS/TLS) are vectored; custom non-vectored embedder `Stream` implementations still work cancel-safely through tokio's default `poll_write_vectored` without adding a separate coalescing scratch-buffer path.
    - Preserve `Wire::flush` (`unflushed` tracking and `io::ErrorKind::WriteZero` handling).
 4. **Tests**:
-   - Update tests inspecting `io.outgoing()` (`rs/moq-rtmp/src/server.rs:2066,2316,3798` and `rs/moq-rtmp/src/wire/test.rs:143`) to the new `Io` TX slice API.
+   - Update tests inspecting `io.outgoing()` (`rs/moq-rtmp/src/server/test/{ingest,play,published}.rs` and `rs/moq-rtmp/src/wire/test.rs:143`) to the new `Io` TX slice API.
    - Add tests on `Conn` confirming both `Plain` (`TcpStream`) and `Tls` (`TlsStream`) report `is_write_vectored() == true` and dispatch vectored writes.
-   - Add or extend tests in `rs/moq-rtmp/src/wire/test.rs` and `rs/moq-rtmp/src/server.rs` covering partial writes and mid-write cancellation across multi-slice chunk boundaries, verifying identical wire bytes and no lost or repeated bytes.
+   - Add or extend tests in `rs/moq-rtmp/src/wire/test.rs` and `rs/moq-rtmp/src/server/test/published.rs` covering partial writes and mid-write cancellation across multi-slice chunk boundaries, verifying identical wire bytes and no lost or repeated bytes.
 
 Public API: none (`kodecs-rtmp` stays internal to `moq-rtmp`). Wire: none.
 

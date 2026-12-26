@@ -19871,10 +19871,6 @@ rec {
             packageId = "moq-tokio";
           }
           {
-            name = "rind-rustls";
-            packageId = "rind-rustls";
-          }
-          {
             name = "swole";
             packageId = "swole";
           }

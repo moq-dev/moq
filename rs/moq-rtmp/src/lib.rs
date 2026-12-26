@@ -76,6 +76,8 @@ pub mod fuzz;
 mod metadata;
 mod receive;
 mod server;
+#[cfg(test)]
+mod test;
 mod wire;
 
 /// Default FLV release delay and stalled-group budget.
