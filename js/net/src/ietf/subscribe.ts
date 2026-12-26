@@ -67,7 +67,7 @@ export function joinFilter(version: IetfVersion, start?: bigint): { filter: Filt
 	return { filter, fill: { filter: { kind: "relative", groups: 1n }, rangeFilters: false } };
 }
 
-export class Subscribe {
+export class Subscribe implements Message.Encode {
 	static id = 0x03;
 
 	requestId: bigint;

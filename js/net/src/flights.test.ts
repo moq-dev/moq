@@ -1,7 +1,7 @@
 // Flights: a reader past what the copy it reads still holds rides a copy of its own from a fill,
 // and hands over to the live copy once within reach. Mirrors the Rust `group::Consumer::board`,
 // `track::hand_over`, and `rs/moq-net/tests/integration/flights.rs`.
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
 import { DEFAULT_EXPIRY } from "./cache.ts";
 import { useManualClock } from "./clock.test-util.ts";
@@ -16,13 +16,18 @@ import { type FillGroups, type InfoInit, type Requests, Producer as TrackProduce
 
 const manual = useManualClock();
 
-const MIB = 1024 * 1024;
-// Past the 32 MiB live tail, so the cached copy sheds its first frames.
+const PAYLOAD = 1024;
+// Room for 31 frames, each charged 256 bytes past its payload, as the 32 MiB tail holds of 1 MiB
+// ones. `group.test.ts` checks the real tail.
+const TAIL = 40_000;
+beforeEach(() => hooks.limitTail(TAIL));
+afterEach(() => hooks.limitTail());
+// Past the live tail, so the cached copy sheds its first frames.
 const FRAMES = 40;
 
-// Frame `index`: 1 MiB naming its index in its first bytes.
+// Frame `index`: its index in its first bytes.
 function numbered(index: number): Uint8Array {
-	const payload = new Uint8Array(MIB);
+	const payload = new Uint8Array(PAYLOAD);
 	new DataView(payload.buffer).setUint32(0, index);
 	return payload;
 }
@@ -494,13 +499,16 @@ test.each([true, false])("flights: reclaim during an open frame (stream %p)", as
 });
 
 test("a reader without a fill handler loses only the frame it fell behind in", async () => {
+	// A frame streams in 1 MiB segments whatever the tail, so this one runs past the real tail.
+	hooks.limitTail();
+	const MIB = 1024 * 1024;
 	const { track, group } = live({}, 1);
 	const sub = history(track);
 	const reader = defined(await sub.recvGroup());
 	await reader.readFrame();
 	const open = group.createFrame({ size: FRAMES * MIB, timestamp: Timestamp.unscaled(0n) });
 	const frame = defined(await reader.nextFrame());
-	for (let i = 0; i < FRAMES; i++) open.write(numbered(i));
+	for (let i = 0; i < FRAMES; i++) open.write(new Uint8Array(MIB));
 	await expect(frame.readChunk()).rejects.toMatchObject({ code: StreamCode.Evicted });
 	open.finish();
 	write(group, 2);

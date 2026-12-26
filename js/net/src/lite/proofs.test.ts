@@ -4,15 +4,14 @@ import { DEFAULT_EXPIRY } from "../cache.ts";
 import { useManualClock } from "../clock.test-util.ts";
 import { StreamCode } from "../error.ts";
 import { randomHop } from "../hop.ts";
-import { MAX_RUNS } from "../ledger.ts";
 import { createMockTransportPair } from "../mock.ts";
 import * as Path from "../path.ts";
-import { MAX_PROVEN_RUNS } from "../proofs.ts";
 import { Front } from "../resume.ts";
 import { Reader, Stream, Writer } from "../stream.ts";
 import { withMax } from "../subscription.test-util.ts";
 import { Timescale } from "../time.ts";
 import type * as track from "../track.ts";
+import { LIMITS } from "../util/limits.ts";
 import { Group } from "./group.ts";
 import { StreamId } from "./stream.ts";
 import {
@@ -36,6 +35,12 @@ afterEach(() => {
 const manual = useManualClock();
 
 const version = Version.DRAFT_07;
+
+// Stands in for `MAX_PROVEN_RUNS`, which `../proofs.test.ts` checks, so a few skips reach it.
+const CAP = 256;
+// The most runs one feed leaves, a quarter of the cap as `MAX_RUNS` is.
+const RUNS = CAP / 4;
+
 const settle = async () => {
 	for (let i = 0; i < 5; i++) await new Promise<void>((resolve) => setImmediate(resolve));
 };
@@ -48,7 +53,10 @@ interface Feed {
 /** A subscriber whose only route's publisher the test plays by hand, and a front reading through it. */
 function session() {
 	const pair = createMockTransportPair(ALPN_07);
-	const subscriber = new Subscriber(pair.client, version, randomHop());
+	const subscriber = new Subscriber(pair.client, version, randomHop(), undefined, undefined, undefined, undefined, {
+		...LIMITS,
+		provenRuns: CAP,
+	});
 	const front = new Front();
 	const source = subscriber.consume(Path.from("room"));
 	front.serve(source);
@@ -137,9 +145,8 @@ async function fragment(delivered: boolean) {
 		await hostile.group(hostile.feeds("a")[0], 0n);
 		expect(await next(costly)).toBe(0n);
 	}
-	await other.feeds("a")[0].respond(gaps(2, MAX_RUNS - 1));
-	for (const name of TRACKS)
-		await hostile.feeds(name)[0].respond(gaps(2, name === "a" ? MAX_RUNS - 1 : MAX_RUNS - 8));
+	await other.feeds("a")[0].respond(gaps(2, RUNS - 1));
+	for (const name of TRACKS) await hostile.feeds(name)[0].respond(gaps(2, name === "a" ? RUNS - 1 : RUNS - 8));
 	const waiting = next(costly);
 	waiting.catch(() => {});
 	await settle();
@@ -183,8 +190,8 @@ async function recover(finished: boolean) {
 	const reader = await hostile.read("a");
 	const [live] = hostile.feeds("a");
 	// Others fill the session to just under the cap, each with fewer runs than the recovery comes to.
-	const GAPS = 124;
-	for (let i = 0; i < Math.floor(MAX_PROVEN_RUNS / GAPS) - 1; i++) {
+	const GAPS = 28;
+	for (let i = 0; i < Math.floor(CAP / GAPS) - 1; i++) {
 		await hostile.read(`other${i}`);
 		await hostile.feeds(`other${i}`)[0].respond(gaps(2, GAPS + 1));
 	}

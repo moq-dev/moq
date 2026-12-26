@@ -1,4 +1,5 @@
 import { Session, SessionCode } from "../error.ts";
+import { MAX_PROVEN_RUNS } from "../proofs.ts";
 
 /**
  * The largest frame a peer may send, as Rust's `MAX_CACHE_BYTES`: a received frame declaring more
@@ -32,6 +33,8 @@ export interface Limits {
 	announceBytes: number;
 	/** Tracks the peer's TRACKS listings of its broadcasts may have us hold at once. */
 	tracks: number;
+	/** Runs the proven tails of a moq-lite-07 session may hold together, past the first of each. */
+	provenRuns: number;
 }
 
 /** The default limits, matching moq-net's. @internal */
@@ -39,6 +42,7 @@ export const LIMITS: Readonly<Limits> = Object.freeze({
 	announces: 100_000,
 	announceBytes: 16 << 20,
 	tracks: 100_000,
+	provenRuns: MAX_PROVEN_RUNS,
 });
 
 /** A session's count of live peer requests, which closes the session past its cap. @internal */

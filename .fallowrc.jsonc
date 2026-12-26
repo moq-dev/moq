@@ -62,7 +62,8 @@
 		// A custom element's members are its DOM API, and an implemented interface's
 		// members are what its callers reach through the interface.
 		{ "extends": "HTMLElement", "members": ["*"] },
-		{ "implements": "WebTransport", "members": ["*"] }
+		{ "implements": "WebTransport", "members": ["*"] },
+		{ "implements": "Encode", "members": ["encode"] }
 	],
 	"rules": {
 		// fallow only warns on these by default.

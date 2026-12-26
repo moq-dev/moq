@@ -6,7 +6,7 @@ import { received, type Timescale, Timestamp } from "../time.ts";
 import { MAX_U64 } from "../util/bigint.ts";
 import { U64 } from "../util/u64.ts";
 import { DEFAULT_WIRE } from "./priority.ts";
-import { type IetfVersion, isDraft23, Version, versionName } from "./version.ts";
+import { type IetfVersion, isDraft23, Version } from "./version.ts";
 
 // Implementation limit for object extension blocks, independent of the IETF draft.
 const MAX_OBJECT_EXTENSIONS = 64 * 1024;
@@ -65,7 +65,7 @@ export interface DecodedObjectProperties {
 }
 
 /** Encode the Properties block of an object carrying a Prior Group ID Gap or timing properties. */
-export function encodeObjectProperties(
+function encodeObjectProperties(
 	{ groupGap, tie, groupFin }: DecodedObjectProperties,
 	version: IetfVersion,
 ): Uint8Array | undefined {
@@ -580,7 +580,15 @@ export class FetchFrame {
 	}
 }
 
-/** Why the Locations a {@link FetchEndOfRange} closes are left out of a fetch stream. */
+/**
+ * Why an End of Range on a fetch stream leaves out every Location after the prior object, through
+ * the one it names. We only read them.
+ *
+ * Through draft-22 its Group and Object IDs are absolute, wherever it falls: read as deltas,
+ * the Group ID could never name the group it follows, and every implementation reads them as
+ * absolute (moq-wg/moq-transport#1861). Draft-23 makes them deltas from the prior entry after
+ * the stream's first (section 11.4.2.1). Nothing follows them.
+ */
 export const EndOfRange = {
 	/** They do not exist. */
 	NonExistent: 0x8c,
@@ -592,38 +600,7 @@ export const EndOfRange = {
 	Gone: 0x40c,
 } as const;
 
-/** A reason {@link EndOfRange} names. */
-export type EndOfRange = (typeof EndOfRange)[keyof typeof EndOfRange];
-
-/**
- * An End of Range on a fetch stream: every Location after the prior object, through this
- * one, is missing for its reason.
- *
- * Through draft-22 its Group and Object IDs are absolute, wherever it falls: read as deltas,
- * the Group ID could never name the group it follows, and every implementation reads them as
- * absolute (moq-wg/moq-transport#1861). Draft-23 makes them deltas from the prior entry after
- * the stream's first (section 11.4.2.1); this writes the fields as given. Nothing follows them.
- */
-export class FetchEndOfRange {
-	reason: EndOfRange;
-	group: bigint;
-	object: bigint;
-
-	constructor({ reason, group, object }: { reason: EndOfRange; group: bigint; object: bigint }) {
-		this.reason = reason;
-		this.group = group;
-		this.object = object;
-	}
-
-	async encode(w: Writer, version: IetfVersion): Promise<void> {
-		if (!hasEndOfRange(this.reason, version)) {
-			throw new Error(`${versionName(version)} has no End of Range 0x${this.reason.toString(16)}`);
-		}
-		await w.u53(this.reason);
-		await w.u62(this.group);
-		await w.u62(this.object);
-	}
-}
+type EndOfRange = (typeof EndOfRange)[keyof typeof EndOfRange];
 
 /** Whether `flags` is an End of Range that `version` defines. */
 function hasEndOfRange(flags: number, version: IetfVersion): boolean {

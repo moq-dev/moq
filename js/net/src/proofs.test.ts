@@ -87,6 +87,18 @@ test("a subscription's ledgers reach their own bounds within the session's cap",
 	expect(2 * (MAX_RUNS - 1)).toBeLessThan(MAX_PROVEN_RUNS);
 });
 
+test("a session is cut only past MAX_PROVEN_RUNS", async () => {
+	const proofs = new Proofs();
+	let cuts = 0;
+	const count = proofs.open(() => cuts++).count();
+	count(MAX_PROVEN_RUNS);
+	await settle();
+	expect([proofs.runs, cuts]).toEqual([MAX_PROVEN_RUNS, 0]);
+	count(MAX_PROVEN_RUNS + 1);
+	await settle();
+	expect([proofs.runs, cuts]).toEqual([0, 1]);
+});
+
 test("one group's tail accounts for that group alone", () => {
 	const tail = new Tail({ grace: () => undefined, proven: true, only: 10n });
 	for (let key = 1n; key < 200n; key += 2n) tail.account(key, key + 1n);

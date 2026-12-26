@@ -120,7 +120,7 @@ export async function decodeFetchType(r: Reader): Promise<FetchType> {
 }
 
 /** A FETCH request. */
-export class Fetch {
+export class Fetch implements Message.Encode {
 	static id = 0x16;
 
 	requestId: bigint;

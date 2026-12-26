@@ -33,7 +33,7 @@ export class RequestOk {
 }
 
 /// REQUEST_ERROR (0x05) - Generic error response for any request.
-export class RequestError {
+export class RequestError implements Message.Encode {
 	static id = 0x05;
 
 	errorCode: number;

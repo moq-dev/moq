@@ -2108,6 +2108,8 @@ interface Hooks {
 	/** Admit a received stored slice without recompressing it. */
 	/** Set a received group's first absolute frame before publishing it. Assigned by `group.ts`. */
 	startGroup: (group: GroupProducer, start: number) => void;
+	/** Shrink every group's live tail to `bytes`, or restore it, so a test sheds without megabytes. Assigned by `group.ts`. */
+	limitTail: (bytes?: number) => void;
 	/** The first absolute frame this source copy began at. Assigned by `group.ts`. */
 	groupOffset: (group: GroupProducer) => number;
 	/** Whether this source copy can no longer serve frame 0: it began past it, or shed it. */

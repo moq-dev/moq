@@ -16,7 +16,7 @@ import { tokenIntoRequest } from "./token.ts";
 import { type IetfVersion, isDraft23 } from "./version.ts";
 
 // SUBSCRIBE_NAMESPACE message (type 0x50).
-export class SubscribeNamespace {
+export class SubscribeNamespace implements Message.Encode {
 	static id = 0x50;
 
 	namespace: Path.Valid;
@@ -133,7 +133,7 @@ export class SubscribeNamespaceEntry {
 }
 
 /// NAMESPACE_DONE message (0x0E), sent on the SUBSCRIBE_NAMESPACE bidi stream.
-export class SubscribeNamespaceEntryDone {
+export class SubscribeNamespaceEntryDone implements Message.Encode {
 	static id = 0x0e;
 
 	suffix: Path.Valid;

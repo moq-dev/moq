@@ -880,10 +880,6 @@ export class Writer implements OpenStream, Sending {
 		await this.write(setUint8(this.#scratch, v));
 	}
 
-	async u16(v: number) {
-		await this.write(setUint16(this.#scratch, v));
-	}
-
 	async i32(v: number) {
 		if (Math.abs(v) > MAX_U31) {
 			throw new Error(`overflow, value larger than 32-bits: ${v.toString()}`);
@@ -1043,12 +1039,6 @@ function setUint8(dst: ArrayBuffer, v: number): Uint8Array {
 	const buffer = new Uint8Array(dst, 0, 1);
 	buffer[0] = v;
 	return buffer;
-}
-
-function setUint16(dst: ArrayBuffer, v: number): Uint8Array {
-	const view = new DataView(dst, 0, 2);
-	view.setUint16(0, v);
-	return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
 }
 
 function setInt32(dst: ArrayBuffer, v: number): Uint8Array {

@@ -41,11 +41,9 @@ import { watchVia } from "./util/watch.ts";
 
 // A live tail budget, including a conservative charge for each frame's object and queue slot.
 const TAIL_BYTES = 32 * 1024 * 1024;
+// The budget in force, which only a test lowers, through `hooks.limitTail`.
+let tailBytes = TAIL_BYTES;
 const FRAME_BYTES = 256;
-// How far behind a copy's newest write a reader may board it: half the tail, so it keeps up
-// unless it falls the other half behind. About the Rust `group::admit` of an ingest copy
-// paced at `pace::AHEAD`.
-const ADMIT = TAIL_BYTES / 2;
 
 function frameBytes(frame: Frame): number {
 	if (frame instanceof Chunked) return FRAME_BYTES + frame.retained;
@@ -474,6 +472,9 @@ export class Producer {
 			group.#trim();
 			if (state.closed.peek() !== undefined) flate.finish();
 		};
+		hooks.limitTail = (bytes = TAIL_BYTES) => {
+			tailBytes = bytes;
+		};
 		hooks.groupOffset = (group) => group.#state.offset;
 		admits = (group, from, compressed) => group.#boards(from, compressed);
 		mirrorAt = (group, from, compressed) => group.#mirrorAt(from, compressed);
@@ -524,7 +525,7 @@ export class Producer {
 				// chain of takeovers cannot grow a stalled reader's buffer: past the tail, it is behind it.
 				let unread = 0;
 				for (const frame of mirror.frames.peek()) unread += frameBytes(frame);
-				if (unread > TAIL_BYTES) {
+				if (unread > tailBytes) {
 					mirror.frames.set(new Queue());
 					mirror.cacheBytes = 0;
 					mirror.flate = undefined;
@@ -708,8 +709,10 @@ export class Producer {
 	}
 
 	// Whether a reader at frame `from` may board this copy: it still holds the frame whole, from
-	// frame 0 for a `compressed` rider, which inflates its way there, and the frame is within
-	// ADMIT of the newest write, or yet to be written. Mirrors the Rust `group::Handle::admits`.
+	// frame 0 for a `compressed` rider, which inflates its way there, and the frame is within half
+	// the tail of the newest write, or yet to be written, so the reader keeps up unless it falls
+	// the other half behind. Mirrors the Rust `group::Handle::admits`, whose `group::admit` is about
+	// this for an ingest copy paced at `pace::AHEAD`.
 	#boards(from: number, compressed: boolean): boolean {
 		const state = this.#state;
 		if (state.closed.peek() instanceof Error) return false;
@@ -718,7 +721,7 @@ export class Producer {
 		if (state.index > first || (state.index === first && headShed(frames.first))) return false;
 		const start = this.#starts.at(from - state.index);
 		if (start === undefined) return true;
-		return this.#appended - start <= ADMIT;
+		return this.#appended - start <= tailBytes / 2;
 	}
 
 	// A mirror holding what this copy still buffers from frame `from`, teeing in later writes, for a
@@ -1012,7 +1015,7 @@ export class Producer {
 		const state = this.#state;
 		const frames = state.frames.peek();
 		const bytes = state.cacheBytes;
-		while (state.cacheBytes > TAIL_BYTES) {
+		while (state.cacheBytes > tailBytes) {
 			const front = frames.first;
 			if (!front) break;
 			// A chunked front frame sheds its sealed segments first, keeping only its newest.

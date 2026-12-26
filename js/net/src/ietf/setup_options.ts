@@ -41,10 +41,6 @@ export class SetupOptions {
 		this.bytes = new Map();
 	}
 
-	get size() {
-		return this.vars.size + this.bytes.size;
-	}
-
 	setBytes(id: bigint, value: Uint8Array) {
 		if (id % 2n !== 1n) {
 			throw new Error(`invalid parameter id: ${id.toString()}, must be odd`);

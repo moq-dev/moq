@@ -475,7 +475,7 @@ export class Subscriber {
 	// so every incoming group and datagram already knows its timestamp framing.
 	#subscribes = new Map<bigint, SubscribeEntry | FetchEntry>();
 	// Lite-07: what the tails of the subscriptions above hold together.
-	#proofs = new Proofs();
+	#proofs: Proofs;
 	#datagrams = new Map<bigint, DatagramEntry>();
 	#legacyDatagrams = new Map<string, DatagramEntry>();
 	#legacyRequests = new Map<string, datagram.Request>();
@@ -580,6 +580,7 @@ export class Subscriber {
 		);
 		this.#announces = new Slots(limits.announces, { quic, reason: "too many announcements" });
 		this.#tracks = new Slots(limits.tracks, { quic, reason: "too many listed tracks" });
+		this.#proofs = new Proofs(limits.provenRuns);
 		const bytes = new Slots(limits.announceBytes, { quic, reason: "too many announced path bytes" });
 		this.version = version;
 		this.hop = hop;

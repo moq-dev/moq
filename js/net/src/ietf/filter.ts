@@ -72,7 +72,7 @@ function endDelta(startGroup: bigint, endGroup: bigint): bigint {
 }
 
 /** Encode a filter as its raw parameter value, without the Length that frames it before draft-22. */
-export function encode(filter: Filter, version: IetfVersion): Uint8Array {
+function encode(filter: Filter, version: IetfVersion): Uint8Array {
 	if (isTyped(version)) return encodeTyped(filter);
 	return isDraft20(version) ? encodeFields(filter) : encodeTag(filter);
 }
@@ -232,7 +232,7 @@ function encodeTag(filter: Filter): Uint8Array {
 }
 
 /** Decode a filter from its raw parameter value, which must be consumed whole. */
-export function decode(data: Uint8Array, version: IetfVersion): Filter {
+function decode(data: Uint8Array, version: IetfVersion): Filter {
 	if (isTyped(version)) {
 		const [filter, rest] = readTyped(data);
 		expectEmpty(rest);
