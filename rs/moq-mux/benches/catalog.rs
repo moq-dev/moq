@@ -1,15 +1,14 @@
 //! Catalog churn from a rising estimate, swept over tracks x subscribers.
 //!
-//! Every track's jitter rises 1 ms per frame for [`RISES`] frames inside one rate window, then one
-//! more frame lands after the window. Each catalog a subscriber receives makes a player update its
-//! subscription on every track, so the work fans out as `publishes x tracks x subscribers`. The
-//! hang case asserts the rate limit holds that to two publishes (the leading and trailing edge)
-//! whatever the shape; without it the count would be `RISES x tracks x subscribers`.
+//! Every track's jitter rises 1 ms per frame for [`RISES`] frames. Each catalog a subscriber
+//! receives makes a player update its subscription on every track, so the work fans out as
+//! `publishes x tracks x subscribers`. Static catalogs keep measured estimates off the wire, so
+//! both cases assert that the rise causes no further catalogs or subscription updates.
 //!
 //! The MSF reference case declares renditions in distinct sibling namespaces and converts the
 //! initial catalog back for every subscriber. MSF keeps the estimates it first declared, so this
 //! case asserts that measured rises cause no further catalogs or subscription updates.
-//! The rate window runs on tokio's paused clock, so the counts are deterministic.
+//! The counts are deterministic because the catalog never republishes measurements.
 //!
 //! The teardown case drops a reserved importer whose declared tracks never got a config, as at the
 //! end of malformed input. Each drop releases one reservation, so a per-release scan of the
@@ -38,7 +37,7 @@ const TRACKS: [usize; 3] = [1, 4, 16];
 /// Catalog subscribers: a direct viewer, a small room, a large room.
 const SUBSCRIBERS: [usize; 3] = [1, 4, 16];
 
-/// Estimate rises inside one window.
+/// Estimate rises, one per frame.
 const RISES: u64 = 1000;
 
 struct Fanout {
@@ -89,8 +88,7 @@ impl Fanout {
 		fanout
 	}
 
-	/// Every frame is reordered by `frame` ms, after an in-order first frame, so jitter rises 1 ms
-	/// each. The cut publishes it.
+	/// Every frame is reordered by `frame` ms, so jitter rises 1 ms each.
 	fn rise(&mut self, frame: u64) {
 		let delay = std::time::Duration::from_millis(frame);
 		for track in &mut self.tracks {
@@ -134,13 +132,10 @@ impl Fanout {
 			publishes += p;
 			updates += u;
 		};
-		for frame in 0..=RISES {
+		for frame in 0..RISES {
 			self.rise(frame);
 			tally(self.receive());
 		}
-		tokio::time::advance(Duration::from_secs(1)).await;
-		self.rise(RISES);
-		tally(self.receive());
 
 		let shape = self.tracks.len() * self.subscribers.len();
 		assert_eq!(
@@ -173,15 +168,9 @@ fn shapes() -> Vec<Shape> {
 		.collect()
 }
 
-/// The paused clock the rate window runs on, shared by setup and the benchmark, which takes its
-/// fanout by value.
-static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
-	tokio::runtime::Builder::new_current_thread()
-		.enable_time()
-		.start_paused(true)
-		.build()
-		.unwrap()
-});
+/// The runtime shared by setup and the benchmark, which takes its fanout by value.
+static RUNTIME: LazyLock<tokio::runtime::Runtime> =
+	LazyLock::new(|| tokio::runtime::Builder::new_current_thread().build().unwrap());
 
 mod catalog_estimate_fanout {
 	use swole::bench;
@@ -194,7 +183,7 @@ mod catalog_estimate_fanout {
 
 	#[bench(args = shapes(), setup = hang_fanout, items = |shape: Shape| RISES * shape.tracks as u64)]
 	fn hang(fanout: Fanout) {
-		RUNTIME.block_on(fanout.run(2));
+		RUNTIME.block_on(fanout.run(0));
 	}
 
 	fn msf_fanout(shape: Shape) -> Fanout {
