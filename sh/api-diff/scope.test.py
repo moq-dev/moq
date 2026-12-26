@@ -147,7 +147,7 @@ class ScopeTest(unittest.TestCase):
         for path in (
             "sh/api-diff/run.sh",
             "sh/api-diff/breaks.awk",
-            "sh/changed.sh",
+            "sh/quest.sh",
             "sh/rs/lock-seeds.py",
             "sh/flake-inputs.py",
             "flake.nix",

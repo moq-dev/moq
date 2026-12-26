@@ -13,5 +13,5 @@ fi
 
 list=$(mktemp)
 trap 'rm -f "$list"' EXIT
-sh/changed.sh "${1:-}" >"$list"
+bash sh/quest.sh changed "${1:-}" >"$list"
 sh/rs/select.sh platform "$list"

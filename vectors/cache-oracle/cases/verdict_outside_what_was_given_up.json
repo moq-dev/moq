@@ -1,5 +1,5 @@
 {
-	"pace": { "Racing": { "secs": 0, "nanos": 29000000 } },
+	"pace": { "Racing": { "secs": 0, "nanos": 23000000 } },
 	"relays": 3,
 	"latency": { "secs": 0, "nanos": 11000000 },
 	"max_age": { "secs": 0, "nanos": 0 },

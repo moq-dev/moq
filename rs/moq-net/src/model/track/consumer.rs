@@ -136,9 +136,9 @@ impl SkipLookup for kio::Consumer<TrackState> {
 pub(in super::super) struct Debt {
 	/// The first frame at or past the run's start the copy lacks and still waits for, or `None`
 	/// once it owes nothing of the group from there: it gave the group up (skipped, dropped,
-	/// superseded, or cut), holds it whole, started past it or is fed no subscription covering
-	/// it with no fetch waiting on it, or let go of it after it arrived. A copy whose track
-	/// ended still owes the rest of a group it holds part of, or fetches.
+	/// superseded, or cut), holds it whole, started past it or has no subscription that feeds it
+	/// or may once placed, with no fetch waiting on it, or let go of it after it arrived. A copy
+	/// whose track ended still owes the rest of a group it holds part of, or fetches.
 	pub lacking: Option<u64>,
 	/// Whether the copy committed a frame of the run, rather than giving it all up.
 	pub delivered: bool,
@@ -234,6 +234,16 @@ impl Consumer {
 				delivered: false,
 			}),
 		})
+	}
+
+	/// The first frame of group `key` this copy owes, for a test of the session that feeds it.
+	#[cfg(all(test, feature = "async"))]
+	pub(crate) fn lacking(&self, key: u64) -> Option<u64> {
+		let mut lacking = None;
+		self.debts(&kio::Waiter::noop(), &mut |debt_of| {
+			lacking = debt_of(key, 0..=0).lacking
+		});
+		lacking
 	}
 
 	/// The newest group this copy holds and how many of its frames it committed, or `None`
