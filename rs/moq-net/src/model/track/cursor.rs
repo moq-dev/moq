@@ -2255,16 +2255,11 @@ impl Cursor {
 		[lowest, head].into_iter().flatten().min_by_key(|group| group.start)
 	}
 
-	/// Record `key` as skipped stale under `budget`, so a wider one owes it again.
-	pub(super) fn skip(&mut self, key: u64, budget: Duration) {
-		self.record.skipped.insert(key, budget);
-	}
-
-	/// Owe again the groups this cursor skipped as stale under a budget narrower than
-	/// `budget`: only a widening reverses a stale verdict it has not reported. Costs the
-	/// skipped runs, never the cache, and nothing when the budget did not widen.
-	pub(super) fn reoffer(&mut self, budget: &Budget) {
-		for run in self.record.skipped.widened(budget) {
+	/// Owe again the groups this cursor skipped as stale that the budget `drift` asks reverses:
+	/// only a widening does, of a verdict it has not reported. Costs the skipped runs, never
+	/// the cache, and nothing when the budget did not widen.
+	pub(super) fn reoffer(&mut self, drift: &Drift) {
+		for run in self.record.skipped.widened(&drift.asked, drift.bound) {
 			self.reowe(run);
 		}
 	}
@@ -2776,7 +2771,7 @@ impl Cursor {
 			None => self.forget_past_budget([(&mut delivered, terms)], None),
 		}
 		self.record.delivered = delivered;
-		self.record.give_up_passed();
+		self.record.settle_passed();
 		self.retire_written_off();
 		// Only prune `misses.given_up` once drops are being polled (so any give-up was already
 		// queued into `record.pending` and will not be lost if `poll_drop` is called later).
@@ -2842,7 +2837,8 @@ impl Cursor {
 	/// Forget the gaps in `delivered` below each group past the budget of `terms` now whose
 	/// every key is past it too, as its own successor judges it, whether this track holds it or
 	/// not: one landing there would be written off. A dormant skip survives the fold in its own
-	/// record. Never fold past one a widening still owes, which a
+	/// record, and so does a run the upstream publisher gave up as stale, which only this track's
+	/// drop set knew (see [`Record::settle_passed`]). Never fold past one a widening still owes, which a
 	/// newest-first re-offer has yet to judge, nor any gap at or above `keep`. A gap no range
 	/// holds, which the budget never judged, a range added later owes again (see
 	/// [`Delivered::fold_below`]).
@@ -2933,9 +2929,32 @@ impl Cursor {
 			// Named by what the reader asked, as a write-off is, whatever the publisher's bound.
 			let asked = state.stale_name(terms.budget.max_in(delivered.floor()..until));
 			delivered.keep_folded(until, terms.missable, terms.named, asked);
+			Self::keep_outdated(state, delivered, until, budget);
 			delivered.fold_below(until, terms.ranges);
 			if until < last {
 				break;
+			}
+		}
+	}
+
+	/// Before a fold of `delivered` below `until`, keep the runs in the gaps it closes that the
+	/// upstream publisher gave up as stale, each under the wider of its budget and `budget`,
+	/// which the fold judged it past as well. Costs the stale runs there, never the final ones.
+	fn keep_outdated(state: &TrackState, delivered: &mut Delivered, until: u64, budget: Duration) {
+		let drops = &state.data.drops;
+		if drops.old.is_empty() {
+			return;
+		}
+		let gaps: Vec<_> = delivered.gaps(delivered.floor()..until).collect();
+		for gap in gaps {
+			for old in drops.old.overlapping(&gap) {
+				let part = old.start.max(gap.start)..old.end.min(gap.end);
+				for (run, hole) in drops.map.overlapping(&part) {
+					if let Some(stale) = hole.stale_budget() {
+						let run = run.start.max(part.start)..run.end.min(part.end);
+						delivered.keep_outdated(run, stale.max(budget));
+					}
+				}
 			}
 		}
 	}
@@ -3158,7 +3177,7 @@ impl Cursor {
 		} else {
 			drop(state);
 			if reoffer {
-				self.reoffer(&drift.budget);
+				self.reoffer(&drift);
 			}
 			self.look_up(waiter);
 			None
@@ -3403,7 +3422,7 @@ impl Cursor {
 			// An answer can change the budget even where the live join already admitted a group.
 			if self.filter.revision != revision {
 				drift = ready!(self.poll_drift(&self.servable(), waiter))?;
-				self.reoffer(&drift.budget);
+				self.reoffer(&drift);
 			}
 			if let Some(misses) = &mut self.misses {
 				misses.pick_up();
@@ -3704,9 +3723,9 @@ impl Cursor {
 		}
 	}
 
-	/// Write off group `key`, which the drift budget gave up on, as dropped `Old`:
-	/// skipped for a wider budget to offer again, unless the budget is at its bound or the
-	/// track's max age gave it up.
+	/// Write off group `key`, given up as `stale`, as dropped `Old`: skipped for a wider budget
+	/// to offer again, unless the budget that gave it up is at its bound or the track's max age
+	/// did.
 	pub(super) fn write_off_stale(&mut self, key: u64, content: stats::Content, drift: &Drift, stale: Stale) {
 		self.stale.add(content);
 		if self.drops.is_some()
@@ -3716,10 +3735,12 @@ impl Cursor {
 				.pending
 				.insert(key..end, Pending::own(Hole::stale(drift.named_for(key, stale))));
 		}
-		match stale == Stale::MaxAge || drift.bound.is_some_and(|bound| drift.budget.at(key) >= bound) {
+		let budget = drift.budget.at(key);
+		match stale {
+			Stale::Floor => self.record.skipped.insert_floor(key),
+			Stale::Budget if drift.bound.is_none_or(|bound| budget < bound) => self.record.skipped.insert(key, budget),
 			// A re-offered group stale at the bound is final.
-			true => self.record.skipped.remove(key),
-			false => self.skip(key, drift.budget.at(key)),
+			Stale::Budget | Stale::MaxAge => self.record.skipped.remove(key),
 		}
 		// Whatever the window is now: narrowed to a bounded one later, it accounts for this
 		// group by it, even once the group left the cache.

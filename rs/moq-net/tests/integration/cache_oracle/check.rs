@@ -235,17 +235,6 @@ fn same(case: &Case, report: &Report, breaches: &mut Breaches) {
 					.retain(|start, _| first.is_none_or(|first| *start >= first) || !report.late(*start));
 			}
 		}
-		// Not settled yet: a reader's fold counts a group its upstream gave up as old as handed out,
-		// which a max age widened since does not reopen: see
-		// <https://github.com/moq-dev/moq/issues/13129>.
-		if let Some(own) = read.live().flatten()
-			&& (read.tunes.iter()).any(|(_, tune, _)| tune.max_age.is_none_or(|wide| own < wide))
-		{
-			for said in [&mut direct, &mut cold] {
-				said.groups
-					.retain(|start, _| warm.groups.contains_key(start) || !report.folded(*start));
-			}
-		}
 		breaches.hold(cold == direct, Rule::Relayed, || {
 			format!("read {index} {read}: a cold relay answered {cold:?}, but the publisher {direct:?}")
 		});
@@ -658,14 +647,6 @@ impl Report {
 	/// Whether group `start` was made in a hole its publisher had dropped.
 	fn late(&self, start: u64) -> bool {
 		self.truth.holes.iter().any(|hole| hole.contains(&start))
-	}
-
-	/// Whether some hop on a warm path was told group `start` was too old for it.
-	fn folded(&self, start: u64) -> bool {
-		(self.exchanges.iter())
-			.filter(|exchange| exchange.link.to_lowercase().contains("warm"))
-			.flat_map(|exchange| &exchange.verdicts)
-			.any(|verdict| matches!(verdict, Verdict::Old(span, _) if span.contains(&start)))
 	}
 
 	/// Whether `read` starts from a time in the newest group, given up before it asked, with

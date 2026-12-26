@@ -1431,7 +1431,7 @@ fn an_unpressed_fold_keeps_stale_skips_reofferable() {
 	assert_eq!(record.floor, 100, "the floor stops at the first stale skip");
 	for key in [100, 200] {
 		assert!(
-			record.skipped.widens(key, Duration::from_secs(2)),
+			record.skipped.widens(key, Duration::from_secs(2), None),
 			"{key} offered again"
 		);
 		assert!(!record.folded(key));
@@ -1444,7 +1444,7 @@ fn an_unpressed_fold_keeps_stale_skips_reofferable() {
 	}
 	let widened = record
 		.skipped
-		.widened(&super::super::subscription::Budget::Uniform(Duration::from_secs(2)));
+		.widened(&super::super::subscription::Budget::Uniform(Duration::from_secs(2)), None);
 	assert_eq!(widened, vec![100..=100, 200..=200]);
 }
 

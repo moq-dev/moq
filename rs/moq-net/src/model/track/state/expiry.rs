@@ -580,10 +580,11 @@ impl TrackState {
 		self.stale(key, edge, budget).is_some()
 	}
 
-	/// [`Self::is_stale`], saying why: the max age first, whose verdict no wider budget overturns.
+	/// [`Self::is_stale`], saying why: the cache's floor, then the max age, whose verdict no wider
+	/// budget overturns.
 	pub(in crate::model::track) fn stale(&self, key: u64, edge: &Edge, budget: Duration) -> Option<Stale> {
 		if key < self.cache_floor(budget) {
-			return Some(Stale::Budget);
+			return Some(Stale::Floor);
 		}
 		if !self.data.lookup.contains_key(&key) {
 			return None;
@@ -606,7 +607,6 @@ impl TrackState {
 	) -> Option<Stale> {
 		let stale = self.stale(key, edge, budget)?;
 		let kept = stale == Stale::Budget
-			&& key >= self.cache_floor(budget)
 			&& self.keeps(key, joined)
 			&& !self.max_age_bound().is_some_and(|bound| self.drifted(key, edge, bound));
 		(!kept).then_some(stale)
@@ -682,7 +682,7 @@ impl TrackState {
 		// Parked first, so a group landing above while this judges wakes it.
 		let _ = self.cache.wakes().watch_landing(key, waiter);
 		if key < self.cache_floor(budget) {
-			return Some(Stale::Budget);
+			return Some(Stale::Floor);
 		}
 		let budget = clamp_max_delay(budget, self.max_age_bound());
 		self.poll_stale(key, servable, budget, None, waiter)

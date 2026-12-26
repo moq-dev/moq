@@ -3903,6 +3903,62 @@ fn a_bounded_read_below_the_floor_serves_the_fresh_history_held() {
 	}
 }
 
+/// The groups a finite reader skips below the floor come back once it widens to an unlimited
+/// budget, as an unlimited reader is served them, even when the max age clamps both alike. No
+/// finite widening brings them back, nor does an ordered read go back for them.
+#[test]
+#[cfg(feature = "async")]
+fn a_reader_widened_to_unlimited_gets_what_the_floor_skipped() {
+	for finite in [&[20][..], &[30], &[60], &[20, 40], &[20, 30, 60]] {
+		// Bounded, and following a live edge the groups below the floor stay fresh by.
+		for (last, live) in [(Some(2), vec![]), (None, vec![8])] {
+			for ordered in [false, true] {
+				let case = format!("finite: {finite:?}, last: {last:?}, ordered: {ordered}");
+				let producer = resumed_past_a_gap();
+				let mut reader = producer.subscribe(within(Duration::from_secs(finite[0]), last));
+				assert_eq!(read_all(&mut reader, ordered), live, "{case}");
+				for &max in &finite[1..] {
+					reader.update(within(Duration::from_secs(max), last)).unwrap();
+					assert_eq!(read_all(&mut reader, ordered), Vec::<u64>::new(), "{case}: widened to {max}");
+				}
+				let unlimited = within(Duration::ZERO, last).with_max(None);
+				reader.update(unlimited).unwrap();
+				let below = match (ordered, last) {
+					(false, Some(_)) => vec![0, 1, 2],
+					(false, None) => vec![0, 1, 2, 3],
+					(true, _) => vec![],
+				};
+				assert_eq!(read_all(&mut reader, ordered), below, "{case}: unlimited");
+			}
+		}
+	}
+}
+
+/// Widening to an unlimited budget brings back what the floor skipped only while the track's max
+/// age keeps it, and never what a budget at the max age gave up.
+#[test]
+#[cfg(feature = "async")]
+fn a_reader_widened_to_unlimited_gets_nothing_past_the_max_age() {
+	// Group 0 reaches up to second 1, which 31 leaves the whole max age behind.
+	for (edge, fresh) in [(30, vec![0, 1, 2]), (31, vec![1, 2]), (60, vec![])] {
+		let producer = resumed_past_a_gap();
+		let mut reader = producer.subscribe(within(Duration::from_secs(30), 2));
+		assert_eq!(read_all(&mut reader, false), Vec::<u64>::new(), "edge: {edge}");
+		write_second(&producer, edge);
+		reader.update(within(Duration::ZERO, 2).with_max(None)).unwrap();
+		assert_eq!(read_all(&mut reader, false), fresh, "edge: {edge}");
+	}
+
+	// Above the floor, a budget at the max age is as final as the max age.
+	let producer = resumed_past_a_gap();
+	write_second(&producer, 9);
+	write_second(&producer, 40);
+	let mut reader = producer.subscribe(within(Duration::from_secs(60), None));
+	assert_eq!(read_all(&mut reader, false), [9, 40], "group 8 ends 31 seconds behind");
+	reader.update(within(Duration::ZERO, None).with_max(None)).unwrap();
+	assert_eq!(read_all(&mut reader, false), Vec::<u64>::new());
+}
+
 /// A fresh group missing from the history below the floor is asked upstream, never passed
 /// in silence, and read once its fill answers.
 #[test]
@@ -28417,7 +28473,7 @@ fn a_widening_past_the_skip_limit_retries_only_exact_exceptions() {
 	// Seed the same sparse verdicts a long-lived reader accumulates, with no
 	// cache or eviction history left. Keep the widening small.
 	for i in 0..crate::ledger::MAX_RUNS as u64 + 2 {
-		cursor.skip(2 * i + 1, Duration::from_millis(if i < 4 { 1 } else { 50 }));
+		cursor.record.skipped.insert(2 * i + 1, Duration::from_millis(if i < 4 { 1 } else { 50 }));
 		cursor.record.delivered.insert(2 * i + 2);
 	}
 	cursor.record.delivered.fold_below(10, cursor.filter.window.groups());

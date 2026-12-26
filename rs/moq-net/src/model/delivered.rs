@@ -27,9 +27,13 @@ pub(super) struct Delivered {
 	/// and bounded by [`Self::fold_below`], which joins the lowest past [`MAX_RUNS`].
 	unjudged: RangeSet<u64>,
 	/// What each fold passed of the keys the reader's ranges hold, and the budget that gave them
-	/// up, until its record takes them (see [`Record::give_up_passed`](super::record::Record)).
+	/// up, until its record takes them (see [`Record::settle_passed`](super::record::Record::settle_passed)).
 	/// `None` for a reader that tells no wire, which nothing waits on.
 	passed: Option<Vec<(std::ops::Range<u64>, Duration)>>,
+	/// The parts of the gaps each fold closed that the upstream publisher gave up as stale, and
+	/// the budget it judged each under, until its record takes them (see
+	/// [`Record::settle_passed`](super::record::Record::settle_passed)).
+	outdated: Vec<(std::ops::Range<u64>, Duration)>,
 }
 
 impl Delivered {
@@ -313,6 +317,17 @@ impl Delivered {
 	/// What folds passed since the last call, and the budget that gave each run up.
 	pub fn take_passed(&mut self) -> Vec<(std::ops::Range<u64>, Duration)> {
 		self.passed.as_mut().map(std::mem::take).unwrap_or_default()
+	}
+
+	/// Before a fold closes `run`, part of a gap, keep that the upstream publisher gave it up as
+	/// stale under `budget`, for [`Self::take_outdated`].
+	pub fn keep_outdated(&mut self, run: std::ops::Range<u64>, budget: Duration) {
+		self.outdated.push((run, budget));
+	}
+
+	/// The stale runs folds closed since the last call, each with the budget that judged it.
+	pub fn take_outdated(&mut self) -> Vec<(std::ops::Range<u64>, Duration)> {
+		std::mem::take(&mut self.outdated)
 	}
 
 	/// Bounding span covering keys closed by budget retirement or skip compaction without
