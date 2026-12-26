@@ -19,7 +19,7 @@ Non-goals: any public API or wire change (`egress`, `ingest`, and `session` are 
    - Remove `Option<Writes>` and `Option<...>` wrapper fields plus `take_writes(&mut self)` and `take_catalog_end(&mut self)` (and their `.expect("... already taken")` panics).
    - Split `EgressSource` into a consuming `into_parts(self) -> (EgressState, Writes, CatalogEnd)` (or construct the egress variant payload directly from `EgressSource`) inside `Session::egress`, making double-take or post-take misuse a compile error.
 3. **Delete `pub trait MediaSink` and use concrete `IngestSink` directly** (`rs/moq-webrtc/src/session.rs:49-78,125,196,606,626`, `rs/moq-webrtc/src/ingest.rs:11,47`, `rs/moq-webrtc/src/server/whip.rs:218`, `rs/moq-webrtc/src/fuzz.rs:21,129`, `rs/moq-webrtc/src/session/test.rs:362`):
-   - `IngestSink` (`rs/moq-webrtc/src/ingest.rs:47`) is the sole `impl MediaSink` across the entire crate — even `fuzz.rs:129` and `session/test.rs:362` instantiate `IngestSink` directly.
+   - `IngestSink` (`rs/moq-webrtc/src/ingest.rs:47`) is the sole `impl MediaSink` across the entire crate; even `fuzz.rs:129` and `session/test.rs:362` instantiate `IngestSink` directly.
    - Delete `pub trait MediaSink`, move `on_track`, `on_discontinuity`, `on_frame`, and `finish` to inherent methods on `IngestSink`, and have `Session::ingest`, `Session::finish`, `MediaRole::Ingest`, `Ingest::open`, and `Ingest::frame` take concrete `IngestSink` / `&mut IngestSink` without boxing or dynamic dispatch.
 
 Verify:

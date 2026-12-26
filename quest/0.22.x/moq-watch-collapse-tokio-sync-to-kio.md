@@ -14,18 +14,18 @@ Non-goals: any public API or behavioral change on `moq_watch::Player`, `Driver`,
 - `viewport: tokio::sync::watch::Sender<Option<Orientation>>`
 - `controls: tokio::sync::watch::Sender<Controls>`
 - `video: Arc<Mutex<VecDeque<Picture>>>`
-- `drained: Arc<tokio::sync::Notify>` — wakes the video decoder not only when `Player::take_picture` drains a queued picture, but also when the shared audio/video clock moves (`media.rs:1600`), when an audio rendition ends (`media.rs:268`), and when a retired audio tail finishes draining (`media.rs:320`), waking `video/decode.rs:549,554,602` (including `Step::Wait(None)`)
+- `drained: Arc<tokio::sync::Notify>`: wakes the video decoder not only when `video::Frames::select` (`rs/moq-watch/src/video/frames.rs:105-138`) drains a queued picture, but also when the receiver buffers encoded media or reaches end (`rs/moq-watch/src/video/decode.rs:433`), when the delay estimate moves (`decode.rs:237`), when a new broadcast identity resets the queue (`media.rs:117`), when the shared audio/video clock moves (`media.rs:1600`), when an audio rendition ends (`media.rs:268`), when a retired audio tail finishes draining (`media.rs:320`), and when the last audio sink goes quiet (`media.rs:791`), waking `video/decode.rs:549,554,602` (including `Step::Wait(None)` and `Step::Next`)
 - `stop: tokio_util::sync::CancellationToken`
 
 Inside `rs/moq-watch/src/`, per-rendition management adds `tokio::sync::{OnceCell, watch, oneshot, Mutex, Notify}` in `media.rs`, `audio.rs`, `video/decode.rs`, `video/frames.rs`, and `fake.rs`. Because `kio::Lock` (`rs/kio/src/lock.rs:25-57`) is a plain mutex with no waiter registration, every waited-on state below uses **`kio::Shared`** (`rs/kio/src/shared.rs:8-20`, which wakes parked polls on mutation) or `kio::Producer`/`kio::Consumer`.
 
 Collapse them onto `kio` cleanly:
 
-1. **Unify `Player` ↔ `Media` inputs, stop, and video queue + schedule wakeups under `kio`**:
+1. **Unify `Player` <-> `Media` inputs, stop, and video queue + schedule wakeups under `kio`**:
    - Fold `viewport: Option<Orientation>`, `controls: Controls`, and `stopped: bool` into `kio::Producer<Inputs>` / `kio::Consumer<Inputs>` (or inside `kio::Shared`, keeping input writes separate from the decoded frame queue), setting `stopped = true` on `Player::drop` and awaiting it via `kio::wait`.
-   - Replace the paired `video: Arc<Mutex<VecDeque<Picture>>>` + `drained: Arc<tokio::sync::Notify>` (`player.rs:440,443`, `media.rs:57,61,268,320,349,1496,1540,1600`, `video/decode.rs:97,549,554,602`, `video/frames.rs:11,43,61`) with a single `kio::Shared<VideoQueue>` holding both `pictures: VecDeque<Picture>` and a monotonic `wake: u64` revision counter.
-     - `Player::take_picture` pops from `pictures` and increments `wake` under the same lock (eliminating missed-wakeup gaps).
-     - Non-queue schedule wake sources — shared clock movement (`media.rs:1600`), audio rendition end (`media.rs:268`), and retired audio tail drain (`media.rs:320`) — call `video.wake()` (incrementing `wake` through `kio::Shared::lock`) so `video/decode.rs:549,554,602` wakes immediately from both timed `Step::Wait(Some(at))` and untimed `Step::Wait(None)` waits whenever the schedule shifts.
+   - Replace the paired `video: Arc<Mutex<VecDeque<Picture>>>` + `drained: Arc<tokio::sync::Notify>` (`player.rs:440,443`, `media.rs:57,61,117,268,320,349,791,1496,1540,1600`, `video/decode.rs:97,237,433,549,554,602`, `video/frames.rs:11,43,61,105-138`) with a single `kio::Shared<VideoQueue>` holding both `pictures: VecDeque<Picture>` and a monotonic `wake: u64` revision counter.
+     - `video::Frames::select` pops from `pictures` and increments `wake` under the same lock (eliminating missed-wakeup gaps).
+     - Every existing `notify_one` on `drained`/`changed` (including `decode.rs:433` media arrival/end, `decode.rs:237` delay move, `media.rs:117` queue reset, `media.rs:1600` clock move, `media.rs:268` audio rendition end, `media.rs:320` audio tail drain, and `media.rs:791` last audio sink quiet) becomes a `video.wake()` call incrementing `wake` through `kio::Shared::lock`, so `video/decode.rs:549,554,602` wakes immediately from both timed `Step::Wait(Some(at))` and untimed `Step::Wait(None)`/`Step::Next` waits.
 2. **Replace internal `tokio::sync` primitives across `rs/moq-watch/src/`**:
    - In `rs/moq-watch/src/media.rs:90,146,173,344-383,470-490,1373-1375,1504,1545`:
      - Replace per-rendition `Demand::_stop` `tokio::sync::oneshot` (`media.rs:356,486,1373`) with `kio::Producer<bool>` / `kio::Consumer<bool>` (or drop-signalled `kio::Shared<bool>`).

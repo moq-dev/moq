@@ -15,7 +15,7 @@ Today `ExportSink` (`rs/moq-cli/src/args.rs:1315-1380`) is already a typed per-f
 2. **Replace flat format fields in `SubscribeArgs` with `enum ExportMode`** (`rs/moq-cli/src/subscribe.rs:203-260,700-820`):
    - Keep shared fields (`catalog`, `select`) on `SubscribeArgs` alongside `mode: ExportMode`:
      - `ExportMode::Fmp4 { max_delay: Option<Duration>, fragment_duration: Option<Duration> }`
-     - `ExportMode::Mp4 { output: PathBuf, max_delay: Option<Duration>, fragment_duration: Option<Duration> }` — makes missing `--output` unrepresentable and removes the runtime `.context("an mp4 export records to --output")?` check (`subscribe.rs:729`).
+     - `ExportMode::Mp4 { output: PathBuf, max_delay: Option<Duration>, fragment_duration: Option<Duration> }`: makes missing `--output` unrepresentable and removes the runtime `.context("an mp4 export records to --output")?` check (`subscribe.rs:729`).
      - `ExportMode::Mkv { delay: Option<Duration>, fragment_duration: Option<Duration> }`
      - `ExportMode::Flv { delay: Option<Duration> }`
      - `ExportMode::AnnexB { codec: AnnexBCodec, max_delay: Option<Duration> }` (`H264 | H265`)
