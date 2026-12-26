@@ -107,6 +107,8 @@ pub(super) struct Reader {
 	pub(super) copies: Vec<Copy>,
 	/// The newest group handed out: a switch's boundary is never below it.
 	pub(super) newest: Option<u64>,
+	/// Borrow the newest group’s salvaged prefix while its reader still holds it for recovery.
+	pub(super) head: Weak<group::Handoff>,
 	/// The lowest group the reader knows the track to have, one handed out or that arrived on a
 	/// copy, kept past that copy being let go; see [`Reader::learn_first`].
 	pub(super) first: Option<u64>,
@@ -723,6 +725,13 @@ impl Reader {
 	/// reader that joins later, after the copies holding them are gone.
 	pub(super) fn resume_at(&self, key: Option<u64>, track: &track::Consumer) -> Option<Position> {
 		let (resume, handoff) = self.held_at(key)?;
+		if key == Some(11000) {
+			eprintln!(
+				"RESUME key={key:?} resume={resume:?} salvaged={} newest={:?}",
+				handoff.salvaged(),
+				self.newest
+			);
+		}
 		track.lend_head(resume.group, &handoff);
 		Some(resume)
 	}
@@ -734,8 +743,10 @@ impl Reader {
 	/// its first frame.
 	pub(super) fn held_at(&self, key: Option<u64>) -> Option<(Position, Arc<group::Handoff>)> {
 		let key = key?;
+		let head = self.head.upgrade().filter(|_| self.newest == Some(key));
 		(self.copies.iter())
 			.filter_map(|copy| Some(copy.track.peek_group(key)?.handoff()))
+			.chain(head.filter(|handoff| handoff.salvaged()))
 			.filter_map(|handoff| Some((handoff.extent()?.frames_from_first()?, handoff)))
 			.max_by_key(|(frames, _)| *frames)
 			.map(|(frames, handoff)| (Position::new(key, frames), handoff))
@@ -1577,7 +1588,11 @@ impl Reader {
 		if let Some(refused) = &mut self.refused {
 			refused.lost.remove(key..key.saturating_add(1));
 		}
-		self.newest = self.newest.max(Some(key));
+		let handoff = group.handoff();
+		if self.newest.is_none_or(|newest| key >= newest) {
+			self.newest = Some(key);
+			self.head = Arc::downgrade(&handoff);
+		}
 		self.first = Some(self.first.map_or(key, |first| first.min(key)));
 		// Another copy holding the group, now or once it lands there, is where a failure
 		// continues it, so it stays while the group is read; see [`Copy::retains`]. Recorded
@@ -1590,7 +1605,6 @@ impl Reader {
 		let out = Arc::new(());
 		self.out.push((key, Arc::downgrade(&out)));
 		let copy = &self.copies[index];
-		let handoff = group.handoff();
 		let filled = group.filled();
 		group.with_recover(Recover {
 			key,

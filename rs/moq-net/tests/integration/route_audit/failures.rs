@@ -122,7 +122,7 @@ async fn failures(seed: u64, relays: usize) -> Duration {
 	}
 	let ingests = [0, relays / 2];
 	let source = Source::new(1, None);
-	let _feed = Feed::start(vec![source.track.clone()], "P");
+	let _feed = Feed::grouped(vec![source.track.clone()], "P", 10);
 	let mut pushes = Vec::new();
 	for &ingest in &ingests {
 		pushes.push(source.push(&mesh.relays[ingest], lite07(), 1).await);
@@ -326,4 +326,33 @@ async fn a_route_moving_partway_through_a_group_resends_no_frame() {
 			);
 		}
 	}
+}
+
+/// A relay dies while its next hop is reading a group. The next hop keeps the client
+/// subscription and re-subscribes through the same link to the surviving ingest, starting
+/// after the frames salvaged from the failed copy.
+#[kio::test]
+async fn a_failed_upstream_resumes_past_the_salvaged_group_prefix() {
+	let mut mesh = Mesh::new(4);
+	mesh.join(0, 2, Join::peer(1)).await;
+	mesh.join(1, 2, Join::peer(2)).await;
+	mesh.join(2, 3, Join::peer(1)).await;
+	let source = Source::new(1, None);
+	let _feed = Feed::grouped(vec![source.track.clone()], "P", 10);
+	let _x = source.push(&mesh.relays[0], lite07(), 1).await;
+	let _y = source.push(&mesh.relays[1], lite07(), 1).await;
+	quiesce().await;
+	let mut readers = readers(&mesh).await;
+
+	kio::clock::sleep(CADENCE * 3).await;
+	let since = kio::clock::now();
+	mesh.kill(0);
+	quiesce().await;
+	for (i, report) in reports(&mut readers, since, "upstream dies mid-group")
+		.iter()
+		.enumerate()
+	{
+		assert!(report.seamless(), "R{i}: {report:?}");
+	}
+	assert_eq!(mesh.doubled(), [], "no frame crosses A-B twice after upstream death");
 }

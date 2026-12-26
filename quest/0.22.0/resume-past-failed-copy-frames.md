@@ -39,3 +39,7 @@ Public API: none. Wire: none.
 ## Related
 
 - [PR #13987](https://github.com/moq-dev/moq/pull/13987) - replaced `ResumeReader.tla` with a `klaw` resume model
+
+## Waiting
+
+- Maintainer: seed 35 still reports overlapping duplicate frames across route subscriptions after the resume fix, while seeds 2, 13, 33, 43, and 46 pass. Should this cross-session overlap be fixed in the relay handover path before landing, or should the audit classify this independently from failed-copy recovery? (Recommended) fix the handover overlap first to preserve the strict duplicate invariant.
