@@ -920,7 +920,7 @@ impl Consumer {
 
 	/// Mark the group as still being read, so a slow batch drain does not expire it.
 	pub(crate) fn keep_alive(&self) {
-		self.cursor.state.read().charge.refresh();
+		self.cursor.refresh_if_stale();
 	}
 
 	/// Record a cache access from the consumer side: a parked group re-offered to

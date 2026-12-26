@@ -1691,6 +1691,26 @@ fn keep_alive_keeps_the_counted_access_mean_balanced() {
 	);
 }
 
+/// A frame sent from a batch records its access while the group's lock is taken.
+#[test]
+#[cfg(feature = "async")]
+fn keep_alive_and_prefetched_reads_take_no_group_lock() {
+	let pool = cache::Pool::new(cache::Config::default().with_capacity(1_000_000));
+	let (producer, mut consumer) = prefetched_consumer(&pool, std::time::Duration::MAX);
+	let before = producer.handle.cache_accessed();
+	pool.step(std::time::Duration::from_millis(100));
+
+	// Taking the lock below would deadlock.
+	let locked = producer.handle.state.read();
+	consumer.keep_alive();
+	let kept = producer.handle.cache_accessed();
+	assert!(kept > before);
+	pool.step(std::time::Duration::from_millis(100));
+	consumer.read_frame().now_or_never().unwrap().unwrap().unwrap();
+	assert!(producer.handle.cache_accessed() > kept);
+	drop(locked);
+}
+
 #[test]
 #[cfg(feature = "async")]
 fn prefetch_refresh_honors_pool_expiry() {

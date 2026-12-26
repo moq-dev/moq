@@ -88,9 +88,9 @@ pub(super) struct Alive {
 	// no reader can observe `GroupState::started()` true (so `poll_started` skips registering)
 	// while seeing a stale false here.
 	pub(super) started: AtomicBool,
-	// The cache stamp `GroupState::charge` maintains, held here as well so the
-	// eviction and expiry walks can weigh a candidate without taking the group lock
-	// they already hold the track lock over.
+	// The cache stamp `GroupState::charge` shares, held here as well so readers record their
+	// accesses without the group lock, and so the eviction and expiry walks can weigh a
+	// candidate without taking the group lock they already hold the track lock over.
 	pub(super) access: Arc<cache::Access>,
 	// The `GroupState::pace` cursors read committed frames from and report their reads to,
 	// both without the group lock.
@@ -1226,11 +1226,10 @@ impl Handle {
 
 	/// Record a cache access (delivery to a subscriber, a FETCH hit, or a fetched
 	/// backfill's birth), protecting the group from eviction and restarting its
-	/// expiry clock. Stamps through a read guard, whose release never notifies, so
-	/// delivery can't wake every consumer parked on the group. Harmless on a
-	/// closed group: its charge is already cleared.
+	/// expiry clock. Takes no lock and wakes no consumer parked on the group. Harmless
+	/// on a closed group: its charge is already cleared.
 	pub(in crate::model) fn cache_refresh(&self) {
-		self.state.read().charge.refresh();
+		self.alive.access.refresh(self.cache.pool());
 	}
 
 	/// Create a new consumer for the group.
@@ -1292,7 +1291,7 @@ impl Handle {
 				budget: InflateBudget::default(),
 				cache: self.cache.clone(),
 				alive: self.alive.clone(),
-				reading: self.alive.pace.join(0, self.cache.pool().now()),
+				reading: self.alive.pace.join(0),
 			},
 			// Untagged: a tagged track attaches the egress meter via `with_meter`
 			// when it hands the consumer to a subscriber/fetch.

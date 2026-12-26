@@ -96,6 +96,11 @@ const WRITE_BOOST: u64 = 1;
 const READ_BOOST: u64 = 2;
 const ACCESS_SHIFT: u32 = 2;
 
+/// Set in [`Access::stamp`] while the group is a sample in the pool's access mean, beside the
+/// stamp so one atomic step sees both. Ticks never reach it (see [`TICK_MS`]).
+const COUNTED: u64 = 1 << 63;
+const STAMP_MASK: u64 = !COUNTED;
+
 /// Finished deflate encoders a pool keeps for its next compressed groups, about 3 MiB at
 /// [`flate::ENCODER_HEAP`] each: enough for the groups a few busy tracks finish and start at
 /// once to reuse one another's, while a track idle between groups holds none.
@@ -898,7 +903,10 @@ impl Pool {
 
 	/// Encode the current clock tick and an access-priority tie breaker.
 	fn stamp(&self, boost: u64) -> u64 {
-		self.now().saturating_mul(1 << ACCESS_SHIFT).saturating_add(boost)
+		self.now()
+			.saturating_mul(1 << ACCESS_SHIFT)
+			.saturating_add(boost)
+			.min(STAMP_MASK)
 	}
 
 	/// Mean last-access tick across the evictable population, or `None` when it is
@@ -906,7 +914,11 @@ impl Pool {
 	/// under concurrent updates; eviction only needs a rough frontier.
 	pub(super) fn average(&self) -> Option<u64> {
 		let count = self.inner.access_count.load(Ordering::Relaxed);
-		self.inner.access_sum.load(Ordering::Relaxed).checked_div(count)
+		// A group removed between a racing access's stamp and its sum update briefly takes out
+		// more than it put in. The sum stays below 2^63 (see [`TICK_MS`]), so a wrapped one
+		// reads as negative: protect every group for that instant rather than none.
+		let sum = i64::try_from(self.inner.access_sum.load(Ordering::Relaxed)).unwrap_or(0);
+		sum.unsigned_abs().checked_div(count)
 	}
 
 	/// A group with last-access tick `ts` joined the evictable population.
@@ -2240,7 +2252,6 @@ impl Track {
 			bytes: ENTRY_OVERHEAD,
 			access,
 			demoted: false,
-			counted: false,
 			footprint: Arc::new(Footprint {
 				content: AtomicU64::new(0),
 				fixed: AtomicU64::new(ENTRY_OVERHEAD),
@@ -2955,19 +2966,17 @@ pub(super) struct Charge {
 	// Bytes currently charged, including ENTRY_OVERHEAD, released on drop.
 	bytes: u64,
 	// The group's last-access stamp, shared with the handles that read it during a
-	// track scan. Only ever written here, under the group's state lock.
+	// track scan and the readers that advance it, neither under the group's state lock.
+	// Also says whether the group is a sample in the pool's access mean: it is in the
+	// evictable population and pressure does not always spare it (a consumer pin, or a floor
+	// its session's budget bounds), so old kept groups never drag the mean below every group
+	// pressure may take. An unbudgeted floor or a fill's hold stays sampled: each is spared
+	// only while it fits, and evicted against the mean like any other group past that. Only
+	// this charge changes that, through `&mut self`.
 	access: Arc<Access>,
 	// Whether the group entered the evictable population: demoted from the live edge, or
 	// inserted behind it.
 	demoted: bool,
-	// Whether `access` is currently a sample in the pool's access mean: the group is in the
-	// evictable population and pressure does not always spare it (a consumer pin, or a floor
-	// its session's budget bounds), so old kept groups never drag the mean below every group
-	// pressure may take. An unbudgeted floor or a fill's hold stays sampled: each is spared
-	// only while it fits, and evicted against the mean like any other group past that. A plain bool: it only changes through
-	// `&mut self` and is only read while updating the mean, which the owning state's lock
-	// already serializes.
-	counted: bool,
 	// Every byte the group bills, its extras' included, and whether they bill its session's
 	// live edges.
 	footprint: Arc<Footprint>,
@@ -2990,10 +2999,11 @@ pub(super) struct Charge {
 /// lock inside the other once per candidate.
 ///
 /// Atomic for a second reason on the write side: a kio write guard's release notifies
-/// every parked consumer, and a mere cache access must not wake anyone, so [`Charge`]
-/// stamps this through a shared guard.
+/// every parked consumer, and a mere cache access must not wake anyone. Readers record
+/// theirs here with no guard at all, on every frame they send.
 #[derive(Default)]
 pub(super) struct Access {
+	// The last access's tick and boost, and the [`COUNTED`] flag.
 	stamp: AtomicU64,
 	expires: AtomicU64,
 }
@@ -3008,12 +3018,15 @@ impl Access {
 
 	/// The stamp, tie-breaking bits included.
 	pub(super) fn get(&self) -> u64 {
-		self.stamp.load(Ordering::Relaxed)
+		self.stamp.load(Ordering::Relaxed) & STAMP_MASK
 	}
 
 	/// Clear the expiration timestamp until a cleanup pass observes this access.
-	pub(super) fn touch(&self) {
-		self.expires.store(u64::MAX, Ordering::Relaxed);
+	fn touch(&self) {
+		// Already clear for most frames: leave the line shared among readers.
+		if self.expires.load(Ordering::Relaxed) != u64::MAX {
+			self.expires.store(u64::MAX, Ordering::Relaxed);
+		}
 	}
 
 	/// The last access tick, assigning undated activity only during cleanup.
@@ -3031,16 +3044,62 @@ impl Access {
 		(tick != u64::MAX).then_some(tick)
 	}
 
-	/// Advance to `target` if it is newer, returning the previous stamp.
-	fn bump(&self, target: u64) -> u64 {
+	/// Record a cache read in `pool`, which the group's charge bills, without the group's lock.
+	pub(super) fn refresh(&self, pool: &Pool) {
+		self.advance(pool, READ_BOOST);
+	}
+
+	/// Restart the idle clock and advance the stamp to `pool`'s current tick with `boost`
+	/// priority, moving the group's sample in the access mean along. Returns the tick.
+	///
+	/// The boost breaks ties within one coarse tick: written content outranks
+	/// merely-inserted content, and explicitly read content outranks both, so a
+	/// same-tick access still reads as strictly newer than the population mean of
+	/// weaker accesses. Idempotent within a tick (monotone, never regressing).
+	fn advance(&self, pool: &Pool, boost: u64) -> u64 {
+		// Cleanup assigns the next supplied timestamp to this access.
+		self.touch();
+		let target = pool.stamp(boost);
 		// Most frames share a tick. Avoid a write to the stamp readers share.
-		let current = self.get();
-		if current >= target {
-			return current;
+		let mut current = self.stamp.load(Ordering::Relaxed);
+		while current & STAMP_MASK < target {
+			let counted = current & COUNTED;
+			match self
+				.stamp
+				.compare_exchange_weak(current, counted | target, Ordering::Relaxed, Ordering::Relaxed)
+			{
+				// The swap saw whether the group was sampled and at what stamp, so exactly one
+				// access or transition accounts for each move.
+				Ok(_) => {
+					if counted != 0 {
+						pool.access_refresh(current & STAMP_MASK, target);
+					}
+					break;
+				}
+				Err(actual) => current = actual,
+			}
 		}
-		// `fetch_max` keeps the stamp monotone, and its prior value makes the
-		// paired mean update exact even for back-to-back accesses.
-		self.stamp.fetch_max(target, Ordering::Relaxed)
+		target >> ACCESS_SHIFT
+	}
+
+	/// Whether the group is a sample in the pool's access mean.
+	fn counted(&self) -> bool {
+		self.stamp.load(Ordering::Relaxed) & COUNTED != 0
+	}
+
+	/// Sample the group into `pool`'s access mean, at the stamp the flag was set over.
+	/// Transitions are serialized by the owning [`Charge`]; only accesses race them.
+	fn count(&self, pool: &Pool) {
+		let prior = self.stamp.fetch_or(COUNTED, Ordering::Relaxed);
+		debug_assert_eq!(prior & COUNTED, 0, "sampled twice");
+		pool.access_insert(prior & STAMP_MASK);
+	}
+
+	/// Take the sample back out, at the stamp the flag was cleared from.
+	fn uncount(&self, pool: &Pool) {
+		let prior = self.stamp.fetch_and(!COUNTED, Ordering::Relaxed);
+		debug_assert_ne!(prior & COUNTED, 0, "never sampled");
+		pool.access_remove(prior & STAMP_MASK);
 	}
 }
 
@@ -3062,7 +3121,7 @@ impl Charge {
 			if self.footprint.add(track, n) {
 				track.edge_grew();
 			}
-			if self.counted {
+			if self.access.counted() {
 				track.cold.fetch_add(n, Ordering::Relaxed);
 			}
 			self.bytes += n;
@@ -3080,7 +3139,7 @@ impl Charge {
 			self.footprint.sub(track, content);
 			self.footprint.sub_fixed(track, n - content);
 			self.content -= content;
-			if self.counted {
+			if self.access.counted() {
 				track.cold.fetch_sub(n, Ordering::Relaxed);
 			}
 			self.bytes -= n;
@@ -3101,7 +3160,7 @@ impl Charge {
 			.bytes
 			.checked_sub(bytes)
 			.expect("transferred payload must already be charged");
-		if self.counted {
+		if self.access.counted() {
 			track.cold.fetch_sub(bytes, Ordering::Relaxed);
 		}
 		// Still in the footprint, now through the extra.
@@ -3131,6 +3190,7 @@ impl Charge {
 	}
 
 	/// Tick of the group's last cache access.
+	#[cfg(test)]
 	pub(super) fn accessed(&self) -> u64 {
 		self.access.get()
 	}
@@ -3155,18 +3215,17 @@ impl Charge {
 		let marks = self.marks();
 		let kept = marks & Mark::Pinned.bit() != 0 || (marks & Mark::Floor.bit() != 0 && track.edges.bounded());
 		let counted = self.demoted && !kept;
-		match (self.counted, counted) {
+		match (self.access.counted(), counted) {
 			(false, true) => {
 				track.cold.fetch_add(self.bytes, Ordering::Relaxed);
-				track.pool.access_insert(self.accessed());
+				self.access.count(&track.pool);
 			}
 			(true, false) => {
 				track.cold.fetch_sub(self.bytes, Ordering::Relaxed);
-				track.pool.access_remove(self.accessed());
+				self.access.uncount(&track.pool);
 			}
 			_ => {}
 		}
-		self.counted = counted;
 	}
 
 	/// Stop billing the session, as the group leaves the cache, without entering the
@@ -3287,24 +3346,11 @@ impl Charge {
 		self.touch(WRITE_BOOST)
 	}
 
-	/// Advance the last-access stamp to the current clock tick with `boost` priority.
-	///
-	/// The boost breaks ties within one coarse tick: written content outranks
-	/// merely-inserted content, and explicitly read content outranks both, so a
-	/// same-tick access still reads as strictly newer than the population mean of
-	/// weaker accesses. Idempotent within a tick (monotone, never regressing), so
-	/// repeated accesses remain idempotent without advancing the expiry clock.
-	/// Returns the tick it read, or `None` when the charge is detached.
+	/// Advance the last-access stamp to the current clock tick with `boost` priority, returning
+	/// the tick, or `None` when the charge is detached.
 	fn touch(&self, boost: u64) -> Option<u64> {
 		let track = self.track.as_ref()?;
-		// Cleanup assigns the next supplied timestamp to this access.
-		self.access.touch();
-		let target = track.pool.stamp(boost);
-		let prev = self.access.bump(target);
-		if target > prev && self.counted {
-			track.pool.access_refresh(prev, target);
-		}
-		Some(target >> ACCESS_SHIFT)
+		Some(self.access.advance(&track.pool, boost))
 	}
 
 	/// The track account this charge bills, unless it is detached.

@@ -115,9 +115,6 @@ struct Cursor {
 	// Set as its cursor drops, before the registration does, so a look racing the drop
 	// never counts it.
 	gone: AtomicBool,
-	// The cache tick its reads last stamped the group at, kept here only to share the
-	// allocation: nothing but the cursor reads it.
-	refreshed: AtomicU64,
 }
 
 /// A copy's cursors: weak, so a cursor dropping leaves nothing to deregister.
@@ -131,27 +128,12 @@ struct Readers {
 /// Where one cursor reads next, registered with its copy's [`Pace`].
 pub(super) struct Reading(Arc<Cursor>);
 
-impl Reading {
-	/// The cache tick the cursor's reads last stamped its group at.
-	#[inline]
-	pub fn refreshed(&self) -> u64 {
-		self.0.refreshed.load(Ordering::Relaxed)
-	}
-
-	/// The cursor's reads stamped its group at `tick`.
-	#[inline]
-	pub fn refresh(&self, tick: u64) {
-		self.0.refreshed.store(tick, Ordering::Relaxed);
-	}
-}
-
 impl Pace {
-	/// Register a cursor reading frame `index` next, its reads last stamped at `refreshed`.
-	pub fn join(&self, index: usize, refreshed: u64) -> Reading {
+	/// Register a cursor reading frame `index` next.
+	pub fn join(&self, index: usize) -> Reading {
 		let reading = Arc::new(Cursor {
 			at: AtomicUsize::new(index),
 			gone: AtomicBool::new(false),
-			refreshed: AtomicU64::new(refreshed),
 		});
 		let mut readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
 		let cursors = &mut readers.cursors;

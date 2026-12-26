@@ -40,7 +40,7 @@ pub(super) struct Cursor {
 	pub(super) alive: Arc<Alive>,
 	// Where this cursor reads next, as its copy's pace sees it: frames below every cursor's
 	// are shed first under memory pressure. Synced at each refill, so it trails `index` by at
-	// most a batch it already holds. Also keeps the tick its reads last stamped the group at.
+	// most a batch it already holds.
 	pub(super) reading: super::super::pace::Reading,
 }
 
@@ -60,7 +60,7 @@ impl Clone for Cursor {
 			budget: InflateBudget::default(),
 			cache: self.cache.clone(),
 			alive: self.alive.clone(),
-			reading: self.alive.pace.join(self.index, self.reading.refreshed()),
+			reading: self.alive.pace.join(self.index),
 		}
 	}
 }
@@ -111,14 +111,9 @@ impl Cursor {
 		self.state.read().content_range(start, end)
 	}
 
-	/// Record prefetched reads, updating the eviction rank once per sampled tick.
-	pub(super) fn refresh_if_stale(&mut self) {
-		self.alive.access.touch();
-		let tick = self.cache.pool().now();
-		if tick != self.reading.refreshed() {
-			self.state.read().charge.refresh();
-			self.reading.refresh(tick);
-		}
+	/// Record a read without the group's lock, updating the eviction rank once per sampled tick.
+	pub(super) fn refresh_if_stale(&self) {
+		self.alive.access.refresh(self.cache.pool());
 	}
 
 	// A helper to automatically apply Dropped if the state is closed without an error.
@@ -351,8 +346,6 @@ impl Cursor {
 			ready!(self.poll_yield(waiter));
 		}
 
-		// The refill already updated the eviction rank under the group lock.
-		self.reading.refresh(self.cache.pool().now());
 		self.at(index + self.prefetch.len());
 
 		// A fresh batch was just filled (empty only on a clean end). Count the whole

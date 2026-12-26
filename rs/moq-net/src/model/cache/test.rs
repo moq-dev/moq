@@ -495,6 +495,71 @@ fn refresh_updates_a_counted_sample() {
 	assert_eq!(pool.average(), None);
 }
 
+/// Readers stamp the group without its lock while its owner samples it in and out.
+#[test]
+fn lock_free_refreshes_race_sampling_without_drift() {
+	const READERS: usize = 3;
+	const ROUNDS: usize = if cfg!(miri) { 8 } else { 500 };
+	const TICK: Duration = Duration::from_millis(TICK_MS);
+
+	let pool = bounded(1_000_000);
+	// Another sample, which any drift in the raced one would show beside.
+	let mut other = charge(&pool);
+	other.demote();
+	let mut raced = charge(&pool);
+	let access = raced.access();
+	let barrier = std::sync::Barrier::new(READERS + 1);
+	std::thread::scope(|scope| {
+		for _ in 0..READERS {
+			scope.spawn(|| {
+				for _ in 0..ROUNDS {
+					barrier.wait();
+					access.refresh(&pool);
+					access.refresh(&pool);
+					barrier.wait();
+				}
+			});
+		}
+		for round in 0..ROUNDS {
+			pool.step(TICK);
+			barrier.wait();
+			match round % 4 {
+				0 => raced.demote(),
+				1 => raced.mark(Mark::Pinned, true),
+				2 => raced.mark(Mark::Pinned, false),
+				_ => raced.clear(),
+			}
+			barrier.wait();
+
+			// Every thread is parked, so the pool must hold exactly the sampled stamps.
+			let raced_in = matches!(round % 4, 0 | 2);
+			let sum = other.accessed() + if raced_in { raced.accessed() } else { 0 };
+			assert_eq!(raced.accessed(), pool.stamp(READ_BOOST), "round {round}");
+			assert_eq!(pool.inner.access_sum.load(Ordering::Relaxed), sum, "round {round}");
+			assert_eq!(
+				pool.inner.access_count.load(Ordering::Relaxed),
+				1 + u64::from(raced_in),
+				"round {round}"
+			);
+		}
+	});
+	drop((other, raced));
+	assert_eq!(pool.inner.access_sum.load(Ordering::Relaxed), 0);
+	assert_eq!(pool.average(), None);
+}
+
+/// A removal can overtake the sum update of the access it saw.
+#[test]
+fn average_survives_a_removal_overtaking_a_refresh() {
+	let pool = bounded(1000);
+	pool.access_insert(10);
+	pool.access_insert(10);
+	pool.access_remove(100);
+	assert_eq!(pool.average(), Some(0), "a wrapped sum protects groups");
+	pool.access_refresh(10, 100);
+	assert_eq!(pool.average(), Some(10));
+}
+
 #[test]
 fn refresh_protects_within_a_tick() {
 	let pool = bounded(1000);

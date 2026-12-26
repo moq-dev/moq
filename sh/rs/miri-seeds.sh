@@ -35,6 +35,7 @@ kio_tests=(
 # moq-net has both scoped and unscoped thread spawns.
 net_tests=(
     ietf::publisher::range_tests::subscribe_ok_reports_a_staged_replay
+    model::cache::test::lock_free_refreshes_race_sampling_without_drift
     model::frame::tests::a_delivery_attaching_mid_write_publishes_one_payload
     model::frame::tests::growing_buffer_reads_across_threads
     model::frame::tests::simultaneous_deliveries_publish_one_segmented_payload
