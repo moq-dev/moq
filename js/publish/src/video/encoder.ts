@@ -524,19 +524,27 @@ export class Encoder {
 		let budget = 0;
 		let previousBudget: number | undefined;
 		let resetForDrop = false;
+		const backlog = () => sample?.peek()?.egress?.outstanding;
 		effect.watch(this.#live, (live) => {
 			if (!live) return;
 			const measured = sample?.peek()?.estimatedSendRate;
+			const outstanding = backlog();
+			const tooSlow = outstanding !== undefined && live.rate > 0 && outstanding * 8 > live.rate * 0.5;
+			if (resetForDrop && (!tooSlow || measured === undefined || live.rate >= measured)) resetForDrop = false;
 			if (
 				measured !== undefined &&
 				previousBudget !== undefined &&
 				live.rate < previousBudget &&
+				(previousBudget > 0 || live.rate > 0) &&
 				live.rate < measured &&
+				tooSlow &&
 				!resetForDrop
 			) {
 				// A lower grant means the uplink has dropped below the queued group. Abandon the page's
 				// copy so the transport resets its stream, and force the next frame to be a keyframe.
 				producer.reset();
+				quantizer?.control.reset();
+				overrun.level = 0;
 				this.#cut = true;
 				resetForDrop = true;
 			}
@@ -740,9 +748,11 @@ export class Encoder {
 							if (keyFrame) {
 								lastKeyframe = frame.timestamp;
 								resized = false;
-								resetForDrop = false;
 								// Any keyframe serves an outstanding request and every join before it.
 								this.#cut = false;
+								const outstanding = backlog();
+								if (!(outstanding !== undefined && bitrate > 0 && outstanding * 8 > bitrate * 0.5))
+									resetForDrop = false;
 								answer();
 							}
 

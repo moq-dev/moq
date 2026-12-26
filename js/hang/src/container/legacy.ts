@@ -385,8 +385,7 @@ export class Producer {
 	 * Abandon the open group while keeping the track available for a keyframe restart.
 	 * @internal
 	 */
-	reset(): boolean {
-		const reset = this.#group !== undefined;
+	reset(): void {
 		this.#group?.abort();
 		this.#group = undefined;
 		this.#end = undefined;
@@ -398,12 +397,11 @@ export class Producer {
 		this.#sourceEnd = undefined;
 		this.#floor = undefined;
 		this.#ceiling = undefined;
-		this.#skipping = false;
+		this.#skipping = true;
 		this.#keyframe = undefined;
 		this.#tainted = false;
 		this.#interval = undefined;
 		this.#marked = false;
-		return reset;
 	}
 
 	// Flush and close the current group at the supplied or estimated end timestamp, whole at the

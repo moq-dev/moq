@@ -1848,7 +1848,8 @@ test("a traced uplink drop resets the queued video group before the slow link ca
 		await recording.send(100);
 		// The traced cut is 2 Mbps to 500 kbps. A 100 KB group would take 1.6 seconds on the
 		// new link, so the page drops it before encoding the next keyframe.
-		sample.set({ at: now(), estimatedSendRate: 2_000_000 });
+		const drop = { at: now(), estimatedSendRate: 2_000_000, egress: { delivered: 20_000, outstanding: 100_000 } };
+		sample.set(drop);
 		estimate.set(500_000);
 		await settle();
 		await recording.send(200);
