@@ -64,10 +64,11 @@ grid/model constructors and tests as needed. A paused-time or unit test must sho
 
 Keep the implementation local to `moq-hls`, with no new `Config` field, server-wide
 broadcast ledger, fair-share bucket, LRU policy, or blocking broadcaster behavior.
-Run focused deterministic tests for same-name single-flight, the 64-name ceiling,
-slot release after timeout/error/cancellation, the 16-predecessor takeover bound,
-the `503`/`no-store` router response, and per-rendition grid sizing, then retain the
-existing lifecycle, cold-claim, identity, and segment tests.
+Run focused deterministic tests for same-name single-flight, a first waiter dropping
+while a second completes, the 64-name ceiling, slot release after
+timeout/error/cancellation, the 16-predecessor takeover bound, the `503`/`no-store`
+router response, and per-rendition grid sizing, then retain the existing lifecycle,
+cold-claim, identity, and segment tests.
 
 ## Related
 
