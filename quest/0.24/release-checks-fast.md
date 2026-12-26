@@ -34,8 +34,6 @@ Measured in Nightly [46499174170](https://github.com/moq-dev/moq/actions/runs/46
 | `Release FFI / Shared moq-ffi` (macOS, iOS, Windows) | hosted | 15 to 23 | `mbx`; Python wheel repeats stay on `maturin`/UniFFI until `kixel-ai/rattle2` `snek ffi` v2 (`quest/m18/README.md`) replaces UniFFI |
 | `Release FFI / Release Dart FFI / x86_64-apple-darwin`, `x86_64-apple-ios` | `macos-latest` | 14, 21 | deleted by [drop x86_64 macOS](https://github.com/moq-dev/moq/pull/10302) |
 
-Instructions runs a batch count up to the candidate's merge base with `main` only when no batch has counted that far, usually a few landings ([the release count](/quest/0.24/release-count.md)); a toolchain or pin bump counts everything and takes longer. Record both times here.
-
 Caching and dependency decoupling:
 
 - Platform suite fan-out and Rust test sharding (folded 2026-12-24 from [moq-dev/moq#13751](https://github.com/moq-dev/moq/issues/13751)): `.github/workflows/platform.yml` currently runs every suite strictly serially inside monolithic `Windows` and `macOS` jobs. In run [51640695924](https://github.com/moq-dev/moq/actions/runs/51640695924) (39m09s wall; ~97 job-hrs/30d combined across standalone `Platform` and `Nightly / platform`):
