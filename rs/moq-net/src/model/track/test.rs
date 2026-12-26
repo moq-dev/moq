@@ -6675,6 +6675,30 @@ fn an_open_read_on_a_sealed_copy_wakes_at_its_final_groups_first_frame() {
 	}
 }
 
+/// The final group reported but never delivered, a sealed copy asks for it once, even when the
+/// answer only repeats what the live subscription was told of that time before the end: a widening
+/// read then ends rather than wait for good.
+#[test]
+#[cfg(feature = "async")]
+fn a_sealed_copy_takes_an_answer_its_live_subscription_heard() {
+	let (producer, _requests) = short();
+	producer.report_largest(Position::group(8000), true);
+	producer.time_starts([(8000, Some(2000))]);
+	seal(&producer);
+	let noop = kio::Waiter::noop();
+	let latest = Subscription::default().with_ranges([Range::from(Start::LATEST)]);
+	let mut reader = producer.subscribe(latest.with_max(None));
+	assert_eq!(drain_groups(&mut reader), [2000, 0]);
+	assert!(reader.poll_recv_group(&noop).is_pending(), "the final group may be newer");
+	assert_eq!(producer.subscription().unwrap().asks, [8000]);
+	producer.time_starts([(8000, Some(2000))]);
+	assert!(reader.poll_recv_group(&noop).is_pending(), "the rest is fetched");
+	assert!(producer.subscription().unwrap().asks.is_empty(), "answered");
+	producer.skip_groups(1..2000);
+	producer.skip_groups(2001..8001);
+	assert!(matches!(reader.poll_recv_group(&noop), Poll::Ready(Ok(None))), "ended");
+}
+
 /// The publisher dropping every group past the newest held leaves none to ask for.
 #[test]
 #[cfg(feature = "async")]

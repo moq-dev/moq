@@ -6390,6 +6390,28 @@ test("a live join on a sealed copy fails with the refusal of its tail", async ()
 	requests.close();
 });
 
+// The final group reported but never delivered. Mirrors the Rust
+// `a_sealed_copy_takes_an_answer_its_live_subscription_heard`.
+test("a sealed copy takes an answer its live subscription heard", async () => {
+	const { producer, requests } = short();
+	hooks.reportedGroup(producer, 8000n);
+	hooks.timeStarts(producer, new Map([[8000n, 2000n]]));
+	seal(producer);
+	const reader = producer.subscribe({
+		ranges: [{ start: { live: { min: null, max: null } }, order: "ascending" }],
+	});
+	const held = [await reader.recvGroup(), await reader.recvGroup()].map((group) => group?.start);
+	expect(held.toSorted()).toEqual([0n, 2000n]);
+	const next = reader.recvGroup();
+	expect(await settled(next)).toBe(false);
+	expect(hooks.requested(producer).asks()).toEqual([8000n]);
+	hooks.timeStarts(producer, new Map([[8000n, 2000n]]));
+	expect(await settled(next)).toBe(true);
+	expect(await next).toBeUndefined();
+	expect(hooks.requested(producer).asks()).toEqual([]);
+	requests.close();
+});
+
 // A session that recovers nothing more leaves the join the newest group held.
 test("a live join on a sealed copy nobody serves starts at the newest group held", async () => {
 	const { requests, reader } = sealedShort();

@@ -32,6 +32,10 @@ export class Delivered {
 	// Span a budget fold closed without necessarily telling the wire. Only the
 	// publisher's exact record can say which verdicts it already reported.
 	#unreported: Run | undefined;
+	// The parts of the gaps folds closed that the upstream publisher gave up as stale, and the budget it
+	// judged each under, in milliseconds, until its reader takes them. Mirrors the Rust
+	// `Delivered::outdated`.
+	#outdated: (Run & { budget: number })[] = [];
 	// How many times {@link remove} took keys back.
 	#removals = 0;
 
@@ -234,6 +238,20 @@ export class Delivered {
 		if (floor <= 0n) return;
 		this.forgetBelow(floor);
 		this.#unjudged?.remove(0n, floor);
+	}
+
+	/**
+	 * Before a fold closes `run`, part of a gap, keep that the upstream publisher gave it up as stale
+	 * under its `budget`, for {@link takeOutdated}.
+	 */
+	keepOutdated(run: Run & { budget: number }): void {
+		this.#outdated.push(run);
+	}
+
+	/** The stale runs folds closed since the last call, each with the budget that judged it. */
+	takeOutdated(): readonly (Run & { budget: number })[] {
+		if (this.#outdated.length === 0) return this.#outdated;
+		return this.#outdated.splice(0);
 	}
 
 	/** Count every key below `floor` as handed out. */
