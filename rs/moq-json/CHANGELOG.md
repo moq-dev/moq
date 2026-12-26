@@ -23,11 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(json)* refuse duplicate keys in every encoder ([#13691](https://github.com/moq-dev/moq/pull/13691))
 - *(json)* a window consumer resyncs after a frame that fails to decode ([#13683](https://github.com/moq-dev/moq/pull/13683))
 - *(json)* read a lost newest snapshot group again ([#13524](https://github.com/moq-dev/moq/pull/13524))
-- revert unreleased 0.22 audit APIs and internalize cluster reset key ([#13279](https://github.com/moq-dev/moq/pull/13279))
 
 ### Other
 
-- merge release into main and bump 0.22 patch versions
 - *(deps)* trim tokio/full and replace futures with futures-util ([#14207](https://github.com/moq-dev/moq/pull/14207))
 - *(rs)* consolidate the json, auth, watch, crypto, qmux and media library suites ([#13946](https://github.com/moq-dev/moq/pull/13946))
 - Stop using Min Age on moq-lite-07 and delete relay join-placement state ([#13632](https://github.com/moq-dev/moq/pull/13632))

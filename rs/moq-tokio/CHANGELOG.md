@@ -11,13 +11,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Client::rebind` moves a client's live QUIC sessions, and its later dials, to a new local address without a redial. Call it when the device changes networks.
+- `connection::Monitor::peer_implementation` is the implementation the serving session's peer named in its SETUP, if any.
+- `Client::link` reaches a server for a [`kixel_net::link`](https://docs.rs/kixel-net) (experimental `kixel-00-wip`), and `server::Config::link` takes them beside MoQ sessions, handed out by `Listener::accept_peer`, on QUIC, WebTransport, TCP, TLS, Unix sockets, and WebSocket. `Listener::accept` still returns MoQ sessions only, and turns links away. All of it needs the private `_kixel` feature and is exempt from semver: any release may change it.
+- `Client::with_link` runs a client's MoQ sessions over a link to every peer that takes one, beside the `link::Tunnels` its `link::Services` name. Any other peer gets the session alone.
+- `connection::Monitor::synced` resolves once a session serves and its peer has announced all it had at first, so whatever that connection replaces may go.
+- `quic::demux::WebRtc::local_addr` reports the shared port's address, so a WebRTC stack fed from it can advertise that port.
+- `server::Request::qmux_pacer` returns live send and receive limits for QMux sessions.
+- `server::Request::with_allocator` hands an accepted session the allocator its publishers reserve on.
+
+- `Error::ConnectTimeoutFailures`, a connect timeout naming each address or transport that had already failed (`failover::Failure`), such as a rejected certificate on IPv4 while IPv6 never answers. It retries like `Error::ConnectTimeout`, which now means nothing had failed yet.
+
 - *(ffi)* log native errors until the app picks a level ([#14255](https://github.com/moq-dev/moq/pull/14255))
 - *(kixel-net,moq-net,moq-relay)* push tracks to one listener over kixel links ([#14095](https://github.com/moq-dev/moq/pull/14095))
 - *(kixel-net)* forward 1:1 datagram flows across links and relays ([#14069](https://github.com/moq-dev/moq/pull/14069))
 - *(tokio)* move a client's live QUIC sessions to a new address ([#14005](https://github.com/moq-dev/moq/pull/14005))
 - *(cli)* structured play metrics, mono audio files, and audio kind for raw imports ([#13975](https://github.com/moq-dev/moq/pull/13975))
 - *(net)* retry a first connect closed with TOO_MANY_REQUESTS ([#13910](https://github.com/moq-dev/moq/pull/13910))
-- *(kuic,net)* give up stream and datagram data that would arrive past its deadline ([#13507](https://github.com/moq-dev/moq/pull/13507))
 - *(moq-uring)* one UDP port for QUIC, WebRTC, and SRT on io_uring ([#13565](https://github.com/moq-dev/moq/pull/13565))
 - *(tokio)* key the cluster listener's stateless resets by role ([#13243](https://github.com/moq-dev/moq/pull/13243))
 - *(moq-lite)* omit frame sizes from lite-08 metadata ([#12414](https://github.com/moq-dev/moq/pull/12414))
@@ -28,11 +38,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(net,tokio)* report failed addresses when a connect times out ([#12997](https://github.com/moq-dev/moq/pull/12997))
 - *(relay)* serve QUIC from one worker per core by default on Linux ([#12880](https://github.com/moq-dev/moq/pull/12880))
 - *(quic)* send Retry under load on public listeners ([#12830](https://github.com/moq-dev/moq/pull/12830))
-- *(publish)* adapt bitrate from viewer echo reports ([#12741](https://github.com/moq-dev/moq/pull/12741))
 - *(webrtc)* serve WHIP and WHEP on a QUIC listener's shared port ([#12710](https://github.com/moq-dev/moq/pull/12710))
 - *(qmux)* pace live session grants over TCP, TLS and WebSocket ([#12717](https://github.com/moq-dev/moq/pull/12717))
 
 ### Fixed
+
+- `Log` no longer drops a log line when `RUST_LOG` raises one target above the default level. A `log`-crate dependency asking whether debug was on, as the RTSP client does for each packet, could cost the thread its next line.
+- `Log` writes each event to stderr as exactly one line. A `\n` or `\r` in a message, field, or span field, such as a peer's broadcast path or reason phrase, is now escaped instead of starting a forged log line.
+- `mdns::Config::advertise` no longer fails because the process was paused for 5 seconds during startup, as by `SIGSTOP`, a VM pause, or a suspend. A pause now costs at most half a second of the wait.
 
 - *(relay)* cap an IPv6 /48's share of handshakes and /announced reads ([#14235](https://github.com/moq-dev/moq/pull/14235))
 - *(relay)* bound unfinished TCP handshakes and /announced reads per source ([#14190](https://github.com/moq-dev/moq/pull/14190))
@@ -48,7 +61,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(net)* keep transport::web::Recv compatible with published 0.22.5 implementors ([#13676](https://github.com/moq-dev/moq/pull/13676))
 - *(kuic)* evict only paused streams over unread data, and drain paced streams ([#13479](https://github.com/moq-dev/moq/pull/13479))
 - *(relay,tokio)* require verified TLS schemes for LAN peers and pin localhost ([#13411](https://github.com/moq-dev/moq/pull/13411))
-- revert unreleased 0.22 audit APIs and internalize cluster reset key ([#13279](https://github.com/moq-dev/moq/pull/13279))
 - *(kuic)* charge the send window for the memory it holds ([#13330](https://github.com/moq-dev/moq/pull/13330))
 - *(kuic)* hold a stream slot until all its state is gone ([#13355](https://github.com/moq-dev/moq/pull/13355))
 - *(tokio)* escape terminal control characters in log fields ([#13349](https://github.com/moq-dev/moq/pull/13349))
@@ -71,8 +83,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
-- reconcile release metadata and remove obsolete Cargo plan
-- merge release into main and bump 0.22 patch versions
 - *(deps)* trim tokio/full and replace futures with futures-util ([#14207](https://github.com/moq-dev/moq/pull/14207))
 - *(cli,bench)* split the CLI guide per verb and the bench README per suite ([#14163](https://github.com/moq-dev/moq/pull/14163))
 - *(kongest)* correct how fast KBR follows a lossless capacity drop ([#14148](https://github.com/moq-dev/moq/pull/14148))
@@ -82,13 +92,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(transport)* run one contract over every transport backend ([#13921](https://github.com/moq-dev/moq/pull/13921))
 - *(tokio)* cover the WebSocket to QUIC upgrade on a manual clock ([#13860](https://github.com/moq-dev/moq/pull/13860))
 - *(net,tokio,relay)* gate the unreleased kixel APIs behind _kixel ([#13766](https://github.com/moq-dev/moq/pull/13766))
-- *(kuic,net)* hold stream and datagram deadlines for a later cut ([#13759](https://github.com/moq-dev/moq/pull/13759))
 - Stop using Min Age on moq-lite-07 and delete relay join-placement state ([#13632](https://github.com/moq-dev/moq/pull/13632))
 - Deprecate end-less group finish and write_frame across timed tracks ([#12885](https://github.com/moq-dev/moq/pull/12885))
 - Run hop-by-hop MoQ as a kixel-00-wip service on opt-in 0.22.x relays ([#13471](https://github.com/moq-dev/moq/pull/13471))
 - Add native Service::Stream unicast forwarding to kixel-net and opt-in moq-relay ([#13303](https://github.com/moq-dev/moq/pull/13303))
 - *(tokio)* move fresh_port and dialer tests onto the simulated network ([#13415](https://github.com/moq-dev/moq/pull/13415))
-- Revert unreleased echo bitrate adaptation and deprecate 0.22 .echo APIs ([#13222](https://github.com/moq-dev/moq/pull/13222))
+- Deprecate the 0.22 .echo APIs ([#13222](https://github.com/moq-dev/moq/pull/13222))
 - Random fault schedules run against a simulated relay cluster ([#12829](https://github.com/moq-dev/moq/pull/12829))
 - correct raw track, announce, and route guidance in the SDK guides ([#13040](https://github.com/moq-dev/moq/pull/13040))
 - stop three flakes that race a port or a retransmitted dial ([#12994](https://github.com/moq-dev/moq/pull/12994))
@@ -99,53 +108,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Address validation and bounded per-source admission on the cluster QUIC listener ([#12687](https://github.com/moq-dev/moq/pull/12687))
 - Migrate workspace model-checker dependency from kla to klaw 0.6.0 ([#12674](https://github.com/moq-dev/moq/pull/12674))
 
-### Added
-
-- `Client::rebind` moves a client's live QUIC sessions, and its later dials, to a new local address without a redial. Call it when the device changes networks.
-- `connection::Monitor::peer_implementation` is the implementation the serving session's peer named in its SETUP, if any.
-- `Client::link` reaches a server for a [`kixel_net::link`](https://docs.rs/kixel-net) (experimental `kixel-00-wip`), and `server::Config::link` takes them beside MoQ sessions, handed out by `Listener::accept_peer`, on QUIC, WebTransport, TCP, TLS, Unix sockets, and WebSocket. `Listener::accept` still returns MoQ sessions only, and turns links away. All of it needs the private `_kixel` feature and is exempt from semver: any release may change it.
-- `Client::with_link` runs a client's MoQ sessions over a link to every peer that takes one, beside the `link::Tunnels` its `link::Services` name. Any other peer gets the session alone.
-- `connection::Monitor::synced` resolves once a session serves and its peer has announced all it had at first, so whatever that connection replaces may go.
-- `quic::demux::WebRtc::local_addr` reports the shared port's address, so a WebRTC stack fed from it can advertise that port.
-- `server::Request::qmux_pacer` returns live send and receive limits for QMux sessions.
-- `server::Request::with_allocator` hands an accepted session the allocator its publishers reserve on.
-- Congestion control per connection: `server::Request::with_congestion` switches an accepted QUIC connection's controller before SETUP is answered, `Client::with_congestion` picks the controller every QUIC dial of that client starts on, and `quic::CongestionControl::custom` builds an application's own controller from a closure, which can capture per-session state.
-- A QUIC session offers moq-net a probe target according to the controller running it when the session starts, not the one its handshake started with.
-
-- `Connecting::drain` and `Connecting::hold`, so a connection still on its first dial drains as `Connection::drain` does: a session published before the drain gets a GOAWAY, and a dial still running stops.
-- `server::Request::link`, the session's `server::Link`.
-- `server::Request::without_publisher` and `without_subscriber` clear an origin the server config set, as `moq_net::server::Handshake` does.
-
-- `tls::Listen::resolver` is consulted first on every handshake, and when it returns `None` the certificates from `cert`/`key`, `generate`, and `identity` answer by SNI as usual, so an embedder that obtains some certificates itself, such as from an ACME CA, keeps a file or generated fallback. A resolver alone is enough; fingerprints cover only the loaded certificates.
-
-- `tls::Listen::configured` is public, so a listener given a shared `tls::Serve` can refuse other `listen.tls` settings.
-
-- `Connection::peer_identity`, the server certificate chain the live session's TLS dial (QUIC, WebTransport, `tls://`, or `wss://`) verified against `tls::Connect`'s trust, tracing `lineage()` to the custom root it verified against. `None` off TLS, with `insecure`, and for an `http://` dial that pinned a fingerprint fetched over plaintext. `tls::Connect::peer` builds the same identity for a dialer outside MoQ.
-- `Error::ConnectTimeoutFailures`, a connect timeout naming each address or transport that had already failed (`failover::Failure`), such as a rejected certificate on IPv4 while IPv6 never answers. It retries like `Error::ConnectTimeout`, which now means nothing had failed yet.
-
 ### Changed
 
 - A first connect the peer closes for lack of capacity (`TOO_MANY_REQUESTS`) retries under `Backoff` until it is admitted, instead of failing at once.
 - A WebTransport client that offers several protocols gets the server's most preferred one, as raw QUIC and WebSocket clients do, rather than the first of its own list the server knows.
 - WebSocket dials race the host's addresses and report each one that failed, as QUIC and TCP dials do. `connect.race` and `connect.resolution_delay` now apply to them.
-- Dedicated `tls://` listeners now report the negotiated ALPN in `Request::link().alpn`. Plain `tcp://` still reports `None`.
-- `Client::close` closes every QUIC endpoint when called, and the returned future only waits for the closes to go out, so the client's close stands over the cancel of a session dropped just before it.
-- `tls::Listen::server_config` builds through `load()`, so its certificate files reload in place like the QUIC listener's, each call starts a reload watcher that can fail with `Error::Watch`, and client roots always disable session resumption.
-- A listener with no loaded certificate logs a handshake its resolver declines at debug instead of warning.
-- `connect::Target`'s `Debug` omits userinfo, queries, and paths from dial URLs except for Unix socket paths, which identify the socket.
-- The `jemalloc` feature uses tikv-jemallocator 0.8. A binary that depends on `tikv-jemallocator` itself must move to 0.8 too, since both majors link `jemalloc`; or install `moq_tokio::jemalloc::Allocator` instead.
-
-### Deprecated
-
-- `server::Request::remote_addr`, `local_addr`, `server_name`, and `alpn`: read `link().remote`, `link().local`, `link().server_name`, and `link().alpn` instead.
-- `Client::new` and `Server::new`; build them with `client::Config::init` and `server::Config::init`.
-- `tls::Serve::resolver` and `tls::Error::ConflictingResolver`: set `tls::Listen::resolver` and call `load()` instead, which layers the resolver over any other certificate source rather than refusing them.
-
-### Fixed
-
-- `Log` no longer drops a log line when `RUST_LOG` raises one target above the default level. A `log`-crate dependency asking whether debug was on, as the RTSP client does for each packet, could cost the thread its next line.
-- `Log` writes each event to stderr as exactly one line. A `\n` or `\r` in a message, field, or span field, such as a peer's broadcast path or reason phrase, is now escaped instead of starting a forged log line.
-- `mdns::Config::advertise` no longer fails because the process was paused for 5 seconds during startup, as by `SIGSTOP`, a VM pause, or a suspend. A pause now costs at most half a second of the wait.
 
 ## [0.22.6](https://github.com/moq-dev/moq/compare/moq-tokio-v0.22.5...moq-tokio-v0.22.6) - 2026-12-24
 

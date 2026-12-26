@@ -19,7 +19,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
-- merge release into main and bump 0.22 patch versions
 - *(deps)* trim tokio/full and replace futures with futures-util ([#14207](https://github.com/moq-dev/moq/pull/14207))
 - *(rtsp)* consolidate the client tests onto a manual clock ([#14120](https://github.com/moq-dev/moq/pull/14120))
 - *(rtsp)* pace live frames until the catalog appears ([#14032](https://github.com/moq-dev/moq/pull/14032))

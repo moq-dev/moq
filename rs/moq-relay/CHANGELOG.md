@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `[kixel]` (`--kixel`, off by default) takes and dials experimental `kixel-00-wip` connections ahead of every MoQ version. One carries a peer's MoQ session and its 1:1 byte-stream tunnels, which run between clients and across the cluster under the `dial` and `accept` grants. MoQ over them ends subscription loops between any number of relays, which `moq-lite-07` does only between two. The relay a client connects to attaches that connection's grant metadata to each tunnel it dials. Across a `[handoff]` they cross between the old and the new relay where both enable it. `Cluster::tunnels` opens and accepts them from an embedding application, behind the private `_kixel` feature and exempt from semver, and `connect` entries take `dial` and `accept` to say where a scoped peer may.
+- QMux sessions over `tcp://`, `tls://`, `unix://` and WebSocket now enforce publish and subscribe caps, including changes at revalidation. HTTP `/fetch` and `/announced` still refuse capped grants.
+- `shutdown::Observer::forced_by_tier` reports how many accepted sessions the drain deadline force-closed under each grant tier, counting a session whose tier a re-check moved under the new one.
+- `[web.https]` without a certificate of its own serves the one `--listen-tls-generate` made, so one self-signed certificate covers WebTransport and `wss://` in local development.
+- Routes served by `listener::Server::tcp` can extract the client's address as `ConnectInfo<SocketAddr>`.
+
 - *(webrtc)* serve WHIP and WHEP as ICE-lite with bounded pending sessions ([#14215](https://github.com/moq-dev/moq/pull/14215))
 - *(kixel-net,moq-net,moq-relay)* push tracks to one listener over kixel links ([#14095](https://github.com/moq-dev/moq/pull/14095))
 - *(kixel-net)* forward 1:1 datagram flows across links and relays ([#14069](https://github.com/moq-dev/moq/pull/14069))
@@ -40,6 +46,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `moq-relay` started without `--auth-url` or `--auth-public` fails before binding any listener, with an error naming both flags.
+- Across a `[handoff]`, the old relay starts draining only once the new one has its routes, or after `drain_timeout`. A cluster peer that moved over before then lost the broadcasts of the clients staying on the old relay. The new relay still serves at once.
+- HTTP `/fetch` answers a failed read with the status of its cause (`401`, `403`, `429`, `502`, or `504`) instead of `500` for all but a miss, and logs each failure.
+- A client that stops reading an HTTP `/fetch` response no longer holds its upstream subscription and auth lease for more than 30s, or past the lease's end, when `listen.timeout` is off.
+- A draining relay waits for the responses in flight on its public HTTP listeners, up to `drain_timeout`, so its final stats include reads from `/fetch` and embedder routes while those responses finish. Those listeners close each HTTP/1 connection after its response, and send HTTP/2 connections a `GOAWAY`.
+
 - *(relay)* fail fast without auth and share the generated certificate with web.https ([#14216](https://github.com/moq-dev/moq/pull/14216))
 - *(relay)* cap an IPv6 /48's share of handshakes and /announced reads ([#14235](https://github.com/moq-dev/moq/pull/14235))
 - *(net)* cap per-session AUTH, discovery, and PROBE streams ([#14189](https://github.com/moq-dev/moq/pull/14189))
@@ -63,7 +75,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(kixel-net)* scope a GOAWAY to its session and stop sending DRAIN ([#13424](https://github.com/moq-dev/moq/pull/13424))
 - *(relay,tokio)* require verified TLS schemes for LAN peers and pin localhost ([#13411](https://github.com/moq-dev/moq/pull/13411))
 - *(kixel-net)* resolve route exports once per change ([#13366](https://github.com/moq-dev/moq/pull/13366))
-- revert unreleased 0.22 audit APIs and internalize cluster reset key ([#13279](https://github.com/moq-dev/moq/pull/13279))
 - *(net)* take back from the copies what a front reopens ([#13345](https://github.com/moq-dev/moq/pull/13345))
 - *(kuic)* charge the send window for the memory it holds ([#13330](https://github.com/moq-dev/moq/pull/13330))
 - *(kuic)* hold a stream slot until all its state is gone ([#13355](https://github.com/moq-dev/moq/pull/13355))
@@ -88,8 +99,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
-- reconcile release metadata and remove obsolete Cargo plan
-- merge release into main and bump 0.22 patch versions
 - *(deps)* trim tokio/full and replace futures with futures-util ([#14207](https://github.com/moq-dev/moq/pull/14207))
 - *(net,relay,kuic)* compare warm relays against cold ones over random scripts ([#14144](https://github.com/moq-dev/moq/pull/14144))
 - *(cli,bench)* split the CLI guide per verb and the bench README per suite ([#14163](https://github.com/moq-dev/moq/pull/14163))
@@ -135,37 +144,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Address validation and bounded per-source admission on the cluster QUIC listener ([#12687](https://github.com/moq-dev/moq/pull/12687))
 - Migrate workspace model-checker dependency from kla to klaw 0.6.0 ([#12674](https://github.com/moq-dev/moq/pull/12674))
 
-### Added
-
-- `[kixel]` (`--kixel`, off by default) takes and dials experimental `kixel-00-wip` connections ahead of every MoQ version. One carries a peer's MoQ session and its 1:1 byte-stream tunnels, which run between clients and across the cluster under the `dial` and `accept` grants. MoQ over them ends subscription loops between any number of relays, which `moq-lite-07` does only between two. The relay a client connects to attaches that connection's grant metadata to each tunnel it dials. Across a `[handoff]` they cross between the old and the new relay where both enable it. `Cluster::tunnels` opens and accepts them from an embedding application, behind the private `_kixel` feature and exempt from semver, and `connect` entries take `dial` and `accept` to say where a scoped peer may.
-- `PeerLink::run` manages backoff, GOAWAY handover and relay shutdown for a peer dialed over an embedder’s transport.
-- QMux sessions over `tcp://`, `tls://`, `unix://` and WebSocket now enforce publish and subscribe caps, including changes at revalidation. HTTP `/fetch` and `/announced` still refuse capped grants.
-- `Cluster::scope` returns a `cluster::Admitted` for a session the embedder accepts on its own transport, under a lease from `Auth::admit` or `Lease::new`. `Admitted::serve(handshake, registration)` runs it as the relay runs its own accepted sessions: it refuses a dial of the relay itself, applies the session's origins, stats, and limits, clears any origin the `moq_net::Server` set for a direction the session was not admitted for, counts it in the drain, abandons a SETUP reply still pending at the drain deadline, and supervises it. `Admitted::limits` reports its limits.
-- `Cluster::peer_link(Link)` returns the origin handles, session limits, stats, and drain count of a cluster peer link the embedder dials on its own transport, and `PeerLink::drain` drains its session as the relay drains the links it dials. The relay's own dials take theirs from the same place.
-- An embedder that accepts sessions on a transport of its own builds the request with `Auth::request(Transport::Embedded, ..)` and sets `identity` to the peer that transport verified; `Auth::admit` hands both to the auth server or an in-process `Admission` unchanged. `Accepted::with_identity` reports one for a session handed to `Connection::accepted`, and `GET /sessions` lists and filters on it once the connection is built with `with_sessions(relay.sessions().clone())`; `Connection::accepted` does not register a session otherwise.
-- `web::Https::resolver` answers the HTTPS listener's handshakes first from a rustls `ResolvesServerCert`, falling back to `cert` and `key` when it returns `None`; a resolver alone is enough. It is programmatic only and refused without an HTTPS listener.
-- A connection lease revoked with `Reason::Reconnect` drains its session as a shutdown does, with a GOAWAY back to this relay, while the relay keeps running: the session keeps its grant until the client leaves or the deadline passes, `drain_timeout` from the revocation or the deadline of a shutdown already under way. An in-band credential revoked with it is withdrawn like any other unless it is the last one holding the session, which drains the same way; a shutdown starting mid-drain counts the session in its `Drained` summary. Otherwise `connection::supervise` aborts the session for every other reason.
-- `shutdown::Observer::forced_by_tier` reports how many accepted sessions the drain deadline force-closed under each grant tier, counting a session whose tier a re-check moved under the new one.
-- `[web.https]` without a certificate of its own serves the one `--listen-tls-generate` made, so one self-signed certificate covers WebTransport and `wss://` in local development.
-- `web::Https::acme_tls_alpn01` answers ACME's TLS-ALPN-01 challenge (RFC 8737) on the HTTPS listener: a ClientHello offering `acme-tls/1` completes its handshake on the resolver's certificate under a config that offers only that ALPN and never resumes a session, then closes. It needs `web::Https::resolver` and is programmatic only.
-- Routes served by `listener::Server::tcp` can extract the client's address as `ConnectInfo<SocketAddr>`.
-
 ### Changed
 
 - A WebTransport client that offers several protocols gets the relay's most preferred one, on tokio and io_uring alike, rather than the first of its own list the relay knows.
-
-### Fixed
-
-- `moq-relay` started without `--auth-url` or `--auth-public` fails before binding any listener, with an error naming both flags.
-- Across a `[handoff]`, the old relay starts draining only once the new one has its routes, or after `drain_timeout`. A cluster peer that moved over before then lost the broadcasts of the clients staying on the old relay. The new relay still serves at once.
-- HTTP `/fetch` answers a failed read with the status of its cause (`401`, `403`, `429`, `502`, or `504`) instead of `500` for all but a miss, and logs each failure.
-- A client that stops reading an HTTP `/fetch` response no longer holds its upstream subscription and auth lease for more than 30s, or past the lease's end, when `listen.timeout` is off.
-- A draining relay waits for the responses in flight on its public HTTP listeners, up to `drain_timeout`, so its final stats include reads from `/fetch` and embedder routes while those responses finish. Those listeners close each HTTP/1 connection after its response, and send HTTP/2 connections a `GOAWAY`.
-- Debug builds of `moq-relay` no longer overflow the default 1 MiB Windows main stack when a publisher connects.
-- A cluster link the relay dialed, draining with no accepted session left, holds again for a session counted after the last one left, until it leaves too. A session counted in the same wakeup the link goes idle now holds it too, instead of the close starting under it.
-- The io_uring runtime refuses a shared TLS policy next to any `listen.tls` setting, including `require` and `resolver`, instead of silently ignoring them.
-- `Config::merge` with a config file keeps `listen.tls.identity`, `listen.tls.require`, `listen.tls.resolver`, `connect.tls.identity`, and `web.https.resolver`, which the file's TOML round trip used to reset.
-- LAN discovery pins no certificate fingerprint next to `listen.tls.resolver`, which may serve the dialed name with another certificate. Peers verify by name, so `--cluster-lan` then needs `--cluster-node`.
 
 ## [0.22.6](https://github.com/moq-dev/moq/compare/moq-relay-v0.22.5...moq-relay-v0.22.6) - 2026-12-24
 

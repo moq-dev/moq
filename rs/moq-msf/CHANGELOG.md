@@ -20,8 +20,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
-- reconcile release metadata and remove obsolete Cargo plan
-- merge release into main and bump 0.22 patch versions
 - *(rs)* consolidate the json, auth, watch, crypto, qmux and media library suites ([#13946](https://github.com/moq-dev/moq/pull/13946))
 - *(msf)* expect the fuzz target's maxGroupDuration to round up ([#13672](https://github.com/moq-dev/moq/pull/13672))
 

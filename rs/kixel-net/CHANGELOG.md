@@ -16,7 +16,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(kixel-net,moq-auth)* add push and listen prefix grants ([#14067](https://github.com/moq-dev/moq/pull/14067))
 - *(net)* count a Kixel link's announcements, withdrawals, and route closes in stats ([#13898](https://github.com/moq-dev/moq/pull/13898))
 - *(kixel-net)* carry each end's Implementation in a link's SETUP ([#13897](https://github.com/moq-dev/moq/pull/13897))
-- *(kuic,net)* give up stream and datagram data that would arrive past its deadline ([#13507](https://github.com/moq-dev/moq/pull/13507))
 - *(kixel-net)* specify and implement the kixel-00-wip link ([#13247](https://github.com/moq-dev/moq/pull/13247))
 - *(auth)* grant 1:1 tunnel dial and accept rights ([#12842](https://github.com/moq-dev/moq/pull/12842))
 - *(net)* exact-path scope_exact and mount_exact on Origin (takeover of #11329) ([#12410](https://github.com/moq-dev/moq/pull/12410))
@@ -41,13 +40,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
-- merge release into main and bump 0.22 patch versions
 - Add U2 equal-cost Service::Stream balancing and NO_CAPACITY rerouting ([#14068](https://github.com/moq-dev/moq/pull/14068))
 - consolidate the hls, kixel-net, cli, archive and stats tests ([#13951](https://github.com/moq-dev/moq/pull/13951))
 - *(kixel)* pin what keeps a link from exchanging routes, and drop the AttachMode spike ([#13899](https://github.com/moq-dev/moq/pull/13899))
 - Speed up exhaustive kixel-net and moq-net model searches ([#13918](https://github.com/moq-dev/moq/pull/13918))
 - *(net,tokio,relay)* gate the unreleased kixel APIs behind _kixel ([#13766](https://github.com/moq-dev/moq/pull/13766))
-- *(kuic,net)* hold stream and datagram deadlines for a later cut ([#13759](https://github.com/moq-dev/moq/pull/13759))
 - file an issue while Nightly's x86-64 Gate fails, and fix its red suites ([#13642](https://github.com/moq-dev/moq/pull/13642))
 - Deliver arrived tunnel bytes after a peer's clean link close ([#13502](https://github.com/moq-dev/moq/pull/13502))
 - *(net)* keep one record of a session's close, auth handle, and GOAWAY poll ([#13562](https://github.com/moq-dev/moq/pull/13562))

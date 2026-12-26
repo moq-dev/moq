@@ -25,7 +25,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(ffi)* stop shutdown and poisoned locks from aborting the host ([#14094](https://github.com/moq-dev/moq/pull/14094))
 - *(mux,watch)* start live joins on a whole group that has time to arrive ([#13477](https://github.com/moq-dev/moq/pull/13477))
 - *(moq-video)* decode NVDEC through kodecs-nvenc's safe decoder ([#13480](https://github.com/moq-dev/moq/pull/13480))
-- revert unreleased 0.22 audit APIs and internalize cluster reset key ([#13279](https://github.com/moq-dev/moq/pull/13279))
 - *(kuic)* hold a stream slot until all its state is gone ([#13355](https://github.com/moq-dev/moq/pull/13355))
 - *(ffi)* bound the Send proofs of moq-ffi, moq-watch and moq-audio ([#13231](https://github.com/moq-dev/moq/pull/13231))
 - *(video,cli,docs)* gate kodecs-h264 encode, split import raw, and clean up docs ([#13278](https://github.com/moq-dev/moq/pull/13278))
@@ -37,12 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
-- reconcile release metadata and remove obsolete Cargo plan
-- merge release into main and bump 0.22 patch versions
 - *(cli,bench)* split the CLI guide per verb and the bench README per suite ([#14163](https://github.com/moq-dev/moq/pull/14163))
 - Stop using Min Age on moq-lite-07 and delete relay join-placement state ([#13632](https://github.com/moq-dev/moq/pull/13632))
 - Deprecate end-less group finish and write_frame across timed tracks ([#12885](https://github.com/moq-dev/moq/pull/12885))
-- revert 0.22 release audit tooling bloat ([#13276](https://github.com/moq-dev/moq/pull/13276))
 - *(moq-video)* note the default software H.264 fallback in the migration guides ([#13107](https://github.com/moq-dev/moq/pull/13107))
 - *(ffi)* open Opus on a Swift-sized stack, and require the fixed codec ([#12839](https://github.com/moq-dev/moq/pull/12839))
 - fix stale agent instructions ([#12811](https://github.com/moq-dev/moq/pull/12811))
@@ -51,19 +47,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Enable clippy::allow_attributes across the Rust workspace ([#12704](https://github.com/moq-dev/moq/pull/12704))
 - Document bounded skip-admission window and history-handler responsibility across SDKs ([#12686](https://github.com/moq-dev/moq/pull/12686))
 
-### Added
-
-- `MoqTokens::watch` and `MoqTokenWatch` expose a snapshot and change wait ([#11911](https://github.com/moq-dev/moq/pull/11911)).
-- `MoqTokenWatch::read` and `MoqGrantConsumer::read` read a snapshot and establish the change baseline.
-- `MoqSession::consume_broadcast` is available to bindings ([#11130](https://github.com/moq-dev/moq/pull/11130)).
-
-- `MoqAudioConsumer::sample_rate` and `channels` report the decoded PCM rate and channel count as soon as the subscription opens.
-- `MoqFill::floor` names the oldest group that may answer a reader's time start, so a handler with an index answers it with the group containing the time through `accept`; the Python, Swift, and Go wrappers expose it as `Fill.floor` / `Fill.Floor`.
-
 ### Changed
 
 - `MoqVideoProducer::write` closes the encoder of a rung with a `lower` rendition while nobody watches it, and reopens it on a keyframe for the next viewer, as it already did without one ([#12782](https://github.com/moq-dev/moq/issues/12782)).
-- `MoqTrackRequests::requested_fill` no longer returns `None` when its track closes: the handler goes on serving the groups below where the track ended until the broadcast closes, or until a reader still on the track renews it. Call `cancel` to stop it sooner.
 
 ## [0.22.11](https://github.com/moq-dev/moq/compare/moq-ffi-v0.22.10...moq-ffi-v0.22.11) - 2026-12-26
 

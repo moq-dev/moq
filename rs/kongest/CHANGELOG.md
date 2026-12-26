@@ -18,7 +18,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
-- merge release into main and bump 0.22 patch versions
 - *(kongest)* correct how fast KBR follows a lossless capacity drop ([#14148](https://github.com/moq-dev/moq/pull/14148))
 - *(kongest)* replace white-box BBR3 and GCC tests with a black-box simulator ([#13915](https://github.com/moq-dev/moq/pull/13915))
 - Step KBR down within a round of a lossless capacity drop ([#12726](https://github.com/moq-dev/moq/pull/12726))

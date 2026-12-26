@@ -28,7 +28,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
-- merge release into main and bump 0.22 patch versions
 - *(deps)* trim tokio/full and replace futures with futures-util ([#14207](https://github.com/moq-dev/moq/pull/14207))
 - *(srt)* run SRT-to-SRT tests on the simulated network ([#13920](https://github.com/moq-dev/moq/pull/13920))
 - Cap catalog-driven MPEG-TS export padding to a host ceiling ([#13959](https://github.com/moq-dev/moq/pull/13959))

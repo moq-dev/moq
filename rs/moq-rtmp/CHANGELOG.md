@@ -25,7 +25,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
-- merge release into main and bump 0.22 patch versions
 - *(deps)* trim tokio/full and replace futures with futures-util ([#14207](https://github.com/moq-dev/moq/pull/14207))
 - *(rtmp)* consolidate the moq-rtmp server and dial tests ([#14124](https://github.com/moq-dev/moq/pull/14124))
 - Adopt kodecs-rtmp's role-based server and client API ([#13421](https://github.com/moq-dev/moq/pull/13421))

@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `export::Rendition::vod(start..end)` returns the playlist of a whole recording or any range of it (`export::vod::Playlist`), reading only that rendition's frame headers over that range. `Server` answers `media.m3u8?start=&end=` with it, in decimal seconds of media time, and a master carries both to its media playlists. A finished recording lists as a VOD playlist whose target duration is its longest segment's, an object its store can't read lists as gaps, and each config the catalog declared maps its own init. `Broadcaster::vod_start(range)` finds where the renditions of a complete range start together, for `export::vod::Playlist::with_align`, which lists gaps up to a rendition that starts late and nothing for the segments a long GOP runs over; a master served for the range does so. `Error::RangeTooLong` and `Error::UntimedTrack` (`Error::is_range_refused`) are the ranges no playlist serves.
+- `server::Config::low_latency` serves live media playlists as Low-Latency HLS: parts, blocking reloads, delta updates and rendition reports. It is off by default, so playlists stay classic HLS and ignore `_HLS_*` directives. Turning it on fetches recent segments to index their parts, and a cache in front must key playlists by the full query.
+
 - *(hls)* play a recording, or any range of it, as VOD ([#13609](https://github.com/moq-dev/moq/pull/13609))
 - *(archive)* serve metadata and ranged history without downloading media ([#13563](https://github.com/moq-dev/moq/pull/13563))
 - *(hang,msf)* limit a catalog to 1 MiB and 256 renditions ([#13228](https://github.com/moq-dev/moq/pull/13228))
@@ -19,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(hls)* serve LL-HLS playlist delta updates ([#13149](https://github.com/moq-dev/moq/pull/13149))
 
 ### Fixed
+
+- A playlist of a recording made before the export joined lists the whole configured window, instead of its last 30 seconds.
+- A playlist whose rendition is removed soon after its track was replaced lists the replaced track's last segment before `EXT-X-ENDLIST`, instead of ending without it.
+- A finished recording whose publisher emptied the catalog before ending serves the renditions the catalog last listed, in live playlists too, instead of none.
 
 - *(moq-hls)* limit what includes and playlists list ([#14259](https://github.com/moq-dev/moq/pull/14259))
 - *(hls)* keep DASH timelines from wrapping past u64 milliseconds ([#14191](https://github.com/moq-dev/moq/pull/14191))
@@ -53,8 +60,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
-- reconcile release metadata and remove obsolete Cargo plan
-- merge release into main and bump 0.22 patch versions
 - *(deps)* trim tokio/full and replace futures with futures-util ([#14207](https://github.com/moq-dev/moq/pull/14207))
 - *(js)* cut the cost of five slow net and watch tests ([#14233](https://github.com/moq-dev/moq/pull/14233))
 - *(moq-hls)* narrow the unreadable-object range sweep to its boundaries ([#14244](https://github.com/moq-dev/moq/pull/14244))
@@ -79,21 +84,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cooperatively stop moq import on Ctrl-C/SIGTERM and finish active tracks ([#12496](https://github.com/moq-dev/moq/pull/12496))
 - Migrate workspace model-checker dependency from kla to klaw 0.6.0 ([#12674](https://github.com/moq-dev/moq/pull/12674))
 
-### Added
-
-- `export::Rendition::vod(start..end)` returns the playlist of a whole recording or any range of it (`export::vod::Playlist`), reading only that rendition's frame headers over that range. `Server` answers `media.m3u8?start=&end=` with it, in decimal seconds of media time, and a master carries both to its media playlists. A finished recording lists as a VOD playlist whose target duration is its longest segment's, an object its store can't read lists as gaps, and each config the catalog declared maps its own init. `Broadcaster::vod_start(range)` finds where the renditions of a complete range start together, for `export::vod::Playlist::with_align`, which lists gaps up to a rendition that starts late and nothing for the segments a long GOP runs over; a master served for the range does so. `Error::RangeTooLong` and `Error::UntimedTrack` (`Error::is_range_refused`) are the ranges no playlist serves.
-- `server::Config::low_latency` serves live media playlists as Low-Latency HLS: parts, blocking reloads, delta updates and rendition reports. It is off by default, so playlists stay classic HLS and ignore `_HLS_*` directives. Turning it on fetches recent segments to index their parts, and a cache in front must key playlists by the full query.
-
 ### Changed
 
 - Rendering a master playlist, following rendition changes, and waiting on `include`s cost less for a catalog with many renditions or includes. The playlists are unchanged.
 - A segment that slid out of the live playlist is still served under its URL while the source keeps its media.
-
-### Fixed
-
-- A playlist of a recording made before the export joined lists the whole configured window, instead of its last 30 seconds.
-- A playlist whose rendition is removed soon after its track was replaced lists the replaced track's last segment before `EXT-X-ENDLIST`, instead of ending without it.
-- A finished recording whose publisher emptied the catalog before ending serves the renditions the catalog last listed, in live playlists too, instead of none.
 
 ## [0.22.11](https://github.com/moq-dev/moq/compare/moq-hls-v0.22.10...moq-hls-v0.22.11) - 2026-12-26
 

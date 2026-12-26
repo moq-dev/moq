@@ -11,7 +11,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- *(kuic,net)* give up stream and datagram data that would arrive past its deadline ([#13507](https://github.com/moq-dev/moq/pull/13507))
 - *(tokio)* key the cluster listener's stateless resets by role ([#13243](https://github.com/moq-dev/moq/pull/13243))
 
 ### Fixed
@@ -49,8 +48,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
-- reconcile release metadata and remove obsolete Cargo plan
-- merge release into main and bump 0.22 patch versions
 - *(net,relay,kuic)* compare warm relays against cold ones over random scripts ([#14144](https://github.com/moq-dev/moq/pull/14144))
 - *(cli,bench)* split the CLI guide per verb and the bench README per suite ([#14163](https://github.com/moq-dev/moq/pull/14163))
 - *(kuic,relay,hls)* split the connection, cluster, and export monoliths ([#14164](https://github.com/moq-dev/moq/pull/14164))
@@ -58,7 +55,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - check protocol registries against Rust, JS and drafts ([#14012](https://github.com/moq-dev/moq/pull/14012))
 - Consolidate rs/kuic white-box and scenario tests onto sim, path_schedules, klaw, and Kani ([#13925](https://github.com/moq-dev/moq/pull/13925))
 - skip nested nix develop when QUEST_DEV_SHELL matches checkout ([#13796](https://github.com/moq-dev/moq/pull/13796))
-- *(kuic,net)* hold stream and datagram deadlines for a later cut ([#13759](https://github.com/moq-dev/moq/pull/13759))
 - Add native Service::Stream unicast forwarding to kixel-net and opt-in moq-relay ([#13303](https://github.com/moq-dev/moq/pull/13303))
 - *(quest)* re-split legacy m4 into versioned milestones ([#13338](https://github.com/moq-dev/moq/pull/13338))
 - Follow swole's SwoleSim cutover and drop the Valgrind workarounds ([#12861](https://github.com/moq-dev/moq/pull/12861))

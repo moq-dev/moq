@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Error::TooLarge`, `Error::TooManyRenditions`, and `Error::TooManyIncludes`: reading or writing a catalog refuses one over 1 MiB of JSON, 256 video, audio, text, and thumbnail renditions, or 256 includes, and `catalog::Consumer` reads one snapshot per group.
+
 - *(mux,hang,cli)* replay catalog history in unbounded fMP4, MP4, H.264, and H.265 exports ([#14019](https://github.com/moq-dev/moq/pull/14019))
 - *(hang,srt)* carry SRT ingest link stats in broadcast reports ([#13958](https://github.com/moq-dev/moq/pull/13958))
 - *(hang,msf)* limit a catalog to 1 MiB and 256 renditions ([#13228](https://github.com/moq-dev/moq/pull/13228))
@@ -26,18 +28,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
-- reconcile release metadata and remove obsolete Cargo plan
-- merge release into main and bump 0.22 patch versions
 - *(rs)* consolidate the json, auth, watch, crypto, qmux and media library suites ([#13946](https://github.com/moq-dev/moq/pull/13946))
 - Stop using Min Age on moq-lite-07 and delete relay join-placement state ([#13632](https://github.com/moq-dev/moq/pull/13632))
 - Deprecate end-less group finish and write_frame across timed tracks ([#12885](https://github.com/moq-dev/moq/pull/12885))
-- Revert unreleased echo bitrate adaptation and deprecate 0.22 .echo APIs ([#13222](https://github.com/moq-dev/moq/pull/13222))
+- Deprecate the 0.22 .echo APIs ([#13222](https://github.com/moq-dev/moq/pull/13222))
 - correct raw track, announce, and route guidance in the SDK guides ([#13040](https://github.com/moq-dev/moq/pull/13040))
 - Static Hang catalogs and eager hinted sync.interval in moq-mux and @moq/publish ([#12313](https://github.com/moq-dev/moq/pull/12313))
-
-### Added
-
-- `Error::TooLarge`, `Error::TooManyRenditions`, and `Error::TooManyIncludes`: reading or writing a catalog refuses one over 1 MiB of JSON, 256 video, audio, text, and thumbnail renditions, or 256 includes, and `catalog::Consumer` reads one snapshot per group.
 
 ## [0.22.7](https://github.com/moq-dev/moq/compare/hang-v0.22.6...hang-v0.22.7) - 2026-12-26
 

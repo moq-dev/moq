@@ -30,8 +30,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
-- reconcile release metadata and remove obsolete Cargo plan
-- merge release into main and bump 0.22 patch versions
 - *(rs)* consolidate the json, auth, watch, crypto, qmux and media library suites ([#13946](https://github.com/moq-dev/moq/pull/13946))
 - *(deps)* drop wiremock, tower-http 0.7, and the direct chrono dev-dependency ([#14013](https://github.com/moq-dev/moq/pull/14013))
 - Add limit refusal reason across moq-auth, moq-net, moq-relay, and stats ([#13501](https://github.com/moq-dev/moq/pull/13501))
@@ -39,17 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(auth)* share a path-parts parity fixture and document strip_prefix ([#13258](https://github.com/moq-dev/moq/pull/13258))
 - *(rs)* gate explicit panics in six untrusted-input crates ([#12703](https://github.com/moq-dev/moq/pull/12703))
 
-### Added
-
-- `moq_auth::path::normalize` and `path.normalize` in `@moq/auth` let hosts rewrite grant roots with the same slash and escape rules as the auth packages.
-- `serve::Keys::Loaded` verifies against a key set the embedding process parsed itself, so a relay that also verifies tokens outside the reference policy can check them against the same keys by sharing the same `Arc<KeySet>`; a rotation reaches another verifier only if the embedder hands it the new set too. The set refuses a repeated `kid` as a parsed one does.
-- Auth requests carry `identity`, the peer a transport outside X.509 verified (a public key its handshake proved), and `Transport::Embedded` names a transport the application embedding the relay accepts sessions on itself. Both are set only by such an embedder, never by the relay's own listeners or the client. `@moq/auth` parses `identity` and, until its next API-breaking release, reads `embedded` as `unknown`. A 0.22.0 server reads `embedded` as `unknown` and ignores `identity`; an older one refuses `embedded`.
-- `lease::Reason::Reconnect` (`reconnect` on the wire) lets a decider ask a session to move to a fresh one, such as when a bound on its lifetime is reached or its credential must be presented again, rather than end it outright.
-
 ### Changed
 
 - A 401 with a `WWW-Authenticate: Basic` challenge rejects the relay's own secret, so `Client` reports `Unavailable` and live leases last until `expires`. `serve::Server` sends that challenge for a missing or wrong secret. A 401 without it still refuses.
-- `Client` ignores `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY`: requests carry a credential, so they go straight to the configured auth URL rather than through a proxy that could read or answer them.
 
 ## [0.22.6](https://github.com/moq-dev/moq/compare/moq-auth-v0.22.5...moq-auth-v0.22.6) - 2026-12-24
 

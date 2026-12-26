@@ -24,13 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
-- reconcile release metadata and remove obsolete Cargo plan
-- merge release into main and bump 0.22 patch versions
 - Preserve catalog entries on clean shutdown in RTSP ingest and libmoq ([#13995](https://github.com/moq-dev/moq/pull/13995))
 - Prune protocol re-testing from rs/libmoq/src/test.rs to focus on C ABI contracts ([#13917](https://github.com/moq-dev/moq/pull/13917))
 - Stop using Min Age on moq-lite-07 and delete relay join-placement state ([#13632](https://github.com/moq-dev/moq/pull/13632))
 - Deprecate end-less group finish and write_frame across timed tracks ([#12885](https://github.com/moq-dev/moq/pull/12885))
-- revert 0.22 release audit tooling bloat ([#13276](https://github.com/moq-dev/moq/pull/13276))
 - *(moq-video)* note the default software H.264 fallback in the migration guides ([#13107](https://github.com/moq-dev/moq/pull/13107))
 - Static Hang catalogs and eager hinted sync.interval in moq-mux and @moq/publish ([#12313](https://github.com/moq-dev/moq/pull/12313))
 - Ship generated third-party notices in every native artifact ([#12325](https://github.com/moq-dev/moq/pull/12325))
@@ -39,8 +36,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `moq_encode_video_frame` closes the encoder of a rung with a `lower` rendition while nobody watches it, and reopens it on a keyframe for the next viewer, as it already did without one ([#12782](https://github.com/moq-dev/moq/issues/12782)).
-- A metadata reader also reads in start order and reports the groups it skipped as gaps, as a raw reader does.
-- A `moq_publish_track_requests` handler no longer ends when its track is freed: it goes on serving the groups below where the track ended until the broadcast closes, or a reader still on the track renews it, which ends it with code 0. Call `moq_publish_requests_cancel` to stop it sooner.
 
 ## [0.22.11](https://github.com/moq-dev/moq/compare/libmoq-v0.22.10...libmoq-v0.22.11) - 2026-12-26
 

@@ -13,7 +13,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - *(cli)* structured play metrics, mono audio files, and audio kind for raw imports ([#13975](https://github.com/moq-dev/moq/pull/13975))
 - *(video)* warn once when kodecs-h264 encodes slower than real time ([#13088](https://github.com/moq-dev/moq/pull/13088))
-- *(publish)* adapt bitrate from viewer echo reports ([#12741](https://github.com/moq-dev/moq/pull/12741))
 - *(watch)* buffer early native playback with bounded lookahead ([#12740](https://github.com/moq-dev/moq/pull/12740))
 - *(moq-watch)* native player crate behind moq play, with bandwidth ABR ([#12632](https://github.com/moq-dev/moq/pull/12632))
 
@@ -24,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(mux,watch)* start live joins on a whole group that has time to arrive ([#13477](https://github.com/moq-dev/moq/pull/13477))
 - *(play)* capture adaptive playback into one Y4M file ([#13525](https://github.com/moq-dev/moq/pull/13525))
 - *(watch)* play a burst from its opening when joining with lookahead ([#13400](https://github.com/moq-dev/moq/pull/13400))
-- *(watch,hang)* 0.22 audit reverts, moq-watch _test gate, and Thumbnail Track.Range alignment ([#13273](https://github.com/moq-dev/moq/pull/13273))
+- *(watch,hang)* Align the thumbnail track range and gate moq-watch test support ([#13273](https://github.com/moq-dev/moq/pull/13273))
 - *(watch)* ease native video onto higher playout delays ([#12998](https://github.com/moq-dev/moq/pull/12998))
 - *(play)* fail moq play to files when a track is cut short ([#13002](https://github.com/moq-dev/moq/pull/13002))
 

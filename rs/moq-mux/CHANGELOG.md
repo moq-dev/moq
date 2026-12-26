@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `catalog::History` reads every catalog update in force over a span of a broadcast's timeline, so recorded media can be read under the config it was published with.
+
 - *(mux,hang,cli)* replay catalog history in unbounded fMP4, MP4, H.264, and H.265 exports ([#14019](https://github.com/moq-dev/moq/pull/14019))
 - *(cli)* read MKV and FLV exports from the start unless --delay is set ([#13972](https://github.com/moq-dev/moq/pull/13972))
 - *(hang,srt)* carry SRT ingest link stats in broadcast reports ([#13958](https://github.com/moq-dev/moq/pull/13958))
@@ -23,11 +25,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(mux)* declare static jitter, framerate, and bitrate in the first catalog ([#12862](https://github.com/moq-dev/moq/pull/12862))
 - *(mux)* publish MSF renditions on a shorter suffix namespace ([#12901](https://github.com/moq-dev/moq/pull/12901))
 - *(video)* encode AV1 through VA-API ([#12846](https://github.com/moq-dev/moq/pull/12846))
-- *(publish)* adapt bitrate from viewer echo reports ([#12741](https://github.com/moq-dev/moq/pull/12741))
 - *(webrtc)* finish WHIP and WHEP imports before detach ([#12756](https://github.com/moq-dev/moq/pull/12756))
 - *(watch)* buffer early native playback with bounded lookahead ([#12740](https://github.com/moq-dev/moq/pull/12740))
 
 ### Fixed
+
+- `mkv::Export` and `flv::Export` given `Delay::default().with_max(None)` interleave their tracks in decode order when one arrives behind another, as video does behind audio over a relay, instead of writing each frame as it arrives. A track waits for the others up to a 32 MiB buffer.
+- A TS import or passthrough that loses a datagram within its two-second measurement keeps `mpegts.muxRate` at the source's constant rate, instead of recording it as variable (`0`).
 
 - *(mux)* cover all catalog jitter rises ([#14281](https://github.com/moq-dev/moq/pull/14281))
 - *(mux)* update static catalog fanout benchmark ([#14280](https://github.com/moq-dev/moq/pull/14280))
@@ -47,7 +51,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(net)* answer NOT_FOUND for an unserved path beneath a broadcast ([#13409](https://github.com/moq-dev/moq/pull/13409))
 - *(moq-mux)* bound a late muxRate's padding wait on tight-delay TS exports ([#13417](https://github.com/moq-dev/moq/pull/13417))
 - *(moq-mux)* start TS exports at once and record variable-rate muxRate as 0 ([#13093](https://github.com/moq-dev/moq/pull/13093))
-- revert unreleased 0.22 audit APIs and internalize cluster reset key ([#13279](https://github.com/moq-dev/moq/pull/13279))
 - *(moq-mux)* bound TS B-frame decode times when the catalog omits the coded size ([#13390](https://github.com/moq-dev/moq/pull/13390))
 - *(mux)* derive exporter reorder bounds without catalog jitter ([#13344](https://github.com/moq-dev/moq/pull/13344))
 - *(net)* keep a local publisher's catalog last when shedding live edges ([#13323](https://github.com/moq-dev/moq/pull/13323))
@@ -57,7 +60,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(mux)* debounce TS service table retractions ([#13249](https://github.com/moq-dev/moq/pull/13249))
 - *(mux)* scan each decode time pair once and bound the frames held ([#13246](https://github.com/moq-dev/moq/pull/13246))
 - *(mux)* carry video rotation across MP4, fMP4, and MKV ([#13159](https://github.com/moq-dev/moq/pull/13159))
-- *(moq-mux)* refuse a PAT listing more than 253 programs ([#13079](https://github.com/moq-dev/moq/pull/13079))
 - *(watch)* ease native video onto higher playout delays ([#12998](https://github.com/moq-dev/moq/pull/12998))
 - *(mux)* import MKV video BlockGroups with fields after their Block ([#13087](https://github.com/moq-dev/moq/pull/13087))
 - *(mux)* keep language, MKV display size, and MKV audio seek points on export ([#13095](https://github.com/moq-dev/moq/pull/13095))
@@ -71,8 +73,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
-- reconcile release metadata and remove obsolete Cargo plan
-- merge release into main and bump 0.22 patch versions
 - *(deps)* trim tokio/full and replace futures with futures-util ([#14207](https://github.com/moq-dev/moq/pull/14207))
 - *(mux)* shard black-box tests into four parallel harnesses ([#14213](https://github.com/moq-dev/moq/pull/14213))
 - Keep catalog rendition ID and move track on mid-recording decoder changes in Rust importers ([#13992](https://github.com/moq-dev/moq/pull/13992))
@@ -87,7 +87,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(deps)* Bump the cargo group and port moq-mux to mp4-atom 0.18 ([#13464](https://github.com/moq-dev/moq/pull/13464))
 - *(hls,mux,cli)* keep per-rendition work linear in a catalog ([#13326](https://github.com/moq-dev/moq/pull/13326))
 - *(mux)* track the jitter buffer's earliest deadline ([#13235](https://github.com/moq-dev/moq/pull/13235))
-- Revert unreleased echo bitrate adaptation and deprecate 0.22 .echo APIs ([#13222](https://github.com/moq-dev/moq/pull/13222))
+- Deprecate the 0.22 .echo APIs ([#13222](https://github.com/moq-dev/moq/pull/13222))
 - Serve LL-HLS playlists with blocking reload ([#12733](https://github.com/moq-dev/moq/pull/12733))
 - *(srt)* make the slow publisher clock export four times cheaper ([#13003](https://github.com/moq-dev/moq/pull/13003))
 - *(mux)* benchmark media path copies and drop the redundant ones in MKV, FLV and LOC ([#12894](https://github.com/moq-dev/moq/pull/12894))
@@ -102,17 +102,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cooperatively stop moq import on Ctrl-C/SIGTERM and finish active tracks ([#12496](https://github.com/moq-dev/moq/pull/12496))
 - Expose container::Producer::reconfigure publicly in moq-mux ([#12672](https://github.com/moq-dev/moq/pull/12672))
 
-### Added
-
-- `container::mp4::Export::with_window(start..end)` limits playback of a finished or repaired recording to a range of broadcast timestamps. The file retains decoder references outside the range. Set the window before recording starts. An empty or late window returns `isobmff::Error::InvalidWindow`.
-- `estimate::Target` measures playout delay from frame arrivals in `Mode::Auto` or holds an exact delay in `Mode::Fixed`. A replacement track can inherit the same path’s delay history.
-- `container::mp4::Reader` indexes a regular or fragmented MP4 through a `Read + Seek`: each audio and video `Track` lists its catalog entry (`Config`), timescale, and `Sample`s with their file offset, size, presentation and decode times, duration, and keyframe flag, after the track's edit list, and `Reader::read` fetches one sample. An edit's end keeps the B-frames that present before it, with the pictures past the end they decode against. A caller can seek, loop, and pace a file from it. Each sample must lie within one `mdat`, and the sample tables must agree on the sample count and name the track's one sample description (an index of 0 is taken as it, as the fMP4 import takes it). Sample counts are checked against the file's length, so the index grows linearly with the file, a `moov` may hold 128 MiB, and repeated `udta` and `meta` boxes that mp4-atom refuses are skipped. A track that is neither audio nor video, in a codec moq-mux doesn't carry, whose sample entry the catalog can't describe (several sample descriptions, a cubemap projection), or whose media lies in another file is left out and listed by `Reader::skipped` as a `Skipped` with its handler, codec, and error.
-- `container::mp4::Import` and `import::ContainerFormat::Mp4` (`"mp4"`) publish an MP4 fed in chunks, as the fMP4 import does a fragmented one, with the tracks, samples, and times `Reader` indexes: a regular file with its `moov` first or last, and a fragmented one, whether its `moov` lists samples too (ffmpeg's `frag_keyframe` without `empty_moov`) or none, and whether its fragments count their data offsets from the `moof` or from the file's start. A track `Reader` skips is skipped, and the file is refused only when every track is. The import walks the `moov`'s sample tables as it publishes rather than indexing them, so a long constant-bitrate file, whose one-size table lists far more samples than its `moov` has bytes, streams as `Reader` indexes it. The clock anchors when the first sample is ready to publish, not when the `moov` arrives. Audio groups open at the first video track's keyframes, wherever the file stores them, and each second without a keyframe to follow. New `isobmff::Error` variants `MoovTooLarge`, `BoxPastEnd`, `InvalidSampleTable`, `TooManyFileSamples`, `SampleOutsideMedia`, and `ExternalData` report what the reader and the import refuse or skip. The import alone holds up to 64 MiB of media ahead of a `moov` that comes last, and refuses more with `MediaBeforeMoov`, and refuses fragmented audio that resumes behind the video keyframes it keeps with `AudioBehindKeyframes`. Dropping it before `finish` leaves its tracks unfinished, as the other importers do.
-- `catalog::Producer::sent` returns one media track's counters, as `stats` reports them, without building the map of every track.
-- `json::Subscribing` builds a `json::Consumer` without the `async` feature: `Subscribing::from_track` and `Subscribing::from_entry` are the poll counterparts of `Consumer::from_track` and `Entry::subscribe`, resolving through `poll_ok` or as a `kio::Task`. An unsupported mode or escaping `broadcast` reference is refused at construction.
-- `container::isobmff::{Error, Result}` name the error fragmented MP4, CMAF, and regular MP4 share. `container::fmp4::{Error, Result}` re-export them, so existing code is unchanged.
-- `catalog::History` reads every catalog update in force over a span of a broadcast's timeline, so recorded media can be read under the config it was published with.
-
 ### Changed
 
 - A TS export no longer waits up to two seconds for `mpegts.muxRate` before it subscribes, which lost the start of a fresh import and delayed every join of a variable-rate source. It starts unpadded and pads once the catalog records a rate, and a delay too short to send audio ahead at that rate, or for the video's HRD, leaves it unpadded with a warning instead of failing the export. MP2, AC-3 or E-AC-3 alone pads without sending audio further ahead when the rate has room for it. A stitched replacement likewise pads once its own catalog records a rate, so a restarted import's starts unpadded. `with_mux_rate` pads from the first byte, across replacements.
@@ -121,12 +110,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - MKV and MPEG-TS export cost per frame no longer grows with the length of rendition names, and the jitter buffer's byte budget no longer counts them.
 - MKV import accepts a video `Block` followed by other `BlockGroup` fields, as `ffmpeg -c copy` writes variable-frame-rate video. It holds the block, at most 32 MiB, until its group ends, and refuses a larger one with the new `mkv::Error::HeldBlockTooLarge`. `mkv::Error::TrailingReference` is no longer returned and is deprecated.
 - The MSF catalog lists a rendition whose `broadcast` is a shorter suffix of the catalog's path, such as `composition` from `composition/composition`, instead of leaving it out. Readers before `moq-mux` 0.22.5 and `@moq/watch` 0.22.1 play such a track from the catalog's own broadcast, so upgrade players first.
-- A legacy, LOC, or raw AC-3 or E-AC-3 track's frames state their duration from each syncframe header, as FLV import already did, so a decoder that releases two periods together no longer stretches the second one's timing.
-
-### Fixed
-
-- `mkv::Export` and `flv::Export` given `Delay::default().with_max(None)` interleave their tracks in decode order when one arrives behind another, as video does behind audio over a relay, instead of writing each frame as it arrives. A track waits for the others up to a 32 MiB buffer.
-- A TS import or passthrough that loses a datagram within its two-second measurement keeps `mpegts.muxRate` at the source's constant rate, instead of recording it as variable (`0`).
 
 ## [0.22.11](https://github.com/moq-dev/moq/compare/moq-mux-v0.22.10...moq-mux-v0.22.11) - 2026-12-26
 

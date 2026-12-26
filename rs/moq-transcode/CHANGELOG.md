@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `AudioRung::new(Codec::Aac)` targets work on Linux, encoding AAC-LC in software, so browser Opus and broadcast AC-3 and E-AC-3 reach HLS and RTMP there.
+- `active::Consumer::decoded` provides a cheap-to-clone `active::Decoded` handle with monotonic source frame and pixel counters across shared live, preview, and standalone group-fetch decodes. Fetch decoders keep native source dimensions and let the encoder resize output frames.
+
 - *(video)* warn once when kodecs-h264 encodes slower than real time ([#13088](https://github.com/moq-dev/moq/pull/13088))
 - *(audio)* encode AAC-LC and decode HE-AAC in software ([#13004](https://github.com/moq-dev/moq/pull/13004))
 - *(video)* encode AV1 through VA-API ([#12846](https://github.com/moq-dev/moq/pull/12846))
@@ -24,7 +27,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(video)* tear down the codec thread when an open is cancelled ([#13692](https://github.com/moq-dev/moq/pull/13692))
 - *(moq-transcode)* abort transcoded groups that lost a picture ([#13191](https://github.com/moq-dev/moq/pull/13191))
 - *(transcode)* reset the decoder after a corrupt group instead of reopening it ([#13086](https://github.com/moq-dev/moq/pull/13086))
-- revert unreleased 0.22 audit APIs and internalize cluster reset key ([#13279](https://github.com/moq-dev/moq/pull/13279))
 - *(video,cli,docs)* gate kodecs-h264 encode, split import raw, and clean up docs ([#13278](https://github.com/moq-dev/moq/pull/13278))
 - *(ci)* repair the Nightly lint, capture, Windows and TSan media jobs ([#13156](https://github.com/moq-dev/moq/pull/13156))
 - *(webrtc,hls)* keep FFmpeg WHIP in sync, and test broadcast transcodes end to end ([#13123](https://github.com/moq-dev/moq/pull/13123))
@@ -32,8 +34,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
-- reconcile release metadata and remove obsolete Cargo plan
-- merge release into main and bump 0.22 patch versions
 - *(deps)* trim tokio/full and replace futures with futures-util ([#14207](https://github.com/moq-dev/moq/pull/14207))
 - Consolidate tests in moq-audio, moq-video, moq-transcode, and moq-gst ([#13932](https://github.com/moq-dev/moq/pull/13932))
 - Stop using Min Age on moq-lite-07 and delete relay join-placement state ([#13632](https://github.com/moq-dev/moq/pull/13632))
@@ -42,19 +42,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(moq-video)* note the default software H.264 fallback in the migration guides ([#13107](https://github.com/moq-dev/moq/pull/13107))
 - Static Hang catalogs and eager hinted sync.interval in moq-mux and @moq/publish ([#12313](https://github.com/moq-dev/moq/pull/12313))
 - Expose decoded source frame and pixel counters on moq_transcode::active ([#12684](https://github.com/moq-dev/moq/pull/12684))
-
-### Added
-
-- `AudioRung::new(Codec::Aac)` targets work on Linux, encoding AAC-LC in software, so browser Opus and broadcast AC-3 and E-AC-3 reach HLS and RTMP there.
-- `Rung::codec` encodes a rung in H.265 or H.264 regardless of the source, and a rung not in H.264 is named with a codec suffix (`video/720p-h265`). With `Config::codec_fallback` enabled, every rung in a codec other than the source's is a fallback, including rungs with no codec for H.264: fallbacks may exceed the source bitrate while staying within its size, and share one `preference` tier below the source. A ladder that sets no codec keeps its rungs in the source's tier and under its bitrate, as before.
-- `Rung::max_framerate` divides a faster source by the smallest whole number within the cap (60 to 30, 50 to 25 fps), keeping one in that many frames at its source timestamp, in step with the source frame grid, placing each group by its distance from the first frame the rung encoded, with each group opening on its keyframe in place of the next grid frame, and advertises the divided rate. A source with no or a zero `framerate` leaves capped rungs out, as does one whose `sync.interval` is shorter than the frames a capped rung divides by, retiring a published one at once, as does a rate change that leaves a serving rung's divisor wrong; every `active::Rendition` handle for a rung the interval rules out, an older name included, then reads `None` from `framerate`, since its frames never met the cap. `ResolvedRung` reports each rung's `codec` and `framerate`.
-- `Transcoder::decoded` hands out a `decoded::Consumer` pull handle on the newest picture of the ladder's shared video decode. Holding one keeps the source subscription and decoder running with no rung encoding (even with no video rung configured, or when the encoder refuses every rung), follows source switches, waits out a finished source track for the next one, skips pictures a slow reader missed instead of queueing them, and ends with the transcoder. A transcoder never asked for one does no work for it.
-- `active::Consumer::decoded` provides a cheap-to-clone `active::Decoded` handle with monotonic source frame and pixel counters across shared live, preview, and standalone group-fetch decodes. Fetch decoders keep native source dimensions and let the encoder resize output frames.
-
-### Changed
-
-- Ladders validate bitrate and size order within each codec, so rungs in different codecs may share a bitrate or size.
-- Rungs are named past the IDs the derivative passes the source's video and audio through under, renaming a rung that a later source snapshot collides with, so a passthrough rendition is never left out of the derivative catalog.
 
 ## [0.22.11](https://github.com/moq-dev/moq/compare/moq-transcode-v0.22.10...moq-transcode-v0.22.11) - 2026-12-26
 

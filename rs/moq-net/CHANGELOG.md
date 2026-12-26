@@ -11,6 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `link::Service` runs MoQ over a [`kixel_net::link`](https://docs.rs/kixel-net) (experimental `kixel-00-wip`) beside whatever else the link carries, and `Session::link` returns that link. Both need the private `_kixel` feature and are exempt from semver: any release may change them. Relays there tell each other the path of each track they serve, so subscription loops of any length end.
+- `Session::synced` resolves once the peer has announced all it had at first, and `Session::poll_closed` is public.
+- `origin::Producer::empty` returns a handle on the same origin that reaches nothing.
+- `server::Handshake::with_allocator` shares an allocator's registry with an accepted session, so reservations made before the session arrived probe and gate on it.
+- `Error::busy` reports a peer that closed the session for lack of capacity (`TOO_MANY_REQUESTS`). `Reconnect` now backs off and retries a first session closed that way instead of failing fast, and `reconnect::Verdict::Busy` does the same for a dial.
+- `Reconnect::with_expired` makes the error of a dial that ran out its deadline, so a caller can name what the dial had already tried.
+- `track::Subscriber::poll_answered` and `track::Ordered::poll_answered` wait for the publisher to answer the subscription, as `SUBSCRIBE_OK` does, with the track's largest location, or `None` for a live track with no group yet.
+- `meta::Ordered::poll_largest` reports the track's largest location, as `track::Ordered::poll_largest` does.
+
 - *(js/net)* serve multi-group FETCH and learn a track from FETCH_OK ([#14212](https://github.com/moq-dev/moq/pull/14212))
 - *(kixel-net,moq-net,moq-relay)* push tracks to one listener over kixel links ([#14095](https://github.com/moq-dev/moq/pull/14095))
 - *(cli)* read MKV and FLV exports from the start unless --delay is set ([#13972](https://github.com/moq-dev/moq/pull/13972))
@@ -20,7 +29,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(net)* count a Kixel link's announcements, withdrawals, and route closes in stats ([#13898](https://github.com/moq-dev/moq/pull/13898))
 - *(kixel-net)* carry each end's Implementation in a link's SETUP ([#13897](https://github.com/moq-dev/moq/pull/13897))
 - *(hls)* play a recording, or any range of it, as VOD ([#13609](https://github.com/moq-dev/moq/pull/13609))
-- *(kuic,net)* give up stream and datagram data that would arrive past its deadline ([#13507](https://github.com/moq-dev/moq/pull/13507))
 - *(relay)* carry kixel tunnels over the handoff link ([#13537](https://github.com/moq-dev/moq/pull/13537))
 - *(net)* share a created track's payload copy with metadata readers ([#13408](https://github.com/moq-dev/moq/pull/13408))
 - *(relay)* keep cluster routes for sessions that stay on a draining relay ([#13393](https://github.com/moq-dev/moq/pull/13393))
@@ -33,7 +41,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(net)* let subscribe take a Range or Start directly ([#13094](https://github.com/moq-dev/moq/pull/13094))
 - *(net,tokio)* report failed addresses when a connect times out ([#12997](https://github.com/moq-dev/moq/pull/12997))
 - *(net)* filter broadcast demand by track name ([#12903](https://github.com/moq-dev/moq/pull/12903))
-- *(publish)* adapt bitrate from viewer echo reports ([#12741](https://github.com/moq-dev/moq/pull/12741))
 - *(net)* let on-demand publishers serve frame headers separately ([#12409](https://github.com/moq-dev/moq/pull/12409))
 - *(relay)* report the serving stream for active subscriptions ([#12751](https://github.com/moq-dev/moq/pull/12751))
 - *(relay)* scope activity snapshots by absolute path prefix ([#12716](https://github.com/moq-dev/moq/pull/12716))
@@ -42,6 +49,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On moq-transport, a publisher refusing to widen a subscription no longer fails every reader of the track: the session subscribes again with the combined range, and sends that publisher no more range updates.
+- A reader through an origin of a finished track whose publisher can't serve some of its history ends with that error, instead of waiting for another route.
+
+- Enforce max age on refetched groups and cold copies ([#14229](https://github.com/moq-dev/moq/pull/14229))
 - *(net)* finish history reads and forward backfill verdicts across route switches ([#14275](https://github.com/moq-dev/moq/pull/14275))
 - *(net)* expire a bounded live join against groups past its Range End ([#14230](https://github.com/moq-dev/moq/pull/14230))
 - *(net)* report every group a resumed ordered read passes, checked with klaw ([#13987](https://github.com/moq-dev/moq/pull/13987))
@@ -95,7 +106,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(net)* deliver or report every group an ordered reader was owed when a session dies ([#13184](https://github.com/moq-dev/moq/pull/13184))
 - *(kixel-net)* scope a GOAWAY to its session and stop sending DRAIN ([#13424](https://github.com/moq-dev/moq/pull/13424))
 - *(kixel-net)* resolve route exports once per change ([#13366](https://github.com/moq-dev/moq/pull/13366))
-- revert unreleased 0.22 audit APIs and internalize cluster reset key ([#13279](https://github.com/moq-dev/moq/pull/13279))
 - *(net)* keep a filled group's floor when a moq-transport update narrows ([#13403](https://github.com/moq-dev/moq/pull/13403))
 - *(net)* deliver cached spans whole on moq-transport-20 and newer ([#13368](https://github.com/moq-dev/moq/pull/13368))
 - *(net)* take back from the copies what a front reopens ([#13345](https://github.com/moq-dev/moq/pull/13345))
@@ -139,8 +149,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
-- reconcile release metadata and remove obsolete Cargo plan
-- merge release into main and bump 0.22 patch versions
 - Keep what a lite-07 publisher told its subscriber across range moves ([#14273](https://github.com/moq-dev/moq/pull/14273))
 - Recover reset groups spanning a reconnect in Rust and JS ([#14277](https://github.com/moq-dev/moq/pull/14277))
 - *(deps)* trim tokio/full and replace futures with futures-util ([#14207](https://github.com/moq-dev/moq/pull/14207))
@@ -167,7 +175,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(net)* split model/origin.rs into domain submodules ([#13923](https://github.com/moq-dev/moq/pull/13923))
 - skip nested nix develop when QUEST_DEV_SHELL matches checkout ([#13796](https://github.com/moq-dev/moq/pull/13796))
 - *(net,tokio,relay)* gate the unreleased kixel APIs behind _kixel ([#13766](https://github.com/moq-dev/moq/pull/13766))
-- *(kuic,net)* hold stream and datagram deadlines for a later cut ([#13759](https://github.com/moq-dev/moq/pull/13759))
 - Stop using Min Age on moq-lite-07 and delete relay join-placement state ([#13632](https://github.com/moq-dev/moq/pull/13632))
 - *(net)* wait for the idle predecessor's close before dropping its replacement ([#13722](https://github.com/moq-dev/moq/pull/13722))
 - file an issue while Nightly's x86-64 Gate fails, and fix its red suites ([#13642](https://github.com/moq-dev/moq/pull/13642))
@@ -183,11 +190,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add native Service::Stream unicast forwarding to kixel-net and opt-in moq-relay ([#13303](https://github.com/moq-dev/moq/pull/13303))
 - Cap the runs one session's proven subscription tails hold together ([#13387](https://github.com/moq-dev/moq/pull/13387))
 - *(net)* store each announce claim a lite-07 peer is told once ([#13324](https://github.com/moq-dev/moq/pull/13324))
-- revert 0.22 release audit tooling bloat ([#13276](https://github.com/moq-dev/moq/pull/13276))
 - grade joining an already-live stream on exact round trips ([#13238](https://github.com/moq-dev/moq/pull/13238))
 - Sweep fan-out benchmarks over publishers and viewers and add HLS fan-out ([#12879](https://github.com/moq-dev/moq/pull/12879))
 - *(net)* keep what a fetch awaits across unchanged miss probes ([#13212](https://github.com/moq-dev/moq/pull/13212))
-- Revert unreleased echo bitrate adaptation and deprecate 0.22 .echo APIs ([#13222](https://github.com/moq-dev/moq/pull/13222))
+- Deprecate the 0.22 .echo APIs ([#13222](https://github.com/moq-dev/moq/pull/13222))
 - *(net)* run 1,024 lite-07 answer model cases by default, not 10,000 ([#13118](https://github.com/moq-dev/moq/pull/13118))
 - correct raw track, announce, and route guidance in the SDK guides ([#13040](https://github.com/moq-dev/moq/pull/13040))
 - *(net)* store a group's frames inline behind one lock, and deprecate kio::log ([#13068](https://github.com/moq-dev/moq/pull/13068))
@@ -230,35 +236,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(net)* replay bounded histories once with klaw ([#12689](https://github.com/moq-dev/moq/pull/12689))
 - Document bounded skip-admission window and history-handler responsibility across SDKs ([#12686](https://github.com/moq-dev/moq/pull/12686))
 - Migrate workspace model-checker dependency from kla to klaw 0.6.0 ([#12674](https://github.com/moq-dev/moq/pull/12674))
-
-### Added
-
-- `link::Service` runs MoQ over a [`kixel_net::link`](https://docs.rs/kixel-net) (experimental `kixel-00-wip`) beside whatever else the link carries, and `Session::link` returns that link. Both need the private `_kixel` feature and are exempt from semver: any release may change them. Relays there tell each other the path of each track they serve, so subscription loops of any length end.
-- `Session::synced` resolves once the peer has announced all it had at first, and `Session::poll_closed` is public.
-- `origin::Producer::empty` returns a handle on the same origin that reaches nothing.
-- `server::Handshake::with_allocator` shares an allocator's registry with an accepted session, so reservations made before the session arrived probe and gate on it.
-- `auth::Watch::read` reads a grant snapshot and establishes the change baseline.
-- `Reconnect::direct` walks non-URL targets and ignores redirect URIs. `Reconnect::with_retry_from_startup` enables retries before the first session is established.
-- `server::Handshake::without_publisher` and `without_subscriber` clear an origin the `Server` builder set, for a session admitted for only one direction.
-- `stats::Session::tracks` and `stats::Session::track`: the tracks one session serves its peer, stream and datagram alike, each with its egress counts (`stats::TrackEntry`, `stats::TrackTraffic`), kept once `stats::Config::with_tracks(true)` opts in. Off by default, so sessions keep no per-track state, and published stats gain no per-track rows either way.
-- `Error::busy` reports a peer that closed the session for lack of capacity (`TOO_MANY_REQUESTS`). `Reconnect` now backs off and retries a first session closed that way instead of failing fast, and `reconnect::Verdict::Busy` does the same for a dial.
-- `Reconnect::with_expired` makes the error of a dial that ran out its deadline, so a caller can name what the dial had already tried.
-- `track::Subscriber::poll_answered` and `track::Ordered::poll_answered` wait for the publisher to answer the subscription, as `SUBSCRIBE_OK` does, with the track's largest location, or `None` for a live track with no group yet.
-- `meta::Ordered::poll_largest` reports the track's largest location, as `track::Ordered::poll_largest` does.
-
-### Changed
-
-- A track whose producer drops, finished or not, stays readable in its open broadcast while its cache holds a group or its `track::Requests` handler lives: that handler keeps serving fills below where the track was cut until it drops or the broadcast closes, and a fetch below the cut or a read bounded below it (or below the declared end) is answered from what was kept, ending cleanly. With no `broadcast::Requests` handler to serve the name anew, any other read reaching a group it holds, or that its `track::Requests` handler still fills, drains what was kept, then ends as the track did (`Error::Dropped` if it never finished); otherwise a live read is asked anew, or finds nothing. Creating a track under its name replaces it. A relay's received copy answers only reads naming groups it holds whole, every frame of them still held.
-- An origin re-asking a source after a copy failed splices the answer only if it reaches past every copy of the track that failed (by written group and frame), so a source answering with the same content again, on the same channel or a fresh one, ends the track rather than looping.
-
-### Deprecated
-
-- `Versions::filter` and `Versions::select`. Use `Versions::contains` (or iterate the set) instead.
-
-### Fixed
-
-- On moq-transport, a publisher refusing to widen a subscription no longer fails every reader of the track: the session subscribes again with the combined range, and sends that publisher no more range updates.
-- A reader through an origin of a finished track whose publisher can't serve some of its history ends with that error, instead of waiting for another route.
 
 ## [0.22.6](https://github.com/moq-dev/moq/compare/moq-net-v0.22.5...moq-net-v0.22.6) - 2026-12-24
 
