@@ -97,7 +97,8 @@ export async function isSupported(): Promise<Full> {
 			encoding: {
 				// No fallback encodes AAC, so it is native or nothing.
 				aac: (await audioEncoderSupported("aac")) ? "full" : "none",
-				opus: (await audioEncoderSupported("opus")) ? "full" : "partial",
+				// The libav fallback encodes only where it installs, which is wherever AudioEncoder is missing.
+				opus: (await audioEncoderSupported("opus")) ? "full" : globalThis.AudioEncoder ? "none" : "partial",
 			},
 		},
 		video: {

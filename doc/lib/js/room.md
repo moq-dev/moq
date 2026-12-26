@@ -41,7 +41,7 @@ const room = new Room({
 - **Encoder failures**: `local.camera.error` and `local.screen.error` report video that stopped encoding while the device stays live; call `local.camera.retry()` or `local.screen.retry()` to restart it.
 - **Remote participants**: `room.out.remotes` maps each participant ID to a `Remote` exposing `out.camera` and `out.screen` members (`member.canvas.set(canvas)`, `member.muted.set(true)`, and `member.player` for stats).
 - **Chat**: `Chat` adds a text chat track with ten seconds of history; see [Chat](#chat).
-- **Strict CSP**: host assets and call both `Watch.assets()` and `Publish.assets()`; see [watch](/lib/js/watch#strict-csp) and [publish](/lib/js/publish#strict-csp).
+- **Bundled apps and strict CSP**: host assets and call both `Watch.assets()` and `Publish.assets()`; see [watch](/lib/js/watch#hosted-assets) and [publish](/lib/js/publish#hosted-assets).
 
 ## Chat
 

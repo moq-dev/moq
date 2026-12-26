@@ -1,6 +1,7 @@
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import type * as Video from "../video/index.ts";
 import { captureDevice, confirmDevice, Device, type DeviceProps } from "./device.ts";
+import { mediaDevices } from "./media-devices.ts";
 import { Retry } from "./retry.ts";
 import { ended, type Media, OFF, Phase, type State } from "./types.ts";
 
@@ -135,21 +136,22 @@ export class Camera {
 		effect.spawn(async () => {
 			if (device && !(await confirmDevice(this.device, effect, device))) return;
 
-			const media = navigator.mediaDevices.getUserMedia({ video: finalConstraints });
-
-			// If the effect is cancelled, stop any stream that arrives after cancellation too.
-			effect.cleanup(() =>
-				media.then(
-					(stream) =>
-						stream.getTracks().forEach((track) => {
-							track.stop();
-						}),
-					() => {},
-				),
-			);
-
 			let stream: MediaStream | undefined;
 			try {
+				// Inside the try, since an insecure page or a bad constraint throws without a promise.
+				const media = mediaDevices("camera").getUserMedia({ video: finalConstraints });
+
+				// If the effect is cancelled, stop any stream that arrives after cancellation too.
+				effect.cleanup(() =>
+					media.then(
+						(stream) =>
+							stream.getTracks().forEach((track) => {
+								track.stop();
+							}),
+						() => {},
+					),
+				);
+
 				stream = await effect.race([media]);
 			} catch (error) {
 				// Either outcome reruns this effect, which reports a spent budget as `ended`.
