@@ -109,4 +109,7 @@ pub(super) struct Upstream {
 	/// The route's live feed starts past a gap after everything cached, so the cache
 	/// below this group is unjudgeable for readers with a finite delay budget.
 	pub(super) live_floor: Option<u64>,
+	/// The largest group upstream reported, once skipped: never produced, so no live edge, even
+	/// after the cache forgets the skip.
+	pub(super) skipped_largest: Option<u64>,
 }

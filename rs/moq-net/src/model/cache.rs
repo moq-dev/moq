@@ -1769,7 +1769,6 @@ impl Track {
 	}
 
 	/// The source's greatest reported frame position, independent of cached writes.
-	#[cfg(feature = "async")]
 	pub(super) fn reported_largest(&self) -> Option<Position> {
 		self.largest.read().reported
 	}
@@ -1787,8 +1786,10 @@ impl Track {
 	}
 
 	/// The source reported `position` as its largest, its group ended there when `finished`.
-	pub(super) fn report_largest(&self, position: Position, finished: bool, skipped: bool) {
+	/// Returns whether that raised [`Self::reported_largest`] to another group.
+	pub(super) fn report_largest(&self, position: Position, finished: bool, skipped: bool) -> bool {
 		let mut largest = self.largest.lock();
+		let raised = largest.reported.is_none_or(|reported| position.group > reported.group);
 		largest.reported = largest.reported.max(Some(position));
 		if largest.position.is_none_or(|current| position > current) {
 			largest.advance(position);
@@ -1800,6 +1801,7 @@ impl Track {
 				largest.status = LargestGroup::Finished;
 			}
 		}
+		raised
 	}
 
 	/// End the largest stream once the track ends: no newer frame can follow.

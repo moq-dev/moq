@@ -288,14 +288,24 @@ impl<'a> Walk<'a> {
 	}
 }
 
+/// What says where a [`PresentationEdge`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EdgeFrom {
+	/// A cached group, by its slot incarnation, so an eviction or a re-served key between
+	/// resolving the edge and using it is detectable.
+	Held(u32),
+	/// The largest group upstream reported, which may not have landed. Known to start at its key
+	/// and no more, so it only ever proves the groups below it stale.
+	Reported,
+}
+
 /// The newest servable group that has presented at least one frame.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct PresentationEdge {
 	pub(super) key: u64,
-	/// The slot incarnation this timestamp was read from, so an eviction or a re-served
-	/// key between resolving the edge and using it is detectable.
-	pub(super) stamp: u32,
-	/// The newest frame this group has presented, not its first. The candidate side of the
+	pub(super) from: EdgeFrom,
+	/// The newest frame this group has presented, not its first, or the start of one only
+	/// reported. The candidate side of the
 	/// comparison is an upper bound on what a group could still reach, so the edge side has
 	/// to be the newest content that actually exists, or the two meet and nothing is ever
 	/// convicted. Only ever grows as the group fills.
@@ -1022,7 +1032,7 @@ struct Seek {
 	changed: usize,
 	fetched: u64,
 	live_floor: Option<u64>,
-	edges: [Option<(u64, u32)>; 2],
+	edges: [Option<PresentationEdge>; 2],
 }
 
 /// Where a cursor's live joins started. A group from there with something to read is never given
@@ -3593,7 +3603,8 @@ impl Cursor {
 	/// A recovery can land oldest first. The next cached group bounds this group's reach
 	/// only until a closer successor lands. The probe watches the reader's own outstanding
 	/// fills, including their refusals, so a shared fill beyond its window never parks it.
-	/// Neither holds up a group this reader keeps.
+	/// Neither holds up a group this reader keeps, nor one with nothing above it but an edge
+	/// upstream only reported: a group slightly past the budget beats a wait.
 	fn recovery_unaccounted(&self, key: u64, drift: &Drift, waiter: &kio::Waiter) -> bool {
 		let Some(misses) = self.misses.as_ref() else {
 			return false;
@@ -3608,7 +3619,11 @@ impl Cursor {
 		if state.keeps(key, self.filter.joined.at()) {
 			return false;
 		}
-		let Some(edge) = drift.edge.presentation(&state) else {
+		let edge = match drift.edge.presentation(&state) {
+			Some(edge) if edge.from == EdgeFrom::Reported => state.held_edge(&drift.edge.servable),
+			edge => edge,
+		};
+		let Some(edge) = edge else {
 			return false;
 		};
 		if edge.key <= key.saturating_add(1) {
@@ -4008,11 +4023,7 @@ impl Cursor {
 				&& seek.fetched == cache.fetched
 				&& (seek.newest == cache.newest_produced || seek.newest.is_some_and(|key| key >= seek.through))
 				&& seek.live_floor == cache.upstream.live_floor
-				&& seek
-					.edges
-					.into_iter()
-					.flatten()
-					.all(|(key, stamp)| state.holds(key, stamp))
+				&& seek.edges.into_iter().flatten().all(|edge| state.stands(edge))
 			{
 				floor = floor.max(seek.through.saturating_add(1));
 				seen = Some(snapshot(&state));
@@ -4126,7 +4137,7 @@ impl Cursor {
 				seek.newest = newest;
 				for (saved, edge) in seek.edges.iter_mut().zip([&drift.edge.presentation, &drift.edge.whole]) {
 					if let Some(Some(edge)) = edge.0.get() {
-						*saved = Some((edge.key, edge.stamp));
+						*saved = Some(*edge);
 					}
 				}
 				let Scan::Ordered(budget) = scan else { unreachable!() };

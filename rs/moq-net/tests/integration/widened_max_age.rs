@@ -72,6 +72,10 @@ impl Chain {
 
 	/// Each hop's wire, publisher first.
 	async fn wired(versions: [&str; 2], relay: bool) -> Self {
+		Self::tracked(versions, relay, timed()).await
+	}
+
+	async fn tracked(versions: [&str; 2], relay: bool, info: Info) -> Self {
 		let [version, downstream]: [Version; 2] = versions.map(|version| version.parse().unwrap());
 		let publisher = origin(1);
 		let relay = relay.then(|| origin(2));
@@ -89,7 +93,7 @@ impl Chain {
 		let broadcast = publisher
 			.route("live", moq_net::origin::RouteOptions::hidden())
 			.unwrap();
-		let source = broadcast.broadcast().create_track("video", timed()).unwrap();
+		let source = broadcast.broadcast().create_track("video", info).unwrap();
 		broadcast.announce().unwrap();
 		Self {
 			source,
@@ -321,6 +325,81 @@ async fn shared_recovery_lands_one_group_at_a_time() {
 					(2..GROUPS).collect()
 				}
 			);
+		}
+	}
+}
+
+/// How [`a_live_reader_sharing_a_cold_copy_with_history_gets_only_fresh_groups`] ends each group.
+#[derive(Clone, Copy, Debug)]
+enum End {
+	/// Where the next one starts.
+	Next,
+	/// Shortly after its frame.
+	Short,
+	/// Without saying.
+	Unsaid,
+}
+
+/// A live reader sharing a cold copy with a reader of all history gets only the groups within
+/// its max age of the largest its upstream reported, however the older ones land: each is the
+/// newest held when it lands oldest first. One that does not say where it ends is delivered
+/// rather than held for a successor to say.
+#[kio::test]
+async fn a_live_reader_sharing_a_cold_copy_with_history_gets_only_fresh_groups() {
+	const STARTS: [u64; 5] = [0, 1000, 2000, 3000, 4000];
+	for end in [End::Next, End::Short, End::Unsaid] {
+		for relay in [false, true] {
+			for burst in [false, true] {
+				for live_first in [false, true] {
+					let case = format!("{end:?}, relay={relay}, burst={burst}, live_first={live_first}");
+					let info = Info::default().with_timescale(Timescale::MILLI).with_max_age(None);
+					let chain = Chain::tracked([VERSION; 2], relay, info).await;
+					for start in STARTS {
+						let frame = Frame::new(Timestamp::from_millis(start).unwrap(), &b"x"[..]);
+						let group = chain.source.append_group(frame).unwrap();
+						match end {
+							End::Next => group.finish_at(start + 1000).unwrap(),
+							End::Short => group.finish_at(start + 10).unwrap(),
+							End::Unsaid => group.finish().unwrap(),
+						};
+					}
+					let wire = &chain.links[0].server_transport;
+					// The sessions' own streams go through first.
+					kio::clock::sleep(Duration::from_secs(1)).await;
+					wire.hold_unis();
+					let history = Subscription::default().with_ranges([Range::ALL.with_order(track::Order::Ascending)]);
+					let live = history.clone().with_max(Duration::from_millis(1500));
+					let (mut live, mut history) = match live_first {
+						true => {
+							let live = chain.read(live).await;
+							(live, chain.read(history).await)
+						}
+						false => {
+							let history = chain.read(history).await;
+							(chain.read(live).await, history)
+						}
+					};
+					let (mut fresh, mut all) = (BTreeSet::new(), BTreeSet::new());
+					drain(&mut live, &mut fresh).await;
+					drain(&mut history, &mut all).await;
+					while !burst && wire.held_unis() > 0 {
+						wire.release_oldest_uni();
+						drain(&mut live, &mut fresh).await;
+						drain(&mut history, &mut all).await;
+					}
+					wire.release_unis();
+					fresh.append(&mut received(&mut live).await);
+					all.append(&mut received(&mut history).await);
+					let want: BTreeSet<u64> = match end {
+						End::Short => [3000, 4000].into(),
+						// History lands first, one group at a time, and none waits for the next to bound it.
+						End::Unsaid if !burst && !live_first => STARTS.into(),
+						End::Next | End::Unsaid => [2000, 3000, 4000].into(),
+					};
+					assert_eq!(fresh, want, "{case}: live");
+					assert_eq!(all, STARTS.into(), "{case}: history");
+				}
+			}
 		}
 	}
 }
