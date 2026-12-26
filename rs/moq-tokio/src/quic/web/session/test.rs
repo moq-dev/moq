@@ -585,6 +585,21 @@ async fn dropping_session_closes_without_idle_timeout() {
 	assert!(reader.upgrade().is_none(), "CONNECT reader still running");
 }
 
+/// A driver's panic must not cause a second panic when its session is dropped.
+#[tokio::test]
+async fn dropping_session_tolerates_poisoned_connection() {
+	kio::clock::host_time();
+	let (client, server, _endpoints) = pair().await;
+	let (client, _server) = sessions(true, client, server).await;
+	let conn = client.connection().inner();
+	let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+		let _guard = conn.state.lock();
+		panic!("injected driver failure");
+	}));
+	assert!(panic.is_err());
+	drop(client);
+}
+
 /// Each end has only one stream left. Both must keep their HTTP/3 session alive.
 #[tokio::test]
 async fn streams_outlive_their_sessions() {
