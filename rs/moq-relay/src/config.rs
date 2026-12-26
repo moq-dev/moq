@@ -633,16 +633,24 @@ impl Config {
 		self.stats.check(&self.cluster)?;
 		self.cluster.check_dials()?;
 		self.kixel.check()?;
-		// Only file pairs are shared. Each listener owns its client trust policy.
+		// Only certificates are shared. Each listener owns its client trust policy.
 		let tls = &self.listen.tls;
 		let https = &mut self.web.https;
 		if https.listen.is_some() && https.resolver.is_none() && https.cert.is_empty() && https.key.is_empty() {
-			anyhow::ensure!(
-				!tls.cert.is_empty() && tls.cert.len() == tls.key.len(),
-				"web.https needs --web-https-cert and --web-https-key or a complete listen.tls pair (--listen-tls-cert and --listen-tls-key)"
-			);
-			https.cert.clone_from(&tls.cert);
-			https.key.clone_from(&tls.key);
+			let files = !tls.cert.is_empty() || !tls.key.is_empty();
+			if !files && tls.identity.is_none() && tls.resolver.is_none() && !tls.generate.is_empty() {
+				// Generated here so both listeners serve one certificate; loading each would make two.
+				let identity =
+					moq_tokio::tls::Identity::generate(&tls.generate).context("check --listen-tls-generate")?;
+				https.generated = Some(identity);
+			} else {
+				anyhow::ensure!(
+					!tls.cert.is_empty() && tls.cert.len() == tls.key.len(),
+					"web.https needs --web-https-cert and --web-https-key, a complete listen.tls pair (--listen-tls-cert and --listen-tls-key), or --listen-tls-generate without either file"
+				);
+				https.cert.clone_from(&tls.cert);
+				https.key.clone_from(&tls.key);
+			}
 		}
 		let peers = &mut self.cluster.listen;
 		if peers.bind.is_some() && peers.cert.is_empty() && peers.key.is_empty() {

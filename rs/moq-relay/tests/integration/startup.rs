@@ -28,6 +28,21 @@ fn usage_failure_has_one_prefix() {
 	}
 }
 
+/// The binary refuses to start with nobody to admit sessions, before any listener is up, and
+/// points at flags rather than the embedder API.
+#[test]
+fn missing_auth_fails_before_listening() {
+	let output = relay()
+		.args(["--listen", "127.0.0.1:0", "--listen-tls-generate", "localhost"])
+		.args(["--web-http-listen", "127.0.0.1:0"])
+		.output()
+		.unwrap();
+	let log = String::from_utf8(output.stderr).unwrap() + &String::from_utf8(output.stdout).unwrap();
+	assert_eq!(output.status.code(), Some(1), "{log}");
+	assert!(log.contains("--auth-url") && log.contains("--auth-public"), "{log}");
+	assert!(!log.contains("listening") && !log.contains("admissions"), "{log}");
+}
+
 /// The internal listener logs its address, and warns only when it is not on loopback.
 #[test]
 fn internal_listener_warns_off_loopback() {
@@ -240,4 +255,89 @@ async fn tls_settings_inherit_only_complete_pairs() {
 			}
 		}
 	}
+}
+
+/// HTTPS without a certificate of its own serves the one generated for QUIC, so one pin
+/// reaches both.
+#[tokio::test]
+async fn https_shares_the_generated_certificate() {
+	let relay = load(&[
+		"--listen",
+		"127.0.0.1:0",
+		"--listen-tls-generate",
+		"localhost",
+		"--web-https-listen",
+		"127.0.0.1:0",
+		"--auth-public",
+		"",
+	])
+	.await
+	.unwrap()
+	.with_signals(false);
+	let quic = relay.quic_addr().unwrap();
+	let https = relay.web_addrs().https.unwrap();
+	let fingerprints = relay.web().https_certificates().unwrap().fingerprints();
+	assert_eq!(fingerprints.len(), 1, "one generated certificate");
+
+	let ready = relay.ready();
+	let trigger = relay.shutdown_trigger().clone();
+	let running = tokio::spawn(relay.run());
+	ready.wait().await.unwrap();
+
+	let mut config = moq_tokio::connect::Config::default();
+	config.tls.fingerprint = fingerprints;
+	let client = config.init(Default::default()).unwrap().with_reconnect(false);
+	for (scheme, addr) in [("https", quic), ("wss", https)] {
+		let url: url::Url = format!("{scheme}://{addr}/room").parse().unwrap();
+		if let Err(err) = client.connect(url.clone()).await {
+			panic!("{url}: {err:#}");
+		}
+	}
+	trigger.start();
+	running.await.unwrap().unwrap();
+}
+
+/// A certificate set for HTTPS alone still wins over the generated one, and half a listen pair
+/// is not papered over by it.
+#[tokio::test]
+async fn https_shares_no_certificate_over_files() {
+	let dir = tempfile::tempdir().unwrap();
+	let (cert, key) = crate::certificate(dir.path());
+	let (cert, key) = (cert.to_str().unwrap(), key.to_str().unwrap());
+	let base = [
+		"--listen",
+		"127.0.0.1:0",
+		"--listen-tls-generate",
+		"localhost",
+		"--web-https-listen",
+		"127.0.0.1:0",
+	];
+	let own = [&base[..], &["--web-https-cert", cert, "--web-https-key", key]].concat();
+	let relay = load(&own).await.unwrap();
+	let file = moq_tokio::tls::Certificates::from_pem(&std::fs::read(cert).unwrap()).unwrap();
+	assert_eq!(
+		relay.web().https_certificates().unwrap().fingerprints(),
+		file.fingerprints()
+	);
+
+	let half = [&base[..], &["--listen-tls-cert", cert]].concat();
+	let err = load(&half).await.err().expect("half a pair");
+	assert!(format!("{err:#}").contains("--listen-tls-key"), "{err:#}");
+}
+
+/// HTTPS may be the only listener that needs the generated certificate.
+#[tokio::test]
+async fn https_alone_uses_the_generated_certificate() {
+	let relay = load(&[
+		"--listen-tcp-bind",
+		"127.0.0.1:0",
+		"--listen-tls-generate",
+		"localhost",
+		"--web-https-listen",
+		"127.0.0.1:0",
+	])
+	.await
+	.unwrap();
+	assert_eq!(relay.quic_addr(), None);
+	assert_eq!(relay.web().https_certificates().unwrap().fingerprints().len(), 1);
 }

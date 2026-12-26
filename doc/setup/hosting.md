@@ -184,6 +184,8 @@ moq-relay --listen 127.0.0.1:4443 --listen-tls-generate localhost --web-http-lis
 
 When your local web app (for example Vite or Next.js on `http://localhost:3000`) connects to **`http://127.0.0.1:4443/anon`** (note `http://`, not `https://`), `@moq/net` automatically fetches `http://127.0.0.1:4443/certificate.sha256`, pins the fingerprint, and upgrades to WebTransport over UDP 4443. This relay grants everyone everything, so keep it on loopback.
 
+`@moq/net` uses WebSocket instead on Safari and on Firefox before 153. The `http://` URL above gives them `ws://`, which needs no certificate. For those browsers, a page that is itself served over HTTPS needs `wss://`: add `--web-https-listen 127.0.0.1:4444` to serve the same generated certificate over HTTPS, open `https://127.0.0.1:4444` to accept the browser warning, then connect to that URL. Other browsers should keep using the `http://` URL above, which pins the generated certificate for WebTransport. Each relay restart makes a new certificate to accept.
+
 ### Testing from another device (phone / LAN)
 
 Browsers only enable WebTransport and WebCodecs in a **secure context** (`localhost` or `https://`). Opening `http://192.168.1.50:3000` on a phone will disable WebTransport and camera capture. To test on real mobile hardware:

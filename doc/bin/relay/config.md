@@ -109,7 +109,7 @@ listen = "[::]:4443"                 # HTTP: /certificate.sha256, /announced, /f
 
 [web.https]
 listen = "[::]:443"                  # HTTPS, wss:// fallback, and tls:// cluster links.
-# Uses the [listen.tls] certificate and key unless you set both here:
+# Uses the [listen.tls] certificate, on disk or generated, unless you set both here:
 # cert = "cert.pem"
 # key = "key.pem"
 # root = ["https-client-ca.pem"]     # Optional client CAs for HTTPS mTLS.
