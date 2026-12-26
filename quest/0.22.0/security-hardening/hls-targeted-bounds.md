@@ -55,6 +55,13 @@ cannot change gap timing or a retired cut. An overfull segment remains unservabl
 as a gap, and tests must cover that behavior with a rendition-specific listed
 bound.
 
+When `push` counts an unlisted group, retain its true start so `last()` still
+reports the real final group after the listed prefix is truncated. The internal
+handoff hold must not call the ordinary lease-release path when it is dropped.
+Transfer it to the last waiter, or use an equivalent private handoff that cannot
+mark a newly catalogued path as used, so the existing linger timing remains
+unchanged.
+
 Keep the implementation local to `moq-hls`, with no new `Config` field or changes
 to the existing server-wide, predecessor, eviction, or broadcaster policies. Run
 focused deterministic tests for same-name single-flight, a first waiter dropping
