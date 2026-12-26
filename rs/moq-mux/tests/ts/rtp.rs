@@ -1,20 +1,19 @@
-//! Tests for [`Packetizer`](super::rtp::Packetizer).
+//! Tests for [`Packetizer`](moq_mux::container::ts::rtp::Packetizer).
 //!
 //! Each feeds a synthetic constant-rate multiplex, its PCRs placed exactly at the rate with a
 //! chosen phase and jitter and every other packet stamped with its place in the stream, to legs
 //! that join, lose or restart apart, and compares the datagrams they send by sequence number.
 
+use crate::support::ts_fixture::WRAP;
+use bytes::Bytes;
+use kio::clock::{Instant, Wall};
+use moq_mux::container::ts::rtp::{Datagram, PACKETS, Packetizer};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::time::Duration;
 
-use bytes::Bytes;
-use kio::clock::{Instant, Wall};
-
-use super::fixture::WRAP;
-use super::rtp::{Datagram, PACKETS, Packetizer};
-
 const PCR_PID: u16 = 0x100;
+
 const SSRC: u32 = 0x2022_0007;
 
 /// 27 MHz ticks per second.
@@ -148,7 +147,7 @@ impl Leg {
 	}
 
 	/// Push each run as the release writes it, at its first packet's time.
-	fn read(&mut self, packets: Range<u64>, run: usize) -> crate::Result<()> {
+	fn read(&mut self, packets: Range<u64>, run: usize) -> moq_mux::Result<()> {
 		let packets: Vec<u64> = packets.collect();
 		for run in packets.chunks(run) {
 			let bytes: Vec<u8> = run.iter().flat_map(|&i| self.cbr.packet(i)).collect();
@@ -639,7 +638,7 @@ async fn a_loss_burst_while_anchoring_is_not_a_rate_off() {
 
 /// PCRs exactly ISO 13818-1's longest interval, 100 ms, apart: each run is released at its own
 /// PCR's time, every other one 5 ms late, as a timer can fire. The run carrying the next PCR
-/// then confirms a datagram 105 ms after its release, within [`HOLD`](super::rtp::HOLD), so
+/// then confirms a datagram 105 ms after its release, within [`HOLD`](moq_mux::container::ts::rtp::HOLD), so
 /// once anchored the export withholds nothing.
 #[kio::test]
 async fn datagrams_a_late_100_ms_pcr_confirms_are_sent() {
@@ -673,7 +672,7 @@ async fn datagrams_a_late_100_ms_pcr_confirms_are_sent() {
 	assert!(sent > 30 * 1_730 / 7, "{sent}");
 }
 
-/// A datagram is due [`HOLD`](super::rtp::HOLD) after the release of its last packet, so it keeps
+/// A datagram is due [`HOLD`](moq_mux::container::ts::rtp::HOLD) after the release of its last packet, so it keeps
 /// the release's pacing; packets it never confirms it holds no longer than a second of them.
 #[kio::test]
 async fn a_datagram_is_stamped_with_its_last_packets_release() {
@@ -701,7 +700,7 @@ async fn a_datagram_is_stamped_with_its_last_packets_release() {
 	assert!(Packetizer::new(1_000, SSRC).is_err(), "less than a datagram a second");
 }
 
-/// The packets an anchoring waited on were released longer than [`HOLD`](super::rtp::HOLD) ago,
+/// The packets an anchoring waited on were released longer than [`HOLD`](moq_mux::container::ts::rtp::HOLD) ago,
 /// so they are withheld rather than sent at once: no datagram leaves the packetizer past due.
 #[kio::test]
 async fn a_datagram_past_its_send_time_is_withheld() {
@@ -715,14 +714,17 @@ async fn a_datagram_past_its_send_time_is_withheld() {
 			.push(&cbr.packet(i), PCR_PID, at, cbr.wall(i, Duration::ZERO))
 			.unwrap();
 		while let Some(datagram) = packetizer.pop() {
-			assert!(datagram.released.saturating_add(super::rtp::HOLD) >= at, "{i}");
+			assert!(
+				datagram.released.saturating_add(moq_mux::container::ts::rtp::HOLD) >= at,
+				"{i}"
+			);
 			count += 1;
 		}
 	}
 	assert!(count > 800);
 	// The anchoring on the eighth PCR, at packet 3,500, withholds the packets released more than
 	// HOLD before it.
-	let backlog = (Duration::from_micros(3_500 * 58) - super::rtp::HOLD).as_micros() as u64 / 58;
+	let backlog = (Duration::from_micros(3_500 * 58) - moq_mux::container::ts::rtp::HOLD).as_micros() as u64 / 58;
 	let withheld = packetizer.withheld();
 	assert!(withheld.abs_diff(backlog) < 7, "{withheld} withheld, not {backlog}");
 }

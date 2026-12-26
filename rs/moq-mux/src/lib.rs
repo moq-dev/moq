@@ -49,6 +49,10 @@
 //! The `poll_*` methods are always available. Enable the `async` feature for their generated
 //! async wrappers and the async constructors with no poll of their own; it is off by default.
 
+// The support `tests/` shares with the private tests names this crate as they do.
+#[cfg(test)]
+extern crate self as moq_mux;
+
 #[cfg(any(test, feature = "_fuzz"))]
 mod allocation;
 pub mod catalog;
@@ -73,6 +77,9 @@ mod source;
 mod start;
 mod stats;
 pub mod sync;
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod test_support;
 
 pub use clock::Clock;
 pub use error::*;

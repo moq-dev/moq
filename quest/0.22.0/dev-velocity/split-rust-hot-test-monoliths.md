@@ -4,7 +4,7 @@
 
 Split the four hottest Rust test and fuzz merge-conflict magnets (`rs/moq-net/src/model/track/test.rs`, `rs/moq-ffi/src/test.rs`, `rs/moq-mux/src/container/ts/export_test.rs`, and `rs/moq-net/src/fuzz.rs`) into topic-focused submodule files (`mod.rs` + cohesive sibling modules) so concurrent PRs stop colliding in single multi-hundred-KB files, with zero dropped tests and zero public API changes.
 
-Non-goals: pruning or rewriting test assertions (owned by `/quest/0.24/prune-tests/moq-net.md`); moving black-box tests out of `lib (test)` into integration harnesses (owned by `/quest/0.22.0/dev-velocity/shard-net-mux-tests.md`); widening visibility (`pub`) or changing production logic.
+Non-goals: pruning or rewriting test assertions (owned by `/quest/0.24/prune-tests/moq-net.md`); moving black-box tests out of `lib (test)` for `moq-mux` (done: `rs/moq-mux/tests/`). The maintainer intentionally dropped the `moq-net` move because its measured gain was within noise; widening visibility (`pub`) or changing production logic is also out of scope.
 
 ## Plan
 
@@ -30,5 +30,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Shard black-box tests out of moq-net and moq-mux lib (test)](/quest/0.22.0/dev-velocity/shard-net-mux-tests.md) - moves black-box test files into integration harnesses
 - [Prune redundant moq-net tests](/quest/0.24/prune-tests/moq-net.md) - trims redundant `moq-net` tests in `0.24`

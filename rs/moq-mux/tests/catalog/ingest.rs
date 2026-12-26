@@ -1,4 +1,4 @@
-use super::*;
+use moq_mux::*;
 
 /// A stop reaches every clone, stays fired, and a default one never fires on its own.
 #[tokio::test]
@@ -14,9 +14,10 @@ async fn a_stop_reaches_every_clone_and_stays_fired() {
 	assert!(clone.is_stopped());
 	clone.stopped().await;
 	// A fired ingest config hands the fired stop on to every session it is cloned into.
-	let ingest = Ingest {
-		stop,
-		..Default::default()
+	let ingest = {
+		let mut value = Ingest::default();
+		value.stop = stop;
+		value
 	};
 	assert!(ingest.clone().stop.is_stopped());
 }

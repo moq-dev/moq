@@ -122,6 +122,3 @@ impl Stop {
 			.map(drop)
 	}
 }
-
-#[cfg(test)]
-mod test;

@@ -823,7 +823,7 @@ joins at the relay's latest group once the catalog is out, which skips the first
 stream on its first video keyframe, so audio may also start on its first frame from
 where the capture's video starts. Omitting MoQ content
 on purpose is graded on a paused clock in
-`rs/moq-mux/src/container/ts/recovery_test.rs`: each arm republishes a generated
+`rs/moq-mux/tests/ts/recovery.rs`: each arm republishes a generated
 clip under a fault schedule (a group skipped or cut, a track or the video held
 past its deadline, a join, a late catalog, A/V skew, the PTS wrap, a resolution
 change, a declared PCR discontinuity or its lost marker, H.264 open GOP, HEVC
@@ -837,7 +837,7 @@ in CI, failing if the latency drifts and keeping a failing arm's export and
 ledgers under `$HARNESS_RUNS/ts-recovery/`.
 
 Semantic loss also has paused-clock wire checks in `export_test.rs` and
-`recovery_test.rs`:
+`recovery.rs`:
 
 | Case | Contract | Test |
 |---|---|---|
@@ -845,7 +845,7 @@ Semantic loss also has paused-clock wire checks in `export_test.rs` and
 | Disjoint A/V outages with different decode reserves | Padded continuing-clock holes carry no flag | `disjoint_outages_across_both_tracks_keep_the_clock` |
 | Same-identity route handoff after a gap | Only a clock jump flags the PCR, with no program change | `a_follower_continues_through_a_same_identity_handoff_after_a_gap` |
 
-These run in `just rs test -p moq-mux --lib` and the selected Rust CI gate.
+These run in `just rs test -p moq-mux --features async --lib --test ts` and the selected Rust CI gate.
 The raw lane retains the unchanged-packet loss contract below.
 
 ## SRT (`--srt`)
@@ -1105,7 +1105,7 @@ an unexpected failure category is a failing test, not a successful negative.
 `--video hevc`, `--audio opus` and `--audio eac3` swap one codec of the
 generated profile. Other codecs, raw carriage, and arbitrary source captures do
 not yet have decoded-content comparisons; H.264 and HEVC loss, recovery and open-GOP
-acquisition have them in `recovery_test.rs`. Their existing
+acquisition have them in `recovery.rs`. Their existing
 specific checks remain active and the harness explicitly reports the narrower
 coverage. VBR and independent-clock MPTS need applicable timing models before
 claiming the CBR PCR-accuracy profile.

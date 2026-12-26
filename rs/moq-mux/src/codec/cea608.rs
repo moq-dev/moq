@@ -399,31 +399,7 @@ impl Demux {
 }
 
 #[cfg(test)]
-/// An H.264 SEI NAL unit, for tests, carrying `pairs` as field 1 (`cc_type` 0) A/53 `cc_data`.
-pub(crate) fn sei(pairs: &[(u8, [u8; 2])]) -> Vec<u8> {
-	let mut payload = GA94.to_vec();
-	payload.push(0x40 | pairs.len() as u8);
-	payload.push(0xff);
-	for &(kind, [a, b]) in pairs {
-		payload.extend_from_slice(&[0xfc | kind, a, b]);
-	}
-	payload.push(0xff);
-	let mut nal = vec![0x06, SEI_USER_DATA_REGISTERED as u8, payload.len() as u8];
-	nal.extend_from_slice(&payload);
-	nal.push(0x80);
-	nal
-}
-
-#[cfg(test)]
-/// Make the first A/53 `cc_data` in `bytes` claim three more triples than it holds, for tests.
-pub(crate) fn truncate(bytes: &mut [u8]) {
-	let at = bytes
-		.windows(GA94.len())
-		.position(|window| window == GA94)
-		.expect("an A/53 message")
-		+ GA94.len();
-	bytes[at] += 3;
-}
+pub(crate) use crate::test_support::{sei, truncate};
 
 #[cfg(test)]
 mod tests {

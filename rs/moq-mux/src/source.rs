@@ -1033,38 +1033,8 @@ fn warn_refused(path: &moq_net::Path, err: &moq_net::Error) {
 	}
 }
 
-/// Test helper: build an origin producer, spawning its driver on the ambient runtime.
 #[cfg(test)]
-pub(crate) fn produce_origin() -> moq_net::origin::Producer {
-	let (producer, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
-	if tokio::runtime::Handle::try_current().is_ok() {
-		tokio::spawn(moq_net::clock::run(driver));
-	} else {
-		// A sync test: nothing polls the driver, and dropping it would tear
-		// the origin down, so leak it and rely on the synchronous half.
-		std::mem::forget(driver);
-	}
-	producer
-}
-
-/// Test helper: a [`Source`] for the broadcast at `path`, resolved through `origin`.
-#[cfg(test)]
-pub(crate) async fn resolved(origin: &moq_net::origin::Producer, path: &str) -> Source {
-	let consumer = origin.consume();
-	let broadcast = consumer.request(path, None).await.expect("the broadcast resolves");
-	Source::new(consumer, broadcast)
-}
-
-/// Test helper: a [`Source`] for a standalone `broadcast`, resolving its references through
-/// a throwaway origin that serves nothing. The origin is leaked so its driver runs for the
-/// source's lifetime (harmless in a test binary).
-#[cfg(test)]
-pub(crate) async fn announced(broadcast: &moq_net::broadcast::Consumer) -> Source {
-	let origin = produce_origin();
-	let source = Source::new(origin.consume(), broadcast.clone());
-	Box::leak(Box::new(origin));
-	source
-}
+pub(crate) use crate::test_support::{announced, produce_origin, resolved};
 
 #[cfg(test)]
 mod tests {

@@ -73,7 +73,3 @@ Implementation:
    - Run `just gh test` and `just ci`.
 
 Public API: none. Wire: none.
-
-## Related
-
-- [/quest/0.22.0/dev-velocity/shard-net-mux-tests.md](/quest/0.22.0/dev-velocity/shard-net-mux-tests.md) - reduces critical-path `lib (test)` compile inside `test rs`

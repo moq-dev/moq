@@ -22,43 +22,47 @@
 //!   without an error from there, presenting every picture that went out, once, as the
 //!   continuous source decode's picture at the same presentation time.
 //!
-//! The raw lane's equivalents are in [`release_test`](super::release_test).
+//! The raw lane's equivalents are in `src/container/ts/release_test.rs`.
 
+use crate::support::ts_export::{assert_on_time, count_discontinuity, open_ts};
+use kio::clock::Instant;
+use moq_mux::catalog::hang::Catalog;
+use moq_mux::container::Frame;
+use moq_mux::container::ts::stats::Class;
+use moq_mux::container::ts::{Ext, stats};
+use mpeg2ts::pes::{PesPacketReader, ReadPesPacket};
+use mpeg2ts::ts::TsPacketReader;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::time::Duration;
 
-use kio::clock::Instant;
-use mpeg2ts::pes::{PesPacketReader, ReadPesPacket};
-use mpeg2ts::ts::TsPacketReader;
-
-use super::catalog::Ext;
-use super::export_test::{assert_on_time, count_discontinuity, open_ts};
-use super::stats::{self, Class};
-use crate::catalog::hang::Catalog;
-use crate::container::Frame;
-
 /// 25 fps.
 const FRAME: Duration = Duration::from_millis(40);
+
 /// AAC-LC at 48 kHz: 1024 samples, exactly 1920 ticks of the 90 kHz clock.
 const AUDIO_TICKS: u64 = 1920;
+
 const WRAP: u64 = 1 << 33;
 
 /// How long the export holds each frame past its decode time: half `export ts --delay`'s
 /// default, so a fault costs more of it.
 const DELAY: Duration = Duration::from_millis(500);
+
 /// How long after its nominal time a frame arrives on a clean path, about a frame's transit.
 const LAG: Duration = Duration::from_millis(40);
+
 /// How far a frame's lateness may sit from a bound before the ledger calls it either way: the
 /// export deadlines each picture on the decode time it derives, a reorder depth before it
 /// presents, and anchors its clock on the track sent latest.
 const MARGIN: Duration = Duration::from_millis(160);
+
 /// How long a drain waits for the next frame before taking the export to have stalled.
 const STALL: Duration = Duration::from_secs(10);
 
 /// Where a spliced profile changes over from its first encode to its second: the keyframe that
 /// opens the seventh group.
 const SPLICE: Duration = Duration::from_millis(2880);
+
 /// How far the clock jumps at a declared discontinuity.
 const JUMP: Duration = Duration::from_secs(20);
 
@@ -462,11 +466,11 @@ struct Recording {
 async fn record(profile: Profile) -> Recording {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	// Kept whole, however long the clip, with the `mpegts` section the export reads.
-	let config = (crate::catalog::Config::default().with_max_age(Duration::from_secs(300)))
+	let config = (moq_mux::catalog::Config::default().with_max_age(Duration::from_secs(300)))
 		.with_catalog(Catalog::<Ext>::default());
-	let catalog = crate::catalog::Producer::new(&mut broadcast, config).unwrap();
+	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, config).unwrap();
 	let consumer = broadcast.consume();
-	let mut import = super::Import::new(broadcast.clone(), catalog.reserve());
+	let mut import = moq_mux::container::ts::Import::new(broadcast.clone(), catalog.reserve());
 	import.decode_at(&profile.clip().ts, None).unwrap();
 	let _finished = import.finish().unwrap();
 	let snapshot = catalog.snapshot();
@@ -725,7 +729,7 @@ struct Run {
 	/// The stats after each output frame, and when, from the republisher's start.
 	samples: Vec<(Duration, stats::Export)>,
 	/// What failed the export, ending it: its output so far is left unmatched to the ledger.
-	err: Option<crate::Error>,
+	err: Option<moq_mux::Error>,
 }
 
 impl Run {
@@ -913,16 +917,16 @@ async fn run(recording: &Recording, arm: &Arm) -> Run {
 
 	// The republisher: the same catalog and tracks on a new broadcast, each frame at its time.
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let config = crate::catalog::Config::default().with_catalog(Catalog::<Ext>::default());
-	let mut catalog = crate::catalog::Producer::new(&mut broadcast, config).unwrap();
+	let config = moq_mux::catalog::Config::default().with_catalog(Catalog::<Ext>::default());
+	let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, config).unwrap();
 	let snapshot = recording.catalog.clone();
 	let producers: Vec<_> = recording
 		.tracks
 		.iter()
 		.map(|track| {
 			let priority = match track.video {
-				true => hang::catalog::PRIORITY.video,
-				false => hang::catalog::PRIORITY.audio,
+				true => ::hang::catalog::PRIORITY.video,
+				false => ::hang::catalog::PRIORITY.audio,
 			};
 			broadcast
 				.create_track(track.name.clone(), catalog.track_info(priority))
@@ -1017,8 +1021,8 @@ async fn run(recording: &Recording, arm: &Arm) -> Run {
 	});
 
 	kio::clock::sleep_until(start.saturating_add(arm.join)).await;
-	let source = crate::source::announced(&consumer).await;
-	let mut export = open_ts(source, crate::catalog::CatalogFormat::Hang, DELAY)
+	let source = crate::support::announced(&consumer).await;
+	let mut export = open_ts(source, moq_mux::catalog::CatalogFormat::Hang, DELAY)
 		.await
 		.unwrap();
 	let mut frames = Vec::new();

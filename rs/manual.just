@@ -183,7 +183,7 @@ multicast:
 
 # Run the long TS recovery arms; a failing arm keeps its export and ledgers under $HARNESS_RUNS.
 ts-recovery:
-    just rs test -p moq-mux --lib --run-ignored only -E 'test(/^container::ts::recovery_test::long_/)'
+    just rs test -p moq-mux --features async --test ts --run-ignored only -E 'test(/^recovery::long_/)'
 
 # Mutate AAC and AC-3 input into moq-audio's decoders from a fresh seed; a failing test prints the seed it drew.
 audio-sweep:

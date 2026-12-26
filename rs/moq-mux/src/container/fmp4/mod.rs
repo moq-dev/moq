@@ -1262,24 +1262,8 @@ fn gcd(mut a: u128, mut b: u128) -> u128 {
 	a
 }
 
-/// The decode timeline a fragment actually carries: its `tfdt` and each sample's composition
-/// offset. This is what a player reads, as opposed to the PTS [`decode`] reconstructs from it.
 #[cfg(test)]
-pub(crate) fn timeline(fragment: &Bytes) -> (u64, Vec<i64>) {
-	let traf = first_traf(fragment);
-	let cts = traf.trun[0].samples.iter().map(|e| e.cts.unwrap_or_default()).collect();
-	(traf.tfdt.as_ref().unwrap().base_media_decode_time, cts)
-}
-
-/// How long each sample in a fragment claims to last, as written into its `trun`.
-#[cfg(test)]
-pub(crate) fn sample_durations(fragment: &Bytes) -> Vec<Option<u32>> {
-	first_traf(fragment).trun[0]
-		.samples
-		.iter()
-		.map(|e| e.duration)
-		.collect()
-}
+pub(crate) use crate::test_support::{first_traf, sample_durations, timeline};
 
 /// One case of `test_data/sample-defaults.json`, which `js/hang` decodes too.
 #[cfg(test)]
@@ -1324,19 +1308,6 @@ pub(crate) fn fixtures() -> Vec<Fixture> {
 	}
 	let file: File = serde_json::from_str(include_str!("test_data/sample-defaults.json")).unwrap();
 	file.cases
-}
-
-#[cfg(test)]
-pub(crate) fn first_traf(fragment: &Bytes) -> mp4_atom::Traf {
-	use mp4_atom::DecodeMaybe;
-
-	let mut cursor = std::io::Cursor::new(fragment.as_ref());
-	while let Some(atom) = mp4_atom::Any::decode_maybe(&mut cursor).unwrap() {
-		if let mp4_atom::Any::Moof(moof) = atom {
-			return moof.traf.into_iter().next().expect("a traf");
-		}
-	}
-	panic!("no moof");
 }
 
 #[cfg(test)]

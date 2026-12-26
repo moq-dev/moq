@@ -1,21 +1,24 @@
 //! When the TS import publishes a service table's snapshots as its sub-tables come and go,
 //! on the program clock and a simulated host clock.
 
+use crate::support::psi;
+use crate::support::ts_fixture::{Flags, Mux};
+use moq_mux::container::ts as catalog;
+use moq_mux::container::ts::Import;
 use std::task::Poll;
 use std::time::Duration;
 
-use super::fixture::{Flags, Mux};
-use super::{Import, catalog, psi};
-
 /// The program clock's step, and one decode batch: 1/32 s, so a second is a whole number.
 const SLOT: Duration = Duration::from_micros(31_250);
+
 const SECOND: u64 = 32;
+
 const PCR_PID: u16 = 0x1ff;
 
 /// An import fed one batch per [`SLOT`], and a subscriber counting what it publishes.
 struct Source {
 	import: Import<catalog::Ext>,
-	catalog: crate::catalog::Producer<catalog::Ext>,
+	catalog: moq_mux::catalog::Producer<catalog::Ext>,
 	broadcast: moq_net::broadcast::Consumer,
 	reader: Option<moq_net::track::Subscriber>,
 	mux: Mux,
@@ -27,9 +30,10 @@ struct Source {
 impl Source {
 	fn new(program: Option<u16>, host: Duration) -> Self {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let catalog = crate::catalog::Producer::new(
+		let catalog = moq_mux::catalog::Producer::new(
 			&mut broadcast,
-			crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<catalog::Ext>::default()),
+			moq_mux::catalog::Config::default()
+				.with_catalog(moq_mux::catalog::hang::Catalog::<catalog::Ext>::default()),
 		)
 		.unwrap();
 		let consumer = broadcast.consume();

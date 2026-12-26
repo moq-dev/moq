@@ -6,7 +6,7 @@ Exporting an already-finished recording with `moq export ts` (both semantic `ts:
 
 Boundaries:
 
-- Live TS broadcasts keep existing behavior unchanged: join at the live edge (`at_edge`), skip stalled groups at `delay`, acquire the clock on the freshest frame, steer drift, shed on sink lag, and fail with `Error::EmptyTrack` (`rs/moq-mux/src/error.rs:130`) when a live track's frames all miss the delay (including a live track that starts open and finishes later, as `a_source_that_ends_with_nothing_written_fails` at `rs/moq-mux/src/container/auto/test.rs:155` asserts).
+- Live TS broadcasts keep existing behavior unchanged: join at the live edge (`at_edge`), skip stalled groups at `delay`, acquire the clock on the freshest frame, steer drift, shed on sink lag, and fail with `Error::EmptyTrack` (`rs/moq-mux/src/error.rs:130`) when a live track's frames all miss the delay (including a live track that starts open and finishes later, as `a_source_that_ends_with_nothing_written_fails` at `rs/moq-mux/tests/catalog/auto.rs:155` asserts).
 - No public Rust API or wire format changes (`ts::Export` and `ts::Release` detect already-finished recordings automatically; `moq-net`'s existing `Ordered::poll_finished` and `Ordered::poll_largest` suffice).
 - `moq export ts --delay 0s` on a finished recording reads from the start and emits immediately in decode order (unpaced because `delay` is zero, merging audio and video by decode time), while on a live broadcast it still joins at the live edge and emits immediately.
 - Pure-TS engine refactors remain out of scope (tracked in [kodecs-mpegts](/quest/0.24/kodecs-mpegts.md) and ts-simplify-export).
@@ -70,7 +70,7 @@ For an already-finished recording, track subscriptions must read from `Start::Ol
   - Test a finished media track whose catalog stays open (detects already-finished track and replays from start).
   - Test a live broadcast where audio ended early while video stays live (stays in live mode, does not restart from group 0).
   - Test `--stitch` from a finished broadcast onto a live replacement (replacement runs in live mode, not replay).
-  - Confirm existing `rs/moq-mux/src/container/auto/test.rs` (especially `a_source_that_ends_with_nothing_written_fails` at line 155) and `ts_reaches_stdout_as_it_is_released` continue passing unchanged.
+  - Confirm existing `rs/moq-mux/tests/catalog/auto.rs` (especially `a_source_that_ends_with_nothing_written_fails` at line 155) and `ts_reaches_stdout_as_it_is_released` continue passing unchanged.
 - Run `just ci`, `just api-diff --deny --changed=origin/main`, and `just test interop` (no wire or public API changes).
 
 Public API: none. Wire: none.
