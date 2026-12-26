@@ -72,6 +72,8 @@ export interface Stats {
 export interface Sample extends Stats {
 	/** When the request for these counters began on the monotonic clock. */
 	at: Instant;
+	/** Bytes still queued in the page or crossing the path. @internal */
+	egress?: Egressed;
 }
 
 /**

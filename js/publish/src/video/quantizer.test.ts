@@ -134,6 +134,15 @@ test("a zero grant holds every frame back until a grant returns", () => {
 	expect(frames.filter((frame) => frame.timestamp >= 3_000_000)).toHaveLength(30);
 });
 
+test("an output from an abandoned group does not charge its replacement", () => {
+	const control = new Quantizer(AVC, PIXELS);
+	control.next(0, true, 1_000_000);
+	control.reset();
+	control.output(0, 1_000_000, true);
+	control.next(33_333, true, 1_000_000);
+	expect(control.admit(66_666, 1_000_000)).toBe(true);
+});
+
 test("a keyframe the encoder makes on its own isn't taken for a delta", () => {
 	const frames = simulate(120, (i) => ({
 		complexity: at(20_000, 26),

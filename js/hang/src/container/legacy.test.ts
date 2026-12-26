@@ -105,6 +105,27 @@ test("Legacy Producer ends an audio group whole at its discontinuity marker", as
 	]);
 });
 
+test("Legacy Producer resets a queued video group and restarts on a keyframe", async () => {
+	const media = track(Time.Timescale.MICRO);
+	const subscriber = media.subscribe({ ranges: [{ order: "ascending" }] });
+	const producer = new Producer(media, new Format("video"));
+	producer.encode(new Uint8Array([1]), Duration.micros(0), true);
+	producer.encode(new Uint8Array([2]), Duration.micros(10_000), false);
+	producer.reset();
+	producer.encode(new Uint8Array([3]), Duration.micros(20_000), true);
+	producer.encode(new Uint8Array([4]), Duration.micros(30_000), false);
+	producer.finish();
+
+	const first = await subscriber.recvGroup();
+	if (!first) throw new Error("expected the resumed group");
+	expect(first.start).toBe(20_000n);
+	expect(Varint.decode((await first.readFrame())?.payload ?? new Uint8Array())[0]).toBe(20_000);
+	expect(Varint.decode((await first.readFrame())?.payload ?? new Uint8Array())[0]).toBe(30_000);
+	expect(await first.readFrame()).toBeUndefined();
+	const second = await subscriber.recvGroup();
+	expect(second).toBeUndefined();
+});
+
 // A cut ends its group whole without a marker, and its span runs to that end: a lite-07 relay that
 // has the group's End treats any start inside the span as skipped, so nothing later starts there.
 test("Legacy Producer starts nothing inside the span of a group a cut ended", async () => {

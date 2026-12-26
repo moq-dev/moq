@@ -434,7 +434,7 @@ export class Encoder {
 			effect.set(this.#out.active, enabled && !!track && !error, false);
 			if (!enabled || !track || error) return;
 
-			this.#encode(rendition, broadcast.out.join, effect);
+			this.#encode(rendition, broadcast.in?.sample, broadcast.out.join, effect);
 		});
 
 		// Reserve against the connection while a subscriber is attached. Wait for a ceiling so we
@@ -468,6 +468,7 @@ export class Encoder {
 	// Encode captured frames into the track producer, reconfiguring when the resolved config changes.
 	#encode(
 		{ track: tracks, slot: slots }: Rendition<Catalog.VideoConfig>,
+		sample: Getter<Moq.Connection.Sample | undefined> | undefined,
 		join: Getter<Duration | undefined>,
 		effect: Effect,
 	): void {
@@ -521,8 +522,46 @@ export class Encoder {
 		const overrun = new Bucket();
 		let paying: number | undefined;
 		let budget = 0;
+		let previousBudget: number | undefined;
+		let resetForDrop = false;
+		let pendingDrop = false;
+		let pendingOutputs = 0;
+		let discardedOutputs = 0;
+		const backlog = () => sample?.peek()?.egress?.outstanding;
 		effect.watch(this.#live, (live) => {
-			if (live) budget = live.rate;
+			if (!live) return;
+			const measured = sample?.peek()?.estimatedSendRate;
+			const outstanding = backlog();
+			// Compare the connection queue with its measured path rate. The allocator grant is only
+			// this rendition's share and can change without an uplink drop.
+			const tooSlow =
+				outstanding !== undefined &&
+				measured !== undefined &&
+				measured > 0 &&
+				outstanding * 8 > measured * WINDOW;
+			if (live.rate === 0 && previousBudget !== undefined && previousBudget > 0 && tooSlow) pendingDrop = true;
+			if (resetForDrop && (!tooSlow || measured === undefined || live.rate >= measured)) resetForDrop = false;
+			const falling =
+				previousBudget !== undefined &&
+				live.rate < previousBudget &&
+				previousBudget > 0 &&
+				measured !== undefined &&
+				live.rate < measured;
+			if (measured !== undefined && live.rate > 0 && tooSlow && (falling || pendingDrop) && !resetForDrop) {
+				// A lower grant means the uplink has dropped below the queued group. Abandon the page's
+				// copy so the transport resets its stream, and force the next frame to be a keyframe.
+				producer.reset();
+				quantizer?.control.reset();
+				overrun.level = 0;
+				discardedOutputs = pendingOutputs;
+				pendingOutputs = 0;
+				this.#cut = true;
+				pendingDrop = false;
+				resetForDrop = true;
+			}
+			if (!tooSlow) pendingDrop = false;
+			previousBudget = live.rate;
+			budget = live.rate;
 		});
 
 		// An explicit cap can change the constant-bitrate config immediately. Quantizer mode takes
@@ -541,6 +580,14 @@ export class Encoder {
 		effect.spawn(async () => {
 			const encoder = new VideoEncoder({
 				output: (frame: EncodedVideoChunk) => {
+					// A reset abandons frames already accepted by WebCodecs. Their callbacks can still
+					// arrive after the replacement group has started, so neither publish nor account them.
+					if (discardedOutputs > 0) {
+						discardedOutputs--;
+						quantizer?.control.output(frame.timestamp, frame.byteLength, frame.type === "key");
+						return;
+					}
+					pendingOutputs = Math.max(0, pendingOutputs - 1);
 					if (lastOutput !== undefined && frame.timestamp <= lastOutput) {
 						this.#abort(
 							new Error(`encoder reordered a frame at ${frame.timestamp}us behind ${lastOutput}us`),
@@ -629,6 +676,7 @@ export class Encoder {
 					const qp = quantizer.control.next(frame.timestamp, keyFrame, bitrate);
 					options[quantizer.scale.codec] = { quantizer: qp };
 				}
+				pendingOutputs++;
 				encoder.encode(frame, options);
 			};
 
@@ -723,6 +771,9 @@ export class Encoder {
 								resized = false;
 								// Any keyframe serves an outstanding request and every join before it.
 								this.#cut = false;
+								const outstanding = backlog();
+								if (!(outstanding !== undefined && bitrate > 0 && outstanding * 8 > bitrate * 0.5))
+									resetForDrop = false;
 								answer();
 							}
 

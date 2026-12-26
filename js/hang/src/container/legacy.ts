@@ -381,6 +381,29 @@ export class Producer {
 		this.#close(at);
 	}
 
+	/**
+	 * Abandon the open group while keeping the track available for a keyframe restart.
+	 * @internal
+	 */
+	reset(): void {
+		this.#group?.abort();
+		this.#group = undefined;
+		this.#end = undefined;
+		this.#previous = undefined;
+		this.#previousWritten = undefined;
+		this.#reordered = false;
+		this.#start = undefined;
+		this.#moved = undefined;
+		this.#sourceEnd = undefined;
+		this.#floor = undefined;
+		this.#ceiling = undefined;
+		this.#skipping = true;
+		this.#keyframe = undefined;
+		this.#tainted = false;
+		this.#interval = undefined;
+		this.#marked = false;
+	}
+
 	// Flush and close the current group at the supplied or estimated end timestamp, whole at the
 	// `whole` marker start when one follows it.
 	#close(end?: number, whole?: Time.Timestamp) {
