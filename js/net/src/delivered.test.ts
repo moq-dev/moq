@@ -132,7 +132,9 @@ test("a fold never reopens a group handed out", () => {
 	// A range added over all of them owes the gaps alone.
 	delivered.reopen(judged([0n, 1000n]));
 	expect(handed.every((key) => delivered.has(key))).toBe(true);
-	expect([...delivered.gaps(0n, 91n)]).toEqual(handed.map((key) => ({ start: key === 10n ? 0n : key - 9n, end: key })));
+	expect([...delivered.gaps(0n, 91n)]).toEqual(
+		handed.map((key) => ({ start: key === 10n ? 0n : key - 9n, end: key })),
+	);
 	// Folded again while one range holds only a middle gap, only the others come back.
 	delivered.foldBelow(95n, judged([41n, 50n], [95n, 1000n]));
 	delivered.reopen(judged([0n, 1000n]));
@@ -156,7 +158,8 @@ test("a fold joins the lowest unjudged runs past the limit", () => {
 		// The newest stay exact; nothing never handed out is missed among the oldest.
 		delivered.reopen(judged([0n, 2n * edge]));
 		let exact = true;
-		for (let key = edge - BigInt(MAX_RUNS / 2); key < edge; key++) exact &&= delivered.has(key) === (key % 2n === 1n);
+		for (let key = edge - BigInt(MAX_RUNS / 2); key < edge; key++)
+			exact &&= delivered.has(key) === (key % 2n === 1n);
 		expect(exact).toBe(true);
 		let missed = false;
 		for (let key = 0n; key < edge; key += 2n) missed ||= delivered.has(key);

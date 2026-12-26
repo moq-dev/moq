@@ -2784,7 +2784,9 @@ export class Producer {
 					const was = last.get(time);
 					return was?.start === held.start && was?.past === held.past;
 				});
-			const answered = producer.#tailAsks().filter((time) => timeStartContaining(merged.get(time), time) !== undefined);
+			const answered = producer
+				.#tailAsks()
+				.filter((time) => timeStartContaining(merged.get(time), time) !== undefined);
 			// An ended copy's probe may repeat what the live subscription said before the end.
 			if (same && answered.length === 0) return;
 			for (const time of answered) producer.#tailAnswered.add(time);
