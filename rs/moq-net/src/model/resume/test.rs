@@ -4600,9 +4600,8 @@ fn a_nested_fronts_held_group_waits_behind_its_copys_refusal() {
 	));
 }
 
-/// A front's key-order reader reports a group that lands on its copy after the read passed
-/// its key, as old, with when it landed, and never one it handed out. A key the copy's
-/// publisher never produced is waited for within the budget, then passed.
+/// Like a direct read, a front reports the hole once when the budget expires, even if a
+/// group inside it lands later.
 #[test]
 fn a_front_reports_a_late_arrival_as_a_gap() {
 	let routes = Producer::new();
@@ -4612,28 +4611,21 @@ fn a_front_reports_a_late_arrival_as_a_gap() {
 	let _requests = a.requests();
 	routes.serve(a.consume());
 	let mut sub = subscribe(&logical, SHORT).ordered();
-	let waiter = kio::Waiter::noop();
-	let read = |sub: &mut track::Ordered| -> Vec<String> {
-		let mut items = Vec::new();
-		while let Poll::Ready(Ok(Some(item))) = sub.poll_next_item(&waiter) {
-			items.push(match item {
-				track::Item::Group(group) => format!("group {}", group.start),
-				track::Item::Gap { range, error, landed } => {
-					format!("gap {range:?} ({error}, landed {})", landed.is_some())
-				}
-			});
-		}
+	let mut direct = subscribe_to(a.consume(), SHORT).ordered();
+	let mut read = || {
+		let items = drain_items(&mut sub);
+		assert_eq!(items, drain_items(&mut direct), "a front reads as its copy does");
 		items
 	};
 	write(&a, 0);
 	write(&a, 5);
-	assert_eq!(read(&mut sub), ["group 0"], "1 may still be created");
+	assert_eq!(read(), ["group 0"], "1 may still be created");
 	elapse(&a, 2 * SHORT);
-	assert_eq!(read(&mut sub), ["group 5"]);
+	assert_eq!(read(), ["gap 1..5 old", "group 5"]);
 	write(&a, 3);
-	assert_eq!(read(&mut sub), ["gap 3..4 (old, landed true)"]);
+	assert!(read().is_empty(), "3 was already reported in the gap");
 	write(&a, 6);
-	assert_eq!(read(&mut sub), ["group 6"]);
+	assert_eq!(read(), ["group 6"]);
 }
 
 /// A wider budget withdraws a stale gap buffered behind the one already returned.
@@ -12131,8 +12123,7 @@ async fn a_hole_in_the_next_routes_feed_keeps_its_own_budget() {
 	pass(&pool, GAP_BUDGET / 2 - moment).await;
 	assert_eq!(drain_items(&mut sub), [""; 0]);
 	pass(&pool, moment).await;
-	// Whether the gap itself is reported is https://github.com/moq-dev/moq/issues/14243.
-	assert_eq!(drain_items(&mut sub).last().map(String::as_str), Some("group 4"));
+	assert_eq!(drain_items(&mut sub), ["gap 3..4 old", "group 4"]);
 }
 
 /// A route's backfill brings a group between two lost ones and never the first: once the budget for
