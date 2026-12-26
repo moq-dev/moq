@@ -525,7 +525,8 @@ export class Encoder {
 		let previousBudget: number | undefined;
 		let resetForDrop = false;
 		let pendingDrop = false;
-		let discardThrough: number | undefined;
+		let pendingOutputs = 0;
+		let discardedOutputs = 0;
 		const backlog = () => sample?.peek()?.egress?.outstanding;
 		effect.watch(this.#live, (live) => {
 			if (!live) return;
@@ -552,7 +553,8 @@ export class Encoder {
 				producer.reset();
 				quantizer?.control.reset();
 				overrun.level = 0;
-				discardThrough = lastEncoded;
+				discardedOutputs = pendingOutputs;
+				pendingOutputs = 0;
 				this.#cut = true;
 				pendingDrop = false;
 				resetForDrop = true;
@@ -580,11 +582,12 @@ export class Encoder {
 				output: (frame: EncodedVideoChunk) => {
 					// A reset abandons frames already accepted by WebCodecs. Their callbacks can still
 					// arrive after the replacement group has started, so neither publish nor account them.
-					if (discardThrough !== undefined && frame.timestamp <= discardThrough) {
+					if (discardedOutputs > 0) {
+						discardedOutputs--;
 						quantizer?.control.output(frame.timestamp, frame.byteLength, frame.type === "key");
 						return;
 					}
-					discardThrough = undefined;
+					pendingOutputs = Math.max(0, pendingOutputs - 1);
 					if (lastOutput !== undefined && frame.timestamp <= lastOutput) {
 						this.#abort(
 							new Error(`encoder reordered a frame at ${frame.timestamp}us behind ${lastOutput}us`),
@@ -673,6 +676,7 @@ export class Encoder {
 					const qp = quantizer.control.next(frame.timestamp, keyFrame, bitrate);
 					options[quantizer.scale.codec] = { quantizer: qp };
 				}
+				pendingOutputs++;
 				encoder.encode(frame, options);
 			};
 
