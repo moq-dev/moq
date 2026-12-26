@@ -401,6 +401,27 @@ test("Reader returns a view of a chunk that already holds the read", async () =>
 	expect(await reader.readAll()).toEqual(new Uint8Array([4]));
 });
 
+test("a small payload detaches from the transport chunk it arrived in", async () => {
+	const chunk = new Uint8Array(64 * 1024).map((_, index) => index);
+	const read = async (size: number) => {
+		const reader = new Reader(undefined, chunk, QUIC);
+		const payload = await reader.decode((c) => c.payload(size));
+		expect(payload).toEqual(chunk.subarray(0, size));
+		return payload;
+	};
+	expect((await read(0)).buffer.byteLength).toBe(0);
+	expect((await read(100)).buffer.byteLength).toBe(100);
+	expect((await read(2048)).buffer.byteLength).toBe(2048);
+	// A larger one, or one that is the whole chunk, is worth no copy.
+	expect((await read(2049)).buffer).toBe(chunk.buffer);
+	const whole = new Uint8Array(100);
+	expect((await new Reader(undefined, whole, QUIC).decode((c) => c.payload(100))).buffer).toBe(whole.buffer);
+
+	const reader = new Reader(undefined, chunk, QUIC);
+	await reader.read(chunk.byteLength - 100);
+	expect((await reader.readAll()).buffer.byteLength).toBe(100);
+});
+
 test("Reader joins every chunk a read spans", async () => {
 	const stream = new ReadableStream<Uint8Array>({
 		start(controller) {

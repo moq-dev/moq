@@ -81,12 +81,14 @@ class BroadcastState {
 	// The cache pool every track of the broadcast caches into, defaulting as Rust's
 	// `broadcast::Info` does: no byte capacity, and the default idle window.
 	pool = new cache.Pool({ expiry: cache.DEFAULT_EXPIRY });
+	// What the live edges of its tracks may hold, shared across the session receiving it.
+	edges?: cache.Edges;
 }
 
 // A new track of the broadcast, caching into its pool: its metadata copy when `meta`.
 function createProducer(state: BroadcastState, name: string, meta = false): track.Producer {
 	const producer = hooks.pendingTrack(name, state.closed);
-	hooks.poolTrack(producer, state.pool);
+	hooks.poolTrack(producer, state.pool, state.edges);
 	if (!state.unheld) {
 		hooks.homeTrack(producer, state.closed);
 		hooks.onTrackWanted(producer, (wanted) => {
@@ -921,6 +923,9 @@ export class Consumer {
 		hooks.endBroadcast = (target) => closeState(target.#state);
 		hooks.serveMeta = (target) => {
 			target.#state.meta = true;
+		};
+		hooks.billBroadcast = (target, edges) => {
+			target.#state.edges = edges;
 		};
 		hooks.resolveHeld = (target, name, hold) => {
 			const state = target.#state;

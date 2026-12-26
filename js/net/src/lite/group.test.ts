@@ -425,3 +425,23 @@ test("a GROUP header is capped at three of the longest varints", async () => {
 	// Refused at the length prefix, before the body is read.
 	await expect(decode(new Uint8Array(28))).rejects.toThrow("message too large: 28 bytes (max 27)");
 });
+
+test.each(["none", "deflate"] as const)("a cached %s frame keeps none of its chunk", async (compression) => {
+	const compress = compression === "deflate";
+	const producer = new Producer(0n);
+	hooks.bindGroupCompression(producer, compress);
+	const consumer = producer.consume();
+	const plain = new Uint8Array(8).fill(7);
+	const encoder = new Encoder();
+	const payloads = [0, 1].map(() => (compress ? encoder.frame(plain) : plain));
+	const chunk = concat(
+		payloads.flatMap((payload) => [new Uint8Array([...(compress ? [plain.length] : []), payload.length]), payload]),
+	);
+	await readFrames(streamOf([chunk]), producer, { scale: 0, compress });
+	for (const payload of payloads) {
+		const read = await hooks.readGroupFrame(consumer, compress);
+		expect(read?.frame.payload).toEqual(payload);
+		expect(read?.frame.payload.buffer.byteLength).toBe(payload.length);
+	}
+	consumer.close();
+});

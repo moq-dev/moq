@@ -51,6 +51,17 @@ function stopReason(reason: unknown, stream: StreamVersion): unknown {
 	return toTransport(code, "cancel");
 }
 
+// The largest payload copied out of the buffer it arrived in, as Rust's `COPY_WHOLE`. A cached
+// view would keep the whole transport read alive, the other frames' bytes included, while only the
+// frame counts against the cache. It covers a QUIC packet's payload; a larger one is worth the view.
+const COPY_WHOLE = 2 * 1024;
+
+// `view`, copied into a buffer of its own when it is a small part of a larger one.
+function detach(view: Uint8Array): Uint8Array {
+	const small = view.byteLength <= COPY_WHOLE && view.byteLength < view.buffer.byteLength;
+	return small ? new Uint8Array(view) : view;
+}
+
 const MAX_U31 = 2 ** 31 - 1;
 const MAX_READ_SIZE = 1024 * 1024 * 64; // don't allocate more than 64MB for a message
 
@@ -477,7 +488,7 @@ export class Reader {
 			// keep going
 		}
 		this.#join();
-		return this.#slice(this.#buffer.byteLength);
+		return detach(this.#slice(this.#buffer.byteLength));
 	}
 
 	// Reads to the end of the stream, dropping every byte instead of buffering it.
@@ -643,6 +654,11 @@ export class Cursor {
 		const start = this.#offset;
 		this.#offset += size;
 		return this.#buffer.subarray(start, this.#offset);
+	}
+
+	/** Read a `size`-byte payload to keep, which never pins a larger buffer when small. */
+	payload(size: number): Uint8Array {
+		return detach(this.read(size));
 	}
 
 	string(): string {

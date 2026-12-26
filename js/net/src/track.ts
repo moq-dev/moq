@@ -220,6 +220,13 @@ function failed(successor: Successor): boolean {
 	return abort !== undefined && !EVICTED.has(abort);
 }
 
+// A shed mirror still marks the cached live edge until a reader takes it. It is only a failure
+// once handed out, when the reader can board a flight or report the eviction.
+function failedGroup(group: GroupConsumer): Error | undefined {
+	const failure = hooks.groupFailed(group);
+	return failure !== undefined && hooks.groupShed(group) ? undefined : failure;
+}
+
 /**
  * A position within a track: a group's key and a frame's index inside it.
  *
@@ -2201,17 +2208,30 @@ export class Producer {
 	}
 
 	// Open this track's account against `pool`, evicting through this producer's cache.
-	#openAccount(pool: cache.Pool): cache.Track<CachedGroup> {
-		return new cache.Track(pool, {
+	#openAccount(pool: cache.Pool, edges?: cache.Edges): cache.Track<CachedGroup> {
+		const owner: cache.Owner<CachedGroup> = {
 			protects: (entry) => this.#protects(entry),
 			evict: (entry) => this.#letGo(entry, true),
 			settle: () => this.#settle(),
+			shed: ({ group, mirrors }, options) => {
+				hooks.shedGroup(group, options);
+				// A shed group no longer tees into released readers, so cut every lagging mirror too.
+				for (const mirror of mirrors.values()) hooks.cutGroup(mirror, group);
+			},
 			expireDrops: (now) => this.#expireDrops(now),
 			holdsDrops: () =>
 				(this.#state.closed.peek() === undefined &&
 					(this.#freshSkips.runs.size > 0 || this.#retiredFresh.runs.size > 0)) ||
 				(this.#dropsBorn.all[0]?.start ?? UNBOUNDED) < this.#keptDrops(),
-		});
+		};
+		return new cache.Track(pool, owner, edges);
+	}
+
+	// Rank the live edge in its session's budget as delivery ranks the subscription: the
+	// subscriber's priority always dominates the publisher's.
+	#rankEdge(): void {
+		const { priority } = rangesPolicy(this.#requested.peek()?.ranges ?? []);
+		this.#account.rerank(priority * 256 + this.priority);
 	}
 
 	// Take a cached group out of the cache for good: out of every sink that has not read it, failing
@@ -2570,10 +2590,15 @@ export class Producer {
 		};
 		hooks.producedRuns = (producer) => producer.#produced.length;
 		hooks.fillDropRuns = (producer) => producer.#fillDrops.length;
-		hooks.poolTrack = (producer, pool) => {
+		hooks.poolTrack = (producer, pool, edges) => {
 			if (!producer.#account.empty || producer.#state.drops.size > 0)
 				throw new Error("track already caches groups");
-			producer.#account = producer.#openAccount(pool);
+			producer.#account = producer.#openAccount(pool, edges);
+			if (!edges) return;
+			// Each lives as long as the producer, so neither is disposed.
+			producer.#requested.subscribe(() => producer.#rankEdge());
+			producer.#state.info.subscribe(() => producer.#rankEdge());
+			producer.#rankEdge();
 		};
 		hooks.metaTrack = (producer) => {
 			if (producer.#cache.size > 0 || producer.#received > 0n) throw new Error("track already holds groups");
@@ -4382,6 +4407,8 @@ export class Producer {
 		// Give held mirrors the new live edge before pruning their timeline entry,
 		// so their latency guard can preserve a terminal expiry verdict.
 		this.#evictExpired(false);
+		// Frames written before it joined count from here.
+		this.#account.reclaim();
 	}
 
 	// Record a written key. It raises the largest too, at the head of an empty group, so
@@ -5882,7 +5909,7 @@ export class Subscriber {
 		const top = scaleless ? 0 : end === undefined ? timeline.length : lowerBound(timeline, end);
 		for (let i = top - 1; i >= 0; i--) {
 			const group = timeline[i];
-			if (hooks.groupFailed(group) || !this.#judges(group.start, scope)) continue;
+			if (failedGroup(group) || !this.#judges(group.start, scope)) continue;
 			const timestamp = hooks.groupLatest(group);
 			if (timestamp === undefined) continue;
 			presentation = { key: group.start, at: timestamp.asMillis() };
@@ -5929,7 +5956,7 @@ export class Subscriber {
 			}
 			if (held) {
 				const group = this.#held(start);
-				if (!group || hooks.groupFailed(group)) continue;
+				if (!group || failedGroup(group)) continue;
 			}
 			return found;
 		}
@@ -5981,7 +6008,7 @@ export class Subscriber {
 		for (let i = lowerBound(timeline, key + 1n); i < timeline.length; i++) {
 			const successor = timeline[i];
 			if (end !== undefined && successor.start >= end) break;
-			if (hooks.groupFailed(successor) || !this.#judges(successor.start, scope)) continue;
+			if (failedGroup(successor) || !this.#judges(successor.start, scope)) continue;
 			if (counts(successor)) return successor;
 		}
 		return undefined;
@@ -6132,7 +6159,7 @@ export class Subscriber {
 		for (let i = lowerBound(timeline, from); i < timeline.length; i++) {
 			const group = timeline[i];
 			// An aborted group cannot start a join.
-			if (hooks.groupFailed(group)) continue;
+			if (failedGroup(group)) continue;
 			if ((received || fills) && !this.#state.drops.givenUp(from, group.start, budget)) break;
 			if (!this.#stale(group.start, drift)) return group.start;
 			from = group.start + 1n;
@@ -6182,7 +6209,7 @@ export class Subscriber {
 			const group = timeline[i];
 			if (cap !== undefined && group.start >= cap) break;
 			// An aborted group cannot start a join.
-			if (hooks.groupFailed(group)) continue;
+			if (failedGroup(group)) continue;
 			if (!this.#stale(group.start, drift)) return group.start;
 			from = group.start + 1n;
 		}
@@ -6420,7 +6447,7 @@ export class Subscriber {
 		const timeline = this.#state.timeline;
 		for (let i = lowerBound(timeline, key + 1n); i < timeline.length; i++) {
 			if (next !== undefined && timeline[i].start > next) break;
-			if (hooks.groupFailed(timeline[i])) return undefined;
+			if (failedGroup(timeline[i])) return undefined;
 		}
 		return { turn: pass.turn, drift, info, next, wall, own: media(drift), whole: whole && media(whole) };
 	}
@@ -6701,8 +6728,7 @@ export class Subscriber {
 		const timeline = this.#state.timeline;
 		for (let i = lowerBound(timeline, start); i < timeline.length && timeline[i].start < end; i++) {
 			const group = timeline[i];
-			if (!hooks.groupFailed(group) && this.#judges(group.start, drift.scope) && !stale(group.start))
-				return false;
+			if (!failedGroup(group) && this.#judges(group.start, drift.scope) && !stale(group.start)) return false;
 			if (group.end !== undefined && !this.#staleAt(group.start, drift, false, undefined, ended)) return false;
 		}
 		const producer = this.#state.producer;
@@ -6936,7 +6962,7 @@ export class Subscriber {
 		let above = from;
 		for (let i = lowerBound(timeline, from) - 1; i >= 0; i--) {
 			const group = timeline[i];
-			if (hooks.groupFailed(group)) continue;
+			if (failedGroup(group)) continue;
 			const next = this.#presented(above);
 			const behind = live !== undefined && next !== undefined && live - next >= budget.at(group.start);
 			if (behind || this.#staleAt(group.start, named)) break;
@@ -6951,7 +6977,7 @@ export class Subscriber {
 	#keeps(key: bigint): boolean {
 		if (this.#joined === undefined || key < this.#joined) return false;
 		const group = this.#held(key);
-		return group !== undefined && !hooks.groupFailed(group) && hooks.groupStarted(group) && !this.#lacksHead(group);
+		return group !== undefined && !failedGroup(group) && hooks.groupStarted(group) && !this.#lacksHead(group);
 	}
 
 	// Why a read gives group `key` up instead of handing it out: as {@link #stale} says, but by the
@@ -7139,7 +7165,7 @@ export class Subscriber {
 	#pastDepartures(): bigint {
 		const producer = this.#state.producer;
 		if (!producer || fillsOf(producer).serving) return 0n;
-		const first = this.#state.timeline.find((group) => !hooks.groupFailed(group))?.start;
+		const first = this.#state.timeline.find((group) => !failedGroup(group))?.start;
 		const gone = departedOf(producer)[0];
 		return first !== undefined && gone !== undefined && gone.start < first ? first : 0n;
 	}
@@ -7519,7 +7545,7 @@ export class Subscriber {
 							const group = timeline[i];
 							if (group.start >= open.end) break;
 							// A failed copy holds nothing to read, so it is missed like an evicted one.
-							if (hooks.groupFailed(group)) continue;
+							if (failedGroup(group)) continue;
 							this.#askMiss(next, group.start, drift, asker, old);
 							next = group.start + 1n;
 						}
@@ -7678,7 +7704,7 @@ export class Subscriber {
 			let i = lowerBound(timeline, run.start) - 1;
 			while (
 				i >= 0 &&
-				(hooks.groupFailed(timeline[i]) ||
+				(failedGroup(timeline[i]) ||
 					!this.#judges(timeline[i].start, scope) ||
 					hooks.groupMinimum(timeline[i]) === undefined)
 			)
@@ -7767,7 +7793,7 @@ export class Subscriber {
 				let i = lowerBound(timeline, run.start) - 1;
 				while (
 					i >= 0 &&
-					(hooks.groupFailed(timeline[i]) ||
+					(failedGroup(timeline[i]) ||
 						!this.#judges(timeline[i].start) ||
 						(!scaleless && hooks.groupMinimum(timeline[i]) === undefined))
 				)
@@ -7903,7 +7929,7 @@ export class Subscriber {
 			const held = group.start;
 			// A failed group, or one outside the window, bounds nothing below it, though an explicit end
 			// still judges the group itself.
-			if (!hooks.groupFailed(group) && this.#judges(held, drift.scope) && held > start) cuts.add(held);
+			if (!failedGroup(group) && this.#judges(held, drift.scope) && held > start) cuts.add(held);
 			if (group.end !== undefined) {
 				if (held > start) cuts.add(held);
 				if (held + 1n < end) cuts.add(held + 1n);
@@ -8667,7 +8693,7 @@ export class Subscriber {
 						group.start >= start &&
 						(end === undefined || group.start < end) &&
 						!delivered.has(group.start) &&
-						!hooks.groupFailed(group) &&
+						!failedGroup(group) &&
 						(!taking ||
 							(hooks.hasSuccessor(subscriber, group.start, end ?? UNBOUNDED) && taking(group.start))),
 				);
@@ -9253,7 +9279,7 @@ export class Subscriber {
 	/** Close the track (optionally with an error), closing any pending groups. Idempotent. */
 	close(abort?: Error) {
 		if (!this.#left) {
-			const arrivals = this.#state.timeline.filter((group) => !hooks.groupFailed(group));
+			const arrivals = this.#state.timeline.filter((group) => !failedGroup(group));
 			this.#arrivals = arrivals.map((group) => ({
 				start: group.start,
 				arrived: hooks.groupArrived(group),
@@ -9506,7 +9532,7 @@ export class Subscriber {
 				group.close();
 				continue;
 			}
-			const stale = hooks.groupFailed(group) ? undefined : this.#givesUp(group.start, drift);
+			const stale = failedGroup(group) ? undefined : this.#givesUp(group.start, drift);
 			if (!stale) return undefined;
 			groups.splice(index, 1);
 			const dropped = this.#writeOff(group, drift, stale, dispositions);
@@ -10603,7 +10629,7 @@ export class Subscriber {
 		const timeline = this.#state.timeline;
 		for (let i = lowerBound(timeline, start); i < timeline.length && timeline[i].start < end; i++) {
 			const group = timeline[i];
-			if (!hooks.groupFailed(group)) insertRun(runs, group.start, group.start + 1n);
+			if (!failedGroup(group)) insertRun(runs, group.start, group.start + 1n);
 		}
 		return runs;
 	}

@@ -988,6 +988,7 @@ test("the last track out of the pool stops its sweep", async () => {
 			protects: () => false,
 			evict: () => {},
 			settle: () => {},
+			shed: () => {},
 			expireDrops: () => false,
 			holdsDrops: () => false,
 		});

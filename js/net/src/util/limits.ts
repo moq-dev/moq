@@ -18,7 +18,7 @@ export const MAX_FRAME_BYTES = 32 * 1024 * 1024;
 export const SEGMENT_BYTES = 1024 * 1024;
 
 /**
- * How many live requests a peer may hold on one session, as moq-net's `session::Limits`.
+ * How much a peer may make one session hold, as moq-net's `session::Limits`.
  * Subscriptions, FETCHes, and listing PUBLISHes have no cap: each holds a bidi stream, so stream
  * credit bounds them.
  * @internal
@@ -33,6 +33,11 @@ export interface Limits {
 	announceBytes: number;
 	/** Tracks the peer's TRACKS listings of its broadcasts may have us hold at once. */
 	tracks: number;
+	/**
+	 * Bytes the newest group of every track received from the peer may hold in all, which idle
+	 * expiry never takes: past it the session sheds its own live edges (see `cache.Edges`).
+	 */
+	liveEdges: number;
 	/** Runs the proven tails of a moq-lite-07 session may hold together, past the first of each. */
 	provenRuns: number;
 }
@@ -42,6 +47,7 @@ export const LIMITS: Readonly<Limits> = Object.freeze({
 	announces: 100_000,
 	announceBytes: 16 << 20,
 	tracks: 100_000,
+	liveEdges: 256 << 20,
 	provenRuns: MAX_PROVEN_RUNS,
 });
 

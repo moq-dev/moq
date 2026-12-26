@@ -5,7 +5,7 @@
  */
 import { type Instant, now } from "@moq/clock";
 import { Derived, type Dispose, type GetPromise, type Getter, Once, race, Signal } from "@moq/signals";
-import type { Charge } from "./cache.ts";
+import type { Charge, Shed } from "./cache.ts";
 import { FrameTooLarge, ProtocolViolation, StreamCode, StreamError, TimestampMismatch } from "./error.ts";
 import type { Flying } from "./fill.ts";
 import { acceptable, Compression, stored } from "./flate/group.ts";
@@ -631,7 +631,10 @@ export class Producer {
 		};
 		hooks.chargeGroup = (group, charge) => {
 			group.#state.charge = charge;
+			charge?.resize(group.#state.cacheBytes);
 		};
+		hooks.shedGroup = (group, options) => group.#shed(options);
+		hooks.groupHeld = (group) => group.#state.index;
 		hooks.markFilled = (group, filled) => {
 			group.#state.filled = filled;
 		};
@@ -673,6 +676,7 @@ export class Producer {
 		const dst = new GroupState(this.start);
 		dst.timestamp = this.#state.timestamp;
 		dst.latest = this.#state.latest;
+		dst.end = this.#state.end;
 		dst.timedLast = this.#state.timedLast;
 		dst.flate = this.#state.flate;
 		dst.open = this.#state.open;
@@ -738,6 +742,7 @@ export class Producer {
 		const dst = new GroupState(this.start);
 		dst.timestamp = state.timestamp;
 		dst.latest = state.latest;
+		dst.end = state.end;
 		dst.timedLast = state.timedLast;
 		dst.flate = state.flate;
 		dst.open = state.open;
@@ -1012,10 +1017,23 @@ export class Producer {
 
 	// Shed the front past the live tail budget.
 	#trim(): void {
+		this.#shedFront(tailBytes, 1);
+	}
+
+	// Shed the front for the session's live-edge budget. A frame still arriving always stays.
+	#shed({ excess, end, newest = false }: Shed): void {
+		const state = this.#state;
+		const open = newest ? state.closed.peek() === undefined : state.open.peek()?.kind === "plain";
+		this.#shedFront(excess === undefined ? 0 : Math.max(0, state.cacheBytes - excess), open ? 1 : 0, end);
+	}
+
+	// Shed frames below index `end` off the front until at most `target` bytes are held, never the
+	// newest `keep` frames, of which a chunked one gives up all but its newest segment.
+	#shedFront(target: number, keep: number, end = Number.POSITIVE_INFINITY): void {
 		const state = this.#state;
 		const frames = state.frames.peek();
 		const bytes = state.cacheBytes;
-		while (state.cacheBytes > tailBytes) {
+		while (state.cacheBytes > target && state.index < end) {
 			const front = frames.first;
 			if (!front) break;
 			// A chunked front frame sheds its sealed segments first, keeping only its newest.
@@ -1025,10 +1043,11 @@ export class Producer {
 				continue;
 			}
 			// The newest frame stays readable: its writer holds it whole anyway.
-			if (frames.length === 1) break;
+			if (frames.length <= keep) break;
 			this.#shift();
 		}
 		this.#shedMirrors(bytes);
+		state.charge?.resize(state.cacheBytes);
 	}
 
 	// Drop the front frame.
@@ -1047,8 +1066,9 @@ export class Producer {
 		const state = this.#state;
 		const frames = state.frames.peek();
 		if (state.cacheBytes === bytes) return;
-		// Whether a plain reader past what went still inflates its way through it.
-		let wanted = false;
+		// Whether a plain reader past what went still inflates its way through it. A finished group
+		// no longer knows its readers, so any may read what is left.
+		let wanted = state.closed.peek() === null && frames.length > 0;
 		const lost = headShed(frames.first);
 		for (const mirror of this.#mirrors?.keys() ?? []) {
 			// A mirror that has not taken the front frame can no longer read it from its start.
@@ -1891,6 +1911,7 @@ export class Consumer {
 		hooks.groupExpiry = (group) => group.#expiry;
 		hooks.groupFilled = (group) => group.#state.filled;
 		hooks.groupFailed = (group) => group.#failed();
+		hooks.groupShed = (group) => group.#state.shed;
 		hooks.recoverGroup = (group, recover) => {
 			group.#recover = recover;
 			// A front serving another front attaches its recovery after the inner one handed the
@@ -1903,6 +1924,9 @@ export class Consumer {
 		hooks.readGroupFrame = (group, compressed, from = 0, header = false) =>
 			group.#readFrame(from, compressed, header ? "header" : "stream");
 		hooks.evictGroup = (group, lost, copy) => group.#evict(lost, copy);
+		hooks.cutGroup = (group, copy) => {
+			if (group.#index() < hooks.groupHeld(copy)) group.#evict(evicted(), copy, true);
+		};
 		hooks.refreshGroup = (group) => group.#state.charge?.touch();
 		hooks.flyGroup = (group, flights) => {
 			group.#flights = flights;
@@ -1944,8 +1968,9 @@ export class Consumer {
 	}
 
 	// The cache reclaims `copy`, which this reader was handed out of, failing what it has left to
-	// read with `lost`.
-	#evict(lost: Error, copy: Producer): boolean {
+	// read with `lost`. A `cut` only sheds a copy that stays cached, so a reader not handed out yet,
+	// whose flights come with that, is left shed to board one then.
+	#evict(lost: Error, copy: Producer, cut = false): boolean {
 		// A group read on from another copy is that copy's to reclaim, unless it rode back onto this one.
 		if (this.#state !== this.#mirrored && (this.#copy !== copy || this.#aboard)) return false;
 		const frames = this.#bufferedFrames();
@@ -1957,7 +1982,8 @@ export class Consumer {
 		const owed = closed === undefined || closed === lost || (closed === null && frames.length > 0);
 		// The budget giving up first is the more specific reason, so no flight is asked for it.
 		if (owed) this.#stale();
-		if (owed && this.#flights?.flies() && !this.#released && !this.#verdict.peek()) {
+		const flies = this.#flights ? this.#flights.flies() : cut;
+		if (owed && flies && !this.#released && !this.#verdict.peek()) {
 			state.cacheBytes = 0;
 			state.flate = undefined;
 			state.frames.set(new Queue());
@@ -1968,6 +1994,10 @@ export class Consumer {
 				next.total.set(next.index);
 				next.compressed = state.compressed;
 				next.track = state.track;
+				next.timestamp = state.timestamp;
+				next.latest = state.latest;
+				next.timedLast = state.timedLast;
+				next.end = state.end;
 				next.created = state.created;
 				next.shed = true;
 				next.closed.set(evicted());
@@ -2186,7 +2216,8 @@ export class Consumer {
 				this.#delivered = index + 1;
 				if (take !== "header") this.#streamed = front;
 				this.#refresh();
-				this.#state.charge?.touch();
+				// Still streaming to the reader, so only the frames before it are taken.
+				this.#state.charge?.took(index);
 				const resume =
 					take !== "header" &&
 					(take === "collect" || this.#recover || this.#flights) &&
@@ -2224,7 +2255,7 @@ export class Consumer {
 		const index = this.#state.index++;
 		this.#delivered = index + 1;
 		this.#refresh();
-		this.#state.charge?.touch();
+		this.#state.charge?.took(index + 1);
 		return { index, frame, inflated: buffered instanceof Header ? buffered.size : slice?.inflated };
 	}
 

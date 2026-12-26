@@ -179,7 +179,7 @@ export function frameDecoder({
 		// before any of it is read; a plain one past a segment streams in after this, and
 		// `decodePayload` caps its size. A metadata FRAME has no payload to read.
 		if (inflated !== undefined && !acceptable(size, inflated)) throw new FrameTooLarge();
-		const payload = meta ? undefined : compress ? c.read(size) : decodePayload(c, size);
+		const payload = meta ? undefined : compress ? c.payload(size) : decodePayload(c, size);
 		const header = meta || undefined;
 		// Commit the delta only after the last read: an incomplete decode gets retried.
 		implicit = false;

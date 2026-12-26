@@ -5,6 +5,7 @@ import type { Grant } from "../auth.ts";
 import type { AuthSession } from "../auth_session.ts";
 import { changes, members } from "../auth_tally.ts";
 import * as broadcast from "../broadcast.ts";
+import { Edges } from "../cache.ts";
 import type { Goaway } from "../connection/goaway.ts";
 import { draining, type Liveness } from "../connection/liveness.ts";
 import { BroadcastCache } from "../consume.ts";
@@ -243,6 +244,8 @@ export class Subscriber {
 
 	// Dedup consumed broadcasts per path: repeat consume() calls share one subscription.
 	#consumes = new BroadcastCache();
+	// What the live edges of every track received on the session may hold.
+	#edges: Edges;
 
 	// Every announced path, with the live advertisements that reference it.
 	//
@@ -325,7 +328,7 @@ export class Subscriber {
 		/** The union of our tokens' grants, which bounds what we subscribe to. */
 		grant?: Getter<Grant | undefined>;
 		auth?: AuthSession;
-		/** How many live requests the peer may hold. */
+		/** What the peer may make the session hold. */
 		limits?: Limits;
 		/** What crossing this link costs and how it ranks. Defaults to free and neutral. */
 		link?: { cost: Cost; priority: number };
@@ -333,6 +336,7 @@ export class Subscriber {
 		this.#session = session;
 		this.#link = link;
 		this.#quic = quic;
+		this.#edges = new Edges(limits.liveEdges);
 		this.#announceSlots = new Slots(limits.announces, { quic, reason: "too many announcements" });
 		this.#cluster = cluster;
 		this.#peerSetup =
@@ -887,6 +891,7 @@ export class Subscriber {
 	/** Consume a named broadcast directly over this session without coupling to announcement state. */
 	consumeDirect(path: Path.Valid): broadcast.Consumer {
 		const consumer = new ConsumeBroadcast();
+		hooks.billBroadcast(consumer, this.#edges);
 		// Registered before anyone can list the broadcast, so no reader syncs on an empty answer.
 		void this.#refuseListing(wireOf(consumer).lister());
 		void (async () => {
@@ -909,6 +914,7 @@ export class Subscriber {
 
 	#createConsume(path: Path.Valid, identity: ReturnType<BroadcastCache["identity"]>): broadcast.Consumer {
 		const consumer = new ConsumeBroadcast();
+		hooks.billBroadcast(consumer, this.#edges);
 		// Registered before anyone can list the broadcast, so no reader syncs on an empty answer.
 		void this.#refuseListing(wireOf(consumer).lister());
 		void (async () => {

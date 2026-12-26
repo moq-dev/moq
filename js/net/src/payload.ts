@@ -28,7 +28,7 @@ export interface WirePayload {
  */
 export function decodePayload(c: Cursor, size: number): Uint8Array | undefined {
 	if (size > MAX_FRAME_BYTES) throw new FrameTooLarge();
-	return size > SEGMENT_BYTES ? undefined : c.read(size);
+	return size > SEGMENT_BYTES ? undefined : c.payload(size);
 }
 
 /**

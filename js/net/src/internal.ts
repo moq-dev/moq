@@ -9,7 +9,7 @@ import { Duration, type Instant } from "@moq/clock";
 import type { Dispose, GetPromise, Getter } from "@moq/signals";
 import type { Audience } from "./bandwidth.ts";
 import type { Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
-import type { Charge, Pool } from "./cache.ts";
+import type { Charge, Edges, Pool, Shed } from "./cache.ts";
 import type * as datagram from "./datagram.ts";
 import type { Delivered } from "./delivered.ts";
 import type { Edit, Prefs, Subscriptions } from "./demand.ts";
@@ -1279,8 +1279,11 @@ interface Hooks {
 	absentTrack: (producer: Producer, error?: Error) => void;
 	/** Whether the track was refused as absent; see {@link absentTrack}. Assigned by `track.ts`. */
 	trackAbsent: (track: Producer | Subscriber) => boolean;
-	/** Cache a new track's groups into its broadcast's `pool`, before it caches any. Assigned by `track.ts`. */
-	poolTrack: (producer: Producer, pool: Pool) => void;
+	/**
+	 * Cache a new track's groups into its broadcast's `pool`, before it caches any, billing its live
+	 * edge to `edges` when a session receives it. Assigned by `track.ts`.
+	 */
+	poolTrack: (producer: Producer, pool: Pool, edges?: Edges) => void;
 	/** How many runs a track's own publisher keeps settled past its last append. Tests only. */
 	producedRuns: (producer: Producer) => number;
 	/** How many exact fill-drop records a track retains. Tests only. */
@@ -2159,6 +2162,12 @@ interface Hooks {
 	groupCacheBytes: (group: GroupProducer) => number;
 	/** Record a cached group's accesses to `charge` from now on, or stop with undefined. */
 	chargeGroup: (group: GroupProducer, charge: Charge | undefined) => void;
+	/** Drop a cached group's front frames for its session's live-edge budget. Assigned by `group.ts`. */
+	shedGroup: (group: GroupProducer, options: Shed) => void;
+	/** The index of the oldest frame a group still holds. Assigned by `group.ts`. */
+	groupHeld: (group: GroupProducer) => number;
+	/** End a reader of `copy` short of its oldest frame, or fly it past what went. Assigned by `group.ts`. */
+	cutGroup: (group: GroupConsumer, copy: GroupProducer) => void;
 	/** Record what delivers a copy a track takes; see {@link groupFilled}. */
 	markFilled: (group: GroupProducer, filled: number | false) => void;
 	/** Frame count without creating a read handle. */
@@ -2253,6 +2262,8 @@ interface Hooks {
 	groupExpiry: (group: GroupConsumer) => Expiry | undefined;
 	/** The failure that ends a group's reader, as its `closed` would settle, without building that handle. */
 	groupFailed: (group: GroupConsumer) => Error | undefined;
+	/** Whether a group's reader lost its cached front to live-edge shedding. */
+	groupShed: (group: GroupConsumer) => boolean;
 	/**
 	 * Carry a group across its logical track's route changes. Attached before the group is handed
 	 * out, so its `closed` never settles on a failure the recovery continues past.
@@ -2312,6 +2323,8 @@ interface Hooks {
 	 * by `broadcast.ts`.
 	 */
 	serveMeta: (broadcast: BroadcastConsumer) => void;
+	/** Bill the live edges of a broadcast's tracks to its session's `edges`, before it has any. Assigned by `broadcast.ts`. */
+	billBroadcast: (broadcast: BroadcastConsumer, edges: Edges) => void;
 	/** Transfer a metadata-opened request to its session's producer lifetime. */
 	keepRequest: (request: Request) => void;
 	/** Observe the peer's reset without waiting for routed delivery recovery. */

@@ -5,6 +5,7 @@ import type { Grant } from "../auth.ts";
 import type { AuthSession } from "../auth_session.ts";
 import { changes, members } from "../auth_tally.ts";
 import * as broadcast from "../broadcast.ts";
+import { Edges } from "../cache.ts";
 import type { Goaway as Received } from "../connection/goaway.ts";
 import { draining, type Liveness } from "../connection/liveness.ts";
 import type { Probe as ProbeStats } from "../connection/stats.ts";
@@ -498,6 +499,8 @@ export class Subscriber {
 	#routed?: Routed;
 	// Dedup consumed broadcasts per path: repeat consume() calls share one subscription.
 	#consumes = new BroadcastCache();
+	// What the live edges of every track received on the session may hold.
+	#edges: Edges;
 	#consumeNext = 0;
 
 	// Dedup in-flight one-shot fetches, keyed by [consume, broadcast, identity, track, key].
@@ -547,7 +550,7 @@ export class Subscriber {
 	 * @param peerSetup - Optional peer SETUP slot for capability gating (lite-05+)
 	 * @param goaway - Settles when the session departs: the peer sends GOAWAY, or we leave
 	 * @param grant - The union of our tokens' grants, which bounds what we subscribe to
-	 * @param limits - How many live requests the peer may hold
+	 * @param limits - What the peer may make the session hold
 	 * @param link - Our price and rank for this link
 	 * @param liveness - The peer's liveness, on a transport that probes it: stale ranks routes last
 	 * @param work - The session's subscriptions and fetches, which the ones this side asks for join
@@ -580,6 +583,7 @@ export class Subscriber {
 		);
 		this.#announces = new Slots(limits.announces, { quic, reason: "too many announcements" });
 		this.#tracks = new Slots(limits.tracks, { quic, reason: "too many listed tracks" });
+		this.#edges = new Edges(limits.liveEdges);
 		this.#proofs = new Proofs(limits.provenRuns);
 		const bytes = new Slots(limits.announceBytes, { quic, reason: "too many announced path bytes" });
 		this.version = version;
@@ -1157,6 +1161,7 @@ export class Subscriber {
 			answering: undefined,
 		};
 		const consumer = new ConsumeBroadcast(this, path, consumed);
+		hooks.billBroadcast(consumer, this.#edges);
 		// Registered before anyone can list the broadcast, so no reader syncs without the peer.
 		void this.#runListing(path, consumed, wireOf(consumer).lister());
 
@@ -1191,6 +1196,7 @@ export class Subscriber {
 			},
 		};
 		const consumer = new ConsumeBroadcast(this, path, consumed);
+		hooks.billBroadcast(consumer, this.#edges);
 		// Registered before anyone can list the broadcast, so no reader syncs without the peer.
 		void this.#runListing(path, consumed, wireOf(consumer).lister());
 
