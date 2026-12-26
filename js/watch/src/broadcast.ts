@@ -7,7 +7,6 @@ import { Errors as NetError, Path, Track } from "@moq/net";
 import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { status } from "./flow.ts";
 import { historyWindow, ticksAt } from "./media.ts";
-import { toHang } from "./msf.ts";
 import type { Origin, Sync } from "./sync.ts";
 
 type ReferencedRendition = {
@@ -350,6 +349,12 @@ const hangTimeline: Timeline = (scope, sub) => {
 	return () => consumer.next();
 };
 
+// The synchronous MSF converter reads CMAF init segments. Load it only for MSF catalogs.
+async function decodeMsf(payload: Uint8Array, name: Path.Valid): Promise<Catalog.Root> {
+	const { toHang } = await import("./msf.ts");
+	return toHang(Msf.decode(payload), name);
+}
+
 // MSF carries one catalog per group, whose payload holds no time: keep the frame's timestamp.
 const msfTimeline =
 	(name: Path.Valid): Timeline =>
@@ -361,7 +366,7 @@ const msfTimeline =
 				if (!group) return undefined;
 				try {
 					const frame = await group.readFrame();
-					if (frame) return { value: toHang(Msf.decode(frame.payload), name), at: frame.timestamp };
+					if (frame) return { value: await decodeMsf(frame.payload, name), at: frame.timestamp };
 				} finally {
 					group.close();
 				}
@@ -477,7 +482,7 @@ async function* readMsf(scope: Effect, track: Moq.Track.Consumer, name: Path.Val
 		// A group that fails is that group's gap: the next one carries a whole catalog.
 		const frame = await group.readFrame().catch(() => undefined);
 		group.close();
-		if (frame) yield { catalog: toHang(Msf.decode(frame.payload), name), origin };
+		if (frame) yield { catalog: await decodeMsf(frame.payload, name), origin };
 	}
 }
 
