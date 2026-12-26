@@ -14,7 +14,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(ffi)* log native errors until the app picks a level ([#14255](https://github.com/moq-dev/moq/pull/14255))
 - *(net)* retry a first connect closed with TOO_MANY_REQUESTS ([#13910](https://github.com/moq-dev/moq/pull/13910))
 - *(hang,msf)* limit a catalog to 1 MiB and 256 renditions ([#13228](https://github.com/moq-dev/moq/pull/13228))
-- *(net)* at_or_after moves a clock timestamp past the newest group ([#13097](https://github.com/moq-dev/moq/pull/13097))
 - *(video)* warn once when kodecs-h264 encodes slower than real time ([#13088](https://github.com/moq-dev/moq/pull/13088))
 - *(audio)* encode AAC-LC and decode HE-AAC in software ([#13004](https://github.com/moq-dev/moq/pull/13004))
 - *(video)* encode AV1 through VA-API ([#12846](https://github.com/moq-dev/moq/pull/12846))
@@ -43,7 +42,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(ffi)* open Opus on a Swift-sized stack, and require the fixed codec ([#12839](https://github.com/moq-dev/moq/pull/12839))
 - fix stale agent instructions ([#12811](https://github.com/moq-dev/moq/pull/12811))
 - Static Hang catalogs and eager hinted sync.interval in moq-mux and @moq/publish ([#12313](https://github.com/moq-dev/moq/pull/12313))
-- Ship generated third-party notices in every native artifact ([#12325](https://github.com/moq-dev/moq/pull/12325))
 - Enable clippy::allow_attributes across the Rust workspace ([#12704](https://github.com/moq-dev/moq/pull/12704))
 - Document bounded skip-admission window and history-handler responsibility across SDKs ([#12686](https://github.com/moq-dev/moq/pull/12686))
 

@@ -39,7 +39,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(hls)* percent-encode what XML cannot carry in a DASH id ([#13735](https://github.com/moq-dev/moq/pull/13735))
 - *(hls)* list a recording's whole --window, not its last 30 seconds ([#13661](https://github.com/moq-dev/moq/pull/13661))
 - *(mux,watch)* start live joins on a whole group that has time to arrive ([#13477](https://github.com/moq-dev/moq/pull/13477))
-- *(net)* judge a resumed track's live floor by the budget a reader asked for ([#13485](https://github.com/moq-dev/moq/pull/13485))
 - *(hls)* stop pausing the clock over real sockets in the reload test ([#13427](https://github.com/moq-dev/moq/pull/13427))
 - *(moq-cli)* serve exactly the named broadcast from every gateway ([#13419](https://github.com/moq-dev/moq/pull/13419))
 - *(hls)* read an open LL-HLS segment through one subscription ([#13410](https://github.com/moq-dev/moq/pull/13410))

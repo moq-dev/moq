@@ -20,7 +20,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(hang,msf)* limit a catalog to 1 MiB and 256 renditions ([#13228](https://github.com/moq-dev/moq/pull/13228))
 - *(mux)* size the default export delay from the source and fail empty tracks ([#13364](https://github.com/moq-dev/moq/pull/13364))
 - *(hls,webrtc,cli)* resolve cross-broadcast catalog references in HLS and WHEP export ([#13298](https://github.com/moq-dev/moq/pull/13298))
-- *(net)* at_or_after moves a clock timestamp past the newest group ([#13097](https://github.com/moq-dev/moq/pull/13097))
 - *(net,mux)* bound the live tracks one ingested publisher holds ([#12886](https://github.com/moq-dev/moq/pull/12886))
 - *(mux)* declare static jitter, framerate, and bitrate in the first catalog ([#12862](https://github.com/moq-dev/moq/pull/12862))
 - *(mux)* publish MSF renditions on a shorter suffix namespace ([#12901](https://github.com/moq-dev/moq/pull/12901))

@@ -133,7 +133,12 @@ def workspace():
         }
         for p in metadata["packages"]
     ]
-    edges = [(p["name"], d["name"], d.get("kind") or "normal") for p in metadata["packages"] for d in p["dependencies"]]
+    edges = [
+        (p["name"], d["name"], d.get("kind") or "normal")
+        for p in metadata["packages"]
+        for d in p["dependencies"]
+        if d.get("target") != "cfg(any())"
+    ]
     return crates, edges
 
 

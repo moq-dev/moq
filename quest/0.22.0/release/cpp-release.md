@@ -24,7 +24,8 @@ on `release` failed on all four targets: the consumer probe uses
 - Dispatch `release-cpp.yml` on `release` with `prebuilt-test` off. This
   checks all four packaged archives against the pin without publishing.
   Nightly uses same-run inputs, so it does not test the pin.
-- If all four pass, push `cpp-v0.22.1` on the commit the dry run tested, then
+- If all four pass, push the `cpp-v<version>` tag matching `cpp/moq/VERSION` on
+  the commit the dry run tested, currently `cpp-v0.22.2`, then
   download each published archive, verify it against `SHA256SUMS`, and build
   a consumer on its own platform.
 

@@ -21,7 +21,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Consolidate tests in moq-audio, moq-video, moq-transcode, and moq-gst ([#13932](https://github.com/moq-dev/moq/pull/13932))
 - Stop using Min Age on moq-lite-07 and delete relay join-placement state ([#13632](https://github.com/moq-dev/moq/pull/13632))
 - Deprecate end-less group finish and write_frame across timed tracks ([#12885](https://github.com/moq-dev/moq/pull/12885))
-- Ship generated third-party notices in every native artifact ([#12325](https://github.com/moq-dev/moq/pull/12325))
 - Enable clippy::allow_attributes across the Rust workspace ([#12704](https://github.com/moq-dev/moq/pull/12704))
 
 ## [0.22.11](https://github.com/moq-dev/moq/compare/moq-gst-v0.22.10...moq-gst-v0.22.11) - 2026-12-26

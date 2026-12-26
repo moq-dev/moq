@@ -17,7 +17,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(video)* warn once when kodecs-h264 encodes slower than real time ([#13088](https://github.com/moq-dev/moq/pull/13088))
 - *(audio)* encode AAC-LC and decode HE-AAC in software ([#13004](https://github.com/moq-dev/moq/pull/13004))
 - *(video)* encode AV1 through VA-API ([#12846](https://github.com/moq-dev/moq/pull/12846))
-- *(transcode)* opt-in decoder pool and warm encoders ([#12845](https://github.com/moq-dev/moq/pull/12845))
 - *(publish)* serve JPEG thumbnails on demand from browser capture and moq CLI ([#12707](https://github.com/moq-dev/moq/pull/12707))
 
 ### Fixed

@@ -31,7 +31,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(mux)* declare static jitter, framerate, and bitrate in the first catalog ([#12862](https://github.com/moq-dev/moq/pull/12862))
 - *(video)* encode AV1 through VA-API ([#12846](https://github.com/moq-dev/moq/pull/12846))
 - *(moq-video)* copy CUDA frames into caller-owned memory ([#13038](https://github.com/moq-dev/moq/pull/13038))
-- *(transcode)* opt-in decoder pool and warm encoders ([#12845](https://github.com/moq-dev/moq/pull/12845))
 - *(publish)* serve JPEG thumbnails on demand from browser capture and moq CLI ([#12707](https://github.com/moq-dev/moq/pull/12707))
 - *(moq-video)* add pure-Rust H.264 encoding and decoding with kodecs-h264 ([#12637](https://github.com/moq-dev/moq/pull/12637))
 

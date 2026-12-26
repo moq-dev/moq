@@ -14,7 +14,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(json)* bound snapshot consumers at 32 MiB and size deltas incrementally ([#14186](https://github.com/moq-dev/moq/pull/14186))
 - *(json)* bound JS snapshots with maxSize and refuse a null window start in Rust ([#13868](https://github.com/moq-dev/moq/pull/13868))
 - *(hang,msf)* limit a catalog to 1 MiB and 256 renditions ([#13228](https://github.com/moq-dev/moq/pull/13228))
-- *(net)* at_or_after moves a clock timestamp past the newest group ([#13097](https://github.com/moq-dev/moq/pull/13097))
 
 ### Fixed
 
