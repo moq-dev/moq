@@ -1,7 +1,7 @@
 {
 	"name": "@moq/qmux",
 	"type": "module",
-	"version": "0.4.1",
+	"version": "0.4.2",
 	"description": "QMux protocol (draft-ietf-quic-qmux-02) over WebSockets",
 	"license": "(MIT OR Apache-2.0)",
 	"repository": {
