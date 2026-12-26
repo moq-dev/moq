@@ -1576,6 +1576,14 @@ impl Reader {
 		!replaced && !delivered.contains(key)
 	}
 
+	/// The read of group `key` moved to the copy `handoff` hands off, whose head the next copy
+	/// resumes past if that one fails too.
+	pub(super) fn continues(&mut self, key: u64, handoff: &Arc<group::Handoff>) {
+		if self.newest == Some(key) {
+			self.head = Arc::downgrade(handoff);
+		}
+	}
+
 	pub(super) fn hand_out(&mut self, index: usize, group: group::Consumer) -> group::Consumer {
 		let key = group.start;
 		if let Some(refused) = &mut self.refused {
