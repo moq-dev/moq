@@ -489,6 +489,10 @@ pub(in crate::ietf) struct Publisher {
 	pub(in crate::ietf::publisher) owed: Arc<AtomicUsize>,
 	// Subscriptions the peer holds, PUBLISHes for its listings included, counted for the peak.
 	pub(in crate::ietf::publisher) subscriptions: crate::session::Slots,
+	// The SUBSCRIBE_NAMESPACEs the peer holds, up to `session::MAX_DISCOVERY_STREAMS`.
+	pub(in crate::ietf::publisher) discoveries: crate::session::Slots,
+	// The announce cursors those share.
+	pub(in crate::ietf) feeds: origin::Feeds,
 	// Ranks every subscription's group streams against each other for the transport.
 	pub(in crate::ietf::publisher) priority: PriorityQueue,
 }
@@ -2352,6 +2356,8 @@ impl Publisher {
 			auth: config.auth,
 			owed: config.owed,
 			subscriptions: config.subscriptions,
+			discoveries: crate::session::Slots::new(crate::session::MAX_DISCOVERY_STREAMS),
+			feeds: Default::default(),
 			priority: Default::default(),
 		}
 	}
@@ -2425,6 +2431,38 @@ impl Publisher {
 			true => origin.forwardable(),
 			false => origin,
 		}
+	}
+
+	/// The routes at or beneath `prefix` to advertise to this peer, the `hidden` ones only if
+	/// asked, sharing one cursor with every stream of the session watching the same.
+	///
+	/// A prefix outside our scope (empty origin, or a token that doesn't grant it) just means
+	/// we have nothing to announce: an empty set rather than an error, which would look fatal
+	/// to the peer. The wire prefix decodes as a literal path, scoped as its whole subtree; a
+	/// prefix no grant can spell (holding a `*`) reaches nothing.
+	///
+	/// The cursor is rooted at the prefix so every update arrives named as its wire suffix, a
+	/// route covering the prefix included: that one presents at the root, as the empty suffix.
+	/// It excludes the split-horizon peer too: the origin model uses this exposure to park a
+	/// reflected copy before it can replace the source we are currently advertising to that
+	/// peer.
+	pub(in crate::ietf::publisher) fn announced(
+		&self,
+		prefix: &crate::Path,
+		peer: &cluster::Peer,
+		hidden: bool,
+	) -> origin::Feed {
+		let origin = self
+			.origin
+			.scope(prefix, &crate::Prefixes::all())
+			.unwrap_or_else(|_| self.origin.empty());
+		// The peer declares itself once a session, so its cluster settings don't vary here.
+		let key = origin::FeedKey {
+			prefix: prefix.clone(),
+			exclude: self.exclude(peer),
+			hidden,
+		};
+		self.feeds.open(key, &self.advertising(origin, peer).discovery(hidden))
 	}
 
 	/// The Hop ID whose paths must not be advertised (or served) back to this peer.
@@ -2551,6 +2589,22 @@ impl Publisher {
 					return Err(Error::WrongSize);
 				}
 				tracing::debug!(message = ?msg, "received subscribe_namespace");
+				let Ok(slot) = this.discoveries.acquire() else {
+					let error = ietf::RequestError {
+						error_code: request::EXCESSIVE_LOAD,
+						reason_phrase: "too many namespace subscriptions".into(),
+						retry_interval: request::retry_interval(&Error::TooManyRequests, request::EXCESSIVE_LOAD),
+					};
+					let mut stream = stream;
+					let buffered = stream.writer.buffer_message(ietf::RequestError::ID, &error);
+					return Ok(deliver_refusal(
+						stream,
+						buffered,
+						serve,
+						"subscribe_namespace refusal failed",
+					));
+				};
+				let mut slot = Some(slot);
 				let gate = crate::auth::Gate::new(
 					this.auth.clone(),
 					msg.namespace.clone(),
@@ -2568,6 +2622,7 @@ impl Publisher {
 						Err(err) => tracing::debug!(%err, "subscribe_namespace stream error"),
 						Ok(()) => {}
 					}
+					drop(slot.take());
 					Poll::Ready(())
 				})
 			}
@@ -3718,9 +3773,7 @@ impl Publisher {
 	///
 	/// A route announced and retracted within the snapshot is left out, and a repeat
 	/// keeps its latest metadata, so each path appears once.
-	pub(in crate::ietf::publisher) fn snapshot(
-		announced: &mut crate::origin::Routes,
-	) -> Vec<crate::announce::Announce> {
+	pub(in crate::ietf::publisher) fn snapshot(announced: &mut crate::origin::Feed) -> Vec<crate::announce::Announce> {
 		let mut initial = std::collections::BTreeMap::new();
 		while let Some(event) = announced.try_next() {
 			match event {
@@ -3750,7 +3803,7 @@ impl Publisher {
 		&self,
 		ns: &mut Namespaces,
 		prefix: &mut crate::Path,
-		announced: &mut crate::origin::Routes,
+		announced: &mut crate::origin::Feed,
 		next: Option<crate::Path>,
 	) -> Result<bool, Error> {
 		let moved = match next.filter(|next| next != prefix) {
@@ -3768,11 +3821,7 @@ impl Publisher {
 				}
 				ns.watched.clear();
 				*prefix = next;
-				let origin = self
-					.origin
-					.scope(&*prefix, &crate::Prefixes::all())
-					.unwrap_or_else(|_| self.origin.empty());
-				*announced = self.advertising(origin, &ns.peer).discovery(ns.hidden).routes();
+				*announced = self.announced(prefix, &ns.peer, ns.hidden);
 				true
 			}
 			None => false,

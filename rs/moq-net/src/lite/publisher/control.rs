@@ -79,23 +79,17 @@ pub(super) struct Shared {
 	pub(super) estimate: kio::ProducerPassive<crate::session::Estimate>,
 	/// The peer's latest PROBE target, which the session's sender probes up to.
 	pub(super) peer_target: kio::Producer<crate::bandwidth::Rate>,
-	/// Each open PROBE stream's latest target, which `peer_target` follows.
-	peer_targets: Mutex<PeerTargets>,
-	/// Numbers each PROBE stream for `peer_targets`.
-	pub(super) probe_streams: AtomicU64,
+	/// How many PROBE streams the peer has opened, which numbers them: only the last is
+	/// served, and only its target counts.
+	pub(super) probes: kio::Shared<u64>,
+	/// The AUTH streams the peer holds, up to `session::MAX_AUTH_STREAMS`.
+	auths: crate::session::Slots,
+	/// The ANNOUNCE_REQUEST streams the peer holds, up to `session::MAX_DISCOVERY_STREAMS`.
+	discoveries: crate::session::Slots,
+	/// The announce cursors those streams share.
+	pub(super) feeds: origin::Feeds,
 	/// Lite-05/06: the datagram tracks answered TRACKs hold for their SUBSCRIBEs.
 	pub(super) held_datagrams: HeldDatagrams,
-}
-
-/// The latest target each open PROBE stream sent, so the peer's target is the newest
-/// one written by a stream still open. A superseded stream's late targets and end then
-/// settle on its replacement's target whatever order they arrive in, with no need to
-/// know which stream the peer opened first.
-#[derive(Default)]
-pub(super) struct PeerTargets {
-	/// By stream: when its target was written, counted by `writes`, and the target.
-	streams: HashMap<u64, (u64, crate::bandwidth::Rate)>,
-	writes: u64,
 }
 
 /// The floor of a subscription's read cursor for the wire serving it.
@@ -122,32 +116,13 @@ pub(super) fn cursor_floor(version: Version, start_group: Option<u64>, latest: O
 }
 
 impl Shared {
-	/// Record the PROBE target stream `stream` sent, which only a session with a sender
-	/// acts on. The latest write wins while several streams are open.
+	/// Record the target PROBE stream `stream` sent, which only a session with a sender acts
+	/// on, unless a later stream replaced it.
 	pub(super) fn set_peer_target(&self, stream: u64, target: crate::bandwidth::Rate) {
-		let mut targets = self.peer_targets.lock().unwrap();
-		targets.writes += 1;
-		let order = targets.writes;
-		targets.streams.insert(stream, (order, target));
-		self.write_peer_target(target);
-	}
-
-	/// Lapse the target stream `stream` sent as it ends, falling back to the newest one
-	/// another open stream sent, or zero.
-	pub(super) fn clear_peer_target(&self, stream: u64) {
-		let mut targets = self.peer_targets.lock().unwrap();
-		if targets.streams.remove(&stream).is_none() {
+		let latest = self.probes.read();
+		if *latest != stream {
 			return;
 		}
-		let newest = targets
-			.streams
-			.values()
-			.max_by_key(|(order, _)| *order)
-			.map_or(crate::bandwidth::Rate::ZERO, |(_, target)| *target);
-		self.write_peer_target(newest);
-	}
-
-	fn write_peer_target(&self, target: crate::bandwidth::Rate) {
 		// An error means nothing follows the target, which is then moot.
 		if let Ok(mut current) = self.peer_target.write()
 			&& *current != target
@@ -295,8 +270,10 @@ impl Publisher {
 				lister: crate::broadcast::Owner::new(),
 				estimate: config.estimate,
 				peer_target: kio::Producer::new(crate::bandwidth::Rate::ZERO),
-				peer_targets: Default::default(),
-				probe_streams: AtomicU64::new(0),
+				probes: kio::Shared::new(0),
+				auths: crate::session::Slots::new(crate::session::MAX_AUTH_STREAMS),
+				discoveries: crate::session::Slots::new(crate::session::MAX_DISCOVERY_STREAMS),
+				feeds: Default::default(),
 				held_datagrams: Default::default(),
 			}),
 			runtime: config.runtime,
@@ -383,7 +360,7 @@ impl Publisher {
 	pub(super) async fn run_announce(
 		stream: &mut Stream<Transport, Version>,
 		origin: &origin::Consumer,
-		announced: &mut origin::Routes,
+		announced: &mut origin::Feed,
 		self_origin: Hop,
 		version: Version,
 		auth: Option<crate::auth::Link>,
@@ -419,7 +396,7 @@ pub(super) enum ControlState {
 	Tracks(Box<RequestServe<TracksServe>>),
 	Datagrams(Box<RequestServe<DatagramServe>>),
 	Probe(ProbeServe),
-	Auth(AuthServe),
+	Auth(Box<AuthServe>),
 	/// Decoding the peer's GOAWAY, surfaced through [`crate::Session::draining`].
 	Goaway {
 		stream: Stream<Transport, Version>,
@@ -493,7 +470,14 @@ impl Control {
 					};
 					self.state = match kind {
 						lite::ControlType::Announce => {
-							ControlState::Announce(Box::new(AnnounceServe::new(self.shared.clone(), stream)))
+							// Before moq-lite-07 no code says "too many", and the session is worth
+							// more to the peer than a watch past any real use.
+							let Ok(slot) = self.shared.discoveries.acquire() else {
+								tracing::warn!("too many announce streams");
+								stream.writer.abort(&Error::Stream(StreamError::NotSupported));
+								return Poll::Ready(Ok(()));
+							};
+							ControlState::Announce(Box::new(AnnounceServe::new(self.shared.clone(), stream, slot)))
 						}
 						lite::ControlType::Subscribe => ControlState::Subscribe(Box::new(SendCell::new(
 							RequestServe::new(self.shared.clone(), stream),
@@ -513,7 +497,9 @@ impl Control {
 						lite::ControlType::Probe => {
 							ControlState::Probe(ProbeServe::new(self.shared.clone(), self.runtime.clone(), stream))
 						}
-						lite::ControlType::Auth => ControlState::Auth(AuthServe::new(self.shared.clone(), stream)?),
+						lite::ControlType::Auth => {
+							ControlState::Auth(Box::new(AuthServe::new(self.shared.clone(), stream)?))
+						}
 						lite::ControlType::Goaway => ControlState::Goaway { stream },
 						lite::ControlType::Session => {
 							return Poll::Ready(Err(protocol_violation(&self.shared.session, Error::UnexpectedStream)));
@@ -581,6 +567,9 @@ pub(super) struct AuthServe {
 	/// The default acceptor's grant for the connection's credential, re-sent as a
 	/// new limit changes it. `None` when the app answers.
 	default: Option<crate::auth::DefaultGrant>,
+	/// This stream's share of the AUTH streams the peer may hold, or `None` past them, where
+	/// its token is refused unread.
+	slot: Option<crate::session::Slot>,
 	/// Our side is finished: FIN sent, waiting for the acknowledgement.
 	finished: bool,
 	unsupported: bool,
@@ -595,12 +584,23 @@ impl Shared {
 }
 
 impl AuthServe {
-	pub(super) fn new(shared: Arc<Shared>, stream: Stream<Transport, Version>) -> Result<Self, Error> {
+	pub(super) fn new(shared: Arc<Shared>, mut stream: Stream<Transport, Version>) -> Result<Self, Error> {
 		// The Auth Stream is lite-07+ only.
 		if !shared.version.has_auth() {
 			return Err(Error::UnexpectedStream);
 		}
+		let slot = shared.auths.acquire().ok();
+		if slot.is_none() {
+			tracing::warn!("too many AUTH streams");
+			// Undecided, so the presenter tries again later.
+			let refused = crate::auth::Reply::Refuse {
+				code: crate::SessionError::TooManyRequests,
+				reason: "too many tokens".to_string(),
+			};
+			Self::write(&mut stream, refused)?;
+		}
 		Ok(Self {
+			slot,
 			shared,
 			stream: Some(stream),
 			serving: None,
@@ -631,6 +631,15 @@ impl AuthServe {
 
 	pub(super) fn poll_serve(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
 		let stream = self.stream.as_mut().expect("stream present");
+
+		if self.slot.is_none() {
+			ready!(stream.writer.poll_flush(waiter))?;
+			if !self.finished {
+				stream.writer.finish()?;
+				self.finished = true;
+			}
+			return stream.writer.poll_closed(waiter);
+		}
 
 		let issue = match &self.serving {
 			Some(serving) => serving.issue.clone(),

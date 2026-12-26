@@ -182,6 +182,7 @@ test("IETF REQUEST_ERROR codes", () => {
 		MALFORMED_AUTH_TOKEN: code("malformed_auth_token"),
 		EXPIRED_AUTH_TOKEN: code("expired"),
 		GOING_AWAY: code("going_away"),
+		EXCESSIVE_LOAD: code("excessive_load"),
 		DOES_NOT_EXIST: code("does_not_exist"),
 		INVALID_RANGE: code("invalid_range"),
 		MALFORMED_TRACK: code("malformed_track"),

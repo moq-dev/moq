@@ -6,6 +6,7 @@ import { changes, GrantView, members, Tally } from "./auth_tally.ts";
 import { error, ProtocolViolation, SessionCode, SessionError, StreamCode, StreamError } from "./error.ts";
 import * as Path from "./path.ts";
 import type { Reader, Stream, Writer } from "./stream.ts";
+import { MAX_AUTH_STREAMS, Slots } from "./util/limits.ts";
 import { decodeUtf8 } from "./util/utf8.ts";
 
 /** Write a grant's prefixes as a count and each one's text, the encoding both wires' AUTH_OK share. @internal */
@@ -713,6 +714,8 @@ export class AuthSession {
 	#peerGrant: Grant;
 	#draining: () => boolean;
 	#ended = new Signal(0);
+	/** The peer's token streams being served. */
+	#serving = new Slots(MAX_AUTH_STREAMS, { reason: "too many tokens" });
 
 	#grants: { kind: "pending" | "replied"; tally: Tally } | { kind: "closed"; last?: { scope: Tally; union: Tally } } =
 		{
@@ -1022,7 +1025,23 @@ export class AuthSession {
 	async serve(stream: Stream): Promise<void> {
 		const wire = this.#wire;
 		if (!wire) throw new Error("auth not negotiated");
+		if (!this.#serving.tryAcquire()) {
+			// Undecided rather than a reset, which would say we take no tokens at all.
+			await wire.refuse(stream, SessionCode.TooManyRequests, "too many tokens");
+			stream.writer.close();
+			// Its token goes unread, but stopping it before the reply arrives could lose the reply.
+			await stream.writer.closed;
+			stream.reader.stop(new StreamError(StreamCode.Cancel));
+			return;
+		}
+		try {
+			await this.#serve(wire, stream);
+		} finally {
+			this.#serving.release();
+		}
+	}
 
+	async #serve(wire: AuthWire, stream: Stream): Promise<void> {
 		let token: Uint8Array;
 		try {
 			token = await wire.accept(stream);

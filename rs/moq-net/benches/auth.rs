@@ -59,6 +59,10 @@ fn unheld(rt: &tokio::runtime::Runtime) -> origin::Producer {
 /// and only rides the requests that name it, so no AUTH request ever reaches the peer.
 const INBAND: &str = "moq-lite-07";
 
+/// The most tokens one session presents at once: it serves 32 AUTH streams, and the one it
+/// opens at setup holds the first.
+const MAX_TOKENS: usize = 31;
+
 struct Pair {
 	client: Session,
 	_server: Session,
@@ -141,7 +145,7 @@ fn admitting(Case(sessions, tokens): Case) -> Admission {
 	Admission { pairs, tokens, rt }
 }
 
-#[bench(args = cases([1, 16, 64], [1, 16, 128]), setup = admitting, items = |Case(sessions, tokens)| sessions * tokens)]
+#[bench(args = cases([1, 16, 64], [1, 16, MAX_TOKENS]), setup = admitting, items = |Case(sessions, tokens)| sessions * tokens)]
 fn admission(input: &mut Admission) {
 	let tokens = input.tokens;
 	input
@@ -319,7 +323,7 @@ fn waiting_setup(Case(tokens, paths): Case) -> Waiting {
 	}
 }
 
-#[bench(args = cases([1, 16, 128], [1, 16, 128]), setup = waiting_setup, items = |Case(_, paths)| paths)]
+#[bench(args = cases([1, 16, MAX_TOKENS], [1, 16, 128]), setup = waiting_setup, items = |Case(_, paths)| paths)]
 fn waiting(input: &mut Waiting) {
 	let Waiting {
 		publish,

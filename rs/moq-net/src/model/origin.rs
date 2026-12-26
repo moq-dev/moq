@@ -13,6 +13,9 @@ mod bench;
 mod consumer;
 #[path = "origin/driver.rs"]
 mod driver;
+#[cfg(feature = "async")]
+#[path = "origin/feed.rs"]
+mod feed;
 #[path = "origin/front.rs"]
 mod front;
 #[path = "origin/judge.rs"]
@@ -83,6 +86,8 @@ pub use driver::Driver;
 pub(crate) use driver::Footprint;
 #[cfg(feature = "_relay")]
 pub use driver::{Inspection, Provenance};
+#[cfg(feature = "async")]
+pub(crate) use feed::{Feed, FeedKey, Feeds};
 
 pub use producer::{Announce, Producer, RouteEvent, RouteKind};
 

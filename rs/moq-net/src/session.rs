@@ -1743,6 +1743,16 @@ impl Default for Limits {
 	}
 }
 
+/// The most AUTH streams one session may hold open, each a token this side verifies and
+/// keeps verified. Mirrored in `js/net/src/util/limits.ts`.
+pub(crate) const MAX_AUTH_STREAMS: usize = 32;
+
+/// The most discovery streams one session may hold open: moq-lite's ANNOUNCE_REQUEST, one per
+/// watched prefix before moq-lite-07, and moq-transport's SUBSCRIBE_NAMESPACE. Well above
+/// real use, since a released moq-lite-06 client whose stream is refused loses the session.
+/// Mirrored in `js/net/src/util/limits.ts`.
+pub(crate) const MAX_DISCOVERY_STREAMS: usize = 1024;
+
 /// A count of live entries shared across a session, refused past its cap.
 #[derive(Clone)]
 pub(crate) struct Slots {

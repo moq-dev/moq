@@ -103,7 +103,7 @@ async fn announce_init_applies_route_selection() {
 		.unwrap();
 
 	let consumer = origin.consume().excluding(assigned);
-	let mut announced = consumer.routes();
+	let mut announced = origin::Feed::alone(&consumer);
 	let mut run = std::pin::pin!(Publisher::run_announce(
 		&mut stream,
 		&consumer,
@@ -148,7 +148,7 @@ async fn announce_init_past_the_cap_fails() {
 		.await
 		.unwrap();
 	let consumer = origin.consume();
-	let mut announced = consumer.routes();
+	let mut announced = origin::Feed::alone(&consumer);
 	let err = Publisher::run_announce(
 		&mut stream,
 		&consumer,
@@ -177,7 +177,7 @@ async fn announce_init_broadcast_ends() {
 		.await
 		.unwrap();
 	let consumer = origin.consume();
-	let mut announced = consumer.routes();
+	let mut announced = origin::Feed::alone(&consumer);
 	let mut run = std::pin::pin!(Publisher::run_announce(
 		&mut stream,
 		&consumer,
@@ -213,7 +213,7 @@ async fn withdraw_before_init_sends_the_initial_burst() {
 		.await
 		.unwrap();
 	let consumer = origin.consume();
-	let mut announced = consumer.routes();
+	let mut announced = origin::Feed::alone(&consumer);
 
 	let mut run = AnnounceRun::new(crate::Path::default(), self_origin, Version::Lite01);
 	run.withdraw(&mut stream, &consumer, &mut announced).unwrap();
@@ -360,35 +360,37 @@ async fn probe_fault_warns_only_on_a_live_session() {
 	assert!(warnings(&mut closing).is_empty());
 }
 
-/// A subscriber that drops its PROBE stream and opens another can see the new
-/// stream's target land before the old stream's buffered targets and end, in any
-/// order: once the old stream ends, the new stream's target stands.
+/// A session serves the last PROBE stream its peer opened: another ends the one before, whose
+/// buffered targets and end leave its successor's target alone, in any order.
 #[kio::test]
-async fn a_superseded_probe_stream_keeps_its_successors_target() {
+async fn a_new_probe_stream_replaces_the_one_before() {
 	use crate::bandwidth::Rate;
 	let version = Version::Lite06;
 	let session = ScriptedSession::new(Vec::new());
 	let transport = crate::driver::Transport::new(session.clone());
 	let stream = Stream::open(&transport, version).await.unwrap();
 	let estimate = kio::Producer::default();
-	let old = probe_server(crate::driver::Transport::new(session), stream, version, &estimate);
-	let stream = Stream::open(&transport, version).await.unwrap();
-	let new = ProbeServe::new(old.shared.clone(), crate::clock::sim(), stream);
+	let mut old = probe_server(crate::driver::Transport::new(session), stream, version, &estimate);
 	let shared = old.shared.clone();
 	let target = shared.peer_target.consume();
-
 	shared.set_peer_target(old.id, Rate::from_bps(1_000_000));
+	assert_eq!(*target.read(), Rate::from_bps(1_000_000));
+
+	let stream = Stream::open(&transport, version).await.unwrap();
+	let new = ProbeServe::new(old.shared.clone(), crate::clock::sim(), stream);
 	shared.set_peer_target(new.id, Rate::from_bps(2_000_000));
-	// The old stream's buffered target lands late, winning while it is open.
 	shared.set_peer_target(old.id, Rate::from_bps(3_000_000));
-	assert_eq!(*target.read(), Rate::from_bps(3_000_000));
-	shared.clear_peer_target(old.id);
-	assert_eq!(*target.read(), Rate::from_bps(2_000_000));
-	// A stream that never sent a target ends without touching the others'.
-	shared.clear_peer_target(old.id + new.id + 1);
 	assert_eq!(*target.read(), Rate::from_bps(2_000_000));
 
-	shared.clear_peer_target(new.id);
+	let waiter = kio::Waiter::noop();
+	let Poll::Ready(Err(err)) = old.poll(&waiter) else {
+		panic!("the replaced stream is still served");
+	};
+	assert_eq!(err.stream(), Some(&StreamError::Cancel));
+	assert_eq!(*target.read(), Rate::from_bps(2_000_000));
+
+	// The one stream left lapses its own target as it ends.
+	shared.set_peer_target(new.id, Rate::ZERO);
 	assert_eq!(*target.read(), Rate::ZERO);
 }
 

@@ -1047,6 +1047,8 @@ export class Publisher {
 	// a session replacing this one has announced it too.
 	#work?: Count;
 	#announced?: Dispose;
+	// Ends the PROBE stream being served, if any.
+	#replaceProbe?: () => void;
 
 	// TRACK_INFO is immutable per track, so resolve it from the application once
 	// (via a throwaway subscribe whose info() resolves when the app calls accept)
@@ -3914,14 +3916,26 @@ export class Publisher {
 		};
 
 		const ended = new Once<Error | null>();
+		const end = (reason: Error | null) => {
+			if (ended.peek() === undefined) ended.set(reason);
+		};
+		// A session has one probe: the newest stream replaces the one before it.
+		this.#replaceProbe?.();
+		const replaced = () => {
+			const err = new StreamError(StreamCode.Cancel, { message: "replaced by a newer probe" });
+			end(err);
+			// Also ends a report the peer gives no credit for.
+			stream.abort(err);
+		};
+		this.#replaceProbe = replaced;
 		const reading = (async () => {
 			// Report ignores target values, but must consume them to observe the FIN.
 			while (await Probe.decodeMaybe(stream.reader, this.version)) {}
 		})().then(
-			() => ended.set(null),
+			() => end(null),
 			(err: unknown) => {
 				closeViolation(this.#quic, err);
-				ended.set(error(err));
+				end(error(err));
 			},
 		);
 
@@ -3991,6 +4005,7 @@ export class Publisher {
 			if (this.#isCancel(err)) console.debug("probe stream error", err);
 			else console.warn("probe stream error", err);
 		} finally {
+			if (this.#replaceProbe === replaced) this.#replaceProbe = undefined;
 			stream.close();
 			await reading;
 		}

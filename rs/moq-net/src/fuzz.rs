@@ -1386,6 +1386,33 @@ impl Interests {
 	}
 }
 
+/// One session's announcement streams, all watching one prefix, for the feeds bench.
+pub struct Feeds(Vec<crate::origin::Feed>);
+
+/// Open `streams` streams of one session, each watching everything in `origin`.
+pub fn feeds(origin: &crate::origin::Consumer, streams: usize) -> Feeds {
+	let feeds = crate::origin::Feeds::default();
+	let open = |_| {
+		let key = crate::origin::FeedKey {
+			prefix: crate::Path::empty(),
+			exclude: crate::Hop::UNKNOWN,
+			hidden: false,
+		};
+		feeds.open(key, origin)
+	};
+	Feeds((0..streams).map(open).collect())
+}
+
+impl Feeds {
+	/// Have every stream take what it has not heard, returning how many changes that was.
+	pub fn drain(&mut self) -> usize {
+		self.0
+			.iter_mut()
+			.map(|feed| std::iter::from_fn(|| feed.try_next()).count())
+			.sum()
+	}
+}
+
 /// Add `n` publisher-side payload bytes on `(path, tier)`, creating the entry
 /// when the path is tracked. The stats producer bench marks a share of held
 /// paths changed this way, without a media frame. A later [`crate::stats::Registry::report`]

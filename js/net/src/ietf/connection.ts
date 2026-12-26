@@ -31,6 +31,7 @@ import type { Consumer as OriginConsumer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { type Reader, Readers, type Stream, Writer } from "../stream.ts";
 import { Count } from "../util/count.ts";
+import { MAX_DISCOVERY_STREAMS, Slots } from "../util/limits.ts";
 import { withTimeout } from "../util/timeout.ts";
 import { after } from "../util/timer.ts";
 import { Budget } from "../util/yield.ts";
@@ -156,6 +157,8 @@ export class Connection implements Session {
 	// What the session carries in either direction, and the announce requests owed their initial set.
 	#work = new Count();
 	#announcing = new Count();
+	/** The SUBSCRIBE_NAMESPACEs the peer holds. */
+	#discoveries = new Slots(MAX_DISCOVERY_STREAMS, { reason: "too many namespace subscriptions" });
 
 	// How the session ended: `fromClose` of the transport's close, settled after auth lets go of it.
 	#closed = new Once<Error | null>();
@@ -588,7 +591,22 @@ export class Connection implements Session {
 			case BigInt(SubscribeNamespace.id): {
 				const decoded = SubscribeNamespace.decode(stream.reader, this.#session.version);
 				const msg = await this.#request(stream, "subscribe_namespace", decoded);
-				if (msg) await handed(this.#publisher.runSubscribeNamespace(msg, stream));
+				if (!msg) break;
+				if (!this.#discoveries.tryAcquire()) {
+					await handed(
+						refuse(stream, this.#session.version, "subscribe_namespace", {
+							condition: "excessive_load",
+							reasonPhrase: "too many namespace subscriptions",
+							retryable: true,
+						}),
+					);
+					break;
+				}
+				try {
+					await handed(this.#publisher.runSubscribeNamespace(msg, stream));
+				} finally {
+					this.#discoveries.release();
+				}
 				break;
 			}
 			case BigInt(SubscribeUpdate.id): {

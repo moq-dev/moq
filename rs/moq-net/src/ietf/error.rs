@@ -263,6 +263,8 @@ pub(crate) mod request {
 			| Error::Session(SessionError::Version | SessionError::Unsupported) => {
 				return NOT_SUPPORTED;
 			}
+			// A token past the most a session may hold, which may pass once one is withdrawn.
+			Error::Session(SessionError::TooManyRequests) => return EXCESSIVE_LOAD,
 			Error::Stream(StreamError::NotFound | StreamError::Skip) => return DOES_NOT_EXIST,
 			Error::InvalidRange => invalid_range(kind),
 			// A path with no route is one we will not carry. A subscriber that asked for it

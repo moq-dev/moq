@@ -4,6 +4,7 @@ use std::sync::{
 	atomic::{AtomicU64, Ordering},
 };
 
+use bytes::Bytes;
 use futures::{
 	FutureExt, StreamExt,
 	future::{AbortHandle, Abortable, BoxFuture},
@@ -12,6 +13,14 @@ use futures::{
 use moq_net::{SessionError, auth, setup::Role};
 
 use super::{Caps, Ended, Grant, Granted, Pacer, Source, Verdict, caps, issue, lease, metadata};
+
+/// The most credentials one connection may hold, each of which the decider keeps verifying.
+/// moq-net holds a session's AUTH streams to as many.
+const MAX_CREDENTIALS: usize = 32;
+
+/// The most streams the connection's own credential is issued on again, past its first: enough
+/// for a new one to overlap the one it replaces.
+const MAX_REISSUES: usize = 1;
 
 /// A connection owns its lifecycle while each credential owns only its grant.
 pub(super) struct Refresh {
@@ -28,7 +37,7 @@ pub(super) struct Refresh {
 	role: Option<Role>,
 	credentials: Keyed<Credential>,
 	/// The entry in `credentials` for the connection's own credential, while it holds the
-	/// session. Every empty token names it, however many streams present one.
+	/// session. Every empty token names it.
 	connection: Option<u64>,
 	/// How many times a re-check was asked for. A token verified across one is asked about again.
 	pushes: AtomicU64,
@@ -167,6 +176,8 @@ impl<T> Keyed<T> {
 }
 
 struct Credential {
+	/// The token it was verified from in band, or `None` for the connection's own.
+	token: Option<Bytes>,
 	/// Only asks the decider to re-check: the armed watch owns the consumer it waits on.
 	consumer: lease::Consumer,
 	/// Whole until [`Refresh::insert`], so every check sees its metadata.
@@ -174,8 +185,9 @@ struct Credential {
 	/// The grant's metadata once inserted: the one copy every tunnel it covers shares.
 	metadata: Arc<BTreeMap<String, String>>,
 	expires: Option<kio::clock::Instant>,
-	/// The streams this was issued on, by when each was presented: one for an in-band token, and
-	/// one per empty token for the connection's own, which holds the session before its first.
+	/// The streams this was issued on, by when each was presented: one per stream presenting an
+	/// in-band token, and one per empty token for the connection's own, which holds the session
+	/// before its first.
 	issued: Keyed<Issued>,
 	/// Watches the grant, once inserted.
 	changes: Option<Armed>,
@@ -205,6 +217,7 @@ impl Credential {
 	fn new(consumer: lease::Consumer) -> Self {
 		let grant = consumer.grant();
 		Self {
+			token: None,
 			metadata: Arc::default(),
 			expires: grant.deadline(),
 			consumer,
@@ -467,13 +480,12 @@ impl Refresh {
 		if let Some(connection) = self.connection {
 			let held = self.credentials.get_mut(connection).expect("held until it ends");
 			let first = held.issued.is_empty();
-			if ended.is_none() || (first && ended == Some(lease::Reason::Reconnect)) {
+			if held.issued.len() > MAX_REISSUES {
+				request.reject(SessionError::TooManyRequests, "connection credential already presented");
+			} else if ended.is_none() || (first && ended == Some(lease::Reason::Reconnect)) {
 				// The first stream presents what admission did, so it counts from then.
 				let stream = if first { connection } else { id };
-				let before = held.presented(connection);
-				Self::issue(&self.withdrawals, (connection, held), (stream, request), self.role);
-				self.metadata.presented(before, stream);
-				return;
+				self.share(connection, stream, request);
 			}
 			return;
 		}
@@ -494,8 +506,29 @@ impl Refresh {
 			request.reject(SessionError::Unauthorized, reason);
 			return;
 		}
+		if self.credentials.len() >= MAX_CREDENTIALS {
+			refuse_full(request);
+			return;
+		}
 		self.connection = Some(id);
 		self.admit(id, credential, request);
+	}
+
+	/// Answer `request`, presented as `stream`, with the grant of the credential `id`, already held.
+	fn share(&mut self, id: u64, stream: u64, request: issue::Request) {
+		let held = self.credentials.get_mut(id).expect("held until it ends");
+		let before = held.presented(id);
+		Self::issue(&self.withdrawals, (id, held), (stream, request), self.role);
+		self.metadata.presented(before, stream);
+	}
+
+	/// The live credential already verified from `token`.
+	fn holding(&self, token: &Bytes) -> Option<u64> {
+		let (id, _) = self
+			.credentials
+			.iter()
+			.find(|(_, held)| held.token.as_ref() == Some(token) && held.consumer.closed().now_or_never().is_none())?;
+		Some(id)
 	}
 
 	/// Hold `credential`, and answer the `request` that presented it as `id` with its grant.
@@ -518,6 +551,15 @@ impl Refresh {
 		if source.request.tls.is_some() {
 			request.reject(SessionError::Unsupported, "a certificate cannot be renewed in band");
 			return;
+		}
+		// The decider already keeps a token it holds verified, so another stream shares it.
+		let held = self.holding(token);
+		if let Some(held) = held {
+			let stream = self.present();
+			return self.share(held, stream, request);
+		}
+		if self.credentials.len() >= MAX_CREDENTIALS {
+			return refuse_full(request);
 		}
 		// The dialed query stays as dialed: the attached credential rides `token`,
 		// whatever bytes it holds.
@@ -686,8 +728,15 @@ impl Refresh {
 						continue;
 					};
 					// Validate the exact snapshot that is issued, not a later read.
-					let credential = result.map(Credential::new);
+					let credential = result.map(|consumer| Credential {
+						token: request.token().cloned(),
+						..Credential::new(consumer)
+					});
+					// Another stream's copy of the token may have been verified meanwhile.
+					let held = request.token().and_then(|token| self.holding(token));
 					match credential {
+						Ok(_) if let Some(held) = held => self.share(held, id, request),
+						Ok(_) if self.credentials.len() >= MAX_CREDENTIALS => refuse_full(request),
 						Ok(credential) => match self.refusal(&credential.grant) {
 							None => {
 								// The answer may predate what a push since asked about.
@@ -789,6 +838,11 @@ async fn changed(consumer: &mut lease::Consumer, expires: Option<kio::clock::Ins
 			Err(reason) => Change::Ended(reason),
 		},
 	}
+}
+
+/// Refuse a token past the most a connection may hold, which may pass once one is withdrawn.
+fn refuse_full(request: issue::Request) {
+	request.reject(SessionError::TooManyRequests, "too many credentials");
 }
 
 /// Refuse a token the decider did not admit. An auth server that could not decide

@@ -45,6 +45,16 @@ export const LIMITS: Readonly<Limits> = Object.freeze({
 	provenRuns: MAX_PROVEN_RUNS,
 });
 
+/** AUTH streams a peer may hold open on one session, as moq-net's `MAX_AUTH_STREAMS`. @internal */
+export const MAX_AUTH_STREAMS = 32;
+
+/**
+ * Discovery streams (a moq-lite ANNOUNCE_REQUEST, a moq-transport SUBSCRIBE_NAMESPACE) a peer may
+ * hold open on one session, as moq-net's `MAX_DISCOVERY_STREAMS`.
+ * @internal
+ */
+export const MAX_DISCOVERY_STREAMS = 1024;
+
 /** A session's count of live peer requests, which closes the session past its cap. @internal */
 export class Slots {
 	#live = 0;

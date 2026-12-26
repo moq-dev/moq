@@ -10,13 +10,15 @@ use crate::model::track::{Hole, SourceStart};
 use crate::model::via::Via;
 use crate::{datagram, frame, group, origin, track};
 use rangemap::RangeMap;
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
 use std::{
 	borrow::Cow,
 	collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
 	ops::{Bound, ControlFlow, Range},
 	sync::{
 		Arc, Mutex,
-		atomic::{AtomicU64, AtomicUsize, Ordering},
+		atomic::{AtomicUsize, Ordering},
 	},
 	task::{Poll, ready},
 	time::Duration,
@@ -91,3 +93,6 @@ mod serve_group_test;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod caps_test;

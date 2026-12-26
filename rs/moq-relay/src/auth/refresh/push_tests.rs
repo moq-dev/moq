@@ -101,38 +101,100 @@ async fn a_push_asks_about_a_connection_credential_the_session_does_not_hold() {
 	assert!(asked(&owner));
 }
 
-/// Every empty token shares one credential, whose re-check and end reach each stream.
+/// Every empty token shares one credential, whose re-check and end reach each stream. The session
+/// presents one at setup and may hold one more; the rest wait for it to be withdrawn.
 #[tokio::test(start_paused = true)]
 async fn empty_tokens_share_the_connection_credential() {
 	let (owner, consumer) = lease::Producer::new(grant("a", "owner"));
 	let (lease, _admissions) = paced(consumer, None).await;
 	let (client, _session, mut lease) = connect(lease).await;
 	let auth = client.auth();
-	let mut streams = Vec::new();
-	for _ in 0..8 {
-		streams.push(during(&mut lease, added(&auth, "")).await.unwrap());
-	}
+	let reissued = during(&mut lease, added(&auth, "")).await.unwrap();
 	assert_eq!(credentials(&lease), 1);
+	let flood: Vec<_> = (0..8).map(|_| auth.add("").unwrap()).collect();
+	during(&mut lease, kio::clock::sleep(Duration::from_secs(60))).await;
+	for waiting in &flood {
+		assert!(waiting.answered().now_or_never().is_none(), "issued past the cap");
+	}
+	drop(flood);
 
 	owner.update(grant("b", "owner"));
 	settle(&mut lease).await;
-	for stream in &streams {
-		assert!(stream.grant().peek().unwrap().publish.matches("b/cam"));
-	}
+	assert!(reissued.grant().peek().unwrap().publish.matches("b/cam"));
 
-	streams.truncate(3);
-	streams.remove(0);
+	drop(reissued);
 	settle(&mut lease).await;
-	assert_eq!(credentials(&lease), 1);
-	for stream in &streams {
-		assert!(stream.closed().now_or_never().is_none(), "another stream's end took it");
-	}
+	assert_eq!(credentials(&lease), 1, "another stream's end took it");
+	let reissued = during(&mut lease, added(&auth, "")).await.unwrap();
+	assert!(reissued.grant().peek().unwrap().publish.matches("b/cam"));
 
 	owner.revoke(lease::Reason::Refused);
 	assert_eq!(lease.ended().await, lease::Reason::Refused);
-	for stream in &streams {
-		stream.closed().await;
+	reissued.closed().await;
+}
+
+/// Presenting a token the session already holds shares its credential: nobody verifies it again,
+/// and it lasts until the last stream presenting it is withdrawn.
+#[tokio::test(start_paused = true)]
+async fn a_held_token_presented_again_is_not_verified_again() {
+	let (lease, mut admissions) = paced(lease::Consumer::fixed(grant("a", "owner")), None).await;
+	let (client, _session, mut lease) = connect(lease).await;
+	let auth = client.auth();
+	let first = auth.add("token").unwrap();
+	let admission = during(&mut lease, admissions.next()).await.unwrap();
+	let (credential, consumer) = lease::Producer::new(grant("b", "token"));
+	admission.grant(consumer);
+	during(&mut lease, first.answered()).await.unwrap();
+	assert_eq!(credentials(&lease), 2);
+
+	let again = during(&mut lease, added(&auth, "token")).await.unwrap();
+	assert!(again.grant().peek().unwrap().publish.matches("b/cam"));
+	assert_eq!(credentials(&lease), 2);
+	assert!(admissions.next().now_or_never().is_none(), "verified twice");
+
+	lease.revalidate();
+	assert!(asked(&credential));
+	credential.update(grant("c", "token"));
+	settle(&mut lease).await;
+	for stream in [&first, &again] {
+		assert!(stream.grant().peek().unwrap().publish.matches("c/cam"));
 	}
+
+	drop(first);
+	settle(&mut lease).await;
+	assert_eq!(credentials(&lease), 2, "another stream still presents it");
+	drop(again);
+	settle(&mut lease).await;
+	assert_eq!(credentials(&lease), 1);
+}
+
+/// A session holds a bounded number of credentials; one more is refused undecided, unverified,
+/// and admitted once another is withdrawn.
+#[tokio::test(start_paused = true)]
+async fn a_credential_past_the_cap_waits_for_a_place() {
+	let (lease, mut admissions) = paced(lease::Consumer::fixed(grant("a", "owner")), None).await;
+	let (client, _session, mut lease) = connect(lease).await;
+	let auth = client.auth();
+	let mut held = Vec::new();
+	for index in 1..super::MAX_CREDENTIALS {
+		let token = auth.add(format!("token{index}")).unwrap();
+		let admission = during(&mut lease, admissions.next()).await.unwrap();
+		admission.grant(lease::Consumer::fixed(grant("b", "token")));
+		during(&mut lease, token.answered()).await.unwrap();
+		held.push(token);
+	}
+	assert_eq!(credentials(&lease), super::MAX_CREDENTIALS);
+
+	let over = auth.add("over").unwrap();
+	during(&mut lease, kio::clock::sleep(Duration::from_secs(60))).await;
+	assert!(over.answered().now_or_never().is_none());
+	assert!(admissions.next().now_or_never().is_none(), "verified past the cap");
+
+	held.pop();
+	let admission = during(&mut lease, admissions.next()).await.unwrap();
+	admission.grant(lease::Consumer::fixed(grant("c", "over")));
+	during(&mut lease, over.answered()).await.unwrap();
+	assert_eq!(credentials(&lease), super::MAX_CREDENTIALS);
 }
 
 /// Presenting the connection credential again ranks it last presented, until that stream leaves.
@@ -143,7 +205,6 @@ async fn an_empty_token_ranks_the_connection_credential_while_it_is_presented() 
 	let (client, _session, mut lease) = connect(lease).await;
 	let metadata = lease.metadata();
 	let auth = client.auth();
-	let _first = during(&mut lease, added(&auth, "")).await.unwrap();
 	let attached = auth.add("attached").unwrap();
 	let admission = during(&mut lease, admissions.next()).await.unwrap();
 	admission.grant(lease::Consumer::fixed(grant("a", "attached")));

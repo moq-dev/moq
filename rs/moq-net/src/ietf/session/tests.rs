@@ -1880,3 +1880,75 @@ async fn a_request_stream_goaway_leaves_the_session_up() {
 		assert_eq!(closed, Some(SessionError::ProtocolViolation), "{version:?}");
 	}
 }
+
+/// Each SUBSCRIBE_NAMESPACE holds one of a bounded number of places until its stream ends, and
+/// those for one prefix share a cursor. One past the limit is refused inviting a retry, leaving
+/// the rest alone.
+#[kio::test]
+async fn a_subscribe_namespace_past_the_cap_is_refused_alone() {
+	for version in [Version::Draft18, Version::Draft23] {
+		let (local, peer) = crate::transport::memory::pair(Default::default());
+		let peer = crate::driver::Transport::new(peer);
+		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
+		let _route = origin.announce("room", crate::origin::RouteInfo::new()).unwrap();
+		let (tasks, _task_set) = TaskSet::new();
+		let peer_setup = peer::PeerSetup::default();
+		peer_setup.set(peer::Peer::default());
+		let transport = crate::driver::Transport::new(local);
+		let publisher = Publisher::new(PublisherConfig {
+			control: Control::new(false),
+			peer_setup: peer_setup.clone(),
+			..PublisherConfig::test(transport.clone(), origin.consume(), version)
+		});
+		let subscriber = Subscriber::new(SubscriberConfig {
+			control: Control::new(false),
+			peer_setup: peer_setup.clone(),
+			..SubscriberConfig::test(transport.clone(), origin.clone(), version, tasks)
+		});
+		let feeds = publisher.clone();
+		let mut dispatch = Dispatch::new(transport, publisher, subscriber, version);
+		let mut turn = || {
+			for _ in 0..8 {
+				assert!(dispatch.poll(&kio::Waiter::noop()).is_pending());
+			}
+		};
+
+		let mut request_id = 0;
+		let mut open = async |turn: &mut dyn FnMut()| {
+			let mut stream = Stream::open(&peer, version).await.unwrap();
+			stream
+				.writer
+				.buffer_raw(&subscribe_namespace_then(version, request_id, &[]));
+			kio::wait(|waiter| stream.writer.poll_flush(waiter)).await.unwrap();
+			request_id += 2;
+			turn();
+			kio::clock::sim::yield_now().await;
+			stream
+		};
+		let mut held = Vec::new();
+		for _ in 0..crate::session::MAX_DISCOVERY_STREAMS {
+			held.push(open(&mut turn).await);
+		}
+		assert_eq!(feeds.feeds.len(), 1, "{version}");
+		let answered =
+			async |stream: &mut Stream<crate::driver::Transport, Version>| stream.reader.varint().await.unwrap();
+		for stream in [0, held.len() - 1] {
+			assert_eq!(answered(&mut held[stream]).await, ietf::RequestOk::ID, "{version}");
+		}
+
+		let mut over = open(&mut turn).await;
+		assert_eq!(answered(&mut over).await, ietf::RequestError::ID, "{version}");
+		// The length, two bytes until draft-23, then the code and a Retry Interval of 1000ms.
+		let length = if version == Version::Draft18 { 2 } else { 1 };
+		let refused = kio::wait(|waiter| over.reader.poll_read_exact(waiter, length + 3))
+			.await
+			.unwrap();
+		let code = crate::ietf::error::request::EXCESSIVE_LOAD as u8;
+		assert_eq!(refused[length..], [code, 0x83, 0xe8], "{version}");
+
+		drop(held.pop());
+		turn();
+		let mut again = open(&mut turn).await;
+		assert_eq!(answered(&mut again).await, ietf::RequestOk::ID, "{version}");
+	}
+}

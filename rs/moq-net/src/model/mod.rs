@@ -92,6 +92,8 @@ pub mod origin {
 	};
 	#[cfg(feature = "async")]
 	pub(crate) use super::origin_impl::{DirectParams, Lane, NodeFilter, validate_direct_path};
+	#[cfg(feature = "async")]
+	pub(crate) use super::origin_impl::{Feed, FeedKey, Feeds};
 	#[cfg(feature = "_relay")]
 	pub use super::origin_impl::{Inspection, Provenance};
 

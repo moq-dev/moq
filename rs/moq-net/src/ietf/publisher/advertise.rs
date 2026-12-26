@@ -68,7 +68,7 @@ pub(super) struct CountedNamespaces {
 /// Forward origin (un)announces to the peer until the loop ends, leaving a token still being
 /// verified in the [`Namespaces`] it runs over: [`NamespaceLoop`]'s body.
 pub(super) struct ForwardNamespaces {
-	pub(in crate::ietf::publisher) announced: crate::origin::Routes,
+	pub(in crate::ietf::publisher) announced: crate::origin::Feed,
 	pub(in crate::ietf::publisher) prefix: crate::Path,
 	/// The routes counted before the loop started, applied ahead of any change.
 	pub(in crate::ietf::publisher) initial: Option<CountedNamespaces>,
@@ -118,7 +118,7 @@ pub(super) enum ForwardState {
 impl ForwardNamespaces {
 	pub(in crate::ietf) fn new(
 		publisher: &Publisher,
-		announced: crate::origin::Routes,
+		announced: crate::origin::Feed,
 		prefix: crate::Path,
 		initial: Option<CountedNamespaces>,
 	) -> Self {
@@ -486,7 +486,7 @@ pub(super) struct NamespaceLoop {
 impl NamespaceLoop {
 	pub(in crate::ietf) fn new(
 		publisher: &Publisher,
-		announced: crate::origin::Routes,
+		announced: crate::origin::Feed,
 		prefix: crate::Path,
 		ns: Namespaces,
 		initial: Option<CountedNamespaces>,
@@ -543,15 +543,11 @@ impl PublishNamespaces {
 		let peer = ready!(self.publisher.poll_peer(waiter));
 		let hidden = ready!(self.publisher.peer_setup.poll_get(waiter)).hidden;
 
-		// Split horizon, as the solicited loop applies it: never advertise a route back
-		// to the peer it came from.
-		let origin = self
-			.publisher
-			.advertising(self.publisher.origin.clone(), &peer)
-			.discovery(!hidden || self.publisher.origin.includes_hidden());
+		let hidden = !hidden || self.publisher.origin.includes_hidden();
+		let announced = self.publisher.announced(&crate::Path::empty(), &peer, hidden);
 
 		let ns = Namespaces::new(peer, Target::Requests);
-		let run = NamespaceLoop::new(&self.publisher, origin.routes(), crate::Path::empty(), ns, None);
+		let run = NamespaceLoop::new(&self.publisher, announced, crate::Path::empty(), ns, None);
 		self.run.insert(run).poll(waiter, &self.publisher)
 	}
 }
@@ -593,7 +589,7 @@ pub(super) struct NamespaceOpen {
 pub(super) struct Acknowledged {
 	pub(in crate::ietf::publisher) peer: cluster::Peer,
 	pub(in crate::ietf::publisher) hidden: bool,
-	pub(in crate::ietf::publisher) announced: crate::origin::Routes,
+	pub(in crate::ietf::publisher) announced: crate::origin::Feed,
 	pub(in crate::ietf::publisher) initial: Option<CountedNamespaces>,
 }
 
@@ -608,7 +604,7 @@ pub(super) enum NamespaceServeState {
 		peer: cluster::Peer,
 		hidden: bool,
 		// Boxed: the routes cursor dwarfs every other state.
-		announced: Box<crate::origin::Routes>,
+		announced: Box<crate::origin::Feed>,
 		initial: Option<CountedNamespaces>,
 		/// Taken once buffered.
 		ok: Option<ietf::RequestOk>,
@@ -684,7 +680,7 @@ impl NamespaceOpen {
 		&mut self,
 		peer: cluster::Peer,
 		hidden: bool,
-		mut announced: crate::origin::Routes,
+		mut announced: crate::origin::Feed,
 	) {
 		let (permit, epoch) = self.publisher.permit_now(Some(&self.gate));
 		let routes = Publisher::snapshot(&mut announced);
@@ -729,36 +725,15 @@ impl NamespaceOpen {
 				NamespaceServeState::Setup => {
 					let peer = ready!(self.publisher.poll_peer(waiter));
 					let declared = ready!(self.publisher.peer_setup.poll_get(waiter));
-					let publisher = &self.publisher;
-					let prefix = &self.prefix;
-
-					// A prefix outside our scope (empty origin, or a token that doesn't grant it)
-					// just means we have nothing to announce; respond with an empty set rather
-					// than erroring, which would look fatal to the peer.
-					// The wire prefix decodes as a literal path, scoped as its whole subtree; a
-					// prefix no grant can spell (holding a `*`) reaches nothing.
-					// The cursor is rooted at the prefix so every update arrives named as its
-					// wire suffix, a route covering the prefix included: that one presents at
-					// the root, as the empty suffix.
-					let origin = publisher
-						.origin
-						.scope(prefix, &crate::Prefixes::all())
-						.unwrap_or_else(|_| publisher.origin.empty());
-
-					// Register the split-horizon peer on the announce cursor too. The origin
-					// model uses this exposure to park a reflected copy before it can replace
-					// the source we are currently advertising to that peer.
-					let origin = publisher.advertising(origin, &peer);
 
 					// Peers that declared MoQ Hidden filter namespaces unless they opted in. A
 					// publish origin that already opted in (the caller's choice for this peer)
 					// keeps them.
-					let hidden = !declared.hidden || self.wants_hidden || publisher.origin.includes_hidden();
-					let origin = origin.discovery(hidden);
+					let hidden = !declared.hidden || self.wants_hidden || self.publisher.origin.includes_hidden();
 
 					// A NAMESPACE is discovery, not a route, so a peer that also hears the
 					// unsolicited PUBLISH_NAMESPACE still gets the match here.
-					let announced = origin.routes();
+					let announced = self.publisher.announced(&self.prefix, &peer, hidden);
 
 					match declared.active_count {
 						true => self.count(peer, hidden, announced),

@@ -17,7 +17,7 @@ pub(super) struct ProbeServe {
 	due: crate::clock::Deadline,
 	/// A peer streaming targets still lets the session's other tasks run.
 	budget: kio::coop::Budget,
-	/// This stream's key in the session's `peer_targets`.
+	/// This stream's number in the session's `probes`.
 	pub(super) id: u64,
 }
 
@@ -73,8 +73,15 @@ impl ProbeServe {
 		runtime: crate::clock::Deadlines,
 		stream: Stream<Transport, Version>,
 	) -> Self {
+		let id = {
+			let mut latest = shared.probes.lock();
+			*latest += 1;
+			*latest
+		};
+		// The stream this replaces took its target with it.
+		shared.set_peer_target(id, crate::bandwidth::Rate::ZERO);
 		Self {
-			id: shared.probe_streams.fetch_add(1, Ordering::Relaxed) + 1,
+			id,
 			estimate: shared.estimate.consume(),
 			seen: None,
 			shared,
@@ -88,9 +95,8 @@ impl ProbeServe {
 
 	pub(super) fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
 		let res = ready!(self.poll_probe(waiter));
-		// The stream carried the target, so it lapses with it, back to another open
-		// stream's target if a replacement already sent one.
-		self.shared.clear_peer_target(self.id);
+		// The stream carried the target, so it lapses with it.
+		self.shared.set_peer_target(self.id, crate::bandwidth::Rate::ZERO);
 		if let Err(err) = &res {
 			self.stream.take().expect("stream present").writer.abort(err);
 		}
@@ -99,6 +105,15 @@ impl ProbeServe {
 
 	pub(super) fn poll_probe(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
 		let stream = self.stream.as_mut().expect("stream present");
+
+		// A session is served one PROBE stream, the last its peer opened.
+		let replaced = self.shared.probes.poll(waiter, |latest| match **latest == self.id {
+			true => Poll::Pending,
+			false => Poll::Ready(()),
+		});
+		if replaced.is_ready() {
+			return Poll::Ready(Err(Error::Stream(StreamError::Cancel)));
+		}
 
 		loop {
 			// Deliver the previous estimate before weighing the next one.
@@ -215,6 +230,7 @@ impl ProbeServe {
 /// demand, and the origin change.
 pub(super) struct AnnounceServe {
 	_withdrawing: crate::session::Withdrawing,
+	_slot: crate::session::Slot,
 	shared: Arc<Shared>,
 	stream: Option<Stream<Transport, Version>>,
 	state: AnnounceState,
@@ -222,9 +238,10 @@ pub(super) struct AnnounceServe {
 
 #[kio::machine(self.state: AnnounceState)]
 impl AnnounceServe {
-	pub(super) fn new(shared: Arc<Shared>, stream: Stream<Transport, Version>) -> Self {
+	pub(super) fn new(shared: Arc<Shared>, stream: Stream<Transport, Version>, slot: crate::session::Slot) -> Self {
 		Self {
 			_withdrawing: shared.withdrawal.register(),
+			_slot: slot,
 			shared,
 			stream: Some(stream),
 			state: AnnounceState::Start,
@@ -257,7 +274,7 @@ impl AnnounceServe {
 			Some(hop) => Poll::Ready(*hop),
 			None => self.shared.peer_setup.poll_hop(waiter).map(|hop| hop.unwrap_or(*assigned)),
 		});
-		let (origin, announced, run): (origin::Consumer, origin::Routes, AnnounceRun) = self.start(prefix, exclude_hop);
+		let (origin, announced, run): (origin::Consumer, origin::Feed, AnnounceRun) = self.start(prefix, exclude_hop);
 
 		// Streaming announce updates.
 		wait!(Run => {
@@ -281,11 +298,7 @@ impl AnnounceServe {
 		stream.take().expect("stream present").writer.abort(&err);
 	}
 
-	pub(super) fn start(
-		&self,
-		prefix: crate::Path,
-		exclude_hop: Hop,
-	) -> (origin::Consumer, origin::Routes, AnnounceRun) {
+	pub(super) fn start(&self, prefix: crate::Path, exclude_hop: Hop) -> (origin::Consumer, origin::Feed, AnnounceRun) {
 		// If the requested prefix is outside our scope (an empty origin, or a token
 		// that doesn't grant it), we simply have nothing to announce. Respond with an
 		// empty set and keep the stream open (the subscriber treats a FIN here as a
@@ -310,7 +323,13 @@ impl AnnounceServe {
 			Version::Lite01 | Version::Lite02 => origin,
 			_ => origin.forwardable(),
 		};
-		let announced = origin.routes();
+		// Nothing else about the view varies within a session.
+		let key = origin::FeedKey {
+			prefix: prefix.clone(),
+			exclude: exclude_hop,
+			hidden: false,
+		};
+		let announced = self.shared.feeds.open(key, &origin);
 		let mut run = AnnounceRun::new(prefix, self.shared.self_origin, self.shared.version);
 		run.auth = Some(crate::auth::Gate::new(
 			self.shared.auth.clone(),
@@ -339,7 +358,6 @@ pub(super) struct AnnounceRun {
 	live: HashMap<crate::Path, Advertised>,
 	phase: AnnouncePhase,
 	initial: Option<usize>,
-	replay: bool,
 	// Our grant and the ceiling on the peer: only what both let us publish is
 	// announced, and a shrink withdraws what they no longer cover.
 	pub(super) auth: Option<crate::auth::Gate>,
@@ -377,7 +395,6 @@ impl AnnounceRun {
 			live: HashMap::new(),
 			phase: AnnouncePhase::Init,
 			initial: None,
-			replay: false,
 			auth: None,
 			epoch: 0,
 			permit: Default::default(),
@@ -401,19 +418,16 @@ impl AnnounceRun {
 	}
 
 	/// Apply a change to what we may announce: withdraw what it no longer covers and,
-	/// when it grew, re-read the origin to announce what it now does.
+	/// when it grew, read again the routes withheld until now.
 	fn regrant(
 		&mut self,
 		stream: &mut Stream<Transport, Version>,
 		origin: &origin::Consumer,
+		announced: &mut origin::Feed,
 		permit: crate::auth::Permit,
 	) -> Result<(), Error> {
 		let grew = !self.permit.covers(&permit);
 		self.permit = permit;
-		if self.version.has_synced() {
-			self.replay = true;
-			return Ok(());
-		}
 
 		let revoked: Vec<_> = self
 			.live
@@ -426,41 +440,8 @@ impl AnnounceRun {
 			tracing::debug!(route = %absolute, "announce no longer authorized");
 			self.retract(stream, suffix, &absolute)?;
 		}
-		if !grew {
-			return Ok(());
-		}
-
-		// A route withheld earlier left no trace on the cursor, so read the origin's current
-		// state from a fresh one and start what the grant now covers. The cursor itself stays:
-		// whatever it has pending for the routes the peer holds (an update, a restart, an end
-		// still waiting out its hold) arrives through the loop as usual.
-		let mut snapshot = origin.routes();
-		let mut current: HashMap<crate::Path, crate::origin::RouteInfo> = HashMap::new();
-		while let Some(event) = snapshot.try_next() {
-			match event {
-				origin::RouteEvent {
-					kind: origin::RouteKind::Start | origin::RouteKind::Update | origin::RouteKind::Restart,
-					announce: update,
-				} => {
-					current.insert(update.prefix, update.route);
-				}
-				origin::RouteEvent {
-					kind: origin::RouteKind::End | origin::RouteKind::Offline,
-					announce: update,
-				} => {
-					current.remove(&update.prefix);
-				}
-			}
-		}
-
-		for (suffix, route) in current {
-			if self.live.contains_key(&suffix) || !self.permitted(&suffix) {
-				continue;
-			}
-			let absolute = origin.root().rejoin(&suffix);
-			if let Some((hops, cost)) = self.outgoing(&route, &absolute) {
-				self.advertise(stream, suffix, hops, cost, &absolute)?;
-			}
+		if grew {
+			announced.replay(self.live.keys());
 		}
 		Ok(())
 	}
@@ -616,7 +597,7 @@ impl AnnounceRun {
 		&mut self,
 		stream: &mut Stream<Transport, Version>,
 		origin: &origin::Consumer,
-		announced: &mut origin::Routes,
+		announced: &mut origin::Feed,
 	) -> Result<(), Error> {
 		if !matches!(self.version, Version::Lite01 | Version::Lite02) && !self.version.has_announce_ok() {
 			return Ok(());
@@ -670,7 +651,7 @@ impl AnnounceRun {
 		&mut self,
 		stream: &mut Stream<Transport, Version>,
 		origin: &origin::Consumer,
-		announced: &mut origin::Routes,
+		announced: &mut origin::Feed,
 	) -> Result<(), Error> {
 		match self.phase {
 			AnnouncePhase::Withdrawing | AnnouncePhase::Closing => return Ok(()),
@@ -693,7 +674,7 @@ impl AnnounceRun {
 		&mut self,
 		stream: &mut Stream<Transport, Version>,
 		origin: &origin::Consumer,
-		announced: &mut origin::Routes,
+		announced: &mut origin::Feed,
 		waiter: &kio::Waiter,
 		violation: impl FnOnce() -> Error,
 	) -> Poll<Result<(), Error>> {
@@ -723,24 +704,13 @@ impl AnnounceRun {
 				return stream.writer.poll_closed(waiter);
 			}
 
-			if self.replay {
-				let revoked = self
-					.live
-					.keys()
-					.filter(|suffix| !self.permitted(suffix))
-					.cloned()
-					.collect();
-				announced.replay(self.live.keys(), &revoked);
-				self.replay = false;
-			}
-
 			// A grant change applies before the next update, so a route it no longer
 			// covers is withdrawn rather than re-sent.
 			if let Some(auth) = &self.auth
 				&& let Poll::Ready(permit) = auth.poll_permit(&mut self.epoch, waiter)
 				&& self.permit != permit
 			{
-				self.regrant(stream, origin, permit)?;
+				self.regrant(stream, origin, announced, permit)?;
 				continue;
 			}
 

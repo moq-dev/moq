@@ -31,6 +31,7 @@ import type { Consumer as OriginConsumer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { type Reader, Readers, Stream, Writer } from "../stream.ts";
 import { Count } from "../util/count.ts";
+import { MAX_DISCOVERY_STREAMS, Slots } from "../util/limits.ts";
 import { Observed } from "../util/observed.ts";
 import { withTimeout } from "../util/timeout.ts";
 import { Budget } from "../util/yield.ts";
@@ -212,6 +213,8 @@ export class Connection implements Session {
 	// What the session carries in either direction, and the announce requests owed their initial set.
 	#work = new Count();
 	#announcing = new Count();
+	/** The Announce streams the peer holds. */
+	#discoveries = new Slots(MAX_DISCOVERY_STREAMS, { reason: "too many announce streams" });
 
 	// How the session ended: `fromClose` of the transport's close, settled after auth lets go of it.
 	#closed = new Once<Error | null>();
@@ -602,8 +605,13 @@ export class Connection implements Session {
 			throw new ProtocolViolation("duplicate session stream");
 		} else if (typ === StreamId.Announce && !hasRoutes(this.#version)) {
 			// Lite-07 asks on its Announce Stream instead, and knows no such stream type.
-			const msg = await AnnounceRequest.decode(stream.reader, this.#version);
-			await this.#publisher.runAnnounce(msg, stream);
+			if (!this.#discoveries.tryAcquire()) throw unsupported("another ANNOUNCE_REQUEST");
+			try {
+				const msg = await AnnounceRequest.decode(stream.reader, this.#version);
+				await this.#publisher.runAnnounce(msg, stream);
+			} finally {
+				this.#discoveries.release();
+			}
 		} else if (typ === StreamId.Subscribe) {
 			// Owed from dispatch, so a close that lands mid-decode still waits for the request.
 			await this.#work.track(

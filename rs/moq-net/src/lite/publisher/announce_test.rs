@@ -808,7 +808,7 @@ async fn a_silent_upstream_never_delays_the_answer() {
 		reader: Reader::new(crate::transport::boxed::RecvStream::new(PendingRecv), VERSION),
 	};
 	let _task = kio::clock::sim::spawn(async move {
-		let mut announced = consumer.routes();
+		let mut announced = origin::Feed::alone(&consumer);
 		let self_origin = crate::Hop::from(consumer.node());
 		TestPublisher::run_announce(&mut stream, &consumer, &mut announced, self_origin, VERSION, None).await
 	});
@@ -841,7 +841,7 @@ async fn harness_with(version: Version, auth: Option<crate::auth::Link>) -> Harn
 		reader: Reader::new(crate::transport::boxed::RecvStream::new(PendingRecv), version),
 	};
 	let task = kio::clock::sim::spawn(async move {
-		let mut announced = consumer.routes();
+		let mut announced = origin::Feed::alone(&consumer);
 		let self_origin = crate::Hop::from(consumer.node());
 		TestPublisher::run_announce(&mut stream, &consumer, &mut announced, self_origin, version, auth).await
 	});
@@ -1004,7 +1004,7 @@ async fn excluded_routes_are_filtered() {
 		reader: Reader::new(crate::transport::boxed::RecvStream::new(PendingRecv), VERSION),
 	};
 	let task = kio::clock::sim::spawn(async move {
-		let mut announced = consumer.routes();
+		let mut announced = origin::Feed::alone(&consumer);
 		let self_origin = crate::Hop::from(consumer.node());
 		TestPublisher::run_announce(&mut stream, &consumer, &mut announced, self_origin, VERSION, None).await
 	});

@@ -139,6 +139,12 @@ name = "synced"
 harness = false
 required-features = ["_fuzz"]
 
+# Reaches the crate-private shared announce cursors through the `fuzz` module.
+[[bench]]
+name = "feeds"
+harness = false
+required-features = ["_fuzz"]
+
 # Reaches the crate-private session interests through the `fuzz` module.
 [[bench]]
 name = "interests"
