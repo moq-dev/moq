@@ -155,7 +155,7 @@ async fn play(session: &mut Session, media: &[Media], mut ops: &[u8]) {
 }
 
 /// `unix` microseconds as an NTP timestamp (Q32.32 seconds since 1900).
-fn ntp(unix: i128) -> u64 {
+pub(super) fn ntp(unix: i128) -> u64 {
 	let secs = (unix.div_euclid(1_000_000) + NTP_UNIX) as u64;
 	let frac = ((unix.rem_euclid(1_000_000) as u64) << 32).div_ceil(1_000_000);
 	(secs << 32) | frac

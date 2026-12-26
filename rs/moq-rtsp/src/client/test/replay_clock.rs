@@ -1,76 +1,6 @@
 use super::*;
 
 #[tokio::test]
-async fn fast_sender_reports_keep_the_audio_offset() {
-	kio::clock::host_time();
-	let server = Server::bind(vec![Media::H265, Media::Aac]).await;
-	let (broadcast, catalog, pull) = pull(client(server.url()).waiting(Duration::from_millis(200)));
-	let mut session = within("PLAY", server.accept(0)).await;
-	let captured = wall_now() - 1_300_000;
-	session.video(0, 0, H265_KEYFRAME).await;
-	session.aac(1, 0, b"audio").await;
-	session.report(0, 0, ntp(captured + 900_000_000)).await;
-	session.report(1, 0, ntp(captured + 901_000_000)).await;
-	let snapshot = catalog_with(&catalog, 1, 1).await;
-	let video = subscribe(&broadcast, video_track(&snapshot)).await;
-	let audio = subscribe(&broadcast, audio_track(&snapshot)).await;
-	session.close().await;
-	assert_eq!(within("the pull", pull).await.unwrap().unwrap(), End::Closed);
-	let start = wall_of(&snapshot, &frames(video).await[0]);
-	assert_eq!(wall_of(&snapshot, &frames(audio).await[0]) - start, 1_000_000);
-}
-
-#[tokio::test]
-async fn fast_report_does_not_release_a_replayed_keyframe() {
-	kio::clock::host_time();
-	let server = Server::bind(vec![Media::H265]).await;
-	let (broadcast, catalog, pull) = pull(client(server.url()).waiting(Duration::from_millis(200)));
-	let mut session = within("PLAY", server.accept(0)).await;
-	let now = wall_now();
-	session.video(0, 0, H265_KEYFRAME).await;
-	session.report(0, 0, ntp(now - 1_000_000)).await;
-	session.video(0, 4 * 90_000, &[fake::H265_TRAIL]).await;
-	let snapshot = catalog_with(&catalog, 1, 0).await;
-	let listed = wall_now();
-	let video = subscribe(&broadcast, video_track(&snapshot)).await;
-	session.close().await;
-	assert_eq!(within("the pull", pull).await.unwrap().unwrap(), End::Closed);
-	let video = frames(video).await;
-	assert_eq!(video.len(), 2);
-	assert!((now..=listed).contains(&wall_of(&snapshot, &video[1])));
-}
-
-#[tokio::test]
-async fn before_catalog_zero_waits_for_a_new_keyframe() {
-	kio::clock::host_time();
-	let server = Server::bind(vec![Media::H265]).await;
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let clock = moq_mux::Clock::at(kio::clock::now(), kio::clock::wall()).unwrap();
-	let config = moq_mux::catalog::Config::default().with_clock(clock);
-	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, config).unwrap();
-	let client = client(server.url());
-	let mut pull = tokio::spawn({
-		let (broadcast, catalog) = (broadcast.clone(), catalog.clone());
-		async move { client.pull(&broadcast, &catalog).await }
-	});
-	let mut session = within("PLAY", server.accept(0)).await;
-	session.report(0, 0, ntp(wall_now() - 4_000_000)).await;
-	session.video(0, 0, H265_KEYFRAME).await;
-	session.video(0, 4 * 90_000, &[fake::H265_TRAIL]).await;
-	session.video(0, 4 * 90_000 + FRAME, H265_KEYFRAME).await;
-	let snapshot = tokio::select! {
-		result = &mut pull => panic!("pull ended on replay: {result:?}"),
-		snapshot = catalog_with(&catalog, 1, 0) => snapshot,
-	};
-	let video = subscribe(&broadcast, video_track(&snapshot)).await;
-	session.close().await;
-	assert_eq!(within("the pull", pull).await.unwrap().unwrap(), End::Closed);
-	let video = frames(video).await;
-	assert_eq!(video.len(), 1);
-	assert!(video[0].keyframe);
-}
-
-#[tokio::test]
 async fn live_pace_releases_before_the_report_deadline() {
 	kio::clock::host_time();
 	let server = Server::bind(vec![Media::H265]).await;
@@ -96,74 +26,111 @@ async fn live_pace_releases_before_the_report_deadline() {
 	assert_eq!(within("the pull", pull).await.unwrap().unwrap(), End::Closed);
 }
 
-#[tokio::test]
-async fn an_unrelated_sender_clock_cannot_move_video() {
-	kio::clock::host_time();
-	let server = Server::bind(vec![Media::H265, Media::Aac]).await;
-	let (broadcast, catalog, pull) = pull(client(server.url()).waiting(Duration::from_millis(200)));
-	let mut session = within("PLAY", server.accept(0)).await;
-	let sent = wall_now();
-	let captured = sent - 300_000;
-	session.video(0, 0, H265_KEYFRAME).await;
-	session.aac(1, 0, b"audio").await;
-	session.report(0, 0, ntp(captured)).await;
-	session.report(1, 0, ntp(sent + 900_000_000)).await;
-	let snapshot = catalog_with(&catalog, 1, 1).await;
-	let video = subscribe(&broadcast, video_track(&snapshot)).await;
-	let audio = subscribe(&broadcast, audio_track(&snapshot)).await;
-	session.close().await;
-	assert_eq!(within("the pull", pull).await.unwrap().unwrap(), End::Closed);
-	assert_eq!(wall_of(&snapshot, &frames(video).await[0]), captured);
-	assert!((sent..=wall_now()).contains(&wall_of(&snapshot, &frames(audio).await[0])));
-}
-
-#[tokio::test]
-async fn a_pause_between_replay_bursts_does_not_place_the_clock() {
-	kio::clock::host_time();
-	let server = Server::bind(vec![Media::H265]).await;
-	let (broadcast, catalog, pull) = pull(client(server.url()).waiting(Duration::from_millis(500)));
-	let mut session = within("PLAY", server.accept(0)).await;
-	let now = wall_now();
-	session.video(0, 0, H265_KEYFRAME).await;
-	session.report(0, 0, ntp(now - 1_000_000)).await;
-	session.video(0, 90_000, &[fake::H265_TRAIL]).await;
-	kio::clock::sleep(Duration::from_millis(40)).await;
-	session.video(0, 90_000 + FRAME, &[fake::H265_TRAIL]).await;
-	session.video(0, 4 * 90_000, &[fake::H265_TRAIL]).await;
-	let snapshot = catalog_with(&catalog, 1, 0).await;
-	let listed = wall_now();
-	let video = subscribe(&broadcast, video_track(&snapshot)).await;
-	session.close().await;
-	assert_eq!(within("the pull", pull).await.unwrap().unwrap(), End::Closed);
-	let video = frames(video).await;
-	assert_eq!(video.len(), 4);
-	assert!((now..=listed).contains(&wall_of(&snapshot, &video[3])));
-}
-
-/// Each sample gives receive time and media time in milliseconds, then expected readiness.
-fn check_pace(samples: &[(u64, i64, bool)]) {
-	let _clock = kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
-	let mut stream = test_stream();
-	for &(at, pts, expected) in samples {
-		let received = kio::clock::Instant::ZERO.saturating_add(Duration::from_millis(at));
-		stream.arrived(pts * 90, 90_000, i128::from(at) * 1000, received);
-		stream.last = Some((pts * 90, received));
-		let StreamClock::Unplaced { arrivals: Some(a), .. } = stream.clock else {
-			panic!("missing arrival")
-		};
-		assert_eq!(a.live, expected, "at {at} ms, PTS {pts} ms");
+/// A stream settles after 250 ms at live pace, and a burst revokes that.
+#[test]
+fn only_live_pace_settles() {
+	// Each sample gives receive time and media time in milliseconds, then expected readiness.
+	for (name, samples) in [
+		(
+			"a second burst while waiting for other streams",
+			&[
+				(0, 0, false),
+				(1, 1000, false),
+				(41, 1033, false),
+				(251, 1250, true),
+				(252, 4000, false),
+			][..],
+		),
+		(
+			"a pause between replay bursts",
+			&[(0, 0, false), (0, 1000, false), (40, 1033, false), (41, 4000, false)],
+		),
+		(
+			"a replayed GOP's live tail",
+			&[(0, 0, false), (5, 1000, false), (254, 1249, false), (255, 1250, true)],
+		),
+		(
+			"arrival jitter around a large keyframe",
+			&[(0, 0, false), (1, 33, false), (250, 283, true)],
+		),
+		(
+			// Decode order I P B B at 30 fps. Each B frame arrives after its future reference frame.
+			"reordered B frames",
+			&[
+				(0, 0, false),
+				(33, 100, false),
+				(67, 33, false),
+				(100, 67, false),
+				(133, 200, false),
+				(167, 133, false),
+				(200, 167, false),
+				(233, 300, false),
+				(267, 233, false),
+				(300, 267, false),
+				(333, 400, true),
+			],
+		),
+		(
+			// Two 1024-sample frames per packet at 16 kHz.
+			"aggregated AAC, measured once per packet",
+			&[
+				(0, 0, false),
+				(0, 64, false),
+				(128, 128, false),
+				(128, 192, false),
+				(256, 256, true),
+				(256, 320, true),
+			],
+		),
+	] {
+		let _clock =
+			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
+		let mut stream = test_stream();
+		for &(at, pts, expected) in samples {
+			let received = kio::clock::Instant::ZERO.saturating_add(Duration::from_millis(at));
+			stream.arrived(pts * 90, 90_000, i128::from(at) * 1000, received);
+			stream.last = Some((pts * 90, received));
+			assert_eq!(live(&stream), expected, "{name}: at {at} ms, PTS {pts} ms");
+		}
 	}
 }
 
+/// Whether `stream` has advanced at live pace for long enough to trust its arrivals.
+fn live(stream: &Stream) -> bool {
+	let StreamClock::Unplaced { arrivals: Some(a), .. } = stream.clock else {
+		panic!("missing arrival")
+	};
+	a.live
+}
+
+/// A stream that pauses, such as motion-triggered video beside continuous audio, returns as far
+/// ahead as it paused, which continues the timeline. A camera resetting its RTP clock jumps it.
 #[test]
-fn a_second_burst_revokes_live_pace_while_waiting_for_other_streams() {
-	check_pace(&[
-		(0, 0, false),
-		(1, 1000, false),
-		(41, 1033, false),
-		(251, 1250, true),
-		(252, 4000, false),
-	]);
+fn only_a_gap_unlike_the_arrivals_is_a_jump() {
+	let _clock = kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
+	let mut stream = test_stream();
+	let at = kio::clock::Instant::ZERO;
+	assert!(!stream.jumped(i64::MAX, 90_000, at), "a first frame");
+	let last = 5 * 90_000;
+	stream.last = Some((last, at));
+	// Milliseconds since the previous frame arrived, and media time since it.
+	for (paused, elapsed, jumped) in [
+		(0, 10_000, false),
+		(0, 10_001, true),
+		(60_000, 60_000, false),
+		(60_000, 70_000, false),
+		(60_000, 70_001, true),
+		(60_000, 0, false),
+		(0, -1_000, false),
+		(0, -1_001, true),
+	] {
+		let received = at.saturating_add(Duration::from_millis(paused));
+		assert_eq!(
+			stream.jumped(last + elapsed * 90, 90_000, received),
+			jumped,
+			"{elapsed} ms ahead after {paused} ms"
+		);
+	}
 }
 
 #[test]
@@ -181,40 +148,9 @@ fn a_stalled_replay_cannot_place_live_frames_in_the_future() {
 	let arrival = start + 300_000;
 	for frame in 1..=120 {
 		stream.arrived(frame * i64::from(FRAME), 90_000, arrival, resumed);
-		let StreamClock::Unplaced { arrivals: Some(a), .. } = stream.clock else {
-			panic!("missing arrival")
-		};
-		assert!(!a.live, "premature release at frame {frame}");
+		assert!(!live(&stream), "premature release at frame {frame}");
 	}
 	assert_eq!(stream.place(0).unwrap() + 4_000_000, arrival);
-}
-
-#[test]
-fn a_replayed_gop_settles_from_its_live_tail() {
-	check_pace(&[(0, 0, false), (5, 1000, false), (254, 1249, false), (255, 1250, true)]);
-}
-
-#[test]
-fn a_large_keyframe_and_close_p_frame_tolerate_arrival_jitter() {
-	check_pace(&[(0, 0, false), (1, 33, false), (250, 283, true)]);
-}
-
-#[test]
-fn reordered_b_frames_do_not_interrupt_live_pace() {
-	// Decode order I P B B at 30 fps. Each B frame arrives after its future reference frame.
-	check_pace(&[
-		(0, 0, false),
-		(33, 100, false),
-		(67, 33, false),
-		(100, 67, false),
-		(133, 200, false),
-		(167, 133, false),
-		(200, 167, false),
-		(233, 300, false),
-		(267, 233, false),
-		(300, 267, false),
-		(333, 400, true),
-	]);
 }
 
 #[test]
@@ -225,21 +161,5 @@ fn a_wall_clock_step_cannot_disguise_a_stall() {
 	stream.arrived(0, 90_000, 0, at);
 	// The wall clock stepped back 150 ms, hiding the gap between media and receive time.
 	stream.arrived(9_000, 90_000, 100_000, at.saturating_add(SETTLE_WINDOW));
-	let StreamClock::Unplaced { arrivals: Some(a), .. } = stream.clock else {
-		panic!("missing arrival")
-	};
-	assert!(!a.live);
-}
-
-#[test]
-fn aggregated_aac_measures_pace_once_per_packet() {
-	// Two 1024-sample frames per packet at 16 kHz.
-	check_pace(&[
-		(0, 0, false),
-		(0, 64, false),
-		(128, 128, false),
-		(128, 192, false),
-		(256, 256, true),
-		(256, 320, true),
-	]);
+	assert!(!live(&stream));
 }

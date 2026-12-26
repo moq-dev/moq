@@ -151,8 +151,6 @@ pub struct Client {
 	timeout: std::time::Duration,
 	/// [`Config::keyframe_timeout`].
 	keyframe_timeout: std::time::Duration,
-	/// [`MAX_FORWARD`], shortened by tests.
-	max_forward: std::time::Duration,
 	/// [`REPORT_INTERVAL`], shortened by tests.
 	report_wait: std::time::Duration,
 }
@@ -200,7 +198,6 @@ impl Client {
 			on_demand,
 			timeout,
 			keyframe_timeout,
-			max_forward: MAX_FORWARD,
 			report_wait: REPORT_INTERVAL,
 		})
 	}
@@ -699,12 +696,12 @@ impl Stream {
 
 	/// Whether a frame `elapsed` units of `rate` Hz in, which arrived at `received`, landed too far
 	/// from the stream's previous frame: a camera resetting its RTP clock.
-	fn jumped(&self, elapsed: i64, rate: u32, received: kio::clock::Instant, max_forward: std::time::Duration) -> bool {
+	fn jumped(&self, elapsed: i64, rate: u32, received: kio::clock::Instant) -> bool {
 		let Some((last, arrived)) = self.last else {
 			return false;
 		};
 		let delta = i128::from(elapsed) - i128::from(last);
-		let slack = max_forward + received.saturating_duration_since(arrived);
+		let slack = MAX_FORWARD + received.saturating_duration_since(arrived);
 		let forward = slack.as_micros() as i128 * i128::from(rate) / 1_000_000;
 		delta < -backward(rate) || delta > forward
 	}
@@ -802,8 +799,6 @@ struct Ingest {
 	video: bool,
 	/// Whether any video stream published its first keyframe.
 	started: bool,
-	/// [`MAX_FORWARD`], or a test's override.
-	max_forward: std::time::Duration,
 	/// Every stream's timestamp base, so the session shifts onto the catalog's clock by one offset.
 	timebase: moq_mux::catalog::Timebase,
 	catalog: moq_mux::catalog::Producer,
@@ -1004,7 +999,6 @@ impl Ingest {
 			streams: Vec::new(),
 			video: tracks.iter().any(|track| !matches!(track.kind, Kind::Aac(_))),
 			started: false,
-			max_forward: client.max_forward,
 			timebase: catalog.timebase(),
 			catalog: catalog.clone(),
 			timing: Timing::waiting(catalog, client.report_wait),
@@ -1093,7 +1087,7 @@ impl Ingest {
 					let (elapsed, rate) = (timestamp.elapsed(), timestamp.clock_rate().get());
 					// Checked as each frame arrives, held or not, so a reset during a report wait
 					// neither evicts what was held nor moves the stream's placement.
-					if stream.jumped(elapsed, rate, received, self.max_forward) {
+					if stream.jumped(elapsed, rate, received) {
 						// What came before the jump still publishes.
 						self.expire(true)?;
 						return Ok(Some(Jump));
