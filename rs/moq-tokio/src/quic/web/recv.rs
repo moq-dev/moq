@@ -10,7 +10,7 @@ use std::{
 use bytes::{BufMut, Bytes};
 
 use crate::quic::driver::recv;
-use crate::quic::web::CloseReason;
+use crate::quic::web::{CloseReason, Handles};
 
 /// A stream that can be used to receive bytes. See [`crate::quic::driver::recv::Stream`].
 ///
@@ -19,16 +19,16 @@ use crate::quic::web::CloseReason;
 pub struct Stream {
 	/// Taken when moq-net stops through its mutable poll trait.
 	inner: Option<recv::Stream>,
-	close: Arc<CloseReason>,
+	handles: Arc<Handles>,
 	id: crate::quic::driver::stream::Id,
 }
 
 impl Stream {
-	pub(crate) fn new(stream: recv::Stream, close: Arc<CloseReason>) -> Self {
+	pub(super) fn new(stream: recv::Stream, handles: Arc<Handles>) -> Self {
 		Self {
 			id: stream.id(),
 			inner: Some(stream),
-			close,
+			handles,
 		}
 	}
 
@@ -38,7 +38,7 @@ impl Stream {
 
 	/// Lease the stream's unreleased bytes. See [`recv::Stream::poll_lease`].
 	pub fn poll_lease(&mut self, waiter: &kio::Waiter, want: usize) -> Poll<Result<recv::Lease<'_>, Error>> {
-		let close = &self.close;
+		let close = &self.handles.close;
 		match &mut self.inner {
 			Some(inner) => match inner.poll_lease(waiter, want) {
 				Poll::Ready(Ok(lease)) => Poll::Ready(Ok(lease)),
@@ -53,7 +53,7 @@ impl Stream {
 	/// without reading it; pending for good once every byte was read. See
 	/// [`recv::Stream::received_reset`].
 	pub fn poll_reset(&mut self, waiter: &kio::Waiter) -> Poll<Error> {
-		let close = &self.close;
+		let close = &self.handles.close;
 		let Some(inner) = &mut self.inner else {
 			return Poll::Ready(Error::ClosedStream);
 		};
@@ -83,7 +83,7 @@ impl Stream {
 	/// space with HTTP/3. A raw QUIC session sends the code as is. Does nothing once stopped.
 	fn stop_mut(&mut self, code: u32) {
 		if let Some(inner) = self.inner.take() {
-			inner.stop(self.close.encode_stream_code(code));
+			inner.stop(self.handles.close.encode_stream_code(code));
 		}
 	}
 
@@ -95,7 +95,7 @@ impl Stream {
 	/// Resolves once the stream ends after its bytes are read, the peer resets it, or the session closes.
 	#[kio::wrapper]
 	pub fn poll_closed(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
-		let close = &self.close;
+		let close = &self.handles.close;
 		let Some(inner) = &mut self.inner else {
 			return Poll::Ready(Ok(()));
 		};
@@ -108,7 +108,7 @@ impl Stream {
 
 	/// Poll for some bytes without retaining the destination buffer.
 	pub fn poll_read(&mut self, waiter: &kio::Waiter, mut buf: &mut [u8]) -> Poll<Result<Option<usize>, Error>> {
-		let close = self.close.clone();
+		let close = self.handles.close.clone();
 		match ready!(self.inner()?.poll_read_buf(waiter, &mut buf)) {
 			Ok(n) => Poll::Ready(Ok(n)),
 			Err(err) => poll_error(&close, waiter, err).map(Err),
@@ -119,7 +119,7 @@ impl Stream {
 	pub async fn read(&mut self, buf: &mut impl BufMut) -> Result<Option<usize>, Error> {
 		match self.inner()?.read(buf).await {
 			Ok(res) => Ok(res),
-			Err(e) => Err(error(&self.close, e).await),
+			Err(e) => Err(error(&self.handles.close, e).await),
 		}
 	}
 
@@ -127,7 +127,7 @@ impl Stream {
 	pub async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), Error> {
 		match self.inner()?.read_exact(buf).await {
 			Ok(res) => Ok(res),
-			Err(e) => Err(error(&self.close, e).await),
+			Err(e) => Err(error(&self.handles.close, e).await),
 		}
 	}
 
@@ -135,7 +135,7 @@ impl Stream {
 	pub async fn read_chunk(&mut self, max: usize) -> Result<Option<Bytes>, Error> {
 		match self.inner()?.read_chunk(max).await {
 			Ok(res) => Ok(res),
-			Err(e) => Err(error(&self.close, e).await),
+			Err(e) => Err(error(&self.handles.close, e).await),
 		}
 	}
 
@@ -143,7 +143,7 @@ impl Stream {
 	pub async fn read_to_end(&mut self, limit: usize) -> Result<Vec<u8>, Error> {
 		match self.inner()?.read_to_end(limit).await {
 			Ok(res) => Ok(res),
-			Err(e) => Err(error(&self.close, e).await),
+			Err(e) => Err(error(&self.handles.close, e).await),
 		}
 	}
 
@@ -158,11 +158,11 @@ impl Stream {
 		};
 		match inner.received_reset().await {
 			Ok(None) => Ok(None),
-			Ok(Some(code)) => match error(&self.close, recv::Error::Reset(code)).await {
+			Ok(Some(code)) => match error(&self.handles.close, recv::Error::Reset(code)).await {
 				Error::Reset(code) => Ok(Some(code)),
 				err => Err(err),
 			},
-			Err(err) => Err(error(&self.close, err).await),
+			Err(err) => Err(error(&self.handles.close, err).await),
 		}
 	}
 
@@ -207,7 +207,7 @@ impl Drop for Stream {
 		// Chosen at drop, since the session may have closed since the stream opened. The
 		// driver's raw 0 is outside the HTTP/3 range, so a WebTransport peer can't decode it.
 		if let Some(inner) = &mut self.inner {
-			inner.set_drop_stop(self.close.encode_stream_code(0));
+			inner.set_drop_stop(self.handles.close.encode_stream_code(0));
 		}
 	}
 }
