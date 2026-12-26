@@ -21,6 +21,7 @@ def dispatch_env(**overrides):
     for key in (
         "CI_STRICT",
         "IN_MOQ_DEV_SHELL",
+        "IN_MOQ_NARROW_SHELL",
         "ALLOW_HOST_TOOLCHAIN",
         "CHECK_JOBS",
         "CHECK_MODULES",

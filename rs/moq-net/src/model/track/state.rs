@@ -164,6 +164,9 @@ pub(super) struct Drifting {
 	/// The highest key the verdict read, `None` when nothing above it bounds the search, so a
 	/// group landing anywhere above can move it.
 	pub(super) read: Option<u64>,
+	/// The group above whose start bounds the key's reach, `None` with an end of its own or none.
+	/// The keys at or past it have another.
+	pub(super) reach: Option<u64>,
 	pub(super) own_end: bool,
 }
 

@@ -8,17 +8,21 @@ Non-goals: graduating `js/net`, `moq-net`, `moq-mux`, or `kuic` in `0.23`, chang
 
 ## Plan
 
-This `[XL]` epic commits `0.23` to graduating `auth` only from `kixel-ai/rattle2` (retiring `rust2-wasm`), accepting the 107.8 kB gzipped JS auth bundle unconditionally and allowing public Rust API changes in `0.23` where the generated core prefers them. It splits into four sequential quests:
+This `[XL]` epic commits `0.23` to graduating `auth` only from `kixel-ai/rattle2` (retiring `rust2-wasm`), accepting the 107.8 kB gzipped JS auth bundle unconditionally and allowing public Rust API changes in `0.23` where the generated core prefers them.
 
-1. Wire standalone `snek`, `https://mir.moq.dev` unauthenticated HTTPS MIR fetches, and x86-64 Linux proof/upload verification into `flake.nix`, `sh/dispatch.sh`, and CI.
-2. Move `kio`, `paths`, and `kixel_net` Rattle foundation crates into `rattle/` so `moq` owns them canonically (with `record` supplied built-in by standalone `snek`).
-3. Move `moq_auth` into `rattle/moq_auth`, cut `rs/moq-auth` over via a std-only zero-`build-dep` `build.rs`, and wire publish-time `.rs` materialization (`snek rs materialize`) into `crates.io` releases.
-4. Cut `js/auth` (`@moq/auth`) over via `snek js` with self-contained npm packaging, closing [#13783](https://github.com/moq-dev/moq/issues/13783).
+Decided 2026-12-26 (maintainer):
+- ✅ Move the two non-breaking setup quests (`toolchain-and-ci.md` and `foundation-crates.md`, both `Public API: none. Wire: none.`) into [Prepare standalone snek toolchain and Rattle foundation crates](/quest/0.22.x/moq-auth-rattle/README.md) so `0.22.x` can execute them as soon as upstream `rattle2`/`kodecs` waits clear, keeping the `0.23`-breaking cutovers here (rejected: parking all four quests behind `phase = "breaking"`).
 
-Every graduated package documents the explicit trust boundary: Rattle proves the MIR (64-bit `core`/`alloc`), while `mir2rs`, `mir2js` (or the selected web backend), `rustc`, JS runtimes, and downstream tests are tested only.
+Remaining `0.23` breaking cutovers (after [Prepare standalone snek toolchain and Rattle foundation crates](/quest/0.22.x/moq-auth-rattle/README.md)):
+
+1. Move `moq_auth` into `rattle/moq_auth`, cut `rs/moq-auth` over via a std-only zero-`build-dep` `build.rs`, and wire publish-time `.rs` materialization (`snek rs materialize`) into `crates.io` releases.
+2. Cut `js/auth` (`@moq/auth`) over via `rattle2`'s WasmGC web backend (`quest/m14/web-cores.md`, replacing retired `snek js` / `mir2js` removed in `b5e988b06`; `js-cutover.md` is held on a `Maintainer:` re-plan once `web-cores.md` lands) with self-contained npm packaging, closing [#13783](https://github.com/moq-dev/moq/issues/13783).
+
+Every graduated package documents the explicit trust boundary: Rattle proves the MIR (64-bit `core`/`alloc`), while `mir2rs`, the selected `rattle2` web backend (WasmGC via `web-cores`; `mir2js` was removed in `b5e988b06`), `rustc`, JS/Wasm runtimes, and downstream tests are tested only.
 
 ## Related
 
+- [Prepare standalone snek toolchain and Rattle foundation crates](/quest/0.22.x/moq-auth-rattle/README.md) - non-breaking `0.22.x` prerequisites (`toolchain-and-ci.md` and `foundation-crates.md`)
 - [Graduate moq_auth from rattle2 as native Rattle](https://github.com/moq-dev/moq/issues/13783) - parent tracking issue (closed by the final quest in this epic)
 - [Retire rust2-wasm and commit 0.23 rattle2 graduation to auth](https://github.com/moq-dev/moq/issues/13782) - `0.23` `rattle2` cutover scope decision
 - [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](https://github.com/moq-dev/kodecs/issues/539) - Vertical Slice #1 proving standalone `snek` + `crates.io` materialization ahead of `moq_auth`

@@ -164,8 +164,9 @@ for row in "${ROWS[@]}"; do
             rtmp="$LISTEN"
             serve "$row" import "$row.hang" import rtmp --listen "$rtmp"
             listener whep
-            # Serving the source's path covers the transcode beneath it and the video it references.
-            serve "$row" export "$row.hang" export webrtc --listen "$LISTEN" --udp-bind 127.0.0.1:0 --cors-origin "$RELAY"
+            # Serve the transcode output. Its catalog can still reference the source through the
+            # gateway's wider reference origin, while the HTTP endpoint stays exact-path scoped.
+            serve "$row" export "$output" export webrtc --listen "$LISTEN" --udp-bind 127.0.0.1:0 --cors-origin "$RELAY"
             bound "$rtmp"
             bound "$LISTEN"
             harness_spawn "$row-play" "$HARNESS_RUN/$row-play.log" play "$row.flv" -f flv "rtmp://$rtmp/live/clip"
@@ -177,7 +178,7 @@ for row in "${ROWS[@]}"; do
             whip="$LISTEN"
             serve "$row" import "$row.hang" import webrtc --listen "$whip" --udp-bind 127.0.0.1:0
             listener hls
-            serve "$row" export "$row.hang" export hls --hls-listen "$LISTEN"
+            serve "$row" export "$output" export hls --hls-listen "$LISTEN"
             bound "$whip"
             harness_spawn "$row-play" "$HARNESS_RUN/$row-play.log" play "$row.mkv" -f whip "http://$whip/$row.hang"
             capture=(capture_hls "$row" "http://$LISTEN/$output/master.m3u8")

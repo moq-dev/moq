@@ -87,11 +87,37 @@ async fn a_group_no_longer_held_is_not_counted() {
 	}
 	let continued = join(1, 8, 15, &[10, 30, 40]).unwrap();
 	assert_eq!(continued.wire, lite::Continues { id: 0, from: 21 });
-	assert_eq!(continued.arrived, [(30, 0), (40, 0)]);
+	assert_eq!(continued.arrived, [(30, 0, 0), (40, 0, 0)]);
 	// Each counts what the other's streams bring from then on.
 	assert_eq!(handovers.arrive(&group(0, 50)), [(1, 0)]);
 	assert_eq!(handovers.arrive(&group(0, 20)), [], "asked for again");
 	assert_eq!(handovers.arrive(&group(1, 60)), [(0, 0)]);
+}
+
+/// A live replacement continues a group held by an earlier link even when the latest link
+/// has only lent that group's stream and has not received a copy yet.
+#[kio::test]
+async fn a_live_replacement_continues_an_in_flight_group_from_any_predecessor() {
+	let subscriber = session(true);
+	let handovers = &subscriber.handovers;
+	let held = |id, key, _| id == 0 && key == 117;
+	let serve = |node| by_way_of(&subscriber, Some(node));
+
+	assert!(
+		handovers
+			.join(&serve(7), 0, 117, &[lite::Range::OPEN], |_, _, _| false)
+			.is_none()
+	);
+	assert_eq!(handovers.arrive(&group(0, 117)), []);
+	assert_eq!(
+		handovers
+			.join(&serve(8), 1, 117, &[lite::Range::OPEN], held)
+			.unwrap()
+			.wire,
+		lite::Continues { id: 0, from: 117 }
+	);
+	let continued = handovers.join(&serve(9), 2, 117, &[lite::Range::OPEN], held).unwrap();
+	assert_eq!(continued.wire, lite::Continues { id: 1, from: 117 });
 }
 
 /// A stream starting partway into a group counts only where the group is wanted from there.

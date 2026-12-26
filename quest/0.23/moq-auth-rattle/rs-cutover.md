@@ -35,11 +35,11 @@ Public API: potentially breaking in `rs/moq-auth` (`0.23`, allowed per [#13783](
 
 ## Waiting
 
-- kixel-ai/rattle2: cached `snek rs emit`, std-only `build.rs` contract, `snek rs materialize`, and `snek rs verify-package` ship (`quest/m9/graduate/crates-io-materialize.md`). Check that the pinned `snek` revision provides `snek rs materialize` and `snek rs verify-package`.
+- kixel-ai/rattle2: cut over MIR storage to `https://mir.moq.dev` (`quest/m9/graduate/r2-bucket-cutover.md`) and publish a `snek-v*` release (`quest/m9/graduate/crates-io-materialize.md` has already landed on `kixel-ai/rattle2` `main`). Check that `quest/m9/graduate/r2-bucket-cutover.md` is deleted on `kixel-ai/rattle2` `main` and a `snek-v*` release tag is published.
 
 ## Required
 
-- [Move kio, paths, and kixel_net Rattle foundation crates into moq](/quest/0.23/moq-auth-rattle/foundation-crates.md) - provides `rattle/{kio,paths,kixel_net}` that `rattle/moq_auth` depends on
+- [Move kio, paths, and kixel_net Rattle foundation crates into moq](/quest/0.22.x/moq-auth-rattle/foundation-crates.md) - provides `rattle/{kio,paths,kixel_net}` that `rattle/moq_auth` depends on
 - [Spike: Split moq-auth Key into SigningKey / VerifyingKey / VerifyingSet and fold Request::detail into Event::End](/quest/0.23/auth-signing-verifying-keys-spike.md) - settles `0.23` `moq-auth` key and request API shape before cutover
 - [Add ML-DSA JWS signing to moq-auth in Rust and JS](/quest/0.23/auth-ml-dsa.md) - settles `0.23` `moq-auth` crypto/key surface before cutover
 

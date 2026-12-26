@@ -101,12 +101,18 @@ impl TrackState {
 			.range(..key)
 			.next_back()
 			.map_or(0, |(&below, _)| below + 1);
-		if let Some(stamp) = self.started_at(slot) {
+		if let Some(at) = self.started_at(slot) {
 			self.data
 				.stamps
 				.get_mut()
 				.unwrap_or_else(PoisonError::into_inner)
-				.insert(key, stamp);
+				.insert(
+					key,
+					Stamp {
+						at: at.value(),
+						from: StampFrom::Departed,
+					},
+				);
 			self.trim_stamps(key);
 		}
 		if self.data.eviction.departed.range(below..key).next().is_none() {
@@ -118,7 +124,9 @@ impl TrackState {
 		}
 	}
 
-	/// Removing a slot joins its two gaps. Keep only the lowest stamp in the joined gap.
+	/// Removing a slot joins its two gaps. Keep only the joined gap's lowest live departure, and the
+	/// lowest fetched stamp below it: that one bounds the group under the gap, while the keys between
+	/// the two are judged by the departure.
 	pub(super) fn trim_stamps(&mut self, key: u64) {
 		let state = &mut **self;
 		let c = &mut state.data;
@@ -129,9 +137,20 @@ impl TrackState {
 			.next()
 			.map_or(Bound::Unbounded, |(&k, _)| Bound::Excluded(k));
 		let stamps = c.stamps.get_mut().unwrap_or_else(PoisonError::into_inner);
-		while let Some((&extra, _)) = stamps.range((Bound::Included(lo), hi)).nth(1) {
-			stamps.remove(&extra);
-			state.cache.record_change(extra);
+		let (mut fetched, mut departed) = (false, false);
+		let mut extra = Vec::new();
+		for (&at, stamp) in stamps.range((Bound::Included(lo), hi)) {
+			let seen = match stamp.from {
+				StampFrom::Fetched => &mut fetched,
+				StampFrom::Held | StampFrom::Departed => &mut departed,
+			};
+			if std::mem::replace(seen, true) || (stamp.from == StampFrom::Fetched && departed) {
+				extra.push(at);
+			}
+		}
+		for at in extra {
+			stamps.remove(&at);
+			state.cache.record_change(at);
 		}
 	}
 
@@ -196,9 +215,9 @@ impl TrackState {
 			})
 	}
 	/// The live edge a subscription served `servable` measures drift against: the
-	/// highest-key group in it that has presented a frame, or `None` while nothing
-	/// stamped is servable (an unstamped track drives no media-time expiry; the wall
-	/// clock alone judges it).
+	/// highest-key group in it that has presented a frame, or the largest group upstream
+	/// reported while that is newer, or `None` while nothing stamped is servable (an
+	/// unstamped track drives no media-time expiry; the wall clock alone judges it).
 	///
 	/// One scan answers a whole poll. The highest-key edge in range is above
 	/// every candidate below it and above none at or past it. Recomputing per candidate
@@ -212,6 +231,16 @@ impl TrackState {
 	pub(in crate::model::track) fn live_edge(&self, servable: &Servable) -> Option<PresentationEdge> {
 		// A scale-less track's groups start at no time, so none is an edge: skip the scan.
 		self.timescale()?;
+		// A cold copy filled oldest first holds nothing near the edge its upstream already named.
+		match (self.held_edge(servable), self.reported_edge(servable)) {
+			(Some(held), Some(reported)) if held.timestamp < reported.timestamp => Some(reported),
+			(held, reported) => held.or(reported),
+		}
+	}
+
+	/// The highest-key group in `servable` that has presented a frame here.
+	pub(in crate::model::track) fn held_edge(&self, servable: &Servable) -> Option<PresentationEdge> {
+		self.timescale()?;
 		self.find_servable(servable, 0, true, |slot| {
 			if !slot.is_shown() {
 				return None;
@@ -221,9 +250,27 @@ impl TrackState {
 			let timestamp = self.started_at(slot)?;
 			Some(PresentationEdge {
 				key: slot.group.start,
-				stamp: slot.stamp,
+				from: EdgeFrom::Held(slot.stamp),
 				timestamp: slot.latest().unwrap_or(timestamp),
 			})
+		})
+	}
+
+	/// The largest group in `servable` that the upstream of a received copy reported, starting at
+	/// its key, or `None` where keys say nothing of time or it was skipped since.
+	pub(in crate::model::track) fn reported_edge(&self, servable: &Servable) -> Option<PresentationEdge> {
+		let upstream = &self.data.upstream;
+		if upstream.starts_at_keys || !upstream.anchors.received() {
+			return None;
+		}
+		let key = self.cache.reported_largest()?.group;
+		if !servable.contains(key) || upstream.skipped_largest == Some(key) || self.skipped(key) {
+			return None;
+		}
+		Some(PresentationEdge {
+			key,
+			from: EdgeFrom::Reported,
+			timestamp: self.presented(key)?,
 		})
 	}
 
@@ -328,12 +375,17 @@ impl TrackState {
 		}
 	}
 
-	/// Whether `key` still holds the servable incarnation `stamp`.
-	pub(in crate::model::track) fn holds(&self, key: u64, stamp: u32) -> bool {
-		self.data
-			.lookup
-			.get(&key)
-			.is_some_and(|slot| slot.stamp == stamp && slot.serves_end())
+	/// Whether `edge` is still what it was resolved from: the servable incarnation held, or a
+	/// reported group nothing skipped since.
+	pub(in crate::model::track) fn stands(&self, edge: PresentationEdge) -> bool {
+		match edge.from {
+			EdgeFrom::Held(stamp) => self
+				.data
+				.lookup
+				.get(&edge.key)
+				.is_some_and(|slot| slot.stamp == stamp && slot.serves_end()),
+			EdgeFrom::Reported => self.data.upstream.skipped_largest != Some(edge.key) && !self.skipped(edge.key),
+		}
 	}
 
 	/// A whole group's declared end wins. Otherwise any higher frame bounds this group
@@ -395,14 +447,15 @@ impl TrackState {
 		let hi = servable.end.map_or(Bound::Unbounded, Bound::Excluded);
 		let stamps = self.data.stamps.read().unwrap_or_else(PoisonError::into_inner);
 		for (&at, &stamp) in stamps.range((Bound::Included(from), hi)) {
-			// A fetched copy leaves the live departure at its key intact.
-			if let Some(slot) = self.data.lookup.get(&at).filter(|slot| slot.visible)
-				&& (!slot.succeeds()
+			// A departed stamp stands whatever a fetched copy at its key does.
+			if stamp.from == StampFrom::Held
+				&& let Some(slot) = self.data.lookup.get(&at)
+				&& (!slot.bounds()
 					|| waiter.is_some_and(|w| slot.group.poll_aborted(w).is_ready() && !slot.group.is_released()))
 			{
 				continue;
 			}
-			return Some((at, stamp));
+			return Some((at, self.presented(stamp.at)?));
 		}
 		None
 	}
@@ -822,12 +875,11 @@ impl TrackState {
 		})
 	}
 
-	/// The edge that could convict group `key`: above it, and still holding the
-	/// servable incarnation it was resolved from. It was resolved under an earlier lock,
+	/// The edge that could convict group `key`: above it, and still [standing](Self::stands). It was resolved under an earlier lock,
 	/// and failing safe (delivering) is right, since the next poll resolves a fresh edge.
 	pub(in crate::model::track) fn live_above(&self, key: u64, edge: &Edge) -> Option<PresentationEdge> {
 		edge.presentation(self)
-			.filter(|live| live.key > key && self.holds(live.key, live.stamp))
+			.filter(|live| live.key > key && self.stands(*live))
 	}
 
 	/// [`Self::drifted`] within `servable`, parking `waiter` on exactly what else can move the
@@ -916,33 +968,49 @@ impl TrackState {
 			drifted: false,
 			wall: None,
 			read: bound,
+			reach: None,
 			own_end: false,
 		};
-		let Some(arrived) = gone
+		// Nothing landed above, so the wall clock has yet to start. An edge upstream only reported
+		// may still convict the group by media time.
+		let arrived = gone
 			.map(|(_, gone)| gone.arrived)
-			.or_else(|| self.superseded_at(arrival, servable, superseded))
-		else {
-			return drifting;
-		};
-		// A blocked publisher can keep polling an expired cap while earlier groups
-		// are fresh. Rearming a past deadline would wake it on every pool pass.
-		if self.aged(arrived, budget) {
-			drifting.drifted = true;
-			return drifting;
+			.or_else(|| self.superseded_at(arrival, servable, superseded));
+		if let Some(arrived) = arrived {
+			// A blocked publisher can keep polling an expired cap while earlier groups
+			// are fresh. Rearming a past deadline would wake it on every pool pass.
+			if self.aged(arrived, budget) {
+				drifting.drifted = true;
+				return drifting;
+			}
+			drifting.wall = arrived.checked_add(budget);
 		}
-		drifting.wall = arrived.checked_add(budget);
 		// A scale-less track ages by arrival alone.
 		if self.timescale().is_none() {
 			return drifting;
 		}
-		let reach = match self.own_end(key) {
+		let mut own_end = self.own_end(key);
+		// An edge only reported can convict the group by its own end with nothing landing above to
+		// wake for, so park on the group for one.
+		if own_end.is_none()
+			&& self.reported_edge(servable).is_some_and(|edge| edge.key > key)
+			&& let Some(slot) = self.data.lookup.get(&key)
+			&& slot.group.poll_closed(waiter).is_ready()
+		{
+			own_end = self.own_end(key);
+		}
+		let reach = match own_end {
 			Some(end) => {
 				drifting.own_end = true;
 				end
 			}
 			None => {
 				let above = self.successor(key, servable, Some(waiter));
-				drifting.read = above.map(|(at, _)| at);
+				drifting.reach = above.map(|(at, _)| at);
+				// Without an arrival, a group landing anywhere above starts the wall clock.
+				if arrived.is_some() {
+					drifting.read = drifting.reach;
+				}
 				let Some((_, stamp)) = above else {
 					return drifting;
 				};
@@ -959,6 +1027,7 @@ impl TrackState {
 			// re-resolve if it already landed. Terminates: an aborted group is never the
 			// edge again, so each pass resolves a lower one.
 			if let Some(live) = edge.presentation(self)
+				&& matches!(live.from, EdgeFrom::Held(_))
 				&& let Some(slot) = self.data.lookup.get(&live.key)
 				&& slot.group.poll_aborted(waiter).is_ready()
 			{

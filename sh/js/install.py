@@ -32,7 +32,19 @@ def libav_source():
     # The derivation names every input it builds from, so an unrelated flake edit keeps it.
     # Evaluating takes a second, so remember the answer for the files that decide it.
     digest = hashlib.sha256()
-    add_files(digest, tracked("flake.nix", "flake.lock", "js/libav"))
+    add_files(
+        digest,
+        tracked(
+            "flake.nix",
+            "flake.lock",
+            "js/libav/build.ts",
+            "js/libav/index.d.ts",
+            "js/libav/package.json",
+            "js/libav/package.nix",
+            "js/libav/README.md",
+            "js/libav/stage.ts",
+        ),
+    )
     memo = ROOT / ".tmp/libav-derivation"
     key = digest.hexdigest()
     if memo.exists():
@@ -55,7 +67,19 @@ def fingerprint():
         # Exact workspace paths still contribute when their manifest was deleted.
         for directory in matches or [ROOT / workspace]:
             manifests.add(str((directory / "package.json").relative_to(ROOT)).encode())
-    add_files(digest, tracked("bun.lock", "js/libav", "patches") | manifests)
+    add_files(
+        digest,
+        tracked(
+            "bun.lock",
+            "patches",
+            "js/libav/build.ts",
+            "js/libav/index.d.ts",
+            "js/libav/package.json",
+            "js/libav/README.md",
+            "js/libav/stage.ts",
+        )
+        | manifests,
+    )
     return digest.hexdigest()
 
 

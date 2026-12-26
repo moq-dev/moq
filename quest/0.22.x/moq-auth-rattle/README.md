@@ -1,0 +1,24 @@
+# Prepare standalone snek toolchain and Rattle foundation crates
+
+## Goal
+
+Land the two patch-safe, non-breaking prerequisites for graduating `moq_auth` to native Rattle while `version.json` is still `phase = "additive"`: wire standalone `snek` and `https://mir.moq.dev` MIR verification into `flake.nix` and CI, and move the `moq`-owned Rattle foundation crates (`rattle/kio`, `rattle/paths`, `rattle/kixel_net`) canonically into `moq`.
+
+Public API: none. Wire: none.
+
+Non-goals: cutting `rs/moq-auth` or `js/auth` over to Rattle or making any public API or wire change (both stay in [Graduate moq_auth from rattle2 as native Rattle](/quest/0.23/moq-auth-rattle/README.md) for `0.23`).
+
+## Plan
+
+Decided 2026-12-26 (maintainer):
+- ✅ Move these two non-breaking prerequisites out of `quest/0.23/moq-auth-rattle/` into `quest/0.22.x/moq-auth-rattle/` so they can run as soon as `kixel-ai/rattle2#452`, a published `snek-v*` release, and [moq-dev/kodecs#539](https://github.com/moq-dev/kodecs/issues/539) clear, without waiting for `0.22` to finish and `version.json` to flip to `phase = "breaking"` (rejected: keeping all four quests parked in `quest/0.23/`).
+
+Sequential order:
+1. [Wire standalone snek toolchain and MIR verification into moq CI](/quest/0.22.x/moq-auth-rattle/toolchain-and-ci.md)
+2. [Move kio, paths, and kixel_net Rattle foundation crates into moq](/quest/0.22.x/moq-auth-rattle/foundation-crates.md)
+
+## Related
+
+- [Graduate moq_auth from rattle2 as native Rattle](/quest/0.23/moq-auth-rattle/README.md) - `0.23` breaking Rust and JS cutover epic building on these foundations
+- [Graduate moq_auth from rattle2 as native Rattle](https://github.com/moq-dev/moq/issues/13783) - parent graduation issue
+- [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](https://github.com/moq-dev/kodecs/issues/539) - Vertical Slice #1 preceding `moq`

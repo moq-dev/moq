@@ -241,6 +241,7 @@ impl TrackState {
 			&& self.data.drops.map.overlapping(&groups).next().is_none()
 		{
 			self.cache.wakes().arrived(groups.clone());
+			self.forget_skipped(groups.clone());
 			self.change_from(groups, Some(Hole::Skip), source);
 			return cached;
 		}
@@ -274,6 +275,9 @@ impl TrackState {
 				slot.abort(Error::Stream(StreamError::Skip));
 			}
 		}
+		for run in left.iter() {
+			self.forget_skipped(run.clone());
+		}
 		// Already skipped: nothing changes, so no reader rescans.
 		for (run, hole) in self.data.drops.map.overlapping(&groups) {
 			if *hole == Hole::Skip {
@@ -285,6 +289,25 @@ impl TrackState {
 			self.change_from(run.clone(), Some(Hole::Skip), source);
 		}
 		cached
+	}
+
+	/// Forget what `groups`, never produced, said of time: a fetched copy's start, which may outlive
+	/// its slot, and the largest group upstream reported.
+	fn forget_skipped(&mut self, groups: ops::Range<u64>) {
+		let stamps = self.data.stamps.get_mut().unwrap_or_else(PoisonError::into_inner);
+		let fetched: Vec<u64> = (stamps.range(groups.clone()))
+			.filter(|(_, stamp)| stamp.from == StampFrom::Fetched)
+			.map(|(&key, _)| key)
+			.collect();
+		for key in fetched {
+			stamps.remove(&key);
+		}
+		if self.data.upstream.anchors.received()
+			&& let Some(largest) = self.cache.reported_largest()
+			&& groups.contains(&largest.group)
+		{
+			self.data.upstream.skipped_largest = Some(largest.group);
+		}
 	}
 
 	/// Settle an append at `key`: skip every key below it that this track's own

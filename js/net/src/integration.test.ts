@@ -25,6 +25,7 @@ import {
 	StreamError,
 	TooFarBehind,
 } from "./error.ts";
+import type { Consumer as GroupConsumer } from "./group.ts";
 import * as Ietf from "./ietf/index.ts";
 import { Publisher as IetfPublisher } from "./ietf/publisher.ts";
 import { RequestError } from "./ietf/request.ts";
@@ -3444,3 +3445,74 @@ test.each([Lite.ALPN_07, Ietf.ALPN.DRAFT_22])(
 		backup.allocator.close();
 	},
 );
+
+// A live reader sharing a cold copy with a reader of all history gets only the groups within its max age
+// of the largest its upstream reported, however the older ones land: each is the newest held when it
+// lands oldest first. One whose end has yet to land is handed out rather than held, and expires once its end
+// or a successor does. Mirrors the Rust
+// `a_live_reader_sharing_a_cold_copy_with_history_gets_only_fresh_groups`.
+test("lite-07 a live reader sharing a cold copy with history gets only fresh groups", async () => {
+	const starts = [0n, 1000n, 2000n, 3000n, 4000n];
+	for (const end of ["next", "short", "unsaid"]) {
+		for (const burst of [false, true]) {
+			for (const liveFirst of [false, true]) {
+				const label = `end=${end}, burst=${burst}, liveFirst=${liveFirst}`;
+				using clock = manual();
+				const pair = createMockTransportPair(Lite.ALPN_07);
+				const origin = new OriginProducer();
+				const [client, server] = await Promise.all([
+					connect(url, { transport: pair.client }),
+					accept(pair.server, url, { publish: origin.consume() }),
+				]);
+				const broadcast = publish(origin, Path.from("live"));
+				const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+				for (const start of starts) {
+					const group = hooks.appendEmpty(track, Timestamp.fromMillis(Number(start)));
+					group.writeFrame(textFrame("x", Timestamp.fromMillis(Number(start))));
+					if (end === "unsaid") group.finish();
+					else group.finishAt(start + (end === "next" ? 1000n : 10n));
+				}
+				// The sessions' own streams go through first.
+				await clock.advance(Duration.millis(1000));
+				pair.server.holdUnis();
+				const remote = wireOf(client).consume(Path.from("live"));
+				const readers: { close(): void }[] = [];
+				const read = async (max: Duration | null) => {
+					const reader = remote.track("video").subscribe(withMax({ order: "ascending", delay: { max } }));
+					readers.push(reader);
+					const got: GroupConsumer[] = [];
+					void (async () => {
+						for (let group = await reader.recvGroup(); group; group = await reader.recvGroup())
+							got.push(group);
+					})().catch(() => {});
+					await clock.advance(Duration.millis(10));
+					return got;
+				};
+				const live = Duration.millis(1500);
+				const first = await read(liveFirst ? live : null);
+				const second = await read(liveFirst ? null : live);
+				const [fresh, all] = liveFirst ? [first, second] : [second, first];
+				while (!burst && pair.server.heldUnis() > 0) {
+					pair.server.releaseOldestUni();
+					await clock.advance(Duration.millis(10));
+				}
+				pair.server.release();
+				// Within the budget still, so only media time expires a group held.
+				await clock.advance(Duration.millis(500));
+				const sorted = (groups: GroupConsumer[]) =>
+					groups
+						.filter((group) => group.expired.peek() === undefined)
+						.map((group) => group.start)
+						.sort((a, b) => Number(a - b));
+				expect(sorted(fresh), `${label}: live`).toEqual(starts.slice(end === "short" ? 3 : 2));
+				expect(sorted(all), `${label}: history`).toEqual(starts);
+				for (const group of [...fresh, ...all]) group.close();
+				for (const reader of readers) reader.close();
+				remote.close();
+				broadcast.close();
+				client.abort();
+				server.abort();
+			}
+		}
+	}
+});

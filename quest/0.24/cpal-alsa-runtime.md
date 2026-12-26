@@ -69,7 +69,7 @@ Guidance:
   lands in `0.23`). Keep `moq-audio`'s `pipewire` feature additive-safe
   while `phase = "additive"` (folding runtime-loaded PipeWire into
   `capture`/`playback` and keeping `pipewire` as an alias/no-op until
-  `0.23`, matching [moq-video's PipeWire on kodecs](/quest/parked/video-pipewire-kodecs.md)),
+  `0.23`, matching [moq-video's PipeWire on kodecs](/quest/0.24/video-pipewire-kodecs.md)),
   alongside `moq-cli`'s matching flags.
 - Tests: exercise both hosts for real in `just rs audio-devices`
   (`rs/manual.just`: private headless PipeWire daemon via `test/lib/pipewire.py`,
@@ -85,14 +85,7 @@ Public API: `capture` and `playback` are unchanged; `pulseaudio` (and
 `pipewire` while `phase = "additive"`) stay as no-op/alias Cargo features
 until `0.23`. Wire: none.
 
-## Waiting
-
-- moq-dev/kodecs: a `kodecs-pipewire` release after `0.1.0` ships the redesigned
-  API with `sys` private (`kodecs-alsa` 0.2.1 is already published). Check:
-  `quest/m1/kodecs-pipewire/` is gone from `moq-dev/kodecs`'s `main`, and
-  crates.io lists a version after `0.1.0`.
-
 ## Related
 
 - [Ship capture and playback](/quest/parked/cli-packaging.md) - needs the microphone path to start without system libraries
-- [moq-video's PipeWire on kodecs](/quest/parked/video-pipewire-kodecs.md) - the same crate for screen and camera capture
+- [moq-video's PipeWire on kodecs](/quest/0.24/video-pipewire-kodecs.md) - the same crate for screen and camera capture

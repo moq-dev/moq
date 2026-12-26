@@ -82,7 +82,6 @@ const KNOWN: [Known; 6] = [
 			("fetch_past_max_age_of_a_finished_track", &[Rule::Waiting]),
 			("lapsed_copy_read_from_a_time", &[Rule::Expired]),
 			("lapsed_copy_served", &[Rule::Expired]),
-			("supersession_across_refetch", &[Rule::Expired]),
 		],
 	},
 	Known {
@@ -111,7 +110,8 @@ const KNOWN: [Known; 6] = [
 		],
 	},
 	Known {
-		issue: "https://github.com/moq-dev/moq/issues/13703",
+		// The successor arrived on an earlier copy, then again as the live reader joined.
+		issue: "https://github.com/moq-dev/moq/issues/14261",
 		cases: &[("live_join_on_a_cold_copy", &[Rule::Expired])],
 	},
 ];

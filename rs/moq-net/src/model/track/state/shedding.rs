@@ -140,15 +140,17 @@ impl TrackState {
 			self.data.copies.detached_kept = self.data.copies.detached.len();
 		}
 	}
-	/// A fetched slot can share its key with a prior live departure.
+	/// Take slot `key` out of the live feed's index, along with its stamp.
 	pub(super) fn remove_live(&mut self, key: u64) {
-		if self.data.visible.remove(&key) {
-			self.data
-				.stamps
-				.get_mut()
-				.unwrap_or_else(PoisonError::into_inner)
-				.remove(&key);
-		}
+		self.data.visible.remove(&key);
+		self.remove_stamp(key);
+	}
+
+	/// Forget where the cached slot at `key` starts, returning whether it held a stamp. A fetched
+	/// slot can share its key with a prior live departure, whose stamp stays.
+	pub(super) fn remove_stamp(&mut self, key: u64) -> bool {
+		let stamps = self.data.stamps.get_mut().unwrap_or_else(PoisonError::into_inner);
+		stamps.get(&key).is_some_and(|stamp| stamp.from == StampFrom::Held) && stamps.remove(&key).is_some()
 	}
 
 	/// Take `key` out of the cache, along with its checked span.
