@@ -593,6 +593,7 @@ async fn an_evicted_group_is_asked_again_while_the_feed_start_is_pending() {
 		naming: None,
 		bound: None,
 		edge: state.drift_edge(&Servable::ALL),
+		judged: None,
 	};
 	let mut misses = Misses::default();
 	let mut given_up = Vec::new();
