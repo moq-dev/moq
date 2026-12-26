@@ -153,8 +153,32 @@ impl TrackState {
 		stamps.get(&key).is_some_and(|stamp| stamp.from == StampFrom::Held) && stamps.remove(&key).is_some()
 	}
 
+	/// Keep when live group `key` first arrived for the next copy of it, here or on another copy of
+	/// the track, once one arrived whole. One still open proved nothing, unless an earlier copy
+	/// already had it whole.
+	pub(super) fn carry(&self, key: u64) {
+		if let Some(carry) = self.data.carry.get()
+			&& let Some(slot) = self.data.lookup.get(&key)
+			&& slot.visible
+			&& (slot.carried.is_some() || slot.finished_whole())
+		{
+			carry.keep(key, slot.superseded_at());
+		}
+	}
+
+	/// [`Self::carry`] every live group held, the newest first, as the track closes: its cache may
+	/// be gone before the next copy arrives.
+	pub(super) fn carry_held(&self) {
+		if self.data.carry.get().is_some() {
+			for &key in self.data.visible.iter().rev().take(carry::MAX_GROUPS) {
+				self.carry(key);
+			}
+		}
+	}
+
 	/// Take `key` out of the cache, along with its checked span.
 	pub(in crate::model::track) fn remove_slot(&mut self, key: u64) -> Option<Slot> {
+		self.carry(key);
 		let slot = self.data.lookup.remove(&key)?;
 		self.data.drops.forget_last(&(key..key.saturating_add(1)));
 		self.remove_live(key);

@@ -276,10 +276,10 @@ struct Inner {
 	wall_micros: AtomicU64,
 	// Tracks with reads parked on a wall-clock deadline, by their earliest one.
 	wall: kio::Lock<WallDeadlines>,
-	// Hand-offs holding a failed group's head for a successor route, oldest first. The
-	// heads sit outside every track's eviction order, so the pool reclaims them itself:
-	// first under capacity pressure, and once its idle window passes.
-	held: Mutex<Vec<Weak<group::Handoff>>>,
+	// What the pool bills outside every track's eviction order, oldest first: hand-offs holding a
+	// failed group's head for a successor route, and the arrivals a track's copies hand on. The
+	// pool reclaims them itself, under capacity pressure or once its idle window passes.
+	held: Mutex<Vec<Weak<dyn Expire>>>,
 	// Finished encoders, interchangeable once reset, up to [`SPARE_ENCODERS`], each billed
 	// to `used` and `pinned` until a group takes it or the pool drops.
 	encoders: Mutex<Vec<flate::Encoder>>,
@@ -616,16 +616,16 @@ impl Pool {
 			.map(|window| window / 2)
 	}
 
-	/// Have the pool drop `handoff`'s held head under capacity pressure, oldest first, or
+	/// Have the pool [expire](Expire::expire) `holding` under capacity pressure, oldest first, or
 	/// once its idle window passes.
-	pub(super) fn hold_head(&self, handoff: &Arc<group::Handoff>) {
+	pub(super) fn expire_later(&self, holding: Weak<dyn Expire>) {
 		let mut held = self.inner.held.lock().unwrap_or_else(PoisonError::into_inner);
 		// Forget the hand-offs done with before growing, so a burst of failed groups whose
 		// heads recovery adopts at once grows the registry no further than the heads held.
 		if held.len() == held.capacity() {
 			self.prune_held(&mut held);
 		}
-		held.push(Arc::downgrade(handoff));
+		held.push(holding);
 	}
 
 	/// Drop held heads, oldest first, while the pool is past its target.
@@ -638,7 +638,7 @@ impl Pool {
 
 	/// Drop the held heads past the idle window, then the oldest while the pool is past its
 	/// target, and forget the hand-offs holding none.
-	fn prune_held(&self, held: &mut Vec<Weak<group::Handoff>>) {
+	fn prune_held(&self, held: &mut Vec<Weak<dyn Expire>>) {
 		held.retain(|handoff| {
 			let Some(handoff) = handoff.upgrade() else {
 				return false;
@@ -2309,7 +2309,7 @@ impl Track {
 	///
 	/// Readers that stop polling can hold a hand-off indefinitely, so the head is billed
 	/// like cached content and bounded the same way: `None` when it would take the pool past
-	/// its target, and [`Pool::hold_head`] has the pool reclaim it like idle content.
+	/// its target, and [`Pool::expire_later`] has the pool reclaim it like idle content.
 	pub(super) fn hold(self: &Arc<Self>, bytes: u64) -> Option<Bill> {
 		if !self.fits(bytes) {
 			return None;
@@ -2535,6 +2535,13 @@ impl std::fmt::Debug for Pin {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("Pin").field("id", &self.id).finish_non_exhaustive()
 	}
+}
+
+/// Something billed to a [`Pool`] that no track's eviction order holds; see [`Pool::expire_later`].
+pub(super) trait Expire: Send + Sync {
+	/// Drop what it holds once the pool's idle window passed, or when `reclaim`, returning whether
+	/// it holds nothing any more, so the pool forgets it.
+	fn expire(&self, reclaim: bool) -> bool;
 }
 
 /// The bytes a held head of a failed group bills to its track's

@@ -343,6 +343,9 @@ impl TrackState {
 		}
 		self.data.cached += 1;
 		let cached = self.data.cached;
+		// A copy it replaces hands its first arrival on, as one that left the cache did.
+		self.carry(key);
+		let carried = (self.data.carry.get().filter(|_| visible)).and_then(|carry| carry.take(key));
 		let replaced = self.data.lookup.insert(
 			key,
 			Slot {
@@ -351,6 +354,7 @@ impl TrackState {
 				cached,
 				visible,
 				arrived: now,
+				carried,
 				#[cfg(feature = "_archive")]
 				expires: None,
 				#[cfg(feature = "_archive")]

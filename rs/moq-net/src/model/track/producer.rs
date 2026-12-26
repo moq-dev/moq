@@ -2749,6 +2749,14 @@ impl TrackWeak {
 		self
 	}
 
+	/// Share when the groups of earlier copies under this key first arrived; see [`Carries`].
+	pub(in super::super) fn carry(&self, carries: &mut Carries) {
+		if let Backend::Cached(copy) = &self.state {
+			let state = copy.read();
+			(state.data.carry).get_or_init(|| carries.join(&self.key, state.cache.pool()));
+		}
+	}
+
 	/// Whether the broadcast's producer created or reserved the track; see [`Self::created`].
 	pub(in super::super) fn is_created(&self) -> bool {
 		self.created
