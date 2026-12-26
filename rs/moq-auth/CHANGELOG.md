@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.7](https://github.com/moq-dev/moq/compare/moq-auth-v0.22.6...moq-auth-v0.22.7) - 2026-12-26
+
+### Added
+
+- *(kixel-net,moq-net,moq-relay)* push tracks to one listener over kixel links ([#14095](https://github.com/moq-dev/moq/pull/14095))
+- *(kixel-net,moq-auth)* add push and listen prefix grants ([#14067](https://github.com/moq-dev/moq/pull/14067))
+- *(relay)* serve every HTTP listener with progress deadlines ([#13339](https://github.com/moq-dev/moq/pull/13339))
+- *(auth)* let an auth server attach metadata to a connection ([#13270](https://github.com/moq-dev/moq/pull/13270))
+- *(auth)* grant 1:1 tunnel dial and accept rights ([#12842](https://github.com/moq-dev/moq/pull/12842))
+
+### Fixed
+
+- *(moq-auth)* index auth serve sessions and cap attached tokens ([#14183](https://github.com/moq-dev/moq/pull/14183))
+- *(auth)* bound token and prefix bytes in Rust and JS ([#14185](https://github.com/moq-dev/moq/pull/14185))
+- *(crypto)* end an unrooted certificate chain with its leaf ([#13677](https://github.com/moq-dev/moq/pull/13677))
+- *(tokio,auth,relay)* bound the fingerprint fetch and pin localhost ([#13315](https://github.com/moq-dev/moq/pull/13315))
+- *(auth)* treat a 401 with a Basic challenge as unavailable ([#13300](https://github.com/moq-dev/moq/pull/13300))
+- *(auth)* bound the prefix count in a grant ([#13288](https://github.com/moq-dev/moq/pull/13288))
+- *(auth)* judge a client certificate chain once, at the handshake ([#13205](https://github.com/moq-dev/moq/pull/13205))
+- *(auth)* log why a session was refused, and warn on a wrong auth-server secret ([#12993](https://github.com/moq-dev/moq/pull/12993))
+
+### Other
+
+- reconcile release metadata and remove obsolete Cargo plan
+- merge release into main and bump 0.22 patch versions
+- *(rs)* consolidate the json, auth, watch, crypto, qmux and media library suites ([#13946](https://github.com/moq-dev/moq/pull/13946))
+- *(deps)* drop wiremock, tower-http 0.7, and the direct chrono dev-dependency ([#14013](https://github.com/moq-dev/moq/pull/14013))
+- Add limit refusal reason across moq-auth, moq-net, moq-relay, and stats ([#13501](https://github.com/moq-dev/moq/pull/13501))
+- *(quest)* re-split legacy m4 into versioned milestones ([#13338](https://github.com/moq-dev/moq/pull/13338))
+- *(auth)* share a path-parts parity fixture and document strip_prefix ([#13258](https://github.com/moq-dev/moq/pull/13258))
+- *(rs)* gate explicit panics in six untrusted-input crates ([#12703](https://github.com/moq-dev/moq/pull/12703))
+
 ### Added
 
 - `moq_auth::path::normalize` and `path.normalize` in `@moq/auth` let hosts rewrite grant roots with the same slash and escape rules as the auth packages.

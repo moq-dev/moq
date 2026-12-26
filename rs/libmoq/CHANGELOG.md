@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.12](https://github.com/moq-dev/moq/compare/libmoq-v0.22.11...libmoq-v0.22.12) - 2026-12-26
+
+### Added
+
+- *(hang,msf)* limit a catalog to 1 MiB and 256 renditions ([#13228](https://github.com/moq-dev/moq/pull/13228))
+- *(video)* warn once when kodecs-h264 encodes slower than real time ([#13088](https://github.com/moq-dev/moq/pull/13088))
+- *(audio)* encode AAC-LC and decode HE-AAC in software ([#13004](https://github.com/moq-dev/moq/pull/13004))
+
+### Fixed
+
+- *(net)* deliver every group a reader already holds, however late ([#13741](https://github.com/moq-dev/moq/pull/13741))
+- *(mux,watch)* start live joins on a whole group that has time to arrive ([#13477](https://github.com/moq-dev/moq/pull/13477))
+- *(video,cli,docs)* gate kodecs-h264 encode, split import raw, and clean up docs ([#13278](https://github.com/moq-dev/moq/pull/13278))
+- *(video)* stop encoding unwatched simulcast rungs in Producer::write ([#12860](https://github.com/moq-dev/moq/pull/12860))
+
+### Other
+
+- reconcile release metadata and remove obsolete Cargo plan
+- merge release into main and bump 0.22 patch versions
+- Preserve catalog entries on clean shutdown in RTSP ingest and libmoq ([#13995](https://github.com/moq-dev/moq/pull/13995))
+- Prune protocol re-testing from rs/libmoq/src/test.rs to focus on C ABI contracts ([#13917](https://github.com/moq-dev/moq/pull/13917))
+- Stop using Min Age on moq-lite-07 and delete relay join-placement state ([#13632](https://github.com/moq-dev/moq/pull/13632))
+- Deprecate end-less group finish and write_frame across timed tracks ([#12885](https://github.com/moq-dev/moq/pull/12885))
+- revert 0.22 release audit tooling bloat ([#13276](https://github.com/moq-dev/moq/pull/13276))
+- *(moq-video)* note the default software H.264 fallback in the migration guides ([#13107](https://github.com/moq-dev/moq/pull/13107))
+- Static Hang catalogs and eager hinted sync.interval in moq-mux and @moq/publish ([#12313](https://github.com/moq-dev/moq/pull/12313))
+- Ship generated third-party notices in every native artifact ([#12325](https://github.com/moq-dev/moq/pull/12325))
+- Document bounded skip-admission window and history-handler responsibility across SDKs ([#12686](https://github.com/moq-dev/moq/pull/12686))
+
 ### Changed
 
 - `moq_encode_video_frame` closes the encoder of a rung with a `lower` rendition while nobody watches it, and reopens it on a keyframe for the next viewer, as it already did without one ([#12782](https://github.com/moq-dev/moq/issues/12782)).

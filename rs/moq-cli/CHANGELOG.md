@@ -7,6 +7,103 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.12](https://github.com/moq-dev/moq/compare/moq-cli-v0.22.11...moq-cli-v0.22.12) - 2026-12-26
+
+### Added
+
+- *(webrtc)* serve WHIP and WHEP as ICE-lite with bounded pending sessions ([#14215](https://github.com/moq-dev/moq/pull/14215))
+- *(mux,hang,cli)* replay catalog history in unbounded fMP4, MP4, H.264, and H.265 exports ([#14019](https://github.com/moq-dev/moq/pull/14019))
+- *(cli)* read MKV and FLV exports from the start unless --delay is set ([#13972](https://github.com/moq-dev/moq/pull/13972))
+- *(kixel-net,moq-auth)* add push and listen prefix grants ([#14067](https://github.com/moq-dev/moq/pull/14067))
+- *(cli)* structured play metrics, mono audio files, and audio kind for raw imports ([#13975](https://github.com/moq-dev/moq/pull/13975))
+- *(hang,srt)* carry SRT ingest link stats in broadcast reports ([#13958](https://github.com/moq-dev/moq/pull/13958))
+- *(cli)* moq play --lookahead for faster-than-real-time media ([#13826](https://github.com/moq-dev/moq/pull/13826))
+- *(audio)* per-app audio capture on macOS ([#13381](https://github.com/moq-dev/moq/pull/13381))
+- *(mux)* size the default export delay from the source and fail empty tracks ([#13364](https://github.com/moq-dev/moq/pull/13364))
+- *(hls,webrtc,cli)* resolve cross-broadcast catalog references in HLS and WHEP export ([#13298](https://github.com/moq-dev/moq/pull/13298))
+- *(relay)* serve every HTTP listener with progress deadlines ([#13339](https://github.com/moq-dev/moq/pull/13339))
+- *(cli)* name the right import format for a mismatched stdin container ([#13328](https://github.com/moq-dev/moq/pull/13328))
+- *(video,cli)* retain unwatched simulcast rungs while funded ([#13333](https://github.com/moq-dev/moq/pull/13333))
+- *(auth)* let an auth server attach metadata to a connection ([#13270](https://github.com/moq-dev/moq/pull/13270))
+- *(net,mux)* bound the live tracks one ingested publisher holds ([#12886](https://github.com/moq-dev/moq/pull/12886))
+- *(video)* warn once when kodecs-h264 encodes slower than real time ([#13088](https://github.com/moq-dev/moq/pull/13088))
+- *(cli)* group help, explain startup failures and reuse relay certificate pairs ([#13105](https://github.com/moq-dev/moq/pull/13105))
+- *(audio)* encode AAC-LC and decode HE-AAC in software ([#13004](https://github.com/moq-dev/moq/pull/13004))
+- *(video)* encode AV1 through VA-API ([#12846](https://github.com/moq-dev/moq/pull/12846))
+- *(archive)* list a growing archive only while it is read ([#12899](https://github.com/moq-dev/moq/pull/12899))
+- *(moq-srt)* enforce a listener's minimum AES key length ([#12848](https://github.com/moq-dev/moq/pull/12848))
+- *(publish)* adapt bitrate from viewer echo reports ([#12741](https://github.com/moq-dev/moq/pull/12741))
+- *(webrtc)* finish WHIP and WHEP imports before detach ([#12756](https://github.com/moq-dev/moq/pull/12756))
+- *(publish)* serve JPEG thumbnails on demand from browser capture and moq CLI ([#12707](https://github.com/moq-dev/moq/pull/12707))
+- *(srt)* add caller-selectable AES-128/192/256 key length ([#12699](https://github.com/moq-dev/moq/pull/12699))
+- *(moq-watch)* native player crate behind moq play, with bandwidth ABR ([#12632](https://github.com/moq-dev/moq/pull/12632))
+
+### Fixed
+
+- *(relay)* bound unfinished TCP handshakes and /announced reads per source ([#14190](https://github.com/moq-dev/moq/pull/14190))
+- *(video)* compile only the platform's own wgpu backend ([#14066](https://github.com/moq-dev/moq/pull/14066))
+- *(moq-cli)* name the current command in older commands' help ([#14070](https://github.com/moq-dev/moq/pull/14070))
+- *(cli)* log the bound certificate endpoint address ([#13823](https://github.com/moq-dev/moq/pull/13823))
+- *(hls)* serve Low-Latency HLS only when opted in ([#13757](https://github.com/moq-dev/moq/pull/13757))
+- *(cli)* code a mono microphone as mono Opus in import capture ([#13731](https://github.com/moq-dev/moq/pull/13731))
+- *(cli)* code a mono WAV as mono Opus in import raw ([#13720](https://github.com/moq-dev/moq/pull/13720))
+- *(cli)* open the catalog once at export startup ([#13654](https://github.com/moq-dev/moq/pull/13654))
+- *(cli)* export reads from the start unless --max-delay is set ([#13631](https://github.com/moq-dev/moq/pull/13631))
+- *(mux,watch)* start live joins on a whole group that has time to arrive ([#13477](https://github.com/moq-dev/moq/pull/13477))
+- *(play)* capture adaptive playback into one Y4M file ([#13525](https://github.com/moq-dev/moq/pull/13525))
+- *(net)* answer NOT_FOUND for an unserved path beneath a broadcast ([#13409](https://github.com/moq-dev/moq/pull/13409))
+- *(moq-cli)* serve exactly the named broadcast from every gateway ([#13419](https://github.com/moq-dev/moq/pull/13419))
+- *(moq-mux)* start TS exports at once and record variable-rate muxRate as 0 ([#13093](https://github.com/moq-dev/moq/pull/13093))
+- *(hls)* bound live playlist windows by each track's max age ([#13365](https://github.com/moq-dev/moq/pull/13365))
+- *(mux)* stream MKV export blocks in unknown-size clusters ([#13317](https://github.com/moq-dev/moq/pull/13317))
+- *(cli,relay)* apply a grant in moq --listen through the relay's code ([#13310](https://github.com/moq-dev/moq/pull/13310))
+- *(mux)* end a TS export cleanly under a route that serves no catalog ([#13183](https://github.com/moq-dev/moq/pull/13183))
+- *(video,cli,docs)* gate kodecs-h264 encode, split import raw, and clean up docs ([#13278](https://github.com/moq-dev/moq/pull/13278))
+- *(watch,hang)* 0.22 audit reverts, moq-watch _test gate, and Thumbnail Track.Range alignment ([#13273](https://github.com/moq-dev/moq/pull/13273))
+- *(cli)* give every broadcast path its own recording folder ([#13234](https://github.com/moq-dev/moq/pull/13234))
+- *(cli)* keep imported media cached for its --max-age ([#13166](https://github.com/moq-dev/moq/pull/13166))
+- *(webrtc,hls)* keep FFmpeg WHIP in sync, and test broadcast transcodes end to end ([#13123](https://github.com/moq-dev/moq/pull/13123))
+- *(net,cli)* withhold broadcasts outside the publish grant instead of closing the session ([#13071](https://github.com/moq-dev/moq/pull/13071))
+- *(play)* fail moq play to files when a track is cut short ([#13002](https://github.com/moq-dev/moq/pull/13002))
+- *(moq-mux)* declare TS passthrough stitch seams ahead of the replacement ([#12967](https://github.com/moq-dev/moq/pull/12967))
+- *(video)* stop encoding unwatched simulcast rungs in Producer::write ([#12860](https://github.com/moq-dev/moq/pull/12860))
+- *(tokio)* keep log lines after a refused level check, and name the failing RTSP session ([#12896](https://github.com/moq-dev/moq/pull/12896))
+
+### Other
+
+- reconcile release metadata and remove obsolete Cargo plan
+- merge release into main and bump 0.22 patch versions
+- *(deps)* trim tokio/full and replace futures with futures-util ([#14207](https://github.com/moq-dev/moq/pull/14207))
+- *(cli,bench)* split the CLI guide per verb and the bench README per suite ([#14163](https://github.com/moq-dev/moq/pull/14163))
+- *(cli)* prove the passthrough recording ends on paused time ([#14136](https://github.com/moq-dev/moq/pull/14136))
+- *(cli)* publish the grant export's clip as the export writes media ([#14123](https://github.com/moq-dev/moq/pull/14123))
+- *(cli)* keep host memory pressure out of the --max-age test ([#14115](https://github.com/moq-dev/moq/pull/14115))
+- consolidate the hls, kixel-net, cli, archive and stats tests ([#13951](https://github.com/moq-dev/moq/pull/13951))
+- Bounded automatic playback delay in Rust and CLI ([#14000](https://github.com/moq-dev/moq/pull/14000))
+- *(deps)* drop wiremock, tower-http 0.7, and the direct chrono dev-dependency ([#14013](https://github.com/moq-dev/moq/pull/14013))
+- *(cli,relay)* check the CLI and relay docs against their specs and routes ([#14008](https://github.com/moq-dev/moq/pull/14008))
+- Preserve catalog entries on clean shutdown in RTSP ingest and libmoq ([#13995](https://github.com/moq-dev/moq/pull/13995))
+- Cap catalog-driven MPEG-TS export padding to a host ceiling ([#13959](https://github.com/moq-dev/moq/pull/13959))
+- Consolidate and speed up moq-relay and moq-cli integration suites ([#13936](https://github.com/moq-dev/moq/pull/13936))
+- *(cli)* change the adapt test's link from observed frames ([#13916](https://github.com/moq-dev/moq/pull/13916))
+- align QMux datagrams, --max-age help, and relay README with the code ([#13871](https://github.com/moq-dev/moq/pull/13871))
+- *(cli)* parse arguments before starting Tokio or rustls and size runtime per verb ([#13842](https://github.com/moq-dev/moq/pull/13842))
+- *(net,tokio,relay)* gate the unreleased kixel APIs behind _kixel ([#13766](https://github.com/moq-dev/moq/pull/13766))
+- Stop using Min Age on moq-lite-07 and delete relay join-placement state ([#13632](https://github.com/moq-dev/moq/pull/13632))
+- *(ts)* grade TS arrival on simulated time ([#13603](https://github.com/moq-dev/moq/pull/13603))
+- Deprecate end-less group finish and write_frame across timed tracks ([#12885](https://github.com/moq-dev/moq/pull/12885))
+- *(cli)* publish the grant tests' clip once their viewer has joined ([#13575](https://github.com/moq-dev/moq/pull/13575))
+- *(hls,mux,cli)* keep per-rendition work linear in a catalog ([#13326](https://github.com/moq-dev/moq/pull/13326))
+- *(cli)* give the short grant import a file as stdin ([#13360](https://github.com/moq-dev/moq/pull/13360))
+- Revert unreleased echo bitrate adaptation and deprecate 0.22 .echo APIs ([#13222](https://github.com/moq-dev/moq/pull/13222))
+- *(cli)* kill the publisher in the export drop tests, now that Ctrl-C finishes it ([#13153](https://github.com/moq-dev/moq/pull/13153))
+- *(moq-video)* note the default software H.264 fallback in the migration guides ([#13107](https://github.com/moq-dev/moq/pull/13107))
+- *(cli)* print relay and client logs when an identities test fails ([#13048](https://github.com/moq-dev/moq/pull/13048))
+- Static Hang catalogs and eager hinted sync.interval in moq-mux and @moq/publish ([#12313](https://github.com/moq-dev/moq/pull/12313))
+- Add device-independent headless Y4M/WAV I/O and listener bandwidth adaptation to moq CLI ([#12736](https://github.com/moq-dev/moq/pull/12736))
+- Enable clippy::allow_attributes across the Rust workspace ([#12704](https://github.com/moq-dev/moq/pull/12704))
+- Cooperatively stop moq import on Ctrl-C/SIGTERM and finish active tracks ([#12496](https://github.com/moq-dev/moq/pull/12496))
+
 ### Added
 
 - `moq import webrtc --listen` and `moq export webrtc --listen` take `--max-sessions` (`MOQ_WEBRTC_MAX_SESSIONS`), past which offers are answered 503.

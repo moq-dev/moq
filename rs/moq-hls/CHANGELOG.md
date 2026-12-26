@@ -7,6 +7,78 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.12](https://github.com/moq-dev/moq/compare/moq-hls-v0.22.11...moq-hls-v0.22.12) - 2026-12-26
+
+### Added
+
+- *(hls)* play a recording, or any range of it, as VOD ([#13609](https://github.com/moq-dev/moq/pull/13609))
+- *(archive)* serve metadata and ranged history without downloading media ([#13563](https://github.com/moq-dev/moq/pull/13563))
+- *(hang,msf)* limit a catalog to 1 MiB and 256 renditions ([#13228](https://github.com/moq-dev/moq/pull/13228))
+- *(mux)* size the default export delay from the source and fail empty tracks ([#13364](https://github.com/moq-dev/moq/pull/13364))
+- *(hls,webrtc,cli)* resolve cross-broadcast catalog references in HLS and WHEP export ([#13298](https://github.com/moq-dev/moq/pull/13298))
+- *(hls)* serve LL-HLS playlist delta updates ([#13149](https://github.com/moq-dev/moq/pull/13149))
+
+### Fixed
+
+- *(moq-hls)* limit what includes and playlists list ([#14259](https://github.com/moq-dev/moq/pull/14259))
+- *(hls)* keep DASH timelines from wrapping past u64 milliseconds ([#14191](https://github.com/moq-dev/moq/pull/14191))
+- *(hls)* line up recorded variants and list long GOPs without gaps ([#14015](https://github.com/moq-dev/moq/pull/14015))
+- *(hls)* start live windows at the last in-place config change ([#13977](https://github.com/moq-dev/moq/pull/13977))
+- *(hls)* keep a segment removed from a live playlist servable for a grace period ([#13926](https://github.com/moq-dev/moq/pull/13926))
+- *(hls)* keep a predecessor's LL-HLS parts across rendition replacements ([#13905](https://github.com/moq-dev/moq/pull/13905))
+- *(hls)* keep LL-HLS parts consistent as a track changes ([#13780](https://github.com/moq-dev/moq/pull/13780))
+- *(hls)* list a replaced track's last segment before EXT-X-ENDLIST ([#13779](https://github.com/moq-dev/moq/pull/13779))
+- *(hls)* serve Low-Latency HLS only when opted in ([#13757](https://github.com/moq-dev/moq/pull/13757))
+- *(hls)* percent-encode what XML cannot carry in a DASH id ([#13735](https://github.com/moq-dev/moq/pull/13735))
+- *(hls)* list a recording's whole --window, not its last 30 seconds ([#13661](https://github.com/moq-dev/moq/pull/13661))
+- *(mux,watch)* start live joins on a whole group that has time to arrive ([#13477](https://github.com/moq-dev/moq/pull/13477))
+- *(net)* judge a resumed track's live floor by the budget a reader asked for ([#13485](https://github.com/moq-dev/moq/pull/13485))
+- *(hls)* stop pausing the clock over real sockets in the reload test ([#13427](https://github.com/moq-dev/moq/pull/13427))
+- *(moq-cli)* serve exactly the named broadcast from every gateway ([#13419](https://github.com/moq-dev/moq/pull/13419))
+- *(hls)* read an open LL-HLS segment through one subscription ([#13410](https://github.com/moq-dev/moq/pull/13410))
+- *(hls)* expire lone groups from their GROUP_END and keep the DASH delay in its window ([#13398](https://github.com/moq-dev/moq/pull/13398))
+- *(hls)* bound live playlist windows by each track's max age ([#13365](https://github.com/moq-dev/moq/pull/13365))
+- *(hls)* release retired renditions that list nothing ([#13352](https://github.com/moq-dev/moq/pull/13352))
+- *(hls)* list the last segment's parts in the final playlist, and play hls.js at low latency nightly ([#13148](https://github.com/moq-dev/moq/pull/13148))
+- *(hls)* keep rendition drops off the feed lock ([#13337](https://github.com/moq-dev/moq/pull/13337))
+- *(hls)* parse playlists under a path ending in seg ([#13335](https://github.com/moq-dev/moq/pull/13335))
+- *(hls)* pin a broadcast's segment interval ([#13312](https://github.com/moq-dev/moq/pull/13312))
+- *(hls)* read import playlists from their held text ([#13250](https://github.com/moq-dev/moq/pull/13250))
+- *(hls)* stop asking upstream about sparse keys on moq-lite-05/06 copies ([#13207](https://github.com/moq-dev/moq/pull/13207))
+- *(cli)* keep imported media cached for its --max-age ([#13166](https://github.com/moq-dev/moq/pull/13166))
+- *(hls)* release a replaced rendition outside its successor's claim ([#13157](https://github.com/moq-dev/moq/pull/13157))
+- *(webrtc,hls)* keep FFmpeg WHIP in sync, and test broadcast transcodes end to end ([#13123](https://github.com/moq-dev/moq/pull/13123))
+- *(hls)* list segments from sparse group keys over moq-lite-05/06 ([#13130](https://github.com/moq-dev/moq/pull/13130))
+- *(mux,hls)* time the last frame by its neighbors and name TS as unsupported ([#13039](https://github.com/moq-dev/moq/pull/13039))
+
+### Other
+
+- reconcile release metadata and remove obsolete Cargo plan
+- merge release into main and bump 0.22 patch versions
+- *(deps)* trim tokio/full and replace futures with futures-util ([#14207](https://github.com/moq-dev/moq/pull/14207))
+- *(js)* cut the cost of five slow net and watch tests ([#14233](https://github.com/moq-dev/moq/pull/14233))
+- *(moq-hls)* narrow the unreadable-object range sweep to its boundaries ([#14244](https://github.com/moq-dev/moq/pull/14244))
+- *(kuic,relay,hls)* split the connection, cluster, and export monoliths ([#14164](https://github.com/moq-dev/moq/pull/14164))
+- consolidate the hls, kixel-net, cli, archive and stats tests ([#13951](https://github.com/moq-dev/moq/pull/13951))
+- *(hls)* pause the clock in the catalogless broadcaster tests ([#14031](https://github.com/moq-dev/moq/pull/14031))
+- *(moq-archive)* download the newest archived group only once it is read ([#13962](https://github.com/moq-dev/moq/pull/13962))
+- Avoid starting root live watchers for cold HLS Server range and recorded requests ([#13998](https://github.com/moq-dev/moq/pull/13998))
+- *(hls)* split export/rendition.rs into domain submodules ([#13944](https://github.com/moq-dev/moq/pull/13944))
+- Stop using Min Age on moq-lite-07 and delete relay join-placement state ([#13632](https://github.com/moq-dev/moq/pull/13632))
+- Deprecate end-less group finish and write_frame across timed tracks ([#12885](https://github.com/moq-dev/moq/pull/12885))
+- *(quest)* drain legacy m3 to m5 into versioned milestones ([#13481](https://github.com/moq-dev/moq/pull/13481))
+- *(hls,mux,cli)* keep per-rendition work linear in a catalog ([#13326](https://github.com/moq-dev/moq/pull/13326))
+- Sweep fan-out benchmarks over publishers and viewers and add HLS fan-out ([#12879](https://github.com/moq-dev/moq/pull/12879))
+- Serve LL-HLS playlists with blocking reload ([#12733](https://github.com/moq-dev/moq/pull/12733))
+- Static Hang catalogs and eager hinted sync.interval in moq-mux and @moq/publish ([#12313](https://github.com/moq-dev/moq/pull/12313))
+- Enable clippy::allow_attributes across the Rust workspace ([#12704](https://github.com/moq-dev/moq/pull/12704))
+- *(moq-hls)* fuzz HLS export, and check moq-mux exporter timestamp ticks ([#12720](https://github.com/moq-dev/moq/pull/12720))
+- *(hls)* verify open LL-HLS parts across joins, listing and resize ([#12722](https://github.com/moq-dev/moq/pull/12722))
+- *(rs)* gate explicit panics in six untrusted-input crates ([#12703](https://github.com/moq-dev/moq/pull/12703))
+- Never serve different bytes under one HLS segment URL across edges ([#12598](https://github.com/moq-dev/moq/pull/12598))
+- Cooperatively stop moq import on Ctrl-C/SIGTERM and finish active tracks ([#12496](https://github.com/moq-dev/moq/pull/12496))
+- Migrate workspace model-checker dependency from kla to klaw 0.6.0 ([#12674](https://github.com/moq-dev/moq/pull/12674))
+
 ### Added
 
 - `export::Rendition::vod(start..end)` returns the playlist of a whole recording or any range of it (`export::vod::Playlist`), reading only that rendition's frame headers over that range. `Server` answers `media.m3u8?start=&end=` with it, in decimal seconds of media time, and a master carries both to its media playlists. A finished recording lists as a VOD playlist whose target duration is its longest segment's, an object its store can't read lists as gaps, and each config the catalog declared maps its own init. `Broadcaster::vod_start(range)` finds where the renditions of a complete range start together, for `export::vod::Playlist::with_align`, which lists gaps up to a rendition that starts late and nothing for the segments a long GOP runs over; a master served for the range does so. `Error::RangeTooLong` and `Error::UntimedTrack` (`Error::is_range_refused`) are the ranges no playlist serves.

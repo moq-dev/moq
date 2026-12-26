@@ -7,6 +7,84 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.12](https://github.com/moq-dev/moq/compare/moq-video-v0.22.11...moq-video-v0.22.12) - 2026-12-26
+
+### Added
+
+- *(video)* import planar GPU frames through a shared render::Importer ([#13961](https://github.com/moq-dev/moq/pull/13961))
+- *(video)* reuse a buffer across CPU readbacks with Pending::wait_into ([#13957](https://github.com/moq-dev/moq/pull/13957))
+- *(moq-video)* report the capture's cursor beside its frames ([#13509](https://github.com/moq-dev/moq/pull/13509))
+- *(video)* report GPU capacity and health ([#13388](https://github.com/moq-dev/moq/pull/13388))
+- *(video)* capture from the caller's portal session ([#13508](https://github.com/moq-dev/moq/pull/13508))
+- *(moq-video)* adopt kodecs-vaapi 0.7's frame, encode and probe APIs ([#13506](https://github.com/moq-dev/moq/pull/13506))
+- *(video)* encode H.264 on multiple threads with kodecs-h264 ([#13420](https://github.com/moq-dev/moq/pull/13420))
+- *(video,cli)* retain unwatched simulcast rungs while funded ([#13333](https://github.com/moq-dev/moq/pull/13333))
+- *(video)* name the driver's minimum when a picture is too small to encode ([#13121](https://github.com/moq-dev/moq/pull/13121))
+- *(video)* warn once when kodecs-h264 encodes slower than real time ([#13088](https://github.com/moq-dev/moq/pull/13088))
+- *(mux)* declare static jitter, framerate, and bitrate in the first catalog ([#12862](https://github.com/moq-dev/moq/pull/12862))
+- *(video)* encode AV1 through VA-API ([#12846](https://github.com/moq-dev/moq/pull/12846))
+- *(moq-video)* copy CUDA frames into caller-owned memory ([#13038](https://github.com/moq-dev/moq/pull/13038))
+- *(transcode)* opt-in decoder pool and warm encoders ([#12845](https://github.com/moq-dev/moq/pull/12845))
+- *(publish)* serve JPEG thumbnails on demand from browser capture and moq CLI ([#12707](https://github.com/moq-dev/moq/pull/12707))
+- *(moq-video)* add pure-Rust H.264 encoding and decoding with kodecs-h264 ([#12637](https://github.com/moq-dev/moq/pull/12637))
+
+### Fixed
+
+- *(video)* bound kodecs-h264 to one picture per access unit ([#14197](https://github.com/moq-dev/moq/pull/14197))
+- *(video)* export textures in an explicit BT.601 or BT.709 color ([#14195](https://github.com/moq-dev/moq/pull/14195))
+- *(video)* always drain CUDA before releasing a slot, and open NVENC converters lazily ([#14118](https://github.com/moq-dev/moq/pull/14118))
+- *(video,audio)* disable default features on Apple objc2 bindings ([#14107](https://github.com/moq-dev/moq/pull/14107))
+- *(video)* compile only the platform's own wgpu backend ([#14066](https://github.com/moq-dev/moq/pull/14066))
+- *(audio)* start automatic playout at 40 ms and honor short fixed delays for pulled PCM ([#13912](https://github.com/moq-dev/moq/pull/13912))
+- *(transcode)* give live and fetched open-GOP groups the same pictures ([#13904](https://github.com/moq-dev/moq/pull/13904))
+- *(video)* declare the color space in Media Foundation H.264 SPS ([#13866](https://github.com/moq-dev/moq/pull/13866))
+- *(video)* copy the parameter sets the VideoToolbox decoder keeps ([#13756](https://github.com/moq-dev/moq/pull/13756))
+- *(video)* tear down the codec thread when an open is cancelled ([#13692](https://github.com/moq-dev/moq/pull/13692))
+- *(mux,watch)* start live joins on a whole group that has time to arrive ([#13477](https://github.com/moq-dev/moq/pull/13477))
+- *(video)* give up on MediaCodec only once it goes silent ([#13593](https://github.com/moq-dev/moq/pull/13593))
+- *(moq-video)* decode NVDEC through kodecs-nvenc's safe decoder ([#13480](https://github.com/moq-dev/moq/pull/13480))
+- *(moq-video)* pass the catalog's reorder depth to kodecs-h264 ([#13446](https://github.com/moq-dev/moq/pull/13446))
+- *(moq-transcode)* abort transcoded groups that lost a picture ([#13191](https://github.com/moq-dev/moq/pull/13191))
+- *(moq-video)* skip damaged V4L2 camera frames ([#13423](https://github.com/moq-dev/moq/pull/13423))
+- *(transcode)* reset the decoder after a corrupt group instead of reopening it ([#13086](https://github.com/moq-dev/moq/pull/13086))
+- revert unreleased 0.22 audit APIs and internalize cluster reset key ([#13279](https://github.com/moq-dev/moq/pull/13279))
+- *(video,cli,docs)* gate kodecs-h264 encode, split import raw, and clean up docs ([#13278](https://github.com/moq-dev/moq/pull/13278))
+- *(ci)* repair the Nightly lint, capture, Windows and TSan media jobs ([#13156](https://github.com/moq-dev/moq/pull/13156))
+- *(watch)* ease native video onto higher playout delays ([#12998](https://github.com/moq-dev/moq/pull/12998))
+- *(moq-video)* carry on past damaged pictures in kodecs-h264 ([#13089](https://github.com/moq-dev/moq/pull/13089))
+- *(video)* stop encoding unwatched simulcast rungs in Producer::write ([#12860](https://github.com/moq-dev/moq/pull/12860))
+- *(moq-video)* shut down the Media Foundation encoder before releasing it ([#12996](https://github.com/moq-dev/moq/pull/12996))
+- *(video)* correct stale dead_code expectations in backend tests ([#12963](https://github.com/moq-dev/moq/pull/12963))
+- *(moq-video)* wait for MediaCodec input buffers instead of dropping frames ([#12798](https://github.com/moq-dev/moq/pull/12798))
+- *(video)* confirm WGC window resizes against the live capture item ([#12755](https://github.com/moq-dev/moq/pull/12755))
+
+### Other
+
+- reconcile release metadata and remove obsolete Cargo plan
+- merge release into main and bump 0.22 patch versions
+- *(deps)* trim tokio/full and replace futures with futures-util ([#14207](https://github.com/moq-dev/moq/pull/14207))
+- Keep catalog rendition ID and move track on mid-recording decoder changes in Rust importers ([#13992](https://github.com/moq-dev/moq/pull/13992))
+- Consolidate tests in moq-audio, moq-video, moq-transcode, and moq-gst ([#13932](https://github.com/moq-dev/moq/pull/13932))
+- *(video)* precompile nv12.wgsl and drop naga from vulkan-video ([#13939](https://github.com/moq-dev/moq/pull/13939))
+- Stop using Min Age on moq-lite-07 and delete relay join-placement state ([#13632](https://github.com/moq-dev/moq/pull/13632))
+- *(video)* run the MediaCodec encoder's unit tests in the merge gate ([#13690](https://github.com/moq-dev/moq/pull/13690))
+- On-demand encoding does not pop between GoPs ([#13566](https://github.com/moq-dev/moq/pull/13566))
+- Deprecate end-less group finish and write_frame across timed tracks ([#12885](https://github.com/moq-dev/moq/pull/12885))
+- *(moq-video)* submit synthetic WGC frames and verify decoded color on Windows ([#11806](https://github.com/moq-dev/moq/pull/11806))
+- *(moq-video)* close the kodecs API audit ([#13549](https://github.com/moq-dev/moq/pull/13549))
+- *(moq-video)* adopt kodecs-v4l's safe V4L2 APIs ([#13483](https://github.com/moq-dev/moq/pull/13483))
+- *(moq-video)* encode NVENC through kodecs-nvenc 0.6's safe encoder ([#13422](https://github.com/moq-dev/moq/pull/13422))
+- *(moq-video)* note the default software H.264 fallback in the migration guides ([#13107](https://github.com/moq-dev/moq/pull/13107))
+- *(moq-video)* run the WGC cursor and color tests on a 1024x768 desktop ([#12836](https://github.com/moq-dev/moq/pull/12836))
+- *(video)* read thumbnail orientation without cloning the catalog ([#12815](https://github.com/moq-dev/moq/pull/12815))
+- Static Hang catalogs and eager hinted sync.interval in moq-mux and @moq/publish ([#12313](https://github.com/moq-dev/moq/pull/12313))
+- Add device-independent headless Y4M/WAV I/O and listener bandwidth adaptation to moq CLI ([#12736](https://github.com/moq-dev/moq/pull/12736))
+- Enable clippy::allow_attributes across the Rust workspace ([#12704](https://github.com/moq-dev/moq/pull/12704))
+- trim unused media and routing code and enforce Fallow checks ([#12768](https://github.com/moq-dev/moq/pull/12768))
+- *(deps)* refresh Cargo dependencies and preserve the mDNS API ([#12697](https://github.com/moq-dev/moq/pull/12697))
+- *(media)* replay audio and video decode lifecycles with klaw ([#12723](https://github.com/moq-dev/moq/pull/12723))
+- Cooperatively stop moq import on Ctrl-C/SIGTERM and finish active tracks ([#12496](https://github.com/moq-dev/moq/pull/12496))
+
 ### Fixed
 
 - The `kodecs-h264` decoder returns at most one picture per access unit and stops decoding one once a second picture comes out of it, counting each extra that comes out as lost. It used to queue every picture, so a publisher could make a viewer hold hundreds of full-size pictures with one frame of a few kilobytes ([#14160](https://github.com/moq-dev/moq/issues/14160)).

@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.12](https://github.com/moq-dev/moq/compare/moq-srt-v0.22.11...moq-srt-v0.22.12) - 2026-12-26
+
+### Added
+
+- *(hang,srt)* carry SRT ingest link stats in broadcast reports ([#13958](https://github.com/moq-dev/moq/pull/13958))
+- *(moq-uring)* one UDP port for QUIC, WebRTC, and SRT on io_uring ([#13565](https://github.com/moq-dev/moq/pull/13565))
+- *(srt)* log each connection's link health ([#13567](https://github.com/moq-dev/moq/pull/13567))
+- *(srt)* cap a pull's bitrate with Export::rate ([#13132](https://github.com/moq-dev/moq/pull/13132))
+- *(net,mux)* bound the live tracks one ingested publisher holds ([#12886](https://github.com/moq-dev/moq/pull/12886))
+- *(srt)* serve SRT on the QUIC port's demux, and abort silent ingests ([#13042](https://github.com/moq-dev/moq/pull/13042))
+- *(moq-srt)* enforce a listener's minimum AES key length ([#12848](https://github.com/moq-dev/moq/pull/12848))
+- *(srt)* add caller-selectable AES-128/192/256 key length ([#12699](https://github.com/moq-dev/moq/pull/12699))
+
+### Fixed
+
+- *(srt)* hold listener plays past lingering finished broadcasts ([#13876](https://github.com/moq-dev/moq/pull/13876))
+- *(moq-mux)* start TS exports at once and record variable-rate muxRate as 0 ([#13093](https://github.com/moq-dev/moq/pull/13093))
+- *(srt)* end a connection once a vanished caller's data is released ([#13302](https://github.com/moq-dev/moq/pull/13302))
+
+### Other
+
+- merge release into main and bump 0.22 patch versions
+- *(deps)* trim tokio/full and replace futures with futures-util ([#14207](https://github.com/moq-dev/moq/pull/14207))
+- *(srt)* run SRT-to-SRT tests on the simulated network ([#13920](https://github.com/moq-dev/moq/pull/13920))
+- Cap catalog-driven MPEG-TS export padding to a host ceiling ([#13959](https://github.com/moq-dev/moq/pull/13959))
+- file an issue while Nightly's x86-64 Gate fails, and fix its red suites ([#13642](https://github.com/moq-dev/moq/pull/13642))
+- *(ts)* grade TS arrival on simulated time ([#13603](https://github.com/moq-dev/moq/pull/13603))
+- *(moq-srt)* adopt kodecs-srt 0.7's Listener and Connection ([#13482](https://github.com/moq-dev/moq/pull/13482))
+- *(srt)* run the shared-port capped pull on the simulated network ([#13262](https://github.com/moq-dev/moq/pull/13262))
+- *(srt)* make the slow publisher clock export four times cheaper ([#13003](https://github.com/moq-dev/moq/pull/13003))
+- stop three flakes that race a port or a retransmitted dial ([#12994](https://github.com/moq-dev/moq/pull/12994))
+- Benchmark moq-rtmp, moq-srt (on simulated UDP), and moq-rtsp TCP ingest on swole ([#12711](https://github.com/moq-dev/moq/pull/12711))
+- *(srt)* check publisher marker origins on a paused clock ([#12729](https://github.com/moq-dev/moq/pull/12729))
+- Cooperatively stop moq import on Ctrl-C/SIGTERM and finish active tracks ([#12496](https://github.com/moq-dev/moq/pull/12496))
+
 ## [0.22.11](https://github.com/moq-dev/moq/compare/moq-srt-v0.22.10...moq-srt-v0.22.11) - 2026-12-26
 
 ### Other

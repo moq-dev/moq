@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.33](https://github.com/moq-dev/moq/compare/moq-archive-v0.0.32...moq-archive-v0.0.33) - 2026-12-26
+
+### Added
+
+- *(cli)* read MKV and FLV exports from the start unless --delay is set ([#13972](https://github.com/moq-dev/moq/pull/13972))
+- *(hls)* play a recording, or any range of it, as VOD ([#13609](https://github.com/moq-dev/moq/pull/13609))
+- *(archive)* serve metadata and ranged history without downloading media ([#13563](https://github.com/moq-dev/moq/pull/13563))
+- *(archive)* list a growing archive only while it is read ([#12899](https://github.com/moq-dev/moq/pull/12899))
+
+### Fixed
+
+- *(net)* deliver every group a reader already holds, however late ([#13741](https://github.com/moq-dev/moq/pull/13741))
+- *(moq-archive)* expire every piece of a split group that lost its head ([#13679](https://github.com/moq-dev/moq/pull/13679))
+- *(archive)* end a completed recording's unfinished tracks cleanly ([#12989](https://github.com/moq-dev/moq/pull/12989))
+
+### Other
+
+- reconcile release metadata and remove obsolete Cargo plan
+- merge release into main and bump 0.22 patch versions
+- *(deps)* trim tokio/full and replace futures with futures-util ([#14207](https://github.com/moq-dev/moq/pull/14207))
+- consolidate the hls, kixel-net, cli, archive and stats tests ([#13951](https://github.com/moq-dev/moq/pull/13951))
+- *(moq-archive)* download the newest archived group only once it is read ([#13962](https://github.com/moq-dev/moq/pull/13962))
+- *(moq-archive)* replace s3s with an axum S3 fake ([#13873](https://github.com/moq-dev/moq/pull/13873))
+- Deprecate end-less group finish and write_frame across timed tracks ([#12885](https://github.com/moq-dev/moq/pull/12885))
+- Migrate workspace model-checker dependency from kla to klaw 0.6.0 ([#12674](https://github.com/moq-dev/moq/pull/12674))
+
 ### Changed
 
 - A growing archive nobody reads is no longer listed: `Config::refresh` paces listing only while something reads the broadcast, and a reader arriving after a pause lists it at once and starts at the newest stored group. A track added while nobody reads appears with the next reader.

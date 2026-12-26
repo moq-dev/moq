@@ -7,6 +7,98 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.7](https://github.com/moq-dev/moq/compare/moq-tokio-v0.22.6...moq-tokio-v0.22.7) - 2026-12-26
+
+### Added
+
+- *(ffi)* log native errors until the app picks a level ([#14255](https://github.com/moq-dev/moq/pull/14255))
+- *(kixel-net,moq-net,moq-relay)* push tracks to one listener over kixel links ([#14095](https://github.com/moq-dev/moq/pull/14095))
+- *(kixel-net)* forward 1:1 datagram flows across links and relays ([#14069](https://github.com/moq-dev/moq/pull/14069))
+- *(tokio)* move a client's live QUIC sessions to a new address ([#14005](https://github.com/moq-dev/moq/pull/14005))
+- *(cli)* structured play metrics, mono audio files, and audio kind for raw imports ([#13975](https://github.com/moq-dev/moq/pull/13975))
+- *(net)* retry a first connect closed with TOO_MANY_REQUESTS ([#13910](https://github.com/moq-dev/moq/pull/13910))
+- *(kuic,net)* give up stream and datagram data that would arrive past its deadline ([#13507](https://github.com/moq-dev/moq/pull/13507))
+- *(moq-uring)* one UDP port for QUIC, WebRTC, and SRT on io_uring ([#13565](https://github.com/moq-dev/moq/pull/13565))
+- *(tokio)* key the cluster listener's stateless resets by role ([#13243](https://github.com/moq-dev/moq/pull/13243))
+- *(moq-lite)* omit frame sizes from lite-08 metadata ([#12414](https://github.com/moq-dev/moq/pull/12414))
+- *(auth)* grant 1:1 tunnel dial and accept rights ([#12842](https://github.com/moq-dev/moq/pull/12842))
+- *(relay)* warn on expired TLS certificates and expose cert metrics ([#13092](https://github.com/moq-dev/moq/pull/13092))
+- *(cli)* group help, explain startup failures and reuse relay certificate pairs ([#13105](https://github.com/moq-dev/moq/pull/13105))
+- *(srt)* serve SRT on the QUIC port's demux, and abort silent ingests ([#13042](https://github.com/moq-dev/moq/pull/13042))
+- *(net,tokio)* report failed addresses when a connect times out ([#12997](https://github.com/moq-dev/moq/pull/12997))
+- *(relay)* serve QUIC from one worker per core by default on Linux ([#12880](https://github.com/moq-dev/moq/pull/12880))
+- *(quic)* send Retry under load on public listeners ([#12830](https://github.com/moq-dev/moq/pull/12830))
+- *(publish)* adapt bitrate from viewer echo reports ([#12741](https://github.com/moq-dev/moq/pull/12741))
+- *(webrtc)* serve WHIP and WHEP on a QUIC listener's shared port ([#12710](https://github.com/moq-dev/moq/pull/12710))
+- *(qmux)* pace live session grants over TCP, TLS and WebSocket ([#12717](https://github.com/moq-dev/moq/pull/12717))
+
+### Fixed
+
+- *(relay)* cap an IPv6 /48's share of handshakes and /announced reads ([#14235](https://github.com/moq-dev/moq/pull/14235))
+- *(relay)* bound unfinished TCP handshakes and /announced reads per source ([#14190](https://github.com/moq-dev/moq/pull/14190))
+- *(tokio,relay,uring)* reject URL smuggling through Host and CONNECT ([#14182](https://github.com/moq-dev/moq/pull/14182))
+- bound cap marks, buffered video memory, and remembered WebSocket wins ([#14130](https://github.com/moq-dev/moq/pull/14130))
+- *(tokio)* keep a startup pause from failing the mDNS advertise gate ([#14173](https://github.com/moq-dev/moq/pull/14173))
+- *(uring)* report a reset or malformed CONNECT stream as an error ([#14166](https://github.com/moq-dev/moq/pull/14166))
+- *(tokio)* keep the clock example's subscriber running across minutes ([#14041](https://github.com/moq-dev/moq/pull/14041))
+- *(kuic)* reset a client whose handshake a restarted server never confirmed ([#13981](https://github.com/moq-dev/moq/pull/13981))
+- *(relay)* dial a LAN peer as its latest advertisement says ([#13739](https://github.com/moq-dev/moq/pull/13739))
+- *(tokio)* report at most 256 LAN peers without a secret ([#13737](https://github.com/moq-dev/moq/pull/13737))
+- *(net)* drain the HTTP/3 critical streams instead of pausing them ([#13696](https://github.com/moq-dev/moq/pull/13696))
+- *(net)* keep transport::web::Recv compatible with published 0.22.5 implementors ([#13676](https://github.com/moq-dev/moq/pull/13676))
+- *(kuic)* evict only paused streams over unread data, and drain paced streams ([#13479](https://github.com/moq-dev/moq/pull/13479))
+- *(relay,tokio)* require verified TLS schemes for LAN peers and pin localhost ([#13411](https://github.com/moq-dev/moq/pull/13411))
+- revert unreleased 0.22 audit APIs and internalize cluster reset key ([#13279](https://github.com/moq-dev/moq/pull/13279))
+- *(kuic)* charge the send window for the memory it holds ([#13330](https://github.com/moq-dev/moq/pull/13330))
+- *(kuic)* hold a stream slot until all its state is gone ([#13355](https://github.com/moq-dev/moq/pull/13355))
+- *(tokio)* escape terminal control characters in log fields ([#13349](https://github.com/moq-dev/moq/pull/13349))
+- *(net,tokio,uring)* bound WebTransport stream sorting and end a session the peer closed ([#13203](https://github.com/moq-dev/moq/pull/13203))
+- *(kuic)* derive staleness from our own idle timeout ([#13340](https://github.com/moq-dev/moq/pull/13340))
+- *(rtsp)* keep retina from acting on or logging server-supplied URLs ([#13314](https://github.com/moq-dev/moq/pull/13314))
+- *(tokio,auth,relay)* bound the fingerprint fetch and pin localhost ([#13315](https://github.com/moq-dev/moq/pull/13315))
+- *(kuic)* free a closed connection's buffers and bound its closing period ([#13299](https://github.com/moq-dev/moq/pull/13299))
+- *(tokio)* settle a session on every complete WebTransport capsule ([#13252](https://github.com/moq-dev/moq/pull/13252))
+- *(net,js)* keep readers when a connection leaves its session ([#12999](https://github.com/moq-dev/moq/pull/12999))
+- *(kuic)* make connection phases move only forward ([#13206](https://github.com/moq-dev/moq/pull/13206))
+- *(auth)* judge a client certificate chain once, at the handshake ([#13205](https://github.com/moq-dev/moq/pull/13205))
+- *(tokio)* write each log event as exactly one line ([#13190](https://github.com/moq-dev/moq/pull/13190))
+- *(ci)* repair the Nightly lint, capture, Windows and TSan media jobs ([#13156](https://github.com/moq-dev/moq/pull/13156))
+- *(kuic)* detect one-way cuts within three probe intervals ([#12832](https://github.com/moq-dev/moq/pull/12832))
+- *(tokio)* keep log lines after a refused level check, and name the failing RTSP session ([#12896](https://github.com/moq-dev/moq/pull/12896))
+- *(relay)* print one error prefix, log the internal listener, and correct stale docs ([#13036](https://github.com/moq-dev/moq/pull/13036))
+- *(test)* stop the untrusted-cert TLS test stalling on a held IPv6 port ([#12837](https://github.com/moq-dev/moq/pull/12837))
+- *(kuic)* pace split Initial flights through handshake retries ([#12715](https://github.com/moq-dev/moq/pull/12715))
+
+### Other
+
+- reconcile release metadata and remove obsolete Cargo plan
+- merge release into main and bump 0.22 patch versions
+- *(deps)* trim tokio/full and replace futures with futures-util ([#14207](https://github.com/moq-dev/moq/pull/14207))
+- *(cli,bench)* split the CLI guide per verb and the bench README per suite ([#14163](https://github.com/moq-dev/moq/pull/14163))
+- *(kongest)* correct how fast KBR follows a lossless capacity drop ([#14148](https://github.com/moq-dev/moq/pull/14148))
+- *(net)* run the relay flight's JavaScript relay on host time ([#14028](https://github.com/moq-dev/moq/pull/14028))
+- *(deps)* drop wiremock, tower-http 0.7, and the direct chrono dev-dependency ([#14013](https://github.com/moq-dev/moq/pull/14013))
+- speed up the stale-copy and handover model searches ([#13935](https://github.com/moq-dev/moq/pull/13935))
+- *(transport)* run one contract over every transport backend ([#13921](https://github.com/moq-dev/moq/pull/13921))
+- *(tokio)* cover the WebSocket to QUIC upgrade on a manual clock ([#13860](https://github.com/moq-dev/moq/pull/13860))
+- *(net,tokio,relay)* gate the unreleased kixel APIs behind _kixel ([#13766](https://github.com/moq-dev/moq/pull/13766))
+- *(kuic,net)* hold stream and datagram deadlines for a later cut ([#13759](https://github.com/moq-dev/moq/pull/13759))
+- Stop using Min Age on moq-lite-07 and delete relay join-placement state ([#13632](https://github.com/moq-dev/moq/pull/13632))
+- Deprecate end-less group finish and write_frame across timed tracks ([#12885](https://github.com/moq-dev/moq/pull/12885))
+- Run hop-by-hop MoQ as a kixel-00-wip service on opt-in 0.22.x relays ([#13471](https://github.com/moq-dev/moq/pull/13471))
+- Add native Service::Stream unicast forwarding to kixel-net and opt-in moq-relay ([#13303](https://github.com/moq-dev/moq/pull/13303))
+- *(tokio)* move fresh_port and dialer tests onto the simulated network ([#13415](https://github.com/moq-dev/moq/pull/13415))
+- Revert unreleased echo bitrate adaptation and deprecate 0.22 .echo APIs ([#13222](https://github.com/moq-dev/moq/pull/13222))
+- Random fault schedules run against a simulated relay cluster ([#12829](https://github.com/moq-dev/moq/pull/12829))
+- correct raw track, announce, and route guidance in the SDK guides ([#13040](https://github.com/moq-dev/moq/pull/13040))
+- stop three flakes that race a port or a retransmitted dial ([#12994](https://github.com/moq-dev/moq/pull/12994))
+- *(net,tokio)* cut per-group Drops/Ledger/Delivered churn and WebTransport uni-header boxing ([#12802](https://github.com/moq-dev/moq/pull/12802))
+- Prepare Phase 1 moq crates for wasm32-wasip1 ([#12760](https://github.com/moq-dev/moq/pull/12760))
+- Add device-independent headless Y4M/WAV I/O and listener bandwidth adaptation to moq CLI ([#12736](https://github.com/moq-dev/moq/pull/12736))
+- Enable clippy::allow_attributes across the Rust workspace ([#12704](https://github.com/moq-dev/moq/pull/12704))
+- Address validation and bounded per-source admission on the cluster QUIC listener ([#12687](https://github.com/moq-dev/moq/pull/12687))
+- Migrate workspace model-checker dependency from kla to klaw 0.6.0 ([#12674](https://github.com/moq-dev/moq/pull/12674))
+
 ### Added
 
 - `Client::rebind` moves a client's live QUIC sessions, and its later dials, to a new local address without a redial. Call it when the device changes networks.

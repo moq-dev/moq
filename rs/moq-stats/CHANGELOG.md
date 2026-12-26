@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.7](https://github.com/moq-dev/moq/compare/moq-stats-v0.22.6...moq-stats-v0.22.7) - 2026-12-26
+
+### Added
+
+- *(stats)* report the peak number of listed tracks per session ([#12728](https://github.com/moq-dev/moq/pull/12728))
+
+### Fixed
+
+- *(stats,relay)* finish a draining relay's stats once its accepted sessions leave ([#13432](https://github.com/moq-dev/moq/pull/13432))
+- *(stats)* build a root view's tracks only while someone reads them ([#13313](https://github.com/moq-dev/moq/pull/13313))
+- *(stats)* keep a path's bucket counters across adjacent lifetimes ([#12895](https://github.com/moq-dev/moq/pull/12895))
+- *(net)* refuse control characters in published broadcast paths ([#12897](https://github.com/moq-dev/moq/pull/12897))
+
+### Other
+
+- merge release into main and bump 0.22 patch versions
+- *(deps)* trim tokio/full and replace futures with futures-util ([#14207](https://github.com/moq-dev/moq/pull/14207))
+- consolidate the hls, kixel-net, cli, archive and stats tests ([#13951](https://github.com/moq-dev/moq/pull/13951))
+- In-process observer for drained stats reports ([#13997](https://github.com/moq-dev/moq/pull/13997))
+- Stop using Min Age on moq-lite-07 and delete relay join-placement state ([#13632](https://github.com/moq-dev/moq/pull/13632))
+- Deprecate end-less group finish and write_frame across timed tracks ([#12885](https://github.com/moq-dev/moq/pull/12885))
+- Add limit refusal reason across moq-auth, moq-net, moq-relay, and stats ([#13501](https://github.com/moq-dev/moq/pull/13501))
+- Count egress stats only for requests that are served ([#13494](https://github.com/moq-dev/moq/pull/13494))
+- Prepare Phase 1 moq crates for wasm32-wasip1 ([#12760](https://github.com/moq-dev/moq/pull/12760))
+- Enable clippy::allow_attributes across the Rust workspace ([#12704](https://github.com/moq-dev/moq/pull/12704))
+
 ## [0.22.6](https://github.com/moq-dev/moq/compare/moq-stats-v0.22.5...moq-stats-v0.22.6) - 2026-12-24
 
 ### Other
