@@ -21,8 +21,18 @@ const RATE = 30 * SIZE;
 const LATENCY = Duration.millis(60);
 const URL_ = new URL("https://localhost:4443/");
 
-/** One viewer joining every 100 ms over a group: the frames each was handed, by how far in it joined. */
-async function sweep(delay: Delay, bottleneck: Bottleneck, seconds: number): Promise<[number, number[]][]> {
+/** Frames between joins, 100 ms apart. */
+const STEP = 3;
+/** Tests the joins split over, each viewer having a link of its own, so none nears the time limit on a busy host. */
+const SPLIT = 2;
+
+/** One viewer joining every `SPLIT` steps over a group, from step `offset`: the frames each was handed, by how far in it joined. */
+async function sweep(
+	delay: Delay,
+	bottleneck: Bottleneck,
+	seconds: number,
+	offset: number,
+): Promise<[number, number[]][]> {
 	using clock = manual();
 	const origin = new Net.Origin.Producer();
 	const route = origin.route(Net.Path.from("live"));
@@ -67,7 +77,7 @@ async function sweep(delay: Delay, bottleneck: Bottleneck, seconds: number): Pro
 	const from = 4 * GOP;
 	for (let index = 0; index < from + GOP + seconds * 30; index++) {
 		const since = index - from;
-		if (since >= 0 && since < GOP && since % 3 === 0) void join((since / 3) * 100);
+		if (since >= 0 && since < GOP && since % (SPLIT * STEP) === offset * STEP) void join((since / STEP) * 100);
 		media.encode(payload, Duration.micros(Math.round(index * FRAME * 1000)), index % GOP === 0);
 		await clock.advance(
 			Duration.micros(Math.round((index + 1) * FRAME * 1000)).sub(
@@ -82,19 +92,23 @@ async function sweep(delay: Delay, bottleneck: Bottleneck, seconds: number): Pro
 }
 
 for (const max of [500, 5000]) {
-	test(`every max-only join within ${max} ms plays whole groups`, async () => {
-		// Quick enough to carry the group joined on before that expires.
-		const link = { rate: 6 * RATE, queue: Duration.millis(100) };
-		const warnings = spyOn(console, "warn").mockImplementation(() => {});
-		onTestFinished(() => void warnings.mockRestore());
-		for (const [joined, read] of await sweep({ max: Duration.millis(max) }, link, 3)) {
-			const [first] = read;
-			expect({ joined, whole: first % GOP === 0, read }).toEqual({
-				joined,
-				whole: true,
-				read: Array.from({ length: read.length }, (_, i) => first + i),
-			});
-			expect(read.length).toBeGreaterThan(GOP);
-		}
-	});
+	for (let offset = 0; offset < SPLIT; offset++) {
+		test(`every max-only join within ${max} ms plays whole groups (${offset + 1}/${SPLIT})`, async () => {
+			// Quick enough to carry the group joined on before that expires.
+			const link = { rate: 6 * RATE, queue: Duration.millis(100) };
+			const warnings = spyOn(console, "warn").mockImplementation(() => {});
+			onTestFinished(() => void warnings.mockRestore());
+			const joins = await sweep({ max: Duration.millis(max) }, link, 3, offset);
+			expect(joins.length).toBe(GOP / STEP / SPLIT);
+			for (const [joined, read] of joins) {
+				const [first] = read;
+				expect({ joined, whole: first % GOP === 0, read }).toEqual({
+					joined,
+					whole: true,
+					read: Array.from({ length: read.length }, (_, i) => first + i),
+				});
+				expect(read.length).toBeGreaterThan(GOP);
+			}
+		});
+	}
 }

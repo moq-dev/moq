@@ -47,7 +47,10 @@
 		"webpack-cli",
 		"moq-doc-api",
 		// Declared in doc/.vitepress/api/package.json, which is ignored above.
-		"typedoc-plugin-markdown"
+		"typedoc-plugin-markdown",
+		// The js/*/bench scripts import the root's copy: a devDependency on the package
+		// itself would install it in every downstream workspace that mounts js/*.
+		"playwright"
 	],
 	// Installed by the Nix dev shell or the OS.
 	"ignoreBinaries": ["just", "nix", "parec", "safaridriver", "top"],

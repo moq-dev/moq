@@ -2,6 +2,7 @@
 	"name": "moq",
 	"version": "0.0.0",
 	"devDependencies": {
+		"@babel/parser": "^8.1.9",
 		"@biomejs/biome": "^2.6.12",
 		"@kixelated/libavjs-webcodecs-polyfill": "^0.5.6",
 		"@moq/auth": "workspace:*",
@@ -14,7 +15,11 @@
 		"@moq/web-transport": "^0.2.0",
 		"esbuild": "^0.28.1",
 		"fallow": "4.0.0",
-		"fallow-type-aware": "4.0.0"
+		"fallow-type-aware": "4.0.0",
+		"fast-check": "^5.0.1",
+		"playwright": "1.64.1",
+		"publint": "^0.3.25",
+		"typedoc": "^0.28.20"
 	},
 	"//overrides": "Drop these when upstream stops pinning vulnerable build dependencies.",
 	"overrides": {
