@@ -1898,6 +1898,7 @@ impl CachedFetch {
 			true => queue(&fills, key, &request),
 			false => None,
 		};
+		kio::sim_sometimes!(result.is_some(), "a fetch asks upstream");
 		// Hold a hit until the caller polls, so an abandoned fetch cannot abort it.
 		let hit = match cached {
 			Poll::Ready(Ok(group)) => Some(Box::new(group)),

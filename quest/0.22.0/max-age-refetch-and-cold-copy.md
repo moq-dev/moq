@@ -61,7 +61,7 @@ Boundaries and non-goals: keep `phase = "additive"` (`just api-diff --deny` pass
   - Open `requests()` (`append: false`) track with groups `0` (no `GROUP_END`) and `10000` (`max = 1000 ms`): delivers fresh group `0` immediately once `10000` lands without waiting out or convicting by wall clock.
   - Cold copy where `SUBSCRIBE_START` reports `largest = 10000`, group `0` (no `GROUP_END`) lands, and nothing above `0` arrives: delivers group `0` after `ledger::GRACE` rather than hanging or falsely writing it off as stale.
 - Run `just check`, `just api-diff --deny`, and `just test interop --all`.
-- Once [sim-metamorphic-cache](/quest/0.22.0/sim-metamorphic-cache.md) lands, remove `live_join_on_a_cold_copy` from `KNOWN` in `rs/moq-net/tests/integration/cache_oracle/mod.rs` and confirm `cache_oracle::found_bugs_stay_fixed` passes.
+- Remove `live_join_on_a_cold_copy` from `KNOWN` in `rs/moq-net/tests/integration/cache_oracle/mod.rs` and confirm `cache_oracle::found_bugs_stay_fixed` passes.
 
 Public API: none (behavior-only bug fix). Wire: none.
 

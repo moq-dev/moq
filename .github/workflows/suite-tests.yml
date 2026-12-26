@@ -32,6 +32,7 @@ jobs:
         # viewer: diff-independent, since a break can arrive through the relay,
         # js/net, or the wire between them.
         # `test seed-smoke` runs a tenth of the seeds Weekly release sweeps.
+        # `test cache-oracle` compares what relays that cached answer against ones that did not over random scripts from a fresh seed; PRs run a fixed few.
         # `rs rung-disable` proves FFI simulcast disable and recovery on a shaped BBR3 uplink.
         # `rs watch-shaped` proves moq-watch switches its video down and back up on a bufferbloated downlink.
         # `test resume-model` sweeps resume against its model from a fresh seed; PRs run a fixed 64.
@@ -51,7 +52,9 @@ jobs:
         # `c sanitize` and `cpp sanitize` run c/moq's and cpp/moq's probes under ASan, LSan, and
         # UBSan, with negative controls proving each sanitizer still fires (see sh/sanitize.sh).
         include:
-          - recipe: test seed-smoke
+          # One runner, since both build the same moq-net test binary.
+          - batch: seeds
+            recipe: test seed-smoke, test cache-oracle
             shell: .#rs
           - batch: rs
             recipe: rs doctest --workspace, rs quic-stress, rs multicast, rs render-sw, rs rung-disable, rs watch-shaped, rs cli-export, rs audio-devices, rs audio-sweep, test drill impaired

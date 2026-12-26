@@ -32,10 +32,6 @@ The earlier commits from closed [moq-dev/moq#12828](https://github.com/moq-dev/m
 
 Public API: none. Wire: none.
 
-## Required
-
-- [Metamorphic cache-transparency oracle and recovery branch reachability](/quest/0.22.0/sim-metamorphic-cache.md) - lands the cache oracle harness and `vectors/cache-oracle/cases/` fixtures
-
 ## Closes
 
 - [#14199](https://github.com/moq-dev/moq/issues/14199)

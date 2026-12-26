@@ -690,6 +690,10 @@ impl Recover {
 
 	/// Commit the replacement only once the caller has acquired its cursor or frame.
 	pub(in super::super) fn adopt(&mut self, replacement: &Replacement) {
+		kio::sim_sometimes!(
+			replacement.generation != self.generation && replacement.group.index() > 0,
+			"a group read moves to another route partway"
+		);
 		if std::mem::take(&mut self.recovering) {
 			tracing::debug!(
 				broadcast = %self.copy.broadcast().path,

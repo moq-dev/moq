@@ -29,4 +29,6 @@ for crate in sorted(Path("rs").iterdir()):
     if names:
         filters.append(f"package(={crate.name}) & test(/(^|::)({'|'.join(sorted(names))})$/)")
 
-print(" | ".join(f"({term})" for term in filters))
+# Known bugs fail the cache oracle's gate under other schedules; Nightly's `test cache-oracle` runs
+# it under them with room for those.
+print(f"({' | '.join(f'({term})' for term in filters)}) & not test(/^cache_oracle::/)")

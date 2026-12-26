@@ -581,6 +581,7 @@ impl Observer {
 				biased;
 				_ = session.closed() => return,
 				() = kio::clock::sleep_until(deadline), if !aborted => {
+					kio::sim_sometimes!("a drain closes a peer that never left");
 					tracing::debug!("peer did not leave before the drain deadline; closing");
 					session.abort(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout));
 					aborted = true;

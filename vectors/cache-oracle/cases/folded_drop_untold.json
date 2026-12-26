@@ -1,0 +1,45 @@
+{
+	"pace": "Quiet",
+	"relays": 1,
+	"latency": { "secs": 0, "nanos": 0 },
+	"max_age": { "secs": 1, "nanos": 0 },
+	"capacity": null,
+	"twin": false,
+	"history": false,
+	"steps": [
+		{ "Append": { "frames": 1, "size": 16, "end": "Whole", "hole": "Skipped" } },
+		{ "Append": { "frames": 1, "size": 16, "end": "Whole", "hole": "Dropped" } },
+		{ "Append": { "frames": 1, "size": 16, "end": "Whole", "hole": "Skipped" } },
+		{ "Append": { "frames": 1, "size": 16, "end": "Whole", "hole": "Skipped" } },
+		{
+			"Read": {
+				"hop": 0,
+				"read": {
+					"Live": {
+						"behind": null,
+						"history": null,
+						"tune": {
+							"priority": 0,
+							"ascending": false,
+							"max_age": { "secs": 0, "nanos": 0 },
+							"widen": false
+						}
+					}
+				}
+			}
+		},
+		{ "Append": { "frames": 1, "size": 16, "end": "Whole", "hole": "Skipped" } },
+		{
+			"Read": {
+				"hop": 0,
+				"read": {
+					"Range": {
+						"start": null,
+						"end": { "group": 1, "past": 0 },
+						"tune": { "priority": 0, "ascending": false, "max_age": null, "widen": true }
+					}
+				}
+			}
+		}
+	]
+}

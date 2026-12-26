@@ -44,6 +44,7 @@ impl TrackState {
 		if !self.archive_expired(key) && !self.unfed_expired(key, opened) {
 			return false;
 		}
+		kio::sim_sometimes!("a group outlives its max age with no feed");
 		let slot = self.data.lookup.get(&key).expect("a cached group");
 		if slot.visible {
 			self.lose(key, slot.cache_size());

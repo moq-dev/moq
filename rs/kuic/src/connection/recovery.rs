@@ -355,6 +355,7 @@ impl<R: Route> Conn<R> {
 
 		let p = &mut self.paths[path];
 		if open && p.spurious_loss(&ack, space, largest_before) {
+			kio::sim_sometimes!("a loss proves spurious");
 			p.stats.spurious_congestion_events += 1;
 			p.data.congestion.on_spurious_loss();
 		}
@@ -634,6 +635,7 @@ impl<R: Route> Conn<R> {
 			?space,
 			"PTO fired"
 		);
+		kio::sim_sometimes!("a probe timeout fires");
 
 		// A PTO with nothing in flight before the peer completed address validation guards
 		// against the handshake anti-amplification deadlock; any other is a conventional loss probe
@@ -745,6 +747,7 @@ impl<R: Route> Conn<R> {
 			}
 		};
 		if sent {
+			kio::sim_sometimes!("lost handshake CRYPTO is recovered before a probe timeout");
 			trace!(?missing, "recovering handshake CRYPTO ahead of the PTO");
 			self.early_crypto_sent = Some(now);
 		}

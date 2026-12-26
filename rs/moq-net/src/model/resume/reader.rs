@@ -2918,6 +2918,7 @@ impl Reader {
 			}
 			return;
 		}
+		kio::sim_sometimes!("a backfill asks a new route for what lies under its resume point");
 		let floor = Some(lowered.start);
 		let span = Span {
 			floor,

@@ -391,6 +391,10 @@ route-bench:
 route-race:
     bash ../sh/local.sh bash route-race.sh
 
+# Compare what relays that cached answer against ones that did not, over random scripts from a fresh replayable seed.
+cache-oracle:
+    bash ../sh/local.sh bash cache-oracle.sh
+
 # Sweep the route rules, route races and kuic's simulation from fresh seeds at a tenth of their full
 # cases. Nightly runs it; Weekly release runs each in full.
 seed-smoke:

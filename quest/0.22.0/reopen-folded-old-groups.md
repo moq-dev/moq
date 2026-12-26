@@ -58,7 +58,7 @@ Add failing regression tests before changing production code (no dependency on u
 ### 4. Verification
 
 - Confirm the new Rust and JS regression tests fail before the fix and pass after.
-- Once [sim-metamorphic-cache](/quest/0.22.0/sim-metamorphic-cache.md) lands, delete `widened_after_delivery` and `widened_beside_an_aborted_group` from `KNOWN` in `rs/moq-net/tests/integration/cache_oracle/mod.rs` and confirm `just rs test -p moq-net --features async --test integration -E 'test(=cache_oracle::found_bugs_stay_fixed)'` passes.
+- Delete `widened_after_delivery` and `widened_beside_an_aborted_group` from `KNOWN` in `rs/moq-net/tests/integration/cache_oracle/mod.rs` and confirm `just rs test -p moq-net --features async --test integration -E 'test(=cache_oracle::found_bugs_stay_fixed)'` passes.
 - Run `just check`, `just api-diff --deny`, and `just test interop --all`.
 
 Public API: none (behavior-only bug fix). Wire: none.
@@ -72,6 +72,5 @@ Public API: none (behavior-only bug fix). Wire: none.
 
 ## Related
 
-- [Metamorphic cache-transparency oracle and recovery branch reachability](/quest/0.22.0/sim-metamorphic-cache.md) - lands the cache oracle harness and `vectors/cache-oracle/cases/` fixtures for [#14203](https://github.com/moq-dev/moq/issues/14203)
 - [Replay moq-net cache-oracle cases against the @moq/net reader](/quest/0.22.0/js-net-oracle-case-replay.md) - replays the shared oracle cases in `@moq/net`
 - [Remove wire Min Age, rename subscriber Max Age to Max Delay, and replace Delay with Delivery](/quest/0.23/remove-wire-min-age.md) - renames the subscriber live-join `Max Age` wire field to `Max Delay` on `moq-lite-08-wip`

@@ -1,0 +1,31 @@
+{
+	"pace": "Quiet",
+	"relays": 1,
+	"latency": { "secs": 0, "nanos": 6000000 },
+	"max_age": { "secs": 9, "nanos": 0 },
+	"capacity": null,
+	"twin": false,
+	"history": true,
+	"steps": [
+		{ "Append": { "frames": 1, "size": 16, "end": "Open", "hole": "Skipped" } },
+		{ "End": { "group": 0, "end": "Closed" } },
+		{ "Append": { "frames": 1, "size": 16, "end": "Whole", "hole": "Dropped" } },
+		{
+			"Read": {
+				"hop": 0,
+				"read": {
+					"Live": {
+						"behind": { "secs": 0, "nanos": 0 },
+						"history": { "group": 2, "past": 5 },
+						"tune": {
+							"priority": 0,
+							"ascending": false,
+							"max_age": { "secs": 1, "nanos": 0 },
+							"widen": false
+						}
+					}
+				}
+			}
+		}
+	]
+}

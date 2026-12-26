@@ -49,6 +49,7 @@ impl TrackState {
 	/// one a fill holds for its reader, is lost to the cache, so a reader yet to take it asks
 	/// again while a fill could hold it.
 	pub(in crate::model::track) fn evict_for_debt(&mut self, key: u64) {
+		kio::sim_sometimes!("a group is evicted under pressure");
 		let slot = self.data.lookup.get(&key).expect("a cached group");
 		let (size, fed) = (slot.cache_size(), slot.visible);
 		if fed {

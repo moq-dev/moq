@@ -1994,9 +1994,12 @@ impl Cap {
 
 	/// The successor was established at `now`.
 	fn start(&mut self, now: Instant, handover: Duration) {
-		if let Self::Ours { at, running } = self {
-			*at = now.saturating_add(handover);
-			*running = true;
+		match self {
+			Self::Peer(_) => kio::sim_sometimes!("a session told GOAWAY serves until its replacement does"),
+			Self::Ours { at, running } => {
+				*at = now.saturating_add(handover);
+				*running = true;
+			}
 		}
 	}
 
