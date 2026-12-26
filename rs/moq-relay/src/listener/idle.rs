@@ -59,6 +59,17 @@ impl Admission {
 	}
 }
 
+/// A response extension kept until the client has taken the whole response, which its body does
+/// not outlive.
+#[derive(Clone)]
+pub(crate) struct UntilSent(#[expect(dead_code, reason = "held only to drop it")] Arc<dyn std::any::Any + Send + Sync>);
+
+impl UntilSent {
+	pub(crate) fn new(held: impl Send + Sync + 'static) -> Self {
+		Self(Arc::new(held))
+	}
+}
+
 #[derive(Clone)]
 pub(crate) struct Acceptor<A> {
 	pub inner: A,
@@ -100,6 +111,7 @@ where
 					http1: false,
 					streaming: false,
 					unflushed: None,
+					unsent: Vec::new(),
 				}),
 				wake: AtomicWaker::new(),
 				http2: Default::default(),
@@ -131,6 +143,9 @@ struct Activity {
 	streaming: bool,
 	/// Holds the drain for an HTTP/1 response hyper has taken all of, until the socket has too.
 	unflushed: Option<ServingHttp>,
+	/// What HTTP/1 responses hyper has taken all of keep until the socket has too, pipelined
+	/// ones included.
+	unsent: Vec<UntilSent>,
 }
 struct State {
 	timeout: Option<Duration>,
@@ -160,6 +175,8 @@ impl State {
 struct Active {
 	state: Arc<State>,
 	serving: Option<ServingHttp>,
+	/// What the response keeps until it is sent.
+	held: Option<UntilSent>,
 }
 impl Active {
 	fn new(state: Arc<State>, version: Version) -> Self {
@@ -172,7 +189,11 @@ impl Active {
 			state.http2.notify_one();
 		}
 		let serving = state.shutdown.as_ref().map(Observer::serve_http);
-		Self { state, serving }
+		Self {
+			state,
+			serving,
+			held: None,
+		}
 	}
 }
 impl Drop for Active {
@@ -185,6 +206,7 @@ impl Drop for Active {
 		if activity.http1 {
 			activity.streaming = false;
 			activity.unflushed = self.serving.take();
+			activity.unsent.extend(self.held.take());
 		}
 		drop(activity);
 		self.state.wake.wake();
@@ -211,7 +233,7 @@ where
 	fn call(&mut self, request: Request<B>) -> Self::Future {
 		let version = request.version();
 		let state = self.state.clone();
-		let active = Active::new(state.clone(), version);
+		let mut active = Active::new(state.clone(), version);
 		let timeout = self.state.timeout;
 		let response = self.inner.call(request.map(|body| RequestBody {
 			body,
@@ -220,6 +242,7 @@ where
 		}));
 		Box::pin(async move {
 			let mut response = response.await?;
+			active.held = response.extensions_mut().remove();
 			// HTTP/2 has no such header: the listener sends a GOAWAY instead.
 			if version < Version::HTTP_2
 				&& response.status() != StatusCode::SWITCHING_PROTOCOLS
@@ -614,7 +637,9 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for Io<I> {
 		let result = Pin::new(&mut self.inner).poll_flush(cx);
 		if result.is_ready() {
 			// Dropped once unlocked: it wakes the drain.
-			let _flushed = self.state.lock().unflushed.take();
+			let mut activity = self.state.lock();
+			let _flushed = (activity.unflushed.take(), std::mem::take(&mut activity.unsent));
+			drop(activity);
 		}
 		self.track(cx, result)
 	}

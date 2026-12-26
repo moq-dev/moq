@@ -25,7 +25,7 @@ Instead, separate your web app from your relay hostname:
 - **`app.example.com`**: your website, API, and auth backend behind your normal CDN or reverse proxy.
 - **`relay.example.com`**: points directly to `moq-relay` with **UDP 443** (QUIC/WebTransport) and **TCP 443** (HTTPS endpoints + WebSocket fallback for Safari/firewalls) open directly to the relay.
 
-If you need a load balancer in front of multiple relays, use a **Layer-4 UDP+TCP passthrough** balancer (AWS NLB, GCP Network LB, MetalLB, or GeoDNS/anycast) with an HTTP health check against [`/ready`](/bin/relay/http#public), which fails once a relay starts draining (keep `/health` for liveness), and configure `[listen.lb]` for QUIC-LB connection ID routing ([Configuration](/bin/relay/config#listen)).
+If you need a load balancer in front of multiple relays, use a **Layer-4 UDP+TCP passthrough** balancer (AWS NLB, GCP Network LB, MetalLB, or GeoDNS/anycast) with an HTTP health check against [`/ready`](/bin/relay/http#public), which fails once a relay starts draining (keep `/health` for liveness), and configure `[listen.lb]` for QUIC-LB connection ID routing ([Configuration](/bin/relay/config#listen)). It must preserve client addresses (on Kubernetes, `externalTrafficPolicy: Local`): behind one that rewrites them, every client shares [one address's limit](/bin/relay/http#public) on unfinished TCP handshakes.
 
 ## Docker Compose
 

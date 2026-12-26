@@ -895,7 +895,9 @@ impl Serve {
 					let addr = listener.local_addr().context("failed to read the bound address")?;
 					tracing::info!(%addr, "auth server listening");
 					let listener = listener.into_std().context("failed to serve the auth listener")?;
+					// A relay sends every client's admission from its own address.
 					moq_relay::listener::Server::tcp(listener)
+						.without_source_limit()
 						.serve(server.router())
 						.await?;
 				}

@@ -369,6 +369,8 @@ pub(crate) struct Listener {
 	tls: Option<qmux::tls::Server>,
 	/// The TLS policy behind `tls`, which builds each accepted client's identity.
 	pub(crate) serve: Option<crate::tls::Serve>,
+	/// The sockets whose handshakes have not finished.
+	pre_handshake: crate::source::Limit,
 }
 
 impl Listener {
@@ -385,6 +387,7 @@ impl Listener {
 				session: crate::qmux_default(),
 				tls: None,
 				serve: None,
+				pre_handshake: crate::source::Limit::pre_handshake(),
 			})
 		})
 		.await
@@ -401,6 +404,7 @@ impl Listener {
 			session: crate::qmux_default(),
 			tls: None,
 			serve: None,
+			pre_handshake: crate::source::Limit::pre_handshake(),
 		})
 	}
 
@@ -458,7 +462,7 @@ impl Listener {
 	pub(crate) async fn accept_pending(
 		&self,
 	) -> impl Future<Output = Result<(qmux::Session, net::SocketAddr)>> + use<> {
-		let (stream, addr) = self.accept_socket().await;
+		let (stream, addr, permit) = self.accept_socket().await;
 		tracing::debug!(%addr, "accepted TCP connection");
 		let mut config = self.session.clone();
 		config.version = WIRE_VERSION;
@@ -469,6 +473,8 @@ impl Listener {
 				.require_protocol()
 		});
 		async move {
+			// Released once the handshake ends, however it does.
+			let _permit = permit;
 			let session = match tls {
 				Some(tls) => tls.accept(stream).await.map(crate::spawn_qmux),
 				None => qmux::tcp::accept(stream, config).await.map(crate::spawn_qmux),
@@ -478,13 +484,17 @@ impl Listener {
 		}
 	}
 
-	/// The `accept(2)` half: keep asking until a connection comes back.
-	async fn accept_socket(&self) -> (tokio::net::TcpStream, net::SocketAddr) {
+	/// The `accept(2)` half: keep asking until a connection comes back within the bound on
+	/// unfinished handshakes, closing those past it.
+	async fn accept_socket(&self) -> (tokio::net::TcpStream, net::SocketAddr, crate::source::Permit) {
 		loop {
 			match self.listener.accept().await {
-				Ok(accepted) => {
+				Ok((stream, addr)) => {
 					self.health.accepted();
-					return accepted;
+					match self.pre_handshake.enter(Some(addr.ip())) {
+						Ok(permit) => return (stream, addr, permit),
+						Err(err) => tracing::debug!(%addr, %err, "dropped a TCP connection before its handshake"),
+					}
 				}
 				Err(err) => {
 					if let Some(delay) = self.health.failed(&err) {

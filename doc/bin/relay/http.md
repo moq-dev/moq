@@ -24,6 +24,10 @@ curl http://localhost:4443/fetch/demo/bbb.hang/catalog.json
 
 `/announced` and `/fetch` use the same path-based authentication as MoQ sessions; use HTTPS in production when passing `?jwt=`. A request your auth server refuses with reason `limit` gets `429 Too Many Requests`: retry it later. See [Inspect a relay](/bin/inspect) for the live MoQ CLI equivalents (`moq announced`, `moq fetch`).
 
+One client address (an IPv4 address or an IPv6 /64 prefix) may read 32 `/announced` listings at once and gets `429 Too Many Requests` past that; the relay sends 256 at once in all and answers `503 Service Unavailable` past that. Retry either later.
+
+The public web ports and the `tcp://` and `tls://` listener also close new connections past 32 from one address, or 1,024 in all, that have not finished their handshake or sent a first HTTP request. Established sessions and idle keep-alive connections don't count. Clients behind a TCP proxy that hides their addresses share one address's limit.
+
 WebSocket clients cannot connect at the paths `/health` and `/ready`.
 
 ## Internal

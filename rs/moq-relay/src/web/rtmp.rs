@@ -19,7 +19,10 @@ pub struct Incoming(mpsc::Receiver<Stream>);
 impl Incoming {
 	/// The next RTMP connection, or `None` once the web listeners stop.
 	pub async fn accept(&mut self) -> Option<Stream> {
-		self.0.recv().await
+		let stream = self.0.recv().await?;
+		// Held until now, so connections nobody takes stay within the listener's bound.
+		stream.0.pending().release();
+		Some(stream)
 	}
 }
 

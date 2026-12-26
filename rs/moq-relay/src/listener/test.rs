@@ -8,7 +8,7 @@ async fn accepts_a_connection_and_reports_health() {
 	let bound = moq_tokio::bind::tcp("127.0.0.1:0".parse().unwrap()).unwrap();
 	let addr = bound.local_addr().unwrap();
 	let health = Health::new("test");
-	let listener = Listener::new(bound, health.clone(), None).unwrap();
+	let listener = Listener::new(bound, health.clone(), None, source::Limit::pre_handshake()).unwrap();
 
 	assert_eq!(listener.get_local_addr().unwrap().0, addr);
 
@@ -71,6 +71,105 @@ async fn server_answers_and_closes_idle_connections() {
 		));
 		let response = exchange(tokio::net::UnixStream::connect(&path).await.unwrap()).await;
 		assert!(response.ends_with("hello"), "{response}");
+		serving.abort();
+	}
+}
+
+/// Request `/` over `stream`, leaving the connection open.
+async fn request(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) {
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+	stream
+		.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+		.await
+		.unwrap();
+	let mut response = Vec::new();
+	while !response.ends_with(b"hello") {
+		response.push(stream.read_u8().await.expect("the listener closed the connection"));
+	}
+}
+
+/// Wait for the listener to close `stream`, which has requested nothing.
+async fn shed(mut stream: impl AsyncRead + Unpin) {
+	use tokio::io::AsyncReadExt;
+	let read = kio::clock::timeout(Duration::from_secs(10), stream.read_u8()).await;
+	read.expect("a connection past the bound was left open")
+		.expect_err("nothing was requested");
+}
+
+/// Connections yet to send a request are bounded per source, so one host's stalls leave the
+/// others served, and a request frees the place while its connection stays open.
+///
+/// Linux alone answers on all of `127.0.0.0/8`, which is where the second source comes from.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stalled_connections_are_bounded_per_source() {
+	kio::clock::host_time();
+
+	let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+	let addr = listener.local_addr().unwrap();
+	listener.set_nonblocking(true).unwrap();
+	let config = Config {
+		health: Health::new("test"),
+		shutdown: None,
+		timeout: None,
+		pre_handshake: source::Limit::pre_handshake(),
+	};
+	let http = server(listener, config, DefaultAcceptor::new()).unwrap();
+	let serving = tokio::spawn(crate::task::boxed(http.serve(hello().into_make_service())));
+	let connect = async || {
+		let socket = tokio::net::TcpSocket::new_v4().unwrap();
+		socket.bind("127.0.0.2:0".parse().unwrap()).unwrap();
+		socket.connect(addr).await.unwrap()
+	};
+
+	let mut stalled = Vec::new();
+	for _ in 0..32 {
+		stalled.push(connect().await);
+	}
+	shed(connect().await).await;
+	request(&mut TcpStream::connect(addr).await.unwrap()).await;
+
+	// One request each frees every place, though all 32 stay connected.
+	for stream in &mut stalled {
+		request(stream).await;
+	}
+	let mut again = Vec::new();
+	for _ in 0..32 {
+		again.push(connect().await);
+	}
+	shed(connect().await).await;
+	request(&mut again[31]).await;
+	for stream in &mut stalled {
+		request(stream).await;
+	}
+	serving.abort();
+}
+
+/// The public server bounds one source's stalled connections unless told its clients share an
+/// address.
+#[tokio::test]
+async fn server_bounds_stalled_connections_per_source_by_default() {
+	kio::clock::host_time();
+
+	for limited in [true, false] {
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let addr = listener.local_addr().unwrap();
+		let mut server = Server::tcp(listener);
+		if !limited {
+			server = server.without_source_limit();
+		}
+		let serving = tokio::spawn(crate::task::boxed(server.serve(hello())));
+
+		let mut stalled = Vec::new();
+		for _ in 0..32 {
+			stalled.push(TcpStream::connect(addr).await.unwrap());
+		}
+		let mut next = TcpStream::connect(addr).await.unwrap();
+		if limited {
+			shed(next).await;
+		} else {
+			request(&mut next).await;
+		}
 		serving.abort();
 	}
 }

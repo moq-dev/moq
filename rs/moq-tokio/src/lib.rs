@@ -51,6 +51,10 @@ pub mod secret;
 pub mod server;
 #[cfg(feature = "test-support")]
 pub mod sim;
+#[cfg(not(feature = "_relay"))]
+mod source;
+#[cfg(feature = "_relay")]
+pub mod source;
 pub mod tcp;
 pub mod tls;
 pub mod transport;

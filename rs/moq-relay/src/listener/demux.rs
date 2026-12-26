@@ -166,6 +166,10 @@ impl Stream {
 	pub(crate) fn admission(&self) -> Option<super::Admission> {
 		self.accepted().admission.clone()
 	}
+
+	pub(crate) fn pending(&self) -> &super::Pending {
+		&self.accepted().pending
+	}
 }
 
 impl AsyncRead for Stream {

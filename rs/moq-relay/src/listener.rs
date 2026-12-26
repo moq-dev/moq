@@ -15,13 +15,14 @@ mod unix;
 pub(crate) use demux::{ACME_TLS_ALPN, Classified, Stream, Tls, classify};
 pub(crate) use idle::Admission;
 pub(crate) use idle::Io;
+pub(crate) use idle::UntilSent;
 
 use std::{
 	convert::Infallible,
 	io,
 	net::SocketAddr,
 	pin::Pin,
-	sync::Arc,
+	sync::{Arc, Mutex, PoisonError},
 	task::{Context, Poll},
 	time::Duration,
 };
@@ -38,6 +39,7 @@ use futures::future::BoxFuture;
 use hyper::body::Incoming;
 use hyper_util::{rt::TokioIo, server::conn::auto, service::TowerToHyperService};
 use moq_tokio::accept::Health;
+use moq_tokio::source;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tower_service::Service;
@@ -50,6 +52,10 @@ use tower_service::Service;
 /// taking resets that stream alone. A handler still working on its answer is not bounded.
 /// Failed accepts are retried and logged rather than returned.
 ///
+/// At most 1,024 connections may be yet to send their first request, 32 of them from one IPv4
+/// address or IPv6 `/64`, and those past it are closed. A listener whose clients share an
+/// address needs [`without_source_limit`](Self::without_source_limit).
+///
 /// The deadline also covers a connection a route upgrades to another protocol, so routes that
 /// upgrade need [`with_timeout(None)`](Self::with_timeout). [`Web`](crate::web::Web) lifts it
 /// for its own WebSocket route only.
@@ -57,6 +63,7 @@ pub struct Server {
 	socket: Socket,
 	tls: Option<Arc<rustls::ServerConfig>>,
 	timeout: Option<Duration>,
+	pre_handshake: source::Limit,
 }
 
 enum Socket {
@@ -82,6 +89,7 @@ impl Server {
 			socket,
 			tls: None,
 			timeout: Some(moq_net::server::DEFAULT_TIMEOUT),
+			pre_handshake: source::Limit::pre_handshake(),
 		}
 	}
 
@@ -99,35 +107,48 @@ impl Server {
 		self
 	}
 
+	/// Let one address hold every place for connections yet to send their first request, for a
+	/// listener whose clients arrive from one, such as an auth server behind a relay or a proxy.
+	/// The total still applies. A Unix listener never limits by source.
+	pub fn without_source_limit(mut self) -> Self {
+		self.pre_handshake = source::Limit::pre_handshake_shared();
+		self
+	}
+
 	/// Serve `app` until this future is dropped, failing only if the listener cannot be used.
 	pub async fn serve(self, app: axum::Router) -> io::Result<()> {
-		let Self { socket, tls, timeout } = self;
+		let Self {
+			socket,
+			tls,
+			timeout,
+			pre_handshake,
+		} = self;
 		match socket {
 			Socket::Tcp(listener) => {
 				listener.set_nonblocking(true)?;
-				let listener = Listener::new(listener, Health::new("http"), None)?;
-				run::<Peer>(listener, tls, timeout, app).await
+				let listener = Listener::new(listener, Health::new("http"), None, pre_handshake)?;
+				run::<Peer, _>(listener, tls, timeout, app).await
 			}
 			#[cfg(unix)]
 			Socket::Unix(listener) => {
 				listener.set_nonblocking(true)?;
-				let listener = unix::Listener::new(listener, Health::new("http"))?;
-				run::<unix::Peer>(listener, tls, timeout, app).await
+				let listener = unix::Listener::new(listener, Health::new("http"), pre_handshake)?;
+				run::<unix::Peer, _>(listener, tls, timeout, app).await
 			}
 		}
 	}
 }
 
 /// Serve `app` on `listener`, over TLS when configured.
-async fn run<P>(
+async fn run<P, S>(
 	listener: P::Listener,
 	tls: Option<Arc<rustls::ServerConfig>>,
 	timeout: Option<Duration>,
 	app: axum::Router,
 ) -> io::Result<()>
 where
-	P: Address,
-	P::Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+	P: Address<Stream = Accepted<S>>,
+	S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
 	let service = app.into_make_service();
 	match tls {
@@ -169,10 +190,50 @@ where
 	}
 }
 
+/// A connection's place among those its listener has accepted that have yet to finish their
+/// first handshake, released once by whatever finishes it, or with the last clone.
+#[derive(Clone)]
+pub(crate) struct Pending(Arc<Mutex<Option<source::Permit>>>);
+
+impl Pending {
+	fn new(permit: source::Permit) -> Self {
+		Self(Arc::new(Mutex::new(Some(permit))))
+	}
+
+	pub(crate) fn release(&self) {
+		drop(self.0.lock().unwrap_or_else(PoisonError::into_inner).take());
+	}
+}
+
+/// Releases a connection's [`Pending`] place at its first request.
+#[derive(Clone)]
+struct Releasing<S> {
+	inner: S,
+	pending: Pending,
+}
+
+impl<S: Service<R>, R> Service<R> for Releasing<S> {
+	type Response = S::Response;
+	type Error = S::Error;
+	type Future = S::Future;
+
+	fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+		self.inner.poll_ready(cx)
+	}
+
+	fn call(&mut self, request: R) -> Self::Future {
+		self.pending.release();
+		self.inner.call(request)
+	}
+}
+
 /// An accepted socket keeps its admission until HTTP classifies or upgrades it.
-pub(crate) struct Accepted {
-	stream: TcpStream,
+pub(crate) struct Accepted<S = TcpStream> {
+	stream: S,
 	pub(crate) admission: Option<Admission>,
+	/// Released by the first HTTP request, by a `tls://` session's accept, or by the embedder
+	/// taking an RTMP connection.
+	pub(crate) pending: Pending,
 }
 
 impl Accepted {
@@ -188,16 +249,17 @@ impl Accepted {
 		Self {
 			stream,
 			admission: None,
+			pending: Pending::new(source::Limit::new(None, None).enter(None).unwrap()),
 		}
 	}
 }
 
-impl AsyncRead for Accepted {
+impl<S: AsyncRead + Unpin> AsyncRead for Accepted<S> {
 	fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
 		Pin::new(&mut self.stream).poll_read(cx, buf)
 	}
 }
-impl AsyncWrite for Accepted {
+impl<S: AsyncWrite + Unpin> AsyncWrite for Accepted<S> {
 	fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
 		Pin::new(&mut self.stream).poll_write(cx, buf)
 	}
@@ -247,20 +309,24 @@ pub(crate) struct Listener {
 	inner: TcpListener,
 	health: Health,
 	shutdown: Option<crate::shutdown::Observer>,
+	pre_handshake: source::Limit,
 }
 
 impl Listener {
 	/// Adopt an already-bound listener (from [`moq_tokio::bind::tcp`], which sets
-	/// the dual-stack and keepalive options), reporting into `health`.
+	/// the dual-stack and keepalive options), reporting into `health` and holding at most
+	/// `pre_handshake` connections that have yet to finish a handshake.
 	pub(crate) fn new(
 		listener: std::net::TcpListener,
 		health: Health,
 		shutdown: Option<crate::shutdown::Observer>,
+		pre_handshake: source::Limit,
 	) -> io::Result<Self> {
 		Ok(Self {
 			inner: TcpListener::from_std(listener)?,
 			health,
 			shutdown,
+			pre_handshake,
 		})
 	}
 }
@@ -273,6 +339,8 @@ pub(crate) struct Config {
 	/// connections close once it starts.
 	pub shutdown: Option<crate::shutdown::Observer>,
 	pub timeout: Option<Duration>,
+	/// The bound on connections yet to finish a handshake.
+	pub pre_handshake: source::Limit,
 }
 
 /// The HTTP server on [`Listener`] with `acceptor` installed, ready for `.serve(..)`.
@@ -284,8 +352,13 @@ pub(crate) fn server<A>(listener: std::net::TcpListener, config: Config, accepto
 		health,
 		timeout,
 		shutdown,
+		pre_handshake,
 	} = config;
-	let mut http = Http::new(Listener::new(listener, health, shutdown.clone())?, timeout, acceptor);
+	let mut http = Http::new(
+		Listener::new(listener, health, shutdown.clone(), pre_handshake)?,
+		timeout,
+		acceptor,
+	);
 	http.acceptor.shutdown = shutdown;
 	Ok(http)
 }
@@ -321,10 +394,11 @@ impl<P: Address, A> Http<P, A> {
 	}
 
 	/// Serve each connection on its own task, which outlives this future.
-	pub(crate) async fn serve<M>(self, mut services: M) -> io::Result<()>
+	pub(crate) async fn serve<M, S>(self, mut services: M) -> io::Result<()>
 	where
+		P: Address<Stream = Accepted<S>>,
 		M: Service<P, Error = Infallible>,
-		A: Accept<P::Stream, M::Response>,
+		A: Accept<Accepted<S>, M::Response>,
 		A::Future: Send + 'static,
 		A::Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 		A::Service: Service<Request<idle::RequestBody<Incoming>>, Response = Response<Body>> + Clone + Send + 'static,
@@ -337,12 +411,13 @@ impl<P: Address, A> Http<P, A> {
 				Ok(service) => service,
 				Err(err) => match err {},
 			};
+			let pending = stream.pending.clone();
 			let accepting = self.acceptor.accept(stream, service);
 			let builder = self.builder.clone();
 			let shutdown = self.acceptor.shutdown.clone();
 			tokio::spawn(crate::task::boxed(async move {
 				let (stream, service) = match accepting.await {
-					Ok(accepted) => accepted,
+					Ok((stream, inner)) => (stream, Releasing { inner, pending }),
 					Err(err) => {
 						tracing::debug!(%err, "dropped an HTTP connection before its first request");
 						return;
@@ -384,6 +459,7 @@ impl AddrListener<Accepted, Peer> for Listener {
 			inner: TcpListener::bind(addr.0).await?,
 			health: Health::new("tcp"),
 			shutdown: None,
+			pre_handshake: source::Limit::pre_handshake_shared(),
 		})
 	}
 
@@ -397,6 +473,14 @@ impl AddrListener<Accepted, Peer> for Listener {
 		loop {
 			match self.inner.accept().await {
 				Ok((stream, peer)) => {
+					self.health.accepted();
+					let pending = match self.pre_handshake.enter(Some(peer.ip())) {
+						Ok(permit) => Pending::new(permit),
+						Err(err) => {
+							tracing::debug!(%peer, %err, "dropped an HTTP connection before its handshake");
+							continue;
+						}
+					};
 					// WebSocket qmux already batches records, so Nagle would only hold a
 					// batch's tail for the peer's delayed ACK. Only a reset socket refuses it.
 					if let Err(err) = stream.set_nodelay(true) {
@@ -409,8 +493,12 @@ impl AddrListener<Accepted, Peer> for Listener {
 						let active = shutdown.admission.enter()?;
 						Some(Admission::new(active, Some(shutdown.serve_http())))
 					});
-					self.health.accepted();
-					return Ok((Accepted { stream, admission }, Peer(peer)));
+					let accepted = Accepted {
+						stream,
+						admission,
+						pending,
+					};
+					return Ok((accepted, Peer(peer)));
 				}
 				Err(err) => {
 					if let Some(delay) = self.health.failed(&err) {

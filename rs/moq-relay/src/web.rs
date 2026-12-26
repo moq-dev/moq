@@ -17,6 +17,7 @@ use axum::{
 use axum_server::{accept::Accept, tls_rustls::RustlsConfig};
 use bytes::Bytes;
 use futures::{FutureExt, future::BoxFuture};
+use moq_tokio::source;
 use tower_service::Service;
 use tracing::Instrument as _;
 
@@ -208,6 +209,8 @@ pub(crate) struct WebState {
 	pub(crate) server: moq_net::Server,
 	/// The `[quic]` windows and stream count each WebSocket session starts with.
 	pub(crate) quic: moq_tokio::quic::Resolved,
+	/// The `/announced` listings being sent.
+	announced: source::Limit,
 }
 
 /// The bound addresses of the public web listeners.
@@ -251,6 +254,7 @@ impl Builder {
 				timeout: Some(moq_net::server::DEFAULT_TIMEOUT),
 				server: listen.server().expect("the default listen config is valid"),
 				quic: Default::default(),
+				announced: source::Limit::new(Some(MAX_ANNOUNCED), Some(MAX_ANNOUNCED_PER_SOURCE)),
 			},
 			config,
 			versions: listen.versions(),
@@ -562,6 +566,7 @@ impl Web {
 					health: health.clone(),
 					timeout: state.timeout,
 					shutdown: Some(state.shutdown.clone()),
+					pre_handshake: source::Limit::pre_handshake(),
 				},
 				WebAcceptor::plain(ws, rtmp.clone(), state.clone()),
 			)?;
@@ -581,6 +586,7 @@ impl Web {
 					health: health.clone(),
 					timeout: state.timeout,
 					shutdown: Some(state.shutdown.clone()),
+					pre_handshake: source::Limit::pre_handshake(),
 				},
 				WebAcceptor::tls(tls, ws, rtmp, state.clone()),
 			)?;
@@ -803,6 +809,7 @@ impl WebAcceptor {
 		else {
 			return;
 		};
+		let pending = stream.get_ref().0.pending.clone();
 		tokio::spawn(crate::task::boxed(async move {
 			let Some(peer) = state
 				.shutdown
@@ -818,6 +825,7 @@ impl WebAcceptor {
 					return;
 				}
 			};
+			pending.release();
 			crate::connection::Connection::peer(peer, state.cluster.clone(), state.auth.clone())
 				.with_id(state.cluster.next_connection_id())
 				.with_shutdown(state.shutdown.clone())
@@ -1120,7 +1128,17 @@ fn dialed_host(uri: &http::Uri, headers: &http::HeaderMap) -> Option<String> {
 	(!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
+/// How many `/announced` listings are sent at once, each holding a snapshot of the routes its
+/// token may read.
+const MAX_ANNOUNCED: usize = 256;
+
+/// How many of [`MAX_ANNOUNCED`] one source may hold.
+const MAX_ANNOUNCED_PER_SOURCE: usize = 32;
+
 /// Serve the announced broadcasts for a given prefix.
+///
+/// Answers 429 to a source already reading its whole share of listings, and 503 while the relay
+/// is sending all it can.
 #[expect(
 	clippy::too_many_arguments,
 	reason = "one axum extractor per fact the admission needs"
@@ -1134,16 +1152,30 @@ async fn serve_announced(
 	uri: http::Uri,
 	headers: http::HeaderMap,
 	State(state): State<Arc<WebState>>,
-) -> axum::response::Result<String> {
+) -> axum::response::Result<impl IntoResponse> {
 	let prefix = match path {
 		Some(Path(prefix)) => prefix,
 		None => String::new(),
 	};
 
 	let (lease, origin) = admit_http(&state, prefix, query, &uri, &headers, server_name, remote, mtls).await?;
-	let mut announced = origin.routes();
-	let mut broadcasts = Vec::new();
+	// Entered after admission, so only a granted reader holds a place.
+	let permit = match state.announced.enter(Some(remote.ip())) {
+		Ok(permit) => permit,
+		Err(err) => {
+			lease.close(err.to_string(), moq_auth::Bytes::default());
+			let status = match err {
+				source::Full::Source => StatusCode::TOO_MANY_REQUESTS,
+				source::Full::Total => StatusCode::SERVICE_UNAVAILABLE,
+			};
+			return Err((status, format!("{err}\n")).into());
+		}
+	};
 
+	// Snapshot rather than read as the client does: the routes a slow one reads would churn
+	// under it, and could go on for ever.
+	let mut announced = origin.routes();
+	let mut prefixes = Vec::new();
 	while let Some(event) = announced.try_next() {
 		if let moq_net::origin::RouteEvent {
 			kind:
@@ -1152,16 +1184,79 @@ async fn serve_announced(
 			..
 		} = event
 		{
-			broadcasts.push(update.prefix);
+			prefixes.push(update.prefix);
 		}
 	}
 
 	lease.close("done", moq_auth::Bytes::default());
-	Ok(broadcasts
-		.iter()
-		.map(ToString::to_string)
-		.collect::<Vec<_>>()
-		.join("\n"))
+	// hyper drops the body once it has buffered the end of it, which the client may never read.
+	Ok((
+		Extension(crate::listener::UntilSent::new(permit)),
+		Listing::new(prefixes),
+	))
+}
+
+/// The newline-separated prefixes of an `/announced` response, rendered as the client reads them.
+struct Listing {
+	prefixes: std::iter::Peekable<std::vec::IntoIter<moq_net::Path>>,
+	/// The bytes left to render.
+	left: usize,
+}
+
+impl Listing {
+	/// Rendered at a time, passing it only to finish a prefix.
+	const CHUNK: usize = 16 * 1024;
+
+	fn new(prefixes: Vec<moq_net::Path>) -> Self {
+		let separators = prefixes.len().saturating_sub(1);
+		Self {
+			left: prefixes.iter().map(|prefix| prefix.as_str().len()).sum::<usize>() + separators,
+			prefixes: prefixes.into_iter().peekable(),
+		}
+	}
+}
+
+impl http_body::Body for Listing {
+	type Data = Bytes;
+	type Error = std::convert::Infallible;
+
+	fn poll_frame(
+		mut self: std::pin::Pin<&mut Self>,
+		_: &mut Context<'_>,
+	) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+		if self.left == 0 {
+			return Poll::Ready(None);
+		}
+		let mut chunk = String::with_capacity(self.left.min(Self::CHUNK));
+		while chunk.len() < Self::CHUNK
+			&& let Some(prefix) = self.prefixes.next()
+		{
+			chunk.push_str(prefix.as_str());
+			if self.prefixes.peek().is_some() {
+				chunk.push('\n');
+			}
+		}
+		self.left -= chunk.len();
+		Poll::Ready(Some(Ok(http_body::Frame::data(chunk.into()))))
+	}
+
+	fn is_end_stream(&self) -> bool {
+		self.left == 0
+	}
+
+	fn size_hint(&self) -> http_body::SizeHint {
+		http_body::SizeHint::with_exact(self.left as u64)
+	}
+}
+
+impl IntoResponse for Listing {
+	fn into_response(self) -> Response {
+		(
+			[(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+			Body::new(self),
+		)
+			.into_response()
+	}
 }
 
 /// How long a fetch waits on upstream in all, and on a client that takes nothing.
@@ -1597,6 +1692,124 @@ mod tests {
 		}
 	}
 
+	/// A listing is rendered as it is read, in the format and with the length a buffered one has.
+	#[tokio::test(start_paused = true)]
+	async fn announced_streams_a_listing_past_one_chunk() {
+		use http_body::Body as _;
+		let cluster = spawn_cluster();
+		let mut routes = Vec::new();
+		let mut paths = Vec::new();
+		for i in 0..3000 {
+			let path = format!("room/broadcast-{i:04}");
+			routes.push(cluster.origin.route(&path, Default::default()).unwrap());
+			paths.push(path);
+		}
+		let web = Builder::new(readers(), cluster, certificates(), Config::default()).build();
+
+		let response = read(&web, "/announced").await;
+		let total = paths.join("\n").len();
+		assert_eq!(response.body().size_hint().exact(), Some(total as u64));
+		let mut chunks = response.into_body().into_data_stream();
+		let mut listing = Vec::new();
+		while let Some(chunk) = futures::StreamExt::next(&mut chunks).await {
+			let chunk = chunk.unwrap();
+			assert!(chunk.len() < Listing::CHUNK + 64, "a chunk of {} bytes", chunk.len());
+			listing.extend_from_slice(&chunk);
+		}
+		let listing = String::from_utf8(listing).unwrap();
+		assert!(!listing.ends_with('\n'));
+		let mut listed: Vec<_> = listing.split('\n').collect();
+		listed.sort_unstable();
+		assert_eq!(listed, paths);
+
+		assert_eq!(body(read(&web, "/announced/room/broadcast-0007").await).await, "");
+		assert_eq!(body(read(&web, "/announced/elsewhere").await).await, "");
+	}
+
+	/// Listings nobody reads are bounded, first for their own source and then for all, until they
+	/// are dropped.
+	#[tokio::test(start_paused = true)]
+	async fn announced_bounds_the_listings_in_flight() {
+		let cluster = spawn_cluster();
+		let _published = publish(&cluster, b"hello");
+		let web = Builder::new(readers(), cluster, certificates(), Config::default()).build();
+		let status = async |ip: &str| read_from(&web, "/announced", ip).await.status();
+
+		let mut unread = Vec::new();
+		for _ in 0..MAX_ANNOUNCED_PER_SOURCE {
+			unread.push(read_from(&web, "/announced", "2001:db8::1").await);
+		}
+		assert!(unread.iter().all(|response| response.status() == StatusCode::OK));
+		assert_eq!(status("2001:db8::2").await, StatusCode::TOO_MANY_REQUESTS);
+		assert_eq!(status("192.0.2.0").await, StatusCode::OK);
+
+		for i in MAX_ANNOUNCED_PER_SOURCE..MAX_ANNOUNCED {
+			let ip = format!("192.0.2.{}", i / MAX_ANNOUNCED_PER_SOURCE);
+			let response = read_from(&web, "/announced", &ip).await;
+			assert_eq!(response.status(), StatusCode::OK);
+			unread.push(response);
+		}
+		assert_eq!(status("192.0.2.0").await, StatusCode::SERVICE_UNAVAILABLE);
+		assert_eq!(read(&web, "/health").await.status(), StatusCode::OK);
+
+		assert_eq!(body(unread.pop().unwrap()).await, "room");
+		assert_eq!(status("192.0.2.0").await, StatusCode::OK);
+	}
+
+	/// The place a connection holds until its handshake ends, taken by every protocol the web
+	/// ports classify.
+	#[tokio::test]
+	async fn web_connections_hold_a_place_until_their_handshake_ends() {
+		use tokio::io::{AsyncReadExt, AsyncWriteExt};
+		use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+		const PLACES: usize = 32;
+
+		kio::clock::host_time();
+		let mut config = Config::default();
+		config.http.listen = Some("127.0.0.1:0".parse().unwrap());
+		let mut web = Builder::new(readers(), spawn_cluster(), certificates(), config)
+			.with_listen(&listen(None))
+			.unwrap()
+			.build()
+			.bind()
+			.unwrap();
+		let mut rtmp = web.rtmp().unwrap();
+		let addr = web.addrs().http.unwrap();
+		let routes = web.routes();
+		let serving = tokio::spawn(crate::task::boxed(web.serve(routes)));
+		let connect = async || tokio::net::TcpStream::connect(addr).await.unwrap();
+
+		// Upgraded WebSockets hold none, though none has sent its SETUP.
+		let mut sockets = Vec::new();
+		for _ in 0..=PLACES {
+			let mut request = format!("ws://{addr}/room").into_client_request().unwrap();
+			request
+				.headers_mut()
+				.insert("sec-websocket-protocol", "qmux-01.moq-lite-06".parse().unwrap());
+			let (socket, _) = tokio_tungstenite::client_async(request, connect().await).await.unwrap();
+			sockets.push(socket);
+		}
+
+		// RTMP connections hold theirs until the embedder takes them.
+		let mut waiting = Vec::new();
+		for _ in 0..PLACES {
+			let mut stream = connect().await;
+			stream.write_all(&[3]).await.unwrap();
+			waiting.push(stream);
+		}
+		let mut shed = connect().await;
+		let read = kio::clock::timeout(std::time::Duration::from_secs(10), shed.read_u8()).await;
+		read.expect("a connection past the bound was left open")
+			.expect_err("nothing was requested");
+		let mut taken = Vec::new();
+		for _ in 0..PLACES {
+			taken.push(rtmp.accept().await.unwrap());
+		}
+		let response = get_raw(connect().await, "/health").await;
+		assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+		serving.abort();
+	}
+
 	/// Each failure's status says whose fault it was: the credential's, the reader's, or upstream's.
 	#[test]
 	fn fetch_errors_map_to_their_status() {
@@ -2027,8 +2240,12 @@ mod tests {
 
 	/// Read `uri` from `web`'s own routes, as a connection from loopback does.
 	async fn read(web: &Web, uri: &str) -> Response {
+		read_from(web, uri, "127.0.0.1").await
+	}
+
+	async fn read_from(web: &Web, uri: &str, ip: &str) -> Response {
 		let mut request = http::Request::builder().uri(uri).body(Body::empty()).unwrap();
-		let remote: net::SocketAddr = "127.0.0.1:1234".parse().unwrap();
+		let remote = net::SocketAddr::new(ip.parse().unwrap(), 1234);
 		request.extensions_mut().insert(ConnectInfo(remote));
 		web.routes().call(request).await.unwrap()
 	}
@@ -2258,7 +2475,13 @@ mod tests {
 		};
 		let bound = moq_tokio::bind::tcp("127.0.0.1:0".parse().unwrap()).unwrap();
 		let addr = bound.local_addr().unwrap();
-		let listener = crate::listener::Listener::new(bound, moq_tokio::accept::Health::new("https"), None).unwrap();
+		let listener = crate::listener::Listener::new(
+			bound,
+			moq_tokio::accept::Health::new("https"),
+			None,
+			source::Limit::pre_handshake(),
+		)
+		.unwrap();
 		let connect = async |alpn: &'static [u8]| {
 			let ((accepted, _), connected) =
 				tokio::try_join!(listener.accept_stream(), tokio::net::TcpStream::connect(addr)).unwrap();
@@ -2627,6 +2850,15 @@ mod tests {
 		let _session = dial(None, &client_cert, &client_key)
 			.await
 			.expect("tls:// refused a certificate its client roots issued");
+		// Held past the places one source has for unfinished handshakes, which a session leaves.
+		let mut held = Vec::new();
+		for _ in 0..32 {
+			held.push(
+				dial(None, &client_cert, &client_key)
+					.await
+					.expect("a session kept its place"),
+			);
+		}
 		assert!(
 			dial(Some(&ca), &client_cert, &client_key).await.is_err(),
 			"tls:// was served with https.cert"
@@ -3389,8 +3621,13 @@ mod tests {
 			let admission = shutdown.admission().clone();
 			let bound = moq_tokio::bind::tcp("127.0.0.1:0".parse().unwrap()).unwrap();
 			let addr = bound.local_addr().unwrap();
-			let listener =
-				crate::listener::Listener::new(bound, moq_tokio::accept::Health::new("h2"), Some(shutdown)).unwrap();
+			let listener = crate::listener::Listener::new(
+				bound,
+				moq_tokio::accept::Health::new("h2"),
+				Some(shutdown),
+				source::Limit::pre_handshake(),
+			)
+			.unwrap();
 			let ((accepted, _), connected) =
 				socket_step(async { tokio::try_join!(listener.accept_stream(), tokio::net::TcpStream::connect(addr)) })
 					.await

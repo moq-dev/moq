@@ -19,7 +19,7 @@ moq --connect https://relay.example.com/anon --broadcast cam.hang import webrtc 
 moq --connect https://relay.example.com/anon --broadcast cam.hang export webrtc --listen '[::]:8080'
 ```
 
-Endpoints serve exactly the `--broadcast` you name, at `http://host:8080/<broadcast>`, not those beneath it (put a TLS proxy in front for HTTPS clients; pass `--cors-origin` for cross-origin browsers).
+Endpoints serve exactly the `--broadcast` you name, at `http://host:8080/<broadcast>`, not those beneath it (put a TLS proxy in front for HTTPS clients; pass `--cors-origin` for cross-origin browsers). The listener closes connections past 32 from one address that have not sent a request yet, and all clients of a proxy share its address.
 
 An exported catalog may play tracks from any broadcast within the root the `moq` session dialed that it can read, without serving those over HTTP. If you don't trust the publisher, dial its own root (`--connect https://relay.example.com/<publisher>`), so its catalog can only name its own broadcasts.
 

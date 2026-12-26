@@ -69,3 +69,67 @@ fn sessions_leave_the_quic_backlog() {
 		});
 	}
 }
+
+/// Stalled stream handshakes are bounded per source, leaving other sources served, and an
+/// established session no longer counts.
+///
+/// Linux alone answers on all of `127.0.0.0/8`, which is where the second source comes from.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stalled_stream_handshakes_are_bounded_per_source() {
+	use tokio::io::AsyncReadExt;
+	const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+	kio::clock::host_time();
+	crate::crypto::install_default();
+	for scheme in ["tcp", "tls", "ws"] {
+		let mut config = super::Config::default();
+		// A stalled handshake holds its place for the whole test.
+		config.listen.timeout = Some(None.into());
+		let loopback = "127.0.0.1:0".parse().unwrap();
+		config.listen.tcp.bind = Some(loopback);
+		if scheme == "tls" {
+			config.listen.tcp.tls = Some(true);
+			config.listen.tls.generate = vec!["localhost".into()];
+		}
+		config.websocket = Some(crate::websocket::Listener::bind(loopback).await.unwrap());
+		let mut listener = config.init_streams().unwrap().listen().await.unwrap();
+		let addr = match scheme {
+			"ws" => listener.websocket_local_addr(),
+			_ => listener.tcp_local_addr(),
+		}
+		.unwrap();
+		let accepting = tokio::spawn(crate::runtime::boxed(async move {
+			let mut sessions = Vec::new();
+			loop {
+				sessions.push(listener.accept().await.unwrap().ok().await.unwrap());
+			}
+		}));
+
+		let stall = async || {
+			let socket = tokio::net::TcpSocket::new_v4().unwrap();
+			socket.bind("127.0.0.2:0".parse().unwrap()).unwrap();
+			socket.connect(addr).await.unwrap()
+		};
+		let mut stalled = Vec::new();
+		for _ in 0..32 {
+			stalled.push(stall().await);
+		}
+		let mut shed = stall().await;
+		let read = kio::clock::timeout(TIMEOUT, shed.read(&mut [0; 1])).await;
+		let read = read.expect("a connection past the bound was left open");
+		assert!(matches!(read, Ok(0) | Err(_)), "{scheme}: {read:?}");
+
+		// More sessions than one source has places, all held.
+		let mut config = crate::connect::Config::default();
+		config.tls.insecure = Some(true);
+		let client = config.init(Default::default()).unwrap().with_reconnect(false);
+		let url: url::Url = format!("{scheme}://{addr}/").parse().unwrap();
+		let mut sessions = Vec::new();
+		for _ in 0..33 {
+			let session = kio::clock::timeout(TIMEOUT, client.connect(url.clone())).await;
+			sessions.push(session.expect("the dial timed out").expect("the dial failed"));
+		}
+		accepting.abort();
+	}
+}

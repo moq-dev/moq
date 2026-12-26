@@ -1,47 +1,6 @@
 use super::*;
 use url::Url;
 
-#[test]
-fn pre_handshake_admission_is_bounded_per_source_and_independent() {
-	let admission = PreHandshakeAdmission {
-		max_per_source: 1,
-		active: Arc::new(Mutex::new(HashMap::new())),
-	};
-	let first = admission
-		.enter("192.0.2.1".parse().unwrap())
-		.expect("first source slot");
-	assert!(
-		admission.enter("192.0.2.1".parse().unwrap()).is_none(),
-		"a source exceeds its budget"
-	);
-	let second = admission
-		.enter("192.0.2.2".parse().unwrap())
-		.expect("second source is independent");
-	drop(first);
-	assert!(
-		admission.enter("192.0.2.1".parse().unwrap()).is_some(),
-		"the slot is released"
-	);
-	drop(second);
-}
-
-#[test]
-fn ipv6_sources_share_a_slash_sixty_four_budget() {
-	let admission = PreHandshakeAdmission {
-		max_per_source: 1,
-		active: Arc::new(Mutex::new(HashMap::new())),
-	};
-	let first = admission
-		.enter(source_key("2001:db8:1:2:3::1".parse().unwrap()))
-		.unwrap();
-	assert!(
-		admission
-			.enter(source_key("2001:db8:1:2:4::1".parse().unwrap()))
-			.is_none()
-	);
-	drop(first);
-}
-
 #[cfg(feature = "test-support")]
 fn sim_server(
 	network: &driver::sim::Network,

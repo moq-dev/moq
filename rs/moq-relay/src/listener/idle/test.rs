@@ -504,3 +504,52 @@ async fn an_upgrade_is_bounded_until_it_is_handed_over() {
 		}
 	}
 }
+
+/// hyper takes all of a response well before its client does, whatever it is asked for next, so
+/// what the response keeps outlives its body.
+#[tokio::test(start_paused = true)]
+async fn an_unread_response_keeps_what_it_holds() {
+	const LEN: usize = 1 << 16;
+	for http2 in [false, true] {
+		let guard = Arc::new(());
+		let held = Arc::downgrade(&guard);
+		// Taken by the one request for it, leaving none with the router.
+		let guard = Arc::new(Mutex::new(Some(guard)));
+		let router = Router::new()
+			.route(
+				"/held",
+				get(move || async move {
+					let guard = guard.lock().unwrap().take();
+					(axum::Extension(UntilSent::new(guard)), vec![0u8; LEN])
+				}),
+			)
+			.route("/", get(|| async { "hello" }));
+		let (mut client, serving) = serve(router, 1 << 10).await;
+		if http2 {
+			let mut client = connect(client, 1 << 10).await;
+			let mut body = request(&mut client, "/held").await.unwrap();
+			kio::clock::sleep(TIMEOUT / 2).await;
+			assert_eq!(held.strong_count(), 1, "released unread over HTTP/2");
+			let mut received = 0;
+			while let Some(data) = body.data().await {
+				let data = data.unwrap();
+				received += data.len();
+				body.flow_control().release_capacity(data.len()).unwrap();
+			}
+			assert_eq!(received, LEN);
+		} else {
+			let get = |path| format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+			let requests = get("/held") + &get("/") + &get("/");
+			client.write_all(requests.as_bytes()).await.unwrap();
+			kio::clock::sleep(TIMEOUT / 2).await;
+			assert_eq!(held.strong_count(), 1, "released unread over HTTP/1");
+			let mut received = Vec::new();
+			while !received.ends_with(b"hello") || received.len() < LEN {
+				received.push(client.read_u8().await.unwrap());
+			}
+		}
+		kio::clock::sleep(TIMEOUT / 10).await;
+		assert_eq!(held.strong_count(), 0, "still held once read, http2={http2}");
+		serving.abort();
+	}
+}

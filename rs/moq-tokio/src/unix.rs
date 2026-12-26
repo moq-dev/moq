@@ -276,6 +276,8 @@ pub(crate) struct Listener {
 	health: crate::accept::Health,
 	/// The settings each accepted qmux session starts with.
 	session: qmux::Config,
+	/// The sockets whose handshakes have not finished.
+	pre_handshake: crate::source::Limit,
 }
 
 impl Listener {
@@ -306,6 +308,7 @@ impl Listener {
 			protocols: Vec::new(),
 			health: crate::accept::Health::new("unix"),
 			session: crate::qmux_default(),
+			pre_handshake: crate::source::Limit::pre_handshake_shared(),
 		})
 	}
 
@@ -321,6 +324,7 @@ impl Listener {
 			protocols: Vec::new(),
 			health: crate::accept::Health::new("unix"),
 			session: crate::qmux_default(),
+			pre_handshake: crate::source::Limit::pre_handshake_shared(),
 		})
 	}
 
@@ -363,12 +367,14 @@ impl Listener {
 		&self,
 		allow: Option<&Allow>,
 	) -> impl Future<Output = Result<(qmux::Session, PeerCred)>> + use<> {
-		let stream = self.accept_socket().await;
+		let (stream, permit) = self.accept_socket().await;
 		let allow = allow.cloned();
 		let mut config = self.session.clone();
 		config.version = WIRE_VERSION;
 		config.protocol = qmux::Protocol::Negotiate(self.protocols.clone());
 		async move {
+			// Released once the handshake ends, however it does.
+			let _permit = permit;
 			let cred = stream.peer_cred()?;
 			let cred = PeerCred {
 				uid: cred.uid(),
@@ -397,13 +403,17 @@ impl Listener {
 		}
 	}
 
-	/// The `accept(2)` half: keep asking until a connection comes back.
-	async fn accept_socket(&self) -> tokio::net::UnixStream {
+	/// The `accept(2)` half: keep asking until a connection comes back within the bound on
+	/// unfinished handshakes, closing those past it.
+	async fn accept_socket(&self) -> (tokio::net::UnixStream, crate::source::Permit) {
 		loop {
 			match self.listener.accept().await {
 				Ok((stream, _addr)) => {
 					self.health.accepted();
-					return stream;
+					match self.pre_handshake.enter(None) {
+						Ok(permit) => return (stream, permit),
+						Err(err) => tracing::debug!(%err, "dropped a Unix connection before its handshake"),
+					}
 				}
 				Err(err) => {
 					if let Some(delay) = self.health.failed(&err) {
@@ -483,3 +493,6 @@ mod legacy_tests {
 		assert_eq!(config.allow.gid, vec![20]);
 	}
 }
+
+#[cfg(test)]
+mod test;

@@ -9,7 +9,6 @@ use crate::quic::ServerId;
 use futures::future::BoxFuture;
 use moq_crypto::tls::FingerprintVerifier;
 use moq_net::loopback;
-use std::collections::HashMap;
 use std::net;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -935,7 +934,7 @@ pub(crate) struct Server {
 /// How a listener bounds the handshakes its peers have in flight.
 enum PreHandshake {
 	/// The cluster listener: every address is validated, then bounded per source.
-	PerSource(PreHandshakeAdmission),
+	PerSource(crate::source::Limit),
 	/// A public listener, where many users may share one address.
 	Backlog(Backlog),
 }
@@ -981,72 +980,11 @@ impl Backlog {
 	}
 }
 
-#[derive(Clone)]
-struct PreHandshakeAdmission {
-	max_per_source: usize,
-	active: Arc<Mutex<HashMap<net::IpAddr, usize>>>,
-}
-
 /// A handshake's place in its listener's bound, held until the handshake ends.
 #[expect(dead_code, reason = "held only to release its place on drop")]
 pub(crate) enum PreHandshakePermit {
-	Source(SourcePermit),
+	Source(crate::source::Permit),
 	Backlog(OwnedSemaphorePermit),
-}
-
-pub(crate) struct SourcePermit {
-	admission: PreHandshakeAdmission,
-	source: net::IpAddr,
-}
-
-/// Group IPv6 sources by routed /64 while keeping IPv4 addresses canonical.
-fn source_key(ip: net::IpAddr) -> net::IpAddr {
-	match ip.to_canonical() {
-		net::IpAddr::V4(ip) => net::IpAddr::V4(ip),
-		net::IpAddr::V6(ip) => {
-			let segments = ip.segments();
-			net::IpAddr::V6(net::Ipv6Addr::new(
-				segments[0],
-				segments[1],
-				segments[2],
-				segments[3],
-				0,
-				0,
-				0,
-				0,
-			))
-		}
-	}
-}
-
-impl Drop for SourcePermit {
-	fn drop(&mut self) {
-		let Ok(mut active) = self.admission.active.lock() else {
-			return;
-		};
-		let Some(count) = active.get_mut(&self.source) else {
-			return;
-		};
-		*count -= 1;
-		if *count == 0 {
-			active.remove(&self.source);
-		}
-	}
-}
-
-impl PreHandshakeAdmission {
-	fn enter(&self, source: net::IpAddr) -> Option<SourcePermit> {
-		let mut active = self.active.lock().ok()?;
-		let count = active.entry(source).or_default();
-		if *count >= self.max_per_source {
-			return None;
-		}
-		*count += 1;
-		Some(SourcePermit {
-			admission: self.clone(),
-			source,
-		})
-	}
 }
 
 pub(crate) struct Options {
@@ -1207,14 +1145,13 @@ impl Server {
 		.map_err(endpoint_error)?;
 		super::demux::attach(&listener, &quic);
 		#[cfg(any(feature = "_relay", test))]
-		let per_source = config.pre_handshake.map(|policy| PreHandshakeAdmission {
-			max_per_source: policy.max_per_source.get(),
-			active: Arc::new(Mutex::new(HashMap::new())),
-		});
+		let per_source = config
+			.pre_handshake
+			.map(|policy| crate::source::Limit::new(None, Some(policy.max_per_source.get())));
 		#[cfg(not(any(feature = "_relay", test)))]
 		let per_source = None;
 		let pre_handshake = match per_source {
-			Some(admission) => PreHandshake::PerSource(admission),
+			Some(limit) => PreHandshake::PerSource(limit),
 			None => PreHandshake::Backlog(Backlog::new(BACKLOG)),
 		};
 
@@ -1258,8 +1195,8 @@ impl Server {
 		loop {
 			kio::wait(|waiter| budget.poll_yield(waiter)).await;
 			let incoming = self.quic.accept().await?;
-			let admission = match &self.pre_handshake {
-				PreHandshake::PerSource(admission) => admission,
+			let limit = match &self.pre_handshake {
+				PreHandshake::PerSource(limit) => limit,
 				PreHandshake::Backlog(backlog) => match backlog.enter(incoming) {
 					Some((incoming, permit)) => return Some((incoming, PreHandshakePermit::Backlog(permit))),
 					None => continue,
@@ -1268,7 +1205,7 @@ impl Server {
 			let Some(incoming) = incoming.validate_address() else {
 				continue;
 			};
-			let Some(permit) = admission.enter(source_key(incoming.remote_address().ip())) else {
+			let Ok(permit) = limit.enter(Some(incoming.remote_address().ip())) else {
 				incoming.refuse();
 				continue;
 			};

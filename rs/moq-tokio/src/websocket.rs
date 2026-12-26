@@ -814,6 +814,8 @@ pub struct Listener {
 	health: crate::accept::Health,
 	/// The settings each accepted qmux session starts with.
 	session: qmux::Config,
+	/// The sockets whose upgrades have not finished.
+	pre_handshake: crate::source::Limit,
 }
 
 impl Listener {
@@ -827,6 +829,7 @@ impl Listener {
 				protocols: None,
 				health: crate::accept::Health::new("websocket"),
 				session: crate::qmux_default(),
+				pre_handshake: crate::source::Limit::pre_handshake(),
 			})
 		})
 		.await
@@ -896,7 +899,7 @@ impl Listener {
 	pub(crate) async fn accept_pending(
 		&self,
 	) -> impl Future<Output = Result<(qmux::Session, Url, Accepted)>> + Send + use<> {
-		let (stream, stats, addr) = self.accept_socket().await;
+		let (stream, stats, addr, permit) = self.accept_socket().await;
 		tracing::debug!(%addr, "accepted WebSocket TCP connection");
 
 		let accepted = Arc::new(Mutex::new(None::<(String, Url)>));
@@ -940,6 +943,8 @@ impl Listener {
 		};
 
 		async move {
+			// Released once the upgrade ends, however it does.
+			let _permit = permit;
 			// The client waits for the 101 before it sends a frame, so the handshake reads
 			// nothing past the request and the stream underneath holds only frames.
 			let stream = tokio_tungstenite::accept_hdr_async(stream, callback)
@@ -961,11 +966,26 @@ impl Listener {
 	}
 
 	/// The `accept(2)` half: keep asking until a connection comes back, prepared to carry
-	/// a session.
-	async fn accept_socket(&self) -> (tokio::net::TcpStream, Option<qmux::SharedSocketStats>, net::SocketAddr) {
+	/// a session, within the bound on unfinished upgrades. Those past it are closed.
+	async fn accept_socket(
+		&self,
+	) -> (
+		tokio::net::TcpStream,
+		Option<qmux::SharedSocketStats>,
+		net::SocketAddr,
+		crate::source::Permit,
+	) {
 		loop {
 			match self.listener.accept().await {
 				Ok((stream, addr)) => {
+					let permit = match self.pre_handshake.enter(Some(addr.ip())) {
+						Ok(permit) => permit,
+						Err(err) => {
+							self.health.accepted();
+							tracing::debug!(%addr, %err, "dropped a WebSocket connection before its upgrade");
+							continue;
+						}
+					};
 					// Only a reset socket refuses it.
 					let stats = match qmux::tcp::adopt(&stream) {
 						Ok(stats) => stats,
@@ -975,7 +995,7 @@ impl Listener {
 						}
 					};
 					self.health.accepted();
-					return (stream, stats, addr);
+					return (stream, stats, addr, permit);
 				}
 				Err(err) => {
 					if let Some(delay) = self.health.failed(&err) {
@@ -1225,7 +1245,7 @@ mod tests {
 		let listener = Listener::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
 		let addr = listener.local_addr().unwrap();
 		let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
-		let (stream, stats, _) = listener.accept_socket().await;
+		let (stream, stats, _, _) = listener.accept_socket().await;
 		assert!(stream.nodelay().unwrap());
 		// The handle the session bounds the kernel's unsent queue through.
 		assert!(stats.is_some());
