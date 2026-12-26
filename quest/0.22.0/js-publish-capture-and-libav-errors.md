@@ -43,6 +43,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Fix SSR, HMR, and strict-CSP crashes in @moq/browser, @moq/watch, and @moq/publish](/quest/0.22.0/js-ssr-hmr-csp-safety.md) - companion browser consumer-DX fixes
 - [Honor opus.application in libavjs-webcodecs-polyfill](/quest/0.22.0/opus-polyfill-application.md) - upstream polyfill fix
 - [Replace @moq/libav with pure-Rust kodecs-opus and kodecs-aac WASM](/quest/0.24/replace-libav-with-kodecs-wasm.md) - replaces `@moq/libav` in `0.24`

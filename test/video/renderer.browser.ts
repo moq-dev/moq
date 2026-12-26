@@ -20,6 +20,7 @@ import type { ElementReport, RendererReport } from "./src/main";
 declare global {
 	interface Window {
 		readonly activeObservers: number;
+		readonly styleViolations: string[];
 	}
 }
 
@@ -53,7 +54,9 @@ beforeAll(async () => {
 		async fetch(req) {
 			const path = new URL(req.url).pathname;
 			const file = Bun.file(join(dist, path === "/" ? "index.html" : path));
-			return (await file.exists()) ? new Response(file) : new Response("not found", { status: 404 });
+			return (await file.exists())
+				? new Response(file, { headers: { "Content-Security-Policy": "style-src 'self'" } })
+				: new Response("not found", { status: 404 });
 		},
 	});
 
@@ -82,6 +85,9 @@ async function open(): Promise<Page> {
 			}
 		};
 		Object.defineProperty(window, "activeObservers", { get: () => active.size });
+		const violations: string[] = [];
+		document.addEventListener("securitypolicyviolation", (event) => violations.push(event.effectiveDirective));
+		Object.defineProperty(window, "styleViolations", { get: () => violations });
 	});
 	page.on("console", (message) => console.error(`[page] ${message.text()}`));
 	page.on("pageerror", (error) => console.error(`[page error] ${error.message}`));
@@ -175,22 +181,81 @@ test("captions load on selection and tear down across switches and close", async
 			),
 		).toBe(false);
 		await page.evaluate(() => window.captions.select("first"));
-		await page.waitForFunction(() => document.querySelector("#captions")?.textContent?.includes("First caption"));
-		expect(await page.locator("#captions style").count()).toBe(1);
+		await page.waitForFunction(() =>
+			document.querySelector("#captions > div")?.shadowRoot?.textContent?.includes("First caption"),
+		);
+		expect(await page.locator("#captions style").count()).toBe(0);
+		expect(
+			await page.locator("#captions > div").evaluate((host) => host.shadowRoot?.adoptedStyleSheets.length),
+		).toBe(1);
 		expect(await page.evaluate(() => window.activeObservers)).toBe(observers + 1);
 		await page.evaluate(() => window.captions.select("second"));
-		await page.waitForFunction(() => document.querySelector("#captions")?.textContent?.includes("Second caption"));
-		expect(await page.locator("#captions").textContent()).not.toContain("First caption");
-		expect(await page.locator("#captions style").count()).toBe(1);
+		await page.waitForFunction(() =>
+			document.querySelector("#captions > div")?.shadowRoot?.textContent?.includes("Second caption"),
+		);
+		expect(await page.locator("#captions > div").evaluate((host) => host.shadowRoot?.textContent)).not.toContain(
+			"First caption",
+		);
+		expect(await page.locator("#captions style").count()).toBe(0);
 		expect(await page.evaluate(() => window.activeObservers)).toBe(observers + 1);
 		await page.evaluate(() => window.captions.select());
 		await page.waitForFunction(() => document.querySelector("#captions")?.childElementCount === 0);
 		expect(await page.evaluate(() => window.activeObservers)).toBe(observers);
 		await page.evaluate(() => window.captions.select("first"));
-		await page.waitForFunction(() => document.querySelector("#captions")?.textContent?.includes("First caption"));
+		await page.waitForFunction(() =>
+			document.querySelector("#captions > div")?.shadowRoot?.textContent?.includes("First caption"),
+		);
 		await page.evaluate(() => window.captions.close());
 		await page.waitForFunction(() => document.querySelector("#captions")?.childElementCount === 0);
+		expect(await page.evaluate(() => window.styleViolations)).toEqual([]);
 		expect(await page.evaluate(() => window.activeObservers)).toBe(observers);
+	} finally {
+		await page.close();
+	}
+});
+
+test("colored WebVTT captions stay styled from detached rendering through a document move under strict CSP", async () => {
+	const page = await open();
+	try {
+		await page.evaluate(() => window.startCaptions(true));
+		await page.evaluate(() => window.captions.select("colored"));
+		await page.waitForFunction(() =>
+			window.captions.container.firstElementChild?.shadowRoot?.textContent?.includes("Color"),
+		);
+		await page.evaluate(() => window.captions.attach());
+		const colors = (cue: Element) => {
+			const style = getComputedStyle(cue);
+			return [style.color, style.backgroundColor];
+		};
+		const expected = ["rgb(255, 255, 0)", "rgb(0, 0, 255)"];
+		expect(await page.locator("#captions [part=cue] span").evaluate(colors)).toEqual(expected);
+		expect(await page.locator("#captions style").count()).toBe(0);
+		expect(await page.evaluate(() => window.styleViolations)).toEqual([]);
+		await page.evaluate(() => window.captions.move());
+		await page.waitForFunction(
+			() => window.captions.container.firstElementChild?.shadowRoot?.adoptedStyleSheets.length === 1,
+		);
+		const frame = page.frameLocator("iframe");
+		expect(await frame.locator("#captions [part=cue] span").evaluate(colors)).toEqual(expected);
+		expect(await frame.locator("#captions style").count()).toBe(0);
+	} finally {
+		await page.evaluate(() => window.captions.close());
+		await page.close();
+	}
+});
+
+test("the UI wrappers adopt constructable stylesheets under strict CSP", async () => {
+	const page = await open();
+	try {
+		expect(await page.locator("moq-watch-ui style, moq-publish-ui style").count()).toBe(0);
+		expect(
+			await page.evaluate(() =>
+				["moq-watch-ui", "moq-publish-ui"].map(
+					(name) => document.querySelector(name)?.shadowRoot?.adoptedStyleSheets.length,
+				),
+			),
+		).toEqual([1, 1]);
+		expect(await page.evaluate(() => window.styleViolations)).toEqual([]);
 	} finally {
 		await page.close();
 	}

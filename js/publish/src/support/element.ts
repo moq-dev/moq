@@ -35,7 +35,9 @@ export default class MoqPublishSupport extends Support {
 	}
 }
 
-customElements.define("moq-publish-support", MoqPublishSupport);
+if (typeof customElements !== "undefined" && !customElements.get("moq-publish-support")) {
+	customElements.define("moq-publish-support", MoqPublishSupport);
+}
 
 declare global {
 	interface HTMLElementTagNameMap {

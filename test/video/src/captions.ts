@@ -15,11 +15,12 @@ function captions() {
 	const producer = producerRoute.broadcast;
 	const textCatalog: NonNullable<Catalog.Root["text"]> = { renditions: {} };
 	const catalog: Catalog.Root = { text: textCatalog };
-	for (const [name, text] of [
-		["first", "First caption"],
-		["second", "Second caption"],
-	]) {
-		textCatalog.renditions[name] = { format: "utf8", role: "subtitle", container: { kind: "legacy" } };
+	for (const [name, format, text] of [
+		["first", "utf8", "First caption"],
+		["second", "utf8", "Second caption"],
+		["colored", "vtt", "WEBVTT\n\n00:01.000 --> 00:10.000\n<c.yellow.bg_blue>Color</c>\n"],
+	] as const) {
+		textCatalog.renditions[name] = { format, role: "subtitle", container: { kind: "legacy" } };
 		const track = producer.createTrack(name);
 		if (!track) throw new Error("the track already exists");
 		const group = track.appendGroup({
@@ -38,13 +39,21 @@ function captions() {
 	media.received(Duration.millis(1000));
 	const container = document.createElement("div");
 	container.id = "captions";
-	container.style.cssText = "position:relative;width:640px;height:360px";
-	document.body.append(container);
+	let frame: HTMLIFrameElement | undefined;
 	const renderer = new Renderer({ source, sync, container });
 	return {
+		attach() {
+			document.body.append(container);
+		},
 		select(name?: string) {
 			target.set(name);
 		},
+		move() {
+			frame = document.createElement("iframe");
+			document.body.append(frame);
+			frame.contentDocument?.body.append(container);
+		},
+		container,
 		close() {
 			renderer.close();
 			source.close();
@@ -53,6 +62,7 @@ function captions() {
 			sync.close();
 			producer.close();
 			origin.close();
+			frame?.remove();
 		},
 	};
 }
@@ -60,9 +70,10 @@ function captions() {
 declare global {
 	interface Window {
 		captions: ReturnType<typeof captions>;
-		startCaptions(): void;
+		startCaptions(detached?: boolean): void;
 	}
 }
-window.startCaptions = () => {
+window.startCaptions = (detached = false) => {
 	window.captions = captions();
+	if (!detached) window.captions.attach();
 };

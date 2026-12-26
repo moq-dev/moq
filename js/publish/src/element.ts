@@ -17,6 +17,9 @@ import { clearSourceState } from "./source-state.ts";
 import * as Video from "./video/index.ts";
 import { normalizeSource } from "./video/types.ts";
 
+/** Importable without a DOM. Keep the native base in declarations. @internal */
+const HTMLElement = globalThis.HTMLElement ?? (class {} as typeof globalThis.HTMLElement);
+
 function invalidAttribute(name: string, value: unknown, expected: string): Error {
 	return new Error(`moq-publish: invalid ${name}="${value}", expected ${expected}`);
 }
@@ -863,7 +866,9 @@ export default class MoqPublish extends HTMLElement {
 	}
 }
 
-customElements.define("moq-publish", MoqPublish);
+if (typeof customElements !== "undefined" && !customElements.get("moq-publish")) {
+	customElements.define("moq-publish", MoqPublish);
+}
 
 declare global {
 	interface HTMLElementTagNameMap {

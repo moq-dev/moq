@@ -20,6 +20,9 @@ import { type Delay, type Mode, STRETCH, type Sync } from "./sync.ts";
 import type * as Text from "./text/index.ts";
 import type * as Video from "./video/index.ts";
 
+/** Importable without a DOM. Keep the native base in declarations. @internal */
+const HTMLElement = globalThis.HTMLElement ?? (class {} as typeof globalThis.HTMLElement);
+
 function invalidAttribute(name: string, value: unknown, expected: string): Error {
 	return new Error(`moq-watch: invalid ${name}="${value}", expected ${expected}`);
 }
@@ -894,7 +897,9 @@ export default class MoqWatch extends HTMLElement {
 	}
 }
 
-customElements.define("moq-watch", MoqWatch);
+if (typeof customElements !== "undefined" && !customElements.get("moq-watch")) {
+	customElements.define("moq-watch", MoqWatch);
+}
 
 declare global {
 	interface HTMLElementTagNameMap {

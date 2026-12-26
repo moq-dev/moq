@@ -49,7 +49,9 @@ export default class MoqWatchSupport extends Support {
 	}
 }
 
-customElements.define("moq-watch-support", MoqWatchSupport);
+if (typeof customElements !== "undefined" && !customElements.get("moq-watch-support")) {
+	customElements.define("moq-watch-support", MoqWatchSupport);
+}
 
 declare global {
 	interface HTMLElementTagNameMap {

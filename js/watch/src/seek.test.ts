@@ -32,7 +32,16 @@ afterAll(() => mock.module("./text/captions.ts", () => real));
 mock.module("./text/captions.ts", () => ({ CaptionsRenderer: Captions, OVERLAY_CSS: "", VTTCue, parseText }));
 
 // Just enough of an element to hold a caption overlay.
-const element = () => ({ style: {}, appendChild() {}, remove() {} });
+const element = (tag: string) => {
+	if (tag === "style") throw new Error("inline styles violate style-src 'self'");
+	return {
+		style: {},
+		ownerDocument: document,
+		attachShadow: () => ({ appendChild: (node: HTMLElement) => node }),
+		appendChild() {},
+		remove() {},
+	};
+};
 
 type Options = RecordOptions & {
 	/** Play the timed MSF catalog the recording also publishes, instead of the hang one. */
@@ -65,7 +74,14 @@ async function play(
 	const { scope, clock } = fixture();
 	clock.jump(Duration.secs(1));
 	const device = scope.use(browser(undefined));
-	Object.assign(globalThis.document, { createElement: element });
+	Object.assign(globalThis.document, {
+		createElement: element,
+		defaultView: {
+			CSSStyleSheet: class {
+				replaceSync() {}
+			},
+		},
+	});
 	if (options.reorder) {
 		const Codec = globalThis.VideoDecoder;
 		globalThis.VideoDecoder = class extends Codec {

@@ -4,9 +4,22 @@ import { parseText, type VTTCue } from "media-captions";
 // is dropped and only its text shows.
 const TAGS = new Set(["b", "i", "u", "c", "ruby", "rt"]);
 
-// The WebVTT default color classes, each also a background as `bg_<color>`. The library turns these
-// into an inline style; any other class would become a `class` attribute, so it is dropped.
-const COLOR = /^(?:bg_)?(?:white|lime|cyan|red|yellow|magenta|blue|black)$/;
+// Prefix the WebVTT colors so media-captions emits classes instead of inline styles.
+const COLORS = new Set(["white", "lime", "cyan", "red", "yellow", "magenta", "blue", "black"]);
+export const COLOR_CSS = [...COLORS]
+	.map((color) => `.moq-c-${color} { color: ${color}; } .moq-c-bg-${color} { background-color: ${color}; }`)
+	.join("\n");
+
+function colorClasses(classes: string[]): string {
+	// Match media-captions: the last color of each kind wins, regardless of CSS rule order.
+	let foreground = "";
+	let background = "";
+	for (const name of classes) {
+		if (COLORS.has(name)) foreground = `.moq-c-${name}`;
+		else if (name.startsWith("bg_") && COLORS.has(name.slice(3))) background = `.moq-c-bg-${name.slice(3)}`;
+	}
+	return foreground + background;
+}
 
 // The library builds nested tags recursively, so unbounded nesting overflows the stack. No real cue
 // comes near this.
@@ -20,7 +33,7 @@ const TIMING = /^(?:(\d+):)?(\d{2}:\d{2}(?:\.\d{1,3})?[ \t]*-->[ \t]+)(?:(\d+):)
  *
  * The library tokenizes the text, decodes entities once, and assigns the result to `innerHTML`, so
  * `&lt;img onerror=...&gt;` would become a live element. Every tag here is written from {@link TAGS}
- * and {@link COLOR}, never copied. In the text between, `&` is escaped once, so the library's decode
+ * and {@link COLORS}, never copied. In the text between, `&` is escaped once, so the library's decode
  * restores the publisher's own entity for the browser to read as a character, and `>` and `"` are
  * escaped twice, so they are still escaped when they reach `innerHTML`. No `<` is left to escape.
  *
@@ -47,7 +60,7 @@ export function sanitizeVtt(text: string): string {
 			out += `<${name}>`;
 		} else if (TAGS.has(name) && open.length < MAX_DEPTH && (name !== "rt" || open.at(-1) === "ruby")) {
 			open.push(name);
-			out += `<${[name, ...classes.filter((c) => COLOR.test(c))].join(".")}>`;
+			out += `<${name}${colorClasses(classes)}>`;
 		}
 	}
 	return out;

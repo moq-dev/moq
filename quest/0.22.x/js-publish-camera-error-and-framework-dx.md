@@ -4,7 +4,7 @@
 
 Reconcile the documented-but-`@internal` `MoqPublish.cameraError` property, fix the React authentication race in `doc/lib/js/frameworks.md`, update the inline TypeScript JSX intrinsic element snippet in `doc/lib/js/frameworks.md` to cover all elements with pre- and post-registration-safe props, and document zero-Nix Vite/Next.js/Bun bundler setup (including `@moq/libav` `optimizeDeps` exclusion and `assets()`).
 
-Non-goals: adding new `@moq/{watch,publish}/jsx` package export subpaths (kept inline in `doc/lib/js/frameworks.md` to avoid empty-JS export ceremony and `smoke.ts` special cases); fixing SSR/HMR/CSP runtime crashes (owned by [js-ssr-hmr-csp-safety](/quest/0.22.0/js-ssr-hmr-csp-safety.md)); adding direct `Connection` props or writable `Signal` controls to `Player`/`Broadcast`/`Local` (owned by [js-connection-controls-spike](/quest/0.23/js-connection-controls-spike.md)); or rewriting `?jwt=` auth snippets in `doc/lib/js/{room,watch,publish}.md` (owned by [docs-and-api-examples](/quest/0.22.x/cold-start-docs/docs-and-api-examples.md)).
+Non-goals: adding new `@moq/{watch,publish}/jsx` package export subpaths (kept inline in `doc/lib/js/frameworks.md` to avoid empty-JS export ceremony and `smoke.ts` special cases); fixing SSR/HMR/CSP runtime crashes (owned by js-ssr-hmr-csp-safety); adding direct `Connection` props or writable `Signal` controls to `Player`/`Broadcast`/`Local` (owned by [js-connection-controls-spike](/quest/0.23/js-connection-controls-spike.md)); or rewriting `?jwt=` auth snippets in `doc/lib/js/{room,watch,publish}.md` (owned by [docs-and-api-examples](/quest/0.22.x/cold-start-docs/docs-and-api-examples.md)).
 
 ## Plan
 
@@ -40,7 +40,6 @@ Public API: additive (`MoqPublish.cameraError: Getter<Error | undefined>`). Wire
 
 ## Related
 
-- [Fix SSR, HMR, and strict-CSP crashes in @moq/browser, @moq/watch, and @moq/publish](/quest/0.22.0/js-ssr-hmr-csp-safety.md) - makes SSR and HMR safe for framework consumers
 - [Guard insecure-context capture, surface @moq/publish audio errors, and clarify @moq/libav asset failures](/quest/0.22.0/js-publish-capture-and-libav-errors.md) - surfaces `@moq/libav` bundler guidance at runtime
 - [Fix doc contradictions, add moq-tokio guide and crate READMEs, add entrypoint doc examples, and mark Session must_use](/quest/0.22.x/cold-start-docs/docs-and-api-examples.md) - updates auth guidance in `doc/lib/js/{room,watch,publish}.md`
 - [Design and land uniform Connection and Signal controls across js/{watch,publish,room}](/quest/0.23/js-connection-controls-spike.md) - `0.23` JS connection/controls API
