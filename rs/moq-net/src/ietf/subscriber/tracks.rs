@@ -877,7 +877,6 @@ enum SubscribeTracksState {
 	/// Cancelled: reading until the peer closes its own half.
 	Draining {
 		reader: crate::coding::Reader<crate::transport::boxed::RecvStream, Version>,
-		_writer: Option<Writer<crate::transport::boxed::SendStream, Version>>,
 		messages: Messages,
 		budget: kio::coop::Budget,
 	},
@@ -1038,16 +1037,14 @@ impl SubscribeTracks {
 						writer.abort(&Error::Stream(crate::StreamError::Cancel));
 						return Poll::Ready(Ok(()));
 					}
-					let writer = if request_stream::fin_cancels(this.version) {
-						let _ = writer.finish_and_release();
-						Some(writer)
-					} else {
-						writer.abort(&Error::Stream(crate::StreamError::Cancel));
-						None
-					};
+					match request_stream::fin_cancels(this.version) {
+						true => {
+							let _ = writer.finish_and_release();
+						}
+						false => writer.abort(&Error::Stream(crate::StreamError::Cancel)),
+					}
 					self.state = SubscribeTracksState::Draining {
 						reader,
-						_writer: writer,
 						messages,
 						budget,
 					};
@@ -1056,7 +1053,6 @@ impl SubscribeTracks {
 					reader,
 					messages,
 					budget,
-					..
 				} => {
 					if this.session.poll_closed(waiter).is_ready() {
 						return Poll::Ready(Ok(()));

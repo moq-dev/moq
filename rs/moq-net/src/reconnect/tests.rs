@@ -245,7 +245,7 @@ impl Rig {
 		let dial = crate::Client::new().with_subscriber(subscriber.clone());
 		let serve = crate::Server::new().with_publisher(publisher.consume());
 		let (client, server, _) = pair(dial, serve, Link::default()).await;
-		let mut sub = subscribe(&subscriber).await;
+		let mut sub = subscribe(&subscriber, Default::default()).await;
 		let group = track
 			.append_group(Frame::new(crate::Timestamp::ZERO, b"live".as_ref()))
 			.unwrap();
@@ -294,21 +294,27 @@ fn origin(id: u64) -> crate::origin::Producer {
 	crate::origin::Config::new(std::num::NonZeroU64::new(id).unwrap()).produce()
 }
 
-/// An origin announcing a live millisecond track at `bcast/video`, with nothing written yet.
+/// An origin announcing a live millisecond track at `bcast/video`, with nothing written yet and
+/// no max age, so only its reader's budget makes a group stale.
 fn feed() -> (crate::origin::Producer, crate::origin::Route, crate::track::Producer) {
 	let publisher = origin(1);
 	let route = publisher.route("bcast", crate::origin::RouteOptions::hidden()).unwrap();
-	let info = crate::track::Info::default().with_timescale(crate::Timescale::MILLI);
+	let info = crate::track::Info::default()
+		.with_timescale(crate::Timescale::MILLI)
+		.with_max_age(None);
 	let track = route.broadcast().create_track("video", info).unwrap();
 	route.announce().unwrap();
 	(publisher, route, track)
 }
 
 /// Subscribe to [`feed`]'s track through `subscriber`.
-async fn subscribe(subscriber: &crate::origin::Producer) -> crate::track::Subscriber {
+async fn subscribe(
+	subscriber: &crate::origin::Producer,
+	subscription: crate::track::Subscription,
+) -> crate::track::Subscriber {
 	let mut remote = subscriber.consume().follow("bcast", None).unwrap();
 	let remote = remote.available().await.expect("the broadcast resolves").unwrap();
-	remote.track("video").unwrap().subscribe(None).await.unwrap()
+	remote.track("video").unwrap().subscribe(subscription).await.unwrap()
 }
 
 /// What the peer at an address does with each dial.
@@ -2058,7 +2064,12 @@ async fn a_live_subscription_carries_across_a_handover() {
 			std::future::pending::<()>().await;
 			drop(track);
 		}));
-		let mut sub = subscribe(&subscriber).await;
+		// Every group is wanted in order, however late: under the default budget, one still in
+		// flight as the next lands is reset as stale.
+		let every = crate::track::Subscription::default()
+			.with_max(None)
+			.ordered(crate::track::Order::Ascending);
+		let mut sub = subscribe(&subscriber, every).await;
 		let frames = Arc::new(Mutex::new(Vec::new()));
 		let read = frames.clone();
 		drop(kio::clock::sim::spawn(async move {
