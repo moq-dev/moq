@@ -146,7 +146,7 @@ export class Device<Kind extends "audio" | "video"> {
 	async #enumerate(effect: Effect): Promise<void> {
 		// Ignore permission errors for now.
 		let devices = await effect.race([navigator.mediaDevices.enumerateDevices().catch(() => undefined)]);
-		if (!devices) return; // cancelled, keep stale values
+		if (!devices || effect.abort.aborted) return;
 
 		devices = devices.filter((d) => d.kind === `${this.kind}input`);
 

@@ -501,19 +501,19 @@ export class Capture {
 
 		// Async because we need to wait for the worklet to be registered.
 		effect.spawn(async () => {
-			// Race the module load against teardown. If teardown wins, bail before flagging it loaded: the
-			// module registration was abandoned, so building against its name would throw. Gate on the race
-			// result, not `context.state`, because `AudioContext.close()` only flips `.state` to "closed"
-			// synchronously on Chrome (Firefox/Safari report "suspended").
+			// Firefox and Safari can still report "suspended" after the run closes the context.
+			const abort = effect.abort;
 			try {
 				const ok = await effect.race([
 					CaptureWorklet(hosted.url).then(async (url) => {
+						if (abort.aborted) return;
 						await context.audioWorklet.addModule(url);
 						return true;
 					}),
 				]);
-				if (ok) loaded.set(true);
+				if (ok && !abort.aborted) loaded.set(true);
 			} catch (err) {
+				if (abort.aborted) return;
 				this.#fail(effect);
 				throw err;
 			}

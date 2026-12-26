@@ -220,7 +220,7 @@ export async function probeScale(
 					() => false,
 				),
 			]);
-			if (flushed === undefined) return;
+			if (flushed === undefined || effect.abort.aborted) return;
 			if (!flushed) break;
 			sizes.push(size);
 		}

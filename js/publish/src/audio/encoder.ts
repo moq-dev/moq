@@ -486,7 +486,7 @@ export class Encoder {
 		effect.spawn(async () => {
 			for (;;) {
 				const next = await effect.race([reader.read()]);
-				if (!next?.value) break;
+				if (!next?.value || effect.abort.aborted) break;
 
 				const format = capture.out.format.peek();
 				if (!format) continue;
