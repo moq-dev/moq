@@ -419,6 +419,38 @@ media-features *args:
 # A test whose timer waits on the host clock aborts (see `kio::clock::host_time`).
 # The ignored tests are benchmarks and hardware tests, which run on real time by design.
 
+# Run a package-scoped inner loop for one crate. `filter` is a nextest filter expression.
+fast crate filter="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source sh/jq.sh
+    workspace_features='moq-video/capture moq-video/openh264 moq-audio/capture moq-audio/playback moq-audio/filter moq-cli/capture moq-cli/transcode moq-cli/play moq-cli/openh264 moq-relay/test-support moq-net/async'
+    metadata=$(cargo metadata --locked --format-version 1 --no-deps)
+    package=$(jq --binary -r --arg name "{{ crate }}" '.packages[] | select(.name == $name and .source == null) | .id' <<<"$metadata" | head -n1)
+    [[ -n "$package" ]] || { echo "unknown workspace crate: {{ crate }}" >&2; exit 2; }
+    required=$(jq --binary -r '[.packages[] | .name as $name | .targets[] | select(.test) | (."required-features" // [])[] | "\($name)/\(.)"] | unique | join(" ")' <<<"$metadata")
+    metadata=$(cargo metadata --locked --format-version 1 --features "$workspace_features $required")
+    # Cargo accepts dependency-qualified features for immediate dependencies.
+    # Features only a transitive crate's own dev-dependencies enable cannot be
+    # named here, so those crates build once under their own cache key.
+    features=$(jq --binary -r --arg id "$package" '
+        . as $metadata
+        | ($metadata.resolve.nodes[] | select(.id == $id)) as $node
+        | [
+            $node.features[],
+            ($node.deps[] as $dep
+                | ($metadata.packages[] | select(.id == $dep.pkg and .source == null)) as $pkg
+                | ($dep.name as $name
+                    | if ($pkg.name | gsub("-"; "_")) == $name then $pkg.name else $name end) as $name
+                | ($metadata.resolve.nodes[] | select(.id == $dep.pkg) | .features[]
+                    | "\($name)/\(.)"))
+          ] | .[]' <<<"$metadata")
+    features=$(sort -u <<<"$features" | tr '\n' ' ')
+    args=(--package "$package")
+    [[ -z "${features// /}" ]] || args+=(--features "$features")
+    [[ -z {{ quote(filter) }} ]] || args+=(-E {{ quote(filter) }})
+    KIO_DENY_HOST_TIMERS=1 KIO_DENY_HOST_WALL=1 KIO_LOCK_ORDER=1 CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/rs/nextest.sh cargo nextest run --locked --tests "${args[@]}"
+
 # Run library, binary, and integration tests, enforcing clippy from the same compile.
 # Arguments naming targets (`--lib`, `--test <name>`, `--bin <name>`) replace
 # `--tests`, which Cargo would otherwise build alongside them.

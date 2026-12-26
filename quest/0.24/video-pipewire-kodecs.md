@@ -11,7 +11,7 @@ every capture build carries it (including `moq-cli`'s default build once
 [Ship capture and playback](/quest/parked/cli-packaging.md), which also waits on
 Linux audio loading at runtime, turns `capture` on there), and `pipewire` stays as an alias for `capture`.
 Non-goal: moq-audio's PipeWire host
-([Linux audio off cpal](/quest/parked/cpal-alsa-runtime.md)).
+([Linux audio off cpal](/quest/0.24/cpal-alsa-runtime.md)).
 
 ## Plan
 
@@ -62,12 +62,6 @@ its load-time libpipewire link).
 
 Public API: additive. `capture` gains PipeWire sources, and `pipewire` becomes an alias for `capture`. Wire: none.
 
-## Waiting
-
-- moq-dev/kodecs: a `kodecs-pipewire` release after `0.1.0` ships the redesigned
-  API with `sys` private. Check: `quest/m1/kodecs-pipewire/` is gone from
-  `moq-dev/kodecs`'s `main`, and crates.io lists a version after `0.1.0`.
-
 ## Related
 
-- [Linux audio off cpal](/quest/parked/cpal-alsa-runtime.md) - moq-audio's PipeWire host on the same crate
+- [Linux audio off cpal](/quest/0.24/cpal-alsa-runtime.md) - moq-audio's PipeWire host on the same crate

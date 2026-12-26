@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -33,8 +34,8 @@ targets = sorted(named & known)
 if not targets:
     sys.exit("error: no build target found in .github/workflows")
 
-errors = []
-for target in targets:
+
+def check_target(target: str) -> list[str]:
     graph = run(
         "cargo",
         "tree",
@@ -50,6 +51,7 @@ for target in targets:
         "--format",
         "{p}",
     )
+
     # A repeated node is printed once in full, so collecting every edge recovers the graph.
     children = defaultdict(set)
     nodes = set()
@@ -65,6 +67,7 @@ for target in targets:
             children[path[-1]].add(name)
         path.append(name)
 
+    errors = []
     for name in sorted(C_CRYPTO & nodes):
         errors.append(f"{target}: {name} is C crypto; use rind")
     for root in sorted(name for name in nodes if CRYPTO.match(name)):
@@ -75,6 +78,11 @@ for target in targets:
                 stack.append(child)
         if "cc" in seen:
             errors.append(f"{target}: crypto crate {root} reaches cc")
+    return errors
+
+
+with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
+    errors = [error for result in pool.map(check_target, targets) for error in result]
 
 if errors:
     print("\n".join(errors), file=sys.stderr)

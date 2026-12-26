@@ -84,14 +84,13 @@ impl Link {
 /// How a new subscription continues an earlier one.
 pub(super) struct Continued {
 	pub(super) wire: lite::Continues,
-	/// The groups the earlier one already received that this one counts, with the first frame it
-	/// wants of each.
-	pub(super) arrived: Vec<(u64, u64)>,
+	/// Groups already received, with the first frame wanted and the live copy lending each.
+	pub(super) arrived: Vec<(u64, u64, u64)>,
 }
 
 impl Handovers {
 	/// Add subscription `id` of `serve`'s track asking for `ranges` from group `start`, continuing
-	/// the one before it. `held` says whether that one's copy still holds a group from a frame.
+	/// the one before it. `held` says whether a live copy holds a group from a frame.
 	///
 	/// Only a subscription naming a node moves between them.
 	pub(super) fn join(
@@ -132,24 +131,42 @@ impl Handovers {
 				.collect(),
 			replaced: None,
 		};
-		let continued = track.links.last_mut().map(|earlier| {
-			earlier.replaced = Some(id);
-			// Down from the latest, past every group that earlier copy can still lend.
-			link.from = start.max(track.complete);
-			let mut latest: Vec<_> = track.arrived.iter().copied().filter(|key| *key >= link.from).collect();
-			latest.sort_unstable();
-			if let Some(lost) = (latest.iter()).rposition(|key| !held(earlier.id, *key, link.first(*key))) {
-				link.from = latest[lost].saturating_add(1);
-				latest.drain(..=lost);
-			}
-			Continued {
-				wire: lite::Continues {
-					id: earlier.id,
-					from: link.from,
-				},
-				arrived: latest.into_iter().map(|key| (key, link.first(key))).collect(),
-			}
-		});
+		let continued = track
+			.links
+			.last_mut()
+			.map(|earlier| {
+				earlier.replaced = Some(id);
+				earlier.id
+			})
+			.map(|earlier| {
+				// A second move may beat the pump into the previous copy. Continue that subscription
+				// on the wire, but borrow each group from whichever live copy can already lend it.
+				link.from = start.max(track.complete);
+				let mut latest: Vec<_> = track.arrived.iter().copied().filter(|key| *key >= link.from).collect();
+				latest.sort_unstable();
+				let mut arrived = Vec::new();
+				for key in latest.into_iter().rev() {
+					let first = link.first(key);
+					let Some(source) = track
+						.links
+						.iter()
+						.rev()
+						.find_map(|old| held(old.id, key, first).then_some(old.id))
+					else {
+						link.from = key.saturating_add(1);
+						break;
+					};
+					arrived.push((key, first, source));
+				}
+				arrived.reverse();
+				Continued {
+					wire: lite::Continues {
+						id: earlier,
+						from: link.from,
+					},
+					arrived,
+				}
+			});
 		track.links.push(link);
 		continued
 	}
@@ -308,16 +325,16 @@ impl Subscriber {
 			let group = self.lend(id)?.peek_group(key)?;
 			(group.first_frame() <= first).then_some(group)
 		};
-		let continued = (self.handovers).join(serve, id, start, ranges, |id, key, first| {
+		let continued = self.handovers.join(serve, id, start, ranges, |id, key, first| {
 			lent(id, key, first).is_some()
 		})?;
-		for (key, first) in continued.arrived {
+		for (key, first, source) in continued.arrived {
 			let hdr = lite::Group {
 				subscribe: id,
 				key,
 				frame_start: first,
 			};
-			self.pump(hdr, lent(continued.wire.id, key, first));
+			self.pump(hdr, lent(source, key, first));
 		}
 		Some(continued.wire)
 	}

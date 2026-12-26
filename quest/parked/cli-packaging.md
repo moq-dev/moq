@@ -70,9 +70,9 @@ encodes through rkmpp in a vendor kernel, not V4L2, so it stays on the
 (maintainer, /quest-import of
 [moq-dev/kodecs#36](https://github.com/moq-dev/kodecs/pull/36)'s
 follow-up): ✅ that happens through kodecs: moq-video's PipeWire capture
-moves to `kodecs-pipewire` ([moq-video's PipeWire on kodecs](/quest/parked/video-pipewire-kodecs.md))
+moves to `kodecs-pipewire` ([moq-video's PipeWire on kodecs](/quest/0.24/video-pipewire-kodecs.md))
 and moq-audio's Linux hosts load at runtime
-([Linux audio off cpal](/quest/parked/cpal-alsa-runtime.md)), so `default` carries
+([Linux audio off cpal](/quest/0.24/cpal-alsa-runtime.md)), so `default` carries
 PipeWire (rejected: keeping the wait on a cpal release); moq-video's comes
 with its `capture`, which it folds into.
 
@@ -96,4 +96,4 @@ crates, so neither the cpal release nor the fork is needed.
 ## Required
 
 - [Audio capture without runtime system libraries](/quest/parked/capture-alsa-link.md) - the microphone path must start without system audio libraries before every distribution can ship it
-- [moq-video's PipeWire on kodecs](/quest/parked/video-pipewire-kodecs.md) - `default` carries PipeWire once moq-video's `capture` loads libpipewire at runtime
+- [moq-video's PipeWire on kodecs](/quest/0.24/video-pipewire-kodecs.md) - `default` carries PipeWire once moq-video's `capture` loads libpipewire at runtime

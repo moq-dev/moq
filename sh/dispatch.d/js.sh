@@ -15,7 +15,7 @@
 # shrinking lint lists, so editing one selects it without widening Biome's own run.
 module biome '\.([mc]?[jt]sx?|vue|svelte|astro|grit|jsonc?|css|html|graphql|gql|ya?ml)$|(^|/)\.gitignore$|^sh/js/biome\.sh$|^js/common/[^/]*\.allow$' \
     tools='bun uv' fix \
-    full='\.([mc]?[jt]sx?|vue|svelte|astro|grit)$|(^|/)(tsconfig[^/]*\.json|package\.json|bun\.lockb?|biome\.jsonc|\.gitignore)$|^sh/js/biome\.sh$'
+    full='\.grit$|(^|/)(tsconfig[^/]*\.json|package\.json|bun\.lockb?|biome\.jsonc|\.gitignore)$|^sh/js/biome\.sh$'
 # The JS tests also read shared JSON vectors; sh/js/workspace.py
 # fails a check that reads a cross-tree input this pattern misses.
 # Root Nix inputs own the browser version every npm Playwright pin matches.
@@ -29,7 +29,7 @@ module js_test '^(vectors/|js/|bench/browser/|doc/|drafts/|skills/|demo/(boy|web
 # package leaves it dead in the package that defines it, which a run scoped to
 # the changed packages would never analyze.
 module dead_code '(\.([mc]?[jt]sx?|vue)|(^|/)package\.json|^bun\.lock|^\.fallowrc\.jsonc)$' \
-    tools='bun uv'
+    tools='bun uv' strict
 # The recorded-trace replays play through the player's container consumer and
 # ring on a simulated clock: deterministic, seconds long, and only Bun (plus uv
 # for the install step), so they gate every diff that can move a row. It shares
@@ -48,8 +48,14 @@ module workers '^(infra/|demo/pub/|sh/js/workers\.sh$)' \
     tools='bun'
 
 check_biome() {
-    files biome
-    [[ ! -s "$listed" ]] || run just biome --files="$listed"
+    # Strict CI keeps the full cross-file scan. Local checks stay on changed
+    # files unless a config or allow-list change makes the module whole.
+    if [[ -n "${CI_STRICT:-}" && ("${NEXTEST_PROFILE:-}" == ci || -n "${GITHUB_ACTIONS:-}") ]]; then
+        run just biome
+    else
+        files biome
+        [[ ! -s "$listed" ]] || run just biome --files="$listed"
+    fi
 }
 fix_biome() {
     files biome

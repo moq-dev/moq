@@ -77,3 +77,10 @@ pub fn group_header(buf: &[u8]) -> Option<(u64, usize)> {
 	let _subscribe = varint(&mut rest)?;
 	Some((varint(&mut rest)?, header))
 }
+
+/// GROUP and SUBSCRIBE both start with a length and Subscribe ID after the stream type.
+pub fn subscribe_id(mut rest: &[u8]) -> Option<u64> {
+	let size = varint(&mut rest)? as usize;
+	let mut body = rest.get(..size)?;
+	varint(&mut body)
+}

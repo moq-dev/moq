@@ -926,6 +926,18 @@ class SelectTest(unittest.TestCase):
         # A library that reads its own tests/ still reaches its dependents: moq-auth's `_fuzz` feature compiles this in.
         self.assertIn("moq-cli", self.selected_crates("rs/moq-auth/tests/corpus.json"))
 
+    def test_cfg_test_source_modules_only_select_the_owning_crate(self):
+        for path in (
+            "rs/moq-net/src/model/track/test.rs",
+            "rs/moq-net/src/model/track/test/added.rs",
+            "rs/moq-net/src/model/track/track_test.rs",
+            "rs/moq-net/src/model/track/track_tests/added.rs",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(self.selected_crates(path), {"moq-net"})
+        self.assertIn("kio-macros", self.selected_crates("rs/kio/macros/src/sim_test.rs"))
+        self.assertIn("kio", self.selected_crates("rs/kio/macros/src/sim_test.rs"))
+
     def test_an_unread_proof_or_doc_selects_nothing(self):
         # Nothing builds or reads these, the shape of moq-dev/moq#10253.
         for path in (

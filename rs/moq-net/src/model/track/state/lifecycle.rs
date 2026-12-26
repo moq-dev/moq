@@ -794,8 +794,13 @@ impl TrackState {
 	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(in crate::model::track) fn report_answer(&self, largest: Option<Position>, finished: Option<bool>) {
 		if let (Some(largest), Some(finished)) = (largest, finished) {
-			self.cache
-				.report_largest(largest, finished, self.skipped(largest.group));
+			let raised = (self.cache).report_largest(largest, finished, self.skipped(largest.group));
+			// It may convict the reads below it before anything lands above them.
+			if raised && let Some(edge) = self.reported_edge(&Servable::ALL) {
+				self.cache.wakes().report_edge(edge.key);
+				self.cache.wakes().presented(edge.timestamp);
+				self.cache.record_change(edge.key);
+			}
 		}
 	}
 

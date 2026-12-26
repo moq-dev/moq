@@ -7,7 +7,7 @@ description: Build, test, and debug the MoQ repository
 
 The repository uses [Just](https://github.com/casey/just) inside a [Nix](https://nixos.org/download.html) dev shell (`nix develop`) so local tools match CI. Set `ALLOW_HOST_TOOLCHAIN=1` only if running outside Nix.
 
-Narrow shells are available for faster entry: `.#rs` (Rust), `.#js` (TypeScript/browser), `.#ffi` (bindings), `.#drafts`, `.#infra`, and `.#android` / `.#android-test` (Linux x86_64). Use the default shell for `just check` and `just fix`.
+Narrow shells are available for faster entry: `.#rs` (Rust), `.#js` (TypeScript/browser), `.#ffi` (bindings), `.#drafts`, `.#infra`, and `.#android` / `.#android-test` (Linux x86_64). Use the default shell for `just ci`; narrow shells can run checks whose selected tools are present.
 
 | Command | Purpose |
 | --- | --- |
@@ -17,6 +17,8 @@ Narrow shells are available for faster entry: `.#rs` (Rust), `.#js` (TypeScript/
 | `just check` | Lint, compile, and test changed packages and their dependents (`--all` for everything). |
 | `just ci` | Run the merge queue's strict Linux gate locally before pushing. |
 | `just gate [module]` | Run `just ci --all` (optionally scoped to one module like `rs`). |
+| `just rs fast <crate> [filter]` | Run one Rust crate's package-scoped nextest loop. |
+| `just js fast <package> [filter]` | Run one JS package's tests, TypeScript check, and changed-file Biome check. |
 | `just pub bbb <url>` | Publish Big Buck Bunny (`tos`, `clock`, `gst`, `hls` also available). |
 | `just relay` / `just boy` | Run a standalone local relay or the [MoQ Boy](/bin/demo) demo. |
 

@@ -18,7 +18,10 @@ mod ingest;
 use crate::path_routes::{DEBOUNCE, HOLD, cut, land, lite07};
 use crate::route_change::{produce_origin, timed};
 use crate::support;
-use crate::support::EveryRange;
+use crate::support::{
+	EveryRange, lite07,
+	mock::{BidiSpan, MockSession},
+};
 use moq_net::frame::Frame;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -74,12 +77,48 @@ struct Link {
 	stats: [moq_net::stats::Registry; 2],
 }
 
+/// One direction of one session. Subscribe IDs and first-write order are local to it.
+#[derive(Clone)]
+struct Traffic {
+	from: usize,
+	to: usize,
+	frames: Vec<(String, BidiSpan)>,
+	spans: Vec<(Vec<u8>, BidiSpan)>,
+}
+
+impl Traffic {
+	fn record(from: usize, to: usize, publisher: &MockSession, subscriber: &MockSession) -> Self {
+		let requests = subscriber.bidi_spans(lite07::SUBSCRIBE_STREAM);
+		let mut spans = BTreeMap::new();
+		for (request, span) in &requests {
+			if let Some(id) = lite07::subscribe_id(request) {
+				assert!(spans.insert(id, *span).is_none(), "mesh subscriber reused ID {id}");
+			}
+		}
+		let mut frames = Vec::new();
+		for stream in publisher.uni_writes(lite07::GROUP_STREAM) {
+			for frame in groups(&stream) {
+				let id = lite07::subscribe_id(&stream).expect("GROUP with a frame has a header");
+				frames.push((frame, spans[&id]));
+			}
+		}
+		Self {
+			from,
+			to,
+			frames,
+			spans: requests
+				.into_iter()
+				.map(|(request, span)| (subscribe_track(&request), span))
+				.collect(),
+		}
+	}
+}
+
 /// Relays by index and the sessions between them.
 pub(super) struct Mesh {
 	pub relays: Vec<origin::Producer>,
 	links: Vec<Link>,
-	/// What each closed session carried: the uni streams relay `from` opened to relay `to`.
-	closed: Vec<(usize, usize, Vec<Vec<u8>>)>,
+	closed: Vec<Traffic>,
 }
 
 impl Mesh {
@@ -117,6 +156,8 @@ impl Mesh {
 		options.client_stats = session(&stats[0]);
 		options.server_stats = session(&stats[1]);
 		let pair = connect_mock(options).await;
+		pair.client_transport.record_bidi_writes();
+		pair.server_transport.record_bidi_writes();
 		self.links.push(Link {
 			ends: [a, b],
 			cost: join.cost,
@@ -160,15 +201,14 @@ impl Mesh {
 		}
 	}
 
-	/// The uni streams each direction of `link` opened so far, as `(from, to, streams)`.
-	fn carried(link: &Link) -> [(usize, usize, Vec<Vec<u8>>); 2] {
+	/// Match each Group Stream to the SUBSCRIBE the other end sent.
+	fn carried(link: &Link) -> [Traffic; 2] {
 		let [a, b] = link.ends;
-		let streams = |transport: &crate::support::mock::MockSession| {
-			(0..=u8::MAX).flat_map(|kind| transport.uni_writes(kind)).collect()
-		};
+		let client = &link.pair.client_transport;
+		let server = &link.pair.server_transport;
 		[
-			(a, b, streams(&link.pair.client_transport)),
-			(b, a, streams(&link.pair.server_transport)),
+			Traffic::record(a, b, client, server),
+			Traffic::record(b, a, server, client),
 		]
 	}
 
@@ -214,8 +254,8 @@ impl Mesh {
 			.find(|link| link.ends == [from, to] || link.ends == [to, from])
 			.unwrap();
 		let crossed = (Self::carried(link).iter())
-			.filter(|(at, ..)| *at == from)
-			.flat_map(|(_, _, streams)| streams.iter().map(|stream| groups(stream).len() as u64))
+			.filter(|traffic| traffic.from == from)
+			.map(|traffic| traffic.frames.len() as u64)
 			.sum();
 		let frames = |relay: usize, side| {
 			let at = usize::from(link.ends[1] == relay);
@@ -231,21 +271,164 @@ impl Mesh {
 	/// Every group that crossed one direction of a link more than once, over every session
 	/// between the two relays so far, as `(from, to, group, times)`. A group is known by its
 	/// frame, `{tag}:{key}`, in the group streams the sending relay opened.
+	/// Only an explicit subscriber cancellation before the next request on the same
+	/// session makes a repeat independent. Group delivery itself can be reordered.
 	pub fn doubled(&self) -> Vec<(usize, usize, String, usize)> {
-		let open = self.links.iter().flat_map(Self::carried);
-		let mut times = BTreeMap::<_, usize>::new();
-		for (from, to, streams) in self.closed.iter().cloned().chain(open) {
-			for stream in streams {
-				for group in groups(&stream) {
-					*times.entry((from, to, group)).or_default() += 1;
-				}
+		let traffic: Vec<_> = self
+			.closed
+			.iter()
+			.cloned()
+			.chain(self.links.iter().flat_map(Self::carried))
+			.collect();
+		let mut times = BTreeMap::<_, Vec<_>>::new();
+		for (session, carried) in traffic.iter().enumerate() {
+			for (frame, span) in &carried.frames {
+				times
+					.entry((carried.from, carried.to, frame.clone()))
+					.or_default()
+					.push((session, *span));
 			}
 		}
 		(times.into_iter())
-			.filter(|(_, times)| *times > 1)
-			.map(|((from, to, group), times)| (from, to, group, times))
+			.filter_map(|((from, to, group), mut copies)| {
+				copies.sort_unstable_by_key(|(_, span)| span.start);
+				let doubled = copies.windows(2).any(|pair| {
+					let (a, old) = &pair[0];
+					let (b, new) = &pair[1];
+					if a != b {
+						return true;
+					}
+					let Some((track, _)) = traffic[*a].spans.iter().find(|(_, span)| span == old) else {
+						return true;
+					};
+					let Some(mut live) = old.cancelled else {
+						return true;
+					};
+					loop {
+						let mut extended = false;
+						for (candidate_track, candidate) in &traffic[*a].spans {
+							if candidate_track != track || candidate == new || candidate.start >= live {
+								continue;
+							}
+							let Some(end) = candidate.cancelled.or(candidate.ended) else {
+								return true;
+							};
+							if end > live {
+								live = end;
+								extended = true;
+							}
+						}
+						if !extended {
+							break;
+						}
+					}
+					live > new.start
+				});
+				doubled.then_some((from, to, group, copies.len()))
+			})
 			.collect()
 	}
+}
+
+/// The SUBSCRIBE body after its ID, which identifies its broadcast and track while ignoring the
+/// per-session ID that changes on every replacement.
+fn subscribe_track(request: &[u8]) -> Vec<u8> {
+	let fallback = || {
+		let mut rest = request;
+		let Some((size, used)) = read_varint(rest) else {
+			return request.to_vec();
+		};
+		rest = rest
+			.get(used..)
+			.and_then(|rest| rest.get(..size as usize))
+			.unwrap_or_default();
+		let Some((_, used)) = read_varint(rest) else {
+			return request.to_vec();
+		};
+		rest[used..].to_vec()
+	};
+	let mut rest = request;
+	let Some((size, used)) = read_varint(rest) else {
+		return fallback();
+	};
+	rest = rest
+		.get(used..)
+		.and_then(|rest| rest.get(..size as usize))
+		.unwrap_or_default();
+	let Some((_, used)) = read_varint(rest) else {
+		return fallback();
+	};
+	rest = &rest[used..];
+	let Some((broadcast, rest2)) = read_bytes(rest) else {
+		return fallback();
+	};
+	rest = rest2;
+	let Some((identity, rest2)) = read_bytes(rest) else {
+		return fallback();
+	};
+	rest = rest2.get(1..).unwrap_or_default();
+	let Some((node, used)) = read_varint(rest) else {
+		return fallback();
+	};
+	rest = &rest[used..];
+	if node != 0 {
+		rest = rest.get(1..).unwrap_or_default();
+	}
+	let Some((track, rest2)) = read_bytes(rest) else {
+		return fallback();
+	};
+	rest = rest2;
+	let Some((count, used)) = read_varint(rest) else {
+		return fallback();
+	};
+	rest = &rest[used..];
+	for _ in 0..count {
+		if rest.len() < 2 {
+			return fallback();
+		}
+		rest = &rest[2..];
+		for end in [false, true] {
+			let Some((kind, used)) = read_varint(rest) else {
+				return fallback();
+			};
+			rest = &rest[used..];
+			let values = match (kind, end) {
+				(0, _) => 0,
+				(1, _) => 1,
+				(2, _) => 2,
+				(3, false) => 2,
+				(4, false) => 3,
+				_ => return fallback(),
+			};
+			for _ in 0..values {
+				let Some((_, used)) = read_varint(rest) else {
+					return fallback();
+				};
+				rest = &rest[used..];
+			}
+		}
+	}
+	let Some(meta) = rest.first() else {
+		return fallback();
+	};
+	let mut key = Vec::new();
+	for component in [broadcast, identity, track, std::slice::from_ref(meta)] {
+		key.extend_from_slice(&(component.len() as u64).to_be_bytes());
+		key.extend_from_slice(component);
+	}
+	key
+}
+
+fn read_varint(input: &[u8]) -> Option<(u64, usize)> {
+	let mut rest = input;
+	let value = lite07::varint(&mut rest)?;
+	Some((value, input.len() - rest.len()))
+}
+
+fn read_bytes(input: &[u8]) -> Option<(&[u8], &[u8])> {
+	let (size, used) = read_varint(input)?;
+	let body = input.get(used..used + size as usize)?;
+	Some((body, &input[used + body.len()..]))
 }
 
 /// The groups `stream` carries, each known by its [`Feed`] frame's `{tag}:{key}`.
@@ -667,4 +850,121 @@ pub(super) async fn readers(mesh: &Mesh) -> Vec<Reader> {
 	let readers = mesh.relays.iter().map(Reader::new).collect();
 	kio::clock::sleep(CADENCE * 10).await;
 	readers
+}
+
+/// Exercise the wire log with just the headers and frame labels the audit reads.
+/// Send the groups in reverse order, after both requests have gone out.
+#[kio::test]
+async fn live_overlapping_duplicate_subscriptions_stay_doubled() {
+	use moq_net::StreamError;
+	use moq_net::transport::poll::{RecvStream as _, SendStream as _, Session as _};
+
+	for (overlap, reset) in [
+		(true, StreamError::Cancel),
+		(false, StreamError::Internal),
+		(false, StreamError::Cancel),
+	] {
+		let (publisher, subscriber) = support::mock::create_mock_session_pair(Default::default());
+		subscriber.record_bidi_writes();
+		let (mut first, _recv) = subscriber.open_bi(Default::default()).await.unwrap();
+		let (mut second, _recv2) = subscriber.open_bi(Default::default()).await.unwrap();
+		first.write(&[lite07::SUBSCRIBE_STREAM, 1, 1]).await.unwrap();
+		if !overlap {
+			first.reset(reset.to_code());
+		}
+		second.write(&[lite07::SUBSCRIBE_STREAM, 1, 2]).await.unwrap();
+		if overlap {
+			first.reset(reset.to_code());
+		}
+		for id in [2, 1] {
+			let mut group = publisher.open_uni(Default::default()).await.unwrap();
+			group.write(&[lite07::GROUP_STREAM, 2, id, 0]).await.unwrap();
+			group.write(b"P:0:0").await.unwrap();
+		}
+		let mut mesh = Mesh::new(0);
+		mesh.closed.push(Traffic::record(1, 2, &publisher, &subscriber));
+		if overlap || reset != StreamError::Cancel {
+			assert_eq!(mesh.doubled(), [(1, 2, "P:0".into(), 2)]);
+		} else {
+			assert_eq!(mesh.doubled(), []);
+		}
+	}
+
+	// A third subscription must keep a duplicate visible when the middle subscription
+	// kept demand live between the first cancellation and the repeated stream.
+	let (publisher, subscriber) = support::mock::create_mock_session_pair(Default::default());
+	subscriber.record_bidi_writes();
+	let (mut first, _recv) = subscriber.open_bi(Default::default()).await.unwrap();
+	let (mut middle, _recv2) = subscriber.open_bi(Default::default()).await.unwrap();
+	first.write(&[lite07::SUBSCRIBE_STREAM, 1, 1]).await.unwrap();
+	middle.write(&[lite07::SUBSCRIBE_STREAM, 1, 2]).await.unwrap();
+	first.reset(StreamError::Cancel.to_code());
+	let (mut last, _recv3) = subscriber.open_bi(Default::default()).await.unwrap();
+	last.write(&[lite07::SUBSCRIBE_STREAM, 1, 3]).await.unwrap();
+	for id in [1, 3] {
+		let mut group = publisher.open_uni(Default::default()).await.unwrap();
+		group.write(&[lite07::GROUP_STREAM, 2, id, 0]).await.unwrap();
+		group.write(b"P:0:0").await.unwrap();
+	}
+	let mut mesh = Mesh::new(0);
+	mesh.closed.push(Traffic::record(1, 2, &publisher, &subscriber));
+	assert_eq!(mesh.doubled(), [(1, 2, "P:0".into(), 2)]);
+
+	// A later subscription after demand reached zero is an independent request.
+	let (publisher, subscriber) = support::mock::create_mock_session_pair(Default::default());
+	subscriber.record_bidi_writes();
+	let (mut first, _recv) = subscriber.open_bi(Default::default()).await.unwrap();
+	first.write(&[lite07::SUBSCRIBE_STREAM, 1, 1]).await.unwrap();
+	first.reset(StreamError::Cancel.to_code());
+	let (mut middle, _recv2) = subscriber.open_bi(Default::default()).await.unwrap();
+	middle.write(&[lite07::SUBSCRIBE_STREAM, 1, 2]).await.unwrap();
+	middle.reset(StreamError::Cancel.to_code());
+	let (mut last, _recv3) = subscriber.open_bi(Default::default()).await.unwrap();
+	last.write(&[lite07::SUBSCRIBE_STREAM, 1, 3]).await.unwrap();
+	for id in [1, 3] {
+		let mut group = publisher.open_uni(Default::default()).await.unwrap();
+		group.write(&[lite07::GROUP_STREAM, 2, id, 0]).await.unwrap();
+		group.write(b"P:0:0").await.unwrap();
+	}
+	let mut mesh = Mesh::new(0);
+	mesh.closed.push(Traffic::record(1, 2, &publisher, &subscriber));
+	assert_eq!(mesh.doubled(), []);
+
+	// A peer reset stays visible after the reader consumes it, so a later CANCEL is not
+	// mistaken for the subscriber ending a live demand.
+	let (publisher, subscriber) = support::mock::create_mock_session_pair(Default::default());
+	subscriber.record_bidi_writes();
+	let (mut first, mut first_recv) = subscriber.open_bi(Default::default()).await.unwrap();
+	first.write(&[lite07::SUBSCRIBE_STREAM, 1, 1]).await.unwrap();
+	let (mut response, _request) = publisher.accept_bi().await.unwrap();
+	response.reset(StreamError::Internal.to_code());
+	assert!(first_recv.read_chunk(usize::MAX).await.is_err());
+	first.reset(StreamError::Cancel.to_code());
+	let (mut last, _recv) = subscriber.open_bi(Default::default()).await.unwrap();
+	last.write(&[lite07::SUBSCRIBE_STREAM, 1, 2]).await.unwrap();
+	for id in [1, 2] {
+		let mut group = publisher.open_uni(Default::default()).await.unwrap();
+		group.write(&[lite07::GROUP_STREAM, 2, id, 0]).await.unwrap();
+		group.write(b"P:0:0").await.unwrap();
+	}
+	let mut mesh = Mesh::new(0);
+	mesh.closed.push(Traffic::record(1, 2, &publisher, &subscriber));
+	assert_eq!(mesh.doubled(), [(1, 2, "P:0".into(), 2)]);
+
+	// FIN does not cancel a subscription's delivery demand, so it cannot exempt a repeat.
+	let (publisher, subscriber) = support::mock::create_mock_session_pair(Default::default());
+	subscriber.record_bidi_writes();
+	let (mut first, _recv) = subscriber.open_bi(Default::default()).await.unwrap();
+	first.write(&[lite07::SUBSCRIBE_STREAM, 1, 1]).await.unwrap();
+	first.finish().unwrap();
+	let (mut last, _recv2) = subscriber.open_bi(Default::default()).await.unwrap();
+	last.write(&[lite07::SUBSCRIBE_STREAM, 1, 2]).await.unwrap();
+	for id in [1, 2] {
+		let mut group = publisher.open_uni(Default::default()).await.unwrap();
+		group.write(&[lite07::GROUP_STREAM, 2, id, 0]).await.unwrap();
+		group.write(b"P:0:0").await.unwrap();
+	}
+	let mut mesh = Mesh::new(0);
+	mesh.closed.push(Traffic::record(1, 2, &publisher, &subscriber));
+	assert_eq!(mesh.doubled(), [(1, 2, "P:0".into(), 2)]);
 }

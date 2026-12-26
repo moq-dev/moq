@@ -90,6 +90,27 @@ impl Pool {
 				}
 			}
 			Self::Lint { args } => {
+				let strict = env::var_os("CI_STRICT").is_some_and(|value| !value.is_empty());
+				let changed = env::var_os("MOQ_CHANGED_FILES").map(|path| {
+					fs::read_to_string(path)
+						.expect("MOQ_CHANGED_FILES must name a readable path")
+						.lines()
+						.map(str::to_owned)
+						.collect::<Vec<_>>()
+				});
+				let touches = |patterns: &[&str]| {
+					changed.as_ref().is_none_or(|paths| {
+						paths.iter().any(|path| {
+							patterns.iter().any(|pattern| {
+								if matches!(*pattern, "Cargo.toml" | "Cargo.lock") {
+									path == *pattern || path.ends_with(&format!("/{pattern}"))
+								} else {
+									path == *pattern || path.starts_with(pattern)
+								}
+							})
+						})
+					})
+				};
 				let mut lint = |script: &str| {
 					let mut cmd = Command::new("bash");
 					cmd.args(["-euo", "pipefail", "-c", script, "lint"]).args(&args);
@@ -102,23 +123,49 @@ impl Pool {
 git grep --untracked -nE '(^|[^[:alnum:]_])(set_var|remove_var)[[:space:]]*\(' -- 'rs/*.rs' || rc=$?
 [[ $rc == 1 ]] || { echo 'Pass environment down or use test_env::Env' >&2; exit 1; }"#,
 				);
-				lint("cargo fmt --all --check");
-				lint("rustfmt --check --edition 2024 fuzz/fuzz_targets/*/*.rs");
-				if env::var_os("CI_STRICT").is_some_and(|value| !value.is_empty()) {
+				if strict || touches(&[".rustfmt.toml", "rust-toolchain.toml", "flake.lock"]) {
+					lint("cargo fmt --all --check");
+				} else if changed.is_some() {
+					lint("python3 sh/rs/rustfmt-changed.py");
+				} else {
+					lint("cargo fmt --all --check");
+				}
+				if strict || touches(&["fuzz/", ".rustfmt.toml", "rust-toolchain.toml", "flake.lock"]) {
+					lint("rustfmt --check --edition 2024 fuzz/fuzz_targets/*/*.rs");
+				}
+				if strict {
 					lint(r#"python3 sh/rs/c_char.py "$@""#);
 					lint(r#"RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked --no-deps "$@""#);
 				}
 				lint("cargo shear --deny-warnings");
 				lint("bash sh/rs/sort.sh --check");
-				lint("cargo hakari generate --diff || { echo 'Regenerate with cargo hakari generate' >&2; exit 1; }");
-				lint(
-					"cp Cargo.lock fuzz/Cargo.lock && cargo metadata --format-version 1 --manifest-path fuzz/Cargo.toml >/dev/null",
-				);
-				for check in ["hakari", "crypto", "arch", "spawn", "interval"] {
+				if strict
+					|| touches(&[
+						"Cargo.toml",
+						"Cargo.lock",
+						".config/hakari.toml",
+						"flake.nix",
+						"flake.lock",
+					]) {
+					lint(
+						"cargo hakari generate --diff || { echo 'Regenerate with cargo hakari generate' >&2; exit 1; }",
+					);
+				}
+				if strict || touches(&["fuzz/", "Cargo.toml", "Cargo.lock"]) {
+					lint(
+						"cp Cargo.lock fuzz/Cargo.lock && cargo metadata --format-version 1 --manifest-path fuzz/Cargo.toml >/dev/null",
+					);
+				}
+				for check in ["hakari", "arch", "scan"] {
 					lint(&format!("python3 sh/rs/{check}.py"));
 				}
-				lint("just rs bans");
-				lint("just rs crypto-features");
+				if strict || touches(&["Cargo.toml", "Cargo.lock", "deny.toml", ".cargo/"]) {
+					lint("just rs bans");
+				}
+				if strict || touches(&["Cargo.toml", "Cargo.lock", ".cargo/", ".github/workflows/"]) {
+					lint("python3 sh/rs/crypto.py");
+					lint("just rs crypto-features");
+				}
 			}
 		}
 		let workers = limit.min(jobs.len());
