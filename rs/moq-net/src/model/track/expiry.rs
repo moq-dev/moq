@@ -7,6 +7,9 @@ pub(super) enum Stale {
 	Budget,
 	/// Past the track's max age, the publisher's, which no wider budget overturns.
 	MaxAge,
+	/// Below the cache's floor, which only an unlimited budget reads below, whatever max age
+	/// clamps it: see [`TrackState::cache_floor`].
+	Floor,
 }
 
 /// One poll's view of how far this subscription may drift: the clamped budget and the

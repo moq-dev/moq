@@ -4303,6 +4303,158 @@ fn a_replaced_copys_stale_gap_stands_once_the_read_widens() {
 	}
 }
 
+/// A front folds past a group its upstream gave up as stale, on the copy still serving or one it
+/// replaced, and asks for it again once the reader widens past the budget that gave it up. An
+/// ordered read never goes back.
+#[test]
+#[cfg(feature = "async")]
+fn a_front_asks_again_for_a_stale_group_it_folded_past() {
+	let budget = Duration::from_secs(5);
+	for ordered in [false, true] {
+		for switched in [false, true] {
+			// A verdict under a narrower budget than the reader's leaves its own standing.
+			for (named, max, reopens) in [
+				(budget, None, true),
+				(budget, Some(budget * 4), true),
+				(budget, Some(budget), false),
+				(budget, Some(budget / 2), false),
+				(budget / 2, None, true),
+				(budget / 2, Some(budget), false),
+			] {
+				let case = format!("ordered={ordered} switched={switched} named={named:?} max={max:?}");
+				let routes = Producer::new();
+				let logical = logical(&routes);
+				let a = received_copy();
+				let mut serving = a.requests();
+				routes.serve(a.consume());
+				let all = track::Range::ALL.with_order(track::Order::Ascending);
+				let live = Subscription::default().with_ranges([all]);
+				let mut sub = subscribe_to(logical.consume(), budget);
+				sub.update(live.clone().with_max(budget)).unwrap();
+				a.give_up(0..2000, track::Hole::stale(named));
+				write(&a, 2000);
+				a.skip_groups(2001..7000);
+				write(&a, 7000);
+				assert_eq!(drain(&mut sub, ordered), [2000, 7000], "{case}");
+				let b = received_copy();
+				if switched {
+					serving = b.requests();
+					routes.serve(b.consume());
+					b.give_up(0..2000, track::Hole::stale(named));
+				}
+				// Past the budget of both, so handing them out folds what lies below 2000. A copy that
+				// lacks 7000 proves it by the later one alone.
+				for (after, key) in [(7001, 14_000), (14_001, 20_000)] {
+					let serving = if switched { &b } else { &a };
+					serving.skip_groups(after..key);
+					write(serving, key);
+					assert_eq!(drain(&mut sub, ordered), [key], "{case}");
+				}
+				assert!(sub.record().delivered.covers(0..2001), "{case}: folded");
+				let asked = || {
+					std::iter::from_fn(|| match serving.poll_requested_fill(&kio::Waiter::noop()) {
+						Poll::Ready(Ok(Some(fill))) => Some(fill.start().group..fill.end()),
+						_ => None,
+					})
+					.any(|asked| asked.contains(&1000))
+				};
+				assert_eq!(drain(&mut sub, ordered), Vec::<u64>::new(), "{case}");
+				assert!(!asked(), "{case}: asked before");
+				assert!(sub.record().delivered.covers(0..2001), "{case}: stays folded");
+				sub.update(live.with_max(max)).unwrap();
+				assert_eq!(drain(&mut sub, ordered), Vec::<u64>::new(), "{case}");
+				assert_eq!(asked(), reopens && !ordered, "{case}: asked");
+			}
+		}
+	}
+}
+
+/// A front brings back what a finite budget skipped below a resumed copy's floor once its reader
+/// widens to an unlimited one, though the track's max age clamps both alike.
+#[test]
+#[cfg(feature = "async")]
+fn a_front_widened_to_unlimited_gets_what_the_floor_skipped() {
+	for ordered in [false, true] {
+		for finite in [20, 30, 60] {
+			let case = format!("ordered={ordered} finite={finite}");
+			let info = crate::track::Info::timed().with_max_age(Duration::from_secs(30));
+			let routes = Producer::new();
+			let logical = track::RouteRequest::new(Arc::new(broadcast::Info::default()), "video", routes.consume())
+				.accept(info.clone());
+			let mut a = track::Producer::new(Arc::new(broadcast::Info::default()), "video", info);
+			a.received();
+			for key in 0..4 {
+				write(&a, key);
+			}
+			a.set_idle();
+			a.start_at(8).unwrap();
+			a.set_live(Some(crate::track::Position::group(8)), Some(false), None)
+				.unwrap();
+			write(&a, 8);
+			routes.serve(a.consume());
+			let join = Subscription::default().with_ranges([track::Range::ALL.with_end(2)]);
+			let subscribing = logical
+				.consume()
+				.subscribe(join.clone().with_max(Duration::from_secs(finite)));
+			let mut sub = subscribing.now_or_never().unwrap().unwrap();
+			assert_eq!(drain(&mut sub, ordered), Vec::<u64>::new(), "{case}");
+			sub.update(join.clone().with_max(Duration::from_secs(finite * 2)))
+				.unwrap();
+			assert_eq!(drain(&mut sub, ordered), Vec::<u64>::new(), "{case}: wider");
+			sub.update(join.with_max(None)).unwrap();
+			let mut got = drain(&mut sub, ordered);
+			got.sort_unstable();
+			let want = if ordered { vec![] } else { vec![0, 1, 2] };
+			assert_eq!(got, want, "{case}: unlimited");
+		}
+	}
+}
+
+/// The floor is its copy's alone: a front that folded past what it skipped reads those groups from
+/// a later route without one, once its reader widens past the budget it skipped them under.
+#[test]
+#[cfg(feature = "async")]
+fn a_front_widened_after_a_switch_gets_what_the_floor_skipped() {
+	for (max, below) in [(5, vec![]), (60, vec![0, 1000, 2000])] {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let mut resumed = received_copy();
+		for key in [0, 1000, 2000] {
+			write(&resumed, key);
+		}
+		resumed.set_idle();
+		resumed.start_at(8000).unwrap();
+		(resumed.set_live(Some(track::Position::group(8000)), Some(false), None)).unwrap();
+		write(&resumed, 8000);
+		routes.serve(resumed.consume());
+		let live = |max| {
+			let all = track::Range::ALL.with_order(track::Order::Ascending);
+			Subscription::default()
+				.with_ranges([all])
+				.with_max(Duration::from_secs(max))
+		};
+		let mut sub = subscribe_to(logical.consume(), Duration::from_secs(5));
+		sub.update(live(5)).unwrap();
+		assert_eq!(drain(&mut sub, false), [8000]);
+		for (after, key) in [(8001, 20_000), (20_001, 26_000)] {
+			resumed.skip_groups(after..key);
+			write(&resumed, key);
+			assert_eq!(drain(&mut sub, false), [key]);
+		}
+		assert!(sub.record().delivered.covers(0..8001), "folded");
+		let whole = received_copy();
+		for key in [0, 1000, 2000, 8000, 20_000, 26_000] {
+			write(&whole, key);
+		}
+		routes.serve(whole.consume());
+		assert_eq!(drain(&mut sub, false), Vec::<u64>::new());
+		sub.update(live(max)).unwrap();
+		let mut got = drain(&mut sub, false);
+		got.sort_unstable();
+		assert_eq!(got, below, "max={max}");
+	}
+}
+
 /// A front's ordered read holding a group behind a gap waits while an update's time start
 /// may still place at it, then hands it out if the start lands at it, else passes it.
 /// Mirrors the plain `a_held_group_waits_for_a_time_start_that_may_place_at_it`.

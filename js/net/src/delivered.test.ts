@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { Delivered, type Judged } from "./delivered.ts";
+import { MAX_RUNS } from "./ledger.ts";
 import { max, min } from "./util/key.ts";
 
 test("add joins neighbouring runs", () => {
@@ -116,28 +117,54 @@ test("a fold reopens only the gaps no range judged", () => {
 	]);
 });
 
-test("a fold keeps no more unjudged runs than the ranges hold", () => {
+test("a fold never reopens a group handed out", () => {
 	const delivered = new Delivered();
+	const handed: bigint[] = [];
 	// Ranges moving to a fresh group each time, each handed out and folded past by ranges then
-	// holding only the live edge, would leave a run no range held between each pair.
+	// holding only the live edge.
 	for (let key = 10n; key < 100n; key += 10n) {
+		handed.push(key);
 		delivered.add(key);
 		delivered.foldBelow(key + 5n, judged([key + 5n, 1000n]));
 	}
-	expect(delivered.runs).toBe(2);
-	// A range added over a group handed out before owes it again, and while it holds it, splits
-	// the runs around it; one no longer held, as 97 next, joins them.
-	delivered.reopen(judged([40n, 41n], [95n, 1000n]));
-	expect(delivered.has(40n)).toBe(false);
-	delivered.add(40n);
-	delivered.add(97n);
-	delivered.foldBelow(99n, judged([40n, 41n], [99n, 1000n]));
-	expect(delivered.runs).toBe(3);
-	delivered.reopen(judged([0n, 99n]));
-	expect([...delivered.gaps(0n, 100n)]).toEqual([
-		{ start: 0n, end: 40n },
-		{ start: 41n, end: 100n },
-	]);
+	// The floor and a gap around each hand-out.
+	expect(delivered.runs).toBe(11);
+	// A range added over all of them owes the gaps alone.
+	delivered.reopen(judged([0n, 1000n]));
+	expect(handed.every((key) => delivered.has(key))).toBe(true);
+	expect([...delivered.gaps(0n, 91n)]).toEqual(
+		handed.map((key) => ({ start: key === 10n ? 0n : key - 9n, end: key })),
+	);
+	// Folded again while one range holds only a middle gap, only the others come back.
+	delivered.foldBelow(95n, judged([41n, 50n], [95n, 1000n]));
+	delivered.reopen(judged([0n, 1000n]));
+	expect(delivered.covers(40n, 51n)).toBe(true);
+	expect(handed.every((key) => delivered.has(key))).toBe(true);
+	expect(delivered.has(39n) || delivered.has(51n)).toBe(false);
+});
+
+test("a fold joins the lowest unjudged runs past the limit", () => {
+	for (const placed of [true, false]) {
+		const delivered = new Delivered();
+		const edge = BigInt(3 * MAX_RUNS * 2);
+		const most = { runs: 0 };
+		for (let key = 1n; key < edge; key += 2n) {
+			delivered.add(key);
+			delivered.foldBelow(key + 1n, placed ? judged([key + 1n, 2n * edge]) : undefined);
+			most.runs = Math.max(most.runs, delivered.runs);
+		}
+		// The floor beside them.
+		expect(most.runs).toBe(MAX_RUNS + 1);
+		// The newest stay exact; nothing never handed out is missed among the oldest.
+		delivered.reopen(judged([0n, 2n * edge]));
+		let exact = true;
+		for (let key = edge - BigInt(MAX_RUNS / 2); key < edge; key++)
+			exact &&= delivered.has(key) === (key % 2n === 1n);
+		expect(exact).toBe(true);
+		let missed = false;
+		for (let key = 0n; key < edge; key += 2n) missed ||= delivered.has(key);
+		expect(missed).toBe(false);
+	}
 });
 
 test("a reopen closes the gaps no range holds any longer", () => {

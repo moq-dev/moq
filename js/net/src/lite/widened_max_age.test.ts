@@ -218,3 +218,79 @@ test("a widening recovers the stale groups for a bounded lite-07 reader", async 
 	client.abort();
 	server.abort();
 });
+
+/** Collects every group `reader` hands out without holding up the clock. */
+function collect(reader: TrackSubscriber) {
+	const got: bigint[] = [];
+	void (async () => {
+		for (let group = await reader.recvGroup(); group; group = await reader.recvGroup()) got.push(group.start);
+	})();
+	/** What arrived since the last call, in sequence order. */
+	return () => got.splice(0).sort((a, b) => Number(a - b));
+}
+
+/** A lite-07 link to a publisher whose groups are keyed by the millisecond they start at. */
+async function millis() {
+	const pair = createMockTransportPair(ALPN_07);
+	const origin = new OriginProducer();
+	const broadcast = origin.route(Path.from("room")).broadcast;
+	const producer = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	const [client, server] = await Promise.all([
+		connect({ url, transport: pair.client }),
+		accept({ transport: pair.server, url, publish: origin.consume() }),
+	]);
+	const remote = wireOf(client).consume(Path.from("room"));
+	return {
+		track: remote.track("video"),
+		write(...starts: number[]) {
+			for (const at of starts) {
+				producer.appendGroup({ payload: new Uint8Array([1]), timestamp: Timestamp.fromMillis(at) }).finish();
+			}
+		},
+		close() {
+			remote.close();
+			broadcast.close();
+			origin.close();
+			client.abort();
+			server.abort();
+		},
+	};
+}
+
+// Groups upstream gives up as SUBSCRIBE_OLD under a live join's max delay come back once the join
+// widens, though the reader handed out a group above them and folded what lies below since. Mirrors
+// the Rust `a_widened_reader_gets_an_old_group_it_folded_past`.
+for (const [max, want] of [
+	[undefined, [1000n, 2000n]],
+	[60_000, [1000n, 2000n]],
+	// Group 1000 ends 14 s behind the edge, group 2000 ends 13 s.
+	[13_500, [2000n]],
+	// No wider than what gave them up.
+	[1500, []],
+	[1000, []],
+] as const) {
+	test(`a widened reader gets the old groups it folded past, max=${max}`, async () => {
+		using clock = manual();
+		const { track, write, close } = await millis();
+		write(0);
+		const reader = track.subscribe(withMax({ delay: { max: Duration.millis(1500) } }));
+		const take = collect(reader);
+		await clock.advance(Duration.millis(10));
+		expect(take()).toEqual([0n]);
+		// Reported stale after SUBSCRIBE_START, above where the join started.
+		write(1000, 2000, 3000, 7000);
+		await clock.advance(Duration.millis(10));
+		expect(take()).toEqual([3000n, 7000n]);
+		// Past the budget of both, so handing out the next folds what lies below 3000.
+		for (const at of [15_000, 16_000]) {
+			write(at);
+			await clock.advance(Duration.millis(10));
+			expect(take()).toEqual([BigInt(at)]);
+		}
+		reader.update(withMax({ delay: { max: max === undefined ? null : Duration.millis(max) } }));
+		await clock.advance(Duration.millis(10));
+		expect(take()).toEqual([...want]);
+		reader.close();
+		close();
+	});
+}

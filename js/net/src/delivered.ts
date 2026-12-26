@@ -5,6 +5,7 @@
  * @module
  */
 
+import { MAX_RUNS } from "./ledger.ts";
 import { max, min } from "./util/key.ts";
 import type { Run } from "./window.ts";
 
@@ -25,12 +26,16 @@ export class Delivered {
 	// First and last key of each run, inclusive, sorted and never adjacent to each other.
 	#runs: [bigint, bigint][] = [];
 	// The keys a fold counted as handed out that no range held then, so no budget judged them: a
-	// range added later owes each it holds (see {@link reopen}). Always within `#runs`, and never
-	// more runs than {@link foldBelow} leaves. Mirrors the Rust `Delivered::unjudged`.
+	// range added later owes each it holds (see {@link reopen}). Always within `#runs`, and bounded by
+	// {@link foldBelow}, which joins the lowest past `MAX_RUNS`. Mirrors the Rust `Delivered::unjudged`.
 	#unjudged: Delivered | undefined;
 	// Span a budget fold closed without necessarily telling the wire. Only the
 	// publisher's exact record can say which verdicts it already reported.
 	#unreported: Run | undefined;
+	// The parts of the gaps folds closed that the upstream publisher gave up as stale, and the budget it
+	// judged each under, in milliseconds, until its reader takes them. Mirrors the Rust
+	// `Delivered::outdated`.
+	#outdated: (Run & { budget: number })[] = [];
 	// How many times {@link remove} took keys back.
 	#removals = 0;
 
@@ -147,10 +152,10 @@ export class Delivered {
 	 * it closes that `judged` doesn't hold, or every one while the ranges are still being placed, a
 	 * range added later that holds it owes again. Mirrors the Rust `Delivered::fold_below`.
 	 *
-	 * So that ranges moving to disjoint groups leave no more runs than they hold, what lies between
-	 * two runs it remembers that `judged` doesn't hold joins them: what ranges added over it later
-	 * hand out may then include a group handed out before, which the same identity makes harmless,
-	 * rather than miss one never handed out.
+	 * A group handed out between two such gaps stays out of them, so no range hands it out again. Only
+	 * past `MAX_RUNS` of them, which takes a reader narrowed or moved past as many scattered groups,
+	 * does the lower half join over what `judged` doesn't hold: a range added there may then include a
+	 * group handed out before, rather than miss one never handed out.
 	 */
 	foldBelow(floor: bigint, judged: Judged | undefined): void {
 		const previous = this.runEnd(0n) ?? 0n;
@@ -168,12 +173,11 @@ export class Delivered {
 			if (from < gap.end) this.#unjudge(from, gap.end);
 		}
 		this.forgetBelow(floor);
-		// Placed ranges say what joins; a fold while they're placed is followed by one that is.
 		const unjudged = this.#unjudged;
-		if (!judged || gaps.length === 0 || !unjudged || unjudged.#runs.length < 2) return;
-		const [start, end] = [unjudged.#runs[0][0], unjudged.#runs[unjudged.#runs.length - 1][1] + 1n];
+		if (gaps.length === 0 || !unjudged || unjudged.#runs.length <= MAX_RUNS) return;
+		const [start, end] = [unjudged.#runs[0][0], unjudged.#runs[(unjudged.#runs.length >>> 1) - 1][1] + 1n];
 		let from = start;
-		for (const held of [...judged.placed(start, end), { start: end, end }]) {
+		for (const held of [...(judged?.placed(start, end) ?? []), { start: end, end }]) {
 			if (held.start > from) {
 				unjudged.addRun(from, held.start);
 				// Not what a reopen gave back since, which is owed rather than counted handed out.
@@ -234,6 +238,20 @@ export class Delivered {
 		if (floor <= 0n) return;
 		this.forgetBelow(floor);
 		this.#unjudged?.remove(0n, floor);
+	}
+
+	/**
+	 * Before a fold closes `run`, part of a gap, keep that the upstream publisher gave it up as stale
+	 * under its `budget`, for {@link takeOutdated}.
+	 */
+	keepOutdated(run: Run & { budget: number }): void {
+		this.#outdated.push(run);
+	}
+
+	/** The stale runs folds closed since the last call, each with the budget that judged it. */
+	takeOutdated(): readonly (Run & { budget: number })[] {
+		if (this.#outdated.length === 0) return this.#outdated;
+		return this.#outdated.splice(0);
 	}
 
 	/** Count every key below `floor` as handed out. */

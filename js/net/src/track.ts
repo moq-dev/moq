@@ -2784,9 +2784,12 @@ export class Producer {
 					const was = last.get(time);
 					return was?.start === held.start && was?.past === held.past;
 				});
-			if (same) return;
-			for (const time of producer.#tailAsks())
-				if (timeStartContaining(merged.get(time), time) !== undefined) producer.#tailAnswered.add(time);
+			const answered = producer
+				.#tailAsks()
+				.filter((time) => timeStartContaining(merged.get(time), time) !== undefined);
+			// An ended copy's probe may repeat what the live subscription said before the end.
+			if (same && answered.length === 0) return;
+			for (const time of answered) producer.#tailAnswered.add(time);
 			// One below the largest is never asked again, so an upstream naming ever later ones holds none.
 			const largest = producer.#state.largest.peek()?.group ?? 0n;
 			for (const time of producer.#tailAnswered) if (time < largest) producer.#tailAnswered.delete(time);
@@ -6558,6 +6561,7 @@ export class Subscriber {
 			? this.#resume.forgetPastBudget(this.#delivered)
 			: this.#forgetPastBudget(this.#delivered);
 		if (!ordered) this.#giveUpPassed(passed);
+		for (const run of this.#delivered.takeOutdated()) this.#skipRun(run);
 		// What it hands out, and forgets below it, it no longer wants from a fill: tell the fills
 		// owing it there, so their handlers stop serving it.
 		const forgot = this.#delivered.runEnd(0n) ?? 0n;
@@ -6653,7 +6657,9 @@ export class Subscriber {
 	// is past it too, as its own successor judges it, whether this track holds it or not: one landing
 	// there would be written off. A group skipped as stale is not forgotten, since a wider budget
 	// offers it again, and neither is one still buffered unread: it may have arrived after a newer
-	// one, so its own successor may be fresh. A gap no range of `terms` holds, which the budget never
+	// one, so its own successor may be fresh. A run the upstream publisher gave up as stale, which only
+	// this track's drop set knew, `delivered` keeps for its reader to skip: see
+	// `Delivered.keepOutdated`. A gap no range of `terms` holds, which the budget never
 	// judged, a range added later owes again (see `Delivered.foldBelow`). Mirrors the Rust
 	// `Cursor::forget_past_budget` keeping what the arrivals still owe. No gap at or above `keep` is
 	// forgotten either.
@@ -6693,6 +6699,12 @@ export class Subscriber {
 			const until = kept === undefined ? gap.end : min(kept, gap.end);
 			if (until <= gap.start || !this.#allStale(gap.start, until, judged)) break;
 			forget = until;
+			// The fold judged it past its own budget as well, so the wider of the two stands.
+			for (const run of this.#state.drops.overlapping(gap.start, until)) {
+				if (run.maxAge === undefined) continue;
+				const [start, end] = [max(run.start, gap.start), min(run.end, until)];
+				delivered.keepOutdated({ start, end, budget: Math.max(run.maxAge, widest) });
+			}
 			const missed = terms.ranges?.missable(max(gap.start, from), until) ?? [];
 			if (missed.length > 0) {
 				let asked = 0;
@@ -6886,6 +6898,16 @@ export class Subscriber {
 		this.#narrowest = Math.min(this.#narrowest, budget);
 		this.#boundSkips();
 		this.#onSkip?.(key, budget);
+	}
+
+	// Record the parts of `run` not skipped yet as skipped under its budget, as {@link #skip} does one
+	// key, though a fold counts them as handed out: a verdict already held stands. Mirrors the Rust
+	// `Skipped::insert_gaps`.
+	#skipRun({ start, end, budget }: Run & { budget: number }): void {
+		for (const gap of runGaps(this.#skipped.overlapping(start, end), start, end))
+			this.#skipped.set(gap.start, gap.end, { ...gap, budget });
+		this.#narrowest = Math.min(this.#narrowest, budget);
+		this.#boundSkips();
 	}
 
 	// Retire the lowest runs. Reopening the span between them would replay

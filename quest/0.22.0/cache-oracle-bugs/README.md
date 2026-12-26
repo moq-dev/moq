@@ -6,7 +6,7 @@ Clear the 30 cache-oracle regressions filed in [#14198](https://github.com/moq-d
 
 ## Plan
 
-The 30 regressions split by root cause into 5 child quests under this epic (28 cases) plus [#14203](https://github.com/moq-dev/moq/issues/14203) (2 cases) folded into [reopen-folded-old-groups](/quest/0.22.0/reopen-folded-old-groups.md):
+The 30 regressions split by root cause into 5 child quests under this epic (28 cases) plus [#14203](https://github.com/moq-dev/moq/issues/14203) (2 cases), which [#14297](https://github.com/moq-dev/moq/pull/14297) covers:
 
 1. [#14272](https://github.com/moq-dev/moq/pull/14272) covers the 6 cases of reads stalling or missing held groups beside an unplaced subscription or fetch.
 2. [#14275](https://github.com/moq-dev/moq/pull/14275) covers the 4 cases of reads hanging or losing verdicts across route replacement.
@@ -23,4 +23,3 @@ Each child removes its own cases from `KNOWN` in `rs/moq-net/tests/integration/c
 ## Related
 
 - [#14261](https://github.com/moq-dev/moq/issues/14261) - `live_join_on_a_cold_copy` loses the arrival time of a successor across relay copies
-- [Reopen folded OLD runs and floor-skipped groups when widening Max Delay](/quest/0.22.0/reopen-folded-old-groups.md) - absorbs the 2 widening regressions from [#14203](https://github.com/moq-dev/moq/issues/14203)

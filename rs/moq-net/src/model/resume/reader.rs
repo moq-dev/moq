@@ -1715,8 +1715,7 @@ impl Reader {
 		let delivered = &mut record.delivered;
 		if !ordered && !record.skipped.is_empty() {
 			let bound = self.copies.last().and_then(|copy| copy.track.max_age_bound());
-			let budget = self.budget().clamped(bound);
-			for run in record.skipped.widened(&budget) {
+			for run in record.skipped.widened(&self.budget(), bound) {
 				delivered.remove(*run.start()..run.end().saturating_add(1));
 				self.resumed = Some(Resumed::Route);
 			}

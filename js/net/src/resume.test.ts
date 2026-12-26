@@ -7552,6 +7552,76 @@ for (const nested of [false, true]) {
 	});
 }
 
+// A front folds past groups its upstream gave up as stale, on the copy still serving or one it
+// replaced, and asks for them again once the reader widens past the budget that gave them up. Mirrors
+// the Rust `a_front_asks_again_for_a_stale_group_it_folded_past`.
+for (const [nested, switched] of [
+	[false, false],
+	[false, true],
+	[true, false],
+]) {
+	for (const [max, reopens] of [
+		[null, true],
+		[Duration.secs(20), true],
+		[Duration.secs(5), false],
+		[Duration.secs(1), false],
+	] as const) {
+		test(`a front asks again for stale groups it folded past (nested=${nested}, switched=${switched}, max=${max?.asMillis()})`, async () => {
+			manual();
+			const front = new Front();
+			const inner = new Front();
+			const a = new BroadcastProducer();
+			const b = new BroadcastProducer();
+			const [ta, tb] = [timedCopy(a), timedCopy(b)];
+			for (const { producer } of [ta, tb]) hooks.receiveTrack(producer);
+			const requests = [ta.producer.requests(), tb.producer.requests()];
+			const serving = nested ? inner : front;
+			if (nested) front.serve(inner.consumer);
+			serving.serve(a.consume());
+			const sub = hooks.serves(front.consumer.track("seq").subscribe(joining(Duration.secs(5))));
+			defer(() => {
+				sub.close();
+				for (const handler of requests) handler.close();
+				front.consumer.close();
+				inner.consumer.close();
+				a.close();
+				b.close();
+			});
+			const asks: [bigint, bigint][] = [];
+			for (const handler of requests)
+				void (async () => {
+					for (let fill = await handler.requestedFill(); fill; fill = await handler.requestedFill())
+						asks.push([fill.start, fill.end]);
+				})();
+			const asked = (key: bigint) => asks.some(([start, end]) => start <= key && key < end);
+			ta.write(0n);
+			expect(drain(sub)).toEqual([0n]);
+			hooks.dropTrackGroups(ta.producer, 1n, 2n, staleHole(5000));
+			ta.write(2n);
+			ta.write(7n);
+			expect(drain(sub).sort()).toEqual([2n, 7n]);
+			if (switched) {
+				hooks.dropTrackGroups(tb.producer, 1n, 2n, staleHole(5000));
+				serving.serve(b.consume());
+				await settle();
+			}
+			// Past the budget of both, so handing them out folds what lies below 2.
+			for (const key of [14n, 20n]) {
+				(switched ? tb : ta).write(key);
+				expect(drain(sub)).toEqual([key]);
+			}
+			await settle();
+			expect(hooks.handedOut(sub, 1n)).toBe(true);
+			expect(asked(1n)).toBe(false);
+			sub.update(joining(max));
+			expect(drain(sub)).toEqual([]);
+			await settle();
+			expect(hooks.handedOut(sub, 1n)).toBe(!reopens);
+			expect(asked(1n)).toBe(reopens);
+		});
+	}
+}
+
 for (const nested of [false, true]) {
 	for (const returned of [false, true]) {
 		test(`a widened front ordered reader asks stale give-ups again (nested=${nested}, returned=${returned})`, async () => {

@@ -154,10 +154,15 @@ impl Record {
 		Some(gap)
 	}
 
-	/// Give up what the folds of `delivered` passed that the wire was told nothing of: a group
-	/// landing there would be too old to hand out, and nothing else would tell a subscriber
-	/// waiting on it. A verdict already pending stands.
-	pub fn give_up_passed(&mut self) {
+	/// Account for what the folds of `delivered` passed. What the wire was told nothing of is
+	/// given up: a group landing there would be too old to hand out, and nothing else would tell a
+	/// subscriber waiting on it. A verdict already pending stands. What the upstream publisher gave
+	/// up as stale is skipped as if this reader had, so a budget wider than the one it was judged
+	/// under still offers it again.
+	pub fn settle_passed(&mut self) {
+		for (run, budget) in self.delivered.take_outdated() {
+			self.skipped.insert_gaps(run.start..=run.end - 1, budget);
+		}
 		for (run, budget) in self.delivered.take_passed() {
 			for untold in self.untold(run).iter() {
 				let gaps: Vec<_> = self.pending.gaps(untold).collect();
@@ -252,7 +257,7 @@ impl Record {
 	/// Reopen stale pending runs (and, when `withdrawable`, stale reports) whose judged max age
 	/// is narrower than `budget`, evaluated piecewise over each range. Final reports, including
 	/// returned gaps, stay told and are excluded from the returned reopened set. So does a pending
-	/// run whose keys count as delivered, as a fold leaves them (see [`Self::give_up_passed`]):
+	/// run whose keys count as delivered, as a fold leaves them (see [`Self::settle_passed`]):
 	/// nothing hands those out any more, so withdrawing it would leave them unanswered.
 	pub(super) fn rejudge(&mut self, budget: &super::subscription::Budget, withdrawable: bool) -> RangeSet<u64> {
 		let mut reopened = RangeSet::new();
