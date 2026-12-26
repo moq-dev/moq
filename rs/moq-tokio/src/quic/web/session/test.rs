@@ -97,6 +97,55 @@ async fn connect_credentials_stay_out_of_traces() {
 	}
 }
 
+/// Userinfo or a fragment means `:authority` or `:path` hid part of the other.
+#[tokio::test]
+async fn connect_refuses_userinfo_and_fragments() {
+	for (url, accepted) in [
+		("https://localhost/room?jwt=x", true),
+		("https://user@localhost/room", false),
+		("https://:pass@localhost/room", false),
+		// `!` becomes a `#` on the wire, since a URL never encodes a fragment.
+		("https://localhost/room?jwt=x!y", false),
+	] {
+		let (client, server, _endpoints) = pair().await;
+		let mut request = Vec::new();
+		web_transport_proto::ConnectRequest::new(url.parse::<url::Url>().unwrap())
+			.encode(&mut request)
+			.unwrap();
+		if let Some(mark) = request.iter().position(|&b| b == b'!') {
+			request[mark] = b'#';
+		}
+		let (mut send, _recv) = client.open_bi(Default::default()).await.unwrap();
+		send.write_all(&request[..]).await.unwrap();
+		let accept = crate::quic::web::Connecting::accept(&server).await;
+		if accepted {
+			assert_eq!(accept.unwrap().url.as_str(), url);
+		} else {
+			assert!(
+				matches!(
+					accept,
+					Err(Error::Handshake(crate::quic::web::HandshakeError::Connect(_)))
+				),
+				"{url}"
+			);
+		}
+	}
+}
+
+/// The dialed URL's userinfo stays out of `:authority`, where the server would refuse it.
+#[tokio::test]
+async fn connect_sends_no_userinfo() {
+	let (client, server, _endpoints) = pair().await;
+	let url: url::Url = "https://user:pass@localhost/room?jwt=x".parse().unwrap();
+	let accept = async {
+		let request = crate::quic::web::Connecting::accept(&server).await.unwrap();
+		request.respond(http::StatusCode::OK).await.unwrap()
+	};
+	let (client, server) = tokio::join!(Connected::open(&client, ConnectRequest::new(url)), accept);
+	client.unwrap();
+	assert_eq!(server.request.url.as_str(), "https://localhost/room?jwt=x");
+}
+
 async fn gated_pair() -> (
 	crate::quic::driver::connection::Connection,
 	crate::quic::driver::connection::Connection,

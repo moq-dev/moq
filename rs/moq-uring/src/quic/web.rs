@@ -1169,7 +1169,7 @@ fn take_connect(buf: &mut BytesMut) -> Result<Option<ConnectRequest>, Error> {
 		Ok(request) => {
 			let consumed = buf.len() - peek.len();
 			buf.advance(consumed);
-			Ok(Some(ConnectRequest::from_proto(request)))
+			ConnectRequest::from_proto(request).map(Some).map_err(Error::connect)
 		}
 		Err(proto::ConnectError::UnexpectedEnd) => Ok(None),
 		Err(err) => Err(Error::connect(err)),
@@ -1386,6 +1386,37 @@ mod tests {
 		for secret in ["SECRET", "hunter2", "jwt="] {
 			assert!(!debug.contains(secret), "{secret} leaked: {debug}");
 		}
+	}
+
+	/// Userinfo or a fragment means `:authority` or `:path` hid part of the other.
+	#[test]
+	fn connect_refuses_userinfo_and_fragments() {
+		for (url, refused) in [
+			("https://relay.example/anon", false),
+			("https://user@relay.example/anon", true),
+			("https://:pass@relay.example/anon", true),
+			// `!` becomes a `#` on the wire, since a URL never encodes a fragment.
+			("https://relay.example/anon?jwt=x!y", true),
+		] {
+			let mut buf = BytesMut::new();
+			proto::ConnectRequest::new(url::Url::parse(url).unwrap())
+				.encode(&mut buf)
+				.expect("encode");
+			if let Some(mark) = buf.iter().position(|&b| b == b'!') {
+				buf[mark] = b'#';
+			}
+			assert_eq!(take_connect(&mut buf).is_err(), refused, "{url}");
+		}
+	}
+
+	/// The dialed URL's userinfo stays out of `:authority`, where the server would refuse it.
+	#[test]
+	fn connect_sends_no_userinfo() {
+		let url = url::Url::parse("https://user:pass@relay.example/anon?jwt=x").unwrap();
+		let mut buf = BytesMut::new();
+		ConnectRequest::new(url).to_proto().encode(&mut buf).expect("encode");
+		let request = take_connect(&mut buf).expect("accepted").expect("whole headers");
+		assert_eq!(request.url.as_str(), "https://relay.example/anon?jwt=x");
 	}
 
 	/// A capsule pipelined in the same read as the CONNECT headers still reaches the

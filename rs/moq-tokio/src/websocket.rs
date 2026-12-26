@@ -924,7 +924,7 @@ impl Listener {
 					.body(Some("no supported protocol".to_string()))
 					.expect("valid rejection response"));
 			};
-			let Some(url) = websocket_request_url(request) else {
+			let Some(url) = request_url(request.uri(), request.headers()) else {
 				return Err(http::Response::builder()
 					.status(http::StatusCode::BAD_REQUEST)
 					.body(Some("invalid request URL".to_string()))
@@ -1004,15 +1004,24 @@ fn select_subprotocol<'a>(offered: &[&str], supported: &'a [String]) -> Option<&
 		.map(String::as_str)
 }
 
-/// Reconstruct the client request URL from an absolute URI or the HTTP Host header.
-fn websocket_request_url(request: &tungstenite::handshake::server::Request) -> Option<Url> {
-	let uri = request.uri();
-	if uri.scheme().is_some() && uri.authority().is_some() {
-		return Url::parse(&uri.to_string()).ok();
+/// The URL the client dialed, from an absolute request target or the `Host` header, or `None` if
+/// it is malformed.
+///
+/// A `Host` header can hold `/`, `?`, `#`, and `@`, any of which would let it replace the path and
+/// query of the request target, so the authority is parsed on its own first.
+fn request_url(uri: &http::Uri, headers: &http::HeaderMap) -> Option<Url> {
+	let authority = match uri.authority() {
+		Some(authority) => authority.clone(),
+		None => http::uri::Authority::try_from(headers.get(http::header::HOST)?.as_bytes()).ok()?,
+	};
+	let path = uri.path_and_query()?.as_str();
+	if authority.as_str().contains('@') || !path.starts_with('/') {
+		return None;
 	}
-
-	let host = request.headers().get(http::header::HOST)?.to_str().ok()?;
-	Url::parse(&format!("ws://{host}{uri}")).ok()
+	let scheme = uri.scheme_str().unwrap_or("ws");
+	let url = Url::parse(&format!("{scheme}://{authority}{path}")).ok()?;
+	let clean = url.has_host() && url.username().is_empty() && url.password().is_none() && url.fragment().is_none();
+	clean.then_some(url)
 }
 
 /// WebSocket subprotocols accepted for the given ALPNs, in preference order.
@@ -1127,6 +1136,83 @@ mod tests {
 		let err = tokio_tungstenite::client_async(format!("ws://{addr}/room"), stream)
 			.await
 			.unwrap_err();
+		assert!(
+			matches!(&err, tungstenite::Error::Http(response) if response.status() == http::StatusCode::BAD_REQUEST),
+			"got {err:?}"
+		);
+		assert!(accepted.await.unwrap().is_err());
+	}
+
+	/// Only the request target may set the path and query, whatever the `Host` header holds.
+	#[test]
+	fn request_url_rejects_authority_smuggling() {
+		let url = |target: &str, host: &[u8]| {
+			let mut headers = http::HeaderMap::new();
+			headers.insert(http::header::HOST, http::HeaderValue::from_bytes(host).unwrap());
+			request_url(&target.parse().unwrap(), &headers)
+		};
+
+		for host in ["example.com", "example.com:4443", "127.0.0.1:4443", "[::1]:4443"] {
+			let url = url("/room/a?jwt=x&y=/z", host.as_bytes()).expect(host);
+			assert_eq!(url.as_str(), format!("ws://{host}/room/a?jwt=x&y=/z"));
+		}
+		// An absolute target names the authority itself.
+		assert_eq!(
+			url("ws://example.com/room?jwt=x", b"other.com/smuggled#")
+				.unwrap()
+				.as_str(),
+			"ws://example.com/room?jwt=x"
+		);
+
+		for host in [
+			"relay.example.com/other?jwt=x#",
+			"relay.example.com/other?jwt=T&x=",
+			"relay.example.com?q=1",
+			"relay.example.com#",
+			"relay.example.com\\other",
+			"user@relay.example.com",
+			"user:pass@relay.example.com",
+			"@relay.example.com",
+			"relay.example.com other",
+			"relay.example.com\tother",
+			"relay.example.com, other.com",
+			"relay.example.com:port",
+			":4443",
+			"",
+		] {
+			assert_eq!(url("/room", host.as_bytes()), None, "{host:?}");
+		}
+		assert_eq!(url("/room", b"relay\xff.example.com"), None);
+		assert_eq!(request_url(&"/room".parse().unwrap(), &http::HeaderMap::new()), None);
+
+		for target in [
+			"*",
+			"example.com:80",
+			"ws://user@example.com/room",
+			"ws://example.com?jwt=x",
+		] {
+			assert_eq!(url(target, b"example.com"), None, "{target:?}");
+		}
+	}
+
+	/// The upgrade answers a smuggled `Host` with a 400.
+	#[tokio::test]
+	async fn listener_rejects_authority_smuggling() {
+		use tungstenite::client::IntoClientRequest;
+
+		let listener = Listener::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		let accepted = tokio::spawn(crate::runtime::boxed(async move { listener.accept_with_url().await }));
+
+		let mut request = format!("ws://{addr}/room").into_client_request().unwrap();
+		let headers = request.headers_mut();
+		headers.insert(http::header::HOST, "relay.example.com/other?jwt=x#".parse().unwrap());
+		headers.insert(
+			http::header::SEC_WEBSOCKET_PROTOCOL,
+			qmux::Version::QMux01.alpn().parse().unwrap(),
+		);
+		let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+		let err = tokio_tungstenite::client_async(request, stream).await.unwrap_err();
 		assert!(
 			matches!(&err, tungstenite::Error::Http(response) if response.status() == http::StatusCode::BAD_REQUEST),
 			"got {err:?}"

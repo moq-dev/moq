@@ -20,7 +20,3 @@ Public API: none. Wire: none (rejects malformed HTTP/3 `CONNECT` pseudo-headers)
 ## Waiting
 
 - moq-dev/web-transport: fix and publish `web-transport-proto` for https://github.com/moq-dev/web-transport/issues/732 (check issue status and crates.io for the patched release)
-
-## Related
-
-- [Reject URL authority/path/query smuggling in WebSocket Host and guard WebTransport CONNECT userinfo/fragments](/quest/0.22.0/security-hardening/url-authority-smuggling-guard.md) - immediate WebSocket `Host` fix and local `@`/`#` defense-in-depth

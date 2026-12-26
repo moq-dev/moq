@@ -6,7 +6,7 @@ use tokio_tungstenite::tungstenite;
 
 use axum::{
 	extract::{ConnectInfo, Extension, OriginalUri, Request, State},
-	http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+	http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header, uri::Authority},
 	response::Response,
 };
 
@@ -43,17 +43,7 @@ pub(crate) async fn serve_ws(
 	let links = state.cluster.takes_links();
 	let protocol = negotiate_subprotocol(request.headers(), &versions, links)?;
 
-	let headers = request.headers();
-	let host = uri
-		.authority()
-		.map(axum::http::uri::Authority::as_str)
-		.or_else(|| headers.get(header::HOST).and_then(|value| value.to_str().ok()))
-		.ok_or(StatusCode::BAD_REQUEST)?;
-	let url = url::Url::parse(&format!(
-		"ws://{host}{}",
-		uri.path_and_query().map_or("/", |value| value.as_str())
-	))
-	.map_err(|_| StatusCode::BAD_REQUEST)?;
+	let url = request_url(&uri, request.headers()).ok_or(StatusCode::BAD_REQUEST)?;
 	let mut options = moq_tokio::websocket::Options::new(url, state.server.clone(), active);
 	options.link.remote = Some(remote);
 	options.link.alpn = Some(protocol.clone());
@@ -74,6 +64,24 @@ pub(crate) async fn serve_ws(
 		serve_upgraded(upgraded, options, state).await;
 	}));
 	Ok(switching_protocols(&key, &protocol))
+}
+
+/// The URL the client dialed, or `None` if it is malformed.
+///
+/// hyper allows `/`, `?`, `#`, and `@` in a `Host` header, any of which would let it replace the
+/// path and query of the request target, so the authority is parsed on its own first.
+fn request_url(uri: &Uri, headers: &HeaderMap) -> Option<url::Url> {
+	let authority = match uri.authority() {
+		Some(authority) => authority.clone(),
+		None => Authority::try_from(headers.get(header::HOST)?.as_bytes()).ok()?,
+	};
+	let path = uri.path_and_query()?.as_str();
+	if authority.as_str().contains('@') || !path.starts_with('/') {
+		return None;
+	}
+	let url = url::Url::parse(&format!("ws://{authority}{path}")).ok()?;
+	let clean = url.has_host() && url.username().is_empty() && url.password().is_none() && url.fragment().is_none();
+	clean.then_some(url)
 }
 
 /// The `Sec-WebSocket-Key` of an HTTP/1.1 WebSocket upgrade, or `None` for any other request.
@@ -422,17 +430,95 @@ mod tests {
 		assert_eq!(select(&[fallback.as_bytes(), known.as_bytes()]), Some(known.clone()));
 	}
 
+	/// Only the request target may set the path and query, whatever the `Host` header holds.
+	#[test]
+	fn request_url_rejects_authority_smuggling() {
+		let url = |target: &str, host: &[u8]| {
+			let mut headers = HeaderMap::new();
+			headers.insert(header::HOST, HeaderValue::from_bytes(host).unwrap());
+			request_url(&target.parse().unwrap(), &headers)
+		};
+
+		for host in ["example.com", "example.com:4443", "127.0.0.1:4443", "[::1]:4443"] {
+			let url = url("/room/a?jwt=x&y=/z", host.as_bytes()).expect(host);
+			assert_eq!(url.as_str(), format!("ws://{host}/room/a?jwt=x&y=/z"));
+		}
+		// An absolute target names the authority itself.
+		assert_eq!(
+			url("ws://example.com/room?jwt=x", b"other.com/smuggled#")
+				.unwrap()
+				.as_str(),
+			"ws://example.com/room?jwt=x"
+		);
+
+		for host in [
+			"relay.example.com/other?jwt=x#",
+			"relay.example.com/other?jwt=T&x=",
+			"relay.example.com?q=1",
+			"relay.example.com#",
+			"relay.example.com\\other",
+			"user@relay.example.com",
+			"user:pass@relay.example.com",
+			"@relay.example.com",
+			"relay.example.com other",
+			"relay.example.com\tother",
+			"relay.example.com, other.com",
+			"relay.example.com:port",
+			":4443",
+			"",
+		] {
+			assert_eq!(url("/room", host.as_bytes()), None, "{host:?}");
+		}
+		assert_eq!(url("/room", b"relay\xff.example.com"), None);
+		assert_eq!(request_url(&"/room".parse().unwrap(), &HeaderMap::new()), None);
+
+		for target in [
+			"*",
+			"example.com:80",
+			"ws://user@example.com/room",
+			"ws://example.com?jwt=x",
+		] {
+			assert_eq!(url(target, b"example.com"), None, "{target:?}");
+		}
+	}
+
+	/// The relay's own upgrade handler answers a smuggled `Host` with a 400.
+	#[tokio::test]
+	async fn upgrade_rejects_authority_smuggling() {
+		let mut config = crate::Config::default();
+		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.web.http.listen = Some("127.0.0.1:0".parse().unwrap());
+		config.web.ws = true;
+		config.auth.public = vec![moq_auth::Prefix::all()];
+		let relay = crate::Relay::load(config).await.unwrap().with_signals(false);
+		let addr = relay.web_addrs().http.unwrap();
+		let serving = tokio::spawn(crate::task::boxed(relay.run()));
+
+		let protocol = Some(qmux::Version::QMux01.alpn());
+		for (host, expected) in [
+			("relay.example.com", "HTTP/1.1 101"),
+			("relay.example.com/other?jwt=x#", "HTTP/1.1 400"),
+			("relay.example.com/other?jwt=T&x=", "HTTP/1.1 400"),
+			("user@relay.example.com", "HTTP/1.1 400"),
+		] {
+			let status = handshake_status(addr, host, protocol).await;
+			assert!(status.starts_with(expected), "{host}: {status:?}");
+		}
+		serving.abort();
+		let _ = serving.await;
+	}
+
 	/// Send a raw WebSocket handshake and return its HTTP status line.
 	///
 	/// `protocols` is the `Sec-WebSocket-Protocol` request header, omitted when
 	/// `None`. Hand-rolled because a qmux client always appends the bare
 	/// fallbacks we support, so it can't express "offers only what we reject".
-	async fn handshake_status(addr: std::net::SocketAddr, protocols: Option<&str>) -> String {
+	async fn handshake_status(addr: std::net::SocketAddr, host: &str, protocols: Option<&str>) -> String {
 		use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 		let mut request = format!(
 			"GET / HTTP/1.1\r\n\
-			 Host: {addr}\r\n\
+			 Host: {host}\r\n\
 			 Upgrade: websocket\r\n\
 			 Connection: Upgrade\r\n\
 			 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
@@ -467,7 +553,7 @@ mod tests {
 	async fn axum_ws_rejects_unsupported_subprotocols() {
 		let (addr, _rx) = spawn_test_server().await;
 
-		let status = handshake_status(addr, Some("bogus-99, soap")).await;
+		let status = handshake_status(addr, "localhost", Some("bogus-99, soap")).await;
 		assert!(
 			status.starts_with("HTTP/1.1 400"),
 			"unsupported subprotocols must fail the handshake, got {status:?}",
@@ -476,14 +562,14 @@ mod tests {
 		// A supported identifier still upgrades.
 		let supported = supported_subprotocols(&moq_net::Versions::default(), false);
 		let known = supported.first().expect("no supported subprotocols");
-		let status = handshake_status(addr, Some(&format!("bogus-99, {known}"))).await;
+		let status = handshake_status(addr, "localhost", Some(&format!("bogus-99, {known}"))).await;
 		assert!(
 			status.starts_with("HTTP/1.1 101"),
 			"a supported subprotocol must upgrade, got {status:?}",
 		);
 
 		// No header at all names no QMux version, so there is nothing to speak.
-		let status = handshake_status(addr, None).await;
+		let status = handshake_status(addr, "localhost", None).await;
 		assert!(
 			status.starts_with("HTTP/1.1 400"),
 			"offering no subprotocol must fail the handshake, got {status:?}",
