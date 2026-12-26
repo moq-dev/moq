@@ -9,6 +9,7 @@ use hang::catalog::{AudioCodec, AudioConfig, Container, TextConfig, TextFormat, 
 use crate::Result;
 use crate::catalog::hang::{Catalog, CatalogExt};
 use crate::catalog::msf::Error;
+use crate::catalog::producer::MAX_RENDITIONS;
 
 /// A consumer for the MSF catalog track.
 ///
@@ -201,10 +202,14 @@ fn convert<E: CatalogExt>(
 	mut msf: moq_msf::Catalog<E>,
 	base: &moq_net::Path,
 ) -> Result<(Catalog<E>, Vec<moq_msf::Track>)> {
-	let (mpeg2ts, tracks) = msf
+	let (mpeg2ts, tracks): (Vec<_>, _) = msf
 		.tracks
 		.into_iter()
 		.partition(|track| track.packaging == moq_msf::Packaging::Mpeg2ts);
+	// Neither count of renditions sees these.
+	if mpeg2ts.len() > MAX_RENDITIONS {
+		return Err(hang::Error::TooManyRenditions(MAX_RENDITIONS).into());
+	}
 	msf.tracks = tracks;
 	let catalog = from_msf(&msf, base)?;
 	catalog.check_renditions()?;
@@ -733,6 +738,21 @@ mod test {
 				crate::container::fmp4::metadata::tests::measure(name, || super::cmaf_moov(&track, &data).is_err());
 		}
 		assert!(bounded);
+	}
+
+	/// MPEG-TS tracks list no rendition, so they have a limit of their own.
+	#[test]
+	fn mpeg_ts_tracks_are_limited() {
+		let decode = |count: usize| {
+			let track = |at| moq_msf::Track::new(format!("{at}"), moq_msf::Packaging::Mpeg2ts);
+			let msf = moq_msf::Catalog::<()>::new((0..count).map(track).collect());
+			super::decode::<()>(msf.to_json().unwrap().as_bytes(), &moq_net::Path::empty())
+		};
+		assert_eq!(decode(256).unwrap().1.len(), 256);
+		let Err(crate::Error::Hang(refused)) = decode(257) else {
+			panic!("one too many")
+		};
+		assert!(matches!(refused, hang::Error::TooManyRenditions(256)), "{refused}");
 	}
 
 	/// A later track with a name replaces the earlier one, even under another role, so the

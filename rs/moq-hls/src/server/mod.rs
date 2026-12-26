@@ -88,6 +88,8 @@
 
 #[cfg(test)]
 mod include_tests;
+#[cfg(test)]
+mod limit_tests;
 mod range;
 #[cfg(test)]
 mod retention_test;

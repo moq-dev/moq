@@ -11,7 +11,7 @@ use rand::RngExt;
 
 #[cfg(doc)]
 use super::Config;
-use super::{include, renditions};
+use super::{include, limit, renditions};
 
 /// Backoff bounds for the initial catalog subscription.
 ///
@@ -49,9 +49,38 @@ pub(super) enum Role {
 	/// A broadcast included in a root broadcast. Its renditions take the root catalog's
 	/// `sync`, so they share the root's timeline and grid whatever the include declares.
 	Include {
-		root: kio::Consumer<hang::catalog::Timeline>,
+		root: kio::Consumer<include::Root>,
 		grid: Grid,
 	},
+}
+
+impl Role {
+	/// The sections of `catalog` this role serves and what they cost, or just the cost of an include
+	/// over its share.
+	fn admit(
+		&self,
+		path: &moq_net::Path,
+		catalog: catalog::hang::Catalog,
+	) -> Result<(catalog::hang::Catalog, limit::Cost), limit::Cost> {
+		let Self::Include { root, .. } = self else {
+			return Ok((catalog, limit::Cost::default()));
+		};
+		// The catalog is kept to sync again, so without what HLS never reads.
+		let mut kept = catalog::hang::Catalog::default();
+		kept.video = catalog.video;
+		kept.audio = catalog.audio;
+		let (cost, share) = (limit::Cost::new(&kept), root.read().share);
+		if !cost.fits(share) {
+			tracing::warn!(
+				%path,
+				?cost,
+				?share,
+				"included catalog is over its share of the broadcast's limit; leaving it out"
+			);
+			return Err(cost);
+		}
+		Ok((kept, cost))
+	}
 }
 
 /// The join interval a root broadcast and its includes number segments on (see
@@ -128,16 +157,23 @@ enum Watch {
 	Backoff(kio::clock::Sleep),
 	Reading {
 		consumer: Box<catalog::Consumer<()>>,
-		/// An include's latest catalog, re-synced when the root's media changes.
-		latest: Option<catalog::hang::Catalog>,
+		/// What an include last read, checked again when the root changes.
+		latest: Option<Latest>,
 	},
 	/// The catalog ended having listed nothing here, as a publisher that drops its tracks before its
 	/// broadcast leaves a recording: looking for the last update that listed something.
 	Recalling {
 		history: Box<catalog::History>,
-		last: Option<catalog::hang::Catalog>,
+		last: Option<Box<catalog::hang::Catalog>>,
 		budget: kio::coop::Budget,
 	},
+}
+
+/// An include's latest catalog.
+enum Latest {
+	Listed(Box<catalog::hang::Catalog>, limit::Cost),
+	/// Over its share, so not held: read again once this fits.
+	LeftOut(hang::catalog::Timeline, limit::Cost),
 }
 
 impl WatchCatalog {
@@ -168,27 +204,42 @@ impl WatchCatalog {
 
 	/// The next catalog to sync, `Ok(None)` once the stream ends cleanly.
 	fn poll_catalog(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<catalog::hang::Catalog>>> {
-		let Watch::Reading { consumer, latest } = &mut self.state else {
+		let Watch::Reading { consumer, .. } = &mut self.state else {
 			unreachable!("reading the catalog");
 		};
-		if let Poll::Ready(next) = consumer.poll_next(waiter) {
-			return Poll::Ready(next.map(|next| next.map(|timed| timed.value)).map_err(|err| {
+		consumer.poll_next(waiter).map(|next| {
+			next.map(|next| next.map(|timed| timed.value)).map_err(|err| {
 				tracing::warn!(%err, "broadcast catalog stream ended with error");
 				err.into()
-			}));
+			})
+		})
+	}
+
+	/// Ready with an include's latest catalog once the root changes what to do with it.
+	fn poll_root(&mut self, waiter: &kio::Waiter) -> Poll<Latest> {
+		let (Role::Include { root, .. }, Watch::Reading { latest, .. }) = (&self.role, &mut self.state) else {
+			return Poll::Pending;
+		};
+		let Some(current) = latest else { return Poll::Pending };
+		let changed = root.poll(waiter, |root| {
+			let changed = match &*current {
+				Latest::Listed(catalog, cost) => root.sync != catalog.sync || !cost.fits(root.share),
+				Latest::LeftOut(sync, cost) => root.sync != *sync || cost.fits(root.share),
+			};
+			if changed { Poll::Ready(()) } else { Poll::Pending }
+		});
+		match changed {
+			Poll::Ready(Ok(())) => Poll::Ready(latest.take().expect("checked above")),
+			_ => Poll::Pending,
 		}
-		if let (Role::Include { root, .. }, Some(catalog)) = (&self.role, &latest)
-			&& let Poll::Ready(Ok(())) = root.poll(waiter, |sync| match **sync != catalog.sync {
-				true => Poll::Ready(()),
-				false => Poll::Pending,
-			}) {
-			return Poll::Ready(Ok(latest.take()));
-		}
-		Poll::Pending
 	}
 
 	/// Reconcile the renditions with `catalog`.
-	fn sync(&mut self, mut catalog: catalog::hang::Catalog) {
+	fn sync(&mut self, catalog: catalog::hang::Catalog) {
+		let (mut catalog, cost) = match self.role.admit(&self.broadcast.info().path, catalog) {
+			Ok(admitted) => admitted,
+			Err(cost) => return self.leave_out(cost),
+		};
 		let grid = match &self.role {
 			Role::Root { include, grid } => {
 				catalog.sync.interval = grid.resolve(catalog.sync.interval);
@@ -198,7 +249,7 @@ impl WatchCatalog {
 				grid
 			}
 			Role::Include { root, grid } => {
-				catalog.sync = *root.read();
+				catalog.sync = root.read().sync;
 				grid
 			}
 		};
@@ -208,7 +259,29 @@ impl WatchCatalog {
 			grid.numbered(catalog.sync.interval);
 		}
 		if let (Role::Include { .. }, Watch::Reading { latest, .. }) = (&self.role, &mut self.state) {
-			*latest = Some(catalog);
+			*latest = Some(Latest::Listed(Box::new(catalog), cost));
+		}
+	}
+
+	/// Whether an include of `cost` is within its share now.
+	fn fits(&self, cost: limit::Cost) -> bool {
+		match &self.role {
+			Role::Root { .. } => true,
+			Role::Include { root, .. } => cost.fits(root.read().share),
+		}
+	}
+
+	/// List nothing of an include that costs more than its share. It has settled all the same, so no
+	/// master waits for it.
+	fn leave_out(&mut self, cost: limit::Cost) {
+		let Role::Include { root, .. } = &self.role else { return };
+		let mut empty = catalog::hang::Catalog::default();
+		empty.sync = root.read().sync;
+		self.renditions.sync(&self.source, &empty);
+		// Not kept for an ended broadcast to list again either.
+		self.renditions.clear();
+		if let Watch::Reading { latest, .. } = &mut self.state {
+			*latest = Some(Latest::LeftOut(empty.sync, cost));
 		}
 	}
 
@@ -257,24 +330,43 @@ impl kio::Task for WatchCatalog {
 					ready!(waiter.poll_future(std::pin::Pin::new(sleep)));
 					self.state = Watch::Subscribing(catalog::Subscribing::new(&self.broadcast, self.format));
 				}
-				Watch::Reading { .. } => match ready!(self.poll_catalog(waiter)) {
-					Ok(Some(catalog)) => self.sync(catalog),
-					Ok(None) if self.renditions.recall() => {
-						self.state = Watch::Recalling {
-							history: Box::new(catalog::History::new(&self.broadcast, self.format, None..None)),
-							last: None,
-							budget: kio::coop::Budget::new(32),
-						};
+				Watch::Reading { latest, .. } => {
+					let left_out = matches!(latest, Some(Latest::LeftOut(..)));
+					let next = match self.poll_catalog(waiter) {
+						// One left out may still fit later, when its catalog is read again.
+						Poll::Ready(Ok(None)) if left_out => Poll::Pending,
+						next => next,
+					};
+					let Poll::Ready(next) = next else {
+						match ready!(self.poll_root(waiter)) {
+							Latest::Listed(catalog, _) => self.sync(*catalog),
+							Latest::LeftOut(_, cost) if self.fits(cost) => {
+								self.state =
+									Watch::Subscribing(catalog::Subscribing::new(&self.broadcast, self.format));
+							}
+							Latest::LeftOut(_, cost) => self.leave_out(cost),
+						}
+						continue;
+					};
+					match next {
+						Ok(Some(catalog)) => self.sync(catalog),
+						Ok(None) if self.renditions.recall() => {
+							self.state = Watch::Recalling {
+								history: Box::new(catalog::History::new(&self.broadcast, self.format, None..None)),
+								last: None,
+								budget: kio::coop::Budget::new(32),
+							};
+						}
+						Ok(None) => {
+							self.finish(Ok(()));
+							return Poll::Ready(());
+						}
+						Err(err) => {
+							self.finish(Err(err));
+							return Poll::Ready(());
+						}
 					}
-					Ok(None) => {
-						self.finish(Ok(()));
-						return Poll::Ready(());
-					}
-					Err(err) => {
-						self.finish(Err(err));
-						return Poll::Ready(());
-					}
-				},
+				}
 				Watch::Recalling { history, last, budget } => {
 					ready!(budget.poll_yield(waiter));
 					match ready!(history.poll_next(waiter)) {
@@ -285,7 +377,11 @@ impl kio::Task for WatchCatalog {
 								matches!(self.role, Role::Root { include: Some(_), .. }) && !catalog.include.is_empty();
 							if includes || !catalog.video.renditions.is_empty() || !catalog.audio.renditions.is_empty()
 							{
-								*last = Some(catalog);
+								*last = self
+									.role
+									.admit(&self.broadcast.info().path, catalog)
+									.ok()
+									.map(|(catalog, _)| Box::new(catalog));
 							}
 							continue;
 						}
@@ -293,7 +389,7 @@ impl kio::Task for WatchCatalog {
 						Err(err) => tracing::debug!(%err, "an ended catalog's history can't be read"),
 					}
 					if let Some(catalog) = last.take() {
-						self.sync(catalog);
+						self.sync(*catalog);
 					}
 					self.finish(Ok(()));
 					return Poll::Ready(());

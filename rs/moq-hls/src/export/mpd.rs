@@ -23,8 +23,8 @@ use std::time::Duration;
 
 use percent_encoding::utf8_percent_encode;
 
-use super::Kind;
 use super::master::PATH_SEGMENT;
+use super::{Kind, limit};
 
 /// One DASH representation: master-level metadata plus its segment timeline.
 pub(crate) struct Representation {
@@ -218,6 +218,7 @@ fn render_adaptation_sets<'a>(
 	kind: Kind,
 	representations: impl Iterator<Item = &'a Representation>,
 	query: Option<&str>,
+	mut room: limit::Room,
 ) {
 	// Representations in one AdaptationSet must be seamlessly switchable, so group by codec
 	// (mirroring the HLS master's audio groups).
@@ -235,25 +236,40 @@ fn render_adaptation_sets<'a>(
 		Kind::Video => ("video", "video/mp4"),
 		Kind::Audio => ("audio", "audio/mp4"),
 	};
+	// Groups open on keyframes. `segmentAlignment` is left out (false): each rendition lists
+	// its own records, which line up only where the publisher's keyframes do.
+	let open = format!("    <AdaptationSet contentType=\"{content}\" mimeType=\"{mime}\" startWithSAP=\"1\">\n");
+	let close = "    </AdaptationSet>\n";
 	for representations in codecs.values() {
-		// Groups open on keyframes. `segmentAlignment` is left out (false): each rendition lists
-		// its own records, which line up only where the publisher's keyframes do.
-		let _ = writeln!(
-			out,
-			"    <AdaptationSet contentType=\"{content}\" mimeType=\"{mime}\" startWithSAP=\"1\">"
-		);
+		let mut set = String::new();
 		for rep in representations {
-			render_representation(out, identity, rep, query);
+			// A representation repeats both twice, so one that can't fit isn't rendered.
+			let least = 2 * (rep.name.len() + query.map_or(0, str::len));
+			if !room.holds(least) {
+				continue;
+			}
+			let mut entry = String::new();
+			render_representation(&mut entry, identity, rep, query);
+			// The first one brings the set around it.
+			let around = if set.is_empty() { open.len() + close.len() } else { 0 };
+			if room.take(around + entry.len()) {
+				set.push_str(&entry);
+			}
 		}
-		let _ = writeln!(out, "    </AdaptationSet>");
+		if set.is_empty() {
+			continue;
+		}
+		out.extend([&open, &set, close]);
 	}
+	room.warn("manifest");
 }
 
 /// Render the manifest.
 ///
 /// `query` is an optional query string (without the leading `?`, e.g. `jwt=<token>`) appended
 /// to every child URL (each representation's init and media templates), so a stock player that
-/// does not replay request headers still carries a credential on its follow-up requests.
+/// does not replay request headers still carries a credential on its follow-up requests. The
+/// representations that don't fit in [`limit::MASTER`] are left out with a warning.
 pub(crate) fn render_manifest(manifest: &Manifest, query: Option<&str>) -> String {
 	let representations = || manifest.video.iter().chain(&manifest.audio);
 	let target = max_segment_duration(representations());
@@ -308,10 +324,14 @@ pub(crate) fn render_manifest(manifest: &Manifest, query: Option<&str>) -> Strin
 
 	// Every segment carries its absolute content time, so one period starting at pts 0 holds them.
 	let _ = writeln!(out, "  <Period id=\"0\" start=\"{}\">", xs_duration(Duration::ZERO));
-	render_adaptation_sets(&mut out, &manifest.identity, Kind::Video, manifest.video.iter(), query);
-	render_adaptation_sets(&mut out, &manifest.identity, Kind::Audio, manifest.audio.iter(), query);
-	let _ = writeln!(out, "  </Period>");
-	let _ = writeln!(out, "</MPD>");
+	let end = "  </Period>\n</MPD>\n";
+	// Half each, so neither kind leaves out the other.
+	let half = (limit::MASTER - out.len() - end.len()) / 2;
+	for (kind, representations) in [(Kind::Video, &manifest.video), (Kind::Audio, &manifest.audio)] {
+		let room = limit::Room::new(half);
+		render_adaptation_sets(&mut out, &manifest.identity, kind, representations.iter(), query, room);
+	}
+	out.push_str(end);
 	out
 }
 

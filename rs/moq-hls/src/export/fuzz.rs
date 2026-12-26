@@ -99,7 +99,8 @@ pub(crate) fn hls_media(data: &[u8]) -> bool {
 		skip: false,
 	};
 
-	let out = render_media(&snapshot, MAPS[0], (flags & 4 != 0).then_some(query.as_str()));
+	let out =
+		render_media(&snapshot, MAPS[0], (flags & 4 != 0).then_some(query.as_str())).expect("a small playlist fits");
 	let parsed = m3u8_rs::parse_media_playlist_res(out.as_bytes())
 		.unwrap_or_else(|err| panic!("the rendered playlist does not parse: {err:?}\n{out}"));
 	assert_eq!(parsed.segments.len(), snapshot.segments.len(), "{out}");

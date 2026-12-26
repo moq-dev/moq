@@ -37,7 +37,8 @@ impl fmt::Display for Case {
 }
 
 fn cases() -> Vec<Case> {
-	[1, 8, 64]
+	// Up to the most a catalog may name, each as large as that leaves room for.
+	[1, 8, 64, 256]
 		.into_iter()
 		.flat_map(|count| [1, 4, 16].map(|renditions| Case { count, renditions }))
 		.collect()

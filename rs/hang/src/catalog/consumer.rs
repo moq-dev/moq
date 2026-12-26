@@ -17,8 +17,6 @@ pub struct Consumer<E = ()> {
 	track: Track,
 	// The group whose snapshot is still to be read.
 	group: Option<moq_net::group::Consumer>,
-	// Decoded in two steps, so a catalog needing a newer reader fails with a typed error.
-	decoder: moq_json::snapshot::Decoder<serde_json::Value>,
 	base: Path,
 	// Whether the reader holds each update until its timestamp, so it reads every one in order.
 	holds: bool,
@@ -144,7 +142,6 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 		Self {
 			track,
 			group: None,
-			decoder: moq_json::snapshot::Decoder::new(Default::default()),
 			base,
 			holds,
 			edge: Edge::default(),
@@ -230,15 +227,14 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 			let start = group.start;
 			let read = ready!(group.poll_read_frame(waiter));
 			self.group = None;
+			// Decoded in two steps, so a catalog needing a newer reader fails with a typed error. Not
+			// kept, as no delta follows a snapshot.
+			let mut decoder = moq_json::snapshot::Decoder::<serde_json::Value>::new(Default::default());
 			let refused = match read {
 				Ok(Some(frame)) if frame.payload.len() > MAX_BYTES => {
 					return Poll::Ready(Err(crate::Error::TooLarge(MAX_BYTES)));
 				}
-				Ok(Some(frame)) => match self
-					.decoder
-					.snapshot(&frame.payload)
-					.and_then(|()| self.decoder.decode())
-				{
+				Ok(Some(frame)) => match decoder.snapshot(&frame.payload).and_then(|()| decoder.decode()) {
 					Ok(value) => {
 						let value = value.expect("a snapshot was just applied");
 						return Poll::Ready(Ok(Some(moq_json::Timed::new(value, frame.timestamp))));

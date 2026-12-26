@@ -7,12 +7,12 @@
 //! publisher identity it lists, by its token (`@<token>/<kind>/<rendition>/media.m3u8`), with the
 //! rendition name percent-encoded as one segment.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
-use super::Kind;
+use super::{Kind, limit};
 
 /// The lowest version the playlist and its media comply with (RFC 8216 4.3.1.2): no master tag
 /// needs more, and every rendition's fMP4 segments need 6.
@@ -50,18 +50,17 @@ pub(crate) fn rendition_uri(identity: &str, kind: Kind, name: &str, query: Optio
 
 pub(crate) fn include_uri(
 	parent: &str,
-	id: &str,
-	identity: &str,
+	at: &super::Include,
 	rendition: &super::Rendition,
 	query: Option<&str>,
 ) -> String {
 	let mut uri = format!(
 		"@{}/include/{}/{}/{}/@{}/media.m3u8",
 		utf8_percent_encode(parent, PATH_SEGMENT),
-		utf8_percent_encode(id, PATH_SEGMENT),
+		utf8_percent_encode(&at.id, PATH_SEGMENT),
 		rendition.kind.as_str(),
 		utf8_percent_encode(&rendition.name, PATH_SEGMENT),
-		utf8_percent_encode(identity, PATH_SEGMENT)
+		utf8_percent_encode(&at.token, PATH_SEGMENT)
 	);
 	if let Some(query) = query {
 		let _ = write!(uri, "?{query}");
@@ -130,64 +129,56 @@ pub(crate) struct LiveAudio {
 
 type Audio<'a> = (&'a AudioVariant, Option<&'a str>);
 
-struct AudioGroup<'a> {
-	id: String,
+/// The renditions of one audio codec, which a variant can switch between.
+#[derive(Default)]
+struct AudioGroup {
 	bandwidth: u64,
-	codec: &'a str,
-	variants: Vec<Audio<'a>>,
+	labels: Labels,
+	languages: BTreeSet<Option<String>>,
+	/// The attributes of each rendition after its `GROUP-ID`.
+	lines: Vec<String>,
 }
 
-fn group_audio<'a>(audio: impl Iterator<Item = Audio<'a>>) -> Vec<AudioGroup<'a>> {
-	let mut codecs = BTreeMap::<&str, Vec<Audio<'_>>>::new();
-	for (variant, lang) in audio {
-		codecs.entry(&variant.codec).or_default().push((variant, lang));
+impl AudioGroup {
+	/// Add a rendition if `room` holds its line. The first is default.
+	fn add(&mut self, (variant, lang): Audio<'_>, room: &mut limit::Room) -> bool {
+		// RFC 8216 §4.3.4.1.1: only one automatic choice per language,
+		// including the group of renditions with no declared language.
+		let language = lang.filter(|lang| !lang.trim().is_empty()).map(quoted_string);
+		let spoken = language.as_deref().map(str::to_ascii_lowercase);
+		let autoselect = if self.languages.contains(&spoken) { "NO" } else { "YES" };
+		let default = if self.lines.is_empty() { "YES" } else { "NO" };
+		let label = if variant.name.trim().is_empty() {
+			"Audio".to_owned()
+		} else {
+			quoted_string(&variant.name)
+		};
+		let name = self.labels.unique(label);
+		let mut line = format!("NAME=\"{name}\",DEFAULT={default},AUTOSELECT={autoselect}");
+		if let Some(language) = language {
+			let _ = write!(line, ",LANGUAGE=\"{language}\"");
+		}
+		let _ = write!(line, ",URI=\"{}\"", quoted_string(&variant.uri));
+		if !room.take(TAG + line.len()) {
+			return false;
+		}
+		self.languages.insert(spoken);
+		self.bandwidth = self.bandwidth.max(variant.bandwidth);
+		self.lines.push(line);
+		true
 	}
-
-	let multiple = codecs.len() > 1;
-	codecs
-		.into_iter()
-		.enumerate()
-		.map(|(index, (codec, variants))| AudioGroup {
-			id: if multiple {
-				format!("{AUDIO_GROUP}-{index}")
-			} else {
-				AUDIO_GROUP.to_string()
-			},
-			bandwidth: variants
-				.iter()
-				.map(|(variant, _)| variant.bandwidth)
-				.max()
-				.unwrap_or_default(),
-			codec,
-			variants,
-		})
-		.collect()
 }
 
-fn render_video(out: &mut String, variant: &VideoVariant, audio: Option<&AudioGroup<'_>>) {
-	let bandwidth = variant
-		.bandwidth
-		.saturating_add(audio.map_or(0, |group| group.bandwidth));
-	let codecs = audio.map_or_else(
-		|| variant.codec.clone(),
-		|group| format!("{},{}", variant.codec, group.codec),
-	);
-	let mut line = format!("#EXT-X-STREAM-INF:BANDWIDTH={bandwidth}");
-	if let (Some(width), Some(height)) = (variant.width, variant.height) {
-		let _ = write!(line, ",RESOLUTION={width}x{height}");
-	}
-	let _ = write!(line, ",CODECS=\"{}\"", quoted_string(&codecs));
-	if let Some(group) = audio {
-		let _ = write!(line, ",AUDIO=\"{}\"", group.id);
-	}
-	let _ = writeln!(out, "{line}");
-	let _ = writeln!(out, "{}", uri_line(&variant.uri));
-}
+/// More than an entry takes besides its name, language, codecs and URI.
+const TAG: usize = 128;
 
 /// Render the multivariant playlist. The first rendition in each audio codec group is default.
 ///
 /// A `"` or control character in a name, codec, or URI is percent-encoded, as is a leading
 /// `#` on a variant's URI line, so none can break out of its attribute or line.
+///
+/// Lists at most 8 MiB, of which audio renditions take half: one whose entries don't fit in what is
+/// left is left out with a warning.
 pub fn render(video: &[VideoVariant], audio: &[AudioVariant]) -> String {
 	render_inner(video, audio.iter().map(|variant| (variant, None)))
 }
@@ -230,73 +221,92 @@ impl Labels {
 	}
 }
 
-fn render_inner<'a>(video: &[VideoVariant], audio: impl Iterator<Item = Audio<'a>> + Clone) -> String {
+fn render_inner<'a>(video: &[VideoVariant], audio: impl Iterator<Item = Audio<'a>>) -> String {
 	let mut out = String::new();
 	let _ = writeln!(out, "#EXTM3U");
 	let _ = writeln!(out, "#EXT-X-VERSION:{VERSION}");
 	// Every segment opens on a group, and every group on a keyframe.
 	let _ = writeln!(out, "#EXT-X-INDEPENDENT-SEGMENTS");
 
-	let audio_groups = group_audio(audio.clone());
-	for group in &audio_groups {
-		let mut labels = Labels::default();
-		let mut languages = std::collections::BTreeSet::new();
-		for (index, &(variant, lang)) in group.variants.iter().enumerate() {
-			// RFC 8216 §4.3.4.1.1: only one automatic choice per language,
-			// including the group of renditions with no declared language.
-			let language = lang.filter(|lang| !lang.trim().is_empty()).map(quoted_string);
-			let autoselect = if languages.insert(language.as_deref().map(str::to_ascii_lowercase)) {
-				"YES"
-			} else {
-				"NO"
-			};
-			let default = if index == 0 { "YES" } else { "NO" };
-			let label = if variant.name.trim().is_empty() {
-				"Audio".to_owned()
-			} else {
-				quoted_string(&variant.name)
-			};
-			let name = labels.unique(label);
-			let _ = write!(
-				out,
-				"#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"{}\",NAME=\"{name}\",DEFAULT={default},AUTOSELECT={autoselect}",
-				group.id,
-			);
-			if let Some(language) = language {
-				let _ = write!(out, ",LANGUAGE=\"{language}\"");
-			}
-			let _ = writeln!(out, ",URI=\"{}\"", quoted_string(&variant.uri));
+	let mut room = limit::Room::new(limit::MASTER / 2);
+	let mut groups = BTreeMap::<&str, AudioGroup>::new();
+	let mut listed = Vec::new();
+	for audio in audio {
+		let (variant, _) = audio;
+		if groups.entry(&variant.codec).or_default().add(audio, &mut room) {
+			listed.push(variant);
 		}
 	}
+	room.warn("master audio");
+	groups.retain(|_, group| !group.lines.is_empty());
 
-	for variant in video {
-		if audio_groups.is_empty() {
-			render_video(&mut out, variant, None);
-		} else {
-			for group in &audio_groups {
-				render_video(&mut out, variant, Some(group));
+	let multiple = groups.len() > 1;
+	let groups: Vec<_> = (groups.into_iter().enumerate())
+		.map(|(index, (codec, group))| {
+			let id = if multiple {
+				format!("{AUDIO_GROUP}-{index}")
+			} else {
+				AUDIO_GROUP.to_string()
+			};
+			for line in &group.lines {
+				let _ = writeln!(out, "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"{id}\",{line}");
 			}
+			(id, group.bandwidth, quoted_string(codec))
+		})
+		.collect();
+
+	// Each video is listed with every audio group or not at all.
+	let mut room = limit::Room::new(limit::MASTER.saturating_sub(out.len()));
+	let codecs: usize = groups.iter().map(|(_, _, codec)| codec.len()).sum();
+	let mut unplayable = true;
+	for variant in video {
+		let (codec, uri) = (quoted_string(&variant.codec), uri_line(&variant.uri));
+		if !room.take(codecs + groups.len().max(1) * (TAG + codec.len() + uri.len())) {
+			continue;
+		}
+		unplayable = false;
+		let mut entry = |added: u64, codecs: &str, group: &str| {
+			let _ = write!(
+				out,
+				"#EXT-X-STREAM-INF:BANDWIDTH={}",
+				variant.bandwidth.saturating_add(added)
+			);
+			if let (Some(width), Some(height)) = (variant.width, variant.height) {
+				let _ = write!(out, ",RESOLUTION={width}x{height}");
+			}
+			let _ = writeln!(out, ",CODECS=\"{codec}{codecs}\"{group}\n{uri}");
+		};
+		if groups.is_empty() {
+			entry(0, "", "");
+		}
+		for (id, bandwidth, codec) in &groups {
+			entry(*bandwidth, &format!(",{codec}"), &format!(",AUDIO=\"{id}\""));
 		}
 	}
 
 	// Audio-only broadcast: still expose a playable variant per audio rendition.
-	if video.is_empty() {
-		for (variant, _) in audio {
-			let _ = writeln!(
-				out,
-				"#EXT-X-STREAM-INF:BANDWIDTH={},CODECS=\"{}\"",
-				variant.bandwidth,
-				quoted_string(&variant.codec)
-			);
-			let _ = writeln!(out, "{}", uri_line(&variant.uri));
+	if unplayable {
+		for variant in listed {
+			let (codec, uri) = (quoted_string(&variant.codec), uri_line(&variant.uri));
+			if room.take(TAG + codec.len() + uri.len()) {
+				let _ = writeln!(
+					out,
+					"#EXT-X-STREAM-INF:BANDWIDTH={},CODECS=\"{codec}\"\n{uri}",
+					variant.bandwidth
+				);
+			}
 		}
 	}
+	room.warn("master");
 
 	out
 }
 
 #[cfg(test)]
 mod label_test;
+
+#[cfg(test)]
+mod limit_test;
 
 #[cfg(test)]
 mod tests {

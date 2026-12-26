@@ -11,6 +11,8 @@ use std::fmt::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::limit;
+
 /// fMP4 segments via `EXT-X-MAP` require protocol version 6.
 const VERSION: u32 = 6;
 
@@ -124,10 +126,19 @@ pub(crate) struct OpenSegment {
 	pub parts: Vec<Part>,
 }
 
+/// Refuse a playlist that has grown past its limit.
+fn check_len(out: &str) -> crate::Result<()> {
+	match out.len() > limit::MEDIA {
+		true => Err(crate::Error::RangeTooLong),
+		false => Ok(()),
+	}
+}
+
 /// Write consecutive byte ranges of the segment `uri` names by tag, returning the next preload offset.
-fn write_parts(out: &mut String, tag: &str, uri: impl Fn(&str) -> String, parts: &[Part]) -> u64 {
+fn write_parts(out: &mut String, tag: &str, uri: impl Fn(&str) -> String, parts: &[Part]) -> crate::Result<u64> {
 	let mut offset = 0;
 	for part in parts {
+		check_len(out)?;
 		let uri = uri(part.tag.as_deref().unwrap_or(tag));
 		let independent = if part.independent { ",INDEPENDENT=YES" } else { "" };
 		let _ = writeln!(
@@ -138,7 +149,7 @@ fn write_parts(out: &mut String, tag: &str, uri: impl Fn(&str) -> String, parts:
 		);
 		offset += part.length;
 	}
-	offset
+	Ok(offset)
 }
 
 /// Render a media playlist for one rendition from a [`Snapshot`], mapping `init.{init}.mp4`
@@ -147,7 +158,9 @@ fn write_parts(out: &mut String, tag: &str, uri: impl Fn(&str) -> String, parts:
 /// `query` is an optional query string (without the leading `?`, e.g. `jwt=<token>`)
 /// appended to every child URL (the init map and each segment), so a stock player that
 /// does not replay request headers still carries a credential on its follow-up requests.
-pub(crate) fn render_media(snapshot: &Snapshot, init: &str, query: Option<&str>) -> String {
+///
+/// Fails with [`RangeTooLong`](crate::Error::RangeTooLong) once that makes it over [`limit::MEDIA`].
+pub(crate) fn render_media(snapshot: &Snapshot, init: &str, query: Option<&str>) -> crate::Result<String> {
 	let segments = &snapshot.segments;
 	// The same URL appears in a quoted map attribute and on its own segment line.
 	let suffix = query
@@ -229,6 +242,7 @@ pub(crate) fn render_media(snapshot: &Snapshot, init: &str, query: Option<&str>)
 	// The wall clock a player derives for the next segment from the last one stated.
 	let mut derived: Option<Wall> = None;
 	for segment in &segments[skipped..] {
+		check_len(&out)?;
 		if segment.discontinuity {
 			let _ = writeln!(out, "#EXT-X-DISCONTINUITY");
 		}
@@ -256,7 +270,7 @@ pub(crate) fn render_media(snapshot: &Snapshot, init: &str, query: Option<&str>)
 		}
 		if snapshot.part_target.is_some() {
 			let uri = |tag: &str| format!("seg/{generation}{tag}.{}.m4s{suffix}", segment.segment);
-			write_parts(&mut out, &segment.tag, uri, &segment.parts);
+			write_parts(&mut out, &segment.tag, uri, &segment.parts)?;
 		}
 		let _ = writeln!(out, "#EXTINF:{:.5},", segment.duration.as_secs_f64());
 		let _ = writeln!(out, "seg/{generation}{}.{}.m4s{suffix}", segment.tag, segment.segment);
@@ -273,7 +287,7 @@ pub(crate) fn render_media(snapshot: &Snapshot, init: &str, query: Option<&str>)
 			let _ = writeln!(out, "#EXT-X-MAP:URI=\"init.{current}.mp4{suffix}\"");
 		}
 		let uri = |tag: &str| format!("seg/{generation}{tag}.{}.m4s{suffix}", open.segment);
-		let offset = write_parts(&mut out, &open.tag, uri, &open.parts);
+		let offset = write_parts(&mut out, &open.tag, uri, &open.parts)?;
 		let uri = uri(&open.tag);
 		let _ = writeln!(
 			out,
@@ -285,7 +299,8 @@ pub(crate) fn render_media(snapshot: &Snapshot, init: &str, query: Option<&str>)
 		let _ = writeln!(out, "#EXT-X-ENDLIST");
 	}
 
-	out
+	check_len(&out)?;
+	Ok(out)
 }
 
 #[cfg(test)]
@@ -334,7 +349,7 @@ mod tests {
 			skip: false,
 		};
 
-		let out = render_media(&snapshot, "0123abcd", None);
+		let out = render_media(&snapshot, "0123abcd", None).unwrap();
 		assert!(out.starts_with("#EXTM3U\n#EXT-X-VERSION:6\n"));
 		assert!(out.contains("#EXT-X-TARGETDURATION:2\n"));
 		assert!(out.contains("#EXT-X-MEDIA-SEQUENCE:10\n"));
@@ -346,7 +361,7 @@ mod tests {
 		assert!(!out.contains("#EXT-X-ENDLIST"));
 
 		// A credential rides every child URL so a header-less player keeps sending it.
-		let signed = render_media(&snapshot, "0123abcd", Some("jwt=abc.def"));
+		let signed = render_media(&snapshot, "0123abcd", Some("jwt=abc.def")).unwrap();
 		assert!(signed.contains("#EXT-X-MAP:URI=\"init.0123abcd.mp4?jwt=abc.def\"\n"));
 		assert!(signed.contains("\nseg/ab12cd34.10.m4s?jwt=abc.def\n"));
 		assert!(signed.contains("\nseg/ab12cd34.11.m4s?jwt=abc.def\n"));
@@ -391,7 +406,7 @@ mod tests {
 			open: None,
 			skip: false,
 		};
-		let out = render_media(&snapshot, "init", Some("jwt=abc"));
+		let out = render_media(&snapshot, "init", Some("jwt=abc")).unwrap();
 		assert!(out.contains("#EXT-X-PART-INF:PART-TARGET=0.50000\n"));
 		assert!(out.contains("CAN-BLOCK-RELOAD=YES,CAN-SKIP-UNTIL=12,PART-HOLD-BACK=1.50000"));
 		assert!(out.contains("BYTERANGE=\"120@0\",INDEPENDENT=YES"));
@@ -435,7 +450,7 @@ mod tests {
 			}),
 			skip: false,
 		};
-		let out = render_media(&snapshot, "init", Some("jwt=x"));
+		let out = render_media(&snapshot, "init", Some("jwt=x")).unwrap();
 		assert!(
 			out.contains(
 				"#EXT-X-PART:DURATION=0.50000,URI=\"seg/abcd.9.m4s?jwt=x\",BYTERANGE=\"123@0\",INDEPENDENT=YES"
@@ -478,7 +493,7 @@ mod tests {
 			skip: false,
 		};
 
-		let out = render_media(&snapshot, "0123abcd", None);
+		let out = render_media(&snapshot, "0123abcd", None).unwrap();
 		assert!(
 			out.contains(
 				"seg/ab12cd34.1.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:10.000Z\n#EXTINF:2.00000,\nseg/ab12cd34.2.m4s\n"
@@ -517,7 +532,7 @@ mod tests {
 			skip: false,
 		};
 
-		let out = render_media(&snapshot, "0123abcd", None);
+		let out = render_media(&snapshot, "0123abcd", None).unwrap();
 		let stated: Vec<_> = out
 			.lines()
 			.filter_map(|line| line.strip_prefix("#EXT-X-PROGRAM-DATE-TIME:"))
@@ -558,7 +573,7 @@ mod tests {
 			skip: false,
 		};
 
-		let out = render_media(&snapshot, "0123abcd", Some("jwt=x"));
+		let out = render_media(&snapshot, "0123abcd", Some("jwt=x")).unwrap();
 		assert!(out.contains("#EXT-X-MAP:URI=\"init.0123abcd.mp4?jwt=x\"\n"));
 		assert!(out.contains("\nseg/run-7.ab12cd34.0.m4s?jwt=x\n"));
 	}
@@ -588,7 +603,7 @@ mod tests {
 			skip: false,
 		};
 
-		let out = render_media(&snapshot, "0123abcd", None);
+		let out = render_media(&snapshot, "0123abcd", None).unwrap();
 		assert!(out.contains("#EXT-X-ENDLIST\n"));
 		assert!(!out.contains("PROGRAM-DATE-TIME"));
 	}
@@ -623,7 +638,7 @@ mod tests {
 			skip: false,
 		};
 
-		let out = render_media(&snapshot, "init", None);
+		let out = render_media(&snapshot, "init", None).unwrap();
 		assert!(out.contains("#EXT-X-PART-INF:PART-TARGET=0.50000\n"));
 		assert!(out.contains("#EXT-X-SERVER-CONTROL:PART-HOLD-BACK=1.50000\n"));
 		assert!(out.contains("#EXT-X-ENDLIST\n"));
@@ -661,7 +676,7 @@ mod tests {
 			skip: false,
 		};
 
-		let out = render_media(&snapshot, "11111111", None);
+		let out = render_media(&snapshot, "11111111", None).unwrap();
 		assert!(
 			out.contains(
 				"#EXT-X-MAP:URI=\"init.00000000.mp4\"\n#EXTINF:2.00000,\nseg/ab12cd34.3.m4s\n#EXTINF:2.00000,\nseg/ab12cd34.4.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"init.11111111.mp4\"\n#EXTINF:2.00000,\nseg/ab12cd34.5.m4s\n"

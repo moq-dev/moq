@@ -84,10 +84,10 @@ async fn wanted(demand: &mut track::Demand) {
 	.expect("nothing asked for the track");
 }
 
-struct Published {
+pub(super) struct Published {
 	route: moq_net::origin::Route,
-	catalog: moq_json::snapshot::Producer<Catalog>,
-	video: track::Producer,
+	pub catalog: moq_json::snapshot::Producer<Catalog>,
+	pub video: track::Producer,
 	audio: track::Producer,
 }
 
@@ -105,7 +105,12 @@ fn catalog() -> Catalog {
 	catalog
 }
 
-fn publish(origin: &moq_net::origin::Producer, path: &str, identity: &Identity, value: &Catalog) -> Published {
+pub(super) fn publish(
+	origin: &moq_net::origin::Producer,
+	path: &str,
+	identity: &Identity,
+	value: &Catalog,
+) -> Published {
 	let mut published = announce(origin, path, identity);
 	published.catalog.update(value, Timestamp::ZERO).unwrap();
 	published
@@ -136,7 +141,7 @@ fn announce(origin: &moq_net::origin::Producer, path: &str, identity: &Identity)
 	}
 }
 
-fn frames(track: &track::Producer, first: u64) {
+pub(super) fn frames(track: &track::Producer, first: u64) {
 	for sequence in first..first + 3 {
 		// Keyed by its first frame's pts.
 		let timestamp = Timestamp::from_secs(sequence * 2).unwrap();
@@ -177,7 +182,7 @@ async fn open(server: &Server, uri: &str) -> axum::response::Response {
 	server.router().oneshot(request).await.unwrap()
 }
 
-async fn request(server: &Server, uri: &str) -> (StatusCode, String) {
+pub(super) async fn request(server: &Server, uri: &str) -> (StatusCode, String) {
 	let response = open(server, uri).await;
 	let status = response.status();
 	let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();

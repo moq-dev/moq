@@ -22,6 +22,62 @@ fn video(segments: Vec<(u64, u64)>, ended: bool) -> Representation {
 }
 
 #[test]
+fn a_manifest_leaves_out_what_does_not_fit() {
+	let render = |count: usize, query: &str| {
+		let named = |at| Representation {
+			name: format!("video{at}"),
+			..video(vec![(0, 2_000)], true)
+		};
+		let manifest = Manifest {
+			identity: "run".into(),
+			availability_start: None,
+			publish: Wall::UNIX_EPOCH,
+			window: Duration::from_secs(16),
+			finished: true,
+			video: (0..count).map(named).collect(),
+			audio: Vec::new(),
+		};
+		render_manifest(&manifest, Some(query))
+	};
+	// Each `&` takes five bytes, twice for each representation.
+	let query = "&".repeat(8_000);
+	assert_eq!(render(40, &query).matches("<Representation ").count(), 40);
+	let out = render(256, &query);
+	assert!(out.len() < limit::MASTER / 2 + 2_000, "{}", out.len());
+	let listed = out.matches("<Representation ").count();
+	assert!(listed > 40 && listed < 256, "{listed}");
+	assert_eq!(render(256, "jwt=a").matches("<Representation ").count(), 256);
+}
+
+/// Each representation has an adaptation set of its own here, which counts too.
+#[test]
+fn a_manifest_of_both_kinds_stays_within_the_limit() {
+	let named = |at: usize, rep: Representation| Representation {
+		name: format!("{at}{}", "&".repeat(1_000)),
+		codec: format!("codec{at}"),
+		..rep
+	};
+	let segments = || vec![(0, 2_000)];
+	let manifest = Manifest {
+		identity: "run".into(),
+		availability_start: None,
+		publish: Wall::UNIX_EPOCH,
+		window: Duration::from_secs(16),
+		finished: true,
+		video: (0..128).map(|at| named(at, video(segments(), true))).collect(),
+		audio: (0..128).map(|at| named(at, audio(segments(), true))).collect(),
+	};
+	// Lengths at which more or fewer fit, some of which leave next to no room.
+	let longest = (3_000..3_100)
+		.step_by(10)
+		.map(|len| render_manifest(&manifest, Some(&"&".repeat(len))).len())
+		.max()
+		.unwrap();
+	assert!(longest <= limit::MASTER, "{longest}");
+	assert!(longest > limit::MASTER - 100_000, "{longest}");
+}
+
+#[test]
 fn durations_render_exactly() {
 	assert_eq!(xs_duration(Duration::from_nanos(6_000_000_001)), "PT6.000000001S");
 	assert_eq!(xs_duration(Duration::from_secs(6)), "PT6.000S");

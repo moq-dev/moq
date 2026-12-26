@@ -14,7 +14,7 @@ use axum::routing::get;
 use bytes::Bytes;
 
 use super::{Server, Unserved, Visit};
-use crate::export::{Broadcaster, Cutting, Kind, LowLatency, Rendition, Resource, Route, Sources, segments};
+use crate::export::{Broadcaster, Cutting, Kind, LowLatency, Rendition, Resource, Route, Sources, limit, segments};
 
 const M3U8: &str = "application/vnd.apple.mpegurl";
 const MPD: &str = "application/dash+xml";
@@ -209,12 +209,24 @@ impl Server {
 	/// recording holds all of the range. A malformed or empty range, or one no playlist can serve,
 	/// answers 400, and one holding no complete segment 404.
 	///
+	/// A master lists at most 8 MiB, leaving out renditions past that. A media playlist over 64 MiB
+	/// answers 400, and one asked for with a query over 8,000 bytes 414, as a master or manifest
+	/// does.
+	///
 	/// A segment still open streams its parts as they are cut, and a [`Range`](super::Range) of
 	/// it waits for the parts holding those bytes (see [`Rendition::parts`]). A segment cut short
 	/// or gone mid-stream aborts its body rather than ending it early.
 	pub async fn respond(&self, route: &Route, request: Request<'_>) -> Response {
 		let broadcast = route.broadcast.as_str();
 		let Request { query, live, range } = request;
+		// Only a playlist repeats the query, on every entry.
+		if matches!(
+			route.resource,
+			Resource::Master | Resource::Manifest | Resource::Media { .. }
+		) && child_query(query).is_some_and(|query| query.len() > limit::QUERY)
+		{
+			return refused(StatusCode::URI_TOO_LONG, "query too long to repeat on every URL");
+		}
 		match &route.resource {
 			Resource::Master => master(self, broadcast, query, live).await,
 			Resource::Manifest => manifest(self, broadcast, query, live).await,
@@ -318,11 +330,7 @@ async fn vod(server: &Server, at: At<'_>, recorded: Recorded) -> Response {
 		Ok(Some(playlist)) => m3u8(playlist),
 		Ok(None) if rendition.is_minted() => refuse(Unserved::Minted),
 		Ok(None) => refused(StatusCode::NOT_FOUND, NOT_RECORDED),
-		Err(err) if err.is_range_refused() => {
-			tracing::debug!(%err, "hls range refused");
-			refused(StatusCode::BAD_REQUEST, "range not servable as one playlist")
-		}
-		Err(err) => server_error(err),
+		Err(err) => playlist_error(err),
 	};
 	demanded(visit.answer(response), demand)
 }
@@ -395,7 +403,7 @@ async fn media(server: &Server, at: At<'_>, query: Option<&str>) -> Response {
 			until = until.min(deadline);
 		}
 		let _ = kio::clock::timeout_at(until, rendition.last_cut()).await;
-		let siblings = visit.broadcaster.playlists(query, at.route.include.is_some());
+		let siblings = visit.broadcaster.siblings();
 		let hold_back = siblings
 			.iter()
 			.filter_map(|(r, _)| r.known_playlist_target())
@@ -413,13 +421,26 @@ async fn media(server: &Server, at: At<'_>, query: Option<&str>) -> Response {
 		let response = match loaded {
 			Ok(Some((mut body, mut sources))) => {
 				if !body.ends_with("#EXT-X-ENDLIST\n") {
-					for (sibling, uri) in siblings {
-						if Arc::ptr_eq(&sibling, &rendition) {
+					let mut room = limit::Room::new(limit::MASTER);
+					for (sibling, include) in siblings {
+						// Two includes of one broadcast share its renditions but not their URLs.
+						let id = |include: Option<&crate::export::Include>| include.map(|at| at.id.clone());
+						if Arc::ptr_eq(&sibling, &rendition) && id(include.as_deref()) == id(at.route.include.as_ref())
+						{
 							continue;
 						}
 						let Some((msn, part)) = sibling.last_part() else {
 							continue;
 						};
+						let uri = (visit.broadcaster).sibling_uri(
+							&sibling,
+							include.as_deref(),
+							query,
+							at.route.include.is_some(),
+						);
+						if !room.take(uri.len()) {
+							continue;
+						}
 						sibling.add_sources(&mut sources);
 						use std::fmt::Write;
 						let _ = writeln!(
@@ -427,11 +448,12 @@ async fn media(server: &Server, at: At<'_>, query: Option<&str>) -> Response {
 							"#EXT-X-RENDITION-REPORT:URI=\"{uri}\",LAST-MSN={msn},LAST-PART={part}"
 						);
 					}
+					room.warn("rendition reports");
 				}
 				m3u8((body, sources))
 			}
 			Ok(None) => not_playable(&rendition),
-			Err(err) => server_error(err),
+			Err(err) => playlist_error(err),
 		};
 		visit.answer(demanded(response, demand))
 	};
@@ -461,9 +483,18 @@ async fn classic(rendition: &Arc<Rendition>, query: Option<&str>) -> Response {
 	let response = match loaded {
 		Ok(Some(playlist)) => m3u8(playlist),
 		Ok(None) => not_playable(rendition),
-		Err(err) => server_error(err),
+		Err(err) => playlist_error(err),
 	};
 	demanded(response, demand)
+}
+
+/// The answer to a media playlist that failed, or that would be too long.
+fn playlist_error(err: crate::Error) -> Response {
+	if err.is_range_refused() {
+		tracing::debug!(%err, "hls range refused");
+		return refused(StatusCode::BAD_REQUEST, "range not servable as one playlist");
+	}
+	server_error(err)
 }
 
 /// The refusal of a media playlist with nothing to render.

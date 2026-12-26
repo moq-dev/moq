@@ -137,7 +137,7 @@ impl Playlist {
 	/// range, and each picture size its keyframes did, maps its own init behind a discontinuity.
 	///
 	/// Fails with [`RangeTooLong`](Error::RangeTooLong) when the range holds more than one playlist
-	/// lists, and with [`UntimedTrack`](Error::UntimedTrack) when nothing places the track's groups
+	/// lists, or `query` on every segment makes it over 64 MiB, and with [`UntimedTrack`](Error::UntimedTrack) when nothing places the track's groups
 	/// in time. `query` propagates exactly as in [`Rendition::media_playlist`].
 	pub async fn render(&self, query: Option<&str>) -> Result<Option<String>> {
 		Ok(self.render_with_sources(query).await?.map(|(body, _)| body))
@@ -286,7 +286,7 @@ impl Render {
 							None => {
 								let rendered = listing.render(&playlist.rendition, maps, query);
 								*self = Self::Done;
-								return Poll::Ready(Ok(Some(rendered)));
+								return Poll::Ready(rendered.map(Some));
 							}
 						},
 					};
@@ -564,7 +564,12 @@ impl Listing {
 	}
 
 	/// Render the playlist mapping the init files `maps` names from each entry on.
-	fn render(&self, rendition: &Rendition, maps: &[(usize, String)], query: Option<&str>) -> (String, Sources) {
+	fn render(
+		&self,
+		rendition: &Rendition,
+		maps: &[(usize, String)],
+		query: Option<&str>,
+	) -> Result<(String, Sources)> {
 		let mut sources = Sources::default();
 		let mut starts = maps.iter().peekable();
 		// Gaps before the first media name no init: hls.js hangs when the gap it starts on has one.
@@ -615,7 +620,7 @@ impl Listing {
 			open: None,
 			skip: false,
 		};
-		(super::super::render_media(&snapshot, "", query), sources)
+		Ok((super::super::render_media(&snapshot, "", query)?, sources))
 	}
 }
 

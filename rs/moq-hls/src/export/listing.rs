@@ -5,39 +5,39 @@ use std::{sync::Arc, task::Poll, time::Duration};
 #[cfg(doc)]
 use super::Config;
 use super::{
-	Broadcaster, master, mpd,
+	Broadcaster, Include, limit, master, mpd,
 	rendition::{Kind, Rendition, vod},
 	source::{Source, Sources},
 };
 
 impl Broadcaster {
-	/// The same visible renditions as the master, with URIs relative to the requesting
-	/// media playlist. An include nests three more directories below the master.
+	/// The same visible renditions as the master, with the include each belongs to, if any.
 	#[cfg(feature = "server")]
-	pub(crate) fn playlists(&self, query: Option<&str>, included: bool) -> Vec<(Arc<Rendition>, String)> {
-		let mut listed: Vec<_> = self
-			.renditions
-			.snapshot()
-			.into_iter()
-			.filter(|r| r.is_enabled() && r.is_advertised())
-			.map(|r| {
-				let uri = master::rendition_uri(&self.token, r.kind, &r.name, query);
-				(r, uri)
-			})
-			.collect();
-		if let Some(include) = &self.include {
-			listed.extend(
-				include
-					.playlists(&self.token, query, false)
-					.into_iter()
-					.map(|(r, uri, _)| (r, uri)),
-			);
-		}
+	pub(crate) fn siblings(&self) -> Vec<(Arc<Rendition>, Option<Arc<Include>>)> {
+		self.listed_with_includes(false).collect()
+	}
+
+	/// The media playlist of one of the [`siblings`](Self::siblings), relative to another media
+	/// playlist. An `included` one nests three more directories below the master.
+	#[cfg(feature = "server")]
+	pub(crate) fn sibling_uri(
+		&self,
+		rendition: &Rendition,
+		at: Option<&Include>,
+		query: Option<&str>,
+		included: bool,
+	) -> String {
+		let uri = self.uri(rendition, at, query);
 		let prefix = if included { "../../../../../../" } else { "../../../" };
-		for (_, uri) in &mut listed {
-			*uri = format!("{prefix}{}", master::quoted_string(uri));
+		format!("{prefix}{}", master::quoted_string(&uri))
+	}
+
+	/// A rendition's media playlist, relative to the master.
+	fn uri(&self, rendition: &Rendition, at: Option<&Include>, query: Option<&str>) -> String {
+		match at {
+			Some(at) => master::include_uri(&self.token, at, rendition, query),
+			None => master::rendition_uri(&self.token, rendition.kind, &rendition.name, query),
 		}
-		listed
 	}
 
 	/// Where the media playlists of `range` of the recording start together, for
@@ -49,11 +49,10 @@ impl Broadcaster {
 	/// media unless the rendition recorded a single group that declares no end. Bounding the wait is
 	/// the caller's policy.
 	pub async fn vod_start(&self, range: impl std::ops::RangeBounds<Duration>) -> Option<Duration> {
-		let mut listed: Vec<_> = self.listed(true).collect();
-		if let Some(include) = &self.include {
-			let included = include.playlists(&self.token, None, true).into_iter();
-			listed.extend(included.map(|(rendition, ..)| rendition));
-		}
+		let listed: Vec<_> = self
+			.listed_with_includes(true)
+			.map(|(rendition, _)| rendition)
+			.collect();
 		let mut start = vod::Start::new(&listed, range);
 		kio::wait(|waiter| start.poll(waiter)).await
 	}
@@ -64,6 +63,12 @@ impl Broadcaster {
 			// One disabled by now may have been enabled when it was recorded.
 			(rendition.is_enabled() || recorded) && (rendition.is_advertised() || recorded && rendition.is_recorded())
 		})
+	}
+
+	/// The renditions the master lists, with the include each belongs to, if any.
+	fn listed_with_includes(&self, recorded: bool) -> impl Iterator<Item = (Arc<Rendition>, Option<Arc<Include>>)> {
+		let included = (self.include.iter()).flat_map(move |include| include.listed(recorded));
+		(self.listed(recorded).map(|rendition| (rendition, None))).chain(included.map(|(r, at)| (r, Some(at))))
 	}
 
 	/// Render the multivariant (master) playlist from the current renditions.
@@ -102,26 +107,34 @@ impl Broadcaster {
 		let mut sources = Sources([Source::new(self.broadcast.info())].into());
 		let mut video = Vec::new();
 		let mut audio = Vec::new();
-		for rendition in self.listed(recorded) {
+		// Rendering applies the exact limit. This one keeps the entries that can't fit from being built.
+		let mut room = [limit::Room::new(limit::MASTER), limit::Room::new(limit::MASTER / 2)];
+		for (rendition, at) in self.listed_with_includes(recorded) {
+			let at = at.as_deref();
+			let least = rendition.name.len() + at.map_or(0, |at| at.id.len()) + query.map_or(0, str::len);
+			let [videos, audios] = &mut room;
+			let room = match rendition.kind {
+				Kind::Video => videos,
+				Kind::Audio => audios,
+			};
+			if !room.take(least) {
+				continue;
+			}
 			rendition.add_sources(&mut sources);
+			let uri = self.uri(&rendition, at, query);
 			match rendition.kind {
 				Kind::Video => video.push(master::VideoVariant {
-					uri: master::rendition_uri(&self.token, Kind::Video, &rendition.name, query),
+					uri,
 					bandwidth: rendition.bandwidth(),
 					width: rendition.width,
 					height: rendition.height,
 					codec: rendition.codec.clone(),
 				}),
-				Kind::Audio => audio.push(rendition.audio_variant(
-					master::rendition_uri(&self.token, Kind::Audio, &rendition.name, query),
-					None,
-				)),
+				Kind::Audio => audio.push(rendition.audio_variant(uri, at.map(|at| &*at.id))),
 			}
 		}
-		if let Some(include) = &self.include {
-			let (extra_video, extra_audio) = include.variants(&self.token, query, recorded, &mut sources);
-			video.extend(extra_video);
-			audio.extend(extra_audio);
+		for room in room {
+			room.warn("master");
 		}
 		(video, audio, sources)
 	}

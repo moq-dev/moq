@@ -141,7 +141,7 @@ impl Rendition {
 			},
 			false => String::new(),
 		};
-		Ok(Some((super::super::render_media(&snapshot, &init, query), sources)))
+		Ok(Some((super::super::render_media(&snapshot, &init, query)?, sources)))
 	}
 
 	/// Wait until the media playlist is servable, then render it: at least one segment is
