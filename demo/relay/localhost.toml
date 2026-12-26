@@ -47,7 +47,7 @@ public = ""
 # carrying totals.json and bucket.<epoch>.json tracks. See
 # doc/bin/relay/config.md for the field semantics.
 [stats]
-enabled = true
+mode = "full"
 
 # `node` is the suffix that disambiguates per-relay broadcasts in a cluster.
 # It can be multi-segment (e.g. `sjc/1`, `sjc/2`) to nest multiple hosts under

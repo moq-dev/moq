@@ -147,7 +147,7 @@ jobs:
           ```bash
           brew tap moq-dev/tap
           brew install moq-dev/tap/moq-relay
-          brew install moq-dev/tap/moq-cli
+          brew install moq-dev/tap/moq
           brew install moq-dev/tap/moq-gst
           ```
 

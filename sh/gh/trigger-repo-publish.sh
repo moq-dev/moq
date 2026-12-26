@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
 # Trigger the apt-repo and rpm-repo workflows for a given release tag, the
-# moq.sh deploy for a moq-cli tag, the Homebrew formula on the tag, and the
-# winget submission for a moq-cli or moq-relay tag.
+# moq.sh deploy and winget submission for a moq-cli or moq-relay tag, and the
+# Homebrew formula on the tag.
 # Called from each per-binary release workflow after `gh release create`,
 # because release:published events created via GITHUB_TOKEN don't cascade
 # to other workflows automatically.
@@ -26,9 +26,9 @@ gh workflow run apt-repo.yml --ref release -f "tag=$TAG"
 echo "Dispatching rpm-repo.yml on release for tag $TAG..."
 gh workflow run rpm-repo.yml --ref release -f "tag=$TAG"
 
-# moq.sh bakes in the newest moq-cli as its default version. Deploy from
-# `release`, which holds the installer that ships.
-if [[ "$TAG" == moq-cli-v* ]]; then
+# moq.sh bakes in the newest moq-cli and moq-relay as its default versions. Deploy
+# from `release`, which holds the installer that ships.
+if [[ "$TAG" == moq-cli-v* || "$TAG" == moq-relay-v* ]]; then
     echo "Dispatching moq-sh.yml on release..."
     gh workflow run moq-sh.yml --ref release
 fi

@@ -24,6 +24,34 @@ class MoqRelay < Formula
 
   def install
     bin.install "bin/moq-relay"
+
+    # Homebrew keeps an edited copy on upgrade and writes the new one beside it.
+    (buildpath/"relay.toml").write <<~TOML
+      # Starter configuration for `brew services start moq-relay`, for local
+      # development: everyone is granted everything, so keep it on loopback.
+      # To run a public relay, see https://doc.moq.dev/setup/prod.
+
+      [listen]
+      bind = "127.0.0.1:4443"
+
+      [listen.tls]
+      # A self-signed certificate, whose fingerprint browsers fetch over [web.http].
+      generate = ["localhost"]
+
+      [web.http]
+      listen = "127.0.0.1:4443"
+
+      [auth]
+      public = ""
+    TOML
+    (etc/"moq-relay").install "relay.toml"
+  end
+
+  service do
+    run [opt_bin/"moq-relay", etc/"moq-relay/relay.toml"]
+    keep_alive true
+    log_path var/"log/moq-relay.log"
+    error_log_path var/"log/moq-relay.log"
   end
 
   test do

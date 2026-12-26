@@ -27,5 +27,4 @@ Public API: none (binary CLI behavior only). Wire: none.
 ## Related
 
 - [Fail fast on missing moq-relay auth and let web.https share generated TLS certs](/quest/0.22.0/relay-first-run-auth-and-tls.md) - sibling `0.22.0` relay bug fixes
-- [Fix Linux systemd packaging, Let's Encrypt cert access, and non-Nix installer drift](/quest/0.22.0/self-hosting-linux-packaging.md) - sibling self-hosting packaging fixes
 - [Add built-in TLS-ALPN-01 ACME certificate provisioning to standalone moq-relay](/quest/0.22.x/relay-standalone-acme.md) - automated TLS provisioning on UDP/TCP 443

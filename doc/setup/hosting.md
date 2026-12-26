@@ -66,6 +66,8 @@ services:
     ports:
       - "443:443/udp"
       - "443:443/tcp"
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 0 # Let uid 65532 bind port 443.
     volumes:
       - ./relay.toml:/etc/moq/relay.toml:ro
       - ./certs:/etc/moq/certs:ro
@@ -85,6 +87,8 @@ docker compose up -d
 ```
 
 Clients present `demo.jwt` to publish and play under `demo/` ([Verify](/setup/prod#verify)). Only `public.jwk` is mounted into the stack: move `private.jwk` to wherever your backend [mints tokens](/guide/auth).
+
+The `sysctls` entry is `--sysctl net.ipv4.ip_unprivileged_port_start=0` on `docker run` and `podman run`. It applies inside the container: under rootless Docker or Podman, the host also has to let your user publish port 443, with `sudo sysctl net.ipv4.ip_unprivileged_port_start=443` (persisted in `/etc/sysctl.d`).
 
 On the host, allow inbound `443/udp` and `443/tcp`, and raise the UDP buffer limits, which containers can't set for themselves ([Production](/setup/prod#socket-buffers)).
 

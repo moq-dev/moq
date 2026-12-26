@@ -96,5 +96,50 @@ class PackageRenameTest(unittest.TestCase):
                                 )
 
 
+class PackageRelayTest(unittest.TestCase):
+    def test_packages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)
+            rpm_query = ["rpm", "--dbpath", str(scratch / "rpmdb")]
+            subprocess.run([*rpm_query, "--initdb"], check=True)
+            binary = scratch / "binary"
+            binary.write_text("#!/bin/sh\necho packaged\n")
+            binary.chmod(0o755)
+            env = dict(os.environ, VERSION="99.0.0", ARCH="amd64", BINARY_PATH=str(binary))
+            for packager in ("deb", "rpm"):
+                subprocess.run(
+                    [
+                        "bash",
+                        "sh/rs/package-nfpm.sh",
+                        "packaging/moq-relay/nfpm.yaml",
+                        packager,
+                        str(scratch / f"relay.{packager}"),
+                    ],
+                    env=env,
+                    cwd=ROOT,
+                    check=True,
+                )
+            deb, rpm = str(scratch / "relay.deb"), str(scratch / "relay.rpm")
+
+            def output(*command):
+                return subprocess.check_output(command, text=True)
+
+            # The default relay.toml asks moq-auth, which `moq` ships.
+            self.assertEqual(output("dpkg-deb", "--field", deb, "Recommends").strip(), "systemd, moq")
+            self.assertEqual(output(*rpm_query, "-qp", "--recommends", rpm).split(), ["systemd", "moq"])
+
+            # Both create the user the unit runs as.
+            unpacked = scratch / "deb"
+            subprocess.run(["dpkg-deb", "--raw-extract", deb, str(unpacked)], check=True)
+            postinstall = (ROOT / "packaging/moq-relay/postinstall.sh").read_text()
+            self.assertEqual((unpacked / "DEBIAN/postinst").read_text(), postinstall)
+            self.assertIn(postinstall.strip(), output(*rpm_query, "-qp", "--scripts", rpm))
+            sysusers = "/usr/lib/sysusers.d/moq-relay.conf"
+            self.assertIn(sysusers, output(*rpm_query, "-qpl", rpm).splitlines())
+            created = [line.split()[1] for line in (unpacked / sysusers[1:]).read_text().splitlines() if line[0] == "u"]
+            unit = (unpacked / "lib/systemd/system/moq-relay.service").read_text().splitlines()
+            self.assertEqual([f"User={name}" for name in created], [line for line in unit if line.startswith("User=")])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,6 @@
 {
 	// Cloudflare Wrangler configuration for the moq.sh installer worker.
-	// `just infra moq-sh deploy` sets VERSION to the newest moq-cli release.
+	// `just infra moq-sh deploy` sets MOQ_VERSION and RELAY_VERSION to the newest releases.
 	"$schema": "node_modules/wrangler/config-schema.json",
 	"name": "moq-sh",
 	"main": "src/worker.ts",

@@ -1,15 +1,17 @@
 #!/bin/sh
-# Install or upgrade moq from its GitHub release, served at https://moq.sh:
+# Install or upgrade moq or moq-relay from its GitHub release, served at https://moq.sh:
 #
 #   curl -fsSL https://moq.sh | sh
 #   curl -fsSL https://moq.sh | sh -s -- --version 0.14.0 --dir ~/bin
+#   curl -fsSL https://moq.sh | sh -s -- --package moq-relay
 #
 # POSIX sh, so `| sh` works under dash and busybox. Everything runs from the
 # last line, so a download cut off mid-pipe runs nothing.
 set -eu
 
-# moq.sh replaces this with the newest moq-cli release when it deploys.
-DEFAULT_VERSION="@MOQ_VERSION@"
+# moq.sh replaces these with the newest moq-cli and moq-relay releases when it deploys.
+MOQ_VERSION="@MOQ_VERSION@"
+RELAY_VERSION="@RELAY_VERSION@"
 
 # Overridable for tests and mirrors. Plain HTTP would let anyone on the path
 # replace both SHA256SUMS and the archive.
@@ -17,12 +19,14 @@ RELEASES_URL="${MOQ_RELEASES_URL:-https://github.com/moq-dev/moq/releases/downlo
 
 usage() {
     cat <<EOF
-Install or upgrade moq, the MoQ media CLI.
+Install or upgrade moq, the MoQ media CLI, or moq-relay, the relay server.
 
 Usage: curl -fsSL https://moq.sh | sh -s -- [options]
 
 Options:
-  --version <x.y.z>  Install this moq-cli release (default: $DEFAULT_VERSION)
+  --package <name>   Install moq or moq-relay (default: moq)
+  --version <x.y.z>  Install this release of it
+                     (default: moq $MOQ_VERSION, moq-relay $RELAY_VERSION)
   --dir <path>       Install into this directory (default: ~/.local/bin)
   -h, --help         Show this help
 EOF
@@ -57,7 +61,7 @@ detect_target() {
             fi
             case "$arch" in
                 arm64 | aarch64) target=aarch64-apple-darwin ;;
-                *) die "no moq build for macOS on $arch; only Apple silicon is published. Try: cargo install moq-cli" ;;
+                *) die "no $package build for macOS on $arch; only Apple silicon is published. Try: cargo install $crate" ;;
             esac
             ;;
         Linux)
@@ -70,12 +74,15 @@ detect_target() {
                 x86_64 | amd64) target=x86_64-unknown-linux-gnu ;;
                 aarch64 | arm64) target=aarch64-unknown-linux-gnu ;;
                 # Only little-endian (`l`) is published; big-endian ARM reports armv7b.
-                armv7l | armv8l) target=armv7-unknown-linux-gnueabihf ;;
-                *) die "no moq build for Linux on $arch; x86_64, aarch64, and armv7 are published. Try: cargo install moq-cli" ;;
+                armv7l | armv8l)
+                    [ "$package" = moq ] || die "no $package build for 32-bit Linux; x86_64 and aarch64 are published. Try: cargo install $crate"
+                    target=armv7-unknown-linux-gnueabihf
+                    ;;
+                *) die "no $package build for Linux on $arch; x86_64, aarch64, and armv7 (moq only) are published. Try: cargo install $crate" ;;
             esac
             check_glibc
             ;;
-        *) die "no moq build for $os; macOS and Linux are published. On Windows: winget install moq-dev.moq" ;;
+        *) die "no $package build for $os; macOS and Linux are published. On Windows: winget install moq-dev.$package" ;;
     esac
 }
 
@@ -84,7 +91,7 @@ check_glibc() {
     glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null || true)
     case "$glibc" in
         "glibc "*) glibc=${glibc#glibc } ;;
-        *) die "moq needs glibc 2.34 or newer, and this system has no glibc (musl?). Try: cargo install moq-cli, or docker run moqdev/moq" ;;
+        *) die "$package needs glibc 2.34 or newer, and this system has no glibc (musl?). Try: cargo install $crate, or docker run moqdev/$package" ;;
     esac
     major=${glibc%%.*}
     minor=${glibc#*.}
@@ -93,20 +100,24 @@ check_glibc() {
         *[!0-9.]* | .* | *.) die "cannot parse glibc version '$glibc'" ;;
     esac
     if [ "$major" -lt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -lt 34 ]; }; then
-        die "moq needs glibc 2.34 or newer; this system has $glibc. Try: cargo install moq-cli, or docker run moqdev/moq"
+        die "$package needs glibc 2.34 or newer; this system has $glibc. Try: cargo install $crate, or docker run moqdev/$package"
     fi
 }
 
 main() {
-    version=$DEFAULT_VERSION
-    explicit=
+    package=moq
+    version=
     dir=
     while [ $# -gt 0 ]; do
         case "$1" in
+            --package)
+                [ $# -ge 2 ] || die "--package needs a value"
+                package=$2
+                shift 2
+                ;;
             --version)
-                [ $# -ge 2 ] || die "--version needs a value"
+                [ -n "${2:-}" ] || die "--version needs a value"
                 version=$2
-                explicit=1
                 shift 2
                 ;;
             --dir)
@@ -122,15 +133,23 @@ main() {
         esac
     done
 
+    # The moq binary is released as the moq-cli crate.
+    case "$package" in
+        moq) crate=moq-cli default=$MOQ_VERSION ;;
+        moq-relay) crate=moq-relay default=$RELAY_VERSION ;;
+        *) die "unknown package '$package'; expected moq or moq-relay" ;;
+    esac
+
     if [ -z "$dir" ]; then
         [ -n "${HOME:-}" ] || die "HOME is not set; pass --dir"
         dir="$HOME/.local/bin"
     fi
 
-    if ! valid_version "$version"; then
-        [ -n "$explicit" ] || die "this copy of the installer has no default version; pass --version x.y.z"
-        die "invalid version '$version'; expected x.y.z, such as 0.14.0"
+    if [ -z "$version" ]; then
+        valid_version "$default" || die "this copy of the installer has no default version; pass --version x.y.z"
+        version=$default
     fi
+    valid_version "$version" || die "invalid version '$version'; expected x.y.z, such as 0.14.0"
 
     case "$RELEASES_URL" in
         https://* | file://*) ;;
@@ -153,9 +172,9 @@ main() {
         unset CDPATH
         cd "$dir" && pwd
     )
-    dest="$dir/moq"
+    dest="$dir/$package"
     if [ -L "$dest" ]; then
-        die "$dest is a symlink, probably from a package manager; upgrade moq there or pass --dir"
+        die "$dest is a symlink, probably from a package manager; upgrade $package there or pass --dir"
     fi
     if [ -e "$dest" ] && [ ! -f "$dest" ]; then
         die "$dest exists and is not a file"
@@ -168,13 +187,13 @@ main() {
     trap 'exit 143' TERM
     tmp=$(mktemp -d)
 
-    tag="moq-cli-v$version"
+    tag="$crate-v$version"
     asset="$tag-$target.tar.gz"
     base="$RELEASES_URL/$tag"
 
-    say "downloading moq $version for $target"
+    say "downloading $package $version for $target"
     curl -fsSL --proto-redir =https "$base/SHA256SUMS" -o "$tmp/SHA256SUMS" ||
-        die "moq-cli $version not found; see https://github.com/moq-dev/moq/releases"
+        die "$crate $version not found; see https://github.com/moq-dev/moq/releases"
     expected=$(awk -v f="$asset" '$2 == f { print $1 }' "$tmp/SHA256SUMS")
     [ -n "$expected" ] || die "release $tag has no $asset"
     curl -fsSL --proto-redir =https "$base/$asset" -o "$tmp/$asset" || die "cannot download $base/$asset"
@@ -182,20 +201,20 @@ main() {
     [ "$actual" = "$expected" ] || die "checksum mismatch for $asset; refusing to install it"
 
     tar -xzf "$tmp/$asset" -C "$tmp" || die "cannot extract $asset"
-    bin="$tmp/$tag-$target/bin/moq"
-    [ -f "$bin" ] || die "$asset has no bin/moq"
+    bin="$tmp/$tag-$target/bin/$package"
+    [ -f "$bin" ] || die "$asset has no bin/$package"
 
     # Stage beside the destination so the rename is atomic, and run it first:
     # any failure leaves the previous binary untouched.
     staged=$(mktemp "$dir/.moq.XXXXXX" 2>/dev/null) || die "cannot write to $dir"
     cp "$bin" "$staged" || die "cannot write to $dir"
     chmod 755 "$staged"
-    installed=$("$staged" --version) || die "moq $version fails to run on this host; keeping the existing install"
+    installed=$("$staged" --version) || die "$package $version fails to run on this host; keeping the existing install"
     mv -f "$staged" "$dest" || die "cannot replace $dest"
     staged=
     say "installed $installed to $dest"
 
-    found=$(command -v moq || true)
+    found=$(command -v "$package" || true)
     if [ "$found" != "$dest" ]; then
         case ":${PATH:-}:" in
             *":$dir:"*) say "warning: $found comes first on PATH and runs instead" ;;

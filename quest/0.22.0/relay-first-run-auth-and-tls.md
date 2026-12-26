@@ -25,6 +25,5 @@ Public API: none (binary CLI/config behavior only; `moq_relay::Relay::load` embe
 
 ## Related
 
-- [Fix Linux systemd packaging, Let's Encrypt cert access, and non-Nix installer drift](/quest/0.22.0/self-hosting-linux-packaging.md) - sibling `0.22.0` self-hosting fixes
 - [Add WebSocket/TLS support to moq --listen and a built-in moq-relay healthcheck](/quest/0.22.x/cli-listen-ws-and-relay-healthcheck.md) - additive `moq --listen` and Docker healthcheck features
 - [Expose structured connection state and bounded fault ring-buffer handle on js/net Connection](/quest/0.22.x/js-net-connection-diagnostics.md) - surfaces browser transport/fallback failure details

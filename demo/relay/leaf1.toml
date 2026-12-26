@@ -50,5 +50,5 @@ public = ""
 # url = "http://127.0.0.1:4440/"
 
 [stats]
-enabled = true
+mode = "full"
 node = "local/leaf1"

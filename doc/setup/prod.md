@@ -7,8 +7,8 @@ description: Run moq-relay publicly with TLS, authentication, Linux tuning, and 
 
 A public relay needs (see [Hosting & proxies](/setup/hosting) for Docker/Kubernetes, reverse proxy pitfalls, and local dev TLS):
 
-1. A stable hostname with **UDP** forwarded for QUIC/WebTransport (and **TCP** if enabling HTTPS or the WebSocket fallback).
-2. A publicly trusted TLS certificate (e.g. certbot or cert-manager); `moq-relay` reloads cert files automatically on renewal.
+1. A stable hostname with **UDP** forwarded for QUIC/WebTransport and **TCP** for HTTPS and the WebSocket fallback, both on port 443.
+2. A publicly trusted TLS certificate (e.g. Certbot or cert-manager); `moq-relay` reloads cert files automatically on renewal.
 3. Explicit [authentication](/guide/auth) (never leave `public = ""` in production).
 4. `[internal]` (`/metrics`, `/nodes`, `/sessions`) bound to loopback or a private network.
 5. Tuned Linux UDP buffers and transmit queues (below).
@@ -18,14 +18,12 @@ A public relay needs (see [Hosting & proxies](/setup/hosting) for Docker/Kuberne
 bind = "[::]:443"
 
 [listen.tls]
-cert = "/etc/letsencrypt/live/relay.example.com/fullchain.pem"
-key = "/etc/letsencrypt/live/relay.example.com/privkey.pem"
+cert = "/var/lib/moq-relay/cert.pem"
+key = "/var/lib/moq-relay/key.pem"
 
-# HTTPS and WebSocket fallback on TCP
+# HTTPS and WebSocket fallback on TCP, with the same certificate
 [web.https]
 listen = "[::]:443"
-cert = "/etc/letsencrypt/live/relay.example.com/fullchain.pem"
-key = "/etc/letsencrypt/live/relay.example.com/privkey.pem"
 
 [auth]
 url = "http://127.0.0.1:4440/"
@@ -34,7 +32,11 @@ url = "http://127.0.0.1:4440/"
 listen = "127.0.0.1:9101"
 ```
 
-Supervise the reference auth server alongside the relay:
+Don't drop `[web.https]`: Safari, iOS, and Firefox before 153 reach the relay only through the WebSocket fallback on TCP 443.
+
+Only root can read `/etc/letsencrypt/live`, and the packaged service runs as the `moq-relay` user, so have a [Certbot deploy hook](/setup/install#running-moq-relay-as-a-systemd-service) copy each renewal to `/var/lib/moq-relay`.
+
+Supervise the reference auth server alongside the relay (the `moq` package's `moq-auth` service does):
 
 ```bash
 moq auth serve --key /etc/moq/public.jwk
@@ -47,7 +49,7 @@ See [Configuration](/bin/relay/config) for every option.
 `moq-relay` requests 8 MiB UDP socket buffers. Raise the Linux kernel limits:
 
 ```bash
-printf 'net.core.rmem_max = 8388608\nnet.core.wmem_max = 8388608\n' | sudo tee /etc/sysctl.d/60-moq.conf
+printf 'net.core.rmem_max = 8388608\nnet.core.wmem_max = 8388608\n' | sudo tee /etc/sysctl.d/99-moq-relay.conf
 sudo sysctl --system
 ```
 
@@ -63,7 +65,7 @@ for map in /sys/class/net/eth0/queues/tx-*/xps_cpus; do echo 0 | sudo tee "$map"
 
 On Linux, enable zero-downtime restarts ([`[handoff]`](/bin/relay/config#handoff)) so the new relay inherits the listening sockets and serves new sessions while the old process drains existing ones:
 
-1. Set `[runtime] workers` to `"auto"` or a count in `relay.toml`, since handoff refuses the default `"shared"`. Create a persistent system user so both processes share one UID: `sudo useradd --system --no-create-home moq-relay`.
+1. Set `[runtime] workers` to `"auto"` or a count in `relay.toml`, since handoff refuses the default `"shared"`.
 2. Install the packaged systemd drop-in (`/usr/share/moq-relay/handoff.conf`):
 
 ```bash

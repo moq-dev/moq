@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn a_server_answer_can_be_created_and_dropped_without_a_runtime() {
 	let client = moq_auth::Client::new("http://127.0.0.1:1/".parse().unwrap(), None).unwrap();
-	let auth = Auth::new("test", Decider::Server(client));
+	let auth = Auth::new("test", Decider::Server { client, packaged: None });
 	let answer = auth.submit(auth.request(moq_auth::Transport::Http, "/"), None).unwrap();
 	drop(answer);
 }
@@ -14,7 +14,8 @@ async fn dropping_an_admission_cancels_the_http_exchange() {
 
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
-	let auth = Auth::new("test", Decider::Server(moq_auth::Client::new(url, None).unwrap()));
+	let client = moq_auth::Client::new(url, None).unwrap();
+	let auth = Auth::new("test", Decider::Server { client, packaged: None });
 	// Through `Auth::admit`, so detaching the answer anywhere on that path fails here.
 	let mut admission = Box::pin(auth.admit(auth.request(moq_auth::Transport::Http, "/")));
 	let (mut socket, _) = tokio::select! {
@@ -38,6 +39,57 @@ async fn dropping_an_admission_cancels_the_http_exchange() {
 			Err(err) => panic!("reading the cancelled request: {err}"),
 		}
 	}
+}
+
+/// Only the default loopback address gets the hint for the packaged auth server.
+#[test]
+fn the_packaged_auth_server_is_known_by_its_address() {
+	for (url, packaged) in [
+		("http://127.0.0.1:4440/", true),
+		("http://localhost:4440/", true),
+		("http://[::1]:4440/", true),
+		("http://127.0.0.1:4441/", false),
+		("https://auth.example.com:4440/", false),
+		("unix:///run/moq/auth.sock", false),
+	] {
+		let url = url.parse().unwrap();
+		assert_eq!(packaged::Server::new(&url).is_some(), packaged, "{url}");
+	}
+}
+
+/// A relay started before its auth server says how to start one, once however many
+/// sessions it refuses, and stays quiet about a server that is up but failing.
+#[tokio::test]
+async fn an_absent_auth_server_is_hinted_once() {
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+	kio::clock::host_time();
+
+	let logs = crate::connection::logs::Logs::default();
+	let _capture = logs.capture();
+	let hints = || logs.text().matches("systemctl enable --now moq-auth").count();
+
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let addr = listener.local_addr().unwrap();
+	let client = moq_auth::Client::new(format!("http://{addr}/").parse().unwrap(), None).unwrap();
+	let packaged = Some(Arc::new(packaged::Server::at(vec![addr])));
+	let auth = Auth::new("test", Decider::Server { client, packaged });
+	let admit = || auth.admit(auth.request(moq_auth::Transport::Http, "/"));
+
+	let failing = async {
+		let (mut socket, _) = listener.accept().await.unwrap();
+		assert_ne!(socket.read(&mut [0; 1024]).await.unwrap(), 0);
+		let reply = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+		socket.write_all(reply).await.unwrap();
+	};
+	let (refused, ()) = tokio::join!(admit(), failing);
+	assert!(matches!(refused, Err(Error::Unavailable(_))));
+	assert_eq!(hints(), 0, "{}", logs.text());
+
+	drop(listener);
+	for _ in 0..3 {
+		assert!(matches!(admit().await, Err(Error::Unavailable(_))));
+	}
+	assert_eq!(hints(), 1, "{}", logs.text());
 }
 
 fn submit_embedded(auth: &Auth, path: &str) -> Answer {

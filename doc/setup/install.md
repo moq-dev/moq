@@ -12,7 +12,7 @@ description: Install moq-relay, moq, and the OBS and GStreamer plugins on Linux,
 | GStreamer plugin | `moqsink`, `moqsrc` | [GStreamer](/bin/gstreamer) elements |
 | OBS plugin | OBS plugin archive | [OBS Studio](/bin/obs) service and source |
 
-## macOS and Linux (`moq` CLI)
+## macOS and Linux
 
 Install the latest `moq` binary into `~/.local/bin` (macOS Apple Silicon and Linux x86_64/aarch64/armv7, glibc 2.34+):
 
@@ -20,7 +20,7 @@ Install the latest `moq` binary into `~/.local/bin` (macOS Apple Silicon and Lin
 curl -fsSL https://moq.sh | sh
 ```
 
-Pass `--version X.Y.Z` or `--dir ~/bin` after `sh -s --` to pin a version or change destination. Run again to upgrade; delete `~/.local/bin/moq` to uninstall.
+Pass `--version X.Y.Z` or `--dir ~/bin` after `sh -s --` to pin a version or change destination, or `--package moq-relay` to install the relay instead (not on armv7). Run again to upgrade; delete the binary from `~/.local/bin` to uninstall.
 
 ## Cross-platform
 
@@ -43,7 +43,9 @@ docker run -p 4443:4443/udp -p 4443:4443/tcp -v "$PWD/relay.toml:/app/relay.toml
 docker run -i moqdev/moq --help
 ```
 
-Static release binaries and provenance attestations (`gh attestation verify`) are attached to every [GitHub release](https://github.com/moq-dev/moq/releases).
+`brew services start moq-relay` runs a development relay on loopback, configured by `moq-relay/relay.toml` in `$(brew --prefix)/etc`.
+
+Release binaries (dynamically linked on Linux, needing glibc 2.34+) and provenance attestations (`gh attestation verify`) are attached to every [GitHub release](https://github.com/moq-dev/moq/releases).
 
 ## Debian and Ubuntu
 
@@ -67,15 +69,24 @@ sudo dnf install moq-relay moq gstreamer1-moq
 
 ### Running `moq-relay` as a systemd service
 
-The `.deb` and `.rpm` packages install a systemd unit reading `/etc/moq-relay/relay.toml` with `CAP_NET_BIND_SERVICE` (so port 443 works without root), and one for its [auth server](/bin/relay/auth) in the `moq` package. Neither starts on its own. Install your certificate and key, then enable both:
+The `.deb` and `.rpm` packages install a systemd unit that reads `/etc/moq-relay/relay.toml` and runs as the `moq-relay` user, able to bind port 443. The `moq` package, installed alongside by default, has one for the [auth server](/bin/relay/auth). Neither starts on its own.
+
+The certificate and key go in `/var/lib/moq-relay`, readable by that user. With Certbot, a deploy hook copies them there now and on every renewal, which the relay picks up without a restart:
 
 ```bash
-sudo mkdir -p /var/lib/moq-relay
-sudo cp fullchain.pem /var/lib/moq-relay/cert.pem
-sudo cp privkey.pem /var/lib/moq-relay/key.pem
+sudo certbot certonly --standalone -d relay.example.com --deploy-hook '
+  install -o moq-relay -g moq-relay -m 600 "$RENEWED_LINEAGE/privkey.pem" /var/lib/moq-relay/key.pem &&
+  install -o moq-relay -g moq-relay -m 644 "$RENEWED_LINEAGE/fullchain.pem" /var/lib/moq-relay/cert.pem'
+```
+
+For a certificate from elsewhere, run the same two `install` commands on your own files. Then raise the [UDP buffer limits](/setup/prod#socket-buffers) and enable both services:
+
+```bash
 sudo systemctl enable --now moq-auth moq-relay
 sudo journalctl -u moq-auth -u moq-relay -f
 ```
+
+Older packages had no permanent `moq-relay` user. After upgrading from one, run `sudo systemctl restart moq-relay`: a relay left running cannot read renewed certificates.
 
 `moq-auth` mints a signing key on its first start and admits only sessions with a token signed by it:
 

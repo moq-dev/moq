@@ -7,7 +7,7 @@ infrastructure.
 | ----------- | --------------- | --------------- | --------------------------------------- |
 | `infra/apt` | `apt.moq.dev`   | `apt-moq-dev`   | Debian/Ubuntu package repository        |
 | `infra/rpm` | `rpm.moq.dev`   | `rpm-moq-dev`   | Fedora/RHEL package repository          |
-| `infra/moq-sh` | `moq.sh`     |                 | The `moq` installer script              |
+| `infra/moq-sh` | `moq.sh`     |                 | The `moq` and `moq-relay` installer     |
 | `infra/mbx` |                 | `mbx-moq-dev` (B2) | Retired Rust build cache; CI uses Kixel Quest's shared one |
 | `infra/nix` | `nix.moq.dev`   | `nix-moq-dev`, `nix-ci-moq-dev` (B2) | Nix binary cache   |
 | `infra/corpus` | `corpus.moq.dev` | `corpus-moq-dev`, `corpus-private-moq-dev` | Video-quality corpus |
@@ -43,7 +43,8 @@ Each recipe runs `bun install` and `bun wrangler deploy`. The
 the DNS record on first deploy.
 
 moq.sh also deploys from CI (`.github/workflows/moq-sh.yml`): on a push to
-`release` that touches `infra/moq-sh/`, and after every `moq-cli` release.
+`release` that touches `infra/moq-sh/`, and after every `moq-cli` or
+`moq-relay` release.
 Its `CLOUDFLARE_API_TOKEN` secret holds account Workers Scripts Write and
 Account Settings Read, plus Workers Routes Write on the `moq.sh` zone, which
 `wrangler deploy` needs to check the custom domain on every deploy. That can

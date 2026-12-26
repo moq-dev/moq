@@ -6,6 +6,7 @@
 mod caps;
 mod issue;
 mod metadata;
+mod packaged;
 mod refresh;
 
 pub use caps::Limits;
@@ -167,7 +168,10 @@ impl Config {
 			(Some(url), _) => {
 				let tls = tls.build()?;
 				let tls = crate::http_client::server_tls(&tls, &self.root)?;
-				Decider::Server(moq_auth::Client::new(url.clone(), Some(tls))?)
+				Decider::Server {
+					client: moq_auth::Client::new(url.clone(), Some(tls))?,
+					packaged: packaged::Server::new(url).map(Arc::new),
+				}
 			}
 			(None, Some(grant)) => Decider::Public(Arc::new(
 				moq_auth::Claims::default()
@@ -916,7 +920,11 @@ pub(crate) async fn hold<T>(mut lease: Lease, work: impl std::future::Future<Out
 enum Decider {
 	/// The embedding process, through [`Admissions`].
 	Embedded(Arc<Submitter>),
-	Server(moq_auth::Client),
+	Server {
+		client: moq_auth::Client,
+		/// Set when the URL names the address the packaged auth server listens on.
+		packaged: Option<Arc<packaged::Server>>,
+	},
 	/// The public rules, as a token with an empty root.
 	Public(Arc<moq_auth::Claims>),
 	Refuse,
@@ -945,19 +953,25 @@ impl Decider {
 						.map_err(|_| Error::Unavailable("the admission went unanswered".into()))?
 				}))
 			}
-			Self::Server(client) => {
+			Self::Server { client, packaged } => {
 				let client = client.clone();
+				let packaged = packaged.clone();
 				// The waiter owns the request, so dropping its answer cancels the HTTP
 				// exchange and a panic unwinds only the session being admitted.
 				Ok(Box::pin(async move {
-					Ok(match connection {
+					let answered = match connection {
 						Some(connection) => {
 							// An attachment always carries the token it attaches.
 							let token = request.token.ok_or(Error::Refused(Default::default()))?;
-							client.attach(&connection, token).await?
+							client.attach(&connection, token).await
 						}
-						None => client.connect(request).await?,
-					})
+						None => client.connect(request).await,
+					}
+					.map_err(Error::from);
+					if let (Err(Error::Unavailable(_)), Some(packaged)) = (&answered, packaged) {
+						packaged.hint().await;
+					}
+					answered
 				}))
 			}
 			// Nothing here can verify a token, so one is refused rather than ignored:
@@ -1084,7 +1098,7 @@ impl Auth {
 	/// Scope trace headers to this read and its lease, even on a shared HTTP connection.
 	pub(crate) async fn admit_http(&self, request: Request, headers: &http::HeaderMap) -> Result<Lease, Error> {
 		let mut auth = self.clone();
-		if let Decider::Server(client) = &mut auth.decider {
+		if let Decider::Server { client, .. } = &mut auth.decider {
 			let mut parents = headers.get_all("traceparent").iter();
 			let parent = parents.next().and_then(|value| value.to_str().ok());
 			let parent = parent.filter(|_| parents.next().is_none());

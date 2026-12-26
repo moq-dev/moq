@@ -12,8 +12,12 @@ bind = "[::]:443"
 
 [listen.tls]
 # Provide real certificates from Let's Encrypt or your CA of choice.
-# The default paths below are owned by the moq-relay service (DynamicUser)
-# via StateDirectory; drop your cert/key in /var/lib/moq-relay/.
+# The service runs as the moq-relay user, which must be able to read both files:
+#
+#   install -o moq-relay -g moq-relay -m 600 privkey.pem /var/lib/moq-relay/key.pem
+#
+# Replacing them, as a certbot deploy hook does, reloads them without a restart.
+# See https://doc.moq.dev/setup/install.
 cert = "/var/lib/moq-relay/cert.pem"
 key = "/var/lib/moq-relay/key.pem"
 
