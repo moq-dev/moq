@@ -205,17 +205,22 @@ impl Republish {
 		let Some(published) = self.published.upgrade() else {
 			return;
 		};
-		let (ranges, placed, revision) = {
+		let (ranges, placed, session, revision) = {
 			let current = preferences.read();
 			let placed = placed_of(&current, current.ranges().map(|(key, _)| key));
-			(current.ranges().collect::<Vec<_>>(), placed, current.revision)
+			(
+				current.ranges().collect::<Vec<_>>(),
+				placed,
+				current.session,
+				current.revision,
+			)
 		};
 		if published.read().revision >= revision {
 			return;
 		}
 		let state = self.state.read();
 		let placed = |key: u64| placed.get(&key).copied();
-		let window = Window::keyed_placed(ranges, placed, state.latest_live(), &*state);
+		let window = Window::keyed_placed(ranges, placed, session, state.latest_live(), &*state);
 		drop(state);
 		if let Ok(mut current) = published.write()
 			&& current.revision < revision
@@ -2302,10 +2307,12 @@ impl Subscriber {
 	pub(in super::super) fn resolve_ranges(&self, subscription: &Subscription) -> Vec<Option<Resolved>> {
 		match &self.inner {
 			Inner::Plain(cursor) => {
+				// Released first: the preferences lock is only ever taken before the track's.
+				let session = cursor.subscription.read().session;
 				let state = cursor.state.read();
 				let ranges = (0..).zip(subscription.ranges.iter().copied());
 				let placed = |key| subscription.placed.get(&key).copied();
-				Window::keyed_placed(ranges, placed, state.latest_live(), &*state).resolved()
+				Window::keyed_placed(ranges, placed, session, state.latest_live(), &*state).resolved()
 			}
 			Inner::Resume(..) => Vec::new(),
 		}

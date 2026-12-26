@@ -71,6 +71,8 @@ class Keys implements Holdings {
 	dropped = 0n;
 	// Undefined for every group held.
 	back?: Reach;
+	// Where a finite live join's cutoff falls, if a handler can look it up.
+	cutoffAt?: bigint;
 	// Whether an upstream has yet to say which group is the latest.
 	awaits = false;
 
@@ -103,6 +105,10 @@ class Keys implements Holdings {
 
 	reach(): Reach {
 		return this.back ?? { held: "oldest" };
+	}
+
+	cutoff(): bigint | undefined {
+		return this.cutoffAt;
 	}
 
 	awaitsLatest(): boolean {
@@ -220,6 +226,14 @@ describe("Window", () => {
 			const latest = new Window([{ start: { live: { min, max: Duration.ZERO } } }], 99n, held);
 			expect(covered(latest, [0n, 33n, 66n, 99n])).toEqual([99n]);
 		}
+	});
+
+	test("a finite live join uses a local time cutoff for history", () => {
+		const held = new Keys([0n, 90_000n]);
+		held.looks = true;
+		held.cutoffAt = 70_000n;
+		const window = new Window([live(30_000)], 100_000n, held);
+		expect(window.lookups()).toEqual([{ time: 70_000n, floor: 1n }]);
 	});
 
 	// On a copy whose upstream says how far back it reaches, a live join starts at the oldest group it

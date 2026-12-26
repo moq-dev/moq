@@ -1557,7 +1557,7 @@ fn rejudge_splits_multi_range_budgets_and_respects_withdrawable() {
 		0 => Some(0),
 		_ => Some(5),
 	};
-	let budget = Window::keyed_placed(ranges, placed, Some(9), &Unheld).budget();
+	let budget = Window::keyed_placed(ranges, placed, false, Some(9), &Unheld).budget();
 
 	let mut record = Record::default();
 	record.tell(0..1, Report::Final);

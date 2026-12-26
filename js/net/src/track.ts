@@ -5982,21 +5982,14 @@ export class Subscriber {
 	// {@link #drift} against every group below the exclusive `end`, or every one without it.
 	#driftBelow(end: bigint | undefined): Drift {
 		const timeline = this.#state.timeline;
-		let presentation: Drift["presentation"];
 		const info = this.#state.info.peek();
 		// The edge wants the newest content that exists, so it takes the newest stamped group's
 		// latest frame: walk back from the cap to the first one. A scale-less track has none, so it
 		// walks nothing.
 		const scaleless = info !== undefined && info.timescale == null;
 		const top = scaleless ? 0 : end === undefined ? timeline.length : lowerBound(timeline, end);
-		for (let i = top - 1; i >= 0; i--) {
-			const group = timeline[i];
-			if (failedGroup(group)) continue;
-			const timestamp = hooks.groupLatest(group);
-			if (timestamp === undefined) continue;
-			presentation = { key: group.start, at: timestamp.asMillis() };
-			break;
-		}
+		const newest = this.#newest(top);
+		let presentation: Drift["presentation"] = newest && { key: newest.key, at: newest.latest.asMillis() };
 		// A cold copy filled oldest first holds nothing near the edge its upstream already named.
 		const held = presentation?.key;
 		const reported = this.#reportedEdge(end);
@@ -6012,6 +6005,18 @@ export class Subscriber {
 			held,
 			end,
 		};
+	}
+
+	// The newest stamped group among the first `count` held, and its latest frame's timestamp.
+	#newest(count: number): { key: bigint; latest: Timestamp } | undefined {
+		const timeline = this.#state.timeline;
+		for (let i = count - 1; i >= 0; i--) {
+			const group = timeline[i];
+			if (failedGroup(group)) continue;
+			const latest = hooks.groupLatest(group);
+			if (latest !== undefined) return { key: group.start, latest };
+		}
+		return undefined;
 	}
 
 	// The largest group below `end` that a received copy's upstream reported, starting at its key,
@@ -7202,6 +7207,31 @@ export class Subscriber {
 			complete: () => state.closed.peek() !== undefined,
 			// A received copy's handler is its session, which fetches by group alone.
 			looksUp: () => !receivedCopy(producer) && fillsOf(producer).serving,
+			cutoff: (latest, budget) => {
+				const info = state.info.peek();
+				const scale = info?.timescale;
+				if (
+					// A session's peer reads where its live join starts as the oldest group, whatever max its
+					// later readers ask.
+					this.#session ||
+					scale == null ||
+					!holdings.looksUp?.() ||
+					anchors.atKeys ||
+					state.dropsAnchors.peek() ||
+					budget >= NO_MAX_DELAY
+				)
+					return undefined;
+				// The edge expiry judged by as the join was made, wherever a range ends: the newest frame
+				// presented through the latest group then, so an aborted or empty one moves neither, nor does
+				// what landed before the join first reads. With none held, where the latest starts.
+				const newest = this.#newest(lowerBound(this.#state.timeline, latest + 1n))?.latest;
+				const edge = newest === undefined ? latest : BigInt(Math.floor(newest.as(scale)));
+				// Never past the track's max age, which clamps every budget. Rounded up, so the group right at
+				// the budget is looked up too.
+				const max = Math.min(budget, info?.maxAge?.asMillis() ?? budget);
+				const ticks = BigInt(Math.ceil((max * scale) / 1000));
+				return edge > ticks ? edge - ticks : 0n;
+			},
 			// A lite-07 copy holds only the groups its feed brought, so its upstream says which is the
 			// oldest, and it reaches back over what it holds only once nothing more can say.
 			reach: (end) => {
@@ -7222,6 +7252,8 @@ export class Subscriber {
 				return tailAsks(producer).length > 0;
 			},
 			neverProduced: (start, end) => drops.skipsCover(start, end),
+			gone: (start, end) => start >= end || (drops.goneAt(start)?.end ?? start) >= end,
+			lastStart: (time) => keys[keyIndex(keys, time + 1n) - 1],
 		};
 		return holdings;
 	}
@@ -7282,8 +7314,9 @@ export class Subscriber {
 	}
 
 	// Ask a fill for the group containing each time start the window can't resolve from the cache,
-	// once, and take in the answers. A refused one fails the reads until the ranges change. Returns
-	// whether the groups in range moved. Mirrors the Rust `Cursor::look_up`.
+	// once, and take in the answers. A refused one fails the reads until the ranges change, but for a live
+	// join, which starts by the groups held instead, as it does once its budget gives up on the answer.
+	// Returns whether the groups in range moved. Mirrors the Rust `Cursor::look_up`.
 	#lookUp(): boolean {
 		if (this.#refusal || this.#left) return false;
 		let moved = false;
@@ -7294,6 +7327,13 @@ export class Subscriber {
 			again = pass.again;
 		}
 		return moved;
+	}
+
+	// Whether a live join of `budget` milliseconds gives up on what contains `time`, within the track's
+	// max age, which clamps every budget.
+	#lapsed(time: bigint, budget: number): boolean {
+		const drift = this.#drift();
+		return this.#staleAt(time, { ...drift, budget: Budget.uniform(budget).clamped(drift.bound) }, true);
 	}
 
 	// One pass of `#lookUp`, which says whether the window looks up a time again.
@@ -7328,6 +7368,23 @@ export class Subscriber {
 				const answer =
 					stage.lookup?.answer() ?? (this.#finalKey() === 0n ? { kind: "dropped" as const } : undefined);
 				if (answer === undefined && stage.lookup && !stage.lookup.done()) {
+					// The group a live join waits for is stale once the cutoff itself is, answered or not, as
+					// one an ordered read waits on is. It needs no answer once the groups held place it,
+					// whoever wrote them.
+					const budget = this.#window.joining(time);
+					if (
+						budget !== undefined &&
+						(this.#window.joined(time, this.#holdings()) || this.#lapsed(time, budget)) &&
+						this.#window.found(time, { kind: "gaveUp" }, this.#holdings())
+					) {
+						moved = true;
+						// A time start may still wait on it.
+						if (!this.#window.lookups().some((want) => want.time === time)) {
+							this.#lookups.splice(this.#lookups.indexOf(lookup), 1);
+							leaveLook(stage);
+							continue;
+						}
+					}
 					// A fill's group needs its own probe, even when already in the cache.
 					if (!producer || lookup.floor !== 0n) continue;
 					const keys = keysOf(producer);
@@ -7339,6 +7396,17 @@ export class Subscriber {
 					this.#lookups.splice(this.#lookups.indexOf(lookup), 1);
 					leaveLook(stage);
 					continue;
+				}
+				// A live join starts at the group answered, or the one below the floor, wherever that ends.
+				const join =
+					answer?.kind === "group" ? answer.group : answer?.kind === "dropped" ? stage.below?.key : undefined;
+				if (join !== undefined && this.#window.found(time, { kind: "join", group: join }, this.#holdings())) {
+					moved = true;
+					if (!this.#window.lookups().some((want) => want.time === time)) {
+						this.#lookups.splice(this.#lookups.indexOf(lookup), 1);
+						leaveLook(stage);
+						continue;
+					}
 				}
 				stage.lookup?.leave();
 				// A group answered below the time, or the one below a floor no group starts from, may end
@@ -7365,8 +7433,10 @@ export class Subscriber {
 			leaveLook(lookup.stage);
 			// Refused, or the group placing it aborted first: where the time falls is unknown, so the
 			// reads fail rather than guess from the cache. The ranges resolve afresh once they change,
-			// asking again.
+			// asking again. A live join named no time to serve exactly, so it reads on.
 			if (start instanceof Error) {
+				if (this.#window.found(time, { kind: "gaveUp" }, this.#holdings())) moved = true;
+				if (!this.#window.lookups().some((want) => want.time === time)) continue;
 				this.#refusal = start;
 				return { moved: true, again: false };
 			}
@@ -8537,8 +8607,14 @@ export class Subscriber {
 			return subscriber;
 		};
 		hooks.serves = (subscriber) => {
+			// Its live joins may have been placed as a local reader's: see the `cutoff` of its holdings.
+			const max = subscriber.#resume ? undefined : subscriber.#window.liveBudget();
+			const latest = max === undefined ? undefined : subscriber.#latestGroup();
+			const cut =
+				max !== undefined && latest !== undefined && subscriber.#holdings().cutoff?.(latest, max) !== undefined;
 			subscriber.#session = true;
 			subscriber.#joined = undefined;
+			if (cut) subscriber.#resolve();
 			subscriber.#resume?.serves();
 			return hooks.parked(subscriber);
 		};
@@ -10077,8 +10153,9 @@ export class Subscriber {
 		if (this.#state.waitingOrdered)
 			dispose.push(this.#state.timelineChanged.changed(fn), this.#wall.revision.changed(fn));
 		// A bounded window ends once the feed stops owing its last hole, which only time decides,
-		// and a fill's hole stops holding a read once the budget convicts it.
-		else if (this.#window.end() !== undefined || this.#fillWait) dispose.push(this.#wall.revision.changed(fn));
+		// and a fill's hole stops holding a read once the budget convicts it, as a live join's lookup does.
+		else if (this.#window.end() !== undefined || this.#window.joins || this.#fillWait)
+			dispose.push(this.#wall.revision.changed(fn));
 		return () => {
 			for (const close of dispose) close();
 		};

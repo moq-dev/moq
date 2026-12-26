@@ -338,6 +338,34 @@ impl Holdings for TrackState {
 		}
 	}
 
+	fn cutoff(&self, latest: u64, budget: Duration) -> Option<u64> {
+		let scale = self.timescale()?;
+		if !self.looks_up()
+			|| self.data.upstream.starts_at_keys
+			|| self.data.upstream.anchors == Anchors::Refused
+			|| budget == Duration::MAX
+		{
+			return None;
+		}
+		// Never past the track's max age, which clamps every budget.
+		let budget = self.max_age_bound().map_or(budget, |bound| bound.min(budget));
+		// The edge expiry judged by as the join was made, wherever a range ends: the newest frame
+		// presented through the latest group then, so an aborted or empty one moves neither, nor
+		// does what landed before the join first reads. With none held, where the latest starts.
+		let through = Servable {
+			end: latest.checked_add(1),
+		};
+		let edge = (self.live_edge(&through))
+			.and_then(|edge| edge.timestamp.convert(scale).ok())
+			.map_or(latest, |newest| newest.value());
+		// Rounded up, so the group right at the budget is looked up too.
+		let ticks = budget
+			.as_nanos()
+			.saturating_mul(scale.as_u64().into())
+			.div_ceil(1_000_000_000);
+		Some(edge.saturating_sub(ticks.try_into().unwrap_or(u64::MAX)))
+	}
+
 	/// Only times [`Self::containing`] can't place, but those `time_starts` places directly.
 	fn unplaced(&self) -> Option<Unplaced> {
 		let none = Unplaced::NONE;
@@ -397,6 +425,10 @@ impl Holdings for TrackState {
 		self.data.lookup.range(from..).next().map(|(&key, _)| key)
 	}
 
+	fn last_start(&self, time: u64) -> Option<u64> {
+		self.data.lookup.range(..=time).next_back().map(|(&key, _)| key)
+	}
+
 	fn complete(&self) -> bool {
 		// A finished lite-07 copy still served takes what it can't place from its upstream,
 		// which its session asks (see [`Subscriber::asks`]).
@@ -427,6 +459,10 @@ impl Holdings for TrackState {
 	fn never_produced(&self, keys: ops::Range<u64>) -> bool {
 		// Adjacent skips coalesce even when they came from different sources.
 		keys.is_empty() || self.skip_end(keys.start).is_some_and(|end| end >= keys.end)
+	}
+
+	fn gone(&self, keys: ops::Range<u64>) -> bool {
+		self.gone_cover(keys)
 	}
 }
 

@@ -17,6 +17,8 @@ struct Keys {
 	reach: Option<Reach>,
 	/// Whether an upstream has yet to say which group is the latest.
 	awaits_latest: bool,
+	/// Where a finite live join's cutoff falls, if a handler can look it up.
+	cutoff: Option<u64>,
 }
 
 impl Keys {
@@ -58,6 +60,10 @@ impl Holdings for Keys {
 
 	fn reach(&self, _end: Option<u64>) -> Reach {
 		self.reach.unwrap_or(Reach::Held(None))
+	}
+
+	fn cutoff(&self, _: u64, _: Duration) -> Option<u64> {
+		self.cutoff
 	}
 
 	fn awaits_latest(&self, _end: Option<u64>) -> bool {
@@ -373,6 +379,100 @@ fn a_live_join_reaches_back_whatever_its_max_age() {
 	}
 }
 
+/// Groups 0 and 90000, with a handler that may hold one between them, and a live join's cutoff
+/// at 70000.
+fn cold() -> Keys {
+	let mut keys = Keys::new([0, 90_000]);
+	keys.looks_up = true;
+	keys.cutoff = Some(70_000);
+	keys
+}
+
+/// A live join looks its cutoff up in the history, reading what its budget keeps fresh meanwhile
+/// and asking a miss only from the cutoff on, since every answer starts it there or below.
+#[test]
+fn a_live_join_misses_from_its_cutoff_while_looking_it_up() {
+	let keys = cold();
+	let join = live(Duration::from_secs(30), None);
+	let mut window = Window::new(&[join], Some(90_000), &keys);
+	assert_eq!(window.lookups().collect::<Vec<_>>(), vec![(70_000, 1)]);
+	assert_eq!(covered(&window, [0, 90_000]), vec![0, 90_000]);
+	assert!(window.missable(0).eq(std::iter::once(70_000..=u64::MAX)));
+	assert_eq!((window.start(), window.named(), window.floor()), (None, None, None));
+	assert_eq!(window.resolved(), [None]);
+	assert_eq!(window.joining(70_000), Some(Duration::from_secs(30)));
+
+	assert!(window.found(70_000, Found::Group(68_000), &keys));
+	assert_eq!((window.start(), window.named()), (Some(68_000), Some(68_000)));
+	assert!(window.is_settled() && window.joining(70_000).is_none());
+}
+
+/// A live join placed already keeps its start whatever its cutoff, and a session's reaches back
+/// to the oldest group, as its peer reads its start.
+#[test]
+fn a_placed_or_session_live_join_has_no_cutoff() {
+	let keys = cold();
+	let join = live(Duration::from_secs(30), None);
+	for at in [10_000, 95_000] {
+		let window = Window::keyed_placed([(0, join)], |_| Some(at), false, Some(90_000), &keys);
+		assert_eq!((window.start(), window.lookups().count()), (Some(at), 0));
+	}
+	let mut window = Window::keyed_placed([(0, join)], |_| None, true, Some(90_000), &keys);
+	assert_eq!((window.lookups().count(), window.contains(0)), (0, true));
+	window.edit(
+		[0],
+		&[(0, live(Duration::from_secs(60), None)), (1, join)],
+		Some(90_000),
+		&keys,
+	);
+	assert_eq!((window.lookups().count(), window.contains(0)), (0, true));
+}
+
+/// Widening a live join that looked up its cutoff keeps its start, and its new budget.
+#[test]
+fn a_widened_live_join_keeps_the_start_looked_up() {
+	let mut keys = cold();
+	let wide = Duration::from_secs(60);
+	for answered_first in [true, false] {
+		let mut window = Window::new(&[live(Duration::from_secs(30), None)], Some(90_000), &keys);
+		if answered_first {
+			window.found(70_000, Found::Group(68_000), &keys);
+		}
+		keys.cutoff = Some(40_000);
+		window.edit([0], &[(0, live(wide, None))], Some(90_000), &keys);
+		if !answered_first {
+			assert_eq!(window.joining(70_000), Some(wide));
+			window.found(70_000, Found::Group(68_000), &keys);
+		}
+		assert_eq!(window.start(), Some(68_000));
+		assert_eq!(window.lookups().count(), 0);
+		assert_eq!(window.budget().at(68_000), wide);
+		keys.cutoff = Some(70_000);
+	}
+}
+
+/// A lookup given up places the live joins by the groups held, for good, and leaves a time start
+/// waiting on it.
+#[test]
+fn a_lookup_given_up_places_only_the_live_joins() {
+	let keys = cold();
+	let ranges = [live(Duration::from_secs(30), None), range(time(70_000), None)];
+	let mut window = Window::new(&ranges, Some(90_000), &keys);
+	assert!(window.found(70_000, Found::GaveUp, &keys));
+	assert_eq!(window.resolved_key(0).map(|join| join.start), Some(0));
+	assert_eq!(window.resolved_key(1), None);
+	assert!(window.looking_up(70_000) && window.joining(70_000).is_none());
+	assert!(!window.found(70_000, Found::GaveUp, &keys));
+
+	// Every group held starts after the cutoff: read them, asking for none below it.
+	let mut keys = Keys::new([90_000]);
+	(keys.looks_up, keys.cutoff) = (true, Some(70_000));
+	let mut window = Window::new(&ranges[..1], Some(90_000), &keys);
+	assert!(window.found(70_000, Found::GaveUp, &keys));
+	assert!(window.is_settled() && window.contains(90_000));
+	assert_eq!(window.missable(0).next(), Some(70_000..=u64::MAX));
+}
+
 /// On a copy whose upstream says how far back it reaches, a live join starts at the oldest
 /// group it named, reading nothing until it does.
 #[test]
@@ -437,21 +537,21 @@ fn a_placed_join_starts_where_it_was_placed() {
 	let join = live(max, None);
 	let placed = |_| Some(33);
 	for window in [
-		Window::keyed_placed([(0, join)], placed, Some(99), &keys),
-		Window::keyed_placed([(0, join)], placed, Some(99), &Blind(&keys)),
-		Window::keyed_placed([(0, join)], placed, None, &Unheld),
+		Window::keyed_placed([(0, join)], placed, false, Some(99), &keys),
+		Window::keyed_placed([(0, join)], placed, false, Some(99), &Blind(&keys)),
+		Window::keyed_placed([(0, join)], placed, false, None, &Unheld),
 	] {
 		assert!(window.is_settled(), "{window:?}");
 		assert_eq!(window.start(), Some(33));
 		let budget = window.budget();
 		assert_eq!((budget.at(66), budget.widest()), (max, max));
 	}
-	let window = Window::keyed_placed([(0, join)], placed, Some(99), &keys);
+	let window = Window::keyed_placed([(0, join)], placed, false, Some(99), &keys);
 	assert_eq!(covered(&window, [0, 33, 66, 99]), vec![33, 66, 99]);
 
 	// Placed elsewhere by an edit, it moves there; retuned in place, it stays, even from the
 	// latest group alone.
-	let mut window = Window::keyed_placed([(0, join)], placed, Some(99), &keys);
+	let mut window = Window::keyed_placed([(0, join)], placed, false, Some(99), &keys);
 	window.edit_placed([0], &[(0, live(Duration::ZERO, None))], |_| Some(66), Some(99), &keys);
 	assert_eq!(window.start(), Some(66));
 	window.edit_placed([0], &[(0, live(None, None))], |_| Some(66), Some(99), &keys);
@@ -480,7 +580,7 @@ fn a_group_takes_the_widest_budget_covering_it() {
 		1 => Some(50),
 		_ => None,
 	};
-	let window = Window::keyed_placed(ranges.clone(), placed, Some(99), &keys);
+	let window = Window::keyed_placed(ranges.clone(), placed, false, Some(99), &keys);
 	assert!(window.is_reaching());
 	for budget in [window.budget(), window.budget_of(&ranges)] {
 		assert_eq!(
@@ -519,7 +619,7 @@ fn a_group_none_covers_takes_the_widest_budget() {
 	] {
 		let keyed: BTreeMap<u64, Range> = (0..).zip(ranges.iter().copied()).collect();
 		let placed = |key: u64| (keyed[&key] == join).then_some(9);
-		let window = Window::keyed_placed(keyed.clone(), placed, Some(9), &keys);
+		let window = Window::keyed_placed(keyed.clone(), placed, false, Some(9), &keys);
 		for budget in [window.budget(), window.budget_of(&keyed)] {
 			assert!(window.is_settled() && !window.contains(1), "{window:?}");
 			assert_eq!((budget.at(1), budget.widest()), (rest, rest), "{ranges:?}");
