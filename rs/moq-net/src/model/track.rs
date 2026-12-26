@@ -566,9 +566,8 @@ enum Outcome {
 	/// Aborted, or refused before anyone published it.
 	Aborted {
 		refusal: Refusal,
-		/// The end declared before the abort. Readers reaching it get the clean end only if it
-		/// had settled first ([`End::settled`]); otherwise a group below it was still open, and
-		/// they get the refusal's error.
+		/// The end declared before the abort. A read reaching it ends cleanly if it settled
+		/// for the whole track ([`End::settled`]) or from the reader's start ([`TailState::DrainedFrom`]).
 		end: Option<End>,
 		/// Where production stopped when the open groups went.
 		resume: Option<Position>,
@@ -655,25 +654,28 @@ enum TailState {
 	Pending(crate::clock::Instant),
 	/// Received copy whose wire subscription settled its tail: no further live groups arrive.
 	Settled,
+	/// The wire settled, then the copy aborted with earlier groups unfinished. From
+	/// this key to the declared end, nothing the wire promised was still in flight.
+	DrainedFrom(u64),
 }
 
 impl TailState {
 	fn pending(self) -> Option<crate::clock::Instant> {
 		match self {
 			Self::Pending(at) => Some(at),
-			Self::Local | Self::Settled => None,
+			Self::Local | Self::Settled | Self::DrainedFrom(_) => None,
 		}
 	}
 
 	fn pending_mut(&mut self) -> Option<&mut crate::clock::Instant> {
 		match self {
 			Self::Pending(at) => Some(at),
-			Self::Local | Self::Settled => None,
+			Self::Local | Self::Settled | Self::DrainedFrom(_) => None,
 		}
 	}
 
 	fn is_received(self) -> bool {
-		matches!(self, Self::Pending(_) | Self::Settled)
+		!matches!(self, Self::Local)
 	}
 }
 

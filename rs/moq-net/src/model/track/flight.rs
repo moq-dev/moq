@@ -276,6 +276,13 @@ fn commit(mut state: kio::Mut<'_, TrackState>, err: Error, retry: Option<Duratio
 		true => 0,
 		false => state.settled_edge(),
 	};
+	// Snapshot the unresolved groups before teardown removes the open ones.
+	if !cut
+		&& let Some(from) = state.drained_from()
+		&& let Some(end) = state.outcome.end_mut()
+	{
+		end.tail = TailState::DrainedFrom(from);
+	}
 	let (resume, open) = state.tear_down(err.clone());
 	let mut end = match std::mem::take(&mut state.outcome) {
 		Outcome::Ending(end) | Outcome::Sealed(end) => Some(end),

@@ -3326,7 +3326,7 @@ impl Cursor {
 			(Some(cap), Some(end)) => Some(cap.min(end)),
 			(cap, end) => cap.or(end),
 		};
-		self.state.read().read_end(cap)?;
+		self.state.read().read_end(self.floor(), cap)?;
 		Ok(Walked::Ended)
 	}
 

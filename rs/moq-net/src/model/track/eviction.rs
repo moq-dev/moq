@@ -20,11 +20,10 @@ pub(super) struct Eviction {
 	/// The keys from the lowest through the highest whose live copy was given up unfinished
 	/// for now and reclaimed: an end above an unresolved one never settles clean, leaving the
 	/// outcome to the track's own abort or drop, as the slot would have had it stayed. A key
-	/// resolves once a copy of it finishes whole or it is given up for good, which retires the
-	/// low end past it while the record still shows it ([`TrackState::retire_cut`]). One span, so
-	/// nothing grows with the groups given up. The cost: a key inside it that resolved and left
-	/// the cache before the low end reached it, as when two cuts resolve out of key order, still
-	/// holds the end, so a later track abort reports its error rather than a clean end.
+	/// resolves once a copy of it finishes whole or it is given up for good. Retire both ends
+	/// past resolved keys while the record still shows them ([`TrackState::retire_cut`]). One
+	/// span keeps the space constant. A key inside it that resolved and left the cache before
+	/// either end reached it can still hold the end open.
 	pub(super) cut: Option<ops::RangeInclusive<u64>>,
 	/// The live groups the cache let go of, by key: only the lowest between two cached groups,
 	/// so one at most per cached group and one below them all. It is still the immediate

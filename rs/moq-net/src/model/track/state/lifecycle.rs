@@ -615,13 +615,41 @@ impl TrackState {
 		(self.data.lookup.get(&key)).is_some_and(|slot| slot.copies().any(|copy| copy.finished_holding(frames)))
 	}
 
-	/// Move [`Eviction::cut`]'s low end past the keys resolved now, before the cache or the drops
-	/// forget what resolved them.
+	/// Trim both ends of the reclaimed span. A later group can be restored before
+	/// the first, letting readers that start there drain. Jump whole runs of final
+	/// drops and skips, regardless of how far apart the group keys are.
+	fn unresolved_cut(&self) -> Option<ops::RangeInclusive<u64>> {
+		let from = self.cut_from()?;
+		let mut through = *self.data.eviction.cut.as_ref()?.end();
+		while through > from {
+			if let Some(run) = self.data.drops.gone.get(&through) {
+				through = run.start.checked_sub(1)?;
+			} else if self.restores(through) {
+				through -= 1;
+			} else {
+				break;
+			}
+		}
+		Some(from..=through)
+	}
+
+	/// Retire resolved keys before the cache or the drops forget what resolved them.
 	pub(in crate::model::track) fn retire_cut(&mut self) {
-		self.data.eviction.cut = match (self.cut_from(), self.data.eviction.cut.take()) {
-			(Some(from), Some(cut)) => Some(from..=*cut.end()),
-			_ => None,
-		};
+		self.data.eviction.cut = self.unresolved_cut();
+	}
+
+	/// The settled part of a received copy starts past the last group still holding
+	/// the end open. The wire accounted for arrivals, including groups since evicted.
+	/// As in [`Self::is_settled`], count both reclaimed cuts and slots still open here.
+	pub(in crate::model::track) fn drained_from(&self) -> Option<u64> {
+		let end = self.outcome.end()?;
+		if end.settled() || end.tail != TailState::Settled {
+			return None;
+		}
+		let fin = end.at.final_key()?;
+		let cut = self.unresolved_cut().map(|cut| *cut.end());
+		let open = self.unsettled_below(fin).map(|slot| slot.group.start).max();
+		cut.max(open)?.checked_add(1).filter(|&from| from < fin)
 	}
 
 	/// Record that the end settled before a write that could reopen it: an abort, a late

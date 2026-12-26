@@ -217,3 +217,57 @@ async fn relay_delivers_finished_tracks_after_upstream_closes() {
 		}
 	}
 }
+
+/// SUBSCRIBE_END can beat a group stream. Closing with that stream lost, before its
+/// header or after its first frame, must leave the relay reader with an error.
+#[kio::test]
+async fn a_declared_end_does_not_cover_a_lost_group() {
+	// Only lite-06 and later report the exclusive end while the group is still in flight.
+	for version in ["moq-lite-06", "moq-lite-07"] {
+		for opened in [false, true] {
+			let publisher = produce_origin(1);
+			let relay = produce_origin(2);
+			let mut options = MockConnectOptions::new(version.parse().unwrap());
+			options.server_publish = Some(publisher.consume());
+			options.client_subscribe = Some(relay.clone());
+			let upstream = connect_mock(options).await;
+			let route = publisher.route("live", Default::default()).unwrap();
+			let track = route.broadcast().create_track("video", timed()).unwrap();
+			let broadcast = relay
+				.consume()
+				.follow("live", None)
+				.unwrap()
+				.available()
+				.await
+				.unwrap()
+				.unwrap();
+			let mut reader = broadcast.track("video").unwrap().subscribe(None).await.unwrap();
+			if !opened {
+				upstream.server_transport.hold_unis();
+			}
+			let group = track
+				.append_group(Frame::new(Timestamp::from_millis(1).unwrap(), vec![1]))
+				.unwrap();
+			let mut reading = if opened {
+				let mut reading = reader.recv_group().await.unwrap().unwrap();
+				assert!(reading.read_frame().await.unwrap().is_some());
+				Some(reading)
+			} else {
+				group.finish_at(2).unwrap();
+				None
+			};
+			let _track = track.finish().unwrap();
+			assert_eq!(reader.finished().await.unwrap().group, 2);
+			if !opened {
+				assert_eq!(upstream.server_transport.held_unis(), 1);
+				upstream.server_transport.drop_unis();
+			}
+			upstream.server.abort(Error::Session(moq_net::SessionError::Cancel));
+			broadcast.closed().await;
+			if let Some(group) = &mut reading {
+				assert!(group.read_frame().await.is_err());
+			}
+			assert!(reader.recv_group().await.is_err(), "{version} opened={opened}");
+		}
+	}
+}
