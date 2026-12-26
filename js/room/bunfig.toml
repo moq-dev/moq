@@ -1,3 +1,4 @@
 [test]
 # A test fails on a host-clock read or timer unless it installs Manual or calls hostTime().
-preload = ["../clock/src/preload.ts"]
+# Load the real Watch.Player with a stand-in URL for its browser worklet.
+preload = ["../clock/src/preload.ts", "../watch/src/worklet.test-util.ts"]

@@ -12,6 +12,7 @@ import { Path } from "@moq/net";
 import { Player } from "@moq/watch";
 import { Readonlys } from "@moq/signals";
 import { Signal } from "@moq/signals";
+import { Video } from "@moq/watch";
 
 export type Claims = {
 	publish: string[];
@@ -76,9 +77,12 @@ export class Member {
 	readonly kind: Paths.Kind;
 	readonly muted: Signal<boolean>;
 	readonly out: Readonlys<MemberOutput>;
+	readonly pan: Signal<number | undefined>;
 	readonly path: Path.Valid;
 	readonly player: Player;
+	readonly target: Signal<Video.Target | undefined>;
 	readonly user: Readonlys<Metadata.UserInput>;
+	readonly visible: Signal<Video.Visible>;
 	readonly volume: Signal<number>;
 }
 

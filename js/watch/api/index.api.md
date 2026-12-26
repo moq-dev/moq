@@ -86,6 +86,7 @@ export type PlayerInput = {
 	archive?: Getter<Path.Valid | undefined>;
 	audio: {
 		muted: Getter<boolean>;
+		pan?: Getter<number | undefined>;
 		priority: Getter<number>;
 		target: Getter<Audio.Target | undefined>;
 		volume: Getter<number>;

@@ -67,6 +67,8 @@ export type PlayerInput = {
 		volume: Getter<number>;
 		/** Silence audio and stop its download. */
 		muted: Getter<boolean>;
+		/** Stereo position from -1 (left) to 1 (right). `undefined` bypasses the panner. */
+		pan?: Getter<number | undefined>;
 		/**
 		 * Delivery priority of the audio track against the connection's other subscriptions, in
 		 * `-128..=127` with higher sent first.
@@ -183,6 +185,7 @@ export class Player {
 				target: getter<Audio.Target | undefined>(props.audio?.target),
 				volume: getter(props.audio?.volume ?? 0.5),
 				muted: getter(props.audio?.muted ?? false),
+				pan: getter<number | undefined>(props.audio?.pan),
 				priority: getter(props.audio?.priority ?? Catalog.PRIORITY.audio),
 			},
 			viewer: {
@@ -261,6 +264,7 @@ export class Player {
 			decoder: this.audio,
 			volume: this.in.audio.volume,
 			muted: this.in.audio.muted,
+			pan: this.in.audio.pan,
 			paused: this.in.paused,
 		});
 		this.renderer = new Video.Renderer({

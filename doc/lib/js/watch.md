@@ -153,7 +153,9 @@ const player = new Watch.Player({
 // Call player.close() when playback ends.
 ```
 
-Pass `viewer: { viewers: connection.viewers }` so multiple players on one connection share its receive bandwidth estimate fairly instead of competing for the whole link.
+Pass `viewer: { viewers: connection.viewers }` to share the connection's receive bandwidth estimate across players.
+
+To position a sound, pass `audio: { pan: -0.5 }` or supply a signal to move it during playback. `audio.pan` is clamped from `-1` (left) to `1` (right). Leaving it `undefined` bypasses the panner. At `0`, Web Audio's equal-power `StereoPannerNode` centers the sound and lowers mono audio by about 3 dB per channel.
 
 Selection prices a rendition at its catalog `bitrate`. Without one it assumes a typical rate for the coded size (about 6 Mb/s for 1080p30 H.264), raised to what the media is measured to need once it plays.
 

@@ -8,7 +8,7 @@ description: Headless multi-participant conferencing rooms over MoQ
 [![npm](https://img.shields.io/npm/v/@moq/room)](https://www.npmjs.com/package/@moq/room)
 [![API](https://img.shields.io/badge/API-reference-blue)](/lib/js/api/room)
 
-A room is just a relay path prefix with no central room service or database. Joining means connecting to that prefix (with a scoped token from `claims(room, identity)`), discovering participants from MoQ announcements, and publishing `{identity}/camera.hang` and `{identity}/screen.hang`.
+A room is a relay path prefix. Joining means connecting to that prefix (with a scoped token from `claims(room, identity)`), discovering participants from MoQ announcements, and publishing `{identity}/camera.hang` and `{identity}/screen.hang`.
 
 ```ts
 import { claims, Local, Room } from "@moq/room";
@@ -39,7 +39,9 @@ const room = new Room({
 
 - **Local media**: `Local` wraps [`@moq/publish`](/lib/js/publish#encoding) (camera HD/SD simulcast, mic with mute-as-comfort-noise, screen share, optional stats/echo). Viewers need publish access under `echoPath`: a prefix like `viewers` is shared by camera and screen, so give each player its own echo name, while `""` keeps feedback under each broadcast's own path. `echoPath` is deprecated: 0.23.0 replaces it with `feedbackPath`.
 - **Encoder failures**: `local.camera.error` and `local.screen.error` report video that stopped encoding while the device stays live; call `local.camera.retry()` or `local.screen.retry()` to restart it.
-- **Remote participants**: `room.out.remotes` maps each participant ID to a `Remote` exposing `out.camera` and `out.screen` members (`member.canvas.set(canvas)`, `member.muted.set(true)`, and `member.player` for stats).
+- **Remote participants** appear in `room.out.remotes`, keyed by participant ID. Each `Remote` exposes separate `out.camera` and `out.screen` members. Attach a canvas with `member.canvas.set(canvas)`, mute with `member.muted.set(true)`, and read stats from `member.player`.
+- **Custom rendering** uses the same player. With the default `"20%"` margin, a member without a canvas downloads no video. Set `member.visible.set("always")` to [consume frames directly](/lib/js/watch#custom-rendering) and `member.target.set({ width: 640 })` to limit the tile's desired width.
+- **Stereo audio** follows each tile. Use `member.pan.set(-0.5)` to move sound left. `undefined` bypasses the panner, while `0` centers it and lowers mono audio by about 3 dB per channel.
 - **Chat**: `Chat` adds a text chat track with ten seconds of history; see [Chat](#chat).
 - **Strict CSP**: host assets and call both `Watch.assets()` and `Publish.assets()`; see [watch](/lib/js/watch#strict-csp) and [publish](/lib/js/publish#strict-csp).
 
