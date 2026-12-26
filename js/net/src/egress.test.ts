@@ -55,13 +55,14 @@ test("a finished stream delivered everything, even between two readings", async 
 
 test("a reset stream keeps what it delivered and owes nothing", async () => {
 	const egress = new Egress();
-	const stream = new Fake(1_000, 300);
+	// Most of the group is still in the page, while the prefix has crossed the congestion window.
+	const stream = new Fake(100_000, 20_000);
 	egress.add(stream);
-	expect(await egress.read()).toEqual({ delivered: 300, outstanding: 700 });
-	stream.out = 450;
+	expect(await egress.read()).toEqual({ delivered: 20_000, outstanding: 80_000 });
+	stream.out = 30_000;
 	egress.drop(stream);
 	await yieldNow();
-	expect(await egress.read()).toEqual({ delivered: 450, outstanding: 0 });
+	expect(await egress.read()).toEqual({ delivered: 30_000, outstanding: 0 });
 });
 
 test("a transport that cannot tell reads as unknown rather than as an empty queue", async () => {

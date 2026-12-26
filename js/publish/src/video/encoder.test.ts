@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { Duration, type Installed } from "@moq/clock";
+import { Duration, type Installed, now } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { FakeVideoEncoder, FakeVideoFrame, stubGlobals } from "@moq/common/media.test";
 import * as Catalog from "@moq/hang/catalog";
@@ -1819,6 +1819,51 @@ async function installRecording() {
 		},
 	};
 }
+
+test("a traced uplink drop resets the queued video group before the slow link can send it", async () => {
+	using recording = await installRecording();
+	const reset = spyOn(Container.Legacy.Producer.prototype, "reset");
+	const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MICRO, priority: 60 });
+	const subscriber = track.subscribe({ ranges: [{ order: "ascending" }] });
+	const rendition = {
+		slot: new Signal(undefined),
+		config: new Signal(undefined),
+		stats: new Signal(undefined),
+		track: new Signal(track),
+		join: new Signal(undefined),
+		close: () => track.close(),
+	};
+	const estimate = new Signal<number | undefined>(2_000_000);
+	const sample = new Signal<Moq.Connection.Sample | undefined>(undefined);
+	const bandwidth = new Moq.Bandwidth.Allocator(estimate);
+	const encoder = new Encoder("video", {
+		enabled: true,
+		broadcast: { video: () => rendition, in: { sample }, out: { join: new Signal(undefined) } } as never,
+		capture: recording.capture as never,
+		bandwidth,
+	});
+	try {
+		await settle();
+		await recording.send(0);
+		await recording.send(100);
+		// The traced cut is 2 Mbps to 500 kbps. A 100 KB group would take 1.6 seconds on the
+		// new link, so the page drops it before encoding the next keyframe.
+		sample.set({ at: now(), estimatedSendRate: 2_000_000 });
+		estimate.set(500_000);
+		await settle();
+		await recording.send(200);
+		expect(reset).toHaveBeenCalledTimes(1);
+		expect(recording.keys).toEqual([0, 200]);
+	} finally {
+		encoder.close();
+		bandwidth.close();
+		subscriber.close();
+		track.finish();
+		track.close();
+		reset.mockRestore();
+		await settle();
+	}
+});
 
 for (const stop of ["resume", "close", "detach", "track closed", "track replaced"] as const) {
 	test(`a stalled final black frame cannot block ${stop}`, async () => {

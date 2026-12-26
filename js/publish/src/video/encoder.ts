@@ -434,7 +434,7 @@ export class Encoder {
 			effect.set(this.#out.active, enabled && !!track && !error, false);
 			if (!enabled || !track || error) return;
 
-			this.#encode(rendition, broadcast.out.join, effect);
+			this.#encode(rendition, broadcast.in?.sample, broadcast.out.join, effect);
 		});
 
 		// Reserve against the connection while a subscriber is attached. Wait for a ceiling so we
@@ -468,6 +468,7 @@ export class Encoder {
 	// Encode captured frames into the track producer, reconfiguring when the resolved config changes.
 	#encode(
 		{ track: tracks, slot: slots }: Rendition<Catalog.VideoConfig>,
+		sample: Getter<Moq.Connection.Sample | undefined> | undefined,
 		join: Getter<Duration | undefined>,
 		effect: Effect,
 	): void {
@@ -521,8 +522,26 @@ export class Encoder {
 		const overrun = new Bucket();
 		let paying: number | undefined;
 		let budget = 0;
+		let previousBudget: number | undefined;
+		let resetForDrop = false;
 		effect.watch(this.#live, (live) => {
-			if (live) budget = live.rate;
+			if (!live) return;
+			const measured = sample?.peek()?.estimatedSendRate;
+			if (
+				measured !== undefined &&
+				previousBudget !== undefined &&
+				live.rate < previousBudget &&
+				live.rate < measured &&
+				!resetForDrop
+			) {
+				// A lower grant means the uplink has dropped below the queued group. Abandon the page's
+				// copy so the transport resets its stream, and force the next frame to be a keyframe.
+				producer.reset();
+				this.#cut = true;
+				resetForDrop = true;
+			}
+			previousBudget = live.rate;
+			budget = live.rate;
 		});
 
 		// An explicit cap can change the constant-bitrate config immediately. Quantizer mode takes
@@ -721,6 +740,7 @@ export class Encoder {
 							if (keyFrame) {
 								lastKeyframe = frame.timestamp;
 								resized = false;
+								resetForDrop = false;
 								// Any keyframe serves an outstanding request and every join before it.
 								this.#cut = false;
 								answer();
