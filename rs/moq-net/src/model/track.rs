@@ -821,10 +821,21 @@ impl Fed {
 	}
 
 	/// Whether a subscription feeds group `key` to the copy.
-	fn covers(&self, key: u64) -> bool {
+	pub(crate) fn covers(&self, key: u64) -> bool {
 		match self {
 			Self::All => true,
 			Self::Groups(groups) => groups.contains(&key),
+		}
+	}
+
+	/// Whether a subscription feeds the copy any group `window` reads.
+	fn feeds_any(&self, window: &Window) -> bool {
+		match self {
+			Self::All => true,
+			Self::Groups(groups) => (groups.iter()).any(|run| {
+				let mut read = window.runs(run.start);
+				read.next().is_some_and(|read| *read.start() < run.end)
+			}),
 		}
 	}
 

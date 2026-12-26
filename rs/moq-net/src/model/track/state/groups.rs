@@ -43,10 +43,10 @@ impl TrackState {
 		match group {
 			// Still arriving, even below the start: an older subscription's group a reader drains.
 			Some(arriving) => arriving.map(|committed| from.max(committed)),
-			// Below the start, or past what its subscription feeds, only a fetch still waiting
-			// on it is owed.
-			None if self.data.upstream.start.key().is_some_and(|start| key < start)
-				|| !self.data.upstream.fed.covers(key) =>
+			// Below the start, or past what its subscription feeds or may once its ranges are
+			// placed, only a fetch still waiting on it is owed.
+			None if c.upstream.start.key().is_some_and(|start| key < start)
+				|| !(c.upstream.fed.covers(key) || c.upstream.unplaced.contains(&key)) =>
 			{
 				let mut awaited = false;
 				let _ = self.data.fills.poll(waiter, |fills| {
