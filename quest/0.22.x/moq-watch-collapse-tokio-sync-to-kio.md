@@ -47,4 +47,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [Ratchet Rust lint checks](/quest/0.22.x/agent-prose/rust-lint-ratchets.md) - adds shrinking allowlists for `tokio::sync` in library crates
-- [Replace panicking Writing deref and tokio::sync Retire in moq-transcode](/quest/0.22.x/transcode-writing-enum-and-kio-retire.md) - parallel `tokio::sync` -> `kio` cleanup in `moq-transcode`
