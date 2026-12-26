@@ -65,10 +65,6 @@ exclude = [
     { path = "rs/*/src/**/*_tests.rs", format = "sdist" },
     { path = "rs/*/src/**/test/**", format = "sdist" },
     { path = "rs/*/src/**/tests/**", format = "sdist" },
-    # The Nix build plan (and its --check scratch) is for nix/crates.nix alone.
-    { path = "rs/Cargo.nix", format = "sdist" },
-    { path = "rs/.Cargo-check.*", format = "sdist" },
-    { path = "rs/crate-hashes.json", format = "sdist" },
 ]
 
 # Listed explicitly (not `py/*`) so build output like py/dist isn't mistaken

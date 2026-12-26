@@ -62,7 +62,7 @@ impl Holdings for Keys {
 		self.reach.unwrap_or(Reach::Held(None))
 	}
 
-	fn cutoff(&self, _: u64, _: Duration, _: Option<u64>) -> Option<u64> {
+	fn cutoff(&self, _: u64, _: Duration) -> Option<u64> {
 		self.cutoff
 	}
 

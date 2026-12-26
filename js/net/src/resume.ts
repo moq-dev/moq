@@ -75,6 +75,7 @@ import {
 	type Land,
 	LegacyDrop,
 	NO_MAX_DELAY,
+	type ReadCursor,
 	type RecoverCause,
 	type Recv,
 	type Replacement,
@@ -794,7 +795,7 @@ class Reader implements ResumeSource {
 	/** The reader's ranges, and the {@link #window} they resolved to. */
 	#resolution?: Resolution;
 	/** The reader's cursor the copies were last bounded at: a lower start asks for a backfill. */
-	#bounded: { start: bigint; end?: bigint };
+	#bounded: ReadCursor;
 	/** The newest group handed out: where a new copy is asked to start. */
 	#newest?: bigint;
 	/**
@@ -875,9 +876,9 @@ class Reader implements ResumeSource {
 	readonly out = new Set<Recover>();
 
 	/**
-	 * What a group moved onto another copy is judged within: this reader's window below its cursor
-	 * cap, not the copy's own subscription, which starts at the switch's boundary. Mirrors the Rust
-	 * `Recover::window`.
+	 * What a group moved onto another copy is judged by: this reader's budget and cursor cap, not the
+	 * cap of the copy it moved off, which stops at the switch's boundary. Mirrors the Rust
+	 * `Recover::cap`.
 	 */
 	readonly within: Within;
 	/** Every group handed out and still open, which ends with the reader. */
@@ -918,11 +919,8 @@ class Reader implements ResumeSource {
 		this.#audience = audience;
 		this.#shell = shell;
 		this.within = {
-			next: (from) => this.#window().next(from),
-			contains: (key) => this.#inWindow(key),
-			openFrom: () => this.#window().openFrom(),
 			budget: () => this.#readerBudget(),
-			end: () => shell.cursor.peek().end,
+			end: () => shell.cursor.peek().cap,
 			changed: [shell.cursor, shell.subscription],
 		};
 		this.#record = record;
@@ -1682,7 +1680,7 @@ class Reader implements ResumeSource {
 		const cursor = this.#shell.cursor.peek();
 		const start = copy.backfill ? cursor.start : max(cursor.start, copy.floor ?? 0n);
 		const replaced = copyEnd(copy);
-		const end = replaced === undefined ? cursor.end : min(cursor.end ?? replaced, replaced);
+		const end = replaced === undefined ? cursor.cap : min(cursor.cap ?? replaced, replaced);
 		copy.sub.withRange({
 			start: { included: start },
 			end: end === undefined ? undefined : { excluded: end },
@@ -3322,13 +3320,13 @@ class Reader implements ResumeSource {
 	}
 
 	/**
-	 * The groups the reader's ranges resolve to and the cap its cursor stops at, undefined while a
-	 * live join waits on a first group. Mirrors the Rust `Recover::window`.
+	 * The groups the reader's ranges resolve to and the local cap it is judged below, undefined while a
+	 * live join waits on a first group.
 	 */
 	coverage(): Coverage {
 		const window = this.#window();
 		if (window.pending) return undefined;
-		return { runs: window.runs(), cap: this.#shell.cursor.peek().end };
+		return { runs: window.runs(), cap: this.#shell.cursor.peek().cap };
 	}
 
 	/**
@@ -3336,7 +3334,7 @@ class Reader implements ResumeSource {
 	 * replaced `copy` and it has no eligible successor under its bound: the reader's next group past
 	 * it is then the serving copy's, which `copy` never gets, so nothing there ages it out. One past
 	 * it on `copy` is its successor, which `copy`'s own reads judge it by, as one track's would.
-	 * Judged within the reader's window and cap, under its budget for `key`, or `within`
+	 * Judged below the reader's cap, under its budget for `key`, or `within`
 	 * milliseconds when given. A backfill is judged by {@link #lapsed} alone: it fills groups under
 	 * the serving copy's resume point, which that copy's groups would judge stale before they land.
 	 * Mirrors the Rust `Copy::superseded`.
@@ -4719,7 +4717,7 @@ class Recover implements GroupRecover {
 				// An answer carries its own expiry; the verdict and the budget only end the wait.
 				if (outcome && "group" in outcome) return this.#replacement(outcome.group, serving, true);
 				if (verdict) throw verdict;
-				// Judged within the reader's window, as a moved group is: the serving copy's subscription
+				// Judged below the reader's cap, as a moved group is: the serving copy's subscription
 				// starts at the boundary, past groups in the window that supersede this one.
 				const stale = hooks.staleAt(serving.sub, this.key, undefined, reader.within);
 				if (stale.expired()) throw new StreamError(StreamCode.Old, { message: "group is past the budget" });

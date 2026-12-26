@@ -593,11 +593,11 @@ export interface Holdings {
 	 */
 	reach?(end: bigint | undefined): Reach;
 	/**
-	 * The time a live join ending at `end` starts at, `latest` being the latest group: `budget`
-	 * milliseconds behind the live edge, where a history handler can look it up. Undefined for a join
-	 * that reaches back as {@link reach} says. Mirrors the Rust `Holdings::cutoff`.
+	 * The time a live join starts at, `latest` being the latest group: `budget` milliseconds behind the
+	 * live edge, where a history handler can look it up. Undefined for a join that reaches back as
+	 * {@link reach} says. Mirrors the Rust `Holdings::cutoff`.
 	 */
-	cutoff?(latest: bigint, budget: number, end?: bigint): bigint | undefined;
+	cutoff?(latest: bigint, budget: number): bigint | undefined;
 	/**
 	 * Whether an upstream has yet to say which group is the latest for a live join ending at `end`: no
 	 * answer so far follows the live edge that far, or the track ended with its final group unknown
@@ -700,10 +700,7 @@ export interface Lookup {
  * on it, which places those joins alone, by the groups held. Mirrors the Rust `window::Found`.
  */
 export type Found =
-	| { kind: "group"; group: bigint }
-	| { kind: "dropped"; floor: bigint }
-	| { kind: "unanswered" }
-	| { kind: "gaveUp" };
+	{ kind: "group"; group: bigint } | { kind: "dropped"; floor: bigint } | { kind: "unanswered" } | { kind: "gaveUp" };
 
 /**
  * A subscriber's ranges resolved to the group starts it reads, each by the key its caller gave
@@ -1187,11 +1184,6 @@ export class Window {
 		return this.#named.first();
 	}
 
-	/** Where the run in range reaching past every group starts, undefined when none does. A live join that waits runs from 0. */
-	openFrom(): bigint | undefined {
-		return this.pending ? 0n : this.#groups.openFrom();
-	}
-
 	/** The exclusive end past every group in range, undefined when one stays open or a start waits. Nothing in range ends at 0. */
 	end(): bigint | undefined {
 		if (!this.settled) return undefined;
@@ -1419,9 +1411,7 @@ export class Window {
 		// A live join past the latest group alone starts from a time too, where a handler can look one up,
 		// rather than read the whole history to give most of it up.
 		const cutoff =
-			isLive(range) && !isLatest(range) && latest !== undefined
-				? holdings.cutoff?.(latest, budget, range.end)
-				: undefined;
+			isLive(range) && !isLatest(range) && latest !== undefined ? holdings.cutoff?.(latest, budget) : undefined;
 		const at = group === undefined ? (cutoff ?? rangeTime(range)) : undefined;
 		const start: Placed =
 			group !== undefined
@@ -1568,6 +1558,17 @@ export class Budget {
 	/** The widest budget any group gets, counting a range not yet placed. */
 	widest(): number {
 		return this.#widest;
+	}
+
+	/** The widest budget any group in `[start, end)` gets. */
+	maxIn(start: bigint, end: bigint): number {
+		let widest = this.at(start);
+		for (let at = start; ; ) {
+			const [budget, next] = this.stretch(at);
+			widest = Math.max(widest, budget);
+			if (next === undefined || next >= end) return widest;
+			at = next;
+		}
 	}
 
 	/** Whether every group gets the same budget. */

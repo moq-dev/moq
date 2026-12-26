@@ -312,7 +312,7 @@ impl Holdings for TrackState {
 		}
 	}
 
-	fn cutoff(&self, latest: u64, budget: Duration, end: Option<u64>) -> Option<u64> {
+	fn cutoff(&self, latest: u64, budget: Duration) -> Option<u64> {
 		let scale = self.timescale()?;
 		if !self.looks_up()
 			|| self.data.upstream.starts_at_keys
@@ -321,14 +321,11 @@ impl Holdings for TrackState {
 		{
 			return None;
 		}
-		// Expiry judges by the newest frame of the latest group read, which one past `end` is not.
-		let edge = match end {
-			Some(end) if end < latest => end,
-			_ => (self.data.lookup.get(&latest))
-				.and_then(Slot::latest)
-				.and_then(|newest| newest.convert(scale).ok())
-				.map_or(latest, |newest| newest.value().max(latest)),
-		};
+		// Expiry judges by the newest frame of the latest group, wherever a range ends.
+		let edge = (self.data.lookup.get(&latest))
+			.and_then(Slot::latest)
+			.and_then(|newest| newest.convert(scale).ok())
+			.map_or(latest, |newest| newest.value().max(latest));
 		// Rounded up, so the group right at the budget is looked up too.
 		let ticks = budget
 			.as_nanos()

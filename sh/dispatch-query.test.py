@@ -895,7 +895,7 @@ esac
                 self.env["CHECK_MODULES"] = filter
                 calls = self.run_ci("--all")
                 # These modules run recipes of rs/justfile too.
-                others = ("standalone-locks", "cargo-nix", "cross-lint-changed", "send-depth-changed", "bans")
+                others = ("standalone-locks", "cross-lint-changed", "send-depth-changed", "bans")
                 rs = [
                     call
                     for call in calls
@@ -924,7 +924,6 @@ esac
             "biome": "biome",
             "bans": "rs bans",
             "bridge": "carla bridge-check",
-            "cargo_nix": "rs cargo-nix --check",
             "carla": "carla check",
             "cpp": "cpp check",
             "cross": "rs cross-lint-changed",
@@ -947,8 +946,8 @@ esac
             (".config/hakari.toml", "cross depth rust tooling"),
             (".github/workflows/queue.yml", "biome"),
             (".release-plz.toml", "tooling"),
-            ("Cargo.lock", "cargo_nix cross depth flake locks rust tooling"),
-            ("Cargo.toml", "bridge cargo_nix cross depth flake locks relay_free rust snippets tooling"),
+            ("Cargo.lock", "cross depth flake locks rust tooling"),
+            ("Cargo.toml", "bridge cross depth flake locks relay_free rust snippets tooling"),
             ("bench/compare.py", "tooling"),
             ("bun.lock", "biome tooling"),
             ("clippy.toml", "bridge cross depth relay_free rust"),
@@ -961,7 +960,7 @@ esac
             ("deny.toml", "bans"),
             ("doc/lib/rs/index.md", "snippets"),
             ("doc/lib/snippets/rust.txt", "snippets"),
-            ("flake.lock", "cargo_nix cross depth flake swift tooling"),
+            ("flake.lock", "cross depth flake swift tooling"),
             ("flake.nix", "cross depth flake tooling"),
             ("go/wrapper/VERSION", "go tooling"),
             ("infra/example.nix", "flake"),
@@ -969,7 +968,7 @@ esac
             ("js/justfile", "tooling"),
             ("js/net/src/index.ts", "biome"),
             ("js/watch/src/video/decoder.ts", "biome"),
-            ("new/workspace/Cargo.toml", "cargo_nix locks"),
+            ("new/workspace/Cargo.toml", "locks"),
             ("nix/overlay.nix", "flake tooling"),
             ("nix/runner/hog.py", "flake tooling"),
             ("package.json", "biome tooling"),
@@ -977,15 +976,14 @@ esac
             ("py/moq-ffi/README.md", "py"),
             ("py/moq-rs/moq/__init__.py", "carla py"),
             ("quest/m1/example.md", ""),
-            ("rs/Cargo.nix", "cargo_nix cross depth flake rust"),
-            ("rs/dep/Cargo.toml", "cargo_nix cross depth flake locks rust tooling"),
-            ("rs/dep/src/lib.rs", "cargo_nix cross depth rust"),
+            ("rs/dep/Cargo.toml", "cross depth flake locks rust tooling"),
+            ("rs/dep/src/lib.rs", "cross depth rust"),
             ("rs/kio/macros/README.md", "cross depth rust snippets"),
             ("rs/libmoq/native-libs/linux.txt", "cpp cross depth flake rust tooling"),
             ("rs/moq-gst/smoke.sh", "cross depth rust tooling"),
             ("rs/moq-net/README.md", "cross depth rust snippets"),
             ("rs/moq-net/src/session.rs", "cross depth rust"),
-            ("rs/uniffi-bindgen/Cargo.toml", "cargo_nix cross depth flake kt locks py rust swift tooling"),
+            ("rs/uniffi-bindgen/Cargo.toml", "cross depth flake kt locks py rust swift tooling"),
             ("rust-toolchain.toml", "bridge cross depth flake relay_free rust snippets"),
             ("sh/rs/select.sh", "cross depth rust tooling"),
             ("test/interop/clients/cpp/client", "cpp"),

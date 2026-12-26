@@ -397,7 +397,7 @@ impl Subscriber {
 						copy.track.max_age_bound().is_some()
 							&& copy
 								.track
-								.poll_stale(owed, Duration::MAX, None, &reader.live, &kio::Waiter::noop())
+								.poll_stale(owed, Duration::MAX, None, &kio::Waiter::noop())
 								.is_ready()
 					})) {
 				kept = Some(kept.map_or(owed, |kept| kept.min(owed)));
@@ -441,7 +441,7 @@ impl Subscriber {
 						copy.track.max_age_bound().is_some()
 							&& copy
 								.track
-								.poll_stale(owed, Duration::MAX, None, &reader.live, &kio::Waiter::noop())
+								.poll_stale(owed, Duration::MAX, None, &kio::Waiter::noop())
 								.is_ready()
 					})) {
 				kept = Some(kept.map_or(owed, |kept| kept.min(owed)));
@@ -728,6 +728,13 @@ impl Subscriber {
 		serving.and_then(|serving| serving.max_age_bound())
 	}
 
+	/// The local cache ceiling the serving copy judges by; see [`track::Subscriber::ceiling`].
+	#[cfg(feature = "async")]
+	pub(in super::super) fn ceiling(&self) -> Option<std::time::Duration> {
+		let serving = self.reader().copies.last().map(|copy| copy.track.clone());
+		serving.and_then(|serving| serving.ceiling())
+	}
+
 	/// The parts of `run` the serving copy still holds as a received stale run; see
 	/// [`track::Subscriber::stale_held`].
 	pub(in super::super) fn stale_held(&self, run: std::ops::Range<u64>) -> RangeSet<u64> {
@@ -963,6 +970,7 @@ impl Subscriber {
 			.is_settled()
 			.then(|| guard.window.groups().map(std::borrow::Cow::Borrowed))
 			.flatten();
+		let placed = guard.window.held();
 		// Nothing beside the logical record is given up, so whether it reports matters not.
 		let standing = super::super::record::Standing {
 			from,
@@ -976,7 +984,7 @@ impl Subscriber {
 		if record.crowded() {
 			let mut gaps = record.gaps();
 			guard.look_up_gaps(&mut gaps);
-			record.judge_gaps(gaps, reports);
+			record.judge_gaps(gaps, reports, Some(placed));
 		}
 		// A copy's own record may hold gaps another route's groups fill in this one.
 		let exceeded = |copy: &Copy| matches!(&copy.sub, Sub::Ready(sub) if sub.exceeded().is_some());
@@ -1123,6 +1131,16 @@ impl Subscriber {
 			None => Poll::Ready(None),
 		}
 	}
+
+	/// Judge the gaps against the current placed ranges before a publisher edits them.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "used by async publisher runs"))]
+	pub(in super::super) fn judge_current_gaps(&mut self, record: &mut super::super::record::Record, reports: bool) {
+		let guard = self.reader();
+		let placed = guard.window.held();
+		let mut gaps = record.gaps();
+		guard.look_up_gaps(&mut gaps);
+		record.judge_gaps(gaps, reports, Some(placed));
+	}
 }
 
 /// A group a [`Reader`] reserved on one of its copies.
@@ -1212,6 +1230,11 @@ impl Held {
 	/// Ask the created track that took the copy's request over, if one did.
 	pub(in super::super) fn rejoin(&mut self) {
 		self.sub.rejoin();
+	}
+
+	/// Whether any range still asks for groups after resuming the readers on this copy.
+	pub(in super::super) fn wants_groups(&self) -> bool {
+		self.sub.preferences().read().wants_groups()
 	}
 
 	/// Resolve the copy's info with this subscription registered.

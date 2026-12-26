@@ -30,6 +30,9 @@ pub(super) const MAX_GAPS: usize = MAX_RUNS;
 /// One reader's record of every key it settled, as runs.
 #[derive(Default)]
 pub(crate) struct Record {
+	/// Keep delivered and wire-reported runs across range moves for a wire publisher.
+	/// In-process readers leave this disabled so retirement can reclaim obsolete history.
+	wire_history: bool,
 	/// The groups handed out, so none is handed out twice: not when its key is re-created,
 	/// nor when another route delivers it too.
 	pub(super) delivered: Delivered,
@@ -189,6 +192,11 @@ impl Record {
 /// What a publisher told the wire about a reader's keys.
 #[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 impl Record {
+	/// Retain delivered and reported runs when ranges move, as a wire publisher must.
+	pub(crate) fn retain_wire_history(&mut self) {
+		self.wire_history = true;
+	}
+
 	/// Whether the wire was told of `key`: served, or given up.
 	pub fn told(&self, key: u64) -> bool {
 		key < self.floor || self.reported.contains_key(&key)
@@ -571,7 +579,7 @@ impl Record {
 
 	/// Lower the limit [`MAX_GAPS`] sets to `limit`, before the reader settles anything.
 	#[cfg(test)]
-	pub(super) fn limit_gaps(&mut self, limit: usize) {
+	pub(crate) fn limit_gaps(&mut self, limit: usize) {
 		assert_eq!(self.runs(), 0, "the reader already settled a run");
 		self.few_gaps = Some(limit);
 		self.room = Room::Within { count_at: limit };
@@ -581,11 +589,20 @@ impl Record {
 	/// `reports`, and end the reader once more than [`MAX_GAPS`] are [`Gap::Open`]. Otherwise
 	/// they are counted again only once the record could hold that many: no sooner than a quarter
 	/// larger, so counting costs O(1) amortized per run.
-	pub(super) fn judge_gaps(&mut self, gaps: Vec<(Range<u64>, Gap)>, reports: bool) {
+	pub(super) fn judge_gaps(&mut self, gaps: Vec<(Range<u64>, Gap)>, reports: bool, ranges: Option<&Cover>) {
 		let mut open = 0;
 		for (gap, is) in gaps {
+			let outside = self.wire_history
+				&& !ranges.is_some_and(|ranges| {
+					gap.end > gap.start
+						&& ranges
+							.first(gap.start, gap.end - 1)
+							.is_some_and(|run| *run.start() <= gap.start && *run.end() >= gap.end - 1)
+				});
 			match is {
 				Gap::Open => open += 1,
+				Gap::Held if outside => open += 1,
+				Gap::Given if outside => open += 1,
 				Gap::Given if reports => self.pending.insert(gap, Pending::own(Hole::Drop)),
 				Gap::Given => self.delivered.compact_skip(gap),
 				Gap::Held => {}
@@ -633,6 +650,12 @@ impl Record {
 		let Some(ranges) = reader.ranges.as_deref() else {
 			return Vec::new();
 		};
+		// A wire publisher must remember every delivered and reported key for the life of its
+		// subscription. Open gaps are bounded by `judge_gaps`; ordinary readers still retire
+		// stretches outside their moved ranges below.
+		if self.wire_history {
+			return Vec::new();
+		}
 		let gaps = self.walk(reader, beside, u64::MAX, false).gaps;
 		// Once each gap has a run to pay for it, the remaining runs cannot change the decision.
 		let excess = gaps.len().saturating_sub(ranges.runs(0).take(gaps.len()).count());

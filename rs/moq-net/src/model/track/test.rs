@@ -1673,7 +1673,8 @@ fn a_live_join_starts_by_its_max_age_alone() {
 	}
 }
 
-/// A join's end bounds it, its max age then measured from there, beside ranges starting at a time.
+/// A join's end bounds which groups it delivers, not what ages them: its max age is still
+/// measured from the live edge, while a range starting at a time never expires under it.
 #[test]
 fn a_live_join_ends_where_its_range_says() {
 	let producer = half_second_groups();
@@ -1688,8 +1689,10 @@ fn a_live_join_ends_where_its_range_says() {
 	let live = Start::live(Some(Duration::from_secs(1)));
 	assert_eq!(reach(Start::Time(1000), Some(2000)), vec![2000, 1500, 1000]);
 	assert_eq!(reach(Start::Time(4500), None), vec![5000, 4500]);
-	assert_eq!(reach(live, Some(4000)), vec![4000, 3500, 3000]);
-	assert_eq!(reach(live, Some(500)), vec![500, 0]);
+	assert_eq!(reach(live, Some(4000)), vec![4000], "1 s behind the edge at 5000");
+	assert_eq!(reach(live, Some(500)), Vec::<u64>::new());
+	// Position and unbounded-start history likewise only end there.
+	assert_eq!(reach(Start::Oldest, Some(1000)), vec![1000, 500, 0]);
 	// The latest group is past the end.
 	assert_eq!(reach(Start::LATEST, Some(1000)), Vec::<u64>::new());
 }
@@ -5573,12 +5576,12 @@ fn an_evicted_successor_past_an_unserved_one_still_bounds_the_reach() {
 }
 
 /// An evicted empty group does not hide the stamped group the cache let go of above it, in
-/// either eviction order: the index keeps the lowest stamped group in the gap. A
-/// reader that does not serve that group is not judged by it.
+/// either eviction order: the index keeps the lowest stamped group in the gap. That holds
+/// whether or not the reader's ranges cover the evicted group.
 #[test]
 #[cfg(feature = "async")]
 fn an_evicted_empty_group_keeps_the_start_evicted_above_it() {
-	let read = |order: [u64; 2], served: Option<u64>| {
+	let read = |order: [u64; 2], ends: &[Option<u64>]| {
 		let producer = track_producer("test", Info::timed());
 		write_group(&producer, 0);
 		producer
@@ -5591,33 +5594,19 @@ fn an_evicted_empty_group_keeps_the_start_evicted_above_it() {
 		for key in order {
 			evict(&producer, key);
 		}
-		let mut ranges = vec![Range {
-			start: crate::track::Start::Oldest,
-			end: served,
+		let mut subscription = Subscription::default().with_ranges(ends.iter().map(|&end| Range {
+			start: Start::live(Some(Duration::from_secs(1))),
+			end,
 			..Default::default()
-		}];
-		if served.is_some() {
-			ranges.push(Range {
-				start: crate::track::Start::Time(3000),
-				end: None,
-				..Default::default()
-			});
-		}
-		let mut subscriber = producer.subscribe(
-			Subscription::default()
-				.with_ranges(ranges)
-				.with_max(Duration::from_secs(1)),
-		);
-		drain_groups(&mut subscriber)
+		}));
+		subscription.placed = [(0, 0), (1, 3000)].into_iter().take(ends.len()).collect();
+		drain_groups(&mut producer.subscribe(subscription))
 	};
 	for order in [[500, 1000], [1000, 500]] {
-		let all = read(order, None);
-		assert!(!all.contains(&0), "the evicted 1000 bounds it: {all:?}");
-		let skipping = read(order, Some(500));
-		assert!(
-			skipping.contains(&0),
-			"1000 is not served, so 3000 bounds it: {skipping:?}"
-		);
+		for ends in [&[None][..], &[Some(500), None]] {
+			let groups = read(order, ends);
+			assert_eq!(groups, [3000], "the evicted 1000 bounds group 0 under {ends:?}");
+		}
 	}
 }
 
@@ -5765,21 +5754,8 @@ fn a_walk_finds_what_a_fresh_search_does() {
 				_ => {}
 			}
 		}
-		let runs = (0..1 + next(4)).map(|_| {
-			let start = next(KEYS);
-			start..=start + next(8)
-		});
-		let servable = match next(3) {
-			0 => Servable::ALL,
-			1 => Servable::Run {
-				start: next(8),
-				end: Some(KEYS - next(8)),
-			},
-			_ => Servable::covering(
-				super::super::subscription::Cover::new(runs),
-				(next(3) == 0).then(|| next(KEYS + 2)),
-				&Default::default(),
-			),
+		let servable = Servable {
+			end: (next(2) == 0).then(|| KEYS - next(8)),
 		};
 		let state = producer.state.read();
 		let mut walk = Walk::new(&state, &servable);
@@ -6806,7 +6782,7 @@ fn a_read_finding_the_end_places_its_waiting_join_first() {
 		let noop = kio::Waiter::noop();
 		cursor.sync();
 		producer.finish_shared().unwrap();
-		let Poll::Ready(Ok(mut drift)) = cursor.poll_drift(&cursor.servable, &noop) else {
+		let Poll::Ready(Ok(mut drift)) = cursor.poll_drift(&cursor.servable(), &noop) else {
 			panic!("a drift");
 		};
 		let walked = match ordered {
@@ -9106,7 +9082,7 @@ fn an_evicted_live_edge_convicts_nothing() {
 		naming: None,
 		bound: None,
 		edge: state.drift_edge(&Servable::ALL),
-		coverage: None,
+		judged: Some(Servable::ALL),
 	};
 	assert!(
 		state.is_stale(0, &drift.edge, drift.budget.at(0)),
@@ -9156,19 +9132,25 @@ fn a_lower_key_is_never_the_live_edge() {
 
 #[test]
 #[cfg(feature = "async")]
-fn a_range_behind_the_live_edge_keeps_its_newest_group() {
+fn only_a_local_cap_keeps_its_newest_group_behind_the_live_edge() {
 	let mut producer = track_producer("test", Info::timed());
 	for second in 0..=10 {
 		append_at(&mut producer, second * 1000);
 	}
 
-	// Drift is measured under where the range ends, so with a zero budget its own newest
-	// group is still fresh: the groups past it are not ones it reads.
-	let mut subscriber = producer.subscribe(superseding(1));
+	// Drift is measured below a local cap, so with a zero budget the newest group under it
+	// is still fresh: the reader has yet to see the groups past it.
+	let mut subscriber = producer.subscribe(superseding(None)).with_range(..2);
 	assert_eq!(drain(&mut subscriber), vec![1]);
-	let mut subscriber = producer.subscribe(superseding(1)).ordered();
+	let mut subscriber = producer.subscribe(superseding(None)).ordered().with_range(..2);
 	// Group 0 is stale against it, which the read reports before the group.
-	assert_eq!(items(&mut subscriber), ["gap 0..1 (old)", "group 1"]);
+	assert_eq!(items(&mut subscriber), ["gap 0..1 (old)", "group 1", "pending"]);
+
+	// The range's own end hides nothing: every group is behind the live edge.
+	let mut subscriber = producer.subscribe(superseding(1));
+	assert_eq!(drain(&mut subscriber), Vec::<u64>::new());
+	let mut subscriber = producer.subscribe(superseding(1)).ordered();
+	assert_eq!(items(&mut subscriber), ["gap 0..2 (old)"]);
 
 	// A budget that covers it delivers the range, and nothing above it.
 	let mut subscriber = producer.subscribe(within(Duration::from_secs(30), 1));
@@ -9201,19 +9183,32 @@ fn a_bounded_range_refuses_its_last_group_past_max_age() {
 			[want, "group 2", "pending"],
 			"edge at {edge}ms, an open tail"
 		);
-		// The reader's own budget still judges only within its range.
+		// The reader's own budget judges past its range too, but not past its local cap.
 		let mut subscriber = producer.subscribe(superseding(0)).ordered();
-		assert_eq!(items(&mut subscriber), [want], "edge at {edge}ms, a zero budget");
+		assert_eq!(
+			items(&mut subscriber),
+			["gap 0..1 (old)"],
+			"edge at {edge}ms, a zero budget"
+		);
+		let mut subscriber = producer.subscribe(superseding(None)).ordered().with_range(..1);
+		assert_eq!(
+			items(&mut subscriber),
+			match edge {
+				2_500 => vec!["pending"],
+				_ => vec!["group 0", "pending"],
+			},
+			"edge at {edge}ms, a zero budget under a cap"
+		);
 	}
 }
 
 /// A group the track's max age gave up stays given up when the reader widens its budget,
 /// even once the edge that aged it is gone: the publisher's bound, not the reader's budget,
-/// judged it. Group 0 is 1.6s behind the edge past the range, and within the range only
+/// judged it. Group 0 is 1.6s behind the edge past the reader's cap, and below the cap only
 /// 0.9s behind group 1.
 #[test]
 #[cfg(feature = "async")]
-fn a_bounded_range_keeps_a_group_past_max_age_given_up_on_widening() {
+fn a_capped_reader_keeps_a_group_past_max_age_given_up_on_widening() {
 	let mut producer = track_producer("test", Info::timed().with_max_age(Duration::from_secs(1)));
 	append_at(&mut producer, 0);
 	append_at(&mut producer, 900);
@@ -9223,7 +9218,9 @@ fn a_bounded_range_keeps_a_group_past_max_age_given_up_on_widening() {
 		bytes::Bytes::from_static(b"x"),
 	))
 	.unwrap();
-	let mut subscriber = producer.subscribe(within(Duration::from_millis(100), 1));
+	let mut subscriber = producer
+		.subscribe(within(Duration::from_millis(100), None))
+		.with_range(..2);
 	let waiter = kio::Waiter::noop();
 	assert!(subscriber.poll_drop(&waiter).is_pending());
 	assert_eq!(drain(&mut subscriber), vec![1]);
@@ -9234,7 +9231,7 @@ fn a_bounded_range_keeps_a_group_past_max_age_given_up_on_widening() {
 	);
 
 	edge.abort();
-	subscriber.update(within(Duration::from_secs(10), 1)).unwrap();
+	subscriber.update(within(Duration::from_secs(10), None)).unwrap();
 	assert_eq!(
 		drain(&mut subscriber),
 		Vec::<u64>::new(),
@@ -9264,54 +9261,49 @@ fn taking_back_reports_a_stale_group_again() {
 	}
 }
 
-/// Drift is measured only against groups the ranges cover: a group in the gap between
-/// two spans is never read, so it neither sets the edge nor replaces the newest group
-/// below it. A group in the later span is read, so it does: here group 9, where the live
-/// join lands, while group 8 below it is in the gap.
+/// Drift is measured against every group the track holds: one in the gap between two ranges is
+/// never read, but it supersedes the group below it all the same.
 #[test]
 #[cfg(feature = "async")]
-fn a_gap_between_ranges_is_not_a_drift_edge() {
-	let ranges = || {
-		let latest = |end| Range {
-			start: Start::LATEST,
-			end: Some(end),
-			..Default::default()
-		};
-		let mut ranges = Subscription::default().with_ranges([latest(1), latest(11)]);
-		ranges.placed = [(0, 0)].into();
-		ranges
-	};
+fn a_group_in_a_gap_between_ranges_is_a_drift_edge() {
+	let mut ranges = Subscription::default().with_ranges([Some(0), None].map(|end| Range {
+		start: Start::live(Some(Duration::from_secs(5))),
+		end,
+		..Default::default()
+	}));
+	ranges.placed = [(0, 0), (1, 10)].into();
 	let producer = track_producer("test", Info::timed());
-	for (key, millis) in [(0, 0), (1, 1000), (8, 8000), (9, 9000)] {
+	let write = |key: u64| {
 		let mut group = producer.create_empty(group::Info { start: key }).unwrap();
 		group
 			.write_frame(Frame::new(
-				Timestamp::from_millis(millis).unwrap(),
+				Timestamp::from_millis(key * 1000).unwrap(),
 				bytes::Bytes::from_static(b"x"),
 			))
 			.unwrap();
 		group.finish().unwrap();
-	}
-	// Under a zero budget, the newest group the ranges cover is the edge.
-	assert_eq!(drain(&mut producer.subscribe(ranges())), vec![9]);
-
-	let mut ten = producer.create_empty(group::Info { start: 10 }).unwrap();
-	ten.write_frame(Frame::new(
-		Timestamp::from_millis(10_000).unwrap(),
-		bytes::Bytes::from_static(b"x"),
-	))
-	.unwrap();
-	ten.finish().unwrap();
-	assert_eq!(drain(&mut producer.subscribe(ranges())), vec![10]);
+	};
+	write(0);
+	write(8);
+	assert_eq!(
+		drain(&mut producer.subscribe(ranges.clone())),
+		vec![0],
+		"8 s behind, but its reach is 8"
+	);
+	write(1);
+	assert_eq!(
+		drain(&mut producer.subscribe(ranges)),
+		Vec::<u64>::new(),
+		"1 bounds it 7 s behind the edge"
+	);
 }
 
-/// A group handed out before the ranges moved above it is judged against the new run,
-/// not a cached group below its start: here group 1 would put group 0 18s behind the
-/// edge, past the budget, where the run's own group 10, the latest when it joined, puts
-/// it 9s behind.
+/// A group handed out before the ranges moved above it is still judged against every newer
+/// group: group 1, which the new run leaves out, puts group 0 18s behind the edge, past the
+/// budget, though the run's own group 10 alone would put it 9s behind.
 #[kio::test]
 #[cfg(feature = "async")]
-async fn a_held_group_is_judged_against_the_moved_run() {
+async fn a_held_group_is_judged_against_groups_a_moved_run_leaves_out() {
 	let at = |millis| Timestamp::from_millis(millis).unwrap();
 	let budget = Subscription::default().with_max(Duration::from_secs(15));
 	let producer = track_producer("test", Info::timed());
@@ -9344,7 +9336,7 @@ async fn a_held_group_is_judged_against_the_moved_run() {
 
 	let pending = kio::clock::sim::spawn(async move { held.read_frame().await });
 	kio::clock::sim::yield_now().await;
-	assert!(!pending.is_finished(), "group 0 is within the budget of its run");
+	assert!(matches!(pending.await.unwrap(), Err(Error::Stream(StreamError::Old))));
 }
 
 /// A history read whose ranges passed over a group outside every range offers it once a
@@ -9393,7 +9385,7 @@ async fn a_widened_history_read_offers_a_group_it_passed_over() {
 
 /// A drift snapshot taken while the window waits on its first group is taken again once
 /// that group settles it. Groups 0 and 1 land between the snapshot and the arrival: the
-/// settled `0..=0` judges group 0 against itself, not group 1, which it never reads.
+/// settled join keeps group 0, where it started, though group 1 supersedes it.
 #[test]
 fn the_first_arrival_retakes_a_pending_drift_snapshot() {
 	for ordered in [false, true] {
@@ -9411,7 +9403,7 @@ fn the_first_arrival_retakes_a_pending_drift_snapshot() {
 		let waiter = kio::Waiter::noop();
 		cursor.sync();
 		assert!(cursor.filter.window.is_pending());
-		let Poll::Ready(Ok(mut drift)) = cursor.poll_drift(&cursor.servable, &waiter) else {
+		let Poll::Ready(Ok(mut drift)) = cursor.poll_drift(&cursor.servable(), &waiter) else {
 			unreachable!("a drift snapshot is always ready");
 		};
 
@@ -9422,14 +9414,14 @@ fn the_first_arrival_retakes_a_pending_drift_snapshot() {
 			false => cursor.poll_recv_with(&mut drift, Pick::Next, &waiter),
 		};
 		let Poll::Ready(Ok(Walked::Found(peeked))) = res else {
-			panic!("group 0 is the newest group its range reads (ordered: {ordered})");
+			panic!("the join starts at group 0 (ordered: {ordered})");
 		};
 		assert_eq!(peeked.group.start, 0);
 	}
 }
 
 /// A [`Control`] replacing the ranges and the cursor moving its cap each change only
-/// their own part of what handed-out groups are judged against, whichever goes first,
+/// their own part of what handed-out groups are judged by, whichever goes first,
 /// and with the cap moving between the ranges being written and republished.
 #[test]
 fn a_control_update_and_a_cap_never_publish_a_mismatched_pair() {
@@ -9438,11 +9430,10 @@ fn a_control_update_and_a_cap_never_publish_a_mismatched_pair() {
 			unreachable!("a local subscriber reads its own cursor");
 		};
 		let current = cursor.published.read();
-		(current.servable.clone(), current.cap)
+		(current.servable, current.budget.clone())
 	};
 	let ranges = Subscription::default().with_range(10..20);
-	// Nothing in 10..20 sits below a cap at 5.
-	let expected = (Servable::NONE, Some(5));
+	let expected = (Servable { end: Some(5) }, Budget::uniform(Duration::MAX));
 	for order in ["ranges first", "cap first", "cap between"] {
 		let producer = track_producer("test", Info::timed());
 		// Group 10 is held, so the time start names it.
@@ -9474,282 +9465,12 @@ fn a_control_update_and_a_cap_never_publish_a_mismatched_pair() {
 	}
 }
 
-/// A search over a servable window of several runs, through the reader's index of the
-/// live groups, finds what a scan of every live group would, in either direction, as
-/// groups arrive, start, abort, leave the cache, or arrive again between searches that
-/// keep the same index, and as the window is edited or replaced. Each window is searched on two tracks, as a
-/// group's expiry that moved to a replacement copy searches its reader's.
-#[test]
-fn live_index_searches_match_a_scan_of_every_live_group() {
-	// A small deterministic generator, so a failure replays.
-	let seed = std::cell::Cell::new(0x2545_f491_4f6c_dd1d_u64);
-	let next = |bound: u64| {
-		let mut x = seed.get();
-		x ^= x << 13;
-		x ^= x >> 7;
-		x ^= x << 17;
-		seed.set(x);
-		x % bound
-	};
-	const KEYS: u64 = 40;
-	let at = |millis| Timestamp::from_millis(millis).unwrap();
-	for round in 0..300 {
-		let producers = [
-			track_producer("test", Info::timed()),
-			track_producer("copy", Info::timed()),
-		];
-		let runs = |count: u64| -> Vec<_> {
-			(0..next(count + 1))
-				.map(|_| {
-					let start = next(KEYS);
-					start..=start + next(5)
-				})
-				.collect()
-		};
-		let mut cover = Cover::new(runs(8));
-		let mut layer = Vec::new();
-		let mut groups = [Vec::new(), Vec::new()];
-		let mut servable = Servable::NONE;
-		let live = Arc::<Live>::default();
-		for step in 0..30 {
-			let key = next(KEYS);
-			let track = next(2) as usize;
-			let (producer, groups) = (&producers[track], &mut groups[track]);
-			match next(6) {
-				0 | 1 => {
-					if let Ok(mut group) = producer.create_empty(group::Info { start: key }) {
-						if next(3) > 0 {
-							group
-								.write_frame(Frame::new(at(key * 10), bytes::Bytes::from_static(b"x")))
-								.unwrap();
-						}
-						groups.push(group);
-					}
-				}
-				2 => {
-					if let Some(index) = groups.iter().position(|group| group.start == key) {
-						let _ = groups
-							.swap_remove(index)
-							.handle()
-							.abort(Error::Stream(StreamError::Cancel));
-					}
-				}
-				3 => {
-					let _ = producer.modify().unwrap().uncache(key);
-				}
-				_ => {}
-			}
-			// Now and then the cap moves, keeping the runs and their index, or the runs are
-			// edited.
-			if step == 0 || next(4) == 0 {
-				let cap = (next(4) == 0).then(|| next(KEYS + 2));
-				if next(2) == 0 {
-					for run in std::mem::replace(&mut layer, runs(2)) {
-						cover.add(run, -1);
-					}
-					for run in &layer {
-						cover.add(run.clone(), 1);
-					}
-				} else if next(8) == 0 {
-					// Ranges replaced whole: a cover of another lineage.
-					layer.clear();
-					cover = Cover::new(runs(8));
-				}
-				servable = Servable::covering(cover.clone(), cap, &live);
-			}
-			for (track, producer) in producers.iter().enumerate() {
-				let state = producer.state.read();
-				let shown = |slot: &Slot| slot.is_shown().then_some(slot.group.start);
-				for from in [0, next(KEYS), next(KEYS)] {
-					for rev in [false, true] {
-						let scan = state.live(from..).filter(|(key, _)| servable.contains(**key));
-						let expected = match rev {
-							true => scan.map(|(_, slot)| slot).rev().find_map(shown),
-							false => scan.map(|(_, slot)| slot).find_map(shown),
-						};
-						let found = state.find_servable(&servable, from, rev, shown);
-						let shape = match &servable {
-							Servable::Run { start, end } => format!("run {start}..{end:?}"),
-							Servable::Runs(several) => format!("{:?} below {:?}", several.groups, several.cap),
-						};
-						let cached: Vec<_> = state.live(..).map(|(key, slot)| (*key, slot.is_shown())).collect();
-						assert_eq!(
-							found, expected,
-							"round {round} step {step} track {track} from {from}, rev {rev}: {shape}, cached {cached:?}"
-						);
-					}
-				}
-			}
-		}
-	}
-}
-
-/// A search that another search under another cover re-indexes between batches still
-/// meets only its own groups: the index follows whichever cover searched it last.
-#[test]
-fn a_search_keeps_its_cover_across_batches() {
-	let producer = track_producer("test", Info::timed());
-	let _groups: Vec<_> = (0..40)
-		.map(|key| producer.create_empty(group::Info { start: key }).unwrap())
-		.collect();
-	let live = Arc::default();
-	let mine = Cover::new([0..=9, 11..=19]);
-	let theirs = Cover::new([20..=29, 31..=39]);
-	let (ours, other) = (
-		Servable::covering(mine.clone(), None, &live),
-		Servable::covering(theirs, None, &live),
-	);
-	let state = producer.state.read();
-	let mut met = Vec::new();
-	let found = state.find_servable(&ours, 0, false, |slot: &Slot| {
-		if met.is_empty() {
-			let theirs = state.find_servable(&other, 0, false, |slot: &Slot| Some(slot.group.start));
-			assert_eq!(theirs, Some(20));
-		}
-		met.push(slot.group.start);
-		None::<()>
-	});
-	assert_eq!(found, None);
-	let expected: Vec<u64> = (0..40).filter(|key| mine.contains(*key)).collect();
-	assert_eq!(met, expected);
-}
-
-/// Once churn leaves the index holding more entries than the cache, a cache that then
-/// shrinks to its newest group still lets the index shrink, though every search answers
-/// at the newest entry and never meets the stale ones.
-#[test]
-fn the_live_index_shrinks_with_the_cache() {
-	let producer = track_producer("test", Info::timed());
-	let groups: Vec<_> = (0..100)
-		.map(|key| producer.create_empty(group::Info { start: key }).unwrap())
-		.collect();
-	let runs = Cover::new([0..=999, 1001..=u64::MAX]);
-	let servable = Servable::covering(runs, None, &Arc::default());
-	let Servable::Runs(several) = &servable else {
-		panic!("several runs");
-	};
-	let entries = || -> usize {
-		let indexes = several.live.0.lock().unwrap();
-		indexes.iter().map(|indexed| indexed.groups.len()).sum()
-	};
-	let newest = |slot: &Slot| Some(slot.group.start);
-	assert_eq!(
-		producer.state.read().find_servable(&servable, 0, true, newest),
-		Some(99)
-	);
-	assert_eq!(entries(), 100);
-
-	// Most of the cache leaves, so a prune keeps only the groups still cached.
-	for key in 0..60 {
-		producer.modify().unwrap().uncache(key).unwrap();
-	}
-	assert_eq!(
-		producer.state.read().find_servable(&servable, 0, true, newest),
-		Some(99)
-	);
-	assert_eq!(entries(), 40);
-
-	// Then all but the newest leaves.
-	for key in 60..99 {
-		producer.modify().unwrap().uncache(key).unwrap();
-	}
-	assert_eq!(
-		producer.state.read().find_servable(&servable, 0, true, newest),
-		Some(99)
-	);
-	assert_eq!(entries(), 1, "the stale entries are pruned");
-	drop(groups);
-}
-
-/// A reader whose groups still wait on a live join keeps its cap: a group past it is
-/// no newer group of the reader's.
-#[test]
-fn servable_within_keeps_the_cap_while_the_groups_wait() {
-	let live = Arc::default();
-	let pending = Servable::within(Some((None, Some(3))), &live);
-	assert!(pending.contains(2));
-	assert!(!pending.contains(3));
-	let resolved = Servable::within(Some((Some(Cover::new(std::iter::once(1..=5))), Some(3))), &live);
-	assert!(!resolved.contains(0) && resolved.contains(2) && !resolved.contains(3));
-	assert!(Servable::within(Some((None, None)), &live).contains(u64::MAX));
-	assert!(Servable::within(None, &live).contains(u64::MAX));
-}
-
-/// Capping a servable window in place keeps exactly the groups the set of its runs
-/// keeps below the cap, so the single run stays off the heap without moving a bound.
-#[test]
-fn servable_below_matches_its_runs_below_the_cap() {
-	// Inclusive (first, last) bounds, lowest first.
-	let windows: [&[(u64, u64)]; 5] = [
-		&[],
-		&[(0, u64::MAX)],
-		&[(5, 9)],
-		&[(5, u64::MAX)],
-		&[(2, 3), (6, 8), (12, u64::MAX)],
-	];
-	let caps = [
-		None,
-		Some(0),
-		Some(2),
-		Some(3),
-		Some(5),
-		Some(7),
-		Some(9),
-		Some(10),
-		Some(13),
-		Some(u64::MAX),
-	];
-	let points = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, u64::MAX - 1, u64::MAX];
-	for bounds in windows {
-		let runs = || bounds.iter().map(|&(first, last)| first..=last);
-		// The runs counted once, and again with the first counted twice.
-		let covers = [Cover::new(runs()), Cover::new(runs().chain(runs().take(1)))];
-		for groups in covers {
-			let servable = Servable::covering(groups, None, &Arc::default());
-			if let [(first, last)] = bounds {
-				assert!(
-					servable
-						== Servable::Run {
-							start: *first,
-							end: last.checked_add(1)
-						},
-					"{bounds:?}"
-				);
-			}
-			for cap in caps {
-				let expected = below(runs(), cap);
-				let capped = servable.below(cap);
-				for point in points {
-					assert_eq!(
-						capped.contains(point),
-						expected.contains(&point),
-						"{bounds:?} below {cap:?} at {point}"
-					);
-				}
-				// One run below the cap stays off the heap.
-				if let Some(run) = expected.iter().next()
-					&& expected.len() == 1
-				{
-					assert!(
-						capped
-							== Servable::Run {
-								start: *run.start(),
-								end: run.end().checked_add(1)
-							},
-						"{bounds:?} below {cap:?}"
-					);
-				}
-			}
-		}
-	}
-}
-
-/// Ranges replaced through a [`Control`] republish what a held group is judged against
-/// at once, before the cursor next reads: group 0 is judged against the run's own
-/// group 10, where its live join lands, not group 1, which the new ranges never read.
+/// Ranges replaced through a [`Control`] republish the budget a held group is judged under at
+/// once, before the cursor next reads: group 0 falls 18s behind, past the budget it was handed
+/// out under but within the new one.
 #[kio::test]
 #[cfg(feature = "async")]
-async fn a_control_update_moves_the_run_a_held_group_is_judged_against() {
+async fn a_control_update_moves_the_budget_a_held_group_is_judged_under() {
 	let at = |millis| Timestamp::from_millis(millis).unwrap();
 	let budget = Subscription::default().with_max(Duration::from_secs(15));
 	let producer = track_producer("test", Info::timed());
@@ -9765,7 +9486,7 @@ async fn a_control_update_moves_the_run_a_held_group_is_judged_against() {
 		.unwrap();
 	ten.finish().unwrap();
 	let run = Range {
-		start: Start::live(Some(Duration::from_secs(15))),
+		start: Start::live(Some(Duration::from_secs(20))),
 		end: Some(19),
 		..Default::default()
 	};
@@ -9782,7 +9503,7 @@ async fn a_control_update_moves_the_run_a_held_group_is_judged_against() {
 
 	let pending = kio::clock::sim::spawn(async move { held.read_frame().await });
 	kio::clock::sim::yield_now().await;
-	assert!(!pending.is_finished(), "group 0 is within the budget of its run");
+	assert!(!pending.is_finished(), "group 0 is within the new budget");
 	drop(subscriber);
 }
 
@@ -20013,7 +19734,7 @@ fn a_live_join_starts_at_the_group_containing_its_cutoff() {
 }
 
 /// The cutoff lies behind the newest frame, as expiry judges, not where the newest group starts,
-/// and behind a range's end below that.
+/// wherever the range ends.
 #[test]
 #[cfg(feature = "async")]
 fn a_live_joins_cutoff_lies_behind_the_newest_frame() {
@@ -20029,12 +19750,10 @@ fn a_live_joins_cutoff_lies_behind_the_newest_frame() {
 	assert_eq!(read_all(&mut reader, true), [20_000]);
 	answer_fills(&requests, |fill| panic!("asked from {:?}", fill.start()));
 
+	// All of it expired, so it ends with no history asked.
 	let mut bounded = producer.subscribe(within(max, 10_000));
-	assert!(read_all(&mut bounded, true).is_empty());
-	let Poll::Ready(Ok(Some(lookup))) = requests.poll_requested_fill(&kio::Waiter::noop()) else {
-		panic!("the cutoff is looked up");
-	};
-	assert_eq!((lookup.start().group, lookup.floor()), (8000, 0));
+	assert_eq!(read_now(&mut bounded, true), Some(None));
+	answer_fills(&requests, |fill| panic!("asked from {:?}", fill.start()));
 }
 
 /// A session's live join reaches back to the oldest group whatever its budget: its peer reads
@@ -21643,6 +21362,48 @@ fn an_ordered_reader_refills_an_evicted_group_in_order() {
 #[cfg(feature = "async")]
 fn an_ordered_reader_asks_again_for_a_refill_evicted_while_it_waits_below() {
 	check_lapsed_refill(replay(), None);
+}
+
+/// A refill the reader judged stale once it landed stays given up when the cache lets it go:
+/// asked again, a full pool would evict it and the reader write it off without end.
+#[test]
+#[cfg(feature = "async")]
+fn a_refill_written_off_as_stale_is_not_asked_again_once_evicted() {
+	let budget = Duration::from_millis(50);
+	let producer = track_producer("test", Info::timed());
+	let dynamic = producer.requests();
+	let mut live = session().with_ranges([Range::from(Start::live(Some(budget)))]);
+	live.placed = [(0, 0)].into();
+	let mut subscriber = producer.subscribe(live.ordered(Order::Ascending));
+	for key in 0..3 {
+		write_group(&producer, key);
+	}
+	evict(&producer, 1);
+	assert_eq!(drain_groups(&mut subscriber), [0, 2]);
+	let waiter = kio::Waiter::noop();
+	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
+		panic!("group 1 is a miss");
+	};
+	write_filled(fill.accept(1, None), 1);
+	drop(fill);
+	elapse(&producer, budget);
+	assert!(drain_groups(&mut subscriber).is_empty(), "group 1 expired in hand");
+	assert_eq!(drained_drops(&mut subscriber), [(1, 2)]);
+	evict(&producer, 1);
+	assert!(drain_groups(&mut subscriber).is_empty());
+	assert!(
+		dynamic.poll_requested_fill(&waiter).is_pending(),
+		"a verdict outlives the group"
+	);
+	// A wider budget overturns it.
+	let mut wide = session().with_ranges([Range::from(Start::live(None))]);
+	wide.placed = [(0, 0)].into();
+	subscriber.update(wide).unwrap();
+	assert!(drain_groups(&mut subscriber).is_empty());
+	assert!(
+		matches!(dynamic.poll_requested_fill(&waiter), Poll::Ready(Ok(Some(fill))) if fill.start().group == 1),
+		"asked again for the wider budget"
+	);
 }
 
 /// Stepping over a stale refill must request the next owed group before the reader parks.
@@ -24039,7 +23800,7 @@ fn a_fold_writes_off_only_keys_stale_by_their_own_successor() {
 			let Inner::Plain(cursor) = &subscriber.inner else {
 				unreachable!("a plain reader");
 			};
-			let Poll::Ready(Ok(drift)) = cursor.poll_drift(&cursor.servable, &kio::Waiter::noop()) else {
+			let Poll::Ready(Ok(drift)) = cursor.poll_drift(&cursor.servable(), &kio::Waiter::noop()) else {
 				return false;
 			};
 			let (state, budget) = (cursor.state.read(), drift.budget.at(key));
@@ -24184,7 +23945,7 @@ fn a_stalled_fill_is_given_up_only_for_keys_stale_by_their_own_successor() {
 			let Inner::Plain(cursor) = &subscriber.inner else {
 				unreachable!("a plain reader");
 			};
-			let Poll::Ready(Ok(drift)) = cursor.poll_drift(&cursor.servable, &waiter) else {
+			let Poll::Ready(Ok(drift)) = cursor.poll_drift(&cursor.servable(), &waiter) else {
 				return false;
 			};
 			let (state, budget) = (cursor.state.read(), drift.budget.at(key));
@@ -26123,8 +25884,8 @@ fn drops_are_named_only_within_the_ranges() {
 }
 
 /// A received stale run settles at once only a live reader no wider than the budget it was
-/// judged under, whose range covers it and everything above it; any other reader, history
-/// included, treats it as unknown. A skip settles every reader.
+/// judged under, wherever its range ends; any other reader, history or one a local cap keeps
+/// from the groups above included, treats it as unknown. A skip settles every reader.
 #[test]
 #[cfg(feature = "async")]
 fn a_received_stale_drop_settles_only_the_readers_it_covers() {
@@ -26138,7 +25899,8 @@ fn a_received_stale_drop_settles_only_the_readers_it_covers() {
 	let mut narrower = reader(Duration::from_millis(100), None);
 	let mut wider = reader(Duration::from_secs(5), None);
 	let mut history = producer.subscribe(Subscription::default().with_range(0..));
-	let mut capped = reader(budget, Some(4));
+	let mut bounded = reader(budget, Some(4));
+	let mut capped = reader(budget, None).with_range(..5);
 	write_group(&producer, 3);
 	let mut above = Subscription::default().with_ranges([Range::from(Start::live(Some(budget)))]);
 	above.placed = [(0, 3)].into();
@@ -26161,8 +25923,9 @@ fn a_received_stale_drop_settles_only_the_readers_it_covers() {
 	assert_eq!(
 		dropped(&mut capped),
 		[(4..5, Hole::Skip)],
-		"a capped range may judge otherwise"
+		"a capped reader may judge otherwise"
 	);
+	assert_eq!(dropped(&mut bounded), settled, "a range's end hides nothing");
 	assert_eq!(
 		dropped(&mut above),
 		[(4..5, Hole::Skip)],
@@ -26171,9 +25934,10 @@ fn a_received_stale_drop_settles_only_the_readers_it_covers() {
 }
 
 /// The group streams and a stale drop are unordered, so a drop may reach the copy before the
-/// groups it rests on. A reader capped where the upstream judged reads the same groups above
+/// groups it rests on. A reader capped where the upstream judged sees the same groups above
 /// the run, so it takes the verdict instead of fetching a group the groups above would
-/// still convict. A reader capped elsewhere may see other groups above the run. Mirrors JS.
+/// still convict. A reader capped elsewhere may see other groups above the run. One whose
+/// range merely ends there is judged against every group, so it needs no match. Mirrors JS.
 #[test]
 #[cfg(feature = "async")]
 fn a_received_stale_drop_settles_a_reader_capped_where_the_upstream_judged_it() {
@@ -26182,20 +25946,22 @@ fn a_received_stale_drop_settles_a_reader_capped_where_the_upstream_judged_it() 
 	let budget = Duration::from_millis(500);
 	// Only group 0 is held: the groups above the run have not arrived.
 	write_group(&producer, 0);
-	let reader = |max: Duration, last: Option<u64>| producer.subscribe(within(max, last));
-	let mut same = reader(budget, Some(3));
-	let mut narrower = reader(Duration::from_millis(100), Some(3));
-	let mut wider = reader(Duration::from_secs(5), Some(3));
-	let mut lower = reader(budget, Some(2));
-	let mut higher = reader(budget, Some(4));
-	// Reading past the live edge, it needs no cap to match.
-	let mut open = reader(budget, None);
+	let reader = |max: Duration, cap: u64| producer.subscribe(within(max, None)).with_range(..cap);
+	let mut same = reader(budget, 4);
+	let mut narrower = reader(Duration::from_millis(100), 4);
+	let mut wider = reader(Duration::from_secs(5), 4);
+	let mut lower = reader(budget, 3);
+	let mut higher = reader(budget, 5);
+	// Without a cap there is none to match, wherever its range ends.
+	let mut open = producer.subscribe(within(budget, None));
+	let mut bounded = producer.subscribe(within(budget, 2));
 	let verdict = Hole::stale(budget).capped(Some(4));
 	producer.give_up(1..3, verdict.clone());
 	let waiter = kio::Waiter::noop();
 	assert_eq!(same.poll_drop(&waiter), Poll::Ready((1..3, verdict.clone())));
 	assert_eq!(narrower.poll_drop(&waiter), Poll::Ready((1..3, verdict.clone())));
-	assert_eq!(open.poll_drop(&waiter), Poll::Ready((1..3, verdict)));
+	assert_eq!(open.poll_drop(&waiter), Poll::Ready((1..3, verdict.clone())));
+	assert_eq!(bounded.poll_drop(&waiter), Poll::Ready((1..3, verdict)));
 	for (name, subscriber) in [
 		("a wider budget", &mut wider),
 		("a lower cap", &mut lower),
@@ -26205,12 +25971,11 @@ fn a_received_stale_drop_settles_a_reader_capped_where_the_upstream_judged_it() 
 	}
 }
 
-/// A received stale run in a reader's live range settles it once a group arriving places its
-/// open join, so it reads every group above the run: it is reported then, as a scan of the
-/// whole window would, though the window grew only above the run.
+/// A received stale run in a reader's live range settles it only once a group arriving places its
+/// joins: until then the reader has started nowhere, so the run may lie outside what it reads.
 #[test]
 #[cfg(feature = "async")]
-fn a_stale_run_settles_once_the_open_range_reaches_it() {
+fn a_stale_run_settles_once_the_joins_are_placed() {
 	let producer = track_producer("test", Info::timed());
 	// An unsettled run is asked of a handler rather than given up as unfillable.
 	let _dynamic = producer.requests();
@@ -26226,10 +25991,7 @@ fn a_stale_run_settles_once_the_open_range_reaches_it() {
 	let mut reader = producer.subscribe(Subscription::default().with_ranges([first, open]));
 	producer.give_up(5..6, Hole::stale(budget));
 	let waiter = kio::Waiter::noop();
-	assert!(
-		reader.poll_drop(&waiter).is_pending(),
-		"the groups above it are not all read"
-	);
+	assert!(reader.poll_drop(&waiter).is_pending(), "no join is placed");
 	let _group = producer.create_empty(group::Info { start: 6 }).unwrap();
 	assert_eq!(reader.poll_drop(&waiter), Poll::Ready((5..6, Hole::stale(budget))));
 }
@@ -26262,30 +26024,23 @@ fn a_reported_stale_run_is_not_filled_later() {
 	assert!(!drain_groups(&mut reader).contains(&5), "5 was reported dropped");
 }
 
-/// Growing only the window can settle a drop that landed before, so the fill asked under the
-/// narrower one is withdrawn as the drop is reported.
+/// Lifting only the cap can settle a drop that landed before, so the fill asked under it is
+/// withdrawn as the drop is reported.
 #[test]
 #[cfg(feature = "async")]
-fn a_stale_run_a_wider_window_settles_is_not_filled_later() {
+fn a_stale_run_a_lifted_cap_settles_is_not_filled_later() {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
 	let budget = Duration::from_millis(500);
 	let _group = producer.create_empty(group::Info { start: 6 }).unwrap();
 	producer.give_up(5..6, Hole::stale(budget));
-	let window = |end: Option<u64>| {
-		Subscription::default().with_ranges([Range {
-			start: Start::live(Some(budget)),
-			end,
-			..Default::default()
-		}])
-	};
-	let mut reader = producer.subscribe(window(Some(5)));
+	let mut reader = producer.subscribe(within(budget, None)).with_range(..6);
 	let noop = kio::Waiter::noop();
-	assert!(reader.poll_drop(&noop).is_pending(), "nothing above 5 is read");
+	assert!(reader.poll_drop(&noop).is_pending(), "nothing above 5 is seen");
 	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&noop) else {
 		panic!("the unsettled run is asked of a fill");
 	};
-	reader.update(window(None)).unwrap();
+	reader.set_range(..);
 	assert_eq!(reader.poll_drop(&noop), Poll::Ready((5..6, Hole::stale(budget))));
 	// In order, so no skip lands that has the reader look at its drops again.
 	for key in 0..=5 {
@@ -26491,12 +26246,12 @@ fn a_fills_old_answer_under_the_max_age_is_held_until_forgotten() {
 }
 
 /// A received stale run settles only a reader no wider than the budget it was judged under
-/// that reads every group above it: a bounded reader or a wider one asks a fill for the run
+/// that sees every group above it: a locally capped reader or a wider one asks a fill for the run
 /// instead, since the subscription that dropped it never delivers it. Group 3 is received,
 /// so the readers have a newest group to judge against. Mirrors JS.
 #[test]
 #[cfg(feature = "async")]
-fn a_received_stale_run_settles_only_a_reader_of_everything_above_it() {
+fn a_received_stale_run_settles_only_a_reader_that_sees_everything_above_it() {
 	let producer = track_producer("test", Info::timed());
 	producer.received();
 	producer.anchored();
@@ -26513,8 +26268,15 @@ fn a_received_stale_run_settles_only_a_reader_of_everything_above_it() {
 	assert!(dynamic.poll_requested_fill(&waiter).is_pending(), "nothing is asked");
 
 	let mut bounded = reader(budget, Some(1));
+	assert_eq!(bounded.poll_drop(&waiter), Poll::Ready((0..2, Hole::stale(budget))));
 	assert!(
-		bounded.poll_recv_group(&waiter).is_pending(),
+		dynamic.poll_requested_fill(&waiter).is_pending(),
+		"nor for a bounded one"
+	);
+
+	let mut capped = reader(budget, None).with_range(..2);
+	assert!(
+		capped.poll_recv_group(&waiter).is_pending(),
 		"it still wants the groups"
 	);
 	let mut wider = reader(Duration::from_secs(5), None);
@@ -26528,8 +26290,8 @@ fn a_received_stale_run_settles_only_a_reader_of_everything_above_it() {
 }
 
 /// A received stale run starting in a hole between a reader's ranges settles the part of it
-/// inside a later range that reads every group above it: that piece is reported, judged from
-/// its own start, while the keys in the hole are none of the reader's. Mirrors JS.
+/// inside a later range: that piece is reported, while the keys in the hole are none of the
+/// reader's. Mirrors JS.
 #[test]
 #[cfg(feature = "async")]
 fn a_stale_run_from_a_hole_settles_its_part_in_a_later_range() {
@@ -26551,11 +26313,43 @@ fn a_stale_run_from_a_hole_settles_its_part_in_a_later_range() {
 	producer.give_up(5..12, Hole::stale(budget));
 	let waiter = kio::Waiter::noop();
 	assert_eq!(reader.poll_drop(&waiter), Poll::Ready((10..12, Hole::stale(budget))));
-	assert_eq!(reader.next_settled_drop(5..10, &waiter), Poll::Ready(None));
-	assert_eq!(
-		reader.next_settled_drop(5..12, &waiter),
-		Poll::Ready(Some((10..12, Hole::stale(budget))))
-	);
+	assert!(reader.poll_drop(&waiter).is_pending(), "nothing in the hole");
+}
+
+/// A received stale run over history and a live join settles the part under the join's budget:
+/// that part is reported and asked of no fill, while the history is still asked. Mirrors JS.
+#[test]
+#[cfg(feature = "async")]
+fn a_stale_run_settles_a_live_join_beside_history() {
+	// The history ends short of the join, or meets it.
+	for (last, asked) in [(1, None), (3, Some(2..4))] {
+		let producer = track_producer("test", Info::timed());
+		producer.received();
+		producer.anchored();
+		let dynamic = producer.requests();
+		let budget = Duration::from_secs(1);
+		let mut ranges =
+			Subscription::default().with_ranges([Range::groups(0..last + 1), Range::from(Start::live(Some(budget)))]);
+		ranges.placed = [(1, 4)].into();
+		let mut reader = producer.subscribe(ranges);
+		write_group(&producer, 0);
+		write_group(&producer, 1);
+		write_group(&producer, 6);
+		producer.give_up(2..6, Hole::stale(budget));
+		let waiter = kio::Waiter::noop();
+		assert_eq!(drain(&mut reader), [6, 1, 0], "history through {last}");
+		assert_eq!(
+			reader.poll_drop(&waiter),
+			Poll::Ready((4..6, Hole::stale(budget))),
+			"history through {last}"
+		);
+		assert!(reader.poll_drop(&waiter).is_pending(), "history through {last}");
+		let fill = match dynamic.poll_requested_fill(&waiter) {
+			Poll::Ready(Ok(Some(fill))) => Some(fill.start().group..fill.end()),
+			_ => None,
+		};
+		assert_eq!(fill, asked, "history through {last}");
+	}
 }
 
 /// A wider coverage settling a received stale run wholly below a reader's floor owes

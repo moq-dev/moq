@@ -1611,14 +1611,19 @@ test("a live join starts by its max age alone", () => {
 	expect(readable(producer.subscribe({ ranges: [{ start: 4500n }] }))).toEqual([5000n, 4500n]);
 });
 
-// A join's end bounds it, its max age then measured from there. Mirrors the Rust
+// A join's end bounds which groups it delivers, not what ages them: its max age is still measured from
+// the live edge, while a range starting at a time never expires under it. Mirrors the Rust
 // `a_live_join_ends_where_its_range_says`.
 test("a live join ends where its range says", () => {
 	const producer = halfSecondGroups();
 	const reach = (max: Duration, end: bigint) =>
 		readable(producer.subscribe({ ranges: [{ start: { live: { min: null, max } }, end }] }));
-	expect(reach(Duration.secs(1), 4000n)).toEqual([4000n, 3500n, 3000n]);
-	expect(reach(Duration.secs(1), 500n)).toEqual([500n, 0n]);
+	// 1 s behind the edge at 5000.
+	expect(reach(Duration.secs(1), 4000n)).toEqual([4000n]);
+	expect(reach(Duration.secs(1), 500n)).toEqual([]);
+	// History only ends there.
+	expect(readable(producer.subscribe({ ranges: [{ start: 1000n, end: 2000n }] }))).toEqual([2000n, 1500n, 1000n]);
+	expect(readable(producer.subscribe({ ranges: [{ end: 1000n }] }))).toEqual([1000n, 500n, 0n]);
 	// The latest group is past the end.
 	expect(reach(Duration.ZERO, 1000n)).toEqual([]);
 });
@@ -2744,16 +2749,16 @@ test("an evicted successor still bounds the reach", async () => {
 });
 
 // An evicted empty group does not hide the stamped group the cache let go of above it, whichever
-// landed first: the index keeps the lowest stamped group, which a reader not serving it
-// never judges by. The budget outlasts the idle wait, so only media time can convict. Mirrors the
+// landed first: the index keeps the lowest stamped group, whether or not the reader's ranges cover
+// it. The budget outlasts the idle wait, so only media time can convict. Mirrors the
 // Rust `an_evicted_empty_group_keeps_the_start_evicted_above_it`.
 test("an evicted empty group keeps the start evicted above it", async () => {
 	const skipping = [{ end: 500n }, { start: 120_000n }];
 	const cases: [bigint[], typeof skipping | undefined, bigint[]][] = [
 		[[500n, 1000n], undefined, [120_000n]],
 		[[1000n, 500n], undefined, [120_000n]],
-		[[500n, 1000n], skipping, [120_000n, 0n]],
-		[[1000n, 500n], skipping, [120_000n, 0n]],
+		[[500n, 1000n], skipping, [120_000n]],
+		[[1000n, 500n], skipping, [120_000n]],
 	];
 	for (const [order, ranges, read] of cases) {
 		const clock = manualTime(10_000);
@@ -4712,9 +4717,12 @@ test("an untimed subscriber starts at the oldest fresh group", () => {
 
 test("an untimed subscriber keeps to the newest group under its end", () => {
 	const producer = untimedTrack(5);
-	const subscriber = producer.subscribe(superseding(2n));
+	// A local cap hides the groups past it, so the newest one under it is still fresh.
+	const subscriber = producer.subscribe(superseding());
 	subscriber.withRange({ end: { excluded: 3n } });
 	expect(drain(subscriber)).toEqual([2n]);
+	// A range's own end hides nothing: group 3 superseded group 2.
+	expect(drain(producer.subscribe(superseding(2n)))).toEqual([]);
 	// The latest group is past the end.
 	expect(drain(producer.subscribe({ ranges: [{ ...LATEST_RANGE, end: 2n }] }))).toEqual([]);
 });
@@ -5409,7 +5417,8 @@ test("a received stale drop settles only the readers it covers", () => {
 	const covering = reader(500);
 	const narrower = reader(100);
 	const wider = reader(5000);
-	const capped = reader(500, 4n);
+	const bounded = reader(500, 4n);
+	const capped = reader(500).withRange({ end: { excluded: 4n } });
 	// History above the run, which never goes stale.
 	const above = producer.subscribe({ ranges: [{ start: 3n }] });
 	const stale = staleHole(500);
@@ -5429,20 +5438,24 @@ test("a received stale drop settles only the readers it covers", () => {
 	expect(dropped(covering)).toEqual(settled);
 	// A narrower budget is settled too.
 	expect(dropped(narrower)).toEqual(settled);
-	// A wider budget waits, a capped range may judge otherwise, and a range above the run lacks it.
+	// A range's end hides nothing.
+	expect(dropped(bounded)).toEqual(settled);
+	// A wider budget waits, a locally capped reader may judge otherwise, and a range above the run lacks it.
 	for (const subscriber of [wider, capped, above]) expect(dropped(subscriber)).toEqual([[3n, 4n, true]]);
-	for (const subscriber of [covering, narrower, wider, capped, above]) subscriber.close();
+	for (const subscriber of [covering, narrower, wider, bounded, capped, above]) subscriber.close();
 	producer.close();
 });
 
 // The group streams and a stale drop are unordered, so a drop may reach the copy before the groups
-// it rests on. A reader capped where the upstream judged reads the same groups above the run, so it
-// takes the verdict instead of fetching a group the groups above would still convict.
+// it rests on. A reader capped where the upstream judged sees the same groups above the run, so it
+// takes the verdict instead of fetching a group the groups above would still convict. One whose range
+// merely ends there is judged against every group, so it needs no match. Mirrors the Rust test.
 test("a received stale drop settles a reader capped where the upstream judged it", () => {
 	const producer = new TrackProducer("video", { timescale: Timescale.MILLI, maxAge: null });
 	putGroup(producer, 0n, 0);
-	const reader = (max: number, end: bigint) =>
-		producer.subscribe(withMax({ delay: { max: Duration.millis(max) }, ranges: [{ end: end - 1n }] }));
+	const reader = (max: number, cap: bigint) =>
+		producer.subscribe(withMax({ delay: { max: Duration.millis(max) } })).withRange({ end: { excluded: cap } });
+	const bounded = producer.subscribe(withMax({ delay: { max: Duration.millis(500) }, ranges: [{ end: 2n }] }));
 	const same = reader(500, 4n);
 	const narrower = reader(100, 4n);
 	const wider = reader(5000, 4n);
@@ -5456,15 +5469,15 @@ test("a received stale drop settles a reader capped where the upstream judged it
 	};
 	expect(dropped(same)).toEqual([[1n, 3n]]);
 	expect(dropped(narrower)).toEqual([[1n, 3n]]);
+	expect(dropped(bounded)).toEqual([[1n, 3n]]);
 	// A wider budget still asks, and a cap apart from the verdict's may see other groups above it.
 	for (const subscriber of [wider, lower, higher]) expect(dropped(subscriber)).toEqual([]);
-	for (const subscriber of [same, narrower, wider, lower, higher]) subscriber.close();
+	for (const subscriber of [same, narrower, bounded, wider, lower, higher]) subscriber.close();
 	producer.close();
 });
 
 // A received stale run starting in a hole between a reader's ranges settles the part of it inside a
-// later range that reads every group above it: that piece is reported, judged from its own start,
-// while the keys in the hole are none of the reader's. Mirrors the Rust
+// later range: that piece is reported, while the keys in the hole are none of the reader's. Mirrors the Rust
 // `a_stale_run_from_a_hole_settles_its_part_in_a_later_range`.
 test("a stale run from a hole settles its part in a later range", () => {
 	const producer = receivedTrack({ timescale: Timescale.MILLI });
@@ -5484,10 +5497,43 @@ test("a stale run from a hole settles its part in a later range", () => {
 		hooks.dropTrackGroups(producer, 5n, 12n, staleHole(500));
 		const run = hooks.tryDrop(reader);
 		expect(run && [run.start, run.end]).toEqual([10n, 12n]);
-		expect(hooks.nextSettledDrop(reader, 5n, 10n)).toBeUndefined();
-		expect(hooks.nextSettledDrop(reader, 5n, 12n)).toEqual({ start: 10n, end: 12n, ...staleHole(500) });
+		expect(hooks.tryDrop(reader)).toBeUndefined();
 		reader.close();
 	} finally {
+		producer.close();
+	}
+});
+
+// A received stale run over history and a live join settles the part under the join's budget: that part
+// is reported and asked of no fill, while the history is still asked. Mirrors the Rust
+// `a_stale_run_settles_a_live_join_beside_history`.
+test.each([
+	["short of the join", 1n, undefined],
+	["up to the join", 3n, [2n, 4n]],
+] as const)("a stale run settles a live join beside history %s", async (_, end, asked) => {
+	const producer = receivedTrack({ timescale: Timescale.MILLI });
+	const requests = producer.requests();
+	try {
+		const reader = producer.subscribe({
+			ranges: [{ start: 0n, end }, { start: { live: { min: null, max: Duration.secs(1) } } }],
+			placed: new Map([[1, 4n]]),
+		});
+		for (const key of [0n, 1n, 6n]) putGroup(producer, key, Number(key));
+		hooks.dropTrackGroups(producer, 2n, 6n, staleHole(1000));
+		expect(drainGroups(reader)).toEqual([6n, 1n, 0n]);
+		const run = hooks.tryDrop(reader);
+		expect(run && [run.start, run.end]).toEqual([4n, 6n]);
+		expect(hooks.tryDrop(reader)).toBeUndefined();
+		let fill: [bigint, bigint] | undefined;
+		void requests.requestedFill().then((next) => {
+			fill = next && [next.start, next.end];
+		});
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(fill).toEqual(asked === undefined ? undefined : [...asked]);
+		reader.close();
+	} finally {
+		requests.close();
 		producer.close();
 	}
 });
@@ -6568,15 +6614,17 @@ for (const abort of [false, true]) {
 
 // A group the track's max age gave up stays given up when the reader widens its budget, even once
 // the edge that aged it is gone: the publisher's bound, not the reader's budget, judged it. Group 0
-// is 1.6s behind the edge past the range, and within the range only 0.9s behind group 1. Mirrors
-// the Rust `a_bounded_range_keeps_a_group_past_max_age_given_up_on_widening`.
-test("a bounded range keeps a group past max age given up on widening", () => {
+// is 1.6s behind the edge past the reader's cap, and below the cap only 0.9s behind group 1. Mirrors
+// the Rust `a_capped_reader_keeps_a_group_past_max_age_given_up_on_widening`.
+test("a capped reader keeps a group past max age given up on widening", () => {
 	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: Duration.millis(1000) });
 	stampGroup(producer, 0n, 0);
 	stampGroup(producer, 1n, 900);
 	const edge = hooks.createEmpty(producer, 2n);
 	edge.writeFrame({ payload: enc.encode("2500"), timestamp: Timestamp.fromMillis(2500) });
-	const subscriber = producer.subscribe(withMax({ delay: { max: Duration.millis(100) }, ranges: [{ end: 1n }] }));
+	const subscriber = producer
+		.subscribe(withMax({ delay: { max: Duration.millis(100) } }))
+		.withRange({ end: { excluded: 2n } });
 	// Named at the max age, so a peer reading it is settled however wide its budget.
 	expect(hooks.tryRecvGroup(subscriber, true)).toEqual({
 		kind: "drop",
@@ -6588,7 +6636,7 @@ test("a bounded range keeps a group past max age given up on widening", () => {
 	expect(drainGroups(subscriber)).toEqual([1n]);
 
 	edge.abort();
-	subscriber.update(withMax({ delay: { max: Duration.millis(10_000) }, ranges: [{ end: 1n }] }));
+	subscriber.update(withMax({ delay: { max: Duration.millis(10_000) } }));
 	expect(drainGroups(subscriber)).toEqual([]);
 	producer.close();
 });

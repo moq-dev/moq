@@ -1167,8 +1167,7 @@ impl Recovery {
 						}
 						Recv::Message(lite::SubscribeResponse::Old(old)) => {
 							let named = old.groups.start.max(groups.start)..old.groups.end.min(groups.end);
-							self.serving
-								.give_up(named, track::Hole::stale(old.max_age).capped(active.stale_cap));
+							self.serving.give_up(named, track::Hole::stale(old.max_age));
 							given_up(old.groups, Refusal::Stale, None);
 						}
 						// Nothing at or past the track's end will be produced. Lite-05 specified an

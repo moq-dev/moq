@@ -90,11 +90,11 @@ pub(in crate::model) trait Holdings {
 		Reach::Held(None)
 	}
 
-	/// The time a live join ending at `end` starts at, `latest` being the latest group: `budget`
-	/// behind the live edge, where a history handler can look it up. `None` for a join that
-	/// reaches back as [`Self::reach`] says.
-	fn cutoff(&self, latest: u64, budget: Duration, end: Option<u64>) -> Option<u64> {
-		let _ = (latest, budget, end);
+	/// The time a live join starts at, `latest` being the latest group: `budget` behind the live
+	/// edge, where a history handler can look it up. `None` for a join that reaches back as
+	/// [`Self::reach`] says.
+	fn cutoff(&self, latest: u64, budget: Duration) -> Option<u64> {
+		let _ = (latest, budget);
 		None
 	}
 
@@ -310,6 +310,7 @@ impl Budget {
 	}
 
 	/// Whether every group gets the same budget.
+	#[cfg(test)]
 	pub fn is_uniform(&self) -> bool {
 		matches!(self, Self::Uniform(_))
 	}
@@ -1524,7 +1525,7 @@ impl Window {
 		let anchor = match range.start {
 			_ if group.is_some() => None,
 			Start::Live { .. } if self.session || range.is_latest() => None,
-			Start::Live { .. } => latest.and_then(|latest| holdings.cutoff(latest, budget, range.end)),
+			Start::Live { .. } => latest.and_then(|latest| holdings.cutoff(latest, budget)),
 			_ => range.time(),
 		};
 		let placed = match (group, anchor, range.start) {

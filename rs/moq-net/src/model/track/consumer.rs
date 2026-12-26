@@ -642,15 +642,12 @@ impl Consumer {
 	/// `TrackState::stale_name`). Parks in this track's expiry index, so only a change that
 	/// can make the group stale, or land it here, wakes it. Pending for good once the track closes.
 	///
-	/// Judged within `within`, a reader's groups and its exclusive cap (see
-	/// [`Servable::within`]), else every group, searched through `live`, which the caller keeps
-	/// across polls.
+	/// Judged against every group below the reader's exclusive local `cap`.
 	pub(in super::super) fn poll_stale(
 		&self,
 		key: u64,
 		budget: Duration,
-		within: Option<(Option<Cover>, Option<u64>)>,
-		live: &Arc<Live>,
+		cap: Option<u64>,
 		waiter: &kio::Waiter,
 	) -> Poll<Duration> {
 		self.with_backend(|state| {
@@ -661,13 +658,13 @@ impl Consumer {
 					let routes = front.read().data.clone();
 					routes.register(waiter);
 					return match routes.serving() {
-						Some(copy) => copy.poll_stale(key, budget, within, live, waiter),
+						Some(copy) => copy.poll_stale(key, budget, cap, waiter),
 						None => Poll::Pending,
 					};
 				}
 				None => return Poll::Pending,
 			};
-			let servable = Servable::within(within, live);
+			let servable = Servable { end: cap };
 			let state = copy.read();
 			let clamped = clamp_max_delay(budget, state.max_age_bound());
 			state.cache.wakes().watch_held(key, waiter);
@@ -678,19 +675,14 @@ impl Consumer {
 		})
 	}
 
-	/// When a successor within `within` started the wall clock for group `key` here, if one did, as
-	/// [`Self::poll_stale`] judges it.
-	pub(in super::super) fn superseded_at(
-		&self,
-		key: u64,
-		within: Option<(Option<Cover>, Option<u64>)>,
-		live: &Arc<Live>,
-	) -> Option<crate::clock::Instant> {
+	/// When a successor below the reader's local `cap` started the wall clock for group `key` here,
+	/// if one did, as [`Self::poll_stale`] judges it.
+	pub(in super::super) fn superseded_at(&self, key: u64, cap: Option<u64>) -> Option<crate::clock::Instant> {
 		if let Some(serving) = self.serving() {
-			return serving.superseded_at(key, within, live);
+			return serving.superseded_at(key, cap);
 		}
 		self.with_state(|state| {
-			let servable = Servable::within(within, live);
+			let servable = Servable { end: cap };
 			state?.read().arrived_above(key, &servable).map(|(_, arrived)| arrived)
 		})
 	}
@@ -1316,6 +1308,15 @@ impl Consumer {
 			return serving.max(routes.skips().skipped_below(key));
 		}
 		self.with_state(|state| state.map_or(0, |state| state.read().skipped_below(key)))
+	}
+
+	/// The local cache ceiling this track judges by; see [`Subscriber::ceiling`].
+	#[cfg(feature = "async")]
+	pub(crate) fn ceiling(&self) -> Option<Duration> {
+		if let Some(serving) = self.serving() {
+			return serving.ceiling();
+		}
+		self.with_backend(|state| dispatch!(state?, |channel| channel.read().stale_naming_bound()))
 	}
 
 	/// The freshness bound this track holds every reader to, `None` when unlimited.

@@ -358,11 +358,47 @@ fn ranged(runs: &[(u64, u64)]) -> Standing<'static> {
 	}
 }
 
-/// Once the ranges move, the gaps they left between settled keys retire without a debt,
-/// past one per run the ranges hold, lowest first: the record forgets each stretch through
-/// them, so none of it counts as handed out or told, and ranges widening over it again ask
-/// for it afresh. A retired gap is never settled, which would leave such ranges owed a key
-/// nothing comes for.
+/// A wire publisher keeps delivered and reported keys when ranges move, so widening them
+/// never reopens a group or names it again. Open gaps still count toward the reader limit.
+#[test]
+fn wire_history_counts_held_gaps_outside_ranges() {
+	let mut record = Record::default();
+	record.retain_wire_history();
+	record.limit_gaps(0);
+	let inside = Cover::new(std::iter::once(10..=20));
+	record.judge_gaps(vec![(11..20, Gap::Held)], false, Some(&inside));
+	assert!(record.exceeded().is_none(), "held gaps inside the range are exempt");
+	record.judge_gaps(vec![(21..30, Gap::Held)], false, Some(&inside));
+	assert!(record.exceeded().is_some(), "held gaps outside the range are bounded");
+}
+
+#[test]
+fn moved_ranges_keep_wire_history_and_bound_open_gaps() {
+	let (_pool, track) = roomy();
+	let mut record = Record::default();
+	record.retain_wire_history();
+	record.limit_gaps(1);
+	for key in [10, 20, 30] {
+		record.delivered.insert(key);
+		record.tell(key..key + 1, Report::Final);
+	}
+	record.settle(|| track.clone(), &mut (), ranged(&[(10, 30)]));
+	assert!(record.delivered.contains(10));
+	assert!(record.told(10));
+
+	// Moving away leaves the gaps open, but the delivered and reported history remains.
+	for key in [40, 50, 60, 70] {
+		record.delivered.insert(key);
+		record.tell(key..key + 1, Report::Final);
+	}
+	record.settle(|| track.clone(), &mut (), ranged(&[(70, 70)]));
+	assert!(record.delivered.contains(10));
+	assert!(record.told(10));
+	let gaps = record.gaps();
+	record.judge_gaps(gaps, false, None);
+	assert!(record.exceeded().is_some(), "open gaps must trip the record bound");
+}
+
 #[test]
 fn moved_ranges_retire_the_gaps_they_left() {
 	let (_pool, track) = roomy();

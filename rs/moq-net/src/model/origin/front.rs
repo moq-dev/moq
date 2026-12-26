@@ -1099,12 +1099,14 @@ impl FrontServe {
 					}
 					// While another copy may still deliver, a matching replacement answers only
 					// once it delivers or ends: one failing first refuses, and that copy keeps
-					// serving. Different metadata is refused at once. An ended track's readers
-					// stay on its last copy, so a copy rerouted for its group reads answers with
-					// its info alone: it may never deliver anything unasked.
-					// Nor has one that holds only what the track already got from it delivered,
-					// while the copy of a source that withdrew still runs to its end: the track
-					// falls back to it, and its session may be silent.
+					// serving. Different metadata is refused at once. With no groups requested,
+					// info suffices. A fetch, an ended track's group read, or a reader whose
+					// ranges all end below the resume point may need this route to recover a
+					// group, but will never cause a delivery on the query's subscription.
+					//
+					// While a withdrawn copy still runs to its end, a fallback holding
+					// only what the track already got must make progress before taking
+					// over live demand. Its session may be silent.
 					let past = (io.copy.as_ref())
 						.filter(|(source, copy, _)| {
 							io.leaving == Some(*source) && asked.written <= io.passed.max(copy.written())
@@ -1116,6 +1118,7 @@ impl FrontServe {
 					if let Some(info) = &asked.info
 						&& (matches!(io.logical, Logical::Ended)
 							|| gone || matches!(&io.logical, Logical::Accepted(accepted) if accepted.info() != info)
+							|| asked.sub.as_ref().is_none_or(|held| !held.wants_groups())
 							|| asked.copy.poll_past(past, waiter).is_ready()
 							|| asked.copy.poll_complete(waiter).is_ready())
 					{

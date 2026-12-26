@@ -840,6 +840,11 @@ impl Prefs {
 		self.session && !self.feed && self.inexact == 0 && self.named > 0
 	}
 
+	/// Whether any range can deliver a group. Empty ranges are exact but name nothing.
+	pub(in crate::model) fn wants_groups(&self) -> bool {
+		self.inexact != 0 || self.named != 0
+	}
+
 	/// These preferences as a [`Subscription`], its ranges in key order. Costs every range.
 	pub fn subscription(&self) -> Subscription {
 		Subscription {

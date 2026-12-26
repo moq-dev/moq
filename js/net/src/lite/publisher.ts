@@ -64,7 +64,7 @@ import type { Count } from "../util/count.ts";
 import { GivenUp } from "../util/given_up.ts";
 import { max, min } from "../util/key.ts";
 import { Budget } from "../util/yield.ts";
-import { isEmpty, type Resolved, rangeKey } from "../window.ts";
+import { isEmpty, liveStart, type Resolved, rangeKey } from "../window.ts";
 import { type Advertised, type Advertisements, type FetchOptions, sameIdentity, trackMetaOf, wireOf } from "../wire.ts";
 import { type Add, AnnounceInit, AnnounceOk, type AnnounceRequest, encodeAnnounceBroadcast } from "./announce.ts";
 import { AnnounceStream } from "./announce_stream.ts";
@@ -1015,6 +1015,15 @@ function cursorFloor(version: Version, startGroup: bigint | undefined, latest: b
 }
 
 /**
+ * Where the read cursor stops. A lite-07 range's end only bounds which groups are delivered, which
+ * the window already does: newer groups past it still age the ones before it, so it never caps the
+ * cursor. An older wire judges only within its one range. Mirrors the Rust `cap`.
+ */
+function readCap(version: Version, endGroup: bigint | undefined): track.Bound | undefined {
+	return hasRanges(version) || endGroup === undefined ? undefined : { included: endGroup };
+}
+
+/**
  * Handles publishing broadcasts and managing their lifecycle.
  *
  * @internal
@@ -1507,8 +1516,8 @@ export class Publisher {
 		}
 		const latest = hooks.latestKey(track);
 		let floor = cursorFloor(this.version, msg.startGroup, latest);
-		// The ranges cap what is served; the floor only pins where an older wire starts.
-		track.withRange({ start: { included: floor } });
+		// The ranges cap what is served; the bounds only pin what an older wire reads and judges by.
+		track.withRange({ start: { included: floor }, end: readCap(this.version, msg.endGroup) });
 
 		// An old subscription carries both kinds until its stream track ends.
 		let datagrams = Promise.resolve();
@@ -1577,7 +1586,7 @@ export class Publisher {
 				const resolved = cursorFloor(this.version, msg.startGroup, newest);
 				if (resolved !== floor) {
 					floor = resolved;
-					track.withRange({ start: { included: floor } });
+					track.withRange({ start: { included: floor }, end: readCap(this.version, msg.endGroup) });
 				}
 			}
 			// Older drafts carry no timestamps.
@@ -1655,7 +1664,8 @@ export class Publisher {
 					joining.delete(id);
 					requested.insert(id, kept);
 					placed.set(id, at);
-					add.push([id, requestedRange(kept)]);
+					// Under its own max even when placed past its end, where it covers no group.
+					add.push([id, { ...requestedRange(range), start: liveStart(live.max ?? NO_MAX_DELAY) }]);
 				}
 				if (add.length > 0) hooks.editSubscriber(track, { retire: [...placed.keys()], add, placed });
 			};
@@ -1782,6 +1792,8 @@ export class Publisher {
 						add,
 						placed,
 					});
+					// Before a group in flight is judged by the join at the latest group alone.
+					keepJoined();
 				},
 			});
 			const finished = await this.#runTrack(track, stream.writer, controls, {
@@ -2024,7 +2036,8 @@ export class Publisher {
 		let floor = serving.floor;
 		// Before lite-07: the one max age the subscription last asked, null for none.
 		let maxDelay = serving.maxDelay;
-		const moveCursor = () => track.withRange({ start: { included: floor } });
+		const moveCursor = () =>
+			track.withRange({ start: { included: floor }, end: readCap(this.version, bounds.endGroup) });
 		// Raise the floor to `start`, keeping any higher floor already set.
 		const raiseFloor = (start: bigint) => {
 			if (start <= floor) return;
@@ -2360,8 +2373,8 @@ export class Publisher {
 				reach = 0n;
 			}
 			if (skipped.size === 0) return true;
-			// On lite-07, a subscription can also name disjoint history ranges below `reach` whose groups
-			// were already given up before delivery resolved: forward their drops too.
+			// On lite-07, a subscription can also name history ranges and placed live joins from below
+			// `reach`, whose groups were already given up before delivery resolved: forward their drops too.
 			const send: Run[] = [];
 			const maxEnd = 1n << 64n;
 			insertRun(send, reach, maxEnd);
@@ -2371,10 +2384,12 @@ export class Publisher {
 				const resolved = hooks.servingResolvedKeys(track, [...requested.keys()]);
 				for (const [index, askedRange] of [...requested.values()].entries()) {
 					const model = requestedRange(askedRange);
-					if (typeof model.start !== "bigint") continue;
+					// A placed live join owes what its max age expired from there, as old.
+					const at = typeof model.start === "bigint" ? model.start : askedRange.start?.joined?.absolute;
+					if (at === undefined) continue;
 					const to = model.end !== undefined ? model.end + 1n : maxEnd;
 					const range = resolved[index];
-					const from = model.end !== undefined && range?.floored ? range.start : model.start;
+					const from = model.end !== undefined && range?.floored ? range.start : at;
 					if (from < to) insertRun(send, from, to);
 				}
 			}
@@ -2563,8 +2578,11 @@ export class Publisher {
 		// An unjudged OLD names the narrowest live budget, capped by `Requested.held`. A held OLD had a
 		// finite Max Age when queued and shares the pre-START minimum. Mirrors the Rust `TrackRun::hole`.
 		const holeMessage = (start: bigint, end: bigint, hole: QueuedHole): SubscribeResponse => {
-			if (hole.reason !== "held-old")
-				return givenUp(start, end, hole, narrower(requested.narrowest(), requested.held), this.version);
+			if (hole.reason !== "held-old") {
+				// A judged one may have been held since a live range now gone asked for its max age.
+				const asked = narrower(requested.narrowest(), requested.held) ?? heldNarrowest;
+				return givenUp(start, end, hole, asked, this.version);
+			}
 			return givenUp(start, end, { reason: "old" }, narrower(heldNarrowest, requested.narrowest()), this.version);
 		};
 

@@ -23,7 +23,6 @@
 		//     so a formatter rewriting it would fight the generator on every `just fix`.
 		//   - Recorded audio traces, which record.ts writes one arrival per line so a
 		//     re-recording diffs cleanly; the formatter would undo that.
-		//   - crate2nix's hash cache, which `just rs cargo-nix` writes.
 		"includes": [
 			"**",
 			// Keep the project scanner out of build output and other checkouts.
@@ -40,8 +39,7 @@
 			"!rs/moq-audio/src/decode/test_data/*.ts",
 			"!**/*.svg",
 			"!doc/concept/audio-jitter/**/*.json",
-			"!test/audio-quality/traces/*.json",
-			"!rs/crate-hashes.json"
+			"!test/audio-quality/traces/*.json"
 		]
 	},
 	"linter": {
