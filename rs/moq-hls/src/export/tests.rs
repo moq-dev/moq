@@ -3939,7 +3939,7 @@ async fn playlists_list_what_the_media_holds() {
 			);
 
 			// Low-latency playlists add parts to the same segments.
-			let low_latency = LowLatency {
+			let low_latency = playlist::LowLatency {
 				hold_back: Duration::from_secs(1),
 				skip: false,
 			};

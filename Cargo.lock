@@ -3870,6 +3870,7 @@ dependencies = [
  "object_store",
  "percent-encoding",
  "quick_cache",
+ "reqwest",
  "serde",
  "serde_json",
  "swole",

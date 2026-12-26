@@ -38,6 +38,8 @@ klaw = { workspace = true }
 moq-crypto = { path = "../moq-crypto", default-features = false, features = ["provider"] }
 moq-tokio = { path = "../moq-tokio", default-features = false }
 object_store = { workspace = true, features = ["fs", "aws-base", "reqwest"] }
+# The S3 tests install moq-crypto's provider for object_store's HTTP client.
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
 swole = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "process", "rt", "sync", "test-util", "time"] }

@@ -34,8 +34,8 @@ pub trait Stats: Send + Sync {
 		None
 	}
 
-	/// Record that the link now holds `held` routes and claims across all its services, as
-	/// [`Limits::claims`](crate::link::Limits::claims) counts them: every change, and never past the limit.
+	/// Record each change in the number of routes and claims held across all services on the link.
+	/// `held` never exceeds the link's claim limit.
 	fn claims(&self, held: usize) {
 		let _ = held;
 	}

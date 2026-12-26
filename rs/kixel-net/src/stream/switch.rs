@@ -350,7 +350,7 @@ impl Loads {
 
 /// Counts a tunnel among [`Loads`] until its last clone drops, one for each way.
 #[derive(Clone)]
-pub(crate) struct Load(#[expect(dead_code, reason = "held for its drop")] Arc<Loaded>);
+pub(crate) struct Load(#[cfg_attr(feature = "_kixel", expect(dead_code, reason = "held for its drop"))] Arc<Loaded>);
 
 struct Loaded {
 	loads: Loads,
