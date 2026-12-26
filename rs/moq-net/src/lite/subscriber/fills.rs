@@ -897,7 +897,7 @@ impl Recovery {
 			max_age: None,
 			reopened: false,
 		};
-		let mut establish = serve.register(request, Some(copy));
+		let mut establish = serve.register(request, &serving.consume(), Some(copy));
 		establish.fin = one_shot;
 		Self {
 			serve: serve.clone(),

@@ -2,7 +2,7 @@
 //! its neighbours notice seconds apart, failures at one instant on a mesh larger than any
 //! exhaustive check, and no group crossing a link twice for one subscription.
 
-use super::{CADENCE, Feed, Join, Mesh, Source, measured, readers, reports, ring, shown};
+use super::{CADENCE, Feed, Join, Mesh, Reader, Source, measured, readers, reports, ring, shown};
 use crate::path_routes::{cut, lite07, quiesce};
 use crate::support::Rng;
 
@@ -122,7 +122,7 @@ async fn failures(seed: u64, relays: usize) -> Duration {
 	}
 	let ingests = [0, relays / 2];
 	let source = Source::new(1, None);
-	let _feed = Feed::start(vec![source.track.clone()], "P");
+	let _feed = Feed::grouped(vec![source.track.clone()], "P", 10);
 	let mut pushes = Vec::new();
 	for &ingest in &ingests {
 		pushes.push(source.push(&mesh.relays[ingest], lite07(), 1).await);
@@ -325,5 +325,71 @@ async fn a_route_moving_partway_through_a_group_resends_no_frame() {
 				"{case}: {crossed} crossed, {sent} sent, {received} received"
 			);
 		}
+	}
+}
+
+/// A relay dies while its next hop is reading a group. The next hop keeps the client
+/// subscription and re-subscribes through the same link to the surviving ingest, starting
+/// after the frames salvaged from the failed copy.
+#[kio::test]
+async fn a_failed_upstream_resumes_past_the_salvaged_group_prefix() {
+	let mut mesh = Mesh::new(4);
+	mesh.join(0, 2, Join::peer(1)).await;
+	mesh.join(1, 2, Join::peer(2)).await;
+	mesh.join(2, 3, Join::peer(1)).await;
+	let source = Source::new(1, None);
+	let _feed = Feed::grouped(vec![source.track.clone()], "P", 10);
+	let _x = source.push(&mesh.relays[0], lite07(), 1).await;
+	let _y = source.push(&mesh.relays[1], lite07(), 1).await;
+	quiesce().await;
+	let mut readers = readers(&mesh).await;
+
+	kio::clock::sleep(CADENCE * 3).await;
+	let since = kio::clock::now();
+	mesh.kill(0);
+	quiesce().await;
+	for (i, report) in reports(&mut readers, since, "upstream dies mid-group")
+		.iter()
+		.enumerate()
+	{
+		assert!(report.seamless(), "R{i}: {report:?}");
+	}
+	assert_eq!(mesh.doubled(), [], "no frame crosses A-B twice after upstream death");
+}
+
+/// [`a_failed_upstream_resumes_past_the_salvaged_group_prefix`] when the ingest after it dies too,
+/// often in the same group, and a reader then joins each relay, asking for that group whole.
+#[kio::test]
+async fn a_second_failed_upstream_resumes_past_both_prefixes() {
+	const A: usize = 3;
+	const B: usize = 4;
+	for into in 0..10 {
+		let mut mesh = Mesh::new(5);
+		for ingest in 0..A {
+			mesh.join(ingest, A, Join::peer(1 + ingest as u64)).await;
+		}
+		mesh.join(A, B, Join::peer(1)).await;
+		let source = Source::new(1, None);
+		let _feed = Feed::grouped(vec![source.track.clone()], "P", 10);
+		let mut pushed = Vec::new();
+		for ingest in 0..A {
+			pushed.push(source.push(&mesh.relays[ingest], lite07(), 1).await);
+		}
+		quiesce().await;
+		let mut readers = readers(&mesh).await;
+
+		kio::clock::sleep(CADENCE * into).await;
+		let since = kio::clock::now();
+		for ingest in 0..2 {
+			mesh.kill(ingest);
+			kio::clock::sleep(CADENCE * 3).await;
+		}
+		let _late = [A, B].map(|relay| Reader::new(&mesh.relays[relay]));
+		quiesce().await;
+		let case = format!("two upstreams die {into} frames on");
+		for (i, report) in reports(&mut readers, since, &case).iter().enumerate() {
+			assert!(report.seamless(), "{case}: R{i}: {report:?}");
+		}
+		assert_eq!(mesh.doubled(), [], "{case}: no frame crosses a link twice");
 	}
 }

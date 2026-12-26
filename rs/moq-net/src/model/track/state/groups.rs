@@ -81,6 +81,13 @@ impl TrackState {
 			.peek(key)
 	}
 
+	/// The loan standing for group `key`, whose head its pool may have reclaimed.
+	#[cfg(feature = "async")]
+	pub(in crate::model::track) fn loan(&self, key: u64) -> Option<Arc<group::Handoff>> {
+		let lent = self.data.copies.lent.lock().unwrap_or_else(PoisonError::into_inner);
+		lent.loans.get(&key).cloned()
+	}
+
 	/// Whether [`Self::lend`] would use a head of `extent` for group `key`: a cached copy adopts
 	/// it, or none holds the group from its first frame and it is worth holding for one that
 	/// arrives later.

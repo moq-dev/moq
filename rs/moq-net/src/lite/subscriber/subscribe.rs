@@ -852,6 +852,10 @@ impl TrackServe {
 			(None, Sub::Active(active)) if !fills.is_empty() => active.demand.clone(),
 			(pref, _) => pref,
 		};
+		let pref = pref.map(|pref| match &*sub {
+			Sub::Active(active) => self.keep_resumed(active.id, pref),
+			Sub::None => self.borrow_head(pref, &producer.consume()),
+		});
 		let idle = producer.idle_newest().filter(|_| opening);
 		let request = self.wire_request(pref, idle);
 		// The demand's ranges and the fills' groups, widened together until they fit.
@@ -1149,10 +1153,10 @@ impl TrackServe {
 	}
 
 	/// Open the SUBSCRIBE for `pref` alongside the TRACK still waiting on its TRACK_INFO,
-	/// registered with its copy pending. `None` when it asks for nothing.
-	pub(super) fn pipeline(&self, pref: Subscription) -> Result<Option<Pipelined>, Error> {
+	/// registered with `copy` pending. `None` when it asks for nothing.
+	pub(super) fn pipeline(&self, pref: Subscription, copy: &track::Consumer) -> Result<Option<Pipelined>, Error> {
 		// A copy not accepted yet caches nothing.
-		let Some(mut request) = self.wire_request(Some(pref.clone()), None) else {
+		let Some(mut request) = self.wire_request(Some(self.borrow_head(pref.clone(), copy)), None) else {
 			return Ok(None);
 		};
 		if self.subscriber.version.has_ranges() {
@@ -1160,7 +1164,7 @@ impl TrackServe {
 			let budget = fit::Budget::new(self.subscriber.version, fields, 0, request.ranges.len());
 			request.ranges = fit::fit(request.ranges, &Default::default(), &Default::default(), budget)?.0;
 		}
-		let establish = self.register(request, None);
+		let establish = self.register(request, copy, None);
 		Ok(Some(Pipelined {
 			pref,
 			state: PipelinedState::Opening(establish),
@@ -1202,6 +1206,7 @@ impl TrackServe {
 		};
 		let mut establish = self.register(
 			request,
+			&producer.consume(),
 			Some(Accepted {
 				recovery: None,
 				producer: producer.clone(),
@@ -1253,7 +1258,9 @@ impl TrackServe {
 	/// immediately, so a late insert races the group stream (a group whose id isn't
 	/// in the map yet is dropped, stalling the track forever). The caller
 	/// deregisters `id` if the establish fails.
-	pub(super) fn register(&self, request: Request, copy: Option<Accepted>) -> Establish {
+	///
+	/// It feeds `track`, accepted already as `copy` says or still pending.
+	pub(super) fn register(&self, request: Request, track: &track::Consumer, copy: Option<Accepted>) -> Establish {
 		let Request {
 			subscription,
 			ranges,
@@ -1290,7 +1297,7 @@ impl TrackServe {
 			true => None,
 			false => self
 				.subscriber
-				.hand_over(self, id, subscription.start().unwrap_or(0), &ranges),
+				.hand_over(self, id, subscription.start().unwrap_or(0), &ranges, track),
 		};
 
 		let session = self.subscriber.session.clone();

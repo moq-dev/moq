@@ -695,6 +695,10 @@ impl Recover {
 		}
 		lend_head(&self.handoff, self.key, &self.copy, group);
 		self.handoff = group.handoff();
+		if let Some(reader) = self.reader.as_ref().and_then(Weak::upgrade) {
+			let mut reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
+			reader.continues(self.key, &self.handoff);
+		}
 	}
 
 	/// The read continues on a copy a fill delivers, or not; see [`Self::filled`].
@@ -732,7 +736,8 @@ impl Recover {
 		// still reads it, just like a group handed out from that copy directly. The newest of
 		// the generation is the route's own copy, not a backfill of it.
 		self.lease = self.reader.as_ref().and_then(Weak::upgrade).and_then(|reader| {
-			let reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
+			let mut reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
+			reader.continues(self.key, &self.handoff);
 			reader
 				.copies
 				.iter()
