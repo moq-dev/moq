@@ -110,11 +110,9 @@ jobs:
           [[ "$base" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid base commit: $base" >&2; exit 1; }
           printf 'BASE=%s\n' "$base" >> "$GITHUB_ENV"
 
-      # Uses the shared remote mbx cache the runner's unit exports
-      # (kixel-ai/dotfiles' ci-slot/), without B2 credentials. The runner also
-      # keeps each workspace's target between groups, so Cargo finds most units
-      # fresh without asking mbx; a fresh target or another host's build hits
-      # the shared remote cache instead of compiling cold.
+      # Uses the runner's persistent mbx store. The runner also keeps each
+      # workspace's target between groups, so Cargo finds most units fresh
+      # without asking mbx.
       - name: Rust cache
         uses: ./.github/actions/rust-cache
 
