@@ -25,7 +25,7 @@ import type { Consumer as OriginConsumer, Producer as OriginProducer } from "../
 import { Stream } from "../stream.ts";
 import * as Hex from "../util/hex.ts";
 import { after } from "../util/timer.ts";
-import { hiddenOrOffline, webTransportDialed } from "./browser.ts";
+import { checkWebSocket, hiddenOrOffline, webTransportDialedFor } from "./browser.ts";
 import { parse, show } from "./endpoint.ts";
 import { DISCOVERY_REMOVED, forwardAnnounced } from "./forward.ts";
 import {
@@ -74,6 +74,7 @@ export interface WebSocketProps {
 
 	/**
 	 * The delay in milliseconds before attempting the WebSocket fallback (default: 200).
+	 * Explicit `ws:` and `wss:` URLs use only WebSocket and dial immediately.
 	 * It is 0 while WebSocket holds the last win against the host and port the fallback dials,
 	 * for five minutes or until WebTransport wins there again.
 	 */
@@ -428,6 +429,7 @@ export async function establish({ url, ...props }: ConnectProps, reached?: Reach
 	const signal = props.signal ?? NEVER_ABORTED;
 	if (signal.aborted) reached?.transport.close();
 	signal.throwIfAborted();
+	if (!props.transport) checkWebSocket(url, props.websocket);
 	// Fail before dialing; the session checks again when it attaches.
 	if (props.auth) vacant(props.auth);
 	checkCost(props.cost);
@@ -499,7 +501,7 @@ export async function reachable(
 	props: Pick<DialProps, "tokens" | "urlAuth" | "versions" | "webtransport" | "websocket" | "timeout">,
 	signal: AbortSignal,
 ): Promise<Reached | undefined> {
-	if (!webTransportDialed(props.webtransport) || signal.aborted) return undefined;
+	if (!webTransportDialedFor(url, props.webtransport) || signal.aborted) return undefined;
 	const tokens = props.tokens ?? [];
 	const offered = offer(normalizeVersions(props));
 	const carrier = { setupToken: offered.setupToken, urlAuth: props.urlAuth };
@@ -573,7 +575,7 @@ async function connectInner(
 	// Record who won the race to this server, so QUIC's next head start follows the last result.
 	// A dial that left WebTransport out raced nothing, so it records nothing.
 	const websocket = transportOf(session) === "websocket";
-	const raced = webTransportDialed(props.webtransport);
+	const raced = webTransportDialedFor(url, props.webtransport);
 	if (websocket) {
 		console.debug(show(parse(url)), "connected via WebSocket");
 		if (raced) {
@@ -629,7 +631,7 @@ async function dialRace(
 	const { promise: raced, resolve: done } = Promise.withResolvers<void>();
 	const cancel = Promise.race([raced, abort]);
 
-	const webtransport = webTransportDialed(props.webtransport)
+	const webtransport = webTransportDialedFor(url, props.webtransport)
 		? hedgeWebTransport(url, cancel, offered.alpns, props.webtransport, props.signal)
 		: undefined;
 
@@ -1016,7 +1018,12 @@ async function fetchFingerprint(url: URL, cancel: Promise<void>): Promise<Uint8A
 	void cancel.then(() => controller.abort());
 
 	try {
-		const response = await fetch(url, { signal: controller.signal });
+		const response = await fetch(url, { signal: controller.signal, redirect: "manual" });
+		// Browsers hide the redirect status and location. Other runtimes expose the 3xx.
+		if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+			const status = response.type === "opaqueredirect" ? "" : ` (HTTP ${response.status})`;
+			throw new Error(`fingerprint fetch redirected${status}, possible captive portal`);
+		}
 		if (!response.ok) throw new Error(`fingerprint fetch failed: HTTP ${response.status}`);
 
 		const body = new Uint8Array(FINGERPRINT_HEX_LENGTH);

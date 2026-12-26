@@ -8,7 +8,7 @@ import { ALPN, ALPN_05, ALPN_06, ALPN_07, Version as Lite } from "../lite/versio
 import { createMockTransportPair, manual } from "../mock.ts";
 import { Stream } from "../stream.ts";
 import { accept } from "./accept.ts";
-import { type ConnectProps, carried, connect as connectSession } from "./connect.ts";
+import { type ConnectProps, carried, connect as connectSession, reachable } from "./connect.ts";
 
 const url = new URL("https://example.com/test");
 
@@ -259,6 +259,42 @@ test("an http:// fingerprint of the wrong length or status is refused", async ()
 	} finally {
 		short.stop();
 		missing.stop();
+	}
+});
+
+test("an http:// fingerprint redirect never reaches the portal", async () => {
+	onTestFinished(new Manual().install().close);
+	const portal = fingerprintServer(() => new Response("ab".repeat(32)));
+	const server = fingerprintServer(() => Response.redirect(portal.url, 302));
+	stubTransport(function Unused(this: unknown): never {
+		throw new Error("unexpected dial");
+	});
+	try {
+		await expect(connect(server.url, { websocket: { enabled: false } })).rejects.toThrow(
+			"fingerprint fetch redirected (HTTP 302)",
+		);
+		expect(server.requests()).toBe(1);
+		expect(portal.requests()).toBe(0);
+	} finally {
+		server.stop();
+		portal.stop();
+	}
+});
+
+test("a browser's opaque fingerprint redirect is refused without a visible HTTP status", async () => {
+	onTestFinished(new Manual().install().close);
+	stubTransport(function Unused(this: unknown): never {
+		throw new Error("unexpected dial");
+	});
+	const redirect = Response.error();
+	Object.defineProperty(redirect, "type", { value: "opaqueredirect" });
+	const fetch = spyOn(globalThis, "fetch").mockResolvedValue(redirect);
+	try {
+		await expect(connect(new URL("http://relay.example/"), { websocket: { enabled: false } })).rejects.toThrow(
+			"fingerprint fetch redirected, possible captive portal",
+		);
+	} finally {
+		fetch.mockRestore();
 	}
 });
 
@@ -1583,6 +1619,34 @@ async function raceOnce(
 }
 
 // Each test below uses its own hosts, since the preference outlives the test.
+for (const scheme of ["ws", "wss"]) {
+	const target = new URL(`${scheme}://explicit-${scheme}.example.com:4443/anon`);
+
+	test(`${scheme}:// dials immediately and leaves the next HTTPS race unchanged`, async () => {
+		using clock = manual();
+		// Load QMux before measuring the dial on the manual clock.
+		await import("@moq/qmux");
+		expect(await raceOnce(clock, target, "hang", "open")).toEqual([0]);
+		const https = new URL(target);
+		https.protocol = "https:";
+		expect(await raceOnce(clock, https, "hang", "open")).toEqual([200]);
+	});
+
+	test(`${scheme}:// rejects disabled WebSocket and never probes WebTransport`, async () => {
+		using clock = manual();
+		const transports = webTransportPlan(clock, () => "ok");
+		try {
+			await expect(connect(target, { websocket: { enabled: false } })).rejects.toThrow(
+				`WebSocket is disabled but required for ${scheme}:// URLs`,
+			);
+			expect(await reachable(target, {}, new AbortController().signal)).toBeUndefined();
+			expect(transports.dials).toHaveLength(0);
+		} finally {
+			transports.restore();
+		}
+	});
+}
+
 test("a WebSocket win skips the head start for any path or query on that host and port", async () => {
 	using clock = manual();
 	const at = (path: string) => new URL(path, "https://preferred.example.com");

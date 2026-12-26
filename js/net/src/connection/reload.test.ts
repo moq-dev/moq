@@ -19,6 +19,7 @@ import { Stream } from "../stream.ts";
 import { Timescale } from "../time.ts";
 import { wireOf } from "../wire.ts";
 import { busy } from "./busy.test-util.ts";
+import { Dials } from "./dials.ts";
 import { accept } from "./index.ts";
 import { Connection } from "./pool.ts";
 import { type Backoff, pumpAnnounced, Redirects, Reload, type ReloadProps } from "./reload.ts";
@@ -845,22 +846,68 @@ for (const [name, held] of [
 	});
 }
 
-test("WebSocket retries cap at 5 s without WebTransport, even in the background", async () => {
-	using net = world();
-	const sockets = serveWebSocket(net);
-	net.show(true);
-	const reload = net.reload({
-		versions: [Lite.ALPN_06],
-		webtransport: { enabled: false },
-		websocket: {},
-		backoff: { initial: ms(4_000) },
-	});
-	for (const [index, gap] of [4_000, 5_000].entries()) {
+for (const scheme of ["ws", "wss"]) {
+	const target = new URL(`${scheme}://relay.example/room`);
+
+	test(`${scheme}:// never requests a probe credential or dials WebTransport`, async () => {
+		using net = world();
+		const sockets = serveWebSocket(net);
+		const tokens = net.own(new Dials());
+		const requests = spyOn(tokens, "request");
+		const reload = net.reload({ url: target, websocket: {}, tokens });
+		defined(await tokens.next()).present([]);
 		await net.until(() => reload.status.peek() === "connected");
-		(await sockets[index]?.session)?.abort();
-		expect(await net.until(() => sockets.length === index + 2)).toBe(gap);
-	}
+		// Pass several probe deadlines while a real QMux session stays connected.
+		await net.clock.advance(ms(70_000));
+		expect(reload.established.peek()?.transport).toBe("websocket");
+		expect(sockets).toHaveLength(1);
+		expect(net.dials).toHaveLength(0);
+		expect(requests).toHaveBeenCalledTimes(1);
+	});
+
+	test(`${scheme}:// with WebSocket disabled fails before asking for credentials`, async () => {
+		using net = world();
+		const tokens = net.own(new Dials());
+		const requests = spyOn(tokens, "request");
+		const reload = net.reload({ url: target, websocket: { enabled: false }, tokens });
+		await net.clock.advance(Duration.ZERO);
+		expect(reload.error.peek()?.message).toContain("WebSocket is disabled");
+		expect(requests).not.toHaveBeenCalled();
+		expect(net.dials).toHaveLength(0);
+	});
+}
+
+test("a redirect to a disabled WebSocket returns to the configured HTTPS relay", async () => {
+	using net = world();
+	const reload = net.reload({ websocket: { enabled: false }, backoff: constant(200) });
+	await net.until(() => reload.status.peek() === "connected");
+	await net.clock.advance(ms(1_000));
+	await sendGoaway(defined(net.dials[0]?.quic), "wss://relay.example:4444/room");
+	await net.clock.advance(ms(200));
+	expect(reload.redirect.peek()).toBeUndefined();
+	expect(net.dials.map((dial) => dial.url.href)).toEqual([url.href, url.href]);
 });
+
+for (const scheme of ["https", "ws", "wss"]) {
+	test(`WebSocket retries cap at 5 s in the background with ${scheme}:// and no WebTransport dial`, async () => {
+		using net = world();
+		const sockets = serveWebSocket(net);
+		net.show(true);
+		const reload = net.reload({
+			url: new URL(`${scheme}://relay.example/room`),
+			versions: [Lite.ALPN_06],
+			webtransport: scheme === "https" ? { enabled: false } : undefined,
+			websocket: {},
+			backoff: { initial: ms(4_000) },
+		});
+		for (const [index, gap] of [4_000, 5_000].entries()) {
+			await net.until(() => reload.status.peek() === "connected");
+			(await sockets[index]?.session)?.abort();
+			expect(await net.until(() => sockets.length === index + 2)).toBe(gap);
+		}
+		expect(net.dials).toHaveLength(0);
+	});
+}
 
 test("announced refuses a prefix no request can carry up front, before any session exists", () => {
 	const connection = new Connection({ enabled: false });

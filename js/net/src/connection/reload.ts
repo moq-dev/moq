@@ -10,7 +10,7 @@ import { untilAborted } from "../util/abort.ts";
 import { Follow, Observed } from "../util/observed.ts";
 import { after } from "../util/timer.ts";
 import { wireOf } from "../wire.ts";
-import { hiddenOrOffline, webTransportDialed } from "./browser.ts";
+import { checkWebSocket, hiddenOrOffline, webTransportDialedFor } from "./browser.ts";
 import { Budget } from "./budget.ts";
 import { type ConnectProps, establish, normalizeVersions, Reached, reachable, refusedCredential } from "./connect.ts";
 import { type Answer, Dials } from "./dials.ts";
@@ -722,6 +722,8 @@ export class Reload {
 					// asked so far wanted, as Rust's `dial` has it. Calls during it still queue.
 					if (!reusing) this.#handover.set(false);
 					try {
+						// Reject before signing, treating an undialable redirect like any failed dial.
+						checkWebSocket(dialing, this.#dial.websocket);
 						// A probe's dial already holds the tokens it signed.
 						const signed = reusing
 							? { tokens: reusing.tokens, left: this.#timeout }
@@ -1006,7 +1008,8 @@ export class Reload {
 	 */
 	async #probe(connection: Opened, dialing: URL, signal: AbortSignal): Promise<Reached> {
 		const never = new Promise<never>(() => {});
-		if (connection.transport !== "websocket" || !webTransportDialed(this.#dial.webtransport)) return never;
+		if (connection.transport !== "websocket" || !webTransportDialedFor(dialing, this.#dial.webtransport))
+			return never;
 		try {
 			for (let delay = PROBE_INITIAL; ; delay = delay.mul(2).min(PROBE_MAX)) {
 				await sleep(delay.mul(0.5 + Math.random() / 2), { signal });
@@ -1306,7 +1309,10 @@ export class Reload {
 	// quarter of the delay and all of it, so a fleet of tabs knocked offline together doesn't
 	// bunch its redials into the short default delay.
 	#backoff(): Duration {
-		const slow = hiddenOrOffline() && webTransportDialed(this.#dial.webtransport);
+		// Pace the next dial, including any change of scheme after a GOAWAY or failed redirect.
+		const dialing = this.#redirect.peek() ?? this.url.peek();
+		const slow =
+			hiddenOrOffline() && dialing !== undefined && webTransportDialedFor(dialing, this.#dial.webtransport);
 		const limit = this.#pacing.limit(slow);
 		const current = this.#delay ?? this.#pacing.initial;
 		const bounded = limit === null ? current : current.min(limit);
