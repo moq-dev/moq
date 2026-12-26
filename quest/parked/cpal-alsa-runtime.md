@@ -72,7 +72,7 @@ Guidance:
   `0.23`, matching [moq-video's PipeWire on kodecs](/quest/parked/video-pipewire-kodecs.md)),
   alongside `moq-cli`'s matching flags.
 - Tests: exercise both hosts for real in `just rs audio-devices`
-  (`rs/justfile`: private headless PipeWire daemon via `test/lib/pipewire.py`,
+  (`rs/manual.just`: private headless PipeWire daemon via `test/lib/pipewire.py`,
   and ALSA via `null` PCM plus ALSA's `pulse` plugin against
   `test/lib/pulse.py` to cover the PulseAudio fallback), a missing-library
   test per host, and `readelf -d` on a `capture,playback` build listing

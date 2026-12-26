@@ -44,8 +44,8 @@ def target_features(which="tests"):
 
 
 def dispatch_scope():
-    """The rs module's impact pattern, as sh/dispatch.sh registers it."""
-    return re.search(r"^module rs '([^']*)'", (ROOT / "sh/dispatch.sh").read_text(), re.M).group(1)
+    """The rs module's impact pattern, as sh/dispatch.d/rust.sh registers it."""
+    return re.search(r"^module rs '([^']*)'", (ROOT / "sh/dispatch.d/rust.sh").read_text(), re.M).group(1)
 
 
 def rust_reads():
@@ -230,6 +230,19 @@ class SelectTest(unittest.TestCase):
         calls = self.selected(".config/hakari.toml")
         self.assertTrue(any(call.split()[:3] == ["rs", "lint", "--workspace"] for call in calls), calls)
         self.assertRegex(".config/hakari.toml", dispatch_scope())
+
+    def test_only_the_gates_recipes_select_the_workspace(self):
+        calls = self.selected("rs/justfile")
+        self.assertTrue(any(call.split()[:3] == ["rs", "lint", "--workspace"] for call in calls), calls)
+        for action in ("lint", "test", "cross", "send-depth"):
+            with self.subTest(action=action):
+                self.assertEqual(self.selected("rs/manual.just", action=action), [])
+        # So the gate must reach no recipe there, by name or as a dependency.
+        manual = set(re.findall(r"^([a-z][\w-]*)[^:\n]*:(?!=)", (ROOT / "rs/manual.just").read_text(), re.M))
+        self.assertIn("kani", manual)
+        for source in ("rs/justfile", "sh/rs/select.sh", "sh/dispatch.d/rust.sh", "rs/xtask/src/jobs.rs"):
+            called = set(re.findall(r"\bjust rs(?: |::)([\w-]+)", (ROOT / source).read_text()))
+            self.assertEqual(called & manual, set(), source)
 
     def test_workspace_clippy_configuration_selects_workspace(self):
         # The root clippy.toml is every crate's lint policy, alone or beside one crate's change.
@@ -750,7 +763,9 @@ class SelectTest(unittest.TestCase):
                 self.assertTrue(glob, f"{crate} reads the whole repository at {source}; name the files it reads{hint}")
                 for probe in read_probes(glob):
                     self.assertRegex(
-                        probe, scope, f"{crate} reads {glob} at {source}, which sh/dispatch.sh's rs scope misses{hint}"
+                        probe,
+                        scope,
+                        f"{crate} reads {glob} at {source}, which sh/dispatch.d/rust.sh's rs scope misses{hint}",
                     )
         # The lister still finds the read behind moq-dev/moq#8459.
         self.assertIn(("rs/moq-relay", "test/**/*.toml"), [(crate, glob) for crate, glob, _ in reads])

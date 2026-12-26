@@ -90,6 +90,15 @@ swole() {
     fi
 }
 
+# Time each of the group's labels (see sh/gh/benches.py).
+benches() {
+    local line words
+    for line in "${runs[@]}"; do
+        IFS=$'\t' read -ra words <<<"$line"
+        swole "${words[@]}"
+    done
+}
+
 javascript() {
     local label=$1
     shift
@@ -118,6 +127,13 @@ nextest() {
 }
 nextest_runs=0
 
+# Listed up front, where a failed discovery stops the group.
+runs=()
+if [[ $report == rust || $report == js ]]; then
+    listed=$(python3 "$root/sh/gh/benches.py" "$1")
+    mapfile -t runs <<<"$listed"
+fi
+
 case "$1" in
     # Ignored benchmark tests under nextest, all in release builds and one at a time, so
     # none measures beside another. Each prints CSV tables whose unit-suffixed columns
@@ -138,115 +154,45 @@ case "$1" in
             --features moq-audio/playback,moq-audio/filter --lib --bin moq \
             -E 'test(benchmark_mixer_callbacks) | test(benchmark_resampler) | test(benchmark_chain_per_source) | test(benchmark_raw_audio) | test(benchmark_damage_pid_fanout) | test(benchmark_pes_staging) | test(benchmark_handles) | test(benchmark_stream_import) | test(benchmark_timebase_reservation_fanout)'
         ;;
-    # Cargo bench targets of swole's harness. A paired run builds and times each group
-    # twice, so the groups split across jobs to fit an hour each. They leave out the
-    # single-threaded targets without I/O that sh/rs/instructions.sh counts exactly instead.
-    # moq-net's session and contended targets run many setups of seconds in each side's
-    # process, so each takes a job of its own.
-    rust-bench)
-        # `_fuzz` exposes the internals moq-net's benches time, and kuic's plaintext crypto in
-        # rust-extra.
-        swole net -p moq-net --features moq-net/_fuzz \
-            --bench origin --bench routes --bench parameters --bench ranges --bench group --bench demand \
-            --bench publisher --bench refresh --bench memory --bench path --bench edges --bench standby \
-            --bench fill --bench rivals
-        swole kio -p kio --bench task_capacity --bench channel --bench contended
-        ;;
-    rust-session)
-        swole net-session -p moq-net --features moq-net/_fuzz --bench session
-        ;;
-    rust-track)
-        swole net-track -p moq-net --features moq-net/_fuzz --bench contended
-        ;;
-    rust-shared)
-        # One invocation unifies this release build instead of rebuilding shared crates
-        # independently for each target. Keep the explicit targets: --benches would add coverage.
-        swole shared -p moq-relay -p moq-stats -p moq-uring --features moq-stats/bench \
-            --bench http_idle --bench auth --bench http_auth --bench producer_tick --bench decode --bench aggregate \
-            --bench worker_turns
+    # Cargo bench targets of swole's harness, as sh/gh/benches.py finds them for the group. A
+    # paired run builds and times each group twice, so the groups split across jobs to fit an
+    # hour each, and one label unifies its packages in one release build instead of rebuilding
+    # shared crates for each. They leave out the single-threaded targets without I/O that
+    # sh/rs/instructions.sh counts exactly instead. moq-net's session and contended targets run
+    # many setups of seconds in each side's process, so each takes a job of its own.
+    # rust-extra and rust-standalone, whose targets each need a build of their own, hold what
+    # outgrew the rust-bench and rust-shared legs. rust-uring runs one target at a time, so an
+    # unsupported or skipped ring fails report validation instead of hiding behind the Tokio
+    # target's measurements.
+    rust-bench | rust-session | rust-track | rust-shared | rust-gateways | rust-extra | rust-uring)
+        benches
         ;;
     rust-relay)
-        RECONNECT_BURST_CLIENTS=100 swole relay -p moq-relay --features test-support \
-            --bench session --bench relay_endpoints --bench relay_reconnect_burst
+        RECONNECT_BURST_CLIENTS=100 benches
         ;;
     # The larger reconnect-burst fleets, timed alone: a 10,000-client call takes half a minute
     # and 4 GiB, which a paired run's samples cannot fit in the hour.
     rust-relay-burst)
         # The 100k activity fixture exceeds the hosted runner's 16 GiB. Keep it in the local sweep.
-        ACTIVITY_PUBLISHERS=10000 RECONNECT_BURST_CLIENTS=1000,10000 swole relay-burst -p moq-relay --features test-support \
-            --bench relay_reconnect_burst --bench activity
+        ACTIVITY_PUBLISHERS=10000 RECONNECT_BURST_CLIENTS=1000,10000 benches
         ;;
     # Relays on simulated QUIC, every call a whole seeded run of seconds, so it takes its own
     # hour and times its head alone: a paired run outgrows it.
     rust-relay-sim)
-        swole relay-sim -p moq-relay --features test-support --bench relay_sim
+        benches
         ;;
-    rust-gateways)
-        swole hls -p moq-hls --bench hls_export
-        swole srt -p moq-srt --bench srt_gateway
-        swole webrtc -p moq-webrtc --bench webrtc_gateway
-        swole rtmp -p moq-rtmp --bench rtmp_gateway
-        swole rtsp -p moq-rtsp --bench rtsp_ingest
-        ;;
-    # Keep added coverage out of the rust-bench and rust-shared legs. A paired run of it
-    # outgrew one hour, so it splits in two of about equal build time: rust-extra's
-    # unified build and audio-capture, and rust-standalone's targets that each need a
-    # build of their own.
-    rust-extra)
-        swole extra -p moq-archive -p moq-watch -p moq-mux -p moq-audio \
-            -p kuic -p kuic-sock -p moq-tokio -p moq-transcode -p moq-hls -p moq-video \
-            --features kuic/_fuzz,moq-video/openh264 \
-            --bench producer --bench archive_consumer --bench play_buffer \
-            --bench admission --bench batches --bench demux --bench ladder --bench fanout --bench simulation --bench tokio_connect --bench include --bench catalog_limits \
-            --bench crypto --bench frames --bench mux --bench dos \
-            --bench openh264 --bench convert
-        swole audio-capture -p moq-audio --features capture --bench capture
-        ;;
-    # qmux and moq-auth are selected by manifest, which swole finds in the base's worktree
-    # only by an absolute path.
     rust-standalone)
-        swole qmux --manifest-path "$root/rs/qmux/Cargo.toml" --bench receive
-        swole msf -p moq-msf --bench catalog
-        # moq-gst's catalog bench shares a target name with moq-mux's, so it runs on its own.
-        swole gst -p moq-gst --bench catalog
-        # moq-auth's published release is its own dev-dependency, so `-p moq-auth` is ambiguous.
-        # One fixture for every process on both sides, so each verifies the same keys and
-        # tokens and none regenerates them.
+        # One moq-auth fixture for every process on both sides, so each verifies the same keys
+        # and tokens and none regenerates them.
         fixture=$(mktemp -d)
         trap 'rm -rf "$fixture"' EXIT
-        export VERIFY_FIXTURE=$fixture/verify
-        swole auth --manifest-path "$root/rs/moq-auth/Cargo.toml" --bench verify
-        ;;
-    rust-uring)
-        # One run per target makes an unsupported/skipped ring fail report
-        # validation instead of hiding behind the Tokio target's measurements.
-        for target in udp_tokio udp_uring echo_quic shared_port session_lite unreachable_dials timers web_headers; do
-            swole "uring-$target" -p moq-uring --bench "$target"
-        done
+        VERIFY_FIXTURE=$fixture/verify benches
         ;;
     js)
-        for benchmark in broadcasts requests fills fill-probe forward reader frames drift ledger bandwidth replay varint lite-varint track resume priority subscribe-drop drop-drain window-drop recover-drops publisher-update refresh observed compression datagrams routed-claims consume-claims origin-claims exact-claims initial-listing watches timed-joins; do
-            javascript "$benchmark" just js bench "$benchmark"
+        for line in "${runs[@]}"; do
+            IFS=$'\t' read -r label script <<<"$line"
+            javascript "$label" just js bench "$script"
         done
-        javascript video-fanout just js video-fanout-bench
-        javascript qmux-record just js qmux-record-bench
-        javascript qmux-datagrams just js qmux-datagrams-bench
-        javascript qmux-send just js qmux-send-bench
-        javascript qmux-upload just js qmux-upload-bench
-        javascript cmaf just js cmaf-bench
-        javascript json-stream just js json-stream-bench
-        javascript signals just js signals-bench
-        javascript json-codec just js json-codec-bench
-        javascript json-parse just js json-parse-bench
-        javascript slow-group just js slow-group-bench
-        javascript buffered just js buffered-bench
-        javascript jitter just js jitter-bench
-        javascript audio-warmup just js audio-warmup-bench
-        javascript audio-support just js audio-support-bench
-        javascript clock just js clock-bench
-        javascript room just js room-bench
-        javascript auth just js auth-bench
-        javascript stats just js stats-bench
         ;;
     # Unmeasured smoke check of the binding benchmark runners at a token budget so they
     # keep working at this commit. Swift runs on macOS in a separate Weekly job.

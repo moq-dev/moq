@@ -32,7 +32,7 @@ Steps:
    - Update `sh/gh/release.sh` (`create_release`) so non-binary component tags (`moq-ffi-v*`, `libmoq-v*`, `moq-gst-v*`, `c-v*`, `cpp-v*`, `swift-ffi-v*`) pass `--latest=false` to `gh release create`, keeping `moq-cli` / `moq-relay` as the repository's `Latest` release (add a test in `sh/gh/release.test.sh`).
 5. **Mechanical CI enforcement**:
    - In `js/common/package.ts`, fail packaging if a public package lacks non-empty `keywords`, `homepage`, `bugs`, or `README.md`, or if `README.md` contains relative links or `github.com/.../blob/...` `<img>` `src` URLs.
-   - Add a fast Python check (with unit test registered in `sh/gh/test.txt` and `quest.toml`) verifying every `publish != false` Rust crate has non-generic `description`, `homepage`, `keywords`, a `README.md` (temporarily allowlisting any of the 6 crates owned by [docs-and-api-examples](/quest/0.22.x/cold-start-docs/docs-and-api-examples.md) that still lack one until that quest lands and drops the allowlist), and zero relative markdown links or `/blob/` image URLs in published crate/SDK READMEs.
+   - Add a fast Python check (with a `*.test.py` beside it, which `sh/gh/tooling-tests.py` finds) verifying every `publish != false` Rust crate has non-generic `description`, `homepage`, `keywords`, a `README.md` (temporarily allowlisting any of the 6 crates owned by [docs-and-api-examples](/quest/0.22.x/cold-start-docs/docs-and-api-examples.md) that still lack one until that quest lands and drops the allowlist), and zero relative markdown links or `/blob/` image URLs in published crate/SDK READMEs.
    - Verify with `just ci` and `just js check`.
 
 Public API: none. Wire: none.

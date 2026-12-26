@@ -7,7 +7,8 @@
 # Usage: sh/rs/select.sh check|check-test|lint|fix|test|sweep|platform|cross|send-depth|nvidia LISTFILE|--all
 #
 # LISTFILE holds the changed paths, one per line. `--all` is the whole
-# workspace, as is a change to anything every crate is built or tested by. A
+# workspace, as is a change to anything every crate is built or tested by, such
+# as rs/justfile but not rs/manual.just, whose recipes the gate never runs. A
 # root Cargo.toml or Cargo.lock change selects the crates it reaches when
 # CHANGED_BASE names the commit the list is diffed from, else everything.
 set -euo pipefail
@@ -113,7 +114,7 @@ select_packages() {
     # under test/interop/clients/rust/ do, so a change in the directory of a
     # target's root file, which holds that file's modules, seeds its crate.
     # Cargo leaves the manifest's `..` in `src_path`, so they are resolved here.
-    # sh/dispatch.sh's `rs` scope must match those directories too; the
+    # sh/dispatch.d/rust.sh's `rs` scope must match those directories too; the
     # selector's tests check that.
     seeds=$({
         sed -n 's/ library$//p' <<<"$owned"

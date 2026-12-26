@@ -4,6 +4,7 @@
 import contextlib
 import json
 import os
+import re
 import select
 import shutil
 import signal
@@ -65,6 +66,7 @@ class QueryTests(unittest.TestCase):
         (self.repo / "sh").mkdir(parents=True)
         for script in ("dispatch.sh", "changed.sh", "local.sh", "quest.sh", "ls-files.sh", "flake-inputs.py"):
             shutil.copy(ROOT / "sh" / script, self.repo / "sh" / script)
+        shutil.copytree(ROOT / "sh/dispatch.d", self.repo / "sh/dispatch.d")
         (self.repo / "sh/api-diff").mkdir()
         shutil.copy(ROOT / "sh/api-diff/additive.sh", self.repo / "sh/api-diff")
         shutil.copy(ROOT / "quest.toml", self.repo / "quest.toml")
@@ -671,12 +673,12 @@ esac
         # kills it, so the TERM is pending when the shell would fork rs's lint.
         # Signalling the group rather than the dispatcher keeps the dispatcher's
         # own lane-launch window out of this test.
-        script = (self.repo / "sh/dispatch.sh").read_text().splitlines()
-        line = next(n for n, text in enumerate(script, 1) if text.lstrip().startswith("check:rs)"))
+        script = (self.repo / "sh/dispatch.d/rust.sh").read_text().splitlines()
+        line = next(n for n, text in enumerate(script, 1) if text.startswith("check_rs()"))
         hook = self.root / "hook.sh"
         hook.write_text(f"""exec 9>/dev/null
 BASH_XTRACEFD=9
-declare -A hook=([dispatch.sh:{line}]=1)
+declare -A hook=([rust.sh:{line}]=1)
 PS4='${{hook[${{BASH_SOURCE##*/}}:$LINENO]:+$(kill -TERM 0; exec sleep 600)}}'
 set -x
 """)
@@ -1012,6 +1014,40 @@ esac
                 self.assertEqual(selected, set(expected.split()))
                 # The workflow lints gate every diff.
                 self.assertIn("gh check", calls)
+
+    def test_a_domain_file_selects_only_the_modules_it_registers(self):
+        # The modules whose scope is a diff's own paths, beyond those every diff runs or sh/ selects.
+        every = {"api_diff", "gh", "shell", "large_files", "text", "tooling"}
+        files = sorted((ROOT / "sh/dispatch.d").glob("*.sh"))
+        self.assertEqual(
+            {file.name for file in files},
+            {"rust.sh", "ffi.sh", "js.sh", "demo.sh", "nix.sh", "gh.sh", "docs.sh", "lint.sh"},
+        )
+        for file in files:
+            with self.subTest(file=file.name):
+                registered = set(re.findall(r"^module (\w+)", file.read_text(), re.M))
+                self.assertTrue(registered)
+                path = f"sh/dispatch.d/{file.name}"
+                self.change(path)
+                self.stub_ci()
+                times = self.root / "times"
+                result = subprocess.run(
+                    ["bash", "sh/dispatch.sh", "ci", "origin/main"],
+                    cwd=self.repo,
+                    env=dict(self.env, CHECK_TIMES=str(times)),
+                    text=True,
+                    capture_output=True,
+                )
+                self.git("checkout", "--", path)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("running everything", result.stderr)
+                ran = {line.split()[3] for line in times.read_text().splitlines()[:-1]}
+                self.assertEqual(ran, registered | every)
+                calls = (self.root / "calls").read_text()
+                self.assertNotIn("--all", calls)
+        # The runner itself still widens to every module.
+        self.change("sh/dispatch.sh")
+        self.assertIn("rs lint-changed --all", self.run_ci())
 
     def test_a_narrow_flake_bump_selects_only_the_modules_reading_it(self):
         lock = json.loads((ROOT / "flake.lock").read_text())

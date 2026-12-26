@@ -67,11 +67,12 @@ action-smoke:
 check:
     sh/xtask jobs check
 
-# Repository tooling tests: all of them, or given CHANGED, a file listing the
-# paths the merge gate's `tooling` module matched, those sh/gh/tooling-tests.py
-# picks. Nightly's full gate runs them all.
-test changed="--all":
-    sh/xtask jobs test -- {{ quote(changed) }}
+# Repository tooling tests, which sh/gh/tooling-tests.py finds: all of them, or
+# given CHANGED, a file listing the paths the merge gate's `tooling` module
+# matched, those it picks. GROUP keeps to one of quest.toml's `tooling` tasks.
+# Nightly's full gate runs them all.
+test changed="--all" group="":
+    sh/xtask jobs test -- {{ quote(changed) }} {{ if group == "" { "" } else { quote(group) } }}
 
 # Run comma-separated recipes in turn, each even when an earlier one fails: `just gh recipes "rs multicast, test drain"`.
 recipes list:

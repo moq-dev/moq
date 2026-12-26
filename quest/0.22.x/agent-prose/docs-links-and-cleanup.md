@@ -27,7 +27,7 @@ Steps:
 4. **Add `sh/docs-links.py` and `sh/docs-links.test.py`**:
    - Check every relative Markdown link and non-glob repo-relative backtick path in root governance docs (`AGENTS.md`, `CONTRIBUTING.md`, `REVIEW.md`, `RELEASE.md`, `RISK.md`, `README.md`), all nested `AGENTS.md` files, and `doc/` (excluding generated VitePress routes `/draft/`, `/lib/js/api/`, `/lib/py/api/`, `/llms*`).
    - Check that every `rs/*/Cargo.toml` crate and `js/*/package.json` package outside an explicit documented internal allowlist (`workspace-hack`, `test-env`, `moq-net-tests`, `moq-interop`, `moq-android-test`, `uniffi-bindgen`, `js/common`) appears in `doc/setup/repository.md`, expanding brace lists such as `rs/moq-{rtmp,srt,webrtc,rtsp,hls}` when collecting covered paths.
-   - Wire `sh/docs-links.py` into `sh/dispatch.sh` (running on doc/manifest/governance changes), `quest.toml`, and `sh/gh/test.txt`, and verify `python3 sh/docs-links.test.py`, `python3 sh/quest-tasks.test.py`, `quest check`, and `just ci` pass.
+   - Wire `sh/docs-links.py` into `sh/dispatch.d/docs.sh` (running on doc/manifest/governance changes) and `quest.toml`, and verify `python3 sh/docs-links.test.py`, `python3 sh/quest-tasks.test.py`, `quest check`, and `just ci` pass.
 
 Public API: none. Wire: none.
 

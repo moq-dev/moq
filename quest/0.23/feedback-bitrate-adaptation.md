@@ -36,7 +36,7 @@ Updated 2026-12-25 (maintainer, `/quest-plan` for [moq-publish.md](/quest/0.23/m
 - Add integration tests in `rs/moq-cli/src/integration/adapt.rs`:
   - `--connect` + `--listen` + `import --feedback-path ... capture` with a publish-only uplink grant proves a listening viewer's pushed feedback adapts the publisher without closing the uplink or leaking to other viewers (regression coverage for the `#13113` topology).
   - Capped simulcast sheds the upper rung while preserving live uplink probing.
-- Add shaped-network acceptance test `rs/moq-cli/src/integration/feedback_shaped.rs` (`just rs feedback-shaped`, wired into `rs/justfile` and `.github/workflows/suite-tests.yml`) proving a `capture --feedback-path` publisher adapts bitrate down and back up through a real relay under receiver-leg bufferbloat over `LISTEN`/`PUBLISH` (reusing `moq_watch::Player::test` behind `_test`).
+- Add shaped-network acceptance test `rs/moq-cli/src/integration/feedback_shaped.rs` (`just rs feedback-shaped`, wired into `rs/manual.just` and `.github/workflows/suite-tests.yml`) proving a `capture --feedback-path` publisher adapts bitrate down and back up through a real relay under receiver-leg bufferbloat over `LISTEN`/`PUBLISH` (reusing `moq_watch::Player::test` behind `_test`).
 - Update `doc/bin/cli.md`, `doc/lib/js/publish.md`, `doc/lib/js/room.md`, and `js/publish/README.md` to document sole-viewer adaptation under `--feedback-path` / `feedback-path` / `feedbackPath`, the publisher's `listen` grant requirement, and exclusive ownership of `<prefix>` while adaptation is enabled under N:1 anycast.
 - Run `just check`, `just rs feedback-shaped`, and JS tests for `@moq/net`, `@moq/publish`, and `@moq/room`.
 

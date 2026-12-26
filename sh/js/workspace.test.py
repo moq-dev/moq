@@ -38,8 +38,8 @@ class SelectionTest(unittest.TestCase):
                 package["scripts"] = {action: "fixture" for action in ("check", "test", "build")}
         self.write()
         (self.root / "test/tsconfig.json").write_text('{"exclude":["**/dist"]}')
-        (self.root / "sh").mkdir()
-        (self.root / "sh/dispatch.sh").write_text("module js '^(js/|doc/|demo/|test/)'\n")
+        (self.root / "sh/dispatch.d").mkdir(parents=True)
+        (self.root / "sh/dispatch.d/js.sh").write_text("module js '^(js/|doc/|demo/|test/)'\n")
 
     def write(self):
         (self.root / "package.json").write_text(json.dumps({"workspaces": list(self.packages)}))
@@ -54,6 +54,7 @@ class SelectionTest(unittest.TestCase):
     def test_dispatcher_passes_only_js_impact_paths(self):
         sh = self.root / "sh"
         shutil.copy(selector.ROOT / "sh/dispatch.sh", sh / "dispatch.sh")
+        shutil.copytree(selector.ROOT / "sh/dispatch.d", sh / "dispatch.d", dirs_exist_ok=True)
         shutil.copy(selector.ROOT / "sh/jq.sh", sh / "jq.sh")
         shutil.copy(selector.ROOT / "sh/quest.sh", sh / "quest.sh")
         (sh / "js").mkdir()

@@ -202,7 +202,7 @@ def closure(manifests, names, fields=("dependencies", "peerDependencies")):
 def unmapped(root, paths):
     """Existing inputs the dispatcher's static JS impact map misses, so changing one would skip its readers."""
     impact = re.compile(
-        re.search(r"^module js '([^']*)'", (root / "sh/dispatch.sh").read_text(encoding="utf-8"), re.M).group(1)
+        re.search(r"^module js '([^']*)'", (root / "sh/dispatch.d/js.sh").read_text(encoding="utf-8"), re.M).group(1)
     )
     # A directory input matches through the files under it, and an import through its file.
     return [
@@ -509,7 +509,9 @@ def run(action, plan):
 
     missing = unmapped(ROOT, plan["inputs"])
     if missing:
-        raise RuntimeError("add these cross-tree JS inputs to the js pattern in sh/dispatch.sh: " + " ".join(missing))
+        raise RuntimeError(
+            "add these cross-tree JS inputs to the js pattern in sh/dispatch.d/js.sh: " + " ".join(missing)
+        )
 
     def check_import_meta_env():
         result = subprocess.run(

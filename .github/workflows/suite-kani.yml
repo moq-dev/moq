@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Each crate registered in rs/justfile's `kani` recipe, proved in its own job.
+        # Each crate registered in rs/manual.just's `kani` recipe, proved in its own job.
         crate: [kongest, kuic, kuic-sock, moq-uring, moq-auth, moq-net, kixel-net]
     steps:
       - name: Checkout

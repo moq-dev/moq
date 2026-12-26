@@ -49,7 +49,7 @@ fn parses_jobs_and_forwarded_arguments() {
 	let Task::Jobs(args) = parse(&["jobs", "test", "changed.txt"]) else {
 		panic!("expected jobs test")
 	};
-	assert!(matches!(args.pool, super::jobs::Pool::Test { changed } if changed == ["changed.txt"]));
+	assert!(matches!(args.pool, super::jobs::Pool::Test { args } if args == ["changed.txt"]));
 	let Task::Jobs(args) = parse(&["jobs", "lint", "--", "-p", "foo"]) else {
 		panic!("expected jobs lint")
 	};
@@ -57,7 +57,7 @@ fn parses_jobs_and_forwarded_arguments() {
 	let Task::Jobs(args) = parse(&["jobs", "test", "--", "-changed.txt"]) else {
 		panic!("expected forwarded jobs test")
 	};
-	assert!(matches!(args.pool, super::jobs::Pool::Test { changed } if changed == ["-changed.txt"]));
+	assert!(matches!(args.pool, super::jobs::Pool::Test { args } if args == ["-changed.txt"]));
 	let Task::Jobs(args) = parse(&["jobs", "lint", "--", "-p", "foo"]) else {
 		panic!("expected forwarded jobs lint")
 	};

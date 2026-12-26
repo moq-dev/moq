@@ -17,7 +17,7 @@ Implementation guidance:
 - Extract pure state transitions for `moq-ffi`'s facade consumer/producer lifecycle (creation, active reads, cancel, drop, and shutdown) and verify with `klaw` and `klaw::live` in `cargo nextest`:
   - `CancelReleasesDemand`: cancelling or dropping any facade consumer or subscription handle in any reachable state releases upstream `moq-net` demand without leaking active registrations.
   - Include a negative-control mutant reproducing [moq-dev/moq#11042](https://github.com/moq-dev/moq/pull/11042) (cancelled consumer keeping demand alive) proving the model catches it.
-- Add bounded `#[cfg(kani)]` harnesses in `moq-ffi` covering its own boundary conversions (durations, slices, length/error bounds), and register `moq-ffi` in both `rs/justfile`'s `kani` recipe (its `crates` list and `prove` case) and `.github/workflows/suite-kani.yml`'s `matrix.crate` list so Nightly proves it in its own job.
+- Add bounded `#[cfg(kani)]` harnesses in `moq-ffi` covering its own boundary conversions (durations, slices, length/error bounds), and register `moq-ffi` in both `rs/manual.just`'s `kani` recipe (its `crates` list and `prove` case) and `.github/workflows/suite-kani.yml`'s `matrix.crate` list so Nightly proves it in its own job.
 - Keep the `klaw` tests fast enough for `just ci` and the Kani harnesses within Nightly's `kani` budget.
 
 Public API: none. Wire: none.

@@ -30,7 +30,7 @@ Extends `sh/api-diff/floors.py`. Add to `floors()` and `MANIFEST`:
 parsers fail to find must therefore raise an error rather than return nothing. A
 platform removed from a `platforms` list that still parses counts as dropped.
 
-Add the new manifests to `[tests.tooling-floors]` in `quest.toml`, or a change
+Add the new manifests to `[tests.tooling-api-diff]` in `quest.toml`, or a change
 to one won't run the test. Extend `floors.test.py` with raised, unchanged,
 lowered, and unreadable cases per language, and update the floors description in
 `doc/setup/dev.md` and `RELEASE.md`.

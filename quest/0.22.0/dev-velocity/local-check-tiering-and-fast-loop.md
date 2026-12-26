@@ -12,7 +12,7 @@ Decided 2026-12-25 (maintainer, `/quest-plan` inner-loop audit): ✅ make local 
 
 Measured local baselines on `azure-arm` (`origin/main`): `cargo fmt --all --check` **8.29 s** (vs **0.09 s** for changed-file `rustfmt`), `sh/rs/crypto.py` **3.6–4.3 s** (11 serial `cargo tree` targets), `sh/gh/test-inventory.py` **2.07 s**, `sh/rs/spawn.py` **1.74 s** + `sh/rs/interval.py` **1.57 s** (two separate full-tree walks), `cargo deny` **1.41 s**, `cargo hakari generate --diff` **1.04 s**, `fallow` (`dead_code`) **~19 s**, plus 4 pure-cfg `rs/*/build.rs` scripts lacking `cargo::rerun-if-changed`.
 
-Implementation (edits the split `sh/dispatch.d/{rust,js,gh}.sh` and `rs/justfile` files after `decouple-dispatch-registries-and-quest-toml.md` lands, leaving `sh/dispatch.d/nix.sh` and `quest.toml` untouched so `nix-cargo-mbx-builder.md` runs in parallel):
+Implementation (edits the split `sh/dispatch.d/{rust,js,gh}.sh` and `rs/justfile` files, leaving `sh/dispatch.d/nix.sh` and `quest.toml` untouched so `nix-cargo-mbx-builder.md` runs in parallel):
 
 1. **Tier local `just check` vs `just ci` (`strict`) and scope `sh/dispatch.sh`**:
    - Mark `module dead_code` `strict` so `fallow` runs in `just ci` / merge queue and when explicitly named in `CHECK_MODULES`, not on every local `just check`.
@@ -41,12 +41,8 @@ Implementation (edits the split `sh/dispatch.d/{rust,js,gh}.sh` and `rs/justfile
 
 Public API: none. Wire: none.
 
-## Required
-
-- [Auto-discover tooling tests/benches, split sh/dispatch.sh and rs/justfile, and group quest.toml tooling tasks](/quest/0.22.0/dev-velocity/decouple-dispatch-registries-and-quest-toml.md) - splits `sh/dispatch.sh` into `sh/dispatch.d/` and `rs/justfile` into core vs `rs/manual.just` first so tiering and `fast` recipe edits land without orchestration conflicts
-
 ## Related
 
 - [Narrow test rs builds off --workspace and deduplicate check rs passes](/quest/0.22.0/dev-velocity/rs-select-narrow-tests-and-dedup-checks.md) - complementary `sh/rs/select.sh` and `check rs` lane deduplication
-- [Replace crate2nix and rs/Cargo.nix with pure-Nix Cargo and mbx cache reuse](/quest/0.22.0/dev-velocity/nix-cargo-mbx-builder.md) - runs in parallel after the dispatch split on disjoint `sh/dispatch.d/nix.sh`
+- [Replace crate2nix and rs/Cargo.nix with pure-Nix Cargo and mbx cache reuse](/quest/0.22.0/dev-velocity/nix-cargo-mbx-builder.md) - runs in parallel on disjoint `sh/dispatch.d/nix.sh`
 - [Isolate @moq/net and @moq/watch test shards](/quest/0.22.0/dev-velocity/js-test-shard-isolation.md) - parallel JS test velocity work

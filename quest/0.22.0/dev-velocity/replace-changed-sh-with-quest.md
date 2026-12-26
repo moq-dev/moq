@@ -13,14 +13,14 @@ Non-goals: changing how `quest changed` resolves bases or filters paths; changin
 Once `## Waiting` clears:
 
 1. **Migrate all callers from `sh/changed.sh` to `quest changed`** (using `sh/quest.sh changed` where scripts invoke Quest through the host wrapper, or `quest changed` inside the dev shell, matching existing repo convention):
-   - `rs/justfile:504,508`
+   - `rs/justfile:460,464`
    - `sh/api-diff/scope.py:161-162`
-   - `sh/dispatch.sh:75-78`
+   - `sh/dispatch.sh:76-79`
    - `sh/large-files.sh:8,19,40`
    - `sh/migrate.sh:16,22`
    - `sh/rs/platform.sh:16`
    - `test/interop/run.sh:15`
-2. **Delete `sh/changed.sh` and `sh/changed.test.py`** and remove `sh/changed.sh` / `sh/changed.test.py` entries from `quest.toml:377,383,389,433,535,617` (note: [decouple-dispatch-registries-and-quest-toml.md](/quest/0.22.0/dev-velocity/decouple-dispatch-registries-and-quest-toml.md) may have already grouped `quest.toml`'s tooling tasks and split `sh/dispatch.sh`).
+2. **Delete `sh/changed.sh` and `sh/changed.test.py`** and remove the `sh/changed.sh` entry from `quest.toml`'s `tooling-api-diff` task.
 3. **Update test fixtures and harnesses that stub or copy `sh/changed.sh`**:
    - `sh/api-diff/scope.test.py:150`
    - `sh/dispatch-query.test.py:66`
@@ -31,7 +31,7 @@ Once `## Waiting` clears:
 4. **Update remaining prose references**:
    - `RISK.md:37`
    - `.github/ci-selection-audit.md:57`
-   - `quest/0.22.0/dev-velocity/decouple-dispatch-registries-and-quest-toml.md:25` and `quest/0.24/batch-count.md:21` if those quests are still open.
+   - `quest/0.24/batch-count.md:21` if that quest is still open.
 5. **Verify**:
    - Confirm `rg "changed\.sh"` finds zero remaining references.
    - Run `just gh test`, `sh/dispatch.sh check --query`, and `just ci`.
@@ -45,7 +45,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#14104](https://github.com/moq-dev/moq/issues/14104)
-
-## Related
-
-- [Auto-discover tooling tests/benches, split sh/dispatch.sh and rs/justfile, and group quest.toml tooling tasks](/quest/0.22.0/dev-velocity/decouple-dispatch-registries-and-quest-toml.md) - also edits `sh/dispatch.sh` and `quest.toml`

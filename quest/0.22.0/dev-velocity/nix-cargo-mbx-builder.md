@@ -54,10 +54,6 @@ Follow-up (non-blocking, outside this repo): configure optional `/nix-mbx` `extr
 
 Public API: none. Wire: none.
 
-## Required
-
-- [Auto-discover tooling tests/benches, split sh/dispatch.sh and rs/justfile, and group quest.toml tooling tasks](/quest/0.22.0/dev-velocity/decouple-dispatch-registries-and-quest-toml.md) - splits `sh/dispatch.sh` into `sh/dispatch.d/nix.sh` and restructures `quest.toml` first so removing `cargo_nix` never collides
-
 ## Related
 
-- [Tier local just check for fast feedback and add just rs/js fast inner loops](/quest/0.22.0/dev-velocity/local-check-tiering-and-fast-loop.md) - runs in parallel after the dispatch split on disjoint `sh/dispatch.d/` files
+- [Tier local just check for fast feedback and add just rs/js fast inner loops](/quest/0.22.0/dev-velocity/local-check-tiering-and-fast-loop.md) - runs in parallel on disjoint `sh/dispatch.d/` files

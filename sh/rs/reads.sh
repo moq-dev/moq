@@ -15,7 +15,7 @@
 # never missed; the cost is that any `../` string in such a file, such as a
 # path-traversal test input, also counts, and the source column points at it.
 # sh/rs/select.sh selects the reading crate from these, and sh/rs/select.test.py
-# checks that sh/dispatch.sh's `rs` scope covers those outside rs/. The interop clients under test/ are moq-cli examples that only
+# checks that sh/dispatch.d/rust.sh's `rs` scope covers those outside rs/. The interop clients under test/ are moq-cli examples that only
 # the interop harness runs, so their scripts stay out.
 set -euo pipefail
 # shellcheck source-path=SCRIPTDIR source=../jq.sh

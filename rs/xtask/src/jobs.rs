@@ -7,7 +7,7 @@ pub(crate) enum Pool {
 	Check,
 	Test {
 		#[usage(trailing_var_arg, allow_hyphen_values)]
-		changed: Vec<String>,
+		args: Vec<String>,
 	},
 	Lint {
 		#[usage(trailing_var_arg, allow_hyphen_values)]
@@ -27,18 +27,34 @@ impl Args {
 	}
 }
 
+/// What sh/gh/tooling-tests.py prints for these arguments.
+fn tooling_tests<'a>(args: impl Iterator<Item = &'a str>) -> Result<String> {
+	let output = Command::new("python3")
+		.arg("sh/gh/tooling-tests.py")
+		.args(args)
+		.output()?;
+	ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+	Ok(String::from_utf8(output.stdout)?)
+}
+
 impl Pool {
 	pub(crate) fn run(self) -> Result<()> {
 		let mut limit = usize::MAX;
 		let mut jobs = Vec::new();
 		match self {
 			Self::Check | Self::Test { .. } => {
-				let test = matches!(self, Self::Test { .. });
-				let list = fs::read_to_string(if test { "sh/gh/test.txt" } else { "sh/gh/check.txt" })?;
+				let list = match &self {
+					Self::Test { args } => {
+						ensure!(
+							matches!(args.len(), 1 | 2),
+							"jobs test takes a changed-file list or --all, then an optional group"
+						);
+						tooling_tests(["--list"].into_iter().chain(args[1..].iter().map(String::as_str)))?
+					}
+					_ => fs::read_to_string("sh/gh/check.txt")?,
+				};
 				let mut lines: Vec<_> = list.lines().collect();
-				if let Self::Test { changed } = self {
-					ensure!(changed.len() == 1, "jobs test takes exactly one changed-file list");
-					let changed = &changed[0];
+				if let Self::Test { args } = &self {
 					limit = if let Some(value) = env::var("CHECK_TOOLING_JOBS").ok().filter(|s| !s.is_empty()) {
 						value.parse().context("CHECK_TOOLING_JOBS must be a positive integer")?
 					} else {
@@ -54,19 +70,8 @@ impl Pool {
 						.filter(|word| word.contains(".test."))
 						.map(|word| word.trim_start_matches("./"))
 						.collect::<Vec<_>>();
-					let selected = Command::new("python3")
-						.arg("sh/gh/tooling-tests.py")
-						.arg(changed)
-						.args(&files)
-						.output()?;
-					ensure!(
-						selected.status.success(),
-						"{}",
-						String::from_utf8_lossy(&selected.stderr)
-					);
-					let picked = std::str::from_utf8(&selected.stdout)?
-						.lines()
-						.collect::<std::collections::HashSet<_>>();
+					let selected = tooling_tests([args[0].as_str()].into_iter().chain(files.iter().copied()))?;
+					let picked = selected.lines().collect::<std::collections::HashSet<_>>();
 					eprintln!("gh test: running {} of {} test files", picked.len(), files.len());
 					lines.retain(|line| {
 						line.split_whitespace()

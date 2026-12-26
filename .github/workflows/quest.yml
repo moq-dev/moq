@@ -6,7 +6,7 @@ name: Quest
 # an admin bypass. Pull request branches, quest branches included, get no CI:
 # their authors run `just check` before pushing.
 #
-# The paths mirror the quest module in sh/dispatch.sh's impact map: the
+# The paths mirror the quest module in sh/dispatch.d/gh.sh's impact map: the
 # documents, and flake.lock, which pins the validator.
 
 permissions:
