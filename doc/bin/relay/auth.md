@@ -241,7 +241,7 @@ moq auth serve --listen 127.0.0.1:4440 \
 
 - Keys in `--key`, `--key-dir`, or `--key-set` reload automatically when files change.
 - A bad JWT is always refused; it never falls back to `--public-*`. A JWT and client certificate cannot be combined on one session.
-- `--expires D` bounds grants without an expiry of their own; `--revalidate D` (minimum `1s`, requires `--expires`) re-checks live grants on that cadence; `--limits-token N` and `--limits-remote N` (require `--revalidate`) cap concurrent sessions per token and per remote address.
+- `--expires D` bounds grants without an expiry of their own; `--revalidate D` (minimum `1s`, requires `--expires`) re-checks live grants on that cadence; `--limits-token N` and `--limits-remote N` (require `--revalidate`) cap concurrent sessions per token and per remote address. With either limit set, one session may also hold at most 32 attached tokens.
 - `--listen unix:///run/moq-auth.sock` serves over a Unix socket. Bind non-loopback addresses with `--listen-secret FILE` (sent by the relay as HTTP Basic password in `--auth-url https://relay:<secret>@auth.example.com/`). It serves plain HTTP, so put a TLS-terminating proxy in front of it for a relay on another host.
 - Run `moq auth serve --help` for all options.
 

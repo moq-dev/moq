@@ -1053,6 +1053,263 @@ async fn attached_tokens_count_against_their_own_cap() {
 	assert_eq!(server.sessions.lock().unwrap().slots.len(), 2);
 }
 
+/// `request` as `event`, for the session `id`.
+fn event(id: &str, event: Event) -> Request {
+	let mut request = request("/");
+	request.id = id.into();
+	request.event = event;
+	request
+}
+
+fn ended(auth: Option<String>) -> Event {
+	Event::End {
+		auth,
+		reason: Reason::Dropped,
+		duration: Duration::ZERO,
+		bytes: Bytes::default(),
+	}
+}
+
+impl Sessions {
+	/// Assert every index says exactly what the slots do.
+	fn check(&self) {
+		let mut seen = BTreeSet::new();
+		let mut tokens = HashMap::<u64, usize>::new();
+		let mut remotes = HashMap::<IpAddr, usize>::new();
+		for (id, slot) in &self.slots {
+			seen.insert((slot.seen, id.clone()));
+			let held: HashSet<u64> = slot.credentials.values().filter_map(|held| held.token).collect();
+			held.into_iter()
+				.for_each(|token| *tokens.entry(token).or_default() += 1);
+			slot.remote
+				.into_iter()
+				.for_each(|remote| *remotes.entry(remote).or_default() += 1);
+			assert!(slot.credentials.keys().flatten().count() <= MAX_ATTACHED);
+		}
+		assert_eq!(self.seen, seen);
+		assert_eq!(self.tokens.0, tokens);
+		assert_eq!(self.remotes.0, remotes);
+	}
+}
+
+/// One JWT attached over and over fills its session's share and no more, and neither a
+/// re-check nor another session's attachments get around that.
+#[tokio::test(start_paused = true)]
+async fn a_session_holds_a_bounded_number_of_attached_tokens() {
+	let (dir, key) = key_dir();
+	let server = Server::new(Policy {
+		keys: Some(Keys::Dir(dir.path().into())),
+		limits: Limits {
+			token: Some(1),
+			remote: None,
+		},
+		..limited()
+	})
+	.unwrap();
+	let jwt = sign(&key, "demo", &[""], &[], None);
+	let request = |event| {
+		let mut request = with_setup_token(request("/demo"), Token::OUT_OF_BAND, &jwt);
+		request.id = "session".into();
+		request.event = event;
+		request
+	};
+	let attach = |index: usize| {
+		request(Event::Attach {
+			auth: format!("auth{index}"),
+		})
+	};
+	let recheck = |index: Option<usize>| {
+		request(Event::Revalidate {
+			auth: index.map(|index| format!("auth{index}")),
+		})
+	};
+	let refused = Denial::TokenLimit {
+		root: Some("demo".into()),
+	};
+	let check = || server.sessions.lock().unwrap().check();
+
+	server.answer(&request(Event::Connect)).await.unwrap();
+	for index in 0..MAX_ATTACHED {
+		server.answer(&attach(index)).await.unwrap();
+	}
+	assert_eq!(server.answer(&attach(MAX_ATTACHED)).await.unwrap_err(), refused);
+	// An attachment already held is no new one, and a re-check is answered but adds nothing.
+	server.answer(&attach(0)).await.unwrap();
+	server.answer(&recheck(Some(MAX_ATTACHED))).await.unwrap();
+	check();
+
+	// An end makes room for one.
+	server.answer(&request(ended(Some("auth0".into())))).await.unwrap();
+	server.answer(&attach(MAX_ATTACHED)).await.unwrap();
+	assert_eq!(server.answer(&attach(0)).await.unwrap_err(), refused);
+
+	// Attachments whose end was lost stop holding room after two cadences, while the session
+	// and the one attachment still re-checked live on.
+	for _ in 0..2 {
+		tokio::time::advance(Duration::from_secs(60)).await;
+		server.answer(&recheck(None)).await.unwrap();
+		server.answer(&recheck(Some(1))).await.unwrap();
+	}
+	server.answer(&attach(0)).await.unwrap();
+	check();
+	let mut held: Vec<_> = server.sessions.lock().unwrap().slots["session"]
+		.credentials
+		.keys()
+		.cloned()
+		.collect();
+	held.sort();
+	assert_eq!(held, [None, Some("auth0".into()), Some("auth1".into())]);
+
+	server.answer(&request(ended(None))).await.unwrap();
+	check();
+	assert!(server.sessions.lock().unwrap().slots.is_empty());
+}
+
+/// One session as [`Scan`] holds it.
+#[derive(Debug, PartialEq)]
+struct Scanned {
+	tokens: HashMap<Option<String>, Option<u64>>,
+	remote: Option<IpAddr>,
+	seen: Instant,
+}
+
+/// The table as a plain scan over every session, to compare the indexed one against.
+#[derive(Default)]
+struct Scan(HashMap<String, Scanned>);
+
+impl Scan {
+	fn sweep(&mut self, cadence: Duration) {
+		let now = Instant::now();
+		self.0
+			.retain(|_, slot| now.saturating_duration_since(slot.seen) < cadence.saturating_mul(2));
+	}
+
+	fn connect(&mut self, request: &Request, token: Option<u64>, limits: Limits) -> Result<(), Denial> {
+		let known = self.0.get(&request.id);
+		if let (Some(cap), Some(_)) = (limits.token, token) {
+			let holds = |slot: &Scanned| slot.tokens.values().any(|held| *held == token);
+			if !known.is_some_and(holds) && self.0.values().filter(|slot| holds(slot)).count() >= cap {
+				return Err(Denial::TokenLimit { root: None });
+			}
+		}
+		if let (Some(cap), Some(remote), None) = (limits.remote, remote(request), known)
+			&& self.0.values().filter(|slot| slot.remote == Some(remote)).count() >= cap
+		{
+			return Err(Denial::RemoteLimit { root: None });
+		}
+		self.revalidate(request, token);
+		Ok(())
+	}
+
+	fn revalidate(&mut self, request: &Request, token: Option<u64>) {
+		let seen = Instant::now();
+		let slot = self.0.entry(request.id.clone()).or_insert_with(|| Scanned {
+			tokens: HashMap::new(),
+			remote: remote(request),
+			seen,
+		});
+		slot.tokens.insert(request.event.auth().map(str::to_owned), token);
+		slot.seen = seen;
+	}
+
+	fn end(&mut self, request: &Request) {
+		match request.event.auth() {
+			Some(auth) => {
+				if let Some(slot) = self.0.get_mut(&request.id) {
+					slot.tokens.remove(&Some(auth.to_owned()));
+				}
+			}
+			None => {
+				self.0.remove(&request.id);
+			}
+		}
+	}
+}
+
+/// Random connects, attachments, re-checks, ends, clock steps, and cadence updates decide
+/// and leave behind exactly what scanning every session would, and leak no count.
+#[tokio::test(start_paused = true)]
+async fn the_indexes_match_a_full_scan() {
+	use rand::{RngExt, SeedableRng};
+	let mut refusals = [0; 2];
+	for seed in 0..16 {
+		let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+		let (mut sessions, mut scan) = (Sessions::default(), Scan::default());
+		let mut caps = Caps {
+			limits: Limits {
+				token: Some(2),
+				remote: Some(3),
+			},
+			cadence: Duration::from_secs(60),
+		};
+		for _ in 0..500 {
+			tokio::time::advance(Duration::from_secs(rng.random_range(0..12))).await;
+			if rng.random_ratio(1, 50) {
+				caps.cadence = Duration::from_secs(rng.random_range(10..90));
+			}
+			let auth = format!("auth{}", rng.random_range(0..4));
+			let either = rng.random_bool(0.5).then(|| auth.clone());
+			let kind = rng.random_range(0..4);
+			let mut request = event(
+				&format!("session{}", rng.random_range(0..12)),
+				match kind {
+					0 => Event::Connect,
+					1 => Event::Attach { auth },
+					2 => Event::Revalidate { auth: either },
+					_ => ended(either),
+				},
+			);
+			request.remote = rng
+				.random_bool(0.9)
+				.then(|| ([10, 0, 0, rng.random_range(0..3)], 1).into());
+			let token = rng.random_bool(0.9).then(|| rng.random_range(0..5));
+			if kind != 3 {
+				sessions.sweep(caps.cadence);
+				scan.sweep(caps.cadence);
+			}
+			match kind {
+				0 | 1 => {
+					let decided = sessions.connect(&request, token, caps, None);
+					assert_eq!(decided, scan.connect(&request, token, caps.limits), "seed {seed}");
+					match decided {
+						Err(Denial::TokenLimit { .. }) => refusals[0] += 1,
+						Err(_) => refusals[1] += 1,
+						Ok(()) => {}
+					}
+				}
+				2 => {
+					assert!(sessions.record(&request, token, caps.cadence));
+					scan.revalidate(&request, token);
+				}
+				_ => {
+					sessions.end(&request);
+					scan.end(&request);
+				}
+			}
+			sessions.check();
+			let held: HashMap<_, _> = sessions
+				.slots
+				.iter()
+				.map(|(id, slot)| {
+					let tokens = slot.credentials.iter().map(|(auth, held)| (auth.clone(), held.token));
+					let scanned = Scanned {
+						tokens: tokens.collect(),
+						remote: slot.remote,
+						seen: slot.seen,
+					};
+					(id.to_string(), scanned)
+				})
+				.collect();
+			assert_eq!(held, scan.0, "seed {seed}");
+		}
+		tokio::time::advance(caps.cadence * 2).await;
+		sessions.sweep(caps.cadence);
+		sessions.check();
+		assert!(sessions.slots.is_empty());
+	}
+	assert!(refusals.iter().all(|&count| count > 0), "{refusals:?}");
+}
+
 #[tokio::test]
 async fn the_client_admits_and_reads_the_refusal() {
 	// A real HTTP server, so this runs on the wall clock.
