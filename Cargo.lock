@@ -9612,6 +9612,38 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
+name = "workspace-features"
+version = "0.0.0"
+dependencies = [
+ "hang",
+ "kio",
+ "kixel-net",
+ "kongest",
+ "kuic",
+ "kuic-sock",
+ "moq-audio",
+ "moq-auth",
+ "moq-crypto",
+ "moq-hls",
+ "moq-json",
+ "moq-mux",
+ "moq-net",
+ "moq-relay",
+ "moq-rtsp",
+ "moq-shaper",
+ "moq-srt",
+ "moq-stats",
+ "moq-tokio",
+ "moq-transcode",
+ "moq-uring",
+ "moq-video",
+ "moq-watch",
+ "moq-webrtc",
+ "qmux 0.8.3",
+ "wgpu",
+]
+
+[[package]]
 name = "workspace-hack"
 version = "0.1.0"
 dependencies = [
@@ -9845,6 +9877,7 @@ name = "xtask"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "cbindgen",
  "libc",
  "serde",
  "serde_json",

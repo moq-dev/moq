@@ -156,6 +156,9 @@ class SelectTest(unittest.TestCase):
                     suffix += " --timings" if github_actions and action == "test" else ""
                     calls = self.selected("sh/rs/nextest.sh", action=action, github_actions=github_actions)
                     self.assertIn(f"rs {action} --workspace{suffix}", calls)
+                    if action == "lint":
+                        self.assertFalse(any(call.startswith("rs lint-targets ") for call in calls))
+                        calls = self.selected("sh/rs/nextest.sh", action="lint-targets", github_actions=github_actions)
                     if action in ("lint", "check-test"):
                         (lint_call,) = [call for call in calls if call.startswith("rs lint-targets ")]
                         self.assertNotIn("--benches", lint_call)
@@ -490,9 +493,13 @@ class SelectTest(unittest.TestCase):
             for crate in ("qmux", "moq-stats", "moq-net", "hang", "moq-json", "moq-msf"):
                 self.assertIn(f"rs/{crate}/Cargo.toml", calls.read_text())
 
-    def test_every_selection_compiles_the_full_test_build(self):
-        # A selection narrows only which tests run, so its crates and their
-        # dependencies compile with the full build's features and share its cache keys.
+    def test_workspace_feature_map_is_generated(self):
+        result = subprocess.run(
+            ["python3", "sh/rs/workspace-features.py", "--check"], cwd=ROOT, capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_only_selected_packages_and_the_unifier_are_built(self):
         (full,) = test_calls(self.selected("sh/rs/nextest.sh", action="test"))
         self.assertIn(f" --features {DEVICE_FEATURES} ", full)
         for path, crates in (
@@ -503,15 +510,18 @@ class SelectTest(unittest.TestCase):
         ):
             with self.subTest(path=path):
                 (call,) = test_calls(self.selected(path, action="test"))
-                # Less moq-gst, which needs GStreamer and adds no feature to another crate.
                 build = call.split(" --no-tests=pass -E ", 1)[0]
-                self.assertEqual(build.replace(" --exclude moq-gst", ""), full)
+                self.assertTrue(build.startswith("rs test --package "), build)
+                self.assertEqual(tested(build), tested(call) | {"workspace-features"})
+                self.assertNotIn("--workspace", build)
+                for name in tested(call):
+                    self.assertIn(f"workspace-features/{name}", build.split())
                 self.assertTrue(crates <= tested(call), call)
                 self.assertNotIn("moq-net", tested(call))
         (call,) = test_calls(self.selected("rs/moq-boy/src/main.rs", action="test"))
-        self.assertIn(" --exclude moq-gst ", call)
+        self.assertIn("workspace-features/moq-boy", call)
         (call,) = test_calls(self.selected("rs/moq-gst/src/lib.rs", action="test"))
-        self.assertNotIn("moq-gst", call.split(" -E ", 1)[0])
+        self.assertIn("moq-gst", call.split(" -E ", 1)[0])
 
     def test_sweep_reuses_the_test_build_and_probes_both_schedules(self):
         path = "rs/moq-relay/tests/integration/drain.rs"
@@ -1040,7 +1050,9 @@ class SelectTest(unittest.TestCase):
             ("rs/kuic/benches/wire.rs", "_fuzz"),
         ):
             with self.subTest(bench=bench):
-                (call,) = [call for call in self.selected(bench, action="lint") if call.startswith("rs lint-targets ")]
+                (call,) = [
+                    call for call in self.selected(bench, action="lint-targets") if call.startswith("rs lint-targets ")
+                ]
                 self.assertIn(feature, call.split(" --features ", 1)[1].split())
                 self.assertIn("--bench ", call)
                 self.assertNotIn("--benches", call)
@@ -1148,7 +1160,7 @@ class MetadataTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stderr, "")
         (call,) = self.calls.read_text().splitlines()
-        self.assertTrue(call.startswith("rs test --workspace --exclude moq-gst --features "), call)
+        self.assertTrue(call.startswith("rs test --package ") and "workspace-features/" in call, call)
         self.assertTrue(call.endswith(" --no-tests=pass -E package(=dependent) | package(=seed)"), call)
 
     def test_malformed_metadata_stops_before_running_tests(self):
@@ -1173,7 +1185,7 @@ class MetadataTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("rs: selecting dependent renamed", result.stdout)
         (call,) = self.calls.read_text().splitlines()
-        self.assertTrue(call.startswith("rs test --workspace --exclude moq-gst --features "), call)
+        self.assertTrue(call.startswith("rs test --package ") and "workspace-features/" in call, call)
         self.assertTrue(call.endswith(" --no-tests=pass -E package(=dependent) | package(=renamed)"), call)
 
     def test_windows_workspace_features_use_lf(self):

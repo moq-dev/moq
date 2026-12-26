@@ -11,6 +11,7 @@ exclude = [
     "**/.direnv/**",
     "**/.tmp/**",
     "rs/workspace-hack/Cargo.toml",
+    "rs/workspace-features/Cargo.toml",
 ]
 
 # Match the existing repo style (4-space indent on Cargo.toml, lines up

@@ -45,7 +45,7 @@ tracing = { workspace = true }
 url = { workspace = true }
 
 [build-dependencies]
-cbindgen = "0.29"
+cbindgen = { workspace = true }
 
 [dev-dependencies]
 kio = { path = "../kio", features = ["manual"] }
