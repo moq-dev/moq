@@ -982,6 +982,7 @@ impl Recovery {
 				finished,
 				draining,
 			} => {
+				// Keep a FIN already sent; dropping an unfinished writer resets it instead.
 				if finished {
 					sub.stream.writer.release();
 				}
