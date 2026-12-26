@@ -26,7 +26,7 @@ use super::subscription;
 pub(crate) use super::subscription::Policy;
 pub(crate) use super::subscription::Resolved;
 pub(crate) use super::subscription::live_millis;
-use super::subscription::{Accounted, Budget, Containing, Cover, Found, Holdings, Reach, Unplaced, Window, minus};
+use super::subscription::{Accounted, Budget, Containing, Cover, Found, Holdings, Reach, Unplaced, Window};
 pub use super::subscription::{Order, Position, Range, Start, Subscription};
 #[cfg(feature = "async")]
 pub(crate) use super::subscription::{budget, max_of};
@@ -1144,17 +1144,15 @@ pub(crate) use upstream::{Latest, Oldest};
 pub use consumer::{Consumer, Fetching, Resolving, Subscribing};
 pub(crate) use consumer::{FetchOptions, Opening};
 pub(crate) use cursor::Rank;
-use cursor::{
-	Admitted, Cursor, DropCursor, Edge, Filter, LiveWalk, PresentationEdge, Published, Servable, Walk, WholeEdge,
-	placed_of,
-};
-pub(super) use cursor::{FoldTerms, Joined, Live, Pick, Ranking, Reservation, Scan};
 #[cfg(test)]
-use cursor::{Walked, below};
-pub(super) use expiry::{Coverage, settles};
-use expiry::{
-	Drift, FetchExpiry, GroupExpiry, Reading, Stale, Successor, Successors, Superseded, settled_from, settling,
+use cursor::Walked;
+use cursor::{
+	Admitted, Cursor, DropCursor, Edge, Filter, LiveWalk, PresentationEdge, Published, Walk, WholeEdge, placed_of,
 };
+pub(super) use cursor::{FoldTerms, Joined, Pick, Ranking, Reservation, Scan, Servable};
+use expiry::settled;
+pub(super) use expiry::settles;
+use expiry::{Drift, FetchExpiry, GroupExpiry, Reading, Stale, Successor, Successors, Superseded};
 use flight::{Admit, OpenGroups, commit_abort, commit_cut, is_stale, largest_ended, largest_live, poll_largest};
 pub(super) use flight::{
 	Board, Boarding, Bounds, Deferred, Failure, Refly, board, first_open, flies, flight_failed, hand_over, successor,

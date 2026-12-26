@@ -59,11 +59,6 @@ fix *args:
 standalone-locks *args:
     python3 sh/rs/standalone-locks.py "$@"
 
-# Regenerate rs/Cargo.nix, the per-crate Nix build, after a manifest or lock change.
-[positional-arguments]
-cargo-nix *args:
-    sh/rs/cargo-nix.sh "$@"
-
 # Like `check`, but only the crates in a changed-file list plus their dependents.
 check-changed $LIST:
     sh/rs/select.sh check "$LIST"

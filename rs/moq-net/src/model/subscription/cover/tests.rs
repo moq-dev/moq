@@ -73,16 +73,6 @@ fn a_cover_matches_the_union_of_its_runs() {
 				"{}",
 				context()
 			);
-			assert_eq!(
-				cover.open_from(),
-				union
-					.iter()
-					.next_back()
-					.filter(|run| *run.end() == u64::MAX)
-					.map(|run| *run.start()),
-				"{}",
-				context()
-			);
 			for &lo in &all {
 				assert_eq!(cover.contains(lo), union.contains(&lo), "{} at {lo}", context());
 				let from = union

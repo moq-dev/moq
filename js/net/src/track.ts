@@ -56,6 +56,7 @@ import {
 	NO_MAX_DELAY,
 	type Oldest,
 	type Opening,
+	type ReadCursor,
 	type Recv,
 	type ResumeSource,
 	type Run,
@@ -66,7 +67,7 @@ import {
 	type SkipsSeenState,
 	type StagedTrack,
 	sameHole,
-	settledFrom,
+	settled,
 	settles,
 	skipHole,
 	staleHole,
@@ -1673,22 +1674,24 @@ function sameVerdict(a: DropRun, b: DropRun): boolean {
 	return sameHole({ ...a, received: undefined }, { ...b, received: undefined });
 }
 
-// The runs of `drops` and a reader's `refused` overlapping `[start, end)`, lowest first. A drop
-// that `settles` the reader, judged from where it meets `start`, hides the refusals it covers:
-// the track's verdict wins, as in Rust, but a stale one the reader rejects is no verdict for it.
+// The parts of `drops` that settle the reader and of its own `refused` in `[start, end)`, lowest
+// first. A drop hides the refusals it covers where it settles: the track's verdict wins, as in Rust,
+// but a stale one the reader rejects is no verdict for it.
 function givenUp(
 	drops: DropSet,
 	refused: readonly DropRun[],
 	start: bigint,
 	end: bigint,
-	settles: (run: DropRun) => boolean,
+	budget: Budget,
+	coverage: Coverage,
 ): DropRun[] {
-	const found = drops.overlapping(start, end);
+	const clip = (run: DropRun): DropRun => ({ ...run, start: max(run.start, start), end: min(run.end, end) });
+	const found = drops.overlapping(start, end).flatMap((run) => settled(clip(run), budget, coverage));
 	if (refused.length === 0) return found;
 	const own: DropRun[] = [];
-	for (let i = runsFrom(refused, start); i < refused.length && refused[i].start < end; i++) own.push(refused[i]);
-	const hiding = found.filter((run) => settles({ ...run, start: max(run.start, start) }));
-	for (const run of subtractRuns(own, hiding)) found.push(run);
+	for (let i = runsFrom(refused, start); i < refused.length && refused[i].start < end; i++)
+		own.push(...settled(clip(refused[i]), budget, coverage));
+	for (const run of subtractRuns(own, [...found])) found.push(run);
 	return found.sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0));
 }
 
@@ -5546,13 +5549,10 @@ type Drift = {
 	// The live edge: its group, and the newest time it presents, in milliseconds. A scale-less
 	// track has none: its bare starts are no time, so it ages by arrival alone.
 	presentation?: { key: bigint; at: number };
+	// The reader's exclusive cap. Every group the track holds below it counts, whatever the reader's
+	// ranges cover; one past it is one the reader has yet to see. The max age judges past it too;
+	// see `Subscriber.#maxAgePast`. Mirrors the Rust `Servable`.
 	end?: bigint;
-	// Judged within these groups rather than this reader's window, as a fetch is (every group).
-	scope?: Scope;
-	// Where the run reaching past every group starts, undefined when none does. Past a cap, or
-	// below a gap before that run, these groups stop short of the whole track, and the max age
-	// judges against the whole track too; see `Subscriber.#maxAgePast`.
-	openFrom?: bigint;
 	// The whole track's drift, resolved on the first candidate that needs it, so one walk answers
 	// a whole read, as the Rust `WholeEdge` does.
 	whole?: Drift;
@@ -5576,22 +5576,15 @@ type Passed = {
 	floor: bigint;
 	coverage: Coverage;
 	end?: bigint;
-	scope?: Scope;
 	removals: number;
 	steps: { key: bigint; reach: number; pieces: number }[];
 };
 
-// The groups a drift is judged within when not this reader's own window: every group, as for a
-// fetch, or a logical reader's window for a group moved onto this copy.
-type Scope = Pick<Window, "contains" | "next">;
-
-const WHOLE: Scope = { contains: () => true, next: (from) => from };
-
 // The budget of a reader that never gives a group up itself.
 const UNLIMITED = Budget.uniform(NO_MAX_DELAY);
 
-// What a handed-out group is judged within: its reader's own window, the whole track as a fetch, or
-// a logical reader's window for a group moved onto this copy.
+// What a handed-out group is judged by: its reader's own budget and cap, the track's max age alone as
+// a fetch, or a logical reader's budget and cap for a group moved onto this copy.
 type JudgedBy = "own" | "fetched" | Within;
 
 // Whether the live edge of `drift` presents a full `budget` past where group `key` could still reach.
@@ -5771,8 +5764,9 @@ export class Subscriber {
 	// Bumped whenever the window moves, so the drop scan knows to look again.
 	#revision = 0;
 	// The hull of what this reader reads now: its local bounds narrowed to the window's floor
-	// and end. A group inside it is read only if the window contains it too.
-	#cursor = new Signal<{ start: bigint; end?: bigint }>({ start: 0n });
+	// and end. A group inside it is read only if the window contains it too. `cap` is the local end
+	// alone, below which every group counts toward drift, whatever the ranges read.
+	#cursor = new Signal<ReadCursor>({ start: 0n });
 	// Whether this reads one group for a FETCH, which has no budget of its own: the publisher's
 	// maxAge alone bounds it.
 	#fetch?: "fetch" | "recovery";
@@ -5881,7 +5875,7 @@ export class Subscriber {
 		drops: number;
 		edge: bigint;
 	};
-	// The prefixes of received stale runs that do not settle this reader, and the terms they were judged
+	// The received stale runs that do not settle this reader, and the terms they were judged
 	// under; see #unknownRuns.
 	#unknown?: {
 		drops: number;
@@ -5915,16 +5909,14 @@ export class Subscriber {
 		return this.#fetch ? UNLIMITED : this.#window.budget();
 	}
 
-	#drift(
-		scope = this.#fetch ? WHOLE : undefined,
-		end = scope ? undefined : this.#cursor.peek().end,
-		// Where the run reaching past every group starts: a scope's caller names its own, which may
-		// be none, so it is wrapped rather than defaulted when undefined.
-		open: { from: bigint | undefined } = { from: scope === undefined ? this.#window.openFrom() : 0n },
-	): Drift {
-		// A fetch judges its group against the whole track, as the Rust `fetch_group` does: a
-		// newer group outside its one-group window still supersedes it. A moved group's scope
-		// brings its own end, unbounded when its logical reader's is.
+	// This reader's drift below its cap. A fetch judges its group against the whole track, as the Rust
+	// `fetch_group` does.
+	#drift(): Drift {
+		return this.#driftBelow(this.#fetch ? undefined : this.#local.end);
+	}
+
+	// {@link #drift} against every group below the exclusive `end`, or every one without it.
+	#driftBelow(end: bigint | undefined): Drift {
 		const timeline = this.#state.timeline;
 		let presentation: Drift["presentation"];
 		const info = this.#state.info.peek();
@@ -5935,7 +5927,7 @@ export class Subscriber {
 		const top = scaleless ? 0 : end === undefined ? timeline.length : lowerBound(timeline, end);
 		for (let i = top - 1; i >= 0; i--) {
 			const group = timeline[i];
-			if (failedGroup(group) || !this.#judges(group.start, scope)) continue;
+			if (failedGroup(group)) continue;
 			const timestamp = hooks.groupLatest(group);
 			if (timestamp === undefined) continue;
 			presentation = { key: group.start, at: timestamp.asMillis() };
@@ -5950,8 +5942,6 @@ export class Subscriber {
 			bound,
 			presentation,
 			end,
-			scope,
-			openFrom: open.from,
 		};
 	}
 
@@ -5960,26 +5950,18 @@ export class Subscriber {
 	#driftFetched(): Drift {
 		const bound = this.#state.info.peek()?.maxAge?.asMillis();
 		const named = UNLIMITED;
-		return { ...this.#drift(WHOLE), budget: named.clamped(bound), named, bound };
+		return { ...this.#driftBelow(undefined), budget: named.clamped(bound), named, bound };
 	}
 
 	// Seek past empty groups. A held copy can fail or disappear from this reader's timeline.
-	#successor(key: bigint, end?: bigint, scope?: Scope): Stamp | undefined {
+	#successor(key: bigint, end?: bigint): Stamp | undefined {
 		const producer = this.#state.producer;
 		if (!producer) return undefined;
 		const stamps = stampsOf(producer);
-		const window = scope ?? (this.#fetch ? WHOLE : this.#window);
-		let i = lowerBound(stamps, key + 1n);
-		while (i < stamps.length) {
-			const found = stamps[i++];
+		for (let i = lowerBound(stamps, key + 1n); i < stamps.length; i++) {
+			const found = stamps[i];
 			const { start, held } = found;
 			if (end !== undefined && start >= end) break;
-			const next = window.next(start);
-			if (next === undefined) break;
-			if (next > start) {
-				i = lowerBound(stamps, next);
-				continue;
-			}
 			if (held) {
 				const group = this.#held(start);
 				if (!group || failedGroup(group)) continue;
@@ -5992,49 +5974,30 @@ export class Subscriber {
 	// The group after `key` that starts its wall clock: like {@link #successor}, but
 	// counting a group before its first frame. Its header arrived, so a relay ages the group
 	// before it as the origin does, even if its first frame never comes.
-	#arrival(key: bigint, end?: bigint, scope?: Scope): GroupConsumer | undefined {
-		return this.#after(key, end, () => true, scope);
+	#arrival(key: bigint, end?: bigint): GroupConsumer | undefined {
+		return this.#after(key, end, () => true);
 	}
 
-	// The live group gone just above `key` below `end` within `scope`, when the cache let it go
+	// The live group gone just above `key` below `end`, when the cache let it go
 	// below `held`, the next one this reader holds there: still `key`'s immediate successor.
 	// Mirrors the Rust `TrackState::departed_above`.
-	#departedAbove(
-		key: bigint,
-		end: bigint | undefined,
-		held: bigint | undefined,
-		scope?: Scope,
-	): Departed | undefined {
+	#departedAbove(key: bigint, end: bigint | undefined, held: bigint | undefined): Departed | undefined {
 		const producer = this.#state.producer;
 		if (!producer) return undefined;
 		const departed = departedOf(producer);
-		for (let i = lowerBound(departed, key + 1n); i < departed.length; i++) {
-			const gone = departed[i];
-			if ((held !== undefined && gone.start >= held) || (end !== undefined && gone.start >= end))
-				return undefined;
-			if (this.#judges(gone.start, scope)) return gone;
-		}
-		return undefined;
-	}
-
-	// Whether group `key` counts toward the drift edge: inside the window, or the `scope` judged
-	// within instead, every group for a fetch.
-	#judges(key: bigint, scope = this.#fetch ? WHOLE : undefined): boolean {
-		return (scope ?? this.#window).contains(key);
+		const gone = departed[lowerBound(departed, key + 1n)];
+		if (!gone || (held !== undefined && gone.start >= held) || (end !== undefined && gone.start >= end))
+			return undefined;
+		return gone;
 	}
 
 	// The first servable group after `key` below `end` that `counts`.
-	#after(
-		key: bigint,
-		end: bigint | undefined,
-		counts: (group: GroupConsumer) => boolean,
-		scope?: Scope,
-	): GroupConsumer | undefined {
+	#after(key: bigint, end: bigint | undefined, counts: (group: GroupConsumer) => boolean): GroupConsumer | undefined {
 		const timeline = this.#state.timeline;
 		for (let i = lowerBound(timeline, key + 1n); i < timeline.length; i++) {
 			const successor = timeline[i];
 			if (end !== undefined && successor.start >= end) break;
-			if (failedGroup(successor) || !this.#judges(successor.start, scope)) continue;
+			if (failedGroup(successor)) continue;
 			if (counts(successor)) return successor;
 		}
 		return undefined;
@@ -6075,7 +6038,7 @@ export class Subscriber {
 	// {@link #staleAt}, saying why: the max age first, whose verdict no wider budget overturns.
 	// Mirrors the Rust `TrackState::stale`.
 	#stale(key: bigint, drift: Drift, wake = false, held?: Superseded, walked?: Walked): Stale | undefined {
-		const whole = walked ? undefined : this.#maxAgePast(key, drift);
+		const whole = walked ? undefined : this.#maxAgePast(drift);
 		if (whole !== undefined && this.#driftedAt(key, whole, wake)) return "maxAge";
 		return this.#driftedAt(key, drift, wake, held, walked) ? "budget" : undefined;
 	}
@@ -6095,7 +6058,6 @@ export class Subscriber {
 			key,
 			drift.presentation.key,
 			(candidate) => !hooks.groupStarted(candidate) || hooks.groupMinimum(candidate) !== undefined,
-			drift.scope,
 		);
 		const until = next?.start ?? drift.presentation.key;
 		const pending = next && !hooks.groupStarted(next);
@@ -6109,21 +6071,17 @@ export class Subscriber {
 	}
 
 	// The track's max age against the whole track, as {@link #driftFetched} judges it, when `drift`
-	// stops short of it past `key`: a cap, a window that ends, such as a bounded range, or a gap
-	// between `key` and the run reaching past every group. Its own budget only
-	// ever judges within its window; the max age is the publisher's, and holds whatever follows the
-	// window. Within it, the reader's budget, never wider than the max age, already judges what this
-	// would. Mirrors the Rust `TrackState::aged_past`.
-	#maxAgePast(key: bigint, drift: Drift): Drift | undefined {
-		if (drift.bound === undefined) return undefined;
-		const short = drift.end !== undefined || drift.openFrom === undefined || key + 1n < drift.openFrom;
-		if (!short) return undefined;
+	// stops short of it: its own budget only ever judges below its cap, but the max age is the
+	// publisher's, and holds whatever follows the cap. Below it, the reader's budget, never wider than
+	// the max age, already judges what this would. Mirrors the Rust `TrackState::aged_past`.
+	#maxAgePast(drift: Drift): Drift | undefined {
+		if (drift.bound === undefined || drift.end === undefined) return undefined;
 		drift.whole ??= this.#driftFetched();
 		return drift.whole;
 	}
 
 	// {@link #staleAt} within `drift` alone. A fill's stretches judge only this: a stretch shares
-	// one successor within the reader's window. Mirrors the Rust `TrackState::poll_drifted_wall`.
+	// one successor. Mirrors the Rust `TrackState::poll_drifted_wall`.
 	#driftedAt(key: bigint, drift: Drift, wake = false, held?: Superseded, walked?: Walked): boolean {
 		const arrived = this.#clockedAt(key, drift, held, walked?.walk);
 		if (arrived === undefined) return false;
@@ -6139,10 +6097,8 @@ export class Subscriber {
 	// it was not.
 	#clockedAt(key: bigint, drift: Drift, held?: Superseded, walk?: Walked["walk"]): Instant | undefined {
 		if (this.#arrivals) return this.#keptSupersededAt(key, drift, held);
-		const arrival = walk ? walk.arrival(key) : this.#arrival(key, drift.end, drift.scope);
-		const gone = walk
-			? walk.departed(key, arrival?.start)
-			: this.#departedAbove(key, drift.end, arrival?.start, drift.scope);
+		const arrival = walk ? walk.arrival(key) : this.#arrival(key, drift.end);
+		const gone = walk ? walk.departed(key, arrival?.start) : this.#departedAbove(key, drift.end, arrival?.start);
 		return gone?.arrived ?? this.#supersededAt(arrival, drift, held);
 	}
 
@@ -6152,7 +6108,7 @@ export class Subscriber {
 	// subscriber keeps no timeline to bound the reach with, and only a live edge above `key` convicts.
 	#staleByMedia(key: bigint, drift: Drift, walked?: Walked): boolean {
 		if (this.#arrivals || drift.presentation === undefined || drift.presentation.key <= key) return false;
-		const reach = this.#reach(key, drift.end, drift.scope, walked);
+		const reach = this.#reach(key, drift.end, walked);
 		return overtaken(key, drift, { reach, budget: drift.budget.at(key) });
 	}
 
@@ -6174,7 +6130,7 @@ export class Subscriber {
 		const producer = this.#state.producer;
 		const anchors = producer && timeAnchors(producer);
 		if (!anchors || anchors.awaitsOldest) return placed;
-		const whole = this.#drift(WHOLE);
+		const whole = this.#driftBelow(undefined);
 		const drift = { ...whole, budget: Budget.uniform(budget).clamped(whole.bound) };
 		const received = receivedCopy(producer);
 		const fills = ownPublisher(producer) && fillsOf(producer).serving;
@@ -6229,7 +6185,7 @@ export class Subscriber {
 		if (this.#resume) return this.#resume.freshStart(placed, budget, cap);
 		const producer = this.#state.producer;
 		if (producer === undefined || timeAnchors(producer).awaitsOldest) return placed;
-		const whole = this.#drift(WHOLE, cap);
+		const whole = this.#driftBelow(cap);
 		const drift = { ...whole, budget: Budget.uniform(budget).clamped(whole.bound) };
 		let from = placed;
 		const timeline = this.#state.timeline;
@@ -6245,7 +6201,7 @@ export class Subscriber {
 	}
 
 	// The first drop of `[start, end)` this track holds that settles this reader, with why, which a
-	// start lowered to it owes once untold. Clip stale runs to the suffix the drop scan reports.
+	// start lowered to it owes once untold.
 	// A front's reader reads a skip it kept or its serving copy's drop, less what
 	// another copy may still deliver. Looked up one at a time, so a caller walking a long history
 	// holds none of it. Mirrors the Rust `Subscriber::next_settled_drop`.
@@ -6256,8 +6212,8 @@ export class Subscriber {
 		const coverage = this.#coverage();
 		for (const held of this.#state.drops.walk(start, end)) {
 			const run = { ...held, start: max(held.start, start), end: min(held.end, end) };
-			const settled = settledFrom(run, budget, coverage);
-			if (settled !== undefined) return { ...run, start: settled };
+			const [part] = settled(run, budget, coverage);
+			if (part) return part;
 		}
 		return undefined;
 	}
@@ -6277,10 +6233,10 @@ export class Subscriber {
 	}
 
 	// A whole group's end wins. For a hole or any other group, any higher frame bounds it.
-	#reach(key: bigint, end: bigint | undefined, scope?: Scope, walked?: Walked): number | undefined {
+	#reach(key: bigint, end: bigint | undefined, walked?: Walked): number | undefined {
 		const ended = walked?.own === false ? undefined : this.#held(key)?.end;
 		if (ended !== undefined) return this.#presented(ended);
-		return this.#successor(key, end, scope)?.stamp.asMillis();
+		return this.#successor(key, end)?.stamp.asMillis();
 	}
 
 	// When the wall clock starts: the cached `arrival`'s arrival, or that of the one `held`
@@ -6402,7 +6358,7 @@ export class Subscriber {
 		if (by === "own") return this.#drift();
 		if (by === "fetched") return this.#driftFetched();
 		// Judged under the logical reader's budget, as the Rust `Recover::poll_budget` gives it.
-		const own = this.#drift(by, by.end(), { from: by.openFrom() });
+		const own = this.#driftBelow(by.end());
 		const named = by.budget();
 		return { ...own, budget: named.clamped(own.bound), named };
 	}
@@ -6457,15 +6413,15 @@ export class Subscriber {
 		// Its reach is its own end, or no media time at all, whatever its successor's frames say.
 		const bounded = this.#held(key)?.end !== undefined || (info !== undefined && info.timescale == null);
 		const media = (judged: Drift) => ({
-			reach: this.#reach(key, judged.end, judged.scope),
+			reach: this.#reach(key, judged.end),
 			budget: judged.budget.at(key),
 		});
-		const whole = this.#maxAgePast(key, drift);
+		const whole = this.#maxAgePast(drift);
 		let next: bigint | undefined = key;
 		let wall = Number.POSITIVE_INFINITY;
 		for (const judged of whole ? [drift, whole] : [drift]) {
-			const arrival = this.#arrival(key, judged.end, judged.scope);
-			const stamped = bounded ? arrival : this.#successor(key, judged.end, judged.scope);
+			const arrival = this.#arrival(key, judged.end);
+			const stamped = bounded ? arrival : this.#successor(key, judged.end);
 			next = next !== undefined && arrival && stamped ? max(next, max(arrival.start, stamped.start)) : undefined;
 			const arrived = this.#clockedAt(key, judged, judged === drift ? held : undefined);
 			if (arrived) wall = Math.min(wall, nanosAt(arrived) + judged.budget.at(key) * 1_000_000);
@@ -6490,7 +6446,7 @@ export class Subscriber {
 		// A window keeps one budget until its ranges, or where they are placed, move. A logical reader's is
 		// made afresh each time, so the few groups moved onto this copy are judged on every pass.
 		if (was.named !== drift.named || was.bound !== drift.bound) return false;
-		if (was.end !== drift.end || was.openFrom !== drift.openFrom) return false;
+		if (was.end !== drift.end) return false;
 		const { next } = fresh;
 		if (pass.moved.some((run) => run.end > key && (next === undefined || run.start <= next))) return false;
 		if (pass.at >= fresh.wall || overtaken(key, drift, fresh.own)) return false;
@@ -6715,21 +6671,21 @@ export class Subscriber {
 				if (!found) {
 					if (until === undefined || (held !== undefined && held <= until)) return undefined;
 					const from = max(until, key + 1n) - 1n;
-					gone = { from: key, until: held, found: this.#departedAbove(from, drift.end, held, drift.scope) };
+					gone = { from: key, until: held, found: this.#departedAbove(from, drift.end, held) };
 					return gone.found;
 				}
 			}
-			gone = { from: key, until: held, found: this.#departedAbove(key, drift.end, held, drift.scope) };
+			gone = { from: key, until: held, found: this.#departedAbove(key, drift.end, held) };
 			return gone.found;
 		};
 		return {
-			arrival: reuse((key) => this.#arrival(key, drift.end, drift.scope)),
+			arrival: reuse((key) => this.#arrival(key, drift.end)),
 			departed,
 		};
 	}
 
 	// Whether every key in `[start, end)`, cached or not, is stale under `drift`. Keys between two
-	// groups that bound them, which the track caches or let go of within this reader's window, or a
+	// groups that bound them, which the track caches or let go of, or a
 	// closed reader kept the arrivals of, share a successor, so a verdict: it judges the newest key and
 	// the key just below each such group, as one the track does not hold, never key by key. A group the
 	// track holds without an end of its own is judged exactly so. One with an explicit end is judged by
@@ -6738,7 +6694,7 @@ export class Subscriber {
 	// `TrackState::drifted_through`.
 	#allStale(start: bigint, end: bigint, drift: Drift): boolean {
 		if (start >= end) return true;
-		// The keys just below group `key`, which it bounds. A failed group, or one outside the window,
+		// The keys just below group `key`, which it bounds. A failed group
 		// bounds nothing (see #after), so judges no keys below it, though an explicit end still judges
 		// the group itself.
 		const walk = this.#walk(drift);
@@ -6756,13 +6712,13 @@ export class Subscriber {
 		const timeline = this.#state.timeline;
 		for (let i = lowerBound(timeline, start); i < timeline.length && timeline[i].start < end; i++) {
 			const group = timeline[i];
-			if (!failedGroup(group) && this.#judges(group.start, drift.scope) && !stale(group.start)) return false;
+			if (!failedGroup(group) && !stale(group.start)) return false;
 			if (group.end !== undefined && !this.#staleAt(group.start, drift, false, undefined, ended)) return false;
 		}
 		const producer = this.#state.producer;
 		const departed = producer ? departedOf(producer) : [];
 		for (let i = lowerBound(departed, start + 1n); i < departed.length && departed[i].start < end; i++) {
-			if (this.#judges(departed[i].start, drift.scope) && !stale(departed[i].start)) return false;
+			if (!stale(departed[i].start)) return false;
 		}
 		return true;
 	}
@@ -6772,7 +6728,7 @@ export class Subscriber {
 	#lowestBuffered(delivered: Delivered, fresh = false): bigint | undefined {
 		const groups = this.#buffered();
 		const { start, end } = this.#cursor.peek();
-		// Judged within this read's own window and cap, at the max age alone.
+		// Judged below this read's own cap, at the max age alone.
 		const own = fresh ? this.#drift() : undefined;
 		const drift = own && { ...own, budget: Budget.uniform(NO_MAX_DELAY).clamped(own.bound) };
 		let lowest: bigint | undefined;
@@ -6983,7 +6939,7 @@ export class Subscriber {
 	// behind. A group whose successor has no frame yet is judged by where that one's key says it starts.
 	// Mirrors the Rust `TrackState::joined_at`.
 	#joinedAt(from: bigint, budget: Budget): bigint {
-		const drift = this.#drift(undefined, from + 1n);
+		const drift = this.#driftBelow(from + 1n);
 		const named = { ...drift, budget: budget.clamped(drift.bound) };
 		const live = this.#presented(from);
 		const timeline = this.#state.timeline;
@@ -7344,6 +7300,7 @@ export class Subscriber {
 		this.#cursor.set({
 			start: max(local.start, this.#window.floor() ?? 0n),
 			end: end === undefined ? local.end : min(local.end ?? end, end),
+			cap: local.end,
 		});
 		// What the window reaches of the history joining deferred waits for the read that takes it.
 		this.#unbuffered = this.#state.deferred !== undefined;
@@ -7488,9 +7445,9 @@ export class Subscriber {
 		// A publisher's own history settles even with no fill handler, and a received copy's misses no
 		// handler takes are refused (see #askRun).
 		const own = ownPublisher(producer);
-		const settled = !own || this.#wireFetch || producedIn(producer, start, end);
+		const accountable = !own || this.#wireFetch || producedIn(producer, start, end);
 		// A fill already out can be joined even once its handler's handle closed.
-		if (fills.serving || fills.active || settled) {
+		if (fills.serving || fills.active || accountable) {
 			drift ??= this.#drift();
 			const asker = this.#askerOf();
 			// A moving read floor retires only its prefix: what lies above it stays asked.
@@ -7503,7 +7460,7 @@ export class Subscriber {
 			// Above the floor the walk started from, only the verdicts it judged: one in a range it sought
 			// past outside the window stays, for a range restored there later.
 			cutRun(this.#adopted, 0n, walked);
-			if (drift.scope) cutRun(this.#adopted, walked, passed);
+			if (this.#fetch) cutRun(this.#adopted, walked, passed);
 			else {
 				// Only when a window run meets a verdict, and then in one pass over the verdicts the span
 				// touches: a probe costs the window's runs, not the verdicts kept outside them.
@@ -7583,8 +7540,9 @@ export class Subscriber {
 				for (let i = runsFrom(unknown, over); i < unknown.length && unknown[i].start < to; i++) {
 					const dropped = unknown[i];
 					const span = { ...dropped, start: max(dropped.start, over), end: min(dropped.end, to) };
-					if (span.start < span.end && !settles(span, budget, coverage))
-						insertRun(recovery, span.start, span.end);
+					if (span.start >= span.end) continue;
+					for (const left of runGaps(settled(span, budget, coverage), span.start, span.end))
+						insertRun(recovery, left.start, left.end);
 				}
 				for (const run of recovery) spans.push(run);
 				// Only what the window lets a miss ask for: none below the oldest group held for a time
@@ -7592,19 +7550,14 @@ export class Subscriber {
 				const missable = spans.flatMap((span) => this.#window.missable(span.start, span.end));
 				for (const run of missable.flatMap((span) => this.#missed(span.start, span.end))) {
 					const gone = [...accounted];
-					for (const dropped of givenUp(drops, refused.peek(), run.start, run.end, (run) =>
-						settles(run, budget, coverage),
-					)) {
-						// Judged from where it meets the asked run, as the reader would read it.
-						const clipped = { ...dropped, start: max(dropped.start, run.start) };
-						if (!settles(clipped, budget, coverage)) continue;
-						insertRun(gone, clipped.start, dropped.end);
+					for (const dropped of givenUp(drops, refused.peek(), run.start, run.end, budget, coverage)) {
+						insertRun(gone, dropped.start, dropped.end);
 						// The track's drop, kept as this reader's own verdict; its own fill's refusal is one already.
-						if (!dropped.own) this.#adopt(clipped.start, min(dropped.end, run.end), dropped);
+						if (!dropped.own) this.#adopt(dropped.start, dropped.end, dropped);
 					}
 					// What this reader gave up before, though the track forgot the drop that settled it.
 					for (const verdict of intersectDrops(this.#adopted, run.start, run.end)) {
-						if (settles(verdict, budget, coverage)) insertRun(gone, verdict.start, verdict.end);
+						for (const part of settled(verdict, budget, coverage)) insertRun(gone, part.start, part.end);
 					}
 					for (const open of runGaps(gone, run.start, run.end).flatMap((part) =>
 						outsideSpans(producer, part.start, part.end),
@@ -7698,7 +7651,6 @@ export class Subscriber {
 			passed?.producer !== producer ||
 			floor < passed.floor ||
 			passed.end !== drift.end ||
-			passed.scope !== drift.scope ||
 			passed.removals !== delivered.removals ||
 			!sameCoverage(passed.coverage, coverage)
 		) {
@@ -7707,7 +7659,6 @@ export class Subscriber {
 				floor,
 				coverage,
 				end: drift.end,
-				scope: drift.scope,
 				removals: delivered.removals,
 				steps: [],
 			};
@@ -7716,7 +7667,7 @@ export class Subscriber {
 		passed.floor = floor;
 		const steps = passed.steps;
 		const timeline = this.#state.timeline;
-		const moved = this.#movedFrom(floor, drift.scope);
+		const moved = this.#movedFrom(floor);
 		while (steps.length > 0) {
 			const top = steps[steps.length - 1];
 			if (top.key <= moved && top.key <= edge.key && edge.at - top.reach >= widest) break;
@@ -7734,13 +7685,13 @@ export class Subscriber {
 			at = delivered.runEnd(at) ?? at;
 			if (at >= edge.key) return { floor, passed: at };
 			// No fill is asked outside the window, so the walk seeks to its next range.
-			if (!this.#judges(at, drift.scope)) {
-				const next = drift.scope ? undefined : this.#window.next(at);
+			if (!this.#fetch && !this.#window.contains(at)) {
+				const next = this.#window.next(at);
 				if (next === undefined) return { floor, passed: at };
 				at = next;
 				continue;
 			}
-			const here = this.#reach(at, drift.end, drift.scope);
+			const here = this.#reach(at, drift.end);
 			if (here === undefined || edge.at - here < widest) return { floor, passed: at };
 			// The keys sharing its reach: a cached group alone, else up to the next group cached or gone.
 			const index = lowerBound(timeline, at);
@@ -7765,19 +7716,13 @@ export class Subscriber {
 	// probe may have moved: from the group below the lowest one that #after would count, which it may
 	// have bounded too, up to the next group cached, below which a group gone may have shadowed another.
 	// Unbounded when none.
-	#movedFrom(floor: bigint, scope?: Scope): bigint {
+	#movedFrom(floor: bigint): bigint {
 		const timeline = this.#state.timeline;
 		for (const run of this.#state.lost ?? []) {
 			// Only the keys below the next group cached move, and below the floor none matter.
 			if ((timeline[lowerBound(timeline, run.end)]?.start ?? UNBOUNDED) <= floor) continue;
 			let i = lowerBound(timeline, run.start) - 1;
-			while (
-				i >= 0 &&
-				(failedGroup(timeline[i]) ||
-					!this.#judges(timeline[i].start, scope) ||
-					hooks.groupMinimum(timeline[i]) === undefined)
-			)
-				i--;
+			while (i >= 0 && (failedGroup(timeline[i]) || hooks.groupMinimum(timeline[i]) === undefined)) i--;
 			return i < 0 ? 0n : timeline[i].start;
 		}
 		return UNBOUNDED;
@@ -7862,9 +7807,7 @@ export class Subscriber {
 				let i = lowerBound(timeline, run.start) - 1;
 				while (
 					i >= 0 &&
-					(failedGroup(timeline[i]) ||
-						!this.#judges(timeline[i].start) ||
-						(!scaleless && hooks.groupMinimum(timeline[i]) === undefined))
+					(failedGroup(timeline[i]) || (!scaleless && hooks.groupMinimum(timeline[i]) === undefined))
 				)
 					i--;
 				insertRun(this.#unjudged, i < 0 ? 0n : timeline[i].start + 1n, run.end);
@@ -7882,20 +7825,15 @@ export class Subscriber {
 		};
 	}
 
-	// The prefixes of received stale runs that do not settle this reader under `budget` and `coverage`,
+	// The received stale runs that do not settle this reader whole under `budget` and `coverage`,
 	// lowest first. While the terms hold, only what changed since is judged again: a run the
 	// track replaced or forgot leaves the memo, and the runs the change left are judged anew, so a
 	// drop costs the memo the runs it touches. Once the set no longer remembers what it removed
-	// that far back, the memo is rebuilt, at most once per a live set's worth of removals. A later start only narrows what a run asks the
-	// reader to read, so a run that settles here settles clipped too. Mirrors the Rust
+	// that far back, the memo is rebuilt, at most once per a live set's worth of removals. Mirrors the Rust
 	// `Misses::unknown`.
 	#unknownRuns(budget: Budget, coverage: Coverage): readonly DropRun[] {
 		const { drops } = this.#state;
-		const unsettled = (run: DropRun): DropRun | undefined => {
-			const end = settledFrom(run, budget, coverage);
-			if (end === undefined) return run;
-			return run.start < end ? { ...run, end } : undefined;
-		};
+		const unsettled = (run: DropRun) => (settles(run, budget, coverage) ? undefined : run);
 		const memo = this.#unknown;
 		const removed =
 			memo &&
@@ -7985,22 +7923,22 @@ export class Subscriber {
 			const stamps = stampsOf(producer);
 			for (let i = lowerBound(stamps, start + 1n); i < stamps.length && stamps[i].start < end; i++) {
 				if (drift.end !== undefined && stamps[i].start >= drift.end) break;
-				if (!stamps[i].held && this.#judges(stamps[i].start, drift.scope)) cuts.add(stamps[i].start);
+				if (!stamps[i].held) cuts.add(stamps[i].start);
 			}
 			const departed = departedOf(producer);
 			for (let i = lowerBound(departed, start + 1n); i < departed.length && departed[i].start < end; i++) {
 				const gone = departed[i].start;
 				if (drift.end !== undefined && gone >= drift.end) break;
-				if (this.#judges(gone, drift.scope)) cuts.add(gone);
+				cuts.add(gone);
 			}
 		}
 		const timeline = this.#state.timeline;
 		for (let i = lowerBound(timeline, start); i < timeline.length && timeline[i].start < end; i++) {
 			const group = timeline[i];
 			const held = group.start;
-			// A failed group, or one outside the window, bounds nothing below it, though an explicit end
+			// A failed group bounds nothing below it, though an explicit end
 			// still judges the group itself.
-			if (!failedGroup(group) && this.#judges(held, drift.scope) && held > start) cuts.add(held);
+			if (!failedGroup(group) && held > start) cuts.add(held);
 			if (group.end !== undefined) {
 				if (held > start) cuts.add(held);
 				if (held + 1n < end) cuts.add(held + 1n);
@@ -8032,8 +7970,11 @@ export class Subscriber {
 					continue;
 				}
 				const hole = staleHole(namedFor(drift, run.start, "budget"));
-				for (const gone of whole ? [run] : produced(producer, run.start, run.end))
-					old.push({ ...gone, ...hole });
+				const made = whole ? [run] : produced(producer, run.start, run.end);
+				for (const gone of made) old.push({ ...gone, ...hole });
+				// A wire fetch is answered for what was never produced too: refused, as when it is fresh.
+				if (!this.#wireFetch) continue;
+				for (const never of runGaps(made, run.start, run.end)) this.#askRun(never.start, never.end, asker);
 			}
 		}
 	}
@@ -8208,18 +8149,13 @@ export class Subscriber {
 			if (refusalFeed && this.#ageRefusals(refusalFeed, gap.start, gap.end, drift)) return false;
 			// Each run judged from where it meets the gap, as the reader would read it.
 			const own = this.#confirmedRefusals(gap.start, gap.end, refusalFeed);
-			const overlapping = givenUp(all, own, gap.start, gap.end, (run) => settles(run, budget, coverage)).map(
-				(run) => ({
-					...run,
-					start: max(run.start, gap.start),
-					end: min(run.end, gap.end),
-				}),
+			const drops = givenUp(all, own, gap.start, gap.end, budget, coverage);
+			const unknown = [...all.overlapping(gap.start, gap.end), ...intersect(own, gap.start, gap.end)].flatMap(
+				(run) => runGaps(drops, max(run.start, gap.start), min(run.end, gap.end)),
 			);
-			const drops = overlapping.filter((run) => settles(run, budget, coverage));
-			const unknown = overlapping.filter((run) => !settles(run, budget, coverage));
 			// So does one it judged before the track forgot it, which #askFills asks for no more.
-			const adopted = intersectDrops(this.#adopted, gap.start, gap.end).filter((run) =>
-				settles(run, budget, coverage),
+			const adopted = intersectDrops(this.#adopted, gap.start, gap.end).flatMap((run) =>
+				settled(run, budget, coverage),
 			);
 			// A miss this reader gave up on is never wanted again.
 			const opens = runGaps(drops, gap.start, gap.end)
@@ -8609,8 +8545,8 @@ export class Subscriber {
 			let live = max(delivered.runEnd(0n) ?? 0n, read);
 			if (edge !== undefined) {
 				for (; live < edge.key; live++) {
-					if (delivered.has(live) || !subscriber.#judges(live, drift.scope)) continue;
-					const reach = subscriber.#reach(live, drift.end, drift.scope);
+					if (delivered.has(live) || (!subscriber.#fetch && !subscriber.#window.contains(live))) continue;
+					const reach = subscriber.#reach(live, drift.end);
 					if (reach === undefined || edge.at - reach < drift.budget.widest()) break;
 				}
 				while (delivered.has(live)) live++;
@@ -8781,7 +8717,7 @@ export class Subscriber {
 		hooks.hasSuccessor = (subscriber, key, cap) => {
 			const serving = subscriber.#resume?.serving();
 			if (serving) return hooks.hasSuccessor(serving, key, cap);
-			const end = subscriber.#cursor.peek().end;
+			const end = subscriber.#local.end;
 			return subscriber.#arrival(key, end === undefined ? cap : min(end, cap)) !== undefined;
 		};
 		hooks.staleAt = (subscriber, key, fetched, within) => {
@@ -8877,7 +8813,11 @@ export class Subscriber {
 			const wins =
 				drop &&
 				(own === undefined ||
-					settles({ ...drop, start: key }, subscriber.#drift().budget, subscriber.#coverage()));
+					settles(
+						{ ...drop, start: key, end: key + 1n },
+						subscriber.#drift().budget,
+						subscriber.#coverage(),
+					));
 			return {
 				error: wins ? holeError(drop) : own && holeError(own),
 				changed: [
@@ -9654,7 +9594,16 @@ export class Subscriber {
 		// compacted the same way, as the Rust `retire_written_off` does, so nothing counts on this
 		// reader to hand it out once what convicted it leaves.
 		if (stale === "maxAge" || (drift.bound !== undefined && budget >= drift.bound)) this.#handOut(key, false);
-		else this.#skip(key, budget);
+		else {
+			// Keep the verdict on a group a fill answered: once the cache lets it go, asking for it again
+			// would only bring it back to be written off again. Mirrors the Rust `Cursor::settle_filled`.
+			const run = { start: key, end: key + 1n };
+			if (intersect(this.#asked, run.start, run.end).length > 0) {
+				insertRun(this.#givenUp, run.start, run.end);
+				this.#staleGivenUp.set(run.start, run.end, { ...run, budget });
+			}
+			this.#skip(key, budget);
+		}
 		return dropped;
 	}
 
@@ -9785,16 +9734,9 @@ export class Subscriber {
 			cuts.push({ start: from, end: to });
 			// The reader's own refusals too: clearing the span above took out those it covered.
 			const own = this.#confirmedRefusals(from, to, refusalFeed);
-			const folded = givenUp(drops, own, from, to, (run) => settles(run, budget, coverage));
-			for (const dropped of folded) {
-				// Judged from where it meets this cursor's span, as Rust clips it.
-				const run = { ...dropped, start: max(dropped.start, from), end: min(dropped.end, to) };
-				if (run.start >= run.end) continue;
-				// A received stale run, or the part below where it settles this reader, is unknown to it.
-				const settled = settledFrom(run, budget, coverage);
-				if (settled === undefined) continue;
-				received.push({ ...run, start: settled, received: true });
-			}
+			// A received stale run that does not settle this reader is unknown to it.
+			for (const run of givenUp(drops, own, from, to, budget, coverage))
+				received.push({ ...run, received: true });
 		}
 		if (full || cuts.length) {
 			const pending = [...this.#pending];
@@ -9813,8 +9755,8 @@ export class Subscriber {
 			// only the part it still holds as it was folded in is owed.
 			if (run.received) {
 				const own = this.#confirmedRefusals(run.start, run.end, refusalFeed);
-				const held = givenUp(drops, own, run.start, run.end, (run) => settles(run, budget, coverage)).find(
-					(given) => sameVerdict(given, head),
+				const held = givenUp(drops, own, run.start, run.end, budget, coverage).find((given) =>
+					sameVerdict(given, head),
 				);
 				if (!held) {
 					this.#pending.shift();
@@ -9894,10 +9836,10 @@ export class Subscriber {
 		return waiting;
 	}
 
-	// The groups this reader reads, and its cap; see `Coverage`.
+	// The groups this reader reads, and its local cap; see `Coverage`.
 	#coverage(): Coverage {
 		if (this.#window.pending) return undefined;
-		return { runs: this.#window.runs(), cap: this.#cursor.peek().end };
+		return { runs: this.#window.runs(), cap: this.#local.end };
 	}
 
 	// A group from the routes' copies; see #resume.
@@ -10670,11 +10612,9 @@ export class Subscriber {
 		}
 		for (const run of owed) {
 			const own = this.#confirmedRefusals(run.start, run.end, refusalFeed);
-			const settled = givenUp(drops, own, run.start, run.end, (drop) =>
-				settles(drop, drift.budget, coverage),
-			).filter((drop) => settles({ ...drop, start: max(drop.start, run.start) }, drift.budget, coverage));
+			const given = givenUp(drops, own, run.start, run.end, drift.budget, coverage);
 			// No group starts inside a whole one, so none was owed there.
-			const lost = runGaps(settled, run.start, run.end).flatMap((gap) =>
+			const lost = runGaps(given, run.start, run.end).flatMap((gap) =>
 				outsideSpans(producer, gap.start, gap.end),
 			);
 			for (const passed of lost) {
@@ -10707,16 +10647,15 @@ export class Subscriber {
 	#verdicts(start: bigint, end: bigint, drift: Drift, coverage: Coverage): Run[] {
 		const runs: Run[] = [];
 		for (const drop of this.#state.drops.overlapping(start, end)) {
-			if (settles({ ...drop, start: max(drop.start, start) }, drift.budget, coverage)) {
-				insertRun(runs, drop.start, drop.end);
-			}
+			const run = { ...drop, start: max(drop.start, start), end: min(drop.end, end) };
+			for (const part of settled(run, drift.budget, coverage)) insertRun(runs, part.start, part.end);
 		}
 		for (const run of this.#confirmedRefusals(start, end, this.#refusalFeed())) {
 			if (run.start < end && start < run.end) insertRun(runs, run.start, run.end);
 		}
 		for (const run of intersect(this.#givenUp, start, end)) insertRun(runs, run.start, run.end);
 		for (const verdict of intersectDrops(this.#adopted, start, end)) {
-			if (settles(verdict, drift.budget, coverage)) insertRun(runs, verdict.start, verdict.end);
+			for (const part of settled(verdict, drift.budget, coverage)) insertRun(runs, part.start, part.end);
 		}
 		const timeline = this.#state.timeline;
 		for (let i = lowerBound(timeline, start); i < timeline.length && timeline[i].start < end; i++) {

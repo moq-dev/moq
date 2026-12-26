@@ -294,10 +294,11 @@ interface SubscribeEntry {
 	floor?: bigint;
 	// What `#declareFeed` last declared, so an unchanged one is not declared again.
 	declared?: { start?: bigint | null; requested?: bigint; feed: readonly Run[] };
-	// The exclusive group end every live range the SUBSCRIBE and each SUBSCRIBE_UPDATE asked ended at,
-	// undefined once one followed the live edge or two ended apart: the cap a stale drop is
-	// recorded within, so a reader capped alike settles on it. The wire does not say which update a
-	// drop crossed, so a cap that ever varied settles no capped reader.
+	// Before lite-07, the exclusive group end the SUBSCRIBE and each SUBSCRIBE_UPDATE asked, undefined
+	// once one followed the live edge or two ended apart: the cap a stale drop is recorded within, so
+	// a reader capped alike settles on it. The wire does not say which update a drop crossed, so a cap
+	// that ever varied settles no capped reader. A lite-07 publisher judges against every group it
+	// holds, so its drops have none.
 	staleCap: bigint | undefined;
 	// The subscribe stream, from the setup that registered this entry to its end.
 	stream: SubscribeStream;
@@ -2122,11 +2123,7 @@ export class Subscriber {
 			track: producer,
 			meta: msg.meta,
 			dropBudget: msg.maxDelay ?? undefined,
-			staleCap: hasRanges(this.version)
-				? capOf(live)
-				: msg.endGroup === undefined
-					? undefined
-					: msg.endGroup + 1n,
+			staleCap: hasRanges(this.version) || msg.endGroup === undefined ? undefined : msg.endGroup + 1n,
 			...framing,
 			// Before lite-07, the effective max delay is the stopgap grace: the wrong clock (it
 			// bounds presentation-time drift), but it is how long the subscriber was willing to wait
@@ -2762,7 +2759,7 @@ export class Subscriber {
 		const entry: SubscribeEntry = {
 			track: producer,
 			meta: copy.meta,
-			staleCap: capOf(live),
+			staleCap: undefined,
 			compress: copy.compress,
 			timescale: copy.timescale,
 			tail: new Tail({
@@ -3047,8 +3044,7 @@ export class Subscriber {
 			if ("old" in verdict) {
 				const from = max(start, groups.start);
 				const to = min(end, groups.end);
-				if (from < to)
-					hooks.dropTrackGroups(entry.track, from, to, staleHole(verdict.old.maxAge, entry.staleCap));
+				if (from < to) hooks.dropTrackGroups(entry.track, from, to, staleHole(verdict.old.maxAge));
 			}
 			giveUp(
 				hasSkip(this.version) ? start : max(start, prefixEnd),
@@ -3261,7 +3257,7 @@ export class Subscriber {
 		// not settle on it, and asks for the group with a request of its own. That holds for a group a
 		// fill asked for too: its recovery ends with that fill's readers, and left unrecorded the group
 		// would look owed by this feed. Mirrors the Rust `ServeLoop::apply_response`.
-		hooks.dropTrackGroups(entry.track, start, end, staleHole(resp.old.maxAge, entry.staleCap));
+		hooks.dropTrackGroups(entry.track, start, end, staleHole(resp.old.maxAge));
 		entry.fills?.refuse(start, end, stale(new StreamError(StreamCode.Old)));
 	}
 
@@ -3608,7 +3604,6 @@ export class Subscriber {
 				for (const id of entry.joinBudgets.keys()) if (!entry.live.get(id)) entry.joinBudgets.delete(id);
 				// Before the update reaches the wire, as the SUBSCRIBE did.
 				hooks.judgeUnder(entry.track, narrowest(entry.live));
-				if (capOf(entry.live) !== entry.staleCap) entry.staleCap = undefined;
 				for (const id of entry.fillIds) if (!entry.live.get(id)) entry.fillIds.delete(id);
 				for (const id of edited.fillIds) entry.fillIds.add(id);
 				for (const id of entry.probeIds) if (!entry.live.get(id)) entry.probeIds.delete(id);
@@ -4565,7 +4560,7 @@ function wireBudget(max: number | null): number {
 }
 
 // The exclusive group end past every range among `live`, undefined when one follows the live edge
-// or `live` holds none: the cap a stale drop is judged within. Mirrors the Rust `cap_of`.
+// or `live` holds none: where a bounded subscription stops.
 function capOf(live: LiveRanges): bigint | undefined {
 	let cap: bigint | undefined;
 	for (const range of live.ranges()) {

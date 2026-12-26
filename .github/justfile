@@ -19,7 +19,7 @@ cache-rev:
         [[ -n "$runs" ]] || break
         while IFS=$'\t' read -r run rev; do
             published=$(gh api "$api/runs/$run/jobs" \
-                --jq 'any(.jobs[]; .name == "Runtime (ubuntu-24.04)" and .conclusion == "success")')
+                --jq 'any(.jobs[]; (.name == "Runtime publish (ubuntu-24.04)" or .name == "Runtime (ubuntu-24.04)") and .conclusion == "success")')
             if [[ "$published" == true ]]; then
                 echo "$rev"
                 exit 0

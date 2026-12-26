@@ -81,7 +81,6 @@ const KNOWN: [Known; 6] = [
 			("lapsed_copy_read_from_a_time", &[Rule::Expired]),
 			("lapsed_copy_served", &[Rule::Expired]),
 			("supersession_across_refetch", &[Rule::Expired]),
-			("verdict_behind_open_group", &[Rule::Expired]),
 		],
 	},
 	Known {
@@ -100,10 +99,7 @@ const KNOWN: [Known; 6] = [
 	},
 	Known {
 		issue: "https://github.com/moq-dev/moq/issues/14202",
-		cases: &[
-			("drop_past_publisher_max_age", &[Rule::Old]),
-			("partly_received_drop", &[Rule::Ended]),
-		],
+		cases: &[("verdict_outside_what_was_given_up", &[Rule::Agreed])],
 	},
 	Known {
 		issue: "https://github.com/moq-dev/moq/issues/14203",

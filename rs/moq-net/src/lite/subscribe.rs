@@ -1171,6 +1171,11 @@ impl LiveRanges {
 		live
 	}
 
+	/// The version the ranges are asked on.
+	pub fn version(&self) -> Version {
+		self.version
+	}
+
 	fn add(&mut self, ranges: impl IntoIterator<Item = Range>) {
 		let form: Form = self.version.into();
 		for range in ranges {
@@ -1489,13 +1494,14 @@ pub struct SubscribeOld {
 impl SubscribeResponse {
 	/// The message naming `groups` given up as `hole`. Lite-07 skips what was never produced,
 	/// names a stale verdict under the finite budget it was judged under, and an `OLD` with no
-	/// verdict of its own, such as one whose upstream stream was reset as old, under
-	/// `unjudged`; any other, including one stale under no finite budget, is the subscription's
-	/// own drop. Earlier versions name every one in a drop.
+	/// verdict of its own, such as one whose upstream stream was reset as old, under `asked`, the
+	/// narrowest finite `Max Age` of the subscription's live joins (or the hop's cache ceiling). Any other, including one stale
+	/// under no finite budget or every one when no live join asked a finite `Max Age`, is the
+	/// subscription's own drop. Earlier versions name every one in a drop.
 	pub(crate) fn given_up(
 		groups: std::ops::Range<u64>,
 		hole: &crate::track::Hole,
-		unjudged: Option<std::time::Duration>,
+		asked: Option<std::time::Duration>,
 		version: Version,
 	) -> Self {
 		use crate::track::Hole;
@@ -1505,10 +1511,11 @@ impl SubscribeResponse {
 		let max_age = match hole {
 			Hole::Skip => return Self::Skip(SubscribeSkip { groups }),
 			Hole::Drop => None,
-			Hole::Old { .. } => match hole.stale_budget() {
+			// Only the publisher's own max age can expire a group no live join bounds.
+			Hole::Old { .. } => asked.and_then(|asked| match hole.stale_budget() {
 				Some(budget) => crate::track::max_of(budget),
-				None => unjudged,
-			},
+				None => Some(asked),
+			}),
 		};
 		match max_age {
 			Some(max_age) => Self::Old(SubscribeOld { groups, max_age }),

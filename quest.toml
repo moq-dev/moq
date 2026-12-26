@@ -23,14 +23,13 @@ task_cache = "public"
 [land]
 prune_empty_epics = true
 
-# `quest land` regenerates a dropped PR's stale rs/Cargo.nix and standalone Cargo.lock files itself
-# instead of handing it back. The app fails when the root Cargo.lock, rs/crate-hashes.json, or the
-# Hakari workspace-hack would change, or a standalone lock would take a version the root lock does
-# not pin, since those carry upgrade intent or need a verified git revision.
+# `quest land` regenerates a dropped PR's standalone Cargo.lock files itself
+# instead of handing it back. The app fails when the root Cargo.lock or the Hakari workspace-hack
+# would change, or a standalone lock would take a version the root Cargo.lock does not pin, since
+# those carry upgrade intent or need a verified git revision.
 # sh/quest-tasks.test.py holds the paths to the tracked standalone locks.
 [land.generated]
 paths = [
-    "rs/Cargo.nix",
     "bench/cc-sim/Cargo.lock",
     "bench/fanout/session/Cargo.lock",
     "demo/carla/bridge/Cargo.lock",

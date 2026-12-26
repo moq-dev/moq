@@ -966,7 +966,7 @@ Names Groups judged stale under a finite `Max Age` ({{expiration}}), in millisec
 A publisher holding such a Group until the first `SUBSCRIBE_START` names no wider `Max Age` than the narrowest its live joins asked as each held Group was given up, so a widening before it is sent never claims a budget that could not have judged the Group.
 With no finite `Max Age` to name, such as an expiry under `Publisher Max Age`, or a subscription asking only unlimited live joins and history Ranges, the publisher sends `SUBSCRIBE_DROP` instead.
 
-A relay settles a downstream reader with an upstream `SUBSCRIBE_OLD` only if the reader's `Max Age <=` the message's `Max Age` and its Ranges cover every Group above the named start; a wider reader asks for the Groups on a request of its own.
+A relay settles a downstream reader with an upstream `SUBSCRIBE_OLD` only if the reader's `Max Age <=` the message's `Max Age`, wherever its Ranges end; a wider reader asks for the Groups on a request of its own.
 
 ### DATAGRAMS, DATAGRAMS_UPDATE, DATAGRAMS_INFO {#datagrams-message}
 ~~~
@@ -1183,6 +1183,7 @@ This document has no IANA actions.
 - Bound timestamp age for incomplete Groups and gaps by the lowest known frame timestamp in any higher Group.
 - Deprecated the `Live` Anchor's `Min Age`: `Max Age` alone places a live join, and `Min Age` is `0 ms` only beside a `Max Age` of `0 ms`. `moq-lite-08` removes the field.
 - Added arrival-age expiration (sole metric when scale-less), kept live-join `Max Age` from moving the join start, and reset expired Group Streams with `OLD` even after unacknowledged `GROUP_END`.
+- Dropped the condition that a relay settle a reader with an upstream `SUBSCRIBE_OLD` only when its Ranges cover every Group above the named start.
 - Allowed Announce Stream reset code `0` on transports that cannot distinguish stream reset from session close (e.g., WebTransport).
 
 ## moq-lite-06

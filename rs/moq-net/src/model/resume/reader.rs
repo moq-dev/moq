@@ -93,7 +93,7 @@ pub(super) struct Reader {
 	/// The local floor and exclusive cap; see [`track::Subscriber::with_range`].
 	pub(super) groups: (u64, Option<u64>),
 	/// The groups moved onto another copy, which judge their expiry within [`Self::groups`]'
-	/// cap ([`Recover::window`]), woken when it moves. The ranges wake them through
+	/// cap ([`Recover::cap`]), woken when it moves. The ranges wake them through
 	/// [`Self::subscription`].
 	pub(super) capped: kio::WaiterList,
 	/// Whether groups were ever asked for; until then the reader keeps no replaced copy.
@@ -101,9 +101,6 @@ pub(super) struct Reader {
 	/// The group the last ordered read parked before handing out, since a fill owed one below
 	/// it. A front reading this one as a copy counts it as owed; see [`Subscriber::owes`].
 	pub(super) withheld: Option<u64>,
-	/// The index of the serving copy's live groups its replaced copies are judged by; see
-	/// [`Serving`].
-	pub(super) live: Arc<track::Live>,
 	/// The groups handed out, by key, held while each is read.
 	pub(super) out: Vec<(u64, Weak<()>)>,
 	/// Runs the serving copy gave up that the reader has yet to report; see
@@ -814,9 +811,7 @@ impl Reader {
 			groups_read: self.groups_read,
 			serving: Serving {
 				track: newest.as_ref(),
-				groups: self.window.groups(),
 				cap: self.groups.1,
-				live: &self.live,
 			},
 			delivered,
 			out: &self.out,
@@ -1223,13 +1218,11 @@ impl Reader {
 	}
 
 	/// What judges the groups the replaced copies still hold: the newest copy, or the last one
-	/// between routes. Within the window as last settled.
+	/// between routes.
 	pub(super) fn serving(&self) -> Serving<'_> {
 		Serving {
 			track: self.copies.last().map(|copy| &copy.track),
-			groups: self.window.groups(),
 			cap: self.groups.1,
-			live: &self.live,
 		}
 	}
 
@@ -1323,10 +1316,7 @@ impl Reader {
 		}
 		let serving = self.serving();
 		let since = (self.copies.iter())
-			.filter_map(|copy| {
-				let within = Some((serving.groups.cloned(), serving.cap));
-				copy.track.superseded_at(key - 1, within, serving.live)
-			})
+			.filter_map(|copy| copy.track.superseded_at(key - 1, serving.cap))
 			.min();
 		let mut since = since.unwrap_or_else(|| offering.now());
 		// Past the bound the newest step grows, on the later clock, so no key waits short.
@@ -1573,7 +1563,6 @@ impl Reader {
 			filled,
 			priority: self.mirrored.policy().priority,
 			attempts: None,
-			live: Arc::default(),
 			stale_under: None,
 		})
 	}

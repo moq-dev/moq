@@ -819,11 +819,9 @@
           };
         };
 
-        # quest.toml's [land.generated]: `quest land` regenerates a dropped PR's
-        # stale rs/Cargo.nix and standalone Cargo.lock files with this, run from
-        # the merged tree's root. It needs no dev shell, only what the scripts
-        # and cargo metadata read, crate2nix included, so it runs no nested
-        # `nix build`.
+        # quest.toml's [land.generated] refreshes standalone Cargo.lock files
+        # after a queue drop. The Nix Cargo builder reads the checked-in root
+        # lock directly, so there is no generated per-crate plan to refresh.
         apps.land-generated = {
           type = "app";
           program = pkgs.lib.getExe (
@@ -833,7 +831,6 @@
                 bash
                 rust-stable
                 cargo-hakari
-                nixfmt
                 git
                 coreutils
                 diffutils
@@ -841,9 +838,7 @@
                 gnused
                 python3
               ];
-              runtimeEnv.CRATE2NIX = pkgs.lib.getExe pkgs.crate2nix;
               text = ''
-                bash sh/rs/cargo-nix.sh --land
                 python3 sh/rs/standalone-locks.py --land
               '';
             }
@@ -902,38 +897,11 @@
         # (`.github/actions/rust-cache`); nothing here configures it.
         checks = {
           # The per-crate source filter keeps what moq-video embeds.
-          package-source-assets =
-            let
-              moq-video = pkgs.lib.findFirst (
-                crate: crate.crateName == "moq-video"
-              ) (throw "moq-boy links no moq-video") overlayPkgs.moq-boy.completeDeps;
-            in
-            pkgs.runCommand "package-source-assets" { } ''
-              test -f "${moq-video.src}/src/frame/nv12_resize.ptx"
-              test -f "${moq-video.src}/src/encode/backend/vulkan/nv12.spv"
-              touch "$out"
-            '';
-
-          # nix/target-features.nix matches what the pinned rustc enables.
-          rust-target-features =
-            let
-              table = import ./nix/target-features.nix;
-              lines = pkgs.lib.concatStringsSep "\n" (
-                pkgs.lib.mapAttrsToList (t: fs: "${t} ${pkgs.lib.concatStringsSep "," fs}") table
-              );
-            in
-            pkgs.runCommand "rust-target-features" { nativeBuildInputs = [ rust-stable ]; } ''
-              while read -r target want; do
-                got=$(rustc --print cfg --target "$target" | sed -n 's/^target_feature="\(.*\)"$/\1/p' | sort | paste -sd,)
-                if [ "$got" != "$want" ]; then
-                  echo "nix/target-features.nix: $target lists $want, rustc enables $got" >&2
-                  exit 1
-                fi
-              done <<'EOF'
-              ${lines}
-              EOF
-              touch "$out"
-            '';
+          package-source-assets = pkgs.runCommand "package-source-assets" { } ''
+            test -f "${overlayPkgs.moq-boy.src}/rs/moq-video/src/frame/nv12_resize.ptx"
+            test -f "${overlayPkgs.moq-boy.src}/rs/moq-video/src/encode/backend/vulkan/nv12.spv"
+            touch "$out"
+          '';
         }
         // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
           # Pure NixOS module evaluation; the VM tests are legacyPackages.runner-vm.

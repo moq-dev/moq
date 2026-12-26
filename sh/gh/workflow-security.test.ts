@@ -170,6 +170,22 @@ test("hosted Rust cache users trade an OIDC token for their key and hold none", 
 	}
 });
 
+test("cache-write jobs never execute a compiler-cache action", () => {
+	const privileged = jobs.filter(({ job }) => environment(job) === "cache-write");
+	expect(privileged.length).toBeGreaterThan(0);
+	for (const { name, job } of privileged) {
+		for (const step of job.steps ?? []) {
+			const code = `${step.uses ?? ""}\n${step.run ?? ""}`;
+			expect(code, name).not.toMatch(/mr-boxington|setup-mbx|actions\/cache|(?:^|\W)mbx(?:\W|$)/i);
+		}
+	}
+
+	const build = read("cache.yml").jobs.build;
+	expect(build.environment).toBeUndefined();
+	expect(build.permissions).toEqual({ contents: "read", "id-token": "write" });
+	expect(build.steps?.some((step) => step.uses === RUST_CACHE)).toBe(true);
+});
+
 test("jobs on the queue's shared async runners run only main and hold no secret or write token", () => {
 	const shared = jobs.filter(({ job }) => JSON.stringify(job["runs-on"] ?? "").includes("public-async"));
 	expect(shared.length).toBeGreaterThan(0);

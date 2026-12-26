@@ -156,9 +156,9 @@ pub(super) struct Misses {
 	/// wider budget asks it again (see [`Self::widen`]), and so does terms that no longer
 	/// settle a verdict adopted from the track (see [`Self::retake`]).
 	stale: RangeMap<u64, Stale>,
-	/// The budget and coverage the adopted verdicts in `stale` were last found to settle
+	/// The budget and groups the adopted verdicts in `stale` were last found to settle
 	/// under, `None` while it holds none.
-	adopted_under: Option<(Budget, super::Coverage)>,
+	adopted_under: Option<(Budget, Option<super::Servable>)>,
 	/// No wider than the narrowest budget in `stale`, so [`Self::widen`] looks only when a
 	/// budget wider than it could take a run back.
 	narrowest: Option<Duration>,
@@ -175,9 +175,9 @@ pub(super) struct Misses {
 	/// The highest key above the newest group in a received stale run that this
 	/// reader cannot trust, as of [`Self::unknown_at`]; see [`Self::unknown`].
 	unknown: Option<u64>,
-	/// The drops revision, budget, and coverage [`Self::unknown`] was found under: while the
+	/// The drops revision, budget, and groups judged against, [`Self::unknown`] was found under: while the
 	/// terms hold, only the runs changed since are looked at.
-	unknown_at: Option<(u64, Budget, super::Coverage)>,
+	unknown_at: Option<(u64, Budget, Option<super::Servable>)>,
 	/// The [`Forgotten`] revision this reader judged again up to.
 	forgotten: u64,
 	/// The groups the last probe's bound reached that a subscription still feeds, above the
@@ -346,28 +346,13 @@ impl Stale {
 		Self { budget, adopted: None }
 	}
 
-	/// Whether this verdict over a run from `start` still settles a reader judging as `drift`,
+	/// The parts of `run` this verdict still settles a reader judging as `drift`,
 	/// which only an adopted one can stop doing: the reader's own judgement stands on its own.
-	fn settles(&self, start: u64, drift: &Drift) -> bool {
+	fn settled(&self, run: ops::Range<u64>, drift: &Drift) -> Vec<ops::Range<u64>> {
 		match self.adopted {
-			None => true,
-			Some(cap) => drift.settles(start, &Hole::stale(self.budget).capped(cap)),
+			None => vec![run],
+			Some(cap) => drift.settled(run, &Hole::stale(self.budget).capped(cap)),
 		}
-	}
-
-	/// The part of `run` this verdict no longer settles `drift` for. A later start needs
-	/// fewer groups above it read, so a run settles from some start on: only the part below
-	/// it is open again, the way the track's drop is clipped to what settles.
-	fn unsettled(&self, run: &ops::Range<u64>, drift: &Drift) -> ops::Range<u64> {
-		let (mut low, mut high) = (run.start, run.end);
-		while low < high {
-			let mid = low + (high - low) / 2;
-			match self.settles(mid, drift) {
-				true => high = mid,
-				false => low = mid + 1,
-			}
-		}
-		run.start..low
 	}
 }
 
@@ -628,15 +613,15 @@ impl Deferred {
 }
 
 /// The part of `hole` the track's drops leave open for a reader under `drift`: a received
-/// stale run that does not settle it is no verdict for it (see `Drift::settles`), so it asks
+/// stale run that does not settle it is no verdict for it (see `Drift::settled`), so it asks
 /// the group again.
 pub(super) fn unsettled(state: &TrackState, hole: ops::Range<u64>, drift: &Drift) -> RangeSet<u64> {
 	let mut left = RangeSet::new();
 	left.insert(hole.clone());
 	// Only what overlaps the hole, so judging every run costs each one the same.
 	for (run, gone) in state.data.drops.map.overlapping(&hole) {
-		if drift.settles(run.start.max(hole.start), gone) {
-			left.remove(run.clone());
+		for part in drift.settled(run.start.max(hole.start)..run.end.min(hole.end), gone) {
+			left.remove(part);
 		}
 	}
 	left
@@ -1337,21 +1322,23 @@ impl Misses {
 			return None;
 		}
 		let unsettled = |run: &ops::Range<u64>, hole| {
-			let end = super::settled_from(&drift.budget, &drift.coverage, run, hole).unwrap_or(run.end);
-			let prefix = run.start..end;
-			(!prefix.is_empty() && above(&prefix)).then(|| end - 1)
+			let mut left = RangeSet::from_iter([run.clone()]);
+			for part in drift.settled(run.clone(), hole) {
+				left.remove(part);
+			}
+			left.last().filter(|part| above(part)).map(|part| part.end - 1)
 		};
 		let revision = state.data.drops.changes.revision();
 		if self.unknown.is_none()
-			&& self.unknown_at.as_ref().is_some_and(|(seen, budget, coverage)| {
-				*seen == revision && *budget == drift.budget && *coverage == drift.coverage
+			&& self.unknown_at.as_ref().is_some_and(|(seen, budget, judged)| {
+				*seen == revision && *budget == drift.budget && *judged == drift.judged
 			}) {
 			return None;
 		}
 		let since = self
 			.unknown_at
 			.as_ref()
-			.filter(|(_, budget, coverage)| *budget == drift.budget && *coverage == drift.coverage)
+			.filter(|(_, budget, judged)| *budget == drift.budget && *judged == drift.judged)
 			.map(|(seen, ..)| *seen)
 			// The newest group only rises, so the run found stays the highest unless it fell
 			// below it or changed.
@@ -1384,7 +1371,7 @@ impl Misses {
 				.take_while(|(run, _)| above(run))
 				.find_map(|(run, hole)| unsettled(run, hole)),
 		};
-		self.unknown_at = Some((revision, drift.budget.clone(), drift.coverage.clone()));
+		self.unknown_at = Some((revision, drift.budget.clone(), drift.judged));
 		self.unknown
 	}
 
@@ -2168,7 +2155,7 @@ impl Misses {
 				track: kio::Watch::new(state.clone()),
 				asked: drift.asked.clone(),
 				budget: drift.budget.clone(),
-				servable: drift.edge.servable.clone(),
+				servable: drift.edge.servable,
 				wall: None,
 				idle: kio::Bridge::default(),
 				fresh: Fresh::default(),
@@ -2178,7 +2165,7 @@ impl Misses {
 		if expiry.asked != drift.asked || expiry.budget != drift.budget || expiry.servable != drift.edge.servable {
 			expiry.asked = drift.asked.clone();
 			expiry.budget = drift.budget.clone();
-			expiry.servable = drift.edge.servable.clone();
+			expiry.servable = drift.edge.servable;
 			expiry.fresh = Fresh::default();
 			expiry.track.reset();
 		}
@@ -2818,7 +2805,7 @@ impl Misses {
 	}
 
 	/// The part of `hole` nobody has a verdict on yet: a received stale run that does not
-	/// settle this reader is no verdict for it (see `Drift::settles`).
+	/// settle this reader is no verdict for it (see `Drift::settled`).
 	fn unclaimed(&self, state: &TrackState, hole: ops::Range<u64>, drift: &Drift) -> Vec<ops::Range<u64>> {
 		let mut left = self.unanswered(state, hole.clone(), drift);
 		for run in self.wanted.overlapping(&hole) {
@@ -2836,13 +2823,9 @@ impl Misses {
 		// before its next probe takes it back (see `Self::retake`).
 		for (run, judged) in self.stale.overlapping(&hole) {
 			for (part, budget) in drift.budget.runs(run.clone()) {
-				if judged.budget < budget {
+				if judged.budget < budget || judged.settled(part.clone(), drift).is_empty() {
 					given.remove(part);
 				}
-			}
-			let open = judged.unsettled(run, drift);
-			if !open.is_empty() {
-				given.remove(open);
 			}
 		}
 		for run in given.iter() {
@@ -2952,6 +2935,13 @@ impl Misses {
 		}
 	}
 
+	/// Keep that this reader judged `key` stale under `budget` once it had it in hand, so the
+	/// cache letting the group go never has it asked for and judged stale again without end.
+	/// The caller reports it; a wider budget takes it back (see [`Self::retake`]).
+	pub(super) fn write_off(&mut self, key: u64, budget: Duration) {
+		self.hold_verdict(key..key.saturating_add(1), Some(Stale::own(budget)));
+	}
+
 	/// Hold `groups` as given up, judged stale as `stale` if it was, so it is never asked
 	/// again unless a budget wider than it, or terms that no longer settle it, take it back.
 	fn hold_verdict(&mut self, groups: ops::Range<u64>, stale: Option<Stale>) {
@@ -3020,9 +3010,7 @@ impl Misses {
 			if run.is_empty() {
 				continue;
 			}
-			// Clipped to what settles, as the drop scan reports it.
-			if let Some(start) = super::settled_from(&drift.budget, &drift.coverage, &run, gone) {
-				let run = start..run.end;
+			for run in drift.settled(run, gone) {
 				let stale = gone.stale_budget().map(|budget| Stale {
 					budget,
 					adopted: Some(gone.stale_cap()),
@@ -3041,7 +3029,7 @@ impl Misses {
 			self.lose(&settled);
 		}
 		if adopted {
-			self.adopted_under = Some((drift.budget.clone(), drift.coverage.clone()));
+			self.adopted_under = Some((drift.budget.clone(), drift.judged));
 		}
 	}
 
@@ -3059,19 +3047,22 @@ impl Misses {
 
 	/// Take back the runs given up as stale that `drift` no longer settles, returning them for
 	/// the caller to reopen with [`Self::reopen`]: a wider budget reverses a stale verdict, and
-	/// so does a budget or coverage that no longer reads what a verdict adopted from the track
-	/// rests on, such as the cap the upstream judged it within.
+	/// so does a cap other than the one the upstream judged an adopted verdict within.
 	pub fn retake(&mut self, drift: &Drift) -> RangeSet<u64> {
 		let mut taken = self.widen(&drift.budget);
 		if self
 			.adopted_under
 			.as_ref()
-			.is_some_and(|(budget, coverage)| *budget != drift.budget || *coverage != drift.coverage)
+			.is_some_and(|(budget, judged)| *budget != drift.budget || *judged != drift.judged)
 		{
-			let unsettled: Vec<ops::Range<u64>> = (self.stale.iter())
-				.map(|(run, verdict)| verdict.unsettled(run, drift))
-				.filter(|run| !run.is_empty())
-				.collect();
+			let mut unsettled = RangeSet::new();
+			for (run, verdict) in self.stale.iter() {
+				let mut left = RangeSet::from_iter([run.clone()]);
+				for part in verdict.settled(run.clone(), drift) {
+					left.remove(part);
+				}
+				unsettled.extend(left);
+			}
 			for run in unsettled {
 				self.stale.remove(run.clone());
 				taken.insert(run);
@@ -3081,7 +3072,7 @@ impl Misses {
 				.stale
 				.iter()
 				.any(|(_, verdict)| verdict.adopted.is_some())
-				.then(|| (drift.budget.clone(), drift.coverage.clone()));
+				.then(|| (drift.budget.clone(), drift.judged));
 		}
 		taken
 	}

@@ -11,8 +11,6 @@ on:
     paths:
       - "rs/**"
       # The Nix build plan, which no crate reads.
-      - "!rs/Cargo.nix"
-      - "!rs/crate-hashes.json"
       - "c/**"
       - "cpp/**"
       - "swift/**"

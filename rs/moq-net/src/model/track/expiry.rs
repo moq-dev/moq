@@ -25,107 +25,44 @@ pub(super) struct Drift {
 	/// The track's max age bound, which no widening passes: a verdict at it is final.
 	pub(super) bound: Option<Duration>,
 	pub(super) edge: Edge,
-	/// The groups this reader reads; see [`Coverage`].
-	pub(super) coverage: Coverage,
+	/// The groups the reader's verdicts rest on, `None` until its ranges are placed; see
+	/// [`settles`].
+	pub(super) judged: Option<Servable>,
 }
 
-/// The groups a reader reads, and the exclusive end it stops at, or `None` before its ranges
-/// resolve.
-pub(in super::super) type Coverage = Option<(Cover, Option<u64>)>;
-
-/// Whether a reader judging under `budget` with `coverage` is settled by `hole` over a run
-/// from `start`. Any hole but a received stale one settles every reader. A stale verdict
-/// holds for a reader no wider than the budget it was judged under that reads every group
-/// above the run's start: its own successor and edge are then no older than those the
-/// verdict was judged against, since a group's verdict looks only above it. An uncapped
-/// reader reads them past the live edge; a capped one only when the upstream judged within
-/// that very cap, else the verdict may rest on groups above the cap it never sees. Any other
-/// reader treats the run as unknown, and fills it on a request of its own: the upstream
-/// subscription never delivers a group it dropped.
-pub(in super::super) fn settles(budget: &Budget, coverage: &Coverage, start: u64, hole: &Hole) -> bool {
+/// Whether a reader judging under `budget` against the groups in `judged` is settled by `hole`
+/// over `run`. Any hole but a received stale one settles every reader. A stale verdict holds for
+/// a reader no wider than the budget it was judged under, whatever its ranges: it is judged
+/// against every group above, as the upstream judged it, and any group landing since only ages
+/// it further. A capped reader has yet to see the groups past its cap, so it settles only on a
+/// verdict judged within that very cap, and one whose ranges are not placed yet, so `None`,
+/// settles on none. Any other reader treats the run as unknown, and fills it on a request of its
+/// own: the upstream subscription never delivers a group it dropped.
+pub(in super::super) fn settles(budget: &Budget, judged: Option<Servable>, run: ops::Range<u64>, hole: &Hole) -> bool {
 	let Some(stale) = hole.stale_budget() else {
 		return true;
 	};
-	// A reader whose budget varies by group is held to its widest.
-	let budget = match budget.is_uniform() {
-		true => budget.at(start),
-		false => budget.widest(),
-	};
-	let Some((groups, cap)) = coverage else {
-		return false;
-	};
-	let cap = bound(groups, *cap);
-	if cap.is_some() && hole.stale_cap() != cap {
-		return false;
-	}
-	let Some(above) = start.checked_add(1) else {
-		return budget <= stale;
-	};
-	// Whether the reader reads every group of `run`, an exclusive end of `u64::MAX` past the
-	// live edge.
-	let reads = |run: ops::Range<u64>| {
-		let open = run.end == u64::MAX;
-		if cap.is_some_and(|cap| open || run.end > cap) {
-			return false;
-		}
-		groups.first(run.start, run.start).is_some_and(|held| match open {
-			true => *held.end() == u64::MAX,
-			false => *held.end() >= run.end - 1,
-		})
-	};
-	// Nothing above the run within the cap: the upstream judged it from no more.
-	let end = cap.unwrap_or(u64::MAX);
-	budget <= stale && (above >= end || reads(above..end))
+	// Held to the widest over the run: see [`settled`] for the parts that settle on their own.
+	budget.max_in(run) <= stale && judged.is_some_and(|judged| judged.end.is_none() || hole.stale_cap() == judged.end)
 }
 
-/// Where `hole` over `run` starts settling a reader judging under `budget` with `coverage`:
-/// the run's start, or else the start of one of the reader's ranges inside it, that piece
-/// judged as a run of its own, since the keys below it lie outside what the reader reads.
-/// `None` when no part of it settles the reader; see [`settles`].
-pub(super) fn settled_from(budget: &Budget, coverage: &Coverage, run: &ops::Range<u64>, hole: &Hole) -> Option<u64> {
-	if settles(budget, coverage, run.start, hole) {
-		return Some(run.start);
+/// The parts of `run` that `hole` settles, lowest first: `run` whole, or cut where the reader's
+/// budget changes, so history beside a live join never has the join ask again for what expired
+/// under it. Everything folding, adopting, or asking past a drop cuts it here, so no part one of
+/// them takes as settled goes unreported by another; see [`settles`].
+pub(super) fn settled(
+	budget: &Budget,
+	judged: Option<Servable>,
+	run: ops::Range<u64>,
+	hole: &Hole,
+) -> Vec<ops::Range<u64>> {
+	if hole.stale_budget().is_none() {
+		return vec![run];
 	}
-	let (groups, _) = coverage.as_ref()?;
-	(groups.runs(run.start.saturating_add(1)))
-		.map(|held| *held.start())
-		.take_while(|start| *start < run.end)
-		.find(|start| settles(budget, coverage, *start, hole))
-}
-
-/// The exclusive end a reader of `groups` stops at: its own `cap`, or where its ranges end,
-/// whichever is lower, `None` when it reads on past the live edge.
-pub(super) fn bound(groups: &Cover, cap: Option<u64>) -> Option<u64> {
-	let ends = groups.highest().and_then(|top| top.checked_add(1));
-	match (cap, ends) {
-		(Some(cap), Some(ends)) => Some(cap.min(ends)),
-		(cap, ends) => cap.or(ends),
-	}
-}
-
-/// The starts at which a received stale run settles a reader whose coverage grew from `old`
-/// to `new` under the same budget and did not before, or `None` inside for none: `None` when
-/// the coverage changed other than by growing. See [`settles`]: an uncapped reader is
-/// settled by a run whose next key the open run of its groups holds, and that run's start
-/// only falls as the groups grow; a capped reader's groups growing may settle runs anywhere
-/// below its cap, so that is a rescan.
-pub(super) fn settling(old: &Coverage, new: &Coverage) -> Option<Option<ops::Range<u64>>> {
-	let ((old, old_cap), (new, cap)) = match (old, new) {
-		(None, None) => return Some(None),
-		(Some(old), Some(new)) => (old, new),
-		_ => return None,
-	};
-	let (old_cap, cap) = (bound(old, *old_cap), bound(new, *cap));
-	if old_cap != cap || !old.gained(new, 0, u64::MAX).is_empty() {
-		return None;
-	}
-	if cap.is_some() {
-		return new.gained(old, 0, u64::MAX).is_empty().then_some(None);
-	}
-	// The lowest start settled: the one just below the open run, or only the last key.
-	let settled = |groups: &Cover| groups.open_from().map_or(u64::MAX, |start| start.saturating_sub(1));
-	let run = settled(new)..settled(old);
-	Some((!run.is_empty()).then_some(run))
+	let parts = budget.runs(run).into_iter().map(|(part, _)| part);
+	parts
+		.filter(|part| settles(budget, judged, part.clone(), hole))
+		.collect()
 }
 
 impl Drift {
@@ -169,9 +106,9 @@ impl Drift {
 		}
 	}
 
-	/// Whether `hole`, over a run from `start`, settles this reader; see [`settles`].
-	pub(super) fn settles(&self, start: u64, hole: &Hole) -> bool {
-		settles(&self.budget, &self.coverage, start, hole)
+	/// The parts of `run` that `hole` settles for this reader; see [`settled`].
+	pub(super) fn settled(&self, run: ops::Range<u64>, hole: &Hole) -> Vec<ops::Range<u64>> {
+		settled(&self.budget, self.judged, run, hole)
 	}
 }
 
@@ -189,10 +126,9 @@ pub(super) struct GroupExpiry {
 pub(super) enum Successors {
 	/// What the cursor that handed the group out can be served; see [`Cursor::published`].
 	Cursor(kio::Consumer<Published>),
-	/// The group moved onto another copy: the logical reader's window, below its local cap.
-	/// Not the cursor's, which a route switch capped at the boundary, nor the new copy's own,
-	/// which starts there. Indexed on whichever copy it is judged on.
-	Reader(Arc<Live>),
+	/// The group moved onto another copy: those below the logical reader's local cap, not the
+	/// cursor's, which a route switch capped at the boundary.
+	Reader,
 }
 
 /// Keeps one fetched group tied to the publisher's max age.
@@ -331,7 +267,7 @@ impl group::Expiry for GroupExpiry {
 		Arc::new(Self {
 			reading: self.reading.moved(replacement),
 			subscription: self.subscription.clone(),
-			successors: Successors::Reader(Arc::default()),
+			successors: Successors::Reader,
 			key: self.key,
 			superseded: Superseded::default(),
 		})
@@ -359,12 +295,14 @@ impl group::Expiry for GroupExpiry {
 			Successors::Cursor(published) => {
 				let mut servable = Servable::ALL;
 				let _ = published.poll(waiter, |current| {
-					servable = current.servable.clone();
+					servable = current.servable;
 					Poll::<()>::Pending
 				});
 				servable
 			}
-			Successors::Reader(live) => Servable::within(recover.and_then(|recover| recover.window(waiter)), live),
+			Successors::Reader => Servable {
+				end: recover.and_then(|recover| recover.cap(waiter)),
+			},
 		};
 		copy.expired(self.key, &servable, budget, &self.superseded, waiter)
 			.is_some()
@@ -383,15 +321,13 @@ impl group::Expiry for GroupExpiry {
 		match &self.successors {
 			Successors::Cursor(published) => {
 				let _ = published.poll(waiter, |current| {
-					servable = current.servable.clone();
+					servable = current.servable;
 					budget.get_or_insert_with(|| current.budget.clone());
 					Poll::<()>::Pending
 				});
 			}
 			// Without a reader, as for a nested front's, every group.
-			Successors::Reader(live) => {
-				servable = Servable::within(recover.and_then(|recover| recover.window(waiter)), live);
-			}
+			Successors::Reader => servable.end = recover.and_then(|recover| recover.cap(waiter)),
 		}
 		// Without a window to place the ranges, the widest any of them gives.
 		let budget = budget.unwrap_or_else(|| {
