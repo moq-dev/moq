@@ -7137,9 +7137,10 @@ export class Subscriber {
 					budget >= NO_MAX_DELAY
 				)
 					return undefined;
-				// The edge expiry judges by, wherever a range ends: the newest frame presented, so an aborted
-				// or empty latest group moves neither. With none held, where the latest starts.
-				const newest = this.#newest(this.#state.timeline.length)?.latest;
+				// The edge expiry judged by as the join was made, wherever a range ends: the newest frame
+				// presented through the latest group then, so an aborted or empty one moves neither, nor does
+				// what landed before the join first reads. With none held, where the latest starts.
+				const newest = this.#newest(lowerBound(this.#state.timeline, latest + 1n))?.latest;
 				const edge = newest === undefined ? latest : BigInt(Math.floor(newest.as(scale)));
 				// Never past the track's max age, which clamps every budget. Rounded up, so the group right at
 				// the budget is looked up too.

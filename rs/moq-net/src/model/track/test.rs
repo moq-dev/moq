@@ -19845,6 +19845,27 @@ fn an_aborted_newest_group_moves_no_cutoff() {
 	assert_eq!(reader.floor(), Some(3000));
 }
 
+/// A live join made before the first group measures its cutoff from there, not from what landed
+/// before it read.
+#[test]
+#[cfg(feature = "async")]
+fn a_late_read_measures_the_cutoff_from_where_it_joined() {
+	for ordered in [false, true] {
+		let producer = track_producer("test", Info::timed());
+		let requests = producer.requests();
+		let mut reader = producer.subscribe(within(Duration::from_secs(2), None));
+		requests.skip_groups(0..1000);
+		for key in 1..=10 {
+			write_group(&producer, key * 1000);
+		}
+		assert_eq!(
+			read_all(&mut reader, ordered).first(),
+			Some(&1000),
+			"ordered: {ordered}"
+		);
+	}
+}
+
 /// A cutoff looked up reaches back, and is waited for, no further than the track's max age.
 #[test]
 #[cfg(feature = "async")]

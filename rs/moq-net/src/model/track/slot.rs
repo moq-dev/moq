@@ -323,9 +323,13 @@ impl Holdings for TrackState {
 		}
 		// Never past the track's max age, which clamps every budget.
 		let budget = self.max_age_bound().map_or(budget, |bound| bound.min(budget));
-		// The edge expiry judges by, wherever a range ends: the newest frame presented, so an
-		// aborted or empty latest group moves neither. With none held, where the latest starts.
-		let edge = (self.live_edge(&Servable::ALL))
+		// The edge expiry judged by as the join was made, wherever a range ends: the newest frame
+		// presented through the latest group then, so an aborted or empty one moves neither, nor
+		// does what landed before the join first reads. With none held, where the latest starts.
+		let through = Servable {
+			end: latest.checked_add(1),
+		};
+		let edge = (self.live_edge(&through))
 			.and_then(|edge| edge.timestamp.convert(scale).ok())
 			.map_or(latest, |newest| newest.value());
 		// Rounded up, so the group right at the budget is looked up too.

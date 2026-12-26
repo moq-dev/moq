@@ -3061,6 +3061,20 @@ test("fill: an aborted newest group moves no cutoff", async () => {
 	broadcast.close();
 });
 
+// Mirrors the Rust `a_late_read_measures_the_cutoff_from_where_it_joined`.
+test("fill: a late read measures the cutoff from where it joined", async () => {
+	const { broadcast, track } = timedAt();
+	const requests = track.requests();
+	const reader = track.subscribe(livePast(2000));
+	requests.skipGroups(0n, 1000n);
+	for (const key of seconds) putTimed(track, key);
+	expect(drained(reader)).toEqual(seconds.map(BigInt));
+
+	reader.close();
+	requests.close();
+	broadcast.close();
+});
+
 // Mirrors the Rust `the_max_age_bounds_a_live_joins_lookup`.
 test("fill: the max age bounds a live join's lookup", async () => {
 	const clock = manual();
