@@ -70,7 +70,7 @@ impl TrackState {
 
 	/// Record live group `key`, of `size` bytes, as lost to the cache, so a reader yet to take
 	/// it asks again while a fill could hold it.
-	pub(super) fn lose(&mut self, key: u64, size: u64) {
+	pub(in crate::model::track) fn lose(&mut self, key: u64, size: u64) {
 		let now = self.cache.pool().now_wall();
 		let grace = self.arrival_grace();
 		let eviction = &mut self.data.eviction;
@@ -93,7 +93,7 @@ impl TrackState {
 
 	/// [`Self::uncache`] a servable group without failing it, recording it for the readers that
 	/// judged it cached to judge again: a reader holding it reads on.
-	pub(super) fn let_go(&mut self, key: u64) -> Slot {
+	pub(in crate::model::track) fn let_go(&mut self, key: u64) -> Slot {
 		if self.whole_group(key) {
 			let departed = &mut self.data.eviction.departed_whole;
 			*departed = (*departed).max(Some(key));

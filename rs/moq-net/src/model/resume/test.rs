@@ -7,6 +7,10 @@ use super::*;
 use crate::{SessionError, Timestamp, broadcast};
 
 #[cfg(feature = "async")]
+mod reader_model;
+#[cfg(feature = "async")]
+mod release_model;
+#[cfg(feature = "async")]
 mod roamed;
 #[cfg(feature = "async")]
 mod stale_model;
@@ -2762,7 +2766,7 @@ fn drain_items(sub: &mut track::Ordered) -> Vec<String> {
 
 /// A copy the front serves after the clean end only continues group reads and fetches: a
 /// reader still draining the copy the track ended on stays there, rather than losing what
-/// only that copy holds (`ResumeReader.tla`'s `CleanEndIsComplete`).
+/// only that copy holds (`reader_model`'s `CleanEndIsComplete`).
 #[test]
 fn a_reader_stays_on_the_copy_its_track_finished_on() {
 	let routes = Producer::new();

@@ -3756,5 +3756,92 @@
 			],
 			"finish": false
 		}
+	},
+	{
+		"name": "Ordered read passing the group a switch split at",
+		"note": "A switch splits at the newest group any route holds, though the reader's range left it out. Once the range takes it in, an ordered read handed a later group first was never told it passed that one.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": true,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "ranges",
+					"reader": 0,
+					"range": [0, 1]
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 1,
+					"frames": 3
+				},
+				{
+					"kind": "up",
+					"identity": 0,
+					"slot": 1
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 1,
+					"group": 2,
+					"frames": 3
+				},
+				{
+					"kind": "ranges",
+					"reader": 0,
+					"range": [1, 3]
+				}
+			],
+			"finish": false
+		}
+	},
+	{
+		"name": "Group below a returned gap stays passed",
+		"note": "An ordered read that returned group 1 as a gap, while its bounds kept group 0 out, passed both: it never goes back for group 0 once they clear.",
+		"case": {
+			"ops": [
+				{
+					"kind": "join",
+					"reader": 0,
+					"spec": {
+						"ordered": true,
+						"budget": "hour",
+						"drops": false
+					}
+				},
+				{
+					"kind": "bounds",
+					"reader": 0,
+					"range": [1, 3]
+				},
+				{
+					"kind": "write",
+					"identity": 0,
+					"slot": 0,
+					"group": 0,
+					"frames": 3
+				},
+				{
+					"kind": "giveUp",
+					"identity": 0,
+					"slot": 0,
+					"group": 1
+				},
+				{
+					"kind": "bounds",
+					"reader": 0
+				}
+			],
+			"finish": false
+		}
 	}
 ]

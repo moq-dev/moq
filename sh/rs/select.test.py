@@ -929,7 +929,7 @@ class SelectTest(unittest.TestCase):
     def test_an_unread_proof_or_doc_selects_nothing(self):
         # Nothing builds or reads these, the shape of moq-dev/moq#10253.
         for path in (
-            "rs/moq-net/verify/resume/ResumeReader.tla",
+            "rs/moq-net/verify/failover/FailoverChain.tla",
             "rs/moq-net/verify/added/Added.cfg",
             "rs/moq-net/verify-verus/README.md",
             "rs/moq-net/README.md",
@@ -941,7 +941,7 @@ class SelectTest(unittest.TestCase):
                     self.assertEqual(self.selected(path, action=action, strict=True), [])
         # The cross lint runs no recipe to record, so its own report says it skipped.
         with tempfile.NamedTemporaryFile("w") as changed:
-            changed.write("rs/moq-net/verify/resume/ResumeReader.tla\n")
+            changed.write("rs/moq-net/verify/failover/FailoverChain.tla\n")
             changed.flush()
             env = dict(os.environ, LOCAL_SUPERVISED="1", BASH_ENV=os.devnull, CI_STRICT="1")
             report = subprocess.check_output(
@@ -953,7 +953,7 @@ class SelectTest(unittest.TestCase):
         # A proof beside a source leaves the source's selection alone.
         source = "rs/moq-stats/src/lib.rs"
         self.assertEqual(
-            self.selected_crates("rs/moq-net/verify/resume/ResumeReader.tla", source), self.selected_crates(source)
+            self.selected_crates("rs/moq-net/verify/failover/FailoverChain.tla", source), self.selected_crates(source)
         )
         # kixel-net's route tests read these vectors at run time, and its dependents never do.
         for path in ("Vectors.agda", "Claim.agda"):

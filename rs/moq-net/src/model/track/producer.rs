@@ -1395,6 +1395,16 @@ impl Producer {
 		self.modify().unwrap().evict_group(key, group::Abort::Evicted);
 	}
 
+	/// Let cached group `key` go as an unfed expiry does: lost to the cache, while a reader
+	/// holding it reads on.
+	#[cfg(all(test, feature = "async"))]
+	pub(crate) fn let_go_group(&self, key: u64) {
+		let mut state = self.modify().unwrap();
+		let size = state.data.lookup[&key].cache_size();
+		state.lose(key, size);
+		state.let_go(key);
+	}
+
 	/// Force the pool to evict the open or finished group at `key`, if cached.
 	/// Readers missing frames see [`StreamError::Evicted`] or retry through [`Requests`].
 	///

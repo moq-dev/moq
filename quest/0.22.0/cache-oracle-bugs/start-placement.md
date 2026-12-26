@@ -36,7 +36,7 @@ The earlier commits from closed [moq-dev/moq#12828](https://github.com/moq-dev/m
 - Delete all 9 entries from `KNOWN` in `rs/moq-net/tests/integration/cache_oracle/mod.rs` and confirm:
   - `just rs test -p moq-net --features async --test integration -E 'test(=cache_oracle::found_bugs_stay_fixed)'`
 - Add matching unit/integration regression tests in `rs/moq-net` and `js/net` (specifically covering `joined_answer_places_no_time` and `ended_group_no_longer_placed` in `js/net`, and `time_in_retracted_group` on direct reads in Rust).
-- Run `verify-resume`, `just check`, `just api-diff --deny --changed=origin/main`, and `just test interop --all` (required for cross-language wire/draft rule sync).
+- Run the resumed reader checks (`rs/moq-net/verify/README.md`), `just check`, `just api-diff --deny --changed=origin/main`, and `just test interop --all` (required for cross-language wire/draft rule sync).
 
 Public API: none. Wire: draft relay-caching rule update only (no wire message format change; compatible with published `moq-lite-07` peers).
 

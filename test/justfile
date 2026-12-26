@@ -367,6 +367,10 @@ json-properties: audio-properties
 resume-model:
     bash ../sh/local.sh bash resume-model.sh
 
+# Search every history of a resumed reader within its model's whole scopes, or only `evicted`, `evicted_ordered`, `edited` or the `rest`.
+resume-reader *scope:
+    bash ../sh/local.sh bash resume-reader.sh {{ scope }}
+
 # Fuzz js/hang's binary parsers from a fresh replayable seed.
 hang-fuzz:
     bash ../sh/local.sh bash hang-fuzz.sh
