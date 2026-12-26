@@ -298,12 +298,17 @@ async fn sessions(
 async fn session_is_closed_when_a_reset_reports_the_peer_close() {
 	let (client, server, _endpoints) = pair().await;
 	let (client, server) = sessions(true, client, server).await;
-	let mut send = server.conn.open_uni(Default::default()).await.unwrap();
+	let mut send = server.connection().open_uni(Default::default()).await.unwrap();
 	send.write_all(server.web().unwrap().header_uni.clone()).await.unwrap();
 	let mut recv = client.accept_uni().await.unwrap();
 	send.reset(crate::quic::driver::VarInt::from_u64(super::super::error::WT_SESSION_GONE).unwrap());
 
-	assert!(client.close.set(Recorded::Peer(Error::Closed(21, "version".into()))));
+	assert!(
+		client
+			.handles
+			.close
+			.set(Recorded::Peer(Error::Closed(21, "version".into())))
+	);
 	assert!(matches!(
 		recv.closed().await,
 		Err(crate::quic::web::recv::Error::Session(Error::Closed(21, reason))) if reason == "version"
@@ -342,8 +347,8 @@ async fn close_ends_at_the_deadline_on_a_stalled_socket() {
 		async { crate::quic::web::Request::accept(server_conn).await.unwrap().ok().await },
 	);
 	let server = server.unwrap();
-	let conn = server.conn.clone();
-	let Mode::Web(web) = &server.mode else {
+	let conn = server.connection().clone();
+	let Mode::Web(web) = &server.handles.mode else {
 		panic!("an HTTP/3 session");
 	};
 	let settings = Arc::downgrade(web);
@@ -386,7 +391,7 @@ async fn close_ends_when_the_peer_withholds_credit() {
 		async { crate::quic::web::Request::accept(server_conn).await.unwrap().ok().await },
 	);
 	let server = server.unwrap();
-	let conn = server.conn.clone();
+	let conn = server.connection().clone();
 	{
 		let web = server.web().unwrap();
 		let mut connect = web.connect_send.lock().unwrap();
@@ -540,5 +545,90 @@ async fn streams_after_close_carry_the_close_reason() {
 	assert!(
 		matches!(&write, crate::quic::web::send::Error::Session(Error::Closed(21, reason)) if reason == "version"),
 		"{write:?}"
+	);
+}
+
+/// The server completes CONNECT but never reads or answers another stream. In
+/// particular, a reset of the client's control stream cannot provoke a close.
+#[tokio::test]
+async fn dropping_session_closes_without_idle_timeout() {
+	kio::clock::host_time();
+	let mut transport = crate::quic::driver::transport::Config::default();
+	transport.idle_timeout = None;
+	let (client, server, [endpoint, _server_endpoint], gate) =
+		gated_pair_with_transport(transport.clone(), transport).await;
+	let (client, _peer) = tokio::join!(
+		Session::connect(client, url::Url::parse("https://localhost/").unwrap()),
+		async {
+			let settings = Settings::connect(&server).await.unwrap();
+			let request = crate::quic::web::Connecting::accept(&server).await.unwrap();
+			(settings, request.respond(http::StatusCode::OK).await.unwrap())
+		},
+	);
+	gate.blocked.store(true, Ordering::SeqCst);
+	let client = client.unwrap();
+	let reader = Arc::downgrade(&client.handles.close);
+	let conn = client.connection().clone();
+	let last = client.clone();
+	drop(client);
+	assert!(conn.close_reason().is_none());
+	drop(last);
+	// No task has had a chance to run since drop, even the CONNECT reader.
+	assert!(conn.close_reason().is_some(), "last drop left QUIC open");
+	drop(conn);
+	let connection::Error::ApplicationClosed(closed) = server.closed().await else {
+		panic!("the peer did not receive the QUIC close");
+	};
+	assert_eq!(closed.error_code.into_inner(), 0);
+	assert_eq!(closed.reason, "dropped");
+	endpoint.wait_idle().await;
+	assert!(reader.upgrade().is_none(), "CONNECT reader still running");
+}
+
+/// A caller can still use a raw connection after dropping a session wrapping a clone.
+#[tokio::test]
+async fn raw_connection_outlives_its_session() {
+	kio::clock::host_time();
+	let (client, _server, _endpoints) = pair().await;
+	drop(Session::raw(client.clone()));
+	assert!(client.close_reason().is_none());
+}
+
+/// Each end has only one stream left. Both must keep their HTTP/3 session alive.
+#[tokio::test]
+async fn streams_outlive_their_sessions() {
+	kio::clock::host_time();
+	let (client, server, _endpoints) = pair().await;
+	let (client, server) = sessions(true, client, server).await;
+	let client_conn = client.connection().clone();
+	let server_conn = server.connection().clone();
+	let mut send = client.open_uni(Default::default()).await.unwrap();
+	let mut recv = server.accept_uni().await.unwrap();
+	drop((client, server));
+
+	send.write_all(&b"alive"[..]).await.unwrap();
+	let mut data = [0; 5];
+	recv.read_exact(&mut data).await.unwrap();
+	assert_eq!(&data, b"alive");
+	assert!(client_conn.close_reason().is_none());
+	assert!(server_conn.close_reason().is_none());
+	drop(recv);
+	assert!(server_conn.close_reason().is_some());
+	drop(send);
+	assert!(client_conn.close_reason().is_some());
+}
+
+/// The graceful close task keeps the HTTP/3 streams alive until the capsule arrives.
+#[tokio::test]
+async fn close_capsule_survives_immediate_drop() {
+	kio::clock::host_time();
+	let (client, server, _endpoints) = pair().await;
+	let (client, server) = sessions(true, client, server).await;
+	server.close(42, "done");
+	drop(server);
+	let reason = client.closed().await;
+	assert!(
+		matches!(reason, Error::Closed(42, ref text) if text == "done"),
+		"{reason:?}"
 	);
 }

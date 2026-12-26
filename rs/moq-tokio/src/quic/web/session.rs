@@ -12,7 +12,7 @@ use moq_net::transport::web;
 
 use web_transport_proto::{Frame, StreamUni, VarInt};
 
-use crate::quic::driver::send;
+use crate::quic::driver::{connection, recv, send};
 use crate::quic::web::fan::Fan;
 use crate::quic::web::{
 	CloseReason, ConnectRequest, ConnectResponse, Connected, Error, Recorded, Settings, recv::Stream as RecvStream,
@@ -35,19 +35,14 @@ const H3_MESSAGE_ERROR: u64 = 0x010e;
 ///
 #[derive(Clone)]
 pub struct Session {
-	conn: crate::quic::driver::connection::Connection,
-	mode: Mode,
-
-	// Why the session closed: set once by a local close() or the CONNECT reader.
-	close: Arc<CloseReason>,
+	handles: Arc<Handles>,
 }
 
 /// Whether a [`Session`] is WebTransport over HTTP/3 or a raw QUIC connection.
-#[derive(Clone)]
 enum Mode {
 	/// A raw QUIC connection, with the ALPN its handshake negotiated, copied out of the
 	/// connection's lock so `protocol()` can borrow it.
-	Raw { alpn: Option<Arc<str>> },
+	Raw { alpn: Option<String> },
 	/// WebTransport over HTTP/3, shared by the session's clones.
 	Web(Arc<Web>),
 }
@@ -65,7 +60,7 @@ struct Web {
 	header_bi: Bytes,
 	header_datagram: Bytes,
 
-	/// Held so our control stream stays open until the last clone drops.
+	/// Held so our control stream stays open while the session or any of its streams is in use.
 	settings: Settings,
 
 	/// The send side of the CONNECT stream, which the first close takes to write the
@@ -90,13 +85,45 @@ impl Web {
 	}
 }
 
+/// The ownership shared by every user-visible session and stream handle.
+///
+/// Background tasks keep their own connection and close state, so they cannot
+/// keep a session alive after the last user handle is dropped.
+pub(super) struct Handles {
+	conn: connection::Connection,
+	pub(super) close: Arc<CloseReason>,
+	mode: Mode,
+}
+
+impl fmt::Debug for Handles {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		self.conn.fmt(f)
+	}
+}
+
+impl Handles {
+	/// Only the first close owns teardown, even while its capsule is in flight.
+	fn record_local(&self, code: u32, reason: &str) -> bool {
+		self.close.set(Recorded::Connection(Error::Connection(
+			connection::Error::LocallyClosed {
+				code: code.into(),
+				reason: reason.to_owned(),
+			},
+		)))
+	}
+}
+
+impl Drop for Handles {
+	fn drop(&mut self) {
+		// Raw QUIC has no capsule reader. The last driver handle still closes it.
+		if matches!(self.mode, Mode::Web(_)) && self.record_local(0, "dropped") {
+			self.conn.close(0u32.into(), "dropped");
+		}
+	}
+}
+
 impl Session {
-	pub(crate) fn new(
-		conn: crate::quic::driver::connection::Connection,
-		settings: Settings,
-		sorter: Sorter,
-		connect: Connected,
-	) -> Self {
+	pub(crate) fn new(conn: connection::Connection, settings: Settings, sorter: Sorter, connect: Connected) -> Self {
 		// The session ID is the stream ID of the CONNECT request.
 		let session_id = connect.session_id();
 
@@ -115,7 +142,7 @@ impl Session {
 		let close = Arc::new(CloseReason::new(false));
 
 		// Accept logic is stateful, so use an Arc<Mutex> to share it.
-		let accept = SessionAccept::new(conn.clone(), session_id, close.clone(), sorter);
+		let accept = SessionAccept::new(conn.clone(), session_id, sorter);
 
 		let web = Web {
 			session_id,
@@ -129,23 +156,25 @@ impl Session {
 			request: connect.request.clone(),
 			response: connect.response.clone(),
 		};
-		let this = Self {
-			conn,
-			mode: Mode::Web(Arc::new(web)),
-			close: close.clone(),
-		};
+		crate::runtime::Spawner::current().spawn(crate::panic::isolate(Self::run_recv(
+			conn.clone(),
+			connect.recv,
+			close.clone(),
+		)));
 
-		// Run a background task to read capsules from the CONNECT recv stream.
-		let conn2 = this.conn.clone();
-		crate::runtime::Spawner::current().spawn(crate::panic::isolate(Self::run_recv(conn2, connect.recv, close)));
-
-		this
+		Self {
+			handles: Arc::new(Handles {
+				conn,
+				close,
+				mode: Mode::Web(Arc::new(web)),
+			}),
+		}
 	}
 
 	// Read capsules from the CONNECT recv stream until it's closed, or until the grace after
 	// WT_SESSION_GONE ends, then record the close error and tear down the connection.
 	async fn run_recv(
-		conn: crate::quic::driver::connection::Connection,
+		conn: connection::Connection,
 		mut recv: crate::quic::driver::recv::Stream,
 		close: Arc<CloseReason>,
 	) {
@@ -232,10 +261,7 @@ impl Session {
 
 	/// Connect using an established QUIC connection if you want to create the connection yourself.
 	/// This will only work with a brand new QUIC connection using the HTTP/3 ALPN.
-	pub async fn connect(
-		conn: crate::quic::driver::connection::Connection,
-		request: impl Into<ConnectRequest>,
-	) -> Result<Session, Error> {
+	pub async fn connect(conn: connection::Connection, request: impl Into<ConnectRequest>) -> Result<Session, Error> {
 		crate::runtime::scope(async move {
 			let request = request.into();
 
@@ -258,43 +284,43 @@ impl Session {
 	/// The next unidirectional stream, after its WebTransport header.
 	#[kio::wrapper]
 	pub fn poll_accept_uni(&self, waiter: &Waiter) -> Poll<Result<RecvStream, Error>> {
-		if let Some(web) = self.web() {
-			std::task::ready!(self.close.poll_accepting(waiter));
-			poll_accept_uni_shared(&web.accept, waiter).map_err(|e| self.map_error(e))
+		let recv = if let Some(web) = self.web() {
+			std::task::ready!(self.handles.close.poll_accepting(waiter));
+			poll_accept_uni_shared(&web.accept, waiter)
 		} else {
-			self.conn
-				.poll_accept_uni(waiter)
-				.map_ok(|recv| RecvStream::new(recv, self.close.clone()))
-				.map_err(|e| self.map_error(e))
-		}
+			self.connection().poll_accept_uni(waiter).map_err(Error::from)
+		};
+		recv.map_ok(|recv| RecvStream::new(recv, self.handles.clone()))
+			.map_err(|e| self.map_error(e))
 	}
 
 	/// The next bidirectional stream, after its WebTransport header.
 	#[kio::wrapper]
 	pub fn poll_accept_bi(&self, waiter: &Waiter) -> Poll<Result<(SendStream, RecvStream), Error>> {
-		if let Some(web) = self.web() {
-			std::task::ready!(self.close.poll_accepting(waiter));
-			poll_accept_bi_shared(&web.accept, waiter).map_err(|e| self.map_error(e))
+		let streams = if let Some(web) = self.web() {
+			std::task::ready!(self.handles.close.poll_accepting(waiter));
+			poll_accept_bi_shared(&web.accept, waiter)
 		} else {
-			self.conn
-				.poll_accept_bi(waiter)
-				.map_ok(|(send, recv)| {
-					(
-						SendStream::new(send, self.close.clone(), Bytes::new()),
-						RecvStream::new(recv, self.close.clone()),
-					)
-				})
-				.map_err(|e| self.map_error(e))
-		}
+			self.connection().poll_accept_bi(waiter).map_err(Error::from)
+		};
+		streams
+			.map_ok(|(send, recv)| {
+				(
+					SendStream::new(send, self.handles.clone(), Bytes::new()),
+					RecvStream::new(recv, self.handles.clone()),
+				)
+			})
+			.map_err(|e| self.map_error(e))
 	}
 
 	/// Open a unidirectional stream scheduled by `options`, pending only for the peer's stream
 	/// credit. The stream writes its WebTransport header ahead of its first data.
 	#[kio::wrapper]
 	pub fn poll_open_uni(&self, waiter: &Waiter, options: send::Options<'_>) -> Poll<Result<SendStream, Error>> {
-		let send = std::task::ready!(self.conn.poll_open_uni(waiter, options)).map_err(|e| self.map_error(e))?;
+		let send =
+			std::task::ready!(self.connection().poll_open_uni(waiter, options)).map_err(|e| self.map_error(e))?;
 		let header = self.web().map_or_else(Bytes::new, |web| web.header_uni.clone());
-		Poll::Ready(Ok(SendStream::new(send, self.close.clone(), header)))
+		Poll::Ready(Ok(SendStream::new(send, self.handles.clone(), header)))
 	}
 
 	/// Open a bidirectional stream scheduled by `options`, pending only for the peer's stream
@@ -305,11 +331,12 @@ impl Session {
 		waiter: &Waiter,
 		options: send::Options<'_>,
 	) -> Poll<Result<(SendStream, RecvStream), Error>> {
-		let (send, recv) = std::task::ready!(self.conn.poll_open_bi(waiter, options)).map_err(|e| self.map_error(e))?;
+		let (send, recv) =
+			std::task::ready!(self.connection().poll_open_bi(waiter, options)).map_err(|e| self.map_error(e))?;
 		let header = self.web().map_or_else(Bytes::new, |web| web.header_bi.clone());
 		Poll::Ready(Ok((
-			SendStream::new(send, self.close.clone(), header),
-			RecvStream::new(recv, self.close.clone()),
+			SendStream::new(send, self.handles.clone(), header),
+			RecvStream::new(recv, self.handles.clone()),
 		)))
 	}
 
@@ -323,7 +350,7 @@ impl Session {
 		loop {
 			std::task::ready!(budget.poll_yield(waiter));
 			let mut datagram =
-				std::task::ready!(self.conn.poll_recv_datagram(waiter)).map_err(|e| self.map_error(e))?;
+				std::task::ready!(self.connection().poll_recv_datagram(waiter)).map_err(|e| self.map_error(e))?;
 			let Some(web) = self.web() else {
 				return Poll::Ready(Ok(datagram));
 			};
@@ -348,7 +375,7 @@ impl Session {
 		// payload is chained rather than copied.
 		let header = self.web().map_or_else(Bytes::new, |web| web.header_datagram.clone());
 		let datagram = header.chain(data);
-		self.conn
+		self.connection()
 			.send_datagram(datagram, options)
 			.map_err(|e| self.map_error(e))?;
 		Ok(())
@@ -360,13 +387,13 @@ impl Session {
 	/// See [`crate::quic::driver::send::Group`]. The HTTP/3 streams stay outside every group,
 	/// so they go first.
 	pub fn send_group(&self, priority: i64) -> crate::quic::driver::send::Group {
-		self.conn.send_group(priority)
+		self.connection().send_group(priority)
 	}
 
 	/// Computes the maximum size of datagrams that may be passed to
 	/// [`send_datagram`](Self::send_datagram), or 0 when the peer does not accept datagrams.
 	pub fn max_datagram_size(&self) -> usize {
-		self.conn
+		self.connection()
 			.max_datagram_size()
 			.unwrap_or(0)
 			.saturating_sub(self.datagram_header_len())
@@ -385,8 +412,8 @@ impl Session {
 	/// share one more `max(3 RTT, 100 ms)` deadline, so a peer withholding flow-control credit or
 	/// acknowledgements cannot hold the connection open; it then sees a plain connection close.
 	///
-	/// Only this sends the capsule: dropping the last [`Session`] handle without calling it ends
-	/// the connection with no capsule, so the peer learns no code or reason.
+	/// Only this sends the capsule. Dropping the last session or stream handle without calling
+	/// it closes the connection without a WebTransport close code or reason.
 	///
 	/// The capsule write and connection close happen asynchronously in a spawned task
 	/// that keeps the session alive until then, so the caller may drop it right away.
@@ -395,69 +422,59 @@ impl Session {
 	pub fn close(&self, code: u32, reason: &str) {
 		// First close wins: a no-op if the connection already closed, the background
 		// task recorded a remote close, or close() was already called.
-		if let Some(err) = self.conn.close_reason() {
-			self.close.set(Recorded::Connection(self.map_error(err)));
+		if let Some(err) = self.connection().close_reason() {
+			self.handles.close.set(Recorded::Connection(self.map_error(err)));
 			return;
 		}
-		if self.web().is_none() {
+		let Mode::Web(web) = &self.handles.mode else {
 			// Raw QUIC mode: no capsule needed. The connection decides which close stands,
 			// including an endpoint close it has yet to take, so record the one it took.
-			self.conn.close(code.into(), reason);
-			if let Some(err) = self.conn.close_reason() {
-				self.close.set(Recorded::Connection(self.map_error(err)));
+			self.connection().close(code.into(), reason);
+			if let Some(err) = self.connection().close_reason() {
+				self.handles.close.set(Recorded::Connection(self.map_error(err)));
 			}
 			return;
-		}
-		let err = Error::Connection(crate::quic::driver::connection::Error::LocallyClosed {
-			code: code.into(),
-			reason: reason.to_string(),
-		});
-		if !self.close.set(Recorded::Connection(err)) {
+		};
+		if !self.handles.record_local(code, reason) {
 			return;
 		}
 
-		if let Some(web) = self.web() {
-			// Take the send stream for the capsule write.
-			let send = web.connect_send.lock().unwrap().take();
-
-			if let Some(send) = send {
-				let capsule = web_transport_proto::Capsule::CloseWebTransportSession {
-					code,
-					reason: reason.to_string(),
-				};
-				let timeout = (self.conn.rtt() * 3).max(Duration::from_millis(100));
-				let critical = web.critical();
-
-				// The task owns a clone of the whole session, not just the connection:
-				// dropping the caller's last handle would otherwise end the HTTP/3
-				// control and QPACK streams before the capsule is delivered, which a
-				// browser treats as a connection error, losing the code and reason.
-				let session = self.clone();
-				crate::runtime::Spawner::current().spawn(crate::panic::isolate(async move {
-					session.close_with_capsule(send, capsule, code, timeout, critical).await;
-				}));
-			}
+		// Keep the HTTP/3 control and QPACK streams open through delivery. Closing
+		// them early makes browsers discard the capsule's code and reason.
+		let send = web.connect_send.lock().unwrap().take();
+		if let Some(send) = send {
+			let timeout = (self.connection().rtt() * 3).max(Duration::from_millis(100));
+			crate::runtime::Spawner::current().spawn(crate::panic::isolate(Self::close_with_capsule(
+				self.connection().clone(),
+				web.clone(),
+				self.handles.close.clone(),
+				send,
+				code,
+				reason.to_owned(),
+				timeout,
+			)));
 		}
 	}
 
 	/// Have the peer end the streams it sends on, deliver the close capsule and FIN, then give
 	/// the peer its teardown grace.
 	async fn close_with_capsule(
-		&self,
-		send: crate::quic::driver::send::Stream,
-		capsule: web_transport_proto::Capsule,
+		conn: connection::Connection,
+		web: Arc<Web>,
+		close: Arc<CloseReason>,
+		send: send::Stream,
 		code: u32,
-		timeout: std::time::Duration,
-		critical: [crate::quic::driver::stream::Id; 2],
+		reason: String,
+		timeout: Duration,
 	) {
+		let critical = web.critical();
 		let http3_code: crate::quic::driver::VarInt = web_transport_proto::error_to_http3(code).try_into().unwrap();
 
 		// Chrome's renderer crashes when the capsule arrives while the page still reads and
 		// writes streams (https://issues.chromium.org/issues/589817008), so end every stream
 		// either side sends on, the HTTP/3 ones aside, and send the capsule once the peer has
 		// reset its own. The session is closed, so the resets and stops carry WT_SESSION_GONE.
-		let gone = self.close.encode_stream_code(0);
-		let web = self.web().expect("a capsule close is HTTP/3");
+		let gone = close.encode_stream_code(0);
 		let quiesce = kio::wait(|waiter| poll_quiesce_shared(&web.accept, waiter, gone, &critical));
 		match kio::clock::timeout(timeout, quiesce).await {
 			Ok(Ok(())) => {}
@@ -475,13 +492,13 @@ impl Session {
 		// In HTTP/3, capsule data is carried inside DATA frames on the CONNECT
 		// stream (RFC 9297 Section 3.2).
 		let mut capsule_bytes = Vec::new();
-		capsule.encode(&mut capsule_bytes);
+		web_transport_proto::Capsule::CloseWebTransportSession { code, reason }.encode(&mut capsule_bytes);
 
 		let mut frame = Vec::new();
 		Frame::DATA.encode(&mut frame);
 		let Ok(len) = VarInt::try_from(capsule_bytes.len()) else {
 			tracing::warn!("capsule too large to encode as DATA frame");
-			self.conn.close(http3_code, "");
+			conn.close(http3_code, "");
 			return;
 		};
 		len.encode(&mut frame);
@@ -516,31 +533,32 @@ impl Session {
 			}
 
 			// Wait for the peer to close the connection after receiving the capsule.
-			self.conn.closed().await;
+			conn.closed().await;
 		};
 		if kio::clock::timeout(timeout, deliver).await.is_err() {
 			tracing::debug!("close deadline passed; force-closing connection");
 		}
 		// The first close stands, so this is a no-op once the connection already ended.
-		self.conn.close(http3_code, "");
+		conn.close(http3_code, "");
 	}
 
 	/// Return why the session was closed, or None if it's not closed. See
 	/// [`crate::quic::driver::connection::Connection::close_reason`].
 	pub fn close_reason(&self) -> Option<Error> {
-		self.close
+		self.handles
+			.close
 			.peer()
-			.or_else(|| self.conn.close_reason().map(|e| self.map_error(e)))
+			.or_else(|| self.connection().close_reason().map(|e| self.map_error(e)))
 	}
 
 	/// Report an error caused by the connection closing as the session's close reason.
 	fn map_error(&self, e: impl Into<Error>) -> Error {
-		self.close.map(e.into())
+		self.handles.close.map(e.into())
 	}
 
 	/// The WebTransport layering, or `None` on a raw QUIC session.
 	fn web(&self) -> Option<&Web> {
-		match &self.mode {
+		match &self.handles.mode {
 			Mode::Web(web) => Some(web),
 			Mode::Raw { .. } => None,
 		}
@@ -563,12 +581,13 @@ impl Session {
 		// A connection exists only once its handshake completed, so the ALPN is settled.
 		let alpn = conn
 			.handshake_data()
-			.and_then(|data| String::from_utf8(data.alpn?).ok())
-			.map(Arc::from);
+			.and_then(|data| String::from_utf8(data.alpn?).ok());
 		Self {
-			conn,
-			mode: Mode::Raw { alpn },
-			close: Arc::new(CloseReason::new(true)),
+			handles: Arc::new(Handles {
+				conn,
+				close: Arc::new(CloseReason::new(true)),
+				mode: Mode::Raw { alpn },
+			}),
 		}
 	}
 
@@ -590,7 +609,7 @@ impl Session {
 	/// `WT-Available-Protocols`; for a raw QUIC session it is the negotiated ALPN.
 	/// `None` if neither was negotiated or the ALPN is not valid UTF-8.
 	pub fn protocol(&self) -> Option<&str> {
-		match &self.mode {
+		match &self.handles.mode {
 			Mode::Web(web) => web.response.protocol.as_deref(),
 			Mode::Raw { alpn } => alpn.as_deref(),
 		}
@@ -610,32 +629,32 @@ impl Session {
 	pub fn poll_closed(&self, waiter: &Waiter) -> Poll<Error> {
 		// run_recv wakes streams waiting on WT_SESSION_GONE before closing QUIC.
 		// The ensuing QUIC close wakes anyone already parked here.
-		if let Some(err) = self.close.peer() {
+		if let Some(err) = self.handles.close.peer() {
 			return Poll::Ready(err);
 		}
-		self.conn.poll_closed(waiter).map(|e| self.map_error(e))
+		self.connection().poll_closed(waiter).map(|e| self.map_error(e))
 	}
 
 	/// The QUIC connection carrying this session.
 	pub fn connection(&self) -> &crate::quic::driver::connection::Connection {
-		&self.conn
+		&self.handles.conn
 	}
 
 	/// Return connection-level statistics.
 	pub fn stats(&self) -> crate::quic::driver::connection::Stats {
-		self.conn.stats()
+		self.connection().stats()
 	}
 }
 
 impl fmt::Debug for Session {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		self.conn.fmt(f)
+		self.connection().fmt(f)
 	}
 }
 
 impl PartialEq for Session {
 	fn eq(&self, other: &Self) -> bool {
-		self.conn.stable_id() == other.conn.stable_id()
+		self.connection().stable_id() == other.connection().stable_id()
 	}
 }
 
@@ -648,7 +667,7 @@ impl Eq for Session {}
 // inline, and the first thing a resumed accepter does is take this same lock. An
 // arrival or a failure is exactly what the others are parked waiting to retry
 // after, so `Ready` is the signal.
-fn poll_accept_uni_shared(accept: &Mutex<SessionAccept>, waiter: &Waiter) -> Poll<Result<RecvStream, Error>> {
+fn poll_accept_uni_shared(accept: &Mutex<SessionAccept>, waiter: &Waiter) -> Poll<Result<recv::Stream, Error>> {
 	let (result, waiters, hold) = {
 		let mut accept = accept.lock().unwrap();
 		let waiters = accept.uni_waiters.clone();
@@ -693,7 +712,7 @@ fn poll_quiesce_shared(
 fn poll_accept_bi_shared(
 	accept: &Mutex<SessionAccept>,
 	waiter: &Waiter,
-) -> Poll<Result<(SendStream, RecvStream), Error>> {
+) -> Poll<Result<(send::Stream, recv::Stream), Error>> {
 	let (result, waiters, hold) = {
 		let mut accept = accept.lock().unwrap();
 		let waiters = accept.bi_waiters.clone();
@@ -721,10 +740,7 @@ fn poll_accept_bi_shared(
 struct SessionAccept {
 	session_id: VarInt,
 
-	// Shared close reason for propagation to accepted streams.
-	close: Arc<CloseReason>,
-
-	conn: crate::quic::driver::connection::Connection,
+	conn: connection::Connection,
 
 	sorter: Sorter,
 
@@ -746,12 +762,7 @@ struct SessionAccept {
 
 impl SessionAccept {
 	/// Accept `session_id`'s streams on `conn`, going on from what the HTTP/3 handshake sorted.
-	pub(crate) fn new(
-		conn: crate::quic::driver::connection::Connection,
-		session_id: VarInt,
-		close: Arc<CloseReason>,
-		sorter: Sorter,
-	) -> Self {
+	pub(crate) fn new(conn: connection::Connection, session_id: VarInt, sorter: Sorter) -> Self {
 		let bi_waiters = Fan::default();
 		let uni_waiters = Fan::default();
 		let bi_waiter = Waiter::new(bi_waiters.waker());
@@ -759,7 +770,6 @@ impl SessionAccept {
 
 		Self {
 			session_id,
-			close,
 			conn,
 			sorter,
 			bi_waiters,
@@ -779,14 +789,13 @@ impl SessionAccept {
 	/// A `Ready` here means every *other* parked accepter should be woken so it can
 	/// retry. This does not do that itself - see `poll_accept_uni_shared`, which wakes
 	/// them once the lock on this struct is released.
-	fn poll_accept_uni(&mut self, waiter: &Waiter) -> Poll<Result<RecvStream, Error>> {
+	fn poll_accept_uni(&mut self, waiter: &Waiter) -> Poll<Result<recv::Stream, Error>> {
 		// Register before polling, not on the way out: the shared waker can fire from the
 		// layer below at any point here, and a wake that lands before the caller is on
 		// the list would be lost.
 		self.uni_waiters.register(waiter);
 		self.sorter
 			.poll_accept_uni(&self.conn, self.session_id.into_inner(), &self.uni_waiter)
-			.map_ok(|recv| RecvStream::new(recv, self.close.clone()))
 			.map_err(Into::into)
 	}
 
@@ -795,19 +804,11 @@ impl SessionAccept {
 	/// The same contract as [`poll_accept_uni`](Self::poll_accept_uni): the `waiter`
 	/// registration is weak and owned by the caller, and a `Ready` is what the other
 	/// parked accepters need to be woken for.
-	fn poll_accept_bi(&mut self, waiter: &Waiter) -> Poll<Result<(SendStream, RecvStream), Error>> {
+	fn poll_accept_bi(&mut self, waiter: &Waiter) -> Poll<Result<(send::Stream, recv::Stream), Error>> {
 		// Register before polling; see `poll_accept_uni`.
 		self.bi_waiters.register(waiter);
 		self.sorter
 			.poll_accept_bi(&self.conn, self.session_id.into_inner(), &self.bi_waiter)
-			.map_ok(|(send, recv)| {
-				// Wrap the streams in our own types for correct error codes.
-				// The peer opened it, so this half carries no header.
-				(
-					SendStream::new(send, self.close.clone(), Bytes::new()),
-					RecvStream::new(recv, self.close.clone()),
-				)
-			})
 			.map_err(Into::into)
 	}
 
@@ -987,7 +988,7 @@ impl moq_net::transport::poll::Session for Session {
 		Self::protocol(self)
 	}
 	fn address(&self) -> moq_net::transport::Address {
-		match self.mode {
+		match self.handles.mode {
 			Mode::Web(_) => moq_net::transport::Address::Uri,
 			Mode::Raw { .. } => moq_net::transport::Address::Setup,
 		}
@@ -999,16 +1000,16 @@ impl moq_net::transport::poll::Session for Session {
 		Self::poll_closed(self, waiter)
 	}
 	fn metrics(&self) -> impl moq_net::transport::Metrics {
-		Metrics(self.conn.stats())
+		Metrics(self.connection().stats())
 	}
 	fn wire(&self) -> Option<moq_net::transport::Wire> {
-		Some(self.conn.wire())
+		Some(self.connection().wire())
 	}
 	fn probe(&self) -> Option<moq_net::transport::Probe> {
-		self.conn.probe()
+		self.connection().probe()
 	}
 	fn receive_window(&self) -> Option<moq_net::transport::ReceiveWindow> {
-		Some(self.conn.receive_window())
+		Some(self.connection().receive_window())
 	}
 	fn peer_acks(&self) -> bool {
 		true
@@ -1016,13 +1017,13 @@ impl moq_net::transport::poll::Session for Session {
 	/// Only raw QUIC: a browser's WebTransport API may discard a reset stream's prefix unread
 	/// even when its QUIC stack negotiated RESET_STREAM_AT, and nothing here tells a browser apart.
 	fn reliable_reset(&self) -> bool {
-		matches!(self.mode, Mode::Raw { .. }) && self.conn.reset_stream_at()
+		matches!(self.handles.mode, Mode::Raw { .. }) && self.connection().reset_stream_at()
 	}
 	/// The connection's limits, which every WebTransport session on it shares.
 	fn set_limits(&self, limits: moq_net::transport::Limits) -> Result<(), moq_net::transport::LimitsError> {
 		let mut quic = kuic::Limits::default();
 		quic.receive_window = limits.receive_window;
-		self.conn
+		self.connection()
 			.set_limits(quic)
 			.map_err(|err| moq_net::transport::LimitsError::Refused(err.to_string()))
 	}
@@ -1032,7 +1033,7 @@ impl moq_net::transport::poll::Session for Session {
 	}
 	fn poll_liveness(&self, waiter: &Waiter, last: moq_net::transport::Liveness) -> Poll<moq_net::transport::Liveness> {
 		let stale = last == moq_net::transport::Liveness::Stale;
-		self.conn.poll_stale(waiter, stale).map(|stale| match stale {
+		self.connection().poll_stale(waiter, stale).map(|stale| match stale {
 			true => moq_net::transport::Liveness::Stale,
 			false => moq_net::transport::Liveness::Live,
 		})
