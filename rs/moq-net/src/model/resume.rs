@@ -127,6 +127,9 @@ struct Route {
 	/// The serving route's copy; `None` while nobody reads the track, between routes, or
 	/// once the front let go.
 	copy: Option<track::Consumer>,
+	/// The last generation whose route was withdrawn: it refuses anything new, while what it
+	/// accepted runs to its end.
+	withdrawn: Option<u64>,
 	/// The copy the front let go of when nobody read the track, until the front serves
 	/// another or its source detaches: a whole group it still caches is served without
 	/// waking the front. A lazy handle, so it keeps neither the copy nor its route alive.
@@ -152,6 +155,23 @@ struct Route {
 }
 
 impl Route {
+	/// Whether the front stages a copy to replace the serving one, so what that one closed short
+	/// may continue there. A withdrawn one's groups end as with one route instead.
+	fn replacing(&self) -> bool {
+		self.staged.is_some() && self.withdrawn != Some(self.generation)
+	}
+
+	/// The copy a withdrawn route left, serving or the one the track ended on, and its generation.
+	/// It refuses every fetch, so a group that closed ends as it closed once it does.
+	fn settling(&self) -> Option<(u64, track::Consumer)> {
+		let (generation, copy) = match &self.phase {
+			Phase::Finished { last, .. } => last.clone(),
+			_ => (self.generation, self.copy.clone()),
+		};
+		let copy = copy.filter(|copy| self.withdrawn == Some(generation) && !route_lost(copy))?;
+		Some((generation, copy))
+	}
+
 	/// Ready once the route moved past `generation`, or the track ended. Reads only the
 	/// route and `generation`, so a [`kio::Watch`] may skip it while neither changed.
 	fn moved_past(&self, generation: u64) -> Poll<()> {
@@ -479,6 +499,13 @@ impl Producer {
 		}
 	}
 
+	/// The serving copy's route was withdrawn; see [`Route::withdrawn`].
+	pub(super) fn withdrew(&self) {
+		if let Ok(mut route) = self.state.write() {
+			route.withdrawn = Some(route.generation);
+		}
+	}
+
 	/// Let go of the serving copy: nobody reads the track, so its route goes idle. Its skips
 	/// are kept now, while the copy still holds them: a parked handle may not.
 	pub(super) fn park(&self) {
@@ -710,9 +737,9 @@ impl Consumer {
 		}
 	}
 
-	/// Ready once the serving copy holds a group. Stays pending once the front settled on a
-	/// last copy without one.
-	pub(super) fn poll_grouped(&self, waiter: &kio::Waiter) -> Poll<()> {
+	/// Ready once the serving copy was written past `past`: with `None`, once it holds a group.
+	/// Stays pending once the front settled on a last copy that was not.
+	pub(super) fn poll_past(&self, past: Option<Position>, waiter: &kio::Waiter) -> Poll<()> {
 		loop {
 			// One read, so a copy served just before the front concluded is the one polled.
 			let (generation, copy, terminal) = {
@@ -723,7 +750,7 @@ impl Consumer {
 					route.phase.terminal(),
 				)
 			};
-			if copy.is_some_and(|copy| copy.poll_grouped(waiter).is_ready()) {
+			if copy.is_some_and(|copy| copy.poll_past(past, waiter).is_ready()) {
 				return Poll::Ready(());
 			}
 			if terminal {

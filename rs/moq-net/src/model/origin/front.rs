@@ -37,6 +37,9 @@ pub(super) struct Asked {
 	/// query. Kept once spliced until the last reader leaves, so the copy is never left
 	/// with nobody subscribed while readers are still subscribing to it on their own.
 	sub: Option<crate::model::resume::Held>,
+	/// How far the copy was written when asked: one asked again that has not moved since may be
+	/// of a session gone silent.
+	written: Option<track::Position>,
 	/// The copy staged for fetches while its info is in flight, withdrawn if it is never
 	/// spliced.
 	staged: crate::model::resume::Staged,
@@ -65,6 +68,12 @@ pub(super) struct TrackIo {
 	/// keeps a failed track for later lookups while it holds a group, and any source can replay
 	/// what failed on a fresh channel, so asking again earns another try only with progress.
 	pub(super) reached: Option<track::Position>,
+	/// How far the copies another one replaced were written by then: a copy holding no more than
+	/// they did brings its readers nothing new.
+	pub(super) passed: Option<track::Position>,
+	/// The withdrawn source whose accepted copy the track still reads: that copy ends by itself,
+	/// and may still have groups in flight.
+	pub(super) leaving: Option<u64>,
 	pub(super) held: Option<crate::model::resume::Held>,
 	/// Whether the track had a reader as of the last demand edge.
 	pub(super) wanted: bool,
@@ -131,8 +140,85 @@ impl TrackIo {
 			self.logical.accept(info);
 		}
 		self.routes.splice(asked.copy.clone(), asked.staged);
-		self.copy = Some((asked.source, asked.copy, asked.query));
+		if self.leaving == Some(asked.source) {
+			self.routes.withdrew();
+		}
+		let replaced = self.copy.replace((asked.source, asked.copy, asked.query));
+		self.passed = self.passed.max(replaced.and_then(|(_, copy, _)| copy.written()));
 		self.held = asked.sub;
+	}
+
+	/// What the copy being asked answered with `result`, for the machine, staging it for the splice.
+	fn answer(
+		&mut self,
+		name: &track::Key,
+		result: Result<track::Info, Error>,
+		sources: &HashMap<u64, broadcast::Consumer>,
+	) -> Option<Event> {
+		let mut asked = self.query.take()?;
+		let source = asked.source;
+		// Created since it was asked: keep the demand on the track that answered.
+		if let Some(held) = &mut asked.sub {
+			held.rejoin();
+		}
+		// An aborted copy with history still splices, so its readers drain that
+		// history before the outcome, as local readers do. One reaching no further
+		// than the copies that already failed here, nothing at all on a fresh track,
+		// is a refusal, which leaves a draining incumbent serving. The refusal the
+		// copy holds says whether its source has no such track.
+		let refused = |err: Error| asked.query.refusal().unwrap_or_else(|| err.into());
+		let result = match result {
+			Ok(info) => match asked.copy.poll_complete(&kio::Waiter::noop()) {
+				Poll::Ready(Err(err)) if asked.copy.written() <= self.reached => Err(refused(err)),
+				_ => Ok(info),
+			},
+			Err(err) => Err(refused(err)),
+		};
+		// Read after the copy's outcome: a subscriber closes a source before it fails
+		// that source's copies, so a failure seen above is already reflected here.
+		let closing = sources.get(&source).is_some_and(|s| s.is_closing());
+		// Staged only while the track has a reader, or a read holds the finished
+		// track: without one the machine will not splice, and a held copy would
+		// keep the source subscribed.
+		if let Ok(info) = &result
+			&& (self.wanted || self.routes.ended())
+		{
+			self.staged = Some(Asked {
+				info: Some(info.clone()),
+				..asked
+			});
+		}
+		Some(Event::TrackInfo {
+			track: name.clone(),
+			source,
+			closing,
+			result,
+		})
+	}
+
+	/// `source` withdrew, which leaves a copy it accepted to its end: one still being asked
+	/// answers now, though its groups may all be in flight, before the source attached next takes
+	/// its place.
+	fn withdrawn(
+		&mut self,
+		name: &track::Key,
+		source: u64,
+		sources: &HashMap<u64, broadcast::Consumer>,
+	) -> Option<Event> {
+		self.leaving = Some(source);
+		if self.copy.as_ref().is_some_and(|(serving, ..)| *serving == source) {
+			self.routes.withdrew();
+		}
+		let asked = self.query.as_mut().filter(|asked| asked.source == source)?;
+		match asked
+			.info
+			.clone()
+			.map(Ok)
+			.map_or_else(|| asked.query.poll(&kio::Waiter::noop()), Poll::Ready)
+		{
+			Poll::Ready(Ok(info)) => self.answer(name, Ok(info), sources),
+			_ => None,
+		}
 	}
 
 	/// End the track: cleanly with `Ok`, or failed for good. Readers drain what the
@@ -1016,14 +1102,21 @@ impl FrontServe {
 					// serving. Different metadata is refused at once. An ended track's readers
 					// stay on its last copy, so a copy rerouted for its group reads answers with
 					// its info alone: it may never deliver anything unasked.
+					// Nor has one that holds only what the track already got from it delivered,
+					// while the copy of a source that withdrew still runs to its end: the track
+					// falls back to it, and its session may be silent.
+					let past = (io.copy.as_ref())
+						.filter(|(source, copy, _)| {
+							io.leaving == Some(*source) && asked.written <= io.passed.max(copy.written())
+						})
+						.and(asked.written);
+					// A copy that completes ends the track instead, below.
+					let gone = (io.copy.as_ref())
+						.is_none_or(|(_, copy, _)| matches!(copy.poll_complete(waiter), Poll::Ready(Err(_))));
 					if let Some(info) = &asked.info
 						&& (matches!(io.logical, Logical::Ended)
-							|| io
-								.copy
-								.as_ref()
-								.is_none_or(|(_, copy, _)| copy.poll_complete(waiter).is_ready())
-							|| matches!(&io.logical, Logical::Accepted(accepted) if accepted.info() != info)
-							|| asked.copy.poll_grouped(waiter).is_ready()
+							|| gone || matches!(&io.logical, Logical::Accepted(accepted) if accepted.info() != info)
+							|| asked.copy.poll_past(past, waiter).is_ready()
 							|| asked.copy.poll_complete(waiter).is_ready())
 					{
 						return Poll::Ready(FrontStep::Info(name.clone(), asked.source, Ok(info.clone())));
@@ -1297,7 +1390,10 @@ impl kio::Task for FrontServe {
 						Action::Detach { source, drain } => {
 							self.sources.remove(&source);
 							self.identities.remove(&source);
-							for io in self.tracks.values_mut() {
+							for (name, io) in &mut self.tracks {
+								if drain {
+									self.events.extend(io.withdrawn(name, source, &self.sources));
+								}
 								if !drain && io.query.as_ref().is_some_and(|asked| asked.source == source) {
 									io.query = None;
 								}
@@ -1351,6 +1447,7 @@ impl kio::Task for FrontServe {
 									let copy = query.track();
 									io.query = Some(Asked {
 										source,
+										written: copy.written(),
 										staged: io.routes.stage(copy.clone()),
 										copy,
 										query,
@@ -1396,6 +1493,7 @@ impl kio::Task for FrontServe {
 							let copy = query.track();
 							io.query = Some(Asked {
 								source,
+								written: copy.written(),
 								staged: io.routes.stage(copy.clone()),
 								copy,
 								query,
@@ -1611,6 +1709,8 @@ impl kio::Task for FrontServe {
 							staged: None,
 							copy: None,
 							reached: None,
+							passed: None,
+							leaving: None,
 							held: None,
 							wanted: false,
 							watch: None,
@@ -1699,44 +1799,11 @@ impl kio::Task for FrontServe {
 				FrontStep::Standby(track, crate::model::standby::Verdict::Quiet) => Event::Quiet { track },
 				FrontStep::Info(name, source, result) => {
 					let Some(io) = self.tracks.get_mut(&name) else { continue };
-					let Some(mut asked) = io.query.take() else { continue };
-					// Created since it was asked: keep the demand on the track that answered.
-					if let Some(held) = &mut asked.sub {
-						held.rejoin();
-					}
-					// An aborted copy with history still splices, so its readers drain that
-					// history before the outcome, as local readers do. One reaching no further
-					// than the copies that already failed here, nothing at all on a fresh track,
-					// is a refusal, which leaves a draining incumbent serving. The refusal the
-					// copy holds says whether its source has no such track.
-					let refused = |err: Error| asked.query.refusal().unwrap_or_else(|| err.into());
-					let result = match result {
-						Ok(info) => match asked.copy.poll_complete(&kio::Waiter::noop()) {
-							Poll::Ready(Err(err)) if asked.copy.written() <= io.reached => Err(refused(err)),
-							_ => Ok(info),
-						},
-						Err(err) => Err(refused(err)),
+					let Some(event) = io.answer(&name, result, &self.sources) else {
+						continue;
 					};
-					// Read after the copy's outcome: a subscriber closes a source before it fails
-					// that source's copies, so a failure seen above is already reflected here.
-					let closing = self.sources.get(&source).is_some_and(|s| s.is_closing());
-					// Staged only while the track has a reader, or a read holds the finished
-					// track: without one the machine will not splice, and a held copy would
-					// keep the source subscribed.
-					if let Ok(info) = &result
-						&& (io.wanted || io.routes.ended())
-					{
-						io.staged = Some(Asked {
-							info: Some(info.clone()),
-							..asked
-						});
-					}
-					Event::TrackInfo {
-						track: name,
-						source,
-						closing,
-						result,
-					}
+					debug_assert!(matches!(&event, Event::TrackInfo { source: from, .. } if *from == source));
+					event
 				}
 				FrontStep::Ended(name, source, result, delivered) => {
 					let closing = self.sources.get(&source).is_some_and(|s| s.is_closing());

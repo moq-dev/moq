@@ -307,6 +307,11 @@ class Source {
 	readonly local: boolean;
 	/** Whether the identity was carried rather than minted: only a carried identity resubscribes after delivering on non-unroutable errors. */
 	readonly carried: boolean;
+	/**
+	 * Its route was withdrawn: it accepts nothing more, but each copy it accepted runs to its own
+	 * end, with groups maybe still in flight.
+	 */
+	withdrawn = false;
 	#consumer: broadcast.Consumer;
 	#holds = 0;
 	#claimLost?: () => boolean;
@@ -382,6 +387,8 @@ class Route {
 	 * serving copy waits for it rather than standing. Mirrors the Rust route's `staged`.
 	 */
 	staged?: Source;
+	/** Stops waiting for the copies of a withdrawn `source` to end before `staged` serves; see {@link defer}. */
+	#deferred?: Dispose;
 	/** Bumped on every change above, waking parked reads. */
 	readonly changed = new Signal(0);
 	/** Bumped whenever a reader joins, leaves, or edits its preferences, which may move the readers' budget. */
@@ -446,6 +453,7 @@ class Route {
 	serve(source: Source): void {
 		// A refusal ends the track: no later source continues it, compatible or not.
 		if (this.concluded || this.refusal || this.source === source) return;
+		this.#undefer();
 		this.#stranded = undefined;
 		this.asked = this.news.peek();
 		this.generation++;
@@ -465,6 +473,7 @@ class Route {
 	revert(from: Source, to: Source): boolean {
 		// A concluded route serves nothing new, but the failed replacement was still its last.
 		if (this.source !== from && !(this.concluded && this.source === undefined)) return false;
+		this.#undefer();
 		this.generation++;
 		this.#hold(undefined);
 		this.source = to;
@@ -479,6 +488,7 @@ class Route {
 	 * stays the incumbent until a later one delivers, as a replacement's would.
 	 */
 	park(): void {
+		this.#undefer();
 		if (!this.source) {
 			if (this.staged) this.unstage(this.staged);
 			return;
@@ -492,9 +502,50 @@ class Route {
 
 	/** The front asks `source` to take over, until {@link unstage} settles it. */
 	stage(source: Source): void {
+		this.#undefer();
 		this.staged = source;
 		this.asked = this.news.peek();
 		this.#bump();
+	}
+
+	/**
+	 * Keep serving the withdrawn `source`, whose accepted copies may still have groups in flight,
+	 * and leave `next` staged until {@link fallBack} or `next` delivering serves it. `stop` ends the
+	 * wait for the latter.
+	 */
+	defer(next: Source, stop: Dispose): void {
+		this.stage(next);
+		this.#deferred = stop;
+	}
+
+	#undefer(): void {
+		const stop = this.#deferred;
+		if (!stop) return;
+		this.#deferred = undefined;
+		this.staged = undefined;
+		stop();
+	}
+
+	/** Whether a source waits for the serving one's copies to end; see {@link defer}. */
+	get deferred(): boolean {
+		return this.#deferred !== undefined;
+	}
+
+	/**
+	 * Whether a source is about to replace the serving one, so what its copies closed short may
+	 * continue there. A withdrawn one's copies end as with one route instead.
+	 */
+	get replacing(): boolean {
+		return this.staged !== undefined && !this.source?.withdrawn;
+	}
+
+	/** A copy of `failed` failed: serve the source deferred behind it, if any. Whether it did. */
+	fallBack(failed: Source): boolean {
+		const next = this.staged;
+		if (!this.#deferred || !next || this.source !== failed) return false;
+		this.unstage(next);
+		this.serve(next);
+		return true;
 	}
 
 	/** The front settled whether `source` takes over, unless a later stage replaced it. */
@@ -544,6 +595,7 @@ class Route {
 
 	/** End the track once the serving copy runs out, rather than replacing it. */
 	refuse(err: Error): void {
+		this.#undefer();
 		this.refusal ??= err;
 		this.#bump();
 	}
@@ -554,6 +606,7 @@ class Route {
 	 */
 	conclude(): void {
 		if (this.concluded) return;
+		this.#undefer();
 		this.concluded = true;
 		this.staged = undefined;
 		this.#hold(undefined);
@@ -577,6 +630,7 @@ class Route {
 		// The readers' budget may narrow without the one that left.
 		this.preferences.update((n) => n + 1);
 		if (this.readers.size > 0) return;
+		if (this.source) this.fallBack(this.source);
 		// Nobody reads the track, so nothing is left to protect from the replacement.
 		this.#hold(undefined);
 		this.idle();
@@ -1076,6 +1130,11 @@ class Reader implements ResumeSource {
 		if (this.out.size === 0 && this.#copies.length === 0) this.route.leave(this);
 	}
 
+	/** The newest group handed out or held by any copy. */
+	get newest(): bigint | undefined {
+		return this.#boundary();
+	}
+
 	/**
 	 * Where a switch splits the subscription: the largest group any copy holds, never below the
 	 * newest handed out. `undefined` while neither exists, when the new copy is asked for the ranges
@@ -1150,6 +1209,8 @@ class Reader implements ResumeSource {
 		);
 		void copy.sub.closed.then(async (closed) => {
 			if (closed !== null) {
+				// Not one this reader let go of, which says nothing of its route.
+				if (this.#serving() === copy) this.route.fallBack(copy.source);
 				this.#settleLoss(copy, closed);
 				return;
 			}
@@ -1809,6 +1870,22 @@ class Reader implements ResumeSource {
 	copyOn(source: Source): Copy | undefined {
 		return this.#copies.findLast(
 			(copy) => copy.source.from.closed === source.from.closed && copy.sub.closed.peek() === undefined,
+		);
+	}
+
+	/** Whether the track ended, with maybe groups still read. */
+	get ended(): boolean {
+		return this.#ended !== undefined;
+	}
+
+	/**
+	 * Whether the reader may still read a copy of `source`, one that ran out cleanly included, or
+	 * reads on past the end that one gave the track.
+	 */
+	reads(source: Source): boolean {
+		if (this.#ended) return this.out.size > 0;
+		return this.#copies.some(
+			(copy) => copy.source.from.closed === source.from.closed && !(copy.sub.closed.peek() instanceof Error),
 		);
 	}
 
@@ -2790,6 +2867,7 @@ class Reader implements ResumeSource {
 						!(copy.sub.closed.peek() instanceof Error),
 				);
 			if (end && settled && finalKey(end) <= owed) return this.#conclude() ? { kind: "done" } : { kind: "idle" };
+			if (serving && route.fallBack(serving.source)) return { kind: "idle" };
 			if (serving && this.#revert(serving, ended)) return { kind: "idle" };
 			// A refusal from a route that still serves is the track's answer, and a name its source
 			// has no track of is that here too.
@@ -2901,6 +2979,7 @@ class Reader implements ResumeSource {
 	again(copy: Copy): boolean {
 		const route = this.route;
 		if (!copy.source.carried || this.#serving() !== copy || hooks.latestKey(copy.sub) === undefined) return false;
+		if (route.fallBack(copy.source)) return true;
 		if (!route.progressed(hooks.written(copy.sub))) return false;
 		route.resubscribe();
 		return true;
@@ -2923,6 +3002,7 @@ class Reader implements ResumeSource {
 	lost(copy: Copy, failed: Error): boolean {
 		const route = this.route;
 		if (!copy.delivered || route.source !== copy.source || copy.generation !== route.generation) return false;
+		if (route.deferred) return false;
 		if (!routeFailed(failed) || closing(failed)) return false;
 		if (unroutable(failed)) return route.concluded || !strands(failed, copy.source);
 		return !copy.source.carried;
@@ -3947,7 +4027,7 @@ class Reader implements ResumeSource {
 		// A copy that failed is only the end of the track if no front replaces it, and a
 		// refused replacement leaves the refusal as the answer.
 		if (serving && failed instanceof Error) {
-			if (this.#revert(serving, failed)) return "reverted";
+			if (this.route.fallBack(serving.source) || this.#revert(serving, failed)) return "reverted";
 			if (!sourceFailed(failed, serving.source)) throw failed;
 			if (this.route.refusal) throw this.route.refusal;
 			if (this.route.concluded || this.lost(serving, failed)) throw failed;
@@ -4367,7 +4447,7 @@ class Recover implements GroupRecover {
 		// stages the copy to replace it, looks to the route replacing it. Mirrors the Rust
 		// `Recover::wants`.
 		if (cause.kind === "stalled" && copyFailed(copy)) return true;
-		if (cause.kind === "closed" && (routeLost(copy) || (route.staged && !copyFinished(copy)))) return true;
+		if (cause.kind === "closed" && (routeLost(copy) || (route.replacing && !copyFinished(copy)))) return true;
 		if (route.concluded) return true;
 		if (route.generation !== this.#generation) {
 			// A route that returned serves the copy being read again, which a stalled group reuses.
@@ -4545,7 +4625,7 @@ class Recover implements GroupRecover {
 				// It serves on with no front to replace it, so its close stands, unless its route
 				// failed or the front stages the copy to replace it: then that one may hold more.
 				// One that finished the track holds as much as any will.
-				if ((!routeLost(current) && !route.staged) || route.concluded || finished) throw standing();
+				if ((!routeLost(current) && !route.replacing) || route.concluded || finished) throw standing();
 			} else if (generation !== this.#generation || failed) {
 				// The serving route gave the group up, which ends it with that route's error however
 				// a fetch of the rest would answer. A copy that failed dropped its open groups with
@@ -4611,6 +4691,17 @@ class Recover implements GroupRecover {
 				const stale = hooks.staleAt(serving.sub, this.key, undefined, reader.within);
 				if (stale.expired()) throw new StreamError(StreamCode.Old, { message: "group is past the budget" });
 				waits.push(...stale.changed, ...(asked && !asked.outcome ? [asked.settled] : []));
+				// A withdrawn route refuses every fetch, so a group that closed ends as it closed, and
+				// one that failed does once the track ended, unless it is still in flight.
+				if (outcome && serving.source.withdrawn && (cause.kind === "closed" || (failed && reader.ended))) {
+					const land = { start: this.key, end: this.key + 1n, floor: true, grace: Duration.ZERO };
+					// Its session going is no refusal.
+					if (!unroutable(outcome.error)) {
+						if (route.fallBack(serving.source)) continue;
+					} else if (this.key < (serving.floor ?? 0n) || !hooks.mayLand(serving.sub, land)) {
+						throw failed ?? standing();
+					}
+				}
 				// Refusing the rest of a track it finished, it leaves none to wait for.
 				if (outcome && failed && finished && !withdrawn && !closing(outcome.error)) throw failed;
 				// That route failing too waits for the next one or for news, up to its request limit.
@@ -5048,6 +5139,7 @@ export class Front {
 		const moved = this.#servingRoute !== route;
 		this.#servingRoute = route;
 		if (this.#source?.from === from) {
+			this.#source.withdrawn = false;
 			if (moved) this.#wakeWatches();
 			return;
 		}
@@ -5099,6 +5191,11 @@ export class Front {
 		else this.#splice(route, current);
 	}
 
+	/** The serving route was withdrawn, before the front serves another or parks. */
+	withdrew(): void {
+		if (this.#source) this.#source.withdrawn = true;
+	}
+
 	/** Between routes: readers keep what they have and wait for the next one. */
 	park(): void {
 		if (this.#concluded || !this.#source) return;
@@ -5141,7 +5238,7 @@ export class Front {
 		// The first copy of a track has nothing to match, and the source that said what it is
 		// matches itself.
 		if ((!recorded && !previous) || recorded?.source === source.id) {
-			route.serve(source);
+			this.#handOver(route, source);
 			return;
 		}
 		// The replaced copy keeps feeding the track while the new one answers. One that has not
@@ -5175,7 +5272,7 @@ export class Front {
 					if (!expected) this.#record(route.name, info, source);
 					// A copy claiming the same content with different metadata is refused rather
 					// than reinterpreted.
-					if (!expected || compatible(expected, info)) route.serve(source);
+					if (!expected || compatible(expected, info)) this.#handOver(route, source);
 					else route.refuse(new Incompatible(route.name));
 				},
 				(err: unknown) => {
@@ -5196,6 +5293,58 @@ export class Front {
 				source.release();
 				previous?.release();
 			});
+	}
+
+	/**
+	 * Serve `route` from `source`, once the source it replaces is done with it. A withdrawn source
+	 * leaves the copies it accepted to their end, with groups maybe still in flight, and one asked
+	 * again that holds nothing past them may be of a session gone silent: it takes over once its
+	 * copy grows or ends, or they fail. Mirrors the Rust front's `TrackIo::leaving`.
+	 */
+	#handOver(route: Route, source: Source): void {
+		const leaving = route.source;
+		const reading = leaving && [...route.readers].filter((reader) => reader.reads(leaving));
+		if (!leaving?.withdrawn || leaving.from.closed === source.from.closed || !reading?.length) {
+			route.serve(source);
+			return;
+		}
+		// Also what asks the source for newer groups: the copies its readers kept are capped.
+		const probe = subscribe(route.view(source), route.name, track.Subscription.default(), undefined);
+		const held = hooks.written(probe);
+		if (held && reading.some((reader) => (reader.newest ?? -1n) < held.group)) {
+			route.serve(source);
+			probe.close();
+			return;
+		}
+		let waiting = true;
+		route.defer(source, () => {
+			waiting = false;
+			probe.close();
+		});
+		const grew = () => {
+			const written = hooks.written(probe);
+			return written !== undefined && (!held || after(written, held));
+		};
+		const settle = () => {
+			if (waiting) route.fallBack(leaving);
+		};
+		// The group it holds may be all that grows, so its frames are read too.
+		const follow = async (group: GroupConsumer) => {
+			try {
+				while (waiting && !grew()) if (!(await group.readFrame())) return;
+				settle();
+			} finally {
+				group.close();
+			}
+		};
+		void (async () => {
+			for (let group = await probe.recvGroup(); group; group = await probe.recvGroup()) {
+				follow(group).catch(() => {});
+			}
+			// It holds all there is.
+			settle();
+			// Failing, it says nothing of the copies being read.
+		})().catch(() => {});
 	}
 
 	/** The copy of `name` the source a reader of it reads now holds; see {@link BroadcastWire.cached}. */

@@ -1340,9 +1340,9 @@ impl Consumer {
 		})
 	}
 
-	/// Ready once [`Self::latest_key`] is `Some`: the track holds a group. Stays pending
-	/// on a track that closed without one.
-	pub(in super::super) fn poll_grouped(&self, waiter: &kio::Waiter) -> Poll<()> {
+	/// Ready once [`Self::written`] is past `past`: with `None`, once the track holds a group.
+	/// Stays pending on a track that closed without getting there.
+	pub(in super::super) fn poll_past(&self, past: Option<Position>, waiter: &kio::Waiter) -> Poll<()> {
 		self.with_backend(|state| {
 			let Some(state) = state else {
 				return Poll::Pending;
@@ -1350,11 +1350,17 @@ impl Consumer {
 			match state {
 				Backend::Routed(front) => {
 					let routes = front.read().data.clone();
-					routes.poll_grouped(waiter)
+					routes.poll_past(past, waiter)
 				}
-				Backend::Cached(copy) => match copy.poll(waiter, |state| match state.data.max_key {
-					Some(_) => Poll::Ready(()),
-					None => Poll::Pending,
+				Backend::Cached(copy) => match copy.poll(waiter, |state| {
+					// A commit inside an open group wakes only what watches that group.
+					if let Some(group) = state.data.max_key.and_then(|key| state.cached_handle(key)) {
+						group.watch_committed(waiter);
+					}
+					match state.written() > past {
+						true => Poll::Ready(()),
+						false => Poll::Pending,
+					}
 				}) {
 					Poll::Ready(Ok(())) => Poll::Ready(()),
 					_ => Poll::Pending,

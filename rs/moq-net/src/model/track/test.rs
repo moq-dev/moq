@@ -32057,7 +32057,7 @@ fn routed_track_consumer_waits_on_routes_from_birth() {
 	let (group_woken, group_waiter) = Flag::waiter();
 	assert!(consumer.poll_group(0, &group_waiter).is_pending());
 	let (grouped_woken, grouped_waiter) = Flag::waiter();
-	assert!(consumer.poll_grouped(&grouped_waiter).is_pending());
+	assert!(consumer.poll_past(None, &grouped_waiter).is_pending());
 	let mut seen = None;
 	let (largest_woken, largest_waiter) = Flag::waiter();
 	assert!(
@@ -32132,7 +32132,7 @@ fn routed_track_consumer_waits_on_routes_from_birth() {
 			other.map(|res| res.map(|g| g.map(|g| g.start)))
 		),
 	}
-	assert!(consumer.poll_grouped(&noop).is_ready());
+	assert!(consumer.poll_past(None, &noop).is_ready());
 	assert_eq!(
 		consumer.poll_largest_after(&mut seen, Bounds::default(), &noop),
 		Poll::Ready(Some(Position::group(0)))

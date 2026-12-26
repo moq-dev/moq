@@ -112,7 +112,7 @@ impl Recover {
 			Cause::Stalled if copy_failed(&self.copy) => return true,
 			Cause::Closed
 				if route_lost(&self.copy)
-					|| (self.route.consumer().read().staged.is_some() && !copy_finished(&self.copy, waiter)) =>
+					|| (self.route.consumer().read().replacing() && !copy_finished(&self.copy, waiter)) =>
 			{
 				return true;
 			}
@@ -267,7 +267,7 @@ impl Recover {
 			self.priority = reader.mirrored.policy().priority;
 		}
 		loop {
-			let (generation, serving, end, moves, staged, news) = {
+			let (generation, serving, end, moves, staged, news, replacing, settles) = {
 				let route = self.route.consumer().read();
 				(
 					route.generation,
@@ -276,6 +276,8 @@ impl Recover {
 					route.phase.moves(),
 					route.staged.as_ref().map(|(id, _)| *id),
 					route.news,
+					route.replacing(),
+					matches!(cause, Cause::Closed).then(|| route.settling()).flatten(),
 				)
 			};
 			// Once no front will replace the copy, nothing comes after it.
@@ -328,31 +330,33 @@ impl Recover {
 			{
 				return Poll::Ready(Err(err.clone()));
 			}
-			let serving = match (serving, cause) {
-				(Some(serving), _) => serving,
+			let (answers, serving) = match (&settles, serving, cause) {
+				(Some((answers, copy)), ..) => (*answers, copy.clone()),
+				(None, Some(serving), _) => (generation, serving),
 				// Nothing replaced a copy that closed the group, as when its track parks, so its
 				// close stands, unless its route failed: then it waits for a route as a failed
 				// copy does, unless none will come.
-				(None, Cause::Closed) if done || !route_lost(&self.copy) => {
+				(None, None, Cause::Closed) if done || !route_lost(&self.copy) => {
 					return Poll::Ready(Err(Error::Stream(StreamError::NotFound)));
 				}
-				(None, Cause::Cut) if staged.is_none() || done => {
+				(None, None, Cause::Cut) if staged.is_none() || done => {
 					return Poll::Ready(Err(Error::Stream(StreamError::Evicted)));
 				}
 				// The track restages: a newer group the copy holds still makes this one stale.
-				(None, Cause::Cut) => {
+				(None, None, Cause::Cut) => {
 					let budget = ready!(self.poll_old(&self.copy, waiter));
 					self.stale_under = Some(budget);
 					return Poll::Ready(Err(Error::Stream(StreamError::Old)));
 				}
 				// Nothing serves: a failed copy waits for a route, unless none will come.
-				(None, _) => {
+				(None, None, _) => {
 					return match (failed, done) {
 						(Some(err), true) => Poll::Ready(Err(err.clone())),
 						_ => Poll::Pending,
 					};
 				}
 			};
+			let generation = answers;
 			if generation == self.generation {
 				match cause {
 					// The copy being read still serves: only a failure or an explicit
@@ -361,8 +365,7 @@ impl Recover {
 					// Its route failed, or the front stages the copy to replace it, so that one
 					// may hold more, unless none will come or the route finished the track.
 					Cause::Closed
-						if (route_lost(&self.copy) || (staged.is_some() && !copy_finished(&self.copy, waiter)))
-							&& !done =>
+						if (route_lost(&self.copy) || (replacing && !copy_finished(&self.copy, waiter))) && !done =>
 					{
 						return Poll::Pending;
 					}
@@ -389,6 +392,7 @@ impl Recover {
 			// track, so no route holds more. A route going away gives no verdict, a withdrawn copy
 			// was never asked, and a fetch without a reader still moves to the next route.
 			let last = done
+				|| settles.is_some()
 				|| (self.reader.is_some()
 					&& failed.is_some()
 					&& withdrawn.is_none()

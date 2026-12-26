@@ -181,6 +181,8 @@ async fn a_finished_logical_track_does_not_warn() {
 			staged: None,
 			copy: None,
 			reached: None,
+			passed: None,
+			leaving: None,
 			held: None,
 			wanted: true,
 			watch: None,
@@ -9460,6 +9462,120 @@ async fn remote_front() -> (Producer, Claim, broadcast::Producer, track::Produce
 	let mut group = next_group(&mut subscription).await.unwrap().expect("first group");
 	assert_eq!(&group.read_frame().await.unwrap().unwrap().payload[..], b"before");
 	(producer, server, upstream, old, subscription)
+}
+
+/// A route replaces the claim and withdraws, leaving its accepted copy open. The front falls back to
+/// the claim, whose copy holds only what the track already read, as one of a silent session does: the
+/// withdrawn copy is read until that one delivers, or until it fails.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_withdrawn_copy_is_read_until_the_fallback_delivers() {
+	for fails in [false, true] {
+		let (producer, _server, _upstream, old, mut subscription) = remote_front().await;
+		let write = |copy: &track::Producer, payload: &'static [u8]| {
+			let mut group = copy.append_next().unwrap();
+			group.write_frame(Frame::new(group.key_time(), payload)).unwrap();
+			group.finish().unwrap();
+		};
+		let mut read = async |want: &str| {
+			let mut group = kio::clock::timeout(Duration::from_secs(1), next_group(&mut subscription))
+				.await
+				.unwrap_or_else(|_| panic!("{want} never came (fails={fails})"))
+				.unwrap()
+				.expect("a group");
+			let frame = group.read_frame().await.unwrap().unwrap();
+			assert_eq!(std::str::from_utf8(&frame.payload).unwrap(), want);
+		};
+		let newcomer = producer
+			.route("room/alice", RouteOptions::hidden().with_identity(identity(), 0))
+			.unwrap();
+		let new = (newcomer.broadcast())
+			.create_track("video", crate::track::Info::timed())
+			.unwrap();
+		write(&new, b"before");
+		newcomer.announce().unwrap();
+		write(&new, b"one");
+		read("one").await;
+
+		newcomer.broadcast().close();
+		kio::clock::sleep(Duration::from_millis(100)).await;
+		write(&new, b"two");
+		read("two").await;
+
+		if fails {
+			new.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
+		}
+		// The withdrawn copy is quiet or gone, and the claim catches up.
+		for payload in [&b"one"[..], b"two", b"three"] {
+			write(&old, payload);
+		}
+		read("three").await;
+	}
+}
+
+/// As above, but the withdrawn copy finishes the track, which ends it whatever the claim holds.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_withdrawn_copy_ends_the_track_past_its_fallback() {
+	let (producer, _server, _upstream, _old, mut subscription) = remote_front().await;
+	let newcomer = producer
+		.route("room/alice", RouteOptions::hidden().with_identity(identity(), 0))
+		.unwrap();
+	let new = (newcomer.broadcast())
+		.create_track("video", crate::track::Info::timed())
+		.unwrap();
+	let write = |payload: &'static [u8]| {
+		let mut group = new.append_next().unwrap();
+		group.write_frame(Frame::new(group.key_time(), payload)).unwrap();
+		group.finish().unwrap();
+	};
+	write(b"before");
+	newcomer.announce().unwrap();
+	write(b"one");
+	next_group(&mut subscription).await.unwrap().expect("a group");
+
+	newcomer.broadcast().close();
+	kio::clock::sleep(Duration::from_millis(100)).await;
+	drop(new.finish().unwrap());
+	let end = kio::clock::timeout(Duration::from_secs(1), next_group(&mut subscription)).await;
+	assert!(end.expect("the end never came").unwrap().is_none());
+}
+
+/// As above, but both copies hold the same open group, and the claim only writes on in it.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_withdrawn_copy_is_read_until_the_fallback_extends_its_group() {
+	let (producer, _server, _upstream, old, mut subscription) = remote_front().await;
+	let newcomer = producer
+		.route("room/alice", RouteOptions::hidden().with_identity(identity(), 0))
+		.unwrap();
+	let new = (newcomer.broadcast())
+		.create_track("video", crate::track::Info::timed())
+		.unwrap();
+	let write = |group: &mut crate::group::Producer, payload: &'static [u8]| {
+		group.write_frame(Frame::new(group.key_time(), payload)).unwrap();
+	};
+	let mut group = new.append_next().unwrap();
+	write(&mut group, b"before");
+	group.finish().unwrap();
+	newcomer.announce().unwrap();
+	let mut group = new.append_next().unwrap();
+	write(&mut group, b"one");
+	let mut reading = next_group(&mut subscription).await.unwrap().expect("a group");
+	let frame = reading.read_frame().await.unwrap().unwrap();
+	assert_eq!(&frame.payload[..], b"one");
+	let mut behind = old.append_next().unwrap();
+	write(&mut behind, b"one");
+
+	newcomer.broadcast().close();
+	kio::clock::sleep(Duration::from_millis(100)).await;
+	write(&mut behind, b"more");
+	let frame = kio::clock::timeout(Duration::from_secs(1), reading.read_frame())
+		.await
+		.expect("the claim's frame never came")
+		.unwrap()
+		.unwrap();
+	assert_eq!(&frame.payload[..], b"more");
 }
 
 /// The only route keeps cancelling its copy of the track after replaying the group the last one

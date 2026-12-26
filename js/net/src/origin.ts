@@ -3548,17 +3548,20 @@ export class Consumer implements Reader {
 			const front = identity === undefined || resolution?.identity === identity ? offered : undefined;
 			const carried = resolution?.identity !== undefined && !Identity.isMinted(resolution.identity);
 			if (logical && source?.identity !== undefined && resolution?.identity === source.identity) {
+				if (source.source && !this.#state.serves(path, source.source, source.identity, true))
+					logical.withdrew();
 				// Between routes of the identity, readers wait for the next one to answer.
 				if (front) {
 					alternatesEpoch(resolution?.epoch);
 					logical.serve(front, resolution?.local, resolution?.claim, resolution?.source, carried);
+					source = { ...source, source: resolution?.source };
 				} else logical.park();
 				return handle;
 			}
 			if (front !== source?.front || resolution?.identity !== source?.identity) {
 				const previous = handle;
 				const concluded = logical;
-				source = front ? { front, identity: resolution?.identity } : undefined;
+				source = front ? { front, identity: resolution?.identity, source: resolution?.source } : undefined;
 				// A non-claim minted identity names an announcement over a wire that carries none,
 				// whose route may answer a re-request with another stream, so nothing re-sources
 				// it. A lite-07 claim carrying a minted identity still moves its table across route

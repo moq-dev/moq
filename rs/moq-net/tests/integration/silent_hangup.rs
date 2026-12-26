@@ -9,7 +9,7 @@ use crate::support;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use moq_net::{Error, StreamError, Timestamp, Version, frame::Frame, origin, track};
+use moq_net::{Error, StreamError, Timestamp, Version, frame::Frame, group, origin, track};
 use support::harness::{MockConnectOptions, MockPair, connect_mock};
 
 const TRIP: Duration = Duration::from_millis(20);
@@ -55,13 +55,17 @@ fn unskipping() -> track::Subscription {
 /// What a reader got: each frame, each group's end, and the track's.
 type Log = Arc<Mutex<Vec<String>>>;
 
-async fn read(mut sub: track::Subscriber, log: Log) {
+/// Read everything into `log`, falling `behind` after the first frame.
+async fn read(mut sub: track::Subscriber, log: Log, mut behind: Duration) {
 	let push = |line: String| log.lock().unwrap().push(line);
 	loop {
 		match sub.recv_group().await {
 			Ok(Some(mut group)) => loop {
 				match group.read_frame().await {
-					Ok(Some(frame)) => push(String::from_utf8(frame.payload.to_vec()).unwrap()),
+					Ok(Some(frame)) => {
+						push(String::from_utf8(frame.payload.to_vec()).unwrap());
+						kio::clock::sleep(std::mem::take(&mut behind)).await;
+					}
 					Ok(None) => break push("fin".into()),
 					Err(_) => break push("cut".into()),
 				}
@@ -69,6 +73,55 @@ async fn read(mut sub: track::Subscriber, log: Log) {
 			Ok(None) => return push("end".into()),
 			Err(_) => return push("error".into()),
 		}
+	}
+}
+
+/// A caller streaming one track over `first`, and what a reader on the server got from it.
+struct Call {
+	caller: origin::Producer,
+	server: origin::Producer,
+	route: origin::Route,
+	first: MockPair,
+	log: Log,
+	_reading: kio::clock::sim::JoinHandle<()>,
+}
+
+impl Call {
+	/// Connect and subscribe, the reader falling `behind` after its first frame.
+	async fn start(behind: Duration) -> (Self, track::Producer) {
+		let caller = produce_origin(1);
+		let server = produce_origin(2);
+		let route = caller.route("call", origin::RouteOptions::default()).unwrap();
+		let info = track::Info::default()
+			.with_timescale(moq_net::Timescale::MILLI)
+			.with_max_age(None);
+		let audio = route.broadcast().create_track("audio", info).unwrap();
+		let first = dial(&caller, &server).await;
+		route.announce().unwrap();
+		kio::clock::sleep(TRIP * 5).await;
+
+		let mut call = server.consume().follow("call", None).unwrap();
+		let call = call.available().await.unwrap().unwrap();
+		let sub = call.track("audio").unwrap().subscribe(unskipping()).await.unwrap();
+		let log = Log::default();
+		let _reading = kio::clock::sim::spawn(read(sub, log.clone(), behind));
+		let call = Self {
+			caller,
+			server,
+			route,
+			first,
+			log,
+			_reading,
+		};
+		(call, audio)
+	}
+
+	async fn redial(&self) -> MockPair {
+		dial(&self.caller, &self.server).await
+	}
+
+	fn log(&self) -> Vec<String> {
+		self.log.lock().unwrap().clone()
 	}
 }
 
@@ -86,32 +139,17 @@ struct Case {
 
 /// Read a track its publisher finishes as `case` says, checking it before the silent session dies.
 async fn hang_up(case: Case) {
-	let caller = produce_origin(1);
-	let server = produce_origin(2);
-	let route = caller.route("call", origin::RouteOptions::default()).unwrap();
-	let info = track::Info::default()
-		.with_timescale(moq_net::Timescale::MILLI)
-		.with_max_age(None);
-	let audio = route.broadcast().create_track("audio", info).unwrap();
-	let first = dial(&caller, &server).await;
-	route.announce().unwrap();
-	kio::clock::sleep(TRIP * 5).await;
-
-	let mut call = server.consume().follow("call", None).unwrap();
-	let call = call.available().await.unwrap().unwrap();
-	let sub = call.track("audio").unwrap().subscribe(unskipping()).await.unwrap();
-	let log = Log::default();
-	let _reading = kio::clock::sim::spawn(read(sub, log.clone()));
+	let (call, audio) = Call::start(Duration::ZERO).await;
 
 	let mut group = audio.append_group(frame(0)).unwrap();
 	kio::clock::sleep(TRIP * 5).await;
 	let mut second = None;
 	if case.redial {
-		silence(&first);
-		second = Some(dial(&caller, &server).await);
+		silence(&call.first);
+		second = Some(call.redial().await);
 		kio::clock::sleep(TRIP * 10).await;
 	}
-	let live = &second.as_ref().unwrap_or(&first).client_transport;
+	let live = &second.as_ref().unwrap_or(&call.first).client_transport;
 	live.delay_unis(TRIP * case.late);
 	group.write_frame(frame(1)).unwrap();
 	group.finish().unwrap();
@@ -134,18 +172,18 @@ async fn hang_up(case: Case) {
 	drop(audio.finish().unwrap());
 	if let Some(trips) = case.close {
 		kio::clock::sleep(TRIP * trips).await;
-		route.broadcast().close();
+		call.route.broadcast().close();
 	}
 	kio::clock::sleep(SETTLED).await;
 
 	let last = if case.whole { "fin" } else { "cut" };
 	let want = ["0", "1", "fin", "2", "3", last, "end"];
-	assert_eq!(*log.lock().unwrap(), want, "{case:?}");
+	assert_eq!(call.log(), want, "{case:?}");
 
-	first.client.abort(Error::Stream(StreamError::Cancel));
-	first.server.abort(Error::Stream(StreamError::Cancel));
+	call.first.client.abort(Error::Stream(StreamError::Cancel));
+	call.first.server.abort(Error::Stream(StreamError::Cancel));
 	kio::clock::sleep(SETTLED).await;
-	assert_eq!(*log.lock().unwrap(), want, "{case:?}, once the first session died");
+	assert_eq!(call.log(), want, "{case:?}, once the first session died");
 }
 
 async fn hang_up_every_way(redial: bool) {
@@ -184,39 +222,143 @@ async fn a_finished_track_ends_past_a_newer_session_gone_silent() {
 	// Its answer lands on the third trip, so the last silence comes half a trip sooner: at the same
 	// instant, the task order would pick which wins.
 	for halves in 0..=5 {
-		let caller = produce_origin(1);
-		let server = produce_origin(2);
-		let route = caller.route("call", origin::RouteOptions::default()).unwrap();
-		let info = track::Info::default()
-			.with_timescale(moq_net::Timescale::MILLI)
-			.with_max_age(None);
-		let audio = route.broadcast().create_track("audio", info).unwrap();
-		let _first = dial(&caller, &server).await;
-		route.announce().unwrap();
-		kio::clock::sleep(TRIP * 5).await;
-
-		let mut call = server.consume().follow("call", None).unwrap();
-		let call = call.available().await.unwrap().unwrap();
-		let sub = call.track("audio").unwrap().subscribe(unskipping()).await.unwrap();
-		let log = Log::default();
-		let _reading = kio::clock::sim::spawn(read(sub, log.clone()));
+		let (call, audio) = Call::start(Duration::ZERO).await;
 		let mut group = audio.append_group(frame(0)).unwrap();
 		kio::clock::sleep(TRIP * 5).await;
 
-		let second = dial(&caller, &server).await;
+		let second = call.redial().await;
 		kio::clock::sleep(TRIP / 2 * halves).await;
 		silence(&second);
 		group.write_frame(frame(1)).unwrap();
 		group.finish().unwrap();
 		drop(audio.finish().unwrap());
-		route.broadcast().close();
+		call.route.broadcast().close();
 		kio::clock::sleep(SETTLED).await;
-		assert_eq!(
-			*log.lock().unwrap(),
-			["0", "1", "fin", "end"],
-			"silent after {halves} half trips"
-		);
+		assert_eq!(call.log(), ["0", "1", "fin", "end"], "silent after {halves} half trips");
 	}
+}
+
+/// How long a lagging reader spends on its first frame: past every event of its call.
+const BEHIND: Duration = Duration::from_secs(5);
+
+/// When a publisher that hangs up wrote what.
+#[derive(Clone, Copy, Debug)]
+struct HangUp {
+	/// The reader stays on its first frame until everything landed.
+	paused: bool,
+	/// The last groups' streams land this many trips after the broadcast was withdrawn, as loss
+	/// does to them.
+	late: Option<u32>,
+	/// Finish the last group, rather than drop its writer short.
+	whole: bool,
+	/// How many frames were written before the first session went silent.
+	before: u64,
+	/// How many frames the reader could read next, before the last 7.
+	during: u64,
+	/// How many trips after finishing the track the broadcast closes.
+	apart: u32,
+}
+
+impl HangUp {
+	/// What a reader gets, over the session that went silent and another or over one alone.
+	async fn run(self, redial: bool) -> Vec<String> {
+		let behind = if self.paused { BEHIND } else { Duration::ZERO };
+		let (call, audio) = Call::start(behind).await;
+		let mut group: Option<group::Producer> = None;
+		// A group starts with every fifth frame.
+		let mut write = |n: u64| {
+			if n.is_multiple_of(5) {
+				if let Some(group) = group.take() {
+					group.finish().unwrap();
+				}
+				group = Some(audio.append_group(frame(n)).unwrap());
+			} else {
+				group.as_mut().unwrap().write_frame(frame(n)).unwrap();
+			}
+		};
+		(0..self.before).for_each(&mut write);
+		kio::clock::sleep(TRIP * 5).await;
+		let mut second = None;
+		if redial {
+			silence(&call.first);
+			second = Some(call.redial().await);
+			kio::clock::sleep(TRIP * 15).await;
+		}
+		let session = &second.as_ref().unwrap_or(&call.first).client_transport;
+		let last = self.before + self.during;
+		for n in self.before..last {
+			write(n);
+			kio::clock::sleep(TRIP).await;
+		}
+		kio::clock::sleep(TRIP * 5).await;
+		if self.late.is_some() {
+			session.hold_unis();
+		}
+		(last..last + 7).for_each(&mut write);
+		kio::clock::sleep(TRIP * 5).await;
+		if self.whole {
+			group.take().unwrap().finish().unwrap();
+		}
+		drop(group);
+		drop(audio.finish().unwrap());
+		kio::clock::sleep(TRIP * self.apart).await;
+		call.route.broadcast().close();
+		if let Some(late) = self.late {
+			kio::clock::sleep(TRIP * late).await;
+			assert!(session.held_unis() > 0);
+			session.release_unis();
+		}
+		// The first session is still silent: nothing said it died.
+		kio::clock::sleep(SETTLED).await;
+		call.log()
+	}
+}
+
+/// Whatever the publisher wrote and however late it lands or is read, the reader gets what it
+/// would over one session. Groups come as they land, so their order may differ.
+async fn hang_up_as_over_one_session(paused: bool, late: &[Option<u32>]) {
+	let groups = |log: Vec<String>| {
+		let mut groups: Vec<_> = (log.split_inclusive(|line| line == "fin" || line == "cut"))
+			.map(<[_]>::to_vec)
+			.collect();
+		groups.sort();
+		groups
+	};
+	for &late in late {
+		for whole in [true, false] {
+			for before in [0, 2, 7] {
+				for during in [0, 1, 13] {
+					for apart in [0, 2] {
+						let case = HangUp {
+							paused,
+							late,
+							whole,
+							before,
+							during,
+							apart,
+						};
+						let mut want = case.run(false).await;
+						// The silent session's groups leave a gap between them, and by the time the
+						// reader asks what was in it the publisher is gone.
+						if paused && before > 5 {
+							*want.last_mut().unwrap() = "error".into();
+						}
+						assert_eq!(groups(case.run(true).await), groups(want), "{case:?}");
+					}
+				}
+			}
+		}
+	}
+}
+
+#[kio::test]
+async fn groups_landing_after_the_withdrawal_are_read() {
+	hang_up_as_over_one_session(false, &[None, Some(3)]).await;
+}
+
+#[kio::test]
+async fn a_lagging_reader_ends_with_everything_that_landed() {
+	hang_up_as_over_one_session(true, &[None, Some(3)]).await;
 }
 
 /// Every group that arrived whole is delivered whole to a default reader, who skips only what it

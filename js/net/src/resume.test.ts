@@ -269,6 +269,103 @@ test("returning to a route reuses its subscription and held group", async () => 
 	held.close();
 });
 
+// Mirrors `a_withdrawn_copy_is_read_until_the_fallback_delivers` in rs/moq-net/src/model/origin/tests.rs.
+for (const by of ["a group", "a frame", "its end", "being all that is left"] as const) {
+	test(`a withdrawn copy is read until the fallback takes over by ${by}`, async () => {
+		const { clock } = manual();
+		const front = new Front();
+		const sources = [new BroadcastProducer(), new BroadcastProducer()];
+		const handles = sources.map((source) => source.consume());
+		const [old, next] = sources.map(copy);
+		front.serve(handles[0]);
+		const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
+		// Leaves early with an error, which is no failure of the copy the other still reads.
+		const other = front.consumer.track("seq").subscribe({ ranges: [{}] });
+		defer(() => {
+			sub.close();
+			front.consumer.close();
+			for (const handle of handles) handle.close();
+			for (const source of sources) source.close();
+		});
+		const read = async () => {
+			await clock.advance(Duration.ZERO);
+			return drain(sub);
+		};
+		old.write(0n);
+		expect(await read()).toEqual([0n]);
+		front.serve(handles[1]);
+		next.write(1n);
+		expect(await read()).toEqual([1n]);
+		const open = old.write(1n, 1, false);
+
+		// The front falls back to a copy that holds nothing new, as one of a silent session does.
+		front.withdrew();
+		front.serve(handles[0]);
+		expect(await read()).toEqual([]);
+		other.close(new Error("done reading"));
+		expect(await read()).toEqual([]);
+		next.write(2n);
+		expect(await read()).toEqual([2n]);
+
+		if (by === "its end") {
+			open.finish();
+			old.producer.finish();
+			expect(await read()).toEqual([]);
+			expect(sub.closed.peek()).toBeNull();
+			return;
+		}
+		if (by === "being all that is left") hooks.abortTrack(next.producer, new StreamError(StreamCode.SessionClosed));
+		if (by === "a frame") open.writeFrame({ payload: enc.encode("1.1"), timestamp: Timestamp.unscaled(1n) });
+		expect(await read()).toEqual([]);
+		// Read from the withdrawn copy still, unless the fallback took over.
+		if (by === "a frame") {
+			next.write(3n);
+			expect(await read()).toEqual([]);
+		}
+		old.write(4n);
+		expect(await read()).toEqual([4n]);
+		old.write(5n);
+		expect(await read()).toEqual([5n]);
+	});
+}
+
+test("a withdrawn route failing before it delivers leaves the track to its fallback", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const sources = [new BroadcastProducer(), new BroadcastProducer(), new BroadcastProducer()];
+	const handles = sources.map((source) => source.consume());
+	const [old, next, later] = sources.map(copy);
+	front.serve(handles[0]);
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		for (const handle of handles) handle.close();
+		for (const source of sources) source.close();
+	});
+	const settled = () => clock.advance(Duration.ZERO);
+	old.write(0n);
+	await settled();
+	expect(drain(sub)).toEqual([0n]);
+	// Waits on the serving copy, so it is the first to hear that copy fail.
+	const finished = sub.finished();
+	front.serve(handles[1]);
+	await settled();
+	front.withdrew();
+	front.serve(handles[0]);
+	await settled();
+	hooks.abortTrack(next.producer, new StreamError(StreamCode.Internal));
+	await settled();
+
+	front.serve(handles[2]);
+	await settled();
+	later.write(1n);
+	await settled();
+	expect(drain(sub)).toEqual([1n]);
+	later.producer.finish();
+	expect((await finished).group).toBe(2n);
+});
+
 // Mirrors `a_front_refresh_moves_to_the_next_copy` in rs/moq-net/src/model/track/test.rs: a pending
 // refresh outlives the copy it asked, and only the logical track closing rejects it.
 test("a pending refresh moves to the next copy when the one it asked closes", async () => {
@@ -4833,6 +4930,8 @@ test("between routes a reader keeps reading the copy it has", async () => {
 	await settle();
 	tb.write(1n);
 	tb.write(2n);
+	// The retracted copy is read until the next one delivers.
+	await settle();
 	expect(drain(sub)).toEqual([2n]);
 
 	sub.close();

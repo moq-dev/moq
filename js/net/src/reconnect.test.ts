@@ -25,28 +25,40 @@ const CALLER = Path.from("caller.hang");
 /** Let `clock` run for `n` one-way trips. */
 const trips = (clock: Manual, n: number) => clock.advance(Duration.millis(LATENCY.asMillis() * n));
 
+/** Control over the group streams a session's publisher side opens. */
+interface Unis {
+	/** Stall the group streams written from here on. */
+	stall(): void;
+	/** Deliver the newest stalled group, ahead of the older ones. */
+	overtake(): void;
+	/** Deliver every stalled group. */
+	release(): void;
+}
+
 /** What runs the clock while a session connects: so many trips, or what else happens meanwhile. */
-type Settle = number | (() => Promise<void>);
+type Settle = number | ((unis: Unis) => Promise<void>);
 
 /** A session carrying `caller`'s broadcasts to `server`, after `settle`. */
 async function dial(clock: Manual, caller: OriginProducer, server: OriginProducer, settle: Settle = 5) {
 	const pair = createMockTransportPair(Lite.ALPN_07, { latency: LATENCY });
+	const unis: Unis = {
+		stall: () => pair.client.holdUnis(),
+		overtake: () => pair.client.releaseNewestUni(),
+		release: () => pair.client.release(),
+	};
 	const sessions = Promise.all([
 		connect({ url, transport: pair.client, publish: caller.consume() }),
 		accept({ transport: pair.server, url, consume: server }),
 	]);
-	await (typeof settle === "number" ? trips(clock, settle) : settle());
+	await (typeof settle === "number" ? trips(clock, settle) : settle(unis));
 	const [client, remote] = await sessions;
 	return {
+		...unis,
 		/** Deliver nothing more either way without closing, as when the caller's address changes. */
 		silence: () => {
 			pair.client.hold();
 			pair.server.hold();
 		},
-		/** Stall the group streams written from here on. */
-		stall: () => pair.client.holdUnis(),
-		/** Deliver the newest stalled group, ahead of the older ones. */
-		overtake: () => pair.client.releaseNewestUni(),
 		/** Time out. */
 		die: () => {
 			client.abort();
@@ -81,7 +93,8 @@ class Call implements Disposable {
 		this.clock = clock;
 	}
 
-	static async start(clock: Manual): Promise<Call> {
+	/** Connect and read, awaiting `behind` after the first frame. */
+	static async start(clock: Manual, behind?: Promise<void>): Promise<Call> {
 		const call = new Call(clock);
 		await call.dial();
 		call.#route.announce();
@@ -96,6 +109,7 @@ class Call implements Disposable {
 				const frame = await reader.readFrame();
 				call.log.push(frameText(frame) ?? "end");
 				if (!frame) return;
+				if (call.log.length === 1) await behind;
 			}
 		})().catch(() => call.log.push("error"));
 		await trips(clock, 5);
@@ -305,6 +319,74 @@ test("a group left open ends from the next session when the one that finished th
 	await trips(clock, 20);
 	expect(call.log).toEqual(frames(7, "end"));
 });
+
+// Whatever the publisher wrote and however late it lands or is read, the reader gets what it would
+// over one session. The groups lag their session's control streams, as loss does, so they arrive
+// after the broadcast was withdrawn and the front fell back to the silent session.
+for (const paused of [false, true]) {
+	for (const stalled of [false, true]) {
+		for (const whole of [false, true]) {
+			const reader = paused ? "a lagging" : "a";
+			const groups = stalled ? "groups landing after the withdrawal" : "every group";
+			const last = whole ? "finished" : "left open";
+			test(`${reader} reader gets ${groups} past a silent session, the last one ${last}`, async () => {
+				const run = async (redial: boolean, before: number, during: number, apart: number, lag: number) => {
+					using clock = manual();
+					const { promise: behind, resolve: catchUp } = Promise.withResolvers<void>();
+					using call = await Call.start(clock, paused ? behind : undefined);
+					for (let i = 0; i < before; i++) call.write();
+					await trips(clock, 5);
+					let session = call.session;
+					if (redial) {
+						session.silence();
+						session = await call.dial(15);
+					}
+					for (let i = 0; i < during; i++) {
+						call.write();
+						await trips(clock, 1);
+					}
+					await trips(clock, 5);
+					if (stalled) session.stall();
+					for (let i = 0; i < 7; i++) call.write();
+					await trips(clock, 5);
+					if (whole) defined(call.group).finish();
+					call.track.finish();
+					call.track.close();
+					await trips(clock, apart);
+					call.hangUp();
+					await trips(clock, lag);
+					session.release();
+					await trips(clock, 5);
+					catchUp();
+					await trips(clock, 20);
+					// The first session is still silent: nothing said it died.
+					const log = [...call.log];
+					call.session.die();
+					await trips(clock, 20);
+					expect(call.log).toEqual(log);
+					return log;
+				};
+				for (const before of [0, 2, 7]) {
+					for (const during of [0, 1, 13]) {
+						for (const apart of [0, 2]) {
+							for (const lag of stalled ? [1, 10] : [0]) {
+								const at = { before, during, apart, lag };
+								const one = await run(false, before, during, apart, lag);
+								// A group reset before any of it was read is lost however many sessions there are.
+								expect(one.at(-1)).toMatch(/end|error/);
+								if (whole) expect(one).toEqual(frames(before + during + 7, "end"));
+								expect({ ...at, log: await run(true, before, during, apart, lag) }).toEqual({
+									...at,
+									log: one,
+								});
+							}
+						}
+					}
+				}
+			});
+		}
+	}
+}
 
 // A caller speaks a frame every 20 ms and its address changes mid-call: the session goes silent with
 // a group still in flight that a later one overtook, and it dials again. An agent waiting 750 ms

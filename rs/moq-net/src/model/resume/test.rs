@@ -3901,12 +3901,12 @@ fn grouped_waits_for_the_serving_copy_to_hold_a_group() {
 	let routes = Producer::new();
 	let consumer = routes.consume();
 	let noop = kio::Waiter::noop();
-	assert!(consumer.poll_grouped(&noop).is_pending(), "no copy serves");
+	assert!(consumer.poll_past(None, &noop).is_pending(), "no copy serves");
 	let a = copy();
 	routes.serve(a.consume());
-	assert!(consumer.poll_grouped(&noop).is_pending(), "the copy holds no group");
+	assert!(consumer.poll_past(None, &noop).is_pending(), "the copy holds no group");
 	write(&a, 0);
-	assert!(consumer.poll_grouped(&noop).is_ready());
+	assert!(consumer.poll_past(None, &noop).is_ready());
 }
 
 /// Once the front concluded, the largest follows the last copy and ends with it, or at

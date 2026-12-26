@@ -33,10 +33,6 @@ Sequence after open PR [moq-dev/moq#14209](https://github.com/moq-dev/moq/pull/1
 
 Public API: none. Wire: none.
 
-## Required
-
-- [Conclude reconnected tracks after withdrawal without waiting on a silent old session](/quest/0.22.0/js-net-reconnect-late-uni-withdrawal.md) - implemented by [PR #14209](https://github.com/moq-dev/moq/pull/14209); sequence after it lands to avoid resume/test conflicts
-
 ## Closes
 
 - [#14238](https://github.com/moq-dev/moq/issues/14238)
