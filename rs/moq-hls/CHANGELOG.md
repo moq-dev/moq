@@ -23,6 +23,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A playlist whose rendition is removed soon after its track was replaced lists the replaced track's last segment before `EXT-X-ENDLIST`, instead of ending without it.
 - A finished recording whose publisher emptied the catalog before ending serves the renditions the catalog last listed, in live playlists too, instead of none.
 
+## [0.22.11](https://github.com/moq-dev/moq/compare/moq-hls-v0.22.10...moq-hls-v0.22.11) - 2026-12-26
+
+### Fixed
+
+- *(moq-hls)* limit catalogs, and what includes and playlists list
+
+## [0.22.10](https://github.com/moq-dev/moq/compare/moq-hls-v0.22.9...moq-hls-v0.22.10) - 2026-12-25
+
+### Fixed
+
+- *(hls)* percent-encode what XML cannot carry in a DASH id
+
+## [0.22.9](https://github.com/moq-dev/moq/compare/moq-hls-v0.22.8...moq-hls-v0.22.9) - 2026-12-24
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.22.8](https://github.com/moq-dev/moq/compare/moq-hls-v0.22.7...moq-hls-v0.22.8) - 2026-12-24
+
+### Fixed
+
+- *(hls)* read the playlist window before a rendition's watcher lock (backport #12733)
+
+## [0.22.7](https://github.com/moq-dev/moq/compare/moq-hls-v0.22.6...moq-hls-v0.22.7) - 2026-12-22
+
+### Other
+
+- updated the following local packages: moq-mux
+
+## [0.22.6](https://github.com/moq-dev/moq/compare/moq-hls-v0.22.5...moq-hls-v0.22.6) - 2026-12-22
+
+### Other
+
+- updated the following local packages: moq-mux
+
+## [0.22.5](https://github.com/moq-dev/moq/compare/moq-hls-v0.22.4...moq-hls-v0.22.5) - 2026-12-20
+
+### Added
+
+- Export byte-range parts while a segment is still open.
+- Export MSF catalogs using the broadcast name and `maxGroupDuration`. An optional fallback interval supports catalogs missing `sync.interval`.
+
+### Fixed
+
+- Wait for included catalogs and audio before serving the first master playlist. Preserve recording media across long pauses.
+
 ## [0.22.4](https://github.com/moq-dev/moq/compare/moq-hls-v0.22.3...moq-hls-v0.22.4) - 2026-12-13
 
 ### Other

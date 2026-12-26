@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `moq import webrtc --listen` and `moq export webrtc --listen` take `--max-sessions` (`MOQ_WEBRTC_MAX_SESSIONS`), past which offers are answered 503.
+- `moq play --output-audio-channels <mono|stereo>` sets the channels of the `--output-audio` file, stereo by default.
+- `moq play --metrics` records monotonic times (`at`) beside the wall ones, the peer's `peer_implementation`, and the file audio's `skips`, `trimmed`, `underruns`, and `accelerated`.
+- `moq import raw --audio-kind <music|voice>` picks how the audio is encoded, `music` by default.
+- A `--listen` publisher's `--report` carries the lowest send estimate among its viewers' sessions in `transport.rate`.
+- `moq play --lookahead <duration>` plays media published faster than real time, such as a text-to-speech burst, from its start at normal speed.
+- `moq export hls --low-latency` serves live playlists as Low-Latency HLS. Without it they stay classic HLS. A CDN in front must key playlists by the full query.
+- A `--listen` publisher's encoders follow the lowest send estimate among the sessions it publishes to, so they back off for a congested subscriber instead of encoding at a fixed rate.
+- `moq import raw --video-file <Y4M> --audio-file <WAV>` paces raw files into the encoders in real time, with `--rendition`, `--bitrate`, `--demand`, and bandwidth adaptation as for devices, finishing at the end of the files (`--linger` allowed) or starting over with `--loop` (video encoding requires an available hardware encoder or a build with `openh264` or `kodecs-h264-encode`). `moq play --output-video <Y4M> --output-audio <WAV>` plays into files instead of a window and speaker, scaling every rendition playback switches to onto one Y4M size, and `--metrics` then writes a line per presented picture, with the size it was decoded at, and a manifest of the transport, renditions, codecs, and decoders that played. Both need no device and are in every default build.
+- `moq transcode --rung` accepts released `size:bitrate` rungs and explicit comma-separated `key=value` pairs for codec and frame-rate extensions, such as `--rung size=1080,bitrate=8000000,codec=h264` or `--rung size=720,bitrate=2500000,fps=30`.
+- `moq auth sessions` and `moq auth revalidate` take `--identity`, the peer an embedder's transport verified.
+- Bare `--display` (Wayland) and bare `--window` keep the system portal's restore token in `$XDG_STATE_HOME/moq/portal/`, so a source picked in an earlier run reopens without the picker on a compositor that keeps grants.
+- `--app-audio` works on macOS, by the bundle identifier `moq devices` lists.
+- `--system-audio` and `--app-audio` work on Linux with the `pipewire` feature, and `moq devices` lists the applications `--app-audio` can capture there.
+- `moq import mp4` publishes a regular MP4 from stdin, with its `moov` before or after its media, as `import fmp4` does a fragmented one.
+
+### Changed
+
+- The WebRTC gateways are ICE-lite and never contact the addresses in an offer. The default UDP bind advertises loopback and the host's routed addresses so local Firefox and LAN peers can connect without `--public-addr`.
+- `moq export fmp4`, `mp4`, `h264`, and `h265` read from the start by default: a whole recording, however long its server has been up, or a live broadcast from the oldest group still held. Pass `--max-delay 500ms` for the previous default, a live join that skips stale groups.
+- `moq export mkv` and `flv` read from the start by default too, as fast as the media arrives, with audio and video interleaved in decode order. Pass `--delay 500ms`, or more than the source's declared `delay + jitter`, for the previous paced live output.
+- The HLS recorder rewrites its master playlist only when a rendition it lists changes, not after every segment.
+
+### Fixed
+
+- `moq export archive` percent-encodes uppercase letters and a trailing dot or space in recording folder names, so every broadcast path has a folder of its own on any store, and logs each recording's replay URL. A path with either starts a new folder after upgrading; older recordings replay from their old one.
+- `moq auth sessions` and `moq auth revalidate` keep a filter already in `--internal-url` alongside their flags, instead of dropping it.
+- `moq play` to files exits with an error, keeping what it decoded, when a track fails before its end, instead of reporting success.
+- `moq play` no longer drops the rest of a video group after a stall when no later keyframe has arrived: it catches up through the group, so the end of a clip is shown.
+
 ## [0.22.11](https://github.com/moq-dev/moq/compare/moq-cli-v0.22.10...moq-cli-v0.22.11) - 2026-12-26
 
 ### Other
@@ -47,35 +79,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `moq import webrtc --listen` and `moq export webrtc --listen` take `--max-sessions` (`MOQ_WEBRTC_MAX_SESSIONS`), past which offers are answered 503.
-- `moq play --output-audio-channels <mono|stereo>` sets the channels of the `--output-audio` file, stereo by default.
-- `moq play --metrics` records monotonic times (`at`) beside the wall ones, the peer's `peer_implementation`, and the file audio's `skips`, `trimmed`, `underruns`, and `accelerated`.
-- `moq import raw --audio-kind <music|voice>` picks how the audio is encoded, `music` by default.
-- A `--listen` publisher's `--report` carries the lowest send estimate among its viewers' sessions in `transport.rate`.
-- `moq play --lookahead <duration>` plays media published faster than real time, such as a text-to-speech burst, from its start at normal speed.
-- `moq export hls --low-latency` serves live playlists as Low-Latency HLS. Without it they stay classic HLS. A CDN in front must key playlists by the full query.
-- A `--listen` publisher's encoders follow the lowest send estimate among the sessions it publishes to, so they back off for a congested subscriber instead of encoding at a fixed rate.
-- `moq import raw --video-file <Y4M> --audio-file <WAV>` paces raw files into the encoders in real time, with `--rendition`, `--bitrate`, `--demand`, and bandwidth adaptation as for devices, finishing at the end of the files (`--linger` allowed) or starting over with `--loop` (video encoding requires an available hardware encoder or a build with `openh264` or `kodecs-h264-encode`). `moq play --output-video <Y4M> --output-audio <WAV>` plays into files instead of a window and speaker, scaling every rendition playback switches to onto one Y4M size, and `--metrics` then writes a line per presented picture, with the size it was decoded at, and a manifest of the transport, renditions, codecs, and decoders that played. Both need no device and are in every default build.
 - `moq transcode --rung` accepts released `size:bitrate` rungs and explicit comma-separated `key=value` pairs for codec and frame-rate extensions, such as `--rung size=1080,bitrate=8000000,codec=h264` or `--rung size=720,bitrate=2500000,fps=30`.
 - `moq auth sessions` and `moq auth revalidate` take `--identity`, the peer an embedder's transport verified.
 - Bare `--display` (Wayland) and bare `--window` keep the system portal's restore token in `$XDG_STATE_HOME/moq/portal/`, so a source picked in an earlier run reopens without the picker on a compositor that keeps grants.
-- `--app-audio` works on macOS, by the bundle identifier `moq devices` lists.
 - `--system-audio` and `--app-audio` work on Linux with the `pipewire` feature, and `moq devices` lists the applications `--app-audio` can capture there.
 - `moq import mp4` publishes a regular MP4 from stdin, with its `moov` before or after its media, as `import fmp4` does a fragmented one.
 
-### Changed
-
-- The WebRTC gateways are ICE-lite and never contact the addresses in an offer. The default UDP bind advertises loopback and the host's routed addresses so local Firefox and LAN peers can connect without `--public-addr`.
-- `moq export fmp4`, `mp4`, `h264`, and `h265` read from the start by default: a whole recording, however long its server has been up, or a live broadcast from the oldest group still held. Pass `--max-delay 500ms` for the previous default, a live join that skips stale groups.
-- `moq export mkv` and `flv` read from the start by default too, as fast as the media arrives, with audio and video interleaved in decode order. Pass `--delay 500ms`, or more than the source's declared `delay + jitter`, for the previous paced live output.
-- The HLS recorder rewrites its master playlist only when a rendition it lists changes, not after every segment.
-
 ### Fixed
 
-- `moq export archive` percent-encodes uppercase letters and a trailing dot or space in recording folder names, so every broadcast path has a folder of its own on any store, and logs each recording's replay URL. A path with either starts a new folder after upgrading; older recordings replay from their old one.
 - `moq auth sessions` and `moq auth revalidate` keep a filter already in `--internal-url` alongside their flags, instead of dropping it.
-- `moq play` to files exits with an error, keeping what it decoded, when a track fails before its end, instead of reporting success.
-- `moq play` no longer drops the rest of a video group after a stall when no later keyframe has arrived: it catches up through the group, so the end of a clip is shown.
 
 ## [0.22.4](https://github.com/moq-dev/moq/compare/moq-cli-v0.22.3...moq-cli-v0.22.4) - 2026-12-13
 

@@ -987,12 +987,6 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 		Ok(())
 	}
 
-	/// Give up the catalog entry to the [`fresh`](Self::fresh) successor that has taken its place, so
-	/// what this track still measures isn't published.
-	pub(crate) fn supersede(&mut self) {
-		self.present = false;
-	}
-
 	/// Why an unpublished rendition can't be edited: the catalog's terminal error once it is closed,
 	/// since a handle made after a failed finish must report that failure, else `NotPublished`.
 	fn unpublished(&self) -> crate::Error {
@@ -1008,7 +1002,7 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 	}
 
 	pub(crate) fn replace(&mut self, config: C) -> crate::Result<()> {
-		self.stage(config, None)?.commit()
+		self.stage(config)?.commit()
 	}
 
 	/// Advertise `bitrate`, leaving every other field as published.
@@ -1024,7 +1018,7 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 	/// does: a failed publish drops the catalog tracks rather than returning. Errors only when
 	/// `config` is refused before it reaches the catalog.
 	pub(crate) fn replace_on_drop(&mut self, config: C) -> crate::Result<()> {
-		drop(self.stage(config, None)?);
+		drop(self.stage(config)?);
 		Ok(())
 	}
 
@@ -1159,7 +1153,7 @@ mod tests {
 				let refused = match operation {
 					"set" => rendition.set(next.clone()).is_err(),
 					"replace" => rendition.replace(next.clone()).is_err(),
-					"stage" => rendition.stage(next.clone(), None).is_err(),
+					"stage" => rendition.stage(next.clone()).is_err(),
 					_ => unreachable!(),
 				};
 				assert!(refused, "{operation} retained identity change {next:?}");
@@ -1216,7 +1210,7 @@ mod tests {
 				let refused = match operation {
 					"set" => rendition.set(next.clone()).is_err(),
 					"replace" => rendition.replace(next.clone()).is_err(),
-					"stage" => rendition.stage(next.clone(), None).is_err(),
+					"stage" => rendition.stage(next.clone()).is_err(),
 					_ => unreachable!(),
 				};
 				assert!(refused, "{operation} retained identity change {next:?}");

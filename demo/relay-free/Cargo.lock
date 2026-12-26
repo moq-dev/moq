@@ -726,7 +726,7 @@ dependencies = [
 
 [[package]]
 name = "hang"
-version = "0.22.7"
+version = "0.22.3"
 dependencies = [
  "bytes",
  "derive_more",
@@ -1246,7 +1246,7 @@ dependencies = [
 
 [[package]]
 name = "kio"
-version = "0.7.4"
+version = "0.7.2"
 dependencies = [
  "crossbeam-epoch",
  "kio-macros",
@@ -1268,7 +1268,7 @@ dependencies = [
 
 [[package]]
 name = "kixel-net"
-version = "0.1.2"
+version = "0.1.0"
 dependencies = [
  "arrayvec",
  "bytes",
@@ -1300,7 +1300,7 @@ dependencies = [
 
 [[package]]
 name = "kongest"
-version = "0.1.4"
+version = "0.1.2"
 dependencies = [
  "kio",
  "rand",
@@ -1309,7 +1309,7 @@ dependencies = [
 
 [[package]]
 name = "kuic"
-version = "0.1.6"
+version = "0.1.3"
 dependencies = [
  "bytes",
  "fastbloom",
@@ -1317,7 +1317,6 @@ dependencies = [
  "kongest",
  "lru-slab",
  "moq-crypto",
- "moq-net",
  "qlog",
  "rand",
  "rind",
@@ -1332,7 +1331,7 @@ dependencies = [
 
 [[package]]
 name = "kuic-sock"
-version = "0.1.3"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -1497,7 +1496,7 @@ dependencies = [
 
 [[package]]
 name = "moq-crypto"
-version = "0.22.2"
+version = "0.22.0"
 dependencies = [
  "hex",
  "jni",
@@ -1536,7 +1535,7 @@ dependencies = [
 
 [[package]]
 name = "moq-json"
-version = "0.22.6"
+version = "0.22.3"
 dependencies = [
  "bytes",
  "kio",
@@ -1550,7 +1549,7 @@ dependencies = [
 
 [[package]]
 name = "moq-msf"
-version = "0.22.2"
+version = "0.22.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1559,7 +1558,7 @@ dependencies = [
 
 [[package]]
 name = "moq-mux"
-version = "0.22.11"
+version = "0.22.4"
 dependencies = [
  "base64",
  "bitstream-io",
@@ -1591,7 +1590,7 @@ dependencies = [
 
 [[package]]
 name = "moq-net"
-version = "0.22.6"
+version = "0.22.3"
 dependencies = [
  "arrayvec",
  "bytes",
@@ -1611,7 +1610,7 @@ dependencies = [
 
 [[package]]
 name = "moq-tokio"
-version = "0.22.6"
+version = "0.22.3"
 dependencies = [
  "bytes",
  "dns-lookup",
@@ -1651,7 +1650,7 @@ dependencies = [
 
 [[package]]
 name = "moq-video"
-version = "0.22.11"
+version = "0.22.4"
 dependencies = [
  "anyhow",
  "block2",
@@ -2158,7 +2157,7 @@ dependencies = [
 
 [[package]]
 name = "qmux"
-version = "0.8.6"
+version = "0.8.3"
 dependencies = [
  "bytes",
  "futures-util",

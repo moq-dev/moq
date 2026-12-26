@@ -11,6 +11,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `Error::TooLarge`, `Error::TooManyRenditions`, and `Error::TooManyIncludes`: reading or writing a catalog refuses one over 1 MiB of JSON, 256 video, audio, text, and thumbnail renditions, or 256 includes, and `catalog::Consumer` reads one snapshot per group.
 
+## [0.22.7](https://github.com/moq-dev/moq/compare/hang-v0.22.6...hang-v0.22.7) - 2026-12-26
+
+### Fixed
+
+- *(moq-hls)* limit catalogs, and what includes and playlists list
+
+## [0.22.6](https://github.com/moq-dev/moq/compare/hang-v0.22.5...hang-v0.22.6) - 2026-12-24
+
+### Other
+
+- updated the following local packages: moq-net, moq-json
+
+## [0.22.5](https://github.com/moq-dev/moq/compare/hang-v0.22.4...hang-v0.22.5) - 2026-12-24
+
+### Fixed
+
+- *(hang)* drop retired root archive section in Catalog<Extra> (backport #13281)
+
+## [0.22.4](https://github.com/moq-dev/moq/compare/hang-v0.22.3...hang-v0.22.4) - 2026-12-20
+
+### Added
+
+- Catalogs can describe audio rendition languages, CEA-608 captions and thumbnail previews.
+
+### Fixed
+
+- Reject invalid VP9 range flags and PCM metadata.
+
 ## [0.22.3](https://github.com/moq-dev/moq/compare/hang-v0.22.2...hang-v0.22.3) - 2026-12-13
 
 ### Other

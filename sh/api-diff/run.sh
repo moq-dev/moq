@@ -146,9 +146,6 @@ compare() {
 # Both sides resolve third-party packages to the versions in Cargo.lock wherever the release
 # allows them, so a dependency's own release never reads as a change to a crate built on it.
 #
-# Both sides resolve third-party packages to the versions in Cargo.lock wherever the release
-# allows them, so a dependency's own release never reads as a change to a crate built on it.
-#
 # A feature whose name starts with `_` is private, as cargo-semver-checks' own
 # feature heuristic has it, so a crate whose current or released version defines
 # one is documented alone on both sides without it (sh/api-diff/isolated.py): in the shared

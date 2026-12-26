@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `MoqTokens::watch` and `MoqTokenWatch` expose a snapshot and change wait ([#11911](https://github.com/moq-dev/moq/pull/11911)).
+- `MoqTokenWatch::read` and `MoqGrantConsumer::read` read a snapshot and establish the change baseline.
+- `MoqSession::consume_broadcast` is available to bindings ([#11130](https://github.com/moq-dev/moq/pull/11130)).
+
+- `MoqAudioConsumer::sample_rate` and `channels` report the decoded PCM rate and channel count as soon as the subscription opens.
+- `MoqFill::floor` names the oldest group that may answer a reader's time start, so a handler with an index answers it with the group containing the time through `accept`; the Python, Swift, and Go wrappers expose it as `Fill.floor` / `Fill.Floor`.
+
+### Changed
+
+- `MoqVideoProducer::write` closes the encoder of a rung with a `lower` rendition while nobody watches it, and reopens it on a keyframe for the next viewer, as it already did without one ([#12782](https://github.com/moq-dev/moq/issues/12782)).
+- `MoqTrackRequests::requested_fill` no longer returns `None` when its track closes: the handler goes on serving the groups below where the track ended until the broadcast closes, or until a reader still on the track renews it. Call `cancel` to stop it sooner.
+
 ## [0.22.11](https://github.com/moq-dev/moq/compare/moq-ffi-v0.22.10...moq-ffi-v0.22.11) - 2026-12-26
 
 ### Fixed
@@ -57,7 +71,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `MoqVideoProducer::write` closes the encoder of a rung with a `lower` rendition while nobody watches it, and reopens it on a keyframe for the next viewer, as it already did without one ([#12782](https://github.com/moq-dev/moq/issues/12782)).
 - `MoqTrackRequests::requested_fill` no longer returns `None` when its track closes: the handler goes on serving the groups below where the track ended until the broadcast closes, or until a reader still on the track renews it. Call `cancel` to stop it sooner.
 
 ## [0.22.4](https://github.com/moq-dev/moq/compare/moq-ffi-v0.22.3...moq-ffi-v0.22.4) - 2026-12-13

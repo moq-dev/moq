@@ -21,6 +21,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An offer over 256 media sections, counting ones the answer refuses, or 400 candidate lines is refused before it is parsed.
 - WHEP and WHIP-push egress plays the best reachable catalog rendition: one whose referenced broadcast is refused, unannounced or offline, or whose track fails or ends, yields to the next at once, and a better one coming online takes the line at a keyframe.
 
+## [0.22.11](https://github.com/moq-dev/moq/compare/moq-webrtc-v0.22.10...moq-webrtc-v0.22.11) - 2026-12-26
+
+### Fixed
+
+- *(moq-hls)* limit catalogs, and what includes and playlists list
+
+## [0.22.10](https://github.com/moq-dev/moq/compare/moq-webrtc-v0.22.9...moq-webrtc-v0.22.10) - 2026-12-25
+
+### Other
+
+- updated the following local packages: moq-mux
+
+## [0.22.9](https://github.com/moq-dev/moq/compare/moq-webrtc-v0.22.8...moq-webrtc-v0.22.9) - 2026-12-24
+
+### Other
+
+- updated the following local packages: moq-net, moq-tokio, hang, moq-mux
+
+## [0.22.8](https://github.com/moq-dev/moq/compare/moq-webrtc-v0.22.7...moq-webrtc-v0.22.8) - 2026-12-24
+
+### Other
+
+- updated the following local packages: kio, moq-net, hang, moq-mux, moq-crypto, kuic-sock, moq-tokio, kongest
+
+## [0.22.7](https://github.com/moq-dev/moq/compare/moq-webrtc-v0.22.6...moq-webrtc-v0.22.7) - 2026-12-22
+
+### Other
+
+- updated the following local packages: moq-mux
+
+## [0.22.6](https://github.com/moq-dev/moq/compare/moq-webrtc-v0.22.5...moq-webrtc-v0.22.6) - 2026-12-22
+
+### Other
+
+- updated the following local packages: moq-mux
+
+## [0.22.5](https://github.com/moq-dev/moq/compare/moq-webrtc-v0.22.4...moq-webrtc-v0.22.5) - 2026-12-20
+
+### Added
+
+- Negotiate DTLS 1.3, pace WHEP media and retransmissions per viewer, and report WHIP and WHEP wire bytes.
+
+### Fixed
+
+- Complete ICE answers for FFmpeg WHIP clients and finish ingests on clean peer close.
+- Follow publisher replacements on a shared RTP timeline and reply from the address reached on wildcard sockets.
+
 ## [0.22.4](https://github.com/moq-dev/moq/compare/moq-webrtc-v0.22.3...moq-webrtc-v0.22.4) - 2026-12-13
 
 ### Other

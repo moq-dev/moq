@@ -32,7 +32,7 @@ mod bandwidth_probe;
 use bandwidth_probe::BandwidthProbe;
 
 mod cid_state;
-use cid_state::{CidState, Cids, Retirement};
+use cid_state::{CidState, Cids};
 
 mod cids;
 mod close;

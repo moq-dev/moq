@@ -84,11 +84,6 @@ pub fn parse_offer(body: &str, lines: Lines) -> Result<Offer> {
 	if offered == 0 {
 		return Err(Error::InvalidSdp("the offer has no audio or video section".into()));
 	}
-	if offered > MAX_SECTIONS {
-		return Err(Error::InvalidSdp(format!(
-			"the offer has more than {MAX_SECTIONS} audio and video sections"
-		)));
-	}
 	let sdp = read_whole(&body, offered).map_err(Error::InvalidSdp)?;
 	if sdp.session.ice_lite() {
 		return Err(Error::InvalidSdp(

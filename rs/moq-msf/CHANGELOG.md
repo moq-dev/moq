@@ -14,6 +14,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Parsing and serializing refuse a `generatedAt`, `bitrate`, `mpeg2tsMuxRate`, `jitter`, or `delay` past 2^53 - 1, and an `mpeg2tsPcrPid` outside 1 to 8190.
 - Serializing a `Catalog` refuses one resolving to over 32 MiB of init data summed across tracks, as parsing already did.
 
+## [0.22.2](https://github.com/moq-dev/moq/compare/moq-msf-v0.22.1...moq-msf-v0.22.2) - 2026-12-26
+
+### Fixed
+
+- *(moq-hls)* limit catalogs, and what includes and playlists list
+
+## [0.22.1](https://github.com/moq-dev/moq/compare/moq-msf-v0.22.0...moq-msf-v0.22.1) - 2026-12-20
+
+### Added
+
+- `Track::max_group_duration` carries the catalog's `maxGroupDuration` in milliseconds.
+
+### Fixed
+
+- Reject extensions that duplicate a reserved catalog root member during serialization.
+
 ## [0.5.2](https://github.com/moq-dev/moq/compare/moq-msf-v0.5.1...moq-msf-v0.5.2) - 2026-11-23
 
 ### Fixed

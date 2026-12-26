@@ -7,30 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.22.6](https://github.com/moq-dev/moq/compare/moq-tokio-v0.22.5...moq-tokio-v0.22.6) - 2026-12-24
-
-### Fixed
-
-- fixup! fix(kuic): evict only paused streams over unread data, and drain paced streams (backport #13479)
-- *(kuic)* evict only paused streams over unread data, and drain paced streams (backport #13479)
-
-### Other
-
-- Merge remote-tracking branch 'origin/release' into t3/backport-release-fixes
-
-## [0.22.5](https://github.com/moq-dev/moq/compare/moq-tokio-v0.22.4...moq-tokio-v0.22.5) - 2026-12-24
-
-### Fixed
-
-- fixup! fix(quic): bound a public listener's handshakes, with a Retry past the bound (backport #12830)
-- *(net,tokio,uring)* bound WebTransport stream sorting and end a session the peer closed (backport #13203)
-- *(kuic)* make connection phases move only forward (backport #13206)
-- *(auth)* judge a client certificate chain once, at the handshake (backport #13205)
-- *(quic)* bound a public listener's handshakes, with a Retry past the bound (backport #12830)
-- *(tokio)* settle a session on every complete WebTransport capsule (backport #13252)
-
-## [0.22.4](https://github.com/moq-dev/moq/compare/moq-tokio-v0.22.3...moq-tokio-v0.22.4) - 2026-12-20
-
 ### Added
 
 - `Client::rebind` moves a client's live QUIC sessions, and its later dials, to a new local address without a redial. Call it when the device changes networks.
@@ -78,6 +54,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Log` no longer drops a log line when `RUST_LOG` raises one target above the default level. A `log`-crate dependency asking whether debug was on, as the RTSP client does for each packet, could cost the thread its next line.
 - `Log` writes each event to stderr as exactly one line. A `\n` or `\r` in a message, field, or span field, such as a peer's broadcast path or reason phrase, is now escaped instead of starting a forged log line.
 - `mdns::Config::advertise` no longer fails because the process was paused for 5 seconds during startup, as by `SIGSTOP`, a VM pause, or a suspend. A pause now costs at most half a second of the wait.
+
+## [0.22.6](https://github.com/moq-dev/moq/compare/moq-tokio-v0.22.5...moq-tokio-v0.22.6) - 2026-12-24
+
+### Fixed
+
+- fixup! fix(kuic): evict only paused streams over unread data, and drain paced streams (backport #13479)
+- *(kuic)* evict only paused streams over unread data, and drain paced streams (backport #13479)
+
+### Other
+
+- Merge remote-tracking branch 'origin/release' into t3/backport-release-fixes
+
+## [0.22.5](https://github.com/moq-dev/moq/compare/moq-tokio-v0.22.4...moq-tokio-v0.22.5) - 2026-12-24
+
+### Fixed
+
+- fixup! fix(quic): bound a public listener's handshakes, with a Retry past the bound (backport #12830)
+- *(net,tokio,uring)* bound WebTransport stream sorting and end a session the peer closed (backport #13203)
+- *(kuic)* make connection phases move only forward (backport #13206)
+- *(auth)* judge a client certificate chain once, at the handshake (backport #13205)
+- *(quic)* bound a public listener's handshakes, with a Retry past the bound (backport #12830)
+- *(tokio)* settle a session on every complete WebTransport capsule (backport #13252)
+
+## [0.22.4](https://github.com/moq-dev/moq/compare/moq-tokio-v0.22.3...moq-tokio-v0.22.4) - 2026-12-20
+
+### Added
+
+- Congestion control per connection: `server::Request::with_congestion` switches an accepted QUIC connection's controller before SETUP is answered, `Client::with_congestion` picks the controller every QUIC dial of that client starts on, and `quic::CongestionControl::custom` builds an application's own controller from a closure, which can capture per-session state.
+- A QUIC session offers moq-net a probe target according to the controller running it when the session starts, not the one its handshake started with.
+
+- `Connecting::drain` and `Connecting::hold`, so a connection still on its first dial drains as `Connection::drain` does: a session published before the drain gets a GOAWAY, and a dial still running stops.
+- `server::Request::link`, the session's `server::Link`.
+- `server::Request::without_publisher` and `without_subscriber` clear an origin the server config set, as `moq_net::server::Handshake` does.
+
+- `tls::Listen::resolver` is consulted first on every handshake, and when it returns `None` the certificates from `cert`/`key`, `generate`, and `identity` answer by SNI as usual, so an embedder that obtains some certificates itself, such as from an ACME CA, keeps a file or generated fallback. A resolver alone is enough; fingerprints cover only the loaded certificates.
+
+- `tls::Listen::configured` is public, so a listener given a shared `tls::Serve` can refuse other `listen.tls` settings.
+
+- `Connection::peer_identity`, the server certificate chain the live session's TLS dial (QUIC, WebTransport, `tls://`, or `wss://`) verified against `tls::Connect`'s trust, tracing `lineage()` to the custom root it verified against. `None` off TLS, with `insecure`, and for an `http://` dial that pinned a fingerprint fetched over plaintext. `tls::Connect::peer` builds the same identity for a dialer outside MoQ.
+
+### Changed
+
+- Dedicated `tls://` listeners now report the negotiated ALPN in `Request::link().alpn`. Plain `tcp://` still reports `None`.
+- `Client::close` closes every QUIC endpoint when called, and the returned future only waits for the closes to go out, so the client's close stands over the cancel of a session dropped just before it.
+- `tls::Listen::server_config` builds through `load()`, so its certificate files reload in place like the QUIC listener's, each call starts a reload watcher that can fail with `Error::Watch`, and client roots always disable session resumption.
+- A listener with no loaded certificate logs a handshake its resolver declines at debug instead of warning.
+- `connect::Target`'s `Debug` omits userinfo, queries, and paths from dial URLs except for Unix socket paths, which identify the socket.
+- The `jemalloc` feature uses tikv-jemallocator 0.8. A binary that depends on `tikv-jemallocator` itself must move to 0.8 too, since both majors link `jemalloc`; or install `moq_tokio::jemalloc::Allocator` instead.
+
+### Deprecated
+
+- `server::Request::remote_addr`, `local_addr`, `server_name`, and `alpn`: read `link().remote`, `link().local`, `link().server_name`, and `link().alpn` instead.
+- `Client::new` and `Server::new`; build them with `client::Config::init` and `server::Config::init`.
+- `tls::Serve::resolver` and `tls::Error::ConflictingResolver`: set `tls::Listen::resolver` and call `load()` instead, which layers the resolver over any other certificate source rather than refusing them.
 
 ## [0.22.3](https://github.com/moq-dev/moq/compare/moq-tokio-v0.22.2...moq-tokio-v0.22.3) - 2026-12-13
 

@@ -11,6 +11,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `Session::pacer` exposes independent live send and receive limits on byte streams and WebSockets.
 
+## [0.8.6](https://github.com/moq-dev/moq/compare/qmux-v0.8.5...qmux-v0.8.6) - 2026-12-24
+
+### Other
+
+- updated the following local packages: moq-net, kuic
+
+## [0.8.5](https://github.com/moq-dev/moq/compare/qmux-v0.8.4...qmux-v0.8.5) - 2026-12-24
+
+### Other
+
+- updated the following local packages: kio, moq-net, moq-crypto, kuic
+
+## [0.8.4](https://github.com/moq-dev/moq/compare/qmux-v0.8.3...qmux-v0.8.4) - 2026-12-20
+
+### Fixed
+
+- Send FIN on macOS after a TCP peer closes its sending side.
+- Reject subprotocols that end in a dot.
+
 ## [0.8.3](https://github.com/moq-dev/moq/compare/qmux-v0.8.2...qmux-v0.8.3) - 2026-12-13
 
 ### Other
