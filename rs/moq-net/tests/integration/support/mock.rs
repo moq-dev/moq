@@ -46,6 +46,8 @@ struct Line {
 	arrivals: Mutex<VecDeque<Instant>>,
 	/// When the reset reaches the reader.
 	reset: Mutex<Option<Instant>>,
+	/// Whether this side finished or reset the stream, retained after the peer reads it.
+	ended: AtomicBool,
 	/// The send order last set, for [`MockSession::release_unis_by_priority`].
 	priority: AtomicI64,
 	/// Opened while its opener held streams back.
@@ -298,7 +300,7 @@ impl Link {
 /// An outgoing bidi becomes identifiable at its first successful write.
 enum Bidi {
 	New(Arc<History>),
-	Started(Arc<History>, u8),
+	Started(Arc<History>, u8, Option<usize>),
 }
 
 /// Every byte written on one stream, shared with the session that opened it.
@@ -308,6 +310,7 @@ type WriteLog = Arc<Mutex<Vec<u8>>>;
 pub struct MockSendStream {
 	inner: memory::SendStream,
 	line: Arc<Line>,
+	peer: Option<Arc<Line>>,
 	conn: Arc<Conn>,
 	pipe: Arc<Pipe>,
 	/// Waits for the session close while FIN acknowledgements are held.
@@ -345,6 +348,27 @@ pub struct MockSendStream {
 }
 
 impl MockSendStream {
+	fn record_reset(&self, code: u32) {
+		self.resets.lock().unwrap().push(code);
+		if code == moq_net::StreamError::Cancel.to_code()
+			&& self
+				.peer
+				.as_ref()
+				.is_none_or(|peer| !peer.ended.load(Ordering::Relaxed))
+			&& let Some(Bidi::Started(history, _, Some(index))) = &self.bidi
+		{
+			let mut sent = history.sent.lock().unwrap();
+			sent[*index].1 = Some(sent.len());
+		}
+	}
+
+	fn record_end(&self) {
+		if let Some(Bidi::Started(history, _, Some(index))) = &self.bidi {
+			let mut sent = history.sent.lock().unwrap();
+			sent[*index].2 = Some(sent.len());
+		}
+	}
+
 	/// What to say ahead of the write at hand, once, on a stream already under way.
 	fn interjected(&self) -> Option<Vec<u8>> {
 		let mut interjected = self.interjected.lock().unwrap();
@@ -372,7 +396,13 @@ impl MockSendStream {
 			if let Some(Bidi::New(history)) = &self.bidi {
 				let kind = lite_kind(&self.session, first.expect("non-empty write"));
 				history.opened.lock().push(kind);
-				self.bidi = Some(Bidi::Started(history.clone(), kind));
+				let index = self.log.as_ref().map(|log| {
+					let mut sent = history.sent.lock().unwrap();
+					let index = sent.len();
+					sent.push((log.clone(), None, None));
+					index
+				});
+				self.bidi = Some(Bidi::Started(history.clone(), kind, index));
 			}
 			let mut arrival = self.conn.lands(self.pipe.departs(size));
 			if self.line.uni {
@@ -491,6 +521,8 @@ impl poll::SendStream for MockSendStream {
 		self.inner.finish()?;
 		self.done = true;
 		self.finished = true;
+		self.line.ended.store(true, Ordering::Relaxed);
+		self.record_end();
 		let arrival = self.conn.lands(self.pipe.departs(0));
 		self.line.arrivals.lock().unwrap().push_back(arrival);
 		self.conn.finishes.fetch_add(1, Ordering::Relaxed);
@@ -501,7 +533,9 @@ impl poll::SendStream for MockSendStream {
 		self.pipe.forget(&self.line);
 		if !self.done {
 			self.done = true;
-			self.resets.lock().unwrap().push(code);
+			self.record_reset(code);
+			self.line.ended.store(true, Ordering::Relaxed);
+			self.record_end();
 			*self.line.reset.lock().unwrap() = Some(self.conn.arrival());
 			self.inner.reset(code);
 		}
@@ -510,7 +544,9 @@ impl poll::SendStream for MockSendStream {
 	fn reset_at(&mut self, offset: &u64, code: u32) {
 		if !self.done {
 			self.done = true;
-			self.resets.lock().unwrap().push(code);
+			self.record_reset(code);
+			self.line.ended.store(true, Ordering::Relaxed);
+			self.record_end();
 			*self.line.reset.lock().unwrap() = Some(self.conn.arrival());
 			self.inner.reset_at(offset, code);
 		}
@@ -530,11 +566,13 @@ impl poll::SendStream for MockSendStream {
 impl Drop for MockSendStream {
 	fn drop(&mut self) {
 		self.pipe.forget(&self.line);
-		if let Some(Bidi::Started(history, kind)) = &self.bidi {
+		if let Some(Bidi::Started(history, kind, _)) = &self.bidi {
 			history.retired.lock().push(*kind);
 		}
 		// A withheld FIN goes out when the stream does, as a peer that only finishes on teardown.
 		if self.withheld && poll::SendStream::finish(&mut self.inner).is_ok() {
+			self.line.ended.store(true, Ordering::Relaxed);
+			self.record_end();
 			self.line.arrivals.lock().unwrap().push_back(self.conn.arrival());
 		}
 	}
@@ -717,11 +755,24 @@ impl Drop for MockChunks {
 /// The stream reset codes one side has sent.
 type Resets = Arc<Mutex<Vec<u32>>>;
 
+/// Positions in one opener's recorded first writes. A CANCEL at position n
+/// precedes the write at n, since exactly n streams had started at cancellation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct BidiSpan {
+	pub start: usize,
+	pub cancelled: Option<usize>,
+	pub ended: Option<usize>,
+}
+
 /// Stream types in first-write and sender-drop order.
+type Sent = (WriteLog, Option<usize>, Option<usize>);
+
 #[derive(Default)]
 struct History {
 	opened: kio::Shared<Vec<u8>>,
 	retired: kio::Shared<Vec<u8>>,
+	/// Recorded requests in first-write order, with how many had started at each CANCEL.
+	sent: Mutex<Vec<Sent>>,
 }
 
 /// One side's knobs.
@@ -805,11 +856,12 @@ pub struct MockSession {
 }
 
 impl MockSession {
-	fn send(&self, inner: memory::SendStream, line: Arc<Line>) -> MockSendStream {
+	fn send(&self, inner: memory::SendStream, line: Arc<Line>, peer: Option<Arc<Line>>) -> MockSendStream {
 		MockSendStream {
 			inner,
 			log: line.log.clone(),
 			line,
+			peer,
 			conn: self.side.conn.clone(),
 			pipe: self.side.pipe.clone(),
 			session: self.inner.clone(),
@@ -850,7 +902,10 @@ impl poll::Session for MockSession {
 	fn poll_accept_bi(&self, waiter: &kio::Waiter) -> Poll<Result<(Self::SendStream, Self::RecvStream), Self::Error>> {
 		let err = self.side.inc.route(&self.inner, waiter);
 		if let Poll::Ready(Ok(((send, back), (recv, forward)))) = self.side.inc.ready_bi.poll_pop(waiter) {
-			return Poll::Ready(Ok((self.send(send, back), self.recv(recv, forward))));
+			return Poll::Ready(Ok((
+				self.send(send, back, Some(forward.clone())),
+				self.recv(recv, forward),
+			)));
 		}
 		err.map_or(Poll::Pending, |err| Poll::Ready(Err(err)))
 	}
@@ -885,7 +940,7 @@ impl poll::Session for MockSession {
 		lines.push_back([forward.clone(), back.clone()]);
 		drop(lines);
 
-		let mut send = self.send(send, forward);
+		let mut send = self.send(send, forward, Some(back.clone()));
 		poll::SendStream::set_priority(&mut send, options.priority);
 		send.withhold_fin = Some(self.side.withhold_bidi_fins.clone());
 		if !self.side.conn.skip_history.load(Ordering::Relaxed) {
@@ -915,7 +970,7 @@ impl poll::Session for MockSession {
 		lines.push_back(line.clone());
 		drop(lines);
 
-		let mut send = self.send(send, line);
+		let mut send = self.send(send, line, None);
 		poll::SendStream::set_priority(&mut send, options.priority);
 		send.ack = send.line.held;
 		send.cuts = Some(self.side.cuts.clone());
@@ -1361,6 +1416,31 @@ impl MockSession {
 		let logs = self.side.bidi_writes.lock().unwrap();
 		let sent = logs.iter().flatten().map(|[sent, _]| sent.clone()).collect::<Vec<_>>();
 		self.writes(&sent, kind)
+	}
+
+	/// Only a CANCEL by the opener ends a span, even if the writer has gone away.
+	pub fn bidi_spans(&self, kind: u8) -> Vec<(Vec<u8>, BidiSpan)> {
+		self.side
+			.history
+			.sent
+			.lock()
+			.unwrap()
+			.iter()
+			.enumerate()
+			.filter_map(|(start, (log, cancelled, ended))| {
+				let bytes = log.lock().unwrap();
+				self.is_kind(&bytes, kind).then(|| {
+					(
+						bytes[1..].to_vec(),
+						BidiSpan {
+							start,
+							cancelled: *cancelled,
+							ended: *ended,
+						},
+					)
+				})
+			})
+			.collect()
 	}
 
 	/// What the peer wrote back on each stream [`Self::bidi_writes`] counts.
