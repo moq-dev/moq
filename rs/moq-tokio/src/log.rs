@@ -36,8 +36,24 @@ type Filter = tracing_subscriber::EnvFilter;
 #[cfg(not(feature = "env-filter"))]
 type Filter = tracing_subscriber::filter::Targets;
 
-/// The registry under [`Log`]'s filter and [`hides_camera_urls`].
-type Filtered = Layered<FilterFn, Layered<Filter, Registry>>;
+/// The registry under [`Log`]'s filter, or a layer holding it, and [`hides_camera_urls`].
+type Filtered<F = Filter> = Layered<FilterFn, Layered<F, Registry>>;
+
+/// Changes the level of the subscriber [`Log::init_handle`] installed.
+///
+/// Dropping it leaves the subscriber logging at its last level.
+#[derive(Debug)]
+pub struct LogHandle(tracing_subscriber::reload::Handle<Filter, Registry>);
+
+impl LogHandle {
+	/// Log at `level` and below from now on. `RUST_LOG` still overrides it, as for [`Log::init`].
+	pub fn set_level(&self, level: Level) -> crate::Result<()> {
+		let filter = Log::new(level).filter(std::env::var("RUST_LOG").ok().as_deref())?;
+		self.0
+			.reload(filter)
+			.map_err(|e| crate::Error::SetSubscriber(e.to_string()))
+	}
+}
 
 impl Default for Log {
 	fn default() -> Self {
@@ -84,24 +100,27 @@ impl Log {
 		tracing::subscriber::set_global_default(self.process()?).map_err(|e| crate::Error::SetSubscriber(e.to_string()))
 	}
 
+	/// [`init`](Self::init), returning a handle that changes the level while the process runs.
+	///
+	/// Events the filter can't rule out up front take a read lock, so prefer `init` when the level is fixed.
+	///
+	/// 0.23 removes this: [`init`](Self::init) returns the handle instead.
+	pub fn init_handle(&self) -> crate::Result<LogHandle> {
+		let filter = self.filter(std::env::var("RUST_LOG").ok().as_deref())?;
+		let (filter, handle) = tracing_subscriber::reload::Layer::new(filter);
+		subscriber(filter, process_output()?)
+			.try_init()
+			.map_err(|e| crate::Error::SetSubscriber(e.to_string()))?;
+
+		Ok(LogHandle(handle))
+	}
+
 	/// The subscriber for this process: its `RUST_LOG`, logging to stderr or logcat.
 	fn process(&self) -> crate::Result<impl tracing::Subscriber + Send + Sync + use<>> {
-		let rust_log = std::env::var("RUST_LOG").ok();
-
-		// On Android, route logs to logcat so they can be inspected via ADB/Android Studio.
-		// Everywhere else, format to stderr.
-		#[cfg(target_os = "android")]
-		let output = tracing_android::layer("MoQNative").map_err(|e| crate::Error::Logcat(std::sync::Arc::new(e)))?;
-		#[cfg(not(target_os = "android"))]
-		let output = output(std::io::stderr);
-
-		self.subscriber(rust_log.as_deref(), output)
+		self.subscriber(std::env::var("RUST_LOG").ok().as_deref(), process_output()?)
 	}
 
 	/// What [`init`](Self::init) installs for a `RUST_LOG` value, logging through `output`.
-	///
-	/// The filter covers the whole subscriber rather than sitting on `output` with `with_filter`:
-	/// there, a `log::log_enabled!` it refuses also drops the thread's next event.
 	fn subscriber<L>(
 		&self,
 		rust_log: Option<&str>,
@@ -110,19 +129,36 @@ impl Log {
 	where
 		L: tracing_subscriber::Layer<Filtered> + Send + Sync,
 	{
-		Ok(tracing_subscriber::registry()
-			.with(self.filter(rust_log)?)
-			.with(FilterFn::new(hides_camera_urls as fn(&tracing::Metadata<'_>) -> bool))
-			.with(output))
+		Ok(subscriber(self.filter(rust_log)?, output))
 	}
 
 	/// `RUST_LOG`, else the configured level, under [`CAPS`].
 	#[cfg(feature = "env-filter")]
 	fn filter(&self, rust_log: Option<&str>) -> crate::Result<Filter> {
+		use tracing_subscriber::filter::Targets;
+
+		let rust_log = rust_log.unwrap_or_default();
 		let mut filter = tracing_subscriber::EnvFilter::builder()
 			.with_default_directive(self.level().into())
-			.parse_lossy(rust_log.unwrap_or_default());
-		for (target, level) in CAPS {
+			.parse_lossy(rust_log);
+		// What applies to a target whatever its spans and fields, to cap. Like `parse_lossy`, skip
+		// what does not parse, and take the level only when nothing is left.
+		let directives: Vec<&str> = rust_log
+			.split(',')
+			.filter(|directive| {
+				!directive.is_empty() && directive.parse::<tracing_subscriber::filter::Directive>().is_ok()
+			})
+			.collect();
+		let targets = match directives.is_empty() {
+			true => Targets::new().with_default(self.level()),
+			false => directives
+				.into_iter()
+				.filter(|directive| !directive.contains(['[', '{']))
+				.collect::<Vec<_>>()
+				.join(",")
+				.parse()?,
+		};
+		for (target, level) in caps(&targets) {
 			filter = filter.add_directive(format!("{target}={level}").parse()?);
 		}
 		Ok(filter)
@@ -135,10 +171,39 @@ impl Log {
 	}
 }
 
+/// The registry under `filter`, a [`Filter`] or a layer holding one, logging through `output`.
+///
+/// The filter covers the whole subscriber rather than sitting on `output` with `with_filter`:
+/// there, a `log::log_enabled!` it refuses also drops the thread's next event.
+fn subscriber<F, L>(filter: F, output: L) -> impl tracing::Subscriber + Send + Sync + use<F, L>
+where
+	F: tracing_subscriber::Layer<Registry> + Send + Sync,
+	L: tracing_subscriber::Layer<Filtered<F>> + Send + Sync,
+{
+	tracing_subscriber::registry()
+		.with(filter)
+		.with(FilterFn::new(hides_camera_urls as fn(&tracing::Metadata<'_>) -> bool))
+		.with(output)
+}
+
+/// Where this process logs: logcat on Android, so ADB and Android Studio show it, else stderr.
+fn process_output<F>() -> crate::Result<impl tracing_subscriber::Layer<Filtered<F>> + Send + Sync + use<F>>
+where
+	F: tracing_subscriber::Layer<Registry> + Send + Sync,
+{
+	#[cfg(target_os = "android")]
+	let output = tracing_android::layer("MoQNative").map_err(|e| crate::Error::Logcat(std::sync::Arc::new(e)))?;
+	#[cfg(not(target_os = "android"))]
+	let output = output(std::io::stderr);
+
+	Ok(output)
+}
+
 /// The `fmt` layer [`Log::init`] logs through, writing to `writer`.
 #[cfg(any(not(target_os = "android"), test))]
-fn output<W>(writer: W) -> fmt::Layer<Filtered, EscapedFields, OneLine, W>
+fn output<S, W>(writer: W) -> fmt::Layer<S, EscapedFields, OneLine, W>
 where
+	S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
 	W: for<'writer> fmt::MakeWriter<'writer> + 'static,
 {
 	fmt::layer()
@@ -292,12 +357,24 @@ fn targets(rust_log: Option<&str>, level: LevelFilter) -> crate::Result<tracing_
 		true => Targets::new().with_default(level),
 		false => directives.join(",").parse::<Targets>()?,
 	};
-	Ok(CAPS
+	let caps = caps(&targets);
+	Ok(caps
 		.into_iter()
 		.fold(targets, |targets, (target, level)| targets.with_target(target, level)))
 }
 
-/// Levels for noisy targets that apply whatever the configured level or `RUST_LOG` says.
+/// [`CAPS`], each lowered to the level `targets` already gives it, so a cap never turns one up.
+fn caps(targets: &tracing_subscriber::filter::Targets) -> [(&'static str, LevelFilter); CAPS.len()] {
+	CAPS.map(|(target, cap)| {
+		let level = [Level::TRACE, Level::DEBUG, Level::INFO, Level::WARN, Level::ERROR]
+			.into_iter()
+			.find(|level| *level <= cap && targets.would_enable(target, level))
+			.map_or(LevelFilter::OFF, LevelFilter::from_level);
+		(target, level)
+	})
+}
+
+/// The most that noisy targets log, whatever the configured level or `RUST_LOG` says.
 const CAPS: [(&str, LevelFilter); 9] = [
 	("h2", LevelFilter::WARN),
 	// `kuic::`, not `kuic`: targets match by prefix, and `kuic` would also cap `kuic_sock`.

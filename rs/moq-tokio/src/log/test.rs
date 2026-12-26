@@ -32,6 +32,35 @@ fn targets_take_rust_log_over_the_level() {
 	assert!(!filter.would_enable("kuic", &tracing::Level::DEBUG));
 }
 
+/// Through the whole subscriber, so it covers whichever filter this build has.
+#[test]
+fn a_cap_never_turns_a_target_up() {
+	let logged = |level, rust_log| {
+		let written = Output::default();
+		let writer = written.clone();
+		let layer = output(move || writer.clone()).with_ansi(false);
+		let _guard = Log::new(level).subscriber(rust_log, layer).unwrap().set_default();
+		tracing::error!(target: "rustls", "at error");
+		tracing::warn!(target: "rustls", "at warn");
+		tracing::info!(target: "rustls", "at info");
+		tracing::debug!(target: "rustls", "at debug");
+		let written = written.take();
+		["error", "warn", "info", "debug"].map(|level| written.contains(&format!("at {level}")))
+	};
+	use tracing::Level;
+	assert_eq!(logged(Level::DEBUG, None), [true, true, true, false]);
+	assert_eq!(logged(Level::WARN, None), [true, true, false, false]);
+	assert_eq!(logged(Level::ERROR, None), [true, false, false, false]);
+	assert_eq!(logged(Level::INFO, Some("off")), [false; 4]);
+	// Naming only another target logs nothing here.
+	assert_eq!(logged(Level::INFO, Some("moq_net=debug")), [false; 4]);
+	// A directive of its own still applies, up to the cap.
+	assert_eq!(
+		logged(Level::INFO, Some("error,rustls=debug")),
+		[true, true, true, false]
+	);
+}
+
 #[test]
 fn targets_refuse_what_they_cannot_apply() {
 	for rust_log in [

@@ -123,6 +123,8 @@ pub(crate) fn test_clock() -> Option<&'static kio::clock::Installed> {
 
 impl Runtime {
 	fn global(test_clock: bool) -> Self {
+		// Before any task can fail.
+		crate::log::init_default();
 		// Static values have no destructor. Act as the binding host in unit tests so even
 		// blocking workers that retired while idle are joined before TSan checks for leaks.
 		#[cfg(all(test, unix))]

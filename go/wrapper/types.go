@@ -127,7 +127,9 @@ func IdleTimeoutDefaults() IdleTimeouts {
 	return ffi.MoqIdleTimeoutDefaults()
 }
 
-// LogLevel configures the native tracing log level (e.g. "info", "debug").
+// LogLevel sets the native log level (e.g. "info", "debug"), once per process.
+// Errors are logged until it is called. Logs go to stderr, and the RUST_LOG
+// environment variable overrides the level: RUST_LOG=off logs nothing.
 func LogLevel(level string) error {
 	return ffi.MoqLogLevel(level)
 }
