@@ -194,6 +194,8 @@ available when an application needs a different pipeline.
 
 The `<moq-watch-ui>` element automatically discovers the nested `<moq-watch>` element and wires up reactive controls.
 
+The player's corners are rounded by default. Set `border-radius` on the element to change them, such as `moq-watch-ui { border-radius: 0; }`. Fullscreen is always square.
+
 ## Features
 
 - **WebCodecs decoding**: Hardware-accelerated video and audio decoding

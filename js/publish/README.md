@@ -189,6 +189,8 @@ underlying producer, and advertise them with `broadcast.catalog.mutate(...)`.
 
 The `<moq-publish-ui>` element automatically discovers the nested `<moq-publish>` element and wires up reactive controls.
 
+The player's corners are rounded by default. Set `border-radius` on the element to change them, such as `moq-publish-ui { border-radius: 0; }`. Fullscreen is always square.
+
 ## Features
 
 - **Camera & microphone**: Capture from user devices

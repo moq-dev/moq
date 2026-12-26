@@ -8,6 +8,7 @@
 	},
 	"exports": {
 		"./test": "./globals.test-util.ts",
+		"./css.test": "./css.test-util.ts",
 		"./vite-plugin-worklet": "./vite-plugin-worklet.ts",
 		"./vite-plugin-libav": "./vite-plugin-libav.ts",
 		"./media.test": "./media.test-util.ts"
