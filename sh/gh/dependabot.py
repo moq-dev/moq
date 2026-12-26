@@ -177,7 +177,7 @@ def handoff_message(pr_number: str, pr_head: str, pr_url: str, workflow_paths: t
     return (
         f"Writer handoff required: PR #{pr_number} ({pr_head}) edits workflow files ({joined}); "
         "this job's token omits workflows permission, so automatic landing is skipped. "
-        f"After review, a maintainer can run: quest merge {pr_url} --land {pr_head}"
+        f"After review, a maintainer can run: quest pr land {pr_url} {pr_head}"
     )
 
 

@@ -1869,14 +1869,19 @@ impl Reader {
 						}
 						break;
 					}
-					// Drained: the track ended as the copy did, which is not cleanly when
-					// its session went away short of the declared end.
+					// A parked subscription that reads to the end judges the result for
+					// its own range. A capped copy can run out before the track does, so
+					// its route still needs to report a delivery failure.
 					Poll::Ready(Ok(None)) => {
 						// Counted before the read, so a group landing during it is read again.
-						copy.done = Some(match copy.track.poll_complete(&kio::Waiter::noop()) {
-							Poll::Ready(end) => end.map(|()| arrivals),
-							Poll::Pending => Ok(arrivals),
-						});
+						let capped = groups.1.is_some() || copy.end().is_some() || self.window.end().is_some();
+						copy.done = Some(
+							if capped && let Poll::Ready(end) = copy.track.poll_complete(&kio::Waiter::noop()) {
+								end.map(|()| arrivals)
+							} else {
+								Ok(arrivals)
+							},
+						);
 						if matches!(copy.done, Some(Ok(_))) && copy.track.poll_arrived(arrivals, waiter).is_ready() {
 							copy.done = None;
 							late = true;

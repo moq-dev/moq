@@ -10913,6 +10913,113 @@ fn a_reclaimed_aborted_group_still_holds_the_end() {
 	}
 }
 
+/// The wire accounted for every group but one reset before the live join. Only
+/// readers starting past the reset drained, and a cut during a new fill wins even there.
+#[test]
+#[cfg(feature = "async")]
+fn a_received_end_settles_only_past_an_unfinished_group() {
+	let noop = kio::Waiter::noop();
+	for ordered in [false, true] {
+		for cut in [false, true] {
+			let mut producer = received_producer(None);
+			producer.anchored();
+			producer.proven();
+			producer.start_at(0).unwrap();
+			let track = producer.consume();
+			let mut early = producer.subscribe(replay().with_range(0..));
+			let first = framed(&producer, 0, 1);
+			assert!(matches!(early.poll_group(ordered, &noop), Poll::Ready(Ok(Some(g))) if g.start == 0));
+			first.abort();
+			let joined = framed(&producer, 1, 1);
+			let mut late = producer.subscribe(live_join());
+			for reader in [&mut early, &mut late] {
+				assert!(matches!(reader.poll_group(ordered, &noop), Poll::Ready(Ok(Some(g))) if g.start == 1));
+			}
+			joined.finish().unwrap();
+			// Watching on past the cache lifetime must not lose the clean end.
+			elapse(&producer, cache::DEFAULT_EXPIRY + Duration::from_secs(1));
+			framed(&producer, 2, 1).finish().unwrap();
+			assert!(track.peek_group(1).is_none());
+			for reader in [&mut early, &mut late] {
+				assert!(matches!(reader.poll_group(ordered, &noop), Poll::Ready(Ok(Some(g))) if g.start == 2));
+			}
+			producer.finish_at(Position::group(3)).unwrap();
+			producer.finish_shared().unwrap();
+			if cut {
+				producer.cut(Error::Timeout).unwrap();
+			} else {
+				producer.abort(Error::Timeout).unwrap();
+			}
+			assert!(matches!(track.poll_complete(&noop), Poll::Ready(Err(_))));
+			assert!(matches!(early.poll_group(ordered, &noop), Poll::Ready(Err(_))));
+			let end = late.poll_group(ordered, &noop);
+			if cut {
+				assert!(matches!(end, Poll::Ready(Err(_))));
+			} else {
+				assert!(matches!(end, Poll::Ready(Ok(None))));
+			}
+		}
+	}
+}
+
+/// A later reset resolved before the first. A viewer joining on the restored
+/// group drains whether the cache still holds the recovery at close or not.
+#[test]
+#[cfg(feature = "async")]
+fn a_live_join_at_a_recovered_group_drains() {
+	for expire in [false, true] {
+		let mut producer = received_producer(None);
+		producer.anchored();
+		producer.proven();
+		producer.start_at(0).unwrap();
+		let track = producer.consume();
+		framed(&producer, 0, 1).abort();
+		framed(&producer, 1, 1).abort();
+		framed(&producer, 1, 1).finish().unwrap();
+		let mut reader = producer.subscribe(live_join());
+		assert_eq!(reader.assert_group().start, 1);
+		if expire {
+			elapse(&producer, cache::DEFAULT_EXPIRY + Duration::from_secs(1));
+			framed(&producer, 2, 1).finish().unwrap();
+			assert!(track.peek_group(1).is_none());
+			assert_eq!(reader.assert_group().start, 2);
+		}
+		producer.finish_at(Position::group(if expire { 3 } else { 2 })).unwrap();
+		producer.finish_shared().unwrap();
+		producer.abort(Error::Timeout).unwrap();
+		let noop = kio::Waiter::noop();
+		assert!(matches!(track.poll_complete(&noop), Poll::Ready(Err(_))));
+		assert!(
+			matches!(reader.poll_recv_group(&noop), Poll::Ready(Ok(None))),
+			"expire={expire}"
+		);
+	}
+}
+
+/// A group header accounts for an arrival. The group still has to finish, even
+/// when the same copy lost a group before the join and delivered a newer one whole.
+#[test]
+#[cfg(feature = "async")]
+fn a_live_join_still_fails_on_an_open_group_in_its_range() {
+	let mut producer = received_producer(None);
+	producer.anchored();
+	producer.proven();
+	producer.start_at(0).unwrap();
+	framed(&producer, 0, 1).abort();
+	let _open = framed(&producer, 1, 1);
+	let mut reader = producer.subscribe(live_join());
+	assert_eq!(reader.assert_group().start, 1);
+	framed(&producer, 2, 1).finish().unwrap();
+	assert_eq!(reader.assert_group().start, 2);
+	producer.finish_at(Position::group(3)).unwrap();
+	producer.finish_shared().unwrap();
+	producer.abort(Error::Timeout).unwrap();
+	assert!(matches!(
+		reader.poll_recv_group(&kio::Waiter::noop()),
+		Poll::Ready(Err(_))
+	));
+}
+
 /// A reclaimed cut stops holding the end once its key resolves: a copy of it created again
 /// finishes, or it is skipped or dropped for good. The wait parked on the end wakes, the end
 /// settles clean, and a later track abort keeps it.

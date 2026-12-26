@@ -1,0 +1,29 @@
+# [M] Push and listen from browsers over kixel-00-wip
+
+## Goal
+
+A page can push a Track at a path and listen for the Tracks others push, over `kixel-00-wip`, as Rust programs do with [`moq_net::link::push`](/rs/moq-net/src/link/push.rs). A pushed Track reaches the one listener the relays pick, whether either end is a browser or a Rust program.
+
+Non-goals: `moq-lite` and IETF pushes, and one API over all three wires ([moq-publish.md](/quest/0.23/moq-publish.md)); a browser forwarding pushes for others.
+
+## Plan
+
+Decided 2026-12-26 (maintainer): ✅ split from [moq-publish.md](/quest/0.23/moq-publish.md) and kept in `0.23`, so browser push needs only the browser client and waits for neither `moq-lite-08-wip` nor the IETF bridge (rejected: moving the browser client and push to `0.22.x`; one PR for every wire).
+
+The wire and its semantics are settled in `drafts/draft-lcurley-kixel.md` ("MoQ Push") and `moq-publish.md`, and change nothing here.
+
+- Claim and watch `LISTEN` prefixes on the Route Stream and dispatch `0x30..=0x3F` streams in JS, under the `push` and `listen` prefixes `AUTH_OK` carries. Refuse a push or listen outside them before it reaches the wire.
+- Mirror the Rust API: a listener yields offers it accepts or refuses, a publisher waits for `PUBLISH_OK` before it opens a group, and either side sees the other leave. Groups and tracks come from `@moq/net`, so the service likely belongs there over `@kixel/net`, as it does in Rust.
+- Expose who publishes, if [publisher metadata](/quest/0.22.x/kixel-push-metadata.md) has landed.
+
+Tests: Rust to JS and JS to Rust through two relays; a refused Track sends no group bytes; live priority, order, and max delay changes; a listener leaving while a Track is open, and another taking over; and a push outside the grant. Run `just check` and `just test interop --all`.
+
+Public API: push and listen on the kixel link in JS. Wire: none.
+
+## Required
+
+- [Implement @kixel/net and @moq/net over kixel-00-wip in JS](/quest/0.23/kixel-net/js-kixel-net.md) - the browser client this adds a service to
+
+## Related
+
+- [Add N:1 anycast MoQ PUBLISH to moq-lite-08-wip and IETF moq-transport](/quest/0.23/moq-publish.md) - puts one session API over this and the other wires
