@@ -524,30 +524,40 @@ export class Encoder {
 		let budget = 0;
 		let previousBudget: number | undefined;
 		let resetForDrop = false;
+		let pendingDrop = false;
+		let discardThrough: number | undefined;
 		const backlog = () => sample?.peek()?.egress?.outstanding;
 		effect.watch(this.#live, (live) => {
 			if (!live) return;
 			const measured = sample?.peek()?.estimatedSendRate;
 			const outstanding = backlog();
-			const tooSlow = outstanding !== undefined && live.rate > 0 && outstanding * 8 > live.rate * 0.5;
-			if (resetForDrop && (!tooSlow || measured === undefined || live.rate >= measured)) resetForDrop = false;
-			if (
+			// Compare the connection queue with its measured path rate. The allocator grant is only
+			// this rendition's share and can change without an uplink drop.
+			const tooSlow =
+				outstanding !== undefined &&
 				measured !== undefined &&
+				measured > 0 &&
+				outstanding * 8 > measured * WINDOW;
+			if (live.rate === 0 && previousBudget !== undefined && previousBudget > 0 && tooSlow) pendingDrop = true;
+			if (resetForDrop && (!tooSlow || measured === undefined || live.rate >= measured)) resetForDrop = false;
+			const falling =
 				previousBudget !== undefined &&
 				live.rate < previousBudget &&
-				(previousBudget > 0 || live.rate > 0) &&
-				live.rate < measured &&
-				tooSlow &&
-				!resetForDrop
-			) {
+				previousBudget > 0 &&
+				measured !== undefined &&
+				live.rate < measured;
+			if (measured !== undefined && live.rate > 0 && tooSlow && (falling || pendingDrop) && !resetForDrop) {
 				// A lower grant means the uplink has dropped below the queued group. Abandon the page's
 				// copy so the transport resets its stream, and force the next frame to be a keyframe.
 				producer.reset();
 				quantizer?.control.reset();
 				overrun.level = 0;
+				discardThrough = lastEncoded;
 				this.#cut = true;
+				pendingDrop = false;
 				resetForDrop = true;
 			}
+			if (!tooSlow) pendingDrop = false;
 			previousBudget = live.rate;
 			budget = live.rate;
 		});
@@ -568,6 +578,13 @@ export class Encoder {
 		effect.spawn(async () => {
 			const encoder = new VideoEncoder({
 				output: (frame: EncodedVideoChunk) => {
+					// A reset abandons frames already accepted by WebCodecs. Their callbacks can still
+					// arrive after the replacement group has started, so neither publish nor account them.
+					if (discardThrough !== undefined && frame.timestamp <= discardThrough) {
+						quantizer?.control.output(frame.timestamp, frame.byteLength, frame.type === "key");
+						return;
+					}
+					discardThrough = undefined;
 					if (lastOutput !== undefined && frame.timestamp <= lastOutput) {
 						this.#abort(
 							new Error(`encoder reordered a frame at ${frame.timestamp}us behind ${lastOutput}us`),

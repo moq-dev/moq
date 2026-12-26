@@ -1850,11 +1850,15 @@ test("a traced uplink drop resets the queued video group before the slow link ca
 		// new link, so the page drops it before encoding the next keyframe.
 		const drop = { at: now(), estimatedSendRate: 2_000_000, egress: { delivered: 20_000, outstanding: 100_000 } };
 		sample.set(drop);
-		estimate.set(500_000);
+		estimate.set(0);
 		await settle();
 		await recording.send(200);
+		expect(reset).not.toHaveBeenCalled();
+		estimate.set(500_000);
+		await settle();
+		await recording.send(300);
 		expect(reset).toHaveBeenCalledTimes(1);
-		expect(recording.keys).toEqual([0, 200]);
+		expect(recording.keys).toEqual([0, 300]);
 	} finally {
 		encoder.close();
 		bandwidth.close();
