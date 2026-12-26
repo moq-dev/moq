@@ -377,9 +377,8 @@ test.each(["session", "front"] as const)(
 test.each([false, true])(
 	"fetch fanout: a moq-transport history copy outlives its last counted reader mid-fill, widened %p",
 	async (widened) => {
-		// Connected before the manual clock, under which this moq-transport handshake never settles.
-		const chain = await fanned(0, 2, "session", IETF_ALPN.DRAFT_22);
 		using clock = manual();
+		const chain = await fanned(0, 2, "session", IETF_ALPN.DRAFT_22);
 		// Created through the handler, which still produces the groups below them.
 		const requests = chain.track.requests();
 		for (let key = 4; key < 10; key++)

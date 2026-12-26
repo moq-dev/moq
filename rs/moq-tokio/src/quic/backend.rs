@@ -1450,5 +1450,8 @@ fn read_peers(path: &std::path::Path, own: &ServerId, bind: net::SocketAddr) -> 
 	Ok(map)
 }
 
+#[cfg(all(test, feature = "test-support"))]
+mod test;
+
 #[cfg(test)]
 mod test;

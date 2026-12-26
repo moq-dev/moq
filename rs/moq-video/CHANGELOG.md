@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.11](https://github.com/moq-dev/moq/compare/moq-video-v0.22.10...moq-video-v0.22.11) - 2026-12-26
+
+### Other
+
+- updated the following local packages: hang, moq-mux
+
+## [0.22.10](https://github.com/moq-dev/moq/compare/moq-video-v0.22.9...moq-video-v0.22.10) - 2026-12-25
+
+### Fixed
+
+- *(video)* copy the parameter sets the VideoToolbox decoder keeps
+
+## [0.22.9](https://github.com/moq-dev/moq/compare/moq-video-v0.22.8...moq-video-v0.22.9) - 2026-12-24
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.22.8](https://github.com/moq-dev/moq/compare/moq-video-v0.22.7...moq-video-v0.22.8) - 2026-12-24
+
+### Other
+
+- updated the following local packages: kio, moq-net, hang, moq-mux
+
+## [0.22.7](https://github.com/moq-dev/moq/compare/moq-video-v0.22.6...moq-video-v0.22.7) - 2026-12-22
+
+### Other
+
+- updated the following local packages: moq-mux
+
+## [0.22.6](https://github.com/moq-dev/moq/compare/moq-video-v0.22.5...moq-video-v0.22.6) - 2026-12-22
+
+### Other
+
+- updated the following local packages: moq-mux
+
+## [0.22.5](https://github.com/moq-dev/moq/compare/moq-video-v0.22.4...moq-video-v0.22.5) - 2026-12-20
+
 ### Fixed
 
 - The `kodecs-h264` decoder returns at most one picture per access unit and stops decoding one once a second picture comes out of it, counting each extra that comes out as lost. It used to queue every picture, so a publisher could make a viewer hold hundreds of full-size pictures with one frame of a few kilobytes ([#14160](https://github.com/moq-dev/moq/issues/14160)).

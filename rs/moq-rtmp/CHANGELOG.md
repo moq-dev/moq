@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.11](https://github.com/moq-dev/moq/compare/moq-rtmp-v0.22.10...moq-rtmp-v0.22.11) - 2026-12-26
+
+### Other
+
+- updated the following local packages: hang, moq-mux
+
+## [0.22.10](https://github.com/moq-dev/moq/compare/moq-rtmp-v0.22.9...moq-rtmp-v0.22.10) - 2026-12-25
+
+### Fixed
+
+- *(mux)* parse a config record once and hold it to the parameter set limit
+
+## [0.22.9](https://github.com/moq-dev/moq/compare/moq-rtmp-v0.22.8...moq-rtmp-v0.22.9) - 2026-12-24
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.22.8](https://github.com/moq-dev/moq/compare/moq-rtmp-v0.22.7...moq-rtmp-v0.22.8) - 2026-12-24
+
+### Other
+
+- updated the following local packages: kio, moq-net, hang, moq-mux, kuic-sock
+
+## [0.22.7](https://github.com/moq-dev/moq/compare/moq-rtmp-v0.22.6...moq-rtmp-v0.22.7) - 2026-12-22
+
+### Other
+
+- updated the following local packages: moq-mux
+
+## [0.22.6](https://github.com/moq-dev/moq/compare/moq-rtmp-v0.22.5...moq-rtmp-v0.22.6) - 2026-12-22
+
+### Other
+
+- updated the following local packages: moq-mux
+
+## [0.22.5](https://github.com/moq-dev/moq/compare/moq-rtmp-v0.22.4...moq-rtmp-v0.22.5) - 2026-12-20
+
+### Added
+
+- Applications can forward a publication or drive raw publish and import operations.
+
+### Fixed
+
+- Stop pulling on `PlaybackFinished` and keep stream keys out of ignored-event logs.
+
 ## [0.22.4](https://github.com/moq-dev/moq/compare/moq-rtmp-v0.22.3...moq-rtmp-v0.22.4) - 2026-12-13
 
 ### Other

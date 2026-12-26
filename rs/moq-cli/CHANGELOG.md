@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.11](https://github.com/moq-dev/moq/compare/moq-cli-v0.22.10...moq-cli-v0.22.11) - 2026-12-26
+
+### Other
+
+- updated the following local packages: hang, moq-mux, moq-hls, moq-webrtc, moq-audio, moq-video, moq-rtmp, moq-rtsp, moq-srt, moq-transcode
+
+## [0.22.10](https://github.com/moq-dev/moq/compare/moq-cli-v0.22.9...moq-cli-v0.22.10) - 2026-12-25
+
+### Other
+
+- updated the following local packages: moq-mux, moq-video, moq-hls, moq-rtmp, moq-audio, moq-rtsp, moq-srt, moq-transcode, moq-webrtc
+
+## [0.22.9](https://github.com/moq-dev/moq/compare/moq-cli-v0.22.8...moq-cli-v0.22.9) - 2026-12-24
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.22.8](https://github.com/moq-dev/moq/compare/moq-cli-v0.22.7...moq-cli-v0.22.8) - 2026-12-24
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.22.7](https://github.com/moq-dev/moq/compare/moq-cli-v0.22.6...moq-cli-v0.22.7) - 2026-12-22
+
+### Other
+
+- updated the following local packages: moq-mux, moq-audio, moq-video, moq-hls, moq-rtmp, moq-rtsp, moq-srt, moq-transcode, moq-webrtc
+
+## [0.22.6](https://github.com/moq-dev/moq/compare/moq-cli-v0.22.5...moq-cli-v0.22.6) - 2026-12-22
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.22.5](https://github.com/moq-dev/moq/compare/moq-cli-v0.22.4...moq-cli-v0.22.5) - 2026-12-20
+
 ### Added
 
 - `moq import webrtc --listen` and `moq export webrtc --listen` take `--max-sessions` (`MOQ_WEBRTC_MAX_SESSIONS`), past which offers are answered 503.

@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.11](https://github.com/moq-dev/moq/compare/moq-ffi-v0.22.10...moq-ffi-v0.22.11) - 2026-12-26
+
+### Fixed
+
+- *(moq-hls)* limit catalogs, and what includes and playlists list
+
+## [0.22.10](https://github.com/moq-dev/moq/compare/moq-ffi-v0.22.9...moq-ffi-v0.22.10) - 2026-12-25
+
+### Other
+
+- updated the following local packages: moq-mux, moq-video, moq-audio
+
+## [0.22.9](https://github.com/moq-dev/moq/compare/moq-ffi-v0.22.8...moq-ffi-v0.22.9) - 2026-12-24
+
+### Other
+
+- Merge remote-tracking branch 'origin/release' into t3/backport-release-fixes
+- *(ffi)* open Opus on a Swift-sized stack, and require the fixed codec (backport #12839)
+
+## [0.22.8](https://github.com/moq-dev/moq/compare/moq-ffi-v0.22.7...moq-ffi-v0.22.8) - 2026-12-24
+
+### Other
+
+- updated the following local packages: kio, moq-net, hang, moq-mux, moq-tokio, moq-json, moq-audio, moq-video
+
+## [0.22.7](https://github.com/moq-dev/moq/compare/moq-ffi-v0.22.6...moq-ffi-v0.22.7) - 2026-12-22
+
+### Other
+
+- updated the following local packages: moq-mux, moq-audio, moq-video
+
+## [0.22.6](https://github.com/moq-dev/moq/compare/moq-ffi-v0.22.5...moq-ffi-v0.22.6) - 2026-12-22
+
+### Other
+
+- updated the following local packages: moq-mux, moq-audio, moq-video
+
+## [0.22.5](https://github.com/moq-dev/moq/compare/moq-ffi-v0.22.4...moq-ffi-v0.22.5) - 2026-12-20
+
 ### Added
 
 - `MoqTokens::watch` and `MoqTokenWatch` expose a snapshot and change wait ([#11911](https://github.com/moq-dev/moq/pull/11911)).

@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.6](https://github.com/moq-dev/moq/compare/moq-relay-v0.22.5...moq-relay-v0.22.6) - 2026-12-24
+
+### Other
+
+- updated the following local packages: moq-net, kuic, moq-tokio, moq-uring, qmux, moq-auth, moq-stats
+
+## [0.22.5](https://github.com/moq-dev/moq/compare/moq-relay-v0.22.4...moq-relay-v0.22.5) - 2026-12-24
+
+### Fixed
+
+- fixup! fix(auth): judge a client certificate chain once, at the handshake (backport #13205)
+- *(auth)* judge a client certificate chain once, at the handshake (backport #13205)
+
+### Other
+
+- *(relay)* measure viewer progress after the uplink route returns (backport #12719)
+
+## [0.22.4](https://github.com/moq-dev/moq/compare/moq-relay-v0.22.3...moq-relay-v0.22.4) - 2026-12-20
+
 ### Added
 
 - `[kixel]` (`--kixel`, off by default) takes and dials experimental `kixel-00-wip` connections ahead of every MoQ version. One carries a peer's MoQ session and its 1:1 byte-stream tunnels, which run between clients and across the cluster under the `dial` and `accept` grants. MoQ over them ends subscription loops between any number of relays, which `moq-lite-07` does only between two. The relay a client connects to attaches that connection's grant metadata to each tunnel it dials. Across a `[handoff]` they cross between the old and the new relay where both enable it. `Cluster::tunnels` opens and accepts them from an embedding application, behind the private `_kixel` feature and exempt from semver, and `connect` entries take `dial` and `accept` to say where a scoped peer may.

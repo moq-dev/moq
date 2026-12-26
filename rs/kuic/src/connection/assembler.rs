@@ -37,6 +37,8 @@ impl Assembler {
 	}
 
 	/// Get the next chunk
+	///
+	/// Callers read until `None`, which releases the storage the chunks read leave over.
 	pub(super) fn read(&mut self, max_length: usize) -> Option<Bytes> {
 		if let Some(front) = self.slices.front_mut() {
 			let chunk = if max_length < front.len() {
@@ -262,6 +264,10 @@ const MIN_COPY: usize = 256;
 /// Slice slots a stream keeps once read, so one read as it arrives reuses them. About one
 /// packet's worth of memory.
 const SPARE_SLICES: usize = 32;
+
+/// Chunk slots a stream keeps once read, so one read as it arrives reuses them. About one
+/// packet's worth of memory.
+const SPARE_CHUNKS: usize = 32;
 
 #[cfg(test)]
 mod test;

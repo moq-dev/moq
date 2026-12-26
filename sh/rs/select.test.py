@@ -1009,6 +1009,11 @@ class SelectTest(unittest.TestCase):
                 (call,) = [call for call in self.selected(path, action="test") if call.startswith("rs test ")]
                 self.assertIn("moq-net/async", call.split(" --features ", 1)[1].split())
 
+    def test_a_version_pairing_dependency_rebuilds_nothing(self):
+        # kuic names moq-net under `cfg(any())` only so Cargo resolves the two together.
+        self.assertNotIn("kuic", self.selected_crates("rs/moq-net/src/lib.rs"))
+        self.assertIn("moq-net", self.selected_crates("rs/kio/src/lib.rs"))
+
     def test_a_dev_dependency_stops_at_its_dependent(self):
         # hang's tests run on moq-tokio, but hang's library and its dependents do not.
         crates = self.selected_crates("rs/moq-tokio/src/lib.rs")

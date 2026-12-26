@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.32](https://github.com/moq-dev/moq/compare/moq-archive-v0.0.31...moq-archive-v0.0.32) - 2026-12-24
+
+### Fixed
+
+- fixup! fix(net): accept the one-tick group overlap moq-cli 0.22.0-0.22.4 publishes (backport #13492)
+
+## [0.0.31](https://github.com/moq-dev/moq/compare/moq-archive-v0.0.30...moq-archive-v0.0.31) - 2026-12-24
+
+### Fixed
+
+- *(archive)* end a completed recording's unfinished tracks cleanly
+
+### Fixed
+
+- A completed archive's track recorded without an end ends cleanly just past its newest stored group again, rather than dropping there as 0.0.30 did, so a player plays out what is stored and then reports the end.
+
+## [0.0.30](https://github.com/moq-dev/moq/compare/moq-archive-v0.0.29...moq-archive-v0.0.30) - 2026-12-20
+
 ### Changed
 
 - A growing archive nobody reads is no longer listed: `Config::refresh` paces listing only while something reads the broadcast, and a reader arriving after a pause lists it at once and starts at the newest stored group. A track added while nobody reads appears with the next reader.

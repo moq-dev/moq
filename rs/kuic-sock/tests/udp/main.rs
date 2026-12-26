@@ -321,6 +321,67 @@ fn unrelated_failure_keeps_offloads() {
 	}
 }
 
+/// A send that fails with and without the offloads leaves both on for the socket's other sends.
+///
+/// A source address the host cannot send from is refused with `EINVAL` either way, so neither GSO
+/// nor ECN is at fault.
+#[test]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn unrelated_failure_keeps_offloads() {
+	const SEGMENT_SIZE: usize = 128;
+	let msg = [0xEF; SEGMENT_SIZE * 2];
+	let refused: [(IpAddr, IpAddr); 2] = [
+		(Ipv4Addr::LOCALHOST.into(), Ipv4Addr::BROADCAST.into()),
+		(
+			Ipv6Addr::LOCALHOST.into(),
+			Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into(),
+		),
+	];
+
+	for (ip, src_ip) in refused {
+		let send = match UdpSocket::bind((ip, 0)) {
+			Err(err) if ip.is_ipv6() && err.kind() == std::io::ErrorKind::AddrNotAvailable => continue,
+			send => send.unwrap(),
+		};
+		let recv = UdpSocket::bind((ip, 0)).unwrap();
+		let recv_state = UdpSocketState::new((&recv).into()).unwrap();
+		UdpSockRef::from(&recv).set_nonblocking(false).unwrap();
+		recv.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+		for segment_size in [None, Some(SEGMENT_SIZE)] {
+			let case = format!("{ip}, segment {segment_size:?}");
+			let state = UdpSocketState::new((&send).into()).unwrap();
+			let max_segments = state.max_gso_segments();
+			assert!(max_segments > 1, "GSO unsupported, so there is nothing to keep");
+
+			let mut transmit = Transmit {
+				destination: recv.local_addr().unwrap(),
+				ecn: Some(EcnCodepoint::Ect0),
+				contents: &msg,
+				segment_size,
+				src_ip: Some(src_ip),
+			};
+			let err = state.try_send((&send).into(), &transmit).unwrap_err();
+			assert_eq!(err.raw_os_error(), Some(libc::EINVAL), "{case}");
+			assert_eq!(state.max_gso_segments(), max_segments, "{case}");
+
+			transmit.src_ip = None;
+			transmit.segment_size = None;
+			state.try_send((&send).into(), &transmit).unwrap();
+			let mut buf = [0; SEGMENT_SIZE * 2];
+			let mut meta = RecvMeta::default();
+			recv_state
+				.recv(
+					(&recv).into(),
+					&mut [IoSliceMut::new(&mut buf)],
+					slice::from_mut(&mut meta),
+				)
+				.unwrap();
+			assert_eq!(meta.ecn, Some(EcnCodepoint::Ect0), "{case}");
+		}
+	}
+}
+
 fn test_send_recv(send: &Socket, recv: &Socket, transmit: Transmit<'_>) {
 	let send_state = UdpSocketState::new(send.into()).unwrap();
 	let recv_state = UdpSocketState::new(recv.into()).unwrap();

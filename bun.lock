@@ -201,7 +201,7 @@
     },
     "js/hang": {
       "name": "@moq/hang",
-      "version": "0.22.1",
+      "version": "0.22.2",
       "dependencies": {
         "@moq/clock": "workspace:^",
         "@moq/json": "workspace:^",
@@ -242,7 +242,7 @@
     },
     "js/msf": {
       "name": "@moq/msf",
-      "version": "0.22.1",
+      "version": "0.22.2",
       "dependencies": {
         "@moq/json": "workspace:^",
         "@moq/net": "workspace:^",
@@ -255,7 +255,7 @@
     },
     "js/net": {
       "name": "@moq/net",
-      "version": "0.22.2",
+      "version": "0.22.3",
       "dependencies": {
         "@moq/clock": "workspace:^",
         "@moq/qmux": "workspace:^",

@@ -7,6 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.11](https://github.com/moq-dev/moq/compare/moq-mux-v0.22.10...moq-mux-v0.22.11) - 2026-12-26
+
+### Fixed
+
+- *(moq-hls)* limit catalogs, and what includes and playlists list
+
+## [0.22.10](https://github.com/moq-dev/moq/compare/moq-mux-v0.22.9...moq-mux-v0.22.10) - 2026-12-25
+
+### Fixed
+
+- *(mux)* parse a config record once and hold it to the parameter set limit
+- *(mux)* keep at most 64 KiB of parameter sets per track
+
+## [0.22.9](https://github.com/moq-dev/moq/compare/moq-mux-v0.22.8...moq-mux-v0.22.9) - 2026-12-24
+
+### Other
+
+- updated the following local packages: moq-net, moq-json, hang
+
+## [0.22.8](https://github.com/moq-dev/moq/compare/moq-mux-v0.22.7...moq-mux-v0.22.8) - 2026-12-24
+
+### Fixed
+
+- *(moq-mux)* refuse a PAT listing more than 253 programs ([#13079](https://github.com/moq-dev/moq/pull/13079))
+
+## [0.22.7](https://github.com/moq-dev/moq/compare/moq-mux-v0.22.6...moq-mux-v0.22.7) - 2026-12-22
+
+### Fixed
+
+- *(moq-mux)* read only the streams a PMT moves between programs
+
+### Other
+
+- Merge pull request #13021 from moq-dev/fix/ts-program-counts-release
+- *(moq-mux)* say what an SI merge still walks
+
+## [0.22.6](https://github.com/moq-dev/moq/compare/moq-mux-v0.22.5...moq-mux-v0.22.6) - 2026-12-22
+
+### Fixed
+
+- *(moq-mux)* refuse a PAT again whenever it repeats
+- *(moq-mux)* build the PAT only when it changes
+- *(moq-mux)* merge a late SI section into its table in place
+
+### Other
+
+- *(moq-mux)* satisfy clippy in the table cost tests
+
+## [0.22.5](https://github.com/moq-dev/moq/compare/moq-mux-v0.22.4...moq-mux-v0.22.5) - 2026-12-20
+
 ### Added
 
 - `container::mp4::Export::with_window(start..end)` limits playback of a finished or repaired recording to a range of broadcast timestamps. The file retains decoder references outside the range. Set the window before recording starts. An empty or late window returns `isobmff::Error::InvalidWindow`.

@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.11](https://github.com/moq-dev/moq/compare/moq-transcode-v0.22.10...moq-transcode-v0.22.11) - 2026-12-26
+
+### Other
+
+- updated the following local packages: hang, moq-mux, moq-audio, moq-video
+
+## [0.22.10](https://github.com/moq-dev/moq/compare/moq-transcode-v0.22.9...moq-transcode-v0.22.10) - 2026-12-25
+
+### Other
+
+- updated the following local packages: moq-mux, moq-video, moq-audio
+
+## [0.22.9](https://github.com/moq-dev/moq/compare/moq-transcode-v0.22.8...moq-transcode-v0.22.9) - 2026-12-24
+
+### Other
+
+- updated the following local packages: moq-net, moq-audio, moq-json, hang, moq-mux, moq-video
+
+## [0.22.8](https://github.com/moq-dev/moq/compare/moq-transcode-v0.22.7...moq-transcode-v0.22.8) - 2026-12-24
+
+### Other
+
+- updated the following local packages: kio, moq-net, hang, moq-mux, moq-json, moq-audio, moq-video
+
+## [0.22.7](https://github.com/moq-dev/moq/compare/moq-transcode-v0.22.6...moq-transcode-v0.22.7) - 2026-12-22
+
+### Other
+
+- updated the following local packages: moq-mux, moq-audio, moq-video
+
+## [0.22.6](https://github.com/moq-dev/moq/compare/moq-transcode-v0.22.5...moq-transcode-v0.22.6) - 2026-12-22
+
+### Other
+
+- updated the following local packages: moq-mux, moq-audio, moq-video
+
+## [0.22.5](https://github.com/moq-dev/moq/compare/moq-transcode-v0.22.4...moq-transcode-v0.22.5) - 2026-12-20
+
 ### Added
 
 - `AudioRung::new(Codec::Aac)` targets work on Linux, encoding AAC-LC in software, so browser Opus and broadcast AC-3 and E-AC-3 reach HLS and RTMP there.

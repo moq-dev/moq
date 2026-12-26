@@ -227,6 +227,13 @@ impl<E: CatalogExt> State<E> {
 		}
 	}
 
+	/// Emit the catalog stamped `at`.
+	fn emit(&mut self, at: Option<moq_net::Timestamp>) -> crate::Result<()> {
+		self.acceptable()?;
+		let tracks = self.outputs.open_mut()?;
+		tracks.emit(&self.catalog, &mut self.msf, &self.clock, at)
+	}
+
 	/// Whether the catalog names anything this broadcast can serve, which the initial publish
 	/// waits for.
 	///

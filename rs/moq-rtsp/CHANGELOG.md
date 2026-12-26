@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.12](https://github.com/moq-dev/moq/compare/moq-rtsp-v0.0.11...moq-rtsp-v0.0.12) - 2026-12-26
+
+### Other
+
+- updated the following local packages: hang, moq-mux
+
+## [0.0.11](https://github.com/moq-dev/moq/compare/moq-rtsp-v0.0.10...moq-rtsp-v0.0.11) - 2026-12-25
+
+### Other
+
+- updated the following local packages: moq-mux
+
+## [0.0.10](https://github.com/moq-dev/moq/compare/moq-rtsp-v0.0.9...moq-rtsp-v0.0.10) - 2026-12-24
+
+### Other
+
+- updated the following local packages: moq-net, moq-tokio, hang, moq-mux
+
+## [0.0.9](https://github.com/moq-dev/moq/compare/moq-rtsp-v0.0.8...moq-rtsp-v0.0.9) - 2026-12-24
+
+### Other
+
+- updated the following local packages: kio, moq-net, hang, moq-mux, moq-tokio
+
+## [0.0.8](https://github.com/moq-dev/moq/compare/moq-rtsp-v0.0.7...moq-rtsp-v0.0.8) - 2026-12-22
+
+### Other
+
+- updated the following local packages: moq-mux
+
+## [0.0.7](https://github.com/moq-dev/moq/compare/moq-rtsp-v0.0.6...moq-rtsp-v0.0.7) - 2026-12-22
+
+### Other
+
+- updated the following local packages: moq-mux
+
+## [0.0.6](https://github.com/moq-dev/moq/compare/moq-rtsp-v0.0.5...moq-rtsp-v0.0.6) - 2026-12-20
+
+### Added
+
+- Pull camera media on demand and resume on the catalog clock.
+
+### Fixed
+
+- Bound replay clocks and preserve shared capture offsets across tracks.
+
 ## [0.0.5](https://github.com/moq-dev/moq/compare/moq-rtsp-v0.0.4...moq-rtsp-v0.0.5) - 2026-12-13
 
 ### Other

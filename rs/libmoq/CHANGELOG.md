@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.11](https://github.com/moq-dev/moq/compare/libmoq-v0.22.10...libmoq-v0.22.11) - 2026-12-26
+
+### Fixed
+
+- *(moq-hls)* limit catalogs, and what includes and playlists list
+
+## [0.22.10](https://github.com/moq-dev/moq/compare/libmoq-v0.22.9...libmoq-v0.22.10) - 2026-12-25
+
+### Other
+
+- updated the following local packages: moq-mux, moq-video, moq-audio
+
+## [0.22.9](https://github.com/moq-dev/moq/compare/libmoq-v0.22.8...libmoq-v0.22.9) - 2026-12-24
+
+### Other
+
+- updated the following local packages: moq-net, moq-tokio, moq-audio, moq-json, hang, moq-mux, moq-video
+
+## [0.22.8](https://github.com/moq-dev/moq/compare/libmoq-v0.22.7...libmoq-v0.22.8) - 2026-12-24
+
+### Other
+
+- updated the following local packages: kio, moq-net, hang, moq-mux, moq-tokio, moq-json, moq-audio, moq-video
+
+## [0.22.7](https://github.com/moq-dev/moq/compare/libmoq-v0.22.6...libmoq-v0.22.7) - 2026-12-22
+
+### Other
+
+- updated the following local packages: moq-mux, moq-audio, moq-video
+
+## [0.22.6](https://github.com/moq-dev/moq/compare/libmoq-v0.22.5...libmoq-v0.22.6) - 2026-12-22
+
+### Other
+
+- updated the following local packages: moq-mux, moq-audio, moq-video
+
+## [0.22.5](https://github.com/moq-dev/moq/compare/libmoq-v0.22.4...libmoq-v0.22.5) - 2026-12-20
+
 ### Changed
 
 - `moq_encode_video_frame` closes the encoder of a rung with a `lower` rendition while nobody watches it, and reopens it on a keyframe for the next viewer, as it already did without one ([#12782](https://github.com/moq-dev/moq/issues/12782)).

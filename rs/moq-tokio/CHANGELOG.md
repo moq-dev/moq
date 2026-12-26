@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.6](https://github.com/moq-dev/moq/compare/moq-tokio-v0.22.5...moq-tokio-v0.22.6) - 2026-12-24
+
+### Fixed
+
+- fixup! fix(kuic): evict only paused streams over unread data, and drain paced streams (backport #13479)
+- *(kuic)* evict only paused streams over unread data, and drain paced streams (backport #13479)
+
+### Other
+
+- Merge remote-tracking branch 'origin/release' into t3/backport-release-fixes
+
+## [0.22.5](https://github.com/moq-dev/moq/compare/moq-tokio-v0.22.4...moq-tokio-v0.22.5) - 2026-12-24
+
+### Fixed
+
+- fixup! fix(quic): bound a public listener's handshakes, with a Retry past the bound (backport #12830)
+- *(net,tokio,uring)* bound WebTransport stream sorting and end a session the peer closed (backport #13203)
+- *(kuic)* make connection phases move only forward (backport #13206)
+- *(auth)* judge a client certificate chain once, at the handshake (backport #13205)
+- *(quic)* bound a public listener's handshakes, with a Retry past the bound (backport #12830)
+- *(tokio)* settle a session on every complete WebTransport capsule (backport #13252)
+
+## [0.22.4](https://github.com/moq-dev/moq/compare/moq-tokio-v0.22.3...moq-tokio-v0.22.4) - 2026-12-20
+
 ### Added
 
 - `Client::rebind` moves a client's live QUIC sessions, and its later dials, to a new local address without a redial. Call it when the device changes networks.
