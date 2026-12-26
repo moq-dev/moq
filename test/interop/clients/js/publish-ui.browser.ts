@@ -43,8 +43,8 @@ test("the publish controls start idle and drive source, mute, and visibility", a
 		const mute = page.getByRole("button", { name: /mute audio/i });
 		await mute.waitFor();
 
-		// Nothing captures until the viewer picks a source.
-		expect(await state(page)).toEqual({ source: undefined, muted: true, visible: "never" });
+		// Nothing captures until something picks a source.
+		expect(await state(page)).toEqual({ source: undefined, muted: false, visible: "always" });
 		expect(await mute.isDisabled()).toBe(true);
 
 		await page.getByRole("button", { name: "Settings", exact: true }).click();
@@ -80,6 +80,43 @@ test("the publish controls start idle and drive source, mute, and visibility", a
 
 		await source("Off").click();
 		expect(await state(page)).toEqual({ source: undefined, muted: true, visible: "never" });
+	} finally {
+		await browser.close();
+		await server.close();
+	}
+}, 30_000);
+
+test("a source the page picks publishes under the publish controls", async () => {
+	const server = await createServer({
+		configFile: false,
+		root: `${import.meta.dir}/publish-ui`,
+		plugins: [worklet()],
+		server: { host: "127.0.0.1", port: 0 },
+	});
+	await server.listen();
+	const browser = await launch(["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"]);
+	try {
+		const page = await browser.newPage();
+		await page.goto(server.resolvedUrls?.local[0] ?? "");
+		const mute = page.getByRole("button", { name: /mute audio/i });
+		await mute.waitFor();
+		const start = () =>
+			page.evaluate(() => {
+				const publish = document.querySelector<MoqPublish>("moq-publish");
+				if (!publish) throw new Error("missing publish element");
+				publish.source = "camera";
+			});
+
+		await start();
+		await page.getByRole("button", { name: "Mute audio", exact: true, disabled: false }).waitFor();
+		expect(await state(page)).toEqual({ source: "camera", muted: false, visible: "always" });
+
+		// Off only drops the source, so the page can start again.
+		await page.getByRole("button", { name: "Settings", exact: true }).click();
+		await page.getByRole("tabpanel", { name: "Source" }).getByRole("button", { name: "Off", exact: true }).click();
+		expect(await state(page)).toEqual({ source: undefined, muted: false, visible: "always" });
+		await start();
+		expect(await state(page)).toEqual({ source: "camera", muted: false, visible: "always" });
 	} finally {
 		await browser.close();
 		await server.close();
