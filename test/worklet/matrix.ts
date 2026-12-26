@@ -2,7 +2,7 @@
 //
 // Builds a library around the real render worklet, capture worklet, and capture worker, installs it
 // into an app, bundles the app with each bundler, and loads every script in Chromium. Default mode
-// uses blob: URLs with no CSP, where a libav polyfill left unhosted must say how to host it. Hosted modes serve each package's assets from its own directory under a
+// uses blob: URLs with no CSP, where a libav polyfill left unhosted, wholly or in part, must say how to host it. Hosted modes serve each package's assets from its own directory under a
 // strict CSP, and the libav polyfill loads its worker and wasm from watch's or publish's. A control run
 // of blob: URLs under that CSP must fail, proving the CSP applies. The bundlers are pinned in this package's manifest, so the
 // lockfile decides their versions.
@@ -97,6 +97,7 @@ if (query.has("hosted")) {
 	watchAssets("/watch/");
 	publishAssets("/publish/");
 }
+if (query.has("partial")) watchAssets("/partial/");
 window.result = (async () => {
 	const context = new AudioContext();
 	try {
@@ -156,6 +157,8 @@ window.result = (async () => {
 			for (const [dir, files] of [
 				["watch", ["render-worklet.js", ...wasm]],
 				["publish", ["capture-worklet.js", "capture-worker.js", ...wasm]],
+				// Missing only the WebAssembly, which libav's worker loads after starting.
+				["partial", ["render-worklet.js", ...wasm.filter((name) => name.endsWith(".mjs"))]],
 			] as const) {
 				mkdirSync(join(out, dir));
 				for (const name of files) cpSync(join(lib, "assets", name), join(out, dir, name));
@@ -183,6 +186,7 @@ window.result = (async () => {
 					["hosted, watch libav", "?hosted&libav=watch&csp", true],
 					["hosted, publish libav", "?hosted&libav=publish&csp", true],
 					["unhosted libav", "?libav=watch", "Watch.assets("],
+					["partial libav", "?partial&libav=watch", "audio fallback from http://"],
 					["control", "?csp", false],
 				] as const) {
 					const tab = await browser.newPage();
