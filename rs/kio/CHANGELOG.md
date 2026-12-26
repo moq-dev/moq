@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The `nix` dependency is gone, and with it `libc/extra_traits`. Without the default `unsafe` feature, `Clock::suspended` now reports zero for the host clock.
 - `clock::sim` reads `KIO_SIM_SCHEDULE` and `KIO_SIM_PROBE` once per process instead of on every run, so a benchmark timing whole simulated runs counts no environment lookup.
 - `clock::sim` panics once one task is polled 32,768 times without simulated time passing, naming where it was spawned, instead of running a livelock forever.
 

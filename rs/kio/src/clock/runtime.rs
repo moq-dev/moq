@@ -62,23 +62,23 @@ pub(crate) fn wall() -> Wall {
 }
 
 /// The difference between a clock that counts sleep and the one std's `Instant` reads.
-#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+#[cfg(all(
+	feature = "unsafe",
+	any(target_os = "linux", target_os = "android", target_vendor = "apple")
+))]
 pub(crate) fn suspended() -> std::time::Duration {
-	use nix::{libc, time::ClockId};
-
 	#[cfg(any(target_os = "linux", target_os = "android"))]
 	let (sleeping, awake) = (libc::CLOCK_BOOTTIME, libc::CLOCK_MONOTONIC);
 	// mach_continuous_time and mach_absolute_time, respectively.
 	#[cfg(target_vendor = "apple")]
 	let (sleeping, awake) = (libc::CLOCK_MONOTONIC_RAW, libc::CLOCK_UPTIME_RAW);
 
-	let read = |id| std::time::Duration::from(ClockId::from_raw(id).now().expect("unsupported host clock"));
 	// A preemption between reads would count as sleep, and callers keep the largest gap.
 	// Bracket the sleeping clock and err short by at most the tightest bracket.
 	let sample = |_| {
-		let before = read(awake);
-		let ahead = read(sleeping);
-		let after = read(awake);
+		let before = host_clock(awake);
+		let ahead = host_clock(sleeping);
+		let after = host_clock(awake);
 		(after.saturating_sub(before), ahead.saturating_sub(after))
 	};
 	let (_, gap) = (0..3)
@@ -88,8 +88,30 @@ pub(crate) fn suspended() -> std::time::Duration {
 	gap
 }
 
-/// Windows already counts sleep in `Instant`. Other hosts offer no clock that tells.
-#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+/// The host clock `id`, since whatever moment it counts from.
+#[cfg(all(
+	feature = "unsafe",
+	any(target_os = "linux", target_os = "android", target_vendor = "apple")
+))]
+pub(super) fn host_clock(id: libc::clockid_t) -> std::time::Duration {
+	let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+	// SAFETY: `time` is writable, aligned storage for one `timespec`, which outlives the call.
+	let status = unsafe { libc::clock_gettime(id, time.as_mut_ptr()) };
+	assert_eq!(status, 0, "unsupported host clock: {}", std::io::Error::last_os_error());
+	// SAFETY: `clock_gettime` returned success, so it filled in `time`.
+	let time = unsafe { time.assume_init() };
+	std::time::Duration::new(
+		time.tv_sec.try_into().expect("the host clock reads below zero"),
+		time.tv_nsec.try_into().expect("the host clock reads below zero"),
+	)
+}
+
+/// Windows already counts sleep in `Instant`. Other hosts offer no clock that tells, and
+/// reading one takes `unsafe`, so builds without that feature report none (0.23 drops the feature).
+#[cfg(not(all(
+	feature = "unsafe",
+	any(target_os = "linux", target_os = "android", target_vendor = "apple")
+)))]
 pub(crate) fn suspended() -> std::time::Duration {
 	std::time::Duration::ZERO
 }

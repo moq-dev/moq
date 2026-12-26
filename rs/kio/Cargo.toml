@@ -67,9 +67,9 @@ smallvec = { version = "1.15", features = ["const_new", "union"] }
 tempfile = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
+# Reads the clocks that count the host's sleep, which std's `Instant` does not, and replays
+# exact schedules on Linux.
 libc = { workspace = true, optional = true }
-# Reads the clocks that count the host's sleep, which std's `Instant` does not.
-nix = { workspace = true, features = ["time"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 # The host timers, and the runtime handle that keeps a paused runtime's clock on its own origin.

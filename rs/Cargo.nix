@@ -14145,18 +14145,6 @@ rec {
               );
           }
           {
-            name = "nix";
-            packageId = "nix";
-            target =
-              { target, features }:
-              (
-                ("linux" == target."os" or null)
-                || ("android" == target."os" or null)
-                || ("apple" == target."vendor" or null)
-              );
-            features = [ "time" ];
-          }
-          {
             name = "parking_lot";
             packageId = "parking_lot 0.13.0";
           }
@@ -22867,7 +22855,6 @@ rec {
           "memoffset"
           "net"
           "socket"
-          "time"
           "uio"
         ];
       };
@@ -60462,7 +60449,6 @@ rec {
             target = { target, features }: (target.name == "aarch64-apple-darwin");
             features = [
               "net"
-              "time"
               "uio"
             ];
           }
@@ -60472,7 +60458,6 @@ rec {
             target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
             features = [
               "net"
-              "time"
               "uio"
             ];
           }
@@ -60482,7 +60467,6 @@ rec {
             target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
             features = [
               "net"
-              "time"
               "uio"
             ];
           }
@@ -62052,7 +62036,6 @@ rec {
             target = { target, features }: (target.name == "aarch64-apple-darwin");
             features = [
               "net"
-              "time"
               "uio"
             ];
           }
@@ -62062,7 +62045,6 @@ rec {
             target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
             features = [
               "net"
-              "time"
               "uio"
             ];
           }
@@ -62072,7 +62054,6 @@ rec {
             target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
             features = [
               "net"
-              "time"
               "uio"
             ];
           }

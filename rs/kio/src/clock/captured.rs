@@ -115,9 +115,9 @@ impl Clock {
 	///
 	/// Its growth between two reads is how long the host slept between them, so adding it to the
 	/// instants' difference measures elapsed time across a suspend. Linux, Android and Apple
-	/// report how long the host slept. Other platforms report
-	/// zero for the host. A paused runtime also reads the host's suspend time. Two reads taken
-	/// within nanoseconds of each other can differ by that much.
+	/// report how long the host slept. Other platforms, and builds without the default `unsafe`
+	/// feature, report zero for the host. A paused runtime also reads the host's suspend time.
+	/// Two reads taken within nanoseconds of each other can differ by that much.
 	///
 	/// # Panics
 	///
@@ -254,6 +254,27 @@ mod tests {
 		let host = Clock::current();
 		let slept = host.suspended();
 		assert!(host.suspended() + Duration::from_micros(100) >= slept);
+	}
+
+	/// The raw clock read agrees with std's reading of the same clock.
+	#[test]
+	#[cfg(all(
+		feature = "unsafe",
+		any(target_os = "linux", target_os = "android", target_vendor = "apple")
+	))]
+	#[cfg_attr(miri, ignore = "reads the host's wall clock, which Miri isolates")]
+	fn the_raw_host_clock_matches_std() {
+		use crate::clock::{Wall, runtime};
+
+		let before = runtime::wall();
+		let raw = Wall::UNIX_EPOCH + runtime::host_clock(libc::CLOCK_REALTIME);
+		let after = runtime::wall();
+		// Slack for the host stepping its wall time between reads.
+		let slack = Duration::from_secs(60);
+		assert!(
+			before <= raw + slack && raw <= after + slack,
+			"{before:?} <= {raw:?} <= {after:?}"
+		);
 	}
 
 	/// A simulated suspend counts as suspended without moving the instant.

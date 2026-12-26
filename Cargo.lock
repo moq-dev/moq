@@ -3244,7 +3244,6 @@ dependencies = [
  "kio",
  "kio-macros",
  "libc",
- "nix",
  "parking_lot 0.13.0",
  "rand 0.10.5",
  "serde",

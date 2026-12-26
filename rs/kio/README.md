@@ -30,8 +30,9 @@ kio::clock::sim::run(async {
 ```
 
 With `default-features = false`, the deprecated `log` uses a mutex and reference-counted
-entries. The default `unsafe` feature also enables the Linux exact-replay hook. Without it,
-`sim` still supports seeded runs, but excludes `Replay` and `replayable!`.
+entries. The default `unsafe` feature also enables the Linux exact-replay hook and
+`Clock::suspended` on the host clock. Without it, `sim` still supports seeded runs, but excludes
+`Replay` and `replayable!`, and the host clock reports no suspend time.
 
 `Lock` is a cloneable, non-poisoning mutex. `Mutex` is its inline counterpart for
 state that does not need a shared handle. Both participate in the debug lock-order
