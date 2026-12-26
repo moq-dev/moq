@@ -10150,8 +10150,9 @@ export class Subscriber {
 		if (this.#state.waitingOrdered)
 			dispose.push(this.#state.timelineChanged.changed(fn), this.#wall.revision.changed(fn));
 		// A bounded window ends once the feed stops owing its last hole, which only time decides,
-		// and a fill's hole stops holding a read once the budget convicts it.
-		else if (this.#window.end() !== undefined || this.#fillWait) dispose.push(this.#wall.revision.changed(fn));
+		// and a fill's hole stops holding a read once the budget convicts it, as a live join's lookup does.
+		else if (this.#window.end() !== undefined || this.#window.joins || this.#fillWait)
+			dispose.push(this.#wall.revision.changed(fn));
 		return () => {
 			for (const close of dispose) close();
 		};

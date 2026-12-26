@@ -3075,6 +3075,24 @@ test("fill: a late read measures the cutoff from where it joined", async () => {
 	broadcast.close();
 });
 
+// Mirrors the Rust `a_bounded_live_join_ends_once_its_lookup_lapses`.
+test("fill: a bounded live join ends once its lookup lapses", async () => {
+	const clock = manual();
+	const { broadcast, track } = timedAt(8000, 10_000);
+	const requests = track.requests();
+	const reader = track.subscribe(livePast(1500, 8000n));
+	expect(defined(await reader.recvGroup()).start).toBe(8000n);
+	const next = reader.recvGroup();
+	expect(await Promise.race([next, yieldNow().then(() => "none")])).toBe("none");
+	// Parked, so only its own timer wakes it.
+	await clock.advance(Duration.millis(1500));
+	expect(await Promise.race([next, yieldNow().then(() => "none")])).toBeUndefined();
+
+	reader.close();
+	requests.close();
+	broadcast.close();
+});
+
 // Mirrors the Rust `the_max_age_bounds_a_live_joins_lookup`.
 test("fill: the max age bounds a live join's lookup", async () => {
 	const clock = manual();

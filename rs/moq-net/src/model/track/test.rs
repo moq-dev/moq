@@ -19866,6 +19866,22 @@ fn a_late_read_measures_the_cutoff_from_where_it_joined() {
 	}
 }
 
+/// A bounded live join whose lookup nobody answers ends once its budget passes.
+#[test]
+#[cfg(feature = "async")]
+fn a_bounded_live_join_ends_once_its_lookup_lapses() {
+	let max = Duration::from_millis(1500);
+	let producer = track_producer("test", Info::timed());
+	let _requests = producer.requests();
+	write_group(&producer, 8000);
+	write_group(&producer, 10_000);
+	let mut reader = producer.subscribe(within(max, 8000));
+	assert_eq!(read_all(&mut reader, false), [8000]);
+	assert_eq!(read_now(&mut reader, false), None);
+	elapse(&producer, max);
+	assert_eq!(read_now(&mut reader, false), Some(None));
+}
+
 /// A cutoff looked up reaches back, and is waited for, no further than the track's max age.
 #[test]
 #[cfg(feature = "async")]

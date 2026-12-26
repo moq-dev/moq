@@ -1279,6 +1279,11 @@ export class Window {
 		return lookups;
 	}
 
+	/** Whether a live join still looks its cutoff up, which its budget gives up on in time. */
+	get joins(): boolean {
+		return this.#joining > 0;
+	}
+
 	/**
 	 * The widest budget in milliseconds among the live joins looking up `time`, undefined when none is.
 	 * Mirrors the Rust `Window::joining`.
