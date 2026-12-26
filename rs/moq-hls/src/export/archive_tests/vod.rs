@@ -257,12 +257,24 @@ async fn a_range_downloads_its_own_tables() {
 
 /// Every range of `name` lists the segments of the whole recording it overlaps, each the same.
 async fn ranges_agree(replay: &Replay, name: &str) {
+	let sweep = |end: u64| -> Vec<_> {
+		(0..=end)
+			.step_by(1_000)
+			.flat_map(|start| [500, 2_000, 5_000, 11_000].map(|length| start..start + length))
+			.collect()
+	};
 	for aligned in [false, true] {
-		ranges_agree_when(replay, name, aligned).await;
+		ranges_agree_when(replay, name, aligned, sweep).await;
 	}
 }
 
-async fn ranges_agree_when(replay: &Replay, name: &str, aligned: bool) {
+/// As [`ranges_agree`], for the ranges in milliseconds `ranges` picks given where the recording ends.
+async fn ranges_agree_when(
+	replay: &Replay,
+	name: &str,
+	aligned: bool,
+	ranges: impl Fn(u64) -> Vec<std::ops::Range<u64>>,
+) {
 	let kind = if name == "audio" { Kind::Audio } else { Kind::Video };
 	let rendition = replay.rendition(kind, name);
 	let first = listed(&replay.vod(name, ..).await.unwrap())[0].number;
@@ -285,30 +297,60 @@ async fn ranges_agree_when(replay: &Replay, name: &str, aligned: bool) {
 			(start, at)
 		})
 		.collect();
-	for start in (0..=at).step_by(1_000) {
-		for length in [500, 2_000, 5_000, 11_000] {
-			let end = start + length;
-			let expected: Vec<_> = (whole.iter().zip(&spans))
-				.filter(|(_, (from, to))| *from < end && *to > start)
-				.map(|(segment, _)| segment.clone())
-				.collect();
-			let [start, end] = [start, end].map(Duration::from_millis);
-			let body = render(start, rendition.vod(start..end)).await;
-			let mut ranged = body.as_deref().map(listed).unwrap_or_default();
-			for (ranged, whole) in ranged.iter_mut().zip(&expected) {
-				// The init is named by the first group a playlist reads under it, and its first
-				// segment follows nothing.
-				ranged.map = whole.map.clone();
-			}
-			if let (Some(ranged), Some(whole)) = (ranged.first_mut(), expected.first()) {
-				ranged.discontinuity = whole.discontinuity;
-			}
-			assert_eq!(ranged, expected, "{name} {start:?}..{end:?}");
-			if let Some(body) = body {
-				assert!(complete(&body), "{body}");
-			}
+	for std::ops::Range { start, end } in ranges(at) {
+		let expected: Vec<_> = (whole.iter().zip(&spans))
+			.filter(|(_, (from, to))| *from < end && *to > start)
+			.map(|(segment, _)| segment.clone())
+			.collect();
+		let [start, end] = [start, end].map(Duration::from_millis);
+		let body = render(start, rendition.vod(start..end)).await;
+		let mut ranged = body.as_deref().map(listed).unwrap_or_default();
+		for (ranged, whole) in ranged.iter_mut().zip(&expected) {
+			// The init is named by the first group a playlist reads under it, and its first
+			// segment follows nothing.
+			ranged.map = whole.map.clone();
+		}
+		if let (Some(ranged), Some(whole)) = (ranged.first_mut(), expected.first()) {
+			ranged.discontinuity = whole.discontinuity;
+		}
+		assert_eq!(ranged, expected, "{name} {start:?}..{end:?}");
+		if let Some(body) = body {
+			assert!(complete(&body), "{body}");
 		}
 	}
+}
+
+/// Ranges that start and end before, on, inside, and after the object spanning `from..to`, in
+/// milliseconds, of a recording ending at `end`. Its segments last two seconds.
+fn ranges_around(from: u64, to: u64, end: u64) -> Vec<std::ops::Range<u64>> {
+	let before = |at: u64, by: u64| at.saturating_sub(by);
+	vec![
+		// Everything, nothing, and either edge of the recording.
+		0..end,
+		from..from,
+		0..500,
+		before(end, 1_000)..end + 10_000,
+		end..end + 500,
+		// Up to its start, then across it.
+		before(from, 5_000)..before(from, 2_000),
+		before(from, 2_000)..from,
+		before(from, 1_000)..from + 500,
+		// From its start, then inside it.
+		from..from + 500,
+		from..to,
+		from + 1_000..from + 1_500,
+		from + 3_000..from + 5_000,
+		// Up to its end, then across it.
+		before(to, 2_000)..to,
+		before(to, 1_000)..to + 500,
+		// Over all of it.
+		before(from, 1_000)..to + 1_000,
+		// After it, while the four segments read before a range still reach it, then once they do not.
+		to..to + 500,
+		to + 1_000..to + 3_000,
+		to + 7_000..to + 9_000,
+		to + 9_000..to + 11_000,
+	]
 }
 
 /// An object a finished recording can't read lists as gaps wherever it lies, the playlist still
@@ -339,7 +381,14 @@ async fn an_unreadable_object_lists_as_gaps() {
 			for segment in whole.iter().filter(|segment| !segment.gap) {
 				replay.play(name, segment).await;
 			}
-			ranges_agree(&replay, name).await;
+			// With nothing lost, around an object in the middle.
+			let object = if lost.is_empty() { 8..12 } else { lost.clone() };
+			for aligned in [false, true] {
+				ranges_agree_when(&replay, name, aligned, |end| {
+					ranges_around(object.start * 2_000, object.end * 2_000, end)
+				})
+				.await;
+			}
 		}
 	}
 }
