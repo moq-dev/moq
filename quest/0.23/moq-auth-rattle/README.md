@@ -13,9 +13,9 @@ This `[XL]` epic commits `0.23` to graduating `auth` only from `kixel-ai/rattle2
 1. Wire standalone `snek`, `https://mir.moq.dev` unauthenticated HTTPS MIR fetches, and x86-64 Linux proof/upload verification into `flake.nix`, `sh/dispatch.sh`, and CI.
 2. Move `kio`, `paths`, and `kixel_net` Rattle foundation crates into `rattle/` so `moq` owns them canonically (with `record` supplied built-in by standalone `snek`).
 3. Move `moq_auth` into `rattle/moq_auth`, cut `rs/moq-auth` over via a std-only zero-`build-dep` `build.rs`, and wire publish-time `.rs` materialization (`snek rs materialize`) into `crates.io` releases.
-4. Cut `js/auth` (`@moq/auth`) over via `snek js` with self-contained npm packaging, closing [#13783](https://github.com/moq-dev/moq/issues/13783).
+4. Cut `js/auth` (`@moq/auth`) over via `rattle2`'s WasmGC web backend (`quest/m14/web-cores.md`, replacing retired `snek js` / `mir2js` removed in `b5e988b06`; `js-cutover.md` is held on a `Maintainer:` re-plan once `web-cores.md` lands) with self-contained npm packaging, closing [#13783](https://github.com/moq-dev/moq/issues/13783).
 
-Every graduated package documents the explicit trust boundary: Rattle proves the MIR (64-bit `core`/`alloc`), while `mir2rs`, `mir2js` (or the selected web backend), `rustc`, JS runtimes, and downstream tests are tested only.
+Every graduated package documents the explicit trust boundary: Rattle proves the MIR (64-bit `core`/`alloc`), while `mir2rs`, the selected `rattle2` web backend (WasmGC via `web-cores`; `mir2js` was removed in `b5e988b06`), `rustc`, JS/Wasm runtimes, and downstream tests are tested only.
 
 ## Related
 

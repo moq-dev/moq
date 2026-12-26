@@ -34,7 +34,7 @@ authorized workflow.
 
 ## Waiting
 
-- moq-dev/moq: [moq-dev/moq#13618](https://github.com/moq-dev/moq/pull/13618) merges into `release` and the first release after it publishes. Check: a `release-plz-*` PR (or a cut) merged into `release` after it, and that push's `release-rs.yml` run finished
+- Maintainer (action): approve deleting `CARGO_REGISTRY_TOKEN` from the `publish` Environment and revoking the token on crates.io (`#13618` merged into `release` and subsequent `release-rs.yml` runs published via trusted publishing, verified on `moq-relay@0.22.6` with `trustpub_data` set). Neither step can be undone.
 
 ## Related
 

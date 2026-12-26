@@ -20,7 +20,7 @@ order, digits before letters), so finished version directories retire with
   milestone in `comparePaths` order (`0`, via
   [kixel-ai/quest#1391](https://github.com/kixel-ai/quest/issues/1391)); move
   non-release-blocking `flaky/` quests out of `0` per the flake rule below. Maintainers file red release-gating suite
-  blockers here manually until `kixel-ai/quest`'s `red-suites` filer ships.
+  blockers here manually where `kixel-ai/quest#1989`'s main-branch filer does not cover them (`quest/m1/red-suites.md` was retired in [kixel-ai/quest#2491](https://github.com/kixel-ai/quest/pull/2491)).
   `quest land` reads the kuic push head's `kuic-landing` artifact via
   `[land.landing_checks.kuic]`. File unreported regressions or failed counts
   manually during rollout.

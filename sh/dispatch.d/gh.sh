@@ -24,6 +24,12 @@ module quest '^(quest/|flake\.lock$|sh/quest\.sh$)' \
 module moq_sh '^infra/moq-sh/' \
     tools='dash'
 
+check_gh() {
+    if [[ -n "${CI_STRICT:-}" || -n "$all" || -v "only[gh]" ]] ||
+        grep -qE '^(\.github/|sh/gh/|sh/(version|swole-pin)\.py$|version\.json$|sh/dispatch\.d/gh\.sh$)' "$selecting"; then
+        run just gh check
+    fi
+}
 check_tooling() { if cached; then task --tag tooling; else run just gh test "$tooling_list"; fi; }
 check_bench() {
     run python3 bench/compare.test.py

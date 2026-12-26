@@ -32,7 +32,7 @@ select_packages() {
         echo ALL
         return
     fi
-    if [[ "$list" == --all ]] || grep -qE '^(\.cargo/.*|sh/local\.(sh|ts)|clippy\.toml|rust-toolchain\.toml|rs/justfile|sh/rs/(select|platform|cross-lint|zig-(cc|c\+\+|ar)|nextest)\.sh|sh/rs/lock-seeds\.py|\.config/(nextest|hakari)\.toml)$' "$list"; then
+    if [[ "$list" == --all ]] || grep -qE '^(\.cargo/.*|sh/local\.(sh|ts)|clippy\.toml|\.rustfmt\.toml|rust-toolchain\.toml|rs/justfile|sh/rs/(select|platform|cross-lint|zig-(cc|c\+\+|ar)|nextest)\.sh|sh/rs/lock-seeds\.py|\.config/(nextest|hakari)\.toml)$' "$list"; then
         echo ALL
         return
     fi
@@ -106,7 +106,8 @@ select_packages() {
         | .name as $name
         | .dir as $dir
         | ($path | ltrimstr($dir))
-        | if test("^(benches|tests|examples)/") or ($reads and test("^src/(.*/)?tests?(/|\\.rs$)")) then "\($name) target"
+        | if test("^(benches|tests|examples)/")
+             or (test("^src/(.*/)?(tests?|[^/]+_tests?)(/|\\.rs$)") and (test("^src/sim_test\\.rs$") | not)) then "\($name) target"
           elif test("^(verify[^/]*/|[^/]*\\.md$)") and (test("\\.(rs|toml|lock)$") | not) then empty
           else "\($name) library" end' <<<"$metadata")
     targets=$(sed -n 's/ target$//p' <<<"$owned" | sort -u)

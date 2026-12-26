@@ -18,11 +18,17 @@ const frame = (id: number, start: number, end: number, text: string) => ({
 const group = track.appendGroup(frame(0, 8, 10.75, "history"));
 const config = Catalog.TextConfigSchema.parse({ format: "transcript", container: { kind: "raw" }, delay: 2500 });
 const catalog = new Signal<Catalog.Root>({ text: { renditions: { speech: config } } });
+const sync = new Sync();
+const broadcast = {
+	out: { catalog, active: new Signal(remote) },
+	in: { sync: new Signal(sync) },
+	origin: new Signal({ start: Duration.ZERO, id: 0 }),
+	relativeBroadcast: () => remote,
+} as unknown as WatchBroadcast;
 const source = new Source({
-	broadcast: { out: { catalog }, relativeBroadcast: () => remote } as unknown as WatchBroadcast,
+	broadcast,
 	target: "speech",
 });
-const sync = new Sync();
 sync.now = () => Duration.millis(13500);
 const container = document.body.appendChild(document.createElement("div"));
 const renderer = new Renderer({ source, sync, container });

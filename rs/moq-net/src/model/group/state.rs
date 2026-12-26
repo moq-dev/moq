@@ -608,8 +608,12 @@ pub(in crate::model) enum Origin {
 	Unchecked,
 	/// Frame 0 fit between its neighbors, so its start bounds theirs.
 	Bound,
+	/// Frame 0 landed at or below the track's eviction watermark, but sits at the group's own
+	/// key, which proves its start without a lower bound. Drives media-time expiry; the
+	/// watermark already bounds the groups above it, so it adds no bound of its own.
+	Verified,
 	/// Frame 0 landed at or below the track's eviction watermark, where its lower bound
-	/// may be gone. Accepted so backfill keeps working, but it neither bounds a neighbor
+	/// may be gone, off a key that proves nothing. Accepted so backfill keeps working, but it neither bounds a neighbor
 	/// nor drives media-time expiry.
 	Unverified,
 }

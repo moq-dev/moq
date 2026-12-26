@@ -34,6 +34,10 @@ PRs into `release` land through its merge queue as merge commits, so a cut keeps
 - Keep other binary files, such as images and fixtures, under 500 KiB; list an unavoidable exception in `sh/large-files.allow` with a reason.
 - Nix packages read the checked-in manifests and `Cargo.lock` directly through `rustPlatform.importCargoLock`. There is no generated per-crate plan to refresh. `quest land` can still refresh standalone `Cargo.lock` files after a queue drop (`quest.toml`'s `[land.generated]`), while the root lock and `workspace-hack` remain reviewed inputs. Pin every git dependency to its full 40-character `rev` so a moved pin never reuses a stale source.
 
+# Local feedback
+
+Use `just rs fast <crate> [filter]` for a package-scoped Rust inner loop and `just js fast <package> [filter]` for a focused JavaScript loop. Both keep checks scoped to the package being edited. Run `just check` for the changed workspace and `just ci` before pushing.
+
 # PRs
 
 If you're an outside contributor proposing a new feature or a change to the public API or wire format, please [open an issue](https://github.com/moq-dev/moq/issues/new) first so we can discuss the approach.
@@ -76,7 +80,7 @@ An agent that enqueues such a PR carries the approval in its own task; one relay
 Local checks and the merge queue select only what the diff touches, so a break can reach `main`; `just gate` runs the full suite, and Weekly release runs it on `main` (on x86-64, which `main`'s queue does not build) with the all-features tests. The rest of the feature matrix (`just rs features`, which includes the browser crates on `wasm32-wasip1`), optimized binding builds, macOS, Windows, and the other optional workflows run nightly on `main`.
 Repository tooling tests run whole files. `sh/gh/tooling-tests.py` finds each `*.test.{py,ts,sh}` under `sh/` and the other directories it names; add any file outside `sh/` that a new one reads to its `tooling` task in `quest.toml`, which caches it locally.
 Run the full suite with `just gh test`.
-The merge gate (`just ci`, `CI_STRICT=1`) lints the library, binary, and example Rust of affected crates that name a platform for macOS and Windows from Linux (`just rs cross-lint-changed`; the Nightly native lanes build every crate and run the tests), builds rustdoc with warnings denied, and runs the isolated Rust checks (`send-depth`, `frame-drop`); a local `just check` skips those to keep the edit loop fast, so run `just ci` before pushing. To run the Rust tests on macOS or Windows before merging, dispatch `platform.yml` on the branch, never the full Nightly.
+The merge gate (`just ci`, `CI_STRICT=1`) lints the library, binary, and example Rust of affected crates that name a platform for macOS and Windows from Linux (`just rs cross-lint-changed`; the Nightly native lanes build every crate and run the tests), builds rustdoc with warnings denied, runs the isolated Rust checks (`send-depth`, `frame-drop`), and enables the workspace dead-code, full Biome, and GitHub policy checks. A local `just check` skips those strict checks to keep the edit loop fast, except workflow edits still select their local GitHub policy check, so run `just ci` before pushing. To run the Rust tests on macOS or Windows before merging, dispatch `platform.yml` on the branch, never the full Nightly.
 
 `quest review` records each PR's risk tier, which [RISK.md](RISK.md) sets from its diff, in the body's `## Review` section.
 

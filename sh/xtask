@@ -4,7 +4,15 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
-binary=$(cd "$root" && cargo run --quiet --locked -p xtask -- path 2>"$log") || {
+if [[ -L "$root/target" && ! -e "$root/target" ]]; then
+	target=$(cd "$root" && readlink target)
+	[[ "$target" = /* ]] || target="$root/$target"
+	mkdir -p "$target"
+elif [[ ! -e "$root/target" ]]; then
+	mkdir -p "$root/target"
+fi
+xtask_target="${CARGO_TARGET_DIR:-target}/xtask"
+binary=$(cd "$root" && cargo run --quiet --locked -p xtask --target-dir "$xtask_target" -- path 2>"$log") || {
 	cat "$log" >&2
 	exit 1
 }

@@ -1073,6 +1073,7 @@ impl Producer {
 	pub(crate) fn starts_at_keys(&self) {
 		if let Ok(mut state) = self.modify() {
 			state.data.upstream.starts_at_keys = true;
+			state.cache.spans().sequenced();
 			state.data.upstream.placing += 1;
 		}
 	}

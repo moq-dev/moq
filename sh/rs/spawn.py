@@ -107,7 +107,7 @@ def strip_inline_tests(text: str) -> str:
     return "".join(out)
 
 
-def library_files(root: Path, word: str):
+def library_files(root: Path, word: str | None):
     """Each library source under rs/ naming `word`, relative to `root`, with its code."""
     for src in sorted(root.glob("rs/**/src")):
         # A library is a crate with a `src/lib.rs`; a binary-only crate is an edge.
@@ -119,11 +119,11 @@ def library_files(root: Path, word: str):
         for path in files:
             raw = path.read_text(errors="replace")
             # Only a file naming `word` or a test gate needs its literals told apart.
-            if word not in raw and "cfg(" not in raw:
+            if word is not None and word not in raw and "cfg(" not in raw:
                 texts[path] = ""
                 continue
             stripped = code(raw)
-            texts[path] = strip_inline_tests(stripped) if word in raw else ""
+            texts[path] = strip_inline_tests(stripped) if "cfg(" in raw else stripped
             # `mod name;` in `dir/mod.rs`, `lib.rs`, or `main.rs` lives beside it; elsewhere in `dir/file/`.
             base = path.parent if path.name in ("mod.rs", "lib.rs", "main.rs") else path.with_suffix("")
             for name in TEST_MOD_FILE.findall(stripped):
@@ -180,18 +180,30 @@ HEADER = """\
 """
 
 
-def ratchet(doc: str, allow: Path, header: str, found: Callable[[Path], dict[str, int]], noun: str, fix: str) -> int:
+def ratchet(
+    doc: str,
+    allow: Path,
+    header: str,
+    found: Callable[[Path], dict[str, int]],
+    noun: str,
+    fix: str,
+    current: dict[str, int] | None = None,
+    root: Path | None = None,
+    write: bool | None = None,
+) -> int:
     """The command line of a lint holding each file's `noun` count, from `found`, to the list at `allow`."""
     parser = argparse.ArgumentParser(description=doc, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--write", action="store_true", help="rewrite the list to the current counts")
     args = parser.parse_args()
-    current = found(args.root)
-    allowed = read_allow(args.root / allow)
-    if args.write:
+    selected_root = args.root if root is None else root
+    should_write = args.write if write is None else write
+    current = found(selected_root) if current is None else current
+    allowed = read_allow(selected_root / allow)
+    if should_write:
         reasons = {file: entry.reason for file, entry in allowed.items()}
         lines = (f"{file} {n} {reasons.get(file, '')}".rstrip() for file, n in sorted(current.items()))
-        (args.root / allow).write_text(header + "".join(f"{line}\n" for line in lines))
+        (selected_root / allow).write_text(header + "".join(f"{line}\n" for line in lines))
         return 0
     errors = []
     for file in sorted(current.keys() | allowed.keys()):

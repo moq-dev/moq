@@ -32,10 +32,6 @@ Imported 2026-12-25 from [#14240](https://github.com/moq-dev/moq/issues/14240).
 
 Public API: none. Wire: none.
 
-## Required
-
-- [Exempt zero-overlap cancel-then-resubscribe from route_audit doubled check](/quest/0.22.0/test-flakes-10/cancel-resubscribe-doubled-audit.md) - clears seed 35 under `route_audit::failures` so the 50-seed multi-frame sweep (`0..50`) passes cleanly
-
 ## Closes
 
 - [#14240](https://github.com/moq-dev/moq/issues/14240)
