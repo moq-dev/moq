@@ -348,7 +348,9 @@ async fn close_ends_at_the_deadline_on_a_stalled_socket() {
 	);
 	let server = server.unwrap();
 	let conn = server.connection().clone();
-	let web = server.handles.web.as_ref().expect("an HTTP/3 session");
+	let Mode::Web(web) = &server.handles.mode else {
+		panic!("an HTTP/3 session");
+	};
 	let settings = Arc::downgrade(web);
 	gate.blocked.store(true, Ordering::SeqCst);
 	server.close(2, "unauthorized");

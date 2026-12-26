@@ -83,8 +83,12 @@ impl Web {
 pub(super) struct Handles {
 	conn: connection::Connection,
 	pub(super) close: Arc<CloseReason>,
-	web: Option<Arc<Web>>,
-	alpn: Option<String>,
+	mode: Mode,
+}
+
+enum Mode {
+	Web(Arc<Web>),
+	Raw { alpn: Option<String> },
 }
 
 impl fmt::Debug for Handles {
@@ -108,7 +112,7 @@ impl Handles {
 impl Drop for Handles {
 	fn drop(&mut self) {
 		if self.record_local(0, "dropped") {
-			self.conn.close(0u32.into(), "dropped");
+			self.conn.close_for_drop(0u32.into(), "dropped");
 		}
 	}
 }
@@ -157,8 +161,7 @@ impl Session {
 			handles: Arc::new(Handles {
 				conn,
 				close,
-				web: Some(Arc::new(web)),
-				alpn: None,
+				mode: Mode::Web(Arc::new(web)),
 			}),
 		}
 	}
@@ -418,7 +421,7 @@ impl Session {
 			self.handles.close.set(Recorded::Connection(self.map_error(err)));
 			return;
 		}
-		let Some(web) = &self.handles.web else {
+		let Mode::Web(web) = &self.handles.mode else {
 			// Raw QUIC mode: no capsule needed. The connection decides which close stands,
 			// including an endpoint close it has yet to take, so record the one it took.
 			self.connection().close(code.into(), reason);
@@ -550,7 +553,10 @@ impl Session {
 
 	/// The WebTransport layering, or `None` on a raw QUIC session.
 	fn web(&self) -> Option<&Web> {
-		self.handles.web.as_deref()
+		match &self.handles.mode {
+			Mode::Web(web) => Some(web),
+			Mode::Raw { .. } => None,
+		}
 	}
 
 	/// The bytes in front of each datagram we send, naming the session.
@@ -575,8 +581,7 @@ impl Session {
 			handles: Arc::new(Handles {
 				conn,
 				close: Arc::new(CloseReason::new(true)),
-				web: None,
-				alpn,
+				mode: Mode::Raw { alpn },
 			}),
 		}
 	}
@@ -599,10 +604,10 @@ impl Session {
 	/// `WT-Available-Protocols`; for a raw QUIC session it is the negotiated ALPN.
 	/// `None` if neither was negotiated or the ALPN is not valid UTF-8.
 	pub fn protocol(&self) -> Option<&str> {
-		self.handles
-			.web
-			.as_ref()
-			.map_or(self.handles.alpn.as_deref(), |web| web.response.protocol.as_deref())
+		match &self.handles.mode {
+			Mode::Web(web) => web.response.protocol.as_deref(),
+			Mode::Raw { alpn } => alpn.as_deref(),
+		}
 	}
 
 	/// The error the session closed with. See [`crate::quic::driver::connection::Connection::closed`].
@@ -978,7 +983,7 @@ impl moq_net::transport::poll::Session for Session {
 		Self::protocol(self)
 	}
 	fn address(&self) -> moq_net::transport::Address {
-		if self.handles.web.is_some() {
+		if self.web().is_some() {
 			moq_net::transport::Address::Uri
 		} else {
 			moq_net::transport::Address::Setup
@@ -1008,7 +1013,7 @@ impl moq_net::transport::poll::Session for Session {
 	/// Only raw QUIC: a browser's WebTransport API may discard a reset stream's prefix unread
 	/// even when its QUIC stack negotiated RESET_STREAM_AT, and nothing here tells a browser apart.
 	fn reliable_reset(&self) -> bool {
-		self.handles.web.is_none() && self.connection().reset_stream_at()
+		self.web().is_none() && self.connection().reset_stream_at()
 	}
 	/// The connection's limits, which every WebTransport session on it shares.
 	fn set_limits(&self, limits: moq_net::transport::Limits) -> Result<(), moq_net::transport::LimitsError> {
