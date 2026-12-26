@@ -83,7 +83,10 @@ fn a_floor_skip_comes_back_only_unlimited() {
 	assert!(skipped.widens(1, Duration::MAX, bound));
 	assert!(!skipped.widens(6, Duration::MAX, bound), "judged at the bound already");
 	assert_eq!(skipped.widened(&Budget::uniform(Duration::MAX), bound), vec![1..=2]);
-	assert!(skipped.widened(&Budget::uniform(Duration::MAX), bound).is_empty(), "once");
+	assert!(
+		skipped.widened(&Budget::uniform(Duration::MAX), bound).is_empty(),
+		"once"
+	);
 }
 
 #[test]

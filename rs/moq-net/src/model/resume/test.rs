@@ -4388,14 +4388,18 @@ fn a_front_widened_to_unlimited_gets_what_the_floor_skipped() {
 			}
 			a.set_idle();
 			a.start_at(8).unwrap();
-			a.set_live(Some(crate::track::Position::group(8)), Some(false), None).unwrap();
+			a.set_live(Some(crate::track::Position::group(8)), Some(false), None)
+				.unwrap();
 			write(&a, 8);
 			routes.serve(a.consume());
 			let join = Subscription::default().with_ranges([track::Range::ALL.with_end(2)]);
-			let subscribing = logical.consume().subscribe(join.clone().with_max(Duration::from_secs(finite)));
+			let subscribing = logical
+				.consume()
+				.subscribe(join.clone().with_max(Duration::from_secs(finite)));
 			let mut sub = subscribing.now_or_never().unwrap().unwrap();
 			assert_eq!(drain(&mut sub, ordered), Vec::<u64>::new(), "{case}");
-			sub.update(join.clone().with_max(Duration::from_secs(finite * 2))).unwrap();
+			sub.update(join.clone().with_max(Duration::from_secs(finite * 2)))
+				.unwrap();
 			assert_eq!(drain(&mut sub, ordered), Vec::<u64>::new(), "{case}: wider");
 			sub.update(join.with_max(None)).unwrap();
 			let mut got = drain(&mut sub, ordered);

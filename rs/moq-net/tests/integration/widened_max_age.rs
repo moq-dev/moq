@@ -730,7 +730,9 @@ async fn old_run_chain(relay: bool, warm: bool, range: Range) -> (Chain, track::
 	}
 	let mut warming = Vec::new();
 	if warm {
-		let mut reader = chain.read(Subscription::default().with_ranges([keys(2000..=2000)])).await;
+		let mut reader = chain
+			.read(Subscription::default().with_ranges([keys(2000..=2000)]))
+			.await;
 		let group = kio::clock::timeout(TIMEOUT, reader.recv_group()).await.unwrap();
 		assert_eq!(group.unwrap().expect("a group").start, 2000);
 		warming.push(reader);
@@ -739,10 +741,18 @@ async fn old_run_chain(relay: bool, warm: bool, range: Range) -> (Chain, track::
 		.with_ranges([range])
 		.with_max(Duration::from_secs(5));
 	let mut viewer = kio::clock::timeout(TIMEOUT, chain.read(live)).await.unwrap();
-	assert_eq!(received(&mut viewer).await, [2000, 7000].into(), "relay={relay} warm={warm}");
+	assert_eq!(
+		received(&mut viewer).await,
+		[2000, 7000].into(),
+		"relay={relay} warm={warm}"
+	);
 	// Past the budget of both, so handing it out folds what lies below 2000.
 	append_millis(&chain.source, 14_000);
-	assert_eq!(received(&mut viewer).await, [14_000].into(), "relay={relay} warm={warm}");
+	assert_eq!(
+		received(&mut viewer).await,
+		[14_000].into(),
+		"relay={relay} warm={warm}"
+	);
 	(chain, viewer, warming)
 }
 

@@ -165,7 +165,8 @@ impl Skipped {
 		};
 		let widest = budget.widest();
 		let reverses = |verdict: Verdict| verdict.reversed(widest, bound);
-		if !(skipped.narrowest.map(Verdict::Budget).is_some_and(reverses) || skipped.floor && reverses(Verdict::Floor)) {
+		if !(skipped.narrowest.map(Verdict::Budget).is_some_and(reverses) || skipped.floor && reverses(Verdict::Floor))
+		{
 			return Vec::new();
 		}
 		let widened: Vec<_> = (skipped.runs.iter())

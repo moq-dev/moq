@@ -3919,7 +3919,11 @@ fn a_reader_widened_to_unlimited_gets_what_the_floor_skipped() {
 				assert_eq!(read_all(&mut reader, ordered), live, "{case}");
 				for &max in &finite[1..] {
 					reader.update(within(Duration::from_secs(max), last)).unwrap();
-					assert_eq!(read_all(&mut reader, ordered), Vec::<u64>::new(), "{case}: widened to {max}");
+					assert_eq!(
+						read_all(&mut reader, ordered),
+						Vec::<u64>::new(),
+						"{case}: widened to {max}"
+					);
 				}
 				let unlimited = within(Duration::ZERO, last).with_max(None);
 				reader.update(unlimited).unwrap();
@@ -6689,7 +6693,10 @@ fn a_sealed_copy_takes_an_answer_its_live_subscription_heard() {
 	let latest = Subscription::default().with_ranges([Range::from(Start::LATEST)]);
 	let mut reader = producer.subscribe(latest.with_max(None));
 	assert_eq!(drain_groups(&mut reader), [2000, 0]);
-	assert!(reader.poll_recv_group(&noop).is_pending(), "the final group may be newer");
+	assert!(
+		reader.poll_recv_group(&noop).is_pending(),
+		"the final group may be newer"
+	);
 	assert_eq!(producer.subscription().unwrap().asks, [8000]);
 	producer.time_starts([(8000, Some(2000))]);
 	assert!(reader.poll_recv_group(&noop).is_pending(), "the rest is fetched");
@@ -28497,7 +28504,10 @@ fn a_widening_past_the_skip_limit_retries_only_exact_exceptions() {
 	// Seed the same sparse verdicts a long-lived reader accumulates, with no
 	// cache or eviction history left. Keep the widening small.
 	for i in 0..crate::ledger::MAX_RUNS as u64 + 2 {
-		cursor.record.skipped.insert(2 * i + 1, Duration::from_millis(if i < 4 { 1 } else { 50 }));
+		cursor
+			.record
+			.skipped
+			.insert(2 * i + 1, Duration::from_millis(if i < 4 { 1 } else { 50 }));
 		cursor.record.delivered.insert(2 * i + 2);
 	}
 	cursor.record.delivered.fold_below(10, cursor.filter.window.groups());
