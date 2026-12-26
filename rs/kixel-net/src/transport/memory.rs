@@ -188,7 +188,7 @@ impl Conn {
 			close: self.close.clone(),
 			buffer: self.config.stream_buffer,
 			latency: self.config.latency,
-			done: false,
+			state: SendState::Open,
 			credit: send,
 		};
 		let reader = poll::Buffered::new(Chunks {
@@ -562,7 +562,8 @@ impl Channel {
 	/// unless a stop already said the reader reads no more. An earlier end stands, unless it
 	/// was a finish the reader has not fully read.
 	fn abort(&mut self, offset: u64, end: End) {
-		if self.end.is_none() || !self.messages.is_empty() {
+		if self.end.is_none() || !self.messages.is_empty() || (matches!(end, End::Reset(..)) && self.finished.is_some())
+		{
 			self.end = Some(end);
 		}
 		let mut keep = match self.end {
@@ -617,10 +618,18 @@ pub struct SendStream {
 	buffer: usize,
 	/// See [`Config::latency`].
 	latency: Duration,
-	/// This side finished or reset the stream.
-	done: bool,
+	/// This side's send state. A finished stream remains resettable until its FIN is
+	/// acknowledged, as on the real transports.
+	state: SendState,
 	/// The credit of a bidi stream the peer opened, held until this side is done.
 	credit: Option<Credit>,
+}
+
+enum SendState {
+	Open,
+	Finished,
+	Reset,
+	Acked,
 }
 
 impl poll::SendStream for SendStream {
@@ -658,7 +667,7 @@ impl poll::SendStream for SendStream {
 
 	/// Queue whole chunks while the channel has room, waiting when it starts full.
 	fn poll_write_buf<B: Buf>(&mut self, waiter: &kio::Waiter, buf: &mut B) -> Poll<Result<usize, Error>> {
-		if self.done {
+		if !matches!(self.state, SendState::Open) {
 			return Poll::Ready(Err(Error::Closed));
 		}
 		if !buf.has_remaining() {
@@ -709,7 +718,7 @@ impl poll::SendStream for SendStream {
 	}
 
 	fn finish(&mut self) -> Result<(), Error> {
-		if self.done {
+		if !matches!(self.state, SendState::Open) {
 			return Err(Error::Closed);
 		}
 		if let Some(err) = closed(&self.close) {
@@ -722,7 +731,7 @@ impl poll::SendStream for SendStream {
 		channel.end = Some(End::Fin);
 		channel.finished = landing(self.latency);
 		drop(channel);
-		self.done = true;
+		self.state = SendState::Finished;
 		self.credit = None;
 		Ok(())
 	}
@@ -732,15 +741,21 @@ impl poll::SendStream for SendStream {
 	}
 
 	fn reset_at(&mut self, offset: &u64, code: u32) {
-		if std::mem::replace(&mut self.done, true) {
+		if matches!(self.state, SendState::Reset | SendState::Acked) {
 			return;
 		}
 		// A closed session leaves its streams as they were, so the peer drains them. The
 		// close is checked under the channel lock so a concurrent close can't land between.
 		let mut channel = self.channel.lock();
+		// The channel records the acknowledgement as the reader drains it.
+		if matches!(self.state, SendState::Finished) && channel.sent().is_ready() {
+			self.state = SendState::Acked;
+			return;
+		}
 		if closed(&self.close).is_none() {
 			channel.abort(*offset, End::Reset(code, landing(self.latency)));
 		}
+		self.state = SendState::Reset;
 		drop(channel);
 		self.credit = None;
 	}
@@ -761,7 +776,9 @@ impl poll::SendStream for SendStream {
 impl Drop for SendStream {
 	/// Reset rather than finish, so a writer that went away is never read as complete.
 	fn drop(&mut self) {
-		poll::SendStream::reset(self, 0);
+		if matches!(self.state, SendState::Open) {
+			poll::SendStream::reset(self, 0);
+		}
 	}
 }
 

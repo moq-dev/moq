@@ -980,12 +980,14 @@ impl Recovery {
 			RecoveryState::Active {
 				mut sub,
 				finished,
-				draining: None,
+				draining,
 			} => {
-				if !finished {
-					sub.stream.writer.abort(&Error::Stream(StreamError::Cancel));
+				if finished {
+					sub.stream.writer.release();
 				}
-				sub.stream.reader.abort(&Error::Stream(StreamError::Cancel));
+				if draining.is_none() {
+					sub.stream.reader.abort(&Error::Stream(StreamError::Cancel));
+				}
 			}
 			_ => {}
 		}
@@ -1143,7 +1145,7 @@ impl Recovery {
 								self.serving.report_largest(largest.position, largest.ended);
 							}
 							// Starting past the run answers all of it, so nothing more is asked.
-							if !self.capped && from >= groups.end {
+							if !self.capped && from >= groups.end && !*finished {
 								self.capped = true;
 								cap(&self.groups, active)?;
 							}

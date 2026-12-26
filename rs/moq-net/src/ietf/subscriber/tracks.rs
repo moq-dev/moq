@@ -874,8 +874,7 @@ enum SubscribeTracksState {
 		/// A peer streaming skips must not hold the session's other tasks.
 		budget: kio::coop::Budget,
 	},
-	/// Cancelled: reading until the peer closes its own half. A draft-18 FIN leaves the
-	/// writer to reset only once that is done.
+	/// Cancelled: reading until the peer closes its own half.
 	Draining {
 		reader: crate::coding::Reader<crate::transport::boxed::RecvStream, Version>,
 		_writer: Option<Writer<crate::transport::boxed::SendStream, Version>>,
@@ -1025,7 +1024,7 @@ impl SubscribeTracks {
 					// PUBLISHes it made stay ours.
 					tracing::debug!(prefix = %crate::path::Rooted(this.origin.root(), prefix), "subscribe_tracks cancelled");
 					let SubscribeTracksState::Listing {
-						stream: Stream { writer, mut reader },
+						stream: Stream { mut writer, mut reader },
 						messages,
 						budget,
 						..
@@ -1039,16 +1038,12 @@ impl SubscribeTracks {
 						writer.abort(&Error::Stream(crate::StreamError::Cancel));
 						return Poll::Ready(Ok(()));
 					}
-					let writer = match request_stream::fin_cancels(this.version) {
-						true => {
-							let mut writer = writer;
-							let _ = writer.finish();
-							Some(writer)
-						}
-						false => {
-							writer.abort(&Error::Stream(crate::StreamError::Cancel));
-							None
-						}
+					let writer = if request_stream::fin_cancels(this.version) {
+						let _ = writer.finish_and_release();
+						Some(writer)
+					} else {
+						writer.abort(&Error::Stream(crate::StreamError::Cancel));
+						None
 					};
 					self.state = SubscribeTracksState::Draining {
 						reader,
@@ -1535,7 +1530,7 @@ impl Watch {
 		// A pause still held back would go out truncated behind a FIN.
 		match upstream.stream.writer.is_flushed() {
 			true => {
-				let _ = upstream.stream.writer.finish();
+				let _ = upstream.stream.writer.finish_and_release();
 			}
 			false => upstream.stream.writer.abort(&Error::Stream(crate::StreamError::Cancel)),
 		}

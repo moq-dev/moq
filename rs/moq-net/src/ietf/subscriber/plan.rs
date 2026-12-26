@@ -2378,7 +2378,7 @@ impl SubscribeOnce {
 				let mut stream = req.stream;
 				match stream.writer.is_flushed() {
 					true => {
-						stream.writer.finish().ok();
+						stream.writer.finish_and_release().ok();
 					}
 					false => stream.writer.abort(&Error::Stream(crate::StreamError::Cancel)),
 				}
@@ -3195,7 +3195,7 @@ impl LearnTrackStatus {
 					};
 					match res {
 						Some(SetupResponse::Response(response)) => {
-							let _ = stream.writer.finish();
+							let _ = stream.writer.finish_and_release();
 							LearnStep::Answered {
 								asked,
 								stream,

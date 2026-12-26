@@ -425,7 +425,7 @@ impl kio::Task for SubFillRun {
 						self.finish_err(err);
 						return Poll::Ready(());
 					}
-					if let Err(err) = stream.writer.finish() {
+					if let Err(err) = stream.writer.finish_and_release() {
 						self.finish_err(err);
 						return Poll::Ready(());
 					}

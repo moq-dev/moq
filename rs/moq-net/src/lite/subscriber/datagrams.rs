@@ -321,7 +321,11 @@ impl DatagramServe {
 					let Some(mut writer) = writer.take() else {
 						return Poll::Ready(Ok(()));
 					};
-					if writer.finish().is_err() || !version.waits_for_subscriber_fin() {
+					if !version.waits_for_subscriber_fin() {
+						let _ = writer.finish_and_release();
+						return Poll::Ready(Ok(()));
+					}
+					if writer.finish().is_err() {
 						return Poll::Ready(Ok(()));
 					}
 					self.state = DatagramState::Finish { writer };

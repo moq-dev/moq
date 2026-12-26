@@ -401,12 +401,8 @@ fn finish_closes_once_drained() {
 	assert!(ready(send.poll_closed(&noop())).is_ok());
 	assert_eq!(ready(read(&mut recv, usize::MAX)).unwrap(), None);
 
-	// A reset after the finish is ignored, so the reader still gets everything.
-	let (mut send, mut recv) = uni(&a, &b);
-	ready(write(&mut send, &Bytes::from_static(b"kept"))).unwrap();
-	send.finish().unwrap();
+	// An acknowledged FIN can no longer be reset.
 	send.reset(2);
-	assert_eq!(text(read(&mut recv, usize::MAX)), "kept");
 	assert_eq!(ready(read(&mut recv, usize::MAX)).unwrap(), None);
 
 	// A reader that stops after taking everything leaves the writer finished.
@@ -419,6 +415,30 @@ fn finish_closes_once_drained() {
 	send.finish().unwrap();
 	drop(recv);
 	assert!(matches!(ready(send.poll_closed(&noop())), Err(Error::Stopped(0))));
+}
+
+#[test]
+fn reset_before_a_finished_stream_lands_replaces_the_fin() {
+	kio::clock::sim::run(async {
+		let latency = Duration::from_millis(10);
+		let (a, b) = pair(Config {
+			latency,
+			..Default::default()
+		});
+		let (mut send, mut recv) = uni(&a, &b);
+		send.finish().unwrap();
+		assert!(send.poll_closed(&noop()).is_pending());
+		send.reset(2);
+		assert!(matches!(kio::wait(|w| recv.poll_reset(w)).await, Error::Reset(2)));
+
+		let (mut send, mut recv) = uni(&a, &b);
+		ready(write(&mut send, &Bytes::from_static(b"head-body"))).unwrap();
+		send.finish().unwrap();
+		send.reset_at(&4, 7);
+		send.reset(2);
+		assert_eq!(landed(&mut recv).await.unwrap(), "head");
+		assert!(matches!(kio::wait(|w| recv.poll_reset(w)).await, Error::Reset(7)));
+	});
 }
 
 /// An offset is acknowledged once the reader took every byte before it, and still is after a
