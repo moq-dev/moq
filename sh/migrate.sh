@@ -13,13 +13,13 @@
 #
 # Usage: sh/migrate.sh [BASE]
 #
-# BASE resolves as in sh/changed.sh. RELEASE (default origin/release) names the
+# BASE resolves as in `quest changed`. RELEASE (default origin/release) names the
 # published branch.
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
 
-base=$(sh/changed.sh --merge-base "${1:-}")
+base=$(quest changed --merge-base "${1:-}")
 release=${RELEASE:-origin/release}
 
 guides=()

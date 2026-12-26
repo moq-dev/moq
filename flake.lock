@@ -36,22 +36,6 @@
     },
     "nixpkgs-bun": {
       "locked": {
-        "lastModified": 1796878850,
-        "narHash": "sha256-TlmpqH6o1ciXoNPdBIHY8RT2AiH9EOpE5wBr7PCz4eI=",
-        "owner": "NixOS",
-        "repo": "nixpkgs",
-        "rev": "aa994752b26810444f71141fd14eb427c0748824",
-        "type": "github"
-      },
-      "original": {
-        "owner": "NixOS",
-        "ref": "nixpkgs-unstable",
-        "repo": "nixpkgs",
-        "type": "github"
-      }
-    },
-    "nixpkgs-bun_2": {
-      "locked": {
         "lastModified": 1796122893,
         "narHash": "sha256-yWdn0ZJynCd2MH6Phnh4CBRNBgvkEQt07eGAvPh0yQ8=",
         "owner": "NixOS",
@@ -67,22 +51,6 @@
       }
     },
     "nixpkgs_2": {
-      "locked": {
-        "lastModified": 1744536153,
-        "narHash": "sha256-awS2zRgF4uTwrOKwwiJcByDzDOdo3Q1rPZbiHQg/N38=",
-        "owner": "NixOS",
-        "repo": "nixpkgs",
-        "rev": "18dd725c29603f582cf1900e0d25f9f1063dbf11",
-        "type": "github"
-      },
-      "original": {
-        "owner": "NixOS",
-        "ref": "nixpkgs-unstable",
-        "repo": "nixpkgs",
-        "type": "github"
-      }
-    },
-    "nixpkgs_3": {
       "locked": {
         "lastModified": 1796122893,
         "narHash": "sha256-yWdn0ZJynCd2MH6Phnh4CBRNBgvkEQt07eGAvPh0yQ8=",
@@ -104,17 +72,16 @@
           "flake-utils"
         ],
         "nixpkgs": "nixpkgs",
-        "nixpkgs-bun": "nixpkgs-bun",
         "rust-overlay": "rust-overlay",
         "token-max": "token-max",
         "treefmt-nix": "treefmt-nix"
       },
       "locked": {
-        "lastModified": 1798204631,
-        "narHash": "sha256-NemQvXBjwy5CZM2efVAbSlvE0mDSKFzfpOKLULFVubE=",
+        "lastModified": 1798265281,
+        "narHash": "sha256-pbKBVq7ze2EYpLEuP8PXMMEWH3jwpTYyAjHbJk4xYEs=",
         "owner": "kixel-ai",
         "repo": "quest",
-        "rev": "7248306aa0b4ee346a2610e15f11fad87df0eb2e",
+        "rev": "e23109528a6149c357fb540a6ae709befda4f883",
         "type": "github"
       },
       "original": {
@@ -129,8 +96,8 @@
           "swole",
           "flake-utils"
         ],
-        "nixpkgs": "nixpkgs_3",
-        "nixpkgs-bun": "nixpkgs-bun_2",
+        "nixpkgs": "nixpkgs_2",
+        "nixpkgs-bun": "nixpkgs-bun",
         "rust-overlay": "rust-overlay_2",
         "token-max": "token-max_2",
         "treefmt-nix": "treefmt-nix_2"
@@ -166,7 +133,10 @@
     },
     "rust-overlay": {
       "inputs": {
-        "nixpkgs": "nixpkgs_2"
+        "nixpkgs": [
+          "quest",
+          "nixpkgs"
+        ]
       },
       "locked": {
         "lastModified": 1798188568,

@@ -337,7 +337,6 @@ tier = "pr"
 tags = ["tooling"]
 paths = [
     "sh/api-diff/",
-    "sh/changed.sh",
     "sh/flake-inputs.py",
     "sh/jq.sh",
     "sh/rs/lock-seeds.py",
