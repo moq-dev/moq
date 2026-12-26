@@ -369,37 +369,39 @@ fn frames_bound_one_group_at_both_ends() {
 }
 
 /// The sweep in `first_frames` keeps exactly the positions a scan of every range per
-/// position keeps: those no more than one range may cover.
+/// position keeps: those no more than one range covers, as asked or where it was placed, which
+/// may be nowhere.
 #[test]
 fn first_frames_matches_a_scan_of_every_range() {
 	use rand::{RngExt, SeedableRng};
 	let mut rng = rand::rngs::StdRng::seed_from_u64(0x6672616d6573);
 	for _ in 0..2000 {
-		let anchor = |rng: &mut rand::rngs::StdRng| match rng.random_range(0..3) {
-			0 => None,
-			_ => Some(rng.random_range(0..8)),
-		};
-		let ranges: Vec<track::Range> = (0..rng.random_range(0..6))
-			.map(|_| track::Range {
-				start: anchor(&mut rng).map_or(crate::track::Start::Oldest, crate::track::Start::Time),
-				end: rng.random_bool(0.6).then(|| anchor(&mut rng)).flatten(),
-				..Default::default()
+		let covers: Vec<_> = (0..rng.random_range(0..6))
+			.filter_map(|_| {
+				let start = rng.random_range(0..8);
+				let end = rng.random_bool(0.6).then(|| rng.random_range(0..8));
+				// A live join reads from where it was placed, and any other as asked.
+				match rng.random_bool(0.3) {
+					true => Some(start..=end.unwrap_or(u64::MAX)).filter(|groups| !groups.is_empty()),
+					false => covered(&track::Range {
+						start: match rng.random_bool(0.7) {
+							true => crate::track::Start::Time(start),
+							false => crate::track::Start::Oldest,
+						},
+						end,
+						..Default::default()
+					}),
+				}
 			})
 			.collect();
 		let positions: Vec<(u64, u64)> = (0..rng.random_range(0..4))
 			.map(|_| (rng.random_range(0..8), rng.random_range(1..4)))
 			.collect();
 		let scanned: Vec<(u64, u64)> = (positions.iter().copied())
-			.filter(|(group, _)| {
-				let covers = |range: &&track::Range| match (range.start, range.end) {
-					(crate::track::Start::Time(start), _) if start > *group => false,
-					(_, Some(end)) if end < *group => false,
-					_ => true,
-				};
-				ranges.iter().filter(covers).nth(1).is_none()
-			})
+			.filter(|(group, _)| covers.iter().filter(|groups| groups.contains(group)).count() <= 1)
 			.collect();
-		assert_eq!(first_frames(&positions, &ranges), scanned, "{ranges:?} {positions:?}");
+		let first = first_frames(positions.iter().copied(), covers.iter().cloned());
+		assert_eq!(first, scanned, "{covers:?} {positions:?}");
 	}
 }
 
@@ -7593,13 +7595,14 @@ async fn lite07_a_position_end_parks_the_group_until_an_update_moves_it() {
 		.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"bbbb".as_slice()))
 		.unwrap();
 	let mut ranges = vec![at(Some(1))];
+	// Placed at group 1: a time start at 1 would land on group 0, whose span holds it, and want it whole.
 	ranges.push(lite::Range {
-		start: Some(lite::Anchor::Time(1)),
+		start: position(1, 0),
 		end: None,
 		..lite::Range::OPEN
 	});
 	let bounds = Bounds::new(&ranges, None);
-	let subscriber = track.subscribe(track::Subscription::default().with_ranges(bounds.ranges.iter().copied()));
+	let subscriber = track.subscribe(bounds.groups());
 	let streams = Log::default();
 	let (run, mut writer, _log) = lite07_run(SinkSession::new(streams.clone()), subscriber);
 	let mut run = TrackRun::new(run.ctx, run.track, bounds, 0, (run.steer_tx, run.steerings));
@@ -7718,32 +7721,326 @@ async fn lite07_position_cap_keeps_group_fin() {
 	}
 }
 
+/// The frame payloads of a lite-07 Group Stream served from frame 0, past its header, and its
+/// GROUP_END's delta, if it carried one.
+fn decode_records(mut buf: &[u8]) -> (Vec<Vec<u8>>, Option<u64>) {
+	let mut frames = Vec::new();
+	let mut group_end = None;
+	while !buf.is_empty() {
+		let size = crate::coding::decode_buf(&mut buf, Version::Lite07, |r, _| r.varint()).unwrap();
+		if size == 0 {
+			let delta = crate::coding::decode_buf(&mut buf, Version::Lite07, |r, _| r.varint()).unwrap();
+			group_end = Some(delta);
+		} else {
+			// Every FRAME but frame 0, at the group's start, carries a delta.
+			if !frames.is_empty() {
+				let _ = crate::coding::decode_buf(&mut buf, Version::Lite07, |r, _| r.varint()).unwrap();
+			}
+			let size = size as usize - 1;
+			frames.push(buf[..size].to_vec());
+			buf = &buf[size..];
+		}
+	}
+	(frames, group_end)
+}
+
+/// The Position at frame `frame` of group `group`, as an anchor.
+fn position(group: u64, frame: u64) -> Option<lite::Anchor> {
+	Some(lite::Anchor::Absolute(track::Position { group, frame }))
+}
+
+/// A lite-07 run serving `ranges` of `track`, placed as its SUBSCRIBE asked them, with the logs of
+/// its group streams and its Subscribe Stream.
+fn placed_run(
+	track: &track::Producer,
+	ranges: &[lite::Range],
+) -> (TrackRun, Writer<crate::transport::boxed::SendStream, Version>, Log, Log) {
+	let session = Log::default();
+	let (run, writer, log) = lite07_policy_run(SinkSession::new(session.clone()), track, ranges);
+	(run, writer, session, log)
+}
+
+/// A placed live join starts where it was placed, whatever delivery starts at, on the track's own
+/// publisher, with a fill handler or not, and on a relay's copy: the groups from there its max
+/// already expired are named in SUBSCRIBE_OLD, so no group in the range goes unnamed.
+#[kio::test]
+async fn lite07_a_joined_start_names_the_groups_its_max_expired() {
+	for (fills, received) in [(false, false), (true, false), (false, true)] {
+		let case = format!("fills={fills} received={received}");
+		let mut track = track_producer("test");
+		if received {
+			track.received();
+		}
+		let requests = fills.then(|| track.requests());
+		// Groups 1..4 are 5 s behind the last two; group 4 may still reach up to them.
+		for key in [1, 2, 3, 4, 5004, 5005] {
+			write_group(&mut track, key, key);
+		}
+		let range = lite::Range {
+			start: Some(lite::Anchor::Joined {
+				at: track::Position::group(1),
+				max: Some(Duration::from_secs(1)),
+			}),
+			end: None,
+			..lite::Range::OPEN
+		};
+		let (mut run, mut writer, session, log) = placed_run(&track, &[range]);
+		let waiter = kio::Waiter::noop();
+		loop {
+			while run.poll_step(&mut writer, &waiter).is_ready() {}
+			// The store lacks whatever the cache does.
+			let Some(Poll::Ready(Ok(Some(fill)))) =
+				requests.as_ref().map(|requests| requests.poll_requested_fill(&waiter))
+			else {
+				break;
+			};
+			fill.drop_groups(fill.start().group..fill.end());
+		}
+		let answered = responses(&mut writer, &log).await;
+		assert_eq!(starts(&answered), [(0, Some(1))], "{case}");
+		let old: Vec<_> = (answered.iter())
+			.filter_map(|msg| match msg {
+				lite::SubscribeResponse::Old(old) => Some(old.groups.clone()),
+				_ => None,
+			})
+			.collect();
+		for key in 1..4 {
+			assert!(
+				old.iter().any(|groups| groups.contains(&key)),
+				"{case}: group {key} is not named old: {answered:?}"
+			);
+		}
+		assert_eq!(group_headers(&session, Version::Lite07), [4, 5004, 5005], "{case}");
+	}
+}
+
+/// A bounded placed join over history the publisher skipped starts where it was placed, though
+/// delivery starts past its end at another range, so the skip is named and the one-shot
+/// SUBSCRIBE closes at once rather than wait for the track to end.
+#[kio::test]
+async fn lite07_a_joined_range_below_delivery_names_its_skips() {
+	for received in [false, true] {
+		let mut track = track_producer("test");
+		if received {
+			track.received();
+		}
+		track.skip_groups(0..5);
+		for key in [5, 6] {
+			write_group(&mut track, key, key);
+		}
+		let ranges = [
+			lite::Range {
+				start: Some(lite::Anchor::Joined {
+					at: track::Position::group(0),
+					max: None,
+				}),
+				end: position(5, 0),
+				..lite::Range::OPEN
+			},
+			lite::Range {
+				start: position(6, 0),
+				end: position(7, 0),
+				..lite::Range::OPEN
+			},
+		];
+		let (mut run, mut writer, session, log) = placed_run(&track, &ranges);
+		run.set_peer_fin();
+		let closed = loop {
+			match run.poll_step(&mut writer, &kio::Waiter::noop()) {
+				Poll::Ready(res) => {
+					if res.unwrap().is_break() {
+						break true;
+					}
+				}
+				Poll::Pending => break false,
+			}
+		};
+		let answered = responses(&mut writer, &log).await;
+		assert_eq!(
+			starts(&answered),
+			[(0, Some(0)), (1, Some(6))],
+			"{received}: {answered:?}"
+		);
+		assert_eq!(holes(&mut writer, &log).await, [("skip", 0..5)], "received={received}");
+		assert_eq!(group_headers(&session, Version::Lite07), [6], "received={received}");
+		assert!(closed, "received={received}: closes while the track is live");
+	}
+}
+
+/// Write a frame to open group `key` of a millisecond track.
+fn write_frame(group: &mut group::Producer, millis: u64, payload: &'static [u8]) {
+	group
+		.write_frame(Frame::new(Timestamp::from_millis(millis).unwrap(), payload))
+		.unwrap();
+}
+
+/// A live join placed past a group does not cover it, so another range's Position end still cuts
+/// that group: whether the join was placed by its subscriber or by this hop.
+#[kio::test]
+async fn lite07_a_join_placed_past_a_group_leaves_its_stop() {
+	let joined = lite::Anchor::Joined {
+		at: track::Position::group(3),
+		max: None,
+	};
+	let latest = lite::Anchor::Live {
+		latest: true,
+		max: None,
+	};
+	for start in [joined, latest] {
+		let mut track = track_producer("test");
+		write_group(&mut track, 1, 1);
+		let mut group = track.create_empty(group::Info { start: 2 }).unwrap();
+		write_frame(&mut group, 2, b"aaaa");
+		write_frame(&mut group, 2, b"bbbb");
+		write_group(&mut track, 3, 3);
+		let ranges = [
+			lite::Range {
+				start: position(1, 0),
+				end: position(2, 1),
+				..lite::Range::OPEN
+			},
+			lite::Range {
+				start: Some(start),
+				end: None,
+				..lite::Range::OPEN
+			},
+		];
+		let (mut run, mut writer, session, _log) = placed_run(&track, &ranges);
+		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		assert_eq!(group_headers(&session, Version::Lite07), [1, 2, 3], "{start:?}");
+		let (_, bytes) = group_stream(&session, Version::Lite07, 2).unwrap();
+		assert_eq!(decode_records(&bytes), (vec![b"aaaa".to_vec()], None), "{start:?}");
+		assert_eq!(run.machines(), 0, "{start:?}: the slice's stream FINed");
+		assert!(session.resets().is_empty(), "{start:?}");
+	}
+}
+
+/// A live join placed past its own Position end covers no group, so it cuts none: a group in
+/// flight for the range it replaced goes on to its GROUP_END. While the join waits to be placed,
+/// as on a relay whose upstream has yet to say where the live edge is, it cuts nothing either.
+#[kio::test]
+async fn lite07_a_join_placed_past_its_end_cuts_no_group() {
+	for (waits, ends) in [(false, 1), (true, 1), (true, 3)] {
+		let case = format!("waits={waits} ends={ends}");
+		let mut track = track_producer("test");
+		if waits {
+			track.received();
+			track.anchored();
+			track.await_edge();
+		}
+		let mut group = track.create_empty(group::Info { start: 2 }).unwrap();
+		write_frame(&mut group, 2, b"aaaa");
+		let first = lite::Range {
+			start: position(2, 0),
+			end: position(3, 0),
+			..lite::Range::OPEN
+		};
+		let (mut run, mut writer, session, _log) = placed_run(&track, &[first]);
+		let mut drive = |run: &mut TrackRun| while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {};
+		drive(&mut run);
+		assert_eq!(group_headers(&session, Version::Lite07), [2], "{case}: in flight");
+
+		write_group(&mut track, 3, 3);
+		let live = lite::Range {
+			start: Some(lite::Anchor::Live {
+				latest: true,
+				max: None,
+			}),
+			end: position(2, ends),
+			..lite::Range::OPEN
+		};
+		run.update(lite07_add(&run, &[], 1, &[live]));
+		drive(&mut run);
+		write_frame(&mut group, 2, b"bbbb");
+		drive(&mut run);
+		if waits {
+			assert_eq!(run.track.resolved_range(1), None, "{case}: still waiting");
+			track.report_latest(Some(track::Latest { through: None }));
+			track.answer_edge();
+			drive(&mut run);
+		}
+		let resolved = run.track.resolved_range(1).expect("placed");
+		assert!(resolved.end <= Some(resolved.start), "{case}: covers no group");
+		write_frame(&mut group, 2, b"cccc");
+		group.finish_at(3).unwrap();
+		drive(&mut run);
+		let (_, bytes) = group_stream(&session, Version::Lite07, 2).unwrap();
+		let (frames, end) = decode_records(&bytes);
+		assert_eq!(frames, [b"aaaa", b"bbbb", b"cccc"], "{case}");
+		assert!(end.is_some(), "{case}: GROUP_END follows the last frame");
+		assert!(session.resets().is_empty(), "{case}");
+	}
+}
+
+/// A join still waiting to be placed may cover a group, so another range's stop waits for it, and
+/// cuts the group in flight once the join lands past it, with no update to say so.
+#[kio::test]
+async fn lite07_a_stop_waits_for_a_join_to_be_placed() {
+	let mut track = track_producer("test");
+	track.received();
+	track.anchored();
+	track.await_edge();
+	let mut group = track.create_empty(group::Info { start: 2 }).unwrap();
+	write_frame(&mut group, 2, b"aaaa");
+	let ranges = [
+		lite::Range {
+			start: position(2, 0),
+			end: position(2, 1),
+			..lite::Range::OPEN
+		},
+		lite::Range {
+			start: Some(lite::Anchor::Live {
+				latest: true,
+				max: None,
+			}),
+			end: None,
+			..lite::Range::OPEN
+		},
+	];
+	let (mut run, mut writer, session, _log) = placed_run(&track, &ranges);
+	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	assert_eq!(run.machines(), 1, "group 2 is in flight");
+
+	write_group(&mut track, 3, 3);
+	track.report_latest(Some(track::Latest { through: None }));
+	track.answer_edge();
+	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	assert_eq!(run.machines(), 0, "cut and FINed");
+	write_frame(&mut group, 2, b"bbbb");
+	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	let (_, bytes) = group_stream(&session, Version::Lite07, 2).unwrap();
+	assert_eq!(decode_records(&bytes), (vec![b"aaaa".to_vec()], None));
+	assert!(session.resets().is_empty());
+}
+
+/// A time start still waiting to be placed lands at or before every group from its time on, so its
+/// range's end cuts the group in flight without waiting for its upstream to answer.
+#[kio::test]
+async fn lite07_a_waiting_time_start_keeps_its_stop() {
+	let track = track_producer("test");
+	track.received();
+	track.anchored();
+	let mut group = track.create_empty(group::Info { start: 9 }).unwrap();
+	write_frame(&mut group, 9, b"aaaa");
+	write_frame(&mut group, 9, b"bbbb");
+	let range = lite::Range {
+		start: Some(lite::Anchor::Time(5)),
+		end: position(9, 1),
+		..lite::Range::OPEN
+	};
+	let (mut run, mut writer, session, _log) = placed_run(&track, &[range]);
+	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	assert_eq!(run.track.resolved_range(0), None, "still waits on its upstream");
+	assert_eq!(run.machines(), 0, "cut and FINed");
+	let (_, bytes) = group_stream(&session, Version::Lite07, 9).unwrap();
+	assert_eq!(decode_records(&bytes), (vec![b"aaaa".to_vec()], None));
+}
+
 /// A finished group of N frames requested with exclusive End at Position(G, N) still emits
 /// GROUP_END (because the group finished at End, not past it), whereas one with more
 /// frames past End closes with bare FIN without GROUP_END.
 #[kio::test]
 async fn lite07_position_end_at_exact_finish_emits_group_end() {
-	let decode_records = |mut buf: &[u8]| -> (Vec<Vec<u8>>, Option<u64>) {
-		let mut frames = Vec::new();
-		let mut group_end = None;
-		while !buf.is_empty() {
-			let size = crate::coding::decode_buf(&mut buf, Version::Lite07, |r, _| r.varint()).unwrap();
-			if size == 0 {
-				let delta = crate::coding::decode_buf(&mut buf, Version::Lite07, |r, _| r.varint()).unwrap();
-				group_end = Some(delta);
-			} else {
-				// Every FRAME but frame 0, at the group's start, carries a delta.
-				if !frames.is_empty() {
-					let _ = crate::coding::decode_buf(&mut buf, Version::Lite07, |r, _| r.varint()).unwrap();
-				}
-				let size = size as usize - 1;
-				frames.push(buf[..size].to_vec());
-				buf = &buf[size..];
-			}
-		}
-		(frames, group_end)
-	};
-
 	let track = track::Producer::new(
 		Arc::new(broadcast::Info::default()),
 		"test",

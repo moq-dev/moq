@@ -30,6 +30,9 @@ pub(super) struct TrackRun {
 	/// Lite-07: each live range ending partway through a group, by Range ID, with that group
 	/// and the frame it stops before, so an edit recomputes [`Frames::stops`] from what is live.
 	stops: std::collections::BTreeMap<u64, (u64, u64)>,
+	/// Lite-07: the track's [`track::Subscriber::placements`] when `frames` was last computed,
+	/// `None` once an edit outdates it; see [`Self::place_frames`].
+	framed: Option<u64>,
 	/// The requested ranges in the model's whole groups, by Range ID, and what the read
 	/// cursor needs of them, kept current per edit.
 	pub(super) requested: Requested,
@@ -97,8 +100,11 @@ pub(super) struct TrackRun {
 pub(super) struct Unstarted {
 	/// It starts with a live join not yet placed, which starts at the history this hop vouches
 	/// for from where it is placed, whatever its max: delivery names the groups the max expired
-	/// as old. A placed join starts where it was placed, as a time start does.
+	/// as old.
 	joins: bool,
+	/// It starts with a live join already placed, which starts there wherever delivery does:
+	/// delivery names the groups from there that expired as old, and those skipped as skipped.
+	joined: bool,
 	/// It follows the live edge, starting with a live join or ending at none, so its answer
 	/// waits until this hop knows the largest position.
 	live: bool,
@@ -112,9 +118,11 @@ impl Unstarted {
 	/// `range`, a live join already `placed` or not, asked with no end when `open`.
 	pub(super) fn new(range: &crate::track::Range, placed: bool, open: bool) -> Self {
 		use crate::track::Start;
+		let live = matches!(range.start, Start::Live { .. });
 		Self {
-			joins: matches!(range.start, Start::Live { .. }) && !placed,
-			live: (matches!(range.start, Start::Live { .. }) && !placed) || open,
+			joins: live && !placed,
+			joined: live && placed,
+			live: (live && !placed) || open,
 			oldest: range.start == Start::Oldest,
 			time: range.time(),
 		}
@@ -143,8 +151,11 @@ impl Unstarted {
 	/// A live join starts at the history this hop vouches for from where it was placed, even
 	/// past groups its max expired, which delivery names as old, so a wider max reads them
 	/// later; that may be below where delivery starts, since a relay serves first the groups it
-	/// holds, before those the join is owed arrive, and delivery then starts there too. On the
-	/// track's own publisher, whose groups are the source's answer, any other range starts where
+	/// holds, before those the join is owed arrive, and delivery then starts there too. A join
+	/// placed before it was asked starts right there, on any copy, unless the source knows no
+	/// group can start in its range.
+	///
+	/// On the track's own publisher, whose groups are the source's answer, any other range starts where
 	/// the source does (see [`track::Subscriber::source_start`]), so a relay's fill reaching back
 	/// past its live join is served the history the source still keeps, and one in which no group
 	/// will start has none. Elsewhere, a time lookup or a range a copy placed as its upstream answered starts
@@ -162,6 +173,13 @@ impl Unstarted {
 		let from = delivery.at();
 		let start = match placer {
 			_ if self.joins => Some(track.join_start(resolved.start, Duration::MAX)),
+			Placer::Source if self.joined => {
+				match track.source_start(resolved.start, self.reach(resolved), resolved.end, waiter) {
+					SourceStart::Empty => None,
+					SourceStart::Named(_) | SourceStart::At { .. } => Some(resolved.start),
+				}
+			}
+			_ if self.joined => Some(resolved.start),
 			Placer::Source => match track.source_start(resolved.start, self.reach(resolved), resolved.end, waiter) {
 				SourceStart::Empty => None,
 				SourceStart::Named(at) => Some(at),
@@ -320,6 +338,7 @@ impl TrackRun {
 			frames: bounds.frames,
 			positions: bounds.positions,
 			stops: bounds.stops,
+			framed: None,
 			refused: None,
 			ctx,
 			track,
@@ -790,8 +809,6 @@ impl TrackRun {
 			self.requested.insert(id, range, placed.get(&id).copied(), open);
 		}
 		// Retired and replaced ranges take their frame bounds with them.
-		let had = !self.positions.is_empty();
-		let stopped = !self.stops.is_empty();
 		for id in retired.iter().chain(added.iter().map(|(id, _)| id)) {
 			self.positions.remove(id);
 			self.stops.remove(id);
@@ -811,14 +828,68 @@ impl TrackRun {
 		self.spanned_pending.extend(std::mem::take(&mut self.spanned_covered));
 		self.positions.extend(positions);
 		self.stops.extend(stopping);
-		if had || !self.positions.is_empty() {
-			self.frames.first = first_frames(self.positions.values(), self.requested.ranges.values());
-		}
-		if stopped || !self.stops.is_empty() {
-			self.frames.stops = stops(self.stops.values(), self.requested.ranges.values());
-			self.ctx.outcomes.set_stops(&self.frames.stops);
-		}
+		self.framed = None;
+		self.place_frames();
 		moved.then_some(named)
+	}
+
+	/// Lite-07: recompute [`Self::frames`] from the groups each range covers where it was placed,
+	/// once an edit or a placement moved one. Returns whether a stop moved, which the groups in
+	/// flight follow.
+	///
+	/// A range still unplaced may cover any group up to its end, so meanwhile it keeps every other
+	/// range from stopping one there. A live join stops none itself either, as it may land past its
+	/// end: a stream cut short is never resumed.
+	fn place_frames(&mut self) -> bool {
+		if !self.ctx.version.has_ranges()
+			|| (self.positions.is_empty()
+				&& self.stops.is_empty()
+				&& self.frames.first.is_empty()
+				&& self.frames.stops.is_empty())
+		{
+			return false;
+		}
+		if self.framed.is_some() && self.framed == Some(self.track.placements()) {
+			return false;
+		}
+		let (mut starting, mut stopping) = (Vec::new(), Vec::new());
+		let mut ending = Vec::new();
+		let ranges = &self.requested.ranges;
+		self.framed = Some(self.track.coverage(ranges.keys().copied(), |id, groups, unplaced| {
+			let groups = match unplaced {
+				// A time start still waiting counts from its time for the first frames, which are
+				// chosen as a group opens, rather than resend what the peer already has.
+				true => {
+					let Some(asked) = covered(&ranges[&id]) else {
+						return;
+					};
+					// Any other start lands at or before a group it ends in, so it stops that one now.
+					if !matches!(ranges[&id].start, crate::track::Start::Live { .. }) {
+						ending.extend(self.stops.get(&id));
+					}
+					stopping.push(0..=*asked.end());
+					starting.push(asked);
+					return;
+				}
+				false => groups,
+			};
+			let Some(groups) = groups else {
+				return;
+			};
+			ending.extend(self.stops.get(&id).filter(|(group, _)| groups.contains(group)));
+			starting.push(groups.clone());
+			stopping.push(groups);
+		}));
+		self.frames.first = first_frames(self.positions.values().copied(), starting);
+		let stops = stops(ending, stopping);
+		if self.frames.stops == stops {
+			return false;
+		}
+		self.frames.stops = stops;
+		self.ctx.outcomes.set_stops(&self.frames.stops);
+		// A stop decides whether a GROUP_END tells the starts inside its group's span.
+		self.spanned_pending.extend(std::mem::take(&mut self.spanned_covered));
+		true
 	}
 
 	/// Keep each live join in [`Self::joining`] at the latest group from there on, under its own
@@ -1265,6 +1336,10 @@ impl TrackRun {
 		if !self.unplaced.is_empty() && self.track.placements() != self.placements {
 			self.recover(Vec::new());
 		}
+		// Nor does a group in flight stop where a range placed since no longer has it stop.
+		if self.place_frames() {
+			return Poll::Ready(Ok(ControlFlow::Continue(())));
+		}
 		let forwarded = self.poll_forward_drop(true, writer, waiter)?;
 		// Here too, as a group waiting for stream credit holds back the read that reports it.
 		if let Some(err) = self.track.exceeded() {
@@ -1337,6 +1412,8 @@ impl TrackRun {
 		// which ages and evicts it. Behind a group that can make room, it waits there too.
 		let admit = self.stuck();
 		let polled = poll_recv_next(&mut self.track, admit, emit_boundary, waiter);
+		// The read may have placed a range, which bounds the frames of the group it took.
+		let restopped = self.place_frames();
 		// A boundary or a skipped group leaves the next contender unexamined. Complete
 		// the pass only on an empty read or when we actually take the new group.
 		if polled.is_pending() {
@@ -1344,7 +1421,7 @@ impl TrackRun {
 				self.gave_way = false;
 			}
 			let reranked = self.cursor.take_rerank();
-			if reranked || forwarded {
+			if reranked || forwarded || restopped {
 				return Poll::Ready(Ok(ControlFlow::Continue(())));
 			}
 		}

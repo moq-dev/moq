@@ -711,12 +711,19 @@ export function spanBetween(
 }
 
 /**
+ * Where each lite-07 range was placed, one entry per range: its first group and exclusive end, a
+ * range ending at or before its start covering no group, or undefined while it waits to be placed.
+ */
+export type Placements = readonly ({ start: bigint; end?: bigint } | undefined)[];
+
+/**
  * The first frame each lite-07 Position start asks its group from, by group, for each group no
  * other range may cover: a group is delivered once, so one another range covers goes whole.
+ * A range covers the groups `placements` gives it, or those it asked for without them.
  * A peer may send thousands of ranges, so this sorts their bounds once rather than scanning
  * them per Position.
  */
-export function positionFrames(ranges: readonly WireRange[]): Map<bigint, number> {
+export function positionFrames(ranges: readonly WireRange[], placements?: Placements): Map<bigint, number> {
 	const positions: [bigint, number][] = [];
 	for (const range of ranges) {
 		if (frameEmpty(range)) continue;
@@ -727,44 +734,82 @@ export function positionFrames(ranges: readonly WireRange[]): Map<bigint, number
 		if (start?.absolute !== undefined && start.frame && (to === undefined || to > start.absolute))
 			positions.push([start.absolute, start.frame]);
 	}
-	return onlyCovered(positions, ranges);
+	if (positions.length === 0) return new Map();
+	// A time start still waiting counts from its time, since the first frame is chosen as its group
+	// opens, rather than resend what the peer already has.
+	return onlyCovered(
+		positions,
+		ranges.map((range, index) => coverOf(range, placements?.[index])),
+	);
 }
 
 /**
- * The frame each lite-07 Position end stops its group before, by group, for each group no other
- * range may cover, as {@link positionFrames} keeps starts. Mirrors the Rust `stops`.
+ * The frame each lite-07 Position end stops its group before, by group, for each group its own
+ * range covers and no other may, as {@link positionFrames} keeps starts. A range still waiting to be
+ * placed may cover any group up to its end, so it keeps every other from stopping one there. A live
+ * join stops none itself either, as it may land past its end: a stream cut short is never resumed.
+ * Mirrors the Rust `TrackRun::place_frames`.
  */
-export function positionStops(ranges: readonly WireRange[]): Map<bigint, number> {
+export function positionStops(ranges: readonly WireRange[], placements: Placements): Map<bigint, number> {
 	const positions: [bigint, number][] = [];
-	for (const range of ranges) {
-		if (frameEmpty(range)) continue;
+	for (const [index, range] of ranges.entries()) {
 		const end = range.end;
-		// One starting past the group it stops partway through covers nothing.
-		const [from, to] = rangeBounds(range);
-		if (end?.absolute !== undefined && end.frame && (from === undefined || to === undefined || from < to))
-			positions.push([end.absolute, end.frame]);
+		if (end?.absolute === undefined || !end.frame) continue;
+		// Any other start lands at or before a group its range ends in, so it stops that one now.
+		if (!placements[index] && range.start?.live) continue;
+		const cover = coverOf(range, placements[index]);
+		if (cover && covers(cover, end.absolute)) positions.push([end.absolute, end.frame]);
 	}
-	return onlyCovered(positions, ranges);
+	if (positions.length === 0) return new Map();
+	return onlyCovered(
+		positions,
+		ranges.map((range, index) => {
+			const cover = coverOf(range, placements[index]);
+			return cover && !placements[index] ? { end: cover.end } : cover;
+		}),
+	);
 }
 
-/** The `positions` whose group no range in `ranges` but their own may cover, by group. */
-function onlyCovered(positions: readonly [bigint, number][], ranges: readonly WireRange[]): Map<bigint, number> {
+/** The groups a range may cover, from `start`, or any without one, up to the exclusive `end`. */
+interface Cover {
+	start?: bigint;
+	end?: bigint;
+}
+
+/** What `range` may cover, as `placed` or else as asked; undefined for no group. */
+function coverOf(range: WireRange, placed: Placements[number]): Cover | undefined {
+	if (frameEmpty(range)) return undefined;
+	const [start, end] = rangeBounds(range);
+	const asked = { start, end };
+	if (emptyCover(asked)) return undefined;
+	const cover = placed ?? asked;
+	return emptyCover(cover) ? undefined : cover;
+}
+
+function emptyCover({ start, end }: Cover): boolean {
+	return start !== undefined && end !== undefined && end <= start;
+}
+
+function covers({ start, end }: Cover, group: bigint): boolean {
+	return (start === undefined || start <= group) && (end === undefined || end > group);
+}
+
+/** The `positions` whose group at most one of `ranges` covers, by group. */
+function onlyCovered(
+	positions: readonly [bigint, number][],
+	ranges: readonly (Cover | undefined)[],
+): Map<bigint, number> {
 	const frames = new Map<bigint, number>();
-	if (positions.length === 0) return frames;
-	// A range may cover a group unless it starts past it or ends at or before it. One that
-	// starts at or past its end covers none, so with it left out, no range does both and the
-	// ranges covering a group are the rest less those two counts.
+	// A range covers a group unless it starts past it or ends at or before it. None does both, so
+	// the ranges covering a group are the rest less those two counts.
 	const starts: bigint[] = [];
 	const ends: bigint[] = [];
 	let count = 0;
-	for (const range of ranges) {
-		if (frameEmpty(range)) continue;
-		// No start, or no end, may cover it.
-		const [from, to] = rangeBounds(range);
-		if (from !== undefined && to !== undefined && from >= to) continue;
+	for (const cover of ranges) {
+		if (!cover) continue;
 		count++;
-		if (from !== undefined) starts.push(from);
-		if (to !== undefined) ends.push(to);
+		if (cover.start !== undefined) starts.push(cover.start);
+		if (cover.end !== undefined) ends.push(cover.end);
 	}
 	const order = (a: bigint, b: bigint) => (a < b ? -1 : a > b ? 1 : 0);
 	starts.sort(order);
@@ -772,7 +817,7 @@ function onlyCovered(positions: readonly [bigint, number][], ranges: readonly Wi
 	for (const [group, frame] of positions) {
 		const past = starts.length - countAtOrBelow(starts, group);
 		const before = countAtOrBelow(ends, group);
-		if (count - past - before === 1) frames.set(group, frame);
+		if (count - past - before <= 1) frames.set(group, frame);
 	}
 	return frames;
 }

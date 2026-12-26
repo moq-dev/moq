@@ -1781,7 +1781,7 @@ interface Hooks {
 	 * The keys from a live join's `start` up that the track's own handlers could serve but the join's `max`, in
 	 * milliseconds, already expired, which the reader never asks for, each run under the widest max age it is past.
 	 */
-	unasked: (subscriber: Subscriber, start: bigint, max: number) => (Run & Hole)[];
+	unasked: (subscriber: Subscriber, start: bigint, end: bigint | undefined, max: number) => (Run & Hole)[];
 	/**
 	 * The first group a subscriber's copy holds from `placed` up that `budget` milliseconds leave
 	 * fresh, whatever keys it has not accounted for. Mirrors the Rust `Subscriber::fresh_start`;

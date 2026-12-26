@@ -6169,10 +6169,10 @@ export class Subscriber {
 		return from;
 	}
 
-	// The keys from a live join's `start` up that its publisher's handlers could serve, but that are
+	// The keys from a live join's `start` up to its range's exclusive `end` that its publisher's handlers could serve, but that are
 	// past both `max`, the join's own max age, and this reader's budget: no fill is asked for them
 	// (see #pastBudget), so nothing else names them old.
-	#unasked(start: bigint, max: number): (Run & Hole)[] {
+	#unasked(start: bigint, end: bigint | undefined, max: number): (Run & Hole)[] {
 		const producer = this.#state.producer;
 		if (this.#resume || !producer || !ownPublisher(producer) || !fillsOf(producer).serving) return [];
 		const drift = this.#drift();
@@ -6180,9 +6180,11 @@ export class Subscriber {
 		const timeline = this.#state.timeline;
 		let from = start;
 		for (let i = lowerBound(timeline, start); i < timeline.length; i++) {
+			if (end !== undefined && from >= end) break;
 			const group = timeline[i];
 			if (from < group.start) {
-				for (const run of this.#splitRun(from, group.start, drift)) {
+				const to = end === undefined ? group.start : min(end, group.start);
+				for (const run of this.#splitRun(from, to, drift)) {
 					const budget = Budget.uniform(Math.max(max, drift.budget.at(run.end - 1n))).clamped(drift.bound);
 					if (!this.#driftedAt(run.end - 1n, { ...drift, budget })) return runs;
 					runs.push({ ...run, ...staleHole(budget.widest()) });
@@ -8582,7 +8584,7 @@ export class Subscriber {
 			return end === undefined ? undefined : min(end, cursor.end ?? end);
 		};
 		hooks.joinStart = (subscriber, placed, budget, vouch) => subscriber.#joinStart(placed, budget, vouch);
-		hooks.unasked = (subscriber, start, max) => subscriber.#unasked(start, max);
+		hooks.unasked = (subscriber, start, end, max) => subscriber.#unasked(start, end, max);
 		hooks.freshStart = (subscriber, placed, budget, cap) => subscriber.#freshStart(placed, budget, cap);
 		hooks.nextSettledDrop = (subscriber, start, end) => subscriber.#nextSettledDrop(start, end);
 		hooks.servingStarts = (subscriber, from) => {

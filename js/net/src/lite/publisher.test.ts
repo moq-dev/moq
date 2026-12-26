@@ -31,6 +31,7 @@ import { Front } from "../resume.ts";
 import { Reader, Readers, Stream, Writer, writeBudget } from "../stream.ts";
 import { LATEST, topPolicy, withMax } from "../subscription.test-util.ts";
 import { Timescale, Timestamp } from "../time.ts";
+import type * as Track from "../track.ts";
 import { RESERVED } from "../util/key.ts";
 import { wireOf } from "../wire.ts";
 import { type AnnounceBroadcast, AnnounceRequest, decodeAnnounceBroadcast, ownClaim } from "./announce.ts";
@@ -829,11 +830,12 @@ async function servedSubscription(
 		hold: gate.hold,
 		release: gate.release,
 		// Resolve a pending track with the publisher's request for it, answering with `held`
-		// and, when `reported`, an upstream's report of a newer largest group.
-		async accept(held: bigint[] = [], reported?: bigint) {
+		// and, when `reported`, an upstream's report of a newer largest group. `prepare` sees the track first.
+		async accept(held: bigint[] = [], reported?: bigint, prepare?: (track: Track.Producer) => void) {
 			const pulled = await request;
 			if (!pulled) throw new Error("the publisher never requested the track");
 			const staged = hooks.stageRequest(pulled, info);
+			prepare?.(staged.producer);
 			if (reported !== undefined) hooks.reportedGroup(staged.producer, reported);
 			for (const key of held) {
 				const group = hooks.createEmpty(staged.producer, key);
@@ -1718,7 +1720,10 @@ test("lite-07 GROUP_END may end a group at its last frame or a stream at its sta
 	} finally {
 		await sub.close();
 	}
-	const later = await servedSubscription({ version: Version.DRAFT_07, startGroup: 2000n, startFrame: 1 });
+	const later = await servedSubscription({
+		version: Version.DRAFT_07,
+		ranges: [{ start: { absolute: 2000n, frame: 1 } }],
+	});
 	try {
 		later.track.appendGroup(textFrame("x", Timestamp.fromMillis(2000))).finishAt(2000n);
 		expect(await later.servedGroup()).toMatchObject({
@@ -2080,7 +2085,10 @@ test("lite draft-07: a retune to no max lifts a live join's limit", async () => 
 // A subscription starting partway into a group gets a stream with Frame Start above 0, whose first
 // delta still counts from the group's start: it carries no frame 0 to count from.
 test("lite-07 counts a resumed stream's first delta from the group's start", async () => {
-	const sub = await servedSubscription({ version: Version.DRAFT_07, startGroup: 1000n, startFrame: 1 });
+	const sub = await servedSubscription({
+		version: Version.DRAFT_07,
+		ranges: [{ start: { absolute: 1000n, frame: 1 } }],
+	});
 	try {
 		const group = hooks.createEmpty(sub.track, 1000n);
 		for (const ms of [1000, 1033, 1066]) group.writeFrame(textFrame("x", Timestamp.fromMillis(ms)));
@@ -3115,6 +3123,235 @@ test.each([false, true])(
 		}
 	},
 );
+
+// A placed live join starts where it was placed, whatever delivery starts at, on the track's own
+// publisher, with a fill handler or not, and on a relay's copy: the groups from there its max already
+// expired are named old, so no group in the range goes unnamed. Mirrors the Rust
+// `lite07_a_joined_start_names_the_groups_its_max_expired`.
+test.each([
+	[false, false],
+	[true, false],
+	[false, true],
+])("lite-07 a joined start names the groups its max expired (fills=%p received=%p)", async (fills, received) => {
+	const version = Version.DRAFT_07;
+	const sub = await servedSubscription({
+		version,
+		pending: true,
+		ranges: [{ start: { joined: { absolute: 1n, frame: 0, max: 1000 } } }],
+	});
+	try {
+		// Groups 1..4 are 5 s behind the last two; group 4 may still reach up to them.
+		await sub.accept([1n, 2n, 3n, 4n, 5004n, 5005n], undefined, (track) => {
+			if (received) {
+				hooks.receiveTrack(track);
+				hooks.dropAnchors(track);
+				hooks.startTrack(track, { start: 1n });
+				hooks.answerEdge(track);
+			}
+		});
+		using requests = fills ? sub.track.requests() : undefined;
+		void (async () => {
+			// The store lacks whatever the cache does.
+			for (let fill = await requests?.requestedFill(); fill; fill = await requests?.requestedFill()) fill.close();
+		})().catch(() => {});
+		const served = collectServed(sub);
+		const old: [bigint, bigint][] = [];
+		const starts: [bigint, bigint | undefined][] = [];
+		const named = (key: bigint) => old.some(([start, end]) => start <= key && key < end);
+		while (starts.length === 0 || ![1n, 2n, 3n].every(named)) {
+			const resp = await decodeSubscribeResponse(sub.client.reader, version);
+			if ("start" in resp) starts.push([resp.start.id, resp.start.start]);
+			if ("old" in resp) old.push([resp.old.start, resp.old.end]);
+		}
+		expect(starts).toEqual([[0n, 1n]]);
+		await settle();
+		expect(served.sort()).toEqual([4n, 5004n, 5005n]);
+	} finally {
+		await sub.close();
+	}
+});
+
+// A bounded join names only the groups in its own range old: those past its end, before another range
+// starts, are in neither.
+test("lite-07 a bounded join names no group past its end", async () => {
+	const version = Version.DRAFT_07;
+	const sub = await servedSubscription({
+		version,
+		pending: true,
+		ranges: [
+			{ start: { joined: { absolute: 10n, frame: 0, max: 1000 } }, end: { absolute: 20n } },
+			{ start: { joined: { absolute: 5000n, frame: 0, max: 1000 } } },
+		],
+	});
+	try {
+		await sub.accept([15n, 5000n, 9000n]);
+		using requests = sub.track.requests();
+		void (async () => {
+			for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) fill.close();
+		})().catch(() => {});
+		const old: [bigint, bigint][] = [];
+		void (async () => {
+			for (;;) {
+				const resp = await decodeSubscribeResponse(sub.client.reader, version);
+				if ("old" in resp) old.push([resp.old.start, resp.old.end]);
+			}
+		})().catch(() => {});
+		await settle();
+		await settle();
+		expect(old.some(([start, end]) => start <= 10n && end > 10n)).toBe(true);
+		expect(old.filter(([start, end]) => start < 5000n && end > 20n)).toEqual([]);
+	} finally {
+		await sub.close();
+	}
+});
+
+// A bounded placed join over history the publisher skipped starts where it was placed, though delivery
+// starts past its end at another range, so the skip is named and the one-shot SUBSCRIBE closes at once
+// rather than wait for the track to end. Mirrors the Rust
+// `lite07_a_joined_range_below_delivery_names_its_skips`.
+test("lite-07 a joined range below delivery names its skips", async () => {
+	const version = Version.DRAFT_07;
+	const sub = await servedSubscription({
+		version,
+		pending: true,
+		ranges: [
+			{ start: { joined: { absolute: 0n, frame: 0, max: null } }, end: { absolute: 5n } },
+			{ start: { absolute: 6n }, end: { absolute: 7n } },
+		],
+	});
+	try {
+		sub.client.writer.close();
+		await sub.accept([5n, 6n], undefined, (track) => hooks.skipTrackGroups(track, 0n, 5n));
+		const served = collectServed(sub);
+		const starts: [bigint, bigint | undefined][] = [];
+		const holes: unknown[] = [];
+		// Up to the FIN, with the track still live.
+		for (;;) {
+			const resp = await decodeSubscribeResponseMaybe(sub.client.reader, version);
+			if (!resp) break;
+			if ("start" in resp) starts.push([resp.start.id, resp.start.start]);
+			const hole = given(resp);
+			if (hole) holes.push(hole);
+		}
+		expect(starts).toEqual([
+			[0n, 0n],
+			[1n, 6n],
+		]);
+		expect(holes).toEqual([["skip", 0n, 5n]]);
+		await settle();
+		expect(served).toEqual([6n]);
+	} finally {
+		await sub.close();
+	}
+});
+
+// A live join placed past a group does not cover it, so another range's Position end still cuts that
+// group: whether the join was placed by its subscriber or by this hop, or past its own end. Mirrors the Rust
+// `lite07_a_join_placed_past_a_group_leaves_its_stop`.
+test.each([
+	["joined", { joined: { absolute: 3n, frame: 0, max: null } }],
+	["latest", { live: { latest: true, max: null } }],
+	["empty", { live: { latest: true, max: null } }],
+] as const)("lite-07 a join placed past a group leaves its stop (%s)", async (placed, start) => {
+	const join = placed === "empty" ? { start, end: { absolute: 2n, frame: 2 } } : { start };
+	const sub = await servedSubscription({
+		version: Version.DRAFT_07,
+		frames: ["a", "b"],
+		prefill: [1n, 2n, 3n],
+		maxAge: Duration.millis(3_600_000),
+		ranges: [{ start: { absolute: 1n }, end: { absolute: 2n, frame: 1 } }, join],
+	});
+	try {
+		const served = [await sub.servedGroup(), await sub.servedGroup()];
+		if (placed !== "empty") served.push(await sub.servedGroup());
+		expect(served.find((group) => group?.key === 2n)).toMatchObject({ payloads: ["a"], end: undefined });
+		if (placed === "empty") return;
+		expect(served.find((group) => group?.key === 3n)).toMatchObject({ payloads: ["a", "b"] });
+	} finally {
+		await sub.close();
+	}
+});
+
+// A live join placed past its own Position end covers no group, so it cuts none: a group in flight for
+// the range it replaced goes on to its GROUP_END. While the join waits to be placed, as on a relay whose
+// upstream has yet to say where the live edge is, it cuts nothing either. Mirrors the Rust
+// `lite07_a_join_placed_past_its_end_cuts_no_group`.
+test.each([false, true])("lite-07 a join placed past its end cuts no group (waits=%p)", async (waits) => {
+	const version = Version.DRAFT_07;
+	const sub = await servedSubscription({
+		version,
+		maxAge: Duration.millis(3_600_000),
+		ranges: [{ start: { absolute: 2n }, end: { absolute: 3n } }],
+	});
+	try {
+		if (waits) {
+			hooks.receiveTrack(sub.track);
+			hooks.awaitEdge(sub.track);
+		}
+		const group = hooks.createEmpty(sub.track, 2n);
+		group.writeFrame(textFrame("a", Timestamp.fromMillis(2)));
+		const served = sub.servedGroup();
+		await settle();
+		sub.serve(3n);
+		await replayUpdate({
+			priority: 0,
+			ranges: [{ start: { live: { latest: true, max: null } }, end: { absolute: 2n, frame: 1 } }],
+			remove: [0n],
+		}).encode(sub.client.writer, version);
+		await settle();
+		group.writeFrame(textFrame("b", Timestamp.fromMillis(2)));
+		await settle();
+		if (waits) {
+			hooks.reportLatest(sub.track, {});
+			hooks.answerEdge(sub.track);
+			await settle();
+		}
+		group.writeFrame(textFrame("c", Timestamp.fromMillis(2)));
+		group.finishAt(3n);
+		expect(await served).toMatchObject({ key: 2n, payloads: ["a", "b", "c"], end: 3n });
+		for (;;) {
+			const resp = await decodeSubscribeResponse(sub.client.reader, version);
+			if (!("start" in resp) || resp.start.id !== 1n) continue;
+			expect(resp.start.start).toBeUndefined();
+			break;
+		}
+	} finally {
+		await sub.close();
+	}
+});
+
+// A join still waiting to be placed may cover a group, so another range's stop waits for it, and cuts
+// the group in flight once the join lands past it, with no update to say so. Mirrors the Rust
+// `lite07_a_stop_waits_for_a_join_to_be_placed`.
+test("lite-07 a stop waits for a join to be placed", async () => {
+	const sub = await servedSubscription({
+		version: Version.DRAFT_07,
+		maxAge: Duration.millis(3_600_000),
+		received: { start: 0n },
+		awaitsEdge: true,
+		ranges: [
+			{ start: { absolute: 2n }, end: { absolute: 2n, frame: 1 } },
+			{ start: { live: { latest: true, max: null } } },
+		],
+	});
+	try {
+		const group = hooks.createEmpty(sub.track, 2n);
+		group.writeFrame(textFrame("a", Timestamp.fromMillis(2)));
+		let ended = false;
+		const served = sub.servedGroup().then((group) => {
+			ended = true;
+			return group;
+		});
+		await settle();
+		expect(ended).toBe(false);
+		sub.serve(3n);
+		hooks.reportLatest(sub.track, {});
+		hooks.answerEdge(sub.track);
+		expect(await served).toMatchObject({ key: 2n, payloads: ["a"], end: undefined });
+	} finally {
+		await sub.close();
+	}
+});
 
 // A copy whose source has yet to say where its feed starts serves each lite-07 group as it lands,
 // rather than hold the first one and the cursor behind it until the source answers. Mirrors the

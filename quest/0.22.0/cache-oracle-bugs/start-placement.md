@@ -47,4 +47,3 @@ Public API: none. Wire: draft relay-caching rule update only (no wire message fo
 ## Related
 
 - [Name given-up groups accurately once with the right cause](/quest/0.22.0/cache-oracle-bugs/given-up-group-verdicts.md) - shares `rs/moq-net/src/lite/publisher/run.rs`
-- [Use a lite-07 live range's placed start everywhere](/quest/0.22.0/lite07-placed-live-ranges.md) - sibling `lite-07` `Joined` placement work aligned with the 2026-12-25 rule change

@@ -1391,8 +1391,10 @@ impl Misses {
 	/// Judge the holes in `target` the last probe has not, returning the runs to ask a
 	/// fill for. Gives up a run already stale under this reader's budget. `named` is the
 	/// lowest group the reader's ranges name, which may reach below the feed's start,
-	/// `bound` a window whose ranges all end, and `taken` what the reader handed out, which
-	/// an eviction never makes a miss again.
+	/// `bound` a window whose ranges all end, and `taken` what the reader handed out and
+	/// `written_off` what it passed as stale, which an eviction never makes a miss again: a
+	/// group too old for the reader is as old once a fill brings it back, so asking for it
+	/// would loop for as long as the pool stays full.
 	#[expect(
 		clippy::too_many_arguments,
 		reason = "one probe's inputs, borrowed apart from its cursor"
@@ -1406,6 +1408,7 @@ impl Misses {
 		bound: Option<Bound>,
 		mut target: impl FnMut(RangeInclusive<u64>) -> RangeInclusiveSet<u64>,
 		taken: &Delivered,
+		written_off: &RangeSet<u64>,
 		drift: &Drift,
 		given_up: &mut GivenUp,
 		waiter: &kio::Waiter,
@@ -1785,7 +1788,7 @@ impl Misses {
 				}
 			}
 		}
-		// Still asked, its fill settles it; given up already, it was named. Only what overlaps
+		// Still asked, its fill settles it; given up or written off already, it was named. Only what overlaps
 		// it, so a reader still asking thousands of fills pays nothing here.
 		let settled: Vec<ops::Range<u64>> = refills
 			.iter()
@@ -1793,6 +1796,7 @@ impl Misses {
 				let wanted = self.wanted.overlapping(run);
 				wanted
 					.chain(self.given_up.overlapping(run))
+					.chain(written_off.overlapping(run))
 					.map(move |settled| settled.start.max(run.start)..settled.end.min(run.end))
 			})
 			.collect();

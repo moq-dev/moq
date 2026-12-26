@@ -113,7 +113,6 @@ const KNOWN: [Known; 7] = [
 		issue: "https://github.com/moq-dev/moq/issues/14202",
 		cases: &[
 			("drop_past_publisher_max_age", &[Rule::Old]),
-			("history_a_live_feed_gave_up", &[Rule::Cached, Rule::Owed]),
 			("partly_received_drop", &[Rule::Ended]),
 			("told_drop_widened", &[Rule::Named]),
 			("verdict_outside_what_was_given_up", &[Rule::Agreed]),
@@ -300,4 +299,16 @@ fn found_bugs_stay_fixed() {
 	);
 	assert!(wrong.is_empty(), "{wrong:#?}");
 	coverage.verify();
+}
+
+/// An evicted group already passed as stale must not reopen an unbounded refill loop.
+#[test]
+fn written_off_group_evicted_does_not_livelock() {
+	let replay = replay();
+	let root = std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
+	let path = PathBuf::from(root).join(CASES).join("written_off_group_evicted.json");
+	let case = serde_json::from_slice(&std::fs::read(path).expect("the written-off case"))
+		.expect("the written-off case is valid");
+	let result = attempt(&replay, SEED, case, &BTreeSet::from([Rule::Named]));
+	assert!(result.is_ok(), "written-off eviction replay regressed: {result:?}");
 }

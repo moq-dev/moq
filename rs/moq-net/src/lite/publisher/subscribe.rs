@@ -943,8 +943,11 @@ impl Bounds {
 			}
 			bounds.ranges.push(range);
 		}
-		bounds.frames.first = first_frames(bounds.positions.values(), &bounds.ranges);
-		bounds.frames.stops = stops(bounds.stops.values(), &bounds.ranges);
+		// As asked: lite-07 bounds them anew by where each range is placed (see
+		// [`TrackRun::place_frames`]).
+		let covers = || bounds.ranges.iter().filter_map(covered);
+		bounds.frames.first = first_frames(bounds.positions.values().copied(), covers());
+		bounds.frames.stops = stops(bounds.stops.values().copied(), covers());
 		bounds
 	}
 
@@ -1007,37 +1010,34 @@ impl Bounds {
 	}
 }
 
-/// The frame starts of `positions` that apply among `ranges`: a group delivers once across
-/// the ranges, so a frame start applies only to a group no other range may cover, since
-/// another range's would ask for it from frame 0. A peer may send thousands of ranges, so this
-/// sorts the ranges' times once rather than scanning them per position, and costs nothing
-/// while no range starts partway through a group.
-pub(super) fn first_frames<'a>(
-	positions: impl IntoIterator<Item = &'a (u64, u64)>,
-	ranges: impl IntoIterator<Item = &'a crate::track::Range>,
+/// The groups `range` may cover as asked: from its time, or from any group without one, through
+/// its end. `None` when it covers none.
+pub(super) fn covered(range: &crate::track::Range) -> Option<std::ops::RangeInclusive<u64>> {
+	(!range.is_empty()).then(|| range.time().unwrap_or(0)..=range.end.unwrap_or(u64::MAX))
+}
+
+/// The frame starts of `positions` that apply among ranges covering `covers`, none empty: a
+/// group delivers once across the ranges, so a frame start applies only to a group no other
+/// range may cover, since another range's would ask for it from frame 0. A peer may send
+/// thousands of ranges, so this sorts their bounds once rather than scanning them per position,
+/// and costs nothing while no range starts partway through a group.
+pub(super) fn first_frames(
+	positions: impl IntoIterator<Item = (u64, u64)>,
+	covers: impl IntoIterator<Item = std::ops::RangeInclusive<u64>>,
 ) -> Vec<(u64, u64)> {
-	let mut positions: Vec<_> = positions.into_iter().copied().collect();
+	let mut positions: Vec<_> = positions.into_iter().collect();
 	if positions.is_empty() {
 		return positions;
 	}
-	// A range may cover a group unless it starts past it or ends before it, by time. One that
-	// starts past where it ends covers none, so with it left out, no range does both and the
+	// A range covers a group unless it starts past it or ends before it. None does both, so the
 	// ranges covering a group are the rest less those two counts.
-	let (mut count, mut starts, mut ends) = (0, Vec::new(), Vec::new());
-	for range in ranges {
-		if range.is_empty() {
-			continue;
-		}
-		count += 1;
-		starts.extend(range.time());
-		ends.extend(range.end);
-	}
+	let (mut starts, mut ends): (Vec<_>, Vec<_>) = (covers.into_iter()).map(|groups| groups.into_inner()).unzip();
 	starts.sort_unstable();
 	ends.sort_unstable();
 	positions.retain(|(group, _)| {
-		let past = starts.len() - starts.partition_point(|start| start <= group);
+		let started = starts.partition_point(|start| start <= group);
 		let before = ends.partition_point(|end| end < group);
-		count - past - before <= 1
+		started - before <= 1
 	});
 	positions
 }
@@ -1048,13 +1048,13 @@ pub(super) fn end_of(stops: &[(u64, u64)], group: u64) -> Option<u64> {
 	Some(stops[index].1)
 }
 
-/// The frame ends of `stops` that apply among `ranges`, sorted by group: as for
+/// The frame ends of `stops` that apply among ranges covering `covers`, sorted by group: as for
 /// [`first_frames`], only a group no other range may cover stops partway through.
-pub(super) fn stops<'a>(
-	stops: impl IntoIterator<Item = &'a (u64, u64)>,
-	ranges: impl IntoIterator<Item = &'a crate::track::Range>,
+pub(super) fn stops(
+	stops: impl IntoIterator<Item = (u64, u64)>,
+	covers: impl IntoIterator<Item = std::ops::RangeInclusive<u64>>,
 ) -> Vec<(u64, u64)> {
-	let mut stops = first_frames(stops, ranges);
+	let mut stops = first_frames(stops, covers);
 	stops.sort_unstable();
 	stops
 }

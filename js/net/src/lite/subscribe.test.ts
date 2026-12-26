@@ -479,10 +479,19 @@ test("a lite-07 range may end partway through a group, stopping it there", async
 	expect(got.ranges).toEqual([position]);
 	// The model range includes group 9, and only the frames before frame 2 of it go out.
 	expect(requestedRange(position)).toEqual({ start: 3n, end: 9n });
-	expect(positionStops([position])).toEqual(new Map([[9n, 2]]));
+	// Each placed where it asks to start, at the oldest group without one.
+	const stops = (ranges: WireRange[]) =>
+		positionStops(
+			ranges,
+			ranges.map((range) => {
+				const [start = 0n, end] = rangeBounds(range);
+				return { start, end };
+			}),
+		);
+	expect(stops([position])).toEqual(new Map([[9n, 2]]));
 	// Another range covering group 9 asks for it whole, and one starting past it stops nothing.
-	expect(positionStops([position, { start: { time: 9n } }])).toEqual(new Map());
-	expect(positionStops([{ start: { time: 10n }, end: { absolute: 9n, frame: 2 } }])).toEqual(new Map());
+	expect(stops([position, { start: { time: 9n } }])).toEqual(new Map());
+	expect(stops([{ start: { time: 10n }, end: { absolute: 9n, frame: 2 } }])).toEqual(new Map());
 	// One stopping where it starts holds nothing.
 	expect(requestedRange({ start: { absolute: 9n, frame: 2 }, end: { absolute: 9n, frame: 2 } })).toEqual({
 		start: 1n,
@@ -495,10 +504,38 @@ test("a lite-07 range may end partway through a group, stopping it there", async
 	// It covers no group either, so it neither stops nor starts one, nor keeps another range's
 	// stop or start from applying.
 	const empty = { start: { absolute: 9n, frame: 2 }, end: { absolute: 9n, frame: 2 } };
-	expect(positionStops([empty])).toEqual(new Map());
+	expect(stops([empty])).toEqual(new Map());
 	expect(positionFrames([empty])).toEqual(new Map());
-	expect(positionStops([empty, position])).toEqual(new Map([[9n, 2]]));
+	expect(stops([empty, position])).toEqual(new Map([[9n, 2]]));
 	expect(positionFrames([empty, { start: { absolute: 9n, frame: 3 } }])).toEqual(new Map([[9n, 3]]));
+});
+
+test("a lite-07 frame bound applies by where each range is placed", () => {
+	const at = (start: bigint, end?: bigint) => ({ start, end });
+	const slice = { start: { absolute: 1n }, end: { absolute: 2n, frame: 1 } };
+	const partway = { start: { absolute: 2n, frame: 1 } };
+	const live = { start: liveAnchor(null) };
+	const cut = new Map([[2n, 1]]);
+	// One placed past the group leaves the bound, one placed at it or still waiting does not.
+	for (const [placed, bounded] of [
+		[at(3n), cut],
+		[at(2n), new Map()],
+		[undefined, new Map()],
+	] as const) {
+		expect(positionStops([slice, live], [at(1n, 3n), placed])).toEqual(bounded);
+		expect(positionFrames([partway, live], [at(2n), placed])).toEqual(bounded);
+	}
+	// A live join ending partway through a group cuts it only from where it is placed.
+	const ending = { ...live, end: { absolute: 2n, frame: 1 } };
+	expect(positionStops([ending], [undefined])).toEqual(new Map());
+	expect(positionStops([ending], [at(3n, 3n)])).toEqual(new Map());
+	expect(positionStops([ending], [at(2n, 3n)])).toEqual(cut);
+	// A time start still waiting lands at or before every group from its time on, so it cuts one there.
+	const timed = { start: { time: 1n }, end: { absolute: 2n, frame: 1 } };
+	expect(positionStops([timed], [undefined])).toEqual(cut);
+	// One placed nowhere counts against no other either, and a time start placed below its time does.
+	expect(positionStops([slice, ending], [at(1n, 3n), at(3n, 3n)])).toEqual(cut);
+	expect(positionStops([slice, { start: { time: 3n } }], [at(1n, 3n), at(2n)])).toEqual(new Map());
 });
 
 test("lite-07 keeps empty ranges ending at Position(0, 0) on subscriptions and edits", async () => {

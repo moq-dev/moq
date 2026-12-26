@@ -12,7 +12,7 @@ The 33 regressions split cleanly by root-cause subsystem into 5 child quests und
 2. [route-handover-verdicts](/quest/0.22.0/cache-oracle-bugs/route-handover-verdicts.md) (`[M]`, 4 cases): reads hanging or losing verdicts across route replacement/handover (`origin/front.rs`, `resume/reader.rs`).
 3. [warm-relay-max-age](/quest/0.22.0/cache-oracle-bugs/warm-relay-max-age.md) (`[M]`, 6 cases): warm relays serving groups past their max age or hanging on fetches (`track/producer.rs`, `state/expiry.rs`).
 4. [start-placement](/quest/0.22.0/cache-oracle-bugs/start-placement.md) (`[L]`, 9 cases): placing `Time`, `Oldest`, and `Live` starts across Rust, JS (`js/net`), and `drafts/draft-lcurley-moq-lite.md` (with the settled 2026-12-25 rule dropping `Joined`-answer-places-`Time`).
-5. [given-up-group-verdicts](/quest/0.22.0/cache-oracle-bugs/given-up-group-verdicts.md) (`[M]`, 6 cases): naming given-up groups once with the right cause (`lite/publisher/run.rs`, `miss.rs`).
+5. [given-up-group-verdicts](/quest/0.22.0/cache-oracle-bugs/given-up-group-verdicts.md) (`[M]`, 5 remaining cases): naming given-up groups once with the right cause (`lite/publisher/run.rs`, `miss.rs`).
 
 Suggested execution order to minimize merge conflicts on shared `miss.rs` and `lite/publisher/run.rs` files:
 

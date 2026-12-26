@@ -2115,6 +2115,7 @@ impl Cursor {
 			}),
 			target,
 			&self.record.delivered,
+			&self.record.written_off,
 			&drift,
 			&mut given_up,
 			waiter,
@@ -3527,6 +3528,7 @@ impl Cursor {
 						.collect()
 				},
 				taken,
+				&self.record.written_off,
 				&drift,
 				&mut given_up,
 				waiter,
