@@ -67,6 +67,12 @@ check-changed $LIST:
 lint-changed $LIST:
     sh/rs/select.sh lint "$LIST"
 
+doc-changed $LIST:
+    sh/rs/select.sh doc "$LIST"
+
+lint-targets-changed $LIST:
+    sh/rs/select.sh lint-targets "$LIST"
+
 # Like `check-test`, but only the crates in a changed-file list plus their dependents.
 check-test-changed $LIST:
     sh/rs/select.sh check-test "$LIST"
@@ -450,6 +456,11 @@ fast crate filter="":
     [[ -z "${features// /}" ]] || args+=(--features "$features")
     [[ -z {{ quote(filter) }} ]] || args+=(-E {{ quote(filter) }})
     KIO_DENY_HOST_TIMERS=1 KIO_DENY_HOST_WALL=1 KIO_LOCK_ORDER=1 CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/rs/nextest.sh cargo nextest run --locked --tests "${args[@]}"
+
+# Check Rust documentation in the target directory selected by the dispatcher.
+[positional-arguments]
+doc *args:
+    RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked --no-deps "$@"
 
 # Run library, binary, and integration tests, enforcing clippy from the same compile.
 # Arguments naming targets (`--lib`, `--test <name>`, `--bin <name>`) replace

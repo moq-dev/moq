@@ -343,6 +343,7 @@ paths = [
     "sh/rs/lock-seeds.py",
     "js/common/",
     "rs/libmoq/build.rs",
+    "rs/libmoq/header.rs",
     "cpp/moq/uniffi.toml",
     "**/pyproject.toml",
     "Cargo.toml",

@@ -518,8 +518,8 @@ class QueryTests(unittest.TestCase):
                 " ".join(call.split(" ")[:2]) for call in (calls.read_text() if calls.exists() else "").splitlines()
             } & rust_all
 
-        rust_local = {"rs lint-changed", "rs test-changed"}
-        rust_all = rust_local | {"rs cross-lint-changed", "rs send-depth-changed"}
+        rust_local = {"rs lint-changed", "rs test-changed", "rs lint-targets-changed"}
+        rust_all = rust_local | {"rs doc-changed", "rs cross-lint-changed", "rs send-depth-changed"}
         self.change("rs/dep/src/lib.rs")
         # Local `just check` skips strict-only modules; each phase that passed
         # is remembered, and a failure never is.
@@ -745,14 +745,12 @@ esac
         )
         self.assertEqual([c for c in calls if c.startswith("api-diff ")], [f"api-diff --deny --changed={sha}"])
 
-    def rust_ci(self, just="", **env):
+    def rust_ci(self, just="", extra="rs_cross rs_send_depth", **env):
         """Runs ci over every Rust module."""
         self.change("rs/dep/src/inner.rs")
         self.change("demo/justfile")
         (self.repo / "version.json").write_text('{"phase":"additive"}')
-        self.env.update(
-            env, CHECK_MODULES="rs rs_cross rs_send_depth api_diff carla_bridge relay_free_rust relay_free_smoke"
-        )
+        self.env.update(env, CHECK_MODULES=f"rs {extra} api_diff carla_bridge relay_free_rust relay_free_smoke")
         return [" ".join(call.split()[:2]) for call in self.run_ci(just=just)]
 
     def test_rust_lane_serializes_every_rust_module(self):
@@ -774,6 +772,7 @@ esac
     def test_parallel_rust_gives_each_target_directory_a_lane(self):
         self.env["CHECK_PARALLEL_RUST"] = "1"
         self.assert_parallel_rust(CHECK_JOBS="6")
+        self.assert_parallel_rust(CHECK_JOBS="6", extra="rs_doc rs_lint_targets")
 
     def test_a_host_the_size_of_the_queue_runner_runs_rust_lanes_in_parallel(self):
         self.cpus(64)
@@ -782,10 +781,14 @@ esac
     def assert_parallel_rust(self, **env):
         # The first recipe of each lane waits for the others' to start, so a serial run hangs here
         # until the wait gives up. smoke builds in relay_free_rust's target, so it must come after.
-        started = self.root / "started"
+        started = self.root / ("started-" + env.get("extra", "default"))
         started.mkdir()
         calls = self.rust_ci(
-            f"""case "$*" in
+            f"""case "$2" in
+    doc-changed) [[ $CARGO_TARGET_DIR == "$PWD/target/check-doc" ]] || exit 1 ;;
+    lint-targets-changed) [[ $CARGO_TARGET_DIR == "$PWD/target/check-lint-targets" ]] || exit 1 ;;
+esac
+case "$*" in
     "rs test-changed "*) ;;
     "relay-free smoke") sleep 0.1 ;;
     *)
@@ -891,7 +894,10 @@ esac
         self.assertIn("just gh test --all", self.run_lints("--all"))
 
     def test_module_filter_splits_the_gate(self):
-        modules = {"rs": ["rs lint-changed --all", "rs test-changed --all"], "-rs": []}
+        modules = {
+            "rs": ["rs lint-changed --all", "rs test-changed --all"],
+            "-rs": ["rs doc-changed --all", "rs lint-targets-changed --all"],
+        }
         for filter, expected in modules.items():
             with self.subTest(filter=filter):
                 self.env["CHECK_MODULES"] = filter

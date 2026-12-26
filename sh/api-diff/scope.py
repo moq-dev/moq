@@ -52,7 +52,7 @@ FFI_CRATES = {"libmoq", "moq-ffi"}
 # What uniffi-bindgen-cpp renders moq-ffi's surface with (sh/api-diff/ffi.sh).
 FFI_CONFIG = "cpp/moq/uniffi.toml"
 # What either header is generated from, within its crate; packaging and C fixtures are not.
-FFI_INPUT = re.compile(r"^(src/|build\.rs$|Cargo\.toml$)")
+FFI_INPUT = re.compile(r"^(src/|(build|header)\.rs$|Cargo\.toml$)")
 # js/common renders every report, so it can move any baseline.
 JS_RENDERER = re.compile(r"^js/common/(api|bundled|deps)\.ts$")
 JS_SURFACE = re.compile(r"^js/([^/]+)/(api/.*\.api\.md|package\.json)$")

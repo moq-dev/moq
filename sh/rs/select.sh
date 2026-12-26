@@ -4,7 +4,7 @@
 # hosts, `cross` lints for both from any host, and `send-depth` proves the
 # selected crates that sh/rs/send-depth.sh covers.
 #
-# Usage: sh/rs/select.sh check|check-test|lint|fix|test|sweep|platform|cross|send-depth|nvidia LISTFILE|--all
+# Usage: sh/rs/select.sh check|check-test|lint|lint-targets|doc|fix|test|sweep|platform|cross|send-depth|nvidia LISTFILE|--all
 #
 # LISTFILE holds the changed paths, one per line. `--all` is the whole
 # workspace, as is a change to anything every crate is built or tested by, such
@@ -15,7 +15,7 @@ set -euo pipefail
 # shellcheck source-path=SCRIPTDIR source=../jq.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../jq.sh"
 
-usage="usage: sh/rs/select.sh check|check-test|lint|fix|test|sweep|platform|cross|send-depth|nvidia LISTFILE|--all"
+usage="usage: sh/rs/select.sh check|check-test|lint|lint-targets|doc|fix|test|sweep|platform|cross|send-depth|nvidia LISTFILE|--all"
 action=${1:?$usage}
 list=${2:?$usage}
 
@@ -32,7 +32,7 @@ select_packages() {
         echo ALL
         return
     fi
-    if [[ "$list" == --all ]] || grep -qE '^(\.cargo/.*|sh/local\.(sh|ts)|clippy\.toml|\.rustfmt\.toml|rust-toolchain\.toml|rs/justfile|sh/rs/(select|platform|cross-lint|zig-(cc|c\+\+|ar)|nextest)\.sh|sh/rs/lock-seeds\.py|\.config/(nextest|hakari)\.toml)$' "$list"; then
+    if [[ "$list" == --all ]] || grep -qE '^(\.cargo/.*|sh/local\.(sh|ts)|clippy\.toml|\.rustfmt\.toml|rust-toolchain\.toml|rs/justfile|sh/rs/(select|platform|cross-lint|zig-(cc|c\+\+|ar)|nextest)\.sh|rs/workspace-features/.*|sh/rs/(workspace-features\.py|test-features\.txt|lock-seeds\.py)|\.config/(nextest|hakari)\.toml)$' "$list"; then
         echo ALL
         return
     fi
@@ -140,7 +140,7 @@ select_packages() {
                     | ltrimstr($root) | sub("[^/]*$"; ""); . as $dir | any($paths[]; startswith($dir))))
             | .name' <<<"$metadata"
     } | sort -u)
-    edges=$(jq --binary -r '.packages[] | .name as $name | .dependencies[] | "\($name) \(.name) \(.kind // "normal")"' <<<"$metadata")
+    edges=$(jq --binary -r '.packages[] | select(.name != "workspace-features") | .name as $name | .dependencies[] | "\($name) \(.name) \(.kind // "normal")"' <<<"$metadata")
 
     # A library is rebuilt when a normal or build dependency changed, so walk
     # those edges backwards until the selection stops growing. A dev-dependency
@@ -178,6 +178,7 @@ select_packages() {
     pkg_flags=$(jq --binary -r --arg selected "$selected" '
 		($selected | split("\n")) as $want
 		| .packages[]
+		| select(.name != "workspace-features")
 		| select(.name as $name | $want | index($name) != null)
 		| "--package \(.id)"
 	' <<<"$metadata" | sort -u | tr '\n' ' ')
@@ -329,7 +330,22 @@ else
     flags=($packages)
 fi
 
+lint_targets() {
+    local target_args target_flags
+    target_args=$(lint_target_args "$names") || return
+    if [[ -n "$target_args" ]]; then
+        mapfile -t target_flags <<<"$target_args"
+        just rs lint-targets "${target_flags[@]}"
+    fi
+}
+
 case "$action" in
+    lint-targets)
+        lint_targets
+        ;;
+    doc)
+        just rs doc "${flags[@]}"
+        ;;
     check | check-test | lint)
         fail=0
         # The isolated feature builds stay out of the gate, `no-async`,
@@ -337,19 +353,7 @@ case "$action" in
         # the media crates in a shape nothing else shares. The Features workflow
         # runs them nightly (`just rs features`), and queue-build.yml on `release`.
         just rs "$action" "${flags[@]}" || fail=1
-        # Lint benches and examples in check mode (no codegen or linking) by
-        # naming their targets explicitly, so Cargo does not re-check every
-        # crate's `lib --test` unit suite before `test` builds it.
-        if [[ "$fail" -eq 0 && ("$action" == lint || "$action" == check-test) ]]; then
-            target_args=$(
-                set -e
-                lint_target_args "$names"
-            ) || fail=1
-            if [[ "$fail" -eq 0 && -n "$target_args" ]]; then
-                mapfile -t target_flags <<<"$target_args"
-                just rs lint-targets "${target_flags[@]}" || fail=1
-            fi
-        fi
+        if [[ "$fail" -eq 0 && "$action" == check-test ]]; then lint_targets || fail=1; fi
         # Device code behind the off-by-default `capture` feature. check-test
         # lints it through the test build, as for the default features.
         if [[ "$fail" -eq 0 && "$action" != lint ]] && wants '(moq-video|moq-audio)'; then
@@ -380,37 +384,26 @@ case "$action" in
         just rs fix "${flags[@]}"
         ;;
     test | sweep)
-        # One build for every selection: the whole workspace with the full
-        # build's features, narrowed only in which tests run. Cargo names features
-        # of selected crates alone, so a selection's dependencies otherwise
-        # compile with whatever features its crates unify (cargo-hakari unifies
-        # third-party features, not workspace ones), keying moq-net and everything
-        # above it apart from the full build and missing the cache it filled. A
-        # selection's dependency closure holds most of the workspace anyway.
-        # The device and runtime features only add code, so every test still runs.
-        build=("${workspace[@]}")
-        # moq-gst links GStreamer via pkg-config, which a host outside the dev
-        # shell may lack; it adds no feature to any other crate.
-        if [[ "$action" == sweep ]] || ! wants moq-gst; then build+=(--exclude moq-gst); fi
-        # CI keeps Cargo's per-crate build timings, which queue-build.yml uploads.
         timings=()
         [[ "${GITHUB_ACTIONS:-}" != true ]] || timings=(--timings)
-        features=(moq-video/capture moq-video/openh264 moq-audio/capture moq-audio/playback moq-audio/filter moq-cli/capture moq-cli/transcode moq-cli/play moq-cli/openh264 moq-relay/test-support)
-        # moq-net's own dev-dependency leaves `async` off so `just rs no-async`
-        # still builds without it, yet most of its integration tests open with
-        # `#![cfg(feature = "async")]`, so a test-only diff would compile them away.
-        features+=(moq-net/async)
-        # Cargo skips a target whose `required-features` are off without a word,
-        # and a crate alone in the selection (such as moq-boy, whose one target
-        # is its binary) has no dependent to turn them on. Turn on every one
-        # named by a tested target; benches and examples are linted in check
-        # mode during `lint` instead of linked here.
-        required=$(
-            set -e
-            packages=ALL required_features "" tests
-        )
-        for feature in $required; do
-            [[ " ${features[*]} " == *" $feature "* ]] || features+=("$feature")
+        build=("${flags[@]}")
+        features=()
+        if [[ "$packages" == ALL ]]; then
+            if [[ "$action" == sweep ]]; then build+=(--exclude moq-gst); fi
+        else
+            # Unify features even on transitive workspace dependencies. The
+            # unifier has no test target, so only selected tests are linked.
+            build+=(--package workspace-features)
+            for name in $names; do features+=("workspace-features/$name"); done
+        fi
+        # Only selected packages can be named directly. Binary-only packages
+        # like moq-boy need their own flags to make Cargo build their tests.
+        read -ra extra <sh/rs/test-features.txt
+        required=$(required_features "$names" tests)
+        for feature in "${extra[@]}" $required; do
+            if [[ "$packages" == ALL || " $names" == *" ${feature%%/*} "* ]]; then
+                [[ " ${features[*]} " == *" $feature "* ]] || features+=("$feature")
+            fi
         done
         build+=(--features "${features[*]}")
         if [[ "$action" == sweep ]]; then
