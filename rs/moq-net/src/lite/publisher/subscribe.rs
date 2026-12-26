@@ -1459,9 +1459,8 @@ pub(super) struct GroupOutcomes {
 	#[cfg(test)]
 	pub(super) opened: std::sync::atomic::AtomicU64,
 	unencodable: Mutex<Option<Error>>,
-	/// Groups whose stream failed, with why, for the control stream to name: each one's span
-	/// (see [`span`]).
-	pub(super) dropped: Mutex<Vec<(Range<u64>, GroupDrop)>>,
+	/// Groups whose stream failed, for the control stream to name.
+	pub(super) dropped: Mutex<Vec<Dropped>>,
 	/// The spans of the groups whose GROUP_END went out, which their stream accounts for.
 	pub(super) whole: Mutex<Vec<Range<u64>>>,
 	/// Lite-07: the starts strictly inside a whole group's span whose GROUP_END a reset may
@@ -1473,6 +1472,16 @@ pub(super) struct GroupOutcomes {
 	/// Lite-07: the frame each group a range ends partway through stops before, by group
 	/// ([`Frames::stops`]), which a group already streaming follows as an update moves it.
 	pub(super) stops: kio::Producer<Vec<(u64, u64)>>,
+}
+
+/// A group whose stream failed without accounting for it.
+pub(super) struct Dropped {
+	/// The starts it accounts for (see [`span`]).
+	pub(super) span: Range<u64>,
+	/// Its GROUP_END went out on the lost stream, so the record holds starts inside the span as
+	/// told that the peer may never hear of, and the drop names the span whole.
+	pub(super) ended: bool,
+	pub(super) cause: GroupDrop,
 }
 
 pub(super) enum GroupDrop {

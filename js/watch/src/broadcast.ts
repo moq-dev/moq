@@ -919,6 +919,7 @@ export class Broadcast {
 	// Apply each catalog `reads` yields until it ends or `scope` reruns, which leaves its catalog to the
 	// read replacing it.
 	#readCatalog(scope: Effect, name: Path.Valid, format: CatalogFormat, reads: Reads): void {
+		const abort = scope.abort;
 		scope.spawn(async () => {
 			let status: Progress = "absent";
 			let received = false;
@@ -926,13 +927,13 @@ export class Broadcast {
 			try {
 				for (;;) {
 					const next = (await scope.race([reads.next()]))?.value;
+					if (abort.aborted) return;
 					// A finished catalog means the publisher ended the broadcast. It keeps serving its tail
 					// until it closes or is withdrawn, which reruns this, so keep playing it, and read
 					// offline once `tail` has nothing left. One that ended empty has nothing to play.
 					if (!next) {
 						finished = received;
-						// A rerun cancelling the read ends it the same way, which says nothing of the publisher.
-						if (!scope.abort.aborted) this.#finished.set(finished);
+						this.#finished.set(finished);
 						break;
 					}
 					received = true;
@@ -951,7 +952,7 @@ export class Broadcast {
 					console.debug("catalog subscription ended", this.in.name.peek(), err);
 				else console.error("error fetching catalog", this.in.name.peek(), err);
 			} finally {
-				if (!finished && !scope.abort.aborted) {
+				if (!finished && !abort.aborted) {
 					this.#raw.set(undefined);
 					this.#place(undefined);
 					this.#progress.set(status);

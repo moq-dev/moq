@@ -111,6 +111,42 @@ test("clearing a decoded file clears its published media", async () => {
 	}
 });
 
+test.each(["clear", "disable"])("%s releases a late image bitmap immediately", async (action) => {
+	const createImageBitmap = Object.getOwnPropertyDescriptor(globalThis, "createImageBitmap");
+	const bitmap = { close: mock(() => {}) };
+	const started = Promise.withResolvers<void>();
+	const pending = Promise.withResolvers<typeof bitmap>();
+	Object.defineProperty(globalThis, "createImageBitmap", {
+		configurable: true,
+		value: () => {
+			started.resolve();
+			return pending.promise;
+		},
+	});
+
+	const enabled = new Signal(true);
+	const source = new FileSource({
+		file: new File([new Uint8Array([0])], "still.png", { type: "image/png" }),
+		enabled,
+	});
+	try {
+		await started.promise;
+		const stopped = source.out.state.changed();
+		if (action === "clear") source.file.set(undefined);
+		else enabled.set(false);
+		expect(await stopped).toEqual({ kind: "off" });
+
+		pending.resolve(bitmap);
+		await pending.promise;
+		expect(bitmap.close).toHaveBeenCalledTimes(1);
+		expect(source.out.source.peek()).toBeUndefined();
+	} finally {
+		source.close();
+		if (createImageBitmap) Object.defineProperty(globalThis, "createImageBitmap", createImageBitmap);
+		else Reflect.deleteProperty(globalThis, "createImageBitmap");
+	}
+});
+
 test("an image is one frame, stamped now, and ends on teardown", async () => {
 	const createImageBitmap = Object.getOwnPropertyDescriptor(globalThis, "createImageBitmap");
 	const videoFrame = Object.getOwnPropertyDescriptor(globalThis, "VideoFrame");

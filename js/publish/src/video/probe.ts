@@ -62,7 +62,7 @@ export async function probeEncoder(
 ): Promise<Probe | { refused: string } | undefined> {
 	// Constant quality under the cap where the encoder honors a per-frame quantizer.
 	const quantizer = await probeQuantizer(config, effect);
-	if (!quantizer) return;
+	if (!quantizer || effect.abort.aborted) return;
 	const { scale } = quantizer;
 	if (scale) config = { ...config, bitrateMode: "quantizer" };
 
@@ -177,7 +177,7 @@ async function probeQuantizer(config: VideoEncoderConfig, effect: Effect): Promi
 		supported: false,
 	}));
 	const support = await effect.race([supported]);
-	if (!support) return;
+	if (!support || effect.abort.aborted) return;
 	if (!support.supported) return {};
 	return probeScale(config, codec, effect);
 }

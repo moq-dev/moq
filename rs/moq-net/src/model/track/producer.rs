@@ -204,7 +204,11 @@ impl Writer<'_> {
 			}
 		};
 		let track = state.info.clone().unwrap();
-		// Whatever holds the key lets it go; readers draining it keep their own handle.
+		// Whatever holds the key lets it go; readers draining it keep their own handle. It still
+		// dates the group below until then.
+		if state.data.lookup.contains_key(&info.start) {
+			state.mark_lapsed(info.start);
+		}
 		state.displace(info.start);
 		// An upstream subscription can also answer fills outside the ranges feeding the copy.
 		let live = !matches!(admit, Admit::Received { .. }) || state.data.upstream.fed.covers(info.start);

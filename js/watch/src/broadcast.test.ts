@@ -140,6 +140,32 @@ describe("unsupported catalog", () => {
 	}
 });
 
+it("discards a catalog that arrives as the broadcast is disabled", async () => {
+	onTestFinished(new Manual().install().close);
+	const name = Path.from("room/live.hang");
+	const owner = origin([name]);
+	const enabled = new Signal(true);
+	const snapshot = Promise.withResolvers<Moq.Timed<Catalog.Root>>();
+	const latest = spyOn(Json.Snapshot.Consumer.prototype, "latest").mockReturnValueOnce(snapshot.promise);
+	const source = new Broadcast({ origin: owner, name, catalogFormat: "hang", enabled });
+	try {
+		await yieldNow();
+		expect(latest).toHaveBeenCalledTimes(1);
+		snapshot.resolve({ value: {}, at: key() });
+		// Let the generator yield so its next() wins the race just before teardown.
+		await snapshot.promise;
+		enabled.set(false);
+		await yieldNow();
+
+		expect(source.out.catalog.peek()).toBeUndefined();
+		expect(source.out.status.peek()).toBe("offline");
+	} finally {
+		source.close();
+		owner.close();
+		latest.mockRestore();
+	}
+});
+
 // Regression: a finished catalog track dropped the catalog at once, so a publisher finishing its
 // broadcast cut every viewer off before it drained the tail the broadcast still served. Once nothing
 // is left to play it reads offline, though the broadcast still serves the tail to late subscribers.

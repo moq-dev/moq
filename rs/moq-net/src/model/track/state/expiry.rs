@@ -112,7 +112,8 @@ impl TrackState {
 	/// [`Self::expire_unfed`] on the track `cache` accounts for, which [`Self::expiring`] found
 	/// due. Call with no lock held: reaching the track takes its lock. Returns whether the group
 	/// left the cache. A closed track's leaves only past its archive deadline: nothing could ask
-	/// for it again, and [`super::TrackWeak::answers`] judged its age before the read got here.
+	/// for it again. [`super::TrackWeak::answers`] keeps a new read of a lapsed one from getting
+	/// here, except on a finished track some reader still holds, which serves what it ended with.
 	pub(in crate::model::track) fn expire(
 		cache: Option<Arc<cache::Track>>,
 		key: u64,

@@ -531,18 +531,17 @@ export class Decoder {
 
 			effect.cleanup(() => context.close());
 
-			// Register the AudioWorklet processor, racing the load against teardown. If teardown wins,
-			// `loaded` is undefined and we bail before constructing the node: the module registration was
-			// abandoned, so building against its name would throw. Gate on the race result, not
-			// `context.state`, because `AudioContext.close()` only flips `.state` to "closed" synchronously
-			// on Chrome (Firefox/Safari report "suspended").
+			// Teardown can close the context even after the load wins the race. Firefox and
+			// Safari can still report "suspended" then, so check the run before building the graph.
+			const abort = effect.abort;
 			const loaded = await effect.race([
 				RenderWorklet(hosted.url).then(async (url) => {
+					if (abort.aborted) return;
 					await context.audioWorklet.addModule(url);
 					return true;
 				}),
 			]);
-			if (!loaded) return;
+			if (!loaded || abort.aborted) return;
 
 			// Create the worklet node. outputChannelCount must be set explicitly
 			// so the process() callback receives a matching channel layout.

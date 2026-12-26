@@ -32903,6 +32903,8 @@ enum Restart {
 	Successor,
 	/// The successor it had, sent again.
 	Refetched,
+	/// The same, by a live feed that would bring it.
+	Resent,
 }
 
 /// A group past the max age with nothing feeding the copy stays past it: neither a feed nor a
@@ -32912,7 +32914,7 @@ enum Restart {
 fn a_lapsed_group_stays_lapsed() {
 	const SECOND: Duration = Duration::from_secs(1);
 	let peek = |producer: &Producer, key: u64| producer.consume().peek_group(key).is_some();
-	for restart in [Restart::Feed, Restart::Successor, Restart::Refetched] {
+	for restart in [Restart::Feed, Restart::Successor, Restart::Refetched, Restart::Resent] {
 		for lapsed in [false, true] {
 			for open in [false, true] {
 				let label = format!("{restart:?}, lapsed={lapsed}, open={open}");
@@ -32929,6 +32931,11 @@ fn a_lapsed_group_stays_lapsed() {
 						1000
 					}
 					Restart::Refetched => {
+						land(&producer, 1000);
+						0
+					}
+					Restart::Resent => {
+						producer.set_fed(Fed::All);
 						land(&producer, 1000);
 						0
 					}

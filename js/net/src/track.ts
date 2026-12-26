@@ -4928,6 +4928,8 @@ export class Producer {
 		const existing = this.#cached.get(key);
 		let kept: Map<TrackState, GroupConsumer> | undefined;
 		const failed = existing?.group.closed.peek() instanceof Error ? existing.group : undefined;
+		// Whatever is there still dates the group below until it goes.
+		if (existing) this.#markLapsed(key);
 		const outdone = existing?.lapsed || (start === 0 && existing && hooks.groupHeadless(existing.group));
 		if (existing && !failed && (replace || outdone)) {
 			// The producer's own replacement, a copy from frame 0 (a fill a bounded reader asked or
@@ -7530,7 +7532,7 @@ export class Subscriber {
 			const lowest = groups[lowerBound(groups, start)];
 			if (lowest && lowest.start <= key) return undefined;
 			if (!this.#window.contains(key) || this.#delivered.has(key) || hooks.groupFailed(group)) return undefined;
-			if (this.#expires(key)) return undefined;
+			if (this.#expires(key)) continue;
 			const stale = this.#givesUp(key, drift);
 			if (!stale) return undefined;
 			state.deferred = key + 1n < deferred.end ? { start: key + 1n, end: deferred.end } : undefined;

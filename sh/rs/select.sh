@@ -140,7 +140,8 @@ select_packages() {
                     | ltrimstr($root) | sub("[^/]*$"; ""); . as $dir | any($paths[]; startswith($dir))))
             | .name' <<<"$metadata"
     } | sort -u)
-    edges=$(jq --binary -r '.packages[] | .name as $name | .dependencies[] | "\($name) \(.name) \(.kind // "normal")"' <<<"$metadata")
+    # A `cfg(any())` dependency matches no target, so it only pairs versions and rebuilds nothing.
+    edges=$(jq --binary -r '.packages[] | .name as $name | .dependencies[] | select(.target != "cfg(any())") | "\($name) \(.name) \(.kind // "normal")"' <<<"$metadata")
 
     # A library is rebuilt when a normal or build dependency changed, so walk
     # those edges backwards until the selection stops growing. A dev-dependency

@@ -2010,8 +2010,8 @@ interface Hooks {
 	 */
 	holdsGroup: (subscriber: Subscriber, key: bigint, whole?: boolean) => boolean;
 	/**
-	 * Whether `producer`'s cache currently holds a non-aborted group `key`; with `whole`, only one a new
-	 * read could take from its first frame, which one past the publisher's max age is not.
+	 * Whether `producer`'s cache currently holds a non-aborted group `key`; with `whole`, only one
+	 * held from its first frame and not marked past the publisher's max age.
 	 */
 	producerHoldsGroup: (producer: Producer, key: bigint, whole?: boolean) => boolean;
 	/**

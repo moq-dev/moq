@@ -978,6 +978,7 @@ export class Encoder {
 			let align = 16;
 			try {
 				const support = await effect.race([VideoEncoder.isConfigSupported(config)]);
+				if (superseded.aborted) return;
 				const probed = support?.supported ? await probeEncoder(config, effect) : undefined;
 				if (probed && "reported" in probed) align = 2;
 			} catch (err) {
@@ -1152,11 +1153,11 @@ export class Encoder {
 			});
 
 			const support = await effect.race([VideoEncoder.isConfigSupported(config)]);
-			if (!support) return;
+			if (!support || effect.abort.aborted) return;
 			if (!support.supported) continue;
 
 			const probed = await probeEncoder(config, effect);
-			if (!probed) return;
+			if (!probed || effect.abort.aborted) return;
 			if ("reported" in probed) return probed;
 			console.warn(`moq-publish: skipping ${codec}: ${probed.refused}`);
 		}

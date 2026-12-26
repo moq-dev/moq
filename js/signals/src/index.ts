@@ -1224,6 +1224,10 @@ export class Effect {
 	/**
 	 * Settles with the first of `values`, like the free {@link race}, or resolves `undefined` once the
 	 * current run is torn down. Either way it drops every listener it registered.
+	 *
+	 * A value can win the race one microtask before teardown and still reach the awaiting task
+	 * after cleanup. In a {@link spawn} task, check `effect.abort.aborted` after `await effect.race(...)`
+	 * before writing signals, using resources, or starting children with {@link run}.
 	 */
 	race<const T extends readonly unknown[]>(values: T): Promise<Awaited<T[number]> | undefined> {
 		return raceUntil(values, this.#abort.signal);
