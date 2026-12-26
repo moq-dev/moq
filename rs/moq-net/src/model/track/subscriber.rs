@@ -1057,14 +1057,16 @@ impl Subscriber {
 				let window = &cursor.filter.window;
 				let from = window.start().map_or(0, |start| start.max(cursor.min_key));
 				let state = &cursor.state;
+				let ranges = window
+					.is_settled()
+					.then(|| window.groups().map(std::borrow::Cow::Borrowed))
+					.flatten();
+				let placed = window.held();
 				let reader = Standing {
 					from,
 					handed,
 					held,
-					ranges: window
-						.is_settled()
-						.then(|| window.groups().map(std::borrow::Cow::Borrowed))
-						.flatten(),
+					ranges,
 					reports: cursor.drops.is_some(),
 				};
 				let skips: Option<&dyn SkipLookup> = cursor.drops.is_none().then_some(state);
@@ -1079,7 +1081,7 @@ impl Subscriber {
 				if cursor.record.crowded() {
 					let mut gaps = cursor.record.gaps();
 					cursor.look_up_gaps(&mut gaps);
-					cursor.record.judge_gaps(gaps, cursor.drops.is_some());
+					cursor.record.judge_gaps(gaps, cursor.drops.is_some(), Some(placed));
 				}
 			}
 			Inner::Resume(resume, logical) => {
@@ -1088,6 +1090,22 @@ impl Subscriber {
 				resume.settle_record(handed, held, reports, &mut logical.record, || {
 					state.read().cache.clone()
 				});
+			}
+		}
+	}
+
+	/// Judge the gaps against the current placed ranges before a publisher edits them.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "used by async publisher runs"))]
+	pub(crate) fn judge_current_gaps(&mut self, reports: bool) {
+		match &mut self.inner {
+			Inner::Plain(cursor) => {
+				let placed = cursor.filter.window.held();
+				let mut gaps = cursor.record.gaps();
+				cursor.look_up_gaps(&mut gaps);
+				cursor.record.judge_gaps(gaps, reports, Some(placed));
+			}
+			Inner::Resume(resume, logical) => {
+				resume.judge_current_gaps(&mut logical.record, reports);
 			}
 		}
 	}

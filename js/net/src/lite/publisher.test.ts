@@ -958,6 +958,107 @@ async function servedSubscription(
 	};
 }
 
+// A lite-07 publisher retains the starts it delivered when ranges move away and back.
+test("lite-07 does not reopen delivered group streams after range moves", async () => {
+	const version = Version.DRAFT_07;
+	const sub = await servedSubscription({
+		version,
+		prefill: [0n, 3n, 6n, 9n, 12n],
+		ranges: [{ start: undefined }],
+	});
+	const served = collectServed(sub);
+	try {
+		await settle();
+		await replayUpdate({
+			priority: 0,
+			remove: [0n],
+			ranges: [{ start: { absolute: 13n } }],
+		}).encode(sub.client.writer, version);
+		await replayUpdate({
+			priority: 0,
+			ranges: [{ start: { absolute: 10n } }],
+		}).encode(sub.client.writer, version);
+		await replayUpdate({
+			priority: 0,
+			ranges: [{ start: undefined }],
+		}).encode(sub.client.writer, version);
+		await replayUpdate({
+			priority: 0,
+			remove: [1n, 2n],
+		}).encode(sub.client.writer, version);
+		await settle();
+		expect(served.toSorted((a, b) => Number(a - b))).toEqual([0n, 3n, 6n, 9n, 12n]);
+		expect(new Set(served).size).toBe(served.length);
+	} finally {
+		await sub.close();
+	}
+});
+
+// Delivered starts are never named again when a subscriber narrows and widens its range.
+test("lite-07 does not drop delivered starts after range moves", async () => {
+	const version = Version.DRAFT_07;
+	const sub = await servedSubscription({
+		version,
+		prefill: [0n, 1n, 3n, 5n],
+		ranges: [{ start: { absolute: 1n }, end: { absolute: 6n } }],
+	});
+	try {
+		for (let i = 0; i < 3; i++) await sub.servedSequence();
+		await replayUpdate({
+			priority: 0,
+			remove: [0n],
+			ranges: [{ start: { absolute: 5n }, end: { absolute: 6n } }],
+		}).encode(sub.client.writer, version);
+		await replayUpdate({
+			priority: 0,
+			ranges: [{ start: { absolute: 0n }, end: { absolute: 6n } }],
+		}).encode(sub.client.writer, version);
+		await settle();
+		sub.track.finish();
+		sub.client.writer.close();
+		const drops: [bigint, bigint][] = [];
+		for (;;) {
+			const response = await decodeSubscribeResponseMaybe(sub.client.reader, version);
+			if (!response) break;
+			if ("drop" in response) drops.push([response.drop.start, response.drop.end]);
+		}
+		expect(drops.some(([start, end]) => [1n, 3n].some((key) => start <= key && key < end))).toBe(false);
+	} finally {
+		await sub.close();
+	}
+});
+
+// A FIN after the same sparse range swap closes as soon as the publisher learns that the two
+// missing starts were skipped. The track remains live, so this catches a Subscribe Stream that
+// still waits on forgotten delivered history.
+test("lite-07 closes after FIN once sparse gaps are skipped", async () => {
+	const version = Version.DRAFT_07;
+	const sub = await servedSubscription({
+		version,
+		prefill: [0n, 1n, 3n, 5n],
+		ranges: [{ start: { absolute: 1n }, end: { absolute: 6n } }],
+	});
+	try {
+		for (let i = 0; i < 3; i++) await sub.servedSequence();
+		await replayUpdate({
+			priority: 0,
+			remove: [0n],
+			ranges: [{ start: { absolute: 5n }, end: { absolute: 6n } }],
+		}).encode(sub.client.writer, version);
+		await replayUpdate({
+			priority: 0,
+			ranges: [{ start: { absolute: 0n }, end: { absolute: 6n } }],
+		}).encode(sub.client.writer, version);
+		await settle();
+		await sub.client.writer.close();
+		hooks.skipTrackGroups(sub.track, 2n, 3n);
+		hooks.skipTrackGroups(sub.track, 4n, 5n);
+		await expect(sub.serving).resolves.toBeUndefined();
+	} finally {
+		await sub.close();
+	}
+});
+
 // SUBSCRIBE_START tells the subscriber where each range's start landed, which a live join or time
 // start leaves it no way to work out from the groups it receives. Mirrors the Rust
 // `lite07_start_names_each_resolved_range_start`.

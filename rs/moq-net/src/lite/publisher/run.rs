@@ -313,7 +313,12 @@ impl TrackRun {
 	) -> Self {
 		let cap = cap(ctx.version, bounds.groups().end());
 		// The FIN of a covered subscription is the wire's to send, below.
-		let track = track.with_range((Bound::Included(floor), cap)).parked();
+		let mut track = track.with_range((Bound::Included(floor), cap)).parked();
+		// This record is the wire publisher's subscription history. Keep delivered and reported
+		// runs across range moves so lite-07 never reopens or renames a start.
+		if ctx.version.has_ranges() {
+			track.record_mut().retain_wire_history();
+		}
 
 		let mut answer = Answer::new(ctx.version);
 		let bounded = bounds.ends(ctx.version);
@@ -435,6 +440,20 @@ impl TrackRun {
 		// Read first: the edit moves them.
 		let requested = self.requested.start();
 		let widest = (!self.ctx.version.has_ranges()).then(|| self.track.subscription().widest());
+		if self.ctx.version.has_ranges()
+			&& matches!(
+				&upd.ranges,
+				lite::Applied::Edit {
+					retired,
+					added,
+					..
+				} if !retired.is_empty() || !added.is_empty()
+			) {
+			// Settle gaps the old ranges already covered before the edit makes them count as
+			// stranded history. This reports publisher-known `Given` gaps instead of charging
+			// them against the moved wire subscription's open-gap limit.
+			self.track.judge_current_gaps(true);
+		}
 		let moved = match upd.ranges {
 			lite::Applied::Edit {
 				retired,

@@ -3464,13 +3464,243 @@ async fn lite07_a_range_added_back_gets_the_gaps_left_behind() {
 		&[lite::Range::span(Some(0), 0, Some(7), None)],
 	));
 	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
-	let mut served = group_headers(&session, Version::Lite07);
-	served.dedup();
-	assert_eq!(served, (0..8).collect::<Vec<_>>(), "every key of the range is served");
+	let served = group_headers(&session, Version::Lite07);
+	assert_eq!(served.len(), 8, "no group stream reopens a delivered start");
+	let mut sorted = served.clone();
+	sorted.sort_unstable();
+	assert_eq!(sorted, [0, 1, 2, 3, 4, 5, 6, 7]);
 	let holes: Vec<_> = (responses(&mut writer, &log).await.into_iter())
 		.filter(|msg| matches!(msg, lite::SubscribeResponse::Drop(_)))
 		.collect();
 	assert!(holes.is_empty(), "nothing was given up: {holes:?}");
+}
+
+/// Sparse groups stay unique when a lite-07 subscriber replaces its range, adds two history
+/// ranges, then restores the original open range. The unanswered holes are the important part:
+/// they are what made the old record retirement forget delivered starts.
+#[kio::test]
+async fn lite07_sparse_range_moves_never_reopen_a_group_stream() {
+	let mut track = track_producer("test");
+	for key in [0, 3, 6, 9, 12] {
+		write_group(&mut track, key, key);
+	}
+	let _requests = track.requests();
+	let open = lite::Range::OPEN;
+	let at = |key| lite::Range::span(Some(key), 0, None, None);
+	let bounds = Bounds::new(&[open], None);
+	let subscriber = track.subscribe(track::Subscription::default().with_ranges(bounds.ranges.iter().copied()));
+	let session = Log::default();
+	let (mut run, mut writer, _log) = lite07_run(SinkSession::new(session.clone()), subscriber);
+	asked(&mut run, &bounds.ranges);
+	settle_run(&mut run, &mut writer).await;
+
+	run.update(lite07_add(&run, &[], 1, &[at(13)]));
+	settle_run(&mut run, &mut writer).await;
+	run.update(lite07_add(&run, &[(1, at(13))], 2, &[at(10)]));
+	settle_run(&mut run, &mut writer).await;
+	run.update(lite07_add(&run, &[(1, at(13)), (2, at(10))], 3, &[open]));
+	settle_run(&mut run, &mut writer).await;
+	run.update(lite07_add(&run, &[(3, open)], 4, &[]));
+	settle_run(&mut run, &mut writer).await;
+
+	assert_eq!(group_headers(&session, Version::Lite07), [0, 3, 6, 9, 12]);
+}
+
+/// A delivered sparse group is never named in a later drop when a lite-07 range narrows and
+/// widens around it before the track finishes.
+#[kio::test]
+async fn lite07_sparse_range_moves_never_drop_a_delivered_group() {
+	let mut track = track_producer("test");
+	for key in [0, 1, 3, 5] {
+		write_group(&mut track, key, key);
+	}
+	let _requests = track.requests();
+	let bounded = lite::Range::span(Some(1), 0, Some(5), None);
+	let at_five = lite::Range::span(Some(5), 0, Some(5), None);
+	let whole = lite::Range::span(Some(0), 0, Some(5), None);
+	let (mut run, mut writer, log) = lite07_run_ranges(&track, &[bounded]);
+	settle_run(&mut run, &mut writer).await;
+
+	run.update(lite07_add(&run, &[], 1, &[at_five]));
+	settle_run(&mut run, &mut writer).await;
+	run.update(lite07_add(&run, &[(1, at_five)], 2, &[whole]));
+	settle_run(&mut run, &mut writer).await;
+	track.finish_shared().unwrap();
+	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+
+	let drops = holes(&mut writer, &log).await;
+	assert!(
+		!drops.iter().any(|(kind, range)| {
+			*kind == "drop" && [1, 3].iter().any(|key| range.start <= *key && *key < range.end)
+		}),
+		"delivered groups were named again: {drops:?}"
+	);
+}
+
+/// Once a lite-07 subscriber FINs, skips for the sparse holes account for the old delivered
+/// runs and let the publisher close without waiting for the track itself to finish.
+#[kio::test]
+async fn lite07_sparse_range_moves_close_after_fin_when_holes_are_skipped() {
+	let mut track = track_producer("test");
+	for key in [0, 1, 3, 5] {
+		write_group(&mut track, key, key);
+	}
+	let _requests = track.requests();
+	let bounded = lite::Range::span(Some(1), 0, Some(5), None);
+	let at_five = lite::Range::span(Some(5), 0, Some(5), None);
+	let whole = lite::Range::span(Some(0), 0, Some(5), None);
+	let (mut run, mut writer, _log) = lite07_run_ranges(&track, &[bounded]);
+	settle_run(&mut run, &mut writer).await;
+	run.update(lite07_add(&run, &[], 1, &[at_five]));
+	settle_run(&mut run, &mut writer).await;
+	run.update(lite07_add(&run, &[(1, at_five)], 2, &[whole]));
+	settle_run(&mut run, &mut writer).await;
+	run.set_peer_fin();
+	track.skip_groups(2..3);
+	track.skip_groups(4..5);
+
+	let closed = kio::wait(|waiter| run.poll(&mut writer, waiter)).await;
+	assert!(
+		closed.is_ok(),
+		"publisher stayed open after the subscriber FIN: {closed:?}"
+	);
+}
+
+/// The logical record of a routed subscriber keeps its wire history when the serving copy changes.
+/// The replacement contributes new sparse groups, while widening the old range never reopens a
+/// stream from the first copy.
+#[kio::test]
+async fn lite07_routed_range_moves_keep_wire_history_across_route_switch() {
+	let mut routed = track::Routed::new("test", track::Info::timed());
+	for key in [0, 3, 6] {
+		write_group(&mut routed.copy, key, key);
+	}
+	let _requests = routed.copy.requests();
+	let open = lite::Range::OPEN;
+	let bounds = Bounds::new(&[open], None);
+	let subscriber = routed
+		.logical
+		.consume()
+		.subscribe(track::Subscription::default().with_ranges(bounds.ranges.iter().copied()))
+		.now_or_never()
+		.expect("an accepted logical track answers at once")
+		.unwrap();
+	let session = Log::default();
+	let (mut run, mut writer, _) = lite07_run(SinkSession::new(session.clone()), subscriber);
+	asked(&mut run, &bounds.ranges);
+	settle_run(&mut run, &mut writer).await;
+
+	let at = |key| lite::Range::span(Some(key), 0, None, None);
+	let mut replacement = track_producer("test");
+	replacement.received();
+	let _replacement_requests = replacement.requests();
+	run.update(lite07_add(&run, &[], 1, &[at(13)]));
+	settle_run(&mut run, &mut writer).await;
+	routed.switch(&replacement);
+	for key in [9, 12] {
+		write_group(&mut replacement, key, key);
+	}
+	settle_run(&mut run, &mut writer).await;
+	run.update(lite07_add(&run, &[(1, at(13))], 2, &[open]));
+	settle_run(&mut run, &mut writer).await;
+
+	let served = group_headers(&session, Version::Lite07);
+	assert_eq!(served, [0, 3, 6, 9, 12]);
+}
+
+/// A deterministic range-edit script exercises add, replace, and remove operations over
+/// unsettled sparse gaps before finally widening to the complete track.
+#[kio::test]
+async fn lite07_seeded_range_edits_keep_history_unique() {
+	let mut track = track_producer("test");
+	for key in (0..32).step_by(3) {
+		write_group(&mut track, key, key);
+	}
+	let _requests = track.requests();
+	let single = |key| lite::Range::span(Some(key), 0, Some(key), None);
+	let initial = single(0);
+	let bounds = Bounds::new(&[initial], None);
+	let subscriber = track.subscribe(track::Subscription::default().with_ranges(bounds.ranges.iter().copied()));
+	let session = Log::default();
+	let (mut run, mut writer, _) = lite07_run(SinkSession::new(session.clone()), subscriber);
+	let mut active = vec![(0, initial)];
+	let mut next = 1;
+	settle_run(&mut run, &mut writer).await;
+
+	let mut seed = 0x9e37_79b9_u64;
+	for _ in 0..64 {
+		seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+		let key = (seed >> 32) as u32 as u64 % 32;
+		match seed % 3 {
+			0 => {
+				let range = single(key);
+				let old = active.clone();
+				run.update(lite07_add(&run, &old, next, &[range]));
+				active.push((next, range));
+				next += 1;
+			}
+			1 if active.len() > 1 => {
+				let index = (seed as usize) % active.len();
+				let id = active[index].0;
+				let kept: Vec<_> = active.iter().copied().filter(|(kept, _)| *kept != id).collect();
+				run.update(lite07_add(&run, &kept, next, &[]));
+				active = kept;
+			}
+			_ => {
+				let index = (seed as usize) % active.len();
+				let id = active[index].0;
+				let range = single(key);
+				let kept: Vec<_> = active.iter().copied().filter(|(kept, _)| *kept != id).collect();
+				run.update(lite07_add(&run, &kept, next, &[range]));
+				active = kept;
+				active.push((next, range));
+				next += 1;
+			}
+		}
+		settle_run(&mut run, &mut writer).await;
+	}
+
+	run.update(lite07_add(
+		&run,
+		&[],
+		next,
+		&[lite::Range::span(Some(0), 0, Some(31), None)],
+	));
+	settle_run(&mut run, &mut writer).await;
+	assert_eq!(
+		group_headers(&session, Version::Lite07),
+		(0..32).step_by(3).collect::<Vec<_>>()
+	);
+}
+
+/// The publisher-side settlement path applies the same bound as the record unit tests. A small
+/// test limit makes an unanswered sparse gap cancel the wire subscription without requiring a
+/// multi-thousand-group fixture.
+#[kio::test]
+async fn lite07_sparse_range_moves_trip_the_gap_limit_during_settlement() {
+	let mut track = track_producer("test");
+	for key in [0, 2, 4, 6] {
+		write_group(&mut track, key, key);
+	}
+	let first = lite::Range::span(Some(0), 0, Some(0), None);
+	let next = lite::Range::span(Some(2), 0, Some(2), None);
+	let last = lite::Range::span(Some(4), 0, Some(4), None);
+	let (mut run, mut writer, _log) = lite07_run_ranges(&track, &[first]);
+	run.track.record_mut().limit_gaps(1);
+	settle_run(&mut run, &mut writer).await;
+	run.update(lite07_add(&run, &[], 1, &[next]));
+	settle_run(&mut run, &mut writer).await;
+	run.update(lite07_add(&run, &[], 2, &[last]));
+	let result = (0..100)
+		.find_map(|_| match run.poll_step(&mut writer, &kio::Waiter::noop()) {
+			Poll::Ready(Err(err)) => Some(err),
+			_ => None,
+		})
+		.expect("unanswered gaps did not end the publisher record");
+	assert!(
+		matches!(result, Error::Stream(StreamError::Cancel)),
+		"ended with {result:?}"
+	);
 }
 
 /// Serving a newer group gives up the older ones its live join's max age expires, on the wire too:
