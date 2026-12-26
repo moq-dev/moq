@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use moq_mux::container::ts;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{Child, ChildStderr, Command};
+use tokio::process::{Child, ChildStderr, ChildStdin, Command};
+use tokio::sync::watch;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 /// About 2.9 seconds of HEVC and Opus at a constant 400 kb/s.
@@ -16,6 +17,8 @@ const CLIP: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data/
 	.0;
 /// The part of [`CLIP`] that has its catalog and the start of the first of its two video groups.
 const HEAD: usize = 188 * 120;
+/// All of [`CLIP`]'s first video group, about 2.1 seconds, up to the keyframe that starts the second.
+const GROUP: usize = 188 * 533;
 
 use super::Relay;
 
@@ -125,23 +128,51 @@ async fn warned(lines: &mut Lines<BufReader<ChildStderr>>) {
 	.expect("moq never warned");
 }
 
-/// A viewer whose catalog solicits feedback at `viewers`, outside its grant, warns and still
-/// reads the broadcast to its end. Most of [`CLIP`] is published after that warning, so a viewer
-/// that starts late still joins during the first group.
-async fn echo_warns(relay: &Relay, args: &[&str], joined: tokio::sync::oneshot::Sender<()>) -> Vec<u8> {
-	let mut viewer = moq(relay, "room/live.hang", args)
-		.stdout(Stdio::piped())
+/// What a running viewer has shown so far.
+#[derive(Default)]
+struct Progress {
+	/// It logged the feedback warning, which can precede its media subscriptions.
+	warned: bool,
+	/// Media packets a TS export has written.
+	media: usize,
+}
+
+/// Whole TS packets in `output` carrying [`CLIP`]'s video or audio. An export that reads no media
+/// can still write clocks, tables, and null packets.
+fn media_packets(output: &[u8]) -> usize {
+	let media = |packet: &&[u8; 188]| {
+		let pid = u16::from_be_bytes([packet[1], packet[2]]) & 0x1fff;
+		let payload = packet[3] & 0x10 != 0;
+		payload && matches!(pid, 0x100 | 0x101)
+	};
+	output.as_chunks::<188>().0.iter().filter(media).count()
+}
+
+/// Import a TS stream whose catalog solicits feedback at `viewers`.
+fn solicit(relay: &Relay, broadcast: &str) -> (Child, ChildStdin) {
+	let mut publisher = moq(relay, broadcast, &["import", "--echo-path", "../viewers", "ts"])
 		.spawn()
 		.unwrap();
+	let stdin = publisher.stdin.take().unwrap();
+	(publisher, stdin)
+}
+
+/// A viewer whose catalog solicits feedback at `viewers`, outside its grant, warns and still
+/// reads the broadcast to its end.
+async fn echo_warns(relay: &Relay, broadcast: &str, args: &[&str], progress: watch::Sender<Progress>) -> Vec<u8> {
+	let mut viewer = moq(relay, broadcast, args).stdout(Stdio::piped()).spawn().unwrap();
 	let mut stderr = BufReader::new(viewer.stderr.take().unwrap()).lines();
 	let mut stdout = viewer.stdout.take().unwrap();
+	let written = progress.clone();
 	let output = tokio::spawn(async move {
 		let mut output = Vec::new();
-		stdout.read_to_end(&mut output).await.unwrap();
+		while stdout.read_buf(&mut output).await.unwrap() > 0 {
+			written.send_modify(|progress| progress.media = media_packets(&output));
+		}
 		output
 	});
 	warned(&mut stderr).await;
-	joined.send(()).unwrap();
+	progress.send_modify(|progress| progress.warned = true);
 	let mut rest = String::new();
 	let status = kio::clock::timeout(TIMEOUT, async {
 		while let Some(line) = stderr.next_line().await.unwrap() {
@@ -156,21 +187,36 @@ async fn echo_warns(relay: &Relay, args: &[&str], joined: tokio::sync::oneshot::
 	output.await.unwrap()
 }
 
-#[tokio::test]
-async fn export_and_play_warn_about_feedback_and_keep_reading() {
-	let relay = relay().await;
+/// Export [`CLIP`], publishing its second group only as the export writes media, so a viewer
+/// that stalls before subscribing still joins during the first.
+async fn export_echo_warns(relay: &Relay) {
+	let broadcast = "room/export.hang";
+	let (progress, mut exported) = watch::channel(Progress::default());
+	let (_publisher, mut stdin) = solicit(relay, broadcast);
+	let publish = async move {
+		stdin.write_all(&CLIP[..GROUP]).await.unwrap();
+		let mut seen = 0;
+		for chunk in CLIP[GROUP..].chunks(188 * 40) {
+			seen = exported.wait_for(|progress| progress.media > seen).await.unwrap().media;
+			stdin.write_all(chunk).await.unwrap();
+		}
+	};
+	// The delay covers the whole first group, which the export would otherwise skip as late.
+	let args = ["export", "--echo", "alice", "ts", "--delay", "3s"];
+	let (output, ()) = tokio::join!(echo_warns(relay, broadcast, &args, progress), publish);
+	assert!(output.len() > CLIP.len() / 2, "exported only {} bytes", output.len());
+}
+
+/// Play [`CLIP`]'s audio, publishing at its own rate once the viewer has warned.
+async fn play_echo_warns(relay: &Relay) {
+	let broadcast = "room/play.hang";
 	let directory = tempfile::tempdir().unwrap();
 	let wav = directory.path().join("out.wav");
-	let (export, exported) = tokio::sync::oneshot::channel();
-	let (play, played) = tokio::sync::oneshot::channel();
-	let mut publisher = moq(&relay, "room/live.hang", &["import", "--echo-path", "../viewers", "ts"])
-		.spawn()
-		.unwrap();
-	let mut stdin = publisher.stdin.take().unwrap();
+	let (progress, mut played) = watch::channel(Progress::default());
+	let (_publisher, mut stdin) = solicit(relay, broadcast);
 	let publish = async move {
 		stdin.write_all(&CLIP[..HEAD]).await.unwrap();
-		exported.await.unwrap();
-		played.await.unwrap();
+		played.wait_for(|progress| progress.warned).await.unwrap();
 		// Playback skips late audio when a burst races past its live edge.
 		// Feed 40 TS packets per 150 ms at the clip's 400 kb/s.
 		let mut pace = kio::clock::interval(Duration::from_millis(150));
@@ -189,15 +235,18 @@ async fn export_and_play_warn_about_feedback_and_keep_reading() {
 		"--output-audio",
 		wav.to_str().unwrap(),
 	];
-	let (output, _, ()) = tokio::join!(
-		echo_warns(&relay, &["export", "--echo", "alice", "ts"], export),
-		echo_warns(&relay, &args, play),
-		publish,
-	);
-	assert!(output.len() > CLIP.len() / 2, "exported only {} bytes", output.len());
+	tokio::join!(echo_warns(relay, broadcast, &args, progress), publish);
 	// 48 kHz 16-bit stereo: more than a second of it.
 	let len = std::fs::metadata(&wav).unwrap().len();
 	assert!(len > 48_000 * 4, "played only {len} bytes");
+}
+
+/// The viewers need opposite pacing, so each reads its own broadcast: playback skips audio
+/// published after a pause, and the export's publisher pauses for its output.
+#[tokio::test]
+async fn export_and_play_warn_about_feedback_and_keep_reading() {
+	let relay = relay().await;
+	tokio::join!(export_echo_warns(&relay), play_echo_warns(&relay));
 }
 
 /// A viewer whose feedback a second token covers is not warned while that token is unanswered.
