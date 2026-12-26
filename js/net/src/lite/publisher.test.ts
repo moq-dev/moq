@@ -3270,12 +3270,14 @@ async function settle() {
 // of it would wait until the track ends. The last hand-out lands at each microtask of the update in turn,
 // so one applied before the wire was told withdraws nothing. Mirrors the Rust
 // `lite07_a_range_reopened_over_late_groups_leaves_none_unanswered`.
-test.each([false, true])(
-	"lite draft-07: a range reopened over late groups answers them (routed %p)",
-	async (routed) => {
-		const version = Version.DRAFT_07;
-		const late = [10_000n, 10_500n];
-		for (let steps = 0; steps < 200; steps++) {
+// Each timing has its own subscription and manual clock. Run them independently so a slow
+// host doesn't have to finish the whole sweep within one test's deadline.
+for (const routed of [false, true]) {
+	test.each(Array.from({ length: 200 }, (_, steps) => steps))(
+		`lite draft-07: a range reopened over late groups answers them (routed ${routed}, %i microtasks)`,
+		async (steps) => {
+			const version = Version.DRAFT_07;
+			const late = [10_000n, 10_500n];
 			const sub = await servedSubscription({
 				version,
 				routed,
@@ -3309,13 +3311,13 @@ test.each([false, true])(
 				const silent = late.filter(
 					(key) => !served.includes(key) && !holes.some(([start, end]) => start <= key && key < end),
 				);
-				expect({ steps, silent }).toEqual({ steps, silent: [] });
+				expect(silent).toEqual([]);
 			} finally {
 				await sub.close();
 			}
-		}
-	},
-);
+		},
+	);
+}
 
 // A placed live join starts where it was placed, whatever delivery starts at, on the track's own
 // publisher, with a fill handler or not, and on a relay's copy: the groups from there its max already

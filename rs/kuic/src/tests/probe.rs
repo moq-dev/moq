@@ -51,9 +51,15 @@ const FALL: Duration = Duration::from_secs(8);
 
 /// The seeds the acceptance suite runs each scenario over, probing and as the baseline
 const SEEDS: ops::RangeInclusive<u64> = 1..=8;
-/// The seeds for a competing upload, whose loss-driven sharing spreads one seed's late frames
-/// wider than the deadline budget, so eight seeds' mean decides the budget by seed alone
-const COMPETING_SEEDS: ops::RangeInclusive<u64> = 1..=32;
+/// A competing upload spreads one seed's late frames wider than the deadline budget.
+const COMPETING_CUBIC_SEEDS: ops::RangeInclusive<u64> = 1..=32;
+/// Against BBR the paired difference had a standard deviation of 12.7 frames over seeds
+/// 1..=512. At 128 pairs the mean's standard error is about 1.1 frames, a quarter of
+/// the 4.5-frame budget on this 900-frame trace.
+const COMPETING_BBR_SEEDS: ops::RangeInclusive<u64> = 1..=128;
+/// Simulcast recovery had a standard deviation of 2.1s over seeds 1..=128. The mean's
+/// standard error is about 0.19s, under half the interval between rung picks ([`PICK`]).
+const SIMULCAST_SEEDS: ops::RangeInclusive<u64> = 1..=128;
 /// The seed the merge gate runs
 const GATE: ops::RangeInclusive<u64> = 1..=1;
 
@@ -1407,7 +1413,11 @@ fn competing(label: &str, upload: Upload) {
 		competitor: Some(upload),
 		..Scenario::default()
 	};
-	compare(label, scenario, COMPETING_SEEDS);
+	let seeds = match upload {
+		Upload::Cubic => COMPETING_CUBIC_SEEDS,
+		Upload::Bbr => COMPETING_BBR_SEEDS,
+	};
+	compare(label, scenario, seeds);
 }
 
 #[test]
@@ -1569,7 +1579,7 @@ fn simulcast_reopens_top_rung() {
 	let (down, up) = (Duration::from_secs(10), Duration::from_secs(30));
 	let top = LADDER.len() - 1;
 	let mut rises = Vec::new();
-	for seed in SEEDS {
+	for seed in SIMULCAST_SEEDS {
 		let scenario = Scenario { seed, ..simulcast() };
 		let probing = run(&scenario);
 		probing.report(&format!("simulcast seed {seed} probing"));
