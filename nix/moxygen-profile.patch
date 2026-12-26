@@ -162,3 +162,16 @@
    // A datagram that arrives after its deadline is as good as dropped.
    uint64_t datagramDrops_{0};
  
+--- a/moxygen/moqtest/MoQTestPublisher.cpp
++++ b/moxygen/moqtest/MoQTestPublisher.cpp
+@@ -157,6 +157,10 @@
+   auto trackIt = tracks_.find(trackStatus.fullTrackName);
+   if (trackIt == tracks_.end()) {
+     ok.trackProperties = makeTrackProperties();
++    // Nobody subscribes, but a FETCH already serves the whole track, so the
++    // track's last object is Largest. Without it a relay takes the track for
++    // one with no content, and subscribes instead of fetching.
++    ok.largest = resolveFetchWindow(res.value()).last;
+     co_return ok;
+   }
+   const auto& forwarder = trackIt->second.forwarder;

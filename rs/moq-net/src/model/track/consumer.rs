@@ -819,6 +819,17 @@ impl Consumer {
 		self.routes()?.serving()
 	}
 
+	/// Wait until this handle has a copy to judge the track by: at once for one read directly,
+	/// and once a route serves it for a front's logical track. Its reader must hold the track
+	/// wanted meanwhile, as [`Resolving`] does, or no route is asked.
+	#[cfg(feature = "async")]
+	pub(crate) fn poll_served(&self, waiter: &kio::Waiter) -> Poll<()> {
+		match self.routes() {
+			Some(routes) => routes.poll_served(waiter),
+			None => Poll::Ready(()),
+		}
+	}
+
 	/// Whether `subscription` reads only history the track this handle reads already
 	/// reached; see [`TrackState::reached`].
 	pub(in super::super) fn reached(&self, subscription: &Subscription) -> bool {
@@ -859,6 +870,33 @@ impl Consumer {
 				let state = state.read();
 				state.data.upstream.feed.is_live() && state.minted() && !state.outcome.is_released()
 			})
+		})
+	}
+
+	/// Wait until what this handle reads says where the live feed is, so its newest group is the
+	/// track's; see [`super::Subscriber::knows_edge`].
+	#[cfg(feature = "async")]
+	pub(crate) fn poll_knows_edge(&self, waiter: &kio::Waiter) -> Poll<()> {
+		if let Some(routes) = self.routes() {
+			// Another copy can take over while this waits on the one serving.
+			routes.register(waiter);
+			return match routes.serving() {
+				Some(serving) => serving.poll_knows_edge(waiter),
+				None => Poll::Pending,
+			};
+		}
+		self.with_state(|state| {
+			let Some(state) = state else {
+				return Poll::Pending;
+			};
+			let polled = state.poll(waiter, |state| match state.knows_edge() {
+				true => Poll::Ready(()),
+				false => Poll::Pending,
+			});
+			match polled {
+				Poll::Ready(Err(state)) if !state.knows_edge() => Poll::Pending,
+				polled => polled.map(|_| ()),
+			}
 		})
 	}
 

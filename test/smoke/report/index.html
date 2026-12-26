@@ -111,7 +111,7 @@ code { font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; color: var
 .ver { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
 .PASS { color: var(--pass); }
 .FAIL { color: var(--fail); }
-.SKIP { color: var(--skip); }
+.UNRUN { color: var(--skip); }
 .score {
 	display: inline-block;
 	min-width: 56px;
@@ -136,6 +136,18 @@ code { font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; color: var
 .dot.none { background: transparent; border: 1px dashed var(--line); opacity: 1; }
 .legend { margin-top: 10px; font-size: 13px; color: var(--muted); }
 #error { color: var(--fail); }
+.alert {
+	margin: 16px 0;
+	padding: 10px 14px;
+	background: var(--card);
+	border: 1px solid var(--line);
+	border-left: 3px solid var(--partial);
+	border-radius: 8px;
+}
+.alert.regressed { border-left-color: var(--fail); }
+.alert h2 { margin: 0 0 4px; }
+.alert ul { margin: 0; padding: 0; list-style: none; }
+.alert li { margin: 6px 0; overflow-wrap: anywhere; }
 
 #tip {
 	position: fixed;
@@ -191,6 +203,7 @@ details { border-bottom: 1px solid var(--line); padding: 8px 0; }
 details:last-child { border-bottom: 0; }
 summary { cursor: pointer; }
 summary .reason { margin-left: 22px; }
+.alert .reason { margin-left: 0; }
 .log h4 { margin: 10px 0 4px; font-size: 12px; color: var(--muted); font-weight: 600; }
 .log pre {
 	margin: 0;
@@ -219,6 +232,8 @@ summary .reason { margin-left: 22px; }
 	<p class="meta" id="meta">Loading…</p>
 	<p id="error"></p>
 
+	<div id="baseline"></div>
+
 	<div class="stats" id="stats"></div>
 
 	<h2>Latest run</h2>
@@ -246,7 +261,7 @@ summary .reason { margin-left: 22px; }
 <script>
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const when = (iso) => new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
-const mark = { PASS: "✓", FAIL: "✗", SKIP: "–" };
+const mark = { PASS: "✓", FAIL: "✗", UNRUN: "–" };
 const TRANSPORTS = ["WebTransport", "QUIC", "WebSocket"];
 
 // Every endpoint by URL, filled by renderLatest for the tooltip and log dialog.
@@ -259,10 +274,9 @@ async function load(path) {
 	return res.json();
 }
 
-// Pairs that actually ran (a SKIP is a client that can't dial the transport).
+// An UNRUN pair's client was unavailable, which counts against it.
 function tally(cells) {
-	const ran = cells.filter((c) => c.status !== "SKIP");
-	return { passed: ran.filter((c) => c.status === "PASS").length, total: ran.length };
+	return { passed: cells.filter((c) => c.status === "PASS").length, total: cells.length };
 }
 // `complete` is relays.sh's `ok` for the endpoints that ran: a matrix cut short
 // (smoke.sh died before its DONE marker) is never all-green, whatever it recorded.
@@ -292,6 +306,8 @@ function renderLatest(r) {
 	latest = r;
 	const run = r.run_url ? ` · <a href="${esc(r.run_url)}">CI run</a>` : "";
 	document.getElementById("meta").innerHTML = `Last run ${esc(when(r.generated))}${run}`;
+
+	renderBaseline(r);
 
 	const req = r.endpoints.filter((e) => e.required);
 	const opt = r.endpoints.filter((e) => !e.required);
@@ -334,6 +350,19 @@ function renderLatest(r) {
 		`A client that does not belong on a transport is left out of that column. ` +
 		`WebSocket is its own column, and only for relays that opted in. ` +
 		`Hover a cell for what failed; click it for the logs.`;
+}
+
+// Cells interop-baseline.json lists as green that did not pass. An endpoint no client could
+// open a session with is listed once, without a pair, with why: it can be down, or refusing our clients.
+function renderBaseline({ regressions, unavailable }) {
+	const alert = (cls, title, items) =>
+		items.length ? `<section class="alert ${cls}"><h2>${title}</h2><ul>${items.join("")}</ul></section>` : "";
+	document.getElementById("baseline").innerHTML =
+		alert("regressed", "Regressed since the last audit", regressions.map((c) =>
+			`<li><span class="FAIL">${mark.FAIL}</span> <span class="name">${esc(c.name)}</span> ${esc(c.pair)} <code>${esc(c.url)}</code>` +
+			`<span class="reason">${esc(c.reason)}</span></li>`)) +
+		alert("", "No result, green in the last audit", unavailable.map((e) =>
+			`<li><span class="name">${esc(e.name ?? "Unknown")}</span> ${esc(e.pair)} <code>${esc(e.url)}</code><span class="reason">${esc(e.reason)}</span></li>`));
 }
 
 function hostOf(url) {
@@ -415,7 +444,7 @@ function openLogs(url) {
 
 	const items = latest.pairs.map((p) => {
 		const c = e.cells[p];
-		if (!c || c.status === "SKIP") return "";
+		if (!c) return "";
 		const [pub, sub] = p.split(" → ");
 		const logs = [
 			[c.sub_log, `subscriber (${sub}) log`],
@@ -426,7 +455,7 @@ function openLogs(url) {
 			: `<p class="muted">No logs were kept for this run.</p>`;
 		const reason = c.status !== "PASS" && c.reason ? `<span class="reason">${esc(c.reason)}</span>` : "";
 		const ver = c.sub_version ? ` <span class="ver muted">${esc(c.sub_version)}</span>` : "";
-		return `<details${c.status === "FAIL" ? " open" : ""}><summary><span class="${esc(c.status)}">${mark[c.status]}</span> ${esc(p)}${ver}${reason}</summary><div class="log">${body}</div></details>`;
+		return `<details${c.status !== "PASS" ? " open" : ""}><summary><span class="${esc(c.status)}">${mark[c.status]}</span> ${esc(p)}${ver}${reason}</summary><div class="log">${body}</div></details>`;
 	}).join("");
 	const body = document.getElementById("logs-body");
 	body.innerHTML = items || `<p class="muted">No client could dial this endpoint.</p>`;

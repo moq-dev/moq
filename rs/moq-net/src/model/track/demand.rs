@@ -791,8 +791,8 @@ enum Registration {
 	/// track resolves (see [`Preferences::settle`]), since a track still requested holds
 	/// nothing to judge it by. Any change joins it for good.
 	Pending,
-	/// Not counted: a history read of what the track already reached until any change, or
-	/// any read of a track already closed.
+	/// Not counted: a history read of what the track already reached, until a change asks for
+	/// more than it read, or any read of a track already closed.
 	Apart,
 }
 
@@ -1058,6 +1058,29 @@ fn widens(was: &[Held], next: &[Held]) -> bool {
 	next.iter().any(|held| !was.contains(&span(held)))
 }
 
+/// Whether every range of `next` is a span of history inside one of `was`.
+fn narrows(was: &[Held], next: &[Held]) -> bool {
+	let span = |(range, _): &Held| match (range.start, range.end) {
+		(Start::Time(start), Some(end)) => Some((start, end)),
+		_ => None,
+	};
+	// By start, each with the furthest end of any span starting by then: a peer names the ranges,
+	// so each of `next` takes one lookup.
+	let mut was: Vec<_> = was.iter().filter_map(span).collect();
+	was.sort_unstable();
+	let mut furthest = 0;
+	for (_, end) in &mut was {
+		furthest = furthest.max(*end);
+		*end = furthest;
+	}
+	next.iter().all(|held| {
+		span(held).is_some_and(|(start, end)| {
+			let by = was.partition_point(|(from, _)| *from <= start);
+			by.checked_sub(1).is_some_and(|last| end <= was[last].1)
+		})
+	})
+}
+
 /// Clones share one contribution, including controls and pending subscriptions.
 #[derive(Clone)]
 pub(in crate::model) struct Preferences(Arc<Preference>);
@@ -1219,9 +1242,14 @@ impl Preferences {
 		if contribution == next_contribution && old == new {
 			return Ok(());
 		}
+		// A history read asking only for less is still one, so the demand never hears of it.
+		if value.registration == Registration::Apart && contribution == next_contribution && narrows(&old, &new) {
+			value.replace(next, retune);
+			return Ok(());
+		}
 		let widened = widens(&old, &new);
 		// Found before taking the lock every subscriber shares. A history read joins the demand
-		// with whatever it changes to.
+		// with whatever else it changes to.
 		let registered = (value.registration != Registration::Apart).then_some(contribution);
 		let (gone, came) = match registered {
 			Some(_) => moved(&old, &new),
@@ -1275,13 +1303,17 @@ impl Preferences {
 		if !touched.is_empty() {
 			value.touched(touched);
 		}
+		let next = value.contribution();
+		// As in `replace`: a history read asking only for less stays out of the demand.
+		if value.registration == Registration::Apart && contribution == next && narrows(&gone, &came) {
+			return Ok(());
+		}
 		// Judged against only the ranges the edit retired or replaced, so a range retired and
 		// added back asks for nothing new, and the edit costs only the keys it names.
 		if widens(&gone, &came) {
 			value.opened = now;
 		}
-		let next = value.contribution();
-		// A history read joins the demand with whatever it changes to.
+		// A history read joins the demand with whatever else it changes to.
 		let registered = (value.registration != Registration::Apart).then_some(contribution);
 		if registered.is_none() {
 			(gone, came) = (Vec::new(), value.held());

@@ -33,6 +33,10 @@ Decided with the maintainer on 2026-10-21:
   on other implementations' repos. Asking upstream for anything else needs the
   maintainer.
 
+Each run updates `test/smoke/interop-baseline.json`: add every third-party cell
+that passed in all recent nightlies, and remove one only once its failure is
+classified as theirs, down, or unsupported.
+
 Update our runner clients first when they trail the published packages, and
 audit against those builds.
 
@@ -62,11 +66,8 @@ classifies every red cell of the 2026-12-21 runner nightly and the
 - Ours, waiting on a merge: `cdn.moq.dev` WebTransport to `js-bun` (the
   required cell) turns green once `@moq/web-transport` 0.2.0 is on npm
   ([moq-dev/web-transport#700](https://github.com/moq-dev/web-transport/pull/700));
-  0.1.4 to 0.1.6 fail to dial it by hostname. moq-dev-js against moq-wasm,
-  imquic `announce-subscribe`, and xquic, plus moqtopus and moq-mbt against
-  our relay over `moqt://`, turn green once
-  [englishm/moq-interop-runner#231](https://github.com/englishm/moq-interop-runner/pull/231)
-  merges. Their `https://` rows stay red: both clients speak only raw QUIC.
+  0.1.4 to 0.1.6 fail to dial it by hostname. The `https://` rows of moqtopus
+  and moq-mbt against our relay stay red: both clients speak only raw QUIC.
 - Reported upstream, open as of 2026-12-21:
   - Late subscribers miss held content:
     [moqtail/moqtail#515](https://github.com/moqtail/moqtail/issues/515)

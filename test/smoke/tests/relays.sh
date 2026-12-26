@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Exercise endpoint selection and required-relay gates without public services.
 set -euo pipefail
-unset FAIL_URL GITHUB_STEP_SUMMARY GITHUB_RUN_ID
+unset FAIL_URL FAIL_STATUS GITHUB_STEP_SUMMARY GITHUB_RUN_ID
 script=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/relays.sh
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -21,9 +21,9 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 for url in "${urls[@]}"; do
-    status=PASS
-    [[ "$url" != "${FAIL_URL:-}" ]] || status=FAIL
-    printf '%s\trust\trust\t%s\n%s\tDONE\n' "$url" "$status" "$url" >>"$results"
+    status=PASS version=moq-transport-22
+    [[ "$url" != "${FAIL_URL:-}" ]] || status="${FAIL_STATUS:-FAIL}" version="${FAIL_VERSION:-}"
+    printf '%s\trust\trust\t%s\t\t%s\tbroken\n%s\tDONE\n' "$url" "$status" "$version" "$url" >>"$results"
 done
 SMOKE
 chmod +x "$work/test/smoke/smoke.sh"
@@ -38,6 +38,9 @@ cat >"$work/registry.json" <<'JSON'
   ]}}},
   "other": {"roles": {"relay": {"remote": [{"url": "https://other.example"}]}}}
 }}
+JSON
+cat >"$work/test/smoke/interop-baseline.json" <<'JSON'
+{"relays": {"https://other.example": ["rust → rust", "js-web → rust"], "https://gone.example": ["rust → rust"]}}
 JSON
 
 bash "$work/test/smoke/relays.sh" --registry "$work/registry.json" --json "$work/results.json" >"$work/log" 2>&1
@@ -62,3 +65,29 @@ if bash "$work/test/smoke/relays.sh" --registry "$work/registry.json" --required
 fi
 grep -qF "$FAIL_URL" "$work/log"
 echo 'ok: a failed WebSocket cell is reported and fails only a required relay'
+
+export FAIL_URL=https://other.example
+classify() {
+    # classify <version the failing endpoint negotiated>: the baseline verdict, as compact JSON.
+    FAIL_VERSION="$1" bash "$work/test/smoke/relays.sh" --registry "$work/registry.json" --json "$work/results.json" "${@:2}" >"$work/log" 2>&1
+    jq -c '[[.regressions[] | [.url, .pair, .reason]], [.unavailable[] | [.name, .url, .pair, .reason]]]' "$work/results.json"
+}
+gone='[null,"https://gone.example",null,"no longer registered"]'
+[[ $(classify moq-transport-22) == '[[["https://other.example","rust → rust","broken"]],['"$gone"']]' ]]
+grep -qF '::error::REGRESSION, green in the last audit: https://other.example rust → rust: broken' "$work/log"
+grep -qF '::warning::UNAVAILABLE baseline cells: https://gone.example: no longer registered' "$work/log"
+[[ $(classify '') == '[[],[["other","https://other.example",null,"broken"],'"$gone"']]' ]]
+if grep -qF '::error::' "$work/log"; then
+    echo 'expected an unreachable endpoint not to be a regression' >&2
+    exit 1
+fi
+[[ $(FAIL_STATUS=UNRUN classify '') == '[[],[["other","https://other.example",null,"broken"],'"$gone"']]' ]]
+[[ $(FAIL_STATUS=UNRUN classify moq-transport-22) == '[[],[["other","https://other.example","rust → rust","broken"],'"$gone"']]' ]]
+jq -e '.endpoints[] | select(.url == env.FAIL_URL) | .ok == false' "$work/results.json" >/dev/null
+[[ $(classify '' --only moq-dev-rs) == '[[],[]]' ]]
+export FAIL_URL=https://stitcher.example/moq-test
+[[ $(classify moq-transport-22) == "[[],[$gone]]" ]]
+echo 'ok: a baseline cell regresses on a reachable endpoint, and an unreachable, dropped, or never dialed one is told apart'
+
+jq -e '[.relays[][]] | all(test("^[a-z-]+ → [a-z-]+$"))' "$(dirname "$script")/interop-baseline.json" >/dev/null
+echo 'ok: the checked-in baseline names publisher → subscriber pairs'

@@ -11,9 +11,9 @@ This suite installs the published moq packages and checks that they exchange med
 | Lane | Run | Coverage |
 | --- | --- | --- |
 | Packages | `just smoke`, `just full` | Published clients through a local `moq-relay`. `smoke` is Rust only. `full` is the cross-language matrix. |
-| Public relays | `just relays` | Rust publisher and subscriber through every relay in the [moq-interop-runner](https://github.com/englishm/moq-interop-runner) registry. CI publishes with Rust and the browser (`js-web`) and subscribes with Rust, `js-web`, and `js-bun`. On those relays `js-web` and `js-bun` run only on WebTransport (`@moq/web-transport` has no raw QUIC mode); a client that does not belong is omitted. WebSocket is its own column for the relays in `WEBSOCKET_KEYS` (`moq-dev-rs` and `stitcher-moq`): each of their `http(s)` endpoints also runs as `ws(s)`, and every other relay keeps that fallback off. A relay that refuses anonymous root broadcasts is dialed on the path `publish_path` names (`stitcher-moq` publishes under `/moq-test`). That run is what the [results page](https://moq-dev.github.io/moq/relays/) shows. Only `--required` relays fail the run; the default is moq-dev's `cdn.moq.dev`, including its WebSocket endpoint. |
-| Upstream Docker runner | `just runner-build`, `just runner UPSTREAM OUTPUT` | Every published registry client against this checkout's relay, and the moq-dev clients against published Docker relays. Uses unpinned upstream HEAD and its HTML report. Local-build-only adapters appear as not run. Only a failed pair of a moq-dev client and this checkout's relay, or a failed setup step, fails the run, after the report is written; every other pair is reported only. CI publishes it to [interop-runner/](https://git.moq.dev/interop-runner/). |
-| Cloudflare | `just cloudflare` | Relays built from the heads of [cloudflare/moq-rs](https://github.com/cloudflare/moq-rs)'s `draft-18-dev` branch and moq-dev/moq's default branch, driven by a Cloudflare client over WebTransport and raw QUIC. |
+| Public relays | `just relays` | Rust publisher and subscriber through every relay in the [moq-interop-runner](https://github.com/englishm/moq-interop-runner) registry. CI publishes with Rust and the browser (`js-web`) and subscribes with Rust, `js-web`, and `js-bun`. On those relays `js-web` and `js-bun` run only on WebTransport (`@moq/web-transport` has no raw QUIC mode); a client that does not belong is omitted. WebSocket is its own column for the relays in `WEBSOCKET_KEYS` (`moq-dev-rs` and `stitcher-moq`): each of their `http(s)` endpoints also runs as `ws(s)`, and every other relay keeps that fallback off. A relay that refuses anonymous root broadcasts is dialed on the path `publish_path` names (`stitcher-moq` publishes under `/moq-test`). That run is what the [results page](https://moq-dev.github.io/moq/relays/) shows. Only `--required` relays fail the run; the default is moq-dev's `cdn.moq.dev`, including its WebSocket endpoint. A failed pair the [baseline](#baseline) lists shows first, as regressed, or as without a result when no client reached that endpoint. |
+| Upstream Docker runner | `just runner-build`, `just runner UPSTREAM OUTPUT` | Every published registry client against this checkout's relay, and the moq-dev clients against published Docker relays. Uses unpinned upstream HEAD and its HTML report. Local-build-only adapters appear as not run. Only a failed pair of a moq-dev client and this checkout's relay, or a failed setup step, fails the run, after the report is written; every other pair is reported only, sorted against the [baseline](#baseline). CI publishes it to [interop-runner/](https://git.moq.dev/interop-runner/). |
+| Cloudflare | `just cloudflare` | Relays built from the heads of [cloudflare/moq-rs](https://github.com/cloudflare/moq-rs)'s `draft-18-dev` branch and moq-dev/moq's default branch, driven by a Cloudflare client that validates every subgroup and datagram payload over WebTransport and raw QUIC. |
 | moxygen | `just moxygen` | Meta's [`moxygen`](https://github.com/facebookexperimental/moxygen) interop client through the latest moq-dev relay. Needs Linux Docker. |
 | Tokens | `just token`, `just token-full` | `moq auth` and npm [`@moq/auth`](https://www.npmjs.com/package/@moq/auth) mint and verify each other's JWTs, and each verifier rejects a tampered token. |
 
@@ -22,6 +22,17 @@ Hang media, Cloudflare, and moxygen each have their own lane.
 CI runs every lane weekly, on pushes to `main` that touch `test/smoke/`, and on dispatch: [`.github/workflows/smoke.yml`](../../.github/workflows/smoke.yml). The cross-language and token matrices run on the apt channel; cargo, Docker, and Nix run Rust to Rust, a negative control, and `moq auth`.
 
 After apt.moq.dev publishes a release tag, [`apt-repo.yml`](../../.github/workflows/apt-repo.yml) dispatches the same workflow with that tag. That run covers the package lanes, plus the public relays for a `moq-cli` tag, and `just expect TAG` fails a channel that still installs an older version (Nix follows `main`, so it is not checked).
+
+## Baseline
+
+[`interop-baseline.json`](interop-baseline.json) lists the third-party cells known to pass, so a cell that breaks stands out from the ones that never worked. The weekly [interop audit](../../quest/0.24/audit-interop.md) updates it. `runner.py` and `relays.sh` sort each listed cell that did not pass:
+
+| Verdict | Meaning | Annotation |
+| --- | --- | --- |
+| Regression | It ran, and failed or timed out. | `::error::` |
+| Unavailable | No image, no client opened a session with the endpoint, or the registry dropped it. Each names why, since a relay can be down or refusing our clients. | `::warning::` |
+
+Neither fails the run, since both depend on other projects. `just runner UPSTREAM OUTPUT --strict-baseline` fails on a regression.
 
 ## Clients
 

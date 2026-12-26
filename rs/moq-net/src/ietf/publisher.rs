@@ -877,6 +877,9 @@ fn fill_range(fill: ietf::Fill, subscription: Filter, edge: LiveEdge) -> FillSer
 mod range_tests;
 
 #[cfg(test)]
+mod range_fetch_tests;
+
+#[cfg(test)]
 mod fill_range_tests;
 
 #[cfg(test)]

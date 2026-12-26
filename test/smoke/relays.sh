@@ -182,19 +182,24 @@ fi
 # one cell per publisher -> subscriber pair with its status, the wire version
 # each side negotiated, why it failed, and its logs (paths under --logs). The markdown table below and report/index.html both
 # render it. An endpoint passes when its matrix completed (smoke.sh's DONE
-# marker), at least one cell passed, and none failed; so one cut short or never
-# reached (smoke.sh died mid-run) counts as failing.
+# marker) and every cell passed; so one cut short or never reached (smoke.sh died
+# mid-run) counts as failing. It is reachable when any client
+# negotiated a version there. `regressions` names the baseline cells that failed on a reachable
+# endpoint, and `unavailable` those with no verdict. An unreachable endpoint gives why its
+# first cell got no session, as it can be down or refusing our clients.
 run_url=""
 if [[ -n "${GITHUB_RUN_ID:-}" ]]; then
     run_url="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
 fi
 jq --binary -n --rawfile selected "$TMP/selected.tsv" --rawfile results "$TMP/results.tsv" \
+    --slurpfile baseline "$SMOKE_DIR/interop-baseline.json" --arg only "$ONLY" \
     --arg required "$REQUIRED" --arg registry "$REGISTRY" --arg run_url "$run_url" \
     --arg generated "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
     def rows(s): s | split("\n") | map(select(length > 0) | split("\t"));
     def pair: .[1] + " → " + .[2];
     rows($results) as $rows | [$rows[] | select(length > 2)] as $cells |
     [$rows[] | select(.[1] == "DONE") | .[0]] as $done | ($required | split(",")) as $req |
+    $baseline[0].relays as $green |
     {
         generated: $generated,
         run_url: (if $run_url == "" then null else $run_url end),
@@ -209,7 +214,8 @@ jq --binary -n --rawfile selected "$TMP/selected.tsv" --rawfile results "$TMP/re
                     elif $url | test("^wss?:") then "WebSocket"
                     else "WebTransport" end),
                 required: any($req[]; . == $key),
-                ok: (any($done[]; . == $url) and any($mine[]; .[3] == "PASS") and all($mine[]; .[3] != "FAIL")),
+                ok: (any($done[]; . == $url) and any($mine[]; .[3] == "PASS") and all($mine[]; .[3] == "PASS")),
+                reachable: any($mine[]; (.[4] // "") != "" or (.[5] // "") != ""),
                 versions: ([$mine[] | .[4], .[5]] | map(select(. != null and . != "")) | unique),
                 cells: ($mine | map({key: pair, value: {
                     status: .[3],
@@ -220,21 +226,42 @@ jq --binary -n --rawfile selected "$TMP/selected.tsv" --rawfile results "$TMP/re
                     pub_log: (.[8] // "")
                 }}) | from_entries)
             }]
-    }' >"$TMP/results.json"
+    } |
+    .regressions = [.endpoints[] | select(.required | not) | . as $e | select(.reachable) |
+        ($green[.url] // [])[] | select($e.cells[.].status == "FAIL") |
+        {key: $e.key, name: $e.name, url: $e.url, pair: ., reason: $e.cells[.].reason}] |
+    # A listed cell with no verdict: every one of an endpoint no client reached or the registry
+    # dropped (one entry, no pair), else one whose client was unavailable or that was cut short.
+    .pairs as $pairs |
+    .unavailable = [.endpoints[] | select(.required | not) | . as $e | {key, name, url} +
+        if $green[.url] == null then empty
+        elif .reachable | not then
+            {pair: null, reason: (first((.cells[] | select(.status == "FAIL")), .cells[], {reason: "not dialed"}) | .reason)}
+        else
+            $green[.url][] | . as $pair | select(any($pairs[]; . == $pair)) | $e.cells[$pair] |
+            select(. == null or .status == "UNRUN") | {pair: $pair, reason: (.reason // "not dialed")}
+        end]
+        + (if $only != "" then [] else
+            ($green | keys_unsorted) - [.endpoints[].url] |
+            map({key: null, name: null, url: ., pair: null, reason: "no longer registered"}) end)
+    ' >"$TMP/results.json"
 [[ -n "$JSON_OUT" ]] && cp "$TMP/results.json" "$JSON_OUT"
 
 jq --binary -r '
-    def icon: if . == "PASS" then "✅" elif . == "FAIL" then "❌" elif . == "SKIP" then "➖" else " " end;
+    def icon: if . == "PASS" then "✅" elif . == "FAIL" then "❌" elif . == "UNRUN" then "➖" else " " end;
     .pairs as $pairs |
     [.endpoints[] | select(.required)] as $req | [.endpoints[] | select(.required | not)] as $opt |
     "## External relay interop\n",
+    (.regressions | if length > 0 then "### Regressions\n", (.[] | "- ❌ \(.name) `\(.url)` \(.pair): \(.reason)"), "" else empty end),
+    (.unavailable | if length > 0 then "### Baseline cells unavailable\n",
+        (.[] | "- \(.name // "Unknown") `\(.url)`\(if .pair then " \(.pair)" else "" end): \(.reason)"), "" else empty end),
     "| Relay | Transport | Endpoint | Gate | Version | " + ($pairs | join(" | ")) + " |",
     "|---|---|---|---|---|" + ($pairs | map("---|") | join("")),
     (.endpoints | sort_by([(.name | ascii_downcase), .key, .transport]) | .[] | . as $e |
         "| \(.name) (`\(.key)`) | \(.transport) | `\(.url)` | \(if .required then "required" else "optional" end) | \(.versions | join(", ")) | "
         + ($pairs | map($e.cells[.].status // "" | icon) | join(" | ")) + " |"),
     "\nRequired: \([$req[] | select(.ok)] | length)/\($req | length) endpoints passing. Optional: \([$opt[] | select(.ok)] | length)/\($opt | length) endpoints passing.",
-    "✅ bytes flowed · ❌ no data / error · ➖ skipped (client can'"'"'t dial that transport)"
+    "✅ bytes flowed · ❌ no data / error · ➖ not run (client unavailable)"
 ' "$TMP/results.json" >"$TMP/summary.md"
 
 echo
@@ -242,6 +269,12 @@ cat "$TMP/summary.md"
 if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
     cat "$TMP/summary.md" >>"$GITHUB_STEP_SUMMARY"
 fi
+
+# Workflow annotations, so a green job still shows them.
+jq --binary -r '
+    (.regressions[] | "::error::REGRESSION, green in the last audit: \(.url) \(.pair): \(.reason)"),
+    (.unavailable[] | "::warning::UNAVAILABLE baseline cells: \(.url)\(if .pair then " \(.pair)" else "" end): \(.reason)")
+' "$TMP/results.json"
 
 failed_required=$(jq --binary -r '[.endpoints[] | select(.required and (.ok | not)) | .url] | join(" ")' "$TMP/results.json")
 if [[ -n "$failed_required" ]]; then

@@ -7,7 +7,7 @@ Cross-language interop smoke for the *published* MoQ packages; `test/interop` co
 - Every other client installs from its official registry. The Kotlin client takes `dev.moq` only from maven.moq.dev (the newest stable wrapper and bindings, including the newest `moq-ffi-v*` release) and other dependencies from Google's Maven Central mirror, since Central blocks shared runner IPs.
 - A red cell is the result. Retry only transient registry and release downloads; a client that failed to exchange media gets no retry, longer timeout, or skip. Fix the package at its source.
 - Hang media (`smoke.sh`), Cloudflare, and moxygen stay on separate lanes.
-- Only `--required` relays (default: moq-dev's) fail `relays.sh`, and only moq-dev's clients against this checkout's relay fail `runner.py`.
+- Only `--required` relays (default: moq-dev's) fail `relays.sh`, and only moq-dev's clients against this checkout's relay fail `runner.py` (or a regressed baseline cell with `--strict-baseline`).
 - Wire new lanes into `.github/workflows/smoke.yml`; dispatch it on your branch to try a change.
 
 # Development

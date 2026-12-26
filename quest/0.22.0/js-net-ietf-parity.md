@@ -26,5 +26,4 @@ Public API: none. Wire: IETF `moq-transport` compatibility fixes only (no `moq-l
 
 ## Related
 
-- [Enable Moxygen FETCH conformance, Cloudflare moq-relay datagrams, and runner baseline gating](/quest/0.22.0/ietf-conformance-and-runner-gates.md) - exercises FETCH conformance and guards third-party interop regressions
 - [Interop audit](/quest/0.24/audit-interop.md) - weekly third-party runner audit

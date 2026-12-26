@@ -952,13 +952,13 @@ log_dir() {
 }
 
 record() {
-    # record <pub> <sub> <PASS|FAIL|SKIP> [note]: print the cell and, with
+    # record <pub> <sub> <PASS|FAIL|UNRUN> [note]: print the cell and, with
     # --results, append a TSV row keyed by the relay URL: relay, pub, sub, status,
-    # pub version, sub version, reason (why it failed or was skipped), and the
+    # pub version, sub version, reason (why it failed or never ran), and the
     # subscriber / publisher log paths under --logs. relays.sh summarises these.
     local pub="$1" sub="$2" status="$3" note="${4:-}" pub_ver="" sub_ver=""
     local reason="$note" sub_log="" pub_log="" dir
-    if [[ "$status" != SKIP ]]; then
+    if [[ "$status" != UNRUN ]]; then
         pub_ver=$(negotiated "$TMP/pub-$pub.log")
         sub_ver=$(negotiated "$TMP/$pub-$sub.log")
     fi
@@ -968,7 +968,7 @@ record() {
         [[ -n "$reason" ]] || reason="no data within ${TIMEOUT}s"
     fi
     # The publisher log is copied once its round ends (see run_round).
-    if [[ -n "$LOGS" && -z "$note" && "$status" != SKIP ]]; then
+    if [[ -n "$LOGS" && -z "$note" && "$status" != UNRUN ]]; then
         dir=$(log_dir)
         mkdir -p "$LOGS/$dir"
         if [[ -f "$TMP/$pub-$sub.log" ]]; then
@@ -978,7 +978,7 @@ record() {
         [[ "$pub" == none ]] || pub_log="$dir/pub-$pub.log"
     fi
     echo "  $status  $pub -> $sub${note:+ ($note)}${sub_ver:+ [$sub_ver]}"
-    [[ "$status" == FAIL ]] && overall=1
+    [[ "$status" != PASS ]] && overall=1
     if [[ -n "$RESULTS" ]]; then
         printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$URL" "$pub" "$sub" "$status" \
             "$pub_ver" "$sub_ver" "$reason" "$sub_log" "$pub_log" >>"$RESULTS"
@@ -1012,7 +1012,7 @@ run_round() {
         fi
         names+=("$sub")
         if is_broken "$sub"; then
-            pids+=("FAIL:subscriber client unavailable")
+            pids+=("UNRUN:subscriber client unavailable")
         else
             (run_subscriber "$sub" "$broadcast") >"$TMP/$pub-$sub.log" 2>&1 &
             pids+=("$!")
@@ -1076,7 +1076,7 @@ run_matrix() {
                 if ! belongs "$sub"; then
                     continue
                 fi
-                record "$pub" "$sub" FAIL "publisher client unavailable"
+                record "$pub" "$sub" UNRUN "publisher client unavailable"
             done
             continue
         fi

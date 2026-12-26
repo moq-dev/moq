@@ -2250,11 +2250,16 @@ impl RunFill {
 				let write = write.map(|write| write.ending(tail));
 				let groups = start.group..FetchRangeWrite::below_end(range, write.as_ref());
 				let below = RangeSource::new(&self.track, groups, priority, flate, Missing::Mark)?;
+				let feed = find.ok().map(|mut find| {
+					find.narrow(last, priority);
+					find
+				});
 				Ok(FetchRangeWrite::new(
 					&self.track,
 					range,
 					below,
 					write,
+					feed,
 					publisher.version,
 					publisher_priority,
 				))

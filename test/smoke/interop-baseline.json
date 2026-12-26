@@ -1,0 +1,122 @@
+{
+	"runner": {
+		"imquic": {
+			"moq-dev-js": ["docker"],
+			"moq-dev-rs": ["docker"]
+		},
+		"moq-dev-rs": {
+			"imquic": ["docker-quic", "docker-webtransport"],
+			"moq-go": ["docker-quic", "docker-webtransport"],
+			"moq-playa": ["docker-quic", "docker-webtransport"],
+			"moq-wasm": ["docker-quic", "docker-webtransport"],
+			"moq5": ["docker-quic", "docker-webtransport"],
+			"moqlivemock": ["docker-quic", "docker-webtransport"],
+			"moqtopus": ["docker-quic"],
+			"moqx": ["docker-quic", "docker-webtransport"],
+			"moxygen": ["docker-quic", "docker-webtransport"],
+			"stitcher-moq": ["docker-quic", "docker-webtransport"],
+			"stitcher-moq-media": ["docker-quic", "docker-webtransport"]
+		},
+		"moq-go": {
+			"moq-dev-js": ["docker"],
+			"moq-dev-rs": ["docker"]
+		},
+		"moq-rs-draft-18": {
+			"moq-dev-js": ["docker"],
+			"moq-dev-rs": ["docker"]
+		},
+		"moq-wasm": {
+			"moq-dev-js": ["docker-quic", "docker-webtransport"],
+			"moq-dev-rs": ["docker-quic", "docker-webtransport"]
+		},
+		"moqlivemock": {
+			"moq-dev-rs": ["docker"]
+		},
+		"quic-zig": {
+			"moq-dev-js": ["docker-quic", "docker-webtransport"],
+			"moq-dev-rs": ["docker-quic", "docker-webtransport"]
+		},
+		"quiche-moq": {
+			"moq-dev-rs": ["docker"]
+		},
+		"xquic-relay": {
+			"moq-dev-js": ["docker-quic", "docker-webtransport"],
+			"moq-dev-rs": ["docker-quic", "docker-webtransport"]
+		}
+	},
+	"relays": {
+		"moqt://aiomoqt-relay.marzresearch.net:4443": ["rust → rust"],
+		"https://aiomoqt-relay.marzresearch.net:4443/": [
+			"rust → rust",
+			"rust → js-web",
+			"rust → js-bun",
+			"js-web → rust",
+			"js-web → js-web",
+			"js-web → js-bun"
+		],
+		"https://lminiero.it:9000": [
+			"rust → rust",
+			"rust → js-web",
+			"rust → js-bun",
+			"js-web → rust",
+			"js-web → js-web",
+			"js-web → js-bun"
+		],
+		"moqt://lminiero.it:9000": ["rust → rust"],
+		"https://us-west-2.relay.quicr.org:33437/relay": [
+			"rust → rust",
+			"rust → js-web",
+			"rust → js-bun",
+			"js-web → rust",
+			"js-web → js-web",
+			"js-web → js-bun"
+		],
+		"moqt://us-west-2.relay.quicr.org:33437": ["rust → rust"],
+		"moqt://draft-18-interop.cloudflare.mediaoverquic.com:443": ["rust → rust"],
+		"https://draft-18-interop.cloudflare.mediaoverquic.com:443/moq": [
+			"rust → rust",
+			"rust → js-web",
+			"rust → js-bun"
+		],
+		"moqt://moq-ng.cloudflare.mediaoverquic.com:443": ["rust → rust"],
+		"https://moq-ng.cloudflare.mediaoverquic.com:443": [
+			"rust → rust",
+			"rust → js-web",
+			"rust → js-bun",
+			"js-web → rust",
+			"js-web → js-web",
+			"js-web → js-bun"
+		],
+		"https://relay.moqtail.dev": ["rust → rust", "rust → js-web", "rust → js-bun"],
+		"moqt://moqt.nokiaresearch.com:4443/moq": ["rust → rust"],
+		"https://moqt.nokiaresearch.com:4443/moq": [
+			"rust → rust",
+			"rust → js-web",
+			"rust → js-bun",
+			"js-web → rust",
+			"js-web → js-web",
+			"js-web → js-bun"
+		],
+		"https://moqx-main.ci.openmoq.org:4433/moq-relay": [
+			"rust → rust",
+			"rust → js-web",
+			"rust → js-bun",
+			"js-web → rust",
+			"js-web → js-web",
+			"js-web → js-bun"
+		],
+		"moqt://moqx-main.ci.openmoq.org:4433": ["rust → rust"],
+		"https://fb.mvfst.net:9448/moq-relay": ["rust → rust", "rust → js-web", "js-web → rust", "js-web → js-web"],
+		"moqt://fb.mvfst.net:9448/moq-relay": ["rust → rust"],
+		"https://34-72-6-160.sslip.io:443/moq-test": [
+			"rust → rust",
+			"rust → js-web",
+			"rust → js-bun",
+			"js-web → rust",
+			"js-web → js-web",
+			"js-web → js-bun"
+		],
+		"wss://34-72-6-160.sslip.io:443/moq-test": ["rust → rust"],
+		"moqt://34-72-6-160.sslip.io:443/moq-test": ["rust → rust"]
+	}
+}

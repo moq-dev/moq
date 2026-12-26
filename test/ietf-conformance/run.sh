@@ -88,16 +88,19 @@ namespace_ready() {
     return 1
 }
 
+# Section 8 is PUBLISH, and section 10 joins reaching before the joined group: neither is served.
+SECTIONS="1 2 3 4 5 6 7 9"
+
 conformance_client() {
     cd "$HARNESS_RUN"
-    SECTIONS="1 2 3 4 5 6 7" SKIP_FETCH=1 MOXYGEN_DIR="$package/libexec" \
+    SECTIONS="$SECTIONS" MOXYGEN_DIR="$package/libexec" \
         bash ./conformance.sh "$@" Q
 }
 
 run_suite() {
     local name="$1" url="$2" status=0
     harness_endpoint "$name-subscriber" "$url"
-    echo "=== $name / draft $version / sections 1-7 / subgroup 0 ==="
+    echo "=== $name / draft $version / sections $SECTIONS / subgroup 0 ==="
     # Upstream owns each case's deadline. No retry or replacement verdict.
     harness_spawn "$name-client" "$HARNESS_RUN/$name-client.log" \
         conformance_client "$url" "$version"

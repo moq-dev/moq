@@ -363,6 +363,7 @@ impl FetchOpen {
 			requested,
 			info,
 			last: group,
+			feed,
 			below,
 			settled,
 		} = prepared;
@@ -449,7 +450,7 @@ impl FetchOpen {
 			Ok(write) => write.ending(tail),
 			Err(err) => return self.reject(&err, &err.to_string()),
 		};
-		let write = FetchRangeWrite::new(&track, range, below, Some(last), version, priority);
+		let write = FetchRangeWrite::new(&track, range, below, Some(last), Some(feed), version, priority);
 
 		// FETCH_OK through draft-22, never REQUEST_OK: section 5.2 allows exactly one FETCH_OK
 		// or REQUEST_ERROR in answer to a FETCH, and REQUEST_OK's own definition lists the
@@ -789,6 +790,8 @@ pub(super) struct FetchRangeWrite {
 	pub(in crate::ietf::publisher) below_end: u64,
 	/// The range's last group, written once every group below it is. A fill that lost it has none.
 	pub(in crate::ietf::publisher) last: Option<FetchGroupWrite>,
+	/// What found the last group, held so a relay keeps the copy the range is read from.
+	_feed: Option<FindLast>,
 	/// The first key past the range.
 	pub(in crate::ietf::publisher) end: u64,
 	/// The group being written, or once the range is written, the last.
@@ -806,6 +809,7 @@ impl FetchRangeWrite {
 		range: FetchRange,
 		below: Option<RangeSource>,
 		last: Option<FetchGroupWrite>,
+		feed: Option<FindLast>,
 		version: Version,
 		priority: u8,
 	) -> Self {
@@ -819,6 +823,7 @@ impl FetchRangeWrite {
 			below_end: Self::below_end(range, last.as_ref()),
 			end: range.end.group.saturating_add(1),
 			last,
+			_feed: feed,
 			current: None,
 			prior: None,
 		}

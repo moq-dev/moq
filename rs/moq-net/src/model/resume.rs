@@ -627,6 +627,20 @@ impl Consumer {
 		self.state.read().answering().map(|(_, copy)| copy.clone())
 	}
 
+	/// Wait until a copy serves the track, or it ended and none will. A track nobody read lets
+	/// go of its copy but keeps its info, so a returning reader has the info before a copy.
+	#[cfg(feature = "async")]
+	pub(super) fn poll_served(&self, waiter: &kio::Waiter) -> Poll<()> {
+		let served = self.state.poll(waiter, |route| {
+			match route.answering().is_some() || route.phase.terminal() {
+				true => Poll::Ready(()),
+				false => Poll::Pending,
+			}
+		});
+		// Closed: the front is gone, and no copy will come.
+		served.map(|_| ())
+	}
+
 	/// The copy a read goes to first and the generation it serves at (the route's, when
 	/// none), and whether the track ended.
 	pub(super) fn answering(&self) -> (u64, Option<track::Consumer>, bool) {

@@ -57,6 +57,8 @@ pub(super) struct PreparedFetch {
 	pub(in crate::ietf::publisher) info: track::Info,
 	/// The range's last group, settled: FETCH_OK says where the answer ends.
 	pub(in crate::ietf::publisher) last: group::Consumer,
+	/// What found the last group, which can still be arriving on the read it holds.
+	pub(in crate::ietf::publisher) feed: FindLast,
 	/// Where the groups below the last come from, read only once the stream reaches them.
 	pub(in crate::ietf::publisher) below: Option<RangeSource>,
 	pub(in crate::ietf::publisher) settled: FetchSettle,
@@ -85,6 +87,8 @@ pub(super) struct PrepareFetch {
 	/// alongside the request for the info, driven while that resolves.
 	pub(in crate::ietf::publisher) ahead: Option<Ahead>,
 	pub(in crate::ietf::publisher) info: track::Resolving,
+	/// A live join held while the upstream has yet to say where the live edge is.
+	edge: Option<crate::util::SendBox<track::Subscriber>>,
 	state: PrepareFetchState,
 }
 
@@ -115,6 +119,7 @@ impl PrepareFetch {
 			compression,
 			ahead,
 			info: track.info().into_inner(),
+			edge: None,
 			state: PrepareFetchState::Start,
 		}
 	}
@@ -131,23 +136,31 @@ impl PrepareFetch {
 			self.info.poll_ok(waiter)
 		});
 		resolved.map_err(with_reason)?;
+		// Judged by what the serving copy holds and can ask for, so not before there is one.
+		// A whole group fetched ahead finds its own.
+		wait!(Served => match self.ahead {
+			Some(_) => Poll::Ready(()),
+			None => track.poll_served(waiter),
+		});
 		let judged: FetchRange = self.judge(track)?;
 		let mut find: FindLast =
 			FindLast::new(track, judged, self.priority, self.compression, self.ahead.take()).map_err(with_reason)?;
 		let (info, range, below, found): (track::Info, FetchRange, Option<RangeSource>, group::Consumer) =
 			wait!(Find => find.poll(waiter, track).map(|found| self.found(track, found))).map_err(with_reason)?;
+		find.narrow(found.start, self.priority);
 		// Parked past every frame, so the group's paced ingest runs on while this waits for
 		// its end rather than stalling on a reader that takes nothing.
 		let mut past: group::Consumer = found.clone().with_range(u64::MAX..);
 		let settled = wait!(Settle => {
 			let _ = past.poll_next_frame(waiter);
-			poll_settle(waiter, track, range, found, self.joined, self.largest_filter.is_some())
+			poll_settle(&mut self.edge, waiter, track, range, found, self.joined, self.largest_filter.is_some())
 		})?;
 		Poll::Ready(Ok(PreparedFetch {
 			range,
 			requested: self.range.end,
 			info,
 			last: found.clone(),
+			feed: find,
 			below,
 			settled,
 		}))
@@ -336,6 +349,7 @@ impl Ahead {
 /// An older group still arriving can finish, and an implicit Largest Object request on
 /// an origin or moq-lite copy can end at the live edge.
 pub(super) fn poll_settle(
+	edge: &mut Option<crate::util::SendBox<track::Subscriber>>,
 	waiter: &kio::Waiter,
 	track: &track::Consumer,
 	range: &FetchRange,
@@ -363,11 +377,33 @@ pub(super) fn poll_settle(
 	}
 	// A joining FETCH ends where its subscription starts, at the saved Largest Object, so
 	// its prefix is still arriving rather than live.
-	if joined || !track.is_live() {
+	if joined {
 		return Poll::Pending;
 	}
+	// Asked first, to be woken once the copy goes live too, which comes before the edge is known.
+	let unknown = track.poll_knows_edge(waiter).is_pending();
+	if !track.is_live() {
+		return Poll::Pending;
+	}
+	// A relay's copy asked only for history holds a newest group its upstream never called
+	// live: one below the edge finishes, so wait for it as for any older group.
+	if !largest_filter && unknown {
+		// A lite-07 upstream can answer a history range without knowing the edge, and says no more
+		// about it. It always tells a live join.
+		if edge.is_none() {
+			let join = track.subscribe(track::Subscription::default()).into_inner();
+			*edge = Some(crate::util::SendBox::new(
+				ready!(join.poll_ok(waiter)).map_err(with_reason)?,
+			));
+		}
+		// Polled for a relay's copy to take the join too.
+		if edge.as_mut().is_some_and(|join| !join.knows_edge(waiter)) {
+			return Poll::Pending;
+		}
+	}
+	*edge = None;
 	let live = held_edge(track);
-	let reported = largest_filter.then(|| track.reported_frame()).flatten();
+	let reported = track.reported_frame();
 	if live
 		.latest
 		.max(reported.map(|reported| reported.group))
@@ -537,6 +573,9 @@ impl FindFetch {
 
 /// Finds the group a range FETCH ends with, which FETCH_OK settles on before any group is
 /// written: the newest group the range reaches, past which its keys were never produced.
+///
+/// Kept until the range is written: a relay lets go of a copy nobody wants, with the groups below
+/// not yet read, and cancels its subscription, which resets a group it was still receiving.
 #[expect(clippy::large_enum_variant, reason = "a machine's enum is its storage")]
 pub(super) enum FindLast {
 	/// A one-group range, found as a one-group FETCH is.
@@ -616,23 +655,22 @@ impl FindLast {
 		}
 		// Only keys past the newest group held can hold a newer one.
 		let from = newest.as_ref().map_or(start, |(key, _)| key + 1);
-		let subscription = track::Subscription {
-			session: true,
-			placed: [(0, from)].into(),
-			ranges: vec![track::Range {
-				start: track::Start::Time(from),
-				end: Some(end),
-				priority,
-				order: Order::Descending,
-			}],
-			..Default::default()
-		};
+		let subscription = history(from, end, priority, Order::Descending);
 		Ok(Self::Opening {
 			open: track.subscribe(subscription).into_inner(),
 			range,
 			compression,
 			best: newest,
 		})
+	}
+
+	/// Ask only for the last group from here on, once found: the groups below are another read's,
+	/// which this one's newest first order would otherwise override.
+	pub(in crate::ietf::publisher) fn narrow(&mut self, key: u64, priority: i8) {
+		if let Self::Reading { reader, .. } = self {
+			// Refused once the track ended, when nothing is left to ask.
+			let _ = reader.update(history(key, key, priority, Order::Ascending));
+		}
 	}
 
 	/// Group `key` alone, fetched whole.
@@ -746,6 +784,21 @@ impl FindLast {
 	}
 }
 
+/// A read of the groups `start..=end` alone.
+fn history(start: u64, end: u64, priority: i8, order: Order) -> track::Subscription {
+	track::Subscription {
+		session: true,
+		placed: [(0, start)].into(),
+		ranges: vec![track::Range {
+			start: track::Start::Time(start),
+			end: Some(end),
+			priority,
+			order,
+		}],
+		..Default::default()
+	}
+}
+
 /// Whether the keys from `next` through `end` were never produced: the track ended at
 /// `next`, or a declared skip run through `end` reaches back over them.
 pub(super) fn tail_skipped(track: &track::Consumer, next: u64, end: u64) -> bool {
@@ -817,17 +870,7 @@ impl RangeSource {
 		if !sourced {
 			return Err(Error::Stream(StreamError::NotSupported));
 		}
-		let subscription = track::Subscription {
-			session: true,
-			placed: [(0, groups.start)].into(),
-			ranges: vec![track::Range {
-				start: track::Start::Time(groups.start),
-				end: Some(groups.end - 1),
-				priority,
-				order: Order::Ascending,
-			}],
-			..Default::default()
-		};
+		let subscription = history(groups.start, groups.end - 1, priority, Order::Ascending);
 		Ok(Some(Self::Opening(
 			track.subscribe(subscription).into_inner(),
 			compression,

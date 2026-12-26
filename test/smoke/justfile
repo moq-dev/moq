@@ -144,9 +144,10 @@ runner-build:
     docker build -f runner.Dockerfile -t moq-interop-relay:local .
 
 # Run the upstream Docker matrices touching moq-dev and render upstream HTML.
-runner upstream output:
-    python3 runner.py {{ quote(upstream) }} {{ quote(output) }}
+# `--strict-baseline` also fails when a cell in interop-baseline.json regressed.
+runner upstream output *args:
+    python3 runner.py {{ quote(upstream) }} {{ quote(output) }} {{ args }}
 
-# Check dynamic matrix selection and fail-closed coverage validation.
+# Check dynamic matrix selection, coverage validation, and baseline classification.
 runner-check:
     python3 runner.test.py

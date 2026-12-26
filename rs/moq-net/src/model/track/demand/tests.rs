@@ -283,3 +283,34 @@ fn only_a_widening_change_moves_the_request_time() {
 
 #[cfg(feature = "async")]
 mod fold_model;
+
+/// Every pair of up to two small spans, against the definition read off directly.
+#[test]
+fn narrowing_matches_its_definition() {
+	let span = |start: u64, end: u64| {
+		let range = Range {
+			start: Start::Time(start),
+			end: Some(end),
+			..Default::default()
+		};
+		(range, Some(start))
+	};
+	let spans: Vec<(u64, u64)> = (0..4)
+		.flat_map(|start| (start..4).map(move |end| (start, end)))
+		.collect();
+	for a in &spans {
+		for b in &spans {
+			for next in &spans {
+				let was = [span(a.0, a.1), span(b.0, b.1)];
+				let inside = [a, b].iter().any(|was| was.0 <= next.0 && next.1 <= was.1);
+				assert_eq!(
+					narrows(&was, &[span(next.0, next.1)]),
+					inside,
+					"{next:?} in {a:?}, {b:?}"
+				);
+			}
+		}
+	}
+	let live = (Range::default(), None);
+	assert!(!narrows(&[live], &[span(0, 0)]) && !narrows(&[span(0, 3)], &[live]));
+}

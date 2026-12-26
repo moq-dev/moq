@@ -63,6 +63,38 @@ fn session() -> Subscription {
 	as_session(Subscription::default())
 }
 
+/// A session's read of history the track already reached asks nothing of the publisher, and still
+/// doesn't once it asks for less. Only asking for more joins the demand.
+#[test]
+fn a_history_read_asking_for_less_stays_out_of_the_demand() {
+	let producer = track_producer("test", Info::timed());
+	producer
+		.create_empty(group::Info { start: 10 })
+		.unwrap()
+		.finish()
+		.unwrap();
+	let history = |start: u64, end: u64| {
+		let range = Range {
+			start: Start::Time(start),
+			end: Some(end),
+			..Default::default()
+		};
+		as_session(Subscription {
+			placed: [(0, start)].into(),
+			..Subscription::default().with_ranges([range])
+		})
+	};
+	let mut reader = producer.subscribe(history(2, 5));
+	assert!(producer.subscription().is_none());
+	reader.update(history(5, 5)).unwrap();
+	assert!(producer.subscription().is_none(), "narrowing asked the publisher");
+	reader.update(history(5, 12)).unwrap();
+	assert!(
+		producer.subscription().is_some(),
+		"a group past the newest is the publisher's to make"
+	);
+}
+
 /// A group a cursor admits is owed to it before the cursor picks it up, and to nobody once
 /// the cursor took it and let it go.
 #[test]
