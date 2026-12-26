@@ -294,6 +294,7 @@ async fn record_within(
 		metrics: Some(directory.path().join("out.ndjson")),
 		format: Default::default(),
 		start: kio::clock::Instant::now(),
+		audio_trace: None,
 	};
 	let (video, metrics) = (outputs.video.clone().unwrap(), outputs.metrics.clone().unwrap());
 
@@ -556,6 +557,7 @@ async fn a_mono_file_records_what_its_audio_gave_up() {
 		metrics: Some(metrics.clone()),
 		format,
 		start: kio::clock::Instant::now(),
+		audio_trace: None,
 	};
 	kio::clock::sleep(MOMENT).await;
 
@@ -629,4 +631,117 @@ async fn a_mono_file_records_what_its_audio_gave_up() {
 	assert!(audio["accelerated"].as_u64().unwrap() > 0, "{manifest}");
 	assert_eq!(audio["skips"], 0, "{manifest}");
 	assert_eq!(audio["trimmed"], 0, "{manifest}");
+}
+
+/// A deterministic post-start stall stays inside the file player's delay and stretch margins.
+/// The writer sees contiguous block positions, so any silence in the WAV is an actual audio
+/// failure rather than a late-media gap padded by the file writer.
+#[tokio::test(start_paused = true)]
+async fn a_post_start_stall_keeps_audio_in_the_wav() {
+	const PACKET: u64 = 960;
+	const PACKET_DURATION: Duration = Duration::from_millis(20);
+	const DELAY: Duration = Duration::from_millis(500);
+	const STRETCH: Duration = Duration::from_millis(500);
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let directory = tempfile::tempdir().unwrap();
+	let (audio, metrics) = (directory.path().join("out.wav"), directory.path().join("out.ndjson"));
+	let trace = Arc::new(std::sync::Mutex::new(Vec::new()));
+	let mut format = moq_watch::audio::Format::default();
+	format.layout = moq_audio::Layout::Mono;
+	let outputs = Outputs {
+		video: None,
+		audio: Some(audio.clone()),
+		metrics: Some(metrics.clone()),
+		format,
+		start: kio::clock::Instant::now(),
+		audio_trace: Some(trace.clone()),
+	};
+
+	let origin = moq_tokio::origin::spawn();
+	let mut config = moq_watch::Config::new(moq_watch::audio::Output::Pcm(format));
+	config.delay = moq_watch::Delay::Fixed(DELAY);
+	config.stretch = STRETCH;
+	let select = config.select.clone();
+	let path = moq_net::Path::new("room").unwrap();
+	let (player, driver) = moq_watch::Player::test(origin.consume(), path, config).unwrap();
+	tokio::spawn(driver.run());
+
+	let publish = async {
+		let route = origin.route("room", moq_net::origin::RouteOptions::default()).unwrap();
+		let mut catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), Default::default()).unwrap();
+		let track = route
+			.broadcast()
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let config = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, wav::SAMPLE_RATE, 1);
+		let mut audio = catalog
+			.audio(track, Wire::legacy(moq_mux::container::Kind::Audio), config)
+			.unwrap();
+		let start = kio::clock::Instant::now();
+		for index in 0..75 {
+			// Hold ten packets for 200ms after startup, then deliver them in one burst.
+			let due = if (25..35).contains(&index) { 35 } else { index };
+			kio::clock::sleep_until(start.saturating_add(PACKET_DURATION * due as u32)).await;
+			let timestamp = moq_net::Timestamp::from_scale(index * PACKET, u64::from(wav::SAMPLE_RATE)).unwrap();
+			let payload = 0.25f32.to_le_bytes().repeat(PACKET as usize);
+			audio
+				.write(moq_mux::container::Frame::new(timestamp, bytes::Bytes::from(payload)).with_keyframe(true))
+				.unwrap();
+		}
+		let _finished = audio.finish().unwrap();
+		catalog.finish().unwrap();
+		kio::clock::sleep(DELAY * 4).await;
+	};
+	let mut feedback = Feedback::new(None, Default::default());
+	let play = record(
+		player,
+		select,
+		outputs,
+		None,
+		&mut feedback,
+		tokio::task::JoinSet::new(),
+	);
+	tokio::select! {
+		biased;
+		(result, ()) = async { tokio::join!(play, publish) } => result.unwrap(),
+		() = async {
+			loop {
+				clock.advance(Duration::from_millis(1));
+				tokio::time::advance(Duration::from_millis(1)).await;
+				tokio::task::yield_now().await;
+			}
+		} => unreachable!("it advances until the player exits"),
+	}
+
+	let mut reader = wav::Reader::new(File::open(audio).unwrap()).unwrap();
+	let mut frames = 0u64;
+	let mut loudest = 0i16;
+	while let Some(block) = reader.next(4800).unwrap() {
+		frames += (block.len() / reader.header().frame_len()) as u64;
+		for sample in block.as_chunks::<2>().0 {
+			loudest = loudest.max(i16::from_le_bytes(*sample).saturating_abs());
+		}
+	}
+	assert!(frames >= 75 * PACKET, "{frames} frames, short of the published tone");
+	assert_loud(loudest);
+	let blocks = trace.lock().unwrap();
+	assert!(!blocks.is_empty(), "the WAV writer received no audio blocks");
+	for pair in blocks.windows(2) {
+		assert_eq!(
+			pair[1].position,
+			pair[0].position + pair[0].frames,
+			"the stall introduced a dropped-media gap: {blocks:?}"
+		);
+		assert_eq!(pair[1].skipped, 0, "the writer padded an unexpected gap: {blocks:?}");
+	}
+}
+
+fn assert_loud(loudest: i16) {
+	assert!(loudest > i16::MAX / 8, "the audio peaks at {loudest}");
+}
+
+/// The negative control keeps the loudness invariant meaningful if the output is muted.
+#[test]
+fn silent_audio_fails_the_loudness_check() {
+	assert!(std::panic::catch_unwind(|| assert_loud(0)).is_err());
 }
