@@ -12,6 +12,8 @@ Decided 2026-12-25 (maintainer, [#13782](https://github.com/moq-dev/moq/issues/1
 - ✅ Retire `rust2-wasm` and commit in `0.23` to graduating `auth` only to `rattle2` (rejected: replacing all JS protocol packages with `snek js` now; keeping `rust2-wasm` for `js/auth`).
 - ✅ Accept the 107.8 kB gzipped JS auth bundle unconditionally, with no bundle-size gate before JS cutover (rejected: gating JS cutover on a size comparison before cutting over).
 
+Note (2026-12-26): `kixel-ai/rattle2` deleted `mir2js` / `snek js` in `b5e988b06` in favor of WasmGC (`quest/m14/web-cores.md`). The `snek js` / plain-JS steps and 107.8 kB JS bundle acceptance below reflect that retired backend and must be re-planned (covering `.wasm` packaging, instantiation, browser support, and bundle size) once `web-cores.md` lands (see `## Waiting`).
+
 Steps:
 - **Wire `snek js` generation into `js/auth` build and npm packaging:**
   - Emit `rattle/moq_auth`'s generated TypeScript via `snek js` into a `.gitignore`d directory (`js/auth/src/generated/`) invoked by `js/auth/package.json` (`build`, `check`, `test`), `sh/dispatch.sh`, and `.github/workflows/release-js.yml`.
@@ -32,7 +34,8 @@ Public API: check via `just api-diff js` (mark PR title `!` and update `js/auth/
 
 ## Waiting
 
-- kixel-ai/rattle2: JS packaging and caller-ready TypeScript wrappers for `moq_auth` (`quest/m14/mir2js-collections-and-moq.md`, including `BTreeMap<String, String>` support for `Grant.mounts`/`Grant.metadata`, paused on `quest/m14/mir2wasmgc-spike.md`'s web-backend pick). Check that `quest/m14/mir2js-collections-and-moq.md` is closed (or superseded by a picked WasmGC web backend) and the pinned `snek` revision emits caller-ready `moq_auth` JS/TS output.
+- Maintainer: once `kixel-ai/rattle2`'s `quest/m14/web-cores.md` lands, re-plan this quest's build, `.wasm` packaging/instantiation, and browser-support steps for the WasmGC web backend (replacing the retired `snek js` / plain-JS steps above) and re-confirm the 2026-12-25 bundle-size acceptance.
+- kixel-ai/rattle2: web backend packaging and caller-ready TypeScript wrappers for `moq_auth` (`quest/m14/web-cores.md`; `mir2js` and `quest/m14/mir2js-collections-and-moq.md` were removed in `b5e988b06` in favor of WasmGC / `web-cores`). Check that `quest/m14/web-cores.md` is deleted on `kixel-ai/rattle2` `main` and the pinned `snek` revision emits caller-ready `moq_auth` web/TS output.
 
 ## Required
 

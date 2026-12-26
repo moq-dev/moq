@@ -35,7 +35,7 @@ Public API: none. Wire: none.
 
 ## Waiting
 
-- moq-dev/kodecs: release `kodecs-vaapi` and `kodecs-nvenc` containing `quest/m1/hw-decode-bounds-and-missing-refs.md` (approved in https://github.com/moq-dev/kodecs/pull/585: VA-API <= 32 pictures/call, NVDEC <= 16 decode / `surfaces + 2` display callbacks per parse), plus `redundant_pic_cnt` skipping in `kodecs-vaapi` so legal redundant H.264 slices are not treated as new pictures (check crates.io for the published releases, confirm `quest/m1/hw-decode-bounds-and-missing-refs.md` is gone from `moq-dev/kodecs`'s `main`, and verify `kodecs-vaapi` skips `redundant_pic_cnt > 0` slices before unblocking).
+- moq-dev/kodecs: skip `redundant_pic_cnt > 0` slices in `kodecs-vaapi` and publish `kodecs-vaapi` and `kodecs-nvenc` releases on crates.io carrying that fix and [moq-dev/kodecs#621](https://github.com/moq-dev/kodecs/pull/621) (already merged on `main`), tracked in [moq-dev/kodecs#633](https://github.com/moq-dev/kodecs/issues/633). Check `#633` closed and crates.io for the published releases.
 
 ## Closes
 

@@ -29,7 +29,7 @@ Public API: none. Wire: none.
 
 ## Waiting
 
-- kixel-ai/rattle2: standalone `snek` packaging (`quest/m9/graduate/snek-standalone.md`), unauthenticated HTTPS MIR fetch/upload (`quest/m9/graduate/mir-https-r2.md`), and `https://mir.moq.dev` cutover (`quest/m9/graduate/r2-bucket-cutover.md`) ship `packages.${system}.snek`, prebuilt Linux/macOS/Windows release binaries, and the pinned stdlib on `https://mir.moq.dev`. Check that `kixel-ai/rattle2` `main` exports `packages.${system}.snek` with published release archives and `https://mir.moq.dev` serves the pinned stdlib.
+- kixel-ai/rattle2: `https://mir.moq.dev` cutover (`quest/m9/graduate/r2-bucket-cutover.md`) and a published `snek-v*` release (`quest/m9/graduate/snek-standalone.md` and `mir-https-r2.md` have already landed on `kixel-ai/rattle2` `main`). Check that `kixel-ai/rattle2` has published `snek-v*` release archives and `https://mir.moq.dev` serves the pinned stdlib.
 - moq-dev/kodecs: Vertical Slice #1 ([moq-dev/kodecs#539](https://github.com/moq-dev/kodecs/issues/539)) proves the standalone `snek` + `https://mir.moq.dev` downstream CI pattern end-to-end before `moq` mirrors it. Check that `moq-dev/kodecs#539` (or its toolchain PR) has landed.
 
 ## Related

@@ -65,7 +65,6 @@ restores the original maintainer-action item below when it re-creates the quest.
 ## Waiting
 
 - Maintainer (action): ask for the next on-demand patch cut once the fixes waiting on publication are worth shipping; the cut never starts on its own, and the run that executes it restores this item when it re-creates the quest
-- moq-dev/moq: [#13601](https://github.com/moq-dev/moq/pull/13601) merges into `release` and the release carrying it publishes, since the cut starts from that release. Check: its backported crate versions are on crates.io
 
 ## Closes
 

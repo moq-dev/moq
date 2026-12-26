@@ -63,10 +63,6 @@ Tests: on the real surface, a second scheduled run with no suite due cancels its
 
 Public API: none. Wire: none.
 
-## Waiting
-
-- kixel-ai/quest: `quest/m0/ci/nightly-batch.md` lands (the shared batch step); check it is deleted on kixel-ai/quest's main
-
 ## Related
 
 - [Every release candidate runs moq's release checks](/quest/0.24/release-checks.md) - what gates releases instead, and the members the `batch` tier runs
