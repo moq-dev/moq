@@ -30,12 +30,8 @@ shared. Hold an internal lease on an installed `Followed` until every waiter has
 taken or dropped its own lease, and perform that handoff plus pending-entry removal
 under the `broadcasts` lock. Remove a pending entry only when its `Arc` still
 matches the map entry, so a late drop cannot delete a newer resolve for the same
-path. Keep one `RESOLVE_TIMEOUT` deadline owned by the shared resolve, so late
-joiners inherit the remaining time. An unsettled existing `Followed` supplies its
-own lingering lease while the shared resolve runs, preserving the existing fallback
-when resolution fails. Do not add a capacity outcome, HTTP `503`, a
-`no-store` capacity refusal, or a change to `Server::broadcaster`'s `Option`
-semantics.
+path. Preserve the existing `RESOLVE_TIMEOUT`, lingering fallback, and
+`Server::broadcaster` behavior while the shared resolve runs.
 
 `grid::Groups` (`rs/moq-hls/src/export/grid.rs:78-158`) uses the global
 `MAX_LISTED = MAX_SEGMENT_GROUPS + 1` (`:91-92`) whenever `push` appends a group.
@@ -59,12 +55,12 @@ cannot change gap timing or a retired cut. An overfull segment remains unservabl
 as a gap, and tests must cover that behavior with a rendition-specific listed
 bound.
 
-Keep the implementation local to `moq-hls`, with no new `Config` field, server-wide
-broadcast limit, fair-share bucket, byte ledger, predecessor cap, LRU policy, or
-blocking broadcaster behavior. Run focused deterministic tests for same-name
-single-flight, a first waiter dropping while a second completes, cleanup after
-resolution timeout/error/last-waiter cancellation, and per-rendition grid sizing,
-then retain the existing lifecycle, cold-claim, identity, and segment tests.
+Keep the implementation local to `moq-hls`, with no new `Config` field or changes
+to the existing server-wide, predecessor, eviction, or broadcaster policies. Run
+focused deterministic tests for same-name single-flight, a first waiter dropping
+while a second completes, cleanup after resolution timeout/error/last-waiter
+cancellation, and per-rendition grid sizing, then retain the existing lifecycle,
+cold-claim, identity, and segment tests.
 
 ## Related
 
