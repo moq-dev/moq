@@ -2,7 +2,7 @@
 
 ## Goal
 
-Replace the six parallel synchronization primitives bridging `moq-watch`'s `Player` and `Media` driver (`kio::Shared`, two `tokio::sync::watch` channels, `Arc<Mutex<VecDeque<Picture>>>`, `Arc<tokio::sync::Notify>`, and `tokio_util::sync::CancellationToken`), plus the internal `tokio::sync::{watch, oneshot, Mutex, OnceCell}` plumbing inside `media.rs`, with `kio` primitives so `moq-watch` follows `rs/AGENTS.md` ("Libraries use `kio`, never `tokio::sync`") and `REVIEW.md -> State` ("One lock per value"), and remove `tokio-util` and `tokio/sync` from `rs/moq-watch/Cargo.toml`.
+Replace the six parallel synchronization primitives bridging `moq-watch`'s `Player` and `Media` driver (`kio::Shared`, two `tokio::sync::watch` channels, `Arc<Mutex<VecDeque<Picture>>>`, `Arc<tokio::sync::Notify>`, and `tokio_util::sync::CancellationToken`), plus the internal `tokio::sync::{watch, oneshot, Mutex, OnceCell, Notify}` plumbing across `rs/moq-watch/src/`, with `kio` primitives (`kio::Shared`, `kio::Producer`/`kio::Consumer`) so `moq-watch` follows `rs/AGENTS.md` ("Libraries use `kio`, never `tokio::sync`") and `REVIEW.md -> State` ("One lock per value"), and remove `tokio-util` and `tokio/sync` from `rs/moq-watch/Cargo.toml`.
 
 Non-goals: any public API or behavioral change on `moq_watch::Player`, `Driver`, or `Config` (`just api-diff --deny` passes); changing playback timing, buffering, or audio mixing semantics.
 
@@ -14,32 +14,33 @@ Non-goals: any public API or behavioral change on `moq_watch::Player`, `Driver`,
 - `viewport: tokio::sync::watch::Sender<Option<Orientation>>`
 - `controls: tokio::sync::watch::Sender<Controls>`
 - `video: Arc<Mutex<VecDeque<Picture>>>`
-- `drained: Arc<tokio::sync::Notify>`
+- `drained: Arc<tokio::sync::Notify>` — wakes the video decoder not only when `Player::take_picture` drains a queued picture, but also when the shared audio/video clock moves (`media.rs:1600`), when an audio rendition ends (`media.rs:268`), and when a retired audio tail finishes draining (`media.rs:320`), waking `video/decode.rs:549,554,602` (including `Step::Wait(None)`)
 - `stop: tokio_util::sync::CancellationToken`
 
-Inside `rs/moq-watch/src/media.rs:90,173,356-383`, per-rendition management adds four more `tokio::sync` primitives: `tokio::sync::OnceCell` for the audio device, `tokio::sync::watch` for rendition delay updates, `tokio::sync::oneshot` for rendition stop signals, and `tokio::sync::Mutex<()>` for `video_clock` handoff. This scatters wakeups across unrelated locks and keeps `moq-watch` pinned to both `tokio/sync` and `tokio-util`.
+Inside `rs/moq-watch/src/`, per-rendition management adds `tokio::sync::{OnceCell, watch, oneshot, Mutex, Notify}` in `media.rs`, `audio.rs`, `video/decode.rs`, `video/frames.rs`, and `fake.rs`. Because `kio::Lock` (`rs/kio/src/lock.rs:25-57`) is a plain mutex with no waiter registration, every waited-on state below uses **`kio::Shared`** (`rs/kio/src/shared.rs:8-20`, which wakes parked polls on mutation) or `kio::Producer`/`kio::Consumer`.
 
 Collapse them onto `kio` cleanly:
 
-1. **Unify `Player` ↔ `Media` state under `kio`**:
-   - Fold `viewport: Option<Orientation>`, `controls: Controls`, and `stopped: bool` into `kio::Producer` / `kio::Shared` (either inside the existing `Shared` state lock alongside status/revision or in one `kio::Producer<Inputs>` paired with `Shared`, keeping read/write lock contention separate from decoded video frames).
-   - Replace the paired `video: Arc<Mutex<VecDeque<Picture>>>` + `drained: Arc<tokio::sync::Notify>` (`player.rs:440,443`, `media.rs:57,61,349`) with a single `kio::Lock<VecDeque<Picture>>` (or a small `VideoQueue` wrapped in `kio::Lock`, waking via `kio::Waiter` when `Player::take_picture` drains a slot) so queue mutation and drain notification share one lock with zero missed-wakeup window.
-   - Replace `stop: tokio_util::sync::CancellationToken` (`player.rs:446`, `media.rs:67,96`) with setting `stopped = true` on the `kio` state (and triggering on `Player::drop`), awaited via `kio::wait`.
+1. **Unify `Player` ↔ `Media` inputs, stop, and video queue + schedule wakeups under `kio`**:
+   - Fold `viewport: Option<Orientation>`, `controls: Controls`, and `stopped: bool` into `kio::Producer<Inputs>` / `kio::Consumer<Inputs>` (or inside `kio::Shared`, keeping input writes separate from the decoded frame queue), setting `stopped = true` on `Player::drop` and awaiting it via `kio::wait`.
+   - Replace the paired `video: Arc<Mutex<VecDeque<Picture>>>` + `drained: Arc<tokio::sync::Notify>` (`player.rs:440,443`, `media.rs:57,61,268,320,349,1496,1540,1600`, `video/decode.rs:97,549,554,602`, `video/frames.rs:11,43,61`) with a single `kio::Shared<VideoQueue>` holding both `pictures: VecDeque<Picture>` and a monotonic `wake: u64` revision counter.
+     - `Player::take_picture` pops from `pictures` and increments `wake` under the same lock (eliminating missed-wakeup gaps).
+     - Non-queue schedule wake sources — shared clock movement (`media.rs:1600`), audio rendition end (`media.rs:268`), and retired audio tail drain (`media.rs:320`) — call `video.wake()` (incrementing `wake` through `kio::Shared::lock`) so `video/decode.rs:549,554,602` wakes immediately from both timed `Step::Wait(Some(at))` and untimed `Step::Wait(None)` waits whenever the schedule shifts.
 2. **Replace internal `tokio::sync` primitives across `rs/moq-watch/src/`**:
-   - In `rs/moq-watch/src/media.rs:90,146,173,344-383,470-490,1373-1375,1496-1545`:
-     - Replace per-rendition `Demand::_stop` `tokio::sync::oneshot` (`media.rs:356,486,1373`) with a `kio::Producer<bool>` / `kio::Consumer<bool>` (or drop-signalled `kio::Lock<bool>`).
+   - In `rs/moq-watch/src/media.rs:90,146,173,344-383,470-490,1373-1375,1504,1545`:
+     - Replace per-rendition `Demand::_stop` `tokio::sync::oneshot` (`media.rs:356,486,1373`) with `kio::Producer<bool>` / `kio::Consumer<bool>` (or drop-signalled `kio::Shared<bool>`).
      - Replace per-rendition `delay` `tokio::sync::watch` (`media.rs:344,470,1375,1504,1545`, `rs/moq-watch/src/video/decode.rs:105`, `rs/moq-watch/src/fake.rs:419`) with `kio::Producer<Option<Duration>>` / `kio::Consumer<Option<Duration>>`.
-     - Replace `video_clock: Arc<tokio::sync::Mutex<()>>` (`media.rs:173,368-381`) with a `kio::Lock<bool>` lease (acquiring via `kio::wait` while `in_use`, releasing via an RAII guard on drop) so waiting for the previous video rendition to exit composes directly with `kio::wait` cancellation.
-     - Replace `device: tokio::sync::OnceCell<_>` (`media.rs:90,146`) with an `Option<O::Speaker>` owned directly by `Media::play` (or a `kio::Lock<Option<O::Speaker>>` if initialized across concurrent arms).
-   - In `rs/moq-watch/src/video/decode.rs:97,264` and `rs/moq-watch/src/video/frames.rs:11,43,61`: replace `changed`/`drained`/`advanced` `tokio::sync::Notify` handles with `kio::Lock` / `kio::Waiter` wakeups.
-   - In `rs/moq-watch/src/audio.rs:94`: replace `opening: tokio::sync::Mutex<()>` with a `kio::Lock<bool>` lease guard (same pattern as `video_clock`).
+     - Replace `video_clock: Arc<tokio::sync::Mutex<()>>` (`media.rs:173,368-381`) with a `kio::Shared<bool>` lease (polling until `!*in_use` via `kio::wait`, setting `*in_use = true`, and clearing `*in_use = false` via an RAII guard on drop so waiting for the previous video rendition wakes parked switches and composes with cancellation).
+     - Replace `device: tokio::sync::OnceCell<_>` (`media.rs:90,146`) with an `Option<O::Speaker>` owned directly by `Media::play` (or a `kio::Shared<Option<O::Speaker>>` if initialized across concurrent arms).
+   - In `rs/moq-watch/src/video/decode.rs:264`: replace `let advanced = tokio::sync::Notify::new()` with a `kio::Shared<u64>` revision counter (or fold the decode-buffer wake into a `kio::Shared` guard around `buffers`).
+   - In `rs/moq-watch/src/audio.rs:94`: replace `opening: tokio::sync::Mutex<()>` with the same `kio::Shared<bool>` RAII lease guard pattern as `video_clock`.
 3. **Trim dependencies and ratchet**:
    - Remove `tokio-util` and the `sync` feature of `tokio` from `rs/moq-watch/Cargo.toml:51-52`.
    - If `sh/rs/tokio_sync.allow` exists when this lands (from `/quest/0.22.x/agent-prose/rust-lint-ratchets.md`), remove `moq-watch` entries from the allowlist.
 
 Verify:
 
-- All `moq-watch` unit, integration, and `swole` playback tests pass (including viewport changes, pause/resume/speed/mute controls, rendition switching, and dropping `Player` mid-play).
+- All `moq-watch` unit, integration, and `swole` playback tests pass, explicitly covering viewport changes, pause/resume/speed/mute controls, audio clock shifts waking a parked video decoder, audio rendition/tail completion, video rendition switches (`video_clock` handoff), and dropping `Player` mid-play.
 - Run `just check` and `just api-diff --deny --changed=origin/main`.
 
 Public API: none. Wire: none.
