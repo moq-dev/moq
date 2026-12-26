@@ -3046,7 +3046,6 @@ test("fill: a refused cutoff leaves the live groups readable", async () => {
 	broadcast.close();
 });
 
-// Mirrors the Rust `an_unread_handler_holds_a_live_join_within_its_budget`.
 const seconds = Array.from({ length: 10 }, (_, i) => (i + 1) * 1000);
 
 // Mirrors the Rust `an_aborted_newest_group_moves_no_cutoff`.
@@ -3121,6 +3120,7 @@ test("fill: the history held places a live join without an answer", async () => 
 	}
 });
 
+// Mirrors the Rust `an_unread_handler_holds_a_live_join_within_its_budget`.
 test("fill: an unread handler holds a live join within its budget", async () => {
 	for (const live of [false, true]) {
 		const clock = manual();
