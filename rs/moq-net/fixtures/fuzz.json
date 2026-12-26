@@ -86,7 +86,7 @@
 			"version": "moq-lite-03",
 			"message": "ClientSetup",
 			"hex": "20000100",
-			"integers": "u53",
+			"integers": "bigint",
 			"comparison": "exact",
 			"result": null
 		}

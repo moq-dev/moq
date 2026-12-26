@@ -769,9 +769,9 @@ async function negotiate(
 	// whichever version it offers.
 	if (setup.length === 0) throw new Error("no version negotiates in SETUP");
 	const stream = await Stream.open(session, { version: Lite.Version.DRAFT_02 });
-	await new Lite.ClientSetup(setup).encode(stream.writer);
+	await new Lite.ClientSetup(setup.map(BigInt)).encode(stream.writer);
 	const server = await Lite.ServerSetup.decode(stream.reader);
-	const version = setup.find((v) => v === server.version);
+	const version = setup.find((v) => BigInt(v) === server.version);
 	if (version === undefined) throw new Error(`unsupported server version: 0x${server.version.toString(16)}`);
 	if (handsOff(version)) {
 		// The server ends the stream after its SETUP; nothing else may follow.

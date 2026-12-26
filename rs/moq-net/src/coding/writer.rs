@@ -280,7 +280,6 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 
 	/// [`Self::abort`] in place, for a writer its owner keeps: nothing more may be written. A no-op
 	/// on a stream [closed](Self::poll_close) or stopped already.
-	#[cfg(feature = "_kixel")]
 	pub(crate) fn stop(&mut self, err: &Error) {
 		let code = self.version.encode_stream_code(&StreamError::from(err));
 		self.reset_stream(code);

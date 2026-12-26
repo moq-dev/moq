@@ -130,7 +130,7 @@ async function acceptNegotiated(
 	transport: WebTransport,
 	url: URL,
 	wiring: SessionProps,
-	accepted?: readonly number[],
+	accepted?: readonly Lite.Version[],
 ): Promise<Opened> {
 	// The SETUP keeps lite-02's framing whichever version it offers.
 	const stream = await Stream.accept(transport, Lite.Version.DRAFT_02);
@@ -139,7 +139,7 @@ async function acceptNegotiated(
 	const client = await Lite.ClientSetup.decode(stream.reader);
 	const selected = select(client, accepted);
 
-	await new Lite.ServerSetup(selected).encode(stream.writer);
+	await new Lite.ServerSetup(BigInt(selected)).encode(stream.writer);
 	if (handsOff(selected)) {
 		stream.close();
 		return new Lite.Connection({ url, quic: transport, version: selected, ...wiring });
@@ -153,14 +153,12 @@ async function acceptNegotiated(
  *
  * @internal
  */
-export function select(client: Lite.ClientSetup, accepted?: readonly number[]): Lite.Version {
-	const selected = client.versions.find((v) =>
-		accepted === undefined ? Lite.isNegotiated(v) : accepted.includes(v),
-	);
-	if (selected === undefined || !Lite.isNegotiated(selected)) {
-		throw new Error(
-			`no common version found; client offered: ${client.versions.map((v) => v.toString(16)).join(", ")}`,
-		);
+export function select(client: Lite.ClientSetup, accepted?: readonly Lite.Version[]): Lite.Version {
+	for (const code of client.versions) {
+		const version = Lite.fromCode(code);
+		if (version !== undefined && (accepted === undefined || accepted.includes(version))) return version;
 	}
-	return selected;
+	throw new Error(
+		`no common version found; client offered: ${client.versions.map((v) => v.toString(16)).join(", ")}`,
+	);
 }

@@ -646,11 +646,42 @@ test("SETUP refuses a version the client did not name", async () => {
 	const stream = await Stream.accept(pair.server, Lite.DRAFT_02);
 	if (!stream) throw new Error("no SETUP stream");
 	await ClientSetup.decode(stream.reader);
-	await new ServerSetup(Lite.DRAFT_05).encode(stream.writer);
+	await new ServerSetup(BigInt(Lite.DRAFT_05)).encode(stream.writer);
 	// The refusal waits out the grace a peer's close code gets. Driven outside `expect`, as
 	// `Manual.drive` asks.
 	await clock.drive(connecting.catch(() => {}));
 	await expect(connecting).rejects.toThrow("unsupported server version: 0xff0dad05");
+});
+
+// The largest varint: a version code no `number` holds, as a GREASE or experimental version may be.
+const UNKNOWN_VERSION = 0x3fff_ffff_ffff_ffffn;
+
+test("a server skips an unknown 62-bit version offered ahead of a supported one", async () => {
+	onTestFinished(new Manual().install().close);
+	const pair = createMockTransportPair("");
+	const accepting = accept({ url, transport: pair.server });
+	const stream = await Stream.open(pair.client, { version: Lite.DRAFT_02 });
+	await new ClientSetup([UNKNOWN_VERSION, BigInt(Lite.DRAFT_02)]).encode(stream.writer);
+	const server = await accepting;
+	expect(server.version).toBe("moq-lite-02");
+	expect((await ServerSetup.decode(stream.reader)).version).toBe(BigInt(Lite.DRAFT_02));
+	server.abort();
+});
+
+test("a client refuses an unknown 62-bit version selected in the SETUP", async () => {
+	using clock = manual();
+	const pair = createMockTransportPair("");
+	stubWebTransport(pair.client);
+	const connecting = connect(url, { websocket: { enabled: false } });
+	// Handled now, since the refusal can land while the write below yields.
+	connecting.catch(() => {});
+	const stream = await Stream.accept(pair.server, Lite.DRAFT_02);
+	if (!stream) throw new Error("no SETUP stream");
+	await ClientSetup.decode(stream.reader);
+	await new ServerSetup(UNKNOWN_VERSION).encode(stream.writer);
+	// The refusal waits out the grace a peer's close code gets.
+	await clock.drive(connecting.catch(() => {}));
+	await expect(connecting).rejects.toThrow("unsupported server version: 0x3fffffffffffffff");
 });
 
 test("a server pinned to a version the client did not offer refuses the SETUP", async () => {
@@ -660,7 +691,7 @@ test("a server pinned to a version the client did not offer refuses the SETUP", 
 	// Handled now, since the refusal can land while the write below yields.
 	accepting.catch(() => {});
 	const stream = await Stream.open(pair.client, { version: Lite.DRAFT_02 });
-	await new ClientSetup([Lite.DRAFT_07, Lite.DRAFT_06]).encode(stream.writer);
+	await new ClientSetup([BigInt(Lite.DRAFT_07), BigInt(Lite.DRAFT_06)]).encode(stream.writer);
 	await expect(accepting).rejects.toThrow("no common version found");
 });
 
@@ -687,7 +718,7 @@ test.each(IETF_VERSIONS)("a client refuses %s selected in the moql SETUP", async
 	const stream = await Stream.accept(pair.server, Lite.DRAFT_02);
 	if (!stream) throw new Error("no SETUP stream");
 	await ClientSetup.decode(stream.reader);
-	await new ServerSetup(version).encode(stream.writer);
+	await new ServerSetup(BigInt(version)).encode(stream.writer);
 	// The refusal waits out the grace a peer's close code gets.
 	await clock.drive(connecting.catch(() => {}));
 	await expect(connecting).rejects.toThrow(`unsupported server version: 0x${version.toString(16)}`);
@@ -700,7 +731,7 @@ test.each(IETF_VERSIONS)("a server refuses a client offering only %s in the moql
 	// Handled now, since the refusal can land while the write below yields.
 	accepting.catch(() => {});
 	const stream = await Stream.open(pair.client, { version: Lite.DRAFT_02 });
-	await new ClientSetup([version]).encode(stream.writer);
+	await new ClientSetup([BigInt(version)]).encode(stream.writer);
 	await expect(accepting).rejects.toThrow(`no common version found; client offered: ${version.toString(16)}`);
 });
 
