@@ -4,7 +4,7 @@
 
 Remove DOM-only global type references (`WebTransport`, `WebTransportOptions`, `BufferSource`, and bare `WebSocket`) from `@moq/net` and `@moq/qmux` public `.d.ts` declarations so server-side Node, Bun, and Deno TypeScript projects using `"lib": ["ESNext"]` (without `"DOM"`) compile cleanly under `--skipLibCheck false`, declare explicit `"engines"` floors in published `js/*/package.json` manifests, and enforce DOM-free type-checking in `js/common/smoke.ts`.
 
-Non-goals: changing runtime behavior in browsers, Node, Bun, or Deno; fixing WebSocket error messages or `doc/lib/js/index.md` runtime floor prose (owned in `0.22.0` by [js-qmux-ws-errors-and-runtime-floor-docs](/quest/0.22.0/js-qmux-ws-errors-and-runtime-floor-docs.md)); or making browser-only `@moq/watch` and `@moq/publish` DOM-free.
+Non-goals: changing runtime behavior in browsers, Node, Bun, or Deno; fixing WebSocket error messages or `doc/lib/js/index.md` runtime floor prose (owned in `0.22.0` by js-qmux-ws-errors-and-runtime-floor-docs); or making browser-only `@moq/watch` and `@moq/publish` DOM-free.
 
 ## Plan
 
@@ -55,5 +55,4 @@ Public API: breaking in `0.23` (`@moq/net` / `@moq/qmux` `.d.ts` signatures drop
 
 ## Related
 
-- [Preserve WebSocket failure details in @moq/qmux and fix JS runtime floor docs](/quest/0.22.0/js-qmux-ws-errors-and-runtime-floor-docs.md) - `0.22.0` error-detail and doc floor fixes
 - [Audit public API](/quest/0.23/audit-api.md) - recurring `0.23` public API audit

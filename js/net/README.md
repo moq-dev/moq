@@ -27,16 +27,7 @@ yarn add @moq/net
 
 ## Server-side usage
 
-`@moq/net` works on both browsers and servers, however in JS/TS server environments (Node, Bun) WebTransport is not yet available, so `@moq/net` will default to WebSockets communication with the relay.
-
-Bun and Node v21+ have `WebSockets` built in, but older versions of Node do not, so for older versions of Node you will need the WebSockets polyfill to use `@moq/net`
-
-```javascript
-import WebSocket from 'ws';
-import * as Moq from '@moq/net';
-// Polyfill WebSocket for MoQ
-globalThis.WebSocket = WebSocket;
-```
+`@moq/net` works on both browsers and servers, however in JS/TS server environments (Node, Bun, and Deno) WebTransport is not yet available, so `@moq/net` will default to WebSockets communication with the relay. Node 22+ is required because the packages use `Promise.withResolvers` and `AbortSignal.any` unconditionally.
 
 You can optionally enable `WebTransport` and full HTTP3/Quic on server environments with the following (experimental) [polyfill](https://github.com/fails-components/webtransport)
 

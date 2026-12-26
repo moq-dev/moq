@@ -158,6 +158,51 @@ function validCloseCode(code: number | undefined): code is number {
 	return code !== undefined && (code === 1000 || (code >= 3000 && code <= 4999));
 }
 
+/** Keep the useful part of an implementation-specific WebSocket failure. */
+function websocketErrorDetail(value: unknown, seen = new Set<unknown>(), depth = 0): string | undefined {
+	if (value === undefined || value === null || depth > 8) return undefined;
+	if (typeof value === "string") return value || undefined;
+	if (typeof value === "number" || typeof value === "bigint") return String(value);
+	if ((typeof value !== "object" && typeof value !== "function") || seen.has(value)) return undefined;
+	seen.add(value);
+
+	const error = value as { message?: unknown; code?: unknown; cause?: unknown };
+	const message = typeof error.message === "string" && error.message ? error.message : undefined;
+	const code =
+		typeof error.code === "string" || typeof error.code === "number" || typeof error.code === "bigint"
+			? String(error.code)
+			: undefined;
+	const own = message && code && !message.includes(code) ? `${message} (${code})` : (message ?? code);
+	const cause = websocketErrorDetail(error.cause, seen, depth + 1);
+	if (!cause || cause === own || own?.includes(cause)) return own;
+	return own ? `${own} (${cause})` : cause;
+}
+
+/** Remove credentials, paths, and queries from URLs that implementations include in failures. */
+function sanitizeWebSocketDetail(detail: string, source: string): string {
+	let origin: string | undefined;
+	try {
+		origin = new URL(source).origin;
+	} catch {}
+	if (!origin) return detail;
+
+	return detail.replace(/\b(?:wss?|https?):\/\/\S+/gi, (value) => {
+		const suffix = value.match(/['")]+$/)?.[0] ?? "";
+		const url = value.slice(0, value.length - suffix.length).replace(/[.,;!?]+$/, "");
+		try {
+			return `${new URL(url).origin}${suffix}`;
+		} catch {
+			return `${origin}${suffix}`;
+		}
+	});
+}
+
+/** Describe a close using the same details for opened, closed, and write failures. */
+function websocketCloseError({ closeCode, reason }: WebSocketStreamCloseEvent): Error {
+	const detail = reason ? ` (code ${closeCode}: ${reason})` : ` (code ${closeCode})`;
+	return new Error(`WebSocket closed${detail}`);
+}
+
 /** Resolve once `bufferedAmount` drains below the mark (write backpressure).
  *  The mark is read live via `highWaterMark()` on every check, so a runtime
  *  resize (see {@link WebSocketStream.setHighWaterMark}) takes effect mid-drain.
@@ -225,8 +270,8 @@ export class WebSocketStream implements WebSocketStreamLike {
 		this.opened.catch(() => {});
 		// Give consumers the peer's close code and reason before a failed write can end their session.
 		const rejectAfterClose = () =>
-			closed.promise.then(() => {
-				throw new Error("WebSocket closed");
+			closed.promise.then((close) => {
+				throw websocketCloseError(close);
 			});
 
 		// The socket's lifecycle: once `closed`, every half has been settled with `error`.
@@ -321,9 +366,18 @@ export class WebSocketStream implements WebSocketStreamLike {
 			if (first) writer?.error(error);
 		};
 
-		ws.onerror = () => finish(new Error("WebSocket connection error"), false);
+		ws.onerror = (event: unknown) => {
+			const socketEvent = event as { error?: unknown; message?: unknown } | null | undefined;
+			const cause = socketEvent?.error;
+			const rawDetail = websocketErrorDetail(cause) ?? websocketErrorDetail(socketEvent?.message);
+			const detail = rawDetail && sanitizeWebSocketDetail(rawDetail, this.url);
+			const message = detail ? `WebSocket connection error: ${detail}` : "WebSocket connection error";
+			const safeCause = cause !== undefined && rawDetail !== detail ? new Error(detail ?? message) : cause;
+			finish(new Error(message, safeCause !== undefined ? { cause: safeCause } : undefined), false);
+		};
 		ws.onclose = (event: { code?: number; reason?: string }) => {
-			finish(new Error("WebSocket closed"), true, { closeCode: event.code ?? 1006, reason: event.reason ?? "" });
+			const close = { closeCode: event.code ?? 1006, reason: event.reason ?? "" };
+			finish(websocketCloseError(close), true, close);
 		};
 
 		// An adopted socket may already have finished (or missed) its handshake, in

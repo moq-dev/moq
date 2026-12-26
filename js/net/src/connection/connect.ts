@@ -662,7 +662,12 @@ async function dialRace(
 	const session = await Promise.any(contenders).catch((err: unknown) => {
 		// Promise.any rejects with an empty message; name each transport's failure instead.
 		if (!(err instanceof AggregateError)) throw err;
-		const reasons = err.errors.map((e: unknown) => (e instanceof Error ? e.message : String(e)));
+		const reasons = err.errors.map((cause: unknown) => {
+			// Keep the message from WebSocketStream intact so its underlying network
+			// error and code survive the transport race.
+			if (cause instanceof Error) return cause.message || cause.name;
+			return String(cause);
+		});
 		throw new Error(`no transport connected: ${reasons.join("; ")}`, { cause: err });
 	});
 	done();

@@ -52,13 +52,14 @@ With a bundler, run `bun add @moq/watch @moq/publish` and import `/element` (and
 
 | Browser | Transport |
 | --- | --- |
-| Chrome, Edge 97+ | WebTransport (QUIC) |
-| Firefox 153+ | WebTransport (older Firefox uses WebSocket fallback) |
-| Safari / iOS (WebKit) | Automatic WebSocket fallback |
-| Anything else | Automatic WebSocket fallback (subject to TCP head-of-line blocking) |
+| Chrome, Edge 119+ | WebTransport (QUIC) |
+| Firefox 124+ | WebSocket fallback (WebTransport from 153+) |
+| Safari / iOS (WebKit) 17.4+ | Automatic WebSocket fallback |
 
 Outside `localhost`, WebTransport requires a publicly trusted TLS certificate (or pinned fingerprint). Use `<moq-watch-support>` and `<moq-publish-support>` to inspect WebCodecs support at runtime.
 
+Browsers below these floors are unsupported because the packages use `Promise.withResolvers` and `AbortSignal.any` unconditionally.
+
 ## Server-side
 
-`@moq/net` runs in Bun, Node 21+, and Deno over WebSocket out of the box (install [`@moq/web-transport`](https://www.npmjs.com/package/@moq/web-transport) for native QUIC). `@moq/watch` and `@moq/publish` are browser-only.
+`@moq/net` runs in Node 22+, Bun, and Deno over WebSocket out of the box (install [`@moq/web-transport`](https://www.npmjs.com/package/@moq/web-transport) for native QUIC). `@moq/watch` and `@moq/publish` are browser-only.
