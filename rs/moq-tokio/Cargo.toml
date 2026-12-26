@@ -16,7 +16,7 @@ categories = ["multimedia", "network-programming", "web-programming"]
 # A long-running process's file handling. The workspace dependency turns defaults off, so
 # each workspace crate names what it uses; moq-ffi leaves these off to stay small.
 default = ["env-filter", "toml", "watch"]
-jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
+jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl", "tokio/signal"]
 # Test support, for dev-dependencies only: production builds never compile it, and it
 # can change in any release. It publishes `quic::driver`, the Tokio QUIC stack under the
 # MoQ transports, and `quic::web`, WebTransport over it, which tests, benches, and the
@@ -27,7 +27,7 @@ jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
 # on one of its hosts, and `sim::Network` routes a client's dials over in-memory links.
 # It also exposes the `decline_solicit` field of `connect::Config` and `listen::Config`,
 # which acts as a moq-transport peer without MoQ Solicit.
-test-support = ["_manual", "kio/sim", "kuic/sim", "moq-net/test-support"]
+test-support = ["dep:futures-channel", "_manual", "kio/sim", "kuic/sim", "moq-net/test-support"]
 # Keep QUIC on the runtime that owns an installed clock, including in FFI tests.
 _manual = ["kio/manual"]
 # The `link` module, and what takes and dials links: `Client::link` and `with_link`,
@@ -55,7 +55,8 @@ bytes = { workspace = true }
 # Family-restricted `getaddrinfo`, so the AAAA and A queries can be issued separately
 # (RFC 8305 section 3) while still going through the system resolver.
 dns-lookup = "4"
-futures = { workspace = true }
+futures-channel = { workspace = true, optional = true }
+futures-util = { workspace = true, features = ["std"] }
 hex = { workspace = true }
 http = "1"
 # Parses the WebSocket upgrade response without reading past it.
@@ -85,7 +86,7 @@ thiserror = { workspace = true }
 # `stats` builds jemalloc's counters, which each SIGUSR1 logs as the exact live heap.
 tikv-jemalloc-ctl = { version = "0.8", features = ["stats"], optional = true }
 tikv-jemallocator = { version = "0.8", features = ["profiling", "unprefixed_malloc_on_supported_platforms"], optional = true }
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 # The TLS stream `tcp::TlsAcceptor` accepts from a listener sharing its port.
 tokio-rustls = { workspace = true }
 # The WebSocket upgrade's HTTP handshake; qmux runs the frames after it.
@@ -111,6 +112,7 @@ bytes = { workspace = true }
 # Use the channel type behind `mdns_sd::Receiver` so the mDNS readiness gate can
 # be driven with synthetic daemon events.
 flume = "0.12"
+futures-util = { workspace = true, features = ["async-await"] }
 kio = { path = "../kio", features = ["manual", "sim"] }
 klaw = { workspace = true }
 kuic = { path = "../kuic", default-features = false, features = ["_fuzz"] }
@@ -124,6 +126,7 @@ moq-shaper = { path = "../moq-shaper", features = ["test"] }
 # those, so a test build keeps the features it was asked for.
 moq-tokio = { path = ".", default-features = false, features = ["_kixel", "test-support"] }
 pem = { workspace = true }
+pollster = { workspace = true }
 rcgen = { workspace = true, features = ["pem"] }
 # rustls without a provider, as another crate in the graph may build it, so the default test build covers an
 # `http://` dial's certificate fetch with no process default installed.
@@ -140,7 +143,7 @@ swole = { workspace = true }
 tempfile = { workspace = true }
 test-env = { path = "../test-env" }
 # test-util adds tokio::time::pause/auto-advance for the time-dependent tests.
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["fs", "process", "test-util"] }
 tokio-rustls = { workspace = true }
 toml = { workspace = true }
 tracing-test = { workspace = true }

@@ -5,7 +5,7 @@ use std::{
 	sync::Arc,
 };
 
-use futures::FutureExt;
+use futures_util::FutureExt;
 use moq_tokio::Client;
 use tokio::sync::mpsc;
 

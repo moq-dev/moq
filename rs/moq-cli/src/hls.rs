@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use axum::http::Method;
-use futures::FutureExt;
+use futures_util::FutureExt;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 

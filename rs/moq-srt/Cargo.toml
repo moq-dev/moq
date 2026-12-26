@@ -27,7 +27,7 @@ _sim = ["dep:kuic", "kuic/sim", "kio/sim"]
 # subcommand); a relay can also embed `moq_srt::Server` against its own origin.
 [dependencies]
 bytes = { workspace = true }
-futures = { workspace = true }
+futures-util = { workspace = true }
 # The media max age an ingest declares by default.
 hang = { workspace = true }
 # The SRT driver's clock and timers.
@@ -45,10 +45,11 @@ moq-tokio = { workspace = true, optional = true }
 # The OS-seeded RNG kodecs-srt draws socket ids, sequence numbers, and keys from.
 rand = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
+futures-util = { workspace = true, features = ["async-await"] }
 # `Catalog::subscribe` in the tests.
 hang = { path = "../hang", features = ["async"] }
 kio = { path = "../kio", features = ["sim"] }
@@ -60,6 +61,7 @@ moq-srt = { path = ".", features = ["_sim", "demux"] }
 # The shared port's QUIC listener on the simulated network.
 moq-tokio = { path = "../moq-tokio", default-features = false, features = ["test-support"] }
 swole = { workspace = true }
+tokio = { workspace = true, features = ["io-std", "io-util", "process", "rt-multi-thread", "test-util", "time"] }
 tracing-subscriber = { workspace = true }
 tracing-test = { workspace = true }
 # A QUIC client beside an SRT caller on a demuxed port.

@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use bytes::Bytes;
-use futures::TryStreamExt;
+use futures_util::TryStreamExt;
 use moq_net::track::Position;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};

@@ -17,7 +17,7 @@ async fn websocket_refuses_rates_in_kuic_limits() {
 
 #[tokio::test(start_paused = true)]
 async fn receive_limit_backpressures_an_incomplete_message() {
-	use futures::{SinkExt, StreamExt};
+	use futures_util::{SinkExt, StreamExt};
 	use tokio::io::AsyncWriteExt;
 	use tungstenite::protocol::Role;
 
@@ -40,6 +40,6 @@ async fn receive_limit_backpressures_an_incomplete_message() {
 	let mut partial = [0; 1024];
 	partial[..4].copy_from_slice(&[0x82, 126, 0x10, 0]);
 	raw.write_all(&partial).await.unwrap();
-	assert!(futures::poll!(&mut driver).is_pending());
+	assert!(futures_util::poll!(&mut driver).is_pending());
 	assert_eq!(raw.write(&partial).await.unwrap(), 1);
 }

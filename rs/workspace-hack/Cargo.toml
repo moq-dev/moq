@@ -52,11 +52,11 @@ flume = { version = "0.12" }
 foldhash = { version = "0.2" }
 form_urlencoded = { version = "1" }
 fs-err = { version = "3", default-features = false, features = ["tokio"] }
-futures = { version = "0.3" }
 futures-channel = { version = "0.3", features = ["sink"] }
 futures-core = { version = "0.3" }
 futures-executor = { version = "0.3" }
 futures-sink = { version = "0.3" }
+futures-task = { version = "0.3", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", features = ["channel", "io", "sink"] }
 hashbrown = { version = "0.17", default-features = false, features = ["default-hasher", "inline-more"] }
 hex = { version = "0.4" }
@@ -97,7 +97,7 @@ spki = { version = "0.8", default-features = false, features = ["pem"] }
 subtle = { version = "2" }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 time = { version = "0.3", features = ["formatting", "local-offset", "macros", "parsing"] }
-tokio = { version = "1", features = ["full", "test-util"] }
+tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "test-util"] }
 tokio-tungstenite = { version = "0.30", features = ["__rustls-tls"] }
 tokio-util = { version = "0.7", features = ["codec", "io"] }
 toml = { version = "1" }
@@ -143,11 +143,11 @@ flume = { version = "0.12" }
 foldhash = { version = "0.2" }
 form_urlencoded = { version = "1" }
 fs-err = { version = "3", default-features = false, features = ["tokio"] }
-futures = { version = "0.3" }
 futures-channel = { version = "0.3", features = ["sink"] }
 futures-core = { version = "0.3" }
 futures-executor = { version = "0.3" }
 futures-sink = { version = "0.3" }
+futures-task = { version = "0.3", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", features = ["channel", "io", "sink"] }
 hashbrown = { version = "0.17", default-features = false, features = ["default-hasher", "inline-more"] }
 hex = { version = "0.4" }
@@ -190,7 +190,7 @@ syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-trai
 syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 time = { version = "0.3", features = ["formatting", "local-offset", "macros", "parsing"] }
-tokio = { version = "1", features = ["full", "test-util"] }
+tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "test-util"] }
 tokio-tungstenite = { version = "0.30", features = ["__rustls-tls"] }
 tokio-util = { version = "0.7", features = ["codec", "io"] }
 toml = { version = "1" }
@@ -213,7 +213,6 @@ zeroize = { version = "1", features = ["derive"] }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 dispatch2 = { version = "0.3" }
 errno = { version = "0.3" }
-futures-task = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hyper = { version = "1", default-features = false, features = ["client"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "tls12"] }
@@ -242,7 +241,6 @@ zerocopy = { version = "0.8", default-features = false, features = ["derive", "s
 bitflags = { version = "2", default-features = false, features = ["std"] }
 dispatch2 = { version = "0.3" }
 errno = { version = "0.3" }
-futures-task = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hyper = { version = "1", default-features = false, features = ["client"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "tls12"] }
@@ -271,7 +269,6 @@ zerocopy = { version = "0.8", default-features = false, features = ["derive", "s
 bitflags = { version = "2", default-features = false, features = ["std"] }
 bytemuck = { version = "1", default-features = false, features = ["aarch64_simd"] }
 futures-io = { version = "0.3" }
-futures-task = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hyper = { version = "1", default-features = false, features = ["client"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "tls12"] }
@@ -299,7 +296,6 @@ zerocopy = { version = "0.8", default-features = false, features = ["derive", "s
 bitflags = { version = "2", default-features = false, features = ["std"] }
 bytemuck = { version = "1", default-features = false, features = ["aarch64_simd"] }
 futures-io = { version = "0.3" }
-futures-task = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hyper = { version = "1", default-features = false, features = ["client"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "tls12"] }
@@ -324,7 +320,6 @@ uuid = { version = "1", default-features = false, features = ["serde"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
 
 [target.x86_64-pc-windows-msvc.dependencies]
-futures-task = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hyper = { version = "1", default-features = false, features = ["client"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "tls12"] }
@@ -344,7 +339,6 @@ windows-sys-d4189bed749088b6 = { package = "windows-sys", version = "0.61", feat
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
 
 [target.x86_64-pc-windows-msvc.build-dependencies]
-futures-task = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hyper = { version = "1", default-features = false, features = ["client"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "tls12"] }
@@ -367,7 +361,6 @@ zerocopy = { version = "0.8", default-features = false, features = ["derive", "s
 bitflags = { version = "2", default-features = false, features = ["std"] }
 bytemuck = { version = "1", default-features = false, features = ["aarch64_simd"] }
 futures-io = { version = "0.3" }
-futures-task = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hyper = { version = "1", default-features = false, features = ["client"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "tls12"] }
@@ -395,7 +388,6 @@ zerocopy = { version = "0.8", default-features = false, features = ["derive", "s
 bitflags = { version = "2", default-features = false, features = ["std"] }
 bytemuck = { version = "1", default-features = false, features = ["aarch64_simd"] }
 futures-io = { version = "0.3" }
-futures-task = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hyper = { version = "1", default-features = false, features = ["client"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "tls12"] }

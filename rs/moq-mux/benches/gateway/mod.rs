@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use futures::future::join_all;
+use futures_util::future::join_all;
 use kio::clock::Instant;
 use moq_mux::catalog::Stream as _;
 

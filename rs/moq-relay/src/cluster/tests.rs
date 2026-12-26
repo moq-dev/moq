@@ -1,6 +1,6 @@
 use std::{collections::HashMap, task::Poll, time::Duration};
 
-use futures::FutureExt as _;
+use futures_util::FutureExt as _;
 use moq_net::frame::Frame;
 use url::Url;
 
@@ -339,8 +339,8 @@ async fn stats_end_with_the_driver() {
 			.unwrap()
 			.unwrap()
 	};
-	let futures::future::Either::Right((broadcast, driver)) =
-		futures::future::select(Box::pin(driver.run()), Box::pin(announced)).await
+	let futures_util::future::Either::Right((broadcast, driver)) =
+		futures_util::future::select(Box::pin(driver.run()), Box::pin(announced)).await
 	else {
 		panic!("the driver stopped before publishing stats");
 	};
@@ -375,13 +375,14 @@ async fn held_stats_drain_before_they_are_announced() {
 		let consumer = cluster.origin.consume();
 		let mut node = consumer.follow(&path, None).unwrap();
 		assert!(
-			futures::FutureExt::now_or_never(node.available()).is_none(),
+			futures_util::FutureExt::now_or_never(node.available()).is_none(),
 			"announced while held"
 		);
 		release.send(()).unwrap();
 		node.available().await.unwrap().unwrap();
 	};
-	let futures::future::Either::Right(_) = futures::future::select(Box::pin(driver.run()), Box::pin(check)).await
+	let futures_util::future::Either::Right(_) =
+		futures_util::future::select(Box::pin(driver.run()), Box::pin(check)).await
 	else {
 		panic!("the driver stopped before publishing stats");
 	};
@@ -428,7 +429,8 @@ async fn only_peers_publish_under_the_stats_prefix() {
 			.unwrap()
 			.unwrap()
 	};
-	let futures::future::Either::Right(_) = futures::future::select(Box::pin(driver.run()), Box::pin(read)).await
+	let futures_util::future::Either::Right(_) =
+		futures_util::future::select(Box::pin(driver.run()), Box::pin(read)).await
 	else {
 		panic!("the driver stopped before publishing stats");
 	};
@@ -505,7 +507,7 @@ async fn a_root_reads_its_own_stats() {
 /// ahead of it ends nothing, nor does the final one while either still has a session.
 #[tokio::test(start_paused = true)]
 async fn stats_end_once_the_final_drain_has_no_accepted_session() {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 
 	let (trigger, external) = crate::shutdown::Observer::new(Duration::from_secs(600));
 	let (final_trigger, peers) = crate::shutdown::Observer::new(Duration::from_secs(600));
@@ -2287,7 +2289,7 @@ async fn concurrent_closes_share_one_shutdown() {
 
 	let mut second = std::pin::pin!(dialers.close());
 	assert!(
-		futures::poll!(second.as_mut()).is_pending(),
+		futures_util::poll!(second.as_mut()).is_pending(),
 		"a second close returned before the shutdown finished"
 	);
 	first.abort();

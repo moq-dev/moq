@@ -667,7 +667,7 @@ async fn a_relayed_stream_refusal_stands_beside_a_live_datagram_track() {
 			.unwrap();
 		stream.reject(Error::Stream(StreamError::NotSupported));
 	};
-	let (subscribed, ()) = futures::join!(subscribing, refusing);
+	let (subscribed, ()) = futures_util::future::join(subscribing, refusing).await;
 	let subscribed = subscribed.expect("subscribe timeout");
 	assert!(subscribed.is_err(), "the relay answered with its datagram reader");
 }
@@ -693,7 +693,7 @@ async fn a_withdrawn_subscribe_releases_its_pending_datagram_fallback() {
 			.expect("the relay never asked for the datagram track")
 			.unwrap()
 	};
-	let (subscribed, request) = futures::join!(subscribing, answering);
+	let (subscribed, request) = futures_util::future::join(subscribing, answering).await;
 	assert!(subscribed.is_err(), "the subscribe resolved before its answer");
 	assert!(request.priority().is_some(), "the relay's fallback never asked");
 	drop(track);
@@ -720,7 +720,7 @@ async fn a_kindless_relay_asks_once_for_a_missing_name() {
 			.unwrap();
 		stream.reject(Error::Stream(StreamError::NotFound));
 	};
-	let (subscribed, ()) = futures::join!(subscribing, refusing);
+	let (subscribed, ()) = futures_util::future::join(subscribing, refusing).await;
 	assert!(subscribed.expect("subscribe timeout").is_err());
 	assert!(
 		kio::clock::timeout(Duration::from_millis(500), requests.requested_track())

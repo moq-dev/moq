@@ -23,7 +23,10 @@ async fn closed_estimates_do_not_hide_a_failed_first_connect() {
 		status.clone(),
 		glib::WeakRef::new(),
 	));
-	assert!(futures::poll!(&mut task).is_pending(), "still waiting for the dial");
+	assert!(
+		futures_util::poll!(&mut task).is_pending(),
+		"still waiting for the dial"
+	);
 	drop(peer);
 	task.await;
 	assert_eq!(status.status(), ConnectionStatus::Failed);
@@ -158,7 +161,7 @@ fn stop_from_a_runtime_worker_does_not_deadlock() {
 #[test]
 fn stop_inside_another_executor() {
 	let (session, connection) = started();
-	futures::executor::block_on(async move { session.stop() });
+	pollster::block_on(async move { session.stop() });
 	assert!(is_closed(&connection));
 }
 

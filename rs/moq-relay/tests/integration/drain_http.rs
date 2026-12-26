@@ -41,7 +41,7 @@ impl Streaming {
 		let frames = std::sync::Arc::new(std::sync::Mutex::new(Some(frames)));
 		let stream = async move || {
 			let frames = frames.lock().unwrap().take().expect("one request");
-			Body::from_stream(futures::stream::unfold(frames, async |mut frames| {
+			Body::from_stream(futures_util::stream::unfold(frames, async |mut frames| {
 				let frame = frames.recv().await?;
 				Some((Ok::<_, Infallible>(frame), frames))
 			}))

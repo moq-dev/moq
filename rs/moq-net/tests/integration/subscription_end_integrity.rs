@@ -83,8 +83,8 @@ async fn round(drop_session: bool) -> (Vec<Vec<u8>>, Option<moq_net::Error>) {
 	// The publisher only learns of a subscription once the subscriber polls it, so the
 	// reader runs concurrently. It reports the head group drained, then waits to be told
 	// to read on, so the final group is still unread when the session goes away.
-	let (drained_tx, drained_rx) = futures::channel::oneshot::channel();
-	let (go_tx, go_rx) = futures::channel::oneshot::channel::<()>();
+	let (drained_tx, drained_rx) = futures_channel::oneshot::channel();
+	let (go_tx, go_rx) = futures_channel::oneshot::channel::<()>();
 
 	let reader = kio::clock::sim::spawn(async move {
 		let subscription = moq_net::track::Subscription::default().with_ranges([support::keys(0..)]);

@@ -1,5 +1,5 @@
 //! Observe the dial set from an embedder, including a partial outage and recovery.
-use futures::{FutureExt, StreamExt};
+use futures_util::{FutureExt, StreamExt};
 use moq_relay::{cluster::Peer, sim};
 
 use crate::{logs::Logs, memory};

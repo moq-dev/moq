@@ -26,7 +26,7 @@
 
 use std::fmt;
 
-use futures::FutureExt;
+use futures_util::FutureExt;
 use moq_net::{origin, stats};
 use moq_stats::produce::bench::{Driver, FrameBytes};
 use swole::bench;

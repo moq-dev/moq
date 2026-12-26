@@ -145,7 +145,7 @@ async fn a_shared_id_keeps_each_registration_apart() {
 
 #[tokio::test(start_paused = true)]
 async fn a_push_wakes_the_registration_once() {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 
 	let registry = Registry::new();
 	let request = request("abc", "/room", "127.0.0.1:1");
@@ -161,7 +161,7 @@ async fn a_push_wakes_the_registration_once() {
 /// A push while the decider is still being asked waits for the session, which lists once admitted.
 #[kio::test]
 async fn a_push_during_admission_reaches_the_admitted_session() {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 
 	let registry = Registry::new();
 	let registration = registry.admitting(request("abc", "/room", "127.0.0.1:1"));
@@ -285,7 +285,7 @@ fn stats_omit_what_the_transport_does_not_report() {
 
 #[tokio::test]
 async fn scoped_activity_matches_filtered_inventory() {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 	use moq_net::{Path, origin};
 
 	let _clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());

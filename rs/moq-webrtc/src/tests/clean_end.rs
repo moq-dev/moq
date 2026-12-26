@@ -240,7 +240,7 @@ async fn cached(origin: &moq_net::origin::Consumer, path: &str, wait: Duration) 
 async fn every_ingest_applies_its_live_edge_limit() {
 	let limits = [moq_mux::Ingest::default().live_edges, None];
 	let cases = limits.into_iter().flat_map(|limit| [(limit, false), (limit, true)]);
-	futures::future::join_all(cases.map(async |(limit, whip)| {
+	futures_util::future::join_all(cases.map(async |(limit, whip)| {
 		let (origin, mut source) = live();
 		let output = moq_tokio::origin::spawn().with_live_edges(Some(0));
 		let mut ingest = moq_mux::Ingest::default();

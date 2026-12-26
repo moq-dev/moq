@@ -9,7 +9,7 @@
 use std::time::Duration;
 
 use anyhow::Context;
-use futures::FutureExt;
+use futures_util::FutureExt;
 use moq_net::cache;
 use serde::{Deserialize, Serialize};
 
@@ -144,7 +144,7 @@ pub struct Cache {
 	pub duration: Option<Duration>,
 
 	/// The headroom governor, not yet running.
-	pub(crate) governor: Option<futures::future::BoxFuture<'static, ()>>,
+	pub(crate) governor: Option<futures_util::future::BoxFuture<'static, ()>>,
 }
 
 impl Config {

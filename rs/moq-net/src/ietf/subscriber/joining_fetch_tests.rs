@@ -84,7 +84,7 @@ async fn a_draft18_answer_ending_at_a_whole_group_covers_it() {
 			.await
 			.unwrap()
 			.ordered();
-		assert!(futures::FutureExt::now_or_never(reading.next_item()).is_none());
+		assert!(futures_util::FutureExt::now_or_never(reading.next_item()).is_none());
 		let fill = dynamic.requested_fill().await.unwrap().expect("a live track");
 		assert_eq!((fill.start().group, fill.end()), (0, LIVE));
 

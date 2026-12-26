@@ -146,7 +146,7 @@ async fn history_across_a_transport_peer(link: &'static str) {
 			}
 		}
 	});
-	let outcomes = futures::future::join_all(fetches).await;
+	let outcomes = futures_util::future::join_all(fetches).await;
 	let missed: Vec<_> = (outcomes.iter()).filter(|(_, outcome)| outcome.is_err()).collect();
 	assert!(
 		missed.is_empty(),

@@ -6,7 +6,7 @@ async fn settle() {
 
 /// The current best route covering `path`, if any (synchronous peek).
 fn routed_now(consumer: &crate::origin::Consumer, path: &str) -> Option<crate::origin::RouteInfo> {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 	match consumer.path_routes(path).ok()?.next().now_or_never()?? {
 		crate::origin::RouteEvent {
 			kind: crate::origin::RouteKind::End | crate::origin::RouteKind::Offline,
@@ -102,13 +102,13 @@ async fn a_revoked_token_retracts_an_announce_whose_ok_is_blocked() {
 		));
 
 		let accepted = async { requests.next().await.expect("a request") };
-		let request = match futures::future::select(std::pin::pin!(accepted), run.as_mut()).await {
-			futures::future::Either::Left((request, _)) => request,
-			futures::future::Either::Right((res, _)) => panic!("{version}: ended unverified: {res:?}"),
+		let request = match futures_util::future::select(std::pin::pin!(accepted), run.as_mut()).await {
+			futures_util::future::Either::Left((request, _)) => request,
+			futures_util::future::Either::Right((res, _)) => panic!("{version}: ended unverified: {res:?}"),
 		};
 		let enforced = request.accept(crate::auth::Grant::all());
 		for _ in 0..50 {
-			assert!(futures::poll!(run.as_mut()).is_pending(), "{version}: ended early");
+			assert!(futures_util::poll!(run.as_mut()).is_pending(), "{version}: ended early");
 			settle().await;
 		}
 		assert!(routed_now(&consumer, "room/alice").is_some(), "{version}: never routed");
@@ -120,7 +120,7 @@ async fn a_revoked_token_retracts_an_announce_whose_ok_is_blocked() {
 		enforced.revoke(crate::SessionError::Unauthorized, "revoked");
 		for _ in 0..10 {
 			assert!(
-				futures::poll!(run.as_mut()).is_pending(),
+				futures_util::poll!(run.as_mut()).is_pending(),
 				"{version}: told a peer that cannot read"
 			);
 			settle().await;
@@ -201,8 +201,8 @@ async fn an_announce_token_needs_a_publish_grant() {
 		));
 		let mut ended = false;
 		for _ in 0..300 {
-			let _ = futures::poll!(acceptor.as_mut());
-			if futures::poll!(run.as_mut()).is_ready() {
+			let _ = futures_util::poll!(acceptor.as_mut());
+			if futures_util::poll!(run.as_mut()).is_ready() {
 				ended = true;
 				break;
 			}

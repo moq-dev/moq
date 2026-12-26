@@ -549,20 +549,20 @@ async fn a_taken_newest_group_outlives_retention() {
 	let track = broadcast.consume().track("video").unwrap();
 	let mut reader = Box::pin(async { track.subscribe(None).await.unwrap().ordered() });
 	let mut reader = loop {
-		assert!(futures::poll!(&mut run).is_pending());
-		if let Poll::Ready(reader) = futures::poll!(&mut reader) {
+		assert!(futures_util::poll!(&mut run).is_pending());
+		if let Poll::Ready(reader) = futures_util::poll!(&mut reader) {
 			break reader;
 		}
 	};
 	// The group is pending before its reader takes it, once a refresh already lists its successor.
 	for _ in 0..100 {
-		assert!(futures::poll!(&mut run).is_pending());
+		assert!(futures_util::poll!(&mut run).is_pending());
 	}
 	let gate = archive.store.inner().stall_gets(&key(2, 0));
 	archive.object_v3("video", vec![heavy(2, &[60_000])], vec![]).await;
 	clock.advance(2 * REFRESH).unwrap();
 	for _ in 0..100 {
-		assert!(futures::poll!(&mut run).is_pending());
+		assert!(futures_util::poll!(&mut run).is_pending());
 	}
 	let mut taken = reader.next_group().await.unwrap().unwrap();
 	assert_eq!(taken.start, 1000);
@@ -576,8 +576,8 @@ async fn a_taken_newest_group_outlives_retention() {
 	};
 	let mut read = Box::pin(read);
 	let frames = loop {
-		assert!(futures::poll!(&mut run).is_pending());
-		if let Poll::Ready(frames) = futures::poll!(&mut read) {
+		assert!(futures_util::poll!(&mut run).is_pending());
+		if let Poll::Ready(frames) = futures_util::poll!(&mut read) {
 			break frames;
 		}
 		tokio::task::yield_now().await;
@@ -792,7 +792,7 @@ async fn relayed_reads_complete_in_any_order() {
 					Some(frames)
 				})
 			});
-			let read = futures::future::join_all(fetches).await;
+			let read = futures_util::future::join_all(fetches).await;
 			for (key, read) in keys.iter().zip(read) {
 				let read = read.unwrap_or_else(|_| panic!("seed {seed}: {key} of {keys:?} stalled"));
 				assert_eq!(read, held.contains(key).then_some(2), "seed {seed}: {key} of {keys:?}");

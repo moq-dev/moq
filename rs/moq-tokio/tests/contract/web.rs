@@ -14,7 +14,7 @@ use std::{
 };
 
 use bytes::{Buf, Bytes};
-use futures::{FutureExt, join};
+use futures_util::FutureExt;
 use kio::Waiter;
 use moq_net::transport::{
 	CloseKind, Error as _,
@@ -88,7 +88,7 @@ impl<S: Server> Dial<S> {
 	/// A fresh connection, as the peer and the server each hold it.
 	pub async fn connect(&self) -> (Connection, S::Conn) {
 		let connecting = self.endpoint.connect(&self.config, self.addr, "localhost").unwrap();
-		let (conn, accepted) = join!(connecting, self.server.accept());
+		let (conn, accepted) = futures_util::future::join(connecting, self.server.accept()).await;
 		(conn.unwrap(), accepted)
 	}
 
@@ -351,9 +351,10 @@ pub async fn the_handshake_keeps_only_streams_holding_credit<S: Server>(dial: Di
 pub async fn the_handshake_ends_with_the_connection<S: Server>(dial: Dial<S>) {
 	let (conn, accepted) = dial.connect().await;
 	let _qpack = open(&conn, QPACK_ENCODER).await;
-	let (request, ()) = join!(within("the handshake", S::handshake(accepted)), async {
+	let (request, ()) = futures_util::future::join(within("the handshake", S::handshake(accepted)), async {
 		conn.close(0u32.into(), "done");
-	});
+	})
+	.await;
 	assert!(request.is_err());
 }
 
@@ -369,7 +370,7 @@ pub async fn a_rejection_reaches_the_peer<S: Server>(dial: Dial<S>) {
 		peer.conn.close(0u32.into(), "refused");
 		response
 	};
-	let (rejected, response) = join!(reject, read);
+	let (rejected, response) = futures_util::future::join(reject, read).await;
 	rejected.unwrap();
 	assert_eq!(response.status, http::StatusCode::NOT_FOUND);
 }
@@ -472,9 +473,9 @@ pub async fn critical_streams_never_hold_the_window<S: Server>(dial: Dial<S>) {
 	let reading = async {
 		let mut high = accept_uni(&session).await;
 		high.set_priority(1);
-		join!(leased(&mut low, UNIT), leased(&mut high, UNIT))
+		futures_util::future::join(leased(&mut low, UNIT), leased(&mut high, UNIT)).await
 	};
-	let (_high, (low, high)) = join!(open(&peer.conn, &unit), reading);
+	let (_high, (low, high)) = futures_util::future::join(open(&peer.conn, &unit), reading).await;
 	let low = low.unwrap_err();
 	assert_eq!(low.close_kind(), CloseKind::Evicted, "{low:?}");
 	assert_eq!(high.unwrap().0, UNIT);
@@ -701,7 +702,7 @@ pub async fn a_gone_session_ends_after_the_grace<S: Server>(dial: Dial<S>) {
 	// One dial at a time, since the server accepts in arrival order.
 	let (reset, stopped) = (dial.session().await, dial.session().await);
 	// The code reaches the reader as a reset, and the writer as a stop.
-	join!(gone::<S>(reset, false), gone::<S>(stopped, true));
+	futures_util::future::join(gone::<S>(reset, false), gone::<S>(stopped, true)).await;
 }
 
 async fn gone<S: Server>((peer, session): (Peer, S::Session), stop: bool) {
@@ -735,7 +736,7 @@ async fn gone<S: Server>((peer, session): (Peer, S::Session), stop: bool) {
 		accept_uni(&session).await;
 		within("the session", session.closed()).await
 	};
-	let (ended, closed) = join!(within("the stream", ended), later);
+	let (ended, closed) = futures_util::future::join(within("the stream", ended), later).await;
 	assert!(matches!(ended, Some((0, _))), "{ended:?}");
 	assert!(matches!(closed.session_error(), Some((0, _))), "{closed:?}");
 	assert!(start.elapsed() >= GRACE);
@@ -756,7 +757,7 @@ pub async fn a_gone_session_waits_out_the_peers_grace<S: Server>(dial: Dial<S>) 
 			.await
 			.unwrap();
 	};
-	let (err, ()) = join!(within("the read", recv.read_chunk(1)), capsule);
+	let (err, ()) = futures_util::future::join(within("the read", recv.read_chunk(1)), capsule).await;
 	let err = err.unwrap_err();
 	assert_eq!(err.session_error(), Some((CODE, REASON.to_string())), "{err:?}");
 }

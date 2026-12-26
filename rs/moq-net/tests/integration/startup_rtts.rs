@@ -154,7 +154,7 @@ async fn join(relay: &origin::Producer, version: Version) -> Viewer {
 		(discovered, catalog, elapsed(), [catalog_track, media_track])
 	};
 	let ((pair, connected), (discovered, catalog, media, tracks)) =
-		kio::clock::timeout(TIMEOUT, async { futures::join!(connect, watch) })
+		kio::clock::timeout(TIMEOUT, async { futures_util::future::join(connect, watch).await })
 			.await
 			.expect("startup stalled");
 	Viewer {

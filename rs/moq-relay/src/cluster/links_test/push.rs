@@ -391,7 +391,7 @@ fn a_full_link_carries_what_the_listener_ranks_first() {
 				kio::clock::sleep(DELAY * 4).await;
 				drop(pushed);
 			};
-			let reads = futures::future::join_all(takers.iter_mut().map(|taken| async {
+			let reads = futures_util::future::join_all(takers.iter_mut().map(|taken| async {
 				// Each group by itself, so one that is stuck holds up no other.
 				let mut groups = Vec::new();
 				while let Ok(Some(mut group)) = taken.recv_group().await {
@@ -400,7 +400,7 @@ fn a_full_link_carries_what_the_listener_ranks_first() {
 						(whole(&mut group).await).ok().map(|_| kio::clock::now() - due)
 					}));
 				}
-				let took = futures::future::join_all(groups).await;
+				let took = futures_util::future::join_all(groups).await;
 				let came: Vec<Duration> = took.into_iter().filter_map(|took| took.unwrap()).collect();
 				let latest = came.iter().max().copied().unwrap_or_default();
 				(taken.offer().track.clone(), came.len() as u64, latest)

@@ -26,7 +26,7 @@ fn max_hops_caps_at_the_wire_bound() {
 }
 #[cfg(feature = "async")]
 use crate::test_tracing::count_drop_warnings;
-use futures::FutureExt;
+use futures_util::FutureExt;
 use std::sync::atomic::AtomicBool;
 
 fn origin(id: u64) -> Hop {
@@ -2504,7 +2504,8 @@ async fn a_pinned_request_resolves_its_identity_under_a_better_claim() {
 		request.serve(&source);
 		source
 	};
-	let (result, _source) = futures::join!(kio::clock::timeout(Duration::from_secs(1), pending), answer);
+	let (result, _source) =
+		futures_util::future::join(kio::clock::timeout(Duration::from_secs(1), pending), answer).await;
 	let resolved = result.expect("the pinned request never resolved").expect("resolves");
 	assert_eq!(resolved.info().identity, Some(pinned));
 }
@@ -2523,7 +2524,8 @@ async fn serve_through(
 		request.serve(&source);
 		source
 	};
-	let (result, _source) = futures::join!(kio::clock::timeout(Duration::from_secs(1), pending), answer);
+	let (result, _source) =
+		futures_util::future::join(kio::clock::timeout(Duration::from_secs(1), pending), answer).await;
 	result.expect("the request never resolved").expect("resolves")
 }
 
@@ -4730,7 +4732,7 @@ async fn takeover_keeps_the_open_group_head(dies_first: bool) {
 		drop(first.take());
 		// The reader sees its route die and stalls. Polled in place: yielding would let
 		// the front give up on a path with no route left before the replacement lands.
-		assert!(futures::FutureExt::now_or_never(subscription.recv_group()).is_none());
+		assert!(futures_util::FutureExt::now_or_never(subscription.recv_group()).is_none());
 		let track = resolved.track("log").unwrap();
 		joining = Some(kio::clock::sim::spawn(async move {
 			let mut joined = track.subscribe(None).await.unwrap();
@@ -5268,7 +5270,7 @@ async fn dynamic_exclusion_skips_routes_through_the_subscriber() {
 #[kio::test]
 #[cfg(feature = "async")]
 async fn announce_consumer_is_a_stream() {
-	use futures::StreamExt;
+	use futures_util::StreamExt;
 	let producer = origin(1).produce();
 	let server = producer.forward("live", RouteInfo::new()).unwrap();
 	let mut announced = producer.consume().routes();
@@ -7883,16 +7885,18 @@ async fn a_full_pool_host_withdraws_its_paths() {
 	let b = host("b", 11);
 
 	let mut follow = consumer.follow("pool/job-0", None).unwrap();
-	let (first, ()) = futures::join!(follow.available(), async {
+	let (first, ()) = futures_util::future::join(follow.available(), async {
 		queued(&a).await.serve(broadcast::Info::new().produce());
-	});
+	})
+	.await;
 	let first = first.unwrap().unwrap();
 	assert_eq!(first.info().identity, Some("a".parse().unwrap()));
 
 	drop(a);
-	let (second, ()) = futures::join!(follow.available(), async {
+	let (second, ()) = futures_util::future::join(follow.available(), async {
 		queued(&b).await.serve(broadcast::Info::new().produce());
-	});
+	})
+	.await;
 	let second = second.unwrap().unwrap();
 	assert_eq!(second.info().identity, Some("b".parse().unwrap()));
 	assert!(!second.is_clone(&first));
@@ -7921,9 +7925,10 @@ async fn a_follower_dropping_its_broadcast_waits_for_another_identity() {
 	let b = host("b", 11);
 
 	let mut follow = consumer.follow("pool/job-0", None).unwrap();
-	let (first, ()) = futures::join!(follow.available(), async {
+	let (first, ()) = futures_util::future::join(follow.available(), async {
 		queued(&a).await.serve(broadcast::Info::new().produce());
-	});
+	})
+	.await;
 	let first = first.unwrap().unwrap();
 	let weak = first.weak();
 	drop(first);
@@ -7943,9 +7948,10 @@ async fn a_follower_dropping_its_broadcast_waits_for_another_identity() {
 	}
 
 	drop(a);
-	let (second, ()) = futures::join!(follow.available(), async {
+	let (second, ()) = futures_util::future::join(follow.available(), async {
 		queued(&b).await.serve(broadcast::Info::new().produce());
-	});
+	})
+	.await;
 	assert_eq!(second.unwrap().unwrap().info().identity, Some("b".parse().unwrap()));
 }
 
@@ -9364,7 +9370,10 @@ async fn chained_front_drops_the_source_when_unused() {
 	group.finish().unwrap();
 	let fetch = edge_resolved.track("video").unwrap().fetch_group(2, None);
 	let mut fetch = std::pin::pin!(fetch);
-	assert!(futures::poll!(fetch.as_mut()).is_pending(), "fetch should re-splice");
+	assert!(
+		futures_util::poll!(fetch.as_mut()).is_pending(),
+		"fetch should re-splice"
+	);
 	kio::clock::timeout(Duration::from_secs(5), track.demand().until(|wanted| wanted))
 		.await
 		.expect("fetch should reach the leaf")
@@ -9608,7 +9617,7 @@ async fn a_route_that_keeps_cancelling_a_replay_ends_the_track() {
 		}
 		asked
 	};
-	let (ended, asked) = futures::join!(ended, serve);
+	let (ended, asked) = futures_util::future::join(ended, serve).await;
 	assert!(
 		matches!(ended, Err(Error::Stream(crate::StreamError::Cancel))),
 		"the track ends with the loss"

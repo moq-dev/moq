@@ -149,7 +149,7 @@ async fn a_lost_stream_is_presented_again() {
 	let writes = log.writes.lock().unwrap().clone();
 	assert_eq!(writes.windows(5).filter(|window| *window == b"token").count(), 3);
 	assert!(
-		futures::FutureExt::now_or_never(token.closed()).is_none(),
+		futures_util::FutureExt::now_or_never(token.closed()).is_none(),
 		"a lost stream ended the token"
 	);
 }
@@ -166,7 +166,7 @@ async fn a_locally_evicted_stream_is_presented_again() {
 	let writes = log.writes.lock().unwrap().clone();
 	assert!(writes.windows(5).filter(|window| *window == b"token").count() > 1);
 	assert!(
-		futures::FutureExt::now_or_never(token.closed()).is_none(),
+		futures_util::FutureExt::now_or_never(token.closed()).is_none(),
 		"an eviction ended the token"
 	);
 }
@@ -193,7 +193,7 @@ async fn a_lost_retry_is_presented_again() {
 
 	assert_eq!(log.bi_opens(), 4, "the setup token once, ours three times");
 	assert!(
-		futures::FutureExt::now_or_never(token.closed()).is_none(),
+		futures_util::FutureExt::now_or_never(token.closed()).is_none(),
 		"a lost retry ended the token"
 	);
 }
@@ -341,7 +341,7 @@ async fn accept_setup_does_not_wait_on_an_early_stream_header() {
 
 #[kio::test]
 async fn accept_setup_refuses_two_incomplete_setup_streams() {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 	let session =
 		crate::lite::test_transport::ScriptedSession::new(Vec::new()).with_incoming_unis(vec![vec![1], vec![1]]);
 	assert!(matches!(

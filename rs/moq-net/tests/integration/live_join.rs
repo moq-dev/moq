@@ -302,8 +302,11 @@ async fn a_join_on_an_idle_copy_opened_with_an_oldest_reader_reaches_back() {
 					let remote = chain.relay.consume().follow("live", None).unwrap().available().await;
 					let remote = remote.unwrap().expect("the broadcast resolves");
 					let track = remote.track("video").unwrap();
-					let (oldest, joined) =
-						futures::join!(track.subscribe(joining(None)), track.subscribe(joining(Some(REACH))));
+					let (oldest, joined) = futures_util::future::join(
+						track.subscribe(joining(None)),
+						track.subscribe(joining(Some(REACH))),
+					)
+					.await;
 					(oldest.unwrap().ordered(), joined.unwrap().ordered())
 				}
 				false => {

@@ -1680,7 +1680,7 @@ async fn check_marker(depth: Option<u8>) {
 	// use the highest PTS from before the read parked, not the last B-frame.
 	let mut group = subscriber.next_group().await.unwrap().unwrap();
 	let mut read = Box::pin(muxer.read(&mut group));
-	assert!(futures::poll!(&mut read).is_pending());
+	assert!(futures_util::poll!(&mut read).is_pending());
 	for us in [120_000, 120_000, 160_000] {
 		let mut marker = video_frame(us, false);
 		marker.payload = Default::default();

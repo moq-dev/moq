@@ -699,7 +699,7 @@ async fn direct_consume_closing_before_credit() {
 		let pair = connect_mock(options).await;
 		let direct = pair.client.consume_broadcast("live").unwrap();
 		let mut waiting = std::pin::pin!(direct.track("video").unwrap().subscribe(None));
-		assert!(futures::poll!(waiting.as_mut()).is_pending());
+		assert!(futures_util::poll!(waiting.as_mut()).is_pending());
 		kio::clock::sim::yield_now().await;
 		pair.client
 			.abort(moq_net::Error::Session(moq_net::SessionError::Cancel));
@@ -820,7 +820,7 @@ async fn a_lite07_burst_fills_the_grant() {
 	] {
 		let lite = Lite07::new(GRANT, burst, latency).await;
 		lite.append();
-		let results = futures::future::join_all((0..burst).map(|i| lite.first_group(i))).await;
+		let results = futures_util::future::join_all((0..burst).map(|i| lite.first_group(i))).await;
 		let served = results.iter().filter(|result| result.is_ok()).count();
 		assert_eq!(served, GRANT - 2, "burst of {burst} over {latency:?}");
 		for result in &results {

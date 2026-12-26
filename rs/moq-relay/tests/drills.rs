@@ -38,7 +38,7 @@
 use moq_net::frame::Frame;
 use std::time::Duration;
 
-use futures::{FutureExt, StreamExt};
+use futures_util::{FutureExt, StreamExt};
 
 use moq_relay::{Config, Relay};
 use moq_tokio::connection::Phase;
@@ -960,7 +960,8 @@ enum Outcome {
 
 /// The cross-relay reads and FETCHes in flight, each settling as its group number,
 /// outcome, and the subscription it went through.
-type Settling = futures::stream::FuturesUnordered<futures::future::LocalBoxFuture<'static, (u64, Outcome, u64)>>;
+type Settling =
+	futures_util::stream::FuturesUnordered<futures_util::future::LocalBoxFuture<'static, (u64, Outcome, u64)>>;
 
 /// One thing the cross-relay subscriber waits on.
 enum Step {

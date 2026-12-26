@@ -1,6 +1,6 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use futures::FutureExt;
+use futures_util::FutureExt;
 use tower::ServiceExt;
 
 use super::*;

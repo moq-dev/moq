@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::task::Poll;
 
-use futures::StreamExt;
-use futures::future::{Either, select};
+use futures_util::StreamExt;
+use futures_util::future::{Either, select};
 use moq_mux::codec::{aac, h264, h265};
 use moq_tokio::RedactedUrl;
 use retina::client::{

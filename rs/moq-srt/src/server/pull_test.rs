@@ -285,7 +285,7 @@ pub(super) async fn shared_port(network: &kuic::sim::udp::Network, addr: SocketA
 /// Accept every play of `live` from `consumer`, the nth caller under the nth rate, whichever order
 /// they arrive in: a caller names its own as its resource.
 async fn serve(mut server: Server, consumer: origin::Consumer, rates: Vec<Option<Limit>>) {
-	let mut plays = futures::stream::FuturesUnordered::new();
+	let mut plays = futures_util::stream::FuturesUnordered::new();
 	loop {
 		tokio::select! {
 			request = server.accept() => {

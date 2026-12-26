@@ -67,7 +67,7 @@ async fn check_master(state: Catalog) {
 		let rendition = broadcaster.rendition(Kind::Audio, "audio0").unwrap();
 		let mut master = std::pin::pin!(master_of(&broadcaster, None));
 		assert!(
-			futures::poll!(&mut master).is_pending(),
+			futures_util::poll!(&mut master).is_pending(),
 			"video alone answered the master"
 		);
 

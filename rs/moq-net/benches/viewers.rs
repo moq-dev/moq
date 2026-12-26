@@ -14,7 +14,7 @@
 
 use std::fmt;
 
-use futures::FutureExt;
+use futures_util::FutureExt;
 use moq_net::Timestamp;
 use moq_net::frame::Frame;
 

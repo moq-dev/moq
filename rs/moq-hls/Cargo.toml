@@ -26,8 +26,6 @@ server = ["async", "dep:axum", "dep:http-body"]
 # Only needed by the HTTP export server (gated by `server`).
 axum = { workspace = true, optional = true }
 bytes = { workspace = true }
-# Shares one segment fetch among the concurrent requests for it.
-futures = { workspace = true }
 hang = { workspace = true }
 http-body = { workspace = true, optional = true }
 humantime = { workspace = true }
@@ -46,12 +44,14 @@ serde_json = { workspace = true }
 # The fuzz harness's scratch directory (gated by `_fuzz`).
 tempfile = { workspace = true, optional = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["fs", "io-util", "rt"] }
 tracing = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }
+futures-channel = { workspace = true }
+futures-util = { workspace = true, features = ["async-await"] }
 # The clock a real-socket test moves by hand.
 kio = { path = "../kio", features = ["manual"] }
 klaw = { workspace = true }
@@ -73,7 +73,7 @@ object_store = { workspace = true }
 proptest = { workspace = true }
 swole = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["macros", "net", "process", "rt-multi-thread", "sync", "test-util", "time"] }
 tower = { version = "0.5", features = ["util"] }
 tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }

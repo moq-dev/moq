@@ -421,7 +421,7 @@ where
 {
 	type Response = Response;
 	type Error = S::Error;
-	type Future = futures::future::Either<S::Future, std::future::Ready<Result<Response, S::Error>>>;
+	type Future = futures_util::future::Either<S::Future, std::future::Ready<Result<Response, S::Error>>>;
 
 	fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
 		self.inner.poll_ready(cx)
@@ -429,9 +429,9 @@ where
 
 	fn call(&mut self, request: http::Request<B>) -> Self::Future {
 		if allows_request(&request, self.local) {
-			futures::future::Either::Left(self.inner.call(request))
+			futures_util::future::Either::Left(self.inner.call(request))
 		} else {
-			futures::future::Either::Right(std::future::ready(Ok(StatusCode::FORBIDDEN.into_response())))
+			futures_util::future::Either::Right(std::future::ready(Ok(StatusCode::FORBIDDEN.into_response())))
 		}
 	}
 }

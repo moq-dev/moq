@@ -24,7 +24,7 @@ fn task_set_runs_nested_work_without_a_runtime() {
 	});
 	drop(tasks);
 
-	futures::executor::block_on(task_set.run());
+	pollster::block_on(task_set.run());
 	assert_eq!(completed.load(Ordering::SeqCst), 2);
 }
 

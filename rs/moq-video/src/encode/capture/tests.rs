@@ -1123,7 +1123,7 @@ mod publish {
 		use thumbnail::Rotation;
 
 		assert_eq!(read(&mut catalog, None), (Rotation::R0, false));
-		assert!(futures::poll!(std::pin::pin!(reader.next())).is_pending());
+		assert!(futures_util::poll!(std::pin::pin!(reader.next())).is_pending());
 
 		catalog
 			.mutate(
@@ -1144,7 +1144,7 @@ mod publish {
 		assert_eq!(read(&mut catalog, Some(90)), (Rotation::R90, true));
 		// An upright camera is a turn too.
 		assert_eq!(read(&mut catalog, Some(0)), (Rotation::R0, true));
-		assert!(futures::poll!(std::pin::pin!(reader.next())).is_pending());
+		assert!(futures_util::poll!(std::pin::pin!(reader.next())).is_pending());
 	}
 
 	/// A flip moves the thumbnail to a fresh track mid-capture. Once the catalog has closed, the

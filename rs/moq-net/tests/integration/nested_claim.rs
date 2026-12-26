@@ -271,9 +271,9 @@ async fn nested_filing_survives(upper: Upper) {
 				assert_eq!(first(node, "room/a/b").await, "beneath", "{upper:?}: read {hop} away");
 			}
 		});
-		match futures::future::select(serve, read).await {
-			futures::future::Either::Left(_) => panic!("the claim closed"),
-			futures::future::Either::Right(_) => {}
+		match futures_util::future::select(serve, read).await {
+			futures_util::future::Either::Left(_) => panic!("the claim closed"),
+			futures_util::future::Either::Right(_) => {}
 		}
 	}
 	drop((above, beneath));

@@ -36,7 +36,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-futures = { workspace = true }
+futures-util = { workspace = true }
 json-patch = "6"
 klaw = { workspace = true }
 # Compile the generated wrappers used by the tests.

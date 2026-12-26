@@ -14121,11 +14121,14 @@ rec {
             optional = true;
           }
           {
-            name = "futures";
-            packageId = "futures";
+            name = "futures-util";
+            packageId = "futures-util";
             optional = true;
             usesDefaultFeatures = false;
-            features = [ "std" ];
+            features = [
+              "alloc"
+              "std"
+            ];
           }
           {
             name = "kio-macros";
@@ -14194,8 +14197,16 @@ rec {
         ];
         devDependencies = [
           {
-            name = "futures";
-            packageId = "futures";
+            name = "futures-channel";
+            packageId = "futures-channel";
+            usesDefaultFeatures = false;
+            features = [ "std" ];
+          }
+          {
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
+            features = [ "alloc" ];
           }
           {
             name = "kio";
@@ -14245,7 +14256,7 @@ rec {
           ];
           "sim" = [
             "async"
-            "dep:futures"
+            "dep:futures-util"
             "dep:serde"
             "dep:serde_json"
             "dep:tempfile"
@@ -15129,8 +15140,10 @@ rec {
         ];
         devDependencies = [
           {
-            name = "futures";
-            packageId = "futures";
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
+            features = [ "alloc" ];
           }
           {
             name = "kio";
@@ -16450,8 +16463,10 @@ rec {
             packageId = "bytes";
           }
           {
-            name = "futures";
-            packageId = "futures";
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
+            features = [ "alloc" ];
           }
           {
             name = "kio";
@@ -16519,6 +16534,15 @@ rec {
             ];
           }
           {
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
+            features = [
+              "alloc"
+              "async-await"
+            ];
+          }
+          {
             name = "kio";
             packageId = "kio";
             features = [ "manual" ];
@@ -16562,6 +16586,7 @@ rec {
             features = [
               "macros"
               "net"
+              "process"
               "rt"
               "sync"
               "test-util"
@@ -17227,7 +17252,12 @@ rec {
           {
             name = "tokio";
             packageId = "tokio";
-            features = [ "full" ];
+            features = [
+              "macros"
+              "rt"
+              "rt-multi-thread"
+              "signal"
+            ];
           }
           {
             name = "toml";
@@ -17363,7 +17393,13 @@ rec {
           {
             name = "tokio";
             packageId = "tokio";
-            features = [ "full" ];
+            features = [
+              "macros"
+              "rt"
+              "rt-multi-thread"
+              "signal"
+              "sync"
+            ];
           }
           {
             name = "tracing";
@@ -17446,8 +17482,13 @@ rec {
             packageId = "bytes";
           }
           {
-            name = "futures";
-            packageId = "futures";
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
+            features = [
+              "alloc"
+              "std"
+            ];
           }
           {
             name = "hang";
@@ -17611,7 +17652,16 @@ rec {
           {
             name = "tokio";
             packageId = "tokio";
-            features = [ "full" ];
+            features = [
+              "fs"
+              "io-std"
+              "io-util"
+              "macros"
+              "net"
+              "rt"
+              "rt-multi-thread"
+              "sync"
+            ];
           }
           {
             name = "tokio-util";
@@ -17675,6 +17725,15 @@ rec {
             packageId = "ctor";
           }
           {
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
+            features = [
+              "alloc"
+              "async-await"
+            ];
+          }
+          {
             name = "moq-msf";
             packageId = "moq-msf";
           }
@@ -17727,7 +17786,11 @@ rec {
           {
             name = "tokio";
             packageId = "tokio";
-            features = [ "test-util" ];
+            features = [
+              "process"
+              "test-util"
+              "time"
+            ];
           }
           {
             name = "tower";
@@ -17797,6 +17860,7 @@ rec {
             "dep:wgpu"
             "dep:winit"
             "dep:windows"
+            "tokio/signal"
           ];
           "pulseaudio" = [ "moq-audio/pulseaudio" ];
           "s3" = [
@@ -18273,7 +18337,12 @@ rec {
           {
             name = "tokio";
             packageId = "tokio";
-            features = [ "full" ];
+            features = [
+              "macros"
+              "rt"
+              "rt-multi-thread"
+              "sync"
+            ];
           }
           {
             name = "tracing";
@@ -18292,8 +18361,13 @@ rec {
         ];
         devDependencies = [
           {
-            name = "futures";
-            packageId = "futures";
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
+            features = [
+              "alloc"
+              "async-await"
+            ];
           }
           {
             name = "gstreamer-check";
@@ -18311,6 +18385,10 @@ rec {
             usesDefaultFeatures = false;
           }
           {
+            name = "pollster";
+            packageId = "pollster";
+          }
+          {
             name = "swole";
             packageId = "swole";
           }
@@ -18321,7 +18399,10 @@ rec {
           {
             name = "tokio";
             packageId = "tokio";
-            features = [ "test-util" ];
+            features = [
+              "net"
+              "test-util"
+            ];
           }
           {
             name = "tracing-subscriber";
@@ -18366,10 +18447,6 @@ rec {
           {
             name = "bytes";
             packageId = "bytes";
-          }
-          {
-            name = "futures";
-            packageId = "futures";
           }
           {
             name = "hang";
@@ -18452,7 +18529,11 @@ rec {
           {
             name = "tokio";
             packageId = "tokio";
-            features = [ "full" ];
+            features = [
+              "fs"
+              "io-util"
+              "rt"
+            ];
           }
           {
             name = "tracing";
@@ -18467,6 +18548,21 @@ rec {
           {
             name = "async-trait";
             packageId = "async-trait";
+          }
+          {
+            name = "futures-channel";
+            packageId = "futures-channel";
+            usesDefaultFeatures = false;
+            features = [ "std" ];
+          }
+          {
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
+            features = [
+              "alloc"
+              "async-await"
+            ];
           }
           {
             name = "kio";
@@ -18545,7 +18641,15 @@ rec {
           {
             name = "tokio";
             packageId = "tokio";
-            features = [ "test-util" ];
+            features = [
+              "macros"
+              "net"
+              "process"
+              "rt-multi-thread"
+              "sync"
+              "test-util"
+              "time"
+            ];
           }
           {
             name = "tower";
@@ -18607,8 +18711,10 @@ rec {
             packageId = "bytes";
           }
           {
-            name = "futures";
-            packageId = "futures";
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
+            features = [ "alloc" ];
           }
           {
             name = "hang";
@@ -18652,7 +18758,15 @@ rec {
           {
             name = "tokio";
             packageId = "tokio";
-            features = [ "full" ];
+            features = [
+              "fs"
+              "io-std"
+              "io-util"
+              "macros"
+              "process"
+              "rt"
+              "rt-multi-thread"
+            ];
           }
           {
             name = "url";
@@ -18718,8 +18832,10 @@ rec {
         ];
         devDependencies = [
           {
-            name = "futures";
-            packageId = "futures";
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
+            features = [ "alloc" ];
           }
           {
             name = "json-patch";
@@ -18957,8 +19073,13 @@ rec {
             target = { target, features }: ("macos" == target."os" or null);
           }
           {
-            name = "futures";
-            packageId = "futures";
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
+            features = [
+              "alloc"
+              "async-await"
+            ];
           }
           {
             name = "hang";
@@ -19028,6 +19149,10 @@ rec {
             ];
           }
           {
+            name = "pollster";
+            packageId = "pollster";
+          }
+          {
             name = "proptest";
             packageId = "proptest";
             usesDefaultFeatures = false;
@@ -19094,9 +19219,11 @@ rec {
             ];
           }
           {
-            name = "futures";
-            packageId = "futures";
+            name = "futures-util";
+            packageId = "futures-util";
             optional = true;
+            usesDefaultFeatures = false;
+            features = [ "alloc" ];
           }
           {
             name = "hashbrown";
@@ -19152,8 +19279,19 @@ rec {
         ];
         devDependencies = [
           {
-            name = "futures";
-            packageId = "futures";
+            name = "futures-channel";
+            packageId = "futures-channel";
+            usesDefaultFeatures = false;
+            features = [ "std" ];
+          }
+          {
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
+            features = [
+              "alloc"
+              "async-await"
+            ];
           }
           {
             name = "kio";
@@ -19184,6 +19322,10 @@ rec {
               "_relay"
               "test-support"
             ];
+          }
+          {
+            name = "pollster";
+            packageId = "pollster";
           }
           {
             name = "proptest";
@@ -19231,7 +19373,7 @@ rec {
           ];
           "_web" = [ "async" ];
           "async" = [
-            "dep:futures"
+            "dep:futures-util"
             "dep:slab"
             "kio/async"
             "kio/runtime"
@@ -19272,8 +19414,16 @@ rec {
             packageId = "bytes";
           }
           {
-            name = "futures";
-            packageId = "futures";
+            name = "futures-channel";
+            packageId = "futures-channel";
+            usesDefaultFeatures = false;
+            features = [ "std" ];
+          }
+          {
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
+            features = [ "alloc" ];
           }
           {
             name = "hang";
@@ -19380,8 +19530,19 @@ rec {
             packageId = "bytesize";
           }
           {
-            name = "futures";
-            packageId = "futures";
+            name = "futures-channel";
+            packageId = "futures-channel";
+            usesDefaultFeatures = false;
+            features = [ "std" ];
+          }
+          {
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
+            features = [
+              "alloc"
+              "std"
+            ];
           }
           {
             name = "hex";
@@ -19551,7 +19712,17 @@ rec {
           {
             name = "tokio";
             packageId = "tokio";
-            features = [ "full" ];
+            features = [
+              "io-util"
+              "macros"
+              "net"
+              "process"
+              "rt"
+              "rt-multi-thread"
+              "signal"
+              "sync"
+              "time"
+            ];
           }
           {
             name = "tokio-rustls";
@@ -19600,6 +19771,15 @@ rec {
           }
         ];
         devDependencies = [
+          {
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
+            features = [
+              "alloc"
+              "async-await"
+            ];
+          }
           {
             name = "h2";
             packageId = "h2";
@@ -19678,6 +19858,10 @@ rec {
           {
             name = "pem";
             packageId = "pem";
+          }
+          {
+            name = "pollster";
+            packageId = "pollster";
           }
           {
             name = "proptest";
@@ -19770,8 +19954,10 @@ rec {
             packageId = "bytes";
           }
           {
-            name = "futures";
-            packageId = "futures";
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
+            features = [ "alloc" ];
           }
           {
             name = "hang";
@@ -19845,6 +20031,21 @@ rec {
         ];
         devDependencies = [
           {
+            name = "futures-channel";
+            packageId = "futures-channel";
+            usesDefaultFeatures = false;
+            features = [ "std" ];
+          }
+          {
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
+            features = [
+              "alloc"
+              "async-await"
+            ];
+          }
+          {
             name = "kio";
             packageId = "kio";
             features = [ "sim" ];
@@ -19909,8 +20110,10 @@ rec {
             optional = true;
           }
           {
-            name = "futures";
-            packageId = "futures";
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
+            features = [ "alloc" ];
           }
           {
             name = "hang";
@@ -19998,8 +20201,13 @@ rec {
             name = "tokio";
             packageId = "tokio";
             features = [
-              "full"
+              "io-util"
+              "macros"
+              "net"
+              "rt"
+              "sync"
               "test-util"
+              "time"
             ];
           }
           {
@@ -20154,8 +20362,10 @@ rec {
             packageId = "bytes";
           }
           {
-            name = "futures";
-            packageId = "futures";
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
+            features = [ "alloc" ];
           }
           {
             name = "hang";
@@ -20208,7 +20418,12 @@ rec {
           {
             name = "tokio";
             packageId = "tokio";
-            features = [ "full" ];
+            features = [
+              "macros"
+              "net"
+              "rt"
+              "sync"
+            ];
           }
           {
             name = "tracing";
@@ -20216,6 +20431,15 @@ rec {
           }
         ];
         devDependencies = [
+          {
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
+            features = [
+              "alloc"
+              "async-await"
+            ];
+          }
           {
             name = "hang";
             packageId = "hang";
@@ -20288,6 +20512,18 @@ rec {
           {
             name = "swole";
             packageId = "swole";
+          }
+          {
+            name = "tokio";
+            packageId = "tokio";
+            features = [
+              "io-std"
+              "io-util"
+              "process"
+              "rt-multi-thread"
+              "test-util"
+              "time"
+            ];
           }
           {
             name = "tracing-subscriber";
@@ -20377,8 +20613,13 @@ rec {
         ];
         devDependencies = [
           {
-            name = "futures";
-            packageId = "futures";
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
+            features = [
+              "alloc"
+              "async-await"
+            ];
           }
           {
             name = "moq-json";
@@ -20453,8 +20694,20 @@ rec {
             packageId = "dns-lookup";
           }
           {
-            name = "futures";
-            packageId = "futures";
+            name = "futures-channel";
+            packageId = "futures-channel";
+            optional = true;
+            usesDefaultFeatures = false;
+            features = [ "std" ];
+          }
+          {
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
+            features = [
+              "alloc"
+              "std"
+            ];
           }
           {
             name = "hex";
@@ -20599,7 +20852,15 @@ rec {
           {
             name = "tokio";
             packageId = "tokio";
-            features = [ "full" ];
+            features = [
+              "io-util"
+              "macros"
+              "net"
+              "rt"
+              "rt-multi-thread"
+              "sync"
+              "time"
+            ];
           }
           {
             name = "tokio-rustls";
@@ -20659,6 +20920,15 @@ rec {
             packageId = "flume";
           }
           {
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
+            features = [
+              "alloc"
+              "async-await"
+            ];
+          }
+          {
             name = "kio";
             packageId = "kio";
             features = [
@@ -20705,6 +20975,10 @@ rec {
             packageId = "pem";
           }
           {
+            name = "pollster";
+            packageId = "pollster";
+          }
+          {
             name = "rcgen";
             packageId = "rcgen";
             usesDefaultFeatures = false;
@@ -20748,7 +21022,11 @@ rec {
           {
             name = "tokio";
             packageId = "tokio";
-            features = [ "test-util" ];
+            features = [
+              "fs"
+              "process"
+              "test-util"
+            ];
           }
           {
             name = "tokio-rustls";
@@ -20785,8 +21063,10 @@ rec {
           "jemalloc" = [
             "dep:tikv-jemallocator"
             "dep:tikv-jemalloc-ctl"
+            "tokio/signal"
           ];
           "test-support" = [
+            "dep:futures-channel"
             "_manual"
             "kio/sim"
             "kuic/sim"
@@ -20882,8 +21162,13 @@ rec {
             packageId = "anyhow";
           }
           {
-            name = "futures";
-            packageId = "futures";
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
+            features = [
+              "alloc"
+              "async-await"
+            ];
           }
           {
             name = "kio";
@@ -20920,8 +21205,12 @@ rec {
             name = "tokio";
             packageId = "tokio";
             features = [
-              "full"
+              "macros"
+              "rt"
+              "rt-multi-thread"
+              "sync"
               "test-util"
+              "time"
             ];
           }
           {
@@ -21102,9 +21391,14 @@ rec {
             packageId = "bytes";
           }
           {
-            name = "futures";
-            packageId = "futures";
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
             target = { target, features }: ("linux" == target."os" or null);
+            features = [
+              "alloc"
+              "async-await"
+            ];
           }
           {
             name = "io-uring";
@@ -21811,8 +22105,13 @@ rec {
             packageId = "ash";
           }
           {
-            name = "futures";
-            packageId = "futures";
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
+            features = [
+              "alloc"
+              "async-await"
+            ];
           }
           {
             name = "kio";
@@ -21965,8 +22264,10 @@ rec {
             packageId = "anyhow";
           }
           {
-            name = "futures";
-            packageId = "futures";
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
+            features = [ "alloc" ];
           }
           {
             name = "hang";
@@ -22190,7 +22491,12 @@ rec {
           {
             name = "tokio";
             packageId = "tokio";
-            features = [ "full" ];
+            features = [
+              "macros"
+              "net"
+              "rt"
+              "sync"
+            ];
           }
           {
             name = "tracing";
@@ -22220,8 +22526,10 @@ rec {
         ];
         devDependencies = [
           {
-            name = "futures";
-            packageId = "futures";
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
+            features = [ "alloc" ];
           }
           {
             name = "kio";
@@ -22295,7 +22603,12 @@ rec {
           {
             name = "tokio";
             packageId = "tokio";
-            features = [ "test-util" ];
+            features = [
+              "process"
+              "rt-multi-thread"
+              "test-util"
+              "time"
+            ];
           }
           {
             name = "tracing-test";
@@ -41918,9 +42231,14 @@ rec {
             packageId = "bytes";
           }
           {
-            name = "futures";
-            packageId = "futures";
+            name = "futures-util";
+            packageId = "futures-util";
             optional = true;
+            usesDefaultFeatures = false;
+            features = [
+              "alloc"
+              "sink"
+            ];
           }
           {
             name = "kio";
@@ -42008,6 +42326,21 @@ rec {
             packageId = "anyhow";
           }
           {
+            name = "futures-channel";
+            packageId = "futures-channel";
+            usesDefaultFeatures = false;
+            features = [ "std" ];
+          }
+          {
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
+            features = [
+              "alloc"
+              "async-await"
+            ];
+          }
+          {
             name = "kio";
             packageId = "kio";
             features = [ "sim" ];
@@ -42046,8 +42379,14 @@ rec {
             name = "tokio";
             packageId = "tokio";
             features = [
-              "full"
+              "io-util"
+              "macros"
+              "net"
+              "rt"
+              "rt-multi-thread"
+              "sync"
               "test-util"
+              "time"
             ];
           }
           {
@@ -42069,7 +42408,7 @@ rec {
           "native" = [
             "kio/runtime"
             "moq-crypto/provider"
-            "dep:futures"
+            "dep:futures-util"
             "dep:libc"
             "dep:moq-crypto"
             "dep:rustls"
@@ -50293,7 +50632,6 @@ rec {
           "bytes"
           "default"
           "fs"
-          "full"
           "io-std"
           "io-util"
           "libc"
@@ -60101,10 +60439,6 @@ rec {
             features = [ "tokio" ];
           }
           {
-            name = "futures";
-            packageId = "futures";
-          }
-          {
             name = "futures-channel";
             packageId = "futures-channel";
             features = [ "sink" ];
@@ -60135,28 +60469,6 @@ rec {
             name = "futures-task";
             packageId = "futures-task";
             usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "aarch64-apple-darwin");
-            features = [ "std" ];
-          }
-          {
-            name = "futures-task";
-            packageId = "futures-task";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-            features = [ "std" ];
-          }
-          {
-            name = "futures-task";
-            packageId = "futures-task";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
-            features = [ "std" ];
-          }
-          {
-            name = "futures-task";
-            packageId = "futures-task";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
             features = [ "std" ];
           }
           {
@@ -61050,7 +61362,14 @@ rec {
             name = "tokio";
             packageId = "tokio";
             features = [
-              "full"
+              "fs"
+              "io-std"
+              "io-util"
+              "macros"
+              "net"
+              "process"
+              "rt-multi-thread"
+              "signal"
               "test-util"
             ];
           }
@@ -61688,10 +62007,6 @@ rec {
             features = [ "tokio" ];
           }
           {
-            name = "futures";
-            packageId = "futures";
-          }
-          {
             name = "futures-channel";
             packageId = "futures-channel";
             features = [ "sink" ];
@@ -61722,28 +62037,6 @@ rec {
             name = "futures-task";
             packageId = "futures-task";
             usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "aarch64-apple-darwin");
-            features = [ "std" ];
-          }
-          {
-            name = "futures-task";
-            packageId = "futures-task";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-            features = [ "std" ];
-          }
-          {
-            name = "futures-task";
-            packageId = "futures-task";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
-            features = [ "std" ];
-          }
-          {
-            name = "futures-task";
-            packageId = "futures-task";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
             features = [ "std" ];
           }
           {
@@ -62645,7 +62938,14 @@ rec {
             name = "tokio";
             packageId = "tokio";
             features = [
-              "full"
+              "fs"
+              "io-std"
+              "io-util"
+              "macros"
+              "net"
+              "process"
+              "rt-multi-thread"
+              "signal"
               "test-util"
             ];
           }

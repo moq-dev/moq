@@ -486,7 +486,7 @@ async fn quic_client_close_drains_finished_track() {
 
 		// The token must cover data still in flight after the reconnect task has stopped.
 		let mut close = Box::pin(connection.close());
-		assert!(futures::FutureExt::now_or_never(close.as_mut()).is_none());
+		assert!(futures_util::FutureExt::now_or_never(close.as_mut()).is_none());
 		closing.send(()).unwrap();
 		close.await.expect("the close drains");
 		client.close().await;

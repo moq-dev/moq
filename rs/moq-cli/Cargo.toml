@@ -58,7 +58,7 @@ transcode = ["dep:moq-transcode"]
 # speaker. `play --output-video`/`--output-audio` write files without it. Off by default
 # because it pulls both graphics and audio device stacks into a binary that may only be
 # routing containers or serving gateways.
-play = ["moq-video/render", "moq-audio/playback", "moq-watch/speaker", "dep:pollster", "dep:wgpu", "dep:winit", "dep:windows"]
+play = ["moq-video/render", "moq-audio/playback", "moq-watch/speaker", "dep:pollster", "dep:wgpu", "dep:winit", "dep:windows", "tokio/signal"]
 # Codec backends for `import capture`, `import raw`, `play`, and transcoding. H.264
 # decoding falls back to pure-Rust `kodecs-h264` by default; software H.264 encoding is
 # opt-in via `openh264` (faster) or `kodecs-h264-encode` (pure Rust).
@@ -85,7 +85,7 @@ anyhow = { workspace = true, features = ["backtrace"] }
 axum = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
-futures = { workspace = true }
+futures-util = { workspace = true, features = ["std"] }
 hang = { workspace = true, features = ["async"] }
 humantime = { workspace = true }
 kio = { workspace = true, features = ["runtime"] }
@@ -123,7 +123,7 @@ same-file = "1.0.6"
 serde = { workspace = true }
 serde_json = { workspace = true }
 terminal_size = "0.4.4"
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "rt", "rt-multi-thread", "sync"] }
 # Tells a recording to finish its file on the first shutdown signal.
 tokio-util = { workspace = true }
 toml = { workspace = true }
@@ -146,6 +146,7 @@ sd-notify = { workspace = true }
 [dev-dependencies]
 # Runs the test binary as `moq` when a process test spawns it (`src/integration`).
 ctor = "1.0.14"
+futures-util = { workspace = true, features = ["async-await"] }
 # Publishes an MSF-only catalog for `export hls --catalog-format msf`.
 moq-msf = { path = "../moq-msf" }
 # `test_relay` stands up a real relay for the `fetch` and `announced` tests to read through.
@@ -167,7 +168,7 @@ tempfile = { workspace = true }
 test-env = { path = "../test-env" }
 # `test-util` enables `tokio::time::pause` so the TS round-trip test simulates the
 # exporter drain timeouts instantly instead of waiting on the wall clock.
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["process", "test-util", "time"] }
 # Drives the HLS and WebRTC listeners' routers without a socket.
 tower = { version = "0.5", features = ["util"] }
 # Prints the relay and client logs of a failed `integration::identities` test.

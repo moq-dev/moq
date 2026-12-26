@@ -1103,7 +1103,7 @@ where
 			.position(|(.., attempt)| *attempt == Attempt::Opening)
 			.unwrap_or(bound.len())
 	};
-	let mut attempts = futures::stream::FuturesUnordered::new();
+	let mut attempts = futures_util::stream::FuturesUnordered::new();
 	loop {
 		// Start the best candidate whose broadcast answered, if it ranks above every attempt
 		// opening; any ranked above it are still pending.
@@ -1136,7 +1136,7 @@ where
 			};
 		}
 		let finished = tokio::select! {
-			Some(finished) = futures::StreamExt::next(&mut attempts), if !attempts.is_empty() => Some(finished),
+			Some(finished) = futures_util::StreamExt::next(&mut attempts), if !attempts.is_empty() => Some(finished),
 			// A better rendition's broadcast landed, so it opens beside any attempt under way.
 			() = kio::wait(|waiter| poll_any(
 				bound[..above]

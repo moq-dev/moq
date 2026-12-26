@@ -339,7 +339,7 @@ async fn a_cursor_never_sees_a_rate_change_half_done() {
 		let probing = sessions.probe().await;
 		let mut follow = std::pin::pin!(pipeline.follow(&snapshot));
 		assert!(
-			futures::poll!(&mut follow).is_pending(),
+			futures_util::poll!(&mut follow).is_pending(),
 			"the new shapes probe an encoder"
 		);
 		assert_eq!(drain(&mut cursor), [], "nothing moves before the snapshot commits");
@@ -363,7 +363,7 @@ async fn a_cursor_never_sees_a_rate_change_half_done() {
 		let _probing = sessions.probe().await;
 		let mut follow = std::pin::pin!(pipeline.follow(&snapshot));
 		assert!(
-			futures::poll!(&mut follow).is_pending(),
+			futures_util::poll!(&mut follow).is_pending(),
 			"the new shapes probe an encoder"
 		);
 	}

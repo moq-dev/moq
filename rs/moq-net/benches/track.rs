@@ -879,7 +879,7 @@ struct Fired {
 	queue: Arc<std::sync::Mutex<Vec<usize>>>,
 }
 
-impl futures::task::ArcWake for Fired {
+impl futures_util::task::ArcWake for Fired {
 	fn wake_by_ref(fired: &Arc<Self>) {
 		fired.queue.lock().unwrap().push(fired.index);
 	}
@@ -903,7 +903,7 @@ impl FanoutFrame {
 					index,
 					queue: queue.clone(),
 				});
-				kio::Waiter::new(futures::task::waker(fired))
+				kio::Waiter::new(futures_util::task::waker(fired))
 			})
 			.collect();
 		Self {

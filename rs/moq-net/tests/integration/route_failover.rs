@@ -23,7 +23,7 @@ use moq_net::frame::Frame;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use futures::channel::mpsc;
+use futures_channel::mpsc;
 use moq_net::{Error, Prefixes, Timestamp, group, origin, stats, track};
 use support::Kind;
 use support::harness::{MockConnectOptions, MockPair, connect_mock, peer_with_latency};
@@ -585,7 +585,7 @@ async fn a_narrower_next_hop_fails_over_to_a_wider_route() {
 		}
 	}
 	let run = async |feeds: &mut Vec<Feed>, count| {
-		futures::future::join_all(feeds.iter_mut().map(|feed| feed.run(count))).await;
+		futures_util::future::join_all(feeds.iter_mut().map(|feed| feed.run(count))).await;
 	};
 	run(&mut feeds, MOVE).await;
 	let before = links.sent();
@@ -1075,7 +1075,7 @@ async fn a_request_into_a_routing_loop_follows_the_routes_out() {
 	let mut feeds = [Feed::new(video, start, STEP), Feed::new(audio, start, STEP)];
 	let run = async |feeds: &mut [Feed; 2], count| {
 		let [video, audio] = feeds;
-		futures::join!(video.run(count), audio.run(count));
+		futures_util::future::join(video.run(count), audio.run(count)).await;
 	};
 	let mut readers = Vec::new();
 	for (name, node) in [("A", &a), ("B", &b)] {
@@ -1091,7 +1091,7 @@ async fn a_request_into_a_routing_loop_follows_the_routes_out() {
 		let at_b = reader_of(&b, "live", "audio", start).await;
 		[("A", 1, at_a), ("B", 1, at_b)]
 	};
-	let (asked, ()) = futures::join!(asked, run(&mut feeds, MOVE));
+	let (asked, ()) = futures_util::future::join(asked, run(&mut feeds, MOVE)).await;
 	readers.extend(asked);
 	kio::clock::sleep(Duration::from_secs(1)).await;
 
@@ -1171,7 +1171,7 @@ async fn a_name_announced_back_over_moq_transport_waits_without_retrying() {
 	let looped = r.consume().request("live", None).await.unwrap();
 	let mut looped = looped.track("video").unwrap().subscribe(None);
 	let run = async |feeds: &mut Vec<Feed>, count| {
-		futures::future::join_all(feeds.iter_mut().map(|feed| feed.run(count))).await;
+		futures_util::future::join_all(feeds.iter_mut().map(|feed| feed.run(count))).await;
 	};
 	run(&mut feeds, MOVE).await;
 	let (control, subscriptions) = (links.control(), links.subscriptions());

@@ -1,5 +1,5 @@
 pub(crate) use crate::test_support::fmp4_import::*;
-use futures::FutureExt;
+use futures_util::FutureExt;
 use hang::catalog::Container;
 use mp4_atom::{Atom, Decode, Encode};
 

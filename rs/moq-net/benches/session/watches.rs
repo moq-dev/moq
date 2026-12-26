@@ -146,7 +146,7 @@ async fn stagger(room: &mut Watches) {
 			assert!(scope.request("", None).await.is_err());
 			Some(elapsed())
 		};
-		let readers = futures::future::join_all(watches.iter_mut().map(|watch| async {
+		let readers = futures_util::future::join_all(watches.iter_mut().map(|watch| async {
 			let claim = if matches!(case.shape, Shape::Live) {
 				let event = kio::wait(|w| watch.poll_next(w)).await.unwrap();
 				assert_eq!(event.kind, origin::RouteKind::Start);
@@ -158,7 +158,7 @@ async fn stagger(room: &mut Watches) {
 			assert!(!watch.is_closed());
 			(claim, elapsed())
 		}));
-		let (times, missing) = futures::future::join(readers, miss).await;
+		let (times, missing) = futures_util::future::join(readers, miss).await;
 		if report {
 			eprintln!("{case} index={i} claim_sync_ms={times:?} miss_ms={missing:?}");
 		}
@@ -168,7 +168,11 @@ async fn stagger(room: &mut Watches) {
 		}
 		watches
 	});
-	room.watches = futures::future::join_all(groups).await.into_iter().flatten().collect();
+	room.watches = futures_util::future::join_all(groups)
+		.await
+		.into_iter()
+		.flatten()
+		.collect();
 	if report {
 		let streams: Vec<_> = [&room.pair.client_transport, &room.pair.server_transport]
 			.into_iter()

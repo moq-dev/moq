@@ -152,7 +152,7 @@ async fn answer(stream: &mut PeerStream) {
 async fn quiet(stream: &mut PeerStream) {
 	settle().await;
 	assert!(
-		futures::poll!(std::pin::pin!(stream.reader.varint_maybe())).is_pending(),
+		futures_util::poll!(std::pin::pin!(stream.reader.varint_maybe())).is_pending(),
 		"the relay sent another message"
 	);
 }
@@ -479,7 +479,7 @@ async fn superseded_fill_headers_cannot_claim_the_new_request() {
 	let mut early = header(old.request_id).await;
 	let mut receiving = relay.probe.clone();
 	let mut early = std::pin::pin!(receiving.recv_fill(&mut early));
-	assert!(futures::poll!(early.as_mut()).is_pending());
+	assert!(futures_util::poll!(early.as_mut()).is_pending());
 	stream
 		.writer
 		.encode_message(&ietf::RequestOk {

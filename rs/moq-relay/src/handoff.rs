@@ -213,7 +213,7 @@ mod imp {
 	use std::sync::Arc;
 
 	use anyhow::Context;
-	use futures::{FutureExt as _, future::BoxFuture};
+	use futures_util::{FutureExt as _, future::BoxFuture};
 	use kuic_sock::shard;
 	use tokio::io::Interest;
 	use tokio::net::UnixStream;
@@ -1019,7 +1019,10 @@ mod imp {
 			match *self {}
 		}
 
-		pub(crate) fn took(&mut self, _shutdown: crate::shutdown::Observer) -> futures::future::BoxFuture<'static, ()> {
+		pub(crate) fn took(
+			&mut self,
+			_shutdown: crate::shutdown::Observer,
+		) -> futures_util::future::BoxFuture<'static, ()> {
 			match *self {}
 		}
 

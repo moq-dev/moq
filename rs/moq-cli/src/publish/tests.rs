@@ -1111,7 +1111,7 @@ async fn imported(format: &PublishFormat, input: &[u8], stop: bool) -> Vec<Vec<b
 	let (mut stdin, reader) = tokio::io::duplex(input.len());
 	stdin.write_all(input).await.unwrap();
 	let mut import = std::pin::pin!(decode(decoder, catalog, reader, publication));
-	assert!(futures::poll!(&mut import).is_pending(), "ended with stdin open");
+	assert!(futures_util::poll!(&mut import).is_pending(), "ended with stdin open");
 
 	let catalog = catalogs.next().await.unwrap().expect("a catalog").value;
 	let names = (catalog.video.renditions.into_keys())
@@ -1223,7 +1223,7 @@ async fn stopping_before_any_track_is_clean_and_unannounced() {
 		let (mut stdin, reader) = tokio::io::duplex(input.len().max(1));
 		stdin.write_all(input).await.unwrap();
 		let mut import = std::pin::pin!(decode(decoder, catalog, reader, publication));
-		assert!(futures::poll!(&mut import).is_pending(), "{name}");
+		assert!(futures_util::poll!(&mut import).is_pending(), "{name}");
 		stop.stop();
 		import.await.unwrap();
 		let event = kio::clock::timeout(Duration::from_millis(50), announced.next()).await;

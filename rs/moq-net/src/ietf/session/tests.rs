@@ -55,17 +55,17 @@ async fn announce_interest_waits_for_credit() {
 		})
 		.unwrap();
 		let mut driver = std::pin::pin!(driver);
-		assert!(futures::poll!(driver.as_mut()).is_pending(), "{version}");
+		assert!(futures_util::poll!(driver.as_mut()).is_pending(), "{version}");
 		kio::clock::sleep(std::time::Duration::from_secs(20)).await;
 		assert!(
-			futures::poll!(driver.as_mut()).is_pending(),
+			futures_util::poll!(driver.as_mut()).is_pending(),
 			"{version}: waiting for credit ended the session"
 		);
 		let opened = log.bi_opens();
 		assert!(log.closes().is_empty());
 
 		scripted.grant_credit();
-		let _ = futures::poll!(driver.as_mut());
+		let _ = futures_util::poll!(driver.as_mut());
 		assert!(log.bi_opens() > opened, "{version}: interest opens once credit returns");
 	}
 }
@@ -1067,12 +1067,12 @@ async fn a_silent_bidi_does_not_hold_up_the_next() {
 		let subscribed = Box::pin(async { while track.subscription_changed().await.unwrap().is_none() {} });
 		let result = kio::clock::timeout(
 			std::time::Duration::from_secs(10),
-			futures::future::select(driver, subscribed),
+			futures_util::future::select(driver, subscribed),
 		)
 		.await
 		.expect("SUBSCRIBE behind the stalled header was never dispatched");
 		assert!(
-			matches!(result, futures::future::Either::Right(_)),
+			matches!(result, futures_util::future::Either::Right(_)),
 			"session ended before SUBSCRIBE"
 		);
 	}

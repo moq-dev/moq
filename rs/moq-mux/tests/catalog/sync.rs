@@ -591,7 +591,7 @@ async fn a_dropped_change_wait_keeps_the_move() {
 	let seen = reader.schedule();
 	{
 		let mut wait = std::pin::pin!(reader.changed(seen));
-		assert!(futures::poll!(wait.as_mut()).is_pending());
+		assert!(futures_util::poll!(wait.as_mut()).is_pending());
 	}
 
 	assert!(video.set_delay(Delay {
@@ -607,7 +607,7 @@ async fn a_dropped_change_wait_keeps_the_move() {
 /// and presents at the new due time instead of the one it slept on.
 #[kio::test]
 async fn a_presenter_reschedules_when_the_delay_moves() {
-	use futures::future::{Either, select};
+	use futures_util::future::{Either, select};
 
 	let clock = Producer::new(Duration::from_millis(500));
 	let reader = clock.consume();
@@ -634,7 +634,7 @@ async fn a_presenter_reschedules_when_the_delay_moves() {
 			extra: Duration::ZERO
 		}));
 	};
-	let (presented, ()) = futures::join!(present, lower);
+	let (presented, ()) = futures_util::future::join(present, lower).await;
 	assert_eq!(presented, start.saturating_add(Duration::from_millis(200)));
 }
 

@@ -178,7 +178,7 @@ async fn serve(network: &Network, version: Version, seed: u64) -> Arrivals {
 		spawn(driver);
 		session
 	};
-	let (_server_session, _client_session) = futures::join!(accept, connect);
+	let (_server_session, _client_session) = futures_util::future::join(accept, connect).await;
 
 	let consumer = viewer.consume();
 	let remote = consumer.request("live", None).await.unwrap();
@@ -223,7 +223,7 @@ async fn serve(network: &Network, version: Version, seed: u64) -> Arrivals {
 		}
 		arrivals
 	};
-	let ((), mut arrivals) = futures::join!(publish, read);
+	let ((), mut arrivals) = futures_util::future::join(publish, read).await;
 	arrivals.sort_by_key(|&(sequence, _)| sequence);
 	arrivals
 }
@@ -340,7 +340,7 @@ async fn probing_pair(
 		spawn(driver);
 		session
 	};
-	futures::join!(accept, connect)
+	futures_util::future::join(accept, connect).await
 }
 
 /// Both sides of an idle session stay live, turn stale within [`STALE`] once the path
@@ -424,7 +424,7 @@ fn webtransport_idle_timeout() {
 				.await
 				.unwrap()
 		};
-		let (server, client) = futures::join!(accept, connect);
+		let (server, client) = futures_util::future::join(accept, connect).await;
 
 		collapse(&network);
 		for session in [client, server] {
@@ -527,7 +527,7 @@ fn mixed_udp_replay() {
 			assert_eq!(totals.queue_drops, 0);
 			let connect = dialer.connect(&client, listener.local_addr(), "localhost").unwrap();
 			let accept = async { listener.accept().await.unwrap().accept().unwrap().await.unwrap() };
-			let (sender, _receiver) = futures::join!(connect, accept);
+			let (sender, _receiver) = futures_util::future::join(connect, accept).await;
 			let _sender = sender.unwrap();
 			assert!(udp.totals().wire_bytes > 16);
 			a.send(SERVER, None, &[0x80]);

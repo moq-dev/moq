@@ -53,7 +53,7 @@ impl<B> Service<Request<B>> for Respond {
 	}
 	fn call(&mut self, request: Request<B>) -> Self::Future {
 		let body = if request.uri().path() == "/held" {
-			Body::from_stream(futures::stream::pending::<Result<bytes::Bytes, Infallible>>())
+			Body::from_stream(futures_util::stream::pending::<Result<bytes::Bytes, Infallible>>())
 		} else {
 			Body::empty()
 		};

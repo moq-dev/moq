@@ -1,7 +1,7 @@
 use std::net::Ipv4Addr;
 
-use futures::FutureExt;
-use futures::channel::oneshot;
+use futures_channel::oneshot;
+use futures_util::FutureExt;
 use rand::RngExt;
 
 use super::*;

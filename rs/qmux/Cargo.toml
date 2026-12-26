@@ -18,7 +18,7 @@ default = ["native"]
 native = [
     "kio/runtime",
     "moq-crypto/provider",
-    "dep:futures",
+    "dep:futures-util",
     "dep:libc",
     "dep:moq-crypto",
     "dep:rustls",
@@ -34,7 +34,7 @@ _fuzz = ["native", "kio/sim", "tokio/io-util"]
 
 [dependencies]
 bytes = { workspace = true }
-futures = { workspace = true, optional = true }
+futures-util = { workspace = true, features = ["sink"], optional = true }
 kio = { workspace = true }
 # The stream state machine, shared with QUIC. `mux` drives it over a reliable transport.
 kuic = { workspace = true }
@@ -59,6 +59,8 @@ libc = { workspace = true, optional = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
+futures-channel = { workspace = true }
+futures-util = { workspace = true, features = ["async-await"] }
 kio = { path = "../kio", features = ["sim"] }
 # The last release before this crate moved here, for wire interop tests only.
 qmux06 = { package = "qmux", version = "0.6.3", default-features = false, features = ["tcp", "ws"] }
@@ -67,7 +69,7 @@ rcgen = { workspace = true, features = ["pem"] }
 rind-rcgen = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["std"] }
 swole = { workspace = true }
-tokio = { workspace = true, features = ["full", "test-util"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
 # The 0.6 release's stream API, for driving it in the interop tests.
 web-transport-trait = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }

@@ -70,7 +70,7 @@ fn retiring_a_connected_leg_removes_it_from_the_snapshot() {
 
 #[kio::test]
 async fn terminal_leg_bookkeeping_does_not_repeat_a_snapshot() {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 
 	let nodes = Nodes::default();
 	let dial = nodes.dial(&key("https://peer.example/"));
@@ -86,7 +86,7 @@ async fn terminal_leg_bookkeeping_does_not_repeat_a_snapshot() {
 
 #[kio::test]
 async fn an_observed_address_update_wakes_peers() {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 
 	let nodes = Nodes::default();
 	let dial = nodes.dial(&key("https://peer.example/"));
@@ -294,7 +294,7 @@ fn retired_peers_drop_their_history() {
 
 #[kio::test]
 async fn overlapping_dials_only_publish_visible_changes() {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 
 	let nodes = Nodes::default();
 	let mut peers = nodes.observer();

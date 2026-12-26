@@ -231,7 +231,7 @@ fn a_relay_dialing_itself_on_lite07_is_refused() {
 /// misses, as an IP does for its hostname, refuses that lite-07 session from its own
 /// SETUP, so its dialer redials instead of holding a session with itself.
 async fn a_relay_dialing_itself_on_lite07_is_refused_inner() {
-	use futures::StreamExt;
+	use futures_util::StreamExt;
 
 	let net = sim::Net::new();
 	let auth = memory::public(&[""], &[], &[]);

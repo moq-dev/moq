@@ -114,7 +114,7 @@ fn accepted_handshakes_have_a_deadline_by_default() {
 /// whatever handles survive, and once closed refuses more. Dials are not admissions.
 #[test]
 fn an_admission_ends_with_its_connection() {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 
 	let Some(mut worker) = worker("endpoint") else { return };
 	let handle = worker.handle();

@@ -120,7 +120,7 @@ async fn replay(ops: &[Op]) -> Option<Observation> {
 	let serve = crate::Server::new()
 		.with_versions(version.into())
 		.with_subscriber(subscriber.clone());
-	let _sessions = futures::join!(
+	let _sessions = futures_util::future::join(
 		async {
 			let (session, driver) = dial.connect(kio::clock::now(), client).await.unwrap();
 			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
@@ -131,7 +131,8 @@ async fn replay(ops: &[Op]) -> Option<Observation> {
 			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
 			session
 		},
-	);
+	)
+	.await;
 	let remote = subscriber
 		.consume()
 		.follow("bcast", None)

@@ -106,7 +106,7 @@ impl Signals {
 	/// Whether a signal has arrived that [`recv`](Self::recv) has not returned
 	/// yet, without waiting. One the runtime has not processed yet reads as none.
 	pub fn pending(&mut self) -> bool {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 		if !self.queued {
 			self.queued = self.next().now_or_never().is_some();
 		}
@@ -795,7 +795,7 @@ impl Serving {
 	/// Count the link once, even while a replacement is still handshaking
 	/// and the predecessor carries all the readers.
 	pub(crate) async fn drain_dialed(&self, live: Option<&Session>, predecessor: Option<(&Session, Instant)>) {
-		use futures::future::OptionFuture;
+		use futures_util::future::OptionFuture;
 
 		if live.is_none() && predecessor.is_none() {
 			return;
@@ -948,7 +948,7 @@ mod tests {
 	#[cfg(unix)]
 	#[tokio::test]
 	async fn a_pending_signal_is_still_received() {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 		let _signals = SIGNALS.lock().await;
 		let mut signals = Signals::new().unwrap();
 		assert!(!signals.pending());
@@ -961,7 +961,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn pending_admission_holds_drain() {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 		let mut config = crate::Config::default();
 		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 		let mut relay = crate::Relay::load(config).await.unwrap().with_signals(false);
@@ -1128,7 +1128,7 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn drained_waits_for_every_session() {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 		let (trigger, shutdown) = Observer::new(Duration::from_secs(10));
 		let mut changes = shutdown.clone();
 		let first = shutdown.serve();
@@ -1190,7 +1190,7 @@ mod tests {
 			let serving = shutdown.serve();
 			trigger.start();
 			drop(serving);
-			let summary = futures::executor::block_on(shutdown.drained());
+			let summary = pollster::block_on(shutdown.drained());
 			assert_eq!(summary.forced, 0);
 			assert_eq!(summary.ending, 0);
 		})
@@ -1356,7 +1356,7 @@ mod tests {
 	/// the link goes idle, rather than starting its close under that session.
 	#[tokio::test(start_paused = true)]
 	async fn a_relay_dialed_link_holds_for_a_session_counted_as_it_goes_idle() {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 		const DRAIN: Duration = Duration::from_secs(600);
 		let (trigger, shutdown) = Observer::new(DRAIN);
 
@@ -1519,7 +1519,7 @@ mod tests {
 	/// The drain, and the last word of the stats, wait for an HTTP response in flight.
 	#[kio::test]
 	async fn an_http_response_holds_the_drain() {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 		let (trigger, shutdown) = Observer::new(Duration::from_secs(10));
 		let first = shutdown.serve_http();
 		trigger.start();
@@ -1560,7 +1560,7 @@ mod tests {
 	/// Peer links wait for the responses of both drains, each until its own deadline.
 	#[kio::test]
 	async fn a_peer_drain_waits_for_external_responses() {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 		let (stop, external) = Observer::new(Duration::from_secs(1));
 		let (trigger, peers) = Observer::new(Duration::from_secs(10));
 		let peers = peers.with_external(&external);

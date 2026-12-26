@@ -1404,7 +1404,7 @@ async fn on_demand_probe_waits_for_all_renditions_and_idle_ends_with_the_broadca
 /// where the last reader of one track leaves as a reader of another arrives.
 #[test]
 fn demand_follows_the_union_of_media_subscriptions() {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 	let _clock = kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
 	let (broadcast, _catalog) = broadcast();
 	let tracks = ["a", "b", "c"].map(|name| broadcast.create_track(name, None).unwrap());

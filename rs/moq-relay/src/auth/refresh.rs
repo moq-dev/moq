@@ -5,7 +5,7 @@ use std::sync::{
 };
 
 use bytes::Bytes;
-use futures::{
+use futures_util::{
 	FutureExt, StreamExt,
 	future::{AbortHandle, Abortable, BoxFuture},
 	stream::FuturesUnordered,
@@ -329,7 +329,7 @@ impl Refresh {
 	/// Watch `credential`'s grant through `consumer` until it changes, expires, or ends.
 	fn arm_changes(changes: &Changes, id: u64, credential: &mut Credential, mut consumer: lease::Consumer) {
 		let expires = credential.expires;
-		let (watch, handle) = futures::future::abortable(
+		let (watch, handle) = futures_util::future::abortable(
 			async move {
 				let change = changed(&mut consumer, expires).await;
 				(id, change, consumer)
@@ -350,7 +350,7 @@ impl Refresh {
 	) {
 		let grant = request.accept(credential.wire(role));
 		let closed = grant.withdrawn();
-		let (watch, handle) = futures::future::abortable(
+		let (watch, handle) = futures_util::future::abortable(
 			async move {
 				closed.await;
 				(id, stream)

@@ -28,7 +28,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use futures::channel::mpsc;
+use futures_channel::mpsc;
 use moq_net::{Identity, Prefix, Prefixes, Timestamp, Version, group, origin, track};
 use support::harness::{MockConnectOptions, MockPair, connect_mock};
 

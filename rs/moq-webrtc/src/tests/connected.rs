@@ -1,4 +1,4 @@
-use futures::FutureExt;
+use futures_util::FutureExt;
 use kio::clock;
 use moq_net::stats;
 use str0m::media::Direction;

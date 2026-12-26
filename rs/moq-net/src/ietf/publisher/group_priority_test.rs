@@ -79,7 +79,7 @@ async fn a_ranked_stream_cancelled_after_its_fin_resets() {
 	{
 		let mut marker = std::pin::pin!(serve.write_end_of_track(track::Position::group(0)));
 		assert!(
-			futures::poll!(marker.as_mut()).is_pending(),
+			futures_util::poll!(marker.as_mut()).is_pending(),
 			"the FIN is unacknowledged"
 		);
 		assert_eq!(rival.current(), 1, "the marker holds its rank until acknowledged");
@@ -207,12 +207,12 @@ async fn an_unacknowledged_inline_end_of_track_is_not_sent() {
 		.terminal(terminal.clone());
 		let mut serving = std::pin::pin!(kio::wait(|waiter| serve.poll_serve(waiter)));
 		if acked {
-			assert!(matches!(futures::poll!(serving.as_mut()), Poll::Ready(Ok(()))));
+			assert!(matches!(futures_util::poll!(serving.as_mut()), Poll::Ready(Ok(()))));
 			assert!(terminal.sent.load(Ordering::Relaxed), "an acknowledged marker was sent");
 			continue;
 		}
 		assert!(
-			futures::poll!(serving.as_mut()).is_pending(),
+			futures_util::poll!(serving.as_mut()).is_pending(),
 			"the FIN is unacknowledged"
 		);
 		let written = log.writes.lock().unwrap().clone();
@@ -231,7 +231,7 @@ async fn an_unacknowledged_inline_end_of_track_is_not_sent() {
 		.unwrap();
 		edge.finish().unwrap();
 		assert!(matches!(
-			futures::poll!(serving.as_mut()),
+			futures_util::poll!(serving.as_mut()),
 			Poll::Ready(Err(Error::Stream(StreamError::Old)))
 		));
 		assert!(
@@ -551,7 +551,7 @@ async fn a_group_header_waits_for_its_relay_state() {
 	);
 
 	let group = track.create_empty(group::Info { start: 0 }).unwrap();
-	assert!(futures::poll!(kio::wait(|waiter| serve.poll(waiter))).is_pending());
+	assert!(futures_util::poll!(kio::wait(|waiter| serve.poll(waiter))).is_pending());
 	// A later group is served meanwhile, its stream independent of the one waiting.
 	let mut later = track.create_empty(group::Info { start: 1 }).unwrap();
 	later
@@ -559,7 +559,7 @@ async fn a_group_header_waits_for_its_relay_state() {
 		.unwrap();
 	later.finish().unwrap();
 	for _ in 0..8 {
-		assert!(futures::poll!(kio::wait(|waiter| serve.poll(waiter))).is_pending());
+		assert!(futures_util::poll!(kio::wait(|waiter| serve.poll(waiter))).is_pending());
 		kio::clock::sim::yield_now().await;
 	}
 	let written = log.writes.lock().unwrap().clone();
@@ -868,7 +868,7 @@ async fn group_waiting_for_stream_credit_expires() {
 	);
 	let mut serving = std::pin::pin!(kio::wait(|waiter| serve.poll_serve(waiter)));
 	assert!(
-		futures::poll!(serving.as_mut()).is_pending(),
+		futures_util::poll!(serving.as_mut()).is_pending(),
 		"stream credit is exhausted"
 	);
 
@@ -914,7 +914,7 @@ async fn a_group_waiting_for_its_relay_state_expires() {
 	);
 	let mut serving = std::pin::pin!(kio::wait(|waiter| serve.poll_serve(waiter)));
 	assert!(
-		futures::poll!(serving.as_mut()).is_pending(),
+		futures_util::poll!(serving.as_mut()).is_pending(),
 		"the relay state is unsettled"
 	);
 
@@ -1002,7 +1002,7 @@ async fn expire_finished_group(all_acked: bool) {
 	);
 	let mut serving = std::pin::pin!(kio::wait(|waiter| serve.poll_serve(waiter)));
 	assert!(
-		futures::poll!(serving.as_mut()).is_pending(),
+		futures_util::poll!(serving.as_mut()).is_pending(),
 		"waiting for another frame"
 	);
 	assert!(log.resets().is_empty());
@@ -1024,14 +1024,14 @@ async fn expire_finished_group(all_acked: bool) {
 
 	if all_acked {
 		assert!(
-			futures::poll!(serving.as_mut()).is_pending(),
+			futures_util::poll!(serving.as_mut()).is_pending(),
 			"the FIN is unacknowledged"
 		);
 		assert!(log.resets().is_empty(), "only the FIN is outstanding");
 		return;
 	}
 	assert!(matches!(
-		futures::poll!(serving.as_mut()),
+		futures_util::poll!(serving.as_mut()),
 		Poll::Ready(Err(Error::Stream(StreamError::Old)))
 	));
 	assert_eq!(log.resets(), vec![crate::StreamError::Cancel.to_code()]);
@@ -1075,17 +1075,17 @@ async fn unacknowledged_fin_follows_priority_updates() {
 	);
 	let mut serving = std::pin::pin!(kio::wait(|waiter| serve.poll_serve(waiter)));
 	assert!(
-		futures::poll!(serving.as_mut()).is_pending(),
+		futures_util::poll!(serving.as_mut()).is_pending(),
 		"the FIN is unacknowledged"
 	);
 	assert_eq!(log.priorities(), vec![255]);
 
 	*priority.write().ok().unwrap() = -28;
-	assert!(futures::poll!(serving.as_mut()).is_pending());
+	assert!(futures_util::poll!(serving.as_mut()).is_pending());
 	assert_eq!(log.priorities(), vec![255, 254]);
 
 	*priority.write().ok().unwrap() = 47;
-	assert!(futures::poll!(serving.as_mut()).is_pending());
+	assert!(futures_util::poll!(serving.as_mut()).is_pending());
 	assert_eq!(log.priorities(), vec![255, 254, 255]);
 }
 
@@ -1125,7 +1125,7 @@ async fn blocked_final_transport_chunk_expires_with_the_group() {
 	);
 	let mut serving = std::pin::pin!(kio::wait(|waiter| serve.poll_serve(waiter)));
 	// Let it run until it blocks on the rest of the frame.
-	assert!(futures::poll!(serving.as_mut()).is_pending());
+	assert!(futures_util::poll!(serving.as_mut()).is_pending());
 
 	{
 		let Ok(mut open) = gate.write() else {
@@ -1136,7 +1136,7 @@ async fn blocked_final_transport_chunk_expires_with_the_group() {
 	frame.write(b"b".as_slice()).unwrap();
 	frame.finish().unwrap().finish().unwrap();
 	assert!(
-		futures::poll!(serving.as_mut()).is_pending(),
+		futures_util::poll!(serving.as_mut()).is_pending(),
 		"the final byte is transport-blocked"
 	);
 

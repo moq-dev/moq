@@ -179,7 +179,7 @@ impl poll::Session for Link {
 #[derive(Default)]
 struct Wake {
 	woken: AtomicBool,
-	task: futures::task::AtomicWaker,
+	task: futures_util::task::AtomicWaker,
 }
 
 impl std::task::Wake for Wake {
@@ -373,14 +373,15 @@ impl Gates {
 			.with_versions(version.into())
 			.with_publisher(relay.consume())
 			.with_subscriber(ingress.clone());
-		let (client, (session, driver)) = futures::join!(
+		let (client, (session, driver)) = futures_util::future::join(
 			async {
 				let (session, driver) = dial.connect(kio::clock::now(), client).await.unwrap();
 				spawn_around(driver, around.clone());
 				session
 			},
 			async { serve.accept(kio::clock::now(), link.clone()).await.unwrap() },
-		);
+		)
+		.await;
 		let mut session = Some(session);
 		let mut subject = Subject {
 			driver,

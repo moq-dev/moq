@@ -38,12 +38,12 @@ impl<T> Drop for AbortOnDrop<T> {
 /// Owns a task spawned where [`Spawner::current`](crate::runtime::Spawner::current) picks,
 /// the simulator included, cancelling it when this guard drops.
 #[derive(Debug)]
-pub(crate) struct Detached(futures::future::AbortHandle);
+pub(crate) struct Detached(futures_util::future::AbortHandle);
 
 impl Detached {
 	/// Spawn `future` beside the caller.
 	pub(crate) fn spawn(future: impl Future<Output = ()> + Send + 'static) -> Self {
-		let (future, handle) = futures::future::abortable(future);
+		let (future, handle) = futures_util::future::abortable(future);
 		crate::runtime::Spawner::current().spawn(future);
 		Self(handle)
 	}

@@ -19,8 +19,8 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::time::Duration;
 
-use futures::channel::mpsc;
-use futures::stream::FusedStream;
+use futures_channel::mpsc;
+use futures_util::stream::FusedStream;
 use moq_net::clock::Instant;
 use moq_net::{Error, StreamError, Timestamp, Version, origin, stats, track};
 
@@ -875,7 +875,7 @@ async fn an_unanswered_first_query_moves_to_the_standby() {
 	kio::clock::sim::spawn(async move {
 		let _track = track;
 		let mut inner = read(subscribing.await.unwrap());
-		while let Some(delivery) = futures::StreamExt::next(&mut inner).await {
+		while let Some(delivery) = futures_util::StreamExt::next(&mut inner).await {
 			if tx.unbounded_send(delivery).is_err() {
 				return;
 			}

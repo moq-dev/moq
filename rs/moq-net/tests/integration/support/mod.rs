@@ -16,7 +16,7 @@ pub mod mock;
 use moq_net::frame::Frame;
 use std::ops::{Bound, RangeBounds};
 
-use futures::channel::mpsc;
+use futures_channel::mpsc;
 use moq_net::{Timestamp, datagram, goaway, group, origin, track};
 
 /// Appending for tests that count groups rather than time them.

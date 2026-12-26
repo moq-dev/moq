@@ -795,13 +795,13 @@ fn shutting_down_outside_a_runtime_joins_the_workers() {
 	let workers =
 		bind_workers(listen_config(&cert, &key, 0), Default::default(), config(WORKERS)).expect("bind workers");
 	let owned = bound(workers.local_addr());
-	futures::executor::block_on(workers.shutdown());
+	pollster::block_on(workers.shutdown());
 	assert!(owned.is_disjoint(&open_sockets()), "the workers left the port bound");
 
 	let workers =
 		bind_workers(listen_config(&cert, &key, 0), Default::default(), config(WORKERS)).expect("bind workers");
 	let owned = bound(workers.local_addr());
-	futures::executor::block_on(workers.split().shutdown());
+	pollster::block_on(workers.split().shutdown());
 	assert!(owned.is_disjoint(&open_sockets()), "the group left the port bound");
 }
 

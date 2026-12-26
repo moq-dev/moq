@@ -9,7 +9,7 @@ use crate::{
 	cluster::{Cluster, Options, PeerKey},
 	session,
 };
-use futures::FutureExt;
+use futures_util::FutureExt;
 use klaw::{Disabled, Explore, Fair, Machine, Property};
 use moq_tokio::connection::Observation;
 use std::time::Duration;

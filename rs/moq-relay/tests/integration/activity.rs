@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use futures::FutureExt;
+use futures_util::FutureExt;
 use moq_auth::{Grant, Prefixes, Role, lease};
 use moq_net::{Path, origin, track};
 use moq_relay::{Config, Relay, activity, auth::Admissions};
@@ -307,7 +307,7 @@ async fn scenario(metered: bool) {
 	// Park one sample, then let the connection disappear before polling it again.
 	let observer = handle.clone();
 	let mut pending = std::pin::pin!(observer.stats(x.id));
-	assert!(futures::poll!(&mut pending).is_pending());
+	assert!(futures_util::poll!(&mut pending).is_pending());
 	x.connection.close().await.unwrap();
 	until(&mut handle, |s| s.connections.iter().all(|c| c.id != x.id)).await;
 	assert!(pending.await.is_none());

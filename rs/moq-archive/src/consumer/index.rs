@@ -6,7 +6,7 @@ use std::ops::{self, Bound};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use futures::TryStreamExt;
+use futures_util::TryStreamExt;
 use kio::clock::Wall;
 use moq_net::Timescale;
 use object_store::path::Path;
@@ -424,7 +424,7 @@ fn confirmation(path: &Path, next: Option<&Path>) -> Option<bool> {
 }
 
 async fn missing(
-	mut listing: futures::stream::BoxStream<'_, object_store::Result<ObjectMeta>>,
+	mut listing: futures_util::stream::BoxStream<'_, object_store::Result<ObjectMeta>>,
 	path: &Path,
 	mut collect: Option<&mut Vec<ObjectMeta>>,
 ) -> Result<bool> {

@@ -264,7 +264,7 @@ impl Subscriber {
 #[cfg(test)]
 mod test {
 	use super::*;
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 	use kio::clock::sim;
 
 	/// 2026-12-25 15:49:58 UTC, two seconds before a rollover.

@@ -1,6 +1,6 @@
 use std::{os::fd::AsFd as _, time::Duration};
 
-use futures::FutureExt as _;
+use futures_util::FutureExt as _;
 use tokio::net::UnixStream;
 
 use super::*;

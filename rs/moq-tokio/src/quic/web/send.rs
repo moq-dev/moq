@@ -8,7 +8,7 @@ use std::{
 };
 
 use bytes::{Buf, Bytes};
-use futures::FutureExt;
+use futures_util::FutureExt;
 
 use crate::quic::driver::send;
 use crate::quic::web::CloseReason;

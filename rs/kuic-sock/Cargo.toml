@@ -35,7 +35,7 @@ windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System
 cfg_aliases = "0.2"
 
 [dev-dependencies]
-futures = { workspace = true }
+futures-util = { workspace = true }
 kio = { path = "../kio", features = ["sim"] }
 rand = { workspace = true }
 swole = { workspace = true }

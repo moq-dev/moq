@@ -1048,7 +1048,7 @@ impl<B: Backend> Room<B> {
 						transport.blocked_after(viewer.blocked).await;
 						transport.release_split();
 					};
-					futures::join!(read, release).0
+					futures_util::future::join(read, release).await.0
 				} else {
 					read.await
 				};
@@ -2009,7 +2009,7 @@ impl<B: Backend> Watched<B> {
 		for _ in 0..count {
 			viewers.push(cluster.join(0, false).await);
 		}
-		futures::future::join_all(viewers.iter_mut().map(async |viewer| {
+		futures_util::future::join_all(viewers.iter_mut().map(async |viewer| {
 			viewer.watch(&path(0), &[TRACK], None).await;
 			assert_eq!(read_group(&mut viewer.subscribers[0]).await, Shape::BASE.frame);
 		}))
@@ -2823,7 +2823,7 @@ impl<B: Backend> Dense<B> {
 		let mut viewer = self.cluster.join(0, false).await;
 		viewer._pair.server_transport.stop_recording();
 		let origin = viewer.origin.consume();
-		let broadcasts = futures::future::join_all(self.paths.iter().map(|path| {
+		let broadcasts = futures_util::future::join_all(self.paths.iter().map(|path| {
 			let mut follow = origin.follow(path, None).unwrap();
 			async move { follow.available().await.unwrap().unwrap() }
 		}))
@@ -2833,8 +2833,8 @@ impl<B: Backend> Dense<B> {
 				.iter()
 				.map(|name| broadcast.track(name.as_str()).unwrap().subscribe(None))
 		});
-		viewer.subscribers = futures::future::try_join_all(subscribes).await.unwrap();
-		futures::future::join_all(
+		viewer.subscribers = futures_util::future::try_join_all(subscribes).await.unwrap();
+		futures_util::future::join_all(
 			viewer
 				.subscribers
 				.iter_mut()

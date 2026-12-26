@@ -6,7 +6,7 @@
 mod simulation;
 
 use bytes::Bytes;
-use futures::future::join_all;
+use futures_util::future::join_all;
 use kio::clock::{self, Instant, sim};
 use kuic::sim::{Bottleneck, udp};
 use moq_mux::catalog::{self, Stream as _};
@@ -262,7 +262,7 @@ async fn read(origin: &origin::Producer, n: usize, clip: &Clip) {
 			let Some(video) = catalog.video.renditions.keys().next() else {
 				continue;
 			};
-			futures::future::join(
+			futures_util::future::join(
 				verify(&broadcast, audio, &clip.audio),
 				verify(&broadcast, video, &clip.video),
 			)
@@ -384,7 +384,7 @@ async fn scenario(network: udp::Network, clip: &Clip) -> (Outcomes, ()) {
 				}
 			};
 			let (_, received) =
-				futures::future::join(send, join_all(sessions.iter_mut().map(|s| view(s, clip, start)))).await;
+				futures_util::future::join(send, join_all(sessions.iter_mut().map(|s| view(s, clip, start)))).await;
 			outcomes.delivery = received.into_iter().flatten().collect();
 			static RTP: Counter = Counter::new("delivered_rtp");
 			RTP.add(outcomes.delivery.len() as u64);

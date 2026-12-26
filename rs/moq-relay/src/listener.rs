@@ -35,7 +35,7 @@ use axum_server::{
 	AddrListener, Address,
 	accept::{Accept, DefaultAcceptor},
 };
-use futures::future::BoxFuture;
+use futures_util::future::BoxFuture;
 use hyper::body::Incoming;
 use hyper_util::{rt::TokioIo, server::conn::auto, service::TowerToHyperService};
 use moq_tokio::accept::Health;

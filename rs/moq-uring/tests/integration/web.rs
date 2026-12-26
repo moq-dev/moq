@@ -62,7 +62,7 @@ fn webtransport_startup() {
 			assert_eq!(connecting.server_name(), Some("localhost"));
 			assert_eq!(connecting.protocol(), Some("h3"));
 			let mut accept = std::pin::pin!(quic::web::Request::accept_connecting(connecting));
-			assert!(futures::poll!(&mut accept).is_pending());
+			assert!(futures_util::poll!(&mut accept).is_pending());
 			let _control = flight(&mut downstream, async {
 				let mut control = peer.accept_uni().await.unwrap();
 				let mut bytes = Vec::new();
@@ -75,7 +75,7 @@ fn webtransport_startup() {
 				}
 			})
 			.await;
-			assert!(futures::poll!(&mut accept).is_pending());
+			assert!(futures_util::poll!(&mut accept).is_pending());
 
 			// CONNECT travels alongside Finished. No server reply can reach the
 			// client until the server has already accepted the request.

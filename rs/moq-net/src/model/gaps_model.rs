@@ -24,7 +24,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures::FutureExt;
+use futures_util::FutureExt;
 use klaw::{Disabled, History};
 
 use crate::frame::Frame;

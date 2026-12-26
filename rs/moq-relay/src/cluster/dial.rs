@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::Context;
-use futures::FutureExt as _;
+use futures_util::FutureExt as _;
 use moq_net::{Path, origin};
 use url::Url;
 
@@ -512,7 +512,7 @@ pub(super) enum DialersPhase {
 	Open(Box<DialersState>),
 	/// Closed, which refuses any further dial. The shutdown the first close
 	/// started, which every close awaits, so none returns before it is done.
-	Closing(futures::future::Shared<futures::future::BoxFuture<'static, ()>>),
+	Closing(futures_util::future::Shared<futures_util::future::BoxFuture<'static, ()>>),
 }
 
 pub(super) struct DialersState {
@@ -617,7 +617,7 @@ impl Dialers {
 		// Issue each QUIC close synchronously, before stopping a dial can drop
 		// its connection and send the generic cancellation reason instead.
 		let closed =
-			futures::future::join_all(clients.into_values().chain(shared_client).map(moq_tokio::Client::close));
+			futures_util::future::join_all(clients.into_values().chain(shared_client).map(moq_tokio::Client::close));
 		stop.send_replace(true);
 		async move {
 			closed.await;

@@ -192,7 +192,7 @@ pub(super) async fn request(server: &Server, uri: &str) -> (StatusCode, String) 
 /// The first master, which waits for `release` and then answers at once.
 async fn held(server: &Server, release: impl FnOnce()) -> String {
 	let mut pending = std::pin::pin!(request(server, "/room/live/master.m3u8"));
-	assert!(futures::poll!(&mut pending).is_pending());
+	assert!(futures_util::poll!(&mut pending).is_pending());
 	release();
 	let start = kio::clock::now();
 	let (status, body) = pending.await;
@@ -551,14 +551,14 @@ async fn listing_is_catalog_only_and_requests_own_the_lazy_media_lifetime() {
 
 	let uri = format!("/room/live/{prefix}/video/same/@{child_url}/media.m3u8");
 	let mut pending = Box::pin(request(&server, &uri));
-	assert!(futures::poll!(pending.as_mut()).is_pending());
+	assert!(futures_util::poll!(pending.as_mut()).is_pending());
 	let mut demand = include.video.demand();
 	wanted(&mut demand).await;
 	assert!(!include.audio.demand().wanted());
 	// The idle window is 20 s (the 16 s playlist window plus TARGETDURATION 4), and this first
 	// encode is slower than all of it.
 	tokio::time::advance(Duration::from_secs(21)).await;
-	assert!(futures::poll!(pending.as_mut()).is_pending());
+	assert!(futures_util::poll!(pending.as_mut()).is_pending());
 	assert!(include.video.demand().wanted());
 	// Renew the root after its index went idle. Reports may read an existing
 	// index, but must never start the other included track.
@@ -600,7 +600,7 @@ async fn listing_is_catalog_only_and_requests_own_the_lazy_media_lifetime() {
 	assert!(!include.audio.demand().wanted());
 	// A later request creates fresh demand and indexes later segments on the same grid.
 	let mut resumed = Box::pin(request(&server, &uri));
-	assert!(futures::poll!(resumed.as_mut()).is_pending());
+	assert!(futures_util::poll!(resumed.as_mut()).is_pending());
 	wanted(&mut demand).await;
 	frames(&include.video, 3);
 	let (status, playlist) = resumed.await;
@@ -614,7 +614,7 @@ async fn listing_is_catalog_only_and_requests_own_the_lazy_media_lifetime() {
 	for _ in 0..2 {
 		assert!(recorder.next().await.unwrap().is_some());
 	}
-	assert!(futures::poll!(Box::pin(recorder.next()).as_mut()).is_pending());
+	assert!(futures_util::poll!(Box::pin(recorder.next()).as_mut()).is_pending());
 	drop((broadcaster, server));
 	while demand.wanted_changed().await.unwrap() {}
 }
@@ -640,7 +640,7 @@ async fn a_late_identity_replaces_an_include_entry() {
 		token: first_url.to_string(),
 	};
 	let mut lookup = std::pin::pin!(broadcaster.include(&at, Kind::Video, "same"));
-	assert!(futures::poll!(&mut lookup).is_pending());
+	assert!(futures_util::poll!(&mut lookup).is_pending());
 	let old = publish(&room.origin, "room/ladder", &first, &catalog());
 	assert!(matches!(lookup.await.unwrap(), Lookup::Found(_)));
 	let old_uri = format!("include/rung%2Fa/video/same/@{first_url}");
@@ -709,7 +709,7 @@ async fn includes_take_the_roots_grid_and_denied_ones_are_not_advertised() {
 	assert!(!include.video.demand().wanted());
 	let uri = room.uri("media.m3u8");
 	let mut pending = Box::pin(request(&server, &uri));
-	assert!(futures::poll!(pending.as_mut()).is_pending());
+	assert!(futures_util::poll!(pending.as_mut()).is_pending());
 	let mut demand = include.video.demand();
 	wanted(&mut demand).await;
 	frames(&include.video, 0);
@@ -1149,7 +1149,7 @@ async fn an_idle_include_releases_a_replaced_replacement() {
 	master(&server, "include/", true).await;
 	let mut demand = include.video.demand();
 	let mut pending = Box::pin(request(&server, &uri));
-	assert!(futures::poll!(pending.as_mut()).is_pending());
+	assert!(futures_util::poll!(pending.as_mut()).is_pending());
 	wanted(&mut demand).await;
 	frames(&include.video, 0);
 	assert_eq!(pending.await.0, StatusCode::OK);

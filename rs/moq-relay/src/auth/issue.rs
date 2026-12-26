@@ -1,7 +1,7 @@
 //! What a session's credentials earn it, whichever protocol presents them.
 
 use bytes::Bytes;
-use futures::future::Either;
+use futures_util::future::Either;
 use kixel_net::link;
 use moq_net::{SessionError, auth};
 
@@ -75,7 +75,7 @@ impl Request {
 
 	/// Whether the peer no longer waits for the answer.
 	pub fn withdrawn(&self) -> bool {
-		use futures::FutureExt as _;
+		use futures_util::FutureExt as _;
 		match self {
 			Self::Moq(request) => request.closed().now_or_never().is_some(),
 			Self::Link(request) => request.poll_withdrawn(&kio::Waiter::noop()).is_ready(),
@@ -120,7 +120,7 @@ impl Issued {
 
 	/// Wait for the peer to withdraw the credential, or for the session to close.
 	pub fn withdrawn(&self) -> impl Future<Output = ()> + Send + 'static {
-		use futures::FutureExt as _;
+		use futures_util::FutureExt as _;
 		match self {
 			Self::Moq(issued) => Either::Left(issued.closed().map(drop)),
 			Self::Link(issued) => Either::Right(issued.withdrawn()),

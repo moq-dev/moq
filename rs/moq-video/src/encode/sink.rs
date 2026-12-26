@@ -410,7 +410,7 @@ mod tests {
 		pollster::block_on(async {
 			let mut encode = Box::pin(sink.encode(gray(0)));
 			assert!(
-				futures::poll!(encode.as_mut()).is_pending(),
+				futures_util::poll!(encode.as_mut()).is_pending(),
 				"the encode should still be waiting on the held codec"
 			);
 			// Dropped here, with the request queued and the reply still to come.

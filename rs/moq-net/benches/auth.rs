@@ -18,7 +18,7 @@ mod support;
 use std::{fmt, time::Duration};
 
 use bytes::Bytes;
-use futures::future::join_all;
+use futures_util::future::join_all;
 use moq_net::{Session, Version, auth, origin};
 use support::{harness, mock::create_mock_session_pair};
 use swole::bench;
@@ -100,7 +100,7 @@ async fn pair(origins: Option<Origins<'_>>) -> Pair {
 		harness::spawn(driver);
 		(session, requests)
 	};
-	let (client, (server, mut requests)) = futures::join!(client, server);
+	let (client, (server, mut requests)) = futures_util::future::join(client, server).await;
 	let initial = requests.next().await.unwrap().accept(match origins {
 		Some(_) => auth::Grant::default(),
 		None => auth::Grant::all(),
@@ -124,7 +124,7 @@ impl Pair {
 			}
 			issued
 		};
-		let (tokens, issued) = futures::join!(present, accept);
+		let (tokens, issued) = futures_util::future::join(present, accept).await;
 		let tokens: Vec<_> = tokens.into_iter().map(Result::unwrap).collect();
 		drop(tokens);
 		join_all(issued.iter().map(auth::Issued::closed)).await;
@@ -186,7 +186,7 @@ async fn publisher(origin: &origin::Producer) -> (Session, Session, auth::Reques
 		harness::spawn(driver);
 		(session, requests)
 	};
-	let (client, (server, requests)) = futures::join!(client, server);
+	let (client, (server, requests)) = futures_util::future::join(client, server).await;
 	(client, server, requests, subscribe)
 }
 
@@ -338,7 +338,7 @@ fn waiting(input: &mut Waiting) {
 	rt.block_on(async {
 		let handle = pair.client.auth();
 		let mut presenting = std::pin::pin!(join_all((0..tokens).map(|_| added(&handle, "pending"))));
-		assert!(futures::poll!(presenting.as_mut()).is_pending());
+		assert!(futures_util::poll!(presenting.as_mut()).is_pending());
 		let mut pending = Vec::with_capacity(tokens);
 		for _ in 0..tokens {
 			pending.push(pair.requests.next().await.unwrap());

@@ -88,10 +88,12 @@ fn pull(selector: u8, config: Config, script: impl FnOnce(&mut Server), ops: &[u
 			play(&mut session, media, ops).await;
 			session.close().await;
 		};
-		let (pulled, ()) =
-			kio::clock::timeout(HANGUP, futures::future::join(client.pull(&broadcast, &catalog), script))
-				.await
-				.expect("the pull outlived its server hanging up");
+		let (pulled, ()) = kio::clock::timeout(
+			HANGUP,
+			futures_util::future::join(client.pull(&broadcast, &catalog), script),
+		)
+		.await
+		.expect("the pull outlived its server hanging up");
 		listed(&broadcast, &catalog);
 		pulled.is_ok()
 	})

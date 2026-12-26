@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use futures::FutureExt;
+use futures_util::FutureExt;
 use moq_relay::{Config, Relay};
 use moq_tokio::quic::driver;
 

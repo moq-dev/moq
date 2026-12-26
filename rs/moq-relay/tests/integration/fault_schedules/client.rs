@@ -9,7 +9,8 @@ use std::{
 	time::Duration,
 };
 
-use futures::{FutureExt as _, StreamExt as _, channel::oneshot, stream::FuturesUnordered};
+use futures_channel::oneshot;
+use futures_util::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
 use moq_net::{
 	Timescale, Timestamp, broadcast,
 	frame::Frame,

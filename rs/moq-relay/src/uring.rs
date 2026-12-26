@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
 
 use anyhow::Context as _;
-use futures::FutureExt as _;
+use futures_util::FutureExt as _;
 use tracing::Instrument;
 
 use crate::{

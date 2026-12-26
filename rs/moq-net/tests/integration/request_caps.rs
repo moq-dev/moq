@@ -209,7 +209,7 @@ async fn a_claim_takes_a_slot_at_each_exact_path() {
 				drop(claim);
 				kio::clock::sleep(Duration::from_secs(1)).await;
 			}
-			let closed = futures::FutureExt::now_or_never(pair.client.closed());
+			let closed = futures_util::FutureExt::now_or_never(pair.client.closed());
 			match cap {
 				2 => assert!(closed.is_none(), "{version}: closed with {closed:?}"),
 				_ => assert!(
@@ -265,11 +265,11 @@ async fn a_rotated_grant_moves_slots_between_claims() {
 			for granted in ["b", "a"] {
 				authorize(&[granted]);
 				kio::clock::sleep(Duration::from_secs(1)).await;
-				let closed = futures::FutureExt::now_or_never(pair.client.closed());
+				let closed = futures_util::FutureExt::now_or_never(pair.client.closed());
 				assert!(closed.is_none(), "{version}: round {round} closed with {closed:?}");
 				let mut routes = server.consume().routes();
 				let mut listed = Vec::new();
-				while let Some(event) = futures::FutureExt::now_or_never(routes.next()).flatten() {
+				while let Some(event) = futures_util::FutureExt::now_or_never(routes.next()).flatten() {
 					listed.push(event.announce.prefix.to_string());
 				}
 				listed.sort();

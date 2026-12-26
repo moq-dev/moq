@@ -17,7 +17,7 @@ use std::{
 };
 
 use bytes::Buf;
-use futures::stream::{FuturesUnordered, StreamExt};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use kio::Waiter;
 
 use super::poll::Lease;

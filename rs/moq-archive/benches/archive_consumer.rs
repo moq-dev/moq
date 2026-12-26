@@ -8,9 +8,9 @@ use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use bytes::BufMut;
-use futures::future::{BoxFuture, join_all};
-use futures::stream::BoxStream;
-use futures::{FutureExt, StreamExt, stream};
+use futures_util::future::{BoxFuture, join_all};
+use futures_util::stream::BoxStream;
+use futures_util::{FutureExt, StreamExt, stream};
 use moq_archive::{Consumer, Info, Store, consumer::Config};
 use moq_net::track::{Order, Subscription};
 use moq_net::{Timescale, broadcast, track, varint};

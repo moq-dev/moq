@@ -3,7 +3,7 @@ use crate::frame::Frame;
 use crate::lite::test_transport::{Close, ScriptedSession, Sent, SinkSend, SinkSession};
 use crate::model::ProduceTest;
 use crate::{broadcast, coding::Encode};
-use futures::FutureExt;
+use futures_util::FutureExt;
 
 /// A peer that declares no origin in its SETUP is split-horizoned by the identity
 /// the caller assigned it, on the data plane and not just the announce filter.
@@ -56,7 +56,7 @@ async fn serving_origin_falls_back_to_the_assigned_identity() {
 	});
 
 	let serving = kio::wait(|waiter| publisher.shared.poll_serving_origin(waiter)).await;
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 	assert!(
 		serving.request("echoed/x", None).now_or_never().unwrap().is_err(),
 		"served the peer its own route"
@@ -112,7 +112,7 @@ async fn announce_init_applies_route_selection() {
 		Version::Lite01,
 		None,
 	));
-	assert!(futures::poll!(run.as_mut()).is_pending());
+	assert!(futures_util::poll!(run.as_mut()).is_pending());
 
 	let writes = log.writes.lock().unwrap();
 	assert!(
@@ -186,11 +186,11 @@ async fn announce_init_broadcast_ends() {
 		Version::Lite01,
 		None,
 	));
-	assert!(futures::poll!(run.as_mut()).is_pending());
+	assert!(futures_util::poll!(run.as_mut()).is_pending());
 	drop(cam);
 	kio::clock::timeout(std::time::Duration::from_secs(10), async {
 		while log.writes.lock().unwrap().windows(3).filter(|w| *w == b"cam").count() < 2 {
-			assert!(futures::poll!(run.as_mut()).is_pending());
+			assert!(futures_util::poll!(run.as_mut()).is_pending());
 			kio::clock::sim::yield_now().await;
 		}
 	})

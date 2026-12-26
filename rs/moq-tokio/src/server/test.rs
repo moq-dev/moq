@@ -13,7 +13,7 @@ async fn tcp_tls_exposes_its_certificate_without_quic() {
 #[cfg(unix)]
 #[tokio::test]
 async fn final_close_joins_streams_after_cancelled_close_streams() {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 	kio::clock::host_time();
 	let dir = tempfile::tempdir_in("/tmp").unwrap();
 	let path = dir.path().join("relay.sock");

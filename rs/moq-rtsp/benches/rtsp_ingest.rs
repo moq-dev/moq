@@ -20,7 +20,7 @@ mod gateway;
 
 use std::{fmt, time::Duration};
 
-use futures::future::join_all;
+use futures_util::future::join_all;
 use gateway::{Group, Read, Verified, read, verify};
 use kio::clock::Instant;
 use moq_mux::catalog::Stream as _;
@@ -270,7 +270,7 @@ fn rtsp_ingest(fixture: &Fixture) {
 				let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).expect("catalog");
 				route.announce().expect("announce");
 				let client = Client::new(server.url(), Config::default()).expect("client");
-				let (pulled, (), received) = futures::future::join3(
+				let (pulled, (), received) = futures_util::future::join3(
 					client.pull(&broadcast, &catalog),
 					send(server, camera, broadcast.consume(), &fixture.clock),
 					read::<()>(origin.consume(), path),

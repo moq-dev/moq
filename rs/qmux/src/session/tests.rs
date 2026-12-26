@@ -906,7 +906,7 @@ async fn an_oversized_record_is_a_frame_encoding_error() {
 /// also closes the connection with a CONNECTION_CLOSE the peer can read.
 #[tokio::test(start_paused = true)]
 async fn an_oversized_websocket_message_is_a_frame_encoding_error() {
-	use futures::{SinkExt, StreamExt};
+	use futures_util::{SinkExt, StreamExt};
 	use tokio_tungstenite::{
 		WebSocketStream,
 		tungstenite::{Message, protocol::Role},

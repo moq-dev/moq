@@ -160,7 +160,7 @@ async fn run(mesh: Mesh, case: Case) -> u64 {
 	for client in world.case.clients() {
 		world.join(client);
 	}
-	futures::future::join_all((0..world.case.faults.len()).map(|index| world.clone().inject(index))).await;
+	futures_util::future::join_all((0..world.case.faults.len()).map(|index| world.clone().inject(index))).await;
 	// Everything recovers, then delivers undisturbed a while.
 	kio::clock::sleep(world.case.recovery() + 3 * LATE).await;
 	let case = world.happened();
@@ -170,8 +170,8 @@ async fn run(mesh: Mesh, case: Case) -> u64 {
 	let publishers: Vec<_> = slots
 		.extract_if(.., |client, _| client.role == Role::Publisher)
 		.collect();
-	futures::future::join_all(publishers.into_iter().map(|(_, slot)| slot.stop(Stop::End))).await;
-	futures::future::join_all(slots.into_values().map(|slot| slot.stop(Stop::End))).await;
+	futures_util::future::join_all(publishers.into_iter().map(|(_, slot)| slot.stop(Stop::End))).await;
+	futures_util::future::join_all(slots.into_values().map(|slot| slot.stop(Stop::End))).await;
 	let graded = world.ledger.check(&case);
 	kio::sim_sometimes!(graded > 0, "a group was graded");
 	for client in case.clients().filter(|client| client.role != Role::Publisher) {

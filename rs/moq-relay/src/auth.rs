@@ -791,7 +791,7 @@ impl Lease {
 	/// [`Close`](Self::close) with `verdict`, so a forbidding refusal's detail reaches
 	/// the connection's `end` even when the credential it forbade was not the first.
 	pub(crate) fn conclude(mut self, verdict: Verdict, bytes: Bytes) -> lease::Reason {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 
 		let Verdict { mut reason, mut detail } = verdict;
 		// A gateway has one credential, so its revocation caused the transfer to
@@ -1204,7 +1204,7 @@ fn navigates(path: &str) -> bool {
 }
 
 /// A decider's pending answer to one [`Admission`].
-type Answer = futures::future::BoxFuture<'static, Result<lease::Consumer, Error>>;
+type Answer = futures_util::future::BoxFuture<'static, Result<lease::Consumer, Error>>;
 
 fn timed_out() -> Error {
 	Error::Unavailable("the admission timed out".into())

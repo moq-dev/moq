@@ -44,7 +44,7 @@ impl AnnounceConsumer {
 
 	/// Returns the next path that became present or absent, relative to this listing's root.
 	///
-	/// Returns None once the origin closes. The consumer is also a [`futures::Stream`]
+	/// Returns None once the origin closes. The consumer is also a [`futures_util::Stream`]
 	/// of the same events.
 	#[cfg(feature = "async")]
 	pub async fn next(&mut self) -> Option<AnnounceEvent> {
@@ -108,14 +108,16 @@ impl AnnounceConsumer {
 }
 
 #[cfg(feature = "async")]
-impl futures::Stream for AnnounceConsumer {
+impl futures_util::Stream for AnnounceConsumer {
 	type Item = AnnounceEvent;
 
 	fn poll_next(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Option<Self::Item>> {
 		let this = self.get_mut();
 		loop {
-			let Some(event) = std::task::ready!(futures::Stream::poll_next(std::pin::Pin::new(&mut this.routes), cx))
-			else {
+			let Some(event) = std::task::ready!(futures_util::Stream::poll_next(
+				std::pin::Pin::new(&mut this.routes),
+				cx
+			)) else {
 				return Poll::Ready(None);
 			};
 			if let Some(event) = Self::list(event) {

@@ -247,7 +247,7 @@ fn a_rebinding_wakes_the_monitor_without_a_redial() {
 		let initial = observed(&connection).await;
 		assert_eq!(initial.observed_address, Some(before));
 		let mut lifecycle = std::pin::pin!(monitor.lifecycle_changed(initial.lifecycle_revision));
-		assert!(futures::poll!(&mut lifecycle).is_pending());
+		assert!(futures_util::poll!(&mut lifecycle).is_pending());
 		proxy.rebind.store(true, Ordering::Relaxed);
 		let broadcast = connection.consume_broadcast("cam").unwrap();
 		// Our peer publishes nothing. The request alone exercises the new mapping.
@@ -257,7 +257,7 @@ fn a_rebinding_wakes_the_monitor_without_a_redial() {
 		assert_eq!(changed.lifecycle_revision, initial.lifecycle_revision);
 		assert_ne!(changed.observed_address.unwrap(), before);
 		assert_eq!(changed.observed_address, connection.observed_address());
-		assert!(futures::poll!(&mut lifecycle).is_pending());
+		assert!(futures_util::poll!(&mut lifecycle).is_pending());
 	});
 }
 

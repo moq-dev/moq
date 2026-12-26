@@ -26,7 +26,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use futures::{Stream, StreamExt};
+use futures_util::{Stream, StreamExt};
 use kodecs_srt::MediaDirection;
 use kodecs_srt::access::{
 	AccessControlList, ConnectionMode, CoreRejectReason, RejectReason, ServerRejectReason, StandardAccessControlEntry,
@@ -231,7 +231,7 @@ fn srt_bytes(all_bytes: u64, packets: u64) -> u64 {
 
 /// Each report a connection's statistics take, ending with the connection's final one.
 fn reports(statistics: watch::Receiver<SocketStatistics>) -> impl Stream<Item = SocketStatistics> + Unpin {
-	Box::pin(futures::stream::unfold(statistics, |mut statistics| async move {
+	Box::pin(futures_util::stream::unfold(statistics, |mut statistics| async move {
 		// Yields a report sent just before the connection ended, then the end.
 		statistics.changed().await.ok()?;
 		let report = statistics.borrow_and_update().clone();
@@ -250,7 +250,7 @@ async fn settled<T>(
 	link: Option<report::Ingest>,
 	serve: impl Future<Output = T>,
 ) -> T {
-	let (result, ()) = futures::future::join(serve, record(reports(statistics), wire, health, link)).await;
+	let (result, ()) = futures_util::future::join(serve, record(reports(statistics), wire, health, link)).await;
 	result
 }
 

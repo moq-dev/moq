@@ -3,7 +3,7 @@
 use std::{pin::Pin, sync::Arc, time::Duration};
 
 use anyhow::Context;
-use futures::{FutureExt as _, StreamExt as _};
+use futures_util::{FutureExt as _, StreamExt as _};
 use tracing::Instrument as _;
 
 #[cfg(doc)]
@@ -34,7 +34,7 @@ pub(super) struct Leg {
 }
 
 /// The peer's answer to tokens presented in band.
-type Answer = futures::future::BoxFuture<'static, moq_net::Result<()>>;
+type Answer = futures_util::future::BoxFuture<'static, moq_net::Result<()>>;
 
 impl Leg {
 	/// Resolve once the observation changes, with an error once the connection ends.
@@ -324,7 +324,7 @@ impl Cluster {
 		let mut renewal = Renewal::Settled;
 		// Spaces out replacements that keep failing, while the live session serves.
 		let mut retry = Redial::default();
-		let mut retiring = futures::stream::FuturesUnordered::new();
+		let mut retiring = futures_util::stream::FuturesUnordered::new();
 		let mut shutdown = self.shared.shutdown.clone();
 		loop {
 			dial.serving(live.id, &live.observation);

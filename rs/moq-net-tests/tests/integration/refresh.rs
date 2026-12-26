@@ -1,6 +1,6 @@
 //! Refresh joins traverse real protocol hops, judged independently from each cache.
 use crate::support::harness::{MockConnectOptions, connect_mock, peer, spawn, subscribed};
-use futures::FutureExt;
+use futures_util::FutureExt;
 use moq_net::frame::Frame;
 use moq_net::{Version, origin, track};
 use std::time::Duration;
@@ -122,10 +122,11 @@ async fn json_snapshot_refresh_crosses_a_two_relay_cluster() {
 	// serving copy until read. Refresh is a request, not a hold, so the cached group
 	// arrives first, whole, and the fresh one follows.
 	let (mut cached, mut fresh) = kio::clock::timeout(Duration::from_secs(1), async {
-		let (refreshed, groups) = futures::join!(producer.refresh(), async {
+		let (refreshed, groups) = futures_util::future::join(producer.refresh(), async {
 			let cached = late.recv_group().await.unwrap().unwrap();
 			(cached, late.recv_group().await.unwrap().unwrap())
-		});
+		})
+		.await;
 		refreshed.unwrap();
 		groups
 	})

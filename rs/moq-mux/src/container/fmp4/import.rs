@@ -2411,7 +2411,7 @@ mod tests {
 
 	#[test]
 	fn backwards_ranges_fail_before_publishing() {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 		for passthrough in [false, true] {
 			let (mut import, id, _) = initialized(passthrough);
 			let mut consumer = match &import.tracks[&id].output {
@@ -2838,7 +2838,7 @@ mod tests {
 
 	#[test]
 	fn a_passthrough_group_ends_at_its_last_sample_across_a_pause() {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 
 		let (mut import, id, _) = initialized(true);
 		let mut consumer = replay(&import.tracks[&id].output);
@@ -2860,7 +2860,7 @@ mod tests {
 
 	#[test]
 	fn a_drop_preserves_a_cut_passthrough_group_even_after_planning_its_successor() {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 
 		for successor in [None, Some(2_000)] {
 			let (mut import, id, _) = initialized(true);
@@ -2883,7 +2883,7 @@ mod tests {
 
 	#[test]
 	fn a_drop_fails_an_open_or_writing_passthrough_group() {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 
 		for bytes in [32, 64] {
 			let (mut import, id, _) = initialized(true);
@@ -2904,7 +2904,7 @@ mod tests {
 
 	#[test]
 	fn a_passthrough_group_with_an_unknown_duration_has_no_end() {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 
 		let (mut import, id, _) = initialized(true);
 		let mut consumer = replay(&import.tracks[&id].output);
@@ -2921,7 +2921,7 @@ mod tests {
 
 	/// Each closed group's start and frame count, or `None` for a group that failed.
 	fn groups(consumer: &mut moq_net::track::Subscriber) -> Vec<(u64, Option<usize>)> {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 		let mut groups = Vec::new();
 		while let Some(mut group) = consumer.recv_group().now_or_never().and_then(|r| r.ok().flatten()) {
 			let mut frames = Some(0);
@@ -3125,7 +3125,7 @@ mod tests {
 			import.decode(&[0xA5; SIZE / 2]).unwrap();
 			assert!(matches!(import.finish(), Err(crate::Error::Mp4(_))));
 			assert_eq!(groups(&mut consumer), [(0, Some(2))], "passthrough: {passthrough}");
-			use futures::FutureExt;
+			use futures_util::FutureExt;
 			assert!(matches!(consumer.recv_group().now_or_never(), Some(Err(_))));
 		}
 	}
@@ -3149,7 +3149,7 @@ mod tests {
 				.unwrap();
 			import.decode(&[0xA5; SIZE / 2]).unwrap();
 			let _finished = import.finish_partial().unwrap();
-			use futures::FutureExt;
+			use futures_util::FutureExt;
 			loop {
 				match consumer.recv_group().now_or_never() {
 					Some(Ok(Some(group))) => assert!(group.end().is_some()),
@@ -3163,7 +3163,7 @@ mod tests {
 
 	#[test]
 	fn refused_fragment_leaves_the_track_unfinished() {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 		const SIZE: usize = 64;
 		for passthrough in [false, true] {
 			let (mut import, id, _) = initialized(passthrough);

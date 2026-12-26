@@ -66,7 +66,7 @@ tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 workspace-hack = { path = "../workspace-hack" }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-futures = { workspace = true }
+futures-util = { workspace = true, features = ["async-await"] }
 io-uring = { workspace = true }
 klaw = { workspace = true }
 # The control-message fuzz target's input format, which its tests replay.

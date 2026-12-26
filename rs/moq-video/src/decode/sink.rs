@@ -402,7 +402,10 @@ mod tests {
 
 		pollster::block_on(async {
 			let mut flush = Box::pin(sink.flush());
-			assert!(futures::poll!(flush.as_mut()).is_pending(), "the flush should be held");
+			assert!(
+				futures_util::poll!(flush.as_mut()).is_pending(),
+				"the flush should be held"
+			);
 			probe::flush_entered().await;
 		});
 

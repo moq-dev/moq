@@ -1,4 +1,4 @@
-use futures::FutureExt;
+use futures_util::FutureExt;
 use moq_rtsp::fake::{self, Media, Server};
 
 use super::*;

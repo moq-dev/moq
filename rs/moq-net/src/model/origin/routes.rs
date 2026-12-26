@@ -824,7 +824,7 @@ impl Routes {
 	///
 	/// A retraction is only delivered for a previously announced prefix, and a
 	/// repeated announcement for the same prefix is a metadata update. With the
-	/// `async` feature, the consumer is also a `futures::Stream` of the same events.
+	/// `async` feature, the consumer is also a `futures_util::Stream` of the same events.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Option<RouteEvent>> {
 		self.poll_next_with_lost(waiter).map(|opt| opt.map(|(event, _)| event))
@@ -977,7 +977,7 @@ impl Routes {
 }
 
 #[cfg(feature = "async")]
-impl futures::Stream for Routes {
+impl futures_util::Stream for Routes {
 	type Item = RouteEvent;
 
 	fn poll_next(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Option<Self::Item>> {
@@ -1009,7 +1009,7 @@ impl Drop for Routes {
 }
 
 #[cfg(test)]
-use futures::FutureExt;
+use futures_util::FutureExt;
 
 #[cfg(test)]
 #[expect(missing_docs, reason = "test-only assertion helpers")]

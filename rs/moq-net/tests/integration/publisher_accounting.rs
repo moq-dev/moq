@@ -373,10 +373,11 @@ async fn read(
 		kio::clock::sleep(SETTLE).await;
 	}
 	source.run(case.after).await;
-	let (ordered_done, arrival_done) = futures::join!(
+	let (ordered_done, arrival_done) = futures_util::future::join(
 		kio::clock::timeout(TIMEOUT, async { ordered_task.await.unwrap() }),
 		kio::clock::timeout(TIMEOUT, async { arrival_task.await.unwrap() }),
-	);
+	)
+	.await;
 	let mut ordered = items.lock().unwrap().clone();
 	let mut arrived = arrivals.lock().unwrap().clone();
 	if ordered_done.is_err() {

@@ -23,7 +23,7 @@ async fn dial(
 	downstream: &origin::Producer,
 ) -> (moq_net::Result<Session>, moq_net::Result<Session>) {
 	let (dial, serve) = create_mock_session_pair(Default::default());
-	futures::join!(
+	futures_util::future::join(
 		async {
 			let (session, driver) = moq_net::Client::new()
 				.with_versions(client)
@@ -43,6 +43,7 @@ async fn dial(
 			Ok(session)
 		},
 	)
+	.await
 }
 
 #[kio::test]

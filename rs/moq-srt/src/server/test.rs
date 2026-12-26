@@ -278,7 +278,7 @@ async fn wire_counts_srt_packets_without_ip_and_udp() {
 	short.tx_all_bytes = 10;
 	short.tx_all_packets = 1;
 	record(
-		futures::stream::iter([report(2, 1316), short]),
+		futures_util::stream::iter([report(2, 1316), short]),
 		wire.clone(),
 		health(MediaDirection::Send),
 		None,
@@ -290,7 +290,7 @@ async fn wire_counts_srt_packets_without_ip_and_udp() {
 	last.tx_retransmit_data = 1;
 	last.tx_retransmit_bytes = 1316 + 44;
 	record(
-		futures::stream::iter([report(2, 1316), last]),
+		futures_util::stream::iter([report(2, 1316), last]),
 		wire.clone(),
 		health(MediaDirection::Send),
 		None,
@@ -1704,7 +1704,7 @@ async fn a_disconnect_interrupts_a_blocked_send() {
 	);
 	assert_eq!(rx.len(), 1);
 	close.send(()).unwrap();
-	assert!(matches!(futures::poll!(delivery), std::task::Poll::Ready(Ok(()))));
+	assert!(matches!(futures_util::poll!(delivery), std::task::Poll::Ready(Ok(()))));
 }
 
 /// A returning encoder rewinds its PCR. The first packet on the new clock goes out immediately.
@@ -2219,13 +2219,19 @@ async fn a_backlogged_shared_port_yields() {
 			socket.recv_from(&mut buffer).await.unwrap().expect("a datagram");
 		}
 	});
-	assert!(futures::poll!(&mut drain).is_pending(), "drained the feed in one poll");
 	assert!(
-		futures::poll!(&mut drain).is_pending(),
+		futures_util::poll!(&mut drain).is_pending(),
+		"drained the feed in one poll"
+	);
+	assert!(
+		futures_util::poll!(&mut drain).is_pending(),
 		"a budget lasts one poll of the task"
 	);
 	tokio::task::yield_now().await;
-	assert!(futures::poll!(&mut drain).is_ready(), "the backlog was not all queued");
+	assert!(
+		futures_util::poll!(&mut drain).is_ready(),
+		"the backlog was not all queued"
+	);
 }
 
 /// An SRT caller publishes to the QUIC port, and a QUIC client connecting from a new address

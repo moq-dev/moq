@@ -267,7 +267,7 @@ async fn a_lite_request_keeps_one_copy_of_its_track_name() {
 			.with_versions(version.into())
 			.with_publisher(publisher.consume());
 		// Both at once: each handshake waits on the other's driver.
-		let (client, server) = futures::join!(
+		let (client, server) = futures_util::future::join(
 			async {
 				let (session, driver) = connect.connect(now(), client).await.unwrap();
 				spawn(driver);
@@ -277,8 +277,9 @@ async fn a_lite_request_keeps_one_copy_of_its_track_name() {
 				let (session, driver) = accept.accept(now(), server).await.unwrap();
 				spawn(Watched(driver));
 				session
-			}
-		);
+			},
+		)
+		.await;
 
 		let remote = viewer
 			.consume()

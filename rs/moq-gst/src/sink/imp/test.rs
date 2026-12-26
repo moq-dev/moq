@@ -88,7 +88,7 @@ impl Run {
 
 	fn catalog(&self) -> moq_mux::catalog::Consumer {
 		let format = moq_mux::catalog::CatalogFormat::Hang;
-		futures::executor::block_on(moq_mux::catalog::Consumer::new(&self.broadcast(), format)).unwrap()
+		pollster::block_on(moq_mux::catalog::Consumer::new(&self.broadcast(), format)).unwrap()
 	}
 
 	fn snapshot(&self) -> moq_mux::catalog::hang::Catalog {
@@ -312,7 +312,7 @@ fn poll_catalog(catalog: &mut moq_mux::catalog::Consumer) -> Option<moq_mux::cat
 
 /// The first frame published on `track`, which must already be there.
 fn first_frame(broadcast: &moq_net::broadcast::Consumer, track: &str) -> moq_net::frame::Frame {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 	async {
 		let track = broadcast.track(track).unwrap().subscribe(None).await.unwrap();
 		let group = track.ordered().next_group().await.unwrap();
@@ -361,7 +361,7 @@ fn pads_keep_one_wall_clock_and_verbatim_running_times_each_run() {
 			("video", moq_mux::container::Kind::Video, 3),
 			("audio", moq_mux::container::Kind::Audio, 5),
 		] {
-			let subscriber = futures::executor::block_on(broadcast.track(name).unwrap().subscribe(None)).unwrap();
+			let subscriber = pollster::block_on(broadcast.track(name).unwrap().subscribe(None)).unwrap();
 			let mut consumer =
 				moq_mux::container::Consumer::new(subscriber, moq_mux::catalog::hang::Wire::legacy(kind));
 			let Poll::Ready(Ok(Some(moq_mux::container::Read::Frame { frame, .. }))) =

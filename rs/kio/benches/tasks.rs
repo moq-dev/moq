@@ -1,4 +1,4 @@
-//! [`kio::Tasks`] against `futures::stream::FuturesUnordered`.
+//! [`kio::Tasks`] against `futures_util::stream::FuturesUnordered`.
 //!
 //! Both contestants drive the same hand-rolled [`Gate`] primitive with
 //! identical poll bodies, so what differs is each set's own machinery plus its
@@ -128,7 +128,7 @@ mod wake_16_of_1000 {
 		task::{Context, Waker},
 	};
 
-	use futures::stream::{FuturesUnordered, StreamExt};
+	use futures_util::stream::{FuturesUnordered, StreamExt};
 	use swole::bench;
 
 	use super::{Forever, Gate, Parked};
@@ -227,7 +227,7 @@ mod spawn_drain_1000 {
 		task::{Context, Poll, Waker},
 	};
 
-	use futures::stream::{FuturesUnordered, StreamExt};
+	use futures_util::stream::{FuturesUnordered, StreamExt};
 	use swole::bench;
 
 	use super::{Done, N};
@@ -264,7 +264,7 @@ mod spawn_drain_1000_hot {
 		task::{Context, Poll, Waker},
 	};
 
-	use futures::stream::{FuturesUnordered, StreamExt};
+	use futures_util::stream::{FuturesUnordered, StreamExt};
 	use swole::bench;
 
 	use super::{Done, N};

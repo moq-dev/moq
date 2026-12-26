@@ -1124,7 +1124,7 @@ dependencies = [
  "arrayvec",
  "bytes",
  "flate2",
- "futures",
+ "futures-util",
  "hashbrown 0.17.2",
  "kio",
  "kixel-net",

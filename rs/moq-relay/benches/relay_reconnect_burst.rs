@@ -55,7 +55,7 @@ use std::{
 	time::Duration,
 };
 
-use futures::channel::mpsc;
+use futures_channel::mpsc;
 use kio::clock::Instant;
 use moq_relay::{Connection, auth, cluster};
 use moq_tokio::{
@@ -426,8 +426,8 @@ struct Relay {
 	cluster: cluster::Cluster,
 	/// When `accept` returned each handshake, its MoQ setup request in.
 	accepts: mpsc::UnboundedReceiver<Instant>,
-	stop: futures::channel::oneshot::Sender<()>,
-	stopped: futures::channel::oneshot::Receiver<()>,
+	stop: futures_channel::oneshot::Sender<()>,
+	stopped: futures_channel::oneshot::Receiver<()>,
 }
 
 impl Relay {
@@ -447,16 +447,17 @@ impl Relay {
 		let fingerprints = listener.certificates().fingerprints();
 
 		let (accepted, accepts) = mpsc::unbounded();
-		let (stop, mut stopping) = futures::channel::oneshot::channel();
-		let (done, stopped) = futures::channel::oneshot::channel();
+		let (stop, mut stopping) = futures_channel::oneshot::channel();
+		let (done, stopped) = futures_channel::oneshot::channel();
 		let (serving, auth) = (cluster.clone(), auth.clone());
 		drop(kio::clock::sim::spawn(async move {
 			// Each session runs on its own task, so a burst is accepted concurrently.
 			let mut sessions = Vec::new();
 			loop {
-				futures::select_biased! {
-					_ = stopping => break,
-					request = futures::FutureExt::fuse(listener.accept()) => {
+				tokio::select! {
+					biased;
+					Ok(()) = &mut stopping => break,
+					request = listener.accept() => {
 						let Ok(request) = request else { break };
 						let _ = accepted.unbounded_send(Instant::now());
 						let connection = Connection::new(request, serving.clone(), auth.clone());

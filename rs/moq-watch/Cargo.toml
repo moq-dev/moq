@@ -39,7 +39,7 @@ _test = []
 
 [dependencies]
 anyhow = { workspace = true }
-futures = { workspace = true }
+futures-util = { workspace = true }
 hang = { workspace = true }
 kio = { workspace = true, features = ["async", "runtime"] }
 moq-audio = { workspace = true }

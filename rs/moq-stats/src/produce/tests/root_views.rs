@@ -326,7 +326,7 @@ async fn an_unread_view_keeps_only_what_ended() {
 	let mut bucket = stats.bucket(Path::empty()).unwrap();
 	let mut bumps = 5;
 	let frame = loop {
-		if let Some(frame) = futures::FutureExt::now_or_never(bucket.next()) {
+		if let Some(frame) = futures_util::FutureExt::now_or_never(bucket.next()) {
 			break frame.unwrap().unwrap();
 		}
 		assert!(bumps < 20, "never served");

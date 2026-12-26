@@ -6,7 +6,7 @@ use std::task::{Poll, ready};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use futures::{Sink, Stream};
+use futures_util::{Sink, Stream};
 use kio::clock::{Instant, Interval, MissedTickBehavior, Sleep};
 use tokio_tungstenite::tungstenite;
 

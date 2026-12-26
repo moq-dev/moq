@@ -1059,14 +1059,14 @@ async fn a_staged_track_resolves_subscribers_at_commit() {
 	let request = producer.reserve_track("track1").unwrap();
 	let track = producer.consume().track("track1").unwrap();
 	let mut subscribing = std::pin::pin!(track.subscribe(None));
-	assert!(futures::poll!(subscribing.as_mut()).is_pending());
+	assert!(futures_util::poll!(subscribing.as_mut()).is_pending());
 
 	let mut staged = request.stage(crate::track::Info::timed());
 	staged
 		.write_frame(Frame::new(crate::Timestamp::ZERO, b"x".as_slice()))
 		.unwrap();
 	kio::clock::sim::yield_now().await;
-	assert!(futures::poll!(subscribing.as_mut()).is_pending(), "still staged");
+	assert!(futures_util::poll!(subscribing.as_mut()).is_pending(), "still staged");
 
 	let _track = staged.commit();
 	let mut subscriber = subscribing.await.unwrap();
@@ -2834,7 +2834,7 @@ async fn a_parked_metadata_reader_wakes_on_the_created_track() {
 		write_at(&track, 10);
 		track
 	};
-	let (sub, info, fetch, _track) = futures::join!(sub, info, fetch, create);
+	let (sub, info, fetch, _track) = futures_util::future::join4(sub, info, fetch, create).await;
 	assert_eq!(sub.unwrap().recv_group().await.unwrap().unwrap().start, 10);
 	assert_eq!(info.unwrap(), timed());
 	assert_eq!(fetch.unwrap().start, 10);

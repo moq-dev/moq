@@ -297,7 +297,7 @@ async fn capped_grants_are_refused_without_a_pacer() {
 /// on one without a pacer.
 #[tokio::test(start_paused = true)]
 async fn a_rechecked_cap_reaches_the_connection() {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 	let rate = moq_auth::Rate::from_bps(8000).unwrap();
 	let uncapped = Grant::new(Prefix::all(), Prefix::all());
 	let mut capped = uncapped.clone();
@@ -329,7 +329,7 @@ async fn a_rechecked_cap_reaches_the_connection() {
 
 #[kio::test]
 async fn a_gateway_lease_only_admits_caps_its_transport_enforces() {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 	use moq_net::bandwidth::{Cap, Limit, Rate};
 
 	let mut publish = Limit::default();
@@ -565,7 +565,7 @@ async fn an_embedded_auth_admits_what_the_embedder_answers() {
 
 #[tokio::test]
 async fn dropping_the_last_auth_ends_admissions() {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 
 	let (auth, mut admissions) = Auth::embedded("relay-1");
 	let clone = auth.clone();

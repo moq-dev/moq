@@ -21,7 +21,7 @@ async fn retiring_the_serving_predecessor_is_one_publication() {
 	let now = kio::clock::now();
 	let dial = moq_net::Client::new().with_versions(version.into());
 	let serve = moq_net::Server::new().with_versions(version.into());
-	let (session, _server) = futures::join!(
+	let (session, _server) = futures_util::future::join(
 		async {
 			let (session, driver) = dial.connect(now, client).await.unwrap();
 			drop(kio::clock::sim::spawn(moq_net::clock::run(driver)));
@@ -31,8 +31,9 @@ async fn retiring_the_serving_predecessor_is_one_publication() {
 			let (session, driver) = serve.accept(now, server).await.unwrap();
 			drop(kio::clock::sim::spawn(moq_net::clock::run(driver)));
 			session
-		}
-	);
+		},
+	)
+	.await;
 	let shared = tests::shared();
 	let monitor = Monitor {
 		state: shared.state.consume(),

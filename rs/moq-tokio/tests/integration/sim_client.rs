@@ -56,7 +56,7 @@ fn transports() {
 					.expect("the dial failed");
 				let groups = kio::clock::timeout(TIMEOUT, async {
 					let session = server.sessions.recv().await.expect("the server stopped");
-					let ((), groups) = futures::join!(publisher.run(), read(&server.origin));
+					let ((), groups) = futures_util::future::join(publisher.run(), read(&server.origin)).await;
 					drop(session);
 					groups
 				})
@@ -194,7 +194,7 @@ fn a_shrinking_path_mtu_falls_back_to_the_floor() {
 			}
 		};
 		let groups = kio::clock::timeout(TIMEOUT, async {
-			let ((), groups, ()) = futures::join!(publisher.run(), read(&server.origin), shrink);
+			let ((), groups, ()) = futures_util::future::join3(publisher.run(), read(&server.origin), shrink).await;
 			groups
 		})
 		.await
@@ -252,9 +252,9 @@ struct Server {
 	addr: SocketAddr,
 	fingerprints: Vec<String>,
 	origin: moq_net::origin::Producer,
-	sessions: futures::channel::mpsc::UnboundedReceiver<moq_net::Session>,
-	stop: Option<futures::channel::oneshot::Sender<()>>,
-	stopped: Option<futures::channel::oneshot::Receiver<()>>,
+	sessions: futures_channel::mpsc::UnboundedReceiver<moq_net::Session>,
+	stop: Option<futures_channel::oneshot::Sender<()>>,
+	stopped: Option<futures_channel::oneshot::Receiver<()>>,
 }
 
 /// A fresh served identity for `localhost`
@@ -281,15 +281,16 @@ impl Server {
 		let fingerprints = listener.certificates().fingerprints();
 
 		let origin = moq_tokio::origin::spawn();
-		let (accepted, sessions) = futures::channel::mpsc::unbounded();
-		let (stop, mut stopping) = futures::channel::oneshot::channel();
-		let (done, stopped) = futures::channel::oneshot::channel();
+		let (accepted, sessions) = futures_channel::mpsc::unbounded();
+		let (stop, mut stopping) = futures_channel::oneshot::channel();
+		let (done, stopped) = futures_channel::oneshot::channel();
 		let subscriber = origin.clone();
 		drop(kio::clock::sim::spawn(async move {
 			loop {
-				futures::select_biased! {
-					_ = stopping => break,
-					request = futures::FutureExt::fuse(listener.accept()) => {
+				tokio::select! {
+					biased;
+					Ok(()) = &mut stopping => break,
+					request = listener.accept() => {
 						let Ok(request) = request else { break };
 						if let Ok(session) = request.with_subscriber(subscriber.clone()).ok().await {
 							let _ = accepted.unbounded_send(session);
@@ -451,7 +452,7 @@ const LIFE: Duration = Duration::from_millis(100);
 /// the client leaves it, as a draining relay does.
 fn bounce(
 	mut server: Server,
-	log: futures::channel::mpsc::UnboundedSender<Instant>,
+	log: futures_channel::mpsc::UnboundedSender<Instant>,
 	uri: impl Fn(usize) -> String + 'static,
 ) {
 	drop(kio::clock::sim::spawn(async move {
@@ -490,16 +491,13 @@ async fn ping_pong(
 	network: &Network,
 	rotate: bool,
 	backoff: moq_tokio::Backoff,
-) -> (
-	moq_tokio::Connecting,
-	futures::channel::mpsc::UnboundedReceiver<Instant>,
-) {
+) -> (moq_tokio::Connecting, futures_channel::mpsc::UnboundedReceiver<Instant>) {
 	let [a, b] = [0, 1].map(fleet_addr);
 	let tls = identity();
 	let server_a = Server::with_identity(network, a, tls.clone()).await;
 	let server_b = Server::with_identity(network, b, tls).await;
 	let fingerprints = server_a.fingerprints.clone();
-	let (log, accepts) = futures::channel::mpsc::unbounded();
+	let (log, accepts) = futures_channel::mpsc::unbounded();
 	let to = move |addr: SocketAddr| {
 		move |n: usize| match rotate {
 			true => format!("moqt://{addr}/?jwt={n}"),
@@ -536,7 +534,7 @@ fn redialer(
 
 /// How long the client took to redial after each of `hops` GOAWAYs: the time between two
 /// accepts, less the [`LIFE`] the first one served before its GOAWAY.
-async fn redial_waits(accepts: &mut futures::channel::mpsc::UnboundedReceiver<Instant>, hops: usize) -> Vec<Duration> {
+async fn redial_waits(accepts: &mut futures_channel::mpsc::UnboundedReceiver<Instant>, hops: usize) -> Vec<Duration> {
 	let mut last = kio::clock::timeout(TIMEOUT, accepts.recv())
 		.await
 		.expect("never connected")
@@ -615,7 +613,7 @@ fn a_redirect_loop_stops_at_the_retry_window() {
 /// and ends the connection, so this fails on a backoff the hops should never take.
 async fn migrates_without_backing_off(
 	connection: moq_tokio::Connecting,
-	accepts: &mut futures::channel::mpsc::UnboundedReceiver<Instant>,
+	accepts: &mut futures_channel::mpsc::UnboundedReceiver<Instant>,
 	hops: usize,
 ) {
 	tokio::select! {
@@ -649,7 +647,7 @@ fn a_one_way_rolling_restart_migrates_without_backing_off() {
 		let server_b = Server::with_identity(&network, b, tls.clone()).await;
 		let server_c = Server::with_identity(&network, c, tls).await;
 		let fingerprints = server_a.fingerprints.clone();
-		let (log, mut accepts) = futures::channel::mpsc::unbounded();
+		let (log, mut accepts) = futures_channel::mpsc::unbounded();
 		bounce(server_a, log.clone(), move |_| format!("moqt://{b}/"));
 		bounce(server_b, log.clone(), move |_| format!("moqt://{c}/"));
 		// The last server restarts in place, alternating a named URI and an empty one.

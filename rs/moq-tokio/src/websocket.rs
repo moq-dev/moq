@@ -1669,7 +1669,7 @@ mod duration_tests {
 #[cfg(test)]
 mod timeout_tests {
 	use super::*;
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 	use moq_net::transport::poll::Session as _;
 
 	/// A peer that upgrades but never sends its QMux parameters is refused at the accept's own
@@ -1746,7 +1746,7 @@ mod timeout_tests {
 #[cfg(test)]
 mod idle_timeout_tests {
 	use super::*;
-	use futures::StreamExt;
+	use futures_util::StreamExt;
 
 	/// Read a QUIC varint off the front of `buf`.
 	fn varint(buf: &mut &[u8]) -> u64 {

@@ -198,7 +198,7 @@ async fn pumping_at<T>(drain: &mut Drain, now: Instant, future: impl std::future
 	for _ in 0..1000 {
 		drain.collect();
 		drain.publish(now);
-		if let Some(result) = futures::FutureExt::now_or_never(future.as_mut()) {
+		if let Some(result) = futures_util::FutureExt::now_or_never(future.as_mut()) {
 			return result;
 		}
 		tokio::time::advance(drain.task.interval).await;
@@ -680,7 +680,7 @@ async fn subscribe(broadcast: &moq_net::broadcast::Consumer, name: &str) -> trac
 
 /// The same, without blocking: `None` once nothing more is buffered.
 fn try_next_frame(track: &mut track::Ordered) -> Option<moq_net::frame::Frame> {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 	let mut group = track.next_group().now_or_never()?.expect("ok")?;
 	group.read_frame().now_or_never()?.expect("ok")
 }
@@ -1040,7 +1040,7 @@ async fn each_root_sees_only_its_own_subtree() {
 	let mut routes = origin.consume().with_hidden(true).routes();
 	let live = |routes: &mut origin::Routes| {
 		let mut live = None;
-		while let Some(Some((update, active))) = futures::FutureExt::now_or_never(next_update(routes)) {
+		while let Some(Some((update, active))) = futures_util::FutureExt::now_or_never(next_update(routes)) {
 			if update.prefix.as_str() == view("c") {
 				live = Some(active);
 			}
@@ -1090,7 +1090,7 @@ async fn a_label_keeps_an_ended_roots_counts() {
 /// The announce events buffered so far in delivery order, as
 /// `(path, active, identity)`.
 fn take_identities(events: &mut origin::Routes) -> Vec<(String, bool, Identity)> {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 	let mut out = Vec::new();
 	while let Some(Some((update, active))) = next_update(events).now_or_never() {
 		let identity = update.route.identity().clone();
@@ -1121,7 +1121,7 @@ async fn request_root_stays_in_the_frame_while_held() {
 	let mut track = moq_json::snapshot::Consumer::<crate::BucketFrame>::new(handle.clone(), Default::default());
 	handle.info().await.expect("subscribe");
 	let drain = |track: &mut moq_json::snapshot::Consumer<crate::BucketFrame>| {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 		let mut frames = Vec::new();
 		while let Some(frame) = track.next().now_or_never() {
 			let frame = frame.expect("read").expect("frame").value;
@@ -1169,7 +1169,7 @@ async fn hold_presence(broadcast: &moq_net::broadcast::Consumer, label: &str) ->
 /// Compare the actual JSON record bytes with the same flood sent individually.
 #[tokio::test(start_paused = true)]
 async fn outcome_flood_matches_counters() {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 	use moq_net::stats::{Endpoint, Outcome, Refusal, RefusalKind};
 	let (producer, origin) = test_producer(None);
 	drive_tick().await;
@@ -1733,7 +1733,7 @@ async fn bucket_tracks_list_and_unlist_through_a_relay() {
 		next_listed(&mut drain, lingered, &mut tracks).await,
 		("acme".into(), false)
 	);
-	while let Some(read) = futures::FutureExt::now_or_never(acme.next()) {
+	while let Some(read) = futures_util::FutureExt::now_or_never(acme.next()) {
 		read.unwrap().expect("the broadcast lives on");
 	}
 	let mut beta_reader = stats.bucket(moq_net::Path::from_static("beta")).unwrap();
@@ -1755,7 +1755,7 @@ async fn bucket_tracks_list_and_unlist_through_a_relay() {
 	assert_eq!(frame.tiers[""].sessions.sessions_started, 1);
 	drop(beta);
 	assert!(
-		futures::FutureExt::now_or_never(next_update(&mut announced)).is_none(),
+		futures_util::FutureExt::now_or_never(next_update(&mut announced)).is_none(),
 		"bucket churn costs no announce"
 	);
 }
@@ -1777,7 +1777,7 @@ async fn a_relisted_bucket_starts_a_new_epoch_from_zero() {
 			.expect("listed");
 		let mut track = subscribe(broadcast, &name).await;
 		let mut first = None;
-		while let Some(group) = futures::FutureExt::now_or_never(track.next_group()) {
+		while let Some(group) = futures_util::FutureExt::now_or_never(track.next_group()) {
 			let start = group.unwrap().unwrap().start;
 			first = Some(first.map_or(start, |first: u64| first.min(start)));
 		}
@@ -1803,7 +1803,7 @@ async fn a_relisted_bucket_starts_a_new_epoch_from_zero() {
 	}
 	// The run's last counters, read without error, before the reader waits for the next run.
 	let mut last = first.clone();
-	while let Some(read) = futures::FutureExt::now_or_never(reader.next()) {
+	while let Some(read) = futures_util::FutureExt::now_or_never(reader.next()) {
 		last = read.unwrap().expect("the broadcast lives on");
 	}
 	assert_eq!(last.epoch, first.epoch);

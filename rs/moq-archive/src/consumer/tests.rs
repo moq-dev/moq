@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures::TryStreamExt;
+use futures_util::TryStreamExt;
 use kio::clock::{sleep, timeout};
 use moq_net::track::{Order, Position, Subscription};
 use moq_net::{Timescale, Timestamp, broadcast, track};
@@ -234,7 +234,7 @@ async fn unserved(broadcast: &broadcast::Producer, name: &str) -> bool {
 
 /// Run `consumer` just until `read` completes, then hand it back to refresh step by step.
 async fn answer<T>(consumer: &mut Consumer<Mock>, read: impl Future<Output = T>) -> T {
-	use futures::future::{Either, select};
+	use futures_util::future::{Either, select};
 	match select(std::pin::pin!(read), std::pin::pin!(consumer.serve())).await {
 		Either::Left((read, _)) => read,
 		Either::Right((run, _)) => panic!("stopped before the read completed: {run:?}"),
@@ -249,8 +249,8 @@ async fn until_get<T: std::fmt::Debug>(
 	key: &str,
 ) {
 	for _ in 0..100 {
-		assert!(futures::poll!(&mut read).is_pending());
-		assert!(futures::poll!(&mut run).is_pending());
+		assert!(futures_util::poll!(&mut read).is_pending());
+		assert!(futures_util::poll!(&mut run).is_pending());
 		if mock.gets().last().is_some_and(|get| get.contains(key)) {
 			return;
 		}
@@ -2162,7 +2162,7 @@ async fn retention_racing_refresh_keeps_following() {
 			HashSet::new(),
 			false,
 		));
-		assert!(futures::poll!(&mut pending).is_pending());
+		assert!(futures_util::poll!(&mut pending).is_pending());
 		archive.prune("t", 1).await;
 		gate.add_permits(4);
 		consumer.apply(pending.await.unwrap()).unwrap();
@@ -2274,7 +2274,7 @@ async fn cold_replay_reselects_the_newest_survivor() {
 		broadcast.clone(),
 		Config::default().with_retention(HOUR),
 	));
-	assert!(futures::poll!(&mut open).is_pending());
+	assert!(futures_util::poll!(&mut open).is_pending());
 	archive.prune("t", 8).await;
 	gate.add_permits(1);
 	let _run = tokio::spawn(open.await.unwrap().run());
@@ -2308,7 +2308,7 @@ async fn losing_a_continuation_aborts_only_that_group() {
 			HashSet::new(),
 			false,
 		));
-		assert!(futures::poll!(&mut pending).is_pending());
+		assert!(futures_util::poll!(&mut pending).is_pending());
 		archive.store.inner().delete(&archive.dir("t").join(key)).await.unwrap();
 		gate.add_permits(1);
 		consumer.apply(pending.await.unwrap()).unwrap();
@@ -2428,7 +2428,7 @@ async fn rolling_retention_follows_new_media_on_the_same_track() {
 	.await
 	.unwrap();
 	let mut run = Box::pin(consumer.run());
-	assert!(futures::poll!(&mut run).is_pending());
+	assert!(futures_util::poll!(&mut run).is_pending());
 	let _run = tokio::spawn(run);
 	let mut viewer = subscribe(&broadcast, "t").await;
 	let mut playing = group(&mut viewer).await.unwrap();

@@ -144,7 +144,7 @@ impl PeerLink {
 					Action::Wait(at) => Ok(at),
 					action => Err(action),
 				}) => action,
-				Some(result) = futures::future::OptionFuture::from(dialing.as_mut()) => {
+				Some(result) = futures_util::future::OptionFuture::from(dialing.as_mut()) => {
 					dialing = None;
 					let now = kio::clock::now();
 					match result {

@@ -157,7 +157,7 @@ async fn every_track_round_trips() {
 		.bucket(moq_net::Path::from_static("missing"))
 		.expect("follow a bucket");
 	assert!(
-		futures::FutureExt::now_or_never(missing.next()).is_none(),
+		futures_util::FutureExt::now_or_never(missing.next()).is_none(),
 		"an unlisted bucket waits to be listed"
 	);
 	let tier = &frame.tiers[""];
@@ -170,7 +170,7 @@ async fn every_track_round_trips() {
 		.presence(moq_net::Path::from_static("acme"))
 		.expect("subscribe presence");
 	let mut next = std::pin::pin!(presence.next());
-	assert!(futures::poll!(next.as_mut()).is_pending());
+	assert!(futures_util::poll!(next.as_mut()).is_pending());
 	drive_tick().await;
 	let frame = next.await.expect("read").expect("frame");
 	assert_eq!(frame.get("").expect("default tier").active(), 1);
@@ -180,7 +180,7 @@ async fn every_track_round_trips() {
 		.prefix(moq_net::Path::from_static("foo"))
 		.expect("subscribe prefix");
 	let mut next = std::pin::pin!(prefix.next());
-	assert!(futures::poll!(next.as_mut()).is_pending());
+	assert!(futures_util::poll!(next.as_mut()).is_pending());
 	drive_tick().await;
 	let frame = next.await.expect("read").expect("frame");
 	let tier = frame.get("").expect("default tier");
@@ -212,7 +212,7 @@ async fn bucket_drains_active_run_before_switch_and_listing_error() {
 	skipped
 		.update(&serde_json::json!({"epoch":"two"}), Timestamp::unscaled(0))
 		.unwrap();
-	assert!(futures::FutureExt::now_or_never(bucket.next()).is_none());
+	assert!(futures_util::FutureExt::now_or_never(bucket.next()).is_none());
 	drop(skipped.finish().unwrap());
 	let mut live = publish("three");
 	live.update(&serde_json::json!({"epoch":"three"}), Timestamp::unscaled(0))

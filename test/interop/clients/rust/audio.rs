@@ -55,7 +55,7 @@ async fn main() -> anyhow::Result<()> {
 			break renditions;
 		}
 	};
-	futures::future::try_join_all(
+	futures_util::future::try_join_all(
 		renditions
 			.iter()
 			.map(|(name, audio)| decode(&source, name, audio, prefix, audio_ms)),

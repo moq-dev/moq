@@ -22,7 +22,7 @@ _fuzz = ["kio/sim", "moq-mux/_fuzz", "moq-net/async"]
 [dependencies]
 anyhow = { workspace = true, features = ["backtrace"] }
 bytes = { workspace = true }
-futures = { workspace = true }
+futures-util = { workspace = true }
 hang = { workspace = true }
 kio = { workspace = true, features = ["runtime"] }
 # The RTMP handshake, chunk/message codec, and session state machines, so no
@@ -46,6 +46,8 @@ tracing = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
+futures-channel = { workspace = true }
+futures-util = { workspace = true, features = ["async-await"] }
 kio = { path = "../kio", features = ["sim"] }
 # The fuzz module's heap bound, which its tests replay.
 moq-mux = { path = "../moq-mux", features = ["_fuzz"] }

@@ -10,7 +10,8 @@ publish = false
 
 [dev-dependencies]
 bytes = { workspace = true }
-futures = { workspace = true }
+futures-channel = { workspace = true }
+futures-util = { workspace = true }
 hang = { path = "../hang" }
 kio = { path = "../kio", features = ["sim"] }
 kixel-net = { path = "../kixel-net", default-features = false, features = ["test-support"] }

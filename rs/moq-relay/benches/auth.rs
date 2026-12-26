@@ -83,7 +83,8 @@ impl Fixture {
 			let connection = client.clone().connect(url.clone()).await.unwrap();
 			producers.push(receive.recv().await.unwrap().1);
 			let auth = connection.auth();
-			let added = futures::future::join_all((0..tokens).map(|index| added(&auth, format!("token{index}")))).await;
+			let added =
+				futures_util::future::join_all((0..tokens).map(|index| added(&auth, format!("token{index}")))).await;
 			let added: Vec<_> = added.into_iter().map(|added| added.unwrap()).collect();
 			if session == 0 {
 				// `added` resolves once the peer grants the token, so its grant is already current.

@@ -254,7 +254,7 @@ async fn a_cancelled_rejection_still_closes() {
 		// The response cannot leave, so the rejection waits out its grace period.
 		gate.blocked.store(true, Ordering::SeqCst);
 		let mut reject = Box::pin(request.reject(http::StatusCode::SERVICE_UNAVAILABLE));
-		assert!(futures::poll!(&mut reject).is_pending());
+		assert!(futures_util::poll!(&mut reject).is_pending());
 		drop(reject);
 		let reason = conn.close_reason();
 		assert!(
@@ -367,7 +367,7 @@ async fn close_ends_at_the_deadline_on_a_stalled_socket() {
 /// stream's, since a kuic peer evicts unread streams to free a stuck connection window.
 #[tokio::test]
 async fn close_ends_when_the_peer_withholds_credit() {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 
 	let mut client_transport = crate::quic::driver::transport::Config::default();
 	client_transport.limits.stream_receive_window = std::num::NonZeroU64::new(1024);

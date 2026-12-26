@@ -66,7 +66,7 @@ pub use encoder::{Config, Encoded, Encoder, Pending};
 pub use producer::{Finished, Producer};
 
 #[cfg(test)]
-use futures::FutureExt;
+use futures_util::FutureExt;
 
 #[cfg(test)]
 mod test;

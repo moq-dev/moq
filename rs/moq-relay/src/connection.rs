@@ -6,7 +6,7 @@ use crate::{auth, cluster, incoming::Incoming, refusals::RefusalKind};
 
 use std::{pin::Pin, sync::Arc};
 
-use futures::FutureExt as _;
+use futures_util::FutureExt as _;
 use tracing::Instrument;
 use tracing::instrument::WithSubscriber;
 
@@ -277,7 +277,7 @@ pub(crate) async fn answer<R: Incoming>(
 	// Mapped, not awaited in an async block, which would hold a second copy of the
 	// session's state beside the one `hold` holds.
 	Ok(
-		futures::future::join(hold(session, lease, serving, registration), R::drive(driver))
+		futures_util::future::join(hold(session, lease, serving, registration), R::drive(driver))
 			.map(|(result, driven)| {
 				driven?;
 				result
@@ -287,7 +287,7 @@ pub(crate) async fn answer<R: Incoming>(
 }
 
 /// A started session's supervision, which runs until the session closes.
-type Supervision = futures::future::BoxFuture<'static, anyhow::Result<()>>;
+type Supervision = futures_util::future::BoxFuture<'static, anyhow::Result<()>>;
 
 /// The span every line about one connection logs under, on whichever runtime emits it.
 fn span(id: u64, remote: Option<std::net::SocketAddr>) -> tracing::Span {

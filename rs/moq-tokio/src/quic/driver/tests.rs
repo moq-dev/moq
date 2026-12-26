@@ -60,7 +60,7 @@ async fn handshake_timeout() {
 	let tick = Duration::from_millis(1);
 	clock.advance(HANDSHAKE_TIMEOUT - tick).unwrap();
 	tokio::task::yield_now().await;
-	assert!(futures::poll!(&mut connecting).is_pending());
+	assert!(futures_util::poll!(&mut connecting).is_pending());
 	clock.advance(tick).unwrap();
 	match handshake_watchdog(connecting).await {
 		Err(connection::Error::HandshakeTimeout) => {}
@@ -1346,6 +1346,11 @@ async fn remote_address_follows_migration() {
 	let server_addr = server.local_addr();
 	let client = factory.endpoint();
 
+	// The addresses the client moves between, all held at once so they differ.
+	let sockets = [(); 3].map(|()| UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+	let [first, _, last] = sockets.each_ref().map(|socket| socket.local_addr().unwrap());
+	let mut sockets = sockets.into_iter();
+
 	let trigger_migration = Arc::new(tokio::sync::Notify::new());
 	let trigger_migration_clone = trigger_migration.clone();
 
@@ -1358,7 +1363,7 @@ async fn remote_address_follows_migration() {
 		let mut stream = conn.accept_uni().await.unwrap();
 		assert_eq!(stream.read_to_end(16).await.unwrap(), b"hello");
 		let addr_a = conn.remote_address();
-		assert_eq!(addr_a.port(), 23_001);
+		assert_eq!(addr_a.port(), first.port());
 		assert_ne!(old_remote, addr_a);
 
 		trigger_migration_clone.notify_one();
@@ -1368,18 +1373,14 @@ async fn remote_address_follows_migration() {
 			assert_eq!(stream.read_to_end(16).await.unwrap(), b"hello");
 		}
 		let addr_b = conn.remote_address();
-		assert_eq!(addr_b.port(), 23_003);
+		assert_eq!(addr_b.port(), last.port());
 		assert_ne!(addr_a, addr_b);
 	}));
 
 	let client_conn = client.dial(server_addr, "localhost").unwrap().await.unwrap();
 
-	let mut port = 23_000;
 	let mut migrate = async || {
-		port += 1;
-		client
-			.rebind(UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)).unwrap())
-			.unwrap();
+		client.rebind(sockets.next().unwrap()).unwrap();
 
 		// send data from the new socket to trigger migration on the server
 		let mut stream = client_conn.open_uni(Default::default()).await.unwrap();
@@ -1539,7 +1540,7 @@ async fn close_releases_the_forward_socket() {
 /// connection's lock: a poisoned lock panics again in every handle's drop, aborting the process.
 #[tokio::test]
 async fn foreign_send_group_panics_cleanly() {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 	use std::panic::{AssertUnwindSafe, catch_unwind};
 
 	let _guard = subscribe();
@@ -2079,7 +2080,7 @@ fn close_after_its_runtime_stopped_returns() {
 	drop(runtime);
 	// Dropping the worker pool must also join its reactor, even with live handles.
 	assert!(server.inner.slot.is_released());
-	futures::executor::block_on(server.close(0u32.into(), "done"));
+	pollster::block_on(server.close(0u32.into(), "done"));
 	assert!(server.inner.slot.is_released());
 }
 
@@ -2746,7 +2747,7 @@ fn a_closed_connection_keeps_unread_data_only_for_its_handles() {
 #[cfg(feature = "test-support")]
 #[test]
 fn closed_waits_past_a_datagram_held_from_before_the_close() {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 
 	kio::clock::sim::run(async {
 		let Controlled { output, conn, peer, .. } = Controlled::connect().await;
@@ -2835,7 +2836,7 @@ async fn a_lost_connection_fails_datagrams_with_its_reason() {
 /// other backends, so a caller that exits the moment it resolves still tells the peer.
 #[tokio::test]
 async fn closed_waits_for_the_close_to_be_sent() {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 
 	let _guard = subscribe();
 	let endpoint = endpoint();

@@ -860,7 +860,7 @@ impl Relay {
 		// way. A worker only stops on error or on shutdown, so the first one to
 		// finish ends the relay the same way the shared accept loop does.
 		let quic_workers = {
-			let mut running = futures::stream::FuturesUnordered::new();
+			let mut running = futures_util::stream::FuturesUnordered::new();
 			if let Some(workers) = workers.as_mut() {
 				for member in workers.members() {
 					let index = member.index();
@@ -879,7 +879,7 @@ impl Relay {
 			}
 
 			async move {
-				use futures::StreamExt;
+				use futures_util::StreamExt;
 				match running.next().await {
 					Some(res) => res,
 					None => std::future::pending().await,
@@ -983,7 +983,7 @@ impl Relay {
 			_ = async {
 				tokio::join!(
 					drain(shutdown_trigger, shutdown.clone(), handlers.as_mut()),
-					futures::future::OptionFuture::from(took),
+					futures_util::future::OptionFuture::from(took),
 				)
 			} => Ok(()),
 			else => Ok(()),
@@ -1210,10 +1210,10 @@ mod tests {
 		let step = super::step("server.close", async { kio::clock::sleep(super::STEP_STALL * 2).await });
 		tokio::pin!(step);
 		tokio::time::advance(super::STEP_STALL / 2).await;
-		assert!(futures::FutureExt::now_or_never(&mut step).is_none());
+		assert!(futures_util::FutureExt::now_or_never(&mut step).is_none());
 		assert!(!logs.text().contains("shutdown step"), "{}", logs.text());
 		tokio::time::advance(super::STEP_STALL).await;
-		assert!(futures::FutureExt::now_or_never(&mut step).is_none());
+		assert!(futures_util::FutureExt::now_or_never(&mut step).is_none());
 		let text = logs.text();
 		assert!(text.contains("shutdown step is still running"), "{text}");
 		assert!(text.contains("server.close"), "{text}");
@@ -1224,7 +1224,7 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn pending_handshake_cannot_extend_the_drain_deadline() {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 		let window = std::time::Duration::from_secs(10);
 		let (trigger, shutdown) = crate::shutdown::Observer::new(window);
 		let _pending = shutdown.admission.enter();
@@ -1289,7 +1289,7 @@ mod tests {
 	/// into a relay that has already decided to exit under it.
 	#[tokio::test(start_paused = true)]
 	async fn arrival_as_the_drain_empties_is_counted_or_refused() {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 		let (trigger, shutdown) = crate::shutdown::Observer::new(std::time::Duration::from_secs(10));
 		let admission = shutdown.admission.clone();
 		let last = admission.enter().expect("admission open before the drain");

@@ -2,7 +2,7 @@ use super::*;
 use crate::frame::Frame;
 use bytes::Bytes;
 #[cfg(feature = "async")]
-use futures::FutureExt;
+use futures_util::FutureExt;
 
 /// A plain head of `entries` from its group's first object.
 fn whole(entries: Vec<Entry>) -> Head {

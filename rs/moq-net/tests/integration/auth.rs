@@ -11,7 +11,7 @@ use moq_net::frame::Frame;
 
 use std::time::Duration;
 
-use futures::StreamExt;
+use futures_util::StreamExt;
 use moq_net::{
 	Client, Error, Prefix, Prefixes, Server, Session, SessionError, StreamError, Version,
 	auth::{self, Grant},
@@ -234,7 +234,7 @@ async fn moqt_22_dropping_the_old_grant_with_its_renewal_keeps_the_announce() {
 
 		kio::clock::sleep(Duration::from_secs(1)).await;
 		assert!(
-			futures::FutureExt::now_or_never(second.closed()).is_none(),
+			futures_util::FutureExt::now_or_never(second.closed()).is_none(),
 			"the request ended with the grant its renewal replaced"
 		);
 
@@ -398,7 +398,7 @@ async fn wait_announced(origin: &origin::Consumer, path: &str, active: bool) {
 	};
 	// Take in the replay first, so a retraction is judged against what is announced now
 	// rather than against an empty start.
-	while let Some(update) = futures::FutureExt::now_or_never(announced.next()).flatten() {
+	while let Some(update) = futures_util::FutureExt::now_or_never(announced.next()).flatten() {
 		apply(&mut live, update);
 	}
 	loop {
@@ -515,7 +515,7 @@ async fn connect(opts: Options) -> Pair {
 		(session, requests, setup_token, driver)
 	};
 	let ((client, client_driver), (server, requests, setup_token, server_driver)) =
-		futures::join!(client_fut, server_fut);
+		futures_util::future::join(client_fut, server_fut).await;
 
 	Pair {
 		client,
@@ -534,8 +534,8 @@ async fn connect(opts: Options) -> Pair {
 fn serve(
 	mut requests: auth::Requests,
 	answer: impl Fn(&[u8]) -> Option<Grant> + 'static,
-) -> futures::channel::mpsc::UnboundedReceiver<(Vec<u8>, auth::Issued)> {
-	let (tx, rx) = futures::channel::mpsc::unbounded();
+) -> futures_channel::mpsc::UnboundedReceiver<(Vec<u8>, auth::Issued)> {
+	let (tx, rx) = futures_channel::mpsc::unbounded();
 	kio::clock::sim::spawn(async move {
 		let mut unanswered = Vec::new();
 		while let Some(request) = requests.next().await {
@@ -675,7 +675,7 @@ async fn a_cluster_link_withholds_what_its_grant_leaves_out(version: &'static st
 		late.announce().unwrap();
 		kio::clock::sleep(Duration::from_secs(1)).await;
 		assert_eq!(pair.client_transport.close_reason(), None);
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 		assert!(pair.server.closed().now_or_never().is_none(), "the link closed");
 		let mut routes = relay.consume().routes();
 		let crossed: Vec<_> = std::iter::from_fn(|| routes.try_next())
@@ -741,7 +741,7 @@ async fn an_unanswered_token_holds_the_check(version: &'static str) {
 			.unwrap();
 		bad.announce().unwrap();
 		kio::clock::sleep(Duration::from_secs(1)).await;
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 		assert!(
 			pair.server.closed().now_or_never().is_none(),
 			"publication refused before token answered"
@@ -946,7 +946,7 @@ async fn tokens_union_and_withdrawing_one_shrinks_it(version: &'static str) {
 /// The route events `routes` delivered for `path` so far.
 fn kinds(routes: &mut origin::Routes, path: &str) -> Vec<origin::RouteKind> {
 	let mut kinds = Vec::new();
-	while let Some(event) = futures::FutureExt::now_or_never(routes.next()).flatten() {
+	while let Some(event) = futures_util::FutureExt::now_or_never(routes.next()).flatten() {
 		if event.announce.prefix.as_str() == path {
 			kinds.push(event.kind);
 		}
@@ -1486,7 +1486,7 @@ struct Carried {
 	pair: Pair,
 	published: moq_net::track::Producer,
 	subscription: moq_net::track::Subscriber,
-	issued: futures::channel::mpsc::UnboundedReceiver<(Vec<u8>, auth::Issued)>,
+	issued: futures_channel::mpsc::UnboundedReceiver<(Vec<u8>, auth::Issued)>,
 	_broadcast: moq_net::origin::Route,
 }
 
@@ -1542,7 +1542,7 @@ async fn connect_carried(version: &'static str, tokens: &auth::Tokens, opts: Opt
 
 /// Take the server's verdicts until one for `token`, returning every one taken.
 async fn issued_until(
-	issued: &mut futures::channel::mpsc::UnboundedReceiver<(Vec<u8>, auth::Issued)>,
+	issued: &mut futures_channel::mpsc::UnboundedReceiver<(Vec<u8>, auth::Issued)>,
 	token: &[u8],
 ) -> Vec<(Vec<u8>, auth::Issued)> {
 	let mut taken = Vec::new();
@@ -1710,7 +1710,7 @@ async fn a_moqt_dial_keeps_the_credential_its_url_brought() {
 				.unwrap();
 			carried.subscription.recv_group().await.unwrap().expect("a group");
 			let sent: Vec<Vec<u8>> =
-				std::iter::from_fn(|| futures::FutureExt::now_or_never(carried.issued.next()).flatten())
+				std::iter::from_fn(|| futures_util::FutureExt::now_or_never(carried.issued.next()).flatten())
 					.map(|(token, _)| token)
 					.collect();
 			assert!(sent.iter().all(|token| token == b"peer"), "{version}: {sent:?}");
@@ -1762,9 +1762,10 @@ async fn a_live_subscription_survives_union_renewal(version: &'static str) {
 		let mut requests = pair.requests.take().unwrap();
 		let _setup = requests.next().await.unwrap().accept(Grant::default());
 		let auth = pair.client.auth();
-		let (first, first_grant) = futures::join!(added(&auth, "first"), async {
+		let (first, first_grant) = futures_util::future::join(added(&auth, "first"), async {
 			requests.next().await.unwrap().accept(grant(&[], &["room"]))
-		});
+		})
+		.await;
 		let first = first.unwrap();
 		let remote = received
 			.consume()
@@ -1787,9 +1788,10 @@ async fn a_live_subscription_survives_union_renewal(version: &'static str) {
 			.await
 			.unwrap();
 		subscription.recv_group().await.unwrap().unwrap();
-		let (renewed, _renewed_grant) = futures::join!(added(&auth, "renewal"), async {
+		let (renewed, _renewed_grant) = futures_util::future::join(added(&auth, "renewal"), async {
 			requests.next().await.unwrap().accept(grant(&[], &["room"]))
-		});
+		})
+		.await;
 		let _renewed = renewed.unwrap();
 		drop(first);
 		first_grant.closed().await;
@@ -1955,7 +1957,7 @@ async fn lite_07_a_revoked_grant_cancels_its_datagram_subscriptions() {
 					b"x".as_ref(),
 				))
 				.unwrap();
-			if let Some(Ok(datagram)) = futures::FutureExt::now_or_never(reader.recv()) {
+			if let Some(Ok(datagram)) = futures_util::FutureExt::now_or_never(reader.recv()) {
 				break datagram;
 			}
 			kio::clock::sleep(Duration::from_millis(10)).await;
@@ -2588,7 +2590,7 @@ async fn a_shared_handle_presents_its_token_on_every_session(version: &'static s
 		first.client.closed().await;
 		assert_eq!(token.grant().peek(), None, "no session is live");
 		assert!(
-			futures::FutureExt::now_or_never(token.closed()).is_none(),
+			futures_util::FutureExt::now_or_never(token.closed()).is_none(),
 			"a session ending is no verdict"
 		);
 
@@ -2607,7 +2609,7 @@ async fn a_shared_handle_presents_its_token_on_every_session(version: &'static s
 
 /// The setup token and the handle's token, in either order, once both are presented.
 async fn presented(
-	tokens: &mut futures::channel::mpsc::UnboundedReceiver<(Vec<u8>, auth::Issued)>,
+	tokens: &mut futures_channel::mpsc::UnboundedReceiver<(Vec<u8>, auth::Issued)>,
 ) -> Vec<(Vec<u8>, auth::Issued)> {
 	let mut both = vec![
 		tokens.next().await.expect("a token"),
@@ -2625,7 +2627,7 @@ async fn presented(
 /// after the drain rides only the successor: a draining session opens no new streams.
 async fn a_handle_backs_one_active_session(version: &'static str) {
 	within(async {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 
 		let handle = auth::Handle::new();
 		let options = || Options {
@@ -2701,7 +2703,7 @@ async fn a_handle_backs_one_active_session(version: &'static str) {
 /// GOAWAY, opens no request on the draining session: its successor presents it.
 async fn a_token_queued_before_our_goaway_rides_only_the_successor(version: &'static str) {
 	within(async {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 
 		let handle = auth::Handle::new();
 		let options = || Options {
@@ -2752,7 +2754,7 @@ async fn a_transient_refusal_is_presented_again(version: &'static str) {
 		})
 		.await;
 		let mut requests = pair.requests.take().unwrap();
-		let (tx, mut issued) = futures::channel::mpsc::unbounded();
+		let (tx, mut issued) = futures_channel::mpsc::unbounded();
 		kio::clock::sim::spawn(async move {
 			let mut undecided = vec![
 				SessionError::Internal,

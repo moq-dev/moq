@@ -14,7 +14,8 @@ use moq_net::frame::Frame;
 
 use std::time::Duration;
 
-use futures::{StreamExt, channel::mpsc};
+use futures_channel::mpsc;
+use futures_util::StreamExt;
 use moq_net::{Error, Timestamp, Version, origin, track};
 use support::harness::{MockConnectOptions, MockPair, connect_mock};
 

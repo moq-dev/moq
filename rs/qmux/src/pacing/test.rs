@@ -43,7 +43,7 @@ async fn revalidation_changes_a_blocked_write_and_lifts_a_blocked_read() {
 	relay.write_u8(1).await.unwrap();
 	let (mut read, mut write) = tokio::io::split(relay);
 	let mut next = Box::pin(async { tokio::join!(read.read_u8(), write.write_u8(2)) });
-	assert!(futures::poll!(&mut next).is_pending());
+	assert!(futures_util::poll!(&mut next).is_pending());
 	let start = clock::now();
 	pacer.receive.set(None);
 	pacer.send.set(cap(16));

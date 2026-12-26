@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
-use futures::future::{AbortHandle, Abortable};
-use futures::stream::{FuturesUnordered, StreamExt as _};
+use futures_util::future::{AbortHandle, Abortable};
+use futures_util::stream::{FuturesUnordered, StreamExt as _};
 use moq_net::frame::Frame;
 use moq_net::track::{Range, Start, Subscription};
 use moq_net::{Timescale, Timestamp, Version, cache, group, origin, track};

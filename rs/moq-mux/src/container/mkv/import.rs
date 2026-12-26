@@ -2447,7 +2447,7 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn truncation_fails_the_frame_cut_short() {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 
 		let (mut import, catalog, consumer) = import();
 		import.decode(&live(vec![entry(1, 1, "V_VP9")])).unwrap();
@@ -2468,7 +2468,7 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn truncated_finish_ends_tracks_with_accepted_content() {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 
 		let data = include_bytes!("test_data/opus.webm");
 		// The last packet is followed by 10 bytes of BlockGroup metadata: cut inside its payload,

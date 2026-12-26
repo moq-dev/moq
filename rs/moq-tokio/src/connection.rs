@@ -2644,7 +2644,7 @@ mod tests {
 		let revision = monitor.state().revision;
 		{
 			let mut abandoned = std::pin::pin!(monitor.state_changed(revision));
-			assert!(futures::poll!(&mut abandoned).is_pending());
+			assert!(futures_util::poll!(&mut abandoned).is_pending());
 		}
 		shared.retrying(&Error::ConnectFailed);
 		let first = monitor.state_changed(revision).await.unwrap();
@@ -2652,9 +2652,9 @@ mod tests {
 		assert_eq!(first.revision, second.revision);
 
 		let mut lifecycle = std::pin::pin!(monitor.lifecycle_changed(first.lifecycle_revision));
-		assert!(futures::poll!(&mut lifecycle).is_pending());
+		assert!(futures_util::poll!(&mut lifecycle).is_pending());
 		shared.retrying(&Error::ConnectFailed);
-		let Poll::Ready(Ok(repeated)) = futures::poll!(&mut lifecycle) else {
+		let Poll::Ready(Ok(repeated)) = futures_util::poll!(&mut lifecycle) else {
 			panic!("identical failed dial must wake lifecycle observers")
 		};
 		assert_ne!(repeated.lifecycle_revision, first.lifecycle_revision);
@@ -3407,7 +3407,7 @@ mod tests {
 	/// session's announcement serves an identity of its own.
 	#[tokio::test]
 	async fn a_fleet_drain_redials_through_a_fresh_resolve() {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 		const HANDOVER: Duration = Duration::from_millis(500);
 		const DEADLINE: Duration = Duration::from_secs(30);
 		let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
@@ -4113,7 +4113,7 @@ mod tests {
 		}
 		kio::clock::sleep(Duration::from_secs(30)).await;
 		assert!(
-			futures::FutureExt::now_or_never(server.closed()).is_none(),
+			futures_util::FutureExt::now_or_never(server.closed()).is_none(),
 			"the only serving session was cut"
 		);
 		connection

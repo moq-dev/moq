@@ -45,7 +45,7 @@
 
 pub mod consumer;
 #[cfg(test)]
-use futures::FutureExt;
+use futures_util::FutureExt;
 mod decoder;
 mod encoder;
 pub mod producer;

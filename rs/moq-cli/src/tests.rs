@@ -216,7 +216,7 @@ async fn a_signal_finishes_gateway_imports() {
 /// closes it, and the drain returns only once its lease recorded the shutdown.
 #[tokio::test(start_paused = true)]
 async fn drain_closes_a_stalled_session_at_the_deadline() {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 	use std::sync::atomic::{AtomicBool, Ordering};
 
 	let _signals = SIGNALS.lock().await;

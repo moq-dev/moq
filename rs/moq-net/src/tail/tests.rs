@@ -12,7 +12,7 @@ async fn the_grace_waits_for_a_stream_being_read() {
 
 	kio::clock::sleep(GRACE * 2).await;
 	assert!(
-		futures::poll!(settled.as_mut()).is_pending(),
+		futures_util::poll!(settled.as_mut()).is_pending(),
 		"a stream is still being read"
 	);
 
@@ -36,7 +36,10 @@ async fn a_proven_tail_waits_out_no_grace() {
 	if let Ok(mut tail) = tail.write() {
 		tail.expire(runtime.now());
 	}
-	assert!(futures::poll!(settled.as_mut()).is_pending(), "1 and 2 are still owed");
+	assert!(
+		futures_util::poll!(settled.as_mut()).is_pending(),
+		"1 and 2 are still owed"
+	);
 
 	if let Ok(mut tail) = tail.write() {
 		tail.account(1..3, runtime.now());
@@ -124,7 +127,7 @@ async fn an_evicted_span_expires_as_one_gap_at_grace() {
 	let mut waiting = std::pin::pin!(kio::wait(|waiter| {
 		settle.poll(waiter, |tail, now| tail.lost(std::slice::from_ref(&(1..1000)), now))
 	}));
-	assert!(futures::poll!(waiting.as_mut()).is_pending());
+	assert!(futures_util::poll!(waiting.as_mut()).is_pending());
 	kio::clock::sleep(GRACE).await;
 	waiting.await;
 	assert!(tail.read().lost(std::slice::from_ref(&(1..1000)), runtime.now()));
@@ -157,11 +160,11 @@ async fn an_expired_eviction_mark_does_not_mask_a_later_marks_deadline() {
 	let mut waiting = std::pin::pin!(kio::wait(|waiter| {
 		settle.poll(waiter, |tail, now| tail.lost(std::slice::from_ref(&(1001..2000)), now))
 	}));
-	assert!(futures::poll!(waiting.as_mut()).is_pending());
+	assert!(futures_util::poll!(waiting.as_mut()).is_pending());
 
 	// First mark expires; second mark has `half` left and must still arm a deadline.
 	kio::clock::sleep(half).await;
-	assert!(futures::poll!(waiting.as_mut()).is_pending());
+	assert!(futures_util::poll!(waiting.as_mut()).is_pending());
 	assert_eq!(
 		tail.read().eviction_expiry(1..2000, runtime.now()),
 		second_mark.checked_add(GRACE)

@@ -47,7 +47,7 @@ socket2 = { workspace = true }
 # The WebRTC stack: SDP, ICE, DTLS, RTP/RTCP, and SRTP.
 str0m = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync"] }
 tracing = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
@@ -57,7 +57,7 @@ uuid = { workspace = true, features = ["v4"] }
 windows-sys = { version = "0.101", features = ["Win32_System_IO", "Win32_Networking_WinSock"] }
 
 [dev-dependencies]
-futures = { workspace = true }
+futures-util = { workspace = true }
 kio = { path = "../kio", features = ["sim"] }
 klaw = { workspace = true }
 kuic = { path = "../kuic", features = ["sim"] }
@@ -67,7 +67,7 @@ moq-webrtc = { path = ".", default-features = false, features = ["test-support"]
 # Signs the tests' STUN requests as str0m does.
 rind = { workspace = true }
 swole = { workspace = true }
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["process", "rt-multi-thread", "test-util", "time"] }
 tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 

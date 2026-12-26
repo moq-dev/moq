@@ -576,7 +576,7 @@ impl<T: DeserializeOwned> kio::Task for Subscribing<T> {
 mod test {
 	use std::task::Poll;
 
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 	use serde_json::{Value, json};
 
 	use super::*;

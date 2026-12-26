@@ -1155,7 +1155,7 @@ fn stop_returns_after_the_connection_closes() {
 
 	// An application driving its own executor can reach NULL from inside it, and executors refuse
 	// to nest.
-	stopped(|session, element| futures::executor::block_on(async { session.stop(&element) }));
+	stopped(|session, element| pollster::block_on(async { session.stop(&element) }));
 
 	// A notify or bus sync handler can stop the element from a runtime worker. With the tasks
 	// parked, their wakeups land in that worker's own LIFO slot, which no other worker can steal, so

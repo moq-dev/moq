@@ -231,10 +231,11 @@ async fn hands_out_a_takeover_once(dynamic_at: &str) {
 	let mut announced = origin.consume().follow("live", None).unwrap();
 
 	// The wait is on the dynamic route's answer when the exact path takes over under another identity.
-	let (_takeover, _publish) = futures::join!(available(&mut announced), async {
+	let (_takeover, _publish) = futures_util::future::join(available(&mut announced), async {
 		let _unanswered = requested(&dynamic).await;
 		origin.route("live", RouteOptions::default()).unwrap()
-	});
+	})
+	.await;
 	none(&mut announced).await;
 }
 
@@ -257,10 +258,11 @@ async fn announced_waits_for_another_identity_after_a_dropped_takeover() {
 	let dynamic = origin.claim("live", RouteOptions::default()).unwrap();
 	let mut announced = origin.consume().follow("live", None).unwrap();
 
-	let (takeover, _publish) = futures::join!(available(&mut announced), async {
+	let (takeover, _publish) = futures_util::future::join(available(&mut announced), async {
 		let _unanswered = requested(&dynamic).await;
 		origin.route("live", RouteOptions::default()).unwrap()
-	});
+	})
+	.await;
 	drop(takeover);
 	none(&mut announced).await;
 
@@ -277,13 +279,14 @@ async fn announced_hands_out_a_gap_while_resolving_once() {
 	let dynamic = origin.claim("", RouteOptions::default()).unwrap();
 	let mut announced = origin.consume().follow("live", None).unwrap();
 
-	let (_arrival, _publish) = futures::join!(available(&mut announced), async {
+	let (_arrival, _publish) = futures_util::future::join(available(&mut announced), async {
 		let _unanswered = requested(&dynamic).await;
 		drop(dynamic);
 		// A gap, well inside the second `available` waits.
 		kio::clock::sleep(Duration::from_millis(600)).await;
 		origin.route("live", RouteOptions::default()).unwrap()
-	});
+	})
+	.await;
 	none(&mut announced).await;
 }
 
@@ -302,9 +305,10 @@ async fn announced_hands_out_the_identity_again_after_an_end() {
 	ended(&mut announced).await;
 	let dynamic = origin.forward("", route(&identity)).unwrap();
 	let served = broadcast::Info::new().produce();
-	let (again, ()) = futures::join!(available(&mut announced), async {
+	let (again, ()) = futures_util::future::join(available(&mut announced), async {
 		requested(&dynamic).await.serve(&served);
-	});
+	})
+	.await;
 	assert!(again.is_clone(&first), "the route above did not carry the identity on");
 }
 
@@ -390,22 +394,24 @@ async fn announced_reports_a_dropped_prepared_answer() {
 	let origin = Hop::new(1).unwrap().produce();
 	let claim = origin.claim("live", RouteOptions::default()).unwrap();
 	let mut announced = origin.consume().follow("live", None).unwrap();
-	let (result, ()) = futures::join!(
+	let (result, ()) = futures_util::future::join(
 		kio::clock::timeout(Duration::from_secs(1), announced.available()),
 		async {
 			let prepared = requested(&claim).await.route(RouteOptions::hidden()).unwrap();
 			drop(prepared);
-		}
-	);
+		},
+	)
+	.await;
 	assert!(matches!(
 		result.expect("the selected refusal must answer"),
 		Err(Error::Stream(crate::StreamError::Unroutable))
 	));
 	// The refusing route is not asked again, and the next announcement is handed out.
-	let ((), again) = futures::join!(
+	let ((), again) = futures_util::future::join(
 		none(&mut announced),
-		kio::clock::timeout(Duration::from_secs(1), claim.requested())
-	);
+		kio::clock::timeout(Duration::from_secs(1), claim.requested()),
+	)
+	.await;
 	assert!(again.is_err(), "the refusing route was asked again");
 	drop(claim);
 	let identity = Identity::random();
@@ -417,14 +423,15 @@ async fn announced_reports_a_dropped_prepared_answer() {
 }
 
 async fn refuse(announced: &mut Following, claim: &crate::origin::Claim) {
-	let (result, ()) = futures::join!(
+	let (result, ()) = futures_util::future::join(
 		kio::clock::timeout(Duration::from_secs(1), announced.available()),
 		async {
 			requested(claim)
 				.await
 				.reject(Error::Stream(crate::StreamError::Unroutable));
-		}
-	);
+		},
+	)
+	.await;
 	assert!(matches!(
 		result.expect("the refusal must answer"),
 		Err(Error::Stream(crate::StreamError::Unroutable))
@@ -459,9 +466,10 @@ async fn announced_retries_a_refusal_on_a_covering_claim_announced_alike() {
 
 	drop(exact);
 	let served = broadcast::Info::new().produce();
-	let (_again, ()) = futures::join!(available(&mut announced), async {
+	let (_again, ()) = futures_util::future::join(available(&mut announced), async {
 		requested(&above).await.serve(&served);
-	});
+	})
+	.await;
 }
 
 /// A refusal is asked again once another handler at the same filing takes over, even when the
@@ -488,9 +496,10 @@ async fn announced_retries_a_refusal_on_another_handler_announced_alike() {
 	// Removing the winner selects the first handler again.
 	drop(second);
 	let served = broadcast::Info::new().produce();
-	let (_again, ()) = futures::join!(available(&mut announced), async {
+	let (_again, ()) = futures_util::future::join(available(&mut announced), async {
 		requested(&first).await.serve(&served);
-	});
+	})
+	.await;
 }
 
 /// A refusal is reported once, and the follower then waits for the serving route to change
@@ -500,14 +509,15 @@ async fn announced_waits_for_a_route_change_after_a_refusal() {
 	let origin = Hop::new(1).unwrap().produce();
 	let claim = origin.claim("live", RouteOptions::default()).unwrap();
 	let mut announced = origin.consume().follow("live", None).unwrap();
-	let (result, ()) = futures::join!(
+	let (result, ()) = futures_util::future::join(
 		kio::clock::timeout(Duration::from_secs(1), announced.available()),
 		async {
 			requested(&claim)
 				.await
 				.reject(Error::Stream(crate::StreamError::NotFound))
-		}
-	);
+		},
+	)
+	.await;
 	assert!(matches!(
 		result.expect("the refusal answers"),
 		Err(Error::Stream(crate::StreamError::NotFound))
@@ -539,14 +549,15 @@ async fn announced_does_not_retry_a_refusal_after_a_takeover() {
 	let _first = available(&mut announced).await;
 
 	drop(exact);
-	let (result, ()) = futures::join!(
+	let (result, ()) = futures_util::future::join(
 		kio::clock::timeout(Duration::from_secs(1), announced.available()),
 		async {
 			requested(&dynamic)
 				.await
 				.reject(Error::Stream(crate::StreamError::NotFound))
-		}
-	);
+		},
+	)
+	.await;
 	assert!(matches!(
 		result.expect("the refusal answers"),
 		Err(Error::Stream(crate::StreamError::NotFound))

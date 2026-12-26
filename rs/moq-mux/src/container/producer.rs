@@ -3326,7 +3326,7 @@ mod tests {
 
 		let mut groups: Vec<Vec<(u32, u128)>> = Vec::new();
 		let mut spans = Vec::new();
-		futures::executor::block_on(async {
+		pollster::block_on(async {
 			while let Some(mut group) = consumer.recv_group().await.unwrap() {
 				let mut frames = Vec::new();
 				while let Some(frame) = group.read_frame().await.unwrap() {

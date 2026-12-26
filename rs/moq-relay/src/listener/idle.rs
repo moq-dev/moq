@@ -17,7 +17,7 @@ use axum::{
 };
 use axum_server::accept::Accept;
 use bytes::Bytes;
-use futures::{future::BoxFuture, task::AtomicWaker};
+use futures_util::{future::BoxFuture, task::AtomicWaker};
 use http_body::{Body as _, Frame, SizeHint};
 use hyper_util::server::conn::auto;
 use kio::clock::{Instant, Sleep};

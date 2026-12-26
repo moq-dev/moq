@@ -47,7 +47,8 @@ axum = { workspace = true }
 axum-server = { workspace = true, features = ["tls-rustls-no-provider"] }
 bytes = { workspace = true }
 bytesize = "2.4.2"
-futures = { workspace = true }
+futures-channel = { workspace = true }
+futures-util = { workspace = true, features = ["std"] }
 hex = { workspace = true }
 http-body = { workspace = true }
 # Reclaims the socket under a WebSocket upgrade.
@@ -75,7 +76,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_with = { workspace = true, features = ["json", "base64"] }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { workspace = true }
 # The upgrade's accept key; qmux runs the frames after it.
 tokio-tungstenite = { workspace = true, features = ["connect", "handshake"] }
@@ -104,6 +105,7 @@ sd-notify = { workspace = true }
 windows-sys = { version = "0.101", features = ["Win32_System_SystemInformation"] }
 
 [dev-dependencies]
+futures-util = { workspace = true, features = ["async-await"] }
 # An HTTP/2 client, so the admission bench can hold many requests on one connection.
 h2 = { workspace = true }
 # Clocks only the test moves, wall time included, so a grant's life is exact.
@@ -122,6 +124,7 @@ moq-shaper = { path = "../moq-shaper", features = ["test"] }
 # The tests dial and serve bare QUIC and WebTransport through moq-tokio's driver.
 moq-tokio = { path = "../moq-tokio", features = ["test-support"] }
 pem = { workspace = true }
+pollster = { workspace = true }
 proptest = { workspace = true }
 rcgen = { workspace = true, features = ["pem"] }
 rind-rcgen = { workspace = true }

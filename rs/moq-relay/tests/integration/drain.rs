@@ -13,7 +13,7 @@ use std::{
 	time::Duration,
 };
 
-use futures::FutureExt;
+use futures_util::FutureExt;
 use moq_auth::lease;
 use moq_net::transport::memory;
 use moq_relay::{Accepted, Connection, auth, shutdown};

@@ -451,7 +451,7 @@ cfg_aliases = "0.2.2"
 # Native Vulkan producer for the opt-in Vulkan/CUDA interop hardware exercise.
 ash = { workspace = true }
 # `poll!`, to cancel an `encode::Sink` request exactly where a `select!` would.
-futures = { workspace = true }
+futures-util = { workspace = true, features = ["async-await"] }
 # `Manual::install`, a clock the capture-loop tests move while the encoder thread works.
 kio = { path = "../kio", features = ["manual"] }
 klaw = { workspace = true }

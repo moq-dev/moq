@@ -260,7 +260,7 @@ async fn a_failed_access_unit_costs_only_its_picture() {
 		let intact = 1 - corrupt;
 		let frame = if corrupt == 1 {
 			// The track is still live and holds nothing more to decode.
-			let std::task::Poll::Ready(frame) = futures::poll!(Box::pin(consumer.next_frame())) else {
+			let std::task::Poll::Ready(frame) = futures_util::poll!(Box::pin(consumer.next_frame())) else {
 				panic!("the picture waits for another access unit");
 			};
 			frame
@@ -364,7 +364,7 @@ async fn priority_reaches_the_subscription_and_moves_in_place() {
 	assert_eq!(consumer.options().priority, 10);
 
 	// Park a read on the empty track, so the reader is held by the read in flight.
-	assert!(futures::poll!(Box::pin(consumer.read())).is_pending());
+	assert!(futures_util::poll!(Box::pin(consumer.read())).is_pending());
 	consumer.set_priority(-20);
 	assert_eq!(published.subscription().map(|sub| sub.ranges[0].priority), Some(-20));
 
@@ -414,9 +414,9 @@ async fn a_moved_max_delay_reaches_the_subscription() {
 	assert_eq!(consumer.max_delay(), Duration::from_secs(5), "past the max age");
 
 	// Park a read on the empty track, so the reader is held by the read in flight.
-	assert!(futures::poll!(Box::pin(consumer.read())).is_pending());
+	assert!(futures_util::poll!(Box::pin(consumer.read())).is_pending());
 	consumer.set_max_delay(Duration::from_secs(3));
-	assert!(futures::poll!(Box::pin(consumer.read())).is_pending());
+	assert!(futures_util::poll!(Box::pin(consumer.read())).is_pending());
 	assert_eq!(
 		live_max(&published),
 		Some(Duration::from_secs(3)),
@@ -895,7 +895,7 @@ async fn video_arrivals_move_the_shared_clock() {
 	}
 	assert!(schedule.delay() >= Duration::from_millis(300), "{:?}", schedule.delay());
 	let held = consumer.delay();
-	assert!(futures::poll!(Box::pin(consumer.read())).is_pending());
+	assert!(futures_util::poll!(Box::pin(consumer.read())).is_pending());
 	consumer.set_max_delay(Duration::from_secs(1));
 	assert_eq!(consumer.delay(), held);
 }

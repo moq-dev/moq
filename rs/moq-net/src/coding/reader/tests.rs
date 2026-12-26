@@ -1,7 +1,7 @@
 use crate::frame::Frame;
 use std::{collections::VecDeque, sync::Arc};
 
-use futures::FutureExt;
+use futures_util::FutureExt;
 
 use super::*;
 use crate::StreamError;

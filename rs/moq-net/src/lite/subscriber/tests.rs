@@ -5,7 +5,7 @@ use crate::coding::{Decode, Encode};
 use crate::frame::Frame;
 use crate::lite::test_transport::SinkSession;
 use crate::model::ProduceTest;
-use futures::FutureExt;
+use futures_util::FutureExt;
 
 /// A metadata group dropped while its ingest waits to admit a header still finds the
 /// GROUP_END buffered behind it: no payload follows that header, so the drain skips none.
@@ -5898,7 +5898,7 @@ async fn session_death_rejects_a_track_waiting_for_info() {
 	let consumer = broadcast.consume();
 	let mut waiting = std::pin::pin!(consumer.track("video").unwrap().subscribe(None));
 	assert!(
-		futures::poll!(waiting.as_mut()).is_pending(),
+		futures_util::poll!(waiting.as_mut()).is_pending(),
 		"waiting on the publisher"
 	);
 	let request = dynamic.requested_track().now_or_never().unwrap().expect("request");
@@ -6011,7 +6011,7 @@ async fn an_unused_track_stops_waiting_for_info() {
 		let consumer = broadcast.consume();
 		let mut waiting = Box::pin(consumer.track("video").unwrap().subscribe(None));
 		assert!(
-			futures::poll!(waiting.as_mut()).is_pending(),
+			futures_util::poll!(waiting.as_mut()).is_pending(),
 			"{stage}: waiting on the publisher"
 		);
 		let request = dynamic.requested_track().now_or_never().unwrap().expect("request");
@@ -7206,7 +7206,7 @@ async fn an_unused_track_stops_waiting_for_auth() {
 	let mut dynamic = broadcast.requests();
 	let consumer = broadcast.consume();
 	let mut waiting = Box::pin(consumer.track("video").unwrap().subscribe(None));
-	assert!(futures::poll!(waiting.as_mut()).is_pending());
+	assert!(futures_util::poll!(waiting.as_mut()).is_pending());
 	let request = dynamic.requested_track().now_or_never().unwrap().expect("request");
 
 	let mut run = TrackServeRun::new(
@@ -7294,7 +7294,7 @@ async fn establish_sends_one_registered_subscribe() {
 		std::pin::pin!(serve.handle_subscription(&mut producer, &mut sub, Some(Subscription::default()), true));
 
 	// Parked on the first write: the stream is open and nothing has been sent yet.
-	assert!(futures::poll!(establish.as_mut()).is_pending());
+	assert!(futures_util::poll!(establish.as_mut()).is_pending());
 	assert_eq!(session.log.bi_opens(), 1);
 	assert!(subscribes.lock().contains_key(&0), "registered before the wire");
 
@@ -9927,7 +9927,7 @@ async fn an_unknown_announce_type_keeps_the_stream() {
 	let mut cursor = consumer.routes();
 
 	let mut run = std::pin::pin!(kio::wait(|waiter| prefix.poll(waiter)));
-	assert!(futures::poll!(run.as_mut()).is_pending());
+	assert!(futures_util::poll!(run.as_mut()).is_pending());
 
 	cursor.expect_next_active("a").await;
 	cursor.expect_next_active("b").await;
@@ -10318,7 +10318,7 @@ async fn a_counted_initial_set_catches_up() {
 	assert!(!cursor.is_synced(), "held from the request on");
 
 	let mut run = std::pin::pin!(kio::wait(|waiter| prefix.poll(waiter)));
-	assert!(futures::poll!(run.as_mut()).is_pending());
+	assert!(futures_util::poll!(run.as_mut()).is_pending());
 
 	cursor.assert_next_active("a");
 	assert!(!cursor.is_synced(), "never before an earlier event is read");
@@ -10339,7 +10339,7 @@ async fn a_partial_initial_set_holds() {
 	let (mut prefix, consumer) = root_prefix(VERSION, crate::lite::test_transport::ScriptedSession::new(script));
 	let mut cursor = consumer.routes();
 	let mut run = std::pin::pin!(kio::wait(|waiter| prefix.poll(waiter)));
-	assert!(futures::poll!(run.as_mut()).is_pending());
+	assert!(futures_util::poll!(run.as_mut()).is_pending());
 
 	cursor.assert_next_active("a");
 	assert!(!cursor.is_synced());
@@ -10358,7 +10358,7 @@ async fn an_empty_initial_set_catches_up_at_once() {
 	let (mut prefix, consumer) = root_prefix(VERSION, crate::lite::test_transport::ScriptedSession::new(script));
 	let cursor = consumer.routes();
 	let mut run = std::pin::pin!(kio::wait(|waiter| prefix.poll(waiter)));
-	assert!(futures::poll!(run.as_mut()).is_pending());
+	assert!(futures_util::poll!(run.as_mut()).is_pending());
 	assert!(cursor.is_synced());
 }
 
@@ -10670,7 +10670,7 @@ async fn an_unmarked_version_catches_up_on_the_request() {
 	let cursor = consumer.routes();
 	assert!(!cursor.is_synced());
 	let mut run = std::pin::pin!(kio::wait(|waiter| prefix.poll(waiter)));
-	assert!(futures::poll!(run.as_mut()).is_pending());
+	assert!(futures_util::poll!(run.as_mut()).is_pending());
 	assert!(cursor.is_synced());
 }
 
@@ -10691,7 +10691,7 @@ async fn announce_init_is_the_initial_set() {
 	);
 	let mut cursor = consumer.routes();
 	let mut run = std::pin::pin!(kio::wait(|waiter| prefix.poll(waiter)));
-	assert!(futures::poll!(run.as_mut()).is_pending());
+	assert!(futures_util::poll!(run.as_mut()).is_pending());
 	assert!(!cursor.is_synced());
 	cursor.assert_next_active("a");
 	assert!(cursor.is_synced());

@@ -5,8 +5,8 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt};
+use futures_util::stream::BoxStream;
+use futures_util::{StreamExt, TryStreamExt};
 use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
 use object_store::path::Path;
@@ -287,13 +287,13 @@ impl Mock {
 		if let Some(blocked) = &state.stall_offset
 			&& Some(blocked) == offset
 		{
-			return futures::stream::pending().boxed();
+			return futures_util::stream::pending().boxed();
 		}
 		let listed = match state.unordered {
-			true => futures::stream::once(async move {
+			true => futures_util::stream::once(async move {
 				let mut metas: Vec<ObjectMeta> = listed.try_collect().await?;
 				metas.sort_by(|a, b| b.location.cmp(&a.location));
-				Ok::<_, object_store::Error>(futures::stream::iter(metas.into_iter().map(Ok)))
+				Ok::<_, object_store::Error>(futures_util::stream::iter(metas.into_iter().map(Ok)))
 			})
 			.try_flatten()
 			.boxed(),
@@ -301,7 +301,7 @@ impl Mock {
 		};
 		match state.fail_lists {
 			true => listed
-				.chain(futures::stream::once(async { Err(unsupported("list")) }))
+				.chain(futures_util::stream::once(async { Err(unsupported("list")) }))
 				.boxed(),
 			false => listed,
 		}
@@ -405,7 +405,7 @@ impl ObjectStore for Mock {
 				let mut state = state.lock().unwrap();
 				state.ops.push(Op::Delete(path.to_string()));
 				let failed = state.fail_deletes.iter().any(|p| path.as_ref().contains(p));
-				futures::future::ready(match failed {
+				futures_util::future::ready(match failed {
 					true => Err(unsupported("delete")),
 					false => Ok(path),
 				})

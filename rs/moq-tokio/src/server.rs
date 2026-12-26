@@ -22,9 +22,9 @@ pub use kuic_sock::admission::{Admission, Admitted};
 
 // Only the transports that finish their handshake in a spawned future need `.boxed()`;
 // the stream listeners hand back an already-built `Request`.
-use futures::FutureExt;
+use futures_util::FutureExt;
 // The pending handshakes of the transports `Server` accepts itself.
-use futures::{
+use futures_util::{
 	future::BoxFuture,
 	stream::{FuturesUnordered, StreamExt},
 };
@@ -1216,7 +1216,7 @@ impl StreamListeners {
 		let StreamPhase::Serving { rx, tasks } = &mut self.phase else {
 			return None;
 		};
-		let died = futures::future::select_all(tasks.iter_mut());
+		let died = futures_util::future::select_all(tasks.iter_mut());
 		// The channel closes only once every loop is gone, which can be seen before
 		// the dead loop's handle resolves, so wait for that handle to say why.
 		let (res, index, _) = tokio::select! {
@@ -2106,7 +2106,7 @@ mod tests {
 		mut stalled: impl tokio::io::AsyncRead + Unpin,
 		second: impl Future<Output = Result<S, E>>,
 	) {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 		use tokio::io::AsyncReadExt;
 		stalled.read_u8().await.expect("first handshake started");
 		assert!(

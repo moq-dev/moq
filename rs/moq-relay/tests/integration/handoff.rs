@@ -9,7 +9,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures::FutureExt;
+use futures_util::FutureExt;
 use kixel_net::{
 	stream::{Acceptor, Claim, Dial, Dialed, Error, Metadata, RecvStream, RefuseCode, SendStream},
 	transport::poll::{RecvStream as _, SendStream as _},

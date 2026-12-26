@@ -23,7 +23,7 @@ fn imported(text: &str, count: usize, cursor: usize) -> usize {
 	let fetcher = fetcher(&base);
 	let (consumed, usage) = measure(|| {
 		let playlist = Media::parse(text.as_bytes()).unwrap();
-		futures::FutureExt::now_or_never(track.consume_segments(&fetcher, &playlist, &base))
+		futures_util::FutureExt::now_or_never(track.consume_segments(&fetcher, &playlist, &base))
 	});
 	assert_eq!(consumed.expect("a gap is not fetched").unwrap(), count - cursor);
 	assert_eq!(track.next_sequence, Some(count as u64));

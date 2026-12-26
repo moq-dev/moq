@@ -85,7 +85,7 @@ fn source_frame() -> Arc<moq_video::Frame> {
 /// Feed `frame` to every rung at once, as each rung task does with the shared feed.
 async fn feed(sinks: &mut [(moq_video::Size, moq_video::encode::Sink)], frame: &Arc<moq_video::Frame>, scale: Scale) {
 	let resize = moq_video::resize::Config::default();
-	futures::future::join_all(sinks.iter_mut().map(|(size, sink)| async {
+	futures_util::future::join_all(sinks.iter_mut().map(|(size, sink)| async {
 		let frame = match scale {
 			Scale::Caller => Arc::new(frame.resize(*size, &resize).unwrap()),
 			Scale::Encoder => frame.clone(),

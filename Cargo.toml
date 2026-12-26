@@ -96,7 +96,8 @@ cudarc = { version = "0.19", default-features = false, features = ["driver", "fa
 dispatch2 = "0.3.1"
 ebml-iterable = "0.7.1"
 flate2 = { version = "1.1", default-features = false }
-futures = "0.3"
+futures-channel = { version = "0.3", default-features = false, features = ["std"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 h2 = "0.4"
 hang = { version = "0.22.3", path = "rs/hang" }
 hashbrown = { version = "0.17.1", default-features = false }

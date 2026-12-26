@@ -22,7 +22,7 @@ mod linux {
 		time::Duration,
 	};
 
-	use futures::future::join_all;
+	use futures_util::future::join_all;
 	use moq_tokio::quic::driver::connection::Connection;
 	use moq_uring::quic::demux::{Demux, Transmit, WebRtc};
 	use swole::bench;

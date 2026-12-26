@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use crate::support::AppendNext;
 use crate::support::AtStart;
-use futures::StreamExt;
-use futures::channel::mpsc;
+use futures_channel::mpsc;
+use futures_util::StreamExt;
 use moq_net::{Error, Version, group, origin, track};
 
 /// Within the subscriber's one-minute budget, so a group that never continues is a hang

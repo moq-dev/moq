@@ -818,7 +818,7 @@ async fn the_catalog_a_recording_ends_with_hides_nothing() {
 	emptied.sync = again.sync;
 	recording.catalog.update(&emptied, at(20)).unwrap();
 	let store = recording.finish().await;
-	let updates: Vec<_> = futures::TryStreamExt::try_collect::<Vec<_>>(counting.list(None))
+	let updates: Vec<_> = futures_util::TryStreamExt::try_collect::<Vec<_>>(counting.list(None))
 		.await
 		.unwrap()
 		.into_iter()
@@ -1325,7 +1325,7 @@ async fn an_archived_group_without_an_end_may_miss_media() {
 async fn prune(recording: &Recording, name: &str, before: Duration) {
 	let store = &recording.counting;
 	let prefix = format!("rec/{name}/");
-	let objects: Vec<_> = futures::TryStreamExt::try_collect(store.list(None)).await.unwrap();
+	let objects: Vec<_> = futures_util::TryStreamExt::try_collect(store.list(None)).await.unwrap();
 	let objects = objects.into_iter().map(|object: ObjectMeta| object.location);
 	let mut objects: Vec<_> = objects
 		.filter(|path| path.as_ref().starts_with(&prefix) && is_media(path.as_ref()))

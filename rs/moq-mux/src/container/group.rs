@@ -280,7 +280,7 @@ mod tests {
 	/// successor or the group's end times it.
 	#[tokio::test]
 	async fn a_live_video_frame_is_not_held_for_its_successor() {
-		use futures::FutureExt;
+		use futures_util::FutureExt;
 
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast.create_track("media", timed()).unwrap();

@@ -45,7 +45,7 @@ async fn a_goaway_does_not_cancel_a_pending_request() {
 		let mut messages = Messages::new(crate::driver::Transport::new(session.clone()));
 		let mut finished = false;
 		assert!(
-			futures::poll!(kio::wait(|waiter| poll_cancel(
+			futures_util::poll!(kio::wait(|waiter| poll_cancel(
 				&mut stream,
 				&mut finished,
 				&mut messages,

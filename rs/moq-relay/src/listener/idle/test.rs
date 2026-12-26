@@ -267,14 +267,14 @@ fn responses(large: usize) -> Router {
 			"/endless",
 			get(|| async {
 				let frame = || Ok::<_, std::convert::Infallible>(Bytes::from_static(&[0; 1024]));
-				Body::from_stream(futures::stream::repeat_with(frame))
+				Body::from_stream(futures_util::stream::repeat_with(frame))
 			}),
 		)
 }
 
 /// A body producing a frame each time one is sent.
 fn produced(frames: Frames) -> Body {
-	Body::from_stream(futures::stream::unfold(frames, |mut frames| async {
+	Body::from_stream(futures_util::stream::unfold(frames, |mut frames| async {
 		let frame = frames.recv().await?;
 		Some((Ok::<_, std::convert::Infallible>(frame), frames))
 	}))

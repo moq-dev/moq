@@ -53,8 +53,8 @@ async fn acquisition(version: &str, carries_identity: bool) {
 		other => panic!("expected the first route, got {other:?}"),
 	};
 	let mut pending = Box::pin(remote.track("catalog.json").unwrap().subscribe(None));
-	let request = match futures::future::select(Box::pin(dynamic.requested_track()), &mut pending).await {
-		futures::future::Either::Left((request, _)) => request.unwrap(),
+	let request = match futures_util::future::select(Box::pin(dynamic.requested_track()), &mut pending).await {
+		futures_util::future::Either::Left((request, _)) => request.unwrap(),
 		_ => panic!("catalog resolved before the publisher answered"),
 	};
 	// The publisher is still available and the old session remains alive. Holding

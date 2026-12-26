@@ -5,7 +5,7 @@ use crate::{
 	shutdown::Observer,
 	sim,
 };
-use futures::{FutureExt, StreamExt};
+use futures_util::{FutureExt, StreamExt};
 use kio::clock::sim::{idle, run_seeded, spawn};
 use klaw::{Disabled, Explore, Fair, Machine, Property};
 use std::time::Duration;

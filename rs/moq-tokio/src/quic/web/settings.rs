@@ -1,4 +1,3 @@
-use futures::try_join;
 use tokio::io::AsyncReadExt;
 
 use super::session::Sorter;
@@ -18,7 +17,7 @@ impl Settings {
 		let send = Self::open(conn);
 
 		// Run both tasks concurrently until one errors or they both complete.
-		let (send, sorter) = try_join!(send, recv)?;
+		let (send, sorter) = tokio::try_join!(biased; send, recv)?;
 		Ok((Self(send), sorter))
 	}
 

@@ -1,5 +1,5 @@
 use super::*;
-use futures::FutureExt;
+use futures_util::FutureExt;
 use std::time::Duration;
 
 /// Present `token` on `handle` and wait for its first verdict.

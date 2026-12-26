@@ -50,7 +50,7 @@ tracing = { workspace = true }
 [dev-dependencies]
 anyhow = { workspace = true }
 # `join_all`, so the ladder bench feeds every rung at once like the rung tasks do.
-futures = { workspace = true }
+futures-util = { workspace = true, features = ["async-await"] }
 kio = { path = "../kio", features = ["manual", "runtime", "sim"] }
 moq-tokio = { path = "../moq-tokio" }
 # The tests encode with OpenH264, the one encoder a GPU-less host has, so they
@@ -61,7 +61,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 swole = { workspace = true }
 # test-util unlocks tokio::time::pause for the deterministic live-feed tests.
-tokio = { workspace = true, features = ["full", "test-util"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
 tracing-test = { workspace = true }
 url = { workspace = true }
 usage-rs = { workspace = true }

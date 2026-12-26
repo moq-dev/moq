@@ -286,7 +286,7 @@ fn a_drain_waits_on_no_vanished_peer() {
 					drop(kio::clock::sim::spawn(connection.run()));
 				}
 			};
-			futures::future::select(std::pin::pin!(accept), std::pin::pin!(observer.drained())).await;
+			futures_util::future::select(std::pin::pin!(accept), std::pin::pin!(observer.drained())).await;
 			listener.close().await;
 		});
 
@@ -384,7 +384,7 @@ async fn deliver(network: &Network, publish: &Relay, subscribe: &Relay) -> Vec<u
 		groups.sort();
 		groups
 	};
-	let ((), groups) = futures::join!(write, read);
+	let ((), groups) = futures_util::future::join(write, read).await;
 	drop(broadcast);
 	groups
 }
@@ -573,7 +573,7 @@ async fn bulk(tracks: usize, chunk: usize, read: usize, window: Option<u64>) {
 		}
 		group.finish().unwrap();
 		// Held until the reads end: dropping a track unfinished aborts it.
-		futures::future::pending::<()>().await;
+		futures_util::future::pending::<()>().await;
 	};
 	let read = |index: usize| {
 		let viewer = viewer.clone();
@@ -627,11 +627,11 @@ async fn bulk(tracks: usize, chunk: usize, read: usize, window: Option<u64>) {
 			}
 		}
 	};
-	let writes = futures::future::join_all(sources.into_iter().map(write));
-	let reads = futures::future::join_all((0..tracks).map(read));
+	let writes = futures_util::future::join_all(sources.into_iter().map(write));
+	let reads = futures_util::future::join_all((0..tracks).map(read));
 	kio::clock::timeout(Duration::from_secs(600), async {
-		futures::pin_mut!(writes, reads);
-		futures::future::select(writes, reads).await;
+		futures_util::pin_mut!(writes, reads);
+		futures_util::future::select(writes, reads).await;
 	})
 	.await
 	.expect("the transfer stalled");

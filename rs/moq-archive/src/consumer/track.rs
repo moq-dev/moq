@@ -4,7 +4,7 @@ use std::ops;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
-use futures::future::{self, Either};
+use futures_util::future::{self, Either};
 use moq_net::track::{FillGroups, Position};
 use moq_net::{Timescale, Timestamp, frame, group, track};
 use object_store::ObjectStore;

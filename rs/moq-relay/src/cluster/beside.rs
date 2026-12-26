@@ -7,7 +7,7 @@
 //! routes between such a client and the rest of the cluster, and its tunnels where both
 //! relays take them.
 
-use futures::{FutureExt as _, future::BoxFuture};
+use futures_util::{FutureExt as _, future::BoxFuture};
 use kixel_net::transport::poll;
 use moq_net::clock::Instant;
 use tokio::{net::UnixStream, sync::oneshot};

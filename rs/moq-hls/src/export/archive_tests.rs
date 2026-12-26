@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use futures::stream::BoxStream;
+use futures_util::stream::BoxStream;
 use moq_archive::Store;
 use moq_net::{Timescale, Timestamp, track};
 use object_store::memory::InMemory;

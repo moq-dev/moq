@@ -22,7 +22,7 @@ mod gateway;
 use std::{fmt, net::SocketAddr, time::Duration};
 
 use bytes::Bytes;
-use futures::future::join_all;
+use futures_util::future::join_all;
 use gateway::{Read, Verified, read, verify};
 use kio::clock::{Instant, sim};
 use moq_net::origin;
@@ -389,7 +389,7 @@ mod play {
 					let copies = join_all((0..case.players).map(|player| {
 						read::<()>(players.clone(), path(&format!("broadcast{broadcast}/player{player}")))
 					}));
-					futures::future::join(source, copies).await
+					futures_util::future::join(source, copies).await
 				}
 			});
 			let reads = kio::clock::timeout(TIMEOUT, join_all(reads))

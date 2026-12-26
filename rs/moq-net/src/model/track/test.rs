@@ -836,7 +836,7 @@ fn largest_ends_at_the_declared_end() {
 	use std::sync::atomic::{AtomicBool, Ordering};
 
 	struct Flag(AtomicBool);
-	impl futures::task::ArcWake for Flag {
+	impl futures_util::task::ArcWake for Flag {
 		fn wake_by_ref(flag: &Arc<Self>) {
 			flag.0.store(true, Ordering::SeqCst);
 		}
@@ -868,7 +868,7 @@ fn largest_ends_at_the_declared_end() {
 	);
 
 	let flag = Arc::new(Flag(AtomicBool::new(false)));
-	let waiter = kio::Waiter::new(futures::task::waker(flag.clone()));
+	let waiter = kio::Waiter::new(futures_util::task::waker(flag.clone()));
 	assert!(subscriber.poll_largest(&waiter).is_pending());
 	group.finish().unwrap();
 	assert!(
@@ -905,7 +905,7 @@ async fn largest_starts_with_the_sources_report() {
 /// Wakes record that a parked poll was woken.
 struct Flag(std::sync::atomic::AtomicBool);
 
-impl futures::task::ArcWake for Flag {
+impl futures_util::task::ArcWake for Flag {
 	fn wake_by_ref(flag: &Arc<Self>) {
 		flag.0.store(true, std::sync::atomic::Ordering::SeqCst);
 	}
@@ -914,7 +914,7 @@ impl futures::task::ArcWake for Flag {
 impl Flag {
 	fn waiter() -> (Arc<Self>, kio::Waiter) {
 		let flag = Arc::new(Self(Default::default()));
-		let waiter = kio::Waiter::new(futures::task::waker(flag.clone()));
+		let waiter = kio::Waiter::new(futures_util::task::waker(flag.clone()));
 		(flag, waiter)
 	}
 
@@ -1058,7 +1058,7 @@ fn a_time_end_between_created_groups_waits_for_the_keys_below_it() {
 	producer.skip_groups(1_501..2_000);
 	// A live waiter, since the skip settles the fill the reader asked as it polls.
 	let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-	let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken))));
+	let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken))));
 	assert!(matches!(ordered.poll_next_group(&waiter), Poll::Ready(Ok(Some(group))) if group.start == 1_500));
 	assert!(matches!(ordered.poll_next_group(&noop), Poll::Ready(Ok(None))));
 	assert!(matches!(arrival.poll_recv_group(&noop), Poll::Ready(Ok(None))));
@@ -2788,7 +2788,7 @@ fn fresh_expiry_scan_does_not_wake_track_consumers() {
 	assert_eq!(consumer.assert_group().start, 0);
 
 	let woken = Arc::new(AtomicBool::new(false));
-	let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
+	let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
 	assert!(consumer.poll_recv_group(&waiter).is_pending());
 
 	// A frame write wakes the readers following the largest, and only them. The live group's
@@ -2798,7 +2798,7 @@ fn fresh_expiry_scan_does_not_wake_track_consumers() {
 	assert_eq!(follower.poll_largest(&noop), Poll::Ready(Some(Position::group(1))));
 	live.write_frame(Frame::new(live.key_time(), b"x".as_slice())).unwrap();
 	let advanced = Arc::new(AtomicBool::new(false));
-	let largest = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(advanced.clone()))));
+	let largest = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(advanced.clone()))));
 	assert!(follower.poll_largest(&largest).is_pending());
 
 	live.write_frame(Frame::new(live.key_time(), b"y".as_slice())).unwrap();
@@ -2917,7 +2917,7 @@ async fn a_parked_read_wakes_at_its_wall_deadline() {
 		// The successor never presents a frame, so media time never bounds the held group.
 		let _successor = producer.append_next().unwrap();
 		let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-		let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
+		let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
 		assert!(reading.poll_read_frame(&waiter).is_pending());
 		if !primed {
 			elapse(&producer, Duration::ZERO);
@@ -3030,7 +3030,7 @@ async fn a_frameless_successor_ages_its_predecessor() {
 		assert!(reading.read_frame().now_or_never().unwrap().unwrap().is_some());
 
 		let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-		let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
+		let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
 		assert!(reading.poll_read_frame(&waiter).is_pending());
 		let _successor = producer.create_empty(group::Info { start: 1 }).unwrap();
 		assert!(
@@ -3496,7 +3496,7 @@ async fn the_aggregate_is_not_clamped_to_the_publisher_max_age() {
 			.unwrap()
 			.subscribe(Subscription::default().with_max(Duration::from_secs(60)))
 	);
-	assert!(futures::poll!(waiting.as_mut()).is_pending());
+	assert!(futures_util::poll!(waiting.as_mut()).is_pending());
 	let request = dynamic.requested_track().await.unwrap();
 	// Capped by the local ceiling alone.
 	let before = request.subscription().unwrap().max_age();
@@ -3527,7 +3527,7 @@ async fn a_huge_ceiling_keeps_an_unbounded_demand_unbounded() {
 	let consumer = broadcast.consume();
 	let unbounded = Subscription::default().with_max(None);
 	let mut waiting = std::pin::pin!(consumer.track("test").unwrap().subscribe(unbounded));
-	assert!(futures::poll!(waiting.as_mut()).is_pending());
+	assert!(futures_util::poll!(waiting.as_mut()).is_pending());
 	let request = dynamic.requested_track().await.unwrap();
 	assert_eq!(request.subscription().unwrap().max_age(), None);
 	let _ = request.accept(Info::timed());
@@ -4964,7 +4964,7 @@ fn a_held_group_waits_for_a_time_start_that_may_place_at_it() {
 			)
 			.unwrap();
 		let woken = Arc::new(AtomicBool::new(false));
-		let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
+		let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
 		assert!(
 			ordered.poll_next_item(&waiter).is_pending(),
 			"placed at {placed}: group 2 may contain time 5"
@@ -5104,7 +5104,7 @@ fn a_closed_track_releases_groups_past_a_held_group_its_join_never_placed() {
 		.unwrap();
 	// The read registers before it judges, so the close wakes it whenever it lands.
 	let woken = Arc::new(AtomicBool::new(false));
-	let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
+	let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
 	assert!(
 		ordered.poll_next_item(&waiter).is_pending(),
 		"the join may start at group 2"
@@ -5319,7 +5319,7 @@ fn a_successors_first_frame_wakes_an_ordered_read_owed_a_gap() {
 		let mut two = producer.create_empty(group::Info { start: 2 }).unwrap();
 		let mut three = producer.create_empty(group::Info { start: 3 }).unwrap();
 		let woken = Arc::new(AtomicBool::new(false));
-		let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
+		let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
 		assert!(ordered.poll_next_item(&waiter).is_pending(), "group 1 is owed");
 		// The edge moves to 2000, but group 1 reaches as far as group 3 starts: still in budget.
 		three
@@ -6581,7 +6581,7 @@ fn an_open_read_asks_for_a_sealed_copys_final_group_before_it_ends() {
 		assert!(read(&waiter).is_pending(), "ordered={ordered}: 8000 is unknown");
 		assert_eq!(producer.subscription().unwrap().asks, [8000], "ordered={ordered}");
 		let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-		let parked = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
+		let parked = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
 		assert!(read(&parked).is_pending());
 		producer.time_starts([(8000, Some(2000))]);
 		assert!(woken.load(std::sync::atomic::Ordering::Relaxed), "ordered={ordered}");
@@ -6636,7 +6636,7 @@ fn an_open_read_on_a_sealed_copy_wakes_at_its_final_groups_first_frame() {
 			assert!(matches!(read(&noop), Poll::Ready(Ok(Some(group))) if group.start == start));
 		}
 		let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-		let parked = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
+		let parked = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
 		assert!(read(&parked).is_pending(), "ordered={ordered}");
 		last.write_frame(Frame::new(last.key_time(), &b"x"[..])).unwrap();
 		assert!(woken.load(std::sync::atomic::Ordering::Relaxed), "ordered={ordered}");
@@ -6668,7 +6668,7 @@ fn a_sealed_copys_largest_ends_once_no_join_asks_for_its_tail() {
 		Poll::Ready(Some(Position::group(2000)))
 	);
 	let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-	let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
+	let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
 	assert!(edge.poll_largest(&waiter).is_pending());
 	drop(reader);
 	assert!(
@@ -7442,7 +7442,7 @@ fn a_parked_read_wakes_only_once_the_edge_reaches_its_deadline() {
 	assert!(held.read_frame().now_or_never().unwrap().unwrap().is_some());
 
 	let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-	let waker = futures::task::waker(Arc::new(FlagWake(woken.clone())));
+	let waker = futures_util::task::waker(Arc::new(FlagWake(woken.clone())));
 	let mut cx = std::task::Context::from_waker(&waker);
 	let mut next = std::pin::pin!(held.read_frame());
 	assert!(next.as_mut().poll(&mut cx).is_pending());
@@ -7535,7 +7535,7 @@ fn a_received_group_lands_with_its_skip() {
 		consumer: Consumer,
 		seen: std::sync::Mutex<Option<u64>>,
 	}
-	impl futures::task::ArcWake for Gap {
+	impl futures_util::task::ArcWake for Gap {
 		fn wake_by_ref(gap: &Arc<Self>) {
 			*gap.seen.lock().unwrap() = Some(gap.consumer.skipped_below(9));
 		}
@@ -7547,7 +7547,7 @@ fn a_received_group_lands_with_its_skip() {
 		consumer: producer.consume(),
 		seen: Default::default(),
 	});
-	let waiter = kio::Waiter::new(futures::task::waker(gap.clone()));
+	let waiter = kio::Waiter::new(futures_util::task::waker(gap.clone()));
 	assert!(subscriber.poll_recv_group(&waiter).is_pending());
 	let Ok(Received::Group(_group)) = producer.create_group_at(group::Info { start: 9 }, 0, 5..9) else {
 		panic!("nothing holds group 9");
@@ -7746,7 +7746,7 @@ fn an_adopted_high_pts_wakes_the_group_drift_deadline() {
 	let mut held = subscriber.recv_group().now_or_never().unwrap().unwrap().unwrap();
 	assert!(held.read_frame().now_or_never().unwrap().unwrap().is_some());
 	let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-	let waker = futures::task::waker(Arc::new(FlagWake(woken.clone())));
+	let waker = futures_util::task::waker(Arc::new(FlagWake(woken.clone())));
 	let mut cx = std::task::Context::from_waker(&waker);
 	let mut next = std::pin::pin!(held.read_frame());
 	assert!(next.as_mut().poll(&mut cx).is_pending());
@@ -7808,7 +7808,7 @@ fn a_parked_read_watches_its_edge_abort() {
 	assert!(held.read_frame().now_or_never().unwrap().unwrap().is_some());
 
 	let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-	let waker = futures::task::waker(Arc::new(FlagWake(woken.clone())));
+	let waker = futures_util::task::waker(Arc::new(FlagWake(woken.clone())));
 	let mut cx = std::task::Context::from_waker(&waker);
 	let mut next = std::pin::pin!(held.read_frame());
 	assert!(next.as_mut().poll(&mut cx).is_pending());
@@ -7865,7 +7865,7 @@ fn a_parked_read_watches_the_replacement_for_an_aborted_successor() {
 	assert!(held.read_frame().now_or_never().unwrap().unwrap().is_some());
 
 	let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-	let waker = futures::task::waker(Arc::new(FlagWake(woken.clone())));
+	let waker = futures_util::task::waker(Arc::new(FlagWake(woken.clone())));
 	let mut cx = std::task::Context::from_waker(&waker);
 	let mut next = std::pin::pin!(held.read_frame());
 	assert!(next.as_mut().poll(&mut cx).is_pending());
@@ -7944,7 +7944,7 @@ fn a_parked_read_watches_its_overtaken_edge_abort() {
 	assert!(held.read_frame().now_or_never().unwrap().unwrap().is_some());
 
 	let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-	let waker = futures::task::waker(Arc::new(FlagWake(woken.clone())));
+	let waker = futures_util::task::waker(Arc::new(FlagWake(woken.clone())));
 	let mut cx = std::task::Context::from_waker(&waker);
 	let mut next = std::pin::pin!(held.read_frame());
 	assert!(next.as_mut().poll(&mut cx).is_pending());
@@ -7985,7 +7985,7 @@ fn revealing_a_presented_group_wakes_a_read_it_expires() {
 	assert!(held.read_frame().now_or_never().unwrap().unwrap().is_some());
 
 	let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-	let waker = futures::task::waker(Arc::new(FlagWake(woken.clone())));
+	let waker = futures_util::task::waker(Arc::new(FlagWake(woken.clone())));
 	let mut cx = std::task::Context::from_waker(&waker);
 	let mut next = std::pin::pin!(held.read_frame());
 	assert!(next.as_mut().poll(&mut cx).is_pending());
@@ -8053,7 +8053,7 @@ fn poll_past_wakes_when_a_later_group_starts() {
 
 	let producer = track_producer("test", Info::timed());
 	let woken = Arc::new(AtomicBool::new(false));
-	let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
+	let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
 	assert!(producer.poll_past(0, &waiter).is_pending());
 
 	let mut group = producer.create_empty(group::Info { start: 1 }).unwrap();
@@ -8084,7 +8084,10 @@ async fn a_frameless_group_that_ends_empty_ends_its_readers() {
 
 		let ended = {
 			let mut next = std::pin::pin!(reading.read_frame());
-			assert!(futures::poll!(next.as_mut()).is_pending(), "the group is still open");
+			assert!(
+				futures_util::poll!(next.as_mut()).is_pending(),
+				"the group is still open"
+			);
 			match abort {
 				true => group.handle().abort(Error::Stream(StreamError::Cancel)).unwrap(),
 				false => {
@@ -8151,13 +8154,13 @@ async fn real_time_reads_a_live_stream_without_truncating_it() {
 			// Parked at the end of the current group: every frame is read and no FIN
 			// has landed.
 			let mut end = std::pin::pin!(reading.read_frame());
-			assert!(futures::poll!(end.as_mut()).is_pending(), "parked on the FIN");
+			assert!(futures_util::poll!(end.as_mut()).is_pending(), "parked on the FIN");
 
 			// The next keyframe opens its group. The verdict is taken here, in the
 			// window before the previous group's FIN arrives.
 			let mut opened = producer.append_next().unwrap();
 			write(&mut opened, gop(n)[0]);
-			let verdict = futures::poll!(end.as_mut());
+			let verdict = futures_util::poll!(end.as_mut());
 
 			open.finish().unwrap();
 			let res = match verdict {
@@ -8209,7 +8212,7 @@ async fn a_budget_is_measured_from_the_readers_position() {
 	assert!(reading.read_frame().await.unwrap().is_some());
 
 	let mut end = std::pin::pin!(reading.read_frame());
-	assert!(futures::poll!(end.as_mut()).is_pending(), "parked at 1900ms");
+	assert!(futures_util::poll!(end.as_mut()).is_pending(), "parked at 1900ms");
 
 	// The next GOP opens. The reader is 100ms behind it, inside its 1s budget.
 	let mut next = producer.append_next().unwrap();
@@ -8219,7 +8222,7 @@ async fn a_budget_is_measured_from_the_readers_position() {
 	))
 	.unwrap();
 	assert!(
-		futures::poll!(end.as_mut()).is_pending(),
+		futures_util::poll!(end.as_mut()).is_pending(),
 		"a reader inside its budget is not expired by the next group opening"
 	);
 
@@ -9864,7 +9867,7 @@ fn dropped_subscriber_wakes_the_aggregate() {
 	let a = producer.subscribe(Subscription::default().prioritized(5));
 
 	let woken = Arc::new(AtomicBool::new(false));
-	let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
+	let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
 
 	// Prime the cursor, then confirm the next poll parks.
 	assert!(matches!(
@@ -9898,7 +9901,7 @@ fn widest_subscriber_update_wakes_the_aggregate() {
 	let mut wide = producer.subscribe(Subscription::default());
 
 	let woken = Arc::new(AtomicBool::new(false));
-	let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
+	let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
 
 	assert!(matches!(
 		producer.poll_subscription_changed(&waiter),
@@ -9921,7 +9924,7 @@ fn widest_subscriber_update_wakes_the_aggregate() {
 /// An [`ArcWake`] that just records that it was woken.
 struct FlagWake(Arc<std::sync::atomic::AtomicBool>);
 
-impl futures::task::ArcWake for FlagWake {
+impl futures_util::task::ArcWake for FlagWake {
 	fn wake_by_ref(arc_self: &Arc<Self>) {
 		arc_self.0.store(true, std::sync::atomic::Ordering::SeqCst);
 	}
@@ -10727,7 +10730,7 @@ async fn a_parked_reader_wakes_when_the_tail_grace_passes() {
 		producer.finish_at(Position::group(end)).unwrap();
 
 		let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-		let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
+		let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
 		assert!(
 			arrival.poll_recv_group(&waiter).is_pending(),
 			"end {end}: held at the hole"
@@ -11203,7 +11206,7 @@ fn a_resolved_cut_releases_the_end() {
 		head.abort();
 		producer.finish_at(Position::group(2)).unwrap();
 		let woken = Arc::new(AtomicBool::new(false));
-		let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
+		let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
 		assert!(producer.poll_closed(&waiter).is_pending(), "{resolve}");
 
 		match resolve {
@@ -11451,7 +11454,7 @@ fn closed_waits_for_open_groups_below_the_end() {
 	let open = producer.append_next().unwrap();
 	producer.finish_at(Position::group(1)).unwrap();
 	let woken = Arc::new(AtomicBool::new(false));
-	let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
+	let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
 	assert!(producer.poll_closed(&waiter).is_pending(), "group 0 may still abort");
 	open.finish().unwrap();
 	assert!(woken.load(Ordering::SeqCst), "the group finishing wakes the wait");
@@ -12300,7 +12303,7 @@ fn next_group_waits_on_a_local_gap_until_skipped() {
 	producer.skip_groups(1..2);
 	// A live waiter, since the skip settles the fill the reader asked for key 1 as it polls.
 	let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-	let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken))));
+	let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken))));
 	assert!(matches!(consumer.poll_next_group(&waiter), Poll::Ready(Ok(Some(group))) if group.start == 2));
 }
 
@@ -12361,7 +12364,7 @@ fn next_group_passes_an_owed_group_at_the_budget() {
 	assert_eq!(drain_ordered(&mut consumer), [0]);
 
 	let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-	let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
+	let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
 	assert!(consumer.poll_next_group(&waiter).is_pending());
 	elapse(&producer, budget - Duration::from_millis(1));
 	assert!(!woken.load(Ordering::SeqCst), "woken before the budget");
@@ -12392,7 +12395,7 @@ fn next_group_passes_an_owed_group_past_the_media_deadline() {
 		.write_frame(Frame::new(Timestamp::from_millis(7000).unwrap(), &b"start"[..]))
 		.unwrap();
 	let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-	let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
+	let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
 	assert!(consumer.poll_next_group(&waiter).is_pending(), "group 6 is still owed");
 	woken.store(false, Ordering::SeqCst);
 	later
@@ -12423,7 +12426,7 @@ fn next_group_rejudges_an_owed_group_when_a_lower_successor_lands() {
 		.unwrap();
 
 	let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-	let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
+	let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
 	assert!(consumer.poll_next_group(&waiter).is_pending(), "group 1 is still owed");
 	// Group 1 reaches only to group 2's start, a full budget behind the edge.
 	put(&producer, 2, Some(2000));
@@ -12505,7 +12508,7 @@ fn next_group_passes_an_owed_group_when_its_gap_folds() {
 	producer.modify().unwrap().reclaim_aborted(2);
 
 	let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-	let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
+	let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
 	assert!(consumer.poll_next_group(&waiter).is_pending(), "group 1 is still owed");
 	elapse(&producer, Duration::from_millis(9));
 	assert!(!woken.load(Ordering::SeqCst), "woken before the gap folds");
@@ -14182,7 +14185,7 @@ async fn fetch_group_given_up() {
 		let mut pending = consumer.fetch_group(5, None);
 		let _unanswered = requests.requested_fill_group().await.unwrap();
 		let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-		let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
+		let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
 		assert!(kio::Task::poll(&mut *pending, &waiter).is_pending());
 		if skip {
 			requests.skip_groups(5..7);
@@ -15144,7 +15147,7 @@ async fn fetch_ignores_a_group_that_starts_too_late() {
 	// resolving to the tail.
 	let mut fetch = std::pin::pin!(consumer.fetch_group(0, None));
 	assert!(
-		futures::poll!(fetch.as_mut()).is_pending(),
+		futures_util::poll!(fetch.as_mut()).is_pending(),
 		"must not answer from the tail"
 	);
 
@@ -15757,7 +15760,7 @@ async fn a_fetched_head_settles_the_end_once_it_finishes() {
 		for polled in [false, true] {
 			let (producer, head) = live_group_under_a_writing_head(live.clone()).await;
 			let woken = Arc::new(AtomicBool::new(false));
-			let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
+			let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
 			if polled {
 				assert!(
 					producer.poll_closed(&waiter).is_pending(),
@@ -15798,7 +15801,7 @@ async fn an_aborted_head_hands_the_end_back_to_the_live_copy() {
 	for (live, settles) in [(None, true), (Some(Error::Stream(StreamError::App(5))), false)] {
 		let (producer, head) = live_group_under_a_writing_head(live.clone()).await;
 		let woken = Arc::new(AtomicBool::new(false));
-		let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
+		let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
 		assert!(producer.poll_closed(&waiter).is_pending(), "{live:?}");
 
 		head.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
@@ -15874,7 +15877,7 @@ async fn an_aborted_fetch_below_the_end_does_not_hold_it() {
 			.write_frame(Frame::new(fetched.key_time(), bytes::Bytes::from_static(b"backfill")))
 			.unwrap();
 		let woken = Arc::new(AtomicBool::new(false));
-		let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
+		let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
 		if parked {
 			producer.finish_at(Position::group(2)).unwrap();
 			assert!(
@@ -16318,20 +16321,20 @@ async fn a_fetch_from_another_frame_asks_its_own() {
 	};
 
 	let mut narrow = std::pin::pin!(consumer.fetch_group(0, from(5)));
-	assert!(futures::poll!(narrow.as_mut()).is_pending());
+	assert!(futures_util::poll!(narrow.as_mut()).is_pending());
 	let mut wider = std::pin::pin!(consumer.fetch_group(0, from(2)));
-	assert!(futures::poll!(wider.as_mut()).is_pending());
+	assert!(futures_util::poll!(wider.as_mut()).is_pending());
 	let request = dynamic.requested_fill_group().await.unwrap();
 	let wide = dynamic.requested_fill_group().await.unwrap();
 	assert_eq!((request.frame_start(), wide.frame_start()), (5, 2), "neither widened");
 
 	// Taken now, and the same once on the wire.
 	let mut whole = std::pin::pin!(consumer.fetch_group(0, from(0)));
-	assert!(futures::poll!(whole.as_mut()).is_pending());
+	assert!(futures_util::poll!(whole.as_mut()).is_pending());
 	let mut again = std::pin::pin!(consumer.fetch_group(0, from(0)));
-	assert!(futures::poll!(again.as_mut()).is_pending());
+	assert!(futures_util::poll!(again.as_mut()).is_pending());
 	let mut twin = std::pin::pin!(consumer.fetch_group(0, from(5)));
-	assert!(futures::poll!(twin.as_mut()).is_pending());
+	assert!(futures_util::poll!(twin.as_mut()).is_pending());
 	let head = dynamic.requested_fill_group().await.unwrap();
 	assert_eq!((head.key(), head.frame_start()), (0, 0), "the earlier frames are asked");
 	assert!(
@@ -16351,11 +16354,11 @@ async fn a_fetch_from_another_frame_asks_its_own() {
 		.unwrap();
 	assert_eq!(narrow.await.unwrap().index(), 5);
 	assert_eq!(twin.await.unwrap().index(), 5);
-	assert!(futures::poll!(wider.as_mut()).is_pending());
+	assert!(futures_util::poll!(wider.as_mut()).is_pending());
 	group.finish().unwrap();
 	// The fill routed for the group answered, and one from frame 2 still owes it.
 	let mut late = std::pin::pin!(consumer.fetch_group(0, from(2)));
-	assert!(futures::poll!(late.as_mut()).is_pending());
+	assert!(futures_util::poll!(late.as_mut()).is_pending());
 	assert!(
 		dynamic.poll_requested_fill_group(&kio::Waiter::noop()).is_pending(),
 		"a fetch from frame 2 joins the fill asking it"
@@ -32214,7 +32217,7 @@ fn routed_track_drop_does_not_renew_a_readers_routes() {
 #[test]
 fn routed_group_read_follows_a_replaced_copy() {
 	let woken = Arc::new(AtomicBool::new(false));
-	let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
+	let waiter = kio::Waiter::new(futures_util::task::waker(Arc::new(FlagWake(woken.clone()))));
 	let broadcast = Arc::new(broadcast::Info::default());
 	let routes = super::super::resume::Producer::new();
 	let request = RouteRequest::new(broadcast.clone(), "video", routes.consume());

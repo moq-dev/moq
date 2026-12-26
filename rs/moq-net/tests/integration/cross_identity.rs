@@ -20,7 +20,7 @@ use crate::support::harness::{MockConnectOptions, connect_mock};
 use std::num::NonZeroU64;
 use std::time::Duration;
 
-use futures::channel::mpsc;
+use futures_channel::mpsc;
 use moq_net::clock::Instant;
 use moq_net::{Identity, Timestamp, Version, origin, track};
 
@@ -180,7 +180,7 @@ impl Reads {
 				let reads = tracks
 					.iter()
 					.map(|name| read_payload(&broadcast, name, max, tx.clone()));
-				futures::future::join_all(reads).await;
+				futures_util::future::join_all(reads).await;
 			}
 			Self::Meta => {
 				let meta = broadcast.meta("video").unwrap();
@@ -918,7 +918,7 @@ async fn a_demoted_publisher_that_announces_again_serves_again() {
 	let announced = kio::clock::now();
 	// The announcement wakes the follower. Let it switch before B can publish another
 	// frame at the same instant, and require the handover itself to take no time.
-	let handed = futures::StreamExt::next(&mut follower.rx).await.unwrap();
+	let handed = futures_util::StreamExt::next(&mut follower.rx).await.unwrap();
 	assert_eq!(handed, (announced, Seen::Handed));
 	follower.seen.push(handed);
 	run(Duration::from_secs(2), &mut [&mut a, &mut b]).await;

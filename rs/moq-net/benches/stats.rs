@@ -63,7 +63,7 @@ fn walks() -> Vec<Walk> {
 }
 
 mod stats {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 	use moq_net::{origin, stats, transport};
 	use swole::bench;
 

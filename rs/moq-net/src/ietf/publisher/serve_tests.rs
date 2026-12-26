@@ -87,7 +87,7 @@ async fn serve_until<F: std::future::Future<Output = Result<(), Error>>>(
 	kio::clock::timeout(std::time::Duration::from_secs(10), async {
 		while !ready() {
 			assert!(
-				futures::poll!(serve.as_mut()).is_pending(),
+				futures_util::poll!(serve.as_mut()).is_pending(),
 				"the subscription ended before {what}"
 			);
 			kio::clock::sleep(std::time::Duration::from_millis(1)).await;
@@ -188,9 +188,9 @@ async fn registered_as(h: &Serve, id: RequestId, serving: impl std::future::Futu
 			Poll::Pending
 		}
 	});
-	match futures::future::select(std::pin::pin!(joined), std::pin::pin!(serving)).await {
-		futures::future::Either::Left(_) => {}
-		futures::future::Either::Right((result, _)) => panic!("subscription ended before registering: {result:?}"),
+	match futures_util::future::select(std::pin::pin!(joined), std::pin::pin!(serving)).await {
+		futures_util::future::Either::Left(_) => {}
+		futures_util::future::Either::Right((result, _)) => panic!("subscription ended before registering: {result:?}"),
 	}
 }
 
@@ -272,7 +272,7 @@ async fn a_joining_fetch_waits_for_a_reordered_subscription() {
 	settle().await;
 	let mut fetching = Box::pin(joining_fetch(&h, 0));
 	assert!(
-		futures::poll!(fetching.as_mut()).is_pending(),
+		futures_util::poll!(fetching.as_mut()).is_pending(),
 		"allow SUBSCRIBE to arrive on its stream"
 	);
 	let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
@@ -287,11 +287,11 @@ async fn a_joining_fetch_waits_for_a_reordered_subscription() {
 			.handle_stream(ietf::Subscribe::ID, ietf::Body(bytes::Bytes::from(data)), stream)
 			.unwrap(),
 	);
-	match futures::future::select(&mut fetching, &mut serving).await {
-		futures::future::Either::Left((response, _)) => {
+	match futures_util::future::select(&mut fetching, &mut serving).await {
+		futures_util::future::Either::Left((response, _)) => {
 			response.unwrap();
 		}
-		futures::future::Either::Right(_) => panic!("subscription ended before FETCH"),
+		futures_util::future::Either::Right(_) => panic!("subscription ended before FETCH"),
 	}
 	assert_eq!(occurrences(&h.log, b"frame"), 1);
 	assert!(h.log.resets().is_empty());
@@ -536,14 +536,14 @@ async fn a_subscribe_token_needs_a_subscribe_grant() {
 			.await
 			.unwrap();
 		let mut serving = std::pin::pin!(h.publisher.clone().run_subscribe_stream(stream, token_subscribe()));
-		let request = match futures::future::select(std::pin::pin!(requests.next()), serving.as_mut()).await {
-			futures::future::Either::Left((request, _)) => request.unwrap(),
-			futures::future::Either::Right((res, _)) => panic!("ended unverified: {res:?}"),
+		let request = match futures_util::future::select(std::pin::pin!(requests.next()), serving.as_mut()).await {
+			futures_util::future::Either::Left((request, _)) => request.unwrap(),
+			futures_util::future::Either::Right((res, _)) => panic!("ended unverified: {res:?}"),
 		};
 		let issued = request.accept(grant);
 		if admitted {
 			registered(&h, serving.as_mut()).await;
-			assert!(futures::poll!(serving.as_mut()).is_pending());
+			assert!(futures_util::poll!(serving.as_mut()).is_pending());
 			issued.revoke(crate::SessionError::Unauthorized, "revoked");
 		}
 		// A refusal is a completed request. Revocation ends a running stream.
@@ -629,7 +629,7 @@ async fn fetch_and_track_status_outside_the_grant_are_refused() {
 			kio::clock::timeout(Duration::from_secs(1), kio::wait(task))
 				.await
 				.expect("waited on a denied request");
-			assert!(futures::FutureExt::now_or_never(claim.requested()).is_none());
+			assert!(futures_util::FutureExt::now_or_never(claim.requested()).is_none());
 			let wire = session.log.writes.lock().unwrap();
 			let mut r = Decoder::new(&wire[mark..], version.into());
 			assert_eq!(r.varint().unwrap(), ietf::RequestError::ID);

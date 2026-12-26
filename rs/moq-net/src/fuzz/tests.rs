@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 /// an announce guard still holds the entry.
 #[kio::test]
 async fn bump_publisher_bytes_stays_while_announced() {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 
 	let registry = crate::stats::Registry::new(crate::stats::Config::new());
 	let (origin, driver) = crate::origin::Producer::new(crate::origin::Config::default());

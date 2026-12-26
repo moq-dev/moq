@@ -16,7 +16,7 @@ use axum::{
 };
 use axum_server::{accept::Accept, tls_rustls::RustlsConfig};
 use bytes::Bytes;
-use futures::{FutureExt, future::BoxFuture};
+use futures_util::{FutureExt, future::BoxFuture};
 use moq_tokio::source;
 use tower_service::Service;
 use tracing::Instrument as _;
@@ -1479,7 +1479,7 @@ impl ServeGroup {
 
 impl IntoResponse for ServeGroup {
 	fn into_response(self) -> Response {
-		let frames = futures::stream::unfold(Some(self), async |serve| {
+		let frames = futures_util::stream::unfold(Some(self), async |serve| {
 			let mut serve = serve?;
 			if let Some(data) = serve.frames.recv().await {
 				return Some((Ok(data), Some(serve)));
@@ -1718,7 +1718,7 @@ mod tests {
 		assert_eq!(response.body().size_hint().exact(), Some(total as u64));
 		let mut chunks = response.into_body().into_data_stream();
 		let mut listing = Vec::new();
-		while let Some(chunk) = futures::StreamExt::next(&mut chunks).await {
+		while let Some(chunk) = futures_util::StreamExt::next(&mut chunks).await {
 			let chunk = chunk.unwrap();
 			assert!(chunk.len() < Listing::CHUNK + 64, "a chunk of {} bytes", chunk.len());
 			listing.extend_from_slice(&chunk);
@@ -2018,7 +2018,7 @@ mod tests {
 		let start = kio::clock::now();
 		let mut chunks = read(&web, "/fetch/room/video").await.into_body().into_data_stream();
 		let mut received = Vec::new();
-		while let Some(chunk) = futures::StreamExt::next(&mut chunks).await {
+		while let Some(chunk) = futures_util::StreamExt::next(&mut chunks).await {
 			received.extend_from_slice(&chunk.unwrap());
 			kio::clock::sleep(FETCH_TIMEOUT / 2).await;
 		}
@@ -2073,7 +2073,7 @@ mod tests {
 		let upstream = spawn_cluster();
 		let (client, server) = link(upstream.origin.consume(), state.cluster.origin.clone()).await;
 		let mut pending = std::pin::pin!(fetch_room(state.clone()));
-		assert!(futures::poll!(&mut pending).is_pending());
+		assert!(futures_util::poll!(&mut pending).is_pending());
 
 		let route = state.cluster.origin.route("room", Default::default()).unwrap();
 		let track = route
@@ -2087,8 +2087,8 @@ mod tests {
 			.unwrap();
 		// The delayed peer could still announce a cheaper route for either request.
 		let mut fresh = std::pin::pin!(fetch_room(state.clone()));
-		assert!(futures::poll!(&mut pending).is_pending());
-		assert!(futures::poll!(&mut fresh).is_pending());
+		assert!(futures_util::poll!(&mut pending).is_pending());
+		assert!(futures_util::poll!(&mut fresh).is_pending());
 
 		let mut routes = state.cluster.origin.consume().routes();
 		assert!(routes.try_next().is_some());
@@ -2110,7 +2110,7 @@ mod tests {
 		let upstream = spawn_cluster();
 		let (client, server) = link(upstream.origin.consume(), state.cluster.origin.clone()).await;
 		let mut fetch = std::pin::pin!(fetch_room(state.clone()));
-		assert!(futures::poll!(&mut fetch).is_pending());
+		assert!(futures_util::poll!(&mut fetch).is_pending());
 		let routes = state.cluster.origin.consume().routes();
 		kio::wait(|waiter| routes.poll_synced(waiter)).await;
 		let now = kio::clock::now();
@@ -3224,7 +3224,7 @@ mod tests {
 	#[tokio::test]
 	async fn websocket_upgrade_advertises_the_configured_receive_windows() {
 		use bytes::Buf;
-		use futures::StreamExt;
+		use futures_util::StreamExt;
 		use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
 		// QMux's frame type, lengths, and QUIC transport parameter values use QUIC varints.
@@ -3517,7 +3517,7 @@ mod tests {
 			}
 
 			fn holds_drain(&self) {
-				use futures::FutureExt;
+				use futures_util::FutureExt;
 				assert!(
 					self.shutdown.admission().close().now_or_never().is_none(),
 					"a TCP-accepted web connection was absent from the drain before its upgrade"
@@ -3612,7 +3612,7 @@ mod tests {
 			web.trigger.start();
 			let stats = web.shutdown.clone().accepted_left();
 			assert!(
-				futures::FutureExt::now_or_never(stats).is_none(),
+				futures_util::FutureExt::now_or_never(stats).is_none(),
 				"the final stats left out a request still arriving"
 			);
 			socket_step(web.stream.write_all(b"\r\n")).await.unwrap();
@@ -3622,7 +3622,7 @@ mod tests {
 		#[tokio::test(start_paused = true)]
 		async fn h2_alpn_releases_admission_before_headers() {
 			use axum_server::AddrListener;
-			use futures::FutureExt;
+			use futures_util::FutureExt;
 			use rustls::pki_types::{CertificateDer, pem::PemObject};
 			let dir = TempDir::new().unwrap();
 			let (ca, cert, key) = make_certs(&dir);

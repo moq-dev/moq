@@ -381,7 +381,7 @@ pub async fn connect_mock(opts: MockConnectOptions) -> MockPair {
 		}
 		session
 	};
-	let (client_session, server_session) = futures::join!(client_fut, server_fut);
+	let (client_session, server_session) = futures_util::future::join(client_fut, server_fut).await;
 
 	MockPair {
 		client: client_session,

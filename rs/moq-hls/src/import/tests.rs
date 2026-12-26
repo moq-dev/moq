@@ -370,7 +370,7 @@ async fn admission_failure_ends_import_without_retrying() {
 		sink(),
 	));
 	assert!(matches!(
-		futures::FutureExt::now_or_never(import.run()),
+		futures_util::FutureExt::now_or_never(import.run()),
 		Some(Err(Error::ResourceRefused))
 	));
 }

@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::{Timestamp, broadcast, frame::Frame};
-use futures::FutureExt;
+use futures_util::FutureExt;
 
 /// A logical track switching between two copies with disjoint skip histories.
 pub struct SkipSwitch {

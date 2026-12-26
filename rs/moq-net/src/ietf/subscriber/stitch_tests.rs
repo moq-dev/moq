@@ -74,7 +74,7 @@ impl GroupFetchRun {
 	) {
 		let dynamic = self.track.requests();
 		let mut fetch = Box::pin(self.track.consume().fetch_group(KEY, None));
-		assert!(futures::poll!(fetch.as_mut()).is_pending());
+		assert!(futures_util::poll!(fetch.as_mut()).is_pending());
 		let fill = dynamic
 			.requested_fill()
 			.await
@@ -108,7 +108,7 @@ async fn a_group_fetch_stays_within_its_end_location() {
 			let (slot, fetch) = run.slot(None, Some(END)).await;
 			let res = run.subscriber.recv_group_fetch(&mut run.stream, slot).await;
 			assert_eq!(res.is_ok(), complete, "{version} {count} objects: {res:?}");
-			assert!(futures::FutureExt::now_or_never(run.track.closed()).is_none());
+			assert!(futures_util::FutureExt::now_or_never(run.track.closed()).is_none());
 
 			let mut read = 0;
 			let end = match fetch.await {
@@ -154,7 +154,7 @@ async fn a_range_fetch_refuses_an_unreached_bounded_group() {
 				))
 				.await
 				.unwrap();
-			assert!(futures::FutureExt::now_or_never(reading.recv_group()).is_none());
+			assert!(futures_util::FutureExt::now_or_never(reading.recv_group()).is_none());
 			let fill = dynamic.requested_fill().await.unwrap().expect("a live track");
 			let bounded = consumer.fetch_group(last, None);
 			let slot = kio::Producer::new(GroupFetch::Ready(RangeFetch {

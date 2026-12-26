@@ -2,7 +2,7 @@ use super::*;
 use crate::frame::Frame;
 use crate::lite::test_transport::*;
 use crate::{Timestamp, broadcast};
-use futures::FutureExt;
+use futures_util::FutureExt;
 
 /// Read as a wire publisher does, whose budget still sheds a group its reader fell behind on
 /// whatever it holds.
@@ -588,7 +588,7 @@ async fn resets_with_the_abort_code() {
 	let mut serve = std::pin::pin!(subscription.serve_group(0, 0, handle, group.consume()));
 
 	// Drain the frame, leaving the task parked awaiting the next one.
-	assert!(futures::poll!(serve.as_mut()).is_pending());
+	assert!(futures_util::poll!(serve.as_mut()).is_pending());
 
 	// The group is dropped from the cache mid-stream: a truncated group, not a cancel.
 	group.handle().abort(Error::Stream(StreamError::Old)).unwrap();
@@ -631,7 +631,7 @@ async fn blocked_transport_write_expires_with_the_group() {
 	let handle = subscription.priority.insert(Priority::new(0, 0, 0));
 	let mut serve = std::pin::pin!(subscription.serve_group(0, 0, handle, group));
 	assert!(
-		futures::poll!(serve.as_mut()).is_pending(),
+		futures_util::poll!(serve.as_mut()).is_pending(),
 		"transport write is blocked"
 	);
 
@@ -1062,7 +1062,7 @@ async fn lite07_resets_a_group_that_expires_on_its_stream() {
 	let handle = subscription.priority.insert(Priority::new(0, 0, 0));
 	let mut serve = std::pin::pin!(subscription.serve_group(0, 0, handle, group));
 	assert!(
-		futures::poll!(serve.as_mut()).is_pending(),
+		futures_util::poll!(serve.as_mut()).is_pending(),
 		"transport write is blocked"
 	);
 
@@ -1153,7 +1153,7 @@ async fn egress_bills_only_payload_the_transport_took() {
 		} else {
 			let mut serve = Box::pin(serve);
 			assert!(
-				futures::poll!(serve.as_mut()).is_pending(),
+				futures_util::poll!(serve.as_mut()).is_pending(),
 				"the transport took 2 writes"
 			);
 			drop(serve);
@@ -1231,7 +1231,7 @@ async fn lite07_meta_serves_a_live_group_header_by_header() {
 		let before = billed();
 		let handle = subscription.priority.insert(Priority::new(0, 0, 0));
 		let mut serve = std::pin::pin!(subscription.serve_group(0, 0, handle, consumer));
-		assert!(futures::poll!(serve.as_mut()).is_pending(), "{compression:?}");
+		assert!(futures_util::poll!(serve.as_mut()).is_pending(), "{compression:?}");
 
 		let mut group = group;
 		group
@@ -1244,7 +1244,7 @@ async fn lite07_meta_serves_a_live_group_header_by_header() {
 			})
 			.unwrap();
 		open.write(b"hello".as_slice()).unwrap();
-		assert!(futures::poll!(serve.as_mut()).is_pending(), "{compression:?}");
+		assert!(futures_util::poll!(serve.as_mut()).is_pending(), "{compression:?}");
 		let (bytes, _) = first_stream(&log);
 		assert_eq!(read_meta_group(&bytes).1, vec![300, 10], "{compression:?}");
 
@@ -1285,7 +1285,7 @@ async fn lite07_meta_serves_an_open_deflate_header_before_judging_the_stall() {
 	let group = subscriber.recv_group().await.unwrap().unwrap().compressed();
 	let handle = subscription.priority.insert(Priority::new(0, 0, 0));
 	let mut serve = std::pin::pin!(subscription.serve_group(0, 0, handle, group));
-	assert!(futures::poll!(serve.as_mut()).is_pending());
+	assert!(futures_util::poll!(serve.as_mut()).is_pending());
 	assert_eq!(read_meta_group(&first_stream(&log).0).1, vec![4]);
 
 	let open = old
@@ -1420,7 +1420,7 @@ async fn a_group_parked_at_its_tail_expires_with_old() {
 	let handle = subscription.priority.insert(Priority::new(0, 0, 0));
 	let mut serve = std::pin::pin!(subscription.serve_group(0, 0, handle, group));
 	assert!(
-		futures::poll!(serve.as_mut()).is_pending(),
+		futures_util::poll!(serve.as_mut()).is_pending(),
 		"parked waiting for the next frame"
 	);
 
@@ -1473,7 +1473,7 @@ async fn blocked_final_transport_chunk_expires_with_the_group() {
 	let handle = subscription.priority.insert(Priority::new(0, 0, 0));
 	let mut serve = std::pin::pin!(subscription.serve_group(0, 0, handle, group));
 	assert!(
-		futures::poll!(serve.as_mut()).is_pending(),
+		futures_util::poll!(serve.as_mut()).is_pending(),
 		"waiting for the final byte"
 	);
 
@@ -1486,7 +1486,7 @@ async fn blocked_final_transport_chunk_expires_with_the_group() {
 	frame.write(b"b".as_slice()).unwrap();
 	frame.finish().unwrap().finish().unwrap();
 	assert!(
-		futures::poll!(serve.as_mut()).is_pending(),
+		futures_util::poll!(serve.as_mut()).is_pending(),
 		"the final byte is transport-blocked"
 	);
 
@@ -1533,7 +1533,7 @@ async fn blocked_transport_open_expires_with_the_group() {
 	let handle = subscription.priority.insert(Priority::new(0, 0, 0));
 	let mut serve = std::pin::pin!(subscription.serve_group(0, 0, handle, group));
 	assert!(
-		futures::poll!(serve.as_mut()).is_pending(),
+		futures_util::poll!(serve.as_mut()).is_pending(),
 		"stream credit is exhausted"
 	);
 
@@ -1733,13 +1733,13 @@ async fn blocked_transport_write_resets_once_the_group_is_evicted() {
 	let handle = subscription.priority.insert(Priority::new(0, 0, 0));
 	let mut serve = std::pin::pin!(subscription.serve_group(0, 0, handle, group));
 	assert!(
-		futures::poll!(serve.as_mut()).is_pending(),
+		futures_util::poll!(serve.as_mut()).is_pending(),
 		"transport write is blocked"
 	);
 
 	producer.handle().abort(Error::Stream(StreamError::Evicted)).unwrap();
 	assert!(matches!(
-		futures::poll!(serve.as_mut()),
+		futures_util::poll!(serve.as_mut()),
 		Poll::Ready(Err(Error::Stream(StreamError::Evicted)))
 	));
 	assert_eq!(log.resets(), vec![crate::StreamError::Evicted.to_code()]);
@@ -1833,7 +1833,10 @@ async fn expire_finished_group(version: Version, all_acked: bool) {
 
 	let handle = subscription.priority.insert(Priority::new(0, 0, 0));
 	let mut serve = std::pin::pin!(subscription.serve_group(0, 0, handle, group));
-	assert!(futures::poll!(serve.as_mut()).is_pending(), "waiting for another frame");
+	assert!(
+		futures_util::poll!(serve.as_mut()).is_pending(),
+		"waiting for another frame"
+	);
 	assert!(log.resets().is_empty());
 
 	let written = log.writes.lock().unwrap().len() as u64;
@@ -1848,12 +1851,12 @@ async fn expire_finished_group(version: Version, all_acked: bool) {
 	old.finish().unwrap();
 
 	if all_acked {
-		assert!(futures::poll!(serve.as_mut()).is_pending());
+		assert!(futures_util::poll!(serve.as_mut()).is_pending());
 		assert!(log.resets().is_empty());
 		return;
 	}
 	assert!(matches!(
-		futures::poll!(serve.as_mut()),
+		futures_util::poll!(serve.as_mut()),
 		Poll::Ready(Err(Error::Stream(StreamError::Old)))
 	));
 	assert_eq!(log.resets(), vec![crate::StreamError::Old.to_code()]);
@@ -1893,17 +1896,20 @@ async fn unacknowledged_fin_follows_priority_changes() {
 	let handle = subscription.priority.insert(Priority::new(0, 0, 0));
 	let queue = subscription.priority.clone();
 	let mut serve = std::pin::pin!(subscription.serve_group(0, 0, handle, consumer));
-	assert!(futures::poll!(serve.as_mut()).is_pending(), "the FIN is unacknowledged");
+	assert!(
+		futures_util::poll!(serve.as_mut()).is_pending(),
+		"the FIN is unacknowledged"
+	);
 	assert_eq!(log.priorities().last(), Some(&255));
 
 	// A newer group of the same subscription goes first.
 	let _newer = queue.insert(Priority::new(0, 0, 1));
-	assert!(futures::poll!(serve.as_mut()).is_pending());
+	assert!(futures_util::poll!(serve.as_mut()).is_pending());
 	assert_eq!(log.priorities().last(), Some(&254));
 
 	// A SUBSCRIBE_UPDATE raising this track reranks it above the newer group.
 	steer.write().ok().expect("the group watches the priority").priority = 1;
-	assert!(futures::poll!(serve.as_mut()).is_pending());
+	assert!(futures_util::poll!(serve.as_mut()).is_pending());
 	assert_eq!(log.priorities().last(), Some(&255));
 	assert!(log.resets().is_empty());
 }
@@ -2271,7 +2277,7 @@ async fn grouped_streams_rank_within_their_subscription() {
 	write_group(&mut track, 1, 1);
 	{
 		let mut poll = std::pin::pin!(kio::wait(|waiter| run.poll(&mut writer, waiter)));
-		assert!(futures::poll!(poll.as_mut()).is_pending());
+		assert!(futures_util::poll!(poll.as_mut()).is_pending());
 	}
 	assert_eq!(log.groups(), [(0, 3)]);
 	assert_eq!(
@@ -2291,7 +2297,7 @@ async fn grouped_streams_rank_within_their_subscription() {
 	});
 	{
 		let mut poll = std::pin::pin!(kio::wait(|waiter| run.poll(&mut writer, waiter)));
-		assert!(futures::poll!(poll.as_mut()).is_pending());
+		assert!(futures_util::poll!(poll.as_mut()).is_pending());
 	}
 	assert_eq!(
 		log.groups(),
@@ -2395,7 +2401,7 @@ async fn lite07_start_names_each_resolved_range_start() {
 	let (mut run, mut writer, log) = lite07_run(SinkSession::new(Log::default()), subscriber);
 	asked(&mut run, &ranges);
 	let mut run = std::pin::pin!(kio::wait(move |waiter| run.poll(&mut writer, waiter)));
-	assert!(futures::poll!(run.as_mut()).is_pending());
+	assert!(futures_util::poll!(run.as_mut()).is_pending());
 
 	let writes = log.writes.lock().unwrap().clone();
 	let mut buf = writes.as_slice();
@@ -2454,7 +2460,7 @@ async fn lite07_a_time_range_ending_before_every_group_starts_at_its_time() {
 		let _finished = track.finish().unwrap();
 		let (mut run, mut writer, log) = lite07_run(SinkSession::new(Log::default()), subscriber);
 		asked(&mut run, &ranges);
-		let _ = futures::poll!(std::pin::pin!(kio::wait(|waiter| run.poll(&mut writer, waiter))));
+		let _ = futures_util::poll!(std::pin::pin!(kio::wait(|waiter| run.poll(&mut writer, waiter))));
 		assert_eq!(
 			starts(&responses(&mut writer, &log).await),
 			[(0, Some(5)), (1, Some(5))],
@@ -2915,7 +2921,7 @@ async fn lite07_an_open_containing_group_wakes_a_bounded_position_on_finish() {
 	{
 		let mut serving = std::pin::pin!(kio::wait(|waiter| run.poll(&mut writer, waiter)));
 		assert!(
-			futures::poll!(serving.as_mut()).is_pending(),
+			futures_util::poll!(serving.as_mut()).is_pending(),
 			"group 1000 is still open so the span is not proven yet"
 		);
 
@@ -5490,10 +5496,10 @@ async fn lite07_end_drops_an_undeclared_gap() {
 	let mut run = std::pin::pin!(kio::wait(move |waiter| run.poll(&mut writer, waiter)));
 
 	write_group(&mut track, 0, 0);
-	assert!(futures::poll!(run.as_mut()).is_pending());
+	assert!(futures_util::poll!(run.as_mut()).is_pending());
 	write_group(&mut track, 2, 2);
 	let _track = track.finish().unwrap();
-	assert!(futures::poll!(run.as_mut()).is_pending(), "the stream stays open");
+	assert!(futures_util::poll!(run.as_mut()).is_pending(), "the stream stays open");
 
 	// SUBSCRIBE_START for range 0 starting at group 0 (encoded 1), with a Largest (2) of
 	// group 0 frame 0 ended, an OLD (5) for groups [1, 2) judged under the reader's max age
@@ -5664,10 +5670,10 @@ async fn lite07_a_whole_groups_span_is_not_dropped_at_the_end() {
 		.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"x".as_slice()))
 		.unwrap();
 	group.finish_at(4).unwrap();
-	assert!(futures::poll!(run.as_mut()).is_pending());
+	assert!(futures_util::poll!(run.as_mut()).is_pending());
 	write_group(&mut track, 6, 6);
 	let _track = track.finish().unwrap();
-	assert!(futures::poll!(run.as_mut()).is_pending(), "the stream stays open");
+	assert!(futures_util::poll!(run.as_mut()).is_pending(), "the stream stays open");
 
 	let writes = log.writes.lock().unwrap().clone();
 	let mut buf = writes.as_slice();
@@ -5800,7 +5806,7 @@ async fn lite07_a_reset_watch_retiring_wakes_a_parked_finished_subscription() {
 		{
 			let mut serving = std::pin::pin!(kio::wait(|waiter| run.poll(&mut writer, waiter)));
 			assert!(
-				futures::poll!(serving.as_mut()).is_pending(),
+				futures_util::poll!(serving.as_mut()).is_pending(),
 				"bounded={bounded}: open reset watch holds the finished subscription open"
 			);
 
@@ -6215,7 +6221,7 @@ async fn the_end_drops_the_keys_never_served() {
 			let mut run = std::pin::pin!(kio::wait(|waiter| run.poll(&mut writer, waiter)));
 			track.finish_at(track::Position::group(4)).unwrap();
 			write_group(&mut track, 0, 0);
-			assert!(futures::poll!(run.as_mut()).is_pending());
+			assert!(futures_util::poll!(run.as_mut()).is_pending());
 			write_group(&mut track, 2, 2);
 			// The last producer going ends the track with group 3 never produced.
 			drop(track);
@@ -7878,7 +7884,7 @@ async fn cold_and_warm_relays_resolve_the_same_start() {
 		let server = crate::Server::new()
 			.with_versions(version.into())
 			.with_publisher(publisher);
-		futures::join!(
+		futures_util::future::join(
 			async {
 				let (session, driver) = client.connect(kio::clock::now(), client_transport).await.unwrap();
 				drive(driver);
@@ -7888,8 +7894,9 @@ async fn cold_and_warm_relays_resolve_the_same_start() {
 				let (session, driver) = server.accept(kio::clock::now(), server_transport).await.unwrap();
 				drive(driver);
 				session
-			}
+			},
 		)
+		.await
 	}
 
 	for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
@@ -8230,7 +8237,7 @@ async fn the_end_drops_below_a_lowered_start() {
 	});
 	{
 		let mut run = std::pin::pin!(kio::wait(|waiter| run.poll(&mut writer, waiter)));
-		assert!(futures::poll!(run.as_mut()).is_pending());
+		assert!(futures_util::poll!(run.as_mut()).is_pending());
 		drop(track);
 		run.await.unwrap();
 	}
@@ -8271,7 +8278,7 @@ async fn a_lowered_start_serves_a_late_group_whole() {
 		// stale on the wall clock, but the lowered start is history.
 		write_group(&mut track, 4, 4);
 		write_group(&mut track, 2, 2);
-		assert!(futures::poll!(run.as_mut()).is_pending());
+		assert!(futures_util::poll!(run.as_mut()).is_pending());
 		track.finish_at(track::Position::group(6)).unwrap();
 		drop(track);
 		run.await.unwrap();
@@ -8308,7 +8315,7 @@ async fn the_end_drops_below_a_start_raised_then_lowered() {
 	{
 		let mut run = std::pin::pin!(kio::wait(|waiter| run.poll(&mut writer, waiter)));
 		write_group(&mut track, 5, 5);
-		assert!(futures::poll!(run.as_mut()).is_pending());
+		assert!(futures_util::poll!(run.as_mut()).is_pending());
 	}
 
 	kio::clock::sim::advance(Duration::from_millis(900)).await;
@@ -8454,13 +8461,13 @@ async fn the_end_drops_a_never_arrived_gap_past_the_grace() {
 	{
 		let mut run = std::pin::pin!(kio::wait(|waiter| run.poll(&mut writer, waiter)));
 		write_group(&mut track, 0, 0);
-		assert!(futures::poll!(run.as_mut()).is_pending());
+		assert!(futures_util::poll!(run.as_mut()).is_pending());
 		write_group(&mut track, 2, 2);
-		assert!(futures::poll!(run.as_mut()).is_pending());
+		assert!(futures_util::poll!(run.as_mut()).is_pending());
 
 		kio::clock::sim::advance(Duration::from_secs(2)).await;
 		write_group(&mut track, 4, 4);
-		assert!(futures::poll!(run.as_mut()).is_pending());
+		assert!(futures_util::poll!(run.as_mut()).is_pending());
 		track.finish_at(track::Position::group(5)).unwrap();
 		drop(track);
 		run.await.unwrap();
@@ -8697,13 +8704,16 @@ async fn lite07_end_precedes_blocked_streams_and_reports_expiry() {
 
 	let (mut run, mut writer, log) = lite07_run(SinkSession::gated_open_uni(gate.consume()), subscriber);
 	let mut run = std::pin::pin!(kio::wait(move |waiter| run.poll(&mut writer, waiter)));
-	assert!(futures::poll!(run.as_mut()).is_pending());
+	assert!(futures_util::poll!(run.as_mut()).is_pending());
 
 	// Group 1 lands a second later, expiring group 0 before it ever opened.
 	kio::clock::sim::advance(Duration::from_secs(1)).await;
 	write_group(&mut track, 1, 1000);
 	let _track = track.finish().unwrap();
-	assert!(futures::poll!(run.as_mut()).is_pending(), "group 1 is still opening");
+	assert!(
+		futures_util::poll!(run.as_mut()).is_pending(),
+		"group 1 is still opening"
+	);
 	assert_eq!(
 		*log.writes.lock().unwrap(),
 		// The OLD (5) names groups [0, 1), judged under the reader's max age of zero.
@@ -8717,7 +8727,7 @@ async fn lite07_end_precedes_blocked_streams_and_reports_expiry() {
 		};
 		*open = true;
 	}
-	assert!(futures::poll!(run.as_mut()).is_pending(), "the stream stays open");
+	assert!(futures_util::poll!(run.as_mut()).is_pending(), "the stream stays open");
 	assert_eq!(
 		*log.writes.lock().unwrap(),
 		[4, 6, 0, 1, 2, 0, 0, 1, 5, 3, 0, 1, 0, 1, 1, 2]
@@ -9099,7 +9109,7 @@ async fn lite07_lost_history_ends_a_subscription_once_its_groups_drain() {
 		let mut serving = std::pin::pin!(kio::wait(|waiter| run.poll(&mut writer, waiter)));
 		for _ in 0..10 {
 			assert!(
-				futures::poll!(serving.as_mut()).is_pending(),
+				futures_util::poll!(serving.as_mut()).is_pending(),
 				"the group in flight was cut"
 			);
 			kio::clock::sim::yield_now().await;

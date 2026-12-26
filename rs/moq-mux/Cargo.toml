@@ -54,7 +54,7 @@ webm-iterable = "0.7"
 
 [dev-dependencies]
 anyhow = { workspace = true }
-futures = { workspace = true }
+futures-util = { workspace = true, features = ["async-await"] }
 # The tests await hang's catalog subscription.
 hang = { path = "../hang", features = ["async"] }
 kio = { path = "../kio", features = ["sim"] }
@@ -66,6 +66,7 @@ moq-mux = { path = ".", features = ["async"] }
 # Evicts a finished group in a test, as the cache pool does, and leaves a track's live edge
 # unanswered, as an archive does before it lists its store.
 moq-net = { path = "../moq-net", features = ["_archive", "test-support"] }
+pollster = { workspace = true }
 proptest = { workspace = true }
 swole = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

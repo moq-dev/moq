@@ -12,7 +12,6 @@
 use std::{num::NonZeroU64, task::Poll, time::Duration};
 
 use bytes::{Buf, Bytes};
-use futures::join;
 use kio::Waiter;
 use moq_net::transport::{
 	CloseKind, Error as _,
@@ -240,14 +239,16 @@ pub async fn streams_and_datagrams_echo<T: Session, R: Session>(tx: T, rx: R) {
 		send.finish().unwrap();
 		within("the FIN's acknowledgment", send.closed()).await.unwrap();
 	};
-	let ((), (), read) = join!(send_all(send, &payload), echo, read_all(&mut recv));
+	let ((), (), read) = futures_util::future::join3(send_all(send, &payload), echo, read_all(&mut recv)).await;
 	assert!(read.unwrap() == payload, "the echo differs");
 
 	let there = async { send_all(open_uni(&tx).await, b"there").await };
-	let (read, ()) = join!(async { read_all(&mut accept_uni(&rx).await).await.unwrap() }, there);
+	let (read, ()) =
+		futures_util::future::join(async { read_all(&mut accept_uni(&rx).await).await.unwrap() }, there).await;
 	assert_eq!(read, b"there");
 	let back = async { send_all(open_uni(&rx).await, b"back").await };
-	let (read, ()) = join!(async { read_all(&mut accept_uni(&tx).await).await.unwrap() }, back);
+	let (read, ()) =
+		futures_util::future::join(async { read_all(&mut accept_uni(&tx).await).await.unwrap() }, back).await;
 	assert_eq!(read, b"back");
 
 	assert!(tx.max_datagram_size() >= 1024, "{}", tx.max_datagram_size());
@@ -260,10 +261,11 @@ pub async fn streams_and_datagrams_echo<T: Session, R: Session>(tx: T, rx: R) {
 /// The peer reads the code and reason a close was given, and the closer's own wait ends too.
 pub async fn a_close_reaches_both_ends_with_its_code<T: Session, R: Session>(tx: T, rx: R) {
 	tx.close(CODE, REASON);
-	let (_, err) = join!(
+	let (_, err) = futures_util::future::join(
 		within("our close", tx.closed()),
-		within("the peer's close", rx.closed())
-	);
+		within("the peer's close", rx.closed()),
+	)
+	.await;
 	assert_eq!(err.session_error(), Some((CODE, REASON.to_string())), "{err:?}");
 	assert!(within("an accept", rx.accept_uni()).await.is_err());
 	assert!(within("an open", tx.open_uni(Default::default())).await.is_err());
@@ -296,20 +298,22 @@ pub async fn an_offset_stays_acknowledged_through_a_reset<T: Session, R: Session
 		let mut send = open_uni(&tx).await;
 		write(&mut send, b"payload").await.unwrap();
 		let payload = send.offset();
-		let (acked, mut recv) = join!(
+		let (acked, mut recv) = futures_util::future::join(
 			within("the ACK", kio::wait(|waiter| send.poll_acked(waiter, &payload))),
 			async {
 				let mut recv = accept_uni(&rx).await;
 				assert_eq!(read_exact(&mut recv, 7).await, b"payload");
 				recv
-			}
-		);
+			},
+		)
+		.await;
 		acked.unwrap();
 
 		let mut cut = None;
 		if finish {
 			send.finish().unwrap();
-			let (closed, end) = join!(within("the FIN's ACK", send.closed()), read_all(&mut recv));
+			let (closed, end) =
+				futures_util::future::join(within("the FIN's ACK", send.closed()), read_all(&mut recv)).await;
 			closed.unwrap();
 			assert!(end.unwrap().is_empty());
 		} else {
@@ -571,7 +575,7 @@ pub async fn leases_spend_the_connection_window<T: Session, R: Session>(tx: T, r
 		take(&mut recv, STEP).await;
 		assert!(read_all(&mut recv).await.unwrap().is_empty());
 	};
-	join!(writer, reader);
+	futures_util::future::join(writer, reader).await;
 }
 
 /// Two readers each wait for more than the window can give both: the lower-priority stream is
@@ -590,7 +594,7 @@ pub async fn a_stuck_window_evicts_the_lower_priority<T: Session, R: Session>(tx
 	high.set_priority(1);
 
 	let [low_send, high_send] = &mut sends;
-	let (stopped, (), low, high) = join!(
+	let (stopped, (), low, high) = futures_util::future::join4(
 		async {
 			// The peer hears of it as a stop, or as the end of its session.
 			write(low_send, &vec![7; WINDOW]).await?;
@@ -603,7 +607,8 @@ pub async fn a_stuck_window_evicts_the_lower_priority<T: Session, R: Session>(tx
 			evicted
 		},
 		leased(&mut high, WINDOW),
-	);
+	)
+	.await;
 	assert_eq!(low.close_kind(), CloseKind::Evicted, "{low:?}");
 	assert_eq!(high.unwrap().0, WINDOW);
 	let stopped = stopped.unwrap_err();
@@ -621,9 +626,10 @@ pub async fn writes_stop_at_the_window<T: Session, R: Session>(tx: T, rx: R) {
 	}
 	let taken = payload.len() - rest.len();
 	assert!(taken > 0 && taken <= STREAM_WINDOW, "took {taken}");
-	let (read, ()) = join!(async { read_all(&mut accept_uni(&rx).await).await.unwrap() }, async {
+	let (read, ()) = futures_util::future::join(async { read_all(&mut accept_uni(&rx).await).await.unwrap() }, async {
 		send_all(send, &rest).await;
-	});
+	})
+	.await;
 	assert_eq!(read, payload);
 }
 
@@ -648,9 +654,11 @@ pub async fn a_lease_pauses_its_stream<T: Session, R: Session>(tx: T, rx: R) {
 			.unwrap();
 		for _ in 0..4 {
 			// Whatever a grant let through arrives around another stream's round trip.
-			let (other, ()) = join!(async { read_all(&mut accept_uni(&rx).await).await.unwrap() }, async {
-				send_all(open_uni(&tx).await, b"other").await
-			});
+			let (other, ()) =
+				futures_util::future::join(async { read_all(&mut accept_uni(&rx).await).await.unwrap() }, async {
+					send_all(open_uni(&tx).await, b"other").await
+				})
+				.await;
 			assert_eq!(other, b"other");
 			while let Poll::Ready(more) = now(|waiter| pause(waiter, &mut read)) {
 				more.unwrap();
@@ -660,7 +668,7 @@ pub async fn a_lease_pauses_its_stream<T: Session, R: Session>(tx: T, rx: R) {
 		assert!(recv.set_window(STREAM_WINDOW as u64).is_some());
 		read.extend(read_all(&mut recv).await.unwrap());
 	};
-	join!(writer, reader);
+	futures_util::future::join(writer, reader).await;
 	assert_eq!(read, payload);
 }
 
@@ -674,7 +682,7 @@ pub async fn a_held_lease_does_not_stall_the_session<T: Session, R: Session>(tx:
 		panic!("restored bytes are leasable");
 	};
 	let other = async { read_all(&mut accept_uni(&rx).await).await.unwrap() };
-	let (read, ()) = join!(other, async { send_all(open_uni(&tx).await, b"other").await });
+	let (read, ()) = futures_util::future::join(other, async { send_all(open_uni(&tx).await, b"other").await }).await;
 	assert_eq!(read, b"other");
 	assert_eq!(lease.chunk(), b"held");
 	lease.release();
@@ -691,11 +699,12 @@ pub async fn the_close_watch_ends_with_the_stream<T: Session, R: Session<RecvStr
 
 	let payload = vec![0xa5; 64 * 1024 + 1];
 	let send = async { send_all(open_uni(&tx).await, &payload).await };
-	let ((), mut recv) = join!(send, async {
+	let ((), mut recv) = futures_util::future::join(send, async {
 		let mut recv = accept_uni(&rx).await;
 		assert!(read_exact(&mut recv, payload.len()).await == payload);
 		recv
-	});
+	})
+	.await;
 	// The FIN is acknowledged, so it has arrived.
 	assert!(matches!(now(|waiter| recv.poll_closed(waiter)), Poll::Ready(Ok(()))));
 
@@ -743,7 +752,7 @@ pub async fn an_open_waits_only_for_stream_credit<T: Session, R: Session>(tx: T,
 	}
 	drop(empty);
 
-	let (read, (), ()) = join!(
+	let (read, (), ()) = futures_util::future::join3(
 		async {
 			let mut read = Vec::new();
 			while read.len() < 2 {
@@ -757,7 +766,8 @@ pub async fn an_open_waits_only_for_stream_credit<T: Session, R: Session>(tx: T,
 		},
 		send_all(first, &rest),
 		send_all(second, b"second"),
-	);
+	)
+	.await;
 	assert!(read == [b"second".to_vec(), payload.to_vec()]);
 }
 
@@ -775,13 +785,14 @@ pub async fn a_stream_reset_before_its_header_fits_is_never_seen<T: Session, R: 
 	filler.finish().unwrap();
 	open_uni(&tx).await.reset(7);
 	let last = open_uni(&tx).await;
-	let (read, ()) = join!(
+	let (read, ()) = futures_util::future::join(
 		async {
 			read_all(&mut accept_uni(&rx).await).await.unwrap();
 			read_all(&mut accept_uni(&rx).await).await.unwrap()
 		},
 		send_all(last, b"last"),
-	);
+	)
+	.await;
 	assert_eq!(read, b"last");
 }
 
@@ -844,7 +855,7 @@ async fn drive<F: Future>(future: F, drivers: impl Future) -> F::Output {
 		drivers.await;
 		std::future::pending().await
 	};
-	futures::future::select(std::pin::pin!(future), std::pin::pin!(never))
+	futures_util::future::select(std::pin::pin!(future), std::pin::pin!(never))
 		.await
 		.factor_first()
 		.0
@@ -886,12 +897,13 @@ pub async fn a_moq_session_delivers<T: Boxable, R: Boxable>(tx: T, rx: R) {
 		drive(read, clock::run(driver)).await
 	};
 	let session = async {
-		let (closed, _) = join!(publish, subscribe);
+		let (closed, _) = futures_util::future::join(publish, subscribe).await;
 		assert!(
 			matches!(closed, moq_net::Error::Session(moq_net::SessionError::App(7))),
 			"{closed:?}"
 		);
 	};
-	let origins = async { join!(clock::run(publisher_driver), clock::run(subscriber_driver)) };
+	let origins =
+		async { futures_util::future::join(clock::run(publisher_driver), clock::run(subscriber_driver)).await };
 	drive(within("the session", session), origins).await;
 }

@@ -218,7 +218,7 @@ async fn connect_reader(relay: &origin::Producer, reader: &origin::Producer, nar
 	let server = Server::new()
 		.with_versions(version.into())
 		.with_publisher(relay.consume());
-	let (client, server) = futures::join!(
+	let (client, server) = futures_util::future::join(
 		async {
 			let (session, driver) = client.connect(harness::now(), client_transport).await.unwrap();
 			harness::spawn(driver);
@@ -236,7 +236,8 @@ async fn connect_reader(relay: &origin::Producer, reader: &origin::Producer, nar
 			harness::spawn(driver);
 			session
 		},
-	);
+	)
+	.await;
 	MockPair {
 		client,
 		server,

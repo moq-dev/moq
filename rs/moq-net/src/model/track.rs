@@ -1150,7 +1150,7 @@ pub(super) use flight::{
 };
 pub(crate) use flight::{Held, Hold, Received};
 #[cfg(test)]
-use futures::FutureExt;
+use futures_util::FutureExt;
 #[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 pub(crate) use miss::{MissBench, MissRuns};
 pub use ordered::{Item, Ordered};

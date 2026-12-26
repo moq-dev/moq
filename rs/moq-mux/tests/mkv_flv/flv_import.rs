@@ -1131,7 +1131,7 @@ async fn he_aac_honors_its_frame_length() {
 /// closes with the packet that fills it rather than waiting for the next tag.
 #[tokio::test(start_paused = true)]
 async fn a_full_opus_group_closes_at_once() {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let consumer = broadcast.consume();

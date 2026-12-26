@@ -490,7 +490,7 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn upgraded_draft00_websocket_uses_the_updated_ping_interval() {
-		use futures::{SinkExt, StreamExt};
+		use futures_util::{SinkExt, StreamExt};
 		use tungstenite::{Message, protocol::Role};
 
 		for initial in [None, Some(Duration::from_secs(30))] {

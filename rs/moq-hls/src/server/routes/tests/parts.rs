@@ -157,11 +157,11 @@ async fn a_stalled_last_cut_still_answers_the_final_playlist() {
 	let _demand = rendition.request(true);
 	let next = format!("{media}?_HLS_msn=1");
 	let mut held = std::pin::pin!(oneshot(live.app.clone(), &next));
-	assert!(futures::poll!(held.as_mut()).is_pending());
+	assert!(futures_util::poll!(held.as_mut()).is_pending());
 	// End it just before the reload's own deadline, which must not turn the answer into a 503.
 	let target = Duration::from_secs(rendition.target_duration());
 	kio::clock::sleep(target * 3 - Duration::from_millis(100)).await;
-	assert!(futures::poll!(held.as_mut()).is_pending());
+	assert!(futures_util::poll!(held.as_mut()).is_pending());
 	rendition.stall_cuts();
 	rendition.end();
 	rendition.close();
@@ -226,7 +226,7 @@ async fn an_open_segment_streams_part_by_part() {
 		let mut next = std::pin::pin!(chunk(&mut body));
 		kio::clock::sleep(Duration::from_millis(100)).await;
 		assert!(
-			futures::poll!(next.as_mut()).is_pending(),
+			futures_util::poll!(next.as_mut()).is_pending(),
 			"the next part isn't cut yet"
 		);
 		frames(&mut live.media, 3_000, 4_200);

@@ -52,7 +52,7 @@ async fn the_reported_join_can_be_ahead_of_local_frames() {
 		&sender,
 	);
 	tokio::pin!(decoding);
-	assert!(futures::poll!(&mut decoding).is_pending());
+	assert!(futures_util::poll!(&mut decoding).is_pending());
 	extend(&mut writer, rest);
 	writer.finish().unwrap();
 	assert!(matches!(decoding.await, Decoded::Whole));

@@ -8,7 +8,7 @@ mod session;
 use std::fmt;
 use std::sync::Arc;
 
-use futures::FutureExt;
+use futures_util::FutureExt;
 use moq_auth::{Grant, Prefix, lease};
 use moq_net::{cache, origin};
 use moq_relay::{Accepted, Connection, auth, cluster, stats};

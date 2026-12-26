@@ -245,7 +245,7 @@ async fn retained_ietf_helpers_keep_grant_and_fill_accessors_live() {
 	let dynamic = track.requests();
 	let consumer = track.consume();
 	let mut fetch = Box::pin(consumer.fetch_group(4, None));
-	assert!(futures::poll!(fetch.as_mut()).is_pending());
+	assert!(futures_util::poll!(fetch.as_mut()).is_pending());
 	let request = kio::wait(|waiter| dynamic.poll_requested_fill(waiter))
 		.await
 		.expect("fill request")

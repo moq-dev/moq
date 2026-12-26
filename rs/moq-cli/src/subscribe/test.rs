@@ -211,7 +211,7 @@ async fn ts_reaches_stdout_as_it_is_released() {
 			}
 			.unwrap();
 		};
-		let _held = futures::future::join(publish, export).await;
+		let _held = futures_util::future::join(publish, export).await;
 
 		let state = pipe.0.borrow();
 		assert!(state.buffered.is_empty(), "bytes were never flushed");

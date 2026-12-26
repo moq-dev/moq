@@ -58,7 +58,7 @@ use std::fmt;
 use std::task::Poll;
 use std::time::Duration;
 
-use futures::FutureExt;
+use futures_util::FutureExt;
 use moq_net::{Identity, Prefix, Prefixes, Timestamp, auth, broadcast, frame::Frame, group, origin, track};
 use support::harness::{MockConnectOptions, MockPair, connect_mock};
 use swole::bench;

@@ -183,7 +183,7 @@ mod invariants;
 mod tests {
 	use std::sync::atomic::{AtomicUsize, Ordering};
 
-	use futures::task::{ArcWake, waker};
+	use futures_util::task::{ArcWake, waker};
 
 	use super::*;
 

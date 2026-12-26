@@ -77,7 +77,7 @@ async fn hop(
 	let serve = crate::Server::new()
 		.with_versions(version.into())
 		.with_subscriber(subscribe.clone());
-	futures::join!(
+	futures_util::future::join(
 		async {
 			let (session, driver) = dial.connect(kio::clock::now(), client).await.unwrap();
 			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
@@ -89,6 +89,7 @@ async fn hop(
 			session
 		},
 	)
+	.await
 }
 
 /// A publisher, a relay, and an end reader, joined by two hops.
@@ -561,7 +562,7 @@ async fn publishers_can_serve_metadata_separately() {
 				group.finish().unwrap();
 				(payload, track)
 			};
-			let (mut reader, (track, headers)) = futures::join!(subscribe, serve);
+			let (mut reader, (track, headers)) = futures_util::future::join(subscribe, serve).await;
 			assert_eq!(read_headers(&mut reader).await, (0, vec![(BIG as u64, 0), (0, 1)]));
 			assert_eq!(sent(&upstream), (0, 0));
 			assert!(track.subscription().is_none());
@@ -578,7 +579,7 @@ async fn publishers_can_serve_metadata_separately() {
 				write_group(&track, 0);
 				track
 			};
-			let (mut reader, track) = futures::join!(subscribe, serve);
+			let (mut reader, track) = futures_util::future::join(subscribe, serve).await;
 			assert_eq!(read_headers(&mut reader).await, (0, vec![(BIG as u64, 0), (0, 0)]));
 			assert!(track.subscription().is_some());
 		}
@@ -610,7 +611,7 @@ async fn created_tracks_share_metadata_beside_requested_ones() {
 		track.append_header(header).unwrap().finish().unwrap();
 		(payload, track)
 	};
-	let (archive, _tracks) = futures::join!(pending, serve);
+	let (archive, _tracks) = futures_util::future::join(pending, serve).await;
 	assert_eq!(read_headers(&mut archive.unwrap()).await, (5, vec![(7, 5)]));
 }
 

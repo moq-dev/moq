@@ -4,7 +4,7 @@
 use std::{fmt, sync::Arc, time::Duration};
 
 use bytes::{Bytes, BytesMut};
-use futures::{FutureExt, future::join_all};
+use futures_util::{FutureExt, future::join_all};
 use hang::catalog::{AudioCodec, AudioConfig, VideoCodec, VideoConfig};
 use moq_hls::{
 	bench::{FRAGMENTS, HOLD, RANGES},

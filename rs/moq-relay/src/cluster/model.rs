@@ -7,7 +7,7 @@ mod handoff;
 
 use super::{Cluster, Options};
 use crate::{Size, auth, cache, session};
-use futures::FutureExt;
+use futures_util::FutureExt;
 use klaw::{Disabled, Explore, Machine};
 use moq_auth::{Algorithm, Claims, Key, KeySet, Prefix, Prefixes, Request, Token, Transport, lease, serve};
 use moq_net::frame::Frame;

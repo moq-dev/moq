@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::Context;
-use futures::FutureExt;
-use futures::future::{BoxFuture, Shared};
+use futures_util::FutureExt;
+use futures_util::future::{BoxFuture, Shared};
 use moq_mux::catalog::{CatalogFormat, Stream};
 use moq_mux::container::ts;
 use moq_net::bandwidth::Rate;
@@ -695,7 +695,7 @@ mod tests {
 				moq_net::Timestamp::unscaled(0),
 			)
 			.unwrap();
-		assert!(futures::FutureExt::now_or_never(read.next()).is_none());
+		assert!(futures_util::FutureExt::now_or_never(read.next()).is_none());
 
 		report.cut().unwrap();
 		report

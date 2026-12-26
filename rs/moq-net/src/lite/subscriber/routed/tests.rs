@@ -266,7 +266,7 @@ async fn disjoint_edit_does_not_hold_an_empty_snapshot() {
 	let mut request = std::pin::pin!(consumer.request("a", None));
 	routed.update([Open(Path::from_static("a"), subscriber.origin.snapshot("a"))]);
 	pump(&mut routed);
-	assert!(futures::poll!(request.as_mut()).is_pending());
+	assert!(futures_util::poll!(request.as_mut()).is_pending());
 	routed.update([Open(Path::from_static("b"), subscriber.origin.snapshot("b"))]);
 	let Some(Msg::Ask(edit)) = routed.stream().try_wire() else {
 		panic!("expected b")
@@ -275,11 +275,11 @@ async fn disjoint_edit_does_not_hold_an_empty_snapshot() {
 	routed.receive(Wire::Synced { prefix: 0 }).unwrap();
 	routed.release();
 	assert!(reader.poll_synced(&kio::Waiter::noop()).is_pending());
-	assert!(futures::poll!(request.as_mut()).is_pending());
+	assert!(futures_util::poll!(request.as_mut()).is_pending());
 	other.receive(Wire::Synced { prefix: 0 }).unwrap();
 	other.release();
 	assert!(reader.poll_synced(&kio::Waiter::noop()).is_ready());
-	assert!(futures::poll!(request.as_mut()).is_ready());
+	assert!(futures_util::poll!(request.as_mut()).is_ready());
 	let child = a.scope("child", &crate::Prefixes::all()).unwrap().routes();
 	routed.update([Open(
 		Path::from_static("a/child"),
@@ -889,7 +889,7 @@ async fn an_unowned_origin_lets_go_of_a_request_waiting_on_what_closed_sessions_
 	let mut request = std::pin::pin!(consumer.request("room", None));
 	kio::clock::sleep(std::time::Duration::from_millis(1)).await;
 	assert!(
-		futures::poll!(request.as_mut()).is_pending(),
+		futures_util::poll!(request.as_mut()).is_pending(),
 		"an owned origin waits for a session to serve the claim again"
 	);
 
@@ -1038,7 +1038,7 @@ async fn a_request_for_a_claim_shown_waits_for_its_route() {
 			.consume()
 			.with_unlisted(|_| panic!("an announced claim still landing its route is not an unlisted miss")),
 	);
-	let (_client, _server) = futures::join!(
+	let (_client, _server) = futures_util::future::join(
 		async {
 			let (session, driver) = dial.connect(kio::clock::now(), client).await.unwrap();
 			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
@@ -1049,7 +1049,8 @@ async fn a_request_for_a_claim_shown_waits_for_its_route() {
 			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
 			session
 		},
-	);
+	)
+	.await;
 
 	// The claim reaches the node, which shows it to the reader, while the session it
 	// arrived on has yet to land its route.

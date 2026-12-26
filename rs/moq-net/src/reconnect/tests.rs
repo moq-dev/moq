@@ -87,7 +87,7 @@ async fn pair(dial: crate::Client, serve: crate::Server, link: Link) -> (Session
 	});
 	let dial = dial.with_versions(link.version.into());
 	let serve = serve.with_versions(link.version.into());
-	let (client, (server, requests)) = futures::join!(
+	let (client, (server, requests)) = futures_util::future::join(
 		async {
 			let (session, driver) = dial.connect(kio::clock::now(), client).await.unwrap();
 			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
@@ -100,7 +100,8 @@ async fn pair(dial: crate::Client, serve: crate::Server, link: Link) -> (Session
 			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
 			(session, requests)
 		},
-	);
+	)
+	.await;
 	(client, server, requests)
 }
 
@@ -1970,9 +1971,10 @@ async fn a_signed_attempt_waits_for_its_own_auth_streams() {
 		.with_dials(dials.clone());
 	let extra = "extra".parse().unwrap();
 	let watch = set.watch(&extra);
-	let (attempt, ()) = futures::join!(dial(&mut machine), async {
+	let (attempt, ()) = futures_util::future::join(dial(&mut machine), async {
 		dials.next().await.unwrap().present(vec![extra]);
-	});
+	})
+	.await;
 	let link = Link {
 		withhold: true,
 		..Default::default()

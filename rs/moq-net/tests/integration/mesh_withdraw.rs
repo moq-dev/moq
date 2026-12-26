@@ -11,7 +11,7 @@ use crate::support;
 
 use std::time::Duration;
 
-use futures::channel::mpsc;
+use futures_channel::mpsc;
 
 use moq_net::{Version, cache, origin};
 use support::harness::{MockConnectOptions, MockPair, connect_mock, peer, peer_with_latency};

@@ -51,7 +51,7 @@ fn receive_frame_cancellation_preserves_an_explicit_abort() {
 fn a_transport_eviction_is_asked_again_not_passed() {
 	use std::task::Poll;
 
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 
 	use crate::track::{self, Item};
 
@@ -197,7 +197,7 @@ async fn a_relay_forwards_a_released_end_marker() {
 		let accept = crate::Server::new()
 			.with_versions(version.into())
 			.with_publisher(publisher);
-		futures::join!(
+		futures_util::future::join(
 			async {
 				let (session, driver) = dial.connect(kio::clock::now(), client).await.unwrap();
 				drive(driver);
@@ -207,8 +207,9 @@ async fn a_relay_forwards_a_released_end_marker() {
 				let (session, driver) = accept.accept(kio::clock::now(), server).await.unwrap();
 				drive(driver);
 				session
-			}
+			},
 		)
+		.await
 	}
 
 	/// Fail rather than hang the simulated clock.

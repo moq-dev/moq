@@ -30,7 +30,7 @@ impl Request {
 		// Our SETTINGS go out as 0.5-RTT data, so the client holds them when its handshake
 		// completes and sends its CONNECT at once rather than a round trip later.
 		let established = async { conn.established().await.map_err(Error::from) };
-		let ((settings, sorter), ()) = futures::try_join!(Settings::connect(&conn), established)?;
+		let ((settings, sorter), ()) = tokio::try_join!(biased; Settings::connect(&conn), established)?;
 
 		// Accept the CONNECT request but don't send a response yet. It is read only once the
 		// handshake completes, so whoever admits it sees the client's certificates.

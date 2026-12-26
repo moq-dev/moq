@@ -1362,7 +1362,7 @@ impl Drop for DatagramRequests {
 }
 
 #[cfg(test)]
-use futures::FutureExt;
+use futures_util::FutureExt;
 
 #[cfg(test)]
 #[expect(missing_docs, reason = "test-only assertion helpers")]

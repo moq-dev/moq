@@ -328,10 +328,11 @@ async fn duplicate_goaway_keeps_first_payload_moq_lite_04() {
 
 		let client = moq_net::Client::new().with_versions(version.into());
 		let server = moq_net::Server::new().with_versions(version.into());
-		let (client_result, server_result) = futures::join!(
+		let (client_result, server_result) = futures_util::future::join(
 			client.connect(support::harness::now(), client_transport),
-			server.accept(support::harness::now(), server_transport)
-		);
+			server.accept(support::harness::now(), server_transport),
+		)
+		.await;
 		let (client_session, client_driver) = client_result.expect("client handshake failed");
 		support::harness::spawn(client_driver);
 		let (_server_session, server_driver) = server_result.expect("server handshake failed");

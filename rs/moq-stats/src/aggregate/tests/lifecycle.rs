@@ -1,7 +1,7 @@
 //! Simulated nodes join, leave, reconnect, restart and reset at random, and every merged view
 //! must match a reference that only knows the counters each node reported.
 
-use futures::FutureExt;
+use futures_util::FutureExt;
 
 use super::*;
 

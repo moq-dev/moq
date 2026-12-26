@@ -54,7 +54,7 @@ use std::{
 	time::Duration,
 };
 
-use futures::{StreamExt as _, stream::FuturesUnordered};
+use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use kio::clock::Instant;
 use moq_net::{
 	Timescale, Timestamp,
@@ -124,7 +124,7 @@ struct Relay {
 	/// Starts the relay's graceful drain.
 	drain: shutdown::Trigger,
 	/// Resolves once a drain ends and the relay stops listening.
-	closed: Cell<Option<futures::channel::oneshot::Receiver<shutdown::Drained>>>,
+	closed: Cell<Option<futures_channel::oneshot::Receiver<shutdown::Drained>>>,
 }
 
 impl Relay {
@@ -189,7 +189,7 @@ impl Relay {
 		}));
 
 		let served = cluster.clone();
-		let (stopped, closed) = futures::channel::oneshot::channel();
+		let (stopped, closed) = futures_channel::oneshot::channel();
 		drop(kio::clock::sim::spawn(async move {
 			let accept = async {
 				while let Ok(peer) = listener.accept_peer().await {
@@ -199,9 +199,9 @@ impl Relay {
 				}
 			};
 			let drained =
-				match futures::future::select(std::pin::pin!(accept), std::pin::pin!(observer.drained())).await {
-					futures::future::Either::Left(((), _)) => return,
-					futures::future::Either::Right((drained, _)) => drained,
+				match futures_util::future::select(std::pin::pin!(accept), std::pin::pin!(observer.drained())).await {
+					futures_util::future::Either::Left(((), _)) => return,
+					futures_util::future::Either::Right((drained, _)) => drained,
 				};
 			listener.close().await;
 			let _ = stopped.send(drained);
@@ -333,9 +333,10 @@ async fn read_track(mut track: track::Subscriber, interval: Duration, frames: us
 	let mut groups = FuturesUnordered::new();
 	let mut ended = false;
 	loop {
-		futures::select_biased! {
-			_ = groups.select_next_some() => {}
-			group = track.recv_group().fuse_if(!ended) => match group {
+		tokio::select! {
+			biased;
+			Some(()) = groups.next(), if !groups.is_empty() => {}
+			group = track.recv_group(), if !ended => match group {
 				Ok(Some(group)) => {
 					let floor = read.borrow().floor.or(track.floor());
 					read.borrow_mut().floor = floor;
@@ -344,7 +345,7 @@ async fn read_track(mut track: track::Subscriber, interval: Duration, frames: us
 				// A track torn down rather than finished ends its reads as well.
 				Ok(None) | Err(_) => ended = true,
 			},
-			complete => break,
+			else => break,
 		}
 	}
 	drop(groups);
@@ -381,19 +382,6 @@ async fn read_group(
 	// A track delivers each group once, across routes too.
 	read.borrow_mut().whole.insert(sequence, kio::clock::now());
 }
-
-/// A future polled only while `enabled`, so a `select!` stops polling a stream it drained.
-trait FuseIf: Future + Sized {
-	fn fuse_if(self, enabled: bool) -> futures::future::Fuse<Self> {
-		if enabled {
-			futures::FutureExt::fuse(self)
-		} else {
-			futures::future::Fuse::terminated()
-		}
-	}
-}
-
-impl<F: Future> FuseIf for F {}
 
 /// The seed every case runs: `KIO_SIM_SEED`, or the first of the shared defaults. Paths here
 /// impair only by queueing, never by drawing loss or jitter, so another seed replays nearly
@@ -507,7 +495,7 @@ mod isolation {
 
 		// Every viewer subscribes before the first group, so each must read the whole stream.
 		let published = Cell::new(None::<Instant>);
-		let (subscribed, mut ready) = futures::channel::mpsc::unbounded();
+		let (subscribed, mut ready) = futures_channel::mpsc::unbounded();
 		let viewers = (0..case.viewers).map(|viewer| {
 			let subscribed = &subscribed;
 			let client = relay.client(network, client_ip(viewer + 1), tls);
@@ -516,13 +504,14 @@ mod isolation {
 				let _session = client.with_subscriber(remote.clone()).connect(relay.url());
 				let broadcast = request(&remote, "live").await;
 				let subscribe = |name| broadcast.track(name).unwrap().subscribe(live(Some(MAX_LATENCY)));
-				let (video, audio) = futures::join!(subscribe("video"), subscribe("audio"));
+				let (video, audio) = futures_util::future::join(subscribe("video"), subscribe("audio")).await;
 				let (video, audio) = (video.expect("subscribe"), audio.expect("subscribe"));
 				subscribed.unbounded_send(()).unwrap();
-				futures::join!(
+				futures_util::future::join(
 					read_track(video, GOP, VIDEO_FRAMES, VIDEO_FRAME),
 					read_track(audio, AUDIO_INTERVAL, 1, AUDIO_FRAME),
 				)
+				.await
 			}
 		});
 		let publish = async {
@@ -545,13 +534,14 @@ mod isolation {
 					kio::clock::sleep_until(start.saturating_add(AUDIO_INTERVAL * (group as u32 + 1))).await;
 				}
 			};
-			futures::join!(video, audio);
+			futures_util::future::join(video, audio).await;
 		};
-		let (reads, ()) = futures::join!(futures::future::join_all(viewers), async {
+		let (reads, ()) = futures_util::future::join(futures_util::future::join_all(viewers), async {
 			publish.await;
 			let _video = video.clone().finish().expect("finish");
 			let _audio = audio.clone().finish().expect("finish");
-		});
+		})
+		.await;
 
 		let start = published.get().expect("published");
 		let video_groups = DURATION.as_millis() as u64 / GOP.as_millis() as u64;
@@ -763,7 +753,7 @@ mod failover {
 		let cut_at = Cell::new(None::<Instant>);
 		let retransmitted_before = Cell::new(0);
 		let resumed = Cell::new(0usize);
-		let (first, mut firsts) = futures::channel::mpsc::unbounded();
+		let (first, mut firsts) = futures_channel::mpsc::unbounded();
 		let write = async {
 			let start = kio::clock::now();
 			let mut group = 0u64;
@@ -795,14 +785,14 @@ mod failover {
 				// primary's sessions; `closed` fires only once those have left, so it can't bound it.
 				let mut closed = primary.closed.take().expect("serving");
 				let deadline = std::pin::pin!(kio::clock::sleep(DRAIN_DEADLINE));
-				let ended = futures::future::select(&mut closed, deadline);
+				let ended = futures_util::future::select(&mut closed, deadline);
 				let moved = std::pin::pin!(routed(&egress.cluster.origin, &paths, |cost| cost >= BACKUP));
-				match futures::future::select(moved, ended).await {
-					futures::future::Either::Left(((), ended)) => {
+				match futures_util::future::select(moved, ended).await {
+					futures_util::future::Either::Left(((), ended)) => {
 						drop(ended);
 						let _drained = closed.await.expect("drained");
 					}
-					futures::future::Either::Right(_) => panic!("the drain ended before every broadcast moved"),
+					futures_util::future::Either::Right(_) => panic!("the drain ended before every broadcast moved"),
 				}
 				// Drained, so nothing may reach it from here on.
 				gone.push(ingest.addr);
@@ -843,7 +833,7 @@ mod failover {
 				arrivals
 			}
 		});
-		let (reads, groups, ()) = futures::join!(futures::future::join_all(read), write, cut);
+		let (reads, groups, ()) = futures_util::future::join3(futures_util::future::join_all(read), write, cut).await;
 		// Every broadcast moved to the backup.
 		routed(&egress.cluster.origin, &paths, |cost| cost >= BACKUP).await;
 		let retransmitted = kuic::sim::retransmitted_stream_bytes() - retransmitted_before.get();
@@ -1005,7 +995,7 @@ mod priority {
 		let watched = request(&remote, "live").await;
 		let subscribe = |name, max| watched.track(name).unwrap().subscribe(live(max));
 		let (video_reader, control_reader) =
-			futures::join!(subscribe("video", Some(MAX_LATENCY)), subscribe("control", None));
+			futures_util::future::join(subscribe("video", Some(MAX_LATENCY)), subscribe("control", None)).await;
 		let (video_reader, control_reader) = (video_reader.expect("subscribe"), control_reader.expect("subscribe"));
 		let mut datagrams = watched.datagrams("telemetry").expect("datagrams");
 		// Answered once the publisher reads the subscription, so every datagram it sends next
@@ -1047,7 +1037,7 @@ mod priority {
 				kio::clock::sleep(OUTAGE.1).await;
 				set(0.0);
 			};
-			futures::join!(video, control, outage);
+			futures_util::future::join3(video, control, outage).await;
 		};
 		let receive = async {
 			while let Ok(Some(_)) = datagrams.recv().await {
@@ -1055,25 +1045,27 @@ mod priority {
 			}
 		};
 		let reads = async {
-			futures::join!(
+			futures_util::future::join(
 				read_track(video_reader, GOP, VIDEO_FRAMES, VIDEO_FRAME),
 				read_track(control_reader, interval, 1, CONTROL_FRAME),
 			)
+			.await
 		};
 		// Datagrams never end on their own: stop reading them a round trip after both tracks
 		// end, so the last ones still in flight land.
-		let ((), (video, control)) = futures::join!(publish, async {
+		let ((), (video, control)) = futures_util::future::join(publish, async {
 			let mut receive = std::pin::pin!(receive);
-			let reads = match futures::future::select(std::pin::pin!(reads), receive.as_mut()).await {
-				futures::future::Either::Left((reads, _)) => reads,
-				futures::future::Either::Right(_) => panic!("the telemetry ended before the tracks"),
+			let reads = match futures_util::future::select(std::pin::pin!(reads), receive.as_mut()).await {
+				futures_util::future::Either::Left((reads, _)) => reads,
+				futures_util::future::Either::Right(_) => panic!("the telemetry ended before the tracks"),
 			};
 			let settle = std::pin::pin!(kio::clock::sleep(LATENCY * 4));
-			if let futures::future::Either::Left(_) = futures::future::select(receive, settle).await {
+			if let futures_util::future::Either::Left(_) = futures_util::future::select(receive, settle).await {
 				panic!("the telemetry ended before the tracks");
 			}
 			reads
-		});
+		})
+		.await;
 
 		let control_groups = case.control_hz * DURATION.as_secs();
 		assert_eq!(
@@ -1233,10 +1225,10 @@ mod ramp {
 						(requested, read_track(subscriber, INTERVAL, 1, FRAME).await)
 					}
 				});
-				futures::future::join_all(reads).await
+				futures_util::future::join_all(reads).await
 			}
 		});
-		let (reads, ()) = futures::join!(futures::future::join_all(viewers), write);
+		let (reads, ()) = futures_util::future::join(futures_util::future::join_all(viewers), write).await;
 
 		let mut outcomes = Outcomes::default();
 		let mut steady = 0;
@@ -1397,7 +1389,7 @@ mod listed {
 			}
 			let _finished = track.clone().finish().expect("finish");
 		};
-		let (read, ()) = futures::join!(read_track(viewer, INTERVAL, 1, FRAME), write);
+		let (read, ()) = futures_util::future::join(read_track(viewer, INTERVAL, 1, FRAME), write).await;
 
 		let wanted: Vec<_> = match case.ask {
 			Ask::History | Ask::Ended => (0..case.ranges).map(|index| index * 2).collect(),
@@ -1659,7 +1651,7 @@ mod tunnels {
 					read(&mut back, REQUEST, 7).await;
 					kio::clock::now() - start
 				});
-				let delivery = futures::future::join_all(dials).await;
+				let delivery = futures_util::future::join_all(dials).await;
 				let trips = match case.request {
 					Request::First => 1,
 					Request::Answered => 2,
@@ -1746,7 +1738,7 @@ mod tunnels {
 					}
 					delivery
 				};
-				let writes = futures::future::join_all((0..case.streams).map(|stream| {
+				let writes = futures_util::future::join_all((0..case.streams).map(|stream| {
 					let (mut send, mut answer) = near.dial(&format!("bulk/{stream}"));
 					async move {
 						let _back = answer.accepted().await.expect("accepted");
@@ -1769,17 +1761,19 @@ mod tunnels {
 						}
 					}
 					for streams in [prompt, stalled] {
-						futures::future::join_all(streams.into_iter().map(|(stream, _send, mut recv)| async move {
-							read(&mut recv, case.bytes, stream).await;
-							assert!(recv.read_chunk(1).await.expect("read").is_none(), "more than was sent");
-						}))
+						futures_util::future::join_all(streams.into_iter().map(
+							|(stream, _send, mut recv)| async move {
+								read(&mut recv, case.bytes, stream).await;
+								assert!(recv.read_chunk(1).await.expect("read").is_none(), "more than was sent");
+							},
+						))
 						.await;
 					}
 					let took = kio::clock::now() - start;
 					done.set(true);
 					took
 				};
-				let (delivery, _, took) = futures::join!(pings, writes, reads);
+				let (delivery, _, took) = futures_util::future::join3(pings, writes, reads).await;
 				let sent = (case.streams * case.bytes) as f64;
 				GOODPUT.add((sent * 100.0 / (RATE as f64 * took.as_secs_f64())) as u64);
 				Outcomes {
@@ -1883,7 +1877,7 @@ mod tunnels {
 					}
 					longest
 				};
-				let crossings = futures::future::join_all(flows.into_iter().map(|(near, far)| async move {
+				let crossings = futures_util::future::join_all(flows.into_iter().map(|(near, far)| async move {
 					let sends = async move {
 						for n in 0..count {
 							kio::clock::sleep_until(sent_at(n)).await;
@@ -1903,9 +1897,9 @@ mod tunnels {
 						}
 						delivery
 					};
-					futures::join!(sends, reads).1
+					futures_util::future::join(sends, reads).await.1
 				}));
-				let (longest, turnover, crossed) = futures::join!(pings, turnovers, crossings);
+				let (longest, turnover, crossed) = futures_util::future::join3(pings, turnovers, crossings).await;
 
 				let arrived: Vec<_> = crossed.into_iter().flatten().collect();
 				let during = arrived.iter().filter(|(_, at)| *at - start <= SENDING).count();
@@ -2039,7 +2033,7 @@ mod pushes {
 		let claim = Claim::new(moq_net::Path::new("logs").unwrap());
 		let listener = collector.switch.listen(claim).expect("not claimed yet");
 		let producers = (0..case.producers).map(|n| End::new(network, tls, &relays[0], n + 1, None));
-		let producers = futures::future::join_all(producers).await;
+		let producers = futures_util::future::join_all(producers).await;
 		kio::clock::sleep(SETTLE).await;
 
 		let tracks: Vec<_> = producers
@@ -2081,26 +2075,27 @@ mod pushes {
 				let _finished = track.finish().expect("finish");
 				push.closed().await.expect("the collector has all of it");
 			});
-			futures::future::join_all(ends).await;
+			futures_util::future::join_all(ends).await;
 		};
-		let reads = futures::future::join_all(taken.into_values().map(|mut track| async move {
+		let reads = futures_util::future::join_all(taken.into_values().map(|mut track| async move {
 			let read = RefCell::new(Read::default());
 			let mut groups = FuturesUnordered::new();
 			let mut ended = false;
 			loop {
-				futures::select_biased! {
-					_ = groups.select_next_some() => {}
-					group = track.recv_group().fuse_if(!ended) => match group.expect("cut") {
+				tokio::select! {
+					biased;
+					Some(()) = groups.next(), if !groups.is_empty() => {}
+					group = track.recv_group(), if !ended => match group.expect("cut") {
 						Some(group) => groups.push(read_group(group, &read, INTERVAL, 1, size)),
 						None => ended = true,
 					},
-					complete => break,
+					else => break,
 				}
 			}
 			drop(groups);
 			read.into_inner()
 		}));
-		let (reads, ()) = futures::join!(reads, writes);
+		let (reads, ()) = futures_util::future::join(reads, writes).await;
 
 		let mut outcomes = Outcomes::default();
 		let mut last = start;

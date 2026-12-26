@@ -660,7 +660,7 @@ async fn uri_setup_paths(io_uring: bool) {
 		kio::clock::timeout(TIMEOUT, async {
 			tokio::select! {
 				_ = admissions.next() => panic!("{version} admitted a forbidden SETUP Path"),
-				_ = futures::future::join_all(rejected) => {}
+				_ = futures_util::future::join_all(rejected) => {}
 			}
 		})
 		.await

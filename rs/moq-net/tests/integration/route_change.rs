@@ -25,7 +25,8 @@ use support::AtStart;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use futures::{StreamExt, channel::mpsc};
+use futures_channel::mpsc;
+use futures_util::StreamExt;
 use moq_net::{Error, Timestamp, Version, group, origin, track};
 use support::harness::{MockConnectOptions, MockPair, connect_mock};
 

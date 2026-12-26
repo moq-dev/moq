@@ -66,7 +66,7 @@ fn udp(case: Case) {
 		assert_eq!(network.totals().queue_drops, 4 * paths);
 		assert_eq!(network.totals().wire_bytes, 8000 * paths);
 		// Drain concurrently so a slow viewer cannot inflate another's latencies.
-		let samples = futures::future::join_all(viewers.into_iter().map(|viewer| async move {
+		let samples = futures_util::future::join_all(viewers.into_iter().map(|viewer| async move {
 			let mut samples = Vec::new();
 			let mut next = vec![0x80; usize::from(case.publishers)];
 			for _ in 0..4 * case.publishers {
@@ -105,7 +105,7 @@ fn transfer(seed: u64, (server, client): Configs) {
 		});
 		let connect = dialer.connect(&client, addr, "localhost").unwrap();
 		let accept = async { listener.accept().await.unwrap().accept().unwrap().await.unwrap() };
-		let (sender, receiver) = futures::join!(connect, accept);
+		let (sender, receiver) = futures_util::future::join(connect, accept).await;
 		let sender = sender.unwrap();
 		let mut outcomes = Outcomes::default();
 		for n in 0..8 {

@@ -488,7 +488,7 @@ fn public_backlog_sends_retry_only_once_full() {
 #[cfg(feature = "test-support")]
 #[test]
 fn rejected_attempts_yield_to_the_accept_loop() {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 
 	kio::clock::sim::run(async {
 		let network = driver::sim::Network::new(4);

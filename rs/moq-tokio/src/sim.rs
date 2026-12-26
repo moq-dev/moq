@@ -8,10 +8,8 @@
 //!
 //! It tracks the crate's internals, so it can change in any release.
 
-use futures::{
-	StreamExt,
-	channel::{mpsc, oneshot},
-};
+use futures_channel::{mpsc, oneshot};
+use futures_util::StreamExt;
 use moq_net::transport::memory;
 use url::Url;
 

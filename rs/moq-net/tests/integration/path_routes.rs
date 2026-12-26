@@ -13,7 +13,7 @@ use support::AppendNext;
 
 use std::time::Duration;
 
-use futures::channel::mpsc;
+use futures_channel::mpsc;
 use moq_net::{Error, Prefix, Prefixes, Version, auth::Grant, origin};
 use support::harness::{MockConnectOptions, MockPair, connect_mock, peer};
 

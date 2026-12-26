@@ -418,7 +418,7 @@ pub(crate) async fn test_hop(
 				.with_versions(version.into())
 				.with_ietf(offer[1])
 				.with_publisher(upstream.consume());
-			futures::join!(
+			futures_util::future::join(
 				async {
 					let (session, driver) = dial.connect(kio::clock::now(), client).await.unwrap();
 					drop(kio::clock::sim::spawn(crate::clock::run(driver)));
@@ -430,6 +430,7 @@ pub(crate) async fn test_hop(
 					session
 				},
 			)
+			.await
 			.into()
 		}
 	};

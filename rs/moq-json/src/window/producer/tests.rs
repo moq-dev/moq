@@ -1,6 +1,6 @@
 use std::task::Poll;
 
-use futures::FutureExt;
+use futures_util::FutureExt;
 use moq_net::frame::Frame;
 use serde_json::{Value, json};
 

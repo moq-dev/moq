@@ -202,7 +202,7 @@ async fn taking_the_sockets_does_not_drain_before_streams_stop() {
 			// until we yield. Hold the join pending and check for premature GOAWAY.
 			let retiring = super::retire_streams(&mut listener, &drain);
 			tokio::pin!(retiring);
-			assert!(futures::poll!(&mut retiring).is_pending());
+			assert!(futures_util::poll!(&mut retiring).is_pending());
 			assert!(shutdown.deadline().is_none(), "drained with the old accept loop still live");
 			retiring.await;
 			assert!(shutdown.deadline().is_some());

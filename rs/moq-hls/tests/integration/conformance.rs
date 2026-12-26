@@ -1044,7 +1044,7 @@ async fn live_parts_and_blocking_reload() {
 	// Seven parts (six 600 ms and a 400 ms tail). Part seven is part zero of MSN 1.
 	let rollover_uri = format!("{uri}?_HLS_msn=0&_HLS_part=7");
 	let mut rollover = std::pin::pin!(get(&app, &rollover_uri));
-	assert!(futures::poll!(&mut rollover).is_pending());
+	assert!(futures_util::poll!(&mut rollover).is_pending());
 	write(&mut publisher, 4400..=4800);
 	let rolled = rollover.await;
 	assert_eq!(rolled.status(), StatusCode::OK);
@@ -1106,8 +1106,8 @@ async fn live_parts_and_blocking_reload() {
 			"{text}"
 		);
 	};
-	let mut viewers = std::pin::pin!(futures::future::join(reload("alice"), reload("bob")));
-	assert!(futures::poll!(&mut viewers).is_pending());
+	let mut viewers = std::pin::pin!(futures_util::future::join(reload("alice"), reload("bob")));
+	assert!(futures_util::poll!(&mut viewers).is_pending());
 	write(&mut publisher, 5000..=5200);
 	viewers.await;
 	for query in [
@@ -1193,7 +1193,7 @@ async fn covered_gap_keeps_open_parts_numbered() {
 
 	let reload_uri = format!("{uri}?_HLS_msn=1&_HLS_part=0");
 	let mut reload = std::pin::pin!(get(&app, &reload_uri));
-	assert!(futures::poll!(&mut reload).is_pending());
+	assert!(futures_util::poll!(&mut reload).is_pending());
 	// Ending the open GOP lists segment 2 while preserving the covered slot's number.
 	write(&mut publisher, 6, true);
 	write(&mut publisher, 7, false);

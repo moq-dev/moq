@@ -99,7 +99,7 @@ async fn connect(
 	let serve = crate::Server::new()
 		.with_versions(version.into())
 		.with_subscriber(subscriber.clone());
-	let (client, server) = futures::join!(
+	let (client, server) = futures_util::future::join(
 		async {
 			let (session, driver) = dial.connect(kio::clock::now(), client).await.unwrap();
 			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
@@ -110,7 +110,8 @@ async fn connect(
 			spawn_server(driver);
 			session
 		},
-	);
+	)
+	.await;
 
 	Pair {
 		client,
@@ -249,7 +250,7 @@ async fn a_subscription_keeps_both_ends_busy() {
 			.unwrap();
 		group.finish().unwrap();
 		// Waited on while still idle, so the subscription arriving is what wakes it.
-		let (busy, (sub, received)) = futures::join!(
+		let (busy, (sub, received)) = futures_util::future::join(
 			kio::clock::timeout(TIMEOUT, kio::wait(|waiter| pair.client.poll_idle_changed(waiter, true))),
 			async {
 				let mut sub = kio::clock::timeout(TIMEOUT, remote.track("video").unwrap().subscribe(None))
@@ -262,8 +263,9 @@ async fn a_subscription_keeps_both_ends_busy() {
 					.expect("recv")
 					.expect("the track ended");
 				(sub, received)
-			}
-		);
+			},
+		)
+		.await;
 		assert!(
 			!busy.expect("the publisher never reported going busy"),
 			"{version}: reported idle while serving"
@@ -513,7 +515,7 @@ async fn synced_once_the_initial_announcements_land(version: &str) {
 	let serve = crate::Server::new()
 		.with_versions(version.into())
 		.with_publisher(publisher.consume());
-	let (client, server) = futures::join!(
+	let (client, server) = futures_util::future::join(
 		async {
 			let (session, driver) = dial.connect(kio::clock::now(), client).await.unwrap();
 			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
@@ -524,7 +526,8 @@ async fn synced_once_the_initial_announcements_land(version: &str) {
 			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
 			session
 		},
-	);
+	)
+	.await;
 	assert_eq!(synced(&server), version.to_string() != "moq-lite-07");
 	kio::clock::timeout(TIMEOUT, kio::wait(|waiter| server.poll_synced(waiter)))
 		.await
@@ -575,7 +578,7 @@ async fn never_synced_without_a_marked_initial_set() {
 	let serve = crate::Server::new()
 		.with_versions(version.into())
 		.with_publisher(origin(1).consume());
-	let (client, _server) = futures::join!(
+	let (client, _server) = futures_util::future::join(
 		async {
 			let (session, driver) = dial.connect(kio::clock::now(), client).await.unwrap();
 			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
@@ -586,7 +589,8 @@ async fn never_synced_without_a_marked_initial_set() {
 			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
 			session
 		},
-	);
+	)
+	.await;
 	let _watched = subscriber.consume().routes();
 	kio::clock::sleep(Duration::from_secs(5)).await;
 	assert!(!synced(&client), "synced with no word that the initial set is in");

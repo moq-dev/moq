@@ -395,16 +395,22 @@ async fn stalled_fetch_releases_the_session_and_retries_the_group() {
 	assert_eq!(limit.available_permits(), 0);
 	assert_eq!(rung.media.transcode.sessions.available(), 0);
 	drop(reader);
-	assert!(futures::poll!(&mut serving).is_pending());
+	assert!(futures_util::poll!(&mut serving).is_pending());
 	clock.advance(GROUP_STALL * 2).unwrap();
-	assert!(matches!(futures::poll!(&mut serving), std::task::Poll::Ready(Ok(()))));
+	assert!(matches!(
+		futures_util::poll!(&mut serving),
+		std::task::Poll::Ready(Ok(()))
+	));
 	assert!(!activity.try_next().unwrap().encoding);
 
 	// Retry the same key. A cached partial group would never request another fill.
 	let (mut serving, mut reader) = open_fetch(&rung, &track, &fills, &limit).await;
 	assert!(activity.try_next().unwrap().encoding);
 	clock.advance(GROUP_STALL * 2).unwrap();
-	assert!(futures::poll!(&mut serving).is_pending(), "a reader holds the group");
+	assert!(
+		futures_util::poll!(&mut serving).is_pending(),
+		"a reader holds the group"
+	);
 	extend(&mut group, frames(1, 1));
 	group.finish().unwrap();
 	serving.await.unwrap();
@@ -770,7 +776,7 @@ async fn ended_demand_finishes_the_open_live_group() {
 		_ = async { while edge.largest().await.unwrap().frame != 1 {} } => {}
 	}
 	drop(viewer);
-	assert!(futures::poll!(&mut running).is_pending());
+	assert!(futures_util::poll!(&mut running).is_pending());
 	assert!(rung.feed.has_listeners(), "the live path left mid-group");
 	group.finish().unwrap();
 	let demand = video.demand();
@@ -806,7 +812,7 @@ async fn ended_demand_opens_no_new_live_group() {
 	while !matches!(observer.recv().await.unwrap(), Item::Group(FRAME)) {}
 	drop(observer);
 	drop(viewer);
-	assert!(futures::poll!(&mut running).is_pending());
+	assert!(futures_util::poll!(&mut running).is_pending());
 	assert!(!rung.feed.has_listeners());
 	assert_eq!(rung.media.rendition.frames(), 1);
 }
@@ -849,10 +855,10 @@ async fn non_live_demand<T>(clock: &kio::clock::Installed, request: impl Fn(&moq
 	media_group(&video, Open::Append, frames(1, 1)).finish().unwrap();
 	let held = request(&track);
 	assert!(track.demand().wanted());
-	assert!(futures::poll!(&mut running).is_pending());
+	assert!(futures_util::poll!(&mut running).is_pending());
 	let started = rung.feed.has_listeners();
 	drop(held);
-	assert!(futures::poll!(&mut running).is_pending());
+	assert!(futures_util::poll!(&mut running).is_pending());
 	assert_eq!(rung.media.rendition.frames(), 0);
 
 	// Put the live edge beyond the cached group, then leave and start the idle timer.
@@ -867,14 +873,14 @@ async fn non_live_demand<T>(clock: &kio::clock::Installed, request: impl Fn(&moq
 	}
 	assert_eq!(rung.media.rendition.frames(), 1);
 	drop(viewer);
-	assert!(futures::poll!(&mut running).is_pending());
+	assert!(futures_util::poll!(&mut running).is_pending());
 	clock.advance(rung.linger / 2).unwrap();
 	let _held = request(&track);
 	assert!(track.demand().wanted());
-	assert!(futures::poll!(&mut running).is_pending());
+	assert!(futures_util::poll!(&mut running).is_pending());
 	assert!(rung.feed.has_listeners());
 	clock.advance(rung.linger / 2).unwrap();
-	assert!(futures::poll!(&mut running).is_pending());
+	assert!(futures_util::poll!(&mut running).is_pending());
 	let prolonged = rung.feed.has_listeners();
 	assert_eq!((started, prolonged), (false, false));
 	until_wanted(&video.demand(), false).await.unwrap();
@@ -912,14 +918,14 @@ async fn linger_ends_without_another_frame() {
 		let claims = track.requests();
 		let viewer = track.subscribe(None);
 		let mut running = std::pin::pin!(live(&rung, &track, &claims));
-		assert!(futures::poll!(&mut running).is_pending());
+		assert!(futures_util::poll!(&mut running).is_pending());
 		until_wanted(&demand, true).await.unwrap();
 		drop(viewer);
-		assert!(futures::poll!(&mut running).is_pending());
+		assert!(futures_util::poll!(&mut running).is_pending());
 		match stop {
 			Stop::Expiry => {
 				clock.advance(rung.linger).unwrap();
-				assert!(futures::poll!(&mut running).is_pending());
+				assert!(futures_util::poll!(&mut running).is_pending());
 				until_wanted(&demand, false).await.unwrap();
 				continue;
 			}
@@ -933,7 +939,7 @@ async fn linger_ends_without_another_frame() {
 			}
 			Stop::Output => drop(close.finish().unwrap()),
 		}
-		let std::task::Poll::Ready(Ok(ended)) = futures::poll!(&mut running) else {
+		let std::task::Poll::Ready(Ok(ended)) = futures_util::poll!(&mut running) else {
 			panic!("{stop:?} did not end the session immediately");
 		};
 		match stop {
@@ -963,7 +969,7 @@ async fn a_session_freed_as_the_catalog_ends_attaches_no_feed() {
 		let claims = track.requests();
 		let mut running = std::pin::pin!(live(&rung, &track, &claims));
 		assert!(
-			futures::poll!(&mut running).is_pending(),
+			futures_util::poll!(&mut running).is_pending(),
 			"the rung waits for the held session"
 		);
 
@@ -1043,7 +1049,7 @@ async fn an_idle_source_end_leaves_the_rung_unfinished() {
 	let claims = track.requests();
 	let ended = {
 		let mut running = std::pin::pin!(live(&rung, &track, &claims));
-		assert!(futures::poll!(&mut running).is_pending());
+		assert!(futures_util::poll!(&mut running).is_pending());
 		source.close();
 		running.await
 	};

@@ -8,7 +8,7 @@ use std::{
 	time::Duration,
 };
 
-use futures::channel::oneshot;
+use futures_channel::oneshot;
 use kio::clock::Instant;
 use moq_net::cache::PoolWeak;
 use moq_relay::{auth, cluster};
@@ -338,7 +338,7 @@ impl World {
 	/// Stop every relay, and require each that ever ran to have let go of its cache.
 	pub async fn stop(&self) {
 		let relays: Vec<_> = self.relays.borrow_mut().iter_mut().filter_map(Option::take).collect();
-		futures::future::join_all(relays.into_iter().map(Relay::stop)).await;
+		futures_util::future::join_all(relays.into_iter().map(Relay::stop)).await;
 	}
 
 	/// The relays, of all that ever ran, whose cache something still holds.
@@ -543,7 +543,7 @@ impl Relay {
 	}
 
 	fn tables(&self) -> Tables {
-		use futures::FutureExt as _;
+		use futures_util::FutureExt as _;
 		use moq_net::{origin::RouteKind, stats::Role};
 
 		let mut routes = Vec::new();

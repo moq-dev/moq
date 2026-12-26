@@ -48,7 +48,7 @@ async fn link(version: Version, client: Client, server: Server) -> (moq_net::Ses
 	let (near, far) = memory::pair(config);
 	// Each driver runs as soon as its handshake resolves: a newer draft's accept waits on
 	// the client's SETUP, which only its driver sends.
-	futures::join!(
+	futures_util::future::join(
 		async {
 			let (session, driver) = client.connect(kio::clock::now(), near).await.expect("client handshake");
 			tokio::spawn(moq_net::clock::run(driver));
@@ -59,7 +59,7 @@ async fn link(version: Version, client: Client, server: Server) -> (moq_net::Ses
 			tokio::spawn(moq_net::clock::run(driver));
 			session
 		}
-	)
+	).await
 }
 
 fn main() {

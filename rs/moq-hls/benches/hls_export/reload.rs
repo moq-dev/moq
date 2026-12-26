@@ -2,7 +2,7 @@
 //! Compare one successful classic refresh per GOP to a held request for each part.
 //! Divide CPU and counters by four times the number of renditions for per-part costs.
 use super::*;
-use futures::{StreamExt, stream::FuturesUnordered};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use moq_hls::{Server, server::Request};
 use std::cell::Cell;
 use swole::{Counter, bench};

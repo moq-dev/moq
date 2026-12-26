@@ -45,7 +45,7 @@ async fn a_future_start_is_not_clamped_to_the_live_edge() {
 	let mut subscriber = track.subscribe(None);
 	subscriber.set_range(9..);
 	assert!(
-		futures::poll!(std::pin::pin!(subscriber.recv_group())).is_pending(),
+		futures_util::poll!(std::pin::pin!(subscriber.recv_group())).is_pending(),
 		"a future start must wait for its group rather than serving the live edge"
 	);
 
@@ -386,7 +386,7 @@ fn subscribe_ok_reports_a_staged_replay() {
 		let request = broadcast.reserve_track("video").unwrap();
 		let cache = broadcast.consume().track("video").unwrap();
 		let snapshot = std::thread::spawn(move || {
-			futures::executor::block_on(async {
+			pollster::block_on(async {
 				let mut track = cache.subscribe(None).await.unwrap();
 				kio::wait(|waiter| track.poll_live(waiter)).await;
 				live_edge(&cache).largest

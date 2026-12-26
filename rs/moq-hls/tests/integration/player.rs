@@ -11,7 +11,8 @@ use axum::extract::{Query, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{Html, Response};
-use futures::{SinkExt, TryStreamExt, channel::mpsc};
+use futures_channel::mpsc;
+use futures_util::{SinkExt, TryStreamExt};
 use moq_hls::export::{Kind, Resource, Route};
 
 use crate::{
@@ -111,7 +112,7 @@ async fn playback() {
 // A deep, finite FIFO per HTTP response. Once full, backpressure reaches the server.
 // Drain at 1 Mbit/s, so a 2 Mbit/s fragment builds up seconds of queueing delay.
 async fn shape(response: Response) -> Response {
-	use futures::StreamExt;
+	use futures_util::StreamExt;
 	let (parts, body) = response.into_parts();
 	let (mut tx, rx) = mpsc::channel(128);
 	tokio::spawn(async move {

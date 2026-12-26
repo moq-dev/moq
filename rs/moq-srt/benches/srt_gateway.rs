@@ -34,7 +34,7 @@ use std::{
 	time::Duration,
 };
 
-use futures::future::join_all;
+use futures_util::future::join_all;
 use gateway::{Verified, read, verify};
 use kio::clock::Instant;
 use kuic::sim::{Bottleneck, Link, udp};
@@ -305,14 +305,14 @@ async fn scenario(network: udp::Network, case: Case, direction: Direction) -> Ou
 		})
 	}));
 	let reads = join_all((0..case.streams).map(|stream| {
-		futures::future::join(
+		futures_util::future::join(
 			read::<ts::Ext>(source.consume(), path(stream)),
 			read::<ts::Ext>(destination.consume(), path(stream)),
 		)
 	}));
 
 	// Every connection has ended, and counted its statistics, once both ends return.
-	let (reads, served, called) = kio::clock::timeout(TIMEOUT, futures::future::join3(reads, serving, calling))
+	let (reads, served, called) = kio::clock::timeout(TIMEOUT, futures_util::future::join3(reads, serving, calling))
 		.await
 		.expect("the streams stalled");
 	served.expect("the listener panicked");

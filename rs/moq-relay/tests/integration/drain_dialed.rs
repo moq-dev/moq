@@ -189,7 +189,7 @@ fn embedded(cluster: &moq_relay::cluster::Cluster) -> axum::Router {
 		let broadcast = pool.follow(name, None).unwrap().available().await.unwrap().unwrap();
 		let mut track = broadcast.track("video").unwrap().subscribe(None).await.unwrap();
 		let group = track.recv_group().await.unwrap().unwrap();
-		axum::body::Body::from_stream(futures::stream::try_unfold(
+		axum::body::Body::from_stream(futures_util::stream::try_unfold(
 			(track, group),
 			async |(track, mut group)| {
 				let frame = group.read_frame().await?;
@@ -466,7 +466,7 @@ async fn stats_end_with_the_accepted_sessions(a: &Node, l: Node, drain: Duration
 	l.trigger.start();
 	a.drains("p").await;
 	assert!(
-		futures::FutureExt::now_or_never(totals.next()).is_none(),
+		futures_util::FutureExt::now_or_never(totals.next()).is_none(),
 		"stats moved under a publisher"
 	);
 
@@ -583,7 +583,7 @@ async fn http_reads_reach_the_final_stats(path: &str) -> moq_stats::Totals {
 	l.trigger.start();
 	a.drains("v").await;
 	assert!(
-		futures::FutureExt::now_or_never(totals.next()).is_none(),
+		futures_util::FutureExt::now_or_never(totals.next()).is_none(),
 		"stats moved under a response"
 	);
 	assert!(!l.running.is_finished(), "L exited under a response");

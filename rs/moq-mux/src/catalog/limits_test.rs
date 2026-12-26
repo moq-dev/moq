@@ -1,7 +1,7 @@
 use std::task::Poll;
 
 use bytes::Bytes;
-use futures::FutureExt;
+use futures_util::FutureExt;
 use hang::catalog::{AudioCodec, AudioConfig, JsonConfig, Mode, TextConfig, TextFormat, VideoConfig};
 
 use crate::container::Kind;

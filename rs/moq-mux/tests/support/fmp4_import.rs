@@ -1,6 +1,6 @@
 //! Helpers shared by the `import` tests here and the private ones in `src/container/fmp4/import_test.rs`.
 
-use futures::FutureExt;
+use futures_util::FutureExt;
 use mp4_atom::{Decode, Encode};
 
 /// A drift budget no test timeline comes close to, so every group is read.

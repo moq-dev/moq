@@ -54,7 +54,7 @@ use std::{
 	time::Duration,
 };
 
-use futures::FutureExt;
+use futures_util::FutureExt;
 use rand::SeedableRng;
 
 mod assertions;

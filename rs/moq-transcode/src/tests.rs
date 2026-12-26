@@ -388,14 +388,14 @@ async fn live_groups(config: Config, names: &[&str]) {
 	for &name in names {
 		let track = consumer.track(name).unwrap();
 		let mut subscribing = std::pin::pin!(track.subscribe(None));
-		assert!(futures::poll!(&mut subscribing).is_pending());
+		assert!(futures_util::poll!(&mut subscribing).is_pending());
 		let request = requests.requested_track().await.unwrap();
 		assert_eq!(request.name(), name);
 		let mut serving = Box::pin(rung::serve(ladder.rung(name).unwrap(), request));
 		subscribers.push((name, subscribing.await.unwrap().ordered()));
 		// With demand present and no source group, this poll attaches the rung
 		// to the shared feed before parking. No startup sleep can guarantee that.
-		assert!(futures::poll!(&mut serving).is_pending());
+		assert!(futures_util::poll!(&mut serving).is_pending());
 		tasks.spawn(serving);
 	}
 

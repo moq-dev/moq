@@ -346,7 +346,7 @@ async fn a_tunnel_or_push_grant_admits_without_an_origin() {
 /// rights do, and wider ones do not.
 #[tokio::test]
 async fn a_sessionless_lease_ends_on_narrower_tunnels() {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 	for (narrow, wide) in [
 		(tunnel(&["svc/one"], &[]), tunnel(&["svc"], &[])),
 		(tunnel(&["svc"], &[]), tunnel(&["svc"], &["shell"])),

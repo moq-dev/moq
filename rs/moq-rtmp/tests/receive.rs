@@ -21,7 +21,7 @@ async fn embedder_can_pause_and_resume_rtmp_reads() {
 		let limit = Limit::default();
 		let mut receive = Receive::new(socket, limit.clone());
 		limit.set(Cap::new(Rate::ZERO));
-		assert!(futures::poll!(std::pin::pin!(receive.read(&mut [0]))).is_pending());
+		assert!(futures_util::poll!(std::pin::pin!(receive.read(&mut [0]))).is_pending());
 
 		limit.set(None);
 		Request::handshake(receive, peer).await.unwrap().unwrap()

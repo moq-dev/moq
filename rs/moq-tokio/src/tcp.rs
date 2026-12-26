@@ -786,7 +786,7 @@ mod tests {
 	/// let its peer hold far more than qmux's default of 100 open at once.
 	#[tokio::test]
 	async fn sessions_grant_a_thousand_open_streams() {
-		use futures::FutureExt as _;
+		use futures_util::FutureExt as _;
 
 		let listener = Listener::bind("127.0.0.1:0".parse().unwrap())
 			.await

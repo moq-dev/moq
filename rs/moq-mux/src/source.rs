@@ -1515,7 +1515,7 @@ mod tests {
 		// The read's lookup on the broadcast it leaves starts before the wait, so only the move
 		// can wake it.
 		let mut read = source.request_catalog().subscribe("late", None);
-		assert!(futures::poll!(&mut read).is_pending());
+		assert!(futures_util::poll!(&mut read).is_pending());
 		let closed = tokio::spawn({
 			let source = source.clone();
 			async move { source.closed().await }

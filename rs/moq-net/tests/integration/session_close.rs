@@ -67,7 +67,7 @@ async fn setup_with_gate(version: &str, gate: Option<kio::Consumer<bool>>) -> Se
 		.unwrap();
 
 	// The publisher only learns of a subscription once the subscriber polls it.
-	let (ready, active) = futures::channel::oneshot::channel();
+	let (ready, active) = futures_channel::oneshot::channel();
 	let reader = kio::clock::sim::spawn(async move {
 		let mut sub = remote.track("video").unwrap().subscribe(None).await.expect("subscribe");
 		let _ = ready.send(());

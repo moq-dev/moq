@@ -10,7 +10,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use futures::FutureExt as _;
+use futures_util::FutureExt as _;
 use kio::clock::sim;
 use kixel_net::{
 	Path, Prefix, Prefixes,
@@ -1312,7 +1312,7 @@ fn a_slow_reader_outlasts_the_link_it_reads_from() {
 					read.extend(recv.read_chunk(usize::MAX).await.unwrap().unwrap());
 				}
 			};
-			futures::join!(writing, reading);
+			futures_util::future::join(writing, reading).await;
 			settle().await;
 
 			// The rest crosses at once, and the relay pauses the stream until the reader makes room.
@@ -1670,7 +1670,7 @@ fn a_fan_out_shares_its_link_with_bulk_tunnels() {
 			live.write(0..GROUPS).await;
 			kio::clock::now()
 		};
-		let viewing = futures::future::join_all(viewers.iter().map(|viewer| viewer.read("live", 0..GROUPS)));
+		let viewing = futures_util::future::join_all(viewers.iter().map(|viewer| viewer.read("live", 0..GROUPS)));
 		let (waits, written, full, slow) = tokio::join!(viewing, media, bulk(BULK[0], None), bulk(BULK[1], Some(SLOW)));
 		assert!(full > written && slow > written, "a tunnel ended before the media");
 		let waited = waits.into_iter().max().unwrap();

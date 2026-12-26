@@ -6,7 +6,7 @@ use crate::connect;
 use crate::listen;
 use crate::quic::Resolved;
 use crate::quic::ServerId;
-use futures::future::BoxFuture;
+use futures_util::future::BoxFuture;
 use moq_crypto::tls::FingerprintVerifier;
 use moq_net::loopback;
 use std::net;
@@ -672,7 +672,7 @@ impl Client {
 	pub fn close(self) -> impl Future<Output = ()> + Send + 'static {
 		let code = driver::VarInt::from_u32(0);
 		let reason = "client shutdown";
-		let closes: Vec<futures::future::BoxFuture<'static, ()>> = {
+		let closes: Vec<futures_util::future::BoxFuture<'static, ()>> = {
 			let mut endpoints = self.endpoints.lock().unwrap();
 			endpoints.closed = true;
 			let owned = endpoints
@@ -687,7 +687,7 @@ impl Client {
 			owned.chain(dialed).collect()
 		};
 		async move {
-			futures::future::join_all(closes).await;
+			futures_util::future::join_all(closes).await;
 		}
 	}
 
@@ -1297,7 +1297,8 @@ pub(crate) fn accept(
 					conn.established().await.ok()?;
 					conn.peer_identity().map(|chain| tls.peer(chain))
 				};
-				let (request, identity) = futures::join!(web::Request::accept(conn.clone()), identity);
+				let (request, identity) =
+					futures_util::future::join(web::Request::accept(conn.clone()), identity).await;
 				let request = request.map_err(|err| Error::RecvRequest(crate::error::message(err)))?;
 				tracing::debug!(%host, ip = %remote, %alpn, "accepted");
 				let url = Some(request.request().url.clone());

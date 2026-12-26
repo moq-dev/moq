@@ -2,7 +2,7 @@ use moq_net::frame::Frame;
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
-use futures::TryStreamExt;
+use futures_util::TryStreamExt;
 use kio::clock::sleep;
 use moq_net::track::Position;
 use moq_net::{Timescale, Timestamp, broadcast, track};

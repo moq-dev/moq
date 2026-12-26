@@ -12,7 +12,7 @@ use moq_net::frame::Frame;
 use std::{collections::BTreeMap, process::Stdio, time::Duration};
 
 use anyhow::Context;
-use futures::StreamExt;
+use futures_util::StreamExt;
 use moq_net::track::{Info, Range, Start, Subscription};
 use moq_net::{Timescale, Timestamp, Version};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
@@ -661,9 +661,9 @@ async fn relay_fill_range_table() {
 		}
 	}
 	// Overlap quiet waits while bounding the number of independent Bun relays.
-	let failures: Vec<_> = futures::stream::iter(runs)
+	let failures: Vec<_> = futures_util::stream::iter(runs)
 		.buffer_unordered(4)
-		.filter_map(futures::future::ready)
+		.filter_map(futures_util::future::ready)
 		.collect()
 		.await;
 	assert!(failures.is_empty(), "{failures:#?}");

@@ -57,7 +57,7 @@ mod raw {
 			limits.apply(&mut config.transport.limits);
 			let connect = async || {
 				let dial = client.connect(&config, server.local_addr(), "localhost");
-				let (client, server) = futures::join!(dial, server.accept());
+				let (client, server) = futures_util::future::join(dial, server.accept()).await;
 				(
 					quic::web::Session::raw(client.unwrap()),
 					quic::web::Session::raw(server.unwrap()),
@@ -168,10 +168,11 @@ mod webtransport {
 				let (client, server) = dial.connect().await;
 				let url: url::Url = "https://localhost/".parse().unwrap();
 				let request = tokio_web::ConnectRequest::new(url).with_protocol(PROTOCOL);
-				let (client, server) = futures::join!(
+				let (client, server) = futures_util::future::join(
 					tokio_web::Session::connect(client, request),
-					server_contract::serve::<Server>(server)
-				);
+					server_contract::serve::<Server>(server),
+				)
+				.await;
 				(client.unwrap(), server)
 			};
 			let (client, server) = connect().await;
@@ -195,7 +196,7 @@ mod webtransport {
 mod webtransport_server {
 	use super::*;
 
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 	use server_contract::{CROWDED, Peer, Server as _, ended_by, settings, settle};
 
 	use crate::contract::within;

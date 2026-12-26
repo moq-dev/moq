@@ -5,7 +5,7 @@ use super::super::{Lease, Watch};
 use super::tests::{added, connect_both as connect, paced};
 use super::{Grant, lease};
 use crate::auth::Metadata;
-use futures::FutureExt;
+use futures_util::FutureExt;
 use moq_auth::Prefix;
 use std::collections::BTreeMap;
 use std::time::Duration;

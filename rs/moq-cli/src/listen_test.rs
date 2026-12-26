@@ -1,7 +1,7 @@
 //! What a listening `moq` admits, and what it tells and serves each client.
 
 use super::*;
-use futures::FutureExt;
+use futures_util::FutureExt;
 use moq_net::frame::Frame;
 use std::time::Duration;
 

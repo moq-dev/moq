@@ -478,7 +478,7 @@ mod tests {
 		};
 		let mut lookup = Box::pin(include.rendition(&at, Kind::Video, "v"));
 		// The catalog has been read, but the driver has not yet polled its follow task.
-		assert!(futures::poll!(lookup.as_mut()).is_pending());
+		assert!(futures_util::poll!(lookup.as_mut()).is_pending());
 		let running = tokio::spawn(driver.run());
 		let Lookup::Found(rendition) = lookup.await.unwrap() else {
 			panic!("expected include rendition to be found");

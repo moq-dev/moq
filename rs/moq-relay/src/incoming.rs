@@ -342,7 +342,7 @@ impl Incoming for Linking {
 	async fn drive(driver: Self::Driver) -> anyhow::Result<()> {
 		let Running { moq, rest } = driver;
 		// Boxed by itself, which bounds how deep proving the whole `Send` goes.
-		let rest = futures::FutureExt::boxed(rest.run());
+		let rest = futures_util::FutureExt::boxed(rest.run());
 		tokio::join!(moq_net::clock::run(moq), rest);
 		Ok(())
 	}

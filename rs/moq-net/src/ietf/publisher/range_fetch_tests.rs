@@ -133,7 +133,10 @@ async fn settle() {
 
 async fn pending(fetch: &mut Fetching) {
 	for _ in 0..4 {
-		assert!(futures::poll!(fetch.as_mut()).is_pending(), "the FETCH ended early");
+		assert!(
+			futures_util::poll!(fetch.as_mut()).is_pending(),
+			"the FETCH ended early"
+		);
 		settle().await;
 	}
 }
@@ -288,7 +291,7 @@ async fn a_range_below_a_live_viewer_asks_its_upstream_nothing() {
 		.await
 		.expect("the viewer joins")
 		.unwrap();
-	let _ = futures::poll!(std::pin::pin!(viewer.recv_group()));
+	let _ = futures_util::poll!(std::pin::pin!(viewer.recv_group()));
 	let asked = track.subscription();
 	assert!(
 		asked.as_ref().is_some_and(|asked| asked.ranges.len() == 1),

@@ -119,7 +119,7 @@ impl Link {
 			.with_subscriber(subscriber.clone());
 		// Each driver runs as soon as its handshake resolves, since the server's waits on
 		// the client's driver.
-		let sessions = futures::join!(
+		let sessions = futures_util::future::join(
 			async {
 				let (session, driver) = client_config.connect(now(), client).await.unwrap();
 				tokio::spawn(moq_net::clock::run(driver));
@@ -129,8 +129,9 @@ impl Link {
 				let (session, driver) = server_config.accept(now(), server).await.unwrap();
 				tokio::spawn(moq_net::clock::run(driver));
 				session
-			}
-		);
+			},
+		)
+		.await;
 
 		let broadcast = publisher
 			.route("bench", moq_net::origin::RouteOptions::hidden())

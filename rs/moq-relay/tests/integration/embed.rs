@@ -646,7 +646,7 @@ async fn peer_handles_forward_and_withdraw_an_embedded_broadcast() {
 /// A peer can still receive a new announcement from a peer connected before the cutoff.
 #[tokio::test]
 async fn cluster_listener_outlives_external_drain() {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 	use moq_relay::shutdown::Observer;
 
 	kio::clock::host_time();
@@ -755,7 +755,7 @@ async fn cluster_listener_outlives_external_drain() {
 /// forward to the peer it dialed and be able to start another dial afterwards.
 #[tokio::test]
 async fn dialed_peer_outlives_external_drain() {
-	use futures::FutureExt;
+	use futures_util::FutureExt;
 	use moq_relay::{cluster::Peer, shutdown::Observer};
 
 	let clock = crate::manual();

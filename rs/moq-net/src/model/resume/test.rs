@@ -1,7 +1,7 @@
 use crate::frame::Frame;
 use std::time::Duration;
 
-use futures::FutureExt;
+use futures_util::FutureExt;
 
 use super::*;
 use crate::{SessionError, Timestamp, broadcast};
@@ -3936,7 +3936,7 @@ fn largest_waits_for_a_serving_copy() {
 	use std::sync::atomic::{AtomicBool, Ordering};
 
 	struct Flag(AtomicBool);
-	impl futures::task::ArcWake for Flag {
+	impl futures_util::task::ArcWake for Flag {
 		fn wake_by_ref(flag: &Arc<Self>) {
 			flag.0.store(true, Ordering::SeqCst);
 		}
@@ -3945,7 +3945,7 @@ fn largest_waits_for_a_serving_copy() {
 	let routes = Producer::new();
 	let mut consumer = logical(&routes).consume();
 	let flag = Arc::new(Flag(AtomicBool::new(false)));
-	let waiter = kio::Waiter::new(futures::task::waker(flag.clone()));
+	let waiter = kio::Waiter::new(futures_util::task::waker(flag.clone()));
 	assert!(consumer.poll_largest(&waiter).is_pending());
 
 	let a = copy();
