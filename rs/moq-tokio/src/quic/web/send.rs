@@ -11,7 +11,7 @@ use bytes::{Buf, Bytes};
 use futures_util::FutureExt;
 
 use crate::quic::driver::send;
-use crate::quic::web::CloseReason;
+use crate::quic::web::{CloseReason, Handles};
 
 /// A stream that can be used to send bytes. See [`crate::quic::driver::send::Stream`].
 ///
@@ -25,7 +25,7 @@ use crate::quic::web::CloseReason;
 #[derive(Debug)]
 pub struct Stream {
 	state: State,
-	close: Arc<CloseReason>,
+	handles: Arc<Handles>,
 	id: crate::quic::driver::stream::Id,
 	/// Holds the waiter of an [`AsyncWrite`](tokio::io::AsyncWrite) write across polls.
 	park: kio::Park,
@@ -77,7 +77,7 @@ enum State {
 impl Stream {
 	/// Wrap `stream`, writing `header` ahead of its data: a WebTransport stream this side
 	/// opened, or empty for one without a header.
-	pub(crate) fn new(stream: send::Stream, close: Arc<CloseReason>, header: Bytes) -> Self {
+	pub(super) fn new(stream: send::Stream, handles: Arc<Handles>, header: Bytes) -> Self {
 		let id = stream.id();
 		let header = if header.has_remaining() {
 			Header::Pending(header)
@@ -87,7 +87,7 @@ impl Stream {
 		let mut this = Self {
 			id,
 			state: State::Open { stream, header },
-			close,
+			handles,
 			park: Default::default(),
 		};
 		// Write the header now when it fits, so the peer can accept the stream before its
@@ -106,7 +106,7 @@ impl Stream {
 		};
 		while unwritten.has_remaining() {
 			if let Err(err) = std::task::ready!(stream.poll_write_buf(waiter, unwritten)) {
-				return poll_error(&self.close, waiter, err).map(Err);
+				return poll_error(&self.handles.close, waiter, err).map(Err);
 			}
 		}
 		let offset = stream.offset();
@@ -119,7 +119,7 @@ impl Stream {
 		std::task::ready!(self.poll_header(waiter))?;
 		match std::task::ready!(self.open()?.poll_write_buf(waiter, buf)) {
 			Ok(n) => Poll::Ready(Ok(n)),
-			Err(e) => poll_error(&self.close, waiter, e).map(Err),
+			Err(e) => poll_error(&self.handles.close, waiter, e).map(Err),
 		}
 	}
 
@@ -159,7 +159,7 @@ impl Stream {
 			),
 			State::Reset { .. } | State::Unsent(_) | State::Transitioning => return,
 		};
-		let code = self.close.encode_stream_code(code);
+		let code = self.handles.close.encode_stream_code(code);
 		// The driver task can process a STOP_SENDING at any moment. The reset settles, under the
 		// connection lock, whether the peer's stop came first, and only a `closed` future taken
 		// before the reset can still read that once the stream is consumed. The reset, or the
@@ -203,11 +203,13 @@ impl Stream {
 		};
 		match std::task::ready!(result) {
 			Ok(None) => Poll::Ready(Ok(None)),
-			Ok(Some(code)) => poll_error(&self.close, waiter, send::Error::Stopped(code)).map(|err| match err {
-				Error::Stopped(code) => Ok(Some(code)),
-				err => Err(err),
-			}),
-			Err(err) => poll_error(&self.close, waiter, err).map(Err),
+			Ok(Some(code)) => {
+				poll_error(&self.handles.close, waiter, send::Error::Stopped(code)).map(|err| match err {
+					Error::Stopped(code) => Ok(Some(code)),
+					err => Err(err),
+				})
+			}
+			Err(err) => poll_error(&self.handles.close, waiter, err).map(Err),
 		}
 	}
 
@@ -358,7 +360,7 @@ impl Drop for Stream {
 				Header::Pending(_) => None,
 				Header::Written(offset) => offset,
 			};
-			stream.set_drop_reset(written, self.close.encode_stream_code(0));
+			stream.set_drop_reset(written, self.handles.close.encode_stream_code(0));
 		}
 	}
 }
@@ -413,7 +415,7 @@ impl moq_net::transport::poll::SendStream for Stream {
 		};
 		match std::task::ready!(acked) {
 			Ok(()) => Poll::Ready(Ok(())),
-			Err(err) => poll_error(&self.close, waiter, err).map(Err),
+			Err(err) => poll_error(&self.handles.close, waiter, err).map(Err),
 		}
 	}
 
@@ -450,7 +452,7 @@ impl moq_net::transport::poll::SendStream for Stream {
 		std::task::ready!(self.poll_header(waiter))?;
 		let written = match std::task::ready!(self.open()?.poll_write_fin(waiter, buf)) {
 			Ok(n) => n,
-			Err(e) => return poll_error(&self.close, waiter, e).map(Err),
+			Err(e) => return poll_error(&self.handles.close, waiter, e).map(Err),
 		};
 		if !buf.has_remaining() {
 			self.finish_mut()?;
