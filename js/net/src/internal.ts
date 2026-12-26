@@ -1965,6 +1965,11 @@ interface Hooks {
 	 * `within` when given, else within this subscriber's window below its cursor's cap.
 	 */
 	staleAt: (subscriber: Subscriber, key: bigint, fetched?: boolean, within?: Within) => Expiry;
+	/**
+	 * When a successor within `within` started the wall clock for `key` on this subscriber's track, if
+	 * one did, as {@link staleAt} judges it. Mirrors the Rust `track::Consumer::superseded_at`.
+	 */
+	supersededAt: (subscriber: Subscriber, key: bigint, within: Within) => Instant | undefined;
 	/** Whether a successor below the copy's cap starts this reader's wall clock for `key`. */
 	hasSuccessor: (subscriber: Subscriber, key: bigint, cap: bigint) => boolean;
 	/** Failed live keys still in the track cache, for recovery from another route. */

@@ -924,18 +924,21 @@ impl Subscriber {
 	}
 
 	/// Pass groups another route copy handed out, preserving the arrival cursor and bounds.
-	pub(in super::super) fn skip_ordered(&mut self, floor: u64) {
+	/// Whether that moved the ordered cursor.
+	pub(in super::super) fn skip_ordered(&mut self, floor: u64) -> bool {
 		match &mut self.inner {
 			Inner::Plain(cursor) => cursor.skip_ordered(floor),
 			Inner::Resume(resume, logical) => {
 				// What it handed out moves, which nothing it parked on notifies.
-				if !logical.record.delivered.covers(0..floor) {
+				let moves = !logical.record.delivered.covers(0..floor);
+				if moves {
 					resume.disarm();
 				}
 				// Its retention decisions also need the containing reader's past prefix.
 				// This records what is no longer owed, without handing a group out.
 				logical.record.skipped.forget(0..floor);
 				logical.record.delivered.pass_below(floor);
+				moves
 			}
 		}
 	}

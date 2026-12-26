@@ -8687,6 +8687,11 @@ export class Subscriber {
 			if (serving) return hooks.staleAt(serving, key, fetched, within);
 			return subscriber.#expiry(within ?? (fetched ? "fetched" : "own"), key);
 		};
+		hooks.supersededAt = (subscriber, key, within) => {
+			const serving = subscriber.#resume?.serving();
+			if (serving) return hooks.supersededAt(serving, key, within);
+			return subscriber.#clockedAt(key, subscriber.#driftBy(within));
+		};
 		hooks.cachedGroup = (subscriber, key, from = 0) => {
 			if (subscriber.#resume) return subscriber.#resume.cachedGroup(key, from);
 			const producer = subscriber.#state.producer;

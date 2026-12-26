@@ -11975,3 +11975,193 @@ fn a_wire_is_told_of_every_key_that_expires_as_it_reads() {
 		);
 	}
 }
+
+#[cfg(feature = "async")]
+const GAP_BUDGET: Duration = Duration::from_millis(300);
+/// How long each route serves: [`GAP_BUDGET`] runs out during the second.
+#[cfg(feature = "async")]
+const FLAP: Duration = Duration::from_millis(200);
+
+/// Let `duration` pass, then collect `pool` as its driver does, waking what waits on a deadline.
+#[cfg(feature = "async")]
+async fn pass(pool: &crate::cache::Pool, duration: Duration) {
+	kio::clock::sleep(duration).await;
+	pool.poll(crate::model::clock::wall(), &kio::Waiter::noop());
+}
+
+/// A route's received copy cached in `pool`, as every route of one origin is.
+#[cfg(feature = "async")]
+fn pooled_copy(pool: &crate::cache::Pool) -> track::Producer {
+	let broadcast = broadcast::Info {
+		pool: pool.clone(),
+		..Default::default()
+	};
+	let copy = track::Producer::new(Arc::new(broadcast), "video", crate::track::Info::timed());
+	copy.received();
+	copy
+}
+
+/// A route replacing the one that lost group 1: it repeats group 2 and leaves the fill below
+/// unanswered.
+#[cfg(feature = "async")]
+fn repeats_the_successor(routes: &Producer, pool: &crate::cache::Pool) -> (track::Producer, track::Requests) {
+	let mut copy = pooled_copy(pool);
+	let fills = copy.requests();
+	copy.start_resolved(2).unwrap();
+	routes.serve(copy.consume());
+	write(&copy, 2);
+	(copy, fills)
+}
+
+/// Fail `copy` as a lost session does.
+#[cfg(feature = "async")]
+fn lose(copy: track::Producer) {
+	copy.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
+		.unwrap();
+}
+
+/// Answer the fill waiting on `fills` with group `key`, which still owes the rest until dropped.
+#[cfg(feature = "async")]
+fn answer(fills: &track::Requests, key: u64) -> track::FillGroups {
+	let Poll::Ready(Ok(Some(fill))) = fills.poll_requested_fill(&kio::Waiter::noop()) else {
+		panic!("the route is asked for group {key}");
+	};
+	let mut group = fill.accept(key, None).unwrap().expect("a fresh group");
+	group.write_frame(Frame::new(ts(key), b"x".as_ref())).unwrap();
+	group.finish().unwrap();
+	fill
+}
+
+/// Routes that each repeat only the lost group's successor share one budget for it: the reader
+/// passes it once the whole wait reaches the budget, however fresh the route serving then.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn failing_routes_share_one_budget_for_a_lost_group() {
+	for cut in [false, true] {
+		let routes = Producer::new();
+		let (a, mut sub) = died_above_a_lost_group(&routes, GAP_BUDGET, cut);
+		let pool = a.broadcast().pool.clone();
+		pass(&pool, Duration::ZERO).await;
+		assert_eq!(drain_items(&mut sub), [""; 0], "cut {cut}");
+		pass(&pool, FLAP).await;
+		let (b, _b_fills) = repeats_the_successor(&routes, &pool);
+		assert_eq!(drain_items(&mut sub), [""; 0], "cut {cut}: within the budget");
+		lose(b);
+		let (_c, _c_fills) = repeats_the_successor(&routes, &pool);
+		assert_eq!(drain_items(&mut sub), [""; 0], "cut {cut}: within the budget");
+		// No route event wakes the parked read, only the gap's deadline.
+		let moment = Duration::from_millis(1);
+		pass(&pool, GAP_BUDGET - FLAP - moment).await;
+		assert_eq!(drain_items(&mut sub), [""; 0], "cut {cut}: within the budget");
+		pass(&pool, moment).await;
+		assert_eq!(drain_items(&mut sub), ["gap 1..2 old", "group 2"], "cut {cut}");
+	}
+}
+
+/// A route that answers for the lost group within what is left of its budget still delivers it in
+/// order, and a reader with a wider budget, or none, waits its own out.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_later_route_fills_a_lost_group_within_the_readers_own_budget() {
+	for (max, flaps) in [(Some(GAP_BUDGET), 1), (Some(10 * FLAP), 6), (None, 20)] {
+		let routes = Producer::new();
+		let (a, mut sub) = died_above_a_lost_group(&routes, max.unwrap_or(HOUR), true);
+		let pool = a.broadcast().pool.clone();
+		pass(&pool, Duration::ZERO).await;
+		if max.is_none() {
+			sub.update(Subscription::default().with_max(None)).unwrap();
+		}
+		assert_eq!(drain_items(&mut sub), [""; 0], "{max:?}");
+		for _ in 0..flaps - 1 {
+			pass(&pool, FLAP).await;
+			let (copy, _fills) = repeats_the_successor(&routes, &pool);
+			assert_eq!(drain_items(&mut sub), [""; 0], "{max:?}");
+			lose(copy);
+		}
+		pass(&pool, FLAP).await;
+		let (_last, fills) = repeats_the_successor(&routes, &pool);
+		assert_eq!(drain_items(&mut sub), [""; 0], "{max:?}");
+		let _fill = answer(&fills, 1);
+		assert_eq!(drain_items(&mut sub), ["group 1", "group 2"], "{max:?}");
+	}
+}
+
+/// Moving the reader's `max` judges the wait again from where it started, not from the change.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_moved_budget_judges_a_lost_groups_wait_from_its_start() {
+	for widened in [Some(5 * FLAP), None] {
+		let routes = Producer::new();
+		let (a, mut sub) = died_above_a_lost_group(&routes, GAP_BUDGET, true);
+		let pool = a.broadcast().pool.clone();
+		pass(&pool, Duration::ZERO).await;
+		pass(&pool, FLAP).await;
+		let (b, _b_fills) = repeats_the_successor(&routes, &pool);
+		assert_eq!(drain_items(&mut sub), [""; 0]);
+		lose(b);
+		let (_c, _c_fills) = repeats_the_successor(&routes, &pool);
+		sub.update(Subscription::default().with_max(widened)).unwrap();
+		pass(&pool, 2 * FLAP).await;
+		assert_eq!(drain_items(&mut sub), [""; 0], "{widened:?}: past the old budget");
+		sub.update(Subscription::default().with_max(GAP_BUDGET)).unwrap();
+		let items = drain_items(&mut sub);
+		assert_eq!(items, ["gap 1..2 old", "group 2"], "{widened:?}");
+	}
+}
+
+/// A hole in the feed of the route serving now is that route's own: after the gap the switch left
+/// runs out, the hole is still waited for on its own clock.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_hole_in_the_next_routes_feed_keeps_its_own_budget() {
+	let routes = Producer::new();
+	let (a, mut sub) = died_above_a_lost_group(&routes, GAP_BUDGET, true);
+	let pool = a.broadcast().pool.clone();
+	pass(&pool, Duration::ZERO).await;
+	assert_eq!(drain_items(&mut sub), [""; 0]);
+	pass(&pool, GAP_BUDGET / 3).await;
+	let (b, _fills) = repeats_the_successor(&routes, &pool);
+	assert_eq!(drain_items(&mut sub), [""; 0]);
+	pass(&pool, GAP_BUDGET / 6).await;
+	write(&b, 4);
+	assert_eq!(drain_items(&mut sub), [""; 0]);
+	pass(&pool, GAP_BUDGET / 2).await;
+	assert_eq!(drain_items(&mut sub), ["gap 1..2 old", "group 2"]);
+	let moment = Duration::from_millis(1);
+	pass(&pool, GAP_BUDGET / 2 - moment).await;
+	assert_eq!(drain_items(&mut sub), [""; 0]);
+	pass(&pool, moment).await;
+	// Whether the gap itself is reported is https://github.com/moq-dev/moq/issues/14243.
+	assert_eq!(drain_items(&mut sub).last().map(String::as_str), Some("group 4"));
+}
+
+/// A route's backfill brings a group between two lost ones and never the first: once the budget for
+/// the first runs out across routes, the one it brought still goes out ahead of the successor.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_backfilled_group_behind_an_expired_gap_is_not_passed() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = received_copy();
+	routes.serve(a.consume());
+	let mut sub = subscribe(&logical, GAP_BUDGET).ordered();
+	write(&a, 0);
+	assert_eq!(drain_items(&mut sub), ["group 0"]);
+	let pool = a.broadcast().pool.clone();
+	pass(&pool, Duration::ZERO).await;
+	write(&a, 5);
+	lose(a.clone());
+	assert_eq!(drain_items(&mut sub), [""; 0]);
+	pass(&pool, FLAP).await;
+	let mut b = pooled_copy(&pool);
+	let fills = b.requests();
+	b.start_resolved(5).unwrap();
+	routes.serve(b.consume());
+	write(&b, 5);
+	assert_eq!(drain_items(&mut sub), [""; 0]);
+	let _fill = answer(&fills, 3);
+	assert_eq!(drain_items(&mut sub), [""; 0], "1 and 2 may still land");
+	pass(&pool, GAP_BUDGET - FLAP).await;
+	let items = drain_items(&mut sub);
+	assert_eq!(items, ["gap 1..3 old", "group 3", "gap 4..5 old", "group 5"]);
+}

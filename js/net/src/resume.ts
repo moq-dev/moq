@@ -21,7 +21,9 @@
  * them through a backfill: another copy of that route, bounded to the groups the floor newly
  * covers, and kept like a replaced copy. A switch asks the same way for the groups below where the
  * reader got to that it still lacks, from the lowest one: one late, reordered, or in flight on the
- * replaced route still arrives within the reader's budget, as it would on one cursor.
+ * replaced route still arrives within the reader's budget, as it would on one cursor. An ordered
+ * read counts that budget once for each gap, from when a group above it first arrived, however many
+ * routes it is switched through meanwhile.
  *
  * A group carries on across the switch through its {@link Recover}: once its copy stalls while a
  * newer route serves, it continues from the serving route's copy of the same group at the same
@@ -90,7 +92,7 @@ import {
 	subtractRuns,
 	type Within,
 } from "./internal.ts";
-import { grace, Ledger } from "./ledger.ts";
+import { grace, Ledger, MAX_RUNS } from "./ledger.ts";
 import { type Kind, keyOf, type Lister, type Tracks, type TracksUpdate } from "./listing.ts";
 import type * as Meta from "./meta.ts";
 import { Queue } from "./queue.ts";
@@ -703,6 +705,12 @@ function raised(range: track.Range | undefined, floor: bigint | undefined): bigi
 	return floor !== undefined && start !== undefined && start < floor ? start : undefined;
 }
 
+/** Since when an ordered read waits for the keys below `end`, up to the {@link GapWait} before it. */
+interface GapWait {
+	end: bigint;
+	since: Instant;
+}
+
 /** The first group past where `copy` was replaced: 0 for one replaced before any group. */
 function copyEnd(copy: Pick<Copy, "until">): bigint | undefined {
 	if (copy.until === undefined) return undefined;
@@ -820,6 +828,12 @@ class Reader implements ResumeSource {
 	readonly within: Within;
 	/** Every group handed out and still open, which ends with the reader. */
 	#open = new Set<GroupConsumer>();
+	/**
+	 * When an ordered read began waiting for the groups below a held one, each step for the keys
+	 * under its `end` past the step before, lowest first; see {@link #clockGaps}. Mirrors the Rust
+	 * `Reader::waits`.
+	 */
+	#waited: GapWait[] = [];
 	/** The soonest deadline a read waits on, armed to wake it then. */
 	#wall?: { at: number; timer: AbortController };
 	/** Records the properties a copy committed, and which source it came from. */
@@ -1410,7 +1424,7 @@ class Reader implements ResumeSource {
 			const start = max(floor, copy.backfill ? cursor.start : max(cursor.start, copy.floor ?? 0n));
 			const end = min(min(key, copyEnd(copy) ?? key), cursor.end ?? key);
 			// Every run is probed, since that asks its fill: the answers come together, not a round trip each.
-			const owed = this.#openIn(start, end, delivered)
+			const owed = this.#owedIn(start, end, delivered)
 				.flatMap((open) => budget.runs(open.start, open.end))
 				.filter(([run]) => !stale(copy, run.end - 1n) && hooks.owes(copy.sub, run.start, run.end));
 			if (owed.length > 0) return true;
@@ -1431,6 +1445,62 @@ class Reader implements ResumeSource {
 			.flatMap((run) => [...delivered.gaps(run.start, run.end)])
 			.flatMap((gap) => runGaps(skipped, gap.start, gap.end))
 			.flatMap((open) => this.outsideSpans(open.start, open.end));
+	}
+
+	/**
+	 * Start the wait for every key below `key`, which an ordered read is about to hold back, that no
+	 * lower group already started it for: from when a successor first arrived on any copy still held. It
+	 * outlives those copies, so the routes a reader is switched through share one budget for a gap
+	 * rather than each starting its own. Mirrors the Rust `Reader::clock_gaps`.
+	 */
+	#clockGaps(key: bigint): void {
+		const last = this.#waited.at(-1);
+		if (key === 0n || (last && key <= last.end)) return;
+		let since = now();
+		for (const copy of this.#copies) {
+			const at = hooks.supersededAt(copy.sub, key - 1n, this.within);
+			if (at && since.since(at).asNanos() > 0) since = at;
+		}
+		// Past the bound the newest step grows, on the later clock, so no key waits short.
+		if (last && this.#waited.length >= MAX_RUNS) {
+			this.#waited.pop();
+			if (last.since.since(since).asNanos() > 0) since = last.since;
+		}
+		this.#waited.push({ end: key, since });
+	}
+
+	/**
+	 * {@link #openIn}, less the keys the reader waited its whole budget for, whichever routes it waited
+	 * on. Arms a wakeup for when the next one runs out. Mirrors the Rust `Reader::owed_in`.
+	 */
+	#owedIn(start: bigint, end: bigint, delivered: Delivered): Run[] {
+		const open = this.#openIn(start, end, delivered);
+		if (this.#waited.length === 0 || open.length === 0) return open;
+		const budget = this.#readerBudget();
+		const owed: Run[] = [];
+		for (const gap of open) {
+			for (const [run, wait] of budget.runs(gap.start, gap.end)) {
+				let from = run.start;
+				for (const { end, since } of this.#waited) {
+					if (from >= run.end) break;
+					if (end <= from) continue;
+					const to = min(end, run.end);
+					if (!this.#passed(since, wait)) insertRun(owed, from, to);
+					from = to;
+				}
+				if (from < run.end) insertRun(owed, from, run.end);
+			}
+		}
+		return owed;
+	}
+
+	/** Whether the reader lacks a key of `[start, end)` and waited its whole budget for each it lacks. */
+	#waitedOut(start: bigint, end: bigint, delivered: Delivered): boolean {
+		return (
+			this.#waited.length > 0 &&
+			this.#openIn(start, end, delivered).length > 0 &&
+			this.#owedIn(start, end, delivered).length === 0
+		);
 	}
 
 	/**
@@ -1455,7 +1525,7 @@ class Reader implements ResumeSource {
 		if (!last || last.replaced || !copyFailed(last) || this.#unreplaced) return false;
 		const cursor = this.#shell.cursor.peek();
 		const start = max(delivered.runEnd(0n) ?? 0n, cursor.start);
-		const open = this.#openIn(start, min(key, cursor.end ?? key), delivered);
+		const open = this.#owedIn(start, min(key, cursor.end ?? key), delivered);
 		if (open.length === 0) return false;
 		const budget = this.#readerBudget();
 		const stale = (copy: Copy, key: bigint) => hooks.staleAt(copy.sub, key, undefined, this.within).expired();
@@ -1912,12 +1982,17 @@ class Reader implements ResumeSource {
 			if (!next) break;
 			// An ordered hand-out passes every key below it: a group a copy was left to drain there, or
 			// the candidate itself, that it no longer drains is asked of the serving route first.
+			let waitedOut = false;
 			if (ordered && first.key !== undefined) {
 				const resumed = this.#resumed;
 				this.#rescanDrains(delivered, first.key);
 				if (this.#resumed && !resumed && this.#window().floor() !== undefined) {
 					return this.tryGroup(ordered, delivered, dispositions, admit);
 				}
+				const floor = delivered.runEnd(0n) ?? 0n;
+				this.#waited = this.#waited.filter(({ end }) => end > floor);
+				if (first.key > floor && this.#copies.some((copy) => copy.fills || copyFailed(copy)))
+					this.#clockGaps(first.key);
 				if (this.#diedOwingBelow(next, first.key, delivered)) {
 					const generation = this.route.generation;
 					this.#settleDead();
@@ -1930,6 +2005,9 @@ class Reader implements ResumeSource {
 				// The fill's answer, its track giving the group up, or the budget wakes the read.
 				if (this.#fillOwesBelow(next, first.key, delivered, first.backup !== undefined))
 					return { kind: "idle" };
+				// The serving copy ends the wait for a hole in its own feed itself, which reports it.
+				waitedOut =
+					(next !== this.#serving() || copyFailed(next)) && this.#waitedOut(floor, first.key, delivered);
 			}
 			if (first.backup && first.key !== undefined) {
 				const group = hooks.cachedGroup(first.backup.sub, first.key);
@@ -1941,8 +2019,9 @@ class Reader implements ResumeSource {
 			// #first already excluded keys at or above admit. A headless candidate
 			// may be discarded during the take, but nothing above it was cleared.
 			const limit = ordered && first.key !== undefined ? first.key + 1n : admit;
-			// A fill owes the reader nothing below the group, whatever else it asked and still waits on.
-			const settled = ordered && next.fills ? first.key : undefined;
+			// A fill owes the reader nothing below the group, whatever else it asked and still waits on, nor
+			// does any copy once the reader waited its budget out for those keys on the routes before it.
+			const settled = ordered && (next.fills || waitedOut) ? first.key : undefined;
 			const recv = this.#take(next, ordered, delivered, dispositions, limit, settled);
 			if (recv.kind === "drop") {
 				const [dropped] = this.#takeDrops(delivered);
@@ -2271,7 +2350,9 @@ class Reader implements ResumeSource {
 		for (const lost of this.#lostBelow(passing, delivered)) {
 			for (const run of runGaps(told, lost.start, lost.end)) {
 				const last = this.#copies.at(-1);
-				const stale = last && hooks.staleAt(last.sub, run.end - 1n, undefined, this.within).expired();
+				const stale =
+					this.#waitedOut(run.end - 1n, run.end, delivered) ||
+					(last && hooks.staleAt(last.sub, run.end - 1n, undefined, this.within).expired());
 				taken.push({ kind: "drop", ...run, reason: stale ? "old" : "drop" });
 			}
 		}
@@ -3183,9 +3264,13 @@ class Reader implements ResumeSource {
 	 * then, so a read waiting on the copy looks again.
 	 */
 	#lapsed(copy: Copy, within: number): boolean {
-		if (copy.since === undefined) return false;
+		return copy.since !== undefined && this.#passed(copy.since, within);
+	}
+
+	// Whether `within` milliseconds passed since `since`, arming a wakeup for when they will have.
+	#passed(since: Instant, within: number): boolean {
 		// Plain nanoseconds: an unenforced budget is infinite, which no Duration holds.
-		const at = copy.since.since(Instant.ZERO).asNanos() + within * 1_000_000;
+		const at = since.since(Instant.ZERO).asNanos() + within * 1_000_000;
 		if (now().since(Instant.ZERO).asNanos() >= at) return true;
 		this.#wakeAt(at);
 		return false;

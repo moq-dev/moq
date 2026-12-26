@@ -4214,10 +4214,11 @@ impl Cursor {
 		.cloned()
 	}
 
-	/// Pass groups another copy already handed out, without delivering or metering them.
-	pub(super) fn skip_ordered(&mut self, floor: u64) {
+	/// Pass groups another copy already handed out, without delivering or metering them. Whether
+	/// that moved the cursor.
+	pub(super) fn skip_ordered(&mut self, floor: u64) -> bool {
 		if floor <= self.next_key {
-			return;
+			return false;
 		}
 		idle::Idle::disarm(&mut self.idle);
 		self.filter.seek = None;
@@ -4229,6 +4230,7 @@ impl Cursor {
 			self.seek_pending = self.seek_pending.split_off(&floor);
 		}
 		self.forget_heads_below(floor);
+		true
 	}
 
 	/// Pass every key below `end` for good, as an ordered read whose bounded window ran out

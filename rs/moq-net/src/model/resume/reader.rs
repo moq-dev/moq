@@ -1,4 +1,5 @@
 use super::*;
+use crate::ledger::MAX_RUNS;
 
 /// What changed in a reader's preferences, for its copies to mirror.
 pub(super) enum Change {
@@ -134,6 +135,15 @@ pub(super) struct Reader {
 	/// Runs of [`Skips`] folded in and not reported yet. Filled only by a drop poll, from what
 	/// [`Skips`] holds, so it never outgrows that.
 	pub(super) skips_queued: RangeSet<u64>,
+	/// When an ordered read began waiting for the groups below a held one, each step for the keys
+	/// under its `end` past the step before, lowest first; see [`Self::clock_gaps`].
+	pub(super) waits: Vec<GapWait>,
+}
+
+/// Since when an ordered read waits for the keys below `end`, up to the [`GapWait`] before it.
+pub(super) struct GapWait {
+	end: u64,
+	since: Instant,
 }
 
 impl Drop for Reader {
@@ -1296,6 +1306,106 @@ impl Reader {
 		open
 	}
 
+	/// Start the wait for every key below `key`, which an ordered read is about to hold back, that
+	/// no lower group already started it for: from when a successor first arrived on any copy still
+	/// held. It outlives those copies, so the routes a reader is switched through share one budget
+	/// for a gap rather than each starting its own.
+	fn clock_gaps(&mut self, key: u64, offering: &track::Consumer) {
+		if key == 0 || self.waits.last().is_some_and(|last| key <= last.end) {
+			return;
+		}
+		let serving = self.serving();
+		let since = (self.copies.iter())
+			.filter_map(|copy| {
+				let within = Some((serving.groups.cloned(), serving.cap));
+				copy.track.superseded_at(key - 1, within, serving.live)
+			})
+			.min();
+		let mut since = since.unwrap_or_else(|| offering.now());
+		// Past the bound the newest step grows, on the later clock, so no key waits short.
+		if self.waits.len() >= MAX_RUNS
+			&& let Some(last) = self.waits.pop()
+		{
+			since = since.max(last.since);
+		}
+		self.waits.push(GapWait { end: key, since });
+	}
+
+	/// [`Self::open_in`], less the keys the reader waited its whole budget for, whichever routes it
+	/// waited on, by the clock of `track`. Parks `waiter` until the next one runs out.
+	fn owed_in(
+		&mut self,
+		groups: std::ops::Range<u64>,
+		track: &track::Consumer,
+		delivered: &Delivered,
+		waiter: &kio::Waiter,
+	) -> RangeSet<u64> {
+		let open = self.open_in(groups, delivered, waiter);
+		if self.waits.is_empty() || open.is_empty() {
+			return open;
+		}
+		let budget = self.budget();
+		let mut owed = RangeSet::new();
+		for (run, budget) in open.iter().flat_map(|gap| budget.runs(gap.clone())) {
+			let mut from = run.start;
+			let first = self.waits.partition_point(|wait| wait.end <= from);
+			for wait in &self.waits[first..] {
+				if from >= run.end {
+					break;
+				}
+				let to = wait.end.min(run.end);
+				let passed = (wait.since.checked_add(budget)).is_some_and(|at| track.poll_wall(at, waiter).is_ready());
+				if !passed {
+					owed.insert(from..to);
+				}
+				from = to;
+			}
+			if from < run.end {
+				owed.insert(from..run.end);
+			}
+		}
+		owed
+	}
+
+	/// Move copy `index`, whose ordered read waits, up to the lowest group it holds that the reader
+	/// wants, once the reader waited its budget out for every key it lacks below: a new route's copy
+	/// clocks them afresh. Never the live serving copy, which ends the wait for a hole in its own feed
+	/// itself and reports it. Whether that moved it.
+	fn pass_waited_out(&mut self, index: usize, floor: u64, delivered: &Delivered, waiter: &kio::Waiter) -> bool {
+		let Some(end) = self.waits.last().map(|wait| wait.end) else {
+			return false;
+		};
+		let (start, cap) = self.groups;
+		let copy = &self.copies[index];
+		if !copy.replaced && !copy_failed(&copy.track) {
+			return false;
+		}
+		let from = floor.max(copy.start(start));
+		let to = (end.saturating_add(1))
+			.min(copy.end().unwrap_or(u64::MAX))
+			.min(cap.unwrap_or(u64::MAX));
+		if from >= to {
+			return false;
+		}
+		let track = copy.track.clone();
+		let held = track.cached_groups(from..to).into_iter().find(|&key| {
+			Self::deliverable(&self.copies[index], key, delivered)
+				&& self.window().contains(key)
+				&& !self.superseded(index, key)
+		});
+		let Some(held) = held else { return false };
+		let below = floor.max(start)..held;
+		if self.open_in(below.clone(), delivered, waiter).is_empty()
+			|| !self.owed_in(below, &track, delivered, waiter).is_empty()
+		{
+			return false;
+		}
+		match &mut self.copies[index].sub {
+			Sub::Ready(sub) => sub.skip_ordered(held),
+			Sub::Pending(_) => false,
+		}
+	}
+
 	/// Whether the serving route died with a group from `floor` below `first` that the reader is
 	/// still owed within its budget: the route replacing it is asked for that group, so an
 	/// ordered read waits for the switch rather than pass it. Judged on the dead copy and on the
@@ -1308,13 +1418,12 @@ impl Reader {
 		}
 		let (start, cap) = self.groups;
 		let below = floor.max(start)..first.key().min(cap.unwrap_or(u64::MAX));
-		let open = self.open_in(below, delivered, waiter);
+		let track = self.offering(first);
+		let open = self.owed_in(below, &track, delivered, waiter);
 		let budget = self.budget();
 		let serving = self.serving();
 		let offering = Serving {
-			track: (self.copies.iter())
-				.find(|copy| Arc::ptr_eq(&copy.lease, &first.lease))
-				.map(|copy| &copy.track),
+			track: Some(&track),
 			..serving
 		};
 		// By its newest key, since an older one may be past the budget alone.
@@ -1322,6 +1431,15 @@ impl Reader {
 			let key = run.end - 1;
 			!serving.stale(key, budget, waiter) && !offering.stale(key, budget, waiter)
 		})
+	}
+
+	/// The track of the copy that offers `first`.
+	fn offering(&self, first: &Candidate) -> track::Consumer {
+		(self.copies.iter())
+			.find(|copy| Arc::ptr_eq(&copy.lease, &first.lease))
+			.expect("a candidate comes from a held copy")
+			.track
+			.clone()
 	}
 
 	/// Whether a fill in `waiting`, each one whose read waits on its route this pass,
@@ -1342,6 +1460,7 @@ impl Reader {
 		waiter: &kio::Waiter,
 	) -> Below {
 		let (start, cap) = self.groups;
+		let track = self.offering(first);
 		for &index in waiting {
 			let copy = &self.copies[index];
 			if Arc::ptr_eq(&copy.lease, &first.lease) {
@@ -1352,7 +1471,7 @@ impl Reader {
 				.key()
 				.min(copy.end().unwrap_or(u64::MAX))
 				.min(cap.unwrap_or(u64::MAX));
-			let open = self.open_in(from..below, delivered, waiter);
+			let open = self.owed_in(from..below, &track, delivered, waiter);
 			let owes = |gap: &std::ops::Range<u64>| match &self.copies[index].sub {
 				Sub::Pending(_) => true,
 				Sub::Ready(sub) => sub.owes(gap.clone(), waiter),
@@ -1570,6 +1689,9 @@ impl Reader {
 		let groups = self.groups;
 		let widest = self.mirrored.widest();
 		let floor = if ordered { delivered.floor() } else { 0 };
+		if ordered {
+			self.waits.retain(|wait| wait.end > floor);
+		}
 		let ascending = ordered || self.mirrored.policy().order == track::Order::Ascending;
 		let mut first: Option<Candidate> = None;
 		let mut held = false;
@@ -1627,6 +1749,9 @@ impl Reader {
 				sub.settle_record(None);
 				match res {
 					Poll::Pending => {
+						if ordered && self.pass_waited_out(index, floor, delivered, waiter) {
+							continue;
+						}
 						if fills {
 							waiting.push(index);
 						}
@@ -1790,6 +1915,11 @@ impl Reader {
 				self.rescan_drains(delivered, Some(first.key()), waiter);
 				if !resumed && self.resumed.is_some() && self.window().floor().is_some() {
 					return None;
+				}
+				let dead = (self.copies.last()).is_some_and(|copy| !copy.replaced && copy_failed(&copy.track));
+				if first.key() > floor && (dead || !waiting.is_empty()) {
+					let track = self.offering(&first);
+					self.clock_gaps(first.key(), &track);
 				}
 				if self.died_owing_below(floor, &first, delivered, waiter) {
 					self.withheld = Some(first.key());
@@ -2289,7 +2419,12 @@ impl Reader {
 		}
 		for run in lost.iter() {
 			let key = run.end - 1;
-			let hole = match self.serving().stale(key, budget.at(key), &kio::Waiter::noop()) {
+			// Waited out across routes, though the serving copy's own clock for it may be fresh.
+			let waited_out = (self.copies.last().map(|copy| copy.track.clone())).is_some_and(|track| {
+				let waiter = &kio::Waiter::noop();
+				self.owed_in(key..run.end, &track, delivered, waiter).is_empty()
+			});
+			let hole = match waited_out || self.serving().stale(key, budget.at(key), &kio::Waiter::noop()) {
 				true => track::Hole::superseded(),
 				false => track::Hole::Drop,
 			};

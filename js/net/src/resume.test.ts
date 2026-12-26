@@ -11564,6 +11564,154 @@ for (const looked of [false, true]) {
 	});
 }
 
+/** The budget {@link FLAP} outlasts in two route switches. */
+const GAP_BUDGET = Duration.millis(300);
+const FLAP = Duration.millis(200);
+
+/**
+ * A route replacing the one that lost group 1: it repeats group 2 and leaves the fill below
+ * unanswered. Mirrors the Rust `repeats_the_successor`.
+ */
+async function repeatsTheSuccessor(fx: ReturnType<typeof routes>) {
+	const route = fx.route(true);
+	route.declare({ start: 2n, resolved: true });
+	route.serve();
+	await settle();
+	route.write(2n);
+	await settle();
+	return route;
+}
+
+/** Poll `ordered`, which has nothing to return, until the serving route is asked what it waits for. */
+async function looks(ordered: track.Ordered) {
+	for (let i = 0; i < 3; i++) {
+		expect(drainItems(ordered)).toEqual([]);
+		await settle();
+	}
+}
+
+// Routes that each repeat only the lost group's successor share one budget for it: the reader passes
+// it once the whole wait reaches the budget, however fresh the route serving then. Mirrors the Rust
+// `failing_routes_share_one_budget_for_a_lost_group`.
+for (const cut of [false, true]) {
+	test(`failing routes share one budget for a lost group (cut=${cut})`, async () => {
+		const fx = routes();
+		const ordered = await diedAboveALostGroup(fx, GAP_BUDGET, cut);
+		expect(drainItems(ordered)).toEqual([]);
+		await fx.clock.advance(FLAP);
+		const b = await repeatsTheSuccessor(fx);
+		expect(drainItems(ordered)).toEqual([]);
+		hooks.abortTrack(b.producer, sessionClosed());
+		await repeatsTheSuccessor(fx);
+		expect(drainItems(ordered)).toEqual([]);
+		// No route event wakes the parked read, only the gap's deadline.
+		const next = ordered.nextItem();
+		await fx.clock.advance(Duration.millis(99));
+		expect(await isPending(next)).toBe(true);
+		await fx.clock.advance(Duration.millis(1));
+		expect(await isPending(next)).toBe(false);
+		expect(await next).toMatchObject({ kind: "gap", start: 1n, end: 2n });
+		expect(drainItems(ordered)).toEqual(["group 2"]);
+	});
+}
+
+// A route that answers for the lost group within what is left of its budget still delivers it in
+// order, and a reader with a wider budget, or none, waits its own out. Mirrors the Rust
+// `a_later_route_fills_a_lost_group_within_the_readers_own_budget`.
+for (const [max, flaps] of [
+	[GAP_BUDGET, 1],
+	[Duration.millis(2000), 6],
+	[undefined, 20],
+] as const) {
+	test(`a later route fills a lost group within the reader's own budget (max=${max?.asMillis()})`, async () => {
+		const fx = routes();
+		const ordered = await diedAboveALostGroup(fx, max, true);
+		expect(drainItems(ordered)).toEqual([]);
+		for (let i = 1; i < flaps; i++) {
+			await fx.clock.advance(FLAP);
+			const route = await repeatsTheSuccessor(fx);
+			expect(drainItems(ordered)).toEqual([]);
+			hooks.abortTrack(route.producer, sessionClosed());
+		}
+		await fx.clock.advance(FLAP);
+		const last = await repeatsTheSuccessor(fx);
+		await looks(ordered);
+		expect(answer(last.fills, 1n)).toBe(true);
+		await settle();
+		expect(drainItems(ordered)).toEqual(["group 1", "group 2"]);
+	});
+}
+
+// Moving the reader's `max` judges the wait again from where it started, not from the change.
+// Mirrors the Rust `a_moved_budget_judges_a_lost_groups_wait_from_its_start`.
+for (const widened of [Duration.millis(1000), undefined]) {
+	test(`a moved budget judges a lost group's wait from its start (widened=${widened?.asMillis()})`, async () => {
+		const fx = routes();
+		const ordered = await diedAboveALostGroup(fx, GAP_BUDGET, true);
+		await fx.clock.advance(FLAP);
+		const b = await repeatsTheSuccessor(fx);
+		expect(drainItems(ordered)).toEqual([]);
+		hooks.abortTrack(b.producer, sessionClosed());
+		await repeatsTheSuccessor(fx);
+		ordered.update(widened ? withMax({ delay: { max: widened }, ranges: [{}] }) : { ranges: [{}] });
+		await fx.clock.advance(Duration.millis(400));
+		expect(drainItems(ordered)).toEqual([]);
+		ordered.update(withMax({ delay: { max: GAP_BUDGET }, ranges: [{}] }));
+		expect(drainItems(ordered)).toEqual(["gap 1..2", "group 2"]);
+	});
+}
+
+// A hole in the feed of the route serving now is that route's own: after the gap the switch left runs
+// out, the hole is still waited for on its own clock and reported. Mirrors the Rust
+// `a_hole_in_the_next_routes_feed_keeps_its_own_budget`.
+test("a hole in the next route's feed is still reported", async () => {
+	const fx = routes();
+	const ordered = await diedAboveALostGroup(fx, GAP_BUDGET, true);
+	expect(drainItems(ordered)).toEqual([]);
+	await fx.clock.advance(Duration.millis(100));
+	const b = await repeatsTheSuccessor(fx);
+	await looks(ordered);
+	await fx.clock.advance(Duration.millis(50));
+	b.write(4n);
+	await settle();
+	expect(drainItems(ordered)).toEqual([]);
+	await fx.clock.advance(Duration.millis(150));
+	expect(drainItems(ordered)).toEqual(["gap 1..2", "group 2"]);
+	await fx.clock.advance(Duration.millis(149));
+	expect(drainItems(ordered)).toEqual([]);
+	await fx.clock.advance(Duration.millis(1));
+	expect(drainItems(ordered)).toEqual(["gap 3..4", "group 4"]);
+});
+
+// A route's backfill brings a group between two lost ones and never the first: once the budget for
+// the first runs out across routes, the one it brought still goes out ahead of the successor.
+// Mirrors the Rust `a_backfilled_group_behind_an_expired_gap_is_not_passed`.
+test("a backfilled group behind an expired gap is not passed", async () => {
+	const fx = routes();
+	const a = fx.route();
+	a.serve();
+	const ordered = fx.read(GAP_BUDGET);
+	a.write(0n);
+	await settle();
+	expect(drainItems(ordered)).toEqual(["group 0"]);
+	a.write(5n);
+	hooks.abortTrack(a.producer, sessionClosed());
+	expect(drainItems(ordered)).toEqual([]);
+	await fx.clock.advance(FLAP);
+	const b = fx.route(true);
+	b.declare({ start: 5n, resolved: true });
+	b.serve();
+	await settle();
+	b.write(5n);
+	await settle();
+	await looks(ordered);
+	expect(answer(b.fills, 3n)).toBe(true);
+	await settle();
+	expect(drainItems(ordered)).toEqual([]);
+	await fx.clock.advance(Duration.millis(100));
+	expect(drainItems(ordered)).toEqual(["gap 1..3", "group 3", "gap 4..5", "group 5"]);
+});
+
 // With no route left, a group the last one lost is a gap below what it still held. Mirrors the Rust
 // `the_last_routes_lost_group_is_a_gap`.
 for (const cut of [false, true]) {

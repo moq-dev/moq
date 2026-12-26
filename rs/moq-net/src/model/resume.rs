@@ -28,7 +28,9 @@
 //! newly covers, and kept like a replaced copy. A switch asks the same way for the groups
 //! below the boundary that the reader still lacks, from the lowest one no replaced copy holds
 //! under its cap, and again once a replaced copy fails: one late, reordered, or in flight on
-//! the replaced route still arrives within the reader's budget, as it would on one cursor.
+//! the replaced route still arrives within the reader's budget, as it would on one cursor. An
+//! ordered read counts that budget once for each gap, from when a group above it first arrived,
+//! however many routes it is switched through meanwhile.
 //!
 //! A group carries on across the switch through its [`Recover`]: once its copy stalls while
 //! a newer route serves, it continues from the serving route's copy of the same group at the
@@ -798,6 +800,7 @@ impl Consumer {
 				skips_seen: 0,
 				skips_view: None,
 				skips_queued: RangeSet::new(),
+				waits: Vec::new(),
 				declared: None,
 			}))
 		});

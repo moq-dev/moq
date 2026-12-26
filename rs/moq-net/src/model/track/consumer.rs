@@ -678,6 +678,23 @@ impl Consumer {
 		})
 	}
 
+	/// When a successor within `within` started the wall clock for group `key` here, if one did, as
+	/// [`Self::poll_stale`] judges it.
+	pub(in super::super) fn superseded_at(
+		&self,
+		key: u64,
+		within: Option<(Option<Cover>, Option<u64>)>,
+		live: &Arc<Live>,
+	) -> Option<crate::clock::Instant> {
+		if let Some(serving) = self.serving() {
+			return serving.superseded_at(key, within, live);
+		}
+		self.with_state(|state| {
+			let servable = Servable::within(within, live);
+			state?.read().arrived_above(key, &servable).map(|(_, arrived)| arrived)
+		})
+	}
+
 	/// How many groups arrived here so far; see [`Self::poll_arrived`].
 	pub(in super::super) fn arrived(&self) -> usize {
 		self.with_state(|state| state.map_or(0, |state| state.read().data.next_arrival))

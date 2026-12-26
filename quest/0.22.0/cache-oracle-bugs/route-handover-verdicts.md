@@ -42,6 +42,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Bound an ordered reader's total gap wait across route switches](/quest/0.22.0/net-ordered-read-total-gap-budget.md) - edits `rs/moq-net/src/model/resume/reader.rs`
 - [Replay moq-net cache-oracle cases against the @moq/net reader](/quest/0.22.0/js-net-oracle-case-replay.md) - replays the shared oracle cases in `@moq/net`
 - [moq-dev/moq#13987](https://github.com/moq-dev/moq/pull/13987) - `klaw` resume model to run alongside `verify-resume` if merged first
