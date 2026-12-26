@@ -646,6 +646,12 @@ tags = ["tooling"]
 paths = ["sh/rs/lock-seeds.test.py", "sh/rs/lock-seeds.py", "Cargo.lock", "sh/parallel_tests.py"]
 run = "python3 sh/rs/lock-seeds.test.py"
 
+[tests.tooling-release-tags]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/rs/release-tags.test.py", "sh/rs/release-tags.py", "sh/rs/release.sh"]
+run = "python3 sh/rs/release-tags.test.py"
+
 [tests.tooling-flake-inputs]
 tier = "pr"
 tags = ["tooling"]

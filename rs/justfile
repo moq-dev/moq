@@ -740,10 +740,14 @@ verify-packages:
 # The publish skips building each tarball, so `verify-packages` must pass first, on the commit
 # release-plz publishes: a merged release PR's last commit, else HEAD.
 
-# Publish crates before proposing the next release, so merged versions aren't proposed again.
+# Publish crates and their git tags, then propose the next release.
 release:
-    release-plz release --no-verify --git-token "$GITHUB_TOKEN"
-    release-plz release-pr --git-token "$GITHUB_TOKEN"
+    sh/rs/release.sh
+
+# Create missing tags of published crates: `just rs release-tags kuic@0.1.6`, or the workspace's versions.
+[positional-arguments]
+release-tags *versions:
+    python3 sh/rs/release-tags.py "$@"
 
 # Build a .deb or .rpm locally: `just rs package moq-relay deb`.
 package crate packager:

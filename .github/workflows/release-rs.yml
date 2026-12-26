@@ -18,6 +18,8 @@ on:
     # or its API shouldn't queue one.
     paths:
       - "rs/**"
+      - "sh/rs/release.sh"
+      - "sh/rs/release-tags.py"
       - "sh/rs/verify-packages.py"
       # The Nix build plan, which no crate reads.
       - "!rs/Cargo.nix"
@@ -140,6 +142,9 @@ jobs:
         run: nix develop .#rs --command just rs release
         env:
           GITHUB_TOKEN: ${{ steps.generate-token.outputs.token }}
+          # The tagger of any tag release-plz left missing.
+          GIT_COMMITTER_NAME: moq-bot[bot]
+          GIT_COMMITTER_EMAIL: 186640430+moq-bot[bot]@users.noreply.github.com
 
       # release-plz updates only the workspace lockfile. Refresh the Nix plan
       # and standalone path dependencies before the release queue checks them.
