@@ -280,10 +280,10 @@ async fn a_sparse_request_places_its_live_join_as_the_publisher_did() {
 		.expect("resolve timeout")
 		.expect("broadcast resolves")
 		.unwrap();
-	// The live edge is at 9 ms, so a 1 ms max age joins at group 7.
+	// Group 9, past the end, still ages the join: 7 superseded 6 two milliseconds before it.
 	let join = Range::from(moq_net::track::Start::Live {
 		min: None,
-		max: Some(Duration::from_millis(1)),
+		max: Some(Duration::from_millis(2)),
 	})
 	.with_end(8);
 	let subscription = Subscription::default()

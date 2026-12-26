@@ -731,6 +731,8 @@ test("givenUp names a finite stale budget and drops the rest", () => {
 	});
 	expect(kind(givenUp(1n, 2n, { reason: "old" }, undefined, v7))).toBe("drop");
 	expect(kind(givenUp(1n, 2n, { reason: "old", maxAge: NO_MAX_DELAY }, 5, v7))).toBe("drop");
+	// Judged under the publisher's max age alone, as no live join asked for one.
+	expect(kind(givenUp(1n, 2n, { reason: "old", maxAge: 9 }, undefined, v7))).toBe("drop");
 	// An unjudged budget at the no-limit bound is no budget either.
 	expect(kind(givenUp(1n, 2n, { reason: "old" }, NO_MAX_DELAY, v7))).toBe("drop");
 	// Before lite-07 every one is a drop.

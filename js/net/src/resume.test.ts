@@ -3639,18 +3639,18 @@ test("a group no route continues is given up once a newer one supersedes it", as
 	close();
 });
 
-// A stalled group is judged within the reader's window, whether the new route already
+// A stalled group is judged against every newer group, whatever the reader's window, whether the new route already
 // holds it or is still being asked for it.
 for (const [name, ready] of [
-	["a recovered group expires only within the reader's window", true],
-	["a pending recovery expires within the reader's window", false],
+	["a recovered group expires against newer groups", true],
+	["a pending recovery expires against newer groups", false],
 ] as const) {
 	test.each([
-		["outside the window", 0n, undefined, 4n, false],
+		["outside the window", 0n, undefined, 4n],
 		// The old route's group 4 puts the boundary past the window: the new route's
 		// subscription asks for nothing, but groups 1 to 3 still belong to the reader.
-		["below the boundary", 3n, 4n, 3n, true],
-	] as const)(`${name} (%s)`, async (_name, end, held, newer, expires) => {
+		["below the boundary", 3n, 4n, 3n],
+	] as const)(`${name} (%s)`, async (_name, end, held, newer) => {
 		const { a, b, swap, active, close } = await setup();
 		const ta = timedCopy(a);
 		const tb = timedCopy(b);
@@ -3668,11 +3668,7 @@ for (const [name, ready] of [
 		next.catch(() => {});
 		expect(await isPending(next)).toBe(true);
 		for (let key = 1n; key <= newer; key++) tb.write(key);
-		if (expires) {
-			await expectOld(next);
-		} else {
-			expect(await isPending(next)).toBe(true);
-		}
+		await expectOld(next);
 
 		group.close();
 		sub.close();

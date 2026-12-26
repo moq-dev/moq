@@ -299,6 +299,7 @@ impl Budget {
 	}
 
 	/// Whether every group gets the same budget.
+	#[cfg(test)]
 	pub fn is_uniform(&self) -> bool {
 		matches!(self, Self::Uniform(_))
 	}

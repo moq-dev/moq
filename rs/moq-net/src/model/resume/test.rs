@@ -1230,10 +1230,9 @@ fn a_nested_front_wakes_a_stale_check_on_each_switch() {
 	let routes = Producer::new();
 	let front = logical(&routes);
 	let track = front.consume();
-	let live = Arc::default();
 	let wake = Arc::new(Wake::default());
 	let waiter = kio::Waiter::new(wake.clone().into());
-	let stale = || track.poll_stale(0, Duration::ZERO, None, &live, &waiter);
+	let stale = || track.poll_stale(0, Duration::ZERO, None, &waiter);
 	assert!(stale().is_pending());
 	let a = copy();
 	routes.serve(a.consume());
@@ -10366,6 +10365,9 @@ async fn a_late_skip_on_a_kept_copy_wakes_the_read() {
 	let mut sub = sub.with_range(3..7);
 	assert_eq!(drain(&mut sub, false), [6]);
 	kio::clock::sleep(HOUR).await;
+	// 6 has superseded 2 for its whole budget. A closer successor starts 2's clock over.
+	write(&b, 3);
+	assert_eq!(drain(&mut sub, false), [3]);
 	let wake = Arc::new(Wake::default());
 	let waiter = kio::Waiter::new(wake.clone().into());
 	assert!(sub.poll_recv_group(&waiter).is_pending(), "2 is still owed");

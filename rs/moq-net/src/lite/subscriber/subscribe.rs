@@ -103,10 +103,11 @@ pub(super) struct SubStream {
 	pub(super) max_delay: Option<Duration>,
 	/// A legacy DROP can cross an update, so only the narrowest finite max ever asked is safe.
 	pub(super) drop_budget: Option<Duration>,
-	/// The exclusive group end every live range the SUBSCRIBE and each SUBSCRIBE_UPDATE asked
-	/// ended at, `None` once one followed the live edge or two ended apart: the cap a
-	/// stale drop is recorded within, so a reader capped alike settles on it. The wire does not
-	/// say which update a drop crossed, so a cap that ever varied settles no capped reader.
+	/// Before lite-07, the exclusive group end the SUBSCRIBE and each SUBSCRIBE_UPDATE asked,
+	/// `None` once one followed the live edge or two ended apart: the cap a stale drop is
+	/// recorded within, so a reader capped alike settles on it. The wire does not say which
+	/// update a drop crossed, so a cap that ever varied settles no capped reader. A lite-07
+	/// publisher judges against every group it holds, so its drops have none.
 	pub(super) stale_cap: Option<u64>,
 	/// The lowest absolute start among the ranges, or `None` when one counts back from
 	/// the latest group: the floor below which nothing is asked for.
@@ -647,8 +648,12 @@ pub(super) fn narrowest(live: &lite::LiveRanges) -> Duration {
 }
 
 /// The exclusive group end past every range among `live`, `None` when one follows the live
-/// edge: the cap a stale drop is judged within.
+/// edge: the cap a stale drop is judged within. Always `None` on lite-07, whose publisher judges
+/// a group against newer ones past the ranges' end too.
 pub(super) fn cap_of(live: &lite::LiveRanges) -> Option<u64> {
+	if live.version().has_ranges() {
+		return None;
+	}
 	let mut cap = None;
 	for (_, range) in live.iter() {
 		range.end?;

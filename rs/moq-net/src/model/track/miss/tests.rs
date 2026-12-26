@@ -98,14 +98,13 @@ async fn an_adopted_stale_verdict_is_asked_again_once_the_cap_moves() {
 	}
 	track.give_up(1..3, Hole::stale(budget).capped(Some(5)));
 	let state = track.state.read();
-	let coverage = |cap: u64| Some((Cover::new(std::iter::once(0..=cap - 1)), Some(cap)));
 	let drift = |cap: u64| Drift {
 		asked: Budget::uniform(budget),
 		budget: Budget::uniform(budget),
 		naming: None,
 		bound: None,
 		edge: state.drift_edge(&Servable::ALL),
-		coverage: coverage(cap),
+		judged: Some(Servable { end: Some(cap) }),
 	};
 	let mut misses = Misses::default();
 	let mut given_up = Vec::new();
@@ -138,66 +137,10 @@ async fn an_adopted_stale_verdict_is_asked_again_once_the_cap_moves() {
 	assert!(misses.stale.is_empty() && misses.adopted_under.is_none());
 }
 
-/// A run settles a reader from some start on, so a coverage that stops reading only the
-/// groups just above its start asks again that start's prefix, and keeps the rest.
+/// A budget that varies by group is held to its widest over the verdict's run: a wider range
+/// elsewhere leaves an adopted verdict standing, and one over any of it asks it again.
 #[kio::test]
-async fn an_adopted_stale_verdict_is_asked_again_only_where_it_stops_settling() {
-	let broadcast = crate::broadcast::Info::default().produce();
-	let track = broadcast
-		.create_track("clipped", crate::track::Info::default())
-		.unwrap();
-	let budget = Duration::from_secs(5);
-	let _reader = track.subscribe(Subscription::default().with_max(budget));
-	for key in [4, 0] {
-		track
-			.create_empty(crate::group::Info { start: key })
-			.unwrap()
-			.finish()
-			.unwrap();
-	}
-	track.give_up(1..4, Hole::stale(budget).capped(Some(5)));
-	let state = track.state.read();
-	let drift = |groups: ops::RangeInclusive<u64>| Drift {
-		asked: Budget::uniform(budget),
-		budget: Budget::uniform(budget),
-		naming: None,
-		bound: None,
-		edge: state.drift_edge(&Servable::ALL),
-		coverage: Some((Cover::new(std::iter::once(groups)), Some(5))),
-	};
-	let mut misses = Misses::default();
-	let mut given_up = Vec::new();
-	let waiter = kio::Waiter::noop();
-	misses.judge(
-		&state,
-		(0, 0, Some(5)),
-		None,
-		None,
-		None,
-		|span| [span].into_iter().collect(),
-		&Delivered::default(),
-		&RangeSet::new(),
-		&drift(0..=4),
-		&mut given_up,
-		&waiter,
-	);
-	assert!(misses.given_up.contains(&1) && misses.given_up.contains(&3), "adopted");
-
-	// Reading only 3..=4, it no longer reads what lies above 1, but still all that lies
-	// above 2: only group 1 is open again.
-	let open: RangeSet<u64> = std::iter::once(1..2).collect();
-	assert_eq!(misses.unanswered(&state, 1..4, &drift(3..=4)), open);
-	assert_eq!(misses.retake(&drift(3..=4)), open);
-	let kept: RangeSet<u64> = misses.stale.iter().map(|(run, _)| run.clone()).collect();
-	assert_eq!(kept, std::iter::once(2..4).collect(), "the rest stays adopted");
-	assert!(misses.adopted_under.is_some());
-	assert!(misses.retake(&drift(3..=4)).is_empty());
-}
-
-/// A budget that varies by group is held to its widest, so a range that widens it asks an
-/// adopted verdict again though no group's own budget grew.
-#[kio::test]
-async fn an_adopted_stale_verdict_is_asked_again_once_the_budget_varies() {
+async fn an_adopted_stale_verdict_stands_while_no_group_of_it_gets_a_wider_budget() {
 	use super::super::super::subscription::{Unheld, Window};
 	use crate::track::{Range, Start};
 
@@ -214,14 +157,13 @@ async fn an_adopted_stale_verdict_is_asked_again_once_the_budget_varies() {
 	}
 	track.give_up(1..3, Hole::stale(budget).capped(Some(5)));
 	let state = track.state.read();
-	let groups = Cover::new(std::iter::once(0..=4));
 	let drift = |budget: Budget| Drift {
 		asked: budget.clone(),
 		budget,
 		naming: None,
 		bound: None,
 		edge: state.drift_edge(&Servable::ALL),
-		coverage: Some((groups.clone(), Some(5))),
+		judged: Some(Servable { end: Some(5) }),
 	};
 	let mut misses = Misses::default();
 	let mut given_up = Vec::new();
@@ -242,23 +184,25 @@ async fn an_adopted_stale_verdict_is_asked_again_once_the_budget_varies() {
 	);
 	assert!(misses.given_up.contains(&1) && misses.given_up.contains(&2), "adopted");
 
-	// A second join twice as wide raises the widest budget past the verdict's, while the
-	// groups the verdict covers still get the budget they were judged under.
+	// A second join twice as wide raises the widest budget past the verdict's.
 	let join = |max| {
 		Range::from(Start::Live {
 			min: None,
 			max: Some(max),
 		})
 	};
-	let ranges = [(0, join(budget)), (1, join(budget * 2))];
-	let placed = |key| Some(if key == 0 { 1 } else { 4 });
-	let varied = Window::keyed_placed(ranges, placed, None, &Unheld).budget();
-	assert!(!varied.is_uniform() && varied.at(1) == budget && varied.widest() == budget * 2);
-	let varied = drift(varied);
-	let run: RangeSet<u64> = std::iter::once(1..3).collect();
-	assert_eq!(misses.unanswered(&state, 1..3, &varied), run);
-	assert_eq!(misses.retake(&varied), run);
-	assert!(misses.stale.is_empty() && misses.adopted_under.is_none());
+	let mut varied = |at| {
+		let ranges = [(0, join(budget)), (1, join(budget * 2))];
+		let placed = |key| Some(if key == 0 { 1 } else { at });
+		let varied = Window::keyed_placed(ranges, placed, None, &Unheld).budget();
+		assert!(!varied.is_uniform() && varied.at(1) == budget && varied.widest() == budget * 2);
+		let varied = drift(varied);
+		let left = misses.unanswered(&state, 1..3, &varied);
+		(left, misses.retake(&varied))
+	};
+	assert_eq!(varied(4), Default::default(), "past the run");
+	let wider: RangeSet<u64> = std::iter::once(2..3).collect();
+	assert_eq!(varied(2), (wider.clone(), wider), "over group 2");
 }
 
 #[kio::test]
@@ -289,7 +233,7 @@ async fn a_recreated_accounted_group_clears_its_earlier_fill_refusal() {
 		naming: None,
 		bound: None,
 		edge: state.drift_edge(&Servable::ALL),
-		coverage: None,
+		judged: Some(Servable::ALL),
 	};
 	let asks = misses.judge(
 		&state,
@@ -478,7 +422,7 @@ async fn an_aborted_live_group_is_asked_again_after_a_fill_refusal() {
 		naming: None,
 		bound: None,
 		edge: state.drift_edge(&Servable::ALL),
-		coverage: None,
+		judged: Some(Servable::ALL),
 	};
 	let asks = misses.judge(
 		&state,
@@ -566,7 +510,7 @@ async fn a_refused_group_evicted_after_it_arrived_is_asked_again() {
 		naming: None,
 		bound: None,
 		edge: state.drift_edge(&Servable::ALL),
-		coverage: None,
+		judged: Some(Servable::ALL),
 	};
 	let asks = misses.judge(
 		&state,
@@ -723,7 +667,7 @@ async fn unchanged_probes_and_late_arrivals_keep_other_gap_deadlines() {
 		naming: None,
 		bound: None,
 		edge: state.drift_edge(&Servable::ALL),
-		coverage: None,
+		judged: Some(Servable::ALL),
 	};
 	assert!(
 		misses
@@ -841,7 +785,7 @@ async fn a_grace_change_with_nothing_deferred_times_the_next_gap() {
 		naming: None,
 		bound: None,
 		edge: state.drift_edge(&Servable::ALL),
-		coverage: None,
+		judged: Some(Servable::ALL),
 	};
 	let full = |span| [span].into_iter().collect();
 	assert!(
@@ -943,7 +887,7 @@ fn adopting_a_prefix_rejudges_a_parked_fill() {
 		naming: None,
 		bound: None,
 		edge: track.state.read().drift_edge(&Servable::ALL),
-		coverage: None,
+		judged: Some(Servable::ALL),
 	};
 	let mut misses = Misses::default();
 	misses.wanted.insert(1..2);
@@ -958,11 +902,9 @@ fn adopting_a_prefix_rejudges_a_parked_fill() {
 }
 
 /// A departed stamp bounds only wanted keys below it, even when the preceding
-/// empty departure is outside the reader's window.
+/// departure is empty.
 #[test]
 fn a_departed_stamp_splits_the_wanted_keys() {
-	use super::super::super::subscription::Cover;
-
 	let broadcast = crate::broadcast::Info::default().produce();
 	let track = broadcast
 		.create_track(
@@ -986,7 +928,7 @@ fn a_departed_stamp_splits_the_wanted_keys() {
 	for key in [500, 900] {
 		track.modify().unwrap().evict_group(key, crate::group::Abort::Evicted);
 	}
-	let servable = Servable::covering(Cover::new([0..=399, 800..=u64::MAX]), None, &Default::default());
+	let servable = Servable::ALL;
 	let state = track.state.read();
 	let drift = Drift {
 		asked: Budget::uniform(Duration::from_millis(1500)),
@@ -994,13 +936,13 @@ fn a_departed_stamp_splits_the_wanted_keys() {
 		naming: None,
 		bound: None,
 		edge: state.drift_edge(&servable),
-		coverage: None,
+		judged: Some(Servable::ALL),
 	};
 	let mut misses = Misses::default();
 	misses.wanted.insert(300..301);
 	misses.wanted.insert(1500..1501);
 	let (stale, _) = misses.expired(&state, &drift, &kio::Waiter::noop(), &mut Fresh::default());
-	assert!(stale.contains(&300), "900 bounds 300 even outside 500's range");
+	assert!(stale.contains(&300), "900 bounds 300 past the empty 500");
 	// 2000 bounds 1500 at 1 s behind the edge, inside the budget.
 	assert!(!stale.contains(&1500), "1500 is fresh: {stale:?}");
 	// Each wanted key judged alone agrees.
@@ -1057,7 +999,7 @@ fn a_sparse_fill_wakes_on_old_and_new_aborts() {
 		naming: None,
 		bound: None,
 		edge: track.state.read().drift_edge(&Servable::ALL),
-		coverage: None,
+		judged: Some(Servable::ALL),
 	};
 	let flag = Arc::new(Flag::default());
 	let waiter = kio::Waiter::new(flag.clone().into());
@@ -1078,8 +1020,7 @@ fn a_sparse_fill_wakes_on_old_and_new_aborts() {
 
 /// Two fill answers can clip the same stretch before the scan runs again.
 #[test]
-fn a_clipped_gap_expires_across_an_excluded_group() {
-	use super::super::super::subscription::Cover;
+fn a_clipped_gap_expires_across_an_empty_group() {
 	for clip in [false, true] {
 		let broadcast = crate::broadcast::Info::default().produce();
 		let track = broadcast
@@ -1089,14 +1030,13 @@ fn a_clipped_gap_expires_across_an_excluded_group() {
 			)
 			.unwrap();
 		let frame = |ms| Frame::new(crate::Timestamp::from_millis(ms).unwrap(), bytes::Bytes::new());
-		let mut excluded = track.create_empty(crate::group::Info { start: 6 }).unwrap();
-		excluded.write_frame(frame(6)).unwrap();
-		excluded.finish().unwrap();
+		let empty = track.create_empty(crate::group::Info { start: 6 }).unwrap();
+		empty.finish().unwrap();
 		let mut edge = track.create_empty(crate::group::Info { start: 8 }).unwrap();
 		if clip {
 			edge.write_frame(frame(8)).unwrap();
 		}
-		let servable = Servable::covering(Cover::new([0..=4, 7..=u64::MAX]), None, &Default::default());
+		let servable = Servable::ALL;
 		let state = track.state.consume();
 		let drift = Drift {
 			asked: Budget::uniform(Duration::from_millis(100)),
@@ -1104,7 +1044,7 @@ fn a_clipped_gap_expires_across_an_excluded_group() {
 			naming: None,
 			bound: None,
 			edge: state.read().drift_edge(&servable),
-			coverage: None,
+			judged: Some(Servable::ALL),
 		};
 		let flag = Arc::new(Flag::default());
 		let waiter = kio::Waiter::new(flag.clone().into());
@@ -1119,7 +1059,7 @@ fn a_clipped_gap_expires_across_an_excluded_group() {
 		} else {
 			flag.0.store(false, Ordering::Relaxed);
 			edge.write_frame(frame(8)).unwrap();
-			assert!(flag.0.load(Ordering::Relaxed), "first frame beyond excluded group");
+			assert!(flag.0.load(Ordering::Relaxed), "first frame beyond the empty group");
 			misses.expire(&state, &drift, &mut given_up, &waiter);
 		}
 		edge.write_frame(frame(200)).unwrap();
@@ -1154,7 +1094,7 @@ fn a_first_frame_under_a_fresh_stretch_judges_it_again() {
 		naming: None,
 		bound: None,
 		edge: track.state.read().drift_edge(&Servable::ALL),
-		coverage: None,
+		judged: Some(Servable::ALL),
 	};
 	let mut misses = Misses::default();
 	misses.wanted.insert(1..2);
@@ -1202,7 +1142,7 @@ fn a_hand_out_judges_only_the_stretches_it_moved() {
 			naming: None,
 			bound: None,
 			edge: track.state.read().drift_edge(&Servable::ALL),
-			coverage: None,
+			judged: Some(Servable::ALL),
 		};
 		let (state, waiter) = (track.state.consume(), kio::Waiter::noop());
 		let mut given_up = Vec::new();
@@ -1247,7 +1187,7 @@ fn a_hand_out_judges_only_the_stretches_it_moved() {
 /// one run or several, under one budget or several.
 #[test]
 fn expiring_by_successor_matches_each_key_judged_alone() {
-	use super::super::super::subscription::{Cover, Unheld, Window};
+	use super::super::super::subscription::{Unheld, Window};
 	use crate::Timestamp;
 	use crate::track::{Range, Start};
 
@@ -1299,25 +1239,8 @@ fn expiring_by_successor_matches_each_key_judged_alone() {
 				Window::keyed_placed(ranges, joining, None, &Unheld).budget()
 			}
 		};
-		let runs = |count: u64| -> Vec<_> {
-			(0..1 + next(count))
-				.map(|_| {
-					let start = next(KEYS);
-					start..=start + next(6)
-				})
-				.collect()
-		};
-		let servable = match next(3) {
-			0 => Servable::ALL,
-			1 => Servable::Run {
-				start: next(8),
-				end: Some(KEYS - next(8)),
-			},
-			_ => Servable::covering(
-				Cover::new(runs(6).into_iter().chain(runs(2))),
-				(next(3) == 0).then(|| next(KEYS + 2)),
-				&Default::default(),
-			),
+		let servable = Servable {
+			end: (next(2) == 0).then(|| KEYS - next(8)),
 		};
 		let mut misses = Misses::default();
 		for _ in 0..1 + next(6) {
@@ -1387,7 +1310,7 @@ fn expiring_by_successor_matches_each_key_judged_alone() {
 				naming: None,
 				bound: None,
 				edge: state.drift_edge(&servable),
-				coverage: None,
+				judged: None,
 			};
 			let expected = each(&misses, &state, &drift);
 			let found = misses.expired(&state, &drift, &kio::Waiter::noop(), &mut Fresh::default());
@@ -1518,7 +1441,7 @@ async fn a_moved_window_is_judged_as_the_whole_window_would_be() {
 					naming: None,
 					bound: None,
 					edge: state.drift_edge(&Servable::ALL),
-					coverage: None,
+					judged: None,
 				};
 				let asks = misses.judge(
 					&state,

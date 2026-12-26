@@ -1712,8 +1712,7 @@ impl ServeLoop {
 				if let Ok(mut tail) = active.tail.write() {
 					tail.account(groups.clone(), serve.subscriber.runtime.now());
 				}
-				self.serving
-					.give_up(groups.clone(), track::Hole::stale(old.max_age).capped(active.stale_cap));
+				self.serving.give_up(groups.clone(), track::Hole::stale(old.max_age));
 				self.range_fills.refuse(groups, Refusal::Stale);
 			}
 			// OK just resolves the range (the producer already orders

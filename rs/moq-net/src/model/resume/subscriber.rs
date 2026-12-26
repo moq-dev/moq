@@ -397,7 +397,7 @@ impl Subscriber {
 						copy.track.max_age_bound().is_some()
 							&& copy
 								.track
-								.poll_stale(owed, Duration::MAX, None, &reader.live, &kio::Waiter::noop())
+								.poll_stale(owed, Duration::MAX, None, &kio::Waiter::noop())
 								.is_ready()
 					})) {
 				kept = Some(kept.map_or(owed, |kept| kept.min(owed)));
@@ -441,7 +441,7 @@ impl Subscriber {
 						copy.track.max_age_bound().is_some()
 							&& copy
 								.track
-								.poll_stale(owed, Duration::MAX, None, &reader.live, &kio::Waiter::noop())
+								.poll_stale(owed, Duration::MAX, None, &kio::Waiter::noop())
 								.is_ready()
 					})) {
 				kept = Some(kept.map_or(owed, |kept| kept.min(owed)));
@@ -726,6 +726,13 @@ impl Subscriber {
 	pub(in super::super) fn max_age_bound(&self) -> Option<std::time::Duration> {
 		let serving = self.reader().copies.last().map(|copy| copy.track.clone());
 		serving.and_then(|serving| serving.max_age_bound())
+	}
+
+	/// The local cache ceiling the serving copy judges by; see [`track::Subscriber::ceiling`].
+	#[cfg(feature = "async")]
+	pub(in super::super) fn ceiling(&self) -> Option<std::time::Duration> {
+		let serving = self.reader().copies.last().map(|copy| copy.track.clone());
+		serving.and_then(|serving| serving.ceiling())
 	}
 
 	/// The parts of `run` the serving copy still holds as a received stale run; see

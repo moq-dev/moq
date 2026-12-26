@@ -292,6 +292,17 @@ pub(super) fn due(range: &crate::track::Range, started: bool) -> Option<u64> {
 	range.end.map(|last| last.saturating_add(1))
 }
 
+/// The exclusive end the read cursor stops at. A lite-07 range's end only bounds which groups are
+/// delivered, which the model's window already does: newer groups past it still age the ones
+/// before it, so it never caps the cursor. An older wire's subscription ends at its one range's
+/// end, and judges only within it.
+fn cap(version: Version, end: Option<u64>) -> Bound<u64> {
+	match version.has_ranges() {
+		true => Bound::Unbounded,
+		false => end.map_or(Bound::Unbounded, Bound::Excluded),
+	}
+}
+
 impl TrackRun {
 	pub(super) fn new(
 		ctx: Subscription,
@@ -300,10 +311,7 @@ impl TrackRun {
 		floor: u64,
 		(steer_tx, steerings): (kio::Producer<Steer>, Steerings),
 	) -> Self {
-		// Apply the initial cap from the original Subscribe. Subsequent updates
-		// flow through the SUBSCRIBE_UPDATE arm below.
-		let groups = bounds.groups();
-		let cap = groups.end().map_or(Bound::Unbounded, Bound::Excluded);
+		let cap = cap(ctx.version, bounds.groups().end());
 		// The FIN of a covered subscription is the wire's to send, below.
 		let track = track.with_range((Bound::Included(floor), cap)).parked();
 
@@ -449,6 +457,10 @@ impl TrackRun {
 			&& self.ctx.version.has_ranges()
 		{
 			self.recover(named);
+			// Before a group in flight is judged by the join at the latest group alone.
+			if !self.joining.is_empty() {
+				self.keep_joined();
+			}
 		}
 		let steer = self.steerings.steer(upd.priority, upd.order);
 		if *self.steer_tx.read() != steer {
@@ -468,7 +480,7 @@ impl TrackRun {
 			return;
 		}
 		let range = (self.floor, self.cap);
-		self.cap = self.requested.end().map_or(Bound::Unbounded, Bound::Excluded);
+		self.cap = cap(self.ctx.version, self.requested.end());
 		// Lite-07 reads every range's groups through the model's window, which places each
 		// range where its own start lands, so the cursor's floor stays where the SUBSCRIBE put
 		// it: a floor taken from a time start not placed yet would cut off the group holding it.
@@ -2001,18 +2013,23 @@ impl TrackRun {
 	/// The message naming `groups` given up as `hole` (see [`lite::SubscribeResponse::given_up`]).
 	/// An `OLD` drop with no verdict of its own names the narrowest `Max Age` its live ranges
 	/// ask, and asked as each held drop was given up (see [`Ranges::held_narrowest`]), so only a reader no
-	/// wider settles on it.
+	/// wider settles on it. With no finite `Max Age` among them, even a judged one is a drop,
+	/// unless this hop's own cache ceiling judges its readers.
 	fn hole(&self, groups: std::ops::Range<u64>, hole: &Hole) -> lite::SubscribeResponse {
-		let unjudged = if matches!(hole, Hole::Old { max_age: None, .. }) {
+		let asked = if matches!(hole, Hole::Old { .. }) {
 			let held = match &self.answer {
 				Answer::Ranges(ranges) => ranges.held_narrowest,
 				_ => Duration::MAX,
 			};
-			crate::track::max_of(self.track.subscription().narrowest().min(held))
+			let live = crate::track::max_of(self.track.subscription().narrowest().min(held));
+			match hole.stale_budget() {
+				Some(_) => live.or_else(|| self.track.ceiling()),
+				None => live,
+			}
 		} else {
 			None
 		};
-		lite::SubscribeResponse::given_up(groups, hole, unjudged, self.ctx.version)
+		lite::SubscribeResponse::given_up(groups, hole, asked, self.ctx.version)
 	}
 
 	/// Send `groups` given up as `hole`, or hold it until a lite-07 subscription's first
@@ -2492,18 +2509,23 @@ impl TrackRun {
 			skipped.insert(0..reach, Hole::Skip);
 			reach = 0;
 		}
-		// On lite-07, a subscription can also name disjoint history ranges below `reach` whose
-		// groups were already given up before delivery resolved: forward their drops too so the
-		// subscriber settles those ranges with the same verdict as a direct reader.
+		// On lite-07, a subscription can also name history ranges and placed live joins from below
+		// `reach`, whose groups were already given up before delivery resolved: forward their drops
+		// too so the subscriber settles those ranges with the same verdict as a direct reader.
 		let mut send = rangemap::RangeSet::new();
 		send.insert(reach..u64::MAX);
 		if self.ctx.version.has_ranges() && !skipped.is_empty() {
 			// Before pinning, a bounded time range still names the requested time,
 			// but its answer owes skips from the preceding End.
 			let resolved = self.track.resolved_keys(self.requested.ranges.keys().copied());
-			for (range, placed) in self.requested.ranges.values().zip(resolved) {
-				let track::Start::Time(from) = range.start else {
-					continue;
+			for ((id, range), placed) in self.requested.ranges.iter().zip(resolved) {
+				let from = match range.start {
+					track::Start::Time(from) => from,
+					// A placed live join owes what its max age expired from there, as old.
+					_ => match self.requested.placed.get(id) {
+						Some(&at) => at,
+						None => continue,
+					},
 				};
 				let from = placed
 					.filter(|p| range.end.is_some() && p.floored)

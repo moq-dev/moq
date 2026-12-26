@@ -49,6 +49,7 @@ import {
 	type SubscribeResponse,
 	type SubscribeStart,
 	SubscribeUpdate,
+	type WireAnchor,
 	type WireRange,
 } from "./subscribe.ts";
 import { TrackInfo, Track as TrackMessage } from "./track.ts";
@@ -2375,6 +2376,94 @@ test.each([
 	}
 });
 
+// A live join's `Range End` bounds which groups it delivers, not what ages them: a newer group past it,
+// never sent, still expires the one before it a full max age after arriving, as with no end. Mirrors
+// the Rust `lite07_a_group_past_the_range_end_expires_the_one_before_it`.
+test.each([
+	["Joined with no end", { joined: { absolute: 1n, frame: 0, max: 1_000 } }, undefined, false],
+	["bounded Joined", { joined: { absolute: 1n, frame: 0, max: 1_000 } }, 4n, false],
+	["bounded Live", { live: { latest: false, max: 1_000 } }, 4n, false],
+	["Joined narrowed by an update", { joined: { absolute: 1n, frame: 0, max: 1_000 } }, 4n, true],
+	["Live narrowed by an update", { live: { latest: false, max: 1_000 } }, 4n, true],
+] satisfies [string, WireAnchor, bigint | undefined, boolean][])(
+	"lite draft-07: a group past the Range End expires the one before it: %s",
+	async (_, start, end, update) => {
+		const clock = manual();
+		const version = Version.DRAFT_07;
+		const open: NonNullable<Subscribe["ranges"]> = [{ start }];
+		const bounded = open.map((range) => ({
+			...range,
+			end: end === undefined ? undefined : { absolute: end, frame: 0 },
+		}));
+		const sub = await servedSubscription({ version, prefill: [1n, 2n], ranges: update ? open : bounded });
+		try {
+			expect([await sub.servedSequence(), await sub.servedSequence()].sort()).toEqual([1n, 2n]);
+			let reason: unknown;
+			void sub.stall().then((value) => {
+				reason = value;
+			});
+			sub.serve(3n);
+			expect(await sub.servedHeader()).toBe(3n);
+			if (update) {
+				await new SubscribeUpdate({ priority: 0, remove: [0n], ranges: bounded }).encode(
+					sub.client.writer,
+					version,
+				);
+			}
+			await flush();
+			await clock.advance(Duration.millis(10_000));
+			expect(reason).toBeUndefined();
+
+			sub.serve(4n);
+			await flush();
+			await clock.advance(Duration.millis(999));
+			await flush();
+			expect(reason).toBeUndefined();
+			await clock.advance(Duration.millis(1));
+			await flush();
+			expect(toStreamCode(fromTransport(reason))).toBe(StreamCode.Old);
+		} finally {
+			await sub.close();
+		}
+	},
+);
+
+// A bounded live join wholly behind the live edge under a zero max age names its groups old, while
+// history over them delivers them. Mirrors the Rust
+// `lite07_a_bounded_join_behind_the_edge_is_old_and_history_is_not`.
+test("lite draft-07: a bounded join behind the edge is old, and history is not", async () => {
+	manual();
+	const version = Version.DRAFT_07;
+	const end = { absolute: 3n, frame: 0 };
+	const prefill = [1n, 2n, 3n, 4n, 5n];
+	const join = await servedSubscription({
+		version,
+		prefill,
+		ranges: [{ start: { joined: { absolute: 1n, frame: 0, max: 0 } }, end }],
+	});
+	try {
+		const old: bigint[] = [];
+		while (old.length < 2) {
+			const resp = await decodeSubscribeResponse(join.client.reader, version);
+			if (!("old" in resp)) continue;
+			for (let key = resp.old.start; key < resp.old.end; key++) old.push(key);
+		}
+		expect(old).toEqual([1n, 2n]);
+	} finally {
+		await join.close();
+	}
+	const history = await servedSubscription({
+		version,
+		prefill,
+		ranges: [{ start: { absolute: 1n, frame: 0 }, end }],
+	});
+	try {
+		expect([await history.servedSequence(), await history.servedSequence()].sort()).toEqual([1n, 2n]);
+	} finally {
+		await history.close();
+	}
+});
+
 // The drops, skips, and stale verdicts on a lite-07 subscribe stream up to its SUBSCRIBE_END.
 async function holesToEnd(reader: Reader): Promise<unknown[]> {
 	const holes: unknown[] = [];
@@ -3277,7 +3366,8 @@ test.each([
 
 // A live join placed past its own Position end covers no group, so it cuts none: a group in flight for
 // the range it replaced goes on to its GROUP_END. While the join waits to be placed, as on a relay whose
-// upstream has yet to say where the live edge is, it cuts nothing either. Mirrors the Rust
+// upstream has yet to say where the live edge is, it stops nothing either, but it has no max age
+// of its own until then, so the newer group that places it expires group 2 as Old. Mirrors the Rust
 // `lite07_a_join_placed_past_its_end_cuts_no_group`.
 test.each([false, true])("lite-07 a join placed past its end cuts no group (waits=%p)", async (waits) => {
 	const version = Version.DRAFT_07;
@@ -3293,9 +3383,9 @@ test.each([false, true])("lite-07 a join placed past its end cuts no group (wait
 		}
 		const group = hooks.createEmpty(sub.track, 2n);
 		group.writeFrame(textFrame("a", Timestamp.fromMillis(2)));
-		const served = sub.servedGroup();
+		const served = sub.servedGroup().catch((err: unknown) => err);
 		await settle();
-		sub.serve(3n);
+		if (!waits) sub.serve(3n);
 		await replayUpdate({
 			priority: 0,
 			ranges: [{ start: { live: { latest: true, max: null } }, end: { absolute: 2n, frame: 1 } }],
@@ -3305,13 +3395,15 @@ test.each([false, true])("lite-07 a join placed past its end cuts no group (wait
 		group.writeFrame(textFrame("b", Timestamp.fromMillis(2)));
 		await settle();
 		if (waits) {
+			sub.serve(3n);
 			hooks.reportLatest(sub.track, {});
 			hooks.answerEdge(sub.track);
 			await settle();
 		}
 		group.writeFrame(textFrame("c", Timestamp.fromMillis(2)));
 		group.finishAt(3n);
-		expect(await served).toMatchObject({ key: 2n, payloads: ["a", "b", "c"], end: 3n });
+		if (waits) expect(await served).toMatchObject({ code: StreamCode.Old });
+		else expect(await served).toMatchObject({ key: 2n, payloads: ["a", "b", "c"], end: 3n });
 		for (;;) {
 			const resp = await decodeSubscribeResponse(sub.client.reader, version);
 			if (!("start" in resp) || resp.start.id !== 1n) continue;

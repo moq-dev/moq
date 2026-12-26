@@ -1934,15 +1934,15 @@ export class SubscribeOld {
 /**
  * The response giving up `[start, end)` as `hole`, as `version` carries it. Before lite-07 every
  * one is a drop. A skip is a skip; a stale verdict names the finite budget it was judged under,
- * and an `old` with no verdict of its own names `unjudged`, the narrowest finite live-join max
- * age; with neither, or for anything else, it is a drop. Mirrors the Rust
- * `SubscribeResponse::given_up`.
+ * and an `old` with no verdict of its own names `asked`, the narrowest finite live-join max age.
+ * Anything else is a drop, including every `old` when no live join asked a finite max age: only
+ * the publisher's own can have expired it. Mirrors the Rust `SubscribeResponse::given_up`.
  */
 export function givenUp(
 	start: bigint,
 	end: bigint,
 	hole: Hole,
-	unjudged: number | undefined,
+	asked: number | undefined,
 	version: Version,
 ): SubscribeResponse {
 	if (!hasSkip(version)) return { drop: new SubscribeDrop({ start, end }) };
@@ -1954,7 +1954,7 @@ export function givenUp(
 			maxAge = undefined;
 			break;
 		case "old":
-			maxAge = hole.maxAge ?? unjudged;
+			maxAge = asked === undefined || asked >= NO_MAX_DELAY ? undefined : (hole.maxAge ?? asked);
 			break;
 	}
 	// No finite budget, including one at the no-limit bound, names no Max Age: a drop.

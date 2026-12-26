@@ -80,14 +80,15 @@ for (const alpn of [ALPN_06, ALPN_07] as const) {
 	});
 }
 
-test("a bounded live join ignores newer groups beyond its end", async () => {
+// The end bounds what is delivered, not what ages it: 2.5 s behind group 9 leaves group 6 and up.
+test("a bounded live join expires against newer groups beyond its end", async () => {
 	using _clock = manual();
 	const { remote, close } = await chain(ALPN_07);
 	const track = remote.track("video");
 	const live = track.subscribe(withMax({ delay: { max: Duration.millis(2500) } }));
 	expect(await received(live, 4)).toEqual([6n, 7n, 8n, 9n]);
-	const bounded = track.subscribe(withMax({ ranges: [{ end: 4n }], delay: { max: Duration.millis(2500) } }));
-	expect(await received(bounded, 4)).toEqual([1n, 2n, 3n, 4n]);
+	const bounded = track.subscribe(withMax({ ranges: [{ end: 7n }], delay: { max: Duration.millis(2500) } }));
+	expect(await received(bounded, 2)).toEqual([6n, 7n]);
 	expect(await bounded.recvGroup()).toBeUndefined();
 	bounded.close();
 	live.close();

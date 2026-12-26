@@ -5107,6 +5107,138 @@ async fn lite07_a_refused_group_aging_out_wakes_the_run() {
 	drop(open);
 }
 
+/// A live join's `Range End` bounds which groups it delivers, not what ages them: a newer group
+/// past it, never sent, still expires the open one before it a full max age after arriving, as
+/// it would with no end, whether asked bounded or narrowed by an update.
+#[kio::test]
+async fn lite07_a_group_past_the_range_end_expires_the_one_before_it() {
+	let max = Duration::from_secs(1);
+	let at = |group| track::Position::group(group);
+	let join = |start, end: Option<u64>| lite::Range {
+		start: Some(start),
+		end: end.map(|end| lite::Anchor::Absolute(at(end))),
+		..lite::Range::OPEN
+	};
+	let joined = lite::Anchor::Joined {
+		at: at(1),
+		max: Some(max),
+	};
+	let live = lite::Anchor::live(Some(max));
+	for (asked, narrowed) in [
+		(join(joined, None), None),
+		(join(joined, Some(4)), None),
+		(join(live, Some(4)), None),
+		(join(joined, None), Some(join(joined, Some(4)))),
+		(join(live, None), Some(join(live, Some(4)))),
+	] {
+		let mut track = track_producer("test");
+		write_group(&mut track, 1, 1);
+		write_group(&mut track, 2, 2);
+		let open = write_open(&mut track, 3);
+		let groups = Log::default();
+		let subscriber = track.subscribe(Bounds::new(&[asked], None).groups());
+		let (mut run, (mut writer, _)) = lite07_policy_run_on(SinkSession::new(groups.clone()), subscriber, &[asked]);
+		settle_run(&mut run, &mut writer).await;
+		if let Some(narrowed) = narrowed {
+			run.update(lite07_add(&run, &[], 1, &[narrowed]));
+			settle_run(&mut run, &mut writer).await;
+		}
+
+		// Nothing supersedes group 3 yet, however long it takes.
+		elapse(max * 2, &[&track]).await;
+		settle_run(&mut run, &mut writer).await;
+		assert_eq!(groups.resets(), Vec::<u32>::new(), "{asked:?} {narrowed:?}");
+
+		write_group(&mut track, 4, 4);
+		settle_run(&mut run, &mut writer).await;
+		elapse(max - Duration::from_millis(1), &[&track]).await;
+		settle_run(&mut run, &mut writer).await;
+		assert_eq!(groups.resets(), Vec::<u32>::new(), "{asked:?} {narrowed:?}");
+		elapse(Duration::from_millis(2), &[&track]).await;
+		settle_run(&mut run, &mut writer).await;
+		assert_eq!(
+			groups.resets(),
+			[crate::StreamError::Old.to_code()],
+			"{asked:?} {narrowed:?}"
+		);
+		drop(open);
+	}
+}
+
+/// A bounded live join wholly behind the live edge under a zero max age names its groups old,
+/// while history over the same groups delivers them all.
+#[kio::test]
+async fn lite07_a_bounded_join_behind_the_edge_is_old_and_history_is_not() {
+	let at = |group| track::Position::group(group);
+	let range = |start| lite::Range {
+		start,
+		end: Some(lite::Anchor::Absolute(at(3))),
+		..lite::Range::OPEN
+	};
+	let zero = lite::Anchor::Joined {
+		at: at(1),
+		max: Some(Duration::ZERO),
+	};
+	for (start, want) in [
+		(Some(zero), Some(1..3)),
+		(Some(lite::Anchor::Absolute(at(1))), None),
+		(Some(lite::Anchor::Time(1)), None),
+		(None, None),
+	] {
+		let mut track = track_producer("test");
+		for key in 1..=5 {
+			write_group(&mut track, key, key);
+		}
+		let asked = range(start);
+		let subscriber = track.subscribe(Bounds::new(&[asked], None).groups());
+		let (mut run, (mut writer, log)) = lite07_policy_run_on(SinkSession::new(Log::default()), subscriber, &[asked]);
+		settle_run(&mut run, &mut writer).await;
+		elapse(Duration::from_secs(60), &[&track]).await;
+		settle_run(&mut run, &mut writer).await;
+		let mut old = rangemap::RangeSet::new();
+		for msg in responses(&mut writer, &log).await {
+			if let lite::SubscribeResponse::Old(msg) = msg {
+				old.insert(msg.groups);
+			}
+		}
+		assert_eq!(
+			old.iter().cloned().collect::<Vec<_>>(),
+			Vec::from_iter(want),
+			"{start:?}"
+		);
+	}
+}
+
+/// A placed join whose first groups its max age expired names them in SUBSCRIBE_OLD from where
+/// it was placed, though delivery starts past them, so a relay's one-shot request for the run
+/// is accounted for whole and ends.
+#[kio::test]
+async fn lite07_a_placed_join_names_what_expired_from_its_start() {
+	let mut track = track_producer("test");
+	for key in 0..5 {
+		write_group(&mut track, key * 1000, key * 1000);
+	}
+	let max = Duration::from_millis(1500);
+	let asked = lite::Range {
+		start: Some(lite::Anchor::Joined {
+			at: track::Position::group(0),
+			max: Some(max),
+		}),
+		end: Some(lite::Anchor::Absolute(track::Position::group(3000))),
+		..lite::Range::OPEN
+	};
+	let subscriber = track.subscribe(Bounds::new(&[asked], None).groups());
+	let (mut run, (mut writer, log)) = lite07_policy_run_on(SinkSession::new(Log::default()), subscriber, &[asked]);
+	settle_run(&mut run, &mut writer).await;
+	let old: Vec<_> = (responses(&mut writer, &log).await.into_iter())
+		.filter_map(|msg| match msg {
+			lite::SubscribeResponse::Old(old) => Some((old.groups, old.max_age)),
+			_ => None,
+		})
+		.collect();
+	assert_eq!(old, [(0..1, max), (1000..1001, max)]);
+}
+
 /// Under congestion, a newest-first history group that gives way to a newer one waits for
 /// credit rather than being given up: no budget expired it, so no OLD drop may claim one did.
 #[kio::test]
@@ -7988,7 +8120,9 @@ async fn lite07_a_join_placed_past_a_group_leaves_its_stop() {
 
 /// A live join placed past its own Position end covers no group, so it cuts none: a group in
 /// flight for the range it replaced goes on to its GROUP_END. While the join waits to be placed,
-/// as on a relay whose upstream has yet to say where the live edge is, it cuts nothing either.
+/// as on a relay whose upstream has yet to say where the live edge is, it stops nothing either,
+/// but it has no max age of its own until then, so the newer group that places it past the group
+/// in flight expires that one as OLD: its range was retired, so nobody asks for it.
 #[kio::test]
 async fn lite07_a_join_placed_past_its_end_cuts_no_group() {
 	for (waits, ends) in [(false, 1), (true, 1), (true, 3)] {
@@ -8011,7 +8145,9 @@ async fn lite07_a_join_placed_past_its_end_cuts_no_group() {
 		drive(&mut run);
 		assert_eq!(group_headers(&session, Version::Lite07), [2], "{case}: in flight");
 
-		write_group(&mut track, 3, 3);
+		if !waits {
+			write_group(&mut track, 3, 3);
+		}
 		let live = lite::Range {
 			start: Some(lite::Anchor::Live {
 				latest: true,
@@ -8026,6 +8162,7 @@ async fn lite07_a_join_placed_past_its_end_cuts_no_group() {
 		drive(&mut run);
 		if waits {
 			assert_eq!(run.track.resolved_range(1), None, "{case}: still waiting");
+			write_group(&mut track, 3, 3);
 			track.report_latest(Some(track::Latest { through: None }));
 			track.answer_edge();
 			drive(&mut run);
@@ -8037,6 +8174,11 @@ async fn lite07_a_join_placed_past_its_end_cuts_no_group() {
 		drive(&mut run);
 		let (_, bytes) = group_stream(&session, Version::Lite07, 2).unwrap();
 		let (frames, end) = decode_records(&bytes);
+		if waits {
+			assert_eq!(frames, [b"aaaa", b"bbbb"], "{case}: served whole while it waited");
+			assert_eq!(session.resets(), [StreamError::Old.to_code()], "{case}");
+			continue;
+		}
 		assert_eq!(frames, [b"aaaa", b"bbbb", b"cccc"], "{case}");
 		assert!(end.is_some(), "{case}: GROUP_END follows the last frame");
 		assert!(session.resets().is_empty(), "{case}");

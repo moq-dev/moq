@@ -1293,12 +1293,15 @@ fn live_max_age_boundaries() {
 			ledger::grace(budget),
 			max.filter(|d| !d.is_zero()).unwrap_or(ledger::GRACE)
 		);
-		let verdict = SubscribeResponse::given_up(1..2, &track::Hole::stale(budget), None, version);
+		let verdict = SubscribeResponse::given_up(1..2, &track::Hole::stale(budget), Some(Duration::ZERO), version);
 		match verdict {
 			SubscribeResponse::Old(old) => assert_eq!(Some(old.max_age), max),
 			SubscribeResponse::Drop(_) => assert_eq!(max, None),
 			other => panic!("unexpected verdict {other:?}"),
 		}
+		// Expired by the publisher's max age alone: no live join asked for one.
+		let verdict = SubscribeResponse::given_up(1..2, &track::Hole::stale(budget), None, version);
+		assert!(matches!(verdict, SubscribeResponse::Drop(_)), "{verdict:?}");
 
 		let mut msg = subscribe_sample();
 		msg.max_delay = max;

@@ -4716,11 +4716,11 @@ async fn an_update_reopens_no_stale_drop() {
 	);
 }
 
-/// A stale drop is recorded within the cap its subscription asked under, so a reader capped
-/// alike settles on it, though the groups above the run have not arrived, instead of
-/// fetching a group they would convict. A cap that varied, or none, settles no capped reader.
+/// A lite-07 publisher judges a group against every newer one it holds, past where the ranges end
+/// too, so its verdict settles a reader of the same bounded range, but not one a local cap keeps
+/// from seeing what lies above.
 #[kio::test]
-async fn a_stale_drop_carries_the_cap_it_was_asked_under() {
+async fn a_bounded_joins_stale_drop_settles_only_an_uncapped_reader() {
 	let version = Version::Lite07;
 	let budget = Duration::from_millis(500);
 	let (serve, mut serving, _tail, _broadcast) = lite07_serving(budget).await;
@@ -4734,15 +4734,14 @@ async fn a_stale_drop_carries_the_cap_it_was_asked_under() {
 	};
 	active.live = lite::LiveRanges::new(version, &[live]);
 	active.stale_cap = cap_of(&active.live);
-	assert_eq!(active.stale_cap, Some(4), "an inclusive time end caps one past it");
 
-	let mut capped = serving
-		.serving
-		.subscribe(crate::track::Subscription::default().with_ranges([crate::track::Range {
-			start: crate::track::Start::live(Some(budget)),
-			end: Some(3),
-			..Default::default()
-		}]));
+	let bounded = crate::track::Subscription::default().with_ranges([crate::track::Range {
+		start: crate::track::Start::live(Some(budget)),
+		end: Some(3),
+		..Default::default()
+	}]);
+	let mut reader = serving.serving.subscribe(bounded.clone());
+	let mut capped = serving.serving.subscribe(bounded).with_range(..4);
 	serving.serving.report_oldest(Some(crate::track::Oldest {
 		group: 0,
 		through: None,
@@ -4753,16 +4752,20 @@ async fn a_stale_drop_carries_the_cap_it_was_asked_under() {
 	});
 	serving.apply_response(&serve, old).unwrap();
 	assert_eq!(
-		capped.poll_drop(&kio::Waiter::noop()),
-		Poll::Ready((1..3, track::Hole::stale(budget).capped(Some(4))))
+		reader.poll_drop(&kio::Waiter::noop()),
+		Poll::Ready((1..3, track::Hole::stale(budget)))
+	);
+	assert!(
+		capped.poll_drop(&kio::Waiter::noop()).is_pending(),
+		"judged by groups past its cap"
 	);
 }
 
 /// The cap of a subscription is where its last range ends: none while one follows the live
-/// edge, and an empty range reaches nothing.
+/// edge, and an empty range reaches nothing. A lite-07 one has none.
 #[test]
 fn the_cap_is_where_the_last_range_ends() {
-	let version = Version::Lite07;
+	let version = Version::Lite06;
 	let ending = |end: Option<lite::Anchor>| lite::Range {
 		start: None,
 		end,
@@ -4787,6 +4790,8 @@ fn the_cap_is_where_the_last_range_ends() {
 		Some(9)
 	);
 	assert_eq!(cap(&[ending(Some(lite::Anchor::Time(3))), ending(None)]), None);
+	let lite07 = lite::LiveRanges::new(Version::Lite07, &[ending(Some(position(5, 0)))]);
+	assert_eq!(cap_of(&lite07), None, "a lite-07 publisher judges past the end");
 }
 
 /// An OLD settles only the readers no wider than the budget it names, though a fill had asked
