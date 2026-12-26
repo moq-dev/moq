@@ -4,7 +4,7 @@
 
 Run `test/audio-quality` on headless Firefox in a weekly report-only CI lane (reusing the shared Playwright Firefox launcher in `test/interop/clients/js/harness.ts`) so Firefox audio playout regressions are measured continuously and seven scheduled weekly runs can calibrate `budgets.json` ceilings before enforcing.
 
-Non-goals: enforcing Firefox budgets before seven weekly runs calibrate them (matching `test/audio-quality/budgets.json`'s 7-run rule); adding a Playwright WebKit lane (`js/net/src/connection/browser.ts:10-14` refuses WebTransport on AppleWebKit and Playwright WebKit is not Safari); fixing Firefox's track-change silence bug (tracked separately in [`/quest/0/firefox-audio-track-change-silence.md`](/quest/0/firefox-audio-track-change-silence.md)).
+Non-goals: enforcing Firefox budgets before seven weekly runs calibrate them (matching `test/audio-quality/budgets.json`'s 7-run rule); adding a Playwright WebKit lane (`js/net/src/connection/browser.ts:10-14` refuses WebTransport on AppleWebKit and Playwright WebKit is not Safari).
 
 ## Plan
 
@@ -36,5 +36,4 @@ Public API: none. Wire: none.
 ## Related
 
 - [#14140](https://github.com/moq-dev/moq/issues/14140) - cross-browser audio-quality coverage item
-- [Eliminate Firefox audio silence gaps during audio track changes](/quest/0/firefox-audio-track-change-silence.md) - existing Firefox audio track-change silence investigation
 - [Investigate baseline audio-quality artifacts and enforce clipping budgets](/quest/0.22.0/audio-quality-artifact-budgets.md) - sibling split from `#14140` for artifact budgets

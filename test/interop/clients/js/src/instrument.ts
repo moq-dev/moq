@@ -7,12 +7,16 @@
  * many of each are still alive. A detach that returns every count to zero is the baseline; anything
  * left over is a leak.
  *
+ * It also times each packet through the page's `AudioDecoder`s, which run off the main thread, so a slow
+ * decode is told apart from a late packet.
+ *
  * Importing this module installs the wrappers, so it must be the first import on the page.
  *
  * @module
  */
 
 import type { Resources } from "./contract";
+import { epoch, held } from "./holds";
 
 const live: Resources = { transports: 0, sockets: 0, audioContexts: 0, workers: 0 };
 
@@ -105,6 +109,48 @@ if (RealWorker) {
 		override terminate(): void {
 			super.terminate();
 			this.#release();
+		}
+	};
+}
+
+const RealAudioDecoder = globalThis.AudioDecoder;
+if (RealAudioDecoder) {
+	globalThis.AudioDecoder = class extends RealAudioDecoder {
+		// When each packet still inside was handed over. A reset or close drops them all.
+		readonly #sent: number[];
+
+		constructor(init: AudioDecoderInit) {
+			const sent: number[] = [];
+			super({
+				...init,
+				output: (data) => {
+					const at = sent.shift();
+					if (at !== undefined) held("decoder", at, epoch());
+					init.output(data);
+				},
+			});
+			this.#sent = sent;
+		}
+
+		override decode(chunk: EncodedAudioChunk): void {
+			super.decode(chunk);
+			this.#sent.push(epoch());
+		}
+
+		override async flush(): Promise<void> {
+			await super.flush();
+			// Whatever produced no output, such as a codec's priming, never will.
+			this.#sent.length = 0;
+		}
+
+		override reset(): void {
+			super.reset();
+			this.#sent.length = 0;
+		}
+
+		override close(): void {
+			super.close();
+			this.#sent.length = 0;
 		}
 	};
 }

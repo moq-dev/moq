@@ -1424,6 +1424,40 @@ test("a latest-only reader that widens after a clean close reads the history", (
 	expect(readable(reader)).toEqual([]);
 });
 
+// A join gives up what its budget leaves behind without copying it, and a wider budget still offers it.
+test.each(["ascending", "descending"] as const)("a widened budget reads what the join gave up (%s)", (order) => {
+	const producer = history(6);
+	const live = (max: number): Subscription => ({
+		ranges: [{ order, start: { live: { min: Duration.ZERO, max: Duration.millis(max) } } }],
+	});
+	const sorted = (keys: bigint[]) => (order === "ascending" ? keys : keys.reverse());
+	const reader = producer.subscribe(live(1500));
+	const sibling = producer.subscribe(live(1500));
+	expect(readable(reader)).toEqual(sorted([3n, 4n, 5n]));
+	reader.update(live(3500));
+	expect(readable(reader)).toEqual(sorted([1n, 2n]));
+	reader.update(readFrom(0n));
+	expect(readable(reader)).toEqual([0n]);
+	// Giving a group up closes no other reader's view of it.
+	expect(readable(sibling)).toEqual(sorted([3n, 4n, 5n]));
+	sibling.update(readFrom(0n));
+	expect(readable(sibling)).toEqual([0n, 1n, 2n]);
+	producer.close();
+});
+
+// Giving up what a join reads leaves the groups held below it for a later range.
+test("a range added below a placed join reads the history held there", () => {
+	const producer = history(6);
+	const reader = producer.subscribe({
+		ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.millis(1500) } } }],
+		placed: new Map([[0, 1n]]),
+	});
+	expect(readable(reader).sort()).toEqual([3n, 4n, 5n]);
+	reader.update(readFrom(0n));
+	expect(readable(reader)).toEqual([0n, 1n, 2n]);
+	producer.close();
+});
+
 // What the cache reclaimed since the join is gone for a widening too.
 test("a latest-only reader that widens past an eviction reads only what is still held", async () => {
 	const clock = manualTime(0);

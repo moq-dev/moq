@@ -698,6 +698,8 @@ async function servedSubscription(
 		routed?: boolean | "nested";
 		// Groups the track holds before the SUBSCRIBE arrives, stamped by sequence.
 		prefill?: bigint[];
+		// How many starts each prefilled group spans, ending where the next begins.
+		span?: bigint;
 		// Runs the track's source gave up before the SUBSCRIBE arrives, as a relay's copy records.
 		dropped?: [bigint, bigint][];
 		// A newer largest group the track's source reported before the SUBSCRIBE arrives.
@@ -762,7 +764,8 @@ async function servedSubscription(
 		if (!track) throw new Error("a pending track holds nothing to prefill");
 		const group = hooks.createEmpty(track, key);
 		for (const frame of frames) group.writeFrame(textFrame(frame, Timestamp.fromMillis(Number(key))));
-		group.finish();
+		if (options.span === undefined) group.finish();
+		else group.finishAt(key + options.span);
 	}
 	for (const [start, end] of options.dropped ?? []) {
 		if (!track) throw new Error("a pending track holds nothing to drop");
@@ -3562,6 +3565,54 @@ test.each([false, true])("lite draft-07: a queued OLD keeps its Max Age (started
 			old: { start: 1n, end: 2n, maxAge: 100 },
 		});
 	} finally {
+		await sub.close();
+	}
+});
+
+// A live join starts at the oldest group held, so a rendition switched back to owes a verdict on all
+// it sent before. One message each would cost the publisher a burst that grows with its history.
+test("lite-07: a live join names the expired history once, in one OLD", async () => {
+	const version = Version.DRAFT_07;
+	const span = 100n;
+	const prefill = Array.from({ length: 50 }, (_, i) => BigInt(i) * span);
+	const sub = await servedSubscription({ version, ranges: [within(250)], prefill, span });
+	try {
+		expect(await decodeSubscribeResponse(sub.client.reader, version)).toMatchObject({ start: { start: 0n } });
+		// Up to the first group the join's max age leaves fresh.
+		expect(await decodeSubscribeResponse(sub.client.reader, version)).toMatchObject({
+			old: { start: 0n, end: 4600n, maxAge: 250 },
+		});
+
+		// Nothing else was named: the next message is the drop given up now.
+		const next = 50n * span;
+		sub.serve(next + 1n);
+		hooks.dropTrackGroups(sub.track, next, next + 1n, { reason: "drop" });
+		expect(await decodeSubscribeResponse(sub.client.reader, version)).toMatchObject({
+			drop: { start: next, end: next + 1n },
+		});
+	} finally {
+		await sub.close();
+	}
+});
+
+// The groups that history holds are given up unread, so copying each would hold the publisher's thread
+// for longer the more it sent before.
+test("lite-07: a live join copies none of the expired history", async () => {
+	const probe = hooks.createEmpty(defined(new BroadcastProducer().createTrack("video")), 0n);
+	const mirror = spyOn(Object.getPrototypeOf(probe) as GroupProducer, "mirror");
+	const version = Version.DRAFT_07;
+	const span = 100n;
+	const prefill = Array.from({ length: 50 }, (_, i) => BigInt(i) * span);
+	const sub = await servedSubscription({ version, ranges: [within(250)], prefill, span });
+	try {
+		await decodeSubscribeResponse(sub.client.reader, version);
+		expect(await decodeSubscribeResponse(sub.client.reader, version)).toMatchObject({
+			old: { start: 0n, end: 4600n },
+		});
+		// The four its max age leaves fresh.
+		expect(mirror.mock.calls.filter(([options]) => options?.frames !== false)).toHaveLength(4);
+	} finally {
+		mirror.mockRestore();
 		await sub.close();
 	}
 });

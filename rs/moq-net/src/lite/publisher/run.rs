@@ -63,6 +63,9 @@ pub(super) struct TrackRun {
 	// Lite-07 with every range bounded: once every group in its ranges is given up, it is
 	// answered without a group to resolve its start, rather than left unanswered.
 	bounded: bool,
+	/// A run given up that ended the one the last [`Self::poll_forward_drop`] step named: told
+	/// already, and the next step's to name.
+	next_drop: Option<(Range<u64>, Hole)>,
 	/// The one group waiting for stream credit. The rest of the backlog waits in the cache,
 	/// which bills, ages, and evicts it, and the cursor's budget skips whatever went stale
 	/// meanwhile: a machine per parked group would hold state for as long as the peer
@@ -357,6 +360,7 @@ impl TrackRun {
 			unended: Vec::new(),
 			spanned_pending,
 			spanned_covered: Default::default(),
+			next_drop: None,
 			opening: None,
 			cursor: Cursor::default(),
 			gave_way: false,
@@ -1736,7 +1740,10 @@ impl TrackRun {
 	/// Without `probe`, only collects runs a read already gave up; see
 	/// [`track::Subscriber::poll_queued_drop`].
 	///
-	/// Only a run that goes out on the wire takes the step, which the subscriber's credit paces.
+	/// Only a run that goes out on the wire takes the step, which the subscriber's credit paces,
+	/// with the runs after it that continue it, up to [`QUIET_RUNS`] in one message: a join added
+	/// or answered late gives up its history group by group, and a message each would send a
+	/// burst that grows with it.
 	/// Runs held for the start or withheld below it cost the wire nothing, so they are taken in
 	/// bulk and leave the step to the group read once none is left, unless [`QUIET_RUNS`] of
 	/// them used it up: a lite-05/06 live join reads from group 0, and over a key-sparse track
@@ -1756,6 +1763,8 @@ impl TrackRun {
 			return Ok(true);
 		}
 		let mut taken = false;
+		// The run this step names, told as it grew so the starts inside its span are not given up.
+		let mut named = self.next_drop.take();
 		for _ in 0..QUIET_RUNS {
 			// The live edge is judged once a step; the rest are what that judgement gave up.
 			let judged = probe && !taken;
@@ -1764,6 +1773,9 @@ impl TrackRun {
 				false => self.track.poll_queued_drop(waiter),
 			};
 			let Poll::Ready((mut range, hole)) = polled else {
+				if named.is_some() {
+					break;
+				}
 				// Every drop so far went out, so what bound them caps no later one.
 				if let Answer::Ranges(ranges) = &mut self.answer
 					&& judged && matches!(ranges.delivery, Delivery::Answered { .. })
@@ -1798,11 +1810,21 @@ impl TrackRun {
 				_ if range.is_empty() => {}
 				true => self.hold_hole(range, hole),
 				false => {
-					if self.forward_range(range, hole, writer)? {
-						return Ok(true);
+					let range = self.tell_span(range, &hole, writer)?;
+					match &mut named {
+						None => named = Some((range, hole)),
+						Some((run, same)) if run.end == range.start && *same == hole => run.end = range.end,
+						Some(_) => {
+							self.next_drop = Some((range, hole));
+							break;
+						}
 					}
 				}
 			}
+		}
+		if let Some((run, hole)) = named {
+			self.buffer_hole(run, hole, writer)?;
+			return Ok(true);
 		}
 		Ok(taken)
 	}
@@ -1925,13 +1947,36 @@ impl TrackRun {
 		if !self.answer.emits_range() || range.is_empty() {
 			return Ok(false);
 		}
-		let range = match hole == Hole::Skip {
-			true => range,
-			false => range.start..self.track.span_end(range.end),
-		};
-		self.track.record_mut().tell(range.clone(), Report::Final);
+		let range = self.tell_span(range, &hole, writer)?;
 		self.buffer_hole(range, hole, writer)?;
 		Ok(true)
+	}
+
+	/// Tell a verdict on `range`, returning the run its message names: a drop takes in the rest of a
+	/// whole group's span it reaches into, where no other group starts, up to any already told. What
+	/// is left of the span past that goes out here.
+	fn tell_span(
+		&mut self,
+		range: Range<u64>,
+		hole: &Hole,
+		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
+	) -> Result<Range<u64>, Error> {
+		let span = self.span(range.clone(), hole);
+		let rest = self.track.record().first_untold(range.end..span.end);
+		let end = rest
+			.filter(|rest| rest.start == range.end)
+			.map_or(range.end, |rest| rest.end);
+		self.track.record_mut().tell(range.start..end, Report::Final);
+		self.drop_range(end..span.end, hole, writer)?;
+		Ok(range.start..end)
+	}
+
+	/// The starts giving up `range` as `hole` accounts for, told already or not.
+	fn span(&self, range: Range<u64>, hole: &Hole) -> Range<u64> {
+		match hole {
+			Hole::Skip => range,
+			Hole::Drop | Hole::Old { .. } => range.start..self.track.span_end(range.end),
+		}
 	}
 
 	/// Give up, as `hole` says, whatever part of `range` this subscription has not been
@@ -2471,14 +2516,30 @@ impl TrackRun {
 		}
 		// Below reach they stay untold: a start lowered to them owes them (see
 		// [`Self::lower_from`]), and otherwise only a rescan names them again.
+		//
+		// A live join starts at the oldest group held, so this can be the track's whole history. A
+		// drop names the rest of a whole group's span, so the skip of the starts inside it is not
+		// named again, and neighbours share a message rather than sending one each.
+		let mut named = RangeMap::new();
+		let mut told = 0;
 		for (range, hole) in skipped.iter() {
 			for below in send.gaps(range) {
 				self.track.untell(below);
 			}
 			for part in send.overlapping(range) {
-				let part = part.start.max(range.start)..part.end.min(range.end);
-				self.forward_range(part, hole.clone(), writer)?;
+				let part = part.start.max(range.start).max(told)..part.end.min(range.end);
+				if part.is_empty() {
+					continue;
+				}
+				// The record holds what is still to be named here as told, so only `told` bounds it.
+				let part = self.span(part, hole);
+				told = part.end;
+				named.insert(part, hole.clone());
 			}
+		}
+		for (range, hole) in named {
+			self.track.record_mut().tell(range.clone(), Report::Final);
+			self.buffer_hole(range, hole, writer)?;
 		}
 		Ok(())
 	}

@@ -912,12 +912,17 @@ type StartAnswer =
 	| { kind: "withheld"; from: bigint; held: [bigint, bigint, QueuedHole][] }
 	| { kind: "answered"; from: bigint };
 
+/** Runs given up but not sent yet, merging neighbours one message can name. */
+function queuedDrops(): Runs<QueuedDrop> {
+	return new Runs((a, b) =>
+		a.reason === "held-old" || b.reason === "held-old" ? a.reason === b.reason : sameHole(a, b),
+	);
+}
+
 /** What `version` has said of where delivery starts before anything resolved it. */
 function startAnswer(version: Version): StartAnswer {
 	if (!hasTrackStream(version)) return { kind: "legacy" };
-	const skipped = new Runs<QueuedDrop>((a, b) =>
-		a.reason === "held-old" || b.reason === "held-old" ? a.reason === b.reason : sameHole(a, b),
-	);
+	const skipped = queuedDrops();
 	return hasRanges(version) ? { kind: "unresolved", skipped } : { kind: "waiting", skipped };
 }
 
@@ -2113,7 +2118,7 @@ export class Publisher {
 					? gap.end
 					: run.reason === "skip"
 						? run.end
-						: reach(run.end);
+						: spanEnd(run.end);
 			const start = resumed ? scanned.start : window.start;
 			const rejoined = start <= scanned.start && scanned.start <= walked;
 			scanned = { start, end: rejoined ? max(walked, scanned.end) : walked };
@@ -2375,14 +2380,23 @@ export class Publisher {
 			}
 			// Below reach they stay untold: a start lowered to them owes them (see `lowerFrom`), and
 			// otherwise only a rescan names them again.
+			//
+			// A live join starts at the oldest group held, so this can be the track's whole history. An
+			// expired group's OLD names its span, so the skip of the starts inside it is not named again,
+			// and the groups around it share its message rather than sending one each.
+			const named = queuedDrops();
+			let told = 0n;
 			for (const range of skipped.all) {
 				for (const gap of runGaps(send, range.start, range.end)) record?.untell(gap.start, gap.end);
 				for (const part of send) {
-					const from = max(part.start, range.start);
+					const from = max(max(part.start, range.start), told);
 					const to = min(part.end, range.end);
-					if (from < to && !(await forward(from, to, range))) return false;
+					if (from >= to) continue;
+					told = range.reason === "skip" ? to : spanEnd(to);
+					named.set(from, told, { ...range, start: from, end: told });
 				}
 			}
+			for (const run of named.all) if (!(await forward(run.start, run.end, run))) return false;
 			return true;
 		};
 
@@ -2558,7 +2572,7 @@ export class Publisher {
 		// subscriber accounts for the starts inside it too: no other group starts there. The
 		// group is the highest one below `end`, starting at `end - 1n` or holding it in its span,
 		// as the Rust `TrackState::span_end` takes it.
-		const reach = (end: bigint): bigint =>
+		const spanEnd = (end: bigint): bigint =>
 			max(end, hooks.wholeEnd(track, end - 1n) ?? hooks.wholeAround(track, end - 1n)?.end ?? end);
 
 		// The starts of the groups whose stream is still serving, which may yet send GROUP_END.
@@ -2585,7 +2599,7 @@ export class Publisher {
 		// nothing went out over it. A drop of a group held whole names its span.
 		const forward = async (start: bigint, end: bigint, hole: QueuedHole): Promise<boolean> => {
 			if (!record || start >= end) return true;
-			if (hole.reason !== "skip") end = reach(end);
+			if (hole.reason !== "skip") end = spanEnd(end);
 			record.tell(start, end);
 			return sendHole(start, end, hole);
 		};

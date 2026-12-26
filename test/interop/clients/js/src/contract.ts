@@ -237,17 +237,36 @@ export type LongFrame = {
 	scripts: string;
 };
 
-/** The `window` property each page keeps its {@link LongFrame} log on. */
+/**
+ * The `window` property each page keeps its {@link LongFrame} log on, or "unavailable" where the browser
+ * has no long animation frames to report, as Firefox and WebKit do not.
+ */
 export const LONG_FRAMES = "__moqLongFrames";
 
 /**
- * A stretch the fixture's main audio rendition stopped moving at one stage: `capture` when its
- * captured frames stopped reaching the page, `encoder` when the encoder stopped emitting them while
- * it had a subscriber. A hold that covers a gap the player heard places it; none places nothing,
- * since a stage that slows without one 100 ms stop can still starve the player.
+ * A stretch the page's main thread ran nothing: a timer that fired late, which every browser can
+ * report. Unlike a {@link LongFrame} it names no script.
+ */
+export type MainPause = {
+	/** When the timer was due, in epoch milliseconds. */
+	at: number;
+	/** How late it fired, in milliseconds. */
+	duration: number;
+};
+
+/** The `window` property each page keeps its {@link MainPause} log on. */
+export const MAIN_PAUSES = "__moqMainPauses";
+
+/**
+ * A stretch a page's audio stopped moving at one stage. In the fixture's main rendition: `capture` when
+ * its captured frames stopped reaching the page, `encoder` when the encoder stopped emitting them while
+ * it had a subscriber. In the player: `arrival` when the decoder read no newer packet, and `decoder` when a
+ * packet the AudioDecoder was given took that long to come out. A hold that covers a gap the player
+ * heard places it; none places nothing, since a stage that slows without one long stop can still
+ * starve the player.
  */
 export type AudioHold = {
-	stage: "capture" | "encoder";
+	stage: "capture" | "encoder" | "arrival" | "decoder";
 	/** When the stage last moved before the hold, in epoch milliseconds, so it lines up with a window. */
 	at: number;
 	/** How long until it moved again, or until the log was read while it is still held, in milliseconds. */
@@ -256,7 +275,7 @@ export type AudioHold = {
 	open?: boolean;
 };
 
-/** The `window` property the fixture page keeps its {@link AudioHold} log on. */
+/** The `window` property each page keeps its {@link AudioHold} log on. */
 export const AUDIO_HOLDS = "__moqAudioHolds";
 
 /**

@@ -2657,6 +2657,77 @@ async fn lite07_an_added_join_names_the_groups_its_max_expired() {
 	assert_eq!(old, [(1000..1001, Duration::from_millis(1500))], "{responses:?}");
 }
 
+/// Write `count` whole groups end to end, each spanning `span` starts.
+fn write_spans(track: &track::Producer, count: u64, span: u64) {
+	for key in (0..count).map(|n| n * span) {
+		let at = Timestamp::from_millis(key).unwrap();
+		let mut group = track.append_empty(at).unwrap();
+		group.write_frame(Frame::new(at, b"x".as_slice())).unwrap();
+		group.finish_at(key + span).unwrap();
+	}
+}
+
+/// A live join starts at the oldest group held, so a track switched back to owes a verdict on
+/// all it sent before. The expired groups touch, so one OLD names them, rather than an OLD and
+/// a SKIP each: a burst that grows with the history delays the media beside it.
+#[kio::test]
+async fn lite07_a_live_join_names_the_expired_history_in_one_old() {
+	let track = track_producer("test");
+	write_spans(&track, 200, 100);
+	let join = live_at(Duration::from_millis(250), 0, Order::Descending);
+	let (mut run, mut writer, log) = lite07_run_ranges(&track, &[join]);
+	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	let mut named = holes(&mut writer, &log).await;
+	// The groups the join still serves may each skip the starts inside their own span.
+	named.retain(|(kind, run)| !(*kind == "skip" && run.start > 19_600));
+	assert_eq!(named, [("old", 0..19_600)]);
+}
+
+/// As above for a join added once delivery started, whose expired groups are named as they are
+/// read: each step names a run of them, not one group.
+#[kio::test]
+async fn lite07_an_added_join_names_the_expired_history_in_runs() {
+	const GROUPS: u64 = 200;
+	let track = track_producer("test");
+	write_spans(&track, GROUPS, 100);
+	let first = lite::Range::span(Some(0), 0, Some(0), None);
+	let (mut run, mut writer, log) = lite07_run_ranges(&track, &[first]);
+	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	assert_eq!(holes(&mut writer, &log).await, []);
+
+	let join = live_at(Duration::from_millis(250), 0, Order::Descending);
+	run.update(lite07_add(&run, &[(0, first)], 1, &[join]));
+	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	let named = holes(&mut writer, &log).await;
+	// Each start up to the first group the join leaves fresh once, whichever message names it: a step
+	// or two may skip the starts inside a group before the read reaches it.
+	let mut runs: Vec<_> = named.iter().map(|(_, run)| run.clone()).collect();
+	runs.sort_by_key(|run| run.start);
+	assert_eq!(runs.first().map(|run| run.start), Some(100), "{named:?}");
+	assert_eq!(runs.last().map(|run| run.end), Some(19_600), "{named:?}");
+	assert!(runs.windows(2).all(|pair| pair[0].end == pair[1].start), "{named:?}");
+	assert!(named.len() as u64 <= GROUPS / 10, "{named:?}");
+}
+
+/// Verdicts that differ, or that leave a start nothing gave up between them, keep their own
+/// messages.
+#[kio::test]
+async fn lite07_only_touching_runs_of_one_verdict_share_a_message() {
+	let mut track = track_producer("test");
+	track.received();
+	let (mut run, mut writer, log) = lite07_run_ranges(&track, &[lite::Range::OPEN]);
+	write_group(&mut track, 0, 0);
+	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	track.give_up(1..3, Hole::Drop);
+	track.skip_groups(3..5);
+	track.give_up(6..8, Hole::Drop);
+	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	assert_eq!(
+		holes(&mut writer, &log).await,
+		[("drop", 1..3), ("skip", 3..5), ("drop", 6..8)]
+	);
+}
+
 /// A range an update adds learns where it starts from SUBSCRIBE_START, after
 /// SUBSCRIBE_START, and keeps that start however many later updates leave it live.
 #[kio::test]

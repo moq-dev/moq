@@ -2268,31 +2268,46 @@ impl Reader {
 		self.next_drop(record, key_order, waiter)
 	}
 
+	/// A new upstream subscription can supersede a received stale verdict, leaving those
+	/// keys unknown again. Check only when a run may have changed: scanning all received
+	/// runs per drop poll would cost quadratic work to drain them.
+	fn forget_superseded_drops(&mut self) {
+		if self.received.is_empty() {
+			return;
+		}
+		let Some(copy) = self
+			.copies
+			.last()
+			.filter(|copy| Some(copy.generation) == self.generation)
+		else {
+			return;
+		};
+		let Sub::Ready(sub) = &copy.sub else { return };
+		let current = sub.stale_revision();
+		if self.received_checked == Some(current) {
+			return;
+		}
+		self.received_checked = Some(current);
+		let mut superseded = Vec::new();
+		for run in self.received.iter() {
+			superseded.extend(sub.stale_held(run.clone()).gaps(run));
+		}
+		for run in superseded {
+			self.remove_drop(run);
+		}
+	}
+
 	/// Queue what the serving copy gave up since the last look, judging its live edge first
 	/// only when `probe`, for a key-order reader when `key_order`.
 	pub(super) fn collect_drops(&mut self, key_order: bool, probe: bool, waiter: &kio::Waiter) {
+		if !matches!(self.poll_serving(waiter), Poll::Ready(Some(_))) {
+			return;
+		}
+		self.forget_superseded_drops();
 		let mut given_up = Vec::new();
-		let mut superseded = Vec::new();
-		let ready = matches!(self.poll_serving(waiter), Poll::Ready(Some(_)));
-		// The serving copy's subscription, borrowed apart from the received runs it checks.
-		if let Some(Sub::Ready(sub)) = self.copies.last_mut().filter(|_| ready).map(|copy| &mut copy.sub) {
+		if let Some(Sub::Ready(sub)) = self.copies.last_mut().map(|copy| &mut copy.sub) {
 			if key_order && !std::mem::replace(&mut self.fed, true) {
 				sub.feed_fresh_order();
-			}
-			// A received stale run queued here that a new upstream subscription superseded since
-			// is unknown again: the copy no longer holds it, and that subscription may deliver it. Checked
-			// only once the copy let a stale run go, never on every poll: each poll reports one
-			// run, so a check per poll would cost the received runs squared to drain them. With
-			// none received there is nothing to check, so a live reader never reads the revision
-			// through the track lock every subscriber shares.
-			if !self.received.is_empty() {
-				let current = sub.stale_revision();
-				if self.received_checked != Some(current) {
-					for run in self.received.iter() {
-						superseded.extend(sub.stale_held(run.clone()).gaps(run));
-					}
-				}
-				self.received_checked = Some(current);
 			}
 			// The live edge is judged once; the rest are the runs that judgement gave up.
 			let mut probe = probe;
@@ -2311,9 +2326,6 @@ impl Reader {
 				let received = hole.stale_budget().is_some() && !sub.stale_held(run.clone()).is_empty();
 				given_up.push((run, hole, received));
 			}
-		}
-		for run in superseded {
-			self.remove_drop(run);
 		}
 		for (run, hole, received) in given_up {
 			self.insert_drop(run, hole, received);
@@ -2349,6 +2361,7 @@ impl Reader {
 	) -> Vec<(std::ops::Range<u64>, track::Hole)> {
 		// Only what the serving copy already queued: polling for the serving route here would
 		// take a wake meant for the read.
+		self.forget_superseded_drops();
 		let serving = self.generation;
 		let mut bound = None;
 		let mut given_up = Vec::new();
@@ -2390,23 +2403,15 @@ impl Reader {
 			if run.is_empty() {
 				continue;
 			}
-			// A drop judged stale under a budget is passed, as a direct read passes the keys it owed
-			// that went stale, unless the copy received it as its upstream's verdict on groups
-			// there: a live join reaching back past groups its max expired is told of each, and
-			// reads them as gaps directly too. Only for a reader within the budget it was judged
-			// under, as the copy bounds it: one widened since waits for the groups its wider budget
-			// asks upstream for again. A verdict judged under no budget, as a lite-05/06 upstream
-			// gives, no widening reverses, so it is taken whole as a direct read reports it.
-			let runs: Vec<_> = match hole.stale_budget() {
-				Some(stale) => (self.received.overlapping(&run))
-					.map(|held| held.start.max(run.start)..held.end.min(run.end))
-					.flat_map(|held| budget.runs(held))
-					.filter(|(_, within)| *within <= stale)
-					.map(|(held, _)| held)
-					.collect(),
-				None => vec![run],
-			};
-			for run in runs {
+			// The copy reports both holes it waited out itself and stale verdicts it received
+			// upstream. Either is a gap unless the reader has since widened past that budget.
+			if let Some(judged) = hole.stale_budget() {
+				for (part, within) in budget.runs(run) {
+					if within <= judged {
+						taken.extend(delivered.gaps(part).map(|gap| (gap, hole.clone())));
+					}
+				}
+			} else {
 				taken.extend(delivered.gaps(run).map(|gap| (gap, hole.clone())));
 			}
 		}
