@@ -238,9 +238,9 @@ builds outside the dev shell. Both Linux runners also publish the pinned
 At 06:00 UTC each day, or on a manual dispatch on `main`, `cache.yml`
 publishes `moq-relay`, `moq`, `moq-boy` and `moq-shaper` on x86_64 and
 aarch64 Linux. Each runner finishes its active upload while newer runs wait.
-Smoke's Nix lane uses `just gh cache-rev` to pin the newest Cache run whose
-x86_64 job succeeded, even if the ARM job failed or is still running. This
-keeps an existing upload usable while the workflow moves between push,
+Smoke's Nix lane uses `just gh cache-rev` to pin the newest trusted Cache run
+whose x86_64 job succeeded, even if the ARM job failed or is still running.
+This keeps an existing upload usable while the workflow moves between push,
 scheduled, and manual triggers. Each package builds one derivation per
 crate (`nix/crates.nix`). Publishing `.#<package>.deps` first lets later builds
 reuse unchanged crates even if the package build fails.
