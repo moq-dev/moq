@@ -94,11 +94,6 @@ const KNOWN: &[Known] = &[
 			("widened_beside_an_aborted_group", &[Rule::Relayed, Rule::Waiting]),
 		],
 	},
-	Known {
-		// The successor arrived on an earlier copy, then again as the live reader joined.
-		issue: "https://github.com/moq-dev/moq/issues/14261",
-		cases: &[("live_join_on_a_cold_copy", &[Rule::Expired])],
-	},
 ];
 
 /// How rarely a sweep's scripts may break `rule` for [`KNOWN`]: one in this many, over twice as many
