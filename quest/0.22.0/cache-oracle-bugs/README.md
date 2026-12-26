@@ -25,4 +25,3 @@ Each child removes its own cases from `KNOWN` in `rs/moq-net/tests/integration/c
 
 - [Reopen folded OLD runs and floor-skipped groups when widening Max Delay](/quest/0.22.0/reopen-folded-old-groups.md) - absorbs the 2 widening regressions from [#14203](https://github.com/moq-dev/moq/issues/14203)
 - [Enforce Max Age on refetched time-keyed groups and cold copies](/quest/0.22.0/max-age-refetch-and-cold-copy.md) - removes `live_join_on_a_cold_copy` from `KNOWN`
-- [Replay moq-net cache-oracle cases against the @moq/net reader](/quest/0.22.0/js-net-oracle-case-replay.md) - replays the shared `vectors/cache-oracle/cases/` corpus in `@moq/net`

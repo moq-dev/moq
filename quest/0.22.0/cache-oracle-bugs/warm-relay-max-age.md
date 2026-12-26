@@ -41,4 +41,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [Enforce Max Age on refetched time-keyed groups and cold copies](/quest/0.22.0/max-age-refetch-and-cold-copy.md) - shares `rs/moq-net/src/model/track/state/expiry.rs` and refetch expiry logic
-- [Replay moq-net cache-oracle cases against the @moq/net reader](/quest/0.22.0/js-net-oracle-case-replay.md) - replays the shared oracle cases in `@moq/net`

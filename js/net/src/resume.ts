@@ -1334,8 +1334,9 @@ class Reader implements ResumeSource {
 	 * {@link #backfillGaps} asks by this and {@link #fillOwes} keeps by it, so a backfill is asked
 	 * once and kept until it answers.
 	 */
-	#owesStart(time: bigint, resumed: bigint, delivered: Delivered): boolean {
-		return !delivered.judged(time, resumed);
+	#owesStart(key: bigint, time: bigint, resumed: bigint, delivered: Delivered): boolean {
+		const end = this.#ranges()[Number(key)]?.end;
+		return !delivered.judged(time, min(resumed, (end ?? resumed) + 1n));
 	}
 
 	/**
@@ -1779,8 +1780,9 @@ class Reader implements ResumeSource {
 			// backfill places it whatever they wait on, and a later ask finds it.
 			if (resumed === undefined) return;
 			let start: bigint | undefined;
-			for (const time of raisedAt.values()) {
-				if (this.#owesStart(time, resumed, delivered)) start = start === undefined ? time : min(start, time);
+			for (const [key, time] of raisedAt) {
+				if (this.#owesStart(key, time, resumed, delivered))
+					start = start === undefined ? time : min(start, time);
 			}
 			if (start !== undefined) this.#backfill(start, resumed, true);
 			return;
@@ -1796,7 +1798,7 @@ class Reader implements ResumeSource {
 		const placed: (Resolved | undefined)[] = [];
 		const ranges = this.#ranges();
 		for (const [key, time] of raisedAt) {
-			if (resumed !== undefined && this.#owesStart(time, resumed, delivered)) {
+			if (resumed !== undefined && this.#owesStart(key, time, resumed, delivered)) {
 				owed.push(time);
 				continue;
 			}
@@ -3214,8 +3216,8 @@ class Reader implements ResumeSource {
 			resumed !== undefined &&
 			copy.sub.closed.peek() === undefined
 		) {
-			for (const time of this.#raised().values()) {
-				if (copy.floor <= time && this.#owesStart(time, resumed, delivered)) return "wait";
+			for (const [key, time] of this.#raised()) {
+				if (copy.floor <= time && this.#owesStart(key, time, resumed, delivered)) return "wait";
 			}
 		}
 		if (start >= until) return undefined;

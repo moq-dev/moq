@@ -2413,6 +2413,37 @@ test("a bounded read through routes ends once its window is read, across a route
 	expect(await floored.recvGroup()).toBeUndefined();
 });
 
+test("a raised start owes no group past its range end after a route change", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const sources = [new BroadcastProducer(), new BroadcastProducer()];
+	const handles = sources.map((source) => source.consume());
+	const [first] = sources.map(copy);
+	for (const key of [8n, 10n]) first.write(key);
+	front.serve(handles[0]);
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{ start: 8n }] });
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		for (const handle of handles) handle.close();
+		for (const source of sources) source.close();
+	});
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub).sort()).toEqual([10n, 8n]);
+	front.serve(handles[1]);
+	await clock.advance(Duration.ZERO);
+	hooks.abortTrack(first.producer, new StreamError(StreamCode.SessionClosed));
+	sub.update({ ranges: [{ start: 8n, end: 8n }] });
+	let ended = false;
+	const read = sub.recvGroup().then((group) => {
+		ended = group === undefined;
+	});
+	await clock.advance(Duration.ZERO);
+	await clock.advance(Duration.ZERO);
+	expect(ended).toBe(true);
+	await read;
+});
+
 /**
  * A group of the window under the serving copy's resume point that the local floor keeps out and
  * the publisher skipped is accounted for: the read ends once the rest is read. Mirrors the Rust

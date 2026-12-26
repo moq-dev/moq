@@ -72,5 +72,4 @@ Public API: none (behavior-only bug fix). Wire: none.
 
 ## Related
 
-- [Replay moq-net cache-oracle cases against the @moq/net reader](/quest/0.22.0/js-net-oracle-case-replay.md) - replays the shared oracle cases in `@moq/net`
 - [Remove wire Min Age, rename subscriber Max Age to Max Delay, and replace Delay with Delivery](/quest/0.23/remove-wire-min-age.md) - renames the subscriber live-join `Max Age` wire field to `Max Delay` on `moq-lite-08-wip`

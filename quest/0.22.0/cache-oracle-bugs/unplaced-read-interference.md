@@ -42,4 +42,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [Name given-up groups accurately once with the right cause](/quest/0.22.0/cache-oracle-bugs/given-up-group-verdicts.md) - shares `rs/moq-net/src/model/track/miss.rs`
-- [Replay moq-net cache-oracle cases against the @moq/net reader](/quest/0.22.0/js-net-oracle-case-replay.md) - replays the shared oracle cases in `@moq/net`
