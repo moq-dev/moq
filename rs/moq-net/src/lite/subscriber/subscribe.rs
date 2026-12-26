@@ -487,7 +487,10 @@ impl SubStream {
 		}
 		let range = self.live.get(id)?;
 		match (range.start, range.end) {
-			(Some(lite::Anchor::Absolute(start)), Some(lite::Anchor::Absolute(end))) => {
+			(
+				Some(lite::Anchor::Absolute(start) | lite::Anchor::Joined { at: start, .. }),
+				Some(lite::Anchor::Absolute(end)),
+			) => {
 				let stop = match end.frame {
 					0 => end.group,
 					_ => end.group.saturating_add(1),
@@ -870,7 +873,13 @@ impl TrackServe {
 				let count = demand_ranges.len() + asks.len() + fills.groups.iter().count();
 				let fields = self.subscribe_fields(demand.as_ref().unwrap_or(&FillAsk::subscription()));
 				let budget = fit::Budget::new(self.subscriber.version, fields, next, count);
-				let (mut demand_ranges, groups) = fit::fit(demand_ranges, &fills.groups, &range_fills.avoid(), budget)?;
+				let (mut demand_ranges, groups) = fit::fit(
+					demand_ranges,
+					&fills.groups,
+					fills.max_delay(),
+					&range_fills.avoid(),
+					budget,
+				)?;
 				// A fill's range starting past its run speaks only while that run is asked whole.
 				range_fills.retire_skipped(&groups);
 				// The probes the readers' asks need, as many as fit beside the rest: those left out
@@ -1158,7 +1167,7 @@ impl TrackServe {
 		if self.subscriber.version.has_ranges() {
 			let fields = self.subscribe_fields(&request.subscription);
 			let budget = fit::Budget::new(self.subscriber.version, fields, 0, request.ranges.len());
-			request.ranges = fit::fit(request.ranges, &Default::default(), &Default::default(), budget)?.0;
+			request.ranges = fit::fit(request.ranges, &Default::default(), None, &Default::default(), budget)?.0;
 		}
 		let establish = self.register(request, None);
 		Ok(Some(Pipelined {

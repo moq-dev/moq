@@ -4566,7 +4566,7 @@ async fn a_shared_recovery_keeps_the_widest_budget_including_history() {
 		} else if max.is_some() {
 			fills.poll(&serve, &copy, None, true, &waiter).unwrap();
 			let (retry, _) = sent_subscribe(&sent(&session.log, 1), version);
-			assert_eq!(retry.ranges[0].start, Some(lite::Anchor::Absolute(at)));
+			assert_eq!(retry.ranges[0].start, Some(start));
 			assert_eq!(retry.ranges[0].end, subscribe.ranges[0].end);
 		}
 	}

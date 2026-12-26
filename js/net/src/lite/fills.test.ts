@@ -164,7 +164,7 @@ test("a shared recovery keeps the widest budget including history", async () => 
 			fills.poll(new Tail(), true);
 			// One as narrow as the verdict settles on it too, wherever its range ends.
 			const wider = max.asMillis() > 2000;
-			expect(ages).toEqual(wider ? [max.asMillis(), null] : [max.asMillis()]);
+			expect(ages).toEqual(wider ? [max.asMillis(), max.asMillis()] : [max.asMillis()]);
 			if (wider) expect(opened[1].groups).toEqual({ start: 0n, end: 2n });
 			opened[0].finish([{ start: 0n, end: 4n, refusal: stale(new StreamError(StreamCode.Old)) }]);
 			await clock.advance(Duration.ZERO);

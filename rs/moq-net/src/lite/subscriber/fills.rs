@@ -5,6 +5,7 @@ use std::{
 	collections::BTreeMap,
 	ops::Range,
 	task::{Poll, ready},
+	time::Duration,
 };
 
 use rangemap::{RangeMap, RangeSet};
@@ -25,6 +26,8 @@ pub(super) struct FillAsk {
 	/// The most urgent priority a held fill asks with.
 	pub priority: i8,
 	pub order: Order,
+	/// Widest reader budget, including history, which waits indefinitely.
+	budget: Duration,
 }
 
 impl Default for FillAsk {
@@ -33,11 +36,28 @@ impl Default for FillAsk {
 			groups: Default::default(),
 			priority: i8::MIN,
 			order: Order::Ascending,
+			budget: Duration::ZERO,
 		}
 	}
 }
 
 impl FillAsk {
+	pub fn max_delay(&self) -> Option<Duration> {
+		track::max_of(self.budget)
+	}
+
+	/// Keep the exact start position and carry a live bound only for bounded readers.
+	pub fn range(at: Position, end: Option<Position>, max: Option<Duration>) -> lite::Range {
+		lite::Range {
+			start: Some(match max {
+				Some(_) => lite::Anchor::Joined { at, max },
+				None => lite::Anchor::Absolute(at),
+			}),
+			end: end.map(lite::Anchor::Absolute),
+			..lite::Range::OPEN
+		}
+	}
+
 	pub fn is_empty(&self) -> bool {
 		self.groups.is_empty()
 	}
@@ -45,6 +65,7 @@ impl FillAsk {
 	/// Count `fill`'s preferences in.
 	fn add(&mut self, fill: &track::FillGroups) {
 		self.priority = self.priority.max(fill.priority());
+		self.budget = self.budget.max(track::budget(fill.max_delay()));
 		if fill.order() == Order::Descending {
 			self.order = Order::Descending;
 		}
@@ -60,13 +81,9 @@ impl FillAsk {
 			priority: self.priority,
 			order: self.order,
 		};
+		let max = self.max_delay();
 		groups.iter().map(move |groups| {
-			lite::Range {
-				start: Some(lite::Anchor::Absolute(Position::group(groups.start))),
-				end: Some(lite::Anchor::Absolute(Position::group(groups.end))),
-				..lite::Range::OPEN
-			}
-			.with_policy(policy)
+			Self::range(Position::group(groups.start), Some(Position::group(groups.end)), max).with_policy(policy)
 		})
 	}
 
@@ -87,7 +104,7 @@ impl FillAsk {
 /// range retires, a later one asking for the same groups may start lower. A group it drops as stale is officially dropped,
 /// and one it already accounted for (delivered before and since evicted here) it never
 /// sends again, so a [`Recovery`] asks for either on its own subscription. A finite recovery uses
-/// the widest budget of the fills it covers, with an unlimited request for unresolved keys.
+/// the widest budget of the fills it covers, recomputed once for unresolved keys.
 ///
 /// A group stays asked until its stream finishes, since narrowing the subscription under a
 /// stream still arriving would reset it.
@@ -318,6 +335,16 @@ impl RangeFills {
 		owed.iter().cloned().collect()
 	}
 
+	/// Only readers covering the requested run contribute to its budget.
+	fn max_age(&self, groups: &Range<u64>) -> Duration {
+		self.held
+			.iter()
+			.filter(|fill| fill.start().group < groups.end && groups.start < fill.end())
+			.map(|fill| track::budget(fill.max_delay()))
+			.max()
+			.unwrap_or(Duration::MAX)
+	}
+
 	/// `groups` with the runs only known skips part joined into one, which one request answers:
 	/// history the publisher expired is as many runs as it had groups.
 	fn across_skips(&self, mut groups: RangeSet<u64>) -> RangeSet<u64> {
@@ -464,13 +491,7 @@ impl RangeFills {
 		let recover = std::mem::take(&mut self.recover);
 		for run in self.across_skips(recover).iter() {
 			// Only fills covering this run contribute to its budget. History needs all of it.
-			let max_age = self
-				.held
-				.iter()
-				.filter(|fill| fill.start().group < run.end && run.start < fill.end())
-				.map(|fill| fill.max_delay().unwrap_or(std::time::Duration::MAX))
-				.max()
-				.unwrap_or(std::time::Duration::MAX);
+			let max_age = self.max_age(run);
 			self.recovered.insert(run.clone());
 			self.recovering.insert(run.clone());
 			self.recoveries
@@ -481,18 +502,14 @@ impl RangeFills {
 		for run in std::mem::take(&mut self.recheck).iter() {
 			for held in asked.overlapping(run) {
 				let groups = held.start.max(run.start)..held.end.min(run.end);
-				self.recoveries.push(Recovery::new(
-					serve,
-					serving,
-					groups,
-					priority,
-					std::time::Duration::MAX,
-				));
+				let max_age = self.max_age(&groups);
+				let retry = Recovery::new(serve, serving, groups, priority, max_age);
+				self.recoveries.push(retry);
 			}
 		}
 		// OLD is already recorded on the track with its budget and end. Only the
 		// reader can decide whether that settles it. A Joined START can also omit
-		// a prefix without a verdict. Retry outstanding keys once without expiry.
+		// a prefix without a verdict. Retry outstanding keys once under the current budget.
 		let mut done = Vec::new();
 		let mut retry = RangeSet::new();
 		let mut recoveries = std::mem::take(&mut self.recoveries);
@@ -590,12 +607,16 @@ impl RangeFills {
 						.collect(),
 					false => vec![run],
 				};
+				let mut wanted = false;
 				for run in asked {
 					for gap in waiting.gaps(&run) {
+						wanted = true;
 						ask.groups.insert(gap);
 					}
 				}
-				ask.add(fill);
+				if wanted {
+					ask.add(fill);
+				}
 				return true;
 			}
 		});
@@ -669,6 +690,7 @@ impl RangeFills {
 		if self.held.is_empty() && !groups.is_empty() {
 			ask.priority = self.ask.priority;
 			ask.order = self.ask.order;
+			ask.budget = self.ask.budget;
 		}
 		ask.groups = groups;
 		if ask == self.ask {
@@ -800,7 +822,7 @@ impl Recovery {
 		serving: &track::Producer,
 		groups: Range<u64>,
 		priority: i8,
-		max_age: std::time::Duration,
+		max_age: Duration,
 	) -> Self {
 		// Before lite-07 the start is the answer, which the publisher gives only once a group in
 		// range can start it, so the range stays open until the start caps it: only upstream
@@ -818,31 +840,14 @@ impl Recovery {
 			.with_ranges(track::Range::span(Some(groups.start), end))
 			.prioritized(priority)
 			.ordered(Order::Ascending);
+		let max = track::max_of(max_age).filter(|_| serve.subscriber.version.has_ranges());
 		let ranges = vec![
-			lite::Range {
-				start: Some(match serve.subscriber.version.has_ranges() {
-					false => lite::Anchor::Absolute(Position::group(groups.start)),
-					true if max_age == std::time::Duration::MAX => {
-						lite::Anchor::Absolute(Position::group(groups.start))
-					}
-					true => lite::Anchor::Joined {
-						at: Position::group(groups.start),
-						max: Some(max_age),
-					},
-				}),
-				end: end.map(|end| lite::Anchor::Absolute(Position::group(end))),
-				..lite::Range::OPEN
-			}
-			.with_policy(lite::Policy {
+			FillAsk::range(Position::group(groups.start), end.map(Position::group), max).with_policy(lite::Policy {
 				priority,
 				order: Order::Ascending,
 			}),
 		];
-		// Only lite-07 carries it.
-		let budget = match serve.subscriber.version.has_ranges() {
-			true => max_age,
-			false => std::time::Duration::MAX,
-		};
+		let budget = track::budget(max);
 		Self::open(serve, serving, groups, subscription, ranges, !one_start, budget)
 	}
 
@@ -868,7 +873,7 @@ impl Recovery {
 				order: Order::Ascending,
 			}),
 		];
-		let budget = std::time::Duration::MAX;
+		let budget = Duration::MAX;
 		Self::open(serve, serving, groups, subscription, ranges, true, budget)
 	}
 
@@ -879,7 +884,7 @@ impl Recovery {
 		subscription: Subscription,
 		ranges: Vec<lite::Range>,
 		capped: bool,
-		budget: std::time::Duration,
+		budget: Duration,
 	) -> Self {
 		let one_shot = serve.subscriber.version.keeps_subscribe_open();
 		let copy = super::Accepted {
