@@ -59,5 +59,4 @@ Public API: none (behavior-only bug fix). Wire: aligns implementation with `draf
 
 ## Related
 
-- [Start live joins with finite max_age at live edge minus max_age over history handlers](/quest/0.22.0/live-join-history-cutoff.md) - computes `live_time` cutoffs for bounded live joins and interacts with which edge bounds `max_age`
 - [Remove wire Min Age, rename subscriber Max Age to Max Delay, and replace Delay with Delivery](/quest/0.23/remove-wire-min-age.md) - renames subscriber `Max Age` to `Max Delay` on `moq-lite-08-wip`
