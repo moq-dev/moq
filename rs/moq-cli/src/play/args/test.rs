@@ -254,3 +254,89 @@ fn output_audio_channels_shape_the_file() {
 		assert!(err.contains("needs --output-audio"), "{err}");
 	}
 }
+
+/// `--decoder` picks the backend the player decodes video with, hardware first by default.
+#[test]
+fn the_decoder_flag_picks_the_backend() {
+	use moq_video::decode::Backend;
+
+	let backend = |flags: &[&str]| {
+		let args = parse(flags);
+		args.validate().unwrap();
+		let pcm = moq_watch::audio::Output::Pcm(Default::default());
+		args.config(moq_video::Output::Cpu, pcm, None).video.backend
+	};
+	assert_eq!(backend(&[]), Backend::Auto);
+	assert_eq!(backend(&["--decoder", "auto"]), Backend::Auto);
+	assert_eq!(backend(&["--decoder", "hardware"]), Backend::Hardware);
+	assert_eq!(backend(&["--decoder", "software"]), Backend::Software);
+	for name in moq_video::decode::NAMES {
+		assert_eq!(backend(&["--decoder", name]), Backend::Named(name.to_string()));
+	}
+}
+
+/// The player skips video it cannot decode while audio plays, so a decoder that can never
+/// open is refused up front.
+#[test]
+fn a_decoder_that_cannot_open_is_refused() {
+	for name in ["", "sofware", "Software", "nvenc"] {
+		let err = parse(&["--decoder", name]).validate().unwrap_err().to_string();
+		assert!(
+			err.contains(&format!("unknown --decoder `{name}`")) && err.contains("kodecs-h264"),
+			"{err}"
+		);
+	}
+
+	for codec in ["h265", "av1"] {
+		let flags = ["--video-codec", codec, "--decoder"];
+		let err = parse(&[&flags[..], &["software"]].concat())
+			.validate()
+			.unwrap_err()
+			.to_string();
+		assert!(err.contains("cannot decode h265 or av1"), "{err}");
+		for decoder in ["auto", "hardware"] {
+			parse(&[&flags[..], &[decoder]].concat()).validate().unwrap();
+		}
+	}
+	parse(&["--video-codec", "h264", "--decoder", "software"])
+		.validate()
+		.unwrap();
+}
+
+/// Software and a named device parse together, whichever way the device was named.
+fn software_allows(device: &[&str], expected: &moq_video::Device) {
+	for decoder in ["software", "kodecs-h264"] {
+		let args = parse(&[&["--decoder", decoder], device].concat());
+		args.validate().unwrap();
+		let pcm = moq_watch::audio::Output::Pcm(Default::default());
+		let config = args.config(moq_video::Output::Cpu, pcm, None);
+		assert_eq!(config.video.backend, crate::decoder(decoder));
+		assert_eq!(&config.video.device, expected);
+	}
+}
+
+/// An exported device must not stop a caller from asking for software, which ignores it.
+#[test]
+fn software_allows_a_render_node() {
+	let device = moq_video::Device::Render("/dev/dri/renderD129".into());
+	if test_env::Env::without(&["MOQ_V4L2_DECODER"])
+		.set("MOQ_VAAPI_DEVICE", "/dev/dri/renderD129")
+		.isolate()
+	{
+		software_allows(&[], &device);
+		software_allows(&["--vaapi-device", "/dev/dri/renderD129"], &device);
+	}
+}
+
+/// As for a render node.
+#[test]
+fn software_allows_a_v4l2_node() {
+	let device = moq_video::Device::Video("/dev/video10".into());
+	if test_env::Env::without(&["MOQ_VAAPI_DEVICE"])
+		.set("MOQ_V4L2_DECODER", "/dev/video10")
+		.isolate()
+	{
+		software_allows(&[], &device);
+		software_allows(&["--v4l2-decoder", "/dev/video10"], &device);
+	}
+}

@@ -72,6 +72,18 @@ fn device(render: &Option<std::path::PathBuf>, video: &Option<std::path::PathBuf
 	}
 }
 
+/// The decoder backend a `--decoder` names.
+fn decoder(name: &str) -> moq_video::decode::Backend {
+	use moq_video::decode::Backend;
+
+	match name {
+		"auto" => Backend::Auto,
+		"hardware" => Backend::Hardware,
+		"software" => Backend::Software,
+		name => Backend::Named(name.to_string()),
+	}
+}
+
 /// Everything needed to build MoQ clients/servers.
 #[derive(Clone)]
 struct Net {

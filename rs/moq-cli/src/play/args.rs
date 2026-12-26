@@ -154,6 +154,14 @@ pub struct Args {
 	#[usage(long, value_enum)]
 	pub output_audio_channels: Option<Channels>,
 
+	/// The video decoder: `auto` (hardware first), `hardware`, `software`, or a
+	/// backend name like `nvdec`, `vaapi`, `openh264`, or `kodecs-h264`.
+	///
+	/// `software` decodes H.264, plus VP8 and VP9 in a build with the `vpx` feature. H.265 and
+	/// AV1 have no software decoder. Software ignores `--vaapi-device` and `--v4l2-decoder`.
+	#[usage(long, default = "auto")]
+	pub decoder: String,
+
 	/// The render node the decoder opens, such as `/dev/dri/renderD129`: VA-API
 	/// opens it, and NVDEC the NVIDIA GPU behind it. Defaults to the first that
 	/// encodes, decodes, and scales. Linux only.
@@ -230,6 +238,7 @@ impl Args {
 		// A renderer refuses a GPU surface it cannot import, so the decoder downloads
 		// those instead, all of them on a device that imports none.
 		config.video.output = output;
+		config.video.backend = crate::decoder(&self.decoder);
 		config.video.device = crate::device(&self.vaapi_device, &self.v4l2_decoder);
 		config.viewers = viewers;
 		config
@@ -256,6 +265,7 @@ impl Args {
 	/// decode, leaving a blank window rather than an error.
 	pub fn validate(&self) -> anyhow::Result<()> {
 		use crate::subscribe::VideoCodecArg;
+		use moq_video::decode::{Backend, NAMES};
 
 		self.select.validate()?;
 		anyhow::ensure!(
@@ -287,6 +297,20 @@ impl Args {
 			cfg!(feature = "vpx") || !matches!(self.select.video_codec, Some(VideoCodecArg::Vp8 | VideoCodecArg::Vp9)),
 			"`play` was built without the `vpx` feature, so it cannot decode vp8 or vp9; pass --video-codec h264, h265, or av1"
 		);
+		// The player skips video it cannot decode while it has audio to play, so a decoder that
+		// can never open is refused here.
+		match crate::decoder(&self.decoder) {
+			Backend::Named(name) => anyhow::ensure!(
+				NAMES.contains(&name.as_str()),
+				"unknown --decoder `{name}`: expected auto, hardware, software, or one of {}",
+				NAMES.join(", ")
+			),
+			Backend::Software => anyhow::ensure!(
+				!matches!(self.select.video_codec, Some(VideoCodecArg::H265 | VideoCodecArg::Av1)),
+				"--decoder software cannot decode h265 or av1, which need hardware"
+			),
+			_ => {}
+		}
 		// The delay is the speaker's ring depth, so a value it cannot hold is
 		// refused here rather than after the pipeline has opened a device.
 		anyhow::ensure!(
