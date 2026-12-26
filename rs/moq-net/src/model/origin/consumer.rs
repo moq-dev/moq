@@ -996,6 +996,9 @@ impl Consumer {
 	/// its tracks end with an error once its routes go. Another route of the same identity,
 	/// or another epoch of it, is not a change.
 	///
+	/// Only this origin's own routes count, so the first broadcast may be a shorter covering
+	/// one if a path learned elsewhere is not installed here yet; see [`request`](Self::request).
+	///
 	/// Pass an owned [`Identity`] to follow only that stream: another one taking over ends
 	/// it, and the identity is handed out again when it serves the path again. Fails with
 	/// `Error::Stream(StreamError::Unauthorized)` when this consumer's scope can never cover the path, and with
@@ -1104,6 +1107,14 @@ impl Consumer {
 	/// A route claims capability, not inventory: resolving a covered path
 	/// succeeds optimistically, and a path that names nothing surfaces as
 	/// `Error::Stream(StreamError::NotFound)` on its tracks instead.
+	///
+	/// Only this origin's own routes count, and a relay's peer may hear a route announced
+	/// just before the relay's origin installs it. A request made in that gap reports
+	/// `Unroutable`, or resolves a broadcast already covering the path from a shorter
+	/// prefix, whose tracks then fail with a final `NotFound`. When the path was learned
+	/// from a peer or another origin, wait for its route on this origin's
+	/// [`routes`](Self::routes) before requesting, using [`with_hidden`](Self::with_hidden)
+	/// if the path is hidden.
 	pub fn request(
 		&self,
 		path: impl TryInto<Path, Error: Into<Error>>,
