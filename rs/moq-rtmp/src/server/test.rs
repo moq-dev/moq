@@ -160,7 +160,14 @@ async fn a_full_table_of_idle_sockets_still_admits_a_publisher() {
 	accept_one(&mut server, None, true).await;
 }
 
-/// Dial `server` over TCP, and TLS when given a connector, and check the request it yields.
+#[tokio::test]
+async fn dual_stack_listener_accepts_an_ipv4_publisher() {
+	kio::clock::host_time();
+	let mut server = Server::bind("[::]:0".parse().unwrap()).await.unwrap();
+	accept_one(&mut server, None, true).await;
+}
+
+/// Dial `server` over IPv4 loopback, and TLS when given a connector, and check the request it yields.
 async fn accept_one(server: &mut Server, tls: Option<&tokio_rustls::TlsConnector>, publish: bool) {
 	async fn client<S: Stream>(stream: S, publish: bool) {
 		match publish {
@@ -172,7 +179,7 @@ async fn accept_one(server: &mut Server, tls: Option<&tokio_rustls::TlsConnector
 		}
 	}
 
-	let addr = server.local_addr().unwrap();
+	let addr = (std::net::Ipv4Addr::LOCALHOST, server.local_addr().unwrap().port());
 	let dial = async {
 		let stream = TcpStream::connect(addr).await.unwrap();
 		match tls {

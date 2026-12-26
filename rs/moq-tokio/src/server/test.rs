@@ -1,4 +1,39 @@
 #[tokio::test]
+async fn dual_stack_stream_listeners_accept_ipv4_peers() {
+	kio::clock::host_time();
+	let wildcard = "[::]:0".parse().unwrap();
+	let mut config = super::Config::default();
+	config.listen.tcp.bind = Some(wildcard);
+	config.websocket = Some(crate::websocket::Listener::bind(wildcard).await.unwrap());
+	let mut listener = config.init_streams().unwrap().listen().await.unwrap();
+	let client = crate::connect::Config::default()
+		.init(Default::default())
+		.unwrap()
+		.with_reconnect(false);
+	for (scheme, addr, transport) in [
+		("tcp", listener.tcp_local_addr().unwrap(), crate::Transport::Tcp),
+		(
+			"ws",
+			listener.websocket_local_addr().unwrap(),
+			crate::Transport::WebSocket,
+		),
+	] {
+		let url: url::Url = format!("{scheme}://127.0.0.1:{}/", addr.port()).parse().unwrap();
+		let dial = async { client.connect(url).await.unwrap() };
+		let accept = async {
+			let request = listener.accept().await.unwrap();
+			assert_eq!(
+				request.link().remote.unwrap().ip().to_canonical(),
+				std::net::Ipv4Addr::LOCALHOST
+			);
+			request.ok().await.unwrap()
+		};
+		let (connection, _session) = tokio::join!(dial, accept);
+		assert_eq!(connection.transport(), Some(transport));
+	}
+}
+
+#[tokio::test]
 async fn tcp_tls_exposes_its_certificate_without_quic() {
 	let mut config = crate::listen::Config::default();
 	config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());

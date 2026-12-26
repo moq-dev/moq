@@ -376,21 +376,9 @@ pub(crate) struct Listener {
 impl Listener {
 	/// Bind a TCP listener to the given address.
 	pub async fn bind(addr: net::SocketAddr) -> Result<Self> {
-		crate::runtime::scope(async move {
-			let listener = tokio::net::TcpListener::bind(addr)
-				.await
-				.map_err(|err| crate::error::bind(addr, err))?;
-			Ok(Self {
-				listener,
-				protocols: Vec::new(),
-				health: crate::accept::Health::new("tcp"),
-				session: crate::qmux_default(),
-				tls: None,
-				serve: None,
-				pre_handshake: crate::source::Limit::pre_handshake(),
-			})
-		})
-		.await
+		let _runtime = crate::runtime::enter();
+		let listener = crate::bind::tcp(addr).map_err(|err| crate::error::bind(addr, err))?;
+		Self::from_std(listener)
 	}
 
 	/// Serve a listening socket the caller bound, such as one taken over from the

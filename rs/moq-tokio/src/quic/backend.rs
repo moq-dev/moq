@@ -1400,7 +1400,7 @@ impl Forwarding {
 		})
 		.map_err(Error::WatchPeers)?;
 
-		let socket = std::net::UdpSocket::bind(config.bind)
+		let socket = crate::bind::udp(crate::bind::Udp::new(config.bind))
 			.map_err(|err| Error::BindForward(crate::error::bind(config.bind, err)))?;
 		let forward = driver::forward::Forward::new(socket, &id.0, peers, key, max_udp_payload_size)
 			.map_err(Error::BindForward)?;

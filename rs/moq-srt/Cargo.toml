@@ -38,6 +38,7 @@ kodecs-srt = { workspace = true }
 # The token bucket each capped connection draws its media from.
 kongest = { workspace = true }
 kuic = { workspace = true, optional = true }
+kuic-sock = { workspace = true }
 moq-mux = { workspace = true, features = ["async"] }
 moq-net = { workspace = true, features = ["async"] }
 # The SRT share of a port demuxed beside QUIC, which `Server::feed` serves.

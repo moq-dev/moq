@@ -303,7 +303,7 @@ pub struct Server {
 impl Server {
 	/// Bind an RTMP listener on `addr` (RTMP's well-known port is 1935).
 	pub async fn bind(addr: SocketAddr) -> Result<Self> {
-		let listener = TcpListener::bind(addr).await?;
+		let listener = TcpListener::from_std(kuic_sock::bind::tcp(addr)?)?;
 
 		Ok(Self {
 			listener,

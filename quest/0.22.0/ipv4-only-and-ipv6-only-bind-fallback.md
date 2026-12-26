@@ -37,5 +37,4 @@ Public API: none (behavior improvement for default binds and resolution). Wire: 
 
 ## Related
 
-- [Route all TCP and UDP listeners through kuic_sock::bind for Windows dual-stack parity](/quest/0.22.0/unify-dual-stack-socket-binds.md) - unifies remaining raw listeners onto `kuic_sock::bind`
 - [Harden Windows UDP offloads, DF fallback, and malformed-packet handling in kuic-sock](/quest/0.22.0/kuic-sock-windows-udp-hardening.md) - companion `kuic-sock` Windows fixes

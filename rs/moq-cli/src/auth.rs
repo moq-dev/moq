@@ -888,13 +888,10 @@ impl Serve {
 		let auth = async {
 			match listen {
 				Listen::Tcp(addr) => {
-					let listener = tokio::net::TcpListener::bind(addr)
-						.await
-						.with_context(|| format!("failed to bind {addr}"))?;
+					let listener = moq_tokio::bind::tcp(addr).with_context(|| format!("failed to bind {addr}"))?;
 					// Log the bound address, so `--listen 127.0.0.1:0` reports the port the OS picked.
 					let addr = listener.local_addr().context("failed to read the bound address")?;
 					tracing::info!(%addr, "auth server listening");
-					let listener = listener.into_std().context("failed to serve the auth listener")?;
 					// A relay sends every client's admission from its own address.
 					moq_relay::listener::Server::tcp(listener)
 						.without_source_limit()

@@ -822,17 +822,14 @@ impl Listener {
 	/// Bind a listener to the given address, accepting the versions of the [`crate::Server`]
 	/// it joins, or every default moq ALPN on its own.
 	pub async fn bind(addr: net::SocketAddr) -> Result<Self> {
-		crate::runtime::scope(async move {
-			let listener = tokio::net::TcpListener::bind(addr).await?;
-			Ok(Self {
-				listener,
-				protocols: None,
-				health: crate::accept::Health::new("websocket"),
-				session: crate::qmux_default(),
-				pre_handshake: crate::source::Limit::pre_handshake(),
-			})
+		let _runtime = crate::runtime::enter();
+		Ok(Self {
+			listener: tokio::net::TcpListener::from_std(crate::bind::tcp(addr)?)?,
+			protocols: None,
+			health: crate::accept::Health::new("websocket"),
+			session: crate::qmux_default(),
+			pre_handshake: crate::source::Limit::pre_handshake(),
 		})
-		.await
 	}
 
 	/// Accept only the given moq ALPNs, in preference order.

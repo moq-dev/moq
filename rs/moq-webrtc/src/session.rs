@@ -1067,12 +1067,12 @@ pub async fn bind_udp(policy: kuic_sock::DialPolicy) -> Result<crate::ice::Socke
 }
 
 /// Windows reports an ICMP port unreachable (`WSAECONNRESET`) or TTL expired
-/// (`WSAENETRESET`) on an unconnected UDP socket at its next receive, which would end
-/// the session over one ICE check to a dead or looping candidate. Other platforms
+/// (`WSAENETRESET`) on an unconnected UDP socket at its next receive. A single ICE
+/// check to a dead candidate would end a client session or disrupt the shared mux. Other platforms
 /// report them only when asked (`IP_RECVERR` on Linux), so there a receive error is
 /// the socket failing.
 #[cfg(windows)]
-fn ignore_icmp_unreachable(udp: &UdpSocket) -> std::io::Result<()> {
+pub(crate) fn ignore_icmp_unreachable(udp: &UdpSocket) -> std::io::Result<()> {
 	use std::os::windows::io::AsRawSocket;
 	use windows_sys::Win32::Networking::WinSock::{SIO_UDP_CONNRESET, SIO_UDP_NETRESET, SOCKET_ERROR, WSAIoctl};
 

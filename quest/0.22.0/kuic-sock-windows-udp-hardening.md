@@ -38,4 +38,3 @@ Public API: none (`UdpSocketState` methods keep identical signatures). Wire: non
 ## Related
 
 - [kuic's ACK Delay counts from a GRO batch's arrival for every segment](/quest/0.23/kuic-gro-arrival.md) - GRO arrival timestamping across drivers
-- [Route all TCP and UDP listeners through kuic_sock::bind for Windows dual-stack parity](/quest/0.22.0/unify-dual-stack-socket-binds.md) - companion Windows socket bind fixes
