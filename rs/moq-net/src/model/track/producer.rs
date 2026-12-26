@@ -2946,9 +2946,9 @@ impl TrackWeak {
 		})
 	}
 
-	/// Arm `waiter` for the next change to the readers' aggregate demand.
+	/// Arm `waiter` for the next change to any reader's demand.
 	pub(in super::super) fn watch_subscription(&self, waiter: &kio::Waiter) {
-		self.state.subscriptions().0.lock().watch(waiter);
+		self.state.subscriptions().0.lock().watch_readers(waiter);
 	}
 
 	/// The readers' aggregate demand and contribution count, or `None` without one.

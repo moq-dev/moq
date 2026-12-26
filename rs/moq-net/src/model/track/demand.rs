@@ -123,6 +123,8 @@ pub(super) struct Subscriptions {
 	/// Bumped whenever [`Self::waiters`] are woken, so unchanged polls skip [`Self::combined`].
 	revision: u64,
 	waiters: kio::WaiterList,
+	/// A front follows each reader's contribution, even when another reader covers it.
+	watching_readers: bool,
 	/// [`super::Refreshing`] callers, woken when their request is sent or ends.
 	callers: kio::WaiterList,
 	/// The track's cache account, told the most urgent priority so its session sheds live
@@ -212,6 +214,7 @@ type Placed = (u64, Option<u64>, Policy);
 impl Subscriptions {
 	/// Take every waiter waiting on demand changes and advance the revision.
 	fn wake(&mut self) -> kio::WaiterList {
+		self.watching_readers = false;
 		self.revision = self.revision.wrapping_add(1);
 		self.waiters.take()
 	}
@@ -471,6 +474,12 @@ impl Subscriptions {
 		waiter.register(&mut self.waiters);
 	}
 
+	/// Arm a front for each reader's change, even when the aggregate demand stays the same.
+	pub(super) fn watch_readers(&mut self, waiter: &kio::Waiter) {
+		self.watching_readers = true;
+		self.watch(waiter);
+	}
+
 	/// Ask for a group past every key written, taking effect at `at`, as a request nobody
 	/// withdraws. Requests while one is pending coalesce into it, the earliest taking effect.
 	pub(super) fn refresh(&mut self, at: crate::clock::Instant) -> kio::WaiterList {
@@ -556,7 +565,7 @@ impl Subscriptions {
 		[callers, self.wake()]
 	}
 
-	/// Mutate counts under one lock, taking wakes only when the aggregate changes.
+	/// Mutate counts under one lock, taking wakes when the aggregate or a watched reader changes.
 	///
 	/// `moved` is the ranges `old` holds and `new` doesn't, then those `new` holds and `old`
 	/// doesn't, so the lock every subscriber shares is held for what changed alone.
@@ -615,7 +624,7 @@ impl Subscriptions {
 		{
 			account.set_subscriber(priority);
 		}
-		if reshaped || self.scalars() != prev {
+		if self.watching_readers || reshaped || self.scalars() != prev {
 			self.wake()
 		} else {
 			Default::default()

@@ -6466,6 +6466,26 @@ fn a_held_subscription_follows_its_readers_terms_edit_by_edit() {
 	assert_eq!(asked.ranges().map(|(key, _)| key).collect::<Vec<_>>(), [0]);
 }
 
+/// A routed front follows each reader separately, so a reader leaving wakes it even when
+/// another reader still covers the same aggregate range.
+#[test]
+fn a_routed_demand_wakes_when_a_covered_reader_leaves() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let source = copy();
+	routes.serve(source.consume());
+	let _first = subscribe(&logical, HOUR);
+	let weak = logical.weak();
+	let wake = Arc::new(Wake::default());
+	let waiter = kio::Waiter::new(wake.clone().into());
+	weak.watch_subscription(&waiter);
+	let second = subscribe(&logical, HOUR);
+	assert!(wake.0.swap(false, std::sync::atomic::Ordering::Relaxed));
+	weak.watch_subscription(&waiter);
+	drop(second);
+	assert!(wake.0.load(std::sync::atomic::Ordering::Relaxed));
+}
+
 /// A held subscription following its readers' demand asks, edit by edit, for the ranges
 /// the whole fold does, as readers edit their ranges, arrive, and leave, and keeps an
 /// entry only for each reader still here.
