@@ -3,7 +3,7 @@
 ## Goal
 
 Keep concurrent cold `moq-hls::Server` lookups from duplicating upstream work, and
-keep each rendition's retained group index sized to the media it can fetch. Coalesce
+keep each rendition's grid `Groups::starts` index sized to the media it can fetch. Coalesce
 one cold resolve per path with a shared in-flight future whose ownership survives the
 first handler, cancel it only after the last waiter drops, and give every waiter its
 own lease. Size each `grid::Grid`'s listed groups from that rendition's
@@ -31,7 +31,9 @@ taken or dropped its own lease, and perform that handoff plus pending-entry remo
 under the `broadcasts` lock. Remove a pending entry only when its `Arc` still
 matches the map entry, so a late drop cannot delete a newer resolve for the same
 path. Keep one `RESOLVE_TIMEOUT` deadline owned by the shared resolve, so late
-joiners inherit the remaining time. Do not add a capacity outcome, HTTP `503`, a
+joiners inherit the remaining time. An unsettled existing `Followed` supplies its
+own lingering lease while the shared resolve runs, preserving the existing fallback
+when resolution fails. Do not add a capacity outcome, HTTP `503`, a
 `no-store` capacity refusal, or a change to `Server::broadcaster`'s `Option`
 semantics.
 
