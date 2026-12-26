@@ -4315,6 +4315,7 @@ dependencies = [
  "moq-net",
  "pollster",
  "proptest",
+ "qmux 0.8.3",
  "rand 0.10.5",
  "rangemap",
  "serde",

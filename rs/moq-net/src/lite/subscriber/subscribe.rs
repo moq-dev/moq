@@ -1054,7 +1054,7 @@ impl TrackServe {
 					} else if active.stream.writer.is_flushed() {
 						// A FIN would cut short an update still waiting on credit: dropping the
 						// stream resets it instead.
-						let _ = active.stream.writer.finish();
+						let _ = active.stream.writer.finish_and_release();
 					}
 					tracing::debug!(track = %self.name, "subscribe canceled (idle)");
 				}

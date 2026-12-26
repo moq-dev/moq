@@ -986,7 +986,7 @@ impl SendSetup {
 				// a protocol violation the peer closes over.
 				SetupSend::Hold { writer, untriggered } => {
 					if self.session.poll_closed(waiter).is_ready() {
-						writer.finish().ok();
+						writer.finish_and_release().ok();
 						return Poll::Ready(Ok(()));
 					}
 					if writer.poll_closed(waiter).is_ready() {
@@ -1032,7 +1032,7 @@ impl SendSetup {
 				}
 				SetupSend::Linger(writer) => {
 					if self.session.poll_closed(waiter).is_ready() {
-						writer.finish().ok();
+						writer.finish_and_release().ok();
 						return Poll::Ready(Ok(()));
 					}
 					if writer.poll_closed(waiter).is_ready() {

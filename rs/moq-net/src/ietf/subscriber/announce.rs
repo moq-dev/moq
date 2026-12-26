@@ -1018,19 +1018,14 @@ impl Subscriber {
 		tracing::debug!(%prefix, "unsubscribe_namespace");
 
 		// A FIN behind a renewal still buffered would cut it short, so that resets instead.
-		let writer = match super::request_stream::fin_cancels(self.version) && writer.is_flushed() {
+		match super::request_stream::fin_cancels(self.version) && writer.is_flushed() {
 			true => {
-				let _ = writer.finish();
-				Some(writer)
+				let _ = writer.finish_and_release();
 			}
-			false => {
-				writer.abort(&Error::Stream(crate::StreamError::Cancel));
-				None
-			}
-		};
+			false => writer.abort(&Error::Stream(crate::StreamError::Cancel)),
+		}
 		Some(Unsubscribe {
 			session: self.session.clone(),
-			_writer: writer,
 			reader,
 			messages,
 			// A peer still streaming entries must not hold the session's other tasks.
@@ -1202,6 +1197,10 @@ pub(super) struct NamespaceSubscription {
 	state: NamespaceSubscriptionState,
 }
 
+#[expect(
+	clippy::large_enum_variant,
+	reason = "state machine storage keeps its working state inline"
+)]
 pub(super) enum NamespaceSubscriptionState {
 	/// Sending the request and reading what it reports.
 	Running {
@@ -1318,8 +1317,6 @@ impl NamespaceSubscription {
 /// A request the session ended, read until the peer closes its half or the session ends.
 pub(super) struct Unsubscribe {
 	pub(in crate::ietf::subscriber) session: Transport,
-	/// Kept until then, since dropping a finished writer resets it.
-	pub(in crate::ietf::subscriber) _writer: Option<Writer<crate::transport::boxed::SendStream, Version>>,
 	pub(in crate::ietf::subscriber) reader: Reader<crate::transport::boxed::RecvStream, Version>,
 	pub(in crate::ietf::subscriber) messages: super::request_stream::Messages,
 	pub(in crate::ietf::subscriber) budget: kio::coop::Budget,

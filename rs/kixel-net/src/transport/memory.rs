@@ -67,7 +67,8 @@ pub struct Config {
 	/// without limit.
 	pub max_concurrent_bi_streams: Option<usize>,
 	/// How long each stream message, finish, and reset takes to reach its reader, on the ambient
-	/// clock. Zero delivers at once.
+	/// clock. Zero delivers at once, so a reset never replaces a finish: a test for one that does
+	/// needs latency.
 	pub latency: Duration,
 }
 
@@ -188,7 +189,7 @@ impl Conn {
 			close: self.close.clone(),
 			buffer: self.config.stream_buffer,
 			latency: self.config.latency,
-			done: false,
+			state: SendState::Open,
 			credit: send,
 		};
 		let reader = poll::Buffered::new(Chunks {
@@ -507,7 +508,8 @@ struct Channel {
 	/// How the channel closed, once it has.
 	end: Option<End>,
 	/// When a finish reaches the reader under [`Config::latency`], until the reader
-	/// takes it: the writer counts it acknowledged only then.
+	/// takes it, when [`poll_closed`](poll::SendStream::poll_closed) counts it acknowledged.
+	/// A reset replaces it only until it lands.
 	finished: Option<kio::clock::Instant>,
 }
 
@@ -562,7 +564,8 @@ impl Channel {
 	/// unless a stop already said the reader reads no more. An earlier end stands, unless it
 	/// was a finish the reader has not fully read.
 	fn abort(&mut self, offset: u64, end: End) {
-		if self.end.is_none() || !self.messages.is_empty() {
+		if self.end.is_none() || !self.messages.is_empty() || (matches!(end, End::Reset(..)) && self.finished.is_some())
+		{
 			self.end = Some(end);
 		}
 		let mut keep = match self.end {
@@ -617,10 +620,18 @@ pub struct SendStream {
 	buffer: usize,
 	/// See [`Config::latency`].
 	latency: Duration,
-	/// This side finished or reset the stream.
-	done: bool,
+	state: SendState,
 	/// The credit of a bidi stream the peer opened, held until this side is done.
 	credit: Option<Credit>,
+}
+
+/// How this side ended a [`SendStream`].
+enum SendState {
+	Open,
+	/// Finished, which a reset still replaces while the finish is in flight.
+	Finished,
+	/// Reset, or finished past replacing.
+	Closed,
 }
 
 impl poll::SendStream for SendStream {
@@ -658,7 +669,7 @@ impl poll::SendStream for SendStream {
 
 	/// Queue whole chunks while the channel has room, waiting when it starts full.
 	fn poll_write_buf<B: Buf>(&mut self, waiter: &kio::Waiter, buf: &mut B) -> Poll<Result<usize, Error>> {
-		if self.done {
+		if !matches!(self.state, SendState::Open) {
 			return Poll::Ready(Err(Error::Closed));
 		}
 		if !buf.has_remaining() {
@@ -709,7 +720,7 @@ impl poll::SendStream for SendStream {
 	}
 
 	fn finish(&mut self) -> Result<(), Error> {
-		if self.done {
+		if !matches!(self.state, SendState::Open) {
 			return Err(Error::Closed);
 		}
 		if let Some(err) = closed(&self.close) {
@@ -722,7 +733,7 @@ impl poll::SendStream for SendStream {
 		channel.end = Some(End::Fin);
 		channel.finished = landing(self.latency);
 		drop(channel);
-		self.done = true;
+		self.state = SendState::Finished;
 		self.credit = None;
 		Ok(())
 	}
@@ -732,13 +743,19 @@ impl poll::SendStream for SendStream {
 	}
 
 	fn reset_at(&mut self, offset: &u64, code: u32) {
-		if std::mem::replace(&mut self.done, true) {
+		if matches!(self.state, SendState::Closed) {
 			return;
 		}
 		// A closed session leaves its streams as they were, so the peer drains them. The
 		// close is checked under the channel lock so a concurrent close can't land between.
 		let mut channel = self.channel.lock();
-		if closed(&self.close).is_none() {
+		// A real transport acknowledges what arrives, read or not, so a reset replaces a finish
+		// only until it lands.
+		let landed = match std::mem::replace(&mut self.state, SendState::Closed) {
+			SendState::Finished => channel.finished.is_none_or(|lands| lands <= kio::clock::now()),
+			_ => false,
+		};
+		if !landed && closed(&self.close).is_none() {
 			channel.abort(*offset, End::Reset(code, landing(self.latency)));
 		}
 		drop(channel);
@@ -761,7 +778,9 @@ impl poll::SendStream for SendStream {
 impl Drop for SendStream {
 	/// Reset rather than finish, so a writer that went away is never read as complete.
 	fn drop(&mut self) {
-		poll::SendStream::reset(self, 0);
+		if matches!(self.state, SendState::Open) {
+			poll::SendStream::reset(self, 0);
+		}
 	}
 }
 
