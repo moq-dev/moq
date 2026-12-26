@@ -136,8 +136,7 @@ git grep --untracked -nE '(^|[^[:alnum:]_])(set_var|remove_var)[[:space:]]*\(' -
 				if strict {
 					lint(r#"python3 sh/rs/c_char.py "$@""#);
 				}
-				// The unifier uses its dependencies only for Cargo feature resolution.
-				lint("cargo shear --deny-warnings --exclude workspace-features");
+				lint("cargo shear --deny-warnings");
 				lint("bash sh/rs/sort.sh --check");
 				if strict
 					|| touches(&[

@@ -101,7 +101,7 @@ jobs:
             -e /demo/carla/bridge/target -e /demo/relay-free/target -e /target
           # Rustdoc bypasses mbx and rewrites shared trait.impl, type.impl,
           # and search-index JS in place. Cancellation can leave them truncated.
-          rm -rf target/doc demo/carla/bridge/target/doc demo/relay-free/target/doc
+          rm -rf target/doc target/check-doc/doc demo/carla/bridge/target/doc demo/relay-free/target/doc
 
       # The group's or candidate's base: the diff `main`'s dispatcher selects
       # from, as the host gate passed its own BASE, and the JS API baseline on

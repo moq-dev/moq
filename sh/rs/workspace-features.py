@@ -87,7 +87,8 @@ def render():
 
     linux, members = resolve(packages, "aarch64-unknown-linux-gnu")
     other, portable = resolve(packages, "aarch64-apple-darwin")
-    lines = [MARKER, "[dependencies]"]
+    ignored = sorted(other.keys() | linux.keys())
+    lines = [MARKER, "[package.metadata.cargo-shear]", f"ignored = {json.dumps(ignored)}", "", "[dependencies]"]
     for name, features in sorted(other.items()):
         lines.append(dependency(name, features))
     lines += ["", """[target.'cfg(target_os = "linux")'.dependencies]"""]
