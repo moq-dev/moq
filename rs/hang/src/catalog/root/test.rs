@@ -89,21 +89,6 @@ fn shared_parity_fixtures() {
 	assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// The rendition count is the publisher's to choose: a catalog listing many is accepted.
-#[test]
-fn many_renditions_are_accepted() {
-	let mut catalog = Catalog::<()>::default();
-	for i in 0..1000 {
-		catalog
-			.audio
-			.renditions
-			.insert(format!("audio{i}"), AudioConfig::new(Opus, 48_000, 2));
-	}
-	catalog.check_renditions().unwrap();
-	let decoded = Catalog::<()>::from_str(&catalog.to_json().unwrap()).unwrap();
-	assert_eq!(decoded.audio.renditions.len(), 1000);
-}
-
 #[test]
 fn track_name_defaults_to_the_id() {
 	use crate::catalog::Reference;

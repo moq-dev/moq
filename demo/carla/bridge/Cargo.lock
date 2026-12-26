@@ -554,6 +554,7 @@ dependencies = [
  "serde_json",
  "serde_with",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]

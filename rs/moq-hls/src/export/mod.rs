@@ -40,6 +40,7 @@ mod archive_tests;
 pub(crate) mod driver;
 mod grid;
 pub(crate) mod include;
+pub(crate) mod limit;
 pub mod master;
 mod mpd;
 mod playlist;
@@ -570,34 +571,61 @@ impl Broadcaster {
 
 	/// The variants [`master_playlist`](Self::master_playlist) lists and their sources.
 	pub(crate) fn variants(&self, query: Option<&str>) -> (Vec<master::VideoVariant>, Vec<master::LiveAudio>, Sources) {
+		let own = self
+			.renditions
+			.snapshot()
+			.into_iter()
+			.filter(|rendition| rendition.is_enabled() && rendition.is_advertised());
+		let included = (self.include.iter()).flat_map(|include| include.listed());
+		let listed = (own.map(|rendition| (rendition, None))).chain(included.map(|(r, at)| (r, Some(at))));
+
 		let mut sources = Sources([Source::new(self.broadcast.info())].into());
 		let mut video = Vec::new();
 		let mut audio = Vec::new();
-		for rendition in self.renditions.snapshot() {
-			if !rendition.is_enabled() || !rendition.is_advertised() {
+		// Rendering applies the exact limit. This one keeps the entries that can't fit from being built.
+		let mut room = [limit::Room::new(limit::MASTER), limit::Room::new(limit::MASTER / 2)];
+		for (rendition, at) in listed {
+			let at = at.as_deref();
+			let least = rendition.name.len() + at.map_or(0, |at| at.id.len()) + query.map_or(0, str::len);
+			let [videos, audios] = &mut room;
+			let room = match rendition.kind {
+				Kind::Video => videos,
+				Kind::Audio => audios,
+			};
+			if !room.take(least) {
 				continue;
 			}
 			rendition.add_sources(&mut sources);
+			let uri = self.uri(&rendition, at, query);
 			match rendition.kind {
 				Kind::Video => video.push(master::VideoVariant {
-					uri: master::rendition_uri(&self.token, Kind::Video, &rendition.name, query),
+					uri,
 					bandwidth: rendition.bandwidth(),
 					width: rendition.width,
 					height: rendition.height,
 					codec: rendition.codec.clone(),
 				}),
-				Kind::Audio => audio.push(rendition.audio_variant(
-					master::rendition_uri(&self.token, Kind::Audio, &rendition.name, query),
-					None,
-				)),
+				Kind::Audio => audio.push(rendition.audio_variant(uri, at.map(|at| &*at.id))),
 			}
 		}
-		if let Some(include) = &self.include {
-			let (extra_video, extra_audio) = include.variants(&self.token, query, &mut sources);
-			video.extend(extra_video);
-			audio.extend(extra_audio);
+		for room in room {
+			room.warn("master");
 		}
 		(video, audio, sources)
+	}
+
+	/// How many broadcasts its includes hold.
+	#[cfg(all(test, feature = "server"))]
+	pub(crate) fn included(&self) -> usize {
+		self.include.as_ref().map_or(0, include::Producer::held)
+	}
+
+	/// A rendition's media playlist, relative to the master.
+	fn uri(&self, rendition: &Rendition, at: Option<&Include>, query: Option<&str>) -> String {
+		match at {
+			Some(at) => master::include_uri(&self.token, at, rendition, query),
+			None => master::rendition_uri(&self.token, rendition.kind, &rendition.name, query),
+		}
 	}
 
 	/// The include rendition `at` names, once the catalog is read.
@@ -775,9 +803,38 @@ enum Role {
 	/// A broadcast included in a root broadcast. Its renditions take the root catalog's
 	/// `sync`, so they share the root's timeline and grid whatever the include declares.
 	Include {
-		root: kio::Consumer<hang::catalog::Timeline>,
+		root: kio::Consumer<include::Root>,
 		grid: Grid,
 	},
+}
+
+impl Role {
+	/// The sections of `catalog` this role serves and what they cost, or just the cost of an include
+	/// over its share.
+	fn admit(
+		&self,
+		path: &moq_net::Path,
+		catalog: catalog::hang::Catalog,
+	) -> Result<(catalog::hang::Catalog, limit::Cost), limit::Cost> {
+		let Self::Include { root, .. } = self else {
+			return Ok((catalog, limit::Cost::default()));
+		};
+		// The catalog is kept to sync again, so without what HLS never reads.
+		let mut kept = catalog::hang::Catalog::default();
+		kept.video = catalog.video;
+		kept.audio = catalog.audio;
+		let (cost, share) = (limit::Cost::new(&kept), root.read().share);
+		if !cost.fits(share) {
+			tracing::warn!(
+				%path,
+				?cost,
+				?share,
+				"included catalog is over its share of the broadcast's limit; leaving it out"
+			);
+			return Err(cost);
+		}
+		Ok((kept, cost))
+	}
 }
 
 /// The join interval a root broadcast and its includes number segments on (see
@@ -863,9 +920,16 @@ enum Watch {
 	Backoff(kio::clock::Sleep),
 	Reading {
 		consumer: catalog::Consumer<()>,
-		/// An include's latest catalog, re-synced when the root's media changes.
-		latest: Option<catalog::hang::Catalog>,
+		/// What an include last read, checked again when the root changes.
+		latest: Option<Latest>,
 	},
+}
+
+/// An include's latest catalog.
+enum Latest {
+	Listed(Box<catalog::hang::Catalog>, limit::Cost),
+	/// Over its share, so not held: read again once this fits.
+	LeftOut(hang::catalog::Timeline, limit::Cost),
 }
 
 impl WatchCatalog {
@@ -898,27 +962,42 @@ impl WatchCatalog {
 
 	/// The next catalog to sync, `Ok(None)` once the stream ends cleanly.
 	fn poll_catalog(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<catalog::hang::Catalog>>> {
-		let Watch::Reading { consumer, latest } = &mut self.state else {
+		let Watch::Reading { consumer, .. } = &mut self.state else {
 			unreachable!("reading the catalog");
 		};
-		if let Poll::Ready(next) = consumer.poll_next(waiter) {
-			return Poll::Ready(next.map(|next| next.map(|timed| timed.value)).map_err(|err| {
+		consumer.poll_next(waiter).map(|next| {
+			next.map(|next| next.map(|timed| timed.value)).map_err(|err| {
 				tracing::warn!(%err, "broadcast catalog stream ended with error");
 				err.into()
-			}));
+			})
+		})
+	}
+
+	/// Ready with an include's latest catalog once the root changes what to do with it.
+	fn poll_root(&mut self, waiter: &kio::Waiter) -> Poll<Latest> {
+		let (Role::Include { root, .. }, Watch::Reading { latest, .. }) = (&self.role, &mut self.state) else {
+			return Poll::Pending;
+		};
+		let Some(current) = latest else { return Poll::Pending };
+		let changed = root.poll(waiter, |root| {
+			let changed = match &*current {
+				Latest::Listed(catalog, cost) => root.sync != catalog.sync || !cost.fits(root.share),
+				Latest::LeftOut(sync, cost) => root.sync != *sync || cost.fits(root.share),
+			};
+			if changed { Poll::Ready(()) } else { Poll::Pending }
+		});
+		match changed {
+			Poll::Ready(Ok(())) => Poll::Ready(latest.take().expect("checked above")),
+			_ => Poll::Pending,
 		}
-		if let (Role::Include { root, .. }, Some(catalog)) = (&self.role, &latest)
-			&& let Poll::Ready(Ok(())) = root.poll(waiter, |sync| match **sync != catalog.sync {
-				true => Poll::Ready(()),
-				false => Poll::Pending,
-			}) {
-			return Poll::Ready(Ok(latest.take()));
-		}
-		Poll::Pending
 	}
 
 	/// Reconcile the renditions with `catalog`.
-	fn sync(&mut self, mut catalog: catalog::hang::Catalog) {
+	fn sync(&mut self, catalog: catalog::hang::Catalog) {
+		let (mut catalog, cost) = match self.role.admit(&self.broadcast.info().path, catalog) {
+			Ok(admitted) => admitted,
+			Err(cost) => return self.leave_out(cost),
+		};
 		let grid = match &self.role {
 			Role::Root { include, grid } => {
 				catalog.sync.interval = grid.resolve(catalog.sync.interval);
@@ -928,7 +1007,7 @@ impl WatchCatalog {
 				grid
 			}
 			Role::Include { root, grid } => {
-				catalog.sync = *root.read();
+				catalog.sync = root.read().sync;
 				grid
 			}
 		};
@@ -938,7 +1017,29 @@ impl WatchCatalog {
 			grid.numbered(catalog.sync.interval);
 		}
 		if let (Role::Include { .. }, Watch::Reading { latest, .. }) = (&self.role, &mut self.state) {
-			*latest = Some(catalog);
+			*latest = Some(Latest::Listed(Box::new(catalog), cost));
+		}
+	}
+
+	/// Whether an include of `cost` is within its share now.
+	fn fits(&self, cost: limit::Cost) -> bool {
+		match &self.role {
+			Role::Root { .. } => true,
+			Role::Include { root, .. } => cost.fits(root.read().share),
+		}
+	}
+
+	/// List nothing of an include that costs more than its share. It has settled all the same, so no
+	/// master waits for it.
+	fn leave_out(&mut self, cost: limit::Cost) {
+		let Role::Include { root, .. } = &self.role else { return };
+		let mut empty = catalog::hang::Catalog::default();
+		empty.sync = root.read().sync;
+		self.renditions.sync(&self.source, &empty);
+		// Not kept for an ended broadcast to list again either.
+		self.renditions.clear();
+		if let Watch::Reading { latest, .. } = &mut self.state {
+			*latest = Some(Latest::LeftOut(empty.sync, cost));
 		}
 	}
 
@@ -984,17 +1085,36 @@ impl kio::Task for WatchCatalog {
 					ready!(waiter.poll_future(std::pin::Pin::new(sleep)));
 					self.state = Watch::Subscribing(catalog::Subscribing::new(&self.broadcast, self.format));
 				}
-				Watch::Reading { .. } => match ready!(self.poll_catalog(waiter)) {
-					Ok(Some(catalog)) => self.sync(catalog),
-					Ok(None) => {
-						self.finish(Ok(()));
-						return Poll::Ready(());
+				Watch::Reading { latest, .. } => {
+					let left_out = matches!(latest, Some(Latest::LeftOut(..)));
+					let next = match self.poll_catalog(waiter) {
+						// One left out may still fit later, when its catalog is read again.
+						Poll::Ready(Ok(None)) if left_out => Poll::Pending,
+						next => next,
+					};
+					let Poll::Ready(next) = next else {
+						match ready!(self.poll_root(waiter)) {
+							Latest::Listed(catalog, _) => self.sync(*catalog),
+							Latest::LeftOut(_, cost) if self.fits(cost) => {
+								self.state =
+									Watch::Subscribing(catalog::Subscribing::new(&self.broadcast, self.format));
+							}
+							Latest::LeftOut(_, cost) => self.leave_out(cost),
+						}
+						continue;
+					};
+					match next {
+						Ok(Some(catalog)) => self.sync(catalog),
+						Ok(None) => {
+							self.finish(Ok(()));
+							return Poll::Ready(());
+						}
+						Err(err) => {
+							self.finish(Err(err));
+							return Poll::Ready(());
+						}
 					}
-					Err(err) => {
-						self.finish(Err(err));
-						return Poll::Ready(());
-					}
-				},
+				}
 			}
 		}
 	}

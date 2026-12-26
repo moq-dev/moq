@@ -820,10 +820,14 @@ impl Publish {
 	/// and MSF root names, including retired sections. Republishes the catalog automatically.
 	pub fn catalog_section_set(&mut self, broadcast: Id, name: &str, value: serde_json::Value) -> Result<(), Error> {
 		let catalog = self.catalog(broadcast)?;
-		let mut guard = catalog.modify(None)?;
-		guard.set_section(name.to_string(), value)?;
-		guard.commit()?;
-		Ok(())
+		// A reserved name is refused before the edit, which would publish the catalog as it was.
+		hang::catalog::Extra::default()
+			.set(name, serde_json::Value::Null)
+			.map_err(moq_mux::Error::from)?;
+		// An edit refused for its size is undone, so it can't hold up the renditions written after it.
+		let mut set = Ok(());
+		catalog.mutate(|catalog| set = catalog.ext.set(name, value), None)?;
+		Ok(set.map_err(moq_mux::Error::from)?)
 	}
 
 	/// Remove a top-level application catalog section by name.
@@ -1842,7 +1846,14 @@ mod children_tests {
 		for _ in 0..200 {
 			deep = serde_json::Value::Array(vec![deep]);
 		}
-		state.publish.catalog_section_set(broadcast, "deep", deep).unwrap_err();
+		let refused = state.publish.catalog_section_set(broadcast, "video", deep.clone());
+		assert!(matches!(
+			refused,
+			Err(Error::Mux(moq_mux::Error::Hang(hang::Error::ReservedSection(_))))
+		));
+		let mut guard = state.publish.catalog(broadcast).unwrap().modify(None).unwrap();
+		guard.set_section("deep", deep).unwrap();
+		guard.commit().unwrap_err();
 
 		state.publish_close(broadcast).unwrap().run().unwrap_err();
 		let read = kio::clock::timeout(TIMEOUT, reader.recv_group()).await;

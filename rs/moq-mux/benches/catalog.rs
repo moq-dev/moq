@@ -208,7 +208,7 @@ mod catalog_estimate_fanout {
 }
 
 /// Declared tracks on an importer that ends before configuring any.
-const UNRESOLVED: [usize; 3] = [1, 64, 1024];
+const UNRESOLVED: [usize; 3] = [1, 64, 256];
 
 struct Unresolved {
 	_broadcast: moq_net::broadcast::Producer,

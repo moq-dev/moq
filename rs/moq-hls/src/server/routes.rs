@@ -13,7 +13,7 @@ use axum::routing::get;
 use bytes::Bytes;
 
 use super::{Server, Unserved, Visit};
-use crate::export::{Broadcaster, Cutting, Kind, Rendition, Resource, Route, Sources, segments};
+use crate::export::{Broadcaster, Cutting, Kind, Rendition, Resource, Route, Sources, limit, segments};
 
 const M3U8: &str = "application/vnd.apple.mpegurl";
 const MPD: &str = "application/dash+xml";
@@ -98,12 +98,23 @@ impl Server {
 	/// answer `public` for the playlist window; an embedder whose cache keys differ restamps
 	/// `Cache-Control`.
 	///
+	/// A master lists at most 8 MiB, leaving out renditions past that. A playlist or manifest asked for
+	/// with a query over 8,000 bytes answers 414.
+	///
 	/// A segment still open streams its parts as they are cut, and a [`Range`](super::Range) of
 	/// it waits for the parts holding those bytes (see [`Rendition::parts`]). A segment cut short
 	/// or gone mid-stream aborts its body rather than ending it early.
 	pub async fn respond(&self, route: &Route, request: Request<'_>) -> Response {
 		let broadcast = route.broadcast.as_str();
 		let Request { query, live, range } = request;
+		// Only a playlist repeats the query, on every entry.
+		if matches!(
+			route.resource,
+			Resource::Master | Resource::Manifest | Resource::Media { .. }
+		) && query.is_some_and(|query| query.len() > limit::QUERY)
+		{
+			return refused(StatusCode::URI_TOO_LONG, "query too long to repeat on every URL");
+		}
 		match &route.resource {
 			Resource::Master => master(self, broadcast, query, live).await,
 			Resource::Manifest => manifest(self, broadcast, query, live).await,

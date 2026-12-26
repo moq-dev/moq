@@ -178,3 +178,32 @@ async fn a_refused_table_is_refused_at_every_repetition() {
 		programs.decode_at(&table(&mut mux, 1, 2, &[(1, PMT)]), None).unwrap();
 	}
 }
+
+/// Importers sharing a catalog, one per program here, list no more streams than it can.
+#[test]
+fn pmts_listing_257_streams_are_refused() {
+	let _clock = crate::clock::mock();
+	for (count, fits) in [(128, true), (129, false)] {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let open = |streams: u16| {
+			let pids: Vec<(u8, u16)> = (0..streams).map(|i| (0x1b, 0x100 + i)).collect();
+			let mut mux = Mux::default();
+			mux.pat(&[(1, 0x20)]).pmt(0x20, 1, 0x100, &pids, 0);
+			let mut import = Import::new(broadcast.clone(), catalog.reserve());
+			import.decode_at(&mux.bytes(), None).map(|()| import)
+		};
+		let _first = open(128).unwrap();
+		let second = open(count);
+		match fits {
+			true => drop(second.unwrap()),
+			false => {
+				let err = second.err().unwrap();
+				assert!(
+					matches!(&err, crate::container::ts::Error::Mux(err) if matches!(**err, crate::Error::Hang(hang::Error::TooManyRenditions(256)))),
+					"{err:?}"
+				);
+			}
+		}
+	}
+}

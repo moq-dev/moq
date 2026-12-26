@@ -282,8 +282,22 @@ export class DuplicateRendition extends Error {
 	}
 }
 
-/** Refuse conflicting rendition IDs or MPEG-TS track metadata. */
+/** The most JSON a catalog may take, in UTF-8 bytes. */
+const MAX_BYTES = 1024 * 1024;
+
+/** The most renditions a catalog may list across `video`, `audio`, `text`, and `thumbnail`. */
+const MAX_RENDITIONS = 256;
+
+/** The most includes a catalog may list, since a reader may open a catalog for each. */
+const MAX_INCLUDES = 256;
+
+/** Refuse more than 256 renditions or 256 includes, conflicting rendition IDs, or conflicting MPEG-TS track metadata. */
 export function checkRenditions(root: Root): Root {
+	const sections = [root.video, root.audio, root.text, root.thumbnail];
+	const count = sections.reduce((sum, section) => sum + Object.keys(section?.renditions ?? {}).length, 0);
+	if (count > MAX_RENDITIONS) throw new Error(`catalog lists more than ${MAX_RENDITIONS} renditions`);
+	if (Object.keys(root.include ?? {}).length > MAX_INCLUDES)
+		throw new Error(`catalog lists more than ${MAX_INCLUDES} includes`);
 	const audio = root.audio?.renditions ?? {};
 	const duplicate = Object.keys(root.video?.renditions ?? {}).find((id) => Object.hasOwn(audio, id));
 	if (duplicate !== undefined) throw new DuplicateRendition(duplicate);
@@ -300,8 +314,9 @@ export function checkRenditions(root: Root): Root {
  * Takes the parsed catalog, never this function's own output: an unknown container or projection
  * is written as its original object, which no longer reads as the parsed wrapper.
  *
- * Throws {@link DuplicateRendition} for conflicting IDs, an error for invalid MPEG-TS metadata,
- * or a schema error for malformed entries, including invalid frame rates.
+ * Throws over 256 renditions, 256 includes, or 1 MiB of JSON, {@link DuplicateRendition} for
+ * conflicting IDs, an error for invalid MPEG-TS metadata, or a schema error for malformed entries,
+ * including invalid frame rates.
  */
 export function encode(root: Root): Root {
 	checkRenditions(root);
@@ -336,6 +351,8 @@ export function encode(root: Root): Root {
 	// Check what the reader sees after recomputing versions. Returning the parsed copy
 	// would wrap unknown kinds again and strip extension fields.
 	RootSchema.parse(value);
+	if (new TextEncoder().encode(JSON.stringify(value)).byteLength > MAX_BYTES)
+		throw new Error(`catalog JSON exceeds ${MAX_BYTES} bytes`);
 	return value;
 }
 
@@ -392,7 +409,8 @@ export type WatchConfig = {
  * need: one stays deliverable until it falls `delay` behind the live edge.
  *
  * Throws {@link UnsupportedVersion}, {@link DuplicateRendition}, or {@link EscapingBroadcast} on an
- * update that fails validation. Invalid MPEG-TS metadata also throws. `broadcast` references are checked against the handle's `path` and
+ * update that fails validation. Invalid MPEG-TS metadata and over 256 renditions or includes also
+ * throw. `broadcast` references are checked against the handle's `path` and
  * yielded unresolved.
  */
 export async function* watch(broadcast: Moq.Broadcast.Consumer, config?: WatchConfig): AsyncIterable<Moq.Timed<Root>> {

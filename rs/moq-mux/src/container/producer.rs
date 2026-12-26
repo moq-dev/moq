@@ -385,6 +385,7 @@ trait Rendition<R>: Send + Sync {
 	fn replace_on_drop(&mut self, config: R) -> crate::Result<()>;
 	fn estimate(&mut self, reading: crate::catalog::Reading) -> crate::Result<()>;
 	fn supply_bitrate(&mut self, bitrate: u64) -> crate::Result<()>;
+	fn supersede(&mut self);
 	fn fresh(
 		&self,
 		container: crate::catalog::hang::Wire,
@@ -437,6 +438,10 @@ where
 
 	fn supply_bitrate(&mut self, bitrate: u64) -> crate::Result<()> {
 		self.supply_bitrate(bitrate)
+	}
+
+	fn supersede(&mut self) {
+		self.supersede()
 	}
 }
 
@@ -603,7 +608,7 @@ where
 impl Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig> {
 	/// Publish a decoder change under a fresh raw track name.
 	pub(crate) fn reconfigure(&mut self, config: hang::catalog::VideoConfig) -> crate::Result<()> {
-		let rendition = self.rendition.as_ref().ok_or(crate::Error::NotPublished)?;
+		let rendition = self.rendition.as_mut().ok_or(crate::Error::NotPublished)?;
 		let previous = match rendition.config() {
 			Ok(previous) => previous,
 			Err(crate::Error::NotPublished) => return self.set(config),
@@ -617,9 +622,9 @@ impl Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig> {
 		let mut next = rendition.fresh(container, self.inner.info().clone(), interval)?;
 		next.buffer_duration = self.buffer_duration;
 		next.set(config)?;
-		self.finish_in_place()?;
-		*self = next;
-		Ok(())
+		rendition.supersede();
+		// The successor holds the catalog entry now, so it stays whether or not the old track ends well.
+		std::mem::replace(self, next).finish_in_place()
 	}
 }
 

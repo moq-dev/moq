@@ -9,6 +9,7 @@ use hang::catalog::{AudioCodec, AudioConfig, Container, TextConfig, TextFormat, 
 use crate::Result;
 use crate::catalog::hang::{Catalog, CatalogExt};
 use crate::catalog::msf::Error;
+use crate::catalog::producer::MAX_RENDITIONS;
 
 /// A consumer for the MSF catalog track.
 ///
@@ -69,10 +70,16 @@ impl<E: CatalogExt> Consumer<E> {
 							return Poll::Ready(Err(Error::ParseFrame.into()));
 						}
 					};
-					(self.mpeg2ts, msf.tracks) = msf
+					let (mpeg2ts, tracks): (Vec<_>, _) = msf
 						.tracks
 						.into_iter()
 						.partition(|track| track.packaging == moq_msf::Packaging::Mpeg2ts);
+					// Neither count of renditions sees these.
+					if mpeg2ts.len() > MAX_RENDITIONS {
+						return Poll::Ready(Err(hang::Error::TooManyRenditions(MAX_RENDITIONS).into()));
+					}
+					self.mpeg2ts = mpeg2ts;
+					msf.tracks = tracks;
 					let catalog = from_msf(&msf, &self.track.broadcast().path)?;
 					catalog.check_renditions()?;
 					return Poll::Ready(Ok(Some(moq_json::Timed::new(catalog, frame.timestamp))));
@@ -605,6 +612,8 @@ fn derive_from_cmaf_moov(track: &moq_msf::Track, init: bytes::Bytes) -> Result<D
 
 #[cfg(test)]
 mod test {
+	use futures::FutureExt;
+
 	mod rendition;
 
 	#[test]
@@ -616,6 +625,28 @@ mod test {
 				crate::container::fmp4::metadata::tests::measure(name, || super::cmaf_moov(&track, &data).is_err());
 		}
 		assert!(bounded);
+	}
+
+	/// MPEG-TS tracks list no rendition, so they have a limit of their own.
+	#[test]
+	fn mpeg_ts_tracks_are_limited() {
+		for (count, fits) in [(256, true), (257, false)] {
+			let track = |at| moq_msf::Track::new(format!("{at}"), moq_msf::Packaging::Mpeg2ts);
+			let msf = moq_msf::Catalog::<()>::new((0..count).map(track).collect());
+			let broadcast = moq_net::broadcast::Info::new().produce();
+			let track = broadcast.create_track(moq_msf::DEFAULT_NAME, None).unwrap();
+			let frame = moq_net::frame::Frame::new(moq_net::Timestamp::unscaled(0), msf.to_json().unwrap());
+			track.append_group(frame).unwrap().finish().unwrap();
+			let subscriber = track.consume().subscribe(None).now_or_never().unwrap().unwrap();
+			let mut consumer = Consumer::<()>::new(subscriber);
+			let read = consumer.poll_next(&kio::Waiter::noop());
+			assert_eq!(consumer.mpeg2ts().len(), if fits { count } else { 0 });
+			match read {
+				Poll::Ready(Ok(Some(_))) => assert!(fits),
+				Poll::Ready(Err(crate::Error::Hang(hang::Error::TooManyRenditions(256)))) => assert!(!fits),
+				_ => panic!("{count} tracks"),
+			}
+		}
 	}
 
 	/// A later track with a name replaces the earlier one, even under another role, so the

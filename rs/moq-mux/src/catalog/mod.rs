@@ -30,6 +30,8 @@ mod entry;
 mod estimate;
 mod format;
 pub(crate) mod interval;
+#[cfg(test)]
+mod limits_test;
 mod producer;
 mod select;
 mod stream;
