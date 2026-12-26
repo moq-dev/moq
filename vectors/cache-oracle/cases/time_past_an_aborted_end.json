@@ -1,1 +1,38 @@
-{"pace":"Quiet","relays":1,"latency":{"secs":0,"nanos":0},"max_age":null,"capacity":null,"twin":false,"history":false,"steps":[{"Append":{"frames":1,"size":16,"end":"Open","hole":"Skipped"}},{"End":{"group":0,"end":"Aborted"}},"Finish",{"Read":{"hop":0,"read":{"Range":{"start":{"group":0,"past":5},"end":{"group":0,"past":5},"tune":{"priority":0,"ascending":false,"max_age":null,"widen":false}}}}},{"Read":{"hop":0,"read":{"Live":{"behind":{"secs":0,"nanos":0},"history":null,"tune":{"priority":0,"ascending":false,"max_age":null,"widen":false}}}}}]}
+{
+	"pace": "Quiet",
+	"relays": 1,
+	"latency": { "secs": 0, "nanos": 0 },
+	"max_age": null,
+	"capacity": null,
+	"twin": false,
+	"history": false,
+	"steps": [
+		{ "Append": { "frames": 1, "size": 16, "end": "Open", "hole": "Skipped" } },
+		{ "End": { "group": 0, "end": "Aborted" } },
+		"Finish",
+		{
+			"Read": {
+				"hop": 0,
+				"read": {
+					"Range": {
+						"start": { "group": 0, "past": 5 },
+						"end": { "group": 0, "past": 5 },
+						"tune": { "priority": 0, "ascending": false, "max_age": null, "widen": false }
+					}
+				}
+			}
+		},
+		{
+			"Read": {
+				"hop": 0,
+				"read": {
+					"Live": {
+						"behind": { "secs": 0, "nanos": 0 },
+						"history": null,
+						"tune": { "priority": 0, "ascending": false, "max_age": null, "widen": false }
+					}
+				}
+			}
+		}
+	]
+}

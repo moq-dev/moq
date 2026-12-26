@@ -20429,7 +20429,11 @@ fn a_lookup_asks_again_once_its_group_is_retracted() {
 		let fill = ask(&mut subscriber);
 		let open = fill.accept(1000, None).unwrap().expect("a fresh group");
 		drop(fill);
-		assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new(), "1000 may end before 1700");
+		assert_eq!(
+			drain_groups(&mut subscriber),
+			Vec::<u64>::new(),
+			"1000 may end before 1700"
+		);
 		open.skip();
 
 		let fill = ask(&mut subscriber);
