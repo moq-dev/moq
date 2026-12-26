@@ -1231,13 +1231,30 @@ impl Producer {
 	/// cache whether or not the copy is idle.
 	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn set_fed(&self, fed: Fed) {
+		self.set_fed_beside(fed, RangeSet::new());
+	}
+
+	/// [`Self::set_fed`] while the demand's ranges may still deliver `unplaced`, once the
+	/// publisher says where they start: no read waits for those groups, but the route owes
+	/// them to a standby that saw another deliver one.
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn set_fed_beside(&self, fed: Fed, unplaced: RangeSet<u64>) {
 		// Unchanged wakes nobody: every write wakes the readers.
-		if self.state.read().data.upstream.fed == fed {
+		let (refed, replaced) = {
+			let state = self.state.read();
+			let upstream = &state.data.upstream;
+			(upstream.fed != fed, upstream.unplaced != unplaced)
+		};
+		if !refed && !replaced {
 			return;
 		}
 		if let Ok(mut state) = self.modify() {
-			state.data.upstream.fed = fed;
-			state.data.upstream.fed_revision += 1;
+			let upstream = &mut state.data.upstream;
+			upstream.unplaced = unplaced;
+			if refed {
+				upstream.fed = fed;
+				upstream.fed_revision += 1;
+			}
 		}
 	}
 
