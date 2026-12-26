@@ -8607,11 +8607,14 @@ export class Subscriber {
 			return subscriber;
 		};
 		hooks.serves = (subscriber) => {
-			const joins = !subscriber.#session && subscriber.#window.liveBudget() !== undefined;
+			// Its live joins may have been placed as a local reader's: see the `cutoff` of its holdings.
+			const max = subscriber.#resume ? undefined : subscriber.#window.liveBudget();
+			const latest = max === undefined ? undefined : subscriber.#latestGroup();
+			const cut =
+				max !== undefined && latest !== undefined && subscriber.#holdings().cutoff?.(latest, max) !== undefined;
 			subscriber.#session = true;
 			subscriber.#joined = undefined;
-			// Its live joins were placed as a local reader's: see the `cutoff` of its holdings.
-			if (joins && !subscriber.#resume) subscriber.#resolve();
+			if (cut) subscriber.#resolve();
 			subscriber.#resume?.serves();
 			return hooks.parked(subscriber);
 		};
