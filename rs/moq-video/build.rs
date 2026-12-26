@@ -1,4 +1,5 @@
 fn main() {
+	println!("cargo::rerun-if-changed=build.rs");
 	// The CoreVideo/VideoToolbox codec, frame, and render paths, which iOS shares
 	// with macOS. Capture is always built on macOS and behind `capture` on iOS,
 	// where it brings in AVFoundation and ReplayKit.

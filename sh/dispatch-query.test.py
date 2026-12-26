@@ -514,7 +514,9 @@ class QueryTests(unittest.TestCase):
                 capture_output=True,
             )
             self.assertEqual(result.returncode, 5 if fail else 0, result.stderr)
-            return {" ".join(call.split(" ")[:2]) for call in calls.read_text().splitlines()} & rust_all
+            return {
+                " ".join(call.split(" ")[:2]) for call in (calls.read_text() if calls.exists() else "").splitlines()
+            } & rust_all
 
         rust_local = {"rs lint-changed", "rs test-changed"}
         rust_all = rust_local | {"rs cross-lint-changed", "rs send-depth-changed"}
@@ -843,8 +845,8 @@ esac
         for path, expected in (
             (".rumdl.toml", ["rumdl check --quiet -- doc/a.md doc/b.md"]),
             ("flake.lock", ["rumdl check --quiet -- doc/a.md doc/b.md", "nixfmt --check d.nix"]),
-            # A script change can break a type-aware rule in an unchanged caller.
-            ("f.ts", ["just biome"]),
+            # Local source changes stay on the changed-file fast path.
+            ("f.ts", ["just biome f.ts"]),
             ("biome.jsonc", ["just biome"]),
             ("sh/shell.sh", ["shell.sh check"]),
             (".editorconfig", ["shell.sh check"]),

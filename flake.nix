@@ -850,10 +850,12 @@
           rs = mkDevShell {
             rust = true;
             packages = rustDeps ++ gstreamerDeps;
+            env.IN_MOQ_NARROW_SHELL = "rs";
           };
           js = mkDevShell {
             browser = true;
             packages = jsDeps;
+            env.IN_MOQ_NARROW_SHELL = "js";
           };
           ffi = mkDevShell {
             rust = true;

@@ -66,6 +66,20 @@ fn compat(header: &str) -> String {
 
 /// Every `pub enum moq_*` under `dir`, which the header must declare even when no signature
 /// mentions them.
+fn rerun_sources(dir: &std::path::Path, root: &std::path::Path) {
+	for entry in fs::read_dir(dir).expect("Failed to read src") {
+		let path = entry.expect("Failed to read src entry").path();
+		if path.is_dir() {
+			rerun_sources(&path, root);
+		} else if path.extension().is_some_and(|ext| ext == "rs") {
+			let relative = path.strip_prefix(root).expect("source is under crate root");
+			if relative != std::path::Path::new("src/test.rs") {
+				println!("cargo::rerun-if-changed={}", relative.display());
+			}
+		}
+	}
+}
+
 fn enums(dir: &std::path::Path, found: &mut Vec<String>) {
 	for entry in fs::read_dir(dir).expect("Failed to read src") {
 		let path = entry.expect("Failed to read src entry").path();
@@ -94,7 +108,8 @@ fn main() {
 	// The `rerun-if-changed` below opts out of cargo's default "rerun when any
 	// file in the package changes", so the sources cbindgen reads have to be
 	// named explicitly or an edited signature leaves a stale header behind.
-	println!("cargo:rerun-if-changed=src");
+	let src = PathBuf::from(&crate_dir).join("src");
+	rerun_sources(&src, &PathBuf::from(&crate_dir));
 
 	let mut include = Vec::new();
 	enums(&PathBuf::from(&crate_dir).join("src"), &mut include);

@@ -44,7 +44,10 @@ esac
 # configure probes. Only this flake's default dev shell sets IN_MOQ_DEV_SHELL,
 # since a narrow one lacks other modules' tools. Windows has no Nix, so it
 # always runs on the host.
-if [[ -z "$query" && -z "${IN_MOQ_DEV_SHELL:-}" && -z "${ALLOW_HOST_TOOLCHAIN:-}" && "$OSTYPE" != msys && "$OSTYPE" != cygwin ]]; then
+# The default shell exports IN_MOQ_DEV_SHELL. Narrow .#rs and .#js shells
+# export IN_MOQ_NARROW_SHELL and are admitted when every selected module has
+# its tools available. Host toolchains remain an explicit opt-in.
+if [[ -z "$query" && -z "${IN_MOQ_DEV_SHELL:-}" && -z "${IN_MOQ_NARROW_SHELL:-}" && -z "${ALLOW_HOST_TOOLCHAIN:-}" && "$OSTYPE" != msys && "$OSTYPE" != cygwin ]]; then
     echo "error: run inside the Nix dev shell ('nix develop' or direnv) so tools match CI" >&2
     echo "       or set ALLOW_HOST_TOOLCHAIN=1 to use the host toolchain anyway" >&2
     exit 1
@@ -250,6 +253,10 @@ for module in "${modules[@]}"; do
     done
     if ((${#absent[@]} == 0)); then
         selected+=("$module")
+    elif [[ -n "${IN_MOQ_NARROW_SHELL:-}" && -z "${IN_MOQ_DEV_SHELL:-}" &&
+        (-n "${scope[$module]}" || -v "only[$module]") ]]; then
+        echo "error: narrow .$IN_MOQ_NARROW_SHELL dev shell is missing tools for $module: ${absent[*]}" >&2
+        exit 1
     elif [[ -n "${CI_STRICT:-}" ]]; then
         missing+=("${absent[@]}")
     else

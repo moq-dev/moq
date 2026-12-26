@@ -2,6 +2,7 @@
 //! io-uring ships prebuilt kernel bindings for. Keep the list in step with the
 //! `moq-uring` dependency targets in Cargo.toml.
 fn main() {
+	println!("cargo::rerun-if-changed=build.rs");
 	println!("cargo::rustc-check-cfg=cfg(verus_keep_ghost)");
 	println!("cargo::rustc-check-cfg=cfg(uring)");
 	let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();

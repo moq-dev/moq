@@ -35,6 +35,33 @@ check:
     just --justfile ../justfile biome
     python3 ../sh/js/workspace.py check --all
 
+# Run tests, type-checking, and changed-file Biome for one package.
+fast package filter="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    root=$(git rev-parse --show-toplevel)
+    uv run --no-project python "$root/sh/js/install.py" frozen
+    cd "$root/js/{{ package }}"
+    bun test {{ filter }}
+    if [[ "{{ package }}" == common ]]; then
+        bun check --no-script -p ../tsconfig.json
+    elif jq -e '.scripts.check // empty' package.json >/dev/null; then
+        bun run check
+    elif [[ -f tsconfig.json ]]; then
+        bun x tsc --noEmit -p tsconfig.json
+    fi
+    cd "$root"
+    changed=$(mktemp)
+    changed_nul="$changed.nul"
+    trap 'rm -f "$changed" "$changed_nul"' EXIT
+    "$root/sh/changed.sh" >"$changed"
+    while IFS= read -r file; do
+        if [[ -f "$file" ]]; then
+            printf '%s\0' "$file"
+        fi
+    done < <(grep -E "^js/{{ package }}/" "$changed" || true) >"$changed_nul"
+    [[ ! -s "$changed_nul" ]] || "$root/sh/js/biome.sh" --files="$changed_nul"
+
 # Type-check and build changed workspace packages and their transitive dependents.
 check-changed list:
     python3 ../sh/js/workspace.py check '{{ list }}'
