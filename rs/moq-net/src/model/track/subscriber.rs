@@ -486,6 +486,13 @@ impl Subscriber {
 		if let Some(err) = self.exceeded() {
 			return Poll::Ready(Err(err));
 		}
+		// A parked read returns `Pending` without walking its copies. Do not settle it again,
+		// since settlement can change placement bookkeeping and wake unrelated readers even
+		// though this read made no progress.
+		let parked = match &self.inner {
+			Inner::Plain(cursor) => cursor.parked(idle::Walk::new(scan.ordered()), waiter),
+			Inner::Resume(resume, _) => resume.parked(idle::Walk::new(scan.ordered()), waiter),
+		};
 		let res = self.poll_group_unsettled(scan, admit, waiter);
 		// What the read settled is billed now, and pays what it can of its readers' debt. The
 		// group it hands out stays above the fold until its reader accounts for it.
@@ -496,7 +503,9 @@ impl Subscriber {
 			}
 			_ => None,
 		};
-		self.settle_record(handed);
+		if !parked {
+			self.settle_record(handed);
+		}
 		// Nothing would wake a parked read for what this settle found.
 		match self.exceeded() {
 			Some(err) if res.is_pending() => Poll::Ready(Err(err)),
