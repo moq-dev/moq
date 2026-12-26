@@ -234,6 +234,10 @@ export function analyze(input: Input): Summary {
 	const accelerated = rise((s) => s.accelerated);
 	const clicks = rise((s) => s.clicks);
 	const buzz = rise((s) => s.buzz);
+	const clipped = rise((s) => s.clipped);
+	// Each sample's peak covers the interval before it, so the window's first belongs to the warmup.
+	const peaks = window.slice(1).flatMap((s) => (s.truePeak === undefined ? [] : [s.truePeak]));
+	const truePeak = percentile(peaks, 100);
 
 	// ── the playhead ────────────────────────────────────────────────────────
 	// The media clock's rate against the viewer's, a property of the source rather than the player.
@@ -342,6 +346,8 @@ export function analyze(input: Input): Summary {
 		clicks_total: clicks,
 		clicks_per_min: clicks === null ? null : perMin(clicks),
 		buzz_ms_total: round(buzz),
+		clipped_samples_total: clipped,
+		true_peak_dbtp_max: truePeak === null ? null : round(20 * Math.log10(truePeak)),
 		stalled_share: round(stalledShare, 3),
 		silence_share: round(silence, 3),
 		av_lag_ms_p50: round(percentile(behind, 50)),

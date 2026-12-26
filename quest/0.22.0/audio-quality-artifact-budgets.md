@@ -1,39 +1,26 @@
-# [S] Investigate baseline audio-quality artifacts and enforce clipping budgets
+# [S] Budget clicks, buzz, and clipping on live browser audio-quality rows
 
 ## Goal
 
-Explain and fix the known baseline audio-quality artifacts in `test/audio-quality`, add true-peak and clipped-sample metrics to the schema and reports, enforce artifact budgets on replay and live browser rows once their baselines are clean, and remove stale `test.failing` wording from `test/audio-quality/README.md`.
+`just test audio-quality --runtimes chromium --enforce`, which Weekly runs, fails when a live Chromium row clicks, buzzes, or clips. Every replay row in `test/audio-quality/budgets.json` already budgets all four artifact metrics.
 
-Non-goals: adding a blanket zero gate before fixing existing baseline failures; duplicating `moq-dev/bench`'s packet-loss concealment or DNSMOS perceptual scoring scenarios inside `test/audio-quality`; adding cross-browser lanes (tracked in [`audio-quality-firefox.md`](/quest/0.22.x/audio-quality-firefox.md)).
+Non-goals: duplicating `moq-dev/bench`'s packet-loss concealment or DNSMOS perceptual scoring scenarios inside `test/audio-quality`; adding cross-browser lanes (tracked in [`audio-quality-firefox.md`](/quest/0.22.x/audio-quality-firefox.md)).
 
 ## Plan
 
-Decided 2026-12-25 (maintainer, `/quest-import` of [moq-dev/moq#14140](https://github.com/moq-dev/moq/issues/14140)): ✅ narrow scope to fixing the known baseline artifacts before gating and adding true-peak/clipped-sample budgets in `test/audio-quality`, leaving loss and DNSMOS perceptual scenarios to `moq-dev/bench` (rejected: adding an immediate blanket zero gate that breaks CI on known baseline issues; porting DNSMOS into `test/audio-quality`).
+Decided 2026-12-25 (maintainer, `/quest-import` of [moq-dev/moq#14140](https://github.com/moq-dev/moq/issues/14140)): ✅ budget the live rows only once their baselines are clean across Weekly calibration runs (rejected: an immediate blanket zero gate that breaks CI on known baseline issues).
 
-### 1. Fix replay `relay-mic-rtt40` buzz and budget replay clicks/buzz at 0
+- Read `clicks_total`, `buzz_ms_total`, `clipped_samples_total`, and `true_peak_dbtp_max` for each Chromium row from the `audio-quality-run` artifacts of the seven scheduled Weekly runs from 2026-12-27 to 2027-02-07, the count and rule every other browser ceiling uses (the `note` in `budgets.json`). They are the first with the render worklet's underrun fade fixed, which made the one click seen before them.
+- Explain and fix any click, buzz, or clipped sample they show, replaying the row's captured arrivals as the README's "Diagnosing live rows" describes. Then add the four keys to every Chromium row, with zero for the counts and a true-peak ceiling from the measurement.
+- Update the `clicks` and `buzz_ms` descriptions in `test/audio-quality/clients/js/src/schema.ts`, the README's "Clicks and clipping", and the `note` to say the browser rows are budgeted.
 
-- Investigate and explain/fix the existing `170.7 ms` `buzz_ms` reported on replay `relay-mic-rtt40` (`test/audio-quality/budgets.json:520`, detected by `test/audio-quality/clients/js/src/clicks.ts`).
-- Once every replay row measures `0` clicks and `0` `buzz_ms`, add `clicks_total: 0` and `buzz_ms_total: 0` ceilings to all replay rows in `test/audio-quality/budgets.json` (which already gate PRs via `sh/dispatch.sh:251, 625`).
-
-### 2. Add true-peak and clipped-sample metrics and budgets
-
-- Add 4x-oversampled true-peak (`dBTP`) and clipped-sample count metrics to `METRICS` / `Sample` in `test/audio-quality/clients/js/src/schema.ts`, compute them in the audio-quality tap/replay/analyzer (`test/audio-quality/clients/js/src/tap.ts`, `tap-worklet.ts`, `analyze.ts`, `replay.ts`), and add unit tests covering clean signals vs. clipped/inter-sample-peak fixtures.
-- Budget true-peak and clipped-sample ceilings in `test/audio-quality/budgets.json` for replay rows immediately and for live browser rows once measured.
-
-### 3. Investigate weekly Chromium `aac bursty` click and budget live browser rows
-
-- Investigate the 1 click observed on weekly Chromium `aac bursty` (`.github/workflows/suite-weekly.yml:321-330`) using the saved `audio-quality-run` capture artifacts and fix or explain its root cause.
-- Once clean across weekly calibration runs, add `clicks` and `buzz_ms` budgets to live Chromium browser rows in `test/audio-quality/budgets.json` and update the `METRICS` descriptions in `test/audio-quality/clients/js/src/schema.ts:116-128`.
-
-### 4. Clean up stale `test.failing` documentation
-
-- Update `test/audio-quality/README.md:281-285` to remove the stale claim that `playout.test.ts` and `emitter.test.ts` hold `test.failing` assertions (none remain in either file) and document the new true-peak / clipped-sample metrics and enforced artifact budgets.
-
-### 5. Verification
-
-- Run `just test audio-quality --replays --enforce`, unit tests under `test/audio-quality/clients/js/`, and `just check`.
+Verify with `just test audio-quality --runtimes chromium --enforce` and `just check`.
 
 Public API: none. Wire: none.
+
+## Scheduled
+
+- 2027-02-08 - the seventh scheduled Weekly run with the fade fixed is 2027-02-07
 
 ## Closes
 

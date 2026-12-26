@@ -6,7 +6,9 @@
 import { afterEach, beforeEach, expect, type Mock, spyOn, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import type * as Catalog from "@moq/hang/catalog";
+import { Renderer } from "../../../../../js/watch/src/audio/renderer.ts";
 import { type Arrival, type Options, replay } from "../../../../../js/watch/src/audio/replay.test-util.ts";
+import { AudioRingBuffer } from "../../../../../js/watch/src/audio/ring-buffer.ts";
 import { Detector } from "./clicks.ts";
 
 const RATE = 48_000;
@@ -60,6 +62,45 @@ test("a frame missing inside a group renders without a click", async () => {
 	const trace = paced(6).filter((_, i) => i !== 152);
 	const detector = await rendered(trace, options(6020));
 	expect(detector.clickEvents).toEqual([]);
+});
+
+test("running dry fades without a click, wherever in the tone and the quantum it happens", () => {
+	const QUANTUM = 128;
+	const clicked: string[] = [];
+	for (const rate of [44_100, 48_000]) {
+		for (const hz of [220, 440, 1000]) {
+			// One sample of audio in the last quantum through all but one of them.
+			for (const have of [1, 8, 32, 59, 96, 127]) {
+				for (let phase = 0; phase < 12; phase++) {
+					const tone = (from: number, count: number) =>
+						Float32Array.from(
+							{ length: count },
+							(_, i) => 0.5 * Math.sin(2 * Math.PI * ((hz * (from + i)) / rate + phase / 12)),
+						);
+					const ring = new AudioRingBuffer({ rate, channels: 1, latency: 20 });
+					const renderer = new Renderer(ring);
+					const detector = new Detector({ rate });
+					const render = (quanta: number) => {
+						for (let q = 0; q < quanta; q++) {
+							const output = new Float32Array(QUANTUM);
+							renderer.render([output]);
+							detector.push([output]);
+						}
+					};
+					const dry = 10 * QUANTUM + have;
+					ring.write(0, [tone(0, dry)]);
+					// The quantum it runs dry in, and one more with nothing.
+					render(12);
+					const resume = 12 * QUANTUM;
+					ring.write((resume / rate) * 1_000_000, [tone(resume, 20 * QUANTUM)]);
+					render(18);
+					expect(ring.underruns).toBeGreaterThan(0);
+					if (detector.clicks > 0) clicked.push(`${hz} Hz at ${rate}, ${have} samples, phase ${phase}/12`);
+				}
+			}
+		}
+	}
+	expect(clicked).toEqual([]);
 });
 
 test("a buffered declared silence plays comfort noise without a buzz or click", async () => {

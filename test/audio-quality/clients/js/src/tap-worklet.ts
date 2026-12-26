@@ -4,12 +4,13 @@
  * It sees every render quantum rather than a 250 ms sample of them, which is what lets a gap of a few
  * milliseconds between two probe samples be counted at all. The player's render worklet, in the same
  * global scope, reports what its ring left missing each quantum; see `quantum.ts`, and `clicks.ts` for
- * the discontinuities it listens for. Recording, it also posts the PCM
+ * the discontinuities it listens for, and `peak.ts` for how near full scale it comes. Recording, it also posts the PCM
  * itself, before anything reduces it to counters.
  *
  * @module
  */
 import { Detector } from "./clicks.ts";
+import { Peak } from "./peak.ts";
 import { classify, Ledger, RENDERED } from "./quantum.ts";
 import { RECORD_CHANNELS } from "./schema.ts";
 import type { TapInit, TapReport } from "./tap.ts";
@@ -20,6 +21,7 @@ const REPORT_EVERY = 64;
 class Tap extends AudioWorkletProcessor {
 	#ledger: Ledger;
 	#detector = new Detector({ rate: sampleRate });
+	#peak = new Peak();
 	#since = 0;
 	// Recorded quanta since the last report, interleaved, and the render frame the first started at.
 	#record: boolean;
@@ -49,12 +51,14 @@ class Tap extends AudioWorkletProcessor {
 			...this.#ledger.counts,
 			clicks: this.#detector.clicks,
 			buzz: (this.#detector.buzz / sampleRate) * 1000,
+			clipped: this.#peak.clipped,
 		};
 		const pcm = this.#pcm;
 		this.#pcm = [];
 		const report: TapReport = {
 			counts,
 			gaps: this.#ledger.take(),
+			truePeak: this.#peak.take(),
 			finished,
 			pcm: this.#record && pcm.length > 0 ? { frame: this.#frame ?? 0, chunks: pcm } : undefined,
 		};
@@ -72,6 +76,7 @@ class Tap extends AudioWorkletProcessor {
 		const missing = this.#rendered?.frame === currentFrame ? this.#rendered.missing : length;
 		this.#ledger.add(currentFrame, length, classify(input, length, missing));
 		this.#detector.push(input);
+		this.#peak.push(input, length);
 		if (this.#record) {
 			// Always stereo, as the node mixes its input: an unconnected input has no channels, which is silence.
 			const chunk = new Float32Array(length * RECORD_CHANNELS);

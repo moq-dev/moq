@@ -264,7 +264,7 @@ matched the reference, and the player's own underruns, skips, and trimmed audio.
 the detector's control: a click found in it fails the run. A listening run keeps its directory
 even when it passes, and prints the page's path.
 
-## Clicks
+## Clicks and clipping
 
 [`src/clicks.ts`](clients/js/src/clicks.ts) finds audible discontinuities in rendered PCM, two
 ways. A click is a lone spike in the signal's second difference standing 16 times above the
@@ -276,13 +276,19 @@ comfort noise faded every quantum, which sounds as a 375 Hz buzz at 48 kHz. Seed
 chords under drums, de-click fades, and the two real clips read clean; deliberately broken
 fixtures (hard cuts at any phase, partial-period skips, per-quantum fades) read as broken.
 
-The tap runs it live on every row, and the replays on their rendered quanta, as `clicks` and
-`buzz_ms`, reported but not budgeted. `src/playout.test.ts` runs it on what the browser player
-renders, and `src/emitter.test.ts` after its output gain. Each known discontinuity is a
-`test.failing` naming the fix that must flip it to a plain assertion: playback starting unfaded, a
-frame missing inside a group played as unramped zeros, a declared silence held between buffered
-utterances re-fading its comfort noise every quantum, and mute or pause disconnecting the output
-before its fade.
+A waveform that repeats itself every two quanta, such as a voice holding 187 Hz, dips there too, so
+a block that matches itself two quanta back is no buzz.
+
+[`src/peak.ts`](clients/js/src/peak.ts) reads how near full scale the same PCM comes, each channel alone.
+`clipped_samples` counts samples at or past full scale, which a device flattens. `true_peak_dbtp` is
+the highest level reached on or between samples, read at four times the rate as ITU-R BS.1770 has it:
+past 0 dBTP a device clips even when no sample does.
+
+The tap runs both live on every browser row, and the replays on their rendered quanta, as
+`clicks`, `buzz_ms`, `clipped_samples` and `true_peak_dbtp`. Every replay row budgets all four, so a pull request
+that adds a click, a buzz, or a clipped sample to one fails. The browser rows report them, and the
+native rows leave them unmeasured. `src/playout.test.ts` runs the click detector on what the browser player
+renders, running dry at any point in a tone included, and `src/emitter.test.ts` after its output gain.
 
 ## Push-to-talk
 

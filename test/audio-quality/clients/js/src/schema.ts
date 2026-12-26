@@ -54,7 +54,7 @@ export type Aggregation = "total" | "per_min" | "p50" | "p95" | "max" | "share" 
 /** What one metric is: enough to read a number off a summary without guessing. */
 export type MetricSpec = {
 	/** What the raw measurement is counted in, before aggregation. */
-	unit: "ms" | "count" | "share";
+	unit: "ms" | "count" | "share" | "dBTP";
 	/** The clock its timestamps were taken on, before reduction to `viewer`. */
 	clock: Clock;
 	/** The aggregations reported for it, and therefore the budget keys that can grade it. */
@@ -129,14 +129,28 @@ export const METRICS = {
 		clock: "render",
 		aggregations: ["total", "per_min"],
 		description:
-			"Waveform steps at the player's output (`src/clicks.ts`): a lone spike in the second difference, far above the residual either side of it. Reported, not yet budgeted, until the playout fixes remove the known ones.",
+			"Waveform steps at the player's output (`src/clicks.ts`): a lone spike in the second difference, far above the residual either side of it. Budgeted on the replay rows.",
 	},
 	buzz_ms: {
 		unit: "ms",
 		clock: "render",
 		aggregations: ["total"],
 		description:
-			"Output whose noise envelope repeats every render quantum (`src/clicks.ts`), such as comfort noise faded every 128 samples: a 375 Hz buzz at 48 kHz. Reported, not yet budgeted.",
+			"Output whose noise envelope repeats every render quantum (`src/clicks.ts`), such as comfort noise faded every 128 samples: a 375 Hz buzz at 48 kHz. Budgeted on the replay rows.",
+	},
+	clipped_samples: {
+		unit: "count",
+		clock: "render",
+		aggregations: ["total"],
+		description:
+			"Samples at the player's output at or past full scale, over every channel (`src/peak.ts`), which a device flattens.",
+	},
+	true_peak_dbtp: {
+		unit: "dBTP",
+		clock: "render",
+		aggregations: ["max"],
+		description:
+			"The highest level any channel of the player's output reaches between or on its samples, read at four times the rate (`src/peak.ts`). Past 0 a device clips though no sample does. Null when nothing sounded.",
 	},
 	stalled: {
 		unit: "share",
@@ -599,6 +613,10 @@ export type Sample = {
 	clicks?: number;
 	/** The tap's cumulative output inside buzzing blocks, in ms. Unset natively. */
 	buzz?: Ms;
+	/** The tap's cumulative samples at or past full scale, over every channel. Unset natively. */
+	clipped?: number;
+	/** The tap's true peak since the previous sample, as a linear amplitude: 1 is full scale. Unset natively. */
+	truePeak?: number;
 	/** Gaps the tap closed since the previous sample. */
 	gaps?: Gap[];
 	/** Stall changes since the previous sample. */

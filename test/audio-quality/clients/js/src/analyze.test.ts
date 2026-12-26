@@ -68,6 +68,27 @@ test("percentile is nearest rank", () => {
 });
 
 describe("analyze", () => {
+	test("clipping is graded inside the window only, and the true peak in dBTP", () => {
+		const at = (i: number) => (i < 10 ? { clipped: 7, truePeak: 2 } : { clipped: i < 100 ? 7 : 9, truePeak: 0.5 });
+		const samples = clean().map((s, i) => ({ ...s, ...at(i) }));
+		expect(analyze(input(samples)).metrics).toMatchObject({ clipped_samples_total: 2, true_peak_dbtp_max: -6 });
+	});
+
+	test("a peak measured before the window is not the window's", () => {
+		// First audio is sample 0, so the 5 s warmup ends at sample 20, whose peak covers the warmup's end.
+		const samples = clean().map((s, i) => ({ ...s, truePeak: i <= 20 ? 1 : 0.5 }));
+		expect(analyze(input(samples)).metrics.true_peak_dbtp_max).toBe(-6);
+	});
+
+	test("clipping never measured, or a silent output's peak, is null", () => {
+		expect(analyze(input(clean())).metrics).toMatchObject({
+			clipped_samples_total: null,
+			true_peak_dbtp_max: null,
+		});
+		const silent = clean().map((s) => ({ ...s, clipped: 0, truePeak: 0 }));
+		expect(analyze(input(silent)).metrics).toMatchObject({ clipped_samples_total: 0, true_peak_dbtp_max: null });
+	});
+
 	test("a clean run has nothing to report and nothing void", () => {
 		const summary = analyze(input(clean()));
 		expect(summary.voids).toEqual([]);
